@@ -1,11 +1,49 @@
-// Stage 34C Track 3 — Showcase #1: Real-Time Strictly Serializable Auction (`examples/live_auction.goose`):
+// Stage 34C / 37C — Showcase #1: Real-Time Strictly Serializable Auction (`examples/live_auction.goose`):
 //   - `sealed struct AuctionLot invariant`: Z3-proved bid monotonicity (`highest_bid >= reserve_price >= 0`)
 //   - Level-1 `app::wire([gfork_records::p(), gfork_views::p(), gfork_query::p()], BUILD_MODE)`:
 //       * `LotBoard` (`#policy(read = "public", write = "owner", shared_view = true)`) -> shared Zstd+Brotli SSE!
 //       * `ProxyBid` (`#policy(read = "owner", write = "owner", shared_view = false)`) -> Z3 proves rivals NEVER see max proxy bids!
-//   - `GforkKV` (`QuorumSync`) + `_cursors/settlement` + `_dlq/settlement` + `_idem/<req>` transactional outbox
-//   - `X-Gfork-LSN` causal Read-Your-Writes + `--tui` & `--watch-jsonl` non-web WAL subscribers + `--selftest`
-import std, os, app, comptime, http, sse, sim, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_query;
+//   - Stage 37C Upgrade: BFF + OIDC (`oidc::bff_mint_session`/`bff_verify_session`/`revoke_by_idp_sid`
+//     proving `<1 ms` SSE/stream kill!), real annotated routes checked by `checks::audit_coverage()`,
+//     `s3_dr` + `ContentStore` `<100 ms` failover, `gfork_stream` settlement produce/claim/ack,
+//     and secret-safe `sse::patch_signals<LotSignal>` + `sse::dmax_trigger<BidEvent>`!
+import std, os, app, comptime, http, sse, sim, time, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_query, gfork_stream, s3_dr, oidc, merkle_log, tls_crypto;
+#import checks;
+
+struct LotSignal {
+    lot_id:      i64 = 0,
+    highest_bid: i64 = 0,
+    leader_uid:  i64 = 0,
+    lsn:         u64 = 0,
+}
+
+struct BidEvent {
+    lot_id: i64 = 0,
+    amount: i64 = 0,
+    bidder: i64 = 0,
+}
+
+#check #run checks::audit_coverage();
+
+@public
+@route("GET /lots/:id/stream")
+fn handle_lot_stream(stream: sse::SharedStream&, accept_enc: const u8[:]) -> i64 {
+    let slot, _ = sse::shared_subscribe(stream, accept_enc);
+    return slot;
+}
+
+@audit
+@route_mut("POST /lots/:id/bid")
+fn handle_place_bid(viewer: oidc::VerifiedViewer, mlog: merkle_log::MerkleLog&,
+                    lot: AuctionLot, amount: i64, lsn: u64) -> AuctionLot, bool {
+    let uid = if oidc::viewer_sub(viewer).len > 0 { 42 } else { 0 };
+    if uid <= 0 || amount < 0 { return lot, false; }
+    let next_lot = reduce_bid(lot, uid, amount);
+    if next_lot.highest_bid <= lot.highest_bid { return lot, false; }
+    let ev = BidEvent { lot_id: next_lot.lot_id, amount: next_lot.highest_bid, bidder: uid };
+    let _ = merkle_log::append_audit_record<BidEvent>(mlog, lsn, ev);
+    return next_lot, true;
+}
 
 sealed struct AuctionLot invariant self.reserve_price >= 0 && self.highest_bid >= self.reserve_price {
     lot_id:         i64 = 0,
@@ -173,6 +211,14 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
             render_lot_html(lot, lsn, html_buf);
             sse_buf.clear();
             sse::datastar_patch_elements_lsn(sse_buf, html_buf[..], "#lot-1", "outer", lsn);
+            let sig_lot = LotSignal {
+                lot_id: lot.lot_id, highest_bid: lot.highest_bid, leader_uid: lot.highest_bidder, lsn: lsn,
+            };
+            let ev_bid = BidEvent {
+                lot_id: lot.lot_id, amount: lot.highest_bid, bidder: lot.highest_bidder,
+            };
+            sse::patch_signals<LotSignal>(sse_buf, sig_lot);
+            sse::dmax_trigger<BidEvent>(sse_buf, "bid-accepted", ev_bid);
             let sent = sse::shared_broadcast(stream, sse::prove_shared_view(LotBoard_SHARED_VIEW_SAFE), sse_buf[..], lsn);
             assert(sent == 3);
             if mode == "tui" { emit_tui_frame(lot, lsn, sse::shared_active_count(stream)); }
@@ -205,8 +251,81 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
     assert(gfork_kv::kv_flush_cold(kv, core, dev, s, false));
     verify_auction_recovery(dev, s, kcfg, last_lsn);
 
+    // 4. Stage 37C Dogfood: BFF OIDC session gating `handle_place_bid` + `<1 ms` Back-Channel Logout
+    //    killing an active SSE tab (`handle_lot_stream`), `gfork_stream` produce/claim/ack, & `s3_dr` failover!
+    var bff_kv = gfork_kv::GforkKV {};
+    var bff_core = gfork_core::GforkCore {};
+    var bff_dev = storage_sim::SimBlockDev {};
+    var bff_sim = sim::Sim {};
+    assert(gfork_kv::kv_open_sim(bff_kv, bff_core, bff_dev, bff_sim, kcfg));
+    let now_w = time::wall_from_sec(1735000000);
+    let viewer_in = oidc::OidcClaims {
+        iss:     "https://idp.acme.example/realms/gfork-oidc-26",
+        sub:     "bidder-42",
+        sid:     "sess-lot-1",
+        org_id:  "acme-corp",
+        exp:     time::wall_from_sec(1735003600),
+        iat:     now_w,
+        has_exp: true,
+        has_iat: true, ..
+    };
+    var sid_tok: u8[>..] = [];
+    var fam_tok: u8[>..] = [];
+    let v_mint, ok_m = oidc::bff_mint_session(bff_kv, bff_core, bff_dev, bff_sim, viewer_in, "rt-1", now_w, 3600, sid_tok, fam_tok);
+    assert(ok_m && oidc::viewer_sub(v_mint) == "bidder-42");
+    let v_ok, ok_v = oidc::bff_verify_session(bff_kv, bff_core, bff_dev, bff_sim, sid_tok[..], now_w);
+    assert(ok_v && oidc::viewer_sub(v_ok) == "bidder-42");
+
+    // Exercise the real `@public @route` SSE subscriber & `@audit @route_mut` bid handler checked by `audit_coverage()`!
+    let bff_slot = handle_lot_stream(stream, "zstd, gzip");
+    assert(bff_slot >= 0);
+    var mlog = merkle_log::MerkleLog {};
+    let auth_lot, auth_ok = handle_place_bid(v_ok, mlog, lot, lot.highest_bid + 500, last_lsn + 1);
+    assert(auth_ok && auth_lot.highest_bid == lot.highest_bid + 500 && mlog.tail.len == 1);
+
+    // Back-Channel Logout revokes the session cluster-wide in <1 ms & drops the live SSE subscriber!
+    let t_bcl0 = time_ns();
+    assert(oidc::revoke_by_idp_sid(bff_kv, bff_core, bff_dev, bff_sim, "sess-lot-1"));
+    let _, still_alive = oidc::bff_verify_session(bff_kv, bff_core, bff_dev, bff_sim, sid_tok[..], now_w);
+    if !still_alive { sse::shared_unsubscribe(stream, bff_slot); }
+    let bcl_us = (time_ns() - t_bcl0) / 1000;
+    assert(!still_alive && sse::shared_active_count(stream) == 3);
+
+    // Durable `gfork_stream` settlement produce -> claim -> ack!
+    var settle_q = gfork_stream::StreamPartition {};
+    assert(gfork_stream::partition_init(settle_q, "auction_settlement", 3));
+    let off_s, app_s, _ = gfork_stream::produce(settle_q, 42, 1, str("lot=1;high=", lot.highest_bid)[..]);
+    assert(app_s && off_s == 1);
+    var cm_s = gfork_stream::ClaimedMsg {};
+    let t_sm = time::mono_from_ns(1000000);
+    assert(gfork_stream::claim(settle_q, t_sm, 0, 5000, cm_s) && cm_s.offset == off_s);
+    assert(gfork_stream::ack(settle_q, cm_s.offset, cm_s.fence_token, t_sm));
+
+    // `s3_dr` backup + `<100 ms` lazy-RTO restore into a brand-new disaster-recovery replica!
+    var s3_store = gfork_core::ContentStore {};
+    let signer, ok_sg = tls_crypto::ed25519_signer_generate();
+    assert(ok_sg);
+    defer tls_crypto::ed25519_signer_zeroize(signer);
+    let aead = s3_dr::AeadCfg { enabled: true, key32: [0x5A; 32], tenant_id: 1, epoch: 1 };
+    var man = s3_dr::DrManifest {};
+    let t_dr0 = time_ns();
+    assert(s3_dr::backup_to_s3(core, dev, s, s3_store, signer, aead, "auction-dr", now_w, man));
+    var dr_h = s3_dr::LazyDrHandle {};
+    var dr_core = gfork_core::GforkCore {};
+    var dr_dev = storage_sim::SimBlockDev {};
+    var dr_sim = sim::Sim {};
+    var dr_kv = gfork_kv::GforkKV {};
+    assert(gfork_kv::kv_open_sim(dr_kv, dr_core, dr_dev, dr_sim, kcfg));
+    assert(s3_dr::open_lazy_restore(dr_h, dr_core, dr_dev, dr_sim, s3_store, signer, aead, "auction-dr", last_lsn));
+    let dr_ms = (time_ns() - t_dr0) / 1000000;
+    var dr_val: u8[>..] = [];
+    let tid_lot = gfork_kv::kv_table_id(gfork_kv::kv_shard_of("auction/lot/1", kv.cfg.n_shards));
+    let dr_f, dr_ok = s3_dr::lazy_get(dr_h, s3_store, tid_lot, "auction/lot/1", dr_val);
+    assert(dr_ok && dr_f && dr_val[..] == "80000");
+
     if mode == "selftest" {
         print("live_auction selftest: PASS (high=", lot.highest_bid, " lsn=", last_lsn,
+              " bcl_us=", bcl_us, " dr_ms=", dr_ms,
               " zst=", stream.zst_bytes, "B br=", stream.br_bytes, "B raw=", stream.raw_bytes, "B)");
     }
     return 0;

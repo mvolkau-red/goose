@@ -261,6 +261,11 @@ trusted fn shared_mget<T>() -> linear SharedPage<T> {
     let raw = mget<SharedPage<T>>();
     return SharedPage<T> { handle: raw.handle, count: raw.count };
 }
+trusted fn shared_mpoll<T>() -> linear SharedPage<T>, bool {
+    let raw, ok = mpoll<SharedPage<T>>();
+    if !ok { return SharedPage<T> { handle: 0, count: 0 }, false; }
+    return SharedPage<T> { handle: raw.handle, count: raw.count }, true;
+}
 trusted fn shared_qput<T>(s: linear SharedPage<T>) -> bool {
     let raw = SharedPage<T> { handle: s.handle, count: s.count };
     let _ .= s;
@@ -286,6 +291,10 @@ trusted fn freeze_shared<T>(p: linear PageBuf<T>) -> linear SharedPage<T>, bool 
 trusted fn shared_clone<T>(s: const SharedPage<T>&) -> linear SharedPage<T> {
     let h = shared_page_clone_raw(s.handle);
     return SharedPage<T> { handle: h, count: if h != 0 { s.count } else { 0 } };
+}
+
+trusted fn shared_empty<T>() -> linear SharedPage<T> {
+    return SharedPage<T> { handle: 0, count: 0 };
 }
 
 trusted fn shared_release<T>(s: linear SharedPage<T>) {

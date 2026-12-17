@@ -9,19 +9,23 @@ import gzip;
 
 namespace sse;
 
-// Writes `text` split on LF/CRLF, prefixing every line with `prefix` and terminating with `\n`.
+// Writes `text` split on CRLF, bare CR, or LF (WHATWG EventSource §9.2.6), prefixing every line.
 fn write_prefixed_lines(out: u8[>..]&, prefix: const u8[:], text: const u8[:]) {
     var pos: i64 = 0;
     loop {
-        let rel = find_byte(text[pos..], '\n');
-        let nl = if rel < 0 { text.len } else { pos + rel };
-        var line_end = nl;
-        if line_end > pos && text[line_end - 1] == '\r' { line_end -= 1; }
+        var nl = text.len;
+        for i in pos..text.len {
+            if text[i] == '\n' || text[i] == '\r' { nl = i; break; }
+        }
         out.append(prefix);
-        if line_end > pos { out.append(text[pos..line_end]); }
+        if nl > pos { out.append(text[pos..nl]); }
         out.push('\n');
         if nl >= text.len { break; }
-        pos = nl + 1;
+        if text[nl] == '\r' && nl + 1 < text.len && text[nl + 1] == '\n' {
+            pos = nl + 2;
+        } else {
+            pos = nl + 1;
+        }
     }
 }
 
@@ -49,9 +53,11 @@ fn write_keepalive(out: u8[>..]&) {
 
 // ---- Datastar & dmax Hypermedia SSE Helpers ----
 
-fn datastar_patch_elements(out: u8[>..]&, elements_html: const u8[:],
-                           selector: const u8[:] = "", mode: const u8[:] = "", lsn: u64 = 0) {
-    out.append("event: datastar-patch-elements\n");
+fn patch_elements(out: u8[>..]&, elements_html: const u8[:],
+                  selector: const u8[:] = "", mode: const u8[:] = "", lsn: u64 = 0,
+                  event_name: const u8[:] = "datastar-patch-elements") {
+    assert(event_name.len > 0 && find_byte(event_name, '\r') < 0 && find_byte(event_name, '\n') < 0);
+    format(out, "event: ", event_name, "\n");
     if lsn > 0 { format(out, "id: ", lsn, "\n"); }
     if selector.len > 0 {
         assert(find_byte(selector, '\r') < 0 && find_byte(selector, '\n') < 0);
@@ -65,11 +71,51 @@ fn datastar_patch_elements(out: u8[>..]&, elements_html: const u8[:],
     out.push('\n');
 }
 
+fn datastar_patch_elements(out: u8[>..]&, elements_html: const u8[:],
+                           selector: const u8[:] = "", mode: const u8[:] = "", lsn: u64 = 0) {
+    patch_elements(out, elements_html, selector, mode, lsn, "datastar-patch-elements");
+}
+
 fn datastar_patch_signals(out: u8[>..]&, signals_json: const u8[:], only_if_missing: bool = false) {
     out.append("event: datastar-patch-signals\n");
     if only_if_missing { out.append("data: onlyIfMissing true\n"); }
     write_prefixed_lines(out, "data: signals ", signals_json);
     out.push('\n');
+}
+
+// Secret-safe zero-alloc typed signal patch (compile-time `#secret` barrier via `holds_note<T, "secret">`).
+// `json::encode<T>` emits single-line RFC 8259 JSON (all `\r`/`\n` escaped), avoiding any temp buffer!
+fn patch_signals<T>(out: u8[>..]&, val: const T&, only_if_missing: bool = false,
+                    event_name: const u8[:] = "datastar-patch-signals")
+    #requires !holds_note<T, "secret">, "sse::patch_signals refuses to serialize #secret types over SSE"
+{
+    assert(event_name.len > 0 && find_byte(event_name, '\r') < 0 && find_byte(event_name, '\n') < 0);
+    format(out, "event: ", event_name, "\n");
+    if only_if_missing { out.append("data: onlyIfMissing true\n"); }
+    out.append("data: signals ");
+    json::encode<T>(out, val);
+    out.append("\n\n");
+}
+
+// Protocol-agnostic typed BEDD signal decoder:
+//   - GET/HEAD/DELETE: decodes URL query param `param_name` (e.g. `?datastar=...` or `?dmax=...`)
+//   - POST/PUT/PATCH:  decodes JSON request body via strict (or partial) `json::decode<T>`.
+fn signals<T>(method: const u8[:], query: const u8[:], body: const u8[:],
+              out: T&, scratch: u8[>..]&,
+              param_name: const u8[:] = "datastar", strict: bool = true) -> bool {
+    if method == "GET" || method == "HEAD" || method == "DELETE" {
+        if query.len == 0 || query.len > 65536 { return false; }
+        scratch.clear();
+        if !http::query_param(query, param_name, scratch) { return false; }
+        let ok, _ = json::decode<T>(scratch[..], out, strict, !strict);
+        return ok;
+    }
+    if method == "POST" || method == "PUT" || method == "PATCH" {
+        if body.len == 0 || body.len > 1048576 { return false; }
+        let ok, _ = json::decode<T>(body, out, strict, !strict);
+        return ok;
+    }
+    return false;
 }
 
 fn datastar_remove_elements(out: u8[>..]&, selector: const u8[:]) {
@@ -203,6 +249,18 @@ fn dmax_trigger(out: u8[>..]&, event_name: const u8[:], detail_json: const u8[:]
     json::format_escaped(payload, event_name);
     format(payload, "\",\"detail\":", detail_json, "}");
     write_event(out, "dmax-trigger", "", payload);
+}
+
+// Secret-safe zero-alloc typed dmax trigger (compile-time `#secret` barrier via `holds_note<T, "secret">`).
+// Both `json::format_escaped` and `json::encode<T>` emit single-line escaped JSON, avoiding temp allocations!
+fn dmax_trigger<T>(out: u8[>..]&, event_name: const u8[:], detail: const T&)
+    #requires !holds_note<T, "secret">, "sse::dmax_trigger refuses to serialize #secret types over SSE"
+{
+    out.append("event: dmax-trigger\ndata: {\"event\":\"");
+    json::format_escaped(out, event_name);
+    out.append("\",\"detail\":");
+    json::encode<T>(out, detail);
+    out.append("}\n\n");
 }
 
 // ---- Multi-tab Pub/Sub Hub with Bounded Queue Backpressure & Slow-Client Eviction ----

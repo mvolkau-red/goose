@@ -119,7 +119,7 @@ pure fn endpoint_host(ep: const u8[:]) -> const u8[:] {
     let auth = ep[start..trimmed_end];
     if auth.len == 0 { return ""; }
     for b in auth {
-        if b == '/' || b == '?' || b == '#' || b == '@' || b == ' ' || b == '\r' || b == '\n' {
+        if b <= 0x20 || b == 0x7F || b == '/' || b == '?' || b == '#' || b == '@' {
             return "";
         }
     }
@@ -174,6 +174,23 @@ pure fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
         if a[i] != b[i] { return a[i] < b[i]; }
     }
     return a.len < b.len;
+}
+
+// Derives AWS SigV4 signing key (`kSigning`) and zeroizes intermediate key material.
+fn sigv4_signing_key(secret_key: const u8[:], date_stamp: const u8[:],
+                     region: const u8[:], service: const u8[:]) -> u8[32] {
+    var k_init: u8[>..] = [];
+    k_init.append("AWS4");
+    k_init.append(secret_key);
+    var k_date = crypto::hmac_sha256(k_init[..], date_stamp);
+    secure_zero(k_init[..]);
+    var k_region = crypto::hmac_sha256(k_date[..], region);
+    secure_zero(k_date[..]);
+    var k_service = crypto::hmac_sha256(k_region[..], service);
+    secure_zero(k_region[..]);
+    let k_signing = crypto::hmac_sha256(k_service[..], "aws4_request");
+    secure_zero(k_service[..]);
+    return k_signing;
 }
 
 // Computes AWS Signature Version 4 `Authorization` header value (sorts all canonical headers alphabetically
@@ -267,14 +284,9 @@ fn sigv4_authorization(method: const u8[:], canonical_uri: const u8[:], canonica
     sts.push('\n');
     sts.append(canon_hash[..]);
 
-    var k_init: u8[>..] = [];
-    k_init.append("AWS4");
-    k_init.append(secret_key);
-    let k_date = crypto::hmac_sha256(k_init[..], date_stamp);
-    let k_region = crypto::hmac_sha256(k_date[..], region);
-    let k_service = crypto::hmac_sha256(k_region[..], service);
-    let k_signing = crypto::hmac_sha256(k_service[..], "aws4_request");
+    var k_signing = sigv4_signing_key(secret_key, date_stamp, region, service);
     let sig = crypto::hmac_sha256(k_signing[..], sts[..]);
+    secure_zero(k_signing[..]);
 
     var sig_hex: u8[>..] = [];
     crypto::to_hex(sig[..], sig_hex);
@@ -287,6 +299,119 @@ fn sigv4_authorization(method: const u8[:], canonical_uri: const u8[:], canonica
     auth_out.append(signed_hdrs[..]);
     auth_out.append(", Signature=");
     auth_out.append(sig_hex[..]);
+}
+
+// Stage 37C: AWS SigV4 Query-String Presigned URL (`GET` / `PUT`) over `S3Config`.
+// Bounded `expires_sec` in `1..604800` (7-day AWS max), origin-pinned via `endpoint_host`,
+// and optionally signs exact `content-length` on `PUT` (`content_length > 0`) for bounded uploads!
+const MAX_PRESIGN_EXPIRES: i64 = 604800;
+const MAX_PRESIGN_WALL_SEC: i64 = 253402300799; // 9999-12-31T23:59:59Z
+
+pure fn has_ctrl_byte(s: const u8[:]) -> bool {
+    for b in s { if b < 0x20 || b == 0x7F { return true; } }
+    return false;
+}
+
+pure fn has_dot_segment(k: const u8[:]) -> bool {
+    var pos: i64 = 0;
+    while pos <= k.len {
+        var end = pos;
+        while end < k.len && k[end] != '/' { end += 1; }
+        let seg = k[pos..end];
+        if seg == "." || seg == ".." { return true; }
+        if end >= k.len { break; }
+        pos = end + 1;
+    }
+    return false;
+}
+
+fn presign_url(cfg: const S3Config&, method: const u8[:], key: const u8[:],
+               now: time::WallSec, expires_sec: i64, content_length: i64,
+               url_out: u8[>..]&) -> bool {
+    url_out.clear();
+    if method != "GET" && method != "PUT" && method != "HEAD" && method != "DELETE" { return false; }
+    if now.sec < 0 || now.sec > MAX_PRESIGN_WALL_SEC { return false; }
+    if expires_sec < 1 || expires_sec > MAX_PRESIGN_EXPIRES || content_length < 0 { return false; }
+    if key.len == 0 || cfg.bucket.len == 0 || cfg.region.len == 0 ||
+       cfg.access_key.len == 0 || cfg.secret_key.len == 0 { return false; }
+    if has_ctrl_byte(cfg.endpoint[..]) || has_ctrl_byte(key) || has_ctrl_byte(cfg.bucket[..]) ||
+       has_ctrl_byte(cfg.region[..]) || has_ctrl_byte(cfg.access_key[..]) ||
+       has_ctrl_byte(cfg.session_token[..]) { return false; }
+    let host_raw = endpoint_host(cfg.endpoint[..]);
+    if host_raw.len == 0 { return false; }
+    var host_lc: u8[>..] = [];
+    for b in host_raw { host_lc.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }); }
+
+    var ep_base = cfg.endpoint[..];
+    while ep_base.len > 0 && ep_base[ep_base.len - 1] == '/' { ep_base = ep_base[..ep_base.len - 1]; }
+
+    var canon_uri: u8[>..] = [];
+    canon_uri.push('/');
+    uri_encode(cfg.bucket[..], true, canon_uri);
+    canon_uri.push('/');
+    var k_trim = key;
+    while k_trim.len > 0 && k_trim[0] == '/' { k_trim = k_trim[1..]; }
+    if k_trim.len == 0 || has_dot_segment(k_trim) { return false; }
+    uri_encode(k_trim, false, canon_uri);
+
+    var amz_date: u8[>..] = [];
+    var date_stamp: u8[>..] = [];
+    format_amz_dates(now, amz_date, date_stamp);
+
+    var scope: u8[>..] = [];
+    format(scope, date_stamp[..], "/", cfg.region[..], "/s3/aws4_request");
+    var cred_raw: u8[>..] = [];
+    format(cred_raw, cfg.access_key[..], "/", scope[..]);
+
+    let sign_cl = (method == "PUT" && content_length > 0);
+    let signed_hdrs: const u8[:] = if sign_cl { "content-length;host" } else { "host" };
+
+    // AWS SigV4 canonical query string (strictly sorted by query parameter name):
+    // X-Amz-Algorithm, X-Amz-Credential, X-Amz-Date, X-Amz-Expires, [X-Amz-Security-Token], X-Amz-SignedHeaders.
+    var canon_query: u8[>..] = [];
+    canon_query.append("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=");
+    uri_encode(cred_raw[..], true, canon_query);
+    format(canon_query, "&X-Amz-Date=", amz_date[..], "&X-Amz-Expires=", expires_sec);
+    if cfg.session_token.len > 0 {
+        canon_query.append("&X-Amz-Security-Token=");
+        uri_encode(cfg.session_token[..], true, canon_query);
+    }
+    canon_query.append("&X-Amz-SignedHeaders=");
+    uri_encode(signed_hdrs, true, canon_query);
+
+    var canon_hdrs: u8[>..] = [];
+    if sign_cl { format(canon_hdrs, "content-length:", content_length, "\n"); }
+    format(canon_hdrs, "host:", host_lc[..], "\n");
+
+    var canon_req: u8[>..] = [];
+    format(canon_req, method, "\n", canon_uri[..], "\n", canon_query[..], "\n",
+           canon_hdrs[..], "\n", signed_hdrs, "\nUNSIGNED-PAYLOAD");
+
+    var canon_hash: u8[>..] = [];
+    crypto::sha256_hex(canon_req[..], canon_hash);
+
+    var sts: u8[>..] = [];
+    format(sts, "AWS4-HMAC-SHA256\n", amz_date[..], "\n", scope[..], "\n", canon_hash[..]);
+
+    var k_signing = sigv4_signing_key(cfg.secret_key[..], date_stamp[..], cfg.region[..], "s3");
+    let sig = crypto::hmac_sha256(k_signing[..], sts[..]);
+    secure_zero(k_signing[..]);
+
+    var sig_hex: u8[>..] = [];
+    crypto::to_hex(sig[..], sig_hex);
+
+    format(url_out, ep_base, canon_uri[..], "?", canon_query[..], "&X-Amz-Signature=", sig_hex[..]);
+    return true;
+}
+
+fn presign_get(cfg: const S3Config&, key: const u8[:], now: time::WallSec,
+               expires_sec: i64, url_out: u8[>..]&) -> bool {
+    return presign_url(cfg, "GET", key, now, expires_sec, 0, url_out);
+}
+
+fn presign_put(cfg: const S3Config&, key: const u8[:], now: time::WallSec,
+               expires_sec: i64, content_length: i64, url_out: u8[>..]&) -> bool {
+    return presign_url(cfg, "PUT", key, now, expires_sec, content_length, url_out);
 }
 
 // Internal signed S3 HTTP request execution.

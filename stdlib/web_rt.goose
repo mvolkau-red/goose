@@ -625,6 +625,49 @@ fn send_streamed<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     http::end_response(bp, w);
 }
 
+// General protocol-agnostic BEDD SSE response (works for dmax, Datastar, HTMX, or custom SSE
+// over both HTTP/1.1 chunked `text/event-stream` and HTTP/2 DATA frames, preserving `X-Gfork-LSN`
+// and `Cache-Control: no-cache`!).
+fn send_sse<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&) {
+    if ctx.is_h2 {
+        http::abort_response(port);
+        ctx.h2_hblk.clear();
+        http::hpack_encode_response(ctx.h2_hblk, 200, "text/event-stream", -1);
+        http::hpack_encode_int(ctx.h2_hblk, 24, 4, 0); // static index 24 = cache-control
+        http::hpack_encode_str(ctx.h2_hblk, "no-cache");
+        if ctx.gfork_lsn > 0 {
+            var lsn_s: u8[>..] = [];
+            format(lsn_s, ctx.gfork_lsn);
+            http::hpack_encode_int(ctx.h2_hblk, 0, 4, 0);
+            http::hpack_encode_str(ctx.h2_hblk, "x-gfork-lsn");
+            http::hpack_encode_str(ctx.h2_hblk, lsn_s[..]);
+        }
+        http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS, ctx.h2_sid, ctx.h2_hblk);
+        ctx.h2_body.clear();
+        F(ctx.h2_body);
+        if ctx.h2_flow_on {
+            ctx.h2_has_body = true;
+        } else {
+            h2_write_data_frames(w, ctx.h2_sid, ctx.h2_body[..]);
+        }
+        return;
+    }
+    if ctx.gfork_lsn > 0 {
+        http::abort_response(port);
+        http::write_sse_headers_ext(w, http::ENC_NONE, ctx.gfork_lsn);
+        let cp = http::begin_chunk(w);
+        F(w);
+        http::end_chunk(cp, w);
+        http::write_chunk_end(w);
+        return;
+    }
+    let sp = http::start_sse_response(port, w);
+    let cp = http::begin_chunk(w);
+    F(w);
+    http::end_chunk(cp, w);
+    http::finish_stream(sp, w);
+}
+
 // Single-pass zero-copy dragrace Datastar SSE response (HTTP/1.1 chunked + HTTP/2 DATA).
 fn send_datastar(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&, next_count: i64) {
     if ctx.is_h2 {
@@ -745,6 +788,10 @@ fn datastar_count(c: Ctx&) -> i64, bool {
     return sse::datastar_parse_count(ctx_query(c), c.scratch);
 }
 
+fn signals<T>(c: Ctx&, out: T&, param_name: const u8[:] = "datastar", strict: bool = true) -> bool {
+    return sse::signals<T>(ctx_method(c), ctx_query(c), ctx_body(c), out, c.scratch, param_name, strict);
+}
+
 fn hash_password(c: Ctx&, pw: const u8[:], salt: const u8[:], iters: i64) -> const u8[:] {
     c.scratch.clear();
     crypto::password_hash(pw, salt, iters, c.scratch);
@@ -858,6 +905,10 @@ trusted fn json_query<F>(r: linear Ctx&, sql: const u8[:], status: i64 = 200) {
 trusted fn datastar(r: linear Ctx&, next_count: i64) {
     let port = http::open_response(r.conn_fd);
     send_datastar(r, port, r.wbuf, next_count);
+}
+trusted fn sse<F>(r: linear Ctx&) {
+    let port = http::open_response(r.conn_fd);
+    send_sse(r, port, r.wbuf) { out => F(out); };
 }
 trusted fn db_write(r: linear Ctx&, sql: const u8[:], p1: const u8[:], p2: const u8[:], p3: const u8[:]) {
     let port = http::open_response(r.conn_fd);

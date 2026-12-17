@@ -11,7 +11,7 @@
 //   - Z3-verified Conduit `#policy`: `GET /api/articles` = `AlwaysAllow` (0 ns), mutations = owner non-interference!
 namespace conduit_gfork;
 
-import std, json, html, sqlite, time, binary, crc32, gfork_records;
+import std, os, json, html, sqlite, time, binary, crc32, gfork_records;
 
 const TBL_ARTICLES:  u8 = 1;
 const TBL_FAVORITES: u8 = 2;
@@ -79,6 +79,8 @@ soa struct CommentHotRow {
 struct FlatWal {
     lsn:      u64     = 0,
     last_crc: u32     = 0,
+    epoch:    u64     = 0,
+    base_crc: u32     = 0,
     frames:   u8[>..] = [],
 }
 
@@ -122,8 +124,13 @@ fn reset() {
 
 fn wal_append_frame(tbl: u8, pk: i64, payload: const u8[:]) {
     G_WAL.lsn += 1;
-    // Rotate in-memory ring when > 4 MiB so unbounded load tests stay O(1) RAM.
-    if G_WAL.frames.len > 4194304 { G_WAL.frames.clear(); }
+    // Rotate in-memory ring when > 4 MiB, advancing `epoch` and latching `base_crc` so
+    // `wal_broadcast_shared` detects rotation cleanly instead of slicing mid-frame!
+    if G_WAL.frames.len > 4194304 {
+        G_WAL.frames.clear();
+        G_WAL.epoch += 1;
+        G_WAL.base_crc = G_WAL.last_crc;
+    }
     var hdr: u8[21] = [0; 21];
     binary::put_u64le(hdr[..], 0, G_WAL.lsn);
     hdr[8] = tbl;
@@ -487,11 +494,13 @@ fn exec_comment_row(urow: i32, slug: const u8[:], cbody: const u8[:],
         id: cid, article_id: aid, author_row: urow, body_h: bh, created_h: ch, updated_h: ch,
     });
     var rec: u8[>..] = [];
-    var hdr: u8[24] = [0; 24];
+    var hdr: u8[28] = [0; 28];
     binary::put_u64le(hdr[..], 0, cid as! u64);
     binary::put_u64le(hdr[..], 8, aid as! u64);
     binary::put_u64le(hdr[..], 16, G_USERS[urow].id as! u64);
+    binary::put_u32le(hdr[..], 24, ts_buf.len as! u32);
     rec.append(hdr[..]);
+    rec.append(ts_buf[..]);
     rec.append(cbody);
     wal_append_frame(TBL_COMMENTS, cid, rec[..]);
 
@@ -526,7 +535,8 @@ fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
     let title_h = gfork_records::arena_put(G_HOT_ARENA, title);
     let desc_h = gfork_records::arena_put(G_HOT_ARENA, desc);
     let body_h = gfork_records::arena_put(G_COLD_ARENA, body);
-    let cr_h = gfork_records::arena_put(G_HOT_ARENA, "2026-01-01T00:00:00.000Z");
+    let cr_ts: const u8[:] = "2026-01-01T00:00:00.000Z";
+    let cr_h = gfork_records::arena_put(G_HOT_ARENA, cr_ts);
     let row = G_ARTICLES.len as! i32;
     G_ARTICLES.push(ArticleHotRow {
         id: id, author_row: arow_u, slug_h: slug_h, title_h: title_h, desc_h: desc_h,
@@ -534,7 +544,23 @@ fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
     });
     gfork_records::str_idx_put(G_ART_BY_SLUG, G_HOT_ARENA, slug_h, row);
     gfork_records::order_insert(G_ART_ORD, G_HOT_ARENA, cr_h, id, row);
-    wal_append_frame(TBL_ARTICLES, id, slug);
+    // Encode full article fields in `TBL_ARTICLES` WAL frame so worker replicas stay 100% identical!
+    var arec: u8[>..] = [];
+    var ahdr: u8[36] = [0; 36];
+    binary::put_u64le(ahdr[..], 0, id as! u64);
+    binary::put_u64le(ahdr[..], 8, author_id as! u64);
+    binary::put_u32le(ahdr[..], 16, slug.len as! u32);
+    binary::put_u32le(ahdr[..], 20, title.len as! u32);
+    binary::put_u32le(ahdr[..], 24, desc.len as! u32);
+    binary::put_u32le(ahdr[..], 28, body.len as! u32);
+    binary::put_u32le(ahdr[..], 32, cr_ts.len as! u32);
+    arec.append(ahdr[..]);
+    arec.append(slug);
+    arec.append(title);
+    arec.append(desc);
+    arec.append(body);
+    arec.append(cr_ts);
+    wal_append_frame(TBL_ARTICLES, id, arec[..]);
     format(out, "{\"ok\":true,\"id\":", id, "}");
     return 201;
 }
@@ -560,4 +586,225 @@ fn render_ssr_articles(w: u8[>..]&) {
         i -= 1;
     }
     w.append("</ul></section></body></html>");
+}
+
+// ============================================================================
+// 6. Stage 37C: In-Process O(Delta) `SharedPage<u8>` WAL Replication (`--workers 4`)
+// ============================================================================
+// Broadcasts newly appended CRC32C-chained `FlatWal` frames to worker replicas via ONE frozen
+// `os::SharedPage<u8>` (O(1) refcount clone per worker, 0 full-table copy, 0 ABA/UAF races!).
+const WAL_SHARED_HDR: i64 = 16; // `[u32le start_crc][u32le reserved][u64le pay_len][frames...]`
+
+fn wal_pack_shared(from_off: i64, start_crc: u32) -> linear SharedPage<u8>, bool {
+    if from_off < 0 || from_off >= G_WAL.frames.len { return shared_empty<u8>(), false; }
+    let raw = G_WAL.frames[from_off..];
+    var pg, ok_a = page_alloc<u8>(WAL_SHARED_HDR + raw.len);
+    if !ok_a {
+        page_free(pg);
+        return shared_empty<u8>(), false;
+    }
+    var hdr: u8[16] = [0; 16];
+    binary::put_u32le(hdr[..], 0, start_crc);
+    binary::put_u32le(hdr[..], 4, 0);
+    binary::put_u64le(hdr[..], 8, raw.len as! u64);
+    let ok = page_write_bytes(pg, 0, hdr[..]) && page_write_bytes(pg, WAL_SHARED_HDR, raw);
+    if !ok {
+        page_free(pg);
+        return shared_empty<u8>(), false;
+    }
+    let sp, ok_f = freeze_shared<u8>(pg);
+    return sp, ok_f;
+}
+
+// Two-phase CRC32C-verified apply of one `SharedPage<u8>` WAL delta chunk to this worker's slabs.
+// Enforces overflow-safe framing, exact `start_crc`/`lsn` contiguity (with idempotent duplicate
+// skip on retry), and complete `TBL_ARTICLES`/`TBL_FAVORITES`/`TBL_COMMENTS` replay!
+fn wal_apply_shared_page(page: linear SharedPage<u8>) -> i64, bool {
+    defer shared_release(page);
+    let nbytes = shared_bytes(page);
+    if nbytes < WAL_SHARED_HDR { return 0, false; }
+    var hdr: u8[16] = [0; 16];
+    if !shared_read_bytes(page, 0, hdr[..]) { return 0, false; }
+    let start_crc = binary::u32le(hdr[..], 0);
+    let pay_u     = binary::u64le(hdr[..], 8);
+    if pay_u == 0 || pay_u > ((nbytes - WAL_SHARED_HDR) as! u64) { return 0, false; }
+    let pay_len = pay_u as! i64;
+    var raw: u8[>..] = [];
+    raw.resize(pay_len, 0);
+    if !shared_read_bytes(page, WAL_SHARED_HDR, raw[..]) { return 0, false; }
+
+    // Phase 1: verify complete CRC32C chain, known table/length bounds, and strict LSN contiguity.
+    var c = start_crc;
+    var off: i64 = 0;
+    var first_lsn: u64 = 0;
+    var last_lsn:  u64 = 0;
+    var prev_lsn:  u64 = 0;
+    var has_prev = false;
+    var resume_off: i64 = -1;
+    while off < raw.len {
+        if raw.len - off < 25 { return 0, false; }
+        let lsn  = binary::u64le(raw[..], off);
+        let tbl  = raw[off + 8];
+        let plen = binary::u32le(raw[..], off + 17) as i64;
+        if plen < 0 || plen > raw.len - off - 25 { return 0, false; }
+        let flen = 21 + plen + 4;
+        c = crc32::crc32c_update(c, raw[off..off + 21 + plen]);
+        let stored_crc = binary::u32le(raw[..], off + 21 + plen);
+        if c != stored_crc { return 0, false; }
+        if !has_prev { first_lsn = lsn; }
+        else if lsn != prev_lsn + 1 { return 0, false; }
+        // Validate frame payload shape per table fail-closed before mutating slabs!
+        if tbl == TBL_FAVORITES {
+            if plen != 16 { return 0, false; }
+        } else if tbl == TBL_COMMENTS {
+            if plen < 28 { return 0, false; }
+            let tlen = binary::u32le(raw[..], off + 21 + 24) as i64;
+            if tlen < 0 || tlen > plen - 28 { return 0, false; }
+        } else if tbl == TBL_ARTICLES {
+            if plen < 36 { return 0, false; }
+            let sl = binary::u32le(raw[..], off + 21 + 16) as i64;
+            let tl = binary::u32le(raw[..], off + 21 + 20) as i64;
+            let dl = binary::u32le(raw[..], off + 21 + 24) as i64;
+            let bl = binary::u32le(raw[..], off + 21 + 28) as i64;
+            let cl = binary::u32le(raw[..], off + 21 + 32) as i64;
+            if sl < 0 || tl < 0 || dl < 0 || bl < 0 || cl < 0 ||
+               sl + tl + dl + bl + cl != plen - 36 { return 0, false; }
+        } else {
+            return 0, false;
+        }
+        if lsn == G_WAL.lsn && c == G_WAL.last_crc {
+            resume_off = off + flen;
+        }
+        prev_lsn = lsn;
+        last_lsn = lsn;
+        has_prev = true;
+        off += flen;
+    }
+    if !has_prev { return 0, false; }
+    // Idempotent duplicate skip (partial-broadcast retry): never clobber `G_WAL.last_crc`!
+    if last_lsn <= G_WAL.lsn { return 0, true; }
+    // Overlapping superset retry (new writes arrived after partial broadcast): verify chain matched `G_WAL.last_crc`!
+    var apply_start: i64 = 0;
+    if first_lsn <= G_WAL.lsn {
+        if resume_off <= 0 { return 0, false; }
+        apply_start = resume_off;
+    } else if first_lsn != G_WAL.lsn + 1 || start_crc != G_WAL.last_crc {
+        // Strict contiguity: reject gapped or mismatched-chain chunks before mutating state!
+        return 0, false;
+    }
+
+    // Phase 2: apply verified frames to this worker's in-memory Hot/Cold slabs.
+    var applied: i64 = 0;
+    off = apply_start;
+    while off < raw.len {
+        let lsn  = binary::u64le(raw[..], off);
+        let tbl  = raw[off + 8];
+        let plen = binary::u32le(raw[..], off + 17) as i64;
+        let pay  = raw[off + 21..off + 21 + plen];
+        if tbl == TBL_FAVORITES {
+            let uid = binary::u64le(pay, 0) as i64;
+            let aid = binary::u64le(pay, 8) as i64;
+            let urow = gfork_records::i64_idx_get(G_USER_BY_ID, uid);
+            var arow: i32 = -1;
+            for ai in 0..G_ARTICLES.len {
+                if G_ARTICLES[ai].id == aid { arow = ai as! i32; break; }
+            }
+            if urow >= 0 && arow >= 0 {
+                let _ = gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow);
+            }
+        } else if tbl == TBL_COMMENTS {
+            let cid  = binary::u64le(pay, 0) as i64;
+            let aid  = binary::u64le(pay, 8) as i64;
+            let uid  = binary::u64le(pay, 16) as i64;
+            let tlen = binary::u32le(pay, 24) as i64;
+            let urow = gfork_records::i64_idx_get(G_USER_BY_ID, uid);
+            if urow >= 0 {
+                let ts_s = pay[28..28 + tlen];
+                let cb_s = pay[28 + tlen..];
+                let bh = gfork_records::arena_put(G_COLD_ARENA, cb_s);
+                let ch = gfork_records::arena_put(G_HOT_ARENA, ts_s);
+                G_COMMENTS.push(CommentHotRow {
+                    id: cid, article_id: aid, author_row: urow, body_h: bh, created_h: ch, updated_h: ch,
+                });
+                if cid >= G_NEXT_CMT_ID { G_NEXT_CMT_ID = cid + 1; }
+            }
+        } else if tbl == TBL_ARTICLES {
+            let id   = binary::u64le(pay, 0) as i64;
+            let auid = binary::u64le(pay, 8) as i64;
+            let sl   = binary::u32le(pay, 16) as i64;
+            let tl   = binary::u32le(pay, 20) as i64;
+            let dl   = binary::u32le(pay, 24) as i64;
+            let bl   = binary::u32le(pay, 28) as i64;
+            let cl   = binary::u32le(pay, 32) as i64;
+            let arow_u = gfork_records::i64_idx_get(G_USER_BY_ID, auid);
+            var p: i64 = 36;
+            let slug  = pay[p..p + sl]; p += sl;
+            let title = pay[p..p + tl]; p += tl;
+            let desc  = pay[p..p + dl]; p += dl;
+            let body  = pay[p..p + bl]; p += bl;
+            let cr_ts = pay[p..p + cl];
+            if arow_u >= 0 && lookup_article_row(slug) < 0 {
+                let slug_h  = gfork_records::arena_put(G_HOT_ARENA, slug);
+                let title_h = gfork_records::arena_put(G_HOT_ARENA, title);
+                let desc_h  = gfork_records::arena_put(G_HOT_ARENA, desc);
+                let body_h  = gfork_records::arena_put(G_COLD_ARENA, body);
+                let cr_h    = gfork_records::arena_put(G_HOT_ARENA, cr_ts);
+                let row = G_ARTICLES.len as! i32;
+                G_ARTICLES.push(ArticleHotRow {
+                    id: id, author_row: arow_u, slug_h: slug_h, title_h: title_h, desc_h: desc_h,
+                    body_h: body_h, created_h: cr_h, updated_h: cr_h, tag_off: 0, tag_len: 0,
+                });
+                gfork_records::str_idx_put(G_ART_BY_SLUG, G_HOT_ARENA, slug_h, row);
+                gfork_records::order_insert(G_ART_ORD, G_HOT_ARENA, cr_h, id, row);
+                if id >= G_NEXT_ART_ID { G_NEXT_ART_ID = id + 1; }
+            }
+        }
+        G_WAL.lsn = lsn;
+        applied += 1;
+        off += 21 + plen + 4;
+    }
+    G_WAL.last_crc = c;
+    return applied, true;
+}
+
+#if TARGET_OS != "wasi" {
+// Broadcasts newly appended `G_WAL` frames via ONE frozen `SharedPage<u8>`.
+// Tracks `(from_epoch, from_off, from_crc)` to handle 4 MiB ring rotation cleanly, and only
+// advances the cursor when ALL `worker_tids` accepted delivery (retries skip duplicates idempotently).
+fn wal_broadcast_shared(from_epoch: u64&, from_off: i64&, from_crc: u32&, worker_tids: const i64[:]) -> i64 {
+    if worker_tids.len == 0 { return 0; }
+    if from_epoch != G_WAL.epoch {
+        from_epoch = G_WAL.epoch;
+        from_off = 0;
+        from_crc = G_WAL.base_crc;
+    }
+    if from_off < 0 || from_off >= G_WAL.frames.len { return 0; }
+    let sp, ok = wal_pack_shared(from_off, from_crc);
+    defer shared_release(sp);
+    if !ok { return 0; }
+    var sent: i64 = 0;
+    for tid in worker_tids {
+        let c = shared_clone(sp);
+        if shared_bytes(c) == 0 { shared_release(c); continue; }
+        if shared_mput(tid, c) { sent += 1; }
+    }
+    if sent == worker_tids.len {
+        from_off = G_WAL.frames.len;
+        from_crc = G_WAL.last_crc;
+    }
+    return sent;
+}
+
+fn wal_drain_shared(max_pages: i64 = 64) -> i64, bool {
+    var total: i64 = 0;
+    let lim = if max_pages < 1 { 1 } else { max_pages };
+    for _ in 0..lim {
+        let pg, ok = shared_mpoll<u8>();
+        if !ok { shared_release(pg); break; }
+        let n, ok_a = wal_apply_shared_page(pg);
+        if !ok_a { return total, false; }
+        total += n;
+    }
+    return total, true;
+}
 }
