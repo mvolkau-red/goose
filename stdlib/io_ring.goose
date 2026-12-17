@@ -29,6 +29,7 @@ enum Op {
     Close         { slot: i64, gen: i64 },
     FileRead      { fd: i64, offset: i64, len: i64, tag: i64 },
     FileWrite     { fd: i64, offset: i64, data: const u8[:], tag: i64 },
+    FileWriteSync { fd: i64, offset: i64, data: const u8[:], datasync: bool, write_tag: i64, fsync_tag: i64 },
     FileFsync     { fd: i64, datasync: bool, tag: i64 },
     Timeout       { timeout_ms: i64, tag: i64 },
 }
@@ -144,6 +145,9 @@ fn submit_file_read(h: i64, fd: i64, offset: i64, len: i64, tag: i64) -> bool =
     http_io::ior_submit_file_read(h, fd, offset, len, tag);
 fn submit_file_write(h: i64, fd: i64, offset: i64, data: const u8[:], tag: i64) -> bool =
     http_io::ior_submit_file_write(h, fd, offset, data, tag);
+fn submit_file_write_sync(h: i64, fd: i64, offset: i64, data: const u8[:], datasync: bool,
+                          write_tag: i64, fsync_tag: i64) -> bool =
+    http_io::ior_submit_file_write_sync(h, fd, offset, data, datasync, write_tag, fsync_tag);
 fn submit_file_fsync(h: i64, fd: i64, datasync: bool, tag: i64) -> bool =
     http_io::ior_submit_file_fsync(h, fd, datasync, tag);
 fn submit_timeout(h: i64, timeout_ms: i64, tag: i64) -> bool =
@@ -158,6 +162,7 @@ fn submit(h: i64, op: Op) -> bool {
         .Close(c)         => { submit_close(h, c.slot, c.gen); true },
         .FileRead(f)      => submit_file_read(h, f.fd, f.offset, f.len, f.tag),
         .FileWrite(f)     => submit_file_write(h, f.fd, f.offset, f.data, f.tag),
+        .FileWriteSync(f) => submit_file_write_sync(h, f.fd, f.offset, f.data, f.datasync, f.write_tag, f.fsync_tag),
         .FileFsync(f)     => submit_file_fsync(h, f.fd, f.datasync, f.tag),
         .Timeout(t)       => submit_timeout(h, t.timeout_ms, t.tag),
     };

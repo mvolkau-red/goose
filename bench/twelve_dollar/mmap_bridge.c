@@ -78,6 +78,16 @@ int64_t td_mmap_open(td_sl_u8 path) {
         free(m);
         return 0;
     }
+    // Only advise `.db` (not ephemeral `-wal` remaps that re-open on every write batch!).
+    int is_wal = path.len >= 4 && memcmp(path.data + path.len - 4, "-wal", 4) == 0;
+    if (!is_wal) {
+        (void)madvise(p, (size_t)st.st_size, MADV_WILLNEED);
+#ifdef MADV_HUGEPAGE
+        if (st.st_size >= 2 * 1024 * 1024) {
+            (void)madvise(p, (size_t)st.st_size, MADV_HUGEPAGE);
+        }
+#endif
+    }
     m->fd = fd;
     m->base = (const uint8_t *)p;
     m->len = (int64_t)st.st_size;
@@ -114,6 +124,46 @@ uint8_t td_mmap_read(int64_t h, int64_t off, td_sl_u8 dst) {
     if (!dst.data) return 0;
     memcpy((uint8_t *)dst.data, m->base + off, (size_t)dst.len);
     return 1;
+}
+
+// Bounds-checked zero-copy scalar & varint readers into the mapped region (0 4 KiB page copies per B-tree hop!).
+int64_t td_mmap_u16be(int64_t h, int64_t off) {
+    if (h == 0 || off < 0) return -1;
+    const td_mmap_t *m = (const td_mmap_t *)(uintptr_t)h;
+    if (off > m->len || m->len - off < 2) return -1;
+    const uint8_t *p = m->base + off;
+    return ((int64_t)p[0] << 8) | (int64_t)p[1];
+}
+
+int64_t td_mmap_u32be(int64_t h, int64_t off) {
+    if (h == 0 || off < 0) return -1;
+    const td_mmap_t *m = (const td_mmap_t *)(uintptr_t)h;
+    if (off > m->len || m->len - off < 4) return -1;
+    const uint8_t *p = m->base + off;
+    return ((int64_t)p[0] << 24) | ((int64_t)p[1] << 16) | ((int64_t)p[2] << 8) | (int64_t)p[3];
+}
+
+int64_t td_mmap_varint(int64_t h, int64_t off, int64_t end_off, int64_t *out_val) {
+    if (h == 0 || off < 0 || !out_val) return 0;
+    const td_mmap_t *m = (const td_mmap_t *)(uintptr_t)h;
+    int64_t lim = end_off < m->len ? end_off : m->len;
+    if (off >= lim) return 0;
+    const uint8_t *p = m->base + off;
+    int64_t avail = lim - off;
+    uint64_t v = 0;
+    for (int64_t i = 0; i < 8; i++) {
+        if (i >= avail) return 0;
+        uint8_t byte = p[i];
+        v = (v << 7) | (uint64_t)(byte & 0x7Fu);
+        if ((byte & 0x80u) == 0) {
+            *out_val = (int64_t)v;
+            return i + 1;
+        }
+    }
+    if (avail < 9) return 0;
+    v = (v << 8) | (uint64_t)p[8];
+    *out_val = (int64_t)v;
+    return 9;
 }
 
 int64_t td_mmap_file_size(td_sl_u8 path) {

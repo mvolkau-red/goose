@@ -228,6 +228,13 @@ fn h2_drain_flow(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&, w: u8[>..]&
 // pre-response `WINDOW_UPDATE` credits), queueing any remainder up to `H2_MAX_PENDING_BYTES`.
 fn h2_write_data_flow(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&,
                       w: u8[>..]&, sid: u32, body: const u8[:], now_sec: u32) -> bool {
+    // O(1) direct DATA fast path when no pending flow entries exist and the entire body fits in 1 frame + peer windows!
+    if likely(fs.n_pending == 0 && body.len <= http::H2_MAX_FRAME_SIZE &&
+              body.len <= fs.conn_send_win && body.len <= fs.init_stream_win) {
+        http::h2_write_frame(w, http::H2_DATA, http::H2_FLAG_END_STREAM, sid, body);
+        fs.conn_send_win -= body.len;
+        return true;
+    }
     var swin = fs.init_stream_win;
     for i in 0..(fs.n_pending as i64) {
         if fs.sids[i] == sid && fs.lens[i] == 0 && !fs.ends[i] {
@@ -362,6 +369,8 @@ root struct Ctx {
     h2_from_buf:  bool                          = false,
     h2_flow_on:   bool                          = false,
     h2_has_body:  bool                          = false,
+    h2_fast_win:  i64                           = -1,
+    h2_fast_sent: i64                           = 0,
     keep_alive:   bool                          = true,
     accept_enc:   u8                            = 0,
     enable_gz:    bool                          = false,
@@ -480,6 +489,14 @@ fn h2_reply_ctx(ctx: Ctx&, w: u8[>..]&, status: i64, ctype: const u8[:], body: c
         return;
     }
     h2_write_resp_headers(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body.len, enc, ctx.gfork_lsn);
+    // Zero-copy direct DATA fast path when `n_pending == 0` and body fits in 1 frame + peer send windows!
+    if likely(body.len <= ctx.h2_fast_win && body.len <= http::H2_MAX_FRAME_SIZE) {
+        http::h2_write_frame(w, http::H2_DATA, http::H2_FLAG_END_STREAM, ctx.h2_sid, body);
+        ctx.h2_fast_win -= body.len;
+        ctx.h2_fast_sent += body.len;
+        ctx.h2_has_body = false;
+        return;
+    }
     ctx.h2_body.clear();
     if body.len > 0 { ctx.h2_body.append(body); }
     ctx.h2_has_body = true;
@@ -1167,6 +1184,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_from_buf = false;
         ctx.h2_flow_on = true;
         ctx.h2_has_body = false;
+        ctx.h2_fast_win = if h2_pool.items[hi].flow.n_pending == 0 {
+            min(h2_pool.items[hi].flow.conn_send_win, h2_pool.items[hi].flow.init_stream_win)
+        } else { -1 };
+        ctx.h2_fast_sent = 0;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -1180,6 +1201,11 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         let p = ctx_path(ctx);
         dispatch_with_shedder(ctx, shed_on, shedder, p) { c => F(c); };
         ctx.h2_flow_on = false;
+        if ctx.h2_fast_sent > 0 {
+            h2_pool.items[hi].flow.conn_send_win -= ctx.h2_fast_sent;
+            ctx.h2_fast_sent = 0;
+        }
+        ctx.h2_fast_win = -1;
         var flow_ok = true;
         if ctx.h2_has_body {
             flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
@@ -1197,6 +1223,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_from_buf = true;
         ctx.h2_flow_on = true;
         ctx.h2_has_body = false;
+        ctx.h2_fast_win = if h2_pool.items[hi].flow.n_pending == 0 {
+            min(h2_pool.items[hi].flow.conn_send_win, h2_pool.items[hi].flow.init_stream_win)
+        } else { -1 };
+        ctx.h2_fast_sent = 0;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -1214,6 +1244,11 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
         ctx.h2_flow_on = false;
+        if ctx.h2_fast_sent > 0 {
+            h2_pool.items[hi].flow.conn_send_win -= ctx.h2_fast_sent;
+            ctx.h2_fast_sent = 0;
+        }
+        ctx.h2_fast_win = -1;
         var flow_ok = true;
         if ctx.h2_has_body {
             flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
@@ -1797,6 +1832,10 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.h2_from_buf = false;
         ctx.h2_flow_on = true;
         ctx.h2_has_body = false;
+        ctx.h2_fast_win = if h2_pool.items[hi].flow.n_pending == 0 {
+            min(h2_pool.items[hi].flow.conn_send_win, h2_pool.items[hi].flow.init_stream_win)
+        } else { -1 };
+        ctx.h2_fast_sent = 0;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -1810,6 +1849,11 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         let p = ctx_path(ctx);
         dispatch_with_shedder(ctx, shed_on, shedder, p) { c => F(c); };
         ctx.h2_flow_on = false;
+        if ctx.h2_fast_sent > 0 {
+            h2_pool.items[hi].flow.conn_send_win -= ctx.h2_fast_sent;
+            ctx.h2_fast_sent = 0;
+        }
+        ctx.h2_fast_win = -1;
         var flow_ok = true;
         if ctx.h2_has_body {
             flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
@@ -1827,6 +1871,10 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.h2_from_buf = true;
         ctx.h2_flow_on = true;
         ctx.h2_has_body = false;
+        ctx.h2_fast_win = if h2_pool.items[hi].flow.n_pending == 0 {
+            min(h2_pool.items[hi].flow.conn_send_win, h2_pool.items[hi].flow.init_stream_win)
+        } else { -1 };
+        ctx.h2_fast_sent = 0;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
         ctx.accept_enc = accept_enc;
@@ -1844,6 +1892,11 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
         ctx.h2_flow_on = false;
+        if ctx.h2_fast_sent > 0 {
+            h2_pool.items[hi].flow.conn_send_win -= ctx.h2_fast_sent;
+            ctx.h2_fast_sent = 0;
+        }
+        ctx.h2_fast_win = -1;
         var flow_ok = true;
         if ctx.h2_has_body {
             flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);

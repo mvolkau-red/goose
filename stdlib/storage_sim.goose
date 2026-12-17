@@ -198,6 +198,50 @@ fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
     return direct_wait_tag(d, io_ring::EV_FILE_FSYNC, tag, dummy, false);
 }
 
+// Linked single-syscall `WRITE_FIXED -> FDATASYNC` for `<= d.max_io_bytes` aligned blocks (Linux `IOSQE_IO_LINK`).
+fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync: bool = true) -> IoResult {
+    if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+    if data.len > d.max_io_bytes {
+        let wr = direct_write_block(d, offset, data);
+        if !io_ok(wr) { return wr; }
+        let fr = direct_fsync(d, datasync);
+        if !io_ok(fr) { return fr; }
+        return wr;
+    }
+    let wtag = d.next_tag;
+    let ftag = d.next_tag + 1;
+    d.next_tag += 2;
+    if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    var w_done = false;
+    var f_done = false;
+    var w_bytes: i64 = -1;
+    var f_ok = false;
+    for _ in 0..1024 {
+        if w_done && f_done { break; }
+        let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+        if evs < 0 { break; }
+        for k in 0..evs {
+            if d.ev_kinds[k] == io_ring::EV_FILE_WRITE && d.ev_slots[k] == wtag {
+                w_bytes = d.ev_lens[k];
+                w_done = true;
+            } else if d.ev_kinds[k] == io_ring::EV_FILE_FSYNC && d.ev_slots[k] == ftag {
+                f_ok = d.ev_lens[k] >= 0;
+                f_done = true;
+            } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
+                let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+                io_ring::release(lease);
+            }
+        }
+    }
+    if !w_done || !f_done || w_bytes != data.len || !f_ok {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    return IoResult { status: IoStatus.Ok, bytes: w_bytes };
+}
+
 // Multi-SQE pipelined batch write: submits up to `d.batch_cap` sector-aligned writes into `io_ring`
 // before reaping all completions in a single batch (`IORING_OP_WRITE_FIXED` on Linux!).
 // Fails closed (`IoStatus.Eio`) on any short write so truncated blocks can never silently succeed.

@@ -364,9 +364,12 @@ fn handle_comment(r: linear web_rt::Ctx&) {
             r.bytes(422, "application/json", "{\"errors\":{\"body\":[\"a comment needs a body\"]}}");
             return;
         }
-        var out: u8[>..] = [];
-        let code = conduit_gfork::exec_comment_row(urow, slug, cbody[..], "", out);
-        r.bytes(code, "application/json", out[..]);
+        let arow = conduit_gfork::lookup_article_row(slug);
+        if unlikely(arow < 0) {
+            r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
+            return;
+        }
+        r.json(200) { out => conduit_gfork::exec_comment_validated(urow, arow, cbody[..], "", out); };
         return;
     }
     // Load shadow store BEFORE any SQLite write so post-commit import can never double-count!
@@ -489,9 +492,17 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
             r.bytes(500, "application/json", "{\"errors\":{\"body\":[\"gfork_records load error\"]}}");
             return;
         }
-        var out: u8[>..] = [];
-        let code = conduit_gfork::exec_favorite(slug, tok, out);
-        r.bytes(code, "application/json", out[..]);
+        let urow = conduit_gfork::lookup_user_row(tok);
+        if unlikely(urow < 0) {
+            r.bytes(401, "application/json", "{\"errors\":{\"body\":[\"a token is needed\"]}}");
+            return;
+        }
+        let arow = conduit_gfork::lookup_article_row(slug);
+        if unlikely(arow < 0) {
+            r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
+            return;
+        }
+        r.json(200) { out => conduit_gfork::exec_favorite_rows(urow, arow, out); };
         return;
     }
     if eng == web_rt::DB_SHADOW && !ensure_gfork(r) {
@@ -584,9 +595,15 @@ fn handle_create_gfork(r: linear web_rt::Ctx&) {
     }
     r.next_seq += 1;
     let seq = r.next_seq;
-    var out: u8[>..] = [];
-    let code = conduit_gfork::exec_create_article(str("post-", seq)[..], "Benchmark Article", "bench", "WAL group-commit write", 1, out);
-    r.bytes(code, "application/json", out[..]);
+    let slug = str("post-", seq);
+    let arow_u = conduit_gfork::lookup_user_by_id(1);
+    if unlikely(arow_u < 0 || conduit_gfork::lookup_article_row(slug[..]) >= 0) {
+        r.bytes(500, "application/json", "{\"ok\":false,\"id\":0}");
+        return;
+    }
+    r.json(201) { out =>
+        conduit_gfork::exec_create_article_validated(arow_u, 1, slug[..], "Benchmark Article", "bench", "WAL group-commit write", out);
+    };
 }
 
 fn handle_create_shadow(r: linear web_rt::Ctx&) {

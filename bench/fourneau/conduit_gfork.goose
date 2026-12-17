@@ -100,6 +100,28 @@ var G_ART_BY_SLUG: gfork_records::StrIdx         = gfork_records::StrIdx { .. };
 var G_ART_ORD:     gfork_records::DescOrderIdx   = gfork_records::DescOrderIdx { .. };
 var G_FAVS:        gfork_records::JunctionStore  = gfork_records::JunctionStore { .. }; // dense `(urow + 1, arow)`
 var G_WAL:         FlatWal                       = FlatWal { .. };
+// Per-worker 1-second ISO-8601 prefix cache (`YYYY-MM-DDTHH:MM:SS.mmmZ`, 0 calendar div / 0 alloc on writes!).
+var G_ISO_SEC:     i64                           = 0;
+var G_ISO_BUF:     u8[20]                        = [0; 20];
+
+fn cached_iso_now(out: u8[24]&) {
+    let ns = time_ns();
+    let sec = div_euclid(ns, 1000000000);
+    let ms = (ns % 1000000000) / 1000000;
+    if unlikely(sec != G_ISO_SEC || G_ISO_BUF[0] == 0) {
+        var tmp: u8[>..] = [];
+        time::format_iso8601(tmp, sec * 1000000000, true);
+        if tmp.len >= 20 {
+            for k in 0..20 { G_ISO_BUF[k] = tmp[k]; }
+            G_ISO_SEC = sec;
+        }
+    }
+    for k in 0..20 { out[k] = G_ISO_BUF[k]; }
+    out[20] = ('0' + ((ms / 100) % 10)) as! u8;
+    out[21] = ('0' + ((ms / 10) % 10)) as! u8;
+    out[22] = ('0' + (ms % 10)) as! u8;
+    out[23] = 'Z';
+}
 
 fn is_loaded() -> bool { return G_LOADED; }
 
@@ -452,12 +474,8 @@ fn render_get(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
     return 200;
 }
 
-// `POST /api/articles/:slug/favorite` — idempotent bitmap insert + CRC32C WAL frame!
-fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
-    let urow = lookup_user_row(tok);
-    if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
-    let arow = lookup_article_row(slug);
-    if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
+// Zero-alloc favorite mutation + direct response stream when `urow` and `arow` are already validated.
+fn exec_favorite_rows(urow: i32, arow: i32, out: u8[>..]&) {
     let uid = G_USERS[urow].id;
     let aid = G_ARTICLES[arow].id;
     if gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow) {
@@ -469,27 +487,33 @@ fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
     out.append("{\"article\":");
     write_article_view(arow, true, urow, out);
     out.push('}');
+}
+
+// `POST /api/articles/:slug/favorite` — idempotent bitmap insert + CRC32C WAL frame!
+fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
+    let urow = lookup_user_row(tok);
+    if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
+    let arow = lookup_article_row(slug);
+    if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
+    exec_favorite_rows(urow, arow, out);
     return 200;
 }
 
-// `POST /api/articles/:slug/comments` using an already-resolved `urow` (avoids double lookup!).
-fn exec_comment_row(urow: i32, slug: const u8[:], cbody: const u8[:],
-                    override_ts: const u8[:], out: u8[>..]&) -> i64 {
-    if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
-    if unlikely(cbody.len == 0) { return write_err(out, 422, "a comment needs a body"); }
-    let arow = lookup_article_row(slug);
-    if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
+// Zero-alloc comment mutation + direct response stream when `urow`, `arow`, and `cbody` are already validated.
+fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
+                          override_ts: const u8[:], out: u8[>..]&) {
     let cid = G_NEXT_CMT_ID;
     G_NEXT_CMT_ID += 1;
     let aid = G_ARTICLES[arow].id;
-    var ts_buf: u8[>..] = [];
-    if override_ts.len > 0 {
-        ts_buf.append(override_ts);
+    var iso_stack: u8[24] = [0; 24];
+    let ts_slice: const u8[:] = if override_ts.len > 0 {
+        override_ts
     } else {
-        time::format_iso8601(ts_buf, time_ns(), true);
-    }
+        cached_iso_now(iso_stack);
+        iso_stack[..]
+    };
     let bh = gfork_records::arena_put(G_COLD_ARENA, cbody);
-    let ch = gfork_records::arena_put(G_HOT_ARENA, ts_buf[..]);
+    let ch = gfork_records::arena_put(G_HOT_ARENA, ts_slice);
     G_COMMENTS.push(CommentHotRow {
         id: cid, article_id: aid, author_row: urow, body_h: bh, created_h: ch, updated_h: ch,
     });
@@ -498,37 +522,41 @@ fn exec_comment_row(urow: i32, slug: const u8[:], cbody: const u8[:],
     binary::put_u64le(hdr[..], 0, cid as! u64);
     binary::put_u64le(hdr[..], 8, aid as! u64);
     binary::put_u64le(hdr[..], 16, G_USERS[urow].id as! u64);
-    binary::put_u32le(hdr[..], 24, ts_buf.len as! u32);
+    binary::put_u32le(hdr[..], 24, ts_slice.len as! u32);
     rec.append(hdr[..]);
-    rec.append(ts_buf[..]);
+    rec.append(ts_slice);
     rec.append(cbody);
     wal_append_frame(TBL_COMMENTS, cid, rec[..]);
 
     format(out, "{\"comment\":{\"id\":", cid, ",\"createdAt\":");
-    json::format_string(out, ts_buf[..]);
+    json::format_string(out, ts_slice);
     out.append(",\"updatedAt\":");
-    json::format_string(out, ts_buf[..]);
+    json::format_string(out, ts_slice);
     out.append(",\"body\":");
     json::format_string(out, cbody);
     out.append(",\"author\":");
     write_profile_view(urow, out);
     out.append("}}");
-    return 200;
 }
 
 fn exec_comment(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
                 override_ts: const u8[:], out: u8[>..]&) -> i64 {
-    return exec_comment_row(lookup_user_row(tok), slug, cbody, override_ts, out);
+    let urow = lookup_user_row(tok);
+    if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
+    if unlikely(cbody.len == 0) { return write_err(out, 422, "a comment needs a body"); }
+    let arow = lookup_article_row(slug);
+    if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
+    exec_comment_validated(urow, arow, cbody, override_ts, out);
+    return 200;
 }
 
-// `POST /api/articles` — enforces `UNIQUE(slug)` + inserts into Hot/Cold slabs + `DescOrderIdx` + CRC32C WAL!
-fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
-                       body: const u8[:], author_id: i64, out: u8[>..]&) -> i64 {
-    let arow_u = gfork_records::i64_idx_get(G_USER_BY_ID, author_id);
-    if arow_u < 0 || lookup_article_row(slug) >= 0 {
-        out.append("{\"ok\":false,\"id\":0}");
-        return 500;
-    }
+inline fn lookup_user_by_id(uid: i64) -> i32 {
+    return gfork_records::i64_idx_get(G_USER_BY_ID, uid);
+}
+
+// `POST /api/articles` fast path after pre-validating `arow_u >= 0` & unique `slug` (enables zero-alloc `r.json(201)`!).
+fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
+                                 desc: const u8[:], body: const u8[:], out: u8[>..]&) {
     let id = G_NEXT_ART_ID;
     G_NEXT_ART_ID += 1;
     let slug_h = gfork_records::arena_put(G_HOT_ARENA, slug);
@@ -562,6 +590,17 @@ fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
     arec.append(cr_ts);
     wal_append_frame(TBL_ARTICLES, id, arec[..]);
     format(out, "{\"ok\":true,\"id\":", id, "}");
+}
+
+// `POST /api/articles` — enforces `UNIQUE(slug)` + inserts into Hot/Cold slabs + `DescOrderIdx` + CRC32C WAL!
+fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
+                       body: const u8[:], author_id: i64, out: u8[>..]&) -> i64 {
+    let arow_u = lookup_user_by_id(author_id);
+    if arow_u < 0 || lookup_article_row(slug) >= 0 {
+        out.append("{\"ok\":false,\"id\":0}");
+        return 500;
+    }
+    exec_create_article_validated(arow_u, author_id, slug, title, desc, body, out);
     return 201;
 }
 

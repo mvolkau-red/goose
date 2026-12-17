@@ -404,6 +404,7 @@ fn wb_flush(wb: WriteBatch&, reader: td_mmap::MmapReader&, conns: const ConnSlot
     }
 
     if tx_ok {
+        td_mmap::notify_commit(reader);
         wb.batches_committed += 1;
         wb.ops_committed += n;
         wb.writes_since_ckpt += n;
@@ -686,6 +687,31 @@ fn run_selftest(db_path: const u8[:]) -> i64 {
         return 1;
     }
 
+    // 3b. Opt-in `sole_writer` + `notify_commit` zero-`stat(2)` mode parity!
+    td_mmap::set_sole_writer(r, true);
+    if !td_mmap::try_direct_list_posts_json(r, direct_out) || !td_mmap::sql_list_posts_json(r, sql_out)
+       || direct_out[..] != sql_out[..] || r.wal_dirty {
+        print("FAIL: sole_writer initial refresh parity mismatch");
+        return 1;
+    }
+    // Second clean GET with `wal_dirty == false` directly exercises the zero-`stat(2)` fast path!
+    if !td_mmap::try_direct_list_posts_json(r, direct_out) || direct_out[..] != sql_out[..] || r.wal_dirty {
+        print("FAIL: sole_writer zero-stat clean GET parity mismatch");
+        return 1;
+    }
+    let ok_sw, found_sw = td_mmap::try_direct_get_post_json(r, 2525, direct_out);
+    if !ok_sw || !found_sw || r.wal_dirty {
+        print("FAIL: sole_writer zero-stat clean GET /posts/2525 mismatch");
+        return 1;
+    }
+    let _ = sqlite::exec(wdb, "BEGIN IMMEDIATE; INSERT INTO posts(user_id, title, body, likes_count, created_at) VALUES (1, 'SoleWriter', 'ZeroStat', 0, 1999999999); COMMIT;");
+    td_mmap::notify_commit(r);
+    if !td_mmap::try_direct_list_posts_json(r, direct_out) || !td_mmap::sql_list_posts_json(r, sql_out)
+       || direct_out[..] != sql_out[..] || find_bytes(direct_out[..], "SoleWriter") < 0 || r.wal_dirty {
+        print("FAIL: sole_writer notify_commit parity mismatch");
+        return 1;
+    }
+
     // 4. HS256 JWT midstate verify (accepts int/string sub, rejects substring-spoofing & tampered sig)
     let jwt_key = crypto::hmac_sha256_key(JWT_SECRET);
     var tok: u8[>..] = [];
@@ -776,6 +802,8 @@ fn main() {
         write_stderr("twelve_dollar: failed to init MmapReader\n");
         exit(1);
     }
+    // Single-process sole writer -> 0 `stat(2)` per clean GET (refreshed on `wb_flush` via `notify_commit`).
+    td_mmap::set_sole_writer(reader, true);
     var wb = WriteBatch { .. };
     if !wb_init(wb, wdb) {
         write_stderr("twelve_dollar: failed to init WriteBatch\n");

@@ -17,6 +17,9 @@ extern fn mmap_open(path: const u8[:]) -> i64 = "td_mmap_open";
 extern fn mmap_close(h: i64) = "td_mmap_close";
 extern fn mmap_len(h: i64) -> i64 = "td_mmap_len";
 extern fn mmap_read(h: i64, off: i64, dst: u8[:]) -> bool = "td_mmap_read";
+extern fn mmap_u16be(h: i64, off: i64) -> i64 = "td_mmap_u16be";
+extern fn mmap_u32be(h: i64, off: i64) -> i64 = "td_mmap_u32be";
+extern fn mmap_varint(h: i64, off: i64, end_off: i64, out_val: i64&) -> i64 = "td_mmap_varint";
 extern fn mmap_file_size(path: const u8[:]) -> i64 = "td_mmap_file_size";
 
 // ---- Declarative Stage 32D `#bits` SQLite Big-Endian Binary Decoders ----------------------
@@ -180,9 +183,11 @@ root struct MmapReader {
     posts_idx_root:        i64  = 0,
     idx_direct_ok:         bool = false,
     idx_is_desc:           bool = true,
-    // 2-phase quiescent checkpoint coordination
+    // 2-phase quiescent checkpoint coordination & opt-in sole-writer fast path (0 `stat(2)`/GET)
     ckpt_in_progress:      i64  = 0,
     active_direct_readers: i64  = 0,
+    sole_writer:           bool = false,
+    wal_dirty:             bool = true,
     direct_hits:           i64  = 0,
     fallback_hits:         i64  = 0,
     ckpt_count:            i64  = 0,
@@ -308,9 +313,21 @@ fn remap_files(r: MmapReader&) -> bool {
     r.db_len = dlen;
     r.page_size = psz;
     r.schema_cookie = read_u32_be(hdr[..], 40);
+    r.wal_dirty = true;
 
     let _ = refresh_wal(r);
     return true;
+}
+
+// Opt-in sole-writer mode: when only this process mutates the SQLite DB, `notify_commit`
+// flags dirty WAL frames so clean GETs bypass `stat(2)` completely (`0 stat(2)/GET`).
+fn set_sole_writer(r: MmapReader&, enabled: bool) {
+    r.sole_writer = enabled;
+    r.wal_dirty = true;
+}
+
+fn notify_commit(r: MmapReader&) {
+    r.wal_dirty = true;
 }
 
 fn clear_wal_state(r: MmapReader&) {
@@ -330,6 +347,7 @@ fn clear_wal_state(r: MmapReader&) {
 
 // Re-maps `.db` if its on-disk size changed (e.g. external checkpoint extended `.db`).
 fn ensure_db_size_fresh(r: MmapReader&) -> bool {
+    if r.sole_writer && !r.wal_dirty { return true; }
     let cur_db = mmap_file_size(r.db_path[..]);
     if cur_db <= 0 { return false; }
     if cur_db != r.db_len {
@@ -341,6 +359,7 @@ fn ensure_db_size_fresh(r: MmapReader&) -> bool {
 // Incrementally scans newly appended committed WAL frames (validating salts + cumulative checksum).
 // If WAL salts changed or WAL shrank/disappeared, remaps `.db`/`-wal` cleanly.
 fn refresh_wal(r: MmapReader&) -> bool {
+    if r.sole_writer && !r.wal_dirty { return true; }
     let cur_sz = mmap_file_size(r.wal_path[..]);
     if cur_sz <= 32 {
         let had_wal = r.wal_map != 0 || r.wal_committed_frames > 0;
@@ -349,6 +368,7 @@ fn refresh_wal(r: MmapReader&) -> bool {
             let cur_db = mmap_file_size(r.db_path[..]);
             if cur_db != r.db_len { return false; }
         }
+        r.wal_dirty = false;
         return true;
     }
     var need_full = false;
@@ -432,6 +452,7 @@ fn refresh_wal(r: MmapReader&) -> bool {
             r.wal_scanned_off = off;
         }
     }
+    r.wal_dirty = false;
     return true;
 }
 
@@ -559,41 +580,46 @@ fn seqlock_valid(r: const MmapReader&, want_cookie: u32, want_s1: u32, want_s2: 
         if read_u32_be(sb[..], 0) != want_s1 || read_u32_be(sb[..], 4) != want_s2 {
             return false;
         }
-    } else {
+    } else if !r.sole_writer || r.wal_dirty {
         if mmap_file_size(r.wal_path[..]) > 32 { return false; }
     }
     return true;
 }
 
-// Loads 1-based SQLite page `pgno` into `out_page[0..4096]` (WAL overlay first, then `.db`),
-// strictly guarded against `mapped_len` (zero SIGBUS).
-fn read_page(r: const MmapReader&, pgno: i64, out_page: u8[4096]&) -> bool {
-    if pgno <= 0 || pgno > 2147483647 { return false; }
+// Resolves 1-based SQLite page `pgno` to `(map_handle, byte_offset)` (WAL overlay first, then `.db`),
+// strictly guarded against `mapped_len` (0 4 KiB page copies per B-tree hop, zero SIGBUS).
+inline fn page_loc(r: const MmapReader&, pgno: i64) -> i64, i64 {
+    if pgno <= 0 || pgno > 2147483647 { return 0, 0; }
     let wal_off = wal_ht_get(r, pgno as! u32);
     if wal_off >= 0 && r.wal_map != 0 {
-        return mmap_read(r.wal_map, wal_off, out_page[..]);
+        if wal_off + MAX_PAGE_SZ <= r.wal_len { return r.wal_map, wal_off; }
+        return 0, 0;
     }
-    if r.db_map == 0 { return false; }
+    if r.db_map == 0 { return 0, 0; }
     let db_off = (pgno - 1) * r.page_size;
-    return mmap_read(r.db_map, db_off, out_page[..]);
+    if db_off < 0 || db_off + MAX_PAGE_SZ > r.db_len { return 0, 0; }
+    return r.db_map, db_off;
 }
 
 // ---- SQLite B-Tree Table & Index Traversal ------------------------------------------------
 
 // Looks up `target_rowid` in a table B-tree rooted at `root_pgno`.
-// Copies the inline record payload into `payload_out` (returns `false` on overflow/not-found/error).
+// Copies ONLY the matched inline record payload into `payload_out` (0 4 KiB page copies per hop!).
 // Sets `found = true` iff the row exists (so caller distinguishes missing row vs fallback error!).
 fn btree_table_get(r: const MmapReader&, root_pgno: i64, target_rowid: i64,
                    payload_out: u8[>..]&, found: bool&) -> bool {
     found = false;
     if root_pgno <= 0 { return false; }
     var pgno = root_pgno;
-    var page: u8[4096] = [0; 4096];
+    var hdr_buf: u8[8] = [0; 8];
 
     for _ in 0..8 {
-        if !read_page(r, pgno, page) { return false; }
+        let mh, po = page_loc(r, pgno);
+        if mh == 0 { return false; }
+        let pe = po + MAX_PAGE_SZ;
         let hdr_off: i64 = if pgno == 1 { 100 } else { 0 };
-        let hdr = parse_btree_hdr(page[hdr_off..hdr_off + 8]);
+        if !mmap_read(mh, po + hdr_off, hdr_buf[..]) { return false; }
+        let hdr = parse_btree_hdr(hdr_buf[..]);
         let n_cells: i64 = hdr.cell_count;
 
         if hdr.page_type == 0x05 {
@@ -605,19 +631,21 @@ fn btree_table_get(r: const MmapReader&, root_pgno: i64, target_rowid: i64,
             var hi: i64 = n_cells;
             while lo < hi {
                 let mid = (lo + hi) >> 1;
-                let cell_off = read_u16_be(page[..], ptr_base + mid * 2);
+                let cell_off = mmap_u16be(mh, po + ptr_base + mid * 2);
                 if cell_off < ptr_end || cell_off + 5 > MAX_PAGE_SZ { return false; }
-                let key, klen = read_varint(page[..], cell_off + 4);
+                var key: i64 = 0;
+                let klen = mmap_varint(mh, po + cell_off + 4, pe, key);
                 if klen == 0 { return false; }
                 if target_rowid <= key { hi = mid; } else { lo = mid + 1; }
             }
             if lo < n_cells {
-                let cell_off = read_u16_be(page[..], ptr_base + lo * 2);
+                let cell_off = mmap_u16be(mh, po + ptr_base + lo * 2);
                 if cell_off < ptr_end || cell_off + 4 > MAX_PAGE_SZ { return false; }
-                pgno = read_u32_be(page[..], cell_off);
+                pgno = mmap_u32be(mh, po + cell_off);
             } else {
-                pgno = read_u32_be(page[..], hdr_off + 8);
+                pgno = mmap_u32be(mh, po + hdr_off + 8);
             }
+            if pgno <= 0 { return false; }
             continue;
         }
         if hdr.page_type == 0x0D {
@@ -629,11 +657,13 @@ fn btree_table_get(r: const MmapReader&, root_pgno: i64, target_rowid: i64,
             var hi: i64 = n_cells;
             while lo < hi {
                 let mid = (lo + hi) >> 1;
-                let cell_off = read_u16_be(page[..], ptr_base + mid * 2);
+                let cell_off = mmap_u16be(mh, po + ptr_base + mid * 2);
                 if cell_off < ptr_end || cell_off >= MAX_PAGE_SZ { return false; }
-                let plen, l1 = read_varint(page[..], cell_off);
+                var plen: i64 = 0;
+                let l1 = mmap_varint(mh, po + cell_off, pe, plen);
                 if l1 == 0 || plen < 0 { return false; }
-                let rowid, l2 = read_varint(page[..], cell_off + l1);
+                var rowid: i64 = 0;
+                let l2 = mmap_varint(mh, po + cell_off + l1, pe, rowid);
                 if l2 == 0 { return false; }
                 if rowid < target_rowid {
                     lo = mid + 1;
@@ -645,8 +675,8 @@ fn btree_table_get(r: const MmapReader&, root_pgno: i64, target_rowid: i64,
                     if plen > max_local { return false; } // Overflow -> clean sqlite3* fallback!
                     let p_start = cell_off + l1 + l2;
                     if p_start + plen > MAX_PAGE_SZ { return false; }
-                    payload_out.clear();
-                    payload_out.append(page[p_start..p_start + plen]);
+                    payload_out.resize(plen, 0);
+                    if !mmap_read(mh, po + p_start, payload_out[..]) { return false; }
                     found = true;
                     return true;
                 }
@@ -693,15 +723,19 @@ pure fn decode_col_i64(rec: const u8[:], st: i64, off: i64, len: i64) -> i64, bo
     return 0, false;
 }
 
-// Extracts the `id` (column 1, 0-based) from an index cell `(created_at, id, rowid)` in `posts_created_at_id_idx`.
-fn decode_idx_post_id(page: const u8[:], cell_off: i64, is_interior: bool) -> i64, bool {
+// Extracts the `id` (column 1, 0-based) from an index cell `(created_at, id, rowid)` in `posts_created_at_id_idx`
+// without copying the 4 KiB page!
+fn decode_idx_post_id(mh: i64, po: i64, cell_off: i64, is_interior: bool) -> i64, bool {
     let start = if is_interior { cell_off + 4 } else { cell_off };
     if start >= MAX_PAGE_SZ { return 0, false; }
-    let plen, l1 = read_varint(page, start);
+    var plen: i64 = 0;
+    let l1 = mmap_varint(mh, po + start, po + MAX_PAGE_SZ, plen);
     if l1 == 0 || plen <= 0 { return 0, false; }
     let max_local = ((MAX_PAGE_SZ - 12) * 64 / 255) - 23;
     if plen > max_local || start + l1 + plen > MAX_PAGE_SZ { return 0, false; }
-    let rec = page[start + l1..start + l1 + plen];
+    var rec_buf: u8[1024] = [0; 1024];
+    if !mmap_read(mh, po + start + l1, rec_buf[..plen]) { return 0, false; }
+    let rec = rec_buf[..plen];
     var cst: i64[8] = [0; 8];
     var cof: i64[8] = [0; 8];
     var cln: i64[8] = [0; 8];
@@ -720,7 +754,7 @@ fn btree_index_top_posts(r: const MmapReader&, limit: i64, out_ids: i64[>..]&) -
     var st_pgno: i64[16] = [0; 16];
     var st_idx:  i64[16] = [0; 16]; // next child/cell index to visit
     var sp:      i64     = 0;
-    var page:    u8[4096] = [0; 4096];
+    var hdr_buf: u8[8]   = [0; 8];
 
     st_pgno[0] = r.posts_idx_root;
     st_idx[0] = -1; // -1 means initialize on first visit
@@ -731,9 +765,11 @@ fn btree_index_top_posts(r: const MmapReader&, limit: i64, out_ids: i64[>..]&) -
         steps += 1;
         if steps > 1024 { return false; }
         let pgno = st_pgno[sp - 1];
-        if !read_page(r, pgno, page) { return false; }
+        let mh, po = page_loc(r, pgno);
+        if mh == 0 { return false; }
         let hdr_off: i64 = if pgno == 1 { 100 } else { 0 };
-        let hdr = parse_btree_hdr(page[hdr_off..hdr_off + 8]);
+        if !mmap_read(mh, po + hdr_off, hdr_buf[..]) { return false; }
+        let hdr = parse_btree_hdr(hdr_buf[..]);
         let n_cells: i64 = hdr.cell_count;
 
         if hdr.page_type == 0x0A {
@@ -744,18 +780,18 @@ fn btree_index_top_posts(r: const MmapReader&, limit: i64, out_ids: i64[>..]&) -
             if r.idx_is_desc {
                 for i in 0..n_cells {
                     if out_ids.len >= limit { break; }
-                    let co = read_u16_be(page[..], ptr_base + i * 2);
+                    let co = mmap_u16be(mh, po + ptr_base + i * 2);
                     if co < ptr_end { return false; }
-                    let pid, ok = decode_idx_post_id(page[..], co, false);
+                    let pid, ok = decode_idx_post_id(mh, po, co, false);
                     if !ok { return false; }
                     out_ids.push(pid);
                 }
             } else {
                 var i = n_cells - 1;
                 while i >= 0 && out_ids.len < limit {
-                    let co = read_u16_be(page[..], ptr_base + i * 2);
+                    let co = mmap_u16be(mh, po + ptr_base + i * 2);
                     if co < ptr_end { return false; }
-                    let pid, ok = decode_idx_post_id(page[..], co, false);
+                    let pid, ok = decode_idx_post_id(mh, po, co, false);
                     if !ok { return false; }
                     out_ids.push(pid);
                     i -= 1;
@@ -780,22 +816,22 @@ fn btree_index_top_posts(r: const MmapReader&, limit: i64, out_ids: i64[>..]&) -
                     st_idx[sp - 1] = idx + 1;
                     if k > n_cells { sp -= 1; continue; }
                     let child_pg: i64 = if k < n_cells {
-                        let co = read_u16_be(page[..], ptr_base + k * 2);
+                        let co = mmap_u16be(mh, po + ptr_base + k * 2);
                         if co < ptr_end || co + 4 > MAX_PAGE_SZ { return false; }
-                        read_u32_be(page[..], co)
+                        mmap_u32be(mh, po + co)
                     } else {
-                        read_u32_be(page[..], hdr_off + 8)
+                        mmap_u32be(mh, po + hdr_off + 8)
                     };
-                    if sp >= 16 { return false; }
+                    if child_pg <= 0 || sp >= 16 { return false; }
                     st_pgno[sp] = child_pg;
                     st_idx[sp] = -1;
                     sp += 1;
                 } else {
                     if k >= n_cells { sp -= 1; continue; }
                     st_idx[sp - 1] = idx + 1;
-                    let co = read_u16_be(page[..], ptr_base + k * 2);
+                    let co = mmap_u16be(mh, po + ptr_base + k * 2);
                     if co < ptr_end { return false; }
-                    let pid, ok = decode_idx_post_id(page[..], co, true);
+                    let pid, ok = decode_idx_post_id(mh, po, co, true);
                     if !ok { return false; }
                     out_ids.push(pid);
                 }
@@ -808,21 +844,21 @@ fn btree_index_top_posts(r: const MmapReader&, limit: i64, out_ids: i64[>..]&) -
                 if (idx & 1) == 0 {
                     let rev_k = n_cells - (idx >> 1);
                     let child_pg: i64 = if rev_k == n_cells {
-                        read_u32_be(page[..], hdr_off + 8)
+                        mmap_u32be(mh, po + hdr_off + 8)
                     } else {
-                        let co = read_u16_be(page[..], ptr_base + rev_k * 2);
+                        let co = mmap_u16be(mh, po + ptr_base + rev_k * 2);
                         if co < ptr_end || co + 4 > MAX_PAGE_SZ { return false; }
-                        read_u32_be(page[..], co)
+                        mmap_u32be(mh, po + co)
                     };
-                    if sp >= 16 { return false; }
+                    if child_pg <= 0 || sp >= 16 { return false; }
                     st_pgno[sp] = child_pg;
                     st_idx[sp] = -1;
                     sp += 1;
                 } else {
                     let key_k = n_cells - 1 - (idx >> 1);
-                    let co = read_u16_be(page[..], ptr_base + key_k * 2);
+                    let co = mmap_u16be(mh, po + ptr_base + key_k * 2);
                     if co < ptr_end { return false; }
-                    let pid, ok = decode_idx_post_id(page[..], co, true);
+                    let pid, ok = decode_idx_post_id(mh, po, co, true);
                     if !ok { return false; }
                     out_ids.push(pid);
                 }

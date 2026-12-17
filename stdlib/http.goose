@@ -402,11 +402,18 @@ pure fn status_reason(code: i64) -> const u8[:] {
 }
 
 fn write_response(out: u8[>..]&, status: i64, content_type: const u8[:], body: const u8[:], keep_alive: bool = true) {
-    assert(search::find_any(search::LUT_CRLF, content_type) < 0);
-    format(out, "HTTP/1.1 ", status, " ", status_reason(status),
-           "\r\nContent-Type: ", content_type,
-           "\r\nContent-Length: ", body.len,
-           if keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
+    if status == 200 && content_type == "application/json" {
+        out.append(HDR_200_JSON_PREFIX);
+    } else if status == 200 && content_type == "text/plain" {
+        out.append(HDR_200_TEXT_PREFIX);
+    } else if status == 200 && content_type == "text/html; charset=utf-8" {
+        out.append(HDR_200_HTML_PREFIX);
+    } else {
+        assert(search::find_any(search::LUT_CRLF, content_type) < 0);
+        format(out, "HTTP/1.1 ", status, " ", status_reason(status),
+               "\r\nContent-Type: ", content_type, "\r\nContent-Length: ");
+    }
+    format(out, body.len, if keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
     if body.len > 0 { out.append(body); }
 }
 
@@ -1030,11 +1037,14 @@ fn hpack_encode_dec_str(out: u8[>..]&, v: i64) {
     hpack_encode_str(out, dig[20 - n..20]);
 }
 
-// Pre-baked static HPACK response header prefixes (`:status 200` + common `content-type`).
+// Pre-baked static HPACK response header prefixes (`:status` + common `content-type`, zero-copy).
 const HPACK_200_TEXT: const u8[14] = [0x88, 0x0f, 0x10, 10, 't', 'e', 'x', 't', '/', 'p', 'l', 'a', 'i', 'n'];
 const HPACK_200_JSON: const u8[20] = [0x88, 0x0f, 0x10, 16, 'a', 'p', 'p', 'l', 'i', 'c', 'a', 't', 'i', 'o', 'n', '/', 'j', 's', 'o', 'n'];
 const HPACK_200_HTML: const u8[28] = [0x88, 0x0f, 0x10, 24, 't', 'e', 'x', 't', '/', 'h', 't', 'm', 'l', ';', ' ', 'c', 'h', 'a', 'r', 's', 'e', 't', '=', 'u', 't', 'f', '-', '8'];
 const HPACK_200_SSE:  const u8[21] = [0x88, 0x0f, 0x10, 17, 't', 'e', 'x', 't', '/', 'e', 'v', 'e', 'n', 't', '-', 's', 't', 'r', 'e', 'a', 'm'];
+const HPACK_201_JSON: const u8[24] = [0x08, 3, '2', '0', '1', 0x0f, 0x10, 16, 'a', 'p', 'p', 'l', 'i', 'c', 'a', 't', 'i', 'o', 'n', '/', 'j', 's', 'o', 'n'];
+const HPACK_404_JSON: const u8[20] = [0x8d, 0x0f, 0x10, 16, 'a', 'p', 'p', 'l', 'i', 'c', 'a', 't', 'i', 'o', 'n', '/', 'j', 's', 'o', 'n'];
+const HPACK_404_TEXT: const u8[14] = [0x8d, 0x0f, 0x10, 10, 't', 'e', 'x', 't', '/', 'p', 'l', 'a', 'i', 'n'];
 const HPACK_CL_NAME:  const u8[2]  = [0x0f, 0x0d]; // literal without indexing, static idx 28 (`content-length`)
 
 // Encodes a minimal HTTP/2 response header block (`:status`, `content-type`, optional `content-length`).
@@ -1050,6 +1060,12 @@ fn hpack_encode_response(out: u8[>..]&, status: i64, content_type: const u8[:], 
             hpack_encode_int(out, 31, 4, 0);
             hpack_encode_str(out, content_type);
         }
+    } else if status == 201 && content_type == "application/json" {
+        out.append(HPACK_201_JSON[..]);
+    } else if status == 404 && content_type == "application/json" {
+        out.append(HPACK_404_JSON[..]);
+    } else if status == 404 && content_type == "text/plain" {
+        out.append(HPACK_404_TEXT[..]);
     } else {
         if status == 204 { out.push(0x89); }
         else if status == 404 { out.push(0x8d); }
