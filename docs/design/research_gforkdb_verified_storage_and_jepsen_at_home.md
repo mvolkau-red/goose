@@ -75,7 +75,7 @@ flowchart TB
     subgraph Core["GforkCore — Shared Verified Substrate (~700 LOC, Proved by @spec + Z3 + VOPR + Real Jepsen)"]
         SB["Double-Buffered A/B Superblock (4KiB aligned, CRC32C, schema_ver, gen)"]
         WAL["Hash-Chained CRC32C Group-Commit WAL (io_ring O_DIRECT + fdatasync batch)"]
-        MVCC["Lock-Free MVCC Epoch Reclamation (mmap snapshot header, zero-copy views)"]
+        MVCC["Lock-Free MVCC Epoch Reclamation (pinned Warm RAM ring, zero-copy views, never mmap cold files)"]
         REPL["Version-Aware VSR-Lite / Raft Prepare Log (op_no, view, prev_crc, schema_ver)"]
     end
 
@@ -96,19 +96,45 @@ flowchart TB
 3. **Hash-Chained CRC32C Group-Commit WAL over `io_ring`**:
    - Frame layout: `(lsn, epoch, view, schema_ver, prev_crc32c, payload_len, payload, frame_crc32c)` padded to 512 B/4 KiB alignment.
    - `prev_crc32c` hash-chains every frame (TigerBeetle VSR style): zero false positives on torn tails or uninitialized flash blocks.
-   - **Share-nothing group-commit**: Worker threads `mput` write batches to the single WAL actor (0 mutexes!); the actor drains all pending commits into **one contiguous `IORING_OP_WRITE` + `IORING_OP_FDATASYNC` chain** and wakes waiting workers via `io_ring::wake` (`eventfd`/IOCP) — 1 `fdatasync` commits 32–64 concurrent transactions at once.
+   - **Share-nothing group-commit**: Each worker thread pushes write batches into its own **dedicated 64 B-aligned lock-free SPSC ring** (0 mutexes, 0 MPSC atomic CAS contention!); the single WAL actor drains all worker SPSC rings in one sweep into **one contiguous `IORING_OP_WRITE` + `IORING_OP_FDATASYNC` (`IO_LINK`) chain** (with adaptive `min_batch_us = 0..50`, 0 when idle) and wakes waiting workers via `io_ring::wake` (`eventfd`/IOCP) — 1 `fdatasync` commits 32–64 concurrent transactions at once.
 4. **Continuous Background Checksum Scrubbing (TigerBeetle / ZFS Style)**: Idle I/O budget continuously scans immutable segments & superblocks, detecting silent bit-rot or Latent Sector Errors (LSE) and auto-healing from healthy replicas *before* multiple copies degrade. On permanent quorum/data loss, **safe halt** — never silently serve corrupted state.
 
 #### B. High Availability (Zero-Downtime Quorum & Self-Healing)
 1. **VSR-Lite / Raft 3–6 Replica Consensus (Clock-Independent!)**: Viewstamped Replication with explicit view changes — **zero reliance on synchronized wall clocks or clock-based leader leases** (immune to NTP jumps & VM pause split-brain!).
 2. **Protocol-Aware Online Storage Repair**: A replica hitting an LSE or torn block requests the exact immutable chunk by `(lsn / BLAKE3 hash)` from healthy peers and repairs itself online without taking the node offline or rebuilding from scratch.
-3. **Lock-Free MVCC Epoch Snapshots + Follower Read Scaling**: Cache-aligned 64 B atomic snapshot descriptor in shared mmap; readers pin an epoch with 1 acquire load, read immutable data with **zero locks and zero copies**, and release. Supports linearizable leader reads (ReadIndex quorum check) and optional bounded-staleness follower reads.
+3. **Short-Lived Lock-Free MVCC Epoch Snapshots + Follower Read Scaling**: Cache-aligned 64 B atomic snapshot descriptor over pinned user-space Warm RAM slabs (NEVER `mmap` cold multi-GB data files; tiny fixed `shm` descriptor used only for Phase 36A multi-process daemon IPC). Live readers pin an epoch with 1 acquire load, read immutable Warm RAM with **zero locks and zero copies**, and release within microseconds (never held across network/SSE waits). Supports linearizable leader reads (ReadIndex quorum check) and optional bounded-staleness follower reads.
 4. **Non-Blocking Checkpointing, Deterministic Compaction & Rolling Upgrades**: Compaction is a deterministic pure function of `(seg_ids, lsn)` so primary and backup replicas converge to **bit-identical on-disk checksums**; `version_fence` WAL frames switch `schema_ver` atomically at an exact `op_no` for zero-downtime rolling upgrades (verified in mixed-version VOPR & real Jepsen).
 
 #### C. Disaster Recovery (DR — Full Cluster Annihilation Survival)
 1. **Content-Addressed BLAKE3-256 Incremental Online Snapshots**: Consistent MVCC cut at an exact `checkpoint_lsn`; every immutable 64 KiB segment is addressed by its **BLAKE3-256 hash**, so incremental uploads to S3 / object storage / remote DR site transfer **only new/changed chunks with end-to-end cryptographic verification**.
 2. **Continuous Hash-Chained WAL Archiving & Point-in-Time Recovery (PITR)**: Every sealed WAL segment streams asynchronously (or synchronously for `RPO = 0` cross-AZ DR) to archive storage. `gfork restore --snapshot <blake3> --wal-archive <uri> --until <lsn|timestamp>` validates the entire `prev_crc32c` chain from snapshot to target LSN (rejecting any gap or forgery) and recovers cleanly.
 3. **Automated Total-Cluster-Annihilation DR Drills (VOPR + Real Jepsen)**: CI & Jepsen suites periodically **wipe every replica's local disk**, restore strictly from the content-addressed snapshot + archived WAL, resume concurrent traffic, and assert **0 lost acknowledged writes + 100% Elle strict serializability**!
+
+#### D. Opt-In Tamper-Evident Cryptographic Ledger (immudb Audit & BLAKE3-256 RFC 6962 MMR + Dual Proof)
+
+**Audit of [immudb](https://github.com/codenotary/immudb) (`codenotary/immudb`)**:
+immudb is a Go-based immutable/tamper-evident KV & SQL database built around separated append-only logs (`txLog`, `vLog`, `cLog`), an RFC 6962 Append-Only Hash Tree (`AHTree` Merkle tree) producing $O(\log N)$ **inclusion** and **consistency** proofs, a **Linear Proof + Dual Proof** mechanism (stitching an indexed Merkle consistency proof with a linear hash-chain over the unindexed recent tail so clients can verify transitions immediately without waiting for async indexing), and a versioned append-only `TBtree`.
+
+- **What Gfork explicitly skips (anti-bloat / `/ponytails`)**:
+  - **No 4th database engine**: tamper-evidence is a tiny opt-in layer over `GforkCore`, not a separate store.
+  - **No Go GC, `RWMutex`, buffered I/O, or SHA-256 on the hot path**: `GforkCore` stays share-nothing `io_ring` `O_DIRECT` + `CRC32C` (HW) + `BLAKE3-256` (AVX2).
+  - **No mandatory append-only versioned B-tree (`TBtree`)**: immudb's biggest hidden tax is that keeping every historical value/index version forever causes **3–10× write amplification**, **2–5× slower indexed reads** (deeper trees, poor cache locality, no in-place deletes), and unbounded disk growth.
+- **What Gfork adopts (90/10 opt-in `stdlib/merkle_log.goose`, ~180–250 LOC)**:
+  Because `GforkCore` already runs batched group-commit WALs and already hashes immutable 64 KiB–4 MiB sealed segments with **BLAKE3-256** (for DR snapshots and online repair), adding cryptographic tamper-evidence on top costs almost nothing when decoupled from the mutable index:
+  1. **Two-Level BLAKE3-256 RFC 6962 MMR + Dual Proof**:
+     - *Batch level (fast path)*: compute one `prev_blake3` chain link per **group-commit batch** (not per individual KV op), giving instant **Linear Proof** continuity over the active WAL tail.
+     - *Segment level (amortized)*: on every sealed 64 KiB–4 MiB segment, append its existing BLAKE3-256 root into a compact RFC 6962 Merkle Mountain Range (MMR), enabling $O(\log N)$ `verify_inclusion` and `verify_consistency` (**Dual Proof** = MMR consistency proof up to last sealed segment + short linear tail over active batches).
+  2. **Signed / Witnessed Root Checkpoints**: Periodic `(lsn, merkle_root_blake3)` checkpoints signed or mirrored to an independent witness/DR store catch **both silent bit-rot AND malicious/compromised-server history rewrites** (rollback, truncation, fork, or silent post-hoc edits — attacks that `CRC32C` and single-chain WAL checksums alone cannot detect once an attacker can recompute local hashes).
+  3. **Compaction-Safe Anchored Epochs + Opt-In Forever History**: Normal tables/buckets still compact and reclaim space freely by anchoring each new compaction epoch's snapshot root into the MMR (`prev_root -> compacted_state_root`). Full per-key overwrite history (`retention = .Forever`) is strictly opt-in per `#record` / KV bucket (for audit logs, financial ledgers, supply-chain/proof logs).
+  4. **Formal & VOPR Verification**: Small TLA+/Z3 model (`gfork_merkle.tla`) proving prefix/consistency soundness + VOPR adversarial fault injection (forked root, truncated tail, reordered batch, forged proof rejection).
+
+##### Performance Impact by Opt-In Tier (Zero-Tax Default Guarantee)
+
+| Tier / Mode | Default Reads (`get` / scan) | Verified Read (`get_verified`) | Durable Writes (Group-Commit `fdatasync`) | Segment Seal / Disk Overhead | When to Use |
+| --- | --- | --- | --- | --- | --- |
+| **Tier 0: Default (`#tamper_evident` off)** | **0% overhead** (compile-time dead-eliminated) | N/A | **0% overhead** (HW `CRC32C` only) | **0 B** | Standard OLTP / `GforkRecords` / `GforkColumns` (Conduit dragrace stays 100% untouched) |
+| **Tier 1: Opt-In `#tamper_evident` (BLAKE3 MMR + Batch Dual Proof)** | **0% overhead** (unverified fast reads unchanged) | **+1–3 µs CPU**, 0 extra IOPS, ~640 B–1.2 KB proof | **+0.5–1.5 µs / batch** (~1–2% max of 30–150 µs `fdatasync`; 0 extra IOPS) | **+2–3 µs / 64 KiB segment (<0.02% CPU)**; **~0.1% disk** (64 B / 64 KiB) | Audit-ready `GforkKV` / `GforkRecords`, DR PITR root pinning, untrusted WAL Learners, verifiable build/proof cache |
+| **Tier 2: Opt-In `retention = .Forever` (Append-Only Key History)** | **+0–15%** (if latest index kept in-place; 2–5× only if querying deep history) | **+1–3 µs CPU** + historical value fetch | **+10–30% write I/O** (no compaction GC on archived values) | **Unbounded** (grows linearly with overwrites) | Strict compliance ledgers, financial journals, immutable artifact registries |
 
 ### 3.3 Zero-SQL Native Language Operations (End-to-End Language → Storage)
 
@@ -134,7 +160,7 @@ struct Article {
 struct Favorite { user_id: i64, article_id: i64 }
 
 // 2. ZERO-SQL READS = COMPTIME-GENERATED ZERO-COPY INDEX + MVCC ACCESSORS
-//    `#insert #run` compiles this straight into inline SwissTable probes + direct mmap views!
+//    `#insert #run` compiles this straight into inline SwissTable probes + pinned Warm-RAM views!
 fn conduit_list(snap: const ConduitSnap&, viewer_uid: i64, lim: i64, off: i64, out: u8[>..]&) {
     out.append("{\"articles\":[");
     var idx: i64 = 0;
@@ -168,6 +194,41 @@ fn region_stats(cols: const EventColumns&, t0: i64) -> RegionAgg[>..] =
 
 *(External boundary interop only: `gfork::import_sqlite(path)` ingests existing SQLite files like `ROUX_DATABASE` at startup, and optional external SQL/JSON-RPC adapters can wrap typed reducers without ever touching the hot path.)*
 
+#### A. Acadia & Stardust Synergy: Compile-Time `#policy` RLS, Verified `#migrate`, Native ADTs, Loop-Free `#query` & Temporal `snap_as_of`
+
+Auditing **[Acadia](https://acadia.engineering/)** (Evan Czaplicki — strongly-typed functional DB programming) and **[Stardust](https://www.stardustdb.com/)** (embedded "microlith" temporal data engine by the creators of **Datastar**) reveals four high-leverage semantic compressions that drop straight into Gfork's existing Stage-1 `#insert #run` + `sealed struct` + `enum` ADT + Z3 + `GforkCore` pipeline with **0% hot-path tax when unused**:
+
+- **What Gfork adopts (90/10 comptime compression)**:
+  1. **Mandatory / Opt-In Compile-Time Row-Level Security (`#policy`) with Symbolic Evaluation + Z3 Isolation Proof *(Acadia)***:
+     - Attach `#policy(read, insert, update, delete)` directly to `#record` parameterized by a typed capability (`enum Viewer { Anon, User(i64), Admin }`).
+     - Stage-1 comptime partially evaluates the policy per concrete `Viewer` branch — **capped to the ≤2–3 distinct residual classes** (`AlwaysAllow`, `AlwaysDeny`, `RowPred(uid)` parameterized by runtime `uid`, preventing role×query code-size explosion!): `Admin` folds to `true` (**0 runtime checks**), denied `Anon` folds to `false` (**short-circuits before touching storage**), and `User(uid)` lowers to 1 register compare or direct index pushdown (`by_author(uid)`).
+     - **Compile-Time Shared-View Gate**: Marking an SSE query `shared_view = true` (1-render + 1-shared-Zstd-stream broadcast to 10k sockets) is a **compile error** unless `#policy` symbolically simplifies to a **viewer-independent predicate** — structurally preventing cross-tenant broadcast leaks!
+     - **Beyond Acadia**: **Z3 statically proves tenant non-interference** (`row.tenant_id != viewer.tenant_id ==> !visible(viewer, row)`), making IDOR / forgotten `WHERE tenant_id = ?` bugs unrepresentable across point reads, `#reducer`s, `#view`s, and Datastar SSE streams.
+  2. **Native Algebraic Data Types (`enum` ADTs) & Lifecycle State Machines in `soa` Slabs *(Acadia + Stardust)***:
+     - Store tagged `enum`s (`enum ArticleState { Draft, Published(i64), Archived(u8[:]) }`) directly in `GforkRecords` `soa struct` slabs as a **1-byte dense AVX2/GPU-scannable `tag: u8[]` column** + **compact fixed-width payload (≤16 B inline; >16 B or `u8[]` stored in the cold varlen arena via 8 B `(offset, len)` handle)** — zero padding bloat, zero JSON serde, zero sparse `NULL` columns, 1:1 Stage 32D exhaustive pattern matching, and compile-time Z3 lifecycle invariants replacing Stardust's dynamic runtime schema validation.
+  3. **Compiler-Verified Schema Migrations (`#migrate(from = V1, to = V2)`) *(Acadia)***:
+     - Statically type-checks every field/ADT change across schema versions, **proves invariant preservation via Z3** (`V1.inv(old) ==> V2.inv(migrate(old))`), and lowers straight into `GforkCore`'s `version_fence` rolling-upgrade frames + mixed-version `V1 ↔ V2` VOPR/Jepsen drills.
+  4. **Pure Loop-Free `#query` → Auto-Reactive `db.subscribe(q)` + Temporal `db.snap_as_of(lsn_or_ts)` *(Acadia + Stardust)***:
+     - Restricting declarative `#query` / Eve `#match_expansion` (Stage 35B) & `GforkColumns` pipelines to loop-free relational combinators (`filter`, `map`, `join`/`intersect`, `reduce`, enforced via `effects<F>()`) makes **1+N cold-NVMe/distributed fetches unrepresentable**, guarantees **polynomial termination**, and lets Stage-1 comptime statically derive the exact **read-set `(table_mask, field_mask, key_bloom_64)`** so every `#query` automatically exposes:
+       - `db.run(q, viewer)` (zero-copy read with symbolically specialized `#policy`),
+       - `db.subscribe(q, viewer)` (Stardust-style auto-reactive Datastar SSE with **0% runtime read-set tracking** & `#policy` enforced),
+       - `db.snap_as_of(lsn_or_ts).run(q, viewer)` (Stardust-style temporal time-travel over retained MVCC/WAL or opt-in `retention = .Window(dur)` / `.Forever` segments — historical LSNs read immutable Cold segments / WAL replay into a bounded scratch arena and **NEVER pin Hot/Warm RAM MVCC epochs**, eliminating LMDB-style long-reader bloat!),
+       - `db.run_verified(q, viewer)` (optional Stage 34A BLAKE3 MMR + Dual Proof).
+- **What Gfork explicitly skips (`/ponytails`)**:
+  - **No SQL string generation** (Acadia targets Postgres/SQLite; Gfork compiles directly to `-O3`/PTX).
+  - **No whole-language Turing-completeness restriction** (keep full Goose for `#reducer`s & systems code; restrict only declarative `#query`/`#policy`/`#view`).
+  - **No open-ontology schemaless attribute maps or embedded `DUST` Lisp interpreter / C-ABI SDK codegen** (Stardust's open ontology hurts `soa` cache locality & SIMD/GPU vectorization; keep typed `#record` + optional JSON/bytes blob column for the 10% dynamic-field case).
+  - **No mandatory forever-history on every table** (keep `retention` strictly opt-in per table/bucket).
+
+##### Performance & Complexity Summary
+
+| Feature | Default Hot-Path Overhead | Active / Opt-In Cost | Estimated LOC |
+| --- | --- | --- | --- |
+| **Comptime `#policy` + symbolic eval + Z3 isolation** | **0%** (public/`Admin` folds to `true`) | **0–1 compare** or index pushdown (denied roles short-circuit before DB I/O) | ~180–250 LOC Stage-1 `#insert #run` + Z3 check |
+| **Loop-free `#query` static read-set → `db.subscribe(q)`** | **0%** (read-set bitmask computed at compile time) | **1 bitwise `&`** on 64-bit `CommitNotice` per WAL commit | ~150–200 LOC pure-stdlib comptime |
+| **Verified `#migrate(V1 -> V2)` + Z3 invariant proof** | **0%** (runs only on `version_fence` upgrade) | Linear segment upgrade / lazy online rewrite | ~150 LOC comptime + VOPR mixed-version hook |
+| **Temporal `snap_as_of(lsn_or_ts)`** | **0%** (default tables GC normally; works within WAL window or opt-in `retention`) | Same MVCC read speed (or 1-IOPS cold segment lookup) | ~120 LOC over existing MVCC + WAL/MMR |
+
 ### 3.4 The Three Focused Engines (Maximum Speed, Minimum Complexity)
 
 #### Engine 1: `GforkKV` (Strict-Serializable Transactional KV — First Real-Jepsen Gate)
@@ -179,7 +240,7 @@ fn region_stats(cols: const EventColumns&, t0: i64) -> RegionAgg[>..] =
 - **Use case**: High-throughput OLTP web backends, APIs, ledgers, RealWorld Conduit (`users`, `articles`, `tags`, `favorites`, `comments`).
 - **Physical layout**:
   - Compile-time schema (`#record` struct definitions + `#pk` / `#unique` / `#index` comptime attributes → `#insert #run` generates zero-overhead typed accessors & secondary index maintenance!).
-  - Compact `soa struct` record slabs + zero-copy string arena (`const u8[:]` views straight into `json::format_string(out, ...)` — **0 SQL parsing, 0 B-tree page copies, 0 FFI!**).
+  - **Hot/Cold `soa struct` record slabs** + separate **cold varlen blob arena** (keeps hot list columns like `slug`, `title`, `description`, `author_id`, `created_at`, `fav_count`, `tag_bits` tightly packed in L1/L2 while isolating multi-KB `body` blobs; zero-copy `const u8[:]` views straight into `json::format_string(out, ...)` — **0 SQL parsing, 0 B-tree page copies, 0 FFI!**).
   - O(1) SwissTable unique indexes (`slug -> row_id`, `token -> user_id`), materialized roaring/bitmap junction sets (`favorites`, O(1) `fav_count` + O(1) `favorited` probe — **zero correlated subqueries!**), and pre-sorted reverse-chronological ring/index `(created_at DESC, id DESC)` for `LIMIT/OFFSET` listing!
   - Full ACID durability via `GforkCore`'s `io_ring` group-commit WAL + lock-free MVCC readers.
 
@@ -230,7 +291,7 @@ Once `GforkKV` and `GforkRecords` exist, **the single highest-leverage dogfoodin
    - Today `gfork` scatters artifacts across 6 filesystem directories (`build/obj/`, `checkcache/`, `z3cache/`, `tla_cache/`, `dev/`, `checkckpt/`).
    - Storing normalized, alpha-renamed AST definitions + dependency hashes (keyed by **BLAKE3-256**) + compiled shard `.o`/PTX binaries + Z3/Spacer/`@spec` verdicts inside **`GforkKV`** gives:
      - **Zero-cost refactoring**: renaming a local variable, reformatting, or moving a function across `.goose` files preserves its BLAKE3-256 hash → **0 recompiles, 0 Z3 re-proofs, 0 BFS re-runs!**
-     - **Crash-safe, lock-free multi-process sharing**: `goose build`, `goose lsp`, and `ResidentDevSession` share one MVCC-snapshot `GforkKV` store with zero torn cache entries.
+     - **Crash-safe, single-writer multi-process sharing**: `ResidentDevSession` owns all `O_DIRECT` writes and serves `goose build` / `goose lsp` via a lock-free read-only shared-memory Warm MVCC ring + UDS/named-pipe write RPC (with exclusive OS file-lock fallback for cold standalone CLI runs — zero dual-writer corruption and zero torn cache entries).
      - **Normal `.goose` files stay the git source of truth** (zero Unison-style git friction; `GforkKV` is the live semantic index & build/proof fabric!).
 2. **Direct Launchpad into Distributed Computing (Unison + Rama Style)**:
    - Because `GforkCore` already has **content-addressed BLAKE3 chunks + VSR replication + `io_ring` networking**, AND `src/purity.h` already tracks exact side effects (`effects<F>()`), shipping any pure/effect-checked Goose computation across a cluster becomes trivial:
@@ -239,7 +300,7 @@ Once `GforkKV` and `GforkRecords` exist, **the single highest-leverage dogfoodin
    - **Immediate Payoffs**:
      - **Distributed `#check` & Verification Farms**: Fan out trillion-state BFS partitions or 100k-seed VOPR campaigns across a LAN cluster of GPUs/CPUs by hash!
      - **Distributed `GforkColumns` Analytics**: Push fused filter+aggregate closures directly to the storage nodes holding the target 64 KiB BLAKE3 columnar segments (true compute-to-data co-location)!
-     - **Distributed Shared Build/Proof Cache**: Team/CI machines replicate their `GforkKV` semantic cache seamlessly!
+     - **Distributed Shared Build/Proof Cache & Verifiable Transparency Ledger**: Team/CI machines replicate their `GforkKV` semantic cache seamlessly; enabling Stage 34A's opt-in `#tamper_evident` BLAKE3 MMR + Dual Proof turns the shared cache into a cryptographic **build & verification transparency log** — any CI runner or downstream consumer can verify in $O(\log N)$ (~1–3 µs, without re-running Z3) that a cached `.o`/PTX binary, `--verdict`, or `--audit` attestation came from an untampered append-only build history, while Acadia-style `#policy` enforces multi-tenant cache isolation (public stdlib proofs shared, private repo ASTs isolated) and Stardust-style `snap_as_of(lsn)` enables instant *"diff AST & Z3 proofs between builds `L1` and `L2`"*!
 
 ---
 
@@ -248,5 +309,7 @@ Once `GforkKV` and `GforkRecords` exist, **the single highest-leverage dogfoodin
 1. **Split > Hybrid Until Proven Otherwise**: Keeping `GforkKV`, `GforkRecords`, and `GforkColumns` separate over one verified `GforkCore` guarantees zero OLTP latency tax and dramatically smaller state spaces for Z3/BFS/Jepsen. Only the async WAL→Columnar CDC bridge couples them, and strictly off the critical write path.
 2. **PCIe Break-Even**: GPU execution wins ONLY when columnar segments remain **VRAM-resident** (>256k hot rows) or GPU BFS seen-tables/frontiers stay in VRAM. Small OLTP queries stay strictly on CPU.
 3. **Real Jepsen Discipline**: Passing in-house VOPR is necessary, not sufficient — real Linux `O_DIRECT` alignment, directory `fsync` on file creation/rename, and TCP half-open sockets must be validated in the real Podman/WSL2 Jepsen/Elle harness before claiming Jepsen green flags.
+4. **Tamper-Evident History vs. Compaction**: Keeping cryptographic tamper-evidence strictly opt-in (`#tamper_evident`) at the sealed-segment + group-commit-batch level preserves **0% default overhead** and **<1–2% opt-in write overhead**; forcing immudb-style mandatory append-only `TBtree` indexing for all tables would destroy OLTP throughput (3–10× write amp) and is explicitly rejected unless a table opts into `retention = .Forever`.
+5. **Typed ADTs & Pure `#query` vs. Dynamic Ontologies / Whole-Language Restrictions**: Adopting Acadia's symbolically evaluated `#policy`, verified `#migrate`, and loop-free `#query` alongside Stardust's auto-reactive `db.subscribe(q)` and opt-in `snap_as_of` delivers zero-cost security, 1+N prevention, and time-travel without adopting Stardust's schemaless open-ontology map overhead or restricting general Goose systems code.
 
 For phased execution, exit gates, and carry-over tracking from Phases 0–30, see **[followup_plan_phases31_plus.md](followup_plan_phases31_plus.md)**.
