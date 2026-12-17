@@ -900,45 +900,188 @@ fn kv_get<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     return found, ok;
 }
 
-fn kv_mget_probe(kv: GforkKV&, keys_buf: const u8[:], key_offs: const i64[:], key_lens: const i64[:],
-                 hashes: u64[:], slots: i64[:], out_ents: i64[>..]&) {
-    let n = key_offs.len;
-    let mask = kv.tab_mask;
-    for i in 0..n {
-        let k = keys_buf[key_offs[i]..key_offs[i] + key_lens[i]];
-        let h = kv_hash64(k);
-        hashes[i] = h;
-        slots[i] = (h as! i64) & mask;
-    }
-    ilp::prefetch_pipeline(kv.tab_h[..], slots[..n]) { i =>
-        let k = keys_buf[key_offs[i]..key_offs[i] + key_lens[i]];
-        let sl = kv_find_slot(kv, k, hashes[i]);
-        if sl >= 0 {
-            let ei = kv.tab_ent[sl];
-            if !kv.ents[ei].tomb { out_ents[i] = ei; }
-        }
-    };
+struct KvMgetCoro {
+    qi:     i64 = 0,
+    h:      u64 = 0,
+    slot:   i64 = 0,
+    probes: i64 = 0,
+    ei:     i64 = -1,
+    stage:  i64 = 0, // 0 = probe tab_h/tab_ent, 1 = prefetch arena[key_off], 2 = exact key compare
 }
 
-// Batched 8-in-flight MLP `mget` powered by `ilp::prefetch_pipeline`.
-// Uses stack-local scratch for batches <= 64 keys (zero allocation for P1..P64!).
-fn kv_mget_indices(kv: GforkKV&, keys_buf: const u8[:], key_offs: const i64[:], key_lens: const i64[:],
+// Track 37C-Perf-3: 3-stage AMAC batched `mget` powered by `ilp::interleave_coros`!
+// Hides dependent LLC misses across `tab_h -> ents[ei] -> arena[key_off]` with 0 heap scratch.
+fn kv_mget_indices(kv: const GforkKV&, keys_buf: const u8[:], key_offs: const i64[:], key_lens: const i64[:],
                    out_ents: i64[>..]&) {
     let n = key_offs.len;
     out_ents.clear();
     out_ents.resize(n, -1);
-    if n == 0 || kv.tab_cap == 0 { return; }
-    if n <= 64 {
-        var hashes: u64[64] = [0; 64];
-        var slots:  i64[64] = [0; 64];
-        kv_mget_probe(kv, keys_buf, key_offs, key_lens, hashes[..n], slots[..n], out_ents);
-        return;
+    if n == 0 || key_lens.len != n || kv.tab_cap == 0 { return; }
+    let mask = kv.tab_mask;
+    let cap = kv.tab_cap;
+    let tab_h = kv.tab_h[..];
+    let tab_ent = kv.tab_ent[..];
+    let arena = kv.arena[..];
+    ilp::interleave_coros<KvMgetCoro>(n, 8) { qi, is_init, c, keep =>
+        if is_init {
+            let k = keys_buf[key_offs[qi]..key_offs[qi] + key_lens[qi]];
+            let h = kv_hash64(k);
+            c.qi = qi;
+            c.h = h;
+            c.slot = (h as! i64) & mask;
+            c.probes = 0;
+            c.ei = -1;
+            c.stage = 0;
+            prefetch_read(tab_h[c.slot], 3);
+            prefetch_read(tab_ent[c.slot], 3);
+        } else if c.stage == 0 {
+            let cur = tab_h[c.slot];
+            if cur == HASH_EMPTY {
+                keep = false;
+            } else if cur == c.h {
+                let ei = tab_ent[c.slot];
+                if ei >= 0 && ei < kv.ents.len {
+                    c.ei = ei;
+                    c.stage = 1;
+                    prefetch_read(kv.ents[ei], 3);
+                } else {
+                    keep = false;
+                }
+            } else {
+                c.probes += 1;
+                if c.probes >= cap {
+                    keep = false;
+                } else {
+                    c.slot = (c.slot + 1) & mask;
+                    prefetch_read(tab_h[c.slot], 3);
+                    prefetch_read(tab_ent[c.slot], 3);
+                }
+            }
+        } else if c.stage == 1 {
+            let e = kv.ents[c.ei];
+            let klen = key_lens[c.qi];
+            if e.key_len == klen {
+                if e.key_len > 0 && e.key_off >= 0 && e.key_off < arena.len {
+                    prefetch_read(arena[e.key_off], 3);
+                }
+                c.stage = 2;
+            } else {
+                c.probes += 1;
+                if c.probes >= cap {
+                    keep = false;
+                } else {
+                    c.slot = (c.slot + 1) & mask;
+                    c.stage = 0;
+                    prefetch_read(tab_h[c.slot], 3);
+                    prefetch_read(tab_ent[c.slot], 3);
+                }
+            }
+        } else {
+            let e = kv.ents[c.ei];
+            let k = keys_buf[key_offs[c.qi]..key_offs[c.qi] + key_lens[c.qi]];
+            if arena[e.key_off..e.key_off + e.key_len] == k {
+                if !e.tomb { out_ents[c.qi] = c.ei; }
+                keep = false;
+            } else {
+                c.probes += 1;
+                if c.probes >= cap {
+                    keep = false;
+                } else {
+                    c.slot = (c.slot + 1) & mask;
+                    c.stage = 0;
+                    prefetch_read(tab_h[c.slot], 3);
+                    prefetch_read(tab_ent[c.slot], 3);
+                }
+            }
+        }
+    };
+}
+
+// Track 37C-Perf-3: Zero-copy fused `scan_range_filter_agg` evaluating prefix/value-length
+// predicate + count & byte-sum directly over `kv.arena` slices (0 allocations, 0 key/value copies!).
+struct RangeAggResult {
+    matched:     i64 = 0,
+    total_bytes: i64 = 0,
+    scanned:     i64 = 0,
+}
+
+fn kv_scan_range_filter_agg(kv: const GforkKV&, start_key: const u8[:], end_key: const u8[:],
+                            val_prefix: const u8[:], min_val_len: i64) -> RangeAggResult {
+    var r = RangeAggResult {};
+    if !kv.cfg.ordered || kv.ord_dir_blk.len == 0 { return r; }
+    var di = kv_ord_find_dir(kv, start_key);
+    var pos = kv_ord_leaf_lb(kv, kv.ord_dir_blk[di], start_key);
+    let p_len = val_prefix.len;
+    while di < kv.ord_dir_blk.len {
+        let bi = kv.ord_dir_blk[di];
+        let base = bi * ORD_LEAF_CAP;
+        let blen = kv.ord_leaf_len[bi];
+        while pos < blen {
+            let ei = kv.ord_leaf_ents[base + pos];
+            let e = kv.ents[ei];
+            if end_key.len > 0 && bytes_cmp(kv.arena[e.key_off..e.key_off + e.key_len], end_key) >= 0 {
+                return r;
+            }
+            r.scanned += 1;
+            if !e.tomb && !e.is_cold && e.val_len >= min_val_len && e.val_len >= p_len {
+                let v = kv.arena[e.val_off..e.val_off + e.val_len];
+                if p_len == 0 || v[0..p_len] == val_prefix {
+                    r.matched += 1;
+                    r.total_bytes += e.val_len;
+                }
+            }
+            pos += 1;
+        }
+        di += 1;
+        pos = 0;
     }
-    var hashes: u64[>..] = [];
-    var slots:  i64[>..] = [];
-    hashes.resize(n, 0);
-    slots.resize(n, 0);
-    kv_mget_probe(kv, keys_buf, key_offs, key_lens, hashes[..], slots[..], out_ents);
+    return r;
+}
+
+// Exports split-32-bit `(tab_hi, tab_lo, tab_ent)` snapshot for portable Vulkan/CUDA `hash_probe_bulk_gpu`,
+// and verifies candidate indices against exact `kv.arena` key bytes on CPU (0 AoS/u64 Vulkan bindings!).
+fn kv_export_hash_snap32(kv: const GforkKV&, out_hi: u32[>..]&, out_lo: u32[>..]&, out_ent: u32[>..]&) -> u32 {
+    out_hi.clear();
+    out_lo.clear();
+    out_ent.clear();
+    let cap = kv.tab_cap;
+    if cap <= 0 { return 0; }
+    assert(cap <= 0x80000000);
+    out_hi.resize(cap, 0);
+    out_lo.resize(cap, 0);
+    out_ent.resize(cap, 0xFFFFFFFF);
+    for i in 0..cap {
+        let h = kv.tab_h[i];
+        out_hi[i] = (h >> 32) as! u32;
+        out_lo[i] = (h & 0xFFFFFFFF) as! u32;
+        let ei = kv.tab_ent[i];
+        out_ent[i] = if ei >= 0 { ei as! u32 } else { 0xFFFFFFFF };
+    }
+    return kv.tab_mask as! u32;
+}
+
+fn kv_verify_gpu_mget(kv: const GforkKV&, keys_buf: const u8[:],
+                      key_offs: const i64[:], key_lens: const i64[:],
+                      cand_ents: const u32[:], out_ents: i64[>..]&) {
+    let n = key_offs.len;
+    out_ents.clear();
+    out_ents.resize(n, -1);
+    if n == 0 || key_lens.len != n || cand_ents.len != n { return; }
+    for i in 0..n {
+        let ce = cand_ents[i];
+        if ce == 0xFFFFFFFF { continue; }
+        let k = keys_buf[key_offs[i]..key_offs[i] + key_lens[i]];
+        if ce != 0xFFFFFFFE {
+            let ei: i64 = ce;
+            if ei >= 0 && ei < kv.ents.len && !kv.ents[ei].tomb && entry_key(kv, ei) == k {
+                out_ents[i] = ei;
+                continue;
+            }
+        }
+        // Probe-cap overflow (0xFFFFFFFE) or hash collision fallback: exact CPU probe guarantees 100% parity!
+        let sl = kv_find_slot(kv, k, kv_hash64(k));
+        if sl >= 0 && !kv.ents[kv.tab_ent[sl]].tomb { out_ents[i] = kv.tab_ent[sl]; }
+    }
 }
 
 // Ordered range scan `[start_key, end_key)` over the 2-level ordered index (requires `cfg.ordered == true`).

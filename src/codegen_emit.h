@@ -639,12 +639,14 @@ GOOSE_IMPL void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const 
         Append(code, "#if GS_SIMD >= ", lv,
                "\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE fused"
                "\n#undef GS_SIMD_AVX2_MODE\n#define GS_SIMD_AVX2_MODE GS_SIMD_HW_MODE"
+               "\n#undef GS_SIMD_FMA_MODE\n#define GS_SIMD_FMA_MODE GS_SIMD_HW_MODE"
                "\n#undef GS_SIMD_PCLMUL_MODE\n#define GS_SIMD_PCLMUL_MODE GS_SIMD_HW_MODE"
                "\n#undef GS_SIMD_BMI2_MODE\n#define GS_SIMD_BMI2_MODE GS_SIMD_HW_MODE"
                "\nGS_SIMD_TARGET", lv,
                " static ", sattr, ret, " ", versions[lv], "(", params, ") {\n", fnbody,
                "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE"
                "\n#undef GS_SIMD_AVX2_MODE\n#define GS_SIMD_AVX2_MODE GS_SIMD_AVX2_BASE"
+               "\n#undef GS_SIMD_FMA_MODE\n#define GS_SIMD_FMA_MODE GS_SIMD_FMA_BASE"
                "\n#undef GS_SIMD_PCLMUL_MODE\n#define GS_SIMD_PCLMUL_MODE GS_SIMD_PCLMUL_BASE"
                "\n#undef GS_SIMD_BMI2_MODE\n#define GS_SIMD_BMI2_MODE GS_SIMD_BMI2_BASE\n#endif\n");
     }

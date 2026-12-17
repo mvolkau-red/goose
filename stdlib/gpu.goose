@@ -1081,6 +1081,25 @@ trusted fn readback_u32s(ctx: const DeviceContext&, buf: const GpuBuf<u32>&, dst
     assert(cuda_rt::dtoh_sync_u32(buf.dptr, dst, ctx.stream) == 0)
 }
 
+trusted fn readback_f32s(ctx: const DeviceContext&, buf: const GpuBuf<f32>&, dst: f32[:]) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && dst.len <= buf.len)
+    assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)
+    if dst.len == 0 { return }
+    if buf.backend == Backend.CpuEmu {
+        emu_read_f32s(buf.emu_id, dst)
+        return
+    }
+    if buf.backend == Backend.Vulkan {
+        assert(vk_rt::download_f32(ctx.ctx, buf.dptr, dst) == 0)
+        return
+    }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let nb = dst.len * 4
+    let stg = cuda_rt::dtoh_async_staged(buf.dptr, nb, ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    assert(cuda_rt::staging_finish_f32(stg, nb, dst) == 0)
+}
+
 trusted fn readback_u64s(ctx: const DeviceContext&, buf: const GpuBuf<u64>&, dst: u64[:]) {
     assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && dst.len <= buf.len)
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)

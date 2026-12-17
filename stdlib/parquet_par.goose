@@ -5,12 +5,31 @@ namespace parquet_par;
 
 import std, parquet;
 
+fn eval_rg_gb_u32(bytes: const u8[:], cm: const parquet::ReadColChunkMeta&, nullable: bool,
+                  thresh: u32, num_groups: i64, scratch: u32[>..]&,
+                  sums: u64[:], counts: i64[:]) -> bool {
+    if !parquet::decode_u32_col_chunk(bytes, cm, nullable, scratch) { return false; }
+    if scratch.len != cm.num_values { return false; }
+    let ng: u32 = num_groups as! u32;
+    for v in scratch {
+        if v > thresh {
+            let g: i64 = v % ng;
+            sums[g] += v;
+            counts[g] += 1;
+        }
+    }
+    return true;
+}
+
 #if TARGET_OS != "wasi" {
-    struct RgDecodeJob {
-        ki:       i64                       = 0,
-        cm:       parquet::ReadColChunkMeta = parquet::ReadColChunkMeta {},
-        nullable: bool                      = false,
-        bytes:    u8[>..]                   = [],
+    struct RgWorkJob {
+        ki:         i64                       = 0,
+        mode:       u8                        = 0, // 0 = decode, 1 = filter_groupby
+        cm:         parquet::ReadColChunkMeta = parquet::ReadColChunkMeta {},
+        nullable:   bool                      = false,
+        thresh:     u32                       = 0,
+        num_groups: i64                       = 8,
+        bytes:      u8[>..]                   = [],
     }
 
     struct RgDecodeRes {
@@ -19,15 +38,30 @@ import std, parquet;
         vals: u32[>..] = [],
     }
 
-    thread_fn rg_decode_worker(reply_to: i64) {
+    struct RgGbRes {
+        ki:     i64     = 0,
+        ok:     bool    = false,
+        sums:   u64[64] = [0; 64],
+        counts: i64[64] = [0; 64],
+    }
+
+    thread_fn rg_worker(reply_to: i64) {
+        var scratch: u32[>..] = [];
         loop {
-            let job = mget<RgDecodeJob>();
+            let job = mget<RgWorkJob>();
             if job.ki < 0 { break; }
-            var vals: u32[>..] = [];
-            let ok = parquet::decode_u32_col_chunk(job.bytes[..], job.cm, job.nullable, vals);
-            let good = ok && vals.len == job.cm.num_values;
-            if !good { vals.clear(); }
-            let _ = mput(reply_to, RgDecodeRes { ki: job.ki, ok: good, vals: copy(vals) });
+            if job.mode == 0 {
+                let ok = parquet::decode_u32_col_chunk(job.bytes[..], job.cm, job.nullable, scratch);
+                let good = ok && scratch.len == job.cm.num_values;
+                if !good { scratch.clear(); }
+                let _ = mput(reply_to, RgDecodeRes { ki: job.ki, ok: good, vals: copy(scratch) });
+            } else {
+                var res = RgGbRes { ki: job.ki, ok: false };
+                res.ok = eval_rg_gb_u32(job.bytes[..], job.cm, job.nullable,
+                                        job.thresh, job.num_groups, scratch,
+                                        res.sums[..], res.counts[..]);
+                let _ = mput(reply_to, res);
+            }
         }
     }
 }
@@ -86,7 +120,7 @@ fn decode_u32_col_chunks(raw_chunks: const u8[:], meta: const parquet::ParquetFi
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             for _ in 1..nw {
-                wids.push(thread_spawn(rg_decode_worker, reply_to));
+                wids.push(thread_spawn(rg_worker, reply_to));
             }
             var sent: i64 = 0;
             var all_ok = true;
@@ -98,8 +132,8 @@ fn decode_u32_col_chunks(raw_chunks: const u8[:], meta: const parquet::ParquetFi
                 let clen = chunk_lens[ki];
                 cbuf.clear();
                 cbuf.append(raw_chunks[coff..coff + clen]);
-                if mput(wids[slot - 1], RgDecodeJob {
-                    ki: ki, cm: cms[ki], nullable: col_null, bytes: copy(cbuf),
+                if mput(wids[slot - 1], RgWorkJob {
+                    ki: ki, mode: 0, cm: cms[ki], nullable: col_null, bytes: copy(cbuf),
                 }) {
                     sent += 1;
                 } else {
@@ -130,7 +164,7 @@ fn decode_u32_col_chunks(raw_chunks: const u8[:], meta: const parquet::ParquetFi
                 }
             }
             for w in 0..wids.len {
-                let _ = mput(wids[w], RgDecodeJob { ki: -1 });
+                let _ = mput(wids[w], RgWorkJob { ki: -1 });
             }
             for w in 0..wids.len {
                 thread_wait(wids[w]);
@@ -147,6 +181,112 @@ fn decode_u32_col_chunks(raw_chunks: const u8[:], meta: const parquet::ParquetFi
         if local.len != cms[ki].num_values { return false; }
         let roff = out_row_offs[ki];
         out_vals[roff..roff + local.len].copy_from(local[..]);
+    }
+    return true;
+}
+
+// Track 37C-Perf-3: Fused Multi-RG Parallel Decode -> Filter (`v > thresh`) -> GroupBy (`v % num_groups`)
+// with 0 full-column materialization and <= 1 KiB cross-thread tile traffic per RG!
+fn filter_groupby_u32_chunks(raw_chunks: const u8[:], meta: const parquet::ParquetFileMeta&,
+                             val_ci: i64, kept_rgs: const i64[:],
+                             chunk_offs: const i64[:], chunk_lens: const i64[:],
+                             thresh: u32, num_groups: i64,
+                             out_sums: u64[>..]&, out_counts: i64[>..]&) -> bool {
+    out_sums.clear();
+    out_counts.clear();
+    if num_groups <= 0 || num_groups > 64 { return false; }
+    out_sums.resize(num_groups, 0);
+    out_counts.resize(num_groups, 0);
+    let nk = kept_rgs.len;
+    if nk == 0 { return true; }
+    if val_ci < 0 || val_ci >= meta.schema.len { return false; }
+    if chunk_offs.len != nk || chunk_lens.len != nk { return false; }
+    let col_null = meta.schema[val_ci].nullable;
+    var cms: parquet::ReadColChunkMeta[>..] = [];
+    cms.resize(nk, parquet::ReadColChunkMeta {});
+    for ki in 0..nk {
+        let rgi = kept_rgs[ki];
+        if rgi < 0 || rgi >= meta.rgs.len { return false; }
+        let rg = meta.rgs[rgi];
+        if rg.col_start < 0 || val_ci >= rg.col_count ||
+           rg.col_start >= meta.cols.len || val_ci >= meta.cols.len - rg.col_start {
+            return false;
+        }
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        if coff < 0 || clen < 0 || coff > raw_chunks.len || clen > raw_chunks.len - coff { return false; }
+        cms[ki] = meta.cols[rg.col_start + val_ci];
+    }
+
+    #if TARGET_OS != "wasi" {
+        let hw = hardware_threads();
+        var nw = if hw > 16 { 16 } else if hw < 1 { 1 } else { hw };
+        if nw > nk { nw = nk; }
+        if nw > 1 {
+            let reply_to = worker_id();
+            var wids: i64[>..] = [];
+            for _ in 1..nw { wids.push(thread_spawn(rg_worker, reply_to)); }
+            var sent: i64 = 0;
+            var all_ok = true;
+            var cbuf: u8[>..] = [];
+            for ki in 0..nk {
+                let slot = ki % nw;
+                if slot == 0 { continue; }
+                let coff = chunk_offs[ki];
+                let clen = chunk_lens[ki];
+                cbuf.clear();
+                cbuf.append(raw_chunks[coff..coff + clen]);
+                if mput(wids[slot - 1], RgWorkJob {
+                    ki: ki, mode: 1, cm: cms[ki], nullable: col_null,
+                    thresh: thresh, num_groups: num_groups, bytes: copy(cbuf),
+                }) {
+                    sent += 1;
+                } else {
+                    all_ok = false;
+                }
+            }
+            var l_sums: u64[64] = [0; 64];
+            var l_cnts: i64[64] = [0; 64];
+            var scratch: u32[>..] = [];
+            var ki0: i64 = 0;
+            while ki0 < nk {
+                let coff = chunk_offs[ki0];
+                let clen = chunk_lens[ki0];
+                if !eval_rg_gb_u32(raw_chunks[coff..coff + clen], cms[ki0], col_null,
+                                   thresh, num_groups, scratch, l_sums[..], l_cnts[..]) {
+                    all_ok = false;
+                }
+                ki0 += nw;
+            }
+            for g in 0..num_groups {
+                out_sums[g] += l_sums[g];
+                out_counts[g] += l_cnts[g];
+            }
+            for _ in 0..sent {
+                let res = mget<RgGbRes>();
+                if !res.ok {
+                    all_ok = false;
+                } else {
+                    for g in 0..num_groups {
+                        out_sums[g] += res.sums[g];
+                        out_counts[g] += res.counts[g];
+                    }
+                }
+            }
+            for w in 0..wids.len { let _ = mput(wids[w], RgWorkJob { ki: -1 }); }
+            for w in 0..wids.len { thread_wait(wids[w]); }
+            return all_ok;
+        }
+    }
+
+    var local: u32[>..] = [];
+    for ki in 0..nk {
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        if !eval_rg_gb_u32(raw_chunks[coff..coff + clen], cms[ki], col_null,
+                           thresh, num_groups, local, out_sums[..], out_counts[..]) {
+            return false;
+        }
     }
     return true;
 }

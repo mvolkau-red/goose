@@ -1445,7 +1445,7 @@ struct CodeGen {
     string GenSliceEq(TypeExpr *st, const string &l, const string &r);
     string GenRangeEq(TypeExpr *elem, const string &ae, const string &an, const string &be,
                       const string &bn);
-    enum VecElem { VE_F32, VE_F64, VE_U8, VE_U32, VE_U64 };
+    enum VecElem { VE_F32, VE_F64, VE_U8, VE_I16, VE_U16, VE_U32, VE_U64 };
     void GenElemwiseInto(TypeExpr *t, TType op, Line line, const string &l,
                          const string &r, const string &dst,
                          bool lscalar = false, bool rscalar = false);

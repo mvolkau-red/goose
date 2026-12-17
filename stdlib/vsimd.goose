@@ -1,7 +1,7 @@
 // Mechanical Sympathy Tier B — Typed Portable SIMD Vectors, `clmul64`, `pext`/`pdep`,
 // Non-Temporal Vector Stores & Shared Zero-`pext` `mask_to_indices_u32` (Stage 35A).
 //
-// Value types (`u8x16`, `u8x32`, `u32x8`, `u64x4`, `f32x8`, `f64x4`) lower `+`, `-`, `*`,
+// Value types (`u8x16`, `u8x32`, `i16x16`, `u16x16`, `u32x8`, `u64x4`, `f32x8`, `f64x4`) lower `+`, `-`, `*`,
 // `&`, `|`, `^`, `~` natively via `GS_VEC` (vector_size) and dispatch intrinsics via
 // `GS_SIMD_*_MODE` (AVX2/BMI2/PCLMUL inside `simd fn` or `--cpu=native`, bit-exact
 // portable fallback on TinyCC/WASM/baseline).
@@ -10,6 +10,8 @@ import std;
 
 #align(16) struct u8x16 { v: u8[16] }
 #align(32) struct u8x32 { v: u8[32] }
+#align(32) struct i16x16 { v: i16[16] }
+#align(32) struct u16x16 { v: u16[16] }
 #align(32) struct u32x8 { v: u32[8] }
 #align(32) struct u64x4 { v: u64[4] }
 #align(32) struct f32x8 { v: f32[8] }
@@ -59,6 +61,10 @@ extern fn simd_raw::copy16_u8_out(src: const u8x16&, dst: u8&) = "gs_v16_copy";
 extern fn simd_raw::copy32_u8_in(src: const u8&, dst: u8x32&) = "gs_v32_copy";
 extern fn simd_raw::copy32_u8_out(src: const u8x32&, dst: u8&) = "gs_v32_copy";
 extern fn simd_raw::store_nt_u8(dst: u8&, src: const u8x32&) = "gs_v32_store_nt";
+extern fn simd_raw::copy32_i16_in(src: const i16&, dst: i16x16&) = "gs_v32_copy";
+extern fn simd_raw::copy32_i16_out(src: const i16x16&, dst: i16&) = "gs_v32_copy";
+extern fn simd_raw::copy32_u16_in(src: const u16&, dst: u16x16&) = "gs_v32_copy";
+extern fn simd_raw::copy32_u16_out(src: const u16x16&, dst: u16&) = "gs_v32_copy";
 extern fn simd_raw::copy32_u32_in(src: const u32&, dst: u32x8&) = "gs_v32_copy";
 extern fn simd_raw::copy32_u32_out(src: const u32x8&, dst: u32&) = "gs_v32_copy";
 extern fn simd_raw::store_nt_u32(dst: u32&, src: const u32x8&) = "gs_v32_store_nt";
@@ -114,10 +120,19 @@ extern fn simd_raw::v32_min_f64(a: const f64x4&, b: const f64x4&, o: f64x4&) = "
 extern fn simd_raw::v32_max_f64(a: const f64x4&, b: const f64x4&, o: f64x4&) = "gs_v32_max_f64";
 extern fn simd_raw::v32_blendv_f64(a: const f64x4&, b: const f64x4&, m: const f64x4&, o: f64x4&) = "gs_v32_blendv_64";
 extern fn simd_raw::v32_movemask_f64(a: const f64x4&) -> u32 = "gs_v32_movemask_64";
+extern fn simd_raw::v32_fma_f32(a: const f32x8&, b: const f32x8&, c: const f32x8&, o: f32x8&) = "gs_v32_fma_f32";
+extern fn simd_raw::v32_fma_f64(a: const f64x4&, b: const f64x4&, c: const f64x4&, o: f64x4&) = "gs_v32_fma_f64";
+extern fn simd_raw::v32_add_i16(a: const i16x16&, b: const i16x16&, o: i16x16&) = "gs_v32_add_i16";
+extern fn simd_raw::v32_cvtepi8_i16(a: const u8x16&, o: i16x16&) = "gs_v32_cvtepi8_i16";
+extern fn simd_raw::v32_madd_i16(a: const i16x16&, b: const i16x16&, o: u32x8&) = "gs_v32_madd_i16";
+extern fn simd_raw::v32_maddubs_u8_i8(a: const u8x32&, b: const u8x32&, o: i16x16&) = "gs_v32_maddubs_u8_i8";
+extern fn simd_raw::v32_sign_i8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_sign_i8";
 
 // ---- Splats ----
 inline fn splat_u8x16(x: u8) -> u8x16 { return u8x16 { v: [x; 16] }; }
 inline fn splat_u8x32(x: u8) -> u8x32 { return u8x32 { v: [x; 32] }; }
+inline fn splat_i16x16(x: i16) -> i16x16 { return i16x16 { v: [x; 16] }; }
+inline fn splat_u16x16(x: u16) -> u16x16 { return u16x16 { v: [x; 16] }; }
 inline fn splat_u32x8(x: u32) -> u32x8 { return u32x8 { v: [x; 8] }; }
 inline fn splat_u64x4(x: u64) -> u64x4 { return u64x4 { v: [x; 4] }; }
 inline fn splat_f32x8(x: f32) -> f32x8 { return f32x8 { v: [x; 8] }; }
@@ -206,6 +221,30 @@ requires off >= 0 && off <= dst.len - 4 {
     assert(off >= 0 && off <= dst.len - 4);
     simd_raw::copy32_f64_out(v, dst[off]);
 }
+inline fn load_i16x16(s: const i16[:], off: i64) -> i16x16
+requires off >= 0 && off <= s.len - 16 {
+    assert(off >= 0 && off <= s.len - 16);
+    var o = i16x16 { v: [0; 16] };
+    simd_raw::copy32_i16_in(s[off], o);
+    return o;
+}
+inline fn store_i16x16(dst: i16[:], off: i64, v: i16x16)
+requires off >= 0 && off <= dst.len - 16 {
+    assert(off >= 0 && off <= dst.len - 16);
+    simd_raw::copy32_i16_out(v, dst[off]);
+}
+inline fn load_u16x16(s: const u16[:], off: i64) -> u16x16
+requires off >= 0 && off <= s.len - 16 {
+    assert(off >= 0 && off <= s.len - 16);
+    var o = u16x16 { v: [0; 16] };
+    simd_raw::copy32_u16_in(s[off], o);
+    return o;
+}
+inline fn store_u16x16(dst: u16[:], off: i64, v: u16x16)
+requires off >= 0 && off <= dst.len - 16 {
+    assert(off >= 0 && off <= dst.len - 16);
+    simd_raw::copy32_u16_out(v, dst[off]);
+}
 
 // ---- Value-returning portable vector operations ----
 inline fn pshufb_u8x16(t: u8x16, idx: u8x16) -> u8x16 { var o = u8x16 { v: [0; 16] }; simd_raw::v16_pshufb(t, idx, o); return o; }
@@ -265,6 +304,82 @@ inline fn min_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }
 inline fn max_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_max_f64(a, b, o); return o; }
 inline fn blendv_f64x4(a: f64x4, b: f64x4, mask: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_blendv_f64(a, b, mask, o); return o; }
 inline fn movemask_f64x4(a: f64x4) -> u32 { return simd_raw::v32_movemask_f64(a); }
+
+// ---- Track 37C-Perf-3: FMA (fused 1-rounding when HW FMA is active, a*b+c otherwise;
+//      <= 0.5 ULP of |a*b|+|c|, <= 1 ULP on same-sign operands) + 5 bit-exact i16x16/u16x16/i8x32 ops ----
+inline fn fma_f32x8(a: f32x8, b: f32x8, c: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_fma_f32(a, b, c, o); return o; }
+inline fn fma_f64x4(a: f64x4, b: f64x4, c: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_fma_f64(a, b, c, o); return o; }
+inline fn add_i16x16(a: i16x16, b: i16x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_add_i16(a, b, o); return o; }
+inline fn cvtepi8_i16x16(a: u8x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_cvtepi8_i16(a, o); return o; }
+inline fn madd_i16(a: i16x16, b: i16x16) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_madd_i16(a, b, o); return o; }
+inline fn maddubs_u8_i8(a: u8x32, b: u8x32) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_maddubs_u8_i8(a, b, o); return o; }
+inline fn sign_i8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_sign_i8(a, b, o); return o; }
+
+// Pure reference implementations (used with `@verify::shadow` and Z3 `QF_BV` equivalence proofs).
+pure fn fma_f32x8_ref(a: f32x8, b: f32x8, c: f32x8) -> f32x8 {
+    var o = f32x8 { v: [0.0; 8] };
+    for i in 0..8 { o.v[i] = a.v[i] * b.v[i] + c.v[i]; }
+    return o;
+}
+pure fn fma_f64x4_ref(a: f64x4, b: f64x4, c: f64x4) -> f64x4 {
+    var o = f64x4 { v: [0.0; 4] };
+    for i in 0..4 { o.v[i] = a.v[i] * b.v[i] + c.v[i]; }
+    return o;
+}
+pure fn add_i16x16_ref(a: i16x16, b: i16x16) -> i16x16 {
+    var o = i16x16 { v: [0; 16] };
+    for i in 0..16 {
+        let ua: u16 = a.v[i] as! u16;
+        let ub: u16 = b.v[i] as! u16;
+        o.v[i] = (ua + ub) as! i16;
+    }
+    return o;
+}
+pure fn cvtepi8_i16x16_ref(a: u8x16) -> i16x16 {
+    var o = i16x16 { v: [0; 16] };
+    for i in 0..16 {
+        let s: i8 = a.v[i] as! i8;
+        o.v[i] = s;
+    }
+    return o;
+}
+pure fn madd_i16_ref(a: i16x16, b: i16x16) -> u32x8 {
+    var o = u32x8 { v: [0; 8] };
+    for i in 0..8 {
+        let p0: i32 = (a.v[2 * i] as i32) * b.v[2 * i];
+        let p1: i32 = (a.v[2 * i + 1] as i32) * b.v[2 * i + 1];
+        o.v[i] = (p0 as! u32) + (p1 as! u32);
+    }
+    return o;
+}
+pure fn maddubs_u8_i8_ref(a: u8x32, b: u8x32) -> i16x16 {
+    var o = i16x16 { v: [0; 16] };
+    for i in 0..16 {
+        let a0: i32 = a.v[2 * i];
+        let b0: i32 = b.v[2 * i] as! i8;
+        let a1: i32 = a.v[2 * i + 1];
+        let b1: i32 = b.v[2 * i + 1] as! i8;
+        let s = a0 * b0 + a1 * b1;
+        o.v[i] = clamp(s, -32768, 32767) as! i16;
+    }
+    return o;
+}
+pure fn sign_i8x32_ref(a: u8x32, b: u8x32) -> u8x32 {
+    var o = u8x32 { v: [0; 32] };
+    for i in 0..32 {
+        let sb: i8 = b.v[i] as! i8;
+        if sb < 0 { o.v[i] = 0 - a.v[i]; }
+        else if sb == 0 { o.v[i] = 0; }
+        else { o.v[i] = a.v[i]; }
+    }
+    return o;
+}
+
+inline fn hsum_i16x16(a: i16x16) -> i32 {
+    var s: i32 = 0;
+    for i in 0..16 { s += a.v[i]; }
+    return s;
+}
 
 inline fn hsum_u32x8(a: u32x8) -> u32 {
     return a.v[0] + a.v[1] + a.v[2] + a.v[3] + a.v[4] + a.v[5] + a.v[6] + a.v[7];

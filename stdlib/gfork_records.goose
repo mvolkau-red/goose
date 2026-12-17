@@ -9,7 +9,7 @@
 //       and Z3-verified `#migrate(from = V1, to = V2, ver = N)`!
 namespace gfork_records;
 
-import std, binary, comptime, app, sim, gfork_core, vsimd;
+import std, math, binary, comptime, app, sim, gfork_core, vsimd, dictionary, ilp, sort_simd;
 
 const I32_MAX: i64 = 2147483647;
 const MAX_IDX_CAP: i64 = 1073741824; // 1 << 30
@@ -134,106 +134,102 @@ pure fn next_pow2_cap(min_cap: i64, floor_cap: i64) -> i64 {
     return cap;
 }
 
-soa struct I64Slot {
-    key: i64,
-    row: i32,
-}
-
+// 16-way SIMD SwissTable `I64Idx` directly wrapping `stdlib/dictionary.goose`!
 struct I64Idx {
-    count: i64          = 0,
-    used:  i64          = 0,
-    slots: I64Slot[>..] = [],
-}
-
-fn i64_idx_grow(idx: I64Idx&, min_cap: i64) {
-    let cap = next_pow2_cap(min_cap, max(idx.count * 2 + 1, 16));
-    var ns: I64Slot[>..] = [];
-    ns.resize(cap, I64Slot { key: 0, row: IDX_EMPTY });
-    let mask = cap - 1;
-    for i in 0..idx.slots.len {
-        let r = idx.slots[i].row;
-        if r >= 0 {
-            let k = idx.slots[i].key;
-            var slot = (hash_i64(k) as! i64) & mask;
-            while ns[slot].row != IDX_EMPTY { slot = (slot + 1) & mask; }
-            ns[slot].key = k;
-            ns[slot].row = r;
-        }
-    }
-    idx.slots = copy(ns);
-    idx.used = idx.count;
+    count: i64                  = 0,
+    map:   dictionary<i64, i32> = dictionary<i64, i32> {},
 }
 
 fn i64_idx_put(idx: I64Idx&, key: i64, row_idx: i32) {
     assert(row_idx >= 0);
-    if idx.slots.len == 0 || (idx.used + 1) * 10 >= idx.slots.len * 7 {
-        let next_cap = if idx.slots.len == 0 {
-            64
-        } else if idx.count * 10 < idx.slots.len * 4 {
-            idx.slots.len // Tombstone-heavy churn: rehash in-place without doubling!
-        } else {
-            idx.slots.len * 2
-        };
-        i64_idx_grow(idx, next_cap);
-    }
-    let mask = idx.slots.len - 1;
-    var slot = (hash_i64(key) as! i64) & mask;
-    var first_tomb: i64 = -1;
-    loop {
-        let r = idx.slots[slot].row;
-        if r == IDX_EMPTY {
-            let dst = if first_tomb >= 0 { first_tomb } else { slot };
-            if first_tomb < 0 { idx.used += 1; }
-            idx.slots[dst].key = key;
-            idx.slots[dst].row = row_idx;
-            idx.count += 1;
-            return;
-        }
-        if r == IDX_TOMB {
-            if first_tomb < 0 { first_tomb = slot; }
-        } else if idx.slots[slot].key == key {
-            idx.slots[slot].row = row_idx;
-            return;
-        }
-        slot = (slot + 1) & mask;
-    }
+    let _ = idx.map.insert(key, row_idx);
+    idx.count = idx.map.count;
 }
 
 pure fn i64_idx_get(idx: const I64Idx&, key: i64) -> i32 {
-    let n = idx.slots.len;
-    if n == 0 { return IDX_EMPTY; }
-    let mask = n - 1;
-    var slot = (hash_i64(key) as! i64) & mask;
+    if idx.map.count == 0 { return IDX_EMPTY; }
+    let h = key.hash();
+    let h2 = dict_h2(h);
+    let gmask = (idx.map.slots.len >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
     loop {
-        let r = idx.slots[slot].row;
-        if r == IDX_EMPTY { return IDX_EMPTY; }
-        if r >= 0 && idx.slots[slot].key == key { return r; }
-        slot = (slot + 1) & mask;
+        let base = g << 4;
+        var m = match_byte16(idx.map.slots.tag, base, h2);
+        while m != 0 {
+            let si = base + ctz(m);
+            if idx.map.slots[si].kv.key == key { return idx.map.slots[si].kv.val; }
+            m &= m - 1;
+        }
+        if match_byte16(idx.map.slots.tag, base, DICT_EMPTY) != 0 { return IDX_EMPTY; }
+        step += 1;
+        g = (g + step) & gmask;
     }
 }
 
 fn i64_idx_del(idx: I64Idx&, key: i64) -> bool {
-    let n = idx.slots.len;
-    if n == 0 { return false; }
-    let mask = n - 1;
-    var slot = (hash_i64(key) as! i64) & mask;
-    loop {
-        let r = idx.slots[slot].row;
-        if r == IDX_EMPTY { return false; }
-        if r >= 0 && idx.slots[slot].key == key {
-            idx.slots[slot].row = IDX_TOMB;
-            idx.count -= 1;
-            return true;
-        }
-        slot = (slot + 1) & mask;
-    }
+    let ok = idx.map.remove(key);
+    idx.count = idx.map.count;
+    return ok;
 }
 
-// Zero-duplication unique string index: stores `(hash64, StrHandle, row_idx)` in 128 B-aligned SoA slots!
+struct I64MgetCoro {
+    qi:    i64 = 0,
+    key:   i64 = 0,
+    h2:    u8  = 0,
+    g:     i64 = 0,
+    step:  i64 = 0,
+}
+
+// 8-in-flight AMAC batched `I64Idx` lookup using `ilp::interleave_coros` (hides LLC tag-group misses).
+fn i64_idx_mget(idx: const I64Idx&, keys: const i64[:], out_rows: i32[>..]&) {
+    let n = keys.len;
+    out_rows.clear();
+    out_rows.resize(n, IDX_EMPTY);
+    if n == 0 || idx.map.count == 0 { return; }
+    let gmask = (idx.map.slots.len >> 4) - 1;
+    let tags = idx.map.slots.tag;
+    ilp::interleave_coros<I64MgetCoro>(n, 8) { qi, is_init, c, keep =>
+        if is_init {
+            let k = keys[qi];
+            let h = k.hash();
+            c.qi = qi;
+            c.key = k;
+            c.h2 = dict_h2(h);
+            c.g = (h as! i64) & gmask;
+            c.step = 0;
+            prefetch_read(tags[c.g << 4], 3);
+        } else {
+            let base = c.g << 4;
+            var m = match_byte16(tags, base, c.h2);
+            while m != 0 {
+                let si = base + ctz(m);
+                if idx.map.slots[si].kv.key == c.key {
+                    out_rows[c.qi] = idx.map.slots[si].kv.val;
+                    keep = false;
+                    break;
+                }
+                m &= m - 1;
+            }
+            if keep {
+                if match_byte16(tags, base, DICT_EMPTY) != 0 {
+                    keep = false;
+                } else {
+                    c.step += 1;
+                    c.g = (c.g + c.step) & gmask;
+                    prefetch_read(tags[c.g << 4], 3);
+                }
+            }
+        }
+    };
+}
+
+// Zero-duplication 16-way SIMD SwissTable unique string index (`match_byte16` + `dict_h2`!).
 soa struct StrSlot {
-    hash:   u64,
-    handle: StrHandle,
-    row:    i32,
+    sealed tag: u8,
+    hash:       u64,
+    handle:     StrHandle,
+    row:        i32,
 }
 
 struct StrIdx {
@@ -245,17 +241,28 @@ struct StrIdx {
 fn str_idx_grow(idx: StrIdx&, min_cap: i64) {
     let cap = next_pow2_cap(min_cap, max(idx.count * 2 + 1, 16));
     var ns: StrSlot[>..] = [];
-    ns.resize(cap, StrSlot { hash: 0, handle: arena_null(), row: IDX_EMPTY });
-    let mask = cap - 1;
+    ns.resize(cap, StrSlot { tag: DICT_EMPTY, hash: 0, handle: arena_null(), row: IDX_EMPTY });
+    let gmask = (cap >> 4) - 1;
     for i in 0..idx.slots.len {
-        let r = idx.slots[i].row;
-        if r >= 0 {
+        let tg = idx.slots[i].tag;
+        if tg < 128 {
             let h = idx.slots[i].hash;
-            var slot = (h as! i64) & mask;
-            while ns[slot].row != IDX_EMPTY { slot = (slot + 1) & mask; }
-            ns[slot].hash = h;
-            ns[slot].handle = idx.slots[i].handle;
-            ns[slot].row = r;
+            var g = (h as! i64) & gmask;
+            var step: i64 = 0;
+            loop {
+                let base = g << 4;
+                let nf = match_high_bit16(ns.tag, base);
+                if nf != 0 {
+                    let dst = base + ctz(nf);
+                    ns[dst].tag = tg;
+                    ns[dst].hash = h;
+                    ns[dst].handle = idx.slots[i].handle;
+                    ns[dst].row = idx.slots[i].row;
+                    break;
+                }
+                step += 1;
+                g = (g + step) & gmask;
+            }
         }
     }
     idx.slots = copy(ns);
@@ -264,7 +271,7 @@ fn str_idx_grow(idx: StrIdx&, min_cap: i64) {
 
 fn str_idx_put(idx: StrIdx&, arena: const VarArena&, key_h: StrHandle, row_idx: i32) {
     assert(row_idx >= 0 && !arena_is_null(key_h));
-    if idx.slots.len == 0 || (idx.used + 1) * 10 >= idx.slots.len * 7 {
+    if idx.slots.len == 0 || (idx.used + 1) * 8 >= idx.slots.len * 7 {
         let next_cap = if idx.slots.len == 0 {
             64
         } else if idx.count * 10 < idx.slots.len * 4 {
@@ -276,62 +283,266 @@ fn str_idx_put(idx: StrIdx&, arena: const VarArena&, key_h: StrHandle, row_idx: 
     }
     let key = arena_view(arena, key_h);
     let h = hash_bytes(key);
-    let mask = idx.slots.len - 1;
-    var slot = (h as! i64) & mask;
-    var first_tomb: i64 = -1;
+    let h2 = dict_h2(h);
+    let gmask = (idx.slots.len >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
+    var first_free: i64 = -1;
     loop {
-        let r = idx.slots[slot].row;
-        if r == IDX_EMPTY {
-            let dst = if first_tomb >= 0 { first_tomb } else { slot };
-            if first_tomb < 0 { idx.used += 1; }
-            idx.slots[dst].hash = h;
-            idx.slots[dst].handle = key_h;
-            idx.slots[dst].row = row_idx;
+        let base = g << 4;
+        var m = match_byte16(idx.slots.tag, base, h2);
+        while m != 0 {
+            let si = base + ctz(m);
+            if idx.slots[si].hash == h && arena_view(arena, idx.slots[si].handle) == key {
+                idx.slots[si].handle = key_h;
+                idx.slots[si].row = row_idx;
+                return;
+            }
+            m &= m - 1;
+        }
+        if first_free < 0 {
+            let nf = match_high_bit16(idx.slots.tag, base);
+            if nf != 0 { first_free = base + ctz(nf); }
+        }
+        if match_byte16(idx.slots.tag, base, DICT_EMPTY) != 0 {
+            if idx.slots[first_free].tag == DICT_EMPTY { idx.used += 1; }
+            idx.slots[first_free].tag = h2;
+            idx.slots[first_free].hash = h;
+            idx.slots[first_free].handle = key_h;
+            idx.slots[first_free].row = row_idx;
             idx.count += 1;
             return;
         }
-        if r == IDX_TOMB {
-            if first_tomb < 0 { first_tomb = slot; }
-        } else if idx.slots[slot].hash == h && arena_view(arena, idx.slots[slot].handle) == key {
-            idx.slots[slot].handle = key_h;
-            idx.slots[slot].row = row_idx;
-            return;
-        }
-        slot = (slot + 1) & mask;
+        step += 1;
+        g = (g + step) & gmask;
     }
 }
 
 pure fn str_idx_get(idx: const StrIdx&, arena: const VarArena&, key: const u8[:]) -> i32 {
     let n = idx.slots.len;
-    if n == 0 { return IDX_EMPTY; }
+    if n == 0 || idx.count == 0 { return IDX_EMPTY; }
     let h = hash_bytes(key);
-    let mask = n - 1;
-    var slot = (h as! i64) & mask;
+    let h2 = dict_h2(h);
+    let gmask = (n >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
     loop {
-        let r = idx.slots[slot].row;
-        if r == IDX_EMPTY { return IDX_EMPTY; }
-        if r >= 0 && idx.slots[slot].hash == h && arena_view(arena, idx.slots[slot].handle) == key {
-            return r;
+        let base = g << 4;
+        var m = match_byte16(idx.slots.tag, base, h2);
+        while m != 0 {
+            let si = base + ctz(m);
+            if idx.slots[si].hash == h && arena_view(arena, idx.slots[si].handle) == key {
+                return idx.slots[si].row;
+            }
+            m &= m - 1;
         }
-        slot = (slot + 1) & mask;
+        if match_byte16(idx.slots.tag, base, DICT_EMPTY) != 0 { return IDX_EMPTY; }
+        step += 1;
+        g = (g + step) & gmask;
     }
 }
 
 fn str_idx_del(idx: StrIdx&, arena: const VarArena&, key: const u8[:]) -> bool {
     let n = idx.slots.len;
-    if n == 0 { return false; }
+    if n == 0 || idx.count == 0 { return false; }
     let h = hash_bytes(key);
-    let mask = n - 1;
-    var slot = (h as! i64) & mask;
+    let h2 = dict_h2(h);
+    let gmask = (n >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
     loop {
-        let r = idx.slots[slot].row;
-        if r == IDX_EMPTY { return false; }
-        if r >= 0 && idx.slots[slot].hash == h && arena_view(arena, idx.slots[slot].handle) == key {
-            idx.slots[slot].row = IDX_TOMB;
-            idx.count -= 1;
-            return true;
+        let base = g << 4;
+        var m = match_byte16(idx.slots.tag, base, h2);
+        while m != 0 {
+            let si = base + ctz(m);
+            if idx.slots[si].hash == h && arena_view(arena, idx.slots[si].handle) == key {
+                let has_empty = match_byte16(idx.slots.tag, base, DICT_EMPTY) != 0;
+                idx.slots[si].tag = if has_empty { DICT_EMPTY } else { DICT_DELETED };
+                idx.slots[si].row = IDX_TOMB;
+                if has_empty && idx.used > 0 { idx.used -= 1; }
+                idx.count -= 1;
+                return true;
+            }
+            m &= m - 1;
         }
-        slot = (slot + 1) & mask;
+        if match_byte16(idx.slots.tag, base, DICT_EMPTY) != 0 { return false; }
+        step += 1;
+        g = (g + step) & gmask;
+    }
+}
+
+struct StrMgetCoro {
+    qi:     i64 = 0,
+    h:      u64 = 0,
+    h2:     u8  = 0,
+    g:      i64 = 0,
+    step:   i64 = 0,
+    cand_m: u32 = 0,
+    cand_s: i64 = -1,
+    stage:  i64 = 0, // 0 = probe tag group, 1 = verify arena bytes after prefetch
+}
+
+// 8-in-flight 2-hop AMAC batched `StrIdx` lookup (hop 1: tag group, hop 2: VarArena key bytes!).
+fn str_idx_mget(idx: const StrIdx&, arena: const VarArena&,
+                keys_buf: const u8[:], k_offs: const i64[:], k_lens: const i64[:],
+                out_rows: i32[>..]&) {
+    let n = k_offs.len;
+    out_rows.clear();
+    out_rows.resize(n, IDX_EMPTY);
+    if n == 0 || k_lens.len != n || idx.slots.len == 0 || idx.count == 0 { return; }
+    let gmask = (idx.slots.len >> 4) - 1;
+    let tags = idx.slots.tag;
+    ilp::interleave_coros<StrMgetCoro>(n, 8) { qi, is_init, c, keep =>
+        if is_init {
+            let k = keys_buf[k_offs[qi]..k_offs[qi] + k_lens[qi]];
+            let h = hash_bytes(k);
+            c.qi = qi;
+            c.h = h;
+            c.h2 = dict_h2(h);
+            c.g = (h as! i64) & gmask;
+            c.step = 0;
+            c.cand_m = 0;
+            c.cand_s = -1;
+            c.stage = 0;
+            prefetch_read(tags[c.g << 4], 3);
+        } else if c.stage == 1 {
+            let si = c.cand_s;
+            let k = keys_buf[k_offs[c.qi]..k_offs[c.qi] + k_lens[c.qi]];
+            if arena_view(arena, idx.slots[si].handle) == k {
+                out_rows[c.qi] = idx.slots[si].row;
+                keep = false;
+            } else {
+                // Resume remaining h2 matches in current group.
+                c.stage = 0;
+                var found_next = false;
+                let base = c.g << 4;
+                while c.cand_m != 0 {
+                    let s2 = base + ctz(c.cand_m as u64);
+                    c.cand_m &= c.cand_m - 1;
+                    if idx.slots[s2].hash == c.h {
+                        let sh = idx.slots[s2].handle;
+                        if sh.off >= 0 && sh.off < arena.buf.len { prefetch_read(arena.buf[sh.off], 3); }
+                        c.cand_s = s2;
+                        c.stage = 1;
+                        found_next = true;
+                        break;
+                    }
+                }
+                if !found_next {
+                    if match_byte16(tags, base, DICT_EMPTY) != 0 {
+                        keep = false;
+                    } else {
+                        c.step += 1;
+                        c.g = (c.g + c.step) & gmask;
+                        prefetch_read(tags[c.g << 4], 3);
+                    }
+                }
+            }
+        } else {
+            let base = c.g << 4;
+            var m = match_byte16(tags, base, c.h2);
+            var dispatched = false;
+            while m != 0 {
+                let si = base + ctz(m);
+                m &= m - 1;
+                if idx.slots[si].hash == c.h {
+                    let sh = idx.slots[si].handle;
+                    if sh.off >= 0 && sh.off < arena.buf.len { prefetch_read(arena.buf[sh.off], 3); }
+                    c.cand_m = m;
+                    c.cand_s = si;
+                    c.stage = 1;
+                    dispatched = true;
+                    break;
+                }
+            }
+            if !dispatched {
+                if match_byte16(tags, base, DICT_EMPTY) != 0 {
+                    keep = false;
+                } else {
+                    c.step += 1;
+                    c.g = (c.g + c.step) & gmask;
+                    prefetch_read(tags[c.g << 4], 3);
+                }
+            }
+        }
+    };
+}
+
+// Single-pass fused multi-predicate + AVX2 `fma_f32x8` linear-scoring + Top-K projection (0 intermediate selection arrays!).
+simd fn filter_score_soa_inner(f0: const f32[:], f1: const f32[:], f2: const f32[:],
+                               tags: const u8[:], want_tag: u8, min_f0: f32,
+                               w0: f32, w1: f32, w2: f32, bias: f32,
+                               scores: f32[:]) {
+    let n = f0.len;
+    let vw0 = vsimd::splat_f32x8(w0);
+    let vw1 = vsimd::splat_f32x8(w1);
+    let vw2 = vsimd::splat_f32x8(w2);
+    let vbias = vsimd::splat_f32x8(bias);
+    let vmin = vsimd::splat_f32x8(min_f0);
+    let vmiss = vsimd::splat_f32x8(-3.4e38);
+    let vsent = vsimd::splat_f32x8(-3.0e38);
+    var i: i64 = 0;
+    while i + 8 <= n {
+        // Fast 8-row tag check before loading remaining columns.
+        var tmask: u32 = 0;
+        for lane in 0..8 {
+            if tags[i + lane] == want_tag { tmask |= (1 as u32) << (lane as! u32); }
+        }
+        if tmask == 0 {
+            vsimd::store_f32x8(scores, i, vmiss);
+            i += 8;
+            continue;
+        }
+        let v0 = vsimd::load_f32x8(f0, i);
+        let pmask = vsimd::movemask_f32x8(vsimd::cmple_f32x8(vmin, v0)) & tmask;
+        if pmask == 0 {
+            vsimd::store_f32x8(scores, i, vmiss);
+            i += 8;
+            continue;
+        }
+        let v1 = vsimd::load_f32x8(f1, i);
+        let v2 = vsimd::load_f32x8(f2, i);
+        let raw_s = vsimd::fma_f32x8(v2, vw2, vsimd::fma_f32x8(v1, vw1, vsimd::fma_f32x8(v0, vw0, vbias)));
+        // Sanitize NaN / sub-sentinel lanes via ordered cmplt(-3.0e38 < raw_s) so NaN never freezes argtopk_desc!
+        let valid_m = vsimd::cmplt_f32x8(vsent, raw_s);
+        let s = vsimd::blendv_f32x8(vmiss, raw_s, valid_m);
+        if pmask == 255 {
+            vsimd::store_f32x8(scores, i, s);
+        } else {
+            for lane in 0..8 {
+                scores[i + lane] = if ((pmask >> (lane as! u32)) & 1) != 0 { s.v[lane] } else { -3.4e38 };
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        if tags[i] == want_tag && f0[i] >= min_f0 {
+            let sc = mul_add(f2[i], w2, mul_add(f1[i], w1, mul_add(f0[i], w0, bias)));
+            scores[i] = if sc > -3.0e38 { sc } else { -3.4e38 };
+        } else {
+            scores[i] = -3.4e38;
+        }
+        i += 1;
+    }
+}
+
+fn filter_score_soa(f0: const f32[:], f1: const f32[:], f2: const f32[:],
+                    tags: const u8[:], want_tag: u8, min_f0: f32,
+                    w0: f32, w1: f32, w2: f32, bias: f32,
+                    k: i64, out_rows: i64[>..]&, out_scores: f32[>..]&) {
+    out_rows.clear();
+    out_scores.clear();
+    let n = f0.len;
+    if n <= 0 || k <= 0 || f1.len != n || f2.len != n || tags.len != n { return; }
+    var scores: f32[>..] = [];
+    scores.resize(n, -3.4e38);
+    filter_score_soa_inner(f0, f1, f2, tags, want_tag, min_f0, w0, w1, w2, bias, scores[..]);
+    var top_idx: i64[>..] = [];
+    sort_simd::argtopk_desc(scores[..], min(k, n), top_idx);
+    for idx in top_idx {
+        if !(scores[idx] > -3.0e38) { break; }
+        out_rows.push(idx);
+        out_scores.push(scores[idx]);
     }
 }
 

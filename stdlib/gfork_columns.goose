@@ -6,6 +6,7 @@
 // codecs, Tier B AVX2/SWAR predicate filters + zero-pext compaction, and par-for morsel
 // aggregations, GroupBy, hash joins, and SIMD OrderBy/TopK.
 import std;
+import math;
 import binary;
 import vsimd;
 import sort_simd;
@@ -1077,6 +1078,46 @@ simd fn filter_str_eq(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[
     return m;
 }
 
+// Shared 512 B stack `u64[64]` dictionary-code bitmask scanner (0 heap allocs for `dict_count <= 4096`;
+// single-hit delegates directly to AVX2 `vsimd::cmpeq_u32x8`!).
+simd fn scan_dict_bitmask(codes: const u32[:], dict_count: i64, mask: const u64[:],
+                          hit_count: i64, single_code: u32, m: SelMask&) {
+    let n = codes.len;
+    let max_c = min(dict_count, mask.len * 64);
+    if n <= 0 || n > RG_ROWS || max_c <= 0 { return; }
+    if hit_count == 1 {
+        let target = vsimd::splat_u32x8(single_code);
+        var i: i64 = 0;
+        while i + 8 <= n {
+            let eq = vsimd::cmpeq_u32x8(vsimd::load_u32x8(codes, i), target);
+            let bm = vsimd::movemask_u32x8(eq) as u64;
+            if bm != 0 { m.words[i >> 6] |= bm << ((i & 63) as! u64); }
+            i += 8;
+        }
+        while i < n {
+            if codes[i] == single_code { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+            i += 1;
+        }
+        return;
+    }
+    if max_c <= 64 {
+        let w0 = mask[0];
+        for i in 0..n {
+            let c: i64 = codes[i];
+            if c < max_c && ((w0 >> (c as! u64)) & 1) != 0 {
+                m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+            }
+        }
+        return;
+    }
+    for i in 0..n {
+        let c: i64 = codes[i];
+        if c < max_c && ((mask[c >> 6] >> ((c & 63) as! u64)) & 1) != 0 {
+            m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+        }
+    }
+}
+
 fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:]) -> SelMask {
     var m = SelMask { len: cm.len, words: [0; 32] };
     if cm.zone.non_null_count == 0 { return m; }
@@ -1085,7 +1126,20 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
         sel_mask_valid(m, tbl, cm);
         return m;
     }
-    if cm.codec == Codec.Dict {
+    if cm.codec == Codec.Dict && cm.dict_count <= DICT_MAX_CAP {
+        var bmask: u64[64] = [0; 64];
+        var hit_cnt: i64 = 0;
+        var single_code: u32 = 0;
+        for d in 0..cm.dict_count {
+            if find_bytes(dict_entry(tbl, cm, d), needle) >= 0 {
+                bmask[d >> 6] |= (1 as u64) << ((d & 63) as! u64);
+                hit_cnt += 1;
+                single_code = d as! u32;
+            }
+        }
+        if hit_cnt == 0 { return m; }
+        scan_dict_bitmask(tbl.u32s[cm.off..cm.off + cm.len], cm.dict_count, bmask[..], hit_cnt, single_code, m);
+    } else if cm.codec == Codec.Dict {
         var hit: u8[>..] = [];
         hit.resize(cm.dict_count, 0);
         var any_hit = false;
@@ -1094,7 +1148,7 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
         }
         if !any_hit { return m; }
         for i in 0..cm.len {
-            let code = tbl.u32s[cm.off + i] as i64;
+            let code: i64 = tbl.u32s[cm.off + i];
             if code < cm.dict_count && hit[code] != 0 { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
         }
     } else {
@@ -1116,7 +1170,20 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
 fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Regex&) -> SelMask {
     var m = SelMask { len: cm.len, words: [0; 32] };
     if cm.zone.non_null_count == 0 { return m; }
-    if cm.codec == Codec.Dict {
+    if cm.codec == Codec.Dict && cm.dict_count <= DICT_MAX_CAP {
+        var bmask: u64[64] = [0; 64];
+        var hit_cnt: i64 = 0;
+        var single_code: u32 = 0;
+        for d in 0..cm.dict_count {
+            if regex::matches(re, dict_entry(tbl, cm, d)) {
+                bmask[d >> 6] |= (1 as u64) << ((d & 63) as! u64);
+                hit_cnt += 1;
+                single_code = d as! u32;
+            }
+        }
+        if hit_cnt == 0 { return m; }
+        scan_dict_bitmask(tbl.u32s[cm.off..cm.off + cm.len], cm.dict_count, bmask[..], hit_cnt, single_code, m);
+    } else if cm.codec == Codec.Dict {
         var hit: u8[>..] = [];
         hit.resize(cm.dict_count, 0);
         var any_hit = false;
@@ -1125,7 +1192,7 @@ fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Re
         }
         if !any_hit { return m; }
         for i in 0..cm.len {
-            let code = tbl.u32s[cm.off + i] as i64;
+            let code: i64 = tbl.u32s[cm.off + i];
             if code < cm.dict_count && hit[code] != 0 { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
         }
     } else {
@@ -1137,6 +1204,124 @@ fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Re
     }
     sel_mask_valid(m, tbl, cm);
     return m;
+}
+
+// Direct compressed-domain Dictionary-Code GroupBy (0 string decompression; aggregates directly on `dict_code`!).
+fn filter_dict_groupby_f64(tbl: const Table&, str_cm: const ChunkMeta&, val_cm: const ChunkMeta&,
+                           pred_cm: const ChunkMeta&, thresh: f32,
+                           out_sums: f64[>..]&, out_counts: i64[>..]&) -> bool {
+    out_sums.clear();
+    out_counts.clear();
+    if str_cm.codec != Codec.Dict || str_cm.dict_count <= 0 { return false; }
+    if val_cm.col_type != ColType.F64 || val_cm.codec != Codec.Plain { return false; }
+    if pred_cm.col_type != ColType.F32 || pred_cm.codec != Codec.Plain { return false; }
+    let n = str_cm.len;
+    if n < 0 || val_cm.len != n || pred_cm.len != n { return false; }
+    if str_cm.off < 0 || str_cm.off > tbl.u32s.len - n ||
+       val_cm.off < 0 || val_cm.off > tbl.f64s.len - n ||
+       pred_cm.off < 0 || pred_cm.off > tbl.f32s.len - n {
+        return false;
+    }
+    out_sums.resize(str_cm.dict_count, 0.0);
+    out_counts.resize(str_cm.dict_count, 0);
+    if n == 0 || thresh != thresh { return true; }
+    if !zone_may_match_gt(pred_cm.zone, f32_to_zone_u64(thresh)) { return true; }
+    let check_null = str_cm.has_null || val_cm.has_null || pred_cm.has_null;
+    for r in 0..n {
+        if check_null && (!chunk_is_valid(tbl, str_cm, r) ||
+                          !chunk_is_valid(tbl, val_cm, r) ||
+                          !chunk_is_valid(tbl, pred_cm, r)) {
+            continue;
+        }
+        if tbl.f32s[pred_cm.off + r] > thresh {
+            let code: i64 = tbl.u32s[str_cm.off + r];
+            if code >= 0 && code < str_cm.dict_count {
+                out_sums[code] += tbl.f64s[val_cm.off + r];
+                out_counts[code] += 1;
+            }
+        }
+    }
+    return true;
+}
+
+// Track 37C-Perf-3: Branchless AVX2 `fma_f32x8` & `fma_f64x4` fused filter-score-aggregate!
+// shortcut: `filter_score_agg_f32` accumulates hits in `f32x8` before widening to `f64` for peak SIMD throughput;
+// use `filter_score_agg_f64` when full 53-bit summation precision across large `n` is required.
+simd fn filter_score_agg_f32(a: const f32[:], b: const f32[:], c: const f32[:], thresh: f32) -> f64, i64 {
+    let n = a.len;
+    if n <= 0 || b.len != n || c.len != n { return 0.0, 0; }
+    let vt = vsimd::splat_f32x8(thresh);
+    let vz = vsimd::splat_f32x8(0.0);
+    var acc = vz;
+    var hits: i64 = 0;
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let va = vsimd::load_f32x8(a, i);
+        let vb = vsimd::load_f32x8(b, i);
+        let vc = vsimd::load_f32x8(c, i);
+        let score = vsimd::fma_f32x8(va, vb, vc);
+        let mask = vsimd::cmplt_f32x8(vt, score);
+        let bm = vsimd::movemask_f32x8(mask);
+        if bm != 0 {
+            acc = acc + vsimd::blendv_f32x8(vz, score, mask);
+            hits += popcount(bm);
+        }
+        i += 8;
+    }
+    var sum: f64 = vsimd::hsum_f32x8(acc);
+    while i < n {
+        let s = mul_add(a[i], b[i], c[i]);
+        if s > thresh { sum += s; hits += 1; }
+        i += 1;
+    }
+    return sum, hits;
+}
+
+simd fn filter_score_agg_f64(a: const f64[:], b: const f64[:], c: const f64[:], thresh: f64) -> f64, i64 {
+    let n = a.len;
+    if n <= 0 || b.len != n || c.len != n { return 0.0, 0; }
+    let vt = vsimd::splat_f64x4(thresh);
+    let vz = vsimd::splat_f64x4(0.0);
+    var acc = vz;
+    var hits: i64 = 0;
+    var i: i64 = 0;
+    while i + 4 <= n {
+        let va = vsimd::load_f64x4(a, i);
+        let vb = vsimd::load_f64x4(b, i);
+        let vc = vsimd::load_f64x4(c, i);
+        let score = vsimd::fma_f64x4(va, vb, vc);
+        let mask = vsimd::cmplt_f64x4(vt, score);
+        let bm = vsimd::movemask_f64x4(mask);
+        if bm != 0 {
+            acc = acc + vsimd::blendv_f64x4(vz, score, mask);
+            hits += popcount(bm);
+        }
+        i += 4;
+    }
+    var sum: f64 = vsimd::hsum_f64x4(acc);
+    while i < n {
+        let s = mul_add(a[i], b[i], c[i]);
+        if s > thresh { sum += s; hits += 1; }
+        i += 1;
+    }
+    return sum, hits;
+}
+
+// CPU reference matching `gpu_hybrid::k_hybrid_quant_scan_u32` (packed 4x`i8` per `u32`).
+pure fn quant_scan_i8x4_cpu(packed_q: const u32[:], w_packed: u32, min_dot: i32) -> i64 {
+    let w0: i32 = ((w_packed << 24) as! i32) >> 24;
+    let w1: i32 = ((w_packed << 16) as! i32) >> 24;
+    let w2: i32 = ((w_packed << 8) as! i32) >> 24;
+    let w3: i32 = (w_packed as! i32) >> 24;
+    var hits: i64 = 0;
+    for q in packed_q {
+        let q0: i32 = ((q << 24) as! i32) >> 24;
+        let q1: i32 = ((q << 16) as! i32) >> 24;
+        let q2: i32 = ((q << 8) as! i32) >> 24;
+        let q3: i32 = (q as! i32) >> 24;
+        if q0 * w0 + q1 * w1 + q2 * w2 + q3 * w3 >= min_dot { hits += 1; }
+    }
+    return hits;
 }
 
 // Zero-pext SIMD column compaction helpers (delegating to `sort_simd::compact_*`).

@@ -2004,7 +2004,10 @@ GOOSE_IMPL void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const
         // The operands go to temps of their own type first, inside the test
         // so that the member-by-member form doesn't pay for them; both are
         // read before dst, which may be one of them, is written.
-        L("#if GS_VEC");
+        // Signed `i16` arithmetic traps on overflow in `--debug` and wraps as
+        // `uint16_t` in release (avoiding C signed vector overflow UB).
+        bool i16_wrap = (ve == VE_I16 && !isbit);
+        L(i16_wrap ? "#if GS_VEC && !GS_DEBUG" : "#if GS_VEC");
         auto a = VecOperand(t, ve, l, lscalar);
         auto b = VecOperand(t, ve, r, rscalar);
         auto vt = VecType(ve, n);
@@ -2027,7 +2030,7 @@ GOOSE_IMPL void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string
     VecElem ve = VE_F64;
     int64_t n = 0;
     bool vec = VecShape(t, ve, n) &&
-               (bitnot ? (ve == VE_U8 || ve == VE_U32 || ve == VE_U64)
+               (bitnot ? (ve == VE_U8 || ve == VE_I16 || ve == VE_U16 || ve == VE_U32 || ve == VE_U64)
                        : (ve == VE_F32 || ve == VE_F64));
     if (vec) {
         L("#if GS_VEC");
@@ -2046,7 +2049,7 @@ GOOSE_IMPL void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string
     if (vec) L("#endif");
 }
 
-// Whether t is all floats (f32/f64) or unsigned ints (u8/u32/u64) of one width
+// Whether t is all floats (f32/f64) or ints (u8/i16/u16/u32/u64) of one width
 // with exact 16, 32 or 64 bytes and no padding: a value GS_VEC can compute on as one vector.
 GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, VecElem &ve, int64_t &n) {
     n = 0;
@@ -2065,6 +2068,8 @@ GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, VecElem &ve, int64_t &n) {
             }
             case TY_INT: {
                 int k = tt->intstorage == IS_U8 ? VE_U8
+                      : tt->intstorage == IS_I16 ? VE_I16
+                      : tt->intstorage == IS_U16 ? VE_U16
                       : tt->intstorage == IS_U32 ? VE_U32
                       : tt->intstorage == IS_U64 ? VE_U64 : -1;
                 if (k < 0) { ok = false; return; }
@@ -2089,11 +2094,14 @@ GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, VecElem &ve, int64_t &n) {
     rec(t);
     if (!ok || kind < 0) return false;
     ve = (VecElem)kind;
-    int64_t elem_sz = ve == VE_U8 ? 1 : (ve == VE_F32 || ve == VE_U32) ? 4 : 8;
+    int64_t elem_sz = ve == VE_U8 ? 1
+                    : (ve == VE_I16 || ve == VE_U16) ? 2
+                    : (ve == VE_F32 || ve == VE_U32) ? 4 : 8;
     int64_t bytes = n * elem_sz;
     bool valid_n = (ve == VE_F32 && (n == 4 || n == 8 || n == 16)) ||
                    (ve == VE_F64 && (n == 2 || n == 4 || n == 8)) ||
                    (ve == VE_U8 && (n == 16 || n == 32)) ||
+                   ((ve == VE_I16 || ve == VE_U16) && n == 16) ||
                    (ve == VE_U32 && (n == 4 || n == 8)) ||
                    (ve == VE_U64 && (n == 2 || n == 4));
     return valid_n && FixedSize(t) == bytes;
@@ -2101,7 +2109,8 @@ GOOSE_IMPL bool CodeGen::VecShape(TypeExpr *t, VecElem &ve, int64_t &n) {
 
 GOOSE_IMPL string CodeGen::VecType(VecElem ve, int64_t n) {
     const char *nm = ve == VE_F32 ? "f32" : ve == VE_F64 ? "f64"
-                   : ve == VE_U8  ? "u8"  : ve == VE_U32 ? "u32" : "u64";
+                   : ve == VE_U8  ? "u8"  : (ve == VE_I16 || ve == VE_U16) ? "u16"
+                   : ve == VE_U32 ? "u32" : "u64";
     return cat("gs_v", nm, "_", n);
 }
 
@@ -2111,7 +2120,8 @@ GOOSE_IMPL string CodeGen::VecOperand(TypeExpr *t, VecElem ve, const string &x, 
     auto v = T();
     if (scalar) {
         const char *ect = ve == VE_F32 ? "float" : ve == VE_F64 ? "double"
-                        : ve == VE_U8  ? "uint8_t" : ve == VE_U32 ? "uint32_t" : "uint64_t";
+                        : ve == VE_U8  ? "uint8_t" : (ve == VE_I16 || ve == VE_U16) ? "uint16_t"
+                        : ve == VE_U32 ? "uint32_t" : "uint64_t";
         L(ect, " ", v, " = (", ect, ")(", x, ");");
     } else {
         L(CT(t), " ", v, " = ", x, ";");
