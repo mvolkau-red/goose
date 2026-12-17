@@ -1277,25 +1277,25 @@ struct SimS3Entry {
 }
 
 root struct SimS3 {
-    faults:                SimS3Faults      = SimS3Faults {},
-    rng_state:             u64              = 0x517CC1B727220A95,
-    next_etag:             u64              = 1,
-    gets:                  i64              = 0,
-    puts:                  i64              = 0,
-    dels:                  i64              = 0,
-    ambiguous_injected:    i64              = 0,
-    corrupt_injected:      i64              = 0,
-    inject_ambiguous_next: bool             = false,
-    inject_412_next:       bool             = false,
-    inject_corrupt_next:   bool             = false,
-    inject_stale_list:     bool             = false,
-    entries:               SimS3Entry[>..]  = [],
-    arena:                 u8[>..]          = [],
+    faults:                SimS3Faults        = SimS3Faults {},
+    clock:                 sim::SimFaultClock = sim::SimFaultClock {},
+    next_etag:             u64                = 1,
+    gets:                  i64                = 0,
+    puts:                  i64                = 0,
+    dels:                  i64                = 0,
+    ambiguous_injected:    i64                = 0,
+    corrupt_injected:      i64                = 0,
+    inject_ambiguous_next: bool               = false,
+    inject_412_next:       bool               = false,
+    inject_corrupt_next:   bool               = false,
+    inject_stale_list:     bool               = false,
+    entries:               SimS3Entry[>..]    = [],
+    arena:                 u8[>..]            = [],
 }
 
 fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {}) {
     st.faults = faults;
-    st.rng_state = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed };
+    sim::fault_clock_init(st.clock, seed);
     st.next_etag = 1;
     st.gets = 0;
     st.puts = 0;
@@ -1311,14 +1311,7 @@ fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {}) 
 }
 
 fn sim_s3_roll(st: SimS3&, ppm: i64) -> bool {
-    if ppm <= 0 { return false; }
-    if ppm >= 1000000 { return true; }
-    st.rng_state += 0x9E3779B97F4A7C15;
-    var x = st.rng_state;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
-    x = x ^ (x >> 31);
-    return (x % 1000000) < (ppm as! u64);
+    return sim::fault_roll(st.clock, ppm);
 }
 
 fn sim_s3_find_any(st: const SimS3&, key: const u8[:]) -> i64 {
@@ -1456,7 +1449,7 @@ fn ::obj_get_range(st: storage_sim::SimS3&, key: const u8[:], off: i64, len: i64
     if st.inject_corrupt_next || storage_sim::sim_s3_roll(st, st.faults.corrupt_range_ppm) {
         st.inject_corrupt_next = false;
         st.corrupt_injected += 1;
-        if out.len > 1 && (st.rng_state & 1) == 0 {
+        if out.len > 1 && (rand_u64(st.clock.prng) & 1) == 0 {
             out.pop(); // 1-byte truncation!
         } else if out.len > 0 {
             out[0] ^= 0x80; // 1-bit flip!

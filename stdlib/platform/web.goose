@@ -504,8 +504,7 @@ fn entry_sim(p: Params) {
 }
 
 fn check(p: Params) {
-    let _ = p;
-    checks::forbid_blocking_in_handlers("handle_", "web::Route");
+    if !p.db { checks::forbid_blocking_in_handlers("handle_", "web::Route"); }
     checks::must_use();
     checks::assert_layout("web_rt::ConnSlot", 64);
 }

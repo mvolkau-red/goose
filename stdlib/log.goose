@@ -177,29 +177,39 @@ fn info<T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, msg: const u8[
 // `ZLogger`-style lazy level-gated logging (`0 ns / 0 B` when level is disabled!):
 // Trailing block `F(msg_out)` runs ONLY when `lvl >= lg.min_level` inside a `#cold` slow path!
 #cold
-fn emit_fmt_slow<F, T>(out: u8[>..]&, lg: const Logger&, lvl: Level, wall: time::WallSec, fields_v: const T&)
+fn emit_fmt_slow<F, T>(out: u8[>..]&, lg: const Logger&, lvl: Level, wall: time::WallSec,
+                       fields_v: const T&, loc: SrcLoc = SrcLoc {})
     #requires is_struct<T> && !holds_note<T, "secret">, "log::emit_fmt refuses structs transitively holding #secret"
 {
     var msg_buf: u8[>..] = [];
     F(msg_buf);
     write_header(out, lvl, wall, msg_buf[..], lg.trace);
+    if loc.file.len > 0 {
+        out.append(",\"src\":{\"file\":");
+        json::format_string(out, loc.file);
+        format(out, ",\"line\":", loc.line, ",\"func\":");
+        json::format_string(out, loc.func);
+        out.append("}");
+    }
     out.append(",\"fields\":");
     json::encode(out, fields_v);
     out.append("}\n");
 }
 
-inline fn debug_fmt<F, T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, fields_v: const T&)
+inline fn debug_fmt<F, T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, fields_v: const T&,
+                          loc: SrcLoc = SrcLoc {})
     #requires is_struct<T> && !holds_note<T, "secret">, "log::debug_fmt refuses structs transitively holding #secret"
 {
     if level_rank(Level.Debug) < level_rank(lg.min_level) { return; }
-    emit_fmt_slow(out, lg, Level.Debug, wall, fields_v) { mb => F(mb); };
+    emit_fmt_slow(out, lg, Level.Debug, wall, fields_v, loc) { mb => F(mb); };
 }
 
-inline fn info_fmt<F, T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, fields_v: const T&)
+inline fn info_fmt<F, T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, fields_v: const T&,
+                         loc: SrcLoc = SrcLoc {})
     #requires is_struct<T> && !holds_note<T, "secret">, "log::info_fmt refuses structs transitively holding #secret"
 {
     if level_rank(Level.Info) < level_rank(lg.min_level) { return; }
-    emit_fmt_slow(out, lg, Level.Info, wall, fields_v) { mb => F(mb); };
+    emit_fmt_slow(out, lg, Level.Info, wall, fields_v, loc) { mb => F(mb); };
 }
 
 fn warn<T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, msg: const u8[:], fields_v: const T&)

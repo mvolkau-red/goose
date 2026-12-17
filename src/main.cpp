@@ -1315,6 +1315,8 @@ Commands:
   run        Compile a program and run it in this process, which goose
              file.goose does too.
   build      Build an executable or shared library with a C compiler.
+  bench      Build (`--release --cpu=native`, CAS-cached) and run benchmarks.
+  do         Run a project task defined in `build.goose` (`goose do <task>`).
   asm        Inspect optimized machine code for a Goose function (objdump + optional llvm-mca).
   check      Parse and typecheck a program, and run nothing.
   doc        List a file's signatures or look up a declaration by name.
@@ -1358,6 +1360,30 @@ goose <command> --help, or goose help <command>, lists a command's options.
 goose help c covers writing the C yourself (goose -o out.c), and goose help
 internals the options for looking into the compiler and testing it. goose
 help --man prints all of the help as a man page.
+)";
+    if (topic == "bench") return
+R"(usage: goose bench <file.goose> [options] [-- bench args...]
+
+Builds a benchmark file with `--release --cpu=native` into the unified BLAKE3
+CAS (instant reuse on repeat runs) and executes it, forwarding harness flags.
+
+Options:
+  --filter NAME           Run only benchmarks whose name matches NAME.
+  --alloc                 Build with `-DGS_ALLOC_PROF=1` and report alloc/op.
+  --deterministic         Run deterministic fixed-iteration mode.
+  --callgrind             Profile under `valgrind --tool=callgrind`.
+  --mca                   Delegate to `goose asm --mca --opt-remarks` (needs --filter).
+  --cpu ARCH              Target CPU architecture (default `native`).
+  --save-baseline FILE    Save benchmark medians/stats as JSON baseline.
+  --baseline FILE         Compare against baseline JSON and check `--max-regress`.
+  --max-regress PCT       Fail if regression exceeds PCT percent.
+  --stdlib DIR            Override standard library directory.
+)";
+    if (topic == "do") return
+R"(usage: goose do <task> [args...]
+
+Runs a task defined in `build.goose` in the current directory (or lists tasks
+when invoked with no task name).
 )";
     if (topic == "tla") return
 R"(usage: goose tla <verb> [options] [Spec[.tla]|dir] [Spec.cfg]
@@ -1441,7 +1467,8 @@ Options:
   --verify-tla Spec.tla     Verify the recorded JSONL trace against Spec.tla via
                             tools/tla/tlc.goose.
   --check-coverage          Enforce V4 check/sometimes coverage and report
-                            fault fire counts.
+                            fault fire counts (default ON).
+  --no-coverage             Disable default-ON V4 check/sometimes coverage.
   --verify-determinism      Run twice with the same seed and verify identical
                             exit code, output, and `sim::record_hash` state hash.
   --explore-schedules N     Explore up to N deterministic schedule-tree branches
@@ -2906,20 +2933,64 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
         if (!stdlibdir.empty()) { acmd.push_back("--stdlib"); acmd.push_back(stdlibdir); }
         return RunPassthrough(acmd);
     }
-    string tmpdir = cat(GooseHome(), "/bench_work_", RandomHex16());
+    // Stage 38B: Content-addressed native benchmark binary CAS (`bench1`).
+    string bin;
+    string tmpdir;
     std::error_code ec;
-    filesystem::create_directories(filesystem::path(tmpdir), ec);
+    string src_text, lex_hex;
+    vector<string> sdirs;
+    if (!stdlibdir.empty()) sdirs.push_back(stdlibdir);
+    bool can_cas = cas::Z3CacheEnabled() && LoadFile(file, src_text) &&
+                   src_text.find("#import_file") == string::npos &&
+                   src_text.find("#native") == string::npos &&
+                   src_text.find("#link") == string::npos &&
+                   HashComptimeSourceGraph(src_text, file, DirOf(file), sdirs, DirOf(exe), lex_hex);
+    if (can_cas) {
+        auto env_or = [](const char *k) -> string {
+            const char *v = getenv(k);
+            return v ? string(v) : string();
+        };
+        auto bkey = cas::KeyHex("bench1", ComptimeHashHex(cat(
+            "bench1\n", CompilerVersion(), '\0', RuntimeVersion(), '\0',
+            cpu, '\0', alloc_prof ? "1" : "0", '\0', stdlibdir, '\0',
+            BaseName(file), '\0',
+            env_or("GOOSE_CC"), '\0', env_or("CC"), '\0',
+            env_or("CFLAGS"), '\0', env_or("GOOSE_TOOLCHAIN"), "\n", lex_hex)));
 #ifdef _WIN32
-    string bin = cat(tmpdir, "/bench_bin.exe");
+        bin = cas::ObjectPath(bkey, "exe");
+        string bin_tmp = cas::TempPathFor(bin, ".tmp.exe");
 #else
-    string bin = cat(tmpdir, "/bench_bin");
+        bin = cas::ObjectPath(bkey);
+        string bin_tmp = cas::TempPathFor(bin, ".tmp");
 #endif
-    vector<string> bcmd = { exe, "build", "--release", cat("--cpu=", cpu), "-o", bin };
-    if (alloc_prof) { bcmd.push_back("-D"); bcmd.push_back("GS_ALLOC_PROF=1"); }
-    if (!stdlibdir.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlibdir); }
-    bcmd.push_back(file);
-    int brc = RunPassthrough(bcmd);
-    if (brc != 0) { filesystem::remove_all(filesystem::path(tmpdir), ec); return brc; }
+        if (!FileExists(bin)) {
+            filesystem::create_directories(filesystem::path(bin).parent_path(), ec);
+            vector<string> bcmd = { exe, "build", "--release", cat("--cpu=", cpu), "-o", bin_tmp };
+            if (alloc_prof) { bcmd.push_back("-D"); bcmd.push_back("GS_ALLOC_PROF=1"); }
+            if (!stdlibdir.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlibdir); }
+            bcmd.push_back(file);
+            int brc = RunPassthrough(bcmd);
+            if (brc != 0) { filesystem::remove(filesystem::path(bin_tmp), ec); return brc; }
+            if (!cas::PublishFile(bin_tmp, bin)) {
+                filesystem::remove(filesystem::path(bin_tmp), ec);
+                if (!FileExists(bin)) return 1;
+            }
+        }
+    } else {
+        tmpdir = cat(GooseHome(), "/bench_work_", RandomHex16());
+        filesystem::create_directories(filesystem::path(tmpdir), ec);
+#ifdef _WIN32
+        bin = cat(tmpdir, "/bench_bin.exe");
+#else
+        bin = cat(tmpdir, "/bench_bin");
+#endif
+        vector<string> bcmd = { exe, "build", "--release", cat("--cpu=", cpu), "-o", bin };
+        if (alloc_prof) { bcmd.push_back("-D"); bcmd.push_back("GS_ALLOC_PROF=1"); }
+        if (!stdlibdir.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlibdir); }
+        bcmd.push_back(file);
+        int brc = RunPassthrough(bcmd);
+        if (brc != 0) { filesystem::remove_all(filesystem::path(tmpdir), ec); return brc; }
+    }
     vector<string> rcmd;
     if (use_callgrind) {
         string cg_out = cat(PathStem(file), ".callgrind.out");
@@ -2930,7 +3001,7 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
     }
     for (auto &f : fwd) rcmd.push_back(f);
     int rc = RunPassthrough(rcmd);
-    filesystem::remove_all(filesystem::path(tmpdir), ec);
+    if (!tmpdir.empty()) filesystem::remove_all(filesystem::path(tmpdir), ec);
     return rc;
 }
 
@@ -3337,7 +3408,7 @@ int Main(int argc, char **argv) {
     string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
     string docmodule, docsource;
     string simtrace, simtla, simreplay_sched, codemodfile;
-    bool simtrace_auto = false, simtla_auto = false, sim_check_cov = false, sim_verify_det = false;
+    bool simtrace_auto = false, simtla_auto = false, sim_check_cov = true, sim_verify_det = false;
     bool apply_proven = false;
     uint64_t simseed = 1;
     int64_t simsteps = 1000, sim_explore_n = 0, sim_explore_depth = 8;
@@ -3506,6 +3577,7 @@ int Main(int argc, char **argv) {
             }
         }
         else if (arg == "--check-coverage") sim_check_cov = true;
+        else if (arg == "--no-coverage") sim_check_cov = false;
         else if (arg == "--verify-determinism") sim_verify_det = true;
         else if (arg == "--explore-schedules" && i + 1 < argc) {
             char *end = nullptr;
@@ -3802,6 +3874,73 @@ int Main(int argc, char **argv) {
     if (verb != "query") {
         for (auto &f : files) f = ResolveGooseStem(f);
     }
+    auto run_tests_parallel = [&](const vector<string> &tfiles) -> int {
+        unsigned hw = thread::hardware_concurrency();
+        size_t nworkers = min<size_t>(tfiles.size(), min<size_t>(hw ? (size_t)hw : 1u, 8u));
+        vector<ProcessResult> results(tfiles.size());
+        atomic<size_t> next_idx{0};
+        vector<thread> pool;
+        pool.reserve(nworkers);
+        for (size_t w = 0; w < nworkers; w++) {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    size_t idx = next_idx.fetch_add(1);
+                    if (idx >= tfiles.size()) break;
+                    vector<string> tcmd = { exe, "test" };
+                    if (noz3) tcmd.push_back("--no-z3");
+                    if (nobce) tcmd.push_back("--no-bce");
+                    if (debug) tcmd.push_back("--debug");
+                    if (debuginfo) tcmd.push_back("-g");
+                    if (noscriptcache) tcmd.push_back("--no-cache");
+                    if (stats) tcmd.push_back("--stats");
+                    if (contracts_require_proved) tcmd.push_back("--contracts-require-proved");
+                    if (z3bounds == 1) tcmd.push_back("--z3-bounds");
+                    else if (z3bounds == 2) tcmd.push_back("--z3-bounds=hot");
+                    if (optlevel >= 0) tcmd.push_back(cat("-O", optlevel));
+                    if (comptimetrace) tcmd.push_back("--comptime-trace");
+                    if (comptimeopt) tcmd.push_back("--comptime-opt");
+                    if (comptimestrict) tcmd.push_back("--comptime-strict");
+                    if (comptimepure) tcmd.push_back("--comptime-pure");
+                    if (comptimelimit > 0) { tcmd.push_back("--comptime-limit"); tcmd.push_back(cat(comptimelimit)); }
+                    if (comptimesteps > 0) { tcmd.push_back("--comptime-steps"); tcmd.push_back(cat(comptimesteps)); }
+                    if (comptimemem >= 0) { tcmd.push_back("--comptime-mem"); tcmd.push_back(cat(comptimemem)); }
+                    if (contractsprop) tcmd.push_back("--contracts-prop");
+                    if (propopts.seed != 1) { tcmd.push_back("--seed"); tcmd.push_back(cat(propopts.seed)); }
+                    for (auto &flt : propopts.filters) { tcmd.push_back("--filter"); tcmd.push_back(flt); }
+                    if (!ccrequest.empty()) { tcmd.push_back("--cc"); tcmd.push_back(ccrequest); }
+                    if (!targettriple.empty()) { tcmd.push_back("--target"); tcmd.push_back(targettriple); }
+                    for (auto &d : cdefines) {
+                        if (debug && d == "GS_DEBUG=1") continue;
+                        tcmd.push_back("-D"); tcmd.push_back(d);
+                    }
+                    if (!stdlibdir.empty()) { tcmd.push_back("--stdlib"); tcmd.push_back(stdlibdir); }
+                    tcmd.push_back(tfiles[idx]);
+                    if (!progargs.empty()) {
+                        tcmd.push_back("--");
+                        for (auto &pa : progargs) tcmd.push_back(pa);
+                    }
+                    results[idx] = RunProcess(tcmd);
+                }
+            });
+        }
+        for (auto &th : pool) th.join();
+        int failed = 0;
+        for (size_t i = 0; i < tfiles.size(); i++) {
+            if (!results[i].output.empty()) {
+                fwrite(results[i].output.data(), 1, results[i].output.size(),
+                       results[i].code == 0 ? stdout : stderr);
+            } else if (!results[i].started) {
+                fprintf(stderr, "error: failed to launch goose test for %s\n", tfiles[i].c_str());
+            }
+            if (!results[i].started || results[i].code != 0) failed++;
+        }
+        fflush(stdout);
+        fflush(stderr);
+        return failed ? 1 : 0;
+    };
+    if (verb == "test" && !multitest && files.size() > 1) {
+        return run_tests_parallel(files);
+    }
     if (files.empty() && (verb == "check" || verb == "build")) {
         string def_entry;
         if (ResolveDefaultEntry(verb.c_str(), def_entry)) files.push_back(def_entry);
@@ -3820,17 +3959,7 @@ int Main(int argc, char **argv) {
             if (tfiles.size() == 1) {
                 files.push_back(tfiles[0]);
             } else if (tfiles.size() > 1) {
-                int failed = 0;
-                for (auto &tf : tfiles) {
-                    vector<string> tcmd = { exe, "test" };
-                    if (noz3) tcmd.push_back("--no-z3");
-                    if (nobce) tcmd.push_back("--no-bce");
-                    if (!stdlibdir.empty()) { tcmd.push_back("--stdlib"); tcmd.push_back(stdlibdir); }
-                    tcmd.push_back(tf);
-                    int trc = RunPassthrough(tcmd);
-                    if (trc != 0) failed++;
-                }
-                return failed ? 1 : 0;
+                return run_tests_parallel(tfiles);
             }
         }
         if (files.empty() && FileExists("build.goose")) {
@@ -3867,7 +3996,7 @@ int Main(int argc, char **argv) {
             SetEnvVar("GOOSE_SIM_SEED", cat(simseed));
             SetEnvVar("GOOSE_SIM_STEPS", cat(simsteps));
             if (!simtrace.empty()) SetEnvVar("GOOSE_SIM_TRACE", simtrace);
-            if (sim_check_cov) SetEnvVar("GOOSE_SIM_CHECK_COV", "1");
+            SetEnvVar("GOOSE_SIM_CHECK_COV", sim_check_cov ? "1" : "0");
             if (!simreplay_sched.empty()) SetEnvVar("GOOSE_SIM_SCHEDULE", simreplay_sched);
 
             // Multi-run modes (`--verify-determinism`, `--explore-schedules N`): build once into a
@@ -4227,7 +4356,9 @@ int Main(int argc, char **argv) {
                 st.bce_ms, st.z3_ms, st.cg_ms, st.shard_ms, st.hash_ms,
                 st.cc_ms, st.link_ms, total, rss_mb);
     };
+    bool main_hermetic = false;
     auto compile = [&]() -> int {
+        main_hermetic = false;
         st = StageTimings {};
         if (tokens) {
             DumpTokens(filename);
@@ -4663,6 +4794,38 @@ int Main(int argc, char **argv) {
                 throw CompileError { "JIT mode does not support `return ... from` with threads yet; "
                                      "compile with -o and a C compiler instead" };
             program = assemble(true, true);
+            if (verb == "test" && purity) {
+                FnSpec *main_sp = nullptr;
+                bool has_dylib = false;
+                for (auto sp : ast.fnspecs) {
+                    if (!sp || !sp->live || !sp->sf) continue;
+                    if (!sp->sf->dylib.empty()) has_dylib = true;
+                    if (sp->sf->qname == "main") main_sp = sp;
+                }
+                constexpr uint32_t kNonHermetic = EF_FS | EF_NET | EF_OS_TIME | EF_EXTERN |
+                                                  EF_THREAD | EF_BLOCKING | EF_IMPURE;
+                bool globals_hermetic = !has_dylib;
+                if (globals_hermetic) {
+                    function<void(Node *)> check_gl = [&](Node *n) {
+                        if (!n || !globals_hermetic) return;
+                        if (Is<InlineBlock>(n)) { globals_hermetic = false; return; }
+                        if (auto c = Is<Call>(n)) {
+                            if (c->fvbody || !c->dispatch.empty()) { globals_hermetic = false; return; }
+                            if (c->builtin >= 0) {
+                                if (!Purity::BuiltinOk(c->builtin)) { globals_hermetic = false; return; }
+                            } else if (!c->spec || (purity->EffectsOf(c->spec) & kNonHermetic) != 0) {
+                                globals_hermetic = false;
+                                return;
+                            }
+                        }
+                        RunChildren(n, check_gl);
+                    };
+                    for (auto g : ast.globals)
+                        if (g) for (auto init : g->inits) check_gl(init);
+                }
+                if (main_sp && globals_hermetic && (purity->EffectsOf(main_sp) & kNonHermetic) == 0)
+                    main_hermetic = true;
+            }
         }
         if (!useshards) st.cg_ms = ms_since(t_cg);
         if (verb != "build" || nocgen) print_stages();
@@ -4922,6 +5085,22 @@ int Main(int argc, char **argv) {
                     return 1;
                 }
             }
+            // Stage 38B: Hermetic Axiom-A3 `goose test` PASS CAS (`test_pass1`).
+            // Soundness: only triggers when `main` has ZERO observable effects (`EF_FS|EF_NET|
+            // EF_OS_TIME|EF_EXTERN|EF_THREAD|EF_BLOCKING|EF_IMPURE == 0`, which also excludes
+            // stdout/stderr/os_arg), no progargs, no native packages, and `--no-cache` not set.
+            string hermetic_test_ok;
+            if (verb == "test" && main_hermetic && progargs.empty() && !debuginfo &&
+                nativepkgs.empty() && !noscriptcache && cas::Z3CacheEnabled()) {
+                auto tkey = cas::KeyHex2("test_pass1", Blake3::HashHex(program),
+                                         cat(CompilerVersion(), "|", RuntimeVersion(), "|",
+                                             debug ? "D" : "R", "|", optlevel));
+                hermetic_test_ok = cas::ObjectPath(tkey, "ok");
+                if (FileExists(hermetic_test_ok)) {
+                    if (stats) fprintf(msgs, "test: cached hermetic pass\n");
+                    return 0;
+                }
+            }
             // TinyCC's parser recurses as deep as the C nests, so TinyCC
             // compiles on a compile thread's stack as well: a Linux main
             // thread has only `ulimit -s`.
@@ -4934,6 +5113,7 @@ int Main(int argc, char **argv) {
             // and whatever it wrote is already on the same streams.
             fflush(msgs);
             auto rc = RunJit(jit, filename, progargs);
+            if (rc == 0 && !hermetic_test_ok.empty()) WriteFileAtomic(hermetic_test_ok, "ok\n");
             if (rc == 0 && verb == "sim" && !simtla.empty()) {
                 rc = RunVerifyTlaTrace(exe, simtrace, simtla);
             }

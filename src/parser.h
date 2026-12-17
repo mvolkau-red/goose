@@ -2268,8 +2268,9 @@ struct Parser {
             Expect(T_LCURLY, "enum declaration");
             while (lex.tok != T_RCURLY) {
                 SVariant v;
+                ParseNotes(v.notes, v.doc);
                 v.line = CurLine();
-                v.doc = lex.doc;
+                if (v.doc.empty()) v.doc = lex.doc;
                 v.name = ExpectIdent("enum variant");
                 for (auto &prev : en->variants)
                     if (prev.name == v.name) Error(cat("duplicate variant name: ", v.name));

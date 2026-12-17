@@ -40,7 +40,7 @@ root struct Sim {
     swarm_mask:     u64           = 0xffffffffffffffff,
     swarm_bits:     i64           = 64,
     buggify_on:     bool          = true,
-    check_cov:      bool          = false,
+    check_cov:      bool          = true,
     state_hash:     u64           = 0xcbf29ce484222325,
     trace_path:     u8[>..]       = [],
     trace_buf:      u8[>..]       = [],
@@ -103,7 +103,7 @@ fn init_seed(s: Sim&, seed: u64, max_steps: i64) {
     s.swarm_mask = 0xffffffffffffffff;
     s.swarm_bits = 64;
     s.buggify_on = true;
-    s.check_cov = false;
+    s.check_cov = true;
     s.state_hash = hash_combine(0xcbf29ce484222325, hash_mix(seed));
     s.trace_path.clear();
     s.trace_buf.clear();
@@ -140,7 +140,9 @@ fn init(s: Sim&) {
     buf.clear();
     if env("GOOSE_SIM_TRACE", buf) { s.trace_path.append(buf); }
     buf.clear();
-    if env("GOOSE_SIM_CHECK_COV", buf) && buf.len > 0 && buf[0] != '0' { s.check_cov = true; }
+    if env("GOOSE_SIM_CHECK_COV", buf) && buf.len > 0 {
+        s.check_cov = buf[0] != '0';
+    }
     buf.clear();
     if env("GOOSE_SIM_BUGGIFY", buf) && buf.len > 0 && buf[0] == '0' { s.buggify_on = false; }
     buf.clear();
@@ -284,6 +286,43 @@ fn fault(s: Sim&, site: const u8[:], ppm: i64 = 50000) -> bool {
         record_hash(s, hash_combine(sh, s.probe_val[idx] as! u64));
     }
     return fired;
+}
+
+// Caller-location named BUGGIFY fault (constant `false` in `--release`, zero boilerplate site strings!).
+inline fn fault_loc(s: Sim&, ppm: i64 = 50000, loc: SrcLoc = SrcLoc {}) -> bool {
+    if BUILD_RELEASE { return false; }
+    let site = str(loc.file, ":", loc.func, ":", loc.line);
+    return fault(s, site[..], ppm);
+}
+
+// ---- Stage 38B F2: Unified Deterministic Fault Clock (`SimFaultClock`) ----
+// Shared across `stdlib/sim.goose`, `stdlib/storage_sim.goose`, and `stdlib/spec.goose` ChaosDriver.
+struct SimFaultClock {
+    prng:            rng = rng { s: 0x9E3779B97F4A7C15 },
+    now_ms:          i64 = 0,
+    faults_injected: i64 = 0,
+}
+
+fn fault_clock_init(fc: SimFaultClock&, seed: u64 = 1, start_ms: i64 = 0) {
+    fc.prng.s = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed };
+    fc.now_ms = start_ms;
+    fc.faults_injected = 0;
+}
+
+fn fault_roll(fc: SimFaultClock&, ppm: i64) -> bool {
+    if ppm <= 0 { return false; }
+    let fired = ppm >= 1000000 || rand_range(fc.prng, 1000000) < ppm;
+    if fired { fc.faults_injected += 1; }
+    return fired;
+}
+
+fn fault_and_delay(fc: SimFaultClock&, ppm: i64, min_delay_ms: i64 = 0, max_delay_ms: i64 = 0) -> bool, i64 {
+    var delay: i64 = min_delay_ms;
+    if max_delay_ms > min_delay_ms {
+        delay = min_delay_ms + rand_range(fc.prng, max_delay_ms - min_delay_ms + 1);
+    }
+    if delay > 0 { fc.now_ms += delay; }
+    return fault_roll(fc, ppm), delay;
 }
 
 fn register_check(s: Sim&, name: const u8[:]) { let _ = probe_intern(s, PROBE_CHECK, name); }

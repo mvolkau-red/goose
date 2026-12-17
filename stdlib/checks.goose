@@ -1422,3 +1422,52 @@ fn spec_diff(expected_hex: const u8[:]) {
                     str("spec-lock drift: expected ", expected_hex, ", got ", cur[..]));
     }
 }
+
+// 21. Stage 38B: Lightweight Ubiquitous-Language Vocabulary Check (`#check #run checks::vocab([...])`).
+//     Verifies every required domain term is realized by at least one user struct, enum, or fn,
+//     and rejects any `@vocab("...")` note naming a term outside the approved glossary.
+fn vocab(terms: const (const u8[:])[:]) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let structs = decl_structs();
+    let enums = decl_enums();
+    let notes = decl_notes();
+
+    for t in terms {
+        var found = false;
+        for st in structs {
+            let sn = decl_str(pool, st.name);
+            if sn == t || base_name(sn) == t { found = true; break; }
+        }
+        if !found {
+            for en in enums {
+                let en_n = decl_str(pool, en.name);
+                if en_n == t || base_name(en_n) == t { found = true; break; }
+            }
+        }
+        if !found {
+            for f in fns {
+                let fn_n = decl_str(pool, f.name);
+                if fn_n == t || base_name(fn_n) == t { found = true; break; }
+            }
+        }
+        if !found {
+            check_error("<vocab>", 1, str("checks::vocab: required domain term `", t, "` has no matching declaration"));
+        }
+    }
+    for nt in notes {
+        if decl_str(pool, nt.name) != "vocab" { continue; }
+        let raw = trim(decl_str(pool, nt.args));
+        let term = if raw.len >= 2 && raw[0] == '"' && raw[raw.len - 1] == '"' {
+            raw[1..raw.len - 1]
+        } else { raw };
+        var ok = false;
+        for t in terms {
+            if t == term { ok = true; break; }
+        }
+        if !ok {
+            check_error(decl_str(pool, nt.file), nt.line,
+                        str("checks::vocab: `@vocab(\"", term, "\")` is not in the approved domain vocabulary"));
+        }
+    }
+}

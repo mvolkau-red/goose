@@ -130,6 +130,7 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_BAKED,            "__baked",          1,  1,   "",   "",  0,              "",            BF_TYARGS) \
     F(B_FILE,             "src_file",         0,  0,   "",   "",  0,              "",            0) \
     F(B_LINE,             "src_line",         0,  0,   "",   "i", 0,              "",            0) \
+    F(B_FUNC,             "src_func",         0,  0,   "",   "",  0,              "",            0) \
     F(B_LEN,              "len",              1,  1,   "",   "i", BR_ANY | BR_COLS, "",          BF_MEMBER | BF_PROPERTY) \
     F(B_CAP,              "cap",              1,  1,   "",   "i", BR_LIMITED,     "",            BF_MEMBER | BF_PROPERTY) \
     F(B_INDEX_OF,         "index_of",         2,  3,   "",   "i", BR_INDEXABLE,   "",            BF_MEMBER | BF_FIXELEM) \
@@ -251,6 +252,7 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_BAKED, "__baked<T>(id: i64)", "Internal: what `#run f(args)` becomes in the program being compiled: the value the run gave, as static data (docs/goose_spec.md 11.4)." },
     { B_FILE, "src_file() -> const u8[:]", "Returns the base file name of the source file containing the call as `const u8[:]` (or of the caller when evaluated as an omitted default)." },
     { B_LINE, "src_line() -> i64", "Returns the 1-based line number of the call (or of the caller when evaluated as an omitted default)." },
+    { B_FUNC, "src_func() -> const u8[:]", "Returns the qualified name of the enclosing function containing the call as `const u8[:]` (or of the caller when evaluated as an omitted default)." },
     { B_LEN, "", "The element count of the array or slice." },
     { B_CAP, "", "The capacity of the limited array (`T[..k]` or `T[..]`)." },
     { B_INDEX_OF, "index_of(a, r: T&) -> i64\nindex_of(a, r: T&, msg: const u8[:]) -> i64", "Returns the index of the element `r` refers to in fixed-stride array `a`: proven rooted in `a`, or with `msg` checked as the program runs, aborting with `msg` if `r` is no element of `a`." },

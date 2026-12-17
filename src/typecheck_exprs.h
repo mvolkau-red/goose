@@ -2650,6 +2650,34 @@ GOOSE_IMPL bool TypeCheck::ConstIntValue(Node *n, Val &v, bool &literal,
         }
         return false;
     }
+    if (auto cl = Is<Call>(n); cl && cl->args.empty() && cl->tyargs.empty() && !cl->trailing) {
+        bool is_sline = cl->builtin == B_LINE;
+        if (!is_sline && cl->builtin < 0) {
+            if (auto cid = Is<Ident>(cl->callee); cid && GlobalLeaf(cid->name) == "src_line") {
+                bool shadowed = visiting.empty()
+                    ? (LookupVar(cid->name, cid->ns) != nullptr || !ast.LookupFunctions(cid->name, cid->ns).empty())
+                    : (ast.LookupGlobal(cid->name, cid->ns) != nullptr || !ast.LookupFunctions(cid->name, cid->ns).empty());
+                if (!shadowed) is_sline = true;
+            }
+        }
+        if (is_sline) {
+            Line ln = cl->line;
+            if (visiting.empty()) {
+                bool took = false;
+                EachDefaultInPlace([&](Frame &fr) {
+                    if (took) return;
+                    if (fr.defaultfn) { took = true; ln = fr.callline; }
+                });
+            }
+            int mapped_line = ast.PlaceOf(ln.fileidx, ln.line).second;
+            v.type = ast.inttypes[IS_I64];
+            v.ck = CK_INT;
+            v.ival = (int64_t)mapped_line;
+            v.uns = false;
+            literal = false;
+            return true;
+        }
+    }
     if (auto i = Is<IntLit>(n)) {
         v.type = i->fixedtype ? i->fixedtype : ast.inttypes[i->uns ? IS_U64 : IS_I64];
         v.ck = CK_INT;

@@ -72,6 +72,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     prover->pure = &purity;
     prover->spec_audit = (cfg.verdict_mode == "audit" || cfg.verdict_mode == "full");
     prover->collect_claims = (cfg.verdict_mode == "claims" || cfg.verdict_mode == "full");
+    prover->enable_fn_cache = !cfg.report && !cfg.verdict && !cfg.test && !cfg.mutate;
     if (cfg.mutate) prover->Mutate();
     prover->Run();
     return prover->FinishAndReport(bce, cfg);

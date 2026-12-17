@@ -9,6 +9,7 @@
 //         [--tlc <exe>] [--tla2goose <exe>] [--goose <exe>] Spec.tla [Spec.cfg]
 #platform script;
 import blake3;
+import cas;
 
 fn hash_file_stat(h: blake3::Hasher&, path: const u8[:]) {
     let st, ok = stat(path);
@@ -602,6 +603,26 @@ fn run_main(av: u8[:][:]) -> i64 {
         if format_s.len == 0 || format_s == "text" { eprint("[tla-auto] cache hit: ", bin_path); }
     }
 
+    // Stage 38B F3: Exact-BFS PASS CAS (`tla_pass1` via `stdlib/cas.goose` `cas.v2`)!
+    // Skip re-running exact model check when spec+cfg+libs+flags match a verified PASS.
+    // Soundness: NEVER cache `--trace` (external file content not hashed), `--emit-test`, or `--override`.
+    let can_cache_pass = trace_path.len == 0 && emit_test_s.len == 0 && overrides_s.len == 0;
+    var pass_key: u8[>..] = [];
+    if can_cache_pass {
+        var flags_sig: u8[>..] = [];
+        if no_deadlock { push_arg(flags_sig, "--no-deadlock"); }
+        if exact_mode { push_arg(flags_sig, "--exact"); }
+        if por_mode { push_arg(flags_sig, "--por"); }
+        if check_coverage { push_arg(flags_sig, "--check-coverage"); } else if coverage_mode { push_arg(flags_sig, "--coverage"); }
+        if format_s.len > 0 { push_arg(flags_sig, "--format"); push_arg(flags_sig, format_s); }
+        cas::key_hex2("tla_pass1", hash_hex[..], flags_sig[..], pass_key);
+        var cached_pass: u8[>..] = [];
+        if cas::get(pass_key[..], "ok", cached_pass) {
+            if cached_pass.len > 0 { write_stdout(cached_pass); }
+            return 0;
+        }
+    }
+
     // Phase 3: Run the compiled checker
     var rcmd: u8[>..] = [];
     push_arg(rcmd, bin_path);
@@ -610,6 +631,9 @@ fn run_main(av: u8[:][:]) -> i64 {
     var rerr: u8[>..] = [];
     let rcode = exec_raw(rcmd, "", "", 0, rout, rerr);
     if rcode == -1 { eprint("error: failed to execute ", bin_path); return 2; }
+    if rcode == 0 && can_cache_pass {
+        let _ = cas::put(pass_key[..], "ok", rout[..]);
+    }
     if rout.len > 0 { write_stdout(rout); }
     if rerr.len > 0 { write_stderr(rerr); }
     return rcode;

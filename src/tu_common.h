@@ -13,7 +13,7 @@
 #include "ast.h"
 #include "ast_ops.h"
 #include "diagnostics.h"
-#include "ast_hash.h"
 #include "builtins.h"
+#include "ast_hash.h"
 #include "gfx.h"
 #include "passes.h"

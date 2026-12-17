@@ -1506,6 +1506,7 @@ NODE(Call)
     bool nobc = false;
     // Lowered from a `requires`/`ensures`/`invariant` contract check (`abort(...)`).
     bool from_contract = false;
+    string_view srcfunc;        // `src_func()`: enclosing function qname (or caller's in default).
     TypeExpr *qtype = nullptr;  // qlimit<T>: T, which names the queue (§11.2).
     const string *shaderblob = nullptr;  // embed_shader's compiled blob or embed_file's bytes, in Ast::shaders.
     // A call of a coroutine from a coroutine's body (coroutines.md 4.4), as
@@ -2230,6 +2231,7 @@ struct SVariant {
     string_view name;
     Line line;                  // Of the name.
     string_view doc;            // As SFunction::doc.
+    vector<Note> notes;         // Stage 38B: variant-level `#note`/`@note` annotations.
     vector<Field> fields;
     bool has_payload = false;   // Distinguishes "Point" from "Point {}".
 };

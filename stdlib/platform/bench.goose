@@ -1,8 +1,9 @@
-// Goose standard platform: `#platform bench;` (Stage 37C-Perf, 0 C++ parser/codegen LOC!)
+// Goose standard platform: `#platform bench;` (Stage 37C-Perf / Stage 38B 4-sigil `#bench`)
 // Mirrors `stdlib/platform/test.goose`:
-//   - Discovers every `@bench` or `#bench::cfg(...)` function via `decl_notes` / `decl_note_vals`.
-//   - Enforces `@bench(zero_alloc = true)` / `#bench::cfg(zero_alloc = true)` statically at
-//     compile time via Axiom A3 `#assert !effects<F>().has(Alloc)`!
+//   - Discovers every `#bench` or `#bench(zero_alloc = true)` / `#bench::cfg(...)` function
+//     (also accepts legacy `@bench` for backward compatibility).
+//   - Enforces `#bench(zero_alloc = true)` statically at compile time via Axiom A3
+//     `#assert !effects<F>().has(Alloc)`!
 //   - Drives `prof::bench_run` + `prof::parse_baseline_args` (`--filter`, `--save-baseline`,
 //     `--baseline`, `--max-regress`, `--alloc`, `--deterministic`) and prints a formatted table.
 namespace bench;
@@ -54,7 +55,7 @@ fn entry(p: Params) {
                     } else if lhs == "zero_alloc" && rhs == "false" {
                         za = false;
                     } else {
-                        fail(str("invalid @bench(...) args `", raw_a, "`; expected `zero_alloc = true|false`"),
+                        fail(str("invalid #bench(...) args `", raw_a, "`; expected `zero_alloc = true|false`"),
                              decl_str(pool, n.file), n.line);
                     }
                 }
@@ -88,7 +89,7 @@ fn entry(p: Params) {
         let nm = decl_str(pool, fns[i].name);
         emit("#assert !effects<");
         emit(nm);
-        emit(">().has(Alloc), \"@bench(zero_alloc=true) violated by ");
+        emit(">().has(Alloc), \"#bench(zero_alloc=true) violated by ");
         emit(nm);
         emit("\";\n");
     }

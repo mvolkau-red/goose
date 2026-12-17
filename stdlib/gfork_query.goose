@@ -12,7 +12,7 @@
 //     (0% runtime read-set tracking!) and auto-generates `<Q>_subscribe`, `<Q>_poll`, `<Q>_as_of`.
 namespace gfork_query;
 
-import std, comptime, app, egraph, sim, gfork_core;
+import std, comptime, app, egraph, sim, gfork_core, vsimd;
 
 // ============================================================================
 // 1. Static Read-Set Descriptor & Auto-Reactive `QuerySub` Runtime
@@ -361,6 +361,11 @@ fn emit_queries() {
         out.append("    return gfork_query::poll(core, qsub, out_lsn);\n}\n");
         format(out, "fn ", qname, "_as_of<D>(core: const gfork_core::GforkCore&, dev: D&, s: sim::Sim&, lsn: u64, out: gfork_core::TempSnap&) -> bool {\n");
         out.append("    return gfork_query::as_of(core, dev, s, lsn, out);\n}\n");
+        if gpu_b {
+            format(out, "fn ", qname, "_filter_sum_gpu(ctx: const gpu::DeviceContext&, gpu_ok: bool, vals: const u32[:], thresh: u32, cfg: gpu_hybrid::HybridConfig = gpu_hybrid::HybridConfig {}) -> u64, u64 {\n");
+            out.append("    let r = gpu_hybrid::filter_sum_u32(ctx, gpu_ok, vals, thresh, cfg);\n");
+            out.append("    return r.sum, r.hits;\n}\n");
+        }
         emit_line_reset(out);
     }
     if out.len > 0 { emit(out); }
@@ -370,6 +375,7 @@ fn emit_queries() {
 // callable from loop-free `#query` functions (NEVER a blanket stdlib bypass!).
 pure fn ct_is_allowed_query_primitive(qname: const u8[:]) -> bool {
     return qname == "gfork_query::rel_equi_join_i64" ||
+           qname == "gfork_query::fma_score_f32_simd" ||
            qname == "gfork_query::subscribe" ||
            qname == "gfork_query::poll" ||
            qname == "gfork_query::as_of" ||
@@ -574,5 +580,27 @@ fn check_queries() {
         if !any_err {
             ct_badge_sym(owner, str("@query(loop-free, tables=", tbl_csv, ")")[..]);
         }
+    }
+}
+
+// Stage 38B: Loop-free allowlisted 8-wide SIMD fused multiply-add scoring primitive (`a * b + c`)
+// using `vsimd::fma_f32x8` (AVX2 FMA / NEON / WASM v128) + scalar tail for `#query` pipelines.
+fn fma_score_f32_simd(a: const f32[:], b: const f32[:], c: const f32[:], out: f32[:]) {
+    var n = a.len;
+    if b.len < n { n = b.len; }
+    if c.len < n { n = c.len; }
+    if out.len < n { n = out.len; }
+    var i: i64 = 0;
+    while i + 8 <= n {
+        let va = vsimd::f32x8 { v: [a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5], a[i + 6], a[i + 7]] };
+        let vb = vsimd::f32x8 { v: [b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]] };
+        let vc = vsimd::f32x8 { v: [c[i], c[i + 1], c[i + 2], c[i + 3], c[i + 4], c[i + 5], c[i + 6], c[i + 7]] };
+        let vr = vsimd::fma_f32x8(va, vb, vc);
+        for k in 0..8 { out[i + k] = vr.v[k]; }
+        i += 8;
+    }
+    while i < n {
+        out[i] = a[i] * b[i] + c[i];
+        i += 1;
     }
 }

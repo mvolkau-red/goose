@@ -13,13 +13,15 @@ struct CpuTicks {
 }
 
 struct Stats {
-    count:   i64 = 0,
-    min_val: f64 = 0.0,
-    p50_val: f64 = 0.0,
-    p95_val: f64 = 0.0,
-    p99_val: f64 = 0.0,
-    max_val: f64 = 0.0,
-    mean:    f64 = 0.0,
+    count:        i64 = 0,
+    min_val:      f64 = 0.0,
+    p50_val:      f64 = 0.0,
+    p95_val:      f64 = 0.0,
+    p99_val:      f64 = 0.0,
+    max_val:      f64 = 0.0,
+    mean:         f64 = 0.0,
+    stddev:       f64 = 0.0,
+    trimmed_mean: f64 = 0.0,
 }
 
 struct Delta {
@@ -122,14 +124,39 @@ fn summarize(samples: const f64[:]) -> Stats {
         p95 = if i95 == i99 { p99 } else { sort_simd::select_kth(tmp[..i99], i95) };
         p50 = if i50 == i95 { p95 } else { sort_simd::select_kth(tmp[..i95], i50) };
     }
+    let mean = sum / n;
+    var var_sum: f64 = 0.0;
+    for x in samples {
+        let d = x - mean;
+        var_sum += d * d;
+    }
+    let sd = if n > 1 { sqrt(var_sum / (n - 1)) } else { 0.0 };
+    var tmean = mean;
+    if n >= 5 && !(sum != sum) {
+        let trim = n / 10;
+        let lo_i = if trim > 0 { trim } else { 1 };
+        let hi_i = n - lo_i;
+        if hi_i > lo_i {
+            if n > 64 {
+                // O(N) Introselect partitioning (keeps summarize strictly O(N), zero O(N log N) sort!).
+                let _ = sort_simd::select_kth(tmp[..i95], hi_i);
+                let _ = sort_simd::select_kth(tmp[..hi_i], lo_i);
+            }
+            var tsum: f64 = 0.0;
+            for ti in lo_i..hi_i { tsum += tmp[ti]; }
+            tmean = tsum / (hi_i - lo_i);
+        }
+    }
     return Stats {
-        count:   n,
-        min_val: lo,
-        p50_val: p50,
-        p95_val: p95,
-        p99_val: p99,
-        max_val: hi,
-        mean:    sum / n,
+        count:        n,
+        min_val:      lo,
+        p50_val:      p50,
+        p95_val:      p95,
+        p99_val:      p99,
+        max_val:      hi,
+        mean:         mean,
+        stddev:       sd,
+        trimmed_mean: tmean,
     };
 }
 
@@ -935,4 +962,66 @@ fn format_proc_io(out: u8[>..]&, label: const u8[:], s: const ProcIoStats&) {
     format(out, label, ": rchar=", s.rchar, " wchar=", s.wchar,
            " syscr=", s.syscr, " syscw=", s.syscw,
            " read_B=", s.read_bytes, " write_B=", s.write_bytes, "\n");
+}
+
+// ---- Stage 38B F1: Canonical `ProfileRecord` JSONL Schema (`gfork.profile.v1`) ----
+// Unified machine-readable telemetry record shared across `goose bench`, `stdlib/prof.goose`,
+// `stdlib/spec.goose` budgets, and Phase 39 `GforkOpt` / `GforkLedger`.
+struct ProfileRecord {
+    name:              const u8[:] = "",
+    min_ns:            f64         = 0.0,
+    p50_ns:            f64         = 0.0,
+    p99_ns:            f64         = 0.0,
+    gb_per_sec:        f64         = 0.0,
+    ipc:               f64         = 0.0,
+    cycles_per_op:     f64         = 0.0,
+    alloc_ops_per_op:  f64         = 0.0,
+    bump_bytes_per_op: f64         = 0.0,
+    gpu_ms:            f64         = 0.0,
+    host_overhead_us:  f64         = 0.0,
+    epochs:            i64         = 0,
+    batch_size:        i64         = 1,
+    bottleneck:        const u8[:] = "COMPUTE",
+}
+
+pure fn profile_record_from_bench(name: const u8[:], b: Bench, peak_mem_gbs: f64 = 30.0) -> ProfileRecord {
+    return ProfileRecord {
+        name:              name,
+        min_ns:            b.min_ns,
+        p50_ns:            b.p50_ns,
+        p99_ns:            b.p99_ns,
+        gb_per_sec:        b.gb_per_sec,
+        ipc:               b.ipc,
+        cycles_per_op:     b.cycles_per_op,
+        alloc_ops_per_op:  b.alloc_ops_per_op,
+        bump_bytes_per_op: b.bump_bytes_per_op,
+        gpu_ms:            b.gpu_ms,
+        host_overhead_us:  b.host_overhead_us,
+        epochs:            b.epochs,
+        batch_size:        b.batch_size,
+        bottleneck:        bottleneck_name(triage_bottleneck(b, peak_mem_gbs)),
+    };
+}
+
+fn format_json_f64(out: u8[>..]&, x: f64) {
+    if x - x != 0.0 { out.append("null"); }
+    else { format(out, x); }
+}
+
+fn emit_profile_record_jsonl(out: u8[>..]&, r: const ProfileRecord&) {
+    out.append("{\"schema\":\"gfork.profile.v1\",\"name\":");
+    json::format_string(out, r.name);
+    out.append(",\"min_ns\":"); format_json_f64(out, r.min_ns);
+    out.append(",\"p50_ns\":"); format_json_f64(out, r.p50_ns);
+    out.append(",\"p99_ns\":"); format_json_f64(out, r.p99_ns);
+    out.append(",\"gb_per_sec\":"); format_json_f64(out, r.gb_per_sec);
+    out.append(",\"ipc\":"); format_json_f64(out, r.ipc);
+    out.append(",\"cycles_per_op\":"); format_json_f64(out, r.cycles_per_op);
+    out.append(",\"alloc_ops_per_op\":"); format_json_f64(out, r.alloc_ops_per_op);
+    out.append(",\"bump_bytes_per_op\":"); format_json_f64(out, r.bump_bytes_per_op);
+    out.append(",\"gpu_ms\":"); format_json_f64(out, r.gpu_ms);
+    out.append(",\"host_overhead_us\":"); format_json_f64(out, r.host_overhead_us);
+    format(out, ",\"epochs\":", r.epochs, ",\"batch_size\":", r.batch_size, ",\"bottleneck\":");
+    json::format_string(out, r.bottleneck);
+    out.append("}\n");
 }

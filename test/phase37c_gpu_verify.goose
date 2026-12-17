@@ -553,7 +553,7 @@ fn test_trace_and_bench_gpu(t: test::Suite&, gbin: const u8[:], wdir: const u8[:
     let bsrc = str(
         "#platform bench;\n",
         "import gpu_hybrid;\n",
-        "@bench\n",
+        "#bench\n",
         "fn bench_gpu_smoke(b: prof::Bench&) {\n",
         "    b.bytes = 1048576;\n",
         "    b.gpu_ms = 0.5;\n",

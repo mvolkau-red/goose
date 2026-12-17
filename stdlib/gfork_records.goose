@@ -757,13 +757,14 @@ const WAL_REC_CHUNKED:  u8  = 1;
 const MAX_WAL_CHUNKS:   i64 = 60; // Fits with manifest inside 1 atomic `WORKER_RING_CAP` (64) batch!
 
 fn wal_ensure_space<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, needed_bytes: i64) -> bool {
-    if needed_bytes <= 0 || needed_bytes > core.cfg.wal_zone_bytes { return false; }
-    if (core.wal_tail_off as i64) + needed_bytes <= core.cfg.wal_zone_bytes { return true; }
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if needed_bytes <= 0 || needed_bytes > wal_cap { return false; }
+    if (core.wal_tail_off as i64) + needed_bytes <= wal_cap { return true; }
     // Freeze hot_log -> warm_log before flushing cold segments so `bounds.flushed == bounds.tail`!
     gfork_core::freeze_warm(core);
     if !gfork_core::flush_cold(core, dev, s) { return false; }
     if !gfork_core::rotate_wal(core, dev, s) { return false; }
-    return (core.wal_tail_off as i64) + needed_bytes <= core.cfg.wal_zone_bytes;
+    return (core.wal_tail_off as i64) + needed_bytes <= wal_cap;
 }
 
 // Durably logs a typed record `(table_id, pk, payload)` in a SINGLE crash-atomic `commit_batch`.

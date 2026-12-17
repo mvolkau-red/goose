@@ -162,6 +162,7 @@ struct ContractProver {
     Z3_symbol core_min_sym;
     bool spec_audit = false;
     bool collect_claims = false;
+    bool enable_fn_cache = false;
     struct Z3Claim {
         string kind;
         int file = -1, line = 0;
@@ -215,10 +216,12 @@ struct ContractProver {
     struct VerdictItem { int file, line, col; string rule_id, level, msg; };
     vector<VerdictItem> vitems;
     map<int, map<int, string>> file_badges;   // fileidx -> line -> short LSP inlay badge
+    vector<tuple<int, int, string, bool>> *spec_badge_log = nullptr;
     void NoteBadge(int fi, int line, const string &badge, bool overwrite_warn = false) {
         if (fi < 0 || line <= 0) return;
         auto &cur_b = file_badges[fi][line];
         if (cur_b.empty() || overwrite_warn) cur_b = badge;
+        if (spec_badge_log) spec_badge_log->push_back({ fi, line, badge, overwrite_warn });
     }
     bool WantBoundNode(const Node *n) const {
         if (bounds_mode == 2) return bce && bce->hotnodes.count(n) > 0;
@@ -1333,13 +1336,243 @@ struct ContractProver {
         }
 
         // Main pass: verify all specs using finalized `broken_sealed`.
+        // Stage 38B: Pre-symexec whole-fn Z3 fast-skip (`z3fn1`) when safe (non-sealed,
+        // non-GPU, non-closed, no report/verdict/claims/test/mutate, no closed-callee requires).
+        unique_ptr<ast_hash::AstSemanticHasher> fn_hasher;
+        auto try_z3fn_cache = [&](FnSpec *sp, bool is_gpu, bool uses_sealed) -> bool {
+            if (!enable_fn_cache || cache_dir.empty() || sealed_precheck || dry || has_sealed_invs ||
+                uses_sealed || report || collect_claims || spec_audit || is_gpu || Closed(sp))
+                return false;
+            vector<Node *> nodes;
+            bool has_closed_callee_req = false;
+            function<void(Node *)> collect = [&](Node *x) {
+                if (!x) return;
+                nodes.push_back(x);
+                if (auto cl = Is<Call>(x); cl && cl->builtin < 0 && cl->spec &&
+                    Closed(cl->spec) && !cl->spec->sf->requires_.empty())
+                    has_closed_callee_req = true;
+                x->Children(collect);
+            };
+            collect(sp->body);
+            if (has_closed_callee_req) return false;
+
+            if (!fn_hasher) fn_hasher = make_unique<ast_hash::AstSemanticHasher>(ast);
+            Blake3 kh;
+            kh.Update("z3fn1\n");
+            kh.Update(z3_ver); kh.UpdateByte(0);
+            kh.Update(cat(rlimit, "|", bounds_mode, "|", sp->sf->isexport ? 1 : 0, "|", nodes.size(), "\n"));
+            kh.Update(fn_hasher->HashFnSpec(sp));
+            kh.UpdateByte('\n');
+            // Include alias/root metadata used by MayAlias.
+            for (auto &rt : sp->roots)
+                kh.Update(cat(rt.exact ? 1 : 0, rt.concrete ? 1 : 0, rt.unknown ? 1 : 0, ":", rt.ownerparam, ":", rt.cls, ";"));
+            kh.UpdateByte('|');
+            for (auto &vw : sp->views) kh.Update(cat(vw.cls, ";"));
+            kh.UpdateByte('\n');
+            // Include pre-Z3 BCE `nobc`/`nochk`/`nonneg` bits, hotset membership, const_globals values
+            // (including `const bool` globals whose `constknown` is false), and callee Purity/BCE/Contract facts.
+            for (size_t ni = 0; ni < nodes.size(); ni++) {
+                auto x = nodes[ni];
+                uint8_t fl = 0;
+                if (bounds_mode == 2 && WantBoundNode(x)) fl |= 1;
+                if (auto ix = Is<Index>(x); ix && ix->nobc) fl |= 2;
+                else if (auto se = Is<SliceExpr>(x); se && se->nobc) fl |= 2;
+                else if (auto cl = Is<Call>(x); cl && cl->nobc) fl |= 2;
+                if (auto ac = Is<AsCast>(x); ac && ac->nochk) fl |= 4;
+                else if (auto bi = Is<Binary>(x); bi && bi->nochk) fl |= 4;
+                else if (auto asg = Is<Assign>(x); asg && asg->nochk) fl |= 4;
+                else if (auto id = Is<IncDec>(x); id && id->nochk) fl |= 4;
+                if (auto bi = Is<Binary>(x); bi && bi->nonneg) fl |= 8;
+                if (auto ac = Is<AsCast>(x); ac && ac->nobc) fl |= 16;
+                if (fl) { kh.Update(cat(ni, ":", (int)fl, ",")); }
+                if (auto id = Is<Ident>(x); id && id->vdef && id->vdef->isglobal) {
+                    if (auto cg_it = const_globals.find(id->vdef); cg_it != const_globals.end()) {
+                        kh.Update(cat("G", ni, ":", Z3_ast_to_string(c, cg_it->second), ";"));
+                    }
+                }
+                if (auto cl = Is<Call>(x); cl && cl->builtin < 0 && cl->spec) {
+                    auto csp = cl->spec;
+                    bool is_p = pure && pure->IsPure(csp);
+                    bool has_c = HasClauses(csp);
+                    auto kit = contracts.find(csp);
+                    bool has_snap = kit != contracts.end();
+                    bool is_tr = has_snap && Trusted(csp, kit->second);
+                    kh.Update(cat("C", ni, ":", is_p ? 1 : 0, has_c ? 1 : 0, has_snap ? 1 : 0, is_tr ? 1 : 0));
+                    if (has_c && bce) {
+                        auto eit = bce->effects.find(csp);
+                        if (eit != bce->effects.end()) {
+                            auto &ef = eit->second;
+                            kh.Update(cat("E", ef.opaque ? 1 : 0, ef.intopaque ? 1 : 0));
+                            for (int p : ef.params) kh.Update(cat("p", p));
+                            for (int p : ef.intparams) kh.Update(cat("i", p));
+                            vector<string> vnames, ivnames;
+                            for (auto v : ef.vars) vnames.push_back(v ? string(v->name) : string());
+                            for (auto v : ef.intvars) ivnames.push_back(v ? string(v->name) : string());
+                            std::sort(vnames.begin(), vnames.end());
+                            std::sort(ivnames.begin(), ivnames.end());
+                            for (auto &vn : vnames) kh.Update(cat("v", vn.size(), ":", vn));
+                            for (auto &vn : ivnames) kh.Update(cat("w", vn.size(), ":", vn));
+                        }
+                    }
+                    kh.UpdateByte(';');
+                }
+            }
+            auto fn_key = cas::KeyHex("z3fn1", kh.Hex());
+            string cached;
+            if (cas::Get(fn_key, cached, "z3fn")) {
+                // Parse and replay cached counters + AST elisions!
+                auto nl1 = cached.find('\n');
+                if (nl1 != string::npos && cached.compare(0, nl1, "z3fn 1") == 0) {
+                    size_t pos = nl1 + 1;
+                    auto next_line = [&](string &ln) -> bool {
+                        if (pos >= cached.size()) return false;
+                        auto nl = cached.find('\n', pos);
+                        if (nl == string::npos) { ln = cached.substr(pos); pos = cached.size(); }
+                        else { ln = cached.substr(pos, nl - pos); pos = nl + 1; }
+                        return true;
+                    };
+                    string l_cnt, l_if, l_bc, l_chk;
+                    if (next_line(l_cnt) && next_line(l_if) && next_line(l_bc) && next_line(l_chk)) {
+                        int d[17] = {};
+                        if (sscanf(l_cnt.c_str(), "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+                                   &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8],
+                                   &d[9], &d[10], &d[11], &d[12], &d[13], &d[14], &d[15], &d[16]) == 17) {
+                            auto parse_idxs = [&](const string &ln, const char *pfx, vector<size_t> &out_v) -> bool {
+                                size_t plen = strlen(pfx);
+                                if (ln.compare(0, plen, pfx) != 0) return false;
+                                const char *p = ln.c_str() + plen;
+                                while (*p) {
+                                    while (*p == ' ') p++;
+                                    if (!*p) break;
+                                    char *end = nullptr;
+                                    unsigned long long v = strtoull(p, &end, 10);
+                                    if (end == p || v >= nodes.size()) return false;
+                                    out_v.push_back((size_t)v);
+                                    p = end;
+                                }
+                                return true;
+                            };
+                            vector<size_t> if_idxs, bc_idxs, chk_idxs;
+                            if (parse_idxs(l_if, "if_true", if_idxs) &&
+                                parse_idxs(l_bc, "nobc", bc_idxs) &&
+                                parse_idxs(l_chk, "nochk", chk_idxs)) {
+                                total += d[0]; proven += d[1]; refuted += d[2]; unknown += d[3]; vacuous += d[4];
+                                sitetotal += d[5]; siteproven += d[6]; ovftotal += d[7]; ovfproved += d[8];
+                                idxtotal += d[9]; idxproved += d[10]; poptotal += d[11]; popproved += d[12];
+                                slicetotal += d[13]; sliceproved += d[14]; assertproved += d[15]; overbudget += d[16];
+                                for (size_t idx : if_idxs) {
+                                    if (auto ife = Is<IfExpr>(nodes[idx]); ife && ife->cond) {
+                                        auto t = ast.New<BoolLit>(ife->cond->line, true);
+                                        t->exprtype = ife->cond->exprtype;
+                                        ife->cond = t;
+                                    }
+                                }
+                                for (size_t idx : bc_idxs) {
+                                    auto x = nodes[idx];
+                                    if (auto ix = Is<Index>(x)) ix->nobc = true;
+                                    else if (auto se = Is<SliceExpr>(x)) se->nobc = true;
+                                    else if (auto cl = Is<Call>(x)) cl->nobc = true;
+                                }
+                                for (size_t idx : chk_idxs) {
+                                    auto x = nodes[idx];
+                                    if (auto ac = Is<AsCast>(x)) ac->nochk = true;
+                                    else if (auto bi = Is<Binary>(x)) bi->nochk = true;
+                                    else if (auto asg = Is<Assign>(x)) asg->nochk = true;
+                                    else if (auto id = Is<IncDec>(x)) id->nochk = true;
+                                }
+                                string bln;
+                                int fi = sp->sf->line.fileidx, base_ln = sp->sf->line.line;
+                                while (next_line(bln)) {
+                                    if (bln.rfind("badge ", 0) == 0 && fi >= 0 && base_ln > 0) {
+                                        auto tab1 = bln.find('\t', 6);
+                                        auto tab2 = tab1 == string::npos ? string::npos : bln.find('\t', tab1 + 1);
+                                        if (tab1 != string::npos && tab2 != string::npos) {
+                                            int rel = atoi(bln.substr(6, tab1 - 6).c_str());
+                                            bool ovw = (bln[tab1 + 1] == '1');
+                                            NoteBadge(fi, base_ln + rel, bln.substr(tab2 + 1), ovw);
+                                        }
+                                    }
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Cache miss: snapshot pre-run state, execute symexec, and publish `z3fn1` entry!
+            int b[17] = { total, proven, refuted, unknown, vacuous, sitetotal, siteproven,
+                          ovftotal, ovfproved, idxtotal, idxproved, poptotal, popproved,
+                          slicetotal, sliceproved, assertproved, overbudget };
+            vector<uint8_t> pre_flags(nodes.size(), 0);
+            for (size_t ni = 0; ni < nodes.size(); ni++) {
+                auto x = nodes[ni];
+                if (auto ife = Is<IfExpr>(x); ife && ife->cond && Is<BoolLit>(ife->cond) && Is<BoolLit>(ife->cond)->val)
+                    pre_flags[ni] |= 1;
+                if (auto ix = Is<Index>(x); ix && ix->nobc) pre_flags[ni] |= 2;
+                else if (auto se = Is<SliceExpr>(x); se && se->nobc) pre_flags[ni] |= 2;
+                else if (auto cl = Is<Call>(x); cl && cl->nobc) pre_flags[ni] |= 2;
+                if (auto ac = Is<AsCast>(x); ac && ac->nochk) pre_flags[ni] |= 4;
+                else if (auto bi = Is<Binary>(x); bi && bi->nochk) pre_flags[ni] |= 4;
+                else if (auto asg = Is<Assign>(x); asg && asg->nochk) pre_flags[ni] |= 4;
+                else if (auto id = Is<IncDec>(x); id && id->nochk) pre_flags[ni] |= 4;
+            }
+            int fi = sp->sf->line.fileidx, start_ln = sp->sf->line.line;
+            vector<tuple<int, int, string, bool>> captured_badges;
+            spec_badge_log = &captured_badges;
+            run_spec(sp, is_gpu);
+            spec_badge_log = nullptr;
+
+            int a[17] = { total, proven, refuted, unknown, vacuous, sitetotal, siteproven,
+                          ovftotal, ovfproved, idxtotal, idxproved, poptotal, popproved,
+                          slicetotal, sliceproved, assertproved, overbudget };
+            string payload = "z3fn 1\n";
+            for (int k = 0; k < 17; k++) {
+                if (k) payload.push_back(' ');
+                Append(payload, a[k] - b[k]);
+            }
+            payload.push_back('\n');
+            string l_if = "if_true", l_bc = "nobc", l_chk = "nochk";
+            for (size_t ni = 0; ni < nodes.size(); ni++) {
+                auto x = nodes[ni];
+                if (!(pre_flags[ni] & 1)) {
+                    if (auto ife = Is<IfExpr>(x); ife && ife->cond && Is<BoolLit>(ife->cond) && Is<BoolLit>(ife->cond)->val)
+                        Append(l_if, ' ', ni);
+                }
+                if (!(pre_flags[ni] & 2)) {
+                    bool now_bc = false;
+                    if (auto ix = Is<Index>(x)) now_bc = ix->nobc;
+                    else if (auto se = Is<SliceExpr>(x)) now_bc = se->nobc;
+                    else if (auto cl = Is<Call>(x)) now_bc = cl->nobc;
+                    if (now_bc) Append(l_bc, ' ', ni);
+                }
+                if (!(pre_flags[ni] & 4)) {
+                    bool now_chk = false;
+                    if (auto ac = Is<AsCast>(x)) now_chk = ac->nochk;
+                    else if (auto bi = Is<Binary>(x)) now_chk = bi->nochk;
+                    else if (auto asg = Is<Assign>(x)) now_chk = asg->nochk;
+                    else if (auto id = Is<IncDec>(x)) now_chk = id->nochk;
+                    if (now_chk) Append(l_chk, ' ', ni);
+                }
+            }
+            Append(payload, l_if, "\n", l_bc, "\n", l_chk, "\n");
+            bool foreign_badge = false;
+            for (auto &[bfi, bline, btxt, bovw] : captured_badges) {
+                if (bfi != fi || start_ln <= 0) { foreign_badge = true; break; }
+                Append(payload, "badge ", bline - start_ln, "\t", bovw ? "1" : "0", "\t", btxt, "\n");
+            }
+            if (!foreign_badge) cas::Put(fn_key, payload, "z3fn");
+            return true;
+        };
+
         for (auto sp : ast.fnspecs) {
             bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
             bool is_inlined_mut = inlined_muts.count(sp) > 0;
             bool uses_sealed = has_sealed_invs && SpUsesSealedInv(sp);
             if ((!sp->live && !is_inlined_mut && !gpu_req_specs.count(sp)) || !sp->body) continue;
             if (!is_gpu && !uses_sealed && !HasContract(sp->body, bounds_mode, hotset)) continue;
-            run_spec(sp, is_gpu);
+            if (!try_z3fn_cache(sp, is_gpu, uses_sealed))
+                run_spec(sp, is_gpu);
         }
         cur = nullptr;
         gpu_coords.clear();

@@ -27,6 +27,7 @@ struct AstSemanticHasher {
     unordered_map<const VarDecl *, string> gl_memo;
     unordered_map<const void *, int> active;  // Recursion cycle breaker -> $rec<k>
     int cur_min_rec = INT32_MAX;              // Shallowest active id touched in current frame
+    string_view cur_fn_qname = "<global>";    // Enclosing fn qname for `src_func()` CAS soundness
 
     explicit AstSemanticHasher(const Ast &_ast) : ast(_ast) {}
 
@@ -565,6 +566,30 @@ struct AstSemanticHasher {
                     U64(h, (uint64_t)x->dispatch.size());
                     for (auto d : x->dispatch) if (d && d->sf) Str(h, d->sf->qname);
                 }
+                // Stage 38B: CAS soundness for `src_file()` / `src_line()` / `src_func()` (both pre-TC & post-TC).
+                // Note: `Ident::ns` is the enclosing module's namespace, so check `GlobalLeaf(cid->name)`!
+                if (x->args.empty() && x->tyargs.empty() && !x->trailing) {
+                    auto cid = Is<Ident>(x->callee);
+                    auto leaf = cid ? GlobalLeaf(cid->name) : string_view();
+                    bool is_sfile = x->builtin == B_FILE || (x->builtin < 0 && leaf == "src_file");
+                    bool is_sline = x->builtin == B_LINE || (x->builtin < 0 && leaf == "src_line");
+                    bool is_sfunc = x->builtin == B_FUNC || (x->builtin < 0 && leaf == "src_func");
+                    if (is_sfile || is_sline) {
+                        auto [pf, pl] = ast.PlaceOf(x->line.fileidx, x->line.line);
+                        if (is_sfile) {
+                            auto slash = pf.find_last_of("/\\");
+                            auto base = slash == string_view::npos ? pf : pf.substr(slash + 1);
+                            Tag(h, "SFILE");
+                            Str(h, base);
+                        } else {
+                            Tag(h, "SLINE");
+                            U64(h, (uint64_t)pl);
+                        }
+                    } else if (is_sfunc) {
+                        Tag(h, "SFUNC");
+                        Str(h, x->srcfunc.empty() ? cur_fn_qname : x->srcfunc);
+                    }
+                }
                 break;
             }
             case NK_Index: {
@@ -908,6 +933,7 @@ struct AstSemanticHasher {
         U64(h, (uint64_t)en->variants.size());
         for (auto &v : en->variants) {
             Str(h, v.name);
+            HashNotes(h, v.notes);
             h.UpdateByte(v.has_payload ? 1 : 0);
             U64(h, (uint64_t)v.fields.size());
             for (auto &f : v.fields) HashField(h, f, sc);
@@ -938,6 +964,31 @@ struct AstSemanticHasher {
         active.erase(al);
         auto hex = h.Hex();
         if (cur_min_rec >= aid) al_memo[al] = hex;
+        cur_min_rec = std::min(prev_min, cur_min_rec);
+        return hex;
+    }
+
+    string HashGlobal(const VarDecl *g) {
+        if (!g) return "";
+        if (auto it = gl_memo.find(g); it != gl_memo.end()) return it->second;
+        if (auto it = active.find(g); it != active.end()) {
+            cur_min_rec = std::min(cur_min_rec, it->second);
+            return cat("$recG", it->second);
+        }
+        int aid = (int)active.size();
+        active[g] = aid;
+        int prev_min = cur_min_rec;
+        cur_min_rec = INT32_MAX;
+        Blake3 h;
+        Tag(h, "GLOBAL");
+        Str(h, g->ns);
+        U64(h, (uint64_t)g->names.size());
+        for (auto nm : g->names) Str(h, nm);
+        Scope sc;
+        HashNode(h, g, sc, 0, false);
+        active.erase(g);
+        auto hex = h.Hex();
+        if (cur_min_rec >= aid) gl_memo[g] = hex;
         cur_min_rec = std::min(prev_min, cur_min_rec);
         return hex;
     }
@@ -990,8 +1041,11 @@ struct AstSemanticHasher {
         for (auto ol : sf->olds) HashNode(h, ol, sc, depth + 1, false);
         U64(h, (uint64_t)sf->ensures_.size());
         for (auto en : sf->ensures_) HashNode(h, en, sc, depth + 1, false);
+        auto prev_fn = cur_fn_qname;
+        cur_fn_qname = sf->qname;
         if (sf->body) { h.UpdateByte(1); HashNode(h, sf->body, sc, depth + 1, false); }
         else h.UpdateByte(0);
+        cur_fn_qname = prev_fn;
     }
 
     string HashFunction(const SFunction *sf) {
@@ -1032,6 +1086,7 @@ struct AstSemanticHasher {
             Tag(h, "SP");
             Str(h, sp->sf->qname);
             Str(h, sp->sf->name);
+            h.UpdateByte((sp->sf->isextern ? 1 : 0) | (sp->sf->trusted ? 2 : 0) | (sp->sf->ispure ? 4 : 0));
             HashNotes(h, sp->sf->notes);
             Scope sc;
             U64(h, (uint64_t)sp->bindings.size());
@@ -1041,6 +1096,7 @@ struct AstSemanticHasher {
             }
             U64(h, (uint64_t)sp->sf->params.size());
             for (auto &pm : sp->sf->params) {
+                h.UpdateByte(pm.isvar ? 1 : 0);
                 HashNotes(h, pm.notes);
                 Str(h, pm.name);  // Preserved verbatim for PTX/GLSL buffer bindings!
                 sc.BindVar(pm.name);
@@ -1049,9 +1105,19 @@ struct AstSemanticHasher {
             for (auto t : sp->argtypes) HashType(h, t, sc, 0, true);
             U64(h, (uint64_t)sp->rets.size());
             for (auto r : sp->rets) HashType(h, r, sc, 0, true);
+            // Hash function-level contracts (`extern fn` has `sp->body == nullptr`!).
+            U64(h, (uint64_t)sp->sf->requires_.size());
+            for (auto rq : sp->sf->requires_) HashNode(h, rq, sc, 0, false);
+            U64(h, (uint64_t)sp->sf->olds.size());
+            for (auto ol : sp->sf->olds) HashNode(h, ol, sc, 0, false);
+            U64(h, (uint64_t)sp->sf->ensures_.size());
+            for (auto en : sp->sf->ensures_) HashNode(h, en, sc, 0, false);
             if (sp->body) {
                 h.UpdateByte(1);
+                auto prev_fn = cur_fn_qname;
+                cur_fn_qname = sp->sf->qname;
                 HashNode(h, sp->body, sc, 0, true);
+                cur_fn_qname = prev_fn;
                 function<void(const Node *)> walk = [&](const Node *n) {
                     if (!n) return;
                     if (auto c = Is<Call>(n)) {

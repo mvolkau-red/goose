@@ -98,16 +98,24 @@ fn patch_signals<T>(out: u8[>..]&, val: const T&, only_if_missing: bool = false,
     out.append("\n\n");
 }
 
-// Protocol-agnostic typed BEDD signal decoder:
-//   - GET/HEAD/DELETE: decodes URL query param `param_name` (e.g. `?datastar=...` or `?dmax=...`)
+// Protocol-agnostic typed BEDD signal decoder (Stage 38B 95/5 auto-detect):
+//   - GET/HEAD/DELETE: when `param_name` is empty (default), auto-detects `?dmax=` then `?datastar=`;
+//     when `param_name` is given, decodes that specific URL query parameter.
 //   - POST/PUT/PATCH:  decodes JSON request body via strict (or partial) `json::decode<T>`.
 fn signals<T>(method: const u8[:], query: const u8[:], body: const u8[:],
               out: T&, scratch: u8[>..]&,
-              param_name: const u8[:] = "datastar", strict: bool = true) -> bool {
+              param_name: const u8[:] = "", strict: bool = true) -> bool {
     if method == "GET" || method == "HEAD" || method == "DELETE" {
         if query.len == 0 || query.len > 65536 { return false; }
         scratch.clear();
-        if !http::query_param(query, param_name, scratch) { return false; }
+        if param_name.len > 0 {
+            if !http::query_param(query, param_name, scratch) { return false; }
+        } else {
+            if !http::query_param(query, "dmax", scratch) {
+                scratch.clear();
+                if !http::query_param(query, "datastar", scratch) { return false; }
+            }
+        }
         let ok, _ = json::decode<T>(scratch[..], out, strict, !strict);
         return ok;
     }

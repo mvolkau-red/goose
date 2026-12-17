@@ -356,8 +356,8 @@ fn main() {
         defer { let _ = delete_dir(sub[..]); }
 
         // 5a. Live `goose bench --alloc --deterministic --save-baseline` + `--baseline` roundtrip
-        //     with BOTH `@bench(zero_alloc = true)` and `@bench` (also proves `GS_BUMP` single-eval!).
-        let bench_src = "#platform bench;\n@bench(zero_alloc = true)\nfn b_zero(b: prof::Bench&) {\n    b.bytes = 64;\n    prof::bench_run(b, 4, 20) {\n        var x: u64 = 1;\n        for i in 0..16 { x = x * 3 + (i as! u64); }\n        let _ = prof::black_box(x);\n    };\n}\n@bench\nfn b_alloc(b: prof::Bench&) {\n    prof::bench_run(b, 4, 20) {\n        var tmp: i64[>..] = [];\n        for i in 0..32 { tmp.push(i); }\n        let _ = prof::black_box(tmp[31]);\n    };\n}\n";
+        //     with BOTH `#bench(zero_alloc = true)` and `#bench` (also proves `GS_BUMP` single-eval!).
+        let bench_src = "#platform bench;\n#bench(zero_alloc = true)\nfn b_zero(b: prof::Bench&) {\n    b.bytes = 64;\n    prof::bench_run(b, 4, 20) {\n        var x: u64 = 1;\n        for i in 0..16 { x = x * 3 + (i as! u64); }\n        let _ = prof::black_box(x);\n    };\n}\n#bench\nfn b_alloc(b: prof::Bench&) {\n    prof::bench_run(b, 4, 20) {\n        var tmp: i64[>..] = [];\n        for i in 0..32 { tmp.push(i); }\n        let _ = prof::black_box(tmp[31]);\n    };\n}\n";
         let bp = str(sub[..], "/sample_bench.goose");
         let base_p = str(sub[..], "/base.json");
         assert(write_file(bp[..], bench_src));
@@ -386,11 +386,11 @@ fn main() {
                        find(bout[..], "b_zero |") >= 0 && find(bout[..], "b_alloc |") >= 0 &&
                        find(bout[..], "bench: 2 completed") >= 0 && find(bout2[..], "| b_zero |") >= 0;
 
-        // 5b. Compile-fail: `@bench(zero_alloc = true)` function that allocates MUST fail Axiom A3!
-        let bad_za_src = "#platform bench;\n@bench(zero_alloc = true)\nfn b_lies(b: prof::Bench&) {\n    let _ = b;\n    var v: i64[>..] = [];\n    v.push(1);\n}\n";
+        // 5b. Compile-fail: `#bench(zero_alloc = true)` function that allocates MUST fail Axiom A3!
+        let bad_za_src = "#platform bench;\n#bench(zero_alloc = true)\nfn b_lies(b: prof::Bench&) {\n    let _ = b;\n    var v: i64[>..] = [];\n    v.push(1);\n}\n";
         var za_err: u8[>..] = [];
         let za_rc = run_goose_check(goose_bin[..], sub[..], "bad_zero_alloc", bad_za_src, za_err);
-        let za_fail_ok = za_rc != 0 && find(za_err[..], "@bench(zero_alloc=true) violated") >= 0;
+        let za_fail_ok = za_rc != 0 && find(za_err[..], "#bench(zero_alloc=true) violated") >= 0;
 
         // 5c. `goose asm --ct=strict` on `select()` proves branchless `cmov` on BOTH Clang & GCC!
         let sel_src = "import std, prof;\n#inline(never)\n@constant_time(\"strict\")\nfn ct_pick(cond: bool, a: u64, b: u64) -> u64 {\n    return select(cond, a, b);\n}\nfn main() {\n    var acc: u64 = 0;\n    for i in 0..8 {\n        let c = prof::black_box((i & 1) == 0);\n        let x = prof::black_box((i as! u64) * 11 + 3);\n        let y = prof::black_box((i as! u64) * 29 + 7);\n        acc += ct_pick(c, x, y);\n    }\n    print(prof::black_box(acc));\n}\n";

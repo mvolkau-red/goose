@@ -813,7 +813,7 @@ fn datastar_count(c: Ctx&) -> i64, bool {
     return sse::datastar_parse_count(ctx_query(c), c.scratch);
 }
 
-fn signals<T>(c: Ctx&, out: T&, param_name: const u8[:] = "datastar", strict: bool = true) -> bool {
+fn signals<T>(c: Ctx&, out: T&, param_name: const u8[:] = "", strict: bool = true) -> bool {
     return sse::signals<T>(ctx_method(c), ctx_query(c), ctx_body(c), out, c.scratch, param_name, strict);
 }
 
@@ -1092,7 +1092,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     let slowloris_sec = (if slowloris_override_sec > 0 { slowloris_override_sec }
                          else { env_i64_or("GOOSE_SLOWLORIS_SEC", SLOWLORIS_TIMEOUT_SEC as i64, 1, 3600) }) as! u32;
     let idle_sec = env_i64_or("GOOSE_IDLE_SEC", IDLE_TIMEOUT_SEC as i64, 1, 86400) as! u32;
-    let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 0, 0, 100000);
+    // Stage 38B 95/5 zero-config default: backpressure ON by default (`1024`; set `GOOSE_MAX_CONCURRENCY=0` to opt out).
+    let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 1024, 0, 100000);
     let shed_on = max_conc > 0;
     var shedder = ilp::shedder_new(max(1, max_conc / 16), max(1, max_conc));
     ctx.wake_evfd = io_ring::wake_fd(ring);
@@ -1683,7 +1684,8 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     let slowloris_sec = (if slowloris_override_sec > 0 { slowloris_override_sec }
                          else { env_i64_or("GOOSE_SLOWLORIS_SEC", SLOWLORIS_TIMEOUT_SEC as i64, 1, 3600) }) as! u32;
     let idle_sec = env_i64_or("GOOSE_IDLE_SEC", IDLE_TIMEOUT_SEC as i64, 1, 86400) as! u32;
-    let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 0, 0, 100000);
+    // Stage 38B 95/5 zero-config default: backpressure ON by default (`1024`; set `GOOSE_MAX_CONCURRENCY=0` to opt out).
+    let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 1024, 0, 100000);
     let shed_on = max_conc > 0;
     var shedder = ilp::shedder_new(max(1, max_conc / 16), max(1, max_conc));
     let boot_ns: i64 = clock_ns();

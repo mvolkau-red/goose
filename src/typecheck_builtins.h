@@ -32,13 +32,19 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
     // call was written, not a body checked from the default). A function
     // of the same name is not this builtin, so its line stays where it
     // was parsed.
-    if (d.kind == B_FILE || d.kind == B_LINE) {
+    if (d.kind == B_FILE || d.kind == B_LINE || d.kind == B_FUNC) {
         auto took = false;
         EachDefaultInPlace([&](Frame &fr) {
             if (took) return;
-            took = true;
-            if (fr.defaultfn) c->line = fr.callline;
+            if (fr.defaultfn) {
+                took = true;
+                c->line = fr.callline;
+            }
         });
+        if (d.kind == B_FUNC) {
+            auto &rf = CurRealFrame();
+            c->srcfunc = (rf.spec && rf.spec->sf) ? rf.spec->sf->qname : string_view("<global>");
+        }
     }
     if (c->trailing) Error(c, cat(d.name, " takes no function value"));
     if (!(d.flags & BF_TYARGS) && !c->tyargs.empty())
@@ -207,10 +213,10 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             }
             return first;
         }
-        case B_FILE: {
-            // The base name of the file that contains this call (codegen).
-            // In a parameter default the line is the call that left the
-            // argument out, set above.
+        case B_FILE:
+        case B_FUNC: {
+            // The base name of the file (or qualified enclosing function name) containing this call.
+            // In a parameter default the location is the call that left the argument out, set above.
             c->rettypes.push_back(cu8slice);
             Val v;
             v.type = cu8slice;

@@ -472,7 +472,7 @@ fn decode_wal_frame(buf: const u8[:], expected_prev_crc: u32) -> DecodedWalFrame
 struct CoreConfig {
     wal_zone_bytes:          i64 = DEFAULT_WAL_ZONE,
     disk_cap_bytes:          i64 = DEFAULT_DISK_CAP,
-    max_unflushed_wal_bytes: i64 = 0, // 0 = unlimited; >0 sheds writes when WAL exceeds watermark
+    max_unflushed_wal_bytes: i64 = 0, // 0 = safe 75% default of wal_zone_bytes; -1 = unlimited; >0 = explicit cap
     n_workers:               i64 = 4,
     max_lag_lsn:             u64 = 256,
     max_lag_ms:              u64 = 30000,
@@ -1182,13 +1182,26 @@ struct CommitResult {
     last_lsn:  u64  = 0,
 }
 
+// Stage 38B 95/5 safe WAL backpressure cap:
+//   - `max_unflushed_wal_bytes == 0`  -> default 75% of `wal_zone_bytes` (aligned down to 4 KiB, min 4 KiB)
+//   - `max_unflushed_wal_bytes < 0`   -> explicit opt-out (full `wal_zone_bytes`)
+//   - `max_unflushed_wal_bytes > 0`   -> explicit user cap clamped to `wal_zone_bytes`
+pure fn effective_wal_cap(c: const GforkCore&) -> i64 {
+    if c.cfg.max_unflushed_wal_bytes < 0 { return c.cfg.wal_zone_bytes; }
+    if c.cfg.max_unflushed_wal_bytes > 0 {
+        return if c.cfg.max_unflushed_wal_bytes < c.cfg.wal_zone_bytes {
+            c.cfg.max_unflushed_wal_bytes
+        } else {
+            c.cfg.wal_zone_bytes
+        };
+    }
+    let def75 = ((c.cfg.wal_zone_bytes * 3) / 4) & (~4095);
+    return if def75 >= 4096 { def75 } else { c.cfg.wal_zone_bytes };
+}
+
 // Reports WAL Drum buffer penetration in permille (`0..1000`) for cross-stage `ilp::DbrRope`.
 pure fn wal_pressure_permille(c: const GforkCore&) -> i64 {
-    let wal_cap = if c.cfg.max_unflushed_wal_bytes > 0 && c.cfg.max_unflushed_wal_bytes < c.cfg.wal_zone_bytes {
-        c.cfg.max_unflushed_wal_bytes
-    } else {
-        c.cfg.wal_zone_bytes
-    };
+    let wal_cap = effective_wal_cap(c);
     if c.wal_tail_off == 0 { return 0; }
     if wal_cap <= 0 || c.wal_tail_off >= (wal_cap as u64) { return 1000; }
     let used = c.wal_tail_off as! i64;
@@ -1253,11 +1266,7 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         pages.append(cur_page[..]);
     }
 
-    let wal_cap = if c.cfg.max_unflushed_wal_bytes > 0 && c.cfg.max_unflushed_wal_bytes < c.cfg.wal_zone_bytes {
-        c.cfg.max_unflushed_wal_bytes
-    } else {
-        c.cfg.wal_zone_bytes
-    };
+    let wal_cap = effective_wal_cap(c);
     if pages.len > wal_cap - (c.wal_tail_off as i64) {
         c.w_arena.clear();
         return CommitResult { ok: false, .. };

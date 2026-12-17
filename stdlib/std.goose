@@ -3310,3 +3310,12 @@ fn radix_sort_i32(a: i32[:]) { radix_sort_keyed<i32, u32>(a, 4, 0) { x => (x as!
 fn radix_sort_i64(a: i64[:]) { radix_sort_keyed<i64, u64>(a, 8, 0) { x => (x as! u64) ^ 0x8000000000000000 } }
 fn radix_sort_f32(a: f32[:]) { radix_sort_keyed<f32, u32>(a, 4, 0.0) { x => f32_to_sortable_u32(x) } }
 fn radix_sort_f64(a: f64[:]) { radix_sort_keyed<f64, u64>(a, 8, 0.0) { x => f64_to_sortable_u64(x) } }
+
+// ---- Stage 38B: Caller source-location value (`SrcLoc`) ----
+// When used as a default parameter (`loc: SrcLoc = SrcLoc {}`), `src_file()`, `src_line()`,
+// and `src_func()` evaluate at the caller's call site (zero runtime cost when unused).
+struct SrcLoc {
+    file: const u8[:] = src_file(),
+    line: i64         = src_line(),
+    func: const u8[:] = src_func(),
+}

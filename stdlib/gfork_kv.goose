@@ -571,7 +571,7 @@ fn kv_open_sim(kv: GforkKV&, core: gfork_core::GforkCore&, dev: storage_sim::Sim
     kv_reset_mem(kv, cfg);
     let ccfg = gfork_core::CoreConfig {
         wal_zone_bytes: cfg.wal_zone_bytes,
-        disk_cap_bytes: dev.durable.len,
+        disk_cap_bytes: if dev.durable.len > 0 { dev.durable.len } else { cfg.disk_cap_bytes },
     };
     return gfork_core::open_sim(core, dev, s, ccfg);
 }
@@ -621,7 +621,7 @@ fn kv_recover<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Si
 // Shared WAL space guard used by EVERY durable write path (put, del, cursor, 2PC intent/apply).
 fn kv_ensure_wal_space<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     if kv.cfg.durability == Durability.Volatile { return true; }
-    if (core.wal_tail_off as i64) + 4096 <= core.cfg.wal_zone_bytes { return true; }
+    if (core.wal_tail_off as i64) + 4096 <= gfork_core::effective_wal_cap(core) { return true; }
     if !kv_flush_cold(kv, core, dev, s, false) { return false; }
     return gfork_core::rotate_wal(core, dev, s);
 }
@@ -770,10 +770,7 @@ fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: si
             cur_used += fbytes;
         }
         let needed_bytes = n_pages * gfork_core::PAGE_SIZE;
-        var wal_cap = core.cfg.wal_zone_bytes;
-        if core.cfg.max_unflushed_wal_bytes > 0 && core.cfg.max_unflushed_wal_bytes < wal_cap {
-            wal_cap = core.cfg.max_unflushed_wal_bytes;
-        }
+        let wal_cap = gfork_core::effective_wal_cap(core);
         if needed_bytes > wal_cap { return 0, false; }
         if (core.wal_tail_off as i64) + needed_bytes > wal_cap {
             if !kv_flush_cold(kv, core, dev, s, false) || !gfork_core::rotate_wal(core, dev, s) {
@@ -1682,7 +1679,7 @@ fn kv_dr_restore_verified<S>(cfg: KvConfig, dev: storage_sim::SimBlockDev&, s: s
     dev.pending_data.clear();
     let ccfg = gfork_core::CoreConfig {
         wal_zone_bytes: cfg.wal_zone_bytes,
-        disk_cap_bytes: dev.durable.len,
+        disk_cap_bytes: if dev.durable.len > 0 { dev.durable.len } else { cfg.disk_cap_bytes },
     };
     if !gfork_core::open_sim(core_out, dev, s, ccfg) { return false; }
     return kv_dr_apply_verified(cfg, dev, s, snap, arch, restored_snap, kv_out, core_out);
@@ -1706,4 +1703,46 @@ fn inspect_html(kv: const GforkKV&, core: const gfork_core::GforkCore&, out: u8[
            " lamport_ts=", kv.lamport_ts, " live_keys=", live, " cold_keys=", cold,
            " ordered=", kv.cfg.ordered, " tamper_evident=", kv.cfg.tamper_evident,
            " cursors=", core.cursors.len, "</p></div>");
+}
+
+// ============================================================================
+// Stage 38B 95/5 Zero-Config Scoped Embedded Opener (`kv_open`)
+// Hides the 4-handle `(kv, core, dev, sim)` setup/config/teardown ceremony for
+// 95% embedded callers: auto create-or-recover, 16 MiB WAL / 256 MiB disk,
+// `evict_ram = true`, 0 sim fault injection, and RAII `defer direct_close`.
+// ============================================================================
+
+fn kv_open<F>(path: const u8[:],
+              wal_zone_bytes: i64 = 16777216,
+              disk_cap_bytes: i64 = 268435456,
+              evict_ram: bool = true) -> bool {
+    if path.len == 0 { return false; }
+    var sl: i64 = path.len - 1;
+    while sl >= 0 && path[sl] != '/' && path[sl] != '\\' { sl -= 1; }
+    let dir_path: const u8[:] = if sl == 0 { "/" }
+                                else if sl == 2 && path[1] == ':' { path[..3] }
+                                else if sl > 0 { path[..sl] }
+                                else { "." };
+    var kv = GforkKV {};
+    var core = gfork_core::GforkCore {};
+    var dev = storage_sim::DirectIoRing {};
+    var s = sim::Sim {};
+    sim::init_seed(s, 1, 1000000);
+    s.buggify_on = false;
+    s.check_cov = false;
+    let create_fresh = !file_exists(path);
+    let cfg = KvConfig {
+        wal_zone_bytes: wal_zone_bytes,
+        disk_cap_bytes: disk_cap_bytes,
+        ..
+    };
+    if !kv_open_direct(kv, core, dev, s, cfg, dir_path, path, create_fresh) { return false; }
+    defer {
+        if evict_ram && (core.hot_log.len > 0 || core.warm_log.len > 0) {
+            let _ = kv_flush_cold(kv, core, dev, s, false);
+        }
+        storage_sim::direct_close(dev);
+    }
+    F(kv, core, dev, s);
+    return true;
 }

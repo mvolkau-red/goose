@@ -371,7 +371,9 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             for (auto &v : ed->en->variants) {
                 row({ "variant", ed->en->qname, v.name });
                 out.S(DT_VARIANT, ed->en->qname); out.S(DT_VARIANT, v.name);
-                fields(cat(ed->en->qname, ".", v.name), v.fields);
+                auto vowner = cat(ed->en->qname, ".", v.name);
+                if (!v.notes.empty()) emitnotes(vowner, v.notes);
+                fields(vowner, v.fields);
             }
         } else if (auto ad = Is<AliasDecl>(d)) {
             auto target = type(ad->al->type);
@@ -724,7 +726,21 @@ inline string HashDeclTableSemantic(const ComptimeDecl &dt, uint64_t mask) {
 inline bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const string &dir,
                                     const vector<string> &stdlibdirs, const string &exedir,
                                     string &out_hex) {
-    if (FileExists(cat(dir, "goose.toml"))) return false;
+    {
+        std::error_code ec;
+        auto cur = dir.empty() ? filesystem::current_path(ec)
+                               : filesystem::weakly_canonical(filesystem::path(dir), ec);
+        if (!ec) {
+            for (;;) {
+                if (FileExists((cur / "goose.toml").string())) return false;
+                auto par = cur.parent_path();
+                if (par.empty() || par == cur) break;
+                cur = par;
+            }
+        } else if (FileExists(cat(dir, "goose.toml"))) {
+            return false;
+        }
+    }
     auto resolve_mod = [&](const string &root_dir, bool allow_local, const string &mod_rel) -> pair<string, bool> {
         string rel = mod_rel;
         for (char &c : rel) if (c == '.') c = '/';
@@ -799,7 +815,7 @@ inline bool HashComptimeSourceGraph(const string &vtext, const string &vpath, co
                 auto kw = read_ident();
                 if (kw == "import" || kw == "import_file" || kw == "import_dir" ||
                     kw == "insert" || kw == "run" || kw == "platform" ||
-                    kw == "include" || kw == "if") return false;
+                    kw == "include" || kw == "if" || kw == "native" || kw == "link") return false;
                 if (i < n && src[i] == '"') return false; // Tagged string `#tag"..."`
                 at_stmt_start = false;
                 continue;
@@ -1818,7 +1834,11 @@ inline void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env) {
             collect_fields(sd->st->qname, sd->st->fields);
         } else if (auto ed = Is<EnumDecl>(d)) {
             for (auto &n : ed->en->notes) collect_one(ed->en->qname, n);
-            for (auto &v : ed->en->variants) collect_fields(cat(ed->en->qname, ".", v.name), v.fields);
+            for (auto &v : ed->en->variants) {
+                auto vowner = cat(ed->en->qname, ".", v.name);
+                for (auto &n : v.notes) collect_one(vowner, n);
+                collect_fields(vowner, v.fields);
+            }
         } else if (auto ad = Is<AliasDecl>(d)) {
             for (auto &n : ad->al->notes) collect_one(ad->al->qname, n);
         } else if (auto vd = Is<VarDecl>(d)) {
@@ -2485,8 +2505,166 @@ inline string DumpPureDeclsForJit(const Ast &ast) {
     return vtext;
 }
 
+// Computes an alpha-renamed, comment/whitespace/line-stripped transitive semantic closure hash
+// for a single pure root function (`@expect` / `#const_check`), so editing unrelated functions,
+// comments, or moving lines hits CAS in <0.1 ms without touching TinyCC.
+// Returns "" if an uncacheable construct (`B_BAKED`) is encountered (caller bypasses CAS).
+inline string HashPureClosureSemantic(Ast &ast, ast_hash::AstSemanticHasher &hasher,
+                                      const SFunction *root) {
+    if (!root) return "";
+    set<const SFunction *> seen_fn;
+    vector<const SFunction *> fn_work = { root };
+    seen_fn.insert(root);
+    set<const VarDecl *> seen_gl;
+    vector<const VarDecl *> gl_work;
+    set<const SStruct *> seen_st;
+    set<const SEnum *> seen_en;
+    vector<string> blob_hashes;
+    bool uncacheable = false;
+    auto add_fn = [&](const SFunction *f) {
+        if (f && f->ispure && seen_fn.insert(f).second) fn_work.push_back(f);
+    };
+    auto add_gl = [&](const VarDecl *g) {
+        if (g && seen_gl.insert(g).second) gl_work.push_back(g);
+    };
+    unordered_map<const VarDef *, const VarDecl *> gl_by_def;
+    for (auto g : ast.globals)
+        if (g) for (auto vd : g->defs) if (vd) gl_by_def[vd] = g;
+
+    function<void(TypeExpr *, string_view)> walk_type;
+    function<void(Node *, string_view)> walk_node;
+
+    walk_type = [&](TypeExpr *t, string_view cur_ns) {
+        if (!t || uncacheable) return;
+        switch (t->kind) {
+            case TY_REF: if (t->ref) walk_type(t->ref->sub, cur_ns); break;
+            case TY_SLICE: walk_type(t->sub, cur_ns); break;
+            case TY_ARRAY:
+                if (t->arr) {
+                    walk_type(t->arr->sub, cur_ns);
+                    if (t->arr->sizeexpr) walk_node(t->arr->sizeexpr, cur_ns);
+                }
+                break;
+            case TY_CONSTVAL:
+                if (t->cval && t->cval->val) walk_node(t->cval->val, cur_ns);
+                break;
+            case TY_STRUCT:
+                if (t->struc) {
+                    for (auto a : t->struc->args) walk_type(a, cur_ns);
+                    if (auto st = t->struc->st; st && seen_st.insert(st).second) {
+                        for (auto &fl : st->fields) {
+                            walk_type(fl.type, st->ns);
+                            if (fl.defaultval) walk_node(fl.defaultval, st->ns);
+                        }
+                        for (auto inv : st->invariants) walk_node(inv, st->ns);
+                    }
+                }
+                break;
+            case TY_ENUM:
+                if (t->enu) {
+                    for (auto a : t->enu->args) walk_type(a, cur_ns);
+                    if (auto en = t->enu->en; en && seen_en.insert(en).second) {
+                        for (auto &v : en->variants)
+                            for (auto &fl : v.fields) {
+                                walk_type(fl.type, en->ns);
+                                if (fl.defaultval) walk_node(fl.defaultval, en->ns);
+                            }
+                    }
+                }
+                break;
+            case TY_FN:
+                if (t->fn) {
+                    for (auto pt : t->fn->args) walk_type(pt, cur_ns);
+                    for (auto rt : t->fn->rets) walk_type(rt, cur_ns);
+                }
+                break;
+            default: break;
+        }
+    };
+
+    walk_node = [&](Node *n, string_view cur_ns) {
+        if (!n || uncacheable) return;
+        if (auto c = Is<Call>(n)) {
+            if (c->builtin == B_BAKED) { uncacheable = true; return; }
+            if (c->shaderblob) blob_hashes.push_back(Blake3::HashHex(string_view((const char *)c->shaderblob->data(), c->shaderblob->size())));
+            if (c->spec && c->spec->sf) add_fn(c->spec->sf);
+            else if (auto id = Is<Ident>(c->callee)) {
+                auto ns = id->ns.empty() ? cur_ns : id->ns;
+                for (auto cand : ast.LookupFunctions(id->name, ns)) add_fn(cand);
+            } else if (auto d = Is<Dot>(c->callee)) {
+                for (auto cand : ast.functions)
+                    if (cand && cand->ispure && cand->name == d->name) add_fn(cand);
+            }
+            for (auto ta : c->tyargs) walk_type(ta, cur_ns);
+        } else if (auto id = Is<Ident>(n)) {
+            if (id->fnref) add_fn(id->fnref);
+            auto ns = id->ns.empty() ? cur_ns : id->ns;
+            if (id->vdef && id->vdef->isglobal) {
+                if (auto it = gl_by_def.find(id->vdef); it != gl_by_def.end()) add_gl(it->second);
+            } else if (!id->vdef) {
+                // On unspecialized `sf->body`, `vdef`/`fnref` are null: resolve both functions (callbacks) and globals!
+                if (auto g = ast.LookupGlobal(id->name, ns)) add_gl(g);
+                for (auto cand : ast.LookupFunctions(id->name, ns)) add_fn(cand);
+            }
+        } else if (auto vd = Is<VarDecl>(n)) {
+            if (vd->type) walk_type(vd->type, cur_ns);
+        } else if (auto sl = Is<StructLit>(n)) {
+            if (sl->type) walk_type(sl->type, cur_ns);
+        } else if (auto su = Is<StructUpdate>(n)) {
+            if (su->type) walk_type(su->type, cur_ns);
+        } else if (auto ac = Is<AsCast>(n)) {
+            if (ac->type) walk_type(ac->type, cur_ns);
+        } else if (auto fl = Is<ForLoop>(n)) {
+            if (fl->vartype) walk_type(fl->vartype, cur_ns);
+            if (fl->idxtype) walk_type(fl->idxtype, cur_ns);
+        }
+        RunChildren(n, [&](Node *ch) { walk_node(ch, cur_ns); });
+    };
+
+    // Unified fixpoint drain across both `fn_work` and `gl_work`!
+    size_t f_pos = 0, g_pos = 0;
+    while (!uncacheable && (f_pos < fn_work.size() || g_pos < gl_work.size())) {
+        while (!uncacheable && f_pos < fn_work.size()) {
+            auto sf = fn_work[f_pos++];
+            for (auto &pm : sf->params) {
+                if (pm.type) walk_type(pm.type, sf->ns);
+                if (pm.defaultval) walk_node(pm.defaultval, sf->ns);
+            }
+            for (auto rt : sf->rets) walk_type(rt, sf->ns);
+            for (auto ca : sf->const_requires) walk_node(ca, sf->ns);
+            for (auto rq : sf->requires_) walk_node(rq, sf->ns);
+            for (auto ol : sf->olds) walk_node(ol, sf->ns);
+            for (auto en : sf->ensures_) walk_node(en, sf->ns);
+            if (sf->body) walk_node(sf->body, sf->ns);
+        }
+        while (!uncacheable && g_pos < gl_work.size()) {
+            auto g = gl_work[g_pos++];
+            if (g->type) walk_type(g->type, g->ns);
+            for (auto init : g->inits) walk_node(init, g->ns);
+        }
+    }
+    if (uncacheable) return "";
+    vector<string> fn_hashes, gl_hashes;
+    fn_hashes.reserve(fn_work.size());
+    for (auto sf : fn_work) fn_hashes.push_back(cat(sf->qname, "=", hasher.HashFunction(sf)));
+    std::sort(fn_hashes.begin(), fn_hashes.end());
+    gl_hashes.reserve(gl_work.size());
+    for (auto g : gl_work) gl_hashes.push_back(hasher.HashGlobal(g));
+    std::sort(gl_hashes.begin(), gl_hashes.end());
+    std::sort(blob_hashes.begin(), blob_hashes.end());
+    Blake3 h;
+    h.Update("pure_closure2\n");
+    h.Update(cat("root:", root->qname, "\n"));
+    for (auto &fh : fn_hashes) { h.Update(fh); h.UpdateByte('\n'); }
+    h.Update("--G--\n");
+    for (auto &gh : gl_hashes) { h.Update(gh); h.UpdateByte('\n'); }
+    h.Update("--B--\n");
+    for (auto &bh : blob_hashes) { h.Update(bh); h.UpdateByte('\n'); }
+    return h.Hex();
+}
+
 // Runs all `#const_check pure fn` call sites (and `<ns>::check_segments` for
-// `<ns>::from_interpolation`) in one batched, content-cached TinyCC JIT pass.
+// `<ns>::from_interpolation`) in one batched, per-site semantic-closure CAS TinyCC JIT pass.
 inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
     const auto &stdlibdirs = env.stdlibdirs;
     const auto &exe = env.exe;
@@ -2523,9 +2701,12 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
 
     struct CheckSite {
         Line line;
+        const SFunction *sf;
         string fnname;
         string callexpr;
         RetKind rkind;
+        string ok_entry;
+        string diag_entry;
     };
     vector<CheckSite> sites;
     auto isstrlitarr = [](Node *n) -> bool {
@@ -2548,7 +2729,7 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
                 }
                 if (ok) {
                     auto rk = retkind(c->rettypes);
-                    sites.push_back({ c->line, string(sf->qname), cat(sf->qname, "(", args, ")"), rk });
+                    sites.push_back({ c->line, sf, string(sf->qname), cat(sf->qname, "(", args, ")"), rk, "", "" });
                 }
             } else if (!c->args.empty()) {
                 string_view check_name;
@@ -2560,7 +2741,7 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
                             HasNote(csf->notes, "const_check") && csf->ispure && csf->params.size() == 1) {
                             string arg;
                             if (SerializeConstArg(c->args[0], arg))
-                                sites.push_back({ c->line, string(csf->qname), cat(csf->qname, "(", arg, ")"), retkind(csf->rets) });
+                                sites.push_back({ c->line, csf, string(csf->qname), cat(csf->qname, "(", arg, ")"), retkind(csf->rets), "", "" });
                             break;
                         }
                     }
@@ -2576,17 +2757,54 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
     }
     if (sites.empty()) return;
 
-    string vtext = DumpPureDeclsForJit(ast);
-    vtext += "fn main() {\n";
+    string env_sig = cat(CompilerVersion(), '\0', RuntimeVersion(), '\0', steps, '\0',
+                         ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
+                         ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
+                         '\0', ast.target.mode);
+    ast_hash::AstSemanticHasher hasher(ast);
+    unordered_map<const SFunction *, string> closure_memo;
+    vector<size_t> missed;
     for (size_t i = 0; i < sites.size(); i++) {
         auto &s = sites[i];
+        auto it_cm = closure_memo.find(s.sf);
+        if (it_cm == closure_memo.end()) it_cm = closure_memo.emplace(s.sf, HashPureClosureSemantic(ast, hasher, s.sf)).first;
+        const auto &ch = it_cm->second;
+        if (ch.empty()) {
+            missed.push_back(i);
+            continue;
+        }
+        auto skey = cas::KeyHex("constcheck1", ComptimeHashHex(cat(env_sig, '\0', ch, '\0', (int)s.rkind, '\0', s.callexpr)));
+        s.ok_entry = cas::ObjectPath(skey, "ok");
+        s.diag_entry = cas::ObjectPath(skey, "diag");
+        if (!FileExists(s.ok_entry)) missed.push_back(i);
+    }
+    if (missed.empty()) {
+        RecordComptimeTrace(env.stats, env.trace, cat("#const_check (", sites.size(), ")"), 0.0, "cached");
+        return;
+    }
+    if (cacheonly) {
+        for (auto idx : missed) {
+            auto &s = sites[idx];
+            string cached;
+            if (!s.diag_entry.empty() && LoadFile(s.diag_entry, cached) && !cached.empty()) {
+                while (!cached.empty() && (cached.back() == '\n' || cached.back() == '\r')) cached.pop_back();
+                report(s.line, cached);
+            }
+        }
+        return;
+    }
+
+    string vtext = DumpPureDeclsForJit(ast);
+    vtext += "fn main() {\n";
+    for (auto idx : missed) {
+        auto &s = sites[idx];
         string fesc;
         auto fname = (s.line.fileidx >= 0 && s.line.fileidx < (int)ast.sources.size())
                          ? ast.sources[s.line.fileidx].first : string("<input>");
         EscapeString(fesc, fname, '"');
         if (s.rkind == CC_STR) {
-            Append(vtext, "    let __cc", i, " = ", s.callexpr, ";\n",
-                   "    if __cc", i, ".len > 0 { ::__gs_cc_fail(__cc", i, ", ", fesc, ", ", s.line.line, "); }\n");
+            Append(vtext, "    let __cc", idx, " = ", s.callexpr, ";\n",
+                   "    if __cc", idx, ".len > 0 { ::__gs_cc_fail(__cc", idx, ", ", fesc, ", ", s.line.line, "); }\n");
         } else if (s.rkind == CC_BOOL) {
             Append(vtext, "    if !(", s.callexpr, ") { ::__gs_cc_fail(\"#const_check failed: ",
                    s.fnname, "\", ", fesc, ", ", s.line.line, "); }\n");
@@ -2595,44 +2813,6 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
         }
     }
     vtext += "}\n";
-
-    auto key = ComptimeHashHex(cat("constcheck2\n", CompilerVersion(), RuntimeVersion(), steps, '\0',
-                                   ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
-                                   ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
-                                   '\0', ast.target.mode, "\n", vtext));
-    auto cc_key = cas::KeyHex("constcheck", key);
-    auto entry = cas::ObjectPath(cc_key, "ok");
-    auto diag_entry = cas::ObjectPath(cc_key, "diag");
-    if (FileExists(entry)) {
-        RecordComptimeTrace(env.stats, env.trace, cat("#const_check (", sites.size(), ")"), 0.0, "cached");
-        return;
-    }
-    if (cacheonly) {
-        string cached;
-        if (LoadFile(diag_entry, cached) && !cached.empty()) {
-            auto t1 = cached.find('\t');
-            auto t2 = t1 == string::npos ? string::npos : cached.find('\t', t1 + 1);
-            if (t1 != string::npos && t2 != string::npos) {
-                auto f = cached.substr(0, t1);
-                int ln = (int)strtol(cached.substr(t1 + 1, t2 - t1 - 1).c_str(), nullptr, 10);
-                auto msg = cached.substr(t2 + 1);
-                while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
-                int fidx = -1;
-                for (size_t i = 0; i < ast.sources.size(); i++)
-                    if (ast.sources[i].first == f) { fidx = (int)i; break; }
-                Diagnostic d;
-                d.message = msg;
-                if (fidx >= 0) {
-                    d.where = { fidx, ln, 1, ln, 1 };
-                    d.text = RenderDiagnostic(d, ast.sources[fidx].first, *ast.sources[fidx].second);
-                } else {
-                    d.text = cat(f, ":", ln, ": error: ", msg);
-                }
-                ast.Report(d);
-            }
-        }
-        return;
-    }
 
     Ast sub;
     sub.cttick = true;
@@ -2649,7 +2829,7 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
     if (sub.errors.empty()) ResolveTypeNames(sub);
     if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
     if (!sub.errors.empty()) {
-        report(sites[0].line, "#const_check program failed to compile");
+        report(sites[missed[0]].line, "#const_check program failed to compile");
         return;
     }
     ComptimeRun run;
@@ -2664,24 +2844,33 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
         d.message = run.failmsg;
         d.text = cat(run.failfile, ":", run.failline, ": error: ", run.failmsg);
         ast.Report(d);
-        WriteFileAtomic(diag_entry, cat(run.failfile, "\t", run.failline, "\t", run.failmsg, "\n"));
+        for (auto idx : missed) {
+            auto &s = sites[idx];
+            auto fname = (s.line.fileidx >= 0 && s.line.fileidx < (int)ast.sources.size())
+                             ? ast.sources[s.line.fileidx].first : string("<input>");
+            if (fname == run.failfile && s.line.line == run.failline) {
+                if (!s.diag_entry.empty()) WriteFileAtomic(s.diag_entry, cat(run.failmsg, "\n"));
+                break;
+            }
+        }
     } else if (run.mem_exceeded) {
-        report(sites[0].line, cat("#const_check exceeded memory cap of ", run.mem_limit_mb, " MiB (--comptime-mem)"));
+        report(sites[missed[0]].line, cat("#const_check exceeded memory cap of ", run.mem_limit_mb, " MiB (--comptime-mem)"));
     } else if (run.expired) {
-        report(sites[0].line, steps > 0
+        report(sites[missed[0]].line, steps > 0
             ? cat("#const_check exceeded deterministic step budget of ", steps, " steps (--comptime-steps)")
             : cat("#const_check exceeded CPU time limit of ", limit, " s (--comptime-limit)"));
     } else if (code != 0) {
-        report(sites[0].line, run.failure.empty()
+        report(sites[missed[0]].line, run.failure.empty()
             ? cat("#const_check aborted with exit code ", code)
             : cat("#const_check failed: ", run.failure));
     } else {
-        WriteFileAtomic(entry, "ok\n");
+        for (auto idx : missed)
+            if (!sites[idx].ok_entry.empty()) WriteFileAtomic(sites[idx].ok_entry, "ok\n");
     }
 }
 
 // Runs all top-level `expect <expr>;` and `@expect pure fn` checks in one batched,
-// content-cached TinyCC JIT pass.
+// per-definition semantic-closure CAS TinyCC JIT pass.
 inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
     const auto &stdlibdirs = env.stdlibdirs;
     const auto &exe = env.exe;
@@ -2703,9 +2892,31 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
     }
     if (expects.empty() || !ast.errors.empty()) return 0;
 
+    string env_sig = cat(CompilerVersion(), '\0', RuntimeVersion(), '\0', steps, '\0',
+                         ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
+                         ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
+                         '\0', ast.target.mode);
+    ast_hash::AstSemanticHasher hasher(ast);
+    vector<pair<SFunction *, string>> missed;
+    for (auto sf : expects) {
+        auto ch = HashPureClosureSemantic(ast, hasher, sf);
+        if (ch.empty()) {
+            missed.push_back({ sf, "" });
+            continue;
+        }
+        bool is_bool = sf->rets.size() == 1 && sf->rets[0]->kind == TY_BOOL;
+        auto ekey = cas::KeyHex("expect1", ComptimeHashHex(cat(env_sig, '\0', ch, '\0', is_bool ? "1" : "0")));
+        auto entry = cas::ObjectPath(ekey, "ok");
+        if (!FileExists(entry)) missed.push_back({ sf, entry });
+    }
+    if (missed.empty()) {
+        RecordComptimeTrace(env.stats, env.trace, cat("@expect (", expects.size(), ")"), 0.0, "cached");
+        return (int)expects.size();
+    }
+
     string vtext = DumpPureDeclsForJit(ast);
     vtext += "fn main() {\n";
-    for (auto sf : expects) {
+    for (auto &[sf, _] : missed) {
         string fesc;
         auto fname = (sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.sources.size())
                          ? ast.sources[sf->line.fileidx].first : string("<input>");
@@ -2716,16 +2927,6 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
             Append(vtext, "    ", sf->qname, "();\n");
     }
     vtext += "}\n";
-
-    auto key = ComptimeHashHex(cat("expects2\n", CompilerVersion(), RuntimeVersion(), steps, '\0',
-                                   ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
-                                   ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
-                                   '\0', ast.target.mode, "\n", vtext));
-    auto entry = cas::ObjectPath(cas::KeyHex("expects", key), "ok");
-    if (FileExists(entry)) {
-        RecordComptimeTrace(env.stats, env.trace, cat("@expect (", expects.size(), ")"), 0.0, "cached");
-        return (int)expects.size();
-    }
 
     Ast sub;
     sub.cttick = true;
@@ -2772,7 +2973,8 @@ inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
                 : cat("error: expect failed: ", run.failure);
         ast.Report(d);
     } else {
-        WriteFileAtomic(entry, "ok\n");
+        for (auto &[_, entry] : missed)
+            if (!entry.empty()) WriteFileAtomic(entry, "ok\n");
     }
     return (int)expects.size();
 }
@@ -2829,7 +3031,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         string raw;
         if (!LoadFile(centry, raw)) return false;
         auto nl = raw.find('\n');
-        if (nl == string::npos || raw.compare(0, nl, "goose-check 3") != 0) return false;
+        if (nl == string::npos || raw.compare(0, nl, "goose-check 4") != 0) return false;
         cached_pure = false;
         bool cached_pure_linked = false;
         size_t pos = nl + 1;
@@ -2841,14 +3043,29 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             if (ln == "---") break;
             if (ln == "@pure") cached_pure = true;
             else if (ln == "@pure_linked") cached_pure_linked = true;
-            else return false;
+            else if (ln.rfind("@decls ", 0) == 0) {
+                auto want = ComptimeHashHex(cat(snap_tables.text, '\0', HashDeclTableSemantic(snap_tables, ~1ULL)));
+                if (ln.substr(7) != want) return false;
+            } else if (ln.rfind("@decls_mask ", 0) == 0) {
+                auto sp = ln.find(' ', 12);
+                if (sp == string::npos) return false;
+                uint64_t mask = strtoull(ln.substr(12, sp - 12).c_str(), nullptr, 16);
+                if (mask == 0 || ln.substr(sp + 1) != HashDeclTableSemantic(snap_tables, mask)) return false;
+            } else return false;
         }
         if (env.pureonly && !(cached_pure && cached_pure_linked)) return false;
         out_body = raw.substr(pos);
         return true;
     };
-    auto save_check_cache = [&](const string &centry, const string &body, bool is_pure, bool pure_linked) {
-        string s = "goose-check 3\n";
+    auto save_check_cache = [&](const string &centry, const string &body, bool is_pure, bool pure_linked,
+                                bool used_decls, bool used_full, uint64_t mask) {
+        string s = "goose-check 4\n";
+        if (used_decls) {
+            if (!used_full && mask != 0)
+                Append(s, "@decls_mask ", Hex64(mask), " ", HashDeclTableSemantic(snap_tables, mask), "\n");
+            else
+                Append(s, "@decls ", ComptimeHashHex(cat(snap_tables.text, '\0', HashDeclTableSemantic(snap_tables, ~1ULL))), "\n");
+        }
         if (is_pure) s += "@pure\n";
         if (is_pure && pure_linked) s += "@pure_linked\n";
         s += "---\n";
@@ -2921,10 +3138,11 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         // Binary hash depends ONLY on checker code & compiler/target — NOT `tables_hash_hex`.
         it.bin_hex = ComptimeHashHex(cat("checkbin3\n", CompilerVersion(), RuntimeVersion(),
                                          target_sig, "\n", src_sig));
+        // Result key omits `tables_hash_hex`: reflection table dependencies are verified via
+        // `@decls_mask` / `@decls` in the cache header (comment & unrelated-table immune!).
         Blake3 cb3;
-        cb3.Update(tables_hash_hex);
         for (auto &[_, fh] : it.inp.filehashes) cb3.UpdateSep(fh);
-        cb3.UpdateSep(it.want_native ? "check3-native\n" : "check3\n");
+        cb3.UpdateSep(it.want_native ? "check4-native\n" : "check4\n");
         cb3.Update(CompilerVersion()); cb3.Update(RuntimeVersion());
         cb3.Update(target_sig); cb3.UpdateByte(0);
         cb3.Update(cat(env.steps, '\0', env.stack_depth, "\n", src_sig));
@@ -2989,7 +3207,6 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
         run.outer = &ast;
         run.purity = &purity;
         run.shared_tables = &snap_tables;
-        run.usedecls = true;
         run.limit = it0.req_limit;
         run.mem_limit_mb = ResolveComptimeMemLimitMB(it0.req_mem_mb);
         run.trace = env.trace; run.stats = env.stats;
@@ -3025,7 +3242,9 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             items[idx].from_cache = false;
             items[idx].is_pure = pureprog;
             items[idx].reads = run.reads;
-            if (run.reads.empty()) save_check_cache(items[idx].centry, items[idx].check_out, pureprog, env.pureonly);
+            if (run.reads.empty())
+                save_check_cache(items[idx].centry, items[idx].check_out, pureprog, env.pureonly,
+                                 run.usedecls, run.used_full_decls, run.tables_used_mask);
         }
     }
 
@@ -3038,7 +3257,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             // into `$GOOSE_HOME/cas/<aa>/<bin_hash>` (full `par for`, `cuda_rt`, `io_ring`, `sqlite`),
             // stream live stderr progress, enforce time/RAM caps, and cache verdict output.
             auto bin_cas_key = cas::KeyHex("checkbin", it.bin_hex);
-            auto ckpt_dir = cas::CheckpointDir(cas::KeyHex("checkckpt", it.ch_hex));
+            auto ckpt_dir = cas::CheckpointDir(cas::KeyHex("checkckpt", cat(it.ch_hex, tables_hash_hex)));
             auto tmp_work = cas::SubDir("tmp");
             std::error_code ec;
             filesystem::create_directories(tmp_work, ec);
@@ -3190,7 +3409,7 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
                 continue;
             }
             LoadFile(out_path, it.check_out);
-            save_check_cache(it.centry, it.check_out, false, false);
+            save_check_cache(it.centry, it.check_out, false, false, true, true, 0);
             it.have_output = true;
             it.from_cache = false;
             it.is_pure = false;
@@ -3243,7 +3462,6 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             run.outer = &ast;
             run.purity = &purity;
             run.shared_tables = &snap_tables;
-            run.usedecls = true;
             run.limit = it.req_limit;
             run.mem_limit_mb = ResolveComptimeMemLimitMB(it.req_mem_mb);
             run.trace = env.trace; run.stats = env.stats;
@@ -3299,7 +3517,9 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
             it.from_cache = false;
             it.is_pure = pureprog;
             it.reads = std::move(run.reads);
-            if (it.reads.empty()) save_check_cache(it.centry, it.check_out, pureprog, env.pureonly);
+            if (it.reads.empty())
+                save_check_cache(it.centry, it.check_out, pureprog, env.pureonly,
+                                 run.usedecls, run.used_full_decls, run.tables_used_mask);
         }
         if (!frozen) {
             ast.comptime_tcb.push_back({

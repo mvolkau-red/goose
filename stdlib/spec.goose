@@ -7,7 +7,7 @@
 // `sim` trace conformance, Stage 2/3 Z3 refinement injection, and LSP inline badges.
 namespace spec;
 
-import std, os, comptime;
+import std, os, comptime, sim, trace_ir;
 
 // ---- Declarative `@spec::*` typed verification note descriptors ----
 struct ModelNote {
@@ -758,4 +758,198 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
             ct_badge_sym(r.owner, str("refines ", r.val.target, " (declared)")[..]);
         }
     }
+
+    // 3. Emit LSP inlay badges on `@spec::scenario` functions.
+    let scens = notes<ScenarioNote>(pool[..]);
+    for sc in scens {
+        let lbl = if sc.val.name.len > 0 { sc.val.name } else { sc.owner };
+        ct_badge_sym(sc.owner, str("@scenario(", lbl, ", tier=", sc.val.tier, ")")[..]);
+    }
+}
+
+// ============================================================================
+// Stage 38B: 3-Tier `@scenario` Over Single `Model` Protocol (Axiom A4)
+//            + `ChaosDriver` (F2 `SimFaultClock`) + `BudgetSnapshot` + `#extract`
+// ============================================================================
+
+struct ScenarioNote {
+    name: const u8[:] = "",
+    tier: const u8[:] = "all",
+}
+
+pure fn scenario(name: const u8[:] = "", tier: const u8[:] = "all") -> ScenarioNote {
+    return ScenarioNote { name: name, tier: tier };
+}
+
+enum ScenarioTier {
+    Model,
+    Sim,
+    Live,
+}
+
+pure fn tier_name(t: ScenarioTier) -> const u8[:] = match t {
+    .Model => "model",
+    .Sim   => "sim",
+    .Live  => "live",
+};
+
+// Deterministic fault/latency chaos driver layered directly over F2 `sim::SimFaultClock`.
+struct ChaosDriver {
+    fc:           sim::SimFaultClock = sim::SimFaultClock {},
+    drop_ppm:     i64                = 0,
+    delay_min_ms: i64                = 0,
+    delay_max_ms: i64                = 0,
+    crash_ppm:    i64                = 0,
+    drops:        i64                = 0,
+    crashes:      i64                = 0,
+}
+
+fn chaos_init(cd: ChaosDriver&, seed: u64 = 1, drop_ppm: i64 = 0,
+              delay_min_ms: i64 = 0, delay_max_ms: i64 = 0, crash_ppm: i64 = 0) {
+    sim::fault_clock_init(cd.fc, seed, 0);
+    cd.drop_ppm = drop_ppm;
+    cd.delay_min_ms = delay_min_ms;
+    cd.delay_max_ms = delay_max_ms;
+    cd.crash_ppm = crash_ppm;
+    cd.drops = 0;
+    cd.crashes = 0;
+}
+
+// Rolls one network step under `ChaosDriver`: returns `(dropped, delay_ms)`.
+fn chaos_step_net(cd: ChaosDriver&) -> bool, i64 {
+    let dropped, delay = sim::fault_and_delay(cd.fc, cd.drop_ppm, cd.delay_min_ms, cd.delay_max_ms);
+    if dropped { cd.drops += 1; }
+    return dropped, delay;
+}
+
+fn chaos_should_crash(cd: ChaosDriver&) -> bool {
+    let crashed = sim::fault_roll(cd.fc, cd.crash_ppm);
+    if crashed { cd.crashes += 1; }
+    return crashed;
+}
+
+// Resource/latency budget snapshot & optional upper-bound caps (`< 0` = unchecked).
+struct BudgetSnapshot {
+    s3_gets:     i64 = 0,
+    fsyncs:      i64 = 0,
+    alloc_bytes: i64 = 0,
+    elapsed_ms:  i64 = 0,
+}
+
+struct BudgetLimits {
+    max_s3_gets:     i64 = -1,
+    max_fsyncs:      i64 = -1,
+    max_alloc_bytes: i64 = -1,
+    max_elapsed_ms:  i64 = -1,
+}
+
+pure fn budget_within(snap: BudgetSnapshot, lim: BudgetLimits) -> bool {
+    if lim.max_s3_gets >= 0 && snap.s3_gets > lim.max_s3_gets { return false; }
+    if lim.max_fsyncs >= 0 && snap.fsyncs > lim.max_fsyncs { return false; }
+    if lim.max_alloc_bytes >= 0 && snap.alloc_bytes > lim.max_alloc_bytes { return false; }
+    if lim.max_elapsed_ms >= 0 && snap.elapsed_ms > lim.max_elapsed_ms { return false; }
+    return true;
+}
+
+// Executable 3-tier `@scenario` runner context unifying Given/When/Then assertions,
+// `ChaosDriver` fault schedules, `BudgetSnapshot` gates, and `trace_ir::TraceLog` capture.
+root struct ScenarioCtx {
+    tier:     ScenarioTier = ScenarioTier.Sim,
+    name:     u8[>..]      = [],
+    chaos:    ChaosDriver  = ChaosDriver {},
+    steps:    i64          = 0,
+    passed:   i64          = 0,
+    failed:   i64          = 0,
+    fail_msg: u8[>..]      = [],
+}
+
+fn scenario_begin(ctx: ScenarioCtx&, name: const u8[:], tier: ScenarioTier = ScenarioTier.Sim,
+                  seed: u64 = 1) {
+    ctx.tier = tier;
+    ctx.name.clear();
+    ctx.name.append(name);
+    chaos_init(ctx.chaos, seed);
+    ctx.steps = 0;
+    ctx.passed = 0;
+    ctx.failed = 0;
+    ctx.fail_msg.clear();
+}
+
+fn scenario_given(ctx: ScenarioCtx&, tlog: trace_ir::TraceLog&, actor: const u8[:], label: const u8[:]) {
+    ctx.steps += 1;
+    trace_ir::record(tlog, ctx.chaos.fc.now_ms as! u64, ctx.steps as! u64, 1, ctx.steps as! u64,
+                     trace_ir::EventKind.Checkpoint, actor, "", label);
+}
+
+fn scenario_when(ctx: ScenarioCtx&, tlog: trace_ir::TraceLog&, actor: const u8[:], peer: const u8[:], label: const u8[:]) {
+    ctx.steps += 1;
+    trace_ir::record(tlog, ctx.chaos.fc.now_ms as! u64, ctx.steps as! u64, 1, ctx.steps as! u64,
+                     trace_ir::EventKind.Call, actor, peer, label);
+}
+
+fn scenario_fault(ctx: ScenarioCtx&, tlog: trace_ir::TraceLog&, actor: const u8[:], label: const u8[:]) {
+    ctx.steps += 1;
+    trace_ir::record(tlog, ctx.chaos.fc.now_ms as! u64, ctx.steps as! u64, 1, ctx.steps as! u64,
+                     trace_ir::EventKind.Fault, actor, "", label);
+}
+
+fn scenario_then(ctx: ScenarioCtx&, prop: const u8[:], cond: bool) -> bool {
+    if cond {
+        ctx.passed += 1;
+        return true;
+    }
+    ctx.failed += 1;
+    if ctx.fail_msg.len == 0 {
+        format(ctx.fail_msg, "scenario `", ctx.name[..], "` [", tier_name(ctx.tier),
+               "] failed `", prop, "` at step ", ctx.steps);
+    }
+    return false;
+}
+
+fn scenario_then_budget(ctx: ScenarioCtx&, snap: BudgetSnapshot, lim: BudgetLimits) -> bool {
+    let ok = budget_within(snap, lim);
+    if ok {
+        ctx.passed += 1;
+        return true;
+    }
+    ctx.failed += 1;
+    if ctx.fail_msg.len == 0 {
+        format(ctx.fail_msg, "scenario `", ctx.name[..], "` [", tier_name(ctx.tier),
+               "] budget exceeded (s3_gets=", snap.s3_gets, ", fsyncs=", snap.fsyncs,
+               ", alloc_bytes=", snap.alloc_bytes, ", elapsed_ms=", snap.elapsed_ms, ")");
+    }
+    return false;
+}
+
+pure fn scenario_ok(ctx: const ScenarioCtx&) -> bool {
+    return ctx.failed == 0 && ctx.passed > 0;
+}
+
+// `#extract` projection views over `trace_ir::TraceLog` (zero copy, index-based).
+fn extract_by_kind(log: const trace_ir::TraceLog&, kind: trace_ir::EventKind, out_idxs: i64[>..]&) {
+    out_idxs.clear();
+    for i in 0..log.events.len {
+        if trace_ir::kind_name(log.events[i].kind) == trace_ir::kind_name(kind) {
+            out_idxs.push(i);
+        }
+    }
+}
+
+fn extract_by_actor(log: const trace_ir::TraceLog&, actor: const u8[:], out_idxs: i64[>..]&) {
+    out_idxs.clear();
+    for i in 0..log.events.len {
+        let ev = log.events[i];
+        if trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len) == actor {
+            out_idxs.push(i);
+        }
+    }
+}
+
+pure fn extract_fault_count(log: const trace_ir::TraceLog&) -> i64 {
+    var cnt: i64 = 0;
+    for ev in log.events {
+        let kn = trace_ir::kind_name(ev.kind);
+        if kn == "fault" || kn == "crash" { cnt += 1; }
+    }
+    return cnt;
 }

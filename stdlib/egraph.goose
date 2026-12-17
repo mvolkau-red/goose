@@ -5,6 +5,7 @@
 //   - Hardware cost-model extractor (`extract_best`) eliminating phase-ordering bugs
 import std;
 import dictionary;
+import csr;
 
 namespace egraph;
 
@@ -221,8 +222,105 @@ fn class_is_bool(g: EGraph&, cls: u32) -> bool {
     return (g.flags[find(g, cls) as i64] & FLAG_BOOL) != 0;
 }
 
+// Stage 38B: Deterministic egg-style BackoffScheduler preventing associative/commutative
+// rewrite explosion while keeping saturation 100% deterministic.
+const NUM_RULE_FAMILIES: i64 = 16;
+
+struct BackoffScheduler {
+    match_limit: i64      = 1024,
+    ban_length:  i64      = 4,
+    iter:        i64      = 0,
+    hits:        i64[16]  = [0; 16],
+    ban_until:   i64[16]  = [0; 16],
+    cur_limit:   i64[16]  = [1024; 16],
+}
+
+fn sched_init(sc: BackoffScheduler&, match_limit: i64 = 1024, ban_length: i64 = 4) {
+    sc.match_limit = match_limit;
+    sc.ban_length = ban_length;
+    sc.iter = 0;
+    for r in 0..NUM_RULE_FAMILIES {
+        sc.hits[r] = 0;
+        sc.ban_until[r] = 0;
+        sc.cur_limit[r] = match_limit;
+    }
+}
+
+fn sched_begin_iter(sc: BackoffScheduler&) {
+    sc.iter += 1;
+    for r in 0..NUM_RULE_FAMILIES { sc.hits[r] = 0; }
+}
+
+pure fn sched_allowed(sc: const BackoffScheduler&, rule_id: i64) -> bool {
+    if rule_id < 0 || rule_id >= NUM_RULE_FAMILIES { return true; }
+    return sc.iter >= sc.ban_until[rule_id] && sc.hits[rule_id] < sc.cur_limit[rule_id];
+}
+
+fn sched_record_hit(sc: BackoffScheduler&, rule_id: i64) {
+    if rule_id < 0 || rule_id >= NUM_RULE_FAMILIES { return; }
+    sc.hits[rule_id] += 1;
+    if sc.hits[rule_id] >= sc.cur_limit[rule_id] {
+        sc.ban_until[rule_id] = sc.iter + sc.ban_length;
+        if sc.cur_limit[rule_id] < 1048576 { sc.cur_limit[rule_id] *= 2; }
+    }
+}
+
+// Builds a dense O(N) CSR index mapping each canonical e-class `c` to its member e-node IDs
+// in `0..n_init`, eliminating all 4 O(N^2) inner scans in `saturate_step`!
+fn build_class_csr(g: EGraph&, n_init: i64, out_csr: csr::CsrSlice<u32>&) {
+    let nc = g.parent.len;
+    var counts: u32[>..] = [];
+    counts.resize(nc, 0);
+    for j in 0..n_init {
+        let r = find(g, g.node_cls[j]) as i64;
+        if r >= 0 && r < nc { counts[r] += 1; }
+    }
+    var offs: u32[>..] = [];
+    offs.resize(nc + 1, 0);
+    var acc: u32 = 0;
+    for c in 0..nc {
+        offs[c] = acc;
+        acc += counts[c];
+    }
+    offs[nc] = acc;
+    var write_pos: u32[>..] = [];
+    write_pos.resize(nc, 0);
+    for c in 0..nc { write_pos[c] = offs[c]; }
+    var data: u32[>..] = [];
+    data.resize(acc as i64, 0);
+    for j in 0..n_init {
+        let r = find(g, g.node_cls[j]) as i64;
+        if r >= 0 && r < nc {
+            let p = write_pos[r] as i64;
+            data[p] = j as! u32;
+            write_pos[r] += 1;
+        }
+    }
+    csr::slice_clear(out_csr);
+    for c in 0..nc {
+        let lo = offs[c] as i64;
+        let hi = offs[c + 1] as i64;
+        let _ = csr::slice_push(out_csr, data[lo..hi]);
+    }
+}
+
 // Soundness helper: returns true iff e-class `cls` represents a single-table relation for `tid > 0`
-// (contains `OP_SCAN(tid)` or a single-table `FILTER`/`INDEX_PROBE`/`ZONE_SKIP` tagged with `tid`).
+// (O(|class|) lookup via `cls_csr` instead of O(N) full scan!).
+fn class_targets_table_csr(g: EGraph&, cls_csr: const csr::CsrSlice<u32>&, cls: u32, tid: i64) -> bool {
+    if tid <= 0 { return false; }
+    let r = find(g, cls) as i64;
+    if r < 0 || r >= csr::slice_len(cls_csr) { return false; }
+    let row = csr::slice_get(cls_csr, r);
+    for nid in row {
+        let nd = g.nodes[nid as i64];
+        if nd.op == OP_SCAN && nd.imm == tid { return true; }
+        if (nd.op == OP_FILTER || nd.op == OP_INDEX_PROBE || nd.op == OP_ZONE_SKIP) && nd.imm == tid {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn class_targets_table(g: EGraph&, cls: u32, tid: i64, limit: i64) -> bool {
     if tid <= 0 { return false; }
     let r = find(g, cls);
@@ -237,12 +335,21 @@ fn class_targets_table(g: EGraph&, cls: u32, tid: i64, limit: i64) -> bool {
     return false;
 }
 
-// Applies one saturation iteration of Z3-sound algebraic, boolean, and columnar fusion rules.
-// Returns the number of newly merged equivalences.
-fn saturate_step(g: EGraph&) -> i64 {
+// Applies one saturation iteration of Z3-sound algebraic, boolean, and columnar fusion rules
+// using O(N) CSR class-indexed lookups and deterministic `BackoffScheduler`.
+fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
+    sched_begin_iter(sc);
     var merges: i64 = 0;
-    fn mrg(g: EGraph&, a: u32, b: u32, merges: i64&) { if merge(g, a, b) { merges += 1; } }
+    fn mrg(g: EGraph&, sc: BackoffScheduler&, rule_id: i64, a: u32, b: u32, merges: i64&) {
+        if !sched_allowed(sc, rule_id) { return; }
+        if merge(g, a, b) {
+            merges += 1;
+            sched_record_hit(sc, rule_id);
+        }
+    }
     let n_init = g.nodes.len;
+    var cls_csr = csr::CsrSlice<u32> {};
+    build_class_csr(g, n_init, cls_csr);
     for i in 0..n_init {
         if g.nodes.len > 16384 { break; }
         let n = canonicalize(g, g.nodes[i]);
@@ -252,135 +359,164 @@ fn saturate_step(g: EGraph&) -> i64 {
             let ca, ha = class_const(g, n.a);
             let cb, hb = class_const(g, n.b);
             // 1. Constant folding (wrapping u64 arithmetic avoids signed-overflow traps)
-            if ha && hb {
+            if ha && hb && sched_allowed(sc, 0) {
                 let ua = ca as! u64;
                 let ub = cb as! u64;
-                if op == OP_ADD { mrg(g, cls, add_const(g, (ua + ub) as! i64), merges); }
-                else if op == OP_SUB { mrg(g, cls, add_const(g, (ua - ub) as! i64), merges); }
-                else if op == OP_MUL { mrg(g, cls, add_const(g, (ua * ub) as! i64), merges); }
-                else if op == OP_AND { mrg(g, cls, add_const(g, ca & cb), merges); }
-                else if op == OP_OR { mrg(g, cls, add_const(g, ca | cb), merges); }
-                else if op == OP_XOR { mrg(g, cls, add_const(g, ca ^ cb), merges); }
-                else if op == OP_SHL && cb >= 0 && cb < 64 { mrg(g, cls, add_const(g, (ua << ub) as! i64), merges); }
-                else if op == OP_SHR && cb >= 0 && cb < 64 { mrg(g, cls, add_const(g, (ua >> ub) as! i64), merges); }
-                else if op == OP_EQ { mrg(g, cls, add_const(g, if ca == cb { 1 } else { 0 }), merges); }
-                else if op == OP_LAND { mrg(g, cls, add_const(g, if ca != 0 && cb != 0 { 1 } else { 0 }), merges); }
-                else if op == OP_LOR { mrg(g, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 }), merges); }
+                if op == OP_ADD { mrg(g, sc, 0, cls, add_const(g, (ua + ub) as! i64), merges); }
+                else if op == OP_SUB { mrg(g, sc, 0, cls, add_const(g, (ua - ub) as! i64), merges); }
+                else if op == OP_MUL { mrg(g, sc, 0, cls, add_const(g, (ua * ub) as! i64), merges); }
+                else if op == OP_AND { mrg(g, sc, 0, cls, add_const(g, ca & cb), merges); }
+                else if op == OP_OR { mrg(g, sc, 0, cls, add_const(g, ca | cb), merges); }
+                else if op == OP_XOR { mrg(g, sc, 0, cls, add_const(g, ca ^ cb), merges); }
+                else if op == OP_SHL && cb >= 0 && cb < 64 { mrg(g, sc, 0, cls, add_const(g, (ua << ub) as! i64), merges); }
+                else if op == OP_SHR && cb >= 0 && cb < 64 { mrg(g, sc, 0, cls, add_const(g, (ua >> ub) as! i64), merges); }
+                else if op == OP_EQ { mrg(g, sc, 0, cls, add_const(g, if ca == cb { 1 } else { 0 }), merges); }
+                else if op == OP_LAND { mrg(g, sc, 0, cls, add_const(g, if ca != 0 && cb != 0 { 1 } else { 0 }), merges); }
+                else if op == OP_LOR { mrg(g, sc, 0, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 }), merges); }
             }
             // 2. Identities, annihilators & strength reduction (all Z3-proved!)
             if op == OP_ADD {
-                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
-                if ha && ca == 0 { mrg(g, cls, n.b, merges); }
-                if n.a == n.b { mrg(g, cls, add_bin(g, OP_SHL, n.a, add_const(g, 1)), merges); }
-                mrg(g, cls, add_bin(g, OP_ADD, n.b, n.a), merges);
-            } else if op == OP_SUB {
-                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
-                if n.a == n.b { mrg(g, cls, add_const(g, 0), merges); }
-            } else if op == OP_MUL {
-                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, cls, add_const(g, 0), merges); }
-                if hb && cb == 1 { mrg(g, cls, n.a, merges); }
-                if ha && ca == 1 { mrg(g, cls, n.b, merges); }
-                if hb && cb > 1 && (cb & (cb - 1)) == 0 {
-                    mrg(g, cls, add_bin(g, OP_SHL, n.a, add_const(g, ctz(cb as! u64))), merges);
+                if sched_allowed(sc, 1) {
+                    if hb && cb == 0 { mrg(g, sc, 1, cls, n.a, merges); }
+                    if ha && ca == 0 { mrg(g, sc, 1, cls, n.b, merges); }
+                    if n.a == n.b && sched_allowed(sc, 1) { mrg(g, sc, 1, cls, add_bin(g, OP_SHL, n.a, add_const(g, 1)), merges); }
                 }
-                mrg(g, cls, add_bin(g, OP_MUL, n.b, n.a), merges);
+                if sched_allowed(sc, 2) { mrg(g, sc, 2, cls, add_bin(g, OP_ADD, n.b, n.a), merges); }
+            } else if op == OP_SUB {
+                if sched_allowed(sc, 1) {
+                    if hb && cb == 0 { mrg(g, sc, 1, cls, n.a, merges); }
+                    if n.a == n.b && sched_allowed(sc, 1) { mrg(g, sc, 1, cls, add_const(g, 0), merges); }
+                }
+            } else if op == OP_MUL {
+                if sched_allowed(sc, 3) {
+                    if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 3, cls, add_const(g, 0), merges); }
+                    if hb && cb == 1 { mrg(g, sc, 3, cls, n.a, merges); }
+                    if ha && ca == 1 { mrg(g, sc, 3, cls, n.b, merges); }
+                    if hb && cb > 1 && (cb & (cb - 1)) == 0 && sched_allowed(sc, 3) {
+                        mrg(g, sc, 3, cls, add_bin(g, OP_SHL, n.a, add_const(g, ctz(cb as! u64))), merges);
+                    }
+                }
+                if sched_allowed(sc, 4) { mrg(g, sc, 4, cls, add_bin(g, OP_MUL, n.b, n.a), merges); }
             } else if op == OP_SHL {
-                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
-                if ha && ca == 0 { mrg(g, cls, add_const(g, 0), merges); }
-                // todo: @perf index e-nodes by class to avoid O(N^2) scan in OP_SHL/OP_FILTER/double-negation
-                if hb && cb >= 0 && cb < 64 {
-                    for j in 0..n_init {
-                        if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == OP_SHL {
-                            let ck1, hk1 = class_const(g, g.nodes[j].b);
-                            if hk1 && ck1 >= 0 && ck1 + cb < 64 {
-                                mrg(g, cls, add_bin(g, OP_SHL, g.nodes[j].a, add_const(g, ck1 + cb)), merges);
+                if sched_allowed(sc, 5) {
+                    if hb && cb == 0 { mrg(g, sc, 5, cls, n.a, merges); }
+                    if ha && ca == 0 && sched_allowed(sc, 5) { mrg(g, sc, 5, cls, add_const(g, 0), merges); }
+                    if hb && cb >= 0 && cb < 64 && sched_allowed(sc, 5) {
+                        let ra = find(g, n.a) as i64;
+                        if ra >= 0 && ra < csr::slice_len(cls_csr) {
+                            let row = csr::slice_get(cls_csr, ra);
+                            for nid in row {
+                                if !sched_allowed(sc, 5) { break; }
+                                let j = nid as i64;
+                                if g.nodes[j].op == OP_SHL {
+                                    let ck1, hk1 = class_const(g, g.nodes[j].b);
+                                    if hk1 && ck1 >= 0 && ck1 + cb < 64 {
+                                        mrg(g, sc, 5, cls, add_bin(g, OP_SHL, g.nodes[j].a, add_const(g, ck1 + cb)), merges);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             } else if op == OP_SHR {
-                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
-                if ha && ca == 0 { mrg(g, cls, add_const(g, 0), merges); }
+                if sched_allowed(sc, 5) {
+                    if hb && cb == 0 { mrg(g, sc, 5, cls, n.a, merges); }
+                    if ha && ca == 0 && sched_allowed(sc, 5) { mrg(g, sc, 5, cls, add_const(g, 0), merges); }
+                }
             } else if op == OP_XOR {
-                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
-                if ha && ca == 0 { mrg(g, cls, n.b, merges); }
-                if n.a == n.b { mrg(g, cls, add_const(g, 0), merges); }
-                mrg(g, cls, add_bin(g, OP_XOR, n.b, n.a), merges);
+                if sched_allowed(sc, 6) {
+                    if hb && cb == 0 { mrg(g, sc, 6, cls, n.a, merges); }
+                    if ha && ca == 0 { mrg(g, sc, 6, cls, n.b, merges); }
+                    if n.a == n.b && sched_allowed(sc, 6) { mrg(g, sc, 6, cls, add_const(g, 0), merges); }
+                }
+                if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_XOR, n.b, n.a), merges); }
             } else if op == OP_AND {
-                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, cls, add_const(g, 0), merges); }
-                if n.a == n.b { mrg(g, cls, n.a, merges); }
-                mrg(g, cls, add_bin(g, OP_AND, n.b, n.a), merges);
+                if sched_allowed(sc, 6) {
+                    if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 6, cls, add_const(g, 0), merges); }
+                    if n.a == n.b { mrg(g, sc, 6, cls, n.a, merges); }
+                }
+                if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_AND, n.b, n.a), merges); }
             } else if op == OP_OR {
-                if hb && cb == 0 { mrg(g, cls, n.a, merges); }
-                if ha && ca == 0 { mrg(g, cls, n.b, merges); }
-                if n.a == n.b { mrg(g, cls, n.a, merges); }
-                mrg(g, cls, add_bin(g, OP_OR, n.b, n.a), merges);
+                if sched_allowed(sc, 6) {
+                    if hb && cb == 0 { mrg(g, sc, 6, cls, n.a, merges); }
+                    if ha && ca == 0 { mrg(g, sc, 6, cls, n.b, merges); }
+                    if n.a == n.b { mrg(g, sc, 6, cls, n.a, merges); }
+                }
+                if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_OR, n.b, n.a), merges); }
             } else if op == OP_EQ {
-                if n.a == n.b { mrg(g, cls, add_const(g, 1), merges); }
-                mrg(g, cls, add_bin(g, OP_EQ, n.b, n.a), merges);
+                if n.a == n.b && sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_const(g, 1), merges); }
+                if sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_bin(g, OP_EQ, n.b, n.a), merges); }
             } else if op == OP_LAND {
-                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, cls, add_const(g, 0), merges); }
-                if hb && cb != 0 && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
-                if ha && ca != 0 && class_is_bool(g, n.b) { mrg(g, cls, n.b, merges); }
-                if n.a == n.b && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
-                mrg(g, cls, add_bin(g, OP_LAND, n.b, n.a), merges);
+                if sched_allowed(sc, 9) {
+                    if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 9, cls, add_const(g, 0), merges); }
+                    if hb && cb != 0 && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
+                    if ha && ca != 0 && class_is_bool(g, n.b) { mrg(g, sc, 9, cls, n.b, merges); }
+                    if n.a == n.b && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
+                }
+                if sched_allowed(sc, 10) { mrg(g, sc, 10, cls, add_bin(g, OP_LAND, n.b, n.a), merges); }
             } else if op == OP_LOR {
-                if (hb && cb != 0) || (ha && ca != 0) { mrg(g, cls, add_const(g, 1), merges); }
-                if hb && cb == 0 && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
-                if ha && ca == 0 && class_is_bool(g, n.b) { mrg(g, cls, n.b, merges); }
-                if n.a == n.b && class_is_bool(g, n.a) { mrg(g, cls, n.a, merges); }
-                mrg(g, cls, add_bin(g, OP_LOR, n.b, n.a), merges);
-            } else if op == OP_FILTER {
-                // 3a. Filter-policy fusion: FILTER(p1, FILTER(p2, r)) == FILTER(p1 && p2, r) (preserves table tag!)
-                // 3b. Zone-map skip candidate: FILTER(pred, SCAN(tbl)) -> ZONE_SKIP(pred, SCAN(tbl)) (always!)
-                // 3c. Index pushdown: FILTER(EQ(k, v), SCAN(tbl)) -> INDEX_PROBE(EQ(k, v), SCAN(tbl))
-                // 3d. Sound table-tagged filter pushdown below JOIN (immune to JOIN commutativity!):
-                //     `n.imm > 0` names the target `table_id`; only push into whichever side targets `n.imm`.
+                if sched_allowed(sc, 9) {
+                    if (hb && cb != 0) || (ha && ca != 0) { mrg(g, sc, 9, cls, add_const(g, 1), merges); }
+                    if hb && cb == 0 && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
+                    if ha && ca == 0 && class_is_bool(g, n.b) { mrg(g, sc, 9, cls, n.b, merges); }
+                    if n.a == n.b && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
+                }
+                if sched_allowed(sc, 10) { mrg(g, sc, 10, cls, add_bin(g, OP_LOR, n.b, n.a), merges); }
+            } else if op == OP_FILTER && (sched_allowed(sc, 11) || sched_allowed(sc, 12)) {
                 var pred_is_eq = false;
-                for j in 0..n_init {
-                    if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == OP_EQ {
-                        pred_is_eq = true;
-                        break;
-                    }
-                }
-                for j in 0..n_init {
-                    if find(g, g.node_cls[j]) != find(g, n.b) { continue; }
-                    let child = g.nodes[j];
-                    if child.op == OP_FILTER {
-                        let fused_p = add_bin(g, OP_LAND, n.a, child.a);
-                        let fused_imm = if n.imm == child.imm { n.imm } else { 0 };
-                        mrg(g, cls, add(g, ENode { op: OP_FILTER, a: fused_p, b: child.b, imm: fused_imm }), merges);
-                    } else if child.op == OP_SCAN && (n.imm == 0 || n.imm == child.imm) {
-                        mrg(g, cls, add_zone_skip(g, n.a, n.b, child.imm), merges);
-                        if pred_is_eq {
-                            mrg(g, cls, add_index_probe(g, n.a, n.b, child.imm), merges);
-                        }
-                    } else if child.op == OP_JOIN && n.imm > 0 {
-                        if class_targets_table(g, child.a, n.imm, n_init) {
-                            let pushed_l = add(g, ENode { op: OP_FILTER, a: n.a, b: child.a, imm: n.imm });
-                            mrg(g, cls, add_join(g, pushed_l, child.b, child.imm), merges);
-                        }
-                        if class_targets_table(g, child.b, n.imm, n_init) {
-                            let pushed_r = add(g, ENode { op: OP_FILTER, a: n.a, b: child.b, imm: n.imm });
-                            mrg(g, cls, add_join(g, child.a, pushed_r, child.imm), merges);
+                let ra = find(g, n.a) as i64;
+                if ra >= 0 && ra < csr::slice_len(cls_csr) {
+                    for nid in csr::slice_get(cls_csr, ra) {
+                        if g.nodes[nid as i64].op == OP_EQ {
+                            pred_is_eq = true;
+                            break;
                         }
                     }
                 }
-            } else if op == OP_JOIN {
-                // Join commutativity: JOIN(l, r) == JOIN(r, l)
-                mrg(g, cls, add_join(g, n.b, n.a, n.imm), merges);
+                let rb = find(g, n.b) as i64;
+                if rb >= 0 && rb < csr::slice_len(cls_csr) {
+                    for nid in csr::slice_get(cls_csr, rb) {
+                        let child = g.nodes[nid as i64];
+                        if child.op == OP_FILTER && sched_allowed(sc, 11) {
+                            let fused_p = add_bin(g, OP_LAND, n.a, child.a);
+                            let fused_imm = if n.imm == child.imm { n.imm } else { 0 };
+                            mrg(g, sc, 11, cls, add(g, ENode { op: OP_FILTER, a: fused_p, b: child.b, imm: fused_imm }), merges);
+                        } else if child.op == OP_SCAN && (n.imm == 0 || n.imm == child.imm) && sched_allowed(sc, 11) {
+                            mrg(g, sc, 11, cls, add_zone_skip(g, n.a, n.b, child.imm), merges);
+                            if pred_is_eq && sched_allowed(sc, 11) {
+                                mrg(g, sc, 11, cls, add_index_probe(g, n.a, n.b, child.imm), merges);
+                            }
+                        } else if child.op == OP_JOIN && n.imm > 0 && sched_allowed(sc, 12) {
+                            if class_targets_table_csr(g, cls_csr, child.a, n.imm) && sched_allowed(sc, 12) {
+                                let pushed_l = add(g, ENode { op: OP_FILTER, a: n.a, b: child.a, imm: n.imm });
+                                mrg(g, sc, 12, cls, add_join(g, pushed_l, child.b, child.imm), merges);
+                            }
+                            if class_targets_table_csr(g, cls_csr, child.b, n.imm) && sched_allowed(sc, 12) {
+                                let pushed_r = add(g, ENode { op: OP_FILTER, a: n.a, b: child.b, imm: n.imm });
+                                mrg(g, sc, 12, cls, add_join(g, child.a, pushed_r, child.imm), merges);
+                            }
+                        }
+                    }
+                }
+            } else if op == OP_JOIN && sched_allowed(sc, 13) {
+                mrg(g, sc, 13, cls, add_join(g, n.b, n.a, n.imm), merges);
             }
         } else if arity(op) == 1 {
             let ca, ha = class_const(g, n.a);
-            if ha {
-                if op == OP_NOT { mrg(g, cls, add_const(g, ~ca), merges); }
-                else if op == OP_LNOT { mrg(g, cls, add_const(g, if ca == 0 { 1 } else { 0 }), merges); }
+            if ha && sched_allowed(sc, 0) {
+                if op == OP_NOT { mrg(g, sc, 0, cls, add_const(g, ~ca), merges); }
+                else if op == OP_LNOT { mrg(g, sc, 0, cls, add_const(g, if ca == 0 { 1 } else { 0 }), merges); }
             }
-            if op == OP_NOT || op == OP_LNOT {
-                for j in 0..n_init {
-                    if find(g, g.node_cls[j]) == find(g, n.a) && g.nodes[j].op == op {
-                        if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
-                        mrg(g, cls, g.nodes[j].a, merges);
+            if (op == OP_NOT || op == OP_LNOT) && sched_allowed(sc, 14) {
+                let ra = find(g, n.a) as i64;
+                if ra >= 0 && ra < csr::slice_len(cls_csr) {
+                    for nid in csr::slice_get(cls_csr, ra) {
+                        if !sched_allowed(sc, 14) { break; }
+                        let j = nid as i64;
+                        if g.nodes[j].op == op {
+                            if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
+                            mrg(g, sc, 14, cls, g.nodes[j].a, merges);
+                        }
                     }
                 }
             }
@@ -390,11 +526,29 @@ fn saturate_step(g: EGraph&) -> i64 {
     return merges;
 }
 
+fn saturate_step(g: EGraph&) -> i64 {
+    var sc = BackoffScheduler {};
+    sched_init(sc);
+    return saturate_step_with(g, sc);
+}
+
 fn saturate(g: EGraph&, max_iters: i64 = 16) -> i64 {
+    var sc = BackoffScheduler {};
+    sched_init(sc);
     var iters: i64 = 0;
     while iters < max_iters {
         iters += 1;
-        if saturate_step(g) == 0 { break; }
+        if saturate_step_with(g, sc) == 0 {
+            // If any rule is currently banned, fast-forward past its ban instead of terminating early!
+            var min_ban: i64 = 0;
+            for r in 0..NUM_RULE_FAMILIES {
+                if sc.ban_until[r] > sc.iter {
+                    if min_ban == 0 || sc.ban_until[r] < min_ban { min_ban = sc.ban_until[r]; }
+                }
+            }
+            if min_ban == 0 { break; }
+            sc.iter = min_ban - 1;
+        }
     }
     return iters;
 }

@@ -1184,9 +1184,41 @@ inline int BuildExecutable(const string &rootfile, const string &cfile, const st
         auto exedirpath = filesystem::path(exe).parent_path();
         if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
     }
+    // Stage 38B: Monolithic `--release` / standard `.o` CAS (`mono_obj1`), skipping C compile
+    // when generated C & toolchain profile match an already-compiled object in `$GOOSE_HOME/cas`.
+    string link_cfile = cfile;
+    if (!opts.dryrun && !opts.opt_remarks && opts.pgo_gen.empty() && opts.pgo_use.empty() &&
+        !(tc.style == "msvc" && opts.debug) && cas::Z3CacheEnabled() && !cfile.empty()) {
+        string csrc;
+        if (LoadFile(cfile, csrc) && !csrc.empty() &&
+            csrc.rfind("#include \"", 0) != 0 && csrc.find("\n#include \"") == string::npos) {
+            const char *oext = tc.style == "msvc" ? "obj" : "o";
+            auto mode_tag = cat(tc.id, "|", b.ProfileTag(), "|",
+                                opts.standalone ? "S" : "R",
+                                opts.shared ? "D" : opts.staticlib ? "A" : "E");
+            auto mkey = cas::KeyHex2("mono_obj1", Blake3::HashHex(csrc), mode_tag);
+            auto cached_obj = cas::ObjectPath(mkey, oext);
+            if (!PathExists(cached_obj)) {
+                std::error_code ec;
+                filesystem::create_directories(filesystem::path(cached_obj).parent_path(), ec);
+                auto tmp_obj = cas::TempPathFor(cached_obj, cat(".tmp.", oext));
+                if (!b.CompileObject(cfile, tmp_obj, cat("compiling ", PathStem(exe)), cat(builddir, "/cc.log"))) {
+                    filesystem::remove(filesystem::path(tmp_obj), ec);
+                    return 1;
+                }
+                if (!cas::PublishFile(tmp_obj, cached_obj)) {
+                    filesystem::remove(filesystem::path(tmp_obj), ec);
+                }
+            }
+            if (PathExists(cached_obj)) {
+                objects.insert(objects.begin(), cached_obj);
+                link_cfile.clear();
+            }
+        }
+    }
     bool ok = opts.staticlib
-        ? b.ArchiveStatic(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))
-        : b.Link(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"));
+        ? b.ArchiveStatic(link_cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))
+        : b.Link(link_cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"));
     if (!ok) return 1;
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;

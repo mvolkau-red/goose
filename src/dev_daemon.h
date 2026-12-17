@@ -182,7 +182,8 @@ struct ResidentDevSession {
                     string name(s + st, len);
                     auto it = proto_by_cname.find(name);
                     if (it != proto_by_cname.end() && !added.count(name) &&
-                        shard_body.find(it->second) == string_view::npos) {
+                        shard_body.find(it->second) == string_view::npos &&
+                        extra_protos.find(it->second) == string::npos) {
                         added.insert(name);
                         extra_protos.append(it->second);
                     }
@@ -253,21 +254,51 @@ struct ResidentDevSession {
             if (sf && !sf->isextern && !sf->isnested && sf->body && sf->line.fileidx == tf.fileidx)
                 fns_by_name[string(sf->name)].push_back(sf);
 
-        // Find which functions changed body text.
+        // Token-level body equality (skips comments and whitespace for comment-immune 0 ms saves).
+        auto body_tokens_equal = [](string_view a, string_view b) -> bool {
+            if (a == b) return true;
+            try {
+                string sa(a), sb(b);
+                Lexer la("", sa.c_str()), lb("", sb.c_str());
+                while (la.tok != T_EOF && lb.tok != T_EOF) {
+                    if (la.tok != lb.tok || la.attr != lb.attr) return false;
+                    la.Next();
+                    lb.Next();
+                }
+                return la.tok == T_EOF && lb.tok == T_EOF;
+            } catch (const CompileError &) {
+                return false;
+            }
+        };
+
+        // Find which functions changed body tokens (comment & whitespace edits are ignored,
+        // EXCEPT when `src_line` or `//#line` is present and line numbers shifted!).
+        auto count_lines_before = [](const string &s, size_t off) -> size_t {
+            size_t n = 0;
+            for (size_t k = 0; k < off && k < s.size(); k++) if (s[k] == '\n') n++;
+            return n;
+        };
+        bool file_has_linedir = (tf.source.find("//#line ") != string::npos || new_src.find("//#line ") != string::npos);
         vector<pair<size_t, SFunction *>> changed_fns;
         for (size_t i = 0; i < new_spans.size(); i++) {
             auto &os = tf.spans[i];
             auto &ns = new_spans[i];
             string_view ob(tf.source.data() + os.open_off, os.close_off - os.open_off + 1);
             string_view nb(new_src.data() + ns.open_off, ns.close_off - ns.open_off + 1);
-            if (ob != nb) {
+            bool loc_sensitive = file_has_linedir ||
+                                 ob.find("src_line") != string_view::npos ||
+                                 nb.find("src_line") != string_view::npos;
+            bool changed = loc_sensitive
+                ? (ob != nb || count_lines_before(tf.source, os.open_off) != count_lines_before(new_src, ns.open_off))
+                : !body_tokens_equal(ob, nb);
+            if (changed) {
                 auto it = fns_by_name.find(ns.name);
                 if (it == fns_by_name.end() || it->second.size() != 1) return -1;
                 changed_fns.push_back({ i, it->second[0] });
             }
         }
         if (changed_fns.empty()) {
-            // Comment or whitespace-only edit!
+            // Comment or whitespace-only edit (top-level or inside function bodies)!
             tf.source = std::move(new_src);
             tf.spans = std::move(new_spans);
             FileStamp(tf.abs_path, tf.mtime, tf.fsize);
@@ -275,212 +306,256 @@ struct ResidentDevSession {
             return 2;
         }
 
-        // Only incrementally patch single-function body edits (multi-function edits fall back cleanly
-        // to full rebuild, avoiding partial multi-spec rollback complexity).
-        if (changed_fns.size() != 1) return -1;
-        auto [edit_fi, sf] = changed_fns[0];
-        if (sf->IsGeneric() || sf->isnested || sf->iscoro || sf->coro || sf->isthread ||
-            sf->issimd || sf->isextern || sf->ispure || sf->specs.size() != 1 ||
-            Ast::IsGpuKernel(sf))
-            return -1;
-        auto sp = sf->specs[0];
-        if (!sp || !sp->live || sp->inprogress || sp->incycle || sp->failed ||
-            cap.cg->merged_reps.count(sp))
-            return -1;
-        size_t found_s = (size_t)-1, found_p = (size_t)-1;
-        for (size_t si = 0; si < cap.sharded.shard_specs.size() && found_s == (size_t)-1; si++) {
-            if (cap.sharded.shard_fileidx[si] != tf.fileidx) continue;
-            for (size_t pi = 0; pi < cap.sharded.shard_specs[si].size(); pi++) {
-                if (cap.sharded.shard_specs[si][pi].sp == sp) {
-                    found_s = si; found_p = pi; break;
+        // Stage 38B: Support single- OR multi-function body edits within the SAME shard
+        // with full transactional rollback across all edited specs on any error or ABI change.
+        struct FnEdit {
+            size_t edit_fi = 0;
+            SFunction *sf = nullptr;
+            FnSpec *sp = nullptr;
+            size_t found_p = 0;
+            Block *old_body = nullptr;
+            vector<VarDef *> old_params;
+            FnRecord old_record;
+            vector<VarDef *> old_classroots;
+            vector<size_t> moved_split;
+            vector<pair<size_t, VarDef *>> moved_known;
+            bool rechecked = false;
+            bool abi_committed = false;
+            string fn_c;
+            string static_data;
+        };
+        vector<FnEdit> edits;
+        edits.reserve(changed_fns.size());
+        size_t found_s = (size_t)-1;
+        unordered_set<size_t> seen_p;
+        unordered_map<FnSpec *, size_t> edit_by_spec;
+        for (auto &[edit_fi, sf] : changed_fns) {
+            if (sf->IsGeneric() || sf->isnested || sf->iscoro || sf->coro || sf->isthread ||
+                sf->issimd || sf->isextern || sf->ispure || sf->specs.size() != 1 ||
+                Ast::IsGpuKernel(sf))
+                return -1;
+            auto sp = sf->specs[0];
+            if (!sp || !sp->live || sp->inprogress || sp->incycle || sp->failed ||
+                cap.cg->merged_reps.count(sp))
+                return -1;
+            size_t s_idx = (size_t)-1, p_idx = (size_t)-1;
+            for (size_t si = 0; si < cap.sharded.shard_specs.size() && s_idx == (size_t)-1; si++) {
+                if (cap.sharded.shard_fileidx[si] != tf.fileidx) continue;
+                for (size_t pi = 0; pi < cap.sharded.shard_specs[si].size(); pi++) {
+                    if (cap.sharded.shard_specs[si][pi].sp == sp) {
+                        s_idx = si; p_idx = pi; break;
+                    }
                 }
             }
+            if (s_idx == (size_t)-1) return -1;
+            if (found_s == (size_t)-1) found_s = s_idx;
+            else if (s_idx != found_s) return -1; // Cross-shard multi-fn edit -> full rebuild.
+            if (!seen_p.insert(p_idx).second) return -1;
+            edit_by_spec[sp] = edits.size();
+            edits.push_back({ edit_fi, sf, sp, p_idx, sp->body, sp->params, sp->record, sp->classroots, {}, {}, false, false, {}, {} });
         }
-        if (found_s == (size_t)-1) return -1;
 
         last_scan_ms = ms_since(t_start);
         auto t_ptc = chrono::steady_clock::now();
         auto err_before = cap.ast->errors.size();
-        auto &ns = new_spans[edit_fi];
-        int start_line = 1;
-        for (size_t ci = 0; ci < ns.open_off; ci++) if (new_src[ci] == '\n') start_line++;
-        pinned_sources.push_back(make_unique<string>(new_src.substr(ns.open_off, ns.close_off - ns.open_off + 1)));
-        Block *new_body = ParseFnBodyAt(*cap.ast, tf.path, *pinned_sources.back(), tf.fileidx, start_line, sf);
-        if (!new_body) {
+        auto rollback_all = [&]() {
+            for (size_t ei = edits.size(); ei-- > 0;) {
+                auto &ed = edits[ei];
+                if (ed.abi_committed) {
+                    for (size_t pi : ed.moved_split) {
+                        cap.cg->splitroots.erase(ed.sp->params[pi]);
+                        cap.cg->splitroots.insert(ed.old_params[pi]);
+                    }
+                    for (auto &[pi, owner] : ed.moved_known) {
+                        cap.cg->knownrootparams.erase(ed.sp->params[pi]);
+                        cap.cg->knownrootparams[ed.old_params[pi]] = owner;
+                    }
+                }
+                if (ed.rechecked) {
+                    ed.sp->body = ed.old_body;
+                    ed.sp->params = std::move(ed.old_params);
+                    ed.sp->record = std::move(ed.old_record);
+                    ed.sp->classroots = std::move(ed.old_classroots);
+                }
+            }
             cap.ast->errors.resize(err_before);
-            return 1;
+        };
+
+        // Pass 1: Parse & re-typecheck every edited function body in this shard.
+        for (auto &ed : edits) {
+            auto &ns = new_spans[ed.edit_fi];
+            int start_line = 1;
+            for (size_t ci = 0; ci < ns.open_off; ci++) if (new_src[ci] == '\n') start_line++;
+            pinned_sources.push_back(make_unique<string>(new_src.substr(ns.open_off, ns.close_off - ns.open_off + 1)));
+            Block *new_body = ParseFnBodyAt(*cap.ast, tf.path, *pinned_sources.back(), tf.fileidx, start_line, ed.sf);
+            if (!new_body) {
+                rollback_all();
+                return 1;
+            }
+            auto st = RecheckSingleFnSpec(*cap.ast, ed.sp, new_body);
+            if (st != RECHECK_OK) {
+                rollback_all();
+                return st == RECHECK_ERROR ? 1 : -1;
+            }
+            ed.rechecked = true;
+            if (ed.sp->params.size() != ed.old_params.size()) {
+                rollback_all();
+                return -1;
+            }
+            for (size_t pi = 0; pi < ed.old_params.size(); pi++) {
+                if (cap.cg->splitroots.count(ed.old_params[pi])) {
+                    if (ed.sp->params[pi]->captured || ed.sp->params[pi]->isvar) { rollback_all(); return -1; }
+                    ed.moved_split.push_back(pi);
+                }
+                if (auto kit = cap.cg->knownrootparams.find(ed.old_params[pi]); kit != cap.cg->knownrootparams.end()) {
+                    if (ed.sp->params[pi]->captured || ed.sp->params[pi]->isvar) { rollback_all(); return -1; }
+                    ed.moved_known.push_back({ pi, kit->second });
+                }
+            }
         }
 
-        // Re-typecheck the edited spec in place; rollback on error or summary change.
-        Block *old_body = sp->body;
-        auto old_params = sp->params;
-        auto st = RecheckSingleFnSpec(*cap.ast, sp, new_body);
-        if (st != RECHECK_OK) {
-            cap.ast->errors.resize(err_before);
-            return st == RECHECK_ERROR ? 1 : -1;
-        }
-        // Migrate frozen ABI parameter sets (`splitroots` / `knownrootparams`) from the
-        // pre-edit `old_params` VarDef*s onto the freshly allocated `sp->params` VarDef*s
-        // so `EmitSingleSpec` matches the shard's existing C prototype identically.
-        if (sp->params.size() != old_params.size()) {
-            sp->body = old_body;
-            sp->params = std::move(old_params);
-            return -1;
-        }
-        vector<size_t> moved_split;
-        vector<pair<size_t, VarDef *>> moved_known;
-        bool param_abi_ok = true;
-        for (size_t pi = 0; pi < old_params.size(); pi++) {
-            if (cap.cg->splitroots.count(old_params[pi])) {
-                if (sp->params[pi]->captured || sp->params[pi]->isvar) { param_abi_ok = false; break; }
-                moved_split.push_back(pi);
+        // Pass 2: Re-verify whole-program `splitroots` / `knownrootparams` invariants for every edited spec.
+        if (!cap.cg->splitroots.empty() || !cap.cg->knownrootparams.empty()) {
+            vector<unordered_set<size_t>> split_sets(edits.size());
+            vector<unordered_map<size_t, VarDef *>> known_maps(edits.size());
+            for (size_t ei = 0; ei < edits.size(); ei++) {
+                for (size_t pi : edits[ei].moved_split) split_sets[ei].insert(pi);
+                for (auto &[pi, ow] : edits[ei].moved_known) known_maps[ei][pi] = ow;
             }
-            if (auto kit = cap.cg->knownrootparams.find(old_params[pi]); kit != cap.cg->knownrootparams.end()) {
-                if (sp->params[pi]->captured || sp->params[pi]->isvar) { param_abi_ok = false; break; }
-                moved_known.push_back({ pi, kit->second });
-            }
-        }
-        // Re-verify `FindSplitRootParams` and `FindKnownRootParams` whole-program invariants on the
-        // edited `sp->body` so a body edit cannot escape a split-root descriptor, pass a different
-        // root owner to a global-specialized `knownrootparams` callee, or introduce opaque calls
-        // (`dispatch`/`fmtspecs`/non-direct) targeting any `splitroots`/`knownrootparams` spec.
-        if (param_abi_ok && sp->body &&
-            (!cap.cg->splitroots.empty() || !cap.cg->knownrootparams.empty())) {
-            unordered_set<const VarDef *> split_aliases;
-            unordered_set<size_t> moved_split_set(moved_split.begin(), moved_split.end());
-            for (size_t pi : moved_split) split_aliases.insert(sp->params[pi]);
-            unordered_map<const VarDef *, VarDef *> known_owner;
-            unordered_map<size_t, VarDef *> moved_known_map;
-            for (auto &[pi, owner] : moved_known) {
-                known_owner[sp->params[pi]] = owner;
-                moved_known_map[pi] = owner;
-            }
-            set<const Node *> handled;
-            auto is_root_ref = [&](const VarDef *v) {
-                return v && v->type && v->type->kind == TY_REF && !v->type->ref->optional &&
-                       v->type->ref->sub && !v->isvar && !v->captured && cap.cg->IsRoot(v->type->ref->sub);
-            };
-            auto is_alias = [&](Node *x) -> bool {
-                auto id = Is<Ident>(x);
-                return id && id->vdef && split_aliases.count(id->vdef) != 0;
-            };
-            auto resolve_known = [&](Node *x) -> VarDef * {
-                if (!x) return nullptr;
-                if (auto un = Is<Unary>(x); un && un->op == T_BITAND) x = un->child;
-                auto id = Is<Ident>(x);
-                if (!id || !id->vdef) return nullptr;
-                if (id->vdef->isglobal && id->vdef->type && cap.cg->IsRoot(id->vdef->type))
-                    return id->vdef;
-                auto it = known_owner.find(id->vdef);
-                return it != known_owner.end() ? it->second : nullptr;
-            };
-            auto has_split_or_known = [&](FnSpec *k) -> bool {
-                if (!k) return false;
-                if (k == sp) return !moved_split.empty() || !moved_known.empty();
-                for (auto p : k->params)
-                    if (cap.cg->splitroots.count(p) || cap.cg->knownrootparams.count(p)) return true;
-                return false;
-            };
-            auto bind_alias = [&](VarDef *d, Node *init) {
-                if (is_alias(init) && is_root_ref(d) && cap.cg->TEq(d->type, init->exprtype)) {
-                    split_aliases.insert(d);
-                    handled.insert(init);
-                }
-                if (is_root_ref(d)) {
-                    if (auto ow = resolve_known(init)) known_owner[d] = ow;
-                }
-            };
-            function<void(Node *)> walk = [&](Node *n) {
-                if (!n || !param_abi_ok) return;
-                if (auto vd = Is<VarDecl>(n); vd && vd->defs.size() == vd->inits.size())
-                    for (size_t i = 0; i < vd->defs.size(); i++) bind_alias(vd->defs[i], vd->inits[i]);
-                if (auto c = Is<Call>(n)) {
-                    if (c->fvbody)
-                        for (size_t i = 0; i < c->fvparams.size() && i < c->args.size(); i++)
-                            bind_alias(c->fvparams[i], c->args[i]);
-                    if (c->spec && c->builtin < 0 && c->dispatch.empty()) {
-                        auto an = cap.cg->CallArgNodes(c, c->spec->params.size());
-                        for (size_t i = 0; i < an.size(); i++) {
-                            if (is_alias(an[i])) {
-                                bool callee_split = (c->spec == sp)
-                                    ? (moved_split_set.count(i) != 0)
-                                    : (cap.cg->splitroots.count(c->spec->params[i]) != 0);
-                                if (callee_split) handled.insert(an[i]);
-                                else { param_abi_ok = false; return; }
-                            }
-                            VarDef *want_owner = nullptr;
-                            if (c->spec == sp) {
-                                if (auto mit = moved_known_map.find(i); mit != moved_known_map.end())
-                                    want_owner = mit->second;
-                            } else if (auto kit = cap.cg->knownrootparams.find(c->spec->params[i]);
-                                       kit != cap.cg->knownrootparams.end()) {
-                                want_owner = kit->second;
-                            }
-                            if (want_owner && resolve_known(an[i]) != want_owner) {
-                                param_abi_ok = false;
-                                return;
-                            }
-                        }
-                    } else if (has_split_or_known(c->spec)) {
-                        param_abi_ok = false;
-                        return;
+            for (size_t ei = 0; ei < edits.size(); ei++) {
+                auto &ed = edits[ei];
+                if (!ed.sp->body) continue;
+                bool param_abi_ok = true;
+                unordered_set<const VarDef *> split_aliases;
+                for (size_t pi : ed.moved_split) split_aliases.insert(ed.sp->params[pi]);
+                unordered_map<const VarDef *, VarDef *> known_owner;
+                for (auto &[pi, owner] : ed.moved_known) known_owner[ed.sp->params[pi]] = owner;
+                set<const Node *> handled;
+                auto is_root_ref = [&](const VarDef *v) {
+                    return v && v->type && v->type->kind == TY_REF && !v->type->ref->optional &&
+                           v->type->ref->sub && !v->isvar && !v->captured && cap.cg->IsRoot(v->type->ref->sub);
+                };
+                auto is_alias = [&](Node *x) -> bool {
+                    auto id = Is<Ident>(x);
+                    return id && id->vdef && split_aliases.count(id->vdef) != 0;
+                };
+                auto resolve_known = [&](Node *x) -> VarDef * {
+                    if (!x) return nullptr;
+                    if (auto un = Is<Unary>(x); un && un->op == T_BITAND) x = un->child;
+                    auto id = Is<Ident>(x);
+                    if (!id || !id->vdef) return nullptr;
+                    if (id->vdef->isglobal && id->vdef->type && cap.cg->IsRoot(id->vdef->type))
+                        return id->vdef;
+                    auto it = known_owner.find(id->vdef);
+                    return it != known_owner.end() ? it->second : nullptr;
+                };
+                auto has_split_or_known = [&](FnSpec *k) -> bool {
+                    if (!k) return false;
+                    if (auto it = edit_by_spec.find(k); it != edit_by_spec.end())
+                        return !edits[it->second].moved_split.empty() || !edits[it->second].moved_known.empty();
+                    for (auto p : k->params)
+                        if (cap.cg->splitroots.count(p) || cap.cg->knownrootparams.count(p)) return true;
+                    return false;
+                };
+                auto bind_alias = [&](VarDef *d, Node *init) {
+                    if (is_alias(init) && is_root_ref(d) && cap.cg->TEq(d->type, init->exprtype)) {
+                        split_aliases.insert(d);
+                        handled.insert(init);
                     }
-                    for (auto k : c->dispatch)
-                        if (has_split_or_known(k)) { param_abi_ok = false; return; }
-                    for (auto &[t, k] : c->fmtspecs)
-                        if (has_split_or_known(k)) { param_abi_ok = false; return; }
-                    for (auto &[fv, v] : c->fvremap)
-                        if (split_aliases.count(v)) { param_abi_ok = false; return; }
-                }
-                if (auto d = Is<Dot>(n); d && d->IsField() && d->fieldidx >= 0 && is_alias(d->obj))
-                    handled.insert(d->obj);
-                if (is_alias(n) && !handled.count(n)) { param_abi_ok = false; return; }
-                RunChildren(n, walk);
-            };
-            walk(sp->body);
+                    if (is_root_ref(d)) {
+                        if (auto ow = resolve_known(init)) known_owner[d] = ow;
+                    }
+                };
+                function<void(Node *)> walk = [&](Node *n) {
+                    if (!n || !param_abi_ok) return;
+                    if (auto vd = Is<VarDecl>(n); vd && vd->defs.size() == vd->inits.size())
+                        for (size_t i = 0; i < vd->defs.size(); i++) bind_alias(vd->defs[i], vd->inits[i]);
+                    if (auto c = Is<Call>(n)) {
+                        if (c->fvbody)
+                            for (size_t i = 0; i < c->fvparams.size() && i < c->args.size(); i++)
+                                bind_alias(c->fvparams[i], c->args[i]);
+                        if (c->spec && c->builtin < 0 && c->dispatch.empty()) {
+                            auto an = cap.cg->CallArgNodes(c, c->spec->params.size());
+                            auto eit_k = edit_by_spec.find(c->spec);
+                            for (size_t i = 0; i < an.size(); i++) {
+                                if (is_alias(an[i])) {
+                                    bool callee_split = (eit_k != edit_by_spec.end())
+                                        ? (split_sets[eit_k->second].count(i) != 0)
+                                        : (cap.cg->splitroots.count(c->spec->params[i]) != 0);
+                                    if (callee_split) handled.insert(an[i]);
+                                    else { param_abi_ok = false; return; }
+                                }
+                                VarDef *want_owner = nullptr;
+                                if (eit_k != edit_by_spec.end()) {
+                                    auto &km = known_maps[eit_k->second];
+                                    if (auto mit = km.find(i); mit != km.end()) want_owner = mit->second;
+                                } else if (auto kit = cap.cg->knownrootparams.find(c->spec->params[i]);
+                                           kit != cap.cg->knownrootparams.end()) {
+                                    want_owner = kit->second;
+                                }
+                                if (want_owner && resolve_known(an[i]) != want_owner) {
+                                    param_abi_ok = false;
+                                    return;
+                                }
+                            }
+                        } else if (has_split_or_known(c->spec)) {
+                            param_abi_ok = false;
+                            return;
+                        }
+                        for (auto k : c->dispatch)
+                            if (has_split_or_known(k)) { param_abi_ok = false; return; }
+                        for (auto &[t, k] : c->fmtspecs)
+                            if (has_split_or_known(k)) { param_abi_ok = false; return; }
+                        for (auto &[fv, v] : c->fvremap)
+                            if (split_aliases.count(v)) { param_abi_ok = false; return; }
+                    }
+                    if (auto d = Is<Dot>(n); d && d->IsField() && d->fieldidx >= 0 && is_alias(d->obj))
+                        handled.insert(d->obj);
+                    if (is_alias(n) && !handled.count(n)) { param_abi_ok = false; return; }
+                    RunChildren(n, walk);
+                };
+                walk(ed.sp->body);
+                if (!param_abi_ok) { rollback_all(); return -1; }
+            }
         }
-        if (!param_abi_ok) {
-            sp->body = old_body;
-            sp->params = std::move(old_params);
-            return -1;
-        }
-        for (size_t pi : moved_split) {
-            cap.cg->splitroots.erase(old_params[pi]);
-            cap.cg->splitroots.insert(sp->params[pi]);
-        }
-        for (auto &[pi, owner] : moved_known) {
-            cap.cg->knownrootparams.erase(old_params[pi]);
-            cap.cg->knownrootparams[sp->params[pi]] = owner;
+        for (auto &ed : edits) {
+            for (size_t pi : ed.moved_split) {
+                cap.cg->splitroots.erase(ed.old_params[pi]);
+                cap.cg->splitroots.insert(ed.sp->params[pi]);
+            }
+            for (auto &[pi, owner] : ed.moved_known) {
+                cap.cg->knownrootparams.erase(ed.old_params[pi]);
+                cap.cg->knownrootparams[ed.sp->params[pi]] = owner;
+            }
+            ed.abi_committed = true;
         }
 
         last_ptc_ms = ms_since(t_ptc);
         auto t_cg = chrono::steady_clock::now();
-        // Re-emit the edited spec & splice into its shard body.
-        string fn_c, static_data;
-        if (!cap.cg->EmitSingleSpec(sp, fn_c, static_data)) {
-            for (size_t pi : moved_split) {
-                cap.cg->splitroots.erase(sp->params[pi]);
-                cap.cg->splitroots.insert(old_params[pi]);
+        // Pass 3: Re-emit all edited specs before mutating shard text (transactional rollback on failure).
+        for (auto &ed : edits) {
+            if (!cap.cg->EmitSingleSpec(ed.sp, ed.fn_c, ed.static_data)) {
+                rollback_all();
+                return -1;
             }
-            for (auto &[pi, owner] : moved_known) {
-                cap.cg->knownrootparams.erase(sp->params[pi]);
-                cap.cg->knownrootparams[old_params[pi]] = owner;
-            }
-            sp->body = old_body;
-            sp->params = std::move(old_params);
-            return -1;
         }
         auto &sbody = cap.sharded.shards[found_s].second;
         auto &sranges = cap.sharded.shard_specs[found_s];
-        auto &sr = sranges[found_p];
         string prefix;
-        CollectMissingProtos(fn_c, sbody, prefix);
-        if (!static_data.empty()) prefix.append(static_data);
-        int64_t delta = (int64_t)fn_c.size() - (int64_t)sr.len;
-        sbody.replace(sr.off, sr.len, fn_c);
-        sr.len = fn_c.size();
-        for (size_t pi = found_p + 1; pi < sranges.size(); pi++)
-            sranges[pi].off = (size_t)((int64_t)sranges[pi].off + delta);
+        for (auto &ed : edits) {
+            CollectMissingProtos(ed.fn_c, sbody, prefix);
+            if (!ed.static_data.empty()) prefix.append(ed.static_data);
+        }
+        // Splice in descending `found_p` order so earlier offsets remain untouched while replacing.
+        sort(edits.begin(), edits.end(), [](const FnEdit &a, const FnEdit &b) { return a.found_p > b.found_p; });
+        for (auto &ed : edits) {
+            auto &sr = sranges[ed.found_p];
+            int64_t delta = (int64_t)ed.fn_c.size() - (int64_t)sr.len;
+            sbody.replace(sr.off, sr.len, ed.fn_c);
+            sr.len = ed.fn_c.size();
+            for (size_t pi = ed.found_p + 1; pi < sranges.size(); pi++)
+                sranges[pi].off = (size_t)((int64_t)sranges[pi].off + delta);
+        }
         if (!prefix.empty()) {
             sbody.insert(0, prefix);
             for (auto &r : sranges) r.off += prefix.size();

@@ -16,7 +16,7 @@
 //   - C8/C9 (Revocation & Refresh Replay): Multi-gen Refresh Token Rotation + Family Revocation &
 //     RFC 8966 Back-Channel Logout write atomic tombstones to `GforkKV` WAL -> `<1 ms` HTTP/SSE/Stream kill.
 //   - C10 (AuthZ): unforgeable `sealed struct VerifiedViewer` + Pattern #6 `linear DualApproval` + `linear ApprovalCap`.
-import std, os, sim, time, secret, base64, binary, blake3, crypto, json, ilp, http_client, gfork_kv, tls_crypto;
+import std, os, sim, time, secret, base64, binary, blake3, crypto, json, ilp, http_client, gfork_kv, tls_crypto, app, comptime;
 
 namespace oidc;
 
@@ -1869,4 +1869,39 @@ fn gdpr_shred_subject<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
     if subject_id.len == 0 || subject_id.len > 128 { return false; }
     let k = str("dek:", tenant_id, ":", subject_id);
     return gfork_kv::kv_shred_del(kv, core, dev, s, k[..]);
+}
+
+// ============================================================================
+// Stage 38B 95/5 Level-1 `app::wire` Plugin (`oidc::p()`)
+// Replaces phantom `#auth::mount` with a real zero-ceremony `app::Plugin`
+// that emits `oidc_default_jwks_cache()` init & runs compile-time auth checks.
+// ============================================================================
+
+fn emit_plugin_wiring() {
+    var out: u8[>..] = [];
+    out.append("fn oidc_default_jwks_cache() -> oidc::JwksCache {\n");
+    out.append("    return oidc::jwks_cache_new(30000);\n");
+    out.append("}\n");
+    emit(out[..]);
+}
+
+fn check_plugin_wiring() {
+    let pool = decl_pool();
+    let ns = decl_notes();
+    for n in ns {
+        let nm = decl_str(pool, n.name);
+        if nm == "oidc::allow_alg_none" || nm == "allow_alg_none" {
+            check_error(decl_str(pool, n.file), n.line,
+                        "oidc: `alg:none` is unconditionally forbidden by pit-of-success invariant C1");
+        }
+    }
+}
+
+pure fn p() -> app::Plugin {
+    return app::Plugin {
+        name:          "oidc",
+        import_mod:    "oidc",
+        assemble_call: "oidc::emit_plugin_wiring()",
+        check_call:    "oidc::check_plugin_wiring()",
+    };
 }

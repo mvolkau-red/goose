@@ -1213,7 +1213,8 @@ GOOSE_IMPL void EnumDecl::Dump(string &s, int ind) const {
     DumpGenerics(s, en->generics);
     s += " {";
     for (auto &v : en->variants) {
-        NL(s, ind + 1);
+        if (!v.notes.empty()) { NL(s, ind + 1); DumpNotes(s, v.notes, ind + 1); }
+        else NL(s, ind + 1);
         s += v.name;
         if (v.has_payload) {
             s += " {";
