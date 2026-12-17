@@ -1036,7 +1036,7 @@ fn decompress_page_payload(raw: const u8[:], codec: i32, uncomp_len: i64, out: u
     if uncomp_len < 0 || uncomp_len > MAX_PAGE_UNCOMP { return false; }
     if codec == CODEC_UNCOMPRESSED {
         if raw.len != uncomp_len { return false; }
-        for b in raw { out.push(b); }
+        out.append(raw);
         return true;
     }
     if codec == CODEC_ZSTD {
@@ -1117,7 +1117,7 @@ fn read_table(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
                     let slen = binary::u32le(dp[..], p) as i64;
                     p += 4;
                     if slen < 0 || slen > dp.len - p { return false; }
-                    for k in 0..slen { dict_data.push(dp[p + k]); }
+                    dict_data.append(dp[p..p + slen]);
                     p += slen;
                     dict_offs.push(dict_data.len as! u32);
                 }

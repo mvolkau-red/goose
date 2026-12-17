@@ -623,6 +623,9 @@ fn huff_decode_1x(ht: const HuffTable&, stream: const u8[:], dst: u8[:], dst_off
 // 4-stream interleaved Huffman literal decoder (4x ILP, 16 literals per reload!).
 fn huff_decode_4x(ht: const HuffTable&, s0: const u8[:], s1: const u8[:],
                   s2: const u8[:], s3: const u8[:], dst: u8[:], chunk: i64, last_chunk: i64) -> bool {
+    if chunk < 0 || last_chunk < 0 || chunk > dst.len / 3 || last_chunk > dst.len - chunk * 3 {
+        return false;
+    }
     var r0, ok0 = rev_init(s0);
     var r1, ok1 = rev_init(s1);
     var r2, ok2 = rev_init(s2);
@@ -652,15 +655,20 @@ fn huff_decode_4x(ht: const HuffTable&, s0: const u8[:], s1: const u8[:],
         var c1: i64 = 0;
         var c2: i64 = 0;
         var c3: i64 = 0;
+        var w0: u32 = 0;
+        var w1: u32 = 0;
+        var w2: u32 = 0;
+        var w3: u32 = 0;
         for k in 0..4 {
             let t0 = ht.table[(r0.bits >> shift) as i64];
             let t1 = ht.table[(r1.bits >> shift) as i64];
             let t2 = ht.table[(r2.bits >> shift) as i64];
             let t3 = ht.table[(r3.bits >> shift) as i64];
-            dst[o0 + k] = (t0 >> 8) as! u8;
-            dst[o1 + k] = (t1 >> 8) as! u8;
-            dst[o2 + k] = (t2 >> 8) as! u8;
-            dst[o3 + k] = (t3 >> 8) as! u8;
+            let sh = (k * 8) as! u32;
+            w0 |= ((t0 >> 8) as u32) << sh;
+            w1 |= ((t1 >> 8) as u32) << sh;
+            w2 |= ((t2 >> 8) as u32) << sh;
+            w3 |= ((t3 >> 8) as u32) << sh;
             let n0 = (t0 & 0xFF) as i64;
             let n1 = (t1 & 0xFF) as i64;
             let n2 = (t2 & 0xFF) as i64;
@@ -674,6 +682,10 @@ fn huff_decode_4x(ht: const HuffTable&, s0: const u8[:], s1: const u8[:],
             c2 += n2;
             c3 += n3;
         }
+        store_le32(dst, o0, w0);
+        store_le32(dst, o1, w1);
+        store_le32(dst, o2, w2);
+        store_le32(dst, o3, w3);
         r0.consumed += c0; r0.bits_left -= c0; o0 += 4;
         r1.consumed += c1; r1.bits_left -= c1; o1 += 4;
         r2.consumed += c2; r2.bits_left -= c2; o2 += 4;

@@ -1,5 +1,5 @@
 // Pure-Goose RFC 1951 DEFLATE and RFC 1952 GZIP compressor & decompressor:
-//   - 10-bit flat primary canonical Huffman LUT + 64-bit `load_le64` BitReader
+//   - 11-bit flat primary canonical Huffman LUT + 64-bit `load_le64` BitReader
 //   - Zero-`memset` 32 KiB + 128 KiB rolling decode buffer + 8-byte `wildcopy8`
 //   - Pull-iterator `GzipDec` for zero-materialization 128 KiB streaming (`ggrep -z`)
 //   - 4-way PCLMULQDQ IEEE CRC-32 + 64-bit `store_le64` encoder & `GzipStream` (`SYNC_FLUSH`)
@@ -272,9 +272,9 @@ fn gzip_stream_finish(s: GzipStream&, out: u8[>..]&) {
 
 // ---- RFC 1951 DEFLATE & RFC 1952 GZIP Fast Streaming Decompressor ----
 
-const FAST_BITS: i64 = 10;
-const FAST_SIZE: i64 = 1024;
-const FAST_MASK: u64 = 1023;
+const FAST_BITS: i64 = 11;
+const FAST_SIZE: i64 = 2048;
+const FAST_MASK: u64 = 2047;
 const GZ_WIN:    i64 = 32768;
 const GZ_CHUNK:  i64 = 131072;
 const GZ_BUFSZ:  i64 = 164160; // 32768 history + 131072 chunk + 320 wildcopy slack
@@ -319,12 +319,12 @@ fn br_take(br: BitReader&, src: const u8[:], n: i64) -> i64, bool {
     return v, true;
 }
 
-// 10-bit flat primary lookup table + secondary subtable pool for 11..15-bit codes.
+// 11-bit flat primary lookup table + secondary subtable pool for 12..15-bit codes.
 // Direct entry (`bit 7 == 0`): `(sym << 8) | nbits`
 // Subtable entry (`bit 7 == 1`): `(sub_off << 8) | 0x80 | sub_bits`
 struct HuffTable {
-    prim:     u32[1024],
-    sub:      u32[1024],
+    prim:     u32[2048],
+    sub:      u32[512],
     sub_used: i64 = 0,
 }
 
@@ -337,7 +337,7 @@ fn huff_build(ht: HuffTable&, lens: const u8[:], nsyms: i64) -> bool {
         count[l] += 1;
         if l > max_len { max_len = l; }
     }
-    for i in 0..1024 { ht.prim[i] = 0; }
+    for i in 0..FAST_SIZE { ht.prim[i] = 0; }
     ht.sub_used = 0;
     if count[0] == nsyms { return true; }
 
@@ -384,8 +384,8 @@ fn huff_build(ht: HuffTable&, lens: const u8[:], nsyms: i64) -> bool {
 
     if max_len <= FAST_BITS { return true; }
 
-    // 2. For lengths `11..=15`, determine max subtable depth per 10-bit prefix.
-    var sub_max: u8[1024] = [0; 1024];
+    // 2. For lengths `(FAST_BITS+1)..=15`, determine max subtable depth per `FAST_BITS` prefix.
+    var sub_max: u8[2048] = [0; 2048];
     var code2 = code;
     for l in (FAST_BITS + 1)..(max_len + 1) {
         let cnt = count[l] as i64;
@@ -403,7 +403,7 @@ fn huff_build(ht: HuffTable&, lens: const u8[:], nsyms: i64) -> bool {
         let sb = sub_max[p] as i64;
         if sb > 0 {
             let sz: i64 = 1 << (sb as! u64);
-            if ht.sub_used + sz > 1024 { return false; }
+            if ht.sub_used + sz > 512 { return false; }
             let off = ht.sub_used;
             for k in 0..sz { ht.sub[off + k] = 0; }
             ht.prim[p] = ((off as! u32) << 8) | 0x80 | (sb as! u32);
@@ -420,12 +420,12 @@ fn huff_build(ht: HuffTable&, lens: const u8[:], nsyms: i64) -> bool {
             let sym = sorted[si] as u32;
             si += 1;
             let rev_all = compress_core::rev_bits(code, l);
-            let pref = (rev_all & 1023) as i64;
+            let pref = (rev_all & (FAST_MASK as! u32)) as i64;
             let pe = ht.prim[pref];
             let sub_off = (pe >> 8) as i64;
             let sub_bits = (pe & 0x7F) as i64;
             let sub_sz: i64 = 1 << (sub_bits as! u64);
-            let suf = (rev_all >> 10) as i64;
+            let suf = (rev_all >> (FAST_BITS as! u32)) as i64;
             let entry = (sym << 8) | (extra as! u32);
             var idx = suf;
             while idx < sub_sz {
@@ -452,10 +452,10 @@ inline fn huff_decode_fast(ht: const HuffTable&, br: BitReader&) -> i64 {
     let sb = (e & 0x7F) as i64;
     let off = (e >> 8) as i64;
     let mask = ((1 as u64) << (sb as! u64)) - 1;
-    let se = ht.sub[off + (((br.bits >> 10) & mask) as i64)];
+    let se = ht.sub[off + (((br.bits >> (FAST_BITS as! u64)) & mask) as i64)];
     let snb = (se & 0x7F) as i64;
     if unlikely(snb == 0) { return -1; }
-    let tot = 10 + snb;
+    let tot = FAST_BITS + snb;
     br.bits >>= tot as! u64;
     br.nb -= tot;
     return se >> 8;
@@ -479,9 +479,9 @@ fn huff_decode_safe(ht: const HuffTable&, br: BitReader&, src: const u8[:]) -> i
     let sb = (e & 0x7F) as i64;
     let off = (e >> 8) as i64;
     let mask = ((1 as u64) << (sb as! u64)) - 1;
-    let se = ht.sub[off + (((br.bits >> 10) & mask) as i64)];
+    let se = ht.sub[off + (((br.bits >> (FAST_BITS as! u64)) & mask) as i64)];
     let snb = (se & 0x7F) as i64;
-    let tot = 10 + snb;
+    let tot = FAST_BITS + snb;
     if snb == 0 || br.nb < tot { return 0, false; }
     br.bits >>= tot as! u64;
     br.nb -= tot;
@@ -696,7 +696,7 @@ fn parse_dynamic_header(d: GzipDec&, src: const u8[:]) -> bool {
         if !ok5 { return false; }
         cl_lens[CL_ORDER[i] as i64] = v as! u8;
     }
-    var cl_dec = HuffTable { prim: [0; 1024], sub: [0; 1024] };
+    var cl_dec = HuffTable { prim: [0; 2048], sub: [0; 512] };
     if !huff_build(cl_dec, cl_lens[..], 19) { return false; }
     var all_lens: u8[320] = [0; 320];
     let total = hlit + hdist;

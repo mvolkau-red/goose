@@ -322,13 +322,13 @@ simd fn bitpack_u32(vals: const u32[:], bw: i64, out: u8[>..]&) {
 }
 
 simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32[:]) -> bool {
-    if bw < 0 || bw > 32 || count < 0 || count > dst.len { return false; }
+    if bw < 0 || bw > 32 || count < 0 || count > dst.len || pos < 0 || pos > src.len { return false; }
     if bw == 0 {
         for i in 0..count { dst[i] = 0; }
         return true;
     }
-    let need_bytes = (count * bw + 7) >> 3;
-    if pos < 0 || need_bytes > src.len - pos { return false; }
+    let need_bytes = (count >> 3) * bw + (((count & 7) * bw + 7) >> 3);
+    if need_bytes > src.len - pos { return false; }
     let end_pos = pos + need_bytes;
     var i: i64 = 0;
     if bw == 1 {
@@ -339,17 +339,21 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
             for k in 0..64 { dst[i + k] = ((w >> (k as! u64)) & 1) as! u32; }
             i += 64;
         }
+    } else if bw == 2 {
+        while i + 32 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            for k in 0..32 { dst[i + k] = ((w >> ((k * 2) as! u64)) & 3) as! u32; }
+            i += 32;
+        }
     } else if bw == 4 {
+        // Zero-`pext` nibble unpack (avoids 18-cycle AMD Zen PEXT microcode stall).
         while i + 16 <= count {
             if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
             let w = load_le64(src, pos);
             pos += 8;
-            let ev = vsimd::pext_u64(w, 0x0F0F0F0F0F0F0F0F);
-            let od = vsimd::pext_u64(w, 0xF0F0F0F0F0F0F0F0);
-            for k in 0..8 {
-                dst[i + k * 2]     = ((ev >> ((k * 4) as! u64)) & 0xF) as! u32;
-                dst[i + k * 2 + 1] = ((od >> ((k * 4) as! u64)) & 0xF) as! u32;
-            }
+            for k in 0..16 { dst[i + k] = ((w >> ((k * 4) as! u64)) & 0xF) as! u32; }
             i += 16;
         }
     } else if bw == 8 {
@@ -359,6 +363,23 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
             pos += 8;
             for k in 0..8 { dst[i + k] = ((w >> ((k * 8) as! u64)) & 0xFF) as! u32; }
             i += 8;
+        }
+    } else if bw == 16 {
+        while i + 4 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            for k in 0..4 { dst[i + k] = ((w >> ((k * 16) as! u64)) & 0xFFFF) as! u32; }
+            i += 4;
+        }
+    } else if bw == 32 {
+        while i + 2 <= count {
+            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
+            let w = load_le64(src, pos);
+            pos += 8;
+            dst[i]     = (w & 0xFFFFFFFF) as! u32;
+            dst[i + 1] = (w >> 32) as! u32;
+            i += 2;
         }
     }
     var acc: u64 = 0;
@@ -491,14 +512,28 @@ fn decode_rle_hybrid(src: const u8[:], bw: i64, count: i64, out: u32[:]) -> bool
         } else {
             let groups = (h >> 1) as! i64;
             if groups <= 0 || groups > 8192 { return false; }
+            let need_bytes = groups * bw;
+            if need_bytes > src.len - pos { return false; }
             let total_vals = groups * 8;
-            var tmp: u32[>..] = [];
-            tmp.resize(total_vals, 0);
-            if !bitunpack_u32(src, pos, total_vals, bw, tmp[..]) { return false; }
             let rem = count - written;
-            let take = if total_vals < rem { total_vals } else { rem };
-            for k in 0..take { out[written + k] = tmp[k]; }
-            written += take;
+            if total_vals <= rem {
+                if !bitunpack_u32(src, pos, total_vals, bw, out[written..written + total_vals]) { return false; }
+                written += total_vals;
+            } else {
+                let full_groups = rem >> 3;
+                let full = full_groups << 3;
+                if full > 0 {
+                    if !bitunpack_u32(src, pos, full, bw, out[written..written + full]) { return false; }
+                    written += full;
+                }
+                let left_rem = count - written;
+                if left_rem > 0 {
+                    var tail8: u32[8] = [0; 8];
+                    if !bitunpack_u32(src, pos, 8, bw, tail8[..]) { return false; }
+                    for k in 0..left_rem { out[written + k] = tail8[k]; }
+                    written += left_rem;
+                }
+            }
         }
     }
     return true;
@@ -701,6 +736,105 @@ fn append_f64_chunk(tbl: Table&, vals: const f64[:], valid_mask: const u64[:] = 
         else { zone_update(cm.zone, f64_to_zone_u64(x)); }
     }
     tbl.chunks.push(cm);
+}
+
+// 1-copy Little-Endian raw-buffer chunk appenders (eliminates intermediate typed arrays on Arrow IPC ingest).
+fn append_i32_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 4 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.I32, n, valid_mask, has_null);
+    let base = tbl.i32s.len;
+    cm.off = base;
+    tbl.i32s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le32(raw, i * 4) as! i32;
+        tbl.i32s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, i32_to_sortable_u64(v)); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_u32_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 4 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.U32, n, valid_mask, has_null);
+    let base = tbl.u32s.len;
+    cm.off = base;
+    tbl.u32s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le32(raw, i * 4) as! u32;
+        tbl.u32s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, v); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_i64_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 8 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.I64, n, valid_mask, has_null);
+    let base = tbl.i64s.len;
+    cm.off = base;
+    tbl.i64s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le64(raw, i * 8) as! i64;
+        tbl.i64s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, i64_to_sortable_u64(v)); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_u64_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 8 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.U64, n, valid_mask, has_null);
+    let base = tbl.u64s.len;
+    cm.off = base;
+    tbl.u64s.resize(base + n, 0);
+    for i in 0..n {
+        let v = load_le64(raw, i * 8);
+        tbl.u64s[base + i] = v;
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, v); }
+        else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_f32_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 4 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.F32, n, valid_mask, has_null);
+    let base = tbl.f32s.len;
+    cm.off = base;
+    tbl.f32s.resize(base + n, 0.0);
+    for i in 0..n {
+        let x = binary::f32_of_bits(load_le32(raw, i * 4) as! u32);
+        tbl.f32s[base + i] = x;
+        if !chunk_is_valid(tbl, cm, i) { cm.zone.null_count += 1; }
+        else if x != x { cm.zone.has_nan = true; }
+        else { zone_update(cm.zone, f32_to_zone_u64(x)); }
+    }
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn append_f64_chunk_le(tbl: Table&, raw: const u8[:], n: i64, valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    if n < 0 || n > RG_ROWS || n > raw.len / 8 { return false; }
+    var cm = init_chunk_meta(tbl, ColType.F64, n, valid_mask, has_null);
+    let base = tbl.f64s.len;
+    cm.off = base;
+    tbl.f64s.resize(base + n, 0.0);
+    for i in 0..n {
+        let x = binary::f64_of_bits(load_le64(raw, i * 8));
+        tbl.f64s[base + i] = x;
+        if !chunk_is_valid(tbl, cm, i) { cm.zone.null_count += 1; }
+        else if x != x { cm.zone.has_nan = true; }
+        else { zone_update(cm.zone, f64_to_zone_u64(x)); }
+    }
+    tbl.chunks.push(cm);
+    return true;
 }
 
 fn append_bool_chunk(tbl: Table&, vals: const u8[:], valid_mask: const u64[:] = [], has_null: bool = false) {

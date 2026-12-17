@@ -257,8 +257,9 @@ fn direct_write_batch(d: DirectIoRing&, offsets: const i64[:], data: const u8[:]
     return IoResult { status: IoStatus.Ok, bytes: total };
 }
 
-// Multi-SQE pipelined batch read: submits up to `d.batch_cap` sector-aligned reads into `io_ring`
-// (`IORING_OP_READ_FIXED` on Linux!) and writes each result into `out` at its exact slot offset.
+// Multi-SQE pipelined batch read: automatically splits spans `> d.max_io_bytes` into
+// `<= d.max_io_bytes` sub-reads, submits up to `d.batch_cap` SQEs in flight into `io_ring`
+// (`IORING_OP_READ_FIXED` on Linux!), and writes each result into `out` at its exact slot offset.
 // Fails closed (`IoStatus.Eio` + `out.clear()`) on any short/EOF read so callers never observe
 // silently zero-padded pages.
 fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:], out: u8[>..]&) -> IoResult {
@@ -267,29 +268,51 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
     let n = offsets.len;
     if lens.len != n { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
-    var out_offs: i64[>..] = [];
+    let step = if d.direct {
+        if d.align <= 0 { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+        (d.max_io_bytes / d.align) * d.align
+    } else {
+        d.max_io_bytes
+    };
+    if step <= 0 { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+    var sub_f_offs: i64[>..] = [];
+    var sub_d_offs: i64[>..] = [];
+    var sub_lens:   i64[>..] = [];
     var total_need: i64 = 0;
     for i in 0..n {
-        if !direct_aligned(d, offsets[i], lens[i]) || lens[i] > d.max_io_bytes {
+        if !direct_aligned(d, offsets[i], lens[i]) {
             return IoResult { status: IoStatus.Unaligned, bytes: 0 };
         }
-        out_offs.push(total_need);
-        total_need += lens[i];
+        let len_i = lens[i];
+        if len_i > 9223372036854775807 - offsets[i] || len_i > 9223372036854775807 - total_need {
+            return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+        }
+        var done_i: i64 = 0;
+        while done_i < len_i {
+            let rem = len_i - done_i;
+            let chunk = if rem > step { step } else { rem };
+            sub_f_offs.push(offsets[i] + done_i);
+            sub_d_offs.push(total_need);
+            sub_lens.push(chunk);
+            total_need += chunk;
+            done_i += chunk;
+        }
     }
     out.resize(total_need, 0);
+    let sub_n = sub_lens.len;
     let cap = if d.batch_cap > 0 { d.batch_cap } else { 1 };
     var scratch: u8[>..] = [];
     var total_got: i64 = 0;
     var base: i64 = 0;
-    while base < n {
-        let batch = if n - base > cap { cap } else { n - base };
+    while base < sub_n {
+        let batch = if sub_n - base > cap { cap } else { sub_n - base };
         let t0 = d.next_tag;
         var submitted: i64 = 0;
         for j in 0..batch {
             let idx = base + j;
             let tg = d.next_tag;
             d.next_tag += 1;
-            if !io_ring::submit_file_read(d.ring_h, d.fd, offsets[idx], lens[idx], tg) {
+            if !io_ring::submit_file_read(d.ring_h, d.fd, sub_f_offs[idx], sub_lens[idx], tg) {
                 break;
             }
             submitted += 1;
@@ -310,14 +333,18 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
                         scratch.clear();
                         let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
                         let got = io_ring::consume_into(lease, scratch);
-                        if got != lens[idx] {
+                        if got != sub_lens[idx] {
                             any_err = true;
                         } else {
-                            let dst_off = out_offs[idx];
+                            let dst_off = sub_d_offs[idx];
                             out[dst_off..dst_off + got].copy_from(scratch[..got]);
                             total_got += got;
                         }
                     } else {
+                        if bid >= 0 {
+                            let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                            io_ring::release(lease);
+                        }
                         any_err = true;
                     }
                     done += 1;

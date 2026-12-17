@@ -23,6 +23,7 @@ import gpu;
 import gpu_hybrid;
 import gfork_columns;
 import parquet;
+import parquet_par;
 import arrow_ipc;
 import storage_sim;
 
@@ -226,13 +227,13 @@ fn main() {
     let thresh: u32 = 50000
     var pruned_rgs: i64 = 0
     var kept_rgs: i64[>..] = []
-    var raw_chunks: u8[>..] = []
+    var read_offs: i64[>..] = []
     var chunk_offs: i64[>..] = []
     var chunk_lens: i64[>..] = []
     var out_row_offs: i64[>..] = []
     var total_active: i64 = 0
     var bytes_read: i64 = 8 + flen
-    var cbuf: u8[>..] = []
+    var raw_off: i64 = 0
     for rgi in 0..meta.rgs.len {
         if !parquet::meta_rg_may_match_u32_gt(meta, rgi, val_ci, thresh) {
             pruned_rgs += 1
@@ -240,31 +241,24 @@ fn main() {
         }
         kept_rgs.push(rgi)
         let off, clen = parquet::meta_col_byte_span(meta, rgi, val_ci)
-        assert(storage_sim::io_ok(storage_sim::direct_read_block(dr, off, clen, cbuf)))
-        chunk_offs.push(raw_chunks.len)
+        read_offs.push(off)
+        chunk_offs.push(raw_off)
         chunk_lens.push(clen)
-        raw_chunks.append(cbuf[..])
+        raw_off += clen
         out_row_offs.push(total_active)
         total_active += meta.rgs[rgi].num_rows
         bytes_read += clen
     }
+    var raw_chunks: u8[>..] = []
+    assert(storage_sim::io_ok(storage_sim::direct_read_batch(dr, read_offs[..], chunk_lens[..], raw_chunks)))
     storage_sim::direct_close(dr)
 
-    // Decode all kept Row Groups (zero-I/O Statistics pruned 25% of RGs before touching disk!)
+    // Decode all kept Row Groups in parallel (zero-I/O Statistics pruned 25% of RGs before touching disk!)
     var active_vals: u32[>..] = []
     active_vals.resize(total_active, 0)
-    let col_null = meta.schema[val_ci].nullable
-    var local_vals: u32[>..] = []
-    for ki in 0..kept_rgs.len {
-        let rgi = kept_rgs[ki]
-        let coff = chunk_offs[ki]
-        let clen = chunk_lens[ki]
-        let roff = out_row_offs[ki]
-        let cm = meta.cols[meta.rgs[rgi].col_start + val_ci]
-        assert(parquet::decode_u32_col_chunk(raw_chunks[coff..coff + clen], cm, col_null, local_vals))
-        assert(local_vals.len == cm.num_values)
-        for r in 0..local_vals.len { active_vals[roff + r] = local_vals[r] }
-    }
+    assert(parquet_par::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
+                                              chunk_offs[..], chunk_lens[..],
+                                              out_row_offs[..], active_vals[..]))
     let pq_load_ms = (clock_ns() - t_pq0) / 1e6
     print("Gfork Streaming Parquet (DirectIoRing + Stats Prune + ZSTD): ", pq_load_ms, " ms",
           " (pruned=", pruned_rgs, "/16 RGs, kept=", kept_rgs.len, "/16, active_rows=", active_vals.len,

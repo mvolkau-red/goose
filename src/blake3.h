@@ -5,6 +5,15 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+#include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#define GS_BLAKE3_X86_AVX2 1
+#else
+#define GS_BLAKE3_X86_AVX2 0
+#endif
 
 namespace goose {
 
@@ -73,6 +82,115 @@ struct Blake3 {
             out[i + 8] = s[i + 8] ^ cv[i];
         }
     }
+
+#if GS_BLAKE3_X86_AVX2
+    static inline bool HasAvx2() {
+        static const bool cached = []() -> bool {
+#if defined(__AVX2__)
+            return true;
+#elif defined(_MSC_VER)
+            int regs[4] = { 0, 0, 0, 0 };
+            __cpuidex(regs, 0, 0);
+            if (regs[0] < 7) return false;
+            __cpuidex(regs, 1, 0);
+            // Require OSXSAVE (ECX bit 27) + AVX (ECX bit 28) and OS-enabled XMM/YMM state (XCR0[2:1] == 0b11).
+            if ((regs[2] & ((1 << 27) | (1 << 28))) != ((1 << 27) | (1 << 28))) return false;
+            if ((_xgetbv(0) & 0x6) != 0x6) return false;
+            __cpuidex(regs, 7, 0);
+            return (regs[1] & (1 << 5)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+            return __builtin_cpu_supports("avx2") != 0;
+#else
+            return false;
+#endif
+        }();
+        return cached;
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((target("avx2")))
+#endif
+    static inline __m256i RotR8x(__m256i x, int n) {
+        return _mm256_or_si256(_mm256_srli_epi32(x, n), _mm256_slli_epi32(x, 32 - n));
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((target("avx2")))
+#endif
+    static inline void G8x(__m256i &a, __m256i &b, __m256i &c, __m256i &d, __m256i mx, __m256i my) {
+        a = _mm256_add_epi32(_mm256_add_epi32(a, b), mx);
+        d = RotR8x(_mm256_xor_si256(d, a), 16);
+        c = _mm256_add_epi32(c, d);
+        b = RotR8x(_mm256_xor_si256(b, c), 12);
+        a = _mm256_add_epi32(_mm256_add_epi32(a, b), my);
+        d = RotR8x(_mm256_xor_si256(d, a), 8);
+        c = _mm256_add_epi32(c, d);
+        b = RotR8x(_mm256_xor_si256(b, c), 7);
+    }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline, target("avx2")))
+#endif
+    static void Hash8ChunksAvx2(const uint8_t *p, uint64_t base_counter, uint32_t out_cvs[8][8]) {
+        __m256i cvv[8];
+        for (int i = 0; i < 8; i++) cvv[i] = _mm256_set1_epi32((int)IV[i]);
+        uint32_t tlo[8], thi[8];
+        for (int l = 0; l < 8; l++) {
+            uint64_t c = base_counter + (uint64_t)l;
+            tlo[l] = (uint32_t)c;
+            thi[l] = (uint32_t)(c >> 32);
+        }
+        __m256i vtlo = _mm256_loadu_si256((const __m256i *)tlo);
+        __m256i vthi = _mm256_loadu_si256((const __m256i *)thi);
+        __m256i vlen = _mm256_set1_epi32(64);
+        __m256i iv0 = _mm256_set1_epi32((int)IV[0]);
+        __m256i iv1 = _mm256_set1_epi32((int)IV[1]);
+        __m256i iv2 = _mm256_set1_epi32((int)IV[2]);
+        __m256i iv3 = _mm256_set1_epi32((int)IV[3]);
+        static constexpr uint8_t kSched[7][16] = {
+            { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+            { 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8 },
+            { 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1 },
+            { 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6 },
+            { 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4 },
+            { 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7 },
+            { 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13 },
+        };
+        for (int blk = 0; blk < 16; blk++) {
+            uint32_t mw[16][8];
+            const size_t boff = (size_t)blk * 64;
+            for (int l = 0; l < 8; l++) {
+                const uint8_t *bp = p + (size_t)l * 1024 + boff;
+                for (int w = 0; w < 16; w++) mw[w][l] = Load32(bp + (size_t)w * 4);
+            }
+            __m256i m[16];
+            for (int w = 0; w < 16; w++) m[w] = _mm256_loadu_si256((const __m256i *)mw[w]);
+            __m256i s[16] = {
+                cvv[0], cvv[1], cvv[2], cvv[3], cvv[4], cvv[5], cvv[6], cvv[7],
+                iv0, iv1, iv2, iv3, vtlo, vthi, vlen,
+                _mm256_set1_epi32((int)((blk == 0 ? CHUNK_START : 0u) | (blk == 15 ? CHUNK_END : 0u)))
+            };
+            for (int r = 0; r < 7; r++) {
+                const uint8_t *sc = kSched[r];
+                G8x(s[0], s[4], s[8],  s[12], m[sc[0]],  m[sc[1]]);
+                G8x(s[1], s[5], s[9],  s[13], m[sc[2]],  m[sc[3]]);
+                G8x(s[2], s[6], s[10], s[14], m[sc[4]],  m[sc[5]]);
+                G8x(s[3], s[7], s[11], s[15], m[sc[6]],  m[sc[7]]);
+                G8x(s[0], s[5], s[10], s[15], m[sc[8]],  m[sc[9]]);
+                G8x(s[1], s[6], s[11], s[12], m[sc[10]], m[sc[11]]);
+                G8x(s[2], s[7], s[8],  s[13], m[sc[12]], m[sc[13]]);
+                G8x(s[3], s[4], s[9],  s[14], m[sc[14]], m[sc[15]]);
+            }
+            for (int i = 0; i < 8; i++) cvv[i] = _mm256_xor_si256(s[i], s[i + 8]);
+        }
+        uint32_t tmp[8][8];
+        for (int i = 0; i < 8; i++) _mm256_storeu_si256((__m256i *)tmp[i], cvv[i]);
+        for (int l = 0; l < 8; l++)
+            for (int w = 0; w < 8; w++) out_cvs[l][w] = tmp[w][l];
+    }
+#endif
 
     struct Output {
         uint32_t input_cv[8];
@@ -157,6 +275,24 @@ struct Blake3 {
                 chunk_counter = total_chunks;
                 buf_len = 0;
                 blocks_compressed = 0;
+            }
+            if (buf_len == 0 && blocks_compressed == 0 && len >= 8192) {
+#if GS_BLAKE3_X86_AVX2
+                if (HasAvx2()) {
+                    uint32_t cvs[8][8];
+                    Hash8ChunksAvx2(p, chunk_counter, cvs);
+                    int n_push = (len > 8192) ? 8 : 7;
+                    for (int l = 0; l < n_push; l++) {
+                        uint64_t total_chunks = chunk_counter + 1;
+                        PushChunkCV(cvs[l], total_chunks);
+                        chunk_counter = total_chunks;
+                    }
+                    size_t adv = (size_t)n_push * 1024;
+                    p += adv;
+                    len -= adv;
+                    continue;
+                }
+#endif
             }
             if (buf_len == 64) {
                 uint32_t words[16];

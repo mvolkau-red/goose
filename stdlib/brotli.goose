@@ -34,16 +34,57 @@ const CL_FIX_BITS: u8[6] = [2, 4, 3, 2, 2, 4];
 // Command base table indexed by `ir * 3 + cr` for explicit-distance cells (128..703).
 const CMD_BASE: u16[9] = [128, 192, 384, 256, 320, 512, 448, 576, 640];
 
+// Pre-baked O(1) lookup tables for RFC 7932 §5 insert/copy length codes (`n < 256` covers >99.5% of matches).
+// Verified exhaustively against the RFC 7932 base/extra reference loop in `test/phase37c_perf2_w2a_verify.goose`.
+const INS_CODE_LUT: u8[256] = [
+     0,  1,  2,  3,  4,  5,  6,  6,  7,  7,  8,  8,  8,  8,  9,  9,
+     9,  9, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11,
+    11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+];
+const COPY_CODE_LUT: u8[256] = [
+     0,  0,  0,  1,  2,  3,  4,  5,  6,  7,  8,  8,  9,  9, 10, 10,
+    10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13,
+    13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18,
+    18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18,
+    18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18,
+    18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18,
+    18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+];
+
 pure inline fn insert_code(n: i64) -> i64 {
-    if n < 6 { return n; }
-    var lo: i64 = 6;
+    if likely(n >= 0 && n < 256) { return INS_CODE_LUT[n]; }
+    if n < 0 { return 0; }
+    var lo: i64 = 17;
     while lo + 1 < 24 && INS_BASE[lo + 1] <= n { lo += 1; }
     return lo;
 }
 
 pure inline fn copy_code(n: i64) -> i64 {
-    if n < 10 { return n - 2; }
-    var lo: i64 = 8;
+    if likely(n >= 2 && n < 256) { return COPY_CODE_LUT[n]; }
+    if n < 2 { return 0; }
+    var lo: i64 = 19;
     while lo + 1 < 24 && COPY_BASE[lo + 1] <= n { lo += 1; }
     return lo;
 }
@@ -458,6 +499,40 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
         let ls = c.lit_start as i64;
         let le = ls + c.ins_len;
         var k = ls;
+        // 4-literal batch BitWriter: max code len is 15b, so 4 literals <= 60b -> 1 drain/4 lits!
+        while k + 4 <= le {
+            if bw.nb >= 8 { compress_core::bw_drain_bytes(bw, out); }
+            if bw.nb <= 4 {
+                let b0 = win[k] as i64;
+                let b1 = win[k + 1] as i64;
+                let b2 = win[k + 2] as i64;
+                let b3 = win[k + 3] as i64;
+                var bits = bw.bits;
+                var nb = bw.nb;
+                bits |= (lit_codes[b0] as u64) << (nb as! u64); nb += lit_lens[b0];
+                bits |= (lit_codes[b1] as u64) << (nb as! u64); nb += lit_lens[b1];
+                bits |= (lit_codes[b2] as u64) << (nb as! u64); nb += lit_lens[b2];
+                bits |= (lit_codes[b3] as u64) << (nb as! u64); nb += lit_lens[b3];
+                bw.bits = bits;
+                bw.nb = nb;
+                if bw.nb >= 32 { compress_core::bw_drain_bytes(bw, out); }
+                k += 4;
+            } else {
+                // `bw.nb` is 5..7: 3 literals * 15b <= 45b, 7 + 45 = 52 < 64.
+                let b0 = win[k] as i64;
+                let b1 = win[k + 1] as i64;
+                let b2 = win[k + 2] as i64;
+                var bits = bw.bits;
+                var nb = bw.nb;
+                bits |= (lit_codes[b0] as u64) << (nb as! u64); nb += lit_lens[b0];
+                bits |= (lit_codes[b1] as u64) << (nb as! u64); nb += lit_lens[b1];
+                bits |= (lit_codes[b2] as u64) << (nb as! u64); nb += lit_lens[b2];
+                bw.bits = bits;
+                bw.nb = nb;
+                if bw.nb >= 32 { compress_core::bw_drain_bytes(bw, out); }
+                k += 3;
+            }
+        }
         while k < le {
             let b = win[k] as i64;
             compress_core::bw_put(bw, out, lit_codes[b], lit_lens[b]);

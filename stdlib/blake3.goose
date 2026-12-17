@@ -154,8 +154,8 @@ fn parent_cv(left: const u32[8]&, right: const u32[8]&, key: const u32[8]&,
 
 // 8-way AVX2 SIMD chunk compression: processes 8 contiguous 1024-byte chunks (8 KiB)
 // in lockstep across 8 SIMD lanes (`u32[8]` per state word -> 256-bit `ymm` registers).
-// `compress_block_8x` is the single `simd fn` hot kernel (7 unrolled zero-copy schedule
-// rounds, ~1.2k AVX2 ops -> 100% L1 I-cache resident without unrolling the 16-block loop).
+// `hash_8_chunks_simd` (`simd fn`) keeps `cv0..cv7` in 256-bit registers across all 16 blocks
+// while inlining `compress_block_8x` (7 zero-copy schedule rounds).
 inline fn g_8x(va: u32[8]&, vb: u32[8]&, vc: u32[8]&, vd: u32[8]&,
                mx: const u32[8]&, my: const u32[8]&) {
     for l in 0..8 {
@@ -192,13 +192,15 @@ inline fn round_8x(v0: u32[8]&, v1: u32[8]&, v2: u32[8]&, v3: u32[8]&,
     g_8x(v3, v4, v9, v14, m14, m15);
 }
 
-simd fn compress_block_8x(cv0: u32[8]&, cv1: u32[8]&, cv2: u32[8]&, cv3: u32[8]&,
-                          cv4: u32[8]&, cv5: u32[8]&, cv6: u32[8]&, cv7: u32[8]&,
-                          t_lo: const u32[8]&, t_hi: const u32[8]&, f: u32,
-                          m0: const u32[8]&, m1: const u32[8]&, m2: const u32[8]&, m3: const u32[8]&,
-                          m4: const u32[8]&, m5: const u32[8]&, m6: const u32[8]&, m7: const u32[8]&,
-                          m8: const u32[8]&, m9: const u32[8]&, m10: const u32[8]&, m11: const u32[8]&,
-                          m12: const u32[8]&, m13: const u32[8]&, m14: const u32[8]&, m15: const u32[8]&) {
+// Inline 8-way SIMD block compressor (inlined directly into `simd fn hash_8_chunks_simd`
+// so `cv0..cv7` stay live in YMM registers across all 16 blocks with 0 per-block call overhead).
+inline fn compress_block_8x(cv0: u32[8]&, cv1: u32[8]&, cv2: u32[8]&, cv3: u32[8]&,
+                            cv4: u32[8]&, cv5: u32[8]&, cv6: u32[8]&, cv7: u32[8]&,
+                            t_lo: const u32[8]&, t_hi: const u32[8]&, f: u32,
+                            m0: const u32[8]&, m1: const u32[8]&, m2: const u32[8]&, m3: const u32[8]&,
+                            m4: const u32[8]&, m5: const u32[8]&, m6: const u32[8]&, m7: const u32[8]&,
+                            m8: const u32[8]&, m9: const u32[8]&, m10: const u32[8]&, m11: const u32[8]&,
+                            m12: const u32[8]&, m13: const u32[8]&, m14: const u32[8]&, m15: const u32[8]&) {
     var v0 = cv0;
     var v1 = cv1;
     var v2 = cv2;
@@ -243,8 +245,8 @@ simd fn compress_block_8x(cv0: u32[8]&, cv1: u32[8]&, cv2: u32[8]&, cv3: u32[8]&
     }
 }
 
-fn hash_8_chunks_simd(blk8k: const u8[:], base_counter: u64,
-                      key: const u32[8]&, flags: u32, out_cvs: u32[64]&) {
+simd fn hash_8_chunks_simd(blk8k: const u8[:], base_counter: u64,
+                           key: const u32[8]&, flags: u32, out_cvs: u32[64]&) {
     if blk8k.len < 8192 { return; }
     var cv0: u32[8] = [key[0]; 8];
     var cv1: u32[8] = [key[1]; 8];
@@ -319,6 +321,110 @@ fn hash_8_chunks_simd(blk8k: const u8[:], base_counter: u64,
     }
 }
 
+// 4-way 128-bit SIMD chunk compressor (lifts 4 KiB GforkCore cold pages, s3_dr, merkle_log, & 4..7 KiB tails!).
+inline fn g_4x(a: u32[4]&, b: u32[4]&, c: u32[4]&, d: u32[4]&, mx: const u32[4]&, my: const u32[4]&) {
+    for l in 0..4 {
+        a[l] = a[l] + b[l] + mx[l];
+        d[l] = rotr16(d[l] ^ a[l]);
+        c[l] = c[l] + d[l];
+        b[l] = rotr12(b[l] ^ c[l]);
+        a[l] = a[l] + b[l] + my[l];
+        d[l] = rotr8(d[l] ^ a[l]);
+        c[l] = c[l] + d[l];
+        b[l] = rotr7(b[l] ^ c[l]);
+    }
+}
+
+inline fn round_4x(v0: u32[4]&, v1: u32[4]&, v2: u32[4]&, v3: u32[4]&,
+                   v4: u32[4]&, v5: u32[4]&, v6: u32[4]&, v7: u32[4]&,
+                   v8: u32[4]&, v9: u32[4]&, v10: u32[4]&, v11: u32[4]&,
+                   v12: u32[4]&, v13: u32[4]&, v14: u32[4]&, v15: u32[4]&,
+                   m0: const u32[4]&, m1: const u32[4]&, m2: const u32[4]&, m3: const u32[4]&,
+                   m4: const u32[4]&, m5: const u32[4]&, m6: const u32[4]&, m7: const u32[4]&,
+                   m8: const u32[4]&, m9: const u32[4]&, m10: const u32[4]&, m11: const u32[4]&,
+                   m12: const u32[4]&, m13: const u32[4]&, m14: const u32[4]&, m15: const u32[4]&) {
+    g_4x(v0, v4, v8, v12, m0, m1);
+    g_4x(v1, v5, v9, v13, m2, m3);
+    g_4x(v2, v6, v10, v14, m4, m5);
+    g_4x(v3, v7, v11, v15, m6, m7);
+    g_4x(v0, v5, v10, v15, m8, m9);
+    g_4x(v1, v6, v11, v12, m10, m11);
+    g_4x(v2, v7, v8, v13, m12, m13);
+    g_4x(v3, v4, v9, v14, m14, m15);
+}
+
+simd fn hash_4_chunks_simd(blk4k: const u8[:], base_counter: u64,
+                           key: const u32[8]&, flags: u32, out_cvs: u32[32]&) {
+    if blk4k.len < 4096 { return; }
+    var cv0: u32[4] = [key[0]; 4];
+    var cv1: u32[4] = [key[1]; 4];
+    var cv2: u32[4] = [key[2]; 4];
+    var cv3: u32[4] = [key[3]; 4];
+    var cv4: u32[4] = [key[4]; 4];
+    var cv5: u32[4] = [key[5]; 4];
+    var cv6: u32[4] = [key[6]; 4];
+    var cv7: u32[4] = [key[7]; 4];
+    var t_lo: u32[4] = [0; 4];
+    var t_hi: u32[4] = [0; 4];
+    for l in 0..4 {
+        let c = base_counter + (l as u64);
+        t_lo[l] = (c & 0xFFFFFFFF) as! u32;
+        t_hi[l] = ((c >> 32) & 0xFFFFFFFF) as! u32;
+    }
+    var m0:  u32[4] = [0; 4]; var m1:  u32[4] = [0; 4]; var m2:  u32[4] = [0; 4]; var m3:  u32[4] = [0; 4];
+    var m4:  u32[4] = [0; 4]; var m5:  u32[4] = [0; 4]; var m6:  u32[4] = [0; 4]; var m7:  u32[4] = [0; 4];
+    var m8:  u32[4] = [0; 4]; var m9:  u32[4] = [0; 4]; var m10: u32[4] = [0; 4]; var m11: u32[4] = [0; 4];
+    var m12: u32[4] = [0; 4]; var m13: u32[4] = [0; 4]; var m14: u32[4] = [0; 4]; var m15: u32[4] = [0; 4];
+    for blk in 0..16 {
+        let boff = blk * BLOCK_LEN;
+        for l in 0..4 {
+            let p = l * CHUNK_LEN + boff;
+            m0[l]  = load_le32(blk4k, p + 0)  as! u32; m1[l]  = load_le32(blk4k, p + 4)  as! u32;
+            m2[l]  = load_le32(blk4k, p + 8)  as! u32; m3[l]  = load_le32(blk4k, p + 12) as! u32;
+            m4[l]  = load_le32(blk4k, p + 16) as! u32; m5[l]  = load_le32(blk4k, p + 20) as! u32;
+            m6[l]  = load_le32(blk4k, p + 24) as! u32; m7[l]  = load_le32(blk4k, p + 28) as! u32;
+            m8[l]  = load_le32(blk4k, p + 32) as! u32; m9[l]  = load_le32(blk4k, p + 36) as! u32;
+            m10[l] = load_le32(blk4k, p + 40) as! u32; m11[l] = load_le32(blk4k, p + 44) as! u32;
+            m12[l] = load_le32(blk4k, p + 48) as! u32; m13[l] = load_le32(blk4k, p + 52) as! u32;
+            m14[l] = load_le32(blk4k, p + 56) as! u32; m15[l] = load_le32(blk4k, p + 60) as! u32;
+        }
+        var f = flags;
+        if blk == 0 { f |= CHUNK_START; }
+        if blk == 15 { f |= CHUNK_END; }
+        var v0 = cv0; var v1 = cv1; var v2 = cv2; var v3 = cv3;
+        var v4 = cv4; var v5 = cv5; var v6 = cv6; var v7 = cv7;
+        var v8:  u32[4] = [IV0; 4]; var v9:  u32[4] = [IV1; 4];
+        var v10: u32[4] = [IV2; 4]; var v11: u32[4] = [IV3; 4];
+        var v12 = t_lo; var v13 = t_hi; var v14: u32[4] = [64; 4]; var v15: u32[4] = [f; 4];
+        round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+                 m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+        round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+                 m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8);
+        round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+                 m3, m4, m10, m12, m13, m2, m7, m14, m6, m5, m9, m0, m11, m15, m8, m1);
+        round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+                 m10, m7, m12, m9, m14, m3, m13, m15, m4, m0, m11, m2, m5, m8, m1, m6);
+        round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+                 m12, m13, m9, m11, m15, m10, m14, m8, m7, m2, m5, m3, m0, m1, m6, m4);
+        round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+                 m9, m14, m11, m5, m8, m12, m15, m1, m13, m3, m0, m10, m2, m6, m4, m7);
+        round_4x(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+                 m11, m15, m5, m0, m1, m9, m8, m6, m14, m10, m2, m12, m3, m4, m7, m13);
+        for l in 0..4 {
+            cv0[l] = v0[l] ^ v8[l];   cv1[l] = v1[l] ^ v9[l];
+            cv2[l] = v2[l] ^ v10[l];  cv3[l] = v3[l] ^ v11[l];
+            cv4[l] = v4[l] ^ v12[l];  cv5[l] = v5[l] ^ v13[l];
+            cv6[l] = v6[l] ^ v14[l];  cv7[l] = v7[l] ^ v15[l];
+        }
+    }
+    for l in 0..4 {
+        out_cvs[l * 8 + 0] = cv0[l]; out_cvs[l * 8 + 1] = cv1[l];
+        out_cvs[l * 8 + 2] = cv2[l]; out_cvs[l * 8 + 3] = cv3[l];
+        out_cvs[l * 8 + 4] = cv4[l]; out_cvs[l * 8 + 5] = cv5[l];
+        out_cvs[l * 8 + 6] = cv6[l]; out_cvs[l * 8 + 7] = cv7[l];
+    }
+}
+
 struct Hasher {
     key:           u32[8]   = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7],
     flags:         u32      = 0,
@@ -388,6 +494,18 @@ fn update(h: Hasher&, input: const u8[:]) {
             var lane_cv: u32[8] = [0; 8];
             for l in 0..n_push {
                 for w in 0..8 { lane_cv[w] = cvs[l * 8 + w]; }
+                push_chunk_cv(h, lane_cv);
+            }
+            off += n_push * CHUNK_LEN;
+            continue;
+        }
+        if h.buf_len == 0 && (n - off) >= 4 * CHUNK_LEN {
+            var cvs4: u32[32] = [0; 32];
+            hash_4_chunks_simd(input[off..off + 4 * CHUNK_LEN], h.chunk_counter, h.key, h.flags, cvs4);
+            let n_push = if (n - off) > 4 * CHUNK_LEN { 4 } else { 3 };
+            var lane_cv: u32[8] = [0; 8];
+            for l in 0..n_push {
+                for w in 0..8 { lane_cv[w] = cvs4[l * 8 + w]; }
                 push_chunk_cv(h, lane_cv);
             }
             off += n_push * CHUNK_LEN;
