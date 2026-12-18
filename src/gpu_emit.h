@@ -2,6 +2,10 @@
 // & GLSL 450 (cute_spirv) Lowering + Z3-Verified `@monoid(id)` Workgroup Tree Reduction.
 #pragma once
 
+#include "shaderc.h"
+#include "gpu_wgsl.h"
+#include "gfx_blob.h"
+
 namespace goose {
 
 // Verifies that every live `#gpu::kernel` is 100% `abortfree` (0 unproven bounds/slice
@@ -3051,6 +3055,33 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
                 d.where = LocOf(rq.call_line);
                 d.message = cat("gpu_spirv(`", rq.spec->sf->qname, "`): ", e.msg);
                 ast.Report(d);
+            }
+        } else if (rq.kind == Ast::GpuEmitReq::WGSL) {
+            auto key = cas::KeyHex2("wgsl", cat(CompilerVersion(), "|v1|", rq.block_x, ",", rq.block_y, ",",
+                                                rq.block_z, "|", rq.smem_max),
+                                    hasher.HashFnSpec(rq.spec));
+            string cached;
+            if (cas::Get(key, cached, "wgsl") && !cached.empty()) {
+                ast.shaders[rq.key] = std::move(cached);
+                continue;
+            }
+            gpu_detail::GlslEmitter em(ast);
+            auto glsl = em.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z);
+            if (em.bad) continue;
+            auto path = cat(rq.spec->sf->name, ".comp");
+            auto wr = gs_shaderc_compile_wgsl(glsl.c_str(), path.c_str(), GS_GFX_STAGE_COMPUTE);
+            if (wr.error || !wr.blob) {
+                Diagnostic d;
+                d.where = LocOf(rq.call_line);
+                d.message = cat("gpu_wgsl(`", rq.spec->sf->qname, "`): ",
+                                wr.error ? wr.error : "empty WGSL output");
+                gs_shaderc_free(&wr);
+                ast.Report(d);
+            } else {
+                string wgsl((const char *)wr.blob, wr.size);
+                gs_shaderc_free(&wr);
+                if (!wgsl.empty()) cas::Put(key, wgsl, "wgsl");
+                ast.shaders[rq.key] = std::move(wgsl);
             }
         } else if (rq.kind == Ast::GpuEmitReq::REDUCE_PTX) {
             auto it = ast.proved_monoids.find(rq.spec);

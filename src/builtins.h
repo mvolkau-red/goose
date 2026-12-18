@@ -124,6 +124,7 @@ inline int RecvKindOf(TypeExpr *t) {
     F(B_GPU_PTX,          "gpu_ptx",          1,  1,   "",   "",  0,              "",            0) \
     F(B_GPU_GLSL,         "gpu_glsl",         1,  1,   "",   "",  0,              "",            0) \
     F(B_GPU_SPIRV,        "gpu_spirv",        1,  1,   "",   "",  0,              "",            0) \
+    F(B_GPU_WGSL,         "gpu_wgsl",         1,  1,   "",   "",  0,              "",            0) \
     F(B_GPU_REDUCE_PTX,   "gpu_reduce_ptx",   1,  2,   "",   "",  0,              "",            0) \
     F(B_GPU_BUNDLE,       "gpu_bundle",       1,  2,   "",   "",  0,              "",            0) \
     F(B_CT_BAKE,          "__ct_bake",        1,  1,   "",   "",  0,              "",            0) \
@@ -246,6 +247,7 @@ inline constexpr BuiltinDoc builtindocs[] = {
     { B_GPU_PTX, "gpu_ptx(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `#gpu::kernel` function directly to PTX 6.0 (`sm_61`) as static `const u8[:]`." },
     { B_GPU_GLSL, "gpu_glsl(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `#gpu::kernel` function directly to GLSL 450 compute shader source as static `const u8[:]`." },
     { B_GPU_SPIRV, "gpu_spirv(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `#gpu::kernel` function via GLSL 450 and vendored `cute_spirv` to a portable SPIR-V/MSL/HLSL shader blob." },
+    { B_GPU_WGSL, "gpu_wgsl(kernel_fn) -> const u8[:]", "Compiles a proven `abortfree` `#gpu::kernel` function via GLSL 450 and vendored `cute_spirv` (`emit_wgsl`) directly to WebGPU WGSL source as static `const u8[:]`." },
     { B_GPU_REDUCE_PTX, "gpu_reduce_ptx(monoid_fn) -> const u8[:]\ngpu_reduce_ptx(monoid_fn, block_x: i64) -> const u8[:]", "Compiles a Z3-verified `@monoid(id)` pure binary combiner into a deterministic two-level shared-memory tree reduction PTX 6.0 kernel." },
     { B_GPU_BUNDLE, "gpu_bundle(kernel_or_monoid_fn) -> const u8[:]\ngpu_bundle(monoid_fn, block_x: i64) -> const u8[:]", "Compiles a verified `#gpu::kernel` or `@monoid(id)` reducer into a single portable `GBDL` bundle containing PTX 6.0, SPIR-V/MSL/HLSL (`GSHD`), and unified host argument metadata." },
     { B_CT_BAKE, "__ct_bake(v)", "Internal: what a `#run` value's program does with the value: hands its bytes to the compiler (docs/goose_spec.md 11.4)." },

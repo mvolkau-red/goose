@@ -99,7 +99,7 @@ inline bool StatesEqual(const StateMap &a, const StateMap &b) {
 
 }  // namespace query_detail
 
-inline int RunQueryValidity(Ast &ast, const string &fn_pat, const string &sources_csv,
+int RunQueryValidity(Ast &ast, const string &fn_pat, const string &sources_csv,
                             const string &invalidators_csv, const string &fmt, FILE *out) {
     using namespace query_detail;
     auto sources = SplitCsv(sources_csv);
@@ -429,7 +429,7 @@ inline int RunQueryValidity(Ast &ast, const string &fn_pat, const string &source
 
 // Stage 36B: `goose query effects <file> <Fn|*> [--require noalloc,noblock,nopanic,nosuspend,...]`
 // Reports transitive Axiom A3 effects per matching function with exact blame chains.
-inline int RunQueryEffects(Ast &ast, const Purity &purity,
+int RunQueryEffects(Ast &ast, const Purity &purity,
                            const string &fn_pat, const string &req_csv,
                            const string &fmt, FILE *out) {
     using namespace query_detail;
@@ -547,7 +547,7 @@ inline int RunQueryEffects(Ast &ast, const Purity &purity,
 }
 
 // Stage 36B: `goose query cache [<file.goose>]` — inspects unified BLAKE3-256 CAS state & per-fn keys.
-inline int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FILE *out) {
+int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FILE *out) {
     using namespace query_detail;
     auto base = cas::BaseDir();
     uint64_t total_objs = 0, total_bytes = 0;

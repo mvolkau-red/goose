@@ -6,20 +6,6 @@
 // everything the program is made of, so that an unchanged one is not run again.
 #pragma once
 
-struct ComptimeTraceEntry {
-    string label;
-    double ms = 0.0;
-    int64_t rss_mb = 0;
-    const char *mode = "jit";   // "jit", "native", "cached"
-    int rc = 0;
-};
-
-struct ComptimeStats {
-    int runs = 0, hits = 0, pure = 0;   // pure: runs and hits whose generator is a pure fn (purity.h)
-    double ms = 0;
-    vector<ComptimeTraceEntry> trace_entries;
-};
-
 inline void RecordComptimeTrace(ComptimeStats *st, bool trace, const string &label, double ms,
                                 const char *mode, int rc = 0, int64_t rss_mb_override = -1) {
     if (!trace || !st) return;
@@ -49,7 +35,7 @@ inline string SanitizeComptimeLabel(const string &raw) {
     return out;
 }
 
-inline void PrintComptimeTraceSummary(const ComptimeStats &st) {
+void PrintComptimeTraceSummary(const ComptimeStats &st) {
     if (st.trace_entries.empty()) return;
     auto sorted = st.trace_entries;
     std::stable_sort(sorted.begin(), sorted.end(),
@@ -75,26 +61,6 @@ inline void PrintComptimeTraceSummary(const ComptimeStats &st) {
     }
     fflush(stderr);
 }
-
-struct ComptimeEnv {
-    vector<string> stdlibdirs;
-    string exe;
-    string dumpdir;              // --dump-comptime: where each run's text is written, else beside the file.
-    ComptimeStats *stats = nullptr;
-    Ast *outer = nullptr;        // The program being parsed: where errors, warnings and nested runs go.
-    double limit = 0;            // CPU seconds a run may use; 0 for unlimited (CLI default).
-    int64_t steps = 0;           // --comptime-steps: deterministic tick limit (0 = wall-clock only).
-    bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
-    bool strict = false;         // --comptime-strict: a read of a file no #import_file declares is an error.
-    // --comptime-pure: a generator may call only pure functions and the compiler's hooks
-    // (comptime.emit, decls, fail). It reads no file and the clock, so the cache key is complete.
-    bool pureonly = false;
-    int64_t mem_mb = -1;         // --comptime-mem: RSS cap in MiB (-1 = auto 80% host RAM, 0 = unlimited).
-    int64_t stack_depth = 4096;  // --comptime-stack-depth: call-depth infinite-recursion cap (0 = unlimited).
-    bool trace = false;          // --comptime-trace: print start/progress/done lines to stderr.
-    bool native_opt = false;     // --comptime-opt: run #check #run as cached native --release binary.
-    map<string, string> *stale_fallback = nullptr; // LSP last-good `#insert #run` cache (prevents vanishing symbols mid-edit).
-};
 
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
                  DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE,
@@ -642,12 +608,12 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
     }
 }
 
-inline uint64_t ComptimeHash(uint64_t h, string_view s) {
+uint64_t ComptimeHash(uint64_t h, string_view s) {
     for (auto c : s) h = (h ^ (uint8_t)c) * 1099511628211ull;
     return h;
 }
 
-inline string ComptimeHashHex(string_view text) {
+string ComptimeHashHex(string_view text) {
     return Blake3::HashHex(text);
 }
 
@@ -723,7 +689,7 @@ inline string HashDeclTableSemantic(const ComptimeDecl &dt, uint64_t mask) {
 // Fast lexical import-graph hasher (runs BEFORE ParseProgram so warm cache hits cost <0.2 ms).
 // Returns false if any `from <pkg>`, `#import`/`#if`/`#run`/`#insert`/`#platform`/`#include`,
 // `embed_file`/`embed_shader`, raw/triple-quoted string, or `goose.toml` is encountered.
-inline bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const string &dir,
+bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const string &dir,
                                     const vector<string> &stdlibdirs, const string &exedir,
                                     string &out_hex) {
     {
@@ -1191,7 +1157,7 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
 
 // The text the #run `rq` emits, called by the parser with the file's name for it in
 // `name`, which a dump may change. Throws a CompileError with what went wrong.
-inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env) {
+string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env) {
     auto t0 = chrono::steady_clock::now();
     auto dir = DirOf(rq.origin);
     auto vpath = cat(dir, PathStem(rq.file), "#run", rq.nth, ".goose");
@@ -1462,7 +1428,7 @@ inline string RunComptime(Ast::ComptimeRequest &rq, string &name, const Comptime
 // changed, declares nothing. The editor runs no program.
 // Batched single-JIT execution for `#run` value expressions (and automatic pure-const baking)
 // sharing the same file/import context: 1 parse + 1 typecheck + 1 TinyCC compile instead of K.
-inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env) {
+void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env) {
     if (items.empty()) return;
     vector<ComptimeInputs> resolved(items.size());
     vector<string> cache_entries(items.size());
@@ -1727,7 +1693,7 @@ inline void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEn
 
 // Evaluates all typed/structural/standalone Stage-0 `@expr` & `@!expr` notes in one cached
 // TinyCC batch run, populating `ast.eval_notes` and `ast.eval_note_fields` before `#platform entry`.
-inline void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env) {
+void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env) {
     struct Cand {
         string owner;
         string name;
@@ -2665,7 +2631,7 @@ inline string HashPureClosureSemantic(Ast &ast, ast_hash::AstSemanticHasher &has
 
 // Runs all `#const_check pure fn` call sites (and `<ns>::check_segments` for
 // `<ns>::from_interpolation`) in one batched, per-site semantic-closure CAS TinyCC JIT pass.
-inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
+void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
     const auto &stdlibdirs = env.stdlibdirs;
     const auto &exe = env.exe;
     double limit = env.limit;
@@ -2871,7 +2837,7 @@ inline void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
 
 // Runs all top-level `expect <expr>;` and `@expect pure fn` checks in one batched,
 // per-definition semantic-closure CAS TinyCC JIT pass.
-inline int RunExpects(Ast &ast, const ComptimeEnv &env) {
+int RunExpects(Ast &ast, const ComptimeEnv &env) {
     const auto &stdlibdirs = env.stdlibdirs;
     const auto &exe = env.exe;
     double limit = env.limit;
@@ -3008,8 +2974,8 @@ inline string UnescapeDirectiveField(string_view s) {
 //   WRAP_FN\t<fn_qname>\t<escaped_before>\t<escaped_after>
 //   REGISTER_MUTANT\t<fn_qname>\t<id>\t<escaped_guard>\t<escaped_stmt>
 // Returns true if any contract or instrumentation AST edit was applied (max 1 bounded re-check).
-inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
-                               bool frozen = false, set<size_t> *mutated_checks = nullptr) {
+bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
+                        bool frozen, set<size_t> *mutated_checks) {
     bool need_recheck = false;
     auto find_file_idx = [&](const string &f) -> int {
         for (size_t i = 0; i < ast.sources.size(); i++)
@@ -3734,8 +3700,8 @@ inline bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv
 // collects byte/line `SourceEdit`s (`EDIT_BYTES` / `EDIT_LINES`), rejects overlapping
 // ranges, applies edits in reverse offset order, and formats every modified file via
 // `goose format` (`Format`). Returns 0 on success, 1 on error or `--check` drift.
-inline int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path,
-                      const ComptimeEnv &env, bool check_only, FILE *msgs) {
+int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path,
+               const ComptimeEnv &env, bool check_only, FILE *msgs) {
     Ast sub;
     sub.cttick = true;
     sub.ctsteps = env.steps;

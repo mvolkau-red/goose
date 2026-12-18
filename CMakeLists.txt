@@ -29,6 +29,7 @@ set(goose_core_tu_sources
     src/tu_cg_stmts.cpp
     src/tu_cg_nodes.cpp
     src/tu_cg_emit.cpp
+    src/tu_comptime.cpp
 )
 
 set(goose_headers
@@ -90,6 +91,7 @@ set(goose_headers
     src/bce.h
     src/par.h
     src/audit.h
+    src/comptime_iface.h
     src/comptime.h
     src/purity.h
     src/propgen.h
@@ -192,7 +194,7 @@ endif()
 # The shader compiler behind embed_shader: third-party C (third_party/
 # cute_spirv), always built, so a gfx program typechecks and emits the same C
 # with or without SDL.
-add_library(goose_shaderc STATIC src/shaderc.c src/shaderc.h src/gfx_blob.h)
+add_library(goose_shaderc STATIC src/shaderc.c src/gpu_wgsl.c src/shaderc.h src/gfx_blob.h)
 target_include_directories(goose_shaderc PRIVATE third_party/cute_spirv)
 if(MSVC)
     # ckit.h uses typeof and C11 atomics, which MSVC has only in its latest C

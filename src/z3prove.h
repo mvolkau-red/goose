@@ -1031,8 +1031,11 @@ struct ContractProver {
         function<void(Node *)> walk = [&](Node *x) {
             if (found || !x) return;
             if (SealedInvInst(x->exprtype)) { found = true; return; }
+            if (auto vd = Is<VarDecl>(x)) {
+                for (auto d : vd->defs) if (d && SealedInvInst(d->type)) { found = true; return; }
+            }
             if (auto sl = AsStructLit(x); sl && sl->sinst && !sl->sinst->invariants.empty()) { found = true; return; }
-            x->Children(walk);
+            RunChildren(x, walk);
         };
         if (sp->body) walk(sp->body);
         return found;
@@ -1263,14 +1266,15 @@ struct ContractProver {
             // Collect mutators/constructors inlined by -O1 into live callers so Pass 1 still verifies them!
             function<void(Node *)> find_inlined = [&](Node *x) {
                 if (!x) return;
-                if (auto ib = Is<InlineBlock>(x); ib && ib->spec && ib->spec->sf && ib->spec->body) {
+                if (auto ib = Is<InlineBlock>(x); ib && ib->spec && ib->spec->sf && ib->spec->body &&
+                    SpUsesSealedInv(ib->spec)) {
                     for (auto si : ast.structinsts)
                         if (si && !si->invariants.empty() && MayMutateSealed(si->st, ib->spec->sf)) {
                             inlined_muts.insert(ib->spec);
                             break;
                         }
                 }
-                x->Children(find_inlined);
+                RunChildren(x, find_inlined);
             };
             for (auto sp : ast.fnspecs)
                 if (sp && sp->live && sp->body) find_inlined(sp->body);

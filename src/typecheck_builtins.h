@@ -241,6 +241,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         case B_GPU_PTX:
         case B_GPU_GLSL:
         case B_GPU_SPIRV:
+        case B_GPU_WGSL:
         case B_GPU_REDUCE_PTX:
         case B_GPU_BUNDLE: {
             auto fid = Is<Ident>(args[0]);
@@ -277,6 +278,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             if (c->builtin == B_GPU_PTX) req.kind = Ast::GpuEmitReq::PTX;
             else if (c->builtin == B_GPU_GLSL) req.kind = Ast::GpuEmitReq::GLSL;
             else if (c->builtin == B_GPU_SPIRV) req.kind = Ast::GpuEmitReq::SPIRV;
+            else if (c->builtin == B_GPU_WGSL) req.kind = Ast::GpuEmitReq::WGSL;
             else if (c->builtin == B_GPU_BUNDLE) req.kind = Ast::GpuEmitReq::BUNDLE;
             else req.kind = Ast::GpuEmitReq::REDUCE_PTX;
             if (is_reduce) {

@@ -3690,7 +3690,7 @@ struct Ast {
     // Phase 28B/28C: verified GPU kernel emission requests, Z3-proved @monoid
     // combiners, and `--verdict` GPU proof summary.
     struct GpuEmitReq {
-        enum Kind { PTX, GLSL, SPIRV, REDUCE_PTX, BUNDLE } kind = PTX;
+        enum Kind { PTX, GLSL, SPIRV, WGSL, REDUCE_PTX, BUNDLE } kind = PTX;
         FnSpec *spec = nullptr;
         string key;         // Pointer-stable key in `shaders`.
         int block_x = 256, block_y = 1, block_z = 1;

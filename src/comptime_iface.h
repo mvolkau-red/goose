@@ -1,0 +1,66 @@
+// Goose compiler — thin interface header for compile-time execution & query driver
+// (Phase 39 Step 0: decouples `src/main.cpp` from 4.5k-LOC `comptime.h` + `query.h`).
+#pragma once
+
+namespace goose {
+
+struct ComptimeTraceEntry {
+    string label;
+    double ms = 0.0;
+    int64_t rss_mb = 0;
+    const char *mode = "jit";   // "jit", "native", "cached"
+    int rc = 0;
+};
+
+struct ComptimeStats {
+    int runs = 0, hits = 0, pure = 0;   // pure: runs and hits whose generator is a pure fn (purity.h)
+    double ms = 0;
+    vector<ComptimeTraceEntry> trace_entries;
+};
+
+struct ComptimeEnv {
+    vector<string> stdlibdirs;
+    string exe;
+    string dumpdir;              // --dump-comptime: where each run's text is written, else beside the file.
+    ComptimeStats *stats = nullptr;
+    Ast *outer = nullptr;        // The program being parsed: where errors, warnings and nested runs go.
+    double limit = 0;            // CPU seconds a run may use; 0 for unlimited (CLI default).
+    int64_t steps = 0;           // --comptime-steps: deterministic tick limit (0 = wall-clock only).
+    bool cacheonly = false;      // The editor's: use a result that is kept, run nothing.
+    bool strict = false;         // --comptime-strict: a read of a file no #import_file declares is an error.
+    // --comptime-pure: a generator may call only pure functions and the compiler's hooks
+    // (comptime.emit, decls, fail). It reads no file and the clock, so the cache key is complete.
+    bool pureonly = false;
+    int64_t mem_mb = -1;         // --comptime-mem: RSS cap in MiB (-1 = auto 80% host RAM, 0 = unlimited).
+    int64_t stack_depth = 4096;  // --comptime-stack-depth: call-depth infinite-recursion cap (0 = unlimited).
+    bool trace = false;          // --comptime-trace: print start/progress/done lines to stderr.
+    bool native_opt = false;     // --comptime-opt: run #check #run as cached native --release binary.
+    map<string, string> *stale_fallback = nullptr; // LSP last-good `#insert #run` cache (prevents vanishing symbols mid-edit).
+};
+
+void PrintComptimeTraceSummary(const ComptimeStats &st);
+uint64_t ComptimeHash(uint64_t h, string_view s);
+string ComptimeHashHex(string_view text);
+bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const string &dir,
+                             const vector<string> &stdlibdirs, const string &exedir,
+                             string &out_hex);
+void EvaluateComptimeNotes(Ast &ast, const ComptimeEnv &env);
+string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env);
+void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env);
+void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
+                           map<string, string> *stale_fallback = nullptr);
+void RunConstChecks(Ast &ast, const ComptimeEnv &env);
+int RunExpects(Ast &ast, const ComptimeEnv &env);
+bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
+                        bool frozen = false, set<size_t> *mutated_checks = nullptr);
+int RunCodemod(Ast &ast, const Purity &purity, const string &codemod_path,
+               const ComptimeEnv &env, bool check_only, FILE *msgs);
+
+int RunQueryValidity(Ast &ast, const string &fn_pat, const string &sources_csv,
+                     const string &invalidators_csv, const string &fmt, FILE *out);
+int RunQueryEffects(Ast &ast, const Purity &purity,
+                    const string &fn_pat, const string &req_csv,
+                    const string &fmt, FILE *out);
+int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FILE *out);
+
+}  // namespace goose

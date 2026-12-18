@@ -543,7 +543,10 @@ struct Builder {
             // GCC GIMPLE LTO and wild do not support cross-linker LTO bitcode; fall back to default linker.
             if (!tc.ldflag.empty() && !(!opts.lto.empty() && (IsGcc() || tc.ldflag == "-fuse-ld=wild")))
                 argv.push_back(tc.ldflag);
-            if (TargetOs() == "linux" && opts.fast) argv.push_back("-Wl,--no-eh-frame-hdr");
+            if (TargetOs() == "linux" && opts.fast) {
+                argv.push_back("-Wl,--no-eh-frame-hdr");
+                if (!opts.shared) argv.push_back("-no-pie");
+            }
             if (IsWasm()) {
                 // Raise C shadow stack to 1 MiB (and place below .data/.bss on toolchains supporting --stack-first).
                 if (tc.name == "zig") argv.push_back("-Wl,-z,stack-size=1048576");
