@@ -5,6 +5,6 @@
 // `import merkle_log;`, or `import gfork_cluster;` all resolve transparently with 0 native-C build cost.
 namespace gfork_cluster;
 
-import gfork_vsr, gfork_2pc, gfork_wire, merkle_log, learner, shard_router, s3_dr, gfork_stream, sidecar;
+import gfork_vsr, gfork_2pc, gfork_wire, merkle_log, learner, shard_router, s3_dr, gfork_stream, sidecar, flow;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";

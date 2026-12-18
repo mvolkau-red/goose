@@ -619,9 +619,12 @@ fn kv_recover<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Si
 }
 
 // Shared WAL space guard used by EVERY durable write path (put, del, cursor, 2PC intent/apply).
-fn kv_ensure_wal_space<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+fn kv_ensure_wal_space<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          need_bytes: i64 = 4096) -> bool {
     if kv.cfg.durability == Durability.Volatile { return true; }
-    if (core.wal_tail_off as i64) + 4096 <= gfork_core::effective_wal_cap(core) { return true; }
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if need_bytes <= 0 || need_bytes > wal_cap { return false; }
+    if (core.wal_tail_off as i64) + need_bytes <= wal_cap { return true; }
     if !kv_flush_cold(kv, core, dev, s, false) { return false; }
     return gfork_core::rotate_wal(core, dev, s);
 }
@@ -665,7 +668,12 @@ fn kv_put<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
         kv.global_lsn += 1;
         lsn = kv.global_lsn;
     } else {
-        if !kv_ensure_wal_space(kv, core, dev, s) { return 0, false; }
+        let fbytes = gfork_core::WAL_REC_HDR + key.len + val.len;
+        if key.len > 65535 || fbytes > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR {
+            return 0, false;
+        }
+        let need_bytes = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + fbytes);
+        if !kv_ensure_wal_space(kv, core, dev, s, need_bytes) { return 0, false; }
         let tid = kv_table_id(sid);
         let clsn, ok = gfork_core::put(core, dev, s, tid, key, val, kv.lamport_ts + 1);
         if !ok { return 0, false; }
@@ -700,7 +708,10 @@ fn kv_del<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, 
         kv.global_lsn += 1;
         lsn = kv.global_lsn;
     } else {
-        if !kv_ensure_wal_space(kv, core, dev, s) { return 0, false; }
+        let fbytes = gfork_core::WAL_REC_HDR + key.len;
+        if key.len > 65535 { return 0, false; }
+        let need_bytes = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + fbytes);
+        if !kv_ensure_wal_space(kv, core, dev, s, need_bytes) { return 0, false; }
         let tid = kv_table_id(sid);
         let clsn, ok = gfork_core::del(core, dev, s, tid, key, kv.lamport_ts + 1);
         if !ok { return 0, false; }
@@ -754,22 +765,28 @@ fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: si
         for wi in 0..core.n_workers {
             if core.w_heads[wi].val != core.w_tails[wi].val { return 0, false; }
         }
-        let max_rec = gfork_core::PAGE_SIZE - gfork_core::WAL_PAGE_HDR;
+        let max_rec = gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR;
         var cur_used = gfork_core::WAL_PAGE_HDR;
-        var n_pages: i64 = 1;
+        var needed_bytes: i64 = 0;
         for op in batch.ops {
             let vlen = if op.is_del { 0 } else { op.val_len };
-            if op.key_len > 65535 || gfork_core::WAL_REC_HDR + op.key_len + vlen > max_rec {
+            let fbytes = gfork_core::WAL_REC_HDR + op.key_len + vlen;
+            if op.key_len > 65535 || fbytes > max_rec {
                 return 0, false;
             }
-            let fbytes = gfork_core::WAL_REC_HDR + op.key_len + vlen;
-            if cur_used + fbytes > gfork_core::PAGE_SIZE {
-                n_pages += 1;
+            if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + fbytes > gfork_core::PAGE_SIZE {
+                needed_bytes += gfork_core::align_page_up(cur_used);
                 cur_used = gfork_core::WAL_PAGE_HDR;
             }
             cur_used += fbytes;
+            if cur_used > gfork_core::PAGE_SIZE {
+                needed_bytes += gfork_core::align_page_up(cur_used);
+                cur_used = gfork_core::WAL_PAGE_HDR;
+            }
         }
-        let needed_bytes = n_pages * gfork_core::PAGE_SIZE;
+        if cur_used > gfork_core::WAL_PAGE_HDR {
+            needed_bytes += gfork_core::align_page_up(cur_used);
+        }
         let wal_cap = gfork_core::effective_wal_cap(core);
         if needed_bytes > wal_cap { return 0, false; }
         if (core.wal_tail_off as i64) + needed_bytes > wal_cap {

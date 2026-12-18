@@ -164,7 +164,8 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
 fn learner_pull_sim<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
                        dev: D&, s: sim::Sim&,
                        primary_core: const gfork_core::GforkCore&) -> LearnerPullStatus, i64 {
-    if lr.applied_lsn < primary_core.wal_archive_base_lsn {
+    if lr.applied_lsn < primary_core.wal_archive_base_lsn ||
+       (primary_core.wal_archive_base_crc != 0 && lr.wal_base_lsn != primary_core.wal_archive_base_lsn) {
         lr.resyncs += 1;
         return LearnerPullStatus.NeedResync, 0;
     }
@@ -240,7 +241,7 @@ fn learner_resync_from_core<DP, DL>(lr: WalLearner&, kv: gfork_kv::GforkKV&, cor
     }
     // Pre-validate primary's current WAL archive up to `target_lsn` BEFORE mutating learner state.
     var new_pos: i64 = 0;
-    var new_crc: u32 = 0;
+    var new_crc: u32 = primary_core.wal_archive_base_crc;
     while new_pos < primary_core.wal_archive.len {
         let fr = gfork_core::decode_wal_frame(primary_core.wal_archive[new_pos..], new_crc);
         if !fr.ok || fr.total_len <= 0 { return false; }
@@ -367,6 +368,7 @@ fn learner_broadcast_shared(primary_core: const gfork_core::GforkCore&,
                             worker_tids: const i64[:]) -> i64 {
     if worker_tids.len == 0 { return 0; }
     if from_base_lsn != primary_core.wal_archive_base_lsn {
+        if primary_core.wal_archive_base_crc != 0 { return 0; }
         from_base_lsn = primary_core.wal_archive_base_lsn;
         from_pos = 0;
     }

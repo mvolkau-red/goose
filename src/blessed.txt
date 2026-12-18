@@ -28,4 +28,6 @@ shard_router   gfork_cluster  ./packages/gfork_cluster      local
 s3_dr          gfork_cluster  ./packages/gfork_cluster      local
 gfork_stream   gfork_cluster  ./packages/gfork_cluster      local
 sidecar        gfork_cluster  ./packages/gfork_cluster      local
+flow           gfork_cluster  ./packages/gfork_cluster      local
+gfork_ledger   gfork_ledger   ./packages/gfork_ledger       local
 gfork_tla      gfork_tla      ./packages/gfork_tla          local

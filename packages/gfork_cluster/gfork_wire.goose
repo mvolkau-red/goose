@@ -15,8 +15,8 @@ const WIRE_MAGIC:     u16 = 0x474B; // "GK"
 const REQ_HDR_BYTES:  i64 = 16;
 const RESP_HDR_BYTES: i64 = 20;
 const MAX_WIRE_KEY:   i64 = 65536;
-const MAX_WIRE_VAL:   i64 = 65536;
-const MAX_RX_BUF:     i64 = 1048576;
+const MAX_WIRE_VAL:   i64 = 4259916; // 4 MiB + 64 KiB key + 76 B VSR2 header so OP_VSR_MSG carries max VSR2 frames
+const MAX_RX_BUF:     i64 = 4325468; // REQ_HDR_BYTES (16) + MAX_WIRE_KEY (65536) + MAX_WIRE_VAL (4259916)
 const I64_MAX:        i64 = 9223372036854775807;
 
 const OP_PING:       u8 = 1;
@@ -263,7 +263,8 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             let from_lsn = binary::u64le(key, 0);
             let from_pos = binary::u64le(key, 8) as i64;
             let req_base = binary::u64le(key, 16);
-            if from_lsn < core.wal_archive_base_lsn {
+            if from_lsn < core.wal_archive_base_lsn ||
+               (core.wal_archive_base_crc != 0 && req_base != core.wal_archive_base_lsn) {
                 encode_resp(ST_ERR, req_id, core.wal_archive_base_lsn, "NEED_RESYNC", tx);
                 continue;
             }

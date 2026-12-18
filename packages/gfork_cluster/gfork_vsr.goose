@@ -104,6 +104,7 @@ pure fn primary_of(view: u64, n_replicas: i64) -> i64 {
 struct VsrOp {
     op_no:        u64  = 0,
     view:         u64  = 0,
+    commit_ts:    u64  = 0, // Stage 39A Ceiling 5: strictly monotonic primary-assigned commit timestamp
     schema_ver:   u32  = 1,
     is_fence:     bool = false,
     target_ver:   u32  = 1,
@@ -125,6 +126,7 @@ struct VsrMsg {
     last_normal_view: u64        = 0,
     op_no:            u64        = 0,
     commit_no:        u64        = 0,
+    commit_ts:        u64        = 0, // Stage 39A Ceiling 5: strictly monotonic batch/op timestamp
     schema_ver:       u32        = 1,
     is_fence:         bool       = false,
     target_ver:       u32        = 1,
@@ -219,6 +221,10 @@ root struct VsrReplica {
     state:                  VsrLogState         = VsrLogState {},
     last_normal_view:       u64                 = 0,
     applied_no:             u64                 = 0,
+    log_base_op:            u64                 = 0, // Stage 39A Ceiling 4: compacted prefix floor (`ops[i]` holds `op_no = log_base_op + i + 1`)
+    log_base_crc:           u32                 = 0, // CRC32C at `log_base_op` (restored on rollback to `keep == 0`)
+    log_base_commit_ts:     u64                 = 0, // Max `commit_ts` across compacted prefix (restored on rollback)
+    last_commit_ts:         u64                 = 0, // Stage 39A Ceiling 5: strictly monotonic commit_ts watermark
     last_crc:               u32                 = 0,
     last_heartbeat_mono:    time::MonoNs        = time::MonoNs { ns: 0 },
     view_change_timeout_ms: i64                 = 500,
@@ -257,6 +263,10 @@ fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32
     r.state = VsrLogState {};
     r.last_normal_view = 0;
     r.applied_no = 0;
+    r.log_base_op = 0;
+    r.log_base_crc = 0;
+    r.log_base_commit_ts = 0;
+    r.last_commit_ts = 0;
     r.last_crc = 0;
     r.last_heartbeat_mono = init_mono;
     r.view_change_timeout_ms = 500;
@@ -286,20 +296,21 @@ pure fn is_primary(r: const VsrReplica&) -> bool {
     };
 }
 
-// Length-framed CRC32C over op header + key + val (collision-free across (k, v) splits).
-fn op_frame_crc(prev_crc: u32, op_no: u64, view: u64, schema_ver: u32,
+// Length-framed CRC32C over op header (incl. commit_ts) + key + val (collision-free across (k, v) splits).
+fn op_frame_crc(prev_crc: u32, op_no: u64, view: u64, commit_ts: u64, schema_ver: u32,
                 is_fence: bool, target_ver: u32, op_kind: u8, table_id: u8,
                 key: const u8[:], val: const u8[:]) -> u32 {
-    var hdr: u8[35] = [0; 35];
+    var hdr: u8[43] = [0; 43];
     binary::put_u64le(hdr[..], 0, op_no);
     binary::put_u64le(hdr[..], 8, view);
-    binary::put_u32le(hdr[..], 16, schema_ver);
-    hdr[20] = if is_fence { 1 } else { 0 };
-    binary::put_u32le(hdr[..], 21, target_ver);
-    hdr[25] = op_kind;
-    hdr[26] = table_id;
-    binary::put_u32le(hdr[..], 27, key.len as! u32);
-    binary::put_u32le(hdr[..], 31, val.len as! u32);
+    binary::put_u64le(hdr[..], 16, commit_ts);
+    binary::put_u32le(hdr[..], 24, schema_ver);
+    hdr[28] = if is_fence { 1 } else { 0 };
+    binary::put_u32le(hdr[..], 29, target_ver);
+    hdr[33] = op_kind;
+    hdr[34] = table_id;
+    binary::put_u32le(hdr[..], 35, key.len as! u32);
+    binary::put_u32le(hdr[..], 39, val.len as! u32);
     var c = crc32c(hdr[..], prev_crc);
     if key.len > 0 { c = crc32c(key, c); }
     if val.len > 0 { c = crc32c(val, c); }
@@ -308,16 +319,24 @@ fn op_frame_crc(prev_crc: u32, op_no: u64, view: u64, schema_ver: u32,
 
 fn append_vsr_op(r: VsrReplica&, op_no: u64, view: u64, schema_ver: u32,
                  is_fence: bool, target_ver: u32, op_kind: u8, table_id: u8,
-                 key: const u8[:], val: const u8[:]) -> bool {
+                 key: const u8[:], val: const u8[:], commit_ts: u64 = 0) -> bool {
     if op_no != r.state.op_no + 1 || r.state.halted { return false; }
+    if commit_ts > 0 && commit_ts <= r.last_commit_ts { return false; }
+    if !is_fence {
+        if table_id >= gfork_core::CURSOR_TABLE_ID || key.len > 65535 ||
+           gfork_core::WAL_REC_HDR + key.len + val.len > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR {
+            return false;
+        }
+    }
     let ko = r.op_arena.len;
     r.op_arena.append(key);
     let vo = r.op_arena.len;
     r.op_arena.append(val);
-    let fcrc = op_frame_crc(r.last_crc, op_no, view, schema_ver, is_fence, target_ver, op_kind, table_id, key, val);
+    let fcrc = op_frame_crc(r.last_crc, op_no, view, commit_ts, schema_ver, is_fence, target_ver, op_kind, table_id, key, val);
     r.ops.push(VsrOp {
         op_no: op_no,
         view: view,
+        commit_ts: commit_ts,
         schema_ver: schema_ver,
         is_fence: is_fence,
         target_ver: target_ver,
@@ -332,7 +351,51 @@ fn append_vsr_op(r: VsrReplica&, op_no: u64, view: u64, schema_ver: u32,
     });
     r.op_ack_masks.push((1 as u64) << (r.id as! u64));
     r.last_crc = fcrc;
+    if commit_ts > r.last_commit_ts { r.last_commit_ts = commit_ts; }
     return vsr_state_advance_op(r.state, op_no);
+}
+
+// Stage 39A Ceiling 4: Bounded `ops`/`op_ack_masks`/`op_arena` compaction strictly for committed &
+// applied prefix `up_to_op <= min(r.applied_no, r.state.commit_no)` (0 RAM leak on sustained ledger load!).
+fn truncate_log(r: VsrReplica&, up_to_op: u64) -> bool {
+    if r.state.halted || up_to_op <= r.log_base_op { return false; }
+    let max_safe = min(r.applied_no, r.state.commit_no);
+    let target = min(up_to_op, max_safe);
+    if target <= r.log_base_op { return false; }
+    let drop_cnt = (target - r.log_base_op) as i64;
+    if drop_cnt <= 0 || drop_cnt > r.ops.len { return false; }
+    for di in 0..drop_cnt {
+        if r.ops[di].commit_ts > r.log_base_commit_ts {
+            r.log_base_commit_ts = r.ops[di].commit_ts;
+        }
+    }
+    r.log_base_crc = r.ops[drop_cnt - 1].frame_crc;
+    let rem = r.ops.len - drop_cnt;
+    if rem == 0 {
+        r.ops.clear();
+        r.op_ack_masks.clear();
+        r.op_arena.clear();
+        r.log_base_op = target;
+        return true;
+    }
+    let first_keep = r.ops[drop_cnt];
+    let byte_drop = first_keep.k_off;
+    for i in 0..rem {
+        var op = r.ops[drop_cnt + i];
+        op.k_off -= byte_drop;
+        op.v_off -= byte_drop;
+        r.ops[i] = op;
+        r.op_ack_masks[i] = r.op_ack_masks[drop_cnt + i];
+    }
+    r.ops.pop_n(drop_cnt);
+    r.op_ack_masks.pop_n(drop_cnt);
+    if byte_drop > 0 {
+        let arena_rem = r.op_arena.len - byte_drop;
+        for i in 0..arena_rem { r.op_arena[i] = r.op_arena[byte_drop + i]; }
+        r.op_arena.pop_n(byte_drop);
+    }
+    r.log_base_op = target;
+    return true;
 }
 
 fn safe_halt(r: VsrReplica&) {
@@ -370,7 +433,8 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
     blake3::init(batch_hasher);
     var pending_in_batch: i64 = 0;
     while r.applied_no < r.state.commit_no {
-        let idx = r.applied_no as i64;
+        if r.applied_no < r.log_base_op { return false; }
+        let idx = (r.applied_no - r.log_base_op) as i64;
         if idx >= r.ops.len { return false; }
         let op = r.ops[idx];
         if op.is_fence {
@@ -394,10 +458,11 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         }
         let k = r.op_arena[op.k_off..op.k_off + op.k_len];
         let v = r.op_arena[op.v_off..op.v_off + op.v_len];
+        let op_ts = if op.commit_ts > 0 { op.commit_ts } else { op.op_no };
         let enq = if op.op_kind == gfork_core::OP_DEL {
-            gfork_core::enqueue_del(core, 0, op.table_id, k, op.op_no)
+            gfork_core::enqueue_del(core, 0, op.table_id, k, op_ts)
         } else {
-            gfork_core::enqueue_put(core, 0, op.table_id, k, v, op.op_no)
+            gfork_core::enqueue_put(core, 0, op.table_id, k, v, op_ts)
         };
         if !enq { safe_halt(r); return false; }
         if r.tamper_evident {
@@ -424,18 +489,28 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
     return true;
 }
 
-// Primary proposes a KV put/del or strictly monotonic `version_fence` op and broadcasts `Prepare`.
+// Primary proposes a KV put/del, batch payload (up to 4 MiB), or strictly monotonic `version_fence`
+// op with optional strictly monotonic `commit_ts` and broadcasts `Prepare`.
 fn propose_op(r: VsrReplica&, net: VsrNet&, s: sim::Sim&,
               is_fence: bool, target_ver: u32, op_kind: u8, table_id: u8,
               key: const u8[:], val: const u8[:],
-              tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64 {
+              tr: trace_ir::TraceLog&, mono_now: time::MonoNs, commit_ts: u64 = 0) -> u64 {
     if !is_primary(r) || r.state.halted { return 0; }
     if is_fence && (target_ver <= r.state.schema_ver || target_ver > r.max_supported_ver) {
         return 0;
     }
+    var eff_ts: u64 = 0;
+    if commit_ts > 0 {
+        if commit_ts > r.last_commit_ts {
+            eff_ts = commit_ts;
+        } else {
+            if r.last_commit_ts == gfork_core::U64_MAX { return 0; }
+            eff_ts = r.last_commit_ts + 1;
+        }
+    }
     let next_op = r.state.op_no + 1;
     if !append_vsr_op(r, next_op, r.state.view, r.state.schema_ver,
-                      is_fence, target_ver, op_kind, table_id, key, val) {
+                      is_fence, target_ver, op_kind, table_id, key, val, eff_ts) {
         return 0;
     }
     r.last_heartbeat_mono = mono_now;
@@ -451,6 +526,7 @@ fn propose_op(r: VsrReplica&, net: VsrNet&, s: sim::Sim&,
             view: r.state.view,
             op_no: next_op,
             commit_no: r.state.commit_no,
+            commit_ts: eff_ts,
             schema_ver: r.state.schema_ver,
             is_fence: is_fence,
             target_ver: target_ver,
@@ -460,6 +536,17 @@ fn propose_op(r: VsrReplica&, net: VsrNet&, s: sim::Sim&,
         }, key, val);
     }
     return next_op;
+}
+
+// Stage 39A Ceiling 5: Single-Prepare multi-page batch proposal (up to 4 MiB) returning `(op_no, assigned_commit_ts)`.
+fn propose_batch(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, table_id: u8,
+                 batch_key: const u8[:], batch_payload: const u8[:], proposed_ts: u64,
+                 tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64, u64 {
+    let want_ts = if proposed_ts > 0 { proposed_ts } else { 1 as u64 };
+    let op_no = propose_op(r, net, s, false, r.state.schema_ver, gfork_core::OP_PUT, table_id,
+                           batch_key, batch_payload, tr, mono_now, want_ts);
+    if op_no == 0 { return 0, 0; }
+    return op_no, r.last_commit_ts;
 }
 
 fn propose_put(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, table_id: u8,
@@ -524,8 +611,12 @@ fn tick_monotonic(r: VsrReplica&, clk: const time::SimClock&, net: VsrNet&,
 fn sync_log_from_peer(dst: VsrReplica&, src: const VsrReplica&) -> bool {
     if dst.state.halted { return false; }
     if src.state.op_no < dst.state.commit_no { return false; }
+    // Pre-check peer log floor BEFORE any destructive rollback on `dst`!
+    let sync_from = if dst.state.op_no > dst.state.commit_no { dst.state.commit_no } else { dst.state.op_no };
+    if sync_from < src.state.op_no && sync_from < src.log_base_op { return false; }
     if dst.state.op_no > dst.state.commit_no {
-        let keep = dst.state.commit_no as i64;
+        if dst.state.commit_no < dst.log_base_op { return false; }
+        let keep = (dst.state.commit_no - dst.log_base_op) as i64;
         while dst.ops.len > keep {
             dst.ops.pop();
             dst.op_ack_masks.pop();
@@ -544,15 +635,28 @@ fn sync_log_from_peer(dst: VsrReplica&, src: const VsrReplica&) -> bool {
             schema_ver: dst.state.schema_ver,
             halted: dst.state.halted,
         };
-        dst.last_crc = if keep > 0 { dst.ops[keep - 1].frame_crc } else { 0 };
+        dst.last_crc = if keep > 0 { dst.ops[keep - 1].frame_crc } else { dst.log_base_crc };
+        var restored_ts = dst.log_base_commit_ts;
+        var bi = keep - 1;
+        while bi >= 0 {
+            if dst.ops[bi].commit_ts > restored_ts {
+                restored_ts = dst.ops[bi].commit_ts;
+                break;
+            }
+            bi -= 1;
+        }
+        dst.last_commit_ts = restored_ts;
     }
     var cur = dst.state.op_no;
     while cur < src.state.op_no {
-        let op = src.ops[cur as i64];
+        if cur < src.log_base_op { return false; }
+        let sidx = (cur - src.log_base_op) as i64;
+        if sidx >= src.ops.len { return false; }
+        let op = src.ops[sidx];
         let k = src.op_arena[op.k_off..op.k_off + op.k_len];
         let v = src.op_arena[op.v_off..op.v_off + op.v_len];
         if !append_vsr_op(dst, op.op_no, dst.state.view, op.schema_ver,
-                          op.is_fence, op.target_ver, op.op_kind, op.table_id, k, v) {
+                          op.is_fence, op.target_ver, op.op_kind, op.table_id, k, v, op.commit_ts) {
             return false;
         }
         cur += 1;
@@ -575,7 +679,7 @@ fn complete_primary_start_view<D>(r: VsrReplica&, core: gfork_core::GforkCore&, 
     }
     // Reset ack masks for any uncommitted ops `(commit_no .. op_no]` so they require new-view quorum!
     let self_bit = (1 as u64) << (r.id as! u64);
-    var ui = r.state.commit_no as i64;
+    var ui = if r.state.commit_no >= r.log_base_op { (r.state.commit_no - r.log_base_op) as i64 } else { 0 };
     while ui < r.op_ack_masks.len {
         r.op_ack_masks[ui] = self_bit;
         ui += 1;
@@ -627,7 +731,7 @@ fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
     if !dst.state.halted && !is_primary(dst) && dst.state.op_no > dst.state.commit_no {
         // Only ack uncommitted suffix if no unsupported version_fence sits in `(commit_no .. op_no]`.
         var can_ack = true;
-        var ui = dst.state.commit_no as i64;
+        var ui = if dst.state.commit_no >= dst.log_base_op { (dst.state.commit_no - dst.log_base_op) as i64 } else { 0 };
         while ui < dst.ops.len {
             if dst.ops[ui].is_fence && dst.ops[ui].target_ver > dst.max_supported_ver {
                 can_ack = false;
@@ -666,7 +770,7 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                 }
                 if msg.op_no == r.state.op_no + 1 {
                     if append_vsr_op(r, msg.op_no, msg.view, msg.schema_ver,
-                                     msg.is_fence, msg.target_ver, msg.op_kind, msg.table_id, key, val) {
+                                     msg.is_fence, msg.target_ver, msg.op_kind, msg.table_id, key, val, msg.commit_ts) {
                         r.last_normal_view = r.state.view;
                         net_send(net, s, VsrMsg {
                             kind: VsrMsgKind.PrepareOk,
@@ -692,15 +796,17 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
             if is_primary(r) && msg.view == r.state.view && msg.op_no >= 1 && msg.op_no <= r.state.op_no {
                 let bit = (1 as u64) << (msg.from_id as! u64);
                 // Backups prepare strictly in prefix order: ack covers `[commit_no .. msg.op_no)`.
-                var ai = r.state.commit_no as i64;
-                let end_i = msg.op_no as i64;
-                while ai < end_i {
+                var ai = if r.state.commit_no >= r.log_base_op { (r.state.commit_no - r.log_base_op) as i64 } else { 0 };
+                let end_i = if msg.op_no >= r.log_base_op { (msg.op_no - r.log_base_op) as i64 } else { 0 };
+                while ai < end_i && ai < r.op_ack_masks.len {
                     r.op_ack_masks[ai] |= bit;
                     ai += 1;
                 }
                 let q = quorum_size(r.n_replicas);
                 var next_c = r.state.commit_no;
-                while next_c < r.state.op_no && popcount(r.op_ack_masks[next_c as i64]) >= q {
+                while next_c < r.state.op_no && next_c >= r.log_base_op &&
+                      ((next_c - r.log_base_op) as i64) < r.op_ack_masks.len &&
+                      popcount(r.op_ack_masks[(next_c - r.log_base_op) as i64]) >= q {
                     next_c += 1;
                 }
                 if next_c > r.state.commit_no {
@@ -900,9 +1006,9 @@ fn apply_repair_chunk<D>(r: VsrReplica&, core: const gfork_core::GforkCore&,
 // 2b. Live `#bits` Wire Framing for `VsrMsg` (TCP / `io_ring` Cluster Transport)
 // ============================================================================
 
-const VSR_WIRE_MAGIC: u32 = 0x56535231; // "VSR1"
-const VSR_WIRE_HDR:   i64 = 68;         // 64-byte header + 4-byte CRC32C over header[0..64] + key + val
-const VSR_MAX_KV:     i64 = 65536;
+const VSR_WIRE_MAGIC: u32 = 0x56535232; // "VSR2" (includes commit_ts: u64le)
+const VSR_WIRE_HDR:   i64 = 76;         // 72-byte header + 4-byte CRC32C over header[0..72] + key + val
+const VSR_MAX_KV:     i64 = 4194304;    // Stage 39A Ceiling 3: 4 MiB batch payload ceiling
 
 pure fn vsr_kind_to_u8(k: VsrMsgKind) -> u8 {
     return match k {
@@ -941,14 +1047,15 @@ fn encode_vsr_msg(msg: const VsrMsg&, key: const u8[:], val: const u8[:], out: u
     binary::put_u64le(out[..], base + 24, msg.last_normal_view);
     binary::put_u64le(out[..], base + 32, msg.op_no);
     binary::put_u64le(out[..], base + 40, msg.commit_no);
-    binary::put_u32le(out[..], base + 48, msg.schema_ver);
-    binary::put_u32le(out[..], base + 52, msg.target_ver);
-    binary::put_u32le(out[..], base + 56, key.len as! u32);
-    binary::put_u32le(out[..], base + 60, val.len as! u32);
-    var c = crc32c(out[base..base + 64], 0);
+    binary::put_u64le(out[..], base + 48, msg.commit_ts);
+    binary::put_u32le(out[..], base + 56, msg.schema_ver);
+    binary::put_u32le(out[..], base + 60, msg.target_ver);
+    binary::put_u32le(out[..], base + 64, key.len as! u32);
+    binary::put_u32le(out[..], base + 68, val.len as! u32);
+    var c = crc32c(out[base..base + 72], 0);
     if key.len > 0 { c = crc32c(key, c); }
     if val.len > 0 { c = crc32c(val, c); }
-    binary::put_u32le(out[..], base + 64, c);
+    binary::put_u32le(out[..], base + 72, c);
     if key.len > 0 { out.append(key); }
     if val.len > 0 { out.append(val); }
     return true;
@@ -966,7 +1073,7 @@ fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val
     match buf[0..VSR_WIRE_HDR] {
         #bits(magic: u32le, kind_b: u8, op_k: u8, tbl: u8, fnc: u8,
               from_u: u32le, to_u: u32le,
-              vw: u64le, lnv: u64le, opn: u64le, cmt: u64le,
+              vw: u64le, lnv: u64le, opn: u64le, cmt: u64le, cts: u64le,
               sver: u32le, tver: u32le, kl: u32le, vl: u32le, fcrc: u32le) => {
             let kd, kok = u8_to_vsr_kind(kind_b);
             klen = kl;
@@ -986,6 +1093,7 @@ fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val
                 m.last_normal_view = lnv;
                 m.op_no = opn;
                 m.commit_no = cmt;
+                m.commit_ts = cts;
                 m.schema_ver = sver;
                 m.target_ver = tver;
                 m.k_off = 0;
@@ -998,7 +1106,7 @@ fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val
         _ => {},
     };
     if !ok { return false; }
-    var calc = crc32c(buf[0..64], 0);
+    var calc = crc32c(buf[0..72], 0);
     if klen > 0 { calc = crc32c(buf[VSR_WIRE_HDR..VSR_WIRE_HDR + klen], calc); }
     if vlen > 0 { calc = crc32c(buf[VSR_WIRE_HDR + klen..VSR_WIRE_HDR + klen + vlen], calc); }
     if calc != hdr_crc { return false; }

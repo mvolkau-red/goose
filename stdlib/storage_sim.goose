@@ -203,11 +203,39 @@ fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync:
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
     if data.len > d.max_io_bytes {
-        let wr = direct_write_block(d, offset, data);
-        if !io_ok(wr) { return wr; }
+        // Stage 39A: Pipeline 1-4 MiB multi-page WAL writes across zero-alloc stack waves + 1 `fsync`!
+        let step = if d.align > 0 && d.max_io_bytes >= d.align {
+            (d.max_io_bytes / d.align) * d.align
+        } else {
+            d.max_io_bytes
+        };
+        if step <= 0 || offset < 0 || data.len > 9223372036854775807 - offset {
+            return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+        }
+        let wave_cap = if d.batch_cap > 0 && d.batch_cap < 64 { d.batch_cap } else { 64 };
+        var offs: i64[64] = [0; 64];
+        var doffs: i64[64] = [0; 64];
+        var lens: i64[64] = [0; 64];
+        var pos: i64 = 0;
+        var total_bytes: i64 = 0;
+        while pos < data.len {
+            var cnt: i64 = 0;
+            while pos < data.len && cnt < wave_cap {
+                let rem = data.len - pos;
+                let chunk = if rem > step { step } else { rem };
+                offs[cnt] = offset + pos;
+                doffs[cnt] = pos;
+                lens[cnt] = chunk;
+                pos += chunk;
+                cnt += 1;
+            }
+            let wr = direct_write_batch(d, offs[..cnt], data, doffs[..cnt], lens[..cnt]);
+            if !io_ok(wr) { return wr; }
+            total_bytes += wr.bytes;
+        }
         let fr = direct_fsync(d, datasync);
         if !io_ok(fr) { return fr; }
-        return wr;
+        return IoResult { status: IoStatus.Ok, bytes: total_bytes };
     }
     let wtag = d.next_tag;
     let ftag = d.next_tag + 1;

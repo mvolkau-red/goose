@@ -29,10 +29,11 @@ const SB_VERSION:     u32 = 1;
 const SB_SEG_BYTES:   i64 = 72;
 const SB_MAX_SEGS:    i64 = 48; // 60 + 48*72 = 3516 == SB_CUR_OFF
 
-const WAL_PAGE_MAGIC: u32 = 0x47465750; // "GFWP"
-const WAL_PAGE_HDR:   i64 = 16;
-const WAL_REC_MAGIC:  u32 = 0x47465746; // "GFWF"
-const WAL_REC_HDR:    i64 = 36;
+const WAL_PAGE_MAGIC:      u32 = 0x47465750; // "GFWP"
+const WAL_PAGE_HDR:        i64 = 16;
+const WAL_REC_MAGIC:       u32 = 0x47465746; // "GFWF"
+const WAL_REC_HDR:         i64 = 36;
+const MAX_WAL_FRAME_BYTES: i64 = 4194304; // Stage 39A: 4 MiB multi-page WAL batch span ceiling
 
 const COLD_SEG_MAGIC: u32 = 0x47464353; // "GFCS"
 const COLD_SEG_HDR:   i64 = 24;
@@ -473,6 +474,7 @@ struct CoreConfig {
     wal_zone_bytes:          i64 = DEFAULT_WAL_ZONE,
     disk_cap_bytes:          i64 = DEFAULT_DISK_CAP,
     max_unflushed_wal_bytes: i64 = 0, // 0 = safe 75% default of wal_zone_bytes; -1 = unlimited; >0 = explicit cap
+    max_wal_archive_bytes:   i64 = 0, // Stage 39A: 0 = unlimited; >0 = bounded frame-aligned wal_archive truncation
     n_workers:               i64 = 4,
     max_lag_lsn:             u64 = 256,
     max_lag_ms:              u64 = 30000,
@@ -867,6 +869,7 @@ root struct GforkCore {
     // Resets on `rotate_wal` with `wal_archive_base_lsn = bounds.flushed` (Cold segments cover <= base).
     wal_archive:          u8[>..]                = [],
     wal_archive_base_lsn: u64                    = 0,
+    wal_archive_base_crc: u32                    = 0,
 
     // Reactive WAL watch notices + two-tier overflow exact-key ring + durable named cursors
     // (notices/overflow are pruned on `rotate_wal`, advancing `min_retained_lsn`).
@@ -928,7 +931,9 @@ fn bio_clear_lse(dev: storage_sim::DirectIoRing&, sector: i64) {
 
 pure fn align_page_up(n: i64) -> i64 {
     if n <= PAGE_SIZE { return PAGE_SIZE; }
-    return ((n + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let max_safe: i64 = 9223372036854771712; // I64_MAX rounded down to 4096
+    let clamped = if n > max_safe { max_safe } else { n };
+    return ((clamped + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
 }
 
 fn init_workers(c: GforkCore&) {
@@ -975,6 +980,7 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.epochs = EpochManager { .. };
     c.wal_archive.clear();
     c.wal_archive_base_lsn = 0;
+    c.wal_archive_base_crc = 0;
     c.notices.clear();
     c.notice_overflow.clear();
     c.cursors.clear();
@@ -1068,7 +1074,8 @@ fn open_direct(c: GforkCore&, dev: storage_sim::DirectIoRing&, s: sim::Sim&,
     c.dir_path.clear();
     c.dir_path.append(dir_path);
     c.dir_synced = !create_fresh;
-    if !storage_sim::direct_open(dev, file_path, true, create_fresh, 65536, PAGE_SIZE) {
+    let io_chunk = if cfg.wal_zone_bytes >= 1048576 { 262144 } else { 65536 };
+    if !storage_sim::direct_open(dev, file_path, true, create_fresh, io_chunk, PAGE_SIZE) {
         return false;
     }
     reset_core_state(c, cfg);
@@ -1098,7 +1105,9 @@ fn enqueue_req(c: GforkCore&, worker_id: i64, op: u8, table_id: u8,
     } else if (op != OP_PUT && op != OP_DEL) || table_id >= CURSOR_TABLE_ID {
         return false;
     }
-    if key.len > 65535 || WAL_REC_HDR + key.len + val.len > PAGE_SIZE - WAL_PAGE_HDR {
+    let frame_bytes = WAL_REC_HDR + key.len + val.len;
+    if key.len > 65535 || frame_bytes > MAX_WAL_FRAME_BYTES - WAL_PAGE_HDR ||
+       align_page_up(WAL_PAGE_HDR + frame_bytes) > effective_wal_cap(c) {
         return false;
     }
     let h = c.w_heads[worker_id].val;
@@ -1209,6 +1218,17 @@ pure fn wal_pressure_permille(c: const GforkCore&) -> i64 {
     return ((used / 1000) * 1000) / max(1, wal_cap / 1000);
 }
 
+// Seals one WAL page or multi-page frame span (`[magic:4][used:4][seq:8][frames...][0-pad]`)
+// directly in-place at `page_start` inside `pages` (zero intermediate `cur_page` copy!).
+fn seal_wal_span(pages: u8[>..]&, page_start: i64, seq: u64) {
+    let used = pages.len - page_start;
+    let span = align_page_up(used);
+    binary::put_u32le(pages[..], page_start + 0, WAL_PAGE_MAGIC);
+    binary::put_u32le(pages[..], page_start + 4, used as! u32);
+    binary::put_u64le(pages[..], page_start + 8, seq);
+    if span > used { pages.resize(page_start + span, 0); }
+}
+
 // Group-commits all queued worker SPSC writes into CRC32C hash-chained WAL pages + `fsync`,
 // then publishes post-commit `CommitNotice` (0 phantom pushes!).
 fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
@@ -1227,8 +1247,8 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     }
 
     var pages: u8[>..] = [];
-    var cur_page: u8[>..] = [];
-    cur_page.resize(WAL_PAGE_HDR, 0);
+    var page_start: i64 = 0;
+    pages.resize(WAL_PAGE_HDR, 0);
     var cur_crc = c.last_crc;
     var next_lsn = c.bounds.tail;
     let first_lsn = next_lsn + 1;
@@ -1240,30 +1260,29 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         let key = c.w_arena[req.k_off..req.k_off + req.k_len];
         let val = c.w_arena[req.v_off..req.v_off + req.v_len];
         let fbytes = WAL_REC_HDR + key.len + val.len;
-        if cur_page.len + fbytes > PAGE_SIZE {
-            let used = cur_page.len;
-            binary::put_u32le(cur_page[..], 0, WAL_PAGE_MAGIC);
-            binary::put_u32le(cur_page[..], 4, used as! u32);
-            binary::put_u64le(cur_page[..], 8, seq);
+        let cur_used = pages.len - page_start;
+        if cur_used > WAL_PAGE_HDR && cur_used + fbytes > PAGE_SIZE {
+            seal_wal_span(pages, page_start, seq);
             seq += 1;
-            cur_page.resize(PAGE_SIZE, 0);
-            pages.append(cur_page[..]);
-            cur_page.clear();
-            cur_page.resize(WAL_PAGE_HDR, 0);
+            page_start = pages.len;
+            pages.resize(page_start + WAL_PAGE_HDR, 0);
         }
         next_lsn += 1;
-        let fstart = cur_page.len;
-        cur_crc = encode_wal_frame(req.op, req.table_id, key, val, next_lsn, req.ts, cur_crc, cur_page);
-        staged_frames.append(cur_page[fstart..]);
+        let fstart = pages.len;
+        cur_crc = encode_wal_frame(req.op, req.table_id, key, val, next_lsn, req.ts, cur_crc, pages);
+        staged_frames.append(pages[fstart..]);
+        if pages.len - page_start > PAGE_SIZE {
+            seal_wal_span(pages, page_start, seq);
+            seq += 1;
+            page_start = pages.len;
+            pages.resize(page_start + WAL_PAGE_HDR, 0);
+        }
     }
-    if cur_page.len > WAL_PAGE_HDR {
-        let used = cur_page.len;
-        binary::put_u32le(cur_page[..], 0, WAL_PAGE_MAGIC);
-        binary::put_u32le(cur_page[..], 4, used as! u32);
-        binary::put_u64le(cur_page[..], 8, seq);
+    if pages.len - page_start > WAL_PAGE_HDR {
+        seal_wal_span(pages, page_start, seq);
         seq += 1;
-        cur_page.resize(PAGE_SIZE, 0);
-        pages.append(cur_page[..]);
+    } else if pages.len > page_start {
+        pages.pop_n(pages.len - page_start);
     }
 
     let wal_cap = effective_wal_cap(c);
@@ -1313,6 +1332,9 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     }
 
     c.wal_archive.append(staged_frames[..]);
+    if c.cfg.max_wal_archive_bytes > 0 && c.wal_archive.len > c.cfg.max_wal_archive_bytes {
+        truncate_wal_archive(c, c.cfg.max_wal_archive_bytes);
+    }
 
     // Publish post-commit reactive `CommitNotice` strictly AFTER fsync (0 phantom pushes!).
     c.notices.push(CommitNotice {
@@ -1323,6 +1345,35 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         overflow_len: ov_len,
     });
     return CommitResult { ok: true, count: batch.len, first_lsn: first_lsn, last_lsn: next_lsn };
+}
+
+// Stage 39A Ceiling 4: Frame-aligned bounded `wal_archive` truncation advancing both
+// `wal_archive_base_lsn` and `wal_archive_base_crc` so CRC32C chain continuity is preserved!
+fn truncate_wal_archive(c: GforkCore&, max_bytes: i64) {
+    if max_bytes <= 0 || c.wal_archive.len <= max_bytes { return; }
+    let need_drop = c.wal_archive.len - max_bytes;
+    var off: i64 = 0;
+    var last_dropped_lsn = c.wal_archive_base_lsn;
+    var last_dropped_crc = c.wal_archive_base_crc;
+    while off < need_drop && off + WAL_REC_HDR <= c.wal_archive.len {
+        let magic = binary::u32le(c.wal_archive[..], off + 0);
+        if magic != WAL_REC_MAGIC { break; }
+        let klen = binary::u16le(c.wal_archive[..], off + 6) as i64;
+        let vlen = binary::u32le(c.wal_archive[..], off + 8) as i64;
+        let flen = WAL_REC_HDR + klen + vlen;
+        if flen <= 0 || off + flen > c.wal_archive.len { break; }
+        last_dropped_lsn = binary::u64le(c.wal_archive[..], off + 12);
+        last_dropped_crc = binary::u32le(c.wal_archive[..], off + 32);
+        off += flen;
+    }
+    if off <= 0 { return; }
+    let rem = c.wal_archive.len - off;
+    if rem > 0 {
+        copy_from(c.wal_archive[..rem], c.wal_archive[off..off + rem]);
+    }
+    c.wal_archive.pop_n(off);
+    c.wal_archive_base_lsn = last_dropped_lsn;
+    c.wal_archive_base_crc = last_dropped_crc;
 }
 
 fn put<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], val: const u8[:], ts: u64 = 0) -> u64, bool {
@@ -1725,6 +1776,7 @@ fn rotate_wal<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     // a subsequent zero-page I/O failure cannot mix pre-rotation and post-rotation archive frames!
     c.wal_archive.clear();
     c.wal_archive_base_lsn = c.bounds.flushed;
+    c.wal_archive_base_crc = 0;
     c.notices.clear();
     c.notice_overflow.clear();
     if c.bounds.tail < U64_MAX && c.bounds.tail + 1 > c.min_retained_lsn {
@@ -1979,6 +2031,7 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     var tmp_vl: i64[>..] = [];
 
     var poff: i64 = 0;
+    var tail_buf: u8[>..] = [];
     while poff + PAGE_SIZE <= c.cfg.wal_zone_bytes {
         let rr = bio_read(dev, s, WAL_START_OFF + poff, PAGE_SIZE, page_buf);
         if rr.status == storage_sim::IoStatus.Eio { return false; }
@@ -1987,12 +2040,22 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         var used: i64 = 0;
         match page_buf[0..WAL_PAGE_HDR] {
             #bits(magic: u32le, u: u32le, seq: u64le) => {
-                ok_hdr = magic == WAL_PAGE_MAGIC && (u as i64) > WAL_PAGE_HDR && (u as i64) <= PAGE_SIZE && seq == cur_seq;
+                ok_hdr = magic == WAL_PAGE_MAGIC && (u as i64) > WAL_PAGE_HDR &&
+                         (u as i64) <= MAX_WAL_FRAME_BYTES && seq == cur_seq;
                 used = u as i64;
             },
             _ => {},
         };
         if !ok_hdr { break; }
+        let span_bytes = align_page_up(used);
+        if span_bytes > c.cfg.wal_zone_bytes - poff { break; }
+        if span_bytes > PAGE_SIZE {
+            tail_buf.clear();
+            let rr2 = bio_read(dev, s, WAL_START_OFF + poff + PAGE_SIZE, span_bytes - PAGE_SIZE, tail_buf);
+            if rr2.status == storage_sim::IoStatus.Eio { return false; }
+            if !storage_sim::io_ok(rr2) || tail_buf.len < span_bytes - PAGE_SIZE { break; }
+            page_buf.append(tail_buf[..]);
+        }
         var pos: i64 = WAL_PAGE_HDR;
         var page_ok = true;
         var page_crc = cur_crc;
@@ -2044,12 +2107,12 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         }
         cur_crc = page_crc;
         cur_lsn = page_lsn;
-        valid_tail_off = (poff + PAGE_SIZE) as u64;
+        valid_tail_off = (poff + span_bytes) as u64;
         if valid_tail_off == sb.wal_tail_off && cur_crc == sb.last_crc {
             matched_sb_crc = true;
         }
         cur_seq += 1;
-        poff += PAGE_SIZE;
+        poff += span_bytes;
     }
 
     // Fail closed if committed superblock WAL watermark or CRC chain is missing/corrupt!
@@ -2062,6 +2125,10 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.wal_page_seq = cur_seq;
     c.last_crc = cur_crc;
     c.wal_archive_base_lsn = archive_base_lsn;
+    c.wal_archive_base_crc = 0;
+    if c.cfg.max_wal_archive_bytes > 0 && c.wal_archive.len > c.cfg.max_wal_archive_bytes {
+        truncate_wal_archive(c, c.cfg.max_wal_archive_bytes);
+    }
     // Notices are not rebuilt on recovery, so any subscriber behind `cur_lsn` must resync.
     c.min_retained_lsn = if cur_lsn == U64_MAX { U64_MAX } else { cur_lsn + 1 };
     return true;
@@ -2158,7 +2225,7 @@ fn create_snapshot_obj<D, C>(c: GforkCore&, dev: D&, s: sim::Sim&,
 
 // Monomorphized `<C>` PITR restore over ANY `ObjectStore` (`ContentStore`, `SimS3`, `S3Client`).
 fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C&,
-                        wal_archive: const u8[:], out: TempSnap&) -> bool {
+                        wal_archive: const u8[:], out: TempSnap&, base_crc: u32 = 0) -> bool {
     out.as_of_lsn = target_lsn;
     out.valid = false;
     out.arena.clear();
@@ -2191,7 +2258,7 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
     for cur in snap.cursors { out.cursors.push(cur); }
     if target_lsn > snap.base_lsn {
         var pos: i64 = 0;
-        var cur_crc: u32 = 0;
+        var cur_crc: u32 = base_crc;
         var prev_lsn: u64 = 0;
         while prev_lsn < target_lsn && pos < wal_archive.len {
             let fr = decode_wal_frame(wal_archive[pos..], cur_crc);
@@ -2305,8 +2372,12 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
     }
 
     if target_lsn > 0 {
+        // Fail closed if `truncate_wal_archive` dropped unflushed LSNs `[bounds.flushed+1..wal_archive_base_lsn]`.
+        if c.bounds.flushed < c.wal_archive_base_lsn && target_lsn > c.bounds.flushed {
+            return false;
+        }
         var pos: i64 = 0;
-        var cur_crc: u32 = 0;
+        var cur_crc: u32 = c.wal_archive_base_crc;
         var prev_lsn: u64 = c.wal_archive_base_lsn;
         while prev_lsn < target_lsn && pos < c.wal_archive.len {
             let fr = decode_wal_frame(c.wal_archive[pos..], cur_crc);

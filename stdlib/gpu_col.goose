@@ -563,7 +563,7 @@ fn cdc_resync(core: const gfork_core::GforkCore&, tailer: WalCdcTailer&, synced_
     tailer.last_lsn = synced_lsn;
     tailer.wal_base_lsn = core.wal_archive_base_lsn;
     tailer.wal_pos = 0;
-    tailer.wal_crc = 0;
+    tailer.wal_crc = core.wal_archive_base_crc;
     tailer.st_grp.clear();
     tailer.st_met.clear();
     tailer.st_val.clear();
@@ -589,7 +589,7 @@ fn cdc_poll(core: const gfork_core::GforkCore&, tailer: WalCdcTailer&,
             return 0;
         }
         tailer.wal_pos = 0;
-        tailer.wal_crc = 0;
+        tailer.wal_crc = core.wal_archive_base_crc;
         tailer.wal_base_lsn = core.wal_archive_base_lsn;
     }
     var notices: gfork_core::CommitNotice[>..] = [];
