@@ -620,6 +620,16 @@ inline fn col_name(tbl: const Table&, ci: i64) -> const u8[:] {
     return tbl.name_pool[sp.name_off..sp.name_off + sp.name_len];
 }
 
+// Lookup column index by name (-1 if not found).
+pure fn col_index(tbl: const Table&, name: const u8[:]) -> i64 {
+    for i in 0..tbl.schema.len {
+        let sp = tbl.schema[i];
+        let nm = tbl.name_pool[sp.name_off..sp.name_off + sp.name_len];
+        if nm.len == name.len && compare(nm, name) == 0 { return i; }
+    }
+    return -1;
+}
+
 inline fn chunk_at(tbl: const Table&, rg_i: i64, ci: i64) -> const ChunkMeta& {
     return tbl.chunks[rg_i * tbl.schema.len + ci];
 }
@@ -923,6 +933,142 @@ fn append_dict_str_chunk(tbl: Table&, codes: const u32[:], d_offs: const u32[:],
     for o in d_offs { tbl.dict_offs.push(o); }
     for b in d_data { tbl.dict_data.push(b); }
     tbl.chunks.push(cm);
+}
+
+// ---- 95/5 Auto-Chunking Column Appenders (handles ANY length, including > 2,048 rows!) ----
+fn prepare_auto_col(tbl: Table&, name: const u8[:], ct: ColType, n: i64) -> i64, bool {
+    if n < 0 || col_index(tbl, name) >= 0 { return 0, false; }
+    let old_ncols = tbl.schema.len;
+    if old_ncols == 0 {
+        if tbl.rg_rows.len != 0 || tbl.chunks.len != 0 { return 0, false; }
+        var off: i64 = 0;
+        while off < n {
+            let take = min(RG_ROWS, n - off);
+            push_rg_header(tbl, take);
+            off += take;
+        }
+    } else {
+        if n != tbl.total_rows || tbl.chunks.len != tbl.rg_rows.len * old_ncols { return 0, false; }
+    }
+    table_add_col(tbl, name, ct, false);
+    return old_ncols, true;
+}
+
+// Z3-proved re-stride index bijection for appending a column to a `(nrg x old_ncols)` chunk grid.
+pure fn restride_chunk_idx(rg: i64, ci: i64, old_ncols: i64, nrg: i64) -> i64
+    requires 0 <= rg && rg < nrg && 0 <= ci && ci <= old_ncols && 0 <= old_ncols && old_ncols <= 1024 && nrg <= 1024
+    ensures result >= 0 && result < nrg * (old_ncols + 1)
+{
+    return rg * (old_ncols + 1) + ci;
+}
+
+fn restride_appended_col(tbl: Table&, old_ncols: i64) {
+    let nrg = tbl.rg_rows.len;
+    if old_ncols == 0 || nrg == 0 { return; }
+    let new_base = nrg * old_ncols;
+    var re: ChunkMeta[>..] = [];
+    for rg in 0..nrg {
+        for ci in 0..old_ncols { re.push(tbl.chunks[rg * old_ncols + ci]); }
+        re.push(tbl.chunks[new_base + rg]);
+    }
+    tbl.chunks.clear();
+    for c in re { tbl.chunks.push(c); }
+}
+
+fn append_col_i32(tbl: Table&, name: const u8[:], vals: const i32[:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.I32, vals.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_i32_chunk(tbl, vals[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
+}
+
+fn append_col_u32(tbl: Table&, name: const u8[:], vals: const u32[:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.U32, vals.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_u32_chunk(tbl, vals[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
+}
+
+fn append_col_i64(tbl: Table&, name: const u8[:], vals: const i64[:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.I64, vals.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_i64_chunk(tbl, vals[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
+}
+
+fn append_col_u64(tbl: Table&, name: const u8[:], vals: const u64[:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.U64, vals.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_u64_chunk(tbl, vals[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
+}
+
+fn append_col_f32(tbl: Table&, name: const u8[:], vals: const f32[:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.F32, vals.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_f32_chunk(tbl, vals[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
+}
+
+fn append_col_f64(tbl: Table&, name: const u8[:], vals: const f64[:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.F64, vals.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_f64_chunk(tbl, vals[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
+}
+
+fn append_col_bool(tbl: Table&, name: const u8[:], vals: const u8[:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.Bool, vals.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_bool_chunk(tbl, vals[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
+}
+
+fn append_col_str(tbl: Table&, name: const u8[:], strs: const u8[:][:]) -> bool {
+    let old_ncols, ok = prepare_auto_col(tbl, name, ColType.Str, strs.len);
+    if !ok { return false; }
+    var off: i64 = 0;
+    for rgn in tbl.rg_rows {
+        append_str_chunk(tbl, strs[off..off + rgn]);
+        off += rgn;
+    }
+    restride_appended_col(tbl, old_ncols);
+    return true;
 }
 
 inline fn sel_mask_valid(m: SelMask&, tbl: const Table&, cm: const ChunkMeta&) {
@@ -1536,6 +1682,55 @@ fn par_filter_groupby_u32_f64(tbl: const Table&, pred_col: i64, thresh: f32,
                              group_col, num_groups, val_col, out_sums, out_counts);
 }
 
+// O(num_row_groups) zone-map cardinality inference for `u32` group columns (capped at 1M groups).
+pure fn infer_num_groups_u32(tbl: const Table&, group_col: i64) -> i64 {
+    let ncols = tbl.schema.len;
+    let nrg = tbl.rg_rows.len;
+    if group_col < 0 || group_col >= ncols || nrg == 0 || tbl.chunks.len < nrg * ncols { return 0; }
+    if tbl.schema[group_col].col_type != ColType.U32 { return 0; }
+    var any = false;
+    var max_g: u64 = 0;
+    for rgi in 0..nrg {
+        let z = tbl.chunks[rgi * ncols + group_col].zone;
+        if z.non_null_count > 0 {
+            if !any || z.max_u64 > max_g { max_g = z.max_u64; any = true; }
+        }
+    }
+    if !any { return 0; }
+    if max_g >= 1048575 { return 1048576; }
+    return (max_g as! i64) + 1;
+}
+
+// 95/5 zero-config parallel filter + group-by: validates column types & chunk grid, auto-infers `num_groups`.
+fn par_filter_groupby_auto(tbl: const Table&, pred_col: i64, thresh: f32,
+                           group_col: i64, val_col: i64,
+                           out_sums: f64[>..]&, out_counts: i64[>..]&) -> bool {
+    let ncols = tbl.schema.len;
+    let nrg = tbl.rg_rows.len;
+    if pred_col < 0 || pred_col >= ncols || group_col < 0 || group_col >= ncols ||
+       val_col < 0 || val_col >= ncols || tbl.chunks.len < nrg * ncols ||
+       tbl.schema[pred_col].col_type != ColType.F32 ||
+       tbl.schema[group_col].col_type != ColType.U32 ||
+       tbl.schema[val_col].col_type != ColType.F64 {
+        out_sums.clear();
+        out_counts.clear();
+        return false;
+    }
+    let ng = infer_num_groups_u32(tbl, group_col);
+    par_filter_groupby_u32_f64(tbl, pred_col, thresh, group_col, ng, val_col, out_sums, out_counts);
+    return true;
+}
+
+// 95/5 named-column parallel filter + group-by: resolves column indices, validates types, AND infers `num_groups`!
+fn par_filter_groupby_by_name(tbl: const Table&, pred_name: const u8[:], thresh: f32,
+                              group_name: const u8[:], val_name: const u8[:],
+                              out_sums: f64[>..]&, out_counts: i64[>..]&) -> bool {
+    let pc = col_index(tbl, pred_name);
+    let gc = col_index(tbl, group_name);
+    let vc = col_index(tbl, val_name);
+    return par_filter_groupby_auto(tbl, pc, thresh, gc, vc, out_sums, out_counts);
+}
+
 struct JoinMatch {
     left_row:  i64,
     right_row: i64,
@@ -1740,10 +1935,12 @@ soa struct MorselRow {
 }
 
 root struct SoaMorselTable {
-    rows:    MorselRow[>..] = [],
-    zones:   ZoneMap[>..]   = [], // 1 zone map per 2,048-row morsel
-    starts:  i64[>..]       = [],
-    lens:    i64[>..]       = [],
+    rows:     MorselRow[>..] = [],
+    zones:    ZoneMap[>..]   = [], // 1 zone map per 2,048-row morsel
+    starts:   i64[>..]       = [],
+    lens:     i64[>..]       = [],
+    max_grp:  u32            = 0,
+    has_rows: bool           = false,
 }
 
 fn append_soa_morsel(st: SoaMorselTable&, grps: const u32[:], metrics: const f32[:], vals: const f64[:]) {
@@ -1752,8 +1949,10 @@ fn append_soa_morsel(st: SoaMorselTable&, grps: const u32[:], metrics: const f32
     let base = st.rows.len;
     var zm = ZoneMap {};
     for i in 0..n {
+        let g = grps[i];
         let x = metrics[i];
-        st.rows.push(MorselRow { grp: grps[i], metric: x, val: vals[i] });
+        if !st.has_rows || g > st.max_grp { st.max_grp = g; st.has_rows = true; }
+        st.rows.push(MorselRow { grp: g, metric: x, val: vals[i] });
         if x != x { zm.has_nan = true; }
         else { zone_update(zm, f32_to_zone_u64(x)); }
     }
@@ -1837,4 +2036,11 @@ fn par_soa_filter_groupby(st: const SoaMorselTable&, thresh: f32, num_groups: i6
     par_soa_groupby_inner(st.rows.grp[..], st.rows.metric[..], st.rows.val[..],
                           st.zones[..], st.starts[..], st.lens[..],
                           thresh, num_groups, out_sums, out_counts);
+}
+
+// 95/5 auto-inferred SoA parallel filter + group-by (tracks `st.max_grp` automatically!).
+fn par_soa_filter_groupby_auto(st: const SoaMorselTable&, thresh: f32,
+                               out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    let ng = if !st.has_rows { 0 } else if st.max_grp >= 1048575 { 1048576 } else { (st.max_grp as i64) + 1 };
+    par_soa_filter_groupby(st, thresh, ng, out_sums, out_counts);
 }

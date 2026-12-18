@@ -1177,23 +1177,23 @@ fn emit_records() {
 
         // 2. `root struct <S>Table` combining Hot `soa`, Hot/Cold `VarArena`, PK/Unique/Order indexes & ADT columns.
         format(out, "root struct ", sname, "Table {\n");
-        format(out, "    hot:        ", sname, "HotRow[>..],\n");
-        out.append("    hot_arena:  gfork_records::VarArena,\n");
-        out.append("    cold_arena: gfork_records::VarArena,\n");
-        out.append("    pk_idx:     gfork_records::I64Idx,\n");
+        format(out, "    hot:        ", sname, "HotRow[>..] = [],\n");
+        out.append("    hot_arena:  gfork_records::VarArena = gfork_records::VarArena {},\n");
+        out.append("    cold_arena: gfork_records::VarArena = gfork_records::VarArena {},\n");
+        out.append("    pk_idx:     gfork_records::I64Idx = gfork_records::I64Idx {},\n");
         for fd in fds {
             if decl_str(pool, fd.owner) != owner { continue; }
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
             if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
-                format(out, "    uniq_", fnm, ": gfork_records::StrIdx,\n");
+                format(out, "    uniq_", fnm, ": gfork_records::StrIdx = gfork_records::StrIdx {},\n");
             }
             if ct_is_enum_ty(pool, enums[..], owner, fty) {
-                format(out, "    adt_", fnm, ": gfork_records::AdtCol,\n");
+                format(out, "    adt_", fnm, ": gfork_records::AdtCol = gfork_records::AdtCol {},\n");
             }
         }
         if ord_name.len > 0 {
-            out.append("    ord_desc:   gfork_records::DescOrderIdx,\n");
+            out.append("    ord_desc:   gfork_records::DescOrderIdx = gfork_records::DescOrderIdx {},\n");
         }
         out.append("}\n");
 
@@ -1283,6 +1283,29 @@ fn emit_records() {
             format(out, "    gfork_records::order_insert(t.ord_desc, t.hot_arena, h_", ord_name, ", ", pk_name, ", row);\n");
         }
         out.append("    return row;\n}\n");
+
+        // 5. 95/5 zero-config helpers: scoped `<S>_open<F>()` + struct-value `<S>_put(t, r)` (when no payload enum fields).
+        format(out, "fn ", sname, "_open<F>() { var t = ", sname, "Table {}; F(t); }\n");
+        var has_enum = false;
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            if ct_is_enum_ty(pool, enums[..], owner, decl_str(pool, fd.ty)) { has_enum = true; break; }
+        }
+        if !has_enum {
+            format(out, "fn ", sname, "_put(t: ", sname, "Table&, r: ", sname, ") -> i32 {\n");
+            format(out, "    return ", sname, "_insert(t");
+            for fd in fds {
+                if decl_str(pool, fd.owner) != owner { continue; }
+                let fnm = decl_str(pool, fd.name);
+                let fty = decl_str(pool, fd.ty);
+                if ct_is_str_ty(fty) {
+                    format(out, ", r.", fnm, "[..]");
+                } else {
+                    format(out, ", r.", fnm);
+                }
+            }
+            out.append(");\n}\n");
+        }
         emit_line_reset(out);
     }
 

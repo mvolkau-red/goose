@@ -515,7 +515,7 @@ fn gp_predict(m: const GpModel&, x: const f64[:]) -> f64, f64 {
         for i in 0..n { kp[i] = kstar[m.chol_perm[i]]; }
         trsv_lower_buf(m.chol_meta, m.buf[0..xoff], kp[0..n], v[0..n]);
     }
-    var v2 = chol_dot4(v[0..n], 0, v[0..n], 0, n);
+    let v2 = chol_dot4(v[0..n], 0, v[0..n], 0, n);
     var var_n = m.sf2 - v2;
     if !(var_n > 1e-12) || !is_finite(var_n) { var_n = 1e-12; }
     let mu = m.y_mean + m.y_std * mu_n;

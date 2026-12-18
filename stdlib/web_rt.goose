@@ -380,9 +380,14 @@ root struct Ctx {
     gfork_lsn:    u64                           = 0,
     close_after:   bool                          = false,
     paused:        bool                          = false,
-    shed_tracked:   bool                          = false,
-    shed_fast_fail: bool                          = false,
-    shed_admit_ns:  i64                           = 0,
+    shed_tracked:    bool                          = false,
+    shed_fast_fail:  bool                          = false,
+    shed_admit_ns:   i64                           = 0,
+    dbr_on:          bool                          = false,
+    dbr_priority_hi: bool                          = false,
+    dbr_ext_permille: i64                          = 0,
+    dbr_seq:         u64                           = 0,
+    dbr_rope:        ilp::DbrRope                  = ilp::DbrRope { .. },
     rbuf:         u8[>..]                       = [],
     wbuf:         u8[>..]                       = [],
     param0:       u8[>..]                       = [],
@@ -733,10 +738,12 @@ fn submit_write3(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
             keep_alive:    ctx.keep_alive, is_h2: ctx.is_h2, h2_sid: ctx.h2_sid,
             shed_tracked:  ctx.shed_tracked, shed_admit_ns: ctx.shed_admit_ns,
         });
+        if ctx.dbr_on { ilp::dbr_publish_permille(ctx.dbr_rope, max(pending_wr_pressure_permille(ctx), ctx.dbr_ext_permille)); }
         http::abort_response(port);
         ctx.paused = true;
         return true;
     }
+    if ctx.dbr_on { ilp::dbr_publish_permille(ctx.dbr_rope, 1000); }
     http::abort_response(port);
     send_503_retry_after(ctx, w, 1, "busy");
     return false;
@@ -747,16 +754,23 @@ pure fn pending_wr_pressure_permille(ctx: const Ctx&) -> i64 {
     return ilp::dbr_stage_permille(ctx.pending_wr.count, MAX_PENDING_WR);
 }
 
-// Shared handler dispatch with optional CoDel+Gradient2 load shedding (`shed_on = false` -> 0 overhead).
-// When `ctx.paused == true` (async DB write), completion is deferred to the `WriteAck` drain path!
-fn dispatch_with_shedder<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&, path: const u8[:]) {
-    ctx.shed_tracked = false;
-    ctx.shed_fast_fail = false;
-    ctx.shed_admit_ns = 0;
-    if !shed_on {
-        F(ctx);
-        return;
-    }
+// Updates worker `ilp::DbrRope` with downstream write-queue, WAL, S3 lag, TX, and custom pressures.
+// Retains max external pressure across write/ack churn so Red/Yellow WAL/S3 signals are never clobbered!
+fn dbr_update_pressure(ctx: Ctx&, wal_permille: i64 = 0, s3_lag: bool = false,
+                       tx_permille: i64 = 0, extra_permille: i64 = 0) {
+    let s3_p: i64 = if s3_lag { 1000 } else { 0 };
+    ctx.dbr_ext_permille = clamp(max(max(wal_permille, s3_p), max(tx_permille, extra_permille)), 0, 1000);
+    ilp::dbr_publish_max5(
+        ctx.dbr_rope,
+        pending_wr_pressure_permille(ctx),
+        wal_permille,
+        s3_p,
+        tx_permille,
+        extra_permille);
+}
+
+// Inner handler dispatch after DBR admission (shared by `dispatch_with_shedder` and `dispatch_with_shedder_dbr`).
+fn dispatch_after_dbr<F>(ctx: Ctx&, shedder: ilp::LoadShedder&, path: const u8[:]) {
     if !ilp::shedder_try_admit(shedder, path) {
         send_503_retry_after(ctx, ctx.wbuf, 1, "overloaded");
         return;
@@ -770,6 +784,45 @@ fn dispatch_with_shedder<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&
         let t1 = clock_ns();
         ilp::shedder_finish_status(shedder, t1 - t0, t1, ctx.shed_fast_fail);
     }
+}
+
+// Shared handler dispatch with optional CoDel+Gradient2 + `ilp::DbrRope` load shedding (`shed_on = false` -> 0 overhead).
+// When `ctx.paused == true` (async DB write), completion is deferred to the `WriteAck` drain path!
+fn dispatch_with_shedder<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&, path: const u8[:]) {
+    ctx.shed_tracked = false;
+    ctx.shed_fast_fail = false;
+    ctx.shed_admit_ns = 0;
+    if !shed_on {
+        F(ctx);
+        return;
+    }
+    if ctx.dbr_on {
+        ctx.dbr_seq += 1;
+        if !ilp::dbr_admit(ctx.dbr_rope, path, ctx.dbr_priority_hi, ctx.dbr_seq) {
+            send_503_retry_after(ctx, ctx.wbuf, 1, "overloaded");
+            return;
+        }
+    }
+    dispatch_after_dbr(ctx, shedder, path) { c => F(c); };
+}
+
+// Variant accepting an explicit cross-thread shared `ilp::DbrRope` alongside `LoadShedder` (single DBR check!).
+fn dispatch_with_shedder_dbr<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&,
+                                rope: const ilp::DbrRope&, path: const u8[:],
+                                priority_hi: bool = false) {
+    ctx.shed_tracked = false;
+    ctx.shed_fast_fail = false;
+    ctx.shed_admit_ns = 0;
+    if !shed_on {
+        F(ctx);
+        return;
+    }
+    ctx.dbr_seq += 1;
+    if !ilp::dbr_admit(rope, path, priority_hi, ctx.dbr_seq) {
+        send_503_retry_after(ctx, ctx.wbuf, 1, "overloaded");
+        return;
+    }
+    dispatch_after_dbr(ctx, shedder, path) { c => F(c); };
 }
 
 // ============================================================================
@@ -1096,6 +1149,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 1024, 0, 100000);
     let shed_on = max_conc > 0;
     var shedder = ilp::shedder_new(max(1, max_conc / 16), max(1, max_conc));
+    ctx.dbr_on = shed_on;
+    ctx.dbr_rope = ilp::dbr_new();
     ctx.wake_evfd = io_ring::wake_fd(ring);
 
     var lfd:     i64     = -1;
@@ -1483,6 +1538,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     let s_tr = pw.shed_tracked;
                     let s_ns = pw.shed_admit_ns;
                     let _ = ctx.pending_wr.remove(ack.tag);
+                    if ctx.dbr_on { ilp::dbr_publish_permille(ctx.dbr_rope, max(pending_wr_pressure_permille(ctx), ctx.dbr_ext_permille)); }
                     if s_tr {
                         let t1 = clock_ns();
                         ilp::shedder_finish(shedder, t1 - s_ns, t1);
@@ -1688,6 +1744,8 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 1024, 0, 100000);
     let shed_on = max_conc > 0;
     var shedder = ilp::shedder_new(max(1, max_conc / 16), max(1, max_conc));
+    ctx.dbr_on = shed_on;
+    ctx.dbr_rope = ilp::dbr_new();
     let boot_ns: i64 = clock_ns();
     var now_sec: u32 = 1;
     var last_sweep_sec: u32 = 1;
@@ -2190,6 +2248,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     let s_tr = pw.shed_tracked;
                     let s_ns = pw.shed_admit_ns;
                     let _ = ctx.pending_wr.remove(ack.tag);
+                    if ctx.dbr_on { ilp::dbr_publish_permille(ctx.dbr_rope, max(pending_wr_pressure_permille(ctx), ctx.dbr_ext_permille)); }
                     if s_tr {
                         let t1 = clock_ns();
                         ilp::shedder_finish(shedder, t1 - s_ns, t1);

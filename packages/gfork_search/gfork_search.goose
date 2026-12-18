@@ -1123,6 +1123,8 @@ struct SearchHit {
 
 root struct SearchIndex {
     dim:                i64                 = 64,
+    user_dim:           i64                 = 64,
+    auto_centroid:      bool                = false,
     rot_seed:           u64                 = 0x39B05EA2C41F0001,
     delta_limit:        i64                 = 128,
     split_threshold:    i64                 = 512,
@@ -1156,20 +1158,37 @@ root struct SearchIndex {
     cow_compactions:    u64                 = 0,
 }
 
-fn search_init(idx: SearchIndex&, dim: i64, centroids_flat: const f32[:],
+// 95/5 zero-config `search_init`: accepts any `dim` in `1..=MAX_SEARCH_DIM` (auto-padded to 64-multiple
+// with zero tail, preserving exact L2!) and optional empty `centroids_flat` (exact flat scan `<= 2048` docs,
+// then organic CoW cluster split via `split_cluster_cow`!).
+fn search_init(idx: SearchIndex&, dim: i64, centroids_flat: const f32[:] = [],
                rot_seed: u64 = 0x39B05EA2C41F0001, delta_limit: i64 = 128, split_threshold: i64 = 512) -> bool {
-    if dim < 64 || dim > MAX_SEARCH_DIM || (dim & 63) != 0 ||
-       centroids_flat.len == 0 || (centroids_flat.len % dim) != 0 {
-        return false;
-    }
-    let nc = centroids_flat.len / dim;
-    idx.dim = dim;
+    if dim <= 0 || dim > MAX_SEARCH_DIM { return false; }
+    let pad_dim = ((dim + 63) / 64) * 64;
+    if pad_dim > MAX_SEARCH_DIM { return false; }
+    let has_c = centroids_flat.len > 0;
+    if has_c && (centroids_flat.len % dim) != 0 { return false; }
+    let nc = if has_c { centroids_flat.len / dim } else { 1 };
+    idx.user_dim = dim;
+    idx.dim = pad_dim;
+    idx.auto_centroid = !has_c;
     idx.rot_seed = rot_seed;
     idx.delta_limit = if delta_limit < 8 { 8 } else { delta_limit };
     idx.split_threshold = if split_threshold < 32 { 32 } else { split_threshold };
     idx.num_clusters = nc;
     idx.centroids.clear();
-    idx.centroids.append(centroids_flat);
+    if has_c {
+        if dim == pad_dim {
+            idx.centroids.append(centroids_flat);
+        } else {
+            idx.centroids.resize(nc * pad_dim, 0.0);
+            for ci in 0..nc {
+                for j in 0..dim { idx.centroids[ci * pad_dim + j] = centroids_flat[ci * dim + j]; }
+            }
+        }
+    } else {
+        idx.centroids.resize(pad_dim, 0.0);
+    }
     idx.segs.clear();
     idx.seg_packed.clear();
     idx.seg_metas.clear();
@@ -1191,9 +1210,9 @@ fn search_init(idx: SearchIndex&, dim: i64, centroids_flat: const f32[:],
     idx.live_morsels.clear();
     idx.raw_vecs.clear();
     idx.scratch_rot.clear();
-    idx.scratch_rot.resize(dim, 0.0);
+    idx.scratch_rot.resize(pad_dim, 0.0);
     idx.scratch_code.clear();
-    idx.scratch_code.resize(dim / 8, 0);
+    idx.scratch_code.resize(pad_dim / 8, 0);
     idx.read_lsn = 0;
     idx.live_docs = 0;
     idx.cow_splits = 0;
@@ -1482,7 +1501,7 @@ fn split_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
 // Upserts a document's vector + tenant into the 3-layer CoW LIRE index, advancing `read_lsn` atomically!
 // Fail-closed: rejects cross-tenant hijack if `doc_id` is currently live under a different tenant!
 fn upsert_doc(idx: SearchIndex&, doc_id: u32, tenant_id: u32, vec: const f32[:]) -> bool {
-    if vec.len != idx.dim { return false; }
+    if vec.len != idx.user_dim && vec.len != idx.dim { return false; }
     let d = doc_id as i64;
     let dim = idx.dim;
     if d < idx.doc_live.len && idx.doc_live[d] && idx.doc_tenant[d] != tenant_id {
@@ -1505,18 +1524,26 @@ fn upsert_doc(idx: SearchIndex&, doc_id: u32, tenant_id: u32, vec: const f32[:])
     idx.doc_tenant[d] = tenant_id;
     idx.doc_version[d] += 1;
     morsel_set(idx.live_morsels[d / MORSEL_DOCS], d % MORSEL_DOCS);
-    for k in 0..dim { idx.raw_vecs[d * dim + k] = vec[k]; }
+    let copy_len = if vec.len < idx.user_dim { vec.len } else { idx.user_dim };
+    for k in 0..copy_len { idx.raw_vecs[d * dim + k] = vec[k]; }
+    for k in copy_len..dim { idx.raw_vecs[d * dim + k] = 0.0; }
+    if idx.auto_centroid && idx.num_clusters == 1 && idx.live_docs == 1 {
+        for k in 0..dim { idx.centroids[k] = idx.raw_vecs[d * dim + k]; }
+        idx.auto_centroid = false;
+    }
 
-    let cid = nearest_centroid(idx, vec);
+    let v_pad = idx.raw_vecs[d * dim..(d + 1) * dim];
+    let cid = nearest_centroid(idx, v_pad);
     idx.doc_cluster[d] = cid as! i32;
 
-    let meta = encode_rabitq1(vec, idx.centroids[cid * dim..(cid + 1) * dim],
+    let meta = encode_rabitq1(v_pad, idx.centroids[cid * dim..(cid + 1) * dim],
                               idx.rot_seed, doc_id, idx.scratch_code[..], idx.scratch_rot[..]);
     push_delta_entry(idx, cid, doc_id, idx.doc_version[d], meta, idx.scratch_code[..]);
 
     idx.read_lsn += 1;
     if idx.deltas[cid].count >= idx.delta_limit {
-        if idx.segs[cid].n_vecs + idx.deltas[cid].count >= idx.split_threshold {
+        if idx.segs[cid].n_vecs + idx.deltas[cid].count >= idx.split_threshold ||
+           (idx.num_clusters == 1 && idx.live_docs > MORSEL_DOCS) {
             return split_cluster_cow(idx, cid);
         }
         return compact_cluster_cow(idx, cid);
@@ -1675,17 +1702,44 @@ fn dist_topm_insert(ids: u32[>..]&, dists: f32[>..]&, m: i64, doc_id: u32, dist:
 //   - Hardened AVX2 FastScan over top-`nprobe` CoW segments with defense-in-depth `doc_tenant == tenant_id`,
 //   - 8-in-flight MLP exact `f32` rescore over top-`rescore_m` candidates!
 // Returns `used_exact_bypass: bool`.
-fn search_dense(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
-                masks: const MorselMask[:], mask_cnt: i64,
-                k: i64, nprobe: i64, rescore_m: i64, out: SearchHit[>..]&) -> bool {
+// Stage 40B opt-in 14 ns monotonic `nprobe` early-exit gate calibrated by `gfork_opt::CrcCalibrator`.
+// Evaluates zero-cost relative centroid distance margin `(dc - d0) / max(d0, 1e-6) > tau`
+// without touching `#policy` `MorselMask` or `u16` BMW pruning!
+struct ProbeGate {
+    enabled:    bool = false,
+    min_probes: i64  = 1,
+    tau:        f32  = 1e30,
+}
+
+pure fn probe_centroid_margin(d0: f32, dc: f32) -> f32 {
+    if dc <= d0 { return 0.0; }
+    let denom = if d0 > 1e-6 { d0 } else { 1e-6 };
+    return (dc - d0) / denom;
+}
+
+// Core dense search with optional `ProbeGate` early-exit and exact `probes_used_out` telemetry.
+fn search_dense_gated(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
+                      masks: const MorselMask[:], mask_cnt: i64,
+                      k: i64, nprobe: i64, rescore_m: i64,
+                      gate: const ProbeGate&, probes_used_out: i64&,
+                      out: SearchHit[>..]&) -> bool {
     out.clear();
-    if k <= 0 || query.len != idx.dim || mask_cnt <= 0 { return false; }
+    probes_used_out = 0;
+    if k <= 0 || (query.len != idx.user_dim && query.len != idx.dim) || mask_cnt <= 0 { return false; }
     let dim = idx.dim;
+    let need_pad = idx.user_dim < dim;
+    var q_pad: f32[>..] = [];
+    if need_pad {
+        q_pad.resize(dim, 0.0);
+        for j in 0..idx.user_dim { q_pad[j] = query[j]; }
+    }
+    let qv: const f32[:] = if need_pad { q_pad[..] } else { query };
     var cand_ids:   u32[>..] = [];
     var cand_dists: f32[>..] = [];
 
-    // `< 2%` selectivity exact bypass: skips IVF approximation completely for 100% pre-filter recall!
-    if morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) {
+    // `< 2%` selectivity exact bypass OR single-cluster small index (`<= 2048` docs): 100% exact recall!
+    if morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) ||
+       (idx.num_clusters == 1 && idx.live_docs <= MORSEL_DOCS) {
         for m in 0..masks.len {
             let base = m * MORSEL_DOCS;
             let mlen = masks[m].len;
@@ -1699,7 +1753,7 @@ fn search_dense(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
                     if off >= mlen { break; }
                     let d = base + off;
                     if d < idx.doc_live.len && idx.doc_live[d] && idx.doc_tenant[d] == tenant_id {
-                        let d2 = l2_sq_f32(query, idx.raw_vecs[d * dim..(d + 1) * dim]);
+                        let d2 = l2_sq_f32(qv, idx.raw_vecs[d * dim..(d + 1) * dim]);
                         dist_topm_insert(cand_ids, cand_dists, k, d as! u32, d2);
                     }
                 }
@@ -1708,18 +1762,22 @@ fn search_dense(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
         for i in 0..cand_ids.len {
             out.push(SearchHit { doc_id: cand_ids[i], score: cand_dists[i] });
         }
+        probes_used_out = 1;
         return true;
     }
 
-    // Standard IVF + RaBitQ FastScan path over top-`nprobe` centroids
+    // Standard IVF + RaBitQ FastScan path over top-`nprobe` centroids (with optional 14 ns `ProbeGate`)
     let probe_n = if nprobe <= 0 { 1 } else if nprobe > idx.num_clusters { idx.num_clusters } else { nprobe };
     var c_dists: f32[>..] = [];
     c_dists.resize(idx.num_clusters, 0.0);
     for ci in 0..idx.num_clusters {
-        c_dists[ci] = -l2_sq_f32(query, idx.centroids[ci * dim..(ci + 1) * dim]);
+        c_dists[ci] = -l2_sq_f32(qv, idx.centroids[ci * dim..(ci + 1) * dim]);
     }
     var probe_cids: i64[>..] = [];
     sort_simd::argtopk_desc(c_dists[..], probe_n, probe_cids);
+
+    let raw_d0: f32 = if probe_cids.len > 0 { -c_dists[probe_cids[0]] } else { 0.0 };
+    let min_p = max(1, gate.min_probes);
 
     let top_m = if rescore_m < k { k } else { rescore_m };
     var q_rot: f32[>..] = [];
@@ -1729,8 +1787,14 @@ fn search_dense(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
     let cbytes = dim / 8;
     let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
 
-    for ci in probe_cids {
-        for j in 0..dim { q_rot[j] = query[j] - idx.centroids[ci * dim + j]; }
+    for pi in 0..probe_cids.len {
+        let ci = probe_cids[pi];
+        if gate.enabled && pi >= min_p {
+            let dc = -c_dists[ci];
+            if probe_centroid_margin(raw_d0, dc) > gate.tau { break; }
+        }
+        probes_used_out += 1;
+        for j in 0..dim { q_rot[j] = qv[j] - idx.centroids[ci * dim + j]; }
         rabitq_rotate_inplace(q_rot[..], idx.rot_seed);
         prepare_fastscan_query(q_rot[..], fq);
 
@@ -1789,13 +1853,39 @@ fn search_dense(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
             if pd * dim < idx.raw_vecs.len { prefetch_read(idx.raw_vecs[pd * dim], 2); }
         }
         let d = cand_ids[i] as i64;
-        let exact_d2 = l2_sq_f32(query, idx.raw_vecs[d * dim..(d + 1) * dim]);
+        let exact_d2 = l2_sq_f32(qv, idx.raw_vecs[d * dim..(d + 1) * dim]);
         dist_topm_insert(final_ids, final_dists, k, cand_ids[i], exact_d2);
     }
     for i in 0..final_ids.len {
         out.push(SearchHit { doc_id: final_ids[i], score: final_dists[i] });
     }
     return false;
+}
+
+// Dense search with backward-compatible 9-arg signature (`ProbeGate` off = 0% tax).
+fn search_dense(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
+                masks: const MorselMask[:], mask_cnt: i64,
+                k: i64, nprobe: i64, rescore_m: i64, out: SearchHit[>..]&) -> bool {
+    let no_gate = ProbeGate {};
+    var used: i64 = 0;
+    return search_dense_gated(idx, tenant_id, query, masks, mask_cnt, k, nprobe, rescore_m,
+                              no_gate, used, out);
+}
+
+// 95/5 zero-config dense search: builds tenant `MorselMask`, auto-computes `nprobe = clamp(isqrt(C), 1, 16)`
+// and `rescore_m = clamp(k * 6, 32, 256)` with zero manual mask ceremony! Returns `true` iff `out.len > 0`.
+fn search_dense_simple(idx: const SearchIndex&, query: const f32[:], out: SearchHit[>..]&,
+                       k: i64 = 10, tenant_id: u32 = 0) -> bool {
+    var masks: MorselMask[>..] = [];
+    let empty_attr: MorselMask[0] = [];
+    let cnt = build_tenant_morsel_masks(idx, tenant_id, empty_attr[..], false, masks);
+    if cnt <= 0 { out.clear(); return false; }
+    var isq: i64 = 1;
+    while (isq + 1) * (isq + 1) <= idx.num_clusters { isq += 1; }
+    let nprobe = clamp(isq, 1, 16);
+    let rescore_m = clamp(k * 6, 32, 256);
+    let _ = search_dense(idx, tenant_id, query, masks[..], cnt, k, nprobe, rescore_m, out);
+    return out.len > 0;
 }
 
 // Deterministic IEEE-754 `totalOrder` Reciprocal Rank Fusion (`1 / (k_rrf + rank + 1)`):

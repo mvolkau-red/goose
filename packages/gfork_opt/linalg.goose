@@ -3,7 +3,7 @@
 // portable outward-rounded f64 Krawczyk residual certification.
 namespace gfork_opt;
 
-import std, math, vsimd, gfork_search;
+import std, math, vsimd, gfork_search, gfork_prism;
 
 // Re-export / index helper proved abort-free by Z3.
 pure fn chol_idx(stride: i64, r: i64, c: i64) -> i64
@@ -561,28 +561,71 @@ fn chol_vjp(cf: const CholeskyFactor&, l_bar_in: const f64[:], a_bar: f64[:]) {
     }
 }
 
-// Portable IEEE-754 outward rounding (Eshkol ADR-0058: zero `fesetround`, exact IEEE-754 nextUp/nextDown).
-pure fn fl_next_up(x: f64) -> f64 {
-    if x != x { return x; }
-    let inf = float_text::f64_from_bits(0x7FF0000000000000);
-    if x == inf { return x; }
-    if x == -inf { return float_text::f64_from_bits(0xFFEFFFFFFFFFFFFF); }
-    if x == 0.0 { return float_text::f64_from_bits(1); }
-    let bits = float_text::f64_to_bits(x);
-    let nxt = if x > 0.0 { bits + 1 } else { bits - 1 };
-    return float_text::f64_from_bits(nxt);
+// Rank-1 orthogonal Givens Cholesky update on flat buffers: L L^T + (P x)(P x)^T -> L' L'^T in O(n^2).
+// Uses scaled hypot + orthogonal Givens (`c = lkk/r`, `s = xk/r`, 0 divisions by `lkk`, condition number 1)
+// staged into a temporary copy so `l_buf` is NEVER partially mutated on invalid/overflowing inputs!
+fn cholupdate_buf(meta: CholeskyMeta, l_buf: f64[:], perm_buf: const i64[:], x_in: const f64[:]) -> bool {
+    let n = meta.n;
+    let st = meta.stride;
+    if n <= 0 || st < n || x_in.len < n || l_buf.len < n * st || perm_buf.len < n { return false; }
+    var x: f64[>..] = [];
+    x.resize(n, 0.0);
+    for i in 0..n {
+        let pi = perm_buf[i];
+        if pi < 0 || pi >= x_in.len { return false; }
+        let v = x_in[pi];
+        if !is_finite(v) { return false; }
+        x[i] = v;
+    }
+    var l_new: f64[>..] = [];
+    l_new.resize(n * st, 0.0);
+    for i in 0..n {
+        let lii = l_buf[i * st + i];
+        if !is_finite(lii) || !(lii > 0.0) { return false; }
+        for j in 0..(i + 1) {
+            let v = l_buf[i * st + j];
+            if !is_finite(v) { return false; }
+            l_new[i * st + j] = v;
+        }
+    }
+    for k in 0..n {
+        let lkk = l_new[k * st + k];
+        let xk = x[k];
+        if xk == 0.0 { continue; }
+        let ax = abs(xk);
+        let m = if lkk > ax { lkk } else { ax };
+        if !is_finite(m) || !(m > 0.0) { return false; }
+        let u = lkk / m;
+        let w = xk / m;
+        let r = m * sqrt(u * u + w * w);
+        if !is_finite(r) || !(r > 0.0) { return false; }
+        let c = lkk / r;
+        let s = xk / r;
+        l_new[k * st + k] = r;
+        for i in (k + 1)..n {
+            let lik = l_new[i * st + k];
+            let xi = x[i];
+            let nlik = c * lik + s * xi;
+            let nxi = c * xi - s * lik;
+            if !is_finite(nlik) || !is_finite(nxi) { return false; }
+            l_new[i * st + k] = nlik;
+            x[i] = nxi;
+        }
+    }
+    for i in 0..n {
+        for j in 0..(i + 1) { l_buf[i * st + j] = l_new[i * st + j]; }
+    }
+    return true;
 }
 
-pure fn fl_next_down(x: f64) -> f64 {
-    if x != x { return x; }
-    let inf = float_text::f64_from_bits(0x7FF0000000000000);
-    if x == -inf { return x; }
-    if x == inf { return float_text::f64_from_bits(0x7FEFFFFFFFFFFFFF); }
-    if x == 0.0 { return float_text::f64_from_bits(((1 as u64) << 63) | 1); }
-    let bits = float_text::f64_to_bits(x);
-    let nxt = if x > 0.0 { bits - 1 } else { bits + 1 };
-    return float_text::f64_from_bits(nxt);
+// Rank-1 Givens Cholesky update on `CholeskyFactor` (delegates to `cholupdate_buf`).
+fn cholupdate(cf: CholeskyFactor&, x_in: const f64[:]) -> bool {
+    return cholupdate_buf(cf.meta, cf.l[..], cf.perm[..], x_in);
 }
+
+// Portable IEEE-754 outward rounding (delegated to `packages/gfork_prism/interval.goose`, zero duplication!).
+pure fn fl_next_up(x: f64) -> f64 { return gfork_prism::fl_next_up(x); }
+pure fn fl_next_down(x: f64) -> f64 { return gfork_prism::fl_next_down(x); }
 
 struct KrawczykCert {
     theta_hi:  f64  = 1.0,
@@ -638,14 +681,17 @@ fn krawczyk_check(a: const f64[:], cf: const CholeskyFactor&) -> KrawczykCert {
             var lo = if i == j { 1.0 } else { 0.0 };
             var hi = lo;
             for k in 0..n {
-                let p = r_inv[i * n + k] * a_eff[k * n + j];
-                if !is_finite(p) { return fail; }
-                lo = fl_next_down(lo - fl_next_up(p));
-                hi = fl_next_up(hi - fl_next_down(p));
+                let rv = r_inv[i * n + k];
+                let av = a_eff[k * n + j];
+                let p_dn = gfork_prism::mul_dn(rv, av);
+                let p_up = gfork_prism::mul_up(rv, av);
+                if !is_finite(p_dn) || !is_finite(p_up) { return fail; }
+                lo = gfork_prism::sub_dn(lo, p_up);
+                hi = gfork_prism::sub_up(hi, p_dn);
             }
             if !is_finite(lo) || !is_finite(hi) { return fail; }
             let mag = max(abs(lo), abs(hi));
-            row_hi = fl_next_up(row_hi + mag);
+            row_hi = gfork_prism::add_up(row_hi, mag);
             if !is_finite(row_hi) { return fail; }
         }
         if row_hi > theta_hi { theta_hi = row_hi; }

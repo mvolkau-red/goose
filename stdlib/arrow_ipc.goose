@@ -3,6 +3,7 @@
 // Message/Footer tables, 64-byte aligned buffers, nullable validity bitmaps, UTF-8 offsets+data,
 // FixedSizeBinary(16) for U128/Dec128, and optional ZSTD BodyCompression (codec=1).
 import std;
+import os;
 import binary;
 import zstd;
 import gfork_columns;
@@ -771,4 +772,12 @@ fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
         if !parse_record_batch(mfb, htbl, body, tbl) { return false; }
     }
     return true;
+}
+
+// 95/5 zero-config file opener: reads an Arrow IPC `.arrow` file (or falls back to IPC stream) into `Table`.
+fn open_arrow(path: const u8[:], tbl: gfork_columns::Table&) -> bool {
+    let raw, ok = ::read_file(path);
+    if !ok || raw.len == 0 { return false; }
+    if read_file(raw[..], tbl) { return true; }
+    return read_stream(raw[..], tbl);
 }

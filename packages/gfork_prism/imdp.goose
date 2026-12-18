@@ -199,3 +199,57 @@ pure fn conformal_prob_interval(k_hits: i64, n_trials: i64, alpha: f64) -> ProbI
     let hi = clamp01(add_up(p_hi_hat, rad_up));
     return ProbInterval { lo: lo, hi: if hi < lo { lo } else { hi } };
 }
+
+// Appends an empirical IMDP choice calibrated from finite-sample transition counts `counts[0..k)`
+// via Bonferroni-split Conformal/Hoeffding intervals (`alpha_k = div_dn(alpha, k)`).
+// Guaranteed simplex-feasible (`sum(lo) <= 1 <= sum(hi)`) because empirical `counts[j]/n` lies in every interval!
+fn mdp_add_choice_empirical(m: MdpGraph&, act_id: i32, dsts: const u32[:],
+                            counts: const i64[:], alpha: f64) -> bool {
+    let k = dsts.len;
+    if k <= 0 || counts.len != k || !is_finite_f64(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        return false;
+    }
+    var n: i64 = 0;
+    let exact_int_max: i64 = 9007199254740992;
+    for j in 0..k {
+        if counts[j] < 0 || counts[j] > exact_int_max - n { return false; }
+        n += counts[j];
+    }
+    if n <= 0 { return false; }
+    let alpha_k = div_dn(alpha, k);
+    var lo: f64[>..] = [];
+    var hi: f64[>..] = [];
+    for j in 0..k {
+        let iv = conformal_prob_interval(counts[j], n, alpha_k);
+        lo.push(iv.lo);
+        hi.push(iv.hi);
+    }
+    mdp_add_choice_imdp(m, act_id, dsts, lo[..], hi[..]);
+    return true;
+}
+
+// Recalibrates an existing choice `c`'s `[e_prob_lo, e_prob_hi]` intervals in-place from new VOPR/shadow counts.
+fn imdp_recalibrate_choice(m: MdpGraph&, c: i64, counts: const i64[:], alpha: f64) -> bool {
+    if c < 0 || c >= m.c_act.len || !is_finite_f64(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        return false;
+    }
+    let e0 = m.c_off[c];
+    let e1 = m.c_off[c + 1];
+    let k = e1 - e0;
+    if k <= 0 || counts.len != k { return false; }
+    var n: i64 = 0;
+    let exact_int_max: i64 = 9007199254740992;
+    for j in 0..k {
+        if counts[j] < 0 || counts[j] > exact_int_max - n { return false; }
+        n += counts[j];
+    }
+    if n <= 0 { return false; }
+    let alpha_k = div_dn(alpha, k);
+    for j in 0..k {
+        let iv = conformal_prob_interval(counts[j], n, alpha_k);
+        m.e_prob_lo[e0 + j] = iv.lo;
+        m.e_prob_hi[e0 + j] = iv.hi;
+        if iv.lo != iv.hi { m.is_exact = false; }
+    }
+    return true;
+}

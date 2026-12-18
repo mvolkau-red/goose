@@ -12,7 +12,7 @@
 //   - Native `@spec::model("gfork_ledger")` finite-state formal model + `TEMP_LEADSTO` liveness
 namespace gfork_ledger;
 
-import std, sim, binary, blake3, ilp, storage_sim, gfork_core, merkle_log, spec;
+import std, os, sim, binary, blake3, ilp, storage_sim, gfork_core, merkle_log, spec;
 
 // ============================================================================
 // 1. Constants, Flag Bitmasks, Error Codes, & Exact 128 B `#align(64)` ABI
@@ -1111,6 +1111,57 @@ fn commit_transfers_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev
     }
     let n_ok = create_transfers_batch(eng, xfrs, eff_ts, errs_out);
     return lsn, n_ok, true;
+}
+
+// 95/5 zero-config durable batch committers (no dummy `MerkleLog` required when tamper_evident is off!).
+fn commit_accounts<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                      accts: const Account[:], batch_ts: u64,
+                      errs_out: BatchResult[>..]&) -> u64, i64, bool {
+    var unused_mlog = merkle_log::MerkleLog {};
+    return commit_accounts_wal(eng, core, dev, s, unused_mlog, false, accts, batch_ts, errs_out);
+}
+
+fn commit_transfers<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                       xfrs: const Transfer[:], batch_ts: u64,
+                       errs_out: BatchResult[>..]&) -> u64, i64, bool {
+    var unused_mlog = merkle_log::MerkleLog {};
+    return commit_transfers_wal(eng, core, dev, s, unused_mlog, false, xfrs, batch_ts, errs_out);
+}
+
+// 95/5 zero-config scoped RAII durable opener mirroring `gfork_kv::kv_open<F>`:
+// auto create-or-recover + replay + conservation audit + `defer direct_close`!
+fn ledger_open<F>(path: const u8[:],
+                  max_accounts: i64 = 65536,
+                  max_transfers: i64 = 262144,
+                  wal_zone_bytes: i64 = 16777216,
+                  disk_cap_bytes: i64 = 268435456) -> bool {
+    if path.len == 0 { return false; }
+    var sl: i64 = path.len - 1;
+    while sl >= 0 && path[sl] != '/' && path[sl] != '\\' { sl -= 1; }
+    let dir_path: const u8[:] = if sl == 0 { "/" }
+                                else if sl == 2 && path[1] == ':' { path[..3] }
+                                else if sl > 0 { path[..sl] }
+                                else { "." };
+    var eng = LedgerEngine {};
+    ledger_init(eng, max_accounts, max_transfers);
+    var core = gfork_core::GforkCore {};
+    var dev = storage_sim::DirectIoRing {};
+    var s = sim::Sim {};
+    sim::init_seed(s, 1, 1000000);
+    s.buggify_on = false;
+    s.check_cov = false;
+    let create_fresh = !file_exists(path);
+    let ccfg = gfork_core::CoreConfig {
+        wal_zone_bytes: wal_zone_bytes,
+        disk_cap_bytes: disk_cap_bytes,
+    };
+    if !gfork_core::open_direct(core, dev, s, dir_path, path, ccfg, create_fresh) { return false; }
+    defer { storage_sim::direct_close(dev); }
+    if !create_fresh {
+        if !replay_from_core_dev(eng, core, dev, s) { return false; }
+    }
+    F(eng, core, dev, s);
+    return true;
 }
 
 fn replay_one_batch_val(eng: LedgerEngine&, val: const u8[:],

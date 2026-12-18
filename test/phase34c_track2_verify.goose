@@ -42,6 +42,13 @@ struct SecretBid {
         max_cents: i64,
 }
 
+#record
+struct NamedTag {
+    #pk     id:    i64,
+    #unique label: const u8[:],
+    #cold   note:  const u8[:],
+}
+
 struct UserV1 {
     id:      i64 = 0,
     balance: i64 = 0,
@@ -173,6 +180,25 @@ fn test_1_stage15_records_and_hot_cold_soa(s: test::Suite&) {
     test::check(s, "z3_policy_art_anon_noninterf", !__z3_policy_ArticleRec_write_noninterference(0, 0, false));
     test::check(s, "z3_policy_bid_noninterf", !__z3_policy_SecretBid_read_noninterference(10, 20, false));
     test::eq_i64(s, "migrate_target_ver", migrate_user_v1_v2_TARGET_SCHEMA_VER, 2);
+
+    // Stage 40B 95/5 zero-config openers: `<S>_open` + struct-value `<S>_put` (numeric & string/cold fields):
+    SecretBid_open() { bt =>
+        let br0 = SecretBid_put(bt, SecretBid { id: 701, owner_id: 10, max_cents: 5000 });
+        let br1 = SecretBid_put(bt, SecretBid { id: 702, owner_id: 20, max_cents: 9000 });
+        let bdup = SecretBid_put(bt, SecretBid { id: 701, owner_id: 30, max_cents: 100 });
+        test::eq_i64(s, "rec_put_r0", br0, 0);
+        test::eq_i64(s, "rec_put_r1", br1, 1);
+        test::eq_i64(s, "rec_put_dup", bdup, gfork_records::IDX_EMPTY);
+        test::eq_i64(s, "rec_put_pk", SecretBid_by_pk(bt, 702), 1);
+    };
+    NamedTag_open() { nt =>
+        let tr0 = NamedTag_put(nt, NamedTag { id: 1, label: "urgent", note: "cold-note-payload" });
+        let tr_dup = NamedTag_put(nt, NamedTag { id: 2, label: "urgent", note: "dup" });
+        test::eq_i64(s, "rec_str_put_r0", tr0, 0);
+        test::eq_i64(s, "rec_str_put_dup", tr_dup, gfork_records::IDX_EMPTY);
+        test::eq_i64(s, "rec_str_put_uniq", NamedTag_by_label(nt, "urgent"), 0);
+        test::eq_str(s, "rec_str_put_cold", NamedTag_view_note(nt, 0), "cold-note-payload");
+    };
 }
 
 fn test_2_adt_column_storage(s: test::Suite&) {

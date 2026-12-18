@@ -38,24 +38,50 @@ struct ColdStreamSeg {
     digest:       u8[32] = [0; 32],
 }
 
+const DEFAULT_MAX_PRODUCERS: i64 = 4096;
+
 struct ProducerSeq {
-    producer_id: u64 = 0,
-    last_seq:    u64 = 0,
+    producer_id:   u64 = 0,
+    last_seq:      u64 = 0,
+    last_seen_off: u64 = 0,
+    lru_prev:      i32 = -1,
+    lru_next:      i32 = -1,
+    alive:         bool = true,
+}
+
+struct DelayNode {
+    visible_at_wall_ns: i64 = 0,
+    offset:             u64 = 0,
+}
+
+struct LeaseNode {
+    lease_until_ns: i64 = 0,
+    offset:         u64 = 0,
+    fence_token:    u64 = 0,
 }
 
 root struct StreamPartition {
-    name:           u8[>..]             = "default",
-    next_offset:    u64                 = 1,
-    next_fence:     u64                 = 1,
-    max_deliveries: i32                 = 3,
-    next_seg_id:    u64                 = 1,
-    first_active:   i64                 = 0,
-    msgs:           StreamMsg[>..]      = [],
-    payload_arena:  u8[>..]             = [],
-    producers:      ProducerSeq[>..]    = [],
-    prod_tab:       i64[>..]            = [],
-    cold_segs:      ColdStreamSeg[>..]  = [],
-    dlq_offsets:    u64[>..]            = [],
+    name:            u8[>..]             = "default",
+    next_offset:     u64                 = 1,
+    next_fence:      u64                 = 1,
+    max_deliveries:  i32                 = 3,
+    next_seg_id:     u64                 = 1,
+    first_active:    i64                 = 0,
+    max_producers:   i64                 = DEFAULT_MAX_PRODUCERS,
+    lru_head:        i32                 = -1,
+    lru_tail:        i32                 = -1,
+    prod_live:       i64                 = 0,
+    prod_tombstones: i64                 = 0,
+    msgs:            StreamMsg[>..]      = [],
+    payload_arena:   u8[>..]             = [],
+    producers:       ProducerSeq[>..]    = [],
+    prod_free:       i32[>..]            = [],
+    prod_tab:        i64[>..]            = [],
+    ready_heap:      u64[>..]            = [],
+    delay_heap:      DelayNode[>..]      = [],
+    lease_heap:      LeaseNode[>..]      = [],
+    cold_segs:       ColdStreamSeg[>..]  = [],
+    dlq_offsets:     u64[>..]            = [],
 }
 
 pure fn prod_mix(id: u64) -> u64 {
@@ -68,8 +94,10 @@ pure fn prod_mix(id: u64) -> u64 {
 fn prod_rehash(p: StreamPartition&, cap: i64) {
     p.prod_tab.clear();
     p.prod_tab.resize(cap, -1);
+    p.prod_tombstones = 0;
     let mask = cap - 1;
     for i in 0..p.producers.len {
+        if !p.producers[i].alive { continue; }
         var sl = (prod_mix(p.producers[i].producer_id) as! i64) & mask;
         while p.prod_tab[sl] >= 0 { sl = (sl + 1) & mask; }
         p.prod_tab[sl] = i;
@@ -82,11 +110,95 @@ fn prod_find_idx(p: const StreamPartition&, producer_id: u64) -> i64 {
     var sl = (prod_mix(producer_id) as! i64) & mask;
     for _ in 0..p.prod_tab.len {
         let idx = p.prod_tab[sl];
-        if idx < 0 { return -1; }
-        if p.producers[idx].producer_id == producer_id { return idx; }
+        if idx == -1 { return -1; }
+        if idx >= 0 && p.producers[idx].alive && p.producers[idx].producer_id == producer_id { return idx; }
         sl = (sl + 1) & mask;
     }
     return -1;
+}
+
+fn prod_lru_unlink(p: StreamPartition&, idx: i32) {
+    let pr = p.producers[idx].lru_prev;
+    let nx = p.producers[idx].lru_next;
+    if pr >= 0 { p.producers[pr].lru_next = nx; } else if p.lru_head == idx { p.lru_head = nx; }
+    if nx >= 0 { p.producers[nx].lru_prev = pr; } else if p.lru_tail == idx { p.lru_tail = pr; }
+    p.producers[idx].lru_prev = -1;
+    p.producers[idx].lru_next = -1;
+}
+
+fn prod_lru_push_head(p: StreamPartition&, idx: i32) {
+    p.producers[idx].lru_prev = -1;
+    p.producers[idx].lru_next = p.lru_head;
+    if p.lru_head >= 0 { p.producers[p.lru_head].lru_prev = idx; }
+    p.lru_head = idx;
+    if p.lru_tail < 0 { p.lru_tail = idx; }
+}
+
+fn prod_tab_tombstone(p: StreamPartition&, producer_id: u64) {
+    if p.prod_tab.len == 0 { return; }
+    let mask = p.prod_tab.len - 1;
+    var sl = (prod_mix(producer_id) as! i64) & mask;
+    for _ in 0..p.prod_tab.len {
+        let idx = p.prod_tab[sl];
+        if idx == -1 { return; }
+        if idx >= 0 && p.producers[idx].producer_id == producer_id {
+            p.prod_tab[sl] = -2;
+            p.prod_tombstones += 1;
+            return;
+        }
+        sl = (sl + 1) & mask;
+    }
+}
+
+fn prod_tab_insert(p: StreamPartition&, producer_id: u64, slot: i64) {
+    if p.prod_tab.len == 0 || (p.prod_live + p.prod_tombstones + 1) * 2 > p.prod_tab.len {
+        var ncap: i64 = if p.prod_tab.len == 0 { 16 } else { p.prod_tab.len };
+        while (p.prod_live + 1) * 2 > ncap { ncap *= 2; }
+        prod_rehash(p, ncap);
+        return;
+    }
+    let mask = p.prod_tab.len - 1;
+    var sl = (prod_mix(producer_id) as! i64) & mask;
+    while p.prod_tab[sl] >= 0 { sl = (sl + 1) & mask; }
+    if p.prod_tab[sl] == -2 && p.prod_tombstones > 0 { p.prod_tombstones -= 1; }
+    p.prod_tab[sl] = slot;
+}
+
+// Evicts LRU tail producers whose `last_seen_off` is older than `max_idle_offsets` behind the latest offset.
+fn evict_stale_producers(p: StreamPartition&, max_idle_offsets: u64) -> i64 {
+    if p.next_offset <= 1 { return 0; }
+    let last_off = p.next_offset - 1;
+    var evicted: i64 = 0;
+    while p.lru_tail >= 0 {
+        let idx = p.lru_tail;
+        let seen = p.producers[idx].last_seen_off;
+        if seen >= last_off || (last_off - seen) <= max_idle_offsets { break; }
+        prod_lru_unlink(p, idx);
+        prod_tab_tombstone(p, p.producers[idx].producer_id);
+        p.producers[idx].alive = false;
+        p.prod_free.push(idx);
+        p.prod_live -= 1;
+        evicted += 1;
+    }
+    return evicted;
+}
+
+pure fn delay_before(a: DelayNode, b: DelayNode) -> bool {
+    return a.visible_at_wall_ns < b.visible_at_wall_ns ||
+           (a.visible_at_wall_ns == b.visible_at_wall_ns && a.offset < b.offset);
+}
+
+pure fn lease_before(a: LeaseNode, b: LeaseNode) -> bool {
+    return a.lease_until_ns < b.lease_until_ns ||
+           (a.lease_until_ns == b.lease_until_ns && a.offset < b.offset);
+}
+
+fn push_ready_or_delay(p: StreamPartition&, off: u64, visible_at_wall_ns: i64) {
+    if visible_at_wall_ns > 0 {
+        heap_push(p.delay_heap, DelayNode { visible_at_wall_ns: visible_at_wall_ns, offset: off }) { a, b => delay_before(a, b) };
+    } else {
+        heap_push(p.ready_heap, off) { a, b => a < b };
+    }
 }
 
 pure fn valid_partition_name(name: const u8[:]) -> bool {
@@ -99,7 +211,8 @@ pure fn valid_partition_name(name: const u8[:]) -> bool {
     return true;
 }
 
-fn partition_init(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 3) -> bool {
+fn partition_init(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 3,
+                  max_producers: i64 = DEFAULT_MAX_PRODUCERS) -> bool {
     if !valid_partition_name(name) { return false; }
     p.name.clear();
     p.name.append(name);
@@ -108,21 +221,31 @@ fn partition_init(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 
     p.max_deliveries = if max_deliveries < 1 { 1 } else { max_deliveries };
     p.next_seg_id = 1;
     p.first_active = 0;
+    p.max_producers = if max_producers < 1 { 1 } else { max_producers };
+    p.lru_head = -1;
+    p.lru_tail = -1;
+    p.prod_live = 0;
+    p.prod_tombstones = 0;
     p.msgs.clear();
     p.payload_arena.clear();
     p.producers.clear();
+    p.prod_free.clear();
     p.prod_tab.clear();
+    p.ready_heap.clear();
+    p.delay_heap.clear();
+    p.lease_heap.clear();
     p.cold_segs.clear();
     p.dlq_offsets.clear();
     return true;
 }
 
 // Appends a message with exact-once producer sequence check (`producer_id == 0` disables dedup).
-// Set `visible_at_wall_ns > now_wall_ns` for delayed / scheduled jobs (subsuming `_sched/`).
+// Set `visible_at_wall_ns > now_wall_ns` for delayed / scheduled jobs (O(log N) min-heap).
 // Returns `(offset, appended, duplicate)`: duplicate returns `(0, false, true)` cleanly without error!
 fn produce(p: StreamPartition&, producer_id: u64, producer_seq: u64, payload: const u8[:],
            visible_at_wall_ns: i64 = 0) -> u64, bool, bool {
     if payload.len > 0xFFFFFFFF { return 0, false, false; }
+    let off = p.next_offset;
     if producer_id != 0 {
         if producer_seq == 0 { return 0, false, false; }
         let pi = prod_find_idx(p, producer_id);
@@ -130,22 +253,36 @@ fn produce(p: StreamPartition&, producer_id: u64, producer_seq: u64, payload: co
             if producer_seq <= p.producers[pi].last_seq { return 0, false, true; } // Idempotent dup!
             if producer_seq != p.producers[pi].last_seq + 1 { return 0, false, false; } // Gap rejected!
             p.producers[pi].last_seq = producer_seq;
+            p.producers[pi].last_seen_off = off;
+            prod_lru_unlink(p, pi as! i32);
+            prod_lru_push_head(p, pi as! i32);
         } else {
             if producer_seq != 1 { return 0, false, false; }
-            let new_idx = p.producers.len;
-            p.producers.push(ProducerSeq { producer_id: producer_id, last_seq: 1 });
-            if p.prod_tab.len == 0 || (new_idx + 1) * 2 > p.prod_tab.len {
-                let ncap = if p.prod_tab.len == 0 { 16 } else { p.prod_tab.len * 2 };
-                prod_rehash(p, ncap);
-            } else {
-                let mask = p.prod_tab.len - 1;
-                var sl = (prod_mix(producer_id) as! i64) & mask;
-                while p.prod_tab[sl] >= 0 { sl = (sl + 1) & mask; }
-                p.prod_tab[sl] = new_idx;
+            var slot: i32 = -1;
+            if p.prod_live >= p.max_producers && p.lru_tail >= 0 {
+                // Bounded LRU eviction: reuse least-recently-seen producer slot in-place.
+                slot = p.lru_tail;
+                prod_lru_unlink(p, slot);
+                prod_tab_tombstone(p, p.producers[slot].producer_id);
+                p.prod_live -= 1;
+            } else if p.prod_free.len > 0 {
+                slot = p.prod_free.pop();
             }
+            if slot >= 0 {
+                p.producers[slot] = ProducerSeq {
+                    producer_id: producer_id, last_seq: 1, last_seen_off: off, alive: true,
+                };
+            } else {
+                slot = p.producers.len as! i32;
+                p.producers.push(ProducerSeq {
+                    producer_id: producer_id, last_seq: 1, last_seen_off: off, alive: true,
+                });
+            }
+            p.prod_live += 1;
+            prod_lru_push_head(p, slot);
+            prod_tab_insert(p, producer_id, slot);
         }
     }
-    let off = p.next_offset;
     p.next_offset += 1;
     let poff = p.payload_arena.len;
     p.payload_arena.append(payload);
@@ -161,6 +298,7 @@ fn produce(p: StreamPartition&, producer_id: u64, producer_seq: u64, payload: co
         p_off:              poff,
         p_len:              payload.len,
     });
+    push_ready_or_delay(p, off, visible_at_wall_ns);
     return off, true, false;
 }
 
@@ -177,6 +315,7 @@ fn transition_retry_or_dlq(p: StreamPartition&, idx: i64) {
         p.dlq_offsets.push(p.msgs[idx].offset);
     } else {
         p.msgs[idx].status = MsgStatus.Ready;
+        push_ready_or_delay(p, p.msgs[idx].offset, p.msgs[idx].visible_at_wall_ns);
     }
 }
 
@@ -187,21 +326,26 @@ fn advance_first_active(p: StreamPartition&) {
     }
 }
 
-// Reaps expired leases -> returns to `Ready` or routes to `Dlq` if `deliveries >= max_deliveries`.
+// Reaps expired leases in O(k log N) via `lease_heap` -> returns to `Ready` or routes to `Dlq`.
 fn reap_expired_leases(p: StreamPartition&, now_mono: time::MonoNs) -> i64 {
-    advance_first_active(p);
     var reaped: i64 = 0;
-    for i in p.first_active..p.msgs.len {
-        if p.msgs[i].status == MsgStatus.Leased && time::mono_ge(now_mono, p.msgs[i].lease_until) {
-            transition_retry_or_dlq(p, i);
-            reaped += 1;
+    while p.lease_heap.len > 0 && p.lease_heap[0].lease_until_ns <= now_mono.ns {
+        let nd = heap_pop(p.lease_heap) { a, b => lease_before(a, b) };
+        let idx = find_msg_idx(p, nd.offset);
+        if idx < 0 { continue; }
+        if p.msgs[idx].status != MsgStatus.Leased ||
+           p.msgs[idx].fence_token != nd.fence_token ||
+           p.msgs[idx].lease_until.ns != nd.lease_until_ns {
+            continue; // Stale entry (already acked, nacked, or extended).
         }
+        transition_retry_or_dlq(p, idx);
+        reaped += 1;
     }
     advance_first_active(p);
     return reaped;
 }
 
-// Competing-consumer lease acquisition respecting `visible_at_wall_ns` & monotonic `fence_token`.
+// Competing-consumer lease acquisition in O(log N) via `delay_heap` + `ready_heap`.
 fn claim(p: StreamPartition&, now_mono: time::MonoNs, now_wall_ns: i64,
          visibility_ms: i64, out: ClaimedMsg&) -> bool {
     out.offset = 0;
@@ -209,21 +353,37 @@ fn claim(p: StreamPartition&, now_mono: time::MonoNs, now_wall_ns: i64,
     out.deliveries = 0;
     out.payload.clear();
     let _ = reap_expired_leases(p, now_mono);
-    let vis_ms = clamp(visibility_ms, 1, MAX_LEASE_MS);
-    for i in p.first_active..p.msgs.len {
-        if p.msgs[i].status == MsgStatus.Ready && p.msgs[i].visible_at_wall_ns <= now_wall_ns {
-            let ft = p.next_fence;
-            p.next_fence += 1;
-            p.msgs[i].status = MsgStatus.Leased;
-            p.msgs[i].fence_token = ft;
-            p.msgs[i].deliveries += 1;
-            p.msgs[i].lease_until = time::mono_add_ms(now_mono, vis_ms);
-            out.offset = p.msgs[i].offset;
-            out.fence_token = ft;
-            out.deliveries = p.msgs[i].deliveries;
-            out.payload.append(p.payload_arena[p.msgs[i].p_off..p.msgs[i].p_off + p.msgs[i].p_len]);
-            return true;
+    while p.delay_heap.len > 0 && p.delay_heap[0].visible_at_wall_ns <= now_wall_ns {
+        let dn = heap_pop(p.delay_heap) { a, b => delay_before(a, b) };
+        let idx = find_msg_idx(p, dn.offset);
+        if idx >= 0 && p.msgs[idx].status == MsgStatus.Ready &&
+           p.msgs[idx].visible_at_wall_ns <= now_wall_ns {
+            heap_push(p.ready_heap, dn.offset) { a, b => a < b };
         }
+    }
+    let vis_ms = clamp(visibility_ms, 1, MAX_LEASE_MS);
+    while p.ready_heap.len > 0 {
+        let off = heap_pop(p.ready_heap) { a, b => a < b };
+        let i = find_msg_idx(p, off);
+        if i < 0 || p.msgs[i].status != MsgStatus.Ready { continue; }
+        if p.msgs[i].visible_at_wall_ns > now_wall_ns {
+            heap_push(p.delay_heap, DelayNode { visible_at_wall_ns: p.msgs[i].visible_at_wall_ns, offset: off }) { a, b => delay_before(a, b) };
+            continue;
+        }
+        let ft = p.next_fence;
+        p.next_fence += 1;
+        p.msgs[i].status = MsgStatus.Leased;
+        p.msgs[i].fence_token = ft;
+        p.msgs[i].deliveries += 1;
+        p.msgs[i].lease_until = time::mono_add_ms(now_mono, vis_ms);
+        heap_push(p.lease_heap, LeaseNode {
+            lease_until_ns: p.msgs[i].lease_until.ns, offset: off, fence_token: ft,
+        }) { a, b => lease_before(a, b) };
+        out.offset = off;
+        out.fence_token = ft;
+        out.deliveries = p.msgs[i].deliveries;
+        out.payload.append(p.payload_arena[p.msgs[i].p_off..p.msgs[i].p_off + p.msgs[i].p_len]);
+        return true;
     }
     return false;
 }
@@ -257,6 +417,7 @@ fn ack(p: StreamPartition&, offset: u64, fence_token: u64, now_mono: time::MonoN
     let idx = active_lease_idx(p, offset, fence_token, now_mono);
     if idx < 0 { return false; }
     p.msgs[idx].status = MsgStatus.Acked;
+    advance_first_active(p);
     return true;
 }
 
@@ -265,10 +426,11 @@ fn nack(p: StreamPartition&, offset: u64, fence_token: u64, now_mono: time::Mono
         visible_at_wall_ns: i64 = 0) -> bool {
     let idx = active_lease_idx(p, offset, fence_token, now_mono);
     if idx < 0 { return false; }
-    transition_retry_or_dlq(p, idx);
-    if p.msgs[idx].status == MsgStatus.Ready && visible_at_wall_ns > p.msgs[idx].visible_at_wall_ns {
+    if visible_at_wall_ns > p.msgs[idx].visible_at_wall_ns {
         p.msgs[idx].visible_at_wall_ns = visible_at_wall_ns;
     }
+    transition_retry_or_dlq(p, idx);
+    advance_first_active(p);
     return true;
 }
 
@@ -282,6 +444,9 @@ fn extend_lease(p: StreamPartition&, offset: u64, fence_token: u64,
     let cand = time::mono_add_ms(now_mono, capped);
     if cand.ns > p.msgs[idx].lease_until.ns {
         p.msgs[idx].lease_until = cand;
+        heap_push(p.lease_heap, LeaseNode {
+            lease_until_ns: cand.ns, offset: offset, fence_token: fence_token,
+        }) { a, b => lease_before(a, b) };
     }
     return true;
 }
@@ -357,6 +522,22 @@ fn seal_cold_segment<C>(p: StreamPartition&, store: C&, up_to_offset: u64) -> bo
     p.msgs.clear();
     for m in keep { p.msgs.push(m); }
     p.first_active = 0;
+    advance_first_active(p);
+    if p.msgs.len == 0 {
+        p.ready_heap.clear();
+        p.delay_heap.clear();
+        p.lease_heap.clear();
+    } else if p.lease_heap.len > p.msgs.len * 4 + 64 {
+        // Reclaim stale/superseded lease heap entries on continuous long-lived streams.
+        p.lease_heap.clear();
+        for m in p.msgs {
+            if m.status == MsgStatus.Leased {
+                heap_push(p.lease_heap, LeaseNode {
+                    lease_until_ns: m.lease_until.ns, offset: m.offset, fence_token: m.fence_token,
+                }) { a, b => lease_before(a, b) };
+            }
+        }
+    }
     p.payload_arena.clear();
     p.payload_arena.append(new_arena[..]);
     return true;

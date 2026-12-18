@@ -1763,3 +1763,35 @@ fn kv_open<F>(path: const u8[:],
     F(kv, core, dev, s);
     return true;
 }
+
+// 95/5 zero-config in-memory (Volatile) opener & 2-arg put/del without dummy `GforkCore`/`SimBlockDev`/`Sim`!
+fn kv_open_mem(kv: GforkKV&, ordered: bool = false, init_cap: i64 = 256) {
+    kv_reset_mem(kv, KvConfig { durability: Durability.Volatile, ordered: ordered, .. }, init_cap);
+}
+
+fn kv_write_mem(kv: GforkKV&, key: const u8[:], val: const u8[:], is_del: bool) -> u64, bool {
+    if kv.cfg.durability != Durability.Volatile || kv.tab_cap <= 0 ||
+       kv.tab_h.len < kv.tab_cap || kv.tab_ent.len < kv.tab_cap || kv.cfg.n_shards <= 0 {
+        return 0, false;
+    }
+    let sid = kv_shard_of(key, kv.cfg.n_shards);
+    let existing = kv_find_slot(kv, key, kv_hash64(key));
+    if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
+    kv.global_lsn += 1;
+    let lsn = kv.global_lsn;
+    kv.lamport_ts += 1;
+    let cts = kv.lamport_ts;
+    let _ = kv_upsert_mem(kv, sid, key, val, lsn, cts, is_del);
+    kv.hdrs[sid].shard_lsn = lsn;
+    kv.hdrs[sid].commit_ts = cts;
+    kv.hdrs[sid].puts += 1;
+    return lsn, true;
+}
+
+fn kv_put_mem(kv: GforkKV&, key: const u8[:], val: const u8[:]) -> u64, bool {
+    return kv_write_mem(kv, key, val, false);
+}
+
+fn kv_del_mem(kv: GforkKV&, key: const u8[:]) -> u64, bool {
+    return kv_write_mem(kv, key, "", true);
+}

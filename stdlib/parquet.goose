@@ -3,6 +3,7 @@
 // DataPageHeaderV2 + DictionaryPageHeader, PLAIN / RLE_DICTIONARY / Hybrid-RLE-BitPack,
 // UNCOMPRESSED & ZSTD (codec=6), nullable def_levels (max_def=1), and ColumnMetaData Statistics.
 import std;
+import os;
 import binary;
 import zstd;
 import gfork_columns;
@@ -1359,4 +1360,11 @@ fn read_table(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
         }
     }
     return true;
+}
+
+// 95/5 zero-config file opener: reads a `.parquet` file from disk directly into `gfork_columns::Table`.
+fn open_parquet(path: const u8[:], tbl: gfork_columns::Table&) -> bool {
+    let raw, ok = ::read_file(path);
+    if !ok || raw.len == 0 { return false; }
+    return read_table(raw[..], tbl);
 }

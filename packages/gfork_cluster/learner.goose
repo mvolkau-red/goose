@@ -59,17 +59,16 @@ fn learner_init(lr: WalLearner&, id: i64) {
     lr.crc_errors = 0;
 }
 
-// Atomically validates AND applies a contiguous chunk of raw CRC32C-chained WAL frames.
-// Phase 1 pre-validates every frame (CRC32C chain, strict contiguity, overflow-safe LSN) BEFORE
-// mutating `lr`, `kv`, `core`, or `dev` so any corrupted or gapped chunk leaves state 100% untouched!
-fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
-                              dev: D&, s: sim::Sim&,
-                              raw: const u8[:], base_lsn: u64, start_pos: i64) -> LearnerPullStatus, i64 {
+// Generic atomic two-phase CRC32C-validated WAL chunk consumer (reused by KV, Search, Columns, & #view).
+// Phase 1 pre-validates every frame (CRC32C chain, strict contiguity, overflow-safe LSN) BEFORE mutating `lr`.
+// Phase 2 invokes `F(op: u8, table_id: u8, lsn: u64, key: const u8[:], val: const u8[:]) -> bool`
+// for every frame with `lsn > lr.applied_lsn` (aborting immediately with `IoErr` on `false`).
+fn learner_apply_wal_chunk_with<F>(lr: WalLearner&, raw: const u8[:],
+                                   base_lsn: u64, start_pos: i64) -> LearnerPullStatus, i64 {
     var chk_base = lr.wal_base_lsn;
     var chk_pos = lr.wal_pos;
     var chk_crc = lr.wal_crc;
     if base_lsn < chk_base {
-        // Stale chunk from an older rotated WAL epoch: ignore idempotently without rewinding!
         return LearnerPullStatus.Ok, 0;
     }
     if base_lsn != chk_base {
@@ -85,9 +84,7 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
     if start_pos != chk_pos {
         if base_lsn == chk_base && start_pos >= 0 && start_pos < chk_pos {
             let s_off = chk_pos - start_pos;
-            // Exact duplicate delivery on partial-broadcast retry: skip cleanly!
             if raw.len <= s_off { return LearnerPullStatus.Ok, 0; }
-            // Overlapping superset retry (new writes arrived after partial broadcast): start at unapplied tail!
             skip = s_off;
         } else {
             lr.resyncs += 1;
@@ -95,7 +92,6 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
         }
     }
 
-    // Phase 1: single-pass CRC32C pre-validation recording verified frame descriptors (no double CRC!).
     var frames: VerifiedFrame[>..] = [];
     var v_off: i64 = skip;
     var v_crc = chk_crc;
@@ -129,7 +125,6 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
         v_off += fr.total_len;
     }
 
-    // Phase 2: all frames verified — commit cursor rotation & apply without re-running CRC32C!
     lr.wal_base_lsn = chk_base;
     lr.wal_pos = chk_pos;
     lr.wal_crc = chk_crc;
@@ -139,16 +134,8 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
         let k_end = k_off + fr.key_len;
         let v_end = fr.off + fr.total_len;
         if fr.lsn > lr.applied_lsn {
-            if fr.table_id < gfork_kv::TX_TABLE_ID {
-                let k = raw[k_off..k_end];
-                let v = raw[k_end..v_end];
-                if fr.op == gfork_core::OP_PUT {
-                    let _, ok = gfork_kv::kv_put(kv, core, dev, s, k, v);
-                    if !ok { return LearnerPullStatus.IoErr, applied; }
-                } else if fr.op == gfork_core::OP_DEL {
-                    let _, ok = gfork_kv::kv_del(kv, core, dev, s, k);
-                    if !ok { return LearnerPullStatus.IoErr, applied; }
-                }
+            if !F(fr.op, fr.table_id, fr.lsn, raw[k_off..k_end], raw[k_end..v_end]) {
+                return LearnerPullStatus.IoErr, applied;
             }
             lr.applied_lsn = fr.lsn;
             lr.frames_applied += 1;
@@ -158,6 +145,30 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
         lr.wal_pos += fr.total_len;
     }
     return LearnerPullStatus.Ok, applied;
+}
+
+fn learner_apply_kv_op<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                          dev: D&, s: sim::Sim&, op: u8, tid: u8,
+                          k: const u8[:], v: const u8[:]) -> bool {
+    if tid >= gfork_kv::TX_TABLE_ID { return true; }
+    if op == gfork_core::OP_PUT {
+        let _, ok = gfork_kv::kv_put(kv, core, dev, s, k, v);
+        return ok;
+    }
+    if op == gfork_core::OP_DEL {
+        let _, ok = gfork_kv::kv_del(kv, core, dev, s, k);
+        return ok;
+    }
+    return true;
+}
+
+// Atomically validates AND applies a contiguous chunk of raw CRC32C-chained WAL frames to `GforkKV`.
+fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                              dev: D&, s: sim::Sim&,
+                              raw: const u8[:], base_lsn: u64, start_pos: i64) -> LearnerPullStatus, i64 {
+    return learner_apply_wal_chunk_with(lr, raw, base_lsn, start_pos) { op, tid, _, k, v =>
+        learner_apply_kv_op(kv, core, dev, s, op, tid, k, v)
+    };
 }
 
 // Local / simulation WAL pull from a primary `GforkCore` (zero VSR quorum overhead!).
@@ -333,10 +344,9 @@ fn learner_pack_shared_chunk(raw: const u8[:], base_lsn: u64, start_pos: i64) ->
     return sp, ok_f;
 }
 
-// Applies one immutable `linear SharedPage<u8>` WAL delta page to a learner and releases the page.
-fn learner_apply_shared_page<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
-                                dev: D&, s: sim::Sim&,
-                                page: linear SharedPage<u8>) -> LearnerPullStatus, i64 {
+// Generic `linear SharedPage<u8>` WAL delta consumer delegating to `learner_apply_wal_chunk_with<F>`.
+fn learner_apply_shared_page_with<F>(lr: WalLearner&,
+                                     page: linear SharedPage<u8>) -> LearnerPullStatus, i64 {
     defer shared_release(page);
     let nbytes = shared_bytes(page);
     if nbytes < SHARED_WAL_HDR_BYTES { return LearnerPullStatus.CrcErr, 0; }
@@ -355,14 +365,126 @@ fn learner_apply_shared_page<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: g
     if !shared_read_bytes(page, SHARED_WAL_HDR_BYTES, chunk[..]) {
         return LearnerPullStatus.IoErr, 0;
     }
-    return learner_apply_wal_chunk(lr, kv, core, dev, s, chunk[..], base_lsn, start_pos);
+    return learner_apply_wal_chunk_with(lr, chunk[..], base_lsn, start_pos, F);
+}
+
+// Applies one immutable `linear SharedPage<u8>` WAL delta page to a KV learner and releases the page.
+fn learner_apply_shared_page<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                                dev: D&, s: sim::Sim&,
+                                page: linear SharedPage<u8>) -> LearnerPullStatus, i64 {
+    return learner_apply_shared_page_with(lr, page) { op, tid, _, k, v =>
+        learner_apply_kv_op(kv, core, dev, s, op, tid, k, v)
+    };
+}
+
+// Per-worker cursor state eliminating slow-worker Head-of-Line (HoL) freeze in SharedPage broadcast.
+struct WorkerWalCursor {
+    tid:          i64  = -1,
+    base_lsn:     u64  = 0,
+    sent_lsn:     u64  = 0,
+    pos:          i64  = 0,
+    need_catchup: bool = false,
+    misses:       i64  = 0,
+}
+
+root struct SharedBroadcaster {
+    workers: WorkerWalCursor[>..] = [],
+}
+
+fn broadcaster_init(b: SharedBroadcaster&, worker_tids: const i64[:],
+                    base_lsn: u64 = 0, pos: i64 = 0) {
+    let p = if pos < 0 { 0 } else { pos };
+    b.workers.clear();
+    for tid in worker_tids {
+        b.workers.push(WorkerWalCursor { tid: tid, base_lsn: base_lsn, sent_lsn: base_lsn, pos: p });
+    }
+}
+
+// Re-attaches a slow worker after it has caught up from WAL/resync to `(base_lsn, pos)` (optional `sent_lsn`).
+fn broadcaster_reattach(b: SharedBroadcaster&, tid: i64, base_lsn: u64, pos: i64,
+                        sent_lsn: u64 = 0) -> bool {
+    if pos < 0 { return false; }
+    let eff_lsn = if sent_lsn > base_lsn { sent_lsn } else { base_lsn };
+    for i in 0..b.workers.len {
+        if b.workers[i].tid == tid {
+            b.workers[i].base_lsn = base_lsn;
+            b.workers[i].sent_lsn = eff_lsn;
+            b.workers[i].pos = pos;
+            b.workers[i].need_catchup = false;
+            return true;
+        }
+    }
+    return false;
 }
 
 #if TARGET_OS != "wasi" {
-// Broadcasts new primary WAL archive bytes `[from_pos..]` once as a single frozen `SharedPage<u8>`
-// cloned (O(1) refcount bump) to every in-process worker thread mailbox (`worker_tids`).
-// Tracks `from_base_lsn` to reset `from_pos` cleanly across primary `rotate_wal`, and only
-// advances `from_pos` when ALL `worker_tids` accepted delivery (duplicates are skipped idempotently!).
+// Broadcasts new primary WAL archive bytes per-worker without slow-worker HoL freeze:
+//   - Healthy workers at the same `pos` share ONE frozen `SharedPage<u8>` (O(1) `shared_clone`).
+//   - Each accepting worker advances its OWN `(pos, sent_lsn)` independently (`sent += 1`).
+//   - A worker that lags across WAL rotation (`sent_lsn < cur_base`), has an invalid cursor, or hits
+//     a full mailbox (`shared_mput == false`) is detached (`need_catchup = true`) so healthy workers
+//     keep streaming at O(delta) with zero quadratic re-broadcasts!
+fn learner_broadcast_hub(b: SharedBroadcaster&, primary_core: const gfork_core::GforkCore&) -> i64 {
+    if b.workers.len == 0 { return 0; }
+    let cur_base = primary_core.wal_archive_base_lsn;
+    let cur_tail = primary_core.bounds.tail;
+    let cur_len = primary_core.wal_archive.len;
+    var sent: i64 = 0;
+
+    // Normalize rotation & cursor bounds fail-closed first.
+    for i in 0..b.workers.len {
+        if b.workers[i].need_catchup { continue; }
+        if b.workers[i].base_lsn != cur_base {
+            if primary_core.wal_archive_base_crc != 0 || b.workers[i].sent_lsn < cur_base {
+                b.workers[i].need_catchup = true;
+                b.workers[i].misses += 1;
+            } else {
+                b.workers[i].base_lsn = cur_base;
+                b.workers[i].pos = 0;
+            }
+        } else if b.workers[i].pos < 0 || b.workers[i].pos > cur_len {
+            b.workers[i].need_catchup = true;
+            b.workers[i].misses += 1;
+        }
+    }
+
+    // Group active workers sharing identical `pos` so 1 pack serves the entire synced cohort.
+    var visited: u8[>..] = [];
+    visited.resize(b.workers.len, 0);
+    for i in 0..b.workers.len {
+        if visited[i] != 0 || b.workers[i].need_catchup { continue; }
+        let p = b.workers[i].pos;
+        if p >= cur_len { visited[i] = 1; continue; }
+        let sp, ok = learner_pack_shared_chunk(primary_core.wal_archive[p..], cur_base, p);
+        defer shared_release(sp);
+        if !ok {
+            for j in i..b.workers.len {
+                if !b.workers[j].need_catchup && b.workers[j].pos == p { visited[j] = 1; }
+            }
+            continue;
+        }
+        for j in i..b.workers.len {
+            if visited[j] != 0 || b.workers[j].need_catchup || b.workers[j].pos != p { continue; }
+            visited[j] = 1;
+            let c = shared_clone(sp);
+            if shared_bytes(c) == 0 {
+                shared_release(c);
+                continue;
+            }
+            if shared_mput(b.workers[j].tid, c) {
+                b.workers[j].pos = cur_len;
+                if cur_tail > b.workers[j].sent_lsn { b.workers[j].sent_lsn = cur_tail; }
+                sent += 1;
+            } else {
+                b.workers[j].need_catchup = true;
+                b.workers[j].misses += 1;
+            }
+        }
+    }
+    return sent;
+}
+
+// Legacy single-cursor broadcast helper preserved for backward compatibility.
 fn learner_broadcast_shared(primary_core: const gfork_core::GforkCore&,
                             from_base_lsn: u64&, from_pos: i64&,
                             worker_tids: const i64[:]) -> i64 {
@@ -390,10 +512,8 @@ fn learner_broadcast_shared(primary_core: const gfork_core::GforkCore&,
     return sent;
 }
 
-// Non-blocking worker-side drain: pops up to `max_pages` frozen WAL delta `SharedPage<u8>`s from
-// the current thread's mailbox and applies each atomically through `learner_apply_wal_chunk`.
-fn learner_drain_shared<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
-                           dev: D&, s: sim::Sim&, max_pages: i64 = 64) -> LearnerPullStatus, i64 {
+// Generic non-blocking worker-side drain invoking callback `F(op, table_id, lsn, k, v) -> bool`.
+fn learner_drain_shared_with<F>(lr: WalLearner&, max_pages: i64 = 64) -> LearnerPullStatus, i64 {
     var total: i64 = 0;
     let lim = if max_pages < 1 { 1 } else { max_pages };
     for _ in 0..lim {
@@ -402,10 +522,19 @@ fn learner_drain_shared<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_
             shared_release(pg);
             break;
         }
-        let st, applied = learner_apply_shared_page(lr, kv, core, dev, s, pg);
+        let st, applied = learner_apply_shared_page_with(lr, pg, F);
         total += applied;
         if st != LearnerPullStatus.Ok { return st, total; }
     }
     return LearnerPullStatus.Ok, total;
+}
+
+// Non-blocking worker-side drain: pops up to `max_pages` frozen WAL delta `SharedPage<u8>`s from
+// the current thread's mailbox and applies each atomically through `learner_apply_wal_chunk`.
+fn learner_drain_shared<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                           dev: D&, s: sim::Sim&, max_pages: i64 = 64) -> LearnerPullStatus, i64 {
+    return learner_drain_shared_with(lr, max_pages) { op, tid, _, k, v =>
+        learner_apply_kv_op(kv, core, dev, s, op, tid, k, v)
+    };
 }
 }

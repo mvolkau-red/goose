@@ -3,7 +3,7 @@
 // wait-free AtomicSnap<T> canary controller, CAS trial cache, and Parquet/Arrow export.
 namespace gfork_opt;
 
-import std, math, cas, spec, gfork_columns, parquet, arrow_ipc;
+import std, math, cas, spec, gfork_prism, gfork_columns, parquet, arrow_ipc;
 
 // -----------------------------------------------------------------------------
 // 1. Sequential Anytime-Valid Inference (SAVI) — Paired-Sign Betting E-Process
@@ -48,6 +48,18 @@ fn savi_update_pair(st: SaviTest&, cand: f64, base: f64) -> bool {
 
 pure fn savi_wealth(st: const SaviTest&) -> f64 {
     return exp(clamp(st.log_wealth, -100.0, 100.0));
+}
+
+// Finite-sample outward-rounded Conformal/Hoeffding breach-rate certification
+// via `gfork_prism::conformal_prob_interval`: returns true iff inputs are valid AND upper bound <= max_rate.
+pure fn conformal_breach_ok(breaches: i64, trials: i64, max_rate: f64, alpha: f64 = 0.05) -> bool {
+    if trials <= 0 || breaches < 0 || breaches > trials ||
+       !is_finite(max_rate) || max_rate < 0.0 ||
+       !is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        return false;
+    }
+    let iv = gfork_prism::conformal_prob_interval(breaches, trials, alpha);
+    return iv.hi <= max_rate;
 }
 
 // -----------------------------------------------------------------------------
@@ -249,6 +261,15 @@ fn safety_ctrl_observe<T>(c: SafetyCtrl<T>&, cand_lat: f64, base_lat: f64, min_p
 // -----------------------------------------------------------------------------
 // 3. Bundled 95/5 OptHandle (GP + TuRBO + ProxyGate + CAS v2 + Parquet/Arrow export)
 // -----------------------------------------------------------------------------
+// 95/5 zero-config OptConfig (0 fields auto-scale cleanly from `dim`).
+struct OptConfig {
+    n_cat:       i64 = 0,
+    seed:        u32 = 1,
+    n_warmup:    i64 = 0, // 0 => auto clamp(2 * dim, 8, 32)
+    n_cand:      i64 = 0, // 0 => auto 256
+    refit_every: i64 = 0, // 0 => auto 4
+}
+
 root struct OptHandle {
     dim:         i64         = 1,
     n_cat:       i64         = 0,
@@ -264,6 +285,8 @@ root struct OptHandle {
     proxy_gate:  ProxyGate   = ProxyGate {},
     xs:          f64[>..]    = [],
     ys:          f64[>..]    = [],
+    lo:          f64[>..]    = [], // optional domain lower bounds (len == dim when active)
+    hi:          f64[>..]    = [], // optional domain upper bounds (len == dim when active)
     cas_dir:     u8[>..]     = [],
 }
 
@@ -282,8 +305,32 @@ fn opt_init(h: OptHandle&, dim: i64, n_cat: i64 = 0, seed: u32 = 1, n_warmup: i6
     h.proxy_gate = ProxyGate {};
     h.xs.clear();
     h.ys.clear();
+    h.lo.clear();
+    h.hi.clear();
     h.cas_dir.clear();
     h.cas_dir.append(cas_dir);
+}
+
+// 95/5 zero-config initializer with auto-scaled warm-up and optional `[lo, hi]` domain bounds.
+fn opt_init_cfg(h: OptHandle&, dim: i64, cfg: OptConfig = OptConfig {},
+                lo: const f64[:] = [], hi: const f64[:] = [], cas_dir: const u8[:] = "") {
+    let d = clamp(dim, 1, SOBOL_MAX_DIM);
+    let nw = if cfg.n_warmup > 0 { cfg.n_warmup } else { clamp(2 * d, 8, 32) };
+    opt_init(h, d, cfg.n_cat, cfg.seed, nw, cas_dir);
+    if cfg.n_cand > 0 { h.n_cand = clamp(cfg.n_cand, 16, 4096); }
+    if cfg.refit_every > 0 { h.refit_every = max(1, cfg.refit_every); }
+    if lo.len == h.dim && hi.len == h.dim {
+        var valid = true;
+        for i in 0..h.dim {
+            if !is_finite(lo[i]) || !is_finite(hi[i]) || hi[i] <= lo[i] || !is_finite(hi[i] - lo[i]) {
+                valid = false;
+                break;
+            }
+        }
+        if valid {
+            for i in 0..h.dim { h.lo.push(lo[i]); h.hi.push(hi[i]); }
+        }
+    }
 }
 
 fn opt_ask(h: OptHandle&, x_out: f64[:]) {
@@ -293,9 +340,16 @@ fn opt_ask(h: OptHandle&, x_out: f64[:]) {
         for d in n_cont..h.dim {
             if d < x_out.len { x_out[d] = if x_out[d] >= 0.5 { 1.0 } else { 0.0 }; }
         }
-        return;
+    } else {
+        let _ = gp_propose_qlogei(h.gp, h.turbo, h.best_y, h.seed ^ ((h.n_trials as u32) * 0x9E3779B9), h.n_cand, x_out);
     }
-    let _ = gp_propose_qlogei(h.gp, h.turbo, h.best_y, h.seed ^ ((h.n_trials as u32) * 0x9E3779B9), h.n_cand, x_out);
+    if h.lo.len == h.dim && h.hi.len == h.dim {
+        for d in 0..h.dim {
+            if d < x_out.len {
+                x_out[d] = h.lo[d] + clamp(x_out[d], 0.0, 1.0) * (h.hi[d] - h.lo[d]);
+            }
+        }
+    }
 }
 
 fn opt_tell(h: OptHandle&, x: const f64[:], y: f64) {
@@ -303,7 +357,18 @@ fn opt_tell(h: OptHandle&, x: const f64[:], y: f64) {
     for d in 0..h.dim {
         if !is_finite(x[d]) { return; }
     }
-    for d in 0..h.dim { h.xs.push(x[d]); }
+    let has_bounds = h.lo.len == h.dim && h.hi.len == h.dim;
+    var xn: f64[>..] = [];
+    xn.resize(h.dim, 0.0);
+    for d in 0..h.dim {
+        let u = if has_bounds {
+            clamp((x[d] - h.lo[d]) / (h.hi[d] - h.lo[d]), 0.0, 1.0)
+        } else {
+            x[d]
+        };
+        xn[d] = u;
+        h.xs.push(u);
+    }
     h.ys.push(y);
     let idx = h.n_trials;
     h.n_trials += 1;
@@ -311,12 +376,12 @@ fn opt_tell(h: OptHandle&, x: const f64[:], y: f64) {
         h.best_y = y;
         h.best_idx = idx;
     }
-    turbo_update(h.turbo, x, y);
+    turbo_update(h.turbo, xn[..], y);
     if h.n_trials >= h.n_warmup {
         let need_refit = (h.gp.n == 0) || (h.n_trials == h.n_warmup) || ((h.n_trials % h.refit_every) == 0);
         if !need_refit {
-            var y1: f64[1] = [y];
-            if gp_append_obs(h.gp, x[0..h.dim], y1[..], 1) {
+            let y1: f64[1] = [y];
+            if gp_append_obs(h.gp, xn[..], y1[..], 1) {
                 return;
             }
         }
@@ -324,6 +389,18 @@ fn opt_tell(h: OptHandle&, x: const f64[:], y: f64) {
         let n_win = h.n_trials - start;
         let _ = gp_fit(h.gp, h.xs[(start * h.dim)..], h.ys[start..], n_win, 15);
     }
+}
+
+// Retrieve best observed point in domain coordinates (un-normalized when bounds are active).
+fn opt_best_x(h: const OptHandle&, out_x: f64[:]) -> bool {
+    if h.best_idx < 0 || out_x.len < h.dim { return false; }
+    let has_bounds = h.lo.len == h.dim && h.hi.len == h.dim;
+    let base = h.best_idx * h.dim;
+    for d in 0..h.dim {
+        let u = h.xs[base + d];
+        out_x[d] = if has_bounds { h.lo[d] + u * (h.hi[d] - h.lo[d]) } else { u };
+    }
+    return true;
 }
 
 // CAS v2 trial memoization key & get/put (using stdlib/cas.goose; normalizes -0.0 to +0.0).
@@ -383,8 +460,12 @@ fn opt_build_table(h: const OptHandle&, tbl: gfork_columns::Table&) {
         gfork_columns::append_f64_chunk(tbl, ys_c[..]);
         var col: f64[>..] = [];
         col.resize(take, 0.0);
+        let has_bounds = h.lo.len == h.dim && h.hi.len == h.dim;
         for d in 0..h.dim {
-            for i in 0..take { col[i] = h.xs[(off + i) * h.dim + d]; }
+            for i in 0..take {
+                let u = h.xs[(off + i) * h.dim + d];
+                col[i] = if has_bounds { h.lo[d] + u * (h.hi[d] - h.lo[d]) } else { u };
+            }
             gfork_columns::append_f64_chunk(tbl, col[..]);
         }
         off += take;
