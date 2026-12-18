@@ -545,8 +545,11 @@ struct Optimizer {
         info.nestedcalls = false;
         // A simd body inlined into a caller would lose its versions (§7.12).
         // A coroutine's resume function is entered at its yields.
+        bool is_todo_or_dbg = false;
+        for (auto &nt : sp->sf->notes)
+            if (nt.name == "todo" || nt.name == "debug_trace") { is_todo_or_dbg = true; break; }
         auto noin = sp->sf->isrec || sp->incycle || sp->sf->isthread || sp->sf->isexport ||
-                    sp->sf->issimd || sp->relnamedresult || sp->sf->coro;
+                    sp->sf->issimd || sp->relnamedresult || sp->sf->coro || is_todo_or_dbg;
         auto multiret = sp->rets.size() > 1;
         function<void(Node *, int)> rec = [&](Node *n, int d) {
             if (!n) return;

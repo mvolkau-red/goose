@@ -5,7 +5,7 @@
 //   - Zero overhead on Conduit dragrace hot routes (fast-path `G_REVOKED_CNT == 0` skips lookup!)
 namespace conduit_kv;
 
-import std, os, binary, crc32, gfork_records;
+import os, binary, crc32, gfork_records;
 
 const MAX_TOK_LEN: i64 = 512;
 const MAX_REVOKED: i64 = 65536;

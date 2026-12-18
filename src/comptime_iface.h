@@ -71,6 +71,7 @@ struct UnslopConfig {
     string format = "text";
     bool fail_on_proven = false;
     bool is_query = false;
+    string level = "proven";   // "proven", "advisory", "structural", "deep"
 };
 
 struct UnslopFinding {
@@ -80,14 +81,17 @@ struct UnslopFinding {
     string tier;
     string proof_kind;
     string file;
+    int fileidx = -1;
     int line = 0;
     int col = 0;
     int end_line = 0;
     string fn;
+    string sym;
     string msg;
     string suggestion;
     string edit_kind;
     int impact = 1;
+    bool safe_edit = true;
 };
 
 struct UnslopReport {
@@ -98,7 +102,26 @@ struct UnslopReport {
     bool truncated = false;
 };
 
-UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg);
+struct TodoDbgHit {
+    string kind;   // "todo" or "dbg"
+    int fileidx = -1;
+    string file;
+    int line = 1;
+    int col = 1;
+    string fn;
+    string detail;
+};
+
+struct UnslopSpanEdit {
+    int fileidx = -1;
+    size_t start = 0;
+    size_t end = 0;
+    string repl;
+};
+
+UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg);
 int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out);
+vector<TodoDbgHit> ScanTodoAborts(const Ast &ast);
+vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport &rep);
 
 }  // namespace goose

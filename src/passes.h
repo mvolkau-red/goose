@@ -127,6 +127,17 @@ struct Z3RunConfig {
     bool z3_stats = false;
     unsigned z3_quake = 0;
     string spec_lock_expected;
+    struct ExtraVerdictItem {
+        string rule;
+        string level;
+        int file = -1;
+        int line = 1;
+        int col = 1;
+        string msg;
+    };
+    int unslop_proven = 0;
+    int todo_dbg_count = 0;
+    vector<ExtraVerdictItem> extra_items;
 };
 
 struct FormatResult {

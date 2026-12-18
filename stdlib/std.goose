@@ -3322,3 +3322,22 @@ struct SrcLoc {
     line: i64         = src_line(),
     func: const u8[:] = src_func(),
 }
+
+// ---- Phase 40 Track 40A-Unslop-2: POC placeholders & pure debug trace ----
+// Allowed in `goose dev` (POC); hard-failed when reachable in `goose check --verdict=full`
+// and `goose build --release` (override with `--allow-todo`).
+@todo
+pure fn todo<T>(msg: const u8[:] = "not yet implemented") -> T {
+    abort(msg);
+}
+
+@todo
+pure fn todo(msg: const u8[:] = "not yet implemented") {
+    abort(msg);
+}
+
+@debug_trace
+pure fn dbg<T>(x: T, loc: SrcLoc = SrcLoc {}) -> T {
+    eprint("[dbg ", loc.file, ":", loc.line, " ", loc.func, "] ", x);
+    return x;
+}

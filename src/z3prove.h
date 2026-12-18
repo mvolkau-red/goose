@@ -6434,9 +6434,12 @@ struct ContractProver {
             int kept = total - proven;
             bool fail_unbroken = (mut_total > 0 && unbroken > 0);
             bool fail_admitted = (admitted_by_assert > 0);
+            bool fail_deliver = (cfg.verdict_mode == "full") &&
+                                (cfg.unslop_proven > 0 || cfg.todo_dbg_count > 0);
             bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
                         lawfailed == 0 && ast.gpu_kernels_failed == 0 &&
                         folded_false_contracts == 0 && !fail_admitted && !fail_spec_lock && quake_flaky == 0 &&
+                        !fail_deliver &&
                         (!cfg.mutate || (mut_survived == 0 && !fail_unbroken));
             int b_ie = bce_sum ? bce_sum->idxelided + idxproved : idxproved;
             int b_it = bce_sum ? bce_sum->idxtotal : idxtotal;
@@ -6484,10 +6487,11 @@ struct ContractProver {
                             JsonQ(file).c_str(), max(1, sf->line.line));
                 }
                 fprintf(cfg.msgs, "],\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d,\"unbroken\":%d,\"clauses_tested\":%d},"
-                        "\"spec_audit\":{\"folded_false\":%d,\"unbroken\":%d,\"unused_assumptions\":%d,\"admitted_by_assert\":%d,\"rlimit_headroom_warns\":%d,\"program_aborts\":%d,\"program_trusted\":%d,\"program_narrowing\":%d}",
+                        "\"spec_audit\":{\"folded_false\":%d,\"unbroken\":%d,\"unused_assumptions\":%d,\"admitted_by_assert\":%d,\"rlimit_headroom_warns\":%d,\"program_aborts\":%d,\"program_trusted\":%d,\"program_narrowing\":%d,\"unslop_proven\":%d,\"todo_dbg\":%d}",
                         mut_killed, mut_total, mut_survived, unbroken, (int)breaks.size(),
                         folded_false_contracts, unbroken, unused_assumptions_total, admitted_by_assert,
-                        rlimit_headroom_warns, trap_counts_b[0][4], trusted_b[0], narrow_b[0]);
+                        rlimit_headroom_warns, trap_counts_b[0][4], trusted_b[0], narrow_b[0],
+                        cfg.unslop_proven, cfg.todo_dbg_count);
                 if (!cfg.audit_json.empty()) {
                     fprintf(cfg.msgs, ",\"audit\":%s", cfg.audit_json.c_str());
                 }
@@ -6539,6 +6543,7 @@ struct ContractProver {
                 };
                 for (auto &it : vitems) emit_json_item(it.rule_id, it.level, it.file, it.line, it.col, it.msg);
                 for (auto &gi : ast.gpu_verdict_items) emit_json_item(gi.rule, gi.level, gi.file, gi.line, gi.col, gi.msg);
+                for (auto &ei : cfg.extra_items) emit_json_item(ei.rule, ei.level, ei.file, ei.line, ei.col, ei.msg);
                 for (auto &m : mutants)
                     if (!m.killed)
                         emit_json_item("goose/mutant/survived", "warning", m.file, m.line, 1, cat("mutant survived: ", m.what));
@@ -6556,7 +6561,7 @@ struct ContractProver {
                         "\"rules\":[{\"id\":\"goose/contract/proved\"},{\"id\":\"goose/contract/kept\"},{\"id\":\"goose/contract/vacuous\"},"
                         "{\"id\":\"goose/contract/unknown\"},{\"id\":\"goose/law/associative\"},{\"id\":\"goose/law/commutative\"},"
                         "{\"id\":\"goose/law/monoid-left-id\"},{\"id\":\"goose/law/monoid-right-id\"},{\"id\":\"goose/law/invalid\"},"
-                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"},{\"id\":\"goose/mutant/unbroken\"},{\"id\":\"goose/contract/folded-false\"},{\"id\":\"goose/contract/admitted-by-assert\"},{\"id\":\"goose/contract/admitted-by-abort\"},{\"id\":\"goose/spec-lock/mismatch\"},{\"id\":\"goose/z3/rlimit-headroom\"},{\"id\":\"goose/z3/quake-flaky\"},"
+                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"},{\"id\":\"goose/mutant/unbroken\"},{\"id\":\"goose/contract/folded-false\"},{\"id\":\"goose/contract/admitted-by-assert\"},{\"id\":\"goose/contract/admitted-by-abort\"},{\"id\":\"goose/spec-lock/mismatch\"},{\"id\":\"goose/z3/rlimit-headroom\"},{\"id\":\"goose/z3/quake-flaky\"},{\"id\":\"goose/unslop/proven\"},{\"id\":\"goose/todo/reachable\"},{\"id\":\"goose/debug/reachable\"},"
                         "{\"id\":\"goose/trap/bounds\"},{\"id\":\"goose/trap/div\"},{\"id\":\"goose/trap/overflow\"},"
                         "{\"id\":\"goose/trap/assert\"},{\"id\":\"goose/trap/abort\"}]}},"
                         "\"properties\":{\"verdict\":\"%s\",\"hardenedSpecLockBlake3\":\"%s\",\"contractsProved\":%d,\"contractsTotal\":%d,\"overbudget\":%d,"
@@ -6589,6 +6594,7 @@ struct ContractProver {
                 };
                 for (auto &it : vitems) emit_res(it.rule_id, it.level, it.file, it.line, it.col, it.msg);
                 for (auto &gi : ast.gpu_verdict_items) emit_res(gi.rule, gi.level, gi.file, gi.line, gi.col, gi.msg);
+                for (auto &ei : cfg.extra_items) emit_res(ei.rule, ei.level, ei.file, ei.line, ei.col, ei.msg);
                 for (auto &m : mutants)
                     if (!m.killed)
                         emit_res("goose/mutant/survived", "warning", m.file, m.line, 1, cat("mutant survived: ", m.what));
@@ -6631,6 +6637,14 @@ struct ContractProver {
                 if (cfg.mutate)
                     fprintf(cfg.msgs, "  mutants:   %d/%d killed (%d survived, %d unbroken)\n",
                             mut_killed, mut_total, mut_survived, unbroken);
+                if (cfg.unslop_proven > 0 || cfg.todo_dbg_count > 0) {
+                    fprintf(cfg.msgs, "  deliver:   %d proven unslop finding(s), %d reachable todo/dbg call(s)\n",
+                            cfg.unslop_proven, cfg.todo_dbg_count);
+                    for (auto &ei : cfg.extra_items) {
+                        auto fn = ei.file >= 0 && ei.file < (int)ast.sources.size() ? ast.sources[ei.file].first.c_str() : "?";
+                        fprintf(cfg.msgs, "    [%s] %s:%d: %s\n", ei.rule.c_str(), fn, ei.line, ei.msg.c_str());
+                    }
+                }
             }
             if (!pass) return 1;
         }

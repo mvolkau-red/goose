@@ -143,6 +143,7 @@ const EF_ABORT:     i64 = 256;
 const EF_AS_NARROW: i64 = 512;
 const EF_IMPURE:    i64 = 1024;
 const EF_SUSPEND:   i64 = 2048;
+const EF_DEBUG:     i64 = 4096;
 const EF_PURE:      i64 = 2147483648;
 
 const FN_LOC_TRUSTED = 1;

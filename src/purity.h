@@ -394,6 +394,14 @@ struct Purity {
             if (BuiltinThread(c->builtin)) add_eff(EF_THREAD);
             if (c->builtin == B_RESUME) add_eff(EF_SUSPEND);
             if (c->builtin == B_ABORT || c->builtin == B_EXIT || (c->builtin == B_ASSERT && !c->nobc)) add_eff(EF_ABORT);
+            if (c->builtin == B_EPRINT && fn && fn->sf && ast.StdlibFile(fn->sf->line.fileidx)) {
+                for (auto &nt : fn->sf->notes)
+                    if (nt.name == "debug_trace") {
+                        add_eff(EF_DEBUG);
+                        for (auto &fs : c->fmtspecs) edge(fs.second);
+                        return "";
+                    }
+            }
             if (!BuiltinOk(c->builtin)) return cat("calls ", d.name, ", which does I/O or asks the machine");
             // The receiver of a.f(b) is the callee's object; of f(a, b), the first argument.
             auto dot = Is<Dot>(c->callee);

@@ -59,10 +59,11 @@ enum EffectBit : uint32_t {
     EF_AS_NARROW = 1u << 9,   // explicit `as!` unchecked narrowing cast
     EF_IMPURE    = 1u << 10,  // state mutation (ref/slice/global write, var global read, print/exit)
     EF_SUSPEND   = 1u << 11,  // coroutine suspend (`coro fn`, `yield`, `resume`)
+    EF_DEBUG     = 1u << 12,  // debug trace (`dbg<T>`) allowed in POC, forbidden in Deliver/--release
     EF_PURE_SENTINEL = 1u << 31,
 };
 
-inline constexpr int EF_BIT_COUNT = 12;
+inline constexpr int EF_BIT_COUNT = 13;
 
 inline uint32_t ParseEffectBit(string_view s) {
     auto eq_ci = [](string_view a, string_view b) -> bool {
@@ -88,13 +89,14 @@ inline uint32_t ParseEffectBit(string_view s) {
     if (eq_ci(s, "AsNarrow") || eq_ci(s, "as_narrow") || eq_ci(s, "Narrow")) return EF_AS_NARROW;
     if (eq_ci(s, "Impure")) return EF_IMPURE;
     if (eq_ci(s, "Suspend")) return EF_SUSPEND;
+    if (eq_ci(s, "Debug")) return EF_DEBUG;
     return 0u;
 }
 
 inline const char *EffectBitName(int bit_idx) {
     static const char *const kNames[EF_BIT_COUNT] = {
         "Alloc", "Blocking", "OsTime", "Fs", "Net", "Thread",
-        "Extern", "Trusted", "Abort", "AsNarrow", "Impure", "Suspend"
+        "Extern", "Trusted", "Abort", "AsNarrow", "Impure", "Suspend", "Debug"
     };
     return (bit_idx >= 0 && bit_idx < EF_BIT_COUNT) ? kNames[bit_idx] : "Unknown";
 }

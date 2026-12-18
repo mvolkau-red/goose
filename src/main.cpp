@@ -1330,8 +1330,8 @@ Commands:
              TLA+ trace verification.
   tla        Run TLA+ verification, PR audit, trace/config shrinking, mutation,
              query, and trace-validation workflows (`packages/gfork_tla/`).
-  query      Run read-only compiler queries (`validity`, `effects`, `cache`, `--format=text|json`).
-  fix        Apply `--apply-proven` diagnostics or run a Stage 1 `--codemod` script.
+  query      Run read-only compiler queries (`validity`, `effects`, `unslop`, `cache`, `--format=text|json|sarif`).
+  fix        Apply proven lossless fixes (default) or run a Stage 1 `--codemod` script.
   explain    Print offline explanation and before/after examples for diagnostic codes (`G0001`..`G0025`).
   fetch      Fetch the packages a program declares.
   format     Rewrite Goose files in the standard layout.
@@ -1443,15 +1443,14 @@ With no file argument, runs every `test/*.goose` file in sorted order (or
 delegates to `goose do test` when `build.goose` is present).
 )", DEBUGOPTION, COMPILEOPTIONS);
     if (topic == "fix") return cat(
-R"(usage: goose fix --apply-proven [--check] file.goose
+R"(usage: goose fix [--check] file.goose
        goose fix --codemod script.goose [--check] [options] file.goose
 
-Applies strictly semantics-preserving (`proven`) diagnostic fixes, or executes a
-Goose codemod script over Stage 1 reflection tables, validates non-overlapping
-edits, applies them atomically, and formats every modified file.
+Applies strictly semantics-preserving (`proven`) diagnostic and Tier-1 unslop
+fixes atomically (with `goose format` and post-edit verification rollback), or
+executes a Goose codemod script over Stage 1 reflection tables.
 
 Options:
-  --apply-proven        Apply strictly `proven` diagnostic fixes (skips `compiles` suggestions).
   --codemod file.goose  The codemod script to execute against file.goose.
   --check               Dry-run: report files that would change and exit 1 if
                         edits are pending, without modifying files on disk.
@@ -1483,6 +1482,7 @@ Options:
     if (topic == "query") return cat(
 R"(usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [options]
        goose query effects <file.goose> [Fn|*] [--require CSV] [options]
+       goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [options]
        goose query cache [file.goose] [options]
 
 Runs read-only compiler queries over typechecked AST/effect/CAS tables.
@@ -1492,12 +1492,15 @@ Subcommands:
       Intra-procedural dataflow check flagging handles from <sources> used after <invalidators>.
   effects <file> [Fn|*] [--require pure,noalloc,noblock,nopanic,nosuspend,...]
       Reports transitive Axiom A3 effects and blame chains per matching function.
+  unslop <file> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven]
+      Pre-optimizer zero-FP slop scan (`U1-U5`, `U2-Discard`, optional `advisory`) in ~50-300 ms.
   cache [file]
       Inspects unified BLAKE3-256 CAS totals and per-file/per-function badge hit status.
 
 Options:
   --require CSV             Comma-separated effect requirements for `query effects`.
-  --format=text|json        Output format (default text, or GOOSE_FORMAT env).
+  --level LVL               Unslop level: proven (default), advisory, structural, or deep.
+  --format=text|json|sarif  Output format (default text, or GOOSE_FORMAT env).
 )", COMPILEOPTIONS);
     if (topic == "run") return cat(
 R"(usage: goose run file.goose [options] [-- program args...]
@@ -1542,7 +1545,8 @@ R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
   --fast                Compile per-file shards in-process with the embedded
                         TinyCC backend (implies -O0 unless -O is given) and
                         link with the system toolchain for rapid iteration.
-  --release             Build with C -O3 (MSVC /O2 /Ob3) release codegen.
+  --release             Build with C -O3 (MSVC /O2 /Ob3) release codegen (forbids reachable todo/dbg).
+  --allow-todo          Allow reachable todo()/dbg() calls in --release builds.
   --profile <name>      Build profile: fast, default, checked (-O3 + GS_DEBUG +
                         runtime contracts ON for chaos/VOPR), or release.
   --cpu=<arch|native>   Target microarchitecture (-march=<arch> / -mcpu=<arch>).
@@ -2062,8 +2066,10 @@ static bool ResolveDefaultTla(const string &goose_file, string &out) {
     return false;
 }
 
-// Applies strictly `proven` fixes extracted from diagnostics (`goose fix --apply-proven`).
-static int ApplyProvenFixes(const Ast &ast, const vector<Diagnostic> &diags, bool check_only, FILE *msgs) {
+// Applies strictly `proven` diagnostic & Tier-1 unslop fixes (`goose fix`).
+static int ApplyProvenFixes(const Ast &ast, const vector<Diagnostic> &diags, bool check_only, FILE *msgs,
+                            const vector<UnslopSpanEdit> *extra_edits = nullptr,
+                            map<string, string> *pre_snapshots = nullptr) {
     struct SpanEdit { size_t start, end; string repl; };
     map<string, vector<SpanEdit>> by_file;
     map<string, size_t> expected_len;
@@ -2084,8 +2090,21 @@ static int ApplyProvenFixes(const Ast &ast, const vector<Diagnostic> &diags, boo
             expected_len[fpath] = src.size();
         }
     }
+    if (extra_edits) {
+        for (auto &ee : *extra_edits) {
+            if (ee.fileidx < 0 || ee.fileidx >= (int)ast.sources.size()) continue;
+            if (ast.StdlibFile(ee.fileidx) || ast.FetchedOrBuiltinFile(ee.fileidx) ||
+                ast.runsites.count(ee.fileidx)) continue;
+            auto &fpath = ast.sources[ee.fileidx].first;
+            if (!ast.sources[ee.fileidx].second) continue;
+            string_view src = *ast.sources[ee.fileidx].second;
+            if (ee.end < ee.start || ee.end > src.size()) continue;
+            by_file[fpath].push_back({ ee.start, ee.end, ee.repl });
+            expected_len[fpath] = src.size();
+        }
+    }
     if (by_file.empty()) {
-        fprintf(msgs, "goose fix --apply-proven: 0 proven fixes found (%d compiles-only suggestion(s) skipped)\n",
+        fprintf(msgs, "goose fix: 0 proven fixes found (%d compiles-only suggestion(s) skipped)\n",
                 skipped_compiles);
         return 0;
     }
@@ -2093,11 +2112,11 @@ static int ApplyProvenFixes(const Ast &ast, const vector<Diagnostic> &diags, boo
     for (auto &[fpath, edits] : by_file) {
         string text;
         if (!LoadSource(fpath, text)) {
-            fprintf(stderr, "goose fix --apply-proven: cannot read %s\n", fpath.c_str());
+            fprintf(stderr, "goose fix: cannot read %s\n", fpath.c_str());
             return 1;
         }
         if (text.size() != expected_len[fpath]) {
-            fprintf(stderr, "goose fix --apply-proven: %s changed on disk during analysis; aborting\n", fpath.c_str());
+            fprintf(stderr, "goose fix: %s changed on disk during analysis; aborting\n", fpath.c_str());
             return 1;
         }
         sort(edits.begin(), edits.end(), [](const SpanEdit &a, const SpanEdit &b) {
@@ -2124,15 +2143,16 @@ static int ApplyProvenFixes(const Ast &ast, const vector<Diagnostic> &diags, boo
         if (check_only) {
             fprintf(msgs, "would apply %zu proven fix(es) to %s\n", clean.size(), fpath.c_str());
         } else {
+            if (pre_snapshots) (*pre_snapshots)[fpath] = text;
             auto fmt = Format(updated, fpath, false);
             const string &final_text = fmt.ok ? fmt.text : updated;
             if (!WriteFileAtomic(fpath, final_text)) {
-                fprintf(stderr, "goose fix --apply-proven: failed to write %s\n", fpath.c_str());
+                fprintf(stderr, "goose fix: failed to write %s\n", fpath.c_str());
                 return 1;
             }
         }
     }
-    fprintf(msgs, "goose fix --apply-proven: %s %d proven fix(es) across %d file(s) (%d compiles-only skipped)\n",
+    fprintf(msgs, "goose fix: %s %d proven fix(es) across %d file(s) (%d compiles-only skipped)\n",
             check_only ? "would apply" : "applied", applied, files_changed, skipped_compiles);
     return check_only && files_changed > 0 ? 1 : 0;
 }
@@ -3144,7 +3164,7 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
             fprintf(stderr, "goose dev: building Tier 2 hot-swap library %s\n", bin_path.c_str());
             return RunPassthrough(bcmd);
         }
-        vector<string> cmd = { exe, "run", "--no-cache", target };
+        vector<string> cmd = { exe, "run", "--no-cache", "--contracts=check", target };
         if (!dev_args.empty()) {
             cmd.push_back("--");
             cmd.insert(cmd.end(), dev_args.begin(), dev_args.end());
@@ -3444,8 +3464,8 @@ int Main(int argc, char **argv) {
     string verdict_format = "text";
     string verdict_mode;
     string spec_lock_expected;
-    bool unslop = false, unslop_fail_on_proven = false;
-    string unslop_fn = "*", unslop_diff_base;
+    bool unslop = false, unslop_fail_on_proven = false, allow_todo = false;
+    string unslop_fn = "*", unslop_diff_base, unslop_level = "proven";
     int unslop_budget = -1;
     string tla_spacer_file;
     string tla_prove_file;
@@ -3579,6 +3599,16 @@ int Main(int argc, char **argv) {
         else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
         else if (arg == "--unslop") unslop = true;
         else if (arg == "--fail-on-proven") unslop_fail_on_proven = true;
+        else if (arg == "--allow-todo") allow_todo = true;
+        else if (arg.rfind("--level=", 0) == 0 || (arg == "--level" && i + 1 < argc)) {
+            unslop_level = arg.rfind("--level=", 0) == 0 ? arg.substr(8) : string(argv[++i]);
+            if (unslop_level != "proven" && unslop_level != "advisory" &&
+                unslop_level != "structural" && unslop_level != "deep") {
+                fprintf(stderr, "--level takes proven, advisory, structural, or deep, not %s\n",
+                        unslop_level.c_str());
+                return 1;
+            }
+        }
         else if (arg.rfind("--fn=", 0) == 0 || (arg == "--fn" && i + 1 < argc)) {
             unslop_fn = arg.rfind("--fn=", 0) == 0 ? arg.substr(5) : string(argv[++i]);
         } else if (arg.rfind("--budget=", 0) == 0 || (arg == "--budget" && i + 1 < argc)) {
@@ -4050,6 +4080,7 @@ int Main(int argc, char **argv) {
         if (verb == "test") runexpects = true;
         if (verb == "sim") {
             runexpects = true;
+            if (optlevel < 0 && !debuginfo) optlevel = 1;
             simseed = propopts.seed;
             if (sim_explore_n < 0 || sim_explore_depth <= 0) {
                 fprintf(stderr, "goose sim: --explore-schedules must be >= 0 and --explore-depth >= 1\n");
@@ -4085,6 +4116,7 @@ int Main(int argc, char **argv) {
                     string sim_bin = cat(tmpdir, "/sim_bin");
                 #endif
                 vector<string> bcmd = { exe, "build", debug ? "--debug" : "--fast", "-o", sim_bin };
+                if (!debug && optlevel > 0) bcmd.push_back(cat("-O", optlevel));
                 if (debuginfo) bcmd.push_back("-g");
                 if (!stdlibdir.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlibdir); }
                 if (noz3) bcmd.push_back("--no-z3");
@@ -4287,7 +4319,7 @@ int Main(int argc, char **argv) {
                     "usage:\n"
                     "  goose query validity <file.goose> <Fn|*> <sources> <invalidators> [--format=text|json]\n"
                     "  goose query effects <file.goose> [Fn|*] [--require noalloc,noblock,nopanic,nosuspend] [--format=text|json]\n"
-                    "  goose query unslop <file.goose> [--fn=<pat>] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
+                    "  goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
                     "  goose query cache [file.goose] [--format=text|json]\n");
             return 1;
         }
@@ -4346,7 +4378,7 @@ int Main(int argc, char **argv) {
         }
         if (shared || staticlib) standalone = true;
         if (fastbuild && optlevel < 0) optlevel = 0;
-        if (fastbuild && !bcetest && !bcelines && !bcehot) nobce = true;
+        if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
                                    outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib };
         outname.clear();
@@ -4506,17 +4538,20 @@ int Main(int argc, char **argv) {
                 ast.propmode = true;
             }
         }
-        if (verb == "fix" && apply_proven) {
+        if (verb == "fix" && codemodfile.empty()) {
+            (void)apply_proven;
             vector<Diagnostic> fix_diags;
             ast.sink = [&](const Diagnostic &d) { fix_diags.push_back(d); };
+            ast.keep_parsed_bodies = true;
+            unique_ptr<Purity> fix_purity;
             try {
                 ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
                 if (ast.errors.empty()) {
                     ResolveTypeNames(ast);
-                    if (ast.errors.empty()) TypeCheckProgram(ast, library, nocgen);
+                    if (ast.errors.empty()) TypeCheckProgram(ast, library, true);
                     if (ast.errors.empty()) {
-                        Purity p(ast);
-                        p.Run();
+                        fix_purity = std::make_unique<Purity>(ast);
+                        fix_purity->Run();
                     }
                 }
             } catch (CompileError &e) {
@@ -4526,7 +4561,42 @@ int Main(int argc, char **argv) {
                 }
                 for (auto d : e.diags) { ast.Classify(d); fix_diags.push_back(std::move(d)); }
             }
-            return ApplyProvenFixes(ast, fix_diags, nocgen, msgs);
+            bool had_zero_errors = ast.errors.empty() && fix_purity;
+            vector<UnslopSpanEdit> extra_edits;
+            if (had_zero_errors) {
+                ast.SnapshotPreOptFnHashes(true);
+                UnslopConfig fcfg { unslop_fn, 0, 0, unslop_diff_base, "text", false, false, "proven" };
+                auto urep = RunUnslopPreOpt(ast, *fix_purity, fcfg);
+                extra_edits = CollectUnslopSpanEdits(ast, urep);
+            }
+            map<string, string> pre_snapshots;
+            int frc = ApplyProvenFixes(ast, fix_diags, nocgen, msgs,
+                                       extra_edits.empty() ? nullptr : &extra_edits,
+                                       &pre_snapshots);
+            if (frc != 0 && !nocgen && !pre_snapshots.empty()) {
+                for (auto &[fpath, orig] : pre_snapshots) WriteFileAtomic(fpath, orig);
+                fprintf(stderr, "goose fix: rolled back %zu partially modified file(s)\n", pre_snapshots.size());
+                return frc;
+            }
+            if (frc == 0 && !nocgen && had_zero_errors && !pre_snapshots.empty()) {
+                vector<string> vcmd = { exe, "check" };
+                if (!stdlibdir.empty()) { vcmd.push_back("--stdlib"); vcmd.push_back(stdlibdir); }
+                if (!targettriple.empty()) { vcmd.push_back("--target"); vcmd.push_back(targettriple); }
+                if (contracts_off) vcmd.push_back("--contracts=off");
+                else if (noz3) vcmd.push_back("--no-z3");
+                for (auto &d : cdefines) { vcmd.push_back("-D"); vcmd.push_back(d); }
+                if (!spec_lock_expected.empty()) vcmd.push_back(cat("--spec-lock=", spec_lock_expected));
+                vcmd.push_back(filename);
+                auto vres = RunProcess(vcmd);
+                if (!vres.started || vres.code != 0) {
+                    for (auto &[fpath, orig] : pre_snapshots) WriteFileAtomic(fpath, orig);
+                    fprintf(stderr, "goose fix: rolled back %zu file(s) after post-edit verification failed\n",
+                            pre_snapshots.size());
+                    if (!vres.output.empty()) fputs(vres.output.c_str(), stderr);
+                    return 1;
+                }
+            }
+            return frc;
         }
         auto t_parse = chrono::steady_clock::now();
         if (!docmodule.empty() && !propsrc)
@@ -4594,8 +4664,12 @@ int Main(int argc, char **argv) {
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) { print_stages(); return 0; }
-        // Preserve parsed function bodies when verdict, `--unslop`, `#check` directives, or resident dev daemon need them.
-        bool want_unslop = unslop || (verb == "query" && query_kind == "unslop");
+        // Preserve parsed function bodies when verdict, `--unslop`, daily `check`, `#check` directives, or resident dev daemon need them.
+        bool auto_check_unslop = (verb == "check" && !verdict && !audit && !jsondiag && !specs &&
+                                  !contractsreport && !contractstest && !bcetest && !bcelines &&
+                                  !bcehot && !unslop && !stacks);
+        bool deliver_full = verdict && verdict_mode == "full";
+        bool want_unslop = unslop || deliver_full || auto_check_unslop || (verb == "query" && query_kind == "unslop");
         if (verdict || want_unslop || !ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
             ast.keep_parsed_bodies = true;
         auto t_tc = chrono::steady_clock::now();
@@ -4628,15 +4702,11 @@ int Main(int argc, char **argv) {
         if (verb == "query" && query_kind == "unslop") {
             ast.SnapshotPreOptFnHashes(true);
             UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
-                                unslop_fail_on_proven, true };
-            auto urep = RunUnslopPreOpt(ast, ucfg);
+                                unslop_fail_on_proven, true, unslop_level };
+            auto urep = RunUnslopPreOpt(ast, *purity, ucfg);
             return EmitUnslopReport(urep, ucfg, stdout);
         }
         if (verb == "fix") {
-            if (codemodfile.empty()) {
-                fprintf(stderr, "error: goose fix requires --codemod <script.goose> or --apply-proven\n");
-                return 1;
-            }
             auto cenv = make_ctenv(&ctstats);
             return RunCodemod(ast, *purity, codemodfile, cenv, nocgen, msgs);
         }
@@ -4678,12 +4748,20 @@ int Main(int argc, char **argv) {
         }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
-        if (!noz3 || verdict || unslop || !ast.spec_badges.empty())
-            ast.SnapshotPreOptFnHashes(verdict || unslop);
+        if (!noz3 || verdict || want_unslop || !ast.spec_badges.empty())
+            ast.SnapshotPreOptFnHashes(verdict || want_unslop);
         UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
-                            unslop_fail_on_proven, false };
+                            unslop_fail_on_proven, false, unslop_level };
         UnslopReport urep;
-        if (unslop) urep = RunUnslopPreOpt(ast, ucfg);
+        if (unslop || deliver_full || auto_check_unslop) {
+            UnslopConfig run_ucfg = ucfg;
+            if (deliver_full || auto_check_unslop) {
+                if (!unslop) run_ucfg.level = "proven";
+                run_ucfg.budget = 0;
+                run_ucfg.per_file_cap = 0;
+            }
+            urep = RunUnslopPreOpt(ast, *purity, run_ucfg);
+        }
         string audit_json;
         if (audit) {
             if (verdict && verdict_format == "json") audit_json = RunAuditReportJson(ast);
@@ -4726,6 +4804,22 @@ int Main(int argc, char **argv) {
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs,
                                verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake, spec_lock_expected };
+            if (deliver_full) {
+                zcfg.unslop_proven = urep.proven;
+                for (auto &uf : urep.findings) {
+                    if (uf.tier != "proven_lossless") continue;
+                    zcfg.extra_items.push_back({ "goose/unslop/proven", "error", uf.fileidx, uf.line, uf.col,
+                                                 cat("[", uf.rule, "] ", uf.msg, "; ", uf.suggestion) });
+                }
+                auto thits = ScanTodoAborts(ast);
+                zcfg.todo_dbg_count = (int)thits.size();
+                for (auto &th : thits) {
+                    zcfg.extra_items.push_back({
+                        th.kind == "dbg" ? "goose/debug/reachable" : "goose/todo/reachable",
+                        "error", th.fileidx, th.line, th.col,
+                        cat(th.detail, " in '", th.fn, "' (forbidden in --verdict=full)") });
+                }
+            }
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
             st.z3_ms = ms_since(t_z3);
         } else if (!ast.spec_badges.empty()) {
@@ -4796,10 +4890,25 @@ int Main(int argc, char **argv) {
         if (unslop) {
             int urc = EmitUnslopReport(urep, ucfg, stdout);
             if (urc) return urc;
+        } else if (auto_check_unslop && urep.proven > 0) {
+            UnslopConfig adv_cfg = ucfg;
+            adv_cfg.format = "text";
+            adv_cfg.fail_on_proven = false;
+            EmitUnslopReport(urep, adv_cfg, stderr);
         }
         // --stacks needs the generated program's bounds, so --check runs
         // the backend for them and writes nothing.
         if (nocgen && !stacks) { print_stages(); return 0; }
+        if (releasebuild && !checkedbuild && !allow_todo) {
+            auto thits = ScanTodoAborts(ast);
+            if (!thits.empty()) {
+                for (auto &th : thits) {
+                    fprintf(stderr, "%s:%d:%d: error: %s in '%s' is forbidden in --release (pass --allow-todo to override)\n",
+                            th.file.c_str(), th.line, th.col, th.detail.c_str(), th.fn.c_str());
+                }
+                return 1;
+            }
+        }
         auto t_cg = chrono::steady_clock::now();
         // Sidecar headers share --include's position after generated types.
         // They belong to every loaded package, not just those with a native
@@ -4901,7 +5010,7 @@ int Main(int argc, char **argv) {
                     if (sp->sf->qname == "main") main_sp = sp;
                 }
                 constexpr uint32_t kNonHermetic = EF_FS | EF_NET | EF_OS_TIME | EF_EXTERN |
-                                                  EF_THREAD | EF_BLOCKING | EF_IMPURE;
+                                                  EF_THREAD | EF_BLOCKING | EF_IMPURE | EF_DEBUG;
                 bool globals_hermetic = !has_dylib;
                 if (globals_hermetic) {
                     function<void(Node *)> check_gl = [&](Node *n) {

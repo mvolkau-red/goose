@@ -34,10 +34,21 @@ inline bool FnPatTargetsNs(const string &pat, string_view ns) {
     return cc != string::npos && pat.substr(0, cc) == ns;
 }
 
-inline bool IsTestPath(string_view p) {
+inline string CurrentCwdLo() {
+    std::error_code cwd_ec;
+    string cwd_norm = NormPath(filesystem::current_path(cwd_ec).string());
+    while (!cwd_norm.empty() && cwd_norm.back() == '/') cwd_norm.pop_back();
+    return LowerPath(cwd_norm);
+}
+
+inline bool IsTestPath(string_view p, bool include_bench = false) {
     string lo = LowerPath(p);
-    return lo.rfind("test/", 0) == 0 || lo.find("/test/") != string::npos ||
-           (lo.size() >= 11 && lo.compare(lo.size() - 11, 11, "_test.goose") == 0);
+    if (lo.rfind("test/", 0) == 0 || lo.find("/test/") != string::npos ||
+        (lo.size() >= 11 && lo.compare(lo.size() - 11, 11, "_test.goose") == 0))
+        return true;
+    if (!include_bench) return false;
+    return lo.find("_verify.") != string::npos ||
+           lo.rfind("bench/", 0) == 0 || lo.find("/bench/") != string::npos;
 }
 
 inline bool SkipFile(const Ast &ast, int fi) {
@@ -89,24 +100,90 @@ inline bool IsEmptyArrayLitInit(const VarDecl *vd) {
     return false;
 }
 
+inline bool IsSignedFixedInt(const TypeExpr *t) {
+    return t && t->kind == TY_INT && !IsUnsigned(t->intstorage) && t->intstorage != IS_VARINT;
+}
+
+inline bool SafeSignedLitBinOp(int op, int64_t a, int64_t b, IntStorage is) {
+    auto [lo, hi] = IntRange(is);
+    auto in_r = [&](int64_t v) { return v >= lo && v <= hi; };
+    if (op == T_PLUS) {
+        if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+        return in_r(a + b);
+    }
+    if (op == T_MINUS) {
+        if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return false;
+        return in_r(a - b);
+    }
+    if (op == T_MUL) {
+        if (a == 0 || b == 0) return in_r(0);
+        if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) return false;
+        int64_t p = (int64_t)((uint64_t)a * (uint64_t)b);
+        if (p / a != b) return false;
+        return in_r(p);
+    }
+    return false;
+}
+
+inline bool TypeContainsLimitedArray(const TypeExpr *t, unordered_set<const TypeExpr *> &seen) {
+    if (!t || !seen.insert(t).second) return false;
+    if (t->kind == TY_REF || t->kind == TY_SLICE) return false;
+    if (t->kind == TY_ARRAY && t->arr) {
+        if (t->arr->akind == A_LIMITED) return true;
+        return TypeContainsLimitedArray(t->arr->sub, seen);
+    }
+    if (t->kind == TY_STRUCT && t->struc && t->struc->inst) {
+        for (auto ft : t->struc->inst->ftypes)
+            if (TypeContainsLimitedArray(ft, seen)) return true;
+    } else if (t->kind == TY_ENUM && t->enu && t->enu->inst) {
+        for (auto &vf : t->enu->inst->vftypes)
+            for (auto ft : vf) if (TypeContainsLimitedArray(ft, seen)) return true;
+    } else if (t->kind == TY_VARIANT && t->var) {
+        return TypeContainsLimitedArray(t->var->adt, seen);
+    }
+    return false;
+}
+
+inline bool HasLimitedArray(const TypeExpr *t) {
+    unordered_set<const TypeExpr *> seen;
+    return TypeContainsLimitedArray(t, seen);
+}
+
 inline bool IsPureInitExpr(Node *n) {
     if (!n) return true;
     if (Is<IntLit>(n) || Is<FltLit>(n) || Is<BoolLit>(n) || Is<NullLit>(n) ||
         Is<StrLit>(n) || Is<Ident>(n)) return true;
-    if (auto u = Is<Unary>(n)) return IsPureInitExpr(u->child);
+    if (auto u = Is<Unary>(n)) {
+        if (u->op == T_MINUS && IsSignedFixedInt(u->exprtype)) {
+            auto il = Is<IntLit>(u->child);
+            if (!il || il->val == IntRange(u->exprtype->intstorage).first) return false;
+        }
+        return IsPureInitExpr(u->child);
+    }
     if (auto b = Is<Binary>(n)) {
         if (b->op == T_DIV || b->op == T_MOD || b->op == T_SHL || b->op == T_SHR) return false;
+        if ((b->op == T_PLUS || b->op == T_MINUS || b->op == T_MUL) &&
+            IsSignedFixedInt(b->exprtype) && !b->nochk) {
+            auto li = Is<IntLit>(b->left);
+            auto ri = Is<IntLit>(b->right);
+            if (!li || !ri || !SafeSignedLitBinOp(b->op, li->val, ri->val, b->exprtype->intstorage))
+                return false;
+        }
         return IsPureInitExpr(b->left) && IsPureInitExpr(b->right);
     }
-    if (auto c = Is<AsCast>(n)) return c->unchecked && IsPureInitExpr(c->child);
+    if (auto c = Is<AsCast>(n)) {
+        if (c->totype && c->totype->ix && !c->nobc) return false;
+        return c->unchecked && IsPureInitExpr(c->child);
+    }
     if (auto d = Is<Dot>(n)) return IsPureInitExpr(d->obj);
     if (auto sl = Is<StructLit>(n)) {
         if (sl->sinst && sl->sinst->st && !sl->sinst->st->invariants.empty()) return false;
+        if (HasLimitedArray(sl->exprtype)) return false;
         for (auto &f : sl->inits) if (!IsPureInitExpr(f.val)) return false;
         return true;
     }
     if (auto al = Is<ArrayLit>(n)) {
-        if (al->capexpr || al->fillcount) return false;
+        if (al->capexpr || al->fillcount || HasLimitedArray(al->exprtype)) return false;
         if (al->fillval && !IsPureInitExpr(al->fillval)) return false;
         for (auto e : al->elems) if (!IsPureInitExpr(e)) return false;
         return true;
@@ -696,15 +773,102 @@ inline string MakeFixId(const string &rule, const string &file, int line, int co
     return cat("us_", Blake3::HashHex(cat(rule, "|", file, "|", line, "|", col, "|", salt)).substr(0, 8));
 }
 
+inline bool IsFallibleEnumType(const TypeExpr *t) {
+    if (!t || t->kind != TY_ENUM || !t->enu || !t->enu->en) return false;
+    for (auto &v : t->enu->en->variants)
+        if (v.name == "Ok") return true;
+    return false;
+}
+
+inline bool IsFallibleReturn(const Call *c) {
+    if (!c || c->rettypes.empty()) return false;
+    if (c->rettypes.size() >= 2) {
+        auto last = c->rettypes.back();
+        if (last && (last->kind == TY_BOOL || IsFallibleEnumType(last))) return true;
+    }
+    if (c->rettypes.size() == 1 && IsFallibleEnumType(c->rettypes[0])) return true;
+    return false;
+}
+
+inline bool IsTrapFreePureCallee(FnSpec *sp, const Purity &purity,
+                                 unordered_map<FnSpec *, int> &memo) {
+    if (!sp || !IsValidSpec(sp)) return false;
+    if (auto it = memo.find(sp); it != memo.end()) return it->second == 2;
+    memo[sp] = 1; // visiting (cycle -> false)
+    if (sp->sf->isrec || sp->incycle || !purity.IsPure(sp) || purity.EffectsOf(sp) != EF_NONE) {
+        memo[sp] = 3;
+        return false;
+    }
+    for (auto p : sp->params) if (p && HasLimitedArray(p->type)) { memo[sp] = 3; return false; }
+    for (auto rt : sp->rets) if (HasLimitedArray(rt)) { memo[sp] = 3; return false; }
+    bool ok = true;
+    ScanBodyTraps(sp->body,
+                  [&](int, const char *, const Line &) { ok = false; },
+                  [&](const Line &) {});
+    if (ok) {
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n || !ok) return;
+            if (Is<LoopExpr>(n) || Is<While>(n)) { ok = false; return; }
+            if (auto al = Is<ArrayLit>(n); al && (al->capexpr || HasLimitedArray(al->exprtype))) { ok = false; return; }
+            if (auto sl = Is<StructLit>(n); sl && HasLimitedArray(sl->exprtype)) { ok = false; return; }
+            if (auto vd = Is<VarDecl>(n)) {
+                for (auto d : vd->defs) if (d && HasLimitedArray(d->type)) { ok = false; return; }
+            }
+            if (auto asg = Is<Assign>(n); asg && asg->lval && HasLimitedArray(asg->lval->exprtype)) {
+                ok = false; return;
+            }
+            if (auto ret = Is<Return>(n)) {
+                for (auto rv : ret->vals) if (rv && HasLimitedArray(rv->exprtype)) { ok = false; return; }
+            }
+            if (auto c = Is<Call>(n)) {
+                if (c->fvbody || !c->dispatch.empty()) { ok = false; return; }
+                if (c->builtin >= 0) {
+                    if (!Purity::BuiltinOk(c->builtin) || c->builtin == B_MOVE_FROM) {
+                        ok = false; return;
+                    }
+                } else if (!IsTrapFreePureCallee(c->spec, purity, memo)) {
+                    ok = false;
+                    return;
+                }
+            }
+            RunChildren(n, walk);
+        };
+        walk(sp->body);
+    }
+    memo[sp] = ok ? 2 : 3;
+    return ok;
+}
+
+inline bool IsBareDiscardAt(const Ast &ast, int fi, int line, int col) {
+    if (fi < 0 || fi >= (int)ast.sources.size() || !ast.sources[fi].second) return false;
+    string_view src = *ast.sources[fi].second;
+    size_t off = DiagLineColToOffset(src, line, col);
+    return off < src.size() && src[off] == '_';
+}
+
+inline size_t LineStartOffset(string_view src, int line) {
+    return DiagLineColToOffset(src, line, 1);
+}
+
+inline size_t NextLineStartOffset(string_view src, int line) {
+    size_t pos = DiagLineColToOffset(src, line, 1);
+    while (pos < src.size() && src[pos] != '\n') pos++;
+    if (pos < src.size() && src[pos] == '\n') pos++;
+    return pos;
+}
+
+inline bool IsIdentChar(char ch) {
+    return isalnum((unsigned char)ch) || ch == '_';
+}
+
 }  // namespace unslop_detail
 
-UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
+UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg) {
     using namespace unslop_detail;
     UnslopReport rep;
-    std::error_code cwd_ec;
-    string cwd_norm = NormPath(filesystem::current_path(cwd_ec).string());
-    while (!cwd_norm.empty() && cwd_norm.back() == '/') cwd_norm.pop_back();
-    string cwd_lo = LowerPath(cwd_norm);
+    bool want_advisory = (!cfg.level.empty() && cfg.level != "proven");
+    unordered_map<FnSpec *, int> trap_free_memo;
+    string cwd_lo = CurrentCwdLo();
     auto rel_file = [&](int fi) -> string { return RelFilePath(cwd_lo, ast.sources[fi].first); };
     auto abs_file_lo = [&](const string &rf) -> string {
         std::error_code ec;
@@ -746,17 +910,24 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
             return hi->second;
         return on_demand_hasher.HashFunction(sf);
     };
+    auto add_finding_t = [&](const char *rule, const char *taxon, const char *tier, const char *proof_kind,
+                             int fi, int line, int col, int end_line, const string &fn, const string &sym,
+                             string msg, string suggestion, const char *edit_kind,
+                             int impact, const string &salt, bool safe_edit = true) {
+        UnslopFinding f;
+        f.rule = rule; f.taxon = taxon; f.tier = tier; f.proof_kind = proof_kind;
+        f.file = rel_file(fi); f.fileidx = fi; f.line = line; f.col = col; f.end_line = end_line;
+        f.fn = fn; f.sym = sym; f.msg = std::move(msg); f.suggestion = std::move(suggestion);
+        f.edit_kind = edit_kind; f.impact = impact; f.safe_edit = safe_edit;
+        f.fix_id = MakeFixId(f.rule, f.file, f.line, f.col, salt);
+        all.push_back(std::move(f));
+    };
     auto add_finding = [&](const char *rule, const char *taxon, const char *proof_kind,
                            int fi, int line, int col, int end_line, const string &fn,
                            string msg, string suggestion, const char *edit_kind,
-                           int impact, const string &salt) {
-        UnslopFinding f;
-        f.rule = rule; f.taxon = taxon; f.tier = "proven_lossless"; f.proof_kind = proof_kind;
-        f.file = rel_file(fi); f.line = line; f.col = col; f.end_line = end_line;
-        f.fn = fn; f.msg = std::move(msg); f.suggestion = std::move(suggestion);
-        f.edit_kind = edit_kind; f.impact = impact;
-        f.fix_id = MakeFixId(f.rule, f.file, f.line, f.col, salt);
-        all.push_back(std::move(f));
+                           int impact, const string &salt, const string &sym = "", bool safe_edit = true) {
+        add_finding_t(rule, taxon, "proven_lossless", proof_kind, fi, line, col, end_line,
+                      fn, sym, std::move(msg), std::move(suggestion), edit_kind, impact, salt, safe_edit);
     };
 
     for (auto &[sf, specs] : specs_by_sf) {
@@ -772,10 +943,12 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
         };
 
         struct U1Agg { int seen = 0, fi = -1, ln = 0, col = 0; bool ok = true, any_r = false; string name; };
-        struct U2Agg { int seen = 0, fi = -1, ln = 0, col = 0; bool unused = true, pure = true, multi = false; string name; };
-        struct U3Agg { int cnt = 0, fi = -1, ln = 0, col = 0, end_ln = 0; };
+        struct U2Agg { int seen = 0, fi = -1, ln = 0, col = 0, end_ln = 0; bool unused = true, pure = true, multi = false; string name; };
+        struct U2DiscAgg { int seen = 0, fi = -1, ln = 0, col = 0, end_ln = 0; bool pure_call = true, fallible = false; string callee; };
+        struct U3Agg { int cnt = 0, fi = -1, ln = 0, col = 0, end_ln = 0; bool safe_edit = true; };
         map<tuple<int, int, int>, U1Agg> u1_map;
         map<tuple<int, int, int, int>, U2Agg> u2_map;
+        map<tuple<int, int, int>, U2DiscAgg> u2d_map;
         map<tuple<int, int, int>, U3Agg> u3_map;
 
         for (auto sp : specs) {
@@ -788,6 +961,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
                         plain_vds.count({ fi, vd->line.line, vd->line.col })) {
                         bool pure_in = true;
                         for (auto in : vd->inits) if (!IsPureInitExpr(in)) pure_in = false;
+                        for (auto d : vd->defs) if (d && HasLimitedArray(d->type)) pure_in = false;
                         bool is_multi = vd->defs.size() > 1;
                         for (int di = 0; di < (int)vd->defs.size(); di++) {
                             auto d = vd->defs[di];
@@ -800,9 +974,34 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
                             bool un = (u.reads == 0 && u.writes == 0 && u.addrof == 0 && !d->refwrite);
                             auto &ag = u2_map[{ fi, vd->line.line, vd->line.col, di }];
                             ag.seen++; ag.fi = fi; ag.ln = vd->line.line; ag.col = vd->line.col;
+                            if (vd->end.line > ag.end_ln) ag.end_ln = vd->end.line;
                             ag.name = string(d->name); ag.multi = ag.multi || is_multi;
                             if (!un) ag.unused = false;
                             if (!pure_in) ag.pure = false;
+                        }
+                        if (!vd->isvar && vd->defs.size() == 1 && vd->defs[0] && vd->defs[0]->name == "_" &&
+                            vd->inits.size() == 1) {
+                            unordered_set<const TypeExpr *> lseen;
+                            auto d0 = vd->defs[0];
+                            if (!d0->linear && !TypeHoldsLinear(d0->type, lseen)) {
+                                if (auto cl = Is<Call>(vd->inits[0]); cl && cl->builtin < 0 && cl->spec &&
+                                    !cl->fvbody && cl->dispatch.empty()) {
+                                    bool args_pure = !cl->lowered && !cl->trailing &&
+                                                     (!cl->defaultinit || IsPureInitExpr(cl->defaultinit));
+                                    for (auto a : cl->ArgNodes()) if (!IsPureInitExpr(a)) { args_pure = false; break; }
+                                    bool bare = IsBareDiscardAt(ast, fi, vd->line.line, vd->line.col);
+                                    bool ok_pure = bare && args_pure &&
+                                                   IsTrapFreePureCallee(cl->spec, purity, trap_free_memo);
+                                    bool ok_fallible = want_advisory && !IsTestPath(ast.sources[fi].first, true) &&
+                                                       IsFallibleReturn(cl);
+                                    auto &dg = u2d_map[{ fi, vd->line.line, vd->line.col }];
+                                    dg.seen++; dg.fi = fi; dg.ln = vd->line.line; dg.col = vd->line.col;
+                                    if (vd->end.line > dg.end_ln) dg.end_ln = vd->end.line;
+                                    if (dg.callee.empty() && cl->spec->sf) dg.callee = string(cl->spec->sf->qname);
+                                    if (!ok_pure) dg.pure_call = false;
+                                    if (ok_fallible) dg.fallible = true;
+                                }
+                            }
                         }
                         if (vd->isvar && !vd->byref && !vd->reusable && !vd->inits.empty() &&
                             !IsEmptyArrayLitInit(vd)) {
@@ -842,11 +1041,20 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
                         if (!IsParsedUserTerminator(b->stmts[i], sf, user_abort_exit)) continue;
                         Node *first_dead = nullptr;
                         int dead_cnt = 0, end_ln = 0;
+                        bool saw_exempt_after = false, interleaved_exempt = false, all_have_end = true;
                         auto note_dead = [&](Node *dn) {
-                            if (IsExemptDeadNode(dn)) return;
+                            if (IsExemptDeadNode(dn)) {
+                                if (first_dead) {
+                                    saw_exempt_after = true;
+                                    if (dn->line.line > 0 && dn->line.line <= end_ln) interleaved_exempt = true;
+                                }
+                                return;
+                            }
+                            if (saw_exempt_after) interleaved_exempt = true;
                             if (!first_dead) first_dead = dn;
                             dead_cnt++;
-                            end_ln = max(end_ln, dn->line.line);
+                            if (dn->end.line > 0) end_ln = max(end_ln, dn->end.line);
+                            else { end_ln = max(end_ln, dn->line.line); all_have_end = false; }
                         };
                         for (size_t j = i + 1; j < b->stmts.size(); j++) note_dead(b->stmts[j]);
                         if (b->tail) note_dead(b->tail);
@@ -854,7 +1062,8 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
                             auto &ag = u3_map[{ first_dead->line.fileidx, first_dead->line.line, first_dead->line.col }];
                             ag.cnt = max(ag.cnt, dead_cnt);
                             ag.fi = first_dead->line.fileidx; ag.ln = first_dead->line.line;
-                            ag.col = first_dead->line.col; ag.end_ln = end_ln;
+                            ag.col = first_dead->line.col; ag.end_ln = max(ag.end_ln, end_ln);
+                            if (interleaved_exempt || !all_have_end) ag.safe_edit = false;
                         }
                         break;
                     }
@@ -871,7 +1080,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
                 add_finding("U1", "S4", "ast_def_use", ag.fi, ag.ln, ag.col, ag.ln, qn,
                             cat("var '", ag.name, "' is never written or mutably borrowed"),
                             cat("change 'var ", ag.name, "' to 'let ", ag.name, "'"),
-                            "replace_kw", 1, fn_hash);
+                            "replace_kw", 1, fn_hash, ag.name);
         }
         for (auto &[k, ag] : u2_map) {
             if (ag.seen == nspecs && ag.unused) {
@@ -880,17 +1089,35 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
                     ? cat("replace unused binding '", ag.name, "' with '_'")
                     : (ag.pure ? cat("delete unused local '", ag.name, "'")
                                : "discard side-effecting init with 'let _ = ...'");
-                add_finding("U2", "S4", "ast_def_use", ag.fi, ag.ln, ag.col, ag.ln, qn,
+                int eln = ag.end_ln >= ag.ln ? ag.end_ln : ag.ln;
+                add_finding("U2", "S4", "ast_def_use", ag.fi, ag.ln, ag.col, eln, qn,
                             cat("local '", ag.name, "' is never read or written"),
                             std::move(sug), can_del ? "delete_stmt" : "replace_kw", 2,
-                            cat(fn_hash, "|", ag.name));
+                            cat(fn_hash, "|", ag.name), ag.name, ag.end_ln >= ag.ln);
+            }
+        }
+        for (auto &[k, dg] : u2d_map) {
+            if (dg.seen == nspecs && dg.pure_call) {
+                int eln = dg.end_ln >= dg.ln ? dg.end_ln : dg.ln;
+                add_finding("U2-Discard", "S4", "purity_trap_free", dg.fi, dg.ln, dg.col, eln, qn,
+                            cat("discarded pure trap-free call '", dg.callee, "(...)' has zero observable effect"),
+                            cat("delete redundant '_ = ", dg.callee, "(...)' statement"),
+                            "delete_stmt", 2, cat(fn_hash, "|disc|", dg.callee), dg.callee, dg.end_ln >= dg.ln);
+            } else if (want_advisory && dg.fallible) {
+                int eln = dg.end_ln >= dg.ln ? dg.end_ln : dg.ln;
+                add_finding_t("U2-Fallible", "S4", "advisory", "fallible_discard", dg.fi, dg.ln, dg.col, eln,
+                              qn, dg.callee,
+                              cat("fallible result of '", dg.callee, "(...)' is silently discarded"),
+                              "check and handle the returned error/bool status",
+                              "handle_err", 2, cat(fn_hash, "|fall|", dg.callee), false);
             }
         }
         for (auto &[k, ag] : u3_map) {
             if (ag.cnt > 0)
                 add_finding("U3", "S4", "cfg_terminator", ag.fi, ag.ln, ag.col, ag.end_ln, qn,
                             cat(ag.cnt, " unreachable statement(s) after terminator"),
-                            "delete unreachable trailing statement(s)", "delete_stmt", ag.cnt * 3, fn_hash);
+                            "delete unreachable trailing statement(s)", "delete_stmt", ag.cnt * 3, fn_hash,
+                            "", ag.safe_edit);
         }
     }
 
@@ -1120,7 +1347,10 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg) {
         if (a.impact != b.impact) return a.impact > b.impact;
         return tie(a.file, a.line, a.col, a.rule, a.fix_id) < tie(b.file, b.line, b.col, b.rule, b.fix_id);
     });
-    rep.total = rep.proven = (int)all.size();
+    rep.total = (int)all.size();
+    rep.proven = 0;
+    for (auto &f : all)
+        if (f.tier == "proven_lossless") rep.proven++;
     int budget = cfg.budget >= 0 ? cfg.budget : (cfg.is_query ? 15 : 0);
     int per_file = cfg.per_file_cap >= 0 ? cfg.per_file_cap : (cfg.is_query ? 10 : 0);
     unordered_map<string, int> file_cnt;
@@ -1177,4 +1407,223 @@ int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out
                     f.file.c_str(), f.line, f.fn.c_str(), f.msg.c_str(), f.suggestion.c_str());
     }
     return (cfg.fail_on_proven && rep.proven > 0) ? 1 : 0;
+}
+
+vector<TodoDbgHit> ScanTodoAborts(const Ast &ast) {
+    using namespace unslop_detail;
+    string cwd_lo = CurrentCwdLo();
+    vector<TodoDbgHit> hits;
+    set<tuple<int, int, int, string>> seen;
+    auto check_spec_note = [](const FnSpec *callee, string &kind, string &detail) -> bool {
+        if (!callee || !callee->sf) return false;
+        for (auto &nt : callee->sf->notes) {
+            if (nt.name == "todo") { kind = "todo"; detail = "reachable todo() call"; return true; }
+            if (nt.name == "debug_trace") { kind = "dbg"; detail = "reachable dbg() debug trace"; return true; }
+        }
+        return false;
+    };
+    auto scan_root = [&](Node *root, int default_fi, const string &owner_fn) {
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n) return;
+            if (auto ie = Is<IfExpr>(n)) {
+                if (ie->lowered) { walk(ie->lowered); return; }
+                if (auto bl = Is<BoolLit>(ie->cond)) {
+                    if (bl->val) walk(ie->thenb);
+                    else if (ie->elseb) walk(ie->elseb);
+                    return;
+                }
+            }
+            if (auto c = Is<Call>(n)) {
+                string kind, detail;
+                if (c->builtin < 0) {
+                    if (!check_spec_note(c->spec, kind, detail)) {
+                        for (auto d : c->dispatch)
+                            if (check_spec_note(d, kind, detail)) break;
+                    }
+                } else if (c->builtin == B_ABORT && !c->args.empty()) {
+                    if (auto sl = Is<StrLit>(c->args[0]); sl && sl->val.rfind("TODO", 0) == 0) {
+                        kind = "todo";
+                        detail = cat("reachable abort(\"", sl->val, "\") placeholder");
+                    }
+                }
+                if (!kind.empty()) {
+                    int fi = c->line.fileidx >= 0 ? c->line.fileidx : default_fi;
+                    if (fi >= 0 && fi < (int)ast.sources.size() && !SkipFile(ast, fi)) {
+                        int ln = max(1, c->line.line), col = max(1, c->line.col);
+                        if (seen.insert({ fi, ln, col, kind }).second) {
+                            hits.push_back({ kind, fi, RelFilePath(cwd_lo, ast.sources[fi].first),
+                                             ln, col, owner_fn, detail });
+                        }
+                    }
+                }
+            }
+            RunChildren(n, walk);
+        };
+        walk(root);
+    };
+    for (auto sp : ast.fnspecs) {
+        if (!sp || !sp->live || !sp->body || !sp->sf) continue;
+        scan_root(sp->body, sp->sf->line.fileidx, string(sp->sf->qname));
+    }
+    for (auto g : ast.globals) {
+        if (!g) continue;
+        for (auto in : g->inits) scan_root(in, g->line.fileidx, "<global>");
+    }
+    sort(hits.begin(), hits.end(), [](const TodoDbgHit &a, const TodoDbgHit &b) {
+        return tie(a.file, a.line, a.col, a.kind) < tie(b.file, b.line, b.col, b.kind);
+    });
+    return hits;
+}
+
+vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport &rep) {
+    using namespace unslop_detail;
+    auto only_ws_or_line_comment = [](string_view s) -> bool {
+        for (size_t p = 0; p < s.size(); p++) {
+            char c = s[p];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (c == '/' && p + 1 < s.size() && s[p + 1] == '/') return true;
+            return false;
+        }
+        return true;
+    };
+    // Advances past a string literal (`"""..."""`, `"..."`, `'...'`) or `//` comment;
+    // sets `unsafe = true` on unterminated literal or `/*` block comment.
+    auto skip_str_or_comment = [](string_view chunk, size_t &p, bool &unsafe) -> bool {
+        char c = chunk[p];
+        if (c == '"' && p + 2 < chunk.size() && chunk[p + 1] == '"' && chunk[p + 2] == '"') {
+            size_t endq = chunk.find("\"\"\"", p + 3);
+            if (endq == string_view::npos) { unsafe = true; return true; }
+            p = endq + 2;
+            return true;
+        }
+        if (c == '"' || c == '\'') {
+            char q = c;
+            p++;
+            while (p < chunk.size() && chunk[p] != q) {
+                if (chunk[p] == '\\' && p + 1 < chunk.size()) p++;
+                p++;
+            }
+            if (p >= chunk.size()) unsafe = true;
+            return true;
+        }
+        if (c == '/' && p + 1 < chunk.size() && chunk[p + 1] == '/') {
+            while (p < chunk.size() && chunk[p] != '\n') p++;
+            return true;
+        }
+        if (c == '/' && p + 1 < chunk.size() && chunk[p + 1] == '*') {
+            unsafe = true;
+            return true;
+        }
+        return false;
+    };
+    vector<UnslopSpanEdit> out;
+    for (auto &f : rep.findings) {
+        if (f.tier != "proven_lossless" || !f.safe_edit) continue;
+        int fi = f.fileidx;
+        if (fi < 0 || fi >= (int)ast.sources.size() || !ast.sources[fi].second) continue;
+        if (SkipFile(ast, fi)) continue;
+        string_view src = *ast.sources[fi].second;
+        if (f.line <= 0) continue;
+
+        if (f.rule == "U1" && f.edit_kind == "replace_kw") {
+            size_t off = DiagLineColToOffset(src, f.line, f.col);
+            if (off + 4 <= src.size() && src.compare(off, 3, "var") == 0 &&
+                (src[off + 3] == ' ' || src[off + 3] == '\t')) {
+                out.push_back({ fi, off, off + 3, "let" });
+            }
+        } else if ((f.rule == "U2" || f.rule == "U2-Discard") && f.edit_kind == "delete_stmt") {
+            size_t ls = LineStartOffset(src, f.line);
+            size_t off = DiagLineColToOffset(src, f.line, f.col);
+            int eln = f.end_line >= f.line ? f.end_line : f.line;
+            size_t nl = NextLineStartOffset(src, eln);
+            bool lead_ws = true;
+            for (size_t p = ls; p < off && p < src.size(); p++)
+                if (src[p] != ' ' && src[p] != '\t') { lead_ws = false; break; }
+            if (!lead_ws || nl <= ls || nl > src.size()) continue;
+            string_view chunk = src.substr(ls, nl - ls);
+            int semis = 0, braces = 0;
+            size_t semi_pos = string_view::npos;
+            bool unsafe = false;
+            for (size_t p = 0; p < chunk.size() && !unsafe; p++) {
+                if (skip_str_or_comment(chunk, p, unsafe)) continue;
+                char c = chunk[p];
+                if (c == '{') { braces++; continue; }
+                if (c == '}') { braces--; if (braces < 0) { unsafe = true; break; } continue; }
+                if (c == ';' && braces == 0) { semis++; semi_pos = p; }
+            }
+            if (!unsafe && braces == 0 && semis == 1 && semi_pos != string_view::npos &&
+                only_ws_or_line_comment(chunk.substr(semi_pos + 1))) {
+                out.push_back({ fi, ls, nl, "" });
+            }
+        } else if (f.rule == "U2" && f.edit_kind == "replace_kw" && !f.sym.empty()) {
+            size_t nl = NextLineStartOffset(src, f.line);
+            size_t off = DiagLineColToOffset(src, f.line, f.col);
+            size_t p = off;
+            while (p < nl && IsIdentChar(src[p])) p++;
+            string_view kw = src.substr(off, p - off);
+            if (kw != "let" && kw != "var" && kw != "const") p = off;
+            bool in_type = false;
+            int angle_or_paren = 0;
+            while (p < nl) {
+                char c = src[p];
+                if (c == '/' && p + 1 < nl && src[p + 1] == '/') break;
+                if (c == '/' && p + 1 < nl && src[p + 1] == '*') {
+                    size_t ce = src.find("*/", p + 2);
+                    if (ce == string_view::npos || ce >= nl) break;
+                    p = ce + 2;
+                    continue;
+                }
+                if (c == '=' && angle_or_paren == 0) break;
+                if (c == '(' || c == '[' || c == '<') { angle_or_paren++; p++; continue; }
+                if (c == ')' || c == ']' || c == '>') { if (angle_or_paren > 0) angle_or_paren--; p++; continue; }
+                if (c == ':' && angle_or_paren == 0) { in_type = true; p++; continue; }
+                if (c == ',' && angle_or_paren == 0) { in_type = false; p++; continue; }
+                if (!in_type && angle_or_paren == 0 && IsIdentChar(c)) {
+                    size_t id_s = p;
+                    while (p < nl && IsIdentChar(src[p])) p++;
+                    if (src.substr(id_s, p - id_s) == f.sym) {
+                        out.push_back({ fi, id_s, p, "_" });
+                        break;
+                    }
+                    continue;
+                }
+                p++;
+            }
+        } else if (f.rule == "U3" && f.edit_kind == "delete_stmt") {
+            size_t ls = LineStartOffset(src, f.line);
+            size_t off = DiagLineColToOffset(src, f.line, f.col);
+            int eln = f.end_line >= f.line ? f.end_line : f.line;
+            size_t nl = NextLineStartOffset(src, eln);
+            bool lead_ws = true;
+            for (size_t p = ls; p < off && p < src.size(); p++)
+                if (src[p] != ' ' && src[p] != '\t') { lead_ws = false; break; }
+            if (!lead_ws || nl <= ls || nl > src.size()) continue;
+            string_view chunk = src.substr(ls, nl - ls);
+            int braces = 0;
+            bool unsafe = false;
+            for (size_t p = 0; p < chunk.size() && !unsafe; p++) {
+                if (skip_str_or_comment(chunk, p, unsafe)) continue;
+                char c = chunk[p];
+                if (c == '{') braces++;
+                else if (c == '}') { braces--; if (braces < 0) { unsafe = true; break; } }
+            }
+            if (!unsafe && braces == 0) out.push_back({ fi, ls, nl, "" });
+        } else if (f.rule == "U4" && f.edit_kind == "delete_import") {
+            size_t ls = LineStartOffset(src, f.line);
+            size_t nl = NextLineStartOffset(src, f.line);
+            if (nl <= ls || nl > src.size()) continue;
+            string_view ln = src.substr(ls, nl - ls);
+            size_t p = 0;
+            while (p < ln.size() && (ln[p] == ' ' || ln[p] == '\t')) p++;
+            if (p + 7 > ln.size() || ln.compare(p, 6, "import") != 0 ||
+                (ln[p + 6] != ' ' && ln[p + 6] != '\t')) continue;
+            size_t semi = ln.find(';', p + 7);
+            if (semi == string_view::npos) continue;
+            size_t comma = ln.find(',', p + 7);
+            if (comma != string_view::npos && comma < semi) continue;
+            if (only_ws_or_line_comment(ln.substr(semi + 1)))
+                out.push_back({ fi, ls, nl, "" });
+        }
+    }
+    return out;
 }
