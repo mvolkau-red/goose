@@ -86,16 +86,32 @@ struct VerifyOpts {
 root struct Emitter<M> {
     states:  M[>..]   = [],
     actions: i32[>..] = [],
+    weights: f64[>..] = [],   // G4: empty when all emitted edges have default weight 1.0 (0 cost!)
 }
 
 fn emit<M>(em: Emitter<M>&, act_id: i32, nxt: M) {
     em.states.push(nxt);
     em.actions.push(act_id);
+    if em.weights.len > 0 { em.weights.push(1.0); }
+}
+
+fn emit_weighted<M>(em: Emitter<M>&, act_id: i32, nxt: M, weight: f64) {
+    if em.weights.len == 0 && weight != 1.0 {
+        em.weights.resize(em.states.len, 1.0);
+    }
+    em.states.push(nxt);
+    em.actions.push(act_id);
+    if em.weights.len > 0 || weight != 1.0 { em.weights.push(weight); }
+}
+
+pure fn edge_weight<M>(em: const Emitter<M>&, k: i64) -> f64 {
+    return if k >= 0 && k < em.weights.len { em.weights[k] } else { 1.0 };
 }
 
 fn clear_emitter<M>(em: Emitter<M>&) {
     em.states.clear();
     em.actions.clear();
+    em.weights.clear();
 }
 
 root struct VerifyReport {

@@ -1,0 +1,201 @@
+// Exact Outward-Rounded IMDP Simplex Inner Optimizer & Conformal Empirical Intervals
+// (`packages/gfork_prism/imdp.goose`).
+// Computes certified lower/upper bounds on min_p / max_p sum_j p_j * v_j over the feasible
+// simplex { p : lo_j <= p_j <= hi_j, sum_j p_j = 1 } in O(k log k) using portable ADR-0058
+// fl_next_down / fl_next_up arithmetic (zero `fesetround`).
+namespace gfork_prism;
+
+import std, math, interval, mdp;
+
+fn sift_down_choice(m: const MdpGraph&, e0: i64, start: i64, limit: i64,
+                    vals: const f64[:], desc: bool, order: i64[>..]&) {
+    var root = start;
+    while root * 2 + 1 < limit {
+        var child = root * 2 + 1;
+        if child + 1 < limit {
+            let vl = vals[m.e_dst[e0 + order[child]]];
+            let vr = vals[m.e_dst[e0 + order[child + 1]]];
+            if (if desc { vr < vl } else { vr > vl }) { child += 1; }
+        }
+        let vr = vals[m.e_dst[e0 + order[root]]];
+        let vc = vals[m.e_dst[e0 + order[child]]];
+        if !(if desc { vc < vr } else { vc > vr }) { break; }
+        let tmp = order[root];
+        order[root] = order[child];
+        order[child] = tmp;
+        root = child;
+    }
+}
+
+// Sorts choice-edge indices `order[0..k)` by `vals[dst]` (ascending if !desc, descending if desc).
+fn sort_choice_indices(m: const MdpGraph&, e0: i64, k: i64,
+                       vals: const f64[:], desc: bool, order: i64[>..]&) {
+    order.clear();
+    for i in 0..k { order.push(i); }
+    if k <= 1 { return; }
+    if k <= 32 {
+        for i in 1..k {
+            let key = order[i];
+            let kv = vals[m.e_dst[e0 + key]];
+            var j = i - 1;
+            while j >= 0 {
+                let jv = vals[m.e_dst[e0 + order[j]]];
+                if !(if desc { jv < kv } else { jv > kv }) { break; }
+                order[j + 1] = order[j];
+                j -= 1;
+            }
+            order[j + 1] = key;
+        }
+        return;
+    }
+    var start = (k / 2) - 1;
+    while start >= 0 {
+        sift_down_choice(m, e0, start, k, vals, desc, order);
+        start -= 1;
+    }
+    var end = k - 1;
+    while end > 0 {
+        let tmp = order[end];
+        order[end] = order[0];
+        order[0] = tmp;
+        sift_down_choice(m, e0, 0, end, vals, desc, order);
+        end -= 1;
+    }
+}
+
+// Certified Bellman evaluation of choice `c` over successor vector `vals` in [0, 1]:
+//   - `want_max_nature`: false -> min_p E_p[vals]; true -> max_p E_p[vals]
+//   - `round_up`: false -> provable LOWER bound on exact optimum; true -> provable UPPER bound
+fn imdp_choice_eval(m: const MdpGraph&, c: i64, vals: const f64[:],
+                    want_max_nature: bool, round_up: bool, scratch: i64[>..]&) -> f64 {
+    let e0 = m.c_off[c];
+    let e1 = m.c_off[c + 1];
+    let k = e1 - e0;
+    if k <= 0 { return if round_up { 1.0 } else { 0.0 }; }
+    if k == 1 {
+        return clamp01(vals[m.e_dst[e0]]);
+    }
+
+    // Fast path for exact MDP / DTMC choices (e_prob_lo == e_prob_hi on every edge).
+    var all_eq = m.is_exact;
+    if !all_eq {
+        all_eq = true;
+        for e in e0..e1 {
+            if m.e_prob_lo[e] != m.e_prob_hi[e] { all_eq = false; break; }
+        }
+    }
+    if all_eq {
+        var acc: f64 = 0.0;
+        if round_up {
+            for e in e0..e1 {
+                acc = add_up(acc, mul_up(m.e_prob_hi[e], vals[m.e_dst[e]]));
+            }
+        } else {
+            for e in e0..e1 {
+                acc = add_dn(acc, mul_dn(m.e_prob_lo[e], vals[m.e_dst[e]]));
+            }
+        }
+        return clamp01(acc);
+    }
+
+    // General IMDP simplex extreme:
+    //   min_p: sort ascending  (desc = false); greedy fills smallest v first
+    //   max_p: sort descending (desc = true);  greedy fills largest  v first
+    sort_choice_indices(m, e0, k, vals, want_max_nature, scratch);
+
+    // Sound Abel summation-by-parts slack direction:
+    //   over_slack=true  (max_p upper OR min_p lower): rem starts >= exact, shrinks via sub_up
+    //   over_slack=false (max_p lower OR min_p upper): rem starts <= exact, shrinks via sub_dn
+    let over_slack = (want_max_nature && round_up) || (!want_max_nature && !round_up);
+    var sum_lo: f64 = 0.0;
+    if over_slack {
+        for i in 0..k { sum_lo = add_dn(sum_lo, m.e_prob_lo[e0 + i]); }
+    } else {
+        for i in 0..k { sum_lo = add_up(sum_lo, m.e_prob_lo[e0 + i]); }
+    }
+    var rem: f64 = if over_slack {
+        max(0.0, sub_up(1.0, sum_lo))
+    } else {
+        max(0.0, sub_dn(1.0, sum_lo))
+    };
+
+    var acc: f64 = 0.0;
+    var alloc: f64 = 0.0; // min_p boundary tracker: alloc_dn if round_up, alloc_up if !round_up
+    for pos in 0..k {
+        let e = e0 + scratch[pos];
+        let lo_e = m.e_prob_lo[e];
+        let hi_e = m.e_prob_hi[e];
+        let cap_e = if over_slack {
+            max(0.0, sub_up(hi_e, lo_e))
+        } else {
+            max(0.0, sub_dn(hi_e, lo_e))
+        };
+        let take = if rem < cap_e { rem } else { cap_e };
+        if over_slack {
+            rem = max(0.0, sub_up(rem, take));
+        } else {
+            rem = max(0.0, sub_dn(rem, take));
+        }
+        let v_e = vals[m.e_dst[e]];
+        if round_up {
+            let p_up = max(0.0, add_up(lo_e, take));
+            acc = add_up(acc, mul_up(p_up, v_e));
+            if !want_max_nature {
+                let p_dn = max(0.0, add_dn(lo_e, take));
+                alloc = add_dn(alloc, p_dn);
+            }
+        } else {
+            let p_dn = max(0.0, add_dn(lo_e, take));
+            acc = add_dn(acc, mul_dn(p_dn, v_e));
+            if !want_max_nature {
+                let p_up = max(0.0, add_up(lo_e, take));
+                alloc = add_up(alloc, p_up);
+            }
+        }
+    }
+
+    // Exact Abel boundary closure for min_p (!want_max_nature):
+    //   - round_up:  if under-allocated (alloc_dn < 1), assign residual mass to largest v_{k-1}
+    //   - !round_up: if over-allocated (alloc_up > 1), subtract excess mass * largest v_{k-1}
+    if !want_max_nature {
+        let v_worst = vals[m.e_dst[e0 + scratch[k - 1]]];
+        if round_up && alloc < 1.0 {
+            acc = add_up(acc, mul_up(sub_up(1.0, alloc), v_worst));
+        } else if !round_up && alloc > 1.0 {
+            acc = sub_dn(acc, mul_up(sub_up(alloc, 1.0), v_worst));
+        }
+    }
+    return clamp01(acc);
+}
+
+// Finite-sample distribution-free Conformal / Hoeffding confidence interval for an empirical
+// Bernoulli transition probability `k_hits / n_trials` at confidence `1 - alpha` (alpha in (0, 1)).
+// Guaranteed valid for every n >= 1 with outward rounding via `fl_next_up`/`fl_next_down`.
+pure fn conformal_prob_interval(k_hits: i64, n_trials: i64, alpha: f64) -> ProbInterval {
+    if n_trials <= 0 || k_hits < 0 || k_hits > n_trials ||
+       !is_finite_f64(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        return ProbInterval { lo: 0.0, hi: 1.0 };
+    }
+    let exact_int_max: i64 = 9007199254740992; // 2^53: exact f64 integer range
+    let nf = n_trials as f64;
+    let kf = k_hits as f64;
+    let nf_dn = if n_trials > exact_int_max { fl_next_down(nf) } else { nf };
+    let nf_up = if n_trials > exact_int_max { fl_next_up(nf) } else { nf };
+    let kf_dn = if k_hits > exact_int_max { fl_next_down(kf) } else { kf };
+    let kf_up = if k_hits > exact_int_max { fl_next_up(kf) } else { kf };
+
+    let p_lo_hat = div_dn(kf_dn, nf_up);
+    let p_hi_hat = div_up(kf_up, nf_dn);
+    // Outward-rounded Hoeffding radius r = sqrt(ln(2 / alpha) / (2 * n)); 2 ULPs on libm log.
+    let ratio_up = div_up(2.0, alpha);
+    if !is_finite_f64(ratio_up) { return ProbInterval { lo: 0.0, hi: 1.0 }; }
+    let log_raw = log(ratio_up);
+    if !is_finite_f64(log_raw) { return ProbInterval { lo: 0.0, hi: 1.0 }; }
+    let log_up = fl_next_up(fl_next_up(log_raw));
+    let arg_up = div_up(log_up, mul_dn(2.0, nf_dn));
+    if !is_finite_f64(arg_up) { return ProbInterval { lo: 0.0, hi: 1.0 }; }
+    let rad_up = fl_next_up(sqrt(if arg_up < 0.0 { 0.0 } else { arg_up }));
+    let lo = clamp01(sub_dn(p_lo_hat, rad_up));
+    let hi = clamp01(add_up(p_hi_hat, rad_up));
+    return ProbInterval { lo: lo, hi: if hi < lo { lo } else { hi } };
+}

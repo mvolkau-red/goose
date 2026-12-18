@@ -738,7 +738,10 @@ recursive fn emit() {
             e_src.push(cur_index as! u32);
             e_dst.push(dst_idx as! u64);
             e_bits.push(if live_fair > 0 { hook_ebits() } else { 0 });
-            if live_probs.len > 0 { e_weight.push(cur_action_weight); }
+            if live_need_actions() {
+                e_weight.push(cur_action_weight);
+                e_act.push(if cur_action_id < 0 { 0 } else { cur_action_id as! i32 });
+            }
         }
         return;
     }
@@ -775,7 +778,10 @@ recursive fn emit() {
         e_src.push(cur_index as! u32);
         e_dst.push(fp);
         e_bits.push(if live_fair > 0 { hook_ebits() } else { 0 });
-        if live_probs.len > 0 { e_weight.push(cur_action_weight); }
+        if live_need_actions() {
+            e_weight.push(cur_action_weight);
+            e_act.push(if cur_action_id < 0 { 0 } else { cur_action_id as! i32 });
+        }
     }
     if new_here {
         wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
@@ -852,7 +858,7 @@ recursive fn expand_cur_state() {
         }
         return;
     }
-    if (coverage_mode || live_probs.len > 0) && na > 0 {
+    if (coverage_mode || live_probs.len > 0 || live_record_actions) && na > 0 {
         for a in 0..na {
             run_action_step(a);
             if vio_kind != 0 { return; }

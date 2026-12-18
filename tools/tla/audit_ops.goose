@@ -223,6 +223,7 @@ fn clear_non_inv_properties() {
     live_ctls.clear();
     live_ltls.clear();
     live_probs.clear();
+    live_record_actions = false;
 }
 
 // `goose tla reach` (--reach-pred <expr>)

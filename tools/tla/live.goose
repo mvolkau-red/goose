@@ -33,7 +33,13 @@ var s_ap_bits: u64[>..] = [];    // state s, word w -> s_ap_bits[s * live_ap_wor
 var e_src: u32[>..] = [];
 var e_dst: u64[>..] = [];
 var e_bits: u64[>..] = [];
-var e_weight: f64[>..] = [];     // populated only when live_probs.len > 0
+var e_weight: f64[>..] = [];     // populated when live_need_actions() (live_probs or live_record_actions)
+var e_act: i32[>..] = [];        // G3: optional nondeterministic action IDs aligned 1:1 with g_dst
+var live_record_actions = false; // opt-in for MDP/gfork_prism CSR export (0 cost when false)
+
+fn live_need_actions() -> bool {
+    return live_record_actions || live_probs.len > 0;
+}
 var s_fp: u64[>..] = [];
 var s_bits: u64[>..] = [];       // state s, word w -> s_bits[s * live_words + w]
 var live_dst_is_idx = false;     // true under --exact: e_dst holds exact state indices (0 collision risk)
@@ -72,7 +78,7 @@ var live_probs: LiveProb[>..] = [];
 var live_force_graph = false;
 
 fn live_need_graph() -> bool {
-    return live_force_graph || live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_probs.len > 0;
+    return live_force_graph || live_record_actions || live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_probs.len > 0;
 }
 
 fn live_add_label(s: const u8[:]) -> i64, i64 {
