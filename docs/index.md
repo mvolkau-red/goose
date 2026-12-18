@@ -23,8 +23,8 @@ specification. The other documents cover the library, tools, and compiler.
   `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`), web/crypto (`http`, `html`,
   `sse`, `crypto`, `oidc`, `sql`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_columns`), verification, living docs & GPU (`tla`, `spec`, `law`, `doc`, `cas`, `sim`,
   `linearize`, `elle`, `egraph`, `cap`, `checks`, `exception`, `gpu`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`), plus `gfx`,
-  `audio`, `physics`, `ui`, `cuda_rt`, `vk_rt`, `gfork_tla`, and `gfork_cluster` packages.
-* [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0 & GLSL/SPIR-V lowering, static Z3/BCE abortfree + race-free proofs, linear DMA handles (`stdlib/gpu.goose`), GPU Exact BFS (`gpu_bfs`), and GPU multi-seed VOPR (`gpu_vopr`).
+  `audio`, `physics`, `ui`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_ledger`, `gfork_search`, and `gfork_opt` packages.
+* [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0, GLSL/SPIR-V 1.3 & WebGPU WGSL (`gpu_wgsl`) lowering, static Z3/BCE abortfree + race-free proofs, linear DMA handles (`stdlib/gpu.goose`), GPU Exact BFS (`gpu_bfs`), and GPU multi-seed VOPR (`gpu_vopr`).
 * [The command line](command_line.md): every command and option of
   `goose`: running, building and checking programs, what the compiler
   prints, writing the C yourself, the formatter and the language server.
@@ -43,7 +43,7 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Benchmarks
 
-* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, and TLA+ (plus historical Phase 27–38 progression).
+* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, and Phase 39 Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`).
 * [Summary](../bench/summary.md): what the sixteen benchmarks show, gains
   and losses, and why.
 * [Results](../bench/results.md): every measurement, against idiomatic and

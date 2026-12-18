@@ -1,6 +1,6 @@
 # Gfork Verified GPU Compute (`#gpu::kernel`, `stdlib/gpu.goose`)
 
-> **Status**: Live (Phases 28, 31C, 33C, 35B, 36C & **Phase 37 `Track 37C-GPU` / `Track 37C-Perf-3` ✅ COMPLETE**) — **zero CUDA Toolkit AND zero Vulkan SDK required** (`LoadLibraryA("nvcuda.dll" | "vulkan-1.dll")` on Windows; `dlopen("libcuda.so.1" | "/usr/lib/wsl/lib/libcuda.so.1" | "libvulkan.so.1" | "libMoltenVK.dylib")` on Linux/WSL2/macOS, plus `Backend.CpuEmu` for GPU-less CI).  
+> **Status**: Live (Phases 28, 31C, 33C, 35B, 36C, **Phase 37 `Track 37C-GPU` / `Track 37C-Perf-3`**, & **Phase 39B `gpu_wgsl` WebGPU WGSL / `Track 39B-F*` `gpu_hybrid` NaN Guard ✅ COMPLETE**) — **zero CUDA Toolkit AND zero Vulkan SDK required** (`LoadLibraryExA` / `dlopen(..., RTLD_LOCAL)` for `nvcuda.dll`/`vulkan-1.dll`/`libcuda.so.1`/`libvulkan.so.1`/`libMoltenVK.dylib`, plus `Backend.CpuEmu` for GPU-less CI).  
 > **Companion Docs**: [Benchmarks §5 & §8.4–§8.5](benchmarks.md#85-stage-36c-measured-zero-etl-parquetarrow--multi-backend-gpu-cuda--zero-sdk-vulkan-dgpuuma--pennycook-phi-showcase) · [Verification & Formal Methods §7](gfork_verification_and_formal.md#7-verified-gpu-compute-gpukernel-phase-28) · [Mechanical Sympathy](gfork_mechanical_sympathy.md) · [DMA TLA+ Model](design/gpu_stream.tla) · [Hybrid Scheduler TLA+ Model](design/gpu_hybrid.tla) · [Portability & Hybrid Compute Research](design/research_gpu_portability_hybrid_and_scale.md)
 
 Every `#gpu::kernel` in Gfork is standard Goose code that passes **three static proofs before a single GPU instruction is emitted**:
@@ -78,6 +78,7 @@ Attach `#gpu::kernel(256)` or named fields via `gpu::KernelCfg`:
 - **`gpu_ptx(fn) -> const u8[:]`**: Proves `fn` abortfree + race-free and embeds verified PTX 6.0 (`sm_61`) bytes.
 - **`gpu_glsl(fn) -> const u8[:]`**: Emits verified GLSL 450 compute shader source (`set=0` RO SSBO, `set=1` RW SSBO, `set=2` `std140` UBO).
 - **`gpu_spirv(fn) -> const u8[:]`**: Compiles `gpu_glsl(fn)` at compile time via vendored `cute_spirv` (`src/shaderc.c`) into a `GSHD` v1 `gs_gfx_blob_header` carrying SPIR-V 1.3 + MSL + HLSL (usable with `gfx` compute pipelines).
+- **`gpu_wgsl(fn) -> const u8[:]`** *(Stage 39B, `src/gpu_wgsl.{h,c}`)*: Emits WebGPU WGSL compute shader source directly from the verified `cute_spirv` IR (powering browser/WASM compute such as `gfork_search::k_rabitq1_scan_u32` with zero Dawn/Tint/Naga dependency).
 - **`gpu_reduce_ptx(monoid_fn[, block_x]) -> const u8[:]`**: Requires a pure `@monoid(id)` `(T, T) -> T` combiner for `u32` or `i32` (`block_x` is an optional power-of-two literal in `32..1024`, default `256`; emits PTX entry `"reduce_<fn_name>"`). Z3 proves associativity + identity (`ast.proved_monoids`) AND checks commutativity in `< 1 ms`:
   - **Commutative** → coalesced 256-block grid-stride accumulation + bank-conflict-free sequential SMEM tree (**83.2 GB/s** on GTX 1050 Ti).
   - **Non-commutative** (e.g., `first_nonzero_u32`) → order-preserving contiguous-chunk + adjacent-pair SMEM tree.
