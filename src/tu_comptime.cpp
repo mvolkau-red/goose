@@ -31,6 +31,7 @@ string AssembleC(CodeGen &cg, const string &filename, const vector<string> &cdef
 CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines);
 
 #include "comptime.h"
+#include "unslop.h"
 #include "query.h"
 
 }  // namespace goose

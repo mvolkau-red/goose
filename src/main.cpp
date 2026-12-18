@@ -1282,7 +1282,10 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --verdict             Emit a machine-auditable verification verdict (contracts,
                         algebraic laws, BCE bounds, surviving_traps, escapes)
                         and exit 0 on PASS or 1 on FAIL.
-  --format=F            Output format for --verdict (text|json|sarif) or
+  --unslop              Run read-only zero-FP proven_lossless slop scan (U1-U5)
+                        and print findings (exit 0 advisory; --fail-on-proven exits 1).
+  --fail-on-proven      Exit 1 when --unslop / query unslop finds >= 1 proven finding.
+  --format=F            Output format for --verdict/--unslop (text|json|sarif) or
                         --audit (text|json).
   --z3-bounds           Try Z3 on every bounds check BCE kept, not only in
                         functions with contracts (slower to compile).
@@ -1914,6 +1917,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 
 #ifdef GOOSE_UNITY
 #include "comptime.h"
+#include "unslop.h"
 #include "query.h"
 #endif
 
@@ -3440,6 +3444,9 @@ int Main(int argc, char **argv) {
     string verdict_format = "text";
     string verdict_mode;
     string spec_lock_expected;
+    bool unslop = false, unslop_fail_on_proven = false;
+    string unslop_fn = "*", unslop_diff_base;
+    int unslop_budget = -1;
     string tla_spacer_file;
     string tla_prove_file;
     unsigned tla_spacer_rlimit = 2000000;
@@ -3570,6 +3577,23 @@ int Main(int argc, char **argv) {
             if (verdict_format == "json") json = true;
         }
         else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
+        else if (arg == "--unslop") unslop = true;
+        else if (arg == "--fail-on-proven") unslop_fail_on_proven = true;
+        else if (arg.rfind("--fn=", 0) == 0 || (arg == "--fn" && i + 1 < argc)) {
+            unslop_fn = arg.rfind("--fn=", 0) == 0 ? arg.substr(5) : string(argv[++i]);
+        } else if (arg.rfind("--budget=", 0) == 0 || (arg == "--budget" && i + 1 < argc)) {
+            string v = arg.rfind("--budget=", 0) == 0 ? arg.substr(9) : string(argv[++i]);
+            errno = 0;
+            char *end = nullptr;
+            long long bv = strtoll(v.c_str(), &end, 10);
+            if (errno == ERANGE || !end || end == v.c_str() || *end || bv < 0 || bv > INT_MAX) {
+                fprintf(stderr, "--budget takes a non-negative 32-bit integer: %s\n", v.c_str());
+                return 1;
+            }
+            unslop_budget = (int)bv;
+        } else if (arg.rfind("--diff-base=", 0) == 0 || (arg == "--diff-base" && i + 1 < argc)) {
+            unslop_diff_base = arg.rfind("--diff-base=", 0) == 0 ? arg.substr(12) : string(argv[++i]);
+        }
         else if (arg == "--expects") runexpects = true;
         else if (arg == "--steps" && i + 1 < argc) {
             char *end = nullptr;
@@ -4216,8 +4240,8 @@ int Main(int argc, char **argv) {
             }
         }
     } else if (verb == "query") {
-        if (verdict_format == "sarif") {
-            fprintf(stderr, "goose query supports --format=text or json, not sarif\n");
+        if (verdict_format == "sarif" && (files.empty() || files[0] != "unslop")) {
+            fprintf(stderr, "goose query supports --format=text or json (sarif supported for query unslop)\n");
             return 1;
         }
         if (!files.empty() && files[0] == "validity" && files.size() == 5) {
@@ -4251,11 +4275,19 @@ int Main(int argc, char **argv) {
             nocgen = true;
             nobce = true;
             noz3 = true;
+        } else if (!files.empty() && files[0] == "unslop" && files.size() == 2) {
+            query_kind = "unslop";
+            string qfile = ResolveGooseStem(files[1]);
+            files = { qfile };
+            nocgen = true;
+            nobce = true;
+            noz3 = true;
         } else {
             fprintf(stderr,
                     "usage:\n"
                     "  goose query validity <file.goose> <Fn|*> <sources> <invalidators> [--format=text|json]\n"
                     "  goose query effects <file.goose> [Fn|*] [--require noalloc,noblock,nopanic,nosuspend] [--format=text|json]\n"
+                    "  goose query unslop <file.goose> [--fn=<pat>] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
                     "  goose query cache [file.goose] [--format=text|json]\n");
             return 1;
         }
@@ -4447,7 +4479,10 @@ int Main(int argc, char **argv) {
         ast.comptime_batch = [&](vector<Ast::BatchBakeItem> &items) {
             RunComptimeBatch(items, ctenv);
         };
+        // Skip Stage-0 note eval in read-only `query unslop` only when no `#platform` / whole-program `#insert` needs it.
         ast.eval_notes_fn = [&](Ast &a) {
+            if (verb == "query" && query_kind == "unslop" && !a.has_platform && a.whole_program_inserts.empty())
+                return;
             EvaluateComptimeNotes(a, ctenv);
         };
         SourceProvider propsrc;
@@ -4559,8 +4594,9 @@ int Main(int argc, char **argv) {
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) { print_stages(); return 0; }
-        // Preserve parsed function bodies when verdict, `#check` directives, or resident dev daemon need them.
-        if (verdict || !ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
+        // Preserve parsed function bodies when verdict, `--unslop`, `#check` directives, or resident dev daemon need them.
+        bool want_unslop = unslop || (verb == "query" && query_kind == "unslop");
+        if (verdict || want_unslop || !ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
             ast.keep_parsed_bodies = true;
         auto t_tc = chrono::steady_clock::now();
         TypeCheckProgram(ast, library, nocgen);
@@ -4588,6 +4624,13 @@ int Main(int argc, char **argv) {
         if (verb == "query" && query_kind == "effects" && nobce && noz3) {
             purity->RefreshTrapEffects();
             return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout);
+        }
+        if (verb == "query" && query_kind == "unslop") {
+            ast.SnapshotPreOptFnHashes(true);
+            UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
+                                unslop_fail_on_proven, true };
+            auto urep = RunUnslopPreOpt(ast, ucfg);
+            return EmitUnslopReport(urep, ucfg, stdout);
         }
         if (verb == "fix") {
             if (codemodfile.empty()) {
@@ -4635,7 +4678,12 @@ int Main(int argc, char **argv) {
         }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
-        if (!noz3 || verdict || !ast.spec_badges.empty()) ast.SnapshotPreOptFnHashes(verdict);
+        if (!noz3 || verdict || unslop || !ast.spec_badges.empty())
+            ast.SnapshotPreOptFnHashes(verdict || unslop);
+        UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
+                            unslop_fail_on_proven, false };
+        UnslopReport urep;
+        if (unslop) urep = RunUnslopPreOpt(ast, ucfg);
         string audit_json;
         if (audit) {
             if (verdict && verdict_format == "json") audit_json = RunAuditReportJson(ast);
@@ -4744,6 +4792,10 @@ int Main(int argc, char **argv) {
                 return 1;
             }
             fprintf(msgs, "bce-test: all annotations verified\n");
+        }
+        if (unslop) {
+            int urc = EmitUnslopReport(urep, ucfg, stdout);
+            if (urc) return urc;
         }
         // --stacks needs the generated program's bounds, so --check runs
         // the backend for them and writes nothing.

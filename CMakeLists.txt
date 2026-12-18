@@ -93,6 +93,8 @@ set(goose_headers
     src/audit.h
     src/comptime_iface.h
     src/comptime.h
+    src/unslop.h
+    src/query.h
     src/purity.h
     src/propgen.h
     src/z3prove.h

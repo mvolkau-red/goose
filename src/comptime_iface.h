@@ -63,4 +63,42 @@ int RunQueryEffects(Ast &ast, const Purity &purity,
                     const string &fmt, FILE *out);
 int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FILE *out);
 
+struct UnslopConfig {
+    string fn_pat = "*";
+    int budget = -1;
+    int per_file_cap = -1;
+    string diff_base;
+    string format = "text";
+    bool fail_on_proven = false;
+    bool is_query = false;
+};
+
+struct UnslopFinding {
+    string fix_id;
+    string rule;
+    string taxon;
+    string tier;
+    string proof_kind;
+    string file;
+    int line = 0;
+    int col = 0;
+    int end_line = 0;
+    string fn;
+    string msg;
+    string suggestion;
+    string edit_kind;
+    int impact = 1;
+};
+
+struct UnslopReport {
+    string root_file;
+    int total = 0;
+    int proven = 0;
+    vector<UnslopFinding> findings;
+    bool truncated = false;
+};
+
+UnslopReport RunUnslopPreOpt(Ast &ast, const UnslopConfig &cfg);
+int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out);
+
 }  // namespace goose
