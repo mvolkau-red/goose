@@ -3556,19 +3556,7 @@ GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_
 
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 static int gs_x86_has_rdtscp(void) {
-    static int cached = -1;
-    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (v >= 0) return v;
-    unsigned eax = 0x80000000u, ebx = 0, ecx = 0, edx = 0;
-    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
-    int has = 0;
-    if (eax >= 0x80000001u) {
-        eax = 0x80000001u; ebx = ecx = edx = 0;
-        __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
-        has = (edx >> 27) & 1;
-    }
-    __atomic_store_n(&cached, has, __ATOMIC_RELAXED);
-    return has;
+    return (gs_hw_caps() & GS_CAP_RDTSCP) != 0;
 }
 #endif
 

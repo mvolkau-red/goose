@@ -171,11 +171,13 @@ fn test_five_batch_ceilings() -> bool {
 fn test_abi_and_z3_invariants() -> bool {
     #assert sizeof<gfork_ledger::Account> == 128;
     #assert sizeof<gfork_ledger::Transfer> == 128;
-    assert(gfork_ledger::z3_prove_posted_delta_conservation(500, 500, 100, 250, 75));
-    assert(gfork_ledger::z3_prove_pending_delta_conservation(200, 200, 10, 20, 50));
-    assert(gfork_ledger::z3_prove_post_pending_conservation(100, 200, 60, 70, 50, 30));
-    assert(gfork_ledger::z3_prove_debits_cap_sound(40, 50, 90, 50, 30));
-    assert(gfork_ledger::z3_prove_credits_cap_sound(30, 40, 70, 40, 20));
+    let s500 = gfork_ledger::U256 { l0: 500, l1: 1, l2: 0, l3: 0 };
+    let s200 = gfork_ledger::U256 { l0: 200, l1: 2, l2: 0, l3: 0 };
+    assert(gfork_ledger::z3_prove_posted_delta_conservation(s500, s500, u128_from(100), u128_from(250), u128_from(75)));
+    assert(gfork_ledger::z3_prove_pending_delta_conservation(s200, s200, u128_from(10), u128_from(20), u128_from(50)));
+    assert(gfork_ledger::z3_prove_post_pending_conservation(u128_from(100), u128_from(200), u128_from(60), u128_from(70), u128_from(50), u128_from(30)));
+    assert(gfork_ledger::z3_prove_debits_cap_sound(u128_from(40), u128_from(50), u128_from(90), u128_from(50), u128_from(30)));
+    assert(gfork_ledger::z3_prove_credits_cap_sound(u128_from(30), u128_from(40), u128_from(70), u128_from(40), u128_from(20)));
     return true;
 }
 

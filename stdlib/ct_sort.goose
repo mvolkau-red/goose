@@ -5,53 +5,113 @@
 // (public data should use `std::sort`, `std::radix_sort_*`, or `sort_simd`).
 namespace ct_sort;
 
-import std;
+import std, secret;
+
+// Track 39B-F*: Branchless borrow-mask conditional swap with ZERO plain `bool` `>` comparisons
+// before the compiler asm barrier (`secret::u64_lt_raw_mask` -> `gs_ct_barrier_u64`).
+@constant_time("strict")
+inline fn ct_cswap_gt_u64(a: u64&, b: u64&) {
+    let m = secret::u64_lt_raw_mask(b, a);
+    let diff = (a ^ b) & m;
+    a ^= diff;
+    b ^= diff;
+}
+
+@constant_time("strict")
+inline fn ct_cswap_gt_i64(a: i64&, b: i64&) {
+    let ua = (a as! u64) ^ 0x8000000000000000;
+    let ub = (b as! u64) ^ 0x8000000000000000;
+    let m = secret::u64_lt_raw_mask(ub, ua);
+    let diff = ((a as! u64) ^ (b as! u64)) & m;
+    a = ((a as! u64) ^ diff) as! i64;
+    b = ((b as! u64) ^ diff) as! i64;
+}
+
+@constant_time("strict")
+inline fn ct_cswap_gt_secret(a: secret::SecretU64&, b: secret::SecretU64&) {
+    secret::u64_cswap(secret::u64_gt_mask(a, b), a, b);
+}
 
 // Fixed-width 16-element sorting network (Green's 60-comparator network, depth 10).
-// Straight-line, zero branches -> passes `goose asm --ct=strict` with 0 violations!
+// Straight-line, zero branches, zero plain `bool` `>` comparisons -> passes `goose asm --ct=strict`!
 @constant_time("strict")
 fn ct_sort16_u64(a: u64[16]&) {
     // Stage 1 (8 comparators)
-    ct_cswap(a[0] > a[1], a[0], a[1]);     ct_cswap(a[2] > a[3], a[2], a[3]);
-    ct_cswap(a[4] > a[5], a[4], a[5]);     ct_cswap(a[6] > a[7], a[6], a[7]);
-    ct_cswap(a[8] > a[9], a[8], a[9]);     ct_cswap(a[10] > a[11], a[10], a[11]);
-    ct_cswap(a[12] > a[13], a[12], a[13]); ct_cswap(a[14] > a[15], a[14], a[15]);
+    ct_cswap_gt_u64(a[0], a[1]);     ct_cswap_gt_u64(a[2], a[3]);
+    ct_cswap_gt_u64(a[4], a[5]);     ct_cswap_gt_u64(a[6], a[7]);
+    ct_cswap_gt_u64(a[8], a[9]);     ct_cswap_gt_u64(a[10], a[11]);
+    ct_cswap_gt_u64(a[12], a[13]);   ct_cswap_gt_u64(a[14], a[15]);
     // Stage 2 (8 comparators)
-    ct_cswap(a[0] > a[2], a[0], a[2]);     ct_cswap(a[1] > a[3], a[1], a[3]);
-    ct_cswap(a[4] > a[6], a[4], a[6]);     ct_cswap(a[5] > a[7], a[5], a[7]);
-    ct_cswap(a[8] > a[10], a[8], a[10]);   ct_cswap(a[9] > a[11], a[9], a[11]);
-    ct_cswap(a[12] > a[14], a[12], a[14]); ct_cswap(a[13] > a[15], a[13], a[15]);
+    ct_cswap_gt_u64(a[0], a[2]);     ct_cswap_gt_u64(a[1], a[3]);
+    ct_cswap_gt_u64(a[4], a[6]);     ct_cswap_gt_u64(a[5], a[7]);
+    ct_cswap_gt_u64(a[8], a[10]);    ct_cswap_gt_u64(a[9], a[11]);
+    ct_cswap_gt_u64(a[12], a[14]);   ct_cswap_gt_u64(a[13], a[15]);
     // Stage 3 (8 comparators)
-    ct_cswap(a[0] > a[4], a[0], a[4]);     ct_cswap(a[1] > a[5], a[1], a[5]);
-    ct_cswap(a[2] > a[6], a[2], a[6]);     ct_cswap(a[3] > a[7], a[3], a[7]);
-    ct_cswap(a[8] > a[12], a[8], a[12]);   ct_cswap(a[9] > a[13], a[9], a[13]);
-    ct_cswap(a[10] > a[14], a[10], a[14]); ct_cswap(a[11] > a[15], a[11], a[15]);
+    ct_cswap_gt_u64(a[0], a[4]);     ct_cswap_gt_u64(a[1], a[5]);
+    ct_cswap_gt_u64(a[2], a[6]);     ct_cswap_gt_u64(a[3], a[7]);
+    ct_cswap_gt_u64(a[8], a[12]);    ct_cswap_gt_u64(a[9], a[13]);
+    ct_cswap_gt_u64(a[10], a[14]);   ct_cswap_gt_u64(a[11], a[15]);
     // Stage 4 (8 comparators)
-    ct_cswap(a[0] > a[8], a[0], a[8]);     ct_cswap(a[1] > a[9], a[1], a[9]);
-    ct_cswap(a[2] > a[10], a[2], a[10]);   ct_cswap(a[3] > a[11], a[3], a[11]);
-    ct_cswap(a[4] > a[12], a[4], a[12]);   ct_cswap(a[5] > a[13], a[5], a[13]);
-    ct_cswap(a[6] > a[14], a[6], a[14]);   ct_cswap(a[7] > a[15], a[7], a[15]);
+    ct_cswap_gt_u64(a[0], a[8]);     ct_cswap_gt_u64(a[1], a[9]);
+    ct_cswap_gt_u64(a[2], a[10]);    ct_cswap_gt_u64(a[3], a[11]);
+    ct_cswap_gt_u64(a[4], a[12]);    ct_cswap_gt_u64(a[5], a[13]);
+    ct_cswap_gt_u64(a[6], a[14]);    ct_cswap_gt_u64(a[7], a[15]);
     // Stage 5 (7 comparators)
-    ct_cswap(a[5] > a[10], a[5], a[10]);   ct_cswap(a[6] > a[9], a[6], a[9]);
-    ct_cswap(a[3] > a[12], a[3], a[12]);   ct_cswap(a[13] > a[14], a[13], a[14]);
-    ct_cswap(a[7] > a[11], a[7], a[11]);   ct_cswap(a[1] > a[2], a[1], a[2]);
-    ct_cswap(a[4] > a[8], a[4], a[8]);
+    ct_cswap_gt_u64(a[5], a[10]);    ct_cswap_gt_u64(a[6], a[9]);
+    ct_cswap_gt_u64(a[3], a[12]);    ct_cswap_gt_u64(a[13], a[14]);
+    ct_cswap_gt_u64(a[7], a[11]);    ct_cswap_gt_u64(a[1], a[2]);
+    ct_cswap_gt_u64(a[4], a[8]);
     // Stage 6 (4 comparators)
-    ct_cswap(a[1] > a[4], a[1], a[4]);     ct_cswap(a[7] > a[13], a[7], a[13]);
-    ct_cswap(a[2] > a[8], a[2], a[8]);     ct_cswap(a[11] > a[14], a[11], a[14]);
+    ct_cswap_gt_u64(a[1], a[4]);     ct_cswap_gt_u64(a[7], a[13]);
+    ct_cswap_gt_u64(a[2], a[8]);     ct_cswap_gt_u64(a[11], a[14]);
     // Stage 7 (6 comparators)
-    ct_cswap(a[2] > a[4], a[2], a[4]);     ct_cswap(a[5] > a[6], a[5], a[6]);
-    ct_cswap(a[9] > a[10], a[9], a[10]);   ct_cswap(a[11] > a[13], a[11], a[13]);
-    ct_cswap(a[3] > a[8], a[3], a[8]);     ct_cswap(a[7] > a[12], a[7], a[12]);
+    ct_cswap_gt_u64(a[2], a[4]);     ct_cswap_gt_u64(a[5], a[6]);
+    ct_cswap_gt_u64(a[9], a[10]);    ct_cswap_gt_u64(a[11], a[13]);
+    ct_cswap_gt_u64(a[3], a[8]);     ct_cswap_gt_u64(a[7], a[12]);
     // Stage 8 (4 comparators)
-    ct_cswap(a[6] > a[8], a[6], a[8]);     ct_cswap(a[10] > a[12], a[10], a[12]);
-    ct_cswap(a[3] > a[5], a[3], a[5]);     ct_cswap(a[7] > a[9], a[7], a[9]);
+    ct_cswap_gt_u64(a[6], a[8]);     ct_cswap_gt_u64(a[10], a[12]);
+    ct_cswap_gt_u64(a[3], a[5]);     ct_cswap_gt_u64(a[7], a[9]);
     // Stage 9 (5 comparators)
-    ct_cswap(a[3] > a[4], a[3], a[4]);     ct_cswap(a[5] > a[6], a[5], a[6]);
-    ct_cswap(a[7] > a[8], a[7], a[8]);     ct_cswap(a[9] > a[10], a[9], a[10]);
-    ct_cswap(a[11] > a[12], a[11], a[12]);
+    ct_cswap_gt_u64(a[3], a[4]);     ct_cswap_gt_u64(a[5], a[6]);
+    ct_cswap_gt_u64(a[7], a[8]);     ct_cswap_gt_u64(a[9], a[10]);
+    ct_cswap_gt_u64(a[11], a[12]);
     // Stage 10 (2 comparators)
-    ct_cswap(a[6] > a[7], a[6], a[7]);     ct_cswap(a[8] > a[9], a[8], a[9]);
+    ct_cswap_gt_u64(a[6], a[7]);     ct_cswap_gt_u64(a[8], a[9]);
+}
+
+@constant_time("strict")
+fn ct_sort16_secret(a: secret::SecretU64[16]&) {
+    ct_cswap_gt_secret(a[0], a[1]);   ct_cswap_gt_secret(a[2], a[3]);
+    ct_cswap_gt_secret(a[4], a[5]);   ct_cswap_gt_secret(a[6], a[7]);
+    ct_cswap_gt_secret(a[8], a[9]);   ct_cswap_gt_secret(a[10], a[11]);
+    ct_cswap_gt_secret(a[12], a[13]); ct_cswap_gt_secret(a[14], a[15]);
+    ct_cswap_gt_secret(a[0], a[2]);   ct_cswap_gt_secret(a[1], a[3]);
+    ct_cswap_gt_secret(a[4], a[6]);   ct_cswap_gt_secret(a[5], a[7]);
+    ct_cswap_gt_secret(a[8], a[10]);  ct_cswap_gt_secret(a[9], a[11]);
+    ct_cswap_gt_secret(a[12], a[14]); ct_cswap_gt_secret(a[13], a[15]);
+    ct_cswap_gt_secret(a[0], a[4]);   ct_cswap_gt_secret(a[1], a[5]);
+    ct_cswap_gt_secret(a[2], a[6]);   ct_cswap_gt_secret(a[3], a[7]);
+    ct_cswap_gt_secret(a[8], a[12]);  ct_cswap_gt_secret(a[9], a[13]);
+    ct_cswap_gt_secret(a[10], a[14]); ct_cswap_gt_secret(a[11], a[15]);
+    ct_cswap_gt_secret(a[0], a[8]);   ct_cswap_gt_secret(a[1], a[9]);
+    ct_cswap_gt_secret(a[2], a[10]);  ct_cswap_gt_secret(a[3], a[11]);
+    ct_cswap_gt_secret(a[4], a[12]);  ct_cswap_gt_secret(a[5], a[13]);
+    ct_cswap_gt_secret(a[6], a[14]);  ct_cswap_gt_secret(a[7], a[15]);
+    ct_cswap_gt_secret(a[5], a[10]);  ct_cswap_gt_secret(a[6], a[9]);
+    ct_cswap_gt_secret(a[3], a[12]);  ct_cswap_gt_secret(a[13], a[14]);
+    ct_cswap_gt_secret(a[7], a[11]);  ct_cswap_gt_secret(a[1], a[2]);
+    ct_cswap_gt_secret(a[4], a[8]);
+    ct_cswap_gt_secret(a[1], a[4]);   ct_cswap_gt_secret(a[7], a[13]);
+    ct_cswap_gt_secret(a[2], a[8]);   ct_cswap_gt_secret(a[11], a[14]);
+    ct_cswap_gt_secret(a[2], a[4]);   ct_cswap_gt_secret(a[5], a[6]);
+    ct_cswap_gt_secret(a[9], a[10]);  ct_cswap_gt_secret(a[11], a[13]);
+    ct_cswap_gt_secret(a[3], a[8]);   ct_cswap_gt_secret(a[7], a[12]);
+    ct_cswap_gt_secret(a[6], a[8]);   ct_cswap_gt_secret(a[10], a[12]);
+    ct_cswap_gt_secret(a[3], a[5]);   ct_cswap_gt_secret(a[7], a[9]);
+    ct_cswap_gt_secret(a[3], a[4]);   ct_cswap_gt_secret(a[5], a[6]);
+    ct_cswap_gt_secret(a[7], a[8]);   ct_cswap_gt_secret(a[9], a[10]);
+    ct_cswap_gt_secret(a[11], a[12]);
+    ct_cswap_gt_secret(a[6], a[7]);   ct_cswap_gt_secret(a[8], a[9]);
 }
 
 // Exhaustive bit-parallel Zero-One Principle proof for `ct_sort16_u64` across all
@@ -126,7 +186,19 @@ fn ct_sort_asc<T>(a: T[:]) #requires is_int<T> {
                 let bp = blk + p;
                 let lim = ct_select(bp < end, bp, end);
                 for i in blk..lim {
-                    ct_cswap(a[i] > a[i + d], a[i], a[i + d]);
+                    #if is_signed<T> {
+                        var x: i64 = a[i];
+                        var y: i64 = a[i + d];
+                        ct_cswap_gt_i64(x, y);
+                        a[i] = x as! T;
+                        a[i + d] = y as! T;
+                    } else {
+                        var x: u64 = a[i];
+                        var y: u64 = a[i + d];
+                        ct_cswap_gt_u64(x, y);
+                        a[i] = x as! T;
+                        a[i + d] = y as! T;
+                    }
                 }
                 blk += p << 1;
             }
@@ -147,6 +219,38 @@ fn ct_sort_i64(a: i64[:]) { ct_sort_asc<i64>(a); }
 
 @constant_time
 fn ct_sort_u32(a: u32[:]) { ct_sort_asc<u32>(a); }
+
+@constant_time
+fn ct_sort_secret(a: secret::SecretU64[:]) {
+    let n = a.len;
+    if n < 2 { return; }
+    var p: i64 = 1;
+    while p < n { p <<= 1; }
+    p >>= 1;
+    let p0 = p;
+    while p > 0 {
+        var q = p0;
+        var r: i64 = 0;
+        var d: i64 = p;
+        loop {
+            let end = n - d;
+            var blk = r;
+            while blk < end {
+                let bp = blk + p;
+                let lim = ct_select(bp < end, bp, end);
+                for i in blk..lim {
+                    ct_cswap_gt_secret(a[i], a[i + d]);
+                }
+                blk += p << 1;
+            }
+            if q == p { break; }
+            d = q - p;
+            q >>= 1;
+            r = p;
+        }
+        p >>= 1;
+    }
+}
 
 // Zero-allocation oblivious butterfly stream compaction (Goodrich / ORCompact O(N log N)):
 // Moves all elements with `keep[i] != 0` to `vals[0..kept]` preserving order, using caller-supplied

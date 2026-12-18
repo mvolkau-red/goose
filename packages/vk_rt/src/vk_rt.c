@@ -13,8 +13,11 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
 typedef HMODULE vk_dl_t;
-static vk_dl_t vk_dl_open(const char *p) { return LoadLibraryA(p); }
+static vk_dl_t vk_dl_open(const char *p) { return LoadLibraryExA(p, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); }
 static void *vk_dl_sym(vk_dl_t h, const char *s) { return (void *)GetProcAddress(h, s); }
 static double vk_now_ms(void) {
     LARGE_INTEGER f, c;

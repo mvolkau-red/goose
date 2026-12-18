@@ -17,11 +17,25 @@ import std;
 #align(32) struct f32x8 { v: f32[8] }
 #align(32) struct f64x4 { v: f64[4] }
 
-// ---- Raw runtime_ext.h bindings (static GS_INLINE, 0 ABI/JIT symbol overhead) ----
+// ---- Raw runtime_ext.h / runtime.h bindings (static GS_INLINE, 0 ABI/JIT symbol overhead) ----
 pure extern fn clmul64(a: u64, b: u64) -> u64 = "gs_clmul64";
 pure extern fn pext_u64(a: u64, mask: u64) -> u64 = "gs_pext_u64";
 pure extern fn pdep_u64(a: u64, mask: u64) -> u64 = "gs_pdep_u64";
+pure extern fn caps() -> u64 = "gs_hw_caps";
 extern fn sfence() = "gs_sfence";
+
+const CAP_SSSE3:   u64 = 1 << 0;
+const CAP_SSE42:   u64 = 1 << 1;
+const CAP_PCLMUL:  u64 = 1 << 2;
+const CAP_POPCNT:  u64 = 1 << 3;
+const CAP_FMA:     u64 = 1 << 4;
+const CAP_AVX2:    u64 = 1 << 5;
+const CAP_BMI12:   u64 = 1 << 6;
+const CAP_LZCNT:   u64 = 1 << 7;
+const CAP_AVX512:  u64 = 1 << 8;
+const CAP_RDTSCP:  u64 = 1 << 9;
+const CAP_NEON:    u64 = 1 << 10;
+const CAP_WASM128: u64 = 1 << 11;
 
 // Pure reference implementations (used with `@verify::shadow` and Z3 BV proofs).
 pure fn clmul64_ref(a: u64, b: u64) -> u64 {

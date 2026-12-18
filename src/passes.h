@@ -123,6 +123,9 @@ struct Z3RunConfig {
     FILE *msgs = nullptr;
     string verdict_mode;              // "", "audit", "claims", "full"
     string audit_json;
+    unsigned z3_rlimit = 2000000;
+    bool z3_stats = false;
+    unsigned z3_quake = 0;
 };
 
 struct FormatResult {
@@ -187,7 +190,8 @@ BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = f
 struct Z3Session;
 struct Z3SessionDeleter { void operator()(Z3Session *p) const; };
 using Z3SessionPtr = unique_ptr<Z3Session, Z3SessionDeleter>;
-Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *msgs);
+Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *msgs,
+                                 unsigned rlimit = 2000000);
 int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSummary *bce,
                       const Z3RunConfig &cfg);
 int Z3CheckChcFile(const char *path, unsigned rlimit, FILE *out);

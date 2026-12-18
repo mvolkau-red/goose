@@ -495,11 +495,14 @@ static int ensure_cuda_loaded(void) {
         return state == 1;
     }
 #ifdef _WIN32
-    HMODULE lib = LoadLibraryA("nvcuda.dll");
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+    HMODULE lib = LoadLibraryExA("nvcuda.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #else
-    void *lib = dlopen("libcuda.so.1", RTLD_LAZY);
-    if (!lib) lib = dlopen("/usr/lib/wsl/lib/libcuda.so.1", RTLD_LAZY);
-    if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY);
+    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("/usr/lib/wsl/lib/libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
 #endif
     if (!lib) {
         set_err_locked("CUDA driver library (nvcuda.dll / libcuda.so.1) not found");

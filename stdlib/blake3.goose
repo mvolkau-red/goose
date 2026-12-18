@@ -1,7 +1,7 @@
 // Phase 34A1: Pure-Goose BLAKE3-256 (Scalar + 8-Way AVX2 `simd fn` Chunk Batching).
 // Verified bit-exact against official BLAKE3 v1.0 test vectors (standard, keyed, derive-key,
 // single-block, multi-chunk Merkle tree, and large multi-megabyte segments).
-import std;
+import std, vsimd;
 
 namespace blake3;
 
@@ -460,7 +460,9 @@ fn init_derive_key(h: Hasher&, context: const u8[:]) {
     h.flags = DERIVE_KEY_MATERIAL;
 }
 
-fn push_chunk_cv(h: Hasher&, new_cv_in: const u32[8]&) {
+fn push_chunk_cv(h: Hasher&, new_cv_in: const u32[8]&)
+    requires h.stack_len >= 0 && h.stack_len < 54
+{
     var cur = new_cv_in;
     var total = h.chunk_counter + 1;
     var left: u32[8] = [0; 8];
@@ -480,6 +482,7 @@ fn push_chunk_cv(h: Hasher&, new_cv_in: const u32[8]&) {
 fn update(h: Hasher&, input: const u8[:]) {
     var off: i64 = 0;
     let n = input.len;
+    let has_avx2 = (vsimd::caps() & vsimd::CAP_AVX2) != 0;
     while off < n {
         if h.buf_len == CHUNK_LEN {
             var cv: u32[8] = [0; 8];
@@ -487,7 +490,7 @@ fn update(h: Hasher&, input: const u8[:]) {
             push_chunk_cv(h, cv);
             h.buf_len = 0;
         }
-        if h.buf_len == 0 && (n - off) >= 8 * CHUNK_LEN {
+        if has_avx2 && h.buf_len == 0 && (n - off) >= 8 * CHUNK_LEN {
             var cvs: u32[64] = [0; 64];
             hash_8_chunks_simd(input[off..off + 8 * CHUNK_LEN], h.chunk_counter, h.key, h.flags, cvs);
             let n_push = if (n - off) > 8 * CHUNK_LEN { 8 } else { 7 };

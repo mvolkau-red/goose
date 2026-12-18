@@ -174,12 +174,12 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
         var klen: i64 = 0;
         var vlen: i64 = 0;
         match rx[pos..pos + REQ_HDR_BYTES] {
-            #bits(magic: u16le, rop: u8, _fl: u8, rid: u32le, kl: u32le, vl: u32le) => {
-                if magic == WIRE_MAGIC {
+            #bits(magic: u16le, rop: u8, rfl: u8, rid: u32le, kl: u32le, vl: u32le) => {
+                if magic == WIRE_MAGIC && rfl == 0 {
                     ok_magic = true;
                     op = rop;
                     req_id = rid;
-                    klen = kl as i64;
+                    klen = kl;
                     vlen = vl;
                 }
             },
@@ -576,14 +576,130 @@ fn dispatch_auto_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
     return 0, true;
 }
 
-// Auto-detects binary (`0x474B`) vs RESP3 (`*`) with DoS-bounded RX buffering & 1-byte read handling.
+// Track 39B-F*: 3-state incremental wire frame cursor (`NeedHeader` -> `NeedPayload` -> `Ready`).
+// Eliminates ~256x redundant 16 B `#bits` header re-parses when a 1-4 MiB ledger/VSR2 frame
+// arrives across many partial TCP chunks!
+enum FrameState {
+    NeedHeader,
+    NeedPayload,
+    Ready,
+}
+
+struct FrameCursor {
+    state:         FrameState = FrameState.NeedHeader,
+    op:            u8         = 0,
+    req_id:        u32        = 0,
+    klen:          i64        = 0,
+    vlen:          i64        = 0,
+    need:          i64        = 0,
+    header_parses: i64        = 0,
+    bad_frame:     bool       = false,
+    too_large:     bool       = false,
+}
+
+fn frame_cursor_reset(c: FrameCursor&) {
+    c.state = FrameState.NeedHeader;
+    c.op = 0;
+    c.req_id = 0;
+    c.klen = 0;
+    c.vlen = 0;
+    c.need = 0;
+    c.bad_frame = false;
+    c.too_large = false;
+}
+
+// Advances cursor at buffer offset `pos`. Returns `true` iff a complete valid frame is `Ready`
+// (`c.need` bytes available at `rx[pos..pos + c.need]`). Never re-parses the header while in `NeedPayload`!
+fn frame_cursor_advance(c: FrameCursor&, rx: const u8[:], pos: i64) -> bool {
+    if c.bad_frame || c.too_large { return false; }
+    if pos < 0 || pos > rx.len {
+        c.bad_frame = true;
+        return false;
+    }
+    let avail = rx.len - pos;
+    if c.state == FrameState.NeedHeader {
+        if avail < REQ_HDR_BYTES { return false; }
+        c.header_parses += 1;
+        var ok_magic = false;
+        var op: u8 = 0;
+        var req_id: u32 = 0;
+        var klen: i64 = 0;
+        var vlen: i64 = 0;
+        match rx[pos..pos + REQ_HDR_BYTES] {
+            #bits(magic: u16le, rop: u8, rfl: u8, rid: u32le, kl: u32le, vl: u32le) => {
+                if magic == WIRE_MAGIC && rfl == 0 {
+                    ok_magic = true;
+                    op = rop;
+                    req_id = rid;
+                    klen = kl;
+                    vlen = vl;
+                }
+            },
+            _ => {},
+        };
+        if !ok_magic {
+            c.bad_frame = true;
+            return false;
+        }
+        if klen < 0 || vlen < 0 || klen > MAX_WIRE_KEY || vlen > MAX_WIRE_VAL {
+            c.req_id = req_id;
+            c.too_large = true;
+            return false;
+        }
+        c.op = op;
+        c.req_id = req_id;
+        c.klen = klen;
+        c.vlen = vlen;
+        c.need = REQ_HDR_BYTES + klen + vlen;
+        c.state = FrameState.NeedPayload;
+    }
+    if c.state == FrameState.NeedPayload {
+        if avail < c.need { return false; }
+        c.state = FrameState.Ready;
+        return true;
+    }
+    return c.state == FrameState.Ready;
+}
+
+// Strict canonical single-frame decoder (`flags == 0`, exact byte length, bounds checked)
+// for EverParse non-malleability verification (`law::check_non_malleable_bytes`).
+fn decode_req_canonical(buf: const u8[:], op_out: u8&, req_id_out: u32&,
+                        key_out: u8[>..]&, val_out: u8[>..]&) -> bool {
+    key_out.clear();
+    val_out.clear();
+    var c = FrameCursor {};
+    if !frame_cursor_advance(c, buf, 0) { return false; }
+    if c.need != buf.len { return false; }
+    op_out = c.op;
+    req_id_out = c.req_id;
+    key_out.append(buf[REQ_HDR_BYTES..REQ_HDR_BYTES + c.klen]);
+    val_out.append(buf[REQ_HDR_BYTES + c.klen..c.need]);
+    return true;
+}
+
+// Auto-detects binary (`0x474B`) vs RESP3 (`*`) with DoS-bounded RX buffering, 3-state `FrameCursor`
+// (zero header re-parsing on multi-chunk frames), and 1-byte read handling.
 fn serve_connection<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, conn: i64) {
     var rx: u8[>..] = [];
     var tx: u8[>..] = [];
+    var cur = FrameCursor {};
     while true {
         let n = tcp::recv(conn, rx, 10000);
         if n <= 0 { break; }
         if rx.len > MAX_RX_BUF { break; }
+        if rx.len >= 2 && rx[0] == 0x4B && rx[1] == 0x47 {
+            if !frame_cursor_advance(cur, rx[..], 0) {
+                if cur.too_large {
+                    tx.clear();
+                    encode_resp(ST_ERR, cur.req_id, kv.global_lsn, "FRAME_TOO_LARGE", tx);
+                    let _ = tcp::send(conn, tx[..], 10000);
+                    break;
+                }
+                if cur.bad_frame { break; }
+                continue;
+            }
+            frame_cursor_reset(cur);
+        }
         tx.clear();
         let consumed, quit = dispatch_auto_pipeline(kv, core, dev, s, rx[..], tx);
         if tx.len > 0 {

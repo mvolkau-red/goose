@@ -3433,6 +3433,9 @@ int Main(int argc, char **argv) {
     auto nobce = false, bcetest = false, bcelines = false, bcehot = false, norfcheck = false;
     auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false;
     int z3bounds = 0;
+    unsigned z3_rlimit = 2000000;
+    bool z3_stats = false;
+    unsigned z3_quake = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     string verdict_format = "text";
     string verdict_mode;
@@ -3658,6 +3661,33 @@ int Main(int argc, char **argv) {
         }
         else if (arg == "--z3-bounds") z3bounds = 1;
         else if (arg == "--z3-bounds=hot") z3bounds = 2;
+        else if (arg == "--z3-stats") z3_stats = true;
+        else if ((arg == "--z3-rlimit" || arg == "--z3-quake") && i + 1 < argc) {
+            char *end = nullptr; const char *val = argv[++i]; errno = 0;
+            long long v = strtoll(val, &end, 10);
+            bool bad = !end || end == val || *end || errno == ERANGE || v > UINT_MAX ||
+                       (arg == "--z3-rlimit" ? v <= 0 : v < 0);
+            if (bad) {
+                fprintf(stderr, "%s takes a %s integer: %s\n", arg.c_str(),
+                        arg == "--z3-rlimit" ? "positive" : "non-negative", val);
+                return 1;
+            }
+            if (arg == "--z3-rlimit") z3_rlimit = (unsigned)v; else z3_quake = (unsigned)v;
+        }
+        else if (arg.rfind("--z3-rlimit=", 0) == 0 || arg.rfind("--z3-quake=", 0) == 0) {
+            bool is_rl = arg[5] == 'r';
+            const char *val = arg.c_str() + (is_rl ? 12 : 11);
+            char *end = nullptr; errno = 0;
+            long long v = strtoll(val, &end, 10);
+            bool bad = !end || end == val || *end || errno == ERANGE || v > UINT_MAX ||
+                       (is_rl ? v <= 0 : v < 0);
+            if (bad) {
+                fprintf(stderr, "%s takes a %s integer: %s\n", is_rl ? "--z3-rlimit" : "--z3-quake",
+                        is_rl ? "positive" : "non-negative", val);
+                return 1;
+            }
+            if (is_rl) z3_rlimit = (unsigned)v; else z3_quake = (unsigned)v;
+        }
         else if (arg == "--bce-test") bcetest = true;
         else if (arg == "--bce-lines") bcelines = true;
         else if (arg == "--bce-hot") bcehot = true;
@@ -4591,7 +4621,7 @@ int Main(int argc, char **argv) {
             return 1;
         }
         Z3SessionPtr prover;
-        if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs);
+        if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
         if (!noz3 || verdict || !ast.spec_badges.empty()) ast.SnapshotPreOptFnHashes();
         string audit_json;
         if (audit) {
@@ -4634,7 +4664,7 @@ int Main(int argc, char **argv) {
             auto t_z3 = chrono::steady_clock::now();
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs,
-                               verdict_mode, audit_json };
+                               verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
             st.z3_ms = ms_since(t_z3);
         } else if (!ast.spec_badges.empty()) {

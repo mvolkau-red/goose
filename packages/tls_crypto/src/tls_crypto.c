@@ -16,8 +16,11 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifndef LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
 typedef HMODULE tc_dl_t;
-static tc_dl_t tc_dl_open(const char *p) { return LoadLibraryA(p); }
+static tc_dl_t tc_dl_open(const char *p) { return LoadLibraryExA(p, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS); }
 static tc_dl_t tc_dl_open_path(const char *p) {
     return LoadLibraryExA(p, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 }

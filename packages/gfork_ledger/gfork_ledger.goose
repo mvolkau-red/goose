@@ -163,76 +163,91 @@ pure fn u256_eq(a: U256, b: U256) -> bool {
 }
 
 // ============================================================================
-// 3. Z3 `QF_BV` Inductive Double-Entry Conservation & Balance-Cap Proofs (5/5)
+// 3. Z3 `QF_BV` Inductive Double-Entry Conservation & Balance-Cap Proofs (5/5, Real U128/U256)
 // ============================================================================
 
-// Invariant 1 (Z3 QF_BV proved): Checked posted transfer preserves global debit == credit conservation!
-pure fn z3_prove_posted_delta_conservation(sum_d: u64, sum_c: u64, d_post: u64, c_post: u64, amt: u64) -> bool
-    requires sum_d == sum_c && d_post <= sum_d && c_post <= sum_c &&
-             amt <= U64_MAX - sum_d && amt <= U64_MAX - d_post && amt <= U64_MAX - c_post
+// Invariant 1 (Z3 QF_BV proved over real U128 + U256): Checked posted transfer preserves global debit == credit!
+#cold pure fn z3_prove_posted_delta_conservation(sum_d: U256, sum_c: U256, d_post: U128, c_post: U128, amt: U128) -> bool
+    requires u256_eq(sum_d, sum_c) &&
+             u128_le(d_post, u128_add(d_post, amt)) &&
+             u128_le(c_post, u128_add(c_post, amt))
     ensures result
 {
-    let nd = d_post + amt;
-    let nc = c_post + amt;
-    let new_sum_d = (sum_d - d_post) + nd;
-    let new_sum_c = (sum_c - c_post) + nc;
-    return nd >= d_post && nc >= c_post && (nd - d_post) == amt && new_sum_d == new_sum_c;
+    let nd = u128_add(d_post, amt);
+    let nc = u128_add(c_post, amt);
+    let new_sum_d = u256_add_u128(sum_d, amt);
+    let new_sum_c = u256_add_u128(sum_c, amt);
+    return u128_le(d_post, nd) && u128_le(c_post, nc) &&
+           u128_eq(u128_sub(nd, d_post), amt) &&
+           u128_eq(u128_sub(nc, c_post), amt) &&
+           u256_eq(new_sum_d, new_sum_c);
 }
 
-// Invariant 2 (Z3 QF_BV proved): Checked pending transfer preserves global pending debit == credit conservation!
-pure fn z3_prove_pending_delta_conservation(sum_dp: u64, sum_cp: u64, d_pend: u64, c_pend: u64, amt: u64) -> bool
-    requires sum_dp == sum_cp && d_pend <= sum_dp && c_pend <= sum_cp &&
-             amt <= U64_MAX - sum_dp && amt <= U64_MAX - d_pend && amt <= U64_MAX - c_pend
+// Invariant 2 (Z3 QF_BV proved over real U128 + U256): Checked pending transfer preserves global pending debit == credit!
+#cold pure fn z3_prove_pending_delta_conservation(sum_dp: U256, sum_cp: U256, d_pend: U128, c_pend: U128, amt: U128) -> bool
+    requires u256_eq(sum_dp, sum_cp) &&
+             u128_le(d_pend, u128_add(d_pend, amt)) &&
+             u128_le(c_pend, u128_add(c_pend, amt))
     ensures result
 {
-    let ndp = d_pend + amt;
-    let ncp = c_pend + amt;
-    let new_sum_dp = (sum_dp - d_pend) + ndp;
-    let new_sum_cp = (sum_cp - c_pend) + ncp;
-    return ndp >= d_pend && ncp >= c_pend && (ndp - d_pend) == amt && new_sum_dp == new_sum_cp;
+    let ndp = u128_add(d_pend, amt);
+    let ncp = u128_add(c_pend, amt);
+    let new_sum_dp = u256_add_u128(sum_dp, amt);
+    let new_sum_cp = u256_add_u128(sum_cp, amt);
+    return u128_le(d_pend, ndp) && u128_le(c_pend, ncp) &&
+           u128_eq(u128_sub(ndp, d_pend), amt) &&
+           u128_eq(u128_sub(ncp, c_pend), amt) &&
+           u256_eq(new_sum_dp, new_sum_cp);
 }
 
-// Invariant 3 (Z3 QF_BV proved): Partial/full/zero POST_PENDING & VOID_PENDING preserve BOTH posted & pending sums!
+// Invariant 3 (Z3 QF_BV proved over real U128): Partial/full/zero POST_PENDING & VOID_PENDING preserve BOTH posted & pending sums!
 // `post_amt <= pend_amt` releases full `pend_amt` from pending and adds `post_amt` to posted (`void_amt = pend_amt - post_amt`).
-pure fn z3_prove_post_pending_conservation(d_post: u64, c_post: u64, d_pend: u64, c_pend: u64,
-                                           pend_amt: u64, post_amt: u64) -> bool
-    requires post_amt <= pend_amt &&
-             d_pend >= pend_amt && c_pend >= pend_amt &&
-             post_amt <= U64_MAX - d_post && post_amt <= U64_MAX - c_post
+#cold pure fn z3_prove_post_pending_conservation(d_post: U128, c_post: U128, d_pend: U128, c_pend: U128,
+                                                 pend_amt: U128, post_amt: U128) -> bool
+    requires u128_le(post_amt, pend_amt) &&
+             u128_le(pend_amt, d_pend) && u128_le(pend_amt, c_pend) &&
+             u128_le(d_post, u128_add(d_post, post_amt)) &&
+             u128_le(c_post, u128_add(c_post, post_amt))
     ensures result
 {
-    let nd_post = d_post + post_amt;
-    let nc_post = c_post + post_amt;
-    let nd_pend = d_pend - pend_amt;
-    let nc_pend = c_pend - pend_amt;
-    return (nd_post - d_post) == (nc_post - c_post) &&
-           (d_pend - nd_pend) == (c_pend - nc_pend) &&
-           (d_pend - nd_pend) == pend_amt &&
-           (nd_post - d_post) == post_amt;
+    let nd_post = u128_add(d_post, post_amt);
+    let nc_post = u128_add(c_post, post_amt);
+    let nd_pend = u128_sub(d_pend, pend_amt);
+    let nc_pend = u128_sub(c_pend, pend_amt);
+    return u128_eq(u128_sub(nd_post, d_post), u128_sub(nc_post, c_post)) &&
+           u128_eq(u128_sub(d_pend, nd_pend), u128_sub(c_pend, nc_pend)) &&
+           u128_eq(u128_sub(d_pend, nd_pend), pend_amt) &&
+           u128_eq(u128_sub(nd_post, d_post), post_amt);
 }
 
-// Invariant 4 (Z3 QF_BV proved): `FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS` inductive preservation
+// Invariant 4 (Z3 QF_BV proved over real U128): `FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS` inductive preservation
 // across partial/full/zero `POST_PENDING` & `VOID_PENDING` (with 0 overflow)!
-pure fn z3_prove_debits_cap_sound(d_post: u64, d_pend: u64, c_post: u64, pend_amt: u64, post_amt: u64) -> bool
-    requires d_post <= U64_MAX - d_pend && (d_post + d_pend) <= c_post &&
-             post_amt <= pend_amt && pend_amt <= d_pend
+#cold pure fn z3_prove_debits_cap_sound(d_post: U128, d_pend: U128, c_post: U128, pend_amt: U128, post_amt: U128) -> bool
+    requires u128_le(d_post, u128_add(d_post, d_pend)) &&
+             u128_le(u128_add(d_post, d_pend), c_post) &&
+             u128_le(post_amt, pend_amt) && u128_le(pend_amt, d_pend)
     ensures result
 {
-    let nd_post = d_post + post_amt;
-    let nd_pend = d_pend - pend_amt;
-    return nd_post >= d_post && nd_post <= U64_MAX - nd_pend && (nd_post + nd_pend) <= c_post;
+    let nd_post = u128_add(d_post, post_amt);
+    let nd_pend = u128_sub(d_pend, pend_amt);
+    return u128_le(d_post, nd_post) &&
+           u128_le(nd_post, u128_add(nd_post, nd_pend)) &&
+           u128_le(u128_add(nd_post, nd_pend), c_post);
 }
 
-// Invariant 5 (Z3 QF_BV proved): `FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS` inductive preservation
+// Invariant 5 (Z3 QF_BV proved over real U128): `FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS` inductive preservation
 // across partial/full/zero `POST_PENDING` & `VOID_PENDING` (with 0 overflow)!
-pure fn z3_prove_credits_cap_sound(c_post: u64, c_pend: u64, d_post: u64, pend_amt: u64, post_amt: u64) -> bool
-    requires c_post <= U64_MAX - c_pend && (c_post + c_pend) <= d_post &&
-             post_amt <= pend_amt && pend_amt <= c_pend
+#cold pure fn z3_prove_credits_cap_sound(c_post: U128, c_pend: U128, d_post: U128, pend_amt: U128, post_amt: U128) -> bool
+    requires u128_le(c_post, u128_add(c_post, c_pend)) &&
+             u128_le(u128_add(c_post, c_pend), d_post) &&
+             u128_le(post_amt, pend_amt) && u128_le(pend_amt, c_pend)
     ensures result
 {
-    let nc_post = c_post + post_amt;
-    let nc_pend = c_pend - pend_amt;
-    return nc_post >= c_post && nc_post <= U64_MAX - nc_pend && (nc_post + nc_pend) <= d_post;
+    let nc_post = u128_add(c_post, post_amt);
+    let nc_pend = u128_sub(c_pend, pend_amt);
+    return u128_le(c_post, nc_post) &&
+           u128_le(nc_post, u128_add(nc_post, nc_pend)) &&
+           u128_le(u128_add(nc_post, nc_pend), d_post);
 }
 
 // ============================================================================

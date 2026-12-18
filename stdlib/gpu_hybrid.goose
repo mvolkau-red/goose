@@ -356,6 +356,13 @@ fn cpu_eval_morsels_u32(vals: const u32[:], thresh: u32, m_lo: i64, m_hi: i64,
     return sum, hits
 }
 
+// Track 39B-F*: NaN/Inf/non-positive-safe EWMA rate update (prevents NaN poisoning of GPU batch sizing).
+pure fn ewma_update(prev: f64, rate: f64) -> f64 {
+    let base = if (prev - prev == 0.0) && prev > 0.0 { prev } else { 0.0 }
+    if (rate - rate != 0.0) || rate <= 0.0 { return base }
+    return if base == 0.0 { rate } else { 0.75 * base + 0.25 * rate }
+}
+
 // Cached compiled pipeline handle + caller-owned persistent EWMA state (`HybridState`).
 fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
                            vals: const u32[:], thresh: u32,
@@ -395,7 +402,7 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
         res.stats.total_ms = (clock_ns() - t_all0) / 1e6
         if cdt > 0.001 {
             let crate = m_total / cdt
-            st.cpu_mpms = if st.cpu_mpms == 0.0 { crate } else { 0.75 * st.cpu_mpms + 0.25 * crate }
+            st.cpu_mpms = ewma_update(st.cpu_mpms, crate)
         }
         st.calls += 1
         res.sum = s
@@ -442,8 +449,8 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
     var ewma_batch = if st.ewma_batch > 0 { st.ewma_batch } else { cfg.init_gpu_batch }
     if ewma_batch > max_batch { ewma_batch = max_batch }
     if ewma_batch < 1 { ewma_batch = 1 }
-    var cpu_mpms: f64 = st.cpu_mpms
-    var gpu_mpms: f64 = st.gpu_mpms
+    var cpu_mpms: f64 = if is_finite(st.cpu_mpms) && st.cpu_mpms > 0.0 { st.cpu_mpms } else { 0.0 }
+    var gpu_mpms: f64 = if is_finite(st.gpu_mpms) && st.gpu_mpms > 0.0 { st.gpu_mpms } else { 0.0 }
     var backed_off = false
 
     loop {
@@ -496,7 +503,7 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
                 res.stats.overlap_waves += 1
                 if cdt > 0.001 {
                     let rate = got / cdt
-                    cpu_mpms = if cpu_mpms == 0.0 { rate } else { 0.75 * cpu_mpms + 0.25 * rate }
+                    cpu_mpms = ewma_update(cpu_mpms, rate)
                 }
                 if gpu::poll_compute(pc) { break }
             }
@@ -543,16 +550,18 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
             res.stats.gpu_batches += 1
             if gdt > 0.001 {
                 let grate = gm / gdt
-                gpu_mpms = if gpu_mpms == 0.0 { grate } else { 0.75 * gpu_mpms + 0.25 * grate }
-                if !cfg.force_hybrid && cpu_mpms > 0.0 && gpu_mpms < cfg.backoff_ratio * cpu_mpms {
+                gpu_mpms = ewma_update(gpu_mpms, grate)
+                if !cfg.force_hybrid && cpu_mpms > 0.0 && gpu_mpms > 0.0 && gpu_mpms < cfg.backoff_ratio * cpu_mpms {
                     backed_off = true
                     res.stats.backed_off = true
-                } else if cpu_mpms > 0.0 {
+                } else if cpu_mpms > 0.0 && gpu_mpms > 0.0 {
                     let ratio = gpu_mpms / cpu_mpms
-                    var nb_f = cfg.cpu_wave_morsels * ratio
-                    if nb_f < 4.0 { nb_f = 4.0 }
-                    if nb_f > max_batch { nb_f = max_batch }
-                    ewma_batch = nb_f as i64
+                    if is_finite(ratio) && ratio > 0.0 {
+                        var nb_f = cfg.cpu_wave_morsels * ratio
+                        if nb_f < 4.0 { nb_f = 4.0 }
+                        if nb_f > max_batch { nb_f = max_batch }
+                        ewma_batch = nb_f as i64
+                    }
                 }
             }
         } else {

@@ -340,3 +340,99 @@ trusted fn seal_u64_scope(out: u8[>..]&, s: linear PatchScope) -> i64 {
     put_u64le(out[..], s.off, n as! u64);
     return n;
 }
+
+// ---- Track 39B-F*: EverParse Copy-Once SingleReadCursor (Linear TOCTOU Safety, 0 C++) ----
+// Enforces strictly monotonic forward-only reads over untrusted `mmap` / shared memory buffers:
+// every byte offset is copied into a local value at most once (never re-read after validation!),
+// any out-of-bounds read poisons the cursor to `-1` (fail-closed), and `linear SingleReadCursor`
+// prevents duplicating the cursor handle or abandoning it unclosed!
+sealed struct SingleReadCursor {
+    pos: i64 = 0,
+    len: i64 = 0,
+}
+
+trusted fn open_single_read(src: const u8[:]) -> linear SingleReadCursor {
+    return SingleReadCursor { pos: 0, len: src.len };
+}
+
+trusted fn close_single_read(c: linear SingleReadCursor) -> i64 {
+    return c.pos;
+}
+
+// Enforces single-pass copy-once consumption within a cursor (poisoned to `pos = -1` on any OOB/mismatch).
+pure fn single_read_pos(c: const SingleReadCursor&) -> i64 { return c.pos; }
+pure fn single_read_rem(c: const SingleReadCursor&) -> i64 {
+    return if c.pos < 0 || c.pos > c.len { 0 } else { c.len - c.pos };
+}
+
+trusted fn single_read_u8(src: const u8[:], c: linear SingleReadCursor) -> u8, bool, linear SingleReadCursor {
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < 1 {
+        return 0, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    let v = src[c.pos];
+    return v, true, SingleReadCursor { pos: c.pos + 1, len: c.len };
+}
+
+trusted fn single_read_u16le(src: const u8[:], c: linear SingleReadCursor) -> u16, bool, linear SingleReadCursor {
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < 2 {
+        return 0, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    let v = u16le(src, c.pos);
+    return v, true, SingleReadCursor { pos: c.pos + 2, len: c.len };
+}
+
+trusted fn single_read_u32le(src: const u8[:], c: linear SingleReadCursor) -> u32, bool, linear SingleReadCursor {
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < 4 {
+        return 0, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    let v = u32le(src, c.pos);
+    return v, true, SingleReadCursor { pos: c.pos + 4, len: c.len };
+}
+
+trusted fn single_read_u64le(src: const u8[:], c: linear SingleReadCursor) -> u64, bool, linear SingleReadCursor {
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < 8 {
+        return 0, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    let v = u64le(src, c.pos);
+    return v, true, SingleReadCursor { pos: c.pos + 8, len: c.len };
+}
+
+trusted fn single_read_u16be(src: const u8[:], c: linear SingleReadCursor) -> u16, bool, linear SingleReadCursor {
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < 2 {
+        return 0, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    let v = u16be(src, c.pos);
+    return v, true, SingleReadCursor { pos: c.pos + 2, len: c.len };
+}
+
+trusted fn single_read_u32be(src: const u8[:], c: linear SingleReadCursor) -> u32, bool, linear SingleReadCursor {
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < 4 {
+        return 0, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    let v = u32be(src, c.pos);
+    return v, true, SingleReadCursor { pos: c.pos + 4, len: c.len };
+}
+
+trusted fn single_read_u64be(src: const u8[:], c: linear SingleReadCursor) -> u64, bool, linear SingleReadCursor {
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < 8 {
+        return 0, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    let v = u64be(src, c.pos);
+    return v, true, SingleReadCursor { pos: c.pos + 8, len: c.len };
+}
+
+trusted fn single_read_copy(src: const u8[:], c: linear SingleReadCursor, dst: u8[:]) -> bool, linear SingleReadCursor {
+    let n = dst.len;
+    if n < 0 || c.pos < 0 || c.len != src.len || c.len - c.pos < n {
+        return false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    for i in 0..n { dst[i] = src[c.pos + i]; }
+    return true, SingleReadCursor { pos: c.pos + n, len: c.len };
+}
+
+trusted fn single_read_skip(src: const u8[:], c: linear SingleReadCursor, n: i64) -> bool, linear SingleReadCursor {
+    if n < 0 || c.pos < 0 || c.len != src.len || c.len - c.pos < n {
+        return false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    return true, SingleReadCursor { pos: c.pos + n, len: c.len };
+}

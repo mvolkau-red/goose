@@ -61,6 +61,100 @@ trusted fn zeroize(var s: linear SecretBytes) {
     secure_zero(s.data[..]);
 }
 
+// ---- Track 39B-F*: HACL*-Style Opaque Constant-Time Scalar (`#secret sealed struct SecretU64`) ----
+// One canonical mask-returning opaque scalar backed by compiler-owned `gs_ct_barrier_u64`:
+// - Blocks `lut[secret]` indexing, `secret / d` division, and raw `<`/`>` branches at typecheck.
+// - Transitively blocked from `print`/`format`/`str`/`json`/`log`/`wasm_safe` via `#secret`.
+// - Every comparison returns a full-width barrier-hardened `u64` mask (`0` or `0xFFFFFFFFFFFFFFFF`),
+//   with zero `bool` operations before the asm barrier (passes `goose asm --ct=strict`!).
+pure extern fn ct_detail::barrier_u64(x: u64) -> u64 = "gs_ct_barrier_u64";
+extern fn ct_detail::zero_u64(p: u64&) = "gs_ct_zero_u64";
+
+#secret
+sealed struct SecretU64 {
+    val: u64 = 0,
+}
+
+pure fn u64_wrap(x: u64) -> SecretU64 {
+    return SecretU64 { val: ct_detail::barrier_u64(x) };
+}
+
+// Narrow explicit escape hatch for serializing or releasing a declassified scalar.
+pure fn u64_expose(s: SecretU64) -> u64 { return s.val; }
+
+@constant_time("strict")
+pure fn u64_nz_mask(x: u64) -> u64 {
+    let v = ct_detail::barrier_u64(x);
+    let nz = (v | (0 - v)) >> 63;
+    return 0 - ct_detail::barrier_u64(nz);
+}
+
+@constant_time("strict")
+pure fn u64_eq_mask(a: SecretU64, b: SecretU64) -> u64 {
+    return ~u64_nz_mask(a.val ^ b.val);
+}
+
+@constant_time("strict")
+pure fn u64_ne_mask(a: SecretU64, b: SecretU64) -> u64 {
+    return u64_nz_mask(a.val ^ b.val);
+}
+
+// Exact branchless borrow-bit unsigned `<` mask (`0` or `~0`) over all 2^128 u64 pairs (HACL*/BearSSL).
+@constant_time("strict")
+pure fn u64_lt_raw_mask(a: u64, b: u64) -> u64 {
+    let va = ct_detail::barrier_u64(a);
+    let vb = ct_detail::barrier_u64(b);
+    let d = va - vb;
+    let borrow = ((va ^ ((va ^ vb) | (d ^ vb))) >> 63) & 1;
+    return 0 - ct_detail::barrier_u64(borrow);
+}
+
+@constant_time("strict")
+pure fn u64_lt_mask(a: SecretU64, b: SecretU64) -> u64 { return u64_lt_raw_mask(a.val, b.val); }
+
+@constant_time("strict")
+pure fn u64_gt_mask(a: SecretU64, b: SecretU64) -> u64 { return u64_lt_raw_mask(b.val, a.val); }
+
+@constant_time("strict")
+pure fn u64_le_mask(a: SecretU64, b: SecretU64) -> u64 { return ~u64_lt_raw_mask(b.val, a.val); }
+
+@constant_time("strict")
+pure fn u64_ge_mask(a: SecretU64, b: SecretU64) -> u64 { return ~u64_lt_raw_mask(a.val, b.val); }
+
+@constant_time("strict")
+pure fn u64_select(mask: u64, a: SecretU64, b: SecretU64) -> SecretU64 {
+    let m = ct_detail::barrier_u64(mask);
+    return SecretU64 { val: ((a.val ^ b.val) & m) ^ b.val };
+}
+
+@constant_time("strict")
+fn u64_cswap(mask: u64, a: SecretU64&, b: SecretU64&) {
+    let m = ct_detail::barrier_u64(mask);
+    let diff = (a.val ^ b.val) & m;
+    a.val ^= diff;
+    b.val ^= diff;
+}
+
+@constant_time("strict")
+pure fn u64_add(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val + b.val }; }
+
+@constant_time("strict")
+pure fn u64_sub(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val - b.val }; }
+
+@constant_time("strict")
+pure fn u64_xor(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val ^ b.val }; }
+
+@constant_time("strict")
+pure fn u64_and(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val & b.val }; }
+
+@constant_time("strict")
+pure fn u64_or(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val | b.val }; }
+
+@constant_time("strict")
+fn u64_zeroize(s: SecretU64&) {
+    ct_detail::zero_u64(s.val);
+}
+
 // ---- SSRF & DNS-Rebinding Guard (`SafeExternalUrl`) ----
 
 pure fn is_public_ipv4(a: u8, b: u8, c: u8, d: u8) -> bool {

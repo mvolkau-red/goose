@@ -351,6 +351,108 @@ fn run_asm_gate(goose_s: const u8[:], file_s: const u8[:], fn_s: const u8[:],
     return 0;
 }
 
+pure fn ascii_upper_byte(b: u8) -> u8 {
+    return if b >= 'a' && b <= 'z' { b - 32 } else { b };
+}
+
+fn ascii_upper_copy(src: const u8[:], out: u8[>..]&) {
+    out.clear();
+    for b in src { out.push(ascii_upper_byte(b)); }
+}
+
+pure fn trim_ascii_slice(s: const u8[:]) -> const u8[:] {
+    var lo: i64 = 0;
+    var hi = s.len;
+    while lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '`') { lo += 1; }
+    while hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '`') { hi -= 1; }
+    return s[lo..hi];
+}
+
+// Track 39B-F*: SILENT-WRONG / VACUOUS-ASSURANCE red-proof ledger closure gate (`--check-ledger <path>`).
+// Parses `|`-delimited markdown table rows mentioning `SILENT-WRONG` or `VACUOUS-ASSURANCE` (case-insensitive):
+//   - Fails closed if `entries == 0` (empty/malformed ledger never vacuously passes!).
+//   - Fails closed if ANY entry lacks an exact `CLOSED` status cell or has an `OPEN` status cell.
+//   - Fails closed if ANY `CLOSED` entry lacks `red_proof=<existing_file>` on disk.
+//   - Emits deterministic BLAKE3 hex digest of the verified ledger file.
+fn check_ledger_file(path: const u8[:]) -> i64 {
+    let raw, ok = read_file(path);
+    if !ok {
+        eprint("watchdog check-ledger FAIL: cannot read ", path);
+        return 1;
+    }
+    var entries: i64 = 0;
+    var open_cnt: i64 = 0;
+    var bad_proof: i64 = 0;
+    var uline: u8[>..] = [];
+    var ucell: u8[>..] = [];
+    var i: i64 = 0;
+    while i < raw.len {
+        var eol = i;
+        while eol < raw.len && raw[eol] != '\n' { eol += 1; }
+        var end = eol;
+        if end > i && raw[end - 1] == '\r' { end -= 1; }
+        let line = raw[i..end];
+        if find_bytes(line, "|") >= 0 {
+            ascii_upper_copy(line, uline);
+            let is_sw = find_bytes(uline[..], "SILENT-WRONG") >= 0;
+            let is_va = find_bytes(uline[..], "VACUOUS-ASSURANCE") >= 0;
+            if is_sw || is_va {
+                entries += 1;
+                var has_closed_cell = false;
+                var has_open_cell = false;
+                var p: i64 = 0;
+                while p < line.len {
+                    var q = p;
+                    while q < line.len && line[q] != '|' { q += 1; }
+                    let cell = trim_ascii_slice(line[p..q]);
+                    ascii_upper_copy(cell, ucell);
+                    if ucell[..] == "CLOSED" { has_closed_cell = true; }
+                    else if ucell[..] == "OPEN" { has_open_cell = true; }
+                    p = if q < line.len { q + 1 } else { line.len };
+                }
+                if has_open_cell || !has_closed_cell {
+                    open_cnt += 1;
+                    eprint("watchdog check-ledger FAIL: unclosed entry: ", line);
+                } else {
+                    let rp = find_bytes(line, "red_proof=");
+                    if rp < 0 {
+                        bad_proof += 1;
+                        eprint("watchdog check-ledger FAIL: CLOSED entry missing red_proof=: ", line);
+                    } else {
+                        let pstart = rp + 10;
+                        var pend = pstart;
+                        while pend < line.len && line[pend] != ' ' && line[pend] != '\t' &&
+                              line[pend] != '|' && line[pend] != ',' && line[pend] != ')' &&
+                              line[pend] != ']' && line[pend] != '`' && line[pend] != '"' {
+                            pend += 1;
+                        }
+                        let proof_path = line[pstart..pend];
+                        if proof_path.len == 0 || !file_exists(proof_path) {
+                            bad_proof += 1;
+                            eprint("watchdog check-ledger FAIL: missing red_proof file: ", proof_path);
+                        }
+                    }
+                }
+            }
+        }
+        i = if eol < raw.len { eol + 1 } else { raw.len };
+    }
+    var dhex: u8[>..] = [];
+    blake3::hash_hex(raw[..], dhex);
+    if entries == 0 {
+        eprint("watchdog check-ledger FAIL ", path, ": 0 SILENT-WRONG/VACUOUS-ASSURANCE table entries found blake3=", dhex[..]);
+        return 1;
+    }
+    if open_cnt > 0 || bad_proof > 0 {
+        eprint("watchdog check-ledger FAIL ", path, ": entries=", entries,
+               " open=", open_cnt, " missing_proof=", bad_proof, " blake3=", dhex[..]);
+        return 1;
+    }
+    print("watchdog check-ledger PASS ", path, ": entries=", entries,
+          " closed=", entries, " blake3=", dhex[..]);
+    return 0;
+}
+
 fn main() {
     let av = args();
     var goose: u8[>..] = [];
@@ -370,6 +472,7 @@ fn main() {
     var max_traps: i64 = 0;
     var max_stack: i64 = -1;
     var min_simd: i64 = 0;
+    var check_ledger_path: u8[>..] = [];
 
     var i: i64 = 1;
     while i < av.len {
@@ -429,6 +532,10 @@ fn main() {
             if !ok { eprint("error: invalid --min-simd ", av[i + 1]); exit(2); }
             min_simd = v;
             i += 2;
+        } else if av[i] == "--check-ledger" && i + 1 < av.len {
+            check_ledger_path.clear();
+            check_ledger_path.append(av[i + 1]);
+            i += 2;
         } else {
             eprint("error: unknown option ", av[i]);
             exit(2);
@@ -436,6 +543,9 @@ fn main() {
     }
 
     let g_s: const u8[:] = goose;
+    if check_ledger_path.len > 0 {
+        exit(check_ledger_file(check_ledger_path[..]));
+    }
     if asm_file.len > 0 && asm_fn.len > 0 {
         exit(run_asm_gate(g_s, asm_file[..], asm_fn[..], max_traps, max_stack, min_simd));
     }

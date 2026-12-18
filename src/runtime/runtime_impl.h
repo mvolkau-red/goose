@@ -1717,50 +1717,14 @@ static int gs_cpu_sse42;
 static int gs_cpu_pclmul;
 
 static void gs_scan_init(void) {
-#ifdef _WIN32
-    int r[4];
-    __cpuid(r, 1);
-    gs_cpu_ssse3 = (r[2] >> 9) & 1;
-    gs_cpu_sse42 = (r[2] >> 20) & 1;
-    gs_cpu_pclmul = (r[2] >> 1) & 1;
-    gs_cpu_avx2 = 0;
+    uint64_t caps = gs_hw_caps();
+    gs_cpu_ssse3  = (caps & GS_CAP_SSSE3)  != 0;
+    gs_cpu_sse42  = (caps & GS_CAP_SSE42)  != 0;
+    gs_cpu_pclmul = (caps & GS_CAP_PCLMUL) != 0;
 #ifdef GS_SCAN_AVX2
-    {
-        int r0[4], r7[4];
-        __cpuid(r0, 0);
-        if (gs_cpu_ssse3 && r0[0] >= 7 &&
-            (((unsigned)r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
-#if defined(_MSC_VER) && !defined(__clang__)
-            uint32_t xlo = (uint32_t)_xgetbv(0);
+    gs_cpu_avx2   = gs_cpu_ssse3 && ((caps & GS_CAP_AVX2) != 0);
 #else
-            uint32_t xlo, xhi;
-            __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
-            (void)xhi;
-#endif
-            if ((xlo & 6u) == 6u) {
-                __cpuidex(r7, 7, 0);
-                gs_cpu_avx2 = (r7[1] >> 5) & 1;
-            }
-        }
-    }
-#endif
-#else
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    int has_leaf1 = __get_cpuid(1, &a, &b, &c, &d);
-    gs_cpu_ssse3 = has_leaf1 && ((c >> 9) & 1);
-    gs_cpu_sse42 = has_leaf1 && ((c >> 20) & 1);
-    gs_cpu_pclmul = has_leaf1 && ((c >> 1) & 1);
-    gs_cpu_avx2 = 0;
-#ifdef GS_SCAN_AVX2
-    if (gs_cpu_ssse3 && has_leaf1 && __get_cpuid_max(0, 0) >= 7 &&
-        ((c & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
-        uint32_t xlo, xhi;
-        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
-        (void)xhi;
-        if ((xlo & 6u) == 6u && __get_cpuid_count(7, 0, &a, &b, &c, &d))
-            gs_cpu_avx2 = (b >> 5) & 1;
-    }
-#endif
+    gs_cpu_avx2   = 0;
 #endif
 }
 

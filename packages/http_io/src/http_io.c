@@ -992,8 +992,8 @@ static int hio_ssl_load(void) {
     hio_lock();
     if (hio_ssl.tried) { int r = hio_ssl.ready; hio_unlock(); return r; }
     hio_ssl.tried = 1;
-    void *h = dlopen("libssl.so.3", RTLD_LAZY);
-    if (!h) h = dlopen("libssl.so", RTLD_LAZY);
+    void *h = dlopen("libssl.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libssl.so", RTLD_LAZY | RTLD_LOCAL);
     if (!h) { hio_unlock(); return 0; }
 #define LOAD_SYM(n) hio_ssl.n = dlsym(h, #n); if (!hio_ssl.n) { dlclose(h); hio_unlock(); return 0; }
     LOAD_SYM(TLS_server_method);

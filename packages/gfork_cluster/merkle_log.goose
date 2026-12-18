@@ -53,10 +53,71 @@ fn epoch_anchor_hash(prev_root: const u8[32]&, epoch_id: u64, state_root: const 
 }
 
 // Largest power of 2 strictly less than `n` (requires `n >= 2`).
-pure fn largest_pow2_lt(n: i64) -> i64 {
-    var k: i64 = 1;
-    while k * 2 < n { k *= 2; }
-    return k;
+// Track 39B-F*: O(1) hardware `clz` + Z3-provable postcondition (zero signed overflow!).
+pure fn largest_pow2_lt(n: i64) -> i64
+    requires n >= 2
+    ensures result >= 1 && result < n && (result & (result - 1)) == 0 && n - result <= result
+{
+    let shift = 63 - clz((n - 1) as! u64);
+    return (1 as i64) << shift;
+}
+
+// Track 39B-F*: 1.7 KiB O(log N) frontier-only Merkle Mountain Range (`CompactMmr`).
+// Stores only the <=54 active power-of-2 subtree peaks (`54 * 32 = 1,728 B`), producing
+// bit-identical RFC 6962 roots to `MerkleLog::root` at 10^9+ leaves with 0 heap growth!
+const COMPACT_MMR_MAX_PEAKS: i64 = 54;
+
+struct CompactMmr {
+    peaks:      u8[32][54] = [[0; 32]; 54],
+    leaf_count: u64        = 0,
+}
+
+fn compact_init(m: CompactMmr&) {
+    let z: u8[32] = [0; 32];
+    for i in 0..COMPACT_MMR_MAX_PEAKS { m.peaks[i] = z; }
+    m.leaf_count = 0;
+}
+
+fn compact_append_leaf_digest(m: CompactMmr&, raw_digest: const u8[32]&) -> u64
+    requires m.leaf_count < 18014398509481983
+{
+    let idx = m.leaf_count;
+    var h = leaf_hash_digest(raw_digest);
+    var lvl: i64 = 0;
+    var c = idx;
+    while (c & 1) == 1 && lvl + 1 < COMPACT_MMR_MAX_PEAKS {
+        h = blake3::hash_pair(m.peaks[lvl], h);
+        c >>= 1;
+        lvl += 1;
+    }
+    m.peaks[lvl] = h;
+    m.leaf_count = idx + 1;
+    return idx;
+}
+
+fn compact_root(m: const CompactMmr&) -> u8[32] {
+    if m.leaf_count == 0 { return empty_root(); }
+    var have = false;
+    var acc: u8[32] = [0; 32];
+    var bits = m.leaf_count;
+    var lvl: i64 = 0;
+    while bits != 0 && lvl < COMPACT_MMR_MAX_PEAKS {
+        if (bits & 1) != 0 {
+            if !have {
+                acc = m.peaks[lvl];
+                have = true;
+            } else {
+                acc = blake3::hash_pair(m.peaks[lvl], acc);
+            }
+        }
+        bits >>= 1;
+        lvl += 1;
+    }
+    return acc;
+}
+
+pure fn compact_peak_count(m: const CompactMmr&) -> i64 {
+    return popcount(m.leaf_count);
 }
 
 pure fn is_pow2(n: i64) -> bool {

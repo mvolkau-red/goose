@@ -15,16 +15,16 @@ struct Z3Session {
 
 void Z3SessionDeleter::operator()(Z3Session *p) const { delete p; }
 
-Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *msgs) {
+Z3SessionPtr Z3SnapshotContracts(Ast &ast, Purity &purity, bool report, FILE *msgs, unsigned rlimit) {
 #ifdef GOOSE_Z3
     if (!ContractProver::AnyClauses(ast)) return nullptr;
     Z3SessionPtr sess(new Z3Session());
-    sess->prover = make_unique<ContractProver>(ast, 2000000, report, msgs);
+    sess->prover = make_unique<ContractProver>(ast, rlimit ? rlimit : 2000000u, report, msgs);
     sess->prover->pure = &purity;
     sess->prover->Snapshot();
     return sess;
 #else
-    (void)ast; (void)purity; (void)report; (void)msgs;
+    (void)ast; (void)purity; (void)report; (void)msgs; (void)rlimit;
     return nullptr;
 #endif
 }
@@ -64,15 +64,19 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     }
     if (!sess) {
         sess.reset(new Z3Session());
-        sess->prover = make_unique<ContractProver>(ast, 2000000, cfg.report, cfg.msgs);
+        sess->prover = make_unique<ContractProver>(ast, cfg.z3_rlimit ? cfg.z3_rlimit : 2000000u, cfg.report, cfg.msgs);
     }
     auto &prover = sess->prover;
+    if (cfg.z3_rlimit > 0) prover->rlimit = cfg.z3_rlimit;
     prover->bce = bce;
     prover->bounds_mode = cfg.z3bounds;
     prover->pure = &purity;
     prover->spec_audit = (cfg.verdict_mode == "audit" || cfg.verdict_mode == "full");
     prover->collect_claims = (cfg.verdict_mode == "claims" || cfg.verdict_mode == "full");
-    prover->enable_fn_cache = !cfg.report && !cfg.verdict && !cfg.test && !cfg.mutate;
+    prover->z3_stats = cfg.z3_stats;
+    prover->z3_quake = cfg.z3_quake;
+    prover->enable_fn_cache = !cfg.report && !cfg.verdict && !cfg.test && !cfg.mutate &&
+                              !cfg.z3_stats && cfg.z3_quake == 0;
     if (cfg.mutate) prover->Mutate();
     prover->Run();
     return prover->FinishAndReport(bce, cfg);
@@ -98,8 +102,8 @@ static bool Z3ExtractUnsatCore(Z3_context ctx, unsigned rlimit,
     Z3_solver_inc_ref(ctx, s);
     auto p = Z3_mk_params(ctx);
     Z3_params_inc_ref(ctx, p);
-    if (rlimit > 0) Z3_params_set_uint(ctx, p, Z3_mk_string_symbol(ctx, "rlimit"), rlimit);
-    Z3_params_set_uint(ctx, p, Z3_mk_string_symbol(ctx, "timeout"), 5000);
+    unsigned eff_rl = rlimit ? rlimit : 2000000u;
+    Z3_params_set_uint(ctx, p, Z3_mk_string_symbol(ctx, "rlimit"), eff_rl);
     Z3_params_set_bool(ctx, p, Z3_mk_string_symbol(ctx, "core.minimize"), true);
     Z3_solver_set_params(ctx, s, p);
     auto bsort = Z3_mk_bool_sort(ctx);
@@ -130,7 +134,8 @@ static bool RunSpacerChc(const char *src_or_path, bool is_file, unsigned rlimit,
                          vector<Z3_lbool> &out_res, bool log_unknown) {
     out_res.clear();
     auto cfg = Z3_mk_config();
-    if (rlimit > 0) Z3_set_param_value(cfg, "rlimit", to_string(rlimit).c_str());
+    unsigned eff_rl = rlimit ? rlimit : 2000000u;
+    Z3_set_param_value(cfg, "rlimit", to_string(eff_rl).c_str());
     auto ctx = Z3_mk_context(cfg);
     Z3_del_config(cfg);
     Z3_set_error_handler(ctx, [](Z3_context, Z3_error_code) {});
@@ -140,7 +145,6 @@ static bool RunSpacerChc(const char *src_or_path, bool is_file, unsigned rlimit,
     Z3_params_inc_ref(ctx, params);
     Z3_params_set_symbol(ctx, params, Z3_mk_string_symbol(ctx, "engine"), Z3_mk_string_symbol(ctx, "spacer"));
     Z3_params_set_bool(ctx, params, Z3_mk_string_symbol(ctx, "spacer.global"), true);
-    Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, "timeout"), 5000);
     Z3_fixedpoint_set_params(ctx, fp, params);
     if (Z3_get_error_code(ctx) != Z3_OK) {
         fprintf(stderr, "spacer: param error: %s\n", Z3_get_error_msg(ctx, Z3_get_error_code(ctx)));
@@ -292,7 +296,7 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
     }
     if (max_k == 0) max_k = 1;
 
-    // Single shared Z3_context for all Stage P1/P2 checks; per-solver rlimit/timeout via Z3_params.
+    // Single shared Z3_context for all Stage P1/P2 checks; per-solver deterministic rlimit via Z3_params.
     auto cfg = Z3_mk_config();
     auto ctx = Z3_mk_context(cfg);
     Z3_del_config(cfg);
@@ -300,8 +304,8 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
 
     auto slv_params = Z3_mk_params(ctx);
     Z3_params_inc_ref(ctx, slv_params);
-    if (rlimit > 0) Z3_params_set_uint(ctx, slv_params, Z3_mk_string_symbol(ctx, "rlimit"), rlimit);
-    Z3_params_set_uint(ctx, slv_params, Z3_mk_string_symbol(ctx, "timeout"), 5000);
+    unsigned eff_rl = rlimit ? rlimit : 2000000u;
+    Z3_params_set_uint(ctx, slv_params, Z3_mk_string_symbol(ctx, "rlimit"), eff_rl);
 
     // Parse src ONCE into template ASTs: init_ast, next_ast, inv_asts[0..M-1], and exact Z3 sorts.
     string tmpl_smt = src + "\n";
@@ -773,7 +777,7 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
                             ? ("UNREACHABLE CTI (up to depth " + to_string(bmc_depth) + "); strengthen invariant to exclude: ")
                             : "CTI transition: ") + r.cti_diff;
             } else {
-                r.detail = "solver returned unknown within rlimit/timeout";
+                r.detail = "solver returned unknown within rlimit";
             }
             unk++;
         } else if (r.status == InvStatus::PROVED) {

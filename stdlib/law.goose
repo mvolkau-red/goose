@@ -31,14 +31,22 @@ const idempotent  = LawSpec { kind: "idempotent" };
 const commutative = LawSpec { kind: "commutative" };
 const associative = LawSpec { kind: "associative" };
 pure fn roundtrip(target: const u8[:]) -> LawSpec { return LawSpec { kind: "roundtrip", target: target }; }
+pure fn non_malleable(target: const u8[:]) -> LawSpec { return LawSpec { kind: "non_malleable", target: target }; }
 pure fn equiv(target: const u8[:]) -> LawSpec { return LawSpec { kind: "equiv", target: target }; }
 pure fn conservation(target: const u8[:]) -> LawSpec { return LawSpec { kind: "conservation", target: target }; }
 
 pure fn is_z3_scalar_ty(ty: const u8[:]) -> bool {
     return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" ||
            ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" ||
-           ty == "bool";
+           ty == "bool" || ty == "U128";
 }
+
+// Track 39B-F*: Boundary generators for 128-bit unsigned arithmetic property tests.
+const U128_BOUNDARIES: U128[6] = [
+    U128 { lo: 0, hi: 0 }, U128 { lo: 1, hi: 0 }, U128 { lo: 0xFFFFFFFFFFFFFFFF, hi: 0 },
+    U128 { lo: 0, hi: 1 }, U128 { lo: 0xFFFFFFFFFFFFFFFE, hi: 0xFFFFFFFFFFFFFFFF },
+    U128 { lo: 0xFFFFFFFFFFFFFFFF, hi: 0xFFFFFFFFFFFFFFFF },
+];
 
 fn sanitize_ident(s: const u8[:], out: u8[>..]&) {
     for c in s {
@@ -114,11 +122,15 @@ fn emit_proofs() {
             fail(str("@law::", kind, " on `", owner, "` uses non-scalar types not yet supported by Z3 law dispatch"), "<law>", 1);
         }
 
-        // Collect owner's `requires` clauses to forward onto unary/binary harnesses using matching parameter names.
+        // Collect owner's `requires` clauses both as clause text (`req_s`) and as a boolean guard (`req_cond`).
         var req_s: u8[>..] = [];
+        var req_cond: u8[>..] = [];
         for c in clauses {
             if c.fn_ == fidx && c.ensures == CLAUSE_REQUIRES {
-                format(req_s, " requires ", decl_str(pool, c.text));
+                let ct = decl_str(pool, c.text);
+                format(req_s, " requires ", ct);
+                if req_cond.len > 0 { req_cond.append(" && "); }
+                format(req_cond, "(", ct, ")");
             }
         }
 
@@ -142,6 +154,49 @@ fn emit_proofs() {
             format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
                    " ensures result { return ", arg, "(", owner, "(", pn, ")) == ", pn, "; }\n");
             z3_count += 1;
+        } else if kind == "non_malleable" {
+            if p_tys.len != 1 || arg.len == 0 {
+                fail(str("@law::non_malleable on `", owner, "` requires 1 parameter and non-empty decode target"), "<law>", 1);
+            }
+            var dec_idx: i64 = -1;
+            for fi in 0..fns.len {
+                if decl_str(pool, fns[fi].name) == arg { dec_idx = fi; break; }
+            }
+            if dec_idx < 0 {
+                fail(str("@law::non_malleable on `", owner, "` could not find decode function `", arg, "`"), "<law>", 1);
+            }
+            var dec_rets: i64 = 0;
+            var dec_ret0_scalar = false;
+            for r in rets {
+                if r.fn_ == dec_idx {
+                    if dec_rets == 0 && is_z3_scalar_ty(decl_str(pool, r.ty)) { dec_ret0_scalar = true; }
+                    dec_rets += 1;
+                }
+            }
+            if dec_rets != 1 {
+                fail(str("@law::non_malleable on `", owner, "` decoder `", arg,
+                         "` must return T (total) or a fallible POD struct { val: T, ok: bool }"), "<law>", 1);
+            }
+            let pn = p_names[0];
+            var guard_s: u8[>..] = [];
+            if req_cond.len > 0 { format(guard_s, "if !(", req_cond[..], ") { return true; } "); }
+            if dec_ret0_scalar {
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(raw: ", rty,
+                       ") -> bool ensures result { return ", owner, "(", arg, "(raw)) == raw; }\n");
+                z3_count += 1;
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "_rt(", pn, ": ", p_tys[0],
+                       ") -> bool ensures result { ", guard_s[..], "return ", arg, "(", owner, "(", pn, ")) == ", pn, "; }\n");
+                z3_count += 1;
+            } else {
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(raw: ", rty,
+                       ") -> bool ensures result { let d = ", arg, "(raw); if d.ok { return ", owner,
+                       "(d.val) == raw; } return true; }\n");
+                z3_count += 1;
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "_rt(", pn, ": ", p_tys[0],
+                       ") -> bool ensures result { ", guard_s[..], "let d = ", arg, "(", owner, "(", pn,
+                       ")); return d.ok && d.val == ", pn, "; }\n");
+                z3_count += 1;
+            }
         } else if kind == "equiv" {
             if p_tys.len < 1 || p_tys.len > 2 || arg.len == 0 {
                 fail(str("@law::equiv on `", owner, "` requires 1-2 parameters and non-empty reference target"), "<law>", 1);
@@ -186,4 +241,83 @@ fn emit_proofs() {
 
     format(code, "const LAW_Z3_PROOFS: i64 = ", z3_count, ";\n");
     emit(code[..]);
+}
+
+// Track 39B-F*: EverParse-style runtime canonical non-malleability fuzzer for byte codecs.
+// Given a valid encoded byte buffer `canon`, verifies:
+//   1. `decode_reencode(canon, reenc)` succeeds and `reenc == canon` (canonical roundtrip).
+//   2. For every 1-bit flip across `canon` (capped at `max_flips` deterministic bit positions)
+//      and trailing-byte extensions, either decoding rejects it (`ok == false`) OR re-encoding
+//      reproduces the exact mutated bytes (`reenc == mut_buf`, i.e. 0 non-canonical aliases!).
+fn check_non_malleable_bytes<F: fn(const u8[:], u8[>..]&) -> bool>(canon: const u8[:], max_flips: i64 = 128) -> bool {
+    var reenc: u8[>..] = [];
+    if !F(canon, reenc) || reenc[..] != canon { return false; }
+    var mut_buf: u8[>..] = [];
+    mut_buf.append(canon);
+    let total_bits = canon.len * 8;
+    let step = if max_flips > 0 && total_bits > max_flips { (total_bits + max_flips - 1) / max_flips } else { 1 };
+    var bit: i64 = 0;
+    while bit < total_bits {
+        let byte_i = bit >> 3;
+        let mask: u8 = (1 as u8) << ((bit & 7) as! u8);
+        mut_buf[byte_i] ^= mask;
+        reenc.clear();
+        if F(mut_buf[..], reenc) && reenc[..] != mut_buf[..] {
+            return false;
+        }
+        mut_buf[byte_i] ^= mask;
+        bit += step;
+    }
+    // Trailing junk byte must either be rejected or preserved canonically.
+    mut_buf.push(0xA5);
+    reenc.clear();
+    if F(mut_buf[..], reenc) && reenc[..] != mut_buf[..] {
+        return false;
+    }
+    return true;
+}
+
+// Track 39B-F*: HACL*/EverParse streaming-vs-oneshot chunk-boundary parity checker.
+// Runs `F(input, chunk_plan, out)` across fixed adversarial chunk sizes `[0, 1, 63, 64, 65, 1024, 1025]`
+// plus deterministic pseudo-random cut schedules and checks exact byte equality against `expected`.
+fn check_streaming_parity<F: fn(const u8[:], const i64[:], u8[>..]&) -> bool>(input: const u8[:], expected: const u8[:], seed: u64 = 0x9E3779B97F4A7C15) -> bool {
+    let fixed_sizes: i64[7] = [0, 1, 63, 64, 65, 1024, 1025];
+    var cuts: i64[>..] = [];
+    var out: u8[>..] = [];
+    for cs in fixed_sizes {
+        cuts.clear();
+        if cs == 0 {
+            cuts.push(0);
+            if input.len > 0 { cuts.push(input.len); }
+        } else {
+            var pos: i64 = 0;
+            while pos < input.len {
+                let take = if pos + cs <= input.len { cs } else { input.len - pos };
+                cuts.push(take);
+                pos += take;
+            }
+            if cuts.len == 0 { cuts.push(0); }
+        }
+        out.clear();
+        if !F(input, cuts[..], out) || out[..] != expected { return false; }
+    }
+    // 8 deterministic pseudo-random cut schedules (including 0-length chunks).
+    var rng: u64 = if seed != 0 { seed } else { 0x9E3779B97F4A7C15 };
+    for _ in 0..8 {
+        cuts.clear();
+        var pos: i64 = 0;
+        while pos < input.len {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let raw_take = (rng % 131) as i64;
+            let take = if pos + raw_take <= input.len { raw_take } else { input.len - pos };
+            cuts.push(take);
+            pos += take;
+        }
+        if cuts.len == 0 { cuts.push(0); }
+        out.clear();
+        if !F(input, cuts[..], out) || out[..] != expected { return false; }
+    }
+    return true;
 }

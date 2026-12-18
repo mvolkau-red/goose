@@ -442,43 +442,140 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
 #undef GS_SIMD
 #define GS_SIMD 0
 #endif
+/* Track 39B-F*: Unified single-source-of-truth CPU/ISA capability bitmask.
+   Collapses duplicate CPUID probes across runtime.h, runtime_impl.h, and runtime_os.h,
+   and exposes `vsimd::caps()` to Goose code (e.g. `blake3.goose` AVX2 gating). */
+#define GS_CAP_SSSE3    (1ull << 0)
+#define GS_CAP_SSE42    (1ull << 1)
+#define GS_CAP_PCLMUL   (1ull << 2)
+#define GS_CAP_POPCNT   (1ull << 3)
+#define GS_CAP_FMA      (1ull << 4)
+#define GS_CAP_AVX2     (1ull << 5)
+#define GS_CAP_BMI12    (1ull << 6)
+#define GS_CAP_LZCNT    (1ull << 7)
+#define GS_CAP_AVX512   (1ull << 8)
+#define GS_CAP_RDTSCP   (1ull << 9)
+#define GS_CAP_NEON     (1ull << 10)
+#define GS_CAP_WASM128  (1ull << 11)
+
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
+
+static inline uint64_t gs_hw_caps_detect(void) {
+    uint64_t caps = 0;
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+    uint32_t r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER) && !defined(__clang__)
+    int ri[4];
+    __cpuid(ri, 0);
+    uint32_t max_leaf = (uint32_t)ri[0];
+    if (max_leaf >= 1) {
+        __cpuid(ri, 1);
+        r[2] = (uint32_t)ri[2];
+    }
+#else
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0), "c"(0));
+    uint32_t max_leaf = r[0];
+    if (max_leaf >= 1)
+        __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(1), "c"(0));
+    else
+        r[2] = 0;
+#endif
+    if (r[2] & (1u << 9))  caps |= GS_CAP_SSSE3;
+    if (r[2] & (1u << 20)) caps |= GS_CAP_SSE42;
+    if (r[2] & (1u << 1))  caps |= GS_CAP_PCLMUL;
+    if (r[2] & (1u << 23)) caps |= GS_CAP_POPCNT;
+    if (max_leaf >= 7 && ((r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        uint32_t xcr0 = (uint32_t)_xgetbv(0);
+#else
+        uint32_t xcr0 = 0, xhi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(xhi) : "c"(0));
+        (void)xhi;
+#endif
+        if ((xcr0 & 0x6u) == 0x6u) {
+            if (r[2] & (1u << 12)) caps |= GS_CAP_FMA;
+            uint32_t b7 = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+            __cpuidex(ri, 7, 0);
+            b7 = (uint32_t)ri[1];
+#else
+            __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(7), "c"(0));
+            b7 = r[1];
+#endif
+            if (b7 & (1u << 5)) caps |= GS_CAP_AVX2;
+            if ((b7 & ((1u << 3) | (1u << 8))) == ((1u << 3) | (1u << 8))) caps |= GS_CAP_BMI12;
+            if ((xcr0 & 0xe0u) == 0xe0u &&
+                (b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) ==
+                    (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
+                caps |= GS_CAP_AVX512;
+        }
+    }
+    uint32_t ext_max = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    __cpuid(ri, (int)0x80000000u);
+    ext_max = (uint32_t)ri[0];
+    if (ext_max >= 0x80000001u) {
+        __cpuid(ri, (int)0x80000001u);
+        if ((uint32_t)ri[2] & (1u << 5))  caps |= GS_CAP_LZCNT;
+        if ((uint32_t)ri[3] & (1u << 27)) caps |= GS_CAP_RDTSCP;
+    }
+#else
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0x80000000u), "c"(0));
+    ext_max = r[0];
+    if (ext_max >= 0x80000001u) {
+        __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0x80000001u), "c"(0));
+        if (r[2] & (1u << 5))  caps |= GS_CAP_LZCNT;
+        if (r[3] & (1u << 27)) caps |= GS_CAP_RDTSCP;
+    }
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+    caps |= GS_CAP_NEON;
+#elif defined(__wasm_simd128__)
+    caps |= GS_CAP_WASM128;
+#endif
+    return caps;
+}
+
+static inline uint64_t gs_hw_caps(void) {
+    static uint64_t cached = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    uint64_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!v) {
+        v = gs_hw_caps_detect() | (1ull << 63);
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+#elif defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
+    uint64_t v = (uint64_t)_InterlockedCompareExchange64((volatile long long *)&cached, 0, 0);
+    if (!v) {
+        v = gs_hw_caps_detect() | (1ull << 63);
+        _InterlockedExchange64((volatile long long *)&cached, (long long)v);
+    }
+#else
+    uint64_t v = cached;
+    if (!v) {
+        v = gs_hw_caps_detect() | (1ull << 63);
+        cached = v;
+    }
+#endif
+    return v & ~(1ull << 63);
+}
+
 #if GS_SIMD >= 1
 #define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
 #define GS_SIMD_TARGET2 \
     __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
 
-static inline void gs_cpuid(uint32_t leaf, uint32_t r[4]) {
-    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
-}
-
 /* The highest level both the CPU and the operating system support (the OS
    has to save the wider registers: XGETBV's XCR0), capped at GS_SIMD. */
 static inline int gs_simd_detect(void) {
-    uint32_t r[4], b7, xcr0, xhi;
-    gs_cpuid(0, r);
-    if (r[0] < 7) return 0;
-    gs_cpuid(1, r);
-    /* OSXSAVE, AVX, POPCNT, FMA, SSE4.2, PCLMULQDQ (required by GS_SIMD_TARGET1/2). */
-    if ((r[2] & (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12 | 1u << 20 | 1u << 1)) !=
-        (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12 | 1u << 20 | 1u << 1))
-        return 0;
-    __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(xhi) : "c"(0));
-    (void)xhi;
-    if ((xcr0 & 0x6) != 0x6) return 0;                  /* XMM and YMM state. */
-    gs_cpuid(7, r);
-    b7 = r[1];
-    if ((b7 & (1u << 5 | 1u << 3 | 1u << 8)) != (1u << 5 | 1u << 3 | 1u << 8))
-        return 0;                                       /* AVX2, BMI1, BMI2. */
-    gs_cpuid(0x80000000u, r);
-    if (r[0] < 0x80000001u) return 0;
-    gs_cpuid(0x80000001u, r);
-    if (!(r[2] & (1u << 5))) return 0;                  /* LZCNT. */
-    if (GS_SIMD < 2 || (xcr0 & 0xe0) != 0xe0) return 1; /* Opmask and ZMM state. */
-    /* AVX512F, DQ, CD, BW, VL. */
-    if ((b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) !=
-        (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
-        return 1;
-    return 2;
+    uint64_t caps = gs_hw_caps();
+    uint64_t need1 = GS_CAP_AVX2 | GS_CAP_BMI12 | GS_CAP_LZCNT |
+                     GS_CAP_POPCNT | GS_CAP_FMA | GS_CAP_SSE42 | GS_CAP_PCLMUL;
+    if ((caps & need1) != need1) return 0;
+    if (GS_SIMD >= 2 && (caps & GS_CAP_AVX512)) return 2;
+    return 1;
 }
 
 /* Detected at the first call and kept. Every thread computes the same
@@ -1630,6 +1727,15 @@ static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
     for (int64_t i = 0; i < len; i++) p[i] = 0;
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#endif
+}
+static GS_INLINE void gs_ct_zero_u64(uint64_t *p) {
+    if (!p) return;
+    *(volatile uint64_t *)p = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __asm__ __volatile__("" : : "r"(p) : "memory");
 #elif defined(_MSC_VER)
     _ReadWriteBarrier();
 #endif
