@@ -94,6 +94,7 @@ set(goose_headers
     src/comptime_iface.h
     src/comptime.h
     src/unslop.h
+    src/unslop_structural.h
     src/query.h
     src/purity.h
     src/propgen.h

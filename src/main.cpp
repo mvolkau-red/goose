@@ -1922,6 +1922,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #ifdef GOOSE_UNITY
 #include "comptime.h"
 #include "unslop.h"
+#include "unslop_structural.h"
 #include "query.h"
 #endif
 

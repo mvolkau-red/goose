@@ -863,6 +863,10 @@ inline bool IsIdentChar(char ch) {
 
 }  // namespace unslop_detail
 
+inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConfig &cfg,
+                                const unordered_map<const VarDef *, unslop_detail::VarUsage> &usage,
+                                vector<UnslopFinding> &all);
+
 UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg) {
     using namespace unslop_detail;
     UnslopReport rep;
@@ -1325,6 +1329,9 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
         }
     }
 
+    // 4b. Track 40B-Structural: Tier-2 Advisory (`U6`), Structural (`U7-U10`), & Dir-3 Deep Z3 Mutants.
+    if (cfg.level != "proven") RunUnslopStructural(ast, purity, cfg, usage, all);
+
     // 5. Optional `--diff-base=<git_ref>` hunk filter.
     if (!cfg.diff_base.empty()) {
         unordered_map<string, vector<pair<int, int>>> ranges;
@@ -1352,7 +1359,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     for (auto &f : all)
         if (f.tier == "proven_lossless") rep.proven++;
     int budget = cfg.budget >= 0 ? cfg.budget : (cfg.is_query ? 15 : 0);
-    int per_file = cfg.per_file_cap >= 0 ? cfg.per_file_cap : (cfg.is_query ? 10 : 0);
+    int per_file = cfg.per_file_cap >= 0 ? cfg.per_file_cap : (cfg.budget == 0 ? 0 : (cfg.is_query ? 10 : 0));
     unordered_map<string, int> file_cnt;
     for (auto &f : all) {
         if (per_file > 0 && file_cnt[f.file] >= per_file) { rep.truncated = true; continue; }

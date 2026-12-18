@@ -1471,3 +1471,122 @@ fn vocab(terms: const (const u8[:])[:]) {
         }
     }
 }
+
+fn anti_slop_report(fail: bool, file: const u8[:], line: i64, msg: const u8[:]) {
+    if fail { check_error(file, line, msg); } else { check_warn(file, line, msg); }
+}
+
+pure fn anti_slop_exempt(pool: const u8[:], notes: const NoteRow[:], owner: const u8[:]) -> bool {
+    for nt in notes {
+        if decl_str(pool, nt.owner) != owner { continue; }
+        let nn = decl_str(pool, nt.name);
+        if nn == "anti_slop_exempt" || nn == "boundary" || nn == "align" ||
+           nn == "c_abi" || nn == "secret" || nn == "pii" { return true; }
+    }
+    return false;
+}
+
+pure fn anti_slop_has_note(pool: const u8[:], notes: const NoteRow[:], owner: const u8[:], want: const u8[:]) -> bool {
+    for nt in notes {
+        if decl_str(pool, nt.owner) == owner && decl_str(pool, nt.name) == want { return true; }
+    }
+    return false;
+}
+
+// 22. Phase 40 Track 40B-Structural: Whole-Program Anti-Slop Policy Check (`#check #run checks::anti_slop()`).
+//     Flags 4 architectural/mechanical-sympathy smells over Stage 1 SoA reflection tables:
+//       1) Bool-flag struct bags (`>= max_bool_fields` `bool` fields)
+//       2) Cache-line-straddling layouts (`size in (64, 80]` without `#align`, or scalar field crossing 64B line)
+//       3) Unannotated `pure fn` (proved pure via `EF_PURE`, missing `pure` keyword)
+//       4) Effect creep (`>= 3` orthogonal side-effect domains among FS/NET/BLOCKING/THREAD/OS_TIME/TRUSTED,
+//          or `EF_ALLOC` inside `checkfree` / `@hot`)
+fn anti_slop(max_bool_fields: i64 = 3, fail: bool = false) {
+    let pool = decl_pool();
+    let structs = decl_structs();
+    let fields = decl_fields();
+    let layouts = decl_layouts();
+    let flayouts = decl_field_layouts();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let effs = decl_effects();
+    let notes = decl_notes();
+
+    // 1. Bool-flag struct bags & 2. Cache-line-straddling layouts
+    for st in structs {
+        let sfile = decl_str(pool, st.file);
+        if is_non_program_path(sfile) { continue; }
+        let sn = decl_str(pool, st.name);
+        if starts_with(sn, "__anon_") || anti_slop_exempt(pool, notes, sn) { continue; }
+        var bool_cnt: i64 = 0;
+        for fd in fields {
+            let own = decl_str(pool, fd.owner);
+            if own != sn || find_byte(own, '.') >= 0 { continue; }
+            if trim(decl_str(pool, fd.ty)) == "bool" { bool_cnt += 1; }
+        }
+        if bool_cnt >= max_bool_fields {
+            anti_slop_report(fail, sfile, st.line,
+                             str("checks::anti_slop: struct `", sn, "` has ", bool_cnt,
+                                 " bool flag fields; consider a typed enum state ADT"));
+        }
+        var is_soa = false;
+        for lr in layouts {
+            if decl_str(pool, lr.owner) != sn { continue; }
+            if lr.is_soa != 0 { is_soa = true; continue; }
+            if lr.size > 64 && lr.size <= 80 {
+                anti_slop_report(fail, sfile, st.line,
+                                 str("checks::anti_slop: struct `", sn, "` is ", lr.size,
+                                     " B (straddles 64 B cache line by ", lr.size - 64, " B); reorder/pack fields or `#align(64)`"));
+            }
+        }
+        if !is_soa {
+            for fl in flayouts {
+                if decl_str(pool, fl.owner) != sn { continue; }
+                if fl.size > 1 && fl.size <= 8 && fl.align == fl.size &&
+                   (fl.byte_offset / 64) != ((fl.byte_offset + fl.size - 1) / 64) {
+                    anti_slop_report(fail, sfile, st.line,
+                                     str("checks::anti_slop: scalar field `", sn, ".", decl_str(pool, fl.name),
+                                         "` (offset=", fl.byte_offset, ", size=", fl.size, ") straddles a 64 B cache-line boundary"));
+                }
+            }
+        }
+    }
+
+    // 3. Unannotated `pure fn` & 4. Effect creep
+    for i in 0..fns.len {
+        let ffile = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+        if i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG | FN_LOC_EXPORT | FN_LOC_EXTERN)) != 0 {
+            continue;
+        }
+        if i >= locs.len && is_non_program_path(ffile) { continue; }
+        let nm = decl_str(pool, fns[i].name);
+        if nm == "main" || starts_with(nm, "__gs") || anti_slop_exempt(pool, notes, nm) { continue; }
+        let flg = fns[i].flags;
+        var has_mask = false;
+        var mask: i64 = 0;
+        for ef in effs {
+            if ef.fn_ == i && ef.kind == EFFECT_MASK { has_mask = true; mask = ef.line; break; }
+        }
+        if has_mask && (flg & (DECL_PURE | DECL_EXTERN | DECL_THREAD | DECL_GENERIC)) == 0 && (mask & EF_PURE) != 0 {
+            anti_slop_report(fail, ffile, fns[i].line,
+                             str("checks::anti_slop: fn `", nm, "` is provably pure; annotate as `pure fn`"));
+        }
+        if has_mask {
+            var doms: i64 = 0;
+            if (mask & EF_FS) != 0 { doms += 1; }
+            if (mask & EF_NET) != 0 { doms += 1; }
+            if (mask & EF_BLOCKING) != 0 { doms += 1; }
+            if (mask & EF_THREAD) != 0 { doms += 1; }
+            if (mask & EF_OS_TIME) != 0 { doms += 1; }
+            if (mask & EF_TRUSTED) != 0 { doms += 1; }
+            if doms >= 3 {
+                anti_slop_report(fail, ffile, fns[i].line,
+                                 str("checks::anti_slop: effect creep in `", nm, "` (", doms,
+                                     " orthogonal side-effect domains); split pure core from I/O boundary"));
+            }
+            if (mask & EF_ALLOC) != 0 && ((flg & DECL_CHECKFREE) != 0 || anti_slop_has_note(pool, notes, nm, "hot")) {
+                anti_slop_report(fail, ffile, fns[i].line,
+                                 str("checks::anti_slop: `checkfree`/`@hot` fn `", nm, "` allocates (`EF_ALLOC`)"));
+            }
+        }
+    }
+}

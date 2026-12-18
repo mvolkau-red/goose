@@ -17,6 +17,9 @@
 #include "packages.h"
 #include "native.h"
 #include "comptime_iface.h"
+#ifdef GOOSE_Z3
+#include <z3.h>
+#endif
 
 namespace goose {
 
@@ -32,6 +35,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines);
 
 #include "comptime.h"
 #include "unslop.h"
+#include "unslop_structural.h"
 #include "query.h"
 
 }  // namespace goose
