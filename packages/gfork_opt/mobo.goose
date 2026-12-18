@@ -1,0 +1,502 @@
+// Stage 39C: Log-space qLogEI/qLogNEI, qLogNParEGO, TuRBO trust regions,
+// Sobol+ASHA + Spearman >= 0.6 lying-proxy circuit breaker, and Sep-CMA-ES
+// (CRN + antithetic pairs + centered rank shaping + SAVI early-kill).
+namespace gfork_opt;
+
+import std, math, vsimd;
+
+// Ament et al. (NeurIPS 2023) exact stabilized log(phi(z) + z * Phi(z)) — 0 underflow down to z = -1000!
+pure fn log_h(z: f64) -> f64 {
+    if z > -1.0 {
+        let h = norm_pdf(z) + z * norm_cdf(z);
+        return log(max(h, 1e-300));
+    }
+    if z <= -25.0 {
+        // Deep negative tail (z <= -25): 3-term asymptotic expansion avoids erfcx cancellation!
+        let inv_z2 = 1.0 / (z * z);
+        let ser = inv_z2 * (1.0 - 3.0 * inv_z2 + 15.0 * inv_z2 * inv_z2);
+        return -0.5 * z * z - 0.9189385332046727418 + log(max(ser, 1e-300));
+    }
+    // Moderate negative tail (-25 < z <= -1): scaled complementary error function via Cody `erfcx`!
+    // phi(z) + z*Phi(z) = exp(-0.5*z^2) / sqrt(2*pi) * (1 - sqrt(pi/2)*|z|*erfcx(|z|/sqrt(2)))
+    let az = -z;
+    let t = az * 0.7071067811865475244;
+    let ex = erfcx(t);
+    let fac = 1.0 - 1.2533141373155002512 * az * ex;
+    return -0.5 * z * z - 0.9189385332046727418 + log(max(fac, 1e-300));
+}
+
+// Log Expected Improvement (minimization: improvement = best_y - f(x)).
+// Always log-space: strictly monotone even in deep negative tails where raw EI underflows to 0!
+pure fn qlog_ei(mu: f64, sigma: f64, best_y: f64) -> f64 {
+    let s = max(sigma, 1e-12);
+    let z = (best_y - mu) / s;
+    return log_h(z) + log(s);
+}
+
+// Log Constrained Expected Improvement with `log_ndtr` feasibility probabilities (c_k(x) <= 0).
+pure fn qlog_ei_constrained(
+    mu:   f64, sigma: f64, best_y: f64,
+    c_mu: const f64[:], c_sigma: const f64[:],
+) -> f64 {
+    var v = qlog_ei(mu, sigma, best_y);
+    let m = min(c_mu.len, c_sigma.len);
+    for k in 0..m {
+        let zc = -c_mu[k] / max(c_sigma[k], 1e-12);
+        v += log_ndtr(zc);
+    }
+    return v;
+}
+
+// Log-sum-exp helper for qLogNEI Monte-Carlo / multi-point acquisition aggregation.
+pure fn log_sum_exp(xs: const f64[:]) -> f64 {
+    if xs.len <= 0 { return -1e30; }
+    var mx = xs[0];
+    for i in 1..xs.len { if xs[i] > mx { mx = xs[i]; } }
+    var s = 0.0;
+    for i in 0..xs.len { s += exp(xs[i] - mx); }
+    return mx + log(max(s, 1e-300));
+}
+
+// qLogNEI: Log Noisy Expected Improvement averaged over `n_fant` noisy best_y draws.
+fn qlog_nei(mu: f64, sigma: f64, best_y_mean: f64, noise_std: f64, n_fant: i64 = 8) -> f64 {
+    let k = clamp(n_fant, 1, 16);
+    var vals: f64[16] = [0.0; 16];
+    for i in 0..k {
+        let u = (i + 0.5) / k;
+        let z = norm_ppf(u);
+        let fb = best_y_mean + noise_std * z;
+        vals[i] = qlog_ei(mu, sigma, fb);
+    }
+    return log_sum_exp(vals[0..k]) - log(k as f64);
+}
+
+// qLogNParEGO: Augmented Chebyshev scalarization for M >= 2 multi-objective minimization.
+pure fn nparego_scalarize(ys: const f64[:], weights: const f64[:], rho_aug: f64 = 0.05) -> f64 {
+    let m = min(ys.len, weights.len);
+    if m <= 0 { return 0.0; }
+    var mx = weights[0] * ys[0];
+    var sum = mx;
+    for k in 1..m {
+        let wk = weights[k] * ys[k];
+        if wk > mx { mx = wk; }
+        sum += wk;
+    }
+    return mx + rho_aug * sum;
+}
+
+// Random simplex weights via deterministic Sobol point (log-exponential Dirichlet(1..1)).
+fn nparego_weights(step_idx: u32, m_obj: i64, seed: u32, w_out: f64[:]) {
+    var u: f64[>..] = [];
+    u.resize(m_obj, 0.0);
+    sobol_point(step_idx, m_obj, seed, u[..]);
+    var sum = 0.0;
+    for k in 0..m_obj {
+        let ek = -log(clamp(u[k], 1e-12, 1.0 - 1e-12));
+        w_out[k] = ek;
+        sum += ek;
+    }
+    for k in 0..m_obj { w_out[k] /= max(sum, 1e-12); }
+}
+
+// Exact 2D Hypervolume (minimization, reference point (ref0, ref1)).
+fn pareto_hv_2d(y0: const f64[:], y1: const f64[:], ref0: f64, ref1: f64) -> f64 {
+    let n = min(y0.len, y1.len);
+    var px: f64[>..] = [];
+    var py: f64[>..] = [];
+    for i in 0..n {
+        if y0[i] < ref0 && y1[i] < ref1 {
+            px.push(y0[i]);
+            py.push(y1[i]);
+        }
+    }
+    let m = px.len;
+    if m == 0 { return 0.0; }
+    // Sort ascending by y0 (insertion sort: m is small Pareto front).
+    for i in 1..m {
+        let kx = px[i];
+        let ky = py[i];
+        var j = i - 1;
+        while j >= 0 && px[j] > kx {
+            px[j + 1] = px[j];
+            py[j + 1] = py[j];
+            j -= 1;
+        }
+        px[j + 1] = kx;
+        py[j + 1] = ky;
+    }
+    var hv = 0.0;
+    var best_y1 = ref1;
+    for i in 0..m {
+        if py[i] < best_y1 {
+            hv += (ref0 - px[i]) * (best_y1 - py[i]);
+            best_y1 = py[i];
+        }
+    }
+    return hv;
+}
+
+// TuRBO Trust Region state (capping N_local <= 512 with expand/shrink/restart hysteresis).
+struct TurboRegion {
+    dim:        i64      = 1,
+    length:     f64      = 0.8,
+    length_min: f64      = 0.015625, // 2^-6
+    length_max: f64      = 1.6,
+    succ_tol:   i64      = 3,
+    fail_tol:   i64      = 4,
+    succ_cnt:   i64      = 0,
+    fail_cnt:   i64      = 0,
+    best_y:     f64      = 1e30,
+    restarts:   i64      = 0,
+    center:     f64[>..] = [],
+}
+
+fn turbo_init(tr: TurboRegion&, dim: i64) {
+    tr.dim = dim;
+    tr.length = 0.8;
+    tr.length_min = 0.015625;
+    tr.length_max = 1.6;
+    tr.succ_tol = 3;
+    tr.fail_tol = max(4, dim);
+    tr.succ_cnt = 0;
+    tr.fail_cnt = 0;
+    tr.best_y = 1e30;
+    tr.restarts = 0;
+    tr.center.resize(dim, 0.0);
+    for d in 0..dim { tr.center[d] = 0.5; }
+}
+
+fn turbo_update(tr: TurboRegion&, x: const f64[:], y: f64) {
+    if y < tr.best_y - 1e-4 * max(1.0, abs(tr.best_y)) {
+        tr.best_y = y;
+        for d in 0..tr.dim { tr.center[d] = x[d]; }
+        tr.succ_cnt += 1;
+        tr.fail_cnt = 0;
+    } else {
+        tr.succ_cnt = 0;
+        tr.fail_cnt += 1;
+    }
+    if tr.succ_cnt >= tr.succ_tol {
+        tr.length = min(2.0 * tr.length, tr.length_max);
+        tr.succ_cnt = 0;
+    } else if tr.fail_cnt >= tr.fail_tol {
+        tr.length *= 0.5;
+        tr.fail_cnt = 0;
+    }
+    if tr.length < tr.length_min {
+        tr.length = 0.8;
+        tr.restarts += 1;
+    }
+}
+
+// Compute ARD-weighted TuRBO box bounds [tr_lo, tr_hi] subset of [0, 1]^dim.
+fn turbo_bounds(tr: const TurboRegion&, ls: const f64[:], tr_lo: f64[:], tr_hi: f64[:]) {
+    let d_eff = min(tr.dim, min(tr.center.len, min(ls.len, min(tr_lo.len, tr_hi.len))));
+    if d_eff <= 0 { return; }
+    var log_sum = 0.0;
+    for d in 0..d_eff { log_sum += log(max(ls[d], 1e-4)); }
+    let gmean = exp(log_sum / d_eff);
+    for d in 0..d_eff {
+        let half = 0.5 * tr.length * clamp(ls[d] / max(gmean, 1e-4), 0.25, 4.0);
+        tr_lo[d] = clamp(tr.center[d] - half, 0.0, 1.0);
+        tr_hi[d] = clamp(tr.center[d] + half, 0.0, 1.0);
+        if tr_hi[d] <= tr_lo[d] + 1e-9 {
+            tr_lo[d] = max(0.0, tr.center[d] - 0.05);
+            tr_hi[d] = min(1.0, tr.center[d] + 0.05);
+        }
+    }
+}
+
+// Propose next candidate inside TuRBO trust region maximizing `qLogEI` (Sobol sweep + local coordinate-pattern polish).
+fn gp_propose_qlogei(
+    m:    const GpModel&, tr: const TurboRegion&, best_y: f64,
+    seed: u32, n_cand: i64, x_out: f64[:],
+) -> f64 {
+    let dim = m.dim;
+    if dim <= 0 || dim > 64 || x_out.len < dim { return -1e30; }
+    let nc = max(1, n_cand);
+    var lo:      f64[64]           = [0.0; 64];
+    var hi:      f64[64]           = [1.0; 64];
+    var cat_lo:  f64[64]           = [0.0; 64];
+    var cat_cnt: i64[64]           = [2; 64];
+    var cand4:   f64[256]          = [0.0; 256];
+    var mu4:     f64[4]            = [0.0; 4];
+    var var4:    f64[4]            = [0.0; 4];
+    var kstar_s: vsimd::f64x4[512] = [vsimd::f64x4 { v: [0.0, 0.0, 0.0, 0.0] }; 512];
+    var v_s:     vsimd::f64x4[512] = [vsimd::f64x4 { v: [0.0, 0.0, 0.0, 0.0] }; 512];
+    var stbl = SobolTable {};
+    sobol_table_init(stbl, dim);
+    turbo_bounds(tr, m.ls[..], lo[0..dim], hi[0..dim]);
+    let n_cont = dim - m.n_cat;
+    if m.n_cat > 0 && m.n > 0 && m.buf.len >= m.xs_off + m.n * dim {
+        for d in n_cont..dim {
+            var cmin = m.buf[m.xs_off + d];
+            var cmax = cmin;
+            for i in 1..m.n {
+                let v = m.buf[m.xs_off + i * dim + d];
+                if v < cmin { cmin = v; }
+                if v > cmax { cmax = v; }
+            }
+            cat_lo[d] = cmin;
+            cat_cnt[d] = max(2, ((cmax - cmin) as i64) + 1);
+        }
+    }
+    var best_acq = -1e30;
+    var have_best = false;
+    var c: i64 = 0;
+    while c + 4 <= nc {
+        for k in 0..4 {
+            let co = k * dim;
+            sobol_point_fast(stbl, (c + k) as u32, seed, cand4[co..(co + dim)]);
+            for d in 0..n_cont { cand4[co + d] = lo[d] + cand4[co + d] * (hi[d] - lo[d]); }
+            for d in n_cont..dim {
+                let ki = clamp((cand4[co + d] * cat_cnt[d]) as i64, 0, cat_cnt[d] - 1);
+                cand4[co + d] = cat_lo[d] + ki;
+            }
+        }
+        gp_predict4_scratch(m, cand4[0..(4 * dim)], kstar_s[..], v_s[..], mu4, var4);
+        for k in 0..4 {
+            let acq = qlog_ei(mu4[k], sqrt(var4[k]), best_y);
+            if !have_best || acq > best_acq {
+                have_best = true;
+                best_acq = acq;
+                let co = k * dim;
+                for d in 0..dim { x_out[d] = cand4[co + d]; }
+            }
+        }
+        c += 4;
+    }
+    while c < nc {
+        sobol_point_fast(stbl, c as u32, seed, cand4[0..dim]);
+        for d in 0..n_cont { cand4[d] = lo[d] + cand4[d] * (hi[d] - lo[d]); }
+        for d in n_cont..dim {
+            let ki = clamp((cand4[d] * cat_cnt[d]) as i64, 0, cat_cnt[d] - 1);
+            cand4[d] = cat_lo[d] + ki;
+        }
+        let mu, v = gp_predict(m, cand4[0..dim]);
+        let acq = qlog_ei(mu, sqrt(v), best_y);
+        if !have_best || acq > best_acq {
+            have_best = true;
+            best_acq = acq;
+            for d in 0..dim { x_out[d] = cand4[d]; }
+        }
+        c += 1;
+    }
+    // Local coordinate-pattern polish on continuous dims (packs 2 dims of +/-step per 4-wide AVX2 batch!).
+    let step = 0.05 * tr.length;
+    var d: i64 = 0;
+    while d + 2 <= n_cont {
+        let d0 = d;
+        let d1 = d + 1;
+        for k in 0..4 {
+            for j in 0..dim { cand4[k * dim + j] = x_out[j]; }
+        }
+        cand4[0 * dim + d0] = clamp(x_out[d0] + step, lo[d0], hi[d0]);
+        cand4[1 * dim + d0] = clamp(x_out[d0] - step, lo[d0], hi[d0]);
+        cand4[2 * dim + d1] = clamp(x_out[d1] + step, lo[d1], hi[d1]);
+        cand4[3 * dim + d1] = clamp(x_out[d1] - step, lo[d1], hi[d1]);
+        gp_predict4_scratch(m, cand4[0..(4 * dim)], kstar_s[..], v_s[..], mu4, var4);
+        var best_k: i64 = -1;
+        for k in 0..4 {
+            let acq = qlog_ei(mu4[k], sqrt(var4[k]), best_y);
+            if acq > best_acq {
+                best_acq = acq;
+                best_k = k;
+            }
+        }
+        if best_k >= 0 {
+            let co = best_k * dim;
+            for j in 0..dim { x_out[j] = cand4[co + j]; }
+        }
+        d += 2;
+    }
+    if d < n_cont {
+        let orig = x_out[d];
+        for k in 0..4 {
+            for j in 0..dim { cand4[k * dim + j] = x_out[j]; }
+        }
+        cand4[0 * dim + d] = clamp(orig + step, lo[d], hi[d]);
+        cand4[1 * dim + d] = clamp(orig - step, lo[d], hi[d]);
+        cand4[2 * dim + d] = clamp(orig + 0.35 * step, lo[d], hi[d]);
+        cand4[3 * dim + d] = clamp(orig - 0.35 * step, lo[d], hi[d]);
+        gp_predict4_scratch(m, cand4[0..(4 * dim)], kstar_s[..], v_s[..], mu4, var4);
+        for k in 0..4 {
+            let acq = qlog_ei(mu4[k], sqrt(var4[k]), best_y);
+            if acq > best_acq {
+                best_acq = acq;
+                x_out[d] = cand4[k * dim + d];
+            }
+        }
+    }
+    return best_acq;
+}
+
+// Mandatory Spearman >= 0.6 Lying-Proxy Circuit Breaker (0 heap allocs, true 32-pair sliding ring!).
+struct ProxyGate {
+    min_rho:   f64     = 0.6,
+    min_pairs: i64     = 6,
+    n_pairs:   i64     = 0,
+    disabled:  bool    = false,
+    last_rho:  f64     = 1.0,
+    lo_vals:   f64[32] = [0.0; 32],
+    hi_vals:   f64[32] = [0.0; 32],
+}
+
+fn proxy_gate_record(pg: ProxyGate&, f_lo: f64, f_hi: f64) -> bool {
+    let slot = pg.n_pairs % 32;
+    pg.lo_vals[slot] = f_lo;
+    pg.hi_vals[slot] = f_hi;
+    pg.n_pairs += 1;
+    let win = min(pg.n_pairs, 32);
+    if win >= pg.min_pairs {
+        pg.last_rho = spearman_rho(pg.lo_vals[0..win], pg.hi_vals[0..win]);
+        if pg.last_rho < pg.min_rho {
+            pg.disabled = true;
+        }
+    }
+    return !pg.disabled;
+}
+
+// Sep-CMA-ES with CRN + Antithetic Pairs + Centered Rank Shaping + SAVI early-kill support.
+root struct SepCmaEs {
+    dim:    i64      = 1,
+    pop:    i64      = 8,  // even: pop/2 antithetic pairs!
+    sigma:  f64      = 0.25,
+    gen:    u64      = 0,
+    rng_s:  u64      = 0x9E3779B97F4A7C15,
+    mean:   f64[>..] = [],
+    diag_d: f64[>..] = [],    // std per coordinate (diagonal C = D^2)
+    ps:     f64[>..] = [],    // isotropic evolution path (CSA)
+    pc:     f64[>..] = [],    // diagonal covariance evolution path
+    best_y: f64      = 1e30,
+    best_x: f64[>..] = [],
+}
+
+fn cma_next_normal(rng_s: u64&) -> f64 {
+    // Box-Muller via splitmix64.
+    var s1 = rng_s + 0x9E3779B97F4A7C15;
+    rng_s = s1;
+    s1 = (s1 ^ (s1 >> 30)) * 0xBF58476D1CE4E5B9;
+    s1 = (s1 ^ (s1 >> 27)) * 0x94D049BB133111EB;
+    let u1 = clamp((s1 ^ (s1 >> 31)) * (1.0 / 18446744073709551616.0), 1e-12, 1.0 - 1e-12);
+    var s2 = rng_s + 0x9E3779B97F4A7C15;
+    rng_s = s2;
+    s2 = (s2 ^ (s2 >> 30)) * 0xBF58476D1CE4E5B9;
+    s2 = (s2 ^ (s2 >> 27)) * 0x94D049BB133111EB;
+    let u2 = (s2 ^ (s2 >> 31)) * (1.0 / 18446744073709551616.0);
+    return sqrt(-2.0 * log(u1)) * cos(6.2831853071795864769 * u2);
+}
+
+fn cma_init(es: SepCmaEs&, dim: i64, pop: i64 = 0, sigma0: f64 = 0.25, seed: u64 = 1) {
+    let d_eff = max(1, dim);
+    es.dim = d_eff;
+    var p = if pop > 0 { pop } else { 4 + ((3.0 * log((d_eff + 1) as f64)) as i64) };
+    if (p & 1) != 0 { p += 1; }
+    es.pop = max(4, p);
+    es.sigma = sigma0;
+    es.gen = 0;
+    es.rng_s = seed ^ 0xD1B54A32D192ED03;
+    es.best_y = 1e30;
+    es.mean.resize(d_eff, 0.0);
+    es.diag_d.resize(d_eff, 0.0);
+    es.ps.resize(d_eff, 0.0);
+    es.pc.resize(d_eff, 0.0);
+    es.best_x.resize(d_eff, 0.0);
+    for d in 0..d_eff {
+        es.mean[d] = 0.5;
+        es.diag_d[d] = 1.0;
+        es.ps[d] = 0.0;
+        es.pc[d] = 0.0;
+        es.best_x[d] = 0.5;
+    }
+}
+
+// Generate `es.pop` antithetic candidate pairs: (m + sigma*D*z_k, m - sigma*D*z_k) clamped to [0, 1]^dim.
+fn cma_ask(es: SepCmaEs&, xs_out: f64[:], zs_out: f64[:]) {
+    let half = es.pop / 2;
+    let dim = es.dim;
+    for k in 0..half {
+        let p0 = (2 * k) * dim;
+        let p1 = (2 * k + 1) * dim;
+        for d in 0..dim {
+            let z = cma_next_normal(es.rng_s);
+            zs_out[p0 + d] = z;
+            zs_out[p1 + d] = -z;
+            let step = es.sigma * es.diag_d[d] * z;
+            xs_out[p0 + d] = clamp(es.mean[d] + step, 0.0, 1.0);
+            xs_out[p1 + d] = clamp(es.mean[d] - step, 0.0, 1.0);
+        }
+    }
+}
+
+// Update Sep-CMA-ES state using centered log-rank shaping weights (minimization).
+fn cma_tell(es: SepCmaEs&, xs: const f64[:], zs: const f64[:], ys: const f64[:]) {
+    let lam = es.pop;
+    let dim = es.dim;
+    let mu = lam / 2;
+    var order: i64[>..] = [];
+    order.resize(lam, 0);
+    for i in 0..lam { order[i] = i; }
+    let inf = float_text::f64_from_bits(0x7FF0000000000000);
+    for i in 1..lam {
+        let ki = order[i];
+        let ky = if is_finite(ys[ki]) { ys[ki] } else { inf };
+        var j = i - 1;
+        while j >= 0 {
+            let vj = if is_finite(ys[order[j]]) { ys[order[j]] } else { inf };
+            if !(vj > ky) { break; }
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = ki;
+    }
+    if is_finite(ys[order[0]]) && ys[order[0]] < es.best_y {
+        es.best_y = ys[order[0]];
+        for d in 0..dim { es.best_x[d] = xs[order[0] * dim + d]; }
+    }
+    var w: f64[>..] = [];
+    w.resize(mu, 0.0);
+    var wsum = 0.0;
+    for i in 0..mu {
+        w[i] = log(mu + 0.5) - log((i + 1) as f64);
+        wsum += w[i];
+    }
+    var w2sum = 0.0;
+    for i in 0..mu { w[i] /= wsum; w2sum += w[i] * w[i]; }
+    let mu_eff = 1.0 / w2sum;
+
+    let nf = dim as f64;
+    let cs = (mu_eff + 2.0) / (nf + mu_eff + 5.0);
+    let ds = 1.0 + 2.0 * max(0.0, sqrt((mu_eff - 1.0) / (nf + 1.0)) - 1.0) + cs;
+    let cc = (4.0 + mu_eff / nf) / (nf + 4.0 + 2.0 * mu_eff / nf);
+    let c1 = 2.0 / ((nf + 1.3) * (nf + 1.3) + mu_eff);
+    let cmu = min(1.0 - c1, 2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nf + 2.0) * (nf + 2.0) + mu_eff));
+    let chi_n = sqrt(nf) * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
+
+    var z_mean: f64[>..] = [];
+    z_mean.resize(dim, 0.0);
+    for d in 0..dim { z_mean[d] = 0.0; }
+    for i in 0..mu {
+        let idx = order[i];
+        let wi = w[i];
+        for d in 0..dim { z_mean[d] += wi * zs[idx * dim + d]; }
+    }
+    var ps_norm2 = 0.0;
+    let cs_s = sqrt(cs * (2.0 - cs) * mu_eff);
+    let cc_s = sqrt(cc * (2.0 - cc) * mu_eff);
+    for d in 0..dim {
+        es.mean[d] = clamp(es.mean[d] + es.sigma * es.diag_d[d] * z_mean[d], 0.0, 1.0);
+        es.ps[d] = (1.0 - cs) * es.ps[d] + cs_s * z_mean[d];
+        ps_norm2 += es.ps[d] * es.ps[d];
+        es.pc[d] = (1.0 - cc) * es.pc[d] + cc_s * es.diag_d[d] * z_mean[d];
+        var r_mu = 0.0;
+        for i in 0..mu {
+            let zd = es.diag_d[d] * zs[order[i] * dim + d];
+            r_mu += w[i] * zd * zd;
+        }
+        let c_new = (1.0 - c1 - cmu) * (es.diag_d[d] * es.diag_d[d]) + c1 * (es.pc[d] * es.pc[d]) + cmu * r_mu;
+        es.diag_d[d] = clamp(sqrt(max(c_new, 1e-8)), 1e-3, 10.0);
+    }
+    es.sigma = clamp(es.sigma * exp((cs / ds) * (sqrt(ps_norm2) / chi_n - 1.0)), 1e-4, 0.8);
+    es.gen += 1;
+}

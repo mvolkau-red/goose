@@ -32,3 +32,4 @@ flow           gfork_cluster  ./packages/gfork_cluster      local
 gfork_ledger   gfork_ledger   ./packages/gfork_ledger       local
 gfork_search   gfork_search   ./packages/gfork_search       local
 gfork_tla      gfork_tla      ./packages/gfork_tla          local
+gfork_opt      gfork_opt      ./packages/gfork_opt          local
