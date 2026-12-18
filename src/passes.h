@@ -126,6 +126,7 @@ struct Z3RunConfig {
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
     unsigned z3_quake = 0;
+    string spec_lock_expected;
 };
 
 struct FormatResult {

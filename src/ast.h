@@ -3721,7 +3721,7 @@ struct Ast {
     };
     vector<DeferredEffectAssert> deferred_effect_asserts;
 
-    void SnapshotPreOptFnHashes();
+    void SnapshotPreOptFnHashes(bool force = false);
     void SaveSpecBadges() const;
 
     static bool IsGpuKernel(const SFunction *sf) {

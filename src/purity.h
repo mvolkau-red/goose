@@ -75,7 +75,7 @@ inline void ScanBodyTraps(Node *root, OnTrap &&on_trap, OnNarrow &&on_narrow) {
                 on_trap(0, "bounds", cl->line);
             else if (cl->builtin == B_ASSERT && !cl->nobc)
                 on_trap(3, "assert", cl->line);
-            else if (cl->builtin == B_ABORT)
+            else if (cl->builtin == B_ABORT || cl->builtin == B_EXIT)
                 on_trap(4, "abort", cl->line);
         } else if (auto u = Is<Unary>(n)) {
             if (u->op == T_MINUS && u->exprtype && u->exprtype->kind == TY_INT &&
@@ -393,7 +393,7 @@ struct Purity {
             if (BuiltinBlocking(c->builtin)) add_eff(EF_BLOCKING);
             if (BuiltinThread(c->builtin)) add_eff(EF_THREAD);
             if (c->builtin == B_RESUME) add_eff(EF_SUSPEND);
-            if (c->builtin == B_ABORT || (c->builtin == B_ASSERT && !c->nobc)) add_eff(EF_ABORT);
+            if (c->builtin == B_ABORT || c->builtin == B_EXIT || (c->builtin == B_ASSERT && !c->nobc)) add_eff(EF_ABORT);
             if (!BuiltinOk(c->builtin)) return cat("calls ", d.name, ", which does I/O or asks the machine");
             // The receiver of a.f(b) is the callee's object; of f(a, b), the first argument.
             auto dot = Is<Dot>(c->callee);

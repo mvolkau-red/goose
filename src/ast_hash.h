@@ -1325,8 +1325,8 @@ inline bool LoadCasVerdictBadges(const Ast &ast, int fileidx, string_view src_te
 
 namespace goose {
 
-inline void Ast::SnapshotPreOptFnHashes() {
-    if (!cas::Z3CacheEnabled() || !pre_opt_fn_hashes.empty()) return;
+inline void Ast::SnapshotPreOptFnHashes(bool force) {
+    if ((!force && !cas::Z3CacheEnabled()) || !pre_opt_fn_hashes.empty()) return;
     ast_hash::AstSemanticHasher hasher(*this);
     for (auto sf : functions) {
         if (sf && sf->line.fileidx >= 0 && !StdlibFile(sf->line.fileidx))

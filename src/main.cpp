@@ -3439,6 +3439,7 @@ int Main(int argc, char **argv) {
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     string verdict_format = "text";
     string verdict_mode;
+    string spec_lock_expected;
     string tla_spacer_file;
     string tla_prove_file;
     unsigned tla_spacer_rlimit = 2000000;
@@ -3548,6 +3549,18 @@ int Main(int argc, char **argv) {
             }
         }
         else if (arg == "--spec-audit") { verdict = true; nocgen = true; verdict_mode = "audit"; }
+        else if (arg.rfind("--spec-lock=", 0) == 0 || (arg == "--spec-lock" && i + 1 < argc)) {
+            spec_lock_expected = arg.rfind("--spec-lock=", 0) == 0 ? arg.substr(12) : string(argv[++i]);
+            bool hex_ok = spec_lock_expected.size() == 64;
+            for (char ch : spec_lock_expected)
+                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) hex_ok = false;
+            if (!hex_ok) {
+                fprintf(stderr, "--spec-lock requires a 64-char lowercase hex BLAKE3 digest, not %s\n",
+                        spec_lock_expected.c_str());
+                return 1;
+            }
+            verdict = true; nocgen = true;
+        }
         else if (arg.rfind("--format=", 0) == 0 || (arg == "--format" && i + 1 < argc)) {
             verdict_format = arg.rfind("--format=", 0) == 0 ? arg.substr(9) : string(argv[++i]);
             if (verdict_format != "text" && verdict_format != "json" && verdict_format != "sarif") {
@@ -4546,8 +4559,8 @@ int Main(int argc, char **argv) {
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) { print_stages(); return 0; }
-        // Preserve parsed function bodies when `#check` directives or resident dev daemon need them.
-        if (!ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
+        // Preserve parsed function bodies when verdict, `#check` directives, or resident dev daemon need them.
+        if (verdict || !ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
             ast.keep_parsed_bodies = true;
         auto t_tc = chrono::steady_clock::now();
         TypeCheckProgram(ast, library, nocgen);
@@ -4622,7 +4635,7 @@ int Main(int argc, char **argv) {
         }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
-        if (!noz3 || verdict || !ast.spec_badges.empty()) ast.SnapshotPreOptFnHashes();
+        if (!noz3 || verdict || !ast.spec_badges.empty()) ast.SnapshotPreOptFnHashes(verdict);
         string audit_json;
         if (audit) {
             if (verdict && verdict_format == "json") audit_json = RunAuditReportJson(ast);
@@ -4664,7 +4677,7 @@ int Main(int argc, char **argv) {
             auto t_z3 = chrono::steady_clock::now();
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs,
-                               verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake };
+                               verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake, spec_lock_expected };
             if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
             st.z3_ms = ms_since(t_z3);
         } else if (!ast.spec_badges.empty()) {
