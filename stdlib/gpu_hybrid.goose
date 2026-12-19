@@ -1214,3 +1214,15 @@ fn hash_probe_bulk_gpu(ctx: const gpu::DeviceContext&,
     st.calls += 1
     return false
 }
+
+// Stage 40C: Safe finite GPU/CPU throughput ratio (`gpu_mpms / cpu_mpms`) for unified `SmoothE` CostModel calibration.
+pure fn hybrid_gpu_speedup(st: const HybridState&) -> f64 {
+    if st.backed_off || st.cpu_mpms <= 0.0 || st.gpu_mpms <= 0.0 { return 1.0 }
+    if st.cpu_mpms != st.cpu_mpms || st.gpu_mpms != st.gpu_mpms { return 1.0 }
+    if st.cpu_mpms > 1.0e100 || st.gpu_mpms > 1.0e100 { return 1.0 }
+    let r = st.gpu_mpms / st.cpu_mpms
+    if r != r || r <= 0.0 { return 1.0 }
+    if r < 0.05 { return 0.05 }
+    if r > 100.0 { return 100.0 }
+    return r
+}

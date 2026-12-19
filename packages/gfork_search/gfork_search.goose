@@ -514,39 +514,8 @@ simd fn fastscan32_1bit_l2(fq: const FastScanQuery&, packed_blk: const u8[:],
     assert(packed_blk.len == cbytes * FASTSCAN_GROUP_SZ && metas.len >= n_vecs && dist_out.len >= n_vecs);
     assert(fq.lut32.len >= (fq.dim / 4) * 32);
 
-    let mask_lo = vsimd::splat_u8x32(15);
-    let mask_even = vsimd::u8x32 { v: [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-                                       1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0] };
-    let mask_odd  = vsimd::u8x32 { v: [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
-                                       0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1] };
     var totals: u32[32] = [0; 32];
-
-    // Outer chunk loop: `<= 256` code bytes (`<= 512` nibble groups -> `<= 30,720 <= 32,767` in `i16x16`!).
-    // For $D = 1536$ (`cbytes = 192`), this runs ONCE with zero intermediate spills!
-    var b: i64 = 0;
-    while b < cbytes {
-        var b_end = b + 256;
-        if b_end > cbytes { b_end = cbytes; }
-        var acc_even = vsimd::splat_i16x16(0);
-        var acc_odd  = vsimd::splat_i16x16(0);
-        while b < b_end {
-            let c0 = vsimd::load_u8x32(packed_blk, b * 32);
-            let c1 = vsimd::load_u8x32(packed_blk, (b + 1) * 32);
-            let lut_base = b * 64;
-            let s0 = vsimd::pshufb_u8x32(vsimd::load_u8x32(fq.lut32[..], lut_base),       c0 & mask_lo);
-            let s1 = vsimd::pshufb_u8x32(vsimd::load_u8x32(fq.lut32[..], lut_base + 32),  vsimd::shr4_u8x32(c0));
-            let s2 = vsimd::pshufb_u8x32(vsimd::load_u8x32(fq.lut32[..], lut_base + 64),  c1 & mask_lo);
-            let s3 = vsimd::pshufb_u8x32(vsimd::load_u8x32(fq.lut32[..], lut_base + 96),  vsimd::shr4_u8x32(c1));
-            let acc_u8 = (s0 + s1) + (s2 + s3);
-            acc_even = vsimd::add_i16x16(acc_even, vsimd::maddubs_u8_i8(acc_u8, mask_even));
-            acc_odd  = vsimd::add_i16x16(acc_odd,  vsimd::maddubs_u8_i8(acc_u8, mask_odd));
-            b += 2;
-        }
-        for k in 0..16 {
-            totals[k * 2]     += acc_even.v[k] as! u32;
-            totals[k * 2 + 1] += acc_odd.v[k] as! u32;
-        }
-    }
+    vsimd::fastscan32_lut4_acc(fq.lut32[..], packed_blk, cbytes, totals[..]);
 
     for vi in 0..n_vecs {
         let sum_pos_q = fq.vl * metas[vi].pop_cnt + fq.delta * totals[vi];
@@ -634,6 +603,20 @@ root struct LexicalIndex {
     ht_keys:        u64[>..]            = [], // open-addressed `(tenant_id<<32)|term_id` -> `lists` index
     ht_vals:        i32[>..]            = [],
     max_doc_id:     i64                 = 0,
+}
+
+fn lex_reset(idx: LexicalIndex&) {
+    idx.lists.clear();
+    idx.blocks.clear();
+    idx.postings.clear();
+    idx.tenant_stats.clear();
+    idx.doc_lex_len.clear();
+    idx.doc_lex_ver.clear();
+    idx.doc_lex_live.clear();
+    idx.doc_lex_tenant.clear();
+    idx.ht_keys.clear();
+    idx.ht_vals.clear();
+    idx.max_doc_id = 0;
 }
 
 pure fn lex_pair_key(tenant_id: u32, term_id: u32) -> u64 {
@@ -2266,4 +2249,118 @@ fn verify_lire_model(rep: spec::VerifyReport&) -> bool {
     let opts = spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, .. };
     spec::verify_exact<LireModel>(inits[..], actions[..], invs[..], wits[..], temps[..], opts, rep);
     return rep.ok;
+}
+
+// ============================================================================
+// Stage 40C: Single-LSN `WalLearner` Causal RYW Consumer (`OP_PUT` + `<1 ms` `OP_DEL` Revocation)
+// ============================================================================
+// Wire encoding for Search WAL values on `target_table_id`:
+//   `[tenant_id: u32le, n_dims: u32le, n_terms: u32le, vec: f32le[n_dims], terms: u32le[n_terms], impacts: u16le[n_terms]]`
+// Key is `doc_id: u32le` (exact 4 bytes, `doc_id <= MAX_WAL_DOC_ID` to bound dense vector arrays).
+const MAX_WAL_DOC_ID: u32 = 16777216;
+
+pure fn wal_f32_finite(v: f32) -> bool {
+    return v == v && v <= 1.0e30 && v >= -1.0e30;
+}
+
+fn search_publish_lsn(idx: SearchIndex&, lsn: u64) {
+    if lsn > idx.read_lsn {
+        idx.read_lsn = lsn;
+        let cur_d = atomic_snap_read(idx.dir_snap);
+        let _ = atomic_snap_publish(idx.dir_snap, DirSnap {
+            gen:          cur_d.gen + 1,
+            read_lsn:     idx.read_lsn,
+            num_clusters: idx.num_clusters,
+            live_docs:    idx.live_docs,
+        });
+    }
+}
+
+fn search_encode_wal_val(tenant_id: u32, vec: const f32[:], terms: const u32[:],
+                         impacts_u16: const u16[:], out: u8[>..]&) -> bool {
+    if vec.len <= 0 || vec.len > MAX_SEARCH_DIM || terms.len != impacts_u16.len || terms.len > 65536 { return false; }
+    for i in 0..vec.len {
+        if !wal_f32_finite(vec[i]) { return false; }
+    }
+    out.clear();
+    let hdr_bytes: i64 = 12;
+    let total = hdr_bytes + vec.len * 4 + terms.len * 6;
+    out.resize(total, 0);
+    binary::put_u32le(out[..], 0, tenant_id);
+    binary::put_u32le(out[..], 4, vec.len as! u32);
+    binary::put_u32le(out[..], 8, terms.len as! u32);
+    var off: i64 = 12;
+    for i in 0..vec.len {
+        binary::put_u32le(out[..], off, binary::bits_of_f32(vec[i]));
+        off += 4;
+    }
+    for i in 0..terms.len {
+        binary::put_u32le(out[..], off, terms[i]);
+        off += 4;
+    }
+    for i in 0..impacts_u16.len {
+        binary::put_u16le(out[..], off, impacts_u16[i]);
+        off += 2;
+    }
+    return true;
+}
+
+fn search_apply_wal_op(idx: SearchIndex&, lex: LexicalIndex&, op: u8, table_id: u8, lsn: u64,
+                       key: const u8[:], val: const u8[:], target_table_id: u8 = 2) -> bool {
+    // Idempotent replay guard: already-applied `lsn <= idx.read_lsn` is a clean no-op with 0 LSN overshoot!
+    if lsn > 0 && lsn <= idx.read_lsn { return true; }
+    if table_id != target_table_id {
+        search_publish_lsn(idx, lsn);
+        return true;
+    }
+    if key.len != 4 { return false; }
+    let doc_id = binary::u32le(key, 0);
+    if doc_id > MAX_WAL_DOC_ID { return false; }
+    let prev_lsn = idx.read_lsn;
+    if op == 2 { // OP_DEL: `<1 ms` OIDC session / document revocation!
+        if lsn > 0 { idx.read_lsn = lsn - 1; }
+        let del_ok = delete_hybrid(idx, lex, doc_id);
+        if !del_ok {
+            idx.read_lsn = prev_lsn;
+            search_publish_lsn(idx, lsn);
+        }
+        return true;
+    }
+    if op == 1 { // OP_PUT
+        if val.len < 12 { return false; }
+        let tenant_id = binary::u32le(val, 0);
+        let n_dims = binary::u32le(val, 4) as i64;
+        let n_terms = binary::u32le(val, 8) as i64;
+        if n_dims <= 0 || n_dims > MAX_SEARCH_DIM || n_terms < 0 || n_terms > 65536 { return false; }
+        if val.len != 12 + n_dims * 4 + n_terms * 6 { return false; }
+        var vec: f32[>..] = [];
+        vec.resize(n_dims, 0.0);
+        var off: i64 = 12;
+        for i in 0..n_dims {
+            let fv = binary::f32_of_bits(binary::u32le(val, off));
+            if !wal_f32_finite(fv) { return false; }
+            vec[i] = fv;
+            off += 4;
+        }
+        var terms: u32[>..] = [];
+        terms.resize(n_terms, 0);
+        for i in 0..n_terms {
+            terms[i] = binary::u32le(val, off);
+            off += 4;
+        }
+        var imps: u16[>..] = [];
+        imps.resize(n_terms, 0);
+        for i in 0..n_terms {
+            imps[i] = binary::u16le(val, off);
+            off += 2;
+        }
+        // Pre-stage `lsn - 1` so `upsert_doc` publishes `DirSnap { read_lsn: lsn }` atomically in ONE shot!
+        if lsn > 0 { idx.read_lsn = lsn - 1; }
+        if !upsert_hybrid(idx, lex, doc_id, tenant_id, vec[..], terms[..], imps[..]) {
+            idx.read_lsn = prev_lsn;
+            return false;
+        }
+        return true;
+    }
+    return false;
 }

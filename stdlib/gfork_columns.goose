@@ -568,6 +568,7 @@ root struct Table {
     chunks:      ChunkMeta[>..] = [], // flat [rg_i * schema.len + ci]
     valid_words: u64[>..]       = [], // 32 u64 words per nullable chunk (0 bytes for non-null!)
     total_rows:  i64            = 0,
+    read_lsn:    u64            = 0,  // Stage 40C: monotonic causal RYW watermark from `WalLearner`!
     // Contiguous typed slabs (zero nested heap allocations)
     i32s:       i32[>..]       = [],
     i64s:       i64[>..]       = [],
@@ -590,6 +591,7 @@ fn table_reset(tbl: Table&) {
     tbl.chunks.clear();
     tbl.valid_words.clear();
     tbl.total_rows = 0;
+    tbl.read_lsn = 0;
     tbl.i32s.clear();
     tbl.i64s.clear();
     tbl.u32s.clear();
@@ -2043,4 +2045,67 @@ fn par_soa_filter_groupby_auto(st: const SoaMorselTable&, thresh: f32,
                                out_sums: f64[>..]&, out_counts: i64[>..]&) {
     let ng = if !st.has_rows { 0 } else if st.max_grp >= 1048575 { 1048576 } else { (st.max_grp as i64) + 1 };
     par_soa_filter_groupby(st, thresh, ng, out_sums, out_counts);
+}
+
+// ============================================================================
+// Stage 40C: Shared 4-Bit FastScan Scoring & Single-LSN `WalLearner` RYW Consumer
+// ============================================================================
+// Reuses `vsimd::fastscan32_lut4_acc` (4x memory bandwidth relief over `f32` scans!).
+// Preconditions: `lut32[i] <= 60` (`4*60 <= 255`), `0 <= cbytes <= 16_777_216` even, finite `scale`/`bias`.
+simd fn fastscan32_score_u4(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64,
+                            n_vecs: i64, scale: f32, bias: f32, scores_out: f32[:]) {
+    assert(n_vecs >= 0 && n_vecs <= 32 && scores_out.len >= n_vecs);
+    assert(scale == scale && scale >= -1.0e30 && scale <= 1.0e30);
+    assert(bias == bias && bias >= -1.0e30 && bias <= 1.0e30);
+    if n_vecs == 0 { return; }
+    var totals: u32[32] = [0; 32];
+    vsimd::fastscan32_lut4_acc(lut32, packed_blk, cbytes, totals[..]);
+    for i in 0..n_vecs {
+        scores_out[i] = totals[i] * scale + bias;
+    }
+}
+
+// Encodes a 3-column analytical WAL delta row `(grp: u32, metric: f32, val: f64)` (16 B).
+fn table_encode_wal_row_u32_f32_f64(grp: u32, metric: f32, val: f64, out: u8[>..]&) {
+    out.clear();
+    out.resize(16, 0);
+    binary::put_u32le(out[..], 0, grp);
+    binary::put_u32le(out[..], 4, binary::bits_of_f32(metric));
+    binary::put_u64le(out[..], 8, binary::bits_of_f64(val));
+}
+
+// Pure-stdlib `WalLearner` RYW consumer for `Table` (matches `learner_apply_wal_chunk_with<F>` signature).
+// Appends a 1-row row-group matching a `(U32, F32, F64)` schema on `OP_PUT (1)` and advances `tbl.read_lsn`
+// monotonically on `OP_PUT` / `OP_DEL (2)` so OLTP + OLAP + Search share ONE single-LSN causal frontier!
+fn table_apply_wal_op(tbl: Table&, op: u8, table_id: u8, lsn: u64,
+                      key: const u8[:], val: const u8[:], target_table_id: u8 = 3) -> bool {
+    let _ = key.len;
+    // Idempotent replay guard: already-applied `lsn <= tbl.read_lsn` is a clean no-op!
+    if lsn > 0 && lsn <= tbl.read_lsn { return true; }
+    if table_id != target_table_id {
+        if lsn > tbl.read_lsn { tbl.read_lsn = lsn; }
+        return true;
+    }
+    if op == 2 { // OP_DEL tombstone advances RYW watermark cleanly
+        if lsn > tbl.read_lsn { tbl.read_lsn = lsn; }
+        return true;
+    }
+    if op == 1 {
+        if val.len != 16 || tbl.schema.len != 3 { return false; }
+        if tbl.schema[0].col_type != ColType.U32 ||
+           tbl.schema[1].col_type != ColType.F32 ||
+           tbl.schema[2].col_type != ColType.F64 {
+            return false;
+        }
+        let g: u32[1] = [binary::u32le(val, 0)];
+        let m: f32[1] = [binary::f32_of_bits(binary::u32le(val, 4))];
+        let v: f64[1] = [binary::f64_of_bits(binary::u64le(val, 8))];
+        push_rg_header(tbl, 1);
+        append_u32_chunk(tbl, g[..]);
+        append_f32_chunk(tbl, m[..]);
+        append_f64_chunk(tbl, v[..]);
+        if lsn > tbl.read_lsn { tbl.read_lsn = lsn; }
+        return true;
+    }
+    return false;
 }

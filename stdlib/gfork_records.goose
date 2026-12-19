@@ -1623,3 +1623,45 @@ fn check_records() {
         ct_badge_sym(owner, str("@migrate ", v_from, " -> ", v_to)[..]);
     }
 }
+
+// ============================================================================
+// Stage 40C: Shared 4-Bit AVX2 FastScan SoA Scoring Kernel (Reused from `vsimd`)
+// ============================================================================
+// Scores `n` SoA rows in 32-row transposed FastScan blocks with tag filtering (`tags[i] == want_tag`),
+// writing quantized scores for matching rows and `-1.0e30` sentinel for filtered-out rows.
+// Preconditions: `lut32[i] <= 60` (`4*60 <= 255`), `0 <= cbytes <= 16_777_216` even, finite `scale`/`bias`.
+// Returns the count of matching rows.
+simd fn filter_score_fastscan4_soa(tags: const u8[:], want_tag: u8, lut32: const u8[:],
+                                   packed_blks: const u8[:], cbytes: i64, scale: f32, bias: f32,
+                                   scores_out: f32[:]) -> i64 {
+    let n = tags.len;
+    assert(scores_out.len >= n && cbytes >= 0 && cbytes <= 16777216 && (cbytes & 1) == 0);
+    assert(scale == scale && scale >= -1.0e30 && scale <= 1.0e30);
+    assert(bias == bias && bias >= -1.0e30 && bias <= 1.0e30);
+    if n == 0 { return 0; }
+    let blk_stride = cbytes * 32;
+    let n_blks = (n + 31) / 32;
+    assert(lut32.len / 64 >= cbytes && (cbytes == 0 || packed_blks.len / blk_stride >= n_blks));
+    if cbytes > 0 {
+        for li in 0..(cbytes * 64) { assert(lut32[li] <= 60); }
+    }
+
+    var totals: u32[32] = [0; 32];
+    var hits: i64 = 0;
+    for bi in 0..n_blks {
+        let base = bi * 32;
+        var cnt = n - base;
+        if cnt > 32 { cnt = 32; }
+        let b_off = bi * blk_stride;
+        vsimd::fastscan32_lut4_acc(lut32, packed_blks[b_off..b_off + blk_stride], cbytes, totals[..]);
+        for k in 0..cnt {
+            if tags[base + k] == want_tag {
+                scores_out[base + k] = totals[k] * scale + bias;
+                hits += 1;
+            } else {
+                scores_out[base + k] = -1.0e30;
+            }
+        }
+    }
+    return hits;
+}

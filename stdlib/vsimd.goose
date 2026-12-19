@@ -544,6 +544,50 @@ ensures result >= 0 && result <= s.len {
     return cnt;
 }
 
+// Shared Stage 40C AVX2 `pshufb` + `maddubs_u8_i8` 4-bit FastScan accumulator over a transposed 32-row block.
+// Reused across `gfork_search` (RaBitQ 1-bit/4-bit), `gfork_columns` (quantized analytical scan), and `gfork_records`
+// (SoA quantized scoring) with zero duplication!
+// Preconditions (enforced by caller LUT builders such as `prepare_fastscan_query`):
+//   - `0 <= cbytes <= 16_777_216` and `cbytes` is even (`(cbytes & 1) == 0`).
+//   - Every byte in `lut32[0..cbytes*64]` is `<= 60` so 4-nibble `u8x32` sums (`4 * 60 = 240 <= 255`)
+//     never wrap and 256-byte `i16x16` chunks (`128 * 240 = 30,720 <= 32,767`) never overflow `i16`!
+simd fn fastscan32_lut4_acc(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64, totals_out: u32[:]) {
+    assert(cbytes >= 0 && cbytes <= 16777216 && (cbytes & 1) == 0);
+    assert(totals_out.len >= 32 && packed_blk.len / 32 >= cbytes && lut32.len / 64 >= cbytes);
+    for k in 0..32 { totals_out[k] = 0; }
+    if cbytes == 0 { return; }
+
+    let mask_lo = splat_u8x32(15);
+    let mask_even = u8x32 { v: [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+                                1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0] };
+    let mask_odd  = u8x32 { v: [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                                0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1] };
+    var b: i64 = 0;
+    while b < cbytes {
+        var b_end = b + 256;
+        if b_end > cbytes { b_end = cbytes; }
+        var acc_even = splat_i16x16(0);
+        var acc_odd  = splat_i16x16(0);
+        while b < b_end {
+            let c0 = load_u8x32(packed_blk, b * 32);
+            let c1 = load_u8x32(packed_blk, (b + 1) * 32);
+            let lut_base = b * 64;
+            let s0 = pshufb_u8x32(load_u8x32(lut32, lut_base),      c0 & mask_lo);
+            let s1 = pshufb_u8x32(load_u8x32(lut32, lut_base + 32), shr4_u8x32(c0));
+            let s2 = pshufb_u8x32(load_u8x32(lut32, lut_base + 64), c1 & mask_lo);
+            let s3 = pshufb_u8x32(load_u8x32(lut32, lut_base + 96), shr4_u8x32(c1));
+            let acc_u8 = (s0 + s1) + (s2 + s3);
+            acc_even = add_i16x16(acc_even, maddubs_u8_i8(acc_u8, mask_even));
+            acc_odd  = add_i16x16(acc_odd,  maddubs_u8_i8(acc_u8, mask_odd));
+            b += 2;
+        }
+        for k in 0..16 {
+            totals_out[k * 2]     += acc_even.v[k] as! u32;
+            totals_out[k * 2 + 1] += acc_odd.v[k] as! u32;
+        }
+    }
+}
+
 // Z3 QF_BV equivalence proof: carry-less multiply by `~0` equals 6-step inclusive prefix-XOR.
 pure fn verify_clmul_prefix_xor(w: u64) -> bool
 ensures result {
