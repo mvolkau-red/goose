@@ -1,6 +1,6 @@
 # Gfork Performance & Benchmark Ledger
 
-> **Status**: Authoritative **Current-State** cross-subsystem performance ledger through **Phase 39 ✅ COMPLETE** (Step 0 + Stage 39A `f9c58638` + Stage 39B `65c0553f` + `Track 39B-F*` `b1759f49` + `Track 39B-AC` `f9eecadd` + Stage 39C `44592bae`, & Phase-39-Close full Win11 + WSL2 `--release --cpu=native --lto=thin` refresh; upstream synced through `ca601a9a`).
+> **Status**: Authoritative **Current-State** cross-subsystem performance ledger through **Phase 40 ✅ COMPLETE** (Step 0 `9e8576b7` + Stage 40A `ce206d9c` + `Track 40A-Unslop-2` `7548c3ad` + Stage 40B `da0e6016` + `Track 40B-Structural` `89ffd7c1` + Stage 40C `3daff93b`; Stage 40D `gfork_decide` honestly kill-gated behind `P1` + production pull; Phase-40-Close full Win11 + WSL2 `--release --cpu=native --lto=thin` refresh; upstream synced through `ca601a9a`).
 > **Standing Maintenance Rule**: **Section 1** is the SINGLE authoritative Current-State dashboard across all subsystems. Whenever a phase affects runtime speed, throughput, latency, RSS, binary size, or compile/verification speed, **update the Section 1 tables *in-place***, append only a compact phase delta row in **Section 3 (Appendix)**, and sync **PR #1** (using full `https://github.com/mvolkau-red/goose/blob/fork/...` URLs) in the same commit on quiet, uncontended runs.
 > **Companion Guides**: [Agent Guide](agents.md) · [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Phases 37–40+ Roadmap](design/future_plan_phases37_plus.md)
 
@@ -14,7 +14,7 @@
 
 ---
 
-## 1. Current State — Unified Cross-Subsystem Benchmark Dashboard (Phase 39 ✅)
+## 1. Current State — Unified Cross-Subsystem Benchmark Dashboard (Phase 40 ✅)
 
 ### 1.1 Core Language Suite vs C++ & Safe Rust (`bench/summary.md` & Clang 21 Refresh)
 
@@ -33,7 +33,7 @@
 
 | Workload / Server (`--release --cpu=native --lto=thin`) | **Gfork Current** | **Rival / Baseline** | Speedup (`×`) | Tail `p99` & Footprint |
 | --- | ---: | ---: | ---: | --- |
-| **Plaintext H1** (`io_ring` v2, 4w WSL2, 256c) | **313,983 req/s** *(Phase 39-Close; 282k–314k)* | `fourneau-zig`: 304,826 req/s | **1.03×** (same-run `io_ring` v2) | `p99=1,464` vs `1,897 µs` (**-22.8%**); binary **2.6 vs 18 MiB (`6.9×` smaller)** |
+| **Plaintext H1** (`io_ring` v2, 4w WSL2, 256c) | **326,392 req/s** *(Phase 40-Close; 314k–326k)* | `fourneau-zig`: 304,826 req/s | **1.07×** (`io_ring` v2) | `p99=1,407` vs `1,897 µs` (**-25.8%**); binary **2.6 vs 18 MiB (`6.9×` smaller)** |
 | **Plaintext h2c** (4w WSL2, `32c × 8s`) | **524,665–532,180 req/s** | `fourneau-zig`: 466,680 req/s | **1.12–1.27×** | `p99=821` vs `969 µs` (**-15.3%**; up to **-47%**) |
 | **Catalog H1** (4w WSL2, 256c, 8.7 KB `#html`) | **159,601 req/s** *(Phase 39-Close)* | `fourneau-zig`: 80,933 req/s | **1.97×** | `p99=2,701` vs `6,103 µs` (**-55.7%**); AVX2 `LUT_HTML` + 2-tier TX slab |
 | **SSE Datastar H1** (4w WSL2, 128c, 988 B) | **250,655 req/s** *(Phase 39-Close)* | `fourneau-zig`: 163,154 req/s | **1.54–1.60×** | `p99=847` vs `1,199 µs` (**-29.4%**); `linear ChunkPort` |
@@ -51,7 +51,7 @@
 | --- | ---: | ---: | ---: | --- |
 | **`goose build --release` (`mono_obj1` `.o` CAS, WSL2)** | 12,540 ms | **995.5 ms** | **12.6×** | Monolithic `--release` `.o` cached by semantic C hash (`src/build.h`) |
 | **`goose bench` repeat (`bench1` CAS, WSL2)** | 4,668 ms | **649.2 ms** *(0 ms compile; pure bench run)* | **7.2–10.5×** | Cached `--release --cpu=native` bench binary keyed by source graph + compiler env |
-| **`goose dev --bench-edit tools/tla/tlc.goose` (WSL2 / Win)** | 3,001 ms WSL2 / 7,463 ms Win | **37.5 ms** WSL2 (`ptc=0.3, cg=0.7, cc=8.5, link=9.5`) · Win NTFS **`scan=13.9, ptc=0.2, cg=0.4 ms`** | **80.09×** WSL2 · **2.55×** faster Win NTFS scan | `ResidentDevSession` + comment-immune token-equal check + same-shard multi-fn transactional patch + `ReadDirectoryChangesW` |
+| **`goose dev --bench-edit tools/tla/tlc.goose` (WSL2 / Win)** | 3,001 ms WSL2 / 7,463 ms Win | **37.1 ms** WSL2 (`ptc=0.2, cg=0.7, cc=8.2, link=9.4`) · Win NTFS **`scan=13.9, ptc=0.2, cg=0.4 ms`** | **80.89×** WSL2 · **2.55×** faster Win NTFS scan | `ResidentDevSession` + comment-immune token-equal check + same-shard multi-fn transactional patch + `ReadDirectoryChangesW` |
 | **96k-LOC Resident Dev 1-fn Edit (WSL2 / Win)** | 1,603–2,064 ms | **45.3 ms** WSL2 / **77.1 ms** Win | **21.0×** WSL2 / **12.8×** Win | Single-spec recheck/emit + 1-shard `libtcc` link |
 | **96k-LOC warm `--fast --no-z3` (WSL2 / Win)** | Pre-27A: 2,042 ms (`426 MB`) | **633.1 ms** WSL2 (`264 MB`, `152k LOC/s`) · **651.6 ms** Win (`237 MB`) | **3.23×** faster · **1.61–1.80×** less RAM | Parallel parse/CG + zero-copy `sf->body` borrow + `LazyVec` |
 | **Incremental `goose check` (100 Z3 fns + `#check #run`, WSL2)** | 90.3 ms | **69.1 ms** *(comment/body edit; 0 Z3 re-proofs & 0 `#check` reruns)* | **1.3×** E2E (`5–30×` on heavy Z3/`#check` graphs) | `#check #run` `@decls_mask` parity + `z3fn1` pre-symexec whole-fn skip + `expect1`/`constcheck1` per-def semantic closure CAS |
@@ -145,13 +145,30 @@ All three opt-in `packages/` are **100% pure Goose** (0 `stdlib/` engine bloat, 
 | **`GforkLedger` In-Memory 8,190-Batch** (`131,040` xfrs, 128 B ABI) | **8.84 M TPS** *(peak 11.82 M)* | **6.81 M TPS** *(peak 6.95 M)* | TigerBeetle-class 128 B double-entry | `10/10` real `U128`/`U256` Z3 proofs (`<=11%` rlimit, `10/10` quake), `@spec gfork_ledger` + 1k-seed VOPR |
 | **`GforkLedger` Durable `O_DIRECT` + `fdatasync`** (`8,190`-batch WAL) | **0.613 M TPS** *(NTFS; peak 0.671 M)* | **2.33 M TPS** *(peak **2.41 M**)* | TigerBeetle single-node `>= 1 M TPS` | 4 MiB WAL/wire/VSR2 batch ceilings, zero-loss crash recovery |
 | **`GforkLedger` Durable `O_DIRECT` + BLAKE3 MMR + Ed25519** | **0.511 M TPS** *(NTFS; peak 0.601 M)* | **1.78 M TPS** *(peak **1.83 M**)* | Authenticated append-only audit log | `CompactMmr` (`1.7 KiB` RAM) + RFC 6962 inclusion/consistency + `--check-ledger` |
-| **`GforkSearch` 1-Bit RaBitQ AVX2 YMM FastScan** (`D=1536`, `208 B/vec`, 524k vecs) | **18.97 ns/vec** (`10.12 GB/s`; peak **16.81 ns / 11.43 GB/s**) | **22.59 ns/vec** (`8.50 GB/s`; peak `22.28 ns`) | `< 25 ns/vec` AVX2 `pshufb` target | `14/14` Z3 + `1/1` portable GPU kernel (`PTX` + `SPIR-V` + `WGSL`), `9/9` mutants killed |
-| **`GforkSearch` Warm Dense Top-10** (`D=1536`, 2k vecs, `nprobe=4, rescore=64`) | **0.275 ms/query** *(peak 0.267 ms)* | **0.237 ms/query** | `< 1 ms` warm IVF+RaBitQ (`0.99` recall@10) | 3-Layer CoW LIRE `@spec gfork_search_lire` + `TEMP_LEADSTO` + 500-seed multi-tenant VOPR |
-| **`GforkSearch` Quantized `u16` BMW / SIGIR-24 BMP** (`16,384` docs Top-10) | **17.12 µs** / **20.74 µs** *(peak 16.07 / 20.11 µs)* | **14.47 µs** / **17.85 µs** *(peak 14.36 / 17.77 µs)* | SQLite3 FTS5 (`~500 µs`): **`34.5×` / `28.0×` faster** | Bit-exact parity vs exhaustive BM25, strict per-tenant IDF non-interference |
+| **`GforkSearch` 1-Bit RaBitQ AVX2 YMM FastScan** (`D=1536`, `208 B/vec`, 524k vecs) | **13.68 ns/vec** (**14.03 GB/s**; `+38.6%` via shared `vsimd`!) | **21.61 ns/vec** (**8.88 GB/s**; `+4.5%`) | `< 25 ns/vec` AVX2 `pshufb` target | `14/14` Z3 + `1/1` portable GPU kernel (`PTX` + `SPIR-V` + `WGSL`), `9/9` mutants killed |
+| **`GforkSearch` Warm Dense Top-10** (`D=1536`, 2k vecs, `nprobe=4, rescore=64`) | **0.295 ms/query** *(0.267–0.295 ms)* | **0.221 ms/query** | `< 1 ms` warm IVF+RaBitQ (`0.99` recall@10) | 3-Layer CoW LIRE `@spec gfork_search_lire` + `TEMP_LEADSTO` + 500-seed multi-tenant VOPR |
+| **`GforkSearch` Quantized `u16` BMW / SIGIR-24 BMP** (`16,384` docs Top-10) | **15.18 µs** / **18.23 µs** | **13.76 µs** / **17.66 µs** | SQLite3 FTS5 (`~500 µs`): **`36.3×` / `28.3×` faster** | Bit-exact parity vs exhaustive BM25, strict per-tenant IDF non-interference |
 | **`GforkOpt` `qLogEI` Proposal** (`N=100, D=8`, 256 Sobol + coordinate polish) | **0.491 ms/ask** *(peak **0.490 ms**)* | **0.679 ms/ask** *(peak 0.667 ms)* | Target `< 0.50 ms` *(BoTorch/Ax CPU ~15–25 ms: **30–50×** faster)* | `25/25` Z3 + `28/28` quake (bit-identical Win/WSL2), `8/8` E2E, `8/8` mutants killed |
 | **`GforkOpt` Rank-1 Schur `gp_append_obs`** (`N=256 → 288`, 0 heap allocs) | **31.91 µs/tell** *(peak 30.91 µs)* | **27.42 µs/tell** *(peak **27.12 µs**)* | Target `< 50 µs` (**`1.82×`** faster than target) | 10k near-duplicate Cholesky torture (`0 NaN`, `<1e-10` outward Krawczyk), Murray `chol_vjp` |
 | **`GforkOpt` Blocked 4×4 AVX2 `chol_factor` (`N=256`)** | **1.456 ms/factor** *(peak 1.428 ms)* | **0.949 ms/factor** *(peak **0.939 ms**)* | Sub-millisecond pure-Goose FP64 `potrf` | `@verify::shadow` bit-exact `chol_dot4` & 24 B `Dual64`, 64D Joe-Kuo Sobol |
 | **`GforkOpt` Wait-Free `AtomicSnap` Propose + Rollback** | **2.70 ns/op** *(peak **2.59 ns**)* | **4.58 ns/op** *(peak 4.43 ns)* | Target `< 1,000 ns` (**`218–370×`** faster) | `linear ActuationToken`, `@spec opt_safety_ctrl` (`deadlock+coverage+TEMP_LEADSTO`), 10k Cauchy VOPR, `CVT-MAP-Elites` **`5×`** vs rand (`10` vs `2` bug niches) |
+
+### 1.10 Phase 40 Quantitative Model Checking, Adaptive Bandits/CRC, `gfork_evolve` & Anti-Slop
+
+All Phase 40 engines (`packages/gfork_prism/`, `packages/gfork_opt/{bandit,cascade}`, `packages/gfork_evolve/`) are **100% pure Goose** (0 C++ engine LOC; `goose query unslop` lives in `src/unslop*.h`). Quiet median-of-3 `--release --cpu=native --lto=thin` (`bench/phase40/bench_phase40.goose`; Stage 40D `gfork_decide` remains kill-gated behind `P1` + production pull):
+
+| Engine / Workload | **Win11 (Clang 23.1.3)** | **WSL2 (GCC 15.2.0)** | Target / Baseline | Verification & Soundness |
+| --- | ---: | ---: | ---: | --- |
+| **`gfork_prism` Exact MDP Reachability** (256-state chain, $\varepsilon=10^{-6}$, `1,587` II sweeps) | **32.41 ms** | **28.60 ms** | Zero-JVM sound MEC+OVI+II (`p=[0.4090975, 0.4090985]`) | Bit-identical outward-rounded IEEE-754 bounds Win/WSL2; 100% fail-closed `Inconclusive` |
+| **`gfork_prism` Conformal IMDP Reachability** (256-state interval MDP, $\varepsilon=10^{-6}$, `1,689` sweeps) | **120.72 ms** | **116.06 ms** | Robust `PmaxPess` (`p=[0.2371966, 0.2371975]`) | Bonferroni-corrected empirical IMDP + bidirectional `sigma*` ↔ `CVT-MAP-Elites` |
+| **`gfork_opt` `D-LinUCB` Select** (`K=4, D=4` / `K=8, D=4`) | **782.5 ns** / **1,517 ns** | **1,033 ns** / **2,056 ns** | Target `< 1 µs` (`K=4`) | Periodic clean Cholesky rebuild + outward Krawczyk PSD cert (0 drift) |
+| **`gfork_opt` `BwKRouter` Select + Update** (`K=8, M=2` latency + cost) | **55.7 ns/step** | **76.2 ns/step** | Target `< 1 µs` (**`13–18×`** faster) | Z3-proved `bwk_guard_arm` hard budget safety fallback to `safe_arm` |
+| **`gfork_opt` `CrcCalibrator` (`G=16`) / `gfork_search::ProbeGate`** | **11.05 ns/obs** / **0.54 ns/probe** | **12.16 ns/obs** / **2.31 ns/probe** | Target `~14 ns` gate (**`6–26×`** faster) | Outward-rounded Angelopoulos ICLR '24 finite-sample `E[L] <= alpha` |
+| **`gfork_evolve` `SmoothE` Analytical E-Graph Adjoint** | **0.977 µs/eval** | **0.799 µs/eval** | `< 1e-5` vs finite-diff | Exact `has_scan[cb]` parity w/ `egraph::extract_best_with`; unified `CostModel` |
+| **`gfork_evolve` Tier-B Multi-Tenant Pattern-RAG** (64 docs, 5 tenants) | **6.19 µs/query** | **6.14 µs/query** | Target `< 250 µs` (**`40×`** faster) | Dogfoods `GforkSearch` (`BMW` + `D=256` RaBitQ + `RRF`), §8.2 shields + Tier-C→A graduation |
+| **`vsimd` Shared 4-Bit AVX2 FastScan** (`32 B/vec`, 65,536 rows) | **1.80 ns/vec** (**17.79 GB/s**) | **3.91 ns/vec** (**8.19 GB/s**) | Shared across Search + Columns + Records | Also accelerated `GforkSearch` 1-bit FastScan **+38.6% Win / +4.5% WSL2** |
+| **`gfork_evolve` `U10-TempArr` Deforested Kernel** (`N=4,096`, bit-exact) | **247.9 ns** vs `1,469 ns` (**`5.93×`**) | **562.5 ns** vs `2,932 ns` (**`5.21×`**) | Law-2 + `--verdict=full --spec-lock` + `SAVI` | 6-round converged (`0 P0/P1/P2`), `7/7` mutants killed, `--comptime-pure --comptime-strict` `synth` |
+| **`goose query unslop --level=structural`** (`phase40c_evolve_verify.goose`) | **500 ms** *(0 proven findings)* | **1,532 ms** *(0 proven findings)* | 3-tier `fast` / `structural` (`U7–U10`) / `deep` | Byte-exact `fix_id` parity Win/WSL2; `Track 40B-Structural` `7/7` mutants killed |
 
 ---
 
@@ -174,6 +191,7 @@ All three opt-in `packages/` are **100% pure Goose** (0 `stdlib/` engine bloat, 
 | `bench/gfork_ledger/bench_ledger.goose` | `GforkLedger` 128 B in-memory, durable `O_DIRECT`, & BLAKE3 MMR + Ed25519 TPS | `goose build --release --cpu=native --lto=thin -o bench_ledger bench/gfork_ledger/bench_ledger.goose && ./bench_ledger` |
 | `bench/gfork_search/bench_search.goose` | `GforkSearch` 1b FastScan, warm dense IVF+RaBitQ, & `u16` BMW/BMP lexical search | `goose build --release --cpu=native --lto=thin -o bench_search bench/gfork_search/bench_search.goose && ./bench_search` |
 | `bench/gfork_opt/bench_opt.goose` | `GforkOpt` `qLogEI` ask, Schur rank-1 tell, AVX2 `potrf`, & `AtomicSnap` rollback | `goose build --release --cpu=native --lto=thin -o bench_opt bench/gfork_opt/bench_opt.goose && ./bench_opt` |
+| `bench/phase40/bench_phase40.goose` | Phase 40 `gfork_prism` MDP/IMDP, `D-LinUCB`/`BwK`/`CRC`/`ProbeGate`, `SmoothE`, Pattern-RAG, FastScan4 & `U10` deforest | `goose build --release --cpu=native --lto=thin -o bench_p40 bench/phase40/bench_phase40.goose && ./bench_p40` |
 
 ### 2.1 External Benchmark Sources, Challenges & Upstream Rivals
 
@@ -193,7 +211,7 @@ All three opt-in `packages/` are **100% pure Goose** (0 `stdlib/` engine bloat, 
 
 ---
 
-## 3. Appendix: Historical Progression & Phase Deltas (Phases 27 → 39)
+## 3. Appendix: Historical Progression & Phase Deltas (Phases 27 → 40)
 
 | Phase / Milestone | Key Performance & Velocity Progression |
 | --- | --- |
@@ -204,3 +222,4 @@ All three opt-in `packages/` are **100% pure Goose** (0 `stdlib/` engine bloat, 
 | **Phase 37-Close (`907b3001`, Perf / GPU / Perf-2 / Perf-3 / ToC)** | `$12 Server` `34,683 → 42,471 req/s` (**+22.5%**, `1.45×` top-3); AVX2 `fma_f32x8` **52.4 GB/s** (**3.99×**); `T-MAC` **17.25 GB/s** (`34.5 B 4b/s`); `blake3` Win 64K `+32.7%`; GPU 10M GroupBy8 `1.552 → 1.388 ms` (**+11.8%**); Streaming Parquet Win `136 → 93.8 ms` (**1.45×**); Win NTFS `goose dev` scan `33.7 → 13.2 ms` (**2.55×**). *(Tracked `ggrep` flat-file 640-file literal regression `43.47 ms` for Phase-38-Close fix.)* |
 | **Phase 38-Close (CAS Velocity, 5-Axiom Closure & `ggrep` Batch Fix)** | **`ggrep` flat 640-file literal `43.47 → 15.12 ms` (`2.88×` faster — now beating `rg` `1.03×` at `1.71×` less RAM!)**; **`mono_obj1` `--release` `.o` CAS `12.54 s → 0.996 s` (`12.6×`)**; **`bench1` CAS `7.2–10.5×`**; **`tla_pass1` CAS `1.9×`**; **`GforkColumns` WSL2 10M GroupBy `5.75 → 5.04 ms` (`31.76 GB/s`)**; **Streaming Parquet Win `93.8 → 85.8 ms`**; **`tla_bench` `addressed_queues` `146.8 → 140.5 ms`**; **`0.0%` hot-path regression** across GPU, SIMD, `$12 Server`, & `V1–V4` fuzzers (`7/7` + `6/6` PASS). |
 | **Phase 39-Close (`f9c58638..44592bae`, Flagship Verified Engines & F\*/AC Hardening)** | **Step 0** modular `ccache`+`lld` (`3.28 s` Win cached rebuild / `0.23 s` no-op); **`GforkLedger`** **`2.33 M TPS`** median (`2.41 M` peak) WSL2 durable `O_DIRECT` / **`1.78 M TPS`** MMR+Ed25519 / **`8.84 M TPS`** Win in-mem (`10/10` real `U128`/`U256` Z3); **`GforkSearch`** **`16.81–18.97 ns/vec`** Win FastScan (`11.43 GB/s`), **`0.237 ms`** WSL2 warm dense, **`14.47 µs` BMW / `17.85 µs` BMP** (**`34.5×`/`28.0×`** SQLite FTS5) + `gpu_wgsl`; **`Track 39B-F*` + `39B-AC`** (`admit()` closure, `rlimit`-only Z3, `--spec-lock`, `1.7 KiB` `CompactMmr`, `16/16` mutants killed); **`GforkOpt`** **`0.491 ms/ask`** Win `qLogEI`, **`27.4 µs`** WSL2 Schur rank-1, **`0.949 ms`** WSL2 `potrf`, **`2.70 ns`** `AtomicSnap` rollback, `CVT-MAP-Elites` **`5×`** vs rand (`25/25` Z3, `8/8` mutants); **HTTP Dragrace new records**: H1 `314k`, h2c `525k`, Catalog **`160k` (`1.97×` Zig)**, SSE `251k`, TLS+kTLS **`476k`** (**0% regression**). |
+| **Phase 40-Close (`9e8576b7..3daff93b`, Anti-Slop, `gfork_prism`, Adaptive Bandits/CRC & `gfork_evolve`)** | **Step 0 / 40A-Unslop-2 / 40B-Structural** (`src/unslop*.h` + `checks::anti_slop()`): 3-tier `fast`/`structural` (`U7–U10`)/`deep` Z3 anti-slop engine (`0` proven findings across all Phase 40 suites, byte-identical `fix_id` Win/WSL2, `7/7` mutants killed); **`gfork_prism`** 256-state exact MDP **`28.6 ms`** WSL2 / **`32.4 ms`** Win11 & Conformal IMDP **`116.1 ms`** / **`120.7 ms`** (bit-identical bounds); **`gfork_opt` 40B** `D-LinUCB (K=4)` **`782.5 ns`** Win, `BwKRouter` **`55.7–76.2 ns`**, `CrcCalibrator` **`11.1–12.2 ns`**, `ProbeGate` **`0.54–2.31 ns`**; **`gfork_evolve` 40C** `SmoothE` **`0.80–0.98 µs`**, Tier-B Pattern-RAG **`6.14–6.19 µs`** (**`40×`** faster than `<250 µs`), shared `vsimd` FastScan4 **`1.80 ns/vec` (`17.79 GB/s`)** speeding up `GforkSearch` 1b FastScan **+38.6% Win (`13.68 ns/vec`, `14.03 GB/s`) / +4.5% WSL2 (`21.61 ns/vec`)**, `U10` deforest **`5.21–5.93×`**, single-LSN `SharedPage<u8>` RYW + `--comptime-pure --comptime-strict` `synth` (`7/7` mutants killed); **0% regression** (new Plaintext H1 peak **`326,392 req/s`**, `p99=1,407 µs`; `goose dev` **`37.1 ms`**). Stage 40D `gfork_decide` kill-gated behind `P1` + production pull. |
