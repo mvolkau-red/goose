@@ -9,7 +9,7 @@
 //     epoch monotonicity and loop protection!
 namespace shard_router;
 
-import std, gfork_wire;
+import gfork_wire;
 
 const MAX_SHARDS: i64 = 64;
 

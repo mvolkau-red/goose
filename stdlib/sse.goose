@@ -440,9 +440,10 @@ root struct SharedStream {
     n_none:       i64                  = 0,
     n_gz:         i64                  = 0,
     n_br:         i64                  = 0,
-    n_zst:        i64                  = 0,
-    evicted:      i64                  = 0,
-    delivered:    i64                  = 0,
+    n_zst:              i64                  = 0,
+    evicted:            i64                  = 0,
+    delivered:          i64                  = 0,
+    per_frame_compress: bool                 = false, // true = independent compressed frame per broadcast (safe for late joiners!)
 }
 
 fn shared_ensure_tier(ss: SharedStream&, enc: u8) {
@@ -478,7 +479,12 @@ fn shared_dec_tier(ss: SharedStream&, enc: u8) {
 }
 
 fn shared_subscribe(ss: SharedStream&, accept_encoding: const u8[:], cap_bytes: i64 = 65536) -> i64, u8 {
-    let enc = http::negotiate_encoding(accept_encoding);
+    var enc = http::negotiate_encoding(accept_encoding);
+    // RFC 7932 Brotli forbids concatenating independent ISLAST frames on an HTTP stream;
+    // in `per_frame_compress` mode fall back to RFC-concatenable zstd -> gzip -> identity!
+    if ss.per_frame_compress && enc == http::ENC_BR {
+        enc = http::negotiate_encoding(str(accept_encoding, ", br;q=0"));
+    }
     shared_ensure_tier(ss, enc);
     // Reuse a freed/evicted slot via `live_bits` first (`~m` has a 1-bit for any free slot).
     var slot: i64 = -1;
@@ -546,18 +552,30 @@ fn shared_compress_tiers(ss: SharedStream&, raw_sse: const u8[:], lsn: u64) {
     ss.br_frame.clear();
     ss.gz_frame.clear();
     if ss.n_zst > 0 {
-        shared_ensure_tier(ss, http::ENC_ZSTD);
-        zstd::zstd_stream_push_flush(ss.zst, raw_sse, ss.zst_frame);
+        if ss.per_frame_compress {
+            zstd::compress(raw_sse, ss.zst_frame);
+        } else {
+            shared_ensure_tier(ss, http::ENC_ZSTD);
+            zstd::zstd_stream_push_flush(ss.zst, raw_sse, ss.zst_frame);
+        }
         ss.zst_bytes += ss.zst_frame.len;
     }
     if ss.n_br > 0 {
-        shared_ensure_tier(ss, http::ENC_BR);
-        brotli::brotli_stream_push_flush(ss.br, raw_sse, ss.br_frame);
+        if ss.per_frame_compress {
+            brotli::compress(raw_sse, ss.br_frame);
+        } else {
+            shared_ensure_tier(ss, http::ENC_BR);
+            brotli::brotli_stream_push_flush(ss.br, raw_sse, ss.br_frame);
+        }
         ss.br_bytes += ss.br_frame.len;
     }
     if ss.n_gz > 0 {
-        shared_ensure_tier(ss, http::ENC_GZIP);
-        gzip::gzip_stream_push_flush(ss.gz, raw_sse, ss.gz_frame);
+        if ss.per_frame_compress {
+            gzip::compress(raw_sse, ss.gz_frame);
+        } else {
+            shared_ensure_tier(ss, http::ENC_GZIP);
+            gzip::gzip_stream_push_flush(ss.gz, raw_sse, ss.gz_frame);
+        }
         ss.gz_bytes += ss.gz_frame.len;
     }
     ss.raw_bytes += raw_sse.len;
@@ -693,4 +711,52 @@ fn shared_broadcast_with<F>(ss: SharedStream&, proof: SharedViewProof, raw_sse: 
 
 pure fn shared_active_count(ss: const SharedStream&) -> i64 {
     return ss.n_none + ss.n_gz + ss.n_br + ss.n_zst;
+}
+
+const SHARED_SSE_MAGIC:     u32 = 0x45535347; // "GSSE" tag disambiguating SSE frames from "GWAL" SharedPages
+const SHARED_SSE_HDR_BYTES: i64 = 8;          // `[magic:4][raw_len:4][raw_sse...]`
+
+#if TARGET_OS != "wasi" {
+// Cross-worker zero-copy `SharedPage<u8>` fan-out: freezes `"GSSE"`-tagged `raw_sse` ONCE and delivers
+// O(1) refcount clones to every target worker thread mailbox via `shared_mput` (requires `SharedViewProof`!).
+fn shared_broadcast_workers(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8[:],
+                            worker_tids: const i64[:], lsn: u64 = 0) -> i64 {
+    let _ = proof;
+    if raw_sse.len == 0 || raw_sse.len > 0x7FFFFFFF || worker_tids.len == 0 { return 0; }
+    var framed: u8[>..] = [];
+    framed.resize(SHARED_SSE_HDR_BYTES, 0);
+    store_le32(framed[..], 0, SHARED_SSE_MAGIC);
+    store_le32(framed[..], 4, raw_sse.len as u32);
+    framed.append(raw_sse);
+    let sp, ok = shared_freeze_bytes(framed[..]);
+    defer shared_release(sp);
+    if !ok { return 0; }
+    var sent: i64 = 0;
+    for tid in worker_tids {
+        let cl = shared_clone(sp);
+        if shared_bytes(cl) == 0 {
+            shared_release(cl);
+            continue;
+        }
+        if shared_mput(tid, cl) { sent += 1; }
+    }
+    ss.raw_bytes += raw_sse.len;
+    ss.frames_sent += 1;
+    if lsn > ss.last_lsn { ss.last_lsn = lsn; }
+    return sent;
+}
+
+// Validates and extracts a `"GSSE"`-tagged worker `SharedPage<u8>` frame into `out` (rejects `"GWAL"` cleanly!).
+fn shared_read_worker_frame(page: const SharedPage<u8>&, out: u8[>..]&) -> bool {
+    out.clear();
+    let nb = shared_bytes(page);
+    if nb < SHARED_SSE_HDR_BYTES { return false; }
+    var hdr: u8[8] = [0; 8];
+    if !shared_read_bytes(page, 0, hdr[..]) { return false; }
+    let magic = load_le32(hdr[..], 0);
+    let plen = load_le32(hdr[..], 4) as i64;
+    if magic != SHARED_SSE_MAGIC || plen <= 0 || plen > nb - SHARED_SSE_HDR_BYTES { return false; }
+    out.resize(plen, 0);
+    return shared_read_bytes(page, SHARED_SSE_HDR_BYTES, out[..]);
+}
 }

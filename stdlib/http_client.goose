@@ -444,12 +444,15 @@ struct RequestOpts {
 }
 
 root struct Response {
-    ok:        bool    = false,
-    status:    i64     = 0,
-    err:       u8[>..] = [],
-    headers:   u8[>..] = [],
-    body:      u8[>..] = [],
-    final_url: u8[>..] = [],
+    ok:            bool    = false,
+    transport_err: bool    = false, // true ONLY on transient network/socket/TLS failures (safe to retry); false on local validation/SSRF!
+    status:        i64     = 0,
+    ttfb_ms:       i64     = 0,
+    total_ms:      i64     = 0,
+    err:           u8[>..] = [],
+    headers:       u8[>..] = [],
+    body:          u8[>..] = [],
+    final_url:     u8[>..] = [],
 }
 
 // RFC 9110 §5.6.2 token characters (method names and header field names).
@@ -869,7 +872,10 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                   opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
                   is_cross_origin_redir: bool, method_rewritten_get: bool, resp: Response&) {
     resp.ok = false;
+    resp.transport_err = false;
     resp.status = 0;
+    resp.ttfb_ms = 0;
+    resp.total_ms = 0;
     resp.err.clear();
     resp.headers.clear();
     resp.body.clear();
@@ -899,6 +905,7 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
     else { req.append(pu.host[..]); }
     let def_port = if pu.is_https { 443 } else { 80 };
     if pu.port != def_port { req.push(':'); format(req, pu.port); }
+    // `send_http_once` always closes its ephemeral socket on return; never advertise keep-alive without a pool!
     req.append("\r\nConnection: close\r\nUser-Agent: gfork-http/1.0\r\n");
 
     var has_traceparent = false;
@@ -945,6 +952,7 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
     // Resolve DNS through TTL cache and validate EVERY resolved IP BEFORE connect() (defeats DNS rebinding!).
     var ips_buf: u8[>..] = [];
     if !dns_resolve_cached(cache, pu.host[..], now0, ips_buf) {
+        resp.transport_err = true;
         resp.err.append("DNS resolution failed");
         return;
     }
@@ -974,7 +982,7 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
         cp = if e < ips_buf.len { e + 1 } else { e };
         if cand.len == 0 { continue; }
         let rem0 = remaining_ms(ctx, now_mono());
-        if rem0 <= 0 { resp.err.append("deadline exceeded before connect"); return; }
+        if rem0 <= 0 { resp.transport_err = true; resp.err.append("deadline exceeded before connect"); return; }
         let s_try, ok_try = tcp::connect(cand, pu.port, rem0);
         if ok_try {
             sock = s_try;
@@ -982,25 +990,30 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
             break;
         }
     }
-    if !ok_conn { resp.err.append("TCP connect failed"); return; }
+    if !ok_conn { resp.transport_err = true; resp.err.append("TCP connect failed"); return; }
     defer { let _ = tcp::close(sock); }
 
     var raw_resp: u8[>..] = [];
     var rframe = RecvFraming {};
     var tls_premature_eof = false;
+    let t_send = now_mono();
+    var saw_first_byte = false;
+    var t_first = t_send;
     if !pu.is_https {
         let rem1 = remaining_ms(ctx, now_mono());
         if rem1 <= 0 || !tcp::send(sock, req[..], rem1) {
+            resp.transport_err = true;
             resp.err.append("HTTP send failed");
             return;
         }
         loop {
             if recv_framing_advance(rframe, raw_resp[..], method, max_body) { break; }
             let rem = remaining_ms(ctx, now_mono());
-            if rem <= 0 { resp.err.append("HTTP read deadline exceeded"); return; }
+            if rem <= 0 { resp.transport_err = true; resp.err.append("HTTP read deadline exceeded"); return; }
             let n = tcp::recv(sock, raw_resp, rem);
             if n == 0 { break; }
-            if n < 0 { resp.err.append("HTTP recv failed"); return; }
+            if n < 0 { resp.transport_err = true; resp.err.append("HTTP recv failed"); return; }
+            if !saw_first_byte { saw_first_byte = true; t_first = now_mono(); }
             if raw_resp.len > max_wire {
                 resp.err.append("response exceeded max_response_bytes");
                 return;
@@ -1020,15 +1033,15 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
         var rx_tmp: u8[>..] = [];
         loop {
             let rem = remaining_ms(ctx, now_mono());
-            if rem <= 0 { resp.err.append("TLS handshake deadline exceeded"); return; }
+            if rem <= 0 { resp.transport_err = true; resp.err.append("TLS handshake deadline exceeded"); return; }
             let hr = tls_crypto::conn_handshake(tconn);
             let _, fok = tls_flush_out(sock, tconn, rem);
-            if !fok { resp.err.append("TLS handshake send failed"); return; }
+            if !fok { resp.transport_err = true; resp.err.append("TLS handshake send failed"); return; }
             if hr == 1 { break; }
             if hr < 0 { resp.err.append("TLS handshake failed"); return; }
             rx_tmp.clear();
             let n = tcp::recv(sock, rx_tmp, rem);
-            if n <= 0 { resp.err.append("TLS handshake peer EOF/error"); return; }
+            if n <= 0 { resp.transport_err = true; resp.err.append("TLS handshake peer EOF/error"); return; }
             if tls_crypto::conn_feed_net(tconn, rx_tmp[..]) < 0 {
                 resp.err.append("TLS feed_net failed");
                 return;
@@ -1039,10 +1052,10 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
         var sent: i64 = 0;
         while sent < req.len {
             let rem = remaining_ms(ctx, now_mono());
-            if rem <= 0 { resp.err.append("TLS write deadline exceeded"); return; }
+            if rem <= 0 { resp.transport_err = true; resp.err.append("TLS write deadline exceeded"); return; }
             let w = tls_crypto::conn_write_app(tconn, req[sent..]);
             let flushed, fok = tls_flush_out(sock, tconn, rem);
-            if !fok { resp.err.append("TLS cipher send failed"); return; }
+            if !fok { resp.transport_err = true; resp.err.append("TLS cipher send failed"); return; }
             if w > 0 {
                 sent += w;
                 continue;
@@ -1051,7 +1064,7 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                 if flushed > 0 { continue; }
                 rx_tmp.clear();
                 let n = tcp::recv(sock, rx_tmp, rem);
-                if n <= 0 { resp.err.append("TLS peer closed during write"); return; }
+                if n <= 0 { resp.transport_err = true; resp.err.append("TLS peer closed during write"); return; }
                 if tls_crypto::conn_feed_net(tconn, rx_tmp[..]) < 0 {
                     resp.err.append("TLS feed_net failed during write");
                     return;
@@ -1066,9 +1079,10 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
         loop {
             if recv_framing_advance(rframe, raw_resp[..], method, max_body) { break; }
             let rem = remaining_ms(ctx, now_mono());
-            if rem <= 0 { resp.err.append("TLS read deadline exceeded"); return; }
+            if rem <= 0 { resp.transport_err = true; resp.err.append("TLS read deadline exceeded"); return; }
             let r = tls_crypto::conn_read_app(tconn, raw_resp, 65536);
             if r > 0 {
+                if !saw_first_byte { saw_first_byte = true; t_first = now_mono(); }
                 if raw_resp.len > max_wire {
                     resp.err.append("response exceeded max_response_bytes");
                     return;
@@ -1078,7 +1092,7 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
             if r == 0 { break; } // Authenticated TLS close_notify.
             if r == -2 {
                 let flushed, fok = tls_flush_out(sock, tconn, rem);
-                if !fok { resp.err.append("TLS flush failed during read"); return; }
+                if !fok { resp.transport_err = true; resp.err.append("TLS flush failed during read"); return; }
                 if flushed > 0 { continue; }
                 rx_tmp.clear();
                 let n = tcp::recv(sock, rx_tmp, rem);
@@ -1086,7 +1100,7 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                     tls_premature_eof = true;
                     break;
                 }
-                if n < 0 { resp.err.append("TLS recv failed"); return; }
+                if n < 0 { resp.transport_err = true; resp.err.append("TLS recv failed"); return; }
                 if tls_crypto::conn_feed_net(tconn, rx_tmp[..]) < 0 {
                     resp.err.append("TLS feed_net failed");
                     return;
@@ -1117,6 +1131,9 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
     if fi.hdr_start < fi.hdr_end - 4 {
         resp.headers.append(raw_resp[fi.hdr_start..fi.hdr_end - 4]);
     }
+    let t_done = now_mono();
+    resp.ttfb_ms = if saw_first_byte { max(0, time::mono_elapsed_ms(t_first, t_send)) } else { max(0, time::mono_elapsed_ms(t_done, t_send)) };
+    resp.total_ms = max(0, time::mono_elapsed_ms(t_done, t_send));
     if fi.bodyless {
         resp.ok = true;
         return;

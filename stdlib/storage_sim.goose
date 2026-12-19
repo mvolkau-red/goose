@@ -1296,18 +1296,20 @@ struct SimS3Faults {
 }
 
 struct SimS3Entry {
-    alive:    bool = false,
-    k_off:    i64  = 0,
-    k_len:    i64  = 0,
-    v_off:    i64  = 0,
-    v_len:    i64  = 0,
-    etag_ver: u64  = 0,
+    alive:             bool = false,
+    k_off:             i64  = 0,
+    k_len:             i64  = 0,
+    v_off:             i64  = 0,
+    v_len:             i64  = 0,
+    etag_ver:          u64  = 0,
+    last_modified_sec: i64  = 0,
 }
 
 root struct SimS3 {
     faults:                SimS3Faults        = SimS3Faults {},
     clock:                 sim::SimFaultClock = sim::SimFaultClock {},
     next_etag:             u64                = 1,
+    now_sec:               i64                = 0,
     gets:                  i64                = 0,
     puts:                  i64                = 0,
     dels:                  i64                = 0,
@@ -1325,6 +1327,7 @@ fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {}) 
     st.faults = faults;
     sim::fault_clock_init(st.clock, seed);
     st.next_etag = 1;
+    st.now_sec = 0;
     st.gets = 0;
     st.puts = 0;
     st.dels = 0;
@@ -1376,12 +1379,14 @@ fn sim_s3_store_commit(st: SimS3&, idx: i64, key: const u8[:], data: const u8[:]
         st.entries[slot].v_off = voff;
         st.entries[slot].v_len = data.len;
         st.entries[slot].etag_ver = ver;
+        st.entries[slot].last_modified_sec = st.now_sec;
     } else {
         let koff = st.arena.len;
         st.arena.append(key);
         st.entries.push(SimS3Entry {
             alive: true, k_off: koff, k_len: key.len,
             v_off: voff, v_len: data.len, etag_ver: ver,
+            last_modified_sec: st.now_sec,
         });
     }
     return ver;
@@ -1524,4 +1529,10 @@ fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&
         }
     }
     return true;
+}
+
+fn ::obj_mtime(st: storage_sim::SimS3&, key: const u8[:]) -> i64 {
+    let idx = storage_sim::sim_s3_find(st, key);
+    if idx < 0 { return -1; }
+    return st.entries[idx].last_modified_sec;
 }

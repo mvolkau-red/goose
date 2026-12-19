@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, ilp, sse, crypto, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
+import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, sim, storage_sim, gfork_core, crypto, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
 
 namespace web_rt;
 
@@ -15,7 +15,11 @@ const SLOWLORIS_TIMEOUT_SEC: u32 = 10;
 const IDLE_TIMEOUT_SEC:      u32 = 60;
 const H2_MAX_PENDING_BYTES:  i64 = 262144; // 256 KiB per-connection outbound H2 DATA cap
 
-// Cache-dense connection slot (53 bytes <= 64-byte L1 cache line).
+const CONN_HTTP: u8 = 0;
+const CONN_SSE:  u8 = 1;
+const CONN_WS:   u8 = 2;
+
+// Cache-dense connection slot (<= 64-byte L1 cache line).
 struct ConnSlot {
     fd:          i64  = -1,
     gen:         i64  = 0,
@@ -25,7 +29,9 @@ struct ConnSlot {
     h2_idx:      i32  = -1,
     h2_d_idx:    i32  = -1,
     in_flight:   i32  = 0,
+    push_slot:   i32  = -1, // Active `sse::SharedStream` / WS push subscriber slot (-1 if none)
     last_rx_sec: u32  = 0,
+    conn_mode:   u8   = 0,  // 0=HTTP, 1=SSE, 2=WS
     is_h2:       bool = false,
     h2_ready:    bool = false,
     seen_data:   bool = false,
@@ -344,6 +350,311 @@ struct PendingWrite {
 const DB_SQLITE: i64 = 0;
 const DB_GFORK:  i64 = 1;
 const DB_SHADOW: i64 = 2;
+
+// ---- Stage 41A: Multi-Core `DB_GFORK` Single-Writer + `SharedPage<u8>` CQRS Read Replica ----
+struct GforkWriteReq {
+    reply_tid: i64     = -2, // -2 = no reply; -1 = main thread; >=0 = worker thread
+    wake_ring: i64     = -1,
+    tag:       i64     = 0,
+    op:        u8      = gfork_core::OP_PUT,
+    table_id:  u8      = 1,
+    k_len:     i32     = 0,
+    v_len:     i32     = 0,
+    key:       u8[128] = [0; 128],
+    val:       u8[512] = [0; 512],
+}
+
+struct GforkWriteAck {
+    tag: i64  = 0,
+    lsn: u64  = 0,
+    ok:  bool = false,
+}
+
+root struct GforkReadReplica {
+    applied_lsn:   u64                     = 0,
+    wal_base_lsn:  u64                     = 0,
+    wal_pos:       i64                     = 0,
+    wal_crc:       u32                     = 0,
+    pages_drained: i64                     = 0,
+    frames_applied: i64                    = 0,
+    arena:         u8[>..]                 = [],
+    recs:          gfork_core::KvRec[>..]  = [],
+    buckets:       dictionary<u64, i64>    = dictionary<u64, i64> {},
+}
+
+// Consumes one frozen `"GWAL"` `SharedPage<u8>` delta into a worker-local CQRS read replica:
+// zero-alloc two-pass scan validates CRC32C chain & strict monotonic LSN BEFORE advancing `applied_lsn`!
+fn gfork_replica_apply_page(rep: GforkReadReplica&, page: linear SharedPage<u8>) -> bool, i64 {
+    defer shared_release(page);
+    let nbytes = shared_bytes(page);
+    if nbytes < gfork_core::SHARED_WAL_HDR_BYTES { return false, 0; }
+    var hdr: u8[28] = [0; 28];
+    if !shared_read_bytes(page, 0, hdr[..]) { return false, 0; }
+    if binary::u32le(hdr[..], 0) != gfork_core::SHARED_WAL_MAGIC { return false, 0; }
+    let base_lsn = binary::u64le(hdr[..], 4);
+    let start_u  = binary::u64le(hdr[..], 12);
+    let pay_u    = binary::u64le(hdr[..], 20);
+    if start_u > 0x7FFFFFFFFFFFFFFF || pay_u == 0 || pay_u > ((nbytes - gfork_core::SHARED_WAL_HDR_BYTES) as! u64) {
+        return false, 0;
+    }
+    let start_pos = start_u as! i64;
+    let pay_len   = pay_u as! i64;
+    var chk_base = rep.wal_base_lsn;
+    var chk_pos = rep.wal_pos;
+    var chk_crc = rep.wal_crc;
+    if base_lsn < chk_base { return true, 0; }
+    if base_lsn != chk_base {
+        if rep.applied_lsn < base_lsn { return false, 0; }
+        chk_base = base_lsn;
+        chk_pos = 0;
+        chk_crc = 0;
+    }
+    var skip: i64 = 0;
+    if start_pos != chk_pos {
+        if base_lsn == chk_base && start_pos >= 0 && start_pos < chk_pos {
+            let s_off = chk_pos - start_pos;
+            if pay_len <= s_off { return true, 0; }
+            skip = s_off;
+        } else {
+            return false, 0;
+        }
+    }
+    var chunk: u8[>..] = [];
+    chunk.resize(pay_len, 0);
+    if !shared_read_bytes(page, gfork_core::SHARED_WAL_HDR_BYTES, chunk[..]) { return false, 0; }
+
+    // Pass 1 (zero temp vectors!): verify every frame's CRC32C chain, contiguity, and `U64_MAX` overflow!
+    var v_off = skip;
+    var v_crc = chk_crc;
+    var v_lsn = rep.applied_lsn;
+    var prev_lsn: u64 = 0;
+    var has_prev = false;
+    while v_off < pay_len {
+        let fr = gfork_core::decode_wal_frame(chunk[v_off..], v_crc);
+        if !fr.ok || fr.total_len <= 0 || fr.total_len > pay_len - v_off { return false, 0; }
+        if has_prev && (prev_lsn == gfork_core::U64_MAX || fr.lsn != prev_lsn + 1) { return false, 0; }
+        if fr.lsn > v_lsn {
+            if v_lsn == gfork_core::U64_MAX || fr.lsn != v_lsn + 1 { return false, 0; }
+            v_lsn = fr.lsn;
+        }
+        prev_lsn = fr.lsn;
+        has_prev = true;
+        v_crc = fr.frame_crc;
+        v_off += fr.total_len;
+    }
+
+    // Pass 2: apply all pre-validated frames in-place, advancing `applied_lsn` strictly AFTER each apply.
+    rep.wal_base_lsn = chk_base;
+    rep.wal_pos = chk_pos;
+    rep.wal_crc = chk_crc;
+    var applied: i64 = 0;
+    var a_off = skip;
+    var a_crc = chk_crc;
+    while a_off < pay_len {
+        let fr = gfork_core::decode_wal_frame(chunk[a_off..], a_crc);
+        if fr.lsn > rep.applied_lsn {
+            if fr.table_id < gfork_core::STREAM_TABLE_ID &&
+               (fr.op == gfork_core::OP_PUT || fr.op == gfork_core::OP_DEL) {
+                let ko = a_off + gfork_core::WAL_REC_HDR;
+                let ke = ko + fr.key_len;
+                let ve = a_off + fr.total_len;
+                let _ = gfork_core::arena_index_put(rep.buckets, rep.recs, rep.arena,
+                                                    fr.table_id, fr.op == gfork_core::OP_DEL, fr.lsn, 0, 0,
+                                                    chunk[ko..ke], chunk[ke..ve], true);
+            }
+            rep.applied_lsn = fr.lsn;
+            rep.frames_applied += 1;
+            applied += 1;
+        }
+        a_crc = fr.frame_crc;
+        rep.wal_crc = fr.frame_crc;
+        rep.wal_pos += fr.total_len;
+        a_off += fr.total_len;
+    }
+    rep.pages_drained += 1;
+    return true, applied;
+}
+
+#if TARGET_OS != "wasi" {
+fn gfork_replica_drain(rep: GforkReadReplica&, max_pages: i64 = 64) -> i64 {
+    var total: i64 = 0;
+    let lim = if max_pages < 1 { 1 } else { max_pages };
+    for _ in 0..lim {
+        let pg, ok = shared_mpoll<u8>();
+        if !ok {
+            shared_release(pg);
+            break;
+        }
+        let ok_a, n = gfork_replica_apply_page(rep, pg);
+        if !ok_a { break; }
+        total += n;
+    }
+    return total;
+}
+
+// Single-writer `GforkCore` actor step: validates user table IDs (`1..60`, blocking internal stream/2PC/cursor
+// tables!), auto-rotates WAL if needed, commits ONE WAL batch (publishing `"GWAL"` SharedPage + wake), and acks.
+fn gfork_writer_step<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, max_batch: i64 = 64) -> i64 {
+    let lim = clamp(max_batch, 1, gfork_core::WORKER_RING_CAP);
+    var reqs: GforkWriteReq[>..] = [];
+    var cur_used: i64 = gfork_core::WAL_PAGE_HDR;
+    var wal_need: i64 = 0;
+    for _ in 0..lim {
+        let req, got = mpoll<GforkWriteReq>();
+        if !got { break; }
+        let valid_op = req.op == gfork_core::OP_PUT || req.op == gfork_core::OP_DEL;
+        let valid_tid = req.table_id >= 1 && req.table_id < gfork_core::STREAM_TABLE_ID;
+        if !valid_op || !valid_tid {
+            if req.reply_tid >= -1 { let _ = mput(req.reply_tid, GforkWriteAck { tag: req.tag, lsn: 0, ok: false }); }
+            if req.wake_ring > 0 { io_ring::wake(req.wake_ring); }
+            continue;
+        }
+        let kl = clamp(req.k_len as i64, 0, 128);
+        let vl = if req.op == gfork_core::OP_DEL { 0 } else { clamp(req.v_len as i64, 0, 512) };
+        let fbytes = gfork_core::WAL_REC_HDR + kl + vl;
+        if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + fbytes > gfork_core::PAGE_SIZE {
+            wal_need += gfork_core::align_page_up(cur_used);
+            cur_used = gfork_core::WAL_PAGE_HDR;
+        }
+        cur_used += fbytes;
+        reqs.push(req);
+    }
+    if reqs.len == 0 { return 0; }
+    if cur_used > gfork_core::WAL_PAGE_HDR {
+        wal_need += gfork_core::align_page_up(cur_used);
+    }
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if (core.wal_tail_off as i64) + wal_need > wal_cap {
+        gfork_core::freeze_warm(core);
+        if !gfork_core::flush_cold(core, dev, s) || !gfork_core::rotate_wal(core, dev, s) {
+            for rq in reqs {
+                if rq.reply_tid >= -1 { let _ = mput(rq.reply_tid, GforkWriteAck { tag: rq.tag, lsn: 0, ok: false }); }
+                if rq.wake_ring > 0 { io_ring::wake(rq.wake_ring); }
+            }
+            return 0;
+        }
+    }
+    var enq: GforkWriteReq[>..] = [];
+    for req in reqs {
+        let kl = clamp(req.k_len as i64, 0, 128);
+        let vl = clamp(req.v_len as i64, 0, 512);
+        let enq_ok = if req.op == gfork_core::OP_DEL {
+            gfork_core::enqueue_del(core, 0, req.table_id, req.key[..kl], 0)
+        } else {
+            gfork_core::enqueue_put(core, 0, req.table_id, req.key[..kl], req.val[..vl], 0)
+        };
+        if !enq_ok {
+            if req.reply_tid >= -1 { let _ = mput(req.reply_tid, GforkWriteAck { tag: req.tag, lsn: 0, ok: false }); }
+            if req.wake_ring > 0 { io_ring::wake(req.wake_ring); }
+            continue;
+        }
+        enq.push(req);
+    }
+    if enq.len == 0 { return 0; }
+    let cr = gfork_core::commit_batch(core, dev, s);
+    for i in 0..enq.len {
+        let rq = enq[i];
+        let lsn = if cr.ok { cr.first_lsn + (i as u64) } else { 0 };
+        if rq.reply_tid >= -1 {
+            let _ = mput(rq.reply_tid, GforkWriteAck { tag: rq.tag, lsn: lsn, ok: cr.ok });
+        }
+        if rq.wake_ring > 0 { io_ring::wake(rq.wake_ring); }
+    }
+    return enq.len;
+}
+}
+
+// Causal RYW lookup on a worker-local `GforkReadReplica`: returns `(found, fresh)`.
+fn gfork_replica_get_ryw(rep: GforkReadReplica&, table_id: u8, key: const u8[:],
+                         min_lsn: u64, out: u8[>..]&) -> bool, bool {
+    out.clear();
+    if rep.applied_lsn < min_lsn { return false, false; }
+    let idx = gfork_core::arena_index_find(rep.buckets, rep.recs[..], rep.arena[..], table_id, key, false);
+    if idx < 0 { return false, true; }
+    let rec = rep.recs[idx];
+    if rec.deleted { return false, true; }
+    out.append(rep.arena[rec.v_off..rec.v_off + rec.v_len]);
+    return true, true;
+}
+
+// ---- Stage 41A: RFC 6455 §4.2.1 WebSocket Upgrade & Credit-Paced SharedPage Push ----
+pure fn contains_token_ci(hdr_val: const u8[:], tok: const u8[:]) -> bool {
+    if tok.len == 0 || tok.len > hdr_val.len { return false; }
+    var p: i64 = 0;
+    while p < hdr_val.len {
+        while p < hdr_val.len && (hdr_val[p] == ' ' || hdr_val[p] == '\t' || hdr_val[p] == ',') { p += 1; }
+        var e = p;
+        while e < hdr_val.len && hdr_val[e] != ',' { e += 1; }
+        var te = e;
+        while te > p && (hdr_val[te - 1] == ' ' || hdr_val[te - 1] == '\t') { te -= 1; }
+        if te - p == tok.len && eq_ignore_ascii_case(hdr_val[p..te], tok) { return true; }
+        p = e + 1;
+    }
+    return false;
+}
+
+pure fn valid_ws_key_b64(k: const u8[:]) -> bool {
+    // RFC 6455 §4.2.1: 16-byte nonce Base64-encoded is ALWAYS 24 chars ending in "==".
+    if k.len != 24 || k[22] != '=' || k[23] != '=' { return false; }
+    for i in 0..22 {
+        let c = k[i];
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '+' || c == '/';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+fn ws_try_upgrade(req_buf: const u8[:], req: const http::Req&, wbuf: u8[>..]&) -> bool {
+    // Enforce RFC 6455 §4.2.1: GET method + Connection: Upgrade + Upgrade: websocket + 24-char Base64 key!
+    if req.method_off < 0 || req.method_len != 3 || req.method_off + 3 > req_buf.len ||
+       req_buf[req.method_off..req.method_off + 3] != "GET" {
+        return false;
+    }
+    let up_bit = (1 as u32) << (http::KH_UPGRADE as! u32);
+    let conn_bit = (1 as u32) << (http::KH_CONNECTION as! u32);
+    let key_bit = (1 as u32) << (http::KH_SEC_WS_KEY as! u32);
+    if (req.kh_mask & up_bit) == 0 || (req.kh_mask & conn_bit) == 0 || (req.kh_mask & key_bit) == 0 {
+        return false;
+    }
+    let up_off = req.kh_off[http::KH_UPGRADE] as i64;
+    let up_len = req.kh_len[http::KH_UPGRADE] as i64;
+    let cn_off = req.kh_off[http::KH_CONNECTION] as i64;
+    let cn_len = req.kh_len[http::KH_CONNECTION] as i64;
+    let k_off = req.kh_off[http::KH_SEC_WS_KEY] as i64;
+    let k_len = req.kh_len[http::KH_SEC_WS_KEY] as i64;
+    if up_off < 0 || up_len <= 0 || up_off + up_len > req_buf.len { return false; }
+    if cn_off < 0 || cn_len <= 0 || cn_off + cn_len > req_buf.len { return false; }
+    if k_off < 0 || k_len != 24 || k_off + k_len > req_buf.len { return false; }
+    if !contains_token_ci(req_buf[up_off..up_off + up_len], "websocket") { return false; }
+    if !contains_token_ci(req_buf[cn_off..cn_off + cn_len], "upgrade") { return false; }
+    if !valid_ws_key_b64(req_buf[k_off..k_off + k_len]) { return false; }
+    var acc: u8[>..] = [];
+    ws::accept_key(req_buf[k_off..k_off + k_len], acc);
+    wbuf.append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    wbuf.append(acc[..]);
+    wbuf.append("\r\n\r\n");
+    return true;
+}
+
+// Zero-copy credit-paced WebSocket push over `io_ring::submit_send_shared` (`SharedPage<u8>`!).
+#if TARGET_OS != "wasi" {
+fn ws_push_shared_frame(ring: i64, sidx: i64, gen: i64, opcode: u8, payload: const u8[:],
+                        credit: ilp::CreditWindow&) -> bool {
+    if !ilp::credit_acquire(credit, 1) { return false; }
+    var frame: u8[>..] = [];
+    ws::write_frame(frame, opcode, payload);
+    let sp, ok = sse::shared_freeze_bytes(frame[..]);
+    defer shared_release(sp);
+    if !ok {
+        let _ = ilp::credit_release(credit, 1);
+        return false;
+    }
+    let sent = io_ring::submit_send_shared(ring, sidx, gen, sp, 0, shared_bytes(sp));
+    if !sent { let _ = ilp::credit_release(credit, 1); }
+    return sent;
+}
+}
 
 // Per-worker request context (passed by reference to every `web::Route` handler).
 // Zero-copy request slicing: HTTP/1.1 slices directly into `rbuf`; HTTP/2 slices into `h2_req.buf` / `h2_in_body`.
@@ -1169,6 +1480,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     }
 
     var slots: ConnSlot[>..] = [];
+    var push_credit = ilp::credit_new(64);
     var rem_pool = bitmap_pool<RemBuf> {};
     var h2_pool = bitmap_pool<H2ConnState> {};
     var h2fb_pool = bitmap_pool<H2FlowBuf> {};
@@ -1205,6 +1517,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             bp_free(h2d_pool, di);
             slots[sidx].h2_d_idx = -1;
         }
+        if slots[sidx].push_slot >= 0 {
+            slots[sidx].push_slot = -1;
+        }
+        slots[sidx].conn_mode = CONN_HTTP;
         slots[sidx].fd = -1;
         slots[sidx].in_flight = 0;
         slots[sidx].is_h2 = false;
@@ -1653,6 +1969,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     release_aux(sidx);
                 }
                 slots[sidx] = ConnSlot { fd: sidx, gen: g, last_rx_sec: now_sec, tls_ready: true, .. };
+            } else if k == io_ring::EV_SEND_DONE {
+                if sidx >= 0 && sidx < slots.len && slots[sidx].fd >= 0 && slots[sidx].gen == g {
+                    if slots[sidx].push_slot >= 0 {
+                        let _ = ilp::credit_release(push_credit, 1);
+                    }
+                }
             } else if k == io_ring::EV_CLOSE {
                 if sidx >= 0 && sidx < slots.len && slots[sidx].gen == g {
                     release_aux(sidx);

@@ -507,3 +507,174 @@ fn interleave_coros<C, F>(n: i64, width: i64 = 8) {
         if alive == 0 && next_i >= n { break; }
     }
 }
+
+// ============================================================================
+// Stage 41A: Credit-Paced Push Backbone (`CreditWindow`, 5 Overflow Policies, Acyclic DAG)
+// ============================================================================
+
+// Z3-verified credit-paced flow control window: `0 <= in_flight <= cap` and `cap > 0`.
+sealed struct CreditWindow invariant self.cap > 0 && self.in_flight >= 0 && self.in_flight <= self.cap {
+    cap:       i64 = 64,
+    in_flight: i64 = 0,
+    coalesced: i64 = 0,
+    dropped:   i64 = 0,
+    spilled:   i64 = 0,
+    shed:      i64 = 0,
+}
+
+enum OverflowPolicy {
+    BlockCredit,      // Refuse emit until consumer returns credit (bounded in_flight, never OOMs)
+    CoalesceConflate, // Replace pending state with latest delta for same key (0 unbounded queue)
+    DropOldest,       // Evict oldest unread item to admit newest (live telemetry / tickers)
+    SpillToWal,       // Redirect overflow to durable WAL/disk stream (0 data loss, bounded RAM)
+    ShedLoad,         // Shed via `DbrRope` proportional admission (503 / Retry-After)
+}
+
+enum PushDecision {
+    Admitted,
+    Blocked,
+    Coalesced,
+    DroppedOldest,
+    SpilledToWal,
+    Shed,
+}
+
+pure fn credit_new(cap: i64 = 64) -> CreditWindow {
+    let c = if cap < 1 { 1 } else { cap };
+    return CreditWindow { cap: c, in_flight: 0, coalesced: 0, dropped: 0, spilled: 0, shed: 0 };
+}
+
+pure fn credit_avail(w: const CreditWindow&) -> i64 {
+    return w.cap - w.in_flight;
+}
+
+pure fn credit_pressure_permille(w: const CreditWindow&) -> i64 {
+    return dbr_stage_permille(w.in_flight, w.cap);
+}
+
+fn credit_acquire(w: CreditWindow&, n: i64 = 1) -> bool {
+    if n <= 0 || n > w.cap - w.in_flight { return false; }
+    w = CreditWindow {
+        cap: w.cap, in_flight: w.in_flight + n,
+        coalesced: w.coalesced, dropped: w.dropped, spilled: w.spilled, shed: w.shed,
+    };
+    return true;
+}
+
+fn credit_release(w: CreditWindow&, n: i64 = 1) -> bool {
+    if n <= 0 { return false; }
+    let next_if = if n >= w.in_flight { 0 } else { w.in_flight - n };
+    w = CreditWindow {
+        cap: w.cap, in_flight: next_if,
+        coalesced: w.coalesced, dropped: w.dropped, spilled: w.spilled, shed: w.shed,
+    };
+    return true;
+}
+
+// Releases `n` credits AND updates the coupled `DbrRope` so Red pressure clears as consumers drain!
+fn credit_release_rope(w: CreditWindow&, rope: DbrRope&, n: i64 = 1) -> bool {
+    if !credit_release(w, n) { return false; }
+    dbr_publish_permille(rope, credit_pressure_permille(w));
+    return true;
+}
+
+// Evaluates credit-paced push admission under an explicit `OverflowPolicy`, updating `DbrRope` pressure.
+fn credit_decide(w: CreditWindow&, policy: OverflowPolicy, rope: DbrRope&,
+                 path: const u8[:], priority_hi: bool, seq: u64, cost: i64 = 1) -> PushDecision {
+    let c = if cost < 1 { 1 } else { cost };
+    if c <= w.cap - w.in_flight {
+        if policy == OverflowPolicy.ShedLoad && !dbr_admit(rope, path, priority_hi, seq) {
+            w = CreditWindow {
+                cap: w.cap, in_flight: w.in_flight,
+                coalesced: w.coalesced, dropped: w.dropped, spilled: w.spilled, shed: w.shed + 1,
+            };
+            return PushDecision.Shed;
+        }
+        w = CreditWindow {
+            cap: w.cap, in_flight: w.in_flight + c,
+            coalesced: w.coalesced, dropped: w.dropped, spilled: w.spilled, shed: w.shed,
+        };
+        dbr_publish_permille(rope, credit_pressure_permille(w));
+        return PushDecision.Admitted;
+    }
+    if w.in_flight >= w.cap { dbr_publish_permille(rope, 1000); }
+    else { dbr_publish_permille(rope, credit_pressure_permille(w)); }
+    return match policy {
+        .BlockCredit => PushDecision.Blocked,
+        .CoalesceConflate => {
+            w = CreditWindow {
+                cap: w.cap, in_flight: w.in_flight,
+                coalesced: w.coalesced + 1, dropped: w.dropped, spilled: w.spilled, shed: w.shed,
+            };
+            PushDecision.Coalesced
+        },
+        .DropOldest => {
+            w = CreditWindow {
+                cap: w.cap, in_flight: w.in_flight,
+                coalesced: w.coalesced, dropped: w.dropped + 1, spilled: w.spilled, shed: w.shed,
+            };
+            PushDecision.DroppedOldest
+        },
+        .SpillToWal => {
+            w = CreditWindow {
+                cap: w.cap, in_flight: w.in_flight,
+                coalesced: w.coalesced, dropped: w.dropped, spilled: w.spilled + 1, shed: w.shed,
+            };
+            PushDecision.SpilledToWal
+        },
+        .ShedLoad => {
+            w = CreditWindow {
+                cap: w.cap, in_flight: w.in_flight,
+                coalesced: w.coalesced, dropped: w.dropped, spilled: w.spilled, shed: w.shed + 1,
+            };
+            PushDecision.Shed
+        },
+    };
+}
+
+// Acyclic-by-Construction synchronous push DAG validator (Kahn's O(V+E) topological sort over CSR adjacency).
+// Feedback loops MUST re-enter the WAL asynchronously with an `_idem` key — never synchronous push cycles!
+fn dag_is_acyclic(n_nodes: i64, edges_u: const i64[:], edges_v: const i64[:]) -> bool {
+    if n_nodes < 0 || edges_u.len != edges_v.len { return false; }
+    if n_nodes == 0 { return edges_u.len == 0; }
+    let m = edges_u.len;
+    var indeg: i64[>..] = [];
+    var head: i64[>..] = [];
+    indeg.resize(n_nodes, 0);
+    head.resize(n_nodes + 1, 0);
+    for i in 0..m {
+        let u = edges_u[i];
+        let v = edges_v[i];
+        if u < 0 || u >= n_nodes || v < 0 || v >= n_nodes || u == v { return false; }
+        indeg[v] += 1;
+        head[u + 1] += 1;
+    }
+    for n in 0..n_nodes { head[n + 1] += head[n]; }
+    var cur: i64[>..] = [];
+    cur.resize(n_nodes, 0);
+    for n in 0..n_nodes { cur[n] = head[n]; }
+    var adj: i64[>..] = [];
+    adj.resize(m, 0);
+    for i in 0..m {
+        let u = edges_u[i];
+        adj[cur[u]] = edges_v[i];
+        cur[u] += 1;
+    }
+    var q: i64[>..] = [];
+    for n in 0..n_nodes {
+        if indeg[n] == 0 { q.push(n); }
+    }
+    var qh: i64 = 0;
+    var visited: i64 = 0;
+    while qh < q.len {
+        let u = q[qh];
+        qh += 1;
+        visited += 1;
+        for ei in head[u]..head[u + 1] {
+            let v = adj[ei];
+            indeg[v] -= 1;
+            if indeg[v] == 0 { q.push(v); }
+        }
+    }
+    return visited == n_nodes;
+}

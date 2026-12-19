@@ -5,8 +5,10 @@
 // - Reuses `stdlib/http_client.goose`, `stdlib/crypto.goose` (SHA-256 / HMAC-SHA256),
 //   `stdlib/storage_sim.goose` (`OBJ_*` constants), and `stdlib/time.goose`.
 import std;
+import os;
 import time;
 import crypto;
+import base64;
 import storage_sim;
 import http_client;
 
@@ -16,7 +18,8 @@ const OBJ_OK:  i64 = storage_sim::OBJ_OK;
 const OBJ_412: i64 = storage_sim::OBJ_412;
 const OBJ_ERR: i64 = storage_sim::OBJ_ERR;
 
-const MAX_LIST_PAGES: i64 = 1000;
+const MAX_LIST_PAGES:   i64 = 1000;
+const MAX_WORM_RET_SEC: i64 = 3153600000; // 100-year cap prevents i64 / year-9999 overflow in `format_time`
 
 struct S3Config {
     endpoint:      u8[] = "",       // e.g. "http://127.0.0.1:9000" or "https://s3.us-east-1.amazonaws.com"
@@ -25,22 +28,33 @@ struct S3Config {
     access_key:    u8[] = "",
     secret_key:    u8[] = "",
     session_token: u8[] = "",
-    allow_local:   bool = false,    // false = SSRF-safe public HTTPS by default!
-    timeout_ms:    i64  = 15000,
+    allow_local:         bool = false,    // false = SSRF-safe public HTTPS by default!
+    timeout_ms:          i64  = 15000,
+    max_retries:         i64  = 4,        // Jittered retries on 503/429/5xx/transport (never terminal 4xx)
+    retry_base_ms:       i64  = 50,
+    retry_max_ms:        i64  = 2000,
+    worm_compliance_sec: i64  = 0,        // >0 sends S3 Object Lock COMPLIANCE + SHA-256 checksum on PUT
 }
 
 root struct S3Client {
-    endpoint:      u8[>..]               = [],
-    region:        u8[>..]               = [],
-    bucket:        u8[>..]               = [],
-    access_key:    u8[>..]               = [],
-    secret_key:    u8[>..]               = [],
-    session_token: u8[>..]               = [],
-    allow_local:   bool                  = false,
-    timeout_ms:    i64                   = 15000,
-    dns:           http_client::DnsCache = http_client::DnsCache {},
-    last_status:   i64                   = 0,
-    last_err:      u8[>..]               = [],
+    endpoint:            u8[>..]                  = [],
+    region:              u8[>..]                  = [],
+    bucket:              u8[>..]                  = [],
+    access_key:          u8[>..]                  = [],
+    secret_key:          u8[>..]                  = [],
+    session_token:       u8[>..]                  = [],
+    allow_local:         bool                     = false,
+    timeout_ms:          i64                      = 15000,
+    max_retries:         i64                      = 4,
+    worm_compliance_sec: i64                      = 0,
+    retry_pol:           http_client::RetryPolicy = http_client::RetryPolicy {},
+    dns:                 http_client::DnsCache    = http_client::DnsCache {},
+    last_status:         i64                      = 0,
+    last_ttfb_ms:        i64                      = 0,
+    last_total_ms:       i64                      = 0,
+    retries_total:       i64                      = 0,
+    throttles_503:       i64                      = 0,
+    last_err:            u8[>..]                  = [],
 }
 
 fn client_init(c: S3Client&, cfg: S3Config) {
@@ -50,10 +64,22 @@ fn client_init(c: S3Client&, cfg: S3Config) {
     c.access_key.clear();    c.access_key.append(cfg.access_key[..]);
     c.secret_key.clear();    c.secret_key.append(cfg.secret_key[..]);
     c.session_token.clear(); c.session_token.append(cfg.session_token[..]);
-    c.allow_local = cfg.allow_local;
-    c.timeout_ms  = cfg.timeout_ms;
-    c.dns.ttl_ms  = 60000;
-    c.last_status = 0;
+    c.allow_local         = cfg.allow_local;
+    c.timeout_ms          = cfg.timeout_ms;
+    c.max_retries         = if cfg.max_retries < 0 { 0 } else { cfg.max_retries };
+    c.worm_compliance_sec = clamp(cfg.worm_compliance_sec, 0, MAX_WORM_RET_SEC);
+    c.retry_pol           = http_client::RetryPolicy {
+        max_attempts:   c.max_retries + 1,
+        base_ms:        cfg.retry_base_ms,
+        max_backoff_ms: cfg.retry_max_ms,
+        ..
+    };
+    c.dns.ttl_ms          = 60000;
+    c.last_status         = 0;
+    c.last_ttfb_ms        = 0;
+    c.last_total_ms       = 0;
+    c.retries_total       = 0;
+    c.throttles_503       = 0;
     c.last_err.clear();
 }
 
@@ -414,11 +440,13 @@ fn presign_put(cfg: const S3Config&, key: const u8[:], now: time::WallSec,
     return presign_url(cfg, "PUT", key, now, expires_sec, content_length, url_out);
 }
 
-// Internal signed S3 HTTP request execution.
+// Internal signed S3 HTTP request execution with jittered 503/429/5xx retry + optional Object Lock WORM.
 fn s3_exec(c: S3Client&, method: const u8[:], key: const u8[:], query: const u8[:],
            body: const u8[:], extra_name: const u8[:], extra_val: const u8[:],
            resp: http_client::Response&) -> bool {
     c.last_status = 0;
+    c.last_ttfb_ms = 0;
+    c.last_total_ms = 0;
     c.last_err.clear();
     let host = endpoint_host(c.endpoint[..]);
     if host.len == 0 || c.bucket.len == 0 {
@@ -444,47 +472,83 @@ fn s3_exec(c: S3Client&, method: const u8[:], key: const u8[:], query: const u8[
         url.append(query);
     }
 
-    let sc = time::system_clock();
-    let wall = time::clock_wall(sc);
-    var amz_date: u8[>..] = [];
-    var date_stamp: u8[>..] = [];
-    format_amz_dates(wall, amz_date, date_stamp);
-
+    let payload_dig = crypto::sha256(body);
     var payload_hex: u8[>..] = [];
-    crypto::sha256_hex(body, payload_hex);
+    crypto::to_hex(payload_dig[..], payload_hex);
 
-    var extra_canon: u8[>..] = [];
-    if extra_name.len > 0 {
-        extra_canon.append(extra_name);
-        extra_canon.push(':');
-        extra_canon.append(extra_val);
-        extra_canon.push('\n');
+    let use_worm = method == "PUT" && key.len > 0 && c.worm_compliance_sec > 0;
+    var csum_b64: u8[>..] = [];
+    if use_worm { base64::encode(csum_b64, payload_dig[..]); }
+
+    let max_attempts = if c.max_retries > 0 { c.max_retries + 1 } else { 1 };
+    let sc = time::system_clock();
+
+    for attempt in 0..max_attempts {
+        let wall = time::clock_wall(sc);
+        var amz_date: u8[>..] = [];
+        var date_stamp: u8[>..] = [];
+        format_amz_dates(wall, amz_date, date_stamp);
+        var retain_iso: u8[>..] = [];
+        var extra_canon: u8[>..] = [];
+        if extra_name.len > 0 {
+            extra_canon.append(extra_name);
+            extra_canon.push(':');
+            extra_canon.append(extra_val);
+            extra_canon.push('\n');
+        }
+        if use_worm {
+            let ret_sec = clamp(wall.sec, 0, MAX_PRESIGN_WALL_SEC - c.worm_compliance_sec) + c.worm_compliance_sec;
+            time::format_time(retain_iso, ret_sec);
+            extra_canon.append("x-amz-checksum-sha256:");
+            extra_canon.append(csum_b64[..]);
+            extra_canon.append("\nx-amz-object-lock-mode:COMPLIANCE\nx-amz-object-lock-retain-until-date:");
+            extra_canon.append(retain_iso[..]);
+            extra_canon.push('\n');
+        }
+
+        var auth_val: u8[>..] = [];
+        sigv4_authorization(method, canon_uri[..], query, host, c.region[..], "s3",
+                            c.access_key[..], c.secret_key[..],
+                            amz_date[..], date_stamp[..], payload_hex[..],
+                            extra_canon[..], "", c.session_token[..], auth_val);
+
+        var hdrs: http_client::Header[>..] = [];
+        hdrs.push(http_client::Header { name: "x-amz-content-sha256", value: payload_hex[..] });
+        hdrs.push(http_client::Header { name: "x-amz-date", value: amz_date[..] });
+        if c.session_token.len > 0 {
+            hdrs.push(http_client::Header { name: "x-amz-security-token", value: c.session_token[..] });
+        }
+        if extra_name.len > 0 {
+            hdrs.push(http_client::Header { name: extra_name, value: extra_val });
+        }
+        if use_worm {
+            hdrs.push(http_client::Header { name: "x-amz-checksum-sha256", value: csum_b64[..] });
+            hdrs.push(http_client::Header { name: "x-amz-object-lock-mode", value: "COMPLIANCE" });
+            hdrs.push(http_client::Header { name: "x-amz-object-lock-retain-until-date", value: retain_iso[..] });
+        }
+        hdrs.push(http_client::Header { name: "Authorization", value: auth_val[..] });
+
+        let opts = http_client::RequestOpts {
+            timeout_ms:    c.timeout_ms,
+            allow_local:   c.allow_local,
+            max_redirects: 0,
+        };
+        http_client::request(method, url[..], hdrs[..], body, opts, c.dns, resp);
+        c.last_status = resp.status;
+        c.last_ttfb_ms = resp.ttfb_ms;
+        c.last_total_ms = resp.total_ms;
+
+        let throttled = resp.ok && (resp.status == 503 || resp.status == 429);
+        if throttled { c.throttles_503 += 1; }
+        // Only retry transient transport errors or retryable 503/429/5xx statuses — never local SSRF/validation rejections!
+        let retryable = resp.transport_err || (resp.ok && http_client::is_retryable_status(resp.status));
+        if !retryable { break; }
+        if attempt + 1 < max_attempts {
+            c.retries_total += 1;
+            let delay_ms = http_client::retry_backoff_ms(c.retry_pol, attempt);
+            if delay_ms > 0 { sleep_ms(delay_ms); }
+        }
     }
-
-    var auth_val: u8[>..] = [];
-    sigv4_authorization(method, canon_uri[..], query, host, c.region[..], "s3",
-                        c.access_key[..], c.secret_key[..],
-                        amz_date[..], date_stamp[..], payload_hex[..],
-                        extra_canon[..], "", c.session_token[..], auth_val);
-
-    var hdrs: http_client::Header[>..] = [];
-    hdrs.push(http_client::Header { name: "x-amz-content-sha256", value: payload_hex[..] });
-    hdrs.push(http_client::Header { name: "x-amz-date", value: amz_date[..] });
-    if c.session_token.len > 0 {
-        hdrs.push(http_client::Header { name: "x-amz-security-token", value: c.session_token[..] });
-    }
-    if extra_name.len > 0 {
-        hdrs.push(http_client::Header { name: extra_name, value: extra_val });
-    }
-    hdrs.push(http_client::Header { name: "Authorization", value: auth_val[..] });
-
-    let opts = http_client::RequestOpts {
-        timeout_ms:    c.timeout_ms,
-        allow_local:   c.allow_local,
-        max_redirects: 0,
-    };
-    http_client::request(method, url[..], hdrs[..], body, opts, c.dns, resp);
-    c.last_status = resp.status;
     if !resp.ok {
         c.last_err.append(resp.err[..]);
         return false;
@@ -720,4 +784,23 @@ fn ::obj_list(c: s3::S3Client&, prefix: const u8[:], keys_out: u8[][>..]&) -> bo
         token.append(next_tok[..]);
     }
     return false; // Exceeded MAX_LIST_PAGES -> fail closed rather than silently truncating!
+}
+
+// Queries object `LastModified` timestamp (UTC Unix seconds) via ListObjectsV2; returns `-1` if missing/error.
+fn ::obj_mtime(c: s3::S3Client&, key: const u8[:]) -> i64 {
+    if key.len == 0 { return -1; }
+    var q: u8[>..] = [];
+    q.append("list-type=2&max-keys=1&prefix=");
+    s3::uri_encode(key, true, q);
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "GET", "", q[..], "", "", "", resp) { return -1; }
+    if resp.status != 200 { return -1; }
+    var got_key: u8[>..] = [];
+    let after_k = s3::find_xml_tag(resp.body[..], "<Key>", "</Key>", 0, got_key);
+    if after_k < 0 || got_key[..] != key { return -1; }
+    var lm: u8[>..] = [];
+    if s3::find_xml_tag(resp.body[..], "<LastModified>", "</LastModified>", after_k, lm) < 0 { return -1; }
+    let ns, ok = time::parse_iso8601(lm[..]);
+    if !ok { return -1; }
+    return div_euclid(ns, time::NS_PER_SEC);
 }

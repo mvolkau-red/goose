@@ -12,7 +12,7 @@
 //     transactional named `_cursors/<group>` with `max_lag_lsn`/`max_lag_ms` bounds, and unpinned
 //     temporal `snap_as_of(lsn)` (never pins Hot/Warm MVCC epochs)
 //   - Extracted `@spec::model` formal specs live in `stdlib/specs/gfork_core_spec.goose`
-import std, os, sim, binary, dictionary, storage_sim, blake3, trace_ir;
+import std, os, sim, binary, dictionary, storage_sim, blake3, trace_ir, io_ring;
 
 namespace gfork_core;
 
@@ -41,7 +41,11 @@ const COLD_SEG_HDR:   i64 = 24;
 const OP_PUT:            u8 = 1;
 const OP_DEL:            u8 = 2;
 const OP_CURSOR_ADVANCE: u8 = 3;
-const CURSOR_TABLE_ID:   u8 = 63; // Reserved internal table id for `_cursors/<group>`.
+const STREAM_TABLE_ID:      u8  = 61;         // Reserved internal table id for `gfork_stream` WAL frames.
+const TX_TABLE_ID:          u8  = 62;         // Reserved internal table id for 2PC intents/staged ops & DR metadata.
+const CURSOR_TABLE_ID:      u8  = 63;         // Reserved internal table id for `_cursors/<group>`.
+const SHARED_WAL_MAGIC:     u32 = 0x4C415747; // "GWAL" tag disambiguating WAL deltas from SSE SharedPages
+const SHARED_WAL_HDR_BYTES: i64 = 28;         // `[magic:4][base_lsn:u64le][start_pos:u64le][raw_len:u64le]`
 
 const BLOOM_OVERFLOW_THRESHOLD: i64 = 16;
 const BLOOM_OVERFLOW_SENTINEL:  u64 = 18446744073709551615;
@@ -216,10 +220,14 @@ struct SuperblockData {
     ind_off:        u64    = 0,
     ind_len:        u32    = 0,
     ind_digest:     u8[32] = [0; 32],
+    wal_zone_bytes: u64    = 0,
+    s3_acked_lsn:   u64    = 0,
 }
 
 const SB_CUR_OFF:      i64 = 3516; // 60 + SB_MAX_SEGS(48) * SB_SEG_BYTES(72)
-const SB_CUR_END:      i64 = 4044; // 528 bytes for crash-atomic durable cursors
+const SB_CUR_END:      i64 = 4028; // 512 bytes for crash-atomic durable cursors
+const SB_WAL_ZONE_OFF: i64 = 4028; // 8 bytes: pinned `wal_zone_bytes` (u64le; 0 on legacy v1 pages)
+const SB_S3_ACK_OFF:   i64 = 4036; // 8 bytes: durable `s3_acked_lsn` floor (u64le)
 const SB_IND_OFF:      i64 = 4044; // 48 bytes for indirect BLAKE3 overflow manifest pointer
 const SB_IND_MAGIC:    u32 = 0x58444E49; // "INDX"
 
@@ -261,6 +269,9 @@ fn encode_superblock(sb: const SuperblockData&, segs: const ColdSegDesc[:],
         binary::put_u64le(page_out[..], cpos + 8, cur.updated_ms);
         cpos += 16;
     }
+    // Pinned WAL zone geometry + durable S3 replication floor (already inside CRC32C range `SB_CUR_OFF..4096`).
+    binary::put_u64le(page_out[..], SB_WAL_ZONE_OFF, sb.wal_zone_bytes);
+    binary::put_u64le(page_out[..], SB_S3_ACK_OFF, sb.s3_acked_lsn);
     // Indirect BLAKE3 cold-segment overflow manifest pointer (lifts SB_MAX_SEGS=48 ceiling).
     binary::put_u32le(page_out[..], SB_IND_OFF + 0, sb.ind_magic);
     binary::put_u64le(page_out[..], SB_IND_OFF + 4, sb.ind_off);
@@ -363,6 +374,8 @@ fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&,
         _ => SuperblockData { .. },
     };
     if !parsed.valid { return parsed; }
+    parsed.wal_zone_bytes = binary::u64le(page, SB_WAL_ZONE_OFF);
+    parsed.s3_acked_lsn = binary::u64le(page, SB_S3_ACK_OFF);
     parsed.ind_magic = binary::u32le(page, SB_IND_OFF + 0);
     parsed.ind_off = binary::u64le(page, SB_IND_OFF + 4);
     parsed.ind_len = binary::u32le(page, SB_IND_OFF + 12);
@@ -619,12 +632,13 @@ struct ChunkKey {
 }
 
 struct ContentObjEntry {
-    alive: bool = false,
-    k_off: i64  = 0,
-    k_len: i64  = 0,
-    v_off: i64  = 0,
-    v_len: i64  = 0,
-    ver:   u64  = 0,
+    alive:     bool = false,
+    k_off:     i64  = 0,
+    k_len:     i64  = 0,
+    v_off:     i64  = 0,
+    v_len:     i64  = 0,
+    ver:       u64  = 0,
+    mtime_sec: i64  = 0,
 }
 
 root struct ContentStore {
@@ -632,6 +646,7 @@ root struct ContentStore {
     data:     u8[>..]                        = [],
     objs:     ContentObjEntry[>..]           = [],
     next_ver: u64                            = 1,
+    now_sec:  i64                            = 0,
 }
 
 // Shared `<C>` ObjectStore ADL implementation for in-memory `ContentStore` (0 external deps!).
@@ -680,11 +695,12 @@ fn cs_put_raw(st: ContentStore&, idx: i64, key: const u8[:], data: const u8[:]) 
         st.objs[idx].v_off = voff;
         st.objs[idx].v_len = data.len;
         st.objs[idx].ver = ver;
+        st.objs[idx].mtime_sec = st.now_sec;
     } else {
         let koff = st.data.len;
         st.data.append(key);
         st.objs.push(ContentObjEntry {
-            alive: true, k_off: koff, k_len: key.len, v_off: voff, v_len: data.len, ver: ver,
+            alive: true, k_off: koff, k_len: key.len, v_off: voff, v_len: data.len, ver: ver, mtime_sec: st.now_sec,
         });
     }
     // Keep `st.chunks` mirror in sync for `"chunks/<64hex>"` keys (zero split-brain with `store.chunks.count`).
@@ -772,6 +788,12 @@ fn ::obj_list(st: gfork_core::ContentStore&, prefix: const u8[:], keys_out: u8[]
         }
     }
     return true;
+}
+
+fn ::obj_mtime(st: gfork_core::ContentStore&, key: const u8[:]) -> i64 {
+    let idx = gfork_core::cs_find_obj(st, key);
+    if idx < 0 { return -1; }
+    return st.objs[idx].mtime_sec;
 }
 
 root struct SnapshotManifest {
@@ -870,18 +892,117 @@ root struct GforkCore {
     wal_archive:          u8[>..]                = [],
     wal_archive_base_lsn: u64                    = 0,
     wal_archive_base_crc: u32                    = 0,
+    // Monotonic SharedPage WAL stream cursor (reset ONLY on `rotate_wal`, never on `truncate_wal_archive`).
+    wal_stream_base_lsn:  u64                    = 0,
+    wal_stream_pos:       i64                    = 0,
 
     // Reactive WAL watch notices + two-tier overflow exact-key ring + durable named cursors
     // (notices/overflow are pruned on `rotate_wal`, advancing `min_retained_lsn`).
     notices:          CommitNotice[>..]          = [],
     notice_overflow:  KeyRef[>..]                = [],
     cursors:          DurableCursor[>..]         = [],
-    // Cached indirect manifest pointer (avoids rewriting identical overflow pages on metadata-only superblock flips).
-    ind_seg_count:    i64                        = 0,
-    ind_off:          u64                        = 0,
-    ind_len:          u32                        = 0,
-    ind_digest:       u8[32]                     = [0; 32],
-    now_ms:           u64                        = 0,
+    // Cached indirect manifest pointer keyed by epoch + content fingerprint (immune to same-count compaction!).
+    cold_segs_epoch:         u64        = 0,
+    ind_seg_count:           i64        = 0,
+    ind_epoch:               u64        = 0,
+    ind_sig:                 u64        = 0,
+    ind_off:                 u64        = 0,
+    ind_len:                 u32        = 0,
+    ind_digest:              u8[32]     = [0; 32],
+    // S3 replication durability floor & post-commit SharedPage + io_ring::wake push hooks (0% tax when empty).
+    s3_acked_lsn:            u64        = 0,
+    require_s3_ack_for_rotate: bool     = false,
+    wal_sub_tids:            i64[>..]   = [],
+    wake_rings:              i64[>..]   = [],
+    shared_pages_published:  i64        = 0,
+    shared_mput_drops:       i64        = 0,
+    now_ms:                  u64        = 0,
+}
+
+// Fast zero-alloc content fingerprint for overflow cold segments `[SB_MAX_SEGS..]`.
+pure fn cold_overflow_sig(extra_segs: const ColdSegDesc[:]) -> u64 {
+    var h: u64 = 14695981039346656037 ^ (extra_segs.len as u64);
+    for d in extra_segs {
+        h = (h ^ d.seg_id) * 1099511628211;
+        h = (h ^ d.min_lsn) * 1099511628211;
+        h = (h ^ d.max_lsn) * 1099511628211;
+        h = (h ^ d.disk_off) * 1099511628211;
+        h = (h ^ d.disk_len) * 1099511628211;
+        h = (h ^ d.rec_count) * 1099511628211;
+        for b in d.digest { h = (h ^ b) * 1099511628211; }
+    }
+    return if h == 0 { 1 } else { h };
+}
+
+fn set_s3_acked_lsn(c: GforkCore&, lsn: u64) {
+    if lsn > c.s3_acked_lsn { c.s3_acked_lsn = lsn; }
+}
+
+pure fn s3_lag_permille(c: const GforkCore&, max_lag_lsn: u64 = 256) -> i64 {
+    if c.bounds.tail <= c.s3_acked_lsn { return 0; }
+    if max_lag_lsn == 0 { return 1000; }
+    let lag = c.bounds.tail - c.s3_acked_lsn;
+    if lag >= max_lag_lsn { return 1000; }
+    if lag <= 9000000000000000 { return ((lag * 1000) / max_lag_lsn) as i64; }
+    return (((lag / 1000) * 1000) / max(1, max_lag_lsn / 1000)) as i64;
+}
+
+fn register_wal_subscriber(c: GforkCore&, tid: i64, ring_h: i64 = -1) {
+    if tid >= -1 {
+        var found = false;
+        for x in c.wal_sub_tids { if x == tid { found = true; break; } }
+        if !found { c.wal_sub_tids.push(tid); }
+    }
+    if ring_h > 0 {
+        var found_r = false;
+        for rh in c.wake_rings { if rh == ring_h { found_r = true; break; } }
+        if !found_r { c.wake_rings.push(ring_h); }
+    }
+}
+
+fn unregister_wal_subscriber(c: GforkCore&, tid: i64, ring_h: i64 = -1) {
+    if tid >= -1 {
+        for i in 0..c.wal_sub_tids.len {
+            if c.wal_sub_tids[i] == tid {
+                let last = c.wal_sub_tids.len - 1;
+                c.wal_sub_tids[i] = c.wal_sub_tids[last];
+                c.wal_sub_tids.pop();
+                break;
+            }
+        }
+    }
+    if ring_h > 0 {
+        for i in 0..c.wake_rings.len {
+            if c.wake_rings[i] == ring_h {
+                let last = c.wake_rings.len - 1;
+                c.wake_rings[i] = c.wake_rings[last];
+                c.wake_rings.pop();
+                break;
+            }
+        }
+    }
+}
+
+// Packs raw encoded WAL frames into ONE immutable `linear SharedPage<u8>` with 28B `"GWAL"` wire header.
+fn pack_shared_wal_delta(raw: const u8[:], base_lsn: u64, start_pos: i64) -> linear SharedPage<u8>, bool {
+    if raw.len <= 0 || start_pos < 0 { return shared_empty<u8>(), false; }
+    let total = SHARED_WAL_HDR_BYTES + raw.len;
+    var pg, ok = page_alloc<u8>(total);
+    if !ok {
+        page_free(pg);
+        return shared_empty<u8>(), false;
+    }
+    var hdr: u8[28] = [0; 28];
+    binary::put_u32le(hdr[..], 0, SHARED_WAL_MAGIC);
+    binary::put_u64le(hdr[..], 4, base_lsn);
+    binary::put_u64le(hdr[..], 12, start_pos as! u64);
+    binary::put_u64le(hdr[..], 20, raw.len as! u64);
+    let ok_w = page_write_bytes(pg, 0, hdr[..]) && page_write_bytes(pg, SHARED_WAL_HDR_BYTES, raw);
+    if !ok_w {
+        page_free(pg);
+        return shared_empty<u8>(), false;
+    }
+    return freeze_shared<u8>(pg);
 }
 
 // Monomorphized zero-overhead BlockIo overloads (`SimBlockDev` vs `DirectIoRing`).
@@ -981,13 +1102,24 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.wal_archive.clear();
     c.wal_archive_base_lsn = 0;
     c.wal_archive_base_crc = 0;
+    c.wal_stream_base_lsn = 0;
+    c.wal_stream_pos = 0;
     c.notices.clear();
     c.notice_overflow.clear();
     c.cursors.clear();
+    c.cold_segs_epoch = 0;
     c.ind_seg_count = 0;
+    c.ind_epoch = 0;
+    c.ind_sig = 0;
     c.ind_off = 0;
     c.ind_len = 0;
     c.ind_digest = [0; 32];
+    c.s3_acked_lsn = 0;
+    c.require_s3_ack_for_rotate = false;
+    c.wal_sub_tids.clear();
+    c.wake_rings.clear();
+    c.shared_pages_published = 0;
+    c.shared_mput_drops = 0;
 }
 
 fn write_superblock_durable<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
@@ -1009,12 +1141,16 @@ fn write_superblock_durable<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         cold_seg_count: (if c.cold_segs.len > SB_MAX_SEGS { SB_MAX_SEGS } else { c.cold_segs.len }) as! u32,
         cold_next_off: c.cold_next_off,
         schema_ver: c.cfg.schema_ver,
+        wal_zone_bytes: c.cfg.wal_zone_bytes as u64,
+        s3_acked_lsn: c.s3_acked_lsn,
     };
     // Spill segments `[SB_MAX_SEGS..]` into a BLAKE3-verified indirect manifest page on disk.
-    // Reuse the cached indirect page when `cold_segs` count hasn't changed; never roll back
-    // `c.cold_next_off` once a `bio_write` has been issued so live pages can never be overwritten.
+    // Reuse the cached indirect page ONLY when count, epoch, AND overflow content fingerprint ALL match!
+    var cur_ind_sig: u64 = 0;
     if c.cold_segs.len > SB_MAX_SEGS {
-        if c.ind_seg_count == c.cold_segs.len && c.ind_len >= (PAGE_SIZE as! u32) {
+        cur_ind_sig = cold_overflow_sig(c.cold_segs[SB_MAX_SEGS..]);
+        if c.ind_seg_count == c.cold_segs.len && c.ind_epoch == c.cold_segs_epoch &&
+           c.ind_sig == cur_ind_sig && c.ind_len >= (PAGE_SIZE as! u32) {
             sb.ind_magic = SB_IND_MAGIC;
             sb.ind_off = c.ind_off;
             sb.ind_len = c.ind_len;
@@ -1051,9 +1187,18 @@ fn write_superblock_durable<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.sb_gen = next_gen;
     if sb.ind_magic == SB_IND_MAGIC {
         c.ind_seg_count = c.cold_segs.len;
+        c.ind_epoch = c.cold_segs_epoch;
+        c.ind_sig = cur_ind_sig;
         c.ind_off = sb.ind_off;
         c.ind_len = sb.ind_len;
         c.ind_digest = sb.ind_digest;
+    } else {
+        c.ind_seg_count = 0;
+        c.ind_epoch = c.cold_segs_epoch;
+        c.ind_sig = 0;
+        c.ind_off = 0;
+        c.ind_len = 0;
+        c.ind_digest = [0; 32];
     }
     return true;
 }
@@ -1331,6 +1476,9 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         ov_off = 0;
     }
 
+    let pre_stream_base = c.wal_stream_base_lsn;
+    let pre_stream_pos = c.wal_stream_pos;
+    c.wal_stream_pos += staged_frames.len;
     c.wal_archive.append(staged_frames[..]);
     if c.cfg.max_wal_archive_bytes > 0 && c.wal_archive.len > c.cfg.max_wal_archive_bytes {
         truncate_wal_archive(c, c.cfg.max_wal_archive_bytes);
@@ -1344,6 +1492,32 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         overflow_off: ov_off,
         overflow_len: ov_len,
     });
+
+    // Stage 41A: 1-LSN post-commit zero-copy `SharedPage<u8>` WAL delta freeze + `io_ring::wake` doorbell
+    // (uses unbroken `wal_stream_base_lsn`/`wal_stream_pos` so `truncate_wal_archive` never wedges replicas!).
+    #if TARGET_OS != "wasi" {
+        if c.wal_sub_tids.len > 0 && staged_frames.len > 0 {
+            let sp, ok_sp = pack_shared_wal_delta(staged_frames[..], pre_stream_base, pre_stream_pos);
+            defer shared_release(sp);
+            if ok_sp {
+                c.shared_pages_published += 1;
+                for tid in c.wal_sub_tids {
+                    let cl = shared_clone(sp);
+                    if shared_bytes(cl) == 0 {
+                        shared_release(cl);
+                        c.shared_mput_drops += 1;
+                        continue;
+                    }
+                    if !shared_mput(tid, cl) {
+                        c.shared_mput_drops += 1;
+                    }
+                }
+            }
+        }
+        for rh in c.wake_rings {
+            if rh > 0 { io_ring::wake(rh); }
+        }
+    }
     return CommitResult { ok: true, count: batch.len, first_lsn: first_lsn, last_lsn: next_lsn };
 }
 
@@ -1362,7 +1536,9 @@ fn truncate_wal_archive(c: GforkCore&, max_bytes: i64) {
         let vlen = binary::u32le(c.wal_archive[..], off + 8) as i64;
         let flen = WAL_REC_HDR + klen + vlen;
         if flen <= 0 || off + flen > c.wal_archive.len { break; }
-        last_dropped_lsn = binary::u64le(c.wal_archive[..], off + 12);
+        let flsn = binary::u64le(c.wal_archive[..], off + 12);
+        if c.require_s3_ack_for_rotate && flsn > c.s3_acked_lsn { break; }
+        last_dropped_lsn = flsn;
         last_dropped_crc = binary::u32le(c.wal_archive[..], off + 32);
         off += flen;
     }
@@ -1730,12 +1906,15 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
 
     let saved_bounds = c.bounds;
     let saved_seg_id = c.next_seg_id;
+    let saved_epoch = c.cold_segs_epoch;
     c.cold_segs.push(desc);
+    c.cold_segs_epoch += 1;
     c.cold_next_off += (seg_bytes.len as u64);
     c.next_seg_id += 1;
     let _ = bounds_flush_cold(c.bounds, c.bounds.ro);
     if !write_superblock_durable(c, dev, s) {
         c.cold_segs.pop();
+        c.cold_segs_epoch = saved_epoch;
         c.bounds = saved_bounds;
         c.next_seg_id = saved_seg_id;
         return false;
@@ -1759,6 +1938,7 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
 // then zeroes WAL page 0 + fsync. Strictly crash-atomic across every power-loss boundary!
 fn rotate_wal<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     if c.bounds.flushed < c.bounds.tail { return false; }
+    if c.require_s3_ack_for_rotate && c.s3_acked_lsn < c.bounds.tail { return false; }
     let saved_tail = c.wal_tail_off;
     let saved_crc = c.last_crc;
     let saved_seq = c.wal_page_seq;
@@ -1777,6 +1957,8 @@ fn rotate_wal<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.wal_archive.clear();
     c.wal_archive_base_lsn = c.bounds.flushed;
     c.wal_archive_base_crc = 0;
+    c.wal_stream_base_lsn = c.bounds.flushed;
+    c.wal_stream_pos = 0;
     c.notices.clear();
     c.notice_overflow.clear();
     if c.bounds.tail < U64_MAX && c.bounds.tail + 1 > c.min_retained_lsn {
@@ -1904,7 +2086,13 @@ fn try_load_indirect<D>(sb: const SuperblockData&, c: const GforkCore&, dev: D&,
     if sb.ind_magic != SB_IND_MAGIC { return false; }
     if (sb.cold_seg_count as i64) != SB_MAX_SEGS { return false; }
     let ind_len_u64 = sb.ind_len as u64;
-    let cold_base = (WAL_START_OFF + c.cfg.wal_zone_bytes) as u64;
+    let wz = if sb.wal_zone_bytes >= (PAGE_SIZE as u64) && (sb.wal_zone_bytes & 4095) == 0 &&
+                sb.wal_zone_bytes <= (0x7FFFFFFFFFFFFFFF as u64) - (WAL_START_OFF as u64) {
+        sb.wal_zone_bytes as i64
+    } else {
+        c.cfg.wal_zone_bytes
+    };
+    let cold_base = (WAL_START_OFF + wz) as u64;
     if sb.ind_len < (PAGE_SIZE as! u32) ||
        (sb.ind_off & 4095) != 0 || (sb.ind_len & 4095) != 0 ||
        sb.ind_off < cold_base ||
@@ -1953,6 +2141,15 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
 
     c.sb_gen = sb.gen;
     c.cfg.schema_ver = sb.schema_ver;
+    if sb.wal_zone_bytes != 0 {
+        if sb.wal_zone_bytes < (PAGE_SIZE as u64) || (sb.wal_zone_bytes & 4095) != 0 ||
+           sb.wal_zone_bytes > (0x7FFFFFFFFFFFFFFF as u64) - (WAL_START_OFF as u64) ||
+           WAL_START_OFF + (sb.wal_zone_bytes as i64) > c.cfg.disk_cap_bytes {
+            return false;
+        }
+        c.cfg.wal_zone_bytes = sb.wal_zone_bytes as i64;
+    }
+    c.s3_acked_lsn = sb.s3_acked_lsn;
     c.cold_segs.clear();
     c.cold_idx.clear();
     c.cold_dir_hash.clear();
@@ -1976,13 +2173,18 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         c.cold_segs.push(d);
         if d.seg_id > max_seg_id { max_seg_id = d.seg_id; }
     }
+    c.cold_segs_epoch += 1;
     if sb.ind_magic == SB_IND_MAGIC {
         c.ind_seg_count = c.cold_segs.len;
+        c.ind_epoch = c.cold_segs_epoch;
+        c.ind_sig = if c.cold_segs.len > SB_MAX_SEGS { cold_overflow_sig(c.cold_segs[SB_MAX_SEGS..]) } else { 0 };
         c.ind_off = sb.ind_off;
         c.ind_len = sb.ind_len;
         c.ind_digest = sb.ind_digest;
     } else {
         c.ind_seg_count = 0;
+        c.ind_epoch = c.cold_segs_epoch;
+        c.ind_sig = 0;
         c.ind_off = 0;
         c.ind_len = 0;
         c.ind_digest = [0; 32];
@@ -2048,12 +2250,11 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         };
         if !ok_hdr { break; }
         let span_bytes = align_page_up(used);
-        if span_bytes > c.cfg.wal_zone_bytes - poff { break; }
+        if span_bytes > c.cfg.wal_zone_bytes - poff { return false; }
         if span_bytes > PAGE_SIZE {
             tail_buf.clear();
             let rr2 = bio_read(dev, s, WAL_START_OFF + poff + PAGE_SIZE, span_bytes - PAGE_SIZE, tail_buf);
-            if rr2.status == storage_sim::IoStatus.Eio { return false; }
-            if !storage_sim::io_ok(rr2) || tail_buf.len < span_bytes - PAGE_SIZE { break; }
+            if !storage_sim::io_ok(rr2) || tail_buf.len < span_bytes - PAGE_SIZE { return false; }
             page_buf.append(tail_buf[..]);
         }
         var pos: i64 = WAL_PAGE_HDR;
@@ -2096,7 +2297,20 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
             page_lsn = fr.lsn;
             pos += fr.total_len;
         }
-        if !page_ok { break; }
+        // Fail closed on CRC/LSN corruption inside a page matching `WAL_PAGE_MAGIC` + expected `seq`!
+        // Treat the page as clean end-of-WAL ONLY when `poff >= sb.wal_tail_off` (including `poff == 0`
+        // if power failed inside `rotate_wal` between superblock flip and zeroing page 0!) AND the page
+        // holds an intact pre-rotation frame (`sfr.ok && sfr.lsn <= sb.flushed_lsn`).
+        if !page_ok {
+            if poff >= (sb.wal_tail_off as i64) && sb.flushed_lsn > 0 && used >= WAL_PAGE_HDR + WAL_REC_HDR {
+                let stale_pcrc = binary::u32le(page_buf[..], WAL_PAGE_HDR + 28);
+                let sfr = decode_wal_frame(page_buf[WAL_PAGE_HDR..used], stale_pcrc);
+                if sfr.ok && sfr.lsn <= sb.flushed_lsn {
+                    break;
+                }
+            }
+            return false;
+        }
         for i in 0..tmp_ops.len {
             c.wal_archive.append(page_buf[tmp_fstart[i]..tmp_fstart[i] + tmp_flen[i]]);
             if tmp_lsns[i] > sb.flushed_lsn || tmp_ops[i] == OP_CURSOR_ADVANCE {
@@ -2126,6 +2340,8 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.last_crc = cur_crc;
     c.wal_archive_base_lsn = archive_base_lsn;
     c.wal_archive_base_crc = 0;
+    c.wal_stream_base_lsn = archive_base_lsn;
+    c.wal_stream_pos = c.wal_archive.len;
     if c.cfg.max_wal_archive_bytes > 0 && c.wal_archive.len > c.cfg.max_wal_archive_bytes {
         truncate_wal_archive(c, c.cfg.max_wal_archive_bytes);
     }

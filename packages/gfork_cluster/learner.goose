@@ -150,7 +150,7 @@ fn learner_apply_wal_chunk_with<F>(lr: WalLearner&, raw: const u8[:],
 fn learner_apply_kv_op<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
                           dev: D&, s: sim::Sim&, op: u8, tid: u8,
                           k: const u8[:], v: const u8[:]) -> bool {
-    if tid >= gfork_kv::TX_TABLE_ID { return true; }
+    if tid >= gfork_core::STREAM_TABLE_ID { return true; }
     if op == gfork_core::OP_PUT {
         let _, ok = gfork_kv::kv_put(kv, core, dev, s, k, v);
         return ok;
@@ -264,7 +264,7 @@ fn learner_resync_from_core<DP, DL>(lr: WalLearner&, kv: gfork_kv::GforkKV&, cor
     // O(N + M) stale-key detection using SwissTable `string_dictionary` (eliminates O(N*M) scan!).
     var live_set = string_dictionary<u8> {};
     for rec in snap.recs {
-        if rec.deleted || rec.table_id >= gfork_kv::TX_TABLE_ID { continue; }
+        if rec.deleted || rec.table_id >= gfork_core::STREAM_TABLE_ID { continue; }
         let _ = insert(live_set, snap.arena[rec.k_off..rec.k_off + rec.k_len], 1 as u8);
     }
     var stale_keys: u8[>..] = [];
@@ -287,7 +287,7 @@ fn learner_resync_from_core<DP, DL>(lr: WalLearner&, kv: gfork_kv::GforkKV&, cor
     }
 
     for rec in snap.recs {
-        if rec.deleted || rec.table_id >= gfork_kv::TX_TABLE_ID { continue; }
+        if rec.deleted || rec.table_id >= gfork_core::STREAM_TABLE_ID { continue; }
         let k = snap.arena[rec.k_off..rec.k_off + rec.k_len];
         let v = snap.arena[rec.v_off..rec.v_off + rec.v_len];
         let _, ok = gfork_kv::kv_put(kv, core, dev, s, k, v);
@@ -318,30 +318,12 @@ fn learner_get_ryw<D>(lr: const WalLearner&, kv: gfork_kv::GforkKV&, core: gfork
 // ---- Stage 37C: In-Process O(Delta) `SharedPage<u8>` WAL Learner Transport ----
 // Unifies in-process multi-core `web_rt` read replicas and cross-node TCP WAL learners on ONE
 // CRC32C-verified protocol (`learner_apply_wal_chunk`): 0 O(N) full-state copy, 0 ABA/UAF races!
-// Shared page wire header (24 bytes): `[u64le base_lsn][u64le start_pos][u64le payload_len][raw WAL bytes...]`.
-const SHARED_WAL_HDR_BYTES: i64 = 24;
+// Shared page wire header (28 bytes): `[u32le "GWAL"][u64le base_lsn][u64le start_pos][u64le payload_len][raw WAL bytes...]`.
+const SHARED_WAL_HDR_BYTES: i64 = gfork_core::SHARED_WAL_HDR_BYTES;
 
-// Packs a raw WAL delta slice into an immutable atomic-refcounted `linear SharedPage<u8>`.
+// Packs a raw WAL delta slice into an immutable atomic-refcounted `linear SharedPage<u8>` (delegates to `gfork_core`).
 fn learner_pack_shared_chunk(raw: const u8[:], base_lsn: u64, start_pos: i64) -> linear SharedPage<u8>, bool {
-    if raw.len == 0 || start_pos < 0 { return shared_empty<u8>(), false; }
-    let total = SHARED_WAL_HDR_BYTES + raw.len;
-    var pg, ok_a = page_alloc<u8>(total);
-    if !ok_a {
-        page_free(pg);
-        return shared_empty<u8>(), false;
-    }
-    var hdr: u8[24] = [0; 24];
-    binary::put_u64le(hdr[..], 0, base_lsn);
-    binary::put_u64le(hdr[..], 8, start_pos as! u64);
-    binary::put_u64le(hdr[..], 16, raw.len as! u64);
-    let ok_h = page_write_bytes(pg, 0, hdr[..]);
-    let ok_b = ok_h && page_write_bytes(pg, SHARED_WAL_HDR_BYTES, raw);
-    if !ok_b {
-        page_free(pg);
-        return shared_empty<u8>(), false;
-    }
-    let sp, ok_f = freeze_shared<u8>(pg);
-    return sp, ok_f;
+    return gfork_core::pack_shared_wal_delta(raw, base_lsn, start_pos);
 }
 
 // Generic `linear SharedPage<u8>` WAL delta consumer delegating to `learner_apply_wal_chunk_with<F>`.
@@ -350,11 +332,12 @@ fn learner_apply_shared_page_with<F>(lr: WalLearner&,
     defer shared_release(page);
     let nbytes = shared_bytes(page);
     if nbytes < SHARED_WAL_HDR_BYTES { return LearnerPullStatus.CrcErr, 0; }
-    var hdr: u8[24] = [0; 24];
+    var hdr: u8[28] = [0; 28];
     if !shared_read_bytes(page, 0, hdr[..]) { return LearnerPullStatus.IoErr, 0; }
-    let base_lsn = binary::u64le(hdr[..], 0);
-    let start_u  = binary::u64le(hdr[..], 8);
-    let pay_u    = binary::u64le(hdr[..], 16);
+    if binary::u32le(hdr[..], 0) != gfork_core::SHARED_WAL_MAGIC { return LearnerPullStatus.CrcErr, 0; }
+    let base_lsn = binary::u64le(hdr[..], 4);
+    let start_u  = binary::u64le(hdr[..], 12);
+    let pay_u    = binary::u64le(hdr[..], 20);
     if start_u > 0x7FFFFFFFFFFFFFFF || pay_u == 0 || pay_u > ((nbytes - SHARED_WAL_HDR_BYTES) as! u64) {
         return LearnerPullStatus.CrcErr, 0;
     }

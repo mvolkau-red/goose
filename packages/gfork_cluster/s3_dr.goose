@@ -8,7 +8,6 @@
 //   `(tenant_id, epoch, lsn, chunk_idx)` AAD binding and key-scoped S3 object keys (`obj_digest`).
 // - `<10 ms` zero-copy `branch_from_s3` via conditional `If-None-Match: *` + `AmbiguousPut` reconcile.
 // - Safe `WallSec` grace-window GC (`max_created` across verified active branch manifests).
-import std;
 import sim;
 import time;
 import binary;
@@ -20,17 +19,32 @@ import string_dictionary;
 
 namespace s3_dr;
 
-const MANIFEST_MAGIC: u32 = 0x31524447; // "GDR1"
-const BLOOM_WORDS:    i64 = 32;         // 2048 bits (256 bytes)
-const CHUNK_META_LEN: i64 = 93;         // 8+8+8+4 + 32(digest) + 32(obj_digest) + 1(encrypted)
-const HDR_LEN:        i64 = 64;         // magic(4)+ver(8)+base(8)+max(8)+wall(8)+tenant(8)+epoch(8)+blen(4)+nch(4)+rsv(4)
+const MANIFEST_MAGIC:    u32         = 0x31524447; // "GDR1"
+const MANIFEST_FMT_V2:   u32         = 2;
+const BLOOM_WORDS:       i64         = 32;         // 2048 bits (256 bytes)
+const CHUNK_META_LEN:    i64         = 93;         // v1: 8+8+8+4 + 32(digest) + 32(obj_digest) + 1(encrypted)
+const CHUNK_META_V2_LEN: i64         = 109;        // v2: + 16B per-chunk 128-bit Bloom `(bloom_lo, bloom_hi)`
+const HDR_LEN:           i64         = 64;         // magic(4)+ver(8)+base(8)+max(8)+wall(8)+tenant(8)+epoch(8)+blen(4)+nch(4)+fmt_ver(4)
+const DR_PARENT_KEY:     const u8[:] = "_dr/parent_manifest";
 
 #secret
 struct AeadCfg {
-    enabled:   bool   = false,
-    key32:     u8[32] = [0; 32],
-    tenant_id: u64    = 0,
-    epoch:     u64    = 1,
+    enabled:    bool   = false,
+    key32:      u8[32] = [0; 32],
+    tenant_id:  u64    = 0,
+    epoch:      u64    = 1,
+    aead_kid:   u32    = 0,
+    signer_kid: u32    = 0,
+}
+
+struct WitnessPin {
+    enabled:             bool   = false,
+    min_lsn:             u64    = 0,
+    min_version:         u64    = 0,
+    expected_signer_kid: u32    = 0,
+    check_mmr:           bool   = false,
+    min_merkle_n:        u64    = 0,
+    expected_mmr_root:   u8[32] = [0; 32],
 }
 
 struct ChunkMeta {
@@ -41,20 +55,28 @@ struct ChunkMeta {
     digest:     u8[32] = [0; 32], // BLAKE3-256 of plaintext cold segment
     obj_digest: u8[32] = [0; 32], // S3 object key digest (== digest if plaintext; key/AAD-scoped if AEAD)
     encrypted:  bool   = false,
+    bloom_lo:   u64    = 0,       // Per-chunk 128-bit Bloom filter (low 64 bits)
+    bloom_hi:   u64    = 0,       // Per-chunk 128-bit Bloom filter (high 64 bits)
 }
 
 root struct DrManifest {
-    version:       u64              = 0,
-    base_lsn:      u64              = 0,
-    max_lsn:       u64              = 0,
-    created_wall:  i64              = 0, // UTC WallSec
-    tenant_id:     u64              = 0,
-    epoch:         u64              = 1,
-    branch:        u8[>..]          = [],
-    bloom:         u64[BLOOM_WORDS] = [0; 32],
-    chunks:        ChunkMeta[>..]   = [],
-    manifest_hash: u8[32]           = [0; 32],
-    sig:           u8[64]           = [0; 64],
+    version:       u64                          = 0,
+    base_lsn:      u64                          = 0,
+    max_lsn:       u64                          = 0,
+    created_wall:  i64                          = 0, // UTC WallSec
+    tenant_id:     u64                          = 0,
+    epoch:         u64                          = 1,
+    schema_ver:    u32                          = 1,
+    aead_kid:      u32                          = 0,
+    signer_kid:    u32                          = 0,
+    merkle_n:      u64                          = 0,
+    mmr_root:      u8[32]                       = [0; 32],
+    branch:        u8[>..]                      = [],
+    bloom:         u64[BLOOM_WORDS]             = [0; 32],
+    chunks:        ChunkMeta[>..]               = [],
+    cursors:       gfork_core::DurableCursor[>..] = [],
+    manifest_hash: u8[32]                       = [0; 32],
+    sig:           u8[64]                       = [0; 64],
 }
 
 // ---- Backpressure High-Water Mark for S3 Archival Lag ----
@@ -174,10 +196,23 @@ fn manifest_key(branch: const u8[:], out: u8[>..]&) {
     out.append("/head");
 }
 
-// Single canonical serialization for BOTH hashing and wire encoding (domain tag + all lengths bound!).
+fn manifest_version_key(branch: const u8[:], version: u64, out: u8[>..]&) {
+    out.clear();
+    out.append("manifests/");
+    out.append(branch);
+    out.append("/v");
+    format(out, version);
+}
+
+pure fn chunk_bloom_bits(key: const u8[:]) -> u64, u64 {
+    let kh = gfork_core::key_hash64(0, key);
+    return gfork_core::cold_bloom_bits(kh);
+}
+
+// Single canonical serialization for BOTH hashing and wire encoding (v2 preserves bytes 0..60 layout!).
 fn encode_manifest_body(m: const DrManifest&, out: u8[>..]&) -> bool {
     out.clear();
-    if !valid_branch_name(m.branch[..]) || m.chunks.len > 1000000 { return false; }
+    if !valid_branch_name(m.branch[..]) || m.chunks.len > 1000000 || m.cursors.len > 4096 { return false; }
     var hdr: u8[HDR_LEN] = [0; 64];
     binary::put_u32le(hdr[..], 0, MANIFEST_MAGIC);
     binary::put_u64le(hdr[..], 4, m.version);
@@ -188,14 +223,14 @@ fn encode_manifest_body(m: const DrManifest&, out: u8[>..]&) -> bool {
     binary::put_u64le(hdr[..], 44, m.epoch);
     binary::put_u32le(hdr[..], 52, m.branch.len as! u32);
     binary::put_u32le(hdr[..], 56, m.chunks.len as! u32);
-    binary::put_u32le(hdr[..], 60, 0);
+    binary::put_u32le(hdr[..], 60, MANIFEST_FMT_V2);
     out.append(hdr[..]);
     out.append(m.branch[..]);
     var bbuf: u8[256] = [0; 256];
     for i in 0..BLOOM_WORDS { binary::put_u64le(bbuf[..], i * 8, m.bloom[i]); }
     out.append(bbuf[..]);
     for ch in m.chunks {
-        var cb: u8[CHUNK_META_LEN] = [0; 93];
+        var cb: u8[CHUNK_META_V2_LEN] = [0; 109];
         binary::put_u64le(cb[..], 0, ch.seg_id);
         binary::put_u64le(cb[..], 8, ch.min_lsn);
         binary::put_u64le(cb[..], 16, ch.max_lsn);
@@ -203,7 +238,26 @@ fn encode_manifest_body(m: const DrManifest&, out: u8[>..]&) -> bool {
         for j in 0..32 { cb[28 + j] = ch.digest[j]; }
         for j in 0..32 { cb[60 + j] = ch.obj_digest[j]; }
         cb[92] = if ch.encrypted { 1 } else { 0 };
+        binary::put_u64le(cb[..], 93, ch.bloom_lo);
+        binary::put_u64le(cb[..], 101, ch.bloom_hi);
         out.append(cb[..]);
+    }
+    var ext: u8[56] = [0; 56];
+    binary::put_u32le(ext[..], 0, m.schema_ver);
+    binary::put_u32le(ext[..], 4, m.aead_kid);
+    binary::put_u32le(ext[..], 8, m.signer_kid);
+    binary::put_u64le(ext[..], 12, m.merkle_n);
+    for j in 0..32 { ext[20 + j] = m.mmr_root[j]; }
+    binary::put_u32le(ext[..], 52, m.cursors.len as! u32);
+    out.append(ext[..]);
+    var ctail: u8[16] = [0; 16];
+    for cur in m.cursors {
+        if cur.group_len <= 0 || cur.group_len > 64 { return false; }
+        out.push(cur.group_len as! u8);
+        out.append(cur.group[..cur.group_len]);
+        binary::put_u64le(ctail[..], 0, cur.acked_lsn);
+        binary::put_u64le(ctail[..], 8, cur.updated_ms);
+        out.append(ctail[..]);
     }
     return true;
 }
@@ -229,9 +283,15 @@ fn reset_manifest(out: DrManifest&) {
     out.created_wall = 0;
     out.tenant_id = 0;
     out.epoch = 1;
+    out.schema_ver = 1;
+    out.aead_kid = 0;
+    out.signer_kid = 0;
+    out.merkle_n = 0;
+    out.mmr_root = [0; 32];
     out.branch.clear();
     for i in 0..BLOOM_WORDS { out.bloom[i] = 0; }
     out.chunks.clear();
+    out.cursors.clear();
     out.manifest_hash = [0; 32];
     out.sig = [0; 64];
 }
@@ -240,7 +300,8 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
     reset_manifest(out);
     if raw.len < HDR_LEN + 256 + 96 { return false; }
     if binary::u32le(raw, 0) != MANIFEST_MAGIC { return false; }
-    if binary::u32le(raw, 60) != 0 { return false; }
+    let fmt_ver = binary::u32le(raw, 60);
+    if fmt_ver != 0 && fmt_ver != MANIFEST_FMT_V2 { return false; }
     out.version = binary::u64le(raw, 4);
     out.base_lsn = binary::u64le(raw, 12);
     out.max_lsn = binary::u64le(raw, 20);
@@ -250,8 +311,9 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
     let blen = binary::u32le(raw, 52) as i64;
     let nch = binary::u32le(raw, 56) as i64;
     if blen <= 0 || blen > 128 || nch < 0 || nch > 1000000 { return false; }
-    let body_len = HDR_LEN + blen + 256 + nch * CHUNK_META_LEN;
-    if raw.len != body_len + 96 { return false; }
+    let ch_stride = if fmt_ver == MANIFEST_FMT_V2 { CHUNK_META_V2_LEN } else { CHUNK_META_LEN };
+    let min_body = HDR_LEN + blen + 256 + nch * ch_stride + (if fmt_ver == MANIFEST_FMT_V2 { 56 } else { 0 });
+    if raw.len < min_body + 96 { return false; }
     var pos: i64 = HDR_LEN;
     out.branch.append(raw[pos..pos + blen]);
     if !valid_branch_name(out.branch[..]) { return false; }
@@ -269,15 +331,41 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
             max_lsn:   binary::u64le(raw, pos + 16),
             disk_len:  binary::u32le(raw, pos + 24),
             encrypted: enc_b == 1,
+            bloom_lo:  if fmt_ver == MANIFEST_FMT_V2 { binary::u64le(raw, pos + 93) } else { 0 },
+            bloom_hi:  if fmt_ver == MANIFEST_FMT_V2 { binary::u64le(raw, pos + 101) } else { 0 },
         };
         for j in 0..32 { c.digest[j] = raw[pos + 28 + j]; }
         for j in 0..32 { c.obj_digest[j] = raw[pos + 60 + j]; }
         out.chunks.push(c);
-        pos += CHUNK_META_LEN;
+        pos += ch_stride;
     }
+    if fmt_ver == MANIFEST_FMT_V2 {
+        out.schema_ver = binary::u32le(raw, pos + 0);
+        out.aead_kid = binary::u32le(raw, pos + 4);
+        out.signer_kid = binary::u32le(raw, pos + 8);
+        out.merkle_n = binary::u64le(raw, pos + 12);
+        for j in 0..32 { out.mmr_root[j] = raw[pos + 20 + j]; }
+        let ncurs = binary::u32le(raw, pos + 52) as i64;
+        pos += 56;
+        if ncurs < 0 || ncurs > 4096 { return false; }
+        for _ in 0..ncurs {
+            if pos + 1 > raw.len - 96 { return false; }
+            let gl = raw[pos] as i64;
+            pos += 1;
+            if gl <= 0 || gl > 64 || pos + gl + 16 > raw.len - 96 { return false; }
+            var dc = gfork_core::DurableCursor { group_len: gl, .. };
+            for b in 0..gl { dc.group[b] = raw[pos + b]; }
+            pos += gl;
+            dc.acked_lsn = binary::u64le(raw, pos);
+            dc.updated_ms = binary::u64le(raw, pos + 8);
+            pos += 16;
+            out.cursors.push(dc);
+        }
+    }
+    if pos + 96 != raw.len { return false; }
     for j in 0..32 { out.manifest_hash[j] = raw[pos + j]; }
     for j in 0..64 { out.sig[j] = raw[pos + 32 + j]; }
-    let expect = blake3::hash(raw[..body_len]);
+    let expect = blake3::hash(raw[..pos]);
     return blake3::digest_eq(expect, out.manifest_hash);
 }
 
@@ -305,6 +393,24 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
                          now_wall: time::WallSec, man_out: DrManifest&) -> bool {
     reset_manifest(man_out);
     if !valid_branch_name(branch) { return false; }
+
+    // Load & cryptographically verify parent manifest BEFORE `flush_cold` so `core.next_seg_id`
+    // stays strictly above every inherited parent `seg_id` even after a local reboot!
+    var parent_raw: u8[>..] = [];
+    let has_parent, parent_iok = gfork_core::get(core, dev, s, gfork_core::TX_TABLE_ID, DR_PARENT_KEY, parent_raw);
+    if !parent_iok { return false; }
+    var pman = DrManifest {};
+    if has_parent {
+        if !decode_manifest(parent_raw[..], pman) { return false; }
+        if !tls_crypto::verify_bytes(signer, pman.manifest_hash[..], pman.sig) { return false; }
+        if aead.enabled && (pman.tenant_id != aead.tenant_id || pman.epoch != aead.epoch) { return false; }
+        var max_parent_seg: u64 = 0;
+        for pch in pman.chunks {
+            if pch.seg_id > max_parent_seg { max_parent_seg = pch.seg_id; }
+        }
+        if max_parent_seg + 1 > core.next_seg_id { core.next_seg_id = max_parent_seg + 1; }
+    }
+
     gfork_core::freeze_warm(core);
     if !gfork_core::flush_cold(core, dev, s) { return false; }
 
@@ -330,7 +436,16 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
     man_out.created_wall = now_wall.sec;
     man_out.tenant_id = aead.tenant_id;
     man_out.epoch = aead.epoch;
+    man_out.schema_ver = core.cfg.schema_ver;
+    man_out.aead_kid = aead.aead_kid;
+    man_out.signer_kid = aead.signer_kid;
     man_out.branch.append(branch);
+    for cur in core.cursors { man_out.cursors.push(cur); }
+
+    if has_parent {
+        for i in 0..BLOOM_WORDS { man_out.bloom[i] |= pman.bloom[i]; }
+        for pch in pman.chunks { man_out.chunks.push(pch); }
+    }
 
     var seg_buf: u8[>..] = [];
     var kbuf: u8[>..] = [];
@@ -342,14 +457,21 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
         let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
         if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
         if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false; }
+        var c_blo: u64 = 0;
+        var c_bhi: u64 = 0;
         for rec in recs {
-            bloom_set(man_out.bloom, s_arena[rec.k_off..rec.k_off + rec.k_len]);
+            let rk = s_arena[rec.k_off..rec.k_off + rec.k_len];
+            bloom_set(man_out.bloom, rk);
+            let blo, bhi = chunk_bloom_bits(rk);
+            c_blo |= blo;
+            c_bhi |= bhi;
         }
 
+        // Use immutable `desc.seg_id` in AAD instead of positional `idx` so merging/compacting never breaks decryption!
         var obj_dig = desc.digest;
         if aead.enabled {
             var aad: u8[32] = [0; 32];
-            build_chunk_aad(aead.tenant_id, aead.epoch, desc.max_lsn, idx as u64, aad);
+            build_chunk_aad(aead.tenant_id, aead.epoch, desc.max_lsn, desc.seg_id, aad);
             obj_dig = derive_aead_obj_digest(aead, aad, desc.digest);
         }
         gfork_core::chunk_obj_key(obj_dig, kbuf);
@@ -357,7 +479,7 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
         if !::obj_has(store, kbuf[..]) {
             payload_buf.clear();
             if aead.enabled {
-                if !seal_chunk_aead(aead, desc.max_lsn, idx as u64, desc.digest, seg_buf[..], payload_buf) {
+                if !seal_chunk_aead(aead, desc.max_lsn, desc.seg_id, desc.digest, seg_buf[..], payload_buf) {
                     return false;
                 }
             } else {
@@ -373,6 +495,8 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
             digest:     desc.digest,
             obj_digest: obj_dig,
             encrypted:  aead.enabled,
+            bloom_lo:   c_blo,
+            bloom_hi:   c_bhi,
         });
     }
 
@@ -387,38 +511,111 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
     } else {
         ::obj_put_if_absent(store, mkey[..], enc[..], new_etag)
     };
-    if mrc == storage_sim::OBJ_OK { return true; }
-    if mrc == storage_sim::OBJ_ERR {
+    var head_ok = mrc == storage_sim::OBJ_OK;
+    if !head_ok && mrc == storage_sim::OBJ_ERR {
         var check_raw: u8[>..] = [];
         var check_et: u8[>..] = [];
         if ::obj_get(store, mkey[..], check_raw, check_et) {
             var cm = DrManifest {};
             if decode_manifest(check_raw[..], cm) && blake3::digest_eq(cm.manifest_hash, man_out.manifest_hash) {
-                return true;
+                head_ok = true;
             }
         }
     }
+    if head_ok {
+        // Write immutable audit copy `manifests/<branch>/v<ver>` AFTER `head` CAS succeeds so `v<ver>` never diverges!
+        var vkey: u8[>..] = [];
+        manifest_version_key(branch, man_out.version, vkey);
+        let _ = upload_chunk_idempotent(store, vkey[..], enc[..]);
+        gfork_core::set_s3_acked_lsn(core, man_out.max_lsn);
+        return true;
+    }
     return false;
+}
+
+// Deterministic per-microbatch AEAD subkey derived solely from `(master_key, tenant, epoch, last_lsn, first_lsn)`
+// so encrypted WAL microbatches are symmetrically decryptable without out-of-band plaintext digests!
+fn derive_wal_batch_subkey(cfg: const AeadCfg&, aad: const u8[32]&) -> u8[32] {
+    var mat: u8[64] = [0; 64];
+    for i in 0..32 { mat[i] = cfg.key32[i]; }
+    for i in 0..32 { mat[32 + i] = aad[i]; }
+    let subkey = blake3::derive_key("gfork.s3dr.wal.v1", mat[..]);
+    secure_zero(mat[..]);
+    return subkey;
+}
+
+// Fast WAL micro-batch uploader for `Durability.S3BatchSync` (idempotent object key + advances `core.s3_acked_lsn`).
+fn upload_wal_microbatch<C>(core: gfork_core::GforkCore&, store: C&, aead: const AeadCfg&,
+                            branch: const u8[:], raw_frames: const u8[:],
+                            first_lsn: u64, last_lsn: u64) -> bool {
+    if !valid_branch_name(branch) || raw_frames.len == 0 || last_lsn < first_lsn { return false; }
+    var wkey: u8[>..] = [];
+    format(wkey, "wal/", branch, "/", first_lsn, "_", last_lsn, ".wal");
+    var payload: u8[>..] = [];
+    if aead.enabled {
+        var aad: u8[32] = [0; 32];
+        build_chunk_aad(aead.tenant_id, aead.epoch, last_lsn, first_lsn, aad);
+        var subkey = derive_wal_batch_subkey(aead, aad);
+        let nonce: u8[12] = [0; 12];
+        let ok_s = tls_crypto::aead_seal(subkey[..], nonce[..], aad[..], raw_frames, payload);
+        secure_zero(subkey[..]);
+        if !ok_s { return false; }
+    } else {
+        payload.append(raw_frames);
+    }
+    if !upload_chunk_idempotent(store, wkey[..], payload[..]) { return false; }
+    gfork_core::set_s3_acked_lsn(core, last_lsn);
+    return true;
+}
+
+// Symmetric WAL micro-batch downloader/verifier (decrypts & authenticates AEAD AAD when `aead.enabled`).
+fn download_wal_microbatch<C>(store: C&, aead: const AeadCfg&, branch: const u8[:],
+                              first_lsn: u64, last_lsn: u64, out_frames: u8[>..]&) -> bool {
+    out_frames.clear();
+    if !valid_branch_name(branch) || last_lsn < first_lsn { return false; }
+    var wkey: u8[>..] = [];
+    format(wkey, "wal/", branch, "/", first_lsn, "_", last_lsn, ".wal");
+    var raw: u8[>..] = [];
+    var et: u8[>..] = [];
+    if !::obj_get(store, wkey[..], raw, et) { return false; }
+    if aead.enabled {
+        if raw.len < 16 { return false; }
+        var aad: u8[32] = [0; 32];
+        build_chunk_aad(aead.tenant_id, aead.epoch, last_lsn, first_lsn, aad);
+        var subkey = derive_wal_batch_subkey(aead, aad);
+        let nonce: u8[12] = [0; 12];
+        let ok_o = tls_crypto::aead_open(subkey[..], nonce[..], aad[..], raw[..], out_frames);
+        secure_zero(subkey[..]);
+        return ok_o;
+    }
+    out_frames.append(raw[..]);
+    return true;
 }
 
 // ---- `<100 ms` Lazy-Hydrating Writable Restore Handle ----
 
 root struct LazyDrHandle {
-    ready:         bool                      = false,
-    version:       u64                       = 0,
-    base_lsn:      u64                       = 0,
-    max_lsn:       u64                       = 0,
-    tenant_id:     u64                       = 0,
-    epoch:         u64                       = 1,
-    bloom:         u64[BLOOM_WORDS]          = [0; 32],
-    chunks:        ChunkMeta[>..]            = [],
-    aead:          AeadCfg                   = AeadCfg {},
-    hydrated:      u8[>..]                   = [],
-    cache_arena:   u8[>..]                   = [],
-    cache_recs:    gfork_core::KvRec[>..]    = [],
-    cache_buckets: dictionary<u64, i64>      = dictionary<u64, i64> {},
-    s3_fetches:    i64                       = 0,
-    bloom_skips:   i64                       = 0,
+    ready:             bool                      = false,
+    version:           u64                       = 0,
+    base_lsn:          u64                       = 0,
+    max_lsn:           u64                       = 0,
+    tenant_id:         u64                       = 0,
+    epoch:             u64                       = 1,
+    schema_ver:        u32                       = 1,
+    bloom:             u64[BLOOM_WORDS]          = [0; 32],
+    chunks:            ChunkMeta[>..]            = [],
+    aead:              AeadCfg                   = AeadCfg {},
+    hydrated:          u8[>..]                   = [],
+    chunk_use_tick:    u64[>..]                  = [],
+    use_clock:         u64                       = 0,
+    max_cache_bytes:   i64                       = 0, // 0 = unbounded default; >0 = bounded LRU eviction cap
+    cache_arena:       u8[>..]                   = [],
+    cache_recs:        gfork_core::KvRec[>..]    = [],
+    cache_buckets:     dictionary<u64, i64>      = dictionary<u64, i64> {},
+    s3_fetches:        i64                       = 0,
+    bloom_skips:       i64                       = 0,
+    chunk_bloom_skips: i64                       = 0,
+    cache_evictions:   i64                       = 0,
 }
 
 fn reset_lazy_handle(h: LazyDrHandle&) {
@@ -428,20 +625,64 @@ fn reset_lazy_handle(h: LazyDrHandle&) {
     h.max_lsn = 0;
     h.tenant_id = 0;
     h.epoch = 1;
+    h.schema_ver = 1;
     for i in 0..BLOOM_WORDS { h.bloom[i] = 0; }
     h.chunks.clear();
     h.hydrated.clear();
+    h.chunk_use_tick.clear();
+    h.use_clock = 0;
     h.cache_arena.clear();
     h.cache_recs.clear();
     h.cache_buckets.clear();
     h.s3_fetches = 0;
     h.bloom_skips = 0;
+    h.chunk_bloom_skips = 0;
+    h.cache_evictions = 0;
+}
+
+// Evicts least-recently-used hydrated chunks in a loop until `cache_arena.len <= max_cache_bytes` (preserving `keep_idx`).
+fn lazy_evict_lru_if_needed(h: LazyDrHandle&, keep_idx: i64) {
+    if h.max_cache_bytes <= 0 { return; }
+    while h.cache_arena.len > h.max_cache_bytes {
+        var victim: i64 = -1;
+        var best_tick: u64 = gfork_core::U64_MAX;
+        for i in 0..h.hydrated.len {
+            if i == keep_idx || h.hydrated[i] == 0 { continue; }
+            if h.chunk_use_tick[i] < best_tick {
+                best_tick = h.chunk_use_tick[i];
+                victim = i;
+            }
+        }
+        if victim < 0 { break; }
+        let vmin = h.chunks[victim].min_lsn;
+        let vmax = h.chunks[victim].max_lsn;
+        h.hydrated[victim] = 0;
+        h.chunk_use_tick[victim] = 0;
+        h.cache_evictions += 1;
+        // Rebuild compact cache arena in place excluding records belonging to evicted chunk `[vmin..vmax]`.
+        var old_arena: u8[>..] = [];
+        old_arena.append(h.cache_arena[..]);
+        var old_recs: gfork_core::KvRec[>..] = [];
+        for r in h.cache_recs { old_recs.push(r); }
+        h.cache_arena.clear();
+        h.cache_recs.clear();
+        h.cache_buckets.clear();
+        for r in old_recs {
+            if !r.active || (r.lsn >= vmin && r.lsn <= vmax) { continue; }
+            let _ = gfork_core::arena_index_put(h.cache_buckets, h.cache_recs, h.cache_arena,
+                                                r.table_id, r.deleted, r.lsn, r.ts, 0,
+                                                old_arena[r.k_off..r.k_off + r.k_len],
+                                                old_arena[r.v_off..r.v_off + r.v_len], true);
+        }
+    }
 }
 
 // Opens node WRITABLE in `<100 ms` by fetching ONLY the Ed25519-verified manifest (0 cold chunks fetched!).
+// Persists parent manifest ref in `TX_TABLE_ID = 62`, restores cursors & `next_seg_id`, and enforces `WitnessPin`.
 fn open_lazy_restore<D, C, S>(h: LazyDrHandle&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                               store: C&, signer: const S&, aead: const AeadCfg&,
-                              branch: const u8[:], expected_min_lsn: u64) -> bool {
+                              branch: const u8[:], expected_min_lsn: u64,
+                              pin: WitnessPin = WitnessPin {}) -> bool {
     reset_lazy_handle(h);
     if !valid_branch_name(branch) { return false; }
     var mkey: u8[>..] = [];
@@ -451,45 +692,112 @@ fn open_lazy_restore<D, C, S>(h: LazyDrHandle&, core: gfork_core::GforkCore&, de
     if !::obj_get(store, mkey[..], raw, etag) { return false; }
     var man = DrManifest {};
     if !decode_manifest(raw[..], man) { return false; }
-    // Verify exact branch & tenant/epoch binding BEFORE trusting the manifest!
+    // Verify exact branch, tenant/epoch binding, Ed25519 signature, & external WitnessPin anti-rollback!
     if man.branch[..] != branch { return false; }
     if aead.enabled && (man.tenant_id != aead.tenant_id || man.epoch != aead.epoch) { return false; }
     if !tls_crypto::verify_bytes(signer, man.manifest_hash[..], man.sig) { return false; }
     if man.max_lsn < expected_min_lsn { return false; }
+    if pin.enabled {
+        if man.max_lsn < pin.min_lsn || man.version < pin.min_version { return false; }
+        if pin.expected_signer_kid != 0 && man.signer_kid != pin.expected_signer_kid { return false; }
+        if pin.check_mmr && (man.merkle_n < pin.min_merkle_n || !blake3::digest_eq(man.mmr_root, pin.expected_mmr_root)) {
+            return false;
+        }
+    }
     h.version = man.version;
     h.base_lsn = man.base_lsn;
     h.max_lsn = man.max_lsn;
     h.tenant_id = man.tenant_id;
     h.epoch = man.epoch;
+    h.schema_ver = man.schema_ver;
     for i in 0..BLOOM_WORDS { h.bloom[i] = man.bloom[i]; }
+    var max_seg_id: u64 = 0;
     for ch in man.chunks {
         h.chunks.push(ch);
         h.hydrated.push(0);
+        h.chunk_use_tick.push(0);
+        if ch.seg_id > max_seg_id { max_seg_id = ch.seg_id; }
     }
     h.aead = aead;
+    // Restore durable cursors, schema version, and `next_seg_id` ceiling before local writes!
+    core.cfg.schema_ver = man.schema_ver;
+    for cur in man.cursors {
+        gfork_core::apply_cursor_update(core.cursors, gfork_core::cursor_name(cur), cur.acked_lsn, cur.updated_ms);
+    }
+    if max_seg_id + 1 > core.next_seg_id { core.next_seg_id = max_seg_id + 1; }
     // Advance local core LSN floor so post-restore writes never collide or regress!
     if man.max_lsn > core.bounds.tail {
+        if core.bounds.flushed < core.bounds.tail {
+            gfork_core::freeze_warm(core);
+            if !gfork_core::flush_cold(core, dev, s) { return false; }
+        }
         if !gfork_core::advance_lsn_floor(core, dev, s, man.max_lsn) { return false; }
+    } else if man.cursors.len > 0 || man.schema_ver != 1 {
+        // Persist restored cursors & schema_ver durably to superblock even when `max_lsn <= bounds.tail`.
+        if !gfork_core::write_superblock_durable(core, dev, s) { return false; }
     }
+    // Durably persist parent manifest in `TX_TABLE_ID = 62` so subsequent `backup_to_s3` (even after a local
+    // reboot!) retains 100% of parent chunks and never wipes pre-restore history!
+    let _, pok = gfork_core::put(core, dev, s, gfork_core::TX_TABLE_ID, DR_PARENT_KEY, raw[..], man.max_lsn);
+    if !pok { return false; }
+    gfork_core::set_s3_acked_lsn(core, man.max_lsn);
     h.ready = true;
     return true;
 }
 
-// Lazy point read: Bloom-negative returns immediately (0 S3 GETs!); otherwise hydrates needed cold chunks
-// on demand newest-to-oldest with monotonic LSN cache insertion, verifying AEAD AAD + BLAKE3 digest!
+fn lazy_touch_lru_lsn(h: LazyDrHandle&, lsn: u64) {
+    for i in 0..h.chunks.len {
+        if h.hydrated[i] != 0 && lsn >= h.chunks[i].min_lsn && lsn <= h.chunks[i].max_lsn {
+            h.use_clock += 1;
+            h.chunk_use_tick[i] = h.use_clock;
+            return;
+        }
+    }
+}
+
+// Linearizable lazy point read: global + per-chunk Bloom skip, bounded LRU cache, and immutable `seg_id` AEAD AAD.
+// Never returns a stale/resurrected cached record while any newer unhydrated chunk's Bloom can match `key`!
 fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out: u8[>..]&) -> bool, bool {
     out.clear();
     if !h.ready { return false, false; }
-    let ci = gfork_core::arena_index_find(h.cache_buckets, h.cache_recs[..], h.cache_arena[..], table_id, key, false);
-    if ci >= 0 {
-        let rec = h.cache_recs[ci];
-        if !rec.deleted { out.append(h.cache_arena[rec.v_off..rec.v_off + rec.v_len]); }
-        return !rec.deleted, true;
-    }
-    if !bloom_may_contain(h.bloom, key) {
+    let k_blo, k_bhi = chunk_bloom_bits(key);
+    let ci0 = gfork_core::arena_index_find(h.cache_buckets, h.cache_recs[..], h.cache_arena[..], table_id, key, false);
+    var min_needed_lsn: u64 = 0;
+    if ci0 >= 0 {
+        let cached_lsn = h.cache_recs[ci0].lsn;
+        var has_newer_cand = false;
+        for j in 0..h.chunks.len {
+            if h.hydrated[j] == 0 && h.chunks[j].max_lsn > cached_lsn {
+                let ch = h.chunks[j];
+                if (ch.bloom_lo == 0 && ch.bloom_hi == 0) ||
+                   ((ch.bloom_lo & k_blo) == k_blo && (ch.bloom_hi & k_bhi) == k_bhi) {
+                    has_newer_cand = true;
+                    break;
+                }
+            }
+        }
+        if !has_newer_cand {
+            let rec = h.cache_recs[ci0];
+            lazy_touch_lru_lsn(h, rec.lsn);
+            if !rec.deleted { out.append(h.cache_arena[rec.v_off..rec.v_off + rec.v_len]); }
+            return !rec.deleted, true;
+        }
+        min_needed_lsn = cached_lsn;
+    } else if !bloom_may_contain(h.bloom, key) {
         h.bloom_skips += 1;
         return false, true;
     }
+    // Preserve cached fallback across newer-chunk hydration in case LRU eviction drops `ci0` on a Bloom FP!
+    var has_fb = false;
+    var fb_deleted = false;
+    var fb_val: u8[>..] = [];
+    if ci0 >= 0 {
+        let rec0 = h.cache_recs[ci0];
+        has_fb = true;
+        fb_deleted = rec0.deleted;
+        if !rec0.deleted { fb_val.append(h.cache_arena[rec0.v_off..rec0.v_off + rec0.v_len]); }
+    }
+
     var kbuf: u8[>..] = [];
     var raw: u8[>..] = [];
     var etag: u8[>..] = [];
@@ -498,15 +806,21 @@ fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out:
     var s_arena: u8[>..] = [];
     var i = h.chunks.len - 1;
     while i >= 0 {
+        let ch = h.chunks[i];
+        if min_needed_lsn > 0 && ch.max_lsn <= min_needed_lsn { break; }
         if h.hydrated[i] == 0 {
-            let ch = h.chunks[i];
+            if (ch.bloom_lo != 0 || ch.bloom_hi != 0) &&
+               ((ch.bloom_lo & k_blo) != k_blo || (ch.bloom_hi & k_bhi) != k_bhi) {
+                h.chunk_bloom_skips += 1;
+                i -= 1;
+                continue;
+            }
             gfork_core::chunk_obj_key(ch.obj_digest, kbuf);
             if !::obj_get(store, kbuf[..], raw, etag) { return false, false; }
             h.s3_fetches += 1;
             plain.clear();
             if ch.encrypted {
-                if !h.aead.enabled { return false, false; }
-                if !open_chunk_aead(h.aead, ch.max_lsn, i as u64, ch.digest, raw[..], plain) {
+                if !h.aead.enabled || !open_chunk_aead(h.aead, ch.max_lsn, ch.seg_id, ch.digest, raw[..], plain) {
                     return false, false;
                 }
             } else {
@@ -523,14 +837,28 @@ fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out:
                                                     s_arena[rec.v_off..rec.v_off + rec.v_len], true);
             }
             h.hydrated[i] = 1;
+            h.use_clock += 1;
+            h.chunk_use_tick[i] = h.use_clock;
+            lazy_evict_lru_if_needed(h, i);
             let hi = gfork_core::arena_index_find(h.cache_buckets, h.cache_recs[..], h.cache_arena[..], table_id, key, false);
-            if hi >= 0 {
+            if hi >= 0 && h.cache_recs[hi].lsn >= ch.min_lsn {
                 let rec = h.cache_recs[hi];
                 if !rec.deleted { out.append(h.cache_arena[rec.v_off..rec.v_off + rec.v_len]); }
                 return !rec.deleted, true;
             }
         }
         i -= 1;
+    }
+    let ci_end = gfork_core::arena_index_find(h.cache_buckets, h.cache_recs[..], h.cache_arena[..], table_id, key, false);
+    if ci_end >= 0 {
+        let rec = h.cache_recs[ci_end];
+        lazy_touch_lru_lsn(h, rec.lsn);
+        if !rec.deleted { out.append(h.cache_arena[rec.v_off..rec.v_off + rec.v_len]); }
+        return !rec.deleted, true;
+    }
+    if has_fb {
+        if !fb_deleted { out.append(fb_val[..]); }
+        return !fb_deleted, true;
     }
     return false, true;
 }
@@ -577,32 +905,62 @@ fn branch_from_s3<C, S>(store: C&, signer: const S&, src_branch: const u8[:],
     return false;
 }
 
-// ---- Safe `WallSec` Grace-Window GC Across Verified Active Branches ----
-// shortcut: single-phase grace window over `max(created_wall)` of active manifests; production
-// multi-writer buckets should pair this with two-phase mark/sweep or per-object S3 Last-Modified.
-fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: const (const u8[:])[:],
-                                now_wall: time::WallSec, grace_sec: i64) -> i64 {
-    if active_branches.len == 0 || grace_sec < 0 { return 0; }
-    var live_set = string_dictionary<u8> {};
+// ---- Safe `WallSec` Grace-Window GC Across ALL Auto-Discovered + Active Branches & Per-Chunk `obj_mtime` ----
+pure fn extract_head_branch(mkey: const u8[:]) -> const u8[:] {
+    // Matches `"manifests/<branch>/head"` (len > 15).
+    if mkey.len <= 15 || mkey[..10] != "manifests/" || mkey[mkey.len - 5..] != "/head" {
+        return "";
+    }
+    return mkey[10..mkey.len - 5];
+}
+
+fn gc_mark_branch_manifest<C, S>(store: C&, signer: const S&, br: const u8[:],
+                                 live_set: string_dictionary<u8>&, max_created: i64&) -> bool {
+    if !valid_branch_name(br) { return false; }
     var mkey: u8[>..] = [];
+    manifest_key(br, mkey);
     var raw: u8[>..] = [];
     var etag: u8[>..] = [];
+    if !::obj_get(store, mkey[..], raw, etag) { return false; }
+    var m = DrManifest {};
+    if !decode_manifest(raw[..], m) { return false; }
+    if m.branch[..] != br { return false; }
+    if !tls_crypto::verify_bytes(signer, m.manifest_hash[..], m.sig) { return false; }
+    if m.created_wall > max_created { max_created = m.created_wall; }
     var ckey: u8[>..] = [];
-    var max_created: i64 = 0;
-    for br in active_branches {
-        if !valid_branch_name(br) { return 0; }
-        manifest_key(br, mkey);
-        if !::obj_get(store, mkey[..], raw, etag) { return 0; } // Fail closed: never GC if any active manifest is unreadable!
-        var m = DrManifest {};
-        if !decode_manifest(raw[..], m) { return 0; }
-        if m.branch[..] != br { return 0; }
-        if !tls_crypto::verify_bytes(signer, m.manifest_hash[..], m.sig) { return 0; }
-        if m.created_wall > max_created { max_created = m.created_wall; }
-        for ch in m.chunks {
-            gfork_core::chunk_obj_key(ch.obj_digest, ckey);
-            let _ = insert(live_set, ckey[..], 1 as u8);
-        }
+    for ch in m.chunks {
+        gfork_core::chunk_obj_key(ch.obj_digest, ckey);
+        let _ = insert(live_set, ckey[..], 1 as u8);
     }
+    return true;
+}
+
+fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: const (const u8[:])[:],
+                                now_wall: time::WallSec, grace_sec: i64) -> i64 {
+    if grace_sec < 0 { return 0; }
+    var live_set = string_dictionary<u8> {};
+    var seen_br = string_dictionary<u8> {};
+    var max_created: i64 = 0;
+    var n_marked: i64 = 0;
+
+    // 1. Mark EVERY explicitly supplied active branch (fail closed on missing/unverified!).
+    for br in active_branches {
+        if contains(seen_br, br) { continue; }
+        let _ = insert(seen_br, br, 1 as u8);
+        if !gc_mark_branch_manifest(store, signer, br, live_set, max_created) { return 0; }
+        n_marked += 1;
+    }
+    // 2. Auto-discover ALL `"manifests/<branch>/head"` keys in bucket (protects active `branch_from_s3` clones!).
+    var all_mans: u8[][>..] = [];
+    if !::obj_list(store, "manifests/", all_mans) { return 0; }
+    for mk in all_mans {
+        let br = extract_head_branch(mk[..]);
+        if br.len == 0 || contains(seen_br, br) { continue; }
+        let _ = insert(seen_br, br, 1 as u8);
+        if !gc_mark_branch_manifest(store, signer, br, live_set, max_created) { return 0; }
+        n_marked += 1;
+    }
+    if n_marked == 0 { return 0; }
     if now_wall.sec < max_created || (now_wall.sec - max_created) < grace_sec { return 0; }
 
     var all_chunks: u8[][>..] = [];
@@ -610,6 +968,10 @@ fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: co
     var deleted: i64 = 0;
     for ck in all_chunks {
         if !contains(live_set, ck[..]) {
+            // Per-chunk `obj_mtime` grace protects in-flight uploads whose manifest hasn't been CAS-published yet!
+            let mtime = ::obj_mtime(store, ck[..]);
+            if mtime < 0 { continue; } // Fail closed on unknown mtime!
+            if mtime > 0 && (now_wall.sec < mtime || (now_wall.sec - mtime) < grace_sec) { continue; }
             if ::obj_del(store, ck[..]) { deleted += 1; }
         }
     }

@@ -205,3 +205,82 @@ fn verify_watch_spec(rep: spec::VerifyReport&) {
         rep
     );
 }
+
+// ============================================================================
+// Stage 41A: Formal `@spec::model("push_credit_dbr")` — Credit-Paced Push + DBR Rope
+// ============================================================================
+
+const PC_CAP: i8 = 3;
+
+@spec::model("push_credit_dbr")
+struct PushCreditModel {
+    in_flight: i8   = 0,     // 0..PC_CAP (bounded RAM under arbitrarily slow consumers!)
+    rope_red:  bool = false, // DbrRope escalated to Red iff in_flight == PC_CAP
+    spilled:   i8   = 0,     // Bounded count of SpillToWal/Coalesce/Shed overflow actions
+    acked:     i8   = 0,     // Consumer acks returned
+}
+
+fn pc_step(cur: const PushCreditModel&, em: spec::Emitter<PushCreditModel>&) {
+    // 0: EmitAdmitted (available credit -> increment in_flight, update rope_red)
+    if cur.in_flight < PC_CAP {
+        var n = cur;
+        n.in_flight += 1;
+        n.rope_red = n.in_flight >= PC_CAP;
+        spec::emit(em, 0, n);
+    }
+    // 1: OverflowPolicyHandled (window full -> Coalesce/DropOldest/SpillToWal/Shed without stalling or OOM!)
+    if cur.in_flight == PC_CAP && cur.spilled < 2 {
+        var n = cur;
+        n.rope_red = true;
+        n.spilled += 1;
+        spec::emit(em, 1, n);
+    }
+    // 2: ConsumerAck (credit_release_rope: releases credit AND clears Red rope once below cap!)
+    if cur.in_flight > 0 {
+        var n = cur;
+        n.in_flight -= 1;
+        n.rope_red = n.in_flight >= PC_CAP;
+        if n.acked < 3 { n.acked += 1; }
+        spec::emit(em, 2, n);
+    }
+    // 3: IdleTick (stutter at drained state -> 0 deadlocks!)
+    if cur.in_flight == 0 {
+        spec::emit(em, 3, cur);
+    }
+}
+
+fn ::spec_step(cur: const gfork_core_spec::PushCreditModel&, em: spec::Emitter<gfork_core_spec::PushCreditModel>&) {
+    gfork_core_spec::pc_step(cur, em);
+}
+
+pure fn ::spec_inv(st: const gfork_core_spec::PushCreditModel&, idx: i64) -> bool {
+    return match idx {
+        0 => st.in_flight >= 0 && st.in_flight <= gfork_core_spec::PC_CAP,
+        1 => st.rope_red == (st.in_flight >= gfork_core_spec::PC_CAP),
+        _ => st.spilled <= 2 && st.acked <= 3,
+    };
+}
+
+pure fn ::spec_wit(st: const gfork_core_spec::PushCreditModel&, idx: i64) -> bool {
+    return match idx {
+        0 => st.rope_red && st.spilled > 0,
+        _ => !st.rope_red && st.in_flight == 0 && st.acked > 0,
+    };
+}
+
+pure fn ::spec_temp(st: const gfork_core_spec::PushCreditModel&, idx: i64, is_q: bool) -> bool {
+    return if is_q { !st.rope_red && st.in_flight < gfork_core_spec::PC_CAP } else { st.rope_red };
+}
+
+fn verify_push_credit_dbr_spec(rep: spec::VerifyReport&) {
+    let inits: PushCreditModel[1] = [PushCreditModel {}];
+    let acts: (const u8[:])[4] = ["emit_admitted", "overflow_handled", "consumer_ack", "idle_tick"];
+    let invs: (const u8[:])[3] = ["bounded_in_flight", "rope_red_iff_at_cap", "bounded_counters"];
+    let wits: (const u8[:])[2] = ["overflow_under_slow_consumer", "drained_after_ack"];
+    let temps: spec::TemporalDesc[1] = [spec::TemporalDesc { name: "red_pressure_can_drain", kind: spec::TEMP_LEADSTO }];
+    spec::verify_exact(
+        inits[..], acts[..], invs[..], wits[..], temps[..],
+        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, progress_every: 0, .. },
+        rep
+    );
+}

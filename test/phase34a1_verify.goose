@@ -360,7 +360,7 @@ fn main() { let _ = bad_ior_step(); }
         assert(!gfork_core::enqueue_put(core, 0, gfork_core::CURSOR_TABLE_ID, "x", "y", 1));
         assert(!gfork_core::enqueue_req(core, 0, 99, 0, "x", "y", 1));
         var huge_val: u8[>..] = [];
-        huge_val.resize(gfork_core::PAGE_SIZE, 0x41);
+        huge_val.resize(gfork_core::effective_wal_cap(core) + 1, 0x41);
         assert(!gfork_core::enqueue_put(core, 0, 1, "big", huge_val[..], 1));
 
         // Enqueue across 4 independent worker SPSC rings (0 MPSC CAS contention).

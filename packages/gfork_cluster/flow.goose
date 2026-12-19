@@ -8,7 +8,7 @@
 //   - `sse::SharedStream` + `gfork_stream::watch_from` for zero-gap `Last-Event-ID` SSE catch-up
 namespace flow;
 
-import std, sim, time, binary, crypto, tls_crypto, gfork_core, gfork_kv, gfork_stream, sse;
+import sim, time, binary, crypto, tls_crypto, gfork_core, gfork_kv, gfork_stream, sse;
 
 const FLOW_OUTBOX_PREFIX: const u8[:] = "_flow_outbox/";
 const FLOW_STATE_PREFIX:  const u8[:] = "_flow_state/";
@@ -84,6 +84,76 @@ fn drain_outbox_item<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
     if !app && !dup { return 0, false; }
     let _, ok_d = gfork_kv::kv_del(kv, core, dev, s, ob_k[..]);
     if !ok_d { return off, false; }
+    return off, true;
+}
+
+// Stage 41A P0 crash-loss closure: atomically commits BOTH the durable `gfork_stream` WAL frame
+// (`STREAM_TABLE_ID = 61`) AND the outbox key deletion in ONE single `gfork_core::commit_batch`!
+fn drain_outbox_item_wal<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                            part: gfork_stream::StreamPartition&, outbox_id: const u8[:],
+                            producer_id: u64, producer_seq: u64, prio: u8 = 0) -> u64, bool {
+    if outbox_id.len == 0 || producer_id == 0 || producer_seq == 0 { return 0, false; }
+    // Never flip a non-empty RAM-only partition into WAL-backed mode (would lose prior RAM payloads!).
+    if !part.wal_backed && part.msgs.len > 0 { return 0, false; }
+    let ob_k = str(FLOW_OUTBOX_PREFIX, outbox_id);
+    var raw: u8[>..] = [];
+    let found, ok_g = gfork_kv::kv_get(kv, core, dev, s, ob_k[..], raw);
+    if !ok_g || !found || raw.len < 8 { return 0, false; }
+    let vis_ns = binary::u64le(raw[..], 0) as! i64;
+    let payload = raw[8..];
+
+    let off = part.next_offset;
+    let pi = gfork_stream::prod_find_idx(part, producer_id);
+    var is_dup = false;
+    if pi >= 0 {
+        if producer_seq <= part.producers[pi].last_seq { is_dup = true; }
+        else if producer_seq != part.producers[pi].last_seq + 1 { return 0, false; }
+    } else if producer_seq != 1 {
+        return 0, false;
+    }
+
+    let kv_sid = gfork_kv::kv_shard_of(ob_k[..], kv.cfg.n_shards);
+    let kv_tid = gfork_kv::kv_table_id(kv_sid);
+    let cts = kv.lamport_ts + 1;
+
+    if is_dup {
+        let _, ok_d = gfork_kv::kv_del(kv, core, dev, s, ob_k[..]);
+        return 0, ok_d;
+    }
+    var wkey: u8[>..] = [];
+    var wval: u8[>..] = [];
+    gfork_stream::stream_wal_key(part.name[..], off, wkey);
+    gfork_stream::encode_stream_wal_val(producer_id, producer_seq, vis_ns, gfork_stream::MsgStatus.Ready,
+                                        0, prio & 3, payload, wval);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + wkey.len + wval.len) +
+               gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + ob_k.len);
+    if !gfork_kv::kv_ensure_wal_space(kv, core, dev, s, need) { return 0, false; }
+    let e1 = gfork_core::enqueue_put(core, 0, gfork_core::STREAM_TABLE_ID, wkey[..], wval[..], off);
+    let e2 = e1 && gfork_core::enqueue_del(core, 0, kv_tid, ob_k[..], cts);
+    if !e2 {
+        gfork_core::init_workers(core);
+        return 0, false;
+    }
+    let cr = gfork_core::commit_batch(core, dev, s);
+    if !cr.ok { return 0, false; }
+    if cr.last_lsn > kv.global_lsn { kv.global_lsn = cr.last_lsn; }
+    kv.lamport_ts = cts;
+    let _ = gfork_kv::kv_upsert_mem(kv, kv_sid, ob_k[..], "", cr.last_lsn, cts, true);
+    kv.hdrs[kv_sid].shard_lsn = cr.last_lsn;
+    kv.hdrs[kv_sid].commit_ts = cts;
+    kv.hdrs[kv_sid].puts += 1;
+
+    // Update in-memory stream index strictly AFTER the single atomic WAL batch committed!
+    part.wal_backed = true;
+    part.next_offset += 1;
+    gfork_stream::prod_record_commit(part, producer_id, producer_seq, off);
+    part.msgs.push(gfork_stream::StreamMsg {
+        offset: off, producer_id: producer_id, producer_seq: producer_seq,
+        visible_at_wall_ns: vis_ns, status: gfork_stream::MsgStatus.Ready,
+        fence_token: 0, deliveries: 0, prio: prio & 3,
+        lease_until: time::MonoNs { ns: 0 }, p_off: 0, p_len: payload.len,
+    });
+    gfork_stream::push_ready_or_delay(part, off, vis_ns, prio & 3);
     return off, true;
 }
 

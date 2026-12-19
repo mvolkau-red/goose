@@ -7,9 +7,36 @@
 // - Formal `@spec::model("gfork_stream")` verified by exhaustive exact BFS (including `TEMP_INEVITABLE`).
 namespace gfork_stream;
 
-import std, time, binary, blake3, spec, storage_sim;
+import std, sim, time, binary, blake3, spec, storage_sim, gfork_core, shard_router;
 
 const MAX_LEASE_MS: i64 = 31536000000; // 1 year cap prevents `MonoNs` i64 overflow
+const PRIO_P0:      u8  = 0;           // Highest priority lane
+const PRIO_P1:      u8  = 1;
+const PRIO_P2:      u8  = 2;           // Default priority lane
+const PRIO_P3:      u8  = 3;           // Background / bulk lane
+const READY_OFF_MASK: u64 = 0x03FFFFFFFFFFFFFF; // Lower 58 bits = offset; upper 2 bits (58..59) = prio (0..3)
+
+pure fn pack_ready_key(prio: u8, offset: u64) -> u64 {
+    let p: u64 = prio & 3;
+    return (p << 58) | (offset & READY_OFF_MASK);
+}
+
+pure fn unpack_ready_offset(k: u64) -> u64 {
+    return k & READY_OFF_MASK;
+}
+
+// Capped exponential retry backoff in nanoseconds (`base_ms * 2^(deliveries - 1)` clamped to `max_ms`).
+pure fn backoff_delay_ns(deliveries: i32, base_ms: i64 = 100, max_ms: i64 = 30000) -> i64 {
+    let b = if base_ms < 1 { 1 } else { base_ms };
+    let cap = if max_ms < b { b } else if max_ms > MAX_LEASE_MS { MAX_LEASE_MS } else { max_ms };
+    let sh = if deliveries <= 1 { 0 } else if deliveries > 20 { 20 } else { (deliveries - 1) as i64 };
+    var d = b;
+    for _ in 0..sh {
+        if d > cap / 2 { d = cap; break; }
+        d *= 2;
+    }
+    return d * time::NS_PER_MS;
+}
 
 enum MsgStatus {
     Ready,
@@ -26,16 +53,18 @@ struct StreamMsg {
     status:             MsgStatus    = MsgStatus.Ready,
     fence_token:        u64          = 0,
     deliveries:         i32          = 0,
+    prio:               u8           = 0,
     lease_until:        time::MonoNs = time::MonoNs { ns: 0 },
     p_off:              i64          = 0,
     p_len:              i64          = 0,
 }
 
 struct ColdStreamSeg {
-    seg_id:       u64    = 0,
-    first_offset: u64    = 0,
-    last_offset:  u64    = 0,
-    digest:       u8[32] = [0; 32],
+    seg_id:          u64    = 0,
+    first_offset:    u64    = 0,
+    last_offset:     u64    = 0,
+    sealed_wall_sec: i64    = 0,
+    digest:          u8[32] = [0; 32],
 }
 
 const DEFAULT_MAX_PRODUCERS: i64 = 4096;
@@ -82,6 +111,7 @@ root struct StreamPartition {
     lease_heap:      LeaseNode[>..]      = [],
     cold_segs:       ColdStreamSeg[>..]  = [],
     dlq_offsets:     u64[>..]            = [],
+    wal_backed:      bool                = false,
 }
 
 pure fn prod_mix(id: u64) -> u64 {
@@ -193,11 +223,11 @@ pure fn lease_before(a: LeaseNode, b: LeaseNode) -> bool {
            (a.lease_until_ns == b.lease_until_ns && a.offset < b.offset);
 }
 
-fn push_ready_or_delay(p: StreamPartition&, off: u64, visible_at_wall_ns: i64) {
+fn push_ready_or_delay(p: StreamPartition&, off: u64, visible_at_wall_ns: i64, prio: u8 = 0) {
     if visible_at_wall_ns > 0 {
         heap_push(p.delay_heap, DelayNode { visible_at_wall_ns: visible_at_wall_ns, offset: off }) { a, b => delay_before(a, b) };
     } else {
-        heap_push(p.ready_heap, off) { a, b => a < b };
+        heap_push(p.ready_heap, pack_ready_key(prio, off)) { a, b => a < b };
     }
 }
 
@@ -236,15 +266,142 @@ fn partition_init(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 
     p.lease_heap.clear();
     p.cold_segs.clear();
     p.dlq_offsets.clear();
+    p.wal_backed = false;
     return true;
+}
+
+// 1-line zero-config WAL-backed stream opener (`table_id = gfork_core::STREAM_TABLE_ID = 61`, 0 RAM payload copy!).
+fn stream_open(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 3,
+               max_producers: i64 = DEFAULT_MAX_PRODUCERS) -> bool {
+    if !partition_init(p, name, max_deliveries, max_producers) { return false; }
+    p.wal_backed = true;
+    return true;
+}
+
+// Compact `binary::write_uleb128` WAL frame codec for `gfork_stream` v2 (`STREAM_TABLE_ID = 61`).
+fn stream_wal_key(part_name: const u8[:], offset: u64, out: u8[>..]&) {
+    out.clear();
+    format(out, "_st/", part_name, "/", offset);
+}
+
+fn encode_stream_wal_val(producer_id: u64, producer_seq: u64, visible_at_wall_ns: i64,
+                         status: MsgStatus, deliveries: i32, prio: u8,
+                         payload: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let st_b: u64 = match status {
+        .Ready  => 0,
+        .Leased => 1,
+        .Acked  => 2,
+        .Dlq    => 3,
+    };
+    binary::write_uleb128(out, producer_id);
+    binary::write_uleb128(out, producer_seq);
+    binary::write_uleb128(out, if visible_at_wall_ns > 0 { visible_at_wall_ns as! u64 } else { 0 });
+    binary::write_uleb128(out, st_b);
+    binary::write_uleb128(out, if deliveries > 0 { deliveries as! u64 } else { 0 });
+    binary::write_uleb128(out, prio & 3);
+    binary::write_uleb128(out, payload.len as! u64);
+    if payload.len > 0 { out.append(payload); }
+}
+
+struct DecodedStreamWalVal {
+    ok:                 bool      = false,
+    producer_id:        u64       = 0,
+    producer_seq:       u64       = 0,
+    visible_at_wall_ns: i64       = 0,
+    status:             MsgStatus = MsgStatus.Ready,
+    deliveries:         i32       = 0,
+    prio:               u8        = 0,
+    pay_off:            i64       = 0,
+    pay_len:            i64       = 0,
+}
+
+fn decode_stream_wal_val(raw: const u8[:]) -> DecodedStreamWalVal {
+    var rd = binary::reader(raw);
+    let pid, ok1 = binary::read_uleb128(rd);
+    let pseq, ok2 = binary::read_uleb128(rd);
+    let vis_u, ok3 = binary::read_uleb128(rd);
+    let st_u, ok4 = binary::read_uleb128(rd);
+    let del_u, ok5 = binary::read_uleb128(rd);
+    let prio_u, ok6 = binary::read_uleb128(rd);
+    let plen_u, ok7 = binary::read_uleb128(rd);
+    let pos = rd.pos;
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || st_u > 3 || prio_u > 3 {
+        return DecodedStreamWalVal {};
+    }
+    if vis_u > 0x7FFFFFFFFFFFFFFF || del_u > 0x7FFFFFFF || plen_u > ((raw.len - pos) as! u64) {
+        return DecodedStreamWalVal {};
+    }
+    let plen = plen_u as! i64;
+    if pos + plen != raw.len { return DecodedStreamWalVal {}; }
+    let st = if st_u == 0 { MsgStatus.Ready }
+             else if st_u == 1 { MsgStatus.Leased }
+             else if st_u == 2 { MsgStatus.Acked }
+             else { MsgStatus.Dlq };
+    return DecodedStreamWalVal {
+        ok: true,
+        producer_id: pid,
+        producer_seq: pseq,
+        visible_at_wall_ns: vis_u as! i64,
+        status: st,
+        deliveries: del_u as! i32,
+        prio: prio_u as! u8,
+        pay_off: pos,
+        pay_len: plen,
+    };
+}
+
+// Shared bounded-LRU producer sequence commit helper (reused by `produce`, `produce_wal`, `recover_stream_wal`, `flow`).
+fn prod_record_commit(p: StreamPartition&, producer_id: u64, producer_seq: u64, off: u64) {
+    if producer_id == 0 || producer_seq == 0 { return; }
+    let pi = prod_find_idx(p, producer_id);
+    if pi >= 0 {
+        if producer_seq > p.producers[pi].last_seq { p.producers[pi].last_seq = producer_seq; }
+        p.producers[pi].last_seen_off = off;
+        prod_lru_unlink(p, pi as! i32);
+        prod_lru_push_head(p, pi as! i32);
+        return;
+    }
+    var slot: i32 = -1;
+    if p.prod_live >= p.max_producers && p.lru_tail >= 0 {
+        slot = p.lru_tail;
+        prod_lru_unlink(p, slot);
+        prod_tab_tombstone(p, p.producers[slot].producer_id);
+        p.prod_live -= 1;
+    } else if p.prod_free.len > 0 {
+        slot = p.prod_free.pop();
+    }
+    if slot >= 0 {
+        p.producers[slot] = ProducerSeq {
+            producer_id: producer_id, last_seq: producer_seq, last_seen_off: off, alive: true,
+        };
+    } else {
+        slot = p.producers.len as! i32;
+        p.producers.push(ProducerSeq {
+            producer_id: producer_id, last_seq: producer_seq, last_seen_off: off, alive: true,
+        });
+    }
+    p.prod_live += 1;
+    prod_lru_push_head(p, slot);
+    prod_tab_insert(p, producer_id, slot);
+}
+
+// Ensures contiguous WAL space in `GforkCore` before stream WAL writes (auto-flushes Cold + rotates WAL!).
+fn stream_ensure_wal_space<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, need_bytes: i64) -> bool {
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if need_bytes <= 0 || need_bytes > wal_cap { return false; }
+    if (core.wal_tail_off as i64) + need_bytes <= wal_cap { return true; }
+    gfork_core::freeze_warm(core);
+    if !gfork_core::flush_cold(core, dev, s) { return false; }
+    return gfork_core::rotate_wal(core, dev, s);
 }
 
 // Appends a message with exact-once producer sequence check (`producer_id == 0` disables dedup).
 // Set `visible_at_wall_ns > now_wall_ns` for delayed / scheduled jobs (O(log N) min-heap).
 // Returns `(offset, appended, duplicate)`: duplicate returns `(0, false, true)` cleanly without error!
 fn produce(p: StreamPartition&, producer_id: u64, producer_seq: u64, payload: const u8[:],
-           visible_at_wall_ns: i64 = 0) -> u64, bool, bool {
-    if payload.len > 0xFFFFFFFF { return 0, false, false; }
+           visible_at_wall_ns: i64 = 0, prio: u8 = 0) -> u64, bool, bool {
+    if p.wal_backed || payload.len > 0xFFFFFFFF { return 0, false, false; }
     let off = p.next_offset;
     if producer_id != 0 {
         if producer_seq == 0 { return 0, false, false; }
@@ -252,36 +409,10 @@ fn produce(p: StreamPartition&, producer_id: u64, producer_seq: u64, payload: co
         if pi >= 0 {
             if producer_seq <= p.producers[pi].last_seq { return 0, false, true; } // Idempotent dup!
             if producer_seq != p.producers[pi].last_seq + 1 { return 0, false, false; } // Gap rejected!
-            p.producers[pi].last_seq = producer_seq;
-            p.producers[pi].last_seen_off = off;
-            prod_lru_unlink(p, pi as! i32);
-            prod_lru_push_head(p, pi as! i32);
-        } else {
-            if producer_seq != 1 { return 0, false, false; }
-            var slot: i32 = -1;
-            if p.prod_live >= p.max_producers && p.lru_tail >= 0 {
-                // Bounded LRU eviction: reuse least-recently-seen producer slot in-place.
-                slot = p.lru_tail;
-                prod_lru_unlink(p, slot);
-                prod_tab_tombstone(p, p.producers[slot].producer_id);
-                p.prod_live -= 1;
-            } else if p.prod_free.len > 0 {
-                slot = p.prod_free.pop();
-            }
-            if slot >= 0 {
-                p.producers[slot] = ProducerSeq {
-                    producer_id: producer_id, last_seq: 1, last_seen_off: off, alive: true,
-                };
-            } else {
-                slot = p.producers.len as! i32;
-                p.producers.push(ProducerSeq {
-                    producer_id: producer_id, last_seq: 1, last_seen_off: off, alive: true,
-                });
-            }
-            p.prod_live += 1;
-            prod_lru_push_head(p, slot);
-            prod_tab_insert(p, producer_id, slot);
+        } else if producer_seq != 1 {
+            return 0, false, false;
         }
+        prod_record_commit(p, producer_id, producer_seq, off);
     }
     p.next_offset += 1;
     let poff = p.payload_arena.len;
@@ -294,11 +425,60 @@ fn produce(p: StreamPartition&, producer_id: u64, producer_seq: u64, payload: co
         status:             MsgStatus.Ready,
         fence_token:        0,
         deliveries:         0,
+        prio:               prio & 3,
         lease_until:        time::MonoNs { ns: 0 },
         p_off:              poff,
         p_len:              payload.len,
     });
-    push_ready_or_delay(p, off, visible_at_wall_ns);
+    push_ready_or_delay(p, off, visible_at_wall_ns, prio & 3);
+    return off, true, false;
+}
+
+// Durable WAL-backed `produce_wal`: writes payload strictly to `GforkCore` (`STREAM_TABLE_ID = 61`,
+// leaving `p.payload_arena.len == 0`!) with exact-once producer dedup & 4-band priority lanes!
+fn produce_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                  producer_id: u64, producer_seq: u64, payload: const u8[:],
+                  visible_at_wall_ns: i64 = 0, prio: u8 = 0) -> u64, bool, bool {
+    if (!p.wal_backed && p.msgs.len > 0) || payload.len > 0xFFFFFFFF { return 0, false, false; }
+    let off = p.next_offset;
+    // Validate producer sequence BEFORE committing WAL frame (0 phantom WAL writes on dup/gap!).
+    if producer_id != 0 {
+        if producer_seq == 0 { return 0, false, false; }
+        let pi = prod_find_idx(p, producer_id);
+        if pi >= 0 {
+            if producer_seq <= p.producers[pi].last_seq { return 0, false, true; }
+            if producer_seq != p.producers[pi].last_seq + 1 { return 0, false, false; }
+        } else if producer_seq != 1 {
+            return 0, false, false;
+        }
+    }
+    var wkey: u8[>..] = [];
+    var wval: u8[>..] = [];
+    stream_wal_key(p.name[..], off, wkey);
+    encode_stream_wal_val(producer_id, producer_seq, visible_at_wall_ns, MsgStatus.Ready, 0, prio & 3, payload, wval);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + wkey.len + wval.len);
+    if !stream_ensure_wal_space(core, dev, s, need) { return 0, false, false; }
+    let _, ok_w = gfork_core::put(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], wval[..], off);
+    if !ok_w { return 0, false, false; }
+
+    // Commit producer dedup entry & in-memory index ONLY AFTER durable WAL fsync!
+    prod_record_commit(p, producer_id, producer_seq, off);
+    p.wal_backed = true;
+    p.next_offset += 1;
+    p.msgs.push(StreamMsg {
+        offset:             off,
+        producer_id:        producer_id,
+        producer_seq:       producer_seq,
+        visible_at_wall_ns: visible_at_wall_ns,
+        status:             MsgStatus.Ready,
+        fence_token:        0,
+        deliveries:         0,
+        prio:               prio & 3,
+        lease_until:        time::MonoNs { ns: 0 },
+        p_off:              0,
+        p_len:              payload.len,
+    });
+    push_ready_or_delay(p, off, visible_at_wall_ns, prio & 3);
     return off, true, false;
 }
 
@@ -315,7 +495,7 @@ fn transition_retry_or_dlq(p: StreamPartition&, idx: i64) {
         p.dlq_offsets.push(p.msgs[idx].offset);
     } else {
         p.msgs[idx].status = MsgStatus.Ready;
-        push_ready_or_delay(p, p.msgs[idx].offset, p.msgs[idx].visible_at_wall_ns);
+        push_ready_or_delay(p, p.msgs[idx].offset, p.msgs[idx].visible_at_wall_ns, p.msgs[idx].prio);
     }
 }
 
@@ -358,12 +538,13 @@ fn claim(p: StreamPartition&, now_mono: time::MonoNs, now_wall_ns: i64,
         let idx = find_msg_idx(p, dn.offset);
         if idx >= 0 && p.msgs[idx].status == MsgStatus.Ready &&
            p.msgs[idx].visible_at_wall_ns <= now_wall_ns {
-            heap_push(p.ready_heap, dn.offset) { a, b => a < b };
+            heap_push(p.ready_heap, pack_ready_key(p.msgs[idx].prio, dn.offset)) { a, b => a < b };
         }
     }
     let vis_ms = clamp(visibility_ms, 1, MAX_LEASE_MS);
     while p.ready_heap.len > 0 {
-        let off = heap_pop(p.ready_heap) { a, b => a < b };
+        let rkey = heap_pop(p.ready_heap) { a, b => a < b };
+        let off = unpack_ready_offset(rkey);
         let i = find_msg_idx(p, off);
         if i < 0 || p.msgs[i].status != MsgStatus.Ready { continue; }
         if p.msgs[i].visible_at_wall_ns > now_wall_ns {
@@ -382,10 +563,392 @@ fn claim(p: StreamPartition&, now_mono: time::MonoNs, now_wall_ns: i64,
         out.offset = off;
         out.fence_token = ft;
         out.deliveries = p.msgs[i].deliveries;
-        out.payload.append(p.payload_arena[p.msgs[i].p_off..p.msgs[i].p_off + p.msgs[i].p_len]);
+        if !p.wal_backed && p.msgs[i].p_off + p.msgs[i].p_len <= p.payload_arena.len {
+            out.payload.append(p.payload_arena[p.msgs[i].p_off..p.msgs[i].p_off + p.msgs[i].p_len]);
+        }
         return true;
     }
     return false;
+}
+
+// WAL-backed `reap_expired_leases_wal`: persists expired-lease `Ready`/`Dlq` transitions durably to WAL!
+fn reap_expired_leases_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                              now_mono: time::MonoNs) -> i64 {
+    var reaped: i64 = 0;
+    while p.lease_heap.len > 0 && p.lease_heap[0].lease_until_ns <= now_mono.ns {
+        let nd = heap_pop(p.lease_heap) { a, b => lease_before(a, b) };
+        let idx = find_msg_idx(p, nd.offset);
+        if idx < 0 { continue; }
+        if p.msgs[idx].status != MsgStatus.Leased ||
+           p.msgs[idx].fence_token != nd.fence_token ||
+           p.msgs[idx].lease_until.ns != nd.lease_until_ns {
+            continue;
+        }
+        let saved = p.msgs[idx];
+        if p.msgs[idx].deliveries >= p.max_deliveries {
+            p.msgs[idx].status = MsgStatus.Dlq;
+        } else {
+            p.msgs[idx].status = MsgStatus.Ready;
+        }
+        if p.wal_backed && !persist_wal_status(p, core, dev, s, idx) {
+            p.msgs[idx] = saved;
+            heap_push(p.lease_heap, nd) { a, b => lease_before(a, b) };
+            break;
+        }
+        if p.msgs[idx].status == MsgStatus.Dlq {
+            p.dlq_offsets.push(p.msgs[idx].offset);
+        } else {
+            push_ready_or_delay(p, p.msgs[idx].offset, p.msgs[idx].visible_at_wall_ns, p.msgs[idx].prio);
+        }
+        reaped += 1;
+    }
+    advance_first_active(p);
+    return reaped;
+}
+
+// WAL-backed `claim_wal`: reaps expired leases durably, persists incremented `deliveries` to WAL (preventing
+// crash-looping poison pills from resetting `deliveries` to 0!), and rolls back cleanly on I/O failure!
+fn claim_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                now_mono: time::MonoNs, now_wall_ns: i64, visibility_ms: i64, out: ClaimedMsg&) -> bool {
+    if p.wal_backed {
+        let _ = reap_expired_leases_wal(p, core, dev, s, now_mono);
+        // Fail closed if WAL persistence failed during expired-lease reaping (never fall through to RAM-only reap!).
+        if p.lease_heap.len > 0 && p.lease_heap[0].lease_until_ns <= now_mono.ns { return false; }
+    }
+    let saved_fence = p.next_fence;
+    if !claim(p, now_mono, now_wall_ns, visibility_ms, out) { return false; }
+    if p.wal_backed {
+        let idx = find_msg_idx(p, out.offset);
+        if idx < 0 { return false; }
+        var wkey: u8[>..] = [];
+        var raw: u8[>..] = [];
+        stream_wal_key(p.name[..], out.offset, wkey);
+        let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
+        let dec = if iok && found { decode_stream_wal_val(raw[..]) } else { DecodedStreamWalVal {} };
+        if !dec.ok || !persist_wal_status_payload(p, core, dev, s, idx, wkey[..], raw[dec.pay_off..dec.pay_off + dec.pay_len]) {
+            // Roll back in-memory claim cleanly on I/O or decode failure!
+            p.msgs[idx].status = MsgStatus.Ready;
+            p.msgs[idx].fence_token = 0;
+            if p.msgs[idx].deliveries > 0 { p.msgs[idx].deliveries -= 1; }
+            p.msgs[idx].lease_until = time::MonoNs { ns: 0 };
+            p.next_fence = saved_fence;
+            push_ready_or_delay(p, out.offset, p.msgs[idx].visible_at_wall_ns, p.msgs[idx].prio);
+            out.offset = 0;
+            out.fence_token = 0;
+            out.deliveries = 0;
+            out.payload.clear();
+            return false;
+        }
+        out.payload.clear();
+        out.payload.append(raw[dec.pay_off..dec.pay_off + dec.pay_len]);
+    }
+    return true;
+}
+
+// WAL-backed durable status transition helper using an already-fetched key & payload (zero double-read!).
+fn persist_wal_status_payload<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                 idx: i64, wkey: const u8[:], payload: const u8[:]) -> bool {
+    let m = p.msgs[idx];
+    var wval: u8[>..] = [];
+    encode_stream_wal_val(m.producer_id, m.producer_seq, m.visible_at_wall_ns, m.status, m.deliveries, m.prio,
+                          payload, wval);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + wkey.len + wval.len);
+    if !stream_ensure_wal_space(core, dev, s, need) { return false; }
+    let _, pok = gfork_core::put(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey, wval[..], m.offset);
+    return pok;
+}
+
+// WAL-backed durable status transition helper (persists `Acked`/`Dlq`/`Ready`/`Leased` + deliveries into `GforkCore`).
+fn persist_wal_status<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                         idx: i64) -> bool {
+    let m = p.msgs[idx];
+    var wkey: u8[>..] = [];
+    var raw: u8[>..] = [];
+    stream_wal_key(p.name[..], m.offset, wkey);
+    let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
+    if !iok || !found { return false; }
+    let dec = decode_stream_wal_val(raw[..]);
+    if !dec.ok { return false; }
+    return persist_wal_status_payload(p, core, dev, s, idx, wkey[..], raw[dec.pay_off..dec.pay_off + dec.pay_len]);
+}
+
+fn ack_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+              offset: u64, fence_token: u64, now_mono: time::MonoNs) -> bool {
+    let idx = active_lease_idx(p, offset, fence_token, now_mono);
+    if idx < 0 { return false; }
+    let saved = p.msgs[idx];
+    p.msgs[idx].status = MsgStatus.Acked;
+    if p.wal_backed && !persist_wal_status(p, core, dev, s, idx) {
+        p.msgs[idx] = saved;
+        return false;
+    }
+    advance_first_active(p);
+    return true;
+}
+
+// Negative-acknowledges a leased message with optional capped exponential backoff, persisting to WAL when `wal_backed`.
+fn nack_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+               offset: u64, fence_token: u64, now_mono: time::MonoNs, now_wall_ns: i64,
+               base_backoff_ms: i64 = 100, max_backoff_ms: i64 = 30000) -> bool {
+    let idx = active_lease_idx(p, offset, fence_token, now_mono);
+    if idx < 0 { return false; }
+    let saved = p.msgs[idx];
+    let delay_ns = backoff_delay_ns(p.msgs[idx].deliveries, base_backoff_ms, max_backoff_ms);
+    let next_vis = if now_wall_ns > 0 { now_wall_ns + delay_ns } else { 0 };
+    if next_vis > p.msgs[idx].visible_at_wall_ns { p.msgs[idx].visible_at_wall_ns = next_vis; }
+    if p.msgs[idx].deliveries >= p.max_deliveries {
+        p.msgs[idx].status = MsgStatus.Dlq;
+    } else {
+        p.msgs[idx].status = MsgStatus.Ready;
+    }
+    if p.wal_backed && !persist_wal_status(p, core, dev, s, idx) {
+        p.msgs[idx] = saved;
+        return false;
+    }
+    if p.msgs[idx].status == MsgStatus.Dlq {
+        p.dlq_offsets.push(offset);
+    } else {
+        push_ready_or_delay(p, offset, p.msgs[idx].visible_at_wall_ns, p.msgs[idx].prio);
+    }
+    advance_first_active(p);
+    return true;
+}
+
+// Redrives a dead-lettered message back to `Ready` (resets deliveries=0, optional `prio` override).
+fn dlq_redrive(p: StreamPartition&, offset: u64, new_visible_wall_ns: i64 = 0, prio: u8 = 255) -> bool {
+    let idx = find_msg_idx(p, offset);
+    if idx < 0 || p.msgs[idx].status != MsgStatus.Dlq { return false; }
+    p.msgs[idx].status = MsgStatus.Ready;
+    p.msgs[idx].deliveries = 0;
+    p.msgs[idx].fence_token = 0;
+    p.msgs[idx].visible_at_wall_ns = new_visible_wall_ns;
+    if prio <= PRIO_P3 { p.msgs[idx].prio = prio; }
+    for di in 0..p.dlq_offsets.len {
+        if p.dlq_offsets[di] == offset {
+            let last = p.dlq_offsets.len - 1;
+            p.dlq_offsets[di] = p.dlq_offsets[last];
+            p.dlq_offsets.pop();
+            break;
+        }
+    }
+    if idx < p.first_active { p.first_active = idx; }
+    push_ready_or_delay(p, offset, new_visible_wall_ns, p.msgs[idx].prio);
+    return true;
+}
+
+fn dlq_redrive_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                      offset: u64, new_visible_wall_ns: i64 = 0, prio: u8 = 255) -> bool {
+    let idx = find_msg_idx(p, offset);
+    if idx < 0 || p.msgs[idx].status != MsgStatus.Dlq { return false; }
+    let saved = p.msgs[idx];
+    p.msgs[idx].status = MsgStatus.Ready;
+    p.msgs[idx].deliveries = 0;
+    p.msgs[idx].fence_token = 0;
+    p.msgs[idx].visible_at_wall_ns = new_visible_wall_ns;
+    if prio <= PRIO_P3 { p.msgs[idx].prio = prio; }
+    // Persist new `Ready` state to WAL BEFORE mutating `dlq_offsets`/`first_active`/heaps!
+    if p.wal_backed && !persist_wal_status(p, core, dev, s, idx) {
+        p.msgs[idx] = saved;
+        return false;
+    }
+    for di in 0..p.dlq_offsets.len {
+        if p.dlq_offsets[di] == offset {
+            let last = p.dlq_offsets.len - 1;
+            p.dlq_offsets[di] = p.dlq_offsets[last];
+            p.dlq_offsets.pop();
+            break;
+        }
+    }
+    if idx < p.first_active { p.first_active = idx; }
+    push_ready_or_delay(p, offset, new_visible_wall_ns, p.msgs[idx].prio);
+    return true;
+}
+
+// Rebuilds a WAL-backed `StreamPartition` after crash/reboot directly from `GforkCore` (`STREAM_TABLE_ID = 61`)!
+fn recover_stream_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                         name: const u8[:], max_deliveries: i32 = 3,
+                         max_producers: i64 = DEFAULT_MAX_PRODUCERS) -> bool {
+    if !stream_open(p, name, max_deliveries, max_producers) { return false; }
+    var off: u64 = 1;
+    var wkey: u8[>..] = [];
+    var raw: u8[>..] = [];
+    loop {
+        stream_wal_key(name, off, wkey);
+        let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
+        if !iok { return false; }
+        if !found { break; }
+        let dec = decode_stream_wal_val(raw[..]);
+        if !dec.ok { return false; }
+        // In-flight `Leased` messages before crash recover as `Ready` if deliveries < max_deliveries, else `Dlq`!
+        let rec_st = if dec.status == MsgStatus.Leased {
+            if dec.deliveries >= p.max_deliveries { MsgStatus.Dlq } else { MsgStatus.Ready }
+        } else {
+            dec.status
+        };
+        p.msgs.push(StreamMsg {
+            offset:             off,
+            producer_id:        dec.producer_id,
+            producer_seq:       dec.producer_seq,
+            visible_at_wall_ns: dec.visible_at_wall_ns,
+            status:             rec_st,
+            fence_token:        0,
+            deliveries:         dec.deliveries,
+            prio:               dec.prio,
+            lease_until:        time::MonoNs { ns: 0 },
+            p_off:              0,
+            p_len:              dec.pay_len,
+        });
+        if rec_st == MsgStatus.Ready {
+            push_ready_or_delay(p, off, dec.visible_at_wall_ns, dec.prio);
+        } else if rec_st == MsgStatus.Dlq {
+            p.dlq_offsets.push(off);
+        }
+        prod_record_commit(p, dec.producer_id, dec.producer_seq, off);
+        off += 1;
+    }
+    p.next_offset = off;
+    advance_first_active(p);
+    return true;
+}
+
+// ---- Multi-Partition `StreamTopic` (via `shard_router::shard_of_key`) & Consumer-Group Cursors ----
+
+struct TopicProdSeq {
+    part_id:     i64 = 0,
+    producer_id: u64 = 0,
+    last_seq:    u64 = 0,
+}
+
+root struct StreamTopic {
+    name:           u8[>..]           = [],
+    n_partitions:   i64               = 1,
+    wal_backed:     bool              = true,
+    max_deliveries: i32               = 3,
+    next_offsets:   u64[>..]          = [],
+    prod_seqs:      TopicProdSeq[>..] = [],
+}
+
+fn topic_part_name(topic_name: const u8[:], pid: i64, out: u8[>..]&) {
+    out.clear();
+    format(out, topic_name, "_p", pid);
+}
+
+fn topic_init(t: StreamTopic&, name: const u8[:], n_partitions: i64,
+              wal_backed: bool = true, max_deliveries: i32 = 3) -> bool {
+    if !valid_partition_name(name) || n_partitions < 1 || n_partitions > 64 { return false; }
+    t.name.clear();
+    t.name.append(name);
+    t.n_partitions = n_partitions;
+    t.wal_backed = wal_backed;
+    t.max_deliveries = if max_deliveries < 1 { 1 } else { max_deliveries };
+    t.next_offsets.clear();
+    t.next_offsets.resize(n_partitions, 1);
+    t.prod_seqs.clear();
+    return true;
+}
+
+pure fn topic_find_prod(t: const StreamTopic&, pid: i64, producer_id: u64) -> i64 {
+    for i in 0..t.prod_seqs.len {
+        if t.prod_seqs[i].part_id == pid && t.prod_seqs[i].producer_id == producer_id { return i; }
+    }
+    return -1;
+}
+
+// Recovers all partition offsets & exact-once producer sequences for `StreamTopic` from `GforkCore` after reboot!
+fn topic_recover_wal<D>(t: StreamTopic&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    if t.n_partitions <= 0 || t.next_offsets.len < t.n_partitions { return false; }
+    t.prod_seqs.clear();
+    var pname: u8[>..] = [];
+    var wkey: u8[>..] = [];
+    var raw: u8[>..] = [];
+    for pid in 0..t.n_partitions {
+        topic_part_name(t.name[..], pid, pname);
+        var off: u64 = 1;
+        loop {
+            stream_wal_key(pname[..], off, wkey);
+            let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
+            if !iok { return false; }
+            if !found { break; }
+            let dec = decode_stream_wal_val(raw[..]);
+            if !dec.ok { return false; }
+            if dec.producer_id != 0 && dec.producer_seq > 0 {
+                let pi = topic_find_prod(t, pid, dec.producer_id);
+                if pi >= 0 {
+                    if dec.producer_seq > t.prod_seqs[pi].last_seq { t.prod_seqs[pi].last_seq = dec.producer_seq; }
+                } else {
+                    t.prod_seqs.push(TopicProdSeq { part_id: pid, producer_id: dec.producer_id, last_seq: dec.producer_seq });
+                }
+            }
+            off += 1;
+        }
+        t.next_offsets[pid] = off;
+    }
+    return true;
+}
+
+pure fn topic_partition_of(t: const StreamTopic&, routing_key: const u8[:]) -> i64 {
+    return shard_router::shard_of_key(routing_key, t.n_partitions);
+}
+
+fn topic_produce_wal<D>(t: StreamTopic&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                        routing_key: const u8[:], producer_id: u64, producer_seq: u64,
+                        payload: const u8[:], visible_at_wall_ns: i64 = 0, prio: u8 = 0) -> i64, u64, bool, bool {
+    if t.n_partitions <= 0 || t.next_offsets.len < t.n_partitions { return -1, 0, false, false; }
+    let pid = topic_partition_of(t, routing_key);
+    if producer_id != 0 {
+        if producer_seq == 0 { return pid, 0, false, false; }
+        let pi = topic_find_prod(t, pid, producer_id);
+        if pi >= 0 {
+            if producer_seq <= t.prod_seqs[pi].last_seq { return pid, 0, false, true; }
+            if producer_seq != t.prod_seqs[pi].last_seq + 1 { return pid, 0, false, false; }
+        } else if producer_seq != 1 {
+            return pid, 0, false, false;
+        }
+    }
+    let off = t.next_offsets[pid];
+    var pname: u8[>..] = [];
+    topic_part_name(t.name[..], pid, pname);
+    var wkey: u8[>..] = [];
+    var wval: u8[>..] = [];
+    stream_wal_key(pname[..], off, wkey);
+    encode_stream_wal_val(producer_id, producer_seq, visible_at_wall_ns, MsgStatus.Ready, 0, prio & 3, payload, wval);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + wkey.len + wval.len);
+    if !stream_ensure_wal_space(core, dev, s, need) { return pid, 0, false, false; }
+    let _, ok_w = gfork_core::put(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], wval[..], off);
+    if !ok_w { return pid, 0, false, false; }
+    if producer_id != 0 {
+        let pi = topic_find_prod(t, pid, producer_id);
+        if pi >= 0 { t.prod_seqs[pi].last_seq = producer_seq; }
+        else { t.prod_seqs.push(TopicProdSeq { part_id: pid, producer_id: producer_id, last_seq: producer_seq }); }
+    }
+    t.next_offsets[pid] = off + 1;
+    return pid, off, true, false;
+}
+
+fn topic_open_partition_wal<D>(t: const StreamTopic&, pid: i64, core: gfork_core::GforkCore&,
+                               dev: D&, s: sim::Sim&, out: StreamPartition&) -> bool {
+    if pid < 0 || pid >= t.n_partitions { return false; }
+    var pname: u8[>..] = [];
+    topic_part_name(t.name[..], pid, pname);
+    return recover_stream_wal(out, core, dev, s, pname[..], t.max_deliveries);
+}
+
+fn commit_group_cursor<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          group: const u8[:], part_name: const u8[:],
+                          acked_offset: u64, now_ms: u64 = 0) -> u64, bool {
+    let cname = str(group, "/", part_name);
+    return gfork_core::advance_cursor(core, dev, s, cname[..], acked_offset, now_ms);
+}
+
+pure fn load_group_cursor(core: const gfork_core::GforkCore&, group: const u8[:], part_name: const u8[:]) -> u64 {
+    var want: u8[>..] = [];
+    want.append(group);
+    want.push('/');
+    want.append(part_name);
+    for cur in core.cursors {
+        if gfork_core::cursor_name(cur) == want[..] { return cur.acked_lsn; }
+    }
+    return 0;
 }
 
 // O(1) offset lookup (hot `p.msgs` holds strictly consecutive monotonic offsets).
@@ -465,8 +1028,9 @@ fn stream_seg_key(part: const u8[:], seg_id: u64, out: u8[>..]&) {
 // BLAKE3-verified S3 object and compacts BOTH `p.msgs` and `p.payload_arena`!
 // Fails closed if any message `<= up_to_offset` is still `Ready` or `Leased`, or if S3 upload
 // cannot be verified by exact BLAKE3 digest.
-fn seal_cold_segment<C>(p: StreamPartition&, store: C&, up_to_offset: u64) -> bool {
-    if !valid_partition_name(p.name[..]) { return false; }
+fn seal_cold_segment<C>(p: StreamPartition&, store: C&, up_to_offset: u64,
+                        now_wall: time::WallSec = time::WallSec { sec: 0 }) -> bool {
+    if p.wal_backed || !valid_partition_name(p.name[..]) { return false; }
     var count: i64 = 0;
     var first_off: u64 = 0;
     var last_off: u64 = 0;
@@ -506,7 +1070,8 @@ fn seal_cold_segment<C>(p: StreamPartition&, store: C&, up_to_offset: u64) -> bo
     }
     p.next_seg_id += 1;
     p.cold_segs.push(ColdStreamSeg {
-        seg_id: seg_id, first_offset: first_off, last_offset: last_off, digest: dig,
+        seg_id: seg_id, first_offset: first_off, last_offset: last_off,
+        sealed_wall_sec: now_wall.sec, digest: dig,
     });
     // Compact BOTH `p.msgs` and `p.payload_arena` so hot RAM is actually reclaimed!
     var keep: StreamMsg[>..] = [];
@@ -543,11 +1108,34 @@ fn seal_cold_segment<C>(p: StreamPartition&, store: C&, up_to_offset: u64) -> bo
     return true;
 }
 
+// Deletes cold S3 stream segments older than `ttl_sec` (requires `sealed_wall_sec > 0`).
+fn gc_cold_segments<C>(p: StreamPartition&, store: C&, now_wall: time::WallSec, ttl_sec: i64) -> i64 {
+    if ttl_sec < 0 { return 0; }
+    var kept: ColdStreamSeg[>..] = [];
+    var skey: u8[>..] = [];
+    var deleted: i64 = 0;
+    for seg in p.cold_segs {
+        if seg.sealed_wall_sec > 0 && now_wall.sec >= seg.sealed_wall_sec &&
+           (now_wall.sec - seg.sealed_wall_sec) >= ttl_sec {
+            stream_seg_key(p.name[..], seg.seg_id, skey);
+            if ::obj_del(store, skey[..]) {
+                deleted += 1;
+                continue;
+            }
+        }
+        kept.push(seg);
+    }
+    p.cold_segs.clear();
+    for seg in kept { p.cold_segs.push(seg); }
+    return deleted;
+}
+
 // Seamlessly tails messages `offset >= from_offset` across Cold S3 segments -> Hot RAM in order!
 fn watch_from<C>(p: const StreamPartition&, store: C&, from_offset: u64, max_items: i64,
                  offsets_out: u64[>..]&, payloads_out: u8[][>..]&) -> bool {
     offsets_out.clear();
     payloads_out.clear();
+    if p.wal_backed { return false; } // Use `watch_from_wal` for WAL-backed partitions (`payload_arena` is empty!).
     if max_items == 0 { return true; }
     let lim = if max_items < 0 { 1024 } else { max_items };
     var skey: u8[>..] = [];
@@ -580,6 +1168,35 @@ fn watch_from<C>(p: const StreamPartition&, store: C&, from_offset: u64, max_ite
     for m in p.msgs {
         if offsets_out.len >= lim { break; }
         if m.offset >= from_offset {
+            offsets_out.push(m.offset);
+            payloads_out.push(str(p.payload_arena[m.p_off..m.p_off + m.p_len]));
+        }
+    }
+    return true;
+}
+
+// Tails WAL-backed partition messages `offset >= from_offset` directly from `GforkCore` (`STREAM_TABLE_ID = 61`).
+fn watch_from_wal<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                     from_offset: u64, max_items: i64,
+                     offsets_out: u64[>..]&, payloads_out: u8[][>..]&) -> bool {
+    offsets_out.clear();
+    payloads_out.clear();
+    if max_items == 0 { return true; }
+    let lim = if max_items < 0 { 1024 } else { max_items };
+    var wkey: u8[>..] = [];
+    var raw: u8[>..] = [];
+    for m in p.msgs {
+        if offsets_out.len >= lim { break; }
+        if m.offset < from_offset { continue; }
+        if p.wal_backed {
+            stream_wal_key(p.name[..], m.offset, wkey);
+            let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
+            if !iok || !found { return false; }
+            let dec = decode_stream_wal_val(raw[..]);
+            if !dec.ok { return false; }
+            offsets_out.push(m.offset);
+            payloads_out.push(str(raw[dec.pay_off..dec.pay_off + dec.pay_len]));
+        } else {
             offsets_out.push(m.offset);
             payloads_out.push(str(p.payload_arena[m.p_off..m.p_off + m.p_len]));
         }
