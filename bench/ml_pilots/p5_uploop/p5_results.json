@@ -1,0 +1,30 @@
+{
+  "stage": "40.5F (P5 UpLoop + LIMe + CRC Early-Exit)",
+  "device": "cuda",
+  "train_s": 3.23,
+  "accuracy_by_depth": {
+    "R=1": {
+      "overall_pct": 84.17,
+      "hard_2hop_pct": 68.33
+    },
+    "R=2": {
+      "overall_pct": 84.17,
+      "hard_2hop_pct": 68.33
+    },
+    "R=3": {
+      "overall_pct": 84.17,
+      "hard_2hop_pct": 68.33
+    }
+  },
+  "r23_gain_over_r1_pct": 0.0,
+  "crc_early_exit": {
+    "tau": 0.99,
+    "test_acc_pct": 85.0,
+    "avg_loops": 2.0,
+    "flops_saved_vs_R3_pct": 33.3
+  },
+  "verdict": {
+    "kill_triggered": true,
+    "ruling": "KILL UpLoop (gain=0.0% < 3% or FLOPs saved=33.3% < 30%)"
+  }
+}
