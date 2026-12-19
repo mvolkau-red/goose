@@ -266,6 +266,7 @@ GOOSE_IMPL CodeGen::Layout CodeGen::LayoutFields(const vector<Field> &fields,
         if (f.ispad) {
             lo.offs.push_back(off);
             if (f.padsize >= 0) {
+                if (f.padsize > MAX_VALUE_SIZE - off) LayoutTooLarge(f.line);
                 off += f.padsize;
             } else {
                 // Bare pad: align the next real field to its own size.
@@ -281,6 +282,7 @@ GOOSE_IMPL CodeGen::Layout CodeGen::LayoutFields(const vector<Field> &fields,
         if (ea > 1) off = (off + ea - 1) / ea * ea;
         lo.offs.push_back(off);
         off += FieldSize(ftypes[i]);
+        if (off > MAX_VALUE_SIZE) LayoutTooLarge(f.line);
     }
     lo.size = off;
     return lo;
@@ -326,7 +328,9 @@ GOOSE_IMPL int64_t CodeGen::FixedSize(TypeExpr *t) {
             int64_t maxp = 0;
             for (size_t vi = 0; vi < ei->en->variants.size(); vi++)
                 maxp = std::max(maxp, VariantLayout(ei, (int)vi).size);
-            return TagSize(ei->en) + maxp;
+            auto size = TagSize(ei->en) + maxp;
+            if (size > MAX_VALUE_SIZE) LayoutTooLarge(t->line);
+            return size;
         }
         case TY_VARIANT: {
             auto ei = EIVar(t);
@@ -334,12 +338,13 @@ GOOSE_IMPL int64_t CodeGen::FixedSize(TypeExpr *t) {
         }
         case TY_ARRAY: {
             auto &a = *t->arr;
-            switch (a.akind) {
-                case A_FIXED:   return ArrSize(t->arr) * FixedSize(a.sub);
-                case A_LIMITED: return IntSize(LenStore(t->arr)) +
-                                       ArrSize(t->arr) * FixedSize(a.sub);
-                default: assert(false); return 0;
-            }
+            assert(a.akind == A_FIXED || a.akind == A_LIMITED);
+            auto header = a.akind == A_LIMITED ? IntSize(LenStore(t->arr)) : 0;
+            auto count = ArrSize(t->arr), width = FixedSize(a.sub);
+            // Two valid extents can overflow even an i64 when arrays nest.
+            if (width && count > (MAX_VALUE_SIZE - header) / width)
+                LayoutTooLarge(t->line);
+            return header + count * width;
         }
         default: assert(false); return 0;
     }
@@ -362,7 +367,7 @@ GOOSE_IMPL string CodeGen::FieldC(const string &obj, const vector<Field> &fields
     if (!zerovars.count(name)) {
         BailIfWorker();
         zerovars.insert(name);
-        Append(data, "static ", CT(ft), " ", name, ";", "\n");
+        Append(data, DataLinkage(), CT(ft), " ", name, ";", "\n");
     }
     return name;
 }
@@ -403,14 +408,20 @@ GOOSE_IMPL string CodeGen::Sanitize(string_view ns, string_view name) {
 
 GOOSE_IMPL string CodeGen::Unique(string base) {
     BailIfWorker();
-    if (!used.count(base) && !allfnused.count(base)) {
+    // A global name assigned while a function is being emitted must also avoid
+    // that function's locals, which were allocated before it and may shadow it
+    // in C (a local `d` and the typedef of `struct d` both spell `d_g`).
+    auto taken = [&](const string &s) {
+        return used.count(s) || allfnused.count(s) || fnused.count(s);
+    };
+    if (!taken(base)) {
         used.insert(base);
         if (used_log) used_log->push_back(base);
         return base;
     }
     for (auto n = 2;; n++) {
         auto s = cat(base, "_", n);
-        if (!used.count(s) && !allfnused.count(s)) {
+        if (!taken(s)) {
             used.insert(s);
             if (used_log) used_log->push_back(s);
             return s;
@@ -877,9 +888,9 @@ GOOSE_IMPL string CodeGen::SizeFn(TypeExpr *t) {
     if (sizefns.count(m)) return name;
     BailIfWorker();
     sizefns.insert(m);
-    Append(protos, FnLink(), "int64_t ", name, "(const uint8_t *p);\n");
+    Append(protos, FnLinkage(), "int64_t ", name, "(const uint8_t *p);\n");
     string b;
-    Append(b, FnLink(), "int64_t ", name, "(const uint8_t *p) {\n");
+    Append(b, FnLinkage(), "int64_t ", name, "(const uint8_t *p) {\n");
     Append(b, "    const uint8_t *q = p;\n");
     EmitSizeWalk(b, t, "q");
     Append(b, "    return q - p;\n}\n\n");
@@ -1049,10 +1060,10 @@ GOOSE_IMPL string CodeGen::VerifyFn(TypeExpr *elem) {
     if (verifyfns.count(m)) return name;
     BailIfWorker();
     verifyfns.insert(m);
-    Append(protos, FnLink(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm);\n");
+    Append(protos, FnLinkage(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm);\n");
     vtmpn = 0;
     string b;
-    Append(b, FnLink(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm) {\n");
+    Append(b, FnLinkage(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm) {\n");
     // A type whose values can occupy no bytes has no recoverable element
     // count: only the empty image is one of its arrays.
     if (MinBytes(elem) <= 0) {
@@ -1510,8 +1521,8 @@ GOOSE_IMPL string CodeGen::EqFn(TypeExpr *t) {
     BailIfWorker();
     eqfns.insert(m);
     auto bytes = IsBytesT(t);
-    auto sig = bytes ? cat(FnLink(), "uint8_t ", name, "(const uint8_t *a, const uint8_t *b)")
-                     : cat(FnLink(), "uint8_t ", name, "(const ", CT(t), " *a, const ", CT(t),
+    auto sig = bytes ? cat(FnLinkage(), "uint8_t ", name, "(const uint8_t *a, const uint8_t *b)")
+                     : cat(FnLinkage(), "uint8_t ", name, "(const ", CT(t), " *a, const ", CT(t),
                            " *b)");
     Append(protos, sig, ";\n");
     string bo;
@@ -1545,27 +1556,14 @@ GOOSE_IMPL string CodeGen::EqFn(TypeExpr *t) {
 
 GOOSE_IMPL void CodeGen::EmitEqFixed(string &bo, TypeExpr *t) {
     switch (t->kind) {
-        case TY_STRUCT: {
-            auto si = SI(t);
-            for (size_t i = 0; i < si->st->fields.size(); i++) {
-                auto &f = si->st->fields[i];
-                if (f.ispad || ZeroField(si->ftypes[i])) continue;
+        case TY_STRUCT: case TY_VARIANT: {
+            auto &run = FieldRuns(t).front();
+            for (size_t i = 0; i < run.fields->size(); i++) {
+                auto &f = (*run.fields)[i];
+                if (f.ispad || ZeroField((*run.ftypes)[i])) continue;
                 auto fn = Sanitize(f.name);
-                Append(bo, "    if (!", EqX(si->ftypes[i], cat("a->", fn), cat("b->", fn)),
-                       ") return 0;\n");
-            }
-            Append(bo, "    return 1;\n");
-            return;
-        }
-        case TY_VARIANT: {
-            auto ei = EIVar(t);
-            auto vi = ei->en->VariantIndex(t->var->variant);
-            auto &v = ei->en->variants[vi];
-            for (size_t i = 0; i < v.fields.size(); i++) {
-                if (v.fields[i].ispad || ZeroField(ei->vftypes[vi][i])) continue;
-                auto fn = Sanitize(v.fields[i].name);
-                Append(bo, "    if (!", EqX(ei->vftypes[vi][i], cat("a->", fn),
-                                            cat("b->", fn)), ") return 0;\n");
+                auto eq = EqX((*run.ftypes)[i], cat("a->", fn), cat("b->", fn));
+                Append(bo, "    if (!", eq, ") return 0;\n");
             }
             Append(bo, "    return 1;\n");
             return;

@@ -25,25 +25,15 @@ struct BanachCert {
 }
 
 // O(1) outward-rounded Banach contraction certificate (independent of loop depth R!).
-// Rejects NaN, +Inf inputs, non-contractive gamma_eff, and +Inf radius overflow!
+// Delegates outward-rounded math and NaN/+Inf fail-closed checks to `gfork_prism`.
 pure fn banach_certify_radius(rad_in: f64, spec_cap: f64, km_alpha: f64) -> BanachCert {
-    if !is_finite_f64(rad_in) || !(rad_in >= 0.0) ||
-       !is_finite_f64(spec_cap) || !(spec_cap >= 0.0 && spec_cap < 1.0) ||
-       !is_finite_f64(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) {
-        return BanachCert {};
-    }
-    let lip_up = gfork_prism::mul_up(spec_cap, spec_cap);
-    let one_m_a = gfork_prism::sub_up(1.0, km_alpha);
-    let gamma_up = gfork_prism::add_up(one_m_a, gfork_prism::mul_up(km_alpha, lip_up));
-    if !is_finite_f64(gamma_up) || !(gamma_up < 1.0) {
+    if !is_finite_f64(rad_in) || !(rad_in >= 0.0) { return BanachCert {}; }
+    let gamma_up, g_ok = gfork_prism::banach_gamma_eff_up(spec_cap, km_alpha);
+    if !g_ok {
         return BanachCert { gamma_eff_up: gamma_up, rad_star_up: 0.0, certified: false };
     }
-    let denom_dn = gfork_prism::sub_dn(1.0, gamma_up);
-    if !is_finite_f64(denom_dn) || !(denom_dn > 0.0) {
-        return BanachCert { gamma_eff_up: gamma_up, rad_star_up: 0.0, certified: false };
-    }
-    let rad_up = gfork_prism::div_up(rad_in, denom_dn);
-    if !is_finite_f64(rad_up) {
+    let rad_up, r_ok = gfork_prism::banach_certified_radius_up(rad_in, gamma_up);
+    if !r_ok {
         return BanachCert { gamma_eff_up: gamma_up, rad_star_up: 0.0, certified: false };
     }
     return BanachCert { gamma_eff_up: gamma_up, rad_star_up: rad_up, certified: true };

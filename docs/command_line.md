@@ -171,6 +171,7 @@ beyond those in [§5](#5-options-for-run-build-and-check):
 | `-g`, `--debug-info` | `--debug`, and the C built for stepping the Goose source in a debugger: `#line` directives, so a debugger shows, steps and stops on the Goose source, one breakpoint location to a line; a `<stem>.debug.json` beside the C, which gives a debugger's Goose support the Goose names, types and scopes of functions and locals and the fields and variants of their types; and, unless an `-O` says otherwise, no inlining (`-O0`), so every function keeps a frame of its own. [Debugging](debugger.md) has how to use it. |
 | `--cc name\|path` | The C compiler, as above. |
 | `--standalone` | Compile the runtime into the program, rather than linking the runtime object built once per C compiler. |
+| `--split N` | Compile up to N (1–32) generated C units in parallel before linking, using the selected native C compiler (`--cc`). `1` is the ordinary single-file build. Not supported with `--standalone`, `--shared`, `--include`, or sidecar `c_headers`. Use this for large builds; the actual count is limited by available logical CPUs and emitted function groups. Cross-unit C inlining may be reduced, so measure executable performance as well as build time. With `--stats`, an explicit `--split` also reports Goose and native build phase times. The default stays one unit. |
 | `--shared` | Build a self-contained shared library (`lib<stem>.so`, `lib<stem>.dylib` or `<stem>.dll`) instead of an executable. The library has no C `main`; `goose_init`, `goose_exit` and the program's `export fn` symbols are its host API ([reference §24](reference.md#24-calling-c-and-being-called-from-c)). This implies `--standalone`; `--header out.h` ([§8](#8-writing-the-c-yourself)) writes the host's header too. On macOS the library's install name is `@rpath/` and its file name, so a host linked with `-Wl,-rpath,@executable_path` finds it beside itself. |
 | `-v` | Print each command the build runs, and what it prints. |
 | `--dry-run` | Print the commands the build would run, with their paths, and run none of them. A Makefile or CMake project can take them from here. |
@@ -288,6 +289,7 @@ The `-D` macros that the runtime reads, which configure a program:
 |---|---|---|
 | `GS_DEBUG` | 0 | 1 is what `--debug` sets: the overflow, range and tag checks. |
 | `GS_STACK_STATS` | 0 | 1 makes each thread program report its data stack use on stderr as it ends. |
+| `GS_ABORT_ON_FAIL` | 0 | 1 makes runtime errors (assertion/bounds failures, panics, and stack overflows) in built programs raise `abort()` rather than exiting with 1, for fuzzers and crash harnesses; explicit `exit()` calls and `goose run` are unaffected. |
 | `GS_STACK_RESERVE` | 2 GB | The address space reserved per data stack, which `--stack-reserve` sets. |
 | `GS_THREAD_STACK` | 8 MB | The native stack each worker thread reserves, where the system's default is less (512 KB on macOS, 1 MB on Windows). |
 | `GS_STACK_GAP` | 1 MB | The unmapped gap after each data stack, which makes runaway growth abort. |
@@ -409,6 +411,7 @@ against it (`goose version` prints the runtime's hash, which must match).
 | `--header out.h` | Also write a header for a C host, declaring the program's `export fn`s, of which there must be one at least. The C then has no `main`: the host calls `goose_init(argc, argv)` once, which runs the program's `main`, and then calls the exported functions; `goose_exit()` ends the program, after which `goose_init` may start it again. |
 | `--include header.h` | Have the generated C include this header, for small shims written against the generated types (spec §7.10). May be repeated. |
 | `--jit` | Also run the program in this process. |
+| `--depfile out.d` | Write the inputs of `-o out.c` as a Make or Ninja dependency rule. |
 | `--emit-runtime out.c` | Write the runtime's C. |
 | `--<package>-link msvc\|cc` | Print the path of the response file that links the native part of a package compiled into `goose`, for the `msvc` or `cc` style of command line. |
 
@@ -429,6 +432,47 @@ A `ui` program puts the `ui` response file before the `gfx` one it draws
 through. For packages that are not compiled in, and for a program's own C,
 `goose build --dry-run` prints the commands that build each native part and
 the response file it makes.
+
+### Tracking imports in an external build
+
+With one input and `-o`, use `--depfile` to rerun Goose when an imported
+module changes, without maintaining that list in a second place. For GNU
+Make (the recipe starts with a tab):
+
+```make
+out/app.c: app.goose
+	goose -o "$@" --depfile out/app.d "$<"
+
+-include out/app.d
+```
+
+Or with Ninja:
+
+```ninja
+rule goose
+  command = goose -o $out --depfile $out.d $in
+  depfile = $out.d
+  deps = gcc
+
+build out/app.c: goose app.goose
+```
+
+The target is the C file. Its prerequisites are the source, all resolved
+imports (including packages and standard library modules), existing
+`.build` sidecars, embedded files and shaders, and files read by shader
+`#include` directives. Relative paths are relative to the compiler's
+working directory, not to the depfile. The C compiler tracks C headers.
+Imported inputs also have an empty rule (the Make `-MP` form), so Make can
+recover if an imported file is renamed or removed; Ninja accepts the same
+lines. The root source is not given an empty rule.
+Rebuild explicitly when changing the compiler or its flags, adding a
+sidecar, or changing how an import resolves.
+
+The option is for C emission only, not `goose build`, `--jit` or
+`--multi-test`. Use separate paths for the C, depfile and any header or
+debug map. Spaces, `#` and `$` are quoted. For portability, avoid Make
+metacharacters: control characters, literal backslashes (other than Windows
+separators), `*`, `?`, `[`, `]`, `%`, `;`, `|` and `=` are rejected.
 
 ## 9. Formatting
 

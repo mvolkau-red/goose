@@ -121,12 +121,12 @@ fn test_csv_sep_engine(t: test::Suite&) {
     let sample = "id,name,note\r\n1,alpha,\"hello, \"\"world\"\"\"\r\n2,beta,plain\n";
     var rows: i64 = 0;
     var last_f2: u8[>..] = [];
-    let ok = csv::each_record(sample) { fs =>
+    let err = csv::each_record(sample) { fs =>
         rows += 1;
         if rows == 2 { last_f2.clear(); last_f2.append(fs[2]); }
     };
-    test::check(t, "csv_rfc4180_quoted_and_crlf", ok && rows == 3 && last_f2 == "hello, \"\"world\"\"");
-    test::check(t, "csv_rejects_bare_quote", !csv::each_record("a,b\"c,d\n") { _ => });
+    test::check(t, "csv_rfc4180_quoted_and_crlf", err == -1 && rows == 3 && last_f2 == "hello, \"\"world\"\"");
+    test::eq_i64(t, "csv_rejects_bare_quote", csv::each_record("a,b\"c,d\n") { _ => }, 3);
 
     // Build a 1 MB unquoted + occasional quoted CSV for `scan_tape` + `each_record` benchmark
     var big: u8[>..] = [];

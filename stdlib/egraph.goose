@@ -532,6 +532,28 @@ fn saturate_step(g: EGraph&) -> i64 {
     return saturate_step_with(g, sc);
 }
 
+// Optional rule-schedule hook (`0%` tax when unused or empty): runs one saturation step
+// restricted to rule families listed in `rule_order` while strictly preserving every
+// existing `BackoffScheduler` / §8.2 shield ban (`sc.ban_until[r] >= saved[r]` never lowered).
+fn saturate_step_ordered(g: EGraph&, sc: BackoffScheduler&, rule_order: const u8[:]) -> i64 {
+    if rule_order.len == 0 { return saturate_step_with(g, sc); }
+    var active: bool[16] = [false; 16];
+    for r in rule_order {
+        if r < NUM_RULE_FAMILIES { active[r] = true; }
+    }
+    let saved = sc.ban_until;
+    let mask_ban: i64 = 9223372036854775807;
+    for r in 0..NUM_RULE_FAMILIES {
+        if !active[r] && sc.ban_until[r] < mask_ban { sc.ban_until[r] = mask_ban; }
+    }
+    let merges = saturate_step_with(g, sc);
+    for r in 0..NUM_RULE_FAMILIES {
+        if !active[r] { sc.ban_until[r] = saved[r]; }
+        else if sc.ban_until[r] < saved[r] { sc.ban_until[r] = saved[r]; }
+    }
+    return merges;
+}
+
 fn saturate(g: EGraph&, max_iters: i64 = 16) -> i64 {
     var sc = BackoffScheduler {};
     sched_init(sc);

@@ -19,8 +19,10 @@ struct ProcessResult {
 // this process's environment, and collects what it prints. Its stdin is
 // closed immediately: no input is sent. With `echo` the
 // output is also written to stderr as it arrives, for -v; either way the
-// live line (progress.h) sees it.
-ProcessResult RunProcess(const vector<string> &argv, const string &cwd = "", bool echo = false);
+// live line (progress.h) sees it unless progress is false (parallel jobs
+// have a single parent step instead).
+ProcessResult RunProcess(const vector<string> &argv, const string &cwd = "", bool echo = false,
+                         bool progress = true);
 
 // Runs argv inheriting this process's stdin/stdout/stderr and returns its exit code (-1 on launch failure).
 int RunPassthrough(const vector<string> &argv);

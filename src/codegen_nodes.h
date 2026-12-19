@@ -568,7 +568,10 @@ GOOSE_IMPL void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
     if (hoist) {
         cg.BailIfWorker();
         auto ct = cg.T();
-        cg.L("uint8_t ", ct, " = (uint8_t)(", c, ");");
+        // An optional's truth is its reference, whose address a cast alone
+        // would cut to its low byte.
+        cg.L("uint8_t ", ct, " = (uint8_t)(", c,
+             cond->exprtype->kind == TY_BOOL ? ");" : " != 0);");
         c = ct;
         cg.EmitHoistedCheck(ta, ea, c);
         ta->nobc = ea->nobc = true;
@@ -1491,6 +1494,7 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     // A plain store of a value that runs nothing (QuietValue) uses its
     // destination as soon as it is resolved.
     auto quiet = op == T_ASSIGN && !pointee && cg.QuietValue(rhs) && !cg.HasStmts(lval);
+    auto yields = HasYield(rhs);
     auto lv = quiet || !cg.StableDest(lval) ? cg.GenLocNow(lval) : cg.GenLoc(lval);
     if (pointee) cg.DerefLoc(lv);
     // A whole row of an soa array is stored to each of its columns.
@@ -1507,26 +1511,32 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     // spells as `r.hdr->len` and `r.stk`. Stacks that top caching names
     // cannot move and keep their spelling, so the cached tops still apply.
     // A destination neither can move, or that a quiet value cannot move, is
-    // stored to as it is spelled (StableDest).
-    if (lv.val) {
-        if (!quiet && (lv.viaref || lv.ispref || !cg.StableDest(lval))) {
+    // stored to as it is spelled (StableDest). A yielding RHS suspends and
+    // resumes past anything declared ahead of it, so its destination is not
+    // pinned into a C temporary (CheckSuspension restricts it to a non-ref
+    // local or a `frame#` field path).
+    assert(!yields || (lv.val && !pointee && cg.StableDest(lval)));
+    if (!yields) {
+        if (lv.val) {
+            if (!quiet && (lv.viaref || lv.ispref || !cg.StableDest(lval))) {
+                auto p = cg.T();
+                cg.L(lv.ispref ? string("gs_pref") : cg.CT(lv.t), " *", p, " = &(", lv.s, ");");
+                lv.s = cat("(*", p, ")");
+            }
+        } else if (!cg.IsResz(lv.t)) {
             auto p = cg.T();
-            cg.L(lv.ispref ? string("gs_pref") : cg.CT(lv.t), " *", p, " = &(", lv.s, ");");
-            lv.s = cat("(*", p, ")");
+            cg.L("uint8_t *", p, " = ", lv.s, ";");
+            lv.s = p;
+        } else if (lv.viaref && !lv.lenlv.empty()) {
+            auto p = cg.T();
+            cg.L("gs_i64 *", p, " = &(", lv.lenlv, ");");
+            lv.lenlv = cat("(*", p, ")");
         }
-    } else if (!cg.IsResz(lv.t)) {
-        auto p = cg.T();
-        cg.L("uint8_t *", p, " = ", lv.s, ";");
-        lv.s = p;
-    } else if (lv.viaref && !lv.lenlv.empty()) {
-        auto p = cg.T();
-        cg.L("gs_i64 *", p, " = &(", lv.lenlv, ");");
-        lv.lenlv = cat("(*", p, ")");
-    }
-    if (lv.viaref && cg.IsResz(lv.t) && !lv.stk.empty() && !cg.CacheableStk(lv.stk)) {
-        auto s = cg.T();
-        cg.L("gs_stack *", s, " = ", lv.stk, ";");
-        lv.stk = s;
+        if (lv.viaref && cg.IsResz(lv.t) && !lv.stk.empty() && !cg.CacheableStk(lv.stk)) {
+            auto s = cg.T();
+            cg.L("gs_stack *", s, " = ", lv.stk, ";");
+            lv.stk = s;
+        }
     }
     if (op == T_DOTASSIGN) { cg.GenRebind(this, lv); return; }
     // Read the old value before the RHS runs, as for scalar compound math,
@@ -1538,7 +1548,7 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     // changes while it is suspended and the resume loads again.
     if (op != T_ASSIGN) {
         assert(lv.val);
-        auto old = cg.HasStmts(rhs) && !HasYield(rhs) ? cg.Snapshot(lv.t, lv.s) : lv.s;
+        auto old = cg.HasStmts(rhs) && !yields ? cg.Snapshot(lv.t, lv.s) : lv.s;
         if (lv.t->kind == TY_STRUCT || lv.t->kind == TY_ARRAY) {
             auto r = cg.GenPureVal(rhs);
             cg.GenElemwiseInto(lv.t, op, line, old, r, lv.s, false,

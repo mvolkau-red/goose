@@ -1771,8 +1771,7 @@ GOOSE_IMPL string CodeGen::StrRaw(const string &v) {
     // The checker admits no write to a literal (§9.5), so the data is C
     // const and a hole in the analysis faults rather than corrupting; the
     // cast keeps the slice and copy sites at their plain pointer type.
-    Append(pdata, "static const uint8_t ", name, "[", v.size() ? v.size() : 1, "] = ", CStr(v),
-           ";\n");
+    StaticData(pdata, cat("const uint8_t ", name, "[", v.size() ? v.size() : 1, "]"), CStr(v));
     auto expr = cat("((uint8_t *)", name, ")");
     strdata[v] = expr;
     return expr;
@@ -1785,9 +1784,11 @@ GOOSE_IMPL string CodeGen::BlobRaw(const string &v) {
     auto it = blobdata.find(v);
     if (it != blobdata.end()) return it->second;
     auto name = Unique(cat("gs_blob", blobdata.size()));
-    Append(pdata, "static const uint8_t ", name, "[", v.size() ? v.size() : 1, "] = {");
+    auto decl = cat("const uint8_t ", name, "[", v.size() ? v.size() : 1, "]");
     // A #run's table is megabytes of this: the digits are written by hand, without a space.
-    pdata.reserve(pdata.size() + v.size() * 4 + v.size() / 32 + 16);
+    pdata.reserve(pdata.size() + v.size() * 4 + v.size() / 32 + 64);
+    if (splitbuild) Append(pdata, "#ifdef GS_SPLIT_OWNER\n", decl, " = {");
+    else Append(pdata, "static ", decl, " = {");
     for (size_t i = 0; i < v.size(); i++) {
         if (i % 32 == 0) pdata += '\n';
         auto b = (uint8_t)v[i];
@@ -1799,6 +1800,7 @@ GOOSE_IMPL string CodeGen::BlobRaw(const string &v) {
         pdata.append(d, (size_t)(p - d));
     }
     pdata += "\n};\n";
+    if (splitbuild) Append(pdata, "#else\nextern ", decl, ";\n#endif\n");
     auto expr = cat("((uint8_t *)", name, ")");
     blobdata[v] = expr;
     return expr;
@@ -1825,13 +1827,12 @@ GOOSE_IMPL string CodeGen::GenStrBytes(StrLit *s) {
         } while (v);
         enc.assign((char *)lenbuf, nn);
         enc += s->val;
-        Append(pdata, "static const uint8_t ", name, "[", enc.size(), "] = ", CStr(enc),
-               ";\n");
+        StaticData(pdata, cat("const uint8_t ", name, "[", enc.size(), "]"), CStr(enc));
     } else {
         Append(pdata, "typedef struct { ", IntCT(ls), " len; uint8_t s[",
-               s->val.size() ? s->val.size() : 1, "]; } ", name, "_t;\n",
-               "static const ", name, "_t ", name, " = { ",
-               s->val.size(), ", ", CStr(s->val), " };\n");
+               s->val.size() ? s->val.size() : 1, "]; } ", name, "_t;\n");
+        StaticData(pdata, cat("const ", name, "_t ", name),
+                   cat("{ ", s->val.size(), ", ", CStr(s->val), " }"));
     }
     auto expr = cat("((uint8_t *)&", name, ")");
     strval[key] = expr;

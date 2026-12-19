@@ -682,11 +682,12 @@ def check_lsp_protocol(exe, base):
                 if not r or r["placeholder"] != want or text_at(r["range"]) != want:
                     fail(f"prepare rename {pos} is not {want}", m)
             elif kind == "action":
-                # `action L "TITLE" -> "LINE"`: the published diagnostic on line L
-                # has a quick fix titled TITLE, which makes line L read LINE;
-                # `action L none`: it has none.
-                m2 = re.match(r'(\d+) (?:none|"([^"]*)" -> "(.*)")$', rest)
-                at, title, after = int(m2.group(1)), m2.group(2), m2.group(3)
+                # `action L "TITLE" [@D] -> "LINE"`: the published diagnostic on
+                # line L has a quick fix titled TITLE, which makes line D (default
+                # L) read LINE; `action L none`: it has none.
+                m2 = re.match(r'(\d+) (?:none|"([^"]*)"(?: @(\d+))? -> "(.*)")$', rest)
+                at, title, target_line, after = int(m2.group(1)), m2.group(2), m2.group(3), m2.group(4)
+                edit_line = int(target_line) if target_line else at
                 ds = [d for d in diags if d["range"]["start"]["line"] == at - 1]
                 if len(ds) != 1:
                     fail(f"action {at}: not one diagnostic on the line", diags)
@@ -699,13 +700,16 @@ def check_lsp_protocol(exe, base):
                 act = next((a for a in got or [] if a["title"] == title and a["kind"] == "quickfix"), None)
                 if not act or act["diagnostics"] != ds:
                     fail(f"action {at} lacks {title}", got)
+                if target_line and not act.get("isPreferred"):
+                    fail(f"action {at} {title} is not preferred", act)
                 edits = act["edit"]["changes"].get(uri, act["edit"]["changes"].get(uri.lower(), []))
-                line_text = lines[at - 1]
+                line_text = lines[edit_line - 1]
                 for e in sorted(edits, key=lambda e: -e["range"]["start"]["character"]):
-                    if e["range"]["start"]["line"] != at - 1 or e["range"]["end"]["line"] != at - 1:
-                        fail(f"action {at} edits another line", act)
+                    if e["range"]["start"]["line"] != edit_line - 1 or e["range"]["end"]["line"] != edit_line - 1:
+                        fail(f"action {at} edits line {e['range']['start']['line'] + 1}, not {edit_line}", act)
                     s_, e_ = e["range"]["start"]["character"], e["range"]["end"]["character"]
-                    line_text = line_text[:s_] + e["newText"] + line_text[e_:]
+                    raw = line_text.encode("utf-16-le")
+                    line_text = (raw[:s_ * 2] + e["newText"].encode("utf-16-le") + raw[e_ * 2:]).decode("utf-16-le")
                 if line_text != after:
                     fail(f"action {at} {title} makes {line_text!r}, not {after!r}", act)
             else:
@@ -1049,6 +1053,7 @@ def check_lsp_protocol(exe, base):
     if code != 0:
         raise RuntimeError(f"goose lsp exited with {code}:\n{tc.decode(two.p.stderr.read())}")
     check_buffer_imports(exe, base / "buffer_imports")
+    check_import_completion(exe, base / "import_completion")
     check_position_encodings(exe, fixtures, fail)
     check_unchanged_and_checkfree(exe, base / "unchanged_and_checkfree", fail)
 
@@ -1361,6 +1366,264 @@ def check_editor_features(client, fixtures, open_fixture, queries, fail):
         f = fixtures / f"editor_unknown{n}.goose"
         ftext = f.read_text(encoding="utf-8")
         queries(f, ftext, open_fixture(f, ftext))
+    qf = fixtures / "editor_quickfixes.goose"
+    qftext = qf.read_text(encoding="utf-8")
+    queries(qf, qftext, open_fixture(qf, qftext))
+
+    # Cross-file `let` -> `var` quick fix + applying the edit clears the error.
+    with tempfile.TemporaryDirectory() as qdir:
+        qroot = Path(qdir)
+        lib_p, app_p = qroot / "qf_lib.goose", qroot / "qf_app.goose"
+        lib_src = "let shared_count = 1;\n"
+        app_src = "import qf_lib;\nfn main() {\n    shared_count = 2;\n    print(shared_count);\n}\n"
+        lib_p.write_text(lib_src, encoding="utf-8")
+        app_p.write_text(app_src, encoding="utf-8")
+        lib_uri, app_uri = uri_of(lib_p), uri_of(app_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": lib_uri, "languageId": "goose", "version": 1,
+                                                              "text": lib_src}}, request=False)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": app_uri, "languageId": "goose", "version": 1,
+                                                              "text": app_src}}, request=False)
+        adiags = client.diagnostics_for(app_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": app_uri}, "range": adiags[0]["range"],
+            "context": {"diagnostics": adiags, "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Change `let` to `var`" and a.get("isPreferred")), None)
+        if not act:
+            fail("cross-file let -> var quick fix missing", got)
+        changes = act["edit"]["changes"]
+        ledits = changes.get(lib_uri, changes.get(lib_uri.lower(), []))
+        if len(ledits) != 1 or ledits[0]["range"] != {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}} \
+                or ledits[0]["newText"] != "var":
+            fail("cross-file let -> var edit wrong", act)
+        new_lib = "var" + lib_src[3:]
+        client.send("textDocument/didChange", {"textDocument": {"uri": lib_uri, "version": 2},
+                                               "contentChanges": [{"text": new_lib}]}, request=False)
+        client.diagnostics_for(app_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": app_uri}}, request=False)
+        client.send("textDocument/didClose", {"textDocument": {"uri": lib_uri}}, request=False)
+
+        # Relative-reference pool declared as `let` -> `var`, plus applying the edit clears the error.
+        pool_p = qroot / "qf_pool.goose"
+        pool_src = "root struct PoolState { items: i32[>..] = [] }\nlet pool_state = PoolState {};\ntype Link = i32&<u32 in pool_state.items>;\nfn main() {}\n"
+        pool_p.write_text(pool_src, encoding="utf-8")
+        pool_uri = uri_of(pool_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": pool_uri, "languageId": "goose", "version": 1,
+                                                              "text": pool_src}}, request=False)
+        pdiags = client.diagnostics_for(pool_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": pool_uri}, "range": pdiags[0]["range"],
+            "context": {"diagnostics": pdiags, "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Change `let` to `var`" and a.get("isPreferred")), None)
+        if not act:
+            fail("pool let -> var quick fix missing", got)
+        pedits = act["edit"]["changes"].get(pool_uri, act["edit"]["changes"].get(pool_uri.lower(), []))
+        if len(pedits) != 1 or pedits[0]["range"] != {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}} \
+                or pedits[0]["newText"] != "var":
+            fail("pool let -> var edit wrong", act)
+        new_pool = pool_src.replace("let pool_state", "var pool_state", 1)
+        client.send("textDocument/didChange", {"textDocument": {"uri": pool_uri, "version": 2},
+                                               "contentChanges": [{"text": new_pool}]}, request=False)
+        client.diagnostics_for(pool_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": pool_uri}}, request=False)
+
+        # Module-qualified relative-reference pool (`mod::pool_state.items`) declared
+        # as `let` in another file -> `var`, plus applying the edit clears the error.
+        pmod_p, papp_p = qroot / "qf_pool_mod.goose", qroot / "qf_pool_app.goose"
+        pmod_src = "namespace qf_pool_mod;\nroot struct PoolState { items: i32[>..] = [] }\nlet pool_state = PoolState {};\n"
+        papp_src = "import qf_pool_mod;\ntype Link = i32&<u32 in qf_pool_mod::pool_state.items>;\nfn main() {}\n"
+        pmod_p.write_text(pmod_src, encoding="utf-8")
+        papp_p.write_text(papp_src, encoding="utf-8")
+        pmod_uri, papp_uri = uri_of(pmod_p), uri_of(papp_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": pmod_uri, "languageId": "goose", "version": 1,
+                                                              "text": pmod_src}}, request=False)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": papp_uri, "languageId": "goose", "version": 1,
+                                                              "text": papp_src}}, request=False)
+        padiags = client.diagnostics_for(papp_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": papp_uri}, "range": padiags[0]["range"],
+            "context": {"diagnostics": padiags, "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Change `let` to `var`" and a.get("isPreferred")), None)
+        if not act:
+            fail("module-qualified pool let -> var quick fix missing", got)
+        pmedits = act["edit"]["changes"].get(pmod_uri, act["edit"]["changes"].get(pmod_uri.lower(), []))
+        if len(pmedits) != 1 or pmedits[0]["range"] != {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 3}} \
+                or pmedits[0]["newText"] != "var":
+            fail("module-qualified pool let -> var edit wrong", act)
+        new_pmod = pmod_src.replace("let pool_state", "var pool_state", 1)
+        client.send("textDocument/didChange", {"textDocument": {"uri": pmod_uri, "version": 2},
+                                               "contentChanges": [{"text": new_pmod}]}, request=False)
+        client.diagnostics_for(papp_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": papp_uri}}, request=False)
+        client.send("textDocument/didClose", {"textDocument": {"uri": pmod_uri}}, request=False)
+
+        # Nested mutable field inside a `let` field (§4.4): applying `&p` clears the error.
+        nested_p = qroot / "qf_nested_let.goose"
+        nested_src = (
+            "struct Inner { id: i64 }\n"
+            "struct Outer { let inner: Inner }\n"
+            "fn main() {\n"
+            "    var ps: Outer[>..] = [Outer { inner: Inner { id: 1 } }];\n"
+            "    for p in ps { p.inner.id = 2; }\n"
+            "}\n"
+        )
+        nested_p.write_text(nested_src, encoding="utf-8")
+        nested_uri = uri_of(nested_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": nested_uri, "languageId": "goose", "version": 1,
+                                                              "text": nested_src}}, request=False)
+        ndiags = client.diagnostics_for(nested_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": nested_uri}, "range": ndiags[0]["range"],
+            "context": {"diagnostics": ndiags, "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Bind `p` by reference (`&p`)" and a.get("isPreferred")), None)
+        if not act:
+            fail("nested let-intermediate &p quick fix missing", got)
+        nedits = act["edit"]["changes"].get(nested_uri, act["edit"]["changes"].get(nested_uri.lower(), []))
+        if len(nedits) != 1 or nedits[0]["range"] != {"start": {"line": 4, "character": 8}, "end": {"line": 4, "character": 8}} \
+                or nedits[0]["newText"] != "&":
+            fail("nested let-intermediate &p edit wrong", act)
+        new_nested = nested_src.replace("for p in ps", "for &p in ps", 1)
+        client.send("textDocument/didChange", {"textDocument": {"uri": nested_uri, "version": 2},
+                                               "contentChanges": [{"text": new_nested}]}, request=False)
+        client.diagnostics_for(nested_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": nested_uri}}, request=False)
+
+        # Self-relative match payload: arm-body-anchored diagnostic across lines
+        # produces `&c`, and applying `&c` clears the error.
+        rel_p = qroot / "qf_match_relref.goose"
+        rel_src = (
+            "enum Rel { Nil, Cons { v: i64, next: Rel..&<u32>? } }\n"
+            "fn main() {\n"
+            "    var ss: Rel..[>..] = [];\n"
+            "    let s0 .= ss.push(Rel.Nil);\n"
+            "    let s1 .= ss.push(Rel.Cons { v: 1, next: s0 });\n"
+            "    match s1 {\n"
+            "        Cons c =>\n"
+            "            print(c.v),\n"
+            "        Nil => {},\n"
+            "    }\n"
+            "}\n"
+        )
+        rel_p.write_text(rel_src, encoding="utf-8")
+        rel_uri = uri_of(rel_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": rel_uri, "languageId": "goose", "version": 1,
+                                                              "text": rel_src}}, request=False)
+        rdiags = client.diagnostics_for(rel_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": rel_uri}, "range": rdiags[0]["range"],
+            "context": {"diagnostics": [rdiags[0]], "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Bind `c` by reference (`&c`)" and a.get("isPreferred")), None)
+        if not act:
+            fail("self-relative match payload &c quick fix missing", got)
+        redits = act["edit"]["changes"].get(rel_uri, act["edit"]["changes"].get(rel_uri.lower(), []))
+        if len(redits) != 1 or redits[0]["range"] != {"start": {"line": 6, "character": 13}, "end": {"line": 6, "character": 13}} \
+                or redits[0]["newText"] != "&":
+            fail("self-relative match payload &c edit wrong", act)
+        new_rel = rel_src.replace("Cons c =>", "Cons &c =>", 1)
+        client.send("textDocument/didChange", {"textDocument": {"uri": rel_uri, "version": 2},
+                                               "contentChanges": [{"text": new_rel}]}, request=False)
+        client.diagnostics_for(rel_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": rel_uri}}, request=False)
+
+        # Library `let` binding (stdlib/math.goose): must offer no edit to stdlib.
+        math_p = qroot / "qf_stdlib_pi.goose"
+        math_src = "import math;\nfn main() { PI = 3.0; print(PI); }\n"
+        math_p.write_text(math_src, encoding="utf-8")
+        math_uri = uri_of(math_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": math_uri, "languageId": "goose", "version": 1,
+                                                              "text": math_src}}, request=False)
+        mdiags = client.diagnostics_for(math_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": math_uri}, "range": mdiags[0]["range"],
+            "context": {"diagnostics": mdiags, "only": ["quickfix"]}})
+        if any(a.get("kind") == "quickfix" for a in got or []):
+            fail("stdlib PI = 3.0 must not offer a quick fix editing stdlib", got)
+        client.send("textDocument/didClose", {"textDocument": {"uri": math_uri}}, request=False)
+
+        # `const for` body writing a `let` local -> `Change `let` to `var``, clearing the error.
+        cf_p = qroot / "qf_const_for_let.goose"
+        cf_src = "fn main() {\n    let total = 0;\n    const for <C> in [1, 2, 3] { total += C; }\n    print(total);\n}\n"
+        cf_p.write_text(cf_src, encoding="utf-8")
+        cf_uri = uri_of(cf_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": cf_uri, "languageId": "goose", "version": 1,
+                                                              "text": cf_src}}, request=False)
+        cfdiags = client.diagnostics_for(cf_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": cf_uri}, "range": cfdiags[0]["range"],
+            "context": {"diagnostics": cfdiags, "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Change `let` to `var`" and a.get("isPreferred")), None)
+        if not act:
+            fail("const for let -> var quick fix missing", got)
+        cfedits = act["edit"]["changes"].get(cf_uri, act["edit"]["changes"].get(cf_uri.lower(), []))
+        if len(cfedits) != 1 or cfedits[0]["range"] != {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 7}} \
+                or cfedits[0]["newText"] != "var":
+            fail("const for let -> var edit wrong", act)
+        new_cf = cf_src.replace("let total", "var total", 1)
+        client.send("textDocument/didChange", {"textDocument": {"uri": cf_uri, "version": 2},
+                                               "contentChanges": [{"text": new_cf}]}, request=False)
+        client.diagnostics_for(cf_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": cf_uri}}, request=False)
+
+        # `const rs: Pt&[1] = [a]; for r in rs { r.x = 2; }` -> `&r`, clearing the error.
+        cr_p = qroot / "qf_const_ref_array.goose"
+        cr_src = (
+            "struct Pt { x: i64, y: i64 }\n"
+            "fn main() {\n"
+            "    var a = Pt { x: 1, y: 2 };\n"
+            "    const rs: Pt&[1] = [a];\n"
+            "    for r in rs { r.x = 2; }\n"
+            "}\n"
+        )
+        cr_p.write_text(cr_src, encoding="utf-8")
+        cr_uri = uri_of(cr_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": cr_uri, "languageId": "goose", "version": 1,
+                                                              "text": cr_src}}, request=False)
+        crdiags = client.diagnostics_for(cr_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": cr_uri}, "range": crdiags[0]["range"],
+            "context": {"diagnostics": crdiags, "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Bind `r` by reference (`&r`)" and a.get("isPreferred")), None)
+        if not act:
+            fail("const Pt&[1] &r quick fix missing", got)
+        credits = act["edit"]["changes"].get(cr_uri, act["edit"]["changes"].get(cr_uri.lower(), []))
+        if len(credits) != 1 or credits[0]["range"] != {"start": {"line": 4, "character": 8}, "end": {"line": 4, "character": 8}} \
+                or credits[0]["newText"] != "&":
+            fail("const Pt&[1] &r edit wrong", act)
+        new_cr = cr_src.replace("for r in rs", "for &r in rs", 1)
+        client.send("textDocument/didChange", {"textDocument": {"uri": cr_uri, "version": 2},
+                                               "contentChanges": [{"text": new_cr}]}, request=False)
+        client.diagnostics_for(cr_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": cr_uri}}, request=False)
+
+        # `for x in xs { p.to_bytes(x); }` -> `&x`, clearing the error.
+        tb_p = qroot / "qf_to_bytes.goose"
+        tb_src = (
+            "struct Pt { x: i64, y: i64 }\n"
+            "fn main() {\n"
+            "    var p = [Pt { x: 1, y: 2 }];\n"
+            "    var xs: u8[..16][>..] = [];\n"
+            "    for x in xs { p.to_bytes(x); }\n"
+            "}\n"
+        )
+        tb_p.write_text(tb_src, encoding="utf-8")
+        tb_uri = uri_of(tb_p)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": tb_uri, "languageId": "goose", "version": 1,
+                                                              "text": tb_src}}, request=False)
+        tbdiags = client.diagnostics_for(tb_uri, lambda d: len(d) > 0)
+        got = client.request("textDocument/codeAction", {
+            "textDocument": {"uri": tb_uri}, "range": tbdiags[0]["range"],
+            "context": {"diagnostics": tbdiags, "only": ["quickfix"]}})
+        act = next((a for a in got or [] if a["title"] == "Bind `x` by reference (`&x`)" and a.get("isPreferred")), None)
+        if not act:
+            fail("to_bytes &x quick fix missing", got)
+        tbedits = act["edit"]["changes"].get(tb_uri, act["edit"]["changes"].get(tb_uri.lower(), []))
+        if len(tbedits) != 1 or tbedits[0]["range"] != {"start": {"line": 4, "character": 8}, "end": {"line": 4, "character": 8}} \
+                or tbedits[0]["newText"] != "&":
+            fail("to_bytes &x edit wrong", act)
+        new_tb = tb_src.replace("for x in xs", "for &x in xs", 1)
+        client.send("textDocument/didChange", {"textDocument": {"uri": tb_uri, "version": 2},
+                                               "contentChanges": [{"text": new_tb}]}, request=False)
+        client.diagnostics_for(tb_uri, lambda d: len(d) == 0)
+        client.send("textDocument/didClose", {"textDocument": {"uri": tb_uri}}, request=False)
 
     nowhere = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
     got = client.request("textDocument/codeAction", {**doc, "range": nowhere,
@@ -1434,7 +1697,14 @@ def check_editor_features(client, fixtures, open_fixture, queries, fail):
     # with no final newline: a range on the line before the last leaves the
     # last alone. Positions past the end, or negative, are no crash: past
     # the end is the end; a range wholly before the start has no edits.
+    raw_string = 'fn main() {\nlet s = """\nhello\nworld\n""";\nprint(s);\n}\n'
     for text, rng, want in (
+            ("fn main() {\nprint(1);\n    print(1);\n    print(1);\nprint(1);\n}\n",
+             ((1, 0), (2, 0)), {1: "    print(1);\n"}),
+            (raw_string, ((2, 0), (3, 0)), {}),
+            (raw_string, ((4, 0), (6, 0)), {5: "    print(s);\n"}),
+            (raw_string, ((1, 0), (5, 0)), {1: '    let s = """\n', 2: "    hello\n",
+                                           3: "    world\n", 4: '    """;\n'}),
             ("fn main() {\n  let a = 1;\n\n\n\n      let b = 2;\n        let c = 3;\n    print(a, b, c);\n}\n",
              ((5, 0), (6, 0)), {5: "    let b = 2;\n"}),
             ("fn main() {\n  let a = 1;\n  print(a);\n}", ((1, 0), (2, 0)), {1: "    let a = 1;\n"}),
@@ -1458,7 +1728,7 @@ def check_editor_features(client, fixtures, open_fixture, queries, fail):
             got = client.request("textDocument/onTypeFormatting", {**edoc, "position": {
                 "line": rng[0][0], "character": rng[0][1]}, "ch": ";"}, raw=True)
             have = {e["range"]["start"]["line"]: e["newText"] for e in got.get("result") or []}
-            if "error" in got or any(l != rng[0][0] for l in have):
+            if "error" in got or any(l != rng[0][0] for l in have) or (text == raw_string and have):
                 fail(f"on-type formatting on line {rng[0][0]} of {text!r}", got)
         got = client.request("textDocument/onTypeFormatting", {**edoc, "position": {"line": -3, "character": 0},
                                                                "ch": ";"}, raw=True)
@@ -1516,6 +1786,80 @@ def check_buffer_imports(exe, base):
             code = client.p.wait(timeout=30)
             if code != 0:
                 raise RuntimeError(f"buffer import server exited with {code}:\n{tc.decode(client.p.stderr.read())}")
+
+
+def check_import_completion(exe, base):
+    """Completion on an `import` line, one component at a time: the modules
+    and directories of the program, a declared package and the standard
+    library, a buffer not on disk among them, and nothing an import cannot
+    name."""
+    base = Path(base).resolve()
+    if base.exists():
+        shutil.rmtree(base)
+    for f in ("main", "helper", "bad-name", "fn", "sub/nested", "sub/deeper/renderer",
+              "deps/tool", "deps/util", "other/extra", "other/util"):
+        path = base / f"{f}.goose"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    stdlib = base / "stdlib"
+    stdlib.mkdir()
+    (stdlib / "custom_only.goose").write_text("", encoding="utf-8")
+    self_dir = base / "self"
+    self_dir.mkdir()
+    (self_dir / "json.goose").write_text("", encoding="utf-8")
+    (self_dir / "helper.goose").write_text("", encoding="utf-8")
+    uri = uri_of(base / "main.goose")
+    client = Client(exe, base)
+    try:
+        client.request("initialize", {
+            "capabilities": {},
+            "initializationOptions": {"entryFiles": [str(base / "main.goose")],
+                                      "stdlib": str(stdlib)}})
+        client.send("initialized", {}, request=False)
+        for u in (uri, uri_of(base / "sub" / "unsaved.goose")):
+            client.send("textDocument/didOpen", {"textDocument": {
+                "uri": u, "languageId": "goose", "version": 1, "text": ""}}, request=False)
+        tool = 'import tool from "./deps";\nimport extra from "./other";\n'
+        for text, has, hasnot in (
+                ("import |", "helper sub std gfx custom_only", "main bad-name fn nested"),
+                ("import |\nlinear struct S { x: i64 }", "helper", ""),
+                ("import sub.|\nroot struct S { x: i64 }", "nested unsaved", "helper std"),
+                ("import .sub.|", "nested", "helper"),
+                ("import sub.deeper.|", "renderer", "helper"),
+                (tool + "import |", "tool extra helper", "util"),
+                (tool + "import tool.|", "util", "helper"),
+                (tool + "import extra.|", "util", "helper"),
+                ("import missing.|", "", "helper"),
+                ("// import |", "print", "helper"),
+                ("fn main() {\n    import |\n}", "main", "helper")):
+            before, after = text.split("|", 1)
+            client.send("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2},
+                                                   "contentChanges": [{"text": before + after}]},
+                        request=False)
+            got = client.request("textDocument/completion", {
+                "textDocument": {"uri": uri}, "position": {
+                    "line": before.count("\n"), "character": len(before.split("\n")[-1])}})
+            labels = {item["label"] for item in got["items"]}
+            if not labels.issuperset(has.split()) or labels.intersection(hasnot.split()):
+                raise RuntimeError(f"completion at {text!r} gives {sorted(labels)}")
+
+        # A file named json.goose does not offer json as the standard
+        # library's module: there the name resolves to the file itself.
+        self_uri = uri_of(self_dir / "json.goose")
+        client.send("textDocument/didOpen", {"textDocument": {
+            "uri": self_uri, "languageId": "goose", "version": 1, "text": "import \n"}},
+            request=False)
+        got = client.request("textDocument/completion", {
+            "textDocument": {"uri": self_uri}, "position": {"line": 0, "character": 7}})
+        labels = {item["label"] for item in got["items"]}
+        if "json" in labels or "helper" not in labels:
+            raise RuntimeError(f"completion in json.goose offers json or loses helper: {sorted(labels)}")
+    finally:
+        client.request("shutdown", None)
+        client.send("exit", request=False)
+        code = client.p.wait(timeout=30)
+        if code != 0:
+            raise RuntimeError(f"module completion server exited with {code}:\n{tc.decode(client.p.stderr.read())}")
 
 
 def check_position_encodings(exe, fixtures, fail):

@@ -6,7 +6,7 @@
 //   [5/7] Single-LSN SharedPage<u8> WalLearner RYW across GforkSearch + GforkColumns + <1ms OIDC OP_DEL revocation
 //   [6/7] Flat (depth=1, leaf-only, Spec/Impl < 0.3x) hermetic synth + --eject under --comptime-pure --comptime-strict
 //   [7/7] Synthetic unslop_factory (10 injectors + 20% hard-negative shields) & slop_corpus CLI E2E
-import std, os, time, proc, binary, sim, storage_sim, egraph, prof, vsimd, gpu_hybrid, gfork_core, gfork_columns, gfork_records, gfork_search, learner;
+import std, os, time, proc, binary, sim, storage_sim, egraph, gfork_query, prof, vsimd, gpu_hybrid, gfork_core, gfork_columns, gfork_records, gfork_search, learner;
 #import spec, gpu;
 import gfork_evolve from "../packages/gfork_evolve";
 
@@ -219,6 +219,33 @@ fn test_pattern_rag_3tier() {
     assert(app_bnd_open > 0 && ca_bnd_open < cb_bnd_open);
     let app_ok, cb_ok, ca_ok = gfork_evolve::tier_a_apply_egraph(g, r, gfork_evolve::SHIELD_NONE, cm);
     assert(app_ok > 0 && ca_ok <= cb_ok);
+
+    // Step 41-0b: Harvested B2b `EggMind` (21.52 KiB `.rodata`, `vsimd::fma_f32x8`) schedule prediction
+    // + `egraph::saturate_step_ordered` + opt-in `#query` relational planning!
+    var g_alg = egraph::EGraph {};
+    let av = egraph::add_var(g_alg, 0);
+    let ac = egraph::add_const(g_alg, 8);
+    let am = egraph::add_bin(g_alg, egraph::OP_MUL, av, ac);
+    let _ = egraph::add_bin(g_alg, egraph::OP_ADD, am, egraph::add_const(g_alg, 0));
+    let _ = egraph::add_bin(g_alg, egraph::OP_SUB, am, av);
+    assert(gfork_evolve::eggmind_predict_schedule(g_alg) == gfork_evolve::EGGMIND_SCHED_ALGEBRAIC);
+    var g_bv = egraph::EGraph {};
+    let bv = egraph::add_var(g_bv, 0);
+    let b1 = egraph::add_bin(g_bv, egraph::OP_XOR, bv, bv);
+    let b2 = egraph::add_bin(g_bv, egraph::OP_AND, b1, bv);
+    let _ = egraph::add_bin(g_bv, egraph::OP_SHL, b2, egraph::add_const(g_bv, 2));
+    assert(gfork_evolve::eggmind_predict_schedule(g_bv) == gfork_evolve::EGGMIND_SCHED_BITVEC);
+    var g_rel = egraph::EGraph {};
+    let rs1 = egraph::add_scan(g_rel, 1);
+    let rs2 = egraph::add_scan(g_rel, 2);
+    let rj = egraph::add_join(g_rel, rs1, rs2, 1);
+    let _ = egraph::add(g_rel, egraph::ENode { op: egraph::OP_FILTER, a: egraph::add_bool_var(g_rel, 1), b: rj, imm: 1 });
+    assert(gfork_evolve::eggmind_predict_schedule(g_rel) == gfork_evolve::EGGMIND_SCHED_RELATIONAL);
+    let op_def, cost_def = gfork_query::plan_query_egraph(3, true, true, true, false);
+    let op_em, cost_em = gfork_query::plan_query_egraph(
+        3, true, true, true, false,
+        gfork_evolve::eggmind_schedule_rules(gfork_evolve::EGGMIND_SCHED_RELATIONAL));
+    assert(op_em == op_def && cost_em <= cost_def);
 
     // Tier B: Multi-tenant Pattern-RAG (`tenants 1..5`, α-renaming immunity, §8.2 shield filtering)
     var rag = gfork_evolve::PatternRag {};

@@ -22,6 +22,7 @@ struct AstSemanticHasher {
     const Ast &ast;
     unordered_map<const SFunction *, string> fn_memo;
     unordered_map<const SStruct *, string> st_memo;
+    unordered_map<const StructInst *, string> si_memo;
     unordered_map<const SEnum *, string> en_memo;
     unordered_map<const SAlias *, string> al_memo;
     unordered_map<const VarDecl *, string> gl_memo;
@@ -167,10 +168,8 @@ struct AstSemanticHasher {
                         Str(h, t->struc->st->qname);
                         Str(h, HashStruct(t->struc->st));
                     }
-                    if (concrete_mode && t->struc->inst) {
-                        U64(h, (uint64_t)t->struc->inst->ftypes.size());
-                        for (auto ft : t->struc->inst->ftypes) HashType(h, ft, sc, depth + 1, true);
-                    }
+                    if (concrete_mode && t->struc->inst)
+                        Str(h, HashStructInst(t->struc->inst));
                     U64(h, (uint64_t)t->struc->args.size());
                     for (auto a : t->struc->args) HashType(h, a, sc, depth + 1, concrete_mode);
                 }
@@ -874,7 +873,7 @@ struct AstSemanticHasher {
         if (auto it = st_memo.find(st); it != st_memo.end()) return it->second;
         if (auto it = active.find(st); it != active.end()) {
             cur_min_rec = std::min(cur_min_rec, it->second);
-            return cat("$recS", it->second);
+            return cat("$recS", (int)active.size() - it->second);
         }
         int aid = (int)active.size();
         active[st] = aid;
@@ -907,12 +906,35 @@ struct AstSemanticHasher {
         return hex;
     }
 
+    string HashStructInst(const StructInst *si) {
+        if (!si) return "";
+        if (auto it = si_memo.find(si); it != si_memo.end()) return it->second;
+        if (auto it = active.find(si); it != active.end()) {
+            cur_min_rec = std::min(cur_min_rec, it->second);
+            return cat("$recSI", (int)active.size() - it->second);
+        }
+        int aid = (int)active.size();
+        active[si] = aid;
+        int prev_min = cur_min_rec;
+        cur_min_rec = INT32_MAX;
+        Blake3 h;
+        Tag(h, "SINST");
+        Scope sc;
+        U64(h, (uint64_t)si->ftypes.size());
+        for (auto ft : si->ftypes) HashType(h, ft, sc, 0, true);
+        active.erase(si);
+        auto hex = h.Hex();
+        if (cur_min_rec >= aid) si_memo[si] = hex;
+        cur_min_rec = std::min(prev_min, cur_min_rec);
+        return hex;
+    }
+
     string HashEnum(const SEnum *en) {
         if (!en) return "";
         if (auto it = en_memo.find(en); it != en_memo.end()) return it->second;
         if (auto it = active.find(en); it != active.end()) {
             cur_min_rec = std::min(cur_min_rec, it->second);
-            return cat("$recE", it->second);
+            return cat("$recE", (int)active.size() - it->second);
         }
         int aid = (int)active.size();
         active[en] = aid;
@@ -950,7 +972,7 @@ struct AstSemanticHasher {
         if (auto it = al_memo.find(al); it != al_memo.end()) return it->second;
         if (auto it = active.find(al); it != active.end()) {
             cur_min_rec = std::min(cur_min_rec, it->second);
-            return cat("$recA", it->second);
+            return cat("$recA", (int)active.size() - it->second);
         }
         int aid = (int)active.size();
         active[al] = aid;
@@ -973,7 +995,7 @@ struct AstSemanticHasher {
         if (auto it = gl_memo.find(g); it != gl_memo.end()) return it->second;
         if (auto it = active.find(g); it != active.end()) {
             cur_min_rec = std::min(cur_min_rec, it->second);
-            return cat("$recG", it->second);
+            return cat("$recG", (int)active.size() - it->second);
         }
         int aid = (int)active.size();
         active[g] = aid;
@@ -1053,7 +1075,7 @@ struct AstSemanticHasher {
         if (auto it = fn_memo.find(sf); it != fn_memo.end()) return it->second;
         if (auto it = active.find(sf); it != active.end()) {
             cur_min_rec = std::min(cur_min_rec, it->second);
-            return cat("$recF", it->second);
+            return cat("$recF", (int)active.size() - it->second);
         }
         int aid = (int)active.size();
         active[sf] = aid;

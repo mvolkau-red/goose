@@ -15,6 +15,7 @@
 #else
 #include <unistd.h>
 #endif
+#include <cerrno>
 
 namespace goose {
 
@@ -576,8 +577,11 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
     return out;
 }
 
-// The formatted text of `src`, whose tokens carry `roles`.
-inline string Layout(const string &src, const vector<pair<const char *, uint16_t>> &roles) {
+// The formatted text of `src`, whose tokens carry `roles`. For range
+// formatting, record the source lines [first, last) of each output line,
+// grouping the lines of a multi-line token into one span.
+inline string Layout(const string &src, const vector<pair<const char *, uint16_t>> &roles,
+                     vector<pair<size_t, size_t>> *spans = nullptr) {
     auto items = Collect(src, roles);
     auto out = Lines(items, {});
     // Tables, as gofmt lines them up: a run of consecutive lines that declare
@@ -641,8 +645,17 @@ inline string Layout(const string &src, const vector<pair<const char *, uint16_t
         a = b;
     }
     string s;
+    if (spans) spans->clear();
+    size_t line = 0;
     for (size_t k = 0; k < out.size(); k++) {
         auto &l = out[k];
+        if (spans) {
+            line += (size_t)l.orignl;
+            if (l.blank) spans->push_back({ line - 1, line });
+            auto first = line;
+            line += (size_t)count(l.text.begin(), l.text.end(), '\n');
+            spans->push_back({ first, line + 1 });
+        }
         s.append((size_t)l.blank, '\n');
         s += l.text;
         if (!l.comment.empty()) {
@@ -706,23 +719,8 @@ inline void LexForCheck(const string &src, vector<CheckTok> &toks, vector<string
     }
 }
 
-// The dump and documentation of a single file's parse, or why it failed.
-inline bool ParseForCheck(const string &filename, const string &text, string &dump, string &docs,
-                          string &why) {
-    Ast ast;
-    ast.sink = [](const Diagnostic &) {};
-    ast.sources.emplace_back(filename, make_unique<string>(text));
-    try {
-        Parser p(ast, ast.sources[0].first, *ast.sources[0].second, 0);
-        p.ParseTop();
-    } catch (CompileError &e) {
-        why = e.msg;
-        return false;
-    }
-    if (!ast.errors.empty()) {
-        why = ast.errors[0].text;
-        return false;
-    }
+// The dump and documentation of a single file's parse.
+inline void DumpForCheck(Ast &ast, string &dump, string &docs) {
     ast.Dump(dump);
     string raw;
     DumpDocs(ast, raw);
@@ -735,17 +733,17 @@ inline bool ParseForCheck(const string &filename, const string &text, string &du
         Append(docs, l.substr(0, t == string_view::npos ? 0 : t + 1), "\n");
         pos = e + 1;
     }
-    return true;
 }
 
 // Why `out` is not `in` formatted, or "" where it is: the tokens differ
 // other than by a comma before a closing bracket, the comments differ
 // other than in whitespace, or the parse of `out` differs.
-inline string CheckSame(const string &in, const string &out, const string &filename) {
+inline string CheckSame(Ast &input, const string &out) {
+    auto &[filename, in] = input.sources[0];
     vector<CheckTok> a, b;
     vector<string> ca, cb;
     try {
-        LexForCheck(in, a, ca);
+        LexForCheck(*in, a, ca);
         LexForCheck(out, b, cb);
     } catch (CompileError &e) {
         return cat("the formatted text does not lex: ", e.msg);
@@ -767,11 +765,20 @@ inline string CheckSame(const string &in, const string &out, const string &filen
         return cat("the formatted text's tokens differ from the input's at its line ", line);
     }
     if (ca != cb) return "the formatted text's comments differ from the input's";
-    string dumpa, docsa, dumpb, docsb, why;
-    if (!ParseForCheck(filename, in, dumpa, docsa, why))
-        return cat("the input does not parse again: ", why);
-    if (!ParseForCheck(filename, out, dumpb, docsb, why))
-        return cat("the formatted text does not parse: ", why);
+    Ast formatted;
+    formatted.sink = [](const Diagnostic &) {};
+    formatted.sources.emplace_back(filename, make_unique<string>(out));
+    try {
+        Parser p(formatted, filename, *formatted.sources[0].second, 0);
+        p.ParseTop();
+    } catch (CompileError &e) {
+        return cat("the formatted text does not parse: ", e.msg);
+    }
+    if (!formatted.errors.empty())
+        return cat("the formatted text does not parse: ", formatted.errors[0].text);
+    string dumpa, docsa, dumpb, docsb;
+    DumpForCheck(input, dumpa, docsa);
+    DumpForCheck(formatted, dumpb, docsb);
     if (dumpa != dumpb) return "the formatted text parses to a different program";
     if (docsa != docsb) return "the formatted text's documentation comments differ";
     return "";
@@ -782,7 +789,8 @@ inline string CheckSame(const string &in, const string &out, const string &filen
 // `src` formatted. A file that does not parse is not formatted: its
 // diagnostics say why. `verify_idempotent` checks as well that formatting
 // the result again changes nothing.
-GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool verify_idempotent) {
+GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool verify_idempotent,
+                               vector<pair<size_t, size_t>> *spans) {
     FormatResult r;
     string src(input);
     StripBom(src);
@@ -790,8 +798,12 @@ GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool v
         // Line breaks are \n; a \r of a \r\n is whitespace to the lexer anyway.
         string t;
         t.reserve(src.size());
-        for (size_t i = 0; i < src.size(); i++)
-            if (!(src[i] == '\r' && i + 1 < src.size() && src[i + 1] == '\n')) t += src[i];
+        for (size_t i = 0; i < src.size(); i++) {
+            // Keep a run of CRs intact so the lexer sees any bare one before CRLF.
+            if (src[i] == '\r' && i + 1 < src.size() && src[i + 1] == '\n' &&
+                (!i || src[i - 1] != '\r')) continue;
+            t += src[i];
+        }
         src = std::move(t);
     }
     Ast ast;
@@ -817,12 +829,12 @@ GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool v
         return r;
     }
     try {
-        r.text = format::Layout(text, roles);
+        r.text = format::Layout(text, roles, spans);
     } catch (CompileError &e) {
         r.internal = e.msg;
         return r;
     }
-    r.internal = format::CheckSame(text, r.text, filename);
+    r.internal = format::CheckSame(ast, r.text);
     if (!r.internal.empty()) return r;
     if (verify_idempotent) {
         auto again = Format(r.text, filename);
@@ -947,14 +959,20 @@ inline bool WriteFormatted(const string &path, const string &text) {
     if (ec) target = filesystem::path(path);
     auto perms = filesystem::status(target, ec).permissions();
     if (ec || (perms & filesystem::perms::owner_write) == filesystem::perms::none) return false;
-    auto tmp = target.string() + ".format-tmp";
-    auto f = fopen(tmp.c_str(), "wb");
+    // An existing sibling may be another writer's or unrelated to formatting.
+    auto stem = target.string() + ".format-tmp";
+    auto tmp = stem;
+    auto f = fopen(tmp.c_str(), "wbx");
+    for (int i = 1; !f && errno == EEXIST && i < 8; i++) {
+        tmp = cat(stem, ".", i);
+        f = fopen(tmp.c_str(), "wbx");
+    }
     if (!f) return false;
     auto ok = fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = fclose(f) == 0 && ok;
     if (ok) {
         filesystem::permissions(filesystem::path(tmp), perms, ec);
-        ok = !RenamePath(tmp, target.string());
+        ok = !ec && !RenamePath(tmp, target.string());
     }
     if (!ok) filesystem::remove(filesystem::path(tmp), ec);
     return ok;

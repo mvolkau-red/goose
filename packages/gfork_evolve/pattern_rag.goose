@@ -3,7 +3,7 @@
 // + Single-LSN `SharedPage<u8>` `WalLearner` RYW Bridge across `GforkSearch` + `GforkColumns`!
 namespace gfork_evolve;
 
-import std, math, blake3, egraph, prof, gfork_search, gfork_columns, learner, smoothe;
+import std, math, blake3, egraph, prof, gfork_search, gfork_columns, learner, smoothe, eggmind;
 
 // Multi-tenant Pattern-RAG isolation IDs (strictly enforced by `gfork_search` `doc_tenant == tenant_id`!):
 const TENANT_CLASS_A_SLOP: u32 = 1; // Proven lossless / Class-A slop exemplars
@@ -84,12 +84,28 @@ fn tier_a_apply_egraph(g: egraph::EGraph&, root_cls: u32, shield_mask: u32,
         let bnd_bans: i64[3] = [11, 12, 13];
         for r in bnd_bans { sc.ban_until[r] = 1000000; }
     }
+    // Step 41-0b: Harvested B2b `EggMind` schedule prediction strictly AFTER §8.2 shield bans!
+    let sched = eggmind_predict_schedule(g, (shield_mask & SHIELD_NAN) != 0,
+                                         (shield_mask & SHIELD_BOUNDARY) != 0);
+    let rule_order = eggmind_schedule_rules(sched);
     var applied: i64 = 0;
-    for _ in 0..8 {
+    var saturated = false;
+    for _ in 0..6 {
         if g.nodes.len >= TIER_A_MAX_ENODES { break; }
-        let merges = egraph::saturate_step_with(g, sc);
+        let merges = egraph::saturate_step_ordered(g, sc, rule_order);
         applied += merges;
-        if merges == 0 { break; }
+        if merges == 0 {
+            saturated = true;
+            break;
+        }
+    }
+    if !(sched == EGGMIND_SCHED_FULL && saturated) {
+        for _ in 0..2 {
+            if g.nodes.len >= TIER_A_MAX_ENODES / 2 { break; }
+            let merges = egraph::saturate_step_with(g, sc);
+            applied += merges;
+            if merges == 0 { break; }
+        }
     }
     let _, cost_after = egraph::extract_best_with(g, root_cls, cm);
     return applied, cost_before, cost_after;

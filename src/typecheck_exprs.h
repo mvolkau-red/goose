@@ -361,7 +361,7 @@ GOOSE_IMPL Val TypeCheck::ContainerRead(LVal lv) {
 // they hold nothing over them: a match binder is a variable in scope, which
 // the scans see. A `for` walks its sequence in place, so that is held while
 // the body runs (HoldForSequence).
-// ForOperands moved to typecheck_templates.h (used across typecheck TUs).
+// ForOperands moved to typecheck_templates.h (used across typecheck TUs; includes #600 `c->lowered` skip).
 
 // Where child is among parent's operands, or -1. Operands are mostly entered
 // in order, so a list's (an array literal's elements, a call's arguments) is
@@ -375,7 +375,7 @@ GOOSE_IMPL int TypeCheck::OperandIndex(Node *parent, Node *child, int next) {
         if (u < al->elems.size()) guess = al->elems[u];
     } else if (auto sl = Is<StructLit>(parent)) {
         if (u < sl->inits.size()) guess = sl->inits[u].val;
-    } else if (auto c = Is<Call>(parent)) {
+    } else if (auto c = Is<Call>(parent); c && !c->lowered) {
         if (Is<Dot>(c->callee)) u--;
         if (u < c->args.size()) guess = c->args[u];
     }
@@ -820,8 +820,12 @@ GOOSE_IMPL Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite
     // A nominal default is an ordinary construction at this destination,
     // including relative fields; do not turn it into a copied call result.
     if (auto c = Is<Call>(n); c && (c->builtin == B_DEFAULT || c->builtin == B_TUPLE_CTOR) &&
-        v.type->kind != TY_ARRAY && Is<StructLit>(c->defaultinit))
+        v.type->kind != TY_ARRAY && Is<StructLit>(c->defaultinit)) {
         n = c->defaultinit;
+        // The destination takes the literal, so its pending obligation follows it.
+        auto &f = cur.linearfresh;
+        std::replace(f.begin(), f.end(), orig, n);
+    }
     // A linear value (docs/design/ownership.md) meets no destination type
     // here as what it is where a variable or a fresh value gives it, which
     // whatever takes it consumes: a handle stays the reference it is. Read
@@ -1062,15 +1066,22 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
             // A threaded parameter class may be stored while it stays
             // threaded, and only where every activation's store lands in
             // the same storage: a parameter's class the slot may be in must
-            // stay threaded too. A function the cycle's rounds found to be
-            // in it by a call back into the cycle (FnSpec::joinedat) is in
-            // it from its first statement.
+            // stay threaded too. A store into storage outside the cycle is
+            // mapped through the entry call's arguments alone, so it takes no
+            // class a call back into the cycle may pass storage they do not
+            // name (ThreadedElsewhere). A function the cycle's rounds found
+            // to be in it by a call back into the cycle (FnSpec::joinedat) is
+            // in it from its first statement.
             auto joined = !spec->sf->isrec && spec->joinedat.line > 0
                               ? cat(spec->sf->name, " calls into its recursive cycle at ",
                                     Where(spec->joinedat))
                               : string();
+            auto outside = any_of(dsts.begin(), dsts.end(),
+                                  [&](const ShrinkTarget &d) { return CycleStorable(d.root); });
             for (auto &a : roots.alts) {
-                if (CycleStorable(a.root) || ThreadStorable(a.root)) continue;
+                if (CycleStorable(a.root) ||
+                    (ThreadStorable(a.root) && !(outside && ThreadedElsewhere(a.root))))
+                    continue;
                 fitfail = CycleStoreError(a.root, joined);
                 return false;
             }
@@ -1328,10 +1339,6 @@ GOOSE_IMPL TypeExpr *TypeCheck::UnifyBranch(TypeExpr *a, TypeExpr *b, Node *at, 
     if (!a) return b;
     if (!b) return a;
     if (TypeEq(a, b)) return a;
-    if (a->lq != b->lq && wantvalue)
-        Error(at, cat("branches disagree: one gives a linear value (", TypeStr(a->lq ? a : b),
-                      "), which moves, and the other a ", TypeStr(a->lq ? b : a),
-                      ", which it only borrows"));
     if (TopConstEq(a, b)) return a->cq ? a : b;   // Read-only in one branch: in both.
     if (a->kind == TY_INT && b->kind == TY_INT && (a->ix || b->ix)) {
         // Index or bound types of one array join at the wider width, as a
@@ -1758,7 +1765,18 @@ GOOSE_IMPL Val TypeCheck::CheckLogical(Binary *b) {
         if (gn && !gv->narrowed) b->rightkills.push_back(gv);
     // What it leaves emptied may not be, but what it ended stays ended.
     auto rightkills = cur.kills;
+    // Join the right operand's obligations with those on the short-circuit
+    // path. In `h && release(h)`, for example, the skipped path knows h
+    // is null. Reuse the snapshot's entries for the right-hand exit.
+    if (!reachable) mid.lin.clear();
+    for (auto &l : mid.lin) l.flow = l.var->lin;
     RestoreFlow(snap);
+    if (!snap.lin.empty()) {
+        NarrowCond(b->left, b->op == T_OROR, true);
+        for (auto &l : mid.lin)
+            if (InScope(l.var, l.index)) l.var->lin = JoinLinear(l.var->lin, l.flow);
+        LinearAgree(b, "condition");
+    }
     erase_if(cur.kills, [&](const Kill &k) {
         return none_of(rightkills.begin(), rightkills.end(), [&](const Kill &l) {
             return l.container == k.container && l.base == k.base && l.path == k.path;
@@ -2706,6 +2724,14 @@ GOOSE_IMPL bool TypeCheck::ConstIntValue(Node *n, Val &v, bool &literal,
             return false;
         }
         if (g->isvar || g->inits.size() != 1) return false;
+        if (use && use->integers) {
+            auto it = use->integers->find(g);
+            if (it != use->integers->end()) {
+                v = it->second.first;
+                literal = it->second.second;
+                return true;
+            }
+        }
         if (!visiting.insert(g).second)
             Error(n, cat("cycle in constant initializer: ", id->name));
         if (use) {
@@ -2733,6 +2759,10 @@ GOOSE_IMPL bool TypeCheck::ConstIntValue(Node *n, Val &v, bool &literal,
             literal = false;
         } else if (g->defs[0]->assigned && !g->defs[0]->constlit) {
             literal = false;
+        }
+        if (use) {
+            if (!use->integers) use->integers.emplace();
+            use->integers->try_emplace(g, v, literal);
         }
         return true;
     }
@@ -3354,36 +3384,45 @@ static bool EscapingBreak(Node *n) {
 // Whether the rest of the statement being checked (LaterOperands) may take a
 // reference or slice out of v: it names v other than to read a field path
 // whose value holds none, itself or in a nested function it calls. Syntactic,
-// as UsedAfter is: a field path is resolved by name against v's type.
+// as UsedAfter is: a field path is resolved by name against v's type. A root
+// struct's field has no name of its own, so what is asked is whether its
+// owner is named other than to read another field.
 GOOSE_IMPL bool TypeCheck::ExposedLater(VarDef *v) {
+    string_view field;
+    if (v->componentowner && v->type) {
+        field = GetStructInst(v->componentbase)->st->fields[v->componentfield].name;
+        v = v->componentowner;
+    }
     optional<vector<SFunction *>> functions;
     auto vframe = FrameOfScope(Depth(v) - 1);
-    // The type of the field path `n` reads starting at v, or null.
-    auto fieldtype = [&](Node *n) -> TypeExpr * {
+    // Whether the field path `n` reads starting at v exposes it; nothing
+    // where n is no such path.
+    auto pathexposes = [&](Node *n) -> optional<bool> {
         vector<string_view> names;
         while (auto d = Is<Dot>(n)) {
             names.push_back(d->name);
             n = d->obj;
         }
         auto id = Is<Ident>(n);
-        if (!id || id->name != v->name || names.empty() || !v->type) return nullptr;
+        if (!id || id->name != v->name || names.empty() || !v->type) return nullopt;
+        if (!field.empty() && names.back() != field) return false;
         auto t = v->type;
         if (t->kind == TY_REF) t = t->ref->sub;
         for (auto i = names.size(); i-- > 0;) {
-            if (t->kind != TY_STRUCT) return nullptr;
+            if (t->kind != TY_STRUCT) return nullopt;
             auto inst = GetStructInst(t);
             TypeExpr *ft = nullptr;
             for (size_t k = 0; k < inst->st->fields.size() && k < inst->ftypes.size(); k++)
                 if (inst->st->fields[k].name == names[i]) ft = inst->ftypes[k];
-            if (!ft) return nullptr;
+            if (!ft) return nullopt;
             t = ft;
         }
-        return t;
+        return HoldsPlainRef(t);
     };
     function<bool(Node *)> exposes = [&](Node *n) -> bool {
         set<SFunction *> seen;
         if (!n || !MentionsName(n, v->name, seen, functions)) return false;
-        if (auto ft = fieldtype(n)) return HoldsPlainRef(ft);
+        if (auto p = pathexposes(n)) return *p;
         if (Is<Ident>(n)) return true;
         // A mention by a nested function the node calls, not by its operands.
         auto inchild = false, any = false;

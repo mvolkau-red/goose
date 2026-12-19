@@ -6,6 +6,10 @@ namespace goose {
 
 template<typename F> void TypeCheck::ForOperands(Node *n, F f) {
     if (auto c = Is<Call>(n)) {
+        // A lowered coroutine call runs as its block (CheckLoweredCall),
+        // whose StructLit holds the cloned arguments; the original callee
+        // and args remain as written for diagnostics (#600).
+        if (c->lowered) return;
         auto builtin = c->builtin >= 0;
         auto member = builtin && (BuiltinByKind(c->builtin).flags & BF_MEMBER);
         auto repl = builtin && c->builtin == B_REPLACE;

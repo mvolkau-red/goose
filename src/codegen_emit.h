@@ -415,6 +415,18 @@ GOOSE_IMPL void CodeGen::ResetFnState() {
     stkmax = 0;
     ind = 1;
     termjump = false;
+    hoisted_grow_stks.clear();
+    locnow = false;
+    divmagic.clear();
+    colsnext = false;
+    propagating = false;
+    exitvalstk.clear();
+    ibfixed.clear();
+    substs.clear();
+    loophint.clear();
+    nextredop = RED_NONE;
+    nextredacc.clear();
+    nextredtype = nullptr;
 }
 
 // The element-run twin of a spec (C.3): same body compiled to emit raw
@@ -439,7 +451,7 @@ GOOSE_IMPL string CodeGen::EnsureEr(FnSpec *sp) {
     auto name = Unique(cat(sinfo[sp].cname, "_er"));
     ernames[sp] = name;
     auto ret = SigRet(sp), params = SigParams(sp, false, true);
-    Append(protos, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ");\n");
+    Append(protos, FnLinkage(), FnAttrs(sp), ret, " ", name, "(", params, ");\n");
     erqueue.push_back(sp);
     return name;
 }
@@ -650,7 +662,7 @@ GOOSE_IMPL void CodeGen::EmitSimdVersions(FnSpec *sp, const string &name, const 
                "\n#undef GS_SIMD_PCLMUL_MODE\n#define GS_SIMD_PCLMUL_MODE GS_SIMD_PCLMUL_BASE"
                "\n#undef GS_SIMD_BMI2_MODE\n#define GS_SIMD_BMI2_MODE GS_SIMD_BMI2_BASE\n#endif\n");
     }
-    Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n",
+    Append(code, FnLinkage(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n",
            "#if GS_SIMD >= 1\n    switch (gs_simd_level()) {\n");
     for (int lv = SIMD_LEVELS; lv >= 1; lv--) {
         if (lv > 1) Append(code, "#if GS_SIMD >= ", lv, "\n");
@@ -834,7 +846,7 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     if (sp->sf->issimd) {
         BailIfWorker();
         EmitSimdVersions(sp, name, params, fnbody, st.names);
-    } else Append(code, FnLink(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
+    } else Append(code, FnLinkage(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
                 "}\n\n");
     if (linedirs) Append(code, LINE_RESET, "\n");
     st.end = code.size();
@@ -855,7 +867,7 @@ GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
 // relative references -- leaving the value to gs_init_globals. A global
 // that is static data itself stands for its initializer, spelled out
 // again, since a C initializer cannot read another object.
-GOOSE_IMPL bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
+GOOSE_IMPL bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out, int64_t budget) {
     if (!n || !t || !IsFix(t) || HasRelRef(t)) return false;
     if (auto id = Is<Ident>(n)) {
         auto it = id->vdef ? gstatic.find(id->vdef) : gstatic.end();
@@ -864,14 +876,14 @@ GOOSE_IMPL bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
         if (it == gstatic.end() ||
             !(TEq(id->vdef->type, t) || (t->kind == TY_INT && id->vdef->type->kind == TY_INT)))
             return false;
-        return StaticInitX(it->second, t, out);
+        return StaticInitX(it->second, t, out, budget);
     }
     switch (t->kind) {
         case TY_INT: {
             if (auto c = Is<AsCast>(n); c && c->totype && c->totype->ix) {
                 auto at = c->totype->ix->arr ? c->totype->ix->arr->type : nullptr;
                 if (at && IsArrayKind(at, A_FIXED))
-                    return StaticInitX(c->child, ast.NoIndex(c->totype), out);
+                    return StaticInitX(c->child, ast.NoIndex(c->totype), out, budget);
                 return false;
             }
             auto i = Is<IntLit>(n);
@@ -901,7 +913,7 @@ GOOSE_IMPL bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
             for (size_t fi = 0; fi < si->st->fields.size(); fi++) {
                 if (si->st->fields[fi].ispad) continue;   // Pads zero-fill.
                 string fx;
-                if (!StaticInitX(sl->InitFor((int)fi), si->ftypes[fi], fx)) return false;
+                if (!StaticInitX(sl->InitFor((int)fi), si->ftypes[fi], fx, budget)) return false;
                 if (ZeroField(si->ftypes[fi])) continue;   // No member to initialize.
                 Append(s, any ? ", " : "", ".", Sanitize(si->st->fields[fi].name),
                        " = ", fx);
@@ -917,18 +929,18 @@ GOOSE_IMPL bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out) {
             if (k < 1) return false;
             string s = "{ { ";
             if (auto str = Is<StrLit>(n)) {
-                if (k > MAXSTATICELEMS || !IsU8(a.sub) || (int64_t)str->val.size() != k) return false;
+                if (k > budget || !IsU8(a.sub) || (int64_t)str->val.size() != k) return false;
                 for (int64_t e = 0; e < k; e++)
                     Append(s, e ? ", " : "", (int)(uint8_t)str->val[(size_t)e]);
             } else if (auto al = Is<ArrayLit>(n)) {
                 string ex;
                 if (al->fillval) {
-                    if (k > MAXSTATICELEMS || !StaticInitX(al->fillval, a.sub, ex)) return false;
+                    if (k > budget || !StaticInitX(al->fillval, a.sub, ex, budget / k)) return false;
                     for (int64_t e = 0; e < k; e++) Append(s, e ? ", " : "", ex);
                 } else {
                     if ((int64_t)al->elems.size() != k) return false;
                     for (int64_t e = 0; e < k; e++) {
-                        if (!StaticInitX(al->elems[(size_t)e], a.sub, ex)) return false;
+                        if (!StaticInitX(al->elems[(size_t)e], a.sub, ex, budget)) return false;
                         Append(s, e ? ", " : "", ex);
                     }
                 }
@@ -1002,14 +1014,14 @@ GOOSE_IMPL void CodeGen::EmitGlobalDecls() {
                 // be assigned as a whole.
                 if (!d->isvar && d->type->cq && !PrefVar(d) &&
                     StaticInitX(g->inits[di], d->type, init)) {
-                    Append(data, "static const ", VarCT(d), " ", name, " = ", init, ";\n");
+                    StaticData(data, cat("const ", VarCT(d), " ", name), init);
                     gstatic[d] = g->inits[di];
                     gnames[d] = cat("(*(", VarCT(d), " *)&", name, ")");
                 } else if (!d->isvar && d->type->cq && !PrefVar(d) && IsFlatFixed(d->type)) {
                     // Written once, by gs_init_globals before any worker
                     // exists (a long fill, say), then read in place by every
                     // instance: a static all the same, if not a const one.
-                    Append(data, "static ", VarCT(d), " ", name, ";\n");
+                    Append(data, DataLinkage(), VarCT(d), " ", name, ";\n");
                     gshared.insert(d);
                     gnames[d] = name;
                 } else {
@@ -1137,14 +1149,14 @@ static string HostExportAttr(bool sharedlibrary, const string &sym) {
 }
 
 GOOSE_IMPL void CodeGen::EmitProgramInit() {
-    Append(data, "static int gs_program_initialized;\n");
+    Append(data, DataLinkage(), "int gs_program_initialized;\n");
     // What an export's wrapper admits a call on (§7.11): 0 on a thread other
     // than the one the program started on, 1 there while no Goose code runs,
     // 2 while Goose code runs on the thread. Only 1 does: the export enters
     // at gs_sp 0, over stacks whose tops running Goose code may hold in
     // locals, and on a worker's block it may not even have its stacks.
-    Append(data, "#ifndef gs_entry_state\nstatic GS_TLS int gs_entry_state;\n#endif\n");
-    if (library) Append(data, "#ifndef gs_is_attached\nstatic GS_TLS int gs_is_attached;\n#endif\n");
+    Append(data, "#ifndef gs_entry_state\n", DataLinkage(), "GS_TLS int gs_entry_state;\n#endif\n");
+    if (library) Append(data, "#ifndef gs_is_attached\n", DataLinkage(), "GS_TLS int gs_is_attached;\n#endif\n");
     // Every function is emitted by now, so the counts are final: the main
     // program's stacks, and the most regions it and any one worker hold.
     // The worker thunks follow, each opening its program's block.

@@ -3,8 +3,6 @@
 // Quarantined native perimeter; dynamically loads system OpenSSL/BoringSSL/AWS-LC.
 namespace tls_crypto;
 
-import std;
-
 const ALG_RS256:   i32 = 1;
 const ALG_PS256:   i32 = 2;
 const ALG_ES256:   i32 = 3;

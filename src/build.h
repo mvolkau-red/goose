@@ -271,18 +271,25 @@ struct Builder {
     // its output kept in `logfile`. False when it failed, after saying so.
     bool Run(const vector<string> &argv, const string &what, const string &logfile,
              bool use_progress = true, bool stream_out = false) const {
-        if (opts.dryrun || opts.verbose) {
-            if (use_progress) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
-            else ProgressPrint(CommandLineText(argv));
-        }
-        if (opts.dryrun) return true;
-        if (use_progress) fflush(msgs);
         bool show = opts.verbose || stream_out;
         ProcessResult r;
-        if (use_progress) {
-            ProgressStep step(what);
-            r = RunProcess(argv, "", show);
+        if (!use_progress) {
+            if (opts.dryrun) {
+                ProgressPrint(CommandLineText(argv));
+                return true;
+            }
+            if (opts.verbose) ProgressPrint(CommandLineText(argv));
+            // ProgressStep is a stack, not a collection of independent jobs.
+            // Keep one parent step and print each worker's verbose output
+            // together rather than mixing pieces of different diagnostics.
+            r = RunProcess(argv, "", stream_out, false);
+            if (opts.verbose && !stream_out && !r.output.empty())
+                ProgressPrint(cat(what, ":\n", r.output));
         } else {
+            if (opts.dryrun || opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+            if (opts.dryrun) return true;
+            fflush(msgs);
+            ProgressStep step(what);
             r = RunProcess(argv, "", show);
         }
         if (!logfile.empty()) WriteFileMakingDirs(logfile, r.output);
@@ -524,9 +531,10 @@ struct Builder {
         };
         if (tc.style == "msvc") {
             if (opts.shared) argv.push_back("/LD");
-            else argv.push_back("/F67108864");
+            // clang-cl ignores cl's /F.
+            else argv.push_back(tc.name == "clang-cl" ? "/clang:-Wl,/STACK:67108864" : "/F67108864");
             argv.push_back(cat("/Fe:", exe));
-            argv.push_back(cat("/Fo:", builddir, "/"));
+            if (!src.empty()) argv.push_back(cat("/Fo:", builddir, "/"));
             if (opts.debug) argv.push_back(cat("/Fd:", builddir, "/", PathStem(exe), ".pdb"));
             if (!src.empty()) argv.push_back(src);
             append_objects();
@@ -1164,14 +1172,15 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
 }
 
 // What `goose build` does once the compiler has written the program's C to
-// `cfile` in `builddir`: finds the runtime object for the toolchain `tc`,
+// `cfiles` in `builddir`: finds the runtime object for the toolchain `tc`,
 // which built the native parts whose response files are `nativersps`
 // (native.h and builtin.h, found by the caller) in link order, a package's
 // before the packages it requires and the program's own C first of all, and
 // links the executable, or with --shared the shared library (lib<stem>.so,
 // lib<stem>.dylib or <stem>.dll), named by -o, the program's sidecar
 // (`output`) or the root file. The exit code.
-inline int BuildExecutable(const string &rootfile, const string &cfile, const string &builddir,
+inline int BuildExecutable(const string &rootfile, const string &cfile,
+                           const vector<string> &cfiles, const string &builddir,
                            const Toolchain &tc, const BuildOptions &opts, FILE *msgs,
                            const vector<string> &nativersps, const string &output) {
     Builder b { tc, opts, msgs };
@@ -1187,18 +1196,98 @@ inline int BuildExecutable(const string &rootfile, const string &cfile, const st
         auto exedirpath = filesystem::path(exe).parent_path();
         if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
     }
-    // Stage 38B: Monolithic `--release` / standard `.o` CAS (`mono_obj1`), skipping C compile
-    // when generated C & toolchain profile match an already-compiled object in `$GOOSE_HOME/cas`.
     string link_cfile = cfile;
-    if (!opts.dryrun && !opts.opt_remarks && opts.pgo_gen.empty() && opts.pgo_use.empty() &&
-        !(tc.style == "msvc" && opts.debug) && cas::Z3CacheEnabled() && !cfile.empty()) {
+    bool can_obj_cas = !opts.dryrun && !opts.opt_remarks && opts.pgo_gen.empty() &&
+                       opts.pgo_use.empty() && !(tc.style == "msvc" && opts.debug) &&
+                       cas::Z3CacheEnabled();
+    const char *oext = tc.style == "msvc" ? "obj" : "o";
+    auto mode_tag = cat(tc.id, "|", b.ProfileTag(), "|",
+                        opts.standalone ? "S" : "R",
+                        opts.shared ? "D" : opts.staticlib ? "A" : "E");
+    if (cfiles.size() > 1) {
+        // Each generated C unit gets its own object and log, backed by per-unit
+        // BLAKE3 CAS (`split_obj1`) when eligible. Bound concurrent compiler
+        // invocations, and only link after all succeed.
+        vector<string> unitobjects;
+        const char *ext = b.tc.style == "msvc" ? ".obj" : ".o";
+        for (auto &c : cfiles) unitobjects.push_back(cat(c, ext));
+        string decls_hash;
+        if (can_obj_cas) {
+            string decls_src;
+            if (LoadFile(cat(builddir, "/goose_split_decls.h"), decls_src) && !decls_src.empty())
+                decls_hash = Blake3::HashHex(decls_src);
+        }
+        vector<char> ok(cfiles.size(), 0);
+        vector<exception_ptr> errors(cfiles.size());
+        auto compile = [&](size_t i) {
+            try {
+                if (!decls_hash.empty()) {
+                    string usrc;
+                    if (LoadFile(cfiles[i], usrc) && !usrc.empty()) {
+                        auto ukey = cas::KeyHex2("split_obj1",
+                                                 cat(decls_hash, "|", Blake3::HashHex(usrc)),
+                                                 mode_tag);
+                        auto cached_obj = cas::ObjectPath(ukey, oext);
+                        if (PathExists(cached_obj)) {
+                            unitobjects[i] = cached_obj;
+                            ok[i] = 1;
+                            return;
+                        }
+                        std::error_code ec;
+                        auto parent = filesystem::path(cached_obj).parent_path();
+                        filesystem::create_directories(parent, ec);
+                        if (!ec || PathExists(parent.string())) {
+                            auto tmp_obj = cas::TempPathFor(cached_obj, cat(".tmp.", i, ".", oext));
+                            if (!b.CompileObject(cfiles[i], tmp_obj,
+                                                 cat("compiling ", cfiles[i]), cat(unitobjects[i], ".log"),
+                                                 {}, "", false)) {
+                                filesystem::remove(filesystem::path(tmp_obj), ec);
+                                ok[i] = 0;
+                                return;
+                            }
+                            if (cas::PublishFile(tmp_obj, cached_obj) || PathExists(cached_obj)) {
+                                filesystem::remove(filesystem::path(tmp_obj), ec);
+                                unitobjects[i] = cached_obj;
+                                ok[i] = 1;
+                                return;
+                            }
+                            filesystem::remove(filesystem::path(tmp_obj), ec);
+                        }
+                    }
+                }
+                ok[i] = b.CompileObject(cfiles[i], unitobjects[i],
+                                        cat("compiling ", cfiles[i]), cat(unitobjects[i], ".log"),
+                                        {}, "", false);
+            } catch (...) {
+                errors[i] = current_exception();
+            }
+        };
+        if (opts.dryrun) {
+            for (size_t i = 0; i < cfiles.size(); i++) compile(i);
+        } else {
+            ProgressStep step(cat("compiling ", cfiles.size(), " C units"));
+            atomic<size_t> next { 0 };
+            auto workers = min(cfiles.size(), (size_t)max(1u, thread::hardware_concurrency()));
+            vector<jthread> jobs;
+            for (size_t i = 0; i < workers; i++) jobs.emplace_back([&] {
+                for (;;) {
+                    auto j = next.fetch_add(1);
+                    if (j >= cfiles.size()) break;
+                    compile(j);
+                }
+            });
+            for (auto &job : jobs) job.join();
+        }
+        for (auto &error : errors) if (error) rethrow_exception(error);
+        if (std::find(ok.begin(), ok.end(), (char)0) != ok.end()) return 1;
+        objects.insert(objects.begin(), unitobjects.begin(), unitobjects.end());
+        link_cfile.clear();
+    } else if (can_obj_cas && !cfile.empty()) {
+        // Stage 38B: Monolithic `--release` / standard `.o` CAS (`mono_obj1`), skipping C compile
+        // when generated C & toolchain profile match an already-compiled object in `$GOOSE_HOME/cas`.
         string csrc;
         if (LoadFile(cfile, csrc) && !csrc.empty() &&
             csrc.rfind("#include \"", 0) != 0 && csrc.find("\n#include \"") == string::npos) {
-            const char *oext = tc.style == "msvc" ? "obj" : "o";
-            auto mode_tag = cat(tc.id, "|", b.ProfileTag(), "|",
-                                opts.standalone ? "S" : "R",
-                                opts.shared ? "D" : opts.staticlib ? "A" : "E");
             auto mkey = cas::KeyHex2("mono_obj1", Blake3::HashHex(csrc), mode_tag);
             auto cached_obj = cas::ObjectPath(mkey, oext);
             if (!PathExists(cached_obj)) {

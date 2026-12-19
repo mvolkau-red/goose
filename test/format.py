@@ -207,6 +207,13 @@ def check_cli(exe, root):
     expect("leaves a formatted file and its time alone",
            code == 0 and int(f.stat().st_mtime) == old, f"exit {code}: {out}{err}")
 
+    sibling = write("collision.goose.format-tmp", "preserve me")
+    target = write("collision.goose", messy)
+    code, out, err = run(exe, [target])
+    expect("leaves an existing temporary file alone",
+           code == 0 and target.read_text() == tidy and sibling.exists() and
+           sibling.read_text() == "preserve me", f"exit {code}: {out}{err}")
+
     # --check lists what is not formatted and writes nothing.
     g = write("two.goose", messy)
     code, out, err = run(exe, ["--check", f, g])
@@ -248,6 +255,11 @@ def check_cli(exe, root):
     code, out, err = run(exe, [nul])
     expect("a file with a NUL byte", code == 2 and "NUL character" in err and
            nul.read_bytes() == b"fn f(){a;}\0\nfn g() {}\n", f"exit {code}: {out}{err}")
+
+    cr = write("bare_cr.goose", "fn f(){}\r\r\n")
+    code, out, err = run(exe, [cr])
+    expect("a bare CR before CRLF", code == 2 and "carriage return" in err and
+           cr.read_bytes() == b"fn f(){}\r\r\n", f"exit {code}: {out}{err}")
 
     # A read-only file is not replaced.
     ro = write("ro.goose", messy)

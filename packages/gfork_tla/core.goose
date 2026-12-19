@@ -5,6 +5,7 @@ namespace gfork_tla;
 import std;
 import os;
 import fs;
+import path;
 import proc;
 import json;
 import csr;
@@ -50,22 +51,14 @@ fn norm_rc(rc: i64) -> i64 {
     return rc;
 }
 
-fn dir_of(path: const u8[:]) -> const u8[:] {
-    var i = path.len - 1;
-    while i >= 0 {
-        if path[i] == '/' || path[i] == '\\' { return path[..i]; }
-        i -= 1;
-    }
-    return "";
+fn dir_of(p: const u8[:]) -> const u8[:] {
+    let d, _ = path::split(p);
+    return d;
 }
 
-fn base_name(path: const u8[:]) -> const u8[:] {
-    var i = path.len - 1;
-    while i >= 0 {
-        if path[i] == '/' || path[i] == '\\' { return path[i + 1..]; }
-        i -= 1;
-    }
-    return path;
+fn base_name(p: const u8[:]) -> const u8[:] {
+    let _, b = path::split(p);
+    return b;
 }
 
 fn ends_with(s: const u8[:], suf: const u8[:]) -> bool {
@@ -120,7 +113,8 @@ fn try_path(out: u8[>..]&, cand: const u8[:]) {
 
 fn try_bin_in(out: u8[>..]&, dir: const u8[:], name: const u8[:], suf: const u8[:]) {
     if out.len == 0 && dir.len > 0 {
-        let cand = str(dir, "/", name, suf);
+        var cand: u8[>..] = [];
+        path::join(cand, dir, str(name, suf));
         if file_exists(cand) { out.append(cand); }
     }
 }
@@ -174,13 +168,23 @@ fn discover_tools(tlc_override: const u8[:] = "") -> ToolPaths {
     try_bin_in(p_goose, alt_bdir, "goose", suf);
 
     var p_rt: u8[>..] = [];
-    if env_tla.len > 0 && file_exists(str(env_tla, "/vals.goose")) {
-        p_rt.append(env_tla);
-    } else if base_bin_dir.len > 0 && file_exists(str(base_bin_dir, "/tools/tla/vals.goose")) {
-        p_rt.append(str(base_bin_dir, "/tools/tla"));
-    } else if base_bin_dir.len > 0 && file_exists(str(base_bin_dir, "/../tools/tla/vals.goose")) {
-        p_rt.append(str(base_bin_dir, "/../tools/tla"));
-    } else if file_exists("tools/tla/vals.goose") {
+    if env_tla.len > 0 {
+        var env_vals: u8[>..] = [];
+        path::join(env_vals, env_tla, "vals.goose");
+        if file_exists(env_vals) { p_rt.append(env_tla); }
+    }
+    if p_rt.len == 0 && base_bin_dir.len > 0 {
+        var rt1: u8[>..] = [];
+        path::join(rt1, base_bin_dir, "tools/tla/vals.goose");
+        var rt2: u8[>..] = [];
+        path::join(rt2, base_bin_dir, "../tools/tla/vals.goose");
+        if file_exists(rt1) {
+            path::join(p_rt, base_bin_dir, "tools/tla");
+        } else if file_exists(rt2) {
+            path::join(p_rt, base_bin_dir, "../tools/tla");
+        }
+    }
+    if p_rt.len == 0 && file_exists("tools/tla/vals.goose") {
         p_rt.append("tools/tla");
     }
 

@@ -479,7 +479,7 @@ Grounded in [research_frontier_ml_probabilistic_rlvr_and_llm_outer_loop.md](rese
 
 ---
 
-## 4.4. `Step 41-0` *(ACTIVE NEXT — Strictly After Phase 40.5 Closes & BEFORE Phase 41A!)* — 57-Commit Upstream Sync (`aardappel/goose` `ca601a9a..be0d98b2`) + Phase-40/40.5 `EggMind` & `Iv` IBP Synergy Harvest
+## 4.4. `Step 41-0` ✅ DONE — 57-Commit Upstream Sync (`aardappel/goose` `ca601a9a..be0d98b2`) + Phase-40/40.5 `EggMind` & `Iv` IBP Synergy Harvest
 
 > **Why Dedicated Pre-41A Step**: `aardappel/goose` `master` has **57 new commits** (`179` files) delivering critical soundness fixes (**`fd37d6a8` P0 optional-pointer truncation miscompile**, **coroutine yield pointer-temp fixes `#600`/`#601`** directly needed by Phase 41B's DBSP AMAC $\Delta$-join, **`#604` BCE condition terms**, **7 linear-type & 10 lifetime/root-struct soundness closures**, **`8d1f9844` C name-shadowing fix** for macro-generated Phase 41B/42C code, & **`2^48` §10.4 layout caps**) PLUS 6 direct stdlib/build/DX wins (`--split N`, `clang-cl` 64 MB stack, `--depfile`, `json::Writer`, `stdlib/path.goose`, `binary::*leb128`, `regex::each_split`, `GS_ABORT_ON_FAIL`, LSP `let`/`&` quick fixes & import completion). Syncing cleanly NOW keeps **Phases `41A–41D` and `42A–42D` strictly `0` C++ LOC & `0` new `stdlib/` files** (attributing upstream `stdlib/path.goose` solely to `Step 41-0`)!
 

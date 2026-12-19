@@ -140,6 +140,9 @@ enum TypeKind {
     TY_CONSTVAL,    // Compile-time constant value argument (`fn f<const N: i64>`).
 };
 
+// No value occupies more bytes, and no array has more elements (§10.4).
+inline constexpr int64_t MAX_VALUE_SIZE = int64_t(1) << 48;
+
 enum ArrayKind {
     A_FIXED,       // T[k]           sizeexpr = k, a constant expression
     A_VAR,         // T[] / T[u8]    lenstorage = length field storage, -1 = default
@@ -2372,6 +2375,7 @@ struct VarDef {
     // write would silently update instead of the element, so none is
     // allowed (§6.5, §8.1).
     bool copybind = false;
+    bool copywritable = false;  // Bound by reference instead, it could be written.
     bool isglobal = false;
     // A global's position in ast.globals' definitions (TypeCheck::NoteNarrowed).
     int globalindex = 0;
@@ -3688,6 +3692,9 @@ struct Ast {
     // calling it, a shader given as source by that file, stage and source.
     // And embed_file's bytes, by "file\n" and the path, read the same way.
     map<string, string> shaders;
+    // With --depfile, collect file reads outside the import graph, including
+    // the shader compiler's own #includes, as they happen.
+    unique_ptr<set<string>> embeddedinputs;
 
     // Phase 28B/28C: verified GPU kernel emission requests, Z3-proved @monoid
     // combiners, and `--verdict` GPU proof summary.

@@ -684,7 +684,8 @@ struct Parser {
     bool AtLinear() {
         if (lex.tok != T_IDENT || lex.attr != "linear") return false;
         auto next = lex.PeekTok();
-        return next == T_IDENT || next == T_CONST || next == T_COLONCOLON || IsPrimTypeToken(next);
+        return next == T_IDENT || next == T_CONST || next == T_COLONCOLON ||
+               next == T_LPAREN || IsPrimTypeToken(next);
     }
 
     void Expect(TType t, const char *context) {
@@ -2215,6 +2216,8 @@ struct Parser {
                 if (!f.notes.empty()) Error("cannot attach note to pad");
                 f.ispad = true;
                 if (lex.tok == T_INTLIT) {
+                    if (lex.iuns || lex.ival > MAX_VALUE_SIZE)
+                        Error("padding exceeds the 2^48 byte limit (§10.4)");
                     f.padsize = lex.ival;
                     lex.Next();
                 }
@@ -2319,6 +2322,7 @@ struct Parser {
         Expect(T_LCURLY, "extern block");
         auto broken = false;
         while (lex.DepthBefore() > depth && lex.tok != T_RCURLY && lex.tok != T_EOF) {
+            curns = filens;
             ExternPrefix pre { CurLine(), lex.doc, "", lib };
             auto memberp = lex.attr.data();
             ParseMembers(broken, depth, startp, [&](Ast::DeclMark &kept) {
@@ -4957,7 +4961,7 @@ struct Parser {
         ahead.Next();
         if (ahead.attr != "assert") return false;
         auto after = ahead.PeekTok();
-        return after != T_ASSIGN && after != T_COLON;
+        return after != T_ASSIGN && after != T_DOTASSIGN && after != T_COLON && after != T_COMMA;
     }
 
     // `const assert c, "message";` or `#assert c [, "message"];`
@@ -5144,6 +5148,7 @@ struct Parser {
             // Tentative `params =>` prefix; else the body starts right away
             // with an implicit `it` parameter.
             auto save = lex;
+            auto mark = ast.Mark();
             auto rolemark = RoleMark();
             vector<Param> params;
             auto ok = true;
@@ -5182,6 +5187,7 @@ struct Parser {
                 fv->explicit_params = true;
             } else {
                 lex = save;
+                ast.DropSince(mark);
                 DropRoles(rolemark);
             }
         }

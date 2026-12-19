@@ -100,9 +100,13 @@ struct Diagnostic {
     struct Related { DiagLoc where; string message; };
     vector<Related> related;
     // Stage 36B: machine-actionable fixes ("proven" = semantics-preserving, "compiles" = suggest-only).
-    struct Fix { string kind; string description; DiagLoc where; string replacement; };
-    vector<Fix> fixes;
+    struct ActionFix { string kind; string description; DiagLoc where; string replacement; };
+    vector<ActionFix> fixes;
     string text;                // As the terminal shows it.
+    // The declaration to change for what the error refuses to be allowed,
+    // which an editor offers to do: the name, a view into its source, of a
+    // `let` to make a `var`, or of a by-value binder to put an `&` before.
+    struct Fix { string_view name; bool byref = false; } fix;
 };
 
 // The text the terminal shows for d: `file:line: error: message` (the message

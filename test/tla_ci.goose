@@ -7,7 +7,6 @@
 //   - 4 compiler `@spec` models (`linear_flow`, `lifetime_cycle`, `bce_domain`, `comptime_ratchet`)
 //
 // Usage: goose run test/tla_ci.goose -- <tlc_exe_path>
-import std;
 import os;
 import proc;
 import fs;

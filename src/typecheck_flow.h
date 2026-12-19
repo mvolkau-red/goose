@@ -329,7 +329,8 @@ GOOSE_IMPL bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeEx
     auto freed = false;
     for (auto pt : pointees)
         freed = freed || ((pathslive || ClassOf(pt) != SC_RESIZABLE) &&
-                          ShrinkMayFree(root, bound, growonly, pt, byteview && IsU8(pt)));
+                          (ShrinkMayFree(root, bound, growonly, pt, byteview && IsU8(pt)) ||
+                           PathToOwner(pt, root)));
     if (!freed) return false;
     if (v && !v->refrootknown) return !UnboundIsBottom() && Depth(v) >= Depth(root);
     for (auto &a : p.alts) {
@@ -446,7 +447,10 @@ GOOSE_IMPL Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
             out.freshview = out.freshview || h->ref.freshview;
             continue;
         }
-        if (r->type && IsRefOrSlice(r->type)) {
+        // A root struct's field has a variable of its own (RootComponent),
+        // which is never bound: what was stored in the field says where its
+        // slice points, as it does for any other field.
+        if (r->type && IsRefOrSlice(r->type) && !r->componentowner) {
             auto v = RefProvOf(r);
             out.Add(v);
             out.writable = out.writable && v.writable;
@@ -1131,6 +1135,10 @@ GOOSE_IMPL Val TypeCheck::MergeVals(const Val &a, bool areach, const Val &b, boo
                                 bool wantvalue) {
     if (!areach) return b;
     if (!breach) return a;
+    if (wantvalue && a.type && b.type && a.type->lq != b.type->lq)
+        Error(at, cat("branches disagree: one gives a linear value (", TypeStr(a.type->lq ? a.type : b.type),
+                      "), which moves, and the other a ", TypeStr(a.type->lq ? b.type : a.type),
+                      ", which it only borrows"));
     Val v;
     // Branches that are all integer constants are one of them, a constant
     // of no committed type yet (Val::litint); floats of literals and the
@@ -2315,11 +2323,16 @@ GOOSE_IMPL Val TypeCheck::CheckBlockBody(Block *b, TypeExpr *expected, bool want
                                      bool onjoin) {
     BlockScope bs(*this, b);
     CheckStmts(b);
-    if (!b->tail) return VoidVal();
-    auto v = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
-    if (wantvalue)
-        DeferShrinksAtExit(b->tail, v, expected ? expected : v.type, blockpos.back().scopeidx,
-                           "end a block with");
+    auto v = VoidVal();
+    if (b->tail) {
+        v = CheckBranchBody(b->tail, expected, wantvalue, onpath, onjoin);
+        if (wantvalue)
+            DeferShrinksAtExit(b->tail, v, expected ? expected : v.type,
+                               blockpos.back().scopeidx, "end a block with");
+    }
+    if (reachable)
+        DeferShrinksLeaving(b->tail ? b->tail : b->stmts.empty() ? b : b->stmts.back(),
+                            blockpos.back().scopeidx);
     return v;
 }
 
@@ -2524,12 +2537,14 @@ GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool want
                     if (TempContents(sv, held)) NoRelRefTempRead(m->scrutinee, enumtype, vt);
                 } else {
                     if (HasRelRefT(vt))
-                        Error(arm.body, cat("payload of ", found->name, " contains "
-                                            "self-relative references; bind it by reference "
-                                            "(&", arm.pat.binder, ")"));
+                        FixError(arm.body, cat("payload of ", found->name, " contains "
+                                               "self-relative references; bind it by reference "
+                                               "(&", arm.pat.binder, ")"), arm.pat.binder, true);
                     binder->type = vt;  // Payload copy, any mode (§8.1).
                     binder->isvar = false;
                     binder->copybind = true;
+                    binder->copywritable = sv.writable && enumtype->enu->varmode &&
+                                           ClassOf(enumtype) != SC_RESIZABLE;
                     if (HoldsPlainRef(vt)) {
                         // A copied payload holding references: its contents
                         // are the scrutinee's, and its source the one
@@ -2660,13 +2675,10 @@ GOOSE_IMPL Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool want
                 ArmRange r;
                 r.lo = PatternValue(pi.lo, ul);
                 auto end = pi.hi ? PatternValue(pi.hi, uh) : r.lo;
-                // Pattern values must fit the scrutinee's type (a u64
-                // scrutinee accepts any 64-bit pattern).
-                if (sit != IS_U64) {
-                    if (!FitsIntStorage(r.lo, ul, sit) || (pi.hi && !FitsIntStorage(end, uh, sit)))
-                        Error(arm.body, cat("match pattern does not fit the scrutinee "
-                                            "type ", TypeStr(st)));
-                }
+                // Pattern values must fit the scrutinee's type (§8.1).
+                if (!FitsIntStorage(r.lo, ul, sit) || (pi.hi && !FitsIntStorage(end, uh, sit)))
+                    Error(arm.body, cat("match pattern does not fit the scrutinee "
+                                        "type ", TypeStr(st)));
                 // The arm keeps the last value it matches: the value past it,
                 // which a half-open range's end names, does not exist at the top of a type.
                 r.hi = r.lo;
@@ -3223,8 +3235,8 @@ GOOSE_IMPL Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
                 // with relative references *inside* it cannot be copied
                 // out of the root they are measured against (§3.9).
                 if (HasRelRefT(elem) && elem->kind != TY_REF)
-                    Error(x, "elements containing relative references require the "
-                             "&x binding form (copies are not supported)");
+                    FixError(x, "elements containing relative references require the "
+                                "&x binding form (copies are not supported)", x->var, true);
                 bindtype = LoadType(elem);
             }
             // An element holding a linear value is not copied out of the array
@@ -3233,8 +3245,9 @@ GOOSE_IMPL Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
             if (HoldsLinear(elem)) {
                 if (!elem->lq) {
                     if (!byref)
-                        Error(x, cat("elements holding linear values (", TypeStr(elem), ") are not "
-                                     "copied: bind them by reference, as for &", x->var, " in ..."));
+                        FixError(x, cat("elements holding linear values (", TypeStr(elem), ") are not "
+                                        "copied: bind them by reference, as for &", x->var, " in ..."),
+                                 x->var, true);
                 } else if (byref && elem->kind != TY_REF) {
                     Error(x, cat("a linear value's slot is not bound by reference: `for ", x->var,
                                  " in ...` borrows each ", TypeStr(elem),
@@ -3250,13 +3263,13 @@ GOOSE_IMPL Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
         // fixed-size or static-capacity array's length bounds them, anything
         // else's only the largest length there is (§10.4).
         if (idxtype && (x->iterkind == IK_ARRAY || x->iterkind == IK_SLICE)) {
-            auto len = int64_t(1) << 48;
+            auto len = MAX_VALUE_SIZE;
             if (t->kind == TY_ARRAY &&
                 (t->arr->akind == A_FIXED || (t->arr->akind == A_LIMITED && t->arr->sizeexpr)))
                 len = ArraySize(t->arr);
             if (len > 0 && !FitsIntStorage(len - 1, false, idxtype->intstorage))
                 Error(x, cat("an index into ", TypeStr(t), " can reach ",
-                             len == int64_t(1) << 48 ? string("2^48 - 1") : cat(len - 1),
+                             len == MAX_VALUE_SIZE ? string("2^48 - 1") : cat(len - 1),
                              ", which ", TypeStr(idxtype), " does not hold; bind the index as "
                              "an i64 and convert it with `as` (§6.5)"));
         }
@@ -3313,6 +3326,7 @@ GOOSE_IMPL Val TypeCheck::CheckFor(ForLoop *x, TypeExpr *expected) {
         auto vd = NewVar(x->var, bindtype, x->line, false, x->vdef);
         vd->assigned = vd->maybeassigned = true;
         vd->copybind = (x->iterkind == IK_ARRAY || x->iterkind == IK_SLICE) && !byref;
+        vd->copywritable = vd->copybind && iterprov.writable && !elemtype->cq;
         if (!IsRefOrSlice(bindtype) && HoldsPlainRef(bindtype)) {
             // A holder element copied out: its contents are the array's, and
             // its source the one container it lies in, as a holder read out
@@ -3482,6 +3496,7 @@ GOOSE_IMPL void TypeCheck::CheckBreak(Break *b) {
             Error(b, "this construct mixes valueless and valued breaks");
         sc.valuelessbreak = true;
     }
+    DeferShrinksLeaving(b, si);
     RequireLinearConsumed(scopes[si].varbase, b, "this break", nullptr);
     RunLinearClaims(si);
     RunDeferKills(si);
@@ -3517,6 +3532,7 @@ GOOSE_IMPL void TypeCheck::CheckContinue(Node *n) {
     if (si == -2) Error(n, "continue cannot cross a const for expansion boundary");
     if (si == -3) JumpLeavesDefer(n, "continue");
     if (si < 0) Error(n, "continue outside of a loop");
+    DeferShrinksLeaving(n, si);
     RequireLinearConsumed(scopes[si].varbase, n, "this continue", nullptr);
     RunLinearClaims(si);
     RunDeferKills(si);
@@ -3554,6 +3570,8 @@ GOOSE_IMPL void TypeCheck::CheckDefer(Defer *d) {
     // What another specialization's check of this body recorded names that
     // check's variables.
     defershrinks.erase(d);
+    auto vars0 = (int)vars.size();
+    auto events0 = storeevents.size();
     auto saved = SaveFlow();
     for (auto &e : saved.locals)
         if (e.var->isvar || e.var->linear) e.var->narrowed = nullptr;
@@ -3569,6 +3587,10 @@ GOOSE_IMPL void TypeCheck::CheckDefer(Defer *d) {
         CheckBlockVal(d->body, nullptr, false);
     }
     PopScope();
+    if (auto it = defershrinks.find(d); it != defershrinks.end()) {
+        it->second.vars = vars0;
+        it->second.events = { events0, storeevents.size() };
+    }
     // A defer in this one's body runs within it, so what it un-narrows and
     // what it does to a linear variable this body does as well.
     if (deferunnarrows) deferunnarrows->insert(unnarrows.begin(), unnarrows.end());
@@ -3652,17 +3674,58 @@ GOOSE_IMPL void TypeCheck::NoteDeferMention(VarDef *v) {
 }
 
 // A shrink in the code being checked, for each defer body it is lexically
-// in, as NoteDeferMention finds them: the body runs at an exit of its
-// block, after the value that exit carries out is complete.
-GOOSE_IMPL void TypeCheck::NoteDeferShrink(VarDef *root, TypeExpr *bound, bool growonly) {
+// in, as NoteDeferMention finds them, and, in a function value's body, for
+// each one open in the activation running it, which the body runs in the
+// middle of (§7.6): the body runs at an exit of its block, after the value
+// that exit carries out is complete. A grow-only shrink of an array declared
+// before the defer, which GrowOnlyShrinkAt judged with `op` .. `viaclass`, is
+// judged again at those exits.
+GOOSE_IMPL void TypeCheck::NoteDeferShrink(VarDef *root, TypeExpr *bound, bool growonly,
+                                           const string &op, const string &what, TypeExpr *arr,
+                                           bool viaclass) {
     if (!root) return;
+    auto note = [&](int i) {
+        if (scopes[i].kind != SK_DEFER) return;
+        auto &v = defershrinks[(Defer *)scopes[i].node].list;
+        DeferShrink s { root, bound, growonly, !op.empty() && RootDepth(root) <= i,
+                        op, what, arr, viaclass };
+        if (find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+    };
     for (auto fi = (int)frames.size() - 1; fi >= 0; fi = frames[fi].lexframe) {
         auto hi = fi + 1 < (int)frames.size() ? frames[fi + 1].scopebase : (int)scopes.size();
-        for (auto i = hi - 1; i >= frames[fi].scopebase; i--) {
-            if (scopes[i].kind != SK_DEFER) continue;
-            auto &v = defershrinks[(Defer *)scopes[i].node];
-            DeferShrink s { root, bound, growonly };
-            if (find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+        for (auto i = hi - 1; i >= frames[fi].scopebase; i--) note(i);
+    }
+    auto fi = (int)frames.size() - 1;
+    if (!frames[fi].isfunval) return;
+    while (fi > 0 && frames[fi].isfunval) fi--;
+    for (auto i = frames[fi].scopebase; i < (int)scopes.size(); i++) note(i);
+}
+
+// The defer bodies an exit of the scopes from `from` on runs (§6.6): each
+// grow-only shrink in one is judged again here, where it runs, since a store
+// after the defer may have pointed a variable still used after the exit into
+// the array. The variables declared after the defer are gone by then, and
+// the stores the body makes itself were judged as it was checked. A return
+// leaves none of the function's variables to use, and its callers judge
+// the shrink against their own.
+GOOSE_IMPL void TypeCheck::DeferShrinksLeaving(Node *at, int from) {
+    if (defershrinks.empty()) return;
+    for (size_t k = 0; k < blockpos.size(); k++) {
+        if (blockpos[k].scopeidx < from) continue;
+        auto &stmts = blockpos[k].block->stmts;
+        for (size_t j = 0; j < blockpos[k].idx && j < stmts.size(); j++) {
+            auto d = Is<Defer>(stmts[j]);
+            auto it = d ? defershrinks.find(d) : defershrinks.end();
+            if (it == defershrinks.end()) continue;
+            auto &ds = it->second;
+            Saved<int> sv(scanvarsend, ds.vars);
+            Saved<pair<size_t, size_t>> se(laterevents, ds.events);
+            for (auto &s : ds.list)
+                if (s.atexits)
+                    GrowOnlyShrinkAt(at, s.op, s.root,
+                                     cat(s.what, " on leaving the block (the defer at ",
+                                         Where(d->line), ")"),
+                                     s.bound, s.arr, s.viaclass);
         }
     }
 }
@@ -3687,7 +3750,7 @@ GOOSE_IMPL void TypeCheck::DeferShrinksAtExit(Node *at, const Val &v, TypeExpr *
             if (!d) continue;
             auto it = defershrinks.find(d);
             if (it == defershrinks.end()) continue;
-            for (auto &s : it->second) {
+            for (auto &s : it->second.list) {
                 if (!ShrinkMayFree(s.root, s.bound, s.growonly, pointee, v.byteview)) continue;
                 auto into = roots.Any([&](const RootAlt &a) {
                     // An exact null root is static data, an inexact one
@@ -3985,6 +4048,9 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
         if (t->kind == TY_VOID) Error(vd, "initializer has no value");
         if (t->kind == TY_FN)
             Error(vd, "function values are compile-time only and cannot be stored (§7.6)");
+        // What a global may hold of linear values is the same whether its type
+        // is written or inferred.
+        if (global && !ann && HoldsLinear(t)) ValidateType(t, vd->line, VT_GLOBAL);
         d->type = t;
         TrackLinear(d);
         if (global) CheckVarExtent(d, vd);
@@ -3999,7 +4065,7 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
         }
         if (vd->reusable) {
             auto kw = vd->reusable == RU_SLICES ? "reusable[]" : "reusable";
-            if (!vd->isvar) Error(vd, cat(kw, " requires var"));
+            if (!vd->isvar) FixError(vd, cat(kw, " requires var"), d->name, false);
             if (!IsArrayKind(t, A_GROW) || ClassOf(t->arr->sub) != SC_FIXED)
                 Error(vd, cat(kw, " applies to grow-only arrays of fixed-size "
                                   "elements (§5.4)"));
@@ -4209,8 +4275,8 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
                                         "whole initializer is [] takes it from what goes into it "
                                         "first (§4.2); annotate the type of ", vd->names[i]));
             if (!vd->isvar)
-                Error(vd->inits[i], "a let bound to [] can never receive elements; "
-                                    "annotate its type, or make it a var");
+                FixError(vd->inits[i], "a let bound to [] can never receive elements; "
+                                       "annotate its type, or make it a var", vd->names[i], false);
             v.type = PendingArray(vd->inits[i]->line);
             vd->inits[i]->exprtype = v.type;
             v.emptyarr = false;
@@ -4521,7 +4587,7 @@ GOOSE_IMPL void TypeCheck::CheckRebind(Assign *a, LVal &lv) {
         Error(a, "varint-width relative references are written only at construction");
     if (lv.var) {
         if (!lv.var->isvar && lv.var->assigned)
-            Error(a, cat("cannot rebind let ", lv.var->name));
+            FixError(a, cat("cannot rebind let ", lv.var->name), lv.var->name, false);
     } else {
         NoLetAssign(a, lv);
         if (!lv.writable)
@@ -4743,7 +4809,7 @@ GOOSE_IMPL bool TypeCheck::CheckRefRebindRoot(Node *at, VarDef *vd, const Val &r
 // A `let` binding or field is not assigned as a whole (§4.4).
 GOOSE_IMPL void TypeCheck::NoLetAssign(Node *at, const LVal &lv) {
     if (lv.letbound && !lv.copyof)
-        Error(at, cat("cannot assign to let ", lv.letname, " (§4.4)"));
+        FixError(at, cat("cannot assign to let ", lv.letname, " (§4.4)"), lv.letname, false);
 }
 
 // A `let` declared without a value gets one once: where it does, no path
@@ -4751,17 +4817,17 @@ GOOSE_IMPL void TypeCheck::NoLetAssign(Node *at, const LVal &lv) {
 GOOSE_IMPL void TypeCheck::NoLetReassign(Node *at, const VarDef *vd, const char *verb,
                                      const char *done) {
     if (!vd->isvar && vd->maybeassigned)
-        Error(at, cat("cannot ", verb, " let ", vd->name, ", which may be ", done,
-                      " already (§4.4)"));
+        FixError(at, cat("cannot ", verb, " let ", vd->name, ", which may be ", done,
+                         " already (§4.4)"), vd->name, false);
 }
 
 // A by-value `for` or `match` binding is a copy of the element: a write
 // would update the copy and nothing else (§6.5, §8.1).
 GOOSE_IMPL void TypeCheck::NoCopyWrite(Node *at, const LVal &lv) {
     if (lv.copyof)
-        Error(at, cat("cannot write ", lv.copyof->name, ": a by-value binding is a copy "
-                      "of the element; bind it by reference (&", lv.copyof->name,
-                      ") to write the element (§6.5)"));
+        CopyError(at, cat("cannot write ", lv.copyof->name, ": a by-value binding is a copy "
+                          "of the element; bind it by reference (&", lv.copyof->name,
+                          ") to write the element (§6.5)"), lv.copyof);
 }
 
 // Whether `=`, a compound assignment or `++`/`--` may write the location as

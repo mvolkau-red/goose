@@ -129,6 +129,51 @@ fn read_cstring(data: const u8[:], at: i64) -> const u8[:], bool {
     return tail[..size], true;
 }
 
+// Bounded 64-bit unsigned LEB128 (1..10 bytes); returns value, bytes consumed, ok.
+// Accepts padded encodings up to 10 bytes; rejects truncation and values > u64.max.
+fn read_uleb128(data: const u8[:], at: i64) -> u64, i64, bool {
+    if !range_ok(data, at, 1) { return 0, 0, false; }
+    let tail = data[at..];
+    var value: u64 = 0;
+    var shift = 0;
+    var i = 0;
+    while i < tail.len && i < 10 {
+        let b = tail[i];
+        if shift == 63 && b > 1 { return 0, 0, false; }
+        value |= ((b & 0x7f) as u64) << shift;
+        i++;
+        if b < 0x80 { return value, i, true; }
+        shift += 7;
+    }
+    return 0, 0, false;
+}
+
+// Bounded 64-bit signed LEB128 (1..10 bytes); returns value, bytes consumed, ok.
+// Accepts padded encodings up to 10 bytes; rejects truncation and values outside i64.
+fn read_sleb128(data: const u8[:], at: i64) -> i64, i64, bool {
+    if !range_ok(data, at, 1) { return 0, 0, false; }
+    let tail = data[at..];
+    var value: u64 = 0;
+    var shift = 0;
+    var i = 0;
+    while i < tail.len && i < 10 {
+        let b = tail[i];
+        i++;
+        if shift == 63 {
+            if b == 0x00 { return value as! i64, i, true; }
+            if b == 0x7f { return (value | ((1 as u64) << 63)) as! i64, i, true; }
+            return 0, 0, false;
+        }
+        value |= ((b & 0x7f) as u64) << shift;
+        shift += 7;
+        if b < 0x80 {
+            if (b & 0x40) != 0 { value |= (~(0 as u64)) << shift; }
+            return value as! i64, i, true;
+        }
+    }
+    return 0, 0, false;
+}
+
 // Every read returns its own success flag. Failures leave pos unchanged, so
 // callers may try another read. A name consumes its entire field width.
 struct Reader { data: const u8[:], pos: i64 }
@@ -225,6 +270,14 @@ fn read_cstring(r: Reader&) -> const u8[:], bool {
     let bytes, ok = read_cstring(r.data, r.pos);
     if ok { r.pos += bytes.len + 1; }
     return bytes, ok;
+}
+fn read_uleb128(r: Reader&) -> u64, bool {
+    let value, count, ok = read_uleb128(r.data, r.pos);
+    return value, advance(r, ok, count);
+}
+fn read_sleb128(r: Reader&) -> i64, bool {
+    let value, count, ok = read_sleb128(r.data, r.pos);
+    return value, advance(r, ok, count);
 }
 fn skip(r: Reader&, size: i64) -> bool {
     if !range_ok(r.data, r.pos, size) { return false; }
@@ -435,4 +488,29 @@ trusted fn single_read_skip(src: const u8[:], c: linear SingleReadCursor, n: i64
         return false, SingleReadCursor { pos: -1, len: c.len };
     }
     return true, SingleReadCursor { pos: c.pos + n, len: c.len };
+}
+
+fn write_uleb128(out: u8[>..]&, v: u64) {
+    var x = v;
+    loop {
+        let b = (x & 0x7f) as u8;
+        x >>= 7;
+        if x == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+fn write_sleb128(out: u8[>..]&, v: i64) {
+    var x = v;
+    loop {
+        let b = (x & 0x7f) as u8;
+        x >>= 7;
+        if (x == 0 && (b & 0x40) == 0) || (x == -1 && (b & 0x40) != 0) {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
 }

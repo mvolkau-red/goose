@@ -1876,6 +1876,24 @@ def main():
         r"^worker `worker`: 0 data stacks \+ 0 argument and global stacks = 0 regions$",
         r"^thread cap: none, no worker holds a region$",
     ])
+    # Keep the operands at or below the element limit. Only the packed
+    # layout, including length headers, padding and tags, exceeds it (§10.4).
+    def layout_limit():
+        source = gendir / "layout_limit.goose"
+        for decl, ty, fits in [
+            ("", "u8[281474976710656]", True),
+            ("", "u8[4294967296][4294967296]", False),
+            ("", "u8[..281474976710656]", False),
+            ("struct S { a: u8, pad 281474976710656 }", "S", False),
+            ("enum E { A { x: u8[281474976710656] } }", "E", False),
+        ]:
+            tc.write_text(source, f"{decl}\nfn main() {{ let v = default<{ty}>(); }}\n")
+            code, out, err = r.goose("-O0", "--check", "--stacks", source)
+            if code != (0 if fits else 1) or (not fits and "2^48 byte limit" not in err):
+                r.fail(f"layout limit {ty}", out + err)
+            else:
+                r.ok(f"layout limit {ty}")
+    r.show_task(layout_limit)
     # The loops codegen restates, read in the C of their fixture, where -O1
     # keeps each function a C function of its own.
     def loop_shapes():
@@ -2193,9 +2211,10 @@ def main():
         text = cfile.read_text()
         listed = re.search(r"^static const a260_i64 LONG_g\w* = ", text, re.MULTILINE)
         filled = re.search(r"^static a300_i64 FILLED_g\w*;$", text, re.MULTILINE)
-        if not listed or not filled or "GS_GL->FILLED_g" in text:
-            r.fail(f"static arrays {f.name}",
-                   f"LONG static: {bool(listed)}, FILLED shared: {bool(filled)}")
+        nested = re.search(r"^static a32_a32_u32 GRID_g\w*;$", text, re.MULTILINE)
+        if not listed or not filled or not nested or "GS_GL->FILLED_g" in text:
+            r.fail(f"static arrays {f.name}", f"LONG static: {bool(listed)}, "
+                   f"FILLED shared: {bool(filled)}, GRID shared: {bool(nested)}")
         else:
             r.ok(f"static arrays {f.name}")
     r.show_task(static_arrays)
@@ -2921,6 +2940,15 @@ def main():
             r.fail("--contracts-prop", str(e))
     r.show_task(contracts_prop)
 
+    def depfile():
+        from depfile import check_depfile
+        try:
+            check_depfile(exe, gendir)
+            r.ok("C depfile: imports, sidecars, embedded data, shader includes and rebuilds")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("C depfile", str(e))
+    r.show_task(depfile)
+
     def emit_order():
         from emit_order import check_emit_order
         try:
@@ -2961,8 +2989,9 @@ def main():
                 r.say(f"skip main stack ({skipped})")
             else:
                 where = "run" + (" and built" if cc else "")
+                limit = "" if tc.IS_WINDOWS else " with the soft stack limit lowered to 8 MB"
                 r.ok(f"main stack: a recursion of about 12 MB built / 24 MB in goose run, "
-                     f"{where} with the soft stack limit lowered to 8 MB")
+                     f"{where}{limit}")
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             r.fail("main stack", str(e))
     r.show_task(main_stack)
@@ -3167,6 +3196,16 @@ def main():
     if cc:
         r.show_task(exit_race)
 
+    def abort_on_fail():
+        from abort_on_fail import check_abort_on_fail
+        try:
+            check_abort_on_fail(exe, gendir)
+            r.ok("abort on fail: GS_ABORT_ON_FAIL aborts runtime errors while exit() and JIT stay clean")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("abort on fail", str(e))
+    if cc:
+        r.show_task(abort_on_fail)
+
     def huge_pages():
         from huge_pages import check_huge_pages
         try:
@@ -3286,6 +3325,19 @@ def main():
             r.fail("native builder", str(e))
     if cc:
         r.show_task(native_builder)
+
+    def split_build():
+        from split_build import check_split_build
+        try:
+            skipped = check_split_build(exe, gendir, cc)
+            if skipped:
+                r.say(f"skip split build ({skipped})")
+            else:
+                r.ok("split build: parallel C units, merged specializations, shared data, queues, and runtime stacks")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("split build", str(e))
+    if cc and args.profile == "baseline":
+        r.show_task(split_build)
 
     show_goose_in_goose()
 

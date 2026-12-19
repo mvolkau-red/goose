@@ -5,56 +5,26 @@ import math;
 #import spec, gpu;
 import gfork_prism from "../../../packages/gfork_prism";
 
-struct Iv {
-    lo: f64 = 0.0,
-    hi: f64 = 0.0,
-}
-
-pure fn iv_add(a: Iv, b: Iv) -> Iv {
-    return Iv { lo: gfork_prism::add_dn(a.lo, b.lo), hi: gfork_prism::add_up(a.hi, b.hi) };
-}
-
-pure fn iv_mul_const(a: Iv, c: f64) -> Iv {
-    if c >= 0.0 {
-        return Iv { lo: gfork_prism::mul_dn(a.lo, c), hi: gfork_prism::mul_up(a.hi, c) };
-    }
-    return Iv { lo: gfork_prism::mul_dn(a.hi, c), hi: gfork_prism::mul_up(a.lo, c) };
-}
-
-// Monotone tanh outward-rounded interval enclosure (1 ULP outward margin around IEEE-754 tanh).
-pure fn iv_tanh(a: Iv) -> Iv {
-    let t_lo = gfork_prism::fl_next_down(tanh(a.lo));
-    let t_hi = gfork_prism::fl_next_up(tanh(a.hi));
-    return Iv { lo: if t_lo < -1.0 { -1.0 } else { t_lo }, hi: if t_hi > 1.0 { 1.0 } else { t_hi } };
-}
-
-// Computes exact O(1) Banach contraction certified radius: `rad_star = rad_in / (1 - gamma_eff)` (outward-up!).
-pure fn banach_certified_radius_up(rad_in: f64, gamma_eff_up: f64) -> f64, bool {
-    if !(gamma_eff_up >= 0.0 && gamma_eff_up < 1.0) || !(rad_in >= 0.0) { return 0.0, false; }
-    let denom_dn = gfork_prism::sub_dn(1.0, gamma_eff_up);
-    if denom_dn <= 0.0 { return 0.0, false; }
-    return gfork_prism::div_up(rad_in, denom_dn), true;
-}
-
 fn main() {
     // 1. Verify O(1) Banach certified radius for Mode-A TRM (`spec_cap = 0.88`, `km_alpha = 0.6`)
     // Lip(T) <= 0.88 * 0.88 = 0.7744 => gamma_eff = 0.4 + 0.6 * 0.7744 = 0.86464 < 0.98!
-    let lip_up = gfork_prism::mul_up(0.88, 0.88);
-    let gamma_up = gfork_prism::add_up(0.4, gfork_prism::mul_up(0.6, lip_up));
-    assert(gamma_up < 0.87);
-    let rad_star, ok = banach_certified_radius_up(0.01, gamma_up);
+    let gamma_up, g_ok = gfork_prism::banach_gamma_eff_up(0.88, 0.6);
+    assert(g_ok && gamma_up < 0.87);
+    let rad_star, ok = gfork_prism::banach_certified_radius_up(0.01, gamma_up);
     assert(ok && rad_star > 0.0738 && rad_star < 0.0740);
 
     // 2. Verify sound outward-rounded 1-step IBP enclosure contains 100% of Monte-Carlo perturbed trajectories!
     let w1: f64[4] = [0.35, -0.25, 0.20, 0.40];
-    let x_iv: Iv[2] = [Iv { lo: 0.49, hi: 0.51 }, Iv { lo: -0.31, hi: -0.29 }];
-    var z_iv: Iv[2] = [Iv { lo: 0.0, hi: 0.0 }, Iv { lo: 0.0, hi: 0.0 }];
+    let x_iv: gfork_prism::Iv[2] = [gfork_prism::Iv { lo: 0.49, hi: 0.51 }, gfork_prism::Iv { lo: -0.31, hi: -0.29 }];
+    var z_iv: gfork_prism::Iv[2] = [gfork_prism::Iv { lo: 0.0, hi: 0.0 }, gfork_prism::Iv { lo: 0.0, hi: 0.0 }];
     for _ in 0..8 {
-        var nxt: Iv[2] = [Iv {}, Iv {}];
+        var nxt: gfork_prism::Iv[2] = [gfork_prism::Iv {}, gfork_prism::Iv {}];
         for i in 0..2 {
-            let lin = iv_add(iv_mul_const(z_iv[0], w1[i * 2]), iv_mul_const(z_iv[1], w1[i * 2 + 1]));
-            let tz = iv_tanh(iv_add(lin, x_iv[i]));
-            nxt[i] = iv_add(iv_mul_const(z_iv[i], 0.4), iv_mul_const(tz, 0.6));
+            let lin = gfork_prism::iv_add(gfork_prism::iv_mul_const(z_iv[0], w1[i * 2]),
+                                          gfork_prism::iv_mul_const(z_iv[1], w1[i * 2 + 1]));
+            let tz = gfork_prism::iv_tanh(gfork_prism::iv_add(lin, x_iv[i]));
+            nxt[i] = gfork_prism::iv_add(gfork_prism::iv_mul_const(z_iv[i], 0.4),
+                                         gfork_prism::iv_mul_const(tz, 0.6));
         }
         z_iv = nxt;
     }

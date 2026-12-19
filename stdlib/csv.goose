@@ -18,10 +18,11 @@ import vsimd;
 // breaks. Records end at LF or CRLF, a final line break being optional. A
 // header is a record like any other.
 //
-// Returns false at the first malformed record, which F does not see: a
-// quote in a field that is not quoted, a quoted field with no closing
-// quote, or anything but a separator or a line break after a closing quote.
-fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
+// Returns -1 on success, or the zero-based byte offset in `text` of the first
+// malformed record (which F does not see): a quote in an unquoted field, a
+// quoted field with no closing quote (reported as `text.len`), or anything but
+// a separator or a line break after a closing quote.
+fn each_record<F>(text: const u8[:], sep: u8 = ',') -> i64 {
     assert(sep != '"' && sep != '\n' && sep != '\r');
     var fields: (const u8[:])[>..] = [];
     // Build ByteSet once for {sep, '\n', '"'}: 64 bytes/call via SSSE3 pshufb.
@@ -38,7 +39,7 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
                 let start = pos;
                 loop {
                     let hit = find_byte(text[pos..], '"');
-                    guard hit >= 0 else { return false; }
+                    guard hit >= 0 else { return text.len; }
                     pos += hit;
                     if pos + 1 < text.len && text[pos + 1] == '"' { pos += 2; continue; }
                     break;
@@ -46,7 +47,7 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
                 fields.push(text[start..pos]);
                 pos++;
                 if pos + 1 < text.len && text[pos] == '\r' && text[pos + 1] == '\n' { pos++; }
-                guard pos >= text.len || text[pos] == sep || text[pos] == '\n' else { return false; }
+                guard pos >= text.len || text[pos] == sep || text[pos] == '\n' else { return pos; }
                 blk_off = -64;
             } else {
                 let start = pos;
@@ -66,7 +67,7 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
                     pos = min(blk_off + 64, text.len);
                     blk_off = -64;
                 }
-                guard pos >= text.len || text[pos] != '"' else { return false; }
+                guard pos >= text.len || text[pos] != '"' else { return pos; }
                 let crlf = pos > start && pos < text.len && text[pos] == '\n' && text[pos - 1] == '\r';
                 fields.push(text[start..if crlf { pos - 1 } else { pos }]);
             }
@@ -77,7 +78,7 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> bool {
         }
         F(fields[..]);
     }
-    return true;
+    return -1;
 }
 
 // 64-byte AVX2/SSE2/NEON separator & newline bitmask pair (shared with `gawk`).

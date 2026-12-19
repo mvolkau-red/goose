@@ -2288,7 +2288,14 @@ one (`CheckAssign`, or `PointeeAssign` through a reference, with
    lexical parents', and in a function value's body also those of the
    function running it (`ShrinkScanVars`). Every caller's variables are
    judged at its call instead, the first caller's too (**Calls** below),
-   where the rest of its statement is in view;
+   where the rest of its statement is in view.
+
+   The scan also follows a holder's paths for a single view or reference
+   that a store record says came out of it (`StoreEvent::src`), since it may
+   have been taken through one: after `box.s = v.src[..]` in a callee, `box`
+   holds a `u8` view that `v`, with only a `u8[>..]&` field, has no slot for.
+   Wherever paths are followed, one to a root struct leads into the arrays of
+   its fields (`PathToOwner`);
 5. for a global receiver, the other globals are judged once every function
    has been checked (`NoteGlobalShrink` keeps the first shrink of each
    array, with its instantiation chain, for `CheckGlobalShrinks`). A global
@@ -2940,6 +2947,11 @@ walks it for anything that may use the array:
   for growth, with `AL_DEFER` going to `growconflicts`). `MayHoldBuilt`
   accepts the location's type, a resizable on its tail path, or, for a
   field path, storage holding its holder by value;
+* a root struct, or a reference to one, whose fields are storage of their
+  own (`OwnsBuilt`): a root that is one of its components names the field
+  under construction, which the identifier's path may read or be apart
+  from. Behind a root that names no storage, a parameter's class or a
+  bound, it may be any field that can be the location;
 * for each call, and each specialization it may run (`spec`, `dispatch`,
   `fmtspecs`), what that callee's body and its callees' bodies name outside
   their own activations (`NamedOutside`, walking the checked bodies with
@@ -4705,8 +4717,10 @@ and `x / m <= y / m + ceil(c / m)` for quotients. This is what bounds
 `flags.len == (n + 31) >> 5`, where `i < n` and `j < n`. A multiple or
 quotient of an operand base that already has a Lin base is that Lin base
 plus an offset (`ScaledTerm`, `QuotTerm`). So `buf[4 * i..4 * i + 4]` is
-known to be four long, and `(y - 1) * W..y * W` is known to be ordered. A
-quotient is related only once its operand is known to be the value the
+known to be four long, and `(y - 1) * W..y * W` is known to be ordered. One
+that a condition made (`Lin::cond`) is also given what is known of the
+operand at the later use, such as the guards after the condition
+(`Restate`). A quotient is related only once its operand is known to be the value the
 machine shifted: either an operand that cannot have wrapped, or a sum with
 a positive offset whose quotient is non-negative (a wrapped `i64` sum lies
 near `-2^63`). A completed check or a length that bounds a quotient also
@@ -4851,8 +4865,19 @@ itself changed tracked state (through a mutating call inside it) adds
 nothing (`HasKillEffects`), since the comparison ran against pre-kill
 values. Changes to locals that the condition declares itself, such as the
 parameter of a predicate inlined into it, do not count, since its
-comparisons cannot name them. A completed `pop` proves the old length was
-at least one, and a `pop` where the facts already put the length at one or
+comparisons cannot name them.
+
+One condition is read on several flows: both branches of an `if`, a loop's
+body and its exit, a short-circuit operand and the state after the join. An
+operand with a base of its own (`n * 4`, `n / 2`, `n % m`) states what it
+knows of that base only in the flow it was derived on, so a flow that has
+nothing on the memoized base derives the operand again (`readingcond`). It
+may, because a comparison is read only where it was evaluated: the right
+side of `&&` for a true condition, of `||` for a false one. An `if` and a
+`while` read both outcomes before they walk a branch or a body, whose writes
+would advance the generation that the operands' terms are good for.
+
+A completed `pop` proves the old length was at least one, and a `pop` where the facts already put the length at one or
 more loses its emptiness check (`Call::nobc`), as after
 `if s.len != 0 { s.pop() }`. A completed `pop_n(n)` proves `0 <= n <= old length`
 (`CheckedFacts`), and a constant `n` steps the length down exactly. A
@@ -5250,7 +5275,11 @@ Layout details needed for byte/C compatibility (`FixedSize`, `LayoutFields`,
   enum; the enum's union holds the variant's struct by value, and so emits
   the struct first. Every program name carries the `_g` suffix
   (`Sanitize`), and a namespaced name also carries the namespace's length.
-  A type's mangle names its C type, its per-type functions (`gs_eq_<T>`,
+  Locals are named before some declarations they can share a spelling with
+  (a local `d` and `struct d` both spell `d_g`), so a type or global name
+  assigned while a function is emitted avoids that function's locals too
+  (`Unique`, `Unique2`). A type's mangle names its C type, its per-type
+  functions (`gs_eq_<T>`,
   `gs_size_<T>`, ...) and its queue. The mangle writes the type's parts in
   a row, so some pairs of types come out the same (`E<F..>` and `E<F>..`,
   `E<G.B>` and `E<G>.B`, `A<B>` and a struct `A_g_B`). The first type to

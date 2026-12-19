@@ -500,6 +500,9 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
             vector<pair<string_view, TypeExpr *>> b;
             auto named = !written.empty() && !written[0]->name.empty();
             auto pos = 0;
+            // Later initializers see the effects of earlier ones. CheckInits
+            // checks the whole list again with the inferred field types.
+            optional<TypeCheck::FlowMark> entry;
             for (auto fi : written) {
                 Field *field = nullptr;
                 if (named) {
@@ -513,6 +516,7 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
                 // `self` says nothing about the arguments (its type is the
                 // literal's own), and has no meaning outside CheckInits.
                 if (Is<SelfRef>(fi->val)) continue;
+                if (!entry && TypeCheck::MayAffectFlow(fi->val)) entry = tc.MarkFlow();
                 auto av = tc.CheckV(fi->val, nullptr);
                 fi->val->exprtype = av.type;
                 // The value's own type is what binds the arguments.
@@ -526,6 +530,7 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
                     if (at->kind == TY_ARRAY) tc.BindTypes(field->type->sub, at->arr->sub, b);
                 }
             }
+            if (entry) tc.RewindFlow(*entry);
             vector<TypeExpr *> args;
             for (auto &g : st->generics) {
                 TypeExpr *bound = nullptr;
@@ -752,6 +757,12 @@ GOOSE_IMPL Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
     if (IsOpaque(tt)) {
         totype = ov.type = tt;
         return ov;
+    }
+    if (tt->lq) {
+        tc.ValidateLinear(tt, line, VT_LOCAL);
+        if (!tc.InTrusted())
+            tc.Error(this, cat("a numeric cast cannot create a ", tc.TypeStr(tt),
+                               ": only a trusted fn may begin a linear obligation"));
     }
     if (tt->kind == TY_INT && tt->intstorage == IS_VARINT)
         tc.Error(this, "cannot cast to varint (varints are written at construction only)");

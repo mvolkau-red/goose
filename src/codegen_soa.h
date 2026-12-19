@@ -32,7 +32,7 @@ GOOSE_IMPL const CodeGen::ColInfo &CodeGen::Cols(TypeExpr *row) {
     ci.szname = Unique(cat("gs_colsz_", Mangle(row)));
     string t;
     for (auto s : ci.sz) Append(t, t.empty() ? "" : ", ", s);
-    Append(data, "static const int64_t ", ci.szname, "[] = { ", t, " };\n");
+    StaticData(data, cat("const int64_t ", ci.szname, "[]"), cat("{ ", t, " }"));
     return colinfos[si] = ci;
 }
 

@@ -154,7 +154,8 @@ fn rel_equi_join_i64(left_keys: const i64[:], left_alive: const u8[:],
 // ============================================================================
 
 fn plan_query_egraph(n_tables: i64, has_key_eq: bool, has_policy_pred: bool,
-                     has_range_pred: bool, use_gpu_model: bool = false) -> u8, i64 {
+                     has_range_pred: bool, use_gpu_model: bool = false,
+                     rule_order: const u8[:] = []) -> u8, i64 {
     var eg = egraph::EGraph {};
     let nt = if n_tables < 1 { 1 } else if n_tables > 8 { 8 } else { n_tables };
     var rel = egraph::add_scan(eg, 1);
@@ -175,7 +176,15 @@ fn plan_query_egraph(n_tables: i64, has_key_eq: bool, has_policy_pred: bool,
         let pp = egraph::add_bool_var(eg, 4);
         rel = egraph::add(eg, egraph::ENode { op: egraph::OP_FILTER, a: pp, b: rel, imm: single_imm });
     }
-    let _ = egraph::saturate(eg, 8);
+    if rule_order.len == 0 {
+        let _ = egraph::saturate(eg, 8);
+    } else {
+        var sc = egraph::BackoffScheduler {};
+        egraph::sched_init(sc);
+        for _ in 0..8 {
+            if egraph::saturate_step_ordered(eg, sc, rule_order) == 0 { break; }
+        }
+    }
     let cm = if use_gpu_model { egraph::gpu_cost_model() } else { egraph::default_cost_model() };
     let best, cost = egraph::extract_best_with(eg, rel, cm);
     return best.op, cost;

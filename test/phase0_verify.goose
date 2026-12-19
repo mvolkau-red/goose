@@ -216,12 +216,12 @@ fn main() {
     for k in 0..30 { format(cbuf, "r", k, ",a,b,\"c,d\",e\r\n"); }
     var rows_seen: i64 = 0;
     var cols_seen: i64 = 0;
-    let csv_ok = csv::each_record(cbuf) { fs =>
+    let csv_err = csv::each_record(cbuf) { fs =>
         rows_seen += 1;
         cols_seen += fs.len;
         assert(fs.len == 5 && fs[3] == "c,d" && fs[4] == "e");
     };
-    test::check(r, "0B_csv_each_record_persistent_64b", csv_ok && rows_seen == 30 && cols_seen == 150);
+    test::check(r, "0B_csv_each_record_persistent_64b", csv_err == -1 && rows_seen == 30 && cols_seen == 150);
     var tape: u32[>..] = [];
     csv::scan_tape(cbuf, ',', tape);
     test::eq_i64(r, "0B_csv_scan_tape_quoted_count", tape.len, 150);

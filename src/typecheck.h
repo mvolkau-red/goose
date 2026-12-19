@@ -652,13 +652,14 @@ struct TypeCheck {
     // The text echoes the offending source line, with a caret under the
     // node, and then the chain.
     [[noreturn]] void ErrorIn(DiagLoc where, const string &msg,
-                              vector<Diagnostic::Related> chain) {
+                              vector<Diagnostic::Related> chain, Diagnostic::Fix fix = {}) {
         for (auto &w : cur.pendingwarnings) if (!w.cast) PrintWarning(w);
         cur.pendingwarnings.clear();
         Diagnostic d;
         d.where = where;
         d.message = msg;
         d.related = std::move(chain);
+        d.fix = fix;
         LibraryCallLocation(d);
         d.text = ast.DiagnosticText(d);
         throw CompileError { d.text, { d } };
@@ -826,6 +827,19 @@ struct TypeCheck {
                 Chain(n->expansiontrace.empty() ? ActiveExpansionTrace() : n->expansiontrace));
     }
 
+    // An error that changing the declaration of `name` resolves
+    // (Diagnostic::fix). Not a defaulted parameter of Error: that would take
+    // room in every caller's frame, which the checker's recursion is short of.
+    [[noreturn]] void FixError(const Node *n, const string &msg, const string_view &name, bool byref) {
+        ErrorIn(LocOf(n), msg,
+                Chain(n->expansiontrace.empty() ? ActiveExpansionTrace() : n->expansiontrace),
+                { name, byref });
+    }
+    // An error about a write through vd, which may be a by-value binder.
+    [[noreturn]] void CopyError(const Node *n, const string &msg, const VarDef *vd) {
+        FixError(n, msg, vd && vd->copywritable ? vd->name : string_view(), true);
+    }
+
     // A warning, about node `at` as the source has it; or, where `cast` is
     // set, a check's verdict on that explicit cast as the source has it
     // (CastVerdict): redundant, the message saying why, with the cast it
@@ -913,6 +927,10 @@ struct TypeCheck {
         Node *at;
         const char *what;
         VarDef *named = nullptr;
+        // One evaluation may reach an initializer along many paths. Its value
+        // and literal adaptability are stable for this use, even when the
+        // global declarations have not all been checked yet.
+        optional<unordered_map<VarDecl *, pair<Val, bool>>> integers = {};
     };
 
     bool ConstIntValue(Node *n, Val &v, bool &literal, set<VarDecl *> &visiting,
@@ -945,6 +963,8 @@ struct TypeCheck {
             if (v < 0) Error(a->sizeexpr, "array size cannot be negative");
             a->size = v;
         }
+        if (a->sizeexpr && a->size > MAX_VALUE_SIZE)
+            Error(a->sizeexpr, cat("array size ", a->size, " exceeds the 2^48 element limit (§10.4)"));
         return a->size;
     }
 
@@ -1532,6 +1552,12 @@ struct TypeCheck {
         PathsScope(TypeCheck &t, bool on) : tc(t), saved(t.pathslive) { tc.pathslive = saved || on; }
         ~PathsScope() { tc.pathslive = saved; }
     };
+    // Where paths are followed, one to a root struct leads into the arrays
+    // of its fields, whose storage is not part of any value (§3.4): whether
+    // a reference to a `pt` is one to a struct that arr may be a field of.
+    bool PathToOwner(TypeExpr *pt, VarDef *arr) {
+        return pathslive && arr->componentbase && TypeEq(ast.PlainOf(pt), arr->componentbase);
+    }
     // A parameter's class whose grow-only shrink is being scanned, and the
     // type of the array the shrink frees as the callee's record or the
     // receiver gives it: a class root has no type of its own (ShrunkType).
@@ -2305,6 +2331,8 @@ struct TypeCheck {
 
     void MustFit(Val &v, Node *n, TypeExpr *dt);
     void CheckArrayCount(Node *n, TypeExpr *t, int64_t count) {
+        if (count > MAX_VALUE_SIZE)
+            Error(n, cat("array length ", count, " exceeds the 2^48 element limit (§10.4)"));
         if (!t || t->kind != TY_ARRAY) return;
         auto a = t->arr;
         auto ls = a->akind == A_VAR ? (a->lenstorage < 0 ? IS_U32 : (IntStorage)a->lenstorage)
@@ -2682,12 +2710,19 @@ struct TypeCheck {
         // every activation it points outside the cycle, though not at the
         // same storage.
         bool bounded = false;
+        // A call back into the cycle passes it storage reached through
+        // another threaded class: storage that only that class's mapping
+        // names, which the entry call's arguments for this one do not.
+        bool elsewhere = false;
     };
     unordered_map<VarDef *, ThreadedClass> threadedclasses;
-    size_t threadbounds = 0;   // Classes BoundThread bounded, for a cycle's rounds to settle.
+    size_t threadbounds = 0;   // Classes BoundThread bounded or ThreadElsewhere marked, for
+                               // a cycle's rounds to settle.
     void ValidateThreadArgs(FnSpec *spec, vector<Val> &argvals, Node *callnode);
     bool PointsOutside(VarDef *pr, const Roots &v, vector<VarDef *> &through);
     void BoundThread(VarDef *cls, const string &why);
+    void ThreadElsewhere(VarDef *cls, const string &why);
+    bool ThreadedElsewhere(VarDef *r);
     void NoteThreadedClass(VarDef *cls);
     bool ThreadedChain(VarDef *r);
     bool ThreadStorable(VarDef *r);
@@ -2752,18 +2787,38 @@ struct TypeCheck {
     int deferbodies = 0;
     unordered_map<Defer *, vector<VarDef *>> defermentions;
     // The arrays each body shrinks (NoteDeferShrink), for the exits that run
-    // it after their value is complete (DeferShrinksAtExit).
+    // it after their value is complete (DeferShrinksAtExit), and, for a
+    // grow-only array in scope at the defer, for each exit that runs the body
+    // (DeferShrinksLeaving), with the GrowOnlyShrinkAt arguments that judge it.
     struct DeferShrink {
         VarDef *root;
         TypeExpr *bound;
         bool growonly;
+        bool atexits = false;
+        string op, what;
+        TypeExpr *arr = nullptr;
+        bool viaclass = false;
         bool operator==(const DeferShrink &o) const {
             return root == o.root && bound == o.bound && growonly == o.growonly;
         }
     };
-    unordered_map<Defer *, vector<DeferShrink>> defershrinks;
-    void NoteDeferShrink(VarDef *root, TypeExpr *bound, bool growonly);
+    // Each body's, with the variables in scope at the defer and the store
+    // events the body made.
+    struct DeferShrinks {
+        vector<DeferShrink> list;
+        int vars = 0;
+        pair<size_t, size_t> events { 0, 0 };
+    };
+    unordered_map<Defer *, DeferShrinks> defershrinks;
+    // While DeferShrinksLeaving judges a body's shrink: the end of the
+    // variables ShrinkScanVars walks, and the body's store events, which
+    // follow the shrink as far as that judgment goes (StoredLater).
+    int scanvarsend = INT_MAX;
+    pair<size_t, size_t> laterevents { 0, 0 };
+    void NoteDeferShrink(VarDef *root, TypeExpr *bound, bool growonly, const string &op = {},
+                         const string &what = {}, TypeExpr *arr = nullptr, bool viaclass = false);
     void DeferShrinksAtExit(Node *at, const Val &v, TypeExpr *t, int from, const char *exit);
+    void DeferShrinksLeaving(Node *at, int from);
     void CheckDefer(Defer *d);
     bool InDeferBody();
 
@@ -2981,6 +3036,7 @@ struct TypeCheck {
         size_t classbase = 0;
     } replay;
     bool StoredLater(size_t i) {
+        if (i >= laterevents.first && i < laterevents.second) return true;
         if (i < callorder.base || !callorder.origins) return false;
         auto k = i - callorder.base;
         if (k >= callorder.origins->size()) return false;
@@ -3338,8 +3394,10 @@ struct TypeCheck {
     // function it calls. The location assigned is `lval`, of type `target`.
     void CheckBuiltUses(Node *rhs, Node *lval, TypeExpr *target, const Roots &built,
                         TypeExpr *arr);
-    Alias ReachesBuilt(VarDef *v, VarDef *built, bool exact, Node *lval, TypeExpr *target,
+    Alias ReachesBuilt(VarDef *v, int field, const RootAlt &built, Node *lval, TypeExpr *target,
                        TypeExpr *arr, VarDef *&root);
+    Alias OwnsBuilt(const RootAlt &owner, TypeExpr *ot, int field, const RootAlt &built,
+                    Node *lval, TypeExpr *target);
     bool MayHoldBuilt(TypeExpr *y, Node *lval, TypeExpr *target);
     template<typename F, typename G> void EachUse(Node *n, F named, G called);
     bool FieldsApart(Node *use, Node *lval, TypeExpr *target);

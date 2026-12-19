@@ -1601,7 +1601,10 @@ GS_API int64_t gs_os_file_open(sl_u8 path, int64_t mode) {
 GS_API int64_t gs_os_file_read(int64_t h, gs_rref out, int64_t max) {
     if (!h || max < 0) return -1;
     FILE *f = (FILE *)(uintptr_t)h;
-#ifdef _WIN32
+#if defined(_WIN32) && defined(__TINYC__)
+    fpos_t fp = 0;
+    int64_t off = fgetpos(f, &fp) == 0 ? (int64_t)fp : -1;
+#elif defined(_WIN32)
     int64_t off = _ftelli64(f);
 #else
     int64_t off = (int64_t)ftello(f);
@@ -3794,7 +3797,13 @@ GS_API uint8_t gs_os_proc_io(sl_u8 out48) {
     }
 #elif defined(_WIN32)
     IO_COUNTERS ic;
+#ifdef __TINYC__
+    typedef BOOL (WINAPI *gs_gio_fn)(HANDLE, PIO_COUNTERS);
+    gs_gio_fn p_gio = (gs_gio_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetProcessIoCounters");
+    if (p_gio && p_gio(GetCurrentProcess(), &ic)) {
+#else
     if (GetProcessIoCounters(GetCurrentProcess(), &ic)) {
+#endif
         vals[0] = (int64_t)ic.ReadTransferCount;
         vals[1] = (int64_t)ic.WriteTransferCount;
         vals[2] = (int64_t)ic.ReadOperationCount;

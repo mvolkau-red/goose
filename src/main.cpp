@@ -983,9 +983,11 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
 void CheckRoundtrip(const string &dumped, const string &path,
                     const vector<string> &stdlibdirs, const string &exedir) {
     Ast again;
+    again.sink = [](const Diagnostic &) {};
     try {
         ParseProgram(again, path, stdlibdirs, exedir,
                      [&](const string &p) -> const string * { return p == path ? &dumped : nullptr; });
+        if (!again.errors.empty()) throw CompileError { again.errors.front().text };
     } catch (CompileError &e) {
         throw CompileError { cat("the dump does not parse again:\n", e.msg) };
     }
@@ -1006,6 +1008,69 @@ void CheckRoundtrip(const string &dumped, const string &path,
     };
     throw CompileError { cat("the dump does not roundtrip: its line ", line, " reads\n    ",
                              lineat(dumped), "\nand dumps again as\n    ", lineat(redumped)) };
+}
+
+// One word of a GCC-style dependency rule. Do not silently interpret a
+// filename as a pattern, another rule, a recipe, or an order-only prerequisite.
+static string DepWord(const string &path) {
+    auto p = filesystem::path(path);
+    auto name = p.generic_string();
+    auto drive = p.root_name().generic_string();
+    string s;
+    for (size_t i = 0; i < name.size(); i++) {
+        auto c = name[i];
+        if (c == '$') s += '$';
+        else if (c == ' ' || c == '#' || (c == ':' && i >= drive.size())) s += '\\';
+        else if ((unsigned char)c < ' ' || strchr("\\*?[]%;|=", c))
+            throw CompileError { cat("--depfile cannot represent this path: ", path) };
+        s += c;
+    }
+    return s;
+}
+
+// Only the sources the compiler read, never everything under a package
+// directory. The C compiler tracks the headers included by the generated C.
+static string DependencyRule(const Ast &ast, const string &depfile, const string &output,
+                             const string &header, const string &debugmap,
+                             const vector<string> &includes) {
+    // New outputs need not exist yet. Resolve their existing prefix, and
+    // also use equivalent below to catch hard links between existing files.
+    auto key = [](const string &path) {
+        std::error_code ec;
+        auto abs = filesystem::absolute(path, ec);
+        auto resolved = filesystem::weakly_canonical(abs, ec);
+        auto name = ec ? AbsolutePath(path) : resolved.generic_string();
+        #ifdef _WIN32
+            for (auto &c : name) c = (char)tolower((unsigned char)c);
+        #endif
+        return name;
+    };
+    auto dest = key(depfile);
+    auto distinct = [&](const string &path) {
+        if (path.empty()) return;
+        std::error_code ec;
+        if (key(path) == dest || filesystem::equivalent(path, depfile, ec))
+            throw CompileError { cat("--depfile would overwrite ", path) };
+    };
+    distinct(output);
+    distinct(header);
+    distinct(debugmap);
+    for (auto &path : includes) distinct(path);
+    map<string, string> paths;
+    auto add = [&](const string &path) {
+        distinct(path);
+        paths.emplace(key(path), path);
+    };
+    for (auto &source : ast.sources) add(source.first);
+    for (auto &pkg : ast.packages) if (pkg.hassidecar) add(pkg.sidecar);
+    for (auto &path : *ast.embeddedinputs) add(path);
+    auto rule = cat(DepWord(output), ":");
+    for (auto &entry : paths) Append(rule, " ", DepWord(entry.second));
+    rule += "\n";
+    for (auto &entry : paths)
+        if (entry.second != ast.sources[0].first)
+            Append(rule, DepWord(entry.second), ":\n");
+    return rule;
 }
 
 void DumpTokens(const string &path) {
@@ -1182,6 +1247,9 @@ string AssembleC(CodeGen &cg, const string &filename, const vector<string> &cdef
                               : " */\n\n",
                      cg.predefs);
     AppendCDefines(out, cdefines);
+    if (cg.splitbuild)
+        Append(out, "#ifdef GS_SPLIT_OWNER\n#define GS_PROGRAM_SHARED\n"
+                    "#else\n#define GS_PROGRAM_SHARED extern\n#endif\n");
     bool is_dbg = false;
     bool need_th = cg.usesthreads || cg.usespar || cg.library;
     bool can_slim_rt = true;
@@ -1236,6 +1304,8 @@ string AssembleC(CodeGen &cg, const string &filename, const vector<string> &cdef
 
 static string AssembleShardedPreamble(CodeGen &cg, const vector<string> &cdefines, bool fast_tcc) {
     string out = cat("#define GS_SEPARATE_RUNTIME 1\n#define GS_MULTI_TU 1\n"
+                     "#ifdef GS_MAIN_TU\n#define GS_PROGRAM_SHARED\n"
+                     "#else\n#define GS_PROGRAM_SHARED extern\n#endif\n"
                      "#define GS_RUNTIME_VERSION ", RuntimeVersion(), "\n", cg.predefs);
     AppendCDefines(out, cdefines);
     if (fast_tcc) Append(out, "#ifdef __TINYC__\n#define GS_EMBEDDED_JIT 1\n",
@@ -1558,6 +1628,8 @@ R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
                         parallel content-cached per-file shards.
   --standalone          Compile the runtime into the program rather than link
                         the runtime object built once per C compiler.
+  --split N             Compile generated C as up to N parallel units before
+                        linking (1 to 32; no --standalone, --shared or C headers).
   --shared              Build a self-contained shared library (.dll, .dylib or
                         .so). Its export fns and goose_init/goose_thread_attach/
                         goose_thread_detach/goose_exit are the host entry points;
@@ -1718,6 +1790,7 @@ Options:
                         starts the program through goose_init and may end it
                         through goose_exit.
   --include header.h    Have the C include this header (may be repeated).
+  --depfile out.d       Write the C file's dependencies for Make or Ninja.
   --jit                 Also run the program in this process.
   --emit-runtime out.c  Write the runtime's C.
   --<package>-link msvc|cc
@@ -3367,11 +3440,13 @@ int Main(int argc, char **argv) {
     }
     // Errors and warnings in color on a terminal (--color changes it).
     stderrcolor = StderrColor(false);
+    auto wantsdeps = false;
     // --help anywhere before a `--` is the help on the command given, or on
     // all of them when none is; --version likewise prints the version.
     for (int i = firstarg; i < argc; i++) {
         string arg = argv[i];
         if (arg == "--") break;
+        if (arg == "--depfile") wantsdeps = true;
         if (arg == "--help" || arg == "-h") {
             fputs(HelpText(verb).c_str(), stdout);
             return 0;
@@ -3433,7 +3508,7 @@ int Main(int argc, char **argv) {
     // Deep nesting recurses as compiling does: on the compiler thread's stack too.
     if (verb == "format")
         return RunOnCompilerStack([&] { return RunFormat(vector<string>(argv + firstarg, argv + argc)); });
-    string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy;
+    string outname, headername, stdlibdir, shaderfile, shadersource, dumpfile, dumpcomptime, auditpolicy, depfile;
     string docmodule, docsource;
     string simtrace, simtla, simreplay_sched, codemodfile;
     bool simtrace_auto = false, simtla_auto = false, sim_check_cov = true, sim_verify_det = false;
@@ -3480,6 +3555,8 @@ int Main(int argc, char **argv) {
     auto fastbuild = false, noshards = false, releasebuild = false, checkedbuild = false, optremarks = false;
     string optremarks_flt;
     string profilename;
+    size_t splitn = 1;    // Compile generated C in up to this many parallel units.
+    bool splitoption = false;
     auto json = false, refresh = false, debug = false, verbose = false, dryrun = false;
     if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) {
         string ev(ef);
@@ -3509,6 +3586,13 @@ int Main(int argc, char **argv) {
         if (arg == "--") {
             for (int j = i + 1; j < argc; j++) progargs.push_back(argv[j]);
             break;
+        }
+        // These actions return from the argument loop itself, even if
+        // --depfile would have come later.
+        if (wantsdeps && (arg == "--emit-runtime" || arg == "--gen-runtime-header" ||
+                          (arg.starts_with("--") && arg.ends_with("-link")))) {
+            fprintf(stderr, "--depfile requires C output (-o out.c) for a single program\n");
+            return 1;
         }
         if (arg == "--dump") dump = true;
         else if (arg == "--tokens") tokens = true;
@@ -3807,6 +3891,19 @@ int Main(int argc, char **argv) {
             if (pgouse.empty()) { fprintf(stderr, "--pgo-use= requires a profile path\n"); return 1; }
         }
         else if (arg == "--no-shards") noshards = true;
+        else if (arg == "--split") {
+            splitoption = true;
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--split takes a number of C units from 1 to 32\n");
+                return 1;
+            }
+            string_view n = argv[++i];
+            auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), splitn);
+            if (ec != std::errc() || end != n.data() + n.size() || splitn < 1 || splitn > 32) {
+                fprintf(stderr, "--split takes a number of C units from 1 to 32\n");
+                return 1;
+            }
+        }
         else if (arg == "--multi-test") multitest = true;
         else if (arg == "--gen-runtime-header") {
             try {
@@ -3849,6 +3946,13 @@ int Main(int argc, char **argv) {
         else if (arg == "-O2") optlevel = 2;
         else if (arg == "-o" && i + 1 < argc) outname = argv[++i];
         else if (arg == "--header" && i + 1 < argc) headername = argv[++i];
+        else if (arg == "--depfile") {
+            if (!depfile.empty() || i + 1 == argc || !*argv[i + 1] || *argv[i + 1] == '-') {
+                fprintf(stderr, "--depfile takes one output path, once\n");
+                return 1;
+            }
+            depfile = argv[++i];
+        }
         else if (arg == "--include" && i + 1 < argc) includenames.push_back(argv[++i]);
         else if (arg == "--stdlib" && i + 1 < argc) stdlibdir = argv[++i];
         else if (arg == "--cc" && i + 1 < argc) ccrequest = argv[++i];
@@ -3888,6 +3992,16 @@ int Main(int argc, char **argv) {
     if (!tla_prove_file.empty())
         return Z3ProveTlaFile(tla_prove_file.c_str(), tla_prove_k, tla_prove_bmc, tla_spacer_rlimit,
                               verdict_format, stdout);
+    if (splitoption && verb != "build") {
+        fprintf(stderr, "--split is an option of goose build\n");
+        return 1;
+    }
+    if (!depfile.empty() && (!verb.empty() || outname.empty() || files.size() != 1 ||
+        multitest || forcejit || nocgen || tokens || parseonly || dump || dumpdocs ||
+        !dumpfile.empty() || !shaderfile.empty())) {
+        fprintf(stderr, "--depfile requires C output (-o out.c) for a single program\n");
+        return 1;
+    }
     if (verbose || dryrun) ProgressPlain();
     // `goose do [step] [args...]`: runs `./build.goose` (or `-f <file.goose>`) cached with step args.
     if (verb == "do") {
@@ -4384,6 +4498,20 @@ int Main(int argc, char **argv) {
                                    outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib };
         outname.clear();
     }
+    if (splitn > 1 && (standalone || shared || forcejit ||
+                       nocgen || multitest || parseonly || tokens || dump || dumpdocs)) {
+        fprintf(stderr, "--split requires a goose build with a separate runtime\n");
+        return 1;
+    }
+    if (splitn > 1) {
+        for (auto &d : cdefines) {
+            auto name = d.substr(0, d.find('='));
+            if (name == "GS_SPLIT_OWNER" || name == "GS_PROGRAM_SHARED") {
+                fprintf(stderr, "--split reserves the C define %s\n", name.c_str());
+                return 1;
+            }
+        }
+    }
     if (files.size() > 1 && !multitest) {
         fprintf(stderr, "multiple input files given\n");
         return 1;
@@ -4434,6 +4562,7 @@ int Main(int argc, char **argv) {
     // --include headers as that C file names them.
     string filename, outfile;
     vector<string> includes;
+    vector<string> cfiles;  // The C units of this build, including the owner first.
     // What a JIT run compiles and starts, once the compile produced it.
     string program;
     // Sharded C TUs when `goose build` compiles across multiple objects.
@@ -4477,6 +4606,7 @@ int Main(int argc, char **argv) {
         }
         astp = make_unique<Ast>();
         auto &ast = *astp;
+        if (!depfile.empty()) ast.embeddedinputs = make_unique<set<string>>();
         if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
         ComptimeStats ctstats;
@@ -4924,6 +5054,10 @@ int Main(int argc, char **argv) {
         // own include path, and is left alone. A JIT run has no file to be
         // relative to and resolves them from the working directory, so keep
         // the unrewritten list for it even when -o is also given.
+        // Headers may define private C state, which must not be replicated
+        // across units.
+        if (splitn > 1 && !includes.empty())
+            throw CompileError { "--split does not support --include or c_headers" };
         auto file_includes = includes;
         if (!outfile.empty())
             for (auto &inc : file_includes)
@@ -4934,10 +5068,12 @@ int Main(int argc, char **argv) {
         auto stackcfg = StackConfigOf(cdefines);
         bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
                          && !buildopts.staticlib && !buildopts.noshards && !buildopts.dryrun && !debuginfo
+                         && !splitoption
                          && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
         bool slim_ext = jit && includes.empty() && outfile.empty() && !useshards;
         cgp = make_unique<CodeGen>(ast, runtime_ext_text, norfcheck, library, shared,
-                                   stackcfg.maxstacks, noelide, debuginfo, useshards, slim_ext);
+                                   stackcfg.maxstacks, noelide, debuginfo, useshards, slim_ext,
+                                   splitn > 1);
         auto &cg = *cgp;
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT
@@ -4950,12 +5086,12 @@ int Main(int argc, char **argv) {
         // the generated program. A program built with a separate runtime
         // holds what runtime.h has of it and the extern support's
         // declarations; a standalone one holds all of it.
-        auto assemble = [&](bool separate, bool embedded = false) {
+        auto assemble = [&](bool separate, bool embedded = false, bool resetlines = true) {
             auto out = AssembleC(cg, filename, cdefines, embedded ? includes : file_includes,
                                  separate, embedded);
             // -g's #line directives hand the C back to the C file
             // after each function, by the name it is compiled under.
-            if (debuginfo) {
+            if (debuginfo && resetlines) {
                 std::error_code ec;
                 auto cfile = outfile.empty() ? cat(PathStem(filename), ".c")
                     : filesystem::absolute(filesystem::path(outfile), ec).lexically_normal()
@@ -4975,15 +5111,91 @@ int Main(int argc, char **argv) {
                                      use_tcc_obj ? 1024 * 1024 : 256 * 1024);
             st.shard_ms = ms_since(t_sh);
         } else if (!outfile.empty() && !nocgen) {
-            auto out = assemble(!standalone);
-            if (!WriteFileMakingDirs(outfile, out))
-                throw CompileError { cat("cannot write output file: ", outfile) };
+            auto out = assemble(!standalone, false, !cg.splitbuild);
             // -g's map, beside the C a debugger finds through its
             // debug information (codegen_debugmap.h).
+            string mapfile;
             if (debuginfo) {
-                auto mapfile = outfile.size() > 2 && outfile.compare(outfile.size() - 2, 2, ".c") == 0
-                                   ? outfile.substr(0, outfile.size() - 2) : outfile;
+                mapfile = outfile.size() > 2 && outfile.compare(outfile.size() - 2, 2, ".c") == 0
+                              ? outfile.substr(0, outfile.size() - 2) : outfile;
                 mapfile += ".debug.json";
+            }
+            // A failed depfile must not leave the build target looking fresh.
+            if (!depfile.empty()) {
+                auto rule = DependencyRule(ast, depfile, outfile, headername, mapfile, includes);
+                if (!WriteFileMakingDirs(depfile, rule))
+                    throw CompileError { cat("cannot write dependency file: ", depfile) };
+            }
+            auto write = [&](const string &path, const string &text) {
+                if (!WriteFileMakingDirs(path, text))
+                    throw CompileError { cat("cannot write output file: ", path) };
+            };
+            auto resetunit = [&](const string &path, string text) {
+                if (!debuginfo) return text;
+                std::error_code ec;
+                auto abs = filesystem::absolute(filesystem::path(path), ec).lexically_normal()
+                               .generic_string();
+                return CodeGen::ResetLines(text, abs);
+            };
+            if (!cg.splitbuild) {
+                write(outfile, out);
+                cfiles.push_back(outfile);
+            } else {
+                // MergeSpecs has updated spectexts with the final ranges of complete
+                // specializations (including par thunks and SIMD groups). All other
+                // code (helper definitions and entry points) stays together in the
+                // owner file. The common part declares shared data.
+                auto n = min(splitn, max((size_t)1, cg.spectexts.size()));
+                if (n == 1) {
+                    write(outfile, resetunit(outfile, cat("#define GS_SPLIT_OWNER 1\n", out)));
+                    cfiles.push_back(outfile);
+                } else {
+                    auto codeat = out.size() - cg.code.size();
+                    using Range = pair<size_t, size_t>;
+                    vector<vector<Range>> units(n);
+                    size_t from = 0;
+                    size_t done = 0;
+                    for (auto &st : cg.spectexts) {
+                        auto begin = st.thunk_begin, end = st.end;
+                        assert(from <= begin && begin < end && end <= cg.code.size());
+                        if (from < begin) {
+                            units[0].emplace_back(from, begin);
+                            done += begin - from;
+                        }
+                        from = end;
+                    }
+                    if (from < cg.code.size()) {
+                        units[0].emplace_back(from, cg.code.size());
+                        done += cg.code.size() - from;
+                    }
+                    size_t last = 0;
+                    for (auto &st : cg.spectexts) {
+                        auto begin = st.thunk_begin, end = st.end;
+                        auto mid = done + (end - begin) / 2;
+                        while (last + 1 < n &&
+                               mid >= cg.code.size() * (last + 1) / n)
+                            last++;
+                        units[last].emplace_back(begin, end);
+                        done += end - begin;
+                    }
+                    const string headerfile = "goose_split_decls.h";
+                    write(cat(builddir, "/", headerfile), out.substr(0, codeat));
+                    for (size_t u = 0; u < n; u++) {
+                        string unit = cat(u == 0 ? "#define GS_SPLIT_OWNER 1\n" : "",
+                                          "#include \"", headerfile, "\"\n");
+                        sort(units[u].begin(), units[u].end());
+                        for (auto [begin, end] : units[u])
+                            unit.append(cg.code, begin, end - begin);
+                        // Derive siblings from the full owner name: a root named
+                        // goose_split_1.goose must not collide with unit 1.
+                        auto path = u == 0 ? outfile : cat(outfile, ".part.", u, ".c");
+                        write(path, resetunit(path, std::move(unit)));
+                        cfiles.push_back(path);
+                    }
+                    if (stats) fprintf(msgs, "split generated C into %zu units\n", n);
+                }
+            }
+            if (debuginfo) {
                 if (!WriteFileMakingDirs(mapfile, cg.DebugMap()))
                     throw CompileError { cat("cannot write output file: ", mapfile) };
             }
@@ -5162,6 +5374,13 @@ int Main(int argc, char **argv) {
             for (auto &inc : includes)
                 if (FileExists(inc)) inc = AbsolutePath(inc);
         }
+        cfiles.clear();
+        auto measure = splitoption && stats && !nocgen && !dryrun;
+        if (measure && !findtc()) return 1;
+        if (splitn > 1) {
+            if (!findtc()) return 1;
+            splitn = min(splitn, (size_t)max(1u, thread::hardware_concurrency()));
+        }
         program.clear();
         sharded.reset();
         cgp.reset();
@@ -5174,6 +5393,8 @@ int Main(int argc, char **argv) {
             // on macOS has to be made on, and whose stack the link reserves
             // as large as the compile thread's where the platform lets it
             // (CMakeLists.txt).
+            using BuildClock = chrono::steady_clock;
+            auto start = measure ? BuildClock::now() : BuildClock::time_point {};
             auto code = RunOnCompilerStack(compile);
             if (code) {
                 if (build_script_cache && !script_work.empty()) {
@@ -5210,8 +5431,8 @@ int Main(int argc, char **argv) {
                     filesystem::remove_all(filesystem::path(script_work), ec);
                 };
                 if (!collect_native_rsps(b, rsps) ||
-                    BuildExecutable(filename, outfile, script_work, tc, sopts, msgs, rsps,
-                                    astp->packages[0].output) != 0) {
+                    BuildExecutable(filename, outfile, { outfile }, script_work, tc, sopts, msgs,
+                                    rsps, astp->packages[0].output) != 0) {
                     clean_work();
                     return 1;
                 }
@@ -5232,6 +5453,7 @@ int Main(int argc, char **argv) {
             }
             if (verb == "build") {
                 if (nocgen) return 0;
+                auto nativebegin = measure ? BuildClock::now() : BuildClock::time_point {};
                 vector<string> rsps;
                 if (!nativepkgs.empty() || !sharded) {
                     if (!findtc()) return 1;
@@ -5261,9 +5483,15 @@ int Main(int argc, char **argv) {
                     }
                 } else {
                     auto t_b = chrono::steady_clock::now();
-                    brc = BuildExecutable(filename, outfile, builddir, tc, buildopts, msgs, rsps,
-                                          astp->packages[0].output);
+                    brc = BuildExecutable(filename, outfile, cfiles, builddir, tc, buildopts, msgs,
+                                          rsps, astp->packages[0].output);
                     st.cc_ms = ms_since(t_b);
+                }
+                if (measure && !brc) {
+                    auto end = BuildClock::now();
+                    fprintf(msgs, "build phases: goose=%.6f native=%.6f\n",
+                            chrono::duration<double>(nativebegin - start).count(),
+                            chrono::duration<double>(end - nativebegin).count());
                 }
                 if (brc == 0) print_stages();
                 return brc;

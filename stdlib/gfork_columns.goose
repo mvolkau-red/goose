@@ -249,29 +249,13 @@ pure fn bit_width_u64(v: u64) -> i64 {
 }
 
 inline fn put_uleb128(out: u8[>..]&, v0: u64) {
-    var v = v0;
-    loop {
-        var b = (v & 0x7F) as! u8;
-        v >>= 7;
-        if v != 0 { b |= 0x80; }
-        out.push(b);
-        if v == 0 { break; }
-    }
+    binary::write_uleb128(out, v0);
 }
 
 inline fn read_uleb128(buf: const u8[:], pos: i64&) -> u64, bool {
-    if pos < 0 { return 0, false; }
-    var out: u64 = 0;
-    var shift: u64 = 0;
-    while pos < buf.len && shift < 64 {
-        let b = buf[pos];
-        pos += 1;
-        if shift == 63 && b > 1 { return 0, false; }
-        out |= ((b & 0x7F) as u64) << shift;
-        if (b & 0x80) == 0 { return out, true; }
-        shift += 7;
-    }
-    return 0, false;
+    let v, n, ok = binary::read_uleb128(buf, pos);
+    if ok { pos += n; }
+    return v, ok;
 }
 
 simd fn bitpack_u32(vals: const u32[:], bw: i64, out: u8[>..]&) {

@@ -104,7 +104,7 @@ simd fn compact_u64(src: const u64[:], mask: const u64[:], dst: u64[:]) -> i64 {
         let base = nib * 8;
         let cnt = popcount(nib as! u64);
         for k in 0..cnt {
-            dst[out_n + k] = src[i + vsimd::COMPACT_LUT_8[base + k] as i64];
+            dst[out_n + k] = src[i + vsimd::COMPACT_LUT_8[base + k]];
         }
         out_n += cnt;
         i += 4;

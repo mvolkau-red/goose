@@ -704,8 +704,8 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         if (!(RecvKindOf(rt) & d.recv))
             Error(c, cat(".", d.name, " is not available on ", TypeStr(rv.type)));
         if ((d.flags & BF_WRITE) && !rv.writable)
-            NotWritable(c, args[0], cat("cannot .", d.name, " through a non-writable value "
-                                        "(let, const, or a read-only instantiation, §9.5)"));
+            CopyError(c, cat("cannot .", d.name, " through a non-writable value "
+                             "(let, const, or a read-only instantiation, §9.5)"), rv.Root());
         // A row operation writes every column, a sealed one included.
         if ((d.flags & BF_WRITE) && recvarr && IsColsArr(recvarr)) SealedRowWrite(c, recvarr, d.name);
         // A reference that may point at such a pool, but is not a pool
@@ -1193,8 +1193,8 @@ GOOSE_IMPL void TypeCheck::CheckByteOut(Call *c, Node *out, const string &form) 
                ot->arr->akind == A_LIMITED);
     if (!ok) Error(c, cat(form, " appends to a growable u8 array, not ", TypeStr(ov.type)));
     if (!ov.writable)
-        NotWritable(c, out, "cannot append through a non-writable value (let, or "
-                            "non-writable provenance, §9.5)");
+        CopyError(c, "cannot append through a non-writable value (let, or "
+                     "non-writable provenance, §9.5)", ov.Root());
     NoteGrow(c, ov, cat(BuiltinByKind(c->builtin).grows, " ", ExprStr(out)), ot);
 }
 
@@ -1578,6 +1578,7 @@ GOOSE_IMPL const string *TypeCheck::EmbedFile(Call *c, vector<Node *> &args) {
     if (it == ast.shaders.end()) {
         string bytes;
         if (!LoadFile(path, bytes)) Error(c, cat("embed_file: cannot open ", path));
+        if (ast.embeddedinputs) ast.embeddedinputs->insert(path);
         it = ast.shaders.emplace(key, std::move(bytes)).first;
     }
     return &it->second;
@@ -1613,7 +1614,8 @@ GOOSE_IMPL const string *TypeCheck::EmbedShader(Call *c, vector<Node *> &args) {
         auto it = ast.shaders.find(path);
         if (it == ast.shaders.end()) {
             try {
-                it = ast.shaders.emplace(path, CompileShaderFile(path)).first;
+                auto blob = CompileShaderFile(path, ast.embeddedinputs.get());
+                it = ast.shaders.emplace(path, std::move(blob)).first;
             } catch (CompileError &e) {
                 Error(c, cat("embed_shader: ", e.msg));
             }
@@ -1636,7 +1638,8 @@ GOOSE_IMPL const string *TypeCheck::EmbedShader(Call *c, vector<Node *> &args) {
     auto it = ast.shaders.find(key);
     if (it != ast.shaders.end()) return &it->second;
     try {
-        it = ast.shaders.emplace(key, CompileShader(source, callfile, stage)).first;
+        auto blob = CompileShader(source, callfile, stage, ast.embeddedinputs.get());
+        it = ast.shaders.emplace(key, std::move(blob)).first;
     } catch (CompileError &e) {
         int line;
         string msg;
@@ -1991,7 +1994,7 @@ GOOSE_IMPL void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *v
     }
     if (!frames.back().spec)
         Error(c, cat("cannot ", op, " ", what, " in a global initializer (§5.1)"));
-    if (deferbodies) NoteDeferShrink(vd, bound, true);
+    if (deferbodies) NoteDeferShrink(vd, bound, true, op, what, arr, viaclass);
     if (vd->reusable)
         Error(c, cat("cannot ", op, " reusable pool ", what,
                      ": its slots stay live for the freelist (§5.4)"));
@@ -3102,7 +3105,9 @@ GOOSE_IMPL bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeE
     if (!pathslive && holder->type && !IsRefOrSlice(holder->type) &&
         !CanHoldViewInto(holder->type, arrtype))
         return false;
-    auto contains = [&](TypeExpr *pt) { return !arrtype || CanContain(arrtype, pt); };
+    auto contains = [&](TypeExpr *pt) {
+        return !arrtype || CanContain(arrtype, pt) || PathToOwner(pt, arr);
+    };
     auto found = [&](size_t i, TypeExpr *through) {
         auto &e = storeevents[i];
         if (!e.src || through) *where = e.at;
@@ -3145,11 +3150,17 @@ GOOSE_IMPL bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeE
             if (hit) *where = e.at;
         } else if (e.src) {
             // A copy of another container's contents: whatever that one
-            // holds, from its own first event on.
+            // holds, from its own first event on. One reference or slice
+            // read out of it may have been taken through a reference to a
+            // whole array there instead, whose slot has no room for it
+            // (pathslive).
+            auto view = e.pointee && ClassOf(e.pointee) != SC_RESIZABLE &&
+                        (contains(e.pointee) || CanHoldViewInto(e.pointee, arrtype));
+            PathsScope ps(*this, view || e.byteview);
             hit = HolderMayPointInto(e.src, arr, arrtype, 0, where, seen, nullptr, via,
                                      incoming);
         } else if (e.exact) {
-            hit = e.root == arr;
+            hit = e.root == arr || (pathslive && e.root && arr->componentowner == e.root);
         } else if (e.root) {
             hit = WithinDepth(arr, e.root) && (!e.pointee || contains(e.pointee));
         }
@@ -3305,6 +3316,9 @@ GOOSE_IMPL bool TypeCheck::GrowOnlyTail(TypeExpr *t) {
 GOOSE_IMPL bool TypeCheck::IsGrowOnlyRootVar(VarDef *r) {
     auto v = r;
     while (v && !v->type && v->classfrom) v = v->classfrom;
+    // A field of a parameter's root struct, whose class has no type either.
+    if (v && !v->type && v->componentbase)
+        return GrowOnlyTail(LoadType(GetStructInst(v->componentbase)->ftypes[v->componentfield]));
     return v && v->type && GrowOnlyTail(LoadType(v->type));
 }
 
@@ -4476,13 +4490,18 @@ GOOSE_IMPL void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val
     // unbalanced, under its root or another that may name it: an inexact
     // or bound one, or a parameter class, which may be a global, a
     // captured variable or another class (MayAliasRoots; two classes of
-    // one activation only the call sites could tell apart).
+    // one activation only the call sites could tell apart). A resizable
+    // array of another type is another array, whatever the roots
+    // (CheckGrowsSince).
     auto judge = [&](const Hit &h) {
         if (h.growonly || h.balance == SB_UNBALANCED) return SB_UNBALANCED;
         auto judged = h.balance;
+        auto harr = SoleResizableIn(h.arr);
         for (auto &u : hits) {
             if (u.growonly || MayAliasRoots(h.root, !h.bound, u.root, !u.bound) == AL_NO)
                 continue;
+            auto uarr = SoleResizableIn(u.arr);
+            if (harr && uarr && !TopConstEq(harr, uarr)) continue;
             if (u.balance == SB_UNBALANCED) return SB_UNBALANCED;
             judged = std::max(judged, u.balance);
         }
@@ -4693,24 +4712,51 @@ GOOSE_IMPL bool TypeCheck::MayHoldBuilt(TypeExpr *y, Node *lval, TypeExpr *targe
 // is the array's variable or the value holding it, or a reference to storage
 // that can be or hold the location (MayHoldBuilt). A slice, or a reference
 // to anything else, points into the old elements, which the shrink the
-// assignment starts with keeps from being used (§5.1), or elsewhere.
-GOOSE_IMPL TypeCheck::Alias TypeCheck::ReachesBuilt(VarDef *v, VarDef *built, bool exact,
+// assignment starts with keeps from being used (§5.1), or elsewhere. A root
+// struct, or a reference to one, leads to the arrays of its fields: the one
+// read, `field`, or all of them where that is -1.
+GOOSE_IMPL TypeCheck::Alias TypeCheck::ReachesBuilt(VarDef *v, int field, const RootAlt &built,
                                                 Node *lval, TypeExpr *target, TypeExpr *arr,
                                                 VarDef *&root) {
     auto t = v->type;
     if (!t || t->kind == TY_SLICE || IsRelRef(t))
         return AL_NO;
     auto isref = t->kind == TY_REF;
-    if (isref ? !MayHoldBuilt(t->ref->sub, lval, target) : !CanContain(t, arr)) return AL_NO;
+    auto held = isref ? t->ref->sub : t;
+    auto owner = ClassOf(held) == SC_ROOT;
+    if (!owner && (isref ? !MayHoldBuilt(held, lval, target) : !CanContain(t, arr))) return AL_NO;
     auto roots = isref ? RefRootsOf(v) : RootsOf(v);
     auto worst = AL_NO;
     for (auto &a : roots.alts) {
-        auto may = MayAliasRoots(a.root, a.exact, built, exact);
+        auto may = owner ? OwnsBuilt(a, held, field, built, lval, target)
+                         : MayAliasRoots(a.root, a.exact, built.root, built.exact);
         if (may == AL_NO) continue;
         if (worst == AL_NO || may == AL_YES) root = a.root;
         worst = may == AL_YES ? AL_YES : worst == AL_YES ? AL_YES : AL_DEFER;
     }
     return worst;
+}
+
+// Whether `field` of the root struct of type ot at `owner`, or any of its
+// fields where that is -1, can be the storage under construction at `built`.
+// That lies in a root struct only as one of its fields (§3.4), which the
+// root says, or behind a root that names no storage of its own: a
+// parameter's class, or a bound.
+GOOSE_IMPL TypeCheck::Alias TypeCheck::OwnsBuilt(const RootAlt &owner, TypeExpr *ot, int field,
+                                             const RootAlt &built, Node *lval, TypeExpr *target) {
+    auto b = built.root;
+    ot = ast.PlainOf(ot);
+    if (b->componentbase && (built.exact || built.projected)) {
+        if (!TypeEq(b->componentbase, ot) || (field >= 0 && field != b->componentfield))
+            return AL_NO;
+        return MayAliasRoots(owner.root, owner.exact, b->componentowner, built.exact);
+    }
+    if (built.exact && !IsClassRoot(b)) return AL_NO;
+    auto &fts = GetStructInst(ot)->ftypes;
+    for (size_t i = 0; i < fts.size(); i++)
+        if ((field < 0 || (int)i == field) && MayHoldBuilt(fts[i], lval, target))
+            return MayAliasRoots(owner.root, owner.exact, b, built.exact);
+    return AL_NO;
 }
 
 // The array a whole assignment replaces has no contents while the
@@ -4739,16 +4785,18 @@ GOOSE_IMPL void TypeCheck::CheckBuiltUses(Node *rhs, Node *lval, TypeExpr *targe
         if (may == AL_YES) Error(at, msg);
         growconflicts.push_back({ at, CurRealFrame().spec, root, b, msg });
     };
-    auto check = [&](Node *at, VarDef *v, const string &how, const string &via) {
+    auto check = [&](Node *at, VarDef *v, int field, const string &how, const string &via) {
         for (auto &b : built.alts) {
             if (!b.root || IsTemp(b.root)) continue;
             VarDef *root = nullptr;
-            auto may = ReachesBuilt(v, b.root, b.exact, lval, target, arr, root);
+            auto may = ReachesBuilt(v, field, b, lval, target, arr, root);
             if (may == AL_NO) continue;
             // The reference the assignment writes through needs no mention.
             auto refers = v->type->kind == TY_REF && v != lvvar;
-            auto why = via.empty() ? (refers ? cat(v->name, " may refer to ", what) : string())
-                                   : cat(via, refers ? cat(", which may refer to ", what) : "");
+            auto verb = refers && ClassOf(v->type->ref->sub) == SC_ROOT ? " may lead to "
+                                                                        : " may refer to ";
+            auto why = via.empty() ? (refers ? cat(v->name, verb, what) : string())
+                                   : cat(via, refers ? cat(", which", verb, what) : "");
             report(at, may, root, b.root, how, why);
         }
     };
@@ -4769,9 +4817,13 @@ GOOSE_IMPL void TypeCheck::CheckBuiltUses(Node *rhs, Node *lval, TypeExpr *targe
         if (!v || !v->type || !vt) return;
         vector<TypeExpr *> reached;
         ReachedThroughRefs(vt, reached);
-        if (none_of(reached.begin(), reached.end(),
-                    [&](TypeExpr *y) { return MayHoldBuilt(y, lval, target); }))
-            return;
+        auto leads = false;
+        vector<TypeExpr *> owners;
+        for (auto y : reached) {
+            leads = leads || MayHoldBuilt(y, lval, target);
+            if (ClassOf(y) == SC_ROOT) owners.push_back(y);
+        }
+        if (!leads && owners.empty()) return;
         Roots at;
         if (IsRefOrSlice(v->type)) at = Bounds(RefRootsOf(v));
         else if (!v->isglobal && !v->contents.Unknown()) at = v->contents;
@@ -4779,7 +4831,9 @@ GOOSE_IMPL void TypeCheck::CheckBuiltUses(Node *rhs, Node *lval, TypeExpr *targe
         for (auto &b : built.alts) {
             if (!b.root || IsTemp(b.root)) continue;
             for (auto &a : at.alts) {
-                auto may = MayAliasRoots(a.root, a.exact, b.root, b.exact);
+                auto may = leads ? MayAliasRoots(a.root, a.exact, b.root, b.exact) : AL_NO;
+                for (auto ot : owners)
+                    if (may == AL_NO) may = OwnsBuilt(a, ot, -1, b, lval, target);
                 if (may == AL_NO) continue;
                 report(id, may, a.root, b.root, cat("use ", ExprStr(path)),
                        cat(ExprStr(path), " may refer to ", what));
@@ -4790,14 +4844,17 @@ GOOSE_IMPL void TypeCheck::CheckBuiltUses(Node *rhs, Node *lval, TypeExpr *targe
     EachUse(rhs,
             [&](Ident *id, Node *path) {
                 if (FieldsApart(path, lval, target)) return;
-                check(id, id->vdef, cat("use ", ExprStr(path)), string());
+                // The field of id's own value that the path starts with.
+                auto field = -1;
+                for (auto d = Is<Dot>(path); d; d = Is<Dot>(d->obj)) field = d->fieldidx;
+                check(id, id->vdef, field, cat("use ", ExprStr(path)), string());
                 if (path != id) checkread(id, path);
             },
             [&](Call *c, FnSpec *sp) {
                 vector<VarDef *> named;
                 auto pending = NamedOutside(sp, named);
                 for (auto v : named)
-                    check(c, v, cat("call ", sp->sf->name),
+                    check(c, v, -1, cat("call ", sp->sf->name),
                           cat(sp->sf->name, pending ? ", still being checked, may use "
                                                     : " uses ", v->name));
             });

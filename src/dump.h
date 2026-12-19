@@ -178,14 +178,15 @@ GOOSE_IMPL void TypeExpr::Dump(string &s, size_t limit) const {
         case TY_SLICE: SubDump(sub); s += "[:]"; break;
         case TY_REF:
             SubDump(ref->sub);
+            // Adjacent reference suffixes would lex as the logical and operator.
+            if (ref->lenstorage >= 0 || !ref->optional)
+                s += !s.empty() && s.back() == '&' ? " &" : "&";
             if (ref->lenstorage >= 0) {
-                Append(s, "&<", IntStorageName(ref->lenstorage));
+                Append(s, "<", IntStorageName(ref->lenstorage));
                 if (!ref->poolname.empty()) Append(s, " in ", ref->poolname);
                 s += ">";
-                if (ref->optional) s += "?";
-            } else {
-                s += ref->optional ? "?" : "&";  // Canonically T?, not T&?.
             }
+            if (ref->optional) s += "?";
             break;
         case TY_VARIANT:
             SubDump(var->adt);
@@ -220,11 +221,8 @@ GOOSE_IMPL bool EndsInBlock(const Node *n) {
     if (auto b = Is<Block>(n); b && MultiAssignOf(b)) return false;
     if (Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<EarlyBlock>(n) || Is<While>(n) ||
         Is<LoopExpr>(n) || Is<ForLoop>(n) || Is<FnDecl>(n) || Is<Block>(n) ||
-        Is<InlineBlock>(n) || Is<ConstFor>(n) || Is<ConstIf>(n)) return true;
+        Is<InlineBlock>(n) || Is<ConstFor>(n) || Is<ConstIf>(n) || Is<Defer>(n)) return true;
     if (auto c = Is<Call>(n)) return c->trailing != nullptr;
-    // As Defer::Dump writes it: the block form, or its one statement.
-    if (auto d = Is<Defer>(n))
-        return d->body->stmts.size() != 1 || d->body->tail || EndsInBlock(d->body->stmts[0]);
     return false;
 }
 
@@ -881,7 +879,16 @@ GOOSE_IMPL void Return::Dump(string &s, int ind) const {
     s += "return";
     for (size_t i = 0; i < vals.size(); i++) {
         s += i ? ", " : " ";
+        auto start = s.size();
         vals[i]->Dump(s, ind);
+        // At the start of the first value, `from::name` reads as a return
+        // target, as does `from` followed by the target's own `from`.
+        auto value = string_view(s).substr(start);
+        if (!i && (value.substr(0, 6) == "from::" ||
+                   (vals.size() == 1 && !from.empty() && value == "from"))) {
+            s.insert(start, "(");
+            s += ")";
+        }
     }
     if (!from.empty()) Append(s, " from ", from);
 }
@@ -932,15 +939,9 @@ inline void Yield::Dump(string &s, int ind) const {
     if (as.size() != 1) s += ")";
 }
 
-// The statement form where the body is one statement (a block of its own
-// stays the block form), the block form otherwise; both parse back to the
-// same body.
+// Only a subset of statements may follow `defer` without braces.
 GOOSE_IMPL void Defer::Dump(string &s, int ind) const {
     s += "defer ";
-    if (body->stmts.size() == 1 && !body->tail && !Is<Block>(body->stmts[0])) {
-        body->stmts[0]->Dump(s, ind);
-        return;
-    }
     body->Dump(s, ind);
 }
 

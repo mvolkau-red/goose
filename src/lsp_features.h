@@ -2352,7 +2352,7 @@ inline bool SelectionRanges(Workspace &ws, const Json &params, JsonOut &j) {
 // LSP CompletionItemKind.
 enum CompletionKind {
     CK_METHOD = 2, CK_FUNCTION = 3, CK_FIELD = 5, CK_VARIABLE = 6, CK_MODULE = 9, CK_PROPERTY = 10,
-    CK_ENUM = 13, CK_KEYWORD = 14, CK_ENUMMEMBER = 20, CK_CONSTANT = 21, CK_STRUCT = 22,
+    CK_ENUM = 13, CK_KEYWORD = 14, CK_FOLDER = 19, CK_ENUMMEMBER = 20, CK_CONSTANT = 21, CK_STRUCT = 22,
     CK_TYPEPARAMETER = 25
 };
 
@@ -2657,6 +2657,78 @@ inline void MemberCompletions(const Located &loc, size_t dotpos, Completions &ou
     }
 }
 
+// On an `import` line, the modules and directories of the one directory the
+// components before the cursor name, in each place ParseProgram looks, in
+// its order: the importing file's package and relative directory, the
+// packages the root declared, the blessed packages by name, and the standard
+// library. A buffer not on disk counts as a module too. No directory is
+// walked deeper than that one. False where the text is not an import name,
+// a function's body or a comment included.
+inline bool ImportCompletions(Workspace &ws, const Located &loc, size_t start, Completions &out) {
+    auto &ast = *loc.an->ast;
+    auto &text = loc.fi->text.text;
+    auto line = string_view(text).substr(0, start);
+    line.remove_prefix(line.rfind('\n') + 1);
+    auto skipblanks = [&] { while (!line.empty() && (line[0] == ' ' || line[0] == '\t')) line.remove_prefix(1); };
+    skipblanks();
+    if (line.size() < 7 || line.substr(0, 6) != "import" || IsIdentCont(line[6]) ||
+        !FunctionsAround(*loc.an, *loc.fi, start).empty())
+        return false;
+    line.remove_prefix(6);
+    skipblanks();
+    auto relative = !line.empty() && line[0] == '.';
+    if (relative) line.remove_prefix(1);
+    string sub;   // The components before this one, each with its slash.
+    for (auto c : line) {
+        if (c != '.' && !IsIdentCont(c)) return false;
+        sub += c == '.' ? '/' : c;
+    }
+    auto &self = ast.sources[(size_t)loc.fi->fileidx].first;
+    auto selfkey = PathKey(self);
+    auto list = [&](const string &dir, const string &detail) {
+        auto add = [&](const string &path, const string &name, int kind) {
+            if (name.empty() || !IsIdentStart(name[0]) || LookupKeyword(name) != T_IDENT ||
+                !all_of(name.begin(), name.end(), [](char c) { return IsIdentCont(c); }))
+                return;
+            if (PathKey(path) == selfkey) out.seen.insert(name);
+            else out.Add(name, kind, 0, detail);
+        };
+        std::error_code ec;
+        for (filesystem::directory_iterator it(filesystem::path(dir), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            auto &p = it->path();
+            std::error_code fec;
+            auto isdir = it->is_directory(fec);
+            if (fec) continue;
+            if (isdir) add(p.string(), p.filename().string(), CK_FOLDER);
+            else if (p.extension() == ".goose") add(p.string(), p.stem().string(), CK_MODULE);
+        }
+        for (auto &[key, doc] : ws.open) {
+            if (PathKey(DirOf(doc.path)) != PathKey(dir) ||
+                filesystem::path(doc.path).extension() != ".goose")
+                continue;
+            add(doc.path, PathStem(doc.path), CK_MODULE);
+        }
+    };
+    if (relative) {
+        list(cat(DirOf(self), sub), "relative module");
+        return true;
+    }
+    auto pkg = (size_t)ast.filepkg[(size_t)loc.fi->fileidx];
+    list(cat(ast.packages[pkg].root, sub), "module");
+    for (size_t i = 1; i < ast.packages.size(); i++) {
+        auto &p = ast.packages[i];
+        if (i == pkg || p.stdlib) continue;
+        if (sub.empty()) out.Add(p.name, CK_MODULE, 0, "package");
+        else if (sub.rfind(p.name + "/", 0) == 0)
+            list(cat(p.root, sub.substr(p.name.size() + 1)), cat("package ", p.name));
+    }
+    if (sub.empty())
+        for (auto &b : BlessedTable()) out.Add(b.import, CK_MODULE, 0, cat("package ", b.package));
+    for (auto &dir : ws.stdlibdirs) list(cat(dir, sub), "standard library");
+    return true;
+}
+
 inline bool Completion(Workspace &ws, const Json &params, JsonOut &j) {
     Located loc;
     if (!Locate(ws, params, loc)) return false;
@@ -2667,7 +2739,8 @@ inline bool Completion(Workspace &ws, const Json &params, JsonOut &j) {
     auto start = offset;
     while (start > 0 && IsIdentCont(text[start - 1])) start--;
     Completions out;
-    if (start > 0 && text[start - 1] == '.' && !(start > 1 && text[start - 2] == '.')) {
+    if (ImportCompletions(ws, loc, start, out)) {
+    } else if (start > 0 && text[start - 1] == '.' && !(start > 1 && text[start - 2] == '.')) {
         MemberCompletions(loc, start - 1, out);
     } else if (start > 1 && text[start - 1] == ':' && text[start - 2] == ':') {
         auto nsend = start - 2;
@@ -2768,82 +2841,33 @@ inline string_view LineBody(string_view l) {
     return l;
 }
 
-// A line's text without its whitespace: what lines must share to be the
-// same line reformatted (spaced or indented otherwise).
-inline string Squeezed(string_view l) {
-    string out;
-    for (auto c : l) if (c != ' ' && c != '\t' && c != '\r' && c != '\n') out += c;
-    return out;
-}
-
-// The changes formatting makes to the lines [lo, hi) of `text` (byte
-// offsets at line starts; `hi` past the end for the last line), from the
-// runs of changed lines LineChanges finds: each run's lines are paired with
-// the formatted ones by a line diff of their text without whitespace, so a
-// reindented line is the same line changed, and lines the formatter drops
-// or puts in (blank lines it collapses) are edits of their own. Only the
-// edits within the range are kept, so lines outside it never change. An
-// edit spanning lines both in and out of the range (lines joined into one)
-// is left out; formatting the whole statement does it.
-inline vector<TextChange> RangeChanges(string_view text, const vector<TextChange> &changes, size_t lo, size_t hi) {
+// The changes to the lines [lo, hi). Layout records the source lines of
+// its output so that repeated identical statements stay paired with their
+// own lines. The indentation of a multi-line string, including its closing
+// delimiter, must change as a unit or its value can change.
+inline vector<TextChange> RangeChanges(string_view text, string_view formatted,
+                                       const vector<pair<size_t, size_t>> &spans, size_t lo, size_t hi) {
     vector<TextChange> out;
-    auto keep = [&](size_t s, size_t e, string nt) {
-        if (s >= lo && (s == e ? s < hi : e <= hi)) out.push_back({ s, e, std::move(nt) });
+    auto from = LinesOf(text), to = LinesOf(formatted);
+    size_t i = 0, j = 0, off = 0;
+    auto dropblank = [&](size_t end) {
+        while (i < min(end, lo)) off += from[i++].size();
+        auto start = off;
+        while (i < min(end, hi)) off += from[i++].size();
+        if (off > start) out.push_back({ start, off, "" });
     };
-    for (auto &c : changes) {
-        auto from = LinesOf(text.substr(c.start, c.end - c.start));
-        auto to = LinesOf(c.text);
-        auto n = from.size(), m = to.size();
-        // Which lines of the run stay: one for one where the count is the
-        // same, else the longest common subsequence (for a run of a sane
-        // size; a huge one is kept whole if the range holds it).
-        vector<pair<size_t, size_t>> same;   // (from index, to index), in order.
-        if (n == m) {
-            for (size_t i = 0; i < n; i++) same.push_back({ i, i });
-        } else if (n * m <= 4000000) {
-            vector<string> fk, tk;
-            for (auto l : from) fk.push_back(Squeezed(l));
-            for (auto l : to) tk.push_back(Squeezed(l));
-            vector<vector<uint32_t>> lcs(n + 1, vector<uint32_t>(m + 1, 0));
-            for (size_t i = n; i-- > 0;)
-                for (size_t k = m; k-- > 0;)
-                    lcs[i][k] = fk[i] == tk[k] ? lcs[i + 1][k + 1] + 1 : max(lcs[i + 1][k], lcs[i][k + 1]);
-            for (size_t i = 0, k = 0; i < n && k < m;) {
-                if (fk[i] == tk[k]) { same.push_back({ i, k }); i++; k++; }
-                else if (lcs[i + 1][k] >= lcs[i][k + 1]) i++;
-                else k++;
-            }
-        } else {
-            keep(c.start, c.end, c.text);
-            continue;
-        }
-        same.push_back({ n, m });   // The end, as one more line that stays.
-        // Between two paired lines: the lines replaced, one edit a line
-        // where as many go as come, else one edit for the stretch.
-        size_t i = 0, k = 0, off = c.start;
-        for (auto [si, sk] : same) {
-            auto start = off;
-            for (auto x = i; x < si; x++) off += from[x].size();
-            if (si - i == sk - k) {
-                auto lineoff = start;
-                for (size_t d = 0; d < si - i; d++) {
-                    keep(lineoff, lineoff + from[i + d].size(), string(to[k + d]));
-                    lineoff += from[i + d].size();
-                }
-            } else if (si > i || sk > k) {
-                string nt;
-                for (auto x = k; x < sk; x++) nt += to[x];
-                keep(start, off, std::move(nt));
-            }
-            if (si < n) {
-                // A paired line: the same line, changed or not.
-                if (LineBody(from[si]) != LineBody(to[sk])) keep(off, off + from[si].size(), string(to[sk]));
-                off += from[si].size();
-            }
-            i = si + 1;
-            k = sk + 1;
+    for (auto [first, last] : spans) {
+        dropblank(first);
+        if (i >= hi) return out;
+        auto within = first >= lo && last <= hi;
+        for (; i < last; i++, j++) {
+            auto end = off + from[i].size();
+            if (within && LineBody(from[i]) != LineBody(to[j]))
+                out.push_back({ off, end, string(to[j]) });
+            off = end;
         }
     }
+    if (i < hi) dropblank(from.size());
     return out;
 }
 
@@ -2865,7 +2889,8 @@ inline int FormatDocument(Workspace &ws, const Json &params, JsonOut &j, string 
     auto it = ws.open.find(PathKey(PathOfUri(uri)));
     if (uri.empty() || it == ws.open.end()) return 0;
     auto &text = it->second.text;
-    auto res = Format(text, it->second.path);
+    vector<pair<size_t, size_t>> spans;
+    auto res = Format(text, it->second.path, false, ranged ? &spans : nullptr);
     if (!res.ok) {
         if (res.internal.empty()) return 0;
         error = cat("internal error formatting ", it->second.path, ": ", res.internal);
@@ -2875,8 +2900,11 @@ inline int FormatDocument(Workspace &ws, const Json &params, JsonOut &j, string 
     t.Index(text);
     // A byte-order mark the editor kept in the text is no line's.
     auto bom = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? (size_t)3 : 0;
-    auto changes = LineChanges(string_view(text).substr(bom), res.text);
-    if (ranged) {
+    auto source = string_view(text).substr(bom);
+    vector<TextChange> changes;
+    if (!ranged) {
+        changes = LineChanges(source, res.text);
+    } else {
         // The lines [first, last] the range touches, clamped to the
         // document (positions are uintegers a client may send at their
         // largest); a range ending at the start of a line does not touch
@@ -2894,15 +2922,10 @@ inline int FormatDocument(Workspace &ws, const Json &params, JsonOut &j, string 
             return 0;
         }
         auto nlines = (int64_t)t.Lines();
-        if (last < 0 || first >= nlines || first > last) {
-            changes.clear();
-        } else {
-            first = max<int64_t>(first, 0);
-            last = min<int64_t>(last, nlines - 1);
-            auto lo = t.linestarts[(size_t)first];
-            auto hi = last + 1 < nlines ? t.linestarts[(size_t)last + 1] : text.size() + 1;
-            changes = RangeChanges(string_view(text).substr(bom), changes, lo - min(lo, bom), hi - min(hi, bom));
-        }
+        first = max<int64_t>(first, 0);
+        last = min<int64_t>(last, nlines - 1);
+        if (first <= last)
+            changes = RangeChanges(source, res.text, spans, (size_t)first, (size_t)last + 1);
     }
     j.BeginArray();
     auto place = [&](const char *key, size_t offset) {

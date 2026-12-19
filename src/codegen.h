@@ -203,7 +203,6 @@ struct CodeGen {
     bool library = false;
     bool sharedlibrary = false;
     bool multitu = false;
-    const char *FnLink() const { return multitu ? "" : "static "; }
     // Measurement only, and unsound: emit the whole `return ... from`
     // machinery but none of the post-call discriminant checks, so a program
     // that never takes a long-distance return still prints the right answer
@@ -216,6 +215,17 @@ struct CodeGen {
     // it. The same program built both ways must print the same thing, which
     // test/copy_elision.py checks on programs it generates.
     bool noelide = false;
+    // Only opt-in split or sharded multi-TU native builds use external C linkage.
+    bool splitbuild = false;
+    const char *FnLinkage() const { return (multitu || splitbuild) ? "" : "static "; }
+    const char *DataLinkage() const { return splitbuild ? "GS_PROGRAM_SHARED " : "static "; }
+    void StaticData(string &section, const string &decl, const string &init) {
+        if (splitbuild)
+            Append(section, "#ifdef GS_SPLIT_OWNER\n", decl, " = ", init,
+                   ";\n#else\nextern ", decl, ";\n#endif\n");
+        else
+            Append(section, "static ", decl, " = ", init, ";\n");
+    }
 
     // -g: every line of a function's C is preceded by a #line naming
     // the Goose statement it came from, so a debugger shows and steps the
@@ -323,8 +333,11 @@ struct CodeGen {
         for (size_t i = 0; i < v.size(); i++) {
             auto c = v[i];
             auto u = (uint8_t)c;
-            if (c == '"' || c == '\\') { s += '\\'; s += c; }
-            else if (u >= 32 && u < 127) s += c;
+            // Two question marks can start a trigraph even inside a C string literal.
+            if (c == '"' || c == '\\' || (c == '?' && i && v[i - 1] == '?')) {
+                s += '\\';
+                s += c;
+            } else if (u >= 32 && u < 127) s += c;
             else {
                 char buf[8];
                 snprintf(buf, sizeof(buf), "\\%03o", u);
@@ -372,7 +385,7 @@ struct CodeGen {
             auto key = f;
             for (auto &c : f) if (c == '\\') c = '/';
             auto name = Unique(cat("gs_file", filerefs.size()));
-            Append(data, "static const char ", name, "[] = ", CStr(f), ";\n");
+            StaticData(data, cat("const char ", name, "[]"), CStr(f));
             it = filerefs.emplace(key, name).first;
         }
         if (fast) fileidx_refs[l.fileidx] = it->second;
@@ -398,7 +411,7 @@ struct CodeGen {
         if (it == locrefs.end()) {
             auto file = FileRef(l);
             auto name = Unique(cat("gs_loc", locrefs.size()));
-            Append(data, "static const gs_loc ", name, " = { ", file, ", ", PlaceLine(l), " };\n");
+            StaticData(data, cat("const gs_loc ", name), cat("{ ", file, ", ", PlaceLine(l), " }"));
             it = locrefs.emplace(key, name).first;
         }
         return cat("&", it->second);
@@ -414,7 +427,7 @@ struct CodeGen {
         if (it == traprefs.end()) {
             auto file = FileRef(l);
             auto name = Unique(cat("gs_t", traprefs.size()));
-            Append(data, "static const gs_trap ", name, " = { ", file, ", ", PlaceLine(l), ", ", err, " };\n");
+            StaticData(data, cat("const gs_trap ", name), cat("{ ", file, ", ", PlaceLine(l), ", ", err, " }"));
             it = traprefs.emplace(std::move(key), std::move(name)).first;
         }
         return cat("gs_abort_loc(&", it->second, ")");
@@ -543,6 +556,9 @@ struct CodeGen {
     const Layout &StructLayout(StructInst *si);
     const Layout &VariantLayout(EnumInst *ei, int vi);
     int64_t FixedSize(TypeExpr *t);
+    [[noreturn]] void LayoutTooLarge(Line l) {
+        Fail(l, "fixed layout exceeds the 2^48 byte limit (§10.4)");
+    }
 
     // Soa structs (codegen_soa.h).
     struct ColInfo {
@@ -1884,7 +1900,7 @@ struct CodeGen {
 
     void DetectNrvo(FnSpec *sp, bool er);
     // What a specialization's C declaration says besides its signature.
-    // In multi-TU builds functions live in separate shards, so omit GS_INLINE
+    // In multi-TU / split builds functions live in separate units, so omit GS_INLINE
     // (always_inline) on cross-TU prototypes/definitions.
     string FnAttrs(FnSpec *sp) const {
         string a;
@@ -1896,7 +1912,7 @@ struct CodeGen {
         if (h.hot && !h.cold) a += "GS_HOT ";
         if (h.cold) a += "GS_COLD ";
         if (want_noinline) a += "GS_NOINLINE ";
-        else if (want_inline && !multitu) a += "GS_INLINE ";
+        else if (want_inline && !multitu && !splitbuild) a += "GS_INLINE ";
         return a;
     }
     const VarDef *NamedResult(Block *fnbody, SFunction *target, size_t nrets, size_t resultidx);
@@ -1928,11 +1944,11 @@ struct CodeGen {
     // Spelling out more elements of a fill or a string than this would trade
     // startup work for source size; such a value keeps its runtime
     // initialization, a loop or a copy, as a shared static (gshared). Listed
-    // elements are spelled out either way, so their static initializer has
-    // no limit.
+    // elements are spelled out either way. Nested fills divide the budget
+    // between their copies, including fills reached through a named constant.
     static constexpr int64_t MAXSTATICELEMS = 256;
 
-    bool StaticInitX(Node *n, TypeExpr *t, string &out);
+    bool StaticInitX(Node *n, TypeExpr *t, string &out, int64_t budget = MAXSTATICELEMS);
     void EmitGlobalDecls();
     void InitGlobalValue(VarDef *d, Node *init);
     void EmitGlobalInit();
@@ -2446,7 +2462,7 @@ struct CodeGen {
     CodeGen(const CodeGen &m, WorkerTag)
         : ast(m.ast), is_worker(true), usedexterns(m.usedexterns), usesthreads(m.usesthreads),
           usespar(m.usespar), library(m.library), sharedlibrary(m.sharedlibrary), multitu(m.multitu),
-          norfcheck(m.norfcheck), noelide(m.noelide), linedirs(m.linedirs),
+          norfcheck(m.norfcheck), noelide(m.noelide), splitbuild(m.splitbuild), linedirs(m.linedirs),
           filerefs(m.filerefs), fileidx_refs(m.fileidx_refs), locrefs(m.locrefs),
           traprefs(m.traprefs),
           layouts(m.layouts), colinfos(m.colinfos), ro_used(&m.used), ixmangles(m.ixmangles),
@@ -2622,10 +2638,10 @@ struct CodeGen {
     CodeGen(Ast &_ast, string_view runtime_ext_text,
             bool _norfcheck = false, bool _library = false, bool _sharedlibrary = false,
             int64_t _maxstacks = 0, bool _noelide = false, bool _linedirs = false,
-            bool _multitu = false, bool _slim_ext = false)
+            bool _multitu = false, bool _slim_ext = false, bool _splitbuild = false)
         : ast(_ast), slim_ext(_slim_ext), library(_library), sharedlibrary(_sharedlibrary),
-          multitu(_multitu), norfcheck(_norfcheck), noelide(_noelide), linedirs(_linedirs),
-          maxstacks(_maxstacks) {
+          multitu(_multitu), norfcheck(_norfcheck), noelide(_noelide), splitbuild(_splitbuild),
+          linedirs(_linedirs), maxstacks(_maxstacks) {
         auto t_cg0 = chrono::steady_clock::now();
         for (auto t : ast.alltypes)
             if (t->kind == TY_REF && t->ref->pool) poolglobals.insert(t->ref->pool);
@@ -2639,7 +2655,8 @@ struct CodeGen {
         auto t_fr = chrono::steady_clock::now();
         // Zero means "no long-distance return in flight", which is also the
         // state every propagating function's ordinary exit leaves behind.
-        if (!fromids.empty()) data += "#ifndef gs_rf\nstatic GS_TLS int32_t gs_rf;\n#endif\n";
+        if (!fromids.empty())
+            Append(data, "#ifndef gs_rf\n", DataLinkage(), "GS_TLS int32_t gs_rf;\n#endif\n");
         EmitGlobalDecls();
         // Reserve C-ABI struct/enum names of declared extern fns before any
         // function body binds locals, so a local never bumps an extern typedef.
@@ -2658,7 +2675,7 @@ struct CodeGen {
         code.reserve(livespecs.size() * 512);
         for (auto sp : livespecs) {
             auto ret = SigRet(sp), params = SigParams(sp, false);
-            Append(protos, FnLink(), FnAttrs(sp), ret, " ", sinfo[sp].cname, "(", params, ");\n");
+            Append(protos, FnLinkage(), FnAttrs(sp), ret, " ", sinfo[sp].cname, "(", params, ");\n");
         }
         auto t_pr = chrono::steady_clock::now();
         bool can_parallel = !linedirs && livespecs.size() >= 64;
@@ -2688,7 +2705,7 @@ struct CodeGen {
         // The instance block: with workers or C-ABI libraries (goose_thread_attach),
         // each thread reaches its own globals through gs_gl; without them there is only main's.
         Append(data, "typedef struct {\n", gblock.empty() ? "    uint8_t gs_none;\n" : gblock,
-               "} gs_globals_t;\nstatic gs_globals_t gs_globals_main;\n",
+               "} gs_globals_t;\n", DataLinkage(), "gs_globals_t gs_globals_main;\n",
                (usesthreads || library) ? "#define GS_GL ((gs_globals_t *)gs_gl)\n"
                                         : "#define GS_GL (&gs_globals_main)\n");
         // Extern fns: the runtime's own C follows the types it is written
@@ -2717,6 +2734,8 @@ struct CodeGen {
         auto dllibs = DlLibs();
         if (!dllibs.empty()) {
             auto spelling = [&](const string &s) { return s.empty() ? string("0") : CStr(s); };
+            // Only gs_program_init in the owner uses these tables.
+            if (splitbuild) dltables += "#ifdef GS_SPLIT_OWNER\n";
             dltables += "static const gs_dllib gs_dllibs[] = {\n";
             for (auto &lib : dllibs)
                 Append(dltables, "    { ", CStr(lib.name), ", ", spelling(lib.onwindows), ", ",
@@ -2735,9 +2754,14 @@ struct CodeGen {
             }
             (void)n;
             dltables += "};\n";
+            if (splitbuild) dltables += "#endif\n";
         }
         extern_protos_text = externs;
         dl_tables_text = dltables;
+        if (splitbuild)
+            for (auto s : { &pdata, &data, &protos })
+                if (s->starts_with("static ") || s->find("\nstatic ") != string::npos)
+                    Fail(Line {}, "internal: a split build's shared declarations hold a static");
         if (!multitu) {
             Append(head, "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, pdata,
                    "#pragma pack(pop)\n\n/* ---- data ---- */\n", data);

@@ -579,6 +579,10 @@ GOOSE_IMPL bool TypeCheck::ImageSafe(TypeExpr *t, string &why) {
 // reference into a field of an element would need every valid address of
 // that type enumerated, which v1 does not do.
 GOOSE_IMPL bool TypeCheck::VerifiableElem(TypeExpr *t, TypeExpr *elem, string &why) {
+    if (t->lq) {
+        why = cat(TypeStr(t), " is a linear value, which an image cannot create");
+        return false;
+    }
     switch (t->kind) {
         case TY_REF: {
             if (!ImageSafe(t, why)) return false;
@@ -1346,8 +1350,9 @@ GOOSE_IMPL void TypeCheck::ValidatePool(TypeExpr *t) {
                            "grow-only resizable global (", pool->name, ": T[>..]), not ",
                            pt ? TypeStr(pt) : string("an unresolved type"), " (§3.9)"));
     if (!pool->isvar)
-        Error(t->line, cat("in ", pool->name, ": a relative reference's pool must be a "
-                           "var (§3.9)"));
+        ErrorIn(LocOf(t->line), cat("in ", pool->name, ": a relative reference's pool must be a "
+                                    "var (§3.9)"), Chain(ActiveExpansionTrace()),
+                { (pool->componentowner ? pool->componentowner : pool)->name, false });
     if (!CanContain(pt, t->ref->sub))
         Error(t->line, cat("in ", pool->name, ": ", TypeStr(pool->type),
                            " cannot hold a value of type ", TypeStr(t->ref->sub),
@@ -1486,7 +1491,8 @@ GOOSE_IMPL TypeExpr *TypeCheck::PointeeOf(TypeExpr *t) {
 }
 
 // The variables of frame fi and of the frames up its lexical chain,
-// innermost first: each frame's, as many as are declared by now, then those
+// innermost first: each frame's, as many as are declared by now (or by the
+// defer DeferShrinksLeaving judges, scanvarsend), then those
 // of its lexical parent, or for a default's frame those of the code running
 // it, the frame below. A frame `seen` marks ends the walk, and each frame
 // walked is marked.
@@ -1497,7 +1503,7 @@ GOOSE_IMPL void TypeCheck::LexicalVars(int fi, vector<bool> *seen,
         auto &fr = frames[fi];
         auto limit = fi == (int)frames.size() - 1 ? (int)vars.size()
                                                   : frames[fi + 1].varbase;
-        for (auto i = limit - 1; i >= fr.varbase; i--) f(vars[i]);
+        for (auto i = std::min(limit, scanvarsend) - 1; i >= fr.varbase; i--) f(vars[i]);
         fi = fr.isdefault ? fi - 1 : fr.lexframe;
     }
 }

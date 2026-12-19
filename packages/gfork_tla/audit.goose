@@ -7,6 +7,7 @@ namespace gfork_tla;
 import std;
 import os;
 import fs;
+import path;
 import proc;
 import json;
 import csr;
@@ -238,12 +239,13 @@ fn resolve_git_rel_path(p: const u8[:], out: u8[>..]&) -> bool {
         if prc != 0 { return false; }
         let pt = trim_crlf(pref);
         var start: i64 = 0;
-        if norm.len >= 2 && norm[0] == '.' && norm[1] == '/' { start = 2; }
-        if pt.len > 0 {
-            out.append(pt);
-            if pt[pt.len - 1] != '/' { out.push('/'); }
+        while start + 2 <= norm.len && norm[start] == '.' && norm[start + 1] == '/' {
+            start += 2;
+            while start < norm.len && norm[start] == '/' { start += 1; }
         }
-        out.append(norm[start..]);
+        let rel = norm[start..];
+        if rel.len == 0 || (rel.len >= 2 && rel[1] == ':') { return false; }
+        path::join(out, pt, rel);
         return true;
     }
     // Absolute path: strip `git rev-parse --show-toplevel` prefix (case-insensitive drive letter on Windows).

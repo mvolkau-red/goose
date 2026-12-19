@@ -8,6 +8,7 @@
 #include "toolchain.h"
 #include "build.h"
 #include "packages.h"
+#include "builtin.h"
 #include "lsp_rpc.h"
 #include "lsp_analysis.h"
 #include "lsp_workspace.h"
