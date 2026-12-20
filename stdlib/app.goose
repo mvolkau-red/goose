@@ -6,11 +6,12 @@
 // Plugins emit lifecycle hooks (`produce` -> `assemble` -> `#check` -> `app_start()`), NEVER `fn main()`.
 namespace app;
 
-import std, comptime;
+import std, os, comptime;
 
 struct Plugin {
     name:          const u8[:],
     import_mod:    const u8[:] = "",
+    import_from:   const u8[:] = "",
     produce_call:  const u8[:] = "",
     assemble_call: const u8[:] = "",
     check_call:    const u8[:] = "",
@@ -22,29 +23,118 @@ struct Plugin {
 }
 
 pure fn trim_call(s: const u8[:]) -> const u8[:] {
+    var start: i64 = 0;
+    while start < s.len && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r') {
+        start += 1;
+    }
     var end = s.len;
-    while end > 0 && (s[end - 1] == ';' || s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r') {
+    while end > start && (s[end - 1] == ';' || s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r') {
         end -= 1;
     }
-    return s[..end];
+    return s[start..end];
+}
+
+pure fn call_fn_name(s: const u8[:]) -> const u8[:] {
+    let t = trim_call(s);
+    for i in 0..t.len {
+        if t[i] == '(' { return t[..i]; }
+    }
+    return t;
+}
+
+fn find_pkg_dir_for_plugin(pool: const u8[:], fns: const DeclFn[:], p: const Plugin&, out_dir: u8[>..]&) -> bool {
+    out_dir.clear();
+    let c0 = call_fn_name(p.assemble_call);
+    let c1 = call_fn_name(p.produce_call);
+    let c2 = call_fn_name(p.check_call);
+    for f in fns {
+        let nm = decl_str(pool, f.name);
+        if (c0.len > 0 && nm == c0) || (c1.len > 0 && nm == c1) || (c2.len > 0 && nm == c2) {
+            let fp = decl_str(pool, f.file);
+            var slash: i64 = -1;
+            for i in 0..fp.len {
+                if fp[i] == '/' || fp[i] == '\\' { slash = i; }
+            }
+            if slash <= 0 { continue; }
+            let dir = fp[..slash];
+            var pslash: i64 = -1;
+            for i in 0..dir.len {
+                if dir[i] == '/' || dir[i] == '\\' { pslash = i; }
+            }
+            let base = if pslash >= 0 { dir[pslash + 1..] } else { dir };
+            if base == p.import_mod {
+                let is_abs = (dir.len > 0 && (dir[0] == '/' || dir[0] == '\\')) ||
+                             (dir.len >= 2 && dir[1] == ':');
+                if !is_abs {
+                    let c = cwd();
+                    for i in 0..c.len {
+                        out_dir.push(if c[i] == '\\' { '/' } else { c[i] });
+                    }
+                    out_dir.push('/');
+                }
+                for i in 0..dir.len {
+                    out_dir.push(if dir[i] == '\\' { '/' } else { dir[i] });
+                }
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Emits deduplicated plugin `#import`s, 2-phase whole-program directives (`produce` before `assemble`),
 // Stage-2 `#check #run` checks, `APP_BUILD_MODE` / `APP_TOPOLOGY` constants, and a 5-mode `app_start()`
 // lifecycle entry (`run` | `test` | `sim` | `tla` | `verify`).
 fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[:] = "fused") {
+    assert(mode == "run" || mode == "test" || mode == "sim" || mode == "tla" || mode == "verify");
     assert(topology == "fused" || topology == "service" || topology == "worker" || topology == "learner");
+    let pool = decl_pool();
+    let fns  = decl_fns();
     var out: u8[>..] = [];
     var seen_mods: (const u8[:])[>..] = [];
     for p in plugins {
         if p.import_mod.len == 0 { continue; }
+        assert(ct_is_valid_ident(p.import_mod));
         var dup = false;
         for m in seen_mods {
             if m == p.import_mod { dup = true; break; }
         }
         if !dup {
             seen_mods.push(p.import_mod);
-            format(out, "#import ", p.import_mod, ";\n");
+            var pkg_dir: u8[>..] = [];
+            var has_dir = false;
+            if p.import_from.len > 0 {
+                for i in 0..p.import_from.len {
+                    pkg_dir.push(if p.import_from[i] == '\\' { '/' } else { p.import_from[i] });
+                }
+                has_dir = true;
+            } else if find_pkg_dir_for_plugin(pool[..], fns[..], p, pkg_dir) {
+                has_dir = true;
+            } else {
+                let p0 = str("packages/", p.import_mod, "/", p.import_mod, ".goose");
+                let p1 = str("../packages/", p.import_mod, "/", p.import_mod, ".goose");
+                let p2 = str("../../packages/", p.import_mod, "/", p.import_mod, ".goose");
+                var rel_sub: const u8[:] = "";
+                if file_exists(p0[..]) { rel_sub = "/packages/"; }
+                else if file_exists(p1[..]) { rel_sub = "/../packages/"; }
+                else if file_exists(p2[..]) { rel_sub = "/../../packages/"; }
+                if rel_sub.len > 0 {
+                    let c = cwd();
+                    for i in 0..c.len {
+                        pkg_dir.push(if c[i] == '\\' { '/' } else { c[i] });
+                    }
+                    pkg_dir.append(rel_sub);
+                    pkg_dir.append(p.import_mod);
+                    has_dir = true;
+                }
+            }
+            if has_dir {
+                format(out, "#import ", p.import_mod, " from \"");
+                ct_escape_quoted(pkg_dir[..], out);
+                out.append("\";\n");
+            } else {
+                format(out, "#import ", p.import_mod, ";\n");
+            }
         }
     }
     for p in plugins {

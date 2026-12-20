@@ -1,0 +1,481 @@
+// Phase 42 Stage 42C — Cone 1: Stage-2 Axiom A3 Purity/No-Abort/Secret/PII Gate &
+// Self-Contained `FlowHarness` Exact BFS / VOPR Adapter (`packages/gfork_sm/verify.goose`).
+// Strictly 1 cone (`std, comptime, core`): ZERO web/storage/ML/prism/opt imports!
+namespace sm;
+
+import std, comptime, core;
+
+// Zero-alloc 2-pass namespace-local-first alias lookup via `decl_aliases()` (never shadowed by root aliases!).
+fn ct_resolve_alias(pool: const u8[:], aliases: const DeclAlias[:], scope_owner: const u8[:],
+                    ty: const u8[:]) -> const u8[:], const u8[:], bool {
+    let elem = ct_unwrap_elem_ty(ty);
+    let ns = ct_ns_prefix(scope_owner);
+    if find_bytes(elem, "::") < 0 && ns.len > 0 {
+        for al in aliases {
+            let anm = decl_str(pool, al.name);
+            if ct_ns_prefix(anm) == ns && ct_short_name(anm) == elem {
+                return decl_str(pool, al.target), anm, true;
+            }
+        }
+    }
+    for al in aliases {
+        let anm = decl_str(pool, al.name);
+        if anm == elem {
+            return decl_str(pool, al.target), anm, true;
+        }
+    }
+    return elem, scope_owner, false;
+}
+
+// Stage-2 transitive secret/PII walk across structs, enum variants, arrays/slices, & type aliases.
+// Zero-alloc (100% §7.8 compliant) and fail-closed (`depth > 8` -> `true`)!
+recursive fn ct_type_has_note(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
+                              aliases: const DeclAlias[:], rnotes: const DeclNote[:],
+                              scope_owner: const u8[:], ty_name: const u8[:],
+                              note_name: const u8[:], depth: i64) -> bool {
+    if ty_name.len == 0 { return false; }
+    if depth > 8 { return true; }
+    let elem = ct_unwrap_elem_ty(ty_name);
+    if elem.len == 0 || ct_is_primitive_ty(elem) { return false; }
+
+    // If generic `Stem<A, B>`, inspect both `Stem` and every top-level comma-separated generic argument!
+    let lt = ct_generic_lt_pos(elem);
+    if lt > 0 {
+        let stem = elem[..lt];
+        if ct_type_has_note(pool, fds, vars, aliases, rnotes, scope_owner, stem, note_name, depth + 1) {
+            return true;
+        }
+        let inner = elem[lt + 1..elem.len - 1];
+        var seg_s: i64 = 0;
+        var gdepth: i64 = 0;
+        var pdepth: i64 = 0;
+        var bdepth: i64 = 0;
+        for i in 0..inner.len + 1 {
+            let at_end = i == inner.len;
+            var split = at_end;
+            if !at_end {
+                let ch = inner[i];
+                if ch == '<' { gdepth += 1; }
+                else if ch == '>' && gdepth > 0 { gdepth -= 1; }
+                else if ch == '(' { pdepth += 1; }
+                else if ch == ')' && pdepth > 0 { pdepth -= 1; }
+                else if ch == '[' { bdepth += 1; }
+                else if ch == ']' && bdepth > 0 { bdepth -= 1; }
+                else if ch == ',' && gdepth == 0 && pdepth == 0 && bdepth == 0 { split = true; }
+            }
+            if split {
+                let arg = ct_trim(inner[seg_s..i]);
+                if arg.len > 0 && ct_type_has_note(pool, fds, vars, aliases, rnotes, scope_owner, arg, note_name, depth + 1) {
+                    return true;
+                }
+                seg_s = i + 1;
+            }
+        }
+        return false;
+    }
+
+    // Check direct note on type or any of its fields / enum variant fields.
+    for rn in rnotes {
+        if decl_str(pool, rn.name) != note_name { continue; }
+        let ow = decl_str(pool, rn.owner);
+        if ct_owner_eq(ow, scope_owner, elem) { return true; }
+        let dot = find_byte(ow, '.');
+        if dot > 0 && ct_owner_eq(ow[..dot], scope_owner, elem) { return true; }
+    }
+    // Follow type alias if present.
+    let target, al_scope, is_al = ct_resolve_alias(pool, aliases, scope_owner, elem);
+    if is_al && target != elem {
+        if ct_type_has_note(pool, fds, vars, aliases, rnotes, al_scope, target, note_name, depth + 1) {
+            return true;
+        }
+    }
+    // Walk struct fields.
+    for fd in fds {
+        let fow = decl_str(pool, fd.owner);
+        if ct_owner_eq(fow, scope_owner, elem) {
+            let fty = decl_str(pool, fd.ty);
+            if ct_unwrap_elem_ty(fty) != elem &&
+               ct_type_has_note(pool, fds, vars, aliases, rnotes, fow, fty, note_name, depth + 1) {
+                return true;
+            }
+        }
+    }
+    // Walk enum variant fields (`Enum.Variant` + `Enum.Variant.field`).
+    for vr in vars {
+        let vow = decl_str(pool, vr.owner);
+        if ct_owner_eq(vow, scope_owner, elem) {
+            let vname = decl_str(pool, vr.name);
+            for rn in rnotes {
+                if decl_str(pool, rn.name) != note_name { continue; }
+                if ct_var_owner_eq(decl_str(pool, rn.owner), vow, vname, true) { return true; }
+            }
+            for fd in fds {
+                if ct_var_owner_eq(decl_str(pool, fd.owner), vow, vname, false) {
+                    let fty = decl_str(pool, fd.ty);
+                    if ct_unwrap_elem_ty(fty) != elem &&
+                       ct_type_has_note(pool, fds, vars, aliases, rnotes, vow, fty, note_name, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Lookup transitive Axiom A3 `EFFECT_MASK` (`row.kind == EFFECT_MASK (5)`, `row.line` = bitmask).
+fn ct_fn_effect_mask(effs: const EffectRow[:], fi: i64) -> i64, bool {
+    for ef in effs {
+        if ef.fn_ == fi && ef.kind == EFFECT_MASK {
+            return ef.line, true;
+        }
+    }
+    return 0, false;
+}
+
+// Forbidden effects inside `#sm::machine` pure `decide` / `evolve`
+// (Axiom A3: zero IO, zero abort, zero threads/extern/trusted/suspend/debug).
+const SM_FORBIDDEN_EFFECTS: i64 =
+    EF_IMPURE | EF_ABORT | EF_BLOCKING | EF_NET | EF_FS | EF_OS_TIME |
+    EF_THREAD | EF_EXTERN | EF_TRUSTED | EF_SUSPEND | EF_DEBUG;
+
+// Detects ANY function type (`fn(...)`, `(fn(...))[4]`, `Box<fn(...)>`, `pure fn(...)`, etc.).
+pure fn ct_is_fn_ty(ty: const u8[:]) -> bool {
+    let n = ty.len;
+    for i in 0..n {
+        if i + 3 <= n && ty[i] == 'f' && ty[i + 1] == 'n' {
+            let prev_ok = i == 0 || !ct_is_ident_ch(ty[i - 1]);
+            if !prev_ok { continue; }
+            if ty[i + 2] == '(' { return true; }
+            if i + 4 <= n && ty[i + 2] == ' ' && ty[i + 3] == '(' { return true; }
+        }
+    }
+    return false;
+}
+
+// Check whether a field type name is an IO handle / socket / DB / stream / concurrency handle.
+pure fn ct_is_io_handle_ty(ty: const u8[:]) -> bool {
+    let elem = ct_unwrap_elem_ty(ty);
+    let lt = ct_generic_lt_pos(elem);
+    let stem = if lt > 0 { elem[..lt] } else { elem };
+    let base = ct_short_name(stem);
+    return base == "Conn" || base == "Client" || base == "HttpClient" || base == "Socket" ||
+           base == "TcpStream" || base == "TcpListener" || base == "UdpSocket" ||
+           base == "File" || base == "Db" || base == "SharedStream" || base == "Hub" ||
+           base == "Kv" || base == "GforkKV" || base == "GforkCore" || base == "Wal" ||
+           base == "StreamPartition" || base == "Server" || base == "WebRes" ||
+           base == "DecideHandle" || base == "Chan" || base == "Mutex" || base == "RwLock" || base == "Thread";
+}
+
+// Recursive fail-closed zero-alloc check for IO handle or `fn(...)` callback anywhere inside `#sm::machine` state.
+recursive fn ct_type_has_io_or_cb(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
+                                  aliases: const DeclAlias[:], scope_owner: const u8[:],
+                                  ty: const u8[:], depth: i64) -> bool {
+    if ty.len == 0 { return false; }
+    if depth > 8 { return true; } // Fail-closed on excessive nesting
+    if ct_is_fn_ty(ty) || ct_is_io_handle_ty(ty) { return true; }
+    let elem = ct_unwrap_elem_ty(ty);
+    if elem.len == 0 || ct_is_primitive_ty(elem) { return false; }
+    let lt = ct_generic_lt_pos(elem);
+    if lt > 0 {
+        let stem = elem[..lt];
+        if ct_type_has_io_or_cb(pool, fds, vars, aliases, scope_owner, stem, depth + 1) { return true; }
+        let inner = elem[lt + 1..elem.len - 1];
+        var seg_s: i64 = 0;
+        var gdepth: i64 = 0;
+        var pdepth: i64 = 0;
+        var bdepth: i64 = 0;
+        for i in 0..inner.len + 1 {
+            let at_end = i == inner.len;
+            var split = at_end;
+            if !at_end {
+                let ch = inner[i];
+                if ch == '<' { gdepth += 1; }
+                else if ch == '>' && gdepth > 0 { gdepth -= 1; }
+                else if ch == '(' { pdepth += 1; }
+                else if ch == ')' && pdepth > 0 { pdepth -= 1; }
+                else if ch == '[' { bdepth += 1; }
+                else if ch == ']' && bdepth > 0 { bdepth -= 1; }
+                else if ch == ',' && gdepth == 0 && pdepth == 0 && bdepth == 0 { split = true; }
+            }
+            if split {
+                let arg = ct_trim(inner[seg_s..i]);
+                if arg.len > 0 && ct_type_has_io_or_cb(pool, fds, vars, aliases, scope_owner, arg, depth + 1) {
+                    return true;
+                }
+                seg_s = i + 1;
+            }
+        }
+        return false;
+    }
+    let target, al_scope, is_al = ct_resolve_alias(pool, aliases, scope_owner, elem);
+    if is_al && target != elem {
+        if ct_type_has_io_or_cb(pool, fds, vars, aliases, al_scope, target, depth + 1) { return true; }
+    }
+    for fd in fds {
+        let fow = decl_str(pool, fd.owner);
+        if ct_owner_eq(fow, scope_owner, elem) {
+            let fty = decl_str(pool, fd.ty);
+            if ct_unwrap_elem_ty(fty) != elem &&
+               ct_type_has_io_or_cb(pool, fds, vars, aliases, fow, fty, depth + 1) {
+                return true;
+            }
+        }
+    }
+    for vr in vars {
+        let vow = decl_str(pool, vr.owner);
+        if ct_owner_eq(vow, scope_owner, elem) {
+            let vname = decl_str(pool, vr.name);
+            for fd in fds {
+                if ct_var_owner_eq(decl_str(pool, fd.owner), vow, vname, false) {
+                    let fty = decl_str(pool, fd.ty);
+                    if ct_unwrap_elem_ty(fty) != elem &&
+                       ct_type_has_io_or_cb(pool, fds, vars, aliases, vow, fty, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Stage-2 (`#check #run`): Fail-closed Axiom A3 purity/no-abort/no-trusted, recursive no-IO-handle/callback,
+// & transitive secret/PII gate across ALL returns of `decide` / `evolve` for every `#sm::machine`.
+fn check_machines() {
+    let pool    = decl_pool();
+    let fns     = decl_fns();
+    let locs    = decl_fn_locs();
+    let fds     = decl_fields();
+    let vars    = decl_variants();
+    let aliases = decl_aliases();
+    let rets    = decl_rets();
+    let rnotes  = decl_notes();
+    let effs    = decl_effects();
+    let sts     = decl_structs();
+
+    var ms: MachineInfo[>..] = [];
+    ct_discover_machines(pool[..], ms);
+    if ms.len == 0 { return; }
+
+    for m in ms {
+        var sfile: const u8[:] = pool[0..0];
+        var sline: i64 = 1;
+        for st in sts {
+            if decl_str(pool, st.name) == m.owner {
+                sfile = decl_str(pool, st.file);
+                sline = st.line;
+                break;
+            }
+        }
+
+        // 1. Recursively forbid IO handles & function callbacks anywhere inside `#sm::machine` state structs.
+        for fd in fds {
+            if decl_str(pool, fd.owner) != m.owner { continue; }
+            let fty = ct_trim(decl_str(pool, fd.ty));
+            if ct_type_has_io_or_cb(pool[..], fds[..], vars[..], aliases[..], m.owner, fty, 0) {
+                check_error(decl_str(pool, fd.file), fd.line,
+                            str("#sm::machine `", m.owner, "` field `", decl_str(pool, fd.name),
+                                "` forbids IO handle/callback type `", fty, "` inside pure decider state"));
+            }
+        }
+
+        // 2. Require an inferred `decide` function, and enforce Axiom A3 purity + no forbidden effects (fail-closed!).
+        if m.decide_fi < 0 {
+            check_error(sfile, sline,
+                        str("#sm::machine `", m.owner, "` has no inferred `decide` function (expected `pure fn decide(s: const ", m.short_name, "&, cmd: Cmd) -> ...`)"));
+        } else {
+            let fi = m.decide_fi;
+            let ff = if fi < locs.len { decl_str(pool, locs[fi].file) } else { decl_str(pool, fns[fi].file) };
+            let fl = if fi < locs.len { locs[fi].line } else { fns[fi].line };
+            let is_pure = (fns[fi].flags & DECL_PURE) != 0;
+            let emask, has_ef = ct_fn_effect_mask(effs[..], fi);
+            if !is_pure {
+                check_error(ff, fl,
+                            str("#sm::machine `", m.owner, "` decider `", m.decide_fn, "` must be declared `pure fn` (Axiom A3)"));
+            }
+            if !has_ef {
+                check_error(ff, fl,
+                            str("#sm::machine `", m.owner, "` decider `", m.decide_fn, "` missing Axiom A3 effect summary (fail-closed)"));
+            } else if (emask & SM_FORBIDDEN_EFFECTS) != 0 {
+                check_error(ff, fl,
+                            str("#sm::machine `", m.owner, "` decider `", m.decide_fn,
+                                "` violates Axiom A3 (forbidden impure/abort/IO/extern/trusted/suspend effects, mask=", emask, ")"));
+            }
+            // Enforce `!holds_note<Ret, "secret"|"pii">` across ALL return values (`0..nret`) of `decide`!
+            for r in rets {
+                if r.fn_ != fi { continue; }
+                let rty = ct_strip_ty(decl_str(pool, r.ty));
+                if ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], m.decide_fn, rty, "secret", 0) {
+                    check_error(ff, fl, str("#sm::machine `", m.owner, "` return type `", rty, "` leaks #secret"));
+                }
+                if ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], m.decide_fn, rty, "pii", 0) {
+                    check_error(ff, fl, str("#sm::machine `", m.owner, "` return type `", rty, "` leaks #pii"));
+                }
+            }
+        }
+
+        // 3. Enforce Axiom A3 purity + no forbidden effects on inferred `evolve` (when present).
+        if m.evolve_fi >= 0 {
+            let fi = m.evolve_fi;
+            let ff = if fi < locs.len { decl_str(pool, locs[fi].file) } else { decl_str(pool, fns[fi].file) };
+            let fl = if fi < locs.len { locs[fi].line } else { fns[fi].line };
+            let is_pure = (fns[fi].flags & DECL_PURE) != 0;
+            let emask, has_ef = ct_fn_effect_mask(effs[..], fi);
+            if !is_pure {
+                check_error(ff, fl,
+                            str("#sm::machine `", m.owner, "` evolver `", m.evolve_fn, "` must be declared `pure fn` (Axiom A3)"));
+            }
+            if !has_ef {
+                check_error(ff, fl,
+                            str("#sm::machine `", m.owner, "` evolver `", m.evolve_fn, "` missing Axiom A3 effect summary (fail-closed)"));
+            } else if (emask & SM_FORBIDDEN_EFFECTS) != 0 {
+                check_error(ff, fl,
+                            str("#sm::machine `", m.owner, "` evolver `", m.evolve_fn,
+                                "` violates Axiom A3 (forbidden impure/abort/IO/extern/trusted/suspend effects, mask=", emask, ")"));
+            }
+        }
+
+        var cv: (const u8[:])[>..] = [];
+        let cmd_scope = if m.decide_fn.len > 0 { m.decide_fn } else { m.owner };
+        let _ = ct_enum_variants(pool[..], cmd_scope, m.cmd_ty, cv);
+        ct_badge_sym(m.owner, str("@sm::machine (", cv.len, " cmds, pure A3)")[..]);
+    }
+}
+
+// ---- Self-Contained Exact BFS & Neuro-Symbolic `{accepted, abstained}` `FlowHarness` ----
+
+struct HarnessReport {
+    states:         i64  = 0,
+    transitions:    i64  = 0,
+    violations:     i64  = 0,
+    neuro_branches: i64  = 0,
+    truncated:      bool = false,
+    ok:             bool = true,
+}
+
+// Structural 0-collision hash over any fixed-size `#sm::machine` state `S` (mirrors `spec::hash_state`).
+pure fn harness_hash_state<T>(v: const T&) -> u64 {
+    #if is_struct<T> {
+        var h: u64 = 14695981039346656037;
+        #for <_, FA, FTy> in fields<T> {
+            h = hash_combine(h, harness_hash_state(v.FA));
+        }
+        return h;
+    } else #if is_array<T> {
+        var h: u64 = 14695981039346656037;
+        for &e in v { h = hash_combine(h, harness_hash_state(e)); }
+        return h;
+    } else #if is_enum<T> {
+        var h: u64 = 14695981039346656037;
+        match v {
+            #for <VN, VV> in variants<T> {
+                VV p => {
+                    h = hash_combine(h, hash(VN));
+                    #for <_, FA, FT> in fields<VV> {
+                        h = hash_combine(h, harness_hash_state(p.FA));
+                    }
+                },
+            }
+        }
+        return h;
+    } else {
+        return hash(v);
+    }
+}
+
+const HARNESS_VIOLATION: i8 = -1;
+const HARNESS_NOOP:      i8 = 0;
+const HARNESS_OK:        i8 = 1;
+
+struct HarnessStep<S> {
+    next:   S,
+    status: i8 = 0,
+}
+
+// Explores all reachable states of a fixed-size POD `#sm::machine` state `S` under universal-adversary
+// pure step/invariant block `StepFn(cur: const S&, cmd_idx: i64, neuro_accept: bool) -> HarnessStep<S>`:
+//   - `cmd_idx == -1`: check initial state invariant (return `HARNESS_OK` or `HARNESS_VIOLATION`).
+//   - `cmd_idx >= 0`:  apply command `cmd_idx`; return `HarnessStep { next, status }`.
+// When `neuro_cmd_mask` has bit `ci` set, automatically explores BOTH `neuro_accept = true` (accepted)
+// AND `neuro_accept = false` (abstained) branches!
+fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
+    init: S, n_cmds: i64, neuro_cmd_mask: u64 = 0, max_states: i64 = 65536,
+) -> HarnessReport {
+    var rep = HarnessReport {};
+    if max_states <= 0 || n_cmds < 0 {
+        rep.ok = false;
+        return rep;
+    }
+    var queue: S[>..] = [];
+    var hashes: u64[>..] = [];
+    let eff_max = if max_states > 524288 { 524288 } else { max_states };
+    var ht_cap: i64 = 64;
+    while ht_cap < eff_max * 2 { ht_cap <<= 1; }
+    let ht_mask = (ht_cap - 1) as u64;
+    var ht: i64[>..] = [];
+    ht.resize(ht_cap, -1);
+
+    let h0 = harness_hash_state(init);
+    queue.push(init);
+    hashes.push(h0);
+    ht[(h0 & ht_mask) as i64] = 0;
+    rep.states = 1;
+    let s0 = StepFn(init, -1, true);
+    if s0.status == HARNESS_VIOLATION {
+        rep.violations += 1;
+        rep.ok = false;
+        return rep;
+    }
+
+    var qh: i64 = 0;
+    var cap_hit = false;
+    while qh < queue.len && !cap_hit {
+        let cur = queue[qh];
+        qh += 1;
+        for ci in 0..n_cmds {
+            if cap_hit { break; }
+            let is_neuro = ci < 64 && ((neuro_cmd_mask >> (ci as! u64)) & 1) != 0;
+            let n_br: i64 = if is_neuro { 2 } else { 1 };
+            for bi in 0..n_br {
+                let accept = bi == 0;
+                if is_neuro { rep.neuro_branches += 1; }
+                let st = StepFn(cur, ci, accept);
+                if st.status == HARNESS_VIOLATION {
+                    rep.transitions += 1;
+                    rep.violations += 1;
+                    rep.ok = false;
+                    return rep;
+                }
+                if st.status == HARNESS_OK {
+                    let nxt = st.next;
+                    rep.transitions += 1;
+                    let nh = harness_hash_state(nxt);
+                    var slot = (nh & ht_mask) as i64;
+                    var dup = false;
+                    while ht[slot] >= 0 {
+                        let si = ht[slot];
+                        if hashes[si] == nh && queue[si] == nxt { dup = true; break; }
+                        slot = (slot + 1) & (ht_cap - 1);
+                    }
+                    if !dup {
+                        if rep.states >= eff_max {
+                            cap_hit = true;
+                            break;
+                        }
+                        let new_idx = queue.len;
+                        queue.push(nxt);
+                        hashes.push(nh);
+                        ht[slot] = new_idx;
+                        rep.states += 1;
+                    }
+                }
+            }
+        }
+    }
+    if cap_hit || qh < queue.len {
+        rep.truncated = true;
+        rep.ok = false;
+    }
+    return rep;
+}

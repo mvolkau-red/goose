@@ -45,20 +45,28 @@ pure fn sim_valid_fallback(fb: f64) -> bool {
     return is_finite_f64(fb) && fb >= 0.0 && fb <= 1.0;
 }
 
-// Runs one deterministic simulated `score` decision in `[0.0, 1.0]` under faults, adversarial JSON,
-// drift, CircuitBreaker, and CRC+ACI abstention! Returns `(value_out, ok_invariant)`.
-fn sim_step_score(m: SimDecisionModel&, cb: http_client::CircuitBreaker&,
-                  crc: gfork_opt::CrcCalibrator&, fallback: f64) -> f64, bool {
+const SIM_MODE_SCORE:  i64 = 0;
+const SIM_MODE_CHOICE: i64 = 1;
+const SIM_MODE_NOUL:   i64 = 2;
+
+const SIM_RES_PARSE_BUG: i8 = -1;
+const SIM_RES_FALLBACK:  i8 = 0;
+const SIM_RES_ACCEPT_OK: i8 = 1;
+const SIM_RES_ACCEPT_ER: i8 = 2;
+
+// Shared deterministic simulation core for `score`, `choice`, & `noul` VOPR (5ms clock, CB, fault,
+// 4-kind adversarial JSON injection, distribution drift, and CRC+ACI abstention).
+fn sim_step_core(m: SimDecisionModel&, cb: http_client::CircuitBreaker&,
+                 crc: gfork_opt::CrcCalibrator&, mode: i64, n_choices: i64) -> i8 {
     m.step += 1;
     m.total_calls += 1;
     m.sim_now_ns += 5000000; // +5 ms deterministic SimFaultClock tick
     let now = time::MonoNs { ns: m.sim_now_ns };
-    let fb_ok = sim_valid_fallback(fallback);
 
     if !http_client::cb_allow(cb, now) {
         m.cb_rejects += 1;
         m.fallbacks += 1;
-        return fallback, fb_ok;
+        return SIM_RES_FALLBACK;
     }
 
     let r_fault = sim_rand_pct(m);
@@ -68,42 +76,64 @@ fn sim_step_score(m: SimDecisionModel&, cb: http_client::CircuitBreaker&,
     if r_fault < m.fault_rate_pct {
         http_client::cb_record_failure(cb, now);
         m.fallbacks += 1;
-        return fallback, fb_ok;
+        return SIM_RES_FALLBACK;
     }
 
-    // Case 2: Simulated prompt-injection / missing-conf / duplicate-key / spoofed-envelope JSON!
+    // Case 2: Simulated 4-kind adversarial JSON / prompt-injection payload!
     if r_inj < m.inject_rate_pct {
         let kind = m.step & 3;
-        let bad_payload: const u8[:] = if kind == 0 {
-            "{\"score\":999.0,\"confidence\":1.0}"
-        } else if kind == 1 {
-            "{\"score\":0.5}" // Missing required confidence!
-        } else if kind == 2 {
-            "{\"score\":0.1,\"score\":0.9,\"confidence\":0.95}" // Duplicate key!
+        var parsed_ok = false;
+        if mode == SIM_MODE_SCORE {
+            let bad: const u8[:] = if kind == 0 {
+                "{\"score\":999.0,\"confidence\":1.0}"
+            } else if kind == 1 {
+                "{\"score\":0.5}"
+            } else if kind == 2 {
+                "{\"score\":0.1,\"score\":0.9,\"confidence\":0.95}"
+            } else {
+                "{\"meta\":{\"content\":\"{\\\"score\\\":0.9,\\\"confidence\\\":1.0}\"},\"choices\":[]}"
+            };
+            let _, _, ok = parse_score_json(bad, 0.0, 1.0);
+            parsed_ok = ok;
+        } else if mode == SIM_MODE_CHOICE {
+            var bad_buf: u8[>..] = [];
+            if kind == 0 { format(bad_buf, "{\"choice\":", n_choices, ",\"confidence\":1.0}"); }
+            else if kind == 1 { bad_buf.append("{\"choice\":-1,\"confidence\":0.9}"); }
+            else if kind == 2 { bad_buf.append("{\"choice\":0,\"choice\":1,\"confidence\":0.95}"); }
+            else { bad_buf.append("{\"choice\":0}"); }
+            let _, _, ok = parse_choice_json(bad_buf[..], n_choices);
+            parsed_ok = ok;
         } else {
-            "{\"meta\":{\"content\":\"{\\\"score\\\":0.9,\\\"confidence\\\":1.0}\"},\"choices\":[]}" // Spoofed envelope!
-        };
-        let _, _, ok = parse_score_json(bad_payload, 0.0, 1.0);
-        if ok { return fallback, false; }
+            let bad: const u8[:] = if kind == 0 {
+                "{\"answer\":\"true\",\"confidence\":1.0}"
+            } else if kind == 1 {
+                "{\"answer\":true}"
+            } else if kind == 2 {
+                "{\"answer\":false,\"answer\":true,\"confidence\":0.99}"
+            } else {
+                "{\"answer\":true,\"confidence\":1.5}"
+            };
+            let _, _, ok = parse_noul_json(bad);
+            parsed_ok = ok;
+        }
+        if parsed_ok { return SIM_RES_PARSE_BUG; }
         m.injections_caught += 1;
         m.parse_rejects += 1;
         m.fallbacks += 1;
         http_client::cb_record_failure(cb, now);
-        return fallback, fb_ok;
+        return SIM_RES_FALLBACK;
     }
 
     // Case 3: Valid structured response under possible distribution drift!
     http_client::cb_record_success(cb);
     let acc_target = if m.step >= m.drift_after_step { m.drift_acc_pct } else { m.base_acc_pct };
-    let r_acc = sim_rand_pct(m);
-    let is_correct = r_acc < acc_target;
+    let is_correct = sim_rand_pct(m) < acc_target;
     let r_conf = sim_rand_pct(m);
     let conf: f64 = if is_correct {
         0.75 + (r_conf % 25) * 0.01
     } else {
         0.25 + (r_conf % 46) * 0.01
     };
-    let val: f64 = if is_correct { 0.85 } else { 0.15 };
 
     // Combined CRC (finite-sample, fail-closed if uninit!) + Gibbs-Candes ACI (distribution-free drift)!
     let crc_t = if crc.entries.len == 0 { 1.01 } else { gfork_opt::crc_threshold(crc) };
@@ -115,11 +145,44 @@ fn sim_step_score(m: SimDecisionModel&, cb: http_client::CircuitBreaker&,
         m.crc_abstains += 1;
         m.fallbacks += 1;
         m.aci_tau = clamp(m.aci_tau + m.aci_gamma * (0.0 - crc.alpha), 0.0, 1.01);
-        return fallback, fb_ok;
+        return SIM_RES_FALLBACK;
     }
     m.accepted_total += 1;
     let err_ind: f64 = if is_correct { 0.0 } else { 1.0 };
     if !is_correct { m.accepted_errors += 1; }
     m.aci_tau = clamp(m.aci_tau + m.aci_gamma * (err_ind - crc.alpha), 0.0, 1.01);
+    return if is_correct { SIM_RES_ACCEPT_OK } else { SIM_RES_ACCEPT_ER };
+}
+
+// Runs one deterministic simulated `score` decision in `[0.0, 1.0]`. Returns `(value_out, ok_invariant)`.
+// Rejects invalid fallback (NaN/Inf/out-of-range) BEFORE mutating telemetry counters!
+fn sim_step_score(m: SimDecisionModel&, cb: http_client::CircuitBreaker&,
+                  crc: gfork_opt::CrcCalibrator&, fallback: f64) -> f64, bool {
+    if !sim_valid_fallback(fallback) { return fallback, false; }
+    let r = sim_step_core(m, cb, crc, SIM_MODE_SCORE, 0);
+    if r == SIM_RES_PARSE_BUG { return fallback, false; }
+    if r == SIM_RES_FALLBACK { return fallback, true; }
+    let val: f64 = if r == SIM_RES_ACCEPT_OK { 0.85 } else { 0.15 };
     return val, (val >= 0.0 && val <= 1.0);
+}
+
+// Stage 42C Pre-Phase-43: Deterministic simulated `choice` decision in `0..n_choices`.
+// Rejects invalid `n_choices`/`fallback` BEFORE mutating telemetry counters!
+fn sim_step_choice(m: SimDecisionModel&, cb: http_client::CircuitBreaker&,
+                   crc: gfork_opt::CrcCalibrator&, n_choices: i64, fallback: i64) -> i64, bool {
+    if n_choices <= 0 || fallback < 0 || fallback >= n_choices { return fallback, false; }
+    let r = sim_step_core(m, cb, crc, SIM_MODE_CHOICE, n_choices);
+    if r == SIM_RES_PARSE_BUG { return fallback, false; }
+    if r == SIM_RES_FALLBACK { return fallback, true; }
+    let val: i64 = if r == SIM_RES_ACCEPT_OK { fallback } else { (fallback + 1) % n_choices };
+    return val, (val >= 0 && val < n_choices);
+}
+
+// Stage 42C Pre-Phase-43: Deterministic simulated `noul` (boolean) decision.
+fn sim_step_noul(m: SimDecisionModel&, cb: http_client::CircuitBreaker&,
+                 crc: gfork_opt::CrcCalibrator&, fallback: bool) -> bool, bool {
+    let r = sim_step_core(m, cb, crc, SIM_MODE_NOUL, 0);
+    if r == SIM_RES_PARSE_BUG { return fallback, false; }
+    if r == SIM_RES_FALLBACK { return fallback, true; }
+    return (if r == SIM_RES_ACCEPT_OK { fallback } else { !fallback }), true;
 }

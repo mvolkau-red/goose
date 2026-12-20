@@ -3,7 +3,7 @@
 // + Single-LSN `SharedPage<u8>` `WalLearner` RYW Bridge across `GforkSearch` + `GforkColumns`!
 namespace gfork_evolve;
 
-import std, math, blake3, egraph, prof, gfork_search, gfork_columns, learner, smoothe, eggmind;
+import std, math, blake3, binary, egraph, prof, gfork_search, gfork_columns, learner, smoothe, eggmind;
 
 // Multi-tenant Pattern-RAG isolation IDs (strictly enforced by `gfork_search` `doc_tenant == tenant_id`!):
 const TENANT_CLASS_A_SLOP: u32 = 1; // Proven lossless / Class-A slop exemplars
@@ -385,11 +385,20 @@ fn rag_record_verified_use(rag: PatternRag&, doc_id: u32,
                 if !estitch_lgg(ta, ra, tb, rb, lgg) || lgg.compression_gain <= 0 {
                     return false;
                 }
-                // Compute deterministic BLAKE3 proof-certificate digest over the distilled LGG template.
+                // Compute deterministic BLAKE3 proof-certificate digest over injective LEB128-framed LGG template
+                // (zero per-node `str(...)` heap allocations; SLEB128 preserves `-1` sentinel compactly).
                 var cert_in: u8[>..] = [];
-                cert_in.append(str("tier_a_grad:", doc_id, ":", lgg.num_holes, ":", lgg.compression_gain)[..]);
+                cert_in.append("tier_a_grad\x00");
+                binary::write_uleb128(cert_in, doc_id);
+                binary::write_sleb128(cert_in, lgg.root);
+                binary::write_sleb128(cert_in, lgg.num_holes);
+                binary::write_sleb128(cert_in, lgg.compression_gain);
+                binary::write_uleb128(cert_in, lgg.nodes.len as u64);
                 for nd in lgg.nodes {
-                    cert_in.append(str("|", nd.op, ",", nd.a, ",", nd.b, ",", nd.imm)[..]);
+                    cert_in.push(nd.op);
+                    binary::write_sleb128(cert_in, nd.a);
+                    binary::write_sleb128(cert_in, nd.b);
+                    binary::write_sleb128(cert_in, nd.imm);
                 }
                 var cert_hex: u8[>..] = [];
                 blake3::hash_hex(cert_in[..], cert_hex);

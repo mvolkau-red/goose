@@ -8,7 +8,7 @@
 //   - `sse::SharedStream` + `gfork_stream::watch_from` for zero-gap `Last-Event-ID` SSE catch-up
 namespace flow;
 
-import sim, time, binary, crypto, tls_crypto, gfork_core, gfork_kv, gfork_stream, sse;
+import sim, time, binary, crypto, tls_crypto, blake3, app, ilp, gfork_core, gfork_kv, gfork_stream, sse;
 
 const FLOW_OUTBOX_PREFIX: const u8[:] = "_flow_outbox/";
 const FLOW_STATE_PREFIX:  const u8[:] = "_flow_state/";
@@ -195,23 +195,28 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
                         part: gfork_stream::StreamPartition&,
                         obj_id: const u8[:], idem_id: const u8[:],
                         new_state: const u8[:], outbox: const FlowOutboxBatch&,
-                        state_prefix: const u8[:] = FLOW_STATE_PREFIX) -> u64, u64, bool, bool {
+                        state_prefix: const u8[:] = FLOW_STATE_PREFIX,
+                        skip_idem: bool = false) -> u64, u64, bool, bool {
     let n_ob = outbox.pay_offs.len;
-    if obj_id.len == 0 || idem_id.len == 0 { return 0, 0, false, false; }
+    let idem_frames: i64 = if skip_idem { 0 } else { 1 };
+    if obj_id.len == 0 || (!skip_idem && idem_id.len == 0) { return 0, 0, false, false; }
     if n_ob > 0 && !part.wal_backed && part.msgs.len > 0 { return 0, 0, false, false; }
-    if 2 + n_ob > gfork_core::WORKER_RING_CAP { return 0, 0, false, false; }
+    if 1 + idem_frames + n_ob > gfork_core::WORKER_RING_CAP { return 0, 0, false, false; }
 
-    let idem_k = str(FLOW_IDEM_PREFIX, obj_id.len, ":", obj_id, ":", idem_id);
-    var prev: u8[>..] = [];
-    let found, ok_g = gfork_kv::kv_get(kv, core, dev, s, idem_k[..], prev);
-    if !ok_g { return 0, 0, false, false; }
-    if found { return 0, 0, false, true; }
+    var idem_k: u8[>..] = [];
+    if !skip_idem {
+        format(idem_k, FLOW_IDEM_PREFIX, obj_id.len, ":", obj_id, ":", idem_id);
+        var prev: u8[>..] = [];
+        let found, ok_g = gfork_kv::kv_get(kv, core, dev, s, idem_k[..], prev);
+        if !ok_g { return 0, 0, false, false; }
+        if found { return 0, 0, false, true; }
+    }
 
     let st_k = str(state_prefix, obj_id);
     let st_sid = gfork_kv::kv_shard_of(st_k[..], kv.cfg.n_shards);
     let st_tid = gfork_kv::kv_table_id(st_sid);
-    let id_sid = gfork_kv::kv_shard_of(idem_k[..], kv.cfg.n_shards);
-    let id_tid = gfork_kv::kv_table_id(id_sid);
+    let id_sid = if skip_idem { 0 } else { gfork_kv::kv_shard_of(idem_k[..], kv.cfg.n_shards) };
+    let id_tid = if skip_idem { 0 as u8 } else { gfork_kv::kv_table_id(id_sid) };
     let cts = kv.lamport_ts + 1;
     let first_off = part.next_offset;
 
@@ -227,16 +232,21 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
     var cur_used: i64 = gfork_core::WAL_PAGE_HDR;
     var wal_need: i64 = 0;
 
-    // Account for state + idem frames
+    // Account for state (+ optional idem) frames
     let f_st = gfork_core::WAL_REC_HDR + st_k.len + new_state.len;
-    if cur_used + f_st > gfork_core::PAGE_SIZE { wal_need += gfork_core::align_page_up(cur_used); cur_used = gfork_core::WAL_PAGE_HDR; }
-    cur_used += f_st;
-    let f_id = gfork_core::WAL_REC_HDR + idem_k.len + 1;
-    if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + f_id > gfork_core::PAGE_SIZE {
+    if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + f_st > gfork_core::PAGE_SIZE {
         wal_need += gfork_core::align_page_up(cur_used);
         cur_used = gfork_core::WAL_PAGE_HDR;
     }
-    cur_used += f_id;
+    cur_used += f_st;
+    if !skip_idem {
+        let f_id = gfork_core::WAL_REC_HDR + idem_k.len + 1;
+        if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + f_id > gfork_core::PAGE_SIZE {
+            wal_need += gfork_core::align_page_up(cur_used);
+            cur_used = gfork_core::WAL_PAGE_HDR;
+        }
+        cur_used += f_id;
+    }
 
     for i in 0..n_ob {
         let off = first_off + (i as u64);
@@ -258,8 +268,10 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
     if cur_used > gfork_core::WAL_PAGE_HDR { wal_need += gfork_core::align_page_up(cur_used); }
     if !gfork_kv::kv_ensure_wal_space(kv, core, dev, s, wal_need) { return 0, 0, false, false; }
 
-    var enq_ok = gfork_core::enqueue_put(core, 0, st_tid, st_k[..], new_state, cts) &&
-                 gfork_core::enqueue_put(core, 0, id_tid, idem_k[..], "1", cts);
+    var enq_ok = gfork_core::enqueue_put(core, 0, st_tid, st_k[..], new_state, cts);
+    if enq_ok && !skip_idem {
+        enq_ok = gfork_core::enqueue_put(core, 0, id_tid, idem_k[..], "1", cts);
+    }
     for i in 0..n_ob {
         if !enq_ok { break; }
         let off = first_off + (i as u64);
@@ -279,8 +291,10 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
     kv.lamport_ts = cts;
     let _ = gfork_kv::kv_upsert_mem(kv, st_sid, st_k[..], new_state, cr.last_lsn, cts, false);
     kv.hdrs[st_sid].shard_lsn = cr.last_lsn; kv.hdrs[st_sid].commit_ts = cts; kv.hdrs[st_sid].puts += 1;
-    let _ = gfork_kv::kv_upsert_mem(kv, id_sid, idem_k[..], "1", cr.last_lsn, cts, false);
-    kv.hdrs[id_sid].shard_lsn = cr.last_lsn; kv.hdrs[id_sid].commit_ts = cts; kv.hdrs[id_sid].puts += 1;
+    if !skip_idem {
+        let _ = gfork_kv::kv_upsert_mem(kv, id_sid, idem_k[..], "1", cr.last_lsn, cts, false);
+        kv.hdrs[id_sid].shard_lsn = cr.last_lsn; kv.hdrs[id_sid].commit_ts = cts; kv.hdrs[id_sid].puts += 1;
+    }
 
     if n_ob > 0 {
         part.wal_backed = true;
@@ -395,16 +409,17 @@ struct SagaStep {
 }
 
 root struct SagaState {
-    status:      SagaStatus     = SagaStatus.Running,
-    comp_done:   i64            = 0,
-    deadline_ns: i64            = 0,
-    steps:       SagaStep[>..]  = [],
-    arena:       u8[>..]        = [],
+    status:           SagaStatus     = SagaStatus.Running,
+    comp_done:        i64            = 0,
+    deadline_ns:      i64            = 0,
+    step_deadline_ns: i64            = 0,
+    steps:            SagaStep[>..]  = [],
+    arena:            u8[>..]        = [],
 }
 
 fn encode_saga_state(st: const SagaState&, out: u8[>..]&) {
     out.clear();
-    out.resize(19, 0);
+    out.resize(27, 0);
     binary::put_u32le(out[..], 0, SAGA_WIRE_MAGIC);
     out[4] = match st.status {
         .Running      => 0,
@@ -414,8 +429,9 @@ fn encode_saga_state(st: const SagaState&, out: u8[>..]&) {
     };
     binary::put_u16le(out[..], 5, st.steps.len as! u16);
     binary::put_u16le(out[..], 7, st.comp_done as! u16);
-    binary::put_u16le(out[..], 9, 0);
+    binary::put_u16le(out[..], 9, 1); // v1 header: includes separate `step_deadline_ns`
     binary::put_u64le(out[..], 11, st.deadline_ns as! u64);
+    binary::put_u64le(out[..], 19, st.step_deadline_ns as! u64);
     for sp in st.steps {
         out.push(if sp.done { 1 } else { 0 });
         let fbase = out.len;
@@ -442,17 +458,30 @@ fn decode_saga_state(raw: const u8[:], out: SagaState&) -> bool {
                  else { SagaStatus.Aborted };
     let n_steps: i64 = binary::u16le(raw, 5);
     out.comp_done = binary::u16le(raw, 7);
+    if n_steps > 1024 || out.comp_done > n_steps { return false; }
+    let hdr_ver: u16 = binary::u16le(raw, 9);
     out.deadline_ns = binary::u64le(raw, 11) as! i64;
     var pos: i64 = 19;
+    if hdr_ver == 0 {
+        out.step_deadline_ns = 0;
+    } else if hdr_ver == 1 {
+        if raw.len < 27 { return false; }
+        out.step_deadline_ns = binary::u64le(raw, 19) as! i64;
+        pos = 27;
+    } else {
+        return false;
+    }
     for _ in 0..n_steps {
-        if pos + 5 > raw.len { return false; }
-        let dn = raw[pos] != 0; pos += 1;
+        if raw.len - pos < 5 { return false; }
+        let dn_b = raw[pos];
+        if dn_b > 1 { return false; }
+        let dn = dn_b == 1; pos += 1;
         let fl = binary::u32le(raw, pos) as i64; pos += 4;
         if fl < 0 || fl > raw.len - pos { return false; }
         let fo = out.arena.len;
         if fl > 0 { out.arena.append(raw[pos..pos + fl]); }
         pos += fl;
-        if pos + 4 > raw.len { return false; }
+        if raw.len - pos < 4 { return false; }
         let cl = binary::u32le(raw, pos) as i64; pos += 4;
         if cl < 0 || cl > raw.len - pos { return false; }
         let co = out.arena.len;
@@ -512,21 +541,20 @@ fn saga_advance_step<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
     if f_id { return 0, false, true; }
     var st = SagaState {};
     let found, ok_l = saga_load(kv, core, dev, s, saga_id, st);
-    if !ok_l || !found || st.status != SagaStatus.Running || st.steps.len >= 60 { return 0, false, false; }
+    if !ok_l || !found || st.status != SagaStatus.Running || st.steps.len >= 1024 { return 0, false, false; }
     let fo = st.arena.len;
     if fwd_payload.len > 0 { st.arena.append(fwd_payload); }
     let co = st.arena.len;
     if comp_payload.len > 0 { st.arena.append(comp_payload); }
     st.steps.push(SagaStep { fwd_off: fo, fwd_len: fwd_payload.len, comp_off: co, comp_len: comp_payload.len, done: false });
-    if step_timeout_ns > 0 && (st.deadline_ns <= 0 || step_timeout_ns < st.deadline_ns) {
-        st.deadline_ns = step_timeout_ns;
-    }
+    // Keep overall saga `deadline_ns` intact; record per-step deadline independently (reset on each advance!).
+    st.step_deadline_ns = if step_timeout_ns > 0 { step_timeout_ns } else { 0 };
     var enc: u8[>..] = [];
     encode_saga_state(st, enc);
     var ob = FlowOutboxBatch {};
     if fwd_payload.len > 0 { outbox_batch_add(ob, fwd_payload, 0, gfork_stream::PRIO_P1); }
     if step_timeout_ns > 0 {
-        let tk = str("saga:timeout:", saga_id);
+        let tk = str("saga:timeout:", saga_id, ":gen:", st.steps.len);
         outbox_batch_add(ob, tk[..], step_timeout_ns, gfork_stream::PRIO_P0);
     }
     let lsn, _, app, ok = commit_step_batch(kv, core, dev, s, part, saga_id, idem_id, enc[..], ob, FLOW_SAGA_PREFIX);
@@ -564,13 +592,19 @@ fn saga_fail_and_compensate<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCo
     if st.status == SagaStatus.Compensating || st.status == SagaStatus.Aborted { return 0, false, true; }
     if st.status != SagaStatus.Running { return 0, false, false; }
     var ob = FlowOutboxBatch {};
-    var i = st.steps.len - 1;
     var comps_needed: i64 = 0;
+    for sp in st.steps {
+        if !sp.done && sp.comp_len > 0 { comps_needed += 1; }
+    }
+    // For <= 60 compensations, preserve atomic 1-LSN batch enqueue; for > 60 (past WORKER_RING_CAP),
+    // chain sequentially in reverse order (enqueueing the highest pending step, then next on ack!).
+    var i = st.steps.len - 1;
+    let chain_mode = comps_needed > 60;
     while i >= 0 {
         let sp = st.steps[i];
         if !sp.done && sp.comp_len > 0 {
             outbox_batch_add(ob, st.arena[sp.comp_off..sp.comp_off + sp.comp_len], 0, gfork_stream::PRIO_P0);
-            comps_needed += 1;
+            if chain_mode { break; }
         }
         i -= 1;
     }
@@ -582,6 +616,7 @@ fn saga_fail_and_compensate<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCo
 }
 
 // Marks one reverse compensation step complete; transitions `Compensating` -> `Aborted` when all are unwound!
+// For chained (> 60 step) sagas, enforces strict reverse order and idempotently ignores duplicate acks.
 fn saga_step_compensated<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                             part: gfork_stream::StreamPartition&,
                             saga_id: const u8[:], idem_id: const u8[:], step_idx: i64) -> u64, bool, bool {
@@ -592,31 +627,61 @@ fn saga_step_compensated<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
     let found, ok_l = saga_load(kv, core, dev, s, saga_id, st);
     if !ok_l || !found || st.status != SagaStatus.Compensating { return 0, false, false; }
     if step_idx < 0 || step_idx >= st.steps.len { return 0, false, false; }
-    if !st.steps[step_idx].done {
-        st.steps[step_idx].done = true;
-        st.comp_done += 1;
+    if st.steps[step_idx].comp_len == 0 { return 0, false, false; }
+    // Idempotent duplicate ack: NEVER re-enqueue `step_idx - 1` a second time!
+    if st.steps[step_idx].done { return 0, false, true; }
+    var total_comps: i64 = 0;
+    var highest_pending: i64 = -1;
+    for k in 0..st.steps.len {
+        let sp = st.steps[k];
+        if sp.comp_len > 0 {
+            total_comps += 1;
+            if !sp.done { highest_pending = k; }
+        }
     }
+    // Chained (> 60) mode executes strictly in reverse order; reject out-of-order acks fail-closed.
+    if total_comps > 60 && step_idx != highest_pending { return 0, false, false; }
+    st.steps[step_idx].done = true;
+    st.comp_done += 1;
     var remaining: i64 = 0;
-    for sp in st.steps {
-        if !sp.done && sp.comp_len > 0 { remaining += 1; }
+    var next_pending: i64 = -1;
+    for k in 0..st.steps.len {
+        let sp = st.steps[k];
+        if !sp.done && sp.comp_len > 0 {
+            remaining += 1;
+            next_pending = k;
+        }
     }
     if remaining == 0 { st.status = SagaStatus.Aborted; }
     var enc: u8[>..] = [];
     encode_saga_state(st, enc);
     var ob = FlowOutboxBatch {};
+    if remaining > 0 && total_comps > 60 && next_pending >= 0 {
+        let sp = st.steps[next_pending];
+        outbox_batch_add(ob, st.arena[sp.comp_off..sp.comp_off + sp.comp_len], 0, gfork_stream::PRIO_P0);
+    }
     let lsn, _, app, ok = commit_step_batch(kv, core, dev, s, part, saga_id, idem_id, enc[..], ob, FLOW_SAGA_PREFIX);
     return lsn, app, ok;
 }
 
 // Handles delayed timer-wheel wakeup: auto-triggers reverse compensation if saga is still `Running` past deadline!
+//   - `expected_step_gen < 0`: fail closed (`false`).
+//   - `expected_step_gen > 0`: step-scoped timer — fenced if `st.steps.len != expected_step_gen`, checked against `step_deadline_ns`.
+//   - `expected_step_gen == 0`: global saga timer — checked against overall `deadline_ns` (never clobbered by step timeouts!).
 fn saga_on_timer_wakeup<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                            part: gfork_stream::StreamPartition&,
-                           saga_id: const u8[:], idem_id: const u8[:], now_wall_ns: i64) -> u64, bool, bool {
+                           saga_id: const u8[:], idem_id: const u8[:], now_wall_ns: i64,
+                           expected_step_gen: i64 = 0) -> u64, bool, bool {
+    if expected_step_gen < 0 { return 0, false, false; }
     var st = SagaState {};
     let found, ok_l = saga_load(kv, core, dev, s, saga_id, st);
     if !ok_l || !found { return 0, false, false; }
-    if st.status != SagaStatus.Running || st.deadline_ns <= 0 || now_wall_ns < st.deadline_ns {
-        return 0, false, true;
+    if st.status != SagaStatus.Running { return 0, false, true; }
+    if expected_step_gen > 0 {
+        if st.steps.len != expected_step_gen { return 0, false, true; }
+        if st.step_deadline_ns <= 0 || now_wall_ns < st.step_deadline_ns { return 0, false, true; }
+    } else {
+        if st.deadline_ns <= 0 || now_wall_ns < st.deadline_ns { return 0, false, true; }
     }
     return saga_fail_and_compensate(kv, core, dev, s, part, saga_id, idem_id);
 }
@@ -722,4 +787,315 @@ fn sse_catchup_and_subscribe<C>(part: const gfork_stream::StreamPartition&, stor
     }
     let slot, enc = sse::shared_subscribe(stream, accept_encoding);
     return slot, replayed, enc;
+}
+
+// ============================================================================
+// 4. Stage 42C Cone 2: Typed Durable `flow::p()` & 7-Concern Proof-to-Pruning Engine
+//    Lowers ALL 7 cross-cutting safety nets by default (`false` = full protection ON!) and
+//    prunes to `0 ns / 0 B` ONLY when ALL 7 Fail-Closed Soundness Traps (Trap 1..7) pass!
+// ============================================================================
+
+const PRUNE_POLICY_ALLOW:    i64 = 0; // `POLICY_ALWAYS_ALLOW`
+const PRUNE_POLICY_DENY:     i64 = 1; // `POLICY_ALWAYS_DENY`
+const PRUNE_POLICY_ROW_PRED: i64 = 2; // `POLICY_ROW_PRED` (owner/tenant — fail-closed default!)
+
+struct StepMeta {
+    n_ev:              i64         = 1,
+    n_fx:              i64         = 1, // Default 1 (Trap 1: assumes external side-effect!)
+    has_idem_law:      bool        = false,
+    has_comm_law:      bool        = false,
+    has_assoc_law:     bool        = false, // Full join-semilattice requires associativity (Trap 2!)
+    fifo_producer_seq: bool        = false,
+    external_http:     bool        = true, // Default true (Trap 3: external HTTP!)
+    topology:          const u8[:] = "service",
+    pure_projection:   bool        = false,
+    dag_acyclic:       bool        = false,
+    sync_zero_queue:   bool        = false,
+    fast_ram_read:     bool        = false,
+    policy_class:      i64         = PRUNE_POLICY_ROW_PRED,
+    has_secret_or_pii: bool        = true, // Default true (Trap 7: fail-closed!)
+    is_mutator:        bool        = true, // Default true (Trap 7: keep audit!)
+}
+
+struct StepPrunePlan {
+    prune_idem:             bool = false,
+    prune_stream_retry_ack: bool = false,
+    prune_dag_cycle_check:  bool = false,
+    prune_credit_window:    bool = false,
+    prune_single_flight:    bool = false,
+    sf_requires_tenant_key: bool = true,
+    prune_mailbox_lock:     bool = false,
+    prune_read_acl:         bool = false,
+    keep_secret_pii_redact: bool = true,
+    keep_audit_coverage:    bool = true,
+}
+
+// Fail-closed 7-concern algebraic pruner enforcing ALL 7 Soundness Traps:
+//   Trap 1: `n_fx > 0` => NEVER prune `_idem` or drop stream outbox delivery (external `Fx` cannot replay or be dropped!).
+//   Trap 2: Arbitrary retries require FULL join-semilattice (`idem && comm && assoc`),
+//           blocking delayed-replay ABA & non-associative divergence; `@law::idempotent` alone requires strict internal FIFO `producer_seq`.
+//   Trap 3: `--topology=fused` NEVER prunes external HTTP `_idem`!
+//   Trap 4: Pure `decide` alone != read-only; prune single-writer mailbox ONLY when `n_ev == 0 && n_fx == 0`.
+//   Trap 5: `dag_acyclic` prunes runtime cycle checks, NOT `CreditWindow` on async/queued consumers
+//           (prune `CreditWindow` ONLY when `dag_acyclic && sync_zero_queue && pure_projection && n_fx == 0`).
+//   Trap 6: Under `POLICY_ROW_PRED` (or `#secret`/`#pii`), `SingleFlight` MUST key with `(tenant_id, roles_mask)`!
+//   Trap 7: `POLICY_ALWAYS_ALLOW && !has_secret_or_pii` folds read ACL to `0 ns`, NEVER bypassing `#secret`/`#pii`
+//           redaction or mutator `audit_coverage()`!
+pure fn compute_prune_plan(m: StepMeta) -> StepPrunePlan {
+    let read_only = m.n_ev == 0 && m.n_fx == 0;
+    let semilattice = m.has_idem_law && m.has_comm_law && m.has_assoc_law;
+    // Trap 1 + Trap 2 + Trap 3:
+    let internal_fifo_idem = !m.external_http && m.has_idem_law && m.fifo_producer_seq;
+    let prune_idem = read_only || (m.n_fx == 0 && (semilattice || internal_fifo_idem));
+    // Concern 2 (Retry / Ack / Fencing / Wire): NEVER prune when `n_fx > 0`!
+    let prune_stream = m.n_fx == 0;
+    // Concern 3 & 4 (DAG cycle check + Trap 5 CreditWindow):
+    let prune_cycle = m.dag_acyclic;
+    let prune_credit = m.dag_acyclic && m.sync_zero_queue && m.pure_projection && m.n_fx == 0;
+    // Concern 5 (Trap 6 SingleFlight tenant keying + fast pure RAM read pruning):
+    let sf_tenant = (m.policy_class != PRUNE_POLICY_ALLOW) || m.has_secret_or_pii;
+    let prune_sf = read_only && m.fast_ram_read;
+    // Concern 6 (Trap 4 single-writer mailbox lock):
+    let prune_mbox = read_only;
+    // Concern 7 (Trap 7 ACL constant-fold, independent of secret/PII redaction & mutator audit):
+    let prune_acl = (m.policy_class == PRUNE_POLICY_ALLOW) && !m.has_secret_or_pii;
+    let keep_audit = m.is_mutator || !read_only;
+
+    return StepPrunePlan {
+        prune_idem:             prune_idem,
+        prune_stream_retry_ack: prune_stream,
+        prune_dag_cycle_check:  prune_cycle,
+        prune_credit_window:    prune_credit,
+        prune_single_flight:    prune_sf,
+        sf_requires_tenant_key: sf_tenant,
+        prune_mailbox_lock:     prune_mbox,
+        prune_read_acl:         prune_acl,
+        keep_secret_pii_redact: true,
+        keep_audit_coverage:    keep_audit,
+    };
+}
+
+// Trap 6 helper: tenant-isolated `SingleFlight` key hash mixing `(base_key, tenant_id, roles_mask)` via BLAKE3.
+// Guarantees zero cross-tenant coalescing under `POLICY_ROW_PRED`!
+fn sf_tenant_key_hash(base_key: const u8[:], tenant_id: u64, roles_mask: u64) -> u64 {
+    var buf: u8[>..] = [];
+    buf.append("gfork.sf.tenant.v1\x00");
+    binary::write_u64le(buf, tenant_id);
+    binary::write_u64le(buf, roles_mask);
+    binary::write_u64le(buf, base_key.len as u64);
+    if base_key.len > 0 { buf.append(base_key); }
+    let dig = blake3::hash(buf[..]);
+    let h = binary::u64le(dig[..], 0);
+    return if h == 0 { 1 } else { h };
+}
+
+// Comptime/runtime DAG acyclicity check feeding `StepMeta.dag_acyclic` (0 ns at runtime when verified at Stage 2!).
+fn verify_flow_dag_acyclic(n_nodes: i64, edges_u: const i64[:], edges_v: const i64[:]) -> bool {
+    return ilp::dag_is_acyclic(n_nodes, edges_u, edges_v);
+}
+
+// Portable reversible little-endian POD binary codec for structs, unit/payload enums, fixed arrays,
+// and all numeric/bool primitives. Unsupported non-POD types compile-fail via `#assert false` (never hashed!).
+fn encode_pod<T>(v: const T&, out: u8[>..]&) {
+    const if is_struct<T> {
+        const for <FN, FA, FTy> in fields<T> {
+            encode_pod(v.FA, out);
+        }
+    } else const if is_array<T> {
+        assert(v.len >= 0 && v.len <= 4294967295);
+        binary::write_u32le(out, v.len as! u32);
+        for &e in v { encode_pod(e, out); }
+    } else const if is_enum<T> {
+        match v {
+            const for <VN, VV> in variants<T> {
+                VV p => {
+                    var tag: i64 = 0;
+                    var idx: i64 = 0;
+                    const for <VN2, VV2> in variants<T> {
+                        if VN2 == VN { tag = idx; }
+                        idx += 1;
+                    }
+                    assert(tag >= 0 && tag <= 65535);
+                    binary::write_u16le(out, tag as! u16);
+                    const for <FN, FA, FTy> in fields<VV> {
+                        encode_pod(p.FA, out);
+                    }
+                },
+            }
+        }
+    } else const if same<T, i64> {
+        binary::write_u64le(out, v as! u64);
+    } else const if same<T, u64> {
+        binary::write_u64le(out, v);
+    } else const if same<T, i32> {
+        binary::write_u32le(out, v as! u32);
+    } else const if same<T, u32> {
+        binary::write_u32le(out, v);
+    } else const if same<T, i16> {
+        binary::write_u16le(out, v as! u16);
+    } else const if same<T, u16> {
+        binary::write_u16le(out, v);
+    } else const if same<T, i8> {
+        out.push(v as! u8);
+    } else const if same<T, u8> {
+        out.push(v);
+    } else const if same<T, f64> {
+        binary::write_f64le(out, v);
+    } else const if same<T, f32> {
+        binary::write_f32le(out, v);
+    } else const if same<T, bool> {
+        out.push(if v { 1 as u8 } else { 0 as u8 });
+    } else {
+        #assert false, "flow::encode_pod: unsupported non-POD type";
+    }
+}
+
+fn decode_pod<T>(raw: const u8[:], pos: i64&, out: T&) -> bool {
+    if pos < 0 || pos > raw.len { return false; }
+    const if is_struct<T> {
+        const for <FN, FA, FTy> in fields<T> {
+            if !decode_pod(raw, pos, out.FA) { return false; }
+        }
+        return true;
+    } else const if is_array<T> {
+        if raw.len - pos < 4 { return false; }
+        let n = binary::u32le(raw, pos) as i64;
+        pos += 4;
+        if n != out.len { return false; }
+        for i in 0..out.len {
+            if !decode_pod(raw, pos, out[i]) { return false; }
+        }
+        return true;
+    } else const if is_enum<T> {
+        if raw.len - pos < 2 { return false; }
+        let tag = binary::u16le(raw, pos) as i64;
+        pos += 2;
+        var vi: i64 = 0;
+        const for <VN, VV> in variants<T> {
+            if vi == tag {
+                var val = default<VV>();
+                const for <FN, FA, FTy> in fields<VV> {
+                    if !decode_pod(raw, pos, val.FA) { return false; }
+                }
+                out = val;
+                return true;
+            }
+            vi += 1;
+        }
+        return false;
+    } else const if same<T, i64> {
+        if raw.len - pos < 8 { return false; }
+        out = binary::u64le(raw, pos) as! i64;
+        pos += 8;
+        return true;
+    } else const if same<T, u64> {
+        if raw.len - pos < 8 { return false; }
+        out = binary::u64le(raw, pos);
+        pos += 8;
+        return true;
+    } else const if same<T, i32> {
+        if raw.len - pos < 4 { return false; }
+        out = binary::u32le(raw, pos) as! i32;
+        pos += 4;
+        return true;
+    } else const if same<T, u32> {
+        if raw.len - pos < 4 { return false; }
+        out = binary::u32le(raw, pos);
+        pos += 4;
+        return true;
+    } else const if same<T, i16> {
+        if raw.len - pos < 2 { return false; }
+        out = binary::u16le(raw, pos) as! i16;
+        pos += 2;
+        return true;
+    } else const if same<T, u16> {
+        if raw.len - pos < 2 { return false; }
+        out = binary::u16le(raw, pos);
+        pos += 2;
+        return true;
+    } else const if same<T, i8> {
+        if raw.len - pos < 1 { return false; }
+        out = raw[pos] as! i8;
+        pos += 1;
+        return true;
+    } else const if same<T, u8> {
+        if raw.len - pos < 1 { return false; }
+        out = raw[pos];
+        pos += 1;
+        return true;
+    } else const if same<T, f64> {
+        if raw.len - pos < 8 { return false; }
+        out = binary::f64_of_bits(binary::u64le(raw, pos));
+        pos += 8;
+        return true;
+    } else const if same<T, f32> {
+        if raw.len - pos < 4 { return false; }
+        out = binary::f32_of_bits(binary::u32le(raw, pos));
+        pos += 4;
+        return true;
+    } else const if same<T, bool> {
+        if raw.len - pos < 1 { return false; }
+        let b = raw[pos];
+        if b > 1 { return false; }
+        out = b == 1;
+        pos += 1;
+        return true;
+    } else {
+        #assert false, "flow::decode_pod: unsupported non-POD type";
+        return false;
+    }
+}
+
+// Typed durable state commit layered atop Phase 41A/41B 1-LSN WAL (`commit_step_batch`) + `StepPrunePlan` +
+// `APP_TOPOLOGY` (`fused` vs `service|worker|learner`).
+//   - Validates `obj_id.len > 0` and valid `topology` fail-closed.
+//   - Encodes fixed POD state `S` and optional `Fx` via portable reversible LE binary codec into `STREAM_TABLE_ID = 61`.
+//   - Prunes `_flow_idem/` WAL frame ONLY when `plan.prune_idem == true` AND `has_fx == false` (Trap 1 double-guard!).
+//   - NEVER drops `fx` when `has_fx == true`!
+//   - Returns `(lsn, stream_off, applied, ok)`.
+fn commit_step_typed<S, Fx, D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                               part: gfork_stream::StreamPartition&,
+                               obj_id: const u8[:], idem_id: const u8[:],
+                               next_state: S, has_ev: bool,
+                               has_fx: bool, fx: Fx,
+                               plan: StepPrunePlan,
+                               topology: const u8[:] = "fused",
+                               visible_at_wall_ns: i64 = 0, prio: u8 = 0) -> u64, u64, bool, bool {
+    if obj_id.len == 0 { return 0, 0, false, false; }
+    let valid_topo = topology == "fused" || topology == "service" || topology == "worker" || topology == "learner";
+    if !valid_topo { return 0, 0, false, false; }
+    // Trap 4 / read-only fast path: zero WAL writes when `n_ev == 0 && n_fx == 0`!
+    if !has_ev && !has_fx {
+        return kv.global_lsn, part.next_offset, false, true;
+    }
+    var st_bytes: u8[>..] = [];
+    encode_pod(next_state, st_bytes);
+    var ob = FlowOutboxBatch {};
+    if has_fx {
+        var fx_bytes: u8[>..] = [];
+        // Topology-tagged wire envelope (`0x01` = fused in-proc, `0x02` = cluster `gfork_wire`).
+        fx_bytes.push(if topology == "fused" { 1 as u8 } else { 2 as u8 });
+        encode_pod(fx, fx_bytes);
+        outbox_batch_add(ob, fx_bytes[..], visible_at_wall_ns, prio);
+    }
+    // Fail-closed Trap 1 defense-in-depth: NEVER skip `_idem` if `has_fx` is true!
+    let skip_idem = plan.prune_idem && !has_fx;
+    return commit_step_batch(kv, core, dev, s, part, obj_id, idem_id, st_bytes[..], ob, FLOW_STATE_PREFIX, skip_idem);
+}
+
+fn load_state_typed<S, D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          obj_id: const u8[:], out_state: S&) -> bool, bool {
+    var raw: u8[>..] = [];
+    let found, ok = load_state(kv, core, dev, s, obj_id, raw);
+    if !ok || !found { return found, ok; }
+    var pos: i64 = 0;
+    if !decode_pod(raw[..], pos, out_state) || pos != raw.len { return false, false; }
+    return true, true;
+}
+
+pure fn p() -> app::Plugin {
+    return app::Plugin {
+        name:       "flow",
+        import_mod: "flow",
+    };
 }

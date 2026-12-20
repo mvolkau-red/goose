@@ -191,3 +191,76 @@ pure fn banach_certified_radius_up(rad_in: f64, gamma_eff_up: f64) -> f64, bool 
     if !is_finite_f64(rad_up) { return 0.0, false; }
     return rad_up, true;
 }
+
+// ---- Stage 42C Pre-Phase-43 IBP Interval Ops (Pure `f64_to_bits`, TinyCC `#check #run` Safe!) ----
+
+pure fn iv_sub(a: Iv, b: Iv) -> Iv {
+    if !iv_valid(a) || !iv_valid(b) { return iv_nan(); }
+    return Iv { lo: sub_dn(a.lo, b.hi), hi: sub_up(a.hi, b.lo) };
+}
+
+pure fn iv_mul(a: Iv, b: Iv) -> Iv {
+    if !iv_valid(a) || !iv_valid(b) { return iv_nan(); }
+    let l0 = mul_dn(a.lo, b.lo); let l1 = mul_dn(a.lo, b.hi);
+    let l2 = mul_dn(a.hi, b.lo); let l3 = mul_dn(a.hi, b.hi);
+    let h0 = mul_up(a.lo, b.lo); let h1 = mul_up(a.lo, b.hi);
+    let h2 = mul_up(a.hi, b.lo); let h3 = mul_up(a.hi, b.hi);
+    var lo = if l0 < l1 { l0 } else { l1 };
+    let lo2 = if l2 < l3 { l2 } else { l3 };
+    if lo2 < lo { lo = lo2; }
+    var hi = if h0 > h1 { h0 } else { h1 };
+    let hi2 = if h2 > h3 { h2 } else { h3 };
+    if hi2 > hi { hi = hi2; }
+    return Iv { lo: lo, hi: hi };
+}
+
+pure fn iv_relu(a: Iv) -> Iv {
+    if !iv_valid(a) { return iv_nan(); }
+    return Iv {
+        lo: if a.lo > 0.0 { a.lo } else { 0.0 },
+        hi: if a.hi > 0.0 { a.hi } else { 0.0 },
+    };
+}
+
+pure fn iv_dot(xs: const Iv[:], ws: const f64[:], bias: f64 = 0.0) -> Iv {
+    if xs.len != ws.len || !is_finite_f64(bias) { return iv_nan(); }
+    var acc = Iv { lo: bias, hi: bias };
+    for i in 0..xs.len {
+        if !iv_valid(xs[i]) || !is_finite_f64(ws[i]) { return iv_nan(); }
+        acc = iv_add(acc, iv_mul_const(xs[i], ws[i]));
+        if !iv_valid(acc) { return iv_nan(); }
+    }
+    return acc;
+}
+
+// Sound 2-layer ReLU MLP Interval Bound Propagation: `y = W2 * ReLU(W1 * x + b1) + b2`.
+// `w1` is row-major `[hid * in_dim]`, `w2` is row-major `[out_dim * hid]`.
+// Writes sound output enclosures into `out_y[0..out_dim]` atomically (never partially mutates `out_y` on failure);
+// returns `false` fail-closed on NaN/Inf/bad dims.
+// shortcut: stack-bounded `hid_d <= 64, out_d <= 64` for TinyCC `#check #run`; upgrade to dynamic buffer in Phase 43 if wider MLPs are verified.
+fn iv_mlp_bounds(xs: const Iv[:],
+                 w1: const f64[:], b1: const f64[:],
+                 w2: const f64[:], b2: const f64[:],
+                 out_y: Iv[:]) -> bool {
+    let in_d  = xs.len;
+    let hid_d = b1.len;
+    let out_d = b2.len;
+    if in_d <= 0 || hid_d <= 0 || hid_d > 64 || out_d <= 0 || out_d > 64 || out_y.len < out_d { return false; }
+    if w1.len != hid_d * in_d || w2.len != out_d * hid_d { return false; }
+    var h: Iv[64] = [Iv {}; 64];
+    for j in 0..hid_d {
+        let row = w1[j * in_d..(j + 1) * in_d];
+        let z = iv_dot(xs, row, b1[j]);
+        if !iv_valid(z) { return false; }
+        h[j] = iv_relu(z);
+    }
+    var tmp_y: Iv[64] = [Iv {}; 64];
+    for k in 0..out_d {
+        let row = w2[k * hid_d..(k + 1) * hid_d];
+        let yk = iv_dot(h[..hid_d], row, b2[k]);
+        if !iv_valid(yk) { return false; }
+        tmp_y[k] = yk;
+    }
+    for k in 0..out_d { out_y[k] = tmp_y[k]; }
+    return true;
+}

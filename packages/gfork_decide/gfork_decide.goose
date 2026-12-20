@@ -8,7 +8,7 @@
 //     `CancelCtx` + `@spec CircuitBreaker` + SSRF guard + Stage 40B `CRC`+`ACI` + mandatory `fallback`)!
 namespace gfork_decide;
 
-import time, blake3, binary, http_client, math;
+import time, blake3, binary, http_client, math, gfork_prism;
 #import spec, gpu;
 import gfork_opt from "../gfork_opt";
 import schema, client, tsearch, sim_model;
@@ -452,4 +452,29 @@ fn decide_score_ctx<Ctx>(dec: DecideHandle&, prompt: const u8[:], ctx: const Ctx
 {
     let _ = ctx;
     return decide_score(dec, prompt, lo, hi, fallback);
+}
+
+// ---- Stage 42C Pre-Phase-43 IMDP Choice Exporter (`#sm::machine` -> `gfork_prism` IMDP) ----
+// Exports empirical 3-outcome decision confusion counts `[accepted_ok, accepted_err, fallbacks]`
+// from `SimDecisionModel` (or live telemetry) directly into a `gfork_prism::MdpGraph` choice
+// with Clopper-Pearson / Hoeffding conformal probability intervals (`alpha` failure probability).
+fn decide_export_imdp_choice(m: gfork_prism::MdpGraph&, act_id: i32,
+                             dst_ok: u32, dst_err: u32, dst_fallback: u32,
+                             accepted_total: i64, accepted_errors: i64, fallbacks: i64,
+                             alpha: f64 = 0.05) -> bool {
+    if accepted_total < 0 || accepted_errors < 0 || fallbacks < 0 { return false; }
+    if accepted_errors > accepted_total { return false; }
+    if accepted_total == 0 && fallbacks == 0 { return false; }
+    let ok_cnt = accepted_total - accepted_errors;
+    if !(alpha > 0.0 && alpha < 1.0) { return false; }
+    let dsts: u32[3] = [dst_ok, dst_err, dst_fallback];
+    let counts: i64[3] = [ok_cnt, accepted_errors, fallbacks];
+    return gfork_prism::mdp_add_choice_empirical(m, act_id, dsts[..], counts[..], alpha);
+}
+
+fn decide_export_sim_imdp_choice(m: gfork_prism::MdpGraph&, act_id: i32,
+                                 dst_ok: u32, dst_err: u32, dst_fallback: u32,
+                                 sim_m: const SimDecisionModel&, alpha: f64 = 0.05) -> bool {
+    return decide_export_imdp_choice(m, act_id, dst_ok, dst_err, dst_fallback,
+                                     sim_m.accepted_total, sim_m.accepted_errors, sim_m.fallbacks, alpha);
 }
