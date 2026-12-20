@@ -79,66 +79,40 @@ let T_SUPSETEQ = 67; // \supseteq
 
 fn is_id_char(c: u8) -> bool { ascii::is_alpha(c) || ascii::is_digit(c) || c == '_' }
 
-// Unicode operators (UTF-8) and their token kinds.
+// Stage 42A: `.rodata` PtrHash tables (`UNI_OP_*`, `ASC_OP_*`, `BI_OP_*`, `ptr_fnv1a`, `ptr_slot`)
+// are generated at comptime in acyclic `pcal.goose`.
+
+// Unicode operators (UTF-8) via O(1) `.rodata` PtrHash (3-byte first, then 2-byte).
 fn uni_kind(i: i64) -> i64, i64 {
-    let s = src[i..];
-    if starts_with(s, "∧") { return T_AND, 3; }
-    if starts_with(s, "∨") { return T_OR, 3; }
-    if starts_with(s, "¬") { return T_NOT, 2; }
-    if starts_with(s, "∈") { return T_IN, 3; }
-    if starts_with(s, "∉") { return T_NOTIN, 3; }
-    if starts_with(s, "∪") { return T_CUP, 3; }
-    if starts_with(s, "∩") { return T_CAP, 3; }
-    if starts_with(s, "⊆") { return T_SUBEQ, 3; }
-    if starts_with(s, "↦") { return T_MAPSTO, 3; }
-    if starts_with(s, "→") { return T_ARROW, 3; }
-    if starts_with(s, "⇒") { return T_IMPLIES, 3; }
-    if starts_with(s, "⇔") { return T_EQUIV, 3; }
-    if starts_with(s, "≡") { return T_EQUIV, 3; }
-    if starts_with(s, "≠") { return T_NEQ, 3; }
-    if starts_with(s, "∃") { return T_EXISTS, 3; }
-    if starts_with(s, "∀") { return T_FORALL, 3; }
-    if starts_with(s, "□") { return T_BOX, 3; }
-    if starts_with(s, "◇") { return T_DIAMOND, 3; }
-    if starts_with(s, "∘") { return T_CIRC, 3; }
-    if starts_with(s, "≤") { return T_LE, 3; }
-    if starts_with(s, "≥") { return T_GE, 3; }
-    if starts_with(s, "≜") { return T_DEFEQ, 3; }
-    if starts_with(s, "×") { return T_TIMES, 2; }
-    if starts_with(s, "⟨") { return T_LA, 3; }
-    if starts_with(s, "⟩") { return T_RA, 3; }
-    if starts_with(s, "⊕") { return T_BAGADD, 3; }
-    if starts_with(s, "⊖") { return T_BAGSUB, 3; }
-    if starts_with(s, "⊑") { return T_SQSUBEQ, 3; }
-    if starts_with(s, "÷") { return T_DIV, 2; }
+    if i + 3 <= src.len {
+        let s3 = src[i..i + 3];
+        let h = ptr_fnv1a(s3);
+        let sl = ptr_slot(h, UNI_OP_PILOT[(h & 31) as i64]);
+        if UNI_OP_V1[sl] >= 0 && UNI_OP_KEY[sl] == s3 { return UNI_OP_V1[sl], UNI_OP_V2[sl]; }
+    }
+    if i + 2 <= src.len {
+        let s2 = src[i..i + 2];
+        let h = ptr_fnv1a(s2);
+        let sl = ptr_slot(h, UNI_OP_PILOT[(h & 31) as i64]);
+        if UNI_OP_V1[sl] >= 0 && UNI_OP_KEY[sl] == s2 { return UNI_OP_V1[sl], UNI_OP_V2[sl]; }
+    }
     return -1, 0;
 }
 
-// ASCII operators, longest first.
+// ASCII operators via O(1) `.rodata` PtrHash (3-byte first, then 2-byte, then 1-byte match).
 fn ascii_kind(i: i64) -> i64, i64 {
-    let s = src[i..];
-    if starts_with(s, "/\\") { return T_AND, 2; }
-    if starts_with(s, "\\/") { return T_OR, 2; }
-    if starts_with(s, "|->") { return T_MAPSTO, 3; }
-    if starts_with(s, "->") { return T_ARROW, 2; }
-    if starts_with(s, "=>") { return T_IMPLIES, 2; }
-    if starts_with(s, "<=>") { return T_EQUIV, 3; }
-    if starts_with(s, "~>") { return T_LEADSTO, 2; }
-    if starts_with(s, "[]") { return T_BOX, 2; }
-    if starts_with(s, "<-") { return T_LARROW, 2; }
-    if starts_with(s, "==") { return T_DEFEQ, 2; }
-    if starts_with(s, "/=") { return T_NEQ, 2; }
-    if starts_with(s, "<=") { return T_LE, 2; }
-    if starts_with(s, "=<") { return T_LE, 2; }
-    if starts_with(s, ">=") { return T_GE, 2; }
-    if starts_with(s, "<<") { return T_LA, 2; }
-    if starts_with(s, ">>") { return T_RA, 2; }
-    if starts_with(s, "<>") { return T_DIAMOND, 2; }
-    if starts_with(s, "..") { return T_DOTDOT, 2; }
-    if starts_with(s, ":>") { return T_COLONGT, 2; }
-    if starts_with(s, "@@") { return T_ATAT, 2; }
-    if starts_with(s, "(+)") { return T_BAGADD, 3; }
-    if starts_with(s, "(-)") { return T_BAGSUB, 3; }
+    if i + 3 <= src.len {
+        let s3 = src[i..i + 3];
+        let h = ptr_fnv1a(s3);
+        let sl = ptr_slot(h, ASC_OP_PILOT[(h & 31) as i64]);
+        if ASC_OP_V1[sl] >= 0 && ASC_OP_KEY[sl] == s3 { return ASC_OP_V1[sl], ASC_OP_V2[sl]; }
+    }
+    if i + 2 <= src.len {
+        let s2 = src[i..i + 2];
+        let h = ptr_fnv1a(s2);
+        let sl = ptr_slot(h, ASC_OP_PILOT[(h & 31) as i64]);
+        if ASC_OP_V1[sl] >= 0 && ASC_OP_KEY[sl] == s2 { return ASC_OP_V1[sl], ASC_OP_V2[sl]; }
+    }
     let c = src[i];
     let k = match c {
         '~' => T_NOT, '#' => T_NEQ, '=' => T_EQ, '<' => T_LT, '>' => T_GT,
@@ -148,6 +122,13 @@ fn ascii_kind(i: i64) -> i64, i64 {
         _ => -1,
     };
     return k, 1;
+}
+
+fn builtin_lookup(s: const u8[:]) -> i64, i64 {
+    let h = ptr_fnv1a(s);
+    let sl = ptr_slot(h, BI_OP_PILOT[(h & 31) as i64]);
+    if BI_OP_V1[sl] >= 0 && BI_OP_KEY[sl] == s { return BI_OP_V1[sl], BI_OP_V2[sl]; }
+    return -1, 0;
 }
 
 // Optional comment annotations:
@@ -435,8 +416,17 @@ fn lex(from: i64) {
         if ascii::is_digit(c) {
             let start = i;
             while i < src.len && ascii::is_digit(src[i]) { i += 1; }
-            let v, _ = parse_int(src[start..i]);
-            toks.push(Tok { k: T_NUM, line: line, col: col, a: v, b: 0 });
+            let lit = src[start..i];
+            let v, ok = parse_int(lit);
+            if !ok {
+                if lit == "9223372036854775808" {
+                    toks.push(Tok { k: T_NUM, line: line, col: col, a: TLA_I64_MIN, b: 1 });
+                } else {
+                    fail(line, str("integer literal out of 64-bit signed range: ", lit));
+                }
+            } else {
+                toks.push(Tok { k: T_NUM, line: line, col: col, a: v, b: 0 });
+            }
             continue;
         }
         if c == '_' && toks.len > 0 && toks[toks.len - 1].k == T_RB {
@@ -644,6 +634,7 @@ struct Node { k: i64, a: i64 = 0, b: i64 = 0, c: i64 = 0, kid: i64 = 0, n: i64 =
 var nodes: Node[>..] = [];
 var kids: i64[>..] = [];
 var pstk: i64[>..<] = [];   // the parser's child list stack (balanced)
+var rec_stk: i64[>..<] = []; // mark stack for `LET RECURSIVE` declarations in parse_prefix
 
 fn node(k: i64, a: i64, b: i64, line: i64) -> i64 {
     nodes.push(Node { k: k, a: a, b: b, line: line, .. });
@@ -695,7 +686,7 @@ recursive fn clone(n: i64) -> i64 {
     return r;
 }
 
-struct Def { name: i64, p0: i64, np: i64, body: i64, sf: i64 = 0, has_ho: bool = false, ins: i64 = -1 }
+struct Def { name: i64, p0: i64, np: i64, body: i64, sf: i64 = 0, has_ho: bool = false, ins: i64 = -1, is_rec: bool = false }
 var defs: Def[>..] = [];        // resolved definitions, one copy per instance
 var params: i64[>..] = [];
 var var_names: i64[>..] = [];   // the root module's variables: the state
@@ -1059,7 +1050,14 @@ recursive fn parse_prefix() -> i64 {
         return node_kids(if k == T_AND { N_AND } else { N_OR }, 0, mark, ln);
     }
     if k == T_NOT { pos += 1; return node(N_NOT, parse_expr(4), 0, ln); }
-    if k == T_MINUS { pos += 1; return node(N_MINUS, node(N_NUM, mk_int(0), 0, ln), parse_expr(12), ln); }
+    if k == T_MINUS {
+        pos += 1;
+        if kind() == T_NUM && toks[pos].b == 1 {
+            pos += 1;
+            return node(N_NUM, mk_int(TLA_I64_MIN), 0, ln);
+        }
+        return node(N_MINUS, node(N_NUM, mk_int(0), 0, ln), parse_expr(12), ln);
+    }
     if k == T_EXISTS || k == T_FORALL {
         pos += 1;
         let mark = pstk.len;
@@ -1137,11 +1135,30 @@ recursive fn parse_prefix() -> i64 {
         if is_kw("ENABLED") { pos += 1; return node(N_ENABLED, parse_expr(4), 0, ln); }
         if is_kw("SUBSET") { pos += 1; return node(N_SUBSET, parse_expr(14), 0, ln); }
         if is_kw("LET") {
-            // LET d == e | f(x, y) == e ... IN body: expanded where used (resolve)
+            // LET [RECURSIVE F(_), ...] d == e | f(x, y) == e ... IN body
             pos += 1;
             let mark = pstk.len;
+            let rmark = rec_stk.len;
             loop {
                 if is_kw("IN") { pos += 1; break; }
+                if is_kw("RECURSIVE") {
+                    pos += 1;
+                    loop {
+                        rec_stk.push(ident());
+                        if kind() == T_LP {
+                            pos += 1;
+                            var pdep: i64 = 1;
+                            while pdep > 0 && kind() != T_EOF {
+                                if kind() == T_LP { pdep += 1; }
+                                else if kind() == T_RP { pdep -= 1; }
+                                pos += 1;
+                            }
+                        }
+                        if kind() != T_COMMA { break; }
+                        pos += 1;
+                    }
+                    continue;
+                }
                 let dln = line();
                 let nm = ident();
                 let pmark = pstk.len;
@@ -1164,8 +1181,10 @@ recursive fn parse_prefix() -> i64 {
                 let body = parse_expr(0);
                 let ld = node_kids(N_LETDEF, nm, pmark, dln);
                 nodes[ld].b = body;
+                for ri in rmark..rec_stk.len { if rec_stk[ri] == nm { nodes[ld].c = 1; break; } }
                 pstk.push(ld);
             }
+            rec_stk.resize(rmark);
             return node_kids(N_LET, parse_expr(0), mark, ln);
         }
         if is_kw("LAMBDA") {
@@ -1264,7 +1283,11 @@ recursive fn parse_primary() -> i64 {
     let t = toks[pos];
     let k = kind();
     let ln = t.line;
-    if k == T_NUM { pos += 1; return node(N_NUM, mk_int(t.a), 0, ln); }
+    if k == T_NUM {
+        if t.b == 1 { fail(ln, "integer literal out of 64-bit signed range: 9223372036854775808"); }
+        pos += 1;
+        return node(N_NUM, mk_int(t.a), 0, ln);
+    }
     if k == T_STR { pos += 1; return node(N_CONSTV, mk_str(src[t.a..t.b]), 0, ln); }
     if k == T_LP { pos += 1; let e = parse_expr(0); expect(T_RP, ")"); return e; }
     if k == T_LA {
@@ -1649,8 +1672,10 @@ recursive fn resolve_var(n: i64, nm: i64) -> bool {
     return true;
 }
 
-struct LetEnt { name: i64, ld: i64, busy: bool }
-var lets: LetEnt[>..] = [];       // the LET definitions in scope while resolving a body: templates, never resolved themselves
+struct LetEnt { name: i64, ld: i64, busy: bool, lifted_def: i64 = -1, cap0: i64 = 0, cap_n: i64 = 0 }
+var lets: LetEnt[>..] = [];       // the LET definitions in scope while resolving a body
+var let_caps: i64[>..] = [];      // captured outer local names for lifted `LET RECURSIVE` defs
+var let_cap_slots: i64[>..] = []; // exact `scope` slot index of each captured local (immune to shadowing!)
 
 // Unified AST substitution stack for LET templates, higher-order operator params
 // (including LAMBDA beta-reduction), and parameterized INSTANCE call-site expansion.
@@ -1729,6 +1754,11 @@ recursive fn subst_ast(n: i64, s0: i64, sn: i64, mask: u64) -> i64 {
     if k == N_LET {
         let mark = pstk.len;
         var m2 = mask;
+        // Pre-clear all `LET RECURSIVE` sibling names so forward mutual calls cannot be captured.
+        for j in 0..nd.n {
+            let d = kid(n, j);
+            if nodes[d].c == 1 { m2 = sub_clear(m2, s0, sn, nodes[d].a); }
+        }
         for i in 0..nd.n {
             let d = kid(n, i);
             var md = m2;
@@ -1737,6 +1767,7 @@ recursive fn subst_ast(n: i64, s0: i64, sn: i64, mask: u64) -> i64 {
             let dbody = subst_ast(nodes[d].b, s0, sn, md);
             let nd2 = node_kids(N_LETDEF, nodes[d].a, pmark, nodes[d].line);
             nodes[nd2].b = dbody;
+            nodes[nd2].c = nodes[d].c;
             pstk.push(nd2);
             m2 = sub_clear(m2, s0, sn, nodes[d].a);
         }
@@ -1776,7 +1807,7 @@ recursive fn subst_ast(n: i64, s0: i64, sn: i64, mask: u64) -> i64 {
             }
         }
     }
-    var a = if a_ref(n) { subst_ast(nd.a, s0, sn, mask) } else { nd.a };
+    let a = if a_ref(n) { subst_ast(nd.a, s0, sn, mask) } else { nd.a };
     let b = if b_ref(k) { subst_ast(nd.b, s0, sn, mask) } else { nd.b };
     let c = if k == N_IF || (k == N_INSTREF && nd.c > 0) { subst_ast(nd.c, s0, sn, mask) } else { nd.c };
     let r = node_kids(k, a, mark, nd.line);
@@ -1860,6 +1891,11 @@ recursive fn expand_mod_body(n: i64, m: i64, sh0: i64, depth: i64) -> i64 {
     }
     if k == N_LET {
         let sh_save = emb_sh.len;
+        // Pre-push all `LET RECURSIVE` sibling names so forward mutual calls cannot be captured.
+        for j in 0..nd.n {
+            let d = kid(n, j);
+            if nodes[d].c == 1 { emb_sh.push(nodes[d].a); }
+        }
         for i in 0..nd.n {
             let d = kid(n, i);
             let d_save = emb_sh.len;
@@ -1950,9 +1986,78 @@ recursive fn resolve(n: i64) {
     let k = nodes[n].k;
     if k == N_LET {
         let mark = lets.len;
-        for i in 0..nodes[n].n { let ld = kid(n, i); lets.push(LetEnt { name: nodes[ld].a, ld: ld, busy: false }); }
+        let cap_mark = let_caps.len;
+        // Stage 42A: Lambda-lift `LET RECURSIVE` definitions into synthetic `defs[]`, prepending
+        // any enclosing De-Bruijn locals (`scope[sbase..scope.len)`) so recursive & mutually
+        // recursive calls execute natively in BOTH `interp.goose` and `tla2goose.goose`!
+        let cap_start = cap_mark;
+        var cap_cnt: i64 = 0;
+        var has_rec = false;
+        for i in 0..nodes[n].n { if nodes[kid(n, i)].c == 1 { has_rec = true; break; } }
+        if has_rec {
+            for si in sbase..scope.len {
+                let snm = scope[si];
+                if snm < 0 { continue; }
+                // Capture innermost binding of each name PLUS any slot still referenced by an outer `LET RECURSIVE`.
+                var shadowed = false;
+                for sj in si + 1..scope.len { if scope[sj] == snm { shadowed = true; break; } }
+                var needed_outer = false;
+                if shadowed {
+                    for ok in 0..cap_start { if let_cap_slots[ok] == si { needed_outer = true; break; } }
+                }
+                if !shadowed || needed_outer { let_caps.push(snm); let_cap_slots.push(si); cap_cnt += 1; }
+            }
+        }
+        let lifted_start = defs.len;
+        for i in 0..nodes[n].n {
+            let ld = kid(n, i);
+            if nodes[ld].c == 1 {
+                let d_idx = defs.len;
+                let p0 = params.len;
+                for ci in 0..cap_cnt { params.push(let_caps[cap_start + ci]); }
+                for pi in 0..nodes[ld].n { params.push(kid(ld, pi)); }
+                let syn_nm = name_id_str(str("__letrec_", d_idx, "_", name_text(nodes[ld].a)));
+                defs.push(Def { name: syn_nm, p0: p0, np: cap_cnt + nodes[ld].n, body: clone(nodes[ld].b), ins: cinst, is_rec: true });
+                lets.push(LetEnt { name: nodes[ld].a, ld: ld, busy: false, lifted_def: d_idx, cap0: cap_start, cap_n: cap_cnt });
+            } else {
+                lets.push(LetEnt { name: nodes[ld].a, ld: ld, busy: false });
+            }
+        }
+        // Snapshot `lifted_end` before resolving so nested `LET RECURSIVE` inside a body is not re-resolved.
+        let lifted_end = defs.len;
+        // Resolve every lifted recursive body with all recursive siblings in `lets` (supports mutual recursion!).
+        // Remap ALL active `let_cap_slots` (both this LET and any enclosing LET RECURSIVEs) whose saved slot
+        // matches a captured slot so nested `LET RECURSIVE` calling outer `LET RECURSIVE` is 100% shadowing-safe!
+        for d_idx in lifted_start..lifted_end {
+            let sc_save = scope.len;
+            let sb_save = sbase;
+            let pt_save = param_top;
+            let nslots = let_cap_slots.len;
+            let cs_mark = pstk.len;
+            for k in 0..nslots { pstk.push(let_cap_slots[k]); }
+            sbase = scope.len;
+            for pi in 0..defs[d_idx].np { scope.push(params[defs[d_idx].p0 + pi]); }
+            param_top = scope.len;
+            for k in 0..nslots {
+                let saved_slot = pstk[cs_mark + k];
+                for ci in 0..cap_cnt {
+                    if pstk[cs_mark + cap_start + ci] == saved_slot {
+                        let_cap_slots[k] = sbase + ci;
+                        break;
+                    }
+                }
+            }
+            resolve(defs[d_idx].body);
+            for k in 0..nslots { let_cap_slots[k] = pstk[cs_mark + k]; }
+            pstk.resize(cs_mark);
+            scope.resize(sc_save);
+            sbase = sb_save;
+            param_top = pt_save;
+        }
         resolve(nodes[n].a);
         lets.resize(mark);
+        let_caps.resize(cap_mark);
+        let_cap_slots.resize(cap_mark);
         nodes[n] = nodes[nodes[n].a];
         return;
     }
@@ -1961,6 +2066,26 @@ recursive fn resolve(n: i64) {
         var li = lets.len - 1;
         while li >= 0 && (lets[li].busy || lets[li].name != nm || nodes[lets[li].ld].n != 0) { li -= 1; }
         if li >= 0 {
+            if lets[li].lifted_def >= 0 {
+                let d_idx = lets[li].lifted_def;
+                let cn = lets[li].cap_n;
+                if cn == 0 {
+                    nodes[n].k = N_DEF;
+                    nodes[n].a = d_idx;
+                } else {
+                    let amark = pstk.len;
+                    for ci in 0..cn {
+                        let cnm = let_caps[lets[li].cap0 + ci];
+                        let cslot = let_cap_slots[lets[li].cap0 + ci];
+                        let ch = if cslot >= sbase && cslot < scope.len { scope.len - 1 - cslot } else { hops_to(cnm) };
+                        if ch < 0 { fail(nodes[n].line, str("LET RECURSIVE captured local out of scope: ", name_text(cnm))); }
+                        pstk.push(node(N_BOUND, cnm, ch, nodes[n].line));
+                    }
+                    let ap = node_kids(N_APPLY, d_idx, amark, nodes[n].line);
+                    nodes[n] = nodes[ap];
+                }
+                return;
+            }
             lets[li].busy = true;
             let cl = clone(nodes[lets[li].ld].b);
             resolve(cl);
@@ -1991,6 +2116,26 @@ recursive fn resolve(n: i64) {
             var li = lets.len - 1;
             while li >= 0 && (lets[li].busy || lets[li].name != nm0 || nodes[lets[li].ld].n != nodes[n].n) { li -= 1; }
             if li >= 0 {
+                if lets[li].lifted_def >= 0 {
+                    let d_idx = lets[li].lifted_def;
+                    let cn = lets[li].cap_n;
+                    let amark = pstk.len;
+                    for ci in 0..cn {
+                        let cnm = let_caps[lets[li].cap0 + ci];
+                        let cslot = let_cap_slots[lets[li].cap0 + ci];
+                        let ch = if cslot >= sbase && cslot < scope.len { scope.len - 1 - cslot } else { hops_to(cnm) };
+                        if ch < 0 { fail(nodes[n].line, str("LET RECURSIVE captured local out of scope: ", name_text(cnm))); }
+                        pstk.push(node(N_BOUND, cnm, ch, nodes[n].line));
+                    }
+                    for ai in 0..nodes[n].n {
+                        let an = kid(n, ai);
+                        resolve(an);
+                        pstk.push(an);
+                    }
+                    let ap = node_kids(N_APPLY, d_idx, amark, nodes[n].line);
+                    nodes[n] = nodes[ap];
+                    return;
+                }
                 let ld = lets[li].ld;
                 let np = nodes[ld].n;
                 let s0 = sub_k.len;
@@ -2088,31 +2233,8 @@ recursive fn resolve(n: i64) {
             is_ext_ref = true;
         } else if def_in(ins, nm) < 0 {
             let s = name_text(nm);
-            let b = if s == "Cardinality" { B_CARD } else if s == "ToString" { B_TOSTRING }
-                else if s == "Len" { B_LEN } else if s == "Append" { B_APPEND }
-                else if s == "Head" { B_HEAD } else if s == "Tail" { B_TAIL }
-                else if s == "SubSeq" { B_SUBSEQ } else if s == "SelectSeq" { B_SELECTSEQ }
-                else if s == "IsFiniteSet" { B_ISFINITESET } else if s == "Permutations" { B_PERMUTATIONS }
-                else if s == "SortSeq" { B_SORTSEQ } else if s == "Print" { B_PRINT }
-                else if s == "PrintT" { B_PRINTT } else if s == "Assert" { B_ASSERT }
-                else if s == "RandomElement" { B_RANDOMELEM }
-                else if s == "IsABag" { B_ISABAG } else if s == "BagToSet" { B_BAGTOS }
-                else if s == "SetToBag" { B_STOBAG } else if s == "BagIn" { B_BAGIN }
-                else if s == "CopiesIn" { B_COPIESIN } else if s == "BagCardinality" { B_BAGCARD }
-                else if s == "BagUnion" { B_BAGUNION } else if s == "SubBag" { B_SUBBAG }
-                else if s == "Max" { B_MAX } else if s == "Min" { B_MIN } else if s == "Sum" { B_SUM }
-                else if s == "FoldSet" { B_FOLDSET } else if s == "Front" { B_FRONT } else if s == "Last" { B_LAST }
-                else if s == "Cons" { B_CONS } else if s == "Reverse" { B_REVERSE }
-                else if s == "Range" { B_RANGE } else if s == "ToSet" { B_TOSET }
-                else if s == "RemoveAt" { B_REMOVEAT } else if s == "InsertAt" { B_INSERTAT }
-                else if s == "FoldLeft" { B_FOLDLEFT } else if s == "FoldRight" { B_FOLDRIGHT }
-                else if s == "Restrict" { B_RESTRICT } else if s == "IsInjective" { B_ISINJECTIVE }
-                else if s == "Seq" { 0 } else { -1 };
+            let b, want = builtin_lookup(s);
             if b >= 0 {
-                let want: i64 = if b == B_SUBSEQ || b == B_FOLDSET || b == B_INSERTAT || b == B_FOLDLEFT || b == B_FOLDRIGHT { 3 }
-                    else if b == B_APPEND || b == B_SELECTSEQ || b == B_SORTSEQ || b == B_PRINT || b == B_ASSERT
-                         || b == B_BAGIN || b == B_COPIESIN || b == B_CONS || b == B_REMOVEAT || b == B_RESTRICT { 2 }
-                    else { 1 };
                 if nodes[n].n != want { fail(nodes[n].line, str(s, " takes ", want, " argument(s)")); }
                 if b == 0 { nodes[n].k = N_SEQSET; nodes[n].a = kid(n, 0); return; }
                 // Higher-order built-ins may pass an operator name as their callback argument.
@@ -2490,11 +2612,7 @@ recursive fn has_temporal_top(n: i64) -> bool {
 }
 
 // A name that is not in the source: the text is appended to it and interned.
-fn synth_name(text: const u8[:]) -> i64 {
-    let a = src.len;
-    src.append(text);
-    return name_id(a, src.len);
-}
+fn synth_name(text: const u8[:]) -> i64 { return name_id_str(text); }
 
 // The module a node of the source belongs to (the file stem), for TLC's wording of a refinement failure.
 fn module_of_line(line: i64) -> const u8[:] {

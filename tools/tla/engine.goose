@@ -586,6 +586,8 @@ recursive fn flush_emit_batch() {
 
 // Owner-sharded distributed BFS state (active inside shard_worker when workers > 1 and all slots are raw).
 const SHARD_BATCH: i64 = 64;
+const SHARD_PAR_ROOT: u32 = 4294967295;
+const SHARD_PAR_OVF: u32 = 4294967294;
 var sharded_mode = false;
 var shard_wid: i64 = 0;
 var shard_nw: i64 = 0;
@@ -597,17 +599,26 @@ var shard_recv: i64 = 0;
 var shard_cur_depth: i64 = 0;
 var shard_max_depth: i64 = 0;
 var sdepth: u32[>..] = [];
+var shard_vio_parent: u32 = SHARD_PAR_ROOT;
+
+pure fn shard_pack_par(wid: i64, idx: i64) -> u32 {
+    if wid < 0 || wid >= 63 || idx < 0 || idx >= 67108864 { return SHARD_PAR_OVF; }
+    return ((wid as! u32) << 26) | (idx as! u32);
+}
+pure fn shard_par_wid(p: u32) -> i64 { return p >> 26; }
+pure fn shard_par_idx(p: u32) -> i64 { return p & 67108863; }
 
 struct ShardInit { nw: i64, peers: i64[] }
 struct ShardMsg { kind: i64, count: i64, words: u32[] }
 struct ShardReport { wid: i64, kind: i64, gen: i64, distinct: i64, max_depth: i64,
-                     sent: i64, recv: i64, some_hit: u64, vio_kind: i64, vio_rule: i64, vstate: u32[] }
+                     sent: i64, recv: i64, some_hit: u64, vio_kind: i64, vio_rule: i64,
+                     vio_parent: u32, vstate: u32[] }
 
 fn shard_flush_peer(ow: i64) {
     #if TARGET_OS != "wasi" {
         let cnt = shard_out_cnt[ow];
         if cnt == 0 { return; }
-        let stride = 3 + nv;
+        let stride = 4 + nv;
         let base = ow * SHARD_BATCH * stride;
         let _ = mput(shard_peers[ow], ShardMsg {
             kind: 0, count: cnt, words: shard_out_buf[base..base + cnt * stride]
@@ -619,14 +630,15 @@ fn shard_flush_peer(ow: i64) {
     }
 }
 
-fn shard_route(ow: i64, fp: u64, d: i64) {
-    let stride = 3 + nv;
+fn shard_route(ow: i64, fp: u64, d: i64, par: u32) {
+    let stride = 4 + nv;
     let c = shard_out_cnt[ow];
     let base = (ow * SHARD_BATCH + c) * stride;
     shard_out_buf[base] = (fp & 4294967295) as! u32;
     shard_out_buf[base + 1] = (fp >> 32) as! u32;
     shard_out_buf[base + 2] = d as! u32;
-    for v in 0..nv { shard_out_buf[base + 3 + v] = nxt[v] as! u32; }
+    shard_out_buf[base + 3] = par;
+    for v in 0..nv { shard_out_buf[base + 4 + v] = nxt[v] as! u32; }
     shard_out_cnt[ow] = c + 1;
     if c + 1 >= SHARD_BATCH { shard_flush_peer(ow); }
 }
@@ -658,23 +670,24 @@ recursive fn emit() {
     if sharded_mode {
         let ow = shard_owner(fp, shard_nw);
         let nd = shard_cur_depth + 1;
+        let cur_par = shard_pack_par(shard_wid, cur_index);
         var is_new = false;
         if ow == shard_wid {
             let seen = if use_exact { exact_probe_or_add(wseen, wseen_n, fp, nxt, nstates) } else { fps_add(wseen, wseen_n, fp) };
             if !seen {
                 let d = failing_invariant();
-                if d >= 0 { record_violation(1, d, true); return; }
+                if d >= 0 { shard_vio_parent = cur_par; record_violation(1, d, true); return; }
                 is_new = true;
             }
         }
         if !initmode {
             let dp = hook_prop();
-            if dp >= 0 { record_violation(2, dp, true); return; }
+            if dp >= 0 { shard_vio_parent = cur_par; record_violation(2, dp, true); return; }
         }
         if ow == shard_wid {
-            if is_new { pack_push(nxt); sdepth.push(nd as! u32); nstates += 1; }
+            if is_new { pack_push(nxt); sdepth.push(nd as! u32); parent.push(cur_par); nstates += 1; }
         } else {
-            shard_route(ow, fp, nd);
+            shard_route(ow, fp, nd, cur_par);
         }
         return;
     }
@@ -1310,36 +1323,33 @@ fn emit_verdict_and_exit(pass: bool, rule: const u8[:], msg: const u8[:], code: 
     if code != 0 { exit(code); }
 }
 
-// The path from an initial state to `last` (or nothing for -1); st, when
-// given, is the successor the violation is about.
-fn trace_and_exit(last: i64, rule_id: const u8[:], what: const u8[:], st: i64[:]) {
-    var chain: i64[>..] = [];
-    var s = last;
-    while s >= 0 {
-        chain.push(s);
-        let p = parent[s] as i64;
-        s = if p == 4294967295 { -1 } else { p };
-    }
-    let total = chain.len + (if st.len > 0 { 1 } else { 0 });
+// Emits a pre-collected reverse-order state chain (`chain_rows`: `n_chain * nv` unpacked u32 words,
+// index `n_chain - 1` = initial state, `0` = immediate parent of `st`) in text, JSON/SARIF, and `--emit-test`.
+fn finish_trace_rows(chain_rows: const u32[:], n_chain: i64, rule_id: const u8[:], what: const u8[:], st: i64[:]) {
+    let total = n_chain + (if st.len > 0 { 1 } else { 0 });
     if output_format == 0 {
         print("Error: ", what);
         print("The behavior up to this point is (", total, " states):");
-        var i = chain.len - 1;
-        while i >= 0 { print("State ", chain.len - i, ":"); print_state(chain[i]); i -= 1; }
+        var i = n_chain - 1;
+        while i >= 0 {
+            var row: i64[>..] = [];
+            for v in 0..nv { row.push(chain_rows[i * nv + v]); }
+            print("State ", n_chain - i, ":");
+            print_vars(row);
+            i -= 1;
+        }
         if st.len > 0 {
             print("State ", total, ":");
             print_vars(st);
         }
     } else {
         verdict_trace_json.clear();
-        var k = chain.len - 1;
+        var k = n_chain - 1;
         var step_no: i64 = 1;
         while k >= 0 {
             if step_no > 1 { verdict_trace_json.push(','); }
-            var u: u32[>..] = [];
-            unpack_into(chain[k], 1, u);
             var row: i64[>..] = [];
-            for v in 0..nv { row.push(u[v]); }
+            for v in 0..nv { row.push(chain_rows[k * nv + v]); }
             append_state_json_obj(verdict_trace_json, step_no, row);
             step_no += 1;
             k -= 1;
@@ -1364,13 +1374,11 @@ fn trace_and_exit(last: i64, rule_id: const u8[:], what: const u8[:], st: i64[:]
             }
             replay.append("\");\n");
         }
-        var k = chain.len - 1;
+        var k = n_chain - 1;
         var step_no: i64 = 1;
         while k >= 0 {
-            var u: u32[>..] = [];
-            unpack_into(chain[k], 1, u);
             var row: i64[>..] = [];
-            for v in 0..nv { row.push(u[v]); }
+            for v in 0..nv { row.push(chain_rows[k * nv + v]); }
             emit_replay_row("State", "state", step_no, row);
             step_no += 1;
             k -= 1;
@@ -1383,6 +1391,24 @@ fn trace_and_exit(last: i64, rule_id: const u8[:], what: const u8[:], st: i64[:]
     stop_workers();
     if output_format == 0 { print(generated, " states generated, ", nstates, " distinct states found."); }
     emit_verdict_and_exit(false, rule_id, what, 12);
+}
+
+// The path from an initial state to `last` (or nothing for -1); st, when
+// given, is the successor the violation is about.
+fn trace_and_exit(last: i64, rule_id: const u8[:], what: const u8[:], st: i64[:]) {
+    var chain_rows: u32[>..] = [];
+    var n_chain: i64 = 0;
+    var s = last;
+    var u: u32[>..] = [];
+    while s >= 0 {
+        u.clear();
+        unpack_into(s, 1, u);
+        for v in 0..nv { chain_rows.push(u[v]); }
+        n_chain += 1;
+        let p = parent[s] as i64;
+        s = if p == 4294967295 { -1 } else { p };
+    }
+    finish_trace_rows(chain_rows[..], n_chain, rule_id, what, st);
 }
 
 fn stop_workers() {
@@ -1493,7 +1519,7 @@ var t_init: f64 = 0.0;   // when the initial states were done
 var t_end: f64 = 0.0;    // when the last level was done
 
 fn shard_ingest(msg: ShardMsg&) {
-    let stride = 3 + nv;
+    let stride = 4 + nv;
     for i in 0..msg.count {
         if i + 16 < msg.count && wseen.len > 0 {
             let pbase = (i + 16) * stride;
@@ -1504,13 +1530,15 @@ fn shard_ingest(msg: ShardMsg&) {
         let base = i * stride;
         let fp: u64 = msg.words[base] | ((msg.words[base + 1] as u64) << 32);
         let d = msg.words[base + 2];
-        for v in 0..nv { nxt[v] = msg.words[base + 3 + v]; }
+        let par = msg.words[base + 3];
+        for v in 0..nv { nxt[v] = msg.words[base + 4 + v]; }
         let seen = if use_exact { exact_probe_or_add(wseen, wseen_n, fp, nxt, nstates) } else { fps_add(wseen, wseen_n, fp) };
         if !seen {
             let bad = failing_invariant();
-            if bad >= 0 { record_violation(1, bad, true); return; }
+            if bad >= 0 { shard_vio_parent = par; record_violation(1, bad, true); return; }
             pack_push(nxt);
             sdepth.push(d);
+            parent.push(par);
             nstates += 1;
         }
     }
@@ -1522,7 +1550,22 @@ fn shard_send_report(kind: i64) {
     for x in vio_state { vs.push(x as! u32); }
     let _ = mput(-1, ShardReport {
         wid: shard_wid, kind: kind, gen: wgen, distinct: nstates, max_depth: shard_max_depth,
-        sent: shard_sent, recv: shard_recv, some_hit: sometimes_hit, vio_kind: vio_kind, vio_rule: vio_rule, vstate: copy(vs)
+        sent: shard_sent, recv: shard_recv, some_hit: sometimes_hit, vio_kind: vio_kind, vio_rule: vio_rule,
+        vio_parent: shard_vio_parent, vstate: copy(vs)
+    });
+}
+
+fn shard_reply_parent(idx: i64) {
+    var row: u32[>..] = [];
+    var par: u32 = SHARD_PAR_OVF;
+    if idx >= 0 && idx < nstates && idx < parent.len {
+        unpack_into(idx, 1, row);
+        par = parent[idx];
+    }
+    let _ = mput(-1, ShardReport {
+        wid: shard_wid, kind: 3, gen: wgen, distinct: nstates, max_depth: shard_max_depth,
+        sent: shard_sent, recv: shard_recv, some_hit: sometimes_hit, vio_kind: 0, vio_rule: 0,
+        vio_parent: par, vstate: copy(row)
     });
 }
 
@@ -1531,6 +1574,7 @@ fn shard_wait_stop() {
     loop {
         let m2 = mget<ShardMsg>();
         if m2.kind == 2 { return; }
+        if m2.kind == 3 { shard_reply_parent(m2.count); }
     }
 }
 
@@ -1541,13 +1585,14 @@ thread_fn shard_worker(wid: i64) {
     shard_nw = si.nw;
     shard_peers.clear();
     for p in si.peers { shard_peers.push(p); }
-    let stride = 3 + nv;
+    let stride = 4 + nv;
     shard_out_cnt.clear();
     shard_out_cnt.resize(shard_nw, 0);
     shard_out_buf.clear();
     shard_out_buf.resize(shard_nw * SHARD_BATCH * stride, 0);
     sts.clear();
     sdepth.clear();
+    parent.clear();
     wseen.clear();
     wseen_n = 0;
     nstates = 0;
@@ -1556,6 +1601,7 @@ thread_fn shard_worker(wid: i64) {
     shard_recv = 0;
     shard_max_depth = 0;
     vio_kind = 0;
+    shard_vio_parent = SHARD_PAR_ROOT;
 
     var qhead: i64 = 0;
     var pending_probe = false;
@@ -1564,6 +1610,7 @@ thread_fn shard_worker(wid: i64) {
     // Processes one ShardMsg; returns 2 on stop, 1 on violation, 0 to continue.
     fn handle_shard_msg(msg: const ShardMsg&) -> i64 {
         if msg.kind == 2 { return 2; }
+        if msg.kind == 3 { shard_reply_parent(msg.count); return 0; }
         if msg.kind == 1 { pending_probe = true; return 0; }
         shard_recv += msg.count;
         shard_ingest(msg);
@@ -1598,6 +1645,7 @@ thread_fn shard_worker(wid: i64) {
                 if check_deadlock && nsucc == 0 {
                     vio_kind = 3;
                     vio_rule = -1;
+                    shard_vio_parent = if cur_index < parent.len { parent[cur_index] } else { SHARD_PAR_ROOT };
                     vio_state.clear();
                     for v in 0..nv { vio_state.push(cur[v]); }
                     break;
@@ -1679,7 +1727,7 @@ fn search_sharded(workers: i64, init_gen: i64) {
         let _ = mput(peers[w], ShardInit { nw: workers, peers: copy(peers) });
     }
     // Batch initial states per owning shard (`SHARD_BATCH`) instead of N individual 1-state messages.
-    let stride = 3 + nv;
+    let stride = 4 + nv;
     var b_cnt: i64[>..] = [];
     b_cnt.resize(workers, 0);
     var b_buf: u32[>..] = [];
@@ -1694,7 +1742,8 @@ fn search_sharded(workers: i64, init_gen: i64) {
         b_buf[base] = (fp & 4294967295) as! u32;
         b_buf[base + 1] = (fp >> 32) as! u32;
         b_buf[base + 2] = 0;
-        for v in 0..nv { b_buf[base + 3 + v] = nxt[v] as! u32; }
+        b_buf[base + 3] = SHARD_PAR_ROOT;
+        for v in 0..nv { b_buf[base + 4 + v] = nxt[v] as! u32; }
         b_cnt[ow] = c + 1;
         if c + 1 >= SHARD_BATCH {
             let p0 = ow * SHARD_BATCH * stride;
@@ -1728,23 +1777,51 @@ fn search_sharded(workers: i64, init_gen: i64) {
     loop {
         let rep = mget<ShardReport>();
         if rep.kind == 2 {
+            // Stage 42A: Cold-path `kind == 3` RPC trace reconstruction across shards BEFORE stop!
+            var chain_rows: u32[>..] = [];
+            var n_chain: i64 = 0;
+            var cur_p = rep.vio_parent;
+            var steps_guard: i64 = 0;
+            while cur_p != SHARD_PAR_ROOT && cur_p != SHARD_PAR_OVF && steps_guard < 1000000 {
+                let pw = shard_par_wid(cur_p);
+                let pi = shard_par_idx(cur_p);
+                if pw < 0 || pw >= workers { break; }
+                let _ = mput(peers[pw], ShardMsg { kind: 3, count: pi, words: [] });
+                var got_reply = false;
+                loop {
+                    let r3 = mget<ShardReport>();
+                    if r3.kind == 3 && r3.wid == pw {
+                        if r3.vstate.len == nv {
+                            for x in r3.vstate { chain_rows.push(x); }
+                            n_chain += 1;
+                            cur_p = r3.vio_parent;
+                            got_reply = true;
+                        }
+                        break;
+                    }
+                }
+                if !got_reply { break; }
+                steps_guard += 1;
+            }
+            if cur_p == SHARD_PAR_OVF && output_format == 0 {
+                eprint("(trace truncated: sharded parent table exceeded 2^26 states/shard or 63 workers)");
+            }
             for p in peers { let _ = mput(p, ShardMsg { kind: 2, count: 0, words: [] }); }
             for p in peers { thread_wait(p); }
+            generated = init_gen + rep.gen;
+            nstates = rep.distinct;
+            for w in 0..workers {
+                if w != rep.wid { generated += w_gen[w]; nstates += w_dist[w]; }
+            }
             var st: i64[>..] = [];
             for x in rep.vstate { st.push(x); }
             if rep.vio_kind == 3 {
-                if output_format == 0 { print("Error: Deadlock reached."); }
-                if st.len > 0 && output_format == 0 { print("Violating state:"); print_vars(st); }
-                emit_verdict_and_exit(false, "tla/deadlock", "Deadlock reached.", 12);
+                finish_trace_rows(chain_rows[..], n_chain, "tla/deadlock", "Deadlock reached.", st);
             } else {
                 let what = if rep.vio_kind == 1 { "Invariant " } else { "Action property " };
                 let rule_id = if rep.vio_kind == 1 { "tla/invariant/violated" } else { "tla/property/violated" };
                 let msg = str(what, hook_rule_name(rep.vio_kind, rep.vio_rule), " is violated.");
-                if output_format == 0 {
-                    print("Error: ", msg);
-                    if st.len > 0 { print("Violating state:"); print_vars(st); }
-                }
-                emit_verdict_and_exit(false, rule_id, msg, 12);
+                finish_trace_rows(chain_rows[..], n_chain, rule_id, msg, st);
             }
         }
         w_sent[rep.wid] = rep.sent;
@@ -1844,7 +1921,7 @@ fn search(workers_asked: i64) {
     pack_init();
     var all_raw = raw_slot.len >= nv && nv > 0;
     for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
-    let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !track_post_fault && !trace_mode && emit_test_path.len == 0 && all_raw;
+    let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !track_post_fault && !trace_mode && all_raw;
     // Spawn persistent level-BFS workers BEFORE `hook_init()` populates `sts`/`parent`/`stab`/`wout`
     // so workers do not inherit 8x deep copies of 1M+ initial states (post-spawn values sync via ValDelta).
     worker_ids.clear();

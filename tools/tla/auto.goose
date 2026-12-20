@@ -5,11 +5,329 @@
 //
 // Usage:
 //   goose run tools/tla/auto.goose -- [--budget <ms>] [--compile]
-//         [--workers N | -w N] [--no-deadlock] [--lib <dir>]
+//         [--workers N | -w N] [--no-deadlock] [--int32] [--lib <dir>]
 //         [--tlc <exe>] [--tla2goose <exe>] [--goose <exe>] Spec.tla [Spec.cfg]
 #platform script;
 import blake3;
 import cas;
+
+fn is_ident_byte(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Comment-stripped TLA+/.cfg normalizer preserving indentation, string literals,
+// and semantic `\* @...` annotation comments (`@type:`, `@sometimes`, `@ctl`, `@ltl`,
+// `@deadline`, `@history`, `@weight`, `@prob`).
+fn normalize_tla_source(src: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var line: u8[>..] = [];
+    var block_depth: i64 = 0;
+    var i: i64 = 0;
+    while i < src.len {
+        line.clear();
+        var in_str = false;
+        while i < src.len && src[i] != '\n' {
+            let c = src[i];
+            if c == '\r' { i += 1; continue; }
+            if block_depth > 0 {
+                if c == '(' && i + 1 < src.len && src[i + 1] == '*' {
+                    block_depth += 1;
+                    line.push(' ');
+                    line.push(' ');
+                    i += 2;
+                    continue;
+                }
+                if c == '*' && i + 1 < src.len && src[i + 1] == ')' {
+                    block_depth -= 1;
+                    line.push(' ');
+                    line.push(' ');
+                    i += 2;
+                    continue;
+                }
+                line.push(' ');
+                i += 1;
+                continue;
+            }
+            if in_str {
+                line.push(c);
+                if c == '\\' && i + 1 < src.len && src[i + 1] != '\n' {
+                    i += 1;
+                    if src[i] != '\r' { line.push(src[i]); }
+                    i += 1;
+                    continue;
+                }
+                if c == '"' { in_str = false; }
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                in_str = true;
+                line.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '(' && i + 1 < src.len && src[i + 1] == '*' {
+                // Preserve PlusCal `(* --algorithm ... *)` / `(* --fair ... *)` blocks verbatim!
+                var scan = i + 2;
+                var bdep: i64 = 1;
+                while scan < src.len && bdep > 0 {
+                    if src[scan] == '(' && scan + 1 < src.len && src[scan + 1] == '*' { bdep += 1; scan += 2; continue; }
+                    if src[scan] == '*' && scan + 1 < src.len && src[scan + 1] == ')' { bdep -= 1; scan += 2; continue; }
+                    scan += 1;
+                }
+                let blk = src[i..scan];
+                if find_sub(blk, "--algorithm") >= 0 || find_sub(blk, "--fair") >= 0 {
+                    // Flush current line prefix + verbatim PlusCal block preserving line structure.
+                    while i < scan {
+                        if src[i] == '\r' { i += 1; continue; }
+                        if src[i] == '\n' {
+                            var le0 = line.len;
+                            while le0 > 0 && (line[le0 - 1] == ' ' || line[le0 - 1] == '\t') { le0 -= 1; }
+                            if le0 > 0 { out.append(line[..le0]); out.push('\n'); }
+                            line.clear();
+                            i += 1;
+                            continue;
+                        }
+                        line.push(src[i]);
+                        i += 1;
+                    }
+                    continue;
+                }
+                block_depth += 1;
+                line.push(' ');
+                line.push(' ');
+                i += 2;
+                continue;
+            }
+            if c == '\\' && i + 1 < src.len && src[i + 1] == '*' {
+                var k = i + 2;
+                while k < src.len && (src[k] == ' ' || src[k] == '\t') { k += 1; }
+                if k < src.len && src[k] == '@' {
+                    // Semantic annotation comment: preserve until end of line.
+                    while i < src.len && src[i] != '\n' {
+                        if src[i] != '\r' { line.push(src[i]); }
+                        i += 1;
+                    }
+                    break;
+                }
+                // Ordinary line comment: skip to end of line.
+                while i < src.len && src[i] != '\n' { i += 1; }
+                break;
+            }
+            line.push(c);
+            i += 1;
+        }
+        if i < src.len && src[i] == '\n' { i += 1; }
+        // Trim trailing whitespace on this line; drop blank lines.
+        var le = line.len;
+        while le > 0 && (line[le - 1] == ' ' || line[le - 1] == '\t') { le -= 1; }
+        if le > 0 {
+            out.append(line[..le]);
+            out.push('\n');
+        }
+    }
+}
+
+fn is_cfg_keyword(tok: const u8[:]) -> bool {
+    return tok == "SPECIFICATION" || tok == "INIT" || tok == "NEXT"
+        || tok == "CONSTANT" || tok == "CONSTANTS"
+        || tok == "INVARIANT" || tok == "INVARIANTS"
+        || tok == "PROPERTY" || tok == "PROPERTIES"
+        || tok == "CONSTRAINT" || tok == "CONSTRAINTS"
+        || tok == "ACTION_CONSTRAINT" || tok == "ACTION_CONSTRAINTS"
+        || tok == "SYMMETRY" || tok == "VIEW" || tok == "CHECK_DEADLOCK"
+        || tok == "ALIAS" || tok == "POSTCONDITION" || tok == "TERMINAL"
+        || tok == "OVERRIDE" || tok == "CHECK_COVERAGE";
+}
+
+// Split normalized `.cfg` into non-invariant graph directives (`graph_cfg_out`)
+// and ordered `.cfg` invariant names (`inv_buf`, `inv_s`, `inv_e`).
+fn split_cfg_invariants(norm_cfg: const u8[:], graph_cfg_out: u8[>..]&, inv_buf: u8[>..]&, inv_s: i64[>..]&, inv_e: i64[>..]&) {
+    graph_cfg_out.clear();
+    inv_buf.clear();
+    inv_s.clear();
+    inv_e.clear();
+    var in_inv = false;
+    var i: i64 = 0;
+    while i < norm_cfg.len {
+        while i < norm_cfg.len && (norm_cfg[i] == ' ' || norm_cfg[i] == '\t' || norm_cfg[i] == '\n' || norm_cfg[i] == '\r') {
+            i += 1;
+        }
+        if i >= norm_cfg.len { break; }
+        let ts = i;
+        if norm_cfg[i] == '"' {
+            i += 1;
+            while i < norm_cfg.len && norm_cfg[i] != '"' {
+                if norm_cfg[i] == '\\' && i + 1 < norm_cfg.len { i += 2; continue; }
+                i += 1;
+            }
+            if i < norm_cfg.len { i += 1; }
+        } else {
+            while i < norm_cfg.len && norm_cfg[i] != ' ' && norm_cfg[i] != '\t' && norm_cfg[i] != '\n' && norm_cfg[i] != '\r' {
+                i += 1;
+            }
+        }
+        let tok = norm_cfg[ts..i];
+        if tok == "INVARIANT" || tok == "INVARIANTS" {
+            in_inv = true;
+            continue;
+        }
+        if is_cfg_keyword(tok) {
+            in_inv = false;
+        }
+        if in_inv {
+            inv_s.push(inv_buf.len);
+            inv_buf.append(tok);
+            inv_e.push(inv_buf.len);
+        } else {
+            if graph_cfg_out.len > 0 { graph_cfg_out.push(' '); }
+            graph_cfg_out.append(tok);
+        }
+    }
+}
+
+fn has_ident_token(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 || needle.len > hay.len { return false; }
+    var i: i64 = 0;
+    while i + needle.len <= hay.len {
+        if hay[i..i + needle.len] == needle {
+            let left_ok = i == 0 || !is_ident_byte(hay[i - 1]);
+            let right_ok = i + needle.len == hay.len || !is_ident_byte(hay[i + needle.len]);
+            if left_ok && right_ok { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn is_top_boundary(line: const u8[:]) -> bool {
+    if line.len == 0 { return false; }
+    if line[0] == ' ' || line[0] == '\t' { return false; }
+    if line.len >= 4 && (line[..4] == "====" || line[..4] == "----") { return true; }
+    if line.len >= 2 && line[..2] == "\\*" { return true; }
+    var k: i64 = 0;
+    while k < line.len && is_ident_byte(line[k]) { k += 1; }
+    if k == 0 { return false; }
+    let w = line[..k];
+    if w == "VARIABLE" || w == "VARIABLES" || w == "CONSTANT" || w == "CONSTANTS"
+        || w == "EXTENDS" || w == "LOCAL" || w == "INSTANCE" || w == "ASSUME"
+        || w == "THEOREM" || w == "RECURSIVE" || w == "MODULE" {
+        return true;
+    }
+    while k < line.len && (line[k] == ' ' || line[k] == '\t') { k += 1; }
+    if k + 1 < line.len && line[k] == '=' && line[k + 1] == '=' { return true; }
+    if k < line.len && line[k] == '(' {
+        var p = k;
+        while p + 1 < line.len {
+            if line[p] == '=' && line[p + 1] == '=' { return true; }
+            p += 1;
+        }
+    }
+    return false;
+}
+
+// Soundly separate leaf-only zero-arity `.cfg` invariant definitions from `norm_spec`.
+// An invariant `Name == <body>` is extracted ONLY if `Name` does NOT appear anywhere else
+// in `norm_spec`, `graph_cfg`, or sibling `.tla` files, and is not preceded by a bare `\* @sometimes`.
+fn split_leaf_invariants(
+    norm_spec: const u8[:],
+    graph_cfg: const u8[:],
+    sibling_tla: const u8[:],
+    inv_buf: const u8[:],
+    inv_s: const i64[:],
+    inv_e: const i64[:],
+    graph_spec_out: u8[>..]&,
+    inv_body_buf: u8[>..]&,
+    inv_body_s: i64[>..]&,
+    inv_body_e: i64[>..]&
+) {
+    graph_spec_out.clear();
+    inv_body_buf.clear();
+    inv_body_s.clear();
+    inv_body_e.clear();
+    // Split norm_spec into lines
+    var ls: i64[>..] = [];
+    var le: i64[>..] = [];
+    var p: i64 = 0;
+    while p < norm_spec.len {
+        let s = p;
+        while p < norm_spec.len && norm_spec[p] != '\n' { p += 1; }
+        ls.push(s);
+        le.push(p);
+        if p < norm_spec.len { p += 1; }
+    }
+    // Map each line to extracted invariant index (-1 if kept in graph_spec_out)
+    var line_owner: i64[>..] = [];
+    for _ in 0..ls.len { line_owner.push(-1); }
+    var cand_start: i64[>..] = [];
+    var cand_end: i64[>..] = [];
+    for _ in 0..inv_s.len { cand_start.push(-1); cand_end.push(-1); }
+
+    for ii in 0..inv_s.len {
+        let nm = inv_buf[inv_s[ii]..inv_e[ii]];
+        if nm.len == 0 { continue; }
+        if has_ident_token(graph_cfg, nm) || has_ident_token(sibling_tla, nm) { continue; }
+        var match_li: i64 = -1;
+        var match_cnt: i64 = 0;
+        for li in 0..ls.len {
+            let ln = norm_spec[ls[li]..le[li]];
+            if ln.len > nm.len && ln[..nm.len] == nm && !is_ident_byte(ln[nm.len]) {
+                var k = nm.len;
+                while k < ln.len && (ln[k] == ' ' || ln[k] == '\t') { k += 1; }
+                if k + 1 < ln.len && ln[k] == '=' && ln[k + 1] == '=' {
+                    match_li = li;
+                    match_cnt += 1;
+                }
+            }
+        }
+        if match_cnt != 1 || match_li < 0 { continue; }
+        // Never extract if immediately preceded by a bare `\* @sometimes` annotation (even indented).
+        if match_li > 0 {
+            let prev = norm_spec[ls[match_li - 1]..le[match_li - 1]];
+            var pk: i64 = 0;
+            while pk < prev.len && (prev[pk] == ' ' || prev[pk] == '\t') { pk += 1; }
+            if pk + 1 < prev.len && prev[pk] == '\\' && prev[pk + 1] == '*' { continue; }
+        }
+        var end_li = match_li + 1;
+        var bad = find_sub(norm_spec[ls[match_li]..le[match_li]], "\\*") >= 0;
+        while end_li < ls.len {
+            let ln = norm_spec[ls[end_li]..le[end_li]];
+            if is_top_boundary(ln) { break; }
+            if (ln.len > 0 && ln[0] != ' ' && ln[0] != '\t') || find_sub(ln, "\\*") >= 0 { bad = true; break; }
+            end_li += 1;
+        }
+        if bad { continue; }
+        // Confirm `nm` does not appear on ANY other line in norm_spec.
+        var used_elsewhere = false;
+        for li in 0..ls.len {
+            if li >= match_li && li < end_li { continue; }
+            if has_ident_token(norm_spec[ls[li]..le[li]], nm) {
+                used_elsewhere = true;
+                break;
+            }
+        }
+        if used_elsewhere { continue; }
+        cand_start[ii] = match_li;
+        cand_end[ii] = end_li;
+        for li in match_li..end_li { line_owner[li] = ii; }
+    }
+    for li in 0..ls.len {
+        if line_owner[li] < 0 {
+            graph_spec_out.append(norm_spec[ls[li]..le[li]]);
+            graph_spec_out.push('\n');
+        }
+    }
+    for ii in 0..inv_s.len {
+        inv_body_s.push(inv_body_buf.len);
+        if cand_start[ii] >= 0 {
+            for li in cand_start[ii]..cand_end[ii] {
+                inv_body_buf.append(norm_spec[ls[li]..le[li]]);
+                inv_body_buf.push('\n');
+            }
+        }
+        inv_body_e.push(inv_body_buf.len);
+    }
+}
 
 fn hash_file_stat(h: blake3::Hasher&, path: const u8[:]) {
     let st, ok = stat(path);
@@ -36,7 +354,7 @@ fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
     return a.len < b.len;
 }
 
-fn hash_tla_dir_sorted(h: blake3::Hasher&, dir: const u8[:]) {
+fn hash_tla_dir_sorted(h: blake3::Hasher&, dir: const u8[:], skip_file: const u8[:], sibling_out: u8[>..]&) {
     if dir.len == 0 { return; }
     var dir_ents: u8[>..] = [];
     if !list_dir(dir, dir_ents) { return; }
@@ -68,10 +386,21 @@ fn hash_tla_dir_sorted(h: blake3::Hasher&, dir: const u8[:]) {
         }
         i += 1;
     }
+    var raw_buf: u8[>..] = [];
+    var norm_buf: u8[>..] = [];
     for k in 0..starts.len {
+        let ent = dir_ents[starts[k]..ends[k]];
+        if skip_file.len > 0 && ent == skip_file { continue; }
         var ep: u8[>..] = [];
-        fs::join(ep, dir, dir_ents[starts[k]..ends[k]]);
-        hash_file_contents(h, ep);
+        fs::join(ep, dir, ent);
+        raw_buf.clear();
+        if !read_file(ep, raw_buf) { continue; }
+        normalize_tla_source(raw_buf[..], norm_buf);
+        blake3::update(h, str("TLA:", ent, ":", norm_buf.len, "\0"));
+        blake3::update(h, norm_buf);
+        blake3::update(h, "\0");
+        sibling_out.append(norm_buf);
+        sibling_out.push('\n');
     }
 }
 
@@ -170,6 +499,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     var budget_ms: i64 = 2000;
     var force_compile = false;
     var no_deadlock = false;
+    var int32_mode = false;
     var exact_mode = false;
     var por_mode = false;
     var coverage_mode = false;
@@ -204,6 +534,7 @@ fn run_main(av: u8[:][:]) -> i64 {
             continue;
         }
         if a == "--no-deadlock" { no_deadlock = true; i += 1; continue; }
+        if a == "--int32" { int32_mode = true; i += 1; continue; }
         if a == "--exact" { exact_mode = true; i += 1; continue; }
         if a == "--por" { por_mode = true; i += 1; continue; }
         if a == "--coverage" { coverage_mode = true; i += 1; continue; }
@@ -344,6 +675,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     fn push_checker_flags(cmd: u8[>..]&) {
         if workers_s.len > 0 { push_arg(cmd, "--workers"); push_arg(cmd, workers_s); }
         if no_deadlock { push_arg(cmd, "--no-deadlock"); }
+        if int32_mode { push_arg(cmd, "--int32"); }
         if exact_mode { push_arg(cmd, "--exact"); }
         if por_mode { push_arg(cmd, "--por"); }
         if check_coverage { push_arg(cmd, "--check-coverage"); } else if coverage_mode { push_arg(cmd, "--coverage"); }
@@ -352,11 +684,150 @@ fn run_main(av: u8[:][:]) -> i64 {
         if format_s.len > 0 { push_arg(cmd, "--format"); push_arg(cmd, format_s); }
     }
 
+    // Read & normalize spec + cfg upfront for Stage 42A split `tla_graph1`/`tla_inv1` CAS.
+    var spec_bytes: u8[>..] = [];
+    if !read_file(spec_path, spec_bytes) {
+        eprint("error: cannot read ", spec_path);
+        return 2;
+    }
+    var cfg_bytes: u8[>..] = [];
+    if !read_file(cfg_path, cfg_bytes) {
+        eprint("error: cannot read ", cfg_path);
+        return 2;
+    }
+    var norm_spec: u8[>..] = [];
+    normalize_tla_source(spec_bytes[..], norm_spec);
+    var norm_cfg: u8[>..] = [];
+    normalize_tla_source(cfg_bytes[..], norm_cfg);
+    var graph_cfg: u8[>..] = [];
+    var inv_buf: u8[>..] = [];
+    var inv_s: i64[>..] = [];
+    var inv_e: i64[>..] = [];
+    split_cfg_invariants(norm_cfg[..], graph_cfg, inv_buf, inv_s, inv_e);
+
+    var src_v: u8[>..] = []; fs::join(src_v, rt_dir, "vals.goose");
+    var src_e: u8[>..] = []; fs::join(src_e, rt_dir, "engine.goose");
+    var src_l: u8[>..] = []; fs::join(src_l, rt_dir, "live.goose");
+
+    var spec_dir: u8[>..] = [];
+    var spec_base: u8[>..] = [];
+    var sl = spec_path.len - 1;
+    while sl >= 0 && spec_path[sl] != '/' && spec_path[sl] != '\\' { sl -= 1; }
+    if sl > 0 { spec_dir.append(spec_path[..sl]); spec_base.append(spec_path[sl + 1..]); }
+    else if sl == 0 { spec_dir.append("/"); spec_base.append(spec_path[1..]); }
+    else { spec_dir.append("."); spec_base.append(spec_path); }
+
+    var h_sib = blake3::Hasher { .. };
+    blake3::init(h_sib);
+    var sibling_tla: u8[>..] = [];
+    hash_tla_dir_sorted(h_sib, spec_dir, spec_base, sibling_tla);
+    var hlp: i64 = 0;
+    while hlp < lib_dirs.len {
+        var hle = hlp;
+        while hle < lib_dirs.len && lib_dirs[hle] != '\n' { hle += 1; }
+        if hle > hlp && lib_dirs[hlp..hle] != spec_dir {
+            hash_tla_dir_sorted(h_sib, lib_dirs[hlp..hle], "", sibling_tla);
+        }
+        hlp = hle + 1;
+    }
+    var sib_dig: u8[32] = [0; 32];
+    blake3::finalize(h_sib, sib_dig);
+    var sib_hex: u8[>..] = [];
+    blake3::to_hex(sib_dig, sib_hex);
+
+    var graph_spec: u8[>..] = [];
+    var inv_body_buf: u8[>..] = [];
+    var inv_body_s: i64[>..] = [];
+    var inv_body_e: i64[>..] = [];
+    split_leaf_invariants(norm_spec[..], graph_cfg[..], sibling_tla[..], inv_buf[..], inv_s[..], inv_e[..], graph_spec, inv_body_buf, inv_body_s, inv_body_e);
+
+    // Build `tla_graph1` key over comment-stripped (Init, Next, Consts, non-leaf defs, libs, runtime, tools, int32).
+    var h_env = blake3::Hasher { .. };
+    blake3::init(h_env);
+    blake3::update(h_env, graph_cfg);
+    blake3::update(h_env, "\0SIB\0");
+    blake3::update(h_env, sib_hex);
+    blake3::update(h_env, "\0LIB\0");
+    blake3::update(h_env, lib_dirs);
+    if int32_mode { blake3::update(h_env, "\0INT32"); }
+    hash_file_stat(h_env, tlc_bin);
+    hash_file_stat(h_env, t2g_bin);
+    hash_file_stat(h_env, goose_bin);
+    hash_file_contents(h_env, src_v);
+    hash_file_contents(h_env, src_e);
+    hash_file_contents(h_env, src_l);
+    var env_dig: u8[32] = [0; 32];
+    blake3::finalize(h_env, env_dig);
+    var env_hex: u8[>..] = [];
+    blake3::to_hex(env_dig, env_hex);
+
+    var graph_key: u8[>..] = [];
+    cas::key_hex2("tla_graph1", graph_spec[..], env_hex[..], graph_key);
+
+    // Stage 42A Split `tla_graph1` / `tla_inv1` PASS CAS!
+    // Soundness: NEVER cache `--trace`, `--emit-test`, `--override`, `--unfair`, or `--max-states`.
+    let can_cache_pass = trace_path.len == 0 && emit_test_s.len == 0 && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0;
+    var flags_sig: u8[>..] = [];
+    if no_deadlock { push_arg(flags_sig, "--no-deadlock"); }
+    if int32_mode { push_arg(flags_sig, "--int32"); }
+    if exact_mode { push_arg(flags_sig, "--exact"); }
+    if por_mode { push_arg(flags_sig, "--por"); }
+    if check_coverage { push_arg(flags_sig, "--check-coverage"); } else if coverage_mode { push_arg(flags_sig, "--coverage"); }
+    if format_s.len > 0 {
+        push_arg(flags_sig, "--format");
+        push_arg(flags_sig, format_s);
+        if format_s == "json" || format_s == "sarif" { push_arg(flags_sig, spec_path); }
+    }
+
+    var skip_inv_mask: i64 = 0;
+    var base_key: u8[>..] = [];
+    var inv_keys_buf: u8[>..] = [];
+    var inv_keys_s: i64[>..] = [];
+    var inv_keys_e: i64[>..] = [];
+    if can_cache_pass {
+        cas::key_hex3("tla_inv1", graph_key[..], "__GRAPH_BASE__", flags_sig[..], base_key);
+        var cached_base: u8[>..] = [];
+        let base_hit = cas::get(base_key[..], "ok", cached_base);
+        var all_invs_hit = true;
+        var tmp_ik: u8[>..] = [];
+        var tmp_val: u8[>..] = [];
+        for ii in 0..inv_s.len {
+            let nm = inv_buf[inv_s[ii]..inv_e[ii]];
+            let ib = inv_body_buf[inv_body_s[ii]..inv_body_e[ii]];
+            var inv_desc: u8[>..] = [];
+            inv_desc.append(nm);
+            inv_desc.push(0);
+            inv_desc.append(ib);
+            cas::key_hex3("tla_inv1", graph_key[..], inv_desc[..], flags_sig[..], tmp_ik);
+            inv_keys_s.push(inv_keys_buf.len);
+            inv_keys_buf.append(tmp_ik);
+            inv_keys_e.push(inv_keys_buf.len);
+            tmp_val.clear();
+            if cas::get(tmp_ik[..], "ok", tmp_val) {
+                if ii < 63 { skip_inv_mask = skip_inv_mask | (1 << ii); }
+            } else {
+                all_invs_hit = false;
+            }
+        }
+        if base_hit && all_invs_hit {
+            if cached_base.len > 0 { write_stdout(cached_base); }
+            return 0;
+        }
+    }
+
+    fn publish_tla_inv_pass(out_bytes: const u8[:]) {
+        if !can_cache_pass { return; }
+        let _ = cas::put(base_key[..], "ok", out_bytes);
+        for ii in 0..inv_keys_s.len {
+            let _ = cas::put(inv_keys_buf[inv_keys_s[ii]..inv_keys_e[ii]], "ok", "PASS");
+        }
+    }
+
     // Phase 0 (29A + 31B): Fast Z3 prove (1/k-induction + CTI/BMC + Spacer CHC) pre-check.
     // Skips BFS entirely when all invariants are proved safe (and spec has no temporal/CTL/prob/coverage),
     // or passes `--skip-inv <mask>` to compiled BFS on partial proofs.
-    var skip_inv_mask: i64 = 0;
-    if use_spacer && trace_path.len == 0 && !coverage_mode && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0 && emit_test_s.len == 0 {
+    // Soundness: skip Z3 unbounded-int proof when `--int32` overflow traps are explicitly requested.
+    if !int32_mode && use_spacer && trace_path.len == 0 && !coverage_mode && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0 && emit_test_s.len == 0 {
         var ccmd: u8[>..] = [];
         push_arg(ccmd, t2g_bin);
         push_arg(ccmd, "--prove");
@@ -391,24 +862,24 @@ fn run_main(av: u8[:][:]) -> i64 {
                 let safe_v, oks = parse_u64_after(sout, "safe=");
                 let dlock_ok = no_deadlock || (okd && dlock == 0);
                 if scode == 0 && okp && nprops == 0 && dlock_ok && oks && safe_v > 0 {
+                    var zout: u8[>..] = [];
                     if format_s == "json" {
-                        var j: u8[>..] = [];
-                        j.append("{\"verdict\":\"PASS\",\"tool\":\"tla-auto\",\"spec\":");
-                        json_escape_into(j, spec_path);
-                        format(j, ",\"method\":\"z3-prove\",\"proved\":", safe_v, ",\"items\":[]}");
-                        print(j);
+                        zout.append("{\"verdict\":\"PASS\",\"tool\":\"tla-auto\",\"spec\":");
+                        json_escape_into(zout, spec_path);
+                        format(zout, ",\"method\":\"z3-prove\",\"proved\":", safe_v, ",\"items\":[]}\n");
                     } else if format_s == "sarif" {
-                        print("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"tla-auto\",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[]}},\"properties\":{\"verdict\":\"PASS\",\"method\":\"z3-prove\",\"proved\":", safe_v, "},\"results\":[]}]}");
+                        format(zout, "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"tla-auto\",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[]}},\"properties\":{\"verdict\":\"PASS\",\"method\":\"z3-prove\",\"proved\":", safe_v, "},\"results\":[]}]}\n");
                     } else {
-                        print("Model checking completed (Z3 prove: 1/k-ind + Spacer CHC). No error has been found.");
-                        print("  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).");
+                        format(zout, "Model checking completed (Z3 prove: 1/k-ind + Spacer CHC). No error has been found.\n  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).\n");
                     }
+                    publish_tla_inv_pass(zout[..]);
+                    write_stdout(zout);
                     return 0;
                 }
                 if scode >= 0 && okm && mask_v > 0 {
-                    skip_inv_mask = mask_v;
+                    skip_inv_mask = skip_inv_mask | mask_v;
                     if format_s.len == 0 || format_s == "text" {
-                        eprint("[tla-auto] Z3 proved invariant mask=", skip_inv_mask, "; skipping in compiled BFS");
+                        eprint("[tla-auto] Z3 proved invariant mask=", mask_v, "; skipping in compiled BFS");
                     }
                 }
             }
@@ -435,6 +906,7 @@ fn run_main(av: u8[:][:]) -> i64 {
             return 2;
         }
         if code != -2 {
+            if code == 0 { publish_tla_inv_pass(out[..]); }
             if out.len > 0 { write_stdout(out); }
             if err.len > 0 { write_stderr(err); }
             return code;
@@ -444,53 +916,16 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
     }
 
-    // Phase 2: Hash spec + cfg + sibling .tla modules + runtime + compiler versions via BLAKE3-256 into $GOOSE_HOME/cas/<aa>/<blake3>
-    var spec_bytes: u8[>..] = [];
-    if !read_file(spec_path, spec_bytes) {
-        eprint("error: cannot read ", spec_path);
-        return 2;
-    }
-    var cfg_bytes: u8[>..] = [];
-    if !read_file(cfg_path, cfg_bytes) {
-        eprint("error: cannot read ", cfg_path);
-        return 2;
-    }
+    // Phase 2: Hash comment-stripped spec + cfg + sibling .tla modules + runtime + compiler versions via BLAKE3-256 into $GOOSE_HOME/cas/<aa>/<blake3>
     var h = blake3::Hasher { .. };
     blake3::init(h);
-    blake3::update(h, "cas.v1\0tla\0");
-    blake3::update(h, spec_path);
-    blake3::update(h, "\0SPEC\0");
-    blake3::update(h, spec_bytes);
+    blake3::update(h, "cas.v2\0tla_bin\0");
+    blake3::update(h, norm_spec);
     blake3::update(h, "\0CFG\0");
-    blake3::update(h, cfg_bytes);
-    blake3::update(h, "\0LIB\0");
-    blake3::update(h, lib_dirs);
+    blake3::update(h, norm_cfg);
+    blake3::update(h, "\0ENV\0");
+    blake3::update(h, env_hex);
     blake3::update(h, str("\0SKIP\0", skip_inv_mask));
-    hash_file_stat(h, t2g_bin);
-    hash_file_stat(h, goose_bin);
-    var src_v: u8[>..] = []; fs::join(src_v, rt_dir, "vals.goose");
-    var src_e: u8[>..] = []; fs::join(src_e, rt_dir, "engine.goose");
-    var src_l: u8[>..] = []; fs::join(src_l, rt_dir, "live.goose");
-    hash_file_contents(h, src_v);
-    hash_file_contents(h, src_e);
-    hash_file_contents(h, src_l);
-    // Hash sorted `.tla` contents in spec's directory and `--lib` dirs so INSTANCE/EXTENDS edits invalidate cache.
-    var spec_dir: u8[>..] = [];
-    var sl = spec_path.len - 1;
-    while sl >= 0 && spec_path[sl] != '/' && spec_path[sl] != '\\' { sl -= 1; }
-    if sl > 0 { spec_dir.append(spec_path[..sl]); }
-    else if sl == 0 { spec_dir.append("/"); }
-    else { spec_dir.append("."); }
-    hash_tla_dir_sorted(h, spec_dir);
-    var hlp: i64 = 0;
-    while hlp < lib_dirs.len {
-        var hle = hlp;
-        while hle < lib_dirs.len && lib_dirs[hle] != '\n' { hle += 1; }
-        if hle > hlp && lib_dirs[hlp..hle] != spec_dir {
-            hash_tla_dir_sorted(h, lib_dirs[hlp..hle]);
-        }
-        hlp = hle + 1;
-    }
 
     var digest: u8[32] = [0; 32];
     blake3::finalize(h, digest);
@@ -541,6 +976,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         var gcmd: u8[>..] = [];
         push_arg(gcmd, t2g_bin);
+        if int32_mode { push_arg(gcmd, "--int32"); }
         if skip_inv_mask > 0 {
             push_arg(gcmd, "--skip-inv");
             push_arg(gcmd, str(skip_inv_mask));
@@ -569,6 +1005,7 @@ fn run_main(av: u8[:][:]) -> i64 {
             let frc = exec_raw(fcmd, "", "", 0, fout, ferr);
             if fout.len > 0 { write_stdout(fout); }
             if ferr.len > 0 { write_stderr(ferr); }
+            if frc == 0 { publish_tla_inv_pass(fout[..]); }
             return if frc == -1 { 2 } else { frc };
         }
         if gcode != 0 {
@@ -603,26 +1040,6 @@ fn run_main(av: u8[:][:]) -> i64 {
         if format_s.len == 0 || format_s == "text" { eprint("[tla-auto] cache hit: ", bin_path); }
     }
 
-    // Stage 38B F3: Exact-BFS PASS CAS (`tla_pass1` via `stdlib/cas.goose` `cas.v2`)!
-    // Skip re-running exact model check when spec+cfg+libs+flags match a verified PASS.
-    // Soundness: NEVER cache `--trace` (external file content not hashed), `--emit-test`, or `--override`.
-    let can_cache_pass = trace_path.len == 0 && emit_test_s.len == 0 && overrides_s.len == 0;
-    var pass_key: u8[>..] = [];
-    if can_cache_pass {
-        var flags_sig: u8[>..] = [];
-        if no_deadlock { push_arg(flags_sig, "--no-deadlock"); }
-        if exact_mode { push_arg(flags_sig, "--exact"); }
-        if por_mode { push_arg(flags_sig, "--por"); }
-        if check_coverage { push_arg(flags_sig, "--check-coverage"); } else if coverage_mode { push_arg(flags_sig, "--coverage"); }
-        if format_s.len > 0 { push_arg(flags_sig, "--format"); push_arg(flags_sig, format_s); }
-        cas::key_hex2("tla_pass1", hash_hex[..], flags_sig[..], pass_key);
-        var cached_pass: u8[>..] = [];
-        if cas::get(pass_key[..], "ok", cached_pass) {
-            if cached_pass.len > 0 { write_stdout(cached_pass); }
-            return 0;
-        }
-    }
-
     // Phase 3: Run the compiled checker
     var rcmd: u8[>..] = [];
     push_arg(rcmd, bin_path);
@@ -631,8 +1048,8 @@ fn run_main(av: u8[:][:]) -> i64 {
     var rerr: u8[>..] = [];
     let rcode = exec_raw(rcmd, "", "", 0, rout, rerr);
     if rcode == -1 { eprint("error: failed to execute ", bin_path); return 2; }
-    if rcode == 0 && can_cache_pass {
-        let _ = cas::put(pass_key[..], "ok", rout[..]);
+    if rcode == 0 {
+        publish_tla_inv_pass(rout[..]);
     }
     if rout.len > 0 { write_stdout(rout); }
     if rerr.len > 0 { write_stderr(rerr); }

@@ -442,8 +442,14 @@ fn rt_in_seq(x: i64, s: i64) -> bool {
 // The integers a..b as a set.
 fn rt_range(a: i64, b: i64) -> i64 {
     let mark = tmp.len;
-    var x = a;
-    while x <= b { tmp.push(mk_int(x)); x += 1; }
+    if a <= b {
+        var x = a;
+        loop {
+            tmp.push(mk_int(x));
+            if x == b { break; }
+            x += 1;
+        }
+    }
     return mk_set(mark);
 }
 
@@ -633,24 +639,245 @@ pure fn vm_eq(a: VMask, b: VMask) -> bool {
 
 // ---- Shared runtime helpers for interpreter & compiled Tier-1/Tier-2 checkers ----
 
-// Returns (value, err) where err == 0 ok, -1 negative exponent, -2 32-bit overflow.
-pure fn rt_pow(a: i64, b: i64) -> i64, i64 {
+// Stage 42A: Full checked 64-bit `i64` TLA+ integers by default (`0 B` RAM overhead: `VH.off` is already `i64`);
+// pass `--int32` to opt into strict 32-bit TLC range checks `[-2147483648, 2147483647]`.
+var tla_int32 = false;
+
+const TLA_I64_MIN: i64 = -9223372036854775807 - 1;
+const TLA_I64_MAX: i64 = 9223372036854775807;
+
+pure fn rt_in_int_range(x: i64, int32: bool) -> bool {
+    return !int32 || (x >= -2147483648 && x <= 2147483647);
+}
+
+// Checked `i64` addition; returns `(val, ok)`.
+pure fn rt_add(a: i64, b: i64, int32: bool) -> i64, bool {
+    if b > 0 && a > TLA_I64_MAX - b { return 0, false; }
+    if b < 0 && a < TLA_I64_MIN - b { return 0, false; }
+    let r = a + b;
+    return r, rt_in_int_range(r, int32);
+}
+
+// Checked `i64` subtraction; returns `(val, ok)`.
+pure fn rt_sub(a: i64, b: i64, int32: bool) -> i64, bool {
+    if b < 0 && a > TLA_I64_MAX + b { return 0, false; }
+    if b > 0 && a < TLA_I64_MIN + b { return 0, false; }
+    let r = a - b;
+    return r, rt_in_int_range(r, int32);
+}
+
+// Checked `i64` multiplication; returns `(val, ok)`.
+pure fn rt_mul(a: i64, b: i64, int32: bool) -> i64, bool {
+    if a == 0 || b == 0 { return 0, true; }
+    if (a == -1 && b == TLA_I64_MIN) || (b == -1 && a == TLA_I64_MIN) { return 0, false; }
+    if a > 0 {
+        if b > 0 {
+            if a > TLA_I64_MAX / b { return 0, false; }
+        } else {
+            if b < TLA_I64_MIN / a { return 0, false; }
+        }
+    } else {
+        if b > 0 {
+            if a < TLA_I64_MIN / b { return 0, false; }
+        } else {
+            if a < TLA_I64_MAX / b { return 0, false; }
+        }
+    }
+    let r = a * b;
+    return r, rt_in_int_range(r, int32);
+}
+
+// Checked TLA+ floor division; returns `(val, err)` where `0` ok, `-1` div-by-zero, `-2` overflow.
+pure fn rt_div(a: i64, b: i64, int32: bool) -> i64, i64 {
+    if b == 0 { return 0, -1; }
+    if a == TLA_I64_MIN && b == -1 { return 0, -2; }
+    var q = a / b;
+    let rem = a % b;
+    if rem != 0 && ((a < 0) != (b < 0)) {
+        if q == TLA_I64_MIN { return 0, -2; }
+        q -= 1;
+    }
+    if !rt_in_int_range(q, int32) { return 0, -2; }
+    return q, 0;
+}
+
+// Returns (value, err) where err == 0 ok, -1 negative exponent, -2 overflow.
+pure fn rt_pow(a: i64, b: i64, int32: bool = false) -> i64, i64 {
     if b < 0 { return 0, -1; }
     var res: i64 = 1;
     var base = a;
     var exp = b;
     while exp > 0 {
         if (exp & 1) != 0 {
-            res *= base;
-            if res < -2147483648 || res > 2147483647 { return 0, -2; }
+            let nr, ok = rt_mul(res, base, int32);
+            if !ok { return 0, -2; }
+            res = nr;
         }
         exp >>= 1;
         if exp > 0 {
-            base *= base;
-            if base < -2147483648 || base > 2147483647 { return 0, -2; }
+            let nb, ok = rt_mul(base, base, int32);
+            if !ok { return 0, -2; }
+            base = nb;
         }
     }
     return res, 0;
+}
+
+// ---- Hoisted Stage 42A CommunityModules first-order runtime helpers (shared by interp & tla2goose) ----
+// Error convention: returns value id >= 0 on success, or negative error code:
+//   -1 = type/domain error, -2 = empty set/seq or OOB index, -3 = integer overflow.
+
+fn rt_cm_minmax(x: i64, is_max: bool) -> i64 {
+    if vk(x) != V_SET { return -1; }
+    let slen = vlen(x);
+    if slen == 0 { return -2; }
+    let v0 = velem(x, 0);
+    if vk(v0) != V_INT { return -1; }
+    var best = vh[v0].off;
+    for j in 1..slen {
+        let vj = velem(x, j);
+        if vk(vj) != V_INT { return -1; }
+        let v = vh[vj].off;
+        if (is_max && v > best) || (!is_max && v < best) { best = v; }
+    }
+    return mk_int(best);
+}
+
+fn rt_cm_sum(x: i64, int32: bool) -> i64 {
+    if vk(x) != V_SET { return -1; }
+    let slen = vlen(x);
+    var acc: i64 = 0;
+    for j in 0..slen {
+        let vj = velem(x, j);
+        if vk(vj) != V_INT { return -1; }
+        let nr, ok = rt_add(acc, vh[vj].off, int32);
+        if !ok { return -3; }
+        acc = nr;
+    }
+    return mk_int(acc);
+}
+
+fn rt_cm_front(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nlen = vlen(x) / 2;
+    if nlen == 0 { return -2; }
+    let mark = tmp.len;
+    for j in 1..nlen {
+        let k1 = mk_int(j);
+        let el = fun_at(x, k1);
+        if el < 0 { tmp.resize(mark); return -1; }
+        tmp.push(k1);
+        tmp.push(el);
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_last(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nlen = vlen(x) / 2;
+    if nlen == 0 { return -2; }
+    let el = fun_at(x, mk_int(nlen));
+    if el < 0 { return -1; }
+    return el;
+}
+
+fn rt_cm_cons(el: i64, s: i64) -> i64 {
+    if vk(s) != V_FUN { return -1; }
+    let nlen = vlen(s) / 2;
+    let mark = tmp.len;
+    tmp.push(mk_int(1));
+    tmp.push(el);
+    for j in 1..nlen + 1 {
+        let v = fun_at(s, mk_int(j));
+        if v < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(j + 1));
+        tmp.push(v);
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_reverse(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nlen = vlen(x) / 2;
+    let mark = tmp.len;
+    for j in 1..nlen + 1 {
+        let el = fun_at(x, mk_int(nlen - j + 1));
+        if el < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(j));
+        tmp.push(el);
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_range(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let mark = tmp.len;
+    let nlen = vlen(x) / 2;
+    for j in 0..nlen { tmp.push(velem(x, j * 2 + 1)); }
+    return mk_set(mark);
+}
+
+fn rt_cm_remove_at(x: i64, idx_v: i64) -> i64 {
+    if vk(x) != V_FUN || vk(idx_v) != V_INT { return -1; }
+    let idx = vh[idx_v].off;
+    let nlen = vlen(x) / 2;
+    if idx < 1 || idx > nlen { return -2; }
+    let mark = tmp.len;
+    var out_i: i64 = 1;
+    for j in 1..nlen + 1 {
+        if j == idx { continue; }
+        let el = fun_at(x, mk_int(j));
+        if el < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(out_i));
+        tmp.push(el);
+        out_i += 1;
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_insert_at(x: i64, idx_v: i64, val: i64) -> i64 {
+    if vk(x) != V_FUN || vk(idx_v) != V_INT { return -1; }
+    let idx = vh[idx_v].off;
+    let nlen = vlen(x) / 2;
+    if idx < 1 || idx > nlen + 1 { return -2; }
+    let mark = tmp.len;
+    var out_i: i64 = 1;
+    for j in 1..nlen + 1 {
+        if j == idx { tmp.push(mk_int(out_i)); tmp.push(val); out_i += 1; }
+        let el = fun_at(x, mk_int(j));
+        if el < 0 { tmp.resize(mark); return -1; }
+        tmp.push(mk_int(out_i));
+        tmp.push(el);
+        out_i += 1;
+    }
+    if idx == nlen + 1 { tmp.push(mk_int(out_i)); tmp.push(val); }
+    return mk_fun(mark);
+}
+
+fn rt_cm_restrict(x: i64, dom_s: i64) -> i64 {
+    if vk(x) != V_FUN || vk(dom_s) != V_SET { return -1; }
+    let mark = tmp.len;
+    let nlen = vlen(x) / 2;
+    for j in 0..nlen {
+        let k1 = velem(x, j * 2);
+        if set_has(dom_s, k1) {
+            tmp.push(k1);
+            tmp.push(velem(x, j * 2 + 1));
+        }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_is_injective(x: i64) -> i64 {
+    if vk(x) != V_FUN { return -1; }
+    let nlen = vlen(x) / 2;
+    for i in 0..nlen {
+        let vi = velem(x, i * 2 + 1);
+        for j in i + 1..nlen {
+            if velem(x, j * 2 + 1) == vi { return v_false; }
+        }
+    }
+    return v_true;
 }
 
 fn rt_colongt(k: i64, v: i64) -> i64 {
@@ -707,12 +934,7 @@ fn rt_is_a_bag(x: i64) -> i64 {
     return v_true;
 }
 
-fn rt_bag_to_set(x: i64) -> i64 {
-    if vk(x) != V_FUN { return -1; }
-    let mark = tmp.len;
-    for j in 0..vlen(x) / 2 { tmp.push(velem(x, 2 * j)); }
-    return mk_set(mark);
-}
+fn rt_bag_to_set(x: i64) -> i64 { return rt_domain(x); }
 
 fn rt_set_to_bag(x: i64) -> i64 {
     if vk(x) != V_SET { return -1; }

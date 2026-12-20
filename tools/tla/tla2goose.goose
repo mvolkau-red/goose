@@ -97,7 +97,11 @@ fn wbool(k: i64, x: i64) {
     else { g.append("false"); }
 }
 fn wint(k: i64, x: i64) {
-    if k == K_CONST { format(g, "(", vh[x].off, ")"); } else { format(g, "n", x); }
+    if k == K_CONST {
+        let v = vh[x].off;
+        if v == TLA_I64_MIN { g.append("(-9223372036854775807 - 1)"); }
+        else { format(g, "(", v, ")"); }
+    } else { format(g, "n", x); }
 }
 // a bool temp from an expression the caller writes between begin_bool and end_stmt
 fn begin_bool() -> i64 { let b = tmpn(); format(g, "let b", b, ": bool = "); return b; }
@@ -150,16 +154,19 @@ recursive fn sinfo(n: i64) -> u64 {
         for i in 0..nd.n { m |= sinfo(kid(n, i)); }
     }
     else if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
+        var shift: i64 = 0;
         for i in 0..nd.n {
             let b = kid(n, i);
-            if nodes[b].c == 1 { fail_unsupported(nodes[b].line, "tla2goose: tuple binders not yet compiled (use `tlc` directly)"); }
-            m |= shr(sinfo(nodes[b].b), i);
+            m |= shr(sinfo(nodes[b].b), shift);
+            shift += if nodes[b].c == 1 { 1 + nodes[b].n } else { 1 };
         }
-        m |= shr(sinfo(nd.a), nd.n);
+        m |= shr(sinfo(nd.a), shift);
     }
     else if k == N_SETFILTER || k == N_CHOOSE {
-        if nodes[nd.a].c == 1 || nodes[nd.a].c == 2 { fail_unsupported(nodes[nd.a].line, "tla2goose: tuple/unbounded binders not yet compiled (use `tlc` directly)"); }
-        m = sinfo(nodes[nd.a].b) | shr(sinfo(nd.b), 1);
+        let b = nd.a;
+        if nodes[b].c != 2 { m = sinfo(nodes[b].b); }
+        let sh = if nodes[b].c == 1 { 1 + nodes[b].n } else { 1 };
+        m |= shr(sinfo(nd.b), sh);
     }
     else if k == N_EXCEPT {
         m = sinfo(nd.a);
@@ -470,8 +477,10 @@ var oa_fn: i64[>..<] = [];
 var oa_state: i64[>..<] = [];   // per outlined function: 0 done, 1 being written, 2 being written and called by itself (recursive)
 var noa: i64 = 0;
 fn apply_ok(n: i64) -> bool {
+    let d .= defs[nodes[n].a];
+    if d.is_rec && nodes[n].n >= 1 { return true; }
     if g_ehit >= 0 || initmode || nodes[n].n > 3 || nodes[n].n < 1 { return false; }
-    let body = defs[nodes[n].a].body;
+    let body = d.body;
     if (primed || vm_any(prime_mask(body))) && (!g_in_prop || !vm_eq(g_assigned, g_all)) { return false; }
     return has_loop(body);
 }
@@ -484,17 +493,29 @@ recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
         ftmp.push(ak);
         ftmp.push(ax);
     }
-    let key = nodes[n].a * 4 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 });
+    let key = nodes[n].a * 16 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 })
+              + (if initmode { 4 } else { 0 }) + (if g_ehit >= 0 { 8 } else { 0 });
     var f: i64 = -1;
-    for i in 0..oa_key.len { if oa_key[i] == key { f = oa_fn[i]; if oa_state[f] == 1 { oa_state[f] = 2; } } }
+    for i in 0..oa_key.len {
+        if oa_key[i] == key {
+            f = oa_fn[i];
+            if oa_state[f] >= 1 {
+                for oi in 0..oa_state.len { if oa_state[oi] == 1 { oa_state[oi] = 2; } }
+            }
+        }
+    }
     if f < 0 {
         f = noa;
         noa += 1;
         oa_key.push(key);
         oa_fn.push(f);
         oa_state.push(1);
+        let use_cache = !initmode && g_ehit < 0
+                        && !((primed || vm_any(prime_mask(d.body))) && (!g_in_prop || !vm_eq(g_assigned, g_all)));
         let ver = if primed || vm_any(prime_mask(d.body)) { "nxt_ver" } else { curv() };
-        format(prog, "\nvar apv", f, ": i64[>..<] = [];\nvar apk", f, ": i64[>..<] = [];\nvar apr", f, ": i64[>..<] = [];\n");
+        if use_cache {
+            format(prog, "\nvar apv", f, ": i64[>..<] = [];\nvar apk", f, ": i64[>..<] = [];\nvar apr", f, ": i64[>..<] = [];\n");
+        }
         g_suspend();
         let save = cenv.len;
         var e: i64 = -1;
@@ -504,21 +525,27 @@ recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
             if i == 0 { pn = x; }
             e = cpush(params[d.p0 + i], K_ID, x, e);
         }
-        // the cache: a direct-mapped table of 64 entries
-        format(g, "if apv", f, ".len == 0 { apv", f, ".resize(64, -1); apk", f, ".resize(", 64 * d.np, ", 0); apr", f, ".resize(64, 0); }\n");
-        g.append("let s = ((");
-        for i in 0..d.np { if i > 0 { g.append(" + "); } format(g, "t", pn + i, " * ", 31 + 2 * i); }
-        g.append(") & 63);\nif apv");
-        format(g, f, "[s] == ", ver, " ");
-        for i in 0..d.np { format(g, "&& apk", f, "[s * ", d.np, " + ", i, "] == t", pn + i, " "); }
-        format(g, "{ return apr", f, "[s]; }\n");
+        if use_cache {
+            // the cache: a direct-mapped table of 64 entries
+            format(g, "if apv", f, ".len == 0 { apv", f, ".resize(64, -1); apk", f, ".resize(", 64 * d.np, ", 0); apr", f, ".resize(64, 0); }\n");
+            g.append("let s = ((");
+            for i in 0..d.np { if i > 0 { g.append(" + "); } format(g, "t", pn + i, " * ", 31 + 2 * i); }
+            g.append(") & 63);\nif apv");
+            format(g, f, "[s] == ", ver, " ");
+            for i in 0..d.np { format(g, "&& apk", f, "[s * ", d.np, " + ", i, "] == t", pn + i, " "); }
+            format(g, "{ return apr", f, "[s]; }\n");
+        }
         let rk, rx = gx(d.body, e);
         cenv.resize(save);
         format(g, "let r = ");
         wref(rk, rx);
-        format(g, ";\napv", f, "[s] = ", ver, ";\n");
-        for i in 0..d.np { format(g, "apk", f, "[s * ", d.np, " + ", i, "] = t", pn + i, ";\n"); }
-        format(g, "apr", f, "[s] = r;\nreturn r;\n");
+        g.append(";\n");
+        if use_cache {
+            format(g, "apv", f, "[s] = ", ver, ";\n");
+            for i in 0..d.np { format(g, "apk", f, "[s * ", d.np, " + ", i, "] = t", pn + i, ";\n"); }
+            format(g, "apr", f, "[s] = r;\n");
+        }
+        g.append("return r;\n");
         line_comment(prog, d.body);
         format(prog, if oa_state[f] == 2 { "\nrecursive fn ap" } else { "\nfn ap" }, f, "(");
         oa_state[f] = 0;
@@ -577,6 +604,7 @@ fn closed_func(n: i64) -> i64 {
         else { break; }
     }
     if nodes[t].k != N_FUNC || nodes[t].n != 1 { return -1; }
+    if nodes[kid(t, 0)].c != 0 { return -1; }
     if !is_static(nodes[kid(t, 0)].b, -1) { return -1; }
     let d = fold(nodes[kid(t, 0)].b, -1);
     if vk(d) != V_SET || vlen(d) > 16 { return -1; }
@@ -710,7 +738,10 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         return rk, rx;
     }
     if k == N_SUBST { return gx(nd.a, -1); }
-    if k == N_DEF { return gx(defs[nd.a].body, -1); }
+    if k == N_DEF {
+        if defs[nd.a].is_rec { fail_unsupported(nd.line, "compiler: 0-arg recursive operator not supported"); return K_CONST, v_false; }
+        return gx(defs[nd.a].body, -1);
+    }
     if k == N_APPLY {
         if apply_ok(n) { return goutline_apply(n, env); }
         let d = defs[nd.a];
@@ -837,7 +868,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
-    if (k == N_EQ || k == N_NEQ || k == N_SUBEQ || k == N_CUP || k == N_CAP || k == N_SETMINUS)
+    if (k == N_EQ || k == N_NEQ || k == N_SUBEQ || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ || k == N_CUP || k == N_CAP || k == N_SETMINUS)
         && (is_maskish(nd.a) || is_maskish(nd.b)) {
         let mk, mx = gmask_op(n, env);
         if mk >= 0 { return mk, mx; }
@@ -899,8 +930,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         end_stmt();
         return K_BOOL, b;
     }
-    if k == N_SUBEQ && infinite_set(nd.b) {
-        // x ⊆ Nat (or a record set over Nat, ...): every element is a member; the set is a literal, no names of ours in it
+    if (k == N_SUBEQ && infinite_set(nd.b)) || (k == N_PSUBSET && strictly_infinite_set(nd.b)) {
         let bn = node(N_BINDER, -7, nd.a, nd.line);
         let bound = node(N_BOUND, -7, 0, nd.line);
         nodes[bound].b = 0;
@@ -909,21 +939,35 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
         pstk.push(bn);
         return gx(node_kids(N_FORALL, body, mark, nd.line), env);
     }
-    if k == N_SUBEQ {
-        let ak, ax = gx(nd.a, env);
-        let bk, bx = gx(nd.b, env);
+    if (k == N_SUPSETEQ && infinite_set(nd.a)) || (k == N_PSUPSET && strictly_infinite_set(nd.a)) {
+        let bn = node(N_BINDER, -7, nd.b, nd.line);
+        let bound = node(N_BOUND, -7, 0, nd.line);
+        nodes[bound].b = 0;
+        let body = node(N_IN, bound, nd.a, nd.line);
+        let mark = pstk.len;
+        pstk.push(bn);
+        return gx(node_kids(N_FORALL, body, mark, nd.line), env);
+    }
+    if (k == N_PSUBSET && infinite_set(nd.b)) || (k == N_PSUPSET && infinite_set(nd.a)) {
+        fail_unsupported(nd.line, "compiler: strict subset against potentially finite Seq/RecSet not supported");
+        return K_CONST, v_false;
+    }
+    if k == N_SUBEQ || k == N_PSUBSET || k == N_SUPSETEQ || k == N_PSUPSET {
+        let rev = k == N_SUPSETEQ || k == N_PSUPSET;
+        let strict = k == N_PSUBSET || k == N_PSUPSET;
+        let ak, ax = gx(if rev { nd.b } else { nd.a }, env);
+        let bk, bx = gx(if rev { nd.a } else { nd.b }, env);
+        let ta = begin_id(); wref(ak, ax); end_stmt();
+        let tb = begin_id(); wref(bk, bx); end_stmt();
         let t = begin_int();
-        g.append("rt_subseteq(");
-        wref(ak, ax);
-        g.append(", ");
-        wref(bk, bx);
-        g.append(")");
+        format(g, "rt_subseteq(t", ta, ", t", tb, ")");
         end_stmt();
         format(g, "if n", t, " < 0 { ");
-        wfail(n, "\\subseteq on a non-set");
+        wfail(n, "subset operator on a non-set");
         g.append("}\n");
         let b = begin_bool();
-        format(g, "n", t, " == 1");
+        if strict { format(g, "n", t, " == 1 && t", ta, " != t", tb); }
+        else { format(g, "n", t, " == 1"); }
         end_stmt();
         return K_BOOL, b;
     }
@@ -964,7 +1008,7 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
             wint(ak, ax);
             g.append(", ");
             wint(bk, bx);
-            g.append(");\n");
+            g.append(", tla_int32);\n");
             format(g, "if e", e, " == -1 { ");
             wfail(n, "negative exponent in ^");
             format(g, "} else if e", e, " == -2 { ");
@@ -999,36 +1043,30 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
             return K_INT, r;
         }
         if k == N_DIV {
-            g.append("if ");
+            let r = tmpn();
+            let e = tmpn();
+            format(g, "let n", r, ", e", e, " = rt_div(");
+            wint(ak, ax);
+            g.append(", ");
             wint(bk, bx);
-            g.append(" == 0 { ");
+            g.append(", tla_int32);\n");
+            format(g, "if e", e, " == -1 { ");
             wfail(n, "\\div by zero");
+            format(g, "} else if e", e, " == -2 { ");
+            wfail(n, "integer overflow in \\div");
             g.append("}\n");
-            let q0 = begin_int();
-            wint(ak, ax);
-            g.append(" / ");
-            wint(bk, bx);
-            end_stmt();
-            let r = begin_int();
-            format(g, "if (");
-            wint(ak, ax);
-            g.append(" % ");
-            wint(bk, bx);
-            g.append(") != 0 && ((");
-            wint(ak, ax);
-            g.append(" < 0) != (");
-            wint(bk, bx);
-            format(g, " < 0)) { n", q0, " - 1 } else { n", q0, " }");
-            end_stmt();
             return K_INT, r;
         }
-        let r = begin_int();
+        let r = tmpn();
+        let ok = tmpn();
+        format(g, "let n", r, ", ok", ok, " = ",
+               if k == N_PLUS { "rt_add(" } else if k == N_MINUS { "rt_sub(" } else { "rt_mul(" });
         wint(ak, ax);
-        g.append(if k == N_PLUS { " + " } else if k == N_MINUS { " - " } else { " * " });
+        g.append(", ");
         wint(bk, bx);
-        end_stmt();
-        format(g, "if n", r, " < -2147483648 || n", r, " > 2147483647 { ");
-        wfail(n, "integer overflow (TLC's range is 32-bit)");
+        g.append(", tla_int32);\n");
+        format(g, "if !ok", ok, " { ");
+        wfail(n, "integer overflow");
         g.append("}\n");
         return K_INT, r;
     }
@@ -1163,10 +1201,6 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
     }
     if k == N_FUNCSET || k == N_RECSET {
         fail_unsupported(ln, "compiler: [S -> T] or a record set that depends on the state is not supported");
-        return K_CONST, v_false;
-    }
-    if k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ {
-        fail_unsupported(ln, "compiler: \\subset / \\supset / \\supseteq not yet compiled (Tier-1 fallback)");
         return K_CONST, v_false;
     }
     if k == N_SUBSET {
@@ -1452,7 +1486,7 @@ recursive fn gmask_op(n: i64, env: i64) -> i64, i64 {
         end_stmt();
         return K_BOOL, b;
     }
-    if k == N_EQ || k == N_NEQ || k == N_SUBEQ {
+    if k == N_EQ || k == N_NEQ || k == N_SUBEQ || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ {
         let ak0, ax0 = gxm(nd.a, env);
         let bk0, bx0 = gxm(nd.b, env);
         var u: i64 = -1;
@@ -1463,6 +1497,9 @@ recursive fn gmask_op(n: i64, env: i64) -> i64, i64 {
         if ak < 0 || bk < 0 { return -1, 0; }
         let b = begin_bool();
         if k == N_SUBEQ { format(g, "(m", ax, " & ~m", bx, ") == 0"); }
+        else if k == N_SUPSETEQ { format(g, "(m", bx, " & ~m", ax, ") == 0"); }
+        else if k == N_PSUBSET { format(g, "((m", ax, " & ~m", bx, ") == 0 && m", ax, " != m", bx, ")"); }
+        else if k == N_PSUPSET { format(g, "((m", bx, " & ~m", ax, ") == 0 && m", ax, " != m", bx, ")"); }
         else { format(g, "m", ax, if k == N_EQ { " == m" } else { " != m" }, bx); }
         end_stmt();
         return K_BOOL, b;
@@ -1563,9 +1600,9 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         let sk, sx = gx(kid(n, 0), env);
         let pn = kid(n, 1);
         let pnd .= nodes[pn];
-        var is_lam = pnd.k == N_LAMBDA;
-        var is_def = pnd.k == N_DEF;
-        var want_np = if nd.a == B_SELECTSEQ { 1 } else { 2 };
+        let is_lam = pnd.k == N_LAMBDA;
+        let is_def = pnd.k == N_DEF;
+        let want_np = if nd.a == B_SELECTSEQ { 1 } else { 2 };
         if is_lam && pnd.n != want_np { fail(nd.line, "SelectSeq/SortSeq lambda arity mismatch"); return K_CONST, v_false; }
         if is_def && defs[pnd.a].np != want_np { fail(nd.line, "SelectSeq/SortSeq operator arity mismatch"); return K_CONST, v_false; }
         if !is_lam && !is_def { fail(nd.line, "compiler: SelectSeq/SortSeq expects a LAMBDA or operator name"); return K_CONST, v_false; }
@@ -1632,6 +1669,63 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         end_stmt();
         return K_ID, out_t;
     }
+    if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT {
+        let pn = kid(n, 0);
+        let pnd .= nodes[pn];
+        let is_lam = pnd.k == N_LAMBDA;
+        let is_def = pnd.k == N_DEF;
+        if is_lam && pnd.n != 2 { fail(nd.line, "Fold LAMBDA must take 2 parameters"); return K_CONST, v_false; }
+        if is_def && defs[pnd.a].np != 2 { fail(nd.line, "Fold operator must take 2 arguments"); return K_CONST, v_false; }
+        if !is_lam && !is_def { fail_unsupported(nd.line, "compiler: Fold expects a LAMBDA or operator name"); return K_CONST, v_false; }
+        let pbody = if is_lam { pnd.a } else { defs[pnd.a].body };
+        let penv_base = if is_lam { env } else { -1 };
+        let p0_nm = if is_lam { kid(pn, 0) } else { params[defs[pnd.a].p0] };
+        let p1_nm = if is_lam { kid(pn, 1) } else { params[defs[pnd.a].p0 + 1] };
+        let base_arg = if nd.a == B_FOLDRIGHT { kid(n, 2) } else { kid(n, 1) };
+        let col_arg = if nd.a == B_FOLDRIGHT { kid(n, 1) } else { kid(n, 2) };
+        let bk0, bx0 = gx(base_arg, env);
+        let ck0, cx0 = gx(col_arg, env);
+        let acc = tmpn();
+        format(g, "var t", acc, ": i64 = ");
+        wref(bk0, bx0);
+        g.append(";\n");
+        let col = begin_id();
+        wref(ck0, cx0);
+        end_stmt();
+        let j = tmpn();
+        let el = tmpn();
+        if nd.a == B_FOLDSET {
+            format(g, "if vk(t", col, ") != V_SET { ");
+            wfail(n, "FoldSet third argument must be a set");
+            g.append("}\n");
+            format(g, "for j", j, " in 0..vlen(t", col, ") {\nlet t", el, ": i64 = velem(t", col, ", j", j, ");\n");
+        } else if nd.a == B_FOLDLEFT {
+            format(g, "if vk(t", col, ") != V_FUN { ");
+            wfail(n, "FoldLeft third argument must be a sequence");
+            g.append("}\n");
+            format(g, "for j", j, " in 1..vlen(t", col, ") / 2 + 1 {\nlet t", el, ": i64 = fun_at(t", col, ", mk_int(j", j, "));\nif t", el, " < 0 { ");
+            wfail(n, "FoldLeft over non-sequence");
+            g.append("}\n");
+        } else {
+            format(g, "if vk(t", col, ") != V_FUN { ");
+            wfail(n, "FoldRight second argument must be a sequence");
+            g.append("}\n");
+            format(g, "var j", j, ": i64 = vlen(t", col, ") / 2;\nwhile j", j, " >= 1 {\nlet t", el, ": i64 = fun_at(t", col, ", mk_int(j", j, "));\nif t", el, " < 0 { ");
+            wfail(n, "FoldRight over non-sequence");
+            g.append("}\n");
+        }
+        let save = cenv.len;
+        let e1 = if nd.a == B_FOLDLEFT { cpush(p0_nm, K_ID, acc, penv_base) } else { cpush(p0_nm, K_ID, el, penv_base) };
+        let e2 = if nd.a == B_FOLDLEFT { cpush(p1_nm, K_ID, el, e1) } else { cpush(p1_nm, K_ID, acc, e1) };
+        let rk, rx = gx(pbody, e2);
+        cenv.resize(save);
+        format(g, "t", acc, " = ");
+        wref(rk, rx);
+        g.append(";\n");
+        if nd.a == B_FOLDRIGHT { format(g, "j", j, " -= 1;\n"); }
+        g.append("}\n");
+        return K_ID, acc;
+    }
     if nd.a == B_PRINT || nd.a == B_PRINTT {
         let ak, ax = gx(kid(n, 0), env);
         if nd.a == B_PRINT {
@@ -1656,11 +1750,76 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         && nd.a != B_TAIL && nd.a != B_SUBSEQ && nd.a != B_APPEND
         && nd.a != B_ISABAG && nd.a != B_BAGTOS && nd.a != B_STOBAG
         && nd.a != B_BAGIN && nd.a != B_COPIESIN && nd.a != B_BAGCARD
-        && nd.a != B_BAGUNION && nd.a != B_SUBBAG {
+        && nd.a != B_BAGUNION && nd.a != B_SUBBAG
+        && nd.a != B_MAX && nd.a != B_MIN && nd.a != B_SUM
+        && nd.a != B_FRONT && nd.a != B_LAST && nd.a != B_CONS
+        && nd.a != B_REVERSE && nd.a != B_RANGE && nd.a != B_TOSET
+        && nd.a != B_REMOVEAT && nd.a != B_INSERTAT && nd.a != B_RESTRICT
+        && nd.a != B_ISINJECTIVE {
         fail_unsupported(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
         return K_CONST, v_false;
     }
     let xk, xx = gx(kid(n, 0), env);
+    if nd.a == B_MAX || nd.a == B_MIN {
+        let t = begin_id();
+        g.append("rt_cm_minmax(");
+        wref(xk, xx);
+        g.append(if nd.a == B_MAX { ", true)" } else { ", false)" });
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "Max/Min requires a non-empty set of integers");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if nd.a == B_SUM {
+        let t = begin_id();
+        g.append("rt_cm_sum(");
+        wref(xk, xx);
+        g.append(", tla_int32)");
+        end_stmt();
+        format(g, "if t", t, " == -3 { ");
+        wfail(n, "integer overflow in Sum");
+        format(g, "} else if t", t, " < 0 { ");
+        wfail(n, "Sum requires a set of integers");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if nd.a == B_FRONT || nd.a == B_LAST || nd.a == B_REVERSE || nd.a == B_RANGE || nd.a == B_TOSET || nd.a == B_ISINJECTIVE {
+        let fn_nm = if nd.a == B_FRONT { "rt_cm_front(" }
+                    else if nd.a == B_LAST { "rt_cm_last(" }
+                    else if nd.a == B_REVERSE { "rt_cm_reverse(" }
+                    else if nd.a == B_ISINJECTIVE { "rt_cm_is_injective(" }
+                    else { "rt_cm_range(" };
+        let t = begin_id();
+        g.append(fn_nm); wref(xk, xx); g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "CommunityModules builtin argument error");
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if nd.a == B_CONS || nd.a == B_RESTRICT || nd.a == B_REMOVEAT {
+        let yk, yx = gx(kid(n, 1), env);
+        let t = begin_id();
+        g.append(if nd.a == B_CONS { "rt_cm_cons(" } else if nd.a == B_RESTRICT { "rt_cm_restrict(" } else { "rt_cm_remove_at(" });
+        wref(xk, xx); g.append(", "); wref(yk, yx); g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, if nd.a == B_CONS { "Cons second argument must be a sequence" } else if nd.a == B_RESTRICT { "Restrict requires a function and a set" } else { "RemoveAt requires a sequence and valid index" });
+        g.append("}\n");
+        return K_ID, t;
+    }
+    if nd.a == B_INSERTAT {
+        let ik, ix = gx(kid(n, 1), env);
+        let vk2, vx2 = gx(kid(n, 2), env);
+        let t = begin_id();
+        g.append("rt_cm_insert_at("); wref(xk, xx); g.append(", "); wref(ik, ix); g.append(", "); wref(vk2, vx2); g.append(")");
+        end_stmt();
+        format(g, "if t", t, " < 0 { ");
+        wfail(n, "InsertAt requires a sequence and valid index");
+        g.append("}\n");
+        return K_ID, t;
+    }
     if nd.a == B_ISABAG {
         let t = begin_id();
         g.append("rt_is_a_bag("); wref(xk, xx); g.append(")");
@@ -2026,16 +2185,46 @@ recursive fn gloops(n: i64, i: i64, env: i64, r: i64) {
     let single = k == N_SETFILTER || k == N_CHOOSE;
     if (single && i == 1) || (!single && i == nodes[n].n) { gbody(n, env, r); return; }
     let b = if single { nodes[n].a } else { kid(n, i) };
-    if nodes[b].c == 1 || nodes[b].c == 2 { fail_unsupported(nodes[b].line, "tla2goose: tuple/unbounded binders not yet compiled (use `tlc` directly)"); }
-    let sk, sx = gx(nodes[b].b, env);
     let stops = k == N_EXISTS || k == N_FORALL;
+    if nodes[b].c == 2 {
+        // Unbounded CHOOSE sentinel idiom (`CHOOSE x : x \notin S`) matching interp.goose
+        let j = tmpn();
+        let xv = tmpn();
+        format(g, "for j", j, " in 0..1024 {\nlet t", xv, ": i64 = mk_mval(str(\"__sentinel_\", j", j, "));\n");
+        let save = cenv.len;
+        let e = cpush(nodes[b].a, K_ID, xv, env);
+        gloops(n, i + 1, e, r);
+        cenv.resize(save);
+        format(g, "if t", r, " >= 0 { break; }\n}\n");
+        return;
+    }
+    let is_tup = nodes[b].c == 1;
+    let arity = if is_tup { nodes[b].n } else { 0 };
+    let sk, sx = gx(nodes[b].b, env);
     if sk == K_CONST && vk(sx) == V_SET && vlen(sx) <= vunroll {
         var opened: i64 = 0;
         for j in 0..vlen(sx) {
             if stops && j > 0 { format(g, "if !b", r, " {\n"); opened += 1; }
+            let elem = velem(sx, j);
             let save = cenv.len;
-            let e = cpush(nodes[b].a, K_CONST, velem(sx, j), env);
-            gloops(n, i + 1, e, r);
+            if is_tup {
+                if vk(elem) != V_FUN || vlen(elem) != 2 * arity {
+                    wfail(b, "tuple binder element has wrong arity");
+                } else {
+                    var e = cpush(-9, K_CONST, elem, env);
+                    var tup_ok = true;
+                    for t in 0..arity {
+                        let ev = fun_at(elem, mk_int(t + 1));
+                        if ev < 0 { tup_ok = false; break; }
+                        e = cpush(kid(b, t), K_CONST, ev, e);
+                    }
+                    if !tup_ok { wfail(b, "tuple binder element is not a tuple"); }
+                    else { gloops(n, i + 1, e, r); }
+                }
+            } else {
+                let e = cpush(nodes[b].a, K_CONST, elem, env);
+                gloops(n, i + 1, e, r);
+            }
             cenv.resize(save);
         }
         for j in 0..opened { g.append("}\n"); }
@@ -2052,10 +2241,25 @@ recursive fn gloops(n: i64, i: i64, env: i64, r: i64) {
     format(g, "let t", xv, ": i64 = velem(");
     wref(sk, sx);
     format(g, ", j", j, ");\n");
-    if sk == K_CONST { set_org(xv, sx, j); }
+    if sk == K_CONST && !is_tup { set_org(xv, sx, j); }
     let save = cenv.len;
-    let e = cpush(nodes[b].a, K_ID, xv, env);
-    gloops(n, i + 1, e, r);
+    if is_tup {
+        format(g, "if vk(t", xv, ") != V_FUN || vlen(t", xv, ") != ", 2 * arity, " { ");
+        wfail(b, "tuple binder element has wrong arity");
+        g.append("}\n");
+        var e = cpush(-9, K_ID, xv, env);
+        for t in 0..arity {
+            let cv = tmpn();
+            format(g, "let t", cv, ": i64 = fun_at(t", xv, ", mk_int(", t + 1, "));\nif t", cv, " < 0 { ");
+            wfail(b, "tuple binder element is not a tuple");
+            g.append("}\n");
+            e = cpush(kid(b, t), K_ID, cv, e);
+        }
+        gloops(n, i + 1, e, r);
+    } else {
+        let e = cpush(nodes[b].a, K_ID, xv, env);
+        gloops(n, i + 1, e, r);
+    }
     cenv.resize(save);
     if stops { format(g, "if b", r, " { break; }\n"); }
     g.append("}\n");
@@ -2079,21 +2283,55 @@ recursive fn gbody(n: i64, env: i64, r: i64) {
         return;
     }
     if k == N_FUNC {
-        if nd.n != 1 { fail_unsupported(nd.line, "function with several binders"); }
+        if nd.n == 1 {
+            let b0 = kid(n, 0);
+            let ke = if nodes[b0].c == 1 { clookup(nodes[b0].n, env) } else { env };
+            let vk2, vx = gx(nd.a, env);
+            g.append("tmp.push(");
+            wref(cenv[ke].k, cenv[ke].x);
+            g.append(");\ntmp.push(");
+            wref(vk2, vx);
+            g.append(");\n");
+            return;
+        }
+        if nd.n > 16 { fail_unsupported(nd.line, "function with > 16 binders"); return; }
+        var b_ce: i64[16] = [0; 16];
+        var hops: i64 = 0;
+        var bi = nd.n - 1;
+        while bi >= 0 {
+            let bb = kid(n, bi);
+            if nodes[bb].c == 1 {
+                b_ce[bi] = clookup(hops + nodes[bb].n, env);
+                hops += 1 + nodes[bb].n;
+            } else {
+                b_ce[bi] = clookup(hops, env);
+                hops += 1;
+            }
+            bi -= 1;
+        }
+        let mk = tmpn();
+        format(g, "let m", mk, " = tmp.len;\n");
+        for i in 0..nd.n {
+            format(g, "tmp.push(mk_int(", i + 1, ")); tmp.push(");
+            wref(cenv[b_ce[i]].k, cenv[b_ce[i]].x);
+            g.append(");\n");
+        }
+        let kt = begin_id();
+        format(g, "mk_fun(m", mk, ")");
+        end_stmt();
         let vk2, vx = gx(nd.a, env);
-        g.append("tmp.push(");
-        wref(cenv[env].k, cenv[env].x);
-        g.append(");\ntmp.push(");
+        format(g, "tmp.push(t", kt, ");\ntmp.push(");
         wref(vk2, vx);
         g.append(");\n");
         return;
     }
+    let whole_e = if nodes[nd.a].c == 1 { clookup(nodes[nd.a].n, env) } else { env };
     if k == N_SETFILTER {
         let pk, px = gx(nd.b, env);
         g.append("if ");
         wbool(pk, px);
         g.append(" { tmp.push(");
-        wref(cenv[env].k, cenv[env].x);
+        wref(cenv[whole_e].k, cenv[whole_e].x);
         g.append("); }\n");
         return;
     }
@@ -2104,9 +2342,9 @@ recursive fn gbody(n: i64, env: i64, r: i64) {
     g.append(" {\n");
     let xh = tmpn();
     format(g, "let h", xh, " = struct_hash(");
-    wref(cenv[env].k, cenv[env].x);
+    wref(cenv[whole_e].k, cenv[whole_e].x);
     format(g, ");\nif t", r, " < 0 || h", xh, " < h", r, " { t", r, " = ");
-    wref(cenv[env].k, cenv[env].x);
+    wref(cenv[whole_e].k, cenv[whole_e].x);
     format(g, "; h", r, " = h", xh, "; }\n}\n");
 }
 
@@ -2675,14 +2913,32 @@ recursive fn ginit_pred(n: i64) -> i64 {
 recursive fn gexists(n: i64, i: i64, env: i64) {
     if i == nodes[n].n { ga(nodes[n].a, env); return; }
     let b = kid(n, i);
-    if nodes[b].c == 1 { fail_unsupported(nodes[b].line, "tla2goose: tuple binders not yet compiled (Tier-1 fallback)"); }
+    let is_tup = nodes[b].c == 1;
+    let arity = if is_tup { nodes[b].n } else { 0 };
     let sk, sx = gx(nodes[b].b, env);
     if sk == K_CONST && vk(sx) != V_SET { wfail(b, "binder over a non-set"); return; }
     if sk == K_CONST && vlen(sx) <= g_unroll {
         for j in 0..vlen(sx) {
+            let elem = velem(sx, j);
             let save = cenv.len;
-            let e = cpush(nodes[b].a, K_CONST, velem(sx, j), env);
-            gexists(n, i + 1, e);
+            if is_tup {
+                if vk(elem) != V_FUN || vlen(elem) != 2 * arity {
+                    wfail(b, "tuple binder element has wrong arity");
+                } else {
+                    var e = cpush(-9, K_CONST, elem, env);
+                    var tup_ok = true;
+                    for t in 0..arity {
+                        let ev = fun_at(elem, mk_int(t + 1));
+                        if ev < 0 { tup_ok = false; break; }
+                        e = cpush(kid(b, t), K_CONST, ev, e);
+                    }
+                    if !tup_ok { wfail(b, "tuple binder element is not a tuple"); }
+                    else { gexists(n, i + 1, e); }
+                }
+            } else {
+                let e = cpush(nodes[b].a, K_CONST, elem, env);
+                gexists(n, i + 1, e);
+            }
             cenv.resize(save);
         }
         return;
@@ -2698,10 +2954,25 @@ recursive fn gexists(n: i64, i: i64, env: i64) {
     format(g, "let t", xv, ": i64 = velem(");
     wref(sk, sx);
     format(g, ", j", j, ");\n");
-    if sk == K_CONST { set_org(xv, sx, j); }
+    if sk == K_CONST && !is_tup { set_org(xv, sx, j); }
     let save = cenv.len;
-    let e = cpush(nodes[b].a, K_ID, xv, env);
-    gexists(n, i + 1, e);
+    if is_tup {
+        format(g, "if vk(t", xv, ") != V_FUN || vlen(t", xv, ") != ", 2 * arity, " { ");
+        wfail(b, "tuple binder element has wrong arity");
+        g.append("}\n");
+        var e = cpush(-9, K_ID, xv, env);
+        for t in 0..arity {
+            let cv = tmpn();
+            format(g, "let t", cv, ": i64 = fun_at(t", xv, ", mk_int(", t + 1, "));\nif t", cv, " < 0 { ");
+            wfail(b, "tuple binder element is not a tuple");
+            g.append("}\n");
+            e = cpush(kid(b, t), K_ID, cv, e);
+        }
+        gexists(n, i + 1, e);
+    } else {
+        let e = cpush(nodes[b].a, K_ID, xv, env);
+        gexists(n, i + 1, e);
+    }
     cenv.resize(save);
     g.append("}\n");
 }
@@ -2846,6 +3117,7 @@ fn main() {
     var chc_mode = false;
     var prove_mode = false;
     var lift_mode = false;
+    var lift_gpu_mode = false;
     loop {
         if av.len > a0 && av[a0] == "--contracts" {
             contracts_mode = true;
@@ -2864,6 +3136,21 @@ fn main() {
         }
         if av.len > a0 && av[a0] == "--lift" {
             lift_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--lib" {
+            lift_lib_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--lift-gpu" {
+            lift_gpu_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--int32" {
+            tla_int32 = true;
             a0 += 1;
             continue;
         }
@@ -2917,6 +3204,10 @@ fn main() {
         tla2goose_emit_lift(av[a0], av[a0 + 1], libs);
         return;
     }
+    if lift_gpu_mode {
+        tla2goose_emit_lift_gpu(av[a0], av[a0 + 1], libs);
+        return;
+    }
     tla2goose_compile(av[a0], av[a0 + 1], libs);
 }
 
@@ -2925,13 +3216,19 @@ var cbuf: u8[>..] = [];
 
 var cexpr_next: bool = false;
 
+fn emit_i64_lit(out: u8[>..]&, v: i64) {
+    if v == TLA_I64_MIN { out.append("(-9223372036854775807 - 1)"); }
+    else if v < 0 { format(out, "(", v, ")"); }
+    else { format(out, v); }
+}
+
 recursive fn cexpr(n: i64) {
     let nd .= nodes[n];
     let k = nd.k;
-    if k == N_NUM { format(cbuf, vh[nd.a].off); return; }
+    if k == N_NUM { emit_i64_lit(cbuf, vh[nd.a].off); return; }
     if k == N_CONSTV {
         if vk(nd.a) == V_BOOL { cbuf.append(if nd.a == v_true { "true" } else { "false" }); return; }
-        if vk(nd.a) == V_INT { format(cbuf, vh[nd.a].off); return; }
+        if vk(nd.a) == V_INT { emit_i64_lit(cbuf, vh[nd.a].off); return; }
         fail(nd.line, "--contracts: unsupported constant value");
     }
     if k == N_VAR { if cexpr_next { cbuf.append("next_"); } cbuf.append(name_text(var_names[nd.a])); return; }
@@ -3207,10 +3504,15 @@ recursive fn smt_guess_expr_sort(n: i64, depth: i64) -> i64 {
     if k == N_VAR && nd.a >= 0 && nd.a < smt_var_sort.len { return smt_var_sort[nd.a]; }
     if k == N_NUM { return SMT_INT; }
     if k == N_NOT || k == N_AND || k == N_OR || k == N_IMPLIES || k == N_EQUIV || k == N_EQ || k == N_NEQ
-        || k == N_LT || k == N_LE || k == N_GT || k == N_GE || k == N_IN || k == N_NOTIN || k == N_SUBEQ {
+        || k == N_LT || k == N_LE || k == N_GT || k == N_GE || k == N_IN || k == N_NOTIN
+        || k == N_SUBEQ || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ {
         return SMT_BOOL;
     }
     if k == N_SETENUM || k == N_CUP || k == N_CAP || k == N_SETMINUS { return SMT_ARR_BOOL; }
+    if k == N_TUPLE {
+        if nd.n > 0 && smt_guess_expr_sort(kid(n, 0), depth - 1) == SMT_BOOL { return SMT_ARR_BOOL; }
+        return SMT_ARR_INT;
+    }
     if k == N_FUNC {
         let bs = smt_guess_expr_sort(nd.a, depth - 1);
         return if bs == SMT_BOOL { SMT_ARR_BOOL } else { SMT_ARR_INT };
@@ -3358,7 +3660,8 @@ recursive fn smt_emit_val_id(val: i64) {
     if k == V_BOOL { cbuf.append(if val == v_true { "true" } else { "false" }); return; }
     if k == V_INT {
         let iv = vh[val].off;
-        if iv < 0 { format(cbuf, "(- ", -iv, ")"); } else { format(cbuf, iv); }
+        if iv == TLA_I64_MIN { cbuf.append("(- 9223372036854775808)"); }
+        else if iv < 0 { format(cbuf, "(- ", -iv, ")"); } else { format(cbuf, iv); }
         return;
     }
     if k == V_STR || k == V_MVAL {
@@ -3482,7 +3785,7 @@ recursive fn smt_emit_quant_chain(n: i64, bi: i64, is_all: bool) {
     let nd = nodes[n];
     if bi >= nd.n { sexpr(nd.a); return; }
     let b = kid(n, bi);
-    if nodes[b].c == 1 { fail(nodes[b].line, "--prove/--chc: tuple binders not supported"); }
+    let is_tup = nodes[b].c == 1;
     let dom = nodes[b].b;
     if nodes[dom].isk == 1 {
         let sv = eval(dom, -1);
@@ -3492,14 +3795,29 @@ recursive fn smt_emit_quant_chain(n: i64, bi: i64, is_all: bool) {
             if len > 1 { cbuf.append(if is_all { "(and" } else { "(or" }); }
             for j in 0..len {
                 if len > 1 { cbuf.push(' '); }
-                smt_push_val(nodes[b].a, velem(sv, j));
-                smt_emit_quant_chain(n, bi + 1, is_all);
-                smt_pop_bind();
+                let elem = velem(sv, j);
+                if is_tup {
+                    let arity = nodes[b].n;
+                    if vk(elem) != V_FUN || vlen(elem) != 2 * arity { fail(nodes[b].line, "--prove/--chc: tuple binder element arity mismatch"); }
+                    smt_push_val(-9, elem);
+                    for t in 0..arity {
+                        let ev = fun_at(elem, mk_int(t + 1));
+                        if ev < 0 { fail(nodes[b].line, "--prove/--chc: tuple binder element is not a tuple"); }
+                        smt_push_val(kid(b, t), ev);
+                    }
+                    smt_emit_quant_chain(n, bi + 1, is_all);
+                    for _ in 0..arity + 1 { smt_pop_bind(); }
+                } else {
+                    smt_push_val(nodes[b].a, elem);
+                    smt_emit_quant_chain(n, bi + 1, is_all);
+                    smt_pop_bind();
+                }
             }
             if len > 1 { cbuf.push(')'); }
             return;
         }
     }
+    if is_tup { fail(nodes[b].line, "--prove/--chc: tuple binder requires finite constant domain (<= 16)"); }
     let qid = smt_qctr; smt_qctr += 1;
     format(cbuf, if is_all { "(forall ((_q" } else { "(exists ((_q" }, qid, " Int)) ", if is_all { "(=> " } else { "(and " });
     smt_emit_dom_guard(dom, "_q", qid);
@@ -3510,12 +3828,50 @@ recursive fn smt_emit_quant_chain(n: i64, bi: i64, is_all: bool) {
     cbuf.append("))");
 }
 
+var smt_ex_buf: u8[>..] = [];
+
+recursive fn smt_emit_except_path(base_off: i64, base_len: i64, ex: i64, depth: i64) {
+    let nkeys = nodes[ex].n;
+    let k_mark = smt_ex_buf.len;
+    let key_off = smt_ex_buf.len;
+    {
+        let tmp_s = cbuf.len;
+        sexpr(kid(ex, depth));
+        smt_ex_buf.append(cbuf[tmp_s..]);
+        cbuf.resize(tmp_s);
+    }
+    let key_len = smt_ex_buf.len - key_off;
+    let sel_off = smt_ex_buf.len;
+    smt_ex_buf.append("(select ");
+    smt_ex_buf.append(smt_ex_buf[base_off..base_off + base_len]);
+    smt_ex_buf.push(' ');
+    smt_ex_buf.append(smt_ex_buf[key_off..key_off + key_len]);
+    smt_ex_buf.push(')');
+    let sel_len = smt_ex_buf.len - sel_off;
+
+    cbuf.append("(store ");
+    cbuf.append(smt_ex_buf[base_off..base_off + base_len]);
+    cbuf.push(' ');
+    cbuf.append(smt_ex_buf[key_off..key_off + key_len]);
+    cbuf.push(' ');
+    if depth + 1 >= nkeys {
+        smt_push_sym(AT_NAME, smt_ex_buf[sel_off..sel_off + sel_len]);
+        sexpr(nodes[ex].b);
+        smt_pop_bind();
+    } else {
+        smt_emit_except_path(sel_off, sel_len, ex, depth + 1);
+    }
+    cbuf.push(')');
+    smt_ex_buf.resize(k_mark);
+}
+
 recursive fn sexpr(n: i64) {
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_NUM {
         let v = vh[nd.a].off;
-        if v < 0 { format(cbuf, "(- ", -v, ")"); } else { format(cbuf, v); }
+        if v == TLA_I64_MIN { cbuf.append("(- 9223372036854775808)"); }
+        else if v < 0 { format(cbuf, "(- ", -v, ")"); } else { format(cbuf, v); }
         return;
     }
     if k == N_CONSTV { smt_emit_val_id(nd.a); return; }
@@ -3548,7 +3904,25 @@ recursive fn sexpr(n: i64) {
         }
         fail(nd.line, "--prove/--chc: field access on non-record variable");
     }
+    if k == N_TUPLE {
+        let is_b = nd.n > 0 && smt_guess_expr_sort(kid(n, 0), 8) == SMT_BOOL;
+        for _ in 0..nd.n { cbuf.append("(store "); }
+        format(cbuf, "((as const (Array Int ", if is_b { "Bool" } else { "Int" }, ")) ", if is_b { "false" } else { "0" }, ")");
+        for i in 0..nd.n {
+            format(cbuf, " ", i + 1, " ");
+            sexpr(kid(n, i));
+            cbuf.push(')');
+        }
+        return;
+    }
     if k == N_INDEX {
+        if nodes[nd.a].k == N_TUPLE && (nodes[nd.b].k == N_NUM || (nodes[nd.b].k == N_CONSTV && vk(nodes[nd.b].a) == V_INT)) {
+            let idx = vh[nodes[nd.b].a].off;
+            if idx >= 1 && idx <= nodes[nd.a].n {
+                sexpr(kid(nd.a, idx - 1));
+                return;
+            }
+        }
         cbuf.append("(select ");
         sexpr(nd.a);
         cbuf.push(' ');
@@ -3557,37 +3931,31 @@ recursive fn sexpr(n: i64) {
         return;
     }
     if k == N_EXCEPT {
-        // [f EXCEPT ![k1] = v1, ![k2] = v2] -> nested (store ...); pushes AT_NAME onto smt_bnames for @ and outer De Bruijn indices!
-        for i in 0..nd.n {
-            if nodes[kid(n, i)].n != 1 { fail(nd.line, "--prove/--chc: multi-key EXCEPT path not supported"); }
+        // [f EXCEPT ![k1] = v1, ![k2][k3] = v2] -> nested `(store ...)` supporting multi-key paths and sequential `@`.
+        let ex_mark = smt_ex_buf.len;
+        let base_off = smt_ex_buf.len;
+        {
+            let tmp_s = cbuf.len;
+            sexpr(nd.a);
+            smt_ex_buf.append(cbuf[tmp_s..]);
+            cbuf.resize(tmp_s);
         }
-        for _ in 0..nd.n { cbuf.append("(store "); }
-        var cur_s = cbuf.len;
-        sexpr(nd.a);
-        var cur_e = cbuf.len;
+        var cur_off = base_off;
+        var cur_len = smt_ex_buf.len - base_off;
         for i in 0..nd.n {
             let ex = kid(n, i);
-            let key_n = kid(ex, 0);
-            cbuf.push(' ');
-            let key_start = cbuf.len;
-            sexpr(key_n);
-            let key_end = cbuf.len;
-            cbuf.push(' ');
+            let next_off = smt_ex_buf.len;
             {
-                var at_s: u8[>..] = [];
-                at_s.append("(select ");
-                at_s.append(cbuf[cur_s..cur_e]);
-                at_s.push(' ');
-                at_s.append(cbuf[key_start..key_end]);
-                at_s.push(')');
-                smt_push_sym(AT_NAME, at_s);
+                let tmp_s = cbuf.len;
+                smt_emit_except_path(cur_off, cur_len, ex, 0);
+                smt_ex_buf.append(cbuf[tmp_s..]);
+                cbuf.resize(tmp_s);
             }
-            sexpr(nodes[ex].b);
-            smt_pop_bind();
-            cbuf.push(')');
-            cur_s -= 7;   // include preceding "(store " for sequential EXCEPT @ semantics
-            cur_e = cbuf.len;
+            cur_off = next_off;
+            cur_len = smt_ex_buf.len - next_off;
         }
+        cbuf.append(smt_ex_buf[cur_off..cur_off + cur_len]);
+        smt_ex_buf.resize(ex_mark);
         return;
     }
     if k == N_FUNC {
@@ -3656,13 +4024,25 @@ recursive fn sexpr(n: i64) {
         cbuf.append("((_ map and) "); sexpr(nd.a); cbuf.append(" ((_ map not) "); sexpr(nd.b); cbuf.append("))");
         return;
     }
-    if k == N_SUBEQ {
+    if k == N_SUBEQ || k == N_SUPSETEQ || k == N_PSUBSET || k == N_PSUPSET {
+        let rev = k == N_SUPSETEQ || k == N_PSUPSET;
+        let strict = k == N_PSUBSET || k == N_PSUPSET;
+        let la = if rev { nd.b } else { nd.a };
+        let lb = if rev { nd.a } else { nd.b };
         let qid = smt_qctr; smt_qctr += 1;
+        if strict { cbuf.append("(and "); }
         format(cbuf, "(forall ((_e", qid, " Int)) (=> (select ");
-        sexpr(nd.a);
+        sexpr(la);
         format(cbuf, " _e", qid, ") (select ");
-        sexpr(nd.b);
+        sexpr(lb);
         format(cbuf, " _e", qid, ")))");
+        if strict {
+            cbuf.append(" (not (= ");
+            sexpr(la);
+            cbuf.push(' ');
+            sexpr(lb);
+            cbuf.append(")))");
+        }
         return;
     }
     if k == N_FORALL || k == N_EXISTS {
@@ -3831,37 +4211,37 @@ fn smt_emit_var_eq_rhs(v: i64, rhs: i64) {
             var matched_field = false;
             for rf in smt_rec_fields { if rf.v == v && rf.fname == kf { matched_field = true; break; } }
             if !matched_field { fail(nodes[rhs].line, "--prove/--chc: unknown field in record EXCEPT"); }
-            for ej in 0..ei {
-                let prev_k = kid(kid(rhs, ej), 0);
-                if nodes[prev_k].a == kf { fail(nodes[rhs].line, "--prove/--chc: duplicate field update in record EXCEPT"); }
-            }
         }
         for rf in smt_rec_fields {
             if rf.v != v { continue; }
-            var found_rhs: i64 = -1;
+            let f_mark = smt_ex_buf.len;
+            var cur_off = smt_ex_buf.len;
+            smt_ex_buf.append(if src_p { "next_" } else { "v_" });
+            smt_ex_buf.append(name_text(var_names[src_v]));
+            smt_ex_buf.append("__");
+            smt_ex_buf.append(smt_field_text(rf.fname));
+            var cur_len = smt_ex_buf.len - cur_off;
             for ei in 0..nodes[rhs].n {
                 let ex = kid(rhs, ei);
                 let key_n = kid(ex, 0);
                 if nodes[key_n].k == N_CONSTV && nodes[key_n].a == rf.fname {
-                    found_rhs = nodes[ex].b;
+                    smt_push_sym(AT_NAME, smt_ex_buf[cur_off..cur_off + cur_len]);
+                    let next_off = smt_ex_buf.len;
+                    {
+                        let tmp_s = cbuf.len;
+                        sexpr(nodes[ex].b);
+                        smt_ex_buf.append(cbuf[tmp_s..]);
+                        cbuf.resize(tmp_s);
+                    }
+                    smt_pop_bind();
+                    cur_off = next_off;
+                    cur_len = smt_ex_buf.len - next_off;
                 }
             }
             cbuf.append(" (= "); smt_rec_field_ref(v, rf.fname, true); cbuf.push(' ');
-            if found_rhs >= 0 {
-                {
-                    var at_s: u8[>..] = [];
-                    at_s.append(if src_p { "next_" } else { "v_" });
-                    at_s.append(name_text(var_names[src_v]));
-                    at_s.append("__");
-                    at_s.append(smt_field_text(rf.fname));
-                    smt_push_sym(AT_NAME, at_s);
-                }
-                sexpr(found_rhs);
-                smt_pop_bind();
-            } else {
-                smt_rec_field_ref(src_v, rf.fname, src_p);
-            }
+            cbuf.append(smt_ex_buf[cur_off..cur_off + cur_len]);
             cbuf.push(')');
+            smt_ex_buf.resize(f_mark);
         }
         return;
     }
@@ -4098,6 +4478,9 @@ let LV_INT      = 1;
 let LV_ARR_BOOL = 2;
 let LV_ARR_INT  = 3;
 let LV_MASK     = 4;
+let LV_REC      = 5;
+let LV_TUP      = 6;
+let LV_SEQ      = 7;
 
 struct LiftEnv {
     up:   i64,
@@ -4106,11 +4489,28 @@ struct LiftEnv {
     kind: i64, // 0 = scalar/int, 1 = bool, 2 = tuple binder
 }
 
+var lift_lib_mode: bool     = false;
+var l_gpu_mode:    bool     = false;
 var l_vk:       i64[>..]     = [];  // per-var LV_* kind
 var l_vdom:     i64[>..]     = [];  // per-var domain V_SET id (for LV_ARR_*)
+var l_vcodom:   i64[>..]     = [];  // per-var codomain V_SET id (for LV_ARR_INT in --lift-gpu)
 var l_vt_off:   i64[>..]     = [];  // per-var start offset in l_vt_doms (for LV_MASK tuple/scalar universe)
 var l_vt_len:   i64[>..]     = [];  // per-var arity in l_vt_doms (1 for scalar set, k for k-tuple set)
 var l_vt_doms:  i64[>..]     = [];  // component V_SET value ids for bitmask universes
+var l_rf_off:   i64[>..]     = [];  // per-var offset in l_rf_names/l_rf_bool (LV_REC / LV_TUP)
+var l_rf_len:   i64[>..]     = [];  // per-var field count (LV_REC) or arity (LV_TUP)
+var l_rf_names: i64[>..]     = [];  // V_STR field names for LV_REC
+var l_rf_bool:  bool[>..]    = [];  // per-field is_bool for LV_REC / LV_TUP
+var l_seq_cap:  i64[>..]     = [];  // per-var bounded capacity K for LV_SEQ
+var l_seq_bool: bool[>..]    = [];  // per-var element is_bool for LV_SEQ
+var l_vrange_set: i64[>..]   = [];  // per-var finite V_SET id (for --lift-gpu)
+var l_vrange_lo:  i64[>..]   = [];  // per-var finite integer lo (inclusive, for --lift-gpu)
+var l_vrange_hi:  i64[>..]   = [];  // per-var finite integer hi (inclusive, for --lift-gpu)
+var l_vrange_has: bool[>..]  = [];  // per-var has finite int range
+var l_gpu_shift:  i64[>..]   = [];  // per-var bit offset in 63-bit packed u64
+var l_gpu_bits:   i64[>..]   = [];  // per-var bit width
+var l_gpu_elem_b: i64[>..]   = [];  // per-element bit width for LV_ARR_INT
+var l_gpu_elem_lo: i64[>..]  = [];  // per-element lo for LV_ARR_INT
 var l_strs:     i64[>..]     = [];  // deduplicated V_STR / V_MVAL value ids
 var l_envs:     LiftEnv[>..] = [];  // parent-linked lexical binder environments
 var l_bnames:   u8[>..]      = [];  // binder Goose expression names
@@ -4214,7 +4614,8 @@ fn lift_emit_val_const(out: u8[>..]&, v: i64) {
     let kd = vk(v);
     if kd == V_BOOL { out.append(if v == v_true { "true" } else { "false" }); return; }
     if kd == V_INT {
-        if vh[v].off < 0 { format(out, "(", vh[v].off, ")"); }
+        if vh[v].off == TLA_I64_MIN { out.append("(-9223372036854775807 - 1)"); }
+        else if vh[v].off < 0 { format(out, "(", vh[v].off, ")"); }
         else { format(out, vh[v].off); }
         return;
     }
@@ -4251,6 +4652,65 @@ fn lift_strip(n: i64) -> i64 {
     return t;
 }
 
+fn lift_rec_find_field(v: i64, fname: i64) -> i64 {
+    let off = l_rf_off[v];
+    for i in 0..l_rf_len[v] {
+        if l_rf_names[off + i] == fname { return i; }
+    }
+    return -1;
+}
+
+fn lift_field_text(fnm: i64) -> const u8[:] {
+    return sbytes[vh[fnm].off..vh[fnm].off + vh[fnm].len];
+}
+
+fn lift_var_pfx(primed_v: bool) -> const u8[:] {
+    if l_gpu_mode { return if primed_v { "nxt_" } else { "cur_" }; }
+    return if primed_v { "nxt." } else { "cur." };
+}
+
+fn lift_emit_seq_zero_tail(out: u8[>..]&, v: i64) {
+    let vnm = name_text(var_names[v]);
+    let cap = l_seq_cap[v];
+    let zval = if l_seq_bool[v] { "false" } else { "0" };
+    let zi = lift_tmp();
+    format(out, "for _zi", zi, " in nxt.", vnm, ".len..", cap, " { nxt.", vnm, ".data[_zi", zi, "] = ", zval, "; }\n");
+}
+
+// Order-independent check: returns `(true, min_val)` iff `dom` (distinct V_SET) is the exact integer range `min..min+n-1`.
+fn lift_set_int_range(dom: i64) -> bool, i64 {
+    let n = vlen(dom);
+    if n <= 0 { return false, 0; }
+    if vk(velem(dom, 0)) != V_INT { return false, 0; }
+    var mn = vh[velem(dom, 0)].off;
+    var mx = mn;
+    for i in 1..n {
+        let e = velem(dom, i);
+        if vk(e) != V_INT { return false, 0; }
+        let v = vh[e].off;
+        if v < mn { mn = v; }
+        if v > mx { mx = v; }
+    }
+    if ((mx as! u64) - (mn as! u64)) != ((n - 1) as! u64) { return false, 0; }
+    return true, mn;
+}
+
+fn lift_record_vrange_set(v: i64, sv: i64) {
+    if vk(sv) != V_SET || vlen(sv) <= 0 { return; }
+    if l_vrange_set[v] < 0 || vlen(sv) < vlen(l_vrange_set[v]) {
+        l_vrange_set[v] = sv;
+    }
+    let contig, lo = lift_set_int_range(sv);
+    if contig {
+        let hi = lo + vlen(sv) - 1;
+        if !l_vrange_has[v] || (hi - lo) < (l_vrange_hi[v] - l_vrange_lo[v]) {
+            l_vrange_lo[v] = lo;
+            l_vrange_hi[v] = hi;
+            l_vrange_has[v] = true;
+        }
+    }
+}
+
 // Scans `Init` and `TypeOK` / `invariants` to infer concrete Goose types for every variable.
 recursive fn lift_scan_init(n: i64) {
     let t = lift_strip(n);
@@ -4261,22 +4721,64 @@ recursive fn lift_scan_init(n: i64) {
         let v = var_of(nd.a);
         if v < 0 || v >= nv { return; }
         let rhs = lift_strip(nd.b);
-        if nd.k == N_EQ && (nodes[rhs].k == N_CONSTV || nodes[rhs].k == N_NUM) {
+        if nd.k == N_EQ && nodes[rhs].k == N_REC && nodes[rhs].n > 0 {
+            if l_vk[v] != LV_REC {
+                l_vk[v] = LV_REC;
+                l_rf_off[v] = l_rf_names.len;
+                l_rf_len[v] = nodes[rhs].n;
+                for fi in 0..nodes[rhs].n {
+                    let f = kid(rhs, fi);
+                    l_rf_names.push(nodes[f].a);
+                    let fb = lift_strip(nodes[f].b);
+                    let is_b = (nodes[fb].k == N_CONSTV || nodes[fb].k == N_NUM) && vk(nodes[fb].a) == V_BOOL;
+                    l_rf_bool.push(is_b);
+                }
+            }
+        } else if nd.k == N_EQ && nodes[rhs].k == N_TUPLE {
+            if nodes[rhs].n == 0 {
+                l_vk[v] = LV_SEQ;
+            } else if l_vk[v] != LV_SEQ && l_vk[v] != LV_TUP {
+                l_vk[v] = LV_TUP;
+                l_rf_off[v] = l_rf_bool.len;
+                l_rf_len[v] = nodes[rhs].n;
+                for fi in 0..nodes[rhs].n {
+                    let fe = lift_strip(kid(rhs, fi));
+                    let is_b = (nodes[fe].k == N_CONSTV || nodes[fe].k == N_NUM) && vk(nodes[fe].a) == V_BOOL;
+                    l_rf_names.push(0);
+                    l_rf_bool.push(is_b);
+                }
+            }
+        } else if nd.k == N_EQ && (nodes[rhs].k == N_CONSTV || nodes[rhs].k == N_NUM) {
             let cv = nodes[rhs].a;
             if vk(cv) == V_BOOL { l_vk[v] = LV_BOOL; }
             else if vk(cv) == V_INT || vk(cv) == V_STR || vk(cv) == V_MVAL { l_vk[v] = LV_INT; }
             else if vk(cv) == V_SET && vlen(cv) == 0 { l_vk[v] = LV_MASK; }
+            else if vk(cv) == V_FUN && vlen(cv) == 0 { l_vk[v] = LV_SEQ; }
             else if vk(cv) == V_FUN && vlen(cv) > 0 {
-                let mark = tmp.len;
                 let npairs = vlen(cv) / 2;
-                var all_bool = true;
+                var all_str = true;
                 for i in 0..npairs {
-                    tmp.push(velem(cv, 2 * i));
-                    if vk(velem(cv, 2 * i + 1)) != V_BOOL { all_bool = false; }
+                    if vk(velem(cv, 2 * i)) != V_STR { all_str = false; break; }
                 }
-                let dset = mk_set(mark);
-                l_vk[v] = if all_bool { LV_ARR_BOOL } else { LV_ARR_INT };
-                l_vdom[v] = dset;
+                if all_str && l_vk[v] != LV_REC {
+                    l_vk[v] = LV_REC;
+                    l_rf_off[v] = l_rf_names.len;
+                    l_rf_len[v] = npairs;
+                    for i in 0..npairs {
+                        l_rf_names.push(velem(cv, 2 * i));
+                        l_rf_bool.push(vk(velem(cv, 2 * i + 1)) == V_BOOL);
+                    }
+                } else if !all_str {
+                    let mark = tmp.len;
+                    var all_bool = true;
+                    for i in 0..npairs {
+                        tmp.push(velem(cv, 2 * i));
+                        if vk(velem(cv, 2 * i + 1)) != V_BOOL { all_bool = false; }
+                    }
+                    let dset = mk_set(mark);
+                    l_vk[v] = if all_bool { LV_ARR_BOOL } else { LV_ARR_INT };
+                    l_vdom[v] = dset;
+                }
             }
         } else if nd.k == N_EQ && nodes[rhs].k == N_FUNC && nodes[rhs].n == 1 {
             let b = kid(rhs, 0);
@@ -4298,6 +4800,45 @@ recursive fn lift_scan_init(n: i64) {
     }
 }
 
+// Scans invariants & Next for `Len(v) <= K` / `Len(v) < K` sequence bounds and `Append`/`Tail` usage.
+recursive fn lift_scan_seq_bounds(n: i64, depth: i64) {
+    if depth <= 0 || n < 0 || n >= nodes.len { return; }
+    let t = lift_strip(n);
+    let nd = nodes[t];
+    if nd.k == N_BUILTIN && (nd.a == B_APPEND || nd.a == B_TAIL || nd.a == B_HEAD || nd.a == B_SUBSEQ) {
+        let v = var_of(lift_strip(kid(t, 0)));
+        if v >= 0 && v < nv && (l_vk[v] == LV_INT || l_vk[v] == LV_TUP || l_vk[v] == LV_SEQ) {
+            l_vk[v] = LV_SEQ;
+        }
+    }
+    if (nd.k == N_LE || nd.k == N_LT) {
+        let lhs = lift_strip(nd.a);
+        let rhs = lift_strip(nd.b);
+        if nodes[lhs].k == N_BUILTIN && nodes[lhs].a == B_LEN && is_static(rhs, -1) && !infinite_set(rhs) {
+            let v = var_of(lift_strip(kid(lhs, 0)));
+            let kv = fold(rhs, -1);
+            if v >= 0 && v < nv && vk(kv) == V_INT {
+                let bound = vh[kv].off;
+                if bound > 0 && bound <= 256 && (l_seq_cap[v] == 0 || bound > l_seq_cap[v]) {
+                    l_seq_cap[v] = bound;
+                }
+            }
+        }
+    }
+    if nd.k == N_DEF { lift_scan_seq_bounds(defs[nd.a].body, depth - 1); return; }
+    if nd.k == N_APPLY {
+        for i in 0..nd.n { lift_scan_seq_bounds(kid(t, i), depth - 1); }
+        lift_scan_seq_bounds(defs[nd.a].body, depth - 1);
+        return;
+    }
+    if nd.k != N_LAMBDA && nd.k != N_LETDEF && !(nd.k == N_BINDER && nd.c == 1) {
+        for i in 0..nd.n { lift_scan_seq_bounds(kid(t, i), depth - 1); }
+    }
+    if a_ref(t) { lift_scan_seq_bounds(nd.a, depth - 1); }
+    if b_ref(nd.k) { lift_scan_seq_bounds(nd.b, depth - 1); }
+    if nd.k == N_IF { lift_scan_seq_bounds(nd.c, depth - 1); }
+}
+
 recursive fn lift_scan_type_inv(n: i64) {
     let t = lift_strip(n);
     let nd = nodes[t];
@@ -4306,16 +4847,50 @@ recursive fn lift_scan_type_inv(n: i64) {
         let v = var_of(nd.a);
         if v >= 0 && v < nv {
             let rhs = lift_strip(nd.b);
-            if nodes[rhs].k == N_FUNCSET && l_vdom[v] < 0 && is_static(nodes[rhs].a, -1) && !infinite_set(nodes[rhs].a) {
+            if nodes[rhs].k == N_SEQSET {
+                l_vk[v] = LV_SEQ;
+                let dom_n = lift_strip(nodes[rhs].a);
+                if is_static(dom_n, -1) && !infinite_set(dom_n) {
+                    l_seq_bool[v] = lift_set_is_bool(fold(dom_n, -1));
+                }
+            } else if nodes[rhs].k == N_RECSET && nodes[rhs].n > 0 {
+                if l_vk[v] != LV_REC {
+                    l_vk[v] = LV_REC;
+                    l_rf_off[v] = l_rf_names.len;
+                    l_rf_len[v] = nodes[rhs].n;
+                    for fi in 0..nodes[rhs].n {
+                        let f = kid(rhs, fi);
+                        l_rf_names.push(nodes[f].a);
+                        let fs = lift_strip(nodes[f].b);
+                        let is_b = is_static(fs, -1) && !infinite_set(fs) && lift_set_is_bool(fold(fs, -1));
+                        l_rf_bool.push(is_b);
+                    }
+                }
+            } else if nodes[rhs].k == N_CROSS && nodes[rhs].n > 0 && l_vk[v] != LV_SEQ {
+                if l_vk[v] != LV_TUP {
+                    l_vk[v] = LV_TUP;
+                    l_rf_off[v] = l_rf_bool.len;
+                    l_rf_len[v] = nodes[rhs].n;
+                    for fi in 0..nodes[rhs].n {
+                        let fs = lift_strip(kid(rhs, fi));
+                        let is_b = is_static(fs, -1) && !infinite_set(fs) && lift_set_is_bool(fold(fs, -1));
+                        l_rf_names.push(0);
+                        l_rf_bool.push(is_b);
+                    }
+                }
+            } else if nodes[rhs].k == N_FUNCSET && is_static(nodes[rhs].a, -1) && !infinite_set(nodes[rhs].a) {
                 let dset = fold(nodes[rhs].a, -1);
                 if vk(dset) == V_SET && vlen(dset) > 0 {
                     var is_b = false;
                     if is_static(nodes[rhs].b, -1) && !infinite_set(nodes[rhs].b) {
                         let rset = fold(nodes[rhs].b, -1);
                         is_b = lift_set_is_bool(rset);
+                        if !is_b { l_vcodom[v] = rset; }
                     }
-                    l_vk[v] = if is_b { LV_ARR_BOOL } else { LV_ARR_INT };
-                    l_vdom[v] = dset;
+                    if l_vdom[v] < 0 {
+                        l_vk[v] = if is_b { LV_ARR_BOOL } else { LV_ARR_INT };
+                        l_vdom[v] = dset;
+                    }
                 }
             } else if nodes[rhs].k == N_SUBSET && l_vt_len[v] == 0 && is_static(nodes[rhs].a, -1) && !infinite_set(nodes[rhs].a) {
                 let u = fold(nodes[rhs].a, -1);
@@ -4325,9 +4900,13 @@ recursive fn lift_scan_type_inv(n: i64) {
                     l_vt_len[v] = 1;
                     l_vt_doms.push(u);
                 }
-            } else if l_vk[v] == LV_INT && l_vdom[v] < 0 && l_vt_len[v] == 0 && is_static(rhs, -1) && !infinite_set(rhs) {
+            } else if is_static(rhs, -1) && !infinite_set(rhs) {
                 let sv = fold(rhs, -1);
-                if lift_set_is_bool(sv) { l_vk[v] = LV_BOOL; }
+                if l_vk[v] == LV_INT && l_vdom[v] < 0 && l_vt_len[v] == 0 && lift_set_is_bool(sv) {
+                    l_vk[v] = LV_BOOL;
+                } else {
+                    lift_record_vrange_set(v, sv);
+                }
             }
         }
         return;
@@ -4503,7 +5082,7 @@ recursive fn lift_emit_quant(out: u8[>..]&, qn: i64, is_all: bool, env: i64) {
                 if ci > 0 { out.append(", "); }
                 format(out, "_b", pfx_id, "_", ci);
             }
-            format(out, ");\nif _bt", bt, " < 64 && (((", if l_primed { "nxt." } else { "cur." },
+            format(out, ");\nif _bt", bt, " < 64 && (((", lift_var_pfx(l_primed),
                    name_text(var_names[mv]), " >> _bt", bt, ") & 1) != 0) {\n");
             if n_closes < 32 { is_loop[n_closes] = false; }
             n_closes += 1;
@@ -4555,7 +5134,10 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
     let nd = nodes[t];
     if nd.k == N_CONSTV || nd.k == N_NUM { lift_emit_val_const(out, nd.a); return; }
     if nd.k == N_VAR {
-        format(out, if l_primed { "nxt." } else { "cur." }, name_text(var_names[nd.a]));
+        if l_gpu_mode && (l_vk[nd.a] == LV_ARR_BOOL || l_vk[nd.a] == LV_ARR_INT) {
+            fail(nd.line, "--lift-gpu: bare array variable reference not supported");
+        }
+        format(out, lift_var_pfx(l_primed), name_text(var_names[nd.a]));
         return;
     }
     if nd.k == N_PRIME {
@@ -4606,6 +5188,43 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
     }
     if nd.k == N_EQ || nd.k == N_NEQ || nd.k == N_LT || nd.k == N_LE || nd.k == N_GT || nd.k == N_GE ||
        nd.k == N_PLUS || nd.k == N_MINUS || nd.k == N_STAR {
+        if nd.k == N_EQ || nd.k == N_NEQ {
+            let la = lift_strip(nd.a);
+            let lb = lift_strip(nd.b);
+            let va = var_of(la);
+            let vb = var_of(lb);
+            let lb_empty_seq = (nodes[lb].k == N_TUPLE && nodes[lb].n == 0) || (nodes[lb].k == N_CONSTV && vk(nodes[lb].a) == V_FUN && vlen(nodes[lb].a) == 0);
+            let la_empty_seq = (nodes[la].k == N_TUPLE && nodes[la].n == 0) || (nodes[la].k == N_CONSTV && vk(nodes[la].a) == V_FUN && vlen(nodes[la].a) == 0);
+            if va >= 0 && va < nv && l_vk[va] == LV_SEQ && lb_empty_seq {
+                format(out, "(", lift_var_pfx(l_primed), name_text(var_names[va]), ".len", if nd.k == N_EQ { " == 0)" } else { " != 0)" });
+                return;
+            }
+            if vb >= 0 && vb < nv && l_vk[vb] == LV_SEQ && la_empty_seq {
+                format(out, "(", lift_var_pfx(l_primed), name_text(var_names[vb]), ".len", if nd.k == N_EQ { " == 0)" } else { " != 0)" });
+                return;
+            }
+            if l_gpu_mode {
+                var pa = l_primed; var na = la;
+                if nodes[na].k == N_PRIME { pa = true; na = lift_strip(nodes[na].a); }
+                var pb = l_primed; var nb = lb;
+                if nodes[nb].k == N_PRIME { pb = true; nb = lift_strip(nodes[nb].a); }
+                let ava = var_of(na); let avb = var_of(nb);
+                if ava >= 0 && avb >= 0 && (l_vk[ava] == LV_ARR_BOOL || l_vk[ava] == LV_ARR_INT) &&
+                   l_vk[ava] == l_vk[avb] && l_vdom[ava] == l_vdom[avb] {
+                    let an = vlen(l_vdom[ava]);
+                    if nd.k == N_NEQ { out.append("!"); }
+                    out.push('(');
+                    for ai in 0..an {
+                        if ai > 0 { out.append(" && "); }
+                        format(out, "(", lift_var_pfx(pa), name_text(var_names[ava]), "_", ai, " == ",
+                               lift_var_pfx(pb), name_text(var_names[avb]), "_", ai, ")");
+                    }
+                    if an == 0 { out.append("true"); }
+                    out.push(')');
+                    return;
+                }
+            }
+        }
         let op = if nd.k == N_EQ { " == " } else if nd.k == N_NEQ { " != " }
                  else if nd.k == N_LT { " < " } else if nd.k == N_LE { " <= " }
                  else if nd.k == N_GT { " > " } else if nd.k == N_GE { " >= " }
@@ -4662,6 +5281,47 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
         for _ in 0..n_open { out.append(" })"); }
         return;
     }
+    if nd.k == N_DOTF {
+        let base = lift_strip(nd.a);
+        var bp = l_primed;
+        var bnode = base;
+        if nodes[bnode].k == N_PRIME { bp = true; bnode = lift_strip(nodes[bnode].a); }
+        let v = var_of(bnode);
+        if v >= 0 && v < nv && l_vk[v] == LV_REC && lift_rec_find_field(v, nd.b) >= 0 {
+            format(out, lift_var_pfx(bp), name_text(var_names[v]), ".", lift_field_text(nd.b));
+            return;
+        }
+        fail(nd.line, "--lift: unsupported field access");
+    }
+    if nd.k == N_BUILTIN {
+        if nd.a == B_LEN {
+            let a0 = lift_strip(kid(t, 0));
+            var bp = l_primed;
+            var bnode = a0;
+            if nodes[bnode].k == N_PRIME { bp = true; bnode = lift_strip(nodes[bnode].a); }
+            let v = var_of(bnode);
+            if v >= 0 && v < nv && l_vk[v] == LV_SEQ {
+                format(out, "(", lift_var_pfx(bp), name_text(var_names[v]), ".len as i64)");
+                return;
+            }
+            if v >= 0 && v < nv && l_vk[v] == LV_TUP {
+                format(out, l_rf_len[v]);
+                return;
+            }
+        }
+        if nd.a == B_HEAD {
+            let a0 = lift_strip(kid(t, 0));
+            var bp = l_primed;
+            var bnode = a0;
+            if nodes[bnode].k == N_PRIME { bp = true; bnode = lift_strip(nodes[bnode].a); }
+            let v = var_of(bnode);
+            if v >= 0 && v < nv && l_vk[v] == LV_SEQ {
+                format(out, lift_var_pfx(bp), name_text(var_names[v]), ".data[0]");
+                return;
+            }
+        }
+        fail(nd.line, "--lift: unsupported builtin in expression");
+    }
     if nd.k == N_INDEX {
         let base = lift_strip(nd.a);
         if nodes[base].k == N_BOUND {
@@ -4674,11 +5334,44 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
                 }
             }
         }
-        let v = var_of(base);
+        var bp = l_primed;
+        var bnode = base;
+        if nodes[bnode].k == N_PRIME { bp = true; bnode = lift_strip(nodes[bnode].a); }
+        let v = var_of(bnode);
         if v >= 0 && v < nv && (l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT) {
-            format(out, if l_primed { "nxt." } else { "cur." }, name_text(var_names[v]), "[");
+            if l_gpu_mode {
+                let n = vlen(l_vdom[v]);
+                let defv = if l_vk[v] == LV_ARR_BOOL { "false" } else { "0" };
+                let pfx = lift_var_pfx(bp);
+                let vnm = name_text(var_names[v]);
+                out.append("(match (");
+                lift_emit_dom_index_node(out, l_vdom[v], nd.b, env);
+                out.append(") { ");
+                for ai in 0..n {
+                    format(out, ai, " => ", pfx, vnm, "_", ai, ", ");
+                }
+                format(out, "_ => ", defv, " })");
+                return;
+            }
+            format(out, lift_var_pfx(bp), name_text(var_names[v]), "[");
             lift_emit_dom_index_node(out, l_vdom[v], nd.b, env);
             out.push(']');
+            return;
+        }
+        if v >= 0 && v < nv && l_vk[v] == LV_TUP {
+            let kn = lift_strip(nd.b);
+            if (nodes[kn].k == N_CONSTV || nodes[kn].k == N_NUM) && vk(nodes[kn].a) == V_INT {
+                let idx = vh[nodes[kn].a].off;
+                if idx >= 1 && idx <= l_rf_len[v] {
+                    format(out, lift_var_pfx(bp), name_text(var_names[v]), ".e", idx - 1);
+                    return;
+                }
+            }
+        }
+        if v >= 0 && v < nv && l_vk[v] == LV_SEQ {
+            format(out, lift_var_pfx(bp), name_text(var_names[v]), ".data[(");
+            lift_emit_expr(out, nd.b, env);
+            out.append(") - 1]");
             return;
         }
         fail(nd.line, "--lift: unsupported index base");
@@ -4719,7 +5412,7 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
             let bt = lift_tmp();
             format(out, "(if true { let _bt", bt, " = ");
             lift_emit_mask_bit(out, mv, nd.a, env);
-            format(out, "; _bt", bt, " < 64 && (((", if l_primed { "nxt." } else { "cur." },
+            format(out, "; _bt", bt, " < 64 && (((", lift_var_pfx(l_primed),
                    name_text(var_names[mv]), " >> _bt", bt, ") & 1) != 0) } else { false })");
         } else if nodes[rhs].k == N_SUBSET {
             let lv = var_of(lift_strip(nd.a));
@@ -4753,10 +5446,21 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
             let rnode = lift_strip(nodes[rhs].b);
             let dlen = vlen(l_vdom[av]);
             if nodes[rnode].k == N_NAT && l_vk[av] == LV_ARR_INT {
-                let rv = lift_tmp();
-                format(out, "(if true { var _ok", rv, " = true; for _i", rv, " in 0..", dlen, " { if ",
-                       if l_primed { "nxt." } else { "cur." }, name_text(var_names[av]), "[_i", rv,
-                       "] < 0 { _ok", rv, " = false; break; } } _ok", rv, " } else { false })");
+                if l_gpu_mode {
+                    let pfx = lift_var_pfx(l_primed);
+                    let vnm = name_text(var_names[av]);
+                    out.push('(');
+                    for ai in 0..dlen {
+                        if ai > 0 { out.append(" && "); }
+                        format(out, "(", pfx, vnm, "_", ai, " >= 0)");
+                    }
+                    out.push(')');
+                } else {
+                    let rv = lift_tmp();
+                    format(out, "(if true { var _ok", rv, " = true; for _i", rv, " in 0..", dlen, " { if ",
+                           lift_var_pfx(l_primed), name_text(var_names[av]), "[_i", rv,
+                           "] < 0 { _ok", rv, " = false; break; } } _ok", rv, " } else { false })");
+                }
             } else if nodes[rnode].k == N_INTSET && l_vk[av] == LV_ARR_INT {
                 out.append("true");
             } else if is_static(rnode, -1) && !infinite_set(rnode) {
@@ -4766,11 +5470,35 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
                     out.append("true");
                 } else if vlen(rset) == 0 {
                     out.append(if dlen == 0 { "true" } else { "false" });
+                } else if l_gpu_mode {
+                    let contig, lo = lift_set_int_range(rset);
+                    let pfx = lift_var_pfx(l_primed);
+                    let vnm = name_text(var_names[av]);
+                    out.push('(');
+                    for ai in 0..dlen {
+                        if ai > 0 { out.append(" && "); }
+                        if contig {
+                            format(out, "(", pfx, vnm, "_", ai, " >= ");
+                            emit_i64_lit(out, lo);
+                            format(out, " && ", pfx, vnm, "_", ai, " <= ");
+                            emit_i64_lit(out, lo + vlen(rset) - 1);
+                            out.push(')');
+                        } else {
+                            out.push('(');
+                            for ri in 0..vlen(rset) {
+                                if ri > 0 { out.append(" || "); }
+                                format(out, pfx, vnm, "_", ai, " == ");
+                                lift_emit_val_const(out, velem(rset, ri));
+                            }
+                            out.push(')');
+                        }
+                    }
+                    out.push(')');
                 } else {
                     let rv = lift_tmp();
-                    let contig, lo = lift_dom_contig(rset);
+                    let contig, lo = lift_set_int_range(rset);
                     format(out, "(if true { var _ok", rv, " = true; for _i", rv, " in 0..", dlen, " { let _v", rv,
-                           " = ", if l_primed { "nxt." } else { "cur." }, name_text(var_names[av]), "[_i", rv, "]; ");
+                           " = ", lift_var_pfx(l_primed), name_text(var_names[av]), "[_i", rv, "]; ");
                     if contig {
                         format(out, "if _v", rv, " < ", lo, " || _v", rv, " >= ", lo + vlen(rset), " { _ok", rv, " = false; break; } ");
                     } else {
@@ -4786,6 +5514,121 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
                 }
             } else {
                 fail(nd.line, "--lift: unsupported function-set codomain");
+            }
+        } else if nodes[rhs].k == N_SEQSET {
+            let sv = var_of(lift_strip(nd.a));
+            if sv >= 0 && sv < nv && l_vk[sv] == LV_SEQ {
+                let dnode = lift_strip(nodes[rhs].a);
+                let rv = lift_tmp();
+                let vnm = name_text(var_names[sv]);
+                let pfx = lift_var_pfx(l_primed);
+                if nodes[dnode].k == N_NAT {
+                    format(out, "(if true { var _ok", rv, " = true; for _i", rv, " in 0..", pfx, vnm, ".len { if ", pfx, vnm, ".data[_i", rv, "] < 0 { _ok", rv, " = false; break; } } _ok", rv, " } else { false })");
+                } else if nodes[dnode].k == N_INTSET {
+                    out.append("true");
+                } else if is_static(dnode, -1) && !infinite_set(dnode) {
+                    let dset = fold(dnode, -1);
+                    if lift_set_is_bool(dset) && vlen(dset) == 2 && l_seq_bool[sv] {
+                        out.append("true");
+                    } else {
+                        let contig, lo = lift_dom_contig(dset);
+                        format(out, "(if true { var _ok", rv, " = true; for _i", rv, " in 0..", pfx, vnm, ".len { let _v", rv, " = ", pfx, vnm, ".data[_i", rv, "]; ");
+                        if contig {
+                            format(out, "if _v", rv, " < ", lo, " || _v", rv, " >= ", lo + vlen(dset), " { _ok", rv, " = false; break; } ");
+                        } else {
+                            out.append("if !(");
+                            for ri in 0..vlen(dset) {
+                                if ri > 0 { out.append(" || "); }
+                                format(out, "_v", rv, " == ");
+                                lift_emit_val_const(out, velem(dset, ri));
+                            }
+                            format(out, ") { _ok", rv, " = false; break; } ");
+                        }
+                        format(out, "} _ok", rv, " } else { false })");
+                    }
+                } else {
+                    fail(nd.line, "--lift: unsupported Seq(D) domain");
+                }
+            } else {
+                fail(nd.line, "--lift: Seq(D) membership on non-sequence variable");
+            }
+        } else if nodes[rhs].k == N_RECSET {
+            let rv_v = var_of(lift_strip(nd.a));
+            if rv_v >= 0 && rv_v < nv && l_vk[rv_v] == LV_REC {
+                let pfx = lift_var_pfx(l_primed);
+                out.push('(');
+                for fi in 0..nodes[rhs].n {
+                    if fi > 0 { out.append(" && "); }
+                    let f = kid(rhs, fi);
+                    let fdom = lift_strip(nodes[f].b);
+                    let fnm_id = nodes[f].a;
+                    if nodes[fdom].k == N_NAT {
+                        format(out, "(", pfx, name_text(var_names[rv_v]), ".", lift_field_text(fnm_id), " >= 0)");
+                    } else if nodes[fdom].k == N_INTSET {
+                        out.append("true");
+                    } else if is_static(fdom, -1) && !infinite_set(fdom) {
+                        let dset = fold(fdom, -1);
+                        if lift_set_is_bool(dset) && vlen(dset) == 2 {
+                            out.append("true");
+                        } else {
+                            let contig, lo = lift_dom_contig(dset);
+                            if contig {
+                                format(out, "(", pfx, name_text(var_names[rv_v]), ".", lift_field_text(fnm_id), " >= ", lo, " && ", pfx, name_text(var_names[rv_v]), ".", lift_field_text(fnm_id), " < ", lo + vlen(dset), ")");
+                            } else {
+                                out.push('(');
+                                for di in 0..vlen(dset) {
+                                    if di > 0 { out.append(" || "); }
+                                    format(out, pfx, name_text(var_names[rv_v]), ".", lift_field_text(fnm_id), " == ");
+                                    lift_emit_val_const(out, velem(dset, di));
+                                }
+                                out.push(')');
+                            }
+                        }
+                    } else {
+                        fail(nd.line, "--lift: unsupported record field domain");
+                    }
+                }
+                out.push(')');
+            } else {
+                fail(nd.line, "--lift: record-set membership on non-record variable");
+            }
+        } else if nodes[rhs].k == N_CROSS {
+            let tv_v = var_of(lift_strip(nd.a));
+            if tv_v >= 0 && tv_v < nv && l_vk[tv_v] == LV_TUP && nodes[rhs].n == l_rf_len[tv_v] {
+                let pfx = lift_var_pfx(l_primed);
+                out.push('(');
+                for fi in 0..nodes[rhs].n {
+                    if fi > 0 { out.append(" && "); }
+                    let fdom = lift_strip(kid(rhs, fi));
+                    if nodes[fdom].k == N_NAT {
+                        format(out, "(", pfx, name_text(var_names[tv_v]), ".e", fi, " >= 0)");
+                    } else if nodes[fdom].k == N_INTSET {
+                        out.append("true");
+                    } else if is_static(fdom, -1) && !infinite_set(fdom) {
+                        let dset = fold(fdom, -1);
+                        if lift_set_is_bool(dset) && vlen(dset) == 2 {
+                            out.append("true");
+                        } else {
+                            let contig, lo = lift_dom_contig(dset);
+                            if contig {
+                                format(out, "(", pfx, name_text(var_names[tv_v]), ".e", fi, " >= ", lo, " && ", pfx, name_text(var_names[tv_v]), ".e", fi, " < ", lo + vlen(dset), ")");
+                            } else {
+                                out.push('(');
+                                for di in 0..vlen(dset) {
+                                    if di > 0 { out.append(" || "); }
+                                    format(out, pfx, name_text(var_names[tv_v]), ".e", fi, " == ");
+                                    lift_emit_val_const(out, velem(dset, di));
+                                }
+                                out.push(')');
+                            }
+                        }
+                    } else {
+                        fail(nd.line, "--lift: unsupported tuple component domain");
+                    }
+                }
+                out.push(')');
+            } else {
+                fail(nd.line, "--lift: Cartesian product membership on non-tuple variable");
             }
         } else if nodes[rhs].k == N_DOTDOT {
             let rv = lift_tmp();
@@ -4908,6 +5751,168 @@ recursive fn lift_emit_assign(out: u8[>..]&, v: i64, rhs_n: i64, env: i64) {
     let rhs = lift_strip(rhs_n);
     let nd = nodes[rhs];
     let vnm = name_text(var_names[v]);
+    let npfx = lift_var_pfx(true);
+    if l_vk[v] == LV_REC {
+        if nd.k == N_REC {
+            for fi in 0..nd.n {
+                let f = kid(rhs, fi);
+                format(out, "nxt.", vnm, ".", lift_field_text(nodes[f].a), " = ");
+                lift_emit_expr(out, nodes[f].b, env);
+                out.append(";\n");
+            }
+            return;
+        }
+        if nd.k == N_CONSTV && vk(nd.a) == V_FUN {
+            let cv = nd.a;
+            for fi in 0..vlen(cv) / 2 {
+                format(out, "nxt.", vnm, ".", lift_field_text(velem(cv, 2 * fi)), " = ");
+                lift_emit_val_const(out, velem(cv, 2 * fi + 1));
+                out.append(";\n");
+            }
+            return;
+        }
+        if nd.k == N_EXCEPT {
+            if var_of(lift_strip(nd.a)) != v { lift_emit_assign(out, v, nd.a, env); }
+            for i in 0..nd.n {
+                let ex = kid(rhs, i);
+                if nodes[ex].n != 1 { fail(nd.line, "--lift: multi-key record EXCEPT not supported"); }
+                let kn = kid(ex, 0);
+                if nodes[kn].k != N_CONSTV || vk(nodes[kn].a) != V_STR { fail(nd.line, "--lift: dynamic key in record EXCEPT"); }
+                let fidx = lift_rec_find_field(v, nodes[kn].a);
+                if fidx < 0 { fail(nd.line, "--lift: unknown field in record EXCEPT"); }
+                let fnm_id = nodes[kn].a;
+                let rv = lift_tmp();
+                var at_env = env;
+                {
+                    let at_nm = str("nxt.", vnm, ".", lift_field_text(fnm_id));
+                    at_env = lift_push_env(env, at_nm[..], if l_rf_bool[l_rf_off[v] + fidx] { 1 } else { 0 });
+                }
+                format(out, "{ let _nv", rv, " = ");
+                lift_emit_expr(out, nodes[ex].b, at_env);
+                format(out, "; nxt.", vnm, ".", lift_field_text(fnm_id), " = _nv", rv, "; }\n");
+            }
+            return;
+        }
+        format(out, "nxt.", vnm, " = ");
+        lift_emit_expr(out, rhs, env);
+        out.append(";\n");
+        return;
+    }
+    if l_vk[v] == LV_TUP {
+        if nd.k == N_TUPLE && nd.n == l_rf_len[v] {
+            for fi in 0..nd.n {
+                format(out, "nxt.", vnm, ".e", fi, " = ");
+                lift_emit_expr(out, kid(rhs, fi), env);
+                out.append(";\n");
+            }
+            return;
+        }
+        if nd.k == N_EXCEPT {
+            if var_of(lift_strip(nd.a)) != v { lift_emit_assign(out, v, nd.a, env); }
+            for i in 0..nd.n {
+                let ex = kid(rhs, i);
+                if nodes[ex].n != 1 { fail(nd.line, "--lift: multi-key tuple EXCEPT not supported"); }
+                let kn = lift_strip(kid(ex, 0));
+                if (nodes[kn].k != N_CONSTV && nodes[kn].k != N_NUM) || vk(nodes[kn].a) != V_INT {
+                    fail(nd.line, "--lift: non-constant tuple EXCEPT index");
+                }
+                let idx = vh[nodes[kn].a].off;
+                if idx < 1 || idx > l_rf_len[v] { fail(nd.line, "--lift: tuple EXCEPT index out of range"); }
+                let rv = lift_tmp();
+                var at_env = env;
+                {
+                    let at_nm = str("nxt.", vnm, ".e", idx - 1);
+                    at_env = lift_push_env(env, at_nm[..], if l_rf_bool[l_rf_off[v] + idx - 1] { 1 } else { 0 });
+                }
+                format(out, "{ let _nv", rv, " = ");
+                lift_emit_expr(out, nodes[ex].b, at_env);
+                format(out, "; nxt.", vnm, ".e", idx - 1, " = _nv", rv, "; }\n");
+            }
+            return;
+        }
+        format(out, "nxt.", vnm, " = ");
+        lift_emit_expr(out, rhs, env);
+        out.append(";\n");
+        return;
+    }
+    if l_vk[v] == LV_SEQ {
+        let cap = l_seq_cap[v];
+        if (nd.k == N_TUPLE && nd.n == 0) || (nd.k == N_CONSTV && vk(nd.a) == V_FUN && vlen(nd.a) == 0) {
+            format(out, "nxt.", vnm, ".len = 0;\n");
+            lift_emit_seq_zero_tail(out, v);
+            return;
+        }
+        if nd.k == N_TUPLE {
+            if nd.n > cap { fail(nd.line, "--lift: sequence literal exceeds bounded capacity"); }
+            format(out, "nxt.", vnm, ".len = ", nd.n, ";\n");
+            for fi in 0..nd.n {
+                format(out, "nxt.", vnm, ".data[", fi, "] = ");
+                lift_emit_expr(out, kid(rhs, fi), env);
+                out.append(";\n");
+            }
+            lift_emit_seq_zero_tail(out, v);
+            return;
+        }
+        if nd.k == N_BUILTIN && nd.a == B_APPEND {
+            let rv = lift_tmp();
+            format(out, "{ let _src", rv, " = ");
+            lift_emit_expr(out, kid(rhs, 0), env);
+            format(out, "; let _el", rv, " = ");
+            lift_emit_expr(out, kid(rhs, 1), env);
+            format(out, "; assert(_src", rv, ".len < ", cap, "); nxt.", vnm, " = _src", rv, "; nxt.", vnm, ".data[_src", rv, ".len] = _el", rv, "; nxt.", vnm, ".len = _src", rv, ".len + 1;\n");
+            lift_emit_seq_zero_tail(out, v);
+            out.append("}\n");
+            return;
+        }
+        if nd.k == N_BUILTIN && nd.a == B_TAIL {
+            let rv = lift_tmp();
+            format(out, "{ let _src", rv, " = ");
+            lift_emit_expr(out, kid(rhs, 0), env);
+            format(out, "; assert(_src", rv, ".len > 0); nxt.", vnm, ".len = _src", rv, ".len - 1; for _si", rv, " in 0..nxt.", vnm, ".len { nxt.", vnm, ".data[_si", rv, "] = _src", rv, ".data[_si", rv, " + 1]; }\n");
+            lift_emit_seq_zero_tail(out, v);
+            out.append("}\n");
+            return;
+        }
+        if nd.k == N_BUILTIN && nd.a == B_SUBSEQ {
+            let rv = lift_tmp();
+            format(out, "{ let _src", rv, " = ");
+            lift_emit_expr(out, kid(rhs, 0), env);
+            format(out, "; let _lo", rv, " = ");
+            lift_emit_expr(out, kid(rhs, 1), env);
+            format(out, "; let _hi", rv, " = ");
+            lift_emit_expr(out, kid(rhs, 2), env);
+            format(out, "; let _cnt", rv, ": i32 = if _hi", rv, " < _lo", rv, " { 0 } else { (_hi", rv, " - _lo", rv, " + 1) as! i32 }; if _cnt", rv, " > 0 { assert(_lo", rv, " >= 1 && _hi", rv, " <= _src", rv, ".len); } assert(_cnt", rv, " <= ", cap, "); nxt.", vnm, ".len = _cnt", rv, "; for _si", rv, " in 0.._cnt", rv, " { nxt.", vnm, ".data[_si", rv, "] = _src", rv, ".data[(_lo", rv, " - 1) + _si", rv, "]; }\n");
+            lift_emit_seq_zero_tail(out, v);
+            out.append("}\n");
+            return;
+        }
+        if nd.k == N_EXCEPT {
+            if var_of(lift_strip(nd.a)) != v { lift_emit_assign(out, v, nd.a, env); }
+            for i in 0..nd.n {
+                let ex = kid(rhs, i);
+                if nodes[ex].n != 1 { fail(nd.line, "--lift: multi-key sequence EXCEPT not supported"); }
+                let rv = lift_tmp();
+                format(out, "{ let _ei", rv, " = (");
+                lift_emit_expr(out, kid(ex, 0), env);
+                format(out, ") - 1; assert(_ei", rv, " >= 0 && _ei", rv, " < nxt.", vnm, ".len); ");
+                var at_env = env;
+                {
+                    let at_nm = str("nxt.", vnm, ".data[_ei", rv, "]");
+                    at_env = lift_push_env(env, at_nm[..], if l_seq_bool[v] { 1 } else { 0 });
+                }
+                format(out, "let _nv", rv, " = ");
+                lift_emit_expr(out, nodes[ex].b, at_env);
+                format(out, "; nxt.", vnm, ".data[_ei", rv, "] = _nv", rv, "; }\n");
+            }
+            lift_emit_seq_zero_tail(out, v);
+            return;
+        }
+        format(out, "nxt.", vnm, " = ");
+        lift_emit_expr(out, rhs, env);
+        out.append(";\n");
+        lift_emit_seq_zero_tail(out, v);
+        return;
+    }
     if l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT {
         if nd.k == N_EXCEPT {
             if var_of(lift_strip(nd.a)) != v {
@@ -4926,13 +5931,31 @@ recursive fn lift_emit_assign(out: u8[>..]&, v: i64, rhs_n: i64, env: i64) {
                     lift_emit_dom_index_str(out, dom, ekn[..]);
                 }
                 var at_env = env;
-                {
-                    let at_nm = str("nxt.", vnm, "[_ix", rv, "]");
-                    at_env = lift_push_env(env, at_nm[..], if l_vk[v] == LV_ARR_BOOL { 1 } else { 0 });
+                if l_gpu_mode {
+                    let dlen = vlen(dom);
+                    let defv = if l_vk[v] == LV_ARR_BOOL { "false" } else { "0" };
+                    var at_s: u8[>..] = [];
+                    format(at_s, "(match _ix", rv, " { ");
+                    for ai in 0..dlen { format(at_s, ai, " => ", npfx, vnm, "_", ai, ", "); }
+                    format(at_s, "_ => ", defv, " })");
+                    at_env = lift_push_env(env, at_s[..], if l_vk[v] == LV_ARR_BOOL { 1 } else { 0 });
+                    format(out, "; if _ix", rv, " >= 0 && _ix", rv, " < ", dlen, " { let _nv", rv, " = ");
+                    lift_emit_expr(out, nodes[ex].b, at_env);
+                    out.append("; ");
+                    for ai in 0..dlen {
+                        if ai > 0 { out.append(" else "); }
+                        format(out, "if _ix", rv, " == ", ai, " { ", npfx, vnm, "_", ai, " = _nv", rv, "; }");
+                    }
+                    out.append(" } }\n");
+                } else {
+                    {
+                        let at_nm = str(npfx, vnm, "[_ix", rv, "]");
+                        at_env = lift_push_env(env, at_nm[..], if l_vk[v] == LV_ARR_BOOL { 1 } else { 0 });
+                    }
+                    format(out, "; let _nv", rv, " = ");
+                    lift_emit_expr(out, nodes[ex].b, at_env);
+                    format(out, "; ", npfx, vnm, "[_ix", rv, "] = _nv", rv, "; }\n");
                 }
-                format(out, "; let _nv", rv, " = ");
-                lift_emit_expr(out, nodes[ex].b, at_env);
-                format(out, "; nxt.", vnm, "[_ix", rv, "] = _nv", rv, "; }\n");
             }
             return;
         }
@@ -4944,7 +5967,8 @@ recursive fn lift_emit_assign(out: u8[>..]&, v: i64, rhs_n: i64, env: i64) {
                 var found = false;
                 for pi in 0..vlen(cv) / 2 {
                     if velem(cv, 2 * pi) == dk {
-                        format(out, "nxt.", vnm, "[", di, "] = ");
+                        if l_gpu_mode { format(out, npfx, vnm, "_", di, " = "); }
+                        else { format(out, npfx, vnm, "[", di, "] = "); }
                         lift_emit_val_const(out, velem(cv, 2 * pi + 1));
                         out.append(";\n");
                         found = true;
@@ -4961,6 +5985,19 @@ recursive fn lift_emit_assign(out: u8[>..]&, v: i64, rhs_n: i64, env: i64) {
             if nodes[b].c == 1 || !is_static(nodes[b].b, -1) || infinite_set(nodes[b].b) || fold(nodes[b].b, -1) != dset {
                 fail(nd.line, "--lift: function assignment domain mismatch or tuple binder");
             }
+            if l_gpu_mode {
+                let bid = lift_tmp();
+                let bn = str("_b", bid);
+                let f_env = lift_push_env(env, bn[..], if lift_set_is_bool(dset) { 1 } else { 0 });
+                for di in 0..vlen(dset) {
+                    format(out, "{ let ", bn, " = ");
+                    lift_emit_val_const(out, velem(dset, di));
+                    format(out, "; ", npfx, vnm, "_", di, " = ");
+                    lift_emit_expr(out, nd.a, f_env);
+                    out.append("; }\n");
+                }
+                return;
+            }
             let bid = lift_tmp();
             let ixv = lift_tmp();
             format(out, "{ var _ai", ixv, ": i64 = 0;\n");
@@ -4970,21 +6007,33 @@ recursive fn lift_emit_assign(out: u8[>..]&, v: i64, rhs_n: i64, env: i64) {
                 lift_emit_for_dom(out, bn[..], dset);
                 f_env = lift_push_env(env, bn[..], if lift_set_is_bool(dset) { 1 } else { 0 });
             }
-            format(out, "nxt.", vnm, "[_ai", ixv, "] = ");
+            format(out, npfx, vnm, "[_ai", ixv, "] = ");
             lift_emit_expr(out, nd.a, f_env);
             format(out, "; _ai", ixv, " += 1;\n}\n}\n");
             return;
         }
-        format(out, "nxt.", vnm, " = ");
+        if l_gpu_mode {
+            var sp = l_primed; var sn = rhs;
+            if nodes[sn].k == N_PRIME { sp = true; sn = lift_strip(nodes[sn].a); }
+            let sv = var_of(sn);
+            if sv >= 0 && sv < nv && l_vk[sv] == l_vk[v] && l_vdom[sv] == l_vdom[v] {
+                for di in 0..vlen(l_vdom[v]) {
+                    format(out, npfx, vnm, "_", di, " = ", lift_var_pfx(sp), name_text(var_names[sv]), "_", di, ";\n");
+                }
+                return;
+            }
+            fail(nd.line, "--lift-gpu: unsupported array assignment");
+        }
+        format(out, npfx, vnm, " = ");
         lift_emit_expr(out, rhs, env);
         out.append(";\n");
         return;
     }
     if l_vk[v] == LV_MASK && nd.k == N_CONSTV && vk(nd.a) == V_SET && vlen(nd.a) == 0 {
-        format(out, "nxt.", vnm, " = 0;\n");
+        format(out, npfx, vnm, " = 0;\n");
         return;
     }
-    format(out, "nxt.", vnm, " = ");
+    format(out, npfx, vnm, " = ");
     lift_emit_expr(out, rhs, env);
     out.append(";\n");
 }
@@ -4994,9 +6043,158 @@ recursive fn lift_emit_assign(out: u8[>..]&, v: i64, rhs_n: i64, env: i64) {
 var l_seq:     i64[>..] = [];
 var l_seq_env: i64[>..] = [];
 
+fn lift_gpu_save_nxt(out: u8[>..]&, sv: i64) {
+    if !l_gpu_mode { format(out, "let _save", sv, " = nxt;\n"); return; }
+    for v in 0..nv {
+        if l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT {
+            for ai in 0..vlen(l_vdom[v]) {
+                format(out, "let _sv", sv, "_", v, "_", ai, " = nxt_", name_text(var_names[v]), "_", ai, ";\n");
+            }
+        } else {
+            format(out, "let _sv", sv, "_", v, " = nxt_", name_text(var_names[v]), ";\n");
+        }
+    }
+}
+
+fn lift_gpu_restore_nxt(out: u8[>..]&, sv: i64) {
+    if !l_gpu_mode { format(out, "nxt = _save", sv, ";\n"); return; }
+    for v in 0..nv {
+        if l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT {
+            for ai in 0..vlen(l_vdom[v]) {
+                format(out, "nxt_", name_text(var_names[v]), "_", ai, " = _sv", sv, "_", v, "_", ai, ";\n");
+            }
+        } else {
+            format(out, "nxt_", name_text(var_names[v]), " = _sv", sv, "_", v, ";\n");
+        }
+    }
+}
+
+fn lift_gpu_emit_pack_expr(out: u8[>..]&, pfx: const u8[:]) {
+    let scalar_arr = pfx == "nxt_";
+    var first = true;
+    out.append("(");
+    for v in 0..nv {
+        let vnm = name_text(var_names[v]);
+        let sh = l_gpu_shift[v];
+        if l_vk[v] == LV_BOOL {
+            if !first { out.append(" | "); } first = false;
+            format(out, "((if ", pfx, vnm, " { 1 as u64 } else { 0 as u64 }) << ", sh, ")");
+        } else if l_vk[v] == LV_MASK {
+            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+            if !first { out.append(" | "); } first = false;
+            format(out, "(((", pfx, vnm, ") & ", mask, ") << ", sh, ")");
+        } else if l_vk[v] == LV_INT {
+            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+            if !first { out.append(" | "); } first = false;
+            if l_vrange_has[v] {
+                format(out, "((((", pfx, vnm, " - ");
+                emit_i64_lit(out, l_vrange_lo[v]);
+                format(out, ") as! u64) & ", mask, ") << ", sh, ")");
+            } else {
+                let dset = l_vrange_set[v];
+                var vn_s: u8[>..] = [];
+                format(vn_s, pfx, vnm);
+                out.append("((((");
+                lift_emit_dom_index_str(out, dset, vn_s[..]);
+                format(out, ") as! u64) & ", mask, ") << ", sh, ")");
+            }
+        } else if l_vk[v] == LV_ARR_BOOL {
+            let n = vlen(l_vdom[v]);
+            for i in 0..n {
+                if !first { out.append(" | "); } first = false;
+                if scalar_arr { format(out, "((if ", pfx, vnm, "_", i, " { 1 as u64 } else { 0 as u64 }) << ", sh + i, ")"); }
+                else { format(out, "((if ", pfx, vnm, "[", i, "] { 1 as u64 } else { 0 as u64 }) << ", sh + i, ")"); }
+            }
+        } else if l_vk[v] == LV_ARR_INT {
+            let n = vlen(l_vdom[v]);
+            let eb = l_gpu_elem_b[v];
+            let emask: u64 = ((1 as u64) << (eb as! u64)) - 1;
+            let elo = l_gpu_elem_lo[v];
+            for i in 0..n {
+                if !first { out.append(" | "); } first = false;
+                if scalar_arr { format(out, "((((", pfx, vnm, "_", i, " - "); }
+                else { format(out, "((((", pfx, vnm, "[", i, "] - "); }
+                emit_i64_lit(out, elo);
+                format(out, ") as! u64) & ", emask, ") << ", sh + i * eb, ")");
+            }
+        }
+    }
+    if first { out.append("0 as u64"); }
+    out.append(") + 1");
+}
+
+fn lift_gpu_emit_bounds_cond(out: u8[>..]&, pfx: const u8[:]) {
+    let scalar_arr = pfx == "nxt_";
+    var first = true;
+    out.append("(");
+    for v in 0..nv {
+        let vnm = name_text(var_names[v]);
+        if l_vk[v] == LV_INT {
+            if !first { out.append(" && "); } first = false;
+            if l_vrange_has[v] {
+                format(out, "(", pfx, vnm, " >= ");
+                emit_i64_lit(out, l_vrange_lo[v]);
+                format(out, " && ", pfx, vnm, " <= ");
+                emit_i64_lit(out, l_vrange_hi[v]);
+                out.push(')');
+            } else {
+                let dset = l_vrange_set[v];
+                out.push('(');
+                for di in 0..vlen(dset) {
+                    if di > 0 { out.append(" || "); }
+                    format(out, pfx, vnm, " == ");
+                    lift_emit_val_const(out, velem(dset, di));
+                }
+                out.push(')');
+            }
+        } else if l_vk[v] == LV_MASK {
+            let allowed: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+            if !first { out.append(" && "); } first = false;
+            format(out, "(((", pfx, vnm, ") & ~(", allowed, " as u64)) == 0)");
+        } else if l_vk[v] == LV_ARR_INT {
+            let n = vlen(l_vdom[v]);
+            let elo = l_gpu_elem_lo[v];
+            let ehi = elo + vlen(l_vcodom[v]) - 1;
+            for i in 0..n {
+                if !first { out.append(" && "); } first = false;
+                if scalar_arr { format(out, "(", pfx, vnm, "_", i, " >= "); }
+                else { format(out, "(", pfx, vnm, "[", i, "] >= "); }
+                emit_i64_lit(out, elo);
+                if scalar_arr { format(out, " && ", pfx, vnm, "_", i, " <= "); }
+                else { format(out, " && ", pfx, vnm, "[", i, "] <= "); }
+                emit_i64_lit(out, ehi);
+                out.push(')');
+            }
+        }
+    }
+    if first { out.append("true"); }
+    out.append(")");
+}
+
+fn lift_gpu_emit_leaf(out: u8[>..]&) {
+    let tag = lift_tmp();
+    out.append("emitted = 1;\n");
+    out.append("if !");
+    lift_gpu_emit_bounds_cond(out, "nxt_");
+    out.append(" {\n    if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n    if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n    return;\n}\n");
+    format(out, "{\n    let _ns", tag, ": u64 = ");
+    lift_gpu_emit_pack_expr(out, "nxt_");
+    format(out, ";\n    let _h", tag, " = gpu_bfs::mix64(_ns", tag, ");\n    var _pr", tag, ": u32 = 0;\n");
+    format(out, "    while _pr", tag, " < 64 {\n        let _sl", tag, " = ((_h", tag, " as u32) + _pr", tag, ") & table_mask;\n");
+    format(out, "        if _sl", tag, " < seen.len {\n            let _cv", tag, " = gpu::atomic_load_u64(seen, _sl", tag, ");\n");
+    format(out, "            if _cv", tag, " == _ns", tag, " { break; }\n            if _cv", tag, " == 0 {\n");
+    format(out, "                let _pv", tag, " = gpu::atomic_cas_u64(seen, _sl", tag, ", 0, _ns", tag, ");\n");
+    format(out, "                if _pv", tag, " == _ns", tag, " { break; }\n                if _pv", tag, " == 0 {\n");
+    format(out, "                    if 0 < meta.len {\n                        let _pos", tag, " = gpu::atomic_add_u32(meta, 0, 1);\n");
+    format(out, "                        if _pos", tag, " < nxt_front.len { nxt_front[_pos", tag, "] = _ns", tag, "; }\n");
+    format(out, "                        else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n                    }\n                    break;\n                }\n            }\n        }\n        _pr", tag, " += 1;\n    }\n");
+    format(out, "    if _pr", tag, " >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n}\n");
+}
+
 recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, is_init: bool) {
     if base >= end {
         if is_init { out.append("out.push(nxt);\n"); }
+        else if l_gpu_mode { lift_gpu_emit_leaf(out); }
         else { format(out, "spec::emit(em, ", act_id, ", nxt);\n"); }
         return;
     }
@@ -5014,7 +6212,18 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
             if !vm_has(m, v) { continue; }
             if l_assigned[v] {
                 let vnm = name_text(var_names[v]);
-                format(out, "if nxt.", vnm, " == cur.", vnm, " {\n");
+                if l_gpu_mode && (l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT) {
+                    let an = vlen(l_vdom[v]);
+                    out.append("if (");
+                    for ai in 0..an {
+                        if ai > 0 { out.append(" && "); }
+                        format(out, lift_var_pfx(true), vnm, "_", ai, " == ", lift_var_pfx(false), vnm, "_", ai);
+                    }
+                    if an == 0 { out.append("true"); }
+                    out.append(") {\n");
+                } else {
+                    format(out, "if ", lift_var_pfx(true), vnm, " == ", lift_var_pfx(false), vnm, " {\n");
+                }
                 opened += 1;
             } else {
                 l_assigned[v] = true;
@@ -5038,9 +6247,10 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
     }
     if nd.k == N_OR {
         let sv = lift_tmp();
-        format(out, "{ let _save", sv, " = nxt;\n");
+        out.append("{\n");
+        lift_gpu_save_nxt(out, sv);
         for i in 0..nd.n {
-            format(out, "nxt = _save", sv, ";\n");
+            lift_gpu_restore_nxt(out, sv);
             let nb = l_seq.len;
             l_seq.push(kid(t, i)); l_seq_env.push(env);
             for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
@@ -5049,12 +6259,15 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
             l_seq.resize(nb, 0);
             l_seq_env.resize(nb, -1);
         }
-        format(out, "nxt = _save", sv, "; }\n");
+        lift_gpu_restore_nxt(out, sv);
+        out.append("}\n");
         return;
     }
     if nd.k == N_IF {
         let sv = lift_tmp();
-        format(out, "{ let _save", sv, " = nxt;\nif ");
+        out.append("{\n");
+        lift_gpu_save_nxt(out, sv);
+        out.append("if ");
         lift_emit_expr(out, nd.a, env);
         out.append(" {\n");
         let nb1 = l_seq.len;
@@ -5064,7 +6277,8 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
         lift_emit_act_seq(out, nb1, ne1, act_id, is_init);
         l_seq.resize(nb1, 0);
         l_seq_env.resize(nb1, -1);
-        format(out, "} else {\nnxt = _save", sv, ";\n");
+        out.append("} else {\n");
+        lift_gpu_restore_nxt(out, sv);
         let nb2 = l_seq.len;
         l_seq.push(nd.c); l_seq_env.push(env);
         for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
@@ -5072,12 +6286,15 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
         lift_emit_act_seq(out, nb2, ne2, act_id, is_init);
         l_seq.resize(nb2, 0);
         l_seq_env.resize(nb2, -1);
-        format(out, "}\nnxt = _save", sv, "; }\n");
+        out.append("}\n");
+        lift_gpu_restore_nxt(out, sv);
+        out.append("}\n");
         return;
     }
     if nd.k == N_EXISTS {
         let sv = lift_tmp();
-        format(out, "{ let _save", sv, " = nxt;\n");
+        out.append("{\n");
+        lift_gpu_save_nxt(out, sv);
         var n_closes: i64 = 0;
         var inner_env = env;
         for i in 0..nd.n {
@@ -5096,7 +6313,7 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
             }
             n_closes += 1;
         }
-        format(out, "nxt = _save", sv, ";\n");
+        lift_gpu_restore_nxt(out, sv);
         let nb = l_seq.len;
         l_seq.push(nd.a); l_seq_env.push(inner_env);
         for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
@@ -5105,7 +6322,8 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
         l_seq.resize(nb, 0);
         l_seq_env.resize(nb, -1);
         for ci in 0..n_closes { out.append("}\n"); }
-        format(out, "nxt = _save", sv, "; }\n");
+        lift_gpu_restore_nxt(out, sv);
+        out.append("}\n");
         return;
     }
     if nd.k == N_EQ {
@@ -5127,19 +6345,26 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
         if target_v >= 0 && target_v < nv && !l_assigned[target_v] {
             let rhs = lift_strip(nd.b);
             if is_static(rhs, -1) && !infinite_set(rhs) {
+                if l_vk[target_v] != LV_BOOL && l_vk[target_v] != LV_INT {
+                    fail(nd.line, "--lift: nondeterministic membership assignment requires scalar variable");
+                }
                 let dset = fold(rhs, -1);
                 let sv = lift_tmp();
                 let cid = lift_tmp();
-                format(out, "{ let _save", sv, " = nxt;\n");
+                out.append("{\n");
+                lift_gpu_save_nxt(out, sv);
                 {
                     let bn = str("_ch", cid);
                     lift_emit_for_dom(out, bn[..], dset);
                 }
-                format(out, "nxt = _save", sv, ";\nnxt.", name_text(var_names[target_v]), " = _ch", cid, ";\n");
+                lift_gpu_restore_nxt(out, sv);
+                format(out, lift_var_pfx(true), name_text(var_names[target_v]), " = _ch", cid, ";\n");
                 l_assigned[target_v] = true;
                 lift_emit_act_seq(out, base + 1, end, act_id, is_init);
                 l_assigned[target_v] = false;
-                format(out, "}\nnxt = _save", sv, "; }\n");
+                out.append("}\n");
+                lift_gpu_restore_nxt(out, sv);
+                out.append("}\n");
                 return;
             }
         }
@@ -5190,33 +6415,43 @@ fn lift_mod_stem(path: const u8[:]) -> const u8[:] {
     return path[s..e];
 }
 
-fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
-    ct_fail = !cmd_mode;
-    v_false = intern(V_BOOL, 0, 0);
-    v_true = intern(V_BOOL, 1, 0);
-    v_empty = mk_set(tmp.len);
-    libs_text.append(libs);
-    load_model(spec, cfg);
-    load_temporal();
-    if props.len + lps.len + tprops.len + ic_props.len + il_props.len + ip_props.len +
-       constraints.len + action_constraints.len > 0 || symmetry_def >= 0 || view_def >= 0 || postcondition_def >= 0 {
-        fail(0, "--lift: .cfg uses PROPERTIES/CONSTRAINTS/ACTION_CONSTRAINTS/POSTCONDITION/SYMMETRY/VIEW not yet supported by --lift (use `tla2goose` or `tlc` instead)");
-    }
-
-    l_vk.clear(); l_vdom.clear(); l_vt_off.clear(); l_vt_len.clear(); l_vt_doms.clear();
+fn lift_init_type_tables() {
+    l_vk.clear(); l_vdom.clear(); l_vcodom.clear(); l_vt_off.clear(); l_vt_len.clear(); l_vt_doms.clear();
+    l_rf_off.clear(); l_rf_len.clear(); l_rf_names.clear(); l_rf_bool.clear();
+    l_seq_cap.clear(); l_seq_bool.clear();
+    l_vrange_set.clear(); l_vrange_lo.clear(); l_vrange_hi.clear(); l_vrange_has.clear();
+    l_gpu_shift.clear(); l_gpu_bits.clear(); l_gpu_elem_b.clear(); l_gpu_elem_lo.clear();
     l_strs.clear(); l_envs.clear(); l_bnames.clear();
     l_assigned.clear(); l_assigned.resize(nv, false);
     l_vis_defs.clear(); l_vis_defs.resize(defs.len, false);
     l_seq.clear(); l_seq_env.clear();
-    l_tmp = 0; l_primed = false;
-    for v in 0..nv {
+    l_tmp = 0; l_primed = false; l_gpu_mode = false;
+    for _ in 0..nv {
         l_vk.push(LV_INT);
         l_vdom.push(-1);
+        l_vcodom.push(-1);
         l_vt_off.push(0);
         l_vt_len.push(0);
+        l_rf_off.push(0);
+        l_rf_len.push(0);
+        l_seq_cap.push(0);
+        l_seq_bool.push(false);
+        l_vrange_set.push(-1);
+        l_vrange_lo.push(0);
+        l_vrange_hi.push(0);
+        l_vrange_has.push(false);
+        l_gpu_shift.push(0);
+        l_gpu_bits.push(0);
+        l_gpu_elem_b.push(0);
+        l_gpu_elem_lo.push(0);
     }
     lift_scan_init(init_n);
     for i in 0..invariants.len { lift_scan_type_inv(defs[invariants[i]].body); }
+    for i in 0..invariants.len { lift_scan_seq_bounds(defs[invariants[i]].body, 24); }
+    lift_scan_seq_bounds(next_n, 24);
+    for v in 0..nv {
+        if l_vk[v] == LV_SEQ && l_seq_cap[v] <= 0 { l_seq_cap[v] = 16; }
+    }
 
     // Pre-collect all string constants across Init, Next, invariants, and sometimes defs.
     lift_collect_strs(init_n);
@@ -5229,6 +6464,32 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
             if vk(e) == V_STR || vk(e) == V_MVAL { let _ = lift_str_id(e); }
         }
     }
+    for v in 0..nv {
+        if l_vrange_set[v] >= 0 {
+            let d = l_vrange_set[v];
+            for i in 0..vlen(d) {
+                let e = velem(d, i);
+                if vk(e) == V_STR || vk(e) == V_MVAL { let _ = lift_str_id(e); }
+            }
+        }
+    }
+}
+
+fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
+    ct_fail = !cmd_mode;
+    v_false = intern(V_BOOL, 0, 0);
+    v_true = intern(V_BOOL, 1, 0);
+    v_empty = mk_set(tmp.len);
+    libs_text.append(libs);
+    load_model(spec, cfg);
+    load_temporal();
+    if props.len + lps.len + tprops.len + ic_props.len + il_props.len + ip_props.len +
+       ctl_specs.len + ltl_text_specs.len + prob_specs.len +
+       constraints.len + action_constraints.len > 0 || symmetry_def >= 0 || view_def >= 0 || postcondition_def >= 0 {
+        fail(0, "--lift: .cfg uses PROPERTIES/CTL/LTL/PROB/CONSTRAINTS/ACTION_CONSTRAINTS/POSTCONDITION/SYMMETRY/VIEW not yet supported by --lift (use `tla2goose` or `tlc` instead)");
+    }
+
+    lift_init_type_tables();
 
     var mod_nm: u8[>..] = [];
     lift_append_san_ident(mod_nm, lift_mod_stem(spec));
@@ -5236,7 +6497,8 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     format(model_ty, mod_nm[..], "_Model");
 
     var out: u8[>..] = [];
-    format(out, "// Auto-lifted from ", spec, " via `tla2goose --lift` (native Goose `@spec`)\n");
+    format(out, "// Auto-lifted from ", spec, " via `tla2goose --lift", if lift_lib_mode { " --lib" } else { "" }, "` (native Goose `@spec`)\n");
+    if lift_lib_mode { format(out, "namespace ", mod_nm[..], ";\n"); }
     out.append("import std, os, spec;\n\n");
     out.append("pure fn tla_div(a: i64, b: i64) -> i64 { assert(b != 0); let q = a / b; let r = a % b; return if r != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }; }\n");
     out.append("pure fn tla_mod(a: i64, b: i64) -> i64 { assert(b > 0); let r = a % b; return if r < 0 { r + b } else { r }; }\n\n");
@@ -5248,6 +6510,34 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         format(out, ": i64 = ", i, ";\n");
     }
     if l_strs.len > 0 { out.push('\n'); }
+
+    // POD helper structs for LV_REC, LV_TUP, and tail-zeroed bounded LV_SEQ variables.
+    for v in 0..nv {
+        let vnm = name_text(var_names[v]);
+        if l_vk[v] == LV_REC {
+            format(out, "struct Rec_", vnm, " {\n");
+            let off = l_rf_off[v];
+            for fi in 0..l_rf_len[v] {
+                let ft = lift_field_text(l_rf_names[off + fi]);
+                if l_rf_bool[off + fi] { format(out, "    ", ft, ": bool = false,\n"); }
+                else { format(out, "    ", ft, ": i64 = 0,\n"); }
+            }
+            out.append("}\n\n");
+        } else if l_vk[v] == LV_TUP {
+            format(out, "struct Tup_", vnm, " {\n");
+            let off = l_rf_off[v];
+            for fi in 0..l_rf_len[v] {
+                if l_rf_bool[off + fi] { format(out, "    e", fi, ": bool = false,\n"); }
+                else { format(out, "    e", fi, ": i64 = 0,\n"); }
+            }
+            out.append("}\n\n");
+        } else if l_vk[v] == LV_SEQ {
+            let cap = l_seq_cap[v];
+            format(out, "struct Seq_", vnm, " {\n    len: i32 = 0,\n");
+            if l_seq_bool[v] { format(out, "    data: bool[", cap, "] = [false; ", cap, "],\n}\n\n"); }
+            else { format(out, "    data: i64[", cap, "] = [0; ", cap, "],\n}\n\n"); }
+        }
+    }
 
     // Bitmask index helpers for LV_MASK variables (returns 64 on out-of-domain key; zero shift UB).
     for v in 0..nv {
@@ -5285,6 +6575,9 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         if l_vk[v] == LV_BOOL { format(out, "    ", vnm, ": bool = false,\n"); }
         else if l_vk[v] == LV_INT { format(out, "    ", vnm, ": i64 = 0,\n"); }
         else if l_vk[v] == LV_MASK { format(out, "    ", vnm, ": u64 = 0,\n"); }
+        else if l_vk[v] == LV_REC { format(out, "    ", vnm, ": Rec_", vnm, " = Rec_", vnm, " {},\n"); }
+        else if l_vk[v] == LV_TUP { format(out, "    ", vnm, ": Tup_", vnm, " = Tup_", vnm, " {},\n"); }
+        else if l_vk[v] == LV_SEQ { format(out, "    ", vnm, ": Seq_", vnm, " = Seq_", vnm, " {},\n"); }
         else if l_vk[v] == LV_ARR_BOOL {
             let n = vlen(l_vdom[v]);
             format(out, "    ", vnm, ": bool[", n, "] = [false; ", n, "],\n");
@@ -5356,41 +6649,370 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     out.append("        _ => false,\n    };\n}\n\n");
     format(out, "pure fn spec_temp(cur: const ", model_ty[..], "&, idx: i64, is_q: bool) -> bool = false\n\n");
 
-    // Main verification driver using `spec::verify_exact`.
-    out.append("fn main() {\n");
-    out.append("    var fmt: const u8[:] = \"text\";\n    var check_cov = false;\n");
-    out.append("    let av = args();\n    var ai: i64 = 1;\n    while ai < av.len {\n");
-    out.append("        if av[ai] == \"--format=json\" { fmt = \"json\"; }\n");
-    out.append("        else if av[ai] == \"--format=sarif\" { fmt = \"sarif\"; }\n");
-    out.append("        else if av[ai] == \"--check-coverage\" { check_cov = true; }\n");
-    out.append("        ai += 1;\n    }\n");
-    format(out, "    var inits: ", model_ty[..], "[>..] = [];\n    init_states(inits);\n");
-    format(out, "    let act_names: (const u8[:])[", na, "] = [");
+    // Main verification driver using `spec::verify_exact` (omitted under `--lib`).
+    if !lift_lib_mode {
+        out.append("fn main() {\n");
+        out.append("    var fmt: const u8[:] = \"text\";\n    var check_cov = false;\n");
+        out.append("    let av = args();\n    var ai: i64 = 1;\n    while ai < av.len {\n");
+        out.append("        if av[ai] == \"--format=json\" { fmt = \"json\"; }\n");
+        out.append("        else if av[ai] == \"--format=sarif\" { fmt = \"sarif\"; }\n");
+        out.append("        else if av[ai] == \"--check-coverage\" { check_cov = true; }\n");
+        out.append("        ai += 1;\n    }\n");
+        format(out, "    var inits: ", model_ty[..], "[>..] = [];\n    init_states(inits);\n");
+        format(out, "    let act_names: (const u8[:])[", na, "] = [");
+        for ai in 0..na {
+            if ai > 0 { out.append(", "); }
+            let anm = if act_nodes.len > 0 { name_text(act_name_ids[ai]) } else { "Next" };
+            format(out, "\"", anm, "\"");
+        }
+        out.append("];\n");
+        format(out, "    let inv_names: (const u8[:])[", invariants.len, "] = [");
+        for i in 0..invariants.len {
+            if i > 0 { out.append(", "); }
+            format(out, "\"", name_text(defs[invariants[i]].name), "\"");
+        }
+        out.append("];\n");
+        format(out, "    let wit_names: (const u8[:])[", sometimes_defs.len, "] = [");
+        for i in 0..sometimes_defs.len {
+            if i > 0 { out.append(", "); }
+            format(out, "\"", name_text(defs[sometimes_defs[i]].name), "\"");
+        }
+        out.append("];\n");
+        out.append("    let temps: spec::TemporalDesc[0] = [];\n");
+        format(out, "    let opts = spec::VerifyOpts { check_deadlock: ", if check_deadlock { "true" } else { "false" },
+               ", check_coverage: check_cov, progress_every: if fmt == \"text\" { 262144 } else { 0 }, .. };\n");
+        out.append("    var rep = spec::VerifyReport {};\n");
+        out.append("    spec::verify_exact(inits[..], act_names[..], inv_names[..], wit_names[..], temps[..], opts, rep);\n");
+        format(out, "    var vout: u8[>..] = [];\n    spec::format_verdict(vout, \"", mod_nm[..], "\", rep, fmt);\n");
+        out.append("    print(vout[..]);\n    if !rep.ok { exit(1); }\n}\n");
+    }
+    emit(out);
+}
+
+pure fn gpu_bits_for_card(card: i64) -> i64 {
+    if card <= 2 { return 1; }
+    var b: i64 = 1;
+    var p: i64 = 2;
+    while p < card && b < 64 { b += 1; p *= 2; }
+    return b;
+}
+
+// Stage 42A: Strict `<= 63`-bit GPU Exact-BFS Lifter (`--lift-gpu`).
+// Packs finite-domain state into non-zero `u64` `key = packed + 1`, failing closed (`exit 4`)
+// if total payload exceeds 63 bits, any variable is unbounded, or temporal properties are present.
+fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
+    ct_fail = !cmd_mode;
+    v_false = intern(V_BOOL, 0, 0);
+    v_true = intern(V_BOOL, 1, 0);
+    v_empty = mk_set(tmp.len);
+    libs_text.append(libs);
+    load_model(spec, cfg);
+    load_temporal();
+    if props.len + lps.len + tprops.len + ic_props.len + il_props.len + ip_props.len +
+       sometimes_defs.len + ctl_specs.len + ltl_text_specs.len + prob_specs.len +
+       constraints.len + action_constraints.len > 0 || symmetry_def >= 0 || view_def >= 0 || postcondition_def >= 0 {
+        fail_unsupported(0, "--lift-gpu: temporal/@sometimes/@ctl/@ltl/@prob/CONSTRAINTS/SYMMETRY/VIEW are not supported on GPU BFS");
+    }
+
+    lift_init_type_tables();
+
+    // Compute exact bit layout across all state variables; fail closed (exit 4) if > 63 bits or unbounded.
+    var total_bits: i64 = 0;
+    for v in 0..nv {
+        l_gpu_shift[v] = total_bits;
+        if l_vk[v] == LV_BOOL {
+            l_gpu_bits[v] = 1;
+            total_bits += 1;
+        } else if l_vk[v] == LV_MASK {
+            if l_vt_len[v] == 0 {
+                fail_unsupported(0, str("--lift-gpu: bitmask variable `", name_text(var_names[v]), "` has unknown finite universe"));
+            }
+            var prod: i64 = 1;
+            for ci in 0..l_vt_len[v] {
+                let dlen = vlen(l_vt_doms[l_vt_off[v] + ci]);
+                if dlen <= 0 || dlen > 63 || prod > 63 / dlen {
+                    fail_unsupported(0, str("--lift-gpu: bitmask variable `", name_text(var_names[v]), "` exceeds 63-bit universe"));
+                }
+                prod *= dlen;
+            }
+            if prod <= 0 || prod > 63 {
+                fail_unsupported(0, str("--lift-gpu: bitmask variable `", name_text(var_names[v]), "` requires ", prod, " bits (> 63)"));
+            }
+            l_gpu_bits[v] = prod;
+            total_bits += prod;
+        } else if l_vk[v] == LV_INT {
+            if l_vrange_has[v] {
+                let card = l_vrange_hi[v] - l_vrange_lo[v] + 1;
+                if card <= 0 || card > (1 << 62) {
+                    fail_unsupported(0, str("--lift-gpu: invalid integer range for `", name_text(var_names[v]), "`"));
+                }
+                let b = gpu_bits_for_card(card);
+                l_gpu_bits[v] = b;
+                total_bits += b;
+            } else if l_vrange_set[v] >= 0 && vlen(l_vrange_set[v]) > 0 {
+                let b = gpu_bits_for_card(vlen(l_vrange_set[v]));
+                l_gpu_bits[v] = b;
+                total_bits += b;
+            } else {
+                fail_unsupported(0, str("--lift-gpu: variable `", name_text(var_names[v]), "` has unbounded domain (add finite TypeOK bound)"));
+            }
+        } else if l_vk[v] == LV_ARR_BOOL {
+            let n = vlen(l_vdom[v]);
+            l_gpu_bits[v] = n;
+            total_bits += n;
+        } else if l_vk[v] == LV_ARR_INT {
+            if l_vcodom[v] < 0 {
+                fail_unsupported(0, str("--lift-gpu: function variable `", name_text(var_names[v]), "` has unbounded codomain"));
+            }
+            let contig, lo = lift_set_int_range(l_vcodom[v]);
+            if !contig {
+                fail_unsupported(0, str("--lift-gpu: function variable `", name_text(var_names[v]), "` requires contiguous integer codomain"));
+            }
+            let n = vlen(l_vdom[v]);
+            let eb = gpu_bits_for_card(vlen(l_vcodom[v]));
+            l_gpu_elem_b[v] = eb;
+            l_gpu_elem_lo[v] = lo;
+            l_gpu_bits[v] = n * eb;
+            total_bits += n * eb;
+        } else {
+            fail_unsupported(0, str("--lift-gpu: variable `", name_text(var_names[v]), "` uses composite record/tuple/seq not packable in 63-bit GPU kernel"));
+        }
+        if total_bits > 63 {
+            fail_unsupported(0, str("--lift-gpu: packed state requires ", total_bits, " bits (> 63-bit limit for non-zero u64 key = packed + 1)"));
+        }
+    }
+
+    var mod_nm: u8[>..] = [];
+    lift_append_san_ident(mod_nm, lift_mod_stem(spec));
+    var state_ty: u8[>..] = [];
+    format(state_ty, mod_nm[..], "_GpuState");
+
+    var out: u8[>..] = [];
+    format(out, "// Auto-lifted from ", spec, " via `tla2goose --lift-gpu` (strict ", total_bits, "-bit <= 63b GPU Exact BFS)\n");
+    if lift_lib_mode { format(out, "namespace ", mod_nm[..], ";\n"); }
+    out.append("import std, os, gpu, gpu_bfs;\n\n");
+    out.append("pure fn tla_div(a: i64, b: i64) -> i64 { if b == 0 || (a == (-9223372036854775807 - 1) && b == -1) { return 0; } let q = a / b; let r = a % b; return if r != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }; }\n");
+    out.append("pure fn tla_mod(a: i64, b: i64) -> i64 { if b <= 0 { return 0; } let r = a % b; return if r < 0 { r + b } else { r }; }\n\n");
+
+    for i in 0..l_strs.len {
+        out.append("const ");
+        lift_append_str_const(out, l_strs[i]);
+        format(out, ": i64 = ", i, ";\n");
+    }
+    if l_strs.len > 0 { out.push('\n'); }
+
+    // Bitmask helpers for LV_MASK variables (GPU-safe pure fn).
+    for v in 0..nv {
+        if l_vk[v] != LV_MASK || l_vt_len[v] == 0 { continue; }
+        let arity = l_vt_len[v];
+        format(out, "pure fn bit_", name_text(var_names[v]), "(");
+        for ci in 0..arity {
+            if ci > 0 { out.append(", "); }
+            let d = l_vt_doms[l_vt_off[v] + ci];
+            format(out, "c", ci, if lift_set_is_bool(d) { ": bool" } else { ": i64" });
+        }
+        out.append(") -> u64 {\n");
+        var stride: i64 = 1;
+        for ci in 0..arity {
+            let d = l_vt_doms[l_vt_off[v] + ci];
+            var cs: u8[>..] = [];
+            format(cs, "c", ci);
+            format(out, "    let d", ci, ": i64 = ");
+            lift_emit_dom_index_str(out, d, cs[..]);
+            format(out, ";\n    if d", ci, " < 0 || d", ci, " >= ", vlen(d), " { return 64; }\n");
+        }
+        out.append("    let b: i64 = ");
+        for ci in 0..arity {
+            if ci > 0 { out.append(" + "); }
+            format(out, "d", ci, " * ", stride);
+            stride *= vlen(l_vt_doms[l_vt_off[v] + ci]);
+        }
+        out.append(";\n    return b as! u64;\n}\n\n");
+    }
+
+    format(out, "const GPU_PACKED_BITS: i64 = ", total_bits, ";\n\n");
+    format(out, "struct ", state_ty[..], " {\n");
+    for v in 0..nv {
+        let vnm = name_text(var_names[v]);
+        if l_vk[v] == LV_BOOL { format(out, "    ", vnm, ": bool = false,\n"); }
+        else if l_vk[v] == LV_INT { format(out, "    ", vnm, ": i64 = 0,\n"); }
+        else if l_vk[v] == LV_MASK { format(out, "    ", vnm, ": u64 = 0,\n"); }
+        else if l_vk[v] == LV_ARR_BOOL {
+            let n = vlen(l_vdom[v]);
+            format(out, "    ", vnm, ": bool[", n, "] = [false; ", n, "],\n");
+        } else {
+            let n = vlen(l_vdom[v]);
+            format(out, "    ", vnm, ": i64[", n, "] = [0; ", n, "],\n");
+        }
+    }
+    out.append("}\n\n");
+
+    // Host `in_gpu_bounds`, `pack_state` / `unpack_state` (`key = packed + 1`).
+    format(out, "pure fn in_gpu_bounds(s: const ", state_ty[..], "&) -> bool {\n    return ");
+    lift_gpu_emit_bounds_cond(out, "s.");
+    out.append(";\n}\n\n");
+
+    format(out, "pure fn pack_state(s: const ", state_ty[..], "&) -> u64 {\n    return ");
+    lift_gpu_emit_pack_expr(out, "s.");
+    out.append(";\n}\n\n");
+
+    format(out, "pure fn unpack_state(key: u64) -> ", state_ty[..], " {\n    let raw = key - 1;\n    var s = ", state_ty[..], " {};\n");
+    for v in 0..nv {
+        let vnm = name_text(var_names[v]);
+        let sh = l_gpu_shift[v];
+        if l_vk[v] == LV_BOOL {
+            format(out, "    s.", vnm, " = ((raw >> ", sh, ") & 1) != 0;\n");
+        } else if l_vk[v] == LV_MASK {
+            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+            format(out, "    s.", vnm, " = (raw >> ", sh, ") & ", mask, ";\n");
+        } else if l_vk[v] == LV_INT {
+            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+            if l_vrange_has[v] {
+                format(out, "    s.", vnm, " = (((raw >> ", sh, ") & ", mask, ") as! i64) + ");
+                emit_i64_lit(out, l_vrange_lo[v]);
+                out.append(";\n");
+            } else {
+                let dset = l_vrange_set[v];
+                format(out, "    s.", vnm, " = match (((raw >> ", sh, ") & ", mask, ") as! i64) { ");
+                for di in 0..vlen(dset) {
+                    format(out, di, " => "); lift_emit_val_const(out, velem(dset, di)); out.append(", ");
+                }
+                out.append("_ => 0 };\n");
+            }
+        } else if l_vk[v] == LV_ARR_BOOL {
+            for i in 0..vlen(l_vdom[v]) {
+                format(out, "    s.", vnm, "[", i, "] = ((raw >> ", sh + i, ") & 1) != 0;\n");
+            }
+        } else if l_vk[v] == LV_ARR_INT {
+            let eb = l_gpu_elem_b[v];
+            let emask: u64 = ((1 as u64) << (eb as! u64)) - 1;
+            for i in 0..vlen(l_vdom[v]) {
+                format(out, "    s.", vnm, "[", i, "] = (((raw >> ", sh + i * eb, ") & ", emask, ") as! i64) + ");
+                emit_i64_lit(out, l_gpu_elem_lo[v]);
+                out.append(";\n");
+            }
+        }
+    }
+    out.append("    return s;\n}\n\n");
+
+    // Host `init_states`.
+    format(out, "fn init_states(out: ", state_ty[..], "[>..]&) {\n    var nxt = ", state_ty[..], " {};\n");
+    l_gpu_mode = false;
+    l_seq.clear(); l_seq_env.clear();
+    for v in 0..nv { l_assigned[v] = false; }
+    l_seq.push(init_n); l_seq_env.push(-1);
+    l_primed = true;
+    lift_emit_act_seq(out, 0, 1, 0, true);
+    l_primed = false;
+    out.append("}\n\n");
+
+    // PTX-6.0 `#gpu::kernel(256) fn bfs_step` with scalar unpacked locals (`cur_<v>`, `nxt_<v>`).
+    l_gpu_mode = true;
+    out.append("#gpu::kernel(256)\n");
+    out.append("fn bfs_step(cur_front: const u64[:], cur_len: u32,\n");
+    out.append("            nxt_front: u64[:], seen: u64[:], table_mask: u32,\n");
+    out.append("            meta: u32[:], viol: u64[:]) {\n");
+    out.append("    let gid = gpu::gid_x();\n");
+    out.append("    if gid < cur_len && gid < cur_front.len {\n");
+    out.append("        let key = cur_front[gid];\n");
+    out.append("        let raw = key - 1;\n");
+    for v in 0..nv {
+        let vnm = name_text(var_names[v]);
+        let sh = l_gpu_shift[v];
+        if l_vk[v] == LV_BOOL {
+            format(out, "        let cur_", vnm, ": bool = ((raw >> ", sh, ") & 1) != 0;\n");
+            format(out, "        var nxt_", vnm, ": bool = cur_", vnm, ";\n");
+        } else if l_vk[v] == LV_MASK {
+            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+            format(out, "        let cur_", vnm, ": u64 = (raw >> ", sh, ") & ", mask, ";\n");
+            format(out, "        var nxt_", vnm, ": u64 = cur_", vnm, ";\n");
+        } else if l_vk[v] == LV_INT {
+            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+            if l_vrange_has[v] {
+                format(out, "        let cur_", vnm, ": i64 = (((raw >> ", sh, ") & ", mask, ") as! i64) + ");
+                emit_i64_lit(out, l_vrange_lo[v]);
+                out.append(";\n");
+            } else {
+                let dset = l_vrange_set[v];
+                format(out, "        let cur_", vnm, ": i64 = match (((raw >> ", sh, ") & ", mask, ") as! i64) { ");
+                for di in 0..vlen(dset) {
+                    format(out, di, " => "); lift_emit_val_const(out, velem(dset, di)); out.append(", ");
+                }
+                out.append("_ => 0 };\n");
+            }
+            format(out, "        var nxt_", vnm, ": i64 = cur_", vnm, ";\n");
+        } else if l_vk[v] == LV_ARR_BOOL {
+            let n = vlen(l_vdom[v]);
+            for i in 0..n {
+                format(out, "        let cur_", vnm, "_", i, ": bool = ((raw >> ", sh + i, ") & 1) != 0;\n");
+                format(out, "        var nxt_", vnm, "_", i, ": bool = cur_", vnm, "_", i, ";\n");
+            }
+        } else if l_vk[v] == LV_ARR_INT {
+            let n = vlen(l_vdom[v]);
+            let eb = l_gpu_elem_b[v];
+            let emask: u64 = ((1 as u64) << (eb as! u64)) - 1;
+            for i in 0..n {
+                format(out, "        let cur_", vnm, "_", i, ": i64 = (((raw >> ", sh + i * eb, ") & ", emask, ") as! i64) + ");
+                emit_i64_lit(out, l_gpu_elem_lo[v]);
+                out.append(";\n");
+                format(out, "        var nxt_", vnm, "_", i, ": i64 = cur_", vnm, "_", i, ";\n");
+            }
+        }
+    }
+    // Check all invariants on `cur_<v>` before expanding.
+    if invariants.len > 0 {
+        out.append("        if !(");
+        for i in 0..invariants.len {
+            if i > 0 { out.append(" && "); }
+            lift_emit_expr(out, defs[invariants[i]].body, -1);
+        }
+        out.append(") {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n            return;\n        }\n");
+    }
+    out.append("        var emitted: u32 = 0;\n");
+    let na = if act_nodes.len > 0 { act_nodes.len } else { 1 };
     for ai in 0..na {
-        if ai > 0 { out.append(", "); }
-        let anm = if act_nodes.len > 0 { name_text(act_name_ids[ai]) } else { "Next" };
-        format(out, "\"", anm, "\"");
+        let anode = if act_nodes.len > 0 { act_nodes[ai] } else { next_n };
+        for v in 0..nv {
+            if l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT {
+                for ei in 0..vlen(l_vdom[v]) {
+                    format(out, "        nxt_", name_text(var_names[v]), "_", ei, " = cur_", name_text(var_names[v]), "_", ei, ";\n");
+                }
+            } else {
+                format(out, "        nxt_", name_text(var_names[v]), " = cur_", name_text(var_names[v]), ";\n");
+            }
+        }
+        l_seq.clear(); l_seq_env.clear();
+        for v in 0..nv { l_assigned[v] = false; }
+        l_seq.push(anode); l_seq_env.push(-1);
+        lift_emit_act_seq(out, 0, 1, ai, false);
     }
-    out.append("];\n");
-    format(out, "    let inv_names: (const u8[:])[", invariants.len, "] = [");
-    for i in 0..invariants.len {
-        if i > 0 { out.append(", "); }
-        format(out, "\"", name_text(defs[invariants[i]].name), "\"");
+    if check_deadlock {
+        out.append("        if emitted == 0 {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n        }\n");
     }
-    out.append("];\n");
-    format(out, "    let wit_names: (const u8[:])[", sometimes_defs.len, "] = [");
-    for i in 0..sometimes_defs.len {
-        if i > 0 { out.append(", "); }
-        format(out, "\"", name_text(defs[sometimes_defs[i]].name), "\"");
+    out.append("    }\n}\n\n");
+    l_gpu_mode = false;
+
+    if !lift_lib_mode {
+        out.append("fn main() {\n");
+        out.append("    var tbits: i64 = 20;\n    var fcap: i64 = 262144;\n    var spill: u8[>..] = [];\n");
+        out.append("    let av = args();\n    var ai: i64 = 1;\n    while ai < av.len {\n");
+        out.append("        if av[ai] == \"--table-bits\" && ai + 1 < av.len { let v, ok = parse_int(av[ai + 1]); if ok { tbits = v; } ai += 2; continue; }\n");
+        out.append("        if av[ai] == \"--frontier-cap\" && ai + 1 < av.len { let v, ok = parse_int(av[ai + 1]); if ok { fcap = v; } ai += 2; continue; }\n");
+        out.append("        if av[ai] == \"--spill-dir\" && ai + 1 < av.len { spill.clear(); spill.append(av[ai + 1]); ai += 2; continue; }\n");
+        out.append("        ai += 1;\n    }\n");
+        format(out, "    var inits: ", state_ty[..], "[>..] = [];\n    init_states(inits);\n");
+        out.append("    var init_keys: u64[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } init_keys.push(pack_state(s)); }\n");
+        out.append("    let ctx, ok_ctx = gpu::open(0);\n    if !ok_ctx { eprint(\"error: no GPU device available\"); exit(2); }\n");
+        out.append("    let k, ok_k = gpu::load_ptx(ctx, gpu_ptx(bfs_step), \"bfs_step\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load PTX\"); exit(2); }\n");
+        out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
+        out.append("    gpu_bfs::run_exact_bfs(ctx, k, init_keys[..], gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
+        out.append("    gpu::unload(k);\n    gpu::close(ctx);\n");
+        out.append("    if rep.violation {\n        print(\"Error: Violation found on GPU (key=\", rep.viol_key, \", states=\", rep.states, \").\");\n        exit(12);\n    }\n");
+        out.append("    if !rep.ok { eprint(\"error: \", rep.err[..]); exit(2); }\n");
+        out.append("    print(\"Model checking completed (GPU BFS, \", GPU_PACKED_BITS, \" bits). No error has been found.\");\n");
+        out.append("    print(rep.states, \" distinct states found across \", rep.levels, \" levels (\");\n");
+        out.append("    print(rep.states_per_s / 1000000.0, \" Mstates/s).\");\n}\n");
     }
-    out.append("];\n");
-    out.append("    let temps: spec::TemporalDesc[0] = [];\n");
-    format(out, "    let opts = spec::VerifyOpts { check_deadlock: ", if check_deadlock { "true" } else { "false" },
-           ", check_coverage: check_cov, progress_every: if fmt == \"text\" { 262144 } else { 0 }, .. };\n");
-    out.append("    var rep = spec::VerifyReport {};\n");
-    out.append("    spec::verify_exact(inits[..], act_names[..], inv_names[..], wit_names[..], temps[..], opts, rep);\n");
-    format(out, "    var vout: u8[>..] = [];\n    spec::format_verdict(vout, \"", mod_nm[..], "\", rep, fmt);\n");
-    out.append("    print(vout[..]);\n    if !rep.ok { exit(1); }\n}\n");
     emit(out);
 }
 
@@ -5901,7 +7523,8 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     append_escaped_str(head, spec);
     head.append("\");\n");
     head.append("inv_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
-    head.append("var workers: i64 = 0;\nvar trace_arg: i64 = -1;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { workers = 4; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    if av[ai] == \"--exact\" { exact_mode = true; ai += 1; continue; }\n    if av[ai] == \"--por\" { por_mode = true; ai += 1; continue; }\n    if av[ai] == \"--coverage\" { coverage_mode = true; ai += 1; continue; }\n    if av[ai] == \"--check-coverage\" { coverage_mode = true; check_coverage = true; ai += 1; continue; }\n    if av[ai] == \"--trace\" && ai + 1 < av.len { trace_arg = ai + 1; ai += 2; continue; }\n    if av[ai] == \"--trace-max-stutter\" && ai + 1 < av.len { let ms, ok = parse_int(av[ai + 1]); if !ok || ms < 1 { print(\"--trace-max-stutter takes a positive integer\"); exit(2); } trace_max_stutter = ms; ai += 2; continue; }\n    if av[ai] == \"--format\" && ai + 1 < av.len {\n        let f = av[ai + 1]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 2; continue;\n    }\n    if av[ai].len >= 9 && av[ai][..9] == \"--format=\" {\n        let f = av[ai][9..]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 1; continue;\n    }\n    ai += 1;\n}\n");
+    if tla_int32 { head.append("tla_int32 = true;\n"); }
+    head.append("var workers: i64 = 0;\nvar trace_arg: i64 = -1;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { let ht = hardware_threads(); workers = if ht > 1 { ht } else { 1 }; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    if av[ai] == \"--int32\" { tla_int32 = true; ai += 1; continue; }\n    if av[ai] == \"--exact\" { exact_mode = true; ai += 1; continue; }\n    if av[ai] == \"--por\" { por_mode = true; ai += 1; continue; }\n    if av[ai] == \"--coverage\" { coverage_mode = true; ai += 1; continue; }\n    if av[ai] == \"--check-coverage\" { coverage_mode = true; check_coverage = true; ai += 1; continue; }\n    if av[ai] == \"--emit-test\" && ai + 1 < av.len { emit_test_path.clear(); emit_test_path.append(av[ai + 1]); ai += 2; continue; }\n    if av[ai] == \"--trace\" && ai + 1 < av.len { trace_arg = ai + 1; ai += 2; continue; }\n    if av[ai] == \"--trace-max-stutter\" && ai + 1 < av.len { let ms, ok = parse_int(av[ai + 1]); if !ok || ms < 1 { print(\"--trace-max-stutter takes a positive integer\"); exit(2); } trace_max_stutter = ms; ai += 2; continue; }\n    if av[ai] == \"--format\" && ai + 1 < av.len {\n        let f = av[ai + 1]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 2; continue;\n    }\n    if av[ai].len >= 9 && av[ai][..9] == \"--format=\" {\n        let f = av[ai][9..]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 1; continue;\n    }\n    ai += 1;\n}\n");
     head.append("if trace_arg > 0 { validate_trace_v2(av[trace_arg]); return; }\n");
     head.append("let t0 = clock();\nsearch(workers);\nif output_format == 0 {\n    print(\"values interned: \", vh.len);\n    print(\"search \", ((t_end - t0) * 1000.0) as! i64, \" ms\");\n}\n}\n");
     emit(head);

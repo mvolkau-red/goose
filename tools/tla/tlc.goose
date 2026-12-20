@@ -498,7 +498,6 @@ fn parse_format_arg(s: const u8[:]) -> i64 {
     if s == "text" { return 0; }
     print("--format must be text, json, or sarif");
     exit(2);
-    return 0;
 }
 
 fn main() {
@@ -542,6 +541,7 @@ fn main() {
         }
         if av.len > a0 + 1 && av[a0] == "--emit-test" { emit_test_path.clear(); emit_test_path.append(av[a0 + 1]); a0 += 2; continue; }
         if av.len > a0 && (av[a0] == "--no-deadlock" || av[a0] == "-deadlock") { cli_no_deadlock = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--int32" { tla_int32 = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--exact" { exact_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--por" { por_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--coverage" { coverage_mode = true; a0 += 1; continue; }

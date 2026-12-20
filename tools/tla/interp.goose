@@ -77,6 +77,15 @@ recursive fn infinite_set(s: i64) -> bool {
     return false;
 }
 
+// Strictly infinite sets (never empty or singleton, unlike `Seq({})` or `[a : {}, b : Nat]`).
+recursive fn strictly_infinite_set(s: i64) -> bool {
+    let k = nodes[s].k;
+    if k == N_NAT || k == N_INTSET || k == N_STRSET { return true; }
+    if k == N_DEF { return strictly_infinite_set(defs[nodes[s].a].body); }
+    if k == N_SUBSET { return strictly_infinite_set(nodes[s].a); }
+    return false;
+}
+
 // Membership without building the set where the set is large or infinite.
 recursive fn member(x: i64, s: i64, env: i64) -> bool {
     let k = nodes[s].k;
@@ -579,139 +588,66 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 }
                 return mk_fun(mark);
             }
-            if nd.a == B_MAX || nd.a == B_MIN || nd.a == B_SUM {
-                if vk(x) != V_SET { fail(ln, "FiniteSetsExt aggregate over a non-set"); }
-                let slen = vlen(x);
-                if nd.a == B_SUM {
-                    var acc: i64 = 0;
-                    for j in 0..slen { acc += int_of(velem(x, j), ln); }
-                    return mk_int(acc);
-                }
-                if slen == 0 { fail(ln, "Max/Min of empty set"); }
-                var best = int_of(velem(x, 0), ln);
-                for j in 1..slen {
-                    let v = int_of(velem(x, j), ln);
-                    if (nd.a == B_MAX && v > best) || (nd.a == B_MIN && v < best) { best = v; }
-                }
-                return mk_int(best);
+            if nd.a == B_MAX || nd.a == B_MIN {
+                let r = rt_cm_minmax(x, nd.a == B_MAX);
+                if r == -2 { fail(ln, "Max/Min of empty set"); }
+                if r < 0 { fail(ln, "FiniteSetsExt Max/Min requires a set of integers"); }
+                return r;
+            }
+            if nd.a == B_SUM {
+                let r = rt_cm_sum(x, tla_int32);
+                if r == -3 { fail(ln, "integer overflow in Sum"); }
+                if r < 0 { fail(ln, "FiniteSetsExt Sum requires a set of integers"); }
+                return r;
             }
             if nd.a == B_FRONT {
-                if vk(x) != V_FUN { fail(ln, "Front of a non-sequence"); }
-                let nlen = vlen(x) / 2;
-                if nlen == 0 { fail(ln, "Front of empty sequence"); }
-                let mark = tmp.len;
-                for j in 1..nlen {
-                    let k1 = mk_int(j);
-                    let el = fun_at(x, k1);
-                    if el < 0 { fail(ln, "Front of non-sequence"); }
-                    tmp.push(k1);
-                    tmp.push(el);
-                }
-                return mk_fun(mark);
+                let r = rt_cm_front(x);
+                if r == -2 { fail(ln, "Front of empty sequence"); }
+                if r < 0 { fail(ln, "Front of a non-sequence"); }
+                return r;
             }
             if nd.a == B_LAST {
-                if vk(x) != V_FUN { fail(ln, "Last of a non-sequence"); }
-                let nlen = vlen(x) / 2;
-                if nlen == 0 { fail(ln, "Last of empty sequence"); }
-                let el = fun_at(x, mk_int(nlen));
-                if el < 0 { fail(ln, "Last of non-sequence"); }
-                return el;
+                let r = rt_cm_last(x);
+                if r == -2 { fail(ln, "Last of empty sequence"); }
+                if r < 0 { fail(ln, "Last of a non-sequence"); }
+                return r;
             }
             if nd.a == B_CONS {
-                let s = eval(kid(n, 1), env);
-                if vk(s) != V_FUN { fail(ln, "Cons onto a non-sequence"); }
-                let nlen = vlen(s) / 2;
-                let mark = tmp.len;
-                tmp.push(mk_int(1));
-                tmp.push(x);
-                for j in 1..nlen + 1 {
-                    let el = fun_at(s, mk_int(j));
-                    if el < 0 { fail(ln, "Cons onto non-sequence"); }
-                    tmp.push(mk_int(j + 1));
-                    tmp.push(el);
-                }
-                return mk_fun(mark);
+                let r = rt_cm_cons(x, eval(kid(n, 1), env));
+                if r < 0 { fail(ln, "Cons onto a non-sequence"); }
+                return r;
             }
             if nd.a == B_REVERSE {
-                if vk(x) != V_FUN { fail(ln, "Reverse of a non-sequence"); }
-                let nlen = vlen(x) / 2;
-                let mark = tmp.len;
-                for j in 1..nlen + 1 {
-                    let el = fun_at(x, mk_int(nlen - j + 1));
-                    if el < 0 { fail(ln, "Reverse of non-sequence"); }
-                    tmp.push(mk_int(j));
-                    tmp.push(el);
-                }
-                return mk_fun(mark);
+                let r = rt_cm_reverse(x);
+                if r < 0 { fail(ln, "Reverse of a non-sequence"); }
+                return r;
             }
             if nd.a == B_RANGE || nd.a == B_TOSET {
-                if vk(x) != V_FUN { fail(ln, "Range/ToSet of a non-function/sequence"); }
-                let mark = tmp.len;
-                let nlen = vlen(x) / 2;
-                for j in 0..nlen { tmp.push(velem(x, j * 2 + 1)); }
-                return mk_set(mark);
+                let r = rt_cm_range(x);
+                if r < 0 { fail(ln, "Range/ToSet of a non-function/sequence"); }
+                return r;
             }
             if nd.a == B_REMOVEAT {
-                if vk(x) != V_FUN { fail(ln, "RemoveAt of a non-sequence"); }
-                let idx = int_of(eval(kid(n, 1), env), ln);
-                let nlen = vlen(x) / 2;
-                if idx < 1 || idx > nlen { fail(ln, "RemoveAt index out of bounds"); }
-                let mark = tmp.len;
-                var out_i: i64 = 1;
-                for j in 1..nlen + 1 {
-                    if j == idx { continue; }
-                    let el = fun_at(x, mk_int(j));
-                    if el < 0 { fail(ln, "RemoveAt of non-sequence"); }
-                    tmp.push(mk_int(out_i));
-                    tmp.push(el);
-                    out_i += 1;
-                }
-                return mk_fun(mark);
+                let r = rt_cm_remove_at(x, eval(kid(n, 1), env));
+                if r == -2 { fail(ln, "RemoveAt index out of bounds"); }
+                if r < 0 { fail(ln, "RemoveAt of a non-sequence"); }
+                return r;
             }
             if nd.a == B_INSERTAT {
-                if vk(x) != V_FUN { fail(ln, "InsertAt of a non-sequence"); }
-                let idx = int_of(eval(kid(n, 1), env), ln);
-                let val = eval(kid(n, 2), env);
-                let nlen = vlen(x) / 2;
-                if idx < 1 || idx > nlen + 1 { fail(ln, "InsertAt index out of bounds"); }
-                let mark = tmp.len;
-                var out_i: i64 = 1;
-                for j in 1..nlen + 1 {
-                    if j == idx { tmp.push(mk_int(out_i)); tmp.push(val); out_i += 1; }
-                    let el = fun_at(x, mk_int(j));
-                    if el < 0 { fail(ln, "InsertAt of non-sequence"); }
-                    tmp.push(mk_int(out_i));
-                    tmp.push(el);
-                    out_i += 1;
-                }
-                if idx == nlen + 1 { tmp.push(mk_int(out_i)); tmp.push(val); }
-                return mk_fun(mark);
+                let r = rt_cm_insert_at(x, eval(kid(n, 1), env), eval(kid(n, 2), env));
+                if r == -2 { fail(ln, "InsertAt index out of bounds"); }
+                if r < 0 { fail(ln, "InsertAt of a non-sequence"); }
+                return r;
             }
             if nd.a == B_RESTRICT {
-                if vk(x) != V_FUN { fail(ln, "Restrict of a non-function"); }
-                let dom_s = eval(kid(n, 1), env);
-                if vk(dom_s) != V_SET { fail(ln, "Restrict second argument must be a set"); }
-                let mark = tmp.len;
-                let nlen = vlen(x) / 2;
-                for j in 0..nlen {
-                    let k1 = velem(x, j * 2);
-                    if set_has(dom_s, k1) {
-                        tmp.push(k1);
-                        tmp.push(velem(x, j * 2 + 1));
-                    }
-                }
-                return mk_fun(mark);
+                let r = rt_cm_restrict(x, eval(kid(n, 1), env));
+                if r < 0 { fail(ln, "Restrict requires (function, set)"); }
+                return r;
             }
             if nd.a == B_ISINJECTIVE {
-                if vk(x) != V_FUN { fail(ln, "IsInjective of a non-function"); }
-                let nlen = vlen(x) / 2;
-                for i in 0..nlen {
-                    let vi = velem(x, i * 2 + 1);
-                    for j in i + 1..nlen {
-                        if velem(x, j * 2 + 1) == vi { return v_false; }
-                    }
-                }
-                return v_true;
+                let r = rt_cm_is_injective(x);
+                if r < 0 { fail(ln, "IsInjective of a non-function"); }
+                return r;
             }
             if vk(x) == V_STR { return mk_int(vlen(x)); }
             if vk(x) != V_FUN { fail(ln, "Len of a non-sequence"); }
@@ -820,23 +756,25 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
         },
         N_PSUBSET => {
             let a = eval(nd.a, env);
-            if infinite_set(nd.b) {
+            if strictly_infinite_set(nd.b) {
                 if vk(a) != V_SET { fail(ln, "\\subset on a non-set"); }
-                // Every finite set is a proper subset of an infinite set iff all its elements belong to it.
+                // Every finite set is a proper subset of a strictly infinite set iff all its elements belong to it.
                 for j in 0..vlen(a) { if !member(velem(a, j), nd.b, env) { return v_false; } }
                 return v_true;
             }
+            if infinite_set(nd.b) { fail(ln, "\\subset against potentially finite Seq/RecSet not supported"); }
             let b = eval(nd.b, env);
             if vk(a) != V_SET || vk(b) != V_SET { fail(ln, "\\subset on a non-set"); }
             return mk_bool(a != b && subseteq(a, b));
         },
         N_PSUPSET => {
-            if infinite_set(nd.a) {
+            if strictly_infinite_set(nd.a) {
                 let b = eval(nd.b, env);
                 if vk(b) != V_SET { fail(ln, "\\supset on a non-set"); }
                 for j in 0..vlen(b) { if !member(velem(b, j), nd.a, env) { return v_false; } }
                 return v_true;
             }
+            if infinite_set(nd.a) { fail(ln, "\\supset against potentially finite Seq/RecSet not supported"); }
             let a = eval(nd.a, env);
             let b = eval(nd.b, env);
             if vk(a) != V_SET || vk(b) != V_SET { fail(ln, "\\supset on a non-set"); }
@@ -879,21 +817,24 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     return mk_int(if r < 0 { r + b } else { r });
                 },
                 N_DIV => {
-                    if b == 0 { fail(ln, "\\div by zero"); }
-                    var q = a / b;
-                    if (a % b) != 0 && ((a < 0) != (b < 0)) { q -= 1; }
-                    if q < -2147483648 || q > 2147483647 { fail(ln, "integer overflow (TLC's range is 32-bit)"); }
+                    let q, err = rt_div(a, b, tla_int32);
+                    if err == -1 { fail(ln, "\\div by zero"); }
+                    if err == -2 { fail(ln, "integer overflow in \\div"); }
                     return mk_int(q);
                 },
                 N_POW => {
-                    let res, err = rt_pow(a, b);
+                    let res, err = rt_pow(a, b, tla_int32);
                     if err == -1 { fail(ln, "negative exponent in ^"); }
                     if err == -2 { fail(ln, "integer overflow in ^"); }
                     return mk_int(res);
                 },
                 N_PLUS, N_MINUS, N_STAR => {
-                    let r = if k == N_PLUS { a + b } else if k == N_MINUS { a - b } else { a * b };
-                    if r < -2147483648 || r > 2147483647 { fail(ln, "integer overflow (TLC's range is 32-bit)"); }
+                    var r: i64 = 0;
+                    var ok = false;
+                    if k == N_PLUS { r, ok = rt_add(a, b, tla_int32); }
+                    else if k == N_MINUS { r, ok = rt_sub(a, b, tla_int32); }
+                    else { r, ok = rt_mul(a, b, tla_int32); }
+                    if !ok { fail(ln, if tla_int32 { "integer overflow (--int32 range)" } else { "64-bit integer overflow" }); }
                     return mk_int(r);
                 },
                 _ => { return rt_range(a, b); },
