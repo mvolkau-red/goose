@@ -12,7 +12,7 @@
 //   - Native `@spec::model("gfork_ledger")` finite-state formal model + `TEMP_LEADSTO` liveness
 namespace gfork_ledger;
 
-import std, os, sim, binary, blake3, ilp, storage_sim, gfork_core, merkle_log, spec;
+import std, os, sim, binary, blake3, ilp, storage_sim, gfork_core, merkle_log, spec, gfork_cluster.s3_dr;
 
 // ============================================================================
 // 1. Constants, Flag Bitmasks, Error Codes, & Exact 128 B `#align(64)` ABI
@@ -23,6 +23,8 @@ const MAX_TABLE_RECORDS: i64 = 536870912; // 2^29 cap preventing `i32` slot inde
 const LEDGER_TABLE_ID:   u8  = 40;
 const BATCH_TAG_ACCTS:   u8  = 1;
 const BATCH_TAG_XFRS:    u8  = 2;
+const BATCH_TAG_CKPT:    u8  = 3; // Account-balance + active-pending-transfer checkpoint frame
+const CKPT_WIRE_HDR:     i64 = 37; // [tag=3:1][ckpt_lsn:8][last_ts:8][batches_ok:8][n_accts:4][n_pend:4][crc32c:4]
 const U64_MAX:           u64 = 18446744073709551615;
 
 // Account flags (canonical TigerBeetle bit positions; fail-closed on unimplemented bits!)
@@ -1169,6 +1171,7 @@ fn replay_one_batch_val(eng: LedgerEngine&, val: const u8[:],
                         errs: BatchResult[>..]&) -> bool {
     if val.len < BATCH_WIRE_HDR { return false; }
     let tag = val[0];
+    if tag == BATCH_TAG_CKPT { return apply_ledger_checkpoint(eng, val); }
     let cnt = binary::u32le(val, 1) as i64;
     let bts = binary::u64le(val, 5);
     if cnt < 0 || cnt > MAX_LEDGER_BATCH || BATCH_WIRE_HDR + cnt * 128 != val.len { return false; }
@@ -1187,8 +1190,107 @@ fn replay_one_batch_val(eng: LedgerEngine&, val: const u8[:],
     return false;
 }
 
-// Deterministically replays ALL durable `LEDGER_TABLE_ID` batch frames across Cold (`O_DIRECT` + BLAKE3)
-// -> Warm -> Hot in strict monotonic LSN order, reconstructing bit-exact accounts, transfers, & `U256` sums!
+// Encodes & commits a full account-balance + active-pending-transfer checkpoint frame (`BATCH_TAG_CKPT = 3`)
+// into `LEDGER_TABLE_ID = 40` so crash recovery and S3 DR replay skip all pre-checkpoint transfer history!
+fn checkpoint_ledger_wal<D>(eng: const LedgerEngine&, core: gfork_core::GforkCore&,
+                            dev: D&, s: sim::Sim&) -> u64, bool {
+    var pend_idxs: i64[>..] = [];
+    for i in 0..eng.transfers.len {
+        if i < eng.xfr_states.len && eng.xfr_states[i] == XFR_ST_PENDING {
+            pend_idxs.push(i);
+        }
+    }
+    let n_a = eng.accounts.len;
+    let n_p = pend_idxs.len;
+    let total_bytes = CKPT_WIRE_HDR + n_a * 128 + n_p * 136;
+    if total_bytes > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 32 {
+        return 0, false;
+    }
+    var buf: u8[>..] = [];
+    buf.resize(total_bytes, 0);
+    let ckpt_lsn = core.bounds.tail;
+    buf[0] = BATCH_TAG_CKPT;
+    binary::put_u64le(buf[..], 1, ckpt_lsn);
+    binary::put_u64le(buf[..], 9, eng.last_ts);
+    binary::put_u64le(buf[..], 17, eng.batches_ok);
+    binary::put_u32le(buf[..], 25, n_a as! u32);
+    binary::put_u32le(buf[..], 29, n_p as! u32);
+    var pos = CKPT_WIRE_HDR;
+    for i in 0..n_a {
+        encode_account_128(eng.accounts[i], buf[..], pos);
+        pos += 128;
+    }
+    for pi in pend_idxs {
+        let xf = eng.transfers[pi];
+        encode_transfer_128(xf, buf[..], pos);
+        pos += 128;
+        let dur_ns = (xf.timeout as u64) * 1000000000;
+        let exp_ts: u64 = if xf.timeout > 0 {
+            if dur_ns <= U64_MAX - xf.timestamp { xf.timestamp + dur_ns } else { U64_MAX }
+        } else { 0 };
+        binary::put_u64le(buf[..], pos, exp_ts);
+        pos += 8;
+    }
+    let body_crc = crc32c(buf[CKPT_WIRE_HDR..], crc32c(buf[0..33], 0));
+    binary::put_u32le(buf[..], 33, body_crc);
+
+    let ck = str("lb/ckpt/", ckpt_lsn + 1);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + ck.len + buf.len);
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if (core.wal_tail_off as i64) + need > wal_cap {
+        gfork_core::freeze_warm(core);
+        if !gfork_core::flush_cold(core, dev, s) || !gfork_core::rotate_wal(core, dev, s) {
+            return 0, false;
+        }
+    }
+    return gfork_core::put(core, dev, s, LEDGER_TABLE_ID, ck[..], buf[..], eng.last_ts);
+}
+
+// Restores `LedgerEngine` accounts, active pending transfers, hash indexes, and expiry heap from a verified checkpoint!
+fn apply_ledger_checkpoint(eng: LedgerEngine&, val: const u8[:]) -> bool {
+    if val.len < CKPT_WIRE_HDR || val[0] != BATCH_TAG_CKPT { return false; }
+    let last_ts = binary::u64le(val, 9);
+    let saved_batches = binary::u64le(val, 17);
+    let n_a = binary::u32le(val, 25) as i64;
+    let n_p = binary::u32le(val, 29) as i64;
+    let want_crc = binary::u32le(val, 33);
+    if n_a < 0 || n_p < 0 || n_a > eng.max_accounts || n_p > eng.max_transfers { return false; }
+    if CKPT_WIRE_HDR + n_a * 128 + n_p * 136 != val.len { return false; }
+    let got_crc = crc32c(val[CKPT_WIRE_HDR..], crc32c(val[0..33], 0));
+    if got_crc != want_crc { return false; }
+    ledger_init(eng, eng.max_accounts, eng.max_transfers);
+    var pos = CKPT_WIRE_HDR;
+    for _ in 0..n_a {
+        let a = decode_account_128(val, pos);
+        pos += 128;
+        let ex, sl = acct_lookup(eng, a.id);
+        if ex >= 0 || sl < 0 { return false; }
+        let idx = eng.accounts.len as! i32;
+        eng.accounts.push(a);
+        eng.acct_ht[sl] = idx + 1;
+    }
+    for _ in 0..n_p {
+        let xf = decode_transfer_128(val, pos);
+        pos += 128;
+        let exp_ts = binary::u64le(val, pos);
+        pos += 8;
+        let ex, sl = xfr_lookup(eng, xf.id);
+        if ex >= 0 || sl < 0 { return false; }
+        let idx = eng.transfers.len as! i32;
+        eng.transfers.push(xf);
+        eng.xfr_states.push(XFR_ST_PENDING);
+        eng.xfr_ht[sl] = idx + 1;
+        if exp_ts > 0 {
+            heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
+        }
+    }
+    eng.last_ts = last_ts;
+    eng.batches_ok = saved_batches;
+    return audit_global_conservation(eng);
+}
+
+// Deterministically replays durable `LEDGER_TABLE_ID` batch & checkpoint frames across Cold (`O_DIRECT` + BLAKE3)
+// -> Warm -> Hot in strict monotonic LSN order, jumping directly from the latest verified checkpoint if present!
 fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
                            dev: D&, s: sim::Sim&) -> bool {
     ledger_init(eng, eng.max_accounts, eng.max_transfers);
@@ -1198,7 +1300,44 @@ fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore
     var seg_buf:   u8[>..] = [];
     var c_recs:    gfork_core::KvRec[>..] = [];
     var c_arena:   u8[>..] = [];
-    var last_lsn:  u64 = 0;
+
+    // Pass 1: find latest valid checkpoint LSN across Cold -> Warm -> Hot so pre-checkpoint batches are skipped!
+    var best_ckpt_lsn: u64 = 0;
+    var best_ckpt_val: u8[>..] = [];
+    for desc in core.cold_segs {
+        let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
+        if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, c_recs, c_arena) { return false; }
+        for rec in c_recs {
+            if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.v_len < CKPT_WIRE_HDR { continue; }
+            if c_arena[rec.v_off] == BATCH_TAG_CKPT && rec.lsn > best_ckpt_lsn {
+                best_ckpt_lsn = rec.lsn;
+                best_ckpt_val.clear();
+                best_ckpt_val.append(c_arena[rec.v_off..rec.v_off + rec.v_len]);
+            }
+        }
+    }
+    for rec in core.warm_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.v_len < CKPT_WIRE_HDR { continue; }
+        if core.kv_arena[rec.v_off] == BATCH_TAG_CKPT && rec.lsn > best_ckpt_lsn {
+            best_ckpt_lsn = rec.lsn;
+            best_ckpt_val.clear();
+            best_ckpt_val.append(core.kv_arena[rec.v_off..rec.v_off + rec.v_len]);
+        }
+    }
+    for rec in core.hot_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.v_len < CKPT_WIRE_HDR { continue; }
+        if core.kv_arena[rec.v_off] == BATCH_TAG_CKPT && rec.lsn > best_ckpt_lsn {
+            best_ckpt_lsn = rec.lsn;
+            best_ckpt_val.clear();
+            best_ckpt_val.append(core.kv_arena[rec.v_off..rec.v_off + rec.v_len]);
+        }
+    }
+    var last_lsn: u64 = 0;
+    if best_ckpt_lsn > 0 {
+        if !apply_ledger_checkpoint(eng, best_ckpt_val[..]) { return false; }
+        last_lsn = best_ckpt_lsn;
+    }
 
     for desc in core.cold_segs {
         let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
@@ -1206,6 +1345,7 @@ fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore
         if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, c_recs, c_arena) { return false; }
         for rec in c_recs {
             if rec.table_id != LEDGER_TABLE_ID { continue; }
+            if best_ckpt_lsn > 0 && rec.lsn <= best_ckpt_lsn { continue; }
             if rec.deleted || rec.lsn <= last_lsn { return false; }
             last_lsn = rec.lsn;
             if !replay_one_batch_val(eng, c_arena[rec.v_off..rec.v_off + rec.v_len], accts_buf, xfrs_buf, errs) {
@@ -1215,6 +1355,7 @@ fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore
     }
     for rec in core.warm_log {
         if rec.table_id != LEDGER_TABLE_ID { continue; }
+        if best_ckpt_lsn > 0 && rec.lsn <= best_ckpt_lsn { continue; }
         if rec.deleted || rec.lsn <= last_lsn { return false; }
         last_lsn = rec.lsn;
         if !replay_one_batch_val(eng, core.kv_arena[rec.v_off..rec.v_off + rec.v_len], accts_buf, xfrs_buf, errs) {
@@ -1223,6 +1364,95 @@ fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore
     }
     for rec in core.hot_log {
         if rec.table_id != LEDGER_TABLE_ID { continue; }
+        if best_ckpt_lsn > 0 && rec.lsn <= best_ckpt_lsn { continue; }
+        if rec.deleted || rec.lsn <= last_lsn { return false; }
+        last_lsn = rec.lsn;
+        if !replay_one_batch_val(eng, core.kv_arena[rec.v_off..rec.v_off + rec.v_len], accts_buf, xfrs_buf, errs) {
+            return false;
+        }
+    }
+    return audit_global_conservation(eng);
+}
+
+// Stage 41B S3 DR Replay: hydrates encrypted/verified `LEDGER_TABLE_ID` Cold chunks directly from
+// `s3_dr::LazyDrHandle` (jumping from latest checkpoint if present!), then replays local `core` tail!
+fn replay_from_s3_dr<D, C>(eng: LedgerEngine&, lh: const s3_dr::LazyDrHandle&, store: C&,
+                           core: const gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    if !lh.ready { return false; }
+    ledger_init(eng, eng.max_accounts, eng.max_transfers);
+    var accts_buf: Account[>..] = [];
+    var xfrs_buf:  Transfer[>..] = [];
+    var errs:      BatchResult[>..] = [];
+    var kbuf:      u8[>..] = [];
+    var raw:       u8[>..] = [];
+    var etag:      u8[>..] = [];
+    var plain:     u8[>..] = [];
+    var c_recs:    gfork_core::KvRec[>..] = [];
+    var c_arena:   u8[>..] = [];
+    var last_lsn:  u64 = 0;
+
+    // Sort chunk indices by ascending `min_lsn` so S3 chunks replay in exact LSN order!
+    var order: i64[>..] = [];
+    for i in 0..lh.chunks.len { order.push(i); }
+    for i in 1..order.len {
+        let cur = order[i];
+        var j = i - 1;
+        while j >= 0 && lh.chunks[order[j]].min_lsn > lh.chunks[cur].min_lsn {
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = cur;
+    }
+
+    for oi in order {
+        let ch = lh.chunks[oi];
+        gfork_core::chunk_obj_key(ch.obj_digest, kbuf);
+        raw.clear(); etag.clear();
+        if !::obj_get(store, kbuf[..], raw, etag) { return false; }
+        plain.clear();
+        if ch.encrypted {
+            if !lh.aead.enabled || !s3_dr::open_chunk_aead(lh.aead, ch.max_lsn, ch.seg_id, ch.digest, raw[..], plain) {
+                return false;
+            }
+        } else {
+            plain.append(raw[..]);
+        }
+        if !gfork_core::decode_cold_segment(plain[..], ch.digest, c_recs, c_arena) { return false; }
+        for rec in c_recs {
+            if rec.table_id != LEDGER_TABLE_ID { continue; }
+            if rec.deleted || rec.lsn <= last_lsn { return false; }
+            last_lsn = rec.lsn;
+            if !replay_one_batch_val(eng, c_arena[rec.v_off..rec.v_off + rec.v_len], accts_buf, xfrs_buf, errs) {
+                return false;
+            }
+        }
+    }
+    // Replay any newer local Cold -> Warm -> Hot frames beyond S3 chunks (failing closed on out-of-order local LSNs!).
+    let s3_max_lsn = last_lsn;
+    var seg_buf: u8[>..] = [];
+    for desc in core.cold_segs {
+        let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
+        if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, c_recs, c_arena) { return false; }
+        for rec in c_recs {
+            if rec.table_id != LEDGER_TABLE_ID || rec.lsn <= s3_max_lsn { continue; }
+            if rec.deleted || rec.lsn <= last_lsn { return false; }
+            last_lsn = rec.lsn;
+            if !replay_one_batch_val(eng, c_arena[rec.v_off..rec.v_off + rec.v_len], accts_buf, xfrs_buf, errs) {
+                return false;
+            }
+        }
+    }
+    for rec in core.warm_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.lsn <= s3_max_lsn { continue; }
+        if rec.deleted || rec.lsn <= last_lsn { return false; }
+        last_lsn = rec.lsn;
+        if !replay_one_batch_val(eng, core.kv_arena[rec.v_off..rec.v_off + rec.v_len], accts_buf, xfrs_buf, errs) {
+            return false;
+        }
+    }
+    for rec in core.hot_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.lsn <= s3_max_lsn { continue; }
         if rec.deleted || rec.lsn <= last_lsn { return false; }
         last_lsn = rec.lsn;
         if !replay_one_batch_val(eng, core.kv_arena[rec.v_off..rec.v_off + rec.v_len], accts_buf, xfrs_buf, errs) {

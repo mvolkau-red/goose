@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, sim, binary, storage_sim, gfork_core, gfork_kv, gfork_vsr, tcp;
+import std, sim, time, binary, storage_sim, gfork_core, gfork_kv, gfork_vsr, merkle_log, trace_ir, tcp;
 
 namespace gfork_wire;
 
@@ -19,16 +19,21 @@ const MAX_WIRE_VAL:   i64 = 4259916; // 4 MiB + 64 KiB key + 76 B VSR2 header so
 const MAX_RX_BUF:     i64 = 4325468; // REQ_HDR_BYTES (16) + MAX_WIRE_KEY (65536) + MAX_WIRE_VAL (4259916)
 const I64_MAX:        i64 = 9223372036854775807;
 
-const OP_PING:       u8 = 1;
-const OP_GET:        u8 = 2;
-const OP_SET:        u8 = 3;
-const OP_DEL:        u8 = 4;
-const OP_INCR:       u8 = 6;
-const OP_LSN:        u8 = 7;
-const OP_QUIT:       u8 = 8;
-const OP_WAL_TAIL:   u8 = 9;  // Non-voting WAL learner pull (key = u64le from_lsn + u64le from_pos + u64le base_lsn)
-const OP_WATCH_FROM: u8 = 10; // Reactive commit notice watermark poll (key = u64le last_lsn + u64le table_mask)
-const OP_VSR_MSG:    u8 = 11; // Live `#bits`-encoded VsrMsg cluster transport
+const OP_PING:          u8 = 1;
+const OP_GET:           u8 = 2;
+const OP_SET:           u8 = 3;
+const OP_DEL:           u8 = 4;
+const OP_SNAP_INFO:     u8 = 5;  // Unified `sidecar` Warm MVCC snapshot info (zero collision!)
+const OP_INCR:          u8 = 6;
+const OP_LSN:           u8 = 7;
+const OP_QUIT:          u8 = 8;
+const OP_WAL_TAIL:      u8 = 9;  // Non-voting WAL learner pull (key = u64le from_lsn + u64le from_pos + u64le base_lsn)
+const OP_WATCH_FROM:    u8 = 10; // Reactive commit notice watermark poll (key = u64le last_lsn + u64le table_mask)
+const OP_VSR_MSG:       u8 = 11; // Live `#bits`-encoded VsrMsg cluster transport
+const OP_VSR_SYNC_REQ:  u8 = 12; // VSR log suffix / snapshot sync request (`key = from_op: u64le`)
+const OP_VSR_SYNC_RESP: u8 = 13; // VSR log suffix sync response payload
+const OP_WAL_PUSH:      u8 = 14; // Credit-paced primary -> learner WAL push (`val = base_lsn:8 + start_pos:8 + raw`)
+const OP_VSR_REPAIR:    u8 = 15; // LSE peer repair (`key = [kind:1][id_or_off:8][digest:32]`)
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
@@ -348,6 +353,11 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             } else {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_VSR_MSG", tx);
             }
+        } else if op == OP_SNAP_INFO {
+            var info: u8[16] = [0; 16];
+            binary::put_u64le(info[..], 0, kv.global_lsn);
+            binary::put_u64le(info[..], 8, core.bounds.tail);
+            encode_resp(ST_OK, req_id, kv.global_lsn, info[..], tx);
         } else if op == OP_QUIT {
             encode_resp(ST_OK, req_id, kv.global_lsn, "BYE", tx);
             return pos, true;
@@ -359,6 +369,155 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
         flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
     }
     return pos, false;
+}
+
+// Encodes VSR log suffix `(from_op .. r.state.op_no]` for `OP_VSR_SYNC_REQ` response (`[count:u32le][vsr_op_recs...]`).
+fn encode_vsr_sync_suffix(r: const gfork_vsr::VsrReplica&, from_op: u64, out: u8[>..]&) -> bool {
+    out.clear();
+    if from_op < r.log_base_op { return false; } // Caller needs S3 DR snapshot resync!
+    var start_i = (from_op - r.log_base_op) as i64;
+    if start_i < 0 { start_i = 0; }
+    let cnt = if start_i < r.ops.len { r.ops.len - start_i } else { 0 };
+    binary::write_u32le(out, cnt as! u32);
+    var rec: u8[>..] = [];
+    for i in start_i..r.ops.len {
+        let op = r.ops[i];
+        let k = r.op_arena[op.k_off..op.k_off + op.k_len];
+        let v = r.op_arena[op.v_off..op.v_off + op.v_len];
+        gfork_vsr::encode_vsr_op_rec(op, k, v, rec);
+        if out.len + 4 + rec.len > MAX_WIRE_VAL { return false; }
+        binary::write_u32le(out, rec.len as! u32);
+        out.append(rec[..]);
+    }
+    return true;
+}
+
+// Decodes and appends an `OP_VSR_SYNC_REQ` suffix payload into `dst` (rolling back any diverged uncommitted suffix
+// atomically on any decode/append error or trailing garbage!).
+fn apply_vsr_sync_suffix(dst: gfork_vsr::VsrReplica&, raw: const u8[:]) -> bool {
+    if dst.state.halted || raw.len < 4 { return false; }
+    if !gfork_vsr::vsr_rollback_uncommitted(dst) { return false; }
+    let cnt = binary::u32le(raw, 0) as i64;
+    var pos: i64 = 4;
+    for _ in 0..cnt {
+        if pos + 4 > raw.len { let _ = gfork_vsr::vsr_rollback_uncommitted(dst); return false; }
+        let rlen = binary::u32le(raw, pos) as i64;
+        pos += 4;
+        if rlen < gfork_vsr::VSR_OP_HDR || rlen > raw.len - pos {
+            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
+            return false;
+        }
+        let rec = raw[pos..pos + rlen];
+        pos += rlen;
+        let on = binary::u64le(rec, 0);
+        let ov = binary::u64le(rec, 8);
+        let ots = binary::u64le(rec, 16);
+        let osver = binary::u32le(rec, 24);
+        let otver = binary::u32le(rec, 28);
+        let o_f = rec[32] != 0;
+        let o_k = rec[33];
+        let o_t = rec[34];
+        let kl = binary::u32le(rec, 35) as i64;
+        let vl = binary::u32le(rec, 39) as i64;
+        if gfork_vsr::VSR_OP_HDR + kl + vl != rlen {
+            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
+            return false;
+        }
+        if on <= dst.state.op_no { continue; }
+        if !gfork_vsr::append_vsr_op(dst, on, ov, osver, o_f, otver, o_k, o_t,
+                                     rec[gfork_vsr::VSR_OP_HDR..gfork_vsr::VSR_OP_HDR + kl],
+                                     rec[gfork_vsr::VSR_OP_HDR + kl..], ots) {
+            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
+            return false;
+        }
+    }
+    if pos != raw.len {
+        let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
+        return false;
+    }
+    return true;
+}
+
+// Cluster-aware wire handler for live TCP VSR (`OP_VSR_MSG` -> `gfork_vsr::handle_msg`,
+// `OP_VSR_SYNC_REQ`, `OP_VSR_REPAIR`) returning outbound reply `VsrMsg` frames in `vsr_net`!
+fn dispatch_vsr_cluster_req<D>(rep: gfork_vsr::VsrReplica&, core: gfork_core::GforkCore&,
+                               dev: D&, mlog: merkle_log::MerkleLog&, net: gfork_vsr::VsrNet&,
+                               s: sim::Sim&, tr: trace_ir::TraceLog&, mono_now: time::MonoNs,
+                               op: u8, req_id: u32, key: const u8[:], val: const u8[:],
+                               tx: u8[>..]&) -> bool, i64 {
+    if op == OP_VSR_MSG {
+        var vm = gfork_vsr::VsrMsg {};
+        var vk: u8[>..] = [];
+        var vv: u8[>..] = [];
+        if !gfork_vsr::decode_vsr_msg(val, vm, vk, vv) {
+            encode_resp(ST_ERR, req_id, rep.state.op_no, "BAD_VSR_MSG", tx);
+            return true, -1;
+        }
+        let need_sync = gfork_vsr::handle_msg(rep, core, dev, mlog, net, s, vm, vk[..], vv[..], tr, mono_now);
+        // Pack any immediate reply `VsrMsg` frames from `net.queue` addressed back to `vm.from_id` in response body!
+        var reply_frames: u8[>..] = [];
+        var ftmp: u8[>..] = [];
+        var kept: gfork_vsr::VsrMsg[>..] = [];
+        for m in net.queue {
+            if m.to_id == vm.from_id {
+                let ko = m.k_off; let kl = m.k_len;
+                let vo = m.v_off; let vl = m.v_len;
+                ftmp.clear();
+                if gfork_vsr::encode_vsr_msg(m, net.arena[ko..ko + kl], net.arena[vo..vo + vl], ftmp) &&
+                   reply_frames.len + 4 + ftmp.len <= MAX_WIRE_VAL {
+                    binary::write_u32le(reply_frames, ftmp.len as! u32);
+                    reply_frames.append(ftmp[..]);
+                    continue;
+                }
+            }
+            kept.push(m);
+        }
+        net.queue.clear();
+        for km in kept { net.queue.push(km); }
+        if net.queue.len == 0 { net.arena.clear(); }
+        encode_resp(ST_OK, req_id, rep.state.commit_no, reply_frames[..], tx);
+        return true, need_sync;
+    }
+    if op == OP_VSR_SYNC_REQ {
+        if key.len != 8 {
+            encode_resp(ST_ERR, req_id, rep.state.op_no, "BAD_SYNC_KEY", tx);
+            return true, -1;
+        }
+        let from_op = binary::u64le(key, 0);
+        var suf: u8[>..] = [];
+        if !encode_vsr_sync_suffix(rep, from_op, suf) {
+            encode_resp(ST_ERR, req_id, rep.log_base_op, "NEED_S3_SNAPSHOT", tx);
+            return true, -1;
+        }
+        encode_resp(ST_OK, req_id, rep.state.commit_no, suf[..], tx);
+        return true, -1;
+    }
+    if op == OP_VSR_REPAIR {
+        if key.len < 9 {
+            encode_resp(ST_ERR, req_id, rep.state.op_no, "BAD_REPAIR_KEY", tx);
+            return true, -1;
+        }
+        let kind = key[0];
+        let id_or_off = binary::u64le(key, 1);
+        var rep_bytes: u8[>..] = [];
+        var ok_r = false;
+        if kind == 0 && key.len == 41 {
+            var dig: u8[32] = [0; 32];
+            copy_from(dig[..], key[9..41]);
+            ok_r = gfork_vsr::serve_repair_chunk(core, dev, s, id_or_off, dig, rep_bytes);
+        } else if kind == 1 {
+            ok_r = gfork_vsr::serve_repair_wal_page(dev, s, id_or_off as! i64, rep_bytes);
+        } else if kind == 2 {
+            ok_r = gfork_vsr::serve_repair_sb(dev, s, id_or_off as! i64, rep_bytes);
+        }
+        if ok_r && rep_bytes.len <= MAX_WIRE_VAL {
+            encode_resp(ST_OK, req_id, rep.state.op_no, rep_bytes[..], tx);
+        } else {
+            encode_resp(ST_ERR, req_id, rep.state.op_no, "REPAIR_UNAVAILABLE", tx);
+        }
+        return true, -1;
+    }
+    return false, -1;
 }
 
 // ============================================================================

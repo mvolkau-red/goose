@@ -7,6 +7,7 @@ import json;
 import zstd;
 import brotli;
 import gzip;
+import ws;
 
 namespace sse;
 
@@ -759,4 +760,18 @@ fn shared_read_worker_frame(page: const SharedPage<u8>&, out: u8[>..]&) -> bool 
     out.resize(plen, 0);
     return shared_read_bytes(page, SHARED_SSE_HDR_BYTES, out[..]);
 }
+}
+
+// Stage 41B Direct DBSP View Delta -> `SharedStream` SSE / RFC 6455 WS push (gated by `SharedViewProof`!).
+fn view_push_sse(ss: SharedStream&, proof: SharedViewProof,
+                 event_name: const u8[:], payload: const u8[:], lsn: u64) -> i64 {
+    var frame: u8[>..] = [];
+    let eid = str(lsn);
+    write_event(frame, event_name, eid[..], payload);
+    return shared_broadcast(ss, proof, frame[..], lsn);
+}
+
+fn view_push_ws(out: u8[>..]&, proof: SharedViewProof, payload: const u8[:]) {
+    let _ = proof;
+    ws::write_frame(out, ws::OP_TEXT, payload);
 }

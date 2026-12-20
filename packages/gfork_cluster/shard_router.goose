@@ -11,16 +11,22 @@ namespace shard_router;
 
 import gfork_wire;
 
-const MAX_SHARDS: i64 = 64;
+const MAX_SHARDS:             i64 = 64;
+const MAX_LEARNERS_PER_SHARD: i64 = 8;
 
 struct ShardEndpoint {
-    shard_id:      u32  = 0,
-    primary_id:    i64  = 0,
-    learner_id:    i64  = -1,
-    learner_lsn:   u64  = 0,
-    learner_alive: bool = false,
-    primary_alive: bool = true,
-    epoch:         u64  = 1,
+    shard_id:       u32     = 0,
+    primary_id:     i64     = 0,
+    learner_id:     i64     = -1,          // Legacy slot-0 mirror (100% compat)
+    learner_lsn:    u64     = 0,           // Legacy slot-0 mirror (100% compat)
+    learner_alive:  bool    = false,       // Legacy slot-0 mirror (100% compat)
+    learner_ids:    i64[8]  = [-1; 8],     // Stage 41B multi-learner pool (up to 8 read replicas/shard)
+    learner_lsns:   u64[8]  = [0; 8],
+    learner_alives: bool[8] = [false; 8],
+    learner_count:  i64     = 0,
+    learner_rr:     i64     = 0,
+    primary_alive:  bool    = true,
+    epoch:          u64     = 1,
 }
 
 enum RouteTargetKind {
@@ -80,16 +86,92 @@ fn router_set_shard(rt: StaticShardRouter&, shard_id: u32, primary_id: i64,
                     learner_id: i64, learner_alive: bool, primary_alive: bool = true) {
     let idx = shard_id as i64;
     assert(rt.n_shards >= 1 && rt.n_shards <= MAX_SHARDS && idx >= 0 && idx < rt.n_shards);
+    let prev_lid = rt.shards[idx].learner_id;
     rt.shards[idx].primary_id = primary_id;
     rt.shards[idx].learner_id = learner_id;
     rt.shards[idx].learner_alive = learner_alive;
     rt.shards[idx].primary_alive = primary_alive;
+    if learner_id < 0 || learner_id != prev_lid {
+        rt.shards[idx].learner_lsn = 0;
+    }
+    for j in 0..MAX_LEARNERS_PER_SHARD {
+        rt.shards[idx].learner_ids[j] = -1;
+        rt.shards[idx].learner_lsns[j] = 0;
+        rt.shards[idx].learner_alives[j] = false;
+    }
+    if learner_id >= 0 {
+        rt.shards[idx].learner_ids[0] = learner_id;
+        rt.shards[idx].learner_lsns[0] = rt.shards[idx].learner_lsn;
+        rt.shards[idx].learner_alives[0] = learner_alive;
+        rt.shards[idx].learner_count = 1;
+    } else {
+        rt.shards[idx].learner_count = 0;
+    }
+    rt.shards[idx].learner_rr = 0;
+}
+
+// Adds a non-voting WAL learner to a shard's multi-learner pool (up to `MAX_LEARNERS_PER_SHARD = 8`).
+fn router_add_learner(rt: StaticShardRouter&, shard_id: u32, learner_id: i64, alive: bool = true, lsn: u64 = 0) -> bool {
+    let idx = shard_id as i64;
+    if rt.n_shards < 1 || rt.n_shards > MAX_SHARDS || idx < 0 || idx >= rt.n_shards || learner_id < 0 { return false; }
+    for j in 0..rt.shards[idx].learner_count {
+        if rt.shards[idx].learner_ids[j] == learner_id {
+            rt.shards[idx].learner_alives[j] = alive;
+            if lsn > rt.shards[idx].learner_lsns[j] { rt.shards[idx].learner_lsns[j] = lsn; }
+            if j == 0 {
+                rt.shards[idx].learner_alive = alive;
+                rt.shards[idx].learner_lsn = rt.shards[idx].learner_lsns[0];
+            }
+            return true;
+        }
+    }
+    let cnt = rt.shards[idx].learner_count;
+    if cnt >= MAX_LEARNERS_PER_SHARD { return false; }
+    rt.shards[idx].learner_ids[cnt] = learner_id;
+    rt.shards[idx].learner_lsns[cnt] = lsn;
+    rt.shards[idx].learner_alives[cnt] = alive;
+    rt.shards[idx].learner_count = cnt + 1;
+    if cnt == 0 {
+        rt.shards[idx].learner_id = learner_id;
+        rt.shards[idx].learner_lsn = lsn;
+        rt.shards[idx].learner_alive = alive;
+    }
+    return true;
+}
+
+fn router_set_learner_status(rt: StaticShardRouter&, shard_id: u32, learner_id: i64, alive: bool, lsn: u64) {
+    let idx = shard_id as i64;
+    if rt.n_shards < 1 || rt.n_shards > MAX_SHARDS || idx < 0 || idx >= rt.n_shards { return; }
+    for j in 0..rt.shards[idx].learner_count {
+        if rt.shards[idx].learner_ids[j] == learner_id {
+            rt.shards[idx].learner_alives[j] = alive;
+            if lsn > rt.shards[idx].learner_lsns[j] { rt.shards[idx].learner_lsns[j] = lsn; }
+            if j == 0 {
+                rt.shards[idx].learner_alive = alive;
+                rt.shards[idx].learner_lsn = rt.shards[idx].learner_lsns[0];
+            }
+            return;
+        }
+    }
 }
 
 fn router_update_learner_lsn(rt: StaticShardRouter&, shard_id: u32, lsn: u64) {
     let idx = shard_id as i64;
     if rt.n_shards >= 1 && rt.n_shards <= MAX_SHARDS && idx >= 0 && idx < rt.n_shards && lsn > rt.shards[idx].learner_lsn {
         rt.shards[idx].learner_lsn = lsn;
+        if rt.shards[idx].learner_count > 0 { rt.shards[idx].learner_lsns[0] = lsn; }
+    }
+}
+
+fn router_update_learner_node_lsn(rt: StaticShardRouter&, shard_id: u32, learner_id: i64, lsn: u64) {
+    let idx = shard_id as i64;
+    if rt.n_shards < 1 || rt.n_shards > MAX_SHARDS || idx < 0 || idx >= rt.n_shards { return; }
+    for j in 0..rt.shards[idx].learner_count {
+        if rt.shards[idx].learner_ids[j] == learner_id {
+            if lsn > rt.shards[idx].learner_lsns[j] { rt.shards[idx].learner_lsns[j] = lsn; }
+            if j == 0 { rt.shards[idx].learner_lsn = rt.shards[idx].learner_lsns[0]; }
+            return;
+        }
     }
 }
 
@@ -104,15 +186,31 @@ fn route_write(rt: const StaticShardRouter&, key: const u8[:]) -> RouteDecision 
     return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
 }
 
-// Routes a causal `min_lsn` read: uses the shard's non-voting WAL learner when healthy and
-// caught up (`learner_lsn >= min_lsn`), automatically falling back to primary otherwise!
+// Routes a causal `min_lsn` read across the shard's multi-learner pool (`learner_ids[0..8]`) via round-robin
+// over healthy learners with `lsn >= min_lsn`, automatically falling back to primary otherwise!
 fn route_read(rt: StaticShardRouter&, key: const u8[:], min_lsn: u64, prefer_learner: bool = true) -> RouteDecision {
     if rt.n_shards <= 0 || rt.n_shards > MAX_SHARDS { return RouteDecision {}; }
     let sid = shard_of_key(key, rt.n_shards);
-    let ep = rt.shards[sid as i64];
-    if prefer_learner && ep.learner_alive && ep.learner_id >= 0 && ep.learner_lsn >= min_lsn {
-        return RouteDecision { kind: RouteTargetKind.Learner, shard_id: sid, node_id: ep.learner_id, epoch: ep.epoch };
+    let sidx = sid as i64;
+    let cnt = rt.shards[sidx].learner_count;
+    if prefer_learner && cnt > 0 {
+        let start = rt.shards[sidx].learner_rr % cnt;
+        for step in 0..cnt {
+            let slot = (start + step) % cnt;
+            if rt.shards[sidx].learner_alives[slot] &&
+               rt.shards[sidx].learner_ids[slot] >= 0 &&
+               rt.shards[sidx].learner_lsns[slot] >= min_lsn {
+                rt.shards[sidx].learner_rr = (slot + 1) % cnt;
+                return RouteDecision {
+                    kind: RouteTargetKind.Learner,
+                    shard_id: sid,
+                    node_id: rt.shards[sidx].learner_ids[slot],
+                    epoch: rt.shards[sidx].epoch,
+                };
+            }
+        }
     }
+    let ep = rt.shards[sidx];
     if !ep.primary_alive {
         return RouteDecision { kind: RouteTargetKind.Unavailable, shard_id: sid, node_id: -1, epoch: ep.epoch };
     }

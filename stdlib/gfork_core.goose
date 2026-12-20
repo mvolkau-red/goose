@@ -12,7 +12,7 @@
 //     transactional named `_cursors/<group>` with `max_lag_lsn`/`max_lag_ms` bounds, and unpinned
 //     temporal `snap_as_of(lsn)` (never pins Hot/Warm MVCC epochs)
 //   - Extracted `@spec::model` formal specs live in `stdlib/specs/gfork_core_spec.goose`
-import std, os, sim, binary, dictionary, storage_sim, blake3, trace_ir, io_ring;
+import std, os, sim, binary, dictionary, storage_sim, blake3, trace_ir;
 
 namespace gfork_core;
 
@@ -914,6 +914,9 @@ root struct GforkCore {
     require_s3_ack_for_rotate: bool     = false,
     wal_sub_tids:            i64[>..]   = [],
     wake_rings:              i64[>..]   = [],
+    last_pub_frames:         u8[>..]    = [],
+    last_pub_base_lsn:       u64        = 0,
+    last_pub_start_pos:      i64        = 0,
     shared_pages_published:  i64        = 0,
     shared_mput_drops:       i64        = 0,
     now_ms:                  u64        = 0,
@@ -1118,6 +1121,9 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.require_s3_ack_for_rotate = false;
     c.wal_sub_tids.clear();
     c.wake_rings.clear();
+    c.last_pub_frames.clear();
+    c.last_pub_base_lsn = 0;
+    c.last_pub_start_pos = 0;
     c.shared_pages_published = 0;
     c.shared_mput_drops = 0;
 }
@@ -1493,11 +1499,23 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
         overflow_len: ov_len,
     });
 
-    // Stage 41A: 1-LSN post-commit zero-copy `SharedPage<u8>` WAL delta freeze + `io_ring::wake` doorbell
-    // (uses unbroken `wal_stream_base_lsn`/`wal_stream_pos` so `truncate_wal_archive` never wedges replicas!).
+    // Record staged frames for opt-in live CQRS subscribers (`flush_wal_subscribers`) while keeping
+    // `commit_batch` 100% `#forbid_os_io_in_sim`-clean (zero Thread/Net/OsTime effects inside `@sim`!).
+    if c.wal_sub_tids.len > 0 && staged_frames.len > 0 {
+        c.last_pub_frames.clear();
+        c.last_pub_frames.append(staged_frames[..]);
+        c.last_pub_base_lsn = pre_stream_base;
+        c.last_pub_start_pos = pre_stream_pos;
+    }
+    return CommitResult { ok: true, count: batch.len, first_lsn: first_lsn, last_lsn: next_lsn };
+}
+
+// Publishes the latest committed WAL delta as a single frozen `"GWAL"` `SharedPage<u8>` to all
+// registered live CQRS worker threads and rings their `io_ring::wake` doorbells (live non-`@sim` path!).
+fn flush_wal_subscribers(c: GforkCore&) {
     #if TARGET_OS != "wasi" {
-        if c.wal_sub_tids.len > 0 && staged_frames.len > 0 {
-            let sp, ok_sp = pack_shared_wal_delta(staged_frames[..], pre_stream_base, pre_stream_pos);
+        if c.wal_sub_tids.len > 0 && c.last_pub_frames.len > 0 {
+            let sp, ok_sp = pack_shared_wal_delta(c.last_pub_frames[..], c.last_pub_base_lsn, c.last_pub_start_pos);
             defer shared_release(sp);
             if ok_sp {
                 c.shared_pages_published += 1;
@@ -1513,12 +1531,9 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
                     }
                 }
             }
-        }
-        for rh in c.wake_rings {
-            if rh > 0 { io_ring::wake(rh); }
+            c.last_pub_frames.clear();
         }
     }
-    return CommitResult { ok: true, count: batch.len, first_lsn: first_lsn, last_lsn: next_lsn };
 }
 
 // Stage 39A Ceiling 4: Frame-aligned bounded `wal_archive` truncation advancing both

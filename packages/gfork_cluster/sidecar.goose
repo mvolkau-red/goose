@@ -5,18 +5,19 @@
 // explicit `complete` + CRC32C fallback signal on >16 KiB snapshots.
 namespace gfork_sidecar;
 
-import std, binary, sim, gfork_core, gfork_kv, tcp;
+import std, binary, sim, gfork_core, gfork_kv, gfork_wire, tcp;
 
-const GK_MAGIC:       u16 = 0x474B; // "GK"
-const GK_REQ_HDR:     i64 = 16;
-const GK_RESP_HDR:    i64 = 20;
+const GK_MAGIC:       u16 = gfork_wire::WIRE_MAGIC; // "GK" (0x474B)
+const GK_REQ_HDR:     i64 = gfork_wire::REQ_HDR_BYTES;
+const GK_RESP_HDR:    i64 = gfork_wire::RESP_HDR_BYTES;
 const GK_MAX_FRAME:   i64 = 4194304; // 4 MiB frame cap
 const GK_MAX_VAL_LEN: i64 = GK_MAX_FRAME - GK_RESP_HDR; // Ensures any stored value fits in OP_GET response!
 
-const OP_GET:         u8 = 1;
-const OP_PUT:         u8 = 2;
-const OP_DEL:         u8 = 3;
-const OP_SNAP_INFO:   u8 = 4;
+// Stage 41B unified `0x474B` opcodes (single canonical table shared with `gfork_wire` — 0 collisions!).
+const OP_GET:         u8 = gfork_wire::OP_GET;       // 2
+const OP_PUT:         u8 = gfork_wire::OP_SET;       // 3
+const OP_DEL:         u8 = gfork_wire::OP_DEL;       // 4
+const OP_SNAP_INFO:   u8 = gfork_wire::OP_SNAP_INFO; // 5
 
 const ST_OK:          u8 = 0;
 const ST_NOT_FOUND:   u8 = 1;
@@ -71,7 +72,7 @@ pure fn decode_req_hdr(buf: const u8[:]) -> SidecarReq {
         #bits(magic: u16le, op: u8, flags: u8, req_id: u32le, kl: u32le, vl: u32le) => {
             let klen = kl as i64;
             let vlen = vl as i64;
-            if magic != GK_MAGIC || vlen > GK_MAX_VAL_LEN || GK_REQ_HDR + klen + vlen > GK_MAX_FRAME {
+            if magic != GK_MAGIC || flags != 0 || vlen > GK_MAX_VAL_LEN || GK_REQ_HDR + klen + vlen > GK_MAX_FRAME {
                 SidecarReq {}
             } else {
                 SidecarReq { ok: true, op: op, flags: flags, req_id: req_id, klen: klen, vlen: vlen }

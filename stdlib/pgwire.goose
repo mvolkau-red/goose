@@ -625,3 +625,28 @@ fn cdc_upsert_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], val: con
     let prms: (const u8[:])[3] = [key, val, lsn_s[..]];
     return query_params(c, sql[..], prms[..], res);
 }
+
+// Idempotent LSN-guarded CDC delete: only deletes when existing `table.lsn < lsn`!
+fn cdc_delete_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], lsn: u64, res: QueryResult&) -> bool {
+    if !is_safe_pg_ident(table_name) { return set_err(c, "pgwire: unsafe SQL identifier"); }
+    if lsn > PG_BIGINT_MAX { return set_err(c, "pgwire: LSN exceeds signed Postgres BIGINT max"); }
+    var sql: u8[>..] = [];
+    sql.append("DELETE FROM \"");
+    sql.append(table_name);
+    sql.append("\" WHERE k = $1 AND lsn < $2::bigint");
+    var lsn_s: u8[>..] = [];
+    format(lsn_s, lsn);
+    let prms: (const u8[:])[2] = [key, lsn_s[..]];
+    return query_params(c, sql[..], prms[..], res);
+}
+
+// Automated `GforkCore` WAL -> Postgres CDC adapter matching `learner::learner_apply_wal_chunk_with<F>`!
+// Filters internal tables (`table_id >= 61` = STREAM/TX/CURSOR) automatically; routes `OP_PUT=1` to
+// `cdc_upsert_kv` and `OP_DEL=2` to `cdc_delete_kv` with strict LSN monotonicity!
+fn cdc_apply_wal_op(c: PgConn&, table_name: const u8[:], op: u8, table_id: u8,
+                    lsn: u64, key: const u8[:], val: const u8[:], res: QueryResult&) -> bool {
+    if table_id >= 61 { return true; }
+    if op == 1 { return cdc_upsert_kv(c, table_name, key, val, lsn, res); }
+    if op == 2 { return cdc_delete_kv(c, table_name, key, lsn, res); }
+    return true;
+}

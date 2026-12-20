@@ -6,18 +6,40 @@
 //
 // Usage:
 //   gfork_node --port 19101 --data .work/node1.img --dir .work --shards 4 --durability quorum|volatile
-import std, os, fs, sim, storage_sim, gfork_core, gfork_kv, gfork_wire, io_ring;
+//   gfork_node --node-id 0 --port 19101 --peer 127.0.0.1:19102 --peer 127.0.0.1:19103 --data .work/n0.img
+import std, os, fs, sim, time, binary, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, trace_ir, learner, io_ring;
 
 const NODE_MAX_SLOTS: i64 = 1024;
+const NODE_MAX_PEERS: i64 = 5;
 
 root struct NodeConfig {
-    host:       u8[>..] = [],
-    port:       i64     = 19101,
-    data:       u8[>..] = [],
-    dir:        u8[>..] = [],
-    shards:     i64     = 1,
-    durability: u8[>..] = [],
-    max_conns:  i64     = 0,
+    host:        u8[>..]    = [],
+    port:        i64        = 19101,
+    data:        u8[>..]    = [],
+    dir:         u8[>..]    = [],
+    shards:      i64        = 1,
+    durability:  u8[>..]    = [],
+    max_conns:   i64        = 0,
+    node_id:      i64        = 0,
+    is_witness:   bool       = false,
+    witness_mask: u64        = 0,
+    peer_hosts:   u8[>..]    = [],
+    peer_h_offs: i64[>..]   = [],
+    peer_h_lens: i64[>..]   = [],
+    peer_ports:  i64[>..]   = [],
+}
+
+fn add_peer_arg(cfg: NodeConfig&, spec: const u8[:]) {
+    if cfg.peer_ports.len >= NODE_MAX_PEERS { return; }
+    var colon: i64 = -1;
+    for i in 0..spec.len { if spec[i] == ':' { colon = i; } }
+    if colon <= 0 || colon + 1 >= spec.len { return; }
+    let port, ok_p = parse_int(spec[colon + 1..]);
+    if !ok_p || port <= 0 || port > 65535 { return; }
+    cfg.peer_h_offs.push(cfg.peer_hosts.len);
+    cfg.peer_h_lens.push(colon);
+    cfg.peer_hosts.append(spec[..colon]);
+    cfg.peer_ports.push(port);
 }
 
 fn parse_node_args(cfg: NodeConfig&, av: u8[:][:]) {
@@ -31,8 +53,77 @@ fn parse_node_args(cfg: NodeConfig&, av: u8[:][:]) {
         if a == "--shards" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.shards = v; } i += 2; continue; }
         if a == "--durability" && i + 1 < av.len { cfg.durability.clear(); cfg.durability.append(av[i + 1]); i += 2; continue; }
         if a == "--max-conns" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.max_conns = v; } i += 2; continue; }
+        if a == "--node-id" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.node_id = v; } i += 2; continue; }
+        if a == "--peer" && i + 1 < av.len { add_peer_arg(cfg, av[i + 1]); i += 2; continue; }
+        if a == "--witness" { cfg.is_witness = true; i += 1; continue; }
+        if a == "--witness-mask" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 0 { cfg.witness_mask = v as! u64; } i += 2; continue; }
         i += 1;
     }
+}
+
+pure fn is_cluster_op(op: u8, vsr_enabled: bool) -> bool {
+    if op == gfork_wire::OP_WAL_PUSH { return true; }
+    return vsr_enabled && (op == gfork_wire::OP_VSR_MSG || op == gfork_wire::OP_VSR_SYNC_REQ || op == gfork_wire::OP_VSR_REPAIR);
+}
+
+// Dispatches arbitrarily pipelined mixed KV/RESP3 + cluster frames (`OP_VSR_MSG`, `OP_VSR_SYNC_REQ`,
+// `OP_VSR_REPAIR`, `OP_WAL_PUSH`) in a single `EV_RECV` pass without stalling or dropping trailing frames!
+fn dispatch_node_frame<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          rep: gfork_vsr::VsrReplica&, mlog: merkle_log::MerkleLog&,
+                          vnet: gfork_vsr::VsrNet&, tr: trace_ir::TraceLog&,
+                          lr: learner::WalLearner&, vsr_enabled: bool,
+                          buf: const u8[:], tx: u8[>..]&) -> i64, bool {
+    // Non-binary RESP3 stream goes straight to auto-pipeline.
+    if buf.len == 0 || buf[0] != 0x4B {
+        return gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, buf, tx);
+    }
+    var pos: i64 = 0;
+    while pos < buf.len {
+        if buf.len - pos < gfork_wire::REQ_HDR_BYTES { break; }
+        if buf[pos] != 0x4B || buf[pos + 1] != 0x47 {
+            let c, q = gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, buf[pos..], tx);
+            return pos + c, q;
+        }
+        let op = buf[pos + 2];
+        let fl = buf[pos + 3];
+        let req_id = binary::u32le(buf, pos + 4);
+        let klen = binary::u32le(buf, pos + 8) as i64;
+        let vlen = binary::u32le(buf, pos + 12) as i64;
+        if fl != 0 || klen > gfork_wire::MAX_WIRE_KEY || vlen > gfork_wire::MAX_WIRE_VAL {
+            gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "BAD_HDR", tx);
+            return pos + gfork_wire::REQ_HDR_BYTES, true;
+        }
+        let total = gfork_wire::REQ_HDR_BYTES + klen + vlen;
+        if buf.len - pos < total { break; }
+        if is_cluster_op(op, vsr_enabled) {
+            let key = buf[pos + gfork_wire::REQ_HDR_BYTES..pos + gfork_wire::REQ_HDR_BYTES + klen];
+            let val = buf[pos + gfork_wire::REQ_HDR_BYTES + klen..pos + total];
+            if op == gfork_wire::OP_WAL_PUSH {
+                let _ = learner::learner_handle_wal_push(lr, kv, core, dev, s, req_id, val, tx);
+            } else {
+                let _, _ = gfork_wire::dispatch_vsr_cluster_req(rep, core, dev, mlog, vnet, s, tr, time::mono_from_ns(clock_ns()),
+                                                                op, req_id, key, val, tx);
+            }
+            pos += total;
+            continue;
+        }
+        // Coalesce contiguous standard KV binary frames up to the next cluster op (preserving P64 batching!).
+        var kv_end = pos + total;
+        while kv_end + gfork_wire::REQ_HDR_BYTES <= buf.len && buf[kv_end] == 0x4B && buf[kv_end + 1] == 0x47 {
+            let nop = buf[kv_end + 2];
+            if is_cluster_op(nop, vsr_enabled) { break; }
+            let nkl = binary::u32le(buf, kv_end + 8) as i64;
+            let nvl = binary::u32le(buf, kv_end + 12) as i64;
+            if nkl > gfork_wire::MAX_WIRE_KEY || nvl > gfork_wire::MAX_WIRE_VAL { break; }
+            let ntot = gfork_wire::REQ_HDR_BYTES + nkl + nvl;
+            if buf.len - kv_end < ntot { break; }
+            kv_end += ntot;
+        }
+        let c, q = gfork_wire::dispatch_wire_pipeline(kv, core, dev, s, buf[pos..kv_end], tx);
+        pos += c;
+        if q || c == 0 { return pos, q; }
+    }
+    return pos, false;
 }
 
 fn req(cond: bool, msg: const u8[:]) {
@@ -76,7 +167,11 @@ fn compact_rem_slab(rem_slab: u8[>..]&, scratch: u8[>..]&,
 }
 
 fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
-                 dev: D&, s: sim::Sim&, max_conns: i64) {
+                 dev: D&, s: sim::Sim&, cfg: const NodeConfig&,
+                 rep: gfork_vsr::VsrReplica&, mlog: merkle_log::MerkleLog&,
+                 vnet: gfork_vsr::VsrNet&, tr: trace_ir::TraceLog&,
+                 lr: learner::WalLearner&, vsr_enabled: bool) {
+    let max_conns = cfg.max_conns;
     var kinds: i64[>..] = [];
     var slots: i64[>..] = [];
     var gens:  i64[>..] = [];
@@ -123,7 +218,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                         if v.len > gfork_wire::MAX_RX_BUF {
                             over_limit = true;
                         } else {
-                            let c, q = gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, v, tx);
+                            let c, q = dispatch_node_frame(kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled, v, tx);
                             quit = q;
                             if !quit && c < v.len {
                                 save_slot_rem(sl, v[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -141,7 +236,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     if scratch.len > gfork_wire::MAX_RX_BUF {
                         over_limit = true;
                     } else {
-                        let c, q = gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, scratch[..], tx);
+                        let c, q = dispatch_node_frame(kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled, scratch[..], tx);
                         quit = q;
                         if !quit && c < scratch.len {
                             save_slot_rem(sl, scratch[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -234,6 +329,27 @@ fn main() {
         req(gfork_kv::kv_open_sim(kv, core, sdev, s, kcfg), "gfork_node: mem init failed");
     }
 
+    let vsr_enabled = cfg.peer_ports.len >= 2;
+    let n_replicas = if vsr_enabled { cfg.peer_ports.len + 1 } else { 3 };
+    req(!vsr_enabled || (cfg.node_id >= 0 && cfg.node_id < n_replicas && n_replicas <= gfork_vsr::MAX_REPLICAS),
+        "gfork_node: invalid --node-id / --peer count for VSR cluster");
+    var rep = gfork_vsr::VsrReplica {};
+    var mlog = merkle_log::MerkleLog {};
+    var vnet = gfork_vsr::VsrNet {};
+    gfork_vsr::net_init(vnet, n_replicas);
+    var tr = trace_ir::TraceLog {};
+    var lr = learner::WalLearner {};
+    learner::learner_init(lr, cfg.node_id);
+    if vsr_enabled {
+        let ok_vr = if use_disk {
+            gfork_vsr::vsr_recover(rep, core, dev, s, cfg.node_id, n_replicas, 2, false, cfg.is_witness, cfg.witness_mask)
+        } else {
+            gfork_vsr::replica_init_durable(rep, cfg.node_id, n_replicas, 2, false, cfg.is_witness, cfg.witness_mask, time::mono_from_ns(clock_ns()));
+            true
+        };
+        req(ok_vr, "gfork_node: vsr_recover failed");
+    }
+
     let rx_bufs = if TARGET_OS == "windows" { 1024 } else { 512 };
     let ring = io_ring::ring_new(NODE_MAX_SLOTS, rx_bufs, 8192);
     req(ring > 0, "gfork_node: io_ring::ring_new failed");
@@ -242,13 +358,13 @@ fn main() {
     let lfd = io_ring::listen(ring, cfg.host[..], cfg.port, false);
     let bound_port = io_ring::local_port(ring);
     req(lfd >= 0 && bound_port > 0, "gfork_node: io_ring::listen failed");
-    print("READY port=", bound_port, " lsn=", kv.global_lsn, "\n");
+    print("READY port=", bound_port, " lsn=", kv.global_lsn, " node=", cfg.node_id, " peers=", cfg.peer_ports.len, "\n");
     flush_stdout();
 
     if use_disk {
-        serve_loop(ring, kv, core, dev, s, cfg.max_conns);
+        serve_loop(ring, kv, core, dev, s, cfg, rep, mlog, vnet, tr, lr, vsr_enabled);
         storage_sim::direct_close(dev);
     } else {
-        serve_loop(ring, kv, core, sdev, s, cfg.max_conns);
+        serve_loop(ring, kv, core, sdev, s, cfg, rep, mlog, vnet, tr, lr, vsr_enabled);
     }
 }

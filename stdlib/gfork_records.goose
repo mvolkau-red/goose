@@ -87,6 +87,28 @@ fn adt_push_varlen(c: AdtCol&, arena: VarArena&, tag: u8, payload: const u8[:]) 
     return idx;
 }
 
+fn adt_set_row(c: AdtCol&, arena: VarArena&, idx: i64, tag: u8, payload: const u8[:]) {
+    if payload.len <= ADT_INLINE_CAP {
+        var slot: u8[16] = [0; 16];
+        if payload.len > 0 { slot[..payload.len].copy_from(payload); }
+        c.rows[idx] = AdtEntry { tag: tag, pay16: slot, var_h: StrHandle { off: ADT_OFF_INLINE, len: payload.len as! i32 } };
+    } else {
+        let h = arena_put(arena, payload);
+        c.rows[idx] = AdtEntry { tag: tag, pay16: [0; 16], var_h: h };
+    }
+}
+
+pure inline fn adt_payload(c: const AdtCol&, arena: const VarArena&, idx: i64) -> const u8[:] {
+    let vh = c.rows[idx].var_h;
+    if vh.off == ADT_OFF_INLINE {
+        if vh.len <= 0 { return c.rows[idx].pay16[0..0]; }
+        let n = min(vh.len as i64, ADT_INLINE_CAP);
+        return c.rows[idx].pay16[..n];
+    }
+    if vh.off < 0 { return arena.buf[0..0]; }
+    return arena_view(arena, vh);
+}
+
 pure inline fn adt_tag(c: const AdtCol&, idx: i64) -> u8 { return c.rows[idx].tag; }
 
 pure inline fn adt_inline(c: const AdtCol&, idx: i64) -> const u8[:] {
@@ -747,6 +769,22 @@ pure inline fn order_desc_row(ord: const DescOrderIdx&, k: i64) -> i32 {
     return ord.asc[ord.asc.len - 1 - k].row_idx;
 }
 
+// Removes the entry matching `row_idx` from `ord.asc`, preserving `(key ASC, id ASC)`.
+fn order_del(ord: DescOrderIdx&, row_idx: i32) {
+    let n = ord.asc.len;
+    var pos: i64 = -1;
+    for i in 0..n {
+        if ord.asc[i].row_idx == row_idx { pos = i; break; }
+    }
+    if pos < 0 { return; }
+    var k = pos;
+    while k + 1 < n {
+        ord.asc[k] = ord.asc[k + 1];
+        k += 1;
+    }
+    let _ = ord.asc.pop();
+}
+
 // ============================================================================
 // 6. `GforkCore` Crash-Atomic WAL & `version_fence` Schema Migration Adapter
 // ============================================================================
@@ -858,6 +896,116 @@ fn wal_get_record<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     }
     if out.len != total_len { out.clear(); return false, false; }
     return true, true;
+}
+
+// Crash-atomic WAL delete for a `#record` by `i64` primary key (tombstones the 8 B LE PK key in `GforkCore`).
+fn wal_del_record<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                     table_id: u8, pk: i64, ts_ms: u64) -> u64, bool {
+    if table_id >= 63 || core.n_workers <= 0 || core.w_heads.len < core.n_workers || core.w_tails.len < core.n_workers {
+        return 0, false;
+    }
+    var kb: u8[8] = [0; 8];
+    binary::put_u64le(kb[..], 0, pk as! u64);
+    var total_pending: i64 = 0;
+    for w in 0..core.n_workers {
+        let pw = core.w_tails[w].val - core.w_heads[w].val;
+        if pw > 0 { total_pending += pw; }
+    }
+    let need = (total_pending + 1) * gfork_core::PAGE_SIZE;
+    if !wal_ensure_space(core, dev, s, need) { return 0, false; }
+    return gfork_core::del(core, dev, s, table_id, kb[..], ts_ms);
+}
+
+// Compact binary row codec primitives used by generated `<Rec>_encode_wal` / `<Rec>_decode_wal_apply`
+// (zero extra imports required in user modules!).
+fn wal_enc_i64(out: u8[>..]&, v: i64) {
+    let base = out.len;
+    out.resize(base + 8, 0);
+    binary::put_u64le(out[..], base, v as! u64);
+}
+fn wal_enc_u64(out: u8[>..]&, v: u64) {
+    let base = out.len;
+    out.resize(base + 8, 0);
+    binary::put_u64le(out[..], base, v);
+}
+fn wal_enc_i32(out: u8[>..]&, v: i32) {
+    let base = out.len;
+    out.resize(base + 4, 0);
+    binary::put_u32le(out[..], base, v as! u32);
+}
+fn wal_enc_u32(out: u8[>..]&, v: u32) {
+    let base = out.len;
+    out.resize(base + 4, 0);
+    binary::put_u32le(out[..], base, v);
+}
+fn wal_enc_u8(out: u8[>..]&, v: u8) { out.push(v); }
+fn wal_enc_bool(out: u8[>..]&, v: bool) { out.push(if v { 1 } else { 0 }); }
+fn wal_enc_bytes(out: u8[>..]&, b: const u8[:]) {
+    wal_enc_u32(out, b.len as! u32);
+    out.append(b);
+}
+fn wal_dec_i64(raw: const u8[:], pos: i64&) -> i64, bool {
+    if pos < 0 || pos + 8 > raw.len { return 0, false; }
+    let v = (load_le64(raw, pos) as! i64);
+    pos += 8;
+    return v, true;
+}
+fn wal_dec_u64(raw: const u8[:], pos: i64&) -> u64, bool {
+    if pos < 0 || pos + 8 > raw.len { return 0, false; }
+    let v = load_le64(raw, pos);
+    pos += 8;
+    return v, true;
+}
+fn wal_dec_i32(raw: const u8[:], pos: i64&) -> i32, bool {
+    if pos < 0 || pos + 4 > raw.len { return 0, false; }
+    let v = (load_le32(raw, pos) as! i32);
+    pos += 4;
+    return v, true;
+}
+fn wal_dec_u32(raw: const u8[:], pos: i64&) -> u32, bool {
+    if pos < 0 || pos + 4 > raw.len { return 0, false; }
+    let v = (load_le32(raw, pos) as! u32);
+    pos += 4;
+    return v, true;
+}
+fn wal_dec_u8(raw: const u8[:], pos: i64&) -> u8, bool {
+    if pos < 0 || pos + 1 > raw.len { return 0, false; }
+    let v = raw[pos];
+    pos += 1;
+    return v, true;
+}
+fn wal_dec_bool(raw: const u8[:], pos: i64&) -> bool, bool {
+    if pos < 0 || pos + 1 > raw.len { return false, false; }
+    let v = raw[pos] != 0;
+    pos += 1;
+    return v, true;
+}
+fn wal_dec_bytes(raw: const u8[:], pos: i64&) -> const u8[:], bool {
+    let n_u, ok = wal_dec_u32(raw, pos);
+    let n = n_u as i64;
+    if !ok || n < 0 || n > raw.len - pos { return raw[0..0], false; }
+    let s = raw[pos..pos + n];
+    pos += n;
+    return s, true;
+}
+// Unwraps inline WAL payload `[0][row_bytes...]` and decodes 8 B LE PK key cleanly.
+pure fn wal_unwrap_inline(val: const u8[:]) -> const u8[:], bool {
+    if val.len < 1 || val[0] != WAL_REC_INLINE { return val[0..0], false; }
+    return val[1..], true;
+}
+pure fn wal_decode_pk_key(key: const u8[:]) -> i64, bool {
+    if key.len != 8 { return 0, false; }
+    return (load_le64(key, 0) as! i64), true;
+}
+
+// Deterministic `#record` -> `TABLE_ID` (`1..59`, shared across `41B` auto-WAL & `42B` `#query(tables = ...)`!).
+// Reserves `60` for `GforkKV`, `61` for `STREAM`, `62` for `TX`, `63` for `CURSOR`.
+pure fn ct_record_table_id_base(name: const u8[:]) -> u8 {
+    var h: u64 = 14695981039346656037;
+    for b in name {
+        h = (h ^ b) * 1099511628211;
+    }
+    return ((h % 59) + 1) as! u8;
 }
 
 // Advances `GforkCore` superblock `schema_ver` atomically (`version_fence`, rejects downgrades,
@@ -1108,6 +1256,7 @@ fn emit_records() {
 
     var out: u8[>..] = [];
     var emitted_names: (const u8[:])[>..] = [];
+    var used_tids: bool[60] = [false; 60];
     for rn in rec_notes {
         let owner = decl_str(pool, rn.owner);
         if owner.len == 0 || find_byte(owner, '.') >= 0 { continue; }
@@ -1157,8 +1306,16 @@ fn emit_records() {
         }
         if pk_cnt != 1 || ord_cnt > 1 || bad_schema { continue; } // Diagnosed by `check_records()`!
         emitted_names.push(sname);
+        var rec_tid = ct_record_table_id_base(sname);
+        for _ in 0..59 {
+            if !used_tids[rec_tid as i64] { break; }
+            rec_tid = (((rec_tid as i64) % 59) + 1) as! u8;
+        }
+        used_tids[rec_tid as i64] = true;
 
         emit_line_dir(out, st_file, st_line);
+        // 0. Deterministic canonical `TABLE_ID` (`1..59`, shared across `41B` auto-WAL & `42B` `#query`).
+        format(out, "const ", sname, "_TABLE_ID: u8 = ", rec_tid as i64, ";\n");
         // 1. Hot 128 B-aligned `soa struct` (large `#cold` blobs stay out-of-line in `cold_arena`!).
         format(out, "soa struct ", sname, "HotRow {\n");
         for fd in fds {
@@ -1283,6 +1440,191 @@ fn emit_records() {
             format(out, "    gfork_records::order_insert(t.ord_desc, t.hot_arena, h_", ord_name, ", ", pk_name, ", row);\n");
         }
         out.append("    return row;\n}\n");
+
+        // 4B. `<S>_delete(t, pk) -> bool`: tombstones PK + removes `#unique` & `#index` entries cleanly!
+        format(out, "fn ", sname, "_delete(t: ", sname, "Table&, id: i64) -> bool {\n");
+        out.append("    let row = gfork_records::i64_idx_get(t.pk_idx, id);\n");
+        out.append("    if row < 0 { return false; }\n");
+        out.append("    let ri = row as i64;\n");
+        out.append("    let _ = gfork_records::i64_idx_del(t.pk_idx, id);\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "    let _ = gfork_records::str_idx_del(t.uniq_", fnm,
+                       ", t.hot_arena, gfork_records::arena_view(t.hot_arena, t.hot[ri].", fnm, "_h));\n");
+            }
+        }
+        if ord_name.len > 0 {
+            out.append("    gfork_records::order_del(t.ord_desc, row);\n");
+        }
+        out.append("    return true;\n}\n");
+
+        // 4C. `<S>_update(t, fields...) -> i32`: in-place row update preserving `row: i32` + `#unique`/`#index` invariants!
+        format(out, "fn ", sname, "_update(t: ", sname, "Table&");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_is_str_ty(fty) {
+                format(out, ", ", fnm, ": const u8[:]");
+            } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, ", ", fnm, "_tag: u8, ", fnm, "_pay: const u8[:]");
+            } else {
+                format(out, ", ", fnm, ": ", fty);
+            }
+        }
+        out.append(") -> i32 {\n");
+        format(out, "    let row = gfork_records::i64_idx_get(t.pk_idx, ", pk_name, ");\n");
+        out.append("    if row < 0 { return gfork_records::IDX_EMPTY; }\n");
+        out.append("    let ri = row as i64;\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "    let cu_", fnm, " = gfork_records::str_idx_get(t.uniq_", fnm, ", t.hot_arena, ", fnm, ");\n");
+                format(out, "    if cu_", fnm, " >= 0 && cu_", fnm, " != row { return gfork_records::IDX_EMPTY; }\n");
+            }
+        }
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "    let _ = gfork_records::str_idx_del(t.uniq_", fnm,
+                       ", t.hot_arena, gfork_records::arena_view(t.hot_arena, t.hot[ri].", fnm, "_h));\n");
+            }
+        }
+        if ord_name.len > 0 {
+            out.append("    gfork_records::order_del(t.ord_desc, row);\n");
+        }
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_is_str_ty(fty) {
+                let ar = if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
+                format(out, "    let h_", fnm, " = gfork_records::arena_put(t.", ar, ", ", fnm, ");\n");
+            } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, "    gfork_records::adt_set_row(t.adt_", fnm, ", t.cold_arena, ri, ", fnm, "_tag, ", fnm, "_pay);\n");
+            }
+        }
+        format(out, "    t.hot[ri] = ", sname, "HotRow {\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_is_str_ty(fty) {
+                format(out, "        ", fnm, "_h: h_", fnm, ",\n");
+            } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                format(out, "        ", fnm, "_tag: ", fnm, "_tag,\n");
+            } else {
+                format(out, "        ", fnm, ": ", fnm, ",\n");
+            }
+        }
+        out.append("    };\n");
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fnm = decl_str(pool, fd.name);
+            let fty = decl_str(pool, fd.ty);
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
+                format(out, "    gfork_records::str_idx_put(t.uniq_", fnm, ", t.hot_arena, h_", fnm, ", row);\n");
+            }
+        }
+        if ord_name.len > 0 {
+            format(out, "    gfork_records::order_insert(t.ord_desc, t.hot_arena, h_", ord_name, ", ", pk_name, ", row);\n");
+        }
+        out.append("    return row;\n}\n");
+
+        // 4D. Compact WAL row codec (`<S>_encode_wal` / `<S>_decode_wal_apply`) for zero-import WAL replay!
+        var codec_ok = true;
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            let fty = decl_str(pool, fd.ty);
+            if !ct_is_str_ty(fty) && !ct_is_enum_ty(pool, enums[..], owner, fty) &&
+               fty != "i64" && fty != "u64" && fty != "i32" && fty != "u32" && fty != "u8" && fty != "bool" {
+                codec_ok = false;
+                break;
+            }
+        }
+        if codec_ok {
+            format(out, "fn ", sname, "_encode_wal(t: const ", sname, "Table&, row: i64, out: u8[>..]&) -> bool {\n");
+            out.append("    out.clear();\n    if row < 0 || row >= t.hot.len { return false; }\n");
+            for fd in fds {
+                if decl_str(pool, fd.owner) != owner { continue; }
+                let fnm = decl_str(pool, fd.name);
+                let fty = decl_str(pool, fd.ty);
+                if ct_is_str_ty(fty) {
+                    let ar = if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
+                    format(out, "    gfork_records::wal_enc_bytes(out, gfork_records::arena_view(t.", ar, ", t.hot[row].", fnm, "_h));\n");
+                } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                    format(out, "    gfork_records::wal_enc_u8(out, t.hot[row].", fnm, "_tag);\n");
+                    format(out, "    gfork_records::wal_enc_bytes(out, gfork_records::adt_payload(t.adt_", fnm, ", t.cold_arena, row));\n");
+                } else if fty == "i64" {
+                    format(out, "    gfork_records::wal_enc_i64(out, t.hot[row].", fnm, ");\n");
+                } else if fty == "u64" {
+                    format(out, "    gfork_records::wal_enc_u64(out, t.hot[row].", fnm, ");\n");
+                } else if fty == "i32" {
+                    format(out, "    gfork_records::wal_enc_i32(out, t.hot[row].", fnm, ");\n");
+                } else if fty == "u32" {
+                    format(out, "    gfork_records::wal_enc_u32(out, t.hot[row].", fnm, ");\n");
+                } else if fty == "u8" {
+                    format(out, "    gfork_records::wal_enc_u8(out, t.hot[row].", fnm, ");\n");
+                } else if fty == "bool" {
+                    format(out, "    gfork_records::wal_enc_bool(out, t.hot[row].", fnm, ");\n");
+                }
+            }
+            out.append("    return true;\n}\n");
+
+            format(out, "fn ", sname, "_decode_wal_apply(t: ", sname, "Table&, raw: const u8[:], check_pk: bool = false, expected_pk: i64 = 0) -> i32, bool {\n");
+            out.append("    var pos: i64 = 0;\n");
+            for fd in fds {
+                if decl_str(pool, fd.owner) != owner { continue; }
+                let fnm = decl_str(pool, fd.name);
+                let fty = decl_str(pool, fd.ty);
+                if ct_is_str_ty(fty) {
+                    format(out, "    let d_", fnm, ", ok_", fnm, " = gfork_records::wal_dec_bytes(raw, pos);\n");
+                    format(out, "    if !ok_", fnm, " { return gfork_records::IDX_EMPTY, false; }\n");
+                } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                    format(out, "    let d_", fnm, "_tag, ok_", fnm, "_t = gfork_records::wal_dec_u8(raw, pos);\n");
+                    format(out, "    let d_", fnm, "_pay, ok_", fnm, "_p = gfork_records::wal_dec_bytes(raw, pos);\n");
+                    format(out, "    if !ok_", fnm, "_t || !ok_", fnm, "_p { return gfork_records::IDX_EMPTY, false; }\n");
+                } else {
+                    format(out, "    let d_", fnm, ", ok_", fnm, " = gfork_records::wal_dec_", fty, "(raw, pos);\n");
+                    format(out, "    if !ok_", fnm, " { return gfork_records::IDX_EMPTY, false; }\n");
+                }
+            }
+            out.append("    if pos != raw.len { return gfork_records::IDX_EMPTY, false; }\n");
+            format(out, "    if check_pk && d_", pk_name, " != expected_pk { return gfork_records::IDX_EMPTY, false; }\n");
+            format(out, "    let ex = gfork_records::i64_idx_get(t.pk_idx, d_", pk_name, ");\n");
+            out.append("    if ex >= 0 {\n");
+            format(out, "        let ur = ", sname, "_update(t");
+            for fd in fds {
+                if decl_str(pool, fd.owner) != owner { continue; }
+                let fnm = decl_str(pool, fd.name);
+                let fty = decl_str(pool, fd.ty);
+                if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                    format(out, ", d_", fnm, "_tag, d_", fnm, "_pay");
+                } else {
+                    format(out, ", d_", fnm);
+                }
+            }
+            out.append(");\n        return ur, ur >= 0;\n    }\n");
+            format(out, "    let ir = ", sname, "_insert(t");
+            for fd in fds {
+                if decl_str(pool, fd.owner) != owner { continue; }
+                let fnm = decl_str(pool, fd.name);
+                let fty = decl_str(pool, fd.ty);
+                if ct_is_enum_ty(pool, enums[..], owner, fty) {
+                    format(out, ", d_", fnm, "_tag, d_", fnm, "_pay");
+                } else {
+                    format(out, ", d_", fnm);
+                }
+            }
+            out.append(");\n    return ir, ir >= 0;\n}\n");
+        }
 
         // 5. 95/5 zero-config helpers: scoped `<S>_open<F>()` + struct-value `<S>_put(t, r)` (when no payload enum fields).
         format(out, "fn ", sname, "_open<F>() { var t = ", sname, "Table {}; F(t); }\n");
@@ -1458,6 +1800,10 @@ fn check_records() {
             continue;
         }
         seen_rec.push(sname);
+        if seen_rec.len > 59 {
+            check_error(file, rn.line, "gfork_records: at most 59 #record structs supported (TABLE_IDs 1..59)");
+            continue;
+        }
 
         var pk_cnt: i64 = 0;
         var ord_cnt: i64 = 0;

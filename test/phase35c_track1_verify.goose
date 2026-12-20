@@ -486,7 +486,7 @@ int main(void) {
     var cc_ok = false;
     if TARGET_OS == "windows" {
         let r_cc = proc::run(["clang", "-O2", "-I", cs(wdir[..]), cs(host_c[..]), cs(lib_path[..]),
-                              "-o", cs(host_exe[..])], "", env_s);
+                              "-lws2_32", "-o", cs(host_exe[..])], "", env_s);
         cc_ok = r_cc.code == 0;
         if !cc_ok { print("win host cc err: ", r_cc.out[..], r_cc.err[..]); }
     } else {

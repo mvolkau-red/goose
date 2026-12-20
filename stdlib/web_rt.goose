@@ -552,6 +552,12 @@ fn gfork_writer_step<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, max
     }
     if enq.len == 0 { return 0; }
     let cr = gfork_core::commit_batch(core, dev, s);
+    if cr.ok {
+        gfork_core::flush_wal_subscribers(core);
+        for rh in core.wake_rings {
+            if rh > 0 { io_ring::wake(rh); }
+        }
+    }
     for i in 0..enq.len {
         let rq = enq[i];
         let lsn = if cr.ok { cr.first_lsn + (i as u64) } else { 0 };
@@ -868,7 +874,29 @@ pure fn is_compressible_ctype(ctype: const u8[:]) -> bool {
     if ctype.len >= 10 && ctype[..10] == "font/woff2" { return false; }
     if ctype.len >= 16 && (ctype[..16] == "application/gzip" || ctype[..16] == "application/zstd") { return false; }
     if ctype.len >= 15 && ctype[..15] == "application/zip" { return false; }
+    if ctype.len >= 35 && ctype[..35] == "application/vnd.apache.arrow.stream" { return false; }
     return true;
+}
+
+const ARROW_IPC_CTYPE: const u8[:] = "application/vnd.apache.arrow.stream";
+
+// Stage 41B HTTP Arrow IPC stream response helper (HTTP/1.1 + HTTP/2 zero-copy framing;
+// pair with `arrow_ipc::write_stream(tbl, use_zstd)`!).
+fn send_arrow_ipc_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&, arrow_bytes: const u8[:]) {
+    if ctx.is_h2 {
+        http::abort_response(port);
+        h2_reply_ctx(ctx, w, 200, ARROW_IPC_CTYPE, arrow_bytes);
+        return;
+    }
+    http::send_response(port, w, 200, ARROW_IPC_CTYPE, arrow_bytes, ctx.keep_alive);
+}
+
+// Standalone HTTP/1.1 Arrow IPC response formatter (for direct `io_ring`/test writers).
+fn write_arrow_ipc_response(w: u8[>..]&, arrow_bytes: const u8[:], keep_alive: bool = true) {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    format(w, "HTTP/1.1 200 OK\r\nContent-Type: ", ARROW_IPC_CTYPE,
+           "\r\nContent-Length: ", arrow_bytes.len, "\r\nConnection: ", conn, "\r\n\r\n");
+    if arrow_bytes.len > 0 { w.append(arrow_bytes); }
 }
 
 // Reads optional graceful-drain readiness grace window in ms (default 150 ms so `/readyz` serves 503).

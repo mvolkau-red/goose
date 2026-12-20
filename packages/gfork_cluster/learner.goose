@@ -8,7 +8,7 @@
 //     stale-key-pruning `learner_resync_from_core`, and causal `min_lsn` Read-Your-Writes!
 namespace learner;
 
-import std, os, sim, binary, gfork_core, gfork_kv, gfork_wire, tcp, string_dictionary;
+import std, os, sim, time, binary, ilp, gfork_core, gfork_kv, gfork_wire, tcp, string_dictionary;
 
 enum LearnerReadStatus {
     Hit,
@@ -171,10 +171,9 @@ fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
     };
 }
 
-// Local / simulation WAL pull from a primary `GforkCore` (zero VSR quorum overhead!).
-fn learner_pull_sim<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
-                       dev: D&, s: sim::Sim&,
-                       primary_core: const gfork_core::GforkCore&) -> LearnerPullStatus, i64 {
+// Generic simulation WAL pull invoking `F(op, table_id, lsn, key, val) -> bool` on every new committed frame
+// (shared by `GforkKV`, `#record` + `#view` DBSP engines, `GforkColumns`, and CDC consumers!).
+fn learner_pull_sim_with<F>(lr: WalLearner&, primary_core: const gfork_core::GforkCore&) -> LearnerPullStatus, i64 {
     if lr.applied_lsn < primary_core.wal_archive_base_lsn ||
        (primary_core.wal_archive_base_crc != 0 && lr.wal_base_lsn != primary_core.wal_archive_base_lsn) {
         lr.resyncs += 1;
@@ -185,9 +184,19 @@ fn learner_pull_sim<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core
         lr.resyncs += 1;
         return LearnerPullStatus.NeedResync, 0;
     }
-    return learner_apply_wal_chunk(lr, kv, core, dev, s,
-                                   primary_core.wal_archive[start_pos..],
-                                   primary_core.wal_archive_base_lsn, start_pos);
+    return learner_apply_wal_chunk_with(lr, primary_core.wal_archive[start_pos..],
+                                        primary_core.wal_archive_base_lsn, start_pos) { op, tid, lsn, k, v =>
+        F(op, tid, lsn, k, v)
+    };
+}
+
+// Local / simulation WAL pull from a primary `GforkCore` (zero VSR quorum overhead!).
+fn learner_pull_sim<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                       dev: D&, s: sim::Sim&,
+                       primary_core: const gfork_core::GforkCore&) -> LearnerPullStatus, i64 {
+    return learner_pull_sim_with(lr, primary_core) { op, tid, _, k, v =>
+        learner_apply_kv_op(kv, core, dev, s, op, tid, k, v)
+    };
 }
 
 // Live TCP WAL pull over `gfork_wire::OP_WAL_TAIL` (`packages/tcp`).
@@ -237,6 +246,83 @@ fn learner_pull_tcp<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core
     let base_lsn = binary::u64le(payload, 0);
     let start_pos = binary::u64le(payload, 8) as i64;
     return learner_apply_wal_chunk(lr, kv, core, dev, s, payload[16..], base_lsn, start_pos);
+}
+
+// Stage 41B Credit-Paced Primary -> Learner WAL Push over `gfork_wire::OP_WAL_PUSH`!
+// Consumes 1 credit from `cw` before pushing `(base_lsn, start_pos, raw_frames)` over TCP,
+// releases the credit strictly upon receiving learner ack `ST_OK`, and returns `(ok, learner_applied_lsn)`.
+fn learner_push_tcp(conn: i64, req_id: u32, cw: ilp::CreditWindow&, rope: ilp::DbrRope&,
+                    base_lsn: u64, start_pos: i64, raw_frames: const u8[:],
+                    timeout_ms: i64 = 3000) -> bool, u64 {
+    if raw_frames.len == 0 || 16 + raw_frames.len > gfork_wire::MAX_WIRE_VAL { return false, 0; }
+    let dec = ilp::credit_decide(cw, ilp::OverflowPolicy.BlockCredit, rope, "/wal_push", false, req_id);
+    if dec != ilp::PushDecision.Admitted { return false, 0; }
+    var val: u8[>..] = [];
+    binary::write_u64le(val, base_lsn);
+    binary::write_u64le(val, start_pos as! u64);
+    val.append(raw_frames);
+    var tx: u8[>..] = [];
+    gfork_wire::encode_req(gfork_wire::OP_WAL_PUSH, req_id, "", val[..], tx);
+    if !tcp::send(conn, tx[..], timeout_ms) {
+        let _ = ilp::credit_release_rope(cw, rope, 1);
+        return false, 0;
+    }
+    var rx: u8[>..] = [];
+    var status: u8 = 0; var rid: u32 = 0; var rlsn: u64 = 0; var voff: i64 = 0; var vlen: i64 = 0;
+    var pos: i64 = 0;
+    var decoded = false;
+    for _ in 0..512 {
+        let n = tcp::recv(conn, rx, timeout_ms);
+        if n <= 0 || rx.len > gfork_wire::MAX_RX_BUF { break; }
+        if rx.len >= 2 && (rx[0] != 0x4B || rx[1] != 0x47) { break; }
+        if rx.len >= gfork_wire::RESP_HDR_BYTES {
+            let hdr_vlen = binary::u32le(rx[..], 16) as i64;
+            if hdr_vlen > gfork_wire::MAX_WIRE_VAL { break; }
+        }
+        pos = 0;
+        if gfork_wire::decode_resp(rx[..], pos, status, rid, rlsn, voff, vlen) {
+            decoded = true;
+            break;
+        }
+    }
+    let _ = ilp::credit_release_rope(cw, rope, 1);
+    if !decoded || rid != req_id || pos != rx.len || status != gfork_wire::ST_OK { return false, 0; }
+    return true, rlsn;
+}
+
+// Learner-side handler for `gfork_wire::OP_WAL_PUSH` (val = `[base_lsn:8][start_pos:8][raw_wal_frames]`).
+fn learner_handle_wal_push<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                              dev: D&, s: sim::Sim&, req_id: u32, val: const u8[:], tx: u8[>..]&) -> bool {
+    if val.len < 16 {
+        gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, lr.applied_lsn, "BAD_WAL_PUSH", tx);
+        return false;
+    }
+    let base_lsn = binary::u64le(val, 0);
+    let start_pos = binary::u64le(val, 8) as i64;
+    let st, _ = learner_apply_wal_chunk(lr, kv, core, dev, s, val[16..], base_lsn, start_pos);
+    if st == LearnerPullStatus.Ok {
+        gfork_wire::encode_resp(gfork_wire::ST_OK, req_id, lr.applied_lsn, "PUSH_ACK", tx);
+        return true;
+    }
+    if st == LearnerPullStatus.NeedResync {
+        gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, lr.applied_lsn, "NEED_RESYNC", tx);
+        return false;
+    }
+    gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, lr.applied_lsn, "BAD_WAL_CRC", tx);
+    return false;
+}
+
+// Causal RYW wait helper: invokes `Poll()` until `lr.applied_lsn >= min_lsn` or `timeout_ms` elapses!
+fn wait_for_lsn<Poll>(lr: WalLearner&, min_lsn: u64, timeout_ms: i64) -> bool {
+    if lr.applied_lsn >= min_lsn { return true; }
+    let t0 = time::mono_from_ns(clock_ns());
+    let lim = if timeout_ms < 0 { 0 } else { timeout_ms };
+    loop {
+        Poll();
+        if lr.applied_lsn >= min_lsn { return true; }
+        if time::mono_elapsed_ms(time::mono_from_ns(clock_ns()), t0) >= lim { return false; }
+        sleep_ms(1);
+    }
 }
 
 // Full point-in-time snapshot catch-up when a learner falls behind primary `rotate_wal`.

@@ -13,14 +13,16 @@
 //      calls `goose_exit()` at shutdown.
 import std, sim, storage_sim, gfork_core, gfork_kv;
 
-var G_ACTIVE_HANDLE: i64                       = 0;
-var G_NEXT_HANDLE:   i64                       = 1;
-var G_KV:            gfork_kv::GforkKV         = gfork_kv::GforkKV {};
-var G_CORE:          gfork_core::GforkCore     = gfork_core::GforkCore {};
-var G_DEV:           storage_sim::SimBlockDev  = storage_sim::SimBlockDev {};
-var G_SIM:           sim::Sim                  = sim::Sim {};
-var G_OUT:           u8[>..]                   = [];
-var G_LAST_FOUND:    bool                      = false;
+var G_ACTIVE_HANDLE: i64                        = 0;
+var G_NEXT_HANDLE:   i64                        = 1;
+var G_KV:            gfork_kv::GforkKV          = gfork_kv::GforkKV {};
+var G_CORE:          gfork_core::GforkCore      = gfork_core::GforkCore {};
+var G_DEV:           storage_sim::SimBlockDev   = storage_sim::SimBlockDev {};
+var G_DIRECT_DEV:    storage_sim::DirectIoRing  = storage_sim::DirectIoRing {};
+var G_IS_DIRECT:     bool                       = false;
+var G_SIM:           sim::Sim                   = sim::Sim {};
+var G_OUT:           u8[>..]                    = [];
+var G_LAST_FOUND:    bool                       = false;
 
 fn valid_handle(handle: i64) -> bool {
     return handle > 0 && handle == G_ACTIVE_HANDLE;
@@ -43,6 +45,41 @@ export fn gfork_kv_open(n_shards: i64) -> i64 {
         G_LAST_FOUND = false;
         return 0;
     }
+    G_IS_DIRECT = false;
+    let h = G_NEXT_HANDLE;
+    G_NEXT_HANDLE += 1;
+    G_ACTIVE_HANDLE = h;
+    G_LAST_FOUND = false;
+    return h;
+}
+
+// Opens a durable `DirectIoRing` (`O_DIRECT` + `fdatasync`) file-backed `GforkKV` instance!
+// Auto-creates if `path` does not exist; recovers crash-atomically (failing closed on corruption) otherwise.
+export fn gfork_kv_open_file(path: const u8[:], n_shards: i64) -> i64 {
+    if G_ACTIVE_HANDLE != 0 || path.len == 0 { return 0; }
+    let shards = clamp(n_shards, 1, 16);
+    var sl: i64 = path.len - 1;
+    while sl >= 0 && path[sl] != '/' && path[sl] != '\\' { sl -= 1; }
+    let dir_path: const u8[:] = if sl == 0 { "/" }
+                                else if sl == 2 && path[1] == ':' { path[..3] }
+                                else if sl > 0 { path[..sl] }
+                                else { "." };
+    sim::init_seed(G_SIM, 35302, 1000000);
+    G_SIM.buggify_on = false;
+    G_SIM.check_cov = false;
+    let cfg = gfork_kv::KvConfig {
+        n_shards:       shards,
+        durability:     gfork_kv::Durability.QuorumSync,
+        ordered:        true,
+        wal_zone_bytes: 131072,
+        ..
+    };
+    let create_fresh = !file_exists(path);
+    if !gfork_kv::kv_open_direct(G_KV, G_CORE, G_DIRECT_DEV, G_SIM, cfg, dir_path, path, create_fresh) {
+        G_LAST_FOUND = false;
+        return 0;
+    }
+    G_IS_DIRECT = true;
     let h = G_NEXT_HANDLE;
     G_NEXT_HANDLE += 1;
     G_ACTIVE_HANDLE = h;
@@ -53,6 +90,10 @@ export fn gfork_kv_open(n_shards: i64) -> i64 {
 export fn gfork_kv_close(handle: i64) {
     if !valid_handle(handle) { return; }
     G_ACTIVE_HANDLE = 0;
+    if G_IS_DIRECT {
+        storage_sim::direct_close(G_DIRECT_DEV);
+        G_IS_DIRECT = false;
+    }
     gfork_kv::kv_reset_mem(G_KV, gfork_kv::KvConfig { .. }, 64);
     gfork_core::reset_core_state(G_CORE, gfork_core::CoreConfig { .. });
     G_DEV.open = false;
@@ -70,6 +111,10 @@ export fn gfork_kv_close(handle: i64) {
 // Inserts or updates `(key, val)`. Returns committed `lsn` (`> 0`) on success, `0` on error.
 export fn gfork_kv_put(handle: i64, key: const u8[:], val: const u8[:]) -> u64 {
     if !valid_handle(handle) || key.len < 0 || val.len < 0 { return 0; }
+    if G_IS_DIRECT {
+        let lsn, ok = gfork_kv::kv_put(G_KV, G_CORE, G_DIRECT_DEV, G_SIM, key, val);
+        return if ok { lsn } else { 0 };
+    }
     let lsn, ok = gfork_kv::kv_put(G_KV, G_CORE, G_DEV, G_SIM, key, val);
     return if ok { lsn } else { 0 };
 }
@@ -78,6 +123,10 @@ export fn gfork_kv_put(handle: i64, key: const u8[:], val: const u8[:]) -> u64 {
 export fn gfork_kv_del(handle: i64, key: const u8[:]) -> u64 {
     if !valid_handle(handle) || key.len < 0 { return 0; }
     if !gfork_kv::kv_exists(G_KV, key) { return 0; }
+    if G_IS_DIRECT {
+        let lsn, ok = gfork_kv::kv_del(G_KV, G_CORE, G_DIRECT_DEV, G_SIM, key);
+        return if ok { lsn } else { 0 };
+    }
     let lsn, ok = gfork_kv::kv_del(G_KV, G_CORE, G_DEV, G_SIM, key);
     return if ok { lsn } else { 0 };
 }
@@ -97,6 +146,11 @@ export fn gfork_kv_get(handle: i64, key: const u8[:]) -> const u8[:] {
     if vhit {
         G_LAST_FOUND = true;
         return view;
+    }
+    if G_IS_DIRECT {
+        let found, ok = gfork_kv::kv_get(G_KV, G_CORE, G_DIRECT_DEV, G_SIM, key, G_OUT);
+        G_LAST_FOUND = ok && found;
+        return G_OUT[..];
     }
     let found, ok = gfork_kv::kv_get(G_KV, G_CORE, G_DEV, G_SIM, key, G_OUT);
     G_LAST_FOUND = ok && found;

@@ -48,6 +48,18 @@ fn vsr_state_advance_op(st: VsrLogState&, new_op: u64) -> bool {
     return true;
 }
 
+fn vsr_state_rollback_op(st: VsrLogState&, new_op: u64) -> bool {
+    if new_op < st.commit_no || new_op > st.op_no || st.halted { return false; }
+    st = VsrLogState {
+        view: st.view,
+        op_no: new_op,
+        commit_no: st.commit_no,
+        schema_ver: st.schema_ver,
+        halted: st.halted,
+    };
+    return true;
+}
+
 fn vsr_state_advance_commit(st: VsrLogState&, new_commit: u64) -> bool {
     if new_commit < st.commit_no || new_commit > st.op_no || st.halted { return false; }
     st = VsrLogState {
@@ -100,6 +112,28 @@ pure fn primary_of(view: u64, n_replicas: i64) -> i64 {
     if n_replicas <= 0 { return 0; }
     return (view % (n_replicas as! u64)) as i64;
 }
+
+// Primary selection supporting `2+2+1` Cross-Region Stretch VSR (`witness_mask != 0`):
+// skips witness replicas so a lightweight witness votes in every quorum (`RPO = 0`) without ever leading!
+pure fn primary_of_cluster(view: u64, n_replicas: i64, witness_mask: u64) -> i64 {
+    if n_replicas <= 0 { return 0; }
+    if witness_mask == 0 { return primary_of(view, n_replicas); }
+    var elig: i64[MAX_REPLICAS] = [0; MAX_REPLICAS];
+    var ne: i64 = 0;
+    for i in 0..min(n_replicas, MAX_REPLICAS) {
+        if ((witness_mask >> (i as! u64)) & 1) == 0 {
+            elig[ne] = i;
+            ne += 1;
+        }
+    }
+    if ne <= 0 { return primary_of(view, n_replicas); }
+    return elig[(view % (ne as! u64)) as i64];
+}
+
+const VSR_META_MAGIC: u32 = 0x4D525356; // "VSRM"
+const VSR_META_BYTES: i64 = 69;
+const VSR_OP_HDR:     i64 = 43;
+const LEDGER_TID:     u8  = 40;         // Matches `gfork_ledger::LEDGER_TABLE_ID` (strict LSN order on compaction!)
 
 struct VsrOp {
     op_no:        u64  = 0,
@@ -251,6 +285,9 @@ root struct VsrReplica {
     repairs_completed:      CachePadded<u64>    = CachePadded<u64> { val: 0 },
     view_changes:           CachePadded<u64>    = CachePadded<u64> { val: 0 },
     tamper_evident:         bool                = false,
+    durable_prepare:        bool                = false, // Stage 41B: persist view/ops to TX_TABLE_ID + fdatasync BEFORE PrepareOk!
+    is_witness:             bool                = false, // Stage 41B: `2+2+1` Stretch VSR witness (quorum voter, never primary, skips KV apply)
+    witness_mask:           u64                 = 0,     // Bitmask of witness replica IDs in `2+2+1` cluster
 }
 
 fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
@@ -287,13 +324,191 @@ fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32
     r.repairs_completed.val = 0;
     r.view_changes.val = 0;
     r.tamper_evident = tamper_evident;
+    r.durable_prepare = false;
+    r.is_witness = false;
+    r.witness_mask = 0;
+}
+
+// Durable / Stretch `2+2+1` initializer: persists view + prepared ops via `fdatasync` BEFORE `PrepareOk`!
+fn replica_init_durable(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
+                        tamper_evident: bool = false, is_witness: bool = false, witness_mask: u64 = 0,
+                        init_mono: time::MonoNs = time::MonoNs { ns: 0 }) {
+    replica_init(r, id, n_replicas, max_supported_ver, tamper_evident, init_mono);
+    r.durable_prepare = true;
+    r.is_witness = is_witness;
+    r.witness_mask = witness_mask | (if is_witness { (1 as u64) << (id as! u64) } else { 0 });
 }
 
 pure fn is_primary(r: const VsrReplica&) -> bool {
     return match r.role {
-        .Normal => !r.state.halted && primary_of(r.state.view, r.n_replicas) == r.id,
+        .Normal => !r.state.halted && !r.is_witness && primary_of_cluster(r.state.view, r.n_replicas, r.witness_mask) == r.id,
         _       => false,
     };
+}
+
+// Ensures WAL space by freezing warm -> flushing cold -> rotating WAL when tail nears `effective_wal_cap`.
+fn vsr_ensure_wal_space<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, needed_bytes: i64) -> bool {
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if needed_bytes <= 0 || needed_bytes > wal_cap { return false; }
+    if (core.wal_tail_off as i64) + needed_bytes <= wal_cap { return true; }
+    gfork_core::freeze_warm(core);
+    if !gfork_core::flush_cold(core, dev, s) { return false; }
+    return gfork_core::rotate_wal(core, dev, s);
+}
+
+fn encode_vsr_meta(r: const VsrReplica&, out: u8[>..]&) {
+    out.clear();
+    out.resize(VSR_META_BYTES, 0);
+    binary::put_u32le(out[..], 0, VSR_META_MAGIC);
+    binary::put_u64le(out[..], 4, r.state.view);
+    binary::put_u64le(out[..], 12, r.last_normal_view);
+    binary::put_u64le(out[..], 20, r.state.op_no);
+    binary::put_u64le(out[..], 28, r.state.commit_no);
+    binary::put_u64le(out[..], 36, r.applied_no);
+    binary::put_u32le(out[..], 44, r.state.schema_ver);
+    out[48] = if r.is_witness { 1 } else { 0 };
+    binary::put_u64le(out[..], 49, r.log_base_op);
+    binary::put_u32le(out[..], 57, r.log_base_crc);
+    binary::put_u64le(out[..], 61, r.log_base_commit_ts);
+}
+
+fn encode_vsr_op_rec(op: const VsrOp&, key: const u8[:], val: const u8[:], out: u8[>..]&) {
+    out.clear();
+    out.resize(VSR_OP_HDR, 0);
+    binary::put_u64le(out[..], 0, op.op_no);
+    binary::put_u64le(out[..], 8, op.view);
+    binary::put_u64le(out[..], 16, op.commit_ts);
+    binary::put_u32le(out[..], 24, op.schema_ver);
+    binary::put_u32le(out[..], 28, op.target_ver);
+    out[32] = if op.is_fence { 1 } else { 0 };
+    out[33] = op.op_kind;
+    out[34] = op.table_id;
+    binary::put_u32le(out[..], 35, key.len as! u32);
+    binary::put_u32le(out[..], 39, val.len as! u32);
+    if key.len > 0 { out.append(key); }
+    if val.len > 0 { out.append(val); }
+}
+
+// Durably persists VSR view/commit/applied metadata to `TX_TABLE_ID = 62` (`fdatasync`).
+fn vsr_persist_meta<D>(r: const VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    var meta: u8[>..] = [];
+    encode_vsr_meta(r, meta);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 9 + meta.len);
+    if !vsr_ensure_wal_space(core, dev, s, need) { return false; }
+    let _, ok = gfork_core::put(core, dev, s, gfork_core::TX_TABLE_ID, "_vsr/meta", meta[..], r.state.op_no);
+    return ok;
+}
+
+// Durably persists a single prepared VSR op record to `TX_TABLE_ID = 62` without updating `_vsr/meta`
+// (used during multi-op sync so `_vsr/meta` never advertises ops not yet on disk!).
+fn vsr_persist_op_only<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          op: const VsrOp&, key: const u8[:], val: const u8[:]) -> bool {
+    var op_val: u8[>..] = [];
+    encode_vsr_op_rec(op, key, val, op_val);
+    let op_k = str("_vsr/op/", op.op_no);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + op_k.len + op_val.len);
+    if !vsr_ensure_wal_space(core, dev, s, need) { return false; }
+    let _, ok = gfork_core::put(core, dev, s, gfork_core::TX_TABLE_ID, op_k[..], op_val[..], op.op_no);
+    return ok;
+}
+
+// Durably persists a prepared VSR op + updated metadata in ONE atomic `fdatasync` WAL batch BEFORE `PrepareOk`!
+fn vsr_persist_prepare<D>(r: const VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          op: const VsrOp&, key: const u8[:], val: const u8[:]) -> bool {
+    var op_val: u8[>..] = [];
+    encode_vsr_op_rec(op, key, val, op_val);
+    var meta: u8[>..] = [];
+    encode_vsr_meta(r, meta);
+    let op_k = str("_vsr/op/", op.op_no);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + op_k.len + op_val.len) +
+               gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 9 + meta.len);
+    if !vsr_ensure_wal_space(core, dev, s, need) { return false; }
+    let e1 = gfork_core::enqueue_put(core, 0, gfork_core::TX_TABLE_ID, op_k[..], op_val[..], op.op_no);
+    let e2 = e1 && gfork_core::enqueue_put(core, 0, gfork_core::TX_TABLE_ID, "_vsr/meta", meta[..], op.op_no);
+    if !e2 {
+        gfork_core::init_workers(core);
+        return false;
+    }
+    let cr = gfork_core::commit_batch(core, dev, s);
+    return cr.ok;
+}
+
+// Crash-recovers a durable VSR replica from recovered `GforkCore` (`TX_TABLE_ID = 62`), restoring
+// `view`, `last_normal_view`, `op_no`, `commit_no`, `applied_no`, `schema_ver`, and all prepared `ops[]`!
+fn vsr_recover<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                  id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
+                  tamper_evident: bool = false, is_witness: bool = false, witness_mask: u64 = 0) -> bool {
+    replica_init_durable(r, id, n_replicas, max_supported_ver, tamper_evident, is_witness, witness_mask);
+    var meta: u8[>..] = [];
+    let found, ok_g = gfork_core::get(core, dev, s, gfork_core::TX_TABLE_ID, "_vsr/meta", meta);
+    if !ok_g { return false; }
+    if !found { return true; } // Clean fresh node with no prior VSR state yet.
+    if meta.len != VSR_META_BYTES || binary::u32le(meta[..], 0) != VSR_META_MAGIC { return false; }
+    let saved_view = binary::u64le(meta[..], 4);
+    let saved_lnv = binary::u64le(meta[..], 12);
+    let saved_op = binary::u64le(meta[..], 20);
+    let saved_commit = binary::u64le(meta[..], 28);
+    let saved_applied = binary::u64le(meta[..], 36);
+    let saved_sver = binary::u32le(meta[..], 44);
+    let saved_wit = meta[48] != 0;
+    let saved_base_op = binary::u64le(meta[..], 49);
+    let saved_base_crc = binary::u32le(meta[..], 57);
+    let saved_base_cts = binary::u64le(meta[..], 61);
+    if saved_lnv > saved_view || saved_commit > saved_op || saved_applied > saved_commit || saved_base_op > saved_applied { return false; }
+    let _ = vsr_state_set_view(r.state, saved_view);
+    vsr_state_set_schema(r.state, saved_sver);
+    r.last_normal_view = saved_lnv;
+    r.is_witness = is_witness || saved_wit;
+    if r.is_witness { r.witness_mask |= (1 as u64) << (id as! u64); }
+    r.log_base_op = saved_base_op;
+    r.log_base_crc = saved_base_crc;
+    r.log_base_commit_ts = saved_base_cts;
+    r.last_crc = saved_base_crc;
+    r.last_commit_ts = saved_base_cts;
+    if saved_base_op > 0 {
+        let _ = vsr_state_advance_op(r.state, saved_base_op);
+        let _ = vsr_state_advance_commit(r.state, saved_base_op);
+    }
+
+    // Replay all durable prepared ops `(log_base_op .. saved_op]`!
+    var raw: u8[>..] = [];
+    var n: u64 = saved_base_op + 1;
+    while n <= saved_op {
+        let ok_k = str("_vsr/op/", n);
+        raw.clear();
+        let f_op, ok_op = gfork_core::get(core, dev, s, gfork_core::TX_TABLE_ID, ok_k[..], raw);
+        if !ok_op || !f_op || raw.len < VSR_OP_HDR { return false; }
+        let on = binary::u64le(raw[..], 0);
+        let ov = binary::u64le(raw[..], 8);
+        let ots = binary::u64le(raw[..], 16);
+        let osver = binary::u32le(raw[..], 24);
+        let otver = binary::u32le(raw[..], 28);
+        let o_f = raw[32] != 0;
+        let o_k = raw[33];
+        let o_t = raw[34];
+        let kl = binary::u32le(raw[..], 35) as i64;
+        let vl = binary::u32le(raw[..], 39) as i64;
+        if on != n || VSR_OP_HDR + kl + vl != raw.len { return false; }
+        if !append_vsr_op(r, on, ov, osver, o_f, otver, o_k, o_t,
+                          raw[VSR_OP_HDR..VSR_OP_HDR + kl], raw[VSR_OP_HDR + kl..], ots) {
+            return false;
+        }
+        n += 1;
+    }
+    if saved_commit > 0 {
+        let _ = vsr_state_advance_commit(r.state, saved_commit);
+    }
+    r.applied_no = saved_applied;
+    if saved_view > saved_lnv {
+        r.role = ReplicaRole.ViewChange;
+        r.svc_mask = (1 as u64) << (r.id as! u64);
+        r.dvc_mask = 0;
+        r.dvc_best_normal_view = saved_lnv;
+        r.dvc_best_op_no = r.state.op_no;
+        r.dvc_best_from = r.id;
+        r.dvc_max_commit = r.state.commit_no;
+    }
+    return true;
 }
 
 // Length-framed CRC32C over op header (incl. commit_ts) + key + val (collision-free across (k, v) splits).
@@ -429,9 +644,28 @@ fn flush_apply_batch<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
 fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                       mlog: merkle_log::MerkleLog&, s: sim::Sim&) -> bool {
     if r.state.halted { return false; }
+    // Lightweight `2+2+1` Witness replica: advances `applied_no` & persists metadata without materializing KV payloads!
+    if r.is_witness {
+        while r.applied_no < r.state.commit_no {
+            if r.applied_no < r.log_base_op { return false; }
+            let idx = (r.applied_no - r.log_base_op) as i64;
+            if idx >= r.ops.len { return false; }
+            let op = r.ops[idx];
+            if op.is_fence {
+                if op.target_ver > r.max_supported_ver { safe_halt(r); return false; }
+                vsr_state_set_schema(r.state, op.target_ver);
+            }
+            r.applied_no += 1;
+        }
+        if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
+        return true;
+    }
     var batch_hasher = blake3::Hasher {};
     blake3::init(batch_hasher);
     var pending_in_batch: i64 = 0;
+    var cur_wal_used: i64 = gfork_core::WAL_PAGE_HDR;
+    var batch_wal_need: i64 = 0;
+    let wal_cap = gfork_core::effective_wal_cap(core);
     while r.applied_no < r.state.commit_no {
         if r.applied_no < r.log_base_op { return false; }
         let idx = (r.applied_no - r.log_base_op) as i64;
@@ -446,6 +680,8 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
             if pending_in_batch > 0 {
                 if !flush_apply_batch(r, core, dev, mlog, s, batch_hasher) { return false; }
                 pending_in_batch = 0;
+                cur_wal_used = gfork_core::WAL_PAGE_HDR;
+                batch_wal_need = 0;
             }
             vsr_state_set_schema(r.state, op.target_ver);
             core.cfg.schema_ver = op.target_ver;
@@ -458,6 +694,27 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         }
         let k = r.op_arena[op.k_off..op.k_off + op.k_len];
         let v = r.op_arena[op.v_off..op.v_off + op.v_len];
+        let fbytes = gfork_core::WAL_REC_HDR + k.len + (if op.op_kind == gfork_core::OP_DEL { 0 } else { v.len });
+        let next_page_need = if cur_wal_used > gfork_core::WAL_PAGE_HDR && cur_wal_used + fbytes > gfork_core::PAGE_SIZE {
+            batch_wal_need + gfork_core::align_page_up(cur_wal_used) + gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + fbytes)
+        } else {
+            batch_wal_need + gfork_core::align_page_up(cur_wal_used + fbytes)
+        };
+        if (core.wal_tail_off as i64) + next_page_need > wal_cap {
+            if pending_in_batch > 0 {
+                if !flush_apply_batch(r, core, dev, mlog, s, batch_hasher) { return false; }
+                pending_in_batch = 0;
+                cur_wal_used = gfork_core::WAL_PAGE_HDR;
+                batch_wal_need = 0;
+            }
+            let single_need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + fbytes);
+            if !vsr_ensure_wal_space(core, dev, s, single_need) { safe_halt(r); return false; }
+        }
+        if cur_wal_used > gfork_core::WAL_PAGE_HDR && cur_wal_used + fbytes > gfork_core::PAGE_SIZE {
+            batch_wal_need += gfork_core::align_page_up(cur_wal_used);
+            cur_wal_used = gfork_core::WAL_PAGE_HDR;
+        }
+        cur_wal_used += fbytes;
         let op_ts = if op.commit_ts > 0 { op.commit_ts } else { op.op_no };
         let enq = if op.op_kind == gfork_core::OP_DEL {
             gfork_core::enqueue_del(core, 0, op.table_id, k, op_ts)
@@ -481,11 +738,14 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         if pending_in_batch >= gfork_core::WORKER_RING_CAP {
             if !flush_apply_batch(r, core, dev, mlog, s, batch_hasher) { return false; }
             pending_in_batch = 0;
+            cur_wal_used = gfork_core::WAL_PAGE_HDR;
+            batch_wal_need = 0;
         }
     }
     if pending_in_batch > 0 {
         if !flush_apply_batch(r, core, dev, mlog, s, batch_hasher) { return false; }
     }
+    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
     return true;
 }
 
@@ -495,6 +755,7 @@ fn propose_op(r: VsrReplica&, net: VsrNet&, s: sim::Sim&,
               is_fence: bool, target_ver: u32, op_kind: u8, table_id: u8,
               key: const u8[:], val: const u8[:],
               tr: trace_ir::TraceLog&, mono_now: time::MonoNs, commit_ts: u64 = 0) -> u64 {
+    if r.durable_prepare { safe_halt(r); return 0; }
     if !is_primary(r) || r.state.halted { return 0; }
     if is_fence && (target_ver <= r.state.schema_ver || target_ver > r.max_supported_ver) {
         return 0;
@@ -554,6 +815,59 @@ fn propose_put(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, table_id: u8,
     return propose_op(r, net, s, false, r.state.schema_ver, gfork_core::OP_PUT, table_id, key, val, tr, mono_now);
 }
 
+// Durable primary proposal: appends locally, persists prepared op + `_vsr/meta` via `fdatasync`
+// (rolling back cleanly on I/O error!), and ONLY broadcasts `Prepare` AFTER `fdatasync` succeeds!
+fn propose_put_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, net: VsrNet&, s: sim::Sim&,
+                          table_id: u8, key: const u8[:], val: const u8[:],
+                          tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64 {
+    if !is_primary(r) || r.state.halted { return 0; }
+    let next_op = r.state.op_no + 1;
+    let prev_crc = r.last_crc;
+    let prev_cts = r.last_commit_ts;
+    let prev_arena_len = r.op_arena.len;
+    let prev_lnv = r.last_normal_view;
+    if !append_vsr_op(r, next_op, r.state.view, r.state.schema_ver, false, r.state.schema_ver,
+                      gfork_core::OP_PUT, table_id, key, val, 0) {
+        return 0;
+    }
+    r.last_normal_view = r.state.view;
+    if r.durable_prepare {
+        let idx = (next_op - r.log_base_op - 1) as i64;
+        if idx < 0 || idx >= r.ops.len || !vsr_persist_prepare(r, core, dev, s, r.ops[idx], key, val) {
+            let _ = r.ops.pop();
+            let _ = r.op_ack_masks.pop();
+            r.op_arena.resize(prev_arena_len, 0);
+            r.last_crc = prev_crc;
+            r.last_commit_ts = prev_cts;
+            r.last_normal_view = prev_lnv;
+            let _ = vsr_state_rollback_op(r.state, next_op - 1);
+            return 0;
+        }
+    }
+    r.last_heartbeat_mono = mono_now;
+    trace_ir::record(tr, mono_now.ns as! u64, next_op, r.state.view, 0,
+                     trace_ir::EventKind.Send, str("n", r.id), "cluster", "prepare");
+    for peer in 0..r.n_replicas {
+        if peer == r.id { continue; }
+        net_send(net, s, VsrMsg {
+            kind: VsrMsgKind.Prepare,
+            from_id: r.id,
+            to_id: peer,
+            view: r.state.view,
+            op_no: next_op,
+            commit_no: r.state.commit_no,
+            commit_ts: 0,
+            schema_ver: r.state.schema_ver,
+            is_fence: false,
+            target_ver: r.state.schema_ver,
+            op_kind: gfork_core::OP_PUT,
+            table_id: table_id,
+            ..
+        }, key, val);
+    }
+    return next_op;
+}
+
 fn propose_del(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, table_id: u8,
                key: const u8[:], tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64 {
     return propose_op(r, net, s, false, r.state.schema_ver, gfork_core::OP_DEL, table_id, key, "", tr, mono_now);
@@ -565,10 +879,10 @@ fn propose_version_fence(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, new_schema_
 }
 
 // Clock-independent view change triggered strictly by `time::MonoNs` timeout!
-fn start_view_change(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, new_view: u64,
-                     tr: trace_ir::TraceLog&, mono_now: time::MonoNs) {
-    if r.state.halted || new_view <= r.state.view { return; }
-    if !vsr_state_set_view(r.state, new_view) { return; }
+// Split into local transition + broadcast so durable replicas persist `_vsr/meta` BEFORE emitting `StartViewChange`!
+fn start_view_change_local(r: VsrReplica&, new_view: u64, tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> bool {
+    if r.state.halted || new_view <= r.state.view { return false; }
+    if !vsr_state_set_view(r.state, new_view) { return false; }
     r.role = ReplicaRole.ViewChange;
     r.svc_mask = (1 as u64) << (r.id as! u64);
     r.dvc_mask = 0;
@@ -582,18 +896,37 @@ fn start_view_change(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, new_view: u64,
     r.view_changes.val += 1;
     trace_ir::record(tr, mono_now.ns as! u64, r.state.op_no, new_view, 0,
                      trace_ir::EventKind.Checkpoint, str("n", r.id), "cluster", "start_view_change");
+    return true;
+}
+
+fn broadcast_start_view_change(r: const VsrReplica&, net: VsrNet&, s: sim::Sim&) {
     for peer in 0..r.n_replicas {
         if peer == r.id { continue; }
         net_send(net, s, VsrMsg {
             kind: VsrMsgKind.StartViewChange,
             from_id: r.id,
             to_id: peer,
-            view: new_view,
+            view: r.state.view,
             op_no: r.state.op_no,
             commit_no: r.state.commit_no,
             ..
         }, "", "");
     }
+}
+
+fn start_view_change(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, new_view: u64,
+                     tr: trace_ir::TraceLog&, mono_now: time::MonoNs) {
+    if r.durable_prepare { safe_halt(r); return; }
+    if !start_view_change_local(r, new_view, tr, mono_now) { return; }
+    broadcast_start_view_change(r, net, s);
+}
+
+fn start_view_change_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
+                                net: VsrNet&, s: sim::Sim&, new_view: u64,
+                                tr: trace_ir::TraceLog&, mono_now: time::MonoNs) {
+    if !start_view_change_local(r, new_view, tr, mono_now) { return; }
+    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return; }
+    broadcast_start_view_change(r, net, s);
 }
 
 fn tick_monotonic(r: VsrReplica&, clk: const time::SimClock&, net: VsrNet&,
@@ -606,47 +939,95 @@ fn tick_monotonic(r: VsrReplica&, clk: const time::SimClock&, net: VsrNet&,
     }
 }
 
-// Re-syncs any diverged uncommitted suffix and missing ops from an authoritative peer,
-// trimming dead `op_arena` bytes on rollback so repeated view changes never leak RAM.
+fn tick_monotonic_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
+                             clk: const time::SimClock&, net: VsrNet&,
+                             s: sim::Sim&, tr: trace_ir::TraceLog&) {
+    if r.state.halted { return; }
+    let now_m = time::clock_mono(clk);
+    let elapsed = time::mono_elapsed_ms(now_m, r.last_heartbeat_mono);
+    if !is_primary(r) && elapsed >= r.view_change_timeout_ms {
+        start_view_change_durable(r, core, dev, net, s, r.state.view + 1, tr, now_m);
+    }
+}
+
+// Rolls back uncommitted suffix `(target_op .. op_no]` cleanly (never rolls back below `commit_no`!).
+fn vsr_rollback_to(dst: VsrReplica&, target_op: u64) -> bool {
+    if dst.state.halted { return false; }
+    if target_op < dst.state.commit_no || target_op < dst.log_base_op { return false; }
+    if dst.state.op_no <= target_op { return true; }
+    let keep = (target_op - dst.log_base_op) as i64;
+    while dst.ops.len > keep {
+        dst.ops.pop();
+        dst.op_ack_masks.pop();
+    }
+    let new_arena_len = if keep > 0 {
+        dst.ops[keep - 1].v_off + dst.ops[keep - 1].v_len
+    } else { 0 };
+    if new_arena_len < dst.op_arena.len {
+        dst.op_arena.pop_n(dst.op_arena.len - new_arena_len);
+    }
+    dst.state = VsrLogState {
+        view: dst.state.view,
+        op_no: target_op,
+        commit_no: dst.state.commit_no,
+        schema_ver: dst.state.schema_ver,
+        halted: dst.state.halted,
+    };
+    dst.last_crc = if keep > 0 { dst.ops[keep - 1].frame_crc } else { dst.log_base_crc };
+    var restored_ts = dst.log_base_commit_ts;
+    var bi = keep - 1;
+    while bi >= 0 {
+        if dst.ops[bi].commit_ts > restored_ts {
+            restored_ts = dst.ops[bi].commit_ts;
+            break;
+        }
+        bi -= 1;
+    }
+    dst.last_commit_ts = restored_ts;
+    return true;
+}
+
+// Rolls back any uncommitted suffix `(commit_no .. op_no]` cleanly (shared by `sync_log_from_peer` & TCP sync!).
+fn vsr_rollback_uncommitted(dst: VsrReplica&) -> bool {
+    return vsr_rollback_to(dst, dst.state.commit_no);
+}
+
+// Longest matching uncommitted prefix `match_op` in `[dst.state.commit_no .. min(dst.state.op_no, src.state.op_no)]`
+// so syncing NEVER rolls back non-diverged `PrepareOk`'d ops!
+fn vsr_match_prefix(dst: const VsrReplica&, src: const VsrReplica&) -> u64 {
+    var match_op = dst.state.commit_no;
+    let lim = min(dst.state.op_no, src.state.op_no);
+    while match_op < lim {
+        if match_op < dst.log_base_op || match_op < src.log_base_op { break; }
+        let di = (match_op - dst.log_base_op) as i64;
+        let si = (match_op - src.log_base_op) as i64;
+        if di < 0 || di >= dst.ops.len || si < 0 || si >= src.ops.len { break; }
+        let dop = dst.ops[di];
+        let sop = src.ops[si];
+        if dop.op_no != sop.op_no || dop.view != sop.view || dop.commit_ts != sop.commit_ts ||
+           dop.schema_ver != sop.schema_ver || dop.is_fence != sop.is_fence || dop.target_ver != sop.target_ver ||
+           dop.op_kind != sop.op_kind || dop.table_id != sop.table_id ||
+           dop.k_len != sop.k_len || dop.v_len != sop.v_len {
+            break;
+        }
+        if dst.op_arena[dop.k_off..dop.k_off + dop.k_len] != src.op_arena[sop.k_off..sop.k_off + sop.k_len] ||
+           dst.op_arena[dop.v_off..dop.v_off + dop.v_len] != src.op_arena[sop.v_off..sop.v_off + sop.v_len] {
+            break;
+        }
+        match_op += 1;
+    }
+    return match_op;
+}
+
+// Re-syncs only the genuinely diverged uncommitted suffix `(match_op .. op_no]` and missing ops
+// from an authoritative peer, preserving `op.view` and trimming dead `op_arena` bytes on rollback.
 fn sync_log_from_peer(dst: VsrReplica&, src: const VsrReplica&) -> bool {
     if dst.state.halted { return false; }
     if src.state.op_no < dst.state.commit_no { return false; }
+    let match_op = vsr_match_prefix(dst, src);
     // Pre-check peer log floor BEFORE any destructive rollback on `dst`!
-    let sync_from = if dst.state.op_no > dst.state.commit_no { dst.state.commit_no } else { dst.state.op_no };
-    if sync_from < src.state.op_no && sync_from < src.log_base_op { return false; }
-    if dst.state.op_no > dst.state.commit_no {
-        if dst.state.commit_no < dst.log_base_op { return false; }
-        let keep = (dst.state.commit_no - dst.log_base_op) as i64;
-        while dst.ops.len > keep {
-            dst.ops.pop();
-            dst.op_ack_masks.pop();
-        }
-        let new_arena_len = if keep > 0 {
-            let last = dst.ops[keep - 1];
-            last.v_off + last.v_len
-        } else { 0 };
-        if new_arena_len < dst.op_arena.len {
-            dst.op_arena.pop_n(dst.op_arena.len - new_arena_len);
-        }
-        dst.state = VsrLogState {
-            view: dst.state.view,
-            op_no: dst.state.commit_no,
-            commit_no: dst.state.commit_no,
-            schema_ver: dst.state.schema_ver,
-            halted: dst.state.halted,
-        };
-        dst.last_crc = if keep > 0 { dst.ops[keep - 1].frame_crc } else { dst.log_base_crc };
-        var restored_ts = dst.log_base_commit_ts;
-        var bi = keep - 1;
-        while bi >= 0 {
-            if dst.ops[bi].commit_ts > restored_ts {
-                restored_ts = dst.ops[bi].commit_ts;
-                break;
-            }
-            bi -= 1;
-        }
-        dst.last_commit_ts = restored_ts;
-    }
+    if match_op < src.state.op_no && match_op < src.log_base_op { return false; }
+    if dst.state.op_no > match_op && !vsr_rollback_to(dst, match_op) { return false; }
     var cur = dst.state.op_no;
     while cur < src.state.op_no {
         if cur < src.log_base_op { return false; }
@@ -655,7 +1036,7 @@ fn sync_log_from_peer(dst: VsrReplica&, src: const VsrReplica&) -> bool {
         let op = src.ops[sidx];
         let k = src.op_arena[op.k_off..op.k_off + op.k_len];
         let v = src.op_arena[op.v_off..op.v_off + op.v_len];
-        if !append_vsr_op(dst, op.op_no, dst.state.view, op.schema_ver,
+        if !append_vsr_op(dst, op.op_no, op.view, op.schema_ver,
                           op.is_fence, op.target_ver, op.op_kind, op.table_id, k, v, op.commit_ts) {
             return false;
         }
@@ -675,7 +1056,10 @@ fn complete_primary_start_view<D>(r: VsrReplica&, core: gfork_core::GforkCore&, 
     let target_c = min(r.dvc_max_commit, r.state.op_no);
     if target_c > r.state.commit_no {
         let _ = vsr_state_advance_commit(r.state, target_c);
-        let _ = apply_committed(r, core, dev, mlog, s);
+        if !apply_committed(r, core, dev, mlog, s) { return; }
+    } else if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) {
+        safe_halt(r);
+        return;
     }
     // Reset ack masks for any uncommitted ops `(commit_no .. op_no]` so they require new-view quorum!
     let self_bit = (1 as u64) << (r.id as! u64);
@@ -711,15 +1095,48 @@ fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
                             mlog: merkle_log::MerkleLog&, net: VsrNet&, s: sim::Sim&,
                             tr: trace_ir::TraceLog&, mono_now: time::MonoNs) {
     if dst.state.halted { return; }
+    let match_op = vsr_match_prefix(dst, src);
+    // Durable pre-rollback barrier: ONLY when a genuinely diverged uncommitted suffix exists (`op_no > match_op`),
+    // lower `_vsr/meta.op_no` to `match_op` BEFORE overwriting any `_vsr/op/<n>` slot so a mid-sync crash
+    // never erases non-diverged `PrepareOk`'d ops and never exposes a hybrid log!
+    if dst.durable_prepare && dst.state.op_no > match_op {
+        if src.state.op_no < dst.state.commit_no ||
+           (match_op < src.state.op_no && match_op < src.log_base_op) {
+            dst.dvc_pending_start_view = false;
+            return;
+        }
+        if !vsr_rollback_to(dst, match_op) {
+            dst.dvc_pending_start_view = false;
+            return;
+        }
+        if !vsr_persist_meta(dst, core, dev, s) { safe_halt(dst); return; }
+    }
     if !sync_log_from_peer(dst, src) {
         dst.dvc_pending_start_view = false;
         return;
     }
-    if dst.dvc_pending_start_view && primary_of(dst.state.view, dst.n_replicas) == dst.id {
+    let is_new_primary = dst.dvc_pending_start_view &&
+                         primary_of_cluster(dst.state.view, dst.n_replicas, dst.witness_mask) == dst.id;
+    // Persist ONLY newly synced ops `(match_op .. op_no]` first (without advancing `_vsr/meta` prematurely!),
+    // then promote backup role and commit `_vsr/meta` ONCE strictly BEFORE entering `.Normal` or sending replies!
+    if dst.durable_prepare {
+        var si = if match_op >= dst.log_base_op { (match_op - dst.log_base_op) as i64 } else { 0 };
+        while si < dst.ops.len {
+            let op = dst.ops[si];
+            let k = dst.op_arena[op.k_off..op.k_off + op.k_len];
+            let v = dst.op_arena[op.v_off..op.v_off + op.v_len];
+            if !vsr_persist_op_only(core, dev, s, op, k, v) { safe_halt(dst); return; }
+            si += 1;
+        }
+    }
+    if is_new_primary {
         complete_primary_start_view(dst, core, dev, mlog, net, s, tr, mono_now);
         return;
     }
     dst.dvc_pending_start_view = false;
+    dst.role = ReplicaRole.Normal;
+    dst.last_normal_view = dst.state.view;
+    if dst.durable_prepare && !vsr_persist_meta(dst, core, dev, s) { safe_halt(dst); return; }
     let target_c = min(dst.pending_sync_commit, dst.state.op_no);
     dst.pending_sync_commit = 0;
     if target_c > dst.state.commit_no {
@@ -743,7 +1160,7 @@ fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
             net_send(net, s, VsrMsg {
                 kind: VsrMsgKind.PrepareOk,
                 from_id: dst.id,
-                to_id: primary_of(dst.state.view, dst.n_replicas),
+                to_id: primary_of_cluster(dst.state.view, dst.n_replicas, dst.witness_mask),
                 view: dst.state.view,
                 op_no: dst.state.op_no,
                 ..
@@ -762,24 +1179,45 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
     var need_sync_from: i64 = -1;
     match r.role, msg.kind {
         .Normal, .Prepare => {
-            if msg.view == r.state.view && msg.from_id == primary_of(r.state.view, r.n_replicas) {
+            if msg.view == r.state.view && msg.from_id == primary_of_cluster(r.state.view, r.n_replicas, r.witness_mask) {
                 r.last_heartbeat_mono = mono_now;
                 if msg.is_fence && (msg.target_ver <= r.state.schema_ver || msg.target_ver > r.max_supported_ver) {
                     // Never PrepareOk an unsupported or downgrade version_fence (preserves V1 quorum!).
                     return -1;
                 }
                 if msg.op_no == r.state.op_no + 1 {
+                    let prev_crc = r.last_crc;
+                    let prev_cts = r.last_commit_ts;
+                    let prev_arena_len = r.op_arena.len;
+                    let prev_lnv = r.last_normal_view;
                     if append_vsr_op(r, msg.op_no, msg.view, msg.schema_ver,
                                      msg.is_fence, msg.target_ver, msg.op_kind, msg.table_id, key, val, msg.commit_ts) {
                         r.last_normal_view = r.state.view;
-                        net_send(net, s, VsrMsg {
-                            kind: VsrMsgKind.PrepareOk,
-                            from_id: r.id,
-                            to_id: msg.from_id,
-                            view: r.state.view,
-                            op_no: msg.op_no,
-                            ..
-                        }, "", "");
+                        var persisted_ok = true;
+                        if r.durable_prepare {
+                            let op_rec = r.ops[r.ops.len - 1];
+                            persisted_ok = vsr_persist_prepare(r, core, dev, s, op_rec, key, val);
+                        }
+                        if persisted_ok {
+                            net_send(net, s, VsrMsg {
+                                kind: VsrMsgKind.PrepareOk,
+                                from_id: r.id,
+                                to_id: msg.from_id,
+                                view: r.state.view,
+                                op_no: msg.op_no,
+                                ..
+                            }, "", "");
+                        } else {
+                            // Fail closed: roll back RAM prepare if disk fdatasync failed — NEVER send volatile PrepareOk!
+                            let _ = r.ops.pop();
+                            let _ = r.op_ack_masks.pop();
+                            r.op_arena.resize(prev_arena_len, 0);
+                            r.last_crc = prev_crc;
+                            r.last_commit_ts = prev_cts;
+                            r.last_normal_view = prev_lnv;
+                            let _ = vsr_state_rollback_op(r.state, msg.op_no - 1);
+                            return -1;
+                        }
                     }
                 } else if msg.op_no > r.state.op_no + 1 {
                     r.pending_sync_commit = msg.commit_no;
@@ -831,7 +1269,7 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
             }
         },
         .Normal, .Commit => {
-            if msg.view == r.state.view && msg.from_id == primary_of(r.state.view, r.n_replicas) {
+            if msg.view == r.state.view && msg.from_id == primary_of_cluster(r.state.view, r.n_replicas, r.witness_mask) {
                 r.last_heartbeat_mono = mono_now;
                 if msg.commit_no > r.state.op_no {
                     r.pending_sync_commit = msg.commit_no;
@@ -846,13 +1284,16 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         .Normal | .ViewChange, .StartViewChange => {
             // Only higher views move a `.Normal` replica into `.ViewChange`; ignore stale/replayed SVC.
             if msg.view > r.state.view {
-                start_view_change(r, net, s, msg.view, tr, mono_now);
+                if start_view_change_local(r, msg.view, tr, mono_now) {
+                    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return -1; }
+                    broadcast_start_view_change(r, net, s);
+                }
             }
             let in_vc = match r.role { .ViewChange => true, _ => false };
             if in_vc && msg.view == r.state.view {
                 r.svc_mask |= (1 as u64) << (msg.from_id as! u64);
                 if popcount(r.svc_mask) >= quorum_size(r.n_replicas) {
-                    let new_p = primary_of(r.state.view, r.n_replicas);
+                    let new_p = primary_of_cluster(r.state.view, r.n_replicas, r.witness_mask);
                     if new_p == r.id {
                         r.dvc_mask |= (1 as u64) << (r.id as! u64);
                     } else {
@@ -872,10 +1313,13 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         },
         .Normal | .ViewChange, .DoViewChange => {
             if msg.view > r.state.view {
-                start_view_change(r, net, s, msg.view, tr, mono_now);
+                if start_view_change_local(r, msg.view, tr, mono_now) {
+                    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return -1; }
+                    broadcast_start_view_change(r, net, s);
+                }
             }
             let in_vc = match r.role { .ViewChange => true, _ => false };
-            if in_vc && msg.view == r.state.view && primary_of(r.state.view, r.n_replicas) == r.id {
+            if in_vc && msg.view == r.state.view && primary_of_cluster(r.state.view, r.n_replicas, r.witness_mask) == r.id {
                 r.dvc_mask |= (1 as u64) << (r.id as! u64);
                 r.dvc_mask |= (1 as u64) << (msg.from_id as! u64);
                 if msg.last_normal_view > r.dvc_best_normal_view ||
@@ -897,23 +1341,37 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
             }
         },
         .Normal | .ViewChange, .StartView => {
-            if msg.view >= r.state.view && msg.from_id == primary_of(msg.view, r.n_replicas) {
+            let in_vc = match r.role { .ViewChange => true, _ => false };
+            let valid_sv_view = if in_vc { msg.view >= r.state.view } else { msg.view > r.state.view };
+            if valid_sv_view && msg.from_id != r.id && msg.from_id == primary_of_cluster(msg.view, r.n_replicas, r.witness_mask) {
                 let advancing_view = msg.view > r.state.view;
+                let need_sync = advancing_view || r.state.op_no != msg.op_no || r.state.op_no > r.state.commit_no;
                 if advancing_view {
                     let _ = vsr_state_set_view(r.state, msg.view);
+                    r.svc_mask = (1 as u64) << (r.id as! u64);
+                    r.dvc_mask = 0;
+                    r.dvc_best_normal_view = r.last_normal_view;
+                    r.dvc_best_op_no = r.state.op_no;
+                    r.dvc_best_from = r.id;
+                    r.dvc_max_commit = r.state.commit_no;
                 }
-                r.role = ReplicaRole.Normal;
                 r.dvc_pending_start_view = false;
-                r.last_normal_view = msg.view;
                 r.last_heartbeat_mono = mono_now;
-                // Always reconcile against new primary whenever view changed, op_no differs,
-                // or any uncommitted suffix exists — NEVER commit local stale ops before sync!
-                if advancing_view || r.state.op_no != msg.op_no || r.state.op_no > r.state.commit_no {
+                // Always reconcile against new primary BEFORE entering `.Normal` or advancing `last_normal_view`
+                // whenever view changed, op_no differs, or any uncommitted suffix exists!
+                if need_sync {
+                    r.role = ReplicaRole.ViewChange;
+                    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return -1; }
                     r.pending_sync_commit = msg.commit_no;
                     need_sync_from = msg.from_id;
-                } else if msg.commit_no > r.state.commit_no && msg.commit_no <= r.state.op_no {
-                    if vsr_state_advance_commit(r.state, msg.commit_no) {
-                        let _ = apply_committed(r, core, dev, mlog, s);
+                } else {
+                    r.role = ReplicaRole.Normal;
+                    r.last_normal_view = msg.view;
+                    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return -1; }
+                    if msg.commit_no > r.state.commit_no && msg.commit_no <= r.state.op_no {
+                        if vsr_state_advance_commit(r.state, msg.commit_no) {
+                            let _ = apply_committed(r, core, dev, mlog, s);
+                        }
                     }
                 }
             }
@@ -998,6 +1456,84 @@ fn apply_repair_chunk<D>(r: VsrReplica&, core: const gfork_core::GforkCore&,
     for si in 0..n_secs {
         gfork_core::bio_clear_lse(dev, start_sec + si);
     }
+    r.repairs_completed.val += 1;
+    return true;
+}
+
+// Verifies a single-page WAL block header (`WAL_PAGE_MAGIC`) + full frame CRC32C chain!
+fn verify_wal_page_crc(page: const u8[:]) -> bool {
+    if page.len != gfork_core::PAGE_SIZE { return false; }
+    let magic = binary::u32le(page, 0);
+    let used = binary::u32le(page, 4) as i64;
+    if magic != gfork_core::WAL_PAGE_MAGIC || used <= gfork_core::WAL_PAGE_HDR || used > gfork_core::PAGE_SIZE {
+        return false;
+    }
+    var pos = gfork_core::WAL_PAGE_HDR;
+    if pos + gfork_core::WAL_REC_HDR > used { return false; }
+    var cur_crc = binary::u32le(page, pos + 28); // Initial prev_crc of first frame on page
+    while pos < used {
+        let fr = gfork_core::decode_wal_frame(page[pos..used], cur_crc);
+        if !fr.ok { return false; }
+        cur_crc = fr.frame_crc;
+        pos += fr.total_len;
+    }
+    return pos == used;
+}
+
+// Stage 41B LSE peer repair for WAL pages: healthy peer verifies CRC32C page before serving,
+// damaged replica verifies CRC32C before overwriting & fsyncing the repaired WAL page!
+fn serve_repair_wal_page<D>(peer_dev: D&, s: sim::Sim&, page_off: i64, out_page: u8[>..]&) -> bool {
+    out_page.clear();
+    if page_off < gfork_core::WAL_START_OFF || (page_off % gfork_core::PAGE_SIZE) != 0 { return false; }
+    let rr = gfork_core::bio_read(peer_dev, s, page_off, gfork_core::PAGE_SIZE, out_page);
+    if !storage_sim::io_ok(rr) || out_page.len != gfork_core::PAGE_SIZE { out_page.clear(); return false; }
+    if !verify_wal_page_crc(out_page[..]) { out_page.clear(); return false; }
+    return true;
+}
+
+fn apply_repair_wal_page<D>(r: VsrReplica&, core: const gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                            page_off: i64, page_bytes: const u8[:]) -> bool {
+    let wal_end = gfork_core::WAL_START_OFF + gfork_core::effective_wal_cap(core);
+    if r.state.halted || page_bytes.len != gfork_core::PAGE_SIZE || page_off < gfork_core::WAL_START_OFF ||
+       page_off + gfork_core::PAGE_SIZE > wal_end || (page_off % gfork_core::PAGE_SIZE) != 0 { return false; }
+    if !verify_wal_page_crc(page_bytes) { return false; }
+    let wr = gfork_core::bio_write(dev, s, page_off, page_bytes);
+    if !storage_sim::io_ok(wr) || wr.bytes != gfork_core::PAGE_SIZE { return false; }
+    if !storage_sim::io_ok(gfork_core::bio_fsync(dev, s)) { return false; }
+    let start_sec = page_off / storage_sim::SECTOR_SIZE;
+    let n_secs = gfork_core::PAGE_SIZE / storage_sim::SECTOR_SIZE;
+    for si in 0..n_secs { gfork_core::bio_clear_lse(dev, start_sec + si); }
+    r.repairs_completed.val += 1;
+    return true;
+}
+
+// Stage 41B LSE peer repair for Superblock A/B slots (0 = offset 0, 1 = offset 4096)!
+fn serve_repair_sb<D>(peer_dev: D&, s: sim::Sim&, slot: i64, out_sb: u8[>..]&) -> bool {
+    out_sb.clear();
+    if slot != 0 && slot != 1 { return false; }
+    let off = slot * gfork_core::PAGE_SIZE;
+    let rr = gfork_core::bio_read(peer_dev, s, off, gfork_core::PAGE_SIZE, out_sb);
+    if !storage_sim::io_ok(rr) || out_sb.len != gfork_core::PAGE_SIZE { out_sb.clear(); return false; }
+    var segs: gfork_core::ColdSegDesc[>..] = [];
+    var curs: gfork_core::DurableCursor[>..] = [];
+    let sb = gfork_core::decode_superblock(out_sb[..], segs, curs);
+    if !sb.valid { out_sb.clear(); return false; }
+    return true;
+}
+
+fn apply_repair_sb<D>(r: VsrReplica&, dev: D&, s: sim::Sim&, slot: i64, sb_bytes: const u8[:]) -> bool {
+    if r.state.halted || (slot != 0 && slot != 1) || sb_bytes.len != gfork_core::PAGE_SIZE { return false; }
+    var segs: gfork_core::ColdSegDesc[>..] = [];
+    var curs: gfork_core::DurableCursor[>..] = [];
+    let sb = gfork_core::decode_superblock(sb_bytes, segs, curs);
+    if !sb.valid { return false; }
+    let off = slot * gfork_core::PAGE_SIZE;
+    let wr = gfork_core::bio_write(dev, s, off, sb_bytes);
+    if !storage_sim::io_ok(wr) || wr.bytes != gfork_core::PAGE_SIZE { return false; }
+    if !storage_sim::io_ok(gfork_core::bio_fsync(dev, s)) { return false; }
+    let start_sec = off / storage_sim::SECTOR_SIZE;
+    let n_secs = gfork_core::PAGE_SIZE / storage_sim::SECTOR_SIZE;
+    for si in 0..n_secs { gfork_core::bio_clear_lse(dev, start_sec + si); }
     r.repairs_completed.val += 1;
     return true;
 }
@@ -1146,16 +1682,54 @@ pure fn overlaps_any_live(segs: const gfork_core::ColdSegDesc[:], off: u64, len:
     return false;
 }
 
+// Iterative O(N log N) deterministic merge sort for compaction (replaces O(N^2) insertion sort!).
+// When `by_lsn_only == true` (ledger / append-only `.Forever` tables), sorts strictly by ascending `lsn`
+// so `gfork_ledger::replay_from_core_dev` NEVER bricks on monotonic-LSN check after compaction!
+fn sort_recs_mergesort(recs: gfork_core::KvRec[>..]&, arena: const u8[:], by_lsn_only: bool) {
+    let n = recs.len;
+    if n <= 1 { return; }
+    var tmp: gfork_core::KvRec[>..] = [];
+    tmp.resize(n, gfork_core::KvRec {});
+    var width: i64 = 1;
+    while width < n {
+        var lo: i64 = 0;
+        while lo < n {
+            let mid = min(lo + width, n);
+            let hi = min(lo + width * 2, n);
+            var i = lo;
+            var j = mid;
+            var k = lo;
+            while i < mid && j < hi {
+                let le = if by_lsn_only {
+                    recs[i].lsn <= recs[j].lsn
+                } else {
+                    cmp_rec_key(recs[i], recs[j], arena) <= 0
+                };
+                if le { tmp[k] = recs[i]; i += 1; }
+                else { tmp[k] = recs[j]; j += 1; }
+                k += 1;
+            }
+            while i < mid { tmp[k] = recs[i]; i += 1; k += 1; }
+            while j < hi { tmp[k] = recs[j]; j += 1; k += 1; }
+            for m in lo..hi { recs[m] = tmp[m]; }
+            lo += width * 2;
+        }
+        width *= 2;
+    }
+}
+
 // Deterministically compacts all Cold segments into a single canonically sorted Cold segment
 // written strictly to a NON-OVERLAPPING free region BEFORE flipping the durable A/B superblock
 // (crash-safe: power loss before superblock flip leaves every live old Cold segment intact!).
+// Preserves strict monotonic LSN order for `GforkLedger` (`LEDGER_TID = 40`) & `.Forever` tables!
 fn compact_cold_deterministic<D>(core: gfork_core::GforkCore&, dev: D&,
                                  mlog: merkle_log::MerkleLog&, tamper_evident: bool,
                                  target_seg_id: u64, s: sim::Sim&) -> bool, u8[32] {
-    var zero_d: u8[32] = [0; 32];
+    let zero_d: u8[32] = [0; 32];
     if core.cold_segs.len == 0 { return true, zero_d; }
 
-    var all_recs: gfork_core::KvRec[>..] = [];
+    var comp_recs: gfork_core::KvRec[>..] = [];
+    var append_recs: gfork_core::KvRec[>..] = [];
     var all_arena: u8[>..] = [];
     for seg in core.cold_segs {
         var raw: u8[>..] = [];
@@ -1172,41 +1746,35 @@ fn compact_cold_deterministic<D>(core: gfork_core::GforkCore&, dev: D&,
             var nr = r;
             nr.k_off += base_off;
             nr.v_off += base_off;
-            all_recs.push(nr);
+            if nr.table_id == LEDGER_TID || !merkle_log::can_compact_bucket(mlog, nr.table_id) {
+                append_recs.push(nr);
+            } else {
+                comp_recs.push(nr);
+            }
         }
     }
 
-    for i in 1..all_recs.len {
-        let cur = all_recs[i];
-        var j = i - 1;
-        while j >= 0 && cmp_rec_key(all_recs[j], cur, all_arena[..]) > 0 {
-            all_recs[j + 1] = all_recs[j];
-            j -= 1;
-        }
-        all_recs[j + 1] = cur;
-    }
+    sort_recs_mergesort(comp_recs, all_arena[..], false);
+    sort_recs_mergesort(append_recs, all_arena[..], true);
 
     var kept: gfork_core::KvRec[>..] = [];
     var i: i64 = 0;
-    while i < all_recs.len {
-        let first = all_recs[i];
+    while i < comp_recs.len {
+        let first = comp_recs[i];
         let fk = all_arena[first.k_off..first.k_off + first.k_len];
         var j = i + 1;
-        while j < all_recs.len {
-            let nxt = all_recs[j];
+        while j < comp_recs.len {
+            let nxt = comp_recs[j];
             if nxt.table_id != first.table_id { break; }
             let nk = all_arena[nxt.k_off..nxt.k_off + nxt.k_len];
             if nk != fk { break; }
             j += 1;
         }
-        if !merkle_log::can_compact_bucket(mlog, first.table_id) {
-            for p in i..j { kept.push(all_recs[p]); }
-        } else {
-            let latest = all_recs[j - 1];
-            if !latest.deleted { kept.push(latest); }
-        }
+        let latest = comp_recs[j - 1];
+        if !latest.deleted { kept.push(latest); }
         i = j;
     }
+    for ar in append_recs { kept.push(ar); }
 
     var seg_bytes: u8[>..] = [];
     var desc = gfork_core::encode_cold_segment(target_seg_id, kept[..], all_arena[..], seg_bytes);
