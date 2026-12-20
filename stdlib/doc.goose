@@ -14,7 +14,7 @@
 //   - **0 bytes emitted in `--release`**: `#doc"""..."""` emits 0 bytes of C at compile time, and
 //     value-level `doc"""..."""` folds to empty slices under `#if BUILD_RELEASE`!
 
-import std, comptime, blake3, trace_ir;
+import std, comptime, blake3, trace_ir, cas;
 
 namespace doc;
 
@@ -416,4 +416,99 @@ fn render_trace_mermaid(title: const u8[:], log: const trace_ir::TraceLog&, out:
         }
     }
     out.append("```\n");
+}
+
+// ---- Stage 42B Seam 1: `doc_sec1` CAS-Keyed Incremental Doc Section Rendering ----
+// Keys rendered symbol/scenario Markdown + Mermaid blocks by BLAKE3(`"doc_sec1"`, kind,
+// name, canonical_inputs) so regenerating docs only re-renders changed sections.
+// Preserves append semantics on `out` (local `block` buffer avoids `cas::get` clearing `out`).
+
+fn trace_log_fingerprint(log: const trace_ir::TraceLog&, out_hex: u8[>..]&) {
+    var buf: u8[>..] = [];
+    format(buf, log.events.len, "\n");
+    for ev in log.events {
+        let kn = trace_ir::kind_name(ev.kind);
+        let actor = trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len);
+        let peer = trace_ir::span_str(log.pool, ev.peer_off, ev.peer_len);
+        let lbl = trace_ir::span_str(log.pool, ev.label_off, ev.label_len);
+        format(buf, kn.len, ":", kn, "|", actor.len, ":", actor, "|",
+               peer.len, ":", peer, "|", lbl.len, ":", lbl, "\n");
+    }
+    digest_hex(buf[..], out_hex);
+}
+
+fn doc_sec1_key(kind: const u8[:], name: const u8[:], payload_hex: const u8[:], out_hex: u8[>..]&) {
+    cas::key_hex3("doc_sec1", kind, name, payload_hex, out_hex);
+}
+
+// Returns `true` on `doc_sec1` CAS hit, `false` on miss (rendered & stored).
+fn render_scenario_markdown_cached(name: const u8[:], tier: const u8[:],
+                                   log: const trace_ir::TraceLog&, out: u8[>..]&,
+                                   cas_dir: const u8[:] = "") -> bool {
+    var lhex: u8[>..] = [];
+    trace_log_fingerprint(log, lhex);
+    var pbuf: u8[>..] = [];
+    format(pbuf, tier.len, ":", tier, "|", lhex);
+    var key: u8[>..] = [];
+    doc_sec1_key("scenario_md", name, pbuf[..], key);
+    var sec: u8[>..] = [];
+    if cas::get(key[..], "md", sec, cas_dir) {
+        out.append(sec[..]);
+        return true;
+    }
+    sec.clear();
+    render_scenario_markdown(name, tier, log, sec);
+    let _ = cas::put(key[..], "md", sec[..], cas_dir);
+    out.append(sec[..]);
+    return false;
+}
+
+// Returns `true` on `doc_sec1` CAS hit, `false` on miss (rendered & stored).
+fn render_trace_mermaid_cached(title: const u8[:], log: const trace_ir::TraceLog&,
+                               out: u8[>..]&, cas_dir: const u8[:] = "") -> bool {
+    var lhex: u8[>..] = [];
+    trace_log_fingerprint(log, lhex);
+    var key: u8[>..] = [];
+    doc_sec1_key("trace_mmd", title, lhex[..], key);
+    var sec: u8[>..] = [];
+    if cas::get(key[..], "md", sec, cas_dir) {
+        out.append(sec[..]);
+        return true;
+    }
+    sec.clear();
+    render_trace_mermaid(title, log, sec);
+    let _ = cas::put(key[..], "md", sec[..], cas_dir);
+    out.append(sec[..]);
+    return false;
+}
+
+// Renders a symbol doc section with `doc_sec1` CAS caching (returns `true` on CAS hit).
+fn render_symbol_doc_cached(sym_name: const u8[:], title: const u8[:], body: const u8[:],
+                            out: u8[>..]&, cas_dir: const u8[:] = "") -> bool {
+    var pbuf: u8[>..] = [];
+    format(pbuf, title.len, ":", title, "|", body.len, ":", body);
+    var phex: u8[>..] = [];
+    digest_hex(pbuf[..], phex);
+    var key: u8[>..] = [];
+    doc_sec1_key("symbol_md", sym_name, phex[..], key);
+    var sec: u8[>..] = [];
+    if cas::get(key[..], "md", sec, cas_dir) {
+        out.append(sec[..]);
+        return true;
+    }
+    sec.clear();
+    sec.append("## `");
+    append_sanitized(sec, sym_name, false);
+    sec.push('`');
+    if title.len > 0 {
+        sec.append(" — ");
+        append_sanitized(sec, title, false);
+    }
+    sec.append("\n\n");
+    sec.append(body);
+    if body.len == 0 || body[body.len - 1] != '\n' { sec.push('\n'); }
+    sec.push('\n');
+    let _ = cas::put(key[..], "md", sec[..], cas_dir);
+    out.append(sec[..]);
+    return false;
 }

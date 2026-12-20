@@ -198,67 +198,14 @@ fn act_stutter_terminal(s: LinearFlowModel&) -> bool {
     return s.pc == 4 || s.pc == 5;
 }
 
-fn ::spec_step(s: const linear_flow_spec::LinearFlowModel&, em: spec::Emitter<linear_flow_spec::LinearFlowModel>&) {
-    var n0 = s; if linear_flow_spec::act_init_slots(n0) { spec::emit(em, 0, n0); }
-    var n1 = s; if linear_flow_spec::act_register_defer0(n1) { spec::emit(em, 1, n1); }
-    var n2 = s; if linear_flow_spec::act_branch_split(n2) { spec::emit(em, 2, n2); }
-    var n3 = s; if linear_flow_spec::act_then_consume_s1(n3) { spec::emit(em, 3, n3); }
-    var n4 = s; if linear_flow_spec::act_then_early_return(n4) { spec::emit(em, 4, n4); }
-    var n5 = s; if linear_flow_spec::act_then_end(n5) { spec::emit(em, 5, n5); }
-    var n6 = s; if linear_flow_spec::act_else_consume_s1(n6) { spec::emit(em, 6, n6); }
-    var n7 = s; if linear_flow_spec::act_else_merge(n7) { spec::emit(em, 7, n7); }
-    var n8 = s; if linear_flow_spec::act_take_replace_s1(n8) { spec::emit(em, 8, n8); }
-    var n9 = s; if linear_flow_spec::act_post_consume_s1(n9) { spec::emit(em, 9, n9); }
-    var n10 = s; if linear_flow_spec::act_post_consume_s0(n10) { spec::emit(em, 10, n10); }
-    var n11 = s; if linear_flow_spec::act_normal_exit(n11) { spec::emit(em, 11, n11); }
-    var n12 = s; if linear_flow_spec::act_stutter_terminal(n12) { spec::emit(em, 12, n12); }
+@spec::temporal("LeadsTo", "Weak", "LiveLinearEventuallyResolved")
+pure fn temp_live_resolved(s: const LinearFlowModel&, is_q: bool) -> bool {
+    if !is_q { return s.s0 == 1 || s.s1 == 1; }
+    return (s.pc == 4 && s.s0 != 1 && s.s1 != 1) || s.pc == 5;
 }
 
-pure fn ::spec_inv(s: const linear_flow_spec::LinearFlowModel&, idx: i64) -> bool {
-    if idx == 0 { return linear_flow_spec::inv_no_uac(s); }
-    if idx == 1 { return linear_flow_spec::inv_no_leak(s); }
-    if idx == 2 { return linear_flow_spec::inv_branch_merge(s); }
-    if idx == 3 { return linear_flow_spec::inv_defer_once(s); }
-    return true;
-}
-
-pure fn ::spec_wit(s: const linear_flow_spec::LinearFlowModel&, idx: i64) -> bool {
-    if idx == 0 { return linear_flow_spec::wit_split_early_ret(s); }
-    if idx == 1 { return linear_flow_spec::wit_replace_defer(s); }
-    if idx == 2 { return linear_flow_spec::wit_both_merge(s); }
-    if idx == 3 { return linear_flow_spec::wit_mismatch_rej(s); }
-    return false;
-}
-
-pure fn ::spec_temp(s: const linear_flow_spec::LinearFlowModel&, idx: i64, is_q: bool) -> bool {
-    if idx == 0 {
-        if !is_q { return s.s0 == 1 || s.s1 == 1; }
-        return (s.pc == 4 && s.s0 != 1 && s.s1 != 1) || s.pc == 5;
-    }
-    return false;
-}
+#insert(whole_program, assemble) #run spec::wire_models();
 
 fn verify_linear_flow_spec(rep: spec::VerifyReport&) {
-    let inits: LinearFlowModel[1] = [LinearFlowModel {}];
-    let acts: (const u8[:])[13] = [
-        "init_slots", "register_defer0", "branch_split", "then_consume_s1",
-        "then_early_return", "then_end", "else_consume_s1", "else_merge",
-        "take_replace_s1", "post_consume_s1", "post_consume_s0", "normal_exit",
-        "stutter_terminal",
-    ];
-    let invs: (const u8[:])[4] = [
-        "NoUseAfterConsume", "NoLeakAtExit", "BranchMergeConsistent", "DeferRunsExactlyOnce",
-    ];
-    let wits: (const u8[:])[4] = [
-        "SplitEarlyReturn", "TakeReplaceAndDefer", "BothBranchesConsumeAndMerge",
-        "BranchMismatchRejected",
-    ];
-    let temps: spec::TemporalDesc[1] = [
-        spec::TemporalDesc { name: "LiveLinearEventuallyResolved", kind: spec::TEMP_LEADSTO },
-    ];
-    spec::verify_exact(
-        inits[..], acts[..], invs[..], wits[..], temps[..],
-        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, progress_every: 0, .. },
-        rep,
-    );
+    ::LinearFlowModel_verify(rep);
 }

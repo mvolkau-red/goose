@@ -253,14 +253,24 @@ pure fn ct_parse_bool_flag(s: const u8[:]) -> bool, bool {
     return false, false;
 }
 
+fn ct_has_global_in_ns(pool: const u8[:], globs: const DeclGlobal[:], owner: const u8[:], gshort: const u8[:]) -> bool {
+    for g in globs {
+        let gnm = decl_str(pool, g.name);
+        if gnm == gshort || ct_same_ns_match(owner, gnm, gshort) { return true; }
+    }
+    return false;
+}
+
 // Stage-1.5 `assemble`: statically derives `(table_mask, field_mask, key_bloom_64, shared_view_safe)`,
 // runs `egraph` relational planning, and emits `<Q>_READ_SET`, `<Q>_subscribe`, `<Q>_poll`, `<Q>_as_of`.
 fn emit_queries() {
     let pool = decl_pool();
     let sts = decl_structs();
     let fns = decl_fns();
+    let globs = decl_globals();
     let qnotes = decl_notes_by(pool, "query");
     let pnotes = decl_notes_by(pool, "policy");
+    let rnotes = decl_notes_by(pool, "record");
     if qnotes.len == 0 { return; }
 
     var out: u8[>..] = [];
@@ -312,6 +322,7 @@ fn emit_queries() {
 
         var tmask: u64 = 0;
         var primary_tid: u8 = 0;
+        var auto_rec_tids = false;
         if has_tids {
             ct_split_csv(tid_csv, tids);
             if tids.len == 0 || tids.len < tbls.len { continue; }
@@ -324,15 +335,28 @@ fn emit_queries() {
             }
             if !tid_ok { continue; }
         } else {
-            for t in tbls { tmask |= name_bit_hash(t); }
+            // Auto-consume Phase 41B's `const <Rec>_TABLE_ID: u8` ONLY when all referenced tables are
+            // `#record`s AND `gfork_records::emit_records()` actually emitted `<Rec>_TABLE_ID`!
+            auto_rec_tids = true;
+            for t in tbls {
+                let tid_name = str(t, "_TABLE_ID");
+                if !ct_has_note_in_ns(pool, rnotes[..], owner, t) ||
+                   !ct_has_global_in_ns(pool, globs[..], owner, tid_name[..]) {
+                    auto_rec_tids = false;
+                    break;
+                }
+            }
+            if !auto_rec_tids {
+                for t in tbls { tmask |= name_bit_hash(t); }
+            }
         }
         seen.push(qname);
 
         ct_split_csv(fld_csv, flds);
         var fmask: u64 = 0;
         for f in flds { fmask |= name_bit_hash(f); }
-        let single_tbl = tbls.len == 1 && popcount(tmask) == 1;
-        let kfilter: u64 = if single_tbl && has_keq && keq_s.len > 0 {
+        let single_tbl = if auto_rec_tids { tbls.len == 1 } else { tbls.len == 1 && popcount(tmask) == 1 };
+        let kfilter: u64 = if !auto_rec_tids && single_tbl && has_keq && keq_s.len > 0 {
             gfork_core::key_hash64(primary_tid, keq_s)
         } else { 0 };
         let kbloom: u64 = if kfilter != 0 { (1 as u64) << (kfilter & 63) } else { 0 };
@@ -360,10 +384,34 @@ fn emit_queries() {
         } else {
             format(out, "const ", qname, "_SHARED_VIEW_SAFE: bool = false;\n");
         }
-        format(out, "const ", qname, "_READ_SET: gfork_query::QueryReadSet = gfork_query::QueryReadSet {\n");
-        format(out, "    table_mask: ", tmask, ", field_mask: ", fmask, ", key_bloom_64: ", kbloom, ",\n");
-        format(out, "    key_filter: ", kfilter, ", primary_tid: ", primary_tid, ",\n");
-        format(out, "    shared_view_safe: ", qname, "_SHARED_VIEW_SAFE, plan_op: ", best_op, ", plan_cost: ", best_cost, ",\n};\n");
+        if auto_rec_tids {
+            format(out, "const ", qname, "_TABLE_MASK: u64 = ");
+            for ti in 0..tbls.len {
+                if ti > 0 { out.append(" | "); }
+                format(out, "((1 as u64) << ", tbls[ti], "_TABLE_ID)");
+            }
+            out.append(";\n");
+            format(out, "const ", qname, "_PRIMARY_TID: u8 = ", tbls[0], "_TABLE_ID;\n");
+            if single_tbl && has_keq && keq_s.len > 0 {
+                format(out, "const ", qname, "_KEY_FILTER: u64 = gfork_core::key_hash64(", tbls[0], "_TABLE_ID, \"");
+                ct_escape_quoted(keq_s, out);
+                out.append("\");\n");
+                format(out, "const ", qname, "_KEY_BLOOM: u64 = if ", qname, "_KEY_FILTER != 0 { (1 as u64) << (",
+                       qname, "_KEY_FILTER & 63) } else { 0 };\n");
+            } else {
+                format(out, "const ", qname, "_KEY_FILTER: u64 = 0;\n");
+                format(out, "const ", qname, "_KEY_BLOOM: u64 = 0;\n");
+            }
+            format(out, "const ", qname, "_READ_SET: gfork_query::QueryReadSet = gfork_query::QueryReadSet {\n");
+            format(out, "    table_mask: ", qname, "_TABLE_MASK, field_mask: ", fmask, ", key_bloom_64: ", qname, "_KEY_BLOOM,\n");
+            format(out, "    key_filter: ", qname, "_KEY_FILTER, primary_tid: ", qname, "_PRIMARY_TID,\n");
+            format(out, "    shared_view_safe: ", qname, "_SHARED_VIEW_SAFE, plan_op: ", best_op, ", plan_cost: ", best_cost, ",\n};\n");
+        } else {
+            format(out, "const ", qname, "_READ_SET: gfork_query::QueryReadSet = gfork_query::QueryReadSet {\n");
+            format(out, "    table_mask: ", tmask, ", field_mask: ", fmask, ", key_bloom_64: ", kbloom, ",\n");
+            format(out, "    key_filter: ", kfilter, ", primary_tid: ", primary_tid, ",\n");
+            format(out, "    shared_view_safe: ", qname, "_SHARED_VIEW_SAFE, plan_op: ", best_op, ", plan_cost: ", best_cost, ",\n};\n");
+        }
         format(out, "fn ", qname, "_subscribe(cap: i64 = 64, key_hint: const u8[:] = \"\") -> gfork_query::QuerySub {\n");
         format(out, "    return gfork_query::subscribe(", qname, "_READ_SET, cap, key_hint);\n}\n");
         format(out, "fn ", qname, "_poll(core: const gfork_core::GforkCore&, qsub: gfork_query::QuerySub&, out_lsn: u64&) -> gfork_query::PollStatus {\n");

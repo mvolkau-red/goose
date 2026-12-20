@@ -1,6 +1,7 @@
-// Struct-derived CLI argument parser via `const for <N, A> in fields<T>`.
+// Struct-derived CLI argument parser via `const for <N, A, FTy> in fields<T>`.
 // Supports `--name value`, `--name=value`, and `--flag` / `--no-flag` for bool fields.
-import std;
+// Stage 42B: Single-pass SWAR `'-' -> '_'` normalization + O(1) `match` byte-trie dispatch!
+import std, swar;
 
 namespace cli;
 
@@ -30,72 +31,104 @@ fn set_field(dst: u8[>..]&, val: const u8[:]) -> bool {
     return true;
 }
 
-pure fn is_bool_field(dst: const bool&) -> bool { return true; }
-pure fn is_bool_field<T>(dst: const T&) -> bool { return false; }
-
-pure fn flag_name_eq(arg: const u8[:], field: const u8[:]) -> bool {
-    if arg.len != field.len { return false; }
-    for i in 0..arg.len {
-        let a = if arg[i] == '-' { '_' as u8 } else { arg[i] }; // '-' matches '_'
-        if a != field[i] { return false; }
+// SWAR 8-byte/iter `'-' -> '_'` normalizer (`dst.len >= src.len`).
+fn norm_flag_swar(src: const u8[:], dst: u8[:]) {
+    let dash8  = swar::broadcast8('-');
+    let under8 = swar::broadcast8('_');
+    var p: i64 = 0;
+    while p + 8 <= src.len {
+        let w = load_le64(src, p);
+        store_le64(dst, p, swar::select8(swar::eq8(w, dash8), under8, w));
+        p += 8;
     }
-    return true;
+    while p < src.len {
+        dst[p] = if src[p] == '-' { '_' } else { src[p] };
+        p += 1;
+    }
 }
 
 enum FlagRes { Miss, Matched, ConsumedNext }
 
-fn apply_flag<T>(cfg: T&, key: const u8[:], raw_key: const u8[:], val: const u8[:],
-                 has_eq: bool, has_next: bool, neg: bool, err: u8[>..]&) -> FlagRes {
-    const for <N, A> in fields<T> {
-        if flag_name_eq(key, N) {
-            if is_bool_field(cfg.A) {
-                if has_eq {
-                    if !set_field(cfg.A, val) {
-                        format(err, "invalid boolean for --", N, ": ", val);
+fn dispatch_norm_flag<T>(cfg: T&, nkey: const u8[:], nraw: const u8[:], val: const u8[:],
+                         has_eq: bool, has_next: bool, neg: bool, err: u8[>..]&) -> FlagRes {
+    match nkey {
+        const for <N, A, FTy> in fields<T> {
+            N => {
+                const if same<FTy, bool> {
+                    if has_eq {
+                        if !set_field(cfg.A, val) {
+                            format(err, "invalid boolean for --", N, ": ", val);
+                        }
+                    } else {
+                        let _ = set_field(cfg.A, if neg { "false" } else { "true" });
                     }
+                    return FlagRes.Matched;
                 } else {
-                    let _ = set_field(cfg.A, if neg { "false" } else { "true" });
+                    if neg {
+                        format(err, "--no-", N, " is only valid for boolean flags");
+                        return FlagRes.Matched;
+                    } else if has_eq {
+                        if !set_field(cfg.A, val) {
+                            format(err, "invalid value for --", N, ": ", val);
+                        }
+                        return FlagRes.Matched;
+                    } else if !has_next {
+                        format(err, "missing value for --", N);
+                        return FlagRes.Matched;
+                    } else {
+                        if !set_field(cfg.A, val) {
+                            format(err, "invalid value for --", N, ": ", val);
+                        }
+                        return FlagRes.ConsumedNext;
+                    }
                 }
-                return FlagRes.Matched;
-            } else if neg {
-                format(err, "--no-", N, " is only valid for boolean flags");
-                return FlagRes.Matched;
-            } else if has_eq {
-                if !set_field(cfg.A, val) {
-                    format(err, "invalid value for --", N, ": ", val);
-                }
-                return FlagRes.Matched;
-            } else if !has_next {
-                format(err, "missing value for --", N);
-                return FlagRes.Matched;
-            } else {
-                if !set_field(cfg.A, val) {
-                    format(err, "invalid value for --", N, ": ", val);
-                }
-                return FlagRes.ConsumedNext;
-            }
-        }
-    }
+            },
+        },
+        _ => {},
+    };
     if neg {
         // Fall back to literal `no_*` struct field name when `--no-<k>` didn't match `<k>`.
-        const for <N, A> in fields<T> {
-            if flag_name_eq(raw_key, N) {
-                if is_bool_field(cfg.A) {
-                    let _ = set_field(cfg.A, "true");
-                    return FlagRes.Matched;
-                } else if !has_next {
-                    format(err, "missing value for --", N);
-                    return FlagRes.Matched;
-                } else {
-                    if !set_field(cfg.A, val) {
-                        format(err, "invalid value for --", N, ": ", val);
+        match nraw {
+            const for <N, A, FTy> in fields<T> {
+                N => {
+                    const if same<FTy, bool> {
+                        let _ = set_field(cfg.A, "true");
+                        return FlagRes.Matched;
+                    } else {
+                        if !has_next {
+                            format(err, "missing value for --", N);
+                            return FlagRes.Matched;
+                        } else {
+                            if !set_field(cfg.A, val) {
+                                format(err, "invalid value for --", N, ": ", val);
+                            }
+                            return FlagRes.ConsumedNext;
+                        }
                     }
-                    return FlagRes.ConsumedNext;
-                }
-            }
-        }
+                },
+            },
+            _ => {},
+        };
     }
     return FlagRes.Miss;
+}
+
+fn apply_flag<T>(cfg: T&, raw_key: const u8[:], val: const u8[:],
+                 has_eq: bool, has_next: bool, neg: bool, err: u8[>..]&) -> FlagRes {
+    // Normalize `raw_key` once with SWAR; when `neg == true`, `raw_key` is `"no-" + key` so `nkey = nraw[3..]`.
+    if raw_key.len <= 64 {
+        var sbuf: u8[64] = [0; 64];
+        norm_flag_swar(raw_key, sbuf[..raw_key.len]);
+        let nraw = sbuf[..raw_key.len];
+        let nkey = if neg && raw_key.len >= 3 { nraw[3..] } else { nraw };
+        return dispatch_norm_flag(cfg, nkey, nraw, val, has_eq, has_next, neg, err);
+    }
+    var hbuf: u8[>..] = [];
+    hbuf.resize(raw_key.len, 0);
+    norm_flag_swar(raw_key, hbuf[..]);
+    let nraw = hbuf[..];
+    let nkey = if neg && raw_key.len >= 3 { nraw[3..] } else { nraw };
+    return dispatch_norm_flag(cfg, nkey, nraw, val, has_eq, has_next, neg, err);
 }
 
 fn parse_into<T>(cfg: T&, args: (const u8[:])[:]) -> u8[>..] {
@@ -110,21 +143,21 @@ fn parse_into<T>(cfg: T&, args: (const u8[:])[:]) -> u8[>..] {
             "--${k}=${v}" => {
                 is_flag = true;
                 if k.len > 0 {
-                    res = apply_flag(cfg, k, k, v, true, false, false, err);
+                    res = apply_flag(cfg, k, v, true, false, false, err);
                 }
             },
             "--no-${k}" => {
                 is_flag = true;
                 let has_next = i + 1 < args.len;
                 let next_v = if has_next { args[i + 1] } else { a[0..0] };
-                res = apply_flag(cfg, k, a[2..], next_v, false, has_next, true, err);
+                res = apply_flag(cfg, a[2..], next_v, false, has_next, true, err);
             },
             "--${k}" => {
                 if k.len > 0 {
                     is_flag = true;
                     let has_next = i + 1 < args.len;
                     let next_v = if has_next { args[i + 1] } else { a[0..0] };
-                    res = apply_flag(cfg, k, k, next_v, false, has_next, false, err);
+                    res = apply_flag(cfg, k, next_v, false, has_next, false, err);
                 }
             },
             _ => {},

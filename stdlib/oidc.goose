@@ -289,6 +289,9 @@ pure fn viewer_session_id(v: const VerifiedViewer&) -> const u8[:] { v.session_i
 pure fn viewer_roles_mask(v: const VerifiedViewer&) -> u64 { v.roles_mask }
 pure fn viewer_acr(v: const VerifiedViewer&) -> u8 { v.acr_level }
 pure fn viewer_exp(v: const VerifiedViewer&) -> time::WallSec { v.exp }
+// Fail-closed empty viewer (`sub_len == 0`, `tenant_id == 0`, `roles_mask == 0`) for non-trusted
+// `oidc_extract_viewer` error paths (`return oidc::empty_viewer(), false;`).
+pure fn empty_viewer() -> VerifiedViewer = VerifiedViewer {}
 
 fn tenant_id_from_org(org: const u8[:]) -> u64 {
     if org.len == 0 { return 0; }

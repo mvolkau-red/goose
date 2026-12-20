@@ -18,6 +18,7 @@ struct Plugin {
     run_call:      const u8[:] = "",
     test_call:     const u8[:] = "",
     sim_call:      const u8[:] = "",
+    tla_call:      const u8[:] = "",
 }
 
 pure fn trim_call(s: const u8[:]) -> const u8[:] {
@@ -29,8 +30,10 @@ pure fn trim_call(s: const u8[:]) -> const u8[:] {
 }
 
 // Emits deduplicated plugin `#import`s, 2-phase whole-program directives (`produce` before `assemble`),
-// Stage-2 `#check #run` checks, and a mode-aware `app_start()` lifecycle entry driven by `BUILD_MODE`.
-fn wire(plugins: const Plugin[:], mode: const u8[:] = "run") {
+// Stage-2 `#check #run` checks, `APP_BUILD_MODE` / `APP_TOPOLOGY` constants, and a 5-mode `app_start()`
+// lifecycle entry (`run` | `test` | `sim` | `tla` | `verify`).
+fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[:] = "fused") {
+    assert(topology == "fused" || topology == "service" || topology == "worker" || topology == "learner");
     var out: u8[>..] = [];
     var seen_mods: (const u8[:])[>..] = [];
     for p in plugins {
@@ -58,6 +61,8 @@ fn wire(plugins: const Plugin[:], mode: const u8[:] = "run") {
     }
     out.append("const APP_BUILD_MODE: const u8[:] = \"");
     ct_escape_quoted(mode, out);
+    out.append("\";\nconst APP_TOPOLOGY: const u8[:] = \"");
+    ct_escape_quoted(topology, out);
     out.append("\";\nfn app_start() {\n");
     for p in plugins {
         let c = trim_call(p.init_call);
@@ -70,6 +75,13 @@ fn wire(plugins: const Plugin[:], mode: const u8[:] = "run") {
         } else if mode == "sim" {
             let c = trim_call(p.sim_call);
             if c.len > 0 { format(out, "    ", c, ";\n"); }
+        } else if mode == "tla" || mode == "verify" {
+            let c = trim_call(p.tla_call);
+            if c.len > 0 { format(out, "    ", c, ";\n"); }
+            if mode == "verify" {
+                let tc = trim_call(p.test_call);
+                if tc.len > 0 { format(out, "    ", tc, ";\n"); }
+            }
         } else {
             let c = trim_call(p.run_call);
             if c.len > 0 { format(out, "    ", c, ";\n"); }

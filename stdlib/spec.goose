@@ -7,7 +7,7 @@
 // `sim` trace conformance, Stage 2/3 Z3 refinement injection, and LSP inline badges.
 namespace spec;
 
-import std, os, comptime, sim, trace_ir;
+import std, os, comptime, sim, trace_ir, app;
 
 // ---- Declarative `@spec::*` typed verification note descriptors ----
 struct ModelNote {
@@ -30,6 +30,7 @@ struct SometimesNote {
 struct TemporalNote {
     kind:     const u8[:] = "LeadsTo",
     fairness: const u8[:] = "Weak",
+    name:     const u8[:] = "",
 }
 
 struct RefinesNote {
@@ -52,8 +53,9 @@ pure fn invariant(c: InvariantNote) -> InvariantNote = c
 pure fn sometimes(name: const u8[:] = "") -> SometimesNote = SometimesNote { name }
 pure fn sometimes(c: SometimesNote) -> SometimesNote = c
 
-pure fn temporal(kind: const u8[:] = "LeadsTo", fairness: const u8[:] = "Weak") -> TemporalNote =
-    TemporalNote { kind, fairness }
+pure fn temporal(kind: const u8[:] = "LeadsTo", fairness: const u8[:] = "Weak",
+                 name: const u8[:] = "") -> TemporalNote =
+    TemporalNote { kind, fairness, name }
 pure fn temporal(c: TemporalNote) -> TemporalNote = c
 
 pure fn refines(target: const u8[:] = "", view: const u8[:] = "",
@@ -781,6 +783,254 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
         let lbl = if sc.val.name.len > 0 { sc.val.name } else { sc.owner };
         ct_badge_sym(sc.owner, str("@scenario(", lbl, ", tier=", sc.val.tier, ")")[..]);
     }
+}
+
+// ============================================================================
+// Stage 42B Seam 1: 4-Sigil-Compliant `spec::wire_models()` & `spec::p()`
+//   `@spec::*` stays strictly verification-only; ADL synthesis (`::spec_step`,
+//   `::spec_inv`, `::spec_wit`, `::spec_temp`, `::<M>_verify`) runs ONLY via
+//   explicit `#insert(whole_program, assemble) #run spec::wire_models();` or
+//   `app::wire([spec::p(), ...], BUILD_MODE)`. Hand-written ADL hooks are
+//   skipped for 100% backward compatibility.
+// ============================================================================
+
+pure fn ct_strip_ref_ty(raw: const u8[:]) -> const u8[:] {
+    let s0 = ct_trim(raw);
+    let s1 = if s0.len >= 6 && s0[..6] == "const " { ct_trim(s0[6..]) } else { s0 };
+    if s1.len > 0 && s1[s1.len - 1] == '&' { return ct_trim(s1[..s1.len - 1]); }
+    return s1;
+}
+
+pure fn ct_ty_matches_model(fn_owner: const u8[:], param_ty: const u8[:], model_qname: const u8[:]) -> bool {
+    let base = ct_strip_ref_ty(param_ty);
+    if base == model_qname { return true; }
+    if ct_ns_prefix(fn_owner) == ct_ns_prefix(model_qname) && base == ct_short_name(model_qname) {
+        return true;
+    }
+    return false;
+}
+
+fn ct_fn_param0_ty(pool: const u8[:], fns: const DeclFn[:], params: const DeclParam[:],
+                   qname: const u8[:]) -> const u8[:], i64 {
+    for fi in 0..fns.len {
+        if decl_str(pool, fns[fi].name) != qname { continue; }
+        var cnt: i64 = 0;
+        var p0: const u8[:] = pool[0..0];
+        for p in params {
+            if p.fn_ == fi {
+                if cnt == 0 { p0 = decl_str(pool, p.ty); }
+                cnt += 1;
+            }
+        }
+        return p0, cnt;
+    }
+    return pool[0..0], -1;
+}
+
+// Matches ONLY root-namespace ADL hooks (`fn ::spec_step`, stored with empty ns -> `fnm == hook_name`).
+// Never skips emission for unrelated namespaced functions like `mymod::spec_step`.
+fn ct_has_adl_hook(pool: const u8[:], fns: const DeclFn[:], params: const DeclParam[:],
+                   hook_name: const u8[:], model_qname: const u8[:]) -> bool {
+    for fi in 0..fns.len {
+        let fnm = decl_str(pool, fns[fi].name);
+        if fnm != hook_name { continue; }
+        for p in params {
+            if p.fn_ == fi {
+                if ct_ty_matches_model(fnm, decl_str(pool, p.ty), model_qname) { return true; }
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+fn ct_has_root_fn(pool: const u8[:], fns: const DeclFn[:], root_name: const u8[:]) -> bool {
+    for f in fns {
+        if decl_str(pool, f.name) == root_name { return true; }
+    }
+    return false;
+}
+
+fn ct_sanitize_qname(q: const u8[:], out: u8[>..]&) {
+    for b in q {
+        if b == ':' { out.push('_'); } else { out.push(b); }
+    }
+}
+
+pure fn ct_strip_prefix(s: const u8[:], pfx: const u8[:]) -> const u8[:] {
+    if s.len > pfx.len && s[..pfx.len] == pfx { return s[pfx.len..]; }
+    return s;
+}
+
+pure fn ct_temp_kind_const(kind: const u8[:]) -> const u8[:] {
+    if kind == "Possible" { return "spec::TEMP_POSSIBLE"; }
+    if kind == "Inevitable" { return "spec::TEMP_INEVITABLE"; }
+    if kind == "Resettable" { return "spec::TEMP_RESETTABLE"; }
+    return "spec::TEMP_LEADSTO";
+}
+
+fn wire_models() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let params = decl_params();
+    let models = notes<ModelNote>(pool[..]);
+    let acts = notes<ActionNote>(pool[..]);
+    let invs = notes<InvariantNote>(pool[..]);
+    let wits = notes<SometimesNote>(pool[..]);
+    let temps = notes<TemporalNote>(pool[..]);
+
+    var out: u8[>..] = [];
+    out.append("#import spec;\n");
+    var seen_models: (const u8[:])[>..] = [];
+    var seen_vnames: u8[>..] = [];
+
+    for m in models {
+        let mq = m.owner;
+        if mq.len == 0 { continue; }
+        var dup = false;
+        for sm in seen_models { if sm == mq { dup = true; break; } }
+        if dup { continue; }
+        seen_models.push(mq);
+
+        var m_acts: i64[>..] = [];
+        for i in 0..acts.len {
+            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], acts[i].owner);
+            if npar == 1 && ct_ty_matches_model(acts[i].owner, p0, mq) { m_acts.push(i); }
+        }
+        var m_invs: i64[>..] = [];
+        for i in 0..invs.len {
+            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], invs[i].owner);
+            if npar == 1 && ct_ty_matches_model(invs[i].owner, p0, mq) { m_invs.push(i); }
+        }
+        var m_wits: i64[>..] = [];
+        for i in 0..wits.len {
+            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], wits[i].owner);
+            if npar == 1 && ct_ty_matches_model(wits[i].owner, p0, mq) { m_wits.push(i); }
+        }
+        var m_temps: i64[>..] = [];
+        var m_temp_npars: i64[>..] = [];
+        for i in 0..temps.len {
+            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], temps[i].owner);
+            if (npar == 1 || npar == 2) && ct_ty_matches_model(temps[i].owner, p0, mq) {
+                m_temps.push(i);
+                m_temp_npars.push(npar);
+            }
+        }
+        if m_acts.len == 0 { continue; }
+
+        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_step", mq) {
+            format(out, "fn ::spec_step(s: const ", mq, "&, em: spec::Emitter<", mq, ">&) {\n");
+            for k in 0..m_acts.len {
+                let a = acts[m_acts[k]];
+                if a.val.weight != 1 {
+                    format(out, "    var n", k, " = s; if ", a.owner, "(n", k, ") { spec::emit_weighted(em, ",
+                           k, ", n", k, ", ", a.val.weight, ".0); }\n");
+                } else {
+                    format(out, "    var n", k, " = s; if ", a.owner, "(n", k, ") { spec::emit(em, ",
+                           k, ", n", k, "); }\n");
+                }
+            }
+            out.append("}\n");
+        }
+
+        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_inv", mq) {
+            format(out, "pure fn ::spec_inv(s: const ", mq, "&, idx: i64) -> bool {\n");
+            for k in 0..m_invs.len {
+                format(out, "    if idx == ", k, " { return ", invs[m_invs[k]].owner, "(s); }\n");
+            }
+            out.append("    return true;\n}\n");
+        }
+
+        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_wit", mq) {
+            format(out, "pure fn ::spec_wit(s: const ", mq, "&, idx: i64) -> bool {\n");
+            for k in 0..m_wits.len {
+                format(out, "    if idx == ", k, " { return ", wits[m_wits[k]].owner, "(s); }\n");
+            }
+            out.append("    return false;\n}\n");
+        }
+
+        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_temp", mq) {
+            format(out, "pure fn ::spec_temp(s: const ", mq, "&, idx: i64, is_q: bool) -> bool {\n");
+            for k in 0..m_temps.len {
+                if m_temp_npars[k] == 2 {
+                    format(out, "    if idx == ", k, " { return ", temps[m_temps[k]].owner, "(s, is_q); }\n");
+                } else {
+                    format(out, "    if idx == ", k, " { return ", temps[m_temps[k]].owner, "(s); }\n");
+                }
+            }
+            out.append("    return false;\n}\n");
+        }
+
+        let mshort = ct_short_name(mq);
+        var vname = str(mshort, "_verify");
+        let v_needle = str("\n", vname, "\n");
+        let v_taken_in_run = find_bytes(seen_vnames[..], v_needle[..]) >= 0;
+        let v_already_def  = ct_has_root_fn(pool[..], fns[..], vname[..]);
+        if v_taken_in_run {
+            // Disambiguate cross-namespace same-short-name models (`ns_a::State` vs `ns_b::State`).
+            vname.clear();
+            ct_sanitize_qname(mq, vname);
+            vname.append("_verify");
+        }
+        if !v_already_def && !ct_has_root_fn(pool[..], fns[..], vname[..]) {
+            if seen_vnames.len == 0 { seen_vnames.push('\n'); }
+            seen_vnames.append(vname[..]);
+            seen_vnames.push('\n');
+            format(out, "fn ::", vname, "(rep: spec::VerifyReport&) {\n");
+            format(out, "    let inits: ", mq, "[1] = [", mq, " {}];\n");
+            format(out, "    let acts: (const u8[:])[", m_acts.len, "] = [");
+            for k in 0..m_acts.len {
+                if k > 0 { out.append(", "); }
+                let anm = ct_strip_prefix(ct_short_name(acts[m_acts[k]].owner), "act_");
+                out.push('"'); ct_escape_quoted(anm, out); out.push('"');
+            }
+            out.append("];\n");
+            format(out, "    let invs: (const u8[:])[", m_invs.len, "] = [");
+            for k in 0..m_invs.len {
+                if k > 0 { out.append(", "); }
+                let iv = invs[m_invs[k]];
+                let inm = if iv.val.name.len > 0 { iv.val.name } else { ct_short_name(iv.owner) };
+                out.push('"'); ct_escape_quoted(inm, out); out.push('"');
+            }
+            out.append("];\n");
+            format(out, "    let wits: (const u8[:])[", m_wits.len, "] = [");
+            for k in 0..m_wits.len {
+                if k > 0 { out.append(", "); }
+                let wv = wits[m_wits[k]];
+                let wnm = if wv.val.name.len > 0 { wv.val.name } else { ct_short_name(wv.owner) };
+                out.push('"'); ct_escape_quoted(wnm, out); out.push('"');
+            }
+            out.append("];\n");
+            format(out, "    let temps: spec::TemporalDesc[", m_temps.len, "] = [");
+            for k in 0..m_temps.len {
+                if k > 0 { out.append(", "); }
+                let tv = temps[m_temps[k]];
+                let tnm = if tv.val.name.len > 0 { tv.val.name } else { ct_short_name(tv.owner) };
+                out.append("spec::TemporalDesc { name: \"");
+                ct_escape_quoted(tnm, out);
+                format(out, "\", kind: ", ct_temp_kind_const(tv.val.kind), " }");
+            }
+            out.append("];\n");
+            format(out, "    spec::verify_exact(inits[..], acts[..], invs[..], wits[..], temps[..],\n");
+            format(out, "        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: ",
+                   if m_temps.len > 0 { "true" } else { "false" }, ", progress_every: 0, .. }, rep);\n}\n");
+        }
+    }
+
+    // Auto-invoke `doc::verify()` at most once when `doc` is imported (idempotent across multiple `wire_models()` calls).
+    if has_fn(pool[..], fns[..], "doc::verify") && !ct_has_root_fn(pool[..], fns[..], "__spec_doc_wired") {
+        out.append("pure fn ::__spec_doc_wired() -> bool = true;\n#import doc;\n#check #run doc::verify();\n");
+    }
+    ::emit(out);
+}
+
+pure fn p() -> app::Plugin {
+    return app::Plugin {
+        name:          "spec",
+        import_mod:    "spec",
+        assemble_call: "spec::wire_models()",
+        check_call:    "spec::check_annotations()",
+    };
 }
 
 // ============================================================================

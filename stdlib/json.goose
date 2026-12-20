@@ -9,6 +9,7 @@ import swar;
 import search;
 import vsimd;
 import derive;
+import http;
 
 // --- writing --------------------------------------------------------------------
 
@@ -1449,21 +1450,63 @@ fn encode_val(out: u8[>..]&, v: const u8[:]) { format_string(out, v); }
 fn encode_val(out: u8[>..]&, v: const u8[>..]&) { format_string(out, v[..]); }
 fn encode_val(out: u8[>..]&, v: const u8[]&) { format_string(out, v[..]); }
 
+pure inline fn struct_field_count<T>() -> i64 {
+    var n: i64 = 0;
+    const for <N, A> in fields<T> { n += 1; }
+    return n;
+}
+
+pure inline fn struct_field_index<T>(name: const u8[:]) -> i64 {
+    var i: i64 = 0;
+    const for <N, A> in fields<T> {
+        if name == N { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pure inline fn struct_req_mask64<T>() -> u64 {
+    var m: u64 = 0;
+    var i: i64 = 0;
+    const for <N, A> in fields<T> {
+        const if !has_default<A> {
+            if i < 64 { m |= (1 as u64) << (i as! u64); }
+        }
+        i += 1;
+    }
+    return m;
+}
+
+pure inline fn struct_has_extra_req<T>() -> bool {
+    var i: i64 = 0;
+    const for <N, A> in fields<T> {
+        const if !has_default<A> {
+            if i >= 64 { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Static-key JSON struct encoder (O(K) codegen, constant-folded under -O2/-O3).
 fn encode_fields<T>(out: u8[>..]&, v: const T&)
     #requires !holds_note<T, "secret">, "cannot JSON-serialize a value holding #secret"
 {
-    out.push('{');
-    var first = true;
+    if struct_field_count<T>() == 0 {
+        out.append("{}");
+        return;
+    }
+    var fi: i64 = 0;
     const for <N, F> in fields<T> {
-        if first {
-            out.push('"');
-            first = false;
+        if fi == 0 {
+            out.append("{\"");
         } else {
             out.append(",\"");
         }
         out.append(N);
         out.append("\":");
         encode_val(out, v.F);
+        fi += 1;
     }
     out.push('}');
 }
@@ -1694,61 +1737,89 @@ fn decode_array<E>(s: StrictJson&, v: E[>..]&) {
 fn decode_struct<T>(s: StrictJson&, v: T&) {
     var seen_mask: u64 = 0;
     var seen_extra: bool[>..] = [];
+    let small_struct = struct_field_count<T>() <= 64;
+    // O(1) compiler-emitted `switch(slen)` + byte-trie + `gs_pm_le64` key dispatch (zero linear scan).
     each_member_decoded(s.r) { key =>
-        var known = false;
-        var fi: i64 = 0;
-        const for <N, A> in fields<T> {
-            if !known && key.len == N.len && (N.len == 0 || key[0] == N[0]) && key == N {
-                known = true;
-                let dup = if fi < 64 {
-                    ((seen_mask >> (fi as! u64)) & 1) != 0
-                } else {
-                    (fi - 64) < seen_extra.len && seen_extra[fi - 64]
-                };
-                if s.strict && dup {
-                    strict_push_member(s, N);
-                    fail(s.r, "duplicate field");
-                    strict_pop(s);
-                } else {
-                    if fi < 64 {
-                        seen_mask |= (1 as u64) << (fi as! u64);
+        match key {
+            const for <N, A> in fields<T> {
+                N => {
+                    let fi = struct_field_index<T>(N);
+                    if small_struct {
+                        let bit: u64 = (1 as u64) << (fi as! u64);
+                        if s.strict && (seen_mask & bit) != 0 {
+                            strict_push_member(s, N);
+                            fail(s.r, "duplicate field");
+                            strict_pop(s);
+                        } else {
+                            seen_mask |= bit;
+                            strict_push_member(s, N);
+                            decode_val(s, v.A);
+                            strict_pop(s);
+                        }
                     } else {
-                        if seen_extra.len <= fi - 64 { seen_extra.resize(fi - 63, false); }
-                        seen_extra[fi - 64] = true;
+                        let dup = if fi < 64 {
+                            ((seen_mask >> (fi as! u64)) & 1) != 0
+                        } else {
+                            (fi - 64) < seen_extra.len && seen_extra[fi - 64]
+                        };
+                        if s.strict && dup {
+                            strict_push_member(s, N);
+                            fail(s.r, "duplicate field");
+                            strict_pop(s);
+                        } else {
+                            if fi < 64 {
+                                seen_mask |= (1 as u64) << (fi as! u64);
+                            } else {
+                                if seen_extra.len <= fi - 64 { seen_extra.resize(fi - 63, false); }
+                                seen_extra[fi - 64] = true;
+                            }
+                            strict_push_member(s, N);
+                            decode_val(s, v.A);
+                            strict_pop(s);
+                        }
                     }
-                    strict_push_member(s, N);
-                    decode_val(s, v.A);
-                    strict_pop(s);
-                }
-            }
-            fi += 1;
-        }
-        if !known {
-            if s.skip_unknown {
-                skip(s.r);
-            } else {
-                strict_push_member(s, key);
-                fail(s.r, "unknown field");
-                strict_pop(s);
-            }
-        }
-    };
-    if s.strict && s.r.error.len == 0 {
-        var fi: i64 = 0;
-        const for <N, A> in fields<T> {
-            const if !has_default<A> {
-                let was_seen = if fi < 64 {
-                    ((seen_mask >> (fi as! u64)) & 1) != 0
+                },
+            },
+            _ => {
+                if s.skip_unknown {
+                    skip(s.r);
                 } else {
-                    (fi - 64) < seen_extra.len && seen_extra[fi - 64]
-                };
-                if !was_seen && s.r.error.len == 0 {
-                    strict_push_member(s, N);
-                    fail(s.r, "missing required field");
+                    strict_push_member(s, key);
+                    fail(s.r, "unknown field");
                     strict_pop(s);
                 }
+            },
+        };
+    };
+    // Single-instruction `(seen_mask & REQ_MASK) != REQ_MASK` happy-path check!
+    if s.strict && s.r.error.len == 0 {
+        let req_m = struct_req_mask64<T>();
+        if (seen_mask & req_m) != req_m || struct_has_extra_req<T>() {
+            var fi: i64 = 0;
+            const for <N, A> in fields<T> {
+                const if !has_default<A> {
+                    if small_struct {
+                        let was_seen = ((seen_mask >> (fi as! u64)) & 1) != 0;
+                        if !was_seen && s.r.error.len == 0 {
+                            strict_push_member(s, N);
+                            fail(s.r, "missing required field");
+                            strict_pop(s);
+                        }
+                    } else {
+                        let was_seen = if fi < 64 {
+                            ((seen_mask >> (fi as! u64)) & 1) != 0
+                        } else {
+                            (fi - 64) < seen_extra.len && seen_extra[fi - 64]
+                        };
+                        if !was_seen && s.r.error.len == 0 {
+                            strict_push_member(s, N);
+                            fail(s.r, "missing required field");
+                            strict_pop(s);
+                        }
+                    }
+                }
+                fi += 1;
             }
-            fi += 1;
         }
     }
 }
@@ -1770,22 +1841,25 @@ fn decode_val<T>(s: StrictJson&, v: T&) {
             s.r.pos++;
         }
         var known = false;
-        const for <N, V> in variants<T> {
-            if !known && name.len == N.len && (N.len == 0 || name[0] == N[0]) && name == N {
-                known = true;
-                var has_fields = false;
-                const for <M, A> in fields<V> { has_fields = true; }
-                if unit && has_fields { fail(s.r, "a variant with fields is an object"); return; }
-                if !unit && !has_fields { fail(s.r, "unit variant must be a string"); return; }
-                var p = default<V>();
-                if !unit {
-                    strict_push_member(s, N);
-                    decode_struct(s, p);
-                    strict_pop(s);
-                }
-                if s.r.error.len == 0 { v = p; }
-            }
-        }
+        match name {
+            const for <N, V> in variants<T> {
+                N => {
+                    known = true;
+                    var has_fields = false;
+                    const for <M, A> in fields<V> { has_fields = true; }
+                    if unit && has_fields { fail(s.r, "a variant with fields is an object"); return; }
+                    if !unit && !has_fields { fail(s.r, "unit variant must be a string"); return; }
+                    var p = default<V>();
+                    if !unit {
+                        strict_push_member(s, N);
+                        decode_struct(s, p);
+                        strict_pop(s);
+                    }
+                    if s.r.error.len == 0 { v = p; }
+                },
+            },
+            _ => {},
+        };
         if !known { fail(s.r, "unknown variant"); return; }
         if !unit && s.r.error.len == 0 {
             if peek(s.r) == '}' { s.r.pos++; } else { fail(s.r, "expected '}'"); }
@@ -1795,11 +1869,21 @@ fn decode_val<T>(s: StrictJson&, v: T&) {
     }
 }
 
-// Decodes RFC 8259 JSON into `out` with strict required-field, duplicate-key, & unknown-key
-// enforcement by default (mutable string fields use `u8[>..]` since `u8[]` is frozen per §4.4).
-// Pass `strict = false` for partial updates onto pre-populated structs, or `skip_unknown = true`
-// to validate and skip unknown fields per RFC 8259.
+// Decodes RFC 8259 JSON into `out` with UTF-8 validation, strict required-field, duplicate-key, &
+// unknown-key enforcement by default (mutable string fields use `u8[>..]` since `u8[]` is frozen).
 fn decode<T>(text: const u8[:], out: T&, strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
+    if !valid_utf8(text) { return false, str("json: invalid UTF-8"); }
+    var s = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown };
+    decode_val(s, out);
+    if !finish(s.r) { return false, strict_error_msg(s); }
+    return true, [];
+}
+
+// Zero-rescan witness-gated decoder: skips duplicate `valid_utf8` scan when caller already holds
+// a 0-byte `http::ValidUtf8Witness` from `http::prove_utf8(text)`. Marked `trusted fn` because the
+// 0-byte witness is not slice-bound (tracked explicitly by `--verdict` / `--audit`).
+trusted fn decode_utf8<T>(text: const u8[:], _w: http::ValidUtf8Witness, out: T&,
+                          strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
     var s = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown };
     decode_val(s, out);
     if !finish(s.r) { return false, strict_error_msg(s); }

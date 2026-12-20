@@ -1064,15 +1064,22 @@ fn audit_coverage() {
     let edges = decl_call_edges();
     let nf = fns.len;
 
-    var is_route:   bool[>..] = [];
-    var is_mut:     bool[>..] = [];
-    var is_public:  bool[>..] = [];
-    var has_audit:  bool[>..] = [];
-    var is_exempt:  bool[>..] = [];
-    var is_sink:    bool[>..] = [];
+    var is_route:       bool[>..] = [];
+    var is_mut:         bool[>..] = [];
+    var is_public:      bool[>..] = [];
+    var is_shared_view: bool[>..] = [];
+    var sv_rec_off:     i64[>..]  = [];
+    var sv_rec_len:     i64[>..]  = [];
+    var sv_rec_pool:    u8[>..]   = [];
+    var has_audit:      bool[>..] = [];
+    var is_exempt:      bool[>..] = [];
+    var is_sink:        bool[>..] = [];
     is_route.resize(nf, false);
     is_mut.resize(nf, false);
     is_public.resize(nf, false);
+    is_shared_view.resize(nf, false);
+    sv_rec_off.resize(nf, 0);
+    sv_rec_len.resize(nf, 0);
     has_audit.resize(nf, false);
     is_exempt.resize(nf, false);
     is_sink.resize(nf, false);
@@ -1118,6 +1125,15 @@ fn audit_coverage() {
                 if !eq_ignore_ascii_case(sv, "GET") && !eq_ignore_ascii_case(sv, "HEAD") && !eq_ignore_ascii_case(sv, "OPTIONS") {
                     is_mut[i] = true;
                 }
+                if note_field_bool(pool, nfields[..], nv, "shared_view", false) {
+                    is_shared_view[i] = true;
+                    let rec_s = note_field_str(pool, nfields[..], nv, "record", "");
+                    if rec_s.len > 0 {
+                        sv_rec_off[i] = sv_rec_pool.len;
+                        sv_rec_len[i] = rec_s.len;
+                        sv_rec_pool.append(rec_s);
+                    }
+                }
             }
         }
     }
@@ -1132,7 +1148,7 @@ fn audit_coverage() {
         let ffile = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
         let fline = if i < locs.len { locs[i].line } else { fns[i].line };
 
-        if is_route[i] && !is_public[i] {
+        if is_route[i] {
             var has_viewer = false;
             for p in params {
                 if p.fn_ != i { continue; }
@@ -1141,7 +1157,43 @@ fn audit_coverage() {
                     break;
                 }
             }
-            if !has_viewer {
+            if is_shared_view[i] {
+                if is_mut[i] {
+                    check_error(ffile, fline,
+                                str("audit_coverage: shared_view route `", fname, "` cannot be mutating"));
+                }
+                if has_viewer {
+                    check_error(ffile, fline,
+                                str("audit_coverage: shared_view route `", fname,
+                                    "` must be viewer-independent (cannot accept `oidc::VerifiedViewer`)"));
+                }
+                // Fail-closed: `shared_view = true` may omit `VerifiedViewer` ONLY when explicitly `@public`
+                // OR backed by a unique `#policy` record whose `read` rule is viewer-independent!
+                if !is_public[i] {
+                    let rec = sv_rec_pool[sv_rec_off[i]..sv_rec_off[i] + sv_rec_len[i]];
+                    var pol_matches: i64 = 0;
+                    var pol_safe = false;
+                    if rec.len > 0 {
+                        for pn in notes {
+                            if decl_str(pool, pn.name) != "policy" { continue; }
+                            let pow = decl_str(pool, pn.owner);
+                            if pow == rec || base_name(pow) == rec {
+                                pol_matches += 1;
+                                let rarg, has_r = ct_note_arg(decl_str(pool, pn.args), "read");
+                                if has_r && (rarg == "allow" || rarg == "public" || rarg == "true" ||
+                                             rarg == "deny" || rarg == "none" || rarg == "false") {
+                                    pol_safe = true;
+                                }
+                            }
+                        }
+                    }
+                    if rec.len == 0 || pol_matches != 1 || !pol_safe {
+                        check_error(ffile, fline,
+                                    str("audit_coverage: shared_view route `", fname,
+                                        "` must be annotated @public or name a unique viewer-independent #policy record"));
+                    }
+                }
+            } else if !is_public[i] && !has_viewer {
                 check_error(ffile, fline,
                             str("audit_coverage: non-@public route `", fname,
                                 "` must accept `oidc::VerifiedViewer` (or be annotated @public)"));

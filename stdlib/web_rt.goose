@@ -949,6 +949,46 @@ fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     http::send_response(port, w, status, ctype, body, ctx.keep_alive);
 }
 
+#cold
+fn send_401_cold(ctx: Ctx&, port: linear http::ResponsePort) {
+    send_bytes(ctx, port, ctx.wbuf, 401, "text/plain", "unauthorized");
+}
+
+// On-demand HTTP/1.1 `X-Gfork-LSN` request header parser for authenticated RYW routes (0 cost on 1/3-param routes).
+// Pipelining-safe: slices from current request's `ctx.m_off`, skips request line, and rejects trailing garbage.
+fn req_gfork_lsn(ctx: const Ctx&) -> u64 {
+    if ctx.is_h2 || ctx.rbuf.len == 0 || ctx.m_off < 0 || ctx.m_off >= ctx.rbuf.len { return 0; }
+    let req = ctx.rbuf[ctx.m_off..];
+    let hdr_end = find_bytes(req, "\r\n\r\n");
+    let lim = if hdr_end >= 0 { hdr_end } else { req.len };
+    let first_nl = find_bytes(req[..lim], "\r\n");
+    if first_nl < 0 { return 0; }
+    var p: i64 = first_nl + 2;
+    while p < lim {
+        var e = p;
+        while e < lim && req[e] != '\r' && req[e] != '\n' { e += 1; }
+        if e - p > 12 && eq_ignore_ascii_case(req[p..p + 12], "x-gfork-lsn:") {
+            var q = p + 12;
+            while q < e && (req[q] == ' ' || req[q] == '\t') { q += 1; }
+            var acc: u64 = 0;
+            var digs: i64 = 0;
+            while q < e && req[q] >= '0' && req[q] <= '9' {
+                let d = (req[q] - '0') as u64;
+                if acc > (18446744073709551615 - d) / 10 { return 0; }
+                acc = acc * 10 + d;
+                digs += 1;
+                q += 1;
+            }
+            while q < e && (req[q] == ' ' || req[q] == '\t') { q += 1; }
+            if digs > 0 && q == e { return acc; }
+            return 0;
+        }
+        p = e + 1;
+        if p < lim && req[p] == '\n' { p += 1; }
+    }
+    return 0;
+}
+
 // Built-in production liveness/readiness probes (`/healthz`, `/readyz`), `/quit` & 404 fallback.
 #cold
 fn dispatch_builtin_fallback(ctx: Ctx&, port: linear http::ResponsePort, path: const u8[:]) {
