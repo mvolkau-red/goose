@@ -2473,12 +2473,43 @@ static string ManPage() {
 
 int Main(int argc, char **argv);
 
+// Step 42-0 (G6): Exact runtime trap symbol detector covering ALL 14 `GS_NORETURN` trap symbols
+// from `src/runtime/runtime.h:305-336` (plus legacy aliases), stripping leading `_`/`@`/`+`.
+static bool IsRuntimeTrapSym(string_view raw) {
+    if (auto pl = raw.find('+'); pl != string_view::npos) raw = raw.substr(0, pl);
+    if (auto at = raw.find('@'); at != string_view::npos) raw = raw.substr(0, at);
+    while (!raw.empty() && raw[0] == '_') raw.remove_prefix(1);
+    return raw == "gs_panic" || raw == "gs_abort" || raw == "gs_abort_loc" || raw == "gs_abort_msg" ||
+           raw == "gs_stack_overflow" || raw == "gs_idxfail" || raw == "gs_idxfail_at" ||
+           raw == "gs_divfail" || raw == "gs_divovf" || raw == "gs_ovf" || raw == "gs_ovf_neg" ||
+           raw == "gs_asfail_i" || raw == "gs_asfail_u" || raw == "gs_asfail_f" ||
+           raw == "gs_slicefail" || raw == "gs_contractfail" || raw == "gs_divzero";
+}
+
+static bool InsnIsRuntimeTrap(string_view insn) {
+    auto sp = insn.find_first_of(" \t");
+    string_view mn = sp == string_view::npos ? insn : insn.substr(0, sp);
+    if (mn == "ud2" || mn == "brk") return true;
+    auto lt = insn.find('<');
+    auto gt = lt == string_view::npos ? string_view::npos : insn.find('>', lt + 1);
+    if (lt != string_view::npos && gt != string_view::npos)
+        return IsRuntimeTrapSym(insn.substr(lt + 1, gt - lt - 1));
+    return false;
+}
+
 static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
-    string file, fn_filter, cpu, cc, stdlib, ct_mode, opt_remarks_flt;
-    bool use_mca = false, opt_remarks = false, verbose = false;
+    string file, fn_filter, cpu, cc, stdlib, ct_mode, opt_remarks_flt, fmt = "text";
+    bool use_mca = false, opt_remarks = false, verbose = false, verify_gates = false;
     for (int i = firstarg; i < argc; i++) {
         string a = argv[i];
         if (a == "--mca") use_mca = true;
+        else if (a == "--verify-gates") verify_gates = true;
+        else if (a == "--json") fmt = "json";
+        else if (a.rfind("--format=", 0) == 0) fmt = a.substr(9);
+        else if (a == "--format") {
+            if (i + 1 >= argc) { fprintf(stderr, "error: goose asm: --format requires text|json\n"); return 2; }
+            fmt = argv[++i];
+        }
         else if (a == "--opt-remarks") opt_remarks = true;
         else if (a.rfind("--opt-remarks=", 0) == 0) {
             opt_remarks = true;
@@ -2513,14 +2544,82 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         fprintf(stderr, "error: goose asm: --ct must be `strict` or `loop`, got `%s`\n", ct_mode.c_str());
         return 2;
     }
-    if (file.empty() || fn_filter.empty()) {
-        fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] [--ct=strict|loop] <file.goose> <Fn>\n");
+    if (fmt != "text" && fmt != "json") {
+        fprintf(stderr, "error: goose asm: --format must be `text` or `json`, got `%s`\n", fmt.c_str());
+        return 2;
+    }
+    if (file.empty() || (!verify_gates && fn_filter.empty())) {
+        fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] [--ct=strict|loop] [--verify-gates] [--format=text|json] <file.goose> [Fn]\n");
         return 1;
     }
     file = ResolveGooseStem(file);
     if (!FileExists(file)) {
         fprintf(stderr, "error: goose asm: file not found: %s\n", file.c_str());
         return 2;
+    }
+    struct GateTarget {
+        string qname, mangled;
+        bool is_checkfree = false, is_ct = false, is_secret = false;
+    };
+    vector<GateTarget> gate_targets;
+    if (verify_gates) {
+        try {
+            Ast gast;
+            auto sdirs = StdlibDirs(stdlib, exe);
+            ParseProgram(gast, file, sdirs, DirOf(exe));
+            set<string> secret_types;
+            for (auto st : gast.structs)
+                if (st) for (auto &nt : st->notes) if (nt.name == "secret") { secret_types.insert(string(st->name)); secret_types.insert(string(st->qname)); }
+            for (auto en : gast.enums)
+                if (en) for (auto &nt : en->notes) if (nt.name == "secret") { secret_types.insert(string(en->name)); secret_types.insert(string(en->qname)); }
+            auto type_has_secret = [&](TypeExpr *t) {
+                if (!t || secret_types.empty()) return false;
+                string ts; t->Dump(ts);
+                auto is_id = [](char ch) {
+                    return isalnum((unsigned char)ch) || ch == '_' || ch == ':';
+                };
+                for (auto &sn : secret_types) {
+                    for (size_t pos = 0; (pos = ts.find(sn, pos)) != string::npos; pos += sn.size()) {
+                        bool lok = (pos == 0 || !is_id(ts[pos - 1]));
+                        bool rok = (pos + sn.size() == ts.size() || !is_id(ts[pos + sn.size()]));
+                        if (lok && rok) return true;
+                    }
+                }
+                return false;
+            };
+            for (auto sf : gast.functions) {
+                if (!sf || sf->isextern || sf->isnested || gast.StdlibFile(sf->line.fileidx)) continue;
+                bool is_cf = sf->checkfree;
+                bool is_ct = false, is_sec = false;
+                for (auto &nt : sf->notes) {
+                    if (nt.name == "constant_time") is_ct = true;
+                    if (nt.name == "secret") is_sec = true;
+                }
+                for (auto &pm : sf->params) if (type_has_secret(pm.type)) is_sec = true;
+                for (auto rt : sf->rets) if (type_has_secret(rt)) is_sec = true;
+                if (!is_cf && !is_ct && !is_sec) continue;
+                if (!fn_filter.empty() && sf->name != fn_filter && sf->qname != fn_filter) continue;
+                string mg;
+                for (size_t k = 0; k < sf->qname.size(); k++) {
+                    if (sf->qname[k] == ':' && k + 1 < sf->qname.size() && sf->qname[k + 1] == ':') { mg += '_'; k++; }
+                    else mg += sf->qname[k];
+                }
+                gate_targets.push_back({ string(sf->qname), mg, is_cf, is_ct, is_sec });
+            }
+        } catch (CompileError &e) {
+            fprintf(stderr, "error: goose asm --verify-gates: parse failed: %s\n", e.msg.c_str());
+            return 1;
+        }
+        if (gate_targets.empty()) {
+            if (fmt == "json") {
+                printf("{\"schema\":\"gfork.asm_gates.v1\",\"file\":%s,\"verdict\":\"PASS\","
+                       "\"checked\":0,\"passed\":0,\"failed\":0,\"gates\":[]}\n",
+                       JsonQ(file).c_str());
+            } else {
+                printf("; [goose asm --verify-gates] %s: PASS (checked=0 passed=0 failed=0)\n", file.c_str());
+            }
+            return 0;
+        }
     }
     auto work = cat(GooseHome(), "/asm/", PathStem(file), "_", RandomHex16());
     std::error_code ec;
@@ -2539,6 +2638,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         auto bin = cat(work, "/", PathStem(file));
     #endif
     vector<string> bcmd = { exe, "build", "--release", "--no-shards", "-o", bin };
+    if (verify_gates) { bcmd.push_back("-D"); bcmd.push_back("GS_KEEP_VERIFIED_SYMS=1"); }
     if (!cpu.empty()) bcmd.push_back(cat("--cpu=", cpu));
     if (!cc.empty()) { bcmd.push_back("--cc"); bcmd.push_back(cc); }
     if (!stdlib.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlib); }
@@ -2591,25 +2691,26 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     unordered_map<string, SymBlock> all_syms;
     SymBlock cur;
     bool in_sym = false;
+    auto is_goose_exact = [&](string_view cand, const string &f) -> bool {
+        if (cand.size() > 1 && cand[0] == '_') cand.remove_prefix(1);
+        if (cand == f || cand == cat("gs_", f)) return true;
+        if (cand.size() >= f.size() + 2 && cand.substr(0, f.size()) == f &&
+            cand[f.size()] == '_' && cand[f.size() + 1] == 'g') {
+            size_t after = f.size() + 2;
+            if (after == cand.size() || isdigit((unsigned char)cand[after]) ||
+                cand[after] == '_' || cand[after] == '.')
+                return true;
+        }
+        return false;
+    };
     auto flush_sym = [&] {
         if (!in_sym) return;
         string_view norm = cur.sym;
         if (norm.size() > 1 && norm[0] == '_') norm.remove_prefix(1);
-        auto is_goose_exact = [&](string_view cand, const string &f) {
-            if (cand == f || cand == cat("gs_", f)) return true;
-            if (cand.size() >= f.size() + 2 && cand.substr(0, f.size()) == f &&
-                cand[f.size()] == '_' && cand[f.size() + 1] == 'g') {
-                size_t after = f.size() + 2;
-                if (after == cand.size() || isdigit((unsigned char)cand[after]) ||
-                    cand[after] == '_' || cand[after] == '.')
-                    return true;
-            }
-            return false;
-        };
-        bool exact = is_goose_exact(norm, fn_filter) || is_goose_exact(norm, mangled_filter);
-        bool matched = exact || norm.find(fn_filter) != string_view::npos ||
-                       norm.find(mangled_filter) != string_view::npos;
-        if (!ct_mode.empty()) all_syms[cur.sym] = cur;
+        bool exact = !fn_filter.empty() && (is_goose_exact(norm, fn_filter) || is_goose_exact(norm, mangled_filter));
+        bool matched = !fn_filter.empty() && (exact || norm.find(fn_filter) != string_view::npos ||
+                       norm.find(mangled_filter) != string_view::npos);
+        if (!ct_mode.empty() || verify_gates) all_syms[cur.sym] = cur;
         if (matched) {
             cur.exact = exact;
             matches.push_back(std::move(cur));
@@ -2637,6 +2738,384 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         }
     }
     flush_sym();
+    // Shared binary constant-time verifier (Stage 37A + Step 42-0 G6) over matched symbol(s)
+    // and any local callees reached via direct `call`/`jmp`/`bl`/`b`.
+    auto run_ct_check = [&](const vector<string> &roots, const string &mode,
+                            size_t &ct_insns, size_t &ct_callees, vector<string> &ct_violations) {
+        auto parse_hex = [](string_view sv, uint64_t &out) -> bool {
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+            if (sv.size() >= 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) sv.remove_prefix(2);
+            if (sv.empty() || !isxdigit((unsigned char)sv[0])) return false;
+            uint64_t v = 0;
+            size_t n = 0;
+            while (n < sv.size() && isxdigit((unsigned char)sv[n])) {
+                char ch = sv[n++];
+                uint64_t d = ch <= '9' ? (uint64_t)(ch - '0') : (uint64_t)((ch | 0x20) - 'a' + 10);
+                v = (v << 4) | d;
+            }
+            out = v;
+            return n > 0;
+        };
+        auto is_forbidden_div = [](string_view mn) -> bool {
+            return mn == "div" || mn == "idiv" || mn == "udiv" || mn == "sdiv" ||
+                   mn == "fdiv" || mn == "fdivp" || mn == "fdivr" || mn == "fdivrp" ||
+                   mn == "divss" || mn == "divsd" || mn == "divps" || mn == "divpd" ||
+                   mn == "vdivss" || mn == "vdivsd" || mn == "vdivps" || mn == "vdivpd" ||
+                   mn == "fsqrt" || mn == "sqrtss" || mn == "sqrtsd" || mn == "sqrtps" || mn == "sqrtpd" ||
+                   mn == "vsqrtss" || mn == "vsqrtsd" || mn == "vsqrtps" || mn == "vsqrtpd";
+        };
+        auto is_cond_branch = [&](string_view mn) -> bool {
+            if (is_x86) return !mn.empty() && mn[0] == 'j' && mn != "jmp" && mn != "jmpq";
+            return mn.rfind("b.", 0) == 0 || mn == "cbz" || mn == "cbnz" || mn == "tbz" || mn == "tbnz";
+        };
+        vector<string> queue;
+        unordered_set<string> visited;
+        for (auto &rs : roots)
+            if (visited.insert(rs).second) queue.push_back(rs);
+        size_t n_roots = queue.size();
+        auto parse_branch_target = [&](string_view ops, uint64_t &out) -> bool {
+            if (!is_x86) {
+                auto comma = ops.rfind(',');
+                if (comma != string_view::npos) ops.remove_prefix(comma + 1);
+            }
+            return parse_hex(ops, out);
+        };
+        auto is_direct_hex_token = [&](string_view ops) -> bool {
+            while (!ops.empty() && (ops.front() == ' ' || ops.front() == '\t')) ops.remove_prefix(1);
+            auto end = ops.find_first_of(" \t<");
+            auto tok = end == string_view::npos ? ops : ops.substr(0, end);
+            if (tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) tok.remove_prefix(2);
+            if (tok.empty()) return false;
+            for (char ch : tok) if (!isxdigit((unsigned char)ch)) return false;
+            return true;
+        };
+        auto is_export_refused_cold_at = [&](string_view sym, uint64_t tgt) -> bool {
+            auto itc = all_syms.find(string(sym));
+            if (itc == all_syms.end()) return false;
+            const auto &clines = itc->second.lines;
+            for (size_t i = 0; i < clines.size(); i++) {
+                auto colon = clines[i].find(':');
+                if (colon == string::npos) continue;
+                uint64_t a = 0;
+                if (!parse_hex(string_view(clines[i]).substr(0, colon), a) || a != tgt) continue;
+                for (size_t step = 0; step <= 3 && i + step < clines.size(); step++) {
+                    const auto &cl = clines[i + step];
+                    if (cl.find("<gs_export_refused") != string::npos) return true;
+                    auto c2 = cl.find(':');
+                    if (c2 == string::npos) return false;
+                    auto r = string_view(cl).substr(c2 + 1);
+                    auto f = r.find_first_not_of(" \t");
+                    if (f == string_view::npos) return false;
+                    r.remove_prefix(f);
+                    auto sp = r.find_first_of(" \t");
+                    string pm(sp == string_view::npos ? r : r.substr(0, sp));
+                    for (char &ch : pm) ch = (char)tolower((unsigned char)ch);
+                    if (pm != "lea" && pm != "mov" && pm != "adrp" && pm != "add" && pm != "endbr64")
+                        return false;
+                }
+                return false;
+            }
+            return false;
+        };
+        for (size_t qi = 0; qi < queue.size(); qi++) {
+            auto it = all_syms.find(queue[qi]);
+            if (it == all_syms.end()) continue;
+            if (qi >= n_roots) ct_callees++;
+            const auto &sb = it->second;
+            struct ParsedInsn { uint64_t addr; string mn; string ops; string raw; };
+            vector<ParsedInsn> pin;
+            vector<pair<uint64_t, uint64_t>> loops;
+            for (auto &l : sb.lines) {
+                auto colon = l.find(':');
+                if (colon == string::npos) continue;
+                uint64_t addr = 0;
+                if (!parse_hex(string_view(l).substr(0, colon), addr)) continue;
+                auto rest = string_view(l).substr(colon + 1);
+                auto first = rest.find_first_not_of(" \t");
+                if (first == string_view::npos) continue;
+                rest.remove_prefix(first);
+                if (rest.empty() || rest[0] == ';' || rest[0] == '.') continue;
+                string mn;
+                for (;;) {
+                    auto sp = rest.find_first_of(" \t");
+                    auto tok = sp == string_view::npos ? rest : rest.substr(0, sp);
+                    if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
+                        tok == "notrack" || tok == "cs" || tok == "ds" || tok == "data16" || tok == "lock") {
+                        if (sp == string_view::npos) { rest = {}; break; }
+                        rest.remove_prefix(sp);
+                        auto n2 = rest.find_first_not_of(" \t");
+                        if (n2 == string_view::npos) { rest = {}; break; }
+                        rest.remove_prefix(n2);
+                        continue;
+                    }
+                    mn = string(tok);
+                    rest = sp == string_view::npos ? string_view() : rest.substr(sp);
+                    auto n2 = rest.find_first_not_of(" \t");
+                    if (n2 != string_view::npos) rest.remove_prefix(n2);
+                    else rest = {};
+                    break;
+                }
+                if (mn.empty()) continue;
+                for (char &ch : mn) ch = (char)tolower((unsigned char)ch);
+                pin.push_back({ addr, mn, string(rest), l });
+                bool is_uncond_jmp = is_x86 ? (mn == "jmp" || mn == "jmpq") : (mn == "b");
+                if (is_cond_branch(mn) || is_uncond_jmp) {
+                    uint64_t tgt = 0;
+                    if (parse_branch_target(rest, tgt) && tgt <= addr) {
+                        bool other_sym = false;
+                        auto lt = rest.find('<');
+                        auto gt = lt == string_view::npos ? string_view::npos : rest.find('>', lt + 1);
+                        if (lt != string_view::npos && gt != string_view::npos) {
+                            auto ts = rest.substr(lt + 1, gt - lt - 1);
+                            if (auto pl = ts.find('+'); pl != string_view::npos) ts = ts.substr(0, pl);
+                            if (auto at = ts.find('@'); at != string_view::npos) ts = ts.substr(0, at);
+                            if (ts != sb.sym) other_sym = true;
+                        }
+                        if (!other_sym) loops.push_back({ tgt, addr });
+                    }
+                }
+            }
+            uint64_t export_refused_block = UINT64_MAX;
+            for (size_t pi = 0; pi < pin.size(); pi++) {
+                if (pin[pi].ops.find("<gs_export_refused") != string::npos) {
+                    size_t start = pi;
+                    for (int step = 0; step < 3 && start > 0; step++) {
+                        const auto &pm = pin[start - 1].mn;
+                        if (pm == "lea" || pm == "adrp" || pm == "add" || pm == "mov") start--;
+                        else break;
+                    }
+                    export_refused_block = pin[start].addr;
+                    break;
+                }
+            }
+            auto insn_idx_at = [&](uint64_t a) -> int {
+                for (size_t k = 0; k < pin.size(); k++) if (pin[k].addr == a) return (int)k;
+                return -1;
+            };
+            for (auto &pi : pin) {
+                ct_insns++;
+                if (is_forbidden_div(pi.mn)) {
+                    ct_violations.push_back(cat(sb.sym, ": forbidden variable-latency op: ", pi.raw));
+                    continue;
+                }
+                if (pi.mn == "ud2" || pi.mn == "brk") {
+                    ct_violations.push_back(cat(sb.sym, ": forbidden trap instruction: ", pi.raw));
+                    continue;
+                }
+                bool is_call = is_x86 ? (pi.mn == "call" || pi.mn == "callq") : (pi.mn == "bl" || pi.mn == "blr");
+                bool is_jmp  = is_x86 ? (pi.mn == "jmp"  || pi.mn == "jmpq")  : (pi.mn == "b"  || pi.mn == "br");
+                if (is_call || is_jmp) {
+                    auto lt = pi.ops.find('<');
+                    auto gt = lt == string::npos ? string::npos : pi.ops.find('>', lt + 1);
+                    if (pi.mn == "br" || pi.mn == "blr" ||
+                        pi.ops.find('[') != string::npos || pi.ops.find('*') != string::npos ||
+                        pi.ops.find("ptr") != string::npos || !is_direct_hex_token(pi.ops)) {
+                        ct_violations.push_back(cat(sb.sym, ": forbidden indirect branch/call: ", pi.raw));
+                        continue;
+                    }
+                    if (lt != string::npos && gt != string::npos) {
+                        string target_sym = pi.ops.substr(lt + 1, gt - lt - 1);
+                        if (auto pl = target_sym.find('+'); pl != string::npos) target_sym.resize(pl);
+                        if (auto at = target_sym.find('@'); at != string::npos) target_sym.resize(at);
+                        if (target_sym == sb.sym) continue;
+                        if (IsRuntimeTrapSym(target_sym)) {
+                            ct_violations.push_back(cat(sb.sym, ": forbidden trap call: ", pi.raw));
+                            continue;
+                        }
+                        bool allowed_rt = (target_sym == "__stack_chk_fail" ||
+                                           target_sym == "___chkstk_ms" ||
+                                           target_sym == "__chkstk" ||
+                                           target_sym == "gs_export_refused");
+                        if (allowed_rt) continue;
+                        if (all_syms.count(target_sym)) {
+                            if (visited.insert(target_sym).second) queue.push_back(target_sym);
+                        } else {
+                            ct_violations.push_back(cat(sb.sym, ": forbidden external/unaudited call: ", pi.raw));
+                        }
+                    } else if (is_call) {
+                        ct_violations.push_back(cat(sb.sym, ": forbidden unaudited call: ", pi.raw));
+                    }
+                    continue;
+                }
+                if (is_cond_branch(pi.mn)) {
+                    uint64_t tgt = 0;
+                    bool has_tgt = parse_branch_target(pi.ops, tgt);
+                    if (has_tgt && export_refused_block != UINT64_MAX && tgt == export_refused_block)
+                        continue;
+                    if (has_tgt) {
+                        auto lt = pi.ops.find('<');
+                        auto gt = lt == string::npos ? string::npos : pi.ops.find('>', lt + 1);
+                        if (lt != string::npos && gt != string::npos) {
+                            string tsym = pi.ops.substr(lt + 1, gt - lt - 1);
+                            if (auto pl = tsym.find('+'); pl != string::npos) tsym.resize(pl);
+                            if (tsym.find(".cold") != string::npos && is_export_refused_cold_at(tsym, tgt))
+                                continue;
+                        }
+                    }
+                    if (mode == "strict") {
+                        ct_violations.push_back(cat(sb.sym, ": forbidden branch in --ct=strict: ", pi.raw));
+                    } else {
+                        if (pi.ops.find("__stack_chk_fail") != string::npos) continue;
+                        if (has_tgt && tgt <= pi.addr) continue;
+                        bool inside_loop = false;
+                        for (auto &[lh, lb] : loops) {
+                            if (pi.addr >= lh && pi.addr <= lb) { inside_loop = true; break; }
+                        }
+                        bool allowed_loop_guard = false;
+                        if (has_tgt && !inside_loop && !loops.empty()) {
+                            bool tgt_in_loop = false;
+                            for (auto &[lh, lb] : loops) {
+                                if (tgt > lh && tgt <= lb) { tgt_in_loop = true; break; }
+                            }
+                            if (!tgt_in_loop) {
+                                int ti = insn_idx_at(tgt);
+                                bool prev_is_uncond_jmp = ti > 0 && (pin[ti - 1].mn == "jmp" ||
+                                    pin[ti - 1].mn == "jmpq" || pin[ti - 1].mn == "b" ||
+                                    pin[ti - 1].mn == "ret" || pin[ti - 1].mn == "retq");
+                                for (auto &[lh, lb] : loops) {
+                                    if (pi.addr < lh && (tgt == lh || tgt > lb || (tgt < lh && prev_is_uncond_jmp))) {
+                                        allowed_loop_guard = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (inside_loop || !allowed_loop_guard) {
+                            ct_violations.push_back(cat(sb.sym, ": forbidden branch in --ct=loop: ", pi.raw));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    auto count_sym_traps_transitive = [&](const vector<string> &roots, size_t &insns_out) -> size_t {
+        size_t traps = 0;
+        vector<string> q = roots;
+        unordered_set<string> vis(roots.begin(), roots.end());
+        for (size_t qi = 0; qi < q.size(); qi++) {
+            auto it = all_syms.find(q[qi]);
+            if (it == all_syms.end()) continue;
+            const auto &sb = it->second;
+            for (auto &l : sb.lines) {
+                auto colon = l.find(':');
+                if (colon == string::npos) continue;
+                auto rest = string_view(l).substr(colon + 1);
+                auto first = rest.find_first_not_of(" \t");
+                if (first == string_view::npos) continue;
+                auto insn = rest.substr(first);
+                if (insn.empty() || insn[0] == ';' || insn[0] == '.') continue;
+                insns_out++;
+                if (InsnIsRuntimeTrap(insn)) { traps++; continue; }
+                // Strip x86 prefix words (`rep*`, `bnd`, `notrack`, `cs`, `ds`, `data16`, `lock`).
+                string mn;
+                string_view ops = insn;
+                for (;;) {
+                    auto sp = ops.find_first_of(" \t");
+                    auto tok = sp == string_view::npos ? ops : ops.substr(0, sp);
+                    if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
+                        tok == "notrack" || tok == "cs" || tok == "ds" || tok == "data16" || tok == "lock") {
+                        if (sp == string_view::npos) { ops = {}; break; }
+                        ops.remove_prefix(sp);
+                        auto n2 = ops.find_first_not_of(" \t");
+                        if (n2 == string_view::npos) { ops = {}; break; }
+                        ops.remove_prefix(n2);
+                        continue;
+                    }
+                    mn = string(tok);
+                    ops = sp == string_view::npos ? string_view() : ops.substr(sp + 1);
+                    break;
+                }
+                for (char &ch : mn) ch = (char)tolower((unsigned char)ch);
+                // Follow calls, tail jumps, AND conditional jumps to split `.cold` trap stubs in `all_syms`.
+                bool is_branch_or_call = is_x86
+                    ? (mn == "call" || mn == "callq" || (!mn.empty() && mn[0] == 'j'))
+                    : (mn == "bl" || mn == "b" || mn.rfind("b.", 0) == 0 ||
+                       mn == "cbz" || mn == "cbnz" || mn == "tbz" || mn == "tbnz");
+                if (is_branch_or_call && !ops.empty()) {
+                    auto lt = ops.find('<');
+                    auto gtp = lt == string_view::npos ? string_view::npos : ops.find('>', lt + 1);
+                    if (lt != string_view::npos && gtp != string_view::npos) {
+                        string ts(ops.substr(lt + 1, gtp - lt - 1));
+                        if (auto pl = ts.find('+'); pl != string::npos) ts.resize(pl);
+                        if (auto at = ts.find('@'); at != string::npos) ts.resize(at);
+                        if (ts != sb.sym && all_syms.count(ts) && vis.insert(ts).second) q.push_back(ts);
+                    }
+                }
+            }
+        }
+        return traps;
+    };
+    if (verify_gates) {
+        struct GateRes {
+            string qname, status, detail;
+            bool is_cf = false, is_ct = false, is_sec = false;
+            size_t syms = 0, insns = 0, traps = 0, ct_viols = 0;
+        };
+        vector<GateRes> gres;
+        size_t n_checked = 0, n_passed = 0, n_failed = 0;
+        string eff_ct = ct_mode.empty() ? "loop" : ct_mode;
+        for (auto &gt : gate_targets) {
+            GateRes gr;
+            gr.qname = gt.qname;
+            gr.is_cf = gt.is_checkfree; gr.is_ct = gt.is_ct; gr.is_sec = gt.is_secret;
+            vector<string> syms;
+            for (auto &[sname, sb] : all_syms) {
+                if (is_goose_exact(sname, gt.qname) || is_goose_exact(sname, gt.mangled))
+                    syms.push_back(sname);
+            }
+            std::sort(syms.begin(), syms.end());
+            gr.syms = syms.size();
+            if (syms.empty()) {
+                gr.status = "SKIP_DEAD";
+                gr.detail = "uncalled/dead-stripped from binary";
+                gres.push_back(std::move(gr));
+                continue;
+            }
+            n_checked++;
+            gr.traps = count_sym_traps_transitive(syms, gr.insns);
+            if (gt.is_ct) {
+                size_t ct_insns = 0, ct_callees = 0;
+                vector<string> ct_viols;
+                run_ct_check(syms, eff_ct, ct_insns, ct_callees, ct_viols);
+                gr.ct_viols = ct_viols.size();
+                if (!ct_viols.empty() && gr.detail.empty()) gr.detail = ct_viols[0];
+            }
+            bool ok = (gr.traps == 0) && (gr.ct_viols == 0);
+            if (ok) {
+                gr.status = "PASS";
+                n_passed++;
+            } else {
+                gr.status = "FAIL";
+                if (gr.detail.empty()) gr.detail = cat(gr.traps, " trap call(s) survived post-codegen");
+                n_failed++;
+            }
+            gres.push_back(std::move(gr));
+        }
+        bool overall = (n_failed == 0);
+        if (fmt == "json") {
+            printf("{\"schema\":\"gfork.asm_gates.v1\",\"file\":%s,\"verdict\":\"%s\","
+                   "\"checked\":%zu,\"passed\":%zu,\"failed\":%zu,\"gates\":[",
+                   JsonQ(file).c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed);
+            for (size_t gi = 0; gi < gres.size(); gi++) {
+                auto &g = gres[gi];
+                printf("%s{\"fn\":%s,\"checkfree\":%s,\"constant_time\":%s,\"secret\":%s,"
+                       "\"status\":%s,\"syms\":%zu,\"insns\":%zu,\"traps\":%zu,\"ct_violations\":%zu,\"detail\":%s}",
+                       gi ? "," : "", JsonQ(g.qname).c_str(),
+                       g.is_cf ? "true" : "false", g.is_ct ? "true" : "false", g.is_sec ? "true" : "false",
+                       JsonQ(g.status).c_str(), g.syms, g.insns, g.traps, g.ct_viols, JsonQ(g.detail).c_str());
+            }
+            printf("]}\n");
+        } else {
+            printf("; [goose asm --verify-gates] %s: %s (checked=%zu passed=%zu failed=%zu)\n",
+                   file.c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed);
+            for (auto &g : gres) {
+                printf("  [%s] %s (insns=%zu traps=%zu ct_viols=%zu%s%s)\n",
+                       g.status.c_str(), g.qname.c_str(), g.insns, g.traps, g.ct_viols,
+                       g.detail.empty() ? "" : " - ", g.detail.c_str());
+            }
+        }
+        return overall ? 0 : 1;
+    }
     if (matches.empty()) {
         fprintf(stderr, "error: goose asm: no symbol matching `%s` found in %s (may have been inlined, dead-stripped, or built with MSVC cl.exe without symbols)\n",
                 fn_filter.c_str(), file.c_str());
@@ -2681,8 +3160,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             if (insn.find("cmov") != string::npos || (!is_x86 && insn.find("csel") != string::npos)) cmov_ops++;
             if (insn.find("[rsp") != string::npos || insn.find("[rbp") != string::npos ||
                 (!is_x86 && insn.find("[sp") != string::npos)) stack_ops++;
-            if (insn.find("gs_idxfail") != string::npos || insn.find("gs_abort") != string::npos ||
-                insn.find("gs_slicefail") != string::npos || insn.find("gs_contractfail") != string::npos)
+            if (InsnIsRuntimeTrap(insn))
                 trap_calls++;
             auto clean = insn;
             if (insn.find("<gs_mca_begin") != string::npos || insn.find("<_gs_mca_begin") != string::npos) {
@@ -2702,267 +3180,14 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
            total_insns, simd_ops, cmov_ops, stack_ops, trap_calls);
     if (!ct_mode.empty()) {
-        // Stage 37A: Binary constant-time audit (--ct=strict|loop) over matched symbol(s)
-        // and any local callees reached via direct `call`/`bl`.
-        auto parse_hex = [](string_view sv, uint64_t &out) -> bool {
-            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-            if (sv.size() >= 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) sv.remove_prefix(2);
-            if (sv.empty() || !isxdigit((unsigned char)sv[0])) return false;
-            uint64_t v = 0;
-            size_t n = 0;
-            while (n < sv.size() && isxdigit((unsigned char)sv[n])) {
-                char ch = sv[n++];
-                uint64_t d = ch <= '9' ? (uint64_t)(ch - '0') : (uint64_t)((ch | 0x20) - 'a' + 10);
-                v = (v << 4) | d;
-            }
-            out = v;
-            return n > 0;
-        };
-        auto is_forbidden_div = [](string_view mn) -> bool {
-            return mn == "div" || mn == "idiv" || mn == "udiv" || mn == "sdiv" ||
-                   mn == "fdiv" || mn == "fdivp" || mn == "fdivr" || mn == "fdivrp" ||
-                   mn == "divss" || mn == "divsd" || mn == "divps" || mn == "divpd" ||
-                   mn == "vdivss" || mn == "vdivsd" || mn == "vdivps" || mn == "vdivpd" ||
-                   mn == "fsqrt" || mn == "sqrtss" || mn == "sqrtsd" || mn == "sqrtps" || mn == "sqrtpd" ||
-                   mn == "vsqrtss" || mn == "vsqrtsd" || mn == "vsqrtps" || mn == "vsqrtpd";
-        };
-        auto is_cond_branch = [&](string_view mn) -> bool {
-            if (is_x86) return !mn.empty() && mn[0] == 'j' && mn != "jmp" && mn != "jmpq";
-            return mn.rfind("b.", 0) == 0 || mn == "cbz" || mn == "cbnz" || mn == "tbz" || mn == "tbnz";
-        };
-        vector<string> queue;
-        unordered_set<string> visited;
+        vector<string> ct_roots;
         for (auto &m : matches) {
             if (any_exact && !m.exact) continue;
-            if (visited.insert(m.sym).second) queue.push_back(m.sym);
+            ct_roots.push_back(m.sym);
         }
-        size_t n_roots = queue.size();
         size_t ct_insns = 0, ct_callees = 0;
         vector<string> ct_violations;
-        auto parse_branch_target = [&](string_view ops, uint64_t &out) -> bool {
-            if (!is_x86) {
-                auto comma = ops.rfind(',');
-                if (comma != string_view::npos) ops.remove_prefix(comma + 1);
-            }
-            return parse_hex(ops, out);
-        };
-        auto is_direct_hex_token = [&](string_view ops) -> bool {
-            while (!ops.empty() && (ops.front() == ' ' || ops.front() == '\t')) ops.remove_prefix(1);
-            auto end = ops.find_first_of(" \t<");
-            auto tok = end == string_view::npos ? ops : ops.substr(0, end);
-            if (tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) tok.remove_prefix(2);
-            if (tok.empty()) return false;
-            for (char ch : tok) if (!isxdigit((unsigned char)ch)) return false;
-            return true;
-        };
-        auto is_export_refused_cold_at = [&](string_view sym, uint64_t tgt) -> bool {
-            auto itc = all_syms.find(string(sym));
-            if (itc == all_syms.end()) return false;
-            const auto &clines = itc->second.lines;
-            for (size_t i = 0; i < clines.size(); i++) {
-                auto colon = clines[i].find(':');
-                if (colon == string::npos) continue;
-                uint64_t a = 0;
-                if (!parse_hex(string_view(clines[i]).substr(0, colon), a) || a != tgt) continue;
-                // Only allow if the block at exact `tgt` is <= 3 setup insns directly calling gs_export_refused.
-                for (size_t step = 0; step <= 3 && i + step < clines.size(); step++) {
-                    const auto &cl = clines[i + step];
-                    if (cl.find("<gs_export_refused") != string::npos) return true;
-                    auto c2 = cl.find(':');
-                    if (c2 == string::npos) return false;
-                    auto r = string_view(cl).substr(c2 + 1);
-                    auto f = r.find_first_not_of(" \t");
-                    if (f == string_view::npos) return false;
-                    r.remove_prefix(f);
-                    auto sp = r.find_first_of(" \t");
-                    string pm(sp == string_view::npos ? r : r.substr(0, sp));
-                    for (char &ch : pm) ch = (char)tolower((unsigned char)ch);
-                    if (pm != "lea" && pm != "mov" && pm != "adrp" && pm != "add" && pm != "endbr64")
-                        return false;
-                }
-                return false;
-            }
-            return false;
-        };
-        for (size_t qi = 0; qi < queue.size(); qi++) {
-            auto it = all_syms.find(queue[qi]);
-            if (it == all_syms.end()) continue;
-            if (qi >= n_roots) ct_callees++;
-            const auto &sb = it->second;
-            struct ParsedInsn { uint64_t addr; string mn; string ops; string raw; };
-            vector<ParsedInsn> pin;
-            vector<pair<uint64_t, uint64_t>> loops;
-            for (auto &l : sb.lines) {
-                auto colon = l.find(':');
-                if (colon == string::npos) continue;
-                uint64_t addr = 0;
-                if (!parse_hex(string_view(l).substr(0, colon), addr)) continue;
-                auto rest = string_view(l).substr(colon + 1);
-                auto first = rest.find_first_not_of(" \t");
-                if (first == string_view::npos) continue;
-                rest.remove_prefix(first);
-                if (rest.empty() || rest[0] == ';' || rest[0] == '.') continue;
-                // Skip x86 prefix words like `rep`, `bnd`, `notrack`, `cs`, `data16`.
-                string mn;
-                for (;;) {
-                    auto sp = rest.find_first_of(" \t");
-                    auto tok = sp == string_view::npos ? rest : rest.substr(0, sp);
-                    if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
-                        tok == "notrack" || tok == "cs" || tok == "ds" || tok == "data16" || tok == "lock") {
-                        if (sp == string_view::npos) { rest = {}; break; }
-                        rest.remove_prefix(sp);
-                        auto n2 = rest.find_first_not_of(" \t");
-                        if (n2 == string_view::npos) { rest = {}; break; }
-                        rest.remove_prefix(n2);
-                        continue;
-                    }
-                    mn = string(tok);
-                    rest = sp == string_view::npos ? string_view() : rest.substr(sp);
-                    auto n2 = rest.find_first_not_of(" \t");
-                    if (n2 != string_view::npos) rest.remove_prefix(n2);
-                    else rest = {};
-                    break;
-                }
-                if (mn.empty()) continue;
-                for (char &ch : mn) ch = (char)tolower((unsigned char)ch);
-                pin.push_back({ addr, mn, string(rest), l });
-                bool is_uncond_jmp = is_x86 ? (mn == "jmp" || mn == "jmpq") : (mn == "b");
-                if (is_cond_branch(mn) || is_uncond_jmp) {
-                    uint64_t tgt = 0;
-                    if (parse_branch_target(rest, tgt) && tgt <= addr) {
-                        // Exclude tail calls to other symbols when recording intra-function loops.
-                        bool other_sym = false;
-                        auto lt = rest.find('<');
-                        auto gt = lt == string_view::npos ? string_view::npos : rest.find('>', lt + 1);
-                        if (lt != string_view::npos && gt != string_view::npos) {
-                            auto ts = rest.substr(lt + 1, gt - lt - 1);
-                            if (auto pl = ts.find('+'); pl != string_view::npos) ts = ts.substr(0, pl);
-                            if (auto at = ts.find('@'); at != string_view::npos) ts = ts.substr(0, at);
-                            if (ts != sb.sym) other_sym = true;
-                        }
-                        if (!other_sym) loops.push_back({ tgt, addr });
-                    }
-                }
-            }
-            // Detect cold C-ABI `export fn` re-entrancy guard (`call gs_export_refused`) so
-            // `goose asm --ct=strict|loop file.goose exported_fn` audits the function body cleanly
-            // without false-failing on Goose's own 1-instruction `gs_entry_state` entry guard.
-            uint64_t export_refused_block = UINT64_MAX;
-            for (size_t pi = 0; pi < pin.size(); pi++) {
-                if (pin[pi].ops.find("<gs_export_refused") != string::npos) {
-                    size_t start = pi;
-                    for (int step = 0; step < 3 && start > 0; step++) {
-                        const auto &pm = pin[start - 1].mn;
-                        if (pm == "lea" || pm == "adrp" || pm == "add" || pm == "mov") start--;
-                        else break;
-                    }
-                    export_refused_block = pin[start].addr;
-                    break;
-                }
-            }
-            auto insn_idx_at = [&](uint64_t a) -> int {
-                for (size_t k = 0; k < pin.size(); k++) if (pin[k].addr == a) return (int)k;
-                return -1;
-            };
-            for (auto &pi : pin) {
-                ct_insns++;
-                if (is_forbidden_div(pi.mn)) {
-                    ct_violations.push_back(cat(sb.sym, ": forbidden variable-latency op: ", pi.raw));
-                    continue;
-                }
-                bool is_call = is_x86 ? (pi.mn == "call" || pi.mn == "callq") : (pi.mn == "bl" || pi.mn == "blr");
-                bool is_jmp  = is_x86 ? (pi.mn == "jmp"  || pi.mn == "jmpq")  : (pi.mn == "b"  || pi.mn == "br");
-                if (is_call || is_jmp) {
-                    auto lt = pi.ops.find('<');
-                    auto gt = lt == string::npos ? string::npos : pi.ops.find('>', lt + 1);
-                    if (pi.mn == "br" || pi.mn == "blr" ||
-                        pi.ops.find('[') != string::npos || pi.ops.find('*') != string::npos ||
-                        pi.ops.find("ptr") != string::npos || !is_direct_hex_token(pi.ops)) {
-                        ct_violations.push_back(cat(sb.sym, ": forbidden indirect branch/call: ", pi.raw));
-                        continue;
-                    }
-                    if (lt != string::npos && gt != string::npos) {
-                        string target_sym = pi.ops.substr(lt + 1, gt - lt - 1);
-                        if (auto pl = target_sym.find('+'); pl != string::npos) target_sym.resize(pl);
-                        if (auto at = target_sym.find('@'); at != string::npos) target_sym.resize(at);
-                        if (target_sym == sb.sym) continue; // intra-function unconditional jump
-                        if (target_sym.find("gs_idxfail") != string::npos ||
-                            target_sym.find("gs_abort") != string::npos ||
-                            target_sym.find("gs_slicefail") != string::npos ||
-                            target_sym.find("gs_contractfail") != string::npos ||
-                            target_sym.find("gs_divzero") != string::npos) {
-                            ct_violations.push_back(cat(sb.sym, ": forbidden trap call: ", pi.raw));
-                            continue;
-                        }
-                        bool allowed_rt = (target_sym == "__stack_chk_fail" ||
-                                           target_sym == "___chkstk_ms" ||
-                                           target_sym == "__chkstk" ||
-                                           target_sym == "gs_export_refused");
-                        if (allowed_rt) continue;
-                        if (all_syms.count(target_sym)) {
-                            if (visited.insert(target_sym).second) queue.push_back(target_sym);
-                        } else {
-                            ct_violations.push_back(cat(sb.sym, ": forbidden external/unaudited call: ", pi.raw));
-                        }
-                    } else if (is_call) {
-                        ct_violations.push_back(cat(sb.sym, ": forbidden unaudited call: ", pi.raw));
-                    }
-                    continue;
-                }
-                if (is_cond_branch(pi.mn)) {
-                    uint64_t tgt = 0;
-                    bool has_tgt = parse_branch_target(pi.ops, tgt);
-                    if (has_tgt && export_refused_block != UINT64_MAX && tgt == export_refused_block)
-                        continue; // C-ABI export re-entrancy guard (not secret-dependent)
-                    // GCC splits cold `gs_export_refused` stub into `<fn.cold>` symbol.
-                    if (has_tgt) {
-                        auto lt = pi.ops.find('<');
-                        auto gt = lt == string::npos ? string::npos : pi.ops.find('>', lt + 1);
-                        if (lt != string::npos && gt != string::npos) {
-                            string tsym = pi.ops.substr(lt + 1, gt - lt - 1);
-                            if (auto pl = tsym.find('+'); pl != string::npos) tsym.resize(pl);
-                            if (tsym.find(".cold") != string::npos && is_export_refused_cold_at(tsym, tgt))
-                                continue;
-                        }
-                    }
-                    if (ct_mode == "strict") {
-                        ct_violations.push_back(cat(sb.sym, ": forbidden branch in --ct=strict: ", pi.raw));
-                    } else {
-                        // --ct=loop: allow backward loop back-edges, __stack_chk_fail, and strict
-                        // pre-loop entry/vectorization guards (outside all loops, never merging a
-                        // diamond before a loop, and never allowing branches when no loop exists).
-                        if (pi.ops.find("__stack_chk_fail") != string::npos) continue;
-                        if (has_tgt && tgt <= pi.addr) continue; // backward loop edge
-                        bool inside_loop = false;
-                        for (auto &[lh, lb] : loops) {
-                            if (pi.addr >= lh && pi.addr <= lb) { inside_loop = true; break; }
-                        }
-                        bool allowed_loop_guard = false;
-                        if (has_tgt && !inside_loop && !loops.empty()) {
-                            bool tgt_in_loop = false;
-                            for (auto &[lh, lb] : loops) {
-                                if (tgt > lh && tgt <= lb) { tgt_in_loop = true; break; }
-                            }
-                            if (!tgt_in_loop) {
-                                int ti = insn_idx_at(tgt);
-                                bool prev_is_uncond_jmp = ti > 0 && (pin[ti - 1].mn == "jmp" ||
-                                    pin[ti - 1].mn == "jmpq" || pin[ti - 1].mn == "b" ||
-                                    pin[ti - 1].mn == "ret" || pin[ti - 1].mn == "retq");
-                                for (auto &[lh, lb] : loops) {
-                                    if (pi.addr < lh && (tgt == lh || tgt > lb || (tgt < lh && prev_is_uncond_jmp))) {
-                                        allowed_loop_guard = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (inside_loop || !allowed_loop_guard) {
-                            ct_violations.push_back(cat(sb.sym, ": forbidden branch in --ct=loop: ", pi.raw));
-                        }
-                    }
-                }
-            }
-        }
+        run_ct_check(ct_roots, ct_mode, ct_insns, ct_callees, ct_violations);
         if (ct_violations.empty()) {
             printf("; [goose asm --ct=%s] PASS (0 violations across %zu insns, %zu local callees)\n",
                    ct_mode.c_str(), ct_insns, ct_callees);
@@ -3002,12 +3227,13 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
 // `--max-regress`, `--deterministic`, `--alloc`). `--mca` delegates to `goose asm --mca`.
 static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
     string file, filter, stdlibdir, cpu = "native";
-    bool alloc_prof = false, use_mca = false, use_callgrind = false;
+    bool alloc_prof = false, use_mca = false, use_callgrind = false, changed_only = false, has_baseline = false;
     vector<string> fwd;
     for (int i = firstarg; i < argc; i++) {
         string a = argv[i];
         if (a == "--alloc") { alloc_prof = true; fwd.push_back(a); }
         else if (a == "--mca") { use_mca = true; }
+        else if (a == "--changed-only") { changed_only = true; }
         else if (a == "--deterministic") { fwd.push_back(a); }
         else if (a == "--callgrind") { use_callgrind = true; fwd.push_back("--deterministic"); }
         else if (a == "--cpu" && i + 1 < argc) { cpu = argv[++i]; }
@@ -3016,13 +3242,14 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
         else if (a == "--filter" && i + 1 < argc) { filter = argv[++i]; fwd.push_back(a); fwd.push_back(filter); }
         else if (a.rfind("--filter=", 0) == 0) { filter = a.substr(9); fwd.push_back(a); }
         else if ((a == "--baseline" || a == "--save-baseline" || a == "--max-regress") && i + 1 < argc) {
+            has_baseline = true;
             fwd.push_back(a); fwd.push_back(argv[++i]);
         }
         else if (a.size() > 0 && a[0] != '-' && file.empty()) { file = ResolveGooseStem(a); }
         else { fwd.push_back(a); }
     }
     if (file.empty() || !FileExists(file)) {
-        fprintf(stderr, "usage: goose bench <file.goose> [--filter NAME] [--alloc] [--deterministic] [--gpu] [--mca] [--save-baseline F] [--baseline F] [--max-regress PCT]\n");
+        fprintf(stderr, "usage: goose bench <file.goose> [--filter NAME] [--changed-only] [--alloc] [--deterministic] [--gpu] [--mca] [--save-baseline F] [--baseline F] [--max-regress PCT]\n");
         return 1;
     }
     if (use_mca) {
@@ -3033,6 +3260,52 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
         vector<string> acmd = { exe, "asm", "--mca", "--opt-remarks", cat("--cpu=", cpu), file, filter };
         if (!stdlibdir.empty()) { acmd.push_back("--stdlib"); acmd.push_back(stdlibdir); }
         return RunPassthrough(acmd);
+    }
+    // Step 42-0: Per-benchmark-function semantic CAS (`bench_fn1`) under `--changed-only`.
+    struct BenchFnEntry { string name, key, cached_line; bool hit = false; };
+    vector<BenchFnEntry> bench_entries;
+    if (changed_only && !use_callgrind && !has_baseline && cas::Z3CacheEnabled()) {
+        try {
+            Ast bast;
+            auto bsdirs = StdlibDirs(stdlibdir, exe);
+            ParseProgram(bast, file, bsdirs, DirOf(exe));
+            string fwd_sig;
+            for (auto &f : fwd) { fwd_sig += f; fwd_sig.push_back('\0'); }
+            for (auto sf : bast.functions) {
+                if (!sf || sf->isextern || sf->isthread || !sf->generics.empty() || bast.StdlibFile(sf->line.fileidx))
+                    continue;
+                bool is_b = false;
+                for (auto &nt : sf->notes)
+                    if (nt.name == "bench" || nt.name == "bench_zero_alloc" || nt.name == "BenchCfg") { is_b = true; break; }
+                if (!is_b) continue;
+                string nm(sf->name);
+                if (!filter.empty() && nm.find(filter) == string::npos) continue;
+                string fhex = HashFnClosureForCas(bast, sf, false);
+                if (fhex.empty()) {
+                    bench_entries.push_back({ nm, "", "", false });
+                    continue;
+                }
+                const char *gcc_env = getenv("GOOSE_CC");
+                auto bfkey = cas::KeyHex2("bench_fn1", fhex,
+                    cat(CompilerVersion(), "|", RuntimeVersion(), "|", bast.target.os, "|", bast.target.arch, "|",
+                        gcc_env ? gcc_env : "", "|", cpu, "|",
+                        alloc_prof ? "1" : "0", "|", stdlibdir, "|", fwd_sig, "|", sf->qname));
+                BenchFnEntry ent { nm, bfkey, "", false };
+                if (cas::Get(bfkey, ent.cached_line, "txt") && !ent.cached_line.empty()) ent.hit = true;
+                bench_entries.push_back(std::move(ent));
+            }
+        } catch (...) {
+            bench_entries.clear();
+        }
+        if (!bench_entries.empty()) {
+            bool all_hit = true;
+            for (auto &e : bench_entries) if (!e.hit) { all_hit = false; break; }
+            if (all_hit) {
+                printf("bench --changed-only: %zu/%zu cached (0 ran)\n", bench_entries.size(), bench_entries.size());
+                for (auto &e : bench_entries) printf("  [cached] %s\n", e.cached_line.c_str());
+                return 0;
+            }
+        }
     }
     // Stage 38B: Content-addressed native benchmark binary CAS (`bench1`).
     string bin;
@@ -3091,6 +3364,46 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
         bcmd.push_back(file);
         int brc = RunPassthrough(bcmd);
         if (brc != 0) { filesystem::remove_all(filesystem::path(tmpdir), ec); return brc; }
+    }
+    if (changed_only && !bench_entries.empty()) {
+        int rc = 0;
+        size_t n_cached = 0, n_ran = 0;
+        for (auto &e : bench_entries) {
+            if (e.hit) {
+                n_cached++;
+                printf("  [cached] %s\n", e.cached_line.c_str());
+                continue;
+            }
+            n_ran++;
+            vector<string> rcmd = { bin, "--filter", e.name };
+            for (size_t fi = 0; fi < fwd.size(); fi++) {
+                if (fwd[fi] == "--filter" && fi + 1 < fwd.size()) { fi++; continue; }
+                if (fwd[fi].rfind("--filter=", 0) == 0) continue;
+                rcmd.push_back(fwd[fi]);
+            }
+            auto rres = RunProcess(rcmd);
+            fputs(rres.output.c_str(), stdout);
+            if (!rres.started || rres.code != 0) { rc = rres.code ? rres.code : 1; break; }
+            // Extract benchmark output line matching `e.name` for `bench_fn1` CAS.
+            string matched_ln;
+            for (size_t pos = 0; pos < rres.output.size(); ) {
+                auto nl = rres.output.find('\n', pos);
+                if (nl == string::npos) nl = rres.output.size();
+                auto ln = rres.output.substr(pos, nl - pos);
+                pos = nl + 1;
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                auto pfx = cat(e.name, " ");
+                auto trim_s = ln.find_first_not_of(" \t");
+                if (trim_s != string::npos && ln.compare(trim_s, pfx.size(), pfx) == 0) {
+                    matched_ln = ln.substr(trim_s);
+                    break;
+                }
+            }
+            if (!e.key.empty() && !matched_ln.empty()) cas::Put(e.key, matched_ln, "txt");
+        }
+        printf("bench --changed-only: %zu cached, %zu ran\n", n_cached, n_ran);
+        if (!tmpdir.empty()) filesystem::remove_all(filesystem::path(tmpdir), ec);
+        return rc;
     }
     vector<string> rcmd;
     if (use_callgrind) {
@@ -4597,8 +4910,12 @@ int Main(int argc, char **argv) {
                 st.cc_ms, st.link_ms, total, rss_mb);
     };
     bool main_hermetic = false;
+    vector<string> pending_test_fn_keys;
+    int test_fn_cached = 0;
     auto compile = [&]() -> int {
         main_hermetic = false;
+        pending_test_fn_keys.clear();
+        test_fn_cached = 0;
         st = StageTimings {};
         if (tokens) {
             DumpTokens(filename);
@@ -4697,7 +5014,7 @@ int Main(int argc, char **argv) {
             if (had_zero_errors) {
                 ast.SnapshotPreOptFnHashes(true);
                 UnslopConfig fcfg { unslop_fn, 0, 0, unslop_diff_base, "text", false, false, "proven" };
-                auto urep = RunUnslopPreOpt(ast, *fix_purity, fcfg);
+                auto urep = RunUnslopPreOpt(ast, *fix_purity, fcfg, library);
                 extra_edits = CollectUnslopSpanEdits(ast, urep);
             }
             map<string, string> pre_snapshots;
@@ -4795,6 +5112,16 @@ int Main(int argc, char **argv) {
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) { print_stages(); return 0; }
+        // Step 42-0: Pre-TypeCheck `unslop1` fast-hit for read-only `query unslop`!
+        // Only clean typechecked programs ever publish into `unslop1`, so an exact hit over
+        // all loaded post-comptime sources + target + `--lib` skips TypeCheck/Purity.
+        if (verb == "query" && query_kind == "unslop") {
+            UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
+                                unslop_fail_on_proven, true, unslop_level };
+            UnslopReport urep;
+            if (TryUnslopCasPreTc(ast, ucfg, urep, library))
+                return EmitUnslopReport(urep, ucfg, stdout);
+        }
         // Preserve parsed function bodies when verdict, `--unslop`, daily `check`, `#check` directives, or resident dev daemon need them.
         bool auto_check_unslop = (verb == "check" && !verdict && !audit && !jsondiag && !specs &&
                                   !contractsreport && !contractstest && !bcetest && !bcelines &&
@@ -4831,10 +5158,9 @@ int Main(int argc, char **argv) {
             return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout);
         }
         if (verb == "query" && query_kind == "unslop") {
-            ast.SnapshotPreOptFnHashes(true);
             UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
                                 unslop_fail_on_proven, true, unslop_level };
-            auto urep = RunUnslopPreOpt(ast, *purity, ucfg);
+            auto urep = RunUnslopPreOpt(ast, *purity, ucfg, library);
             return EmitUnslopReport(urep, ucfg, stdout);
         }
         if (verb == "fix") {
@@ -4879,8 +5205,8 @@ int Main(int argc, char **argv) {
         }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
-        if (!noz3 || verdict || want_unslop || !ast.spec_badges.empty())
-            ast.SnapshotPreOptFnHashes(verdict || want_unslop);
+        if (!noz3 || verdict || !ast.spec_badges.empty())
+            ast.SnapshotPreOptFnHashes(verdict);
         UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
                             unslop_fail_on_proven, false, unslop_level };
         UnslopReport urep;
@@ -4891,7 +5217,7 @@ int Main(int argc, char **argv) {
                 run_ucfg.budget = 0;
                 run_ucfg.per_file_cap = 0;
             }
-            urep = RunUnslopPreOpt(ast, *purity, run_ucfg);
+            urep = RunUnslopPreOpt(ast, *purity, run_ucfg, library);
         }
         string audit_json;
         if (audit) {
@@ -4900,6 +5226,196 @@ int Main(int argc, char **argv) {
         }
         AuditSnapshot pre_opt_audit;
         if (!auditpolicy.empty()) pre_opt_audit = CaptureAuditSnapshot(ast);
+        // Step 42-0 (G6): When `-DGS_KEEP_VERIFIED_SYMS=1` is passed (by `goose asm --verify-gates`),
+        // pin `checkfree`, `@constant_time`, & `#secret` fns with `#inline("never")` so the optimizer
+        // never inlines them away and `GS_NOINLINE` expands to `__attribute__((noinline, used))`
+        // — ZERO edits to `optimize.h` or `codegen*.h`, ZERO normal `--release` tax!
+        {
+            bool keep_vs = false;
+            for (auto &def : cdefines) {
+                if (def == "GS_KEEP_VERIFIED_SYMS" ||
+                    (def.rfind("GS_KEEP_VERIFIED_SYMS=", 0) == 0 && def != "GS_KEEP_VERIFIED_SYMS=0")) {
+                    keep_vs = true; break;
+                }
+            }
+            if (keep_vs) {
+                set<const SStruct *> sec_st;
+                set<const SEnum *> sec_en;
+                for (auto st : ast.structs)
+                    if (st) for (auto &nt : st->notes) if (nt.name == "secret") sec_st.insert(st);
+                for (auto en : ast.enums)
+                    if (en) for (auto &nt : en->notes) if (nt.name == "secret") sec_en.insert(en);
+                function<bool(TypeExpr *, int)> has_sec_ty = [&](TypeExpr *t, int depth) -> bool {
+                    if (!t || depth > 16 || (sec_st.empty() && sec_en.empty())) return false;
+                    if (t->kind == TY_REF && t->ref) return has_sec_ty(t->ref->sub, depth + 1);
+                    if (t->kind == TY_SLICE) return has_sec_ty(t->sub, depth + 1);
+                    if (t->kind == TY_ARRAY && t->arr) return has_sec_ty(t->arr->sub, depth + 1);
+                    if (t->kind == TY_STRUCT && t->struc) {
+                        if (sec_st.count(t->struc->st)) return true;
+                        for (auto bt : t->struc->args) if (has_sec_ty(bt, depth + 1)) return true;
+                    }
+                    if (t->kind == TY_ENUM && t->enu) {
+                        if (sec_en.count(t->enu->en)) return true;
+                        for (auto bt : t->enu->args) if (has_sec_ty(bt, depth + 1)) return true;
+                    }
+                    if (t->named) {
+                        for (auto ta : t->named->args) if (has_sec_ty(ta, depth + 1)) return true;
+                    }
+                    return false;
+                };
+                for (auto sf : ast.functions) {
+                    if (!sf || sf->isextern || sf->isnested || ast.StdlibFile(sf->line.fileidx)) continue;
+                    bool pin = sf->checkfree;
+                    for (auto &nt : sf->notes)
+                        if (nt.name == "constant_time" || nt.name == "secret") pin = true;
+                    if (!pin) {
+                        for (auto &pm : sf->params) if (has_sec_ty(pm.type, 0)) { pin = true; break; }
+                        for (auto rt : sf->rets) if (has_sec_ty(rt, 0)) { pin = true; break; }
+                    }
+                    if (pin) {
+                        bool updated = false;
+                        for (auto &nt : sf->notes) {
+                            if (nt.name == "inline") { nt.args = "never"; updated = true; }
+                        }
+                        if (!updated) {
+                            Note nn;
+                            nn.name = "inline";
+                            nn.args = "never";
+                            nn.line = sf->line;
+                            sf->notes.push_back(std::move(nn));
+                        }
+                    }
+                }
+            }
+        }
+        // Step 42-0: Per-`test_*` semantic CAS (`test_fn1`) for `#platform test;` suites!
+        // Skips bodies of unchanged hermetic 0-arg `test_*` functions called solely from `main`,
+        // while `main` still prints `PASS: <nm>` and runs any modified or impure tests.
+        if (verb == "test" && jit && !nocgen && progargs.empty() && !debuginfo &&
+            !noscriptcache && cas::Z3CacheEnabled() && purity &&
+            !verdict && !audit && auditpolicy.empty() && !contracts_require_proved &&
+            !contractstest && !contractsreport && !contractsmutate &&
+            !bcetest && !bcelines && !bcehot && z3bounds == 0 && ast.deferred_effect_asserts.empty()) {
+            FnSpec *main_sp = nullptr;
+            bool has_dylib = false;
+            for (auto sp : ast.fnspecs) {
+                if (!sp || !sp->sf) continue;
+                if (!sp->sf->dylib.empty()) has_dylib = true;
+                if (sp->sf->qname == "main") main_sp = sp;
+            }
+            constexpr uint32_t kNonHermetic = EF_FS | EF_NET | EF_OS_TIME | EF_EXTERN |
+                                              EF_THREAD | EF_BLOCKING | EF_IMPURE | EF_DEBUG;
+            bool globals_hermetic = !has_dylib;
+            if (globals_hermetic) {
+                function<void(Node *)> check_gl = [&](Node *n) {
+                    if (!n || !globals_hermetic) return;
+                    if (Is<InlineBlock>(n)) { globals_hermetic = false; return; }
+                    if (auto c = Is<Call>(n)) {
+                        if (c->fvbody || !c->dispatch.empty()) { globals_hermetic = false; return; }
+                        if (c->builtin >= 0) {
+                            if (!Purity::BuiltinOk(c->builtin)) { globals_hermetic = false; return; }
+                        } else if (!c->spec || (purity->EffectsOf(c->spec) & kNonHermetic) != 0) {
+                            globals_hermetic = false; return;
+                        }
+                        for (auto &fs : c->fmtspecs) {
+                            if (!fs.second || (purity->EffectsOf(fs.second) & kNonHermetic) != 0) {
+                                globals_hermetic = false; return;
+                            }
+                        }
+                    }
+                    RunChildren(n, check_gl);
+                };
+                for (auto g : ast.globals)
+                    if (g) for (auto in : g->inits) check_gl(in);
+            }
+            if (globals_hermetic && main_sp && main_sp->body) {
+                // Find any `test_*` spec called from outside `main_sp` (including global initializers).
+                set<FnSpec *> called_outside_main;
+                function<void(Node *)> scan_ext = [&](Node *n) {
+                    if (!n) return;
+                    if (auto c = Is<Call>(n)) {
+                        if (c->spec) called_outside_main.insert(c->spec);
+                        for (auto d : c->dispatch) if (d) called_outside_main.insert(d);
+                    }
+                    if (auto id = Is<Ident>(n); id && id->fnref) {
+                        for (auto dsp : id->fnref->specs) if (dsp) called_outside_main.insert(dsp);
+                    }
+                    RunChildren(n, scan_ext);
+                };
+                for (auto sp : ast.fnspecs) {
+                    if (!sp || !sp->body || sp == main_sp) continue;
+                    scan_ext(sp->body);
+                }
+                for (auto g : ast.globals)
+                    if (g) for (auto in : g->inits) scan_ext(in);
+                set<FnSpec *> main_test_calls;
+                function<void(Node *)> scan_main = [&](Node *n) {
+                    if (!n) return;
+                    if (auto c = Is<Call>(n); c && c->builtin < 0 && c->spec && c->spec->sf &&
+                        c->spec->body && c->spec->params.empty() && c->spec->rets.empty() &&
+                        c->spec->sf->name.rfind("test_", 0) == 0) {
+                        main_test_calls.insert(c->spec);
+                    }
+                    RunChildren(n, scan_main);
+                };
+                scan_main(main_sp->body);
+                if (!main_test_calls.empty()) {
+                    ast_hash::AstSemanticHasher thasher(ast);
+                    unordered_map<const VarDef *, const VarDecl *> gl_by_def;
+                    for (auto g : ast.globals)
+                        if (g) for (auto vd : g->defs) if (vd) gl_by_def[vd] = g;
+                    string cdef_sig;
+                    for (auto &cd : cdefines) { cdef_sig += cd; cdef_sig.push_back('\0'); }
+                    for (auto tsp : main_test_calls) {
+                        if (called_outside_main.count(tsp)) continue;
+                        if (tsp->sf->checkfree || !tsp->sf->requires_.empty() || !tsp->sf->ensures_.empty()) continue;
+                        if ((purity->EffectsOf(tsp) & kNonHermetic) != 0) continue;
+                        // Hash concrete FnSpec + ALL transitively referenced globals (incl. global inits & callees).
+                        Blake3 gh;
+                        gh.Update(thasher.HashFnSpec(tsp));
+                        gh.UpdateByte('\n');
+                        set<const VarDecl *> seen_g;
+                        set<const FnSpec *> seen_sp;
+                        vector<string> ghashes;
+                        function<void(Node *, bool)> scan_g = [&](Node *n, bool in_gl_init) {
+                            if (!n) return;
+                            if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->isglobal) {
+                                if (auto git = gl_by_def.find(id->vdef); git != gl_by_def.end() && seen_g.insert(git->second).second) {
+                                    ghashes.push_back(thasher.HashGlobal(git->second));
+                                    for (auto in : git->second->inits) scan_g(in, true);
+                                }
+                            } else if (auto c = Is<Call>(n)) {
+                                auto visit_cal = [&](FnSpec *csp, bool hash_spec) {
+                                    if (!csp || !csp->body || !seen_sp.insert(csp).second) return;
+                                    if (hash_spec) ghashes.push_back(thasher.HashFnSpec(csp));
+                                    scan_g(csp->body, in_gl_init);
+                                };
+                                if (c->builtin < 0) {
+                                    visit_cal(c->spec, in_gl_init);
+                                    for (auto d : c->dispatch) visit_cal(d, in_gl_init);
+                                }
+                                for (auto &fsp : c->fmtspecs) visit_cal(fsp.second, true);
+                            }
+                            RunChildren(n, [&](Node *ch) { scan_g(ch, in_gl_init); });
+                        };
+                        seen_sp.insert(tsp);
+                        scan_g(tsp->body, false);
+                        std::sort(ghashes.begin(), ghashes.end());
+                        for (auto &s : ghashes) { gh.Update(s); gh.UpdateByte('\n'); }
+                        auto tkey = cas::KeyHex2("test_fn1", gh.Hex(),
+                            cat(CompilerVersion(), "|", RuntimeVersion(), "|",
+                                debug ? "D" : "R", "|", optlevel, "|", ast.target.os, "|", ast.target.arch, "|", cdef_sig));
+                        if (cas::Exists(tkey, "ok")) {
+                            tsp->body->stmts.clear();
+                            tsp->body->tail = nullptr;
+                            test_fn_cached++;
+                        } else {
+                            pending_test_fn_keys.push_back(std::move(tkey));
+                        }
+                    }
+                }
+            }
+        }
         string dumpspecs;
         auto t_opt = chrono::steady_clock::now();
         auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr,
@@ -4913,14 +5429,33 @@ int Main(int argc, char **argv) {
                 (int)ast.enuminsts.size(), optlevel, opt.inlined, opt.basecases,
                 opt.folded, opt.propagated, opt.tailloops, opt.reassociated);
         BceSummary bce;
-        if (!nobce) {
+        // Step 42-0: plain `goose check` BCE fast-skip when no downstream pass consumes BCE!
+        bool need_bce = !nocgen || bcetest || bcelines || bcehot || verdict || stats ||
+                        z3bounds > 0 || stacks || contractsreport || contractstest ||
+                        contractsmutate || contracts_require_proved ||
+                        (prover != nullptr && !noz3 && !contracts_off) ||
+                        !ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
+                        (verb == "query" && query_kind == "effects") ||
+                        !ast.gpu_reqs.empty();
+        if (!need_bce) {
+            for (auto sp : ast.fnspecs) {
+                if (sp && sp->body && sp->sf &&
+                    (sp->sf->checkfree || (sp->live && Ast::IsGpuKernel(sp->sf)))) {
+                    need_bce = true;
+                    break;
+                }
+            }
+        }
+        bool defer_cf = (!noz3 && !contracts_off);
+        bool bce_ran = (!nobce && need_bce);
+        if (bce_ran) {
             auto t_bce = chrono::steady_clock::now();
             bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
-            bce = RunBcePass(ast, bcetest, want_bce_claims);
+            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf);
             st.bce_ms = ms_since(t_bce);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
-        } else {
+        } else if (nobce) {
             for (auto sf : ast.functions)
                 // Not for the standard library's checkfree helpers, or every
                 // program that imports std would get the warning.
@@ -4951,11 +5486,13 @@ int Main(int argc, char **argv) {
                         cat(th.detail, " in '", th.fn, "' (forbidden in --verdict=full)") });
                 }
             }
-            if (Z3VerifyContracts(ast, prover, *purity, &bce, zcfg)) return 1;
+            if (Z3VerifyContracts(ast, prover, *purity, bce_ran ? &bce : nullptr, zcfg)) return 1;
             st.z3_ms = ms_since(t_z3);
         } else if (!ast.spec_badges.empty()) {
             ast.SaveSpecBadges();
         }
+        // Step 42-0 (G3): report any BCE checkfree failures that Z3 did not discharge!
+        if (!bce.checkfreefails.empty()) ThrowUnresolvedCheckfree(ast, bce);
         // Stage 36B: refresh post-BCE/Z3 surviving traps into `EF_ABORT`, check trap-sensitive
         // `effects<F>()` & enforce `--audit-policy` (incl. `deny-effect Abort`).
         if (!ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
@@ -5550,6 +6087,11 @@ int Main(int argc, char **argv) {
             fflush(msgs);
             auto rc = RunJit(jit, filename, progargs);
             if (rc == 0 && !hermetic_test_ok.empty()) WriteFileAtomic(hermetic_test_ok, "ok\n");
+            if (rc == 0 && !pending_test_fn_keys.empty() && nativepkgs.empty()) {
+                for (auto &k : pending_test_fn_keys) cas::Put(k, "ok\n", "ok");
+            }
+            if (stats && (test_fn_cached > 0 || !pending_test_fn_keys.empty()))
+                fprintf(msgs, "test_fn1: %d cached, %zu ran\n", test_fn_cached, pending_test_fn_keys.size());
             if (rc == 0 && verb == "sim" && !simtla.empty()) {
                 rc = RunVerifyTlaTrace(exe, simtrace, simtla);
             }

@@ -52,12 +52,15 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     }
 #ifdef GOOSE_Z3
     auto anycontract = ContractProver::HasAlgebraicNotes(ast) || !ast.gpu_reqs.empty() ||
-                       ContractProver::HasSealedInvariants(ast);
+                       ContractProver::HasSealedInvariants(ast) ||
+                       (bce && !bce->checkfreefails.empty());
     auto hotset = (cfg.z3bounds == 2 && bce) ? &bce->hotnodes : nullptr;
     for (auto sp : ast.fnspecs)
         anycontract = anycontract ||
                       (sp->live && sp->body &&
-                       (Ast::IsGpuKernel(sp->sf) || ContractProver::HasContract(sp->body, cfg.z3bounds, hotset)));
+                       (Ast::IsGpuKernel(sp->sf) ||
+                        (sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty()) ||
+                        ContractProver::HasContract(sp->body, cfg.z3bounds, hotset)));
     if (!sess && !anycontract && !cfg.verdict) {
         ast.SaveSpecBadges();
         return 0;
@@ -75,7 +78,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     prover->collect_claims = (cfg.verdict_mode == "claims" || cfg.verdict_mode == "full");
     prover->z3_stats = cfg.z3_stats;
     prover->z3_quake = cfg.z3_quake;
-    prover->enable_fn_cache = !cfg.report && !cfg.verdict && !cfg.test && !cfg.mutate &&
+    prover->enable_fn_cache = !cfg.report && !cfg.test &&
                               !cfg.z3_stats && cfg.z3_quake == 0;
     if (cfg.mutate) prover->Mutate();
     prover->Run();

@@ -867,27 +867,186 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                                 const unordered_map<const VarDef *, unslop_detail::VarUsage> &usage,
                                 vector<UnslopFinding> &all);
 
-UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg) {
+// Step 42-0: Length-prefixed binary serialization for `unslop1` pre-diff/pre-budget CAS.
+inline string SerializeUnslopFindings(const vector<UnslopFinding> &all) {
+    string out;
+    auto pu32 = [&](uint32_t v) {
+        out.push_back((char)(v & 0xFF)); out.push_back((char)((v >> 8) & 0xFF));
+        out.push_back((char)((v >> 16) & 0xFF)); out.push_back((char)((v >> 24) & 0xFF));
+    };
+    auto pstr = [&](const string &s) { pu32((uint32_t)s.size()); out.append(s); };
+    out.append("US1\0", 4);
+    pu32((uint32_t)all.size());
+    for (auto &f : all) {
+        pstr(f.rule); pstr(f.taxon); pstr(f.tier); pstr(f.proof_kind);
+        pstr(f.file); pstr(f.fn); pstr(f.sym); pstr(f.msg);
+        pstr(f.suggestion); pstr(f.edit_kind); pstr(f.fix_id);
+        pu32((uint32_t)f.fileidx); pu32((uint32_t)f.line); pu32((uint32_t)f.col);
+        pu32((uint32_t)f.end_line); pu32((uint32_t)f.impact);
+        out.push_back(f.safe_edit ? 1 : 0);
+    }
+    return out;
+}
+
+inline bool DeserializeUnslopFindings(const string &buf, vector<UnslopFinding> &all) {
+    if (buf.size() < 8 || memcmp(buf.data(), "US1\0", 4) != 0) return false;
+    size_t pos = 4;
+    auto gu32 = [&](uint32_t &v) -> bool {
+        if (pos + 4 > buf.size()) return false;
+        v = (uint32_t)(uint8_t)buf[pos] | ((uint32_t)(uint8_t)buf[pos + 1] << 8) |
+            ((uint32_t)(uint8_t)buf[pos + 2] << 16) | ((uint32_t)(uint8_t)buf[pos + 3] << 24);
+        pos += 4;
+        return true;
+    };
+    auto gstr = [&](string &s) -> bool {
+        uint32_t n = 0;
+        if (!gu32(n) || pos + n > buf.size()) return false;
+        s.assign(buf.data() + pos, n);
+        pos += n;
+        return true;
+    };
+    uint32_t cnt = 0;
+    if (!gu32(cnt) || cnt > 200000u) return false;
+    all.clear();
+    all.reserve(cnt);
+    for (uint32_t i = 0; i < cnt; i++) {
+        UnslopFinding f;
+        uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0, u4 = 0;
+        if (!gstr(f.rule) || !gstr(f.taxon) || !gstr(f.tier) || !gstr(f.proof_kind) ||
+            !gstr(f.file) || !gstr(f.fn) || !gstr(f.sym) || !gstr(f.msg) ||
+            !gstr(f.suggestion) || !gstr(f.edit_kind) || !gstr(f.fix_id) ||
+            !gu32(u0) || !gu32(u1) || !gu32(u2) || !gu32(u3) || !gu32(u4) ||
+            pos >= buf.size()) return false;
+        f.fileidx = (int)u0; f.line = (int)u1; f.col = (int)u2;
+        f.end_line = (int)u3; f.impact = (int)u4;
+        f.safe_edit = (buf[pos++] != 0);
+        all.push_back(std::move(f));
+    }
+    return pos == buf.size();
+}
+
+inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const string &cwd_lo, bool library) {
+    Blake3 kh;
+    kh.Update("unslop1\nv2\n");
+    kh.Update(CompilerVersion()); kh.UpdateByte(0);
+    kh.Update(cfg.level); kh.UpdateByte(0);
+    kh.Update(cfg.fn_pat); kh.UpdateByte(0);
+    kh.Update(cwd_lo); kh.UpdateByte(0);
+#ifdef GOOSE_Z3
+    kh.UpdateByte('1');
+#else
+    kh.UpdateByte('0');
+#endif
+    kh.Update(cat("|", library ? 1 : 0, "|", ast.target.os, "|", ast.target.arch, "|", ast.target.ptr_bits, "|",
+                  ast.target.host_os, "|", ast.target.host_arch, "|",
+                  ast.target.debug ? 1 : 0, "|", ast.target.release ? 1 : 0, "|", ast.target.mode, "\n"));
+    for (size_t fi = 0; fi < ast.sources.size(); fi++) {
+        kh.Update(cat(fi, ":", ast.sources[fi].first, ":", ast.StdlibFile((int)fi) ? 1 : 0, ":",
+                      ast.runsites.count((int)fi) > 0 ? 1 : 0, ":"));
+        if (ast.sources[fi].second) {
+            kh.Update(cat(ast.sources[fi].second->size(), ":"));
+            kh.Update(*ast.sources[fi].second);
+        }
+        kh.UpdateByte('\n');
+    }
+    return cas::KeyHex("unslop1", kh.Hex());
+}
+
+inline void FinalizeUnslopReport(const UnslopConfig &cfg, vector<UnslopFinding> &all, UnslopReport &rep) {
+    using namespace unslop_detail;
+    auto abs_file_lo = [](const string &rf) -> string {
+        std::error_code ec;
+        auto ap = filesystem::weakly_canonical(filesystem::path(rf), ec);
+        return LowerPath(ec ? rf : ap.string());
+    };
+    // 5. Optional `--diff-base=<git_ref>` hunk filter.
+    if (!cfg.diff_base.empty()) {
+        unordered_map<string, vector<pair<int, int>>> ranges;
+        bool has_toplevel = false;
+        if (LoadGitDiffRanges(cfg.diff_base, rep.root_file, ranges, has_toplevel)) {
+            vector<UnslopFinding> filtered;
+            for (auto &f : all)
+                if (InDiffRanges(ranges, abs_file_lo(f.file), LowerPath(f.file), f.line, has_toplevel))
+                    filtered.push_back(std::move(f));
+            all = std::move(filtered);
+        } else {
+            fprintf(stderr, "warning: --diff-base=%s: invalid git ref or git diff failed; 0 findings emitted\n",
+                    cfg.diff_base.c_str());
+            all.clear();
+        }
+    }
+
+    // 6. Deterministic sort + budget/per-file capping (0 = unlimited).
+    sort(all.begin(), all.end(), [](const UnslopFinding &a, const UnslopFinding &b) {
+        if (a.impact != b.impact) return a.impact > b.impact;
+        return tie(a.file, a.line, a.col, a.rule, a.fix_id) < tie(b.file, b.line, b.col, b.rule, b.fix_id);
+    });
+    rep.total = (int)all.size();
+    rep.proven = 0;
+    for (auto &f : all)
+        if (f.tier == "proven_lossless") rep.proven++;
+    int budget = cfg.budget >= 0 ? cfg.budget : (cfg.is_query ? 15 : 0);
+    int per_file = cfg.per_file_cap >= 0 ? cfg.per_file_cap : (cfg.budget == 0 ? 0 : (cfg.is_query ? 10 : 0));
+    unordered_map<string, int> file_cnt;
+    for (auto &f : all) {
+        if (per_file > 0 && file_cnt[f.file] >= per_file) { rep.truncated = true; continue; }
+        if (budget > 0 && (int)rep.findings.size() >= budget) { rep.truncated = true; break; }
+        file_cnt[f.file]++;
+        rep.findings.push_back(std::move(f));
+    }
+}
+
+bool TryUnslopCasPreTc(const Ast &ast, const UnslopConfig &cfg, UnslopReport &rep, bool library) {
+    using namespace unslop_detail;
+    if (!cas::Z3CacheEnabled() || ast.sources.empty()) return false;
+    string cwd_lo = CurrentCwdLo();
+    string key = ComputeUnslopCasKey(ast, cfg, cwd_lo, library);
+    string cached_blob;
+    vector<UnslopFinding> all;
+    if (!cas::Get(key, cached_blob, "dat") || !DeserializeUnslopFindings(cached_blob, all)) return false;
+    rep = UnslopReport {};
+    rep.root_file = RelFilePath(cwd_lo, ast.sources[0].first);
+    FinalizeUnslopReport(cfg, all, rep);
+    return true;
+}
+
+UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg, bool library) {
     using namespace unslop_detail;
     UnslopReport rep;
     bool want_advisory = (!cfg.level.empty() && cfg.level != "proven");
     unordered_map<FnSpec *, int> trap_free_memo;
     string cwd_lo = CurrentCwdLo();
     auto rel_file = [&](int fi) -> string { return RelFilePath(cwd_lo, ast.sources[fi].first); };
-    auto abs_file_lo = [&](const string &rf) -> string {
-        std::error_code ec;
-        auto ap = filesystem::weakly_canonical(filesystem::path(rf), ec);
-        return LowerPath(ec ? rf : ap.string());
-    };
     if (!ast.sources.empty()) rep.root_file = rel_file(0);
 
-    // 1. Global def-use pass across all valid checked FnSpecs + global initializers.
+    // Step 42-0: Pre-diff / pre-budget `unslop1` semantic CAS across all loaded sources!
+    vector<UnslopFinding> all;
+    string unslop_cas_key;
+    bool unslop_cas_hit = false;
+    if (cas::Z3CacheEnabled()) {
+        unslop_cas_key = ComputeUnslopCasKey(ast, cfg, cwd_lo, library);
+        string cached_blob;
+        if (cas::Get(unslop_cas_key, cached_blob, "dat") && DeserializeUnslopFindings(cached_blob, all)) {
+            unslop_cas_hit = true;
+        }
+    }
+
+    if (!unslop_cas_hit) {
+    // 1. Walk variable usage across ALL valid specializations (including stdlib generics
+    // that inline user closures like `json::each_member_decoded`) so captured-var writes
+    // are never missed by U1/U2, while pre-filtering `specs_by_sf` for the findings loop.
+    unordered_map<const SFunction *, vector<FnSpec *>> specs_by_sf;
     unordered_map<const VarDef *, VarUsage> usage;
     set<TypeExpr *> seen_types;
-    for (auto sp : ast.fnspecs) if (IsValidSpec(sp)) {
+    for (auto sp : ast.fnspecs) {
+        if (!IsValidSpec(sp)) continue;
         WalkUsage(sp->body, usage, seen_types);
         if (sp->body->tail && sp->rets.size() == 1 && IsMutRefOrSlice(sp->rets[0]))
             MarkVarFlow(sp->body->tail, false, usage);
+        bool explicit_ns = FnPatTargetsNs(cfg.fn_pat, sp->sf->ns);
+        if (!explicit_ns && SkipFile(ast, sp->sf->line.fileidx)) continue;
+        if (explicit_ns && ast.runsites.count(sp->sf->line.fileidx) > 0) continue;
+        specs_by_sf[sp->sf].push_back(sp);
     }
     for (auto g : ast.globals) if (g) for (auto in : g->inits) WalkUsage(in, usage, seen_types);
 
@@ -897,17 +1056,6 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
         if (sf && (sf->name == "abort" || sf->name == "exit"))
             user_abort_exit.insert(cat(sf->ns, "::", sf->name));
 
-    // 2. Per-SFunction monomorphization intersection for U1, U2, U3.
-    unordered_map<const SFunction *, vector<FnSpec *>> specs_by_sf;
-    for (auto sp : ast.fnspecs) {
-        if (!IsValidSpec(sp)) continue;
-        bool explicit_ns = FnPatTargetsNs(cfg.fn_pat, sp->sf->ns);
-        if (!explicit_ns && SkipFile(ast, sp->sf->line.fileidx)) continue;
-        if (explicit_ns && ast.runsites.count(sp->sf->line.fileidx) > 0) continue;
-        specs_by_sf[sp->sf].push_back(sp);
-    }
-
-    vector<UnslopFinding> all;
     ast_hash::AstSemanticHasher on_demand_hasher(ast);
     auto fn_hash_of = [&](const SFunction *sf) -> string {
         if (auto hi = ast.pre_opt_fn_hashes.find(sf); hi != ast.pre_opt_fn_hashes.end() && !hi->second.empty())
@@ -939,7 +1087,11 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
         unordered_set<string> exempt_names;
         set<tuple<int, int, int>> plain_vds;
         ScanParsedFn(sf, exempt_names, plain_vds);
-        string fn_hash = fn_hash_of(sf);
+        string fn_hash_cached;
+        auto get_fn_hash = [&]() -> const string & {
+            if (fn_hash_cached.empty()) fn_hash_cached = fn_hash_of(sf);
+            return fn_hash_cached;
+        };
         bool sf_explicit_ns = FnPatTargetsNs(cfg.fn_pat, sf->ns);
         auto skip_node_file = [&](int fi) -> bool {
             if (fi < 0 || fi >= (int)ast.sources.size() || ast.runsites.count(fi) > 0) return true;
@@ -1084,7 +1236,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
                 add_finding("U1", "S4", "ast_def_use", ag.fi, ag.ln, ag.col, ag.ln, qn,
                             cat("var '", ag.name, "' is never written or mutably borrowed"),
                             cat("change 'var ", ag.name, "' to 'let ", ag.name, "'"),
-                            "replace_kw", 1, fn_hash, ag.name);
+                            "replace_kw", 1, get_fn_hash(), ag.name);
         }
         for (auto &[k, ag] : u2_map) {
             if (ag.seen == nspecs && ag.unused) {
@@ -1097,7 +1249,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
                 add_finding("U2", "S4", "ast_def_use", ag.fi, ag.ln, ag.col, eln, qn,
                             cat("local '", ag.name, "' is never read or written"),
                             std::move(sug), can_del ? "delete_stmt" : "replace_kw", 2,
-                            cat(fn_hash, "|", ag.name), ag.name, ag.end_ln >= ag.ln);
+                            cat(get_fn_hash(), "|", ag.name), ag.name, ag.end_ln >= ag.ln);
             }
         }
         for (auto &[k, dg] : u2d_map) {
@@ -1106,21 +1258,21 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
                 add_finding("U2-Discard", "S4", "purity_trap_free", dg.fi, dg.ln, dg.col, eln, qn,
                             cat("discarded pure trap-free call '", dg.callee, "(...)' has zero observable effect"),
                             cat("delete redundant '_ = ", dg.callee, "(...)' statement"),
-                            "delete_stmt", 2, cat(fn_hash, "|disc|", dg.callee), dg.callee, dg.end_ln >= dg.ln);
+                            "delete_stmt", 2, cat(get_fn_hash(), "|disc|", dg.callee), dg.callee, dg.end_ln >= dg.ln);
             } else if (want_advisory && dg.fallible) {
                 int eln = dg.end_ln >= dg.ln ? dg.end_ln : dg.ln;
                 add_finding_t("U2-Fallible", "S4", "advisory", "fallible_discard", dg.fi, dg.ln, dg.col, eln,
                               qn, dg.callee,
                               cat("fallible result of '", dg.callee, "(...)' is silently discarded"),
                               "check and handle the returned error/bool status",
-                              "handle_err", 2, cat(fn_hash, "|fall|", dg.callee), false);
+                              "handle_err", 2, cat(get_fn_hash(), "|fall|", dg.callee), false);
             }
         }
         for (auto &[k, ag] : u3_map) {
             if (ag.cnt > 0)
                 add_finding("U3", "S4", "cfg_terminator", ag.fi, ag.ln, ag.col, ag.end_ln, qn,
                             cat(ag.cnt, " unreachable statement(s) after terminator"),
-                            "delete unreachable trailing statement(s)", "delete_stmt", ag.cnt * 3, fn_hash,
+                            "delete unreachable trailing statement(s)", "delete_stmt", ag.cnt * 3, get_fn_hash(),
                             "", ag.safe_edit);
         }
     }
@@ -1332,41 +1484,10 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     // 4b. Track 40B-Structural: Tier-2 Advisory (`U6`), Structural (`U7-U10`), & Dir-3 Deep Z3 Mutants.
     if (cfg.level != "proven") RunUnslopStructural(ast, purity, cfg, usage, all);
 
-    // 5. Optional `--diff-base=<git_ref>` hunk filter.
-    if (!cfg.diff_base.empty()) {
-        unordered_map<string, vector<pair<int, int>>> ranges;
-        bool has_toplevel = false;
-        if (LoadGitDiffRanges(cfg.diff_base, rep.root_file, ranges, has_toplevel)) {
-            vector<UnslopFinding> filtered;
-            for (auto &f : all)
-                if (InDiffRanges(ranges, abs_file_lo(f.file), LowerPath(f.file), f.line, has_toplevel))
-                    filtered.push_back(std::move(f));
-            all = std::move(filtered);
-        } else {
-            fprintf(stderr, "warning: --diff-base=%s: invalid git ref or git diff failed; 0 findings emitted\n",
-                    cfg.diff_base.c_str());
-            all.clear();
-        }
-    }
+    if (!unslop_cas_key.empty()) cas::Put(unslop_cas_key, SerializeUnslopFindings(all), "dat");
+    }  // end if (!unslop_cas_hit)
 
-    // 6. Deterministic sort + budget/per-file capping (0 = unlimited).
-    sort(all.begin(), all.end(), [](const UnslopFinding &a, const UnslopFinding &b) {
-        if (a.impact != b.impact) return a.impact > b.impact;
-        return tie(a.file, a.line, a.col, a.rule, a.fix_id) < tie(b.file, b.line, b.col, b.rule, b.fix_id);
-    });
-    rep.total = (int)all.size();
-    rep.proven = 0;
-    for (auto &f : all)
-        if (f.tier == "proven_lossless") rep.proven++;
-    int budget = cfg.budget >= 0 ? cfg.budget : (cfg.is_query ? 15 : 0);
-    int per_file = cfg.per_file_cap >= 0 ? cfg.per_file_cap : (cfg.budget == 0 ? 0 : (cfg.is_query ? 10 : 0));
-    unordered_map<string, int> file_cnt;
-    for (auto &f : all) {
-        if (per_file > 0 && file_cnt[f.file] >= per_file) { rep.truncated = true; continue; }
-        if (budget > 0 && (int)rep.findings.size() >= budget) { rep.truncated = true; break; }
-        file_cnt[f.file]++;
-        rep.findings.push_back(std::move(f));
-    }
+    FinalizeUnslopReport(cfg, all, rep);
     return rep;
 }
 

@@ -91,6 +91,12 @@ struct BceClaim {
     vector<BceSubProof> subproofs;
 };
 
+struct BceCheckfreeFail {
+    Line line;
+    string why, msg;
+    vector<const Node *> nodes;
+};
+
 struct BceSummary {
     map<FnSpec *, BceEffects> effects;
     map<FnSpec *, int> nsites;
@@ -99,6 +105,7 @@ struct BceSummary {
     vector<BceHotCheck> hotchecks;
     set<const Node *> hotnodes;   // Kept Index/SliceExpr/Call nodes at loopdepth >= 1
     vector<BceClaim> claims;      // Stage 38A: dual-Farkas witnesses when `--verdict=claims|full`
+    vector<BceCheckfreeFail> checkfreefails;  // Step 42-0 (G3): deferred for post-Z3 checkfree discharge
     int idxelided = 0, idxtotal = 0;
     int slelided = 0, sltotal = 0;
     int annotation_fails = 0;
@@ -197,7 +204,9 @@ void RunAuditPolicy(Ast &ast, const string &policy_path, const Purity *purity = 
 OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false);
 
 // Bounds-check elimination (tu_bce.cpp)
-BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false);
+BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false,
+                      bool defer_checkfree = false);
+void ThrowUnresolvedCheckfree(Ast &ast, const BceSummary &bce);
 
 // Z3 contract prover (tu_z3.cpp)
 struct Z3Session;

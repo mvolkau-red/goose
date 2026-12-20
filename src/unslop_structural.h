@@ -170,25 +170,43 @@ inline void CollectReferencedVars(const Node *n, unordered_set<const VarDef *> &
     RunChildren(const_cast<Node *>(n), [&](Node *ch) { CollectReferencedVars(ch, out); });
 }
 
-inline void CollectWrittenVars(const Node *n, const Purity &purity, unordered_set<const VarDef *> &out,
-                               bool &may_alias) {
-    if (!n) return;
+struct WriteSummary {
+    unordered_set<const VarDef *> vars;
+    bool may_alias = false;
+};
+using WriteCache = unordered_map<const Node *, WriteSummary>;
+
+// Step 42-0: O(N) bottom-up memoized write-set collector (replaces O(N^2) subtree re-walks).
+inline const WriteSummary &GetWrittenVars(const Node *n, const Purity &purity, WriteCache &cache) {
+    static const WriteSummary kEmpty;
+    if (!n) return kEmpty;
+    if (auto it = cache.find(n); it != cache.end()) return it->second;
+    WriteSummary ws;
+    auto merge_child = [&](const Node *ch) {
+        if (!ch) return;
+        const auto &cw = GetWrittenVars(ch, purity, cache);
+        if (cw.may_alias) ws.may_alias = true;
+        if (!cw.vars.empty()) ws.vars.insert(cw.vars.begin(), cw.vars.end());
+    };
     auto mark_write = [&](const Node *target) {
         auto rv = RootVarOfRef(target);
-        if (!rv) { may_alias = true; return; }
-        out.insert(rv);
-        if (rv->isglobal || rv->addrtaken || ContainsRefOrSlice(rv->type)) may_alias = true;
+        if (!rv) { ws.may_alias = true; return; }
+        ws.vars.insert(rv);
+        if (rv->isglobal || rv->addrtaken || ContainsRefOrSlice(rv->type)) ws.may_alias = true;
     };
     if (auto ife = Is<IfExpr>(n); ife && ife->lowered) {
-        CollectWrittenVars(ife->lowered, purity, out, may_alias);
-        return;
+        merge_child(ife->lowered);
+        return cache.emplace(n, std::move(ws)).first->second;
     }
     if (auto me = Is<MatchExpr>(n)) {
-        if (me->lowered) { CollectWrittenVars(me->lowered, purity, out, may_alias); return; }
+        if (me->lowered) {
+            merge_child(me->lowered);
+            return cache.emplace(n, std::move(ws)).first->second;
+        }
         for (auto &arm : me->arms) {
             if (arm.pat.byref || (arm.binder && IsMutRefOrSlice(arm.binder->type))) {
                 mark_write(me->scrutinee);
-                may_alias = true;
+                ws.may_alias = true;
             }
         }
     }
@@ -198,32 +216,32 @@ inline void CollectWrittenVars(const Node *n, const Purity &purity, unordered_se
         mark_write(inc->lval);
     } else if (auto fl = Is<ForLoop>(n); fl && fl->byref) {
         mark_write(fl->iter);
-        may_alias = true;
+        ws.may_alias = true;
     } else if (auto vd = Is<VarDecl>(n)) {
         if (!vd->lowered_stmts.empty()) {
-            for (auto ls : vd->lowered_stmts) CollectWrittenVars(ls, purity, out, may_alias);
-            return;
+            for (auto ls : vd->lowered_stmts) merge_child(ls);
+            return cache.emplace(n, std::move(ws)).first->second;
         }
         bool binds_mut = false;
         for (auto d : vd->defs) if (d && (vd->byref || IsMutRefOrSlice(d->type))) {
-            if (IsMutRefOrSlice(d->type) || vd->byref) { binds_mut = true; break; }
+            binds_mut = true; break;
         }
         if (binds_mut) {
             for (auto in : vd->inits) mark_write(in);
-            may_alias = true;
+            ws.may_alias = true;
         }
     } else if (auto call = Is<Call>(n)) {
         if (call->lowered) {
-            CollectWrittenVars(call->lowered, purity, out, may_alias);
-            return;
+            merge_child(call->lowered);
+            return cache.emplace(n, std::move(ws)).first->second;
         }
         if (call->builtin == B_TUPLE_CTOR && call->defaultinit) {
-            CollectWrittenVars(call->defaultinit, purity, out, may_alias);
-            return;
+            merge_child(call->defaultinit);
+            return cache.emplace(n, std::move(ws)).first->second;
         }
         auto args = call->ArgNodes();
         if (call->spec) {
-            if (!purity.IsPure(call->spec)) may_alias = true;
+            if (!purity.IsPure(call->spec)) ws.may_alias = true;
             for (size_t i = 0; i < args.size() && i < call->spec->params.size(); i++)
                 if (call->spec->params[i] && IsMutRefOrSlice(call->spec->params[i]->type))
                     mark_write(args[i]);
@@ -238,14 +256,14 @@ inline void CollectWrittenVars(const Node *n, const Purity &purity, unordered_se
             if (call->builtin == B_MOVE_FROM && args.size() >= 2) mark_write(args[1]);
             if ((call->builtin == B_TAKE || call->builtin == B_REPLACE || call->builtin == B_RESUME) && !args.empty())
                 mark_write(args[0]);
-            if (!Purity::BuiltinOk(call->builtin)) may_alias = true;
+            if (!Purity::BuiltinOk(call->builtin)) ws.may_alias = true;
         } else {
-            // Indirect / dispatch / fvbody call: conservatively treat all args as potentially mutated + impure.
-            may_alias = true;
+            ws.may_alias = true;
             for (auto a : args) mark_write(a);
         }
     }
-    RunChildren(const_cast<Node *>(n), [&](Node *ch) { CollectWrittenVars(ch, purity, out, may_alias); });
+    RunChildren(const_cast<Node *>(n), [&](Node *ch) { merge_child(ch); });
+    return cache.emplace(n, std::move(ws)).first->second;
 }
 
 inline bool MentionsTenantDefense(const Node *n) {
@@ -318,43 +336,45 @@ inline void PruneGuards(vector<DomGuard> &guards, const unordered_set<const VarD
     guards.resize(w);
 }
 
+inline void PruneGuardsNode(vector<DomGuard> &guards, const Node *n, const Purity &purity,
+                            WriteCache &wcache, const unordered_map<const VarDef *, VarUsage> &usage) {
+    if (guards.empty() || !n) return;
+    const auto &ws = GetWrittenVars(n, purity, wcache);
+    PruneGuards(guards, ws.vars, ws.may_alias, usage);
+}
+
 // ---- U6: Shielded Redundant Branches ----
 template<typename RecordFn>
-inline void ScanU6Branches(const Node *n, const Purity &purity,
+inline void ScanU6Branches(const Node *n, const Purity &purity, WriteCache &wcache,
                            const unordered_map<const VarDef *, VarUsage> &usage,
                            vector<DomGuard> &dom, RecordFn &record) {
     if (!n) return;
     if (auto df = Is<Defer>(n)) {
         vector<DomGuard> empty_dom;
-        ScanU6Branches(df->body, purity, usage, empty_dom, record);
+        ScanU6Branches(df->body, purity, wcache, usage, empty_dom, record);
         return;
     }
     if (auto blk = Is<Block>(n)) {
         vector<DomGuard> cur = dom;
         for (auto st : blk->stmts) {
-            ScanU6Branches(st, purity, usage, cur, record);
+            ScanU6Branches(st, purity, wcache, usage, cur, record);
             if (auto ife = Is<IfExpr>(st); ife && !ife->lowered && !ife->contract && !ife->elseb && BlockAlwaysReturns(ife->thenb)) {
-                unordered_set<const VarDef *> cw;
-                bool ci = false;
-                CollectWrittenVars(ife->cond, purity, cw, ci);
-                PruneGuards(cur, cw, ci, usage);
+                const auto &cw = GetWrittenVars(ife->cond, purity, wcache);
+                PruneGuards(cur, cw.vars, cw.may_alias, usage);
                 DomGuard dc { ife->cond, false, {} };
                 CollectReferencedVars(ife->cond, dc.vars);
-                if (!dc.vars.empty() && !MentionsTenantDefense(ife->cond) && VarsUntouched(dc.vars, cw))
+                if (!dc.vars.empty() && !MentionsTenantDefense(ife->cond) && VarsUntouched(dc.vars, cw.vars))
                     cur.push_back(std::move(dc));
                 continue;
             }
-            unordered_set<const VarDef *> sw;
-            bool si = false;
-            CollectWrittenVars(st, purity, sw, si);
-            PruneGuards(cur, sw, si, usage);
+            PruneGuardsNode(cur, st, purity, wcache, usage);
         }
-        if (blk->tail) ScanU6Branches(blk->tail, purity, usage, cur, record);
+        if (blk->tail) ScanU6Branches(blk->tail, purity, wcache, usage, cur, record);
         return;
     }
     if (auto ife = Is<IfExpr>(n); ife && !ife->contract) {
         if (ife->lowered) {
-            ScanU6Branches(ife->lowered, purity, usage, dom, record);
+            ScanU6Branches(ife->lowered, purity, wcache, usage, dom, record);
             return;
         }
         if (!MentionsTenantDefense(ife->cond)) {
@@ -377,122 +397,106 @@ inline void ScanU6Branches(const Node *n, const Purity &purity,
             }
             if (why) record(ife, why);
         }
-        unordered_set<const VarDef *> cw;
-        bool ci = false;
-        CollectWrittenVars(ife->cond, purity, cw, ci);
+        const auto &cw = GetWrittenVars(ife->cond, purity, wcache);
         vector<DomGuard> base = dom;
-        PruneGuards(base, cw, ci, usage);
+        PruneGuards(base, cw.vars, cw.may_alias, usage);
         DomGuard tdc { ife->cond, true, {} };
         CollectReferencedVars(ife->cond, tdc.vars);
-        bool push_ok = !tdc.vars.empty() && VarsUntouched(tdc.vars, cw);
+        bool push_ok = !tdc.vars.empty() && VarsUntouched(tdc.vars, cw.vars);
         vector<DomGuard> tdom = base;
         if (push_ok) tdom.push_back(tdc);
-        ScanU6Branches(ife->thenb, purity, usage, tdom, record);
+        ScanU6Branches(ife->thenb, purity, wcache, usage, tdom, record);
         if (ife->elseb) {
             vector<DomGuard> edom = base;
             if (push_ok) edom.push_back(DomGuard { ife->cond, false, tdc.vars });
-            ScanU6Branches(ife->elseb, purity, usage, edom, record);
+            ScanU6Branches(ife->elseb, purity, wcache, usage, edom, record);
         }
         return;
     }
     if (auto lp = Is<ForLoop>(n)) {
-        ScanU6Branches(lp->iter, purity, usage, dom, record);
+        ScanU6Branches(lp->iter, purity, wcache, usage, dom, record);
         vector<DomGuard> ldom = dom;
-        unordered_set<const VarDef *> lw;
-        bool li = false;
-        CollectWrittenVars(lp, purity, lw, li);
-        PruneGuards(ldom, lw, li, usage);
-        ScanU6Branches(lp->body, purity, usage, ldom, record);
+        PruneGuardsNode(ldom, lp, purity, wcache, usage);
+        ScanU6Branches(lp->body, purity, wcache, usage, ldom, record);
         return;
     }
     if (auto wh = Is<While>(n)) {
         vector<DomGuard> ldom = dom;
-        unordered_set<const VarDef *> lw;
-        bool li = false;
-        CollectWrittenVars(wh->cond, purity, lw, li);
-        CollectWrittenVars(wh->body, purity, lw, li);
-        PruneGuards(ldom, lw, li, usage);
-        ScanU6Branches(wh->cond, purity, usage, ldom, record);
-        ScanU6Branches(wh->body, purity, usage, ldom, record);
+        if (!ldom.empty()) {
+            PruneGuardsNode(ldom, wh->cond, purity, wcache, usage);
+            PruneGuardsNode(ldom, wh->body, purity, wcache, usage);
+        }
+        ScanU6Branches(wh->cond, purity, wcache, usage, ldom, record);
+        ScanU6Branches(wh->body, purity, wcache, usage, ldom, record);
         return;
     }
     if (auto le = Is<LoopExpr>(n)) {
         vector<DomGuard> ldom = dom;
-        unordered_set<const VarDef *> lw;
-        bool li = false;
-        CollectWrittenVars(le->body, purity, lw, li);
-        PruneGuards(ldom, lw, li, usage);
-        ScanU6Branches(le->body, purity, usage, ldom, record);
+        PruneGuardsNode(ldom, le->body, purity, wcache, usage);
+        ScanU6Branches(le->body, purity, wcache, usage, ldom, record);
         return;
     }
     if (auto me = Is<MatchExpr>(n)) {
-        if (me->lowered) { ScanU6Branches(me->lowered, purity, usage, dom, record); return; }
+        if (me->lowered) { ScanU6Branches(me->lowered, purity, wcache, usage, dom, record); return; }
         vector<DomGuard> mbase = dom;
         auto scan_prune = [&](const Node *e) {
             if (!e) return;
-            ScanU6Branches(e, purity, usage, mbase, record);
-            unordered_set<const VarDef *> w; bool ma = false;
-            CollectWrittenVars(e, purity, w, ma);
-            PruneGuards(mbase, w, ma, usage);
+            ScanU6Branches(e, purity, wcache, usage, mbase, record);
+            PruneGuardsNode(mbase, e, purity, wcache, usage);
         };
         scan_prune(me->scrutinee);
         for (auto es : me->extra_scrutinees) scan_prune(es);
         for (auto &arm : me->arms) {
             vector<DomGuard> ag = mbase;
-            if (arm.pat.byref || (arm.binder && IsMutRefOrSlice(arm.binder->type))) {
+            if (!ag.empty() && (arm.pat.byref || (arm.binder && IsMutRefOrSlice(arm.binder->type)))) {
                 unordered_set<const VarDef *> w;
                 if (auto rv = RootVarOfRef(me->scrutinee)) w.insert(rv);
                 PruneGuards(ag, w, true, usage);
             }
             if (arm.guard) {
-                ScanU6Branches(arm.guard, purity, usage, ag, record);
-                unordered_set<const VarDef *> gw; bool gma = false;
-                CollectWrittenVars(arm.guard, purity, gw, gma);
-                PruneGuards(ag, gw, gma, usage);
-                PruneGuards(mbase, gw, gma, usage);
+                ScanU6Branches(arm.guard, purity, wcache, usage, ag, record);
+                if (!ag.empty() || !mbase.empty()) {
+                    const auto &gw = GetWrittenVars(arm.guard, purity, wcache);
+                    PruneGuards(ag, gw.vars, gw.may_alias, usage);
+                    PruneGuards(mbase, gw.vars, gw.may_alias, usage);
+                }
             }
-            ScanU6Branches(arm.body, purity, usage, ag, record);
+            ScanU6Branches(arm.body, purity, wcache, usage, ag, record);
         }
         return;
     }
     if (auto bi = Is<Binary>(n)) {
         vector<DomGuard> cur = dom;
-        ScanU6Branches(bi->left, purity, usage, cur, record);
-        unordered_set<const VarDef *> lw; bool lma = false;
-        CollectWrittenVars(bi->left, purity, lw, lma);
-        PruneGuards(cur, lw, lma, usage);
-        ScanU6Branches(bi->right, purity, usage, cur, record);
+        ScanU6Branches(bi->left, purity, wcache, usage, cur, record);
+        PruneGuardsNode(cur, bi->left, purity, wcache, usage);
+        ScanU6Branches(bi->right, purity, wcache, usage, cur, record);
         return;
     }
     if (auto call = Is<Call>(n)) {
-        if (call->lowered) { ScanU6Branches(call->lowered, purity, usage, dom, record); return; }
+        if (call->lowered) { ScanU6Branches(call->lowered, purity, wcache, usage, dom, record); return; }
         if (call->builtin == B_TUPLE_CTOR && call->defaultinit) {
-            ScanU6Branches(call->defaultinit, purity, usage, dom, record);
+            ScanU6Branches(call->defaultinit, purity, wcache, usage, dom, record);
             return;
         }
         vector<DomGuard> cur = dom;
         for (auto a : call->ArgNodes()) {
-            ScanU6Branches(a, purity, usage, cur, record);
-            unordered_set<const VarDef *> aw; bool ama = false;
-            CollectWrittenVars(a, purity, aw, ama);
-            PruneGuards(cur, aw, ama, usage);
+            ScanU6Branches(a, purity, wcache, usage, cur, record);
+            PruneGuardsNode(cur, a, purity, wcache, usage);
         }
         if (call->defaultinit) {
             vector<DomGuard> empty_dom;
-            ScanU6Branches(call->defaultinit, purity, usage, empty_dom, record);
+            ScanU6Branches(call->defaultinit, purity, wcache, usage, empty_dom, record);
         }
         if (call->fvbody) {
             vector<DomGuard> empty_dom;
-            ScanU6Branches(call->fvbody, purity, usage, empty_dom, record);
+            ScanU6Branches(call->fvbody, purity, wcache, usage, empty_dom, record);
         }
         return;
     }
     vector<DomGuard> cur = dom;
     RunChildren(const_cast<Node *>(n), [&](Node *ch) {
-        ScanU6Branches(ch, purity, usage, cur, record);
-        unordered_set<const VarDef *> cw; bool cma = false;
-        CollectWrittenVars(ch, purity, cw, cma);
-        PruneGuards(cur, cw, cma, usage);
+        ScanU6Branches(ch, purity, wcache, usage, cur, record);
+        PruneGuardsNode(cur, ch, purity, wcache, usage);
     });
 }
 
@@ -912,6 +916,7 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
         vector<DomGuard> dom_guards;
     };
     unordered_map<const SFunction *, vector<CallSiteInfo>> call_sites;
+    WriteCache wcache;
 
     std::function<void(const Node *, vector<DomGuard> &, const VarDecl *)> scan_sites =
         [&](const Node *n, vector<DomGuard> &guards, const VarDecl *enclosing_vd) {
@@ -934,42 +939,34 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                 mark_type_fields_read(bi->right ? bi->right->exprtype : nullptr);
             }
             if (auto blk = Is<Block>(n)) {
-                vector<DomGuard> cur = guards;
+                vector<DomGuard> cur = want_str ? guards : vector<DomGuard>{};
                 for (auto st : blk->stmts) {
                     if (auto vd = Is<VarDecl>(st)) {
                         if (!vd->lowered_stmts.empty()) {
                             for (auto ls : vd->lowered_stmts) {
                                 scan_sites(ls, cur, nullptr);
-                                unordered_set<const VarDef *> lw; bool lma = false;
-                                CollectWrittenVars(ls, purity, lw, lma);
-                                PruneGuards(cur, lw, lma, usage);
+                                if (want_str) PruneGuardsNode(cur, ls, purity, wcache, usage);
                             }
                         } else {
                             bool plain_multi = !vd->pat && vd->inits.size() == 1;
                             for (auto in : vd->inits) {
                                 scan_sites(in, cur, plain_multi ? vd : nullptr);
-                                unordered_set<const VarDef *> iw; bool ima = false;
-                                CollectWrittenVars(in, purity, iw, ima);
-                                PruneGuards(cur, iw, ima, usage);
+                                if (want_str) PruneGuardsNode(cur, in, purity, wcache, usage);
                             }
                         }
                     } else {
                         scan_sites(st, cur, nullptr);
                     }
+                    if (!want_str) continue;
                     if (auto ife = Is<IfExpr>(st); ife && !ife->lowered && !ife->contract && !ife->elseb && BlockAlwaysReturns(ife->thenb)) {
-                        unordered_set<const VarDef *> cw;
-                        bool ci = false;
-                        CollectWrittenVars(ife->cond, purity, cw, ci);
-                        PruneGuards(cur, cw, ci, usage);
+                        const auto &cw = GetWrittenVars(ife->cond, purity, wcache);
+                        PruneGuards(cur, cw.vars, cw.may_alias, usage);
                         DomGuard dg { ife->cond, false, {} };
                         CollectReferencedVars(ife->cond, dg.vars);
-                        if (!dg.vars.empty() && VarsUntouched(dg.vars, cw)) cur.push_back(std::move(dg));
+                        if (!dg.vars.empty() && VarsUntouched(dg.vars, cw.vars)) cur.push_back(std::move(dg));
                         continue;
                     }
-                    unordered_set<const VarDef *> sw;
-                    bool si = false;
-                    CollectWrittenVars(st, purity, sw, si);
-                    PruneGuards(cur, sw, si, usage);
+                    PruneGuardsNode(cur, st, purity, wcache, usage);
                 }
                 if (blk->tail) scan_sites(blk->tail, cur, nullptr);
                 return;
@@ -980,14 +977,17 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                     return;
                 }
                 scan_sites(ife->cond, guards, nullptr);
-                unordered_set<const VarDef *> cw;
-                bool ci = false;
-                CollectWrittenVars(ife->cond, purity, cw, ci);
+                if (!want_str) {
+                    scan_sites(ife->thenb, guards, nullptr);
+                    if (ife->elseb) scan_sites(ife->elseb, guards, nullptr);
+                    return;
+                }
+                const auto &cw = GetWrittenVars(ife->cond, purity, wcache);
                 vector<DomGuard> base = guards;
-                PruneGuards(base, cw, ci, usage);
+                PruneGuards(base, cw.vars, cw.may_alias, usage);
                 DomGuard tdg { ife->cond, true, {} };
                 CollectReferencedVars(ife->cond, tdg.vars);
-                bool push_ok = !tdg.vars.empty() && VarsUntouched(tdg.vars, cw);
+                bool push_ok = !tdg.vars.empty() && VarsUntouched(tdg.vars, cw.vars);
                 vector<DomGuard> tg = base;
                 if (push_ok) tg.push_back(tdg);
                 scan_sites(ife->thenb, tg, nullptr);
@@ -1000,70 +1000,60 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
             }
             if (auto lp = Is<ForLoop>(n)) {
                 scan_sites(lp->iter, guards, nullptr);
-                vector<DomGuard> lg = guards;
-                unordered_set<const VarDef *> lw;
-                bool li = false;
-                CollectWrittenVars(lp, purity, lw, li);
-                PruneGuards(lg, lw, li, usage);
+                vector<DomGuard> lg = want_str ? guards : vector<DomGuard>{};
+                if (want_str) PruneGuardsNode(lg, lp, purity, wcache, usage);
                 scan_sites(lp->body, lg, nullptr);
                 return;
             }
             if (auto wh = Is<While>(n)) {
-                vector<DomGuard> lg = guards;
-                unordered_set<const VarDef *> lw;
-                bool li = false;
-                CollectWrittenVars(wh->cond, purity, lw, li);
-                CollectWrittenVars(wh->body, purity, lw, li);
-                PruneGuards(lg, lw, li, usage);
+                vector<DomGuard> lg = want_str ? guards : vector<DomGuard>{};
+                if (want_str && !lg.empty()) {
+                    PruneGuardsNode(lg, wh->cond, purity, wcache, usage);
+                    PruneGuardsNode(lg, wh->body, purity, wcache, usage);
+                }
                 scan_sites(wh->cond, lg, nullptr);
                 scan_sites(wh->body, lg, nullptr);
                 return;
             }
             if (auto le = Is<LoopExpr>(n)) {
-                vector<DomGuard> lg = guards;
-                unordered_set<const VarDef *> lw;
-                bool li = false;
-                CollectWrittenVars(le->body, purity, lw, li);
-                PruneGuards(lg, lw, li, usage);
+                vector<DomGuard> lg = want_str ? guards : vector<DomGuard>{};
+                if (want_str) PruneGuardsNode(lg, le->body, purity, wcache, usage);
                 scan_sites(le->body, lg, nullptr);
                 return;
             }
             if (auto me = Is<MatchExpr>(n)) {
                 if (me->lowered) { scan_sites(me->lowered, guards, nullptr); return; }
-                vector<DomGuard> mbase = guards;
+                vector<DomGuard> mbase = want_str ? guards : vector<DomGuard>{};
                 auto scan_prune = [&](const Node *e) {
                     if (!e) return;
                     scan_sites(e, mbase, nullptr);
-                    unordered_set<const VarDef *> w; bool ma = false;
-                    CollectWrittenVars(e, purity, w, ma);
-                    PruneGuards(mbase, w, ma, usage);
+                    if (want_str) PruneGuardsNode(mbase, e, purity, wcache, usage);
                 };
                 scan_prune(me->scrutinee);
                 for (auto es : me->extra_scrutinees) scan_prune(es);
                 for (auto &arm : me->arms) {
                     vector<DomGuard> ag = mbase;
-                    if (arm.pat.byref || (arm.binder && IsMutRefOrSlice(arm.binder->type))) {
+                    if (want_str && !ag.empty() && (arm.pat.byref || (arm.binder && IsMutRefOrSlice(arm.binder->type)))) {
                         unordered_set<const VarDef *> w;
                         if (auto rv = RootVarOfRef(me->scrutinee)) w.insert(rv);
                         PruneGuards(ag, w, true, usage);
                     }
                     if (arm.guard) {
                         scan_sites(arm.guard, ag, nullptr);
-                        unordered_set<const VarDef *> gw; bool gma = false;
-                        CollectWrittenVars(arm.guard, purity, gw, gma);
-                        PruneGuards(ag, gw, gma, usage);
-                        PruneGuards(mbase, gw, gma, usage);
+                        if (want_str && (!ag.empty() || !mbase.empty())) {
+                            const auto &gw = GetWrittenVars(arm.guard, purity, wcache);
+                            PruneGuards(ag, gw.vars, gw.may_alias, usage);
+                            PruneGuards(mbase, gw.vars, gw.may_alias, usage);
+                        }
                     }
                     scan_sites(arm.body, ag, nullptr);
                 }
                 return;
             }
             if (auto bi = Is<Binary>(n)) {
-                vector<DomGuard> cur = guards;
+                vector<DomGuard> cur = want_str ? guards : vector<DomGuard>{};
                 scan_sites(bi->left, cur, nullptr);
-                unordered_set<const VarDef *> lw; bool lma = false;
-                CollectWrittenVars(bi->left, purity, lw, lma);
-                PruneGuards(cur, lw, lma, usage);
+                if (want_str) PruneGuardsNode(cur, bi->left, purity, wcache, usage);
                 scan_sites(bi->right, cur, nullptr);
                 return;
             }
@@ -1081,12 +1071,10 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                     for (auto a : call->ArgNodes()) mark_type_fields_read(a ? a->exprtype : nullptr);
                     mark_type_fields_read(call->exprtype);
                 }
-                vector<DomGuard> cur = guards;
+                vector<DomGuard> cur = want_str ? guards : vector<DomGuard>{};
                 for (auto a : call->ArgNodes()) {
                     scan_sites(a, cur, nullptr);
-                    unordered_set<const VarDef *> aw; bool ama = false;
-                    CollectWrittenVars(a, purity, aw, ama);
-                    PruneGuards(cur, aw, ama, usage);
+                    if (want_str) PruneGuardsNode(cur, a, purity, wcache, usage);
                 }
                 if (call->defaultinit) {
                     vector<DomGuard> empty_g;
@@ -1106,7 +1094,7 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                     } else if (nret > 0) {
                         csi.used_ret_mask = (nret >= 64) ? ~uint64_t(0) : ((uint64_t(1) << nret) - 1);
                     }
-                    csi.dom_guards = cur;
+                    if (want_str) csi.dom_guards = cur;
                     call_sites[call->spec->sf].push_back(std::move(csi));
                 }
                 if (call->fvbody) {
@@ -1116,31 +1104,25 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                 return;
             }
             if (auto vd = Is<VarDecl>(n)) {
-                vector<DomGuard> cur = guards;
+                vector<DomGuard> cur = want_str ? guards : vector<DomGuard>{};
                 if (!vd->lowered_stmts.empty()) {
                     for (auto ls : vd->lowered_stmts) {
                         scan_sites(ls, cur, nullptr);
-                        unordered_set<const VarDef *> lw; bool lma = false;
-                        CollectWrittenVars(ls, purity, lw, lma);
-                        PruneGuards(cur, lw, lma, usage);
+                        if (want_str) PruneGuardsNode(cur, ls, purity, wcache, usage);
                     }
                 } else {
                     bool plain_multi = !vd->pat && vd->inits.size() == 1;
                     for (auto in : vd->inits) {
                         scan_sites(in, cur, plain_multi ? vd : nullptr);
-                        unordered_set<const VarDef *> iw; bool ima = false;
-                        CollectWrittenVars(in, purity, iw, ima);
-                        PruneGuards(cur, iw, ima, usage);
+                        if (want_str) PruneGuardsNode(cur, in, purity, wcache, usage);
                     }
                 }
                 return;
             }
-            vector<DomGuard> cur = guards;
+            vector<DomGuard> cur = want_str ? guards : vector<DomGuard>{};
             RunChildren(const_cast<Node *>(n), [&](Node *ch) {
                 scan_sites(ch, cur, nullptr);
-                unordered_set<const VarDef *> cw; bool cma = false;
-                CollectWrittenVars(ch, purity, cw, cma);
-                PruneGuards(cur, cw, cma, usage);
+                if (want_str) PruneGuardsNode(cur, ch, purity, wcache, usage);
             });
         };
 
@@ -1221,7 +1203,7 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                     }
                 };
                 vector<DomGuard> dom;
-                ScanU6Branches(sp->body, purity, usage, dom, rec);
+                ScanU6Branches(sp->body, purity, wcache, usage, dom, rec);
             }
             for (auto &[k, v] : u6_agg) {
                 if (v.first == (int)specs.size()) {

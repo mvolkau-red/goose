@@ -14,7 +14,7 @@
 //   goose run tools/verify_claims.goose -- <manifest.json> [--json]
 //   goose --verdict=claims --format=json foo.goose | goose run tools/verify_claims.goose -- --stdin [--json]
 
-import std, os, json;
+import std, os, json, proc;
 
 // Exact signed 128-bit integer `(hi: i64, lo: u64)` representing `hi * 2^64 + lo`.
 struct I128 {
@@ -346,22 +346,188 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
     return st.failures == 0;
 }
 
+// Step 42-0 (G5b): Contract & TCB-only PR diff (`--spec-diff <base-ref>`).
+// Rejects option-injection / range-hijack / JSON-unsafe refs via a strict allowlist and extracts
+// ONLY contract/spec/TCB surface changes (`requires`, `ensures`, `old(`, `sealed`, `invariant`,
+// `checkfree`, `@constant_time`, `#secret`, `#policy`, `#migrate`, `#view`, `@law::`, `@spec::`,
+// `@sometimes`, `@verify::shadow`, `@z3::`, `extern`, `trusted`, `as!`) from
+// `git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ -U0 <base-ref> -- <pathspec>`,
+// emitting a <=40-line receipt.
+pure fn is_safe_git_ref(ref_s: const u8[:]) -> bool {
+    if ref_s.len == 0 || ref_s.len > 128 { return false; }
+    if ref_s[0] == '-' || ref_s[0] == '.' || ref_s[0] == '/' || ref_s[0] == '^' || ref_s[0] == '~' { return false; }
+    let last = ref_s[ref_s.len - 1];
+    if last == '.' || last == '/' { return false; }
+    var prev: u8 = 0;
+    for b in ref_s {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+                 b == '.' || b == '_' || b == '/' || b == '~' || b == '^' || b == '-';
+        if !ok { return false; }
+        if (b == '.' && prev == '.') || (b == '/' && prev == '/') || (b == '-' && prev == '^') { return false; }
+        prev = b;
+    }
+    return true;
+}
+
+pure fn is_safe_pathspec(ps: const u8[:]) -> bool {
+    if ps.len == 0 { return true; }
+    if ps.len > 512 || ps[0] == '-' || ps[0] == ':' { return false; }
+    for b in ps {
+        if b < 32 || b == 127 { return false; }
+    }
+    return true;
+}
+
+pure fn is_ident_byte(b: u8) -> bool {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+pure fn has_kw(t: const u8[:], kw: const u8[:], check_right: bool = true) -> bool {
+    if kw.len == 0 || t.len < kw.len { return false; }
+    var off: i64 = 0;
+    while off + kw.len <= t.len {
+        let p = find(t[off..], kw);
+        if p < 0 { return false; }
+        let idx = off + p;
+        let lok = (idx == 0) || !is_ident_byte(t[idx - 1]);
+        let rok = !check_right || (idx + kw.len == t.len) || !is_ident_byte(t[idx + kw.len]);
+        if lok && rok { return true; }
+        off = idx + 1;
+    }
+    return false;
+}
+
+pure fn line_is_spec_or_tcb(ln: const u8[:]) -> bool {
+    let t = trim(ln);
+    if t.len == 0 || (t.len >= 2 && t[0] == '/' && t[1] == '/') { return false; }
+    return has_kw(t, "requires") || has_kw(t, "ensures") || has_kw(t, "old(", false) ||
+           has_kw(t, "sealed") || has_kw(t, "invariant") || has_kw(t, "checkfree") ||
+           has_kw(t, "extern") || has_kw(t, "trusted") || has_kw(t, "as!", false) ||
+           find(t, "@constant_time") >= 0 || find(t, "#secret") >= 0 ||
+           find(t, "#policy") >= 0 || find(t, "#migrate") >= 0 || find(t, "#view") >= 0 ||
+           find(t, "@law::") >= 0 || find(t, "@spec::") >= 0 || find(t, "@sometimes") >= 0 ||
+           find(t, "@verify::shadow") >= 0 || find(t, "@z3::") >= 0;
+}
+
+fn run_spec_diff(base_ref: const u8[:], target_filter: const u8[:], as_json: bool, fail_on_change: bool) -> i64 {
+    if !is_safe_git_ref(base_ref) {
+        eprint("verify_claims: --spec-diff invalid git ref: ", base_ref);
+        return 2;
+    }
+    if !is_safe_pathspec(target_filter) {
+        eprint("verify_claims: --spec-diff invalid target pathspec: ", target_filter);
+        return 2;
+    }
+    var diff_out: u8[>..] = [];
+    var diff_err: u8[>..] = [];
+    let pathspec: const u8[:] = if target_filter.len > 0 { target_filter } else { "*.goose" };
+    let rc = proc::run_args(["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                             "--src-prefix=a/", "--dst-prefix=b/", "-U0", base_ref, "--", pathspec],
+                            diff_out, diff_err);
+    if rc != 0 {
+        eprint("verify_claims: --spec-diff git diff failed (exit ", rc, "): ", diff_err[..]);
+        return 2;
+    }
+    var cur_file: u8[>..] = [];
+    var receipt: u8[>..] = [];
+    var added: i64 = 0;
+    var removed: i64 = 0;
+    var emitted: i64 = 0;
+    var truncated: i64 = 0;
+    var pos: i64 = 0;
+    while pos < diff_out.len {
+        var eol = pos;
+        while eol < diff_out.len && diff_out[eol] != '\n' { eol += 1; }
+        var end = eol;
+        if end > pos && diff_out[end - 1] == '\r' { end -= 1; }
+        let line = diff_out[pos..end];
+        pos = eol + 1;
+        if line.len >= 6 && line[0..6] == "--- a/" {
+            cur_file.clear();
+            cur_file.append(line[6..]);
+            continue;
+        }
+        if line.len >= 6 && line[0..6] == "+++ b/" {
+            cur_file.clear();
+            cur_file.append(line[6..]);
+            continue;
+        }
+        if line.len >= 4 && (line[0..4] == "+++ " || line[0..4] == "--- ") { continue; }
+        if line.len >= 2 && (line[0] == '+' || line[0] == '-') {
+            let body = line[1..];
+            if line_is_spec_or_tcb(body) {
+                if line[0] == '+' { added += 1; } else { removed += 1; }
+                if emitted < 38 {
+                    format(receipt, "  ", cur_file[..], ": ", line[0..1], trim(body), "\n");
+                    emitted += 1;
+                } else {
+                    truncated += 1;
+                }
+            }
+        }
+    }
+    let changed = (added + removed) > 0;
+    if as_json {
+        print("{\"status\":\"", if changed { "SPEC_SURFACE_CHANGED" } else { "SPEC_SURFACE_CLEAN" },
+              "\",\"base_ref\":\"", base_ref,
+              "\",\"added\":", added, ",\"removed\":", removed,
+              ",\"shown\":", emitted, ",\"truncated\":", truncated, "}");
+    } else if changed {
+        print("SPEC_SURFACE_CHANGED (base=", base_ref, " +", added, "/-", removed, "):");
+        if receipt.len > 0 { write_stdout(receipt[..]); }
+        if truncated > 0 { print("  ... (", truncated, " additional contract/TCB line(s) truncated)"); }
+    } else {
+        print("SPEC_SURFACE_CLEAN (base=", base_ref, " +0/-0 contract/TCB surface changes)");
+    }
+    if fail_on_change && changed { return 1; }
+    return 0;
+}
+
 fn main() {
     let av = args();
     var path: u8[>..] = [];
+    var spec_diff_ref: u8[>..] = [];
     var use_stdin = false;
     var as_json = false;
-    for i in 1..av.len {
+    var fail_on_change = false;
+    var i: i64 = 1;
+    while i < av.len {
         let a = av[i];
         if a == "--stdin" || a == "-" { use_stdin = true; }
         else if a == "--json" || a == "--format=json" { as_json = true; }
-        else if a == "--help" || a == "-h" {
+        else if a == "--fail-on-change" { fail_on_change = true; }
+        else if a == "--spec-diff" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                eprint("verify_claims: --spec-diff requires <base-ref>");
+                exit(2);
+            }
+            spec_diff_ref.clear();
+            spec_diff_ref.append(av[i + 1]);
+            i += 1;
+        } else if a.len >= 12 && a[0..12] == "--spec-diff=" {
+            if a.len == 12 {
+                eprint("verify_claims: --spec-diff= requires <base-ref>");
+                exit(2);
+            }
+            spec_diff_ref.clear();
+            spec_diff_ref.append(a[12..]);
+        } else if a == "--help" || a == "-h" {
             print("Usage: verify_claims <manifest.json|--stdin> [--json]");
+            print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
             return;
+        } else if a.len > 0 && a[0] == '-' {
+            eprint("verify_claims: unknown option: ", a);
+            exit(2);
         } else {
             path.clear();
             path.append(a);
         }
+        i += 1;
+    }
+    if spec_diff_ref.len > 0 {
+        let rc = run_spec_diff(spec_diff_ref[..], path[..], as_json, fail_on_change);
+        if rc != 0 { exit(rc); }
+        return;
     }
     var buf: u8[>..] = [];
     if use_stdin || path.len == 0 {

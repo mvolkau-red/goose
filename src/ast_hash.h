@@ -842,9 +842,22 @@ struct AstSemanticHasher {
                 HashNode(h, x->lval, sc, depth + 1, concrete_mode);
                 break;
             }
-            case NK_InlineBlock:
-                HashNode(h, static_cast<const InlineBlock *>(n)->body, sc, depth + 1, concrete_mode);
+            case NK_InlineBlock: {
+                auto ib = static_cast<const InlineBlock *>(n);
+                // G1: For pure `@z3::opaque` inlined callees without mutable-ref params, hash only
+                // the call header (`inline_arg`/`synthetic_header`/`__old*`/`requires`) + callee
+                // signature & contracts so editing the opaque body keeps callers on `z3fn8` CAS!
+                if (modular_opaque && IsPureImmutableOpaqueInline(ib)) {
+                    Tag(h, "IB_OPQ");
+                    ForEachOpaqueHeaderStmt(ib, [&](const Node *s0) {
+                        HashNode(h, s0, sc, depth + 1, concrete_mode);
+                    });
+                    HashOpaqueSpecSig(h, ib->spec);
+                    break;
+                }
+                HashNode(h, ib->body, sc, depth + 1, concrete_mode);
                 break;
+            }
             case NK_FnDecl: {
                 auto x = static_cast<const FnDecl *>(n);
                 if (x->sf) HashFunctionInto(h, x->sf, sc, depth + 1);
@@ -1154,6 +1167,177 @@ struct AstSemanticHasher {
                 h.UpdateByte(0);
             }
         }
+        return h.Hex();
+    }
+
+    static bool HasNoteName(const vector<Note> &notes, string_view name) {
+        for (auto &n : notes) if (n.name == name) return true;
+        return false;
+    }
+
+    bool modular_opaque = false;
+
+    static bool IsPureImmutableOpaqueInline(const InlineBlock *ib) {
+        if (!ib || !ib->spec || !ib->spec->sf || !ib->spec->sf->ispure ||
+            !HasNoteName(ib->spec->sf->notes, "z3::opaque"))
+            return false;
+        for (auto &pm : ib->spec->sf->params) if (pm.isvar) return false;
+        return true;
+    }
+
+    template<typename Fn>
+    static void ForEachOpaqueHeaderStmt(const InlineBlock *ib, Fn &&fn) {
+        if (!ib || !ib->body) return;
+        for (auto s0 : ib->body->stmts) {
+            if (auto d = Is<VarDecl>(s0); d && (d->inline_arg || d->synthetic_header ||
+                    (d->defs.size() == 1 && d->defs[0] && d->defs[0]->name.substr(0, 5) == "__old"))) {
+                fn(s0);
+                continue;
+            }
+            if (auto ie = Is<IfExpr>(s0); ie && ie->contract == 1) {
+                fn(s0);
+                continue;
+            }
+            break;
+        }
+    }
+
+    void HashSpecHeader(Blake3 &h, const char *tag, const FnSpec *sp, Scope &sc) {
+        Tag(h, tag);
+        Str(h, sp->sf->qname);
+        h.UpdateByte((sp->sf->isextern ? 1 : 0) | (sp->sf->trusted ? 2 : 0) |
+                     (sp->sf->ispure ? 4 : 0) | (sp->sf->checkfree ? 8 : 0));
+        HashNotes(h, sp->sf->notes);
+        U64(h, (uint64_t)sp->bindings.size());
+        for (auto &[bn, bt] : sp->bindings) {
+            Str(h, bn);
+            HashType(h, bt, sc, 0, true);
+        }
+        U64(h, (uint64_t)sp->sf->params.size());
+        for (auto &pm : sp->sf->params) {
+            h.UpdateByte(pm.isvar ? 1 : 0);
+            HashNotes(h, pm.notes);
+            U64(h, (uint64_t)sc.BindVar(pm.name));
+        }
+        U64(h, (uint64_t)sp->argtypes.size());
+        for (auto t : sp->argtypes) HashType(h, t, sc, 0, true);
+        U64(h, (uint64_t)sp->rets.size());
+        for (auto r : sp->rets) HashType(h, r, sc, 0, true);
+        U64(h, (uint64_t)sp->sf->requires_.size());
+        for (auto rq : sp->sf->requires_) HashNode(h, rq, sc, 0, false);
+        U64(h, (uint64_t)sp->sf->olds.size());
+        for (auto ol : sp->sf->olds) HashNode(h, ol, sc, 0, false);
+        U64(h, (uint64_t)sp->sf->ensures_.size());
+        for (auto en : sp->sf->ensures_) HashNode(h, en, sc, 0, false);
+    }
+
+    void HashOpaqueSpecSig(Blake3 &h, const FnSpec *sp) {
+        if (!sp || !sp->sf) return;
+        Scope sc;
+        HashSpecHeader(h, "OPQ", sp, sc);
+        // Hash any globals (including imported-namespace & transitive global initializers)
+        // referenced inside the opaque callee's contract clauses so editing `const A = 10`
+        // referenced via `const B = A + 1` in `ensures result == B` invalidates callers' `z3fn8`!
+        set<const VarDecl *> seen_g;
+        vector<string> ghashes;
+        function<void(const Node *, string_view)> scan_cg = [&](const Node *n, string_view cur_ns) {
+            if (!n) return;
+            if (auto id = Is<Ident>(n)) {
+                string_view ns = cur_ns, nm = id->name;
+                bool qualified = false;
+                if (auto sep = nm.rfind("::"); sep != string_view::npos) {
+                    ns = nm.substr(0, sep);
+                    nm = nm.substr(sep + 2);
+                    qualified = true;
+                }
+                const VarDecl *g = nullptr;
+                for (auto cand : ast.globals) {
+                    if (!cand) continue;
+                    bool ns_match = (cand->ns == ns) || (!qualified && cand->ns.empty());
+                    if (!ns_match) continue;
+                    for (auto d : cand->defs)
+                        if (d && d->name == nm) { g = cand; break; }
+                    if (g && cand->ns == ns) break;
+                }
+                if (!g && !qualified) {
+                    // Fallback for unqualified globals imported via `use mod::K` / `use mod::*`.
+                    for (auto cand : ast.globals) {
+                        if (!cand) continue;
+                        for (auto d : cand->defs)
+                            if (d && d->name == nm) {
+                                if (seen_g.insert(cand).second) {
+                                    ghashes.push_back(HashGlobal(cand));
+                                    for (auto in : cand->inits) scan_cg(in, cand->ns);
+                                }
+                                break;
+                            }
+                    }
+                } else if (g && seen_g.insert(g).second) {
+                    ghashes.push_back(HashGlobal(g));
+                    for (auto in : g->inits) scan_cg(in, g->ns);
+                }
+            }
+            RunChildren(const_cast<Node *>(n), [&](Node *ch) { scan_cg(ch, cur_ns); });
+        };
+        for (auto rq : sp->sf->requires_) scan_cg(rq, sp->sf->ns);
+        for (auto ol : sp->sf->olds) scan_cg(ol, sp->sf->ns);
+        for (auto en : sp->sf->ensures_) scan_cg(en, sp->sf->ns);
+        std::sort(ghashes.begin(), ghashes.end());
+        U64(h, (uint64_t)ghashes.size());
+        for (auto &gh : ghashes) Str(h, gh);
+    }
+
+    // Step 42-0 (G1): Modular Z3 FnSpec hasher for `z3fn8` CAS.
+    // Alpha-normalizes param names and cuts off `@z3::opaque` callees at their contract
+    // signature (never pushing opaque callee bodies onto `work`), while still hashing
+    // `root->body` so Pass 1 verifies `@z3::opaque` bodies themselves!
+    string HashFnSpecModular(const FnSpec *root) {
+        if (!root || !root->sf) return "";
+        Blake3 h;
+        Tag(h, "Z3_SPEC");
+        set<const FnSpec *> visited;
+        set<const FnSpec *> opq_hashed;
+        vector<const FnSpec *> work = { root };
+        visited.insert(root);
+        bool prev_mod = modular_opaque;
+        modular_opaque = true;
+        for (size_t wi = 0; wi < work.size(); wi++) {
+            auto sp = work[wi];
+            if (!sp || !sp->sf) continue;
+            Scope sc;
+            HashSpecHeader(h, "SP", sp, sc);
+            if (sp->body) {
+                h.UpdateByte(1);
+                auto prev_fn = cur_fn_qname;
+                cur_fn_qname = sp->sf->qname;
+                HashNode(h, sp->body, sc, 0, true);
+                cur_fn_qname = prev_fn;
+                auto visit_callee = [&](const FnSpec *csp) {
+                    if (!csp || !csp->sf) return;
+                    if (HasNoteName(csp->sf->notes, "z3::opaque")) {
+                        if (opq_hashed.insert(csp).second) HashOpaqueSpecSig(h, csp);
+                    } else if (visited.insert(csp).second) {
+                        work.push_back(csp);
+                    }
+                };
+                function<void(const Node *)> walk = [&](const Node *n) {
+                    if (!n) return;
+                    if (auto ib = Is<InlineBlock>(n); ib && IsPureImmutableOpaqueInline(ib)) {
+                        ForEachOpaqueHeaderStmt(ib, [&](const Node *s0) { walk(s0); });
+                        return;
+                    }
+                    if (auto c = Is<Call>(n)) {
+                        visit_callee(c->spec);
+                        for (auto d : c->dispatch) visit_callee(d);
+                    }
+                    RunChildren(const_cast<Node *>(n), [&](Node *ch) { walk(ch); });
+                };
+                walk(sp->body);
+            } else {
+                h.UpdateByte(0);
+            }
+        }
+        modular_opaque = prev_mod;
         return h.Hex();
     }
 };

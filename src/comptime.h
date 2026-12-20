@@ -69,6 +69,11 @@ enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT
 
 struct ComptimeDecl {
     string text, tab[DT_COUNT];
+    uint64_t dt_built_mask = 0;   // Step 42-0: bit `ti` set iff `tab[ti]` is populated
+    bool text_built = false;      // Step 42-0: true iff `text` is populated
+    bool fn_index_built = false;  // cached fn_index / fn_list across incremental EnsureDeclTables calls
+    unordered_map<const SFunction *, int64_t> fn_index;
+    vector<const SFunction *> fn_list;
     void I(DeclTable t, int64_t v) { for (auto i = 0; i < 8; i++) tab[t] += (char)((uint64_t)v >> (8 * i)); }
     void S(DeclTable t, string_view s) { I(t, (int64_t)tab[DT_POOL].size()); I(t, (int64_t)s.size()); tab[DT_POOL] += s; }
 };
@@ -86,7 +91,7 @@ struct ComptimeRun {
     vector<string> refused;
     string decls;                // comptime.decls's table, made when first asked for.
     ComptimeDecl tables;         // And the same as flat structs (comptime.decl_fns, ...).
-    const ComptimeDecl *shared_tables = nullptr; // Precomputed snapshot (avoids deep copy in #check #run).
+    ComptimeDecl *shared_tables = nullptr; // Precomputed lazy snapshot (avoids deep copy in #check #run).
     bool usedecls = false;
     bool used_full_decls = false;
     uint64_t tables_used_mask = 0;
@@ -235,9 +240,34 @@ inline bool WriteComptimeTablesFile(const string &path, const ComptimeDecl &tbl)
 // program reads them as a whole: the hash of the text is part of its cache entry.
 // When `purity` is non-null (Stage 2 `#check #run`, post-TypeCheck & post-Purity), also populates
 // the Stage 1 flat SoA tables: DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, and DT_BODY_NODE.
-inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *purity = nullptr) {
+// Step 42-0: Lazy per-bit `ComptimeDeclTables` builder (`dt_built_mask`).
+// Populates ONLY the requested table bits in `want_mask` (and `text` only when `want_text` is true),
+// avoiding expensive AST body walks (`DT_CALL_EDGE`/`DT_BODY_NODE`) and struct layout walks
+// (`DT_LAYOUT`/`DT_FIELD_LAYOUT`) when warm `@decls_mask` CAS hits do not touch them!
+inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *purity,
+                             uint64_t want_mask, bool want_text = false) {
+    constexpr uint64_t kStage1Mask =
+        (1ULL << DT_STRUCT) | (1ULL << DT_FIELD) | (1ULL << DT_ENUM) | (1ULL << DT_VARIANT) |
+        (1ULL << DT_ALIAS) | (1ULL << DT_GLOBAL) | (1ULL << DT_FN) | (1ULL << DT_PARAM) |
+        (1ULL << DT_RET) | (1ULL << DT_CLAUSE) | (1ULL << DT_NOTE) |
+        (1ULL << DT_NOTE_VAL) | (1ULL << DT_NOTE_FIELD);
+    constexpr uint64_t kStage2Mask =
+        (1ULL << DT_CALL_EDGE) | (1ULL << DT_EFFECT) | (1ULL << DT_FN_LOC) |
+        (1ULL << DT_BODY_NODE) | (1ULL << DT_LAYOUT) | (1ULL << DT_FIELD_LAYOUT);
+    constexpr uint64_t kTopDeclMask =
+        (1ULL << DT_STRUCT) | (1ULL << DT_FIELD) | (1ULL << DT_ENUM) | (1ULL << DT_VARIANT) |
+        (1ULL << DT_ALIAS) | (1ULL << DT_GLOBAL) | (1ULL << DT_FN) | (1ULL << DT_PARAM) |
+        (1ULL << DT_RET) | (1ULL << DT_CLAUSE) | (1ULL << DT_NOTE);
+
+    uint64_t avail = kStage1Mask | (purity ? kStage2Mask : 0ULL);
+    uint64_t todo = (want_mask & avail) & ~out.dt_built_mask;
+    bool build_text = want_text && !out.text_built;
+    if (todo == 0 && !build_text) return;
+
+    auto need = [&](DeclTable dt) -> bool { return (todo & (1ULL << dt)) != 0; };
     auto &s = out.text;
     auto row = [&](std::initializer_list<string_view> cols) {
+        if (!build_text) return;
         auto first = true;
         for (auto c : cols) {
             if (!first) s += '\t';
@@ -256,106 +286,164 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
             return ast.sources[ln.fileidx].first;
         return "<unknown>";
     };
+    bool want_note = need(DT_NOTE);
+    bool want_field = need(DT_FIELD);
     auto emitnotes = [&](string_view owner, const vector<Note> &ns) {
+        if (!want_note && !build_text) return;
         for (auto &n : ns) {
             row({ "note", owner, n.name, n.args });
-            out.S(DT_NOTE, owner); out.S(DT_NOTE, n.name); out.S(DT_NOTE, n.args);
-            out.S(DT_NOTE, file_of(n.line)); out.I(DT_NOTE, n.line.line);
+            if (want_note) {
+                out.S(DT_NOTE, owner); out.S(DT_NOTE, n.name); out.S(DT_NOTE, n.args);
+                out.S(DT_NOTE, file_of(n.line)); out.I(DT_NOTE, n.line.line);
+            }
         }
     };
     auto fields = [&](string_view owner, const vector<Field> &fs) {
+        if (!want_field && !want_note && !build_text) return;
         for (auto &f : fs)
             if (!f.ispad) {
-                auto ty = type(f.type);
-                row({ "field", owner, f.name, ty });
-                out.S(DT_FIELD, owner); out.S(DT_FIELD, f.name); out.S(DT_FIELD, ty);
-                out.S(DT_FIELD, file_of(f.line)); out.I(DT_FIELD, f.line.line);
+                if (want_field || build_text) {
+                    auto ty = type(f.type);
+                    row({ "field", owner, f.name, ty });
+                    if (want_field) {
+                        out.S(DT_FIELD, owner); out.S(DT_FIELD, f.name); out.S(DT_FIELD, ty);
+                        out.S(DT_FIELD, file_of(f.line)); out.I(DT_FIELD, f.line.line);
+                    }
+                }
                 if (!f.notes.empty()) emitnotes(cat(owner, ".", f.name), f.notes);
             }
     };
-    int64_t nfns = 0, nstructs = 0;
-    unordered_map<const SFunction *, int64_t> fn_index;
-    vector<const SFunction *> fn_list;
-    for (auto d : ast.topdecls) {
-        if (auto fd = Is<FnDecl>(d)) {
-            auto sf = fd->sf;
-            fn_index[sf] = nfns;
-            fn_list.push_back(sf);
-            string params, rets, flags;
-            int64_t bits = 0;
-            for (auto &p : sf->params) {
-                if (!params.empty()) params += ", ";
-                auto ty = type(p.type);
-                Append(params, p.isvar ? "var " : "", p.name, p.type ? ": " : "", ty);
-                out.I(DT_PARAM, nfns); out.S(DT_PARAM, p.name); out.S(DT_PARAM, ty); out.I(DT_PARAM, p.isvar);
-            }
-            for (auto r : sf->rets) {
-                Append(rets, rets.empty() ? "" : ", ", type(r));
-                out.I(DT_RET, nfns); out.S(DT_RET, type(r));
-            }
-            auto bit = 1;
-            for (auto [on, name] : { pair { sf->isextern, "extern" }, { sf->checkfree, "checkfree" },
-                                     { sf->isinline, "inline" }, { sf->isrec, "recursive" },
-                                     { sf->issimd, "simd" }, { sf->isthread, "thread" },
-                                     { !sf->generics.empty(), "generic" }, { sf->ispure, "pure" } }) {
-                if (on) { Append(flags, flags.empty() ? "" : " ", name); bits |= bit; }
-                bit <<= 1;
-            }
-            row({ "fn", sf->qname, params, rets, flags });
-            out.S(DT_FN, sf->qname); out.I(DT_FN, bits);
-            out.S(DT_FN, file_of(sf->line)); out.I(DT_FN, sf->line.line);
-            for (auto c : sf->requires_src) {
-                row({ "requires", sf->qname, c });
-                out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 0); out.S(DT_CLAUSE, c);
-            }
-            for (auto c : sf->ensures_src) {
-                row({ "ensures", sf->qname, c });
-                out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 1); out.S(DT_CLAUSE, c);
-            }
-            if (!sf->notes.empty()) emitnotes(sf->qname, sf->notes);
-            nfns++;
-        } else if (auto sd = Is<StructDecl>(d)) {
-            row({ "struct", sd->st->qname });
-            out.S(DT_STRUCT, sd->st->qname);
-            out.S(DT_STRUCT, file_of(sd->st->line)); out.I(DT_STRUCT, sd->st->line.line);
-            if (!sd->st->notes.empty()) emitnotes(sd->st->qname, sd->st->notes);
-            for (auto inv : sd->st->invariants) {
-                string itxt;
-                bool prev_dw = dumpwritten;
-                dumpwritten = true;
-                inv->Dump(itxt, 0);
-                dumpwritten = prev_dw;
-                row({ "invariant", sd->st->qname, itxt });
-                out.I(DT_CLAUSE, -(nstructs + 1)); out.I(DT_CLAUSE, 2); out.S(DT_CLAUSE, itxt);
-            }
-            fields(sd->st->qname, sd->st->fields);
-            nstructs++;
-        } else if (auto ed = Is<EnumDecl>(d)) {
-            row({ "enum", ed->en->qname });
-            out.S(DT_ENUM, ed->en->qname);
-            if (!ed->en->notes.empty()) emitnotes(ed->en->qname, ed->en->notes);
-            for (auto &v : ed->en->variants) {
-                row({ "variant", ed->en->qname, v.name });
-                out.S(DT_VARIANT, ed->en->qname); out.S(DT_VARIANT, v.name);
-                auto vowner = cat(ed->en->qname, ".", v.name);
-                if (!v.notes.empty()) emitnotes(vowner, v.notes);
-                fields(vowner, v.fields);
-            }
-        } else if (auto ad = Is<AliasDecl>(d)) {
-            auto target = type(ad->al->type);
-            row({ "type", ad->al->qname, target });
-            out.S(DT_ALIAS, ad->al->qname); out.S(DT_ALIAS, target);
-            if (!ad->al->notes.empty()) emitnotes(ad->al->qname, ad->al->notes);
-        } else if (auto vd = Is<VarDecl>(d)) {
-            for (auto n : vd->names) {
-                auto kind = vd->isconst ? "const" : vd->isvar ? "var" : "let";
-                auto name = vd->ns.empty() ? string(n) : cat(vd->ns, "::", n), ty = type(vd->type);
-                row({ "global", kind, name, ty });
-                out.I(DT_GLOBAL, vd->isconst ? 2 : vd->isvar ? 1 : 0); out.S(DT_GLOBAL, name); out.S(DT_GLOBAL, ty);
-                if (!vd->notes.empty()) emitnotes(name, vd->notes);
+
+    if (!out.fn_index_built) {
+        int64_t idx = 0;
+        for (auto d : ast.topdecls) {
+            if (auto fd = Is<FnDecl>(d)) {
+                out.fn_index[fd->sf] = idx++;
+                out.fn_list.push_back(fd->sf);
             }
         }
+        out.fn_index_built = true;
     }
+
+    if ((todo & kTopDeclMask) || build_text) {
+        bool want_fn = need(DT_FN), want_param = need(DT_PARAM), want_ret = need(DT_RET);
+        bool want_clause = need(DT_CLAUSE), want_struct = need(DT_STRUCT), want_enum = need(DT_ENUM);
+        bool want_variant = need(DT_VARIANT), want_alias = need(DT_ALIAS), want_global = need(DT_GLOBAL);
+        int64_t nfns = 0, nstructs = 0;
+        for (auto d : ast.topdecls) {
+            if (auto fd = Is<FnDecl>(d)) {
+                auto sf = fd->sf;
+                if (want_fn || want_param || want_ret || build_text) {
+                    string params, rets, flags;
+                    int64_t bits = 0;
+                    if (want_param || build_text) {
+                        for (auto &p : sf->params) {
+                            auto ty = type(p.type);
+                            if (build_text) {
+                                if (!params.empty()) params += ", ";
+                                Append(params, p.isvar ? "var " : "", p.name, p.type ? ": " : "", ty);
+                            }
+                            if (want_param) {
+                                out.I(DT_PARAM, nfns); out.S(DT_PARAM, p.name); out.S(DT_PARAM, ty); out.I(DT_PARAM, p.isvar);
+                            }
+                        }
+                    }
+                    if (want_ret || build_text) {
+                        for (auto r : sf->rets) {
+                            auto rt = type(r);
+                            if (build_text) Append(rets, rets.empty() ? "" : ", ", rt);
+                            if (want_ret) { out.I(DT_RET, nfns); out.S(DT_RET, rt); }
+                        }
+                    }
+                    if (want_fn || build_text) {
+                        auto bit = 1;
+                        for (auto [on, name] : { pair { sf->isextern, "extern" }, { sf->checkfree, "checkfree" },
+                                                 { sf->isinline, "inline" }, { sf->isrec, "recursive" },
+                                                 { sf->issimd, "simd" }, { sf->isthread, "thread" },
+                                                 { !sf->generics.empty(), "generic" }, { sf->ispure, "pure" } }) {
+                            if (on) { if (build_text) Append(flags, flags.empty() ? "" : " ", name); bits |= bit; }
+                            bit <<= 1;
+                        }
+                        row({ "fn", sf->qname, params, rets, flags });
+                        if (want_fn) {
+                            out.S(DT_FN, sf->qname); out.I(DT_FN, bits);
+                            out.S(DT_FN, file_of(sf->line)); out.I(DT_FN, sf->line.line);
+                        }
+                    }
+                }
+                if (want_clause || build_text) {
+                    for (auto c : sf->requires_src) {
+                        row({ "requires", sf->qname, c });
+                        if (want_clause) { out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 0); out.S(DT_CLAUSE, c); }
+                    }
+                    for (auto c : sf->ensures_src) {
+                        row({ "ensures", sf->qname, c });
+                        if (want_clause) { out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 1); out.S(DT_CLAUSE, c); }
+                    }
+                }
+                if (!sf->notes.empty()) emitnotes(sf->qname, sf->notes);
+                nfns++;
+            } else if (auto sd = Is<StructDecl>(d)) {
+                row({ "struct", sd->st->qname });
+                if (want_struct) {
+                    out.S(DT_STRUCT, sd->st->qname);
+                    out.S(DT_STRUCT, file_of(sd->st->line)); out.I(DT_STRUCT, sd->st->line.line);
+                }
+                if (!sd->st->notes.empty()) emitnotes(sd->st->qname, sd->st->notes);
+                if (want_clause || build_text) {
+                    for (auto inv : sd->st->invariants) {
+                        string itxt;
+                        bool prev_dw = dumpwritten;
+                        dumpwritten = true;
+                        inv->Dump(itxt, 0);
+                        dumpwritten = prev_dw;
+                        row({ "invariant", sd->st->qname, itxt });
+                        if (want_clause) { out.I(DT_CLAUSE, -(nstructs + 1)); out.I(DT_CLAUSE, 2); out.S(DT_CLAUSE, itxt); }
+                    }
+                }
+                fields(sd->st->qname, sd->st->fields);
+                nstructs++;
+            } else if (auto ed = Is<EnumDecl>(d)) {
+                row({ "enum", ed->en->qname });
+                if (want_enum) out.S(DT_ENUM, ed->en->qname);
+                if (!ed->en->notes.empty()) emitnotes(ed->en->qname, ed->en->notes);
+                if (want_variant || want_field || want_note || build_text) {
+                    for (auto &v : ed->en->variants) {
+                        row({ "variant", ed->en->qname, v.name });
+                        if (want_variant) { out.S(DT_VARIANT, ed->en->qname); out.S(DT_VARIANT, v.name); }
+                        auto vowner = cat(ed->en->qname, ".", v.name);
+                        if (!v.notes.empty()) emitnotes(vowner, v.notes);
+                        fields(vowner, v.fields);
+                    }
+                }
+            } else if (auto ad = Is<AliasDecl>(d)) {
+                if (want_alias || build_text) {
+                    auto target = type(ad->al->type);
+                    row({ "type", ad->al->qname, target });
+                    if (want_alias) { out.S(DT_ALIAS, ad->al->qname); out.S(DT_ALIAS, target); }
+                }
+                if (!ad->al->notes.empty()) emitnotes(ad->al->qname, ad->al->notes);
+            } else if (auto vd = Is<VarDecl>(d)) {
+                if (want_global || want_note || build_text) {
+                    for (auto n : vd->names) {
+                        auto kind = vd->isconst ? "const" : vd->isvar ? "var" : "let";
+                        auto name = vd->ns.empty() ? string(n) : cat(vd->ns, "::", n);
+                        if (want_global || build_text) {
+                            auto ty = type(vd->type);
+                            row({ "global", kind, name, ty });
+                            if (want_global) {
+                                out.I(DT_GLOBAL, vd->isconst ? 2 : vd->isvar ? 1 : 0);
+                                out.S(DT_GLOBAL, name); out.S(DT_GLOBAL, ty);
+                            }
+                        }
+                        if (!vd->notes.empty()) emitnotes(name, vd->notes);
+                    }
+                }
+            }
+        }
+        if (!ast.standalone_notes.empty()) emitnotes("", ast.standalone_notes);
+    }
+
     auto esc_row = [](string_view v) {
         string r;
         r.reserve(v.size());
@@ -368,244 +456,282 @@ inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *
         }
         return r;
     };
-    if (!ast.standalone_notes.empty()) emitnotes("", ast.standalone_notes);
-    for (auto &nv : ast.eval_notes) {
-        auto es = esc_row(nv.sval);
-        row({ "noteval", nv.owner, nv.name, nv.type_name, to_string(nv.kind), to_string(nv.ival),
-              es, to_string(nv.field_off), to_string(nv.field_len) });
-        out.S(DT_NOTE_VAL, nv.owner);
-        out.S(DT_NOTE_VAL, nv.name);
-        out.S(DT_NOTE_VAL, nv.type_name);
-        out.I(DT_NOTE_VAL, nv.kind);
-        out.I(DT_NOTE_VAL, nv.ival);
-        out.S(DT_NOTE_VAL, nv.sval);
-        out.I(DT_NOTE_VAL, nv.field_off);
-        out.I(DT_NOTE_VAL, nv.field_len);
-    }
-    for (auto &nf : ast.eval_note_fields) {
-        auto es = esc_row(nf.sval);
-        row({ "notefield", to_string(nf.note_idx), nf.name, to_string(nf.kind), to_string(nf.ival), es });
-        out.I(DT_NOTE_FIELD, nf.note_idx);
-        out.S(DT_NOTE_FIELD, nf.name);
-        out.I(DT_NOTE_FIELD, nf.kind);
-        out.I(DT_NOTE_FIELD, nf.ival);
-        out.S(DT_NOTE_FIELD, nf.sval);
-    }
-    if (!purity) return;
-    // Stage 1 lazy post-Purity flat SoA reflection tables.
-    for (int64_t fi = 0; fi < (int64_t)fn_list.size(); fi++) {
-        auto sf = fn_list[fi];
-        auto ffile = file_of(sf->line);
-        int64_t loc_flags = (sf->trusted ? 1 : 0) |
-                            (ast.StdlibFile(sf->line.fileidx) ? 2 : 0) |
-                            (sf->isexport ? 4 : 0) |
-                            (sf->isextern ? 8 : 0) |
-                            (((sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.filepkg.size() && ast.filepkg[sf->line.fileidx] > 0) ||
-                              ast.FetchedOrBuiltinFile(sf->line.fileidx)) ? 16 : 0);
-        out.I(DT_FN_LOC, fi); out.S(DT_FN_LOC, ffile);
-        out.I(DT_FN_LOC, sf->line.line); out.I(DT_FN_LOC, loc_flags);
-
-        // Effects: 0=pure, 1=impure, 2=extern, 3=trusted, 4=thread, 5=transitive Axiom A3 bitmask (in `line`)
-        if (sf->isextern) {
-            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 2); out.S(DT_EFFECT, sf->cname);
-            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
-        } else if (sf->trusted) {
-            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 3); out.S(DT_EFFECT, "trusted");
-            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
-        } else if (sf->isthread) {
-            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 4); out.S(DT_EFFECT, "thread_fn");
-            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
-        } else if (!sf->specs.empty()) {
-            auto sp = sf->specs[0];
-            if (purity->IsPure(sp)) {
-                out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 0); out.S(DT_EFFECT, "pure");
-                out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
-            } else {
-                auto it = purity->impure.find(sp);
-                string_view why = it != purity->impure.end() ? string_view(it->second.what) : "impure";
-                Line at = it != purity->impure.end() && it->second.at.line > 0 ? it->second.at : sf->line;
-                out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 1); out.S(DT_EFFECT, why);
-                out.S(DT_EFFECT, file_of(at)); out.I(DT_EFFECT, at.line);
+    if (need(DT_NOTE_VAL) || build_text) {
+        bool want_nv = need(DT_NOTE_VAL);
+        for (auto &nv : ast.eval_notes) {
+            if (build_text) {
+                auto es = esc_row(nv.sval);
+                row({ "noteval", nv.owner, nv.name, nv.type_name, to_string(nv.kind), to_string(nv.ival),
+                      es, to_string(nv.field_off), to_string(nv.field_len) });
+            }
+            if (want_nv) {
+                out.S(DT_NOTE_VAL, nv.owner);
+                out.S(DT_NOTE_VAL, nv.name);
+                out.S(DT_NOTE_VAL, nv.type_name);
+                out.I(DT_NOTE_VAL, nv.kind);
+                out.I(DT_NOTE_VAL, nv.ival);
+                out.S(DT_NOTE_VAL, nv.sval);
+                out.I(DT_NOTE_VAL, nv.field_off);
+                out.I(DT_NOTE_VAL, nv.field_len);
             }
         }
-        {
-            uint32_t mask = purity->EffectsOfFn(sf);
-            bool isp = purity->IsPureFn(sf);
-            int64_t packed = (int64_t)mask | (isp ? ((int64_t)1 << 31) : 0);
-            auto desc = FormatEffectMask(mask, isp);
-            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 5); out.S(DT_EFFECT, desc);
-            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, packed);
+    }
+    if (need(DT_NOTE_FIELD) || build_text) {
+        bool want_nf = need(DT_NOTE_FIELD);
+        for (auto &nf : ast.eval_note_fields) {
+            if (build_text) {
+                auto es = esc_row(nf.sval);
+                row({ "notefield", to_string(nf.note_idx), nf.name, to_string(nf.kind), to_string(nf.ival), es });
+            }
+            if (want_nf) {
+                out.I(DT_NOTE_FIELD, nf.note_idx);
+                out.S(DT_NOTE_FIELD, nf.name);
+                out.I(DT_NOTE_FIELD, nf.kind);
+                out.I(DT_NOTE_FIELD, nf.ival);
+                out.S(DT_NOTE_FIELD, nf.sval);
+            }
         }
+    }
 
-        // Call edges + body nodes across all specializations (or parsed body if unspecialized),
-        // matching `AuditCollect` (direct calls, `c->dispatch`, `c->fmtspecs`, `InlineBlock`).
-        vector<Node *> roots;
-        for (auto sp : sf->specs) if (sp && sp->body) roots.push_back(sp->body);
-        if (roots.empty() && sf->body) roots.push_back(sf->body);
-        if (roots.empty()) continue;
-        set<int64_t> extra_callees;
-        auto emit_extra_edge = [&](FnSpec *dsp, Line cln) {
-            if (!dsp || !dsp->sf) return;
-            auto it = fn_index.find(dsp->sf);
-            if (it == fn_index.end()) return;
-            if (!extra_callees.insert(it->second).second) return;
-            out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, it->second);
-            out.S(DT_CALL_EDGE, file_of(cln)); out.I(DT_CALL_EDGE, cln.line);
-            out.I(DT_CALL_EDGE, 0);
-        };
-        for (size_t ri = 0; ri < roots.size(); ri++) {
-            bool primary = (ri == 0);
-            set<const Node *> stmt_calls;
-            function<void(Node *)> walk = [&](Node *n) {
-                if (!n) return;
-                if (primary) {
-                    if (auto b = Is<Block>(n)) {
-                        for (auto st : b->stmts) {
-                            if (auto c = Is<Call>(st)) stmt_calls.insert(c);
+    if (purity && (todo & kStage2Mask)) {
+        auto &fn_index = out.fn_index;
+        auto &fn_list = out.fn_list;
+        bool want_loc = need(DT_FN_LOC);
+        bool want_eff = need(DT_EFFECT);
+        bool want_ce = need(DT_CALL_EDGE);
+        bool want_bn = need(DT_BODY_NODE);
+        if (want_loc || want_eff || want_ce || want_bn) {
+            for (int64_t fi = 0; fi < (int64_t)fn_list.size(); fi++) {
+                auto sf = fn_list[fi];
+                auto ffile = file_of(sf->line);
+                if (want_loc) {
+                    int64_t loc_flags = (sf->trusted ? 1 : 0) |
+                                        (ast.StdlibFile(sf->line.fileidx) ? 2 : 0) |
+                                        (sf->isexport ? 4 : 0) |
+                                        (sf->isextern ? 8 : 0) |
+                                        (((sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.filepkg.size() && ast.filepkg[sf->line.fileidx] > 0) ||
+                                          ast.FetchedOrBuiltinFile(sf->line.fileidx)) ? 16 : 0);
+                    out.I(DT_FN_LOC, fi); out.S(DT_FN_LOC, ffile);
+                    out.I(DT_FN_LOC, sf->line.line); out.I(DT_FN_LOC, loc_flags);
+                }
+                if (want_eff) {
+                    if (sf->isextern) {
+                        out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 2); out.S(DT_EFFECT, sf->cname);
+                        out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+                    } else if (sf->trusted) {
+                        out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 3); out.S(DT_EFFECT, "trusted");
+                        out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+                    } else if (sf->isthread) {
+                        out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 4); out.S(DT_EFFECT, "thread_fn");
+                        out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+                    } else if (!sf->specs.empty()) {
+                        auto sp = sf->specs[0];
+                        if (purity->IsPure(sp)) {
+                            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 0); out.S(DT_EFFECT, "pure");
+                            out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+                        } else {
+                            auto it = purity->impure.find(sp);
+                            string_view why = it != purity->impure.end() ? string_view(it->second.what) : "impure";
+                            Line at = it != purity->impure.end() && it->second.at.line > 0 ? it->second.at : sf->line;
+                            out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 1); out.S(DT_EFFECT, why);
+                            out.S(DT_EFFECT, file_of(at)); out.I(DT_EFFECT, at.line);
                         }
                     }
+                    uint32_t mask = purity->EffectsOfFn(sf);
+                    bool isp = purity->IsPureFn(sf);
+                    int64_t packed = (int64_t)mask | (isp ? ((int64_t)1 << 31) : 0);
+                    auto desc = FormatEffectMask(mask, isp);
+                    out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 5); out.S(DT_EFFECT, desc);
+                    out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, packed);
                 }
-                if (auto c = Is<Call>(n)) {
-                    if (primary) {
-                        int64_t callee_idx = -1;
-                        string target_owned;
-                        string_view target = "";
-                        bool has_ret = false;
-                        if (c->builtin >= 0) {
-                            auto &bd = BuiltinByKind(c->builtin);
-                            target = bd.name;
-                            if (c->builtin == B_MPUT) {
-                                has_ret = true;
-                                auto pt = c->args.size() >= 2 ? type(c->args[1]->exprtype) : string();
-                                target_owned = cat("mput:", pt, stmt_calls.count(c) ? "!discard" : "");
-                                target = target_owned;
-                            } else if (c->builtin == B_QPUT) {
-                                has_ret = true;
-                                auto pt = !c->args.empty() ? type(c->args[0]->exprtype) : string();
-                                target_owned = cat("qput:", pt, stmt_calls.count(c) ? "!discard" : "");
-                                target = target_owned;
-                            } else if (c->builtin == B_MGET || c->builtin == B_MPOLL) {
-                                auto rt = !c->tyargs.empty() ? type(c->tyargs[0])
-                                        : !c->rettypes.empty() ? type(c->rettypes[0])
-                                        : type(c->exprtype);
-                                target_owned = cat(bd.name, ":", rt);
-                                target = target_owned;
-                            } else if (c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) {
-                                string_view wname = "";
-                                if (!c->args.empty()) {
-                                    if (auto id = Is<Ident>(c->args[0]); id && id->fnref) wname = id->fnref->qname;
-                                    else if (auto id = Is<Ident>(c->args[0])) wname = id->name;
+                if (!want_ce && !want_bn) continue;
+                vector<Node *> roots;
+                for (auto sp : sf->specs) if (sp && sp->body) roots.push_back(sp->body);
+                if (roots.empty() && sf->body) roots.push_back(sf->body);
+                if (roots.empty()) continue;
+                set<int64_t> extra_callees;
+                auto emit_extra_edge = [&](FnSpec *dsp, Line cln) {
+                    if (!want_ce || !dsp || !dsp->sf) return;
+                    auto it = fn_index.find(dsp->sf);
+                    if (it == fn_index.end()) return;
+                    if (!extra_callees.insert(it->second).second) return;
+                    out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, it->second);
+                    out.S(DT_CALL_EDGE, file_of(cln)); out.I(DT_CALL_EDGE, cln.line);
+                    out.I(DT_CALL_EDGE, 0);
+                };
+                for (size_t ri = 0; ri < roots.size(); ri++) {
+                    bool primary = (ri == 0);
+                    if (!primary && !want_ce) break;
+                    set<const Node *> stmt_calls;
+                    function<void(Node *)> walk = [&](Node *n) {
+                        if (!n) return;
+                        if (primary) {
+                            if (auto b = Is<Block>(n)) {
+                                for (auto st : b->stmts)
+                                    if (auto c = Is<Call>(st)) stmt_calls.insert(c);
+                            }
+                        }
+                        if (auto c = Is<Call>(n)) {
+                            if (primary) {
+                                int64_t callee_idx = -1;
+                                string target_owned;
+                                string_view target = "";
+                                bool has_ret = false;
+                                if (c->builtin >= 0) {
+                                    auto &bd = BuiltinByKind(c->builtin);
+                                    target = bd.name;
+                                    if (c->builtin == B_MPUT) {
+                                        has_ret = true;
+                                        auto pt = c->args.size() >= 2 ? type(c->args[1]->exprtype) : string();
+                                        target_owned = cat("mput:", pt, stmt_calls.count(c) ? "!discard" : "");
+                                        target = target_owned;
+                                    } else if (c->builtin == B_QPUT) {
+                                        has_ret = true;
+                                        auto pt = !c->args.empty() ? type(c->args[0]->exprtype) : string();
+                                        target_owned = cat("qput:", pt, stmt_calls.count(c) ? "!discard" : "");
+                                        target = target_owned;
+                                    } else if (c->builtin == B_MGET || c->builtin == B_MPOLL) {
+                                        auto rt = !c->tyargs.empty() ? type(c->tyargs[0])
+                                                : !c->rettypes.empty() ? type(c->rettypes[0])
+                                                : type(c->exprtype);
+                                        target_owned = cat(bd.name, ":", rt);
+                                        target = target_owned;
+                                    } else if (c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) {
+                                        string_view wname = "";
+                                        if (!c->args.empty()) {
+                                            if (auto id = Is<Ident>(c->args[0]); id && id->fnref) wname = id->fnref->qname;
+                                            else if (auto id = Is<Ident>(c->args[0])) wname = id->name;
+                                        }
+                                        target_owned = cat("thread_spawn:", wname);
+                                        target = target_owned;
+                                    }
+                                } else if (c->spec && c->spec->sf) {
+                                    auto it = fn_index.find(c->spec->sf);
+                                    if (it != fn_index.end()) {
+                                        callee_idx = it->second;
+                                        extra_callees.insert(callee_idx);
+                                    }
+                                    target = c->spec->sf->qname;
+                                    has_ret = !c->spec->sf->rets.empty();
+                                } else if (auto id = Is<Ident>(c->callee)) {
+                                    target = id->name;
                                 }
-                                target_owned = cat("thread_spawn:", wname);
-                                target = target_owned;
+                                if (want_ce) {
+                                    int64_t discarded = (stmt_calls.count(c) && has_ret) ? 1 : 0;
+                                    out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, callee_idx);
+                                    out.S(DT_CALL_EDGE, file_of(c->line)); out.I(DT_CALL_EDGE, c->line.line);
+                                    out.I(DT_CALL_EDGE, discarded);
+                                }
+                                if (want_bn) {
+                                    out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 1);
+                                    out.S(DT_BODY_NODE, target); out.I(DT_BODY_NODE, c->line.line);
+                                }
+                            } else {
+                                emit_extra_edge(c->spec, c->line);
                             }
-                        } else if (c->spec && c->spec->sf) {
-                            auto it = fn_index.find(c->spec->sf);
-                            if (it != fn_index.end()) {
-                                callee_idx = it->second;
-                                extra_callees.insert(callee_idx);
+                            if (want_ce) {
+                                for (auto d : c->dispatch) emit_extra_edge(d, c->line);
+                                for (auto &fs : c->fmtspecs) emit_extra_edge(fs.second, c->line);
                             }
-                            target = c->spec->sf->qname;
-                            has_ret = !c->spec->sf->rets.empty();
-                        } else if (auto id = Is<Ident>(c->callee)) {
-                            target = id->name;
+                        } else if (auto ib = Is<InlineBlock>(n)) {
+                            emit_extra_edge(ib->spec, ib->line);
+                        } else if (primary && want_bn) {
+                            if (Is<While>(n) || Is<ForLoop>(n) || Is<LoopExpr>(n)) {
+                                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 2);
+                                out.S(DT_BODY_NODE, "loop"); out.I(DT_BODY_NODE, n->line.line);
+                            } else if (Is<Return>(n)) {
+                                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 3);
+                                out.S(DT_BODY_NODE, "return"); out.I(DT_BODY_NODE, n->line.line);
+                            } else if (Is<IfExpr>(n)) {
+                                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 4);
+                                out.S(DT_BODY_NODE, "if"); out.I(DT_BODY_NODE, n->line.line);
+                            } else if (Is<MatchExpr>(n)) {
+                                out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 5);
+                                out.S(DT_BODY_NODE, "match"); out.I(DT_BODY_NODE, n->line.line);
+                            }
                         }
-                        int64_t discarded = (stmt_calls.count(c) && has_ret) ? 1 : 0;
-                        out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, callee_idx);
-                        out.S(DT_CALL_EDGE, file_of(c->line)); out.I(DT_CALL_EDGE, c->line.line);
-                        out.I(DT_CALL_EDGE, discarded);
-                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 1);
-                        out.S(DT_BODY_NODE, target); out.I(DT_BODY_NODE, c->line.line);
-                    } else {
-                        emit_extra_edge(c->spec, c->line);
-                    }
-                    for (auto d : c->dispatch) emit_extra_edge(d, c->line);
-                    for (auto &fs : c->fmtspecs) emit_extra_edge(fs.second, c->line);
-                } else if (auto ib = Is<InlineBlock>(n)) {
-                    emit_extra_edge(ib->spec, ib->line);
-                } else if (primary) {
-                    if (Is<While>(n) || Is<ForLoop>(n) || Is<LoopExpr>(n)) {
-                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 2);
-                        out.S(DT_BODY_NODE, "loop"); out.I(DT_BODY_NODE, n->line.line);
-                    } else if (Is<Return>(n)) {
-                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 3);
-                        out.S(DT_BODY_NODE, "return"); out.I(DT_BODY_NODE, n->line.line);
-                    } else if (Is<IfExpr>(n)) {
-                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 4);
-                        out.S(DT_BODY_NODE, "if"); out.I(DT_BODY_NODE, n->line.line);
-                    } else if (Is<MatchExpr>(n)) {
-                        out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 5);
-                        out.S(DT_BODY_NODE, "match"); out.I(DT_BODY_NODE, n->line.line);
-                    }
+                        RunChildren(n, walk);
+                    };
+                    walk(roots[ri]);
                 }
-                RunChildren(n, walk);
+            }
+        }
+        if (want_ce) {
+            set<int64_t> root_callees;
+            auto emit_root = [&](FnSpec *dsp, Line cln) {
+                if (!dsp || !dsp->sf) return;
+                auto it = fn_index.find(dsp->sf);
+                if (it == fn_index.end() || !root_callees.insert(it->second).second) return;
+                out.I(DT_CALL_EDGE, -1); out.I(DT_CALL_EDGE, it->second);
+                out.S(DT_CALL_EDGE, file_of(cln)); out.I(DT_CALL_EDGE, cln.line);
+                out.I(DT_CALL_EDGE, 0);
             };
-            walk(roots[ri]);
-        }
-    }
-    // Emit root-level (global initializer) call edges with caller = -1 so reachability checks see them.
-    {
-        set<int64_t> root_callees;
-        auto emit_root = [&](FnSpec *dsp, Line cln) {
-            if (!dsp || !dsp->sf) return;
-            auto it = fn_index.find(dsp->sf);
-            if (it == fn_index.end() || !root_callees.insert(it->second).second) return;
-            out.I(DT_CALL_EDGE, -1); out.I(DT_CALL_EDGE, it->second);
-            out.S(DT_CALL_EDGE, file_of(cln)); out.I(DT_CALL_EDGE, cln.line);
-            out.I(DT_CALL_EDGE, 0);
-        };
-        function<void(Node *)> rwalk = [&](Node *n) {
-            if (!n) return;
-            if (auto c = Is<Call>(n)) {
-                emit_root(c->spec, c->line);
-                for (auto d : c->dispatch) emit_root(d, c->line);
-                for (auto &fs : c->fmtspecs) emit_root(fs.second, c->line);
-            } else if (auto ib = Is<InlineBlock>(n)) {
-                emit_root(ib->spec, ib->line);
-            }
-            RunChildren(n, rwalk);
-        };
-        for (auto g : ast.globals) for (auto init : g->inits) rwalk(init);
-    }
-    // Stage 1 resolved struct & field layout tables (`decl_layouts`, `decl_field_layouts`).
-    int ptr_bytes = ast.target.ptr_bits / 8;
-    for (auto st : ast.structs) {
-        if (st->unknown || st->stateof || st->isanon) continue;
-        for (auto inst : st->insts) {
-            if (!inst->validated || inst->failed) continue;
-            string qname(st->qname);
-            if (!inst->args.empty()) {
-                qname += "<";
-                for (size_t ai = 0; ai < inst->args.size(); ai++) {
-                    if (ai) qname += ", ";
-                    inst->args[ai]->Dump(qname);
+            function<void(Node *)> rwalk = [&](Node *n) {
+                if (!n) return;
+                if (auto c = Is<Call>(n)) {
+                    emit_root(c->spec, c->line);
+                    for (auto d : c->dispatch) emit_root(d, c->line);
+                    for (auto &fs : c->fmtspecs) emit_root(fs.second, c->line);
+                } else if (auto ib = Is<InlineBlock>(n)) {
+                    emit_root(ib->spec, ib->line);
                 }
-                qname += ">";
+                RunChildren(n, rwalk);
+            };
+            for (auto g : ast.globals) for (auto init : g->inits) rwalk(init);
+        }
+        if (need(DT_LAYOUT) || need(DT_FIELD_LAYOUT)) {
+            bool want_lay = need(DT_LAYOUT);
+            bool want_flay = need(DT_FIELD_LAYOUT);
+            int ptr_bytes = ast.target.ptr_bits / 8;
+            for (auto st : ast.structs) {
+                if (st->unknown || st->stateof || st->isanon) continue;
+                for (auto inst : st->insts) {
+                    if (!inst->validated || inst->failed) continue;
+                    string qname(st->qname);
+                    if (!inst->args.empty()) {
+                        qname += "<";
+                        for (size_t ai = 0; ai < inst->args.size(); ai++) {
+                            if (ai) qname += ", ";
+                            inst->args[ai]->Dump(qname);
+                        }
+                        qname += ">";
+                    }
+                    int64_t total = 0;
+                    auto offs = FieldByteOffsets(st->fields, inst->ftypes, total, ptr_bytes);
+                    int64_t st_sz = total;
+                    int64_t st_align = ParseStructAlign(st->notes);
+                    for (size_t i = 0; i < st->fields.size() && i < inst->ftypes.size(); i++) {
+                        if (st->fields[i].ispad) continue;
+                        auto fa = TypeAlignOf(inst->ftypes[i], ptr_bytes);
+                        if (fa > st_align) st_align = fa;
+                        if (st->fields[i].hidden) continue;
+                        if (want_flay) {
+                            auto fsz = TypeByteSize(inst->ftypes[i], ptr_bytes);
+                            out.S(DT_FIELD_LAYOUT, qname);
+                            out.S(DT_FIELD_LAYOUT, st->fields[i].name);
+                            out.I(DT_FIELD_LAYOUT, offs[i]);
+                            out.I(DT_FIELD_LAYOUT, fsz);
+                            out.I(DT_FIELD_LAYOUT, fa);
+                        }
+                    }
+                    if (want_lay) {
+                        int64_t ea = ExplicitStructAlign(inst);
+                        if (ea > 1) st_sz = st_sz == 0 ? ea : ((st_sz + ea - 1) / ea * ea);
+                        out.S(DT_LAYOUT, qname);
+                        out.I(DT_LAYOUT, st_sz);
+                        out.I(DT_LAYOUT, st_align);
+                        out.I(DT_LAYOUT, (st->issoa ? 1 : 0) | (st->coro ? 2 : 0));
+                    }
+                }
             }
-            int64_t total = 0;
-            auto offs = FieldByteOffsets(st->fields, inst->ftypes, total, ptr_bytes);
-            int64_t st_sz = total;
-            int64_t st_align = ParseStructAlign(st->notes);
-            for (size_t i = 0; i < st->fields.size() && i < inst->ftypes.size(); i++) {
-                if (st->fields[i].ispad) continue;
-                auto fa = TypeAlignOf(inst->ftypes[i], ptr_bytes);
-                if (fa > st_align) st_align = fa;
-                if (st->fields[i].hidden) continue;
-                auto fsz = TypeByteSize(inst->ftypes[i], ptr_bytes);
-                out.S(DT_FIELD_LAYOUT, qname);
-                out.S(DT_FIELD_LAYOUT, st->fields[i].name);
-                out.I(DT_FIELD_LAYOUT, offs[i]);
-                out.I(DT_FIELD_LAYOUT, fsz);
-                out.I(DT_FIELD_LAYOUT, fa);
-            }
-            int64_t ea = ExplicitStructAlign(inst);
-            if (ea > 1) st_sz = st_sz == 0 ? ea : ((st_sz + ea - 1) / ea * ea);
-            out.S(DT_LAYOUT, qname);
-            out.I(DT_LAYOUT, st_sz);
-            out.I(DT_LAYOUT, st_align);
-            out.I(DT_LAYOUT, (st->issoa ? 1 : 0) | (st->coro ? 2 : 0));
         }
     }
+    out.dt_built_mask |= todo;
+    if (build_text) out.text_built = true;
+}
+
+inline void ComptimeDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *purity = nullptr) {
+    EnsureDeclTables(ast, out, purity, ~1ULL, true);
 }
 
 uint64_t ComptimeHash(uint64_t h, string_view s) {
@@ -1032,7 +1158,9 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     hooks.decls = [](int64_t *n) -> const char * {
         auto &r = *ComptimeRun::current;
         lock_guard<mutex> lk(r.mu);
-        if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
+        auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
+        EnsureDeclTables(*r.outer, tbl, r.purity, ~1ULL, true);
+        if (!r.shared_tables && r.decls.empty()) r.decls = tbl.text;
         r.usedecls = true;
         r.used_full_decls = true;
         const auto &txt = r.shared_tables ? r.shared_tables->text : r.decls;
@@ -1042,11 +1170,14 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     hooks.table = [](int64_t which, int64_t *n) -> const char * {
         auto &r = *ComptimeRun::current;
         lock_guard<mutex> lk(r.mu);
-        if (!r.usedecls && !r.shared_tables) { ComptimeDeclTables(*r.outer, r.tables, r.purity); r.decls = r.tables.text; }
-        r.usedecls = true;
         if (which < 0 || which >= DT_COUNT) return nullptr;
+        auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
+        // `decl_pool()` snapshots `tab[DT_POOL]` upfront before per-table calls, so materialize
+        // all stage-available tables (still skipping `text`) when `DT_POOL` is requested!
+        if (which == DT_POOL) EnsureDeclTables(*r.outer, tbl, r.purity, ~1ULL, false);
+        else EnsureDeclTables(*r.outer, tbl, r.purity, (1ULL << which), false);
+        r.usedecls = true;
         if (which > 0) r.tables_used_mask |= (1ULL << which);
-        const auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
         *n = (int64_t)tbl.tab[which].size();
         return tbl.tab[which].data();
     };
@@ -1235,7 +1366,7 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
             // `@decls <hash>`: the program read the full declarations table.
             if (line.compare(0, 7, "@decls ") == 0) {
                 ComptimeDecl dt;
-                ComptimeDeclTables(*env.outer, dt);
+                EnsureDeclTables(*env.outer, dt, nullptr, ~1ULL, true);
                 ok = line.substr(7) == ComptimeHashHex(cat(dt.text, '\0', HashDeclTableSemantic(dt, ~1ULL)));
             } else if (line.compare(0, 12, "@decls_mask ") == 0) {
                 auto sp = line.find(' ', 12);
@@ -1243,7 +1374,7 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
                 else {
                     uint64_t mask = strtoull(line.substr(12, sp - 12).c_str(), nullptr, 16);
                     ComptimeDecl dt;
-                    ComptimeDeclTables(*env.outer, dt);
+                    EnsureDeclTables(*env.outer, dt, nullptr, mask, false);
                     ok = line.substr(sp + 1) == HashDeclTableSemantic(dt, mask);
                 }
             } else if (line == "@pure")
@@ -1526,7 +1657,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
                     if (line == "---") break;
                     if (line.compare(0, 7, "@decls ") == 0) {
                         ComptimeDecl dt;
-                        ComptimeDeclTables(*env.outer, dt);
+                        EnsureDeclTables(*env.outer, dt, nullptr, ~1ULL, true);
                         ok = line.substr(7) == ComptimeHashHex(cat(dt.text, '\0', HashDeclTableSemantic(dt, ~1ULL)));
                     } else if (line.compare(0, 12, "@decls_mask ") == 0) {
                         auto sp = line.find(' ', 12);
@@ -1534,7 +1665,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
                         else {
                             uint64_t mask = strtoull(line.substr(12, sp - 12).c_str(), nullptr, 16);
                             ComptimeDecl dt;
-                            ComptimeDeclTables(*env.outer, dt);
+                            EnsureDeclTables(*env.outer, dt, nullptr, mask, false);
                             ok = line.substr(sp + 1) == HashDeclTableSemantic(dt, mask);
                         }
                     } else if (line == "@pure") cachedpure = true;
@@ -2476,7 +2607,7 @@ inline string DumpPureDeclsForJit(const Ast &ast) {
 // comments, or moving lines hits CAS in <0.1 ms without touching TinyCC.
 // Returns "" if an uncacheable construct (`B_BAKED`) is encountered (caller bypasses CAS).
 inline string HashPureClosureSemantic(Ast &ast, ast_hash::AstSemanticHasher &hasher,
-                                      const SFunction *root) {
+                                      const SFunction *root, bool pure_only = true) {
     if (!root) return "";
     set<const SFunction *> seen_fn;
     vector<const SFunction *> fn_work = { root };
@@ -2488,7 +2619,7 @@ inline string HashPureClosureSemantic(Ast &ast, ast_hash::AstSemanticHasher &has
     vector<string> blob_hashes;
     bool uncacheable = false;
     auto add_fn = [&](const SFunction *f) {
-        if (f && f->ispure && seen_fn.insert(f).second) fn_work.push_back(f);
+        if (f && (!pure_only || f->ispure) && seen_fn.insert(f).second) fn_work.push_back(f);
     };
     auto add_gl = [&](const VarDecl *g) {
         if (g && seen_gl.insert(g).second) gl_work.push_back(g);
@@ -2559,7 +2690,7 @@ inline string HashPureClosureSemantic(Ast &ast, ast_hash::AstSemanticHasher &has
                 for (auto cand : ast.LookupFunctions(id->name, ns)) add_fn(cand);
             } else if (auto d = Is<Dot>(c->callee)) {
                 for (auto cand : ast.functions)
-                    if (cand && cand->ispure && cand->name == d->name) add_fn(cand);
+                    if (cand && (!pure_only || cand->ispure) && cand->name == d->name) add_fn(cand);
             }
             for (auto ta : c->tyargs) walk_type(ta, cur_ns);
         } else if (auto id = Is<Ident>(n)) {
@@ -2627,6 +2758,11 @@ inline string HashPureClosureSemantic(Ast &ast, ast_hash::AstSemanticHasher &has
     h.Update("--B--\n");
     for (auto &bh : blob_hashes) { h.Update(bh); h.UpdateByte('\n'); }
     return h.Hex();
+}
+
+string HashFnClosureForCas(Ast &ast, const SFunction *root, bool pure_only) {
+    ast_hash::AstSemanticHasher hasher(ast);
+    return HashPureClosureSemantic(ast, hasher, root, pure_only);
 }
 
 // Runs all `#const_check pure fn` call sites (and `<ns>::check_segments` for
@@ -2983,11 +3119,17 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
         return -1;
     };
     ComptimeDecl snap_tables;
-    if (!ast.check_requests.empty()) ComptimeDeclTables(ast, snap_tables, &purity);
-    Blake3 tb3;
-    tb3.Update(snap_tables.text);
-    for (size_t ti = 0; ti < DT_COUNT; ti++) tb3.UpdateSep(snap_tables.tab[ti]);
-    string tables_hash_hex = tb3.Hex();
+    string tables_hash_hex;
+    auto get_tables_hash_hex = [&]() -> const string & {
+        if (tables_hash_hex.empty()) {
+            EnsureDeclTables(ast, snap_tables, &purity, ~1ULL, true);
+            Blake3 tb3;
+            tb3.Update(snap_tables.text);
+            for (size_t ti = 0; ti < DT_COUNT; ti++) tb3.UpdateSep(snap_tables.tab[ti]);
+            tables_hash_hex = tb3.Hex();
+        }
+        return tables_hash_hex;
+    };
     auto home_abs = AbsolutePath(GooseHome());
     string target_sig = cat(ast.target.os, '\0', ast.target.arch, '\0',
                             ast.target.ptr_bits, '\0', ast.target.debug ? "1" : "0",
@@ -3010,13 +3152,16 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
             if (ln == "@pure") cached_pure = true;
             else if (ln == "@pure_linked") cached_pure_linked = true;
             else if (ln.rfind("@decls ", 0) == 0) {
+                EnsureDeclTables(ast, snap_tables, &purity, ~1ULL, true);
                 auto want = ComptimeHashHex(cat(snap_tables.text, '\0', HashDeclTableSemantic(snap_tables, ~1ULL)));
                 if (ln.substr(7) != want) return false;
             } else if (ln.rfind("@decls_mask ", 0) == 0) {
                 auto sp = ln.find(' ', 12);
                 if (sp == string::npos) return false;
                 uint64_t mask = strtoull(ln.substr(12, sp - 12).c_str(), nullptr, 16);
-                if (mask == 0 || ln.substr(sp + 1) != HashDeclTableSemantic(snap_tables, mask)) return false;
+                if (mask == 0) return false;
+                EnsureDeclTables(ast, snap_tables, &purity, mask, false);
+                if (ln.substr(sp + 1) != HashDeclTableSemantic(snap_tables, mask)) return false;
             } else return false;
         }
         if (env.pureonly && !(cached_pure && cached_pure_linked)) return false;
@@ -3027,10 +3172,13 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
                                 bool used_decls, bool used_full, uint64_t mask) {
         string s = "goose-check 4\n";
         if (used_decls) {
-            if (!used_full && mask != 0)
+            if (!used_full && mask != 0) {
+                EnsureDeclTables(ast, snap_tables, &purity, mask, false);
                 Append(s, "@decls_mask ", Hex64(mask), " ", HashDeclTableSemantic(snap_tables, mask), "\n");
-            else
+            } else {
+                EnsureDeclTables(ast, snap_tables, &purity, ~1ULL, true);
                 Append(s, "@decls ", ComptimeHashHex(cat(snap_tables.text, '\0', HashDeclTableSemantic(snap_tables, ~1ULL))), "\n");
+            }
         }
         if (is_pure) s += "@pure\n";
         if (is_pure && pure_linked) s += "@pure_linked\n";
@@ -3223,7 +3371,7 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
             // into `$GOOSE_HOME/cas/<aa>/<bin_hash>` (full `par for`, `cuda_rt`, `io_ring`, `sqlite`),
             // stream live stderr progress, enforce time/RAM caps, and cache verdict output.
             auto bin_cas_key = cas::KeyHex("checkbin", it.bin_hex);
-            auto ckpt_dir = cas::CheckpointDir(cas::KeyHex("checkckpt", cat(it.ch_hex, tables_hash_hex)));
+            auto ckpt_dir = cas::CheckpointDir(cas::KeyHex("checkckpt", cat(it.ch_hex, get_tables_hash_hex())));
             auto tmp_work = cas::SubDir("tmp");
             std::error_code ec;
             filesystem::create_directories(tmp_work, ec);

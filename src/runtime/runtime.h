@@ -176,7 +176,11 @@ typedef double gs_f64 GS_ALIGN1;
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_NORETURN __attribute__((noreturn, cold, noinline))
+#if defined(GS_KEEP_VERIFIED_SYMS) && GS_KEEP_VERIFIED_SYMS
+#define GS_NOINLINE __attribute__((noinline, used))
+#else
 #define GS_NOINLINE __attribute__((noinline))
+#endif
 #define GS_HOT __attribute__((hot))
 #define GS_COLD __attribute__((cold))
 #define GS_LIKELY(x) __builtin_expect(!!(x), 1)

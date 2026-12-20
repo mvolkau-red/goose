@@ -159,8 +159,7 @@ struct BCE {
     FnSpec *judging = nullptr;       // Whose body the judging walk is in; null for a global's.
     vector<InlineBlock *> inlined;   // The inlined bodies the walk is in, outermost first.
     vector<Span> fnspans;            // Every function's lines, for naming a check's writer.
-    struct KeptCheck { Line line; string why, msg; };
-    vector<KeptCheck> checkfreefails;
+    vector<BceCheckfreeFail> checkfreefails;
 
     static Span SpanOf(SFunction *sf) {
         auto hi = sf->line.line;
@@ -3179,7 +3178,7 @@ struct BCE {
             RecordLine(ix->line, ok);
             if (!ok) {
                 NoteKeptCheck(ix, ix->line, "index");
-                KeptInCheckfree(ix->line, KeptWhy(ix->idx, ix->obj, it, lent, -1));
+                KeptInCheckfree(ix, ix->line, KeptWhy(ix->idx, ix->obj, it, lent, -1));
             }
         }
         CheckedFacts(it, lent, -1);
@@ -3214,7 +3213,7 @@ struct BCE {
             auto ok = proven();
             if (ok) { ac->nobc = true; idxelided++; if (claims) RecordClaim("index_cast", ac->line, {{Zero(), xt.b, xt.off}, {xt.b, lent.b, SatAdd(SatSub(lent.off, xt.off), slack)}}); }
             RecordLine(ac->line, ok);
-            if (!ok) KeptInCheckfree(ac->line, KeptWhy(ac->child, nullptr, xt, lent, slack, t));
+            if (!ok) KeptInCheckfree(ac, ac->line, KeptWhy(ac->child, nullptr, xt, lent, slack, t));
         }
         CheckedFacts(xt, lent, slack);
     }
@@ -3231,10 +3230,15 @@ struct BCE {
         return s;
     }
 
-    void KeptInCheckfree(Line l, const string &why) {
-        // One error per check, however many checkfree functions reach it.
-        for (auto &f : checkfreefails)
-            if (f.line.fileidx == l.fileidx && f.line.line == l.line && f.why == why) return;
+    void KeptInCheckfree(const Node *node, Line l, const string &why) {
+        // One error per check, however many checkfree functions reach it; record every AST
+        // node sharing `(fileidx, line, why)` so post-Z3 discharge requires ALL of them proved!
+        for (auto &f : checkfreefails) {
+            if (f.line.fileidx == l.fileidx && f.line.line == l.line && f.why == why) {
+                if (node) f.nodes.push_back(node);
+                return;
+            }
+        }
         string msg;
         if (auto own = InnermostSpan(checkfreespans, l)) {
             msg = cat("checkfree fn ", own->sf->qname, " keeps a bounds check: ", why);
@@ -3259,7 +3263,9 @@ struct BCE {
                 msg += cat(" in code written in fn ", writer->sf->qname);
             msg += cat(": ", why);
         }
-        checkfreefails.push_back({ l, why, msg });
+        BceCheckfreeFail fail { l, why, msg, {} };
+        if (node) fail.nodes.push_back(node);
+        checkfreefails.push_back(std::move(fail));
     }
 
     // Index (or converted value) x against the length lent of obj, or for a
@@ -3413,7 +3419,7 @@ struct BCE {
                 why = "nothing shows the lower bound <= the upper bound";
             else
                 why = cat("nothing shows the upper bound <= ", ExprText(se->obj), ".len");
-            KeptInCheckfree(se->line, cat("slice ", ExprText(se), ": ", why));
+            KeptInCheckfree(se, se->line, cat("slice ", ExprText(se), ": ", why));
         }
     }
 

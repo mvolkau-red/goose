@@ -41,6 +41,7 @@ struct ComptimeEnv {
 void PrintComptimeTraceSummary(const ComptimeStats &st);
 uint64_t ComptimeHash(uint64_t h, string_view s);
 string ComptimeHashHex(string_view text);
+string HashFnClosureForCas(Ast &ast, const SFunction *root, bool pure_only);
 bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const string &dir,
                              const vector<string> &stdlibdirs, const string &exedir,
                              string &out_hex);
@@ -119,7 +120,8 @@ struct UnslopSpanEdit {
     string repl;
 };
 
-UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg);
+bool TryUnslopCasPreTc(const Ast &ast, const UnslopConfig &cfg, UnslopReport &rep, bool library = false);
+UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg, bool library = false);
 int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out);
 vector<TodoDbgHit> ScanTodoAborts(const Ast &ast);
 vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport &rep);
