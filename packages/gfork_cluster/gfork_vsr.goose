@@ -177,24 +177,41 @@ struct VsrMsg {
 root struct VsrNet {
     n_replicas:   i64            = 3,
     blocked:      bool[36]       = [false; 36], // blocked[from * 6 + to]
+    rtt_ms:       i64[36]        = [0; 36],     // Stage 41D: per-link RTT (ms, rtt_ms[from * 6 + to])
     drop_ppm:     i64            = 0,
     dup_ppm:      i64            = 0,
     queue:        VsrMsg[>..]    = [],
     arena:        u8[>..]        = [],
     sent_count:   u64            = 0,
     dropped_cnt:  u64            = 0,
+    total_rtt_ms: i64            = 0,
 }
 
 fn net_init(net: VsrNet&, n_replicas: i64) {
     assert(n_replicas >= 3 && n_replicas <= MAX_REPLICAS);
     net.n_replicas = n_replicas;
-    for i in 0..36 { net.blocked[i] = false; }
+    for i in 0..36 {
+        net.blocked[i] = false;
+        net.rtt_ms[i] = 0;
+    }
     net.drop_ppm = 0;
     net.dup_ppm = 0;
     net.queue.clear();
     net.arena.clear();
     net.sent_count = 0;
     net.dropped_cnt = 0;
+    net.total_rtt_ms = 0;
+}
+
+fn net_set_rtt(net: VsrNet&, from_id: i64, to_id: i64, rtt_ms: i64) {
+    if from_id >= 0 && from_id < MAX_REPLICAS && to_id >= 0 && to_id < MAX_REPLICAS {
+        net.rtt_ms[from_id * MAX_REPLICAS + to_id] = clamp(rtt_ms, 0, 60000);
+    }
+}
+
+pure fn net_link_rtt(net: const VsrNet&, from_id: i64, to_id: i64) -> i64 {
+    if from_id < 0 || from_id >= MAX_REPLICAS || to_id < 0 || to_id >= MAX_REPLICAS { return 0; }
+    return net.rtt_ms[from_id * MAX_REPLICAS + to_id];
 }
 
 fn net_set_link(net: VsrNet&, from_id: i64, to_id: i64, blocked: bool) {
@@ -216,8 +233,8 @@ fn net_heal_all(net: VsrNet&) {
 }
 
 fn net_send(net: VsrNet&, s: sim::Sim&, msg_in: VsrMsg, key: const u8[:], val: const u8[:]) {
-    if msg_in.from_id < 0 || msg_in.from_id >= net.n_replicas ||
-       msg_in.to_id < 0 || msg_in.to_id >= net.n_replicas ||
+    if msg_in.from_id < 0 || msg_in.from_id >= net.n_replicas || msg_in.from_id >= MAX_REPLICAS ||
+       msg_in.to_id < 0 || msg_in.to_id >= net.n_replicas || msg_in.to_id >= MAX_REPLICAS ||
        msg_in.from_id == msg_in.to_id {
         return;
     }
@@ -229,6 +246,12 @@ fn net_send(net: VsrNet&, s: sim::Sim&, msg_in: VsrMsg, key: const u8[:], val: c
     if net.drop_ppm > 0 && sim::next_range(s, 0, 1000000) < net.drop_ppm {
         net.dropped_cnt += 1;
         return;
+    }
+    let link_rtt = clamp(net.rtt_ms[msg_in.from_id * MAX_REPLICAS + msg_in.to_id], 0, 60000);
+    if link_rtt > 0 {
+        let one_way = (link_rtt + 1) / 2;
+        s.now_ms += one_way;
+        net.total_rtt_ms += one_way;
     }
     var m = msg_in;
     m.k_off = net.arena.len;

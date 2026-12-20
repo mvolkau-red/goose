@@ -846,24 +846,40 @@ fn chaos_should_crash(cd: ChaosDriver&) -> bool {
 
 // Resource/latency budget snapshot & optional upper-bound caps (`< 0` = unchecked).
 struct BudgetSnapshot {
-    s3_gets:     i64 = 0,
-    fsyncs:      i64 = 0,
-    alloc_bytes: i64 = 0,
-    elapsed_ms:  i64 = 0,
+    s3_gets:         i64 = 0,
+    fsyncs:          i64 = 0,
+    alloc_bytes:     i64 = 0,
+    elapsed_ms:      i64 = 0,
+    // Stage 41D: DR GameDay Two-Number RTO & RPO telemetry (default 0 => 100% legacy compatible).
+    rto_writable_ms: i64 = 0,
+    rto_hydrated_ms: i64 = 0,
+    rpo_lost_lsns:   i64 = 0,
+    rpo_lost_bytes:  i64 = 0,
+    rpo_lost_ms:     i64 = 0,
 }
 
 struct BudgetLimits {
-    max_s3_gets:     i64 = -1,
-    max_fsyncs:      i64 = -1,
-    max_alloc_bytes: i64 = -1,
-    max_elapsed_ms:  i64 = -1,
+    max_s3_gets:         i64 = -1,
+    max_fsyncs:          i64 = -1,
+    max_alloc_bytes:     i64 = -1,
+    max_elapsed_ms:      i64 = -1,
+    max_rto_writable_ms: i64 = -1,
+    max_rto_hydrated_ms: i64 = -1,
+    max_rpo_lost_lsns:   i64 = -1,
+    max_rpo_lost_bytes:  i64 = -1,
+    max_rpo_lost_ms:     i64 = -1,
 }
 
 pure fn budget_within(snap: BudgetSnapshot, lim: BudgetLimits) -> bool {
-    if lim.max_s3_gets >= 0 && snap.s3_gets > lim.max_s3_gets { return false; }
-    if lim.max_fsyncs >= 0 && snap.fsyncs > lim.max_fsyncs { return false; }
-    if lim.max_alloc_bytes >= 0 && snap.alloc_bytes > lim.max_alloc_bytes { return false; }
-    if lim.max_elapsed_ms >= 0 && snap.elapsed_ms > lim.max_elapsed_ms { return false; }
+    if lim.max_s3_gets >= 0 && (snap.s3_gets < 0 || snap.s3_gets > lim.max_s3_gets) { return false; }
+    if lim.max_fsyncs >= 0 && (snap.fsyncs < 0 || snap.fsyncs > lim.max_fsyncs) { return false; }
+    if lim.max_alloc_bytes >= 0 && (snap.alloc_bytes < 0 || snap.alloc_bytes > lim.max_alloc_bytes) { return false; }
+    if lim.max_elapsed_ms >= 0 && (snap.elapsed_ms < 0 || snap.elapsed_ms > lim.max_elapsed_ms) { return false; }
+    if lim.max_rto_writable_ms >= 0 && (snap.rto_writable_ms < 0 || snap.rto_writable_ms > lim.max_rto_writable_ms) { return false; }
+    if lim.max_rto_hydrated_ms >= 0 && (snap.rto_hydrated_ms < 0 || snap.rto_hydrated_ms > lim.max_rto_hydrated_ms) { return false; }
+    if lim.max_rpo_lost_lsns >= 0 && (snap.rpo_lost_lsns < 0 || snap.rpo_lost_lsns > lim.max_rpo_lost_lsns) { return false; }
+    if lim.max_rpo_lost_bytes >= 0 && (snap.rpo_lost_bytes < 0 || snap.rpo_lost_bytes > lim.max_rpo_lost_bytes) { return false; }
+    if lim.max_rpo_lost_ms >= 0 && (snap.rpo_lost_ms < 0 || snap.rpo_lost_ms > lim.max_rpo_lost_ms) { return false; }
     return true;
 }
 
@@ -932,7 +948,10 @@ fn scenario_then_budget(ctx: ScenarioCtx&, snap: BudgetSnapshot, lim: BudgetLimi
     if ctx.fail_msg.len == 0 {
         format(ctx.fail_msg, "scenario `", ctx.name[..], "` [", tier_name(ctx.tier),
                "] budget exceeded (s3_gets=", snap.s3_gets, ", fsyncs=", snap.fsyncs,
-               ", alloc_bytes=", snap.alloc_bytes, ", elapsed_ms=", snap.elapsed_ms, ")");
+               ", alloc_bytes=", snap.alloc_bytes, ", elapsed_ms=", snap.elapsed_ms,
+               ", rto_writable_ms=", snap.rto_writable_ms, ", rto_hydrated_ms=", snap.rto_hydrated_ms,
+               ", rpo_lost_lsns=", snap.rpo_lost_lsns, ", rpo_lost_bytes=", snap.rpo_lost_bytes,
+               ", rpo_lost_ms=", snap.rpo_lost_ms, ")");
     }
     return false;
 }

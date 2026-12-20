@@ -455,6 +455,7 @@ struct FaultConfig {
     fsync_extra_ms:            i64  = 0,     // Extra barrier latency on fsync / dir_fsync
     tail_p99_ppm:              i64  = 0,     // Tail-latency spike probability (ppm)
     tail_mult:                 i64  = 10,    // Tail-latency multiplier when `tail_p99_ppm` triggers
+    bw_mb_s:                   i64  = 0,     // Stage 41D: calibrated NVMe/SSD throughput (MB/s; 0 = legacy fixed clock)
 }
 
 struct PendingWrite {
@@ -613,10 +614,24 @@ fn sim_dev_set_qd(dev: SimBlockDev&, qd: i64) {
 
 const MAX_SIM_IO_MS: i64 = 1000000000;
 
-fn sim_dev_advance_clock(dev: SimBlockDev&, s: sim::Sim&, is_fsync: bool = false) {
+pure fn bw_transfer_ms(bytes: i64, bw_mb_s: i64) -> i64 {
+    if bytes <= 0 || bw_mb_s <= 0 { return 0; }
+    let eff_bw = min(bw_mb_s, 1000000);
+    let bps = eff_bw * 1048576;
+    let full_sec = bytes / bps;
+    if full_sec >= MAX_SIM_IO_MS / 1000 { return MAX_SIM_IO_MS; }
+    let rem = bytes % bps;
+    let rem_ms = if rem == 0 { 0 } else { (rem * 1000 + bps - 1) / bps };
+    return min(full_sec * 1000 + rem_ms, MAX_SIM_IO_MS);
+}
+
+fn sim_dev_advance_clock(dev: SimBlockDev&, s: sim::Sim&, is_fsync: bool = false, bytes: i64 = 0) {
     var dt = dev.cfg.base_io_ms;
     if dt <= 0 { dt = 1; }
     if dt > MAX_SIM_IO_MS { dt = MAX_SIM_IO_MS; }
+    if bytes > 0 && dev.cfg.bw_mb_s > 0 {
+        dt = min(dt + bw_transfer_ms(bytes, dev.cfg.bw_mb_s), MAX_SIM_IO_MS);
+    }
     if is_fsync && dev.cfg.fsync_extra_ms > 0 {
         let ex = min(dev.cfg.fsync_extra_ms, MAX_SIM_IO_MS);
         dt = min(dt + ex, MAX_SIM_IO_MS);
@@ -657,7 +672,7 @@ fn sim_dev_write_block(dev: SimBlockDev&, s: sim::Sim&, offset: i64, data: const
         _   => { return IoResult { status: st, bytes: 0 }; },
     };
     dev.stat_writes += 1;
-    sim_dev_advance_clock(dev, s);
+    sim_dev_advance_clock(dev, s, false, data.len);
 
     if dev.recording {
         let loff = dev.log_data.len;
@@ -701,7 +716,7 @@ fn sim_dev_read_block(dev: SimBlockDev&, s: sim::Sim&, offset: i64, len: i64, ou
         _   => { return IoResult { status: st, bytes: 0 }; },
     };
     dev.stat_reads += 1;
-    sim_dev_advance_clock(dev, s);
+    sim_dev_advance_clock(dev, s, false, len);
     out.clear();
 
     let first_lba = offset / SECTOR_SIZE;
@@ -1295,6 +1310,18 @@ struct SimS3Faults {
     corrupt_range_ppm: i64 = 0, // bit-flip or 1B truncation on ranged GET
 }
 
+// Stage 41D: Calibrated S3 latency, 503 throttling, DNS stall, and Object Lock WORM physics (all 0 => legacy bit-exact).
+struct SimS3LatencyCfg {
+    ttfb_get_ms:          i64 = 0,
+    ttfb_put_ms:          i64 = 0,
+    bw_mb_s:              i64 = 0,
+    throttle_503_ppm:     i64 = 0,
+    backoff_base_ms:      i64 = 100,
+    dns_stall_ppm:        i64 = 0,
+    dns_stall_ms:         i64 = 0,
+    worm_retain_until_sec: i64 = 0,
+}
+
 struct SimS3Entry {
     alive:             bool = false,
     k_off:             i64  = 0,
@@ -1303,18 +1330,24 @@ struct SimS3Entry {
     v_len:             i64  = 0,
     etag_ver:          u64  = 0,
     last_modified_sec: i64  = 0,
+    retain_until_sec:  i64  = 0,
 }
 
 root struct SimS3 {
     faults:                SimS3Faults        = SimS3Faults {},
+    lat:                   SimS3LatencyCfg    = SimS3LatencyCfg {},
     clock:                 sim::SimFaultClock = sim::SimFaultClock {},
     next_etag:             u64                = 1,
     now_sec:               i64                = 0,
+    now_ms:                i64                = 0,
     gets:                  i64                = 0,
     puts:                  i64                = 0,
     dels:                  i64                = 0,
     ambiguous_injected:    i64                = 0,
     corrupt_injected:      i64                = 0,
+    throttles_503:         i64                = 0,
+    dns_stalls:            i64                = 0,
+    worm_rejected:         i64                = 0,
     inject_ambiguous_next: bool               = false,
     inject_412_next:       bool               = false,
     inject_corrupt_next:   bool               = false,
@@ -1323,22 +1356,57 @@ root struct SimS3 {
     arena:                 u8[>..]            = [],
 }
 
-fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {}) {
+fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {},
+               lat: SimS3LatencyCfg = SimS3LatencyCfg {}) {
     st.faults = faults;
+    st.lat = lat;
     sim::fault_clock_init(st.clock, seed);
     st.next_etag = 1;
     st.now_sec = 0;
+    st.now_ms = 0;
     st.gets = 0;
     st.puts = 0;
     st.dels = 0;
     st.ambiguous_injected = 0;
     st.corrupt_injected = 0;
+    st.throttles_503 = 0;
+    st.dns_stalls = 0;
+    st.worm_rejected = 0;
     st.inject_ambiguous_next = false;
     st.inject_412_next = false;
     st.inject_corrupt_next = false;
     st.inject_stale_list = false;
     st.entries.clear();
     st.arena.clear();
+}
+
+// Advances calibrated S3 virtual clock (`now_ms`) with TTFB, bandwidth, DNS stall, and 503 SlowDown physics.
+// Returns false on simulated `503 SlowDown` throttle (after adding backoff delay).
+fn sim_s3_advance_clock(st: SimS3&, is_put: bool, bytes: i64) -> bool {
+    let i64_max: i64 = 9223372036854775807;
+    var dt = clamp(if is_put { st.lat.ttfb_put_ms } else { st.lat.ttfb_get_ms }, 0, MAX_SIM_IO_MS);
+    if bytes > 0 && st.lat.bw_mb_s > 0 {
+        dt = min(dt + bw_transfer_ms(bytes, st.lat.bw_mb_s), MAX_SIM_IO_MS);
+    }
+    if st.lat.dns_stall_ppm > 0 && sim_s3_roll(st, st.lat.dns_stall_ppm) {
+        st.dns_stalls += 1;
+        let ds = clamp(st.lat.dns_stall_ms, 0, MAX_SIM_IO_MS);
+        dt = min(dt + ds, MAX_SIM_IO_MS);
+    }
+    if st.lat.throttle_503_ppm > 0 && sim_s3_roll(st, st.lat.throttle_503_ppm) {
+        st.throttles_503 += 1;
+        let bo = clamp(st.lat.backoff_base_ms, 1, MAX_SIM_IO_MS);
+        dt = min(dt + bo, MAX_SIM_IO_MS);
+        st.now_ms = if st.now_ms > i64_max - dt { i64_max } else { st.now_ms + dt };
+        return false;
+    }
+    st.now_ms = if st.now_ms > i64_max - dt { i64_max } else { st.now_ms + dt };
+    return true;
+}
+
+pure fn sim_s3_is_worm_locked(st: const SimS3&, idx: i64) -> bool {
+    return idx >= 0 && idx < st.entries.len && st.entries[idx].alive &&
+           st.entries[idx].retain_until_sec > st.now_sec;
 }
 
 fn sim_s3_roll(st: SimS3&, ppm: i64) -> bool {
@@ -1380,6 +1448,9 @@ fn sim_s3_store_commit(st: SimS3&, idx: i64, key: const u8[:], data: const u8[:]
         st.entries[slot].v_len = data.len;
         st.entries[slot].etag_ver = ver;
         st.entries[slot].last_modified_sec = st.now_sec;
+        if st.lat.worm_retain_until_sec > st.entries[slot].retain_until_sec {
+            st.entries[slot].retain_until_sec = st.lat.worm_retain_until_sec;
+        }
     } else {
         let koff = st.arena.len;
         st.arena.append(key);
@@ -1387,6 +1458,7 @@ fn sim_s3_store_commit(st: SimS3&, idx: i64, key: const u8[:], data: const u8[:]
             alive: true, k_off: koff, k_len: key.len,
             v_off: voff, v_len: data.len, etag_ver: ver,
             last_modified_sec: st.now_sec,
+            retain_until_sec: max(0, st.lat.worm_retain_until_sec),
         });
     }
     return ver;
@@ -1399,7 +1471,12 @@ fn ::obj_has(st: storage_sim::SimS3&, key: const u8[:]) -> bool {
 fn ::obj_put(st: storage_sim::SimS3&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> bool {
     etag_out.clear();
     st.puts += 1;
+    if !storage_sim::sim_s3_advance_clock(st, true, data.len) { return false; }
     let idx = storage_sim::sim_s3_find(st, key);
+    if storage_sim::sim_s3_is_worm_locked(st, idx) {
+        st.worm_rejected += 1;
+        return false;
+    }
     let ver = storage_sim::sim_s3_store_commit(st, idx, key, data);
     if st.inject_ambiguous_next || storage_sim::sim_s3_roll(st, st.faults.ambiguous_put_ppm) {
         st.inject_ambiguous_next = false;
@@ -1413,6 +1490,7 @@ fn ::obj_put(st: storage_sim::SimS3&, key: const u8[:], data: const u8[:], etag_
 fn ::obj_put_if_absent(st: storage_sim::SimS3&, key: const u8[:], data: const u8[:], etag_out: u8[>..]&) -> i64 {
     etag_out.clear();
     st.puts += 1;
+    if !storage_sim::sim_s3_advance_clock(st, true, data.len) { return storage_sim::OBJ_ERR; }
     if st.inject_412_next || storage_sim::sim_s3_roll(st, st.faults.cas_race_ppm) {
         st.inject_412_next = false;
         return storage_sim::OBJ_412;
@@ -1432,12 +1510,17 @@ fn ::obj_put_cas(st: storage_sim::SimS3&, key: const u8[:], expected_etag: const
                  data: const u8[:], etag_out: u8[>..]&) -> i64 {
     etag_out.clear();
     st.puts += 1;
+    if !storage_sim::sim_s3_advance_clock(st, true, data.len) { return storage_sim::OBJ_ERR; }
     if st.inject_412_next || storage_sim::sim_s3_roll(st, st.faults.cas_race_ppm) {
         st.inject_412_next = false;
         return storage_sim::OBJ_412;
     }
     let idx = storage_sim::sim_s3_find(st, key);
     if idx < 0 { return storage_sim::OBJ_412; }
+    if storage_sim::sim_s3_is_worm_locked(st, idx) {
+        st.worm_rejected += 1;
+        return storage_sim::OBJ_412;
+    }
     var cur_et: u8[>..] = [];
     storage_sim::sim_s3_format_etag(st.entries[idx].etag_ver, cur_et);
     if cur_et[..] != expected_etag { return storage_sim::OBJ_412; }
@@ -1456,6 +1539,8 @@ fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out:
     etag_out.clear();
     st.gets += 1;
     let idx = storage_sim::sim_s3_find(st, key);
+    let sz = if idx >= 0 { st.entries[idx].v_len } else { 0 };
+    if !storage_sim::sim_s3_advance_clock(st, false, sz) { return false; }
     if idx < 0 { return false; }
     let e = st.entries[idx];
     out.append(st.arena[e.v_off..e.v_off + e.v_len]);
@@ -1473,11 +1558,14 @@ fn ::obj_get_range(st: storage_sim::SimS3&, key: const u8[:], off: i64, len: i64
     st.gets += 1;
     if off < 0 || len <= 0 { return false; }
     let idx = storage_sim::sim_s3_find(st, key);
-    if idx < 0 { return false; }
+    var avail: i64 = 0;
+    if idx >= 0 && off < st.entries[idx].v_len {
+        avail = st.entries[idx].v_len - off;
+        if avail > len { avail = len; }
+    }
+    if !storage_sim::sim_s3_advance_clock(st, false, avail) { return false; }
+    if idx < 0 || off >= st.entries[idx].v_len { return false; }
     let e = st.entries[idx];
-    if off >= e.v_len { return false; }
-    var avail = e.v_len - off;
-    if avail > len { avail = len; }
     out.append(st.arena[e.v_off + off..e.v_off + off + avail]);
     if st.inject_corrupt_next || storage_sim::sim_s3_roll(st, st.faults.corrupt_range_ppm) {
         st.inject_corrupt_next = false;
@@ -1493,14 +1581,20 @@ fn ::obj_get_range(st: storage_sim::SimS3&, key: const u8[:], off: i64, len: i64
 
 fn ::obj_del(st: storage_sim::SimS3&, key: const u8[:]) -> bool {
     st.dels += 1;
+    if !storage_sim::sim_s3_advance_clock(st, true, 0) { return false; }
     let idx = storage_sim::sim_s3_find(st, key);
     if idx < 0 { return true; } // Idempotent S3 DELETE semantics (204)
+    if storage_sim::sim_s3_is_worm_locked(st, idx) {
+        st.worm_rejected += 1;
+        return false; // COMPLIANCE Object Lock rejects delete until `retain_until_sec`!
+    }
     st.entries[idx].alive = false;
     return true;
 }
 
 fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
     keys_out.clear();
+    if !storage_sim::sim_s3_advance_clock(st, false, 0) { return false; }
     let stale = st.inject_stale_list || storage_sim::sim_s3_roll(st, st.faults.stale_list_ppm);
     st.inject_stale_list = false;
     var newest_idx: i64 = -1;

@@ -13,6 +13,8 @@ import std, os, proc, json, base64, blake3, tls_crypto, merkle_log, cas, doc;
 
 const EVIDENCE_SCHEMA: const u8[:] = "gfork.evidence.v2";
 
+const ZERO_HEX64: const u8[:] = "0000000000000000000000000000000000000000000000000000000000000000";
+
 // All fields required (no defaults -> strict `json::decode` rejects any omitted field!).
 root struct EvidenceClaims {
     schema:                  u8[>..],
@@ -28,6 +30,8 @@ root struct EvidenceClaims {
     doc_digest_blake3:       u8[>..],
     compiler_blake3:         u8[>..],
     artifact_blake3:         u8[>..],
+    dr_receipt_blake3:       u8[>..],
+    model_mmr_blake3:        u8[>..],
     dice_cdi_blake3:         u8[>..],
     cas_key_hex:             u8[>..],
     policy_name:             u8[>..],
@@ -70,7 +74,9 @@ fn reset_claims(c: EvidenceClaims&) {
     c.audit_policy_ok = false; c.verdict_full_ok = false;
     c.audit_json_blake3.clear(); c.verdict_manifest_blake3.clear();
     c.spec_lock_blake3.clear(); c.doc_digest_blake3.clear();
-    c.compiler_blake3.clear(); c.artifact_blake3.clear(); c.dice_cdi_blake3.clear();
+    c.compiler_blake3.clear(); c.artifact_blake3.clear();
+    c.dr_receipt_blake3.clear(); c.model_mmr_blake3.clear();
+    c.dice_cdi_blake3.clear();
     c.cas_key_hex.clear();
     c.policy_name.clear(); c.merkle_tree_size = 0;
     c.merkle_pub_hex.clear(); c.merkle_root_hex.clear();
@@ -84,13 +90,21 @@ fn signing_input(digest_hex: const u8[:], out: u8[>..]&) {
 }
 
 // Computes the deterministic DICE*-style Compound Device Identifier (CDI) chaining:
-// `H("gfork.dice.cdi.v1" || compiler_blake3 || target || spec_lock || verdict_manifest || doc_digest || policy || artifact)`.
+// `H("gfork.dice.cdi.v1" || compiler || target || spec_lock || verdict_manifest || doc_digest || policy || artifact [|| dr_receipt] [|| model_mmr])`.
 fn derive_dice_cdi(compiler_hex: const u8[:], target: const u8[:], spec_lock_hex: const u8[:],
                    vm_hex: const u8[:], doc_hex: const u8[:], policy_name: const u8[:],
-                   artifact_hex: const u8[:], out_hex: u8[>..]&) {
+                   artifact_hex: const u8[:], out_hex: u8[>..]&,
+                   dr_receipt_hex: const u8[:] = ZERO_HEX64,
+                   model_mmr_hex: const u8[:] = ZERO_HEX64) {
     var chain: u8[>..] = [];
     format(chain, "gfork.dice.cdi.v1\n", compiler_hex, "\n", target, "\n",
            spec_lock_hex, "\n", vm_hex, "\n", doc_hex, "\n", policy_name, "\n", artifact_hex);
+    if dr_receipt_hex.len > 0 && dr_receipt_hex != ZERO_HEX64 {
+        format(chain, "\ndr:", dr_receipt_hex);
+    }
+    if model_mmr_hex.len > 0 && model_mmr_hex != ZERO_HEX64 {
+        format(chain, "\nmodel_mmr:", model_mmr_hex);
+    }
     let d = blake3::hash(chain[..]);
     hex_encode(d[..], out_hex);
 }
@@ -128,15 +142,18 @@ fn build_bundle(target: const u8[:], created_wall_sec: i64,
                 ckpt: const merkle_log::SignedCheckpoint&, merkle_pub32: const u8[:],
                 priv_pem: const u8[:], pub_pem: const u8[:],
                 out_json: u8[>..]&, out_cas_key: u8[>..]&,
-                compiler_hex: const u8[:] = "0000000000000000000000000000000000000000000000000000000000000000",
-                artifact_hex: const u8[:] = "0000000000000000000000000000000000000000000000000000000000000000") -> bool {
+                compiler_hex: const u8[:] = ZERO_HEX64,
+                artifact_hex: const u8[:] = ZERO_HEX64,
+                dr_receipt_hex: const u8[:] = ZERO_HEX64,
+                model_mmr_hex: const u8[:] = ZERO_HEX64) -> bool {
     out_json.clear();
     out_cas_key.clear();
     if target.len == 0 || created_wall_sec <= 0 || priv_pem.len == 0 || pub_pem.len == 0 ||
        policy_name.len == 0 || (policy_name == "none" && audit_policy_ok) ||
        ckpt.tree_size <= 0 || merkle_pub32.len != 32 ||
        !is_lower_hex(spec_lock_hex, 64) || !is_lower_hex(doc_digest_hex, 64) ||
-       !is_lower_hex(compiler_hex, 64) || !is_lower_hex(artifact_hex, 64) {
+       !is_lower_hex(compiler_hex, 64) || !is_lower_hex(artifact_hex, 64) ||
+       !is_lower_hex(dr_receipt_hex, 64) || !is_lower_hex(model_mmr_hex, 64) {
         return false;
     }
 
@@ -150,7 +167,7 @@ fn build_bundle(target: const u8[:], created_wall_sec: i64,
 
     var dice_cdi: u8[>..] = [];
     derive_dice_cdi(compiler_hex, target, spec_lock_hex, vm_hex[..], doc_digest_hex,
-                    policy_name, artifact_hex, dice_cdi);
+                    policy_name, artifact_hex, dice_cdi, dr_receipt_hex, model_mmr_hex);
     derive_evidence_cas_key(target, vm_hex[..], spec_lock_hex, doc_digest_hex, audit_hex[..], out_cas_key);
 
     var mpub_hex: u8[>..] = [];
@@ -171,7 +188,8 @@ fn build_bundle(target: const u8[:], created_wall_sec: i64,
         audit_policy_ok: audit_policy_ok, verdict_full_ok: verdict_full_ok,
         audit_json_blake3: [], verdict_manifest_blake3: [],
         spec_lock_blake3: [], doc_digest_blake3: [],
-        compiler_blake3: [], artifact_blake3: [], dice_cdi_blake3: [],
+        compiler_blake3: [], artifact_blake3: [],
+        dr_receipt_blake3: [], model_mmr_blake3: [], dice_cdi_blake3: [],
         cas_key_hex: [],
         policy_name: [], merkle_tree_size: ckpt.tree_size,
         merkle_pub_hex: [], merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
@@ -184,6 +202,8 @@ fn build_bundle(target: const u8[:], created_wall_sec: i64,
     claims.doc_digest_blake3.append(doc_digest_hex);
     claims.compiler_blake3.append(compiler_hex);
     claims.artifact_blake3.append(artifact_hex);
+    claims.dr_receipt_blake3.append(dr_receipt_hex);
+    claims.model_mmr_blake3.append(model_mmr_hex);
     claims.dice_cdi_blake3.append(dice_cdi[..]);
     claims.cas_key_hex.append(out_cas_key[..]);
     claims.policy_name.append(policy_name);
@@ -253,6 +273,8 @@ fn verify_bundle(bundle_json: const u8[:], expected_pub_pem: const u8[:],
        !is_lower_hex(claims_out.doc_digest_blake3[..], 64) ||
        !is_lower_hex(claims_out.compiler_blake3[..], 64) ||
        !is_lower_hex(claims_out.artifact_blake3[..], 64) ||
+       !is_lower_hex(claims_out.dr_receipt_blake3[..], 64) ||
+       !is_lower_hex(claims_out.model_mmr_blake3[..], 64) ||
        !is_lower_hex(claims_out.dice_cdi_blake3[..], 64) ||
        !is_lower_hex(claims_out.cas_key_hex[..], 64) ||
        !is_lower_hex(claims_out.merkle_pub_hex[..], 64) ||
@@ -266,7 +288,8 @@ fn verify_bundle(bundle_json: const u8[:], expected_pub_pem: const u8[:],
     derive_dice_cdi(claims_out.compiler_blake3[..], claims_out.target[..],
                     claims_out.spec_lock_blake3[..], claims_out.verdict_manifest_blake3[..],
                     claims_out.doc_digest_blake3[..], claims_out.policy_name[..],
-                    claims_out.artifact_blake3[..], expected_cdi);
+                    claims_out.artifact_blake3[..], expected_cdi,
+                    claims_out.dr_receipt_blake3[..], claims_out.model_mmr_blake3[..]);
     if claims_out.dice_cdi_blake3[..] != expected_cdi[..] {
         reset_claims(claims_out);
         return false;
@@ -332,7 +355,9 @@ fn parse_verdict_manifest(verdict_json: const u8[:], verdict_pass_out: bool&, sp
 fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: const u8[:],
                    doc_digest_path: const u8[:], policy_path: const u8[:],
                    bin_path: const u8[:], sign_key_path: const u8[:], sign_pub_path: const u8[:],
-                   store_cas: bool, require_pass: bool) -> bool {
+                   store_cas: bool, require_pass: bool,
+                   dr_receipt_path: const u8[:] = "",
+                   model_mmr_hex: const u8[:] = "") -> bool {
     if out_path.len == 0 && !store_cas {
         write_stderr("evidence_bundle: --emit requires --out <bundle.json> and/or --cas-store\n");
         return false;
@@ -425,9 +450,31 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     }
     defer secure_zero(priv_pem[..]);
 
+    var dr_hex: u8[>..] = [];
+    var dr_d: u8[32] = [0; 32];
+    if dr_receipt_path.len > 0 {
+        let dr_raw, ok_dr = read_file(dr_receipt_path);
+        if !ok_dr || dr_raw.len == 0 {
+            write_stderr(str("evidence_bundle: cannot read non-empty --dr-receipt `", dr_receipt_path, "`\n")[..]);
+            return false;
+        }
+        dr_d = blake3::hash(dr_raw[..]);
+        hex_encode(dr_d[..], dr_hex);
+    } else {
+        dr_hex.append(ZERO_HEX64);
+    }
+    let eff_mmr: const u8[:] = if model_mmr_hex.len > 0 { model_mmr_hex } else { ZERO_HEX64 };
+    if !is_lower_hex(eff_mmr, 64) {
+        write_stderr("evidence_bundle: invalid --model-mmr (expected 64 lowercase hex chars)\n");
+        return false;
+    }
+
     var log = merkle_log::MerkleLog {};
     let d0 = blake3::hash(manifest_raw);
     let _ = merkle_log::append_leaf_digest(log, d0, 1);
+    if dr_receipt_path.len > 0 {
+        let _ = merkle_log::append_leaf_digest(log, dr_d, 2);
+    }
     let ed, ok_ed = tls_crypto::ed25519_signer_generate();
     defer tls_crypto::ed25519_signer_zeroize(ed);
     if !ok_ed { return false; }
@@ -439,7 +486,7 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
                      verdict_ok, verdict_ok, policy_ok, verdict_ok,
                      manifest_raw, manifest_raw, spec_lock_hex[..], doc_hex[..], eff_policy,
                      ckpt, ed.pub[..], priv_pem[..], pub_pem[..], bundle, cas_key,
-                     compiler_hex[..], artifact_hex[..]) {
+                     compiler_hex[..], artifact_hex[..], dr_hex[..], eff_mmr) {
         return false;
     }
     var env_cas_key: u8[>..] = [];
@@ -453,7 +500,7 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     var vmh2: u8[>..] = [];
     hex_encode(d0[..], vmh2);
     derive_dice_cdi(compiler_hex[..], target, spec_lock_hex[..], vmh2[..], doc_hex[..],
-                    eff_policy, artifact_hex[..], got_cdi);
+                    eff_policy, artifact_hex[..], got_cdi, dr_hex[..], eff_mmr);
     print("evidence_bundle: EMIT target=", target, " verdict_full=", verdict_ok,
           " spec_lock=", spec_lock_hex[..], " dice_cdi=", got_cdi[..],
           " cas_key=", cas_key[..], " cas_obj=", env_cas_key[..], " bytes=", bundle.len);
@@ -509,7 +556,8 @@ fn selftest() -> bool {
         audit_policy_ok: false, verdict_full_ok: false,
         audit_json_blake3: [], verdict_manifest_blake3: [],
         spec_lock_blake3: [], doc_digest_blake3: [],
-        compiler_blake3: [], artifact_blake3: [], dice_cdi_blake3: [],
+        compiler_blake3: [], artifact_blake3: [],
+        dr_receipt_blake3: [], model_mmr_blake3: [], dice_cdi_blake3: [],
         cas_key_hex: [],
         policy_name: [], merkle_tree_size: 0,
         merkle_pub_hex: [], merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
@@ -522,6 +570,8 @@ fn selftest() -> bool {
        !is_lower_hex(got.dice_cdi_blake3[..], 64) {
         return false;
     }
+    var orig_cdi: u8[>..] = [];
+    orig_cdi.append(got.dice_cdi_blake3[..]);
 
     // Wrong pinned pubkey MUST fail (and reset `got`)!
     if verify_bundle(bundle[..], other_pub[..], got) || got.audit_coverage_ok { return false; }
@@ -539,6 +589,51 @@ fn selftest() -> bool {
     if pos < 0 { return false; }
     bad[pos] = 'X';
     if verify_bundle(bad[..], pub_pem[..], got) { return false; }
+
+    // Stage 41D: Verify `--dr-receipt` and `--model-mmr` EACH independently alter DICE* CDI and verify cleanly!
+    let dr_hex_t  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mmr_hex_t = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    var cdi_base: u8[>..] = []; var cdi_dr_only: u8[>..] = []; var cdi_mmr_only: u8[>..] = []; var cdi_both: u8[>..] = [];
+    derive_dice_cdi(ZERO_HEX64, "examples/live_auction.goose", sl_hex, sl_hex, doc_hex[..], "zero_trust.policy", ZERO_HEX64, cdi_base, ZERO_HEX64, ZERO_HEX64);
+    derive_dice_cdi(ZERO_HEX64, "examples/live_auction.goose", sl_hex, sl_hex, doc_hex[..], "zero_trust.policy", ZERO_HEX64, cdi_dr_only, dr_hex_t, ZERO_HEX64);
+    derive_dice_cdi(ZERO_HEX64, "examples/live_auction.goose", sl_hex, sl_hex, doc_hex[..], "zero_trust.policy", ZERO_HEX64, cdi_mmr_only, ZERO_HEX64, mmr_hex_t);
+    derive_dice_cdi(ZERO_HEX64, "examples/live_auction.goose", sl_hex, sl_hex, doc_hex[..], "zero_trust.policy", ZERO_HEX64, cdi_both, dr_hex_t, mmr_hex_t);
+    if cdi_dr_only[..] == cdi_base[..] || cdi_mmr_only[..] == cdi_base[..] ||
+       cdi_both[..] == cdi_dr_only[..] || cdi_both[..] == cdi_mmr_only[..] {
+        return false;
+    }
+    var b_dr: u8[>..] = [];
+    var k_dr: u8[>..] = [];
+    if !build_bundle("examples/live_auction.goose", 1734372000, true, true, true, true,
+                     "{\"trusted\":0,\"extern\":0}",
+                     "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+                     sl_hex, doc_hex[..], "zero_trust.policy",
+                     ckpt, ed.pub[..], priv_pem[..], pub_pem[..], b_dr, k_dr,
+                     ZERO_HEX64, ZERO_HEX64, dr_hex_t, mmr_hex_t) {
+        return false;
+    }
+    var got_dr = EvidenceClaims {
+        schema: [], target: [], created_wall_sec: 0,
+        audit_coverage_ok: false, audit_perimeter_ok: false,
+        audit_policy_ok: false, verdict_full_ok: false,
+        audit_json_blake3: [], verdict_manifest_blake3: [],
+        spec_lock_blake3: [], doc_digest_blake3: [],
+        compiler_blake3: [], artifact_blake3: [],
+        dr_receipt_blake3: [], model_mmr_blake3: [], dice_cdi_blake3: [],
+        cas_key_hex: [],
+        policy_name: [], merkle_tree_size: 0,
+        merkle_pub_hex: [], merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
+    };
+    if !verify_bundle(b_dr[..], pub_pem[..], got_dr) { return false; }
+    if got_dr.dr_receipt_blake3[..] != dr_hex_t || got_dr.model_mmr_blake3[..] != mmr_hex_t ||
+       got_dr.dice_cdi_blake3[..] == orig_cdi[..] { return false; }
+    // Tampering `dr_receipt_blake3` inside bundle MUST fail verification!
+    var bad_dr: u8[>..] = [];
+    bad_dr.append(b_dr[..]);
+    let p_dr = find(bad_dr[..], dr_hex_t);
+    if p_dr < 0 { return false; }
+    bad_dr[p_dr] = 'f';
+    if verify_bundle(bad_dr[..], pub_pem[..], got_dr) { return false; }
     return true;
 }
 
@@ -554,6 +649,8 @@ fn main() {
     var bin_path: const u8[:] = "";
     var sign_key_path: const u8[:] = "";
     var sign_pub_path: const u8[:] = "";
+    var dr_receipt_path: const u8[:] = "";
+    var model_mmr_hex: const u8[:] = "";
     var allow_unpinned = false;
     var allow_failed = false;
     var store_cas = false;
@@ -641,6 +738,20 @@ fn main() {
             }
             sign_pub_path = av[i + 1];
             i += 1;
+        } else if av[i] == "--dr-receipt" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --dr-receipt requires <dr_receipt.json>\n");
+                exit(2);
+            }
+            dr_receipt_path = av[i + 1];
+            i += 1;
+        } else if av[i] == "--model-mmr" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --model-mmr requires <64-hex-root>\n");
+                exit(2);
+            }
+            model_mmr_hex = av[i + 1];
+            i += 1;
         } else {
             write_stderr(str("evidence_bundle: unknown option `", av[i], "`\n")[..]);
             exit(2);
@@ -650,7 +761,7 @@ fn main() {
     if emit_target.len > 0 {
         if !emit_for_target(emit_target, out_path, pub_out_path, doc_digest_path,
                             policy_path, bin_path, sign_key_path, sign_pub_path,
-                            store_cas, require_pass) {
+                            store_cas, require_pass, dr_receipt_path, model_mmr_hex) {
             exit(1);
         }
         return;
@@ -674,7 +785,8 @@ fn main() {
             audit_policy_ok: false, verdict_full_ok: false,
             audit_json_blake3: [], verdict_manifest_blake3: [],
             spec_lock_blake3: [], doc_digest_blake3: [],
-            compiler_blake3: [], artifact_blake3: [], dice_cdi_blake3: [],
+            compiler_blake3: [], artifact_blake3: [],
+            dr_receipt_blake3: [], model_mmr_blake3: [], dice_cdi_blake3: [],
             cas_key_hex: [],
             policy_name: [], merkle_tree_size: 0,
             merkle_pub_hex: [], merkle_root_hex: [], merkle_chain_hex: [], merkle_sig_hex: [],
