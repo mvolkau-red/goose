@@ -23,7 +23,7 @@ specification. The other documents cover the library, tools, and compiler.
   `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`), web/crypto (`http`, `html`,
   `sse`, `crypto`, `oidc`, `sql`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_columns`), verification, living docs & GPU (`tla`, `spec`, `law`, `doc`, `cas`, `sim`,
   `linearize`, `elle`, `egraph`, `cap`, `checks`, `exception`, `gpu`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`), plus `gfx`,
-  `audio`, `physics`, `ui`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, and `gfork_decide` packages.
+  `audio`, `physics`, `ui`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, and `gfork_crdt` packages (plus DR tools `tools/dr_gameday.goose`, `scripts/dr_drill.sh`, and `test/dr_gameday_sim.goose`).
 * [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0, GLSL/SPIR-V 1.3 & WebGPU WGSL (`gpu_wgsl`) lowering, static Z3/BCE abortfree + race-free proofs, linear DMA handles (`stdlib/gpu.goose`), GPU Exact BFS (`gpu_bfs`), and GPU multi-seed VOPR (`gpu_vopr`).
 * [The command line](command_line.md): every command and option of
   `goose`: running, building and checking programs, what the compiler
@@ -43,7 +43,7 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Benchmarks
 
-* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Phase 39 Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`), and Phase 40 & 40.5 Quantitative Verification, Bandits/CRC, `gfork_evolve`, ML Pilots (`P1`–`P6`), & `gfork_decide`.
+* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Phase 39 Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`), Phase 40 & 40.5 Quantitative Verification / `gfork_evolve` / `gfork_decide`, and Phase 41 Fused EDA, Durable VSR, `gfork_crdt`, & Certified DR GameDay.
 * [Summary](../bench/summary.md): what the sixteen benchmarks show, gains
   and losses, and why.
 * [Results](../bench/results.md): every measurement, against idiomatic and
