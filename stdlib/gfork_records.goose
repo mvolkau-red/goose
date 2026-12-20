@@ -1654,6 +1654,48 @@ fn emit_records() {
     if out.len > 0 { emit(out); }
 }
 
+// Replaces whole-identifier `self` (excluding string/char literals and `.self`/`::self` member accesses) with `repl`.
+fn ct_subst_self(ctxt: const u8[:], repl: const u8[:], out: u8[>..]&) {
+    var ci: i64 = 0;
+    while ci < ctxt.len {
+        let ch = ctxt[ci];
+        if ch == '"' || ch == '\'' {
+            let q = ch;
+            out.push(ch);
+            ci += 1;
+            while ci < ctxt.len {
+                let c2 = ctxt[ci];
+                out.push(c2);
+                ci += 1;
+                if c2 == '\\' && ci < ctxt.len {
+                    out.push(ctxt[ci]);
+                    ci += 1;
+                    continue;
+                }
+                if c2 == q { break; }
+            }
+            continue;
+        }
+        if ci + 4 <= ctxt.len && ctxt[ci..ci + 4] == "self" {
+            let prev = if ci > 0 { ctxt[ci - 1] } else { 0 as u8 };
+            let is_member_dot = prev == '.' && !(ci >= 2 && ctxt[ci - 2] == '.');
+            let is_path_colon = prev == ':' && ci >= 2 && ctxt[ci - 2] == ':';
+            let prev_ok = ci == 0 || !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+                                       (prev >= '0' && prev <= '9') || prev == '_' || is_member_dot || is_path_colon);
+            let next = if ci + 4 < ctxt.len { ctxt[ci + 4] } else { 0 as u8 };
+            let next_ok = ci + 4 == ctxt.len || !((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+                                                  (next >= '0' && next <= '9') || next == '_');
+            if prev_ok && next_ok {
+                out.append(repl);
+                ci += 4;
+                continue;
+            }
+        }
+        out.push(ch);
+        ci += 1;
+    }
+}
+
 // Phase 1 (`assemble`): emits compile-time `#policy` residual classifiers, `shared_view` compile-time
 // gate, Z3 tenant/owner non-interference proof functions, and Z3-verified `#migrate` wrappers!
 fn emit_policies_and_migrations() {
@@ -1783,7 +1825,12 @@ fn emit_policies_and_migrations() {
         emit_line_reset(out);
     }
 
-    // 2. `#migrate(from = V1, to = V2, ver = N)` -> validated `GforkCore` `version_fence` helper + version const.
+    // 2. `#migrate(from = V1, to = V2, ver = N)` -> validated `GforkCore` `version_fence` helper +
+    //    Stage 42D Static Z3 `#migrate` Invariant Proof (`__z3_migrate_<fname>` proving `V1::inv(old) => V2::inv(new)`!).
+    let fns_m = decl_fns();
+    let params_m = decl_params();
+    let rets_m = decl_rets();
+    let clauses_m = decl_clauses();
     var seen_mig: (const u8[:])[>..] = [];
     for mn in mig_notes {
         let owner = decl_str(pool, mn.owner);
@@ -1812,6 +1859,80 @@ fn emit_policies_and_migrations() {
         format(out, "const ", fname, "_TARGET_SCHEMA_VER: u32 = ", ver_val, ";\n");
         format(out, "fn ", fname, "_apply_fence<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {\n");
         format(out, "    return gfork_records::apply_version_fence(core, dev, s, ", fname, "_TARGET_SCHEMA_VER);\n}\n");
+
+        // Auto-emit Static Z3 `#migrate` Invariant Proof when migration is a valid pure non-generic/non-extern
+        // `(V1) -> V2` fn matching `from`/`to` types and `V2` has `invariant`s!
+        var m_fi: i64 = -1;
+        var m_match_cnt: i64 = 0;
+        for fi in 0..fns_m.len {
+            if decl_str(pool, fns_m[fi].name) == owner {
+                m_fi = fi;
+                m_match_cnt += 1;
+            }
+        }
+        var from_si: i64 = -1;
+        var to_si:   i64 = -1;
+        let owner_ns = ct_ns_prefix(owner);
+        for si in 0..sts.len {
+            let sn = decl_str(pool, sts[si].name);
+            if from_si < 0 && (sn == v_from || (find_bytes(v_from, "::") < 0 && ct_ns_prefix(sn) == owner_ns && ct_short_name(sn) == v_from)) {
+                from_si = si;
+            }
+            if to_si < 0 && (sn == v_to || (find_bytes(v_to, "::") < 0 && ct_ns_prefix(sn) == owner_ns && ct_short_name(sn) == v_to)) {
+                to_si = si;
+            }
+        }
+        if m_match_cnt == 1 && m_fi >= 0 &&
+           (fns_m[m_fi].flags & DECL_PURE) != 0 &&
+           (fns_m[m_fi].flags & (DECL_GENERIC | DECL_EXTERN)) == 0 &&
+           from_si >= 0 && to_si >= 0 {
+            var pcnt: i64 = 0;
+            var p0_ty: const u8[:] = pool[0..0];
+            var p0_var: i64 = 0;
+            for p in params_m {
+                if p.fn_ == m_fi {
+                    if pcnt == 0 { p0_ty = decl_str(pool, p.ty); p0_var = p.isvar; }
+                    pcnt += 1;
+                }
+            }
+            var rcnt: i64 = 0;
+            var ret_ty: const u8[:] = pool[0..0];
+            for r in rets_m {
+                if r.fn_ == m_fi {
+                    if rcnt == 0 { ret_ty = decl_str(pool, r.ty); }
+                    rcnt += 1;
+                }
+            }
+            if pcnt == 1 && rcnt == 1 && p0_var == 0 &&
+               ct_ty_matches(owner, p0_ty, v_from) && ct_ty_matches(owner, ret_ty, v_to) {
+                let from_q = decl_str(pool, sts[from_si].name);
+                let to_q   = decl_str(pool, sts[to_si].name);
+                let from_key = -(from_si + 1);
+                let to_key   = -(to_si + 1);
+                var has_to_inv = false;
+                for cl in clauses_m {
+                    if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == to_key { has_to_inv = true; break; }
+                }
+                if has_to_inv {
+                    format(out, "pure fn __z3_migrate_", fname, "(__mig_old: ", from_q, ") -> ", to_q, "\n");
+                    for cl in clauses_m {
+                        if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == from_key {
+                            out.append("    requires ");
+                            ct_subst_self(decl_str(pool, cl.text), "__mig_old", out);
+                            out.push('\n');
+                        }
+                    }
+                    for cl in clauses_m {
+                        if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == to_key {
+                            out.append("    ensures ");
+                            ct_subst_self(decl_str(pool, cl.text), "result", out);
+                            out.push('\n');
+                        }
+                    }
+                    format(out, "{\n    return ", owner, "(__mig_old);\n}\n");
+                }
+            }
+        }
         emit_line_reset(out);
     }
 

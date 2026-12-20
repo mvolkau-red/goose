@@ -14,9 +14,13 @@
 //   - **0 bytes emitted in `--release`**: `#doc"""..."""` emits 0 bytes of C at compile time, and
 //     value-level `doc"""..."""` folds to empty slices under `#if BUILD_RELEASE`!
 
-import std, comptime, blake3, trace_ir, cas;
+import std, comptime, blake3, trace_ir, cas, app;
 
 namespace doc;
+
+pure fn p() -> app::Plugin {
+    return app::Plugin { name: "doc", import_mod: "doc", check_call: "doc::verify()" };
+}
 
 struct DocNote {
     title: const u8[:] = "",

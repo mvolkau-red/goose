@@ -10,8 +10,13 @@
 import std;
 import comptime;
 import blake3;
+import app;
 
 namespace checks;
+
+pure fn p() -> app::Plugin {
+    return app::Plugin { name: "checks", import_mod: "checks", check_call: "checks::audit_coverage()" };
+}
 
 pure fn path_contains(hay: const u8[:], needle: const u8[:]) -> bool {
     if needle.len == 0 { return true; }
@@ -192,14 +197,51 @@ fn mailbox_types() {
     }
 }
 
-pure fn base_name(s: const u8[:]) -> const u8[:] {
-    var start: i64 = 0;
-    var i:     i64 = 0;
-    while i + 1 < s.len {
-        if s[i] == ':' && s[i + 1] == ':' { start = i + 2; i += 2; continue; }
-        i += 1;
+pure fn base_name(s: const u8[:]) -> const u8[:] = ct_short_name(s)
+
+// Shared note/typed-note -> non-stdlib fn mask marker (deduplicated across blocking & sim checks).
+fn mark_fns_with_note(pool: const u8[:], fns: const DeclFn[:], locs: const FnLocRow[:],
+                      note_name: const u8[:], out_mask: bool[:]) {
+    if note_name.len == 0 { return; }
+    for n in decl_notes() {
+        if decl_str(pool, n.name) != note_name { continue; }
+        let ow = decl_str(pool, n.owner);
+        if ow.len == 0 { continue; }
+        for i in 0..fns.len {
+            if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+            if decl_str(pool, fns[i].name) == ow { out_mask[i] = true; }
+        }
     }
-    return s[start..];
+    for nv in decl_note_vals() {
+        if decl_str(pool, nv.type_name) != note_name { continue; }
+        let ow = decl_str(pool, nv.owner);
+        if ow.len == 0 { continue; }
+        for i in 0..fns.len {
+            if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+            if decl_str(pool, fns[i].name) == ow { out_mask[i] = true; }
+        }
+    }
+}
+
+// CSR single-source reachability helper used by `audit_coverage`.
+fn csr_reaches_any(nf: i64, head: const i64[:], adj: const i64[:], start: i64, is_target: const bool[:]) -> bool {
+    if start < 0 || start >= nf { return false; }
+    var vis: bool[>..] = [];
+    vis.resize(nf, false);
+    var q: i64[>..] = [];
+    vis[start] = true;
+    q.push(start);
+    var qh: i64 = 0;
+    while qh < q.len {
+        let u = q[qh];
+        qh += 1;
+        if is_target[u] { return true; }
+        for ei in head[u]..head[u + 1] {
+            let v = adj[ei];
+            if !vis[v] { vis[v] = true; q.push(v); }
+        }
+    }
+    return false;
 }
 
 // 6. Event-loop handler non-blocking lint: rejects blocking I/O / sleep calls inside
@@ -219,27 +261,7 @@ fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[
             }
         }
     }
-    if note_name.len > 0 {
-        var owners: (const u8[:])[>..] = [];
-        for n in decl_notes() {
-            if decl_str(pool, n.name) == note_name {
-                let ow = decl_str(pool, n.owner);
-                if ow.len > 0 { owners.push(ow); }
-            }
-        }
-        for nv in decl_note_vals() {
-            if decl_str(pool, nv.type_name) == note_name {
-                let ow = decl_str(pool, nv.owner);
-                if ow.len > 0 { owners.push(ow); }
-            }
-        }
-        for owner in owners {
-            for i in 0..fns.len {
-                if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
-                if decl_str(pool, fns[i].name) == owner { is_handler[i] = true; }
-            }
-        }
-    }
+    mark_fns_with_note(pool[..], fns[..], locs[..], note_name, is_handler[..]);
     // Unified Axiom A3 transitive effect check: zero hardcoded function-name lists!
     for ef in decl_effects() {
         if ef.kind != EFFECT_MASK || ef.fn_ < 0 || ef.fn_ >= is_handler.len || !is_handler[ef.fn_] { continue; }
@@ -441,27 +463,7 @@ fn forbid_os_io_in_sim(file_substr: const u8[:] = "", note_name: const u8[:] = "
             }
         }
     }
-    if note_name.len > 0 {
-        var owners: (const u8[:])[>..] = [];
-        for n in decl_notes() {
-            if decl_str(pool, n.name) == note_name {
-                let ow = decl_str(pool, n.owner);
-                if ow.len > 0 { owners.push(ow); }
-            }
-        }
-        for nv in decl_note_vals() {
-            if decl_str(pool, nv.type_name) == note_name {
-                let ow = decl_str(pool, nv.owner);
-                if ow.len > 0 { owners.push(ow); }
-            }
-        }
-        for owner in owners {
-            for i in 0..nf {
-                if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
-                if decl_str(pool, fns[i].name) == owner { in_sim[i] = true; }
-            }
-        }
-    }
+    mark_fns_with_note(pool[..], fns[..], locs[..], note_name, in_sim[..]);
 
     let sim_forbidden = EF_OS_TIME | EF_FS | EF_NET | EF_THREAD | EF_EXTERN | EF_BLOCKING;
     for ef in effs {
@@ -477,10 +479,7 @@ fn forbid_os_io_in_sim(file_substr: const u8[:] = "", note_name: const u8[:] = "
     }
 }
 
-pure fn strip_note_quotes(raw: const u8[:]) -> const u8[:] {
-    let t = trim(raw);
-    return if t.len >= 2 && t[0] == '"' && t[t.len - 1] == '"' { t[1..t.len - 1] } else { t };
-}
+pure fn strip_note_quotes(raw: const u8[:]) -> const u8[:] = ct_unquote(raw)
 
 pure fn is_mutable_shadow_param_ty(ty: const u8[:]) -> bool {
     let t = trim(ty);
@@ -688,15 +687,7 @@ pure fn type_mentions_ident(ty: const u8[:], ident: const u8[:]) -> bool {
     return false;
 }
 
-pure fn ident_leaf(name: const u8[:]) -> const u8[:] {
-    var start: i64 = 0;
-    var i: i64 = 0;
-    while i + 1 < name.len {
-        if name[i] == ':' && name[i + 1] == ':' { start = i + 2; i += 2; continue; }
-        i += 1;
-    }
-    return name[start..];
-}
+pure fn ident_leaf(name: const u8[:]) -> const u8[:] = ct_short_name(name)
 
 pure fn type_mentions_qname(ty: const u8[:], qname: const u8[:]) -> bool {
     if type_mentions_ident(ty, qname) { return true; }
@@ -1201,24 +1192,7 @@ fn audit_coverage() {
         }
 
         if is_mut[i] && !has_audit[i] && !is_exempt[i] {
-            // BFS reachability from `i` to any audit/merkle_log sink.
-            var vis: bool[>..] = [];
-            vis.resize(nf, false);
-            var q: i64[>..] = [];
-            vis[i] = true;
-            q.push(i);
-            var reached_sink = false;
-            var qh: i64 = 0;
-            while qh < q.len && !reached_sink {
-                let u = q[qh];
-                qh += 1;
-                if is_sink[u] { reached_sink = true; break; }
-                for ei in head[u]..head[u + 1] {
-                    let v = adj[ei];
-                    if !vis[v] { vis[v] = true; q.push(v); }
-                }
-            }
-            if !reached_sink {
+            if !csr_reaches_any(nf, head[..], adj[..], i, is_sink[..]) {
                 check_error(ffile, fline,
                             str("audit_coverage: mutating/privileged handler `", fname,
                                 "` omits @audit / audit::emit / merkle_log::append (or @audit_exempt)"));
@@ -1638,6 +1612,207 @@ fn anti_slop(max_bool_fields: i64 = 3, fail: bool = false) {
             if (mask & EF_ALLOC) != 0 && ((flg & DECL_CHECKFREE) != 0 || anti_slop_has_note(pool, notes, nm, "hot")) {
                 anti_slop_report(fail, ffile, fns[i].line,
                                  str("checks::anti_slop: `checkfree`/`@hot` fn `", nm, "` allocates (`EF_ALLOC`)"));
+            }
+        }
+    }
+
+    // 5. Stage 42D Cross-Boundary `#policy` Hygiene (over `DT_CALL_EDGE` + `BODY_CALL` + `VerifiedViewer`,
+    //    NEVER touching `#secret`/`#pii` fail-closed barriers — including transitive `#secret` fields — or `@anti_slop_exempt`!):
+    //    (a) Dead `#policy`: viewer-dependent `#policy` (`owner`/`owner_or_admin`/`tenant`) whose `<S>_can_read`
+    //        or `<S>_can_write` has ZERO real non-`__z3_policy_*` callers in the program.
+    //    (b) Redundant double-check `#policy`: an outer `VerifiedViewer` route/boundary handler calls `<S>_can_read`
+    //        (or `<S>_can_write`) AND ALSO calls an inner helper that redundantly calls the exact same policy check.
+    let edges = decl_call_edges();
+    let bnodes = decl_body_nodes();
+    let params = decl_params();
+    let nf = fns.len;
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, edges[..], head, adj);
+
+    // Pre-bucket `BODY_CALL` indices per function for O(F + B) lookup instead of rescanning `bnodes` per policy.
+    var bc_head: i64[>..] = [];
+    var bc_cnt: i64[>..] = [];
+    bc_head.resize(nf + 1, 0);
+    bc_cnt.resize(nf, 0);
+    var total_bc: i64 = 0;
+    for bn in bnodes {
+        if bn.kind == BODY_CALL && bn.fn_ >= 0 && bn.fn_ < nf {
+            bc_cnt[bn.fn_] += 1;
+            total_bc += 1;
+        }
+    }
+    var run_bc: i64 = 0;
+    for i in 0..nf {
+        bc_head[i] = run_bc;
+        run_bc += bc_cnt[i];
+        bc_cnt[i] = 0;
+    }
+    bc_head[nf] = run_bc;
+    var bc_idx: i64[>..] = [];
+    bc_idx.resize(total_bc, 0);
+    for bi in 0..bnodes.len {
+        let bn = bnodes[bi];
+        if bn.kind == BODY_CALL && bn.fn_ >= 0 && bn.fn_ < nf {
+            let pos = bc_head[bn.fn_] + bc_cnt[bn.fn_];
+            bc_idx[pos] = bi;
+            bc_cnt[bn.fn_] += 1;
+        }
+    }
+
+    var sec_names: DeclStr[>..] = [];
+    var is_sec_ty: bool[>..] = [];
+    collect_secret_types(pool, sec_names, is_sec_ty);
+
+    var is_route_vv: bool[>..] = [];
+    is_route_vv.resize(nf, false);
+    for i in 0..nf {
+        if i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        let fnm = decl_str(pool, fns[i].name);
+        if anti_slop_exempt(pool, notes, fnm) || starts_with(fnm, "oidc::") { continue; }
+        for p in params {
+            if p.fn_ == i && is_verified_viewer_param(decl_str(pool, p.ty)) { is_route_vv[i] = true; break; }
+        }
+    }
+
+    for nt in notes {
+        if decl_str(pool, nt.name) != "policy" { continue; }
+        let sfile = decl_str(pool, nt.file);
+        if is_non_program_path(sfile) { continue; }
+        let sowner = decl_str(pool, nt.owner);
+        if sowner.len == 0 || find_byte(sowner, '.') >= 0 || anti_slop_exempt(pool, notes, sowner) { continue; }
+        let sname = base_name(sowner);
+        let pargs = decl_str(pool, nt.args);
+        let rrule, has_r = ct_note_arg(pargs, "read");
+        let wrule, has_w = ct_note_arg(pargs, "write");
+        let rd_dep = has_r && (rrule == "owner" || rrule == "owner_or_admin" || rrule == "tenant");
+        let wr_dep = has_w && (wrule == "owner" || wrule == "owner_or_admin" || wrule == "tenant");
+        if !rd_dep && !wr_dep { continue; }
+
+        // Check direct `#secret`/`#pii` on `sowner` or its fields AND transitive `#secret` closure!
+        var rec_sensitive = false;
+        for si in 0..sec_names.len {
+            if is_sec_ty[si] && decl_str(pool, sec_names[si]) == sowner {
+                rec_sensitive = true;
+                break;
+            }
+        }
+        if !rec_sensitive {
+            let field_pfx = str(sowner, ".");
+            for sn in notes {
+                let snn = decl_str(pool, sn.name);
+                if snn != "secret" && snn != "pii" { continue; }
+                let sno = decl_str(pool, sn.owner);
+                if sno == sowner || starts_with(sno, field_pfx[..]) {
+                    rec_sensitive = true;
+                    break;
+                }
+            }
+        }
+
+        let can_r = str(sname, "_can_read");
+        let can_w = str(sname, "_can_write");
+        var is_can_r: bool[>..] = [];
+        var is_can_w: bool[>..] = [];
+        is_can_r.resize(nf, false);
+        is_can_w.resize(nf, false);
+        var has_r_fn = false;
+        var has_w_fn = false;
+        for i in 0..nf {
+            let bn = base_name(decl_str(pool, fns[i].name));
+            if bn == can_r[..] { is_can_r[i] = true; has_r_fn = true; }
+            if bn == can_w[..] { is_can_w[i] = true; has_w_fn = true; }
+        }
+        var calls_r: bool[>..] = [];
+        var calls_w: bool[>..] = [];
+        calls_r.resize(nf, false);
+        calls_w.resize(nf, false);
+        for e in edges {
+            if e.caller < 0 || e.caller >= nf || e.callee < 0 || e.callee >= nf { continue; }
+            if is_can_r[e.callee] { calls_r[e.caller] = true; }
+            if is_can_w[e.callee] { calls_w[e.caller] = true; }
+        }
+        // Also scan pre-inline `BODY_CALL` nodes so `pure inline fn <Rec>_can_{read,write}` overloads are never missed!
+        for bn in bnodes {
+            if bn.kind != BODY_CALL || bn.fn_ < 0 || bn.fn_ >= nf { continue; }
+            let tgt = base_name(decl_str(pool, bn.target));
+            if tgt == can_r[..] { calls_r[bn.fn_] = true; }
+            if tgt == can_w[..] { calls_w[bn.fn_] = true; }
+        }
+        var real_r_callers: i64 = 0;
+        var real_w_callers: i64 = 0;
+        for ci in 0..nf {
+            if !calls_r[ci] && !calls_w[ci] { continue; }
+            let cnm = base_name(decl_str(pool, fns[ci].name));
+            if starts_with(cnm, "__z3_policy_") || starts_with(cnm, "__web_") { continue; }
+            if calls_r[ci] { real_r_callers += 1; }
+            if calls_w[ci] { real_w_callers += 1; }
+        }
+        if rd_dep && has_r_fn && real_r_callers == 0 {
+            anti_slop_report(fail, sfile, nt.line,
+                             str("checks::anti_slop: [dead-policy] `#policy` on `", sowner,
+                                 "` read rule is never enforced by any non-Z3 caller (`", can_r[..], "` unused)"));
+        }
+        if wr_dep && has_w_fn && real_w_callers == 0 {
+            anti_slop_report(fail, sfile, nt.line,
+                             str("checks::anti_slop: [dead-policy] `#policy` on `", sowner,
+                                 "` write rule is never enforced by any non-Z3 caller (`", can_w[..], "` unused)"));
+        }
+        if rec_sensitive { continue; }
+        // Check redundant double-check across `VerifiedViewer` route -> inner helper boundary!
+        for pi in 0..2 {
+            if pi == 0 && (!rd_dep || !has_r_fn) { continue; }
+            if pi == 1 && (!wr_dep || !has_w_fn) { continue; }
+            let p_nm = if pi == 0 { can_r[..] } else { can_w[..] };
+            for ri in 0..nf {
+                let r_calls = if pi == 0 { calls_r[ri] } else { calls_w[ri] };
+                if !is_route_vv[ri] || !r_calls { continue; }
+                let r_qname = decl_str(pool, fns[ri].name);
+                let r_ns = ct_ns_prefix(r_qname);
+                var reported_cal: bool[>..] = [];
+                reported_cal.resize(nf, false);
+                for ei in head[ri]..head[ri + 1] {
+                    let cal = adj[ei];
+                    if cal == ri || cal < 0 || cal >= nf || reported_cal[cal] { continue; }
+                    if (pi == 0 && is_can_r[cal]) || (pi == 1 && is_can_w[cal]) { continue; }
+                    let c_calls = if pi == 0 { calls_r[cal] } else { calls_w[cal] };
+                    if !c_calls { continue; }
+                    let cal_nm = decl_str(pool, fns[cal].name);
+                    if anti_slop_exempt(pool, notes, cal_nm) { continue; }
+                    reported_cal[cal] = true;
+                    let rfile = if ri < locs.len { decl_str(pool, locs[ri].file) } else { decl_str(pool, fns[ri].file) };
+                    let rline = if ri < locs.len { locs[ri].line } else { fns[ri].line };
+                    anti_slop_report(fail, rfile, rline,
+                                     str("checks::anti_slop: [redundant-policy-recheck] route `",
+                                         r_qname, "` and callee `", cal_nm, "` both invoke `", p_nm, "`"));
+                }
+                for bi_pos in bc_head[ri]..bc_head[ri + 1] {
+                    let bn = bnodes[bc_idx[bi_pos]];
+                    let raw_tgt = decl_str(pool, bn.target);
+                    let tgt_base = base_name(raw_tgt);
+                    if tgt_base == p_nm { continue; }
+                    let has_qual = find_bytes(raw_tgt, "::") >= 0;
+                    for cal in 0..nf {
+                        if cal == ri || reported_cal[cal] { continue; }
+                        if (pi == 0 && is_can_r[cal]) || (pi == 1 && is_can_w[cal]) { continue; }
+                        let c_calls = if pi == 0 { calls_r[cal] } else { calls_w[cal] };
+                        if !c_calls { continue; }
+                        let cal_nm = decl_str(pool, fns[cal].name);
+                        var matched = false;
+                        if has_qual {
+                            matched = cal_nm == raw_tgt;
+                        } else {
+                            matched = ct_ns_prefix(cal_nm) == r_ns && base_name(cal_nm) == tgt_base;
+                        }
+                        if !matched || anti_slop_exempt(pool, notes, cal_nm) { continue; }
+                        reported_cal[cal] = true;
+                        let rfile = if ri < locs.len { decl_str(pool, locs[ri].file) } else { decl_str(pool, fns[ri].file) };
+                        let rline = if ri < locs.len { locs[ri].line } else { fns[ri].line };
+                        anti_slop_report(fail, rfile, rline,
+                                         str("checks::anti_slop: [redundant-policy-recheck] route `",
+                                             r_qname, "` and callee `", cal_nm, "` both invoke `", p_nm, "`"));
+                    }
+                }
             }
         }
     }

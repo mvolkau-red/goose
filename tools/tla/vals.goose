@@ -82,7 +82,7 @@ fn vtab_put(id: i64) {
 fn intern(k: i64, off: i64, len: i64) -> i64 {
     var h = hash_mix((k as! u64) + 1);
     if k == V_BOOL || k == V_INT { h = hash_mix(h ^ (off as! u64)); }
-    else if k == V_STR || k == V_MVAL { for j in off..off + len { h = hash_mix(h ^ sbytes[j]); } }
+    else if k == V_STR || k == V_MVAL { h = hash_mix(h ^ hash(sbytes[off..off + len])); }
     else { for j in off..off + len { h = hash_mix(h ^ words[j]); } }
     if vtab.len == 0 { vtab.resize(1024, 0); }
     let mask = vtab.len - 1;
@@ -269,7 +269,7 @@ recursive fn struct_hash(v: i64) -> u64 {
     let k = vk(v);
     var h = hash_mix((k as! u64) + 101);
     if k == V_BOOL || k == V_INT { h = hash_mix(h ^ (vh[v].off as! u64)); }
-    else if k == V_STR || k == V_MVAL { for j in vh[v].off..vh[v].off + vh[v].len { h = hash_mix(h ^ sbytes[j]); } }
+    else if k == V_STR || k == V_MVAL { h = hash_mix(h ^ hash(sbytes[vh[v].off..vh[v].off + vh[v].len])); }
     else if k == V_SET { var acc: u64 = 0; for i in 0..vlen(v) { acc += hash_mix(struct_hash(velem(v, i))); } h = hash_mix(h ^ acc); }
     else {
         var acc: u64 = 0;

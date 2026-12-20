@@ -23,8 +23,13 @@
 
 import std;
 import comptime;
+import app;
 
 namespace law;
+
+pure fn p() -> app::Plugin {
+    return app::Plugin { name: "law", import_mod: "law", produce_call: "law::emit_proofs()" };
+}
 
 struct LawSpec {
     kind:    const u8[:] = "",

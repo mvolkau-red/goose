@@ -91,39 +91,10 @@ fn route_url_query(r: Route, key: const u8[:], val: const u8[:], out: u8[>..]&) 
 //   - Enforces `<Record>_SHARED_VIEW_SAFE` on `web::Route.shared_view`.
 // ============================================================================
 
-pure inline fn ptr_avalanche(v: u64) -> u64 {
-    var x = v;
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccd;
-    x ^= x >> 33;
-    return x;
-}
-
-pure inline fn ptr_fnv1a(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in s {
-        h ^= b;
-        h *= 1099511628211;
-    }
-    return ptr_avalanche(h);
-}
-
-pure inline fn ptr_fnv1a2(a: const u8[:], b: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for ch in a { h ^= ch; h *= 1099511628211; }
-    h ^= 0x1f;
-    h *= 1099511628211;
-    for ch in b { h ^= ch; h *= 1099511628211; }
-    return ptr_avalanche(h);
-}
-
-pure inline fn ptr_slot(h: u64, pilot: u8, mask: u64) -> i64 {
-    var x = h ^ (((pilot as u64) + 1) * 0x9e3779b97f4a7c15);
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9;
-    x ^= x >> 27;
-    return (x & mask) as i64;
-}
+// Runtime hash + PtrHash helpers (1-line inline forwards to canonical `stdlib/comptime.goose` PtrHash kit).
+pure inline fn ptr_fnv1a(s: const u8[:]) -> u64 = ptrhash_fnv1a(s)
+pure inline fn ptr_fnv1a2(a: const u8[:], b: const u8[:]) -> u64 = ptrhash_fnv1a2(a, b)
+pure inline fn ptr_slot(h: u64, pilot: u8, mask: u64) -> i64 = ptrhash_slot(h, pilot, mask)
 
 fn has_bad_header_byte(s: const u8[:], allow_space: bool = false) -> bool {
     for b in s {
@@ -174,96 +145,7 @@ pure fn ct_is_verified_viewer_ty(ty: const u8[:]) -> bool {
     return false;
 }
 
-pure fn ct_next_pow2(n: i64) -> i64 {
-    var p: i64 = 1;
-    while p < n && p < 65536 { p <<= 1; }
-    return p;
-}
-
-// Greedy descending-bucket comptime `PtrHash` solver (8-bit pilots, collision-free).
-fn ct_solve_ptrhash(hashes: const u64[:], out_nb: i64&, out_m: i64&,
-                    out_pilots: u8[>..]&, out_slots: i64[>..]&) -> bool {
-    let k = hashes.len;
-    if k == 0 { return false; }
-    for i in 0..k {
-        for j in i + 1..k {
-            if hashes[i] == hashes[j] { return false; }
-        }
-    }
-    let nb = ct_next_pow2(if (k + 1) / 2 > 4 { (k + 1) / 2 } else { 4 });
-    let bmask = (nb - 1) as u64;
-    var bcnt: i64[>..] = [];
-    bcnt.resize(nb, 0);
-    var max_sz: i64 = 0;
-    for h in hashes {
-        let bi = (h & bmask) as i64;
-        bcnt[bi] += 1;
-        if bcnt[bi] > max_sz { max_sz = bcnt[bi]; }
-    }
-    var m = ct_next_pow2(if k + k / 2 + 4 > 16 { k + k / 2 + 4 } else { 16 });
-    while m <= 65536 {
-        let mmask = (m - 1) as u64;
-        out_pilots.clear(); out_pilots.resize(nb, 0);
-        out_slots.clear();  out_slots.resize(m, -1);
-        var ok_all = true;
-        var sz = max_sz;
-        while sz >= 1 && ok_all {
-            for bi in 0..nb {
-                if bcnt[bi] != sz { continue; }
-                var keys: i64[>..] = [];
-                for ki in 0..k {
-                    if ((hashes[ki] & bmask) as i64) == bi { keys.push(ki); }
-                }
-                var found = false;
-                for pv in 0..256 {
-                    let p8 = pv as! u8;
-                    var clash = false;
-                    var placed: i64[>..] = [];
-                    for ki in keys {
-                        let sl = ptr_slot(hashes[ki], p8, mmask);
-                        if out_slots[sl] >= 0 { clash = true; break; }
-                        for prev in placed { if prev == sl { clash = true; break; } }
-                        if clash { break; }
-                        placed.push(sl);
-                    }
-                    if !clash {
-                        out_pilots[bi] = p8;
-                        for idx in 0..keys.len { out_slots[placed[idx]] = keys[idx]; }
-                        found = true;
-                        break;
-                    }
-                }
-                if !found { ok_all = false; break; }
-            }
-            sz -= 1;
-        }
-        if ok_all {
-            out_nb = nb;
-            out_m = m;
-            return true;
-        }
-        m <<= 1;
-    }
-    return false;
-}
-
-fn ct_emit_u8_const(out: u8[>..]&, cname: const u8[:], arr: const u8[:]) {
-    format(out, "const ", cname, ": u8[", arr.len, "] = [");
-    for i in 0..arr.len {
-        if i > 0 { out.append(", "); }
-        format(out, arr[i] as i64);
-    }
-    out.append("];\n");
-}
-
-fn ct_emit_i16_const(out: u8[>..]&, cname: const u8[:], arr: const i64[:]) {
-    format(out, "const ", cname, ": i16[", arr.len, "] = [");
-    for i in 0..arr.len {
-        if i > 0 { out.append(", "); }
-        format(out, arr[i]);
-    }
-    out.append("];\n");
-}
+// Tier-2 `.rodata` PtrHash solver & emitters live canonically in `stdlib/comptime.goose` (`ptrhash_*`).
 
 fn ct_count_slashes(s: const u8[:]) -> i64 {
     var c: i64 = 0;
@@ -526,10 +408,10 @@ fn emit_router() {
         }
         var epilots: u8[>..] = [];
         var eslots:  i64[>..] = [];
-        if ct_solve_ptrhash(ehashes[..], ex_nb, ex_m, epilots, eslots) {
+        if ptrhash_solve(ehashes[..], ex_nb, ex_m, epilots, eslots) {
             use_ex_ptrhash = true;
-            ct_emit_u8_const(consts, "__WEB_EX_PILOTS", epilots[..]);
-            ct_emit_i16_const(consts, "__WEB_EX_SLOT", eslots[..]);
+            ptrhash_emit_u8_const(consts, "__WEB_EX_PILOTS", epilots[..]);
+            ptrhash_emit_i16_const(consts, "__WEB_EX_SLOT", eslots[..]);
         }
     }
 
@@ -574,10 +456,10 @@ fn emit_router() {
         if depths_ok && pr_moff.len > 0 {
             var ppilots: u8[>..] = [];
             var pslots:  i64[>..] = [];
-            if ct_solve_ptrhash(phashes[..], pr_nb, pr_m, ppilots, pslots) {
+            if ptrhash_solve(phashes[..], pr_nb, pr_m, ppilots, pslots) {
                 use_pr_ptrhash = true;
-                ct_emit_u8_const(consts, "__WEB_PR_PILOTS", ppilots[..]);
-                ct_emit_i16_const(consts, "__WEB_PR_SLOT", pslots[..]);
+                ptrhash_emit_u8_const(consts, "__WEB_PR_PILOTS", ppilots[..]);
+                ptrhash_emit_i16_const(consts, "__WEB_PR_SLOT", pslots[..]);
             }
         }
     }

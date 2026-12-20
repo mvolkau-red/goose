@@ -7,7 +7,7 @@
 //     and opt-out `/_ops/<m>` HTML + `json::Writer` inspector (`0 B` when `ops = false`, auto-redacting `#secret` & `#pii`!).
 namespace sm_web;
 
-import std, comptime, app, json, html, sse, web_routes;
+import comptime, app, json, html, sse, web_routes;
 import gfork_sm from "../gfork_sm";
 
 // Formats one `Last-Event-ID` SSE state-change frame (`id: <lsn>\nevent: <ev>\ndata: <json>\n\n`).

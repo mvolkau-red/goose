@@ -409,38 +409,7 @@ fn path_exists(p: const u8[:]) -> bool {
     return ok;
 }
 
-fn cas_base_dir(out: u8[>..]&) {
-    if env("GOOSE_CAS_DIR", out) && out.len > 0 { return; }
-    out.clear();
-    if env("GOOSE_HOME", out) && out.len > 0 {
-        out.append("/cas");
-        return;
-    }
-    out.clear();
-    #if TARGET_OS == "windows" {
-        if env("USERPROFILE", out) && out.len > 0 {
-            out.append("/.goose/cas");
-            return;
-        }
-        out.clear();
-        if env("HOME", out) && out.len > 0 {
-            out.append("/.goose/cas");
-            return;
-        }
-    } else {
-        if env("HOME", out) && out.len > 0 {
-            out.append("/.goose/cas");
-            return;
-        }
-        out.clear();
-        if env("USERPROFILE", out) && out.len > 0 {
-            out.append("/.goose/cas");
-            return;
-        }
-    }
-    out.clear();
-    out.append("./.goose/cas");
-}
+// Stage 42D (`CP-120a`): deduplicated `cas_base_dir` -> delegates directly to `stdlib/cas.goose` `cas::base_dir`!
 
 fn pick_bin(explicit: const u8[:], c1: const u8[:], c2: const u8[:], c3: const u8[:], out: u8[>..]&) {
     if explicit.len > 0 { out.append(explicit); return; }
@@ -823,64 +792,94 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
     }
 
-    // Phase 0 (29A + 31B): Fast Z3 prove (1/k-induction + CTI/BMC + Spacer CHC) pre-check.
-    // Skips BFS entirely when all invariants are proved safe (and spec has no temporal/CTL/prob/coverage),
-    // or passes `--skip-inv <mask>` to compiled BFS on partial proofs.
+    // Phase 0 (29A + 31B + 42D `tla_prove1` CAS): Fast Z3 prove (1/k-induction + CTI/BMC + Spacer CHC) pre-check
+    // with persistent positive & negative/partial CAS caching (`2-5x` faster iterative TLA+!).
     // Soundness: skip Z3 unbounded-int proof when `--int32` overflow traps are explicitly requested.
     if !int32_mode && use_spacer && trace_path.len == 0 && !coverage_mode && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0 && emit_test_s.len == 0 {
-        var ccmd: u8[>..] = [];
-        push_arg(ccmd, t2g_bin);
-        push_arg(ccmd, "--prove");
-        push_arg(ccmd, spec_path);
-        push_arg(ccmd, cfg_path);
-        push_lib_args(ccmd);
-        var cout: u8[>..] = [];
-        var cerr: u8[>..] = [];
-        let ccode = exec_raw(ccmd, "", "", 5000, cout, cerr);
-        if ccode == 0 && cout.len > 0 {
-            let nprops, okp = parse_u64_after(cout, "props=");
-            let dlock, okd = parse_u64_after(cout, "deadlock=");
-            var cdir: u8[>..] = [];
-            cas_base_dir(cdir);
-            var tmp_dir: u8[>..] = [];
-            fs::join(tmp_dir, cdir, "tmp");
-            let _ = fs::make_dirs(tmp_dir);
-            var prove_path: u8[>..] = [];
-            fs::join(prove_path, tmp_dir, str("prove_", pid(), ".smt2"));
-            if write_file(prove_path, cout) {
-                var scmd: u8[>..] = [];
-                push_arg(scmd, goose_bin);
-                push_arg(scmd, "--tla-prove");
-                push_arg(scmd, prove_path);
-                push_arg(scmd, "--rlimit");
-                push_arg(scmd, str(spacer_rlimit));
-                var sout: u8[>..] = [];
-                var serr: u8[>..] = [];
-                let scode = exec_raw(scmd, "", "", 15000, sout, serr);
-                let _ = delete_file(prove_path);
-                let mask_v, okm = parse_u64_after(sout, "mask=");
-                let safe_v, oks = parse_u64_after(sout, "safe=");
-                let dlock_ok = no_deadlock || (okd && dlock == 0);
-                if scode == 0 && okp && nprops == 0 && dlock_ok && oks && safe_v > 0 {
-                    var zout: u8[>..] = [];
-                    if format_s == "json" {
-                        zout.append("{\"verdict\":\"PASS\",\"tool\":\"tla-auto\",\"spec\":");
-                        json_escape_into(zout, spec_path);
-                        format(zout, ",\"method\":\"z3-prove\",\"proved\":", safe_v, ",\"items\":[]}\n");
-                    } else if format_s == "sarif" {
-                        format(zout, "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"tla-auto\",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[]}},\"properties\":{\"verdict\":\"PASS\",\"method\":\"z3-prove\",\"proved\":", safe_v, "},\"results\":[]}]}\n");
-                    } else {
-                        format(zout, "Model checking completed (Z3 prove: 1/k-ind + Spacer CHC). No error has been found.\n  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).\n");
+        var prove_key: u8[>..] = [];
+        let p_meta = str(env_hex, ":", spacer_rlimit);
+        cas::key_hex3("tla_prove1", norm_spec[..], norm_cfg[..], p_meta[..], prove_key);
+        var cached_p: u8[>..] = [];
+        var have_p = false;
+        var nprops: i64 = 0; var okp = false;
+        var dlock: i64 = 0;  var okd = false;
+        var mask_v: i64 = 0; var okm = false;
+        var safe_v: i64 = 0; var oks = false;
+        var scode: i64 = -1;
+        if cas::get(prove_key[..], "prove", cached_p) {
+            nprops, okp = parse_u64_after(cached_p[..], "props=");
+            dlock, okd  = parse_u64_after(cached_p[..], "deadlock=");
+            mask_v, okm = parse_u64_after(cached_p[..], "mask=");
+            safe_v, oks = parse_u64_after(cached_p[..], "safe=");
+            let rcv, okr = parse_u64_after(cached_p[..], "rc=");
+            if okp && okd && okm && oks && okr { scode = rcv; have_p = true; }
+        }
+        if !have_p {
+            var ccmd: u8[>..] = [];
+            push_arg(ccmd, t2g_bin);
+            push_arg(ccmd, "--prove");
+            push_arg(ccmd, spec_path);
+            push_arg(ccmd, cfg_path);
+            push_lib_args(ccmd);
+            var cout: u8[>..] = [];
+            var cerr: u8[>..] = [];
+            let ccode = exec_raw(ccmd, "", "", 5000, cout, cerr);
+            if ccode == 0 && cout.len > 0 {
+                nprops, okp = parse_u64_after(cout, "props=");
+                dlock, okd = parse_u64_after(cout, "deadlock=");
+                var cdir: u8[>..] = [];
+                cas::base_dir(cdir);
+                var tmp_dir: u8[>..] = [];
+                fs::join(tmp_dir, cdir, "tmp");
+                let _ = fs::make_dirs(tmp_dir);
+                var prove_path: u8[>..] = [];
+                fs::join(prove_path, tmp_dir, str("prove_", pid(), ".smt2"));
+                if write_file(prove_path, cout) {
+                    var scmd: u8[>..] = [];
+                    push_arg(scmd, goose_bin);
+                    push_arg(scmd, "--tla-prove");
+                    push_arg(scmd, prove_path);
+                    push_arg(scmd, "--rlimit");
+                    push_arg(scmd, str(spacer_rlimit));
+                    var sout: u8[>..] = [];
+                    var serr: u8[>..] = [];
+                    scode = exec_raw(scmd, "", "", 15000, sout, serr);
+                    let _ = delete_file(prove_path);
+                    mask_v, okm = parse_u64_after(sout, "mask=");
+                    safe_v, oks = parse_u64_after(sout, "safe=");
+                    have_p = true;
+                    if scode >= 0 && okp && okd && okm && oks {
+                        var pval: u8[>..] = [];
+                        format(pval, "props=", nprops, " deadlock=", dlock, " mask=", mask_v,
+                               " safe=", safe_v, " rc=", scode, "\n");
+                        let _ = cas::put(prove_key[..], "prove", pval[..]);
                     }
-                    publish_tla_inv_pass(zout[..]);
-                    write_stdout(zout);
-                    return 0;
                 }
-                if scode >= 0 && okm && mask_v > 0 {
-                    skip_inv_mask = skip_inv_mask | mask_v;
-                    if format_s.len == 0 || format_s == "text" {
-                        eprint("[tla-auto] Z3 proved invariant mask=", mask_v, "; skipping in compiled BFS");
-                    }
+            } else if ccode > 0 {
+                let _ = cas::put(prove_key[..], "prove", "props=1 deadlock=1 mask=0 safe=0 rc=1\n");
+            }
+        }
+        if have_p {
+            let dlock_ok = no_deadlock || (okd && dlock == 0);
+            if scode == 0 && okp && nprops == 0 && dlock_ok && oks && safe_v > 0 {
+                var zout: u8[>..] = [];
+                if format_s == "json" {
+                    zout.append("{\"verdict\":\"PASS\",\"tool\":\"tla-auto\",\"spec\":");
+                    json_escape_into(zout, spec_path);
+                    format(zout, ",\"method\":\"z3-prove\",\"proved\":", safe_v, ",\"items\":[]}\n");
+                } else if format_s == "sarif" {
+                    format(zout, "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"tla-auto\",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[]}},\"properties\":{\"verdict\":\"PASS\",\"method\":\"z3-prove\",\"proved\":", safe_v, "},\"results\":[]}]}\n");
+                } else {
+                    format(zout, "Model checking completed (Z3 prove: 1/k-ind + Spacer CHC). No error has been found.\n  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).\n");
+                }
+                publish_tla_inv_pass(zout[..]);
+                write_stdout(zout);
+                return 0;
+            }
+            if scode >= 0 && okm && mask_v > 0 {
+                skip_inv_mask = skip_inv_mask | mask_v;
+                if format_s.len == 0 || format_s == "text" {
+                    eprint("[tla-auto] Z3 proved invariant mask=", mask_v, "; skipping in compiled BFS");
                 }
             }
         }
@@ -933,7 +932,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     blake3::to_hex(digest, hash_hex);
 
     var cas_root: u8[>..] = [];
-    cas_base_dir(cas_root);
+    cas::base_dir(cas_root);
     var shard_dir: u8[>..] = [];
     fs::join(shard_dir, cas_root, hash_hex[..2]);
     if !fs::make_dirs(shard_dir) {

@@ -800,21 +800,23 @@ const PRUNE_POLICY_DENY:     i64 = 1; // `POLICY_ALWAYS_DENY`
 const PRUNE_POLICY_ROW_PRED: i64 = 2; // `POLICY_ROW_PRED` (owner/tenant — fail-closed default!)
 
 struct StepMeta {
-    n_ev:              i64         = 1,
-    n_fx:              i64         = 1, // Default 1 (Trap 1: assumes external side-effect!)
-    has_idem_law:      bool        = false,
-    has_comm_law:      bool        = false,
-    has_assoc_law:     bool        = false, // Full join-semilattice requires associativity (Trap 2!)
-    fifo_producer_seq: bool        = false,
-    external_http:     bool        = true, // Default true (Trap 3: external HTTP!)
-    topology:          const u8[:] = "service",
-    pure_projection:   bool        = false,
-    dag_acyclic:       bool        = false,
-    sync_zero_queue:   bool        = false,
-    fast_ram_read:     bool        = false,
-    policy_class:      i64         = PRUNE_POLICY_ROW_PRED,
-    has_secret_or_pii: bool        = true, // Default true (Trap 7: fail-closed!)
-    is_mutator:        bool        = true, // Default true (Trap 7: keep audit!)
+    n_ev:                   i64         = 1,
+    n_fx:                   i64         = 1, // Default 1 (Trap 1: assumes external side-effect!)
+    has_idem_law:           bool        = false,
+    has_comm_law:           bool        = false,
+    has_assoc_law:          bool        = false, // Full join-semilattice requires associativity (Trap 2!)
+    has_infl_law:           bool        = false, // CALM Concern #8: monotone inflationary join-semilattice
+    has_non_monotone_guard: bool        = true,  // CALM Concern #8: fail-closed (default assumes non-monotone guard!)
+    fifo_producer_seq:      bool        = false,
+    external_http:          bool        = true, // Default true (Trap 3: external HTTP!)
+    topology:               const u8[:] = "service",
+    pure_projection:        bool        = false,
+    dag_acyclic:            bool        = false,
+    sync_zero_queue:        bool        = false,
+    fast_ram_read:          bool        = false,
+    policy_class:           i64         = PRUNE_POLICY_ROW_PRED,
+    has_secret_or_pii:      bool        = true, // Default true (Trap 7: fail-closed!)
+    is_mutator:             bool        = true, // Default true (Trap 7: keep audit!)
 }
 
 struct StepPrunePlan {
@@ -828,12 +830,13 @@ struct StepPrunePlan {
     prune_read_acl:         bool = false,
     keep_secret_pii_redact: bool = true,
     keep_audit_coverage:    bool = true,
+    prune_vsr_consensus:    bool = false, // Concern #8 (CALM): true ONLY for monotone join-semilattice with 0 Fx & 0 non-monotone guards!
 }
 
-// Fail-closed 7-concern algebraic pruner enforcing ALL 7 Soundness Traps:
-//   Trap 1: `n_fx > 0` => NEVER prune `_idem` or drop stream outbox delivery (external `Fx` cannot replay or be dropped!).
-//   Trap 2: Arbitrary retries require FULL join-semilattice (`idem && comm && assoc`),
-//           blocking delayed-replay ABA & non-associative divergence; `@law::idempotent` alone requires strict internal FIFO `producer_seq`.
+// Fail-closed 8-concern algebraic pruner enforcing ALL 7 Soundness Traps + Concern #8 (CALM Theorem):
+//   Trap 1: `n_fx > 0` => NEVER prune `_idem`, drop stream outbox delivery, or elide VSR consensus!
+//   Trap 2: Arbitrary retries require FULL join-semilattice (`idem && comm && assoc`);
+//           `@law::idempotent` alone requires strict internal FIFO `producer_seq`.
 //   Trap 3: `--topology=fused` NEVER prunes external HTTP `_idem`!
 //   Trap 4: Pure `decide` alone != read-only; prune single-writer mailbox ONLY when `n_ev == 0 && n_fx == 0`.
 //   Trap 5: `dag_acyclic` prunes runtime cycle checks, NOT `CreditWindow` on async/queued consumers
@@ -841,6 +844,9 @@ struct StepPrunePlan {
 //   Trap 6: Under `POLICY_ROW_PRED` (or `#secret`/`#pii`), `SingleFlight` MUST key with `(tenant_id, roles_mask)`!
 //   Trap 7: `POLICY_ALWAYS_ALLOW && !has_secret_or_pii` folds read ACL to `0 ns`, NEVER bypassing `#secret`/`#pii`
 //           redaction or mutator `audit_coverage()`!
+//   Concern #8 (CALM Theorem): Elide VSR round-trip consensus (`-1 RTT`) ONLY when `n_fx == 0`, full monotone
+//           join-semilattice (`idem && comm && assoc && infl`), AND `!has_non_monotone_guard` (no `sealed invariant` /
+//           financial / inventory / auth-revocation non-monotone guard)!
 pure fn compute_prune_plan(m: StepMeta) -> StepPrunePlan {
     let read_only = m.n_ev == 0 && m.n_fx == 0;
     let semilattice = m.has_idem_law && m.has_comm_law && m.has_assoc_law;
@@ -860,6 +866,8 @@ pure fn compute_prune_plan(m: StepMeta) -> StepPrunePlan {
     // Concern 7 (Trap 7 ACL constant-fold, independent of secret/PII redaction & mutator audit):
     let prune_acl = (m.policy_class == PRUNE_POLICY_ALLOW) && !m.has_secret_or_pii;
     let keep_audit = m.is_mutator || !read_only;
+    // Concern 8 (CALM Theorem VSR consensus elision — fail-closed!):
+    let prune_vsr = (m.n_fx == 0) && semilattice && m.has_infl_law && !m.has_non_monotone_guard;
 
     return StepPrunePlan {
         prune_idem:             prune_idem,
@@ -872,6 +880,7 @@ pure fn compute_prune_plan(m: StepMeta) -> StepPrunePlan {
         prune_read_acl:         prune_acl,
         keep_secret_pii_redact: true,
         keep_audit_coverage:    keep_audit,
+        prune_vsr_consensus:    prune_vsr,
     };
 }
 
@@ -1081,6 +1090,43 @@ fn commit_step_typed<S, Fx, D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCo
     // Fail-closed Trap 1 defense-in-depth: NEVER skip `_idem` if `has_fx` is true!
     let skip_idem = plan.prune_idem && !has_fx;
     return commit_step_batch(kv, core, dev, s, part, obj_id, idem_id, st_bytes[..], ob, FLOW_STATE_PREFIX, skip_idem);
+}
+
+// Stage 42D Concern #8 (CALM Theorem) commit helper:
+//   - When `plan.prune_vsr_consensus && !has_fx`: elides VSR Raft/Paxos round-trip consensus (`vsr_elided = true`),
+//     commits locally in 1 WAL frame (`skip_idem = plan.prune_idem`), and enqueues an async CRDT anti-entropy
+//     delta envelope (`0x03` + `obj_id` + POD state) for background `OP_WAL_PUSH` gossip!
+//   - Otherwise: fails closed to strict VSR consensus path (`vsr_elided = false`).
+//   - Returns `(lsn, stream_off, applied, vsr_elided, ok)`.
+fn commit_step_calm<S, Fx, D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                              part: gfork_stream::StreamPartition&,
+                              obj_id: const u8[:], idem_id: const u8[:],
+                              next_state: S, has_ev: bool,
+                              has_fx: bool, fx: Fx,
+                              plan: StepPrunePlan,
+                              topology: const u8[:] = "fused",
+                              visible_at_wall_ns: i64 = 0, prio: u8 = 0) -> u64, u64, bool, bool, bool {
+    if obj_id.len == 0 || obj_id.len > 4294967295 { return 0, 0, false, false, false; }
+    let valid_topo = topology == "fused" || topology == "service" || topology == "worker" || topology == "learner";
+    if !valid_topo { return 0, 0, false, false, false; }
+    if !has_ev && !has_fx {
+        return kv.global_lsn, part.next_offset, false, false, true;
+    }
+    if plan.prune_vsr_consensus && !has_fx {
+        var st_bytes: u8[>..] = [];
+        encode_pod(next_state, st_bytes);
+        var ob = FlowOutboxBatch {};
+        var delta: u8[>..] = [];
+        delta.push(3 as u8); // `0x03` = async CALM/CRDT anti-entropy gossip delta (no VSR RTT!)
+        binary::write_u32le(delta, obj_id.len as! u32);
+        delta.append(obj_id);
+        delta.append(st_bytes[..]);
+        outbox_batch_add(ob, delta[..], visible_at_wall_ns, prio);
+        let lsn, off, app, ok = commit_step_batch(kv, core, dev, s, part, obj_id, idem_id, st_bytes[..], ob, FLOW_STATE_PREFIX, plan.prune_idem);
+        return lsn, off, app, ok && app, ok;
+    }
+    let lsn, off, app, ok = commit_step_typed(kv, core, dev, s, part, obj_id, idem_id, next_state, has_ev, has_fx, fx, plan, topology, visible_at_wall_ns, prio);
+    return lsn, off, app, false, ok;
 }
 
 fn load_state_typed<S, D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,

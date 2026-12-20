@@ -83,10 +83,11 @@ fn find_pkg_dir_for_plugin(pool: const u8[:], fns: const DeclFn[:], p: const Plu
 }
 
 // Emits deduplicated plugin `#import`s, 2-phase whole-program directives (`produce` before `assemble`),
-// Stage-2 `#check #run` checks, `APP_BUILD_MODE` / `APP_TOPOLOGY` constants, and a 5-mode `app_start()`
-// lifecycle entry (`run` | `test` | `sim` | `tla` | `verify`).
+// Stage-2 `#check #run` checks, `APP_BUILD_MODE` / `APP_TOPOLOGY` constants (supporting all 9 compiler
+// `BUILD_MODE` values), and `app_start()` dispatching across `run` | `test` | `sim` | `tla` | `verify`.
 fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[:] = "fused") {
-    assert(mode == "run" || mode == "test" || mode == "sim" || mode == "tla" || mode == "verify");
+    assert(mode == "run" || mode == "build" || mode == "check" || mode == "test" ||
+           mode == "sim" || mode == "tla" || mode == "verify" || mode == "bench" || mode == "doc");
     assert(topology == "fused" || topology == "service" || topology == "worker" || topology == "learner");
     let pool = decl_pool();
     let fns  = decl_fns();

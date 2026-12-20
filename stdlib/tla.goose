@@ -560,23 +560,42 @@ fn sk_extract_quoted_set(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, ps: 
 fn sk_extract_next_actions(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, as_: i64[>..]&, ae: i64[>..]&) {
     var i = s0;
     while i < e0 {
-        // Skip whitespace and `\/` disjunct separators
+        // Skip whitespace, TLA+ comments (`(* ... *)`, `\*`), `\/` disjunct separators, `(`, `)`.
         while i < e0 {
-            if src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n' { i += 1; continue; }
-            if src[i] == '\\' && i + 1 < e0 && src[i + 1] == '/' { i += 2; continue; }
-            if src[i] == '\\' && i + 1 < e0 && src[i + 1] == '*' {
+            let c = src[i];
+            if c == '(' && i + 1 < e0 && src[i + 1] == '*' {
+                i += 2;
+                var bd: i64 = 1;
+                while i < e0 && bd > 0 {
+                    if src[i] == '(' && i + 1 < e0 && src[i + 1] == '*' { bd += 1; i += 2; continue; }
+                    if src[i] == '*' && i + 1 < e0 && src[i + 1] == ')' { bd -= 1; i += 2; continue; }
+                    i += 1;
+                }
+                continue;
+            }
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == ')' { i += 1; continue; }
+            if c == '\\' && i + 1 < e0 && src[i + 1] == '/' { i += 2; continue; }
+            if c == '\\' && i + 1 < e0 && src[i + 1] == '*' {
                 while i < e0 && src[i] != '\n' { i += 1; }
                 continue;
             }
             break;
         }
         if i >= e0 { break; }
-        // Optional existential prefix `\E x \in S : Action(...)`
-        if src[i] == '\\' && i + 1 < e0 && src[i + 1] == 'E' {
+        // Optional (possibly nested / parenthesized) existential prefix(es) `(\E x \in S : ...)`
+        var ate_quant = false;
+        while i + 1 < e0 && src[i] == '\\' && src[i + 1] == 'E' {
+            ate_quant = true;
             while i < e0 && src[i] != ':' { i += 1; }
             if i < e0 && src[i] == ':' { i += 1; }
-            while i < e0 && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
+            while i < e0 {
+                let c = src[i];
+                if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue; }
+                if c == '\\' && i + 1 < e0 && src[i + 1] == '/' { i += 2; continue; }
+                break;
+            }
         }
+        if ate_quant { continue; }
         if i < e0 && sk_is_ident_start(src[i]) {
             let is_ = i;
             while i < e0 && sk_is_ident(src[i]) { i += 1; }
@@ -584,9 +603,9 @@ fn sk_extract_next_actions(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, as
             if nm != "UNCHANGED" && nm != "TRUE" && nm != "FALSE" && nm != "IF" && nm != "THEN" && nm != "ELSE" && nm != "LET" && nm != "IN" {
                 sk_push_uniq(buf, as_, ae, nm);
             }
-            // Skip balanced call arguments `( ... )`
+            // Skip balanced call arguments `( ... )` (but NOT TLA+ block comments `(* ... *)`!)
             while i < e0 && (src[i] == ' ' || src[i] == '\t') { i += 1; }
-            if i < e0 && src[i] == '(' {
+            if i < e0 && src[i] == '(' && !(i + 1 < e0 && src[i + 1] == '*') {
                 var depth: i64 = 1;
                 i += 1;
                 while i < e0 && depth > 0 {
@@ -594,8 +613,22 @@ fn sk_extract_next_actions(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, as
                     i += 1;
                 }
             }
-            // Advance to next `\/`
+            // Advance to next `\/` (skipping comments!)
             while i < e0 {
+                if src[i] == '\\' && i + 1 < e0 && src[i + 1] == '*' {
+                    while i < e0 && src[i] != '\n' { i += 1; }
+                    continue;
+                }
+                if src[i] == '(' && i + 1 < e0 && src[i + 1] == '*' {
+                    i += 2;
+                    var bd: i64 = 1;
+                    while i < e0 && bd > 0 {
+                        if src[i] == '(' && i + 1 < e0 && src[i + 1] == '*' { bd += 1; i += 2; continue; }
+                        if src[i] == '*' && i + 1 < e0 && src[i + 1] == ')' { bd -= 1; i += 2; continue; }
+                        i += 1;
+                    }
+                    continue;
+                }
                 if src[i] == '\\' && i + 1 < e0 && src[i + 1] == '/' { break; }
                 i += 1;
             }
@@ -679,8 +712,9 @@ fn sk_strip_line_comments(s: const u8[:], out: u8[>..]&) {
     }
 }
 
-// Extracts allowed phases from positive `phase = "P"` / `state = "P"` and `phase \in { "P1", ... }`
-// guards in `abody` (with comments stripped, skipping string literals, anchored identifier boundary, rejecting `~`/`¬` negations).
+// Extracts allowed phases from positive `phase[i] = "P"` / `state[s] = "P"` and `phase \in { "P1", ... }`
+// guards in `abody` (with comments stripped, skipping string literals, primed-assignment RHSs, anchored
+// identifier boundary, optional `[...]` subscript, and rejecting `~`/`¬` negations).
 fn sk_extract_phase_guards(abody_raw: const u8[:], ph_buf: const u8[:], ph_s: const i64[:], ph_e: const i64[:], allowed: bool[>..]&) {
     var abody: u8[>..] = [];
     sk_strip_line_comments(abody_raw, abody);
@@ -696,6 +730,46 @@ fn sk_extract_phase_guards(abody_raw: const u8[:], ph_buf: const u8[:], ph_s: co
             }
             if i < abody.len { i += 1; }
             continue;
+        }
+        // Skip primed-assignment RHS (`ident' = ...` up to next top-level `/\` or newline conjunct) so
+        // expressions like `overlap_seen' = (... state[t] = "COMPUTE")` never pollute phase guards!
+        if sk_is_ident_start(abody[i]) {
+            var j = i;
+            while j < abody.len && sk_is_ident(abody[j]) { j += 1; }
+            if j < abody.len && abody[j] == '\'' {
+                j += 1;
+                while j < abody.len && (abody[j] == ' ' || abody[j] == '\t') { j += 1; }
+                if j < abody.len && abody[j] == '=' && (j + 1 >= abody.len || abody[j + 1] != '=') {
+                    j += 1;
+                    var pdep: i64 = 0;
+                    var bdep: i64 = 0;
+                    var cdep: i64 = 0;
+                    while j < abody.len {
+                        let c = abody[j];
+                        if c == '"' {
+                            j += 1;
+                            while j < abody.len && abody[j] != '"' {
+                                if abody[j] == '\\' && j + 1 < abody.len { j += 2; continue; }
+                                j += 1;
+                            }
+                            if j < abody.len { j += 1; }
+                            continue;
+                        }
+                        if c == '(' { pdep += 1; }
+                        else if c == ')' { if pdep > 0 { pdep -= 1; } else if bdep == 0 && cdep == 0 { break; } }
+                        else if c == '[' { bdep += 1; }
+                        else if c == ']' { if bdep > 0 { bdep -= 1; } else if pdep == 0 && cdep == 0 { break; } }
+                        else if c == '{' { cdep += 1; }
+                        else if c == '}' { if cdep > 0 { cdep -= 1; } else if pdep == 0 && bdep == 0 { break; } }
+                        else if pdep == 0 && bdep == 0 && cdep == 0 && c == '/' && j + 1 < abody.len && abody[j + 1] == '\\' { break; }
+                        else if pdep == 0 && bdep == 0 && cdep == 0 && c == '\\' && j + 1 < abody.len && abody[j + 1] == '/' { break; }
+                        else if pdep == 0 && bdep == 0 && cdep == 0 && c == '\n' { break; }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
         }
         // Match anchored `phase` or `state` (not primed, not part of `next_phase`, not negated by `~`/`¬`)
         var mlen: i64 = 0;
@@ -715,6 +789,16 @@ fn sk_extract_phase_guards(abody_raw: const u8[:], ph_buf: const u8[:], ph_s: co
         if lb >= 0 && (abody[lb] == '~' || (lb >= 1 && abody[lb - 1] == 0xC2 && abody[lb] == 0xAC)) { i += mlen; continue; }
         var p = i + mlen;
         while p < abody.len && (abody[p] == ' ' || abody[p] == '\t') { p += 1; }
+        // Support indexed state/phase guards: `state[s] = "HOST"` / `phase[i] \in {"A", "B"}`!
+        if p < abody.len && abody[p] == '[' {
+            var bdep: i64 = 1;
+            p += 1;
+            while p < abody.len && bdep > 0 {
+                if abody[p] == '[' { bdep += 1; } else if abody[p] == ']' { bdep -= 1; }
+                p += 1;
+            }
+            while p < abody.len && (abody[p] == ' ' || abody[p] == '\t') { p += 1; }
+        }
         if p < abody.len && abody[p] == '=' && (p + 1 >= abody.len || abody[p + 1] != '=') {
             p += 1;
             while p < abody.len && (abody[p] == ' ' || abody[p] == '\t') { p += 1; }
@@ -754,6 +838,48 @@ fn sk_extract_phase_guards(abody_raw: const u8[:], ph_buf: const u8[:], ph_s: co
     }
 }
 
+// Restricts `TypeOK` phase extraction to the `phase` / `state` conjunct (when present) to avoid non-phase literal pollution.
+fn sk_extract_typeok_phases(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, ps: i64[>..]&, pe: i64[>..]&) {
+    var clean: u8[>..] = [];
+    sk_strip_line_comments(src[s0..e0], clean);
+    let body = clean[..];
+    var i: i64 = 0;
+    while i < body.len {
+        if body[i] == '"' {
+            i += 1;
+            while i < body.len && body[i] != '"' {
+                if body[i] == '\\' && i + 1 < body.len { i += 2; continue; }
+                i += 1;
+            }
+            if i < body.len { i += 1; }
+            continue;
+        }
+        if i + 5 <= body.len && (body[i..i + 5] == "phase" || body[i..i + 5] == "state") {
+            let left_ok = i == 0 || !sk_is_ident(body[i - 1]);
+            let right_ok = i + 5 == body.len || !sk_is_ident(body[i + 5]);
+            if left_ok && right_ok {
+                var end_c = i + 5;
+                var cdep: i64 = 0;
+                var bdep: i64 = 0;
+                while end_c < body.len {
+                    if body[end_c] == '{' { cdep += 1; }
+                    else if body[end_c] == '}' && cdep > 0 { cdep -= 1; }
+                    else if body[end_c] == '[' { bdep += 1; }
+                    else if body[end_c] == ']' && bdep > 0 { bdep -= 1; }
+                    else if cdep == 0 && bdep == 0 && body[end_c] == '/' && end_c + 1 < body.len && body[end_c + 1] == '\\' { break; }
+                    else if cdep == 0 && bdep == 0 && body[end_c] == '\n' { break; }
+                    end_c += 1;
+                }
+                sk_extract_quoted_set(body, i + 5, end_c, buf, ps, pe);
+                i = end_c;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if ps.len == 0 { sk_extract_quoted_set(body, 0, body.len, buf, ps, pe); }
+}
+
 // Emits Tier-1 protocol phase/action enums, fail-closed `(Phase, Action)` guard table,
 // `<Mod>_TraceMonitor`, and Stage-2 `@spec::refines("<Mod>::<Act>")` completeness gate.
 fn emit_skeleton(tla_src: const u8[:], mod_name: const u8[:]) {
@@ -779,7 +905,7 @@ fn emit_skeleton(tla_src: const u8[:], mod_name: const u8[:]) {
     let ps1, pe1 = sk_find_def_body(tla_src, "Phases");
     if ps1 >= 0 && pe1 > ps1 { sk_extract_quoted_set(tla_src, ps1, pe1, ph_buf, ph_s, ph_e); }
     let ps2, pe2 = sk_find_def_body(tla_src, "TypeOK");
-    if ph_s.len == 0 && ps2 >= 0 && pe2 > ps2 { sk_extract_quoted_set(tla_src, ps2, pe2, ph_buf, ph_s, ph_e); }
+    if ph_s.len == 0 && ps2 >= 0 && pe2 > ps2 { sk_extract_typeok_phases(tla_src, ps2, pe2, ph_buf, ph_s, ph_e); }
     let ps3, pe3 = sk_find_def_body(tla_src, "Init");
     if ph_s.len == 0 && ps3 >= 0 && pe3 > ps3 { sk_extract_quoted_set(tla_src, ps3, pe3, ph_buf, ph_s, ph_e); }
     if ph_s.len == 0 {

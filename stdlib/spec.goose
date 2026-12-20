@@ -42,27 +42,16 @@ struct RefinesNote {
 }
 
 pure fn model(name: const u8[:] = "") -> ModelNote = ModelNote { name }
-pure fn model(c: ModelNote) -> ModelNote = c
-
 pure fn action(fault: bool = false, weight: i64 = 1) -> ActionNote = ActionNote { fault, weight }
-pure fn action(c: ActionNote) -> ActionNote = c
-
 pure fn invariant(name: const u8[:] = "") -> InvariantNote = InvariantNote { name }
-pure fn invariant(c: InvariantNote) -> InvariantNote = c
-
 pure fn sometimes(name: const u8[:] = "") -> SometimesNote = SometimesNote { name }
-pure fn sometimes(c: SometimesNote) -> SometimesNote = c
-
 pure fn temporal(kind: const u8[:] = "LeadsTo", fairness: const u8[:] = "Weak",
                  name: const u8[:] = "") -> TemporalNote =
     TemporalNote { kind, fairness, name }
-pure fn temporal(c: TemporalNote) -> TemporalNote = c
-
 pure fn refines(target: const u8[:] = "", view: const u8[:] = "",
                 req: const u8[:] = "", ens: const u8[:] = "",
                 hook: const u8[:] = "") -> RefinesNote =
     RefinesNote { target, view, req, ens, hook }
-pure fn refines(c: RefinesNote) -> RefinesNote = c
 
 // ---- Temporal property kinds (CTL + LeadsTo over exact state graph) ----
 const TEMP_POSSIBLE:   i64 = 1; // CTL: EF p (at least one reachable state satisfies p)

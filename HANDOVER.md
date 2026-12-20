@@ -1,6 +1,6 @@
 # Gfork — Agent Handover & Current State
 
-**Gfork** is the official name of this Goose fork (`https://github.com/mvolkau-red/goose`, branch `fork`, [PR #1](https://github.com/mvolkau-red/goose/pull/1)), tracking upstream [aardappel/goose](https://github.com/aardappel/goose) `master` (currently synced to `34cdaa04`; `origin/master` is at `b5b45a59`, **23 commits ahead — merge before Stage 37A!**).
+**Gfork** is the official name of this Goose fork (`https://github.com/mvolkau-red/goose`, branch `fork`, [PR #1](https://github.com/mvolkau-red/goose/pull/1)), tracking upstream [aardappel/goose](https://github.com/aardappel/goose) `master` (synced through `be0d98b2`). **Phases 0–42 are ✅ 100% COMPLETE** on `fork`; next up are **`Step 42-Ship`** (first-contact packaging/CI/VS Code), **`Step 43-0`** (velocity & verification soundness micro-sprint), and **Phase 43** (12/12 production domain core `🟡 → ✅`).
 
 > **START HERE — Mandatory Protocol for the Next Agent Session (Phases 37–40+):**
 > 1. **Load Skills First (`/gfork` + `/ponytails`)**: Read and follow **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** and **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** before any planning, coding, or reviewing.
@@ -18,23 +18,21 @@
 
 ---
 
-## 1. Roadmap Status — Active Next Horizon (Phases 37–40+)
+## 1. Roadmap Status — Active Next Horizon (Step 42-Ship, Step 43-0, Phases 43–45+)
 
-### Active Next Roadmap: [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md) (Phases 37–40+ — NEXT UP)
-- **Prerequisite (Do First)**: Merge upstream `origin/master` **`34cdaa04..b5b45a59` (23 commits)** — reuse `stdlib/time.goose` (#416) for SigV4/OIDC/RFC3339, keep `json::format_node` (#574), keep `///` `doc_of` & `doc_serve` strictly composable atop upstream `goose doc` (#575), leverage inferred `i64` array-extent generics (#552), keep `regex` anchors (#557), rebase `bce.h` on `1a26fceb`, and preserve `ReachedThroughRefs` 5× WASM check speedup (#520).
-- **Phase 37 — Zero-Trust Auth, S3 CAS Backbone, Hardened WASM (W0–W2) & Open Bridges**:
-  - **Stage 37A**: `packages/tls_crypto/` (zero-SDK `dlopen`/`LoadLibraryA` TLS 1.3 memory-BIO + RS256/PS256/ES256/Ed25519 + `@verify::shadow`), `stdlib/secret.goose` + `SafeExternalUrl` + 3-tier CT (`ct_mask`/`ct_select`/`ct_cswap`, `checks::constant_time()`, `stdlib/ct_sort.goose`, `goose asm --ct=strict|loop`, `prof::dudect_t_stat`) + `stdlib/math.goose` probability/log-tail helpers + `defer`+`linear`+`?` + 1-line branded `sealed` newtypes; **ONE-way strict `json::decode<T>`/`encode<T>`** (compile-time `len`+first-byte dispatch, `.rodata` key literals, SIMD `skip_container_simd`, net-negative LOC); `stdlib/http_client.goose` + `CancelCtx` + `@spec` `CircuitBreaker`; `linear PageBuf<T>`/`SharedPage<T>`; `trace_ir` causal fields + `log`/`metrics`/OTLP; shared `<C>` `ObjectStore` + `stdlib/s3.goose` + `SimS3` VOPR + `packages/gfork_cluster/{s3_dr,gfork_stream}.goose`; `stdlib/pgwire.goose` client; Roc 0.1.0 Zig host dogfood + UDS/SHM sidecar; **Hardened WASM W0–W2** (ABI/shadow-stack lock, 100% pre-write `GS_GROW_CHECK` + `wasm64-wasi`, `v128` SIMD128 + zero-C++ JS/TS/WIT bridge + Oracle 7 fuzzing).
-  - **Stage 37B**: Spec-first `oidc_bff_flow.tla` / `@spec::model OidcBffModel` → 90% `stdlib/oidc.goose` (OAuth 2.1, PKCE `S256`, PAR, RFC 9207 `iss`, Refresh Rotation + Family Revocation, Back-Channel Logout `<1 ms` VSR kill, `VerifiedViewer` BFF plugin) + `checks::audit_coverage()` + GDPR crypto-shredding + 6 drop-in proved patterns + `MockOidcIdp` VOPR/parser-fuzz gate.
-  - **Stage 37C**: Real **Keycloak 26 + MinIO Podman CI**, `tools/evidence_bundle.goose`, `examples/live_auction.goose` & `<150 KiB` Edge WASM policy/OIDC isolate dogfoods, optional demand-gated `packages/gfork_auth_ext/`.
-- **Phase 38 — Lean 5-Axiom Verification Closure (`--spec-audit`, `--verdict --claims`, `@law`, `@scenario`, `#doc`)**:
-  - **Stage 38A**: Single `Z3_solver_get_unsat_core` (`z3prove.h` + `tu_z3.cpp`) → anti-vacuity/anti-spec-hacking/fault-recovery `--spec-audit` (Goose `@spec` + `gfork_tla`) + proof-carrying BCE/Z3 `--verdict --claims` (dual Farkas + loop-hoisted WASM `GS_GROW_CHECK` + `<120 KiB` `verify_claims.wasm`) + unified `@law` dispatcher.
-  - **Stage 38B**: `decl_field_access` SoA table, CAS-sound `///` `doc_of<A|T|V>` + `SVariant.notes`, reified DUST/JSON `QueryPlan`, 3-tier `@scenario` (`ChaosDriver` + `BudgetSnapshot` + `#extract`), `#vocab` + read-only advisors.
-  - **Stage 38C**: Symbol-checked `#doc"""..."""` + `tools/doc_serve.goose` (embedding `<350 KiB` `tlc.wasm`) + enriched Evidence Bundles.
-- **Phase 39 — Flagship Verified Domain Engines & Verified WebGPU Twin (Opt-In `packages/`)**:
-  - **Stage 39A**: `packages/gfork_search/` (SPFresh+RaBitQ 1b/4b + GPU VRAM + u16 BMW/BMP vs Turbopuffer/Qdrant/Tantivy) + demand-gated `WgslEmitter` (`gpu_wgsl`).
-  - **Stage 39B**: `packages/gfork_ledger/` (128 B Account/Transfer, 8,190-batch, 5 Z3/GPU-VOPR invariants vs TigerBeetle).
-  - **Stage 39C**: `packages/gfork_opt/` (MF-MOBO, TuRBO/MORBO, f64 AVX2 + f32 GPU Matheron, 0-C++ AD, SAVI + DtACI/PID/CRC).
-- **Phase 40 (Demand-Gated Post-39, 0 C++ LOC, 0 `stdlib/` Bloat)**: `40A` (`gfork_opt` K1/K2 bandits/CRC + `packages/gfork_decide/` System-1 `Decision<T>`) → `40B` (`packages/gfork_evolve/` local verified kernel/rewrite evolver) → `40C` (`packages/gfork_prism/` CPU sparse-CSR sound MDP MEC+OVI + conformal IMDPs).
+### Active Next Roadmap: [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md)
+- **Phases 37–42 — ✅ 100% COMPLETE**:
+  - **Phase 37 (✅ DONE)**: Zero-Trust Auth (`packages/tls_crypto/`, `stdlib/{secret,oidc,http_client,s3,pgwire}.goose`, `packages/gfork_cluster/{s3_dr,gfork_stream}.goose`, Hardened WASM W0–W2, Keycloak 26 + MinIO CI, `tools/evidence_bundle.goose`).
+  - **Phase 38 (✅ DONE)**: 5-Axiom Verification Closure (`--spec-audit`, `--verdict --claims`, `@law`, `@scenario`, `#doc"""..."""`, `tools/doc_serve.goose`).
+  - **Phase 39 (✅ DONE)**: Opt-In Verified Domain Engines (`packages/gfork_search/`, `packages/gfork_ledger/`, `packages/gfork_opt/`, `Track 39B-F*`/`39B-AC`).
+  - **Phase 40 & 40.5 (✅ DONE)**: Anti-Slop `goose query unslop` (`src/unslop*.h`), `packages/gfork_prism/`, `packages/gfork_opt/{bandit,cascade}`, `packages/gfork_evolve/`, and empirical ML pilots + Stage 40D `packages/gfork_decide/`.
+  - **Phase 41 (✅ DONE, `464005dd..94c92c13`)**: 98/2 Fused EDA (`505–579k ops/s`, `p99=5.5–9.8 µs`), Durable VSR (`49.7–63.9k TPS`), `gfork_stream` v2 (`16.0–34.2M ops/s`), `packages/gfork_crdt/` (`15/15` Z3 `@law` proofs, `48.8–52.7 GB/s` AVX2), & 3-tier Certified DR GameDay (`tools/dr_gameday.goose`).
+  - **Phase 42 (✅ DONE, `c71b7062..Stage 42D`, `0` C++ compiler LOC across 42A–42D, `0` new `stdlib/` files, `docs/agents.md` `101/110`, `30/30` mutants killed)**:
+    - **42A (`d5ec7774`)**: TLA+ 9.5/10 (`i64` arithmetic, `LET RECURSIVE`, sharded full traces, `--lift --lib`, `<=63b` `--lift-gpu`, `PtrHash` frontend, `tla_graph1`/`tla_inv1` CAS; `39/39` Win11+WSL2, `7/7` mutants).
+    - **42B (`20404b2d`)**: Composable `web::p()` + `PtrHash` router + `VerifiedViewer` + `json`/`cli` `PtrHash` (`26/26` Win11+WSL2, `7/7` mutants).
+    - **42C (`25df3af1`)**: 3-Cone `#sm::machine` (`packages/gfork_sm/` + `packages/gfork_sm_web/` + `flow.goose` 7-Concern pruning & >60-step chained Saga + `gfork_prism::iv_mlp_bounds`; `27/27` Win11+WSL2, `8/8` mutants).
+    - **42D + Phase-42-Close**: Shared `comptime::PtrHash` kit (`-227` duplicated LOC), CALM Concern #8 `prune_vsr_consensus`/`commit_step_calm` (`1.09–1.19×` local before VSR RTT savings), static Z3 `#migrate` invariant proofs (`__z3_migrate_*`), Check 5 cross-boundary `#policy` anti-slop (`#secret` transitive exempt), `tla::emit_skeleton` `\E`/indexed/primed-RHS fix on real 261-LOC `docs/design/gpu_stream.tla` (`486–488 ms`), `tla_prove1` CAS (`10.8×` Win11 / `2.5×` WSL2), `examples/live_auction.goose` (246 formatted LOC, `--release --split 4` `0 B` strip), `bench/fourneau/conduit_dx.goose` (477 formatted LOC vs 944, `unslop: 0`, `+0.0%–+8.2%` `/plaintext` parity); `phase42d_dx_verify` **20/20** Win11+WSL2, **8/8** mutants killed.
+- **Next Up (Sequential)**: **`Step 42-Ship`** (`README.md` + `src/blessed.txt` + multi-OS CI + release bundler + VS Code extension) → **`Step 43-0`** (`~145` Gfork-only C++ velocity/soundness micro-sprint) → **Phase 43** (`43A`–`43D` 12/12 production domain core `🟡 → ✅`, `0` C++ compiler LOC).
 - **Explicitly Pruned Traps**: See `docs/design/future_plan_phases37_plus.md` ("Explicitly Pruned Fundamental Traps") — never re-introduce IaC exporters, `#system`/`#choreo` DSLs, `pgwire` server/SQL parser, C++ row polymorphism, C++ compiler AD, or standalone LLM clones.
 
 ### Completed Roadmaps (Phases 0–36 — ✅ 100% COMPLETE)
@@ -115,6 +113,6 @@
 
 ## 5. Carry-Over & Parked Ledger
 
-All Phases 0–36 items (including Phases 31–36 carry-over items audited in Section 1 of [`docs/design/followup_plan_phases31_plus.md`](docs/design/followup_plan_phases31_plus.md)) are **100% DONE**.
-- **Active next work**: Phases 37–40+ in [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md) (starting with the upstream 23-commit sync `34cdaa04..b5b45a59`, then Stage 37A).
+All Phases 0–42 items are **100% DONE**.
+- **Active next work**: `Step 42-Ship`, `Step 43-0`, and **Phase 43** (`43A`–`43D`) in [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md).
 - **Still consciously parked (trigger-gated)**: 16 B `NodeIdx` SoA AST + MIR → TPDE direct native backend, `freeze(pool)` / `local` views / linear coro `cancel(f)`, bounded `#syntax` DSL islands, and secondary web polish (Brotli/Zstd streaming, ACME HTTP-01, `goose dev` Tier 3 live `AppState` migration).
