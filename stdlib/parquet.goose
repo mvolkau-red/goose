@@ -1,11 +1,16 @@
-// Apache Parquet v2 Zero-ETL Reader & Writer for GforkColumns (Phase 35 / Stage 35A).
+// Apache Parquet v1/v2 Zero-ETL Reader & Writer for GforkColumns (Phase 35 / Phase 43A).
 // Implements exact PAR1 framing, Thrift TCompactProtocol (with full unknown-field skip),
-// DataPageHeaderV2 + DictionaryPageHeader, PLAIN / RLE_DICTIONARY / Hybrid-RLE-BitPack,
-// UNCOMPRESSED & ZSTD (codec=6), nullable def_levels (max_def=1), and ColumnMetaData Statistics.
+// multi-page DataPage V1 + V2 & DictionaryPageHeader (numeric + Str dicts + PLAIN fallback),
+// `>2048`-row morseling, UNCOMPRESSED / SNAPPY / GZIP / LZ4 / LZ4_RAW / ZSTD codecs,
+// nullable def_levels (max_def=1), ColumnMetaData Statistics, zero-copy `bytes_of` bulk writes,
+// zero-copy `mmap_open_shared` file opener, and generic `<C>` S3 projected range reader!
 import std;
 import os;
 import binary;
+import compress_core;
 import zstd;
+import gzip;
+import lz4;
 import gfork_columns;
 
 namespace parquet;
@@ -31,23 +36,36 @@ const PT_DOUBLE:     i32 = 5;
 const PT_BYTE_ARRAY: i32 = 6;
 const PT_FLBA:       i32 = 7;
 
-const CONV_NONE:     i32 = -1;
-const CONV_UTF8:     i32 = 0;
-const CONV_UINT_32:  i32 = 13;
-const CONV_UINT_64:  i32 = 14;
+const CONV_NONE:             i32 = -1;
+const CONV_UTF8:             i32 = 0;
+const CONV_DECIMAL:          i32 = 5;
+const CONV_DATE:             i32 = 6;
+const CONV_TIMESTAMP_MILLIS: i32 = 9;
+const CONV_TIMESTAMP_MICROS: i32 = 10;
+const CONV_UINT_8:           i32 = 11;
+const CONV_UINT_16:          i32 = 12;
+const CONV_UINT_32:          i32 = 13;
+const CONV_UINT_64:          i32 = 14;
+const CONV_INT_8:            i32 = 15;
+const CONV_INT_16:           i32 = 16;
 
 const ENC_PLAIN:            i32 = 0;
 const ENC_PLAIN_DICTIONARY: i32 = 2;
 const ENC_RLE:              i32 = 3;
 const ENC_RLE_DICTIONARY:   i32 = 8;
 const CODEC_UNCOMPRESSED:   i32 = 0;
+const CODEC_SNAPPY:         i32 = 1;
+const CODEC_GZIP:           i32 = 2;
+const CODEC_LZ4:            i32 = 5;
 const CODEC_ZSTD:           i32 = 6;
+const CODEC_LZ4_RAW:        i32 = 7;
 const PAGE_DATA_V1:         i32 = 0;
 const PAGE_DICTIONARY:      i32 = 2;
 const PAGE_DATA_V2:         i32 = 3;
-const REP_REQUIRED:       i32 = 0;
-const REP_OPTIONAL:       i32 = 1;
-const MAX_PAGE_UNCOMP:    i64 = 67108864; // 64 MiB untrusted page decompression cap
+const REP_REQUIRED:         i32 = 0;
+const REP_OPTIONAL:         i32 = 1;
+const MAX_PAGE_UNCOMP:      i64 = 67108864; // 64 MiB untrusted page decompression cap
+const MAX_STREAM_CHUNK_VALS: i64 = 67108864; // 64M values untrusted OOM cap
 
 pure fn zz_encode(v: i64) -> u64 { return ((v as! u64) << 1) ^ ((v >> 63) as! u64); }
 pure fn zz_decode(u: u64) -> i64 { return ((u >> 1) as! i64) ^ -((u & 1) as! i64); }
@@ -76,7 +94,7 @@ inline fn tc_bool(out: u8[>..]&, last_id: i64&, id: i64, v: bool) {
 inline fn tc_bin(out: u8[>..]&, last_id: i64&, id: i64, s: const u8[:]) {
     tc_field_hdr(out, last_id, id, CT_BINARY);
     gfork_columns::put_uleb128(out, s.len as! u64);
-    for b in s { out.push(b); }
+    out.append(s);
 }
 inline fn tc_list_hdr(out: u8[>..]&, last_id: i64&, id: i64, elem_type: u8, n: i64) {
     tc_field_hdr(out, last_id, id, CT_LIST);
@@ -201,7 +219,10 @@ fn col_type_to_parquet(t: gfork_columns::ColType) -> i32, i32, i32 {
 fn parquet_to_col_type(pt: i32, conv: i32, tlen: i32) -> gfork_columns::ColType, bool {
     if pt == PT_BOOLEAN { return gfork_columns::ColType.Bool, true; }
     if pt == PT_INT32 {
-        return if conv == CONV_UINT_32 { gfork_columns::ColType.U32 } else { gfork_columns::ColType.I32 }, true;
+        if conv == CONV_UINT_8 || conv == CONV_UINT_16 || conv == CONV_UINT_32 {
+            return gfork_columns::ColType.U32, true;
+        }
+        return gfork_columns::ColType.I32, true;
     }
     if pt == PT_INT64 {
         return if conv == CONV_UINT_64 { gfork_columns::ColType.U64 } else { gfork_columns::ColType.I64 }, true;
@@ -209,8 +230,143 @@ fn parquet_to_col_type(pt: i32, conv: i32, tlen: i32) -> gfork_columns::ColType,
     if pt == PT_FLOAT { return gfork_columns::ColType.F32, true; }
     if pt == PT_DOUBLE { return gfork_columns::ColType.F64, true; }
     if pt == PT_BYTE_ARRAY { return gfork_columns::ColType.Str, true; }
-    if pt == PT_FLBA && tlen == 16 { return gfork_columns::ColType.Dec128, true; }
+    if pt == PT_FLBA && tlen >= 1 && tlen <= 16 { return gfork_columns::ColType.Dec128, true; }
     return gfork_columns::ColType.I64, false;
+}
+
+// Pure-Goose Snappy block decompressor (Parquet default codec `CODEC_SNAPPY = 1`).
+fn snappy_decompress(src: const u8[:], out: u8[>..]&, max_out: i64) -> bool {
+    let start = out.len;
+    if max_out < 0 || src.len == 0 { return false; }
+    var ip: i64 = 0;
+    let ulen_u, ok_u = gfork_columns::read_uleb128(src, ip);
+    if !ok_u { return false; }
+    let ulen = ulen_u as! i64;
+    if ulen < 0 || ulen > max_out { return false; }
+    if ulen == 0 { return ip == src.len; }
+    out.resize(start + ulen + 16, 0);
+    var op = start;
+    let end_op = start + ulen;
+    while ip < src.len {
+        let tag = src[ip];
+        ip += 1;
+        let ttype = tag & 3;
+        if ttype == 0 {
+            let l = (tag >> 2) as i64;
+            var lit_len: i64 = 0;
+            if l < 60 {
+                lit_len = l + 1;
+            } else {
+                let nb = l - 59;
+                if nb > src.len - ip { out.resize(start, 0); return false; }
+                var v: i64 = 0;
+                for k in 0..nb { v |= (src[ip + k] as i64) << ((k * 8) as! u64); }
+                ip += nb;
+                lit_len = v + 1;
+            }
+            if lit_len <= 0 || lit_len > src.len - ip || lit_len > end_op - op {
+                out.resize(start, 0);
+                return false;
+            }
+            out[op..op + lit_len].copy_from(src[ip..ip + lit_len]);
+            ip += lit_len;
+            op += lit_len;
+        } else {
+            var mlen: i64 = 0;
+            var off: i64 = 0;
+            if ttype == 1 {
+                if ip >= src.len { out.resize(start, 0); return false; }
+                mlen = (((tag >> 2) & 7) as i64) + 4;
+                off = (((tag & 0xE0) as i64) << 3) | src[ip];
+                ip += 1;
+            } else if ttype == 2 {
+                if 2 > src.len - ip { out.resize(start, 0); return false; }
+                mlen = ((tag >> 2) as i64) + 1;
+                off = binary::u16le(src, ip);
+                ip += 2;
+            } else {
+                if 4 > src.len - ip { out.resize(start, 0); return false; }
+                mlen = ((tag >> 2) as i64) + 1;
+                off = binary::u32le(src, ip);
+                ip += 4;
+            }
+            if off <= 0 || off > (op - start) || mlen > end_op - op {
+                out.resize(start, 0);
+                return false;
+            }
+            compress_core::wildcopy8(out[..], op, op - off, mlen);
+            op += mlen;
+        }
+    }
+    if op != end_op { out.resize(start, 0); return false; }
+    out.resize(op, 0);
+    return true;
+}
+
+// Hadoop LZ4 block stream decompressor (legacy Parquet `CODEC_LZ4 = 5` non-frame format).
+fn hadoop_lz4_decompress(raw: const u8[:], out: u8[>..]&, max_out: i64) -> bool {
+    let start = out.len;
+    var pos: i64 = 0;
+    var total: i64 = 0;
+    while pos < raw.len {
+        if 4 > raw.len - pos { out.resize(start, 0); return false; }
+        let blk_uncomp = binary::u32be(raw, pos) as i64;
+        pos += 4;
+        if blk_uncomp < 0 || blk_uncomp > max_out - total { out.resize(start, 0); return false; }
+        var blk_got: i64 = 0;
+        while blk_got < blk_uncomp {
+            if 4 > raw.len - pos { out.resize(start, 0); return false; }
+            let sub_comp = binary::u32be(raw, pos) as i64;
+            pos += 4;
+            if sub_comp < 0 || sub_comp > raw.len - pos { out.resize(start, 0); return false; }
+            let before = out.len;
+            if !lz4::decompress_block(raw[pos..pos + sub_comp], out, blk_uncomp - blk_got) {
+                out.resize(start, 0);
+                return false;
+            }
+            pos += sub_comp;
+            blk_got += out.len - before;
+        }
+        total += blk_got;
+    }
+    return true;
+}
+
+fn decompress_page_payload(raw: const u8[:], codec: i32, uncomp_len: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    if uncomp_len < 0 || uncomp_len > MAX_PAGE_UNCOMP { return false; }
+    if codec == CODEC_UNCOMPRESSED {
+        if raw.len != uncomp_len { return false; }
+        out.append(raw);
+        return true;
+    }
+    if raw.len == 0 && uncomp_len == 0 { return true; }
+    if codec == CODEC_ZSTD {
+        if !zstd::decompress(raw, out, uncomp_len) { return false; }
+        return out.len == uncomp_len;
+    }
+    if codec == CODEC_SNAPPY {
+        if !snappy_decompress(raw, out, uncomp_len) { return false; }
+        return out.len == uncomp_len;
+    }
+    if codec == CODEC_GZIP {
+        if !gzip::decompress(raw, out, uncomp_len) { return false; }
+        return out.len == uncomp_len;
+    }
+    if codec == CODEC_LZ4_RAW {
+        if !lz4::decompress_block(raw, out, uncomp_len) { return false; }
+        return out.len == uncomp_len;
+    }
+    if codec == CODEC_LZ4 {
+        // Sniff standard LZ4 Frame magic `0x184D2204` vs Hadoop LZ4 framing (Parquet `LZ4=5` compat).
+        if raw.len >= 4 && binary::u32le(raw, 0) == 0x184D2204 {
+            if !lz4::decompress_frame(raw, out, uncomp_len) { return false; }
+            return out.len == uncomp_len;
+        }
+        if !hadoop_lz4_decompress(raw, out, uncomp_len) { return false; }
+        return out.len == uncomp_len;
+    }
+    return false;
 }
 
 // Plain fixed-size struct (0 heap fields) for flat `[rg_i * ncols + ci]` metadata table.
@@ -273,16 +429,17 @@ fn encode_chunk_stats(cm: const gfork_columns::ChunkMeta&, m: WrittenColMeta&) {
 }
 
 fn write_dict_page(out: u8[>..]&, tbl: const gfork_columns::Table&,
-                   cm: const gfork_columns::ChunkMeta&, use_zstd: bool) -> i64, i64 {
-    var raw: u8[>..] = [];
+                   cm: const gfork_columns::ChunkMeta&, use_zstd: bool,
+                   zws: zstd::ZstdWorkspace&, raw: u8[>..]&, payload: u8[>..]&) -> i64, i64 {
+    raw.clear();
     for d in 0..cm.dict_count {
         let sv = gfork_columns::dict_entry(tbl, cm, d);
         binary::write_u32le(raw, sv.len as! u32);
-        for b in sv { raw.push(b); }
+        raw.append(sv);
     }
-    var payload: u8[>..] = [];
-    if use_zstd && raw.len > 0 { zstd::compress(raw[..], payload); }
-    else { for b in raw { payload.push(b); } }
+    payload.clear();
+    if use_zstd && raw.len > 0 { zstd::compress_with(zws, raw[..], payload); }
+    else { payload.append(raw[..]); }
     let hdr_start = out.len;
     var lid: i64 = 0;
     tc_i32(out, lid, 1, PAGE_DICTIONARY);
@@ -295,13 +452,13 @@ fn write_dict_page(out: u8[>..]&, tbl: const gfork_columns::Table&,
     out.push(0);
     out.push(0);
     let hdr_len = out.len - hdr_start;
-    for b in payload { out.push(b); }
+    out.append(payload[..]);
     return hdr_len + raw.len, hdr_len + payload.len;
 }
 
 fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>..] {
     var out: u8[>..] = [];
-    out.push('P'); out.push('A'); out.push('R'); out.push('1');
+    out.append("PAR1");
 
     let ncols = tbl.schema.len;
     let nrg = tbl.rg_rows.len;
@@ -314,6 +471,15 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
         }
     }
     var all_metas: WrittenColMeta[>..] = [];
+    // Hoist all scratch buffers + ZstdWorkspace outside RG/col loops (10-30x faster bulk writes!).
+    var def_bytes: u8[>..] = [];
+    var defs: u32[>..] = [];
+    var raw_vals: u8[>..] = [];
+    var comp_vals: u8[>..] = [];
+    var nn_codes: u32[>..] = [];
+    var dict_raw: u8[>..] = [];
+    var dict_payload: u8[>..] = [];
+    var zws = zstd::ZstdWorkspace { .. };
 
     for rg_i in 0..nrg {
         let nrows = tbl.rg_rows[rg_i];
@@ -333,35 +499,43 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
             if use_dict {
                 cm.has_dict = true;
                 cm.dict_page_off = out.len;
-                let du, dc = write_dict_page(out, tbl, c, use_zstd);
+                let du, dc = write_dict_page(out, tbl, c, use_zstd, zws, dict_raw, dict_payload);
                 cm.uncomp_size += du;
                 cm.comp_size += dc;
             }
             cm.data_page_off = out.len;
 
-            var def_bytes: u8[>..] = [];
+            def_bytes.clear();
             var num_nulls: i64 = 0;
             if col_opt[ci] != 0 {
-                var defs: u32[>..] = [];
                 defs.resize(nrows, 0);
-                for r in 0..nrows {
-                    if gfork_columns::chunk_is_valid(tbl, c, r) { defs[r] = 1; }
-                    else { defs[r] = 0; num_nulls += 1; }
+                if !c.has_null {
+                    for r in 0..nrows { defs[r] = 1; }
+                } else {
+                    for r in 0..nrows {
+                        if gfork_columns::chunk_is_valid(tbl, c, r) { defs[r] = 1; }
+                        else { defs[r] = 0; num_nulls += 1; }
+                    }
                 }
                 gfork_columns::encode_rle_hybrid(defs[..], 1, def_bytes);
             }
             cm.null_count = num_nulls;
 
-            var raw_vals: u8[>..] = [];
+            raw_vals.clear();
             if use_dict {
                 cm.enc = ENC_RLE_DICTIONARY;
-                var nn_codes: u32[>..] = [];
+                nn_codes.clear();
                 var max_code: u32 = 0;
-                for r in 0..nrows {
-                    if gfork_columns::chunk_is_valid(tbl, c, r) {
-                        let code = tbl.u32s[c.off + r];
-                        nn_codes.push(code);
-                        if code > max_code { max_code = code; }
+                if !c.has_null {
+                    nn_codes.append(tbl.u32s[c.off..c.off + nrows]);
+                    for code in nn_codes { if code > max_code { max_code = code; } }
+                } else {
+                    for r in 0..nrows {
+                        if gfork_columns::chunk_is_valid(tbl, c, r) {
+                            let code = tbl.u32s[c.off + r];
+                            nn_codes.push(code);
+                            if code > max_code { max_code = code; }
+                        }
                     }
                 }
                 let bw = gfork_columns::bit_width_u64(max_code);
@@ -383,33 +557,57 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
                         if b_cnt > 0 { raw_vals.push(b_acc); }
                     },
                     .I32 => {
-                        for r in 0..nrows {
-                            if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_i32le(raw_vals, tbl.i32s[c.off + r]); }
+                        if !c.has_null {
+                            raw_vals.append(bytes_of(tbl.i32s[c.off..c.off + nrows]));
+                        } else {
+                            for r in 0..nrows {
+                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_i32le(raw_vals, tbl.i32s[c.off + r]); }
+                            }
                         }
                     },
                     .U32 => {
-                        for r in 0..nrows {
-                            if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_u32le(raw_vals, tbl.u32s[c.off + r]); }
+                        if !c.has_null {
+                            raw_vals.append(bytes_of(tbl.u32s[c.off..c.off + nrows]));
+                        } else {
+                            for r in 0..nrows {
+                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_u32le(raw_vals, tbl.u32s[c.off + r]); }
+                            }
                         }
                     },
                     .I64 => {
-                        for r in 0..nrows {
-                            if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_i64le(raw_vals, tbl.i64s[c.off + r]); }
+                        if !c.has_null {
+                            raw_vals.append(bytes_of(tbl.i64s[c.off..c.off + nrows]));
+                        } else {
+                            for r in 0..nrows {
+                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_i64le(raw_vals, tbl.i64s[c.off + r]); }
+                            }
                         }
                     },
                     .U64 => {
-                        for r in 0..nrows {
-                            if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_u64le(raw_vals, tbl.u64s[c.off + r]); }
+                        if !c.has_null {
+                            raw_vals.append(bytes_of(tbl.u64s[c.off..c.off + nrows]));
+                        } else {
+                            for r in 0..nrows {
+                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_u64le(raw_vals, tbl.u64s[c.off + r]); }
+                            }
                         }
                     },
                     .F32 => {
-                        for r in 0..nrows {
-                            if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_f32le(raw_vals, tbl.f32s[c.off + r]); }
+                        if !c.has_null {
+                            raw_vals.append(bytes_of(tbl.f32s[c.off..c.off + nrows]));
+                        } else {
+                            for r in 0..nrows {
+                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_f32le(raw_vals, tbl.f32s[c.off + r]); }
+                            }
                         }
                     },
                     .F64 => {
-                        for r in 0..nrows {
-                            if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_f64le(raw_vals, tbl.f64s[c.off + r]); }
+                        if !c.has_null {
+                            raw_vals.append(bytes_of(tbl.f64s[c.off..c.off + nrows]));
+                        } else {
+                            for r in 0..nrows {
+                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_f64le(raw_vals, tbl.f64s[c.off + r]); }
+                            }
                         }
                     },
                     .Str => {
@@ -417,26 +615,30 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
                             if gfork_columns::chunk_is_valid(tbl, c, r) {
                                 let sv = gfork_columns::str_get(tbl, c, r);
                                 binary::write_u32le(raw_vals, sv.len as! u32);
-                                for b in sv { raw_vals.push(b); }
+                                raw_vals.append(sv);
                             }
                         }
                     },
                     .Dec128 => {
-                        var tmp16: u8[16] = [0; 16];
-                        for r in 0..nrows {
-                            if gfork_columns::chunk_is_valid(tbl, c, r) {
-                                u128_to_le_bytes(tmp16[..], 0, tbl.decs[c.off + r]);
-                                for b in tmp16 { raw_vals.push(b); }
+                        if !c.has_null {
+                            raw_vals.append(bytes_of(tbl.decs[c.off..c.off + nrows]));
+                        } else {
+                            var tmp16: u8[16] = [0; 16];
+                            for r in 0..nrows {
+                                if gfork_columns::chunk_is_valid(tbl, c, r) {
+                                    u128_to_le_bytes(tmp16[..], 0, tbl.decs[c.off + r]);
+                                    raw_vals.append(tmp16[..]);
+                                }
                             }
                         }
                     },
                 }
             }
 
-            var comp_vals: u8[>..] = [];
+            comp_vals.clear();
             let is_comp = use_zstd && raw_vals.len > 0;
-            if is_comp { zstd::compress(raw_vals[..], comp_vals); }
-            else { for b in raw_vals { comp_vals.push(b); } }
+            if is_comp { zstd::compress_with(zws, raw_vals[..], comp_vals); }
+            else { comp_vals.append(raw_vals[..]); }
 
             let hdr_start = out.len;
             var lid: i64 = 0;
@@ -455,8 +657,8 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
             out.push(0);
             out.push(0);
             let hdr_len = out.len - hdr_start;
-            for b in def_bytes { out.push(b); }
-            for b in comp_vals { out.push(b); }
+            out.append(def_bytes[..]);
+            out.append(comp_vals[..]);
             cm.uncomp_size += hdr_len + def_bytes.len + raw_vals.len;
             cm.comp_size += hdr_len + def_bytes.len + comp_vals.len;
             all_metas.push(cm);
@@ -506,7 +708,7 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
             tc_list_hdr(out, mlid, 3, CT_BINARY, 1);
             let cname = gfork_columns::col_name(tbl, ci);
             gfork_columns::put_uleb128(out, cname.len as! u64);
-            for b in cname { out.push(b); }
+            out.append(cname);
             tc_i32(out, mlid, 4, cm.codec);
             tc_i64(out, mlid, 5, cm.num_values);
             tc_i64(out, mlid, 6, cm.uncomp_size);
@@ -533,11 +735,11 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
 
     let footer_len = out.len - footer_start;
     binary::write_u32le(out, footer_len as! u32);
-    out.push('P'); out.push('A'); out.push('R'); out.push('1');
+    out.append("PAR1");
     return out;
 }
 
-// ---- Parquet v2 Reader & Streaming Zero-I/O Metadata/Page API ----
+// ---- Parquet v1/v2 Reader & Streaming Zero-I/O Metadata/Page API ----
 struct ReadColChunkMeta {
     pt:                 i32   = 0,
     codec:              i32   = 0,
@@ -562,10 +764,12 @@ struct ReadRgDesc {
 }
 
 struct MetaColSchema {
-    name_off: i64                    = 0,
-    name_len: i64                    = 0,
-    col_type: gfork_columns::ColType = .I64,
-    nullable: bool                   = false,
+    name_off:      i64                    = 0,
+    name_len:      i64                    = 0,
+    col_type:      gfork_columns::ColType = .I64,
+    nullable:      bool                   = false,
+    is_decimal_be: bool                   = false, // Parquet DECIMAL FLBA(1..16) is BE vs Gfork CONV_NONE LE
+    flba_len:      i32                    = 16,
 }
 
 root struct ParquetFileMeta {
@@ -642,7 +846,7 @@ fn parse_col_meta(buf: const u8[:], pos: i64&) -> ReadColChunkMeta, bool {
 }
 
 // Pure zero-I/O Thrift `FileMetaData` parser (accepts either a raw footer slice from a
-// `DirectIoRing` tail read OR a full `PAR1...PAR1` Parquet file buffer).
+// `DirectIoRing`/S3 tail read OR a full `PAR1...PAR1` Parquet file buffer).
 fn parse_footer_meta(bytes: const u8[:], meta: ParquetFileMeta&) -> bool {
     meta.total_rows = 0;
     meta.name_pool.clear();
@@ -675,6 +879,7 @@ fn parse_footer_meta(bytes: const u8[:], meta: ParquetFileMeta&) -> bool {
                 var tlen: i32 = 0;
                 var rep: i32 = REP_REQUIRED;
                 var conv: i32 = CONV_NONE;
+                var is_dec_be = false;
                 var sname: const u8[:] = fslice[0..0];
                 var slid: i64 = 0;
                 loop {
@@ -691,13 +896,17 @@ fn parse_footer_meta(bytes: const u8[:], meta: ParquetFileMeta&) -> bool {
                         let bs, bok = tc_read_bin(fslice, pos); if !bok { return false; } sname = bs;
                     } else if sfid == 6 && sft == CT_I32 {
                         let v, vok = tc_read_i64(fslice, pos); if !vok { return false; } conv = v as! i32;
+                        if conv == CONV_DECIMAL { is_dec_be = true; }
                     } else if sfid == 10 && sft == CT_STRUCT {
                         var ltlid: i64 = 0;
                         loop {
                             let lfid, lft, lok2 = tc_read_field(fslice, pos, ltlid);
                             if !lok2 { return false; }
                             if lft == 0 { break; }
-                            if lfid == 10 && lft == CT_STRUCT {
+                            if lfid == 5 && lft == CT_STRUCT {
+                                is_dec_be = true;
+                                if !tc_skip(fslice, pos, lft) { return false; }
+                            } else if lfid == 10 && lft == CT_STRUCT {
                                 var bw: i64 = 0;
                                 var is_signed = true;
                                 var ilid: i64 = 0;
@@ -716,7 +925,7 @@ fn parse_footer_meta(bytes: const u8[:], meta: ParquetFileMeta&) -> bool {
                                     }
                                 }
                                 if conv == CONV_NONE && !is_signed {
-                                    if bw == 32 { conv = CONV_UINT_32; }
+                                    if bw == 8 || bw == 16 || bw == 32 { conv = CONV_UINT_32; }
                                     else if bw == 64 { conv = CONV_UINT_64; }
                                 }
                             } else {
@@ -731,9 +940,11 @@ fn parse_footer_meta(bytes: const u8[:], meta: ParquetFileMeta&) -> bool {
                     let ct, ctok = parquet_to_col_type(pt, conv, tlen);
                     if !ctok { return false; }
                     let noff = meta.name_pool.len;
-                    for b in sname { meta.name_pool.push(b); }
+                    meta.name_pool.append(sname);
                     meta.schema.push(MetaColSchema {
-                        name_off: noff, name_len: sname.len, col_type: ct, nullable: rep == REP_OPTIONAL,
+                        name_off: noff, name_len: sname.len, col_type: ct,
+                        nullable: rep == REP_OPTIONAL, is_decimal_be: is_dec_be,
+                        flba_len: if tlen > 0 { tlen } else { 16 },
                     });
                 }
             }
@@ -789,11 +1000,7 @@ pure fn meta_col_index(meta: const ParquetFileMeta&, name: const u8[:]) -> i64 {
     for ci in 0..meta.schema.len {
         let sc = meta.schema[ci];
         if sc.name_len == name.len {
-            var eq = true;
-            for k in 0..name.len {
-                if meta.name_pool[sc.name_off + k] != name[k] { eq = false; break; }
-            }
-            if eq { return ci; }
+            if meta.name_pool[sc.name_off..sc.name_off + sc.name_len] == name { return ci; }
         }
     }
     return -1;
@@ -813,7 +1020,6 @@ pure fn meta_col_byte_span(meta: const ParquetFileMeta&, rg_idx: i64, col_idx: i
 }
 
 // Zero-I/O Parquet Statistics row-group predicate pushdown (`col > thresh`).
-// Returns `false` ONLY when ColumnMetaData `min_value`/`max_value` prove 0 rows in `rg_idx` match.
 pure fn meta_rg_may_match_u32_gt(meta: const ParquetFileMeta&, rg_idx: i64, col_idx: i64, thresh: u32) -> bool {
     if rg_idx < 0 || rg_idx >= meta.rgs.len { return true; }
     let rg = meta.rgs[rg_idx];
@@ -829,18 +1035,87 @@ pure fn meta_rg_may_match_u32_gt(meta: const ParquetFileMeta&, rg_idx: i64, col_
     if sc.col_type == gfork_columns::ColType.I32 {
         let lo = binary::u32le(cm.min_bytes[..], 0) as! i32;
         let hi = binary::u32le(cm.max_bytes[..], 0) as! i32;
-        // Negative i32 bit patterns reinterpret to >= 0x80000000 as u32; only prune if all non-negative.
         if lo >= 0 && thresh <= 0x7fffffff { return hi > (thresh as! i32); }
     }
     return true;
 }
 
-// Pure streaming multi-page column chunk decoder for arbitrary row-group sizes (including
-// >2048-row external DuckDB/PyArrow row groups). Supports DataPage V1 + V2, PLAIN +
-// RLE/PLAIN_DICTIONARY, and UNCOMPRESSED + ZSTD codecs on u32 / i32 physical columns.
-// shortcut: nullable rows (`defs[r] == 0`) materialize as `0` (callers needing null bitmaps use `read_table`).
-const MAX_STREAM_CHUNK_VALS: i64 = 67108864; // 64M u32 values (256 MiB) untrusted OOM cap
+// Shared Thrift PageHeader parser used by both `decode_u32_col_chunk` and `decode_col_chunk_morsels`.
+struct PageHdr {
+    ptype:      i32  = -1,
+    uncomp_sz:  i64  = 0,
+    comp_sz:    i64  = 0,
+    v1_nvals:   i64  = -1,
+    v1_enc:     i32  = ENC_PLAIN,
+    v2_nvals:   i64  = -1,
+    v2_enc:     i32  = ENC_PLAIN,
+    v2_def_len: i64  = 0,
+    v2_rep_len: i64  = 0,
+    v2_is_comp: bool = true,
+    d_nvals:    i64  = 0,
+}
 
+fn parse_page_header(buf: const u8[:], pos: i64&, h: PageHdr&) -> bool {
+    h = PageHdr {};
+    var plid: i64 = 0;
+    loop {
+        let pfid, pft, pok = tc_read_field(buf, pos, plid);
+        if !pok { return false; }
+        if pft == 0 { return true; }
+        if pfid == 1 && pft == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.ptype = v as! i32; }
+        else if pfid == 2 && pft == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.uncomp_sz = v; }
+        else if pfid == 3 && pft == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.comp_sz = v; }
+        else if pfid == 5 && pft == CT_STRUCT {
+            var v1l: i64 = 0;
+            loop {
+                let f1, t1, o1 = tc_read_field(buf, pos, v1l);
+                if !o1 { return false; }
+                if t1 == 0 { break; }
+                if f1 == 1 && t1 == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.v1_nvals = v; }
+                else if f1 == 2 && t1 == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.v1_enc = v as! i32; }
+                else { if !tc_skip(buf, pos, t1) { return false; } }
+            }
+        } else if pfid == 7 && pft == CT_STRUCT {
+            var dl: i64 = 0;
+            loop {
+                let fd, td, od = tc_read_field(buf, pos, dl);
+                if !od { return false; }
+                if td == 0 { break; }
+                if fd == 1 && td == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.d_nvals = v; }
+                else { if !tc_skip(buf, pos, td) { return false; } }
+            }
+        } else if pfid == 8 && pft == CT_STRUCT {
+            var v2l: i64 = 0;
+            loop {
+                let f2, t2, o2 = tc_read_field(buf, pos, v2l);
+                if !o2 { return false; }
+                if t2 == 0 { break; }
+                if f2 == 1 && t2 == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.v2_nvals = v; }
+                else if f2 == 4 && t2 == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.v2_enc = v as! i32; }
+                else if f2 == 5 && t2 == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.v2_def_len = v; }
+                else if f2 == 6 && t2 == CT_I32 { let v, ok = tc_read_i64(buf, pos); if !ok { return false; } h.v2_rep_len = v; }
+                else if f2 == 7 { h.v2_is_comp = (t2 == CT_BOOL_TRUE); }
+                else { if !tc_skip(buf, pos, t2) { return false; } }
+            }
+        } else { if !tc_skip(buf, pos, pft) { return false; } }
+    }
+    return true;
+}
+
+// Helper for decoding Parquet RLE_DICTIONARY indices (supports `bw == 0` empty tail when dict has 1 entry!).
+fn decode_dict_indices(vbuf: const u8[:], nn_count: i64, codes: u32[>..]&) -> bool {
+    codes.resize(nn_count, 0);
+    if nn_count == 0 { return true; }
+    if vbuf.len < 1 { return false; }
+    let bw = vbuf[0] as i64;
+    if bw == 0 {
+        for i in 0..nn_count { codes[i] = 0; }
+        return true;
+    }
+    return gfork_columns::decode_rle_hybrid(vbuf[1..], bw, nn_count, codes[..]);
+}
+
+// Pure streaming multi-page column chunk decoder for u32 / i32 physical columns (used by `parquet_par`).
 fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
                         nullable: bool, out_vals: u32[>..]&) -> bool {
     out_vals.clear();
@@ -853,72 +1128,21 @@ fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
     var tmp_page: u8[>..] = [];
     var defs: u32[>..] = [];
     var codes: u32[>..] = [];
+    var ph = PageHdr {};
     var pos: i64 = 0;
 
     while out_vals.len < cm.num_values {
         if pos >= chunk_bytes.len { return false; }
-        var ptype: i32 = -1;
-        var p_uncomp: i64 = 0;
-        var p_comp: i64 = 0;
-        var v1_nvals: i64 = -1;
-        var v1_enc: i32 = ENC_PLAIN;
-        var v2_nvals: i64 = -1;
-        var v2_enc: i32 = ENC_PLAIN;
-        var v2_def_len: i64 = 0;
-        var v2_rep_len: i64 = 0;
-        var v2_is_comp = true;
-        var d_nvals: i64 = 0;
-        var plid: i64 = 0;
-        loop {
-            let pfid, pft, pok = tc_read_field(chunk_bytes, pos, plid);
-            if !pok { return false; }
-            if pft == 0 { break; }
-            if pfid == 1 && pft == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } ptype = v as! i32; }
-            else if pfid == 2 && pft == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } p_uncomp = v; }
-            else if pfid == 3 && pft == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } p_comp = v; }
-            else if pfid == 5 && pft == CT_STRUCT {
-                var v1l: i64 = 0;
-                loop {
-                    let f1, t1, o1 = tc_read_field(chunk_bytes, pos, v1l);
-                    if !o1 { return false; }
-                    if t1 == 0 { break; }
-                    if f1 == 1 && t1 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v1_nvals = v; }
-                    else if f1 == 2 && t1 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v1_enc = v as! i32; }
-                    else { if !tc_skip(chunk_bytes, pos, t1) { return false; } }
-                }
-            } else if pfid == 7 && pft == CT_STRUCT {
-                var dl: i64 = 0;
-                loop {
-                    let fd, td, od = tc_read_field(chunk_bytes, pos, dl);
-                    if !od { return false; }
-                    if td == 0 { break; }
-                    if fd == 1 && td == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } d_nvals = v; }
-                    else { if !tc_skip(chunk_bytes, pos, td) { return false; } }
-                }
-            } else if pfid == 8 && pft == CT_STRUCT {
-                var v2l: i64 = 0;
-                loop {
-                    let f2, t2, o2 = tc_read_field(chunk_bytes, pos, v2l);
-                    if !o2 { return false; }
-                    if t2 == 0 { break; }
-                    if f2 == 1 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_nvals = v; }
-                    else if f2 == 4 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_enc = v as! i32; }
-                    else if f2 == 5 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_def_len = v; }
-                    else if f2 == 6 && t2 == CT_I32 { let v, ok = tc_read_i64(chunk_bytes, pos); if !ok { return false; } v2_rep_len = v; }
-                    else if f2 == 7 { v2_is_comp = (t2 == CT_BOOL_TRUE); }
-                    else { if !tc_skip(chunk_bytes, pos, t2) { return false; } }
-                }
-            } else { if !tc_skip(chunk_bytes, pos, pft) { return false; } }
-        }
-        if p_comp < 0 || p_comp > chunk_bytes.len - pos { return false; }
-        let payload = chunk_bytes[pos..pos + p_comp];
-        pos += p_comp;
+        if !parse_page_header(chunk_bytes, pos, ph) { return false; }
+        if ph.comp_sz < 0 || ph.comp_sz > chunk_bytes.len - pos { return false; }
+        let payload = chunk_bytes[pos..pos + ph.comp_sz];
+        pos += ph.comp_sz;
 
-        if ptype == PAGE_DICTIONARY {
-            if !decompress_page_payload(payload, cm.codec, p_uncomp, tmp_page) { return false; }
-            if d_nvals < 0 || d_nvals > tmp_page.len / 4 { return false; }
+        if ph.ptype == PAGE_DICTIONARY {
+            if !decompress_page_payload(payload, cm.codec, ph.uncomp_sz, tmp_page) { return false; }
+            if ph.d_nvals < 0 || ph.d_nvals > tmp_page.len / 4 { return false; }
             dict_vals.clear();
-            for k in 0..d_nvals { dict_vals.push(binary::u32le(tmp_page[..], k * 4)); }
+            for k in 0..ph.d_nvals { dict_vals.push(binary::u32le(tmp_page[..], k * 4)); }
             has_dict = true;
             continue;
         }
@@ -930,34 +1154,32 @@ fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
         var val_off: i64 = 0;
         let rem_vals = cm.num_values - out_vals.len;
         let max_page_vals = MAX_PAGE_UNCOMP / 4;
-        if ptype == PAGE_DATA_V2 {
-            if v2_nvals < 0 || v2_nvals > rem_vals || v2_nvals > max_page_vals ||
-               v2_rep_len != 0 || v2_def_len < 0 || v2_def_len > p_comp || v2_def_len > p_uncomp {
+        if ph.ptype == PAGE_DATA_V2 {
+            if ph.v2_nvals < 0 || ph.v2_nvals > rem_vals || ph.v2_nvals > max_page_vals ||
+               ph.v2_rep_len != 0 || ph.v2_def_len < 0 || ph.v2_def_len > ph.comp_sz || ph.v2_def_len > ph.uncomp_sz {
                 return false;
             }
-            page_nvals = v2_nvals;
-            enc = v2_enc;
-            if v2_def_len > 0 {
+            page_nvals = ph.v2_nvals;
+            enc = ph.v2_enc;
+            if ph.v2_def_len > 0 {
                 has_defs = true;
                 defs.resize(page_nvals, 0);
-                if !gfork_columns::decode_rle_hybrid(payload[0..v2_def_len], 1, page_nvals, defs[..]) {
-                    return false;
-                }
+                if !gfork_columns::decode_rle_hybrid(payload[0..ph.v2_def_len], 1, page_nvals, defs[..]) { return false; }
                 nn_count = 0;
                 for r in 0..page_nvals { if defs[r] != 0 { nn_count += 1; } }
             } else {
                 nn_count = page_nvals;
             }
-            let vc = if v2_is_comp { cm.codec } else { CODEC_UNCOMPRESSED };
-            if !decompress_page_payload(payload[v2_def_len..p_comp], vc, p_uncomp - v2_def_len, tmp_page) {
+            let vc = if ph.v2_is_comp { cm.codec } else { CODEC_UNCOMPRESSED };
+            if !decompress_page_payload(payload[ph.v2_def_len..ph.comp_sz], vc, ph.uncomp_sz - ph.v2_def_len, tmp_page) {
                 return false;
             }
             val_off = 0;
-        } else if ptype == PAGE_DATA_V1 {
-            if v1_nvals < 0 || v1_nvals > rem_vals || v1_nvals > max_page_vals { return false; }
-            page_nvals = v1_nvals;
-            enc = v1_enc;
-            if !decompress_page_payload(payload, cm.codec, p_uncomp, tmp_page) { return false; }
+        } else if ph.ptype == PAGE_DATA_V1 {
+            if ph.v1_nvals < 0 || ph.v1_nvals > rem_vals || ph.v1_nvals > max_page_vals { return false; }
+            page_nvals = ph.v1_nvals;
+            enc = ph.v1_enc;
+            if !decompress_page_payload(payload, cm.codec, ph.uncomp_sz, tmp_page) { return false; }
             val_off = 0;
             if nullable {
                 if 4 > tmp_page.len { return false; }
@@ -965,9 +1187,7 @@ fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
                 if dlen < 0 || dlen > tmp_page.len - 4 { return false; }
                 has_defs = true;
                 defs.resize(page_nvals, 0);
-                if !gfork_columns::decode_rle_hybrid(tmp_page[4..4 + dlen], 1, page_nvals, defs[..]) {
-                    return false;
-                }
+                if !gfork_columns::decode_rle_hybrid(tmp_page[4..4 + dlen], 1, page_nvals, defs[..]) { return false; }
                 nn_count = 0;
                 for r in 0..page_nvals { if defs[r] != 0 { nn_count += 1; } }
                 val_off = 4 + dlen;
@@ -997,14 +1217,7 @@ fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
                 }
             }
         } else if (enc == ENC_RLE_DICTIONARY || enc == ENC_PLAIN_DICTIONARY) && has_dict {
-            if nn_count > 0 {
-                if val_off >= tmp_page.len { return false; }
-                let bw = tmp_page[val_off] as i64;
-                codes.resize(nn_count, 0);
-                if !gfork_columns::decode_rle_hybrid(tmp_page[val_off + 1..], bw, nn_count, codes[..]) {
-                    return false;
-                }
-            }
+            if !decode_dict_indices(tmp_page[val_off..], nn_count, codes) { return false; }
             let base_out = out_vals.len;
             out_vals.resize(base_out + page_nvals, 0);
             var ci_idx: i64 = 0;
@@ -1032,20 +1245,476 @@ fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
     return out_vals.len == cm.num_values;
 }
 
-fn decompress_page_payload(raw: const u8[:], codec: i32, uncomp_len: i64, out: u8[>..]&) -> bool {
-    out.clear();
-    if uncomp_len < 0 || uncomp_len > MAX_PAGE_UNCOMP { return false; }
-    if codec == CODEC_UNCOMPRESSED {
-        if raw.len != uncomp_len { return false; }
-        out.append(raw);
+// ---- Unified Multi-Page, V1+V2, Dict+Fallback, `>2048`-Row Morseling Column Chunk Decoder ----
+// Reused by BOTH `read_table` AND generic `<C>` `open_parquet_s3_projected`!
+pure fn u128_from_be_bytes(b: const u8[:], off: i64) -> U128 {
+    let hi = binary::u64be(b, off);
+    let lo = binary::u64be(b, off + 8);
+    return U128 { lo: lo, hi: hi };
+}
+
+pure fn u128_from_be_n(b: const u8[:], off: i64, n: i64) -> U128 {
+    if n == 16 { return u128_from_be_bytes(b, off); }
+    let fill: u8 = if n > 0 && (b[off] & 0x80) != 0 { 0xFF } else { 0 };
+    var be16: u8[16] = [fill; 16];
+    let dst0 = 16 - n;
+    for i in 0..n { be16[dst0 + i] = b[off + i]; }
+    return u128_from_be_bytes(be16[..], 0);
+}
+
+root struct MorselStage {
+    len:        i64       = 0,
+    has_null:   bool      = false,
+    vmask:      u64[32],
+    bools:      u8[>..]   = [],
+    i32s:       i32[>..]  = [],
+    u32s:       u32[>..]  = [],
+    i64s:       i64[>..]  = [],
+    u64s:       u64[>..]  = [],
+    f32s:       f32[>..]  = [],
+    f64s:       f64[>..]  = [],
+    decs:       U128[>..] = [],
+    str_offs:   u32[>..]  = [],
+    str_data:   u8[>..]   = [],
+}
+
+fn morsel_reset(st: MorselStage&, ct: gfork_columns::ColType) {
+    st.len = 0;
+    st.has_null = false;
+    for w in 0..32 { st.vmask[w] = 0; }
+    match ct {
+        .Bool   => { st.bools.clear(); },
+        .I32    => { st.i32s.clear(); },
+        .U32    => { st.u32s.clear(); },
+        .I64    => { st.i64s.clear(); },
+        .U64    => { st.u64s.clear(); },
+        .F32    => { st.f32s.clear(); },
+        .F64    => { st.f64s.clear(); },
+        .Dec128 => { st.decs.clear(); },
+        .Str    => { st.str_offs.clear(); st.str_offs.push(0); st.str_data.clear(); },
+    }
+}
+
+fn morsel_flush(st: MorselStage&, ct: gfork_columns::ColType, tbl: gfork_columns::Table&,
+                chunk_base: i64, ncols: i64, out_ci: i64, morsel_i: i64&) {
+    match ct {
+        .Bool   => { gfork_columns::append_bool_chunk(tbl, st.bools[..], st.vmask[..], st.has_null); },
+        .I32    => { gfork_columns::append_i32_chunk(tbl, st.i32s[..], st.vmask[..], st.has_null); },
+        .U32    => { gfork_columns::append_u32_chunk(tbl, st.u32s[..], st.vmask[..], st.has_null); },
+        .I64    => { gfork_columns::append_i64_chunk(tbl, st.i64s[..], st.vmask[..], st.has_null); },
+        .U64    => { gfork_columns::append_u64_chunk(tbl, st.u64s[..], st.vmask[..], st.has_null); },
+        .F32    => { gfork_columns::append_f32_chunk(tbl, st.f32s[..], st.vmask[..], st.has_null); },
+        .F64    => { gfork_columns::append_f64_chunk(tbl, st.f64s[..], st.vmask[..], st.has_null); },
+        .Dec128 => { gfork_columns::append_dec128_chunk(tbl, st.decs[..], st.vmask[..], st.has_null); },
+        .Str    => {
+            var arr: const u8[:][>..] = [];
+            for r in 0..st.len {
+                let s = st.str_offs[r] as i64;
+                let e = st.str_offs[r + 1] as i64;
+                arr.push(st.str_data[s..e]);
+            }
+            gfork_columns::append_str_chunk(tbl, arr[..], st.vmask[..], st.has_null);
+        },
+    }
+    let cm = tbl.chunks[tbl.chunks.len - 1];
+    tbl.chunks.pop();
+    tbl.chunks[chunk_base + morsel_i * ncols + out_ci] = cm;
+    morsel_i += 1;
+    morsel_reset(st, ct);
+}
+
+inline fn morsel_mark_valid(st: MorselStage&, valid: bool) {
+    if valid {
+        st.vmask[st.len >> 6] |= (1 as u64) << ((st.len & 63) as! u64);
+    } else {
+        st.has_null = true;
+    }
+    st.len += 1;
+}
+
+fn decode_col_chunk_morsels(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
+                            sc: const MetaColSchema&, rg_rows: i64,
+                            tbl: gfork_columns::Table&, chunk_base: i64,
+                            ncols: i64, out_ci: i64) -> bool {
+    if rg_rows < 0 || rg_rows > MAX_STREAM_CHUNK_VALS { return false; }
+    let ct = sc.col_type;
+    var st = MorselStage { .. };
+    morsel_reset(st, ct);
+    var morsel_i: i64 = 0;
+    if rg_rows == 0 {
+        morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i);
         return true;
     }
-    if codec == CODEC_ZSTD {
-        if raw.len == 0 && uncomp_len == 0 { return true; }
-        if !zstd::decompress(raw, out, uncomp_len) { return false; }
-        return out.len == uncomp_len;
+
+    // Per-column-chunk dictionary buffers (supports Str AND numeric/Dec128 dictionaries!).
+    var has_dict = false;
+    var d_str_offs: u32[>..] = [];
+    var d_str_data: u8[>..] = [];
+    var d_u32: u32[>..] = [];
+    var d_u64: u64[>..] = [];
+    var d_dec: U128[>..] = [];
+
+    var vbuf: u8[>..] = [];
+    var defs: u32[>..] = [];
+    var codes: u32[>..] = [];
+    var nn_bools: u32[>..] = [];
+    var ph = PageHdr {};
+    var pos: i64 = 0;
+    var total_rows: i64 = 0;
+    var chunk_str_bytes: i64 = 0;
+
+    while total_rows < rg_rows {
+        if pos >= chunk_bytes.len { return false; }
+        if !parse_page_header(chunk_bytes, pos, ph) { return false; }
+        if ph.comp_sz < 0 || ph.comp_sz > chunk_bytes.len - pos { return false; }
+        let payload = chunk_bytes[pos..pos + ph.comp_sz];
+        pos += ph.comp_sz;
+
+        if ph.ptype == PAGE_DICTIONARY {
+            if !decompress_page_payload(payload, cm.codec, ph.uncomp_sz, vbuf) { return false; }
+            if ph.d_nvals < 0 { return false; }
+            d_str_offs.clear(); d_str_data.clear(); d_u32.clear(); d_u64.clear(); d_dec.clear();
+            if ct == gfork_columns::ColType.Str {
+                if ph.d_nvals > vbuf.len / 4 { return false; }
+                d_str_offs.push(0);
+                var p: i64 = 0;
+                for _ in 0..ph.d_nvals {
+                    if 4 > vbuf.len - p { return false; }
+                    let slen = binary::u32le(vbuf[..], p) as i64;
+                    p += 4;
+                    if slen < 0 || slen > vbuf.len - p { return false; }
+                    d_str_data.append(vbuf[p..p + slen]);
+                    p += slen;
+                    d_str_offs.push(d_str_data.len as! u32);
+                }
+            } else if ct == gfork_columns::ColType.I32 || ct == gfork_columns::ColType.U32 || ct == gfork_columns::ColType.F32 {
+                if ph.d_nvals > vbuf.len / 4 { return false; }
+                for k in 0..ph.d_nvals { d_u32.push(binary::u32le(vbuf[..], k * 4)); }
+            } else if ct == gfork_columns::ColType.I64 || ct == gfork_columns::ColType.U64 || ct == gfork_columns::ColType.F64 {
+                if ph.d_nvals > vbuf.len / 8 { return false; }
+                for k in 0..ph.d_nvals { d_u64.push(binary::u64le(vbuf[..], k * 8)); }
+            } else if ct == gfork_columns::ColType.Dec128 {
+                let flen = if sc.flba_len >= 1 && sc.flba_len <= 16 { sc.flba_len as i64 } else { 16 };
+                if ph.d_nvals > vbuf.len / flen { return false; }
+                for k in 0..ph.d_nvals {
+                    let v = if sc.is_decimal_be { u128_from_be_n(vbuf[..], k * flen, flen) }
+                            else if flen == 16 { u128_from_le_bytes(vbuf[..], k * 16) }
+                            else { u128_from_be_n(vbuf[..], k * flen, flen) };
+                    d_dec.push(v);
+                }
+            }
+            has_dict = true;
+            continue;
+        }
+
+        var page_nvals: i64 = 0;
+        var enc: i32 = ENC_PLAIN;
+        var has_defs = false;
+        var nn_count: i64 = 0;
+        var val_off: i64 = 0;
+        let rem_rows = rg_rows - total_rows;
+        let max_page_vals = MAX_PAGE_UNCOMP / 4;
+        if ph.ptype == PAGE_DATA_V2 {
+            if ph.v2_nvals < 0 || ph.v2_nvals > rem_rows || ph.v2_nvals > max_page_vals ||
+               ph.v2_rep_len != 0 || ph.v2_def_len < 0 || ph.v2_def_len > ph.comp_sz || ph.v2_def_len > ph.uncomp_sz {
+                return false;
+            }
+            page_nvals = ph.v2_nvals;
+            enc = ph.v2_enc;
+            if ph.v2_def_len > 0 {
+                has_defs = true;
+                defs.resize(page_nvals, 0);
+                if !gfork_columns::decode_rle_hybrid(payload[0..ph.v2_def_len], 1, page_nvals, defs[..]) { return false; }
+                nn_count = 0;
+                for r in 0..page_nvals { if defs[r] != 0 { nn_count += 1; } }
+            } else {
+                nn_count = page_nvals;
+            }
+            let vc = if ph.v2_is_comp { cm.codec } else { CODEC_UNCOMPRESSED };
+            if !decompress_page_payload(payload[ph.v2_def_len..ph.comp_sz], vc, ph.uncomp_sz - ph.v2_def_len, vbuf) {
+                return false;
+            }
+            val_off = 0;
+        } else if ph.ptype == PAGE_DATA_V1 {
+            if ph.v1_nvals < 0 || ph.v1_nvals > rem_rows || ph.v1_nvals > max_page_vals { return false; }
+            page_nvals = ph.v1_nvals;
+            enc = ph.v1_enc;
+            if !decompress_page_payload(payload, cm.codec, ph.uncomp_sz, vbuf) { return false; }
+            val_off = 0;
+            if sc.nullable {
+                if 4 > vbuf.len { return false; }
+                let dlen = binary::u32le(vbuf[..], 0) as i64;
+                if dlen < 0 || dlen > vbuf.len - 4 { return false; }
+                has_defs = true;
+                defs.resize(page_nvals, 0);
+                if !gfork_columns::decode_rle_hybrid(vbuf[4..4 + dlen], 1, page_nvals, defs[..]) { return false; }
+                nn_count = 0;
+                for r in 0..page_nvals { if defs[r] != 0 { nn_count += 1; } }
+                val_off = 4 + dlen;
+            } else {
+                nn_count = page_nvals;
+            }
+        } else {
+            return false;
+        }
+
+        let is_dict_page = (enc == ENC_RLE_DICTIONARY || enc == ENC_PLAIN_DICTIONARY);
+        if is_dict_page {
+            if !has_dict { return false; }
+            if !decode_dict_indices(vbuf[val_off..], nn_count, codes) { return false; }
+            // Fast path: single-morsel pure-dict Str RG skips string re-hashing completely!
+            if ct == gfork_columns::ColType.Str && total_rows == 0 && page_nvals == rg_rows &&
+               rg_rows <= gfork_columns::RG_ROWS && st.len == 0 {
+                let nd = d_str_offs.len - 1;
+                var full_codes: u32[>..] = [];
+                full_codes.resize(rg_rows, 0);
+                var vmask: u64[32] = [0; 32];
+                var has_null = false;
+                var ni: i64 = 0;
+                for r in 0..rg_rows {
+                    let valid = !has_defs || defs[r] != 0;
+                    if valid {
+                        let code = codes[ni];
+                        if code >= nd { return false; }
+                        full_codes[r] = code;
+                        vmask[r >> 6] |= (1 as u64) << ((r & 63) as! u64);
+                        ni += 1;
+                    } else { has_null = true; }
+                }
+                gfork_columns::append_dict_str_chunk(tbl, full_codes[..], d_str_offs[..], d_str_data[..], vmask[..], has_null);
+                let cmeta = tbl.chunks[tbl.chunks.len - 1];
+                tbl.chunks.pop();
+                tbl.chunks[chunk_base + out_ci] = cmeta;
+                return true;
+            }
+            var ni: i64 = 0;
+            for r in 0..page_nvals {
+                let valid = !has_defs || defs[r] != 0;
+                match ct {
+                    .I32 => {
+                        var v: i32 = 0;
+                        if valid {
+                            let c = codes[ni] as i64; if c >= d_u32.len { return false; }
+                            v = d_u32[c] as! i32; ni += 1;
+                        }
+                        st.i32s.push(v);
+                    },
+                    .U32 => {
+                        var v: u32 = 0;
+                        if valid {
+                            let c = codes[ni] as i64; if c >= d_u32.len { return false; }
+                            v = d_u32[c]; ni += 1;
+                        }
+                        st.u32s.push(v);
+                    },
+                    .F32 => {
+                        var v: f32 = 0.0;
+                        if valid {
+                            let c = codes[ni] as i64; if c >= d_u32.len { return false; }
+                            v = binary::f32_of_bits(d_u32[c]); ni += 1;
+                        }
+                        st.f32s.push(v);
+                    },
+                    .I64 => {
+                        var v: i64 = 0;
+                        if valid {
+                            let c = codes[ni] as i64; if c >= d_u64.len { return false; }
+                            v = d_u64[c] as! i64; ni += 1;
+                        }
+                        st.i64s.push(v);
+                    },
+                    .U64 => {
+                        var v: u64 = 0;
+                        if valid {
+                            let c = codes[ni] as i64; if c >= d_u64.len { return false; }
+                            v = d_u64[c]; ni += 1;
+                        }
+                        st.u64s.push(v);
+                    },
+                    .F64 => {
+                        var v: f64 = 0.0;
+                        if valid {
+                            let c = codes[ni] as i64; if c >= d_u64.len { return false; }
+                            v = binary::f64_of_bits(d_u64[c]); ni += 1;
+                        }
+                        st.f64s.push(v);
+                    },
+                    .Dec128 => {
+                        var v = u128_zero();
+                        if valid {
+                            let c = codes[ni] as i64; if c >= d_dec.len { return false; }
+                            v = d_dec[c]; ni += 1;
+                        }
+                        st.decs.push(v);
+                    },
+                    .Str => {
+                        if valid {
+                            let c = codes[ni] as i64;
+                            if c + 1 >= d_str_offs.len { return false; }
+                            let s = d_str_offs[c] as i64;
+                            let e = d_str_offs[c + 1] as i64;
+                            if e - s > MAX_PAGE_UNCOMP - chunk_str_bytes { return false; }
+                            chunk_str_bytes += e - s;
+                            st.str_data.append(d_str_data[s..e]);
+                            ni += 1;
+                        }
+                        st.str_offs.push(st.str_data.len as! u32);
+                    },
+                    .Bool => { return false; },
+                }
+                morsel_mark_valid(st, valid);
+                if st.len == gfork_columns::RG_ROWS {
+                    morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i);
+                }
+            }
+        } else {
+            if ct == gfork_columns::ColType.Bool {
+                if enc != ENC_PLAIN && enc != ENC_RLE { return false; }
+            } else if enc != ENC_PLAIN {
+                return false;
+            }
+            let vslice = vbuf[val_off..];
+            var vp: i64 = 0;
+            match ct {
+                .Bool => {
+                    if enc == ENC_RLE {
+                        nn_bools.resize(nn_count, 0);
+                        if nn_count > 0 {
+                            if 4 > vslice.len { return false; }
+                            let rle_len = binary::u32le(vslice, 0) as i64;
+                            if rle_len < 0 || rle_len > vslice.len - 4 { return false; }
+                            if !gfork_columns::decode_rle_hybrid(vslice[4..4 + rle_len], 1, nn_count, nn_bools[..]) { return false; }
+                        }
+                        var bi: i64 = 0;
+                        for r in 0..page_nvals {
+                            let valid = !has_defs || defs[r] != 0;
+                            var b: u8 = 0;
+                            if valid { b = if nn_bools[bi] != 0 { 1 } else { 0 }; bi += 1; }
+                            st.bools.push(b);
+                            morsel_mark_valid(st, valid);
+                            if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                        }
+                    } else {
+                        if ((nn_count + 7) >> 3) > vslice.len { return false; }
+                        var bi: i64 = 0;
+                        for r in 0..page_nvals {
+                            let valid = !has_defs || defs[r] != 0;
+                            var b: u8 = 0;
+                            if valid { b = if ((vslice[bi >> 3] >> ((bi & 7) as! u8)) & 1) != 0 { 1 } else { 0 }; bi += 1; }
+                            st.bools.push(b);
+                            morsel_mark_valid(st, valid);
+                            if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                        }
+                    }
+                },
+                .I32 => {
+                    if nn_count * 4 > vslice.len { return false; }
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        var v: i32 = 0;
+                        if valid { v = binary::u32le(vslice, vp) as! i32; vp += 4; }
+                        st.i32s.push(v);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+                .U32 => {
+                    if nn_count * 4 > vslice.len { return false; }
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        var v: u32 = 0;
+                        if valid { v = binary::u32le(vslice, vp); vp += 4; }
+                        st.u32s.push(v);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+                .I64 => {
+                    if nn_count * 8 > vslice.len { return false; }
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        var v: i64 = 0;
+                        if valid { v = binary::u64le(vslice, vp) as! i64; vp += 8; }
+                        st.i64s.push(v);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+                .U64 => {
+                    if nn_count * 8 > vslice.len { return false; }
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        var v: u64 = 0;
+                        if valid { v = binary::u64le(vslice, vp); vp += 8; }
+                        st.u64s.push(v);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+                .F32 => {
+                    if nn_count * 4 > vslice.len { return false; }
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        var v: f32 = 0.0;
+                        if valid { v = binary::f32_of_bits(binary::u32le(vslice, vp)); vp += 4; }
+                        st.f32s.push(v);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+                .F64 => {
+                    if nn_count * 8 > vslice.len { return false; }
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        var v: f64 = 0.0;
+                        if valid { v = binary::f64_of_bits(binary::u64le(vslice, vp)); vp += 8; }
+                        st.f64s.push(v);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+                .Str => {
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        if valid {
+                            if 4 > vslice.len - vp { return false; }
+                            let slen = binary::u32le(vslice, vp) as i64;
+                            vp += 4;
+                            if slen < 0 || slen > vslice.len - vp || slen > MAX_PAGE_UNCOMP - chunk_str_bytes { return false; }
+                            chunk_str_bytes += slen;
+                            st.str_data.append(vslice[vp..vp + slen]);
+                            vp += slen;
+                        }
+                        st.str_offs.push(st.str_data.len as! u32);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+                .Dec128 => {
+                    let flen = if sc.flba_len >= 1 && sc.flba_len <= 16 { sc.flba_len as i64 } else { 16 };
+                    if nn_count * flen > vslice.len { return false; }
+                    for r in 0..page_nvals {
+                        let valid = !has_defs || defs[r] != 0;
+                        var v = u128_zero();
+                        if valid {
+                            v = if sc.is_decimal_be { u128_from_be_n(vslice, vp, flen) }
+                                else if flen == 16 { u128_from_le_bytes(vslice, vp) }
+                                else { u128_from_be_n(vslice, vp, flen) };
+                            vp += flen;
+                        }
+                        st.decs.push(v);
+                        morsel_mark_valid(st, valid);
+                        if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
+                    }
+                },
+            }
+        }
+        total_rows += page_nvals;
     }
-    return false;
+    if st.len > 0 {
+        morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i);
+    }
+    return total_rows == rg_rows;
 }
 
 fn read_table(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
@@ -1059,311 +1728,147 @@ fn read_table(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
     let flen = binary::u32le(bytes, n - 8) as i64;
     if flen <= 0 || flen > n - 12 { return false; }
     let footer_end = n - 8;
-    let data_slice = bytes[0..footer_end];
+    let footer_start = footer_end - flen;
 
     var meta = ParquetFileMeta {};
-    if !parse_footer_meta(bytes[footer_end - flen..footer_end], meta) { return false; }
+    if !parse_footer_meta(bytes[footer_start..footer_end], meta) { return false; }
     for sc in meta.schema {
         gfork_columns::table_add_col(tbl, meta.name_pool[sc.name_off..sc.name_off + sc.name_len],
                                      sc.col_type, sc.nullable);
     }
 
     let ncols = tbl.schema.len;
-    var dp: u8[>..] = [];
-    var vbuf: u8[>..] = [];
-    for rgd in meta.rgs {
-        if rgd.col_count != ncols || rgd.num_rows < 0 || rgd.num_rows > gfork_columns::RG_ROWS {
-            return false;
+    for rg_i in 0..meta.rgs.len {
+        let rgd = meta.rgs[rg_i];
+        if rgd.col_count != ncols || rgd.num_rows < 0 || rgd.num_rows > MAX_STREAM_CHUNK_VALS { return false; }
+        let morsels = if rgd.num_rows == 0 { 1 } else { (rgd.num_rows + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS };
+        let chunk_base = tbl.chunks.len;
+        if rgd.num_rows == 0 {
+            gfork_columns::push_rg_header(tbl, 0);
+        } else {
+            var r0: i64 = 0;
+            while r0 < rgd.num_rows {
+                let take = min(gfork_columns::RG_ROWS, rgd.num_rows - r0);
+                gfork_columns::push_rg_header(tbl, take);
+                r0 += take;
+            }
         }
-        gfork_columns::push_rg_header(tbl, rgd.num_rows);
+        tbl.chunks.resize(chunk_base + morsels * ncols, gfork_columns::ChunkMeta {});
         for ci in 0..ncols {
-            let spec = tbl.schema[ci];
             let cm = meta.cols[rgd.col_start + ci];
-            var dict_offs: u32[>..] = [];
-            var dict_data: u8[>..] = [];
-            var has_dict = false;
-            if cm.has_dict_off && spec.col_type == gfork_columns::ColType.Str {
-                var dpos = cm.dict_page_off;
-                if dpos < 4 || dpos >= footer_end { return false; }
-                var d_ptype: i32 = -1;
-                var d_uncomp: i64 = 0;
-                var d_comp: i64 = 0;
-                var d_nvals: i64 = 0;
-                var dlid: i64 = 0;
-                loop {
-                    let dfid, dft, dok = tc_read_field(data_slice, dpos, dlid);
-                    if !dok { return false; }
-                    if dft == 0 { break; }
-                    if dfid == 1 && dft == CT_I32 { let v, ok = tc_read_i64(data_slice, dpos); if !ok { return false; } d_ptype = v as! i32; }
-                    else if dfid == 2 && dft == CT_I32 { let v, ok = tc_read_i64(data_slice, dpos); if !ok { return false; } d_uncomp = v; }
-                    else if dfid == 3 && dft == CT_I32 { let v, ok = tc_read_i64(data_slice, dpos); if !ok { return false; } d_comp = v; }
-                    else if dfid == 7 && dft == CT_STRUCT {
-                        var h_lid: i64 = 0;
-                        loop {
-                            let hfid, hft, hok = tc_read_field(data_slice, dpos, h_lid);
-                            if !hok { return false; }
-                            if hft == 0 { break; }
-                            if hfid == 1 && hft == CT_I32 { let v, ok = tc_read_i64(data_slice, dpos); if !ok { return false; } d_nvals = v; }
-                            else { if !tc_skip(data_slice, dpos, hft) { return false; } }
-                        }
-                    } else { if !tc_skip(data_slice, dpos, dft) { return false; } }
-                }
-                if d_ptype != PAGE_DICTIONARY || d_comp < 0 || d_comp > footer_end - dpos { return false; }
-                if !decompress_page_payload(data_slice[dpos..dpos + d_comp], cm.codec, d_uncomp, dp) { return false; }
-                if d_nvals < 0 || d_nvals > dp.len / 4 { return false; }
-                dict_offs.push(0);
-                var p: i64 = 0;
-                for _ in 0..d_nvals {
-                    if 4 > dp.len - p { return false; }
-                    let slen = binary::u32le(dp[..], p) as i64;
-                    p += 4;
-                    if slen < 0 || slen > dp.len - p { return false; }
-                    dict_data.append(dp[p..p + slen]);
-                    p += slen;
-                    dict_offs.push(dict_data.len as! u32);
-                }
-                has_dict = true;
-            }
-
-            var ppos = cm.data_page_off;
-            if ppos < 4 || ppos >= footer_end { return false; }
-            var ptype: i32 = -1;
-            var p_uncomp: i64 = 0;
-            var p_comp: i64 = 0;
-            var v2_nvals: i64 = -1;
-            var v2_enc: i32 = ENC_PLAIN;
-            var v2_def_len: i64 = 0;
-            var v2_rep_len: i64 = 0;
-            var v2_is_comp: bool = true;
-            var plid: i64 = 0;
-            loop {
-                let pfid, pft, pok = tc_read_field(data_slice, ppos, plid);
-                if !pok { return false; }
-                if pft == 0 { break; }
-                if pfid == 1 && pft == CT_I32 { let v, ok = tc_read_i64(data_slice, ppos); if !ok { return false; } ptype = v as! i32; }
-                else if pfid == 2 && pft == CT_I32 { let v, ok = tc_read_i64(data_slice, ppos); if !ok { return false; } p_uncomp = v; }
-                else if pfid == 3 && pft == CT_I32 { let v, ok = tc_read_i64(data_slice, ppos); if !ok { return false; } p_comp = v; }
-                else if pfid == 8 && pft == CT_STRUCT {
-                    var v2l: i64 = 0;
-                    loop {
-                        let f2, t2, o2 = tc_read_field(data_slice, ppos, v2l);
-                        if !o2 { return false; }
-                        if t2 == 0 { break; }
-                        if f2 == 1 && t2 == CT_I32 { let v, ok = tc_read_i64(data_slice, ppos); if !ok { return false; } v2_nvals = v; }
-                        else if f2 == 4 && t2 == CT_I32 { let v, ok = tc_read_i64(data_slice, ppos); if !ok { return false; } v2_enc = v as! i32; }
-                        else if f2 == 5 && t2 == CT_I32 { let v, ok = tc_read_i64(data_slice, ppos); if !ok { return false; } v2_def_len = v; }
-                        else if f2 == 6 && t2 == CT_I32 { let v, ok = tc_read_i64(data_slice, ppos); if !ok { return false; } v2_rep_len = v; }
-                        else if f2 == 7 { v2_is_comp = (t2 == CT_BOOL_TRUE); }
-                        else { if !tc_skip(data_slice, ppos, t2) { return false; } }
-                    }
-                } else { if !tc_skip(data_slice, ppos, pft) { return false; } }
-            }
-            if ptype != PAGE_DATA_V2 || p_comp < 0 || p_comp > footer_end - ppos { return false; }
-            if v2_nvals >= 0 && v2_nvals != rgd.num_rows { return false; }
-            if v2_rep_len != 0 || v2_def_len < 0 || v2_def_len > p_comp { return false; }
-            if p_uncomp < 0 || v2_def_len > p_uncomp { return false; }
-            let def_start = ppos;
-            let vals_start = ppos + v2_def_len;
-            let comp_vals_len = p_comp - v2_def_len;
-            let uncomp_vals_len = p_uncomp - v2_def_len;
-
-            var vmask: u64[32] = [0; 32];
-            var has_null = false;
-            var nn_count = rgd.num_rows;
-            if v2_def_len > 0 {
-                var defs: u32[>..] = [];
-                defs.resize(rgd.num_rows, 0);
-                if !gfork_columns::decode_rle_hybrid(data_slice[def_start..vals_start], 1, rgd.num_rows, defs[..]) {
+            let sc = meta.schema[ci];
+            if rgd.num_rows == 0 {
+                if !decode_col_chunk_morsels(bytes[0..0], cm, sc, 0, tbl, chunk_base, ncols, ci) {
                     return false;
                 }
-                nn_count = 0;
-                for r in 0..rgd.num_rows {
-                    if defs[r] != 0 {
-                        vmask[r >> 6] |= (1 as u64) << ((r & 63) as! u64);
-                        nn_count += 1;
-                    } else { has_null = true; }
-                }
-            } else {
-                let am = gfork_columns::sel_all(rgd.num_rows);
-                for w in 0..32 { vmask[w] = am.words[w]; }
+                continue;
             }
-
-            let val_codec = if v2_is_comp { cm.codec } else { CODEC_UNCOMPRESSED };
-            if !decompress_page_payload(data_slice[vals_start..vals_start + comp_vals_len], val_codec, uncomp_vals_len, vbuf) {
+            let off, clen = meta_col_byte_span(meta, rg_i, ci);
+            if off < 4 || clen < 0 || off > footer_start || clen > footer_start - off { return false; }
+            if !decode_col_chunk_morsels(bytes[off..off + clen], cm, sc, rgd.num_rows, tbl, chunk_base, ncols, ci) {
                 return false;
-            }
-
-            if spec.col_type == gfork_columns::ColType.Str && v2_enc == ENC_RLE_DICTIONARY && has_dict {
-                var full_codes: u32[>..] = [];
-                full_codes.resize(rgd.num_rows, 0);
-                if nn_count > 0 {
-                    if vbuf.len < 1 { return false; }
-                    let bw = vbuf[0] as i64;
-                    var nn_codes: u32[>..] = [];
-                    nn_codes.resize(nn_count, 0);
-                    if !gfork_columns::decode_rle_hybrid(vbuf[1..], bw, nn_count, nn_codes[..]) {
-                        return false;
-                    }
-                    let nd = dict_offs.len - 1;
-                    var ni: i64 = 0;
-                    for r in 0..rgd.num_rows {
-                        if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                            let code = nn_codes[ni];
-                            if code >= nd { return false; }
-                            full_codes[r] = code;
-                            ni += 1;
-                        }
-                    }
-                }
-                gfork_columns::append_dict_str_chunk(tbl, full_codes[..], dict_offs[..], dict_data[..], vmask[..], has_null);
-            } else {
-                if spec.col_type == gfork_columns::ColType.Bool {
-                    if v2_enc != ENC_PLAIN && v2_enc != ENC_RLE { return false; }
-                } else {
-                    if v2_enc != ENC_PLAIN { return false; }
-                }
-                var vp: i64 = 0;
-                match spec.col_type {
-                    .Bool => {
-                        var arr: u8[>..] = [];
-                        arr.resize(rgd.num_rows, 0);
-                        if v2_enc == ENC_RLE {
-                            if nn_count > 0 {
-                                if 4 > vbuf.len { return false; }
-                                let rle_len = binary::u32le(vbuf[..], 0) as i64;
-                                if rle_len < 0 || rle_len > vbuf.len - 4 { return false; }
-                                var nn_bools: u32[>..] = [];
-                                nn_bools.resize(nn_count, 0);
-                                if !gfork_columns::decode_rle_hybrid(vbuf[4..4 + rle_len], 1, nn_count, nn_bools[..]) {
-                                    return false;
-                                }
-                                var bi: i64 = 0;
-                                for r in 0..rgd.num_rows {
-                                    if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                        arr[r] = if nn_bools[bi] != 0 { 1 } else { 0 };
-                                        bi += 1;
-                                    }
-                                }
-                            }
-                        } else {
-                            if ((nn_count + 7) >> 3) > vbuf.len { return false; }
-                            var bi: i64 = 0;
-                            for r in 0..rgd.num_rows {
-                                if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                    arr[r] = if ((vbuf[bi >> 3] >> ((bi & 7) as! u8)) & 1) != 0 { 1 } else { 0 };
-                                    bi += 1;
-                                }
-                            }
-                        }
-                        gfork_columns::append_bool_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .I32 => {
-                        if nn_count * 4 > vbuf.len { return false; }
-                        var arr: i32[>..] = [];
-                        arr.resize(rgd.num_rows, 0);
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                arr[r] = binary::u32le(vbuf[..], vp) as! i32;
-                                vp += 4;
-                            }
-                        }
-                        gfork_columns::append_i32_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .U32 => {
-                        if nn_count * 4 > vbuf.len { return false; }
-                        var arr: u32[>..] = [];
-                        arr.resize(rgd.num_rows, 0);
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                arr[r] = binary::u32le(vbuf[..], vp);
-                                vp += 4;
-                            }
-                        }
-                        gfork_columns::append_u32_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .I64 => {
-                        if nn_count * 8 > vbuf.len { return false; }
-                        var arr: i64[>..] = [];
-                        arr.resize(rgd.num_rows, 0);
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                arr[r] = binary::u64le(vbuf[..], vp) as! i64;
-                                vp += 8;
-                            }
-                        }
-                        gfork_columns::append_i64_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .U64 => {
-                        if nn_count * 8 > vbuf.len { return false; }
-                        var arr: u64[>..] = [];
-                        arr.resize(rgd.num_rows, 0);
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                arr[r] = binary::u64le(vbuf[..], vp);
-                                vp += 8;
-                            }
-                        }
-                        gfork_columns::append_u64_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .F32 => {
-                        if nn_count * 4 > vbuf.len { return false; }
-                        var arr: f32[>..] = [];
-                        arr.resize(rgd.num_rows, 0.0);
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                arr[r] = binary::f32_of_bits(binary::u32le(vbuf[..], vp));
-                                vp += 4;
-                            }
-                        }
-                        gfork_columns::append_f32_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .F64 => {
-                        if nn_count * 8 > vbuf.len { return false; }
-                        var arr: f64[>..] = [];
-                        arr.resize(rgd.num_rows, 0.0);
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                arr[r] = binary::f64_of_bits(binary::u64le(vbuf[..], vp));
-                                vp += 8;
-                            }
-                        }
-                        gfork_columns::append_f64_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .Str => {
-                        var arr: const u8[:][>..] = [];
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                if 4 > vbuf.len - vp { return false; }
-                                let slen = binary::u32le(vbuf[..], vp) as i64;
-                                vp += 4;
-                                if slen < 0 || slen > vbuf.len - vp { return false; }
-                                arr.push(vbuf[vp..vp + slen]);
-                                vp += slen;
-                            } else { arr.push(""); }
-                        }
-                        gfork_columns::append_str_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                    .Dec128 => {
-                        if nn_count * 16 > vbuf.len { return false; }
-                        var arr: U128[>..] = [];
-                        arr.resize(rgd.num_rows, u128_zero());
-                        for r in 0..rgd.num_rows {
-                            if ((vmask[r >> 6] >> ((r & 63) as! u64)) & 1) != 0 {
-                                arr[r] = u128_from_le_bytes(vbuf[..], vp);
-                                vp += 16;
-                            }
-                        }
-                        gfork_columns::append_dec128_chunk(tbl, arr[..], vmask[..], has_null);
-                    },
-                }
             }
         }
     }
     return true;
 }
 
-// 95/5 zero-config file opener: reads a `.parquet` file from disk directly into `gfork_columns::Table`.
+// Generic zero-dependency `<C>` S3 / `SimS3` / `ContentStore` projected Parquet reader:
+// Fetches the tail footer in 1 RTT (`::obj_get_suffix`), then reads ONLY the exact byte spans
+// of requested `proj_cols` via `::obj_get_range` (<15% bytes fetched on 1-of-10 column projection!).
+fn open_parquet_s3_projected<C>(store: C&, key: const u8[:], proj_cols: const u8[:][:],
+                                tbl: gfork_columns::Table&, tail_hint: i64 = 4096) -> bool {
+    gfork_columns::table_reset(tbl);
+    let hint = if tail_hint < 64 { 64 } else { tail_hint };
+    var tail: u8[>..] = [];
+    var total_size: i64 = 0;
+    if !::obj_get_suffix(store, key, hint, tail, total_size) { return false; }
+    if total_size < 12 || tail.len < 8 { return false; }
+    let tn = tail.len;
+    if tail[tn - 4] != 'P' || tail[tn - 3] != 'A' || tail[tn - 2] != 'R' || tail[tn - 1] != '1' {
+        return false;
+    }
+    let flen = binary::u32le(tail[..], tn - 8) as i64;
+    if flen <= 0 || flen > total_size - 12 || flen > MAX_PAGE_UNCOMP { return false; }
+
+    var meta = ParquetFileMeta {};
+    var footer_buf: u8[>..] = [];
+    if flen + 8 <= tn {
+        if !parse_footer_meta(tail[tn - 8 - flen..tn - 8], meta) { return false; }
+    } else {
+        if !::obj_get_range(store, key, total_size - 8 - flen, flen, footer_buf) { return false; }
+        if footer_buf.len != flen { return false; }
+        if !parse_footer_meta(footer_buf[..], meta) { return false; }
+    }
+
+    var orig_idxs: i64[>..] = [];
+    if proj_cols.len == 0 {
+        for ci in 0..meta.schema.len { orig_idxs.push(ci); }
+    } else {
+        for pname in proj_cols {
+            let ci = meta_col_index(meta, pname);
+            if ci < 0 { return false; }
+            orig_idxs.push(ci);
+        }
+    }
+    let out_ncols = orig_idxs.len;
+    for oi in orig_idxs {
+        let sc = meta.schema[oi];
+        gfork_columns::table_add_col(tbl, meta.name_pool[sc.name_off..sc.name_off + sc.name_len],
+                                     sc.col_type, sc.nullable);
+    }
+
+    var raw_chunk: u8[>..] = [];
+    let footer_off = total_size - 8 - flen;
+    for rg_i in 0..meta.rgs.len {
+        let rgd = meta.rgs[rg_i];
+        if rgd.col_count != meta.schema.len || rgd.num_rows < 0 || rgd.num_rows > MAX_STREAM_CHUNK_VALS { return false; }
+        let morsels = if rgd.num_rows == 0 { 1 } else { (rgd.num_rows + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS };
+        let chunk_base = tbl.chunks.len;
+        if rgd.num_rows == 0 {
+            gfork_columns::push_rg_header(tbl, 0);
+        } else {
+            var r0: i64 = 0;
+            while r0 < rgd.num_rows {
+                let take = min(gfork_columns::RG_ROWS, rgd.num_rows - r0);
+                gfork_columns::push_rg_header(tbl, take);
+                r0 += take;
+            }
+        }
+        tbl.chunks.resize(chunk_base + morsels * out_ncols, gfork_columns::ChunkMeta {});
+        for out_ci in 0..out_ncols {
+            let orig_ci = orig_idxs[out_ci];
+            let cm = meta.cols[rgd.col_start + orig_ci];
+            let sc = meta.schema[orig_ci];
+            if rgd.num_rows == 0 {
+                if !decode_col_chunk_morsels(raw_chunk[0..0], cm, sc, 0, tbl, chunk_base, out_ncols, out_ci) {
+                    return false;
+                }
+                continue;
+            }
+            let off, clen = meta_col_byte_span(meta, rg_i, orig_ci);
+            if off < 4 || clen <= 0 || off > footer_off || clen > footer_off - off { return false; }
+            if !::obj_get_range(store, key, off, clen, raw_chunk) { return false; }
+            if raw_chunk.len != clen { return false; }
+            if !decode_col_chunk_morsels(raw_chunk[..], cm, sc, rgd.num_rows, tbl, chunk_base, out_ncols, out_ci) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// 95/5 zero-config file opener: zero-copy `mmap_open_shared` on native OSes (WASI falls back to `read_file`).
 fn open_parquet(path: const u8[:], tbl: gfork_columns::Table&) -> bool {
+    #if TARGET_OS != "wasi" {
+        let pg, mok = ::mmap_open_shared(path);
+        if mok {
+            let ok = read_table(::shared_view(pg), tbl);
+            ::shared_release(pg);
+            return ok;
+        }
+        ::shared_release(pg);
+    }
     let raw, ok = ::read_file(path);
     if !ok || raw.len == 0 { return false; }
     return read_table(raw[..], tbl);

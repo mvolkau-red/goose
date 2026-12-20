@@ -118,16 +118,14 @@ pure fn tier0_triage_slop(feats: const f64[:], threshold: f64 = 0.0) -> Decision
 // ---- Bounded Worker-Local Power-of-Two BLAKE3 Hot Cache (Exact 32-Byte Digest Match) ----
 
 pure fn dig_eq32(a: const u8[32]&, b: const u8[32]&) -> bool {
-    for i in 0..32 {
-        if a[i] != b[i] { return false; }
-    }
-    return true;
+    return load_le64(a[..], 0) == load_le64(b[..], 0) &&
+           load_le64(a[..], 8) == load_le64(b[..], 8) &&
+           load_le64(a[..], 16) == load_le64(b[..], 16) &&
+           load_le64(a[..], 24) == load_le64(b[..], 24);
 }
 
 pure fn dig_slot_hash(d: const u8[32]&) -> u64 {
-    var h: u64 = 0;
-    for b in 0..8 { h |= (d[b] as u64) << ((b * 8) as! u64); }
-    return h;
+    return load_le64(d[..], 0);
 }
 
 fn hot_cache_reset(dec: DecideHandle&, cap_in: i64 = 256) {

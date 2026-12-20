@@ -501,15 +501,28 @@ fn uuid_v7(unix_ms: i64, out: u8[>..]&) -> bool {
 
 // ---- RFC 8439 Constant-Time ChaCha20-Poly1305 AEAD ----
 
-fn chacha_qr(s: u32[16]&, a: i64, b: i64, c: i64, d: i64) {
+inline fn chacha_qr(s: u32[16]&, a: i64, b: i64, c: i64, d: i64) {
     s[a] += s[b]; s[d] = rotl(s[d] ^ s[a], 16);
     s[c] += s[d]; s[b] = rotl(s[b] ^ s[c], 12);
     s[a] += s[b]; s[d] = rotl(s[d] ^ s[a], 8);
     s[c] += s[d]; s[b] = rotl(s[b] ^ s[c], 7);
 }
 
+inline fn chacha20_rounds(init: const u32[16]&, out: u8[64]&) {
+    var x = init;
+    for _ in 0..10 {
+        chacha_qr(x, 0, 4, 8, 12);  chacha_qr(x, 1, 5, 9, 13);
+        chacha_qr(x, 2, 6, 10, 14); chacha_qr(x, 3, 7, 11, 15);
+        chacha_qr(x, 0, 5, 10, 15); chacha_qr(x, 1, 6, 11, 12);
+        chacha_qr(x, 2, 7, 8, 13);  chacha_qr(x, 3, 4, 9, 14);
+    }
+    for i in 0..16 {
+        store_le32(out[..], i * 4, x[i] + init[i]);
+    }
+}
+
 fn chacha20_block(key: const u8[:], counter: u32, nonce: const u8[:]) -> u8[64] {
-    var init: u32[16] = [
+    let init: u32[16] = [
         0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
         load_le32(key, 0) as! u32, load_le32(key, 4) as! u32,
         load_le32(key, 8) as! u32, load_le32(key, 12) as! u32,
@@ -518,21 +531,8 @@ fn chacha20_block(key: const u8[:], counter: u32, nonce: const u8[:]) -> u8[64] 
         counter,
         load_le32(nonce, 0) as! u32, load_le32(nonce, 4) as! u32, load_le32(nonce, 8) as! u32,
     ];
-    var x = init;
-    for _ in 0..10 {
-        chacha_qr(x, 0, 4, 8, 12);  chacha_qr(x, 1, 5, 9, 13);
-        chacha_qr(x, 2, 6, 10, 14); chacha_qr(x, 3, 7, 11, 15);
-        chacha_qr(x, 0, 5, 10, 15); chacha_qr(x, 1, 6, 11, 12);
-        chacha_qr(x, 2, 7, 8, 13);  chacha_qr(x, 3, 4, 9, 14);
-    }
     var out: u8[64] = [0; 64];
-    for i in 0..16 {
-        let v = x[i] + init[i];
-        out[i * 4] = (v & 255) as! u8;
-        out[i * 4 + 1] = ((v >> 8) & 255) as! u8;
-        out[i * 4 + 2] = ((v >> 16) & 255) as! u8;
-        out[i * 4 + 3] = ((v >> 24) & 255) as! u8;
-    }
+    chacha20_rounds(init, out);
     return out;
 }
 
@@ -540,23 +540,25 @@ const CHACHA20_MAX_LEN: i64 = 274877906880; // RFC 8439: (2^32 - 1) * 64 B
 
 fn chacha20_xor(key: const u8[:], counter0: u32, nonce: const u8[:], src: const u8[:], dst: u8[:]) {
     assert(key.len == 32 && nonce.len == 12 && dst.len >= src.len);
-    var ctr = counter0;
+    if src.len == 0 { return; }
+    var init: u32[16] = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        load_le32(key, 0) as! u32, load_le32(key, 4) as! u32,
+        load_le32(key, 8) as! u32, load_le32(key, 12) as! u32,
+        load_le32(key, 16) as! u32, load_le32(key, 20) as! u32,
+        load_le32(key, 24) as! u32, load_le32(key, 28) as! u32,
+        counter0,
+        load_le32(nonce, 0) as! u32, load_le32(nonce, 4) as! u32, load_le32(nonce, 8) as! u32,
+    ];
+    var ks: u8[64] = [0; 64];
     var off: i64 = 0;
     while off < src.len {
-        let ks = chacha20_block(key, ctr, nonce);
-        ctr += 1;
+        chacha20_rounds(init, ks);
+        init[12] += 1;
         let chunk = min(64, src.len - off);
         var i: i64 = 0;
         while i + 8 <= chunk {
-            let w = load_le64(src, off + i) ^ load_le64(ks[..], i);
-            dst[off + i] = (w & 255) as! u8;
-            dst[off + i + 1] = ((w >> 8) & 255) as! u8;
-            dst[off + i + 2] = ((w >> 16) & 255) as! u8;
-            dst[off + i + 3] = ((w >> 24) & 255) as! u8;
-            dst[off + i + 4] = ((w >> 32) & 255) as! u8;
-            dst[off + i + 5] = ((w >> 40) & 255) as! u8;
-            dst[off + i + 6] = ((w >> 48) & 255) as! u8;
-            dst[off + i + 7] = ((w >> 56) & 255) as! u8;
+            store_le64(dst, off + i, load_le64(src, off + i) ^ load_le64(ks[..], i));
             i += 8;
         }
         while i < chunk {

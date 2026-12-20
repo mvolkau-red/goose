@@ -303,7 +303,7 @@ fn encode_indirect_manifest(extra_segs: const ColdSegDesc[:], out_buf: u8[>..]&,
         binary::put_u64le(out_buf[..], base + 24, extra_segs[i].disk_off);
         binary::put_u32le(out_buf[..], base + 32, extra_segs[i].disk_len);
         binary::put_u32le(out_buf[..], base + 36, extra_segs[i].rec_count);
-        for j in 0..32 { out_buf[base + 40 + j] = extra_segs[i].digest[j]; }
+        binary::copy_bytes(out_buf[base + 40..base + 72], extra_segs[i].digest[..]);
     }
     digest_out = blake3::hash(out_buf[..]);
 }
@@ -326,7 +326,7 @@ fn decode_indirect_manifest(buf: const u8[:], expected_digest: const u8[32]&, se
             disk_len:  binary::u32le(buf, base + 32),
             rec_count: binary::u32le(buf, base + 36),
         };
-        for j in 0..32 { d.digest[j] = buf[base + 40 + j]; }
+        binary::copy_bytes(d.digest[..], buf[base + 40..base + 72]);
         segs_out.push(d);
     }
     return true;
@@ -379,7 +379,7 @@ fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&,
     parsed.ind_magic = binary::u32le(page, SB_IND_OFF + 0);
     parsed.ind_off = binary::u64le(page, SB_IND_OFF + 4);
     parsed.ind_len = binary::u32le(page, SB_IND_OFF + 12);
-    for j in 0..32 { parsed.ind_digest[j] = page[SB_IND_OFF + 16 + j]; }
+    binary::copy_bytes(parsed.ind_digest[..], page[SB_IND_OFF + 16..SB_IND_OFF + 48]);
     for i in 0..(parsed.cold_seg_count as i64) {
         let base = 60 + i * SB_SEG_BYTES;
         var d = match page[base..base + 40] {
@@ -387,7 +387,7 @@ fn decode_superblock(page: const u8[:], segs_out: ColdSegDesc[>..]&,
                 ColdSegDesc { seg_id: sid, min_lsn: minl, max_lsn: maxl, disk_off: doff, disk_len: dlen, rec_count: rcnt, .. },
             _ => ColdSegDesc { .. },
         };
-        for j in 0..32 { d.digest[j] = page[base + 40 + j]; }
+        binary::copy_bytes(d.digest[..], page[base + 40..base + 72]);
         segs_out.push(d);
     }
     let ncurs = (load_le32(page, SB_CUR_OFF) as! u32) as i64;
@@ -764,6 +764,27 @@ fn ::obj_get_range(st: gfork_core::ContentStore&, key: const u8[:], off: i64, le
     var avail = e.v_len - off;
     if avail > len { avail = len; }
     out.append(st.data[e.v_off + off..e.v_off + off + avail]);
+    return true;
+}
+
+fn ::obj_size(st: gfork_core::ContentStore&, key: const u8[:]) -> i64 {
+    let idx = gfork_core::cs_find_obj(st, key);
+    if idx < 0 { return -1; }
+    return st.objs[idx].v_len;
+}
+
+fn ::obj_get_suffix(st: gfork_core::ContentStore&, key: const u8[:], suffix_len: i64,
+                    out: u8[>..]&, total_size_out: i64&) -> bool {
+    out.clear();
+    total_size_out = 0;
+    if suffix_len <= 0 { return false; }
+    let idx = gfork_core::cs_find_obj(st, key);
+    if idx < 0 { return false; }
+    let e = st.objs[idx];
+    total_size_out = e.v_len;
+    let avail = min(suffix_len, e.v_len);
+    let start = e.v_len - avail;
+    out.append(st.data[e.v_off + start..e.v_off + e.v_len]);
     return true;
 }
 

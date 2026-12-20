@@ -409,16 +409,23 @@ fn apply_vsr_sync_suffix(dst: gfork_vsr::VsrReplica&, raw: const u8[:]) -> bool 
         }
         let rec = raw[pos..pos + rlen];
         pos += rlen;
-        let on = binary::u64le(rec, 0);
-        let ov = binary::u64le(rec, 8);
-        let ots = binary::u64le(rec, 16);
-        let osver = binary::u32le(rec, 24);
-        let otver = binary::u32le(rec, 28);
-        let o_f = rec[32] != 0;
-        let o_k = rec[33];
-        let o_t = rec[34];
-        let kl = binary::u32le(rec, 35) as i64;
-        let vl = binary::u32le(rec, 39) as i64;
+        let c0 = binary::open_single_read(rec);
+        let sp, ok_sp, c1 = binary::open_single_read_span<43>(rec, c0);
+        let _ = binary::close_single_read(c1);
+        if !ok_sp {
+            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
+            return false;
+        }
+        let on = binary::span_u64le<43>(sp, 0);
+        let ov = binary::span_u64le<43>(sp, 8);
+        let ots = binary::span_u64le<43>(sp, 16);
+        let osver = binary::span_u32le<43>(sp, 24);
+        let otver = binary::span_u32le<43>(sp, 28);
+        let o_f = binary::span_u8<43>(sp, 32) != 0;
+        let o_k = binary::span_u8<43>(sp, 33);
+        let o_t = binary::span_u8<43>(sp, 34);
+        let kl = binary::span_u32le<43>(sp, 35) as i64;
+        let vl = binary::span_u32le<43>(sp, 39) as i64;
         if gfork_vsr::VSR_OP_HDR + kl + vl != rlen {
             let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
             return false;
@@ -473,7 +480,7 @@ fn dispatch_vsr_cluster_req<D>(rep: gfork_vsr::VsrReplica&, core: gfork_core::Gf
             kept.push(m);
         }
         net.queue.clear();
-        for km in kept { net.queue.push(km); }
+        net.queue.append(kept[..]);
         if net.queue.len == 0 { net.arena.clear(); }
         encode_resp(ST_OK, req_id, rep.state.commit_no, reply_frames[..], tx);
         return true, need_sync;
@@ -535,12 +542,9 @@ pure fn ascii_eq_ci(a: const u8[:], upper_lit: const u8[:]) -> bool {
 }
 
 fn resp_find_crlf(buf: const u8[:], start: i64) -> i64 {
-    var i = start;
-    while i + 1 < buf.len {
-        if buf[i] == '\r' && buf[i + 1] == '\n' { return i; }
-        i += 1;
-    }
-    return -1;
+    if start < 0 || start >= buf.len { return -1; }
+    let rel = find(buf[start..], "\r\n");
+    return if rel < 0 { -1 } else { start + rel };
 }
 
 fn resp_write_bulk(out: u8[>..]&, v: const u8[:]) {

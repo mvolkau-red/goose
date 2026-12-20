@@ -1341,6 +1341,7 @@ root struct SimS3 {
     now_sec:               i64                = 0,
     now_ms:                i64                = 0,
     gets:                  i64                = 0,
+    bytes_read:            i64                = 0,
     puts:                  i64                = 0,
     dels:                  i64                = 0,
     ambiguous_injected:    i64                = 0,
@@ -1365,6 +1366,7 @@ fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {},
     st.now_sec = 0;
     st.now_ms = 0;
     st.gets = 0;
+    st.bytes_read = 0;
     st.puts = 0;
     st.dels = 0;
     st.ambiguous_injected = 0;
@@ -1543,6 +1545,7 @@ fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out:
     if !storage_sim::sim_s3_advance_clock(st, false, sz) { return false; }
     if idx < 0 { return false; }
     let e = st.entries[idx];
+    st.bytes_read += e.v_len;
     out.append(st.arena[e.v_off..e.v_off + e.v_len]);
     storage_sim::sim_s3_format_etag(e.etag_ver, etag_out);
     if st.inject_corrupt_next {
@@ -1566,6 +1569,7 @@ fn ::obj_get_range(st: storage_sim::SimS3&, key: const u8[:], off: i64, len: i64
     if !storage_sim::sim_s3_advance_clock(st, false, avail) { return false; }
     if idx < 0 || off >= st.entries[idx].v_len { return false; }
     let e = st.entries[idx];
+    st.bytes_read += avail;
     out.append(st.arena[e.v_off + off..e.v_off + off + avail]);
     if st.inject_corrupt_next || storage_sim::sim_s3_roll(st, st.faults.corrupt_range_ppm) {
         st.inject_corrupt_next = false;
@@ -1576,6 +1580,33 @@ fn ::obj_get_range(st: storage_sim::SimS3&, key: const u8[:], off: i64, len: i64
             out[0] ^= 0x80; // 1-bit flip!
         }
     }
+    return true;
+}
+
+fn ::obj_size(st: storage_sim::SimS3&, key: const u8[:]) -> i64 {
+    let idx = storage_sim::sim_s3_find(st, key);
+    if idx < 0 { return -1; }
+    return st.entries[idx].v_len;
+}
+
+fn ::obj_get_suffix(st: storage_sim::SimS3&, key: const u8[:], suffix_len: i64,
+                    out: u8[>..]&, total_size_out: i64&) -> bool {
+    out.clear();
+    total_size_out = 0;
+    st.gets += 1;
+    if suffix_len <= 0 { return false; }
+    let idx = storage_sim::sim_s3_find(st, key);
+    var avail: i64 = 0;
+    if idx >= 0 {
+        avail = min(suffix_len, st.entries[idx].v_len);
+    }
+    if !storage_sim::sim_s3_advance_clock(st, false, avail) { return false; }
+    if idx < 0 { return false; }
+    let e = st.entries[idx];
+    total_size_out = e.v_len;
+    let start = e.v_len - avail;
+    st.bytes_read += avail;
+    out.append(st.arena[e.v_off + start..e.v_off + e.v_len]);
     return true;
 }
 

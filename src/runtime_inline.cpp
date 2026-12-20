@@ -7723,6 +7723,56 @@ static GS_INLINE void gs_v32_blendv_32_sw(const void *a, const void *b, const vo
     for (int i = 0; i < 8; i++) r[i] = (pm[i] & 0x80000000u) ? pb[i] : pa[i];
     memcpy(out, r, 32);
 }
+static GS_INLINE void gs_v32_unpacklo_u32_sw(const void *a, const void *b, void *out) {
+    uint32_t pa[8], pb[8], r[8];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    r[0]=pa[0]; r[1]=pb[0]; r[2]=pa[1]; r[3]=pb[1]; r[4]=pa[4]; r[5]=pb[4]; r[6]=pa[5]; r[7]=pb[5];
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_unpackhi_u32_sw(const void *a, const void *b, void *out) {
+    uint32_t pa[8], pb[8], r[8];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    r[0]=pa[2]; r[1]=pb[2]; r[2]=pa[3]; r[3]=pb[3]; r[4]=pa[6]; r[5]=pb[6]; r[6]=pa[7]; r[7]=pb[7];
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_unpacklo_u64_sw(const void *a, const void *b, void *out) {
+    uint64_t pa[4], pb[4], r[4];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    r[0]=pa[0]; r[1]=pb[0]; r[2]=pa[2]; r[3]=pb[2];
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_unpackhi_u64_sw(const void *a, const void *b, void *out) {
+    uint64_t pa[4], pb[4], r[4];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    r[0]=pa[1]; r[1]=pb[1]; r[2]=pa[3]; r[3]=pb[3];
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_perm2x128_lo_sw(const void *a, const void *b, void *out) {
+    uint8_t r[32];
+    memcpy(r, a, 16); memcpy(r + 16, b, 16);
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_perm2x128_hi_sw(const void *a, const void *b, void *out) {
+    uint8_t r[32];
+    memcpy(r, (const uint8_t *)a + 16, 16); memcpy(r + 16, (const uint8_t *)b + 16, 16);
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_rotr_u32_sw(const void *a, int64_t rbits, void *out) {
+    uint32_t s = (uint32_t)rbits & 31u;
+    if (s == 0u) { memcpy(out, a, 32); return; }
+    uint32_t pa[8], r[8];
+    memcpy(pa, a, 32);
+    for (int i = 0; i < 8; i++) r[i] = (pa[i] >> s) | (pa[i] << (32u - s));
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v16_rotr_u32_sw(const void *a, int64_t rbits, void *out) {
+    uint32_t s = (uint32_t)rbits & 31u;
+    if (s == 0u) { memcpy(out, a, 16); return; }
+    uint32_t pa[4], r[4];
+    memcpy(pa, a, 16);
+    for (int i = 0; i < 4; i++) r[i] = (pa[i] >> s) | (pa[i] << (32u - s));
+    memcpy(out, r, 16);
+}
 
 )GSRT"
 R"GSRT(/* --- 32B u64x4 / f64x4 vector ops --- */
@@ -8109,6 +8159,51 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_sign_i8_hw(const void *a, const void *b
                         _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)a),
                                          _mm256_loadu_si256((const __m256i *)b)));
 }
+static GS_TGT_AVX2 GS_INLINE void gs_v32_unpacklo_u32_hw(const void *a, const void *b, void *out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_unpacklo_epi32(_mm256_loadu_si256((const __m256i *)a),
+                                              _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_unpackhi_u32_hw(const void *a, const void *b, void *out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_unpackhi_epi32(_mm256_loadu_si256((const __m256i *)a),
+                                              _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_unpacklo_u64_hw(const void *a, const void *b, void *out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_unpacklo_epi64(_mm256_loadu_si256((const __m256i *)a),
+                                              _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_unpackhi_u64_hw(const void *a, const void *b, void *out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_unpackhi_epi64(_mm256_loadu_si256((const __m256i *)a),
+                                              _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_perm2x128_lo_hw(const void *a, const void *b, void *out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_permute2x128_si256(_mm256_loadu_si256((const __m256i *)a),
+                                                  _mm256_loadu_si256((const __m256i *)b), 0x20));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_perm2x128_hi_hw(const void *a, const void *b, void *out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_permute2x128_si256(_mm256_loadu_si256((const __m256i *)a),
+                                                  _mm256_loadu_si256((const __m256i *)b), 0x31));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_rotr_u32_hw(const void *a, int64_t rbits, void *out) {
+    uint32_t s = (uint32_t)rbits & 31u;
+    if (s == 0u) { memcpy(out, a, 32); return; }
+    __m256i v = _mm256_loadu_si256((const __m256i *)a);
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_or_si256(_mm256_srli_epi32(v, (int)s), _mm256_slli_epi32(v, (int)(32u - s))));
+}
+)GSRT"
+R"GSRT(static GS_TGT_AVX2 GS_INLINE void gs_v16_rotr_u32_hw(const void *a, int64_t rbits, void *out) {
+    uint32_t s = (uint32_t)rbits & 31u;
+    if (s == 0u) { memcpy(out, a, 16); return; }
+    __m128i v = _mm_loadu_si128((const __m128i *)a);
+    _mm_storeu_si128((__m128i *)out,
+                     _mm_or_si128(_mm_srli_epi32(v, (int)s), _mm_slli_epi32(v, (int)(32u - s))));
+}
 #elif GS_HAS_WASM_SIMD128
 /* Stage 37A-4 W2: Deterministic Baseline WebAssembly SIMD128 (`v128`) Backend.
    Bit-exact parity with x86_64 AVX2 & scalar across all 42 bit-exact `vsimd` ops (+ 2 baseline 2-rounding FMA ops):
@@ -8169,8 +8264,67 @@ GS_W2_BIN(gs_v32_min_u32_hw, wasm_u32x4_min)
 GS_W2_BIN(gs_v32_max_u32_hw, wasm_u32x4_max)
 GS_W2_BIN(gs_v32_min_i32_hw, wasm_i32x4_min)
 GS_W2_BIN(gs_v32_max_i32_hw, wasm_i32x4_max)
+static GS_INLINE v128_t gs_w_permd_half(v128_t s0, v128_t s1, v128_t ix) {
+    v128_t m = wasm_v128_and(ix, wasm_i32x4_splat(7));
+    v128_t b = wasm_i8x16_shuffle(m, m, 0,0,0,0, 4,4,4,4, 8,8,8,8, 12,12,12,12);
+    v128_t b4 = wasm_i8x16_add(wasm_i8x16_shl(b, 2),
+                               wasm_i8x16_const(0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3));
+    v128_t lo = wasm_i8x16_swizzle(s0, b4);
+    v128_t hi = wasm_i8x16_swizzle(s1, wasm_i8x16_sub(b4, wasm_i8x16_splat(16)));
+    return wasm_v128_or(lo, hi);
+}
 static GS_INLINE void gs_v32_permd_u32_hw(const void *src, const void *idx, void *out) {
-    gs_v32_permd_u32_sw(src, idx, out);
+    const uint8_t *ps = (const uint8_t *)src, *pi = (const uint8_t *)idx;
+    uint8_t *po = (uint8_t *)out;
+    v128_t s0 = wasm_v128_load(ps), s1 = wasm_v128_load(ps + 16);
+    wasm_v128_store(po,      gs_w_permd_half(s0, s1, wasm_v128_load(pi)));
+    wasm_v128_store(po + 16, gs_w_permd_half(s0, s1, wasm_v128_load(pi + 16)));
+}
+static GS_INLINE void gs_v32_unpacklo_u32_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b; uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po,      wasm_i32x4_shuffle(wasm_v128_load(pa),      wasm_v128_load(pb),      0, 4, 1, 5));
+    wasm_v128_store(po + 16, wasm_i32x4_shuffle(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16), 0, 4, 1, 5));
+}
+static GS_INLINE void gs_v32_unpackhi_u32_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b; uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po,      wasm_i32x4_shuffle(wasm_v128_load(pa),      wasm_v128_load(pb),      2, 6, 3, 7));
+    wasm_v128_store(po + 16, wasm_i32x4_shuffle(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16), 2, 6, 3, 7));
+}
+static GS_INLINE void gs_v32_unpacklo_u64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b; uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po,      wasm_i64x2_shuffle(wasm_v128_load(pa),      wasm_v128_load(pb),      0, 2));
+    wasm_v128_store(po + 16, wasm_i64x2_shuffle(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16), 0, 2));
+}
+static GS_INLINE void gs_v32_unpackhi_u64_hw(const void *a, const void *b, void *out) {
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b; uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po,      wasm_i64x2_shuffle(wasm_v128_load(pa),      wasm_v128_load(pb),      1, 3));
+    wasm_v128_store(po + 16, wasm_i64x2_shuffle(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16), 1, 3));
+}
+static GS_INLINE void gs_v32_perm2x128_lo_hw(const void *a, const void *b, void *out) {
+    v128_t v0 = wasm_v128_load(a), v1 = wasm_v128_load(b);
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, v0);
+    wasm_v128_store(po + 16, v1);
+}
+static GS_INLINE void gs_v32_perm2x128_hi_hw(const void *a, const void *b, void *out) {
+    v128_t v0 = wasm_v128_load((const uint8_t *)a + 16), v1 = wasm_v128_load((const uint8_t *)b + 16);
+    uint8_t *po = (uint8_t *)out;
+    wasm_v128_store(po, v0);
+    wasm_v128_store(po + 16, v1);
+}
+static GS_INLINE void gs_v32_rotr_u32_hw(const void *a, int64_t rbits, void *out) {
+    uint32_t s = (uint32_t)rbits & 31u;
+    if (s == 0u) { memcpy(out, a, 32); return; }
+    const uint8_t *pa = (const uint8_t *)a; uint8_t *po = (uint8_t *)out;
+    v128_t v0 = wasm_v128_load(pa), v1 = wasm_v128_load(pa + 16);
+    wasm_v128_store(po,      wasm_v128_or(wasm_u32x4_shr(v0, s), wasm_i32x4_shl(v0, 32u - s)));
+    wasm_v128_store(po + 16, wasm_v128_or(wasm_u32x4_shr(v1, s), wasm_i32x4_shl(v1, 32u - s)));
+}
+static GS_INLINE void gs_v16_rotr_u32_hw(const void *a, int64_t rbits, void *out) {
+    uint32_t s = (uint32_t)rbits & 31u;
+    if (s == 0u) { memcpy(out, a, 16); return; }
+    v128_t v = wasm_v128_load(a);
+    wasm_v128_store(out, wasm_v128_or(wasm_u32x4_shr(v, s), wasm_i32x4_shl(v, 32u - s)));
 }
 static GS_INLINE void gs_v32_pmovzxbd_hw(const void *src8, void *out) {
     uint64_t raw = 0;
@@ -8204,7 +8358,8 @@ static GS_INLINE void gs_v32_blendv_32_hw(const void *a, const void *b, const vo
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pm = (const uint8_t *)mask;
     uint8_t *po = (uint8_t *)out;
     v128_t m0 = wasm_i32x4_shr(wasm_v128_load(pm), 31);
-    v128_t m1 = wasm_i32x4_shr(wasm_v128_load(pm + 16), 31);
+)GSRT"
+R"GSRT(    v128_t m1 = wasm_i32x4_shr(wasm_v128_load(pm + 16), 31);
     wasm_v128_store(po, wasm_v128_bitselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
     wasm_v128_store(po + 16, wasm_v128_bitselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
 }
@@ -8266,8 +8421,7 @@ static GS_INLINE void gs_v32_fma_f32_hw(const void *a, const void *b, const void
     wasm_v128_store(po + 16, wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16)), wasm_v128_load(pc + 16)));
 }
 static GS_INLINE void gs_v32_fma_f64_hw(const void *a, const void *b, const void *c, void *out) {
-)GSRT"
-R"GSRT(    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pc = (const uint8_t *)c;
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pc = (const uint8_t *)c;
     uint8_t *po = (uint8_t *)out;
     wasm_v128_store(po, wasm_f64x2_add(wasm_f64x2_mul(wasm_v128_load(pa), wasm_v128_load(pb)), wasm_v128_load(pc)));
     wasm_v128_store(po + 16, wasm_f64x2_add(wasm_f64x2_mul(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16)), wasm_v128_load(pc + 16)));
@@ -8346,6 +8500,14 @@ R"GSRT(#define gs_v16_pshufb(t, i, o) GS_SIMD_CAT(gs_v16_pshufb_, GS_SIMD_AVX2_M
 #define gs_v32_madd_i16(a, b, o) GS_SIMD_CAT(gs_v32_madd_i16_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_maddubs_u8_i8(a, b, o) GS_SIMD_CAT(gs_v32_maddubs_u8_i8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_sign_i8(a, b, o) GS_SIMD_CAT(gs_v32_sign_i8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_unpacklo_u32(a, b, o) GS_SIMD_CAT(gs_v32_unpacklo_u32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_unpackhi_u32(a, b, o) GS_SIMD_CAT(gs_v32_unpackhi_u32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_unpacklo_u64(a, b, o) GS_SIMD_CAT(gs_v32_unpacklo_u64_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_unpackhi_u64(a, b, o) GS_SIMD_CAT(gs_v32_unpackhi_u64_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_perm2x128_lo(a, b, o) GS_SIMD_CAT(gs_v32_perm2x128_lo_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_perm2x128_hi(a, b, o) GS_SIMD_CAT(gs_v32_perm2x128_hi_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_rotr_u32(a, r, o) GS_SIMD_CAT(gs_v32_rotr_u32_, GS_SIMD_AVX2_MODE)((a), (r), (o))
+#define gs_v16_rotr_u32(a, r, o) GS_SIMD_CAT(gs_v16_rotr_u32_, GS_SIMD_AVX2_MODE)((a), (r), (o))
 )GSRT"
     ) },
     { "runtime_os.h", string_view(

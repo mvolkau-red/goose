@@ -86,28 +86,33 @@ inline fn emit_fixed_match(bw: compress_core::BitWriter&, out: u8[>..]&, mlen: i
     if dex > 0 { compress_core::bw_put(bw, out, (mdist - DIST_BASE[di]) as! u64, dex); }
 }
 
-// Compresses `src` into raw RFC 1951 DEFLATE (LZ77 + fixed Huffman, falling back to stored blocks if smaller).
-fn deflate_compress(src: const u8[:], out: u8[>..]&) {
-    let start = out.len;
-    var bw = compress_core::BitWriter {};
-    compress_core::bw_put(bw, out, 1, 1); // BFINAL = 1
-    compress_core::bw_put(bw, out, 1, 2); // BTYPE = 01 (fixed Huffman)
+// Reusable compressor workspace (avoids per-call 32 KiB `htab` stack zero-init).
+struct GzipWorkspace {
+    htab: i32[8192],
+    bw:   compress_core::BitWriter,
+}
 
-    var htab: i32[8192] = [-1; 8192];
+// Compresses `src` into raw RFC 1951 DEFLATE using reusable `ws` (LZ77 + fixed Huffman, stored fallback).
+fn deflate_compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
+    let start = out.len;
+    ws.bw = compress_core::BitWriter {};
+    compress_core::bw_put(ws.bw, out, 1, 1); // BFINAL = 1
+    compress_core::bw_put(ws.bw, out, 1, 2); // BTYPE = 01 (fixed Huffman)
+
     let n = src.len;
+    let hlen: i64 = if n <= 2048 { 1024 } else if n <= 16384 { 4096 } else { 8192 };
+    let hshift: u32 = if hlen == 1024 { 22 } else if hlen == 4096 { 20 } else { 19 };
+    for i in 0..hlen { ws.htab[i] = -1; }
     var ip: i64 = 0;
+    var anchor: i64 = 0;
     while ip < n {
         var best_len:  i64 = 0;
         var best_dist: i64 = 0;
         if ip + 4 <= n {
             let v = load_le32(src, ip) as! u32;
-            let h = compress_core::hash4(v, 19);
-            if ip + 5 <= n {
-                let nh = compress_core::hash4(load_le32(src, ip + 1) as! u32, 19);
-                prefetch_read(htab[nh], 3);
-            }
-            let ref_i = htab[h] as i64;
-            htab[h] = ip as! i32;
+            let h = compress_core::hash4(v, hshift);
+            let ref_i = ws.htab[h] as i64;
+            ws.htab[h] = ip as! i32;
             if ref_i >= 0 && ip - ref_i <= 32768 && ip - ref_i > 0 && (load_le32(src, ref_i) as! u32) == v {
                 let lim = min(n - ip, 258);
                 best_len = 4 + compress_core::match_len_fast(src, ref_i + 4, ip + 4, lim - 4);
@@ -115,20 +120,24 @@ fn deflate_compress(src: const u8[:], out: u8[>..]&) {
             }
         }
         if best_len >= 4 {
-            emit_fixed_match(bw, out, best_len, best_dist);
+            emit_fixed_match(ws.bw, out, best_len, best_dist);
             if ip + 2 < n && ip + best_len + 4 <= n {
-                let h1 = compress_core::hash4(load_le32(src, ip + 1) as! u32, 19);
-                htab[h1] = (ip + 1) as! i32;
+                let h1 = compress_core::hash4(load_le32(src, ip + 1) as! u32, hshift);
+                ws.htab[h1] = (ip + 1) as! i32;
             }
             ip += best_len;
+            anchor = ip;
         } else {
-            let s = src[ip] as i64;
-            compress_core::bw_put(bw, out, FIXED_LIT_CODE[s], FIXED_LIT_LEN[s]);
-            ip += 1;
+            let step = min(1 + ((ip - anchor) >> 6), n - ip);
+            for k in 0..step {
+                let s = src[ip + k] as i64;
+                compress_core::bw_put(ws.bw, out, FIXED_LIT_CODE[s], FIXED_LIT_LEN[s]);
+            }
+            ip += step;
         }
     }
-    compress_core::bw_put(bw, out, FIXED_LIT_CODE[256], FIXED_LIT_LEN[256]); // EOB
-    compress_core::bw_flush_all(bw, out);
+    compress_core::bw_put(ws.bw, out, FIXED_LIT_CODE[256], FIXED_LIT_LEN[256]); // EOB
+    compress_core::bw_flush_all(ws.bw, out);
 
     // If fixed Huffman expanded incompressible data, emit raw stored blocks instead.
     let stored_size = n + ((n / 65535) + 1) * 5;
@@ -152,17 +161,29 @@ fn deflate_compress(src: const u8[:], out: u8[>..]&) {
     }
 }
 
-// Wraps `deflate_compress` in an RFC 1952 GZIP frame (header + CRC32 + ISIZE).
-fn compress(src: const u8[:], out: u8[>..]&) {
+// Compresses `src` into raw RFC 1951 DEFLATE (LZ77 + fixed Huffman, falling back to stored blocks if smaller).
+fn deflate_compress(src: const u8[:], out: u8[>..]&) {
+    var ws = GzipWorkspace { .. };
+    deflate_compress_with(ws, src, out);
+}
+
+// Wraps `deflate_compress_with` in an RFC 1952 GZIP frame using reusable `ws`.
+fn compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
     let hdr: u8[10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255];
     out.append(hdr[..]);
-    deflate_compress(src, out);
+    deflate_compress_with(ws, src, out);
     let c = crc32::checksum(src);
     let sz = (src.len as! u32);
     var tr: u8[8] = [0; 8];
     store_le32(tr[..], 0, c);
     store_le32(tr[..], 4, sz);
     out.append(tr[..]);
+}
+
+// Wraps `deflate_compress` in an RFC 1952 GZIP frame (header + CRC32 + ISIZE).
+fn compress(src: const u8[:], out: u8[>..]&) {
+    var ws = GzipWorkspace { .. };
+    compress_with(ws, src, out);
 }
 
 // ---- Persistent Sliding-Window Streaming GZIP Encoder (`SYNC_FLUSH` for SSE) ----
@@ -222,6 +243,7 @@ fn gzip_stream_push_flush(s: GzipStream&, chunk: const u8[:], out: u8[>..]&) {
         compress_core::bw_put(s.bw, out, 1, 2);
         let end = base + take;
         var ip = base;
+        var anchor = base;
         while ip < end {
             var best_len:  i64 = 0;
             var best_dist: i64 = 0;
@@ -239,10 +261,14 @@ fn gzip_stream_push_flush(s: GzipStream&, chunk: const u8[:], out: u8[>..]&) {
             if best_len >= 4 {
                 emit_fixed_match(s.bw, out, best_len, best_dist);
                 ip += best_len;
+                anchor = ip;
             } else {
-                let sym = s.win[ip] as i64;
-                compress_core::bw_put(s.bw, out, FIXED_LIT_CODE[sym], FIXED_LIT_LEN[sym]);
-                ip += 1;
+                let step = min(1 + ((ip - anchor) >> 6), end - ip);
+                for k in 0..step {
+                    let sym = s.win[ip + k] as i64;
+                    compress_core::bw_put(s.bw, out, FIXED_LIT_CODE[sym], FIXED_LIT_LEN[sym]);
+                }
+                ip += step;
             }
         }
         compress_core::bw_put(s.bw, out, FIXED_LIT_CODE[256], FIXED_LIT_LEN[256]);
@@ -488,6 +514,39 @@ fn huff_decode_safe(ht: const HuffTable&, br: BitReader&, src: const u8[:]) -> i
     return se >> 8, true;
 }
 
+pure fn build_fix_lit_table() -> HuffTable {
+    var ht = HuffTable { prim: [0; 2048], sub: [0; 512] };
+    for s in 0..288 {
+        let code = FIXED_LIT_CODE[s] as i64;
+        let l = FIXED_LIT_LEN[s] as i64;
+        let step: i64 = 1 << (l as! u64);
+        let entry = ((s as! u32) << 8) | (l as! u32);
+        var idx = code;
+        while idx < FAST_SIZE {
+            ht.prim[idx] = entry;
+            idx += step;
+        }
+    }
+    return ht;
+}
+
+pure fn build_fix_dist_table() -> HuffTable {
+    var ht = HuffTable { prim: [0; 2048], sub: [0; 512] };
+    for d in 0..30 {
+        let code = DIST_REV5[d] as i64;
+        let entry = ((d as! u32) << 8) | 5;
+        var idx = code;
+        while idx < FAST_SIZE {
+            ht.prim[idx] = entry;
+            idx += 32;
+        }
+    }
+    return ht;
+}
+
+let FIX_LIT_TABLE:  HuffTable = gzip::build_fix_lit_table();
+let FIX_DIST_TABLE: HuffTable = gzip::build_fix_dist_table();
+
 // Stateful pull-iterator decompressor with zero-`memset` 32 KiB + 128 KiB rolling window.
 struct GzipDec {
     br:         BitReader,
@@ -495,31 +554,15 @@ struct GzipDec {
     bfinal:     i64       = 0,
     is_gzip:    bool      = false,
     use_dyn:    bool      = false,
-    fix_ready:  bool      = false,
     crc:        u32       = 0,
     total_out:  i64       = 0,
     max_out:    i64       = 67108864,
     stored_rem: i64       = 0,
     win_len:    i64       = 0,
     op:         i64       = 0,
-    fix_lit:    HuffTable,
-    fix_dist:   HuffTable,
     dyn_lit:    HuffTable,
     dyn_dist:   HuffTable,
     buf:        u8[164160],
-}
-
-fn ensure_fixed_tables(d: GzipDec&) {
-    if d.fix_ready { return; }
-    var ll: u8[288] = [0; 288];
-    for i in 0..144 { ll[i] = 8; }
-    for i in 144..256 { ll[i] = 9; }
-    for i in 256..280 { ll[i] = 7; }
-    for i in 280..288 { ll[i] = 8; }
-    var dl: u8[30] = [5; 30];
-    let _ = huff_build(d.fix_lit, ll[..], 288);
-    let _ = huff_build(d.fix_dist, dl[..], 30);
-    d.fix_ready = true;
 }
 
 fn deflate_dec_init(d: GzipDec&, start_pos: i64 = 0, max_out: i64 = 67108864) {
@@ -784,7 +827,6 @@ fn gzip_dec_next(d: GzipDec&, src: const u8[:]) -> i64, i64, i64 {
                 d.stored_rem = blen;
                 d.mode = 2;
             } else if btype == 1 {
-                ensure_fixed_tables(d);
                 d.use_dyn = false;
                 d.mode = 1;
             } else if btype == 2 {
@@ -818,7 +860,7 @@ fn gzip_dec_next(d: GzipDec&, src: const u8[:]) -> i64, i64, i64 {
             let rc = if d.use_dyn {
                 inflate_huff_chunk(d, src, d.dyn_lit, d.dyn_dist, op_limit)
             } else {
-                inflate_huff_chunk(d, src, d.fix_lit, d.fix_dist, op_limit)
+                inflate_huff_chunk(d, src, FIX_LIT_TABLE, FIX_DIST_TABLE, op_limit)
             };
             if rc < 0 { d.mode = -1; return 0, 0, -1; }
             if rc == 2 {

@@ -318,17 +318,17 @@ fn emit_meta_len(bw: compress_core::BitWriter&, out: u8[>..]&, mlen: i64) {
 }
 
 // Encodes one Brotli meta-block `win[base..end]` (`1 <= end - base <= 65536`) using persistent
-// `htab` & `dist_ring` over `win[0..end]` (`max_dist <= max_back`).
+// `htab`, reusable `cmds` scratch, & `dist_ring` over `win[0..end]` (`max_dist <= max_back`).
 fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[:], base: i64, end: i64,
                     htab: i32[:], hshift: u32, max_back: i64, dist_ring: i64[:], ring_idx: i64&,
-                    is_last: bool) {
+                    cmds: BrCmd[>..]&, is_last: bool) {
     let n = end - base;
     if n <= 0 { return; }
 
     var lit_freq:  u32[256] = [0; 256];
     var cmd_freq:  u32[704] = [0; 704];
     var dist_freq: u32[64]  = [0; 64];
-    var cmds: BrCmd[>..] = [];
+    cmds.clear();
 
     // Save ring state in case we fall back to uncompressed meta-block.
     let save_r0 = dist_ring[0];
@@ -345,10 +345,6 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
     while ip <= lim_end {
         let v = load_le32(win, ip) as! u32;
         let h = compress_core::hash4(v, hshift);
-        if ip + 1 <= lim_end {
-            let nh = compress_core::hash4(load_le32(win, ip + 1) as! u32, hshift);
-            prefetch_read(htab[nh], 3);
-        }
         let ref_i = htab[h] as i64;
         htab[h] = ip as! i32;
         let dist = ip - ref_i;
@@ -422,7 +418,7 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
             ip += mlen;
             anchor = ip;
         } else {
-            ip += 1;
+            ip += 1 + ((ip - anchor) >> 6);
         }
     }
 
@@ -449,17 +445,40 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
         });
     }
 
-    // If essentially incompressible (very small match savings on small/random block), emit uncompressed.
-    if !is_last && match_bytes < (n >> 4) && cmds.len <= 2 && n < 256 {
+    // Emit uncompressed meta-block when incompressible (low match ratio AND high literal entropy).
+    // Guarded against skewed low-entropy literals so 2-symbol or ASCII-skewed blocks still Huffman-compress!
+    var use_uncomp = false;
+    if match_bytes < (n >> 4) {
+        if cmds.len <= 2 && n < 256 {
+            use_uncomp = true;
+        } else if match_bytes < (n >> 5) && n >= 256 {
+            var unique_lits: i64 = 0;
+            var max_f: u32 = 0;
+            for s in 0..256 {
+                let f = lit_freq[s];
+                if f > 0 {
+                    unique_lits += 1;
+                    if f > max_f { max_f = f; }
+                }
+            }
+            if unique_lits >= 192 && max_f < (n >> 4) {
+                use_uncomp = true;
+            }
+        }
+    }
+    if use_uncomp {
         dist_ring[0] = save_r0;
         dist_ring[1] = save_r1;
         dist_ring[2] = save_r2;
         dist_ring[3] = save_r3;
         ring_idx = save_ri;
-        compress_core::bw_put(bw, out, 0, 1); // ISLAST = 0
+        compress_core::bw_put(bw, out, 0, 1); // ISLAST = 0 (RFC 7932 §9.2 forbids ISUNCOMPRESSED on ISLAST=1)
         emit_meta_len(bw, out, n);
         compress_core::bw_put(bw, out, 1, 1); // ISUNCOMPRESSED = 1
         compress_core::bw_put_aligned_bytes(bw, out, win[base..end]);
+        if is_last {
+            compress_core::bw_put(bw, out, 3, 2); // ISLAST = 1, ISLASTEMPTY = 1
+        }
         return;
     }
 
@@ -484,6 +503,12 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
     emit_prefix_tree(bw, out, cmd_freq[..], 704, 10, cmd_lens[..], cmd_codes[..]);
     emit_prefix_tree(bw, out, dist_freq[..], 64, 6, dist_lens[..], dist_codes[..]);
 
+    // Pack literal code + length into one L1D-hot `u32[256]` (`(code << 8) | len`).
+    var lit_pack: u32[256] = [0; 256];
+    for s in 0..256 {
+        lit_pack[s] = ((lit_codes[s] as u32) << 8) | lit_lens[s];
+    }
+
     // Emit command stream!
     for c in cmds {
         let cs = c.cmd_sym as i64;
@@ -503,30 +528,30 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
         while k + 4 <= le {
             if bw.nb >= 8 { compress_core::bw_drain_bytes(bw, out); }
             if bw.nb <= 4 {
-                let b0 = win[k] as i64;
-                let b1 = win[k + 1] as i64;
-                let b2 = win[k + 2] as i64;
-                let b3 = win[k + 3] as i64;
+                let p0 = lit_pack[win[k] as i64];
+                let p1 = lit_pack[win[k + 1] as i64];
+                let p2 = lit_pack[win[k + 2] as i64];
+                let p3 = lit_pack[win[k + 3] as i64];
                 var bits = bw.bits;
                 var nb = bw.nb;
-                bits |= (lit_codes[b0] as u64) << (nb as! u64); nb += lit_lens[b0];
-                bits |= (lit_codes[b1] as u64) << (nb as! u64); nb += lit_lens[b1];
-                bits |= (lit_codes[b2] as u64) << (nb as! u64); nb += lit_lens[b2];
-                bits |= (lit_codes[b3] as u64) << (nb as! u64); nb += lit_lens[b3];
+                bits |= ((p0 >> 8) as u64) << (nb as! u64); nb += p0 & 0xFF;
+                bits |= ((p1 >> 8) as u64) << (nb as! u64); nb += p1 & 0xFF;
+                bits |= ((p2 >> 8) as u64) << (nb as! u64); nb += p2 & 0xFF;
+                bits |= ((p3 >> 8) as u64) << (nb as! u64); nb += p3 & 0xFF;
                 bw.bits = bits;
                 bw.nb = nb;
                 if bw.nb >= 32 { compress_core::bw_drain_bytes(bw, out); }
                 k += 4;
             } else {
                 // `bw.nb` is 5..7: 3 literals * 15b <= 45b, 7 + 45 = 52 < 64.
-                let b0 = win[k] as i64;
-                let b1 = win[k + 1] as i64;
-                let b2 = win[k + 2] as i64;
+                let p0 = lit_pack[win[k] as i64];
+                let p1 = lit_pack[win[k + 1] as i64];
+                let p2 = lit_pack[win[k + 2] as i64];
                 var bits = bw.bits;
                 var nb = bw.nb;
-                bits |= (lit_codes[b0] as u64) << (nb as! u64); nb += lit_lens[b0];
-                bits |= (lit_codes[b1] as u64) << (nb as! u64); nb += lit_lens[b1];
-                bits |= (lit_codes[b2] as u64) << (nb as! u64); nb += lit_lens[b2];
+                bits |= ((p0 >> 8) as u64) << (nb as! u64); nb += p0 & 0xFF;
+                bits |= ((p1 >> 8) as u64) << (nb as! u64); nb += p1 & 0xFF;
+                bits |= ((p2 >> 8) as u64) << (nb as! u64); nb += p2 & 0xFF;
                 bw.bits = bits;
                 bw.nb = nb;
                 if bw.nb >= 32 { compress_core::bw_drain_bytes(bw, out); }
@@ -534,8 +559,8 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
             }
         }
         while k < le {
-            let b = win[k] as i64;
-            compress_core::bw_put(bw, out, lit_codes[b], lit_lens[b]);
+            let p = lit_pack[win[k] as i64];
+            compress_core::bw_put(bw, out, p >> 8, p & 0xFF);
             k += 1;
         }
         if c.dist_code != 255 {
@@ -548,7 +573,13 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
     }
 }
 
-// ---- Persistent 64 KiB Sliding-Window `BrotliStream` (~80 KiB total RAM for Safari/HTTP SSE!) ----
+// ---- Reusable One-Shot Workspace & Persistent 64 KiB Sliding-Window `BrotliStream` ----
+
+root struct BrotliWorkspace {
+    htab: i32[16384],
+    cmds: BrCmd[>..] = [],
+    bw:   compress_core::BitWriter,
+}
 
 struct BrotliStream {
     win_len:   i64 = 0,
@@ -582,6 +613,7 @@ fn brotli_stream_push_flush(s: BrotliStream&, chunk: const u8[:], out: u8[>..]&)
     if !s.started { brotli_stream_init(s, out); }
     if chunk.len == 0 { return; }
 
+    var cmds: BrCmd[>..] = [];
     var off: i64 = 0;
     while off < chunk.len {
         let take = min(chunk.len - off, 65536);
@@ -599,7 +631,7 @@ fn brotli_stream_push_flush(s: BrotliStream&, chunk: const u8[:], out: u8[>..]&)
         s.win[base..base + take].copy_from(chunk[off..off + take]);
         s.win_len = base + take;
         encode_metablock(s.bw, out, s.win[..], base, base + take, s.htab[..], 20, 65520,
-                         s.dist_ring[..], s.ring_idx, false);
+                         s.dist_ring[..], s.ring_idx, cmds, false);
         off += take;
     }
 
@@ -617,18 +649,19 @@ fn brotli_stream_finish(s: BrotliStream&, out: u8[>..]&) {
     s.started = false;
 }
 
-// One-shot RFC 7932 Brotli compressor (WBITS=18 = 256 KiB sliding window, zero static-dict bloat).
-fn compress(src: const u8[:], out: u8[>..]&) {
-    var bw = compress_core::BitWriter {};
+// One-shot RFC 7932 Brotli compressor using a reusable `BrotliWorkspace` (sized `htab`, zero per-call alloc).
+fn compress_with(ws: BrotliWorkspace&, src: const u8[:], out: u8[>..]&) {
+    ws.bw = compress_core::BitWriter {};
     // RFC 7932 §9.1: WBITS = 18 is 4 bits: bit 0 = 1, bits 1..3 = 001 -> value 3.
-    compress_core::bw_put(bw, out, 3, 4);
+    compress_core::bw_put(ws.bw, out, 3, 4);
     if src.len == 0 {
-        compress_core::bw_put(bw, out, 3, 2); // ISLAST=1, ISLASTEMPTY=1
-        compress_core::bw_flush_all(bw, out);
+        compress_core::bw_put(ws.bw, out, 3, 2); // ISLAST=1, ISLASTEMPTY=1
+        compress_core::bw_flush_all(ws.bw, out);
         return;
     }
-
-    var htab: i32[16384] = [-1; 16384];
+    let hlen: i64 = if src.len <= 2048 { 1024 } else if src.len <= 16384 { 4096 } else { 16384 };
+    let hshift: u32 = if hlen == 1024 { 22 } else if hlen == 4096 { 20 } else { 18 };
+    for i in 0..hlen { ws.htab[i] = -1; }
     var dist_ring: i64[4] = [16, 15, 11, 4];
     var ring_idx: i64 = 3;
     let max_back: i64 = 262128; // (1 << 18) - 16
@@ -636,9 +669,15 @@ fn compress(src: const u8[:], out: u8[>..]&) {
     while pos < src.len {
         let take = min(src.len - pos, 65536);
         let is_last = pos + take >= src.len;
-        encode_metablock(bw, out, src, pos, pos + take, htab[..], 18, max_back,
-                         dist_ring[..], ring_idx, is_last);
+        encode_metablock(ws.bw, out, src, pos, pos + take, ws.htab[..hlen], hshift, max_back,
+                         dist_ring[..], ring_idx, ws.cmds, is_last);
         pos += take;
     }
-    compress_core::bw_flush_all(bw, out);
+    compress_core::bw_flush_all(ws.bw, out);
+}
+
+// One-shot RFC 7932 Brotli compressor (WBITS=18 = 256 KiB sliding window, zero static-dict bloat).
+fn compress(src: const u8[:], out: u8[>..]&) {
+    var ws = BrotliWorkspace { .. };
+    compress_with(ws, src, out);
 }

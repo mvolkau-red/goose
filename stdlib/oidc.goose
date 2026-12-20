@@ -1415,25 +1415,70 @@ pure fn acr_level_from_str(acr: const u8[:]) -> u8 {
     return 0;
 }
 
+// Stack key builder (`u8[80]`/`u8[144]`) eliminating per-request heap allocations on BFF/revocation hot paths.
+inline fn fmt_stack_key(dst: u8[:], prefix: const u8[:], suffix: const u8[:]) -> i64 {
+    let n = prefix.len + suffix.len;
+    if n > dst.len { return -1; }
+    dst[0..prefix.len].copy_from(prefix);
+    dst[prefix.len..n].copy_from(suffix);
+    return n;
+}
+
 // Shared fail-closed revocation check (`rev_idpsid:<idp_sid>` and timestamped `rev_sub:<sub>`).
-// Tokens/sessions with `iat_sec <= rev_ts` are revoked; fresh post-logout logins (`iat_sec > rev_ts`) succeed!
+// Uses zero-copy `kv_get_view` on warm-RAM hits (falls back to `kv_get` when cold segments exist).
+// Optional crash-safe `rev_count`: pass `0` ONLY when caller tracks durable revocation count == 0;
+// default `-1` unconditionally checks both KV keys.
 fn is_revoked<D>(rev_kv: gfork_kv::GforkKV&, rev_core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
-                 idp_sid: const u8[:], sub: const u8[:], iat_sec: i64) -> bool {
+                 idp_sid: const u8[:], sub: const u8[:], iat_sec: i64, rev_count: i64 = -1) -> bool {
+    if rev_count == 0 { return false; }
+    let has_cold = rev_core.cold_segs.len > 0;
     if idp_sid.len > 0 {
-        let kr = str("rev_idpsid:", idp_sid);
-        var tmp: u8[>..] = [];
-        let rf, rok = gfork_kv::kv_get(rev_kv, rev_core, dev, s, kr[..], tmp);
-        if !rok || rf { return true; }
+        var kbuf: u8[80] = [0; 80];
+        let klen = fmt_stack_key(kbuf[..], "rev_idpsid:", idp_sid);
+        if klen >= 0 {
+            let _, vf = gfork_kv::kv_get_view(rev_kv, kbuf[..klen]);
+            if vf { return true; }
+            if has_cold {
+                var tmp: u8[>..] = [];
+                let rf, rok = gfork_kv::kv_get(rev_kv, rev_core, dev, s, kbuf[..klen], tmp);
+                if !rok || rf { return true; }
+            }
+        } else {
+            let kr = str("rev_idpsid:", idp_sid);
+            var tmp: u8[>..] = [];
+            let rf, rok = gfork_kv::kv_get(rev_kv, rev_core, dev, s, kr[..], tmp);
+            if !rok || rf { return true; }
+        }
     }
     if sub.len > 0 {
-        let krs = str("rev_sub:", sub);
-        var tmp2: u8[>..] = [];
-        let rf2, rok2 = gfork_kv::kv_get(rev_kv, rev_core, dev, s, krs[..], tmp2);
-        if !rok2 { return true; }
-        if rf2 {
-            if tmp2.len < 8 { return true; } // Fail-closed on legacy/corrupt tombstone
-            let rev_ts = binary::u64le(tmp2[..], 0) as! i64;
-            if iat_sec <= rev_ts { return true; }
+        var kbuf2: u8[144] = [0; 144];
+        let klen2 = fmt_stack_key(kbuf2[..], "rev_sub:", sub);
+        if klen2 >= 0 {
+            let vw, vf = gfork_kv::kv_get_view(rev_kv, kbuf2[..klen2]);
+            if vf {
+                if vw.len < 8 { return true; }
+                let rev_ts = binary::u64le(vw, 0) as! i64;
+                if iat_sec <= rev_ts { return true; }
+            } else if has_cold {
+                var tmp2: u8[>..] = [];
+                let rf2, rok2 = gfork_kv::kv_get(rev_kv, rev_core, dev, s, kbuf2[..klen2], tmp2);
+                if !rok2 { return true; }
+                if rf2 {
+                    if tmp2.len < 8 { return true; }
+                    let rev_ts = binary::u64le(tmp2[..], 0) as! i64;
+                    if iat_sec <= rev_ts { return true; }
+                }
+            }
+        } else {
+            let krs = str("rev_sub:", sub);
+            var tmp2: u8[>..] = [];
+            let rf2, rok2 = gfork_kv::kv_get(rev_kv, rev_core, dev, s, krs[..], tmp2);
+            if !rok2 { return true; }
+            if rf2 {
+                if tmp2.len < 8 { return true; }
+                let rev_ts = binary::u64le(tmp2[..], 0) as! i64;
+                if iat_sec <= rev_ts { return true; }
+            }
         }
     }
     return false;
@@ -1495,30 +1540,52 @@ fn bff_mint_session<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev
     return dec.viewer, true;
 }
 
-// Hot-path BFF session lookup (`10–30 ns` Warm-RAM `GforkKV` read, 0 asymmetric crypto!):
+// Inline zero-alloc family record check matching `(expected_gen, expected_sid)` with `!revoked`.
+pure inline fn family_rec_matches(raw: const u8[:], expected_gen: u64, expected_sid: const u8[:]) -> bool {
+    if raw.len < 15 || binary::u32le(raw, 0) != FAM_REC_MAGIC { return false; }
+    if raw[12] != 0 { return false; } // revoked!
+    if binary::u64le(raw, 4) != expected_gen { return false; }
+    let sl = binary::u16le(raw, 13) as i64;
+    if 15 + sl != raw.len { return false; }
+    return raw[15..] == expected_sid;
+}
+
+// Hot-path BFF session lookup (0 heap allocs on warm-RAM `GforkKV` hit, 0 asymmetric crypto!):
 // Verifies session existence, expiry (`WallSec`), active-sid family match, `rev_idpsid`, and `rev_sub`!
 fn bff_verify_session<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
-                         sid: const u8[:], now_wall: time::WallSec) -> VerifiedViewer, bool {
+                         sid: const u8[:], now_wall: time::WallSec, rev_count: i64 = -1) -> VerifiedViewer, bool {
     if !is_safe_sid_token(sid) { return VerifiedViewer {}, false; }
-    let k_sid = str("sid:", sid);
-    var raw: u8[>..] = [];
-    let found, gok = gfork_kv::kv_get(kv, core, dev, s, k_sid[..], raw);
-    if !gok || !found { return VerifiedViewer {}, false; }
+    var ks_buf: u8[80] = [0; 80];
+    let ks_len = fmt_stack_key(ks_buf[..], "sid:", sid);
+    if ks_len < 0 { return VerifiedViewer {}, false; }
+
     var dec = DecodedSession {};
-    if !decode_session_rec(raw[..], sid, dec) { return VerifiedViewer {}, false; }
-    if dec.revoked || time::wall_expired(dec.viewer.exp, now_wall) { return VerifiedViewer {}, false; }
-    let k_fam = str("fam:", dec.fam_id[..dec.fam_len]);
-    var fraw: u8[>..] = [];
-    let ffound, fgok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], fraw);
-    if !fgok || !ffound { return VerifiedViewer {}, false; }
-    var fgen: u64 = 0;
-    var frev = false;
-    var fsid: u8[>..] = [];
-    if !decode_family_rec(fraw[..], fgen, frev, fsid) || frev ||
-       fgen != dec.generation || fsid[..] != sid {
-        return VerifiedViewer {}, false;
+    let sview, sv_found = gfork_kv::kv_get_view(kv, ks_buf[..ks_len]);
+    if sv_found {
+        if !decode_session_rec(sview, sid, dec) { return VerifiedViewer {}, false; }
+    } else {
+        if core.cold_segs.len == 0 { return VerifiedViewer {}, false; }
+        var raw: u8[>..] = [];
+        let found, gok = gfork_kv::kv_get(kv, core, dev, s, ks_buf[..ks_len], raw);
+        if !gok || !found || !decode_session_rec(raw[..], sid, dec) { return VerifiedViewer {}, false; }
     }
-    if is_revoked(kv, core, dev, s, dec.idp_sid[..dec.idp_sid_len], viewer_sub(dec.viewer), dec.iat_sec) {
+    if dec.revoked || time::wall_expired(dec.viewer.exp, now_wall) { return VerifiedViewer {}, false; }
+
+    var kf_buf: u8[80] = [0; 80];
+    let kf_len = fmt_stack_key(kf_buf[..], "fam:", dec.fam_id[..dec.fam_len]);
+    if kf_len < 0 { return VerifiedViewer {}, false; }
+    let fview, fv_found = gfork_kv::kv_get_view(kv, kf_buf[..kf_len]);
+    if fv_found {
+        if !family_rec_matches(fview, dec.generation, sid) { return VerifiedViewer {}, false; }
+    } else {
+        if core.cold_segs.len == 0 { return VerifiedViewer {}, false; }
+        var fraw: u8[>..] = [];
+        let ffound, fgok = gfork_kv::kv_get(kv, core, dev, s, kf_buf[..kf_len], fraw);
+        if !fgok || !ffound || !family_rec_matches(fraw[..], dec.generation, sid) {
+            return VerifiedViewer {}, false;
+        }
+    }
+    if is_revoked(kv, core, dev, s, dec.idp_sid[..dec.idp_sid_len], viewer_sub(dec.viewer), dec.iat_sec, rev_count) {
         return VerifiedViewer {}, false;
     }
     return dec.viewer, true;

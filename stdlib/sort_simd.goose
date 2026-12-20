@@ -498,9 +498,11 @@ fn topk_desc<T>(src: const T[:], k: i64, out: T[>..]&) {
             }
         }
     }
+    var top_val = out[0];
     for i in lim..src.len {
-        if src[i] > out[0] {
-            out[0] = src[i];
+        let v = src[i];
+        if v > top_val {
+            out[0] = v;
             var p: i64 = 0;
             loop {
                 let l = p * 2 + 1;
@@ -512,6 +514,7 @@ fn topk_desc<T>(src: const T[:], k: i64, out: T[>..]&) {
                 let t = out[p]; out[p] = out[sm]; out[sm] = t;
                 p = sm;
             }
+            top_val = out[0];
         }
     }
     sort(out[..]) { a, b => a > b };
@@ -537,9 +540,11 @@ fn argtopk_desc<T>(src: const T[:], k: i64, idx_out: i64[>..]&) {
             }
         }
     }
+    var top_idx = idx_out[0];
+    var top_val = src[top_idx];
     for i in lim..src.len {
-        let top = idx_out[0];
-        if src[i] > src[top] || (src[i] == src[top] && i < top) {
+        let v = src[i];
+        if v > top_val || (v == top_val && i < top_idx) {
             idx_out[0] = i;
             var p: i64 = 0;
             loop {
@@ -560,16 +565,101 @@ fn argtopk_desc<T>(src: const T[:], k: i64, idx_out: i64[>..]&) {
                 let t = idx_out[p]; idx_out[p] = idx_out[sm]; idx_out[sm] = t;
                 p = sm;
             }
+            top_idx = idx_out[0];
+            top_val = src[top_idx];
         }
     }
     sort(idx_out[..]) { a, b => src[a] > src[b] || (src[a] == src[b] && a < b) };
 }
 
-// Argsort producing sorted row indices in `idx_out` (stable on equal keys).
+// Stable 8-bit LSD radix argsort for 32-bit sortable keys (4 passes, O(N) linear time).
+fn argsort_radix_u32(skeys: const u32[:], idx_out: i64[>..]&) {
+    let n = skeys.len;
+    idx_out.resize(n, 0);
+    for i in 0..n { idx_out[i] = i; }
+    var tmp: i64[>..] = [];
+    tmp.resize(n, 0);
+    var cnt: i64[256] = [0; 256];
+    for pass in 0..4 {
+        let sh = (pass * 8) as! u32;
+        for b in 0..256 { cnt[b] = 0; }
+        for i in 0..n { cnt[((skeys[idx_out[i]] >> sh) & 255) as i64] += 1; }
+        var sum: i64 = 0;
+        var skip = false;
+        for b in 0..256 {
+            let c = cnt[b];
+            if c == n { skip = true; break; }
+            cnt[b] = sum;
+            sum += c;
+        }
+        if skip { continue; }
+        for i in 0..n {
+            let idx = idx_out[i];
+            let b = ((skeys[idx] >> sh) & 255) as i64;
+            tmp[cnt[b]] = idx;
+            cnt[b] += 1;
+        }
+        copy_from(idx_out[..], tmp[..]);
+    }
+}
+
+// Stable 8-bit LSD radix argsort for 64-bit sortable keys (8 passes with constant-byte skip, O(N)).
+fn argsort_radix_u64(skeys: const u64[:], idx_out: i64[>..]&) {
+    let n = skeys.len;
+    idx_out.resize(n, 0);
+    for i in 0..n { idx_out[i] = i; }
+    var tmp: i64[>..] = [];
+    tmp.resize(n, 0);
+    var cnt: i64[256] = [0; 256];
+    for pass in 0..8 {
+        let sh = (pass * 8) as! u64;
+        for b in 0..256 { cnt[b] = 0; }
+        for i in 0..n { cnt[((skeys[idx_out[i]] >> sh) & 255) as i64] += 1; }
+        var sum: i64 = 0;
+        var skip = false;
+        for b in 0..256 {
+            let c = cnt[b];
+            if c == n { skip = true; break; }
+            cnt[b] = sum;
+            sum += c;
+        }
+        if skip { continue; }
+        for i in 0..n {
+            let idx = idx_out[i];
+            let b = ((skeys[idx] >> sh) & 255) as i64;
+            tmp[cnt[b]] = idx;
+            cnt[b] += 1;
+        }
+        copy_from(idx_out[..], tmp[..]);
+    }
+}
+
+// Argsort producing sorted row indices in `idx_out` (stable on equal keys; O(N) LSD radix for numeric T).
 fn argsort<T>(keys: const T[:], idx_out: i64[>..]&) {
     idx_out.clear();
     let n = keys.len;
     if n == 0 { return; }
+    if n >= 256 {
+        const if is_int<T> && sizeof<T> == 4 && !is_signed<T> {
+            argsort_radix_u32(keys, idx_out);
+            return;
+        } else const if is_int<T> && sizeof<T> == 4 && is_signed<T> {
+            var sk: u32[>..] = [];
+            sk.resize(n, 0);
+            for i in 0..n { sk[i] = (keys[i] as! u32) ^ 0x80000000; }
+            argsort_radix_u32(sk[..], idx_out);
+            return;
+        } else const if is_int<T> && sizeof<T> == 8 && !is_signed<T> {
+            argsort_radix_u64(keys, idx_out);
+            return;
+        } else const if is_int<T> && sizeof<T> == 8 && is_signed<T> {
+            var sk: u64[>..] = [];
+            sk.resize(n, 0);
+            for i in 0..n { sk[i] = (keys[i] as! u64) ^ 0x8000000000000000; }
+            argsort_radix_u64(sk[..], idx_out);
+            return;
+        }
+    }
     for i in 0..n { idx_out.push(i); }
     stable_sort(idx_out[..]) { a, b => keys[a] < keys[b] };
 }

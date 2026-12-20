@@ -138,13 +138,17 @@ requires out.len >= RG_ROWS {
     assert(out.len >= m.len);
     let nw = (m.len + 63) >> 6;
     var n: i64 = 0;
-    var tmp: u32[64] = [0; 64];
     for w in 0..nw {
         let word = m.words[w];
         if word != 0 {
-            let k = vsimd::mask_to_indices_u32(word, (w << 6) as! u32, tmp[..]);
-            for j in 0..k { out[n + j] = tmp[j]; }
-            n += k;
+            if out.len - n >= 64 {
+                n += vsimd::mask_to_indices_u32_in(word, (w << 6) as! u32, out[n..]);
+            } else {
+                var tmp: u32[64] = [0; 64];
+                let k = vsimd::mask_to_indices_u32_in(word, (w << 6) as! u32, tmp[..]);
+                for j in 0..k { out[n + j] = tmp[j]; }
+                n += k;
+            }
         }
     }
     return n;
@@ -215,7 +219,7 @@ fn dict_intern(p: DictPool&, s: const u8[:]) -> i32 {
             if p.dict_count >= DICT_MAX_CAP { p.bailed = true; return -1; }
             let code = p.dict_count as! i32;
             let off = p.dict_data.len as! u32;
-            for b in s { p.dict_data.push(b); }
+            p.dict_data.append(s);
             p.dict_offs.push(p.dict_data.len as! u32);
             p.dict_count += 1;
             p.slots_hash[slot] = h;
@@ -496,9 +500,10 @@ fn decode_rle_hybrid(src: const u8[:], bw: i64, count: i64, out: u32[:]) -> bool
             written += take;
         } else {
             let groups = (h >> 1) as! i64;
-            if groups <= 0 || groups > 8192 { return false; }
+            if groups <= 0 || groups > 1048576 { return false; }
             let need_bytes = groups * bw;
             if need_bytes > src.len - pos { return false; }
+            let run_end = pos + need_bytes;
             let total_vals = groups * 8;
             let rem = count - written;
             if total_vals <= rem {
@@ -519,6 +524,7 @@ fn decode_rle_hybrid(src: const u8[:], bw: i64, count: i64, out: u32[:]) -> bool
                     written += left_rem;
                 }
             }
+            pos = run_end;
         }
     }
     return true;
@@ -878,12 +884,12 @@ fn append_str_chunk(tbl: Table&, strs: const u8[:][:], valid_mask: const u64[:] 
     if !pool.bailed {
         cm.codec = Codec.Dict;
         cm.off = tbl.u32s.len;
-        for c in codes { tbl.u32s.push(c); }
+        tbl.u32s.append(codes[..]);
         cm.dict_off = tbl.dict_offs.len;
         cm.dict_count = pool.dict_count;
         cm.str_base = tbl.dict_data.len;
-        for o in pool.dict_offs { tbl.dict_offs.push(o); }
-        for b in pool.dict_data { tbl.dict_data.push(b); }
+        tbl.dict_offs.append(pool.dict_offs[..]);
+        tbl.dict_data.append(pool.dict_data[..]);
     } else {
         cm.codec = Codec.RawVarlen;
         cm.off = tbl.str_offs.len;
@@ -892,7 +898,7 @@ fn append_str_chunk(tbl: Table&, strs: const u8[:][:], valid_mask: const u64[:] 
         tbl.str_offs.push(0);
         for i in 0..strs.len {
             if chunk_is_valid(tbl, cm, i) {
-                for b in strs[i] { tbl.str_data.push(b); }
+                tbl.str_data.append(strs[i]);
                 rel += strs[i].len as! u32;
             }
             tbl.str_offs.push(rel);
@@ -908,16 +914,20 @@ fn append_dict_str_chunk(tbl: Table&, codes: const u32[:], d_offs: const u32[:],
     var cm = init_chunk_meta(tbl, ColType.Str, codes.len, valid_mask, has_null);
     cm.codec = Codec.Dict;
     cm.off = tbl.u32s.len;
-    for i in 0..codes.len {
-        tbl.u32s.push(codes[i]);
-        if chunk_is_valid(tbl, cm, i) { cm.zone.non_null_count += 1; }
-        else { cm.zone.null_count += 1; }
+    tbl.u32s.append(codes);
+    if !has_null {
+        cm.zone.non_null_count = codes.len;
+    } else {
+        for i in 0..codes.len {
+            if chunk_is_valid(tbl, cm, i) { cm.zone.non_null_count += 1; }
+            else { cm.zone.null_count += 1; }
+        }
     }
     cm.dict_off = tbl.dict_offs.len;
     cm.dict_count = d_offs.len - 1;
     cm.str_base = tbl.dict_data.len;
-    for o in d_offs { tbl.dict_offs.push(o); }
-    for b in d_data { tbl.dict_data.push(b); }
+    tbl.dict_offs.append(d_offs);
+    tbl.dict_data.append(d_data);
     tbl.chunks.push(cm);
 }
 

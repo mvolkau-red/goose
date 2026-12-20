@@ -1,30 +1,56 @@
-// Apache Arrow IPC V5 File (`.arrow`) & Stream Zero-ETL Reader & Writer (Phase 35 / Stage 35A).
+// Apache Arrow IPC V5 File (`.arrow`) & Stream Zero-ETL Reader & Writer (Phase 35 / Phase 43A).
 // Implements exact back-to-front FlatBuffers serialization & verified reader, V5 Schema/RecordBatch/
-// Message/Footer tables, 64-byte aligned buffers, nullable validity bitmaps, UTF-8 offsets+data,
-// FixedSizeBinary(16) for U128/Dec128, and optional ZSTD BodyCompression (codec=1).
+// Message/Footer tables, 64-byte aligned buffers, nullable validity bitmaps, UTF-8/LargeUtf8/Binary,
+// I8/I16/U8/U16/I32/U32/I64/U64/F32/F64/Date32/Date64/Timestamp/Decimal128/FLB(16),
+// `>2048`-row RecordBatch morseling, ZSTD (`codec=1`) & LZ4 Frame (`codec=0`) BodyCompression,
+// and zero-copy `bytes_of` bulk writes.
 import std;
 import os;
 import binary;
 import zstd;
+import lz4;
 import gfork_columns;
 
 namespace arrow_ipc;
 
-const META_V5:      i16 = 4;
-const MSG_SCHEMA:   u8  = 1;
-const MSG_BATCH:    u8  = 3;
+const META_V5:            i16 = 4;
+const MSG_SCHEMA:         u8  = 1;
+const MSG_BATCH:          u8  = 3;
 
-const ARROW_INT:    u8  = 2;
-const ARROW_FLOAT:  u8  = 3;
-const ARROW_BINARY: u8  = 4;
-const ARROW_UTF8:   u8  = 5;
-const ARROW_BOOL:   u8  = 6;
-const ARROW_FLB:    u8  = 15;
+const ARROW_INT:          u8  = 2;
+const ARROW_FLOAT:        u8  = 3;
+const ARROW_BINARY:       u8  = 4;
+const ARROW_UTF8:         u8  = 5;
+const ARROW_BOOL:         u8  = 6;
+const ARROW_DECIMAL:      u8  = 7;
+const ARROW_DATE:         u8  = 8;
+const ARROW_TIMESTAMP:    u8  = 10;
+const ARROW_FLB:          u8  = 15;
+const ARROW_LARGE_BINARY: u8  = 19;
+const ARROW_LARGE_UTF8:   u8  = 20;
 
-const PREC_SINGLE:  i16 = 1;
-const PREC_DOUBLE:  i16 = 2;
-const COMP_ZSTD:    i8  = 1;
-const MAX_BUF_UNCOMP: i64 = 67108864; // 64 MiB untrusted buffer decompression cap
+const PREC_SINGLE:        i16 = 1;
+const PREC_DOUBLE:        i16 = 2;
+const COMP_LZ4_FRAME:     i8  = 0;
+const COMP_ZSTD:          i8  = 1;
+const MAX_BUF_UNCOMP:     i64 = 67108864; // 64 MiB untrusted buffer decompression cap
+const MAX_BATCH_ROWS:     i64 = 67108864;
+
+// Wire-type tags (side array during IPC read so `gfork_columns::ColType` stays unchanged!).
+const WT_BOOL:   u8 = 0;
+const WT_I8:     u8 = 1;
+const WT_U8:     u8 = 2;
+const WT_I16:    u8 = 3;
+const WT_U16:    u8 = 4;
+const WT_I32:    u8 = 5;
+const WT_U32:    u8 = 6;
+const WT_I64:    u8 = 7;
+const WT_U64:    u8 = 8;
+const WT_F32:    u8 = 9;
+const WT_F64:    u8 = 10;
+const WT_DEC128: u8 = 11;
+const WT_STR32:  u8 = 12;
+const WT_STR64:  u8 = 13;
 
 struct FbBuilder {
     rev: u8[>..] = [],
@@ -257,25 +283,28 @@ struct BufMeta { off: i64, len: i64 }
 struct NodeMeta { len: i64, nulls: i64 }
 struct BlockMeta { off: i64, meta_len: i32, body_len: i64 }
 
-fn push_body_buf(body: u8[>..]&, raw: const u8[:], use_zstd: bool) -> BufMeta {
-    while (body.len & 63) != 0 { body.push(0); }
+fn push_body_buf(body: u8[>..]&, raw: const u8[:], use_zstd: bool,
+                 zws: zstd::ZstdWorkspace&, comp: u8[>..]&) -> BufMeta {
+    let rem0 = body.len & 63;
+    if rem0 != 0 { body.resize(body.len + (64 - rem0), 0); }
     let off = body.len;
     if raw.len == 0 { return BufMeta { off: off, len: 0 }; }
     if use_zstd {
-        var comp: u8[>..] = [];
-        zstd::compress(raw, comp);
+        comp.clear();
+        zstd::compress_with(zws, raw, comp);
         if comp.len < raw.len {
             binary::write_i64le(body, raw.len);
-            for b in comp { body.push(b); }
+            body.append(comp[..]);
         } else {
             binary::write_i64le(body, -1);
-            for b in raw { body.push(b); }
+            body.append(raw);
         }
     } else {
-        for b in raw { body.push(b); }
+        body.append(raw);
     }
     let blen = body.len - off;
-    while (body.len & 63) != 0 { body.push(0); }
+    let rem1 = body.len & 63;
+    if rem1 != 0 { body.resize(body.len + (64 - rem1), 0); }
     return BufMeta { off: off, len: blen };
 }
 
@@ -284,9 +313,9 @@ fn emit_encapsulated_msg(out: u8[>..]&, meta_fb: const u8[:], body: const u8[:])
     let padded_meta = (meta_fb.len + 7) & ~7;
     binary::write_u32le(out, 0xFFFFFFFF);
     binary::write_u32le(out, padded_meta as! u32);
-    for b in meta_fb { out.push(b); }
-    for _ in meta_fb.len..padded_meta { out.push(0); }
-    for b in body { out.push(b); }
+    out.append(meta_fb);
+    if padded_meta > meta_fb.len { out.resize(out.len + (padded_meta - meta_fb.len), 0); }
+    if body.len > 0 { out.append(body); }
     return BlockMeta { off: start, meta_len: (8 + padded_meta) as! i32, body_len: body.len };
 }
 
@@ -302,11 +331,17 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
     var raw: u8[>..] = [];
     var offs: u8[>..] = [];
     var data: u8[>..] = [];
+    var body: u8[>..] = [];
+    var comp: u8[>..] = [];
+    var nodes: NodeMeta[>..] = [];
+    var bufs: BufMeta[>..] = [];
+    var zws = zstd::ZstdWorkspace { .. };
+
     for rg_i in 0..tbl.rg_rows.len {
         let nrows = tbl.rg_rows[rg_i];
-        var body: u8[>..] = [];
-        var nodes: NodeMeta[>..] = [];
-        var bufs: BufMeta[>..] = [];
+        body.clear();
+        nodes.clear();
+        bufs.clear();
         for ci in 0..ncols {
             let spec = tbl.schema[ci];
             let c = gfork_columns::chunk_at(tbl, rg_i, ci);
@@ -322,49 +357,38 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
                     }
                 }
             }
-            bufs.push(push_body_buf(body, val_raw[..], use_zstd));
+            bufs.push(push_body_buf(body, val_raw[..], use_zstd, zws, comp));
 
-            raw.clear();
             match spec.col_type {
                 .Bool => {
+                    raw.clear();
                     let nbytes = (nrows + 7) >> 3;
                     raw.resize(nbytes, 0);
                     for r in 0..nrows {
                         if tbl.bools[c.off + r] != 0 { raw[r >> 3] |= (1 as u8) << ((r & 7) as! u8); }
                     }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
                 },
                 .I32 => {
-                    for r in 0..nrows { binary::write_i32le(raw, tbl.i32s[c.off + r]); }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, bytes_of(tbl.i32s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .U32 => {
-                    for r in 0..nrows { binary::write_u32le(raw, tbl.u32s[c.off + r]); }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, bytes_of(tbl.u32s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .I64 => {
-                    for r in 0..nrows { binary::write_i64le(raw, tbl.i64s[c.off + r]); }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, bytes_of(tbl.i64s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .U64 => {
-                    for r in 0..nrows { binary::write_u64le(raw, tbl.u64s[c.off + r]); }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, bytes_of(tbl.u64s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .F32 => {
-                    for r in 0..nrows { binary::write_f32le(raw, tbl.f32s[c.off + r]); }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, bytes_of(tbl.f32s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .F64 => {
-                    for r in 0..nrows { binary::write_f64le(raw, tbl.f64s[c.off + r]); }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, bytes_of(tbl.f64s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .Dec128 => {
-                    var tmp16: u8[16] = [0; 16];
-                    for r in 0..nrows {
-                        u128_to_le_bytes(tmp16[..], 0, tbl.decs[c.off + r]);
-                        for b in tmp16 { raw.push(b); }
-                    }
-                    bufs.push(push_body_buf(body, raw[..], use_zstd));
+                    bufs.push(push_body_buf(body, bytes_of(tbl.decs[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .Str => {
                     offs.clear();
@@ -373,12 +397,12 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
                     for r in 0..nrows {
                         if gfork_columns::chunk_is_valid(tbl, c, r) {
                             let sv = gfork_columns::str_get(tbl, c, r);
-                            for b in sv { data.push(b); }
+                            data.append(sv);
                         }
                         binary::write_i32le(offs, data.len as! i32);
                     }
-                    bufs.push(push_body_buf(body, offs[..], use_zstd));
-                    bufs.push(push_body_buf(body, data[..], use_zstd));
+                    bufs.push(push_body_buf(body, offs[..], use_zstd, zws, comp));
+                    bufs.push(push_body_buf(body, data[..], use_zstd, zws, comp));
                 },
             }
         }
@@ -438,8 +462,7 @@ fn write_stream(tbl: const gfork_columns::Table&, use_zstd: bool = false) -> u8[
 
 fn write_file(tbl: const gfork_columns::Table&, use_zstd: bool = false) -> u8[>..] {
     var out: u8[>..] = [];
-    out.push('A'); out.push('R'); out.push('R'); out.push('O'); out.push('W'); out.push('1');
-    out.push(0); out.push(0);
+    out.append("ARROW1\0\0");
     var blocks: BlockMeta[>..] = [];
     emit_table_messages(out, tbl, use_zstd, blocks);
 
@@ -468,14 +491,17 @@ fn write_file(tbl: const gfork_columns::Table&, use_zstd: bool = false) -> u8[>.
     let foff = fb_end_table(fb, fs, [f0, f1, f2, f3]);
     let footer_bytes = fb_finish(fb, foff);
 
-    for b in footer_bytes { out.push(b); }
+    out.append(footer_bytes[..]);
     binary::write_i32le(out, footer_bytes.len as! i32);
-    out.push('A'); out.push('R'); out.push('R'); out.push('O'); out.push('W'); out.push('1');
+    out.append("ARROW1");
     return out;
 }
 
 // ---- Arrow IPC V5 Reader (Stream + File) ----
-fn parse_schema_table(fb: const u8[:], tpos: i64, tbl: gfork_columns::Table&) -> bool {
+// Supports all 8 Arrow wire types (`I8/I16/U8/U16/Date32/Date64/Timestamp/Decimal128/LargeUtf8+LargeBinary`),
+// both `COMP_LZ4_FRAME = 0` and `COMP_ZSTD = 1`, and `>2048`-row RecordBatch morseling!
+fn parse_schema_table(fb: const u8[:], tpos: i64, tbl: gfork_columns::Table&, wire_types: u8[>..]&) -> bool {
+    wire_types.clear();
     let end_f, eok = fb_field_pos(fb, tpos, 0);
     if !eok { return false; }
     if end_f != 0 && (end_f + 2 > fb.len || binary::u16le(fb, end_f) != 0) { return false; } // Little-endian only
@@ -505,83 +531,264 @@ fn parse_schema_table(fb: const u8[:], tpos: i64, tbl: gfork_columns::Table&) ->
         let ttbl, tok = fb_deref(fb, ty_f);
         if !tok { return false; }
         var ct = gfork_columns::ColType.I64;
+        var wt: u8 = WT_I64;
         if ttype == ARROW_BOOL {
             ct = gfork_columns::ColType.Bool;
+            wt = WT_BOOL;
         } else if ttype == ARROW_UTF8 || ttype == ARROW_BINARY {
             ct = gfork_columns::ColType.Str;
+            wt = WT_STR32;
+        } else if ttype == ARROW_LARGE_UTF8 || ttype == ARROW_LARGE_BINARY {
+            ct = gfork_columns::ColType.Str;
+            wt = WT_STR64;
         } else if ttype == ARROW_INT {
             let bw_f, bok = fb_field_pos(fb, ttbl, 0);
             let sg_f, sgok = fb_field_pos(fb, ttbl, 1);
             if !bok || !sgok || bw_f == 0 || bw_f + 4 > fb.len { return false; }
             let bw = binary::u32le(fb, bw_f) as! i32;
             let is_signed = if sg_f != 0 { fb[sg_f] != 0 } else { false };
-            if bw == 32 { ct = if is_signed { gfork_columns::ColType.I32 } else { gfork_columns::ColType.U32 }; }
-            else if bw == 64 { ct = if is_signed { gfork_columns::ColType.I64 } else { gfork_columns::ColType.U64 }; }
-            else { return false; }
+            if bw == 8 {
+                ct = if is_signed { gfork_columns::ColType.I32 } else { gfork_columns::ColType.U32 };
+                wt = if is_signed { WT_I8 } else { WT_U8 };
+            } else if bw == 16 {
+                ct = if is_signed { gfork_columns::ColType.I32 } else { gfork_columns::ColType.U32 };
+                wt = if is_signed { WT_I16 } else { WT_U16 };
+            } else if bw == 32 {
+                ct = if is_signed { gfork_columns::ColType.I32 } else { gfork_columns::ColType.U32 };
+                wt = if is_signed { WT_I32 } else { WT_U32 };
+            } else if bw == 64 {
+                ct = if is_signed { gfork_columns::ColType.I64 } else { gfork_columns::ColType.U64 };
+                wt = if is_signed { WT_I64 } else { WT_U64 };
+            } else {
+                return false;
+            }
         } else if ttype == ARROW_FLOAT {
             let pr_f, pok = fb_field_pos(fb, ttbl, 0);
             if !pok || pr_f == 0 || pr_f + 2 > fb.len { return false; }
             let pr = binary::u16le(fb, pr_f) as! i16;
-            if pr == PREC_SINGLE { ct = gfork_columns::ColType.F32; }
-            else if pr == PREC_DOUBLE { ct = gfork_columns::ColType.F64; }
+            if pr == PREC_SINGLE { ct = gfork_columns::ColType.F32; wt = WT_F32; }
+            else if pr == PREC_DOUBLE { ct = gfork_columns::ColType.F64; wt = WT_F64; }
             else { return false; }
+        } else if ttype == ARROW_DECIMAL {
+            // FlatBuffers `Decimal.bitWidth` (slot 2) defaults to 128 when omitted!
+            let bw_f, bok = fb_field_pos(fb, ttbl, 2);
+            if !bok { return false; }
+            var bw: i32 = 128;
+            if bw_f != 0 {
+                if bw_f + 4 > fb.len { return false; }
+                bw = binary::u32le(fb, bw_f) as! i32;
+            }
+            if bw != 128 { return false; }
+            ct = gfork_columns::ColType.Dec128;
+            wt = WT_DEC128;
+        } else if ttype == ARROW_DATE {
+            // FlatBuffers `Date.unit` (slot 0) defaults to `1` (MILLISECOND, 64-bit) when omitted!
+            let u_f, uok = fb_field_pos(fb, ttbl, 0);
+            if !uok { return false; }
+            var unit: i16 = 1;
+            if u_f != 0 {
+                if u_f + 2 > fb.len { return false; }
+                unit = binary::u16le(fb, u_f) as! i16;
+            }
+            if unit == 0 {
+                ct = gfork_columns::ColType.I32;
+                wt = WT_I32;
+            } else if unit == 1 {
+                ct = gfork_columns::ColType.I64;
+                wt = WT_I64;
+            } else {
+                return false;
+            }
+        } else if ttype == ARROW_TIMESTAMP {
+            ct = gfork_columns::ColType.I64;
+            wt = WT_I64;
         } else if ttype == ARROW_FLB {
             let bw_f, bok = fb_field_pos(fb, ttbl, 0);
             if !bok || bw_f == 0 || bw_f + 4 > fb.len { return false; }
             if (binary::u32le(fb, bw_f) as! i32) != 16 { return false; }
             ct = gfork_columns::ColType.Dec128;
+            wt = WT_DEC128;
         } else {
             return false;
         }
         gfork_columns::table_add_col(tbl, nm, ct, nullable);
+        wire_types.push(wt);
     }
     return true;
 }
 
 // Zero-copy view into an Arrow IPC body buffer: slices `body` directly when uncompressed or
-// `ulen == -1`, and decompresses into `scratch` only when ZSTD-compressed.
-fn view_body_buf(body: const u8[:], bm: BufMeta, is_zstd: bool, scratch: u8[>..]&) -> const u8[:], bool {
+// `ulen == -1`, and decompresses via ZSTD or LZ4 Frame into `scratch` when compressed.
+fn view_body_buf(body: const u8[:], bm: BufMeta, codec: i8, scratch: u8[>..]&) -> const u8[:], bool {
     if bm.len == 0 { return body[0..0], true; }
     if bm.off < 0 || bm.off > body.len || bm.len < 0 || bm.len > body.len - bm.off {
         return body[0..0], false;
     }
     let slice = body[bm.off..bm.off + bm.len];
-    if !is_zstd { return slice, true; }
+    if codec < 0 { return slice, true; }
     if slice.len < 8 { return body[0..0], false; }
     let ulen = binary::u64le(slice, 0) as! i64;
     if ulen == -1 { return slice[8..], true; }
     if ulen < 0 || ulen > MAX_BUF_UNCOMP { return body[0..0], false; }
     scratch.clear();
     if ulen == 0 && slice.len == 8 { return scratch[..], true; }
-    if !zstd::decompress(slice[8..], scratch, ulen) { return body[0..0], false; }
+    if codec == COMP_ZSTD {
+        if !zstd::decompress(slice[8..], scratch, ulen) { return body[0..0], false; }
+    } else if codec == COMP_LZ4_FRAME {
+        if !lz4::decompress_frame(slice[8..], scratch, ulen) { return body[0..0], false; }
+    } else {
+        return body[0..0], false;
+    }
     if scratch.len != ulen { return body[0..0], false; }
     return scratch[..], true;
 }
 
-inline fn next_body_view(body: const u8[:], bufs: const BufMeta[:], bi: i64&, is_zstd: bool,
+inline fn next_body_view(body: const u8[:], bufs: const BufMeta[:], bi: i64&, codec: i8,
                          scratch: u8[>..]&) -> const u8[:], bool {
     if bi >= bufs.len { return body[0..0], false; }
-    let view, ok = view_body_buf(body, bufs[bi], is_zstd, scratch);
+    let view, ok = view_body_buf(body, bufs[bi], codec, scratch);
     bi += 1;
     return view, ok;
 }
 
-fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:], tbl: gfork_columns::Table&) -> bool {
+inline fn opt_body_view(need: bool, body: const u8[:], bufs: const BufMeta[:], bi: i64&, codec: i8,
+                        scratch: u8[>..]&) -> const u8[:], bool {
+    if !need { return body[0..0], true; }
+    return next_body_view(body, bufs, bi, codec, scratch);
+}
+
+inline fn fill_morsel_vmask(vbuf: const u8[:], r0: i64, take: i64, vmask: u64[32]&) -> bool {
+    for w in 0..32 { vmask[w] = 0; }
+    if vbuf.len == 0 {
+        let am = gfork_columns::sel_all(take);
+        for w in 0..32 { vmask[w] = am.words[w]; }
+        return false;
+    }
+    var has_null = false;
+    for r in 0..take {
+        let gr = r0 + r;
+        if ((vbuf[gr >> 3] >> ((gr & 7) as! u8)) & 1) != 0 {
+            vmask[r >> 6] |= (1 as u64) << ((r & 63) as! u64);
+        } else {
+            has_null = true;
+        }
+    }
+    return has_null;
+}
+
+fn append_arrow_col_morsel(tbl: gfork_columns::Table&, wt: u8, vbuf: const u8[:],
+                           obuf: const u8[:], dbuf: const u8[:], r0: i64, take: i64) -> bool {
+    var vmask: u64[32] = [0; 32];
+    let has_null = fill_morsel_vmask(vbuf, r0, take, vmask);
+    if wt == WT_BOOL {
+        var arr: u8[>..] = [];
+        arr.resize(take, 0);
+        for r in 0..take {
+            let gr = r0 + r;
+            arr[r] = if ((dbuf[gr >> 3] >> ((gr & 7) as! u8)) & 1) != 0 { 1 } else { 0 };
+        }
+        gfork_columns::append_bool_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    if wt == WT_I8 {
+        var arr: i32[>..] = [];
+        arr.resize(take, 0);
+        for r in 0..take { arr[r] = dbuf[r0 + r] as! i8; }
+        gfork_columns::append_i32_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    if wt == WT_U8 {
+        var arr: u32[>..] = [];
+        arr.resize(take, 0);
+        for r in 0..take { arr[r] = dbuf[r0 + r]; }
+        gfork_columns::append_u32_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    if wt == WT_I16 {
+        var arr: i32[>..] = [];
+        arr.resize(take, 0);
+        for r in 0..take { arr[r] = binary::u16le(dbuf, (r0 + r) * 2) as! i16; }
+        gfork_columns::append_i32_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    if wt == WT_U16 {
+        var arr: u32[>..] = [];
+        arr.resize(take, 0);
+        for r in 0..take { arr[r] = binary::u16le(dbuf, (r0 + r) * 2); }
+        gfork_columns::append_u32_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    if wt == WT_I32 {
+        return gfork_columns::append_i32_chunk_le(tbl, dbuf[r0 * 4..(r0 + take) * 4], take, vmask[..], has_null);
+    }
+    if wt == WT_U32 {
+        return gfork_columns::append_u32_chunk_le(tbl, dbuf[r0 * 4..(r0 + take) * 4], take, vmask[..], has_null);
+    }
+    if wt == WT_I64 {
+        return gfork_columns::append_i64_chunk_le(tbl, dbuf[r0 * 8..(r0 + take) * 8], take, vmask[..], has_null);
+    }
+    if wt == WT_U64 {
+        return gfork_columns::append_u64_chunk_le(tbl, dbuf[r0 * 8..(r0 + take) * 8], take, vmask[..], has_null);
+    }
+    if wt == WT_F32 {
+        return gfork_columns::append_f32_chunk_le(tbl, dbuf[r0 * 4..(r0 + take) * 4], take, vmask[..], has_null);
+    }
+    if wt == WT_F64 {
+        return gfork_columns::append_f64_chunk_le(tbl, dbuf[r0 * 8..(r0 + take) * 8], take, vmask[..], has_null);
+    }
+    if wt == WT_DEC128 {
+        var arr: U128[>..] = [];
+        arr.resize(take, u128_zero());
+        for r in 0..take { arr[r] = u128_from_le_bytes(dbuf, (r0 + r) * 16); }
+        gfork_columns::append_dec128_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    if wt == WT_STR32 {
+        var arr: const u8[:][>..] = [];
+        for r in 0..take {
+            let gr = r0 + r;
+            let s: i64 = binary::u32le(obuf, gr * 4) as! i32;
+            let e: i64 = binary::u32le(obuf, (gr + 1) * 4) as! i32;
+            if s < 0 || e < s || e > dbuf.len { return false; }
+            arr.push(dbuf[s..e]);
+        }
+        gfork_columns::append_str_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    if wt == WT_STR64 {
+        var arr: const u8[:][>..] = [];
+        for r in 0..take {
+            let gr = r0 + r;
+            let s: i64 = binary::u64le(obuf, gr * 8) as! i64;
+            let e: i64 = binary::u64le(obuf, (gr + 1) * 8) as! i64;
+            if s < 0 || e < s || e > dbuf.len { return false; }
+            arr.push(dbuf[s..e]);
+        }
+        gfork_columns::append_str_chunk(tbl, arr[..], vmask[..], has_null);
+        return true;
+    }
+    return false;
+}
+
+fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:],
+                      tbl: gfork_columns::Table&, wire_types: const u8[:]) -> bool {
     let len_f, ok0 = fb_field_pos(fb, tpos, 0);
     let buf_f, ok2 = fb_field_pos(fb, tpos, 2);
     let cmp_f, ok3 = fb_field_pos(fb, tpos, 3);
     if !ok0 || !ok2 || !ok3 || buf_f == 0 { return false; }
     if len_f != 0 && len_f + 8 > fb.len { return false; }
     let nrows = if len_f != 0 { binary::u64le(fb, len_f) as! i64 } else { 0 };
-    if nrows < 0 || nrows > gfork_columns::RG_ROWS { return false; }
-    var is_zstd = false;
+    if nrows < 0 || nrows > MAX_BATCH_ROWS { return false; }
+    var codec: i8 = -1;
     if cmp_f != 0 {
         let ctbl, cok = fb_deref(fb, cmp_f);
         if !cok { return false; }
         let cf, cfok = fb_field_pos(fb, ctbl, 0);
         if !cfok { return false; }
-        let codec: i8 = if cf != 0 { fb[cf] as! i8 } else { 0 };
-        if codec == COMP_ZSTD { is_zstd = true; } else { return false; }
+        // FlatBuffers default for `CompressionType` is `0` (`LZ4_FRAME`) when omitted!
+        let c: i8 = if cf != 0 { fb[cf] as! i8 } else { COMP_LZ4_FRAME };
+        if c != COMP_LZ4_FRAME && c != COMP_ZSTD { return false; }
+        codec = c;
     }
     let bvec, bvok = fb_deref(fb, buf_f);
     if !bvok || bvec + 4 > fb.len { return false; }
@@ -593,87 +800,62 @@ fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:], tbl: gfork_
         bufs.push(BufMeta { off: binary::u64le(fb, p) as! i64, len: binary::u64le(fb, p + 8) as! i64 });
     }
 
-    gfork_columns::push_rg_header(tbl, nrows);
     let ncols = tbl.schema.len;
+    if wire_types.len != ncols { return false; }
+    let morsels = if nrows == 0 { 1 } else { (nrows + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS };
+    let chunk_base = tbl.chunks.len;
+    if morsels == 1 {
+        gfork_columns::push_rg_header(tbl, nrows);
+    } else {
+        var r0: i64 = 0;
+        while r0 < nrows {
+            let take = min(gfork_columns::RG_ROWS, nrows - r0);
+            gfork_columns::push_rg_header(tbl, take);
+            r0 += take;
+        }
+        tbl.chunks.resize(chunk_base + morsels * ncols, gfork_columns::ChunkMeta {});
+    }
+
     var bi: i64 = 0;
     var vscratch: u8[>..] = [];
     var dscratch: u8[>..] = [];
     var oscratch: u8[>..] = [];
     for ci in 0..ncols {
-        let ctype = tbl.schema[ci].col_type;
-        let vbuf, vok = next_body_view(body, bufs[..], bi, is_zstd, vscratch);
+        let wt = wire_types[ci];
+        let vbuf, vok = next_body_view(body, bufs[..], bi, codec, vscratch);
         if !vok { return false; }
-        var vmask: u64[32] = [0; 32];
-        var has_null = false;
-        if vbuf.len > 0 {
-            if ((nrows + 7) >> 3) > vbuf.len { return false; }
-            for r in 0..nrows {
-                if ((vbuf[r >> 3] >> ((r & 7) as! u8)) & 1) != 0 {
-                    vmask[r >> 6] |= (1 as u64) << ((r & 63) as! u64);
-                } else { has_null = true; }
-            }
-        } else {
-            let am = gfork_columns::sel_all(nrows);
-            for w in 0..32 { vmask[w] = am.words[w]; }
-        }
+        if vbuf.len > 0 && ((nrows + 7) >> 3) > vbuf.len { return false; }
 
-        match ctype {
-            .Bool => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || ((nrows + 7) >> 3) > dbuf.len { return false; }
-                var arr: u8[>..] = [];
-                arr.resize(nrows, 0);
-                for r in 0..nrows {
-                    arr[r] = if ((dbuf[r >> 3] >> ((r & 7) as! u8)) & 1) != 0 { 1 } else { 0 };
-                }
-                gfork_columns::append_bool_chunk(tbl, arr[..], vmask[..], has_null);
-            },
-            .I32 => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || !gfork_columns::append_i32_chunk_le(tbl, dbuf, nrows, vmask[..], has_null) { return false; }
-            },
-            .U32 => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || !gfork_columns::append_u32_chunk_le(tbl, dbuf, nrows, vmask[..], has_null) { return false; }
-            },
-            .I64 => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || !gfork_columns::append_i64_chunk_le(tbl, dbuf, nrows, vmask[..], has_null) { return false; }
-            },
-            .U64 => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || !gfork_columns::append_u64_chunk_le(tbl, dbuf, nrows, vmask[..], has_null) { return false; }
-            },
-            .F32 => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || !gfork_columns::append_f32_chunk_le(tbl, dbuf, nrows, vmask[..], has_null) { return false; }
-            },
-            .F64 => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || !gfork_columns::append_f64_chunk_le(tbl, dbuf, nrows, vmask[..], has_null) { return false; }
-            },
-            .Dec128 => {
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok || nrows * 16 > dbuf.len { return false; }
-                var arr: U128[>..] = [];
-                arr.resize(nrows, u128_zero());
-                for r in 0..nrows { arr[r] = u128_from_le_bytes(dbuf, r * 16); }
-                gfork_columns::append_dec128_chunk(tbl, arr[..], vmask[..], has_null);
-            },
-            .Str => {
-                let obuf, ook = next_body_view(body, bufs[..], bi, is_zstd, oscratch);
-                if !ook || (nrows > 0 && (nrows + 1) * 4 > obuf.len) { return false; }
-                let dbuf, dok = next_body_view(body, bufs[..], bi, is_zstd, dscratch);
-                if !dok { return false; }
-                var arr: const u8[:][>..] = [];
-                for r in 0..nrows {
-                    let s: i64 = binary::u32le(obuf, r * 4) as! i32;
-                    let e: i64 = binary::u32le(obuf, (r + 1) * 4) as! i32;
-                    if s < 0 || e < s || e > dbuf.len { return false; }
-                    arr.push(dbuf[s..e]);
-                }
-                gfork_columns::append_str_chunk(tbl, arr[..], vmask[..], has_null);
-            },
+        let is_str = wt == WT_STR32 || wt == WT_STR64;
+        let obuf, ook = opt_body_view(is_str, body, bufs[..], bi, codec, oscratch);
+        if !ook { return false; }
+        if is_str {
+            let need_o = if nrows == 0 { 0 } else if wt == WT_STR32 { (nrows + 1) * 4 } else { (nrows + 1) * 8 };
+            if need_o > obuf.len { return false; }
+        }
+        let dbuf, dok = next_body_view(body, bufs[..], bi, codec, dscratch);
+        if !dok { return false; }
+        // Validate data buffer byte length once up front for all `nrows`.
+        let need_d: i64 = if wt == WT_BOOL { (nrows + 7) >> 3 }
+            else if wt == WT_I8 || wt == WT_U8 { nrows }
+            else if wt == WT_I16 || wt == WT_U16 { nrows * 2 }
+            else if wt == WT_I32 || wt == WT_U32 || wt == WT_F32 { nrows * 4 }
+            else if wt == WT_I64 || wt == WT_U64 || wt == WT_F64 { nrows * 8 }
+            else if wt == WT_DEC128 { nrows * 16 }
+            else { 0 };
+        if need_d > dbuf.len { return false; }
+
+        if morsels == 1 {
+            if !append_arrow_col_morsel(tbl, wt, vbuf, obuf, dbuf, 0, nrows) { return false; }
+        } else {
+            for m in 0..morsels {
+                let r0 = m * gfork_columns::RG_ROWS;
+                let take = min(gfork_columns::RG_ROWS, nrows - r0);
+                if !append_arrow_col_morsel(tbl, wt, vbuf, obuf, dbuf, r0, take) { return false; }
+                let cm = tbl.chunks[tbl.chunks.len - 1];
+                tbl.chunks.pop();
+                tbl.chunks[chunk_base + m * ncols + ci] = cm;
+            }
         }
     }
     return true;
@@ -681,6 +863,7 @@ fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:], tbl: gfork_
 
 fn read_stream(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
     gfork_columns::table_reset(tbl);
+    var wire_types: u8[>..] = [];
     var pos: i64 = 0;
     var has_schema = false;
     while pos + 8 <= bytes.len {
@@ -708,11 +891,11 @@ fn read_stream(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
         pos += blen;
         if htype == MSG_SCHEMA {
             if has_schema { return false; }
-            if !parse_schema_table(mfb, htbl, tbl) { return false; }
+            if !parse_schema_table(mfb, htbl, tbl, wire_types) { return false; }
             has_schema = true;
         } else if htype == MSG_BATCH {
             if !has_schema { return false; }
-            if !parse_record_batch(mfb, htbl, body, tbl) { return false; }
+            if !parse_record_batch(mfb, htbl, body, tbl, wire_types[..]) { return false; }
         } else {
             return false;
         }
@@ -722,6 +905,7 @@ fn read_stream(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
 
 fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
     gfork_columns::table_reset(tbl);
+    var wire_types: u8[>..] = [];
     if bytes.len < 22 { return false; }
     if bytes[0] != 'A' || bytes[1] != 'R' || bytes[2] != 'R' || bytes[3] != 'O' ||
        bytes[4] != 'W' || bytes[5] != '1' { return false; }
@@ -737,7 +921,7 @@ fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
     let bat_f, bok = fb_field_pos(ffb, froot, 3);
     if !sok || !bok || sch_f == 0 { return false; }
     let sch_t, stok = fb_deref(ffb, sch_f);
-    if !stok || !parse_schema_table(ffb, sch_t, tbl) { return false; }
+    if !stok || !parse_schema_table(ffb, sch_t, tbl, wire_types) { return false; }
     if bat_f == 0 { return true; }
     let bvec, bvok = fb_deref(ffb, bat_f);
     if !bvok || bvec + 4 > ffb.len { return false; }
@@ -769,7 +953,7 @@ fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
         let htbl, htok = fb_deref(mfb, hd_f);
         if !htok { return false; }
         let body = bytes[off + mlen..off + mlen + blen];
-        if !parse_record_batch(mfb, htbl, body, tbl) { return false; }
+        if !parse_record_batch(mfb, htbl, body, tbl, wire_types[..]) { return false; }
     }
     return true;
 }

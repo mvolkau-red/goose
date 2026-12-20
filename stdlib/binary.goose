@@ -474,13 +474,106 @@ trusted fn single_read_u64be(src: const u8[:], c: linear SingleReadCursor) -> u6
     return v, true, SingleReadCursor { pos: c.pos + 8, len: c.len };
 }
 
+inline fn copy_bytes_at(dst: u8[:], src: const u8[:], src_off: i64, n: i64)
+requires n >= 0 && src_off >= 0 && src_off <= src.len - n && n <= dst.len {
+    var i: i64 = 0;
+    while i + 32 <= n {
+        store_le64(dst, i,      load_le64(src, src_off + i));
+        store_le64(dst, i + 8,  load_le64(src, src_off + i + 8));
+        store_le64(dst, i + 16, load_le64(src, src_off + i + 16));
+        store_le64(dst, i + 24, load_le64(src, src_off + i + 24));
+        i += 32;
+    }
+    while i + 8 <= n {
+        store_le64(dst, i, load_le64(src, src_off + i));
+        i += 8;
+    }
+    while i < n {
+        dst[i] = src[src_off + i];
+        i += 1;
+    }
+}
+
+inline fn copy_bytes(dst: u8[:], src: const u8[:])
+requires src.len <= dst.len {
+    copy_bytes_at(dst, src, 0, src.len);
+}
+
 trusted fn single_read_copy(src: const u8[:], c: linear SingleReadCursor, dst: u8[:]) -> bool, linear SingleReadCursor {
     let n = dst.len;
     if n < 0 || c.pos < 0 || c.len != src.len || c.len - c.pos < n {
         return false, SingleReadCursor { pos: -1, len: c.len };
     }
-    for i in 0..n { dst[i] = src[c.pos + i]; }
+    copy_bytes_at(dst, src, c.pos, n);
     return true, SingleReadCursor { pos: c.pos + n, len: c.len };
+}
+
+// Bulk-framed EverParse TOCTOU-safe header span (`<const H: i64>`):
+// 1 bounds check + 1 fast copy in `open_single_read_span<H>`, then `checkfree` Z3-proved getters!
+sealed struct SingleReadSpan<const H: i64> {
+    buf: u8[H],
+}
+
+trusted fn open_single_read_span<const H: i64>(src: const u8[:], c: linear SingleReadCursor) -> SingleReadSpan<H>, bool, linear SingleReadCursor {
+    const assert sizeof<SingleReadSpan<H>> > 0 && sizeof<SingleReadSpan<H>> <= 4096,
+                 "SingleReadSpan width H must be in 1..=4096";
+    var s = SingleReadSpan<H> { .. };
+    if c.pos < 0 || c.len != src.len || c.len - c.pos < H {
+        return s, false, SingleReadCursor { pos: -1, len: c.len };
+    }
+    copy_bytes_at(s.buf[..], src, c.pos, H);
+    return s, true, SingleReadCursor { pos: c.pos + H, len: c.len };
+}
+
+checkfree inline fn span_u8<const H: i64>(s: const SingleReadSpan<H>&, off: i64) -> u8
+    requires off >= 0 && off < H
+{
+    return s.buf[off];
+}
+
+checkfree inline fn span_u16le<const H: i64>(s: const SingleReadSpan<H>&, off: i64) -> u16
+    requires off >= 0 && off <= H - 2
+{
+    return (s.buf[off] as u16) | ((s.buf[off + 1] as u16) << 8);
+}
+
+checkfree inline fn span_u32le<const H: i64>(s: const SingleReadSpan<H>&, off: i64) -> u32
+    requires off >= 0 && off <= H - 4
+{
+    return load_le32(s.buf[..], off) as! u32;
+}
+
+checkfree inline fn span_u64le<const H: i64>(s: const SingleReadSpan<H>&, off: i64) -> u64
+    requires off >= 0 && off <= H - 8
+{
+    return load_le64(s.buf[..], off);
+}
+
+checkfree inline fn span_u16be<const H: i64>(s: const SingleReadSpan<H>&, off: i64) -> u16
+    requires off >= 0 && off <= H - 2
+{
+    return ((s.buf[off] as u16) << 8) | (s.buf[off + 1] as u16);
+}
+
+checkfree inline fn span_u32be<const H: i64>(s: const SingleReadSpan<H>&, off: i64) -> u32
+    requires off >= 0 && off <= H - 4
+{
+    let v = load_le32(s.buf[..], off) as! u32;
+    return ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | (v >> 24);
+}
+
+checkfree inline fn span_u64be<const H: i64>(s: const SingleReadSpan<H>&, off: i64) -> u64
+    requires off >= 0 && off <= H - 8
+{
+    let lo = span_u32be(s, off) as u64;
+    let hi = span_u32be(s, off + 4) as u64;
+    return (lo << 32) | hi;
+}
+
+checkfree inline fn span_bytes<const H: i64>(s: const SingleReadSpan<H>&, off: i64, n: i64) -> const u8[:]
+    requires off >= 0 && n >= 0 && off <= H - n
+{
+    return s.buf[off..off + n];
 }
 
 trusted fn single_read_skip(src: const u8[:], c: linear SingleReadCursor, n: i64) -> bool, linear SingleReadCursor {

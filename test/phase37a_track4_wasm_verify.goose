@@ -388,6 +388,9 @@ fn main() {
         sc.append("    let m_gt_i32 = vsimd::movemask_u32x8(vsimd::cmpgt_i32x8(vu_a, vu_b));\n");
         sc.append("    let v_perm = vsimd::permd_u32x8(vsimd::min_u32x8(vu_a, vu_b), vsimd::load_u32x8(perm_i[..], 0));\n");
         sc.append("    let v_bl32 = vsimd::blendv_u32x8(vu_a, vu_b, vsimd::cmpgt_u32x8(vu_a, vu_b));\n");
+        sc.append("    let v_rot8 = vsimd::rotr_u32x8(vsimd::unpacklo_u32x8(vu_a, vu_b), 7) ^ vsimd::rotr_u32x8(vsimd::unpackhi_u32x8(vu_a, vu_b), 16);\n");
+        sc.append("    let v_p2 = vsimd::perm2x128_lo_u32x8(vsimd::unpacklo_u64_u32x8(vu_a, vu_b), vsimd::unpackhi_u64_u32x8(vu_a, vu_b)) ^ vsimd::perm2x128_hi_u32x8(vu_a, vu_b);\n");
+        sc.append("    let v_r4 = vsimd::rotr_u32x4(vsimd::load_u32x4(ua[..], 0), 12);\n");
         sc.append("    var qa: u64[4] = [0x8000000000000001, 5, 0xFFFFFFFFFFFFFFFF, 10];\n");
         sc.append("    var qb: u64[4] = [1, 0x8000000000000000, 2, 10];\n");
         sc.append("    let vq_a = vsimd::load_u64x4(qa[..], 0);\n");
@@ -399,7 +402,7 @@ fn main() {
         sc.append("    var db: f64[4] = [2.5, -5.0, 3.0, 0.0 / 0.0];\n");
         sc.append("    let vd_m = vsimd::min_f64x4(vsimd::load_f64x4(da[..], 0), vsimd::load_f64x4(db[..], 0));\n");
         sc.append("    let d_lt = vsimd::movemask_f64x4(vsimd::cmplt_f64x4(vsimd::load_f64x4(da[..], 0), vsimd::load_f64x4(db[..], 0)));\n");
-        sc.append("    let simd_extra: u64 = (mm32 as u64) ^ ((m_gt_u32 as u64) << 8) ^ ((m_gt_i32 as u64) << 16) ^ ((m_gt_u64 as u64) << 24) ^ ((m_gt_i64 as u64) << 32) ^ ((d_lt as u64) << 40) ^ (vsimd::hsum_u32x8(v_perm) as u64) ^ (vsimd::hsum_u32x8(v_bl32) as u64) ^ qsum ^ (if vd_m.v[0] == 1.5 && vd_m.v[1] == -5.0 { 1 } else { 0 });\n");
+        sc.append("    let simd_extra: u64 = (mm32 as u64) ^ ((m_gt_u32 as u64) << 8) ^ ((m_gt_i32 as u64) << 16) ^ ((m_gt_u64 as u64) << 24) ^ ((m_gt_i64 as u64) << 32) ^ ((d_lt as u64) << 40) ^ (vsimd::hsum_u32x8(v_perm) as u64) ^ (vsimd::hsum_u32x8(v_bl32) as u64) ^ (vsimd::hsum_u32x8(v_rot8) as u64) ^ (vsimd::hsum_u32x8(v_p2) as u64) ^ (v_r4.v[0] as u64) ^ (v_r4.v[3] as u64) ^ qsum ^ (if vd_m.v[0] == 1.5 && vd_m.v[1] == -5.0 { 1 } else { 0 });\n");
         sc.append("    print(shuf_chk, \":\", mm16, \":\", pm, \":\", fbits, \":\", j_ok, \":\", jh[0], \":\", csum, \":\", simd_extra);\n");
         sc.append("}\n");
         assert(write_file(simd_src, sc));

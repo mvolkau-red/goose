@@ -1320,11 +1320,12 @@ root struct AwkRt {
     fs_ws:     bool = true,
     fs_byte:   u8   = ' ',
     fs_re_ok:  bool = false,
-    // Dynamic regex cache (up to 64 compiled patterns stored in `res` — avoids per-line `regex::compile`!).
+    // Dynamic regex cache (64-slot generational FIFO ring stored in `res` — avoids per-line `regex::compile`!).
     dyn_re_pats: u8[>..],
     dyn_re_offs: i32[>..],
     dyn_re_lens: i32[>..],
     dyn_re_ids:  i32[>..],
+    dyn_re_base: i32 = -1,
 }
 
 fn arr_grow(rt: AwkRt&) {
@@ -1648,7 +1649,7 @@ fn ensure_fields(rt: AwkRt&, src: const u8[:], pr: const AwkProg&, fs_res: regex
                     rt.f_lens.push((line.len - p) as! i32);
                 }
             } else {
-                if line.len >= 64 && limit > 4 {
+                if line.len >= 64 {
                     var blk: i64 = 0;
                     while blk + 64 <= line.len && rt.f_offs.len < limit {
                         var sm, _ = csv::scan_delim_nl_64(line, blk, sep);
@@ -1933,18 +1934,57 @@ fn split_with_re(rt: AwkRt&, re: regex::Regex&, aid: i32, text: const u8[:]) -> 
     return cnt;
 }
 
-// Returns cached index into `res` (up to 64 dynamic regexes), `-1` on invalid regex, `-2` if cache full.
+// Returns cached index into `res` (bounded 64-slot FIFO cache, evicts oldest 32 on fill), or `-1` on invalid regex.
 fn get_cached_dyn_re(rt: AwkRt&, res: regex::Regex[>..]&, pat: const u8[:]) -> i32 {
     for i in 0..rt.dyn_re_offs.len {
         let o = rt.dyn_re_offs[i];
         let l = rt.dyn_re_lens[i];
         if rt.dyn_re_pats[o..o + l] == pat { return rt.dyn_re_ids[i]; }
     }
-    if rt.dyn_re_offs.len >= 64 { return -2; }
+    if rt.dyn_re_base < 0 { rt.dyn_re_base = res.len as! i32; }
+    if rt.dyn_re_offs.len >= 64 {
+        // FIFO half-ring eviction: preserve static `0..dyn_re_base` + newest 32 compiled dynamic regexes (0 recompile!).
+        let keep_from: i64 = 32;
+        var min_keep_rid: i32 = 2147483647;
+        for i in keep_from..rt.dyn_re_offs.len {
+            let rid = rt.dyn_re_ids[i];
+            if rid >= 0 && rid < min_keep_rid { min_keep_rid = rid; }
+        }
+        var nres:  regex::Regex[>..] = [];
+        var ri:    i32 = 0;
+        for re in res {
+            if ri < rt.dyn_re_base || ri >= min_keep_rid { nres.push(copy(re)); }
+            ri += 1;
+        }
+        let shift: i32 = if min_keep_rid < 2147483647 { min_keep_rid - rt.dyn_re_base } else { 0 };
+        var npats: u8[>..]  = [];
+        var noffs: i32[>..] = [];
+        var nlens: i32[>..] = [];
+        var nids:  i32[>..] = [];
+        for i in keep_from..rt.dyn_re_offs.len {
+            let o = rt.dyn_re_offs[i];
+            let l = rt.dyn_re_lens[i];
+            let po = npats.len as! i32;
+            npats.append(rt.dyn_re_pats[o..o + l]);
+            noffs.push(po);
+            nlens.push(l);
+            let old_rid = rt.dyn_re_ids[i];
+            nids.push(if old_rid >= 0 { old_rid - shift } else { -1 });
+        }
+        res.clear();
+        for re in nres { res.push(copy(re)); }
+        rt.dyn_re_pats = copy(npats);
+        rt.dyn_re_offs = copy(noffs);
+        rt.dyn_re_lens = copy(nlens);
+        rt.dyn_re_ids  = copy(nids);
+    }
     var rerr: u8[>..] = [];
-    let rid = res.len as! i32;
-    res.push(regex::compile(pat, rerr));
-    let out_id: i32 = if rerr.len > 0 { -1 } else { rid };
+    let cre = regex::compile(pat, rerr);
+    var out_id: i32 = -1;
+    if rerr.len == 0 {
+        out_id = res.len as! i32;
+        res.push(copy(cre));
+    }
     let po = rt.dyn_re_pats.len as! i32;
     rt.dyn_re_pats.append(pat);
     rt.dyn_re_offs.push(po);
@@ -2288,10 +2328,6 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                 let rid = get_cached_dyn_re(rt, res, rt.tmp1[..]);
                 if rid >= 0 {
                     hit = match_re_at(res, rid, rt.tmp2[..]);
-                } else if rid == -2 {
-                    var rerr: u8[>..] = [];
-                    var dyn_re = regex::compile(rt.tmp1[..], rerr);
-                    if rerr.len == 0 { hit = regex::is_match(dyn_re, rt.tmp2[..]); }
                 }
             }
             if ins.b != 0 { hit = !hit; }
@@ -2517,10 +2553,6 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                                     if ri == rid { cnt = split_with_re(rt, re, aid, rt.tmp1[..]); break; }
                                     ri += 1;
                                 }
-                            } else if rid == -2 {
-                                var rerr: u8[>..] = [];
-                                var sep_re = regex::compile(rt.tmp2[..], rerr);
-                                if rerr.len == 0 { cnt = split_with_re(rt, sep_re, aid, rt.tmp1[..]); }
                             }
                         }
                     }
@@ -2557,11 +2589,6 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                 var rebuilt: u8[>..] = [];
                 if rid >= 0 {
                     rep_cnt = sub_re_at(res, rid, bi == BI_GSUB, tgt[..], rt.tmp2[..], rebuilt);
-                } else if rid == -2 {
-                    var rerr: u8[>..] = [];
-                    var sre = regex::compile(rt.tmp1[..], rerr);
-                    if rerr.len == 0 { rep_cnt = sub_with_re(sre, bi == BI_GSUB, tgt[..], rt.tmp2[..], rebuilt); }
-                    else { rebuilt.append(tgt[..]); }
                 } else {
                     rebuilt.append(tgt[..]);
                 }
@@ -2585,13 +2612,6 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                 if rid >= 0 {
                     let ms, me = find_re_at(res, rid, rt.tmp1[..], 0);
                     if me >= 0 { pos = ms + 1; mlen = me - ms; }
-                } else if rid == -2 {
-                    var rerr: u8[>..] = [];
-                    var mre = regex::compile(rt.tmp2[..], rerr);
-                    if rerr.len == 0 {
-                        let ms, me = regex::find(mre, rt.tmp1[..]);
-                        if me >= 0 { pos = ms + 1; mlen = me - ms; }
-                    }
                 }
                 rt.vars[VAR_RSTART] = AwkVal { kind: VK_NUM, is_int: true, inum: pos, num: pos, .. };
                 rt.vars[VAR_RLENGTH] = AwkVal { kind: VK_NUM, is_int: true, inum: mlen, num: mlen, .. };

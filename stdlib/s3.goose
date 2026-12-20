@@ -34,6 +34,9 @@ struct S3Config {
     retry_base_ms:       i64  = 50,
     retry_max_ms:        i64  = 2000,
     worm_compliance_sec: i64  = 0,        // >0 sends S3 Object Lock COMPLIANCE + SHA-256 checksum on PUT
+    verify_tls:          bool = true,     // CP-011: TLS certificate verification forwarded to http_client
+    min_tls13:           bool = true,     // Require TLS 1.3 minimum by default
+    ca_pem:              u8[] = "",       // Optional PEM CA bundle override
 }
 
 root struct S3Client {
@@ -43,7 +46,10 @@ root struct S3Client {
     access_key:          u8[>..]                  = [],
     secret_key:          u8[>..]                  = [],
     session_token:       u8[>..]                  = [],
+    ca_pem:              u8[>..]                  = [],
     allow_local:         bool                     = false,
+    verify_tls:          bool                     = true,
+    min_tls13:           bool                     = true,
     timeout_ms:          i64                      = 15000,
     max_retries:         i64                      = 4,
     worm_compliance_sec: i64                      = 0,
@@ -64,7 +70,10 @@ fn client_init(c: S3Client&, cfg: S3Config) {
     c.access_key.clear();    c.access_key.append(cfg.access_key[..]);
     c.secret_key.clear();    c.secret_key.append(cfg.secret_key[..]);
     c.session_token.clear(); c.session_token.append(cfg.session_token[..]);
+    c.ca_pem.clear();        c.ca_pem.append(cfg.ca_pem[..]);
     c.allow_local         = cfg.allow_local;
+    c.verify_tls          = cfg.verify_tls;
+    c.min_tls13           = cfg.min_tls13;
     c.timeout_ms          = cfg.timeout_ms;
     c.max_retries         = if cfg.max_retries < 0 { 0 } else { cfg.max_retries };
     c.worm_compliance_sec = clamp(cfg.worm_compliance_sec, 0, MAX_WORM_RET_SEC);
@@ -530,8 +539,11 @@ fn s3_exec(c: S3Client&, method: const u8[:], key: const u8[:], query: const u8[
 
         let opts = http_client::RequestOpts {
             timeout_ms:    c.timeout_ms,
-            allow_local:   c.allow_local,
             max_redirects: 0,
+            allow_local:   c.allow_local,
+            verify_tls:    c.verify_tls,
+            min_tls13:     c.min_tls13,
+            ca_pem:        c.ca_pem[..],
         };
         http_client::request(method, url[..], hdrs[..], body, opts, c.dns, resp);
         c.last_status = resp.status;
@@ -658,6 +670,60 @@ fn ::obj_get_range(c: s3::S3Client&, key: const u8[:], off: i64, len: i64, out: 
         var end = off + len;
         if end > resp.body.len { end = resp.body.len; }
         out.append(resp.body[off..end]);
+        return true;
+    }
+    return false;
+}
+
+// Returns object size in bytes via HEAD Content-Length, or `-1` on missing/error.
+fn ::obj_size(c: s3::S3Client&, key: const u8[:]) -> i64 {
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "HEAD", key, "", "", "", "", resp) { return -1; }
+    if resp.status != 200 { return -1; }
+    var cl: u8[>..] = [];
+    if !http_client::get_header(resp.headers[..], "content-length", cl) { return -1; }
+    let v, ok = http_client::parse_dec_i64(cl[..]);
+    if !ok || v < 0 { return -1; }
+    return v;
+}
+
+// Fetches the last `suffix_len` bytes via HTTP suffix range (`Range: bytes=-N`) in 1 RTT,
+// returning the full object size in `total_size_out`.
+fn ::obj_get_suffix(c: s3::S3Client&, key: const u8[:], suffix_len: i64,
+                    out: u8[>..]&, total_size_out: i64&) -> bool {
+    out.clear();
+    total_size_out = 0;
+    if suffix_len <= 0 { return false; }
+    var rng: u8[>..] = [];
+    rng.append("bytes=-");
+    format(rng, suffix_len);
+    var resp = http_client::Response {};
+    if !s3::s3_exec(c, "GET", key, "", "", "Range", rng[..], resp) { return false; }
+    if resp.status == 206 {
+        if resp.body.len > suffix_len { return false; }
+        var cr: u8[>..] = [];
+        if http_client::get_header(resp.headers[..], "content-range", cr) {
+            let sl = find_byte(cr[..], '/');
+            if sl >= 0 && sl + 1 < cr.len {
+                let tv, ok_t = http_client::parse_dec_i64(cr[sl + 1..]);
+                if ok_t && tv >= resp.body.len {
+                    total_size_out = tv;
+                    out.append(resp.body[..]);
+                    return true;
+                }
+            }
+        }
+        // Fallback if server omitted `/total` in Content-Range: query HEAD once.
+        let sz = ::obj_size(c, key);
+        if sz < resp.body.len { return false; }
+        total_size_out = sz;
+        out.append(resp.body[..]);
+        return true;
+    }
+    if resp.status == 200 {
+        total_size_out = resp.body.len;
+        let start = if resp.body.len > suffix_len { resp.body.len - suffix_len } else { 0 };
+        out.append(resp.body[start..]);
         return true;
     }
     return false;

@@ -9,6 +9,7 @@ namespace vsimd;
 import std;
 
 #align(16) struct u8x16 { v: u8[16] }
+#align(16) struct u32x4 { v: u32[4] }
 #align(32) struct u8x32 { v: u8[32] }
 #align(32) struct i16x16 { v: i16[16] }
 #align(32) struct u16x16 { v: u16[16] }
@@ -72,8 +73,18 @@ pure fn pdep_u64_ref(a: u64, mask: u64) -> u64 {
 
 extern fn simd_raw::copy16_u8_in(src: const u8&, dst: u8x16&) = "gs_v16_copy";
 extern fn simd_raw::copy16_u8_out(src: const u8x16&, dst: u8&) = "gs_v16_copy";
+extern fn simd_raw::copy16_u32_in(src: const u32&, dst: u32x4&) = "gs_v16_copy";
+extern fn simd_raw::copy16_u32_out(src: const u32x4&, dst: u32&) = "gs_v16_copy";
+extern fn simd_raw::copy16_u8_to_u32x4(src: const u8&, dst: u32x4&) = "gs_v16_copy";
+extern fn simd_raw::copy16_u32x4_to_u8(src: const u32x4&, dst: u8&) = "gs_v16_copy";
+extern fn simd_raw::cast16_u32_to_u8(src: const u32x4&, dst: u8x16&) = "gs_v16_copy";
+extern fn simd_raw::cast16_u8_to_u32(src: const u8x16&, dst: u32x4&) = "gs_v16_copy";
 extern fn simd_raw::copy32_u8_in(src: const u8&, dst: u8x32&) = "gs_v32_copy";
 extern fn simd_raw::copy32_u8_out(src: const u8x32&, dst: u8&) = "gs_v32_copy";
+extern fn simd_raw::copy32_u8_to_u32x8(src: const u8&, dst: u32x8&) = "gs_v32_copy";
+extern fn simd_raw::copy32_u32x8_to_u8(src: const u32x8&, dst: u8&) = "gs_v32_copy";
+extern fn simd_raw::cast32_u32_to_u8(src: const u32x8&, dst: u8x32&) = "gs_v32_copy";
+extern fn simd_raw::cast32_u8_to_u32(src: const u8x32&, dst: u32x8&) = "gs_v32_copy";
 extern fn simd_raw::store_nt_u8(dst: u8&, src: const u8x32&) = "gs_v32_store_nt";
 extern fn simd_raw::copy32_i16_in(src: const i16&, dst: i16x16&) = "gs_v32_copy";
 extern fn simd_raw::copy32_i16_out(src: const i16x16&, dst: i16&) = "gs_v32_copy";
@@ -141,9 +152,18 @@ extern fn simd_raw::v32_cvtepi8_i16(a: const u8x16&, o: i16x16&) = "gs_v32_cvtep
 extern fn simd_raw::v32_madd_i16(a: const i16x16&, b: const i16x16&, o: u32x8&) = "gs_v32_madd_i16";
 extern fn simd_raw::v32_maddubs_u8_i8(a: const u8x32&, b: const u8x32&, o: i16x16&) = "gs_v32_maddubs_u8_i8";
 extern fn simd_raw::v32_sign_i8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_sign_i8";
+extern fn simd_raw::v32_unpacklo_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_unpacklo_u32";
+extern fn simd_raw::v32_unpackhi_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_unpackhi_u32";
+extern fn simd_raw::v32_unpacklo_u64(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_unpacklo_u64";
+extern fn simd_raw::v32_unpackhi_u64(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_unpackhi_u64";
+extern fn simd_raw::v32_perm2x128_lo(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_perm2x128_lo";
+extern fn simd_raw::v32_perm2x128_hi(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_perm2x128_hi";
+extern fn simd_raw::v32_rotr_u32(a: const u32x8&, r: i64, o: u32x8&) = "gs_v32_rotr_u32";
+extern fn simd_raw::v16_rotr_u32(a: const u32x4&, r: i64, o: u32x4&) = "gs_v16_rotr_u32";
 
 // ---- Splats ----
 inline fn splat_u8x16(x: u8) -> u8x16 { return u8x16 { v: [x; 16] }; }
+inline fn splat_u32x4(x: u32) -> u32x4 { return u32x4 { v: [x; 4] }; }
 inline fn splat_u8x32(x: u8) -> u8x32 { return u8x32 { v: [x; 32] }; }
 inline fn splat_i16x16(x: i16) -> i16x16 { return i16x16 { v: [x; 16] }; }
 inline fn splat_u16x16(x: u16) -> u16x16 { return u16x16 { v: [x; 16] }; }
@@ -259,6 +279,46 @@ requires off >= 0 && off <= dst.len - 16 {
     assert(off >= 0 && off <= dst.len - 16);
     simd_raw::copy32_u16_out(v, dst[off]);
 }
+inline fn load_u32x4(s: const u32[:], off: i64) -> u32x4
+requires off >= 0 && off <= s.len - 4 {
+    assert(off >= 0 && off <= s.len - 4);
+    var o = u32x4 { v: [0; 4] };
+    simd_raw::copy16_u32_in(s[off], o);
+    return o;
+}
+inline fn store_u32x4(dst: u32[:], off: i64, v: u32x4)
+requires off >= 0 && off <= dst.len - 4 {
+    assert(off >= 0 && off <= dst.len - 4);
+    simd_raw::copy16_u32_out(v, dst[off]);
+}
+inline fn load_u32x4_le(s: const u8[:], off: i64) -> u32x4
+requires off >= 0 && off <= s.len - 16 {
+    assert(off >= 0 && off <= s.len - 16);
+    var o = u32x4 { v: [0; 4] };
+    simd_raw::copy16_u8_to_u32x4(s[off], o);
+    return o;
+}
+inline fn store_u32x4_le(dst: u8[:], off: i64, v: u32x4)
+requires off >= 0 && off <= dst.len - 16 {
+    assert(off >= 0 && off <= dst.len - 16);
+    simd_raw::copy16_u32x4_to_u8(v, dst[off]);
+}
+inline fn load_u32x8_le(s: const u8[:], off: i64) -> u32x8
+requires off >= 0 && off <= s.len - 32 {
+    assert(off >= 0 && off <= s.len - 32);
+    var o = u32x8 { v: [0; 8] };
+    simd_raw::copy32_u8_to_u32x8(s[off], o);
+    return o;
+}
+inline fn store_u32x8_le(dst: u8[:], off: i64, v: u32x8)
+requires off >= 0 && off <= dst.len - 32 {
+    assert(off >= 0 && off <= dst.len - 32);
+    simd_raw::copy32_u32x8_to_u8(v, dst[off]);
+}
+inline fn u32x8_as_u8x32(a: u32x8) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::cast32_u32_to_u8(a, o); return o; }
+inline fn u8x32_as_u32x8(a: u8x32) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::cast32_u8_to_u32(a, o); return o; }
+inline fn u32x4_as_u8x16(a: u32x4) -> u8x16 { var o = u8x16 { v: [0; 16] }; simd_raw::cast16_u32_to_u8(a, o); return o; }
+inline fn u8x16_as_u32x4(a: u8x16) -> u32x4 { var o = u32x4 { v: [0; 4] }; simd_raw::cast16_u8_to_u32(a, o); return o; }
 
 // ---- Value-returning portable vector operations ----
 inline fn pshufb_u8x16(t: u8x16, idx: u8x16) -> u8x16 { var o = u8x16 { v: [0; 16] }; simd_raw::v16_pshufb(t, idx, o); return o; }
@@ -296,6 +356,14 @@ inline fn permd_u32x8(s: u32x8, idx: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8]
 inline fn permd_f32x8(s: f32x8, idx: u32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_permd_f32(s, idx, o); return o; }
 inline fn movemask_u32x8(a: u32x8) -> u32 { return simd_raw::v32_movemask_u32(a); }
 inline fn blendv_u32x8(a: u32x8, b: u32x8, mask: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_blendv_u32(a, b, mask, o); return o; }
+inline fn unpacklo_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_unpacklo_u32(a, b, o); return o; }
+inline fn unpackhi_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_unpackhi_u32(a, b, o); return o; }
+inline fn unpacklo_u64_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_unpacklo_u64(a, b, o); return o; }
+inline fn unpackhi_u64_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_unpackhi_u64(a, b, o); return o; }
+inline fn perm2x128_lo_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_perm2x128_lo(a, b, o); return o; }
+inline fn perm2x128_hi_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_perm2x128_hi(a, b, o); return o; }
+inline fn rotr_u32x8(a: u32x8, r: i64) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_rotr_u32(a, r, o); return o; }
+inline fn rotr_u32x4(a: u32x4, r: i64) -> u32x4 { var o = u32x4 { v: [0; 4] }; simd_raw::v16_rotr_u32(a, r, o); return o; }
 
 inline fn cmplt_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmplt_f32(a, b, o); return o; }
 inline fn cmple_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmple_f32(a, b, o); return o; }

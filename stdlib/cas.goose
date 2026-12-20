@@ -41,8 +41,7 @@ fn base_dir(out: u8[>..]&) {
 
 fn feed_len_prefixed(h: blake3::Hasher&, s: const u8[:]) {
     var le: u8[8] = [0; 8];
-    let n = s.len as! u64;
-    for i in 0..8 { le[i] = ((n >> ((i * 8) as u64)) & 0xFF) as! u8; }
+    store_le64(le[..], 0, s.len as! u64);
     blake3::update(h, le[..]);
     if s.len > 0 { blake3::update(h, s); }
 }

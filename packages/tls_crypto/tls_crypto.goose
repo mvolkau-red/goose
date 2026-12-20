@@ -26,6 +26,7 @@ extern fn version(out: u8[>..]&) = "goose_tls_version";
 extern fn raw_ctx_new(is_server: i32, verify_peer: i32, min_tls13: i32,
                       ca_pem: const u8[:], cert_pem: const u8[:],
                       key_pem: const u8[:]) -> u64 = "goose_tls_ctx_new";
+extern fn raw_ctx_set_alpn(ctx_h: u64, protos: const u8[:]) -> i32 = "goose_tls_ctx_set_alpn";
 extern fn raw_ctx_free(h: u64) = "goose_tls_ctx_free";
 
 extern fn raw_conn_new(ctx_h: u64, is_server: i32, sni: const u8[:],
@@ -38,6 +39,7 @@ extern fn raw_write_app(h: u64, plain: const u8[:]) -> i64 = "goose_tls_write_ap
 extern fn raw_read_app(h: u64, out: u8[>..]&, max_bytes: i64) -> i64 = "goose_tls_read_app";
 extern fn raw_shutdown(h: u64) -> i32 = "goose_tls_shutdown";
 extern fn raw_conn_version(h: u64, out: u8[>..]&) = "goose_tls_conn_version";
+extern fn raw_conn_alpn(h: u64, out: u8[>..]&) = "goose_tls_conn_alpn";
 
 extern fn self_signed_cert(cn: const u8[:], key_pem: const u8[:],
                            cert_pem_out: u8[>..]&) -> i32 = "goose_tls_self_signed_cert";
@@ -86,6 +88,10 @@ trusted fn ctx_server(cert_pem: const u8[:], key_pem: const u8[:],
     return TlsCtx { handle: h }, h != 0;
 }
 
+trusted fn ctx_set_alpn(ctx: const TlsCtx&, protos: const u8[:]) -> bool {
+    return ctx.handle != 0 && raw_ctx_set_alpn(ctx.handle, protos) == 1;
+}
+
 trusted fn ctx_close(ctx: linear TlsCtx) {
     if ctx.handle != 0 { raw_ctx_free(ctx.handle); }
 }
@@ -131,6 +137,10 @@ fn conn_shutdown(conn: const TlsConn&) -> i32 {
 
 fn conn_version(conn: const TlsConn&, out: u8[>..]&) {
     raw_conn_version(conn.handle, out);
+}
+
+fn conn_alpn(conn: const TlsConn&, out: u8[>..]&) {
+    raw_conn_alpn(conn.handle, out);
 }
 
 // ---- Typed JWS & AEAD Helpers ----

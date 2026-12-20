@@ -698,8 +698,8 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
         if rel_end < 0 { return false; }
         let hend = base + rel_end;
         let head = raw[base..hend - 4];
-        var nl: i64 = 0;
-        while nl < head.len && head[nl] != '\n' { nl += 1; }
+        let nl0 = find_byte(head, '\n');
+        let nl = if nl0 < 0 { head.len } else { nl0 };
         let sline = trim_ows(head[..nl]);
         if sline.len < 12 || !eq_ignore_ascii_case(sline[..5], "HTTP/") {
             err.append("invalid HTTP status line");
@@ -731,8 +731,8 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
         var has_te = false;
         var p: i64 = 0;
         while p < hblk.len {
-            var e = p;
-            while e < hblk.len && hblk[e] != '\n' { e += 1; }
+            let rel_e = find_byte(hblk[p..], '\n');
+            let e = if rel_e < 0 { hblk.len } else { p + rel_e };
             let line = trim_ows(hblk[p..e]);
             p = if e < hblk.len { e + 1 } else { e };
             let col = find_byte(line, ':');
@@ -741,7 +741,7 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
             let hval = trim_ows(line[col + 1..]);
             if eq_ignore_ascii_case(hname, "content-length") {
                 let cv, ok_cv = parse_dec_i64(hval);
-                if !ok_cv || cv < 0 || cv > max_body {
+                if !ok_cv || cv < 0 || (method != "HEAD" && cv > max_body) {
                     err.append("invalid or oversized Content-Length");
                     return true;
                 }
@@ -809,15 +809,14 @@ fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:],
                     st.complete = true;
                     return true;
                 }
-                var te = st.chunk_pos;
-                while te + 1 < body.len && !(body[te] == '\r' && body[te + 1] == '\n') { te += 1; }
-                if te + 1 >= body.len { return false; }
-                st.chunk_pos = te + 2;
+                let rel_te = find(body[st.chunk_pos..], "\r\n");
+                if rel_te < 0 { return false; }
+                st.chunk_pos = st.chunk_pos + rel_te + 2;
                 continue;
             }
-            var e = st.chunk_pos;
-            while e + 1 < body.len && !(body[e] == '\r' && body[e + 1] == '\n') { e += 1; }
-            if e + 1 >= body.len { return false; }
+            let rel_e = find(body[st.chunk_pos..], "\r\n");
+            if rel_e < 0 { return false; }
+            let e = st.chunk_pos + rel_e;
             var sz_end = e;
             let semi = find_byte(body[st.chunk_pos..e], ';');
             if semi >= 0 { sz_end = st.chunk_pos + semi; }
@@ -1080,7 +1079,7 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
             if recv_framing_advance(rframe, raw_resp[..], method, max_body) { break; }
             let rem = remaining_ms(ctx, now_mono());
             if rem <= 0 { resp.transport_err = true; resp.err.append("TLS read deadline exceeded"); return; }
-            let r = tls_crypto::conn_read_app(tconn, raw_resp, 65536);
+            let r = tls_crypto::conn_read_app(tconn, raw_resp, 16384);
             if r > 0 {
                 if !saw_first_byte { saw_first_byte = true; t_first = now_mono(); }
                 if raw_resp.len > max_wire {

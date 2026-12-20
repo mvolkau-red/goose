@@ -233,14 +233,7 @@ fn emu_read_u32_by_ptr(dptr: u64, fallback: u32) -> u32 {
 }
 
 fn emu_append_uleb(out: u8[>..]&, v0: u64) {
-    var v = v0
-    loop {
-        var b = (v & 0x7f) as! u8
-        v >>= 7
-        if v != 0 { b |= 0x80 }
-        out.push(b)
-        if v == 0 { break }
-    }
+    binary::write_uleb128(out, v0)
 }
 
 // Linear GPU handles (enforced statically at compile time: no VRAM leaks, no unawaited DMA).

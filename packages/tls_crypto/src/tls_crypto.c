@@ -56,6 +56,8 @@ typedef struct { const uint8_t *data; int64_t len; } gtc_sl_cu8;
 #define TC_SSL_ERROR_WANT_READ              2
 #define TC_SSL_ERROR_WANT_WRITE             3
 #define TC_SSL_ERROR_ZERO_RETURN            6
+#define TC_SSL_TLSEXT_ERR_OK                0
+#define TC_SSL_TLSEXT_ERR_NOACK             3
 
 #define TC_BIO_CTRL_PENDING                 10
 #define TC_BIO_CTRL_INFO                    3
@@ -104,6 +106,7 @@ typedef struct {
     int (*PEM_write_bio_PUBKEY)(void *bp, void *x);
     int (*PEM_write_bio_X509)(void *bp, void *x);
     void *(*d2i_PUBKEY)(void **a, const unsigned char **pp, long length);
+    void *(*d2i_X509)(void **a, const unsigned char **pp, long length);
     void (*X509_free)(void *x);
     void *(*X509_new)(void);
     int (*X509_set_version)(void *x, long version);
@@ -177,6 +180,7 @@ typedef struct {
     const void *(*TLS_server_method)(void);
     void *(*SSL_CTX_new)(const void *meth);
     void (*SSL_CTX_free)(void *ctx);
+    int (*SSL_CTX_up_ref)(void *ctx);
     long (*SSL_CTX_ctrl)(void *ctx, int cmd, long larg, void *parg);
     int (*SSL_CTX_set_min_proto_version)(void *ctx, uint16_t version);
     void (*SSL_CTX_set_verify)(void *ctx, int mode, void *cb);
@@ -185,9 +189,16 @@ typedef struct {
     int (*SSL_CTX_use_certificate)(void *ctx, void *x);
     int (*SSL_CTX_use_PrivateKey)(void *ctx, void *pkey);
     int (*SSL_CTX_check_private_key)(const void *ctx);
+    void (*SSL_CTX_set_alpn_select_cb)(void *ctx,
+                                       int (*cb)(void *ssl, const unsigned char **out,
+                                                 unsigned char *outlen,
+                                                 const unsigned char *in, unsigned int inlen,
+                                                 void *arg),
+                                       void *arg);
 
     void *(*SSL_new)(void *ctx);
     void (*SSL_free)(void *ssl);
+    void *(*SSL_get_SSL_CTX)(const void *ssl);
     void (*SSL_set_bio)(void *ssl, void *rbio, void *wbio);
     void (*SSL_set_connect_state)(void *ssl);
     void (*SSL_set_accept_state)(void *ssl);
@@ -196,6 +207,7 @@ typedef struct {
     void *(*SSL_get0_param)(void *ssl);
     int (*X509_VERIFY_PARAM_set1_ip_asc)(void *param, const char *ipasc);
     int (*SSL_set_alpn_protos)(void *ssl, const unsigned char *protos, unsigned int protos_len);
+    void (*SSL_get0_alpn_selected)(const void *ssl, const unsigned char **data, unsigned int *len);
     int (*SSL_do_handshake)(void *ssl);
     int (*SSL_read)(void *ssl, void *buf, int num);
     int (*SSL_write)(void *ssl, const void *buf, int num);
@@ -381,6 +393,7 @@ static void tc_load_once_impl(void) {
     LOAD_C(PEM_write_bio_PUBKEY);
     LOAD_C(PEM_write_bio_X509);
     LOAD_C(d2i_PUBKEY);
+    LOAD_C_OPT(d2i_X509);
     LOAD_C(X509_free);
     LOAD_C(X509_new);
     LOAD_C(X509_set_version);
@@ -447,6 +460,7 @@ static void tc_load_once_impl(void) {
     LOAD_S(TLS_server_method);
     LOAD_S(SSL_CTX_new);
     LOAD_S(SSL_CTX_free);
+    LOAD_S_OPT(SSL_CTX_up_ref);
     LOAD_S(SSL_CTX_ctrl);
     LOAD_S_OPT(SSL_CTX_set_min_proto_version);
     LOAD_S(SSL_CTX_set_verify);
@@ -455,9 +469,11 @@ static void tc_load_once_impl(void) {
     LOAD_S(SSL_CTX_use_certificate);
     LOAD_S(SSL_CTX_use_PrivateKey);
     LOAD_S(SSL_CTX_check_private_key);
+    LOAD_S_OPT(SSL_CTX_set_alpn_select_cb);
 
     LOAD_S(SSL_new);
     LOAD_S(SSL_free);
+    LOAD_S_OPT(SSL_get_SSL_CTX);
     LOAD_S(SSL_set_bio);
     LOAD_S(SSL_set_connect_state);
     LOAD_S(SSL_set_accept_state);
@@ -466,6 +482,7 @@ static void tc_load_once_impl(void) {
     LOAD_S_OPT(SSL_get0_param);
     LOAD_C_OPT(X509_VERIFY_PARAM_set1_ip_asc);
     LOAD_S_OPT(SSL_set_alpn_protos);
+    LOAD_S_OPT(SSL_get0_alpn_selected);
     LOAD_S(SSL_do_handshake);
     LOAD_S(SSL_read);
     LOAD_S(SSL_write);
@@ -522,6 +539,111 @@ void goose_tls_version(gs_rref out) {
 
 /* ---- Public FFI: Non-Blocking TLS 1.3 Memory-BIO ---- */
 
+#ifdef _WIN32
+static SRWLOCK g_tc_pool_lock = SRWLOCK_INIT;
+static void tc_pool_lock(void) { AcquireSRWLockExclusive(&g_tc_pool_lock); }
+static void tc_pool_unlock(void) { ReleaseSRWLockExclusive(&g_tc_pool_lock); }
+#else
+static pthread_mutex_t g_tc_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static void tc_pool_lock(void) { pthread_mutex_lock(&g_tc_pool_lock); }
+static void tc_pool_unlock(void) { pthread_mutex_unlock(&g_tc_pool_lock); }
+#endif
+
+/* 4-slot default client SSL_CTX pool indexed by `(verify_peer ? 2 : 0) | (min_tls13 ? 1 : 0)`.
+   Amortizes OS root CA store parsing (100+ certs) across all outbound HTTPS/S3/OIDC connections. */
+static void *g_tc_client_ctx_pool[4] = { NULL, NULL, NULL, NULL };
+
+/* Bounded server ALPN wire-list registry keyed by `SSL_CTX*`. */
+#define TC_MAX_ALPN_CTXS 64
+typedef struct {
+    void *ctx;
+    uint8_t protos[256];
+    unsigned int len;
+} tc_alpn_slot_t;
+static tc_alpn_slot_t g_tc_alpn_slots[TC_MAX_ALPN_CTXS];
+
+static int tc_alpn_select_cb(void *ssl, const unsigned char **out, unsigned char *outlen,
+                             const unsigned char *in, unsigned int inlen, void *arg) {
+    if (!in || inlen == 0 || !arg) return TC_SSL_TLSEXT_ERR_NOACK;
+    uintptr_t idx = (uintptr_t)arg - 1;
+    if (idx >= TC_MAX_ALPN_CTXS) return TC_SSL_TLSEXT_ERR_NOACK;
+    void *owner_ctx = (ssl && g_tc.SSL_get_SSL_CTX) ? g_tc.SSL_get_SSL_CTX(ssl) : NULL;
+    uint8_t srv[256];
+    unsigned int slen = 0;
+    tc_pool_lock();
+    if (g_tc_alpn_slots[idx].ctx != NULL &&
+        (!owner_ctx || g_tc_alpn_slots[idx].ctx == owner_ctx) &&
+        g_tc_alpn_slots[idx].len <= sizeof(srv)) {
+        slen = g_tc_alpn_slots[idx].len;
+        memcpy(srv, g_tc_alpn_slots[idx].protos, slen);
+    }
+    tc_pool_unlock();
+    if (slen == 0) return TC_SSL_TLSEXT_ERR_NOACK;
+    /* RFC 7301 server-preference match; `*out` points directly into OpenSSL's `in` buffer. */
+    unsigned int sp = 0;
+    while (sp < slen) {
+        unsigned int l = srv[sp++];
+        if (l == 0 || sp + l > slen) break;
+        unsigned int cp = 0;
+        while (cp < inlen) {
+            unsigned int cl = in[cp++];
+            if (cl == 0 || cp + cl > inlen) break;
+            if (cl == l && memcmp(srv + sp, in + cp, l) == 0) {
+                *out = in + cp;
+                *outlen = (unsigned char)cl;
+                return TC_SSL_TLSEXT_ERR_OK;
+            }
+            cp += cl;
+        }
+        sp += l;
+    }
+    return TC_SSL_TLSEXT_ERR_NOACK;
+}
+
+#ifdef _WIN32
+/* Dynamic Windows CryptoAPI ROOT store import (zero link-time crypt32 dependency). */
+typedef struct {
+    DWORD dwCertEncodingType;
+    const BYTE *pbCertEncoded;
+    DWORD cbCertEncoded;
+    void *pCertInfo;
+    void *hCertStore;
+} tc_win_cert_ctx_t;
+
+static int tc_load_win_root_certs(void *store) {
+    if (!store || !g_tc.d2i_X509 || !g_tc.X509_STORE_add_cert) return 0;
+    HMODULE hcrypt = LoadLibraryExA("crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!hcrypt) return 0;
+    typedef void *(WINAPI *fn_open_t)(ULONG_PTR, LPCSTR);
+    typedef const tc_win_cert_ctx_t *(WINAPI *fn_enum_t)(void *, const tc_win_cert_ctx_t *);
+    typedef BOOL (WINAPI *fn_close_t)(void *, DWORD);
+    fn_open_t pOpen = (fn_open_t)GetProcAddress(hcrypt, "CertOpenSystemStoreA");
+    fn_enum_t pEnum = (fn_enum_t)GetProcAddress(hcrypt, "CertEnumCertificatesInStore");
+    fn_close_t pClose = (fn_close_t)GetProcAddress(hcrypt, "CertCloseStore");
+    int added = 0;
+    if (pOpen && pEnum && pClose) {
+        void *hstore = pOpen(0, "ROOT");
+        if (hstore) {
+            const tc_win_cert_ctx_t *cert = NULL;
+            while ((cert = pEnum(hstore, cert)) != NULL) {
+                if (cert->pbCertEncoded && cert->cbCertEncoded > 0) {
+                    const unsigned char *p = (const unsigned char *)cert->pbCertEncoded;
+                    void *x = g_tc.d2i_X509(NULL, &p, (long)cert->cbCertEncoded);
+                    if (x) {
+                        if (g_tc.X509_STORE_add_cert(store, x) == 1) added++;
+                        g_tc.X509_free(x);
+                    }
+                }
+            }
+            tc_clear_ossl_err();
+            pClose(hstore, 0);
+        }
+    }
+    FreeLibrary(hcrypt);
+    return added;
+}
+#endif
+
 typedef struct {
     void *ssl;
     void *rbio; /* encrypted bytes from network -> SSL */
@@ -534,6 +656,19 @@ uint64_t goose_tls_ctx_new(int32_t is_server, int32_t verify_peer, int32_t min_t
     if (!tc_valid_sl(ca_pem, INT_MAX) || !tc_valid_sl(cert_pem, INT_MAX) || !tc_valid_sl(key_pem, INT_MAX)) {
         tc_set_err("tls_ctx_new: invalid PEM slice");
         return 0;
+    }
+    /* Fast path: default outbound client context (no custom CA/client cert) uses 4-slot pool. */
+    int use_pool = (!is_server && ca_pem.len == 0 && cert_pem.len == 0 && key_pem.len == 0 &&
+                    g_tc.SSL_CTX_up_ref != NULL);
+    int pool_idx = (verify_peer ? 2 : 0) | (min_tls13 ? 1 : 0);
+    if (use_pool) {
+        tc_pool_lock();
+        void *cached = g_tc_client_ctx_pool[pool_idx];
+        if (cached && g_tc.SSL_CTX_up_ref(cached) == 1) {
+            tc_pool_unlock();
+            return (uint64_t)(uintptr_t)cached;
+        }
+        tc_pool_unlock();
     }
     tc_clear_ossl_err();
     const void *meth = is_server ? g_tc.TLS_server_method() : g_tc.TLS_client_method();
@@ -572,11 +707,23 @@ uint64_t goose_tls_ctx_new(int32_t is_server, int32_t verify_peer, int32_t min_t
             return 0;
         }
     } else if (verify_peer) {
-        if (g_tc.SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        int def_ok = (g_tc.SSL_CTX_set_default_verify_paths(ctx) == 1);
+#ifdef _WIN32
+        void *store = g_tc.SSL_CTX_get_cert_store(ctx);
+        int win_added = tc_load_win_root_certs(store);
+        if (!def_ok && win_added == 0) {
             tc_capture_ossl_err("SSL_CTX_set_default_verify_paths");
             g_tc.SSL_CTX_free(ctx);
             return 0;
         }
+        tc_clear_ossl_err();
+#else
+        if (!def_ok) {
+            tc_capture_ossl_err("SSL_CTX_set_default_verify_paths");
+            g_tc.SSL_CTX_free(ctx);
+            return 0;
+        }
+#endif
     }
 
     if (cert_pem.len > 0) {
@@ -621,12 +768,74 @@ uint64_t goose_tls_ctx_new(int32_t is_server, int32_t verify_peer, int32_t min_t
             return 0;
         }
     }
+    if (use_pool) {
+        tc_pool_lock();
+        if (g_tc_client_ctx_pool[pool_idx] == NULL) {
+            if (g_tc.SSL_CTX_up_ref(ctx) == 1) {
+                g_tc_client_ctx_pool[pool_idx] = ctx;
+            }
+        }
+        tc_pool_unlock();
+    }
     return (uint64_t)(uintptr_t)ctx;
 }
 
 void goose_tls_ctx_free(uint64_t h) {
     if (!h || !g_tc.ok) return;
-    g_tc.SSL_CTX_free((void *)(uintptr_t)h);
+    void *ctx = (void *)(uintptr_t)h;
+    tc_pool_lock();
+    for (int i = 0; i < TC_MAX_ALPN_CTXS; i++) {
+        if (g_tc_alpn_slots[i].ctx == ctx) {
+            g_tc_alpn_slots[i].ctx = NULL;
+            g_tc_alpn_slots[i].len = 0;
+        }
+    }
+    tc_pool_unlock();
+    g_tc.SSL_CTX_free(ctx);
+}
+
+int32_t goose_tls_ctx_set_alpn(uint64_t ctx_h, gtc_sl_cu8 protos) {
+    if (!ctx_h || !tc_ensure_loaded() || !g_tc.SSL_CTX_set_alpn_select_cb) return 0;
+    if (!tc_valid_sl(protos, 255) || protos.len <= 0) {
+        tc_set_err("tls_ctx_set_alpn: invalid wire-format ALPN list");
+        return 0;
+    }
+    /* Validate RFC 7301 length-prefixed protocol list before storing. */
+    int64_t p = 0;
+    while (p < protos.len) {
+        uint8_t l = protos.data[p++];
+        if (l == 0 || p + l > protos.len) {
+            tc_set_err("tls_ctx_set_alpn: malformed length-prefixed ALPN list");
+            return 0;
+        }
+        p += l;
+    }
+    void *ctx = (void *)(uintptr_t)ctx_h;
+    tc_pool_lock();
+    /* Never mutate shared pooled client contexts. */
+    for (int k = 0; k < 4; k++) {
+        if (g_tc_client_ctx_pool[k] == ctx) {
+            tc_pool_unlock();
+            tc_set_err("tls_ctx_set_alpn: cannot set server ALPN on pooled client context");
+            return 0;
+        }
+    }
+    int slot = -1;
+    for (int i = 0; i < TC_MAX_ALPN_CTXS; i++) {
+        if (g_tc_alpn_slots[i].ctx == ctx) { slot = i; break; }
+        if (slot < 0 && g_tc_alpn_slots[i].ctx == NULL) slot = i;
+    }
+    if (slot < 0) {
+        tc_pool_unlock();
+        tc_set_err("tls_ctx_set_alpn: ALPN context table full");
+        return 0;
+    }
+    g_tc_alpn_slots[slot].ctx = ctx;
+    g_tc_alpn_slots[slot].len = (unsigned int)protos.len;
+    memcpy(g_tc_alpn_slots[slot].protos, protos.data, (size_t)protos.len);
+    tc_pool_unlock();
+    g_tc.SSL_CTX_set_alpn_select_cb(ctx, tc_alpn_select_cb, (void *)(uintptr_t)(slot + 1));
+    return 1;
 }
 
 uint64_t goose_tls_conn_new(uint64_t ctx_h, int32_t is_server, gtc_sl_cu8 sni, gtc_sl_cu8 alpn) {
@@ -719,7 +928,7 @@ int64_t goose_tls_drain_net(uint64_t h, gs_rref out) {
     long pend = g_tc.BIO_ctrl(c->wbio, TC_BIO_CTRL_PENDING, 0, NULL);
     if (pend <= 0) return 0;
     if (pend > (16 * 1024 * 1024)) pend = 16 * 1024 * 1024;
-    uint8_t stack_buf[4096];
+    uint8_t stack_buf[16384];
     uint8_t *tmp = (pend <= (long)sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)pend);
     if (!tmp) return -1;
     int got = g_tc.BIO_read(c->wbio, tmp, (int)pend);
@@ -758,7 +967,7 @@ int64_t goose_tls_read_app(uint64_t h, gs_rref out, int64_t max_bytes) {
     if (!h || !g_tc.ok || max_bytes <= 0) return -1;
     if (max_bytes > 16 * 1024 * 1024) max_bytes = 16 * 1024 * 1024;
     tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
-    uint8_t stack_buf[4096];
+    uint8_t stack_buf[16384];
     uint8_t *tmp = (max_bytes <= (int64_t)sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)max_bytes);
     if (!tmp) return -1;
     tc_clear_ossl_err();
@@ -788,6 +997,15 @@ void goose_tls_conn_version(uint64_t h, gs_rref out) {
     tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
     const char *v = g_tc.SSL_get_version(c->ssl);
     if (v) tc_append_bytes(out, (const uint8_t *)v, (int64_t)strlen(v));
+}
+
+void goose_tls_conn_alpn(uint64_t h, gs_rref out) {
+    if (!h || !g_tc.ok || !g_tc.SSL_get0_alpn_selected) return;
+    tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
+    const unsigned char *data = NULL;
+    unsigned int len = 0;
+    g_tc.SSL_get0_alpn_selected(c->ssl, &data, &len);
+    if (data && len > 0) tc_append_bytes(out, data, (int64_t)len);
 }
 
 /* ---- Self-signed X.509 certificate generator (for in-process TLS 1.3 tests & local dev) ---- */
@@ -1133,7 +1351,7 @@ int32_t goose_tls_aead_seal(gtc_sl_cu8 key32, gtc_sl_cu8 nonce12, gtc_sl_cu8 aad
     void *cctx = g_tc.EVP_CIPHER_CTX_new();
     if (!cctx) return 0;
     size_t cap = (size_t)plain.len + 32;
-    uint8_t stack_buf[4096];
+    uint8_t stack_buf[16384];
     uint8_t *dst = (cap <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(cap);
     if (!dst) { g_tc.EVP_CIPHER_CTX_free(cctx); return 0; }
     int ok = g_tc.EVP_EncryptInit_ex(cctx, g_tc.EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
@@ -1174,7 +1392,7 @@ int32_t goose_tls_aead_open(gtc_sl_cu8 key32, gtc_sl_cu8 nonce12, gtc_sl_cu8 aad
     void *cctx = g_tc.EVP_CIPHER_CTX_new();
     if (!cctx) return 0;
     size_t cap = (size_t)ct_len + 16;
-    uint8_t stack_buf[4096];
+    uint8_t stack_buf[16384];
     uint8_t *dst = (cap <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(cap);
     if (!dst) { g_tc.EVP_CIPHER_CTX_free(cctx); return 0; }
     int ok = g_tc.EVP_DecryptInit_ex(cctx, g_tc.EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&

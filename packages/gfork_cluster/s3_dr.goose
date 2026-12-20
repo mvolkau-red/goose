@@ -299,17 +299,21 @@ fn reset_manifest(out: DrManifest&) {
 fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
     reset_manifest(out);
     if raw.len < HDR_LEN + 256 + 96 { return false; }
-    if binary::u32le(raw, 0) != MANIFEST_MAGIC { return false; }
-    let fmt_ver = binary::u32le(raw, 60);
+    let c0 = binary::open_single_read(raw);
+    let hdr, ok_hdr, c1 = binary::open_single_read_span<64>(raw, c0);
+    let _ = binary::close_single_read(c1);
+    if !ok_hdr { return false; }
+    if binary::span_u32le<64>(hdr, 0) != MANIFEST_MAGIC { return false; }
+    let fmt_ver = binary::span_u32le<64>(hdr, 60);
     if fmt_ver != 0 && fmt_ver != MANIFEST_FMT_V2 { return false; }
-    out.version = binary::u64le(raw, 4);
-    out.base_lsn = binary::u64le(raw, 12);
-    out.max_lsn = binary::u64le(raw, 20);
-    out.created_wall = binary::u64le(raw, 28) as! i64;
-    out.tenant_id = binary::u64le(raw, 36);
-    out.epoch = binary::u64le(raw, 44);
-    let blen = binary::u32le(raw, 52) as i64;
-    let nch = binary::u32le(raw, 56) as i64;
+    out.version = binary::span_u64le<64>(hdr, 4);
+    out.base_lsn = binary::span_u64le<64>(hdr, 12);
+    out.max_lsn = binary::span_u64le<64>(hdr, 20);
+    out.created_wall = binary::span_u64le<64>(hdr, 28) as! i64;
+    out.tenant_id = binary::span_u64le<64>(hdr, 36);
+    out.epoch = binary::span_u64le<64>(hdr, 44);
+    let blen = binary::span_u32le<64>(hdr, 52) as i64;
+    let nch = binary::span_u32le<64>(hdr, 56) as i64;
     if blen <= 0 || blen > 128 || nch < 0 || nch > 1000000 { return false; }
     let ch_stride = if fmt_ver == MANIFEST_FMT_V2 { CHUNK_META_V2_LEN } else { CHUNK_META_LEN };
     let min_body = HDR_LEN + blen + 256 + nch * ch_stride + (if fmt_ver == MANIFEST_FMT_V2 { 56 } else { 0 });
@@ -334,8 +338,8 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
             bloom_lo:  if fmt_ver == MANIFEST_FMT_V2 { binary::u64le(raw, pos + 93) } else { 0 },
             bloom_hi:  if fmt_ver == MANIFEST_FMT_V2 { binary::u64le(raw, pos + 101) } else { 0 },
         };
-        for j in 0..32 { c.digest[j] = raw[pos + 28 + j]; }
-        for j in 0..32 { c.obj_digest[j] = raw[pos + 60 + j]; }
+        binary::copy_bytes(c.digest[..], raw[pos + 28..pos + 60]);
+        binary::copy_bytes(c.obj_digest[..], raw[pos + 60..pos + 92]);
         out.chunks.push(c);
         pos += ch_stride;
     }
@@ -344,7 +348,7 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
         out.aead_kid = binary::u32le(raw, pos + 4);
         out.signer_kid = binary::u32le(raw, pos + 8);
         out.merkle_n = binary::u64le(raw, pos + 12);
-        for j in 0..32 { out.mmr_root[j] = raw[pos + 20 + j]; }
+        binary::copy_bytes(out.mmr_root[..], raw[pos + 20..pos + 52]);
         let ncurs = binary::u32le(raw, pos + 52) as i64;
         pos += 56;
         if ncurs < 0 || ncurs > 4096 { return false; }
@@ -354,7 +358,7 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
             pos += 1;
             if gl <= 0 || gl > 64 || pos + gl + 16 > raw.len - 96 { return false; }
             var dc = gfork_core::DurableCursor { group_len: gl, .. };
-            for b in 0..gl { dc.group[b] = raw[pos + b]; }
+            binary::copy_bytes(dc.group[0..gl], raw[pos..pos + gl]);
             pos += gl;
             dc.acked_lsn = binary::u64le(raw, pos);
             dc.updated_ms = binary::u64le(raw, pos + 8);
@@ -363,8 +367,8 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
         }
     }
     if pos + 96 != raw.len { return false; }
-    for j in 0..32 { out.manifest_hash[j] = raw[pos + j]; }
-    for j in 0..64 { out.sig[j] = raw[pos + 32 + j]; }
+    binary::copy_bytes(out.manifest_hash[..], raw[pos..pos + 32]);
+    binary::copy_bytes(out.sig[..], raw[pos + 32..pos + 96]);
     let expect = blake3::hash(raw[..pos]);
     return blake3::digest_eq(expect, out.manifest_hash);
 }
