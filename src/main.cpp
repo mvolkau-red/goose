@@ -1822,6 +1822,7 @@ Options:
   --comptime-trace      Print start, live progress, done lines, and sorted
                         duration + peak RSS summary footer to stderr.
   --comptime-opt        Compile `#check #run` programs to cached native `--release` binaries.
+  --opt-limit N         Cap optimizer & BCE rewrites to N (bisect miscompiles; -1 = unlimited).
   --comptime-strict     Make it an error for a `#run` to read a file that no
                         `#import_file` above it declares (a warning without).
   --contracts-prop      Run the file's contracts as property tests: generate arguments,
@@ -2568,8 +2569,14 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             auto sdirs = StdlibDirs(stdlib, exe);
             ParseProgram(gast, file, sdirs, DirOf(exe));
             set<string> secret_types;
-            for (auto st : gast.structs)
-                if (st) for (auto &nt : st->notes) if (nt.name == "secret") { secret_types.insert(string(st->name)); secret_types.insert(string(st->qname)); }
+            for (auto st : gast.structs) {
+                if (!st) continue;
+                bool ssec = false;
+                for (auto &nt : st->notes) if (nt.name == "secret") ssec = true;
+                for (auto &fl : st->fields)
+                    for (auto &nt : fl.notes) if (nt.name == "secret") ssec = true;
+                if (ssec) { secret_types.insert(string(st->name)); secret_types.insert(string(st->qname)); }
+            }
             for (auto en : gast.enums)
                 if (en) for (auto &nt : en->notes) if (nt.name == "secret") { secret_types.insert(string(en->name)); secret_types.insert(string(en->qname)); }
             auto type_has_secret = [&](TypeExpr *t) {
@@ -2587,6 +2594,28 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 }
                 return false;
             };
+            // Fixpoint-propagate transitive secret structs, enums, and type aliases.
+            bool sec_changed = true;
+            while (sec_changed) {
+                sec_changed = false;
+                for (auto st : gast.structs) {
+                    if (!st || secret_types.count(string(st->qname))) continue;
+                    bool hit = false;
+                    for (auto &fl : st->fields) if (type_has_secret(fl.type)) { hit = true; break; }
+                    if (hit) { secret_types.insert(string(st->name)); secret_types.insert(string(st->qname)); sec_changed = true; }
+                }
+                for (auto en : gast.enums) {
+                    if (!en || secret_types.count(string(en->qname))) continue;
+                    bool hit = false;
+                    for (auto &vr : en->variants)
+                        for (auto &fl : vr.fields) if (type_has_secret(fl.type)) { hit = true; break; }
+                    if (hit) { secret_types.insert(string(en->name)); secret_types.insert(string(en->qname)); sec_changed = true; }
+                }
+                for (auto al : gast.aliases) {
+                    if (!al || secret_types.count(string(al->qname))) continue;
+                    if (type_has_secret(al->type)) { secret_types.insert(string(al->name)); secret_types.insert(string(al->qname)); sec_changed = true; }
+                }
+            }
             for (auto sf : gast.functions) {
                 if (!sf || sf->isextern || sf->isnested || gast.StdlibFile(sf->line.fileidx)) continue;
                 bool is_cf = sf->checkfree;
@@ -3053,7 +3082,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         };
         vector<GateRes> gres;
         size_t n_checked = 0, n_passed = 0, n_failed = 0;
-        string eff_ct = ct_mode.empty() ? "loop" : ct_mode;
+        string eff_ct = ct_mode.empty() ? "strict" : ct_mode;
         for (auto &gt : gate_targets) {
             GateRes gr;
             gr.qname = gt.qname;
@@ -3066,14 +3095,16 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             std::sort(syms.begin(), syms.end());
             gr.syms = syms.size();
             if (syms.empty()) {
-                gr.status = "SKIP_DEAD";
-                gr.detail = "uncalled/dead-stripped from binary";
+                n_checked++;
+                gr.status = "FAIL";
+                gr.detail = "verified target missing from audit binary (inlined, dead-stripped, or uncalled)";
+                n_failed++;
                 gres.push_back(std::move(gr));
                 continue;
             }
             n_checked++;
             gr.traps = count_sym_traps_transitive(syms, gr.insns);
-            if (gt.is_ct) {
+            if (gt.is_ct || gt.is_secret) {
                 size_t ct_insns = 0, ct_callees = 0;
                 vector<string> ct_viols;
                 run_ct_check(syms, eff_ct, ct_insns, ct_callees, ct_viols);
@@ -3736,6 +3767,47 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     }
 }
 
+// Step 43-0 (CP-012): Deterministic `B_PRINT` stdout capture state for `test_fn1` JIT CAS.
+struct TestFn1CaptureState {
+    string bprefix, eprefix;
+    vector<string> keys;
+    vector<string> bufs;
+    vector<bool> ran;
+    int cur_slot = -1;
+};
+static TestFn1CaptureState *g_test_fn1_cap = nullptr;
+static void TestFn1OutBytes(const void *p, int64_t len) {
+    auto *st = g_test_fn1_cap;
+    if (st && p && len > 0) {
+        string_view sv((const char *)p, (size_t)len);
+        if (sv.size() > st->bprefix.size() + 1 && sv.back() == '\n' &&
+            sv.compare(0, st->bprefix.size(), st->bprefix) == 0) {
+            int slot = atoi(string(sv.substr(st->bprefix.size(), sv.size() - st->bprefix.size() - 1)).c_str());
+            if (slot >= 0 && slot < (int)st->bufs.size()) {
+                st->cur_slot = slot;
+                st->bufs[slot].clear();
+                st->ran[slot] = false;
+            }
+            return;
+        }
+        if (sv.size() > st->eprefix.size() + 1 && sv.back() == '\n' &&
+            sv.compare(0, st->eprefix.size(), st->eprefix) == 0) {
+            int slot = atoi(string(sv.substr(st->eprefix.size(), sv.size() - st->eprefix.size() - 1)).c_str());
+            if (slot >= 0 && slot < (int)st->ran.size()) st->ran[slot] = true;
+            if (st->cur_slot == slot) st->cur_slot = -1;
+            return;
+        }
+        if (st->cur_slot >= 0 && st->cur_slot < (int)st->bufs.size()) {
+            auto &b = st->bufs[st->cur_slot];
+            if (b.size() <= 65536) b.append(sv.data(), sv.size());
+        }
+    }
+    if (p && len > 0) {
+        fwrite(p, 1, (size_t)len, stdout);
+        fflush(stdout);
+    }
+}
+
 int Main(int argc, char **argv) {
     auto exe = ExePath(argv[0]);
     // The verb forms, `goose run|build|check|doc|fetch|format|toolchain|version|help ...`.
@@ -3887,6 +3959,7 @@ int Main(int argc, char **argv) {
     // -g keeps every function as a frame of its own: no inlining,
     // unless an -O asks for it.
     auto optlevel = -1;
+    int opt_limit = -1;
     vector<string> cdefines, progargs, includenames, files;
     for (int i = firstarg; i < argc; i++) {
         string arg = argv[i];
@@ -4257,6 +4330,19 @@ int Main(int argc, char **argv) {
         else if (arg == "-O0") optlevel = 0;
         else if (arg == "-O1") optlevel = 1;
         else if (arg == "-O2") optlevel = 2;
+        else if (arg == "--opt-limit" && i + 1 < argc) {
+            char *ep = nullptr;
+            long long v = strtoll(argv[++i], &ep, 10);
+            if (!ep || *ep || v < -1 || v > INT_MAX) { fprintf(stderr, "--opt-limit takes an integer >= -1\n"); return 1; }
+            opt_limit = (int)v;
+        }
+        else if (arg.rfind("--opt-limit=", 0) == 0) {
+            auto sv = arg.substr(12);
+            char *ep = nullptr;
+            long long v = strtoll(sv.c_str(), &ep, 10);
+            if (sv.empty() || !ep || *ep || v < -1 || v > INT_MAX) { fprintf(stderr, "--opt-limit takes an integer >= -1\n"); return 1; }
+            opt_limit = (int)v;
+        }
         else if (arg == "-o" && i + 1 < argc) outname = argv[++i];
         else if (arg == "--header" && i + 1 < argc) headername = argv[++i];
         else if (arg == "--depfile") {
@@ -4910,11 +4996,11 @@ int Main(int argc, char **argv) {
                 st.cc_ms, st.link_ms, total, rss_mb);
     };
     bool main_hermetic = false;
-    vector<string> pending_test_fn_keys;
+    TestFn1CaptureState test_fn1_cap;
     int test_fn_cached = 0;
     auto compile = [&]() -> int {
         main_hermetic = false;
-        pending_test_fn_keys.clear();
+        test_fn1_cap = TestFn1CaptureState {};
         test_fn_cached = 0;
         st = StageTimings {};
         if (tokens) {
@@ -5241,8 +5327,12 @@ int Main(int argc, char **argv) {
             if (keep_vs) {
                 set<const SStruct *> sec_st;
                 set<const SEnum *> sec_en;
-                for (auto st : ast.structs)
-                    if (st) for (auto &nt : st->notes) if (nt.name == "secret") sec_st.insert(st);
+                for (auto st : ast.structs) {
+                    if (!st) continue;
+                    for (auto &nt : st->notes) if (nt.name == "secret") sec_st.insert(st);
+                    for (auto &fl : st->fields)
+                        for (auto &nt : fl.notes) if (nt.name == "secret") sec_st.insert(st);
+                }
                 for (auto en : ast.enums)
                     if (en) for (auto &nt : en->notes) if (nt.name == "secret") sec_en.insert(en);
                 function<bool(TypeExpr *, int)> has_sec_ty = [&](TypeExpr *t, int depth) -> bool {
@@ -5258,11 +5348,28 @@ int Main(int argc, char **argv) {
                         if (sec_en.count(t->enu->en)) return true;
                         for (auto bt : t->enu->args) if (has_sec_ty(bt, depth + 1)) return true;
                     }
-                    if (t->named) {
+                    if ((t->kind == TY_UNRESOLVED || t->kind == TY_GENERIC) && t->named) {
                         for (auto ta : t->named->args) if (has_sec_ty(ta, depth + 1)) return true;
                     }
                     return false;
                 };
+                // Fixpoint-propagate transitive secret structs/enums so nested carriers stay pinned too.
+                bool prop = true;
+                while (prop) {
+                    prop = false;
+                    for (auto st : ast.structs) {
+                        if (!st || sec_st.count(st)) continue;
+                        for (auto &fl : st->fields)
+                            if (has_sec_ty(fl.type, 0)) { sec_st.insert(st); prop = true; break; }
+                    }
+                    for (auto en : ast.enums) {
+                        if (!en || sec_en.count(en)) continue;
+                        bool hit = false;
+                        for (auto &vr : en->variants)
+                            for (auto &fl : vr.fields) if (has_sec_ty(fl.type, 0)) { hit = true; break; }
+                        if (hit) { sec_en.insert(en); prop = true; }
+                    }
+                }
                 for (auto sf : ast.functions) {
                     if (!sf || sf->isextern || sf->isnested || ast.StdlibFile(sf->line.fileidx)) continue;
                     bool pin = sf->checkfree;
@@ -5291,7 +5398,9 @@ int Main(int argc, char **argv) {
         // Step 42-0: Per-`test_*` semantic CAS (`test_fn1`) for `#platform test;` suites!
         // Skips bodies of unchanged hermetic 0-arg `test_*` functions called solely from `main`,
         // while `main` still prints `PASS: <nm>` and runs any modified or impure tests.
-        if (verb == "test" && jit && !nocgen && progargs.empty() && !debuginfo &&
+        // Stage 38B + Step 43-0 (CP-012): Per-function `test_fn1` CAS for `goose test` JIT runs
+        // (supports deterministic `B_PRINT`-only stdout capture/replay via `gs_out_bytes` override).
+        if (verb == "test" && jit && !nocgen && progargs.empty() && !debuginfo && opt_limit < 0 &&
             !noscriptcache && cas::Z3CacheEnabled() && purity &&
             !verdict && !audit && auditpolicy.empty() && !contracts_require_proved &&
             !contractstest && !contractsreport && !contractsmutate &&
@@ -5303,8 +5412,9 @@ int Main(int argc, char **argv) {
                 if (!sp->sf->dylib.empty()) has_dylib = true;
                 if (sp->sf->qname == "main") main_sp = sp;
             }
-            constexpr uint32_t kNonHermetic = EF_FS | EF_NET | EF_OS_TIME | EF_EXTERN |
-                                              EF_THREAD | EF_BLOCKING | EF_IMPURE | EF_DEBUG;
+            constexpr uint32_t kNonHermeticStrict = EF_FS | EF_NET | EF_OS_TIME | EF_EXTERN |
+                                                    EF_THREAD | EF_BLOCKING | EF_DEBUG;
+            constexpr uint32_t kNonHermetic = kNonHermeticStrict | EF_IMPURE;
             bool globals_hermetic = !has_dylib;
             if (globals_hermetic) {
                 function<void(Node *)> check_gl = [&](Node *n) {
@@ -5366,11 +5476,31 @@ int Main(int argc, char **argv) {
                         if (g) for (auto vd : g->defs) if (vd) gl_by_def[vd] = g;
                     string cdef_sig;
                     for (auto &cd : cdefines) { cdef_sig += cd; cdef_sig.push_back('\0'); }
+                    auto cu8slice = ast.ConstOf(ast.SliceOf(ast.inttypes[IS_U8], Line {}));
+                    auto make_print_lit = [&](Line ln, string txt) -> Call * {
+                        auto sl = ast.New<StrLit>(ln, std::move(txt));
+                        sl->exprtype = cu8slice;
+                        auto id = ast.New<Ident>(ln, ast.Intern("print"));
+                        id->exprtype = ast.voidtype;
+                        auto cl = ast.New<Call>(ln, id);
+                        cl->builtin = B_PRINT;
+                        cl->args.push_back(sl);
+                        cl->exprtype = ast.voidtype;
+                        return cl;
+                    };
+                    auto nonce = Blake3::HashHex(cat((uint64_t)chrono::steady_clock::now().time_since_epoch().count(),
+                                                     ":", (uintptr_t)&ast)).substr(0, 16);
+                    test_fn1_cap.bprefix = cat("\x1dGS_TFN_", nonce, "_B");
+                    test_fn1_cap.eprefix = cat("\x1dGS_TFN_", nonce, "_E");
                     for (auto tsp : main_test_calls) {
-                        if (called_outside_main.count(tsp)) continue;
+                        if (called_outside_main.count(tsp) || tsp->sf->isnested) continue;
                         if (tsp->sf->checkfree || !tsp->sf->requires_.empty() || !tsp->sf->ensures_.empty()) continue;
-                        if ((purity->EffectsOf(tsp) & kNonHermetic) != 0) continue;
-                        // Hash concrete FnSpec + ALL transitively referenced globals (incl. global inits & callees).
+                        uint32_t teff = purity->EffectsOf(tsp);
+                        if ((teff & kNonHermeticStrict) != 0) continue;
+                        bool need_print_audit = (teff & EF_IMPURE) != 0;
+                        bool det_print_ok = true;
+                        // Hash concrete FnSpec + ALL transitively referenced globals (incl. global inits & callees),
+                        // and when EF_IMPURE is set verify the ONLY side effect is deterministic `B_PRINT`.
                         Blake3 gh;
                         gh.Update(thasher.HashFnSpec(tsp));
                         gh.UpdateByte('\n');
@@ -5378,15 +5508,34 @@ int Main(int argc, char **argv) {
                         set<const FnSpec *> seen_sp;
                         vector<string> ghashes;
                         function<void(Node *, bool)> scan_g = [&](Node *n, bool in_gl_init) {
-                            if (!n) return;
+                            if (!n || !det_print_ok) return;
+                            if (need_print_audit && Is<InlineBlock>(n)) { det_print_ok = false; return; }
                             if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->isglobal) {
+                                if (need_print_audit && id->vdef->isvar) { det_print_ok = false; return; }
                                 if (auto git = gl_by_def.find(id->vdef); git != gl_by_def.end() && seen_g.insert(git->second).second) {
                                     ghashes.push_back(thasher.HashGlobal(git->second));
                                     for (auto in : git->second->inits) scan_g(in, true);
                                 }
                             } else if (auto c = Is<Call>(n)) {
+                                if (need_print_audit) {
+                                    if (c->builtin >= 0) {
+                                        if (!Purity::BuiltinOk(c->builtin) && c->builtin != B_PRINT) {
+                                            det_print_ok = false; return;
+                                        }
+                                    } else if (!c->spec && c->dispatch.empty() && !c->fvbody) {
+                                        det_print_ok = false; return;
+                                    }
+                                }
                                 auto visit_cal = [&](FnSpec *csp, bool hash_spec) {
-                                    if (!csp || !csp->body || !seen_sp.insert(csp).second) return;
+                                    if (!csp) return;
+                                    if (need_print_audit) {
+                                        bool pure_ext = !csp->body && csp->sf && csp->sf->isextern &&
+                                                        (csp->sf->ispure || Purity::IsSimSafePureIntrinsic(csp->sf->cname));
+                                        if ((!csp->body && !pure_ext) || (purity->EffectsOf(csp) & kNonHermeticStrict) != 0) {
+                                            det_print_ok = false; return;
+                                        }
+                                    }
+                                    if (!csp->body || !seen_sp.insert(csp).second) return;
                                     if (hash_spec) ghashes.push_back(thasher.HashFnSpec(csp));
                                     scan_g(csp->body, in_gl_init);
                                 };
@@ -5395,22 +5544,41 @@ int Main(int argc, char **argv) {
                                     for (auto d : c->dispatch) visit_cal(d, in_gl_init);
                                 }
                                 for (auto &fsp : c->fmtspecs) visit_cal(fsp.second, true);
+                                if (c->fvbody) scan_g(c->fvbody, in_gl_init);
+                                if (c->defaultinit) scan_g(c->defaultinit, in_gl_init);
                             }
                             RunChildren(n, [&](Node *ch) { scan_g(ch, in_gl_init); });
                         };
                         seen_sp.insert(tsp);
                         scan_g(tsp->body, false);
+                        if (!det_print_ok) continue;
                         std::sort(ghashes.begin(), ghashes.end());
                         for (auto &s : ghashes) { gh.Update(s); gh.UpdateByte('\n'); }
                         auto tkey = cas::KeyHex2("test_fn1", gh.Hex(),
                             cat(CompilerVersion(), "|", RuntimeVersion(), "|",
                                 debug ? "D" : "R", "|", optlevel, "|", ast.target.os, "|", ast.target.arch, "|", cdef_sig));
-                        if (cas::Exists(tkey, "ok")) {
+                        string cached_ok;
+                        if (cas::Get(tkey, cached_ok, "ok") && cached_ok.rfind("ok\n", 0) == 0) {
+                            string replay = cached_ok.substr(3);
                             tsp->body->stmts.clear();
                             tsp->body->tail = nullptr;
+                            if (!replay.empty()) {
+                                if (replay.back() == '\n') replay.pop_back();
+                                tsp->body->stmts.push_back(make_print_lit(tsp->sf->line, std::move(replay)));
+                            }
                             test_fn_cached++;
                         } else {
-                            pending_test_fn_keys.push_back(std::move(tkey));
+                            int slot = (int)test_fn1_cap.keys.size();
+                            test_fn1_cap.keys.push_back(std::move(tkey));
+                            test_fn1_cap.bufs.emplace_back();
+                            test_fn1_cap.ran.push_back(false);
+                            auto bcall = make_print_lit(tsp->sf->line, cat(test_fn1_cap.bprefix, slot));
+                            auto eblk = ast.New<Block>(tsp->sf->line);
+                            eblk->stmts.push_back(make_print_lit(tsp->sf->line, cat(test_fn1_cap.eprefix, slot)));
+                            eblk->exprtype = ast.voidtype;
+                            auto edef = ast.New<Defer>(tsp->sf->line, eblk);
+                            edef->exprtype = ast.voidtype;
+                            tsp->body->stmts.insert(tsp->body->stmts.begin(), { bcall, edef });
                         }
                     }
                 }
@@ -5418,8 +5586,10 @@ int Main(int argc, char **argv) {
         }
         string dumpspecs;
         auto t_opt = chrono::steady_clock::now();
+        int opt_used = 0;
         auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr,
-                                fastbuild && optlevel == 0 && nobce);
+                                fastbuild && optlevel == 0 && nobce && opt_limit < 0,
+                                opt_limit, &opt_used);
         st.opt_ms = ms_since(t_opt);
         if (specs) fputs(dumpspecs.c_str(), stdout);
         if (stats) fprintf(msgs, "typechecked ok: %d specialization(s), %d struct/%d enum instance(s); "
@@ -5451,11 +5621,14 @@ int Main(int argc, char **argv) {
         if (bce_ran) {
             auto t_bce = chrono::steady_clock::now();
             bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
-            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf);
+            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used);
             st.bce_ms = ms_since(t_bce);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
-        } else if (nobce) {
+        }
+        if (opt_limit >= 0 && stats)
+            fprintf(msgs, "opt-limit: applied %d/%d\n", opt_used, opt_limit);
+        if (!bce_ran && nobce) {
             for (auto sf : ast.functions)
                 // Not for the standard library's checkfree helpers, or every
                 // program that imports std would get the warning.
@@ -5850,7 +6023,7 @@ int Main(int argc, char **argv) {
             fflush(msgs);
             return RunPassthrough(av);
         };
-        bool want_script_cache = verb == "run" && !noscriptcache && !debuginfo && !nocgen &&
+        bool want_script_cache = verb == "run" && !noscriptcache && !debuginfo && !nocgen && opt_limit < 0 &&
                                  !parseonly && !dump && !tokens && !multitest && !contractsprop &&
                                  (scriptcache || script_has_shebang(file));
         string script_dir, script_bin, script_deps;
@@ -6063,7 +6236,7 @@ int Main(int argc, char **argv) {
             // EF_OS_TIME|EF_EXTERN|EF_THREAD|EF_BLOCKING|EF_IMPURE == 0`, which also excludes
             // stdout/stderr/os_arg), no progargs, no native packages, and `--no-cache` not set.
             string hermetic_test_ok;
-            if (verb == "test" && main_hermetic && progargs.empty() && !debuginfo &&
+            if (verb == "test" && main_hermetic && progargs.empty() && !debuginfo && opt_limit < 0 &&
                 nativepkgs.empty() && !noscriptcache && cas::Z3CacheEnabled()) {
                 auto tkey = cas::KeyHex2("test_pass1", Blake3::HashHex(program),
                                          cat(CompilerVersion(), "|", RuntimeVersion(), "|",
@@ -6074,6 +6247,8 @@ int Main(int argc, char **argv) {
                     return 0;
                 }
             }
+            bool use_tfn_cap = !test_fn1_cap.keys.empty();
+            if (use_tfn_cap) symbols.emplace_back("gs_out_bytes", (const void *)&TestFn1OutBytes);
             // TinyCC's parser recurses as deep as the C nests, so TinyCC
             // compiles on a compile thread's stack as well: a Linux main
             // thread has only `ulimit -s`.
@@ -6085,13 +6260,21 @@ int Main(int argc, char **argv) {
             // The program shares this process, so its exit code becomes ours
             // and whatever it wrote is already on the same streams.
             fflush(msgs);
+            g_test_fn1_cap = use_tfn_cap ? &test_fn1_cap : nullptr;
             auto rc = RunJit(jit, filename, progargs);
+            g_test_fn1_cap = nullptr;
             if (rc == 0 && !hermetic_test_ok.empty()) WriteFileAtomic(hermetic_test_ok, "ok\n");
-            if (rc == 0 && !pending_test_fn_keys.empty() && nativepkgs.empty()) {
-                for (auto &k : pending_test_fn_keys) cas::Put(k, "ok\n", "ok");
+            if (rc == 0 && use_tfn_cap && nativepkgs.empty()) {
+                for (size_t si = 0; si < test_fn1_cap.keys.size(); si++) {
+                    if (!test_fn1_cap.ran[si]) continue;
+                    auto &buf = test_fn1_cap.bufs[si];
+                    if (buf.size() <= 65536 && buf.find('\0') == string::npos &&
+                        (buf.empty() || buf.back() == '\n'))
+                        cas::Put(test_fn1_cap.keys[si], cat("ok\n", buf), "ok");
+                }
             }
-            if (stats && (test_fn_cached > 0 || !pending_test_fn_keys.empty()))
-                fprintf(msgs, "test_fn1: %d cached, %zu ran\n", test_fn_cached, pending_test_fn_keys.size());
+            if (stats && (test_fn_cached > 0 || !test_fn1_cap.keys.empty()))
+                fprintf(msgs, "test_fn1: %d cached, %zu ran\n", test_fn_cached, test_fn1_cap.keys.size());
             if (rc == 0 && verb == "sim" && !simtla.empty()) {
                 rc = RunVerifyTlaTrace(exe, simtrace, simtla);
             }

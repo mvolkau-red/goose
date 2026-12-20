@@ -865,7 +865,8 @@ inline bool IsIdentChar(char ch) {
 
 inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConfig &cfg,
                                 const unordered_map<const VarDef *, unslop_detail::VarUsage> &usage,
-                                vector<UnslopFinding> &all);
+                                vector<UnslopFinding> &all,
+                                const unordered_map<int, vector<pair<int, int>>> *diff_fi_ranges = nullptr);
 
 // Step 42-0: Length-prefixed binary serialization for `unslop1` pre-diff/pre-budget CAS.
 inline string SerializeUnslopFindings(const vector<UnslopFinding> &all) {
@@ -925,9 +926,79 @@ inline bool DeserializeUnslopFindings(const string &buf, vector<UnslopFinding> &
     return pos == buf.size();
 }
 
+inline void HashCommentStrippedSource(Blake3 &kh, const string &src) {
+    string norm;
+    norm.reserve(src.size());
+    size_t i = 0, n = src.size();
+    while (i < n) {
+        char ch = src[i];
+        // Raw triple-quoted string `"""..."""`
+        if (ch == '"' && i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+            norm.append("\"\"\"");
+            i += 3;
+            while (i < n) {
+                if (src[i] == '"' && i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+                    norm.append("\"\"\"");
+                    i += 3;
+                    break;
+                }
+                norm.push_back(src[i++]);
+            }
+            continue;
+        }
+        // Quoted string `"..."` or char literal `'...'`
+        if (ch == '"' || ch == '\'') {
+            char q = ch;
+            norm.push_back(src[i++]);
+            while (i < n) {
+                char c2 = src[i++];
+                norm.push_back(c2);
+                if (c2 == '\\' && i < n) norm.push_back(src[i++]);
+                else if (c2 == q || c2 == '\n') break;
+            }
+            continue;
+        }
+        // Line comment `//...`: trim trailing horizontal whitespace before `//`, keep `\n`.
+        if (ch == '/' && i + 1 < n && src[i + 1] == '/') {
+            while (!norm.empty() && (norm.back() == ' ' || norm.back() == '\t' || norm.back() == '\r'))
+                norm.pop_back();
+            while (i < n && src[i] != '\n') i++;
+            continue;
+        }
+        // Nested block comment `/* ... */`: preserve `\n`, replace other bytes with `' '` so columns stay exact.
+        if (ch == '/' && i + 1 < n && src[i + 1] == '*') {
+            int depth = 1;
+            norm.append("  ");
+            i += 2;
+            while (i < n && depth > 0) {
+                if (src[i] == '/' && i + 1 < n && src[i + 1] == '*') {
+                    depth++; norm.append("  "); i += 2;
+                } else if (src[i] == '*' && i + 1 < n && src[i + 1] == '/') {
+                    depth--; norm.append("  "); i += 2;
+                } else if (src[i] == '\n') {
+                    norm.push_back('\n'); i++;
+                } else {
+                    norm.push_back(' '); i++;
+                }
+            }
+            continue;
+        }
+        if (ch == '\n') {
+            while (!norm.empty() && (norm.back() == ' ' || norm.back() == '\t' || norm.back() == '\r'))
+                norm.pop_back();
+            norm.push_back('\n');
+            i++;
+            continue;
+        }
+        norm.push_back(src[i++]);
+    }
+    kh.Update(cat(norm.size(), ":"));
+    kh.Update(norm);
+}
+
 inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const string &cwd_lo, bool library) {
     Blake3 kh;
-    kh.Update("unslop1\nv2\n");
+    kh.Update("unslop1\nv3\n");
     kh.Update(CompilerVersion()); kh.UpdateByte(0);
     kh.Update(cfg.level); kh.UpdateByte(0);
     kh.Update(cfg.fn_pat); kh.UpdateByte(0);
@@ -943,27 +1014,29 @@ inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const
     for (size_t fi = 0; fi < ast.sources.size(); fi++) {
         kh.Update(cat(fi, ":", ast.sources[fi].first, ":", ast.StdlibFile((int)fi) ? 1 : 0, ":",
                       ast.runsites.count((int)fi) > 0 ? 1 : 0, ":"));
-        if (ast.sources[fi].second) {
-            kh.Update(cat(ast.sources[fi].second->size(), ":"));
-            kh.Update(*ast.sources[fi].second);
-        }
+        if (ast.sources[fi].second) HashCommentStrippedSource(kh, *ast.sources[fi].second);
         kh.UpdateByte('\n');
     }
     return cas::KeyHex("unslop1", kh.Hex());
 }
 
-inline void FinalizeUnslopReport(const UnslopConfig &cfg, vector<UnslopFinding> &all, UnslopReport &rep) {
+inline void FinalizeUnslopReport(const UnslopConfig &cfg, vector<UnslopFinding> &all, UnslopReport &rep,
+                                 const unordered_map<string, vector<pair<int, int>>> *preloaded_ranges = nullptr,
+                                 bool preloaded_ok = false, bool preloaded_has_toplevel = false) {
     using namespace unslop_detail;
     auto abs_file_lo = [](const string &rf) -> string {
         std::error_code ec;
         auto ap = filesystem::weakly_canonical(filesystem::path(rf), ec);
         return LowerPath(ec ? rf : ap.string());
     };
-    // 5. Optional `--diff-base=<git_ref>` hunk filter.
+    // 5. Optional `--diff-base=<git_ref>` hunk filter (reuses preloaded ranges when already fetched).
     if (!cfg.diff_base.empty()) {
-        unordered_map<string, vector<pair<int, int>>> ranges;
-        bool has_toplevel = false;
-        if (LoadGitDiffRanges(cfg.diff_base, rep.root_file, ranges, has_toplevel)) {
+        unordered_map<string, vector<pair<int, int>>> local_ranges;
+        bool has_toplevel = preloaded_has_toplevel;
+        bool ok = preloaded_ranges ? preloaded_ok
+                                   : LoadGitDiffRanges(cfg.diff_base, rep.root_file, local_ranges, has_toplevel);
+        const auto &ranges = preloaded_ranges ? *preloaded_ranges : local_ranges;
+        if (ok) {
             vector<UnslopFinding> filtered;
             for (auto &f : all)
                 if (InDiffRanges(ranges, abs_file_lo(f.file), LowerPath(f.file), f.line, has_toplevel))
@@ -1019,7 +1092,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     auto rel_file = [&](int fi) -> string { return RelFilePath(cwd_lo, ast.sources[fi].first); };
     if (!ast.sources.empty()) rep.root_file = rel_file(0);
 
-    // Step 42-0: Pre-diff / pre-budget `unslop1` semantic CAS across all loaded sources!
+    // Step 42-0 / 43-0: Pre-diff / pre-budget `unslop1` v3 semantic CAS + `--diff-base` pre-filter!
     vector<UnslopFinding> all;
     string unslop_cas_key;
     bool unslop_cas_hit = false;
@@ -1031,7 +1104,60 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
         }
     }
 
-    if (!unslop_cas_hit) {
+    unordered_map<string, vector<pair<int, int>>> diff_ranges_map;
+    bool diff_attempted = false, diff_preloaded = false, diff_ok = false, diff_has_toplevel = false;
+    unordered_map<int, vector<pair<int, int>>> diff_fi_ranges;
+    bool diff_empty_skip = false;
+    auto span_in_diff = [&](int fi, int lo, int hi) -> bool {
+        if (!diff_preloaded) return true;
+        auto it = diff_fi_ranges.find(fi);
+        if (it == diff_fi_ranges.end() || it->second.empty()) return false;
+        if (hi < lo) return true;  // conservative if end.line missing
+        for (auto &[a, b] : it->second)
+            if (a <= hi && lo <= b) return true;
+        return false;
+    };
+    if (!unslop_cas_hit && !cfg.diff_base.empty()) {
+        diff_attempted = true;
+        diff_ok = LoadGitDiffRanges(cfg.diff_base, rep.root_file, diff_ranges_map, diff_has_toplevel);
+        if (diff_ok) {
+            diff_preloaded = true;
+            if (diff_ranges_map.empty()) {
+                diff_empty_skip = true;
+            } else {
+                auto abs_file_lo = [](const string &rf) -> string {
+                    std::error_code ec;
+                    auto ap = filesystem::weakly_canonical(filesystem::path(rf), ec);
+                    return LowerPath(ec ? rf : ap.string());
+                };
+                bool any_file_changed = false;
+                for (int fi = 0; fi < (int)ast.sources.size(); fi++) {
+                    string rf = rel_file(fi), af = abs_file_lo(rf), lf = LowerPath(rf);
+                    auto add_r = [&](const vector<pair<int, int>> &rv) {
+                        auto &dst = diff_fi_ranges[fi];
+                        dst.insert(dst.end(), rv.begin(), rv.end());
+                        any_file_changed = true;
+                    };
+                    if (auto it = diff_ranges_map.find(af); it != diff_ranges_map.end()) add_r(it->second);
+                    else if (auto it2 = diff_ranges_map.find(lf); it2 != diff_ranges_map.end()) add_r(it2->second);
+                    else if (!diff_has_toplevel) {
+                        for (auto &[k, v] : diff_ranges_map) {
+                            if (af.size() > k.size() && af[af.size() - k.size() - 1] == '/' &&
+                                af.compare(af.size() - k.size(), k.size(), k) == 0) {
+                                add_r(v); break;
+                            }
+                        }
+                    }
+                }
+                if (!any_file_changed) diff_empty_skip = true;
+            }
+        } else {
+            // Invalid git ref / outside git repo: skip analysis & let FinalizeUnslopReport emit warning + 0 findings.
+            diff_empty_skip = true;
+        }
+    }
+
+    if (!unslop_cas_hit && !diff_empty_skip) {
     // 1. Walk variable usage across ALL valid specializations (including stdlib generics
     // that inline user closures like `json::each_member_decoded`) so captured-var writes
     // are never missed by U1/U2, while pre-filtering `specs_by_sf` for the findings loop.
@@ -1084,6 +1210,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
 
     for (auto &[sf, specs] : specs_by_sf) {
         if (specs.empty() || !FnPatMatches(cfg.fn_pat, string(sf->name), string(sf->qname))) continue;
+        if (diff_preloaded && !span_in_diff(sf->line.fileidx, sf->line.line, sf->end.line)) continue;
         unordered_set<string> exempt_names;
         set<tuple<int, int, int>> plain_vds;
         ScanParsedFn(sf, exempt_names, plain_vds);
@@ -1278,7 +1405,13 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     }
 
     // 3. Rule U4: Unused `import` modules (emitted when fn_pat matches "*").
-    if (cfg.fn_pat.empty() || cfg.fn_pat == "*") {
+    bool run_u4 = (cfg.fn_pat.empty() || cfg.fn_pat == "*");
+    if (run_u4 && diff_preloaded) {
+        run_u4 = false;
+        for (auto &imp : ast.imports)
+            if (span_in_diff(imp.line.fileidx, imp.line.line, imp.line.line)) { run_u4 = true; break; }
+    }
+    if (run_u4) {
         unordered_map<string, int> path_to_fi;
         for (int fi = 0; fi < (int)ast.sources.size(); fi++) path_to_fi[LowerPath(ast.sources[fi].first)] = fi;
 
@@ -1456,6 +1589,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     map<pair<int, string>, vector<SFunction *>> u5_buckets;
     for (auto sf : ast.functions) {
         if (!sf) continue;
+        if (diff_preloaded && diff_fi_ranges.find(sf->line.fileidx) == diff_fi_ranges.end()) continue;
         bool explicit_ns = FnPatTargetsNs(cfg.fn_pat, sf->ns);
         if (!explicit_ns && SkipFile(ast, sf->line.fileidx)) continue;
         if (explicit_ns && ast.runsites.count(sf->line.fileidx) > 0) continue;
@@ -1482,12 +1616,14 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     }
 
     // 4b. Track 40B-Structural: Tier-2 Advisory (`U6`), Structural (`U7-U10`), & Dir-3 Deep Z3 Mutants.
-    if (cfg.level != "proven") RunUnslopStructural(ast, purity, cfg, usage, all);
+    if (cfg.level != "proven")
+        RunUnslopStructural(ast, purity, cfg, usage, all, diff_preloaded ? &diff_fi_ranges : nullptr);
 
-    if (!unslop_cas_key.empty()) cas::Put(unslop_cas_key, SerializeUnslopFindings(all), "dat");
-    }  // end if (!unslop_cas_hit)
+    // NEVER write partial `--diff-base`-filtered findings into the whole-program `unslop1` CAS!
+    if (!unslop_cas_key.empty() && !diff_attempted) cas::Put(unslop_cas_key, SerializeUnslopFindings(all), "dat");
+    }  // end if (!unslop_cas_hit && !diff_empty_skip)
 
-    FinalizeUnslopReport(cfg, all, rep);
+    FinalizeUnslopReport(cfg, all, rep, diff_attempted ? &diff_ranges_map : nullptr, diff_ok, diff_has_toplevel);
     return rep;
 }
 

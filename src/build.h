@@ -361,6 +361,7 @@ struct Builder {
         if (tc.style == "msvc") {
             argv.push_back("/nologo");
             argv.push_back("/LD");
+            if (IsClangCl() && !tc.ldflag.empty()) argv.push_back(tc.ldflag);
             argv.push_back(cat("/Fe:", out));
             argv.push_back(cat("/Fo:", builddir, "/"));
             for (auto &o : objects) argv.push_back(o);
@@ -539,9 +540,10 @@ struct Builder {
             if (!src.empty()) argv.push_back(src);
             append_objects();
             for (auto &r : rsps) argv.push_back(cat("@", r));
+            if (IsClangCl() && !tc.ldflag.empty()) argv.push_back(tc.ldflag);
             if (!opts.debug && !opts.fast && !opts.lto.empty()) {
                 if (IsClangCl()) {
-                    argv.push_back("-fuse-ld=lld");
+                    if (tc.ldflag.empty()) argv.push_back("-fuse-ld=lld");
                 } else {
                     argv.push_back("/link");
                     argv.push_back("/LTCG");

@@ -282,6 +282,7 @@ struct BaseCaseInliner {
         if (c->exprtype && c->exprtype->kind == TY_SLICE && K->rets.size() == 1 &&
             K->rets[0]->kind == TY_ARRAY)
             return nullptr;
+        if (!o.TakeOpt()) return nullptr;
         Inliner inl { o, ast, K, o.curspec, {}, {} };
         inl.AtCallSite(c);
         vector<Node *> decls;

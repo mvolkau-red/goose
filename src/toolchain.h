@@ -456,7 +456,7 @@ inline string CxxBeside(const string &kind, const string &cc) {
 }
 
 inline string DetectFastLinker(const Toolchain &tc) {
-    if (tc.style != "cc") return "";
+    if (tc.style != "cc" && tc.name != "clang-cl") return "";
     if (auto env = getenv("GOOSE_LD"); env && *env) {
         if (string_view(env) == "none") return "";
         return cat("-fuse-ld=", env);
@@ -466,9 +466,19 @@ inline string DetectFastLinker(const Toolchain &tc) {
         if (!FindOnPath("wild", InheritedPath()).empty()) return "-fuse-ld=wild";
         if (!FindOnPath("ld.lld", InheritedPath()).empty()) return "-fuse-ld=lld";
     #elif defined(_WIN32)
-        if (!FindOnPath("ld.lld.exe", InheritedPath()).empty() ||
-            !FindOnPath("ld.lld", InheritedPath()).empty())
-            return "-fuse-ld=lld";
+        auto slash = tc.cc.find_last_of("/\\");
+        auto dir = slash == string::npos ? string() : tc.cc.substr(0, slash + 1);
+        auto has_beside = [&](const char *n) { return !dir.empty() && PathExists(cat(dir, n)); };
+        if (tc.name == "clang-cl") {
+            if (has_beside("lld-link.exe") || !FindOnPath("lld-link.exe", InheritedPath()).empty())
+                return "-fuse-ld=lld";
+        } else {
+            if (has_beside("ld.lld.exe") ||
+                (tc.name == "clang" && has_beside("lld-link.exe")) ||
+                !FindOnPath("ld.lld.exe", InheritedPath()).empty() ||
+                !FindOnPath("ld.lld", InheritedPath()).empty())
+                return "-fuse-ld=lld";
+        }
     #endif
     return "";
 }
@@ -483,7 +493,9 @@ inline Toolchain GccStyle(const string &cc, const string &how, const string &kin
 
 inline Toolchain MsvcStyle(const string &name, const string &cc, const string &how,
                            bool refresh = false) {
-    return DescribeToolchain(name, "msvc", cc, cc, how, refresh);
+    auto tc = DescribeToolchain(name, "msvc", cc, cc, how, refresh);
+    if (name == "clang-cl") tc.ldflag = DetectFastLinker(tc);
+    return tc;
 }
 
 inline string FindZigPath() {
@@ -777,7 +789,7 @@ inline string ToolsReport(const Tools &t, bool json, const vector<string> &built
         Append(s, "C++ compiler: ", t.cc.cxx.empty() ? "none" : t.cc.cxx, "\n");
         string ld = t.cc.ldflag.rfind("-fuse-ld=", 0) == 0 ? t.cc.ldflag.substr(9) : string();
         Append(s, "style:        ", t.cc.style, "\nid:           ", t.cc.id, "\n");
-        if (t.cc.style == "cc") {
+        if (t.cc.style == "cc" || t.cc.name == "clang-cl") {
             #if defined(__linux__) || defined(__FreeBSD__) || defined(_WIN32)
                 Append(s, "linker:       ",
                        ld.empty() ? string("system default (install mold or lld for faster linking)")

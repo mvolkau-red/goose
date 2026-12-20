@@ -65,6 +65,8 @@ struct ContractProver {
         map<size_t, pair<int, int>> unproved_assert_pc_ids; // pc idx -> (fileidx, line) of unproved assert(P)
         bool pruned_by_abort = false;          // path terminated by reachable assert(false)/abort/exit
         pair<int, int> prune_loc = { 0, 0 };
+        int8_t pc_reach = -1;                  // -1: unprobed, 0: UNSAT (unreachable), 1: SAT, 2: unknown
+        size_t pc_reach_len = 0;               // st.pc.size() when pc_reach was recorded
     };
     void EraseFieldsOf(VarDef *v) {
         st.u128s.erase(v);
@@ -333,8 +335,36 @@ struct ContractProver {
         map<string, string> bindings;
     };
     vector<FailureDiag> failures;
-    vector<string> opaque_callees_seen;
+    map<Z3_ast, string> opaque_ast_origin;
+    map<Z3_func_decl, string> opaque_uf_origin;
+    map<VarDef *, string> opaque_havoc_vars;
+    bool in_vacuous = false;
     pair<size_t, string> heaviest_callee;
+    string FindOpaqueOriginInAst(Z3_ast root) const {
+        if (!root || (opaque_ast_origin.empty() && opaque_uf_origin.empty())) return "";
+        set<Z3_ast> vis;
+        string found;
+        function<void(Z3_ast)> walk = [&](Z3_ast a) {
+            if (!a || !found.empty() || !vis.insert(a).second) return;
+            if (auto it = opaque_ast_origin.find(a); it != opaque_ast_origin.end()) {
+                found = it->second;
+                return;
+            }
+            if (Z3_get_ast_kind(c, a) != Z3_APP_AST) return;
+            auto app = Z3_to_app(c, a);
+            if (!opaque_uf_origin.empty()) {
+                auto fd = Z3_get_app_decl(c, app);
+                if (auto it = opaque_uf_origin.find(fd); it != opaque_uf_origin.end()) {
+                    found = it->second;
+                    return;
+                }
+            }
+            unsigned n = Z3_get_app_num_args(c, app);
+            for (unsigned i = 0; i < n && found.empty(); i++) walk(Z3_get_app_arg(c, app, i));
+        };
+        walk(root);
+        return found;
+    }
     map<int, map<int, string>> file_badges;   // fileidx -> line -> short LSP inlay badge
     vector<tuple<int, int, string, bool>> *spec_badge_log = nullptr;
     void NoteBadge(int fi, int line, const string &badge, bool overwrite_warn = false) {
@@ -382,7 +412,8 @@ struct ContractProver {
         return found;
     }
     void RecordFailureDiag(const Line &ln, const string &kind, Node *clause_node, int r,
-                           const map<string, string> &binds, const string &callee_override = "") {
+                           const map<string, string> &binds, const string &callee_override = "",
+                           Z3_ast clause_ast = nullptr) {
         if (dry || r == 0) return;
         FailureDiag fd;
         fd.file = ln.fileidx;
@@ -405,13 +436,14 @@ struct ContractProver {
                 ? "replace floating-point/non-linear expression with integer/bitvector bounds or move check to runtime"
                 : "clause uses unmodeled construct; isolate behind a typed integer precondition";
         } else {
+            string blamed_opaque = callee_override.empty() ? FindOpaqueOriginInAst(clause_ast) : string();
             if (!callee_override.empty()) {
                 fd.reason_code = "OPAQUE_CALLEE_MISSING_ENSURES";
                 fd.callee_qname = callee_override;
                 fd.repair_hint = cat("strengthen ensures on ", callee_override, " or add a caller requires");
-            } else if (!opaque_callees_seen.empty()) {
+            } else if (!blamed_opaque.empty()) {
                 fd.reason_code = "OPAQUE_CALLEE_MISSING_ENSURES";
-                fd.callee_qname = opaque_callees_seen.back();
+                fd.callee_qname = blamed_opaque;
                 fd.repair_hint = cat("add ensures postcondition to @z3::opaque callee ", fd.callee_qname);
             } else {
                 fd.reason_code = "MISSING_REQUIRES";
@@ -868,7 +900,13 @@ struct ContractProver {
         if (it != st.vals.end()) return it->second;
         if (auto cit = const_globals.find(v); cit != const_globals.end()) return cit->second;
         auto f = Fresh(v->type, string(v->name).c_str());   // first read: any value
-        if (f) st.vals[v] = f;
+        if (f) {
+            st.vals[v] = f;
+            if (auto oit = opaque_havoc_vars.find(v); oit != opaque_havoc_vars.end()) {
+                opaque_ast_origin[f] = oit->second;
+                opaque_havoc_vars.erase(oit);
+            }
+        }
         return f;
     }
     bool SameSort(Z3_ast a, Z3_ast b) { return a && b && Z3_get_sort(c, a) == Z3_get_sort(c, b); }
@@ -882,11 +920,10 @@ struct ContractProver {
 
     Z3_ast ModularCall(Call *call, Site &s) {
         auto sp = call->spec;
-        if (sp && sp->sf) {
-            if (IsZ3Opaque(sp)) opaque_callees_seen.push_back(string(sp->sf->qname));
-            else if (sp->body && sp->body->stmts.size() > heaviest_callee.first)
-                heaviest_callee = { sp->body->stmts.size(), string(sp->sf->qname) };
-        }
+        bool is_op_call = sp && sp->sf && IsZ3Opaque(sp);
+        string op_qn = is_op_call ? string(sp->sf->qname) : string();
+        if (sp && sp->sf && !is_op_call && sp->body && sp->body->stmts.size() > heaviest_callee.first)
+            heaviest_callee = { sp->body->stmts.size(), string(sp->sf->qname) };
         auto &k = *s.k;
         auto &ef = *s.ef;
         auto &an = s.an;
@@ -984,24 +1021,28 @@ struct ContractProver {
         // At return: the callee's writes are fresh values the clauses constrain; what it leaves
         // alone, and a parameter it may only write locally, is as at entry or unknown.
         auto res = Fresh(call->exprtype, "call");
+        if (is_op_call && res) opaque_ast_origin[res] = op_qn;
         Z3_ast reslen = nullptr;
         StructVal rsv;
         rsv.si = StructInstOf(call->exprtype);
         for (auto &e : k.ens) {
             if (!e.rv) continue;
             if (auto it = k.v2.find(e.rv); it != k.v2.end()) add(it->second, res);
-            if (auto it = k.l2.find(e.rv); it != k.l2.end()) { if (!reslen) reslen = FreshLen(); add(it->second, reslen); }
+            if (auto it = k.l2.find(e.rv); it != k.l2.end()) {
+                if (!reslen) { reslen = FreshLen(); if (is_op_call && reslen) opaque_ast_origin[reslen] = op_qn; }
+                add(it->second, reslen);
+            }
             if (rsv.si) {
                 for (auto it = k.f2.lower_bound({ e.rv, 0 }); it != k.f2.end() && it->first.first == e.rv; ++it) {
                     int fi = it->first.second;
                     auto &rf = rsv.fields[fi];
-                    if (!rf) rf = FreshLike(it->second);
+                    if (!rf) { rf = FreshLike(it->second); if (is_op_call && rf) opaque_ast_origin[rf] = op_qn; }
                     add(it->second, rf);
                 }
                 for (auto it = k.fl2.lower_bound({ e.rv, 0 }); it != k.fl2.end() && it->first.first == e.rv; ++it) {
                     int fi = it->first.second;
                     auto &rfl = rsv.flens[fi];
-                    if (!rfl) rfl = FreshLen();
+                    if (!rfl) { rfl = FreshLen(); if (is_op_call && rfl) opaque_ast_origin[rfl] = op_qn; }
                     add(it->second, rfl);
                 }
             }
@@ -1025,6 +1066,7 @@ struct ContractProver {
             if (j >= 0) {
                 if (wrote(j)) {
                     val = FreshLike(ph);
+                    if (is_op_call && val) opaque_ast_origin[val] = op_qn;
                     if (root[j] && SameSort(val, ph)) st.vals[root[j]] = val;
                 } else if (!k.unstable.count(v) && stable(j) && SameSort(av[j], ph)) {
                     val = av[j];
@@ -1040,6 +1082,7 @@ struct ContractProver {
             if (j >= 0) {
                 if (wrote(j)) {
                     val = FreshLen();
+                    if (is_op_call && val) opaque_ast_origin[val] = op_qn;
                     if (root[j]) st.lens[root[j]] = val;
                 } else if (!k.unstable.count(v) && stable(j)) {
                     val = entrylen[j];
@@ -1057,6 +1100,7 @@ struct ContractProver {
             if (j >= 0) {
                 if (wrote(j)) {
                     val = FreshLike(ph);
+                    if (is_op_call && val) opaque_ast_origin[val] = op_qn;
                     if (root[j] && SameSort(val, ph)) st.fields[{ root[j], fi }] = val;
                 } else if (!k.unstable.count(v) && stable(j)) {
                     auto it = asv[j].fields.find(fi);
@@ -1077,6 +1121,7 @@ struct ContractProver {
             if (j >= 0) {
                 if (wrote(j)) {
                     val = FreshLen();
+                    if (is_op_call && val) opaque_ast_origin[val] = op_qn;
                     if (root[j]) st.flens[{ root[j], fi }] = val;
                 } else if (!k.unstable.count(v) && stable(j)) {
                     auto it = asv[j].flens.find(fi);
@@ -1862,7 +1907,9 @@ struct ContractProver {
         auto run_spec = [&](FnSpec *sp, bool is_gpu) {
             st = State {};
             gpu_coords.clear();
-            opaque_callees_seen.clear();
+            opaque_ast_origin.clear();
+            opaque_uf_origin.clear();
+            opaque_havoc_vars.clear();
             heaviest_callee = { 0, "" };
             steps = 0;
             cur = sp;
@@ -1870,6 +1917,7 @@ struct ContractProver {
             active_specs.push_back(sp);
             inl = 0;
             ovfoff = 0;
+            in_vacuous = false;
             int saved_bm = bounds_mode;
             if (is_gpu && bounds_mode < 1) bounds_mode = 1;
             bool prev_aer_cf = assume_entry_req;
@@ -1904,6 +1952,7 @@ struct ContractProver {
                 }
             } catch (OutOfBudget &) {
                 dry = nullptr;
+                in_vacuous = false;
                 if (has_sealed_invs && sp->sf) {
                     for (auto si : ast.structinsts)
                         if (si && !si->invariants.empty() && MayMutateSealed(si->st, sp->sf))
@@ -1941,10 +1990,13 @@ struct ContractProver {
         // `--verdict=claims|audit|full` specs with alpha-normalized params & `@z3::opaque` cutoff.
         unique_ptr<ast_hash::AstSemanticHasher> fn_hasher;
         auto try_z3fn_cache = [&](FnSpec *sp, bool is_gpu, bool uses_sealed) -> bool {
+            bool is_cf_req = sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty();
+            bool cf_req_ok = is_cf_req && bce && !sp->sf->isexport &&
+                             !bce->opaquesites.count(sp) && !cf_global_called.count(sp);
             if (!enable_fn_cache || cache_dir.empty() || sealed_precheck || dry ||
-                report || is_gpu || (Closed(sp) && !sp->sf->requires_.empty()))
+                report || is_gpu || (Closed(sp) && !sp->sf->requires_.empty() && !is_cf_req))
                 return false;
-            if (sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty()) return false;
+            if (is_cf_req && !cf_req_ok) return false;
             vector<Node *> nodes;
             bool has_closed_callee_req = false;
             function<void(Node *)> collect = [&](Node *x) {
@@ -1969,7 +2021,7 @@ struct ContractProver {
             kh.Update("z3fn8\n");
             kh.Update(z3_ver); kh.UpdateByte(0);
             kh.Update(cat(rlimit, "|", bounds_mode, "|", sp->sf->isexport ? 1 : 0, "|",
-                          assume_entry_req ? 1 : 0, "|", FnHasPostContract(sp) ? 1 : 0, "|",
+                          (assume_entry_req || cf_req_ok) ? 1 : 0, "|", FnHasPostContract(sp) ? 1 : 0, "|",
                           IsZ3Opaque(sp) ? 1 : 0, "|", Z3FuelOf(sp), "|",
                           collect_claims ? 1 : 0, "|", spec_audit ? 1 : 0, "|",
                           uses_sealed ? 1 : 0, "|", sp->sf->checkfree ? 1 : 0, "|",
@@ -2086,9 +2138,29 @@ struct ContractProver {
                                 return true;
                             };
                             vector<size_t> if_idxs, bc_idxs, chk_idxs;
-                            if (parse_idxs(l_if, "if_true", if_idxs) &&
-                                parse_idxs(l_bc, "nobc", bc_idxs) &&
-                                parse_idxs(l_chk, "nochk", chk_idxs)) {
+                            vector<IfExpr *> cfe_nodes;
+                            vector<string> tail_lines;
+                            bool tail_ok = parse_idxs(l_if, "if_true", if_idxs) &&
+                                           parse_idxs(l_bc, "nobc", bc_idxs) &&
+                                           parse_idxs(l_chk, "nochk", chk_idxs);
+                            if (tail_ok) {
+                                string bln;
+                                while (next_line(bln)) {
+                                    if (bln.rfind("cf_entry", 0) == 0) {
+                                        vector<size_t> cfe_idxs;
+                                        if (!parse_idxs(bln, "cf_entry", cfe_idxs)) { tail_ok = false; break; }
+                                        for (size_t idx : cfe_idxs) {
+                                            auto ife = Is<IfExpr>(nodes[idx]);
+                                            if (!ife) { tail_ok = false; break; }
+                                            cfe_nodes.push_back(ife);
+                                        }
+                                        if (!tail_ok) break;
+                                    } else {
+                                        tail_lines.push_back(std::move(bln));
+                                    }
+                                }
+                            }
+                            if (tail_ok) {
                                 total += d[0]; proven += d[1]; refuted += d[2]; unknown += d[3]; vacuous += d[4];
                                 sitetotal += d[5]; siteproven += d[6]; ovftotal += d[7]; ovfproved += d[8];
                                 idxtotal += d[9]; idxproved += d[10]; poptotal += d[11]; popproved += d[12];
@@ -2134,9 +2206,9 @@ struct ContractProver {
                                     else if (auto asg = Is<Assign>(x)) asg->nochk = true;
                                     else if (auto id = Is<IncDec>(x)) id->nochk = true;
                                 }
-                                string bln;
+                                for (auto ife : cfe_nodes) cf_entry_checks.push_back({ sp, ife });
                                 int fi = sp->sf->line.fileidx, base_ln = sp->sf->line.line;
-                                while (next_line(bln)) {
+                                for (const auto &bln : tail_lines) {
                                     if (bln.rfind("badge ", 0) == 0 && fi >= 0 && base_ln > 0) {
                                         auto tab1 = bln.find('\t', 6);
                                         auto tab2 = tab1 == string::npos ? string::npos : bln.find('\t', tab1 + 1);
@@ -2198,6 +2270,7 @@ struct ContractProver {
             int b_cf_err = checkfree_req_errors;
             size_t b_vi = vitems.size();
             size_t b_zc = z3_claims.size();
+            size_t b_cfe = cf_entry_checks.size();
             int b[19] = { total, proven, refuted, unknown, vacuous, sitetotal, siteproven,
                           ovftotal, ovfproved, idxtotal, idxproved, poptotal, popproved,
                           slicetotal, sliceproved, assertproved, overbudget,
@@ -2281,6 +2354,18 @@ struct ContractProver {
                 for (size_t j = 0; j < zc.core_ids.size(); j++)
                     Append(payload, j ? "," : "", zc.core_ids[j]);
                 payload.push_back('\n');
+            }
+            if (!foreign_entry && cf_entry_checks.size() > b_cfe) {
+                unordered_map<Node *, size_t> node_idx;
+                node_idx.reserve(nodes.size());
+                for (size_t ni = 0; ni < nodes.size(); ni++) node_idx[nodes[ni]] = ni;
+                string l_cfe = "cf_entry";
+                for (size_t ci = b_cfe; ci < cf_entry_checks.size(); ci++) {
+                    auto it = node_idx.find(cf_entry_checks[ci].second);
+                    if (cf_entry_checks[ci].first != sp || it == node_idx.end()) { foreign_entry = true; break; }
+                    Append(l_cfe, ' ', it->second);
+                }
+                if (!foreign_entry) Append(payload, l_cfe, "\n");
             }
             // Only cache 100% clean/proved specs so failing specs always re-emit exact counterexample param names!
             if (!foreign_entry && admitted_by_assert == b_adm && broken_sealed.size() == b_broken &&
@@ -2396,10 +2481,32 @@ struct ContractProver {
         if (IsIntT(t)) return Z3_mk_bv_sort(c, IntBits(t->intstorage));
         return nullptr;
     }
+    void AssumeIndexBound(Z3_ast v, TypeExpr *t) {
+        if (snapping || in_vacuous || !v || !IsBv(v) || !IsIndexT(t) || !t->ix->arr) return;
+        auto a = t->ix->arr;
+        auto at = a->type;
+        if (!at) return;
+        auto bv64 = Z3_mk_bv_sort(c, 64);
+        Z3_ast len = nullptr;
+        if (IsArrayKind(at, A_FIXED) && at->arr && at->arr->size >= 0) {
+            len = Z3_mk_int64(c, at->arr->size, bv64);
+        } else if (IsArrayKind(at, A_GROW)) {
+            if (a->componentowner && a->componentfield >= 0)
+                len = FieldLenOf(Target(a->componentowner), a->componentfield);
+            else if (!a->componentowner)
+                len = LenOf(Target(a));
+        }
+        if (!len) return;
+        unsigned w = Width(v);
+        Z3_ast v64 = w == 64 ? v : w < 64 ? Z3_mk_zero_ext(c, 64 - w, v) : Z3_mk_extract(c, 63, 0, v);
+        Z3_ast bound = t->ix->upto ? Z3_mk_bvule(c, v64, len) : Z3_mk_bvult(c, v64, len);
+        if (std::find(st.pc.begin(), st.pc.end(), bound) == st.pc.end()) st.pc.push_back(bound);
+    }
     Z3_ast Fresh(TypeExpr *t, const char *what = "v") {
         auto s = SortOf(t);
         auto a = s ? Z3_mk_fresh_const(c, what, s) : nullptr;
         if (a && freshlog) freshlog->push_back(a);
+        if (a && IsIndexT(t)) AssumeIndexBound(a, t);
         return a;
     }
     bool IsBv(Z3_ast a) { return a && Z3_get_sort_kind(c, Z3_get_sort(c, a)) == Z3_BV_SORT; }
@@ -2656,9 +2763,11 @@ struct ContractProver {
                     }
                 }
                 auto w = Width(a), tw = Z3_get_bv_sort_size(c, to);
-                if (tw == w) return a;
-                if (tw < w) return Z3_mk_extract(c, tw - 1, 0, a);
-                return SourceUnsigned(ac->child) ? Z3_mk_zero_ext(c, tw - w, a) : Z3_mk_sign_ext(c, tw - w, a);
+                Z3_ast out = (tw == w) ? a
+                           : (tw < w)  ? Z3_mk_extract(c, tw - 1, 0, a)
+                           : (SourceUnsigned(ac->child) ? Z3_mk_zero_ext(c, tw - w, a) : Z3_mk_sign_ext(c, tw - w, a));
+                if (IsIndexT(ac->totype)) AssumeIndexBound(out, ac->totype);
+                return out;
             }
             case NK_Dot: {
                 auto d = static_cast<Dot *>(n);
@@ -2669,9 +2778,14 @@ struct ContractProver {
                     }
                 }
                 if (d->IsField()) {
+                    auto src_ft = SourceType(d);
                     auto id = Is<Ident>(StripRef(d->obj));
                     if (id && id->vdef) {
-                        if (SortOf(n->exprtype)) return FieldOf(Target(id->vdef), d->fieldidx, n->exprtype);
+                        if (SortOf(n->exprtype)) {
+                            auto f = FieldOf(Target(id->vdef), d->fieldidx, n->exprtype);
+                            if (IsIndexT(src_ft)) AssumeIndexBound(f, src_ft);
+                            return f;
+                        }
                         return nullptr;
                     }
                     // Evaluate compound receiver (e.g. `p[i].px` SoA field read or `u128_add(a,b).lo`).
@@ -2679,7 +2793,10 @@ struct ContractProver {
                         E(d->obj);
                         if (last_snode == d->obj && SortOf(n->exprtype)) {
                             auto it = last_sval.fields.find(d->fieldidx);
-                            if (it != last_sval.fields.end()) return it->second;
+                            if (it != last_sval.fields.end()) {
+                                if (IsIndexT(src_ft)) AssumeIndexBound(it->second, src_ft);
+                                return it->second;
+                            }
                         }
                     }
                 }
@@ -3002,6 +3119,8 @@ struct ContractProver {
                             auto &f = ufs[call->spec];
                             if (!f) f = Z3_mk_func_decl(c, Z3_mk_string_symbol(c, string(call->spec->sf->name).c_str()),
                                                         (unsigned)dom.size(), dom.data(), rs);
+                            if (IsZ3Opaque(call->spec) && call->spec->sf)
+                                opaque_uf_origin[f] = string(call->spec->sf->qname);
                             return Z3_mk_app(c, f, (unsigned)av.size(), av.data());
                         }
                     }
@@ -3062,7 +3181,10 @@ struct ContractProver {
                     } else {
                         ForgetEffects();
                     }
-                    return Fresh(n->exprtype, "call");
+                    auto res = Fresh(n->exprtype, "call");
+                if (res && call->spec && IsZ3Opaque(call->spec) && call->spec->sf)
+                    opaque_ast_origin[res] = string(call->spec->sf->qname);
+                return res;
                 }
                 ForgetEffects();
                 bool non_extern_goose = call->spec && call->spec->sf && !call->spec->sf->isextern;
@@ -3106,7 +3228,10 @@ struct ContractProver {
                         EraseVar(&tmp);
                     }
                 }
-                return Fresh(n->exprtype, "call");
+                auto res = Fresh(n->exprtype, "call");
+                if (res && call->spec && IsZ3Opaque(call->spec) && call->spec->sf)
+                    opaque_ast_origin[res] = string(call->spec->sf->qname);
+                return res;
             }
             case NK_StructLit: {
                 auto sl = static_cast<StructLit *>(n);
@@ -3149,7 +3274,7 @@ struct ContractProver {
             case NK_InlineBlock: {
                 auto ib = static_cast<InlineBlock *>(n);
                 if (ib->spec && IsZ3Opaque(ib->spec)) {
-                    if (ib->spec->sf) opaque_callees_seen.push_back(string(ib->spec->sf->qname));
+                    string op_qn = ib->spec->sf ? string(ib->spec->sf->qname) : string();
                     vector<VarDef *> ib_locals;
                     auto collect_ib_locals = [&](Node *root) {
                         function<void(Node *)> w = [&](Node *x) {
@@ -3189,18 +3314,32 @@ struct ContractProver {
                     // Havoc only the post-header body statements BEFORE evaluating `ensures`, so
                     // mutated params/refs/globals bind to fresh post-call symbols while `__old*`
                     // snapshots and unmodified `inline_arg`s stay intact (never UNSAT `st.pc`!).
+                    vector<VarDef *> pre_vals;
+                    if (!op_qn.empty()) {
+                        pre_vals.reserve(st.vals.size());
+                        for (auto &[vd, _] : st.vals) pre_vals.push_back(vd);
+                    }
                     if (ib->body) {
                         for (size_t si = body_start; si < ib->body->stmts.size(); si++)
                             Havoc(ib->body->stmts[si]);
                         if (ib->body->tail) Havoc(ib->body->tail);
                     }
+                    if (!op_qn.empty()) {
+                        for (auto vd : pre_vals)
+                            if (st.vals.find(vd) == st.vals.end()) opaque_havoc_vars[vd] = op_qn;
+                    }
                     auto res = Fresh(n->exprtype, "opaque");
+                    if (!op_qn.empty() && res) opaque_ast_origin[res] = op_qn;
                     StructVal rsv;
                     if (auto rsi = StructInstOf(n->exprtype); rsi && rsi->st->fields.size() <= 16) {
                         rsv.si = rsi;
                         for (size_t fi = 0; fi < rsi->st->fields.size() && fi < rsi->ftypes.size(); fi++) {
                             if (rsi->st->fields[fi].ispad || !rsi->ftypes[fi]) continue;
-                            if (SortOf(rsi->ftypes[fi])) rsv.fields[(int)fi] = Fresh(rsi->ftypes[fi], "opaque_f");
+                            if (SortOf(rsi->ftypes[fi])) {
+                                auto rf = Fresh(rsi->ftypes[fi], "opaque_f");
+                                if (!op_qn.empty() && rf) opaque_ast_origin[rf] = op_qn;
+                                rsv.fields[(int)fi] = rf;
+                            }
                         }
                     }
                     vector<Z3_ast> assumed_ens;
@@ -3456,6 +3595,7 @@ struct ContractProver {
                         if (auto sid = Is<Ident>(StripRef(d->obj)); sid && sid->vdef)
                             sel = Z3_mk_select(c, FieldArrayOf(Target(sid->vdef), d->fieldidx, es), idx64);
                     if (sel) {
+                        if (IsIndexT(et)) AssumeIndexBound(sel, et);
                         if (et != n->exprtype && IsIntT(et) && IsIntT(n->exprtype) && IsBv(sel)) {
                             unsigned w0 = Width(sel), w1 = (unsigned)IntBits(n->exprtype->intstorage);
                             if (w1 > w0)
@@ -3465,7 +3605,9 @@ struct ContractProver {
                         return sel;
                     }
                 }
-                return Fresh(n->exprtype);
+                auto f = Fresh(n->exprtype);
+                if (IsIndexT(et)) AssumeIndexBound(f, et);
+                return f;
             }
             case NK_SliceExpr: {
                 auto se = static_cast<SliceExpr *>(n);
@@ -3944,6 +4086,7 @@ struct ContractProver {
                 }
                 auto v = RootVar(a->lval);
                 if (!v) return true;
+                opaque_havoc_vars.erase(Target(v));
                 // xs[i] = ... or s.arr[i] = ...: the index is judged; an element write updates QF_ABV array model & leaves length alone.
                 if (auto ix = Is<Index>(a->lval); ix && CanLenObj(ix->obj) && !a->pointee) {
                     auto idx64 = IndexCheck(ix);
@@ -4183,7 +4326,6 @@ struct ContractProver {
             case NK_InlineBlock: {
                 auto ib = static_cast<InlineBlock *>(n);
                 if (ib->spec && IsZ3Opaque(ib->spec)) {
-                    if (ib->spec->sf) opaque_callees_seen.push_back(string(ib->spec->sf->qname));
                     E(n);
                     return true;
                 }
@@ -5147,8 +5289,13 @@ struct ContractProver {
             return nullptr;
         }
         if (ife->contract) {
-            Judge(ife, cond);
-            if (IsBool(cond)) PushPcWithAdmitPropagation(cond, false, 0, 0);   // the program aborts otherwise
+            size_t prev_pc = st.pc.size();
+            bool proved_z3 = Judge(ife, cond);
+            if (IsBool(cond)) {
+                PushPcWithAdmitPropagation(cond, false, 0, 0);   // the program aborts otherwise
+                if (proved_z3 && st.pc_reach == 1 && st.pc_reach_len == prev_pc && st.pc.size() == prev_pc + 1)
+                    st.pc_reach_len = st.pc.size();
+            }
             return nullptr;
         }
         auto capture_branch_sv = [&](Node *br, StructVal &out) -> bool {
@@ -5915,6 +6062,33 @@ struct ContractProver {
 
     int Query(Z3_ast cond, string *model, vector<int> *core_out = nullptr, string *smt_hash_out = nullptr,
               bool track_stats = true, map<string, string> *bindings_out = nullptr) {
+        // Step 43-0 (CP-119): O(1) trivial-true / direct `st.pc` hit fast-path before solver creation!
+        if (!smt_hash_out && !(z3_quake > 0 && track_stats && !dry)) {
+            if (Z3_get_bool_value(c, cond) == Z3_L_TRUE) {
+                if (core_out) *core_out = { -1 };
+                if (track_stats) RecordRlimitStat(0);
+                return 0;
+            }
+            int hit_idx = -1;
+            bool hit_false = false;
+            for (size_t i = 0; i < st.pc.size(); i++) {
+                bool is_f = Z3_get_bool_value(c, st.pc[i]) == Z3_L_FALSE;
+                if (st.pc[i] == cond || is_f) {
+                    bool clean = !core_out || st.unproved_assert_pc_ids.find(i) == st.unproved_assert_pc_ids.end();
+                    if (hit_idx < 0 || clean) { hit_idx = (int)i; hit_false = is_f; }
+                    if (clean) break;
+                }
+            }
+            if (hit_idx >= 0) {
+                if (core_out) {
+                    core_out->clear();
+                    if (!hit_false) core_out->push_back(-1);
+                    core_out->push_back(hit_idx);
+                }
+                if (track_stats) RecordRlimitStat(0);
+                return 0;
+            }
+        }
         bool use_qfbv = st.arrs.empty() && st.farrs.empty() && ufs.empty();
         auto s = Z3_mk_solver_for_logic(c, use_qfbv ? qf_bv_sym : qf_aufbv_sym);
         Z3_solver_inc_ref(c, s);
@@ -6064,12 +6238,13 @@ struct ContractProver {
                 core_out->push_back(-1);
                 got_core = true;
             } else if (!solved_by_modint) {
-                auto cs = Z3_mk_solver(c);
+                auto cs = Z3_mk_solver_for_logic(c, use_qfbv ? qf_bv_sym : qf_aufbv_sym);
                 Z3_solver_inc_ref(c, cs);
                 auto cp = Z3_mk_params(c);
                 Z3_params_inc_ref(c, cp);
                 Z3_params_set_uint(c, cp, rlimit_sym, min(rlimit, 500000u));
-                Z3_params_set_bool(c, cp, core_min_sym, true);
+                if (st.pc.size() > 1 || collect_claims || spec_audit)
+                    Z3_params_set_bool(c, cp, core_min_sym, true);
                 Z3_solver_set_params(c, cs, cp);
                 unordered_map<Z3_ast, int> lit_idx;
                 auto bsort = Z3_mk_bool_sort(c);
@@ -6177,16 +6352,16 @@ struct ContractProver {
     }
 
     // Is the clause implied by the path condition? Proven: the check's condition becomes true.
-    void Judge(IfExpr *ife, Z3_ast cond) {
+    bool Judge(IfExpr *ife, Z3_ast cond) {
         if (assume_entry_req && ife->contract == 1 && !inl) {
             if (!dry && cur && cur->sf && cur->sf->checkfree) cf_entry_checks.push_back({ cur, ife });
-            return;
+            return false;
         }
         // Step 42-0: honor BCE-discharged `requires` (`ife->nobc`) without waking Z3!
         if (ife->contract == 1 && ife->nobc && !dry && !collect_claims && !spec_audit &&
             st.unproved_assert_pc_ids.empty()) {
             Verdict(ife, 0, "");
-            return;
+            return false;
         }
         string model;
         map<string, string> binds;
@@ -6243,29 +6418,42 @@ struct ContractProver {
                     r == 3 ? " (not modeled by Z3)" : admitted ? " (relies on unproved assert)" : "",
                     flatm.empty() ? "" : cat(" (", flatm, ")")));
             RecordFailureDiag(ol, "checkfree_requires", ife->cond, admitted ? 1 : r, binds, callee_q);
-            return;
+            return false;
         }
         // A function's own entry check waits for the verdicts of its calls (Finish).
         if (r != 0 && ife->contract == 1 && !inl && !dry && cur && Closed(cur)) {
             entries.push_back({ cur, ife, r, model });
-            return;
+            return false;
         }
         if (r != 0 && !dry) {
             const char *what = ife->contract == 1 ? "requires" : ife->contract == 2 ? "ensures" : "invariant";
-            RecordFailureDiag(ife->Origin()->line, what, ife->cond, r, binds);
+            RecordFailureDiag(ife->Origin()->line, what, ife->cond, r, binds, "", cond);
         }
         Verdict(ife, r, model);
+        return r == 0;
     }
 
     // A proof that says nothing (design note 1.6, V1): the check point is unreachable, or the
     // clause holds for any values of what it names, read before the body gave them values.
     // 0: holds for any values, 1: unreachable, 2: not vacuous (the index into `vacuity`).
     int Vacuous(IfExpr *ife) {
-        if (!st.pc.empty() && Query(Z3_mk_false(c), nullptr, nullptr, nullptr, false) == 0) return 1;
+        if (!st.pc.empty()) {
+            if (st.pc_reach == 0 && st.pc.size() >= st.pc_reach_len) return 1;
+            if ((st.pc_reach == 1 || st.pc_reach == 2) && st.pc.size() == st.pc_reach_len) {
+                // Cached reachable/unknown for exact same path condition prefix.
+            } else {
+                int qr = Query(Z3_mk_false(c), nullptr, nullptr, nullptr, false);
+                st.pc_reach = (int8_t)qr;
+                st.pc_reach_len = st.pc.size();
+                if (qr == 0) return 1;
+            }
+        }
         auto keep = st;
         st = State {};
         ovfoff++;
+        in_vacuous = true;
         auto q = E(ife->cond);
+        in_vacuous = false;
         ovfoff--;
         auto r = IsBool(q) ? Query(q, nullptr, nullptr, nullptr, false) : 1;
         st = keep;

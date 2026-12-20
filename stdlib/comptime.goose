@@ -203,6 +203,19 @@ struct DeclNoteField {
 fn decl_note_vals() -> DeclNoteVal[>..] { return decl_rows<DeclNoteVal>(18); }
 fn decl_note_fields() -> DeclNoteField[>..] { return decl_rows<DeclNoteField>(19); }
 
+const FIELD_READ:  i64 = 1;
+const FIELD_WRITE: i64 = 2;
+
+struct FieldAccessRow {
+    fn_:    i64,
+    owner:  DeclStr,
+    field:  DeclStr,
+    access: i64,
+    line:   i64,
+}
+
+fn decl_field_accesses() -> FieldAccessRow[>..] { return decl_rows<FieldAccessRow>(20); }
+
 struct NoteEntry<T> {
     owner: const u8[:],
     name:  const u8[:],

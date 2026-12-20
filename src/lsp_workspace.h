@@ -70,6 +70,7 @@ struct Workspace {
     // and the id of the last request the server sent.
     vector<string> refreshes;
     int64_t requests = 0;
+    bool effect_inlays = false;  // Opt-in `!` call-site effect inlay hints (`goose.effectInlays`).
     // How long after the last change to a root's files it is analyzed again.
     static constexpr int DEBOUNCE_MS = 150;
     // The analyses let go of, and the thread that frees them (Reap).
@@ -124,6 +125,8 @@ struct Workspace {
         if (!options || options->kind != Json::OBJECT) return;
         if (auto lib = options->Get("stdlib"); lib && lib->kind == Json::STRING && !lib->str.empty())
             stdlibdirs = StdlibDirs(lib->str, exe);
+        if (auto ei = options->Get("effectInlays"); ei && ei->kind == Json::BOOL)
+            effect_inlays = ei->b;
         if (auto entries = options->Get("entryFiles"); entries && entries->kind == Json::ARRAY) {
             set<string> keep;
             for (auto &e : entries->arr) {
@@ -415,8 +418,10 @@ struct Workspace {
                 purity.Run();
                 for (auto &[sp, _] : purity.impure)
                     if (sp && sp->sf) an->impure_fns.insert(sp->sf);
-                for (auto f : ast.functions)
+                for (auto f : ast.functions) {
                     if (f->isextern && !f->ispure) an->impure_fns.insert(f);
+                    if (auto m = purity.EffectsOfFn(f)) an->fn_effects[f] = m;
+                }
                 if (!ast.errors.empty()) return 0;
                 RunEditorChecks(ast, purity, stdlibdirs, exe);
                 if (!ast.errors.empty()) return 0;

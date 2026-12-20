@@ -29,6 +29,8 @@ struct AstSemanticHasher {
     unordered_map<const void *, int> active;  // Recursion cycle breaker -> $rec<k>
     int cur_min_rec = INT32_MAX;              // Shallowest active id touched in current frame
     string_view cur_fn_qname = "<global>";    // Enclosing fn qname for `src_func()` CAS soundness
+    bool globals_idx_built = false;
+    unordered_map<string_view, vector<const VarDecl *>> globals_by_name;
 
     explicit AstSemanticHasher(const Ast &_ast) : ast(_ast) {}
 
@@ -1238,6 +1240,17 @@ struct AstSemanticHasher {
         // Hash any globals (including imported-namespace & transitive global initializers)
         // referenced inside the opaque callee's contract clauses so editing `const A = 10`
         // referenced via `const B = A + 1` in `ensures result == B` invalidates callers' `z3fn8`!
+        if (!globals_idx_built) {
+            globals_idx_built = true;
+            for (auto cand : ast.globals) {
+                if (!cand) continue;
+                for (auto d : cand->defs)
+                    if (d && !d->name.empty()) {
+                        auto &vec = globals_by_name[d->name];
+                        if (vec.empty() || vec.back() != cand) vec.push_back(cand);
+                    }
+            }
+        }
         set<const VarDecl *> seen_g;
         vector<string> ghashes;
         function<void(const Node *, string_view)> scan_cg = [&](const Node *n, string_view cur_ns) {
@@ -1250,31 +1263,26 @@ struct AstSemanticHasher {
                     nm = nm.substr(sep + 2);
                     qualified = true;
                 }
-                const VarDecl *g = nullptr;
-                for (auto cand : ast.globals) {
-                    if (!cand) continue;
-                    bool ns_match = (cand->ns == ns) || (!qualified && cand->ns.empty());
-                    if (!ns_match) continue;
-                    for (auto d : cand->defs)
-                        if (d && d->name == nm) { g = cand; break; }
-                    if (g && cand->ns == ns) break;
-                }
-                if (!g && !qualified) {
-                    // Fallback for unqualified globals imported via `use mod::K` / `use mod::*`.
-                    for (auto cand : ast.globals) {
-                        if (!cand) continue;
-                        for (auto d : cand->defs)
-                            if (d && d->name == nm) {
-                                if (seen_g.insert(cand).second) {
-                                    ghashes.push_back(HashGlobal(cand));
-                                    for (auto in : cand->inits) scan_cg(in, cand->ns);
-                                }
-                                break;
-                            }
+                if (auto it = globals_by_name.find(nm); it != globals_by_name.end()) {
+                    const VarDecl *g = nullptr;
+                    for (auto cand : it->second) {
+                        bool ns_match = (cand->ns == ns) || (!qualified && cand->ns.empty());
+                        if (!ns_match) continue;
+                        g = cand;
+                        if (cand->ns == ns) break;
                     }
-                } else if (g && seen_g.insert(g).second) {
-                    ghashes.push_back(HashGlobal(g));
-                    for (auto in : g->inits) scan_cg(in, g->ns);
+                    if (!g && !qualified) {
+                        // Fallback for unqualified globals imported via `use mod::K` / `use mod::*`.
+                        for (auto cand : it->second) {
+                            if (seen_g.insert(cand).second) {
+                                ghashes.push_back(HashGlobal(cand));
+                                for (auto in : cand->inits) scan_cg(in, cand->ns);
+                            }
+                        }
+                    } else if (g && seen_g.insert(g).second) {
+                        ghashes.push_back(HashGlobal(g));
+                        for (auto in : g->inits) scan_cg(in, g->ns);
+                    }
                 }
             }
             RunChildren(const_cast<Node *>(n), [&](Node *ch) { scan_cg(ch, cur_ns); });

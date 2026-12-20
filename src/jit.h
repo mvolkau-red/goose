@@ -200,8 +200,13 @@ inline TCCState *CompileJit(const string &csrc, const string &libpath,
     #else
         auto support = cat(libpath, "/libtcc1.a");
     #endif
+    unordered_set<string_view> overridden;
+    if (!pure_only) {
+        for (auto &[name, _] : symbols) overridden.insert(name);
+    }
     for (auto p = goose_jit_symbols(); p->name; ++p) {
         if (pure_only && !IsJitSymbolAllowedInPure(p->name)) continue;
+        if (!pure_only && overridden.count(p->name)) continue;
         tcc_add_symbol(s, p->name, p->address);
     }
     if (!pure_only) {

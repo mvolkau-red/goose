@@ -121,6 +121,7 @@ struct Analysis {
     unordered_map<const Node *, const FunVal *> funvals;  // A block's body -> the block.
     unordered_map<const Node *, vector<Node *>> clones;   // Source node -> its clones.
     unordered_set<const SFunction *> impure_fns;          // Functions with side effects (from Purity).
+    unordered_map<const SFunction *, uint32_t> fn_effects; // Transitive EffectBit mask per function.
     // The clones an exemplar check made (FnSpec::exemplar), which follow
     // the real ones in `clones`.
     unordered_set<const Node *> exemplarclones;

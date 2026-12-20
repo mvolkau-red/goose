@@ -2193,6 +2193,18 @@ inline bool InlayHints(Workspace &ws, const Json &params, JsonOut &j) {
     for (auto &span : f.calls) {
         if (span.start > to) break;
         if (span.end < from) continue;
+        auto emit_effect_hint = [&](uint32_t mask) {
+            if (!ws.effect_inlays || mask == 0) return;
+            size_t search_from = span.start;
+            if (span.call && span.call->line.line > 0 && span.call->line.col > 0) {
+                auto head = f.text.OffsetOfPosition(span.call->line.line - 1, span.call->line.col - 1);
+                if (head >= span.start && head <= span.end) search_from = head;
+            }
+            auto pos = f.text.text.find('(', search_from);
+            if (pos == string::npos || pos > span.end) pos = search_from;
+            if (pos < from || pos > to) return;
+            WriteInlayHint(j, f.text, pos, cat("!", FormatEffectMask(mask, false)), IH_TYPE, false);
+        };
         auto emit_param_hint = [&](Node *arg, string_view pname) {
             if (pname.empty()) return;
             if (auto id = Is<Ident>(arg); id && LeafOf(id->name) == pname) return;
@@ -2204,6 +2216,12 @@ inline bool InlayHints(Workspace &ws, const Json &params, JsonOut &j) {
         };
         if (auto c = SpecializedCall(an, span.call)) {
             auto sf = c->spec->sf;
+            if (ws.effect_inlays) {
+                uint32_t emask = 0;
+                if (auto eit = an.fn_effects.find(sf); eit != an.fn_effects.end()) emask = eit->second;
+                if (emask == 0 && an.impure_fns.count(sf)) emask = EF_IMPURE;
+                emit_effect_hint(emask);
+            }
             // A UFCS call's object is the first parameter's argument. A call
             // checked in place, in a global's initializer, has the defaults of
             // the parameters it leaves out after the arguments written.
@@ -2215,6 +2233,16 @@ inline bool InlayHints(Workspace &ws, const Json &params, JsonOut &j) {
         }
         auto bc = ResolvedBuiltinCall(an, span.call);
         if (!bc) continue;
+        if (ws.effect_inlays && bc->builtin != B_ASSERT) {
+            uint32_t bmask = 0;
+            if (Purity::BuiltinAllocates(bc->builtin)) bmask |= EF_ALLOC;
+            if (Purity::BuiltinBlocking(bc->builtin)) bmask |= EF_BLOCKING;
+            if (Purity::BuiltinThread(bc->builtin)) bmask |= EF_THREAD;
+            if (bc->builtin == B_RESUME) bmask |= EF_SUSPEND;
+            if (bc->builtin == B_ABORT || bc->builtin == B_EXIT) bmask |= EF_ABORT;
+            if (!Purity::BuiltinOk(bc->builtin)) bmask |= EF_IMPURE;
+            emit_effect_hint(bmask);
+        }
         size_t first = Is<Dot>(span.call->callee) ? 1 : 0;
         auto written = span.call->args.size() - (size_t)span.call->ndefaults;
         auto &bdef = BuiltinByKind(bc->builtin);

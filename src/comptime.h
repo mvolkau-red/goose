@@ -65,7 +65,7 @@ void PrintComptimeTraceSummary(const ComptimeStats &st) {
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
                  DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE,
                  DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, DT_BODY_NODE,
-                 DT_LAYOUT, DT_FIELD_LAYOUT, DT_NOTE_VAL, DT_NOTE_FIELD, DT_COUNT };
+                 DT_LAYOUT, DT_FIELD_LAYOUT, DT_NOTE_VAL, DT_NOTE_FIELD, DT_FIELD_ACCESS, DT_COUNT };
 
 struct ComptimeDecl {
     string text, tab[DT_COUNT];
@@ -74,8 +74,21 @@ struct ComptimeDecl {
     bool fn_index_built = false;  // cached fn_index / fn_list across incremental EnsureDeclTables calls
     unordered_map<const SFunction *, int64_t> fn_index;
     vector<const SFunction *> fn_list;
+    unordered_map<string, pair<int64_t, int64_t>> pool_intern;
     void I(DeclTable t, int64_t v) { for (auto i = 0; i < 8; i++) tab[t] += (char)((uint64_t)v >> (8 * i)); }
     void S(DeclTable t, string_view s) { I(t, (int64_t)tab[DT_POOL].size()); I(t, (int64_t)s.size()); tab[DT_POOL] += s; }
+    void SRec(DeclTable t, string_view s) {
+        int64_t off = (int64_t)tab[DT_POOL].size(), len = (int64_t)s.size();
+        I(t, off); I(t, len); tab[DT_POOL] += s;
+        pool_intern.emplace(string(s), pair<int64_t, int64_t>{ off, len });
+    }
+    void SIntern(DeclTable t, string_view s) {
+        if (auto it = pool_intern.find(string(s)); it != pool_intern.end()) {
+            I(t, it->second.first); I(t, it->second.second);
+        } else {
+            SRec(t, s);
+        }
+    }
 };
 
 // What the run being made reports through GooseJitHooks. One run at a time, as the
@@ -253,13 +266,16 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
         (1ULL << DT_NOTE_VAL) | (1ULL << DT_NOTE_FIELD);
     constexpr uint64_t kStage2Mask =
         (1ULL << DT_CALL_EDGE) | (1ULL << DT_EFFECT) | (1ULL << DT_FN_LOC) |
-        (1ULL << DT_BODY_NODE) | (1ULL << DT_LAYOUT) | (1ULL << DT_FIELD_LAYOUT);
+        (1ULL << DT_BODY_NODE) | (1ULL << DT_LAYOUT) | (1ULL << DT_FIELD_LAYOUT) |
+        (1ULL << DT_FIELD_ACCESS);
     constexpr uint64_t kTopDeclMask =
         (1ULL << DT_STRUCT) | (1ULL << DT_FIELD) | (1ULL << DT_ENUM) | (1ULL << DT_VARIANT) |
         (1ULL << DT_ALIAS) | (1ULL << DT_GLOBAL) | (1ULL << DT_FN) | (1ULL << DT_PARAM) |
         (1ULL << DT_RET) | (1ULL << DT_CLAUSE) | (1ULL << DT_NOTE);
 
     uint64_t avail = kStage1Mask | (purity ? kStage2Mask : 0ULL);
+    if ((want_mask & (1ULL << DT_FIELD_ACCESS)) && !(out.dt_built_mask & (1ULL << DT_FIELD)))
+        want_mask |= (1ULL << DT_FIELD);
     uint64_t todo = (want_mask & avail) & ~out.dt_built_mask;
     bool build_text = want_text && !out.text_built;
     if (todo == 0 && !build_text) return;
@@ -306,7 +322,7 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                     auto ty = type(f.type);
                     row({ "field", owner, f.name, ty });
                     if (want_field) {
-                        out.S(DT_FIELD, owner); out.S(DT_FIELD, f.name); out.S(DT_FIELD, ty);
+                        out.SRec(DT_FIELD, owner); out.SRec(DT_FIELD, f.name); out.S(DT_FIELD, ty);
                         out.S(DT_FIELD, file_of(f.line)); out.I(DT_FIELD, f.line.line);
                     }
                 }
@@ -500,7 +516,8 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
         bool want_eff = need(DT_EFFECT);
         bool want_ce = need(DT_CALL_EDGE);
         bool want_bn = need(DT_BODY_NODE);
-        if (want_loc || want_eff || want_ce || want_bn) {
+        bool want_fa = need(DT_FIELD_ACCESS);
+        if (want_loc || want_eff || want_ce || want_bn || want_fa) {
             for (int64_t fi = 0; fi < (int64_t)fn_list.size(); fi++) {
                 auto sf = fn_list[fi];
                 auto ffile = file_of(sf->line);
@@ -544,12 +561,58 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                     out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 5); out.S(DT_EFFECT, desc);
                     out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, packed);
                 }
-                if (!want_ce && !want_bn) continue;
+                if (!want_ce && !want_bn && !want_fa) continue;
                 vector<Node *> roots;
                 for (auto sp : sf->specs) if (sp && sp->body) roots.push_back(sp->body);
                 if (roots.empty() && sf->body) roots.push_back(sf->body);
                 if (roots.empty()) continue;
                 set<int64_t> extra_callees;
+                map<pair<string, string>, pair<int64_t, int64_t>> fa_acc; // (owner, field) -> (access_mask, first_line)
+                auto resolve_dot_field = [](const Dot *d) -> pair<string_view, string_view> {
+                    if (!d || !d->obj || !d->obj->exprtype) return { "", "" };
+                    auto ot = d->obj->exprtype;
+                    if (ot->kind == TY_REF && ot->ref) ot = ot->ref->sub;
+                    if (!ot) return { "", "" };
+                    if (d->IsField() && d->fieldidx >= 0 && ot->kind == TY_STRUCT && ot->struc && ot->struc->st) {
+                        auto st = ot->struc->st;
+                        if (d->fieldidx < (int)st->fields.size() && !st->fields[d->fieldidx].ispad)
+                            return { st->qname, st->fields[d->fieldidx].name };
+                    }
+                    if (d->colidx >= 0) {
+                        TypeExpr *et = (ot->kind == TY_SLICE) ? ot->sub
+                                     : (ot->kind == TY_ARRAY && ot->arr) ? ot->arr->sub : nullptr;
+                        if (et && et->kind == TY_STRUCT && et->struc && et->struc->st) {
+                            auto st = et->struc->st;
+                            if (d->colidx < (int)st->fields.size() && !st->fields[d->colidx].ispad)
+                                return { st->qname, st->fields[d->colidx].name };
+                        }
+                    }
+                    return { "", "" };
+                };
+                auto note_fa = [&](const Dot *d, int64_t bits) {
+                    if (!want_fa) return;
+                    auto [own, fld] = resolve_dot_field(d);
+                    if (own.empty() || fld.empty()) return;
+                    auto &e = fa_acc[{ string(own), string(fld) }];
+                    if (e.first == 0 || (d->line.line > 0 && (e.second == 0 || d->line.line < e.second)))
+                        e.second = d->line.line;
+                    e.first |= bits;
+                };
+                auto mark_write_chain = [&](Node *lv, int64_t leaf_bits) {
+                    if (!want_fa) return;
+                    bool first = true;
+                    while (lv) {
+                        if (auto d = Is<Dot>(lv)) {
+                            note_fa(d, first ? leaf_bits : 2);
+                            first = false;
+                            lv = d->obj;
+                        } else if (auto ix = Is<Index>(lv)) {
+                            lv = ix->obj;
+                        } else if (auto u = Is<Unary>(lv); u && u->op == T_BITAND) {
+                            lv = u->child;
+                        } else break;
+                    }
+                };
                 auto emit_extra_edge = [&](FnSpec *dsp, Line cln) {
                     if (!want_ce || !dsp || !dsp->sf) return;
                     auto it = fn_index.find(dsp->sf);
@@ -561,10 +624,34 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                 };
                 for (size_t ri = 0; ri < roots.size(); ri++) {
                     bool primary = (ri == 0);
-                    if (!primary && !want_ce) break;
+                    if (!primary && !want_ce && !want_fa) break;
                     set<const Node *> stmt_calls;
+                    set<const Node *> write_dots;
                     function<void(Node *)> walk = [&](Node *n) {
                         if (!n) return;
+                        if (want_fa) {
+                            if (auto asg = Is<Assign>(n)) {
+                                int64_t leaf_bits = (asg->op == T_ASSIGN) ? 2 : 3;
+                                mark_write_chain(asg->lval, leaf_bits);
+                                for (Node *lv = asg->lval; lv;) {
+                                    if (auto d = Is<Dot>(lv)) { write_dots.insert(d); lv = d->obj; }
+                                    else if (auto ix = Is<Index>(lv)) lv = ix->obj;
+                                    else if (auto u = Is<Unary>(lv); u && u->op == T_BITAND) lv = u->child;
+                                    else break;
+                                }
+                            } else if (auto idc = Is<IncDec>(n)) {
+                                mark_write_chain(idc->lval, 3);
+                                for (Node *lv = idc->lval; lv;) {
+                                    if (auto d = Is<Dot>(lv)) { write_dots.insert(d); lv = d->obj; }
+                                    else if (auto ix = Is<Index>(lv)) lv = ix->obj;
+                                    else break;
+                                }
+                            } else if (auto u = Is<Unary>(n); u && u->op == T_BITAND && u->writes) {
+                                mark_write_chain(u->child, 3);
+                            } else if (auto d = Is<Dot>(n)) {
+                                if (!write_dots.count(d)) note_fa(d, 1);
+                            }
+                        }
                         if (primary) {
                             if (auto b = Is<Block>(n)) {
                                 for (auto st : b->stmts)
@@ -572,6 +659,15 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                             }
                         }
                         if (auto c = Is<Call>(n)) {
+                            if (want_fa && c->builtin >= 0) {
+                                auto &bd = BuiltinByKind(c->builtin);
+                                if (bd.flags & BF_OUTARG) {
+                                    if (!c->args.empty()) mark_write_chain(c->args.back(), 3);
+                                } else if ((bd.flags & BF_WRITE) || c->builtin == B_TAKE || c->builtin == B_REPLACE) {
+                                    if (auto cd = Is<Dot>(c->callee); cd && cd->obj) mark_write_chain(cd->obj, 3);
+                                    else if (!c->args.empty()) mark_write_chain(c->args[0], 3);
+                                }
+                            }
                             if (primary) {
                                 int64_t callee_idx = -1;
                                 string target_owned;
@@ -653,6 +749,20 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                         RunChildren(n, walk);
                     };
                     walk(roots[ri]);
+                }
+                if (want_fa) {
+                    for (auto &[kf, val] : fa_acc) {
+                        // Only emit fields already interned by `DT_FIELD` so `DT_FIELD_ACCESS`
+                        // appends 0 bytes to `DT_POOL`, keeping prior `decl_pool()` snapshots valid!
+                        auto oit = out.pool_intern.find(kf.first);
+                        auto fit = out.pool_intern.find(kf.second);
+                        if (oit == out.pool_intern.end() || fit == out.pool_intern.end()) continue;
+                        out.I(DT_FIELD_ACCESS, fi);
+                        out.I(DT_FIELD_ACCESS, oit->second.first); out.I(DT_FIELD_ACCESS, oit->second.second);
+                        out.I(DT_FIELD_ACCESS, fit->second.first); out.I(DT_FIELD_ACCESS, fit->second.second);
+                        out.I(DT_FIELD_ACCESS, val.first);
+                        out.I(DT_FIELD_ACCESS, val.second);
+                    }
                 }
             }
         }
@@ -773,6 +883,7 @@ inline string HashDeclTableSemantic(const ComptimeDecl &dt, uint64_t mask) {
         "SSIII",    // DT_FIELD_LAYOUT
         "SSSIISII", // DT_NOTE_VAL
         "ISIIS",    // DT_NOTE_FIELD
+        "ISSII",    // DT_FIELD_ACCESS
     };
     auto rd64 = [](const string &buf, size_t off) -> uint64_t {
         uint64_t v = 0;
@@ -1173,8 +1284,10 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
         if (which < 0 || which >= DT_COUNT) return nullptr;
         auto &tbl = r.shared_tables ? *r.shared_tables : r.tables;
         // `decl_pool()` snapshots `tab[DT_POOL]` upfront before per-table calls, so materialize
-        // all stage-available tables (still skipping `text`) when `DT_POOL` is requested!
-        if (which == DT_POOL) EnsureDeclTables(*r.outer, tbl, r.purity, ~1ULL, false);
+        // all stage-available tables except lazy `DT_FIELD_ACCESS` (whose owner/field names reuse
+        // `DT_FIELD`'s interned pool spans with 0 bytes appended, keeping `DT_FIELD_ACCESS` 0 ms when unused!).
+        if (which == DT_POOL) EnsureDeclTables(*r.outer, tbl, r.purity, ~1ULL & ~(1ULL << DT_FIELD_ACCESS), false);
+        else if (which == DT_FIELD_ACCESS) EnsureDeclTables(*r.outer, tbl, r.purity, (1ULL << DT_FIELD) | (1ULL << DT_FIELD_ACCESS), false);
         else EnsureDeclTables(*r.outer, tbl, r.purity, (1ULL << which), false);
         r.usedecls = true;
         if (which > 0) r.tables_used_mask |= (1ULL << which);

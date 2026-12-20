@@ -201,11 +201,12 @@ void RunAuditReport(Ast &ast, FILE *msgs, const string &format = "text");
 string RunAuditReportJson(Ast &ast);
 void RunAuditPolicy(Ast &ast, const string &policy_path, const Purity *purity = nullptr,
                     const AuditSnapshot *snap = nullptr);
-OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false);
+OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false,
+                      int opt_limit = -1, int *opt_used = nullptr);
 
 // Bounds-check elimination (tu_bce.cpp)
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false,
-                      bool defer_checkfree = false);
+                      bool defer_checkfree = false, int opt_limit = -1, int *opt_used = nullptr);
 void ThrowUnresolvedCheckfree(Ast &ast, const BceSummary &bce);
 
 // Z3 contract prover (tu_z3.cpp)

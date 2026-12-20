@@ -836,7 +836,8 @@ inline void CollectDeepMutSites(const Node *n, vector<const Binary *> &out) {
 // Entrypoint invoked from `RunUnslopPreOpt` when `cfg.level != "proven"` (`advisory|structural|deep`).
 inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConfig &cfg,
                                 const unordered_map<const VarDef *, unslop_detail::VarUsage> &usage,
-                                vector<UnslopFinding> &all) {
+                                vector<UnslopFinding> &all,
+                                const unordered_map<int, vector<pair<int, int>>> *diff_fi_ranges) {
     using namespace unslop_detail;
     using namespace unslop_structural_detail;
 
@@ -844,6 +845,15 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
     const bool want_str = (cfg.level == "structural" || cfg.level == "deep");
     const bool want_deep = (cfg.level == "deep");
     if (!want_adv) return;
+    auto span_in_diff = [&](int fi, int lo, int hi) -> bool {
+        if (!diff_fi_ranges) return true;
+        auto it = diff_fi_ranges->find(fi);
+        if (it == diff_fi_ranges->end() || it->second.empty()) return false;
+        if (hi < lo) return true;
+        for (auto &[a, b] : it->second)
+            if (a <= hi && lo <= b) return true;
+        return false;
+    };
 
     string cwd_lo = CurrentCwdLo();
     auto rel_file = [&](int fi) -> string { return RelFilePath(cwd_lo, ast.sources[fi].first); };
@@ -1154,6 +1164,7 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
         for (auto st : ast.structs) {
             if (IsShieldedStruct(ast, st)) continue;
             if (!FnPatMatches(cfg.fn_pat, string(st->name), string(st->name))) continue;
+            if (!span_in_diff(st->line.fileidx, st->line.line, st->line.line)) continue;
             int bool_cnt = 0;
             for (auto &fd : st->fields)
                 if (fd.type && fd.type->kind == TY_BOOL) bool_cnt++;
@@ -1182,8 +1193,10 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
 
     // ---- Per-SFunction Tier-2 (`U6*`), Structural (`U7-U10`), and Deep (`Dir 3`) ----
     int deep_fns = 0, deep_total = 0, deep_unknown = 0;
+    ast_hash::AstSemanticHasher deep_hasher(ast);
     for (auto &[sf, specs] : specs_by_sf) {
         if (specs.empty() || !FnPatMatches(cfg.fn_pat, string(sf->name), string(sf->qname))) continue;
+        if (!span_in_diff(sf->line.fileidx, sf->line.line, sf->end.line)) continue;
         bool shielded = IsShieldedFn(ast, sf);
         bool any_incycle = false;
         for (auto sp : specs) if (sp->incycle) { any_incycle = true; break; }
@@ -1606,7 +1619,7 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
 
         // ---- Dir 3 (`--level=deep`): Bounded Z3 QF_BV Surviving-Mutant Dichotomy ----
 #ifdef GOOSE_Z3
-        if (want_deep && !shielded && specs.size() == 1 && deep_fns < 16 &&
+        if (want_deep && !shielded && specs.size() == 1 && deep_fns < 16 && deep_total < 48 &&
             !(deep_total >= 4 && deep_unknown * 2 > deep_total)) {
             auto *sp = specs[0];
             auto is_fixed_bv_or_bool = [](const TypeExpr *t) {
@@ -1620,6 +1633,59 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                 vector<const Binary *> msites;
                 if (all_scalar) CollectDeepMutSites(sp->body, msites);
                 if (all_scalar && !msites.empty()) {
+                    // Step 43-0 (CP-119): Per-FnSpec CAS for Dir-3 Deep Z3 (hashes concrete FnSpec
+                    // including folded consts & instantiated types, literal param names, and Z3 version!).
+                    string deep_cas_key;
+                    bool deep_cas_hit = false;
+                    if (cas::Z3CacheEnabled() && sf->line.line > 0) {
+                        unsigned zmaj = 0, zmin = 0, zbld = 0, zrev = 0;
+                        Z3_get_version(&zmaj, &zmin, &zbld, &zrev);
+                        Blake3 dkh;
+                        dkh.Update("unslop_deep1\nv2\n");
+                        dkh.Update(CompilerVersion()); dkh.UpdateByte(0);
+                        dkh.Update(cat(zmaj, ".", zmin, ".", zbld, ".", zrev)); dkh.UpdateByte(0);
+                        dkh.Update(sf->qname); dkh.UpdateByte(0);
+                        for (auto p : sp->params) { dkh.Update(p->name); dkh.UpdateByte(0); }
+                        dkh.Update(deep_hasher.HashFnSpec(sp)); dkh.UpdateByte(0);
+                        dkh.Update(cat(msites.size(), ":"));
+                        for (auto ms : msites)
+                            dkh.Update(cat(ms->line.line - sf->line.line, ":", ms->line.col, ":", (int)ms->op, ";"));
+                        deep_cas_key = cas::KeyHex("unslop_deep1", dkh.Hex());
+                        string dblob;
+                        if (cas::Get(deep_cas_key, dblob, "dat")) {
+                            deep_cas_hit = true;
+                            deep_fns++;
+                            deep_total += (int)msites.size();
+                            size_t pos = 0;
+                            while (pos < dblob.size()) {
+                                size_t nl = dblob.find('\n', pos);
+                                string ln = dblob.substr(pos, nl == string::npos ? string::npos : nl - pos);
+                                pos = nl == string::npos ? dblob.size() : nl + 1;
+                                if (ln.size() < 2) continue;
+                                auto t1 = ln.find('\t', 2);
+                                auto t2 = t1 == string::npos ? string::npos : ln.find('\t', t1 + 1);
+                                if (t1 == string::npos || t2 == string::npos) continue;
+                                int rel = atoi(ln.substr(2, t1 - 2).c_str());
+                                int col = atoi(ln.substr(t1 + 1, t2 - t1 - 1).c_str());
+                                string wit = ln.substr(t2 + 1);
+                                int abs_ln = sf->line.line + rel;
+                                if (ln[0] == 'E') {
+                                    emit("U-Deep-Equiv", "S1", "advisory", "z3_qfbv_unsat", sf->line.fileidx, abs_ln,
+                                         col, abs_ln, string(sf->qname), "",
+                                         cat("Z3 UNSAT equivalent mutant in '", sf->qname, "' (operator flip changes no output -> dead/redundant logic)"),
+                                         "inspect and simplify redundant comparison/arithmetic boundary",
+                                         "simplify_dead_op", 3, cat("deepu:", sf->qname, ":", abs_ln, ":", col));
+                                } else if (ln[0] == 'W') {
+                                    emit("U-Deep-Witness", "S4", "advisory", "z3_qfbv_sat_witness", sf->line.fileidx,
+                                         abs_ln, col, abs_ln, string(sf->qname), wit,
+                                         cat("Z3 SAT mutant-killing witness for '", sf->qname, "': (", wit, ")"),
+                                         cat("add @expect/unit test covering witness (", wit, ")"),
+                                         "add_witness_test", 1, cat("deepw:", sf->qname, ":", abs_ln, ":", col));
+                                }
+                            }
+                        }
+                    }
+                    if (!deep_cas_hit) {
                     Z3_config zc = Z3_mk_config();
                     Z3_context zctx = Z3_mk_context(zc);
                     Z3_del_config(zc);
@@ -1638,8 +1704,10 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                     Z3_ast orig = ds.EncodeBlockVal(sp->body, true);
                     if (orig && Z3_get_error_code(zctx) == Z3_OK) {
                         deep_fns++;
+                        string deep_ser;
+                        bool deep_complete = true;
                         for (auto ms : msites) {
-                            if (deep_total >= 48 || (deep_total >= 4 && deep_unknown * 2 > deep_total)) break;
+                            if (deep_total >= 48 || (deep_total >= 4 && deep_unknown * 2 > deep_total)) { deep_complete = false; break; }
                             ds.mut_target = ms;
                             ds.mut_op = DeepFlipOp(ms->op);
                             Z3_ast mutv = ds.EncodeBlockVal(sp->body, false);
@@ -1663,6 +1731,9 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                                      cat("Z3 UNSAT equivalent mutant in '", sf->qname, "' (operator flip changes no output -> dead/redundant logic)"),
                                      "inspect and simplify redundant comparison/arithmetic boundary",
                                      "simplify_dead_op", 3, cat("deepu:", sf->qname, ":", ms->line.line, ":", ms->line.col));
+                                if (ms->line.fileidx == sf->line.fileidx)
+                                    Append(deep_ser, "E\t", ms->line.line - sf->line.line, "\t", ms->line.col, "\t\n");
+                                else deep_complete = false;
                             } else if (chk == Z3_L_TRUE) {
                                 Z3_model mdl = Z3_solver_get_model(zctx, sol);
                                 string wit;
@@ -1682,14 +1753,20 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                                      cat("Z3 SAT mutant-killing witness for '", sf->qname, "': (", wit, ")"),
                                      cat("add @expect/unit test covering witness (", wit, ")"),
                                      "add_witness_test", 1, cat("deepw:", sf->qname, ":", ms->line.line, ":", ms->line.col));
+                                if (ms->line.fileidx == sf->line.fileidx && wit.find('\n') == string::npos && wit.find('\t') == string::npos)
+                                    Append(deep_ser, "W\t", ms->line.line - sf->line.line, "\t", ms->line.col, "\t", wit, "\n");
+                                else deep_complete = false;
                             } else {
                                 deep_unknown++;
+                                deep_complete = false;
                             }
                             Z3_params_dec_ref(zctx, zp);
                             Z3_solver_dec_ref(zctx, sol);
                         }
+                        if (deep_complete && !deep_cas_key.empty()) cas::Put(deep_cas_key, deep_ser, "dat");
                     }
                     Z3_del_context(zctx);
+                    }
                 }
             }
         }

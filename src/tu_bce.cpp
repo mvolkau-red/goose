@@ -6,9 +6,11 @@
 namespace goose {
 
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims,
-                      bool defer_checkfree) {
+                      bool defer_checkfree, int opt_limit, int *opt_used) {
     BceSummary out;
     BCE bce(ast);
+    bce.opt_limit = opt_limit;
+    bce.opt_used = opt_used;
     if (collect_claims) bce.claims = &out.claims;
     bce.RunAll();
     if (!bce.checkfreefails.empty() && !defer_checkfree) throw bce.CheckfreeError();

@@ -550,8 +550,11 @@ struct TailRecursion {
 
 inline void Optimizer::TailRecurse(FnSpec *sp) {
     if (!nc) return;   // Off at -O0, like inlining.
+    int before = tailloops;
+    if (opt_limit >= 0 && (opt_used ? *opt_used : opt_used_local) >= opt_limit) return;
     TailRecursion tre { ast, sp, facts, tailloops };
     tre.Run();
+    if (tailloops > before) (void)TakeOpt();
 }
 
 }  // namespace goose

@@ -69,6 +69,15 @@ struct Optimizer {
     bool caninline = false;
     FnSpec *curspec = nullptr;   // Specialization being optimized (null: globals).
     int inlined = 0, folded = 0, propagated = 0, tailloops = 0;
+    int opt_limit = -1, opt_used_local = 0;
+    int *opt_used = nullptr;
+    bool TakeOpt() {
+        if (opt_limit < 0) return true;
+        int &u = opt_used ? *opt_used : opt_used_local;
+        if (u >= opt_limit) return false;
+        u++;
+        return true;
+    }
 
     // Per-VarDef write/address facts, collected across every live body before
     // any rewriting (so writes to captured variables and globals from other
@@ -194,6 +203,7 @@ struct Optimizer {
     }
 
     Node *NewInt(Node *at, int64_t v) {
+        if (!TakeOpt()) return at;
         auto t = at->exprtype;
         auto r = ast.New<IntLit>(at->line, v, string_view {},
                                  v < 0 && t && t->kind == TY_INT && t->intstorage == IS_U64);
@@ -202,12 +212,14 @@ struct Optimizer {
         return r;
     }
     Node *NewFlt(Node *at, double v) {
+        if (!TakeOpt()) return at;
         auto r = ast.New<FltLit>(at->line, v);
         r->exprtype = at->exprtype;
         folded++;
         return r;
     }
     Node *NewBool(Node *at, bool v) {
+        if (!TakeOpt()) return at;
         auto r = ast.New<BoolLit>(at->line, v);
         r->exprtype = at->exprtype;
         folded++;
@@ -519,7 +531,7 @@ struct Optimizer {
             if (vd->names.size() == 1 && vd->inits.size() == 1 && vd->defs.size() == 1) {
                 auto d = vd->defs[0];
                 auto lit = AsLiteral(vd->inits[0]);
-                if (lit && Unwritten(facts, d)) {
+                if (lit && Unwritten(facts, d) && TakeOpt()) {
                     consts[d] = lit;
                     // Uses outside this walk exist only via capture; otherwise
                     // every use gets replaced and the binding is dead.
@@ -630,7 +642,7 @@ struct Optimizer {
         if (g->names.size() == 1 && g->inits.size() == 1 && !g->defs.empty()) {
             auto d = g->defs[0];
             auto lit = AsLiteral(g->inits[0]);
-            if (lit && Unwritten(facts, d))
+            if (lit && Unwritten(facts, d) && !consts.count(d) && TakeOpt())
                 consts[d] = lit;  // The declaration itself always stays.
         }
     }
@@ -638,7 +650,8 @@ struct Optimizer {
     // ------------------------------------------------------------------
     // Driver: constructing the Optimizer runs the whole pass.
 
-    Optimizer(Ast &_ast, int level, bool fast = false) : ast(_ast) {
+    Optimizer(Ast &_ast, int level, bool fast = false, int _opt_limit = -1, int *_opt_used = nullptr)
+        : ast(_ast), opt_limit(_opt_limit), opt_used(_opt_used) {
         switch (level) {
             case 0:  nc = 0;  ncu = 0;  break;
             case 1:  nc = 8;  ncu = 48; break;
@@ -906,7 +919,7 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
     auto small = ((K->sf->isinline || hints.inl) && nc > 0) || info.nodecount < nc || info.nodecount * K->uses < ncuhere;
     if (info.noinline) {
         // Goose would inline it here but cannot: let the C compiler do it.
-        if (info.c_inlinable && small && !K->outofline) K->cinline = true;
+        if (info.c_inlinable && small && !K->outofline && TakeOpt()) K->cinline = true;
         return nullptr;
     }
     // Never into a recursive cycle: the inlined body's locals would become
@@ -930,6 +943,7 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
         deferred.push_back(K);
         return nullptr;
     }
+    if (!TakeOpt()) return nullptr;
     Inliner inl { *this, ast, K, curspec, {}, {} };
     inl.keepcaptured = info.nestedcalls;
     inl.AtCallSite(c);
@@ -1461,7 +1475,7 @@ GOOSE_IMPL Node *Unary::Opt(Optimizer &o) {
 GOOSE_IMPL Node *Binary::Opt(Optimizer &o) {
     if (op == T_ANDAND || op == T_OROR) {
         left = o.Opt(left);
-        if (auto lb = Is<BoolLit>(left)) {
+        if (auto lb = Is<BoolLit>(left); lb && o.TakeOpt()) {
             // A constant left either selects the right operand or leaves it
             // unevaluated (short-circuit), so dropping it is exact.
             o.folded++;
@@ -1473,8 +1487,8 @@ GOOSE_IMPL Node *Binary::Opt(Optimizer &o) {
         o.branchdepth--;
         if (auto rb = Is<BoolLit>(right)) {
             // The left still evaluates; only the trivial combine drops.
-            if (op == T_ANDAND && rb->val) { o.folded++; return left; }
-            if (op == T_OROR && !rb->val) { o.folded++; return left; }
+            if (op == T_ANDAND && rb->val && o.TakeOpt()) { o.folded++; return left; }
+            if (op == T_OROR && !rb->val && o.TakeOpt()) { o.folded++; return left; }
         }
         return this;
     }
@@ -1575,7 +1589,7 @@ GOOSE_IMPL Node *Call::Opt(Optimizer &o) {
     if (fvbody) o.OptBlock(fvbody);
     if (defaultinit) defaultinit = o.Opt(defaultinit);
     if (builtin == B_ASSERT) {
-        if (auto b = Is<BoolLit>(FirstArg()); b && b->val) {
+        if (auto b = Is<BoolLit>(FirstArg()); b && b->val && o.TakeOpt()) {
             o.folded++;
             return o.EmptyBlock(this);
         }
@@ -1642,7 +1656,7 @@ GOOSE_IMPL Node *AsCast::Opt(Optimizer &o) {
         }
         return this;
     }
-    if (!tt->ix && Optimizer::SameType(child->exprtype, tt) && Optimizer::SameType(exprtype, tt)) {
+    if (!tt->ix && Optimizer::SameType(child->exprtype, tt) && Optimizer::SameType(exprtype, tt) && o.TakeOpt()) {
         o.folded++;
         return child;
     }
@@ -1699,8 +1713,8 @@ GOOSE_IMPL Node *IfExpr::Opt(Optimizer &o) {
     auto b = Is<BoolLit>(cond);
     if (b) {
         Node *taken = b->val ? (Node *)thenb : elseb;
-        if (!taken) { o.folded++; return o.EmptyBlock(this); }
-        if (exprtype->kind == TY_VOID || Optimizer::SameType(taken->exprtype, exprtype)) {
+        if (!taken && o.TakeOpt()) { o.folded++; return o.EmptyBlock(this); }
+        if (taken && (exprtype->kind == TY_VOID || Optimizer::SameType(taken->exprtype, exprtype)) && o.TakeOpt()) {
             o.folded++;
             return o.Opt(taken);
         }
@@ -1728,7 +1742,7 @@ GOOSE_IMPL Node *IfExpr::Opt(Optimizer &o) {
     if (b) {
         Node *v = b->val ? (thenb->stmts.empty() ? thenb->tail : nullptr) : elseb;
         if (v)
-            if (auto r = o.RestoreType(v, exprtype)) {
+            if (auto r = o.RestoreType(v, exprtype); r && o.TakeOpt()) {
                 o.folded++;
                 return r;
             }
@@ -1759,7 +1773,7 @@ GOOSE_IMPL Node *MatchExpr::Opt(Optimizer &o) {
             if (arm.pat.kind == P_WILDCARD || inrange(arm)) { sel = &arm; break; }
         }
         if (sel && (exprtype->kind == TY_VOID ||
-                    Optimizer::SameType(sel->body->exprtype, exprtype))) {
+                    Optimizer::SameType(sel->body->exprtype, exprtype)) && o.TakeOpt()) {
             o.folded++;
             return o.Opt(sel->body);
         }
@@ -1773,7 +1787,7 @@ GOOSE_IMPL Node *MatchExpr::Opt(Optimizer &o) {
     // The selected arm's value of a type the match widened, as IfExpr::Opt
     // folds a constant condition's branch.
     if (sel)
-        if (auto v = o.RestoreType(sel->body, exprtype)) {
+        if (auto v = o.RestoreType(sel->body, exprtype); v && o.TakeOpt()) {
             o.folded++;
             return v;
         }
@@ -1788,7 +1802,7 @@ GOOSE_IMPL Node *EarlyBlock::Opt(Optimizer &o) {
 GOOSE_IMPL Node *While::Opt(Optimizer &o) {
     o.loopnodes.push_back(this);
     cond = o.OptIn(this, cond);
-    if (auto b = Is<BoolLit>(cond); b && !b->val) {
+    if (auto b = Is<BoolLit>(cond); b && !b->val && o.TakeOpt()) {
         o.loopnodes.pop_back();
         o.folded++;
         return o.EmptyBlock(this);

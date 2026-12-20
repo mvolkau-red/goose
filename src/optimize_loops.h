@@ -32,6 +32,7 @@ namespace goose {
 // The pass over every live body, from the optimizer's driver once the final
 // trees are known (Optimizer::ShapeLoops).
 struct LoopShaper {
+    Optimizer &o;
     unordered_map<VarDef *, Optimizer::VarFacts> &facts;
 
     // The largest K a loop is strip-mined by, and the size of a body that
@@ -39,7 +40,7 @@ struct LoopShaper {
     static constexpr int64_t MAXSTRIP = 16;
     static constexpr int MAXBODY = 300;
 
-    explicit LoopShaper(unordered_map<VarDef *, Optimizer::VarFacts> &f) : facts(f) {}
+    LoopShaper(Optimizer &_o, unordered_map<VarDef *, Optimizer::VarFacts> &f) : o(_o), facts(f) {}
 
     void Run(Ast &ast) {
         for (auto sp : ast.fnspecs)
@@ -110,6 +111,7 @@ struct LoopShaper {
         if (Writes(w->body->tail, v)) return;
         // The restated loop counts in C locals, which a yield does not keep.
         if (HasYield(w->body)) return;
+        if (!o.TakeOpt()) return;
         w->countdown = true;
     }
 
@@ -158,6 +160,7 @@ struct LoopShaper {
         };
         find(f->body);
         if (!k) return;
+        if (!o.TakeOpt()) return;
         f->stripk = (int)k;
         f->lanemods = std::move(mods);
     }
@@ -222,6 +225,7 @@ struct LoopShaper {
         if (!s || !s->type || s->type->kind != TY_FLT || !PrivateScalar(s)) return;
         vector<SFunction *> ibs;
         if (!PureTerm(a->rhs, s, ibs)) return;
+        if (!o.TakeOpt()) return;
         f->sumred = true;
     }
 
@@ -322,6 +326,7 @@ struct LoopShaper {
         auto term = left_acc ? c->args[1] : c->args[0];
         vector<SFunction *> ibs;
         if (!PureTerm(term, acc, ibs)) return;
+        if (!o.TakeOpt()) return;
         f->monoid_fn = sp;
         f->monoid_rhs_first = right_acc;
         f->monoid_debug_trap = debug_trap;
@@ -329,6 +334,6 @@ struct LoopShaper {
     }
 };
 
-inline void Optimizer::ShapeLoops() { LoopShaper(facts).Run(ast); }
+inline void Optimizer::ShapeLoops() { LoopShaper(*this, facts).Run(ast); }
 
 }  // namespace goose

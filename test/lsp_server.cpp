@@ -242,6 +242,67 @@ int main(int argc, char **argv) {
                     "configured root did not analyze and reach mod");
         }
         {
+            // Step 43-0: Optional `!` call-site effect inlay hints (off by default, opt-in via effectInlays).
+            auto dir = DirOf(CanonicalPath(argv[2]));
+            auto fxpath = dir + "effect_inlays_test.goose";
+            string fxsrc =
+                "pure fn add1(x: i64) -> i64 { return x + 1; }\n"
+                "fn noisy(x: i64) {\n"
+                "    var xs: i64[>..] = [];\n"
+                "    xs.push(add1(x));\n"
+                "    print(xs[0]);\n"
+                "}\n"
+                "fn main() { noisy(41); }\n";
+            struct CleanupFx { string p; ~CleanupFx() { remove(p.c_str()); } } clfx { fxpath };
+            {
+                FILE *f = fopen(fxpath.c_str(), "wb");
+                Require(f != nullptr, "cannot open " + fxpath);
+                auto wrote = fwrite(fxsrc.data(), 1, fxsrc.size(), f);
+                fclose(f);
+                Require(wrote == fxsrc.size(), "cannot write " + fxpath);
+            }
+            auto fxuri = UriOfPath(CanonicalPath(fxpath));
+            Server server(ExePath(argv[0]), argv[1]);
+            Handle(server, "initialize", "{\"capabilities\":{}}");
+            Handle(server, "textDocument/didOpen", DocumentParams(fxuri, fxsrc), false);
+            server.ws.Settle();
+            auto get_inlays = [&]() {
+                JsonOut req;
+                req.BeginObject();
+                req.Key("textDocument"); req.BeginObject(); req.Key("uri"); req.Str(fxuri); req.EndObject();
+                req.EndObject();
+                JsonOut res;
+                Require(InlayHints(server.ws, ParseJson(req.s), res), "InlayHints failed");
+                return res.s;
+            };
+            auto off_out = get_inlays();
+            Require(off_out.find("\"!Alloc") == string::npos && off_out.find("\"!Impure") == string::npos,
+                    "effect inlays must stay off by default");
+            JsonOut cfg;
+            cfg.BeginObject();
+            cfg.Key("settings"); cfg.BeginObject();
+            cfg.Key("goose"); cfg.BeginObject();
+            cfg.Key("effectInlays"); cfg.Bool(true);
+            cfg.EndObject(); cfg.EndObject(); cfg.EndObject();
+            Handle(server, "workspace/didChangeConfiguration", cfg.s, false);
+            server.ws.Settle();
+            auto on_out = get_inlays();
+            Require(on_out.find("\"!Alloc\"") != string::npos, "expected !Alloc inlay on xs.push: " + on_out);
+            Require(on_out.find("\"!Impure\"") != string::npos, "expected !Impure inlay on print: " + on_out);
+            Require(on_out.find("\"!Alloc,Impure\"") != string::npos, "expected !Alloc,Impure inlay on noisy: " + on_out);
+            // Pure call `add1(x)` on line 3 (0-indexed) should have no `!` inlay on its `(`.
+            auto parsed = ParseJson(on_out);
+            for (auto &item : parsed.arr) {
+                auto lbl = item.Get("label");
+                auto pos = item.Get("position");
+                if (lbl && lbl->kind == Json::STRING && !lbl->str.empty() && lbl->str[0] == '!' && pos) {
+                    int ln = (int)JsonInt(pos->Get("line"));
+                    int ch = (int)JsonInt(pos->Get("character"));
+                    Require(!(ln == 3 && ch >= 12), "pure call add1(x) must not emit ! effect inlay");
+                }
+            }
+        }
+        {
             // JsonReader bounds, truncated escapes, control bytes, embedded NULs, and RFC 8259 numbers.
             auto badjson = [](string_view s) {
                 try {
