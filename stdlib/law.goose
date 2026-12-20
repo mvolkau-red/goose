@@ -5,12 +5,16 @@
 // shrinker (`law::shrink_i64`) for runtime property-test fallbacks.
 //
 // Supported typed declaration annotations (`import law;` + `#import law;`, call once in root module):
-//   @law::idempotent              on `fn f(x: T) -> T`       -> `f(f(x)) == f(x)`
-//   @law::roundtrip("decode_fn")  on `fn encode(x: T) -> U`  -> `decode_fn(encode(x)) == x`
-//   @law::equiv("ref_fn")         on `fn fast(x: T) -> U`    -> `fast(x) == ref_fn(x)`
-//   @law::conservation("meas")    on `fn step(x: T) -> T`    -> `meas(step(x)) == meas(x)`
-//   @law::commutative             on `fn op(a: T, b: T) -> T`-> `op(a, b) == op(b, a)`
-//   @law::associative             on `fn op(a: T, b: T) -> T`-> `op(op(a, b), c) == op(a, op(b, c))`
+//   @law::idempotent                 on `fn f(x: T) -> T`       -> `f(f(x)) == f(x)`
+//                                    or `fn op(a: T, b: T) -> T`-> `op(a, a) == a`
+//   @law::roundtrip("decode_fn")     on `fn encode(x: T) -> U`  -> `decode_fn(encode(x)) == x`
+//   @law::equiv("ref_fn")            on `fn fast(x: T) -> U`    -> `fast(x) == ref_fn(x)`
+//   @law::conservation("meas")       on `fn step(x: T) -> T`    -> `meas(step(x)) == meas(x)`
+//   @law::commutative                on `fn op(a: T, b: T) -> T`-> `op(a, b) == op(b, a)`
+//   @law::associative                on `fn op(a: T, b: T) -> T`-> `op(op(a, b), c) == op(a, op(b, c))`
+//   @law::inflationary("leq_fn")     on `fn op(a: T, b: T) -> T`-> `leq_fn(a, op(a, b)) && leq_fn(b, op(a, b))`
+//                                    or `fn step(x: T) -> T`    -> `leq_fn(x, step(x))`
+//   @law::delta_sound("full","join") on `fn dm(x: T[, a]) -> T` -> `join(x, dm(x[, a])) == full(x[, a])`
 //
 // Usage:
 //   import law;
@@ -23,8 +27,9 @@ import comptime;
 namespace law;
 
 struct LawSpec {
-    kind:   const u8[:] = "",
-    target: const u8[:] = "",
+    kind:    const u8[:] = "",
+    target:  const u8[:] = "",
+    target2: const u8[:] = "",
 }
 
 const idempotent  = LawSpec { kind: "idempotent" };
@@ -34,6 +39,10 @@ pure fn roundtrip(target: const u8[:]) -> LawSpec { return LawSpec { kind: "roun
 pure fn non_malleable(target: const u8[:]) -> LawSpec { return LawSpec { kind: "non_malleable", target: target }; }
 pure fn equiv(target: const u8[:]) -> LawSpec { return LawSpec { kind: "equiv", target: target }; }
 pure fn conservation(target: const u8[:]) -> LawSpec { return LawSpec { kind: "conservation", target: target }; }
+pure fn inflationary(leq_fn: const u8[:]) -> LawSpec { return LawSpec { kind: "inflationary", target: leq_fn }; }
+pure fn delta_sound(mut_full: const u8[:], join_fn: const u8[:]) -> LawSpec {
+    return LawSpec { kind: "delta_sound", target: mut_full, target2: join_fn };
+}
 
 pure fn is_z3_scalar_ty(ty: const u8[:]) -> bool {
     return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" ||
@@ -47,6 +56,23 @@ const U128_BOUNDARIES: U128[6] = [
     U128 { lo: 0, hi: 1 }, U128 { lo: 0xFFFFFFFFFFFFFFFE, hi: 0xFFFFFFFFFFFFFFFF },
     U128 { lo: 0xFFFFFFFFFFFFFFFF, hi: 0xFFFFFFFFFFFFFFFF },
 ];
+
+pure fn is_valid_qident(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    var seg_start: i64 = 0;
+    var i: i64 = 0;
+    while i <= s.len {
+        if i == s.len || (i + 1 < s.len && s[i] == ':' && s[i + 1] == ':') {
+            if !ct_is_valid_ident(s[seg_start..i]) { return false; }
+            if i == s.len { return true; }
+            i += 2;
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    return false;
+}
 
 fn sanitize_ident(s: const u8[:], out: u8[>..]&) {
     for c in s {
@@ -90,6 +116,7 @@ fn emit_proofs() {
         if tn != "law::LawSpec" && tn != "LawSpec" { continue; }
         let kind = note_field_str(pool, nflds, nv, "kind", "");
         let arg = note_field_str(pool, nflds, nv, "target", "");
+        let arg2 = note_field_str(pool, nflds, nv, "target2", "");
         let owner = decl_str(pool, nv.owner);
 
         var fidx: i64 = -1;
@@ -139,24 +166,37 @@ fn emit_proofs() {
         let rty = r_tys[0];
 
         if kind == "idempotent" {
-            if p_tys.len != 1 || p_tys[0] != rty {
-                fail(str("@law::idempotent on `", owner, "` requires signature fn(T) -> T"), "<law>", 1);
+            if p_tys.len == 1 && p_tys[0] == rty {
+                let pn = p_names[0];
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
+                       " ensures result { return ", owner, "(", owner, "(", pn, ")) == ", owner, "(", pn, "); }\n");
+                z3_count += 1;
+            } else if p_tys.len == 2 && p_tys[0] == p_tys[1] && p_tys[0] == rty {
+                if req_s.len > 0 {
+                    let p0 = p_names[0];
+                    let p1 = p_names[1];
+                    format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", p0, ": ", p_tys[0], ", ", p1, ": ", p_tys[1],
+                           ") -> bool requires ", p0, " == ", p1, req_s[..],
+                           " ensures result { return ", owner, "(", p0, ", ", p1, ") == ", p0, "; }\n");
+                } else {
+                    format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(a: ", p_tys[0],
+                           ") -> bool ensures result { return ", owner, "(a, a) == a; }\n");
+                }
+                z3_count += 1;
+            } else {
+                fail(str("@law::idempotent on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), "<law>", 1);
             }
-            let pn = p_names[0];
-            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
-                   " ensures result { return ", owner, "(", owner, "(", pn, ")) == ", owner, "(", pn, "); }\n");
-            z3_count += 1;
         } else if kind == "roundtrip" {
-            if p_tys.len != 1 || arg.len == 0 {
-                fail(str("@law::roundtrip on `", owner, "` requires 1 parameter and non-empty decode target"), "<law>", 1);
+            if p_tys.len != 1 || !is_valid_qident(arg) {
+                fail(str("@law::roundtrip on `", owner, "` requires 1 parameter and valid decode identifier"), "<law>", 1);
             }
             let pn = p_names[0];
             format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
                    " ensures result { return ", arg, "(", owner, "(", pn, ")) == ", pn, "; }\n");
             z3_count += 1;
         } else if kind == "non_malleable" {
-            if p_tys.len != 1 || arg.len == 0 {
-                fail(str("@law::non_malleable on `", owner, "` requires 1 parameter and non-empty decode target"), "<law>", 1);
+            if p_tys.len != 1 || !is_valid_qident(arg) {
+                fail(str("@law::non_malleable on `", owner, "` requires 1 parameter and valid decode identifier"), "<law>", 1);
             }
             var dec_idx: i64 = -1;
             for fi in 0..fns.len {
@@ -198,8 +238,8 @@ fn emit_proofs() {
                 z3_count += 1;
             }
         } else if kind == "equiv" {
-            if p_tys.len < 1 || p_tys.len > 2 || arg.len == 0 {
-                fail(str("@law::equiv on `", owner, "` requires 1-2 parameters and non-empty reference target"), "<law>", 1);
+            if p_tys.len < 1 || p_tys.len > 2 || !is_valid_qident(arg) {
+                fail(str("@law::equiv on `", owner, "` requires 1-2 parameters and valid reference identifier"), "<law>", 1);
             }
             if p_tys.len == 1 {
                 let pn = p_names[0];
@@ -213,26 +253,61 @@ fn emit_proofs() {
             }
             z3_count += 1;
         } else if kind == "conservation" {
-            if p_tys.len != 1 || p_tys[0] != rty || arg.len == 0 {
-                fail(str("@law::conservation on `", owner, "` requires fn(T) -> T and non-empty measure target"), "<law>", 1);
+            if p_tys.len != 1 || p_tys[0] != rty || !is_valid_qident(arg) {
+                fail(str("@law::conservation on `", owner, "` requires fn(T) -> T and valid measure identifier"), "<law>", 1);
             }
             let pn = p_names[0];
             format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
                    " ensures result { return ", arg, "(", owner, "(", pn, ")) == ", arg, "(", pn, "); }\n");
             z3_count += 1;
         } else if kind == "commutative" {
-            if p_tys.len != 2 || p_tys[0] != p_tys[1] {
-                fail(str("@law::commutative on `", owner, "` requires signature fn(T, T) -> U"), "<law>", 1);
+            if p_tys.len != 2 || p_tys[0] != p_tys[1] || req_s.len > 0 {
+                fail(str("@law::commutative on `", owner, "` requires total fn(T, T) -> U without requires clauses"), "<law>", 1);
             }
             format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(a: ", p_tys[0], ", b: ", p_tys[1],
                    ") -> bool ensures result { return ", owner, "(a, b) == ", owner, "(b, a); }\n");
             z3_count += 1;
         } else if kind == "associative" {
-            if p_tys.len != 2 || p_tys[0] != p_tys[1] || p_tys[0] != rty {
-                fail(str("@law::associative on `", owner, "` requires signature fn(T, T) -> T"), "<law>", 1);
+            if p_tys.len != 2 || p_tys[0] != p_tys[1] || p_tys[0] != rty || req_s.len > 0 {
+                fail(str("@law::associative on `", owner, "` requires total fn(T, T) -> T without requires clauses"), "<law>", 1);
             }
             format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(a: ", p_tys[0], ", b: ", p_tys[0], ", c: ", p_tys[0],
                    ") -> bool ensures result { return ", owner, "(", owner, "(a, b), c) == ", owner, "(a, ", owner, "(b, c)); }\n");
+            z3_count += 1;
+        } else if kind == "inflationary" {
+            if !is_valid_qident(arg) {
+                fail(str("@law::inflationary on `", owner, "` requires valid `leq` identifier"), "<law>", 1);
+            }
+            if p_tys.len == 2 && p_tys[0] == p_tys[1] && p_tys[0] == rty {
+                let p0 = p_names[0];
+                let p1 = p_names[1];
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", p0, ": ", p_tys[0], ", ", p1, ": ", p_tys[1],
+                       ") -> bool", req_s[..], " ensures result { let __law_j = ", owner, "(", p0, ", ", p1,
+                       "); return ", arg, "(", p0, ", __law_j) && ", arg, "(", p1, ", __law_j); }\n");
+                z3_count += 1;
+            } else if p_tys.len == 1 && p_tys[0] == rty {
+                let pn = p_names[0];
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
+                       " ensures result { return ", arg, "(", pn, ", ", owner, "(", pn, ")); }\n");
+                z3_count += 1;
+            } else {
+                fail(str("@law::inflationary on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), "<law>", 1);
+            }
+        } else if kind == "delta_sound" {
+            if !is_valid_qident(arg) || !is_valid_qident(arg2) || p_tys.len < 1 || p_tys.len > 2 || p_tys[0] != rty {
+                fail(str("@law::delta_sound on `", owner, "` requires fn(T[, A]) -> T and valid (mut_full, join) identifiers"), "<law>", 1);
+            }
+            if p_tys.len == 1 {
+                let pn = p_names[0];
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0], ") -> bool", req_s[..],
+                       " ensures result { return ", arg2, "(", pn, ", ", owner, "(", pn, ")) == ", arg, "(", pn, "); }\n");
+            } else {
+                let p0 = p_names[0];
+                let p1 = p_names[1];
+                format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(", p0, ": ", p_tys[0], ", ", p1, ": ", p_tys[1],
+                       ") -> bool", req_s[..], " ensures result { return ", arg2, "(", p0, ", ", owner, "(", p0, ", ", p1,
+                       ")) == ", arg, "(", p0, ", ", p1, "); }\n");
+            }
             z3_count += 1;
         } else {
             fail(str("unknown @law kind `", kind, "` on `", owner, "`"), "<law>", 1);
