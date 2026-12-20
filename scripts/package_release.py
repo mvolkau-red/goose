@@ -31,6 +31,7 @@ will omit the pkg/ directory.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -156,11 +157,202 @@ def collect_licenses(third_party, out):
                 copy_file(f, out / dep.name / f.name)
 
 
+def find_z3_library(build, explicit_path=None):
+    """Locate platform-matching libz3 shared library so unpacked releases run
+    `goose check --verdict=full` and `goose --tla-prove` offline.
+    Returns `(soname_filename, resolved_source_path)` or `None`."""
+    def bundle_name(c, resolved):
+        if sys.platform.startswith("linux") and c.name == "libz3.so" and resolved.name.startswith("libz3.so."):
+            return resolved.name
+        return c.name
+
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.is_file():
+            r = p.resolve()
+            return bundle_name(p, r), r
+        fail(f"--z3-lib path does not exist: {explicit_path}")
+
+    names = ["libz3.dll", "z3.dll"] if os.name == "nt" else (
+        ["libz3.dylib"] if sys.platform == "darwin" else ["libz3.so.4", "libz3.so"]
+    )
+    candidates = []
+    # 1. Beside the built goose binary (e.g. build/Release/libz3.dll or build/libz3.so.4)
+    for sub in ("Release", "Debug", "."):
+        for nm in names:
+            candidates.append(build / sub / nm)
+    # 2. CMakeCache.txt GOOSE_Z3_LIB / GOOSE_Z3_DIR hints
+    cache = build / "CMakeCache.txt"
+    if cache.is_file():
+        txt = cache.read_text(encoding="utf-8", errors="ignore")
+        for key in ("GOOSE_Z3_LIB", "GOOSE_Z3_DIR"):
+            m = re.search(rf"^{key}:[^=]*=(.+)$", txt, re.MULTILINE)
+            if not m:
+                continue
+            val = Path(m.group(1).strip())
+            if val.is_file():
+                # Prefer platform SONAME siblings first (e.g. `libz3.so.4` beside `libz3.so`,
+                # or `libz3.dll` beside Windows `bin/libz3.lib`).
+                for nm in names:
+                    candidates.append(val.parent / nm)
+                if val.suffix in (".dll", ".so", ".dylib") or ".so." in val.name:
+                    candidates.append(val)
+            elif val.is_dir():
+                for sub in ("bin", "lib", "lib64", "."):
+                    for nm in names:
+                        candidates.append(val / sub / nm)
+    # 3. Environment variable GOOSE_Z3_DIR + common system roots
+    env_dir = os.environ.get("GOOSE_Z3_DIR", "").strip()
+    search_dirs = [Path(env_dir)] if env_dir else []
+    if os.name != "nt":
+        search_dirs.extend([
+            Path("/usr/lib/x86_64-linux-gnu"),
+            Path("/usr/lib/aarch64-linux-gnu"),
+            Path("/usr/lib"),
+            Path("/usr/local/lib"),
+            Path("/opt/homebrew/lib"),
+        ])
+    for d in search_dirs:
+        for sub in (".", "bin", "lib", "lib64"):
+            for nm in names:
+                candidates.append(d / sub / nm)
+
+    seen = set()
+    for c in candidates:
+        key = str(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        if c.is_file():
+            r = c.resolve()
+            return bundle_name(c, r), r
+    return None
+
+
+def patch_z3_loader_path(exe_path, z3_name, require_z3):
+    """Ensure the unpacked `goose` binary resolves its bundled `libz3` beside itself
+    (`$ORIGIN` on Linux, `@loader_path/<z3_name>` on macOS)."""
+    if os.name == "nt":
+        return
+    if sys.platform == "darwin":
+        ot = subprocess.run(["otool", "-L", str(exe_path)], capture_output=True, text=True)
+        if ot.returncode != 0:
+            if require_z3:
+                fail(f"otool -L failed on {exe_path}:\n{ot.stderr}")
+            return
+        changed = False
+        for line in ot.stdout.splitlines()[1:]:
+            dep = line.strip().split(" ", 1)[0]
+            if "libz3" in Path(dep).name:
+                rc = subprocess.run(
+                    ["install_name_tool", "-change", dep, f"@loader_path/{z3_name}", str(exe_path)],
+                    capture_output=True, text=True
+                )
+                if rc.returncode != 0 and require_z3:
+                    fail(f"install_name_tool failed on {exe_path}:\n{rc.stderr}")
+                if rc.returncode == 0:
+                    changed = True
+        if changed:
+            # Modifying Mach-O load commands invalidates the ad-hoc signature (Apple Silicon AMFI SIGKILL).
+            cs = subprocess.run(["codesign", "--force", "--sign", "-", str(exe_path)],
+                                capture_output=True, text=True)
+            if cs.returncode != 0 and require_z3:
+                fail(f"codesign failed on {exe_path}:\n{cs.stderr}")
+    else:
+        patchelf = shutil.which("patchelf")
+        if patchelf:
+            rc = subprocess.run([patchelf, "--set-rpath", "$ORIGIN", str(exe_path)],
+                                capture_output=True, text=True)
+            if rc.returncode != 0 and require_z3:
+                fail(f"patchelf --set-rpath '$ORIGIN' failed on {exe_path}:\n{rc.stderr}")
+        elif require_z3:
+            fail("patchelf is required on Linux when --require-z3 is set")
+        else:
+            print("z3: note: patchelf not installed; set LD_LIBRARY_PATH=<release_dir> if system libz3 is absent")
+
+
+def copy_local_blessed_packages(out, already_packaged):
+    """Bundle local Gfork packages from src/blessed.txt under out/packages/.
+    Kept alongside out/pkg/ so `goose tla` (`packages/gfork_tla/cli.goose`) and
+    direct local package imports resolve offline even when built without GOOSE_BUILTIN_LIBS=all."""
+    blessed = REPO_ROOT / "src" / "blessed.txt"
+    if not blessed.is_file():
+        return
+    copied_dirs = set()
+    for raw in blessed.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 4 or parts[3] != "local":
+            continue
+        src_rel = parts[2].removeprefix("./")
+        if src_rel in copied_dirs:
+            continue
+        copied_dirs.add(src_rel)
+        if not (REPO_ROOT / src_rel).is_dir():
+            continue
+        for rel in tracked(src_rel):
+            # Exclude vendored third_party/ trees (mirrors package_sources).
+            if "third_party" in rel.parts:
+                continue
+            copy_file(REPO_ROOT / rel, out / rel)
+        pkg_name = parts[1]
+        if pkg_name not in already_packaged:
+            print(f"package {pkg_name}: bundled local source ({src_rel})")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_sha256sums(out):
+    """Write deterministic SHA256SUMS (sorted POSIX paths, sha256sum -c format)."""
+    lines = []
+    for p in sorted(out.rglob("*"), key=lambda x: x.relative_to(out).as_posix()):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(out).as_posix()
+        if rel == "SHA256SUMS":
+            continue
+        lines.append(f"{sha256_file(p)}  {rel}\n")
+    (out / "SHA256SUMS").write_text("".join(lines), encoding="utf-8", newline="\n")
+    return len(lines)
+
+
+def verify_sha256sums(out):
+    sums = out / "SHA256SUMS"
+    if not sums.is_file():
+        fail(f"missing {sums}")
+    checked = 0
+    for lineno, line in enumerate(sums.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        if "  " not in line:
+            fail(f"SHA256SUMS:{lineno}: malformed entry (expected '<sha256>  <path>')")
+        digest, rel = line.split("  ", 1)
+        target = out / rel
+        if not target.is_file():
+            fail(f"SHA256SUMS missing file: {rel}")
+        actual = sha256_file(target)
+        if actual != digest:
+            fail(f"SHA256SUMS mismatch for {rel}: expected {digest}, got {actual}")
+        checked += 1
+    return checked
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default="build", help="the CMake build directory")
     ap.add_argument("--config", default="Release", help="the configuration that was built")
     ap.add_argument("--out", required=True, help="the release directory to write (replaced)")
+    ap.add_argument("--z3-lib", default=None, help="explicit path to libz3 shared library to bundle")
+    ap.add_argument("--require-z3", action="store_true", help="fail if libz3 shared library cannot be located")
+    ap.add_argument("--verify-sums", action="store_true", help="verify generated SHA256SUMS after packaging")
     args = ap.parse_args()
 
     build = Path(args.build).resolve()
@@ -174,12 +366,24 @@ def main():
     out.mkdir(parents=True)
 
     copy_file(exe, out / exe_name)
+    z3_found = find_z3_library(build, args.z3_lib)
+    if z3_found:
+        z3_name, z3_src = z3_found
+        copy_file(z3_src, out / z3_name)
+        patch_z3_loader_path(out / exe_name, z3_name, args.require_z3)
+        print(f"z3: bundled {z3_name} from {z3_src}")
+    elif args.require_z3:
+        fail("could not locate libz3 shared library (--require-z3 set)")
+    else:
+        print("z3: not found (continuing without bundled libz3)")
+
     tcclib = build / "tcclib"
     if not (tcclib / "include" / "stddef.h").exists():
         fail(f"{tcclib} is incomplete: build the compiler first")
     shutil.copytree(tcclib, out / "tcclib")
 
-    packages = builtin_packages(build)
+    packages = builtin_packages(build) if (build / "generated" / "builtin_packages.h").exists() else []
+    packaged_names = set()
     for name, srcdir in packages:
         pkgout = out / "pkg" / name
         package_sources(name, srcdir, pkgout)
@@ -187,21 +391,38 @@ def main():
         if rspdir.is_dir():
             package_libraries(name, rspdir, build, pkgout)
         collect_licenses(srcdir / "third_party", out / "licenses" / name)
+        packaged_names.add(name)
         print(f"package {name}: from {srcdir}")
+    copy_local_blessed_packages(out, packaged_names)
 
     copy_tracked("stdlib", out)
+    copy_tracked("tools/tla", out)
+    # Place any prebuilt TLA+ tool binaries beside `out/goose` matching `src/main.cpp` & `packages/gfork_tla/core.goose`.
+    for src_tool, dst_tool in (("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"), ("tla_auto", "tla-auto")):
+        dst_path = out / (dst_tool + EXE_SUFFIX)
+        if dst_path.exists():
+            continue
+        for cand in (build / args.config / (src_tool + EXE_SUFFIX), build / (src_tool + EXE_SUFFIX)):
+            if cand.is_file():
+                copy_file(cand, dst_path)
+                break
     copy_tracked("docs", out)
     copy_tracked("samples", out, skip=SAMPLES_HARNESS)
     for rel in ("README.md", "LICENSE", "vscode/goose-language.vsix", "vscode/README.md",
                 "vscode/LICENSE"):
-        copy_file(REPO_ROOT / rel, out / rel)
+        if (REPO_ROOT / rel).is_file():
+            copy_file(REPO_ROOT / rel, out / rel)
     collect_licenses(REPO_ROOT / "third_party", out / "licenses")
     man = subprocess.run([str(out / exe_name), "help", "--man"], capture_output=True)
     if man.returncode != 0 or not man.stdout.startswith(b".TH GOOSE 1"):
         fail(f"goose help --man failed:\n{man.stderr.decode(errors='replace')}")
     (out / "man").mkdir()
     (out / "man" / "goose.1").write_bytes(man.stdout)
-    print(f"wrote {out}")
+    n_files = write_sha256sums(out)
+    if args.verify_sums:
+        verified = verify_sha256sums(out)
+        print(f"SHA256SUMS: verified {verified} files")
+    print(f"wrote {out} ({n_files} hashed files)")
 
 
 if __name__ == "__main__":

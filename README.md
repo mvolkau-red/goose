@@ -7,13 +7,17 @@
 # The Goose Programming Language
 
 > **Gfork** — the official fork of [aardappel/goose](https://github.com/aardappel/goose),
-> tracking upstream `master` on branch `fork`. It adds Z3 contracts & Spacer CHC, compile-time
-> execution (`#run`, `#platform`, `@!expr` notes), resident incremental `goose dev`, verified GPU
-> compute (`@gpu::kernel`), completion `io_ring` (`io_uring`/IOCP), an internalized TLA+ model
-> checker, and a SIMD/SWAR standard library: see [docs/fork_changes.md](docs/fork_changes.md),
-> [HANDOVER.md](HANDOVER.md), the [gfork skill](.agents/skills/gfork/SKILL.md),
-> [docs/design/report_fork.md](docs/design/report_fork.md), and
-> [docs/design/deficiencies.md](docs/design/deficiencies.md).
+> tracking upstream `master` on branch `fork`. It adds Z3 contracts, Spacer CHC & `--verdict=full`,
+> unified BLAKE3 CAS, compile-time execution (`#run`, `#platform`, `app::wire`, `#!expr` notes),
+> 3-cone `#sm::machine`, `#record`/`#policy`/`#migrate`/`#view`/`#query`, `@spec::*`/`@law::*`/`#doc`,
+> resident incremental `goose dev`, verified CUDA/Vulkan GPU compute (`#gpu::kernel`), completion
+> `io_ring` (`io_uring`/IOCP), an internalized TLA+ model checker (`goose tla`), verified storage/CRDT/VSR/search/ledger/opt/PRISM
+> packages, and a SIMD/SWAR standard library: see [docs/benchmarks.md](docs/benchmarks.md),
+> [docs/gfork_capability_matrix.md](docs/gfork_capability_matrix.md),
+> [docs/gfork_verification_and_formal.md](docs/gfork_verification_and_formal.md),
+> [docs/gfork_tla_adoption_guide.md](docs/gfork_tla_adoption_guide.md),
+> [docs/fork_changes.md](docs/fork_changes.md), [docs/agents.md](docs/agents.md), and
+> [HANDOVER.md](HANDOVER.md).
 
 A memory-safe systems language with no heap allocator, garbage collector, or
 lifetime annotations. In this repository's benchmarks, Goose runs faster than

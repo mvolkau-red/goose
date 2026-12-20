@@ -34,3 +34,9 @@ gfork_search   gfork_search   ./packages/gfork_search       local
 gfork_tla      gfork_tla      ./packages/gfork_tla          local
 gfork_opt      gfork_opt      ./packages/gfork_opt          local
 gfork_prism    gfork_prism    ./packages/gfork_prism        local
+gfork_evolve   gfork_evolve   ./packages/gfork_evolve       local
+gfork_decide   gfork_decide   ./packages/gfork_decide       local
+gfork_crdt     gfork_crdt     ./packages/gfork_crdt         local
+gfork_sm       gfork_sm       ./packages/gfork_sm           local
+gfork_sm_web   gfork_sm_web   ./packages/gfork_sm_web       local
+gfork_bridge   gfork_bridge   ./packages/gfork_bridge       local

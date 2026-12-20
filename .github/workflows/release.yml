@@ -64,7 +64,7 @@ jobs:
 
       # As in ci.yml: what SDL3, built for the gfx package, talks to, and
       # Mesa's lavapipe, a Vulkan device for the gfx samples to run on.
-      - name: Install SDL build dependencies
+      - name: Install SDL and Z3 build dependencies
         if: runner.os == 'Linux'
         run: >-
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
@@ -72,7 +72,29 @@ jobs:
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
           libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libdbus-1-dev
           libibus-1.0-dev libudev-dev libthai-dev libpipewire-0.3-dev libwayland-dev
-          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1
+          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1 libz3-dev patchelf
+
+      - name: Install Z3 on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install z3
+          echo "GOOSE_Z3_DIR=$(brew --prefix z3)" >> "$GITHUB_ENV"
+
+      - name: Install Z3 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "4.13.4"
+          $expected = "0A36DD5654FE423D23A727C4570C9DB9A315926A4301189B868B6EB9BFD5979D"
+          $zip = "$env:RUNNER_TEMP\z3-$ver-x64-win.zip"
+          $dst = "$env:RUNNER_TEMP\z3"
+          Invoke-WebRequest -Uri "https://github.com/Z3Prover/z3/releases/download/z3-$ver/z3-$ver-x64-win.zip" -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "Z3 archive SHA256 mismatch: expected $expected, got $actual" }
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $z3dir = (Get-ChildItem -Path $dst -Directory | Select-Object -First 1).FullName
+          Add-Content -Path $env:GITHUB_ENV -Value "GOOSE_Z3_DIR=$z3dir"
+          Add-Content -Path $env:GITHUB_PATH -Value "$z3dir\bin"
 
       - name: Name the release
         shell: bash
@@ -84,20 +106,38 @@ jobs:
       # The version the compiler reports: the tag, as the shallow checkout
       # may have no tags for git describe to find.
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=all "-DGOOSE_VERSION=${{ env.GOOSE_VERSION }}"
+        shell: bash
+        run: |
+          Z3_ARGS=()
+          if [ "$RUNNER_OS" = "Linux" ]; then Z3_ARGS=(-DGOOSE_Z3_DIR=/usr); elif [ -n "${GOOSE_Z3_DIR:-}" ]; then Z3_ARGS=("-DGOOSE_Z3_DIR=$GOOSE_Z3_DIR"); fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=all "-DGOOSE_VERSION=${{ env.GOOSE_VERSION }}" "${Z3_ARGS[@]}"
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
+      - name: Build TLA+ tools
+        shell: bash
+        run: |
+          EXT="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          GBIN="build/${{ runner.os == 'Windows' && 'Release/goose.exe' || 'goose' }}"
+          "$GBIN" build -O2 tools/tla/tlc.goose -o "build/tlc$EXT"
+          "$GBIN" build -O2 tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
+          "$GBIN" build -O2 tools/tla/auto.goose -o "build/tla-auto$EXT"
+
       - name: Package
-        run: python scripts/package_release.py --build build --config Release --out dist/${{ env.RELEASE_NAME }}
+        run: python scripts/package_release.py --build build --config Release --out dist/${{ env.RELEASE_NAME }} --require-z3 --verify-sums
 
       # The compiler knows where its build put the standard library, TinyCC's
       # runtime and the packages; with that gone it has to find them beside
-      # itself, as an unpacked release does.
+      # itself, as an unpacked release does. On Windows also move the
+      # downloaded Z3 directory away so the bundled libz3.dll is proved standalone.
       - name: Move the build tree away
         shell: bash
-        run: mv build build-moved
+        run: |
+          mv build build-moved
+          if [ "$RUNNER_OS" = "Windows" ] && [ -n "${GOOSE_Z3_DIR:-}" ] && [ -d "$GOOSE_Z3_DIR" ]; then
+            mv "$GOOSE_Z3_DIR" "${GOOSE_Z3_DIR}-moved"
+          fi
 
       # A compiler that cannot find a package it has compiled in fetches and
       # builds it into GOOSE_HOME instead (build/goose-home for the samples
@@ -106,10 +146,19 @@ jobs:
       - name: Test the release
         shell: bash
         run: |
-          python samples/run_samples.py --exe "dist/$RELEASE_NAME/goose${{ runner.os == 'Windows' && '.exe' || '' }}"
+          REL_EXE="dist/$RELEASE_NAME/goose${{ runner.os == 'Windows' && '.exe' || '' }}"
+          python samples/run_samples.py --exe "$REL_EXE"
           if [ -e build/goose-home/pkg ]; then
             echo "the release fetched packages it has compiled in:"; ls -R build/goose-home/pkg | head -20; exit 1
           fi
+          (cd "dist/$RELEASE_NAME" && (command -v sha256sum >/dev/null && sha256sum -c SHA256SUMS || shasum -a 256 -c SHA256SUMS) >/dev/null)
+          TMP_VER="$(mktemp -d)"
+          printf 'pure fn sq_nonneg(x: i64) -> i64 requires x >= -1000 && x <= 1000 ensures result >= 0 { return x * x; }\nfn main() { var s: i64 = 0; for i in -10..10 { s += sq_nonneg(i); } print(s); }\n' > "$TMP_VER/z3_smoke.goose"
+          "$REL_EXE" check "$TMP_VER/z3_smoke.goose" --verdict=full
+          printf -- '---- MODULE Mini ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x'\'' = (x + 1) %% 3\nInv == x < 3\n====\n' > "$TMP_VER/Mini.tla"
+          printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$TMP_VER/Mini.cfg"
+          "$REL_EXE" tla check "$TMP_VER/Mini.tla" "$TMP_VER/Mini.cfg"
+          rm -rf "$TMP_VER"
 
       # Opt-in PyPI wheel packaging: builds on manual runs and on tags when
       # repository variable PUBLISH_PYPI=true is set.
@@ -120,11 +169,14 @@ jobs:
           python -m pip install wheel packaging
           python scripts/package_wheel.py --platform "${{ matrix.platform }}" --release "dist/$RELEASE_NAME" --version "$GOOSE_VERSION" --out dist/wheels
 
-      - name: Validate Linux wheel with auditwheel
+      - name: Repair & validate Linux wheel with auditwheel
         if: (github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && vars.PUBLISH_PYPI == 'true')) && runner.os == 'Linux'
         shell: bash
         run: |
           python -m pip install auditwheel
+          LD_LIBRARY_PATH="$PWD/dist/$RELEASE_NAME:${LD_LIBRARY_PATH:-}" auditwheel repair --plat manylinux_2_35_x86_64 -w dist/wheels_repaired dist/wheels/*.whl
+          rm -f dist/wheels/*.whl
+          mv dist/wheels_repaired/*.whl dist/wheels/
           out=$(auditwheel show dist/wheels/*.whl)
           echo "$out"
           python -c '

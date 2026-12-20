@@ -70,11 +70,26 @@
         }
       },
       "initialConfigurations": [{ "type": "goose", "request": "launch", "name": "Goose: Run with JIT", "noDebug": true }],
-      "configurationSnippets": [{
-        "label": "Goose: Run with JIT",
-        "description": "Run Goose in a task terminal using the compiler's JIT (no debugger).",
-        "body": { "type": "goose", "request": "launch", "name": "Goose: Run with JIT", "noDebug": true }
-      }]
+      "configurationSnippets": [
+        {
+          "label": "Goose: Run with JIT",
+          "description": "Run Goose in a task terminal using the compiler's JIT (no debugger).",
+          "body": { "type": "goose", "request": "launch", "name": "Goose: Run with JIT", "noDebug": true }
+        },
+        {
+          "label": "Goose: Debug Native Binary (`goose build -g`)",
+          "description": "Debug a binary built with `goose build -g` using LLDB/GDB and emitted #line debug info.",
+          "body": {
+            "name": "Goose: Debug Native (-g)",
+            "type": "lldb",
+            "request": "launch",
+            "program": "\\${fileDirname}/\\${fileBasenameNoExtension}",
+            "windows": { "program": "\\${fileDirname}/\\${fileBasenameNoExtension}.exe" },
+            "args": [],
+            "cwd": "\\${workspaceFolder}"
+          }
+        }
+      ]
     }],
     "configuration": {
       "title": "Goose",

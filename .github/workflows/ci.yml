@@ -71,11 +71,37 @@ jobs:
           libibus-1.0-dev libudev-dev libthai-dev libpipewire-0.3-dev libwayland-dev
           libdecor-0-dev mesa-vulkan-drivers libvulkan1 libz3-dev
 
+      - name: Install Z3 on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install z3
+          echo "GOOSE_Z3_DIR=$(brew --prefix z3)" >> "$GITHUB_ENV"
+
+      - name: Install Z3 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "4.13.4"
+          $expected = "0A36DD5654FE423D23A727C4570C9DB9A315926A4301189B868B6EB9BFD5979D"
+          $zip = "$env:RUNNER_TEMP\z3-$ver-x64-win.zip"
+          $dst = "$env:RUNNER_TEMP\z3"
+          Invoke-WebRequest -Uri "https://github.com/Z3Prover/z3/releases/download/z3-$ver/z3-$ver-x64-win.zip" -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "Z3 archive SHA256 mismatch: expected $expected, got $actual" }
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $z3dir = (Get-ChildItem -Path $dst -Directory | Select-Object -First 1).FullName
+          Add-Content -Path $env:GITHUB_ENV -Value "GOOSE_Z3_DIR=$z3dir"
+          Add-Content -Path $env:GITHUB_PATH -Value "$z3dir\bin"
+
       # CMAKE_BUILD_TYPE is what the single-config generators read and --config
       # is what the Visual Studio generator reads; passing both builds Debug
-      # (asserts on) everywhere. Linux also enables Z3 so contract proofs run in CI.
+      # (asserts on) everywhere. Z3 is enabled on Linux, macOS, and Windows.
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all -DGOOSE_BUILD_LSP_TESTS=ON ${{ runner.os == 'Linux' && '-DGOOSE_Z3_DIR=/usr' || '' }}
+        shell: bash
+        run: |
+          Z3_ARGS=()
+          if [ "$RUNNER_OS" = "Linux" ]; then Z3_ARGS=(-DGOOSE_Z3_DIR=/usr); elif [ -n "${GOOSE_Z3_DIR:-}" ]; then Z3_ARGS=("-DGOOSE_Z3_DIR=$GOOSE_Z3_DIR"); fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all -DGOOSE_BUILD_LSP_TESTS=ON "${Z3_ARGS[@]}"
 
       - name: Build
         run: cmake --build build --config Debug
@@ -105,7 +131,14 @@ jobs:
       - name: Test
         run: python test/run_tests.py --exe build/${{ runner.os == 'Windows' && 'Debug/goose.exe' || 'goose' }} --profile baseline --cc native --require-clang
 
-      - name: Test fork verification suites (TLA+, Z3 contracts, phases 11-29)
+      - name: Lint docs/agents.md line budget (<= 110 lines)
+        shell: bash
+        run: |
+          lines=$(wc -l < docs/agents.md)
+          echo "docs/agents.md: $lines / 110 lines"
+          test "$lines" -le 110
+
+      - name: Test fork verification suites (Phases 11-42, TLA+, Z3, DR GameDay)
         if: runner.os == 'Linux'
         run: |
           for s in test/step6_features.goose test/step7_features.goose test/step8_features.goose test/step9_features.goose test/step10_features.goose test/phase29a_verify.goose test/phase29b_verify.goose; do
@@ -121,10 +154,34 @@ jobs:
           build/goose check test/gpu_twins_verify.goose
           build/goose build -O2 tools/tla/tlc.goose -o build/tlc
           build/goose build -O2 tools/tla/tla2goose.goose -o build/tla2goose
+          build/goose build -O2 tools/tla/auto.goose -o build/tla_auto
           build/goose build test/tla_ci.goose -o build/tla_ci
           build/goose build test/tla_examples_verify.goose -o build/tla_examples_verify
           ./build/tla_ci ./build/tlc
           ./build/tla_examples_verify ./build/tlc
+          for v in test/dr_gameday_sim.goose test/phase38c_verify.goose test/track40b_structural_verify.goose test/phase42a_tla_verify.goose test/phase42b_dx_verify.goose test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose; do
+            build/goose run "$v"
+          done
+          build/goose check examples/live_auction.goose --unslop --fail-on-proven
+          build/goose check bench/fourneau/conduit_dx.goose --unslop --fail-on-proven
+
+      - name: Test cross-platform Gfork Z3, DR GameDay & Phase 42 smoke (macOS/Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          EXT="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          GBIN="build/${{ runner.os == 'Windows' && 'Debug/goose.exe' || 'goose' }}"
+          export PATH="$PWD/build/Debug:$PWD/build:$PATH"
+          export GOOSE_BIN="$PWD/$GBIN"
+          "$GBIN" build -O2 tools/tla/tlc.goose -o "build/tlc$EXT"
+          "$GBIN" build -O2 tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
+          "$GBIN" build -O2 tools/tla/auto.goose -o "build/tla_auto$EXT"
+          "$GBIN" check examples/live_auction.goose --unslop --fail-on-proven
+          "$GBIN" check bench/fourneau/conduit_dx.goose --unslop --fail-on-proven
+          "$GBIN" run test/dr_gameday_sim.goose
+          "$GBIN" run test/phase42b_dx_verify.goose
+          "$GBIN" run test/phase42c_sm_verify.goose
+          "$GBIN" run test/phase42d_dx_verify.goose
 
       - uses: actions/setup-node@v4
         with:

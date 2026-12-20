@@ -4,11 +4,13 @@
   "scopeName": "source.goose",
   "patterns": [
     { "include": "#comments" },
-    { "match": "@[A-Za-z_][A-Za-z0-9_]*", "name": "storage.type.annotation.goose" },
+    { "match": "@!?[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*", "name": "storage.type.annotation.goose" },
     { "include": "#tagged-strings" },
     { "include": "#strings" },
     { "match": "\\bdeprecated\\b(?=\\s+(\"[^\"]*\"\\s+)?(trusted|pure|checkfree|inline|simd|recursive|export|extern|fn|thread_fn)\\b)", "name": "storage.modifier.goose" },
-    { "match": "#\\s*(?:insert|run|check|import_file|import_dir|import)\\b", "name": "keyword.control.directive.goose" },
+    { "match": "#!\\s*[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*", "name": "storage.type.annotation.goose" },
+    { "match": "#\\s*(?:insert|run|check|import_file|import_dir|import|platform|if|else|for|assert|requires)\\b(?!::)", "name": "keyword.control.directive.goose" },
+    { "match": "#[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*", "name": "storage.type.annotation.goose" },
     { "include": "#declarations" },
     { "match": "\\b(?:bool|varint|[iu](?:8|16|32|64)|f(?:32|64))\\b", "name": "storage.type.goose" },
     { "match": "\\b(?:true|false|null)\\b", "name": "constant.language.goose" },
@@ -16,10 +18,10 @@
     { "match": "\\b(?:if|else|while|for|in|loop|block|guard|defer|match|return|break|continue|yield|par|reduce|requires|ensures|invariant|expect)\\b", "name": "keyword.control.goose" },
     { "match": "\\b(?:import|namespace|as)\\b", "name": "keyword.other.goose" },
     { "match": "\\b(?:struct|enum|type|fn|thread_fn|let|var|const)\\b", "name": "storage.type.goose" },
-    { "match": "\\b(?:export|extern|simd|recursive|pad|reusable|linear|sealed|pure|trusted|checkfree|inline|deprecated)\\b", "name": "storage.modifier.goose" },
+    { "match": "\\b(?:export|extern|simd|recursive|pad|reusable|linear|sealed|pure|trusted|checkfree|inline)\\b", "name": "storage.modifier.goose" },
     { "match": "\\b(?:coro(?=\\s+fn\\b)|soa(?=\\s+struct\\b)|root(?=\\s+struct\\b))", "name": "storage.modifier.goose" },
     { "include": "#numbers" },
-    { "match": "\\b(?:print|str|format|assert|abort|exit|hardware_threads|thread_spawn|thread_spawn_contained|thread_wait|qput|qget|qpoll|qlimit|mput|mput_all|mget|mpoll|default|copy|move_from|take|replace|resume|result|to_bytes|bytes_of|from_bytes|embed_shader|embed_file|src_file|src_line|index_of|range_index|check_length|push|append|pop|pop_n|resize|clear|alloc_index|alloc_ref|free|alloc_slice|realloc_slice|free_slice|prefetch_read|prefetch_write)\\b(?=\\s*[<(])", "name": "support.function.goose" },
+    { "match": "\\b(?:abort|alloc_index|alloc_ref|alloc_slice|append|assert|bytes_of|check_length|clear|copy|cpu_pause|ct_cswap|ct_mask|ct_select|default|embed_file|embed_shader|eprint|exit|format|free|free_slice|from_bytes|gpu_bundle|gpu_glsl|gpu_ptx|gpu_reduce_ptx|gpu_spirv|gpu_wgsl|hardware_threads|index_of|likely|mget|move_from|mpoll|mput|mput_all|pop|pop_n|prefetch_read|prefetch_write|print|push|qget|qlimit|qpoll|qput|range_index|realloc_slice|replace|resize|result|resume|secure_zero|select|src_file|src_func|src_line|str|take|thread_spawn|thread_spawn_contained|thread_wait|to_bytes|unlikely)\\b(?=\\s*[<(])", "name": "support.function.goose" },
     { "match": "(?<=\\.)\\b(?:len|cap)\\b", "name": "support.variable.property.goose" },
     { "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*::)", "name": "entity.name.namespace.goose" },
     { "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()", "name": "entity.name.function.goose" },
@@ -75,6 +77,14 @@
         "end": "\"\"\"",
         "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
         "patterns": [{ "include": "#tagged-interpolation" }, { "include": "source.glsl" }]
+      },
+      {
+        "name": "meta.embedded.block.doc.goose",
+        "begin": "(#?)(doc)(\"\"\")",
+        "beginCaptures": { "1": { "name": "keyword.control.directive.goose" }, "2": { "name": "entity.name.tag.goose" }, "3": { "name": "punctuation.definition.string.begin.goose" } },
+        "end": "\"\"\"",
+        "endCaptures": { "0": { "name": "punctuation.definition.string.end.goose" } },
+        "patterns": [{ "include": "#tagged-interpolation" }, { "include": "text.html.markdown" }]
       },
       {
         "name": "string.quoted.triple.tagged.goose",
