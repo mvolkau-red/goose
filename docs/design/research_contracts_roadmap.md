@@ -1,5 +1,11 @@
 # Contracts after the Z3 tier: gaps, modular calls, refinements, compiler instrumentation
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD baead99c`, 2026-12-21)**: `R2` (modular calls + `old()` + `bce.effects` + `@z3::opaque`/`@z3::fuel`), `R3` (Z3 overflow proof goals), `--z3-stats`/`--z3-quake`, AND **`Step 43-0` (`fc7a46c8`: `--opt-limit N` `R4` bisection + Z3 index-type element assumptions `v < a.len`)** are all **✅ SHIPPED**!  
+> **2026-12-21 Trio Superseding Updates** (see [`research_agda_and_peer_pl_synergies.md`](research_agda_and_peer_pl_synergies.md) & [`correction_plan.md`](correction_plan.md)):
+> - **Supersedes §1 row 7 & §5 `"Not planned: decreases"`**: Opt-in zero-parser **`@z3::decreases(x)` / `@z3::decreases(hi - lo)`** (`CP-143`, `~60–80` Gfork-only C++ in `src/z3prove.h`) is now scheduled in **`Step 44-0`**, upgrading `CP-024`'s `partial_recursive_fns` into total-correctness proofs alongside COI `st.pc` slicing and unused-assumption diagnostics.
+> - **SPARK Silver `nochk` Gap (`CP-027`)**: While Z3 overflow proving shipped, `src/bce.h` still sets `nochk = true` **0 times** (leaving 358 `as!` casts & 0 `checkfree` fns across 5 stdlib codecs); a minimal `bce.h` hook delegating to Gfork-only `src/bce_claims.h` + `u64`/`|`/`<<` intervals is scheduled in **`Step 44-0`**. `R5`–`R8` remain parked/deferred.
+
 2026-11-30. Research note, no code. Read with [contracts_smt_comptime.md](contracts_smt_comptime.md)
 (design, V1/V2), [report_fork.md](report_fork.md) (numbers) and
 [research_metaprogramming.md](research_metaprogramming.md) (P1-P4 tables). Code facts are from

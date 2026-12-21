@@ -23,7 +23,10 @@ specification. The other documents cover the library, tools, and compiler.
   `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`), web/crypto (`http`, `html`,
   `sse`, `crypto`, `oidc`, `sql`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_columns`), verification, living docs & GPU (`tla`, `spec`, `law`, `doc`, `cas`, `sim`,
   `linearize`, `elle`, `egraph`, `cap`, `checks`, `exception`, `gpu`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`), plus `gfx`,
-  `audio`, `physics`, `ui`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, and `gfork_crdt` packages (plus DR tools `tools/dr_gameday.goose`, `scripts/dr_drill.sh`, and `test/dr_gameday_sim.goose`).
+  `audio`, `physics`, `ui`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, and `gfork_pack` packages (plus DR & sympathy tools `tools/dr_gameday.goose`, `tools/sympathy.goose`, `scripts/dr_drill.sh`, and `test/dr_gameday_sim.goose`).
+* [Live 98/2 Capability & Bridge Matrix](gfork_capability_matrix.md): live-tracked, file:line-verified status across all 12 rival domains (SQLite/Turso, FoundationDB, SpacetimeDB, TigerBeetle, Valkey, DuckDB, ClickHouse, Kafka, NATS, RabbitMQ, Temporal/Restate, Turbopuffer), subsystem ceilings, and principled 2% bridges.
+* [Gfork Active Roadmaps & Correction Ledger](design/future_plan_phases37_plus.md): active roadmap for Phases 37–45 (incl. promoted Post-Goose MEVE `43D`/`43E` & offline `goose tune` `44D`) + [Phases 46–49+ Roadmap](design/future_plan_phases46_plus.md) covering prod replay, mixed-version upgrade proofs, hosted `--shared` dylib + first-class C#/.NET & polyglot SDKs, zero-IndexedDB browser `OpfsBlockDev` sync, `.note.gfork.cert`, and fused verified Agent Memory + `fff`-class Codebase Search; plus the [Living Correction & Distillation Plan](design/correction_plan.md).
+* [TLA+ Adoption Guide & Live TLA+ Capability Matrix](gfork_tla_adoption_guide.md): Tier-1 `tlc`, Tier-2 `tla2goose`, `--lift` / `--lift-gpu`, Z3 `--prove`, `goose tla` PR audit/shrink/mutation, and live by-tier support vs. gap tracking.
 * [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0, GLSL/SPIR-V 1.3 & WebGPU WGSL (`gpu_wgsl`) lowering, static Z3/BCE abortfree + race-free proofs, linear DMA handles (`stdlib/gpu.goose`), GPU Exact BFS (`gpu_bfs`), and GPU multi-seed VOPR (`gpu_vopr`).
 * [The command line](command_line.md): every command and option of
   `goose`: running, building and checking programs, what the compiler
@@ -43,7 +46,7 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Benchmarks
 
-* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Phase 39 Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`), Phase 40 & 40.5 Quantitative Verification / `gfork_evolve` / `gfork_decide`, and Phase 41 Fused EDA, Durable VSR, `gfork_crdt`, & Certified DR GameDay.
+* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Phase 39 Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`), Phase 40 & 40.5 Quantitative Verification / `gfork_evolve` / `gfork_decide`, Phase 41 Fused EDA / Durable VSR / `gfork_crdt` / Certified DR, Phase 42 Non-Java TLA+ & `#sm::machine` DX, and Phase 43 12/12 Production Domain Core + MEVE (`BitPackedSoA`, `EliasFano`, `SplitSoA`).
 * [Summary](../bench/summary.md): what the sixteen benchmarks show, gains
   and losses, and why.
 * [Results](../bench/results.md): every measurement, against idiomatic and

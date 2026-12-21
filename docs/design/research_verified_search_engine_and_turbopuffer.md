@@ -1,5 +1,8 @@
 # Research: `GforkSearch` — Formally Verified Hybrid Vector + Lexical Search Engine vs. `turbopuffer.com`
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: Core `packages/gfork_search/` shipped in Phase 39B (`65c0553f`, **2,366 LOC** vs ~870–1,050 initial est.). **Empirical catches folded into `44B`/`45A`** (`correction_plan.md` `CP-106` & `research_98_2_last_mile_gaps_and_bridges.md`): `k_rabitq1_scan_u32` (`:531-550`) has no `warp_shfl_xor`/rescale/host caller yet (closed in `44B` GPU SMEM Top-M); 4-bit RaBitQ (`:368-425`) is not yet wired into `SearchIndex`; sparse `doc_id` / `MAX_WAL_DOC_ID=16M` OOM, duplicate `seg_codes` 2× RAM, cold S3/NVMe rescore, FWHT hoist (`8–16×`), & Layer-2 LUT scoring (`10–25×`) are scheduled in `44B`, with tokenizer/BM25/Cosine/snapshots in `45A`.
+
 > **Date**: 2026-12-15 *(Post-Adversarial Simplification & Technical Hardening Passes)*  
 > **Target Package**: Opt-in `packages/gfork_search/` (**Phase 39A**, **0 C++ LOC**, **0 `stdlib/` bloat**)  
 > **Companion Guides**: [Phases 31–36 Roadmap](followup_plan_phases31_plus.md) · [Phases 37–39+ Future Roadmap](future_plan_phases37_plus.md) · [Mechanical Sympathy](../gfork_mechanical_sympathy.md) · [`sortforge/ttsort` & Oblivious Primitives](research_sortforge_ttsort_and_oblivious_primitives.md)

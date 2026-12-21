@@ -48,7 +48,7 @@ Queried live on this exact Windows 11 development host:
 - **Bend2 (`BendRT`, `LAWS.bend`)**: **Crucial historical lesson** — Bend2 **abandoned Bend1's HVM interaction-net graph reduction** because heap-allocated graph nodes caused allocator pressure, pointer chasing, and zero SIMD vectorization. Switched to direct affine/fork-join C/CUDA/Metal codegen (`BendRT`) + erased formal laws (`LAWS.bend`) + `--verdict`. Validates Gfork's core bet: explicit data-parallelism + flat `soa` + `linear` ownership + erased verification.
 - **Adjacent Benchmarks**:
   - **CubeCL** (Rust `#[cube]`): 4 orthogonal axes (`Vector × Plane × Cube × Grid`) across CUDA/HIP/Metal/SPIR-V/WGSL/CPU SIMD — teaches width-agnostic **`Plane`/subgroup** thinking.
-  - **Halide (PLDI '13) & Exo 2 (ASPLOS '25)**: Algorithm-vs-schedule separation + user-extensible schedules outside the compiler — maps cleanly to Gfork's `#comptime` configs (`SharedTile`, tile sizes, `#for` unrolling) without bloating C++.
+  - **Halide (PLDI '13) & Exo 2 (ASPLOS '25)**: Algorithm-vs-schedule separation + user-extensible schedules outside the compiler — maps cleanly to Gfork's `#comptime` configs (`SharedTile`, tile sizes, `#for` unrolling) and **`Stage 44D` `tools/tune.goose` (`struct Schedule` + `@law::equiv("ref_kernel")`, `0` C++; see [`research_agda_and_peer_pl_synergies.md`](research_agda_and_peer_pl_synergies.md))**.
   - **Futhark & Slang**: Futhark's stream fusion fits Stage 35B `egraph` `#query`; Slang validates typed static specialization over preprocessor `#ifdef` soup.
 
 ### 3.2 Foundational & 2024–2026 Systems Papers

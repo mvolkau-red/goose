@@ -1,5 +1,8 @@
 # Frontier Research: Looped Transformers, TRM-Class Recursive Models, SmolLM2 Upcycling & Formally Verified Consumer-Laptop ML
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: All Phase 40.5 empirical pilots completed (`85cb3d1e`): **PASSED**: `P1` (`SmolLM2-360M` `65%->75%` + CRC safe; note `135M` FAILED CRC at `0.3333` risk), `P2` Mode A (`gamma_eff=0.8647` + pure-Goose `Iv` IBP), `B1` (`144 B` `.rodata` — note calibrated 5%-FPR threshold is `1.815`, not `0.0`), `B2b` `EggMind` (`21.5 KiB`, `67.2%` cost cut), `LoRA-GSPO` + `<800 B` `CVT-MAP-Elites` skill archive, & `P3` Wall-Ads (`3.59 ms` 720p AVX2). **KILLED empirically**: `B2a` SetFit, `B3`, `P4+` `ESSA` (measured `svd_ms = 928.33 ms` [46× slower than `<20 ms` est.] & `candidate_apply_ms = 1.63 ms`, `beats_sobol: false`), `P5` `UpLoop`, `P2` Goose autograd, & `P3` UHD 630 tiny-ROI offload.
+
 > **Date**: 2026-12-17  
 > **Triggering Question**: *"Look at looped transformers and SmolLM2 models: what is the research and experiments, how close/usable are those models to training on a consumer laptop, can we use our ML stack to train better/faster and also verify model inputs, latent loops, and outputs? Do bold frontier research and challenge the status quo."*  
 > **Hardware Ground Truth**: Intel Core i9-8950HK (6C/12T AVX2), 31.7 GB RAM, NVIDIA GTX 1050 Ti Max-Q (`sm_61` Pascal, **4 GB VRAM**, ~1.8–2.1 TFLOPS FP32, **0 Tensor Cores**, FP16 at 1/64 speed ≈ 28 GFLOPS, INT8 DP4A supported, no FlashAttention-2/3).  

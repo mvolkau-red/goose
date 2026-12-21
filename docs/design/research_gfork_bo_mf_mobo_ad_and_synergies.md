@@ -1,5 +1,8 @@
 # Research Synthesis: `GforkOpt` — Verified Multi-Objective, Multi-Fidelity Bayesian Optimization (`MF-MOBO`), Gaussian Processes, Differentiation & Cross-Cutting Adaptive Primitives
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: `packages/gfork_opt/` shipped lean in Stage 39C (`44592bae`) + 40B (`da0e6016`): forward `Dual64`/`Dual4` (`ad.goose` 120L), GP+Schur+Murray VJP+Krawczyk (`linalg.goose`/`gp.goose`), `qLogEI`/`qLogNEI`/`qLogNParEGO`/`pareto_hv_2d`/`TuRBO`/`ProxyGate`/`Sep-CMA-ES` (`mobo.goose`), `bandit`/`BwK`/`CRC`/`CVT-MAP-Elites`. **Not shipped (intentionally pruned)**: `WengertTape`/comptime `ExprGraph` AD, `gpu_sweep.goose`, `bridge.goose`, `qLogNEHVI`, AR(1)/ICM/RGPE/LOCBO/CVaR, `#tune`. Live locations: `View2D<T>` is in `packages/gfork_search/gfork_search.goose:33`; `stdlib/` has 97 files; `docs/agents.md` is 101/110. Missing `simd` keywords & `potrs_buf` 32 KiB stack memset (`5–8×` `D-LinUCB`) are folded into Stage `43A`.
+
 > **Date**: 2026-12-15  
 > **Method**: 3-agent adversarial research panel grounded in the live Gfork codebase (`HEAD fb77cf6c`) — **(1) Frontier Explorer** (2024–2026 BO/GP/AD/Conformal SOTA & sub-millisecond compiled synergies), **(2) Current-State & Synergy Evaluator** (line-referenced compiler/stdlib/hardware ground truth & internal dogfood knobs), and **(3) Scrutinizer / Challenger** (numerical traps, compiler bloat cliffs, epistemic honesty, and kill-criteria) — synthesized via an independent **Judge** pass into **Stage 39C (`packages/gfork_opt/`)** and minimal cross-cutting bleed-downs in **[Future Roadmap (Phases 37–39+)](future_plan_phases37_plus.md)**.
 

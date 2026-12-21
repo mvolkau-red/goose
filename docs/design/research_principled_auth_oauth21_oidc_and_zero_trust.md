@@ -1,5 +1,8 @@
 # Research Blueprint: Principled AuthN/AuthZ, Full-Spectrum OAuth 2.1 + OIDC + FAPI 2.0, Zero-Trust Hardening & Keycloak Integration
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: Core TLS/OIDC/audit landed in Phase 37 (`907b3001`), with **6 empirical corrections vs. initial estimates** (`correction_plan.md` `CP-004`, `CP-011`, `CP-019`, `CP-113`, `CP-118`, `CP-208`): (1) `VerifiedViewer` (`stdlib/oidc.goose:272-283`) is ~296 B, not 0 B; (2) `stdlib/oidc.goose` is 1,907 LOC (no outbound IdP HTTP calls or `/auth/*` routes yet → `45A`), `packages/tls_crypto/` is 1,488 LOC; (3) `stdlib/http_client.goose` uses blocking `packages/tcp` + `Connection: close` + per-request `SSL_CTX` (pooled `TlsCtx` + 16 KiB `stack_buf` + Win CA + server ALPN folded into `42C`/`44A`); (4) `checks::audit_coverage()` bare `@audit` bypass fixed in `42C`; (5) `oidc` custom role mapping + LRU eviction fixed in `42C`, zero-alloc BFF in `44A`; (6) `packages/gfork_auth_ext/` (`dpop`/`caep`/`spiffe`/`biscuit`/`rebac`) was NOT built and is tracked demand-gated (`CP-208`).
+
 > **Date**: 2026-12-14  
 > **Status**: Deep Security & Architecture Blueprint (feeds **[Future Roadmap: Phases 37–38+](future_plan_phases37_plus.md)**)  
 > **Cross-Referenced Against**: [GforkCore & Verified Storage](research_gforkdb_verified_storage_and_jepsen_at_home.md) · [Reactive CQRS & WAL Streams](research_reactive_db_cqrs_and_wal_streams.md) · [Verified Architecture-as-Code](research_verified_architecture_as_code_and_living_specs.md) · [Verification & Formal Methods](../gfork_verification_and_formal.md) · [Comptime Capabilities](../gfork_comptime.md)

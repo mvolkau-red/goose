@@ -1,5 +1,8 @@
 # Research Blueprint: Verified Architecture-as-Code, Use-Case-First `@scenario`s, Choreographies & Living `#doc`
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: Phase 38 (`3f4f55c4`) shipped `--verdict[=audit|claims|full]`, `@law`, 3-tier `@spec::scenario`, `checks::vocab`, `#doc`, and `tools/doc_serve.goose`. **Empirical corrections**: `src/comptime_reflect.h` does not exist (reflection lives in `src/comptime.h`); `DT_FIELD_ACCESS` / `decl_field_access` was deferred in Phase 38 and is now scheduled zero-cost on Step 42-0's lazy `dt_built_mask` in **`Step 43-0`**; `goose query` ships `cache|validity|effects|unslop` (`query topology|storage-hints|vocab` remain unbuilt/deferred).
+
 > **Date**: 2026-12-14 *(Re-Balanced 2026-12-15 after 6-Agent Adversarial & Frontier Audit)*  
 > **Status**: Pruned Research Blueprint (**Phase 38** in **[Future Roadmap: Phases 37–38+](future_plan_phases37_plus.md)**; **Core Hardening & 3-Level `app::wire` Ladder promoted to Stage 34C**; Cloud IaC exporters, bespoke `#system` DSL, `#choreo` syntax, `goose preview` IDE, and autonomous `egraph` engine switching **cleanly pruned/rejected**!)  
 > **Cross-Referenced Against**: [Future Roadmap: Phases 37–38+](future_plan_phases37_plus.md) · [Principled Auth & Zero-Trust](research_principled_auth_oauth21_oidc_and_zero_trust.md) · [Comptime Capabilities](../gfork_comptime.md) · [Verification & Formal Methods](../gfork_verification_and_formal.md) · [Pattern Matching](../gfork_pattern_matching.md) · [GforkCore & Verified Storage](research_gforkdb_verified_storage_and_jepsen_at_home.md) · [Reactive CQRS & WAL Streams](research_reactive_db_cqrs_and_wal_streams.md) · [Phases 31–36 Roadmap](followup_plan_phases31_plus.md)

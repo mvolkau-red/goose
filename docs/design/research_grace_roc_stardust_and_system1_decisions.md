@@ -1,5 +1,8 @@
 # Research: Fall-from-Grace, Roc Typed JSON, Stardust DUST & System-1 Decision Models (Jev / Clef) — Pit-of-Success DX, Gap-Finding Path & Phase 37–40+ Synergies
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: Strict `json::decode<T>`/`encode<T>` shipped in 37A (`907b3001`) and `packages/gfork_decide/` shipped in Stage `40D` (`85cb3d1e`, 1,500 LOC). **Actual shipped API vs. early sketch**: uses `init_from_env(dec)` reading `GFORK_DECIDE_URL` (`gfork_decide.goose:242`, not `CLEF_URL`/`JEV_URL`), fixed `SCHEMA_{NOUL,CHOICE,SCORE}_PRE` + custom open-addressed hot cache (not `json_schema_of<T>`/`ApprovedPiiEndpoint`/`GforkKV`). Live counts: `stdlib/` 97 files, `docs/agents.md` 101/110. POD `ParsedFlat` hot-cache speedup (`2.5–3×`), calibrated `B1` threshold (`1.815`), & `decide_tier0` are folded into Phase `43A`/`43B`.
+
 > **Date**: 2026-12-16 *(3-Agent Adversarial Synthesis: Frontier Explorer, Pragmatic Tinkerer, Architecture & Safety Challenger + Judge Adjudication)*  
 > **Guardrails**: **5-Axiom Core** · **0 new reserved keywords** · **`docs/agents.md` ≤ 110 lines** *(live: 95/110)* · **Pristine `stdlib/`** *(live: 84 files, net-negative LOC)* · **0% hot-path tax when unused** · **Conflict-free upstream `aardappel/goose` merges**  
 > **Companion Blueprints**: [Phases 37–40+ Future Roadmap](future_plan_phases37_plus.md) · [Frontier ML, Probabilistic, RLVR & Phase 40 Map](research_frontier_ml_probabilistic_rlvr_and_llm_outer_loop.md) · [Hermetic `#synth`, SLMs, Futamura & Eshkol Synergies](research_hermetic_synth_slms_non_llm_and_eshkol_synergies.md) · [Type-System, `soa` Aliasing & Trap-Closure](research_type_system_axes_views_linear_regions.md)

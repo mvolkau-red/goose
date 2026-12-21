@@ -13,6 +13,8 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
 
 ## On `fork` now
 
+> **Latest Milestone (`HEAD c74ae111`)**: **Phases 0 & 11–43 are ✅ 100% COMPLETE** (`0` C++ compiler LOC across Phases 41, 42A–42D, and 43A–43E; `0` new `stdlib/` files; `docs/agents.md` `101/110`; **12/12 Production Domain Core `✅`** in [docs/gfork_capability_matrix.md](gfork_capability_matrix.md); **Post-Goose MEVE Core** in `packages/gfork_pack/` + `tools/sympathy.goose` + USL $\beta$; all 3 live external gates closed: `blake3.goose` `3.73–3.84 GB/s` = `85.3%` of official AVX2 ASM, DuckDB 2.0.1 + PyArrow 26.0.1 `12/12` bidirectional, live PostgreSQL 18 TLS + SCRAM-SHA-256 + pipelined CDC `6/6`). See [docs/benchmarks.md](benchmarks.md) for the live Current-State benchmark dashboard.
+
 **Build performance & tooling** (details and benchmarks in [docs/design/build_performance.md](design/build_performance.md))
 - Compiler self-build split into 15 modular subsystem TUs (`src/tu_*.cpp`) + CMake PCH (`src/includes.h`)
   + out-of-line `src/runtime_inline.cpp` (unity build preserved via `-DGOOSE_UNITY_BUILD=ON`):

@@ -1,5 +1,8 @@
 # Research Synthesis: Type-System, `soa` Aliasing, Trap-Closure & Zero-Copy Region Upgrades (Frontier vs. 90/10 Challenger)
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD baead99c`, 2026-12-21)**: All approved `Stage 36B`/`36C`/`37A` cuts (`index_of`, Z3 `nochk`, `SliceRestrict` per-`colidx`, `stdlib/csr.goose`, `linear PatchScope`, `linear PageBuf<T>` + `SharedPage<T>`, `View2D<T>`) shipped. Follow-up audit ([`research_agda_and_peer_pl_synergies.md`](research_agda_and_peer_pl_synergies.md)) uncovered two remaining live gaps scheduled into **`Step 44-0`**: (1) **`CP-027` (Wuffs lens)** — `src/bce.h` still sets `nochk = true` **0 times** across 5,615 lines (leaving 358 `as!` casts & 0 `checkfree` fns across 5 stdlib codecs; closing via tiny `bce.h` hook → `src/bce_claims.h`), and (2) **`CP-026`** — `FindSplitRootParams` (`src/codegen_frames.h:212-285`) has no param-count cap (exploding `GforkKV`/`GforkCore` to 57–233 Win64 C params; fixed via 5-LOC `<= 8` cap).
+
 > **Date**: 2026-12-15  
 > **Origin**: Adversarial evaluation of the 7 partial/unimplemented ideas surfaced from the external *"Goose Memory Model"* critique thread (comparing Goose, Mojo, Futhark, Bend/HVM, and allocator-free Zig).  
 > **Method**: Two independent research passes against the live Gfork compiler (`src/`) and stdlib (`stdlib/`) — (1) **Frontier Explorer** (maximum synergy, dogfood simplification, new capabilities) vs. (2) **Pragmatic 90/10 Challenger** (C++ LOC, 0-keyword budget, TinyCC JIT latency, Phase 38A Farkas compatibility, upstream merge surface, and `docs/agents.md` ≤110-line cap) — synthesized into concrete Phase 36B/36C and Phase 37–39+ amendments.

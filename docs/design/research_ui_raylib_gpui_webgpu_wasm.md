@@ -1,5 +1,8 @@
 # Gfork 2-Level UI & Graphics Blueprint: Level 1 (Raylib × Odin/Jai DX) & Level 2 (GPUI-Lite × Clay on WebGPU / WebGL2 / WASM)
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: **Disproved `0 C++` assumption** (`correction_plan.md` `CP-208`): Stage 38A only tightened `DylibValueOk` (`src/typecheck_calls.h:3260-3276`); **`#c_abi` was never implemented in `src/`**, so by-value C-dylib structs (`Vector2`/`Rectangle`/`Texture2D`/`Model`) require ~60 C++ LOC `#c_abi` (or C pointer shims). Update on `cute_spirv.h`: `opts.emit_wgsl` shipped for compute kernels in Phase 39B (`src/gpu_wgsl.c:35-71`), while `opts.emit_glsl300` (WebGL2 fallback) and `"GSHD"` (`src/gfx_blob.h:45-57`) remain unexposed and tracked demand-gated (`CP-208`).
+
 > **Date**: 2026-12-17  
 > **Method**: 3-Agent Research Trio (Frontier Explorer × Live-Code & Gfork Synergy Architect × UI Tarpit Scrutinizer) + Judge Calibration  
 > **Live Codebase Anchor**: `e:\Dev\goose` (`fork` at `4e4f1e1a`, `Track 37C-Perf-2` Complete)  

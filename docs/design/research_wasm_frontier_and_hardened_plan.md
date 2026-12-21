@@ -1,5 +1,8 @@
 # Research: Frontier & Hardened WebAssembly for Gfork (`wasm32` / `wasm64`, Pre-Write `GS_GROW_CHECK`, SIMD128 `v128`, Zero-C++ JS/TS/WIT Bridge & Verified WebGPU Twin)
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD d5ec7774`, 2026-12-20)**: All 6 `P0-1..P0-6` blockers shipped in Stage 37A-4 (`W0–W2`); WGSL shipped via `src/gpu_wgsl.c` (71 C LOC + vendored `cute_spirv.h`, not ~240 C++ `WgslEmitter`). **Live gaps** (`correction_plan.md` `CP-120b`, `CP-208`): `src/runtime/runtime_ext.h:1548` `gs_v32_permd_u32_hw` still falls back to scalar on WASM SIMD128 (4–8× fix in `44A`), `--cpu=relaxed-simd` is not yet wired in `runtime_ext.h`, and `W3`/`W4` (`GS_GROW_CHECK` loop-hoist, in-browser `tlc.wasm` in `doc_serve`, `gfork-duck.wasm`) remain unbuilt/demand-gated (`CP-208`). Line drifts: `gs_colhdr` `:984`, `gs_reserve_region` `:867`, `gs_sp_newnode` `:1141`.
+
 > **Date**: 2026-12-16 *(3-Agent Adversarial Synthesis: Frontier Explorer × Field Reuser × Safety/Architecture Auditor + Judge Verdict)*  
 > **Guardrails**: **0 new language keywords** · **5-Axiom Core intact** · **`docs/agents.md ≤ 110 lines` (at most +1–2 lines)** · **0.0% native x86_64/ARM64 runtime regression** · **0% `stdlib/` bloat** · **Conflict-free `aardappel/goose` upstream merges**  
 > **Companion Blueprints**: [Running Goose on WebAssembly (Upstream Proposal)](wasm.md) · [Phases 37–40+ Future Roadmap](future_plan_phases37_plus.md) · [External Storage Bridges (Zig/Roc/C-ABI)](research_external_storage_bridges_zig_roc_cabi.md) · [GPU Portability, Hybrid & Scale](research_gpu_portability_hybrid_and_scale.md)
