@@ -11,7 +11,7 @@
 
 ---
 
-## 1. Active Queue (Pending `Step 44-0` & Phases 44–48+)
+## 1. Active Queue (Pending Phases 45–48+)
 
 | ID | Bucket | Status | Target (`file:line`) | Concrete Finding (Line-Verified @ `c74ae111`) | Target Fold | Est. LOC |
 | :--- | :---: | :--- | :--- | :--- | :---: | ---: |
@@ -35,8 +35,4 @@
 
 | ID | Bucket | Final State | Resolution Ref |
 | :--- | :---: | :--- | :--- |
-| `CP-116,121..123,127,210` | `C0/C1/C2` | `DONE(baead99c)` | Shipped in **Stage 43D** (5B SwissTable, `1×`-write VSR, `coro fn` AMAC, 0-`trusted` slice witnesses, FastCDC/FSST/ALP/`U128` PGM/unified `egraph`). |
-| `CP-128..132,135,140,214..217` | `C0/C1/C2` | `DONE(cb4f8f23..c74ae111)` | Shipped in **Stage 43E & Phase-43-Close** (`copy_from`→`memmove`, `.rodata` codecs, RESP SWAR, `~-385`L dedup, `emit_static_dispatch`, Futamura-2nd projections, Pony-Lite + Coq reflection, MEVE `BitPackedSoA`/`EliasFano`/`SplitSoA`/`sympathy`/USL $\beta$, + all 3 live external gates closed!). |
-| `CP-014b,022..029,136..138,141a,143..144` | `C0/C1/C2` | `DONE(38b53e2a)` | Shipped in **Step 44-0** (MSVC volatile loads, `gs_mbox`/`par` 64B pad + `__restrict`, `SP_SLAB_ALLOC` 99ns slab + `mmap_open_shared_lazy` + `__raw_slice_mut`, comptime symlink/policy + `CP-023b`, `ZeroField` Coq `Prop`-erasure, `EF_EXTERN` + `--assumptions`, `SAT(ensures)` + `@z3::decreases` + COI + parallel `z3fn9` + `--dump-smt`, `bce_claims` `nochk` + provenance, `resolved_spec`, `secret_taint.h`, `evidence_bundle`/`verify_claims` TCB closure, Agda holes + G0020 match-split!). |
-| `CP-013,014a,016..017,033,110..111,117,124..125,133,149,203,204a,212` | `C0/C1/C2` | `DONE(19a6e09f)` | Shipped in **Stage 44A** (bias-shifted T-MAC GEMV + EggMind Q4, `p3_wall_ads` 10-bug closure [`1.11 ms` 720p / `2.53 ms` 1080p], TLA+ `--mode=hunt` exit `13` + `--exact` AMAC + `PtrHash`, unified `FalsifyCampaign`, offline `z3_cegis`, `unslop_pack` 5-gate ratchet + `blake3::hash_pure` + `B1 1.815`, `D-LinUCB`/`GpScratch`/`gfork_decide` POD/`tsearch`/`smoothe`/`egraph`/`qmc`/`gawk`/`fs` turbo, `CP-149` DX [`BitSet<E>`, `sandbox_policy`, `-338`L toy `#tla"""`], & 1-CFA `src/secret_taint.h`!). |
-| `CP-015,134,142a,153,154a,202,204` | `C0/C1/C2` | `DONE(Stage 44B)` | Shipped in **Stage 44B** (strict 1-cone `packages/gfork_ml/` w/ exhaustive 65,536-input `f16->f32`, single-read BLAKE3 SafeTensors/GGUF [`8 KiB` RSS on 2 GiB sparse bad GGUF], `ir_egraph` ML op fusion, `--comptime-pure` `gfork_ml::bake`, 4-slot `ModelSlotRing`; `gfork_decide/ml_glue`; `gfork_prism` `k==2` IMDP + ping-pong + unified 4-mode Tarski OVI cert checker; `CP-153` TLA+ survivors/tuple-`UNCHANGED`/CLI parity; `CP-154a` `gpu::open_best()` + portable 32-bit Vulkan/CUDA `run_exact_bfs_u32` + `tla-auto --gpu`!). |
+| `Phase 44 (Step 44-0 + 44A..44D)` | `C0/C1/C2` | `DONE(38b53e2a..37fa3ed1)` | Shipped & closed at Phase-44-Close (`28/28` mutants killed; Win11+WSL2 re-benchmarked; PR #1 updated). |

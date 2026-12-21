@@ -856,9 +856,10 @@ fn hash_tree_oneshot(key: const u32[8]&, flags: u32, data: const u8[:], out: u8[
     var off: i64 = 0;
     var sub_cv: u32[8] = [0; 8];
 
-    // CP-152: Associative parallel Merkle 64 KiB subtree batch for large inputs (`>= 256 KiB`, CPU-portable!).
+    // CP-152: Associative parallel Merkle 64 KiB subtree batch for large inputs on non-AVX2 CPUs
+    // (on AVX2 CPUs, 8-way AVX2 `hash_64_chunks_subtree` runs at ~3.8-4.5 GB/s > 12T scalar!).
     #if TARGET_OS != "wasi" {
-        if n >= 262144 {
+        if !has_avx2 && n >= 262144 {
             let n64 = n / 65536;
             var par_cvs: Cv8[>..] = [];
             par_cvs.resize(n64, Cv8 {});

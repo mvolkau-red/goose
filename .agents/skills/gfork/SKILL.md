@@ -7,7 +7,7 @@ description: >-
   prominent forks, running multi-round `/ponytails` + semantic compression
   audits, benchmarking (dragrace, compiler, TLA+, SIMD, GPU), or updating docs
   and PR #1 in this repository.
-version: "2026-12-21.4"
+version: "2026-12-21.5"
 ---
 
 # Gfork Development Playbook
@@ -139,3 +139,4 @@ All of the following must pass before committing:
 - **Comptime-Pure Packages & `#gpu::kernel`**: Any `#insert #run` inside a package imported under `--comptime-pure` MUST avoid non-pure `&`-ref helpers (build output in local `var out` or `pure fn`); never pass `--no-z3` on files importing `#gpu::kernel` (`abortfree` needs Z3!).
 - **Isolated Mutant Gates & Uncoupled Guards**: In `Workspace: "share"` mutant gates, always set `GOOSE_STDLIB="$PWD/stdlib"` + `GOOSE_BIN` so child processes test mutated stdlib/packages; uncouple interacting fail-closed guards (e.g., budget-cap vs beam-prune, exact SAVI `n=9` boundary, non-extern stdlib wrappers for `sandbox_policy`).
 - **Effects, Outward-Rounded Certs & Single-Read Parsers**: `effects<F>().has(...)` takes one effect (`!has(Alloc) && !has(Blocking)`, never `|`); test Step-2 outward-rounded certificate guards (`gfork_prism`) with outward-bracketed `lo/hi` (`+-1e-6`) so Step-1 1-ULP checks don't make Step-2 mutants vacuous; never re-read `MAP_SHARED` bytes after `SingleReadCursor` (stream BLAKE3 during single-read with a cumulative node+byte budget).
+- **Async GPU/DMA, SIMD `par for` & Fail-Closed Tools**: Never reuse a timed-out Vulkan fence/staging buffer mid-DMA (retire `{cmd, pool, fence, stage}` and sync `xfer_inflight` before free/memset/ctx_sync/submit + emit `TRANSFER_WRITE->SHADER` barrier); never replace 1T AVX2 with scalar `par for` without benchmarking (`blake3` 1MiB: 1T AVX2 `3.85 GB/s` > 12T scalar `2.02 GB/s`); initialize tool proof gates (`dsb_safe`, `verdict_pass`) to `false` and test `--dsb-max-bytes=1` / invalid `--fn` fail-closed.
