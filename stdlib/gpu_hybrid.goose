@@ -8,7 +8,7 @@
 //     and `Backend.CpuEmu`, folded deterministically with Z3-verified `@monoid(0)` `gfork_columns::agg_add_u64`.
 namespace gpu_hybrid;
 
-import std, os, math, gpu, gfork_columns, sort_simd, prof;
+import std, os, math, gpu, gfork_columns, sort_simd, prof, ilp;
 
 // Portable 32-bit-ABI grid-stride Filter+Sum kernel (`val > thresh` -> exact 64-bit sum via split lo/hi u32
 // + carry + hit count): caps grid at <=256 blocks (3 KB total readback!) so every thread amortizes
@@ -2174,4 +2174,130 @@ fn ngpu_workdeque_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const 
         }
     }
     return sum, hits, (clock_ns() - t0) / 1e6
+}
+
+// ============================================================================
+// Stage 45A: GPU Active-Pair Reduction Kernel (`k_active_pair_reduce_u32`)
+// ============================================================================
+// Portable 32-bit-ABI Interaction-Net active-pair wave reduction (PTX 6.0 + SPIR-V 1.3).
+// Tag encoding matches `ilp::NET_FREE=0, NET_ERA=1, NET_NUM=2, NET_ADD=3, NET_MUL=4, NET_DUP=5, NET_DONE=6`.
+#gpu::kernel(256)
+fn k_active_pair_reduce_u32(lt: const u32[:], lv: const u32[:],
+                            rt: const u32[:], rv: const u32[:],
+                            out_t: u32[:], out_v: u32[:]) {
+    let i = gpu::gid_x()
+    if i < lt.len && i < lv.len && i < rt.len && i < rv.len && i < out_t.len && i < out_v.len {
+        let a = lt[i]
+        let x = lv[i]
+        let b = rt[i]
+        let y = rv[i]
+        var ot: u32 = 6
+        var ov: u32 = x ^ y
+        if a == 0 || b == 0 {
+            ot = 0
+            ov = 0
+        } else if a == 1 || b == 1 {
+            ot = 1
+            ov = 0
+        } else if (a == 3 && b == 2) || (a == 2 && b == 3) {
+            ot = 2
+            ov = x + y
+        } else if (a == 4 && b == 2) || (a == 2 && b == 4) {
+            ot = 2
+            ov = x * y
+        } else if (a == 5 && b == 2) || (a == 2 && b == 5) {
+            ot = 2
+            ov = x ^ y
+        } else if a == 2 && b == 2 {
+            ot = 6
+            ov = x + y
+        }
+        out_t[i] = ot
+        out_v[i] = ov
+    }
+}
+
+fn cpu_active_pair_reduce_wave(lt: const u32[:], lv: const u32[:],
+                               rt: const u32[:], rv: const u32[:],
+                               out_t: u32[>..]&, out_v: u32[>..]&) {
+    let n = lt.len
+    out_t.clear(); out_t.resize(n, 0)
+    out_v.clear(); out_v.resize(n, 0)
+    for i in 0..n {
+        let pk = ilp::net_step_pair_packed(((lt[i] as u64) << 32) | lv[i], ((rt[i] as u64) << 32) | rv[i])
+        out_t[i] = (pk >> 32) as! u32
+        out_v[i] = (pk & 0xFFFFFFFF) as! u32
+    }
+}
+
+// Dispatches an active-pair wave onto live CUDA/Vulkan GPU (bit-identical to `ilp::active_pair_reduce_wave_1t`),
+// falling back transparently to `ilp::net_step_pair_packed` on `CpuEmu`, `n > MAX_DIRECT_GRID_ELEMS`, or alloc failure.
+fn gpu_active_pair_reduce_wave(ctx: const gpu::DeviceContext&,
+                               lt: const u32[:], lv: const u32[:],
+                               rt: const u32[:], rv: const u32[:],
+                               out_t: u32[>..]&, out_v: u32[>..]&) -> bool {
+    let n = lt.len
+    if n < 0 || lv.len != n || rt.len != n || rv.len != n { return false }
+    if n == 0 {
+        out_t.clear(); out_v.clear()
+        return true
+    }
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu || n > MAX_DIRECT_GRID_ELEMS {
+        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+        return true
+    }
+    let bdl = gpu_bundle(k_active_pair_reduce_u32)
+    let k, kok = gpu::load_bundle(ctx, bdl, "k_active_pair_reduce_u32")
+    if !kok {
+        gpu::unload(k)
+        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+        return true
+    }
+    let d_lt, o1 = gpu::alloc_shared<u32>(ctx, n)
+    let d_lv, o2 = gpu::alloc_shared<u32>(ctx, n)
+    let d_rt, o3 = gpu::alloc_shared<u32>(ctx, n)
+    let d_rv, o4 = gpu::alloc_shared<u32>(ctx, n)
+    let d_ot, o5 = gpu::alloc_shared<u32>(ctx, n)
+    let d_ov, o6 = gpu::alloc_shared<u32>(ctx, n)
+    if !(o1 && o2 && o3 && o4 && o5 && o6) {
+        gpu::free<u32>(d_lt); gpu::free<u32>(d_lv); gpu::free<u32>(d_rt)
+        gpu::free<u32>(d_rv); gpu::free<u32>(d_ot); gpu::free<u32>(d_ov)
+        gpu::unload(k)
+        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+        return true
+    }
+    let u1 = gpu::upload_async<u32>(ctx, d_lt, lt)
+    let u2 = gpu::upload_async<u32>(ctx, d_lv, lv)
+    let u3 = gpu::upload_async<u32>(ctx, d_rt, rt)
+    let u4 = gpu::upload_async<u32>(ctx, d_rv, rv)
+    let d_lt2, _ = gpu::await_upload<u32>(u1)
+    let d_lv2, _ = gpu::await_upload<u32>(u2)
+    let d_rt2, _ = gpu::await_upload<u32>(u3)
+    let d_rv2, _ = gpu::await_upload<u32>(u4)
+    let nu = n as! u32
+    let blks = gpu::grid_1d(nu, 256)
+    var pass = gpu::begin_compute(ctx)
+    let args: u64[12] = [
+        gpu::buf_ptr<u32>(d_lt2), gpu::arg_u32(nu),
+        gpu::buf_ptr<u32>(d_lv2), gpu::arg_u32(nu),
+        gpu::buf_ptr<u32>(d_rt2), gpu::arg_u32(nu),
+        gpu::buf_ptr<u32>(d_rv2), gpu::arg_u32(nu),
+        gpu::buf_ptr<u32>(d_ot),  gpu::arg_u32(nu),
+        gpu::buf_ptr<u32>(d_ov),  gpu::arg_u32(nu),
+    ]
+    gpu::dispatch(pass, k, blks, 1, 1, 256, 1, 1, 0, args[..])
+    let pc = gpu::submit_compute(pass)
+    let st, _ = gpu::try_await_compute(pc, 1500)
+    if st != gpu::DeviceStatus.Ok {
+        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+    } else {
+        out_t.clear(); out_t.resize(n, 0)
+        out_v.clear(); out_v.resize(n, 0)
+        gpu::readback_u32s(ctx, d_ot, out_t[..])
+        gpu::readback_u32s(ctx, d_ov, out_v[..])
+    }
+    gpu::free<u32>(d_lt2); gpu::free<u32>(d_lv2); gpu::free<u32>(d_rt2)
+    gpu::free<u32>(d_rv2); gpu::free<u32>(d_ot); gpu::free<u32>(d_ov)
+    gpu::unload(k)
+    return true
 }

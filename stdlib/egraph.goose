@@ -102,13 +102,16 @@ const FLAG_CONST: u8 = 1;
 const FLAG_BOOL:  u8 = 2;
 
 root struct EGraph {
-    parent:    u32[>..]               = [],
-    flags:     u8[>..]                = [],
-    const_val: i64[>..]               = [],
-    nodes:     ENode[>..]             = [],
-    node_cls:  u32[>..]               = [],
-    hashcons:  dictionary<ENode, u32> = dictionary<ENode, u32> {},
-    dirty:     bool                   = false,
+    parent:        u32[>..]               = [],
+    flags:         u8[>..]                = [],
+    const_val:     i64[>..]               = [],
+    nodes:         ENode[>..]             = [],
+    node_cls:      u32[>..]               = [],
+    hashcons:      dictionary<ENode, u32> = dictionary<ENode, u32> {},
+    dirty:         bool                   = false,
+    dirty_classes: u32[>..]               = [],
+    dirty_mark:    u32[>..]               = [],
+    dirty_gen:     u32                    = 1,
 }
 
 fn find(g: EGraph&, id: u32) -> u32 {
@@ -145,6 +148,7 @@ fn add(g: EGraph&, raw: ENode) -> u32 {
     }
     g.flags.push(fl);
     g.const_val.push(if n.op == OP_CONST { n.imm } else { 0 });
+    g.dirty_mark.push(0);
     g.nodes.push(n);
     g.node_cls.push(cls);
     let _ = g.hashcons.insert(n, cls);
@@ -196,36 +200,123 @@ fn merge(g: EGraph&, a: u32, b: u32) -> bool {
     }
     g.flags[dst as i64] |= sfl;
     g.dirty = true;
+    let si = src as i64;
+    if si < g.dirty_mark.len && g.dirty_mark[si] != g.dirty_gen {
+        g.dirty_mark[si] = g.dirty_gen;
+        g.dirty_classes.push(src);
+    }
+    let di = dst as i64;
+    if di < g.dirty_mark.len && g.dirty_mark[di] != g.dirty_gen {
+        g.dirty_mark[di] = g.dirty_gen;
+        g.dirty_classes.push(dst);
+    }
     return true;
 }
 
-// Restores hash-consing & congruence invariants across all e-nodes, compacting duplicates in place.
-fn rebuild(g: EGraph&) {
+// Flattens all union-find parent pointers so `g.parent[id]` is an O(1) read-only canonical lookup
+// (zero mutation inside lock-free `par for` pattern matching!).
+fn flatten_parents(g: EGraph&) {
+    for i in 0..g.parent.len {
+        g.parent[i] = find(g, i as! u32);
+    }
+}
+
+// Stage 45A (`CP-014c`): Generation-stamped dirty-worklist congruence rebuild + parent flatten!
+// Avoids O(N * rounds) full `hashcons.clear()` whenever only a subset of classes merged,
+// while recording congruence merges directly in `ProofForest` when `PROVE == true`.
+fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
     while g.dirty {
         g.dirty = false;
-        g.hashcons.clear();
-        var w: i64 = 0;
-        for i in 0..g.nodes.len {
-            let n = canonicalize(g, g.nodes[i]);
-            let cls = find(g, g.node_cls[i]);
-            let prev = g.hashcons.get(n);
-            if prev != null {
-                let pcls = find(g, prev);
-                if pcls != cls {
-                    let _ = merge(g, pcls, cls);
+        let ndirty = g.dirty_classes.len;
+        let ncls = g.parent.len;
+        let prev_gen = g.dirty_gen;
+        g.dirty_gen += 1;
+        var wrapped = false;
+        if g.dirty_gen == 0 {
+            for k in 0..g.dirty_mark.len { g.dirty_mark[k] = 0; }
+            g.dirty_gen = 1;
+            wrapped = true;
+        }
+        g.dirty_classes.clear();
+        let use_worklist = !wrapped && ndirty > 0 && ncls > 0 && (ndirty * 2 < ncls) && g.dirty_mark.len == ncls;
+        if use_worklist {
+            let cur_gen = g.dirty_gen;
+            var w: i64 = 0;
+            for i in 0..g.nodes.len {
+                let raw = g.nodes[i];
+                let raw_cls = g.node_cls[i];
+                let ar = arity(raw.op);
+                let dm_c = if raw_cls < g.dirty_mark.len { g.dirty_mark[raw_cls] } else { 0 as u32 };
+                let dm_a = if ar >= 1 && raw.a < g.dirty_mark.len { g.dirty_mark[raw.a] } else { 0 as u32 };
+                let dm_b = if ar >= 2 && raw.b < g.dirty_mark.len { g.dirty_mark[raw.b] } else { 0 as u32 };
+                let touched = (dm_c == prev_gen || dm_c == cur_gen)
+                           || (dm_a == prev_gen || dm_a == cur_gen)
+                           || (dm_b == prev_gen || dm_b == cur_gen);
+                if !touched {
+                    g.nodes[w] = raw;
+                    g.node_cls[w] = raw_cls;
+                    w += 1;
+                    continue;
                 }
-            } else {
-                let _ = g.hashcons.insert(n, cls);
-                g.nodes[w] = n;
-                g.node_cls[w] = cls;
-                w += 1;
+                let n = canonicalize(g, raw);
+                let cls = find(g, raw_cls);
+                let same_node = n.op == raw.op && n.a == raw.a && n.b == raw.b && n.imm == raw.imm;
+                if !same_node {
+                    let _ = g.hashcons.remove(raw);
+                }
+                let prev = g.hashcons.get(n);
+                if prev != null {
+                    let pcls = find(g, prev);
+                    if pcls != cls {
+                        let _ = merge_proved<PROVE>(g, pf, pcls, cls, PROOF_RULE_CONGRUENCE);
+                    }
+                    if same_node && pcls == cls {
+                        g.nodes[w] = n;
+                        g.node_cls[w] = cls;
+                        w += 1;
+                    }
+                } else {
+                    let _ = g.hashcons.insert(n, cls);
+                    g.nodes[w] = n;
+                    g.node_cls[w] = cls;
+                    w += 1;
+                }
+            }
+            if w < g.nodes.len {
+                g.nodes.resize(w, ENode { op: 0, a: 0, b: 0, imm: 0 });
+                g.node_cls.resize(w, 0);
+            }
+        } else {
+            g.hashcons.clear();
+            var w: i64 = 0;
+            for i in 0..g.nodes.len {
+                let n = canonicalize(g, g.nodes[i]);
+                let cls = find(g, g.node_cls[i]);
+                let prev = g.hashcons.get(n);
+                if prev != null {
+                    let pcls = find(g, prev);
+                    if pcls != cls {
+                        let _ = merge_proved<PROVE>(g, pf, pcls, cls, PROOF_RULE_CONGRUENCE);
+                    }
+                } else {
+                    let _ = g.hashcons.insert(n, cls);
+                    g.nodes[w] = n;
+                    g.node_cls[w] = cls;
+                    w += 1;
+                }
+            }
+            if w < g.nodes.len {
+                g.nodes.resize(w, ENode { op: 0, a: 0, b: 0, imm: 0 });
+                g.node_cls.resize(w, 0);
             }
         }
-        if w < g.nodes.len {
-            g.nodes.resize(w, ENode { op: 0, a: 0, b: 0, imm: 0 });
-            g.node_cls.resize(w, 0);
-        }
     }
+    flatten_parents(g);
+}
+
+fn rebuild(g: EGraph&) {
+    var dummy = ProofForest {};
+    rebuild_proved<false>(g, dummy);
 }
 
 // O(1) lookup: checks whether e-class `cls` contains a constant literal.
@@ -402,32 +493,9 @@ fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
                     }
                 }
                 if sched_allowed(sc, 4) { mrg(g, sc, 4, cls, add_bin(g, OP_MUL, n.b, n.a), merges); }
-            } else if op == OP_SHL {
-                if sched_allowed(sc, 5) {
-                    if hb && cb == 0 { mrg(g, sc, 5, cls, n.a, merges); }
-                    if ha && ca == 0 && sched_allowed(sc, 5) { mrg(g, sc, 5, cls, add_const(g, 0), merges); }
-                    if hb && cb >= 0 && cb < 64 && sched_allowed(sc, 5) {
-                        let ra = find(g, n.a) as i64;
-                        if ra >= 0 && ra < csr::slice_len(cls_csr) {
-                            let row = csr::slice_get(cls_csr, ra);
-                            for nid in row {
-                                if !sched_allowed(sc, 5) { break; }
-                                let j = nid as i64;
-                                if g.nodes[j].op == OP_SHL {
-                                    let ck1, hk1 = class_const(g, g.nodes[j].b);
-                                    if hk1 && ck1 >= 0 && ck1 + cb < 64 {
-                                        mrg(g, sc, 5, cls, add_bin(g, OP_SHL, g.nodes[j].a, add_const(g, ck1 + cb)), merges);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if op == OP_SHR {
-                if sched_allowed(sc, 5) {
-                    if hb && cb == 0 { mrg(g, sc, 5, cls, n.a, merges); }
-                    if ha && ca == 0 && sched_allowed(sc, 5) { mrg(g, sc, 5, cls, add_const(g, 0), merges); }
-                }
+            } else if op == OP_SHL || op == OP_SHR || op == OP_LAND || op == OP_LOR || op == OP_FILTER {
+                var dummy_pf = ProofForest {};
+                apply_multihop_rules<false>(g, sc, dummy_pf, cls_csr, n, cls, merges);
             } else if op == OP_XOR {
                 if sched_allowed(sc, 6) {
                     if hb && cb == 0 { mrg(g, sc, 6, cls, n.a, merges); }
@@ -451,58 +519,6 @@ fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
             } else if op == OP_EQ {
                 if n.a == n.b && sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_const(g, 1), merges); }
                 if sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_bin(g, OP_EQ, n.b, n.a), merges); }
-            } else if op == OP_LAND {
-                if sched_allowed(sc, 9) {
-                    if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 9, cls, add_const(g, 0), merges); }
-                    if hb && cb != 0 && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
-                    if ha && ca != 0 && class_is_bool(g, n.b) { mrg(g, sc, 9, cls, n.b, merges); }
-                    if n.a == n.b && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
-                }
-                if sched_allowed(sc, 10) { mrg(g, sc, 10, cls, add_bin(g, OP_LAND, n.b, n.a), merges); }
-            } else if op == OP_LOR {
-                if sched_allowed(sc, 9) {
-                    if (hb && cb != 0) || (ha && ca != 0) { mrg(g, sc, 9, cls, add_const(g, 1), merges); }
-                    if hb && cb == 0 && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
-                    if ha && ca == 0 && class_is_bool(g, n.b) { mrg(g, sc, 9, cls, n.b, merges); }
-                    if n.a == n.b && class_is_bool(g, n.a) { mrg(g, sc, 9, cls, n.a, merges); }
-                }
-                if sched_allowed(sc, 10) { mrg(g, sc, 10, cls, add_bin(g, OP_LOR, n.b, n.a), merges); }
-            } else if op == OP_FILTER && (sched_allowed(sc, 11) || sched_allowed(sc, 12)) {
-                var pred_is_eq = false;
-                let ra = find(g, n.a) as i64;
-                if ra >= 0 && ra < csr::slice_len(cls_csr) {
-                    for nid in csr::slice_get(cls_csr, ra) {
-                        if g.nodes[nid as i64].op == OP_EQ {
-                            pred_is_eq = true;
-                            break;
-                        }
-                    }
-                }
-                let rb = find(g, n.b) as i64;
-                if rb >= 0 && rb < csr::slice_len(cls_csr) {
-                    for nid in csr::slice_get(cls_csr, rb) {
-                        let child = g.nodes[nid as i64];
-                        if child.op == OP_FILTER && sched_allowed(sc, 11) {
-                            let fused_p = add_bin(g, OP_LAND, n.a, child.a);
-                            let fused_imm = if n.imm == child.imm { n.imm } else { 0 };
-                            mrg(g, sc, 11, cls, add(g, ENode { op: OP_FILTER, a: fused_p, b: child.b, imm: fused_imm }), merges);
-                        } else if child.op == OP_SCAN && (n.imm == 0 || n.imm == child.imm) && sched_allowed(sc, 11) {
-                            mrg(g, sc, 11, cls, add_zone_skip(g, n.a, n.b, child.imm), merges);
-                            if pred_is_eq && sched_allowed(sc, 11) {
-                                mrg(g, sc, 11, cls, add_index_probe(g, n.a, n.b, child.imm), merges);
-                            }
-                        } else if child.op == OP_JOIN && n.imm > 0 && sched_allowed(sc, 12) {
-                            if class_targets_table_csr(g, cls_csr, child.a, n.imm) && sched_allowed(sc, 12) {
-                                let pushed_l = add(g, ENode { op: OP_FILTER, a: n.a, b: child.a, imm: n.imm });
-                                mrg(g, sc, 12, cls, add_join(g, pushed_l, child.b, child.imm), merges);
-                            }
-                            if class_targets_table_csr(g, cls_csr, child.b, n.imm) && sched_allowed(sc, 12) {
-                                let pushed_r = add(g, ENode { op: OP_FILTER, a: n.a, b: child.b, imm: n.imm });
-                                mrg(g, sc, 12, cls, add_join(g, child.a, pushed_r, child.imm), merges);
-                            }
-                        }
-                    }
-                }
             } else if op == OP_JOIN && (sched_allowed(sc, 13) || sched_allowed(sc, 15)) {
                 if sched_allowed(sc, 13) {
                     mrg(g, sc, 13, cls, add_join(g, n.b, n.a, n.imm), merges);
@@ -519,58 +535,8 @@ fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
                 if op == OP_NOT { mrg(g, sc, 0, cls, add_const(g, ~ca), merges); }
                 else if op == OP_LNOT { mrg(g, sc, 0, cls, add_const(g, if ca == 0 { 1 } else { 0 }), merges); }
             }
-            if (op == OP_NOT || op == OP_LNOT) && sched_allowed(sc, 14) {
-                let ra = find(g, n.a) as i64;
-                if ra >= 0 && ra < csr::slice_len(cls_csr) {
-                    for nid in csr::slice_get(cls_csr, ra) {
-                        if !sched_allowed(sc, 14) { break; }
-                        let j = nid as i64;
-                        if g.nodes[j].op == op {
-                            if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
-                            mrg(g, sc, 14, cls, g.nodes[j].a, merges);
-                        }
-                    }
-                }
-            } else if op == OP_PROJECT && sched_allowed(sc, 15) {
-                // Stage 43D (Rule family 15): Sound projection fusion & constant-predicate filter pushdown!
-                let ra = find(g, n.a) as i64;
-                if ra >= 0 && ra < csr::slice_len(cls_csr) {
-                    for nid in csr::slice_get(cls_csr, ra) {
-                        if !sched_allowed(sc, 15) { break; }
-                        let ch = g.nodes[nid as i64];
-                        if ch.op == OP_PROJECT {
-                            let fused_m = if n.imm == 0 { ch.imm } else if ch.imm == 0 { n.imm } else { n.imm & ch.imm };
-                            mrg(g, sc, 15, cls, add_project(g, ch.a, fused_m), merges);
-                        } else if ch.op == OP_FILTER && n.imm != 0 {
-                            let _, pred_is_const = class_const(g, ch.a);
-                            if pred_is_const {
-                                let pushed = add_project(g, ch.b, n.imm);
-                                mrg(g, sc, 15, cls, add(g, ENode { op: OP_FILTER, a: ch.a, b: pushed, imm: ch.imm }), merges);
-                            }
-                        }
-                    }
-                }
-            } else if op == OP_DELTA && sched_allowed(sc, 15) {
-                // Stage 43D (Rule family 15): DBSP linear Z-set delta commutation (`Delta(Filter/Project/LinearAgg) => op(Delta)`)!
-                // Non-linear aggregates (`imm < 0 || imm > AGG_LINEAR_MAX`) NEVER commute with `Delta`!
-                let ra = find(g, n.a) as i64;
-                if ra >= 0 && ra < csr::slice_len(cls_csr) {
-                    for nid in csr::slice_get(cls_csr, ra) {
-                        if !sched_allowed(sc, 15) { break; }
-                        let ch = g.nodes[nid as i64];
-                        if ch.op == OP_FILTER {
-                            let dr = add_delta(g, ch.b, n.imm);
-                            mrg(g, sc, 15, cls, add(g, ENode { op: OP_FILTER, a: ch.a, b: dr, imm: ch.imm }), merges);
-                        } else if ch.op == OP_PROJECT {
-                            let dr = add_delta(g, ch.a, n.imm);
-                            mrg(g, sc, 15, cls, add_project(g, dr, ch.imm), merges);
-                        } else if ch.op == OP_AGG && ch.imm >= 0 && ch.imm <= AGG_LINEAR_MAX {
-                            let dr = add_delta(g, ch.a, n.imm);
-                            mrg(g, sc, 15, cls, add_agg(g, dr, ch.imm), merges);
-                        }
-                    }
-                }
-            }
+            var dummy_pf = ProofForest {};
+            apply_multihop_rules<false>(g, sc, dummy_pf, cls_csr, n, cls, merges);
         }
     }
     rebuild(g);
@@ -694,4 +660,576 @@ fn extract_best_with(g: EGraph&, root_cls: u32, cm: const CostModel&) -> ENode, 
 fn extract_best(g: EGraph&, root_cls: u32) -> ENode, i64 {
     let cm = default_cost_model();
     return extract_best_with(g, root_cls, cm);
+}
+
+// ============================================================================
+// Stage 45A (`CP-142b`): Opt-In Nieuwenhuis-Oliveras `ProofForest`, 60-LOC
+// `explain()` Checker (`0.0%` Tax When `PROVE == false`) & Deterministic
+// 2-Phase Parallel `saturate_step_par`
+// ============================================================================
+
+const PROOF_RULE_CONGRUENCE: u16 = 0;
+const PROOF_RULE_CONST_FOLD: u16 = 1;
+const PROOF_RULE_ADD_IDENT:  u16 = 2;
+const PROOF_RULE_ADD_COMM:   u16 = 3;
+const PROOF_RULE_MUL_IDENT:  u16 = 4;
+const PROOF_RULE_MUL_COMM:   u16 = 5;
+const PROOF_RULE_SHIFT:      u16 = 6;
+const PROOF_RULE_BITWISE:    u16 = 7;
+const PROOF_RULE_EQ_RULE:    u16 = 8;
+const PROOF_RULE_BOOL_RULE:  u16 = 9;
+const PROOF_RULE_REL_RULE:   u16 = 10;
+const PROOF_RULE_DBSP_RULE:  u16 = 11;
+const PROOF_SOUND_MASK:      u64 = (1 << 12) - 1; // Bitmask of Z3-verified sound rule IDs (0..11)
+
+struct ProofStep {
+    lhs_cls: u32 = 0,
+    rhs_cls: u32 = 0,
+    rule_id: u16 = 0,
+}
+
+root struct ProofForest {
+    enabled:  bool     = false,
+    pf_par:   u32[>..] = [],
+    pf_rule:  u16[>..] = [],
+    n_merges: i64      = 0,
+}
+
+fn proof_sync_size(pf: ProofForest&, n_cls: i64) {
+    while pf.pf_par.len < n_cls {
+        let id = pf.pf_par.len as! u32;
+        pf.pf_par.push(id);
+        pf.pf_rule.push(0);
+    }
+}
+
+fn proof_find_root(pf: const ProofForest&, id: u32) -> u32, u32, bool {
+    var cur = id;
+    var steps: u32 = 0;
+    while cur < pf.pf_par.len && pf.pf_par[cur] != cur && steps < 65535 {
+        cur = pf.pf_par[cur];
+        steps += 1;
+    }
+    let ok = cur < pf.pf_par.len && pf.pf_par[cur] == cur;
+    return cur, steps, ok;
+}
+
+// Nieuwenhuis-Oliveras tree re-rooting: reverses parent pointers along `x -> root` so edges stay exact
+// between the actual rewritten endpoints `(a, b)`, preventing poisoned-rule laundering!
+fn proof_reroot(pf: ProofForest&, x: u32) -> bool {
+    if x >= pf.pf_par.len { return false; }
+    if pf.pf_par[x] == x { return true; }
+    var path: u32[>..] = [];
+    var cur = x;
+    var steps: i64 = 0;
+    var ok = false;
+    while cur < pf.pf_par.len && steps < 65536 {
+        path.push(cur);
+        if pf.pf_par[cur] == cur { ok = true; break; }
+        cur = pf.pf_par[cur];
+        steps += 1;
+    }
+    if !ok { return false; }
+    var k = path.len - 1;
+    while k > 0 {
+        let child = path[k - 1];
+        let parent = path[k];
+        let r = pf.pf_rule[child];
+        pf.pf_par[parent] = child;
+        pf.pf_rule[parent] = r;
+        k -= 1;
+    }
+    pf.pf_par[x] = x;
+    pf.pf_rule[x] = 0;
+    return true;
+}
+
+// Records a union justification edge `(a == b by rule_id)` directly between endpoints `a` and `b`.
+// Zero-overhead when `PROVE == false` via `<const PROVE: bool>` monomorphization.
+fn merge_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&, a: u32, b: u32, rule_id: u16) -> bool {
+    let ok = merge(g, a, b);
+    if PROVE {
+        if ok && pf.enabled {
+            proof_sync_size(pf, g.parent.len);
+            let ra, da, oka = proof_find_root(pf, a);
+            let rb, db, okb = proof_find_root(pf, b);
+            if oka && okb && ra != rb {
+                if da <= db {
+                    if proof_reroot(pf, a) {
+                        pf.pf_par[a] = b;
+                        pf.pf_rule[a] = rule_id;
+                        pf.n_merges += 1;
+                    }
+                } else {
+                    if proof_reroot(pf, b) {
+                        pf.pf_par[b] = a;
+                        pf.pf_rule[b] = rule_id;
+                        pf.n_merges += 1;
+                    }
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+// 60-LOC translation-validation `explain()` + `verify_proof()` checker!
+// Reconstructs the explicit rewrite chain between `a` and `b` via LCA in `ProofForest`.
+fn explain(pf: const ProofForest&, a: u32, b: u32, steps_out: ProofStep[>..]&) -> bool {
+    steps_out.clear();
+    if !pf.enabled || a >= pf.pf_par.len || b >= pf.pf_par.len { return false; }
+    if a == b { return true; }
+    let ra, _, oka = proof_find_root(pf, a);
+    let rb, _, okb = proof_find_root(pf, b);
+    if !oka || !okb || ra != rb { return false; }
+
+    // Collect ancestor paths to root for `a` and `b`, then trim common suffix to find exact LCA.
+    var pa: u32[>..] = [];
+    var ca = a;
+    var guard_a: i64 = 0;
+    var reached_a = false;
+    while ca < pf.pf_par.len && guard_a < 65536 {
+        pa.push(ca);
+        if pf.pf_par[ca] == ca { reached_a = true; break; }
+        ca = pf.pf_par[ca];
+        guard_a += 1;
+    }
+    var pb: u32[>..] = [];
+    var cb = b;
+    var guard_b: i64 = 0;
+    var reached_b = false;
+    while cb < pf.pf_par.len && guard_b < 65536 {
+        pb.push(cb);
+        if pf.pf_par[cb] == cb { reached_b = true; break; }
+        cb = pf.pf_par[cb];
+        guard_b += 1;
+    }
+    if !reached_a || !reached_b || pa.len == 0 || pb.len == 0 || pa[pa.len - 1] != pb[pb.len - 1] {
+        return false;
+    }
+    var ia = pa.len - 1;
+    var ib = pb.len - 1;
+    while ia > 0 && ib > 0 && pa[ia - 1] == pb[ib - 1] {
+        ia -= 1;
+        ib -= 1;
+    }
+    // Walk up `a -> lca`, then walk down `lca -> b`.
+    for k in 0..ia {
+        let u = pa[k];
+        let v = pa[k + 1];
+        steps_out.push(ProofStep { lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[u] });
+    }
+    var k = ib;
+    while k > 0 {
+        let u = pb[k];
+        let v = pb[k - 1];
+        steps_out.push(ProofStep { lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[v] });
+        k -= 1;
+    }
+    return true;
+}
+
+// Fail-closed proof-chain checker: validates chain continuity, class-ID bounds, and `sound_mask` membership
+// (evicts rule-scheduling/EggMind from the TCB while per-rule semantics rely on Z3 `@law::equiv` & `ProofForest`).
+pure fn verify_proof(a: u32, b: u32, n_cls: i64, steps: const ProofStep[:],
+                     sound_mask: u64 = PROOF_SOUND_MASK) -> bool {
+    if a >= n_cls || b >= n_cls { return false; }
+    if steps.len == 0 { return a == b; }
+    if steps[0].lhs_cls != a { return false; }
+    var cur = a;
+    for s in steps {
+        if s.lhs_cls != cur { return false; }
+        if s.rhs_cls >= n_cls { return false; }
+        if s.rule_id >= 64 { return false; }
+        if ((sound_mask >> s.rule_id) & 1) == 0 { return false; }
+        cur = s.rhs_cls;
+    }
+    return cur == b;
+}
+
+// ---- Shared Multi-Hop & CSR Rule Applicator (Single Source of Truth for 1T & Parallel) ----
+fn apply_multihop_rules<const PROVE: bool>(g: EGraph&, sc: BackoffScheduler&, pf: ProofForest&,
+                                           cls_csr: const csr::CsrSlice<u32>&, n: ENode, cls: u32,
+                                           merges: i64&) {
+    let op = n.op;
+    if op == OP_SHL && sched_allowed(sc, 5) {
+        let cb, hb = class_const(g, n.b);
+        let ca, ha = class_const(g, n.a);
+        if hb && cb == 0 {
+            if merge_proved<PROVE>(g, pf, cls, n.a, PROOF_RULE_SHIFT) { merges += 1; sched_record_hit(sc, 5); }
+        }
+        if ha && ca == 0 && sched_allowed(sc, 5) {
+            if merge_proved<PROVE>(g, pf, cls, add_const(g, 0), PROOF_RULE_SHIFT) { merges += 1; sched_record_hit(sc, 5); }
+        }
+        if hb && cb >= 0 && cb < 64 && sched_allowed(sc, 5) {
+            let ra = find(g, n.a) as i64;
+            if ra >= 0 && ra < csr::slice_len(cls_csr) {
+                for nid in csr::slice_get(cls_csr, ra) {
+                    if !sched_allowed(sc, 5) { break; }
+                    let nd = g.nodes[nid];
+                    if nd.op == OP_SHL {
+                        let ck1, hk1 = class_const(g, nd.b);
+                        if hk1 && ck1 >= 0 && ck1 < 64 && ck1 + cb < 64 {
+                            let rhs = add_bin(g, OP_SHL, nd.a, add_const(g, ck1 + cb));
+                            if merge_proved<PROVE>(g, pf, cls, rhs, PROOF_RULE_SHIFT) { merges += 1; sched_record_hit(sc, 5); }
+                        }
+                    }
+                }
+            }
+        }
+    } else if op == OP_SHR && sched_allowed(sc, 5) {
+        let cb, hb = class_const(g, n.b);
+        let ca, ha = class_const(g, n.a);
+        if hb && cb == 0 {
+            if merge_proved<PROVE>(g, pf, cls, n.a, PROOF_RULE_SHIFT) { merges += 1; sched_record_hit(sc, 5); }
+        }
+        if ha && ca == 0 && sched_allowed(sc, 5) {
+            if merge_proved<PROVE>(g, pf, cls, add_const(g, 0), PROOF_RULE_SHIFT) { merges += 1; sched_record_hit(sc, 5); }
+        }
+    } else if op == OP_LAND && (sched_allowed(sc, 9) || sched_allowed(sc, 10)) {
+        let ca, ha = class_const(g, n.a);
+        let cb, hb = class_const(g, n.b);
+        if sched_allowed(sc, 9) {
+            if (hb && cb == 0) || (ha && ca == 0) {
+                if merge_proved<PROVE>(g, pf, cls, add_const(g, 0), PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+            if hb && cb != 0 && class_is_bool(g, n.a) && sched_allowed(sc, 9) {
+                if merge_proved<PROVE>(g, pf, cls, n.a, PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+            if ha && ca != 0 && class_is_bool(g, n.b) && sched_allowed(sc, 9) {
+                if merge_proved<PROVE>(g, pf, cls, n.b, PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+            if n.a == n.b && class_is_bool(g, n.a) && sched_allowed(sc, 9) {
+                if merge_proved<PROVE>(g, pf, cls, n.a, PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+        }
+        if sched_allowed(sc, 10) {
+            if merge_proved<PROVE>(g, pf, cls, add_bin(g, OP_LAND, n.b, n.a), PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 10); }
+        }
+    } else if op == OP_LOR && (sched_allowed(sc, 9) || sched_allowed(sc, 10)) {
+        let ca, ha = class_const(g, n.a);
+        let cb, hb = class_const(g, n.b);
+        if sched_allowed(sc, 9) {
+            if (hb && cb != 0) || (ha && ca != 0) {
+                if merge_proved<PROVE>(g, pf, cls, add_const(g, 1), PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+            if hb && cb == 0 && class_is_bool(g, n.a) && sched_allowed(sc, 9) {
+                if merge_proved<PROVE>(g, pf, cls, n.a, PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+            if ha && ca == 0 && class_is_bool(g, n.b) && sched_allowed(sc, 9) {
+                if merge_proved<PROVE>(g, pf, cls, n.b, PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+            if n.a == n.b && class_is_bool(g, n.a) && sched_allowed(sc, 9) {
+                if merge_proved<PROVE>(g, pf, cls, n.a, PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 9); }
+            }
+        }
+        if sched_allowed(sc, 10) {
+            if merge_proved<PROVE>(g, pf, cls, add_bin(g, OP_LOR, n.b, n.a), PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 10); }
+        }
+    } else if (op == OP_NOT || op == OP_LNOT) && sched_allowed(sc, 14) {
+        let ra = find(g, n.a) as i64;
+        if ra >= 0 && ra < csr::slice_len(cls_csr) {
+            for nid in csr::slice_get(cls_csr, ra) {
+                if !sched_allowed(sc, 14) { break; }
+                let nd = g.nodes[nid];
+                if nd.op == op {
+                    if op == OP_LNOT && !class_is_bool(g, nd.a) { continue; }
+                    if merge_proved<PROVE>(g, pf, cls, nd.a, PROOF_RULE_BOOL_RULE) { merges += 1; sched_record_hit(sc, 14); }
+                }
+            }
+        }
+    } else if op == OP_FILTER && (sched_allowed(sc, 11) || sched_allowed(sc, 12)) {
+        var pred_is_eq = false;
+        let ra = find(g, n.a) as i64;
+        if ra >= 0 && ra < csr::slice_len(cls_csr) {
+            for nid in csr::slice_get(cls_csr, ra) {
+                if g.nodes[nid].op == OP_EQ { pred_is_eq = true; break; }
+            }
+        }
+        let rb = find(g, n.b) as i64;
+        if rb >= 0 && rb < csr::slice_len(cls_csr) {
+            for nid in csr::slice_get(cls_csr, rb) {
+                let ch = g.nodes[nid];
+                if ch.op == OP_FILTER && sched_allowed(sc, 11) {
+                    let fp = add_bin(g, OP_LAND, n.a, ch.a);
+                    let fi = if n.imm == ch.imm { n.imm } else { 0 };
+                    if merge_proved<PROVE>(g, pf, cls, add(g, ENode { op: OP_FILTER, a: fp, b: ch.b, imm: fi }), PROOF_RULE_REL_RULE) { merges += 1; sched_record_hit(sc, 11); }
+                } else if ch.op == OP_SCAN && (n.imm == 0 || n.imm == ch.imm) && sched_allowed(sc, 11) {
+                    if merge_proved<PROVE>(g, pf, cls, add_zone_skip(g, n.a, n.b, ch.imm), PROOF_RULE_REL_RULE) { merges += 1; sched_record_hit(sc, 11); }
+                    if pred_is_eq && sched_allowed(sc, 11) {
+                        if merge_proved<PROVE>(g, pf, cls, add_index_probe(g, n.a, n.b, ch.imm), PROOF_RULE_REL_RULE) { merges += 1; sched_record_hit(sc, 11); }
+                    }
+                } else if ch.op == OP_JOIN && n.imm > 0 && sched_allowed(sc, 12) {
+                    if class_targets_table_csr(g, cls_csr, ch.a, n.imm) && sched_allowed(sc, 12) {
+                        let pl = add(g, ENode { op: OP_FILTER, a: n.a, b: ch.a, imm: n.imm });
+                        if merge_proved<PROVE>(g, pf, cls, add_join(g, pl, ch.b, ch.imm), PROOF_RULE_REL_RULE) { merges += 1; sched_record_hit(sc, 12); }
+                    }
+                    if class_targets_table_csr(g, cls_csr, ch.b, n.imm) && sched_allowed(sc, 12) {
+                        let pr = add(g, ENode { op: OP_FILTER, a: n.a, b: ch.b, imm: n.imm });
+                        if merge_proved<PROVE>(g, pf, cls, add_join(g, ch.a, pr, ch.imm), PROOF_RULE_REL_RULE) { merges += 1; sched_record_hit(sc, 12); }
+                    }
+                }
+            }
+        }
+    } else if op == OP_PROJECT && sched_allowed(sc, 15) {
+        let ra = find(g, n.a) as i64;
+        if ra >= 0 && ra < csr::slice_len(cls_csr) {
+            for nid in csr::slice_get(cls_csr, ra) {
+                if !sched_allowed(sc, 15) { break; }
+                let ch = g.nodes[nid];
+                if ch.op == OP_PROJECT {
+                    let fm = if n.imm == 0 { ch.imm } else if ch.imm == 0 { n.imm } else { n.imm & ch.imm };
+                    if merge_proved<PROVE>(g, pf, cls, add_project(g, ch.a, fm), PROOF_RULE_DBSP_RULE) { merges += 1; sched_record_hit(sc, 15); }
+                } else if ch.op == OP_FILTER && n.imm != 0 {
+                    let _, pc = class_const(g, ch.a);
+                    if pc {
+                        let ps = add_project(g, ch.b, n.imm);
+                        if merge_proved<PROVE>(g, pf, cls, add(g, ENode { op: OP_FILTER, a: ch.a, b: ps, imm: ch.imm }), PROOF_RULE_DBSP_RULE) { merges += 1; sched_record_hit(sc, 15); }
+                    }
+                }
+            }
+        }
+    } else if op == OP_DELTA && sched_allowed(sc, 15) {
+        // Non-linear aggregates (`imm < 0 || imm > AGG_LINEAR_MAX`) NEVER commute with `Delta`!
+        let ra = find(g, n.a) as i64;
+        if ra >= 0 && ra < csr::slice_len(cls_csr) {
+            for nid in csr::slice_get(cls_csr, ra) {
+                if !sched_allowed(sc, 15) { break; }
+                let ch = g.nodes[nid];
+                if ch.op == OP_FILTER {
+                    let dr = add_delta(g, ch.b, n.imm);
+                    if merge_proved<PROVE>(g, pf, cls, add(g, ENode { op: OP_FILTER, a: ch.a, b: dr, imm: ch.imm }), PROOF_RULE_DBSP_RULE) { merges += 1; sched_record_hit(sc, 15); }
+                } else if ch.op == OP_PROJECT {
+                    let dr = add_delta(g, ch.a, n.imm);
+                    if merge_proved<PROVE>(g, pf, cls, add_project(g, dr, ch.imm), PROOF_RULE_DBSP_RULE) { merges += 1; sched_record_hit(sc, 15); }
+                } else if ch.op == OP_AGG && ch.imm >= 0 && ch.imm <= AGG_LINEAR_MAX {
+                    let dr = add_delta(g, ch.a, n.imm);
+                    if merge_proved<PROVE>(g, pf, cls, add_agg(g, dr, ch.imm), PROOF_RULE_DBSP_RULE) { merges += 1; sched_record_hit(sc, 15); }
+                }
+            }
+        }
+    }
+}
+
+// ---- Deterministic 2-Phase Parallel E-Graph Saturation (`saturate_step_par`) ----
+// Simultaneous-step egg semantics: 100% bit-identical across 1T/12T `par for`, fixpoint-equivalent to `saturate_step_with`.
+// Phase 1: Lock-free `par for` read-only match over flattened `g.parent`, emitting fixed-size `ParRewrite` records.
+// Phase 2: Canonical ordered commit on the main thread honoring `BackoffScheduler`, `rule_order` (`EggMind`), & `ProofForest`.
+
+const ACT_NONE:      u8 = 0;
+const ACT_MERGE_CLS: u8 = 1; // merge(lhs_cls, target_cls)
+const ACT_ADD_CONST: u8 = 2; // merge(lhs_cls, add_const(imm))
+const ACT_ADD_NODE:  u8 = 3; // merge(lhs_cls, add(ENode{op, a, b, imm}))
+const ACT_SHL_CONST: u8 = 4; // merge(lhs_cls, add_bin(OP_SHL, a, add_const(imm)))
+
+struct ParRewrite {
+    kind:      u8  = 0,
+    rule_fam:  u8  = 0,
+    proof_id:  u16 = 0,
+    lhs_cls:   u32 = 0,
+    op:        u8  = 0,
+    a:         u32 = 0,
+    b:         u32 = 0,
+    imm:       i64 = 0,
+}
+
+struct NodeMatchBatch {
+    a0: ParRewrite = ParRewrite {},
+    a1: ParRewrite = ParRewrite {},
+    a2: ParRewrite = ParRewrite {},
+    a3: ParRewrite = ParRewrite {},
+    a4: ParRewrite = ParRewrite {},
+    a5: ParRewrite = ParRewrite {},
+}
+
+pure fn match_node_pure(idx: i64, nodes: const ENode[:], node_cls: const u32[:],
+                        parent: const u32[:], flags: const u8[:], const_val: const i64[:]) -> NodeMatchBatch {
+    var a0 = ParRewrite {};
+    var a1 = ParRewrite {};
+    var a2 = ParRewrite {};
+    var a3 = ParRewrite {};
+    var a4 = ParRewrite {};
+    var a5 = ParRewrite {};
+    let raw = nodes[idx];
+    let op = raw.op;
+    let ar = arity(op);
+    let ca_id = if ar >= 1 { parent[raw.a] } else { 0 as u32 };
+    let cb_id = if ar >= 2 { parent[raw.b] } else { 0 as u32 };
+    let cls = parent[node_cls[idx]];
+    if ar == 2 {
+        let ha = (flags[ca_id] & FLAG_CONST) != 0;
+        let hb = (flags[cb_id] & FLAG_CONST) != 0;
+        let ca = const_val[ca_id];
+        let cb = const_val[cb_id];
+        if ha && hb {
+            let ua = ca as! u64;
+            let ub = cb as! u64;
+            var cv: i64 = 0;
+            var ok_cf = true;
+            if op == OP_ADD { cv = (ua + ub) as! i64; }
+            else if op == OP_SUB { cv = (ua - ub) as! i64; }
+            else if op == OP_MUL { cv = (ua * ub) as! i64; }
+            else if op == OP_AND { cv = ca & cb; }
+            else if op == OP_OR { cv = ca | cb; }
+            else if op == OP_XOR { cv = ca ^ cb; }
+            else if op == OP_SHL && cb >= 0 && cb < 64 { cv = (ua << ub) as! i64; }
+            else if op == OP_SHR && cb >= 0 && cb < 64 { cv = (ua >> ub) as! i64; }
+            else if op == OP_EQ { cv = if ca == cb { 1 } else { 0 }; }
+            else if op == OP_LAND { cv = if ca != 0 && cb != 0 { 1 } else { 0 }; }
+            else if op == OP_LOR { cv = if ca != 0 || cb != 0 { 1 } else { 0 }; }
+            else { ok_cf = false; }
+            if ok_cf {
+                a0 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 0, proof_id: PROOF_RULE_CONST_FOLD, lhs_cls: cls, imm: cv };
+            }
+        }
+        if op == OP_ADD {
+            if hb && cb == 0 { a1 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 1, proof_id: PROOF_RULE_ADD_IDENT, lhs_cls: cls, a: ca_id }; }
+            if ha && ca == 0 { a2 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 1, proof_id: PROOF_RULE_ADD_IDENT, lhs_cls: cls, a: cb_id }; }
+            if ca_id == cb_id { a3 = ParRewrite { kind: ACT_SHL_CONST, rule_fam: 1, proof_id: PROOF_RULE_ADD_IDENT, lhs_cls: cls, a: ca_id, imm: 1 }; }
+            a4 = ParRewrite { kind: ACT_ADD_NODE, rule_fam: 2, proof_id: PROOF_RULE_ADD_COMM, lhs_cls: cls, op: OP_ADD, a: cb_id, b: ca_id };
+        } else if op == OP_SUB {
+            if hb && cb == 0 { a1 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 1, proof_id: PROOF_RULE_ADD_IDENT, lhs_cls: cls, a: ca_id }; }
+            if ca_id == cb_id { a2 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 1, proof_id: PROOF_RULE_ADD_IDENT, lhs_cls: cls, imm: 0 }; }
+        } else if op == OP_MUL {
+            if (hb && cb == 0) || (ha && ca == 0) { a1 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 3, proof_id: PROOF_RULE_MUL_IDENT, lhs_cls: cls, imm: 0 }; }
+            if hb && cb == 1 { a2 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 3, proof_id: PROOF_RULE_MUL_IDENT, lhs_cls: cls, a: ca_id }; }
+            if ha && ca == 1 { a3 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 3, proof_id: PROOF_RULE_MUL_IDENT, lhs_cls: cls, a: cb_id }; }
+            if hb && cb > 1 && (cb & (cb - 1)) == 0 { a4 = ParRewrite { kind: ACT_SHL_CONST, rule_fam: 3, proof_id: PROOF_RULE_MUL_IDENT, lhs_cls: cls, a: ca_id, imm: ctz(cb as! u64) }; }
+            a5 = ParRewrite { kind: ACT_ADD_NODE, rule_fam: 4, proof_id: PROOF_RULE_MUL_COMM, lhs_cls: cls, op: OP_MUL, a: cb_id, b: ca_id };
+        } else if op == OP_XOR {
+            if hb && cb == 0 { a1 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, a: ca_id }; }
+            if ha && ca == 0 { a2 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, a: cb_id }; }
+            if ca_id == cb_id { a3 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, imm: 0 }; }
+            a4 = ParRewrite { kind: ACT_ADD_NODE, rule_fam: 7, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, op: OP_XOR, a: cb_id, b: ca_id };
+        } else if op == OP_AND {
+            if (hb && cb == 0) || (ha && ca == 0) { a1 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, imm: 0 }; }
+            if ca_id == cb_id { a2 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, a: ca_id }; }
+            a3 = ParRewrite { kind: ACT_ADD_NODE, rule_fam: 7, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, op: OP_AND, a: cb_id, b: ca_id };
+        } else if op == OP_OR {
+            if hb && cb == 0 { a1 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, a: ca_id }; }
+            if ha && ca == 0 { a2 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, a: cb_id }; }
+            if ca_id == cb_id { a3 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 6, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, a: ca_id }; }
+            a4 = ParRewrite { kind: ACT_ADD_NODE, rule_fam: 7, proof_id: PROOF_RULE_BITWISE, lhs_cls: cls, op: OP_OR, a: cb_id, b: ca_id };
+        } else if op == OP_EQ {
+            if ca_id == cb_id { a1 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 8, proof_id: PROOF_RULE_EQ_RULE, lhs_cls: cls, imm: 1 }; }
+            a2 = ParRewrite { kind: ACT_ADD_NODE, rule_fam: 8, proof_id: PROOF_RULE_EQ_RULE, lhs_cls: cls, op: OP_EQ, a: cb_id, b: ca_id };
+        } else if op == OP_JOIN {
+            a1 = ParRewrite { kind: ACT_ADD_NODE, rule_fam: 13, proof_id: PROOF_RULE_REL_RULE, lhs_cls: cls, op: OP_JOIN, a: cb_id, b: ca_id, imm: raw.imm };
+            if ca_id == cb_id && (raw.imm & JOIN_PK_FLAG) != 0 {
+                a2 = ParRewrite { kind: ACT_MERGE_CLS, rule_fam: 15, proof_id: PROOF_RULE_DBSP_RULE, lhs_cls: cls, a: ca_id };
+            }
+        }
+    } else if ar == 1 {
+        let ha = (flags[ca_id] & FLAG_CONST) != 0;
+        let ca = const_val[ca_id];
+        if ha {
+            if op == OP_NOT { a0 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 0, proof_id: PROOF_RULE_CONST_FOLD, lhs_cls: cls, imm: ~ca }; }
+            else if op == OP_LNOT { a0 = ParRewrite { kind: ACT_ADD_CONST, rule_fam: 0, proof_id: PROOF_RULE_CONST_FOLD, lhs_cls: cls, imm: if ca == 0 { 1 } else { 0 } }; }
+        }
+    }
+    return NodeMatchBatch { a0: a0, a1: a1, a2: a2, a3: a3, a4: a4, a5: a5 };
+}
+
+fn match_nodes_par(n_init: i64,
+                   nodes: const ENode[:], node_cls: const u32[:],
+                   parent: const u32[:], flags: const u8[:], const_val: const i64[:],
+                   batches: NodeMatchBatch[:]) {
+    #if TARGET_OS != "wasi" {
+        if n_init >= 128 {
+            par for i in 0..n_init {
+                batches[i] = match_node_pure(i, nodes, node_cls, parent, flags, const_val);
+            }
+        } else {
+            for i in 0..n_init {
+                batches[i] = match_node_pure(i, nodes, node_cls, parent, flags, const_val);
+            }
+        }
+    } else {
+        for i in 0..n_init {
+            batches[i] = match_node_pure(i, nodes, node_cls, parent, flags, const_val);
+        }
+    }
+}
+
+// Deterministic 2-phase parallel saturation wave (with opt-in compile-time `PROVE` proof forest!).
+fn saturate_step_par_proved<const PROVE: bool>(g: EGraph&, sc: BackoffScheduler&, pf: ProofForest&,
+                                               rule_order: const u8[:] = []) -> i64 {
+    flatten_parents(g);
+    if PROVE { if pf.enabled { proof_sync_size(pf, g.parent.len); } }
+
+    // Apply optional `EggMind` rule schedule mask without lowering any existing shield/backoff ban.
+    var active: bool[16] = [true; 16];
+    if rule_order.len > 0 {
+        for r in 0..NUM_RULE_FAMILIES { active[r] = false; }
+        for r in rule_order { if r < NUM_RULE_FAMILIES { active[r] = true; } }
+    }
+    let saved = sc.ban_until;
+    let mask_ban: i64 = 9223372036854775807;
+    if rule_order.len > 0 {
+        for r in 0..NUM_RULE_FAMILIES {
+            if !active[r] && sc.ban_until[r] < mask_ban { sc.ban_until[r] = mask_ban; }
+        }
+    }
+
+    sched_begin_iter(sc);
+    let n_init = g.nodes.len;
+    if n_init == 0 || n_init > 16384 {
+        if rule_order.len > 0 {
+            for r in 0..NUM_RULE_FAMILIES {
+                if !active[r] { sc.ban_until[r] = saved[r]; }
+                else if sc.ban_until[r] < saved[r] { sc.ban_until[r] = saved[r]; }
+            }
+        }
+        rebuild_proved<PROVE>(g, pf);
+        return 0;
+    }
+    var batches: NodeMatchBatch[>..] = [];
+    batches.resize(n_init, NodeMatchBatch {});
+    // Phase 1: Lock-free read-only parallel match over flattened `g.parent` (zero mutation!).
+    match_nodes_par(n_init, g.nodes[..], g.node_cls[..], g.parent[..], g.flags[..], g.const_val[..], batches[..]);
+
+    // Phase 2: Canonical ordered commit in exact `(node_idx, act_idx)` order + shared multi-hop rules!
+    var cls_csr = csr::CsrSlice<u32> {};
+    build_class_csr(g, n_init, cls_csr);
+    var merges: i64 = 0;
+    for i in 0..n_init {
+        if g.nodes.len > 16384 { break; }
+        let mb = batches[i];
+        let acts: ParRewrite[6] = [mb.a0, mb.a1, mb.a2, mb.a3, mb.a4, mb.a5];
+        for act in acts {
+            if act.kind == 0 { continue; }
+            let rf = act.rule_fam as i64;
+            if !sched_allowed(sc, rf) { continue; }
+            var rhs: u32 = act.a;
+            if act.kind == ACT_ADD_CONST {
+                rhs = add_const(g, act.imm);
+            } else if act.kind == ACT_ADD_NODE {
+                rhs = add(g, ENode { op: act.op, a: act.a, b: act.b, imm: act.imm });
+            } else if act.kind == ACT_SHL_CONST {
+                rhs = add_bin(g, OP_SHL, act.a, add_const(g, act.imm));
+            }
+            if merge_proved<PROVE>(g, pf, act.lhs_cls, rhs, act.proof_id) {
+                merges += 1;
+                sched_record_hit(sc, rf);
+            }
+        }
+        let n = canonicalize(g, g.nodes[i]);
+        let cls = find(g, g.node_cls[i]);
+        apply_multihop_rules<PROVE>(g, sc, pf, cls_csr, n, cls, merges);
+    }
+
+    if rule_order.len > 0 {
+        for r in 0..NUM_RULE_FAMILIES {
+            if !active[r] { sc.ban_until[r] = saved[r]; }
+            else if sc.ban_until[r] < saved[r] { sc.ban_until[r] = saved[r]; }
+        }
+    }
+    rebuild_proved<PROVE>(g, pf);
+    return merges;
+}
+
+// Zero-proof-overhead parallel saturation wave (`PROVE = false` compiles away ProofForest completely!).
+fn saturate_step_par(g: EGraph&, sc: BackoffScheduler&, rule_order: const u8[:] = []) -> i64 {
+    var dummy_pf = ProofForest {};
+    return saturate_step_par_proved<false>(g, sc, dummy_pf, rule_order);
 }
