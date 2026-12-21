@@ -1551,7 +1551,20 @@ fn par_filter_sum_f64(tbl: const Table&, key_col: i64, thresh: f64, val_col: i64
     counts: i64[64] = [0; 64],
 }
 
+// 4096-byte cache-line-aligned worker-local 256-group accumulator (`<= NATIVE_VALUE_LIMIT`,
+// 4x fewer rescans for G > 64 and single-pass for G <= 256 on native targets!).
+#align(128) struct GroupTile256 {
+    sums:   f64[256] = [0.0; 256],
+    counts: i64[256] = [0; 256],
+}
+
+// AVX2 explicit 8-wide float compare+movemask (used on non-`par` SIMD paths).
 inline fn gt_f32_mask8(p: const f32[:], r: i64, thresh: f32) -> u64 {
+    return vsimd::movemask_f32x8(vsimd::cmplt_f32x8(vsimd::splat_f32x8(thresh), vsimd::load_f32x8(p, r)));
+}
+
+// Pure branchless 8-wide mask for `par for` workers (Clang auto-vectorizes under `simd fn`!).
+pure inline fn gt_f32_mask8_par(p: const f32[:], r: i64, thresh: f32) -> u64 {
     let b0: u64 = if p[r] > thresh { 1 } else { 0 };
     let b1: u64 = if p[r + 1] > thresh { 2 } else { 0 };
     let b2: u64 = if p[r + 2] > thresh { 4 } else { 0 };
@@ -1564,10 +1577,10 @@ inline fn gt_f32_mask8(p: const f32[:], r: i64, thresh: f32) -> u64 {
 }
 
 simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
-                                   vwords: const u64[:], chunks: const ChunkMeta[:],
-                                   rg_lo: i64, rg_hi: i64, ncols: i64,
-                                   pred_col: i64, thresh: f32, t_zone: u64,
-                                   group_col: i64, val_col: i64, g_base: i64) -> GroupTile64 {
+                              vwords: const u64[:], chunks: const ChunkMeta[:],
+                              rg_lo: i64, rg_hi: i64, ncols: i64,
+                              pred_col: i64, thresh: f32, t_zone: u64,
+                              group_col: i64, val_col: i64, g_base: i64) -> GroupTile64 {
     var sums: f64[64] = [0.0; 64];
     var counts: i64[64] = [0; 64];
     for rg_i in rg_lo..rg_hi {
@@ -1583,7 +1596,7 @@ simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: cons
             let p_sl = f32s[p_off..p_off + n];
             var r: i64 = 0;
             while r + 8 <= n {
-                var m = gt_f32_mask8(p_sl, r, thresh);
+                var m = gt_f32_mask8_par(p_sl, r, thresh);
                 while m != 0 {
                     let lane = ctz(m);
                     let idx = r + lane;
@@ -1635,6 +1648,138 @@ inline fn tile64_merge(t: const GroupTile64&, g_base: i64, num_groups: i64,
     }
 }
 
+simd fn worker_groupby_tile256(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
+                               vwords: const u64[:], chunks: const ChunkMeta[:],
+                               rg_lo: i64, rg_hi: i64, ncols: i64,
+                               pred_col: i64, thresh: f32, t_zone: u64,
+                               group_col: i64, val_col: i64, g_base: i64) -> GroupTile256 {
+    var sums: f64[256] = [0.0; 256];
+    var counts: i64[256] = [0; 256];
+    for rg_i in rg_lo..rg_hi {
+        let pc = chunks[rg_i * ncols + pred_col];
+        if !zone_may_match_gt(pc.zone, t_zone) { continue; }
+        let gc = chunks[rg_i * ncols + group_col];
+        let vc = chunks[rg_i * ncols + val_col];
+        let n = pc.len;
+        let p_off = pc.off;
+        let g_off = gc.off;
+        let v_off = vc.off;
+        if !pc.has_null && !gc.has_null && !vc.has_null {
+            let p_sl = f32s[p_off..p_off + n];
+            var r: i64 = 0;
+            while r + 8 <= n {
+                var m = gt_f32_mask8_par(p_sl, r, thresh);
+                while m != 0 {
+                    let lane = ctz(m);
+                    let idx = r + lane;
+                    let g = u32s[g_off + idx] - g_base;
+                    if g >= 0 && g < 256 {
+                        sums[g] += f64s[v_off + idx];
+                        counts[g] += 1;
+                    }
+                    m &= m - 1;
+                }
+                r += 8;
+            }
+            while r < n {
+                if p_sl[r] > thresh {
+                    let g = u32s[g_off + r] - g_base;
+                    if g >= 0 && g < 256 {
+                        sums[g] += f64s[v_off + r];
+                        counts[g] += 1;
+                    }
+                }
+                r += 1;
+            }
+        } else {
+            for r in 0..n {
+                if !valid_at(vwords, pc.valid_off, r) ||
+                   !valid_at(vwords, gc.valid_off, r) ||
+                   !valid_at(vwords, vc.valid_off, r) {
+                    continue;
+                }
+                if f32s[p_off + r] > thresh {
+                    let g = u32s[g_off + r] - g_base;
+                    if g >= 0 && g < 256 {
+                        sums[g] += f64s[v_off + r];
+                        counts[g] += 1;
+                    }
+                }
+            }
+        }
+    }
+    return GroupTile256 { sums: sums, counts: counts };
+}
+
+inline fn tile256_merge(t: const GroupTile256&, g_base: i64, num_groups: i64,
+                        out_sums: f64[>..]&, out_counts: i64[>..]&) {
+    let lim = min(256, num_groups - g_base);
+    for g in 0..lim {
+        out_sums[g_base + g] += t.sums[g];
+        out_counts[g_base + g] += t.counts[g];
+    }
+}
+
+simd fn direct_groupby_single(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
+                              vwords: const u64[:], chunks: const ChunkMeta[:],
+                              nrg: i64, ncols: i64, pred_col: i64, thresh: f32, t_zone: u64,
+                              group_col: i64, num_groups: i64, val_col: i64,
+                              out_sums: f64[:], out_counts: i64[:]) {
+    for rg_i in 0..nrg {
+        let pc = chunks[rg_i * ncols + pred_col];
+        if !zone_may_match_gt(pc.zone, t_zone) { continue; }
+        let gc = chunks[rg_i * ncols + group_col];
+        let vc = chunks[rg_i * ncols + val_col];
+        let n = pc.len;
+        let p_off = pc.off;
+        let g_off = gc.off;
+        let v_off = vc.off;
+        if !pc.has_null && !gc.has_null && !vc.has_null {
+            let p_sl = f32s[p_off..p_off + n];
+            var r: i64 = 0;
+            while r + 8 <= n {
+                var m = gt_f32_mask8(p_sl, r, thresh);
+                while m != 0 {
+                    let lane = ctz(m);
+                    let idx = r + lane;
+                    let g = u32s[g_off + idx] as i64;
+                    if g >= 0 && g < num_groups {
+                        out_sums[g] += f64s[v_off + idx];
+                        out_counts[g] += 1;
+                    }
+                    m &= m - 1;
+                }
+                r += 8;
+            }
+            while r < n {
+                if p_sl[r] > thresh {
+                    let g = u32s[g_off + r] as i64;
+                    if g >= 0 && g < num_groups {
+                        out_sums[g] += f64s[v_off + r];
+                        out_counts[g] += 1;
+                    }
+                }
+                r += 1;
+            }
+        } else {
+            for r in 0..n {
+                if !valid_at(vwords, pc.valid_off, r) ||
+                   !valid_at(vwords, gc.valid_off, r) ||
+                   !valid_at(vwords, vc.valid_off, r) {
+                    continue;
+                }
+                if f32s[p_off + r] > thresh {
+                    let g = u32s[g_off + r] as i64;
+                    if g >= 0 && g < num_groups {
+                        out_sums[g] += f64s[v_off + r];
+                        out_counts[g] += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn par_filter_groupby_inner(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
                             vwords: const u64[:], chunks: const ChunkMeta[:],
                             nrg: i64, ncols: i64, pred_col: i64, thresh: f32,
@@ -1644,22 +1789,64 @@ fn par_filter_groupby_inner(f32s: const f32[:], u32s: const u32[:], f64s: const 
     let t_zone = f32_to_zone_u64(thresh);
     let hw = max(hardware_threads(), 1);
     let nw = min(hw, nrg);
-    var partials: GroupTile64[>..] = [];
-    partials.resize(nw, GroupTile64 {});
-    var g_base: i64 = 0;
-    while g_base < num_groups {
+    if nw == 1 {
+        direct_groupby_single(f32s, u32s, f64s, vwords, chunks, nrg, ncols,
+                              pred_col, thresh, t_zone, group_col, num_groups, val_col,
+                              out_sums[..], out_counts[..]);
+        return;
+    }
+    if num_groups <= 64 {
+        var partials: GroupTile64[>..] = [];
+        partials.resize(nw, GroupTile64 {});
         par for wi in 0..nw {
             let lo = (wi * nrg) / nw;
             let hi = ((wi + 1) * nrg) / nw;
             partials[wi] = worker_groupby_tile64(
                 f32s, u32s, f64s, vwords, chunks,
                 lo, hi, ncols, pred_col, thresh, t_zone,
-                group_col, val_col, g_base);
+                group_col, val_col, 0);
         }
         for wi in 0..nw {
-            tile64_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
+            tile64_merge(partials[wi], 0, num_groups, out_sums, out_counts);
         }
-        g_base += 64;
+        return;
+    }
+    #if TARGET_OS != "wasi" {
+        var partials: GroupTile256[>..] = [];
+        partials.resize(nw, GroupTile256 {});
+        var g_base: i64 = 0;
+        while g_base < num_groups {
+            par for wi in 0..nw {
+                let lo = (wi * nrg) / nw;
+                let hi = ((wi + 1) * nrg) / nw;
+                partials[wi] = worker_groupby_tile256(
+                    f32s, u32s, f64s, vwords, chunks,
+                    lo, hi, ncols, pred_col, thresh, t_zone,
+                    group_col, val_col, g_base);
+            }
+            for wi in 0..nw {
+                tile256_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
+            }
+            g_base += 256;
+        }
+        return;
+    }
+    var partials64: GroupTile64[>..] = [];
+    partials64.resize(nw, GroupTile64 {});
+    var g_base64: i64 = 0;
+    while g_base64 < num_groups {
+        par for wi in 0..nw {
+            let lo = (wi * nrg) / nw;
+            let hi = ((wi + 1) * nrg) / nw;
+            partials64[wi] = worker_groupby_tile64(
+                f32s, u32s, f64s, vwords, chunks,
+                lo, hi, ncols, pred_col, thresh, t_zone,
+                group_col, val_col, g_base64);
+        }
+        for wi in 0..nw {
+            tile64_merge(partials64[wi], g_base64, num_groups, out_sums, out_counts);
+        }
+        g_base64 += 64;
     }
 }
 
@@ -1898,29 +2085,107 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
     return result;
 }
 
+inline fn topk_f64_worse(va: f64, ra: i64, vb: f64, rb: i64) -> bool {
+    if va != vb { return va < vb; }
+    return ra > rb;
+}
+
+inline fn topk_f64_sift_down(h_vals: f64[:], h_rows: i64[:], n: i64, i0: i64) {
+    var i = i0;
+    loop {
+        let l = i * 2 + 1;
+        if l >= n { break; }
+        let r = l + 1;
+        var best = l;
+        if r < n && topk_f64_worse(h_vals[r], h_rows[r], h_vals[l], h_rows[l]) {
+            best = r;
+        }
+        if !topk_f64_worse(h_vals[best], h_rows[best], h_vals[i], h_rows[i]) { break; }
+        let tv = h_vals[i]; h_vals[i] = h_vals[best]; h_vals[best] = tv;
+        let tr = h_rows[i]; h_rows[i] = h_rows[best]; h_rows[best] = tr;
+        i = best;
+    }
+}
+
+// Stage 43B: Streaming `O(k)` min-heap + ZoneMap skip (0 `O(N)` temp arrays!).
 fn topk_rows_f64(tbl: const Table&, col: i64, k: i64, idx_out: i64[>..]&) {
     idx_out.clear();
-    if k <= 0 { return; }
-    var valid_vals: f64[>..] = [];
-    var valid_rows: i64[>..] = [];
+    if k <= 0 || tbl.rg_rows.len == 0 { return; }
     let ncols = tbl.schema.len;
+    if col < 0 || col >= ncols { return; }
+    var h_vals: f64[>..] = [];
+    var h_rows: i64[>..] = [];
     var row_base: i64 = 0;
     for rgi in 0..tbl.rg_rows.len {
         let c = tbl.chunks[rgi * ncols + col];
-        for i in 0..c.len {
-            if chunk_is_valid(tbl, c, i) {
+        if c.zone.non_null_count == 0 {
+            row_base += c.len;
+            continue;
+        }
+        // Monotonic row indices guarantee any later row with x == h_vals[0] has a larger row id and loses tie-break!
+        if h_vals.len == k && !zone_may_match_gt(c.zone, f64_to_zone_u64(h_vals[0])) {
+            row_base += c.len;
+            continue;
+        }
+        if !c.has_null {
+            let off = c.off;
+            for i in 0..c.len {
+                let x = tbl.f64s[off + i];
+                if x != x { continue; }
+                let row = row_base + i;
+                if h_vals.len < k {
+                    var j = h_vals.len;
+                    h_vals.push(x);
+                    h_rows.push(row);
+                    while j > 0 {
+                        let p = (j - 1) >> 1;
+                        if !topk_f64_worse(h_vals[j], h_rows[j], h_vals[p], h_rows[p]) { break; }
+                        let tv = h_vals[j]; h_vals[j] = h_vals[p]; h_vals[p] = tv;
+                        let tr = h_rows[j]; h_rows[j] = h_rows[p]; h_rows[p] = tr;
+                        j = p;
+                    }
+                } else if x > h_vals[0] {
+                    h_vals[0] = x;
+                    h_rows[0] = row;
+                    topk_f64_sift_down(h_vals[..], h_rows[..], k, 0);
+                }
+            }
+        } else {
+            for i in 0..c.len {
+                if !chunk_is_valid(tbl, c, i) { continue; }
                 let x = tbl.f64s[c.off + i];
-                if x == x {
-                    valid_vals.push(x);
-                    valid_rows.push(row_base + i);
+                if x != x { continue; }
+                let row = row_base + i;
+                if h_vals.len < k {
+                    var j = h_vals.len;
+                    h_vals.push(x);
+                    h_rows.push(row);
+                    while j > 0 {
+                        let p = (j - 1) >> 1;
+                        if !topk_f64_worse(h_vals[j], h_rows[j], h_vals[p], h_rows[p]) { break; }
+                        let tv = h_vals[j]; h_vals[j] = h_vals[p]; h_vals[p] = tv;
+                        let tr = h_rows[j]; h_rows[j] = h_rows[p]; h_rows[p] = tr;
+                        j = p;
+                    }
+                } else if x > h_vals[0] {
+                    h_vals[0] = x;
+                    h_rows[0] = row;
+                    topk_f64_sift_down(h_vals[..], h_rows[..], k, 0);
                 }
             }
         }
         row_base += c.len;
     }
-    var local_idx: i64[>..] = [];
-    sort_simd::argtopk_desc(valid_vals[..], k, local_idx);
-    for j in local_idx { idx_out.push(valid_rows[j]); }
+    let m = h_rows.len;
+    if m == 0 { return; }
+    var sz = m;
+    while sz > 1 {
+        sz -= 1;
+        let tv = h_vals[0]; h_vals[0] = h_vals[sz]; h_vals[sz] = tv;
+        let tr = h_rows[0]; h_rows[0] = h_rows[sz]; h_rows[sz] = tr;
+        topk_f64_sift_down(h_vals[..], h_rows[..], sz, 0);
+    }
+    for j in 0..m { idx_out.push(h_rows[j]); }
 }
 
 // 128-byte aligned SoA 2,048-row morsel table (`GS_ASSUME_ALIGNED(..., 128)` emitted automatically).
@@ -1958,8 +2223,8 @@ fn append_soa_morsel(st: SoaMorselTable&, grps: const u32[:], metrics: const f32
 }
 
 simd fn worker_soa_groupby_tile64(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
-                                       zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
-                                       m_lo: i64, m_hi: i64, thresh: f32, t_zone: u64, g_base: i64) -> GroupTile64 {
+                                  zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
+                                  m_lo: i64, m_hi: i64, thresh: f32, t_zone: u64, g_base: i64) -> GroupTile64 {
     var sums: f64[64] = [0.0; 64];
     var counts: i64[64] = [0; 64];
     for mi in m_lo..m_hi {
@@ -1969,7 +2234,7 @@ simd fn worker_soa_groupby_tile64(grps: const u32[:], metrics: const f32[:], val
         let m_sl = metrics[s0..s0 + n];
         var r: i64 = 0;
         while r + 8 <= n {
-            var m = gt_f32_mask8(m_sl, r, thresh);
+            var m = gt_f32_mask8_par(m_sl, r, thresh);
             while m != 0 {
                 let lane = ctz(m);
                 let idx = s0 + r + lane;
@@ -1996,6 +2261,82 @@ simd fn worker_soa_groupby_tile64(grps: const u32[:], metrics: const f32[:], val
     return GroupTile64 { sums: sums, counts: counts };
 }
 
+simd fn worker_soa_groupby_tile256(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
+                                   zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
+                                   m_lo: i64, m_hi: i64, thresh: f32, t_zone: u64, g_base: i64) -> GroupTile256 {
+    var sums: f64[256] = [0.0; 256];
+    var counts: i64[256] = [0; 256];
+    for mi in m_lo..m_hi {
+        if !zone_may_match_gt(zones[mi], t_zone) { continue; }
+        let s0 = starts[mi];
+        let n = lens[mi];
+        let m_sl = metrics[s0..s0 + n];
+        var r: i64 = 0;
+        while r + 8 <= n {
+            var m = gt_f32_mask8_par(m_sl, r, thresh);
+            while m != 0 {
+                let lane = ctz(m);
+                let idx = s0 + r + lane;
+                let g = grps[idx] - g_base;
+                if g >= 0 && g < 256 {
+                    sums[g] += vals[idx];
+                    counts[g] += 1;
+                }
+                m &= m - 1;
+            }
+            r += 8;
+        }
+        while r < n {
+            if m_sl[r] > thresh {
+                let g = grps[s0 + r] - g_base;
+                if g >= 0 && g < 256 {
+                    sums[g] += vals[s0 + r];
+                    counts[g] += 1;
+                }
+            }
+            r += 1;
+        }
+    }
+    return GroupTile256 { sums: sums, counts: counts };
+}
+
+simd fn direct_soa_groupby_single(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
+                                  zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
+                                  thresh: f32, t_zone: u64, num_groups: i64,
+                                  out_sums: f64[:], out_counts: i64[:]) {
+    for mi in 0..zones.len {
+        if !zone_may_match_gt(zones[mi], t_zone) { continue; }
+        let s0 = starts[mi];
+        let n = lens[mi];
+        let m_sl = metrics[s0..s0 + n];
+        var r: i64 = 0;
+        while r + 8 <= n {
+            var m = gt_f32_mask8(m_sl, r, thresh);
+            while m != 0 {
+                let lane = ctz(m);
+                let idx = s0 + r + lane;
+                let g = grps[idx] as i64;
+                if g >= 0 && g < num_groups {
+                    out_sums[g] += vals[idx];
+                    out_counts[g] += 1;
+                }
+                m &= m - 1;
+            }
+            r += 8;
+        }
+        while r < n {
+            if m_sl[r] > thresh {
+                let g = grps[s0 + r] as i64;
+                if g >= 0 && g < num_groups {
+                    out_sums[g] += vals[s0 + r];
+                    out_counts[g] += 1;
+                }
+            }
+            r += 1;
+        }
+    }
+}
+
 fn par_soa_groupby_inner(grps: const u32[:], metrics: const f32[:], vals: const f64[:],
                          zones: const ZoneMap[:], starts: const i64[:], lens: const i64[:],
                          thresh: f32, num_groups: i64, out_sums: f64[>..]&, out_counts: i64[>..]&) {
@@ -2004,20 +2345,57 @@ fn par_soa_groupby_inner(grps: const u32[:], metrics: const f32[:], vals: const 
     let t_zone = f32_to_zone_u64(thresh);
     let hw = max(hardware_threads(), 1);
     let nw = min(hw, nm);
-    var partials: GroupTile64[>..] = [];
-    partials.resize(nw, GroupTile64 {});
-    var g_base: i64 = 0;
-    while g_base < num_groups {
+    if nw == 1 {
+        direct_soa_groupby_single(grps, metrics, vals, zones, starts, lens, thresh, t_zone, num_groups,
+                                  out_sums[..], out_counts[..]);
+        return;
+    }
+    if num_groups <= 64 {
+        var partials: GroupTile64[>..] = [];
+        partials.resize(nw, GroupTile64 {});
         par for wi in 0..nw {
             let lo = (wi * nm) / nw;
             let hi = ((wi + 1) * nm) / nw;
             partials[wi] = worker_soa_groupby_tile64(grps, metrics, vals, zones, starts, lens,
-                                                     lo, hi, thresh, t_zone, g_base);
+                                                     lo, hi, thresh, t_zone, 0);
         }
         for wi in 0..nw {
-            tile64_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
+            tile64_merge(partials[wi], 0, num_groups, out_sums, out_counts);
         }
-        g_base += 64;
+        return;
+    }
+    #if TARGET_OS != "wasi" {
+        var partials: GroupTile256[>..] = [];
+        partials.resize(nw, GroupTile256 {});
+        var g_base: i64 = 0;
+        while g_base < num_groups {
+            par for wi in 0..nw {
+                let lo = (wi * nm) / nw;
+                let hi = ((wi + 1) * nm) / nw;
+                partials[wi] = worker_soa_groupby_tile256(grps, metrics, vals, zones, starts, lens,
+                                                          lo, hi, thresh, t_zone, g_base);
+            }
+            for wi in 0..nw {
+                tile256_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
+            }
+            g_base += 256;
+        }
+        return;
+    }
+    var partials64: GroupTile64[>..] = [];
+    partials64.resize(nw, GroupTile64 {});
+    var g_base64: i64 = 0;
+    while g_base64 < num_groups {
+        par for wi in 0..nw {
+            let lo = (wi * nm) / nw;
+            let hi = ((wi + 1) * nm) / nw;
+            partials64[wi] = worker_soa_groupby_tile64(grps, metrics, vals, zones, starts, lens,
+                                                       lo, hi, thresh, t_zone, g_base64);
+        }
+        for wi in 0..nw {
+            tile64_merge(partials64[wi], g_base64, num_groups, out_sums, out_counts);
+        }
+        g_base64 += 64;
     }
 }
 
@@ -2091,13 +2469,49 @@ fn table_apply_wal_op(tbl: Table&, op: u8, table_id: u8, lsn: u64,
            tbl.schema[2].col_type != ColType.F64 {
             return false;
         }
-        let g: u32[1] = [binary::u32le(val, 0)];
-        let m: f32[1] = [binary::f32_of_bits(binary::u32le(val, 4))];
-        let v: f64[1] = [binary::f64_of_bits(binary::u64le(val, 8))];
-        push_rg_header(tbl, 1);
-        append_u32_chunk(tbl, g[..]);
-        append_f32_chunk(tbl, m[..]);
-        append_f64_chunk(tbl, v[..]);
+        let g = binary::u32le(val, 0);
+        let m = binary::f32_of_bits(binary::u32le(val, 4));
+        let v = binary::f64_of_bits(binary::u64le(val, 8));
+        // Stage 43B: 2,048-row Tail-RG Coalescing (immediate `total_rows` visibility, 49 full RGs per 100k ops!).
+        var coalesced = false;
+        if tbl.rg_rows.len > 0 {
+            let last_rg = tbl.rg_rows.len - 1;
+            let base = last_rg * 3;
+            if tbl.rg_rows[last_rg] < RG_ROWS && tbl.chunks.len == base + 3 {
+                let c0 = tbl.chunks[base];
+                let c1 = tbl.chunks[base + 1];
+                let c2 = tbl.chunks[base + 2];
+                if !c0.has_null && !c1.has_null && !c2.has_null &&
+                   c0.codec == Codec.Plain && c1.codec == Codec.Plain && c2.codec == Codec.Plain &&
+                   c0.off + c0.len == tbl.u32s.len &&
+                   c1.off + c1.len == tbl.f32s.len &&
+                   c2.off + c2.len == tbl.f64s.len {
+                    tbl.u32s.push(g);
+                    tbl.f32s.push(m);
+                    tbl.f64s.push(v);
+                    tbl.chunks[base].len += 1;
+                    zone_update(tbl.chunks[base].zone, g);
+                    tbl.chunks[base + 1].len += 1;
+                    if m != m { tbl.chunks[base + 1].zone.has_nan = true; }
+                    else { zone_update(tbl.chunks[base + 1].zone, f32_to_zone_u64(m)); }
+                    tbl.chunks[base + 2].len += 1;
+                    if v != v { tbl.chunks[base + 2].zone.has_nan = true; }
+                    else { zone_update(tbl.chunks[base + 2].zone, f64_to_zone_u64(v)); }
+                    tbl.rg_rows[last_rg] += 1;
+                    tbl.total_rows += 1;
+                    coalesced = true;
+                }
+            }
+        }
+        if !coalesced {
+            let ga: u32[1] = [g];
+            let ma: f32[1] = [m];
+            let va: f64[1] = [v];
+            push_rg_header(tbl, 1);
+            append_u32_chunk(tbl, ga[..]);
+            append_f32_chunk(tbl, ma[..]);
+            append_f64_chunk(tbl, va[..]);
+        }
         if lsn > tbl.read_lsn { tbl.read_lsn = lsn; }
         return true;
     }

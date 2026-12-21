@@ -429,12 +429,11 @@ fn kv_compact_arena(kv: GforkKV&) -> i64 {
     return if old_len > kv.arena.len { old_len - kv.arena.len } else { 0 };
 }
 
-fn kv_upsert_mem(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:],
-                 lsn: u64, commit_ts: u64, is_del: bool, emit_event: bool = true) -> i64 {
+fn kv_upsert_mem_hinted(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:],
+                        lsn: u64, commit_ts: u64, is_del: bool, h: u64, emit_event: bool = true) -> i64 {
     if (kv.tab_used + 1) * 10 >= kv.tab_cap * 7 {
         kv_rehash(kv, kv.tab_cap * 2);
     }
-    let h = kv_hash64(key);
     let mask = kv.tab_mask;
     var slot = (h as! i64) & mask;
     var found_slot: i64 = -1;
@@ -498,6 +497,11 @@ fn kv_upsert_mem(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:]
         let _ = kv_compact_arena(kv);
     }
     return ei;
+}
+
+fn kv_upsert_mem(kv: GforkKV&, shard_id: i64, key: const u8[:], val: const u8[:],
+                 lsn: u64, commit_ts: u64, is_del: bool, emit_event: bool = true) -> i64 {
+    return kv_upsert_mem_hinted(kv, shard_id, key, val, lsn, commit_ts, is_del, kv_hash64(key), emit_event);
 }
 
 // Shared helper for rebuilding in-memory KV state from Hot + Cold segments (skips internal tables >= 61).
@@ -691,8 +695,9 @@ fn kv_merkle_record(kv: GforkKV&, mlog: merkle_log::MerkleLog&, lsn: u64,
 
 fn kv_put<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
              key: const u8[:], val: const u8[:]) -> u64, bool {
-    let sid = kv_shard_of(key, kv.cfg.n_shards);
-    let existing = kv_find_slot(kv, key, kv_hash64(key));
+    let h = kv_hash64(key);
+    let sid = if kv.cfg.n_shards <= 1 { 0 } else { (h % (kv.cfg.n_shards as! u64)) as i64 };
+    let existing = kv_find_slot(kv, key, h);
     if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 {
         return 0, false;
     }
@@ -715,7 +720,7 @@ fn kv_put<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     }
     kv.lamport_ts += 1;
     let cts = kv.lamport_ts;
-    let _ = kv_upsert_mem(kv, sid, key, val, lsn, cts, false);
+    let _ = kv_upsert_mem_hinted(kv, sid, key, val, lsn, cts, false, h);
     kv.hdrs[sid].shard_lsn = lsn;
     kv.hdrs[sid].commit_ts = cts;
     kv.hdrs[sid].puts += 1;
@@ -789,29 +794,33 @@ fn kv_del_merkle<D>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: merkle_log
     return lsn, true;
 }
 
-// Single-node crash-atomic multi-key WAL commit (one `GforkCore` batch, all-or-nothing!).
-fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
-                      batch: const KvBatch&) -> u64, bool {
-    if batch.ops.len == 0 { return 0, false; }
-    let blen = batch.buf.len;
-    for op in batch.ops {
+// Stage 43B: Zero-copy crash-atomic multi-key WAL commit directly from caller's `buf` + `ops` view
+// (0 intermediate `KvBatch.buf` memcpy — used directly by `gfork_wire` pipelined `OP_SET`!).
+fn kv_batch_commit_view<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                           buf: const u8[:], ops: const KvBatchOp[:]) -> u64, bool {
+    if ops.len == 0 { return 0, false; }
+    let blen = buf.len;
+    var op_hashes: u64[>..] = [];
+    for op in ops {
         if op.key_off < 0 || op.key_len < 0 || op.key_off > blen - op.key_len { return 0, false; }
         if !op.is_del && (op.val_off < 0 || op.val_len < 0 || op.val_off > blen - op.val_len) { return 0, false; }
-        let k = batch.buf[op.key_off..op.key_off + op.key_len];
-        let existing = kv_find_slot(kv, k, kv_hash64(k));
+        let k = buf[op.key_off..op.key_off + op.key_len];
+        let h = kv_hash64(k);
+        op_hashes.push(h);
+        let existing = kv_find_slot(kv, k, h);
         if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
     }
     let cts = kv.lamport_ts + 1;
     var applied_lsns: u64[>..] = [];
     var last_lsn: u64 = 0;
     if kv.cfg.durability == Durability.Volatile {
-        for _ in 0..batch.ops.len {
+        for _ in 0..ops.len {
             kv.global_lsn += 1;
             applied_lsns.push(kv.global_lsn);
             last_lsn = kv.global_lsn;
         }
     } else {
-        if batch.ops.len > gfork_core::WORKER_RING_CAP || core.n_workers <= 0 ||
+        if ops.len > gfork_core::WORKER_RING_CAP || core.n_workers <= 0 ||
            core.w_heads.len < core.n_workers || core.w_tails.len < core.n_workers {
             return 0, false;
         }
@@ -822,7 +831,7 @@ fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: si
         let max_rec = gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR;
         var cur_used = gfork_core::WAL_PAGE_HDR;
         var needed_bytes: i64 = 0;
-        for op in batch.ops {
+        for op in ops {
             let vlen = if op.is_del { 0 } else { op.val_len };
             let fbytes = gfork_core::WAL_REC_HDR + op.key_len + vlen;
             if op.key_len > 65535 || fbytes > max_rec {
@@ -854,10 +863,12 @@ fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: si
             }
             if (core.wal_tail_off as i64) + needed_bytes > wal_cap { return 0, false; }
         }
-        for op in batch.ops {
-            let k = batch.buf[op.key_off..op.key_off + op.key_len];
-            let v = if op.is_del { "" } else { batch.buf[op.val_off..op.val_off + op.val_len] };
-            let tid = kv_table_id(kv_shard_of(k, kv.cfg.n_shards));
+        for oi in 0..ops.len {
+            let op = ops[oi];
+            let k = buf[op.key_off..op.key_off + op.key_len];
+            let v = if op.is_del { "" } else { buf[op.val_off..op.val_off + op.val_len] };
+            let sid = if kv.cfg.n_shards <= 1 { 0 } else { (op_hashes[oi] % (kv.cfg.n_shards as! u64)) as i64 };
+            let tid = kv_table_id(sid);
             let enq_ok = if op.is_del {
                 gfork_core::enqueue_del(core, 0, tid, k, cts)
             } else {
@@ -869,26 +880,33 @@ fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: si
             }
         }
         let cr = gfork_core::commit_batch(core, dev, s);
-        if !cr.ok || cr.count != batch.ops.len { return 0, false; }
+        if !cr.ok || cr.count != ops.len { return 0, false; }
         if cr.last_lsn > kv.global_lsn { kv.global_lsn = cr.last_lsn; }
         last_lsn = cr.last_lsn;
-        for oi in 0..batch.ops.len {
+        for oi in 0..ops.len {
             applied_lsns.push(cr.first_lsn + (oi as u64));
         }
     }
     kv.lamport_ts = cts;
-    for oi in 0..batch.ops.len {
-        let op = batch.ops[oi];
-        let k = batch.buf[op.key_off..op.key_off + op.key_len];
-        let v = if op.is_del { "" } else { batch.buf[op.val_off..op.val_off + op.val_len] };
-        let sid = kv_shard_of(k, kv.cfg.n_shards);
+    for oi in 0..ops.len {
+        let op = ops[oi];
+        let k = buf[op.key_off..op.key_off + op.key_len];
+        let v = if op.is_del { "" } else { buf[op.val_off..op.val_off + op.val_len] };
+        let h = op_hashes[oi];
+        let sid = if kv.cfg.n_shards <= 1 { 0 } else { (h % (kv.cfg.n_shards as! u64)) as i64 };
         let lsn = applied_lsns[oi];
-        let _ = kv_upsert_mem(kv, sid, k, v, lsn, cts, op.is_del);
+        let _ = kv_upsert_mem_hinted(kv, sid, k, v, lsn, cts, op.is_del, h);
         kv.hdrs[sid].shard_lsn = lsn;
         kv.hdrs[sid].commit_ts = cts;
         kv.hdrs[sid].puts += 1;
     }
     return last_lsn, true;
+}
+
+// Single-node crash-atomic multi-key WAL commit (one `GforkCore` batch, all-or-nothing!).
+fn kv_batch_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                      batch: const KvBatch&) -> u64, bool {
+    return kv_batch_commit_view(kv, core, dev, s, batch.buf[..], batch.ops[..]);
 }
 
 // Atomic delete + post-commit RAM scrub across BOTH `kv.arena` and `core.kv_arena`:
@@ -1184,10 +1202,20 @@ fn kv_scan_range(kv: const GforkKV&, start_key: const u8[:], end_key: const u8[:
 // Pattern Pub/Sub, Durable `_cursors/<group>`, `_dlq/<group>/<lsn>`, `_idem/<key>`
 // ============================================================================
 
+// Stage 43B (`CP-103`): O(log E + K) binary search over monotonic `ev_lsn` ring (replaces O(E) scan!).
 fn kv_watch_pattern(kv: const GforkKV&, pattern: const u8[:], from_lsn: u64, out_ents: i64[>..]&) {
     out_ents.clear();
-    for i in 0..kv.ev_lsn.len {
-        if kv.ev_lsn[i] <= from_lsn { continue; }
+    let n = kv.ev_lsn.len;
+    if n == 0 { return; }
+    var lo: i64 = 0;
+    var hi: i64 = n;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let le = kv.ev_lsn[mid] <= from_lsn;
+        lo = select(le, mid + 1, lo);
+        hi = select(le, hi, mid);
+    }
+    for i in lo..n {
         let ei = kv.ev_ent[i];
         if kv_match_pattern(pattern, entry_key(kv, ei)) {
             out_ents.push(ei);

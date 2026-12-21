@@ -290,6 +290,82 @@ fn learner_push_tcp(conn: i64, req_id: u32, cw: ilp::CreditWindow&, rope: ilp::D
     return true, rlsn;
 }
 
+// Stage 43B: Pipelined N-in-flight `CreditWindow`-paced primary -> learner WAL push (eliminates 1-RTT lockstep!).
+root struct WalPushPipeline {
+    in_flight_rids: u32[>..] = [],
+    rx_buf:         u8[>..]  = [],
+    last_acked_lsn: u64      = 0,
+    submitted:      i64      = 0,
+    acked:          i64      = 0,
+}
+
+fn push_pipe_init(p: WalPushPipeline&) {
+    p.in_flight_rids.clear();
+    p.rx_buf.clear();
+    p.last_acked_lsn = 0;
+    p.submitted = 0;
+    p.acked = 0;
+}
+
+// Submits one `OP_WAL_PUSH` frame without blocking for its ACK (up to `cw.max_in_flight` in flight!).
+fn push_pipe_submit(p: WalPushPipeline&, conn: i64, req_id: u32,
+                    cw: ilp::CreditWindow&, rope: ilp::DbrRope&,
+                    base_lsn: u64, start_pos: i64, raw_frames: const u8[:],
+                    timeout_ms: i64 = 3000) -> bool {
+    if raw_frames.len == 0 || 16 + raw_frames.len > gfork_wire::MAX_WIRE_VAL { return false; }
+    let dec = ilp::credit_decide(cw, ilp::OverflowPolicy.BlockCredit, rope, "/wal_push", false, req_id);
+    if dec != ilp::PushDecision.Admitted { return false; }
+    var val: u8[>..] = [];
+    binary::write_u64le(val, base_lsn);
+    binary::write_u64le(val, start_pos as! u64);
+    val.append(raw_frames);
+    var tx: u8[>..] = [];
+    gfork_wire::encode_req(gfork_wire::OP_WAL_PUSH, req_id, "", val[..], tx);
+    if !tcp::send(conn, tx[..], timeout_ms) {
+        let _ = ilp::credit_release_rope(cw, rope, 1);
+        return false;
+    }
+    p.in_flight_rids.push(req_id);
+    p.submitted += 1;
+    return true;
+}
+
+// Drains `want_acks` (or all in-flight if `want_acks <= 0`) ACKs from `conn`, releasing credits strictly in order!
+fn push_pipe_drain_acks(p: WalPushPipeline&, conn: i64,
+                        cw: ilp::CreditWindow&, rope: ilp::DbrRope&,
+                        want_acks: i64 = 0, timeout_ms: i64 = 3000) -> i64, bool {
+    let target = if want_acks <= 0 || want_acks > p.in_flight_rids.len { p.in_flight_rids.len } else { want_acks };
+    if target == 0 { return 0, true; }
+    var got: i64 = 0;
+    var status: u8 = 0; var rid: u32 = 0; var rlsn: u64 = 0; var voff: i64 = 0; var vlen: i64 = 0;
+    while got < target {
+        var pos: i64 = 0;
+        var decoded = false;
+        if p.rx_buf.len >= gfork_wire::RESP_HDR_BYTES {
+            decoded = gfork_wire::decode_resp(p.rx_buf[..], pos, status, rid, rlsn, voff, vlen);
+        }
+        if !decoded {
+            let n = tcp::recv(conn, p.rx_buf, timeout_ms);
+            if n <= 0 || p.rx_buf.len > gfork_wire::MAX_RX_BUF { return got, false; }
+            if p.rx_buf.len >= 2 && (p.rx_buf[0] != 0x4B || p.rx_buf[1] != 0x47) { return got, false; }
+            continue;
+        }
+        let rem = p.rx_buf.len - pos;
+        if rem > 0 { copy_from(p.rx_buf[..rem], p.rx_buf[pos..pos + rem]); }
+        p.rx_buf.pop_n(pos);
+        let expect_rid = p.in_flight_rids[0];
+        let rrem = p.in_flight_rids.len - 1;
+        for i in 0..rrem { p.in_flight_rids[i] = p.in_flight_rids[i + 1]; }
+        let _ = p.in_flight_rids.pop();
+        let _ = ilp::credit_release_rope(cw, rope, 1);
+        if rid != expect_rid || status != gfork_wire::ST_OK { return got, false; }
+        if rlsn > p.last_acked_lsn { p.last_acked_lsn = rlsn; }
+        p.acked += 1;
+        got += 1;
+    }
+    return got, true;
+}
+
 // Learner-side handler for `gfork_wire::OP_WAL_PUSH` (val = `[base_lsn:8][start_pos:8][raw_wal_frames]`).
 fn learner_handle_wal_push<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
                               dev: D&, s: sim::Sim&, req_id: u32, val: const u8[:], tx: u8[>..]&) -> bool {
@@ -412,29 +488,23 @@ fn learner_pack_shared_chunk(raw: const u8[:], base_lsn: u64, start_pos: i64) ->
     return gfork_core::pack_shared_wal_delta(raw, base_lsn, start_pos);
 }
 
-// Generic `linear SharedPage<u8>` WAL delta consumer delegating to `learner_apply_wal_chunk_with<F>`.
+// Generic zero-copy `linear SharedPage<u8>` WAL delta consumer delegating to `learner_apply_wal_chunk_with<F>`.
 fn learner_apply_shared_page_with<F>(lr: WalLearner&,
                                      page: linear SharedPage<u8>) -> LearnerPullStatus, i64 {
     defer shared_release(page);
-    let nbytes = shared_bytes(page);
+    let view = shared_view(page);
+    let nbytes = view.len;
     if nbytes < SHARED_WAL_HDR_BYTES { return LearnerPullStatus.CrcErr, 0; }
-    var hdr: u8[28] = [0; 28];
-    if !shared_read_bytes(page, 0, hdr[..]) { return LearnerPullStatus.IoErr, 0; }
-    if binary::u32le(hdr[..], 0) != gfork_core::SHARED_WAL_MAGIC { return LearnerPullStatus.CrcErr, 0; }
-    let base_lsn = binary::u64le(hdr[..], 4);
-    let start_u  = binary::u64le(hdr[..], 12);
-    let pay_u    = binary::u64le(hdr[..], 20);
+    if binary::u32le(view, 0) != gfork_core::SHARED_WAL_MAGIC { return LearnerPullStatus.CrcErr, 0; }
+    let base_lsn = binary::u64le(view, 4);
+    let start_u  = binary::u64le(view, 12);
+    let pay_u    = binary::u64le(view, 20);
     if start_u > 0x7FFFFFFFFFFFFFFF || pay_u == 0 || pay_u > ((nbytes - SHARED_WAL_HDR_BYTES) as! u64) {
         return LearnerPullStatus.CrcErr, 0;
     }
     let start_pos = start_u as! i64;
     let pay_len   = pay_u as! i64;
-    var chunk: u8[>..] = [];
-    chunk.resize(pay_len, 0);
-    if !shared_read_bytes(page, SHARED_WAL_HDR_BYTES, chunk[..]) {
-        return LearnerPullStatus.IoErr, 0;
-    }
-    return learner_apply_wal_chunk_with(lr, chunk[..], base_lsn, start_pos, F);
+    return learner_apply_wal_chunk_with(lr, view[SHARED_WAL_HDR_BYTES..SHARED_WAL_HDR_BYTES + pay_len], base_lsn, start_pos, F);
 }
 
 // Applies one immutable `linear SharedPage<u8>` WAL delta page to a KV learner and releases the page.

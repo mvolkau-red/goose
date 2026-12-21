@@ -19,6 +19,35 @@ const MAX_SCRAM_ITERS:  i64 = 200000;
 const MAX_HANDSHAKE_MSGS: i64 = 64;
 const PG_BIGINT_MAX:    u64 = 9223372036854775807;
 
+// Stage 43B (`A1`): PostgreSQL TLS modes (`SSLRequest` 80877103).
+const SSL_DISABLE:     i64 = 0;
+const SSL_PREFER:      i64 = 1;
+const SSL_REQUIRE:     i64 = 2;
+const SSL_VERIFY_FULL: i64 = 3;
+const SSL_REQUEST_CODE: u32 = 80877103;
+const MAX_CDC_PIPE_BYTES: i64 = 24576; // <32 KiB per flush window avoids TCP send/recv deadlock!
+
+// Zero-cost plaintext transport placeholder (`0` stdlib -> packages imports!).
+// Pass `tls_crypto::TlsBio` to `*_with<T>` for live TLS 1.2/1.3 `SSLRequest` encryption!
+struct NoTls {
+    _unused: u8 = 0,
+}
+
+pure fn ::tls_is_real(t: const pgwire::NoTls&) -> bool { let _ = t._unused; return false; }
+fn ::tls_start(t: pgwire::NoTls&, host: const u8[:], verify_peer: bool, ca_pem: const u8[:]) -> bool {
+    let _ = t._unused; let _ = host.len; let _ = verify_peer; let _ = ca_pem.len;
+    return false;
+}
+fn ::tls_handshake(t: pgwire::NoTls&) -> i32 { let _ = t._unused; return -1; }
+fn ::tls_feed_net(t: pgwire::NoTls&, data: const u8[:]) -> i64 { let _ = t._unused; let _ = data.len; return -1; }
+fn ::tls_drain_net(t: pgwire::NoTls&, out: u8[>..]&) -> i64 { let _ = t._unused; let _ = out.len; return 0; }
+fn ::tls_write_app(t: pgwire::NoTls&, plain: const u8[:]) -> i64 { let _ = t._unused; let _ = plain.len; return -1; }
+fn ::tls_read_app(t: pgwire::NoTls&, out: u8[>..]&, max_bytes: i64) -> i64 {
+    let _ = t._unused; let _ = out.len; let _ = max_bytes;
+    return -1;
+}
+fn ::tls_close(t: pgwire::NoTls&) { let _ = t._unused; }
+
 pure fn has_nul(s: const u8[:]) -> bool {
     return find_byte(s, 0) >= 0;
 }
@@ -50,15 +79,23 @@ struct PgConfig {
     database:        u8[] = "postgres",
     timeout_ms:      i64  = 10000,
     allow_cleartext: bool = false, // false = blocks MITM cleartext password downgrade!
+    ssl_mode:        i64  = SSL_DISABLE,
+    ca_pem:          u8[] = "",
 }
 
 root struct PgConn {
     sock:             i64     = -1,
     open:             bool    = false,
+    tls_active:       bool    = false,
     timeout_ms:       i64     = 10000,
     max_result_bytes: i64     = MAX_RESULT_BYTES,
     rx:               u8[>..] = [],
     rx_pos:           i64     = 0,
+    tls_rx_tmp:       u8[>..] = [],
+    tls_tx_tmp:       u8[>..] = [],
+    prepared_table:   u8[>..] = [],
+    prepared_up:      bool    = false,
+    prepared_del:     bool    = false,
     last_err:         u8[>..] = [],
 }
 
@@ -107,18 +144,46 @@ fn cell_text(r: const QueryResult&, row: i64, col: i64) -> const u8[:], bool {
     return r.arena[cell.off..cell.off + cell.len], true;
 }
 
-fn close(c: PgConn&) {
+fn close_with<T>(c: PgConn&, tls: T&) {
+    if c.tls_active {
+        ::tls_close(tls);
+    }
     if c.open && c.sock >= 0 {
         let _ = tcp::close(c.sock);
     }
     c.sock = -1;
     c.open = false;
+    c.tls_active = false;
     c.rx.clear();
     c.rx_pos = 0;
+    c.tls_rx_tmp.clear();
+    c.tls_tx_tmp.clear();
+    c.prepared_table.clear();
+    c.prepared_up = false;
+    c.prepared_del = false;
 }
 
-// Reads at least `n` buffered bytes under a single monotonic deadline (prevents Slowloris reset).
-fn read_exact(c: PgConn&, n: i64) -> bool {
+fn close(c: PgConn&) {
+    var nt = NoTls {};
+    close_with(c, nt);
+}
+
+fn flush_tls_out<T>(c: PgConn&, tls: T&) -> bool {
+    loop {
+        c.tls_tx_tmp.clear();
+        let n = ::tls_drain_net(tls, c.tls_tx_tmp);
+        if n < 0 { close_with(c, tls); return set_err(c, "pgwire: TLS drain error"); }
+        if c.tls_tx_tmp.len == 0 { return true; }
+        if !tcp::send(c.sock, c.tls_tx_tmp[..], c.timeout_ms) {
+            close_with(c, tls);
+            return set_err(c, "pgwire: TLS send failed");
+        }
+    }
+    return true;
+}
+
+// Reads at least `n` decrypted/plaintext bytes under a single monotonic deadline (prevents Slowloris reset).
+fn read_exact_with<T>(c: PgConn&, tls: T&, n: i64) -> bool {
     if !c.open || n < 0 { return false; }
     let deadline_ns = clock_ns() + (if c.timeout_ms > 0 { c.timeout_ms } else { 1000 }) * 1000000;
     while c.rx.len - c.rx_pos < n {
@@ -131,39 +196,80 @@ fn read_exact(c: PgConn&, n: i64) -> bool {
             c.rx.resize(rem_len, 0);
             c.rx_pos = 0;
         }
-        let rem_ns = deadline_ns - clock_ns();
-        if rem_ns <= 0 { close(c); return set_err(c, "pgwire: read timeout"); }
-        var rem_ms = rem_ns / 1000000;
-        if rem_ms < 1 { rem_ms = 1; }
-        let got = tcp::recv(c.sock, c.rx, rem_ms);
-        if got <= 0 {
-            close(c);
-            return set_err(c, "pgwire: connection closed or read error");
+        if c.tls_active {
+            // Drain any already-buffered TLS plaintext before touching the socket!
+            let got_app = ::tls_read_app(tls, c.rx, 16384);
+            if got_app < 0 { close_with(c, tls); return set_err(c, "pgwire: TLS read error"); }
+            if c.rx.len - c.rx_pos >= n { return true; }
+            if got_app > 0 { continue; }
+            let rem_ns = deadline_ns - clock_ns();
+            if rem_ns <= 0 { close_with(c, tls); return set_err(c, "pgwire: read timeout"); }
+            var rem_ms = rem_ns / 1000000;
+            if rem_ms < 1 { rem_ms = 1; }
+            c.tls_rx_tmp.clear();
+            let got = tcp::recv(c.sock, c.tls_rx_tmp, rem_ms);
+            if got <= 0 {
+                close_with(c, tls);
+                return set_err(c, "pgwire: connection closed or read error");
+            }
+            if ::tls_feed_net(tls, c.tls_rx_tmp[..]) < 0 {
+                close_with(c, tls);
+                return set_err(c, "pgwire: TLS feed error");
+            }
+            if !flush_tls_out(c, tls) { return false; }
+        } else {
+            let rem_ns = deadline_ns - clock_ns();
+            if rem_ns <= 0 { close_with(c, tls); return set_err(c, "pgwire: read timeout"); }
+            var rem_ms = rem_ns / 1000000;
+            if rem_ms < 1 { rem_ms = 1; }
+            let got = tcp::recv(c.sock, c.rx, rem_ms);
+            if got <= 0 {
+                close_with(c, tls);
+                return set_err(c, "pgwire: connection closed or read error");
+            }
         }
     }
     return true;
 }
 
-// Reads one backend protocol message `(tag, payload)` (fails closed and closes conn on framing error).
-fn read_msg(c: PgConn&, payload_out: u8[>..]&) -> u8, bool {
-    payload_out.clear();
-    if !read_exact(c, 5) { return 0, false; }
+fn read_exact(c: PgConn&, n: i64) -> bool {
+    var nt = NoTls {};
+    return read_exact_with(c, nt, n);
+}
+
+// Stage 43B: Zero-copy backend message reader returning `(tag, off_in_rx, plen, ok)` directly in `c.rx`!
+fn read_msg_span_with<T>(c: PgConn&, tls: T&) -> u8, i64, i64, bool {
+    if !read_exact_with(c, tls, 5) { return 0, 0, 0, false; }
     let tag = c.rx[c.rx_pos];
     let raw_len = binary::u32be(c.rx[..], c.rx_pos + 1);
     let mlen = raw_len as i64;
     if mlen < 4 || mlen > MAX_MSG_BYTES {
-        close(c);
+        close_with(c, tls);
         let _ = set_err(c, "pgwire: invalid message length");
-        return 0, false;
+        return 0, 0, 0, false;
     }
     c.rx_pos += 5;
     let plen = mlen - 4;
     if plen > 0 {
-        if !read_exact(c, plen) { return 0, false; }
-        payload_out.append(c.rx[c.rx_pos..c.rx_pos + plen]);
-        c.rx_pos += plen;
+        if !read_exact_with(c, tls, plen) { return 0, 0, 0, false; }
     }
+    let off = c.rx_pos;
+    c.rx_pos += plen;
+    return tag, off, plen, true;
+}
+
+// Reads one backend protocol message `(tag, payload)` (fails closed and closes conn on framing error).
+fn read_msg_with<T>(c: PgConn&, tls: T&, payload_out: u8[>..]&) -> u8, bool {
+    payload_out.clear();
+    let tag, off, plen, ok = read_msg_span_with(c, tls);
+    if !ok { return 0, false; }
+    if plen > 0 { payload_out.append(c.rx[off..off + plen]); }
     return tag, true;
+}
+
+fn read_msg(c: PgConn&, payload_out: u8[>..]&) -> u8, bool {
+    var nt = NoTls {};
+    return read_msg_with(c, nt, payload_out);
 }
 
 fn parse_error_field(payload: const u8[:], out: u8[>..]&) {
@@ -182,24 +288,47 @@ fn parse_error_field(payload: const u8[:], out: u8[>..]&) {
     }
 }
 
-fn send_raw(c: PgConn&, data: const u8[:]) -> bool {
+fn send_raw_with<T>(c: PgConn&, tls: T&, data: const u8[:]) -> bool {
     if !c.open { return false; }
-    if !tcp::send(c.sock, data, c.timeout_ms) {
-        close(c);
-        return set_err(c, "pgwire: send failed");
+    if !c.tls_active {
+        if !tcp::send(c.sock, data, c.timeout_ms) {
+            close_with(c, tls);
+            return set_err(c, "pgwire: send failed");
+        }
+        return true;
+    }
+    var off: i64 = 0;
+    while off < data.len {
+        let w = ::tls_write_app(tls, data[off..]);
+        if w <= 0 {
+            close_with(c, tls);
+            return set_err(c, "pgwire: TLS write error");
+        }
+        off += w;
+        if !flush_tls_out(c, tls) { return false; }
     }
     return true;
 }
 
-fn send_msg(c: PgConn&, tag: u8, payload: const u8[:]) -> bool {
+fn send_raw(c: PgConn&, data: const u8[:]) -> bool {
+    var nt = NoTls {};
+    return send_raw_with(c, nt, data);
+}
+
+fn send_msg_with<T>(c: PgConn&, tls: T&, tag: u8, payload: const u8[:]) -> bool {
     if payload.len > MAX_MSG_BYTES - 4 { return set_err(c, "pgwire: outbound frame too large"); }
     var buf: u8[>..] = [];
     buf.push(tag);
     binary::write_u32be(buf, (payload.len + 4) as! u32);
     buf.append(payload);
-    let ok = send_raw(c, buf[..]);
+    let ok = send_raw_with(c, tls, buf[..]);
     if tag == 'p' { secure_zero(buf[..]); }
     return ok;
+}
+
+fn send_msg(c: PgConn&, tag: u8, payload: const u8[:]) -> bool {
+    var nt = NoTls {};
+    return send_msg_with(c, nt, tag, payload);
 }
 
 // ---- SCRAM-SHA-256 Handshake (RFC 5802 / RFC 7677) ----
@@ -214,9 +343,9 @@ pure fn parse_pos_int(s: const u8[:]) -> i64, bool {
     return v, true;
 }
 
-fn scram_sha256_auth(c: PgConn&, password: const u8[:]) -> bool {
+fn scram_sha256_auth_with<T>(c: PgConn&, tls: T&, password: const u8[:]) -> bool {
     var rnd: u8[18] = [0; 18];
-    if !random_bytes(rnd[..]) { close(c); return set_err(c, "pgwire: CSPRNG failed"); }
+    if !random_bytes(rnd[..]) { close_with(c, tls); return set_err(c, "pgwire: CSPRNG failed"); }
     var cnonce: u8[>..] = [];
     base64::encode(cnonce, rnd[..]);
     secure_zero(rnd[..]);
@@ -234,13 +363,13 @@ fn scram_sha256_auth(c: PgConn&, password: const u8[:]) -> bool {
     sasl_init.push(0);
     binary::write_u32be(sasl_init, client_first.len as! u32);
     sasl_init.append(client_first[..]);
-    if !send_msg(c, 'p', sasl_init[..]) { return false; }
+    if !send_msg_with(c, tls, 'p', sasl_init[..]) { return false; }
 
     var pl: u8[>..] = [];
-    let tag1, ok1 = read_msg(c, pl);
+    let tag1, ok1 = read_msg_with(c, tls, pl);
     if !ok1 || tag1 != 'R' || pl.len < 4 || binary::u32be(pl[..], 0) != 11 {
         if tag1 == 'E' { parse_error_field(pl[..], c.last_err); }
-        close(c);
+        close_with(c, tls);
         return false;
     }
     let srv_first = pl[4..];
@@ -259,23 +388,23 @@ fn scram_sha256_auth(c: PgConn&, password: const u8[:]) -> bool {
             else if k == 's' { salt_b64.clear(); salt_b64.append(v); }
             else if k == 'i' {
                 let it, ok_i = parse_pos_int(v);
-                if !ok_i { close(c); return set_err(c, "pgwire: bad SCRAM iteration count"); }
+                if !ok_i { close_with(c, tls); return set_err(c, "pgwire: bad SCRAM iteration count"); }
                 iters = it;
             }
         }
         p = end + 1;
     }
     if snonce.len <= cnonce.len || snonce[..cnonce.len] != cnonce[..] {
-        close(c);
+        close_with(c, tls);
         return set_err(c, "pgwire: SCRAM server nonce mismatch");
     }
     if iters < 1 || iters > MAX_SCRAM_ITERS {
-        close(c);
+        close_with(c, tls);
         return set_err(c, "pgwire: SCRAM iteration count out of range");
     }
     var salt: u8[>..] = [];
     if !base64::decode(salt, salt_b64[..]) || salt.len < 8 {
-        close(c);
+        close_with(c, tls);
         return set_err(c, "pgwire: invalid SCRAM salt");
     }
 
@@ -321,26 +450,106 @@ fn scram_sha256_auth(c: PgConn&, password: const u8[:]) -> bool {
     secure_zero(server_key[..]);
     secure_zero(expected_srv_sig[..]);
 
-    if !send_msg(c, 'p', client_final[..]) { return false; }
+    if !send_msg_with(c, tls, 'p', client_final[..]) { return false; }
 
-    let tag2, ok2 = read_msg(c, pl);
+    let tag2, ok2 = read_msg_with(c, tls, pl);
     if !ok2 || tag2 != 'R' || pl.len < 4 || binary::u32be(pl[..], 0) != 12 {
         if tag2 == 'E' { parse_error_field(pl[..], c.last_err); }
-        close(c);
+        close_with(c, tls);
         return false;
     }
     let srv_final = pl[4..];
     if !crypto::ct_eq(srv_final, expected_v[..]) {
-        close(c);
+        close_with(c, tls);
         return set_err(c, "pgwire: SCRAM server signature verification failed");
     }
     return true;
 }
 
-// ---- Connect & Handshake ----
+// ---- Connect & Handshake (PostgreSQL `SSLRequest` + Generic Memory-BIO TLS + SCRAM-SHA-256) ----
 
-fn connect(c: PgConn&, cfg: PgConfig) -> bool {
-    close(c);
+fn negotiate_ssl_with<T>(c: PgConn&, tls: T&, cfg: const PgConfig&) -> bool {
+    if cfg.ssl_mode < SSL_DISABLE || cfg.ssl_mode > SSL_VERIFY_FULL {
+        close_with(c, tls);
+        return set_err(c, "pgwire: invalid ssl_mode");
+    }
+    if cfg.ssl_mode == SSL_DISABLE { return true; }
+    if !::tls_is_real(tls) {
+        if cfg.ssl_mode >= SSL_REQUIRE {
+            close_with(c, tls);
+            return set_err(c, "pgwire: SSL required but no TLS transport supplied");
+        }
+        return true; // SSL_PREFER with NoTls degrades cleanly to plaintext
+    }
+    var req: u8[8] = [0; 8];
+    binary::put_u32be(req[..], 0, 8);
+    binary::put_u32be(req[..], 4, SSL_REQUEST_CODE);
+    if !tcp::send(c.sock, req[..], c.timeout_ms) {
+        close_with(c, tls);
+        return set_err(c, "pgwire: SSLRequest send failed");
+    }
+    if !read_exact_with(c, tls, 1) { return false; }
+    let reply = c.rx[c.rx_pos];
+    c.rx_pos += 1;
+    if reply == 'N' {
+        if cfg.ssl_mode >= SSL_REQUIRE {
+            close_with(c, tls);
+            return set_err(c, "pgwire: server rejected SSLRequest (ssl_mode requires TLS)");
+        }
+        return true; // SSL_PREFER -> continue plaintext
+    }
+    if reply != 'S' {
+        close_with(c, tls);
+        return set_err(c, "pgwire: unexpected SSLRequest response byte");
+    }
+    let verify_peer = cfg.ssl_mode >= SSL_VERIFY_FULL;
+    if !::tls_start(tls, cfg.host[..], verify_peer, cfg.ca_pem[..]) {
+        close_with(c, tls);
+        return set_err(c, "pgwire: TLS client context init failed");
+    }
+    c.tls_active = true;
+    // Feed any trailing bytes already received on the socket into TLS BIO!
+    if c.rx_pos < c.rx.len {
+        let extra = c.rx[c.rx_pos..];
+        if ::tls_feed_net(tls, extra) < 0 {
+            close_with(c, tls);
+            return set_err(c, "pgwire: TLS feed error during handshake");
+        }
+        c.rx.clear();
+        c.rx_pos = 0;
+    }
+    let deadline_ns = clock_ns() + (if c.timeout_ms > 0 { c.timeout_ms } else { 1000 }) * 1000000;
+    loop {
+        let hs = ::tls_handshake(tls);
+        if !flush_tls_out(c, tls) { return false; }
+        if hs == 1 { return true; }
+        if hs < 0 {
+            close_with(c, tls);
+            return set_err(c, "pgwire: TLS handshake failed");
+        }
+        let rem_ns = deadline_ns - clock_ns();
+        if rem_ns <= 0 {
+            close_with(c, tls);
+            return set_err(c, "pgwire: TLS handshake timeout");
+        }
+        var rem_ms = rem_ns / 1000000;
+        if rem_ms < 1 { rem_ms = 1; }
+        c.tls_rx_tmp.clear();
+        let got = tcp::recv(c.sock, c.tls_rx_tmp, rem_ms);
+        if got <= 0 {
+            close_with(c, tls);
+            return set_err(c, "pgwire: TLS peer closed during handshake");
+        }
+        if ::tls_feed_net(tls, c.tls_rx_tmp[..]) < 0 {
+            close_with(c, tls);
+            return set_err(c, "pgwire: TLS feed failed during handshake");
+        }
+    }
+    return false;
+}
+
+fn connect_with<T>(c: PgConn&, tls: T&, cfg: const PgConfig&) -> bool {
+    close_with(c, tls);
     c.last_err.clear();
     c.timeout_ms = cfg.timeout_ms;
     c.max_result_bytes = MAX_RESULT_BYTES;
@@ -352,6 +561,8 @@ fn connect(c: PgConn&, cfg: PgConfig) -> bool {
     c.sock = sock;
     c.open = true;
 
+    if !negotiate_ssl_with(c, tls, cfg) { return false; }
+
     // StartupMessage (protocol 3.0 = 196608)
     var startup: u8[>..] = [];
     binary::write_u32be(startup, 0); // length placeholder
@@ -359,23 +570,23 @@ fn connect(c: PgConn&, cfg: PgConfig) -> bool {
     startup.append("user"); startup.push(0); startup.append(cfg.user[..]); startup.push(0);
     startup.append("database"); startup.push(0); startup.append(cfg.database[..]); startup.push(0);
     startup.push(0);
-    if startup.len > MAX_MSG_BYTES { close(c); return set_err(c, "pgwire: startup frame too large"); }
+    if startup.len > MAX_MSG_BYTES { close_with(c, tls); return set_err(c, "pgwire: startup frame too large"); }
     binary::put_u32be(startup[..], 0, startup.len as! u32);
-    if !send_raw(c, startup[..]) { return false; }
+    if !send_raw_with(c, tls, startup[..]) { return false; }
 
     var pl: u8[>..] = [];
     var authed = false;
     var scram_started = false;
     for _ in 0..MAX_HANDSHAKE_MSGS {
-        let tag, rok = read_msg(c, pl);
+        let tag, rok = read_msg_with(c, tls, pl);
         if !rok { return false; }
         if tag == 'R' {
-            if pl.len < 4 { close(c); return set_err(c, "pgwire: short auth frame"); }
+            if pl.len < 4 { close_with(c, tls); return set_err(c, "pgwire: short auth frame"); }
             let code = binary::u32be(pl[..], 0);
             if code == 0 {
                 authed = true;
             } else if code == 10 {
-                if authed || scram_started { close(c); return set_err(c, "pgwire: unexpected SASL challenge"); }
+                if authed || scram_started { close_with(c, tls); return set_err(c, "pgwire: unexpected SASL challenge"); }
                 var has_scram = false;
                 var mp: i64 = 4;
                 while mp < pl.len && pl[mp] != 0 {
@@ -385,63 +596,68 @@ fn connect(c: PgConn&, cfg: PgConfig) -> bool {
                     if mp < pl.len { mp += 1; }
                 }
                 if !has_scram {
-                    close(c);
+                    close_with(c, tls);
                     return set_err(c, "pgwire: server does not offer SCRAM-SHA-256");
                 }
                 scram_started = true;
-                if !scram_sha256_auth(c, cfg.password[..]) { close(c); return false; }
+                if !scram_sha256_auth_with(c, tls, cfg.password[..]) { close_with(c, tls); return false; }
             } else if code == 3 {
                 if authed || !cfg.allow_cleartext || has_nul(cfg.password[..]) {
-                    close(c);
+                    close_with(c, tls);
                     return set_err(c, "pgwire: cleartext auth blocked (set allow_cleartext=true to permit)");
                 }
                 var pw: u8[>..] = [];
                 pw.append(cfg.password[..]);
                 pw.push(0);
-                let sok = send_msg(c, 'p', pw[..]);
+                let sok = send_msg_with(c, tls, 'p', pw[..]);
                 secure_zero(pw[..]);
-                if !sok { close(c); return false; }
+                if !sok { close_with(c, tls); return false; }
             } else {
-                close(c);
+                close_with(c, tls);
                 return set_err(c, "pgwire: unsupported auth method");
             }
         } else if tag == 'Z' {
             if !authed {
-                close(c);
+                close_with(c, tls);
                 return set_err(c, "pgwire: ReadyForQuery received before AuthenticationOk");
             }
             return true;
         } else if tag == 'E' {
             parse_error_field(pl[..], c.last_err);
-            close(c);
+            close_with(c, tls);
             return false;
         } else if tag == 'S' || tag == 'K' || tag == 'N' {
             // ParameterStatus / BackendKeyData / NoticeResponse
         } else {
-            close(c);
+            close_with(c, tls);
             return set_err(c, "pgwire: unexpected handshake message");
         }
     }
-    close(c);
+    close_with(c, tls);
     return set_err(c, "pgwire: handshake exceeded frame limit");
 }
 
-// ---- Query Response Collector (Strict Bounds + Memory Cap + Copy Fail-Closed) ----
+fn connect(c: PgConn&, cfg: PgConfig) -> bool {
+    var nt = NoTls {};
+    return connect_with(c, nt, cfg);
+}
 
-fn collect_query_response(c: PgConn&, res: QueryResult&) -> bool {
+// ---- Query Response Collector (Zero-Copy `read_msg_span_with` + Strict Bounds + Memory Cap) ----
+
+fn collect_query_response_with<T>(c: PgConn&, tls: T&, res: QueryResult&) -> bool {
     reset_result(res);
-    var pl: u8[>..] = [];
     var got_err = false;
     while true {
-        let tag, rok = read_msg(c, pl);
+        let tag, off, plen, rok = read_msg_span_with(c, tls);
         if !rok {
             res.err.clear();
             res.err.append(c.last_err[..]);
             return false;
         }
+        let pl = c.rx[off..off + plen];
         if tag == 'T' {
-            if pl.len < 2 { close(c); res.err.append("pgwire: truncated RowDescription"); return false; }
-            let nf = binary::u16be(pl[..], 0) as i64;
+            if pl.len < 2 { close_with(c, tls); res.err.append("pgwire: truncated RowDescription"); return false; }
+            let nf = binary::u16be(pl, 0) as i64;
             res.ncols = nf;
             res.col_off.clear();
             res.col_len.clear();
@@ -450,14 +666,14 @@ fn collect_query_response(c: PgConn&, res: QueryResult&) -> bool {
                 let st = p;
                 while p < pl.len && pl[p] != 0 { p += 1; }
                 if p >= pl.len || p + 19 > pl.len {
-                    close(c);
+                    close_with(c, tls);
                     res.err.append("pgwire: truncated RowDescription column");
                     return false;
                 }
                 let co = res.arena.len;
                 let cl = p - st;
                 if co + cl > c.max_result_bytes {
-                    close(c);
+                    close_with(c, tls);
                     res.err.append("pgwire: result size limit exceeded");
                     return false;
                 }
@@ -467,48 +683,48 @@ fn collect_query_response(c: PgConn&, res: QueryResult&) -> bool {
                 p += 19; // NUL + 18B metadata
             }
         } else if tag == 'D' {
-            if pl.len < 2 { close(c); res.err.append("pgwire: truncated DataRow"); return false; }
-            let nc = binary::u16be(pl[..], 0) as i64;
+            if pl.len < 2 { close_with(c, tls); res.err.append("pgwire: truncated DataRow"); return false; }
+            let nc = binary::u16be(pl, 0) as i64;
             if nc != res.ncols {
-                close(c);
+                close_with(c, tls);
                 res.err.append("pgwire: DataRow column count mismatch");
                 return false;
             }
             if (res.cells.len + nc) * 24 + (res.nrows + 1) * 8 + res.arena.len > c.max_result_bytes {
-                close(c);
+                close_with(c, tls);
                 res.err.append("pgwire: result size limit exceeded");
                 return false;
             }
             var p: i64 = 2;
             for _ in 0..nc {
                 if p + 4 > pl.len {
-                    close(c);
+                    close_with(c, tls);
                     res.err.append("pgwire: truncated DataRow field length");
                     return false;
                 }
-                let raw_len = binary::u32be(pl[..], p) as! i32;
+                let raw_len = binary::u32be(pl, p) as! i32;
                 p += 4;
                 if raw_len == -1 {
                     res.cells.push(PgCell { is_null: true, off: 0, len: 0 });
                 } else if raw_len < -1 {
-                    close(c);
+                    close_with(c, tls);
                     res.err.append("pgwire: invalid negative DataRow field length");
                     return false;
                 } else {
                     let fl = raw_len as i64;
                     if p + fl > pl.len {
-                        close(c);
+                        close_with(c, tls);
                         res.err.append("pgwire: truncated DataRow field payload");
                         return false;
                     }
                     if res.arena.len + fl > c.max_result_bytes {
-                        close(c);
+                        close_with(c, tls);
                         res.err.append("pgwire: result size limit exceeded");
                         return false;
                     }
-                    let off = res.arena.len;
+                    let coff = res.arena.len;
                     res.arena.append(pl[p..p + fl]);
-                    res.cells.push(PgCell { is_null: false, off: off, len: fl });
+                    res.cells.push(PgCell { is_null: false, off: coff, len: fl });
                     p += fl;
                 }
             }
@@ -519,11 +735,11 @@ fn collect_query_response(c: PgConn&, res: QueryResult&) -> bool {
             res.cmd_tag.clear();
             res.cmd_tag.append(pl[..end]);
         } else if tag == 'E' {
-            parse_error_field(pl[..], res.err);
+            parse_error_field(pl, res.err);
             got_err = true;
         } else if tag == 'G' || tag == 'H' {
             // Fail closed on COPY subprotocol instead of deadlocking waiting for 'Z'!
-            close(c);
+            close_with(c, tls);
             res.err.append("pgwire: COPY protocol not supported");
             return false;
         } else if tag == 'Z' {
@@ -535,27 +751,63 @@ fn collect_query_response(c: PgConn&, res: QueryResult&) -> bool {
     return false;
 }
 
+fn collect_query_response(c: PgConn&, res: QueryResult&) -> bool {
+    var nt = NoTls {};
+    return collect_query_response_with(c, nt, res);
+}
+
 // ---- Simple Query (`Q`) ----
 
-fn query_simple(c: PgConn&, sql: const u8[:], res: QueryResult&) -> bool {
+fn query_simple_with<T>(c: PgConn&, tls: T&, sql: const u8[:], res: QueryResult&) -> bool {
     if !c.open { return false; }
     if has_nul(sql) { return set_err(c, "pgwire: embedded NUL in SQL"); }
     var pl: u8[>..] = [];
     pl.append(sql);
     pl.push(0);
-    if !send_msg(c, 'Q', pl[..]) { return false; }
-    return collect_query_response(c, res);
+    if !send_msg_with(c, tls, 'Q', pl[..]) { return false; }
+    return collect_query_response_with(c, tls, res);
+}
+
+fn query_simple(c: PgConn&, sql: const u8[:], res: QueryResult&) -> bool {
+    var nt = NoTls {};
+    return query_simple_with(c, nt, sql, res);
 }
 
 // ---- Extended Query (Parameterized Parse + Bind + Describe + Execute + Sync — 0 SQLi!) ----
 
-fn query_params(c: PgConn&, sql: const u8[:], params: const (const u8[:])[:], res: QueryResult&) -> bool {
+fn append_bind_exec(batch: u8[>..]&, stmt_name: const u8[:], params: const (const u8[:])[:],
+                    with_describe: bool) -> bool {
+    if params.len > 65535 { return false; }
+    batch.push('B');
+    let b_len_off = batch.len;
+    binary::write_u32be(batch, 0);
+    batch.push(0); // portal ""
+    batch.append(stmt_name); batch.push(0);
+    binary::write_u16be(batch, 0); // all params text format
+    binary::write_u16be(batch, params.len as! u16);
+    for pr in params {
+        if pr.len > MAX_MSG_BYTES { return false; }
+        binary::write_u32be(batch, pr.len as! u32);
+        batch.append(pr);
+    }
+    binary::write_u16be(batch, 0); // all results text format
+    let b_sz = batch.len - b_len_off;
+    if b_sz > MAX_MSG_BYTES { return false; }
+    binary::put_u32be(batch[..], b_len_off, b_sz as! u32);
+    if with_describe {
+        batch.push('D'); binary::write_u32be(batch, 6); batch.push('P'); batch.push(0);
+    }
+    batch.push('E'); binary::write_u32be(batch, 9); batch.push(0); binary::write_u32be(batch, 0);
+    return true;
+}
+
+fn query_params_with<T>(c: PgConn&, tls: T&, sql: const u8[:], params: const (const u8[:])[:], res: QueryResult&) -> bool {
     if !c.open { return false; }
     if has_nul(sql) { return set_err(c, "pgwire: embedded NUL in SQL"); }
     if params.len > 65535 { return set_err(c, "pgwire: too many parameters"); }
     var batch: u8[>..] = [];
 
-    // 1. Parse ('P'): unnamed statement, SQL, 0 explicit param OIDs (patched in-place, 0 scratch buffers!)
+    // 1. Parse ('P'): unnamed statement, SQL, 0 explicit param OIDs
     batch.push('P');
     let p_len_off = batch.len;
     binary::write_u32be(batch, 0);
@@ -566,36 +818,56 @@ fn query_params(c: PgConn&, sql: const u8[:], params: const (const u8[:])[:], re
     if p_sz > MAX_MSG_BYTES { return set_err(c, "pgwire: Parse frame too large"); }
     binary::put_u32be(batch[..], p_len_off, p_sz as! u32);
 
-    // 2. Bind ('B'): unnamed portal <- unnamed stmt, text params, text results
-    batch.push('B');
-    let b_len_off = batch.len;
-    binary::write_u32be(batch, 0);
-    batch.push(0); // portal ""
-    batch.push(0); // stmt ""
-    binary::write_u16be(batch, 0); // all params text format
-    binary::write_u16be(batch, params.len as! u16);
-    for pr in params {
-        if pr.len > MAX_MSG_BYTES { return set_err(c, "pgwire: param value too large"); }
-        binary::write_u32be(batch, pr.len as! u32);
-        batch.append(pr);
-    }
-    binary::write_u16be(batch, 0); // all results text format
-    let b_sz = batch.len - b_len_off;
-    if b_sz > MAX_MSG_BYTES { return set_err(c, "pgwire: Bind frame too large"); }
-    binary::put_u32be(batch[..], b_len_off, b_sz as! u32);
-
-    // 3. Describe ('D') portal ""
-    batch.push('D'); binary::write_u32be(batch, 6); batch.push('P'); batch.push(0);
-    // 4. Execute ('E') portal "", max_rows = 0 (unlimited)
-    batch.push('E'); binary::write_u32be(batch, 9); batch.push(0); binary::write_u32be(batch, 0);
+    // 2-4. Bind + Describe + Execute
+    if !append_bind_exec(batch, "", params, true) { return set_err(c, "pgwire: Bind frame too large"); }
     // 5. Sync ('S')
     batch.push('S'); binary::write_u32be(batch, 4);
 
-    if !send_raw(c, batch[..]) { return false; }
-    return collect_query_response(c, res);
+    if !send_raw_with(c, tls, batch[..]) { return false; }
+    return collect_query_response_with(c, tls, res);
 }
 
-// ---- Validated CDC Sink Upsert Helper (Table Identifier Guard + Parameterized Bind + LSN Guard) ----
+fn query_params(c: PgConn&, sql: const u8[:], params: const (const u8[:])[:], res: QueryResult&) -> bool {
+    var nt = NoTls {};
+    return query_params_with(c, nt, sql, params, res);
+}
+
+// Stage 43B: Named server-side prepared statement (`Parse + Sync` once, reuse for N pipelined `Bind+Execute`!).
+fn prepare_stmt_with<T>(c: PgConn&, tls: T&, stmt_name: const u8[:], sql: const u8[:], res: QueryResult&) -> bool {
+    if !c.open { return false; }
+    if has_nul(stmt_name) || has_nul(sql) { return set_err(c, "pgwire: embedded NUL in prepare"); }
+    var batch: u8[>..] = [];
+    batch.push('P');
+    let p_len_off = batch.len;
+    binary::write_u32be(batch, 0);
+    batch.append(stmt_name); batch.push(0);
+    batch.append(sql); batch.push(0);
+    binary::write_u16be(batch, 0);
+    let p_sz = batch.len - p_len_off;
+    if p_sz > MAX_MSG_BYTES { return set_err(c, "pgwire: Parse frame too large"); }
+    binary::put_u32be(batch[..], p_len_off, p_sz as! u32);
+    batch.push('S'); binary::write_u32be(batch, 4);
+    if !send_raw_with(c, tls, batch[..]) { return false; }
+    return collect_query_response_with(c, tls, res);
+}
+
+fn close_stmt_with<T>(c: PgConn&, tls: T&, stmt_name: const u8[:], res: QueryResult&) -> bool {
+    if !c.open { return false; }
+    if has_nul(stmt_name) { return set_err(c, "pgwire: embedded NUL in close_stmt"); }
+    var batch: u8[>..] = [];
+    batch.push('C');
+    let c_len_off = batch.len;
+    binary::write_u32be(batch, 0);
+    batch.push('S'); // prepared statement
+    batch.append(stmt_name); batch.push(0);
+    let c_sz = batch.len - c_len_off;
+    binary::put_u32be(batch[..], c_len_off, c_sz as! u32);
+    batch.push('S'); binary::write_u32be(batch, 4);
+    if !send_raw_with(c, tls, batch[..]) { return false; }
+    return collect_query_response_with(c, tls, res);
+}
+
+// ---- Validated CDC Sink Upsert & Pipelined Batch Helpers ----
 
 pure fn is_safe_pg_ident(s: const u8[:]) -> bool {
     if s.len == 0 || s.len > 63 { return false; }
@@ -609,9 +881,125 @@ pure fn is_safe_pg_ident(s: const u8[:]) -> bool {
     return true;
 }
 
+fn cdc_prepare_table_with<T>(c: PgConn&, tls: T&, table_name: const u8[:], res: QueryResult&) -> bool {
+    if !is_safe_pg_ident(table_name) { return set_err(c, "pgwire: unsafe SQL identifier"); }
+    if c.prepared_up && c.prepared_del && c.prepared_table[..] == table_name { return true; }
+    if c.prepared_up {
+        let _ = close_stmt_with(c, tls, "_gs_up", res);
+        c.prepared_up = false;
+    }
+    if c.prepared_del {
+        let _ = close_stmt_with(c, tls, "_gs_del", res);
+        c.prepared_del = false;
+    }
+    var up_sql: u8[>..] = [];
+    up_sql.append("INSERT INTO \"");
+    up_sql.append(table_name);
+    up_sql.append("\" (k, v, lsn) VALUES ($1, $2, $3::bigint) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, lsn = EXCLUDED.lsn WHERE \"");
+    up_sql.append(table_name);
+    up_sql.append("\".lsn < EXCLUDED.lsn");
+    if !prepare_stmt_with(c, tls, "_gs_up", up_sql[..], res) { return false; }
+    c.prepared_up = true;
+
+    var del_sql: u8[>..] = [];
+    del_sql.append("DELETE FROM \"");
+    del_sql.append(table_name);
+    del_sql.append("\" WHERE k = $1 AND lsn < $2::bigint");
+    if !prepare_stmt_with(c, tls, "_gs_del", del_sql[..], res) { return false; }
+    c.prepared_del = true;
+
+    c.prepared_table.clear();
+    c.prepared_table.append(table_name);
+    return true;
+}
+
+// Deadlock-safe windowed pipelined CDC batch (`N` `Bind+Execute` ops under ONE `Sync`!).
+struct PgCdcOp {
+    op:    u8  = 1, // 1 = PUT, 2 = DEL
+    lsn:   u64 = 0,
+    k_off: i64 = 0,
+    k_len: i64 = 0,
+    v_off: i64 = 0,
+    v_len: i64 = 0,
+}
+
+root struct PgCdcBatch {
+    max_window: i64          = 64,
+    ops:        PgCdcOp[>..] = [],
+    arena:      u8[>..]      = [],
+}
+
+fn cdc_batch_clear(b: PgCdcBatch&) {
+    b.ops.clear();
+    b.arena.clear();
+}
+
+fn cdc_batch_put(b: PgCdcBatch&, key: const u8[:], val: const u8[:], lsn: u64) -> bool {
+    if lsn > PG_BIGINT_MAX { return false; }
+    let ko = b.arena.len;
+    b.arena.append(key);
+    let vo = b.arena.len;
+    b.arena.append(val);
+    b.ops.push(PgCdcOp { op: 1, lsn: lsn, k_off: ko, k_len: key.len, v_off: vo, v_len: val.len });
+    return true;
+}
+
+fn cdc_batch_del(b: PgCdcBatch&, key: const u8[:], lsn: u64) -> bool {
+    if lsn > PG_BIGINT_MAX { return false; }
+    let ko = b.arena.len;
+    b.arena.append(key);
+    b.ops.push(PgCdcOp { op: 2, lsn: lsn, k_off: ko, k_len: key.len, v_off: 0, v_len: 0 });
+    return true;
+}
+
+// Flushes queued CDC ops in bounded (<24 KiB / `max_window`) pipelined windows: 1 `Sync` RTT per window!
+fn cdc_flush_batch_with<T>(c: PgConn&, tls: T&, table_name: const u8[:], b: PgCdcBatch&, res: QueryResult&) -> bool {
+    if b.ops.len == 0 { return true; }
+    if !cdc_prepare_table_with(c, tls, table_name, res) { return false; }
+    let win = if b.max_window > 0 { b.max_window } else { 64 };
+    var wire: u8[>..] = [];
+    var lsn_s: u8[>..] = [];
+    var idx: i64 = 0;
+    while idx < b.ops.len {
+        wire.clear();
+        var cnt: i64 = 0;
+        while idx < b.ops.len && cnt < win {
+            let item = b.ops[idx];
+            if cnt > 0 && wire.len + item.k_len + item.v_len + 64 > MAX_CDC_PIPE_BYTES { break; }
+            lsn_s.clear();
+            format(lsn_s, item.lsn);
+            let k = b.arena[item.k_off..item.k_off + item.k_len];
+            if item.op == 1 {
+                let v = b.arena[item.v_off..item.v_off + item.v_len];
+                let prms: (const u8[:])[3] = [k, v, lsn_s[..]];
+                if !append_bind_exec(wire, "_gs_up", prms[..], false) {
+                    return set_err(c, "pgwire: pipelined Bind too large");
+                }
+            } else {
+                let prms: (const u8[:])[2] = [k, lsn_s[..]];
+                if !append_bind_exec(wire, "_gs_del", prms[..], false) {
+                    return set_err(c, "pgwire: pipelined Bind too large");
+                }
+            }
+            cnt += 1;
+            idx += 1;
+        }
+        wire.push('S'); binary::write_u32be(wire, 4);
+        if !send_raw_with(c, tls, wire[..]) { return false; }
+        if !collect_query_response_with(c, tls, res) { return false; }
+    }
+    cdc_batch_clear(b);
+    return true;
+}
+
+fn cdc_flush_batch(c: PgConn&, table_name: const u8[:], b: PgCdcBatch&, res: QueryResult&) -> bool {
+    var nt = NoTls {};
+    return cdc_flush_batch_with(c, nt, table_name, b, res);
+}
+
 // Idempotent LSN-guarded CDC upsert: only updates when `EXCLUDED.lsn > table.lsn`!
-fn cdc_upsert_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], val: const u8[:],
-                 lsn: u64, res: QueryResult&) -> bool {
+fn cdc_upsert_kv_with<T>(c: PgConn&, tls: T&, table_name: const u8[:], key: const u8[:], val: const u8[:],
+                         lsn: u64, res: QueryResult&) -> bool {
     if !is_safe_pg_ident(table_name) { return set_err(c, "pgwire: unsafe SQL identifier"); }
     if lsn > PG_BIGINT_MAX { return set_err(c, "pgwire: LSN exceeds signed Postgres BIGINT max"); }
     var sql: u8[>..] = [];
@@ -623,11 +1011,17 @@ fn cdc_upsert_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], val: con
     var lsn_s: u8[>..] = [];
     format(lsn_s, lsn);
     let prms: (const u8[:])[3] = [key, val, lsn_s[..]];
-    return query_params(c, sql[..], prms[..], res);
+    return query_params_with(c, tls, sql[..], prms[..], res);
+}
+
+fn cdc_upsert_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], val: const u8[:],
+                 lsn: u64, res: QueryResult&) -> bool {
+    var nt = NoTls {};
+    return cdc_upsert_kv_with(c, nt, table_name, key, val, lsn, res);
 }
 
 // Idempotent LSN-guarded CDC delete: only deletes when existing `table.lsn < lsn`!
-fn cdc_delete_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], lsn: u64, res: QueryResult&) -> bool {
+fn cdc_delete_kv_with<T>(c: PgConn&, tls: T&, table_name: const u8[:], key: const u8[:], lsn: u64, res: QueryResult&) -> bool {
     if !is_safe_pg_ident(table_name) { return set_err(c, "pgwire: unsafe SQL identifier"); }
     if lsn > PG_BIGINT_MAX { return set_err(c, "pgwire: LSN exceeds signed Postgres BIGINT max"); }
     var sql: u8[>..] = [];
@@ -637,7 +1031,12 @@ fn cdc_delete_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], lsn: u64
     var lsn_s: u8[>..] = [];
     format(lsn_s, lsn);
     let prms: (const u8[:])[2] = [key, lsn_s[..]];
-    return query_params(c, sql[..], prms[..], res);
+    return query_params_with(c, tls, sql[..], prms[..], res);
+}
+
+fn cdc_delete_kv(c: PgConn&, table_name: const u8[:], key: const u8[:], lsn: u64, res: QueryResult&) -> bool {
+    var nt = NoTls {};
+    return cdc_delete_kv_with(c, nt, table_name, key, lsn, res);
 }
 
 // Automated `GforkCore` WAL -> Postgres CDC adapter matching `learner::learner_apply_wal_chunk_with<F>`!

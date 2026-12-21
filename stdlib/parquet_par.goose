@@ -24,6 +24,7 @@ fn eval_rg_gb_u32(bytes: const u8[:], cm: const parquet::ReadColChunkMeta&, null
 #if TARGET_OS != "wasi" {
     struct RgWorkJob {
         ki:         i64                       = 0,
+        reply_to:   i64                       = -1,
         mode:       u8                        = 0, // 0 = decode, 1 = filter_groupby
         cm:         parquet::ReadColChunkMeta = parquet::ReadColChunkMeta {},
         nullable:   bool                      = false,
@@ -45,25 +46,61 @@ fn eval_rg_gb_u32(bytes: const u8[:], cm: const parquet::ReadColChunkMeta&, null
         counts: i64[64] = [0; 64],
     }
 
-    thread_fn rg_worker(reply_to: i64) {
+    thread_fn rg_worker(default_reply: i64) {
         var scratch: u32[>..] = [];
         loop {
             let job = mget<RgWorkJob>();
             if job.ki < 0 { break; }
+            let dst_tid = if job.reply_to >= -1 { job.reply_to } else { default_reply };
             if job.mode == 0 {
                 let ok = parquet::decode_u32_col_chunk(job.bytes[..], job.cm, job.nullable, scratch);
                 let good = ok && scratch.len == job.cm.num_values;
                 if !good { scratch.clear(); }
-                let _ = mput(reply_to, RgDecodeRes { ki: job.ki, ok: good, vals: copy(scratch) });
+                let _ = mput(dst_tid, RgDecodeRes { ki: job.ki, ok: good, vals: copy(scratch) });
             } else {
                 var res = RgGbRes { ki: job.ki, ok: false };
                 res.ok = eval_rg_gb_u32(job.bytes[..], job.cm, job.nullable,
                                         job.thresh, job.num_groups, scratch,
                                         res.sums[..], res.counts[..]);
-                let _ = mput(reply_to, res);
+                let _ = mput(dst_tid, res);
             }
         }
     }
+}
+
+// Stage 43B: Persistent Parquet Row-Group worker pool (eliminates per-query thread spawn/join!).
+root struct RgPool {
+    wids:   i64[>..] = [],
+    active: bool     = false,
+}
+
+fn rg_pool_init(pool: RgPool&, n_workers: i64 = 0) {
+    rg_pool_shutdown(pool);
+    #if TARGET_OS != "wasi" {
+        let hw = hardware_threads();
+        var want = if n_workers > 0 { n_workers } else { hw - 1 };
+        if want > 15 { want = 15; }
+        if want < 0 { want = 0; }
+        let self_tid = worker_id();
+        for _ in 0..want {
+            pool.wids.push(thread_spawn(rg_worker, self_tid));
+        }
+        pool.active = true;
+    }
+}
+
+fn rg_pool_shutdown(pool: RgPool&) {
+    #if TARGET_OS != "wasi" {
+        var signaled: bool[>..] = [];
+        for w in 0..pool.wids.len {
+            signaled.push(mput(pool.wids[w], RgWorkJob { ki: -1 }));
+        }
+        for w in 0..pool.wids.len {
+            if signaled[w] { thread_wait(pool.wids[w]); }
+        }
+    }
+    pool.wids.clear();
+    pool.active = false;
 }
 
 // Multi-RG parallel decoder for a u32 column chunk buffer (deterministic RG-indexed output).
@@ -133,7 +170,7 @@ fn decode_u32_col_chunks(raw_chunks: const u8[:], meta: const parquet::ParquetFi
                 cbuf.clear();
                 cbuf.append(raw_chunks[coff..coff + clen]);
                 if mput(wids[slot - 1], RgWorkJob {
-                    ki: ki, mode: 0, cm: cms[ki], nullable: col_null, bytes: copy(cbuf),
+                    ki: ki, reply_to: reply_to, mode: 0, cm: cms[ki], nullable: col_null, bytes: copy(cbuf),
                 }) {
                     sent += 1;
                 } else {
@@ -237,7 +274,7 @@ fn filter_groupby_u32_chunks(raw_chunks: const u8[:], meta: const parquet::Parqu
                 cbuf.clear();
                 cbuf.append(raw_chunks[coff..coff + clen]);
                 if mput(wids[slot - 1], RgWorkJob {
-                    ki: ki, mode: 1, cm: cms[ki], nullable: col_null,
+                    ki: ki, reply_to: reply_to, mode: 1, cm: cms[ki], nullable: col_null,
                     thresh: thresh, num_groups: num_groups, bytes: copy(cbuf),
                 }) {
                     sent += 1;
@@ -279,6 +316,203 @@ fn filter_groupby_u32_chunks(raw_chunks: const u8[:], meta: const parquet::Parqu
         }
     }
 
+    var local: u32[>..] = [];
+    for ki in 0..nk {
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        if !eval_rg_gb_u32(raw_chunks[coff..coff + clen], cms[ki], col_null,
+                           thresh, num_groups, local, out_sums[..], out_counts[..]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Persistent-pool multi-RG parallel u32 decoder (zero per-query thread spawn/join!).
+fn decode_u32_col_chunks_pool(pool: const RgPool&, raw_chunks: const u8[:],
+                              meta: const parquet::ParquetFileMeta&, val_ci: i64,
+                              kept_rgs: const i64[:], chunk_offs: const i64[:],
+                              chunk_lens: const i64[:], out_row_offs: const i64[:],
+                              out_vals: u32[:]) -> bool {
+    let nk = kept_rgs.len;
+    if nk == 0 { return true; }
+    if val_ci < 0 || val_ci >= meta.schema.len { return false; }
+    if chunk_offs.len != nk || chunk_lens.len != nk || out_row_offs.len != nk { return false; }
+    let col_null = meta.schema[val_ci].nullable;
+    var cms: parquet::ReadColChunkMeta[>..] = [];
+    cms.resize(nk, parquet::ReadColChunkMeta {});
+    var prev_end: i64 = 0;
+    var monotonic = true;
+    for ki in 0..nk {
+        let rgi = kept_rgs[ki];
+        if rgi < 0 || rgi >= meta.rgs.len { return false; }
+        let rg = meta.rgs[rgi];
+        if rg.col_start < 0 || val_ci >= rg.col_count ||
+           rg.col_start >= meta.cols.len || val_ci >= meta.cols.len - rg.col_start { return false; }
+        let cm = meta.cols[rg.col_start + val_ci];
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        let roff = out_row_offs[ki];
+        if coff < 0 || clen < 0 || coff > raw_chunks.len || clen > raw_chunks.len - coff { return false; }
+        if cm.num_values < 0 || roff < 0 || roff > out_vals.len || cm.num_values > out_vals.len - roff { return false; }
+        if roff < prev_end { monotonic = false; }
+        prev_end = roff + cm.num_values;
+        cms[ki] = cm;
+    }
+    if !monotonic {
+        for a in 0..nk {
+            let a0 = out_row_offs[a];
+            let a1 = a0 + cms[a].num_values;
+            for b in (a + 1)..nk {
+                let b0 = out_row_offs[b];
+                let b1 = b0 + cms[b].num_values;
+                if a0 < b1 && b0 < a1 { return false; }
+            }
+        }
+    }
+    #if TARGET_OS != "wasi" {
+        if pool.active && pool.wids.len > 0 && nk > 1 {
+            var nw = pool.wids.len + 1;
+            if nw > nk { nw = nk; }
+            let reply_to = worker_id();
+            var sent: i64 = 0;
+            var all_ok = true;
+            var cbuf: u8[>..] = [];
+            for ki in 0..nk {
+                let slot = ki % nw;
+                if slot == 0 { continue; }
+                let coff = chunk_offs[ki];
+                let clen = chunk_lens[ki];
+                cbuf.clear();
+                cbuf.append(raw_chunks[coff..coff + clen]);
+                if mput(pool.wids[slot - 1], RgWorkJob {
+                    ki: ki, reply_to: reply_to, mode: 0, cm: cms[ki], nullable: col_null, bytes: copy(cbuf),
+                }) {
+                    sent += 1;
+                } else {
+                    all_ok = false;
+                }
+            }
+            var local: u32[>..] = [];
+            var ki0: i64 = 0;
+            while ki0 < nk {
+                let coff = chunk_offs[ki0];
+                let clen = chunk_lens[ki0];
+                let ok = parquet::decode_u32_col_chunk(raw_chunks[coff..coff + clen], cms[ki0], col_null, local);
+                if !ok || local.len != cms[ki0].num_values { all_ok = false; }
+                else {
+                    let roff = out_row_offs[ki0];
+                    out_vals[roff..roff + local.len].copy_from(local[..]);
+                }
+                ki0 += nw;
+            }
+            for _ in 0..sent {
+                let res = mget<RgDecodeRes>();
+                if !res.ok || res.ki < 0 || res.ki >= nk || res.vals.len != cms[res.ki].num_values {
+                    all_ok = false;
+                } else {
+                    let roff = out_row_offs[res.ki];
+                    out_vals[roff..roff + res.vals.len].copy_from(res.vals[..]);
+                }
+            }
+            return all_ok;
+        }
+    }
+    var local: u32[>..] = [];
+    for ki in 0..nk {
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        if !parquet::decode_u32_col_chunk(raw_chunks[coff..coff + clen], cms[ki], col_null, local) { return false; }
+        if local.len != cms[ki].num_values { return false; }
+        let roff = out_row_offs[ki];
+        out_vals[roff..roff + local.len].copy_from(local[..]);
+    }
+    return true;
+}
+
+// Persistent-pool fused Decode -> Filter -> GroupBy (zero per-query thread spawn/join!).
+fn filter_groupby_u32_chunks_pool(pool: const RgPool&, raw_chunks: const u8[:],
+                                  meta: const parquet::ParquetFileMeta&, val_ci: i64,
+                                  kept_rgs: const i64[:], chunk_offs: const i64[:],
+                                  chunk_lens: const i64[:], thresh: u32, num_groups: i64,
+                                  out_sums: u64[>..]&, out_counts: i64[>..]&) -> bool {
+    out_sums.clear();
+    out_counts.clear();
+    if num_groups <= 0 || num_groups > 64 { return false; }
+    out_sums.resize(num_groups, 0);
+    out_counts.resize(num_groups, 0);
+    let nk = kept_rgs.len;
+    if nk == 0 { return true; }
+    if val_ci < 0 || val_ci >= meta.schema.len { return false; }
+    if chunk_offs.len != nk || chunk_lens.len != nk { return false; }
+    let col_null = meta.schema[val_ci].nullable;
+    var cms: parquet::ReadColChunkMeta[>..] = [];
+    cms.resize(nk, parquet::ReadColChunkMeta {});
+    for ki in 0..nk {
+        let rgi = kept_rgs[ki];
+        if rgi < 0 || rgi >= meta.rgs.len { return false; }
+        let rg = meta.rgs[rgi];
+        if rg.col_start < 0 || val_ci >= rg.col_count ||
+           rg.col_start >= meta.cols.len || val_ci >= meta.cols.len - rg.col_start { return false; }
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        if coff < 0 || clen < 0 || coff > raw_chunks.len || clen > raw_chunks.len - coff { return false; }
+        cms[ki] = meta.cols[rg.col_start + val_ci];
+    }
+    #if TARGET_OS != "wasi" {
+        if pool.active && pool.wids.len > 0 && nk > 1 {
+            var nw = pool.wids.len + 1;
+            if nw > nk { nw = nk; }
+            let reply_to = worker_id();
+            var sent: i64 = 0;
+            var all_ok = true;
+            var cbuf: u8[>..] = [];
+            for ki in 0..nk {
+                let slot = ki % nw;
+                if slot == 0 { continue; }
+                let coff = chunk_offs[ki];
+                let clen = chunk_lens[ki];
+                cbuf.clear();
+                cbuf.append(raw_chunks[coff..coff + clen]);
+                if mput(pool.wids[slot - 1], RgWorkJob {
+                    ki: ki, reply_to: reply_to, mode: 1, cm: cms[ki], nullable: col_null,
+                    thresh: thresh, num_groups: num_groups, bytes: copy(cbuf),
+                }) {
+                    sent += 1;
+                } else {
+                    all_ok = false;
+                }
+            }
+            var l_sums: u64[64] = [0; 64];
+            var l_cnts: i64[64] = [0; 64];
+            var scratch: u32[>..] = [];
+            var ki0: i64 = 0;
+            while ki0 < nk {
+                let coff = chunk_offs[ki0];
+                let clen = chunk_lens[ki0];
+                if !eval_rg_gb_u32(raw_chunks[coff..coff + clen], cms[ki0], col_null,
+                                   thresh, num_groups, scratch, l_sums[..], l_cnts[..]) {
+                    all_ok = false;
+                }
+                ki0 += nw;
+            }
+            for g in 0..num_groups {
+                out_sums[g] += l_sums[g];
+                out_counts[g] += l_cnts[g];
+            }
+            for _ in 0..sent {
+                let res = mget<RgGbRes>();
+                if !res.ok { all_ok = false; }
+                else {
+                    for g in 0..num_groups {
+                        out_sums[g] += res.sums[g];
+                        out_counts[g] += res.counts[g];
+                    }
+                }
+            }
+            return all_ok;
+        }
+    }
     var local: u32[>..] = [];
     for ki in 0..nk {
         let coff = chunk_offs[ki];

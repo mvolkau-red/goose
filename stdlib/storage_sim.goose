@@ -270,6 +270,86 @@ fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync:
     return IoResult { status: IoStatus.Ok, bytes: w_bytes };
 }
 
+// Stage 43B: CPU/IO overlapped write+sync — submits async write+fsync SQEs into `io_ring` FIRST,
+// runs `F()` (e.g. SIMD BLAKE3 hashing) on CPU while NVMe DMA / `fdatasync` is in flight, then reaps CQEs!
+fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:], datasync: bool = true) -> IoResult {
+    if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+    if data.len > d.max_io_bytes {
+        let step = if d.align > 0 && d.max_io_bytes >= d.align {
+            (d.max_io_bytes / d.align) * d.align
+        } else {
+            d.max_io_bytes
+        };
+        if step <= 0 || offset < 0 || data.len > 9223372036854775807 - offset {
+            return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+        }
+        let wave_cap = if d.batch_cap > 0 && d.batch_cap < 64 { d.batch_cap } else { 64 };
+        var offs: i64[64] = [0; 64];
+        var doffs: i64[64] = [0; 64];
+        var lens: i64[64] = [0; 64];
+        var pos: i64 = 0;
+        var total_bytes: i64 = 0;
+        while pos < data.len {
+            var cnt: i64 = 0;
+            while pos < data.len && cnt < wave_cap {
+                let rem = data.len - pos;
+                let chunk = if rem > step { step } else { rem };
+                offs[cnt] = offset + pos;
+                doffs[cnt] = pos;
+                lens[cnt] = chunk;
+                pos += chunk;
+                cnt += 1;
+            }
+            let wr = direct_write_batch(d, offs[..cnt], data, doffs[..cnt], lens[..cnt]);
+            if !io_ok(wr) { return wr; }
+            total_bytes += wr.bytes;
+        }
+        let ftag = d.next_tag;
+        d.next_tag += 1;
+        if !io_ring::submit_file_fsync(d.ring_h, d.fd, datasync, ftag) {
+            return IoResult { status: IoStatus.Eio, bytes: -1 };
+        }
+        F();
+        var dummy: u8[>..] = [];
+        let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
+        if !io_ok(fr) { return fr; }
+        return IoResult { status: IoStatus.Ok, bytes: total_bytes };
+    }
+    let wtag = d.next_tag;
+    let ftag = d.next_tag + 1;
+    d.next_tag += 2;
+    if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    F();
+    var w_done = false;
+    var f_done = false;
+    var w_bytes: i64 = -1;
+    var f_ok = false;
+    for _ in 0..1024 {
+        if w_done && f_done { break; }
+        let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+        if evs < 0 { break; }
+        for k in 0..evs {
+            if d.ev_kinds[k] == io_ring::EV_FILE_WRITE && d.ev_slots[k] == wtag {
+                w_bytes = d.ev_lens[k];
+                w_done = true;
+            } else if d.ev_kinds[k] == io_ring::EV_FILE_FSYNC && d.ev_slots[k] == ftag {
+                f_ok = d.ev_lens[k] >= 0;
+                f_done = true;
+            } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
+                let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+                io_ring::release(lease);
+            }
+        }
+    }
+    if !w_done || !f_done || w_bytes != data.len || !f_ok {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    return IoResult { status: IoStatus.Ok, bytes: w_bytes };
+}
+
 // Multi-SQE pipelined batch write: submits up to `d.batch_cap` sector-aligned writes into `io_ring`
 // before reaping all completions in a single batch (`IORING_OP_WRITE_FIXED` on Linux!).
 // Fails closed (`IoStatus.Eio`) on any short write so truncated blocks can never silently succeed.

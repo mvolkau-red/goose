@@ -259,7 +259,178 @@ fn safety_ctrl_observe<T>(c: SafetyCtrl<T>&, cand_lat: f64, base_lat: f64, min_p
 }
 
 // -----------------------------------------------------------------------------
-// 3. Bundled 95/5 OptHandle (GP + TuRBO + ProxyGate + CAS v2 + Parquet/Arrow export)
+// 2b. Phase 43B: `SafetyCtrl<RuntimeKnobs>` Closed-Loop Autotune (`BwK` + `DtACI` + `<3 ns` `AtomicSnap`)
+// -----------------------------------------------------------------------------
+// Pure 32-byte POD (half cache-line -> `<3 ns` wait-free `AtomicSnap` read & instant rollback!).
+struct RuntimeKnobs {
+    kv_batch_max:     i32 = 64,   // GforkKV group-commit / AMAC mget batch (8..256)
+    kv_prefetch_dist: i32 = 8,    // GforkKV AMAC pipeline depth (2..16)
+    search_nprobe:    i32 = 16,   // GforkSearch IVF nprobe (1..128)
+    search_rescore_m: i32 = 64,   // GforkSearch rescore shortlist M (8..512)
+    search_probe_tau: f32 = 1.0,  // GforkSearch ProbeGate tau
+    stream_batch_max: i32 = 64,   // gfork_stream group-commit / replay batch (1..512)
+    stream_cache_mb:  i32 = 64,   // hot arena cap (MiB)
+    gpu_min_morsels:  i32 = 64,   // gpu_hybrid analytical floor (always >= 64 = 128k rows!)
+}
+
+// Online DtACI adaptive conformal tail-latency drift detector (non-poisonable baseline EMA).
+struct DtAciGuard {
+    alpha:      f64 = 0.05,
+    gamma:      f64 = 0.05,
+    alpha_t:    f64 = 0.05,
+    ema_p99_ms: f64 = 0.0,
+    drift_mult: f64 = 1.35,
+    breaches:   i64 = 0,
+    steps:      i64 = 0,
+}
+
+fn dtaci_observe(g: DtAciGuard&, obs_p99_ms: f64, sla_ms: f64) -> bool {
+    g.steps += 1;
+    if !is_finite(obs_p99_ms) || obs_p99_ms <= 0.0 || !is_finite(sla_ms) || sla_ms <= 0.0 {
+        g.breaches += 1;
+        g.alpha_t = clamp(g.alpha_t - g.gamma, 0.001, 0.5);
+        return true;
+    }
+    let dyn_lim = if g.ema_p99_ms > 0.0 {
+        min(sla_ms, g.ema_p99_ms * g.drift_mult * (0.9 + 2.0 * g.alpha_t))
+    } else {
+        sla_ms
+    };
+    let breach = obs_p99_ms > dyn_lim;
+    let err = if breach { 1.0 } else { 0.0 };
+    g.alpha_t = clamp(g.alpha_t + g.gamma * (g.alpha - err), 0.001, 0.5);
+    if breach {
+        g.breaches += 1;
+    } else {
+        g.ema_p99_ms = if g.ema_p99_ms <= 0.0 { obs_p99_ms } else { 0.85 * g.ema_p99_ms + 0.15 * obs_p99_ms };
+    }
+    return breach;
+}
+
+// Closed-loop autotuner composing `SafetyCtrl<RuntimeKnobs>` + `BwkRouter` + `DtAciGuard` + `SmoothE` hint.
+// Zero heap allocations (up to 16 knob profiles inline; `BwkRouter` passed by `&` to init/tick).
+const MAX_AUTOTUNE_PROFILES: i64 = 16;
+
+struct RuntimeAutotuner {
+    ctrl:         SafetyCtrl<RuntimeKnobs>,
+    aci:          DtAciGuard       = DtAciGuard {},
+    profiles:     RuntimeKnobs[16],
+    n_profiles:   i64              = 0,
+    active_arm:   i64              = 0,
+    safe_arm:     i64              = 0,
+    epoch_seq:    u64              = 1,
+    base_p99_ms:  f64              = 0.0,
+    smoothe_gain: f64              = 1.0,
+    min_pairs:    i64              = 8,
+}
+
+fn sanitize_knobs(k: RuntimeKnobs) -> RuntimeKnobs {
+    return RuntimeKnobs {
+        kv_batch_max:     clamp(k.kv_batch_max, 8, 256),
+        kv_prefetch_dist: clamp(k.kv_prefetch_dist, 2, 16),
+        search_nprobe:    clamp(k.search_nprobe, 1, 128),
+        search_rescore_m: clamp(k.search_rescore_m, 8, 512),
+        search_probe_tau: if is_finite(k.search_probe_tau) && k.search_probe_tau > 0.0 { k.search_probe_tau } else { 1.0 },
+        stream_batch_max: clamp(k.stream_batch_max, 1, 512),
+        stream_cache_mb:  clamp(k.stream_cache_mb, 4, 4096),
+        gpu_min_morsels:  max(64, k.gpu_min_morsels),
+    };
+}
+
+fn autotune_init(at: RuntimeAutotuner&, bwk: BwkRouter&, profiles: const RuntimeKnobs[:], safe_arm: i64,
+                 sla_p99_ms: f64, cost_budget: f64, horizon: i64 = 10000,
+                 dwell_len: i64 = 4, alpha: f64 = 0.05) -> bool {
+    if profiles.len <= 0 || profiles.len > MAX_AUTOTUNE_PROFILES || safe_arm < 0 || safe_arm >= profiles.len ||
+       !is_finite(sla_p99_ms) || sla_p99_ms <= 0.0 || !is_finite(cost_budget) || cost_budget <= 0.0 ||
+       dwell_len < 0 || !is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        return false;
+    }
+    at.n_profiles = profiles.len;
+    for i in 0..profiles.len { at.profiles[i] = sanitize_knobs(profiles[i]); }
+    at.safe_arm = safe_arm;
+    at.active_arm = safe_arm;
+    at.epoch_seq = 1;
+    at.base_p99_ms = sla_p99_ms * 0.5;
+    at.smoothe_gain = 1.0;
+    at.aci = DtAciGuard { alpha: alpha, alpha_t: alpha, .. };
+    at.ctrl = safety_ctrl_init(at.profiles[safe_arm], sla_p99_ms, dwell_len, alpha);
+    let budgets: f64[2] = [sla_p99_ms, cost_budget];
+    bwk_init(bwk, profiles.len, 2, safe_arm, budgets[..], horizon);
+    return true;
+}
+
+inline fn autotune_read(at: const RuntimeAutotuner&) -> const RuntimeKnobs& {
+    return safety_ctrl_read(at.ctrl);
+}
+
+fn autotune_apply_smoothe(at: RuntimeAutotuner&, cost_ratio: f64) {
+    if is_finite(cost_ratio) && cost_ratio > 0.0 {
+        at.smoothe_gain = clamp(cost_ratio, 0.25, 4.0);
+    }
+}
+
+fn autotune_reset_window(at: RuntimeAutotuner&) {
+    if at.ctrl.phase == CTRL_STABLE && at.ctrl.dwell_rem == 0 {
+        at.ctrl.flips = 0;
+    }
+}
+
+// Closed-loop tick: returns 0 (hold), 1 (promoted canary), -1 (rolled back via AtomicSnap), 2 (proposed canary).
+fn autotune_tick(at: RuntimeAutotuner&, bwk: BwkRouter&, obs_p99_ms: f64, obs_cost: f64, reward: f64) -> i64 {
+    if at.n_profiles <= 0 { return 0; }
+    let drift = dtaci_observe(at.aci, obs_p99_ms, at.ctrl.sla_limit);
+    let r_ok = is_finite(reward) && is_finite(obs_p99_ms) && is_finite(obs_cost) &&
+               obs_p99_ms > 0.0 && obs_cost >= 0.0;
+    let c_lat = if r_ok { obs_p99_ms } else { at.ctrl.sla_limit * 2.0 };
+    let c_res = if r_ok { obs_cost } else { 1e9 };
+    let r_eff = if r_ok { clamp(reward * at.smoothe_gain, 0.0, 1.0) } else { 0.0 };
+    let costs: f64[2] = [c_lat, c_res];
+    bwk_update(bwk, at.active_arm, r_eff, costs[..]);
+
+    if at.ctrl.phase == CTRL_CANARY {
+        let base = if at.base_p99_ms > 0.0 { at.base_p99_ms } else { at.ctrl.sla_limit };
+        let eff_lat = if drift || !r_ok { at.ctrl.sla_limit + 1.0 } else { obs_p99_ms };
+        let res = safety_ctrl_observe(at.ctrl, eff_lat, base, at.min_pairs);
+        if res == -1 {
+            at.active_arm = at.safe_arm;
+            return -1;
+        }
+        if res == 1 {
+            at.safe_arm = at.active_arm;
+            at.base_p99_ms = obs_p99_ms;
+            return 1;
+        }
+        return 0;
+    }
+
+    // CTRL_STABLE: emergency `<3 ns` AtomicSnap rollback to baseline safe arm on tail-latency drift!
+    let base_safe = if bwk.safe_arm >= 0 && bwk.safe_arm < at.n_profiles { bwk.safe_arm } else { at.safe_arm };
+    if drift && at.active_arm != base_safe && base_safe >= 0 && base_safe < at.n_profiles {
+        let _ = atomic_snap_publish(at.ctrl.snap, at.profiles[base_safe]);
+        at.ctrl.safe_val = at.profiles[base_safe];
+        at.safe_arm = base_safe;
+        at.active_arm = base_safe;
+        at.ctrl.rollbacks += 1;
+        at.ctrl.dwell_rem = at.ctrl.dwell_len;
+        return -1;
+    }
+    if r_ok && !drift {
+        at.base_p99_ms = if at.base_p99_ms <= 0.0 { obs_p99_ms } else { 0.85 * at.base_p99_ms + 0.15 * obs_p99_ms };
+    }
+    let _ = safety_ctrl_observe(at.ctrl, c_lat, at.base_p99_ms, at.min_pairs);
+    if at.ctrl.dwell_rem == 0 && at.ctrl.flips < at.ctrl.max_flips {
+        let cand = bwk_select(bwk);
+        if cand >= 0 && cand < at.n_profiles && cand != at.safe_arm {
+            at.epoch_seq += 1;
+            let tok = issue_actuation_token(at.epoch_seq);
+            if safety_ctrl_propose(at.ctrl, at.profiles[cand], tok) {
+                at.active_arm = cand;
+                return 2;
+            }
+        }
+    }
+    return 0;
+}
 // -----------------------------------------------------------------------------
 // 95/5 zero-config OptConfig (0 fields auto-scale cleanly from `dim`).
 struct OptConfig {

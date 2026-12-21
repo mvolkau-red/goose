@@ -349,7 +349,8 @@ fn rag_query_top3(rag: const PatternRag&, s_idx: const gfork_search::SearchIndex
         // Exclude any exemplar whose `shield_mask` conflicts with the target's §8.2 shields!
         if (m.shield_mask & target_shield_mask) != 0 { continue; }
         if filter_bn && m.bottleneck != bn_u8 { continue; }
-        let d = m.doc_id as i64;
+        let d = gfork_search::search_doc_slot(s_idx, m.doc_id);
+        if d < 0 { continue; }
         let mi = d / gfork_search::MORSEL_DOCS;
         let bit = d % gfork_search::MORSEL_DOCS;
         if mi >= 0 && mi < attr_masks.len {

@@ -3,7 +3,7 @@
 // (CRN + antithetic pairs + centered rank shaping + SAVI early-kill).
 namespace gfork_opt;
 
-import std, math, vsimd;
+import std, math, vsimd, prof;
 
 // Ament et al. (NeurIPS 2023) exact stabilized log(phi(z) + z * Phi(z)) — 0 underflow down to z = -1000!
 pure fn log_h(z: f64) -> f64 {
@@ -363,35 +363,14 @@ fn proxy_gate_record(pg: ProxyGate&, f_lo: f64, f_hi: f64) -> bool {
 // default 0.25) across ALL `n` pairs without mid-loop prefix poisoning or stale-ring pollution!
 fn proxy_gate_check_calibration(pg: ProxyGate&, sim_vals: const f64[:], live_vals: const f64[:],
                                 max_rel_err: f64 = 0.25) -> bool, f64, f64 {
-    let n = sim_vals.len;
-    let min_req = max(pg.min_pairs, 2);
-    if n < min_req || n != live_vals.len || !is_finite(max_rel_err) || max_rel_err < 0.0 ||
-       !is_finite(pg.min_rho) {
+    let ok, rho, worst_err = prof::proxy_gate_eval(sim_vals, live_vals, pg.min_rho, max_rel_err, pg.min_pairs);
+    if worst_err >= 1e29 {
         pg.disabled = true;
         pg.last_rho = 0.0;
         return false, 0.0, 1e30;
     }
-    var worst_err: f64 = 0.0;
-    for i in 0..n {
-        let sv = sim_vals[i];
-        let lv = live_vals[i];
-        if !is_finite(sv) || !is_finite(lv) || sv <= 0.0 || lv <= 0.0 {
-            pg.disabled = true;
-            pg.last_rho = 0.0;
-            return false, 0.0, 1e30;
-        }
-        let ratio = sv / lv;
-        if !is_finite(ratio) {
-            pg.disabled = true;
-            pg.last_rho = 0.0;
-            return false, 0.0, 1e30;
-        }
-        let rel = abs(ratio - 1.0);
-        if rel > worst_err { worst_err = rel; }
-    }
-    let rho = spearman_rho(sim_vals, live_vals);
-    let ok = is_finite(rho) && rho >= pg.min_rho && worst_err <= max_rel_err;
     // Reset & sync `ProxyGate` ring with the tail `min(n, 32)` pairs of this calibrated batch!
+    let n = sim_vals.len;
     let keep = min(n, 32);
     let start = n - keep;
     for k in 0..32 {

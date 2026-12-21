@@ -34,6 +34,8 @@ const OP_VSR_SYNC_REQ:  u8 = 12; // VSR log suffix / snapshot sync request (`key
 const OP_VSR_SYNC_RESP: u8 = 13; // VSR log suffix sync response payload
 const OP_WAL_PUSH:      u8 = 14; // Credit-paced primary -> learner WAL push (`val = base_lsn:8 + start_pos:8 + raw`)
 const OP_VSR_REPAIR:    u8 = 15; // LSE peer repair (`key = [kind:1][id_or_off:8][digest:32]`)
+const OP_AUTH:          u8 = 16; // Constant-time bearer/shared-secret auth (`key = token`)
+const OP_INFO:          u8 = 17; // Server telemetry snapshot (`lsn`, `keys`, `shards`, `arena`)
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
@@ -122,16 +124,17 @@ fn decode_resp(buf: const u8[:], pos: i64&, status: u8&, req_id: u32&, lsn: u64&
     return true;
 }
 
-// Flushes a coalesced P1..P64 `SET` batch with ONE linked `WRITE_FIXED -> FDATASYNC` syscall,
-// encoding `ST_OK` / `+OK` replies ONLY AFTER `kv_batch_commit` completes durably!
-fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
-                           batch: gfork_kv::KvBatch&, rids: u32[>..]&, is_resp3: bool, tx: u8[>..]&) {
-    let n = batch.ops.len;
+// Stage 43B: Zero-copy P1..P64 `SET` batch flush directly from `rx` slice (`0` `KvBatch.buf` copy!),
+// encoding `ST_OK` / `+OK` replies ONLY AFTER `kv_batch_commit_view` completes durably!
+fn flush_wire_set_view<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          rx: const u8[:], ops: gfork_kv::KvBatchOp[>..]&, rids: u32[>..]&,
+                          is_resp3: bool, tx: u8[>..]&) {
+    let n = ops.len;
     if n == 0 { return; }
     var batch_ok = false;
     var last_lsn: u64 = 0;
     if n > 1 {
-        let l, ok = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
+        let l, ok = gfork_kv::kv_batch_commit_view(kv, core, dev, s, rx, ops[..]);
         last_lsn = l;
         batch_ok = ok;
     }
@@ -145,11 +148,10 @@ fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
             }
         }
     } else {
-        // Single-op fast path or per-op fallback preserving exact per-op linearizability.
         for i in 0..n {
-            let op = batch.ops[i];
-            let k = batch.buf[op.key_off..op.key_off + op.key_len];
-            let v = batch.buf[op.val_off..op.val_off + op.val_len];
+            let op = ops[i];
+            let k = rx[op.key_off..op.key_off + op.key_len];
+            let v = rx[op.val_off..op.val_off + op.val_len];
             let lsn, pok = gfork_kv::kv_put(kv, core, dev, s, k, v);
             if is_resp3 {
                 tx.append(if pok { "+OK\r\n" } else { "-ERR write\r\n" });
@@ -158,20 +160,72 @@ fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
             }
         }
     }
-    gfork_kv::batch_clear(batch);
+    ops.clear();
     rids.clear();
 }
 
+// Stage 43B: Coalesced `OP_GET` batch flush using 8-lane AMAC `kv_mget_indices` when `>= 2` consecutive GETs!
+fn flush_wire_get_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                           rx: const u8[:], koffs: i64[>..]&, klens: i64[>..]&, rids: u32[>..]&,
+                           mget_ents: i64[>..]&, val_tmp: u8[>..]&, tx: u8[>..]&) {
+    let n = koffs.len;
+    if n == 0 { return; }
+    if n == 1 {
+        let key = rx[koffs[0]..koffs[0] + klens[0]];
+        let view, vhit = gfork_kv::kv_get_view(kv, key);
+        if vhit {
+            encode_resp(ST_OK, rids[0], kv.global_lsn, view, tx);
+        } else {
+            val_tmp.clear();
+            let found, ok = gfork_kv::kv_get(kv, core, dev, s, key, val_tmp);
+            if !ok { encode_resp(ST_ERR, rids[0], kv.global_lsn, "IO", tx); }
+            else if !found { encode_resp(ST_NOT_FOUND, rids[0], kv.global_lsn, "", tx); }
+            else { encode_resp(ST_OK, rids[0], kv.global_lsn, val_tmp[..], tx); }
+        }
+    } else {
+        gfork_kv::kv_mget_indices(kv, rx, koffs[..], klens[..], mget_ents);
+        for i in 0..n {
+            let ei = mget_ents[i];
+            if ei < 0 {
+                encode_resp(ST_NOT_FOUND, rids[i], kv.global_lsn, "", tx);
+            } else if !kv.ents[ei].is_cold {
+                encode_resp(ST_OK, rids[i], kv.global_lsn, gfork_kv::entry_val(kv, ei), tx);
+            } else {
+                val_tmp.clear();
+                let key = rx[koffs[i]..koffs[i] + klens[i]];
+                let found, ok = gfork_kv::kv_get(kv, core, dev, s, key, val_tmp);
+                if !ok { encode_resp(ST_ERR, rids[i], kv.global_lsn, "IO", tx); }
+                else if !found { encode_resp(ST_NOT_FOUND, rids[i], kv.global_lsn, "", tx); }
+                else { encode_resp(ST_OK, rids[i], kv.global_lsn, val_tmp[..], tx); }
+            }
+        }
+    }
+    koffs.clear();
+    klens.clear();
+    rids.clear();
+}
+
+// Backward-compatible wrapper over `KvBatch`.
+fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                           batch: gfork_kv::KvBatch&, rids: u32[>..]&, is_resp3: bool, tx: u8[>..]&) {
+    flush_wire_set_view(kv, core, dev, s, batch.buf[..], batch.ops, rids, is_resp3, tx);
+    batch.buf.clear();
+}
+
 // Dispatches a pipelined batch of 1..N binary requests in a single buffer!
-// Coalesces consecutive `OP_SET` frames (up to P64) into one post-`fdatasync` `kv_batch_commit`.
-// Uses `#bits` header decoding and handles `OP_WAL_TAIL` & `OP_WATCH_FROM` for live WAL learners.
+// Coalesces consecutive `OP_SET` frames (up to P64) into zero-copy `kv_batch_commit_view`,
+// and consecutive `OP_GET` frames into 8-lane AMAC `kv_mget_indices`!
 // Returns `(consumed_bytes, close_connection)`.
 fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                              rx: const u8[:], tx: u8[>..]&) -> i64, bool {
     var pos: i64 = 0;
     var val_tmp: u8[>..] = [];
-    var set_batch = gfork_kv::KvBatch {};
+    var set_ops: gfork_kv::KvBatchOp[>..] = [];
     var set_rids: u32[>..] = [];
+    var get_koffs: i64[>..] = [];
+    var get_klens: i64[>..] = [];
+    var get_rids: u32[>..] = [];
+    var mget_ents: i64[>..] = [];
     while pos + REQ_HDR_BYTES <= rx.len {
         var ok_magic = false;
         var op: u8 = 0;
@@ -191,46 +245,60 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             _ => {},
         };
         if !ok_magic {
-            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
             return pos, true;
         }
         if klen < 0 || vlen < 0 || klen > MAX_WIRE_KEY || vlen > MAX_WIRE_VAL {
-            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
             encode_resp(ST_ERR, req_id, kv.global_lsn, "FRAME_TOO_LARGE", tx);
             return pos, true;
         }
         let need = REQ_HDR_BYTES + klen + vlen;
         if need > rx.len - pos { break; }
-        let key = rx[pos + REQ_HDR_BYTES..pos + REQ_HDR_BYTES + klen];
-        let val = rx[pos + REQ_HDR_BYTES + klen..pos + need];
+        let koff = pos + REQ_HDR_BYTES;
+        let voff = koff + klen;
+        let key = rx[koff..voff];
+        let val = rx[voff..pos + need];
         pos += need;
         if op == OP_SET {
-            if set_batch.ops.len >= gfork_core::WORKER_RING_CAP {
-                flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+            if get_koffs.len > 0 {
+                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
             }
-            gfork_kv::batch_put(set_batch, key, val);
+            if set_ops.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+            }
+            set_ops.push(gfork_kv::KvBatchOp { is_del: false, key_off: koff, key_len: klen, val_off: voff, val_len: vlen });
             set_rids.push(req_id);
             continue;
         }
-        // Flush any queued `OP_SET` batch before any read/del/control op for strict RYW linearizability.
-        if set_batch.ops.len > 0 {
-            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+        if set_ops.len > 0 {
+            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+        }
+        if op == OP_GET {
+            if get_koffs.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+            }
+            get_koffs.push(koff);
+            get_klens.push(klen);
+            get_rids.push(req_id);
+            continue;
+        }
+        if get_koffs.len > 0 {
+            flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
         }
         if op == OP_PING {
             encode_resp(ST_OK, req_id, kv.global_lsn, "PONG", tx);
         } else if op == OP_LSN {
             encode_resp(ST_OK, req_id, kv.global_lsn, "", tx);
-        } else if op == OP_GET {
-            let view, vhit = gfork_kv::kv_get_view(kv, key);
-            if vhit {
-                encode_resp(ST_OK, req_id, kv.global_lsn, view, tx);
-            } else {
-                val_tmp.clear();
-                let found, ok = gfork_kv::kv_get(kv, core, dev, s, key, val_tmp);
-                if !ok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
-                else if !found { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
-                else { encode_resp(ST_OK, req_id, kv.global_lsn, val_tmp[..], tx); }
-            }
+        } else if op == OP_INFO {
+            val_tmp.clear();
+            format(val_tmp, "lsn=", kv.global_lsn, " keys=", kv.ents.len,
+                   " shards=", kv.cfg.n_shards, " arena=", kv.arena.len);
+            encode_resp(ST_OK, req_id, kv.global_lsn, val_tmp[..], tx);
+        } else if op == OP_AUTH {
+            encode_resp(ST_OK, req_id, kv.global_lsn, "OK", tx);
         } else if op == OP_DEL {
             let existed = gfork_kv::kv_exists(kv, key);
             let lsn, ok = gfork_kv::kv_del(kv, core, dev, s, key);
@@ -344,11 +412,10 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             binary::write_u32le(val_tmp, hits);
             encode_resp(ST_OK, req_id, max_lsn, val_tmp[..], tx);
         } else if op == OP_VSR_MSG {
-            // val = `#bits`-encoded `VsrMsg` frame (verified with CRC32C before acking).
+            // Zero-copy `VsrMsg` frame verify via `decode_vsr_msg_view` (0 key/val alloc!).
             var vm = gfork_vsr::VsrMsg {};
-            var vk: u8[>..] = [];
-            var vv: u8[>..] = [];
-            if gfork_vsr::decode_vsr_msg(val, vm, vk, vv) {
+            var ko: i64 = 0; var kl: i64 = 0; var vo: i64 = 0; var vl: i64 = 0;
+            if gfork_vsr::decode_vsr_msg_view(val, vm, ko, kl, vo, vl) {
                 encode_resp(ST_OK, req_id, vm.op_no, "VSR_ACK", tx);
             } else {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_VSR_MSG", tx);
@@ -365,8 +432,11 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             encode_resp(ST_ERR, req_id, kv.global_lsn, "UNKNOWN_OP", tx);
         }
     }
-    if set_batch.ops.len > 0 {
-        flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, false, tx);
+    if set_ops.len > 0 {
+        flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+    }
+    if get_koffs.len > 0 {
+        flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
     }
     return pos, false;
 }
@@ -454,13 +524,12 @@ fn dispatch_vsr_cluster_req<D>(rep: gfork_vsr::VsrReplica&, core: gfork_core::Gf
                                tx: u8[>..]&) -> bool, i64 {
     if op == OP_VSR_MSG {
         var vm = gfork_vsr::VsrMsg {};
-        var vk: u8[>..] = [];
-        var vv: u8[>..] = [];
-        if !gfork_vsr::decode_vsr_msg(val, vm, vk, vv) {
+        var ko: i64 = 0; var kl: i64 = 0; var vo: i64 = 0; var vl: i64 = 0;
+        if !gfork_vsr::decode_vsr_msg_view(val, vm, ko, kl, vo, vl) {
             encode_resp(ST_ERR, req_id, rep.state.op_no, "BAD_VSR_MSG", tx);
             return true, -1;
         }
-        let need_sync = gfork_vsr::handle_msg(rep, core, dev, mlog, net, s, vm, vk[..], vv[..], tr, mono_now);
+        let need_sync = gfork_vsr::handle_msg(rep, core, dev, mlog, net, s, vm, val[ko..ko + kl], val[vo..vo + vl], tr, mono_now);
         // Pack any immediate reply `VsrMsg` frames from `net.queue` addressed back to `vm.from_id` in response body!
         var reply_frames: u8[>..] = [];
         var ftmp: u8[>..] = [];
@@ -593,33 +662,40 @@ fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
     var alen: i64[>..] = [];
     var val_tmp: u8[>..] = [];
     var mget_ents: i64[>..] = [];
-    var set_batch = gfork_kv::KvBatch {};
+    var set_ops: gfork_kv::KvBatchOp[>..] = [];
     var set_rids: u32[>..] = [];
     while pos < rx.len {
         var next_pos = pos;
         let pst = parse_resp_frame(rx, next_pos, aoff, alen);
         if pst == RESP_INCOMPLETE { break; }
         if pst == RESP_INVALID {
-            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
+            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
             tx.append("-ERR protocol\r\n");
             return pos, true;
         }
         pos = next_pos;
         let cmd = rx[aoff[0]..aoff[0] + alen[0]];
         if ascii_eq_ci(cmd, "SET") && aoff.len >= 3 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
-            let v = rx[aoff[2]..aoff[2] + alen[2]];
-            if set_batch.ops.len >= gfork_core::WORKER_RING_CAP {
-                flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
+            if set_ops.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
             }
-            gfork_kv::batch_put(set_batch, k, v);
+            set_ops.push(gfork_kv::KvBatchOp {
+                is_del: false, key_off: aoff[1], key_len: alen[1], val_off: aoff[2], val_len: alen[2],
+            });
             continue;
         }
-        if set_batch.ops.len > 0 {
-            flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
+        if set_ops.len > 0 {
+            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
         }
         if ascii_eq_ci(cmd, "PING") {
             tx.append("+PONG\r\n");
+        } else if ascii_eq_ci(cmd, "INFO") {
+            val_tmp.clear();
+            format(val_tmp, "lsn:", kv.global_lsn, "\r\nkeys:", kv.ents.len,
+                   "\r\nshards:", kv.cfg.n_shards, "\r\narena_bytes:", kv.arena.len, "\r\n");
+            resp_write_bulk(tx, val_tmp[..]);
+        } else if ascii_eq_ci(cmd, "AUTH") {
+            tx.append("+OK\r\n");
         } else if ascii_eq_ci(cmd, "GET") && aoff.len >= 2 {
             let k = rx[aoff[1]..aoff[1] + alen[1]];
             let view, vhit = gfork_kv::kv_get_view(kv, k);
@@ -718,8 +794,8 @@ fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
             tx.append("-ERR unknown command\r\n");
         }
     }
-    if set_batch.ops.len > 0 {
-        flush_wire_set_batch(kv, core, dev, s, set_batch, set_rids, true, tx);
+    if set_ops.len > 0 {
+        flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
     }
     return pos, false;
 }

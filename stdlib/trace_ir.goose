@@ -55,6 +55,7 @@ struct TraceEvent {
 }
 
 root struct TraceLog {
+    enabled:  bool            = true,
     events:   TraceEvent[>..] = [],
     pool:     u8[>..]         = [],
     // Deduplicated span-interning table (open-addressed hash index into `pool`).
@@ -144,6 +145,7 @@ fn intern_log_span(log: TraceLog&, s: const u8[:]) -> i64, i64 {
 fn record(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: u64,
           kind: EventKind, actor: const u8[:], peer: const u8[:], label: const u8[:],
           parent_span_id: u64 = 0, cause_lsn: u64 = 0, trace_id_hi: u64 = 0, dur_ns: u64 = 0) {
+    if !log.enabled { return; }
     let ao, al = intern_log_span(log, actor);
     let po, pl = intern_log_span(log, peer);
     let lo, ll = intern_log_span(log, label);
@@ -172,6 +174,7 @@ inline fn record_loc(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: 
                      kind: EventKind, actor: const u8[:], peer: const u8[:], label: const u8[:],
                      capture: bool = !BUILD_RELEASE, parent_span_id: u64 = 0, cause_lsn: u64 = 0,
                      trace_id_hi: u64 = 0, dur_ns: u64 = 0, loc: SrcLoc = SrcLoc {}) {
+    if !log.enabled { return; }
     let ao, al = intern_log_span(log, actor);
     let po, pl = intern_log_span(log, peer);
     let lo, ll = intern_log_span(log, label);

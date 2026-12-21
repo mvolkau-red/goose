@@ -2,7 +2,7 @@
 // correlation for the mandatory lying-proxy circuit breaker.
 namespace gfork_opt;
 
-import std, math;
+import std, prof;
 
 // Exact 32-bit bit reversal for Laine-Karras / Burley Owen scrambling (Z3-provable involution!).
 pure fn bitrev32_twice(x: u32) -> u32 { return bitrev32(bitrev32(x)); }
@@ -143,43 +143,7 @@ fn sobol_point(idx: u32, dim: i64, seed: u32, out: f64[:]) {
     }
 }
 
-// Exact tie-averaged Spearman rank correlation rho in [-1, 1].
-// Powers the mandatory rho >= 0.6 lying-proxy circuit breaker (fails closed to 0.0 on NaN/Inf).
-fn spearman_rho(a: const f64[:], b: const f64[:]) -> f64 {
-    let n = min(a.len, b.len);
-    if n < 2 { return 0.0; }
-    for i in 0..n {
-        if !is_finite(a[i]) || !is_finite(b[i]) { return 0.0; }
-    }
-    var ra: f64[>..] = [];
-    var rb: f64[>..] = [];
-    ra.resize(n, 0.0);
-    rb.resize(n, 0.0);
-    for i in 0..n {
-        var lt_a = 0.0;
-        var eq_a = 0.0;
-        var lt_b = 0.0;
-        var eq_b = 0.0;
-        for j in 0..n {
-            if a[j] < a[i] { lt_a += 1.0; }
-            else if a[j] == a[i] { eq_a += 1.0; }
-            if b[j] < b[i] { lt_b += 1.0; }
-            else if b[j] == b[i] { eq_b += 1.0; }
-        }
-        ra[i] = lt_a + 0.5 * (eq_a - 1.0);
-        rb[i] = lt_b + 0.5 * (eq_b - 1.0);
-    }
-    let mean = 0.5 * (n - 1);
-    var num = 0.0;
-    var da = 0.0;
-    var db = 0.0;
-    for i in 0..n {
-        let xa = ra[i] - mean;
-        let xb = rb[i] - mean;
-        num += xa * xb;
-        da += xa * xa;
-        db += xb * xb;
-    }
-    if !(da > 0.0) || !(db > 0.0) { return 0.0; }
-    return clamp(num / sqrt(da * db), -1.0, 1.0);
+// Exact tie-averaged Spearman rank correlation rho in [-1, 1] (delegates to pure `stdlib/prof`).
+pure fn spearman_rho(a: const f64[:], b: const f64[:]) -> f64 {
+    return prof::spearman_rho(a, b);
 }

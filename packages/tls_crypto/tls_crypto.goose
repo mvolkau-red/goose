@@ -289,3 +289,69 @@ fn jwk_ed25519_spki_der(pub32: const u8[:], out: u8[>..]&) -> bool {
     out.append(pub32);
     return true;
 }
+
+// ---- Stage 43B: `pgwire` Generic Memory-BIO TLS Transport Adapter (`0` stdlib -> packages imports!) ----
+// Implements the 7-method `pgwire` TLS BIO protocol (`tls_is_real`, `tls_start`, `tls_handshake`,
+// `tls_feed_net`, `tls_drain_net`, `tls_write_app`, `tls_read_app`, `tls_close`) with `min_tls13 = false`
+// (supports Postgres TLS 1.2 + TLS 1.3) and SNI = `host`.
+struct TlsBio {
+    ctx_h:  u64 = 0,
+    conn_h: u64 = 0,
+}
+
+pure fn ::tls_is_real(t: const tls_crypto::TlsBio&) -> bool {
+    let _ = t.ctx_h;
+    return true;
+}
+
+fn ::tls_close(t: tls_crypto::TlsBio&) {
+    if t.conn_h != 0 {
+        let _ = tls_crypto::raw_shutdown(t.conn_h);
+        tls_crypto::raw_conn_free(t.conn_h);
+        t.conn_h = 0;
+    }
+    if t.ctx_h != 0 {
+        tls_crypto::raw_ctx_free(t.ctx_h);
+        t.ctx_h = 0;
+    }
+}
+
+fn ::tls_start(t: tls_crypto::TlsBio&, host: const u8[:], verify_peer: bool, ca_pem: const u8[:]) -> bool {
+    ::tls_close(t);
+    if tls_crypto::available() == 0 { return false; }
+    let ctx_h = tls_crypto::raw_ctx_new(0, if verify_peer { 1 } else { 0 }, 0, ca_pem, "", "");
+    if ctx_h == 0 { return false; }
+    let conn_h = tls_crypto::raw_conn_new(ctx_h, 0, host, "");
+    if conn_h == 0 {
+        tls_crypto::raw_ctx_free(ctx_h);
+        return false;
+    }
+    t.ctx_h = ctx_h;
+    t.conn_h = conn_h;
+    return true;
+}
+
+fn ::tls_handshake(t: tls_crypto::TlsBio&) -> i32 {
+    if t.conn_h == 0 { return -1; }
+    return tls_crypto::raw_handshake(t.conn_h);
+}
+
+fn ::tls_feed_net(t: tls_crypto::TlsBio&, data: const u8[:]) -> i64 {
+    if t.conn_h == 0 { return -1; }
+    return tls_crypto::raw_feed_net(t.conn_h, data);
+}
+
+fn ::tls_drain_net(t: tls_crypto::TlsBio&, out: u8[>..]&) -> i64 {
+    if t.conn_h == 0 { return -1; }
+    return tls_crypto::raw_drain_net(t.conn_h, out);
+}
+
+fn ::tls_write_app(t: tls_crypto::TlsBio&, plain: const u8[:]) -> i64 {
+    if t.conn_h == 0 { return -1; }
+    return tls_crypto::raw_write_app(t.conn_h, plain);
+}
+
+fn ::tls_read_app(t: tls_crypto::TlsBio&, out: u8[>..]&, max_bytes: i64) -> i64 {
+    if t.conn_h == 0 { return -1; }
+    return tls_crypto::raw_read_app(t.conn_h, out, max_bytes);
+}

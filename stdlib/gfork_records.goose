@@ -548,23 +548,126 @@ simd fn filter_score_soa_inner(f0: const f32[:], f1: const f32[:], f2: const f32
     }
 }
 
-fn filter_score_soa(f0: const f32[:], f1: const f32[:], f2: const f32[:],
-                    tags: const u8[:], want_tag: u8, min_f0: f32,
-                    w0: f32, w1: f32, w2: f32, bias: f32,
-                    k: i64, out_rows: i64[>..]&, out_scores: f32[>..]&) {
+inline fn fss_heap_worse(s_a: f32, r_a: i64, s_b: f32, r_b: i64) -> bool {
+    if s_a != s_b { return s_a < s_b; }
+    return r_a > r_b;
+}
+
+inline fn fss_heap_sift_down(h_scores: f32[:], h_rows: i64[:], n: i64, i0: i64) {
+    var i = i0;
+    loop {
+        let l = i * 2 + 1;
+        if l >= n { break; }
+        let r = l + 1;
+        var best = l;
+        if r < n && fss_heap_worse(h_scores[r], h_rows[r], h_scores[l], h_rows[l]) {
+            best = r;
+        }
+        if !fss_heap_worse(h_scores[best], h_rows[best], h_scores[i], h_rows[i]) { break; }
+        let ts = h_scores[i]; h_scores[i] = h_scores[best]; h_scores[best] = ts;
+        let tr = h_rows[i];   h_rows[i] = h_rows[best];     h_rows[best] = tr;
+        i = best;
+    }
+}
+
+inline fn fss_heap_push(h_scores: f32[>..]&, h_rows: i64[>..]&, cap: i64, sc: f32, row: i64) {
+    if h_rows.len < cap {
+        var i = h_rows.len;
+        h_scores.push(sc);
+        h_rows.push(row);
+        while i > 0 {
+            let p = (i - 1) >> 1;
+            if !fss_heap_worse(h_scores[i], h_rows[i], h_scores[p], h_rows[p]) { break; }
+            let ts = h_scores[i]; h_scores[i] = h_scores[p]; h_scores[p] = ts;
+            let tr = h_rows[i];   h_rows[i] = h_rows[p];     h_rows[p] = tr;
+            i = p;
+        }
+    } else if fss_heap_worse(h_scores[0], h_rows[0], sc, row) {
+        h_scores[0] = sc;
+        h_rows[0] = row;
+        fss_heap_sift_down(h_scores[..], h_rows[..], cap, 0);
+    }
+}
+
+// Stage 43B: 1-pass fused AVX2 `cmpeq_u8x16` + `fma_f32x8` + inline `O(k)` min-heap + SIMD threshold reject (0 `O(N)` alloc!).
+simd fn filter_score_soa(f0: const f32[:], f1: const f32[:], f2: const f32[:],
+                         tags: const u8[:], want_tag: u8, min_f0: f32,
+                         w0: f32, w1: f32, w2: f32, bias: f32,
+                         k: i64, out_rows: i64[>..]&, out_scores: f32[>..]&) {
     out_rows.clear();
     out_scores.clear();
     let n = f0.len;
     if n <= 0 || k <= 0 || f1.len != n || f2.len != n || tags.len != n { return; }
-    var scores: f32[>..] = [];
-    scores.resize(n, -3.4e38);
-    filter_score_soa_inner(f0, f1, f2, tags, want_tag, min_f0, w0, w1, w2, bias, scores[..]);
-    var top_idx: i64[>..] = [];
-    sort_simd::argtopk_desc(scores[..], min(k, n), top_idx);
-    for idx in top_idx {
-        if !(scores[idx] > -3.0e38) { break; }
-        out_rows.push(idx);
-        out_scores.push(scores[idx]);
+    let cap = min(k, n);
+    var h_rows: i64[>..] = [];
+    var h_scores: f32[>..] = [];
+    let vw0 = vsimd::splat_f32x8(w0);
+    let vw1 = vsimd::splat_f32x8(w1);
+    let vw2 = vsimd::splat_f32x8(w2);
+    let vbias = vsimd::splat_f32x8(bias);
+    let vmin = vsimd::splat_f32x8(min_f0);
+    let vsent = vsimd::splat_f32x8(-3.0e38);
+    let vwant = vsimd::splat_u8x16(want_tag);
+    var vthresh = vsent;
+    var full = false;
+
+    var i: i64 = 0;
+    while i + 16 <= n {
+        let tmask16 = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(vsimd::load_u8x16(tags, i), vwant));
+        if tmask16 == 0 { i += 16; continue; }
+        for half in 0..2 {
+            let tmask8 = (tmask16 >> ((half * 8) as! u32)) & 255;
+            if tmask8 == 0 { continue; }
+            let base = i + half * 8;
+            let v0 = vsimd::load_f32x8(f0, base);
+            let pmask = vsimd::movemask_f32x8(vsimd::cmple_f32x8(vmin, v0)) & tmask8;
+            if pmask == 0 { continue; }
+            let v1 = vsimd::load_f32x8(f1, base);
+            let v2 = vsimd::load_f32x8(f2, base);
+            let raw_s = vsimd::fma_f32x8(v2, vw2, vsimd::fma_f32x8(v1, vw1, vsimd::fma_f32x8(v0, vw0, vbias)));
+            var cand_m = vsimd::movemask_f32x8(vsimd::cmplt_f32x8(vsent, raw_s)) & pmask;
+            if full {
+                cand_m &= vsimd::movemask_f32x8(vsimd::cmple_f32x8(vthresh, raw_s));
+            }
+            var m = cand_m as u64;
+            while m != 0 {
+                let lane = ctz(m);
+                let sc = raw_s.v[lane];
+                fss_heap_push(h_scores, h_rows, cap, sc, base + lane);
+                if h_rows.len == cap {
+                    full = true;
+                    vthresh = vsimd::splat_f32x8(h_scores[0]);
+                }
+                m &= m - 1;
+            }
+        }
+        i += 16;
+    }
+    while i < n {
+        if tags[i] == want_tag && f0[i] >= min_f0 {
+            let sc = mul_add(f2[i], w2, mul_add(f1[i], w1, mul_add(f0[i], w0, bias)));
+            if sc > -3.0e38 {
+                if !full || sc >= h_scores[0] {
+                    fss_heap_push(h_scores, h_rows, cap, sc, i);
+                    if h_rows.len == cap { full = true; }
+                }
+            }
+        }
+        i += 1;
+    }
+    let m_out = h_rows.len;
+    if m_out == 0 { return; }
+    // Heap-sort ascending (popping worst to the end) => final arrays are descending by score, ascending by row!
+    var sz = m_out;
+    while sz > 1 {
+        sz -= 1;
+        let ts = h_scores[0]; h_scores[0] = h_scores[sz]; h_scores[sz] = ts;
+        let tr = h_rows[0];   h_rows[0] = h_rows[sz];     h_rows[sz] = tr;
+        fss_heap_sift_down(h_scores[..], h_rows[..], sz, 0);
+    }
+    for j in 0..m_out {
+        out_rows.push(h_rows[j]);
+        out_scores.push(h_scores[j]);
     }
 }
 
@@ -2016,7 +2119,28 @@ fn check_records() {
         } else if ord_cnt > 1 {
             check_error(file, rn.line, str("gfork_records: #record struct `", owner, "` supports at most one `#index` field")[..]);
         } else if ok_rec {
-            ct_badge_sym(owner, "@records Hot/Cold SoA");
+            // Stage 43B: Stage-2 `DT_FIELD_ACCESS` hot-field read utilization audit.
+            let facc = decl_field_accesses();
+            let hot_owner = str(owner, "Hot");
+            var total_hot: i64 = 0;
+            var read_hot: i64 = 0;
+            for fd in fds {
+                if decl_str(pool, fd.owner) != owner { continue; }
+                let fnm = decl_str(pool, fd.name);
+                if ct_has_field_note(pool, cold_notes[..], owner, fnm) { continue; }
+                total_hot += 1;
+                var was_read = false;
+                for fa in facc {
+                    if (fa.access & FIELD_READ) == 0 { continue; }
+                    let fa_o = decl_str(pool, fa.owner);
+                    if (fa_o == owner || fa_o == hot_owner[..]) && decl_str(pool, fa.field) == fnm {
+                        was_read = true;
+                        break;
+                    }
+                }
+                if was_read { read_hot += 1; }
+            }
+            ct_badge_sym(owner, str("@records Hot/Cold SoA (read=", read_hot, "/", total_hot, ")")[..]);
         }
     }
 

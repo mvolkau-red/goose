@@ -479,6 +479,36 @@ fn decode_wal_frame(buf: const u8[:], expected_prev_crc: u32) -> DecodedWalFrame
     };
 }
 
+// Stage 43B: Zero-CRC Pass-2 WAL frame header decoder (call ONLY on bytes already CRC32C-verified in Pass 1!).
+pure fn decode_wal_frame_hdr(buf: const u8[:]) -> DecodedWalFrame {
+    if buf.len < WAL_REC_HDR { return DecodedWalFrame { .. }; }
+    return match buf[0..WAL_REC_HDR] {
+        #bits(magic: u32le, op: u8, tid: u8, klen: u16le, vlen: u32le,
+              lsn: u64le, ts: u64le, pcrc: u32le, fcrc: u32le) => {
+            let kl: i64 = klen;
+            let vl: i64 = vlen;
+            let tot = WAL_REC_HDR + kl + vl;
+            if magic != WAL_REC_MAGIC || tot > buf.len {
+                DecodedWalFrame { .. }
+            } else {
+                DecodedWalFrame {
+                    ok: true,
+                    op: op,
+                    table_id: tid,
+                    key_len: kl,
+                    val_len: vl,
+                    lsn: lsn,
+                    ts: ts,
+                    prev_crc: pcrc,
+                    frame_crc: fcrc,
+                    total_len: tot,
+                }
+            }
+        },
+        _ => DecodedWalFrame { .. },
+    };
+}
+
 // ============================================================================
 // 3. Flat-Arena Data Structures & Static BlockIo Dispatch
 // ============================================================================
@@ -1060,6 +1090,16 @@ fn bio_write_sync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data:
     return storage_sim::direct_write_sync(dev, off, data, true);
 }
 
+fn bio_write_sync_overlap<F>(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
+    if !storage_sim::io_ok(wr) { return wr; }
+    F();
+    return storage_sim::sim_dev_fsync(dev, s);
+}
+fn bio_write_sync_overlap<F>(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    return storage_sim::direct_write_sync_overlap(dev, off, data, true) { F(); };
+}
+
 fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
     return storage_sim::sim_dev_dir_fsync(dev, s);
 }
@@ -1402,8 +1442,8 @@ fn seal_wal_span(pages: u8[>..]&, page_start: i64, seq: u64) {
 }
 
 // Group-commits all queued worker SPSC writes into CRC32C hash-chained WAL pages + `fsync`,
-// then publishes post-commit `CommitNotice` (0 phantom pushes!).
-fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
+// overlapping `F()` on CPU while async NVMe `WRITE_FIXED -> FDATASYNC` is in flight!
+fn commit_batch_overlap<D, F>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     var batch: WalReq[>..] = [];
     for wi in 0..c.n_workers {
         var h = c.w_heads[wi].val;
@@ -1464,7 +1504,7 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     }
 
     let disk_off = WAL_START_OFF + (c.wal_tail_off as i64);
-    let wr = bio_write_sync(dev, s, disk_off, pages[..]);
+    let wr = bio_write_sync_overlap(dev, s, disk_off, pages[..]) { F(); };
     if !storage_sim::io_ok(wr) { c.w_arena.clear(); return CommitResult { ok: false, .. }; }
 
     // Durable! Now apply to RAM, archive, HybridLog bounds, and reactive CommitNotice.
@@ -1531,6 +1571,10 @@ fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
     return CommitResult { ok: true, count: batch.len, first_lsn: first_lsn, last_lsn: next_lsn };
 }
 
+fn commit_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitResult {
+    return commit_batch_overlap(c, dev, s) {};
+}
+
 // Publishes the latest committed WAL delta as a single frozen `"GWAL"` `SharedPage<u8>` to all
 // registered live CQRS worker threads and rings their `io_ring::wake` doorbells (live non-`@sim` path!).
 fn flush_wal_subscribers(c: GforkCore&) {
@@ -1591,6 +1635,12 @@ fn truncate_wal_archive(c: GforkCore&, max_bytes: i64) {
 fn put<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], val: const u8[:], ts: u64 = 0) -> u64, bool {
     if !enqueue_put(c, 0, table_id, key, val, ts) { return 0, false; }
     let r = commit_batch(c, dev, s);
+    return r.last_lsn, r.ok;
+}
+
+fn put_overlap<D, F>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], val: const u8[:], ts: u64 = 0) -> u64, bool {
+    if !enqueue_put(c, 0, table_id, key, val, ts) { return 0, false; }
+    let r = commit_batch_overlap(c, dev, s) { F(); };
     return r.last_lsn, r.ok;
 }
 

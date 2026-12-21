@@ -467,6 +467,7 @@ fn check_queries() {
 
     let nodes = decl_body_nodes();
     let edges = decl_call_edges();
+    let facc = decl_field_accesses();
     let nf = fns.len;
     var has_loop: u8[>..] = [];
     has_loop.resize(nf, 0);
@@ -558,8 +559,9 @@ fn check_queries() {
         }
         if arg_bad { continue; }
 
-        // Check every overload matching `owner` via iterative 3-color DFS!
+        // Check every overload matching `owner` via iterative 3-color DFS + Stage-2 `DT_FIELD_ACCESS` count!
         var any_err = false;
+        var field_reads: i64 = 0;
         for root_fn in 0..nf {
             if decl_str(pool, fns[root_fn].name) != owner { continue; }
             var color: u8[>..] = []; // 0 = unvisited, 1 = on DFS stack, 2 = finished
@@ -584,6 +586,9 @@ fn check_queries() {
                     continue;
                 }
                 color[cur] = 1;
+                for fa in facc {
+                    if fa.fn_ == cur && (fa.access & FIELD_READ) != 0 { field_reads += 1; }
+                }
                 st_fn.push(cur);
                 st_out.push(1);
 
@@ -635,7 +640,7 @@ fn check_queries() {
             }
         }
         if !any_err {
-            ct_badge_sym(owner, str("@query(loop-free, tables=", tbl_csv, ")")[..]);
+            ct_badge_sym(owner, str("@query(loop-free, tables=", tbl_csv, ", reads=", field_reads, ")")[..]);
         }
     }
 }

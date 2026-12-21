@@ -460,8 +460,9 @@ fn vsr_persist_prepare<D>(r: const VsrReplica&, core: gfork_core::GforkCore&, de
 // `view`, `last_normal_view`, `op_no`, `commit_no`, `applied_no`, `schema_ver`, and all prepared `ops[]`!
 fn vsr_recover<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                   id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
-                  tamper_evident: bool = false, is_witness: bool = false, witness_mask: u64 = 0) -> bool {
-    replica_init_durable(r, id, n_replicas, max_supported_ver, tamper_evident, is_witness, witness_mask);
+                  tamper_evident: bool = false, is_witness: bool = false, witness_mask: u64 = 0,
+                  init_mono: time::MonoNs = time::MonoNs { ns: 0 }) -> bool {
+    replica_init_durable(r, id, n_replicas, max_supported_ver, tamper_evident, is_witness, witness_mask, init_mono);
     var meta: u8[>..] = [];
     let found, ok_g = gfork_core::get(core, dev, s, gfork_core::TX_TABLE_ID, "_vsr/meta", meta);
     if !ok_g { return false; }
@@ -661,11 +662,11 @@ fn flush_apply_batch<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
     return true;
 }
 
-// Applies committed VSR ops `(applied_no .. commit_no]` deterministically into `GforkCore`
-// (chunked at `WORKER_RING_CAP` to support arbitrarily long catchup!) and domain-frames
-// each op `(op_no, op_kind, table_id, k.len, v.len, k, v)` into opt-in `MerkleLog`.
-fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
-                      mlog: merkle_log::MerkleLog&, s: sim::Sim&) -> bool {
+// Applies committed VSR ops `(applied_no .. commit_no]` deterministically into `GforkCore`,
+// invoking `F(op_kind, table_id, op_no, commit_ts, key, val)` for each applied op (so `gfork_node`
+// keeps `GforkKV` in sync!) and fusing `_vsr/meta` into the final commit batch when space permits!
+fn apply_committed_with<D, F>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
+                              mlog: merkle_log::MerkleLog&, s: sim::Sim&) -> bool {
     if r.state.halted { return false; }
     // Lightweight `2+2+1` Witness replica: advances `applied_no` & persists metadata without materializing KV payloads!
     if r.is_witness {
@@ -688,7 +689,9 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
     var pending_in_batch: i64 = 0;
     var cur_wal_used: i64 = gfork_core::WAL_PAGE_HDR;
     var batch_wal_need: i64 = 0;
+    var meta_fused = false;
     let wal_cap = gfork_core::effective_wal_cap(core);
+    let start_applied = r.applied_no;
     while r.applied_no < r.state.commit_no {
         if r.applied_no < r.log_base_op { return false; }
         let idx = (r.applied_no - r.log_base_op) as i64;
@@ -766,10 +769,48 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         }
     }
     if pending_in_batch > 0 {
+        // Stage 43B: Fuse `_vsr/meta` into the final commit batch (1 fewer `fdatasync` per commit!)
+        if r.durable_prepare && pending_in_batch < gfork_core::WORKER_RING_CAP {
+            let mfbytes = gfork_core::WAL_REC_HDR + 9 + VSR_META_BYTES;
+            let meta_need = if cur_wal_used > gfork_core::WAL_PAGE_HDR && cur_wal_used + mfbytes > gfork_core::PAGE_SIZE {
+                batch_wal_need + gfork_core::align_page_up(cur_wal_used) + gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + mfbytes)
+            } else {
+                batch_wal_need + gfork_core::align_page_up(cur_wal_used + mfbytes)
+            };
+            if (core.wal_tail_off as i64) + meta_need <= wal_cap {
+                var meta: u8[>..] = [];
+                encode_vsr_meta(r, meta);
+                if gfork_core::enqueue_put(core, 0, gfork_core::TX_TABLE_ID, "_vsr/meta", meta[..], r.state.op_no) {
+                    meta_fused = true;
+                }
+            }
+        }
         if !flush_apply_batch(r, core, dev, mlog, s, batch_hasher) { return false; }
     }
-    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
+    if r.durable_prepare && !meta_fused && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
+    // Invoke state-machine callback `F` strictly AFTER WAL durability!
+    var ci = start_applied;
+    while ci < r.applied_no {
+        if ci >= r.log_base_op {
+            let oidx = (ci - r.log_base_op) as i64;
+            if oidx >= 0 && oidx < r.ops.len {
+                let aop = r.ops[oidx];
+                if !aop.is_fence {
+                    let ak = r.op_arena[aop.k_off..aop.k_off + aop.k_len];
+                    let av = r.op_arena[aop.v_off..aop.v_off + aop.v_len];
+                    let ats = if aop.commit_ts > 0 { aop.commit_ts } else { aop.op_no };
+                    F(aop.op_kind, aop.table_id, aop.op_no, ats, ak, av);
+                }
+            }
+        }
+        ci += 1;
+    }
     return true;
+}
+
+fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
+                      mlog: merkle_log::MerkleLog&, s: sim::Sim&) -> bool {
+    return apply_committed_with(r, core, dev, mlog, s) { _k, _t, _o, _ts, _key, _val => };
 }
 
 // Primary proposes a KV put/del, batch payload (up to 4 MiB), or strictly monotonic `version_fence`
@@ -798,9 +839,11 @@ fn propose_op(r: VsrReplica&, net: VsrNet&, s: sim::Sim&,
         return 0;
     }
     r.last_heartbeat_mono = mono_now;
-    let label = if is_fence { "version_fence" } else { "prepare" };
-    trace_ir::record(tr, mono_now.ns as! u64, next_op, r.state.view, 0,
-                     trace_ir::EventKind.Send, str("n", r.id), "cluster", label);
+    if tr.enabled {
+        let label = if is_fence { "version_fence" } else { "prepare" };
+        trace_ir::record(tr, mono_now.ns as! u64, next_op, r.state.view, 0,
+                         trace_ir::EventKind.Send, str("n", r.id), "cluster", label);
+    }
     for peer in 0..r.n_replicas {
         if peer == r.id { continue; }
         net_send(net, s, VsrMsg {
@@ -838,19 +881,32 @@ fn propose_put(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, table_id: u8,
     return propose_op(r, net, s, false, r.state.schema_ver, gfork_core::OP_PUT, table_id, key, val, tr, mono_now);
 }
 
-// Durable primary proposal: appends locally, persists prepared op + `_vsr/meta` via `fdatasync`
-// (rolling back cleanly on I/O error!), and ONLY broadcasts `Prepare` AFTER `fdatasync` succeeds!
-fn propose_put_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, net: VsrNet&, s: sim::Sim&,
-                          table_id: u8, key: const u8[:], val: const u8[:],
-                          tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64 {
+// Stage 43B: Generalized durable primary proposal supporting `OP_PUT`, `OP_DEL`, 4 MiB batch
+// (`commit_ts`), AND `version_fence` — persists prepared op + `_vsr/meta` via `fdatasync` BEFORE Prepare!
+fn propose_op_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, net: VsrNet&, s: sim::Sim&,
+                         is_fence: bool, target_ver: u32, op_kind: u8, table_id: u8,
+                         key: const u8[:], val: const u8[:],
+                         tr: trace_ir::TraceLog&, mono_now: time::MonoNs, commit_ts: u64 = 0) -> u64 {
     if !is_primary(r) || r.state.halted { return 0; }
+    if is_fence && (target_ver <= r.state.schema_ver || target_ver > r.max_supported_ver) {
+        return 0;
+    }
+    var eff_ts: u64 = 0;
+    if commit_ts > 0 {
+        if commit_ts > r.last_commit_ts {
+            eff_ts = commit_ts;
+        } else {
+            if r.last_commit_ts == gfork_core::U64_MAX { return 0; }
+            eff_ts = r.last_commit_ts + 1;
+        }
+    }
     let next_op = r.state.op_no + 1;
     let prev_crc = r.last_crc;
     let prev_cts = r.last_commit_ts;
     let prev_arena_len = r.op_arena.len;
     let prev_lnv = r.last_normal_view;
-    if !append_vsr_op(r, next_op, r.state.view, r.state.schema_ver, false, r.state.schema_ver,
-                      gfork_core::OP_PUT, table_id, key, val, 0) {
+    if !append_vsr_op(r, next_op, r.state.view, r.state.schema_ver, is_fence, target_ver,
+                      op_kind, table_id, key, val, eff_ts) {
         return 0;
     }
     r.last_normal_view = r.state.view;
@@ -868,8 +924,11 @@ fn propose_put_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
         }
     }
     r.last_heartbeat_mono = mono_now;
-    trace_ir::record(tr, mono_now.ns as! u64, next_op, r.state.view, 0,
-                     trace_ir::EventKind.Send, str("n", r.id), "cluster", "prepare");
+    if tr.enabled {
+        let label = if is_fence { "version_fence" } else { "prepare" };
+        trace_ir::record(tr, mono_now.ns as! u64, next_op, r.state.view, 0,
+                         trace_ir::EventKind.Send, str("n", r.id), "cluster", label);
+    }
     for peer in 0..r.n_replicas {
         if peer == r.id { continue; }
         net_send(net, s, VsrMsg {
@@ -879,16 +938,43 @@ fn propose_put_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
             view: r.state.view,
             op_no: next_op,
             commit_no: r.state.commit_no,
-            commit_ts: 0,
+            commit_ts: eff_ts,
             schema_ver: r.state.schema_ver,
-            is_fence: false,
-            target_ver: r.state.schema_ver,
-            op_kind: gfork_core::OP_PUT,
+            is_fence: is_fence,
+            target_ver: target_ver,
+            op_kind: op_kind,
             table_id: table_id,
             ..
         }, key, val);
     }
     return next_op;
+}
+
+fn propose_put_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, net: VsrNet&, s: sim::Sim&,
+                          table_id: u8, key: const u8[:], val: const u8[:],
+                          tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64 {
+    return propose_op_durable(r, core, dev, net, s, false, r.state.schema_ver, gfork_core::OP_PUT, table_id, key, val, tr, mono_now);
+}
+
+fn propose_del_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, net: VsrNet&, s: sim::Sim&,
+                          table_id: u8, key: const u8[:],
+                          tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64 {
+    return propose_op_durable(r, core, dev, net, s, false, r.state.schema_ver, gfork_core::OP_DEL, table_id, key, "", tr, mono_now);
+}
+
+fn propose_batch_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, net: VsrNet&, s: sim::Sim&,
+                            table_id: u8, batch_key: const u8[:], batch_payload: const u8[:], proposed_ts: u64,
+                            tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64, u64 {
+    let want_ts = if proposed_ts > 0 { proposed_ts } else { 1 as u64 };
+    let op_no = propose_op_durable(r, core, dev, net, s, false, r.state.schema_ver, gfork_core::OP_PUT, table_id,
+                                   batch_key, batch_payload, tr, mono_now, want_ts);
+    if op_no == 0 { return 0, 0; }
+    return op_no, r.last_commit_ts;
+}
+
+fn propose_version_fence_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, net: VsrNet&, s: sim::Sim&,
+                                    new_schema_ver: u32, tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> u64 {
+    return propose_op_durable(r, core, dev, net, s, true, new_schema_ver, gfork_core::OP_PUT, 0, "__fence__", "", tr, mono_now);
 }
 
 fn propose_del(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, table_id: u8,
@@ -917,8 +1003,10 @@ fn start_view_change_local(r: VsrReplica&, new_view: u64, tr: trace_ir::TraceLog
     r.pending_sync_commit = 0;
     r.last_heartbeat_mono = mono_now;
     r.view_changes.val += 1;
-    trace_ir::record(tr, mono_now.ns as! u64, r.state.op_no, new_view, 0,
-                     trace_ir::EventKind.Checkpoint, str("n", r.id), "cluster", "start_view_change");
+    if tr.enabled {
+        trace_ir::record(tr, mono_now.ns as! u64, r.state.op_no, new_view, 0,
+                         trace_ir::EventKind.Checkpoint, str("n", r.id), "cluster", "start_view_change");
+    }
     return true;
 }
 
@@ -952,25 +1040,56 @@ fn start_view_change_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, de
     broadcast_start_view_change(r, net, s);
 }
 
+// Stage 43B: Primary periodic Commit heartbeat broadcast (`timeout / 3`) kills 500 ms idle view-change storms!
+fn broadcast_primary_heartbeat(r: VsrReplica&, net: VsrNet&, s: sim::Sim&, now_m: time::MonoNs) {
+    r.last_heartbeat_mono = now_m;
+    for peer in 0..r.n_replicas {
+        if peer == r.id { continue; }
+        net_send(net, s, VsrMsg {
+            kind: VsrMsgKind.Commit,
+            from_id: r.id,
+            to_id: peer,
+            view: r.state.view,
+            commit_no: r.state.commit_no,
+            ..
+        }, "", "");
+    }
+}
+
 fn tick_monotonic(r: VsrReplica&, clk: const time::SimClock&, net: VsrNet&,
                   s: sim::Sim&, tr: trace_ir::TraceLog&) {
     if r.state.halted { return; }
     let now_m = time::clock_mono(clk);
     let elapsed = time::mono_elapsed_ms(now_m, r.last_heartbeat_mono);
-    if !is_primary(r) && elapsed >= r.view_change_timeout_ms {
+    if is_primary(r) {
+        let hb_ms = max(1, r.view_change_timeout_ms / 3);
+        if elapsed >= hb_ms {
+            broadcast_primary_heartbeat(r, net, s, now_m);
+        }
+    } else if elapsed >= r.view_change_timeout_ms {
         start_view_change(r, net, s, r.state.view + 1, tr, now_m);
+    }
+}
+
+fn tick_monotonic_mono_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
+                                  now_m: time::MonoNs, net: VsrNet&,
+                                  s: sim::Sim&, tr: trace_ir::TraceLog&) {
+    if r.state.halted { return; }
+    let elapsed = time::mono_elapsed_ms(now_m, r.last_heartbeat_mono);
+    if is_primary(r) {
+        let hb_ms = max(1, r.view_change_timeout_ms / 3);
+        if elapsed >= hb_ms {
+            broadcast_primary_heartbeat(r, net, s, now_m);
+        }
+    } else if elapsed >= r.view_change_timeout_ms {
+        start_view_change_durable(r, core, dev, net, s, r.state.view + 1, tr, now_m);
     }
 }
 
 fn tick_monotonic_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                              clk: const time::SimClock&, net: VsrNet&,
                              s: sim::Sim&, tr: trace_ir::TraceLog&) {
-    if r.state.halted { return; }
-    let now_m = time::clock_mono(clk);
-    let elapsed = time::mono_elapsed_ms(now_m, r.last_heartbeat_mono);
-    if !is_primary(r) && elapsed >= r.view_change_timeout_ms {
-        start_view_change_durable(r, core, dev, net, s, r.state.view + 1, tr, now_m);
-    }
+    tick_monotonic_mono_durable(r, core, dev, time::clock_mono(clk), net, s, tr);
 }
 
 // Rolls back uncommitted suffix `(target_op .. op_no]` cleanly (never rolls back below `commit_no`!).
@@ -1091,8 +1210,10 @@ fn complete_primary_start_view<D>(r: VsrReplica&, core: gfork_core::GforkCore&, 
         r.op_ack_masks[ui] = self_bit;
         ui += 1;
     }
-    trace_ir::record(tr, mono_now.ns as! u64, r.state.commit_no, r.state.view, 0,
-                     trace_ir::EventKind.Checkpoint, str("n", r.id), "cluster", "start_view");
+    if tr.enabled {
+        trace_ir::record(tr, mono_now.ns as! u64, r.state.commit_no, r.state.view, 0,
+                         trace_ir::EventKind.Checkpoint, str("n", r.id), "cluster", "start_view");
+    }
     for peer in 0..r.n_replicas {
         if peer == r.id { continue; }
         net_send(net, s, VsrMsg {
@@ -1274,8 +1395,10 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                     if vsr_state_advance_commit(r.state, next_c) {
                         r.last_normal_view = r.state.view;
                         let _ = apply_committed(r, core, dev, mlog, s);
-                        trace_ir::record(tr, mono_now.ns as! u64, next_c, r.state.view, 0,
-                                         trace_ir::EventKind.Commit, str("n", r.id), "cluster", "vsr_commit");
+                        if tr.enabled {
+                            trace_ir::record(tr, mono_now.ns as! u64, next_c, r.state.view, 0,
+                                             trace_ir::EventKind.Commit, str("n", r.id), "cluster", "vsr_commit");
+                        }
                         for peer in 0..r.n_replicas {
                             if peer == r.id { continue; }
                             net_send(net, s, VsrMsg {
@@ -1620,9 +1743,10 @@ fn encode_vsr_msg(msg: const VsrMsg&, key: const u8[:], val: const u8[:], out: u
     return true;
 }
 
-fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val: u8[>..]&) -> bool {
-    out_key.clear();
-    out_val.clear();
+// Stage 43B: Zero-copy `VsrMsg` wire decoder returning key/val offsets directly inside `buf`!
+fn decode_vsr_msg_view(buf: const u8[:], out_msg: VsrMsg&,
+                       k_off: i64&, k_len: i64&, v_off: i64&, v_len: i64&) -> bool {
+    k_off = 0; k_len = 0; v_off = 0; v_len = 0;
     if buf.len < VSR_WIRE_HDR { return false; }
     var ok = false;
     var klen: i64 = 0;
@@ -1655,9 +1779,9 @@ fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val
                 m.commit_ts = cts;
                 m.schema_ver = sver;
                 m.target_ver = tver;
-                m.k_off = 0;
+                m.k_off = VSR_WIRE_HDR;
                 m.k_len = klen;
-                m.v_off = 0;
+                m.v_off = VSR_WIRE_HDR + klen;
                 m.v_len = vlen;
                 ok = true;
             }
@@ -1669,9 +1793,23 @@ fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val
     if klen > 0 { calc = crc32c(buf[VSR_WIRE_HDR..VSR_WIRE_HDR + klen], calc); }
     if vlen > 0 { calc = crc32c(buf[VSR_WIRE_HDR + klen..VSR_WIRE_HDR + klen + vlen], calc); }
     if calc != hdr_crc { return false; }
-    if klen > 0 { out_key.append(buf[VSR_WIRE_HDR..VSR_WIRE_HDR + klen]); }
-    if vlen > 0 { out_val.append(buf[VSR_WIRE_HDR + klen..VSR_WIRE_HDR + klen + vlen]); }
+    k_off = VSR_WIRE_HDR;
+    k_len = klen;
+    v_off = VSR_WIRE_HDR + klen;
+    v_len = vlen;
     out_msg = m;
+    return true;
+}
+
+fn decode_vsr_msg(buf: const u8[:], out_msg: VsrMsg&, out_key: u8[>..]&, out_val: u8[>..]&) -> bool {
+    out_key.clear();
+    out_val.clear();
+    var ko: i64 = 0; var kl: i64 = 0; var vo: i64 = 0; var vl: i64 = 0;
+    if !decode_vsr_msg_view(buf, out_msg, ko, kl, vo, vl) { return false; }
+    out_msg.k_off = 0;
+    out_msg.v_off = 0;
+    if kl > 0 { out_key.append(buf[ko..ko + kl]); }
+    if vl > 0 { out_val.append(buf[vo..vo + vl]); }
     return true;
 }
 

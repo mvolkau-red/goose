@@ -15,7 +15,7 @@
 //   5. Native `@spec::model("gfork_search_lire")` finite-state model with interleaved CoW splits & `TEMP_LEADSTO`
 namespace gfork_search;
 
-import std, math, binary, blake3, vsimd, sort_simd, ilp, storage_sim, gpu, spec;
+import std, math, binary, blake3, vsimd, sort_simd, ilp, storage_sim, gfork_core, gpu, spec;
 
 // ============================================================================
 // 1. `View2D<T>`, Constants, 256 B `MorselMask` & 6 Z3 `QF_BV` Proofs
@@ -188,6 +188,18 @@ pure fn z3_prove_rrf_monotone(rank_a: u64, rank_b: u64) -> bool
     return da >= 60 && db >= da && db <= 1000060;
 }
 
+// Proof 7 (Stage 43B): `vsimd::madd_i16` SQ16 rescore accumulation flushed every 16 iterations
+// (`|a|, |b| <= 8191 => 16 * 2 * 8191^2 = 2,146,959,392 <= I32_MAX`) NEVER overflows signed `i32`!
+#cold
+pure fn z3_prove_madd_i16_no_overflow(max_abs: u64, iters_per_flush: u64) -> bool
+    requires max_abs <= 8191 && iters_per_flush <= 16
+    ensures result
+{
+    let pair_max = 2 * max_abs * max_abs;
+    let chunk_max = iters_per_flush * pair_max;
+    return pair_max <= 134184962 && chunk_max <= 2146959392 && chunk_max <= 2147483647;
+}
+
 // ============================================================================
 // 2. Orthogonal FWHT, 1-Bit/4-Bit RaBitQ, Hardened AVX2 FastScan & GPU Kernel
 // ============================================================================
@@ -226,9 +238,10 @@ pure fn clamp_q4(x: f32) -> i32 {
 }
 
 // In-place orthonormal Walsh-Hadamard transform on power-of-2 block `x[off..off+n]` (`||Hx||_2 == ||x||_2`).
-fn fwht_block(x: f32[:], off: i64, n: i64) {
+// Stage 43B (`CP-106`): AVX2 `f32x8` vectorized butterflies for `h >= 8` + vectorized `inv_sqrt` scale!
+simd fn fwht_block(x: f32[:], off: i64, n: i64) {
     var h: i64 = 1;
-    while h < n {
+    while h < n && h < 8 {
         var i: i64 = 0;
         while i < n {
             for j in i..i + h {
@@ -241,8 +254,40 @@ fn fwht_block(x: f32[:], off: i64, n: i64) {
         }
         h = h * 2;
     }
+    while h < n {
+        var i: i64 = 0;
+        while i < n {
+            var j = i;
+            while j + 8 <= i + h {
+                let va = vsimd::load_f32x8(x, off + j);
+                let vb = vsimd::load_f32x8(x, off + j + h);
+                vsimd::store_f32x8(x, off + j, va + vb);
+                vsimd::store_f32x8(x, off + j + h, va - vb);
+                j += 8;
+            }
+            while j < i + h {
+                let a = x[off + j];
+                let b = x[off + j + h];
+                x[off + j] = a + b;
+                x[off + j + h] = a - b;
+                j += 1;
+            }
+            i += h * 2;
+        }
+        h = h * 2;
+    }
     let inv_sqrt = (1.0 / sqrt(n as f64)) as f32;
-    for k in 0..n { x[off + k] = x[off + k] * inv_sqrt; }
+    let vinv = vsimd::splat_f32x8(inv_sqrt);
+    var k: i64 = 0;
+    while k + 8 <= n {
+        let vx = vsimd::load_f32x8(x, off + k);
+        vsimd::store_f32x8(x, off + k, vx * vinv);
+        k += 8;
+    }
+    while k < n {
+        x[off + k] = x[off + k] * inv_sqrt;
+        k += 1;
+    }
 }
 
 // In-place seeded 3-round orthogonal random rotation $P = H D_1 \Pi H D_2 \Pi H D_3$ (`O(D log D)`, 0 allocs).
@@ -424,6 +469,84 @@ fn score_rabitq4_l2(q_rot: const f32[:], q_sum: f32, q_norm_sq: f32,
     return if d2 > 0.0 { d2 } else { 0.0 };
 }
 
+// Stage 43B: SQ16 (`[-8191, 8191]`) quantizer + overflow-free AVX2 `vsimd::madd_i16` dot product
+// (flushes 32-bit lane accumulators into `i64` every 16 iterations -> Z3-proved 0 overflow!).
+const SQ16_MAX: f32 = 8191.0;
+
+fn quantize_vec_i16(src: const f32[:], dst: i16[:]) -> f32, f32 {
+    let n = src.len;
+    assert(dst.len >= n);
+    var max_abs: f32 = 0.0;
+    var norm_sq: f64 = 0.0;
+    for i in 0..n {
+        let rv = src[i];
+        let v: f32 = if rv == rv && rv <= 1.0e30 && rv >= -1.0e30 { rv } else { 0.0 };
+        let av = if v >= 0.0 { v } else { -v };
+        if av > max_abs { max_abs = av; }
+        norm_sq += (v as f64) * v;
+    }
+    if !(max_abs > 1e-12) {
+        for i in 0..n { dst[i] = 0; }
+        return 0.0, norm_sq as f32;
+    }
+    let scale = max_abs / SQ16_MAX;
+    let inv = SQ16_MAX / max_abs;
+    for i in 0..n {
+        let rv = src[i];
+        let v: f32 = if rv == rv && rv <= 1.0e30 && rv >= -1.0e30 { rv } else { 0.0 };
+        let q = v * inv;
+        let qi: i32 = if !(q >= -SQ16_MAX) { -8191 }
+                      else if q >= SQ16_MAX { 8191 }
+                      else if q >= 0.0 { (q + 0.5) as! i32 }
+                      else { (q - 0.5) as! i32 };
+        dst[i] = qi as! i16;
+    }
+    return scale, norm_sq as f32;
+}
+
+simd fn dot_i16_madd(a: const i16[:], b: const i16[:], n: i64) -> i64 {
+    assert(n >= 0 && n <= a.len && n <= b.len);
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i + 16 <= n {
+        var acc = vsimd::splat_u32x8(0);
+        var chunk: i64 = 0;
+        while chunk < 16 && i + 16 <= n {
+            let va = vsimd::load_i16x16(a, i);
+            let vb = vsimd::load_i16x16(b, i);
+            acc = acc + vsimd::madd_i16(va, vb);
+            i += 16;
+            chunk += 1;
+        }
+        for lane in 0..8 {
+            total += acc.v[lane] as! i32;
+        }
+    }
+    while i < n {
+        total += (a[i] as i64) * b[i];
+        i += 1;
+    }
+    return total;
+}
+
+fn rescore_sq16_l2(q_i16: const i16[:], q_scale: f32, q_norm_sq: f32,
+                   d_i16: const i16[:], d_scale: f32, d_norm_sq: f32, dim: i64) -> f32 {
+    let dot_i = dot_i16_madd(q_i16, d_i16, dim);
+    let ip = (dot_i as f64) * q_scale * d_scale;
+    let d2 = (q_norm_sq as f64) + d_norm_sq - 2.0 * ip;
+    if !(d2 == d2) || d2 > 3.4e38 { return 3.4e38; }
+    return if d2 > 0.0 { d2 as f32 } else { 0.0 };
+}
+
+// Unpacks ONE 1-bit RaBitQ code vector (`cbytes` bytes) from a transposed `(cbytes x 32)` FastScan block.
+// Eliminates duplicate `seg_codes` arena (2x RAM reduction for Layer 1 segments!).
+fn unpack_fastscan32_vec(packed_blk: const u8[:], cbytes: i64, lane: i64, out_code: u8[:]) {
+    assert(lane >= 0 && lane < FASTSCAN_GROUP_SZ && out_code.len >= cbytes && packed_blk.len >= cbytes * FASTSCAN_GROUP_SZ);
+    for bi in 0..cbytes {
+        out_code[bi] = packed_blk[bi * FASTSCAN_GROUP_SZ + lane];
+    }
+}
+
 // Transposes up to `32` 1-bit RaBitQ codes (`n_vecs * (dim/8)` bytes) into a `View2D<u8>` FastScan block
 // of shape `(dim / 8) x 32` (`packed[byte_row * 32 + vec_idx]`).
 fn pack_fastscan32_block(raw_codes: const u8[:], n_vecs: i64, dim: i64, packed_out: u8[:]) {
@@ -600,9 +723,16 @@ root struct LexicalIndex {
     doc_lex_ver:    u32[>..]            = [],
     doc_lex_live:   bool[>..]           = [],
     doc_lex_tenant: u32[>..]            = [],
+    // Stage 43B (`A6-P0`): dense slot <-> external doc_id indirection (eliminates sparse-ID OOM!)
+    slot_to_ext:    u32[>..]            = [],
+    ext_ht_keys:    u32[>..]            = [],
+    ext_ht_vals:    i32[>..]            = [], // -1 = empty, -2 = tombstone, >=0 = dense slot
+    ext_ht_used:    i64                 = 0,
+    free_slots:     i32[>..]            = [],
+    identity_slots: bool                = true,
     ht_keys:        u64[>..]            = [], // open-addressed `(tenant_id<<32)|term_id` -> `lists` index
     ht_vals:        i32[>..]            = [],
-    max_doc_id:     i64                 = 0,
+    max_doc_id:     i64                 = 0, // tracks dense slot high-water mark (`<= slot_to_ext.len`)
 }
 
 fn lex_reset(idx: LexicalIndex&) {
@@ -614,9 +744,187 @@ fn lex_reset(idx: LexicalIndex&) {
     idx.doc_lex_ver.clear();
     idx.doc_lex_live.clear();
     idx.doc_lex_tenant.clear();
+    idx.slot_to_ext.clear();
+    idx.ext_ht_keys.clear();
+    idx.ext_ht_vals.clear();
+    idx.ext_ht_used = 0;
+    idx.free_slots.clear();
+    idx.identity_slots = true;
     idx.ht_keys.clear();
     idx.ht_vals.clear();
     idx.max_doc_id = 0;
+}
+
+fn lex_ext_ht_rehash(idx: LexicalIndex&, new_cap: i64) {
+    idx.ext_ht_keys.clear();
+    idx.ext_ht_vals.clear();
+    idx.ext_ht_keys.resize(new_cap, 0);
+    idx.ext_ht_vals.resize(new_cap, -1);
+    idx.ext_ht_used = 0;
+    let mask = (new_cap - 1) as! u64;
+    for sl in 0..idx.slot_to_ext.len {
+        if sl < idx.doc_lex_live.len && !idx.doc_lex_live[sl] { continue; }
+        let ext_id = idx.slot_to_ext[sl];
+        var pos = (splitmix64(ext_id) & mask) as! i64;
+        while idx.ext_ht_vals[pos] >= 0 { pos = (pos + 1) & (new_cap - 1); }
+        idx.ext_ht_keys[pos] = ext_id;
+        idx.ext_ht_vals[pos] = sl as! i32;
+        idx.ext_ht_used += 1;
+    }
+}
+
+pure fn lex_doc_slot(idx: const LexicalIndex&, ext_id: u32) -> i64 {
+    let eid = ext_id as i64;
+    if idx.identity_slots && eid < idx.slot_to_ext.len && idx.slot_to_ext[eid] == ext_id {
+        if eid < idx.doc_lex_live.len && !idx.doc_lex_live[eid] { return -1; }
+        return eid;
+    }
+    let cap = idx.ext_ht_vals.len;
+    if cap == 0 { return -1; }
+    let mask = (cap - 1) as! u64;
+    var pos = (splitmix64(ext_id) & mask) as! i64;
+    for _ in 0..cap {
+        let v = idx.ext_ht_vals[pos];
+        if v == -1 { return -1; }
+        if v >= 0 && idx.ext_ht_keys[pos] == ext_id { return v; }
+        pos = (pos + 1) & (cap - 1);
+    }
+    return -1;
+}
+
+pure fn lex_ext_id(idx: const LexicalIndex&, slot: i64) -> u32 {
+    if slot >= 0 && slot < idx.slot_to_ext.len { return idx.slot_to_ext[slot]; }
+    return slot as! u32;
+}
+
+fn lex_tombstone_ext(idx: LexicalIndex&, ext_id: u32, expect_slot: i64) {
+    let cap = idx.ext_ht_vals.len;
+    if cap == 0 { return; }
+    var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
+    for _ in 0..cap {
+        let v = idx.ext_ht_vals[pos];
+        if v == -1 { return; }
+        if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
+            if expect_slot < 0 || v == expect_slot {
+                idx.ext_ht_vals[pos] = -2;
+            }
+            return;
+        }
+        pos = (pos + 1) & (cap - 1);
+    }
+}
+
+fn lex_ensure_slot(idx: LexicalIndex&, ext_id: u32, preferred_slot: i64 = -1) -> i64 {
+    let existing = lex_doc_slot(idx, ext_id);
+    if existing >= 0 {
+        if preferred_slot < 0 || existing == preferred_slot { return existing; }
+        // `ext_id` moved to a new dense slot in `SearchIndex`: retire its old lexical slot!
+        lex_tombstone_ext(idx, ext_id, existing);
+        if existing < idx.doc_lex_live.len && idx.doc_lex_live[existing] {
+            let old_ti = lex_find_tenant(idx, idx.doc_lex_tenant[existing]);
+            if idx.tenant_stats[old_ti].doc_count > 0 { idx.tenant_stats[old_ti].doc_count -= 1; }
+            if idx.tenant_stats[old_ti].total_len >= idx.doc_lex_len[existing] {
+                idx.tenant_stats[old_ti].total_len -= idx.doc_lex_len[existing];
+            }
+            idx.doc_lex_live[existing] = false;
+            idx.doc_lex_len[existing] = 0;
+            idx.doc_lex_ver[existing] += 1;
+        }
+    }
+    var sl: i64 = -1;
+    if preferred_slot >= 0 {
+        sl = preferred_slot;
+        if sl >= idx.slot_to_ext.len {
+            let nl = sl + 1;
+            idx.slot_to_ext.resize(nl, 0);
+            idx.doc_lex_len.resize(nl, 0);
+            idx.doc_lex_ver.resize(nl, 0);
+            idx.doc_lex_live.resize(nl, false);
+            idx.doc_lex_tenant.resize(nl, 0);
+        } else if idx.doc_lex_live[sl] && idx.slot_to_ext[sl] != ext_id {
+            // Another external doc previously occupied `preferred_slot` (deleted in `SearchIndex` only): evict it!
+            let victim = idx.slot_to_ext[sl];
+            lex_tombstone_ext(idx, victim, sl);
+            let old_ti = lex_find_tenant(idx, idx.doc_lex_tenant[sl]);
+            if idx.tenant_stats[old_ti].doc_count > 0 { idx.tenant_stats[old_ti].doc_count -= 1; }
+            if idx.tenant_stats[old_ti].total_len >= idx.doc_lex_len[sl] {
+                idx.tenant_stats[old_ti].total_len -= idx.doc_lex_len[sl];
+            }
+            idx.doc_lex_live[sl] = false;
+            idx.doc_lex_len[sl] = 0;
+            idx.doc_lex_ver[sl] += 1;
+        }
+    } else {
+        while idx.free_slots.len > 0 {
+            let cand = idx.free_slots.pop();
+            if cand >= 0 && cand < idx.doc_lex_live.len && !idx.doc_lex_live[cand] {
+                sl = cand;
+                break;
+            }
+        }
+        if sl < 0 {
+            sl = idx.slot_to_ext.len;
+            idx.slot_to_ext.push(ext_id);
+            idx.doc_lex_len.push(0);
+            idx.doc_lex_ver.push(0);
+            idx.doc_lex_live.push(true);
+            idx.doc_lex_tenant.push(0);
+        }
+    }
+    idx.slot_to_ext[sl] = ext_id;
+    idx.doc_lex_live[sl] = true;
+    if sl != ext_id { idx.identity_slots = false; }
+    if sl + 1 > idx.max_doc_id { idx.max_doc_id = sl + 1; }
+    if idx.ext_ht_vals.len == 0 {
+        lex_ext_ht_rehash(idx, 64);
+    } else if (idx.ext_ht_used + 1) * 2 >= idx.ext_ht_vals.len {
+        var live_c: i64 = 0;
+        for lv in idx.doc_lex_live { if lv { live_c += 1; } }
+        var ncap: i64 = 64;
+        while ncap < (live_c + 1) * 4 { ncap *= 2; }
+        lex_ext_ht_rehash(idx, ncap);
+    } else {
+        let cap = idx.ext_ht_vals.len;
+        var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
+        var first_tomb: i64 = -1;
+        while true {
+            let v = idx.ext_ht_vals[pos];
+            if v == -1 {
+                let dst = if first_tomb >= 0 { first_tomb } else { pos };
+                idx.ext_ht_keys[dst] = ext_id;
+                idx.ext_ht_vals[dst] = sl as! i32;
+                if first_tomb < 0 { idx.ext_ht_used += 1; }
+                break;
+            }
+            if v == -2 && first_tomb < 0 { first_tomb = pos; }
+            if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
+                idx.ext_ht_vals[pos] = sl as! i32;
+                break;
+            }
+            pos = (pos + 1) & (cap - 1);
+        }
+    }
+    return sl;
+}
+
+fn lex_release_slot(idx: LexicalIndex&, ext_id: u32) -> i64 {
+    let sl = lex_doc_slot(idx, ext_id);
+    if sl < 0 { return -1; }
+    let cap = idx.ext_ht_vals.len;
+    if cap > 0 {
+        var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
+        for _ in 0..cap {
+            let v = idx.ext_ht_vals[pos];
+            if v == -1 { break; }
+            if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
+                idx.ext_ht_vals[pos] = -2;
+                break;
+            }
+            pos = (pos + 1) & (cap - 1);
+        }
+    }
+    idx.free_slots.push(sl as! i32);
+    return sl;
 }
 
 pure fn lex_pair_key(tenant_id: u32, term_id: u32) -> u64 {
@@ -688,12 +996,11 @@ pure fn bm25_impact(tf: u32, doc_len: u32, df: u64, tenant_n: u64, tenant_total_
 }
 
 // Adds or updates a pre-quantized `(term_id, impact_u16)` posting inside `tenant_id`'s isolated posting list.
-// Guarantees: (1) `PostingBlock` chain is strictly sorted by ascending `blk_id`;
-//             (2) each `(tenant, term, doc_id)` is deduplicated in-place;
-//             (3) `block_max_u16 == max(p.impact_u16)` holds identically after every call!
-fn lex_add_posting(idx: LexicalIndex&, tenant_id: u32, doc_id: u32, term_id: u32, impact_u16: u16) {
-    if impact_u16 == 0 { return; }
-    let d_i64 = doc_id as i64;
+// Uses dense internal slot `slot_id` (mapped 1:1 with `ext_id`) so sparse external IDs never OOM!
+fn lex_add_posting_slot(idx: LexicalIndex&, tenant_id: u32, slot_id: i64, term_id: u32, impact_u16: u16) {
+    if impact_u16 == 0 || slot_id < 0 { return; }
+    let d_i64 = slot_id;
+    let doc_id = slot_id as! u32;
     if d_i64 + 1 > idx.max_doc_id { idx.max_doc_id = d_i64 + 1; }
     var li = lex_find_list(idx, tenant_id, term_id);
     if li < 0 {
@@ -808,6 +1115,13 @@ fn lex_add_posting(idx: LexicalIndex&, tenant_id: u32, doc_id: u32, term_id: u32
     }
 }
 
+// Public posting adder accepting external `doc_id` (maps to dense internal slot automatically!).
+fn lex_add_posting(idx: LexicalIndex&, tenant_id: u32, doc_id: u32, term_id: u32, impact_u16: u16) {
+    if impact_u16 == 0 { return; }
+    let sl = lex_ensure_slot(idx, doc_id, -1);
+    lex_add_posting_slot(idx, tenant_id, sl, term_id, impact_u16);
+}
+
 // Deterministic top-K insertion helper: descending `score_u64`, ascending `doc_id` tie-break!
 fn lex_topk_insert(hits: LexHit[>..]&, k: i64, doc_id: u32, score_u64: u64) {
     if k <= 0 || score_u64 == 0 { return; }
@@ -860,9 +1174,10 @@ fn search_lexical_bruteforce_u16(idx: const LexicalIndex&, tenant_id: u32,
             while pi >= 0 {
                 let p = idx.postings[pi as i64];
                 let d = p.doc_id as i64;
+                let live_ok = d >= idx.doc_lex_live.len || idx.doc_lex_live[d];
                 let ver_ok = d >= idx.doc_lex_ver.len || p.ver == idx.doc_lex_ver[d];
                 let mid = d / MORSEL_DOCS;
-                if ver_ok && mid < mask_morsels.len && morsel_get(mask_morsels[mid], d % MORSEL_DOCS) {
+                if live_ok && ver_ok && mid < mask_morsels.len && morsel_get(mask_morsels[mid], d % MORSEL_DOCS) {
                     scores[d] += p.impact_u16 * qw;
                 }
                 pi = p.next;
@@ -871,8 +1186,48 @@ fn search_lexical_bruteforce_u16(idx: const LexicalIndex&, tenant_id: u32,
         }
     }
     for d in 0..scores.len {
-        if scores[d] > 0 { lex_topk_insert(out, k, d as! u32, scores[d]); }
+        if scores[d] > 0 { lex_topk_insert(out, k, lex_ext_id(idx, d), scores[d]); }
     }
+}
+
+// Stage 43B: 8-lane `ilp::interleave_coros` AMAC posting-chain evaluator shared by BMW & BMP!
+struct PostingCoro {
+    ai:  i64 = 0,
+    pi:  i32 = -1,
+    qw:  u64 = 0,
+    stg: i32 = 0, // 0 = prefetch posting, 1 = accumulate & advance
+}
+
+fn lex_eval_block_amac(idx: const LexicalIndex&, blk_heads: const i32[:], blk_ws: const u64[:],
+                       base_doc: i64, mor_mask: const MorselMask&, blk_scores: u64[:]) {
+    let n_act = blk_heads.len;
+    if n_act == 0 { return; }
+    ilp::interleave_coros<PostingCoro>(n_act, 8) { qi, is_init, c, keep =>
+        if is_init {
+            c.ai = qi;
+            c.pi = blk_heads[qi];
+            c.qw = blk_ws[qi];
+            c.stg = 0;
+            if c.pi < 0 {
+                keep = false;
+            } else {
+                prefetch_read(idx.postings[c.pi as i64], 2);
+            }
+        } else {
+            let p = idx.postings[c.pi as i64];
+            let nxt = p.next;
+            if nxt >= 0 { prefetch_read(idx.postings[nxt as i64], 2); }
+            let d = p.doc_id as i64;
+            let live_ok = d >= idx.doc_lex_live.len || idx.doc_lex_live[d];
+            let ver_ok = d >= idx.doc_lex_ver.len || p.ver == idx.doc_lex_ver[d];
+            let off = d - base_doc;
+            if live_ok && ver_ok && off >= 0 && off < 128 && morsel_get(mor_mask, d % MORSEL_DOCS) {
+                blk_scores[off] += p.impact_u16 * c.qw;
+            }
+            c.pi = nxt;
+            if nxt < 0 { keep = false; }
+        }
+    };
 }
 
 // Quantized `u16` BMW (Block-Max WAND) over 128-doc blocks & 2,048-row morsel zone maps:
@@ -930,26 +1285,19 @@ fn search_bmw_u16(idx: const LexicalIndex&, tenant_id: u32,
             evaluated += 1;
             for s in 0..128 { blk_scores[s] = 0; }
             let base_doc = min_bid * BMW_BLOCK_DOCS;
+            var bh: i32[>..] = [];
+            var bw: u64[>..] = [];
             for ai in 0..active_cur.len {
                 let bi = active_cur[ai];
                 if bi >= 0 && idx.blocks[bi as i64].blk_id == min_bid {
-                    let qw = active_w[ai];
-                    var pi = idx.blocks[bi as i64].head_p;
-                    while pi >= 0 {
-                        let p = idx.postings[pi as i64];
-                        let d = p.doc_id as i64;
-                        let ver_ok = d >= idx.doc_lex_ver.len || p.ver == idx.doc_lex_ver[d];
-                        let off = d - base_doc;
-                        if ver_ok && off >= 0 && off < 128 && morsel_get(mask_morsels[mor_id], d % MORSEL_DOCS) {
-                            blk_scores[off] += p.impact_u16 * qw;
-                        }
-                        pi = p.next;
-                    }
+                    bh.push(idx.blocks[bi as i64].head_p);
+                    bw.push(active_w[ai]);
                 }
             }
+            lex_eval_block_amac(idx, bh[..], bw[..], base_doc, mask_morsels[mor_id], blk_scores[..]);
             for s in 0..128 {
                 if blk_scores[s] > 0 {
-                    lex_topk_insert(out, k, (base_doc + s) as! u32, blk_scores[s]);
+                    lex_topk_insert(out, k, lex_ext_id(idx, base_doc + s), blk_scores[s]);
                 }
             }
         }
@@ -1038,26 +1386,19 @@ fn search_bmp_u16(idx: const LexicalIndex&, tenant_id: u32,
         let mor_id = bid / 16;
         let base_doc = bid * BMW_BLOCK_DOCS;
         for s in 0..128 { blk_scores[s] = 0; }
+        var bh: i32[>..] = [];
+        var bw: u64[>..] = [];
         for ai in 0..n_act {
             let bi = blk_map[ai * n_blocks + bid];
             if bi >= 0 {
-                let qw = active_w[ai];
-                var pi = idx.blocks[bi as i64].head_p;
-                while pi >= 0 {
-                    let p = idx.postings[pi as i64];
-                    let d = p.doc_id as i64;
-                    let ver_ok = d >= idx.doc_lex_ver.len || p.ver == idx.doc_lex_ver[d];
-                    let off = d - base_doc;
-                    if ver_ok && off >= 0 && off < 128 && morsel_get(mask_morsels[mor_id], d % MORSEL_DOCS) {
-                        blk_scores[off] += p.impact_u16 * qw;
-                    }
-                    pi = p.next;
-                }
+                bh.push(idx.blocks[bi as i64].head_p);
+                bw.push(active_w[ai]);
             }
         }
+        lex_eval_block_amac(idx, bh[..], bw[..], base_doc, mask_morsels[mor_id], blk_scores[..]);
         for s in 0..128 {
             if blk_scores[s] > 0 {
-                lex_topk_insert(out, k, (base_doc + s) as! u32, blk_scores[s]);
+                lex_topk_insert(out, k, lex_ext_id(idx, base_doc + s), blk_scores[s]);
             }
         }
     }
@@ -1076,13 +1417,20 @@ struct DirSnap {
 }
 
 // Immutable CoW cluster segment descriptor (0 nested vectors — slices into `SearchIndex` flat arenas!).
+// Stage 43B: dropped duplicate `seg_codes` (2x RAM cut via `unpack_fastscan32_vec`) + added `blk_off` for `seg_blk_tmask`!
 struct ClusterSeg {
     cluster_id: i32 = 0,
     seg_gen:    u64 = 0,
     n_vecs:     i64 = 0,
     packed_off: i64 = 0,
     meta_off:   i64 = 0,
-    code_off:   i64 = 0,
+    blk_off:    i64 = 0,
+}
+
+struct TenantMorselNode {
+    mor_id: i32        = 0,
+    mask:   MorselMask = MorselMask {},
+    next:   i32        = -1,
 }
 
 struct DeltaEntry {
@@ -1113,25 +1461,45 @@ root struct SearchIndex {
     split_threshold:    i64                 = 512,
     num_clusters:       i64                 = 0,
     centroids:          f32[>..]            = [], // `num_clusters * dim`
-    // Layer 1: immutable CoW cluster segments + flat arenas (automatically reclaimed when dead > 50%!)
+    rot_centroids:      f32[>..]            = [], // Stage 43B (`CP-106`): pre-rotated `P(c_i)` so `P(q)` runs ONCE!
+    // Layer 1: immutable CoW cluster segments + flat arenas (0 duplicate `seg_codes`!)
     segs:               ClusterSeg[>..]     = [],
     seg_packed:         u8[>..]             = [],
     seg_metas:          RaBitQ1Meta[>..]    = [],
     seg_vers:           u32[>..]            = [],
-    seg_codes:          u8[>..]             = [],
+    seg_blk_tmask:      u64[>..]            = [], // 64-bit tenant Bloom per 32-vec block -> skips `vpshufb`!
     live_seg_vecs:      i64                 = 0,
     // Layer 2: bounded hot delta buffers + flat arenas (automatically reclaimed!)
     deltas:             ClusterDelta[>..]   = [],
     delta_entries:      DeltaEntry[>..]     = [],
     delta_codes:        u8[>..]             = [],
     live_delta_entries: i64                 = 0,
-    // Layer 3: live doc version, incremental live morsel bitmap & multi-tenant policy + raw f32 rescore store
+    // Layer 3: dense-slot indirection (`ext_id <-> slot`), per-tenant incremental `MorselMask`, SQ16 & raw rescore
+    slot_to_ext:        u32[>..]            = [],
+    ext_ht_keys:        u32[>..]            = [],
+    ext_ht_vals:        i32[>..]            = [], // -1=empty, -2=tomb, >=0=slot
+    ext_ht_used:        i64                 = 0,
+    free_slots:         i32[>..]            = [],
+    identity_slots:     bool                = true,
     doc_version:        u32[>..]            = [],
+    doc_vec_ver:        u32[>..]            = [], // bumped ONLY on upsert/delete (never cluster split -> preserves cold `tag8`!)
     doc_tenant:         u32[>..]            = [],
     doc_live:           bool[>..]           = [],
     doc_cluster:        i32[>..]            = [],
     live_morsels:       MorselMask[>..]     = [],
+    // Incremental per-tenant morsel bitmaps (`build_tenant_morsel_masks` visits ONLY tenant's morsels!)
+    tm_tenants:         u32[>..]            = [],
+    tm_heads:           i32[>..]            = [],
+    tm_nodes:           TenantMorselNode[>..] = [],
+    tm_ht_keys:         u32[>..]            = [],
+    tm_ht_vals:         i32[>..]            = [],
     raw_vecs:           f32[>..]            = [],
+    raw_evicted:        bool                = false,
+    // Optional SQ16 rescore store (`vsimd::madd_i16`)
+    sq16_enabled:       bool                = false,
+    doc_i16:            i16[>..]            = [],
+    doc_i16_scale:      f32[>..]            = [],
+    doc_i16_norm_sq:    f32[>..]            = [],
     scratch_rot:        f32[>..]            = [], // reusable per-upsert/split encode scratch (0 heap allocs!)
     scratch_code:       u8[>..]             = [],
     dir_snap:           AtomicSnap<DirSnap> = AtomicSnap<DirSnap> { .. },
@@ -1139,6 +1507,152 @@ root struct SearchIndex {
     live_docs:          i64                 = 0,
     cow_splits:         u64                 = 0,
     cow_compactions:    u64                 = 0,
+}
+
+// Reusable per-thread query scratch (0 heap allocations per query after warmup!).
+root struct SearchScratch {
+    q_pad:       f32[>..]        = [],
+    q_base_rot:  f32[>..]        = [],
+    q_rot:       f32[>..]        = [],
+    q_i16:       i16[>..]        = [],
+    c_dists:     f32[>..]        = [],
+    probe_cids:  i64[>..]        = [],
+    cand_slots:  u32[>..]        = [],
+    cand_ids:    u32[>..]        = [],
+    cand_dists:  f32[>..]        = [],
+    final_ids:   u32[>..]        = [],
+    final_dists: f32[>..]        = [],
+    fq:          FastScanQuery   = FastScanQuery {},
+    masks:       MorselMask[>..] = [],
+    d_hits:      SearchHit[>..]  = [],
+    l_hits:      LexHit[>..]     = [],
+    fetch_buf:   f32[>..]        = [],
+}
+
+pure fn tenant_bloom_bit(tenant_id: u32) -> u64 {
+    return (1 as u64) << (splitmix64(tenant_id) & 63);
+}
+
+fn search_ext_ht_rehash(idx: SearchIndex&, new_cap: i64) {
+    idx.ext_ht_keys.clear();
+    idx.ext_ht_vals.clear();
+    idx.ext_ht_keys.resize(new_cap, 0);
+    idx.ext_ht_vals.resize(new_cap, -1);
+    idx.ext_ht_used = 0;
+    let mask = (new_cap - 1) as! u64;
+    for sl in 0..idx.slot_to_ext.len {
+        if sl >= idx.doc_live.len || !idx.doc_live[sl] { continue; }
+        let ext_id = idx.slot_to_ext[sl];
+        var pos = (splitmix64(ext_id) & mask) as! i64;
+        while idx.ext_ht_vals[pos] >= 0 { pos = (pos + 1) & (new_cap - 1); }
+        idx.ext_ht_keys[pos] = ext_id;
+        idx.ext_ht_vals[pos] = sl as! i32;
+        idx.ext_ht_used += 1;
+    }
+}
+
+pure fn search_doc_slot(idx: const SearchIndex&, ext_id: u32) -> i64 {
+    let eid = ext_id as i64;
+    if idx.identity_slots && eid < idx.slot_to_ext.len && idx.slot_to_ext[eid] == ext_id {
+        if eid < idx.doc_live.len && idx.doc_live[eid] { return eid; }
+        return -1;
+    }
+    let cap = idx.ext_ht_vals.len;
+    if cap == 0 { return -1; }
+    let mask = (cap - 1) as! u64;
+    var pos = (splitmix64(ext_id) & mask) as! i64;
+    for _ in 0..cap {
+        let v = idx.ext_ht_vals[pos];
+        if v == -1 { return -1; }
+        if v >= 0 && idx.ext_ht_keys[pos] == ext_id { return v; }
+        pos = (pos + 1) & (cap - 1);
+    }
+    return -1;
+}
+
+pure fn search_ext_id(idx: const SearchIndex&, slot: i64) -> u32 {
+    if slot >= 0 && slot < idx.slot_to_ext.len { return idx.slot_to_ext[slot]; }
+    return slot as! u32;
+}
+
+fn search_tm_rehash(idx: SearchIndex&, new_cap: i64) {
+    idx.tm_ht_keys.clear();
+    idx.tm_ht_vals.clear();
+    idx.tm_ht_keys.resize(new_cap, 0);
+    idx.tm_ht_vals.resize(new_cap, -1);
+    let mask = (new_cap - 1) as! u64;
+    for ti in 0..idx.tm_tenants.len {
+        let tid = idx.tm_tenants[ti];
+        var pos = (splitmix64(tid) & mask) as! i64;
+        while idx.tm_ht_vals[pos] >= 0 { pos = (pos + 1) & (new_cap - 1); }
+        idx.tm_ht_keys[pos] = tid;
+        idx.tm_ht_vals[pos] = ti as! i32;
+    }
+}
+
+pure fn search_tm_find(idx: const SearchIndex&, tenant_id: u32) -> i64 {
+    let cap = idx.tm_ht_vals.len;
+    if cap == 0 { return -1; }
+    let mask = (cap - 1) as! u64;
+    var pos = (splitmix64(tenant_id) & mask) as! i64;
+    for _ in 0..cap {
+        let v = idx.tm_ht_vals[pos];
+        if v < 0 { return -1; }
+        if idx.tm_ht_keys[pos] == tenant_id { return v; }
+        pos = (pos + 1) & (cap - 1);
+    }
+    return -1;
+}
+
+fn search_tm_set_bit(idx: SearchIndex&, tenant_id: u32, slot: i64, set_on: bool) {
+    let mor = (slot / MORSEL_DOCS) as! i32;
+    let bit = slot % MORSEL_DOCS;
+    var ti = search_tm_find(idx, tenant_id);
+    if ti < 0 {
+        if !set_on { return; }
+        ti = idx.tm_tenants.len;
+        idx.tm_tenants.push(tenant_id);
+        idx.tm_heads.push(-1);
+        if idx.tm_ht_vals.len == 0 {
+            search_tm_rehash(idx, 16);
+        } else if idx.tm_tenants.len * 2 >= idx.tm_ht_vals.len {
+            search_tm_rehash(idx, idx.tm_ht_vals.len * 2);
+        } else {
+            let cap = idx.tm_ht_vals.len;
+            var pos = (splitmix64(tenant_id) & ((cap - 1) as! u64)) as! i64;
+            while idx.tm_ht_vals[pos] >= 0 { pos = (pos + 1) & (cap - 1); }
+            idx.tm_ht_keys[pos] = tenant_id;
+            idx.tm_ht_vals[pos] = ti as! i32;
+        }
+    }
+    var ni = idx.tm_heads[ti];
+    while ni >= 0 {
+        if idx.tm_nodes[ni as i64].mor_id == mor {
+            if set_on {
+                morsel_set(idx.tm_nodes[ni as i64].mask, bit);
+            } else {
+                morsel_clear(idx.tm_nodes[ni as i64].mask, bit);
+            }
+            return;
+        }
+        ni = idx.tm_nodes[ni as i64].next;
+    }
+    if !set_on { return; }
+    var mm = morsel_empty(MORSEL_DOCS);
+    morsel_set(mm, bit);
+    let new_ni = idx.tm_nodes.len as! i32;
+    idx.tm_nodes.push(TenantMorselNode { mor_id: mor, mask: mm, next: idx.tm_heads[ti] });
+    idx.tm_heads[ti] = new_ni;
+}
+
+fn search_update_rot_centroid(idx: SearchIndex&, ci: i64) {
+    let dim = idx.dim;
+    let base = ci * dim;
+    if idx.rot_centroids.len < (ci + 1) * dim {
+        idx.rot_centroids.resize((ci + 1) * dim, 0.0);
+    }
+    for k in 0..dim { idx.rot_centroids[base + k] = idx.centroids[base + k]; }
+    rabitq_rotate_inplace(idx.rot_centroids[base..base + dim], idx.rot_seed);
 }
 
 // 95/5 zero-config `search_init`: accepts any `dim` in `1..=MAX_SEARCH_DIM` (auto-padded to 64-multiple
@@ -1172,11 +1686,14 @@ fn search_init(idx: SearchIndex&, dim: i64, centroids_flat: const f32[:] = [],
     } else {
         idx.centroids.resize(pad_dim, 0.0);
     }
+    idx.rot_centroids.clear();
+    idx.rot_centroids.resize(nc * pad_dim, 0.0);
+    for ci in 0..nc { search_update_rot_centroid(idx, ci); }
     idx.segs.clear();
     idx.seg_packed.clear();
     idx.seg_metas.clear();
     idx.seg_vers.clear();
-    idx.seg_codes.clear();
+    idx.seg_blk_tmask.clear();
     idx.live_seg_vecs = 0;
     idx.deltas.clear();
     idx.delta_entries.clear();
@@ -1186,12 +1703,29 @@ fn search_init(idx: SearchIndex&, dim: i64, centroids_flat: const f32[:] = [],
         idx.segs.push(ClusterSeg { cluster_id: ci as! i32, seg_gen: 1, .. });
         idx.deltas.push(ClusterDelta {});
     }
+    idx.slot_to_ext.clear();
+    idx.ext_ht_keys.clear();
+    idx.ext_ht_vals.clear();
+    idx.ext_ht_used = 0;
+    idx.free_slots.clear();
+    idx.identity_slots = true;
     idx.doc_version.clear();
+    idx.doc_vec_ver.clear();
     idx.doc_tenant.clear();
     idx.doc_live.clear();
     idx.doc_cluster.clear();
     idx.live_morsels.clear();
+    idx.tm_tenants.clear();
+    idx.tm_heads.clear();
+    idx.tm_nodes.clear();
+    idx.tm_ht_keys.clear();
+    idx.tm_ht_vals.clear();
     idx.raw_vecs.clear();
+    idx.raw_evicted = false;
+    idx.sq16_enabled = false;
+    idx.doc_i16.clear();
+    idx.doc_i16_scale.clear();
+    idx.doc_i16_norm_sq.clear();
     idx.scratch_rot.clear();
     idx.scratch_rot.resize(pad_dim, 0.0);
     idx.scratch_code.clear();
@@ -1224,18 +1758,18 @@ fn reclaim_dead_arenas(idx: SearchIndex&) {
     let cbytes = idx.dim / 8;
     let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
 
-    // 1. Reclaim dead segment arena ranges
+    // 1. Reclaim dead segment arena ranges (zero `seg_codes`!)
     if idx.seg_metas.len > 256 && idx.seg_metas.len > idx.live_seg_vecs * 2 {
         var new_packed: u8[>..] = [];
         var new_metas:  RaBitQ1Meta[>..] = [];
         var new_vers:   u32[>..] = [];
-        var new_codes:  u8[>..] = [];
+        var new_tmasks: u64[>..] = [];
         for ci in 0..idx.num_clusters {
             let s = idx.segs[ci];
             if s.n_vecs == 0 {
                 idx.segs[ci].packed_off = 0;
                 idx.segs[ci].meta_off = 0;
-                idx.segs[ci].code_off = 0;
+                idx.segs[ci].blk_off = 0;
                 continue;
             }
             let n_blks = (s.n_vecs + FASTSCAN_GROUP_SZ - 1) / FASTSCAN_GROUP_SZ;
@@ -1247,11 +1781,13 @@ fn reclaim_dead_arenas(idx: SearchIndex&) {
                 new_metas.push(idx.seg_metas[s.meta_off + i]);
                 new_vers.push(idx.seg_vers[s.meta_off + i]);
             }
-            let c_off = new_codes.len;
-            new_codes.append(idx.seg_codes[s.code_off..s.code_off + s.n_vecs * cbytes]);
+            let b_off = new_tmasks.len;
+            for bi in 0..n_blks {
+                new_tmasks.push(idx.seg_blk_tmask[s.blk_off + bi]);
+            }
             idx.segs[ci].packed_off = p_off;
             idx.segs[ci].meta_off = m_off;
-            idx.segs[ci].code_off = c_off;
+            idx.segs[ci].blk_off = b_off;
         }
         idx.seg_packed.clear();
         idx.seg_packed.append(new_packed[..]);
@@ -1259,8 +1795,8 @@ fn reclaim_dead_arenas(idx: SearchIndex&) {
         for m in new_metas { idx.seg_metas.push(m); }
         idx.seg_vers.clear();
         for v in new_vers { idx.seg_vers.push(v); }
-        idx.seg_codes.clear();
-        idx.seg_codes.append(new_codes[..]);
+        idx.seg_blk_tmask.clear();
+        for tm in new_tmasks { idx.seg_blk_tmask.push(tm); }
     }
 
     // 2. Reclaim dead delta arena entries (`O(1)` instant reset when all deltas are empty!)
@@ -1315,27 +1851,33 @@ fn compact_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
     var live_vers:  u32[>..] = [];
     var live_codes: u8[>..] = [];
 
-    // 1. Copy still-live entries from existing immutable segment
+    // 1. Unpack still-live entries directly from `seg_packed` (0 duplicate `seg_codes`!)
+    let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
     let old_seg = idx.segs[cid];
+    var unpack_buf: u8[>..] = [];
+    unpack_buf.resize(cbytes, 0);
     for i in 0..old_seg.n_vecs {
         let m = idx.seg_metas[old_seg.meta_off + i];
         let v = idx.seg_vers[old_seg.meta_off + i];
-        let did = m.doc_id as i64;
-        if did < idx.doc_live.len && idx.doc_live[did] &&
-           idx.doc_version[did] == v && idx.doc_cluster[did] == cid {
+        let sl = m.doc_id as i64;
+        if sl < idx.doc_live.len && idx.doc_live[sl] &&
+           idx.doc_version[sl] == v && idx.doc_cluster[sl] == cid {
             live_metas.push(m);
             live_vers.push(v);
-            let co = old_seg.code_off + i * cbytes;
-            live_codes.append(idx.seg_codes[co..co + cbytes]);
+            let bi = i / FASTSCAN_GROUP_SZ;
+            let lane = i % FASTSCAN_GROUP_SZ;
+            let p_base = old_seg.packed_off + bi * blk_bytes;
+            unpack_fastscan32_vec(idx.seg_packed[p_base..p_base + blk_bytes], cbytes, lane, unpack_buf[..]);
+            live_codes.append(unpack_buf[..]);
         }
     }
     // 2. Merge still-live entries from hot delta chain
     var di = idx.deltas[cid].head;
     while di >= 0 {
         let e = idx.delta_entries[di as i64];
-        let did = e.doc_id as i64;
-        if did < idx.doc_live.len && idx.doc_live[did] &&
-           idx.doc_version[did] == e.doc_ver && idx.doc_cluster[did] == cid {
+        let sl = e.doc_id as i64;
+        if sl < idx.doc_live.len && idx.doc_live[sl] &&
+           idx.doc_version[sl] == e.doc_ver && idx.doc_cluster[sl] == cid {
             live_metas.push(e.meta);
             live_vers.push(e.doc_ver);
             live_codes.append(idx.delta_codes[e.code_off..e.code_off + cbytes]);
@@ -1343,17 +1885,23 @@ fn compact_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
         di = e.next;
     }
 
-    // 3. Build new transposed 32-vector FastScan blocks into flat arenas
+    // 3. Build new transposed 32-vector FastScan blocks + per-block 64-bit tenant Bloom signatures!
     let n_live = live_metas.len;
     let n_blks = (n_live + FASTSCAN_GROUP_SZ - 1) / FASTSCAN_GROUP_SZ;
-    let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
     var packed: u8[>..] = [];
     packed.resize(n_blks * blk_bytes, 0);
+    let b_off = idx.seg_blk_tmask.len;
     for bi in 0..n_blks {
         let s0 = bi * FASTSCAN_GROUP_SZ;
         let cnt = if s0 + FASTSCAN_GROUP_SZ <= n_live { FASTSCAN_GROUP_SZ } else { n_live - s0 };
         pack_fastscan32_block(live_codes[s0 * cbytes..(s0 + cnt) * cbytes], cnt, dim,
                               packed[bi * blk_bytes..(bi + 1) * blk_bytes]);
+        var tmask: u64 = 0;
+        for vi in 0..cnt {
+            let sl = live_metas[s0 + vi].doc_id as i64;
+            if sl < idx.doc_tenant.len { tmask |= tenant_bloom_bit(idx.doc_tenant[sl]); }
+        }
+        idx.seg_blk_tmask.push(tmask);
     }
 
     let p_off = idx.seg_packed.len;
@@ -1361,8 +1909,6 @@ fn compact_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
     let m_off = idx.seg_metas.len;
     for m in live_metas { idx.seg_metas.push(m); }
     for v in live_vers { idx.seg_vers.push(v); }
-    let c_off = idx.seg_codes.len;
-    idx.seg_codes.append(live_codes[..]);
 
     idx.live_seg_vecs += n_live - old_seg.n_vecs;
     idx.live_delta_entries -= idx.deltas[cid].count;
@@ -1373,7 +1919,7 @@ fn compact_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
         n_vecs:     n_live,
         packed_off: p_off,
         meta_off:   m_off,
-        code_off:   c_off,
+        blk_off:    b_off,
     };
     idx.deltas[cid] = ClusterDelta {};
     idx.cow_compactions += 1;
@@ -1459,6 +2005,8 @@ fn split_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
     idx.num_clusters += 1;
     for k in 0..dim { idx.centroids[cid * dim + k] = c0[k]; }
     idx.centroids.append(c1[..]);
+    search_update_rot_centroid(idx, cid);
+    search_update_rot_centroid(idx, new_cid);
     idx.segs.push(ClusterSeg { cluster_id: new_cid as! i32, seg_gen: 1, .. });
     idx.deltas.push(ClusterDelta {});
 
@@ -1481,52 +2029,127 @@ fn split_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
     return true;
 }
 
-// Upserts a document's vector + tenant into the 3-layer CoW LIRE index, advancing `read_lsn` atomically!
-// Fail-closed: rejects cross-tenant hijack if `doc_id` is currently live under a different tenant!
-fn upsert_doc(idx: SearchIndex&, doc_id: u32, tenant_id: u32, vec: const f32[:]) -> bool {
-    if vec.len != idx.user_dim && vec.len != idx.dim { return false; }
-    let d = doc_id as i64;
+// Allocates or retrieves dense internal slot for `ext_id` (reuses `free_slots` LIFO so dense workloads stay identity!).
+fn search_alloc_slot(idx: SearchIndex&, ext_id: u32) -> i64 {
+    let existing = search_doc_slot(idx, ext_id);
+    if existing >= 0 { return existing; }
     let dim = idx.dim;
-    if d < idx.doc_live.len && idx.doc_live[d] && idx.doc_tenant[d] != tenant_id {
-        return false;
-    }
-    if d >= idx.doc_live.len {
-        let new_len = d + 1;
-        idx.doc_version.resize(new_len, 0);
-        idx.doc_tenant.resize(new_len, 0);
-        idx.doc_live.resize(new_len, false);
-        idx.doc_cluster.resize(new_len, -1);
-        idx.raw_vecs.resize(new_len * dim, 0.0);
-        let req_mor = (new_len + MORSEL_DOCS - 1) / MORSEL_DOCS;
+    var sl: i64 = -1;
+    if idx.free_slots.len > 0 {
+        sl = idx.free_slots.pop();
+        idx.slot_to_ext[sl] = ext_id;
+    } else {
+        sl = idx.slot_to_ext.len;
+        idx.slot_to_ext.push(ext_id);
+        idx.doc_version.push(0);
+        idx.doc_vec_ver.push(0);
+        idx.doc_tenant.push(0);
+        idx.doc_live.push(false);
+        idx.doc_cluster.push(-1);
+        if !idx.raw_evicted {
+            let old_rlen = idx.raw_vecs.len;
+            idx.raw_vecs.resize(old_rlen + dim, 0.0);
+        }
+        if idx.sq16_enabled {
+            let old_qlen = idx.doc_i16.len;
+            idx.doc_i16.resize(old_qlen + dim, 0);
+            idx.doc_i16_scale.push(0.0);
+            idx.doc_i16_norm_sq.push(0.0);
+        }
+        let req_mor = (idx.slot_to_ext.len + MORSEL_DOCS - 1) / MORSEL_DOCS;
         while idx.live_morsels.len < req_mor {
             idx.live_morsels.push(morsel_empty(MORSEL_DOCS));
         }
     }
+    if sl != ext_id { idx.identity_slots = false; }
+    if idx.ext_ht_vals.len == 0 {
+        search_ext_ht_rehash(idx, 64);
+    } else if (idx.ext_ht_used + 1) * 2 >= idx.ext_ht_vals.len {
+        var ncap: i64 = 64;
+        while ncap < (idx.live_docs + 2) * 4 { ncap *= 2; }
+        search_ext_ht_rehash(idx, ncap);
+    }
+    // Insert `(ext_id -> sl)` into `ext_ht`
+    let cap = idx.ext_ht_vals.len;
+    var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
+    var first_tomb: i64 = -1;
+    while true {
+        let v = idx.ext_ht_vals[pos];
+        if v == -1 {
+            let dst = if first_tomb >= 0 { first_tomb } else { pos };
+            idx.ext_ht_keys[dst] = ext_id;
+            idx.ext_ht_vals[dst] = sl as! i32;
+            if first_tomb < 0 { idx.ext_ht_used += 1; }
+            break;
+        }
+        if v == -2 && first_tomb < 0 { first_tomb = pos; }
+        if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
+            idx.ext_ht_vals[pos] = sl as! i32;
+            break;
+        }
+        pos = (pos + 1) & (cap - 1);
+    }
+    return sl;
+}
+
+// Upserts a document's vector + tenant into the 3-layer CoW LIRE index, advancing `read_lsn` atomically!
+// Stage 43B (`A6-P0`): dense-slot indirection (`ext_id <-> slot`) so sparse IDs (e.g. 16,000,000) use <64 KiB!
+// Fail-closed: rejects cross-tenant hijack if `doc_id` is currently live under a different tenant!
+fn upsert_doc(idx: SearchIndex&, doc_id: u32, tenant_id: u32, vec: const f32[:]) -> bool {
+    if vec.len != idx.user_dim && vec.len != idx.dim { return false; }
+    let dim = idx.dim;
+    let ex_sl = search_doc_slot(idx, doc_id);
+    if ex_sl >= 0 && idx.doc_live[ex_sl] && idx.doc_tenant[ex_sl] != tenant_id {
+        return false;
+    }
+    let d = if ex_sl >= 0 { ex_sl } else { search_alloc_slot(idx, doc_id) };
     if !idx.doc_live[d] { idx.live_docs += 1; }
     idx.doc_live[d] = true;
     idx.doc_tenant[d] = tenant_id;
     idx.doc_version[d] += 1;
+    idx.doc_vec_ver[d] += 1;
     morsel_set(idx.live_morsels[d / MORSEL_DOCS], d % MORSEL_DOCS);
+    search_tm_set_bit(idx, tenant_id, d, true);
+
     let copy_len = if vec.len < idx.user_dim { vec.len } else { idx.user_dim };
-    for k in 0..copy_len { idx.raw_vecs[d * dim + k] = vec[k]; }
-    for k in copy_len..dim { idx.raw_vecs[d * dim + k] = 0.0; }
+    var tmp_pad: f32[>..] = [];
+    if idx.raw_evicted {
+        tmp_pad.resize(dim, 0.0);
+        for k in 0..copy_len { tmp_pad[k] = vec[k]; }
+    } else {
+        if (d + 1) * dim > idx.raw_vecs.len { idx.raw_vecs.resize((d + 1) * dim, 0.0); }
+        for k in 0..copy_len { idx.raw_vecs[d * dim + k] = vec[k]; }
+        for k in copy_len..dim { idx.raw_vecs[d * dim + k] = 0.0; }
+    }
+    let v_pad: const f32[:] = if idx.raw_evicted { tmp_pad[..] } else { idx.raw_vecs[d * dim..(d + 1) * dim] };
+    if idx.sq16_enabled {
+        if (d + 1) * dim > idx.doc_i16.len { idx.doc_i16.resize((d + 1) * dim, 0); }
+        if d >= idx.doc_i16_scale.len {
+            idx.doc_i16_scale.resize(d + 1, 0.0);
+            idx.doc_i16_norm_sq.resize(d + 1, 0.0);
+        }
+        let sc, nsq = quantize_vec_i16(v_pad, idx.doc_i16[d * dim..(d + 1) * dim]);
+        idx.doc_i16_scale[d] = sc;
+        idx.doc_i16_norm_sq[d] = nsq;
+    }
     if idx.auto_centroid && idx.num_clusters == 1 && idx.live_docs == 1 {
-        for k in 0..dim { idx.centroids[k] = idx.raw_vecs[d * dim + k]; }
+        for k in 0..dim { idx.centroids[k] = v_pad[k]; }
+        search_update_rot_centroid(idx, 0);
         idx.auto_centroid = false;
     }
 
-    let v_pad = idx.raw_vecs[d * dim..(d + 1) * dim];
     let cid = nearest_centroid(idx, v_pad);
     idx.doc_cluster[d] = cid as! i32;
 
+    let slot_u32 = d as! u32;
     let meta = encode_rabitq1(v_pad, idx.centroids[cid * dim..(cid + 1) * dim],
-                              idx.rot_seed, doc_id, idx.scratch_code[..], idx.scratch_rot[..]);
-    push_delta_entry(idx, cid, doc_id, idx.doc_version[d], meta, idx.scratch_code[..]);
+                              idx.rot_seed, slot_u32, idx.scratch_code[..], idx.scratch_rot[..]);
+    push_delta_entry(idx, cid, slot_u32, idx.doc_version[d], meta, idx.scratch_code[..]);
 
     idx.read_lsn += 1;
     if idx.deltas[cid].count >= idx.delta_limit {
-        if idx.segs[cid].n_vecs + idx.deltas[cid].count >= idx.split_threshold ||
-           (idx.num_clusters == 1 && idx.live_docs > MORSEL_DOCS) {
+        if !idx.raw_evicted && (idx.segs[cid].n_vecs + idx.deltas[cid].count >= idx.split_threshold ||
+           (idx.num_clusters == 1 && idx.live_docs > MORSEL_DOCS)) {
             return split_cluster_cow(idx, cid);
         }
         return compact_cluster_cow(idx, cid);
@@ -1541,44 +2164,42 @@ fn upsert_doc(idx: SearchIndex&, doc_id: u32, tenant_id: u32, vec: const f32[:])
 }
 
 // Upserts BOTH dense vector AND per-tenant lexical postings atomically under one `read_lsn`.
-// Bumps `doc_lex_ver[d]` to tombstone removed terms in O(1) and drives `tenant_stats` from `doc_lex_live`!
+// Keeps `LexicalIndex` dense slot synchronized 1:1 with `SearchIndex` dense slot!
 fn upsert_hybrid(idx: SearchIndex&, lex: LexicalIndex&, doc_id: u32, tenant_id: u32,
                  vec: const f32[:], terms: const u32[:], impacts_u16: const u16[:]) -> bool {
     if terms.len != impacts_u16.len { return false; }
     if !upsert_doc(idx, doc_id, tenant_id, vec) { return false; }
-    let d = doc_id as i64;
-    if d >= lex.doc_lex_len.len {
-        let nl = d + 1;
-        lex.doc_lex_len.resize(nl, 0);
-        lex.doc_lex_ver.resize(nl, 0);
-        lex.doc_lex_live.resize(nl, false);
-        lex.doc_lex_tenant.resize(nl, 0);
-    }
-    if lex.doc_lex_live[d] {
+    let d = search_doc_slot(idx, doc_id);
+    if d < 0 { return false; }
+    let was_lex_live = d < lex.doc_lex_live.len && lex.doc_lex_live[d] && lex_doc_slot(lex, doc_id) == d;
+    if was_lex_live {
         let old_ti = lex_find_tenant(lex, lex.doc_lex_tenant[d]);
         if lex.tenant_stats[old_ti].doc_count > 0 { lex.tenant_stats[old_ti].doc_count -= 1; }
         if lex.tenant_stats[old_ti].total_len >= lex.doc_lex_len[d] {
             lex.tenant_stats[old_ti].total_len -= lex.doc_lex_len[d];
         }
     }
-    lex.doc_lex_ver[d] += 1;
-    lex.doc_lex_live[d] = true;
-    lex.doc_lex_tenant[d] = tenant_id;
-    lex.doc_lex_len[d] = terms.len as! u32;
+    let lsl = lex_ensure_slot(lex, doc_id, d);
+    lex.doc_lex_ver[lsl] += 1;
+    lex.doc_lex_live[lsl] = true;
+    lex.doc_lex_tenant[lsl] = tenant_id;
+    lex.doc_lex_len[lsl] = terms.len as! u32;
     let ti = lex_find_tenant(lex, tenant_id);
     lex.tenant_stats[ti].doc_count += 1;
     lex.tenant_stats[ti].total_len += terms.len as! u64;
     for i in 0..terms.len {
-        lex_add_posting(lex, tenant_id, doc_id, terms[i], impacts_u16[i]);
+        lex_add_posting_slot(lex, tenant_id, lsl, terms[i], impacts_u16[i]);
     }
     return true;
 }
 
 // Deletes `doc_id` from BOTH vector AND lexical indexes atomically (decrements `tenant_stats` & bumps `doc_lex_ver`!).
 fn delete_hybrid(idx: SearchIndex&, lex: LexicalIndex&, doc_id: u32) -> bool {
+    let sl = search_doc_slot(idx, doc_id);
     if !delete_doc(idx, doc_id) { return false; }
-    let d = doc_id as i64;
-    if d < lex.doc_lex_live.len && lex.doc_lex_live[d] {
+    let lsl = lex_release_slot(lex, doc_id);
+    let d = if lsl >= 0 { lsl } else { sl };
+    if d >= 0 && d < lex.doc_lex_live.len && lex.doc_lex_live[d] {
         let old_ti = lex_find_tenant(lex, lex.doc_lex_tenant[d]);
         if lex.tenant_stats[old_ti].doc_count > 0 { lex.tenant_stats[old_ti].doc_count -= 1; }
         if lex.tenant_stats[old_ti].total_len >= lex.doc_lex_len[d] {
@@ -1591,13 +2212,32 @@ fn delete_hybrid(idx: SearchIndex&, lex: LexicalIndex&, doc_id: u32) -> bool {
     return true;
 }
 
-// Deletes `doc_id` in O(1) by flipping `doc_live = false` and bumping `doc_version` (zero segment mutation!).
+// Deletes `doc_id` in O(1) by flipping `doc_live = false`, bumping `doc_version`, and freeing its dense slot LIFO!
+// Preserves `raw_vecs` untouched for caller diagnostic reads until reused or evicted.
 fn delete_doc(idx: SearchIndex&, doc_id: u32) -> bool {
-    let d = doc_id as i64;
+    let d = search_doc_slot(idx, doc_id);
     if d < 0 || d >= idx.doc_live.len || !idx.doc_live[d] { return false; }
+    let old_tenant = idx.doc_tenant[d];
     idx.doc_live[d] = false;
     idx.doc_version[d] += 1;
+    idx.doc_vec_ver[d] += 1;
     morsel_clear(idx.live_morsels[d / MORSEL_DOCS], d % MORSEL_DOCS);
+    search_tm_set_bit(idx, old_tenant, d, false);
+    // Remove from `ext_ht` with tombstone and return `d` to LIFO `free_slots`
+    let cap = idx.ext_ht_vals.len;
+    if cap > 0 {
+        var pos = (splitmix64(doc_id) & ((cap - 1) as! u64)) as! i64;
+        for _ in 0..cap {
+            let v = idx.ext_ht_vals[pos];
+            if v == -1 { break; }
+            if v >= 0 && idx.ext_ht_keys[pos] == doc_id {
+                idx.ext_ht_vals[pos] = -2;
+                break;
+            }
+            pos = (pos + 1) & (cap - 1);
+        }
+    }
+    idx.free_slots.push(d as! i32);
     idx.live_docs -= 1;
     idx.read_lsn += 1;
     let cur_d = atomic_snap_read(idx.dir_snap);
@@ -1609,44 +2249,139 @@ fn delete_doc(idx: SearchIndex&, doc_id: u32) -> bool {
     }) > 0;
 }
 
-// Builds unified 256 B `MorselMask` array (`attr_mask & live_mask & policy_tenant_mask`).
-// Uses incremental `idx.live_morsels` + `morsel_and` + `ctz` bit-iteration to skip dead/filtered docs!
+// Stage 43B: Maps external doc IDs -> dense-slot `MorselMask`s (0 false hits on delete+reuse!).
+fn sel_masks_to_morsel_masks_by_ext(idx: const SearchIndex&, ext_ids: const u32[:],
+                                    out_masks: MorselMask[>..]&) -> i64 {
+    out_masks.clear();
+    let n_docs = idx.doc_live.len;
+    let n_mor = (n_docs + MORSEL_DOCS - 1) / MORSEL_DOCS;
+    for m in 0..n_mor {
+        let base = m * MORSEL_DOCS;
+        let mlen = if base + MORSEL_DOCS <= n_docs { MORSEL_DOCS } else { n_docs - base };
+        out_masks.push(morsel_empty(mlen));
+    }
+    var cnt: i64 = 0;
+    for eid in ext_ids {
+        let sl = search_doc_slot(idx, eid);
+        if sl >= 0 && sl < n_docs && idx.doc_live[sl] {
+            let mor = sl / MORSEL_DOCS;
+            let bit = sl % MORSEL_DOCS;
+            if !morsel_get(out_masks[mor], bit) {
+                morsel_set(out_masks[mor], bit);
+                cnt += 1;
+            }
+        }
+    }
+    return cnt;
+}
+
+fn sel_masks_to_morsel_masks_mapped(idx: const SearchIndex&, sel_morsels: const MorselMask[:],
+                                    row_ext_ids: const u32[:], out_masks: MorselMask[>..]&) -> i64 {
+    out_masks.clear();
+    let n_docs = idx.doc_live.len;
+    let n_mor = (n_docs + MORSEL_DOCS - 1) / MORSEL_DOCS;
+    for m in 0..n_mor {
+        let base = m * MORSEL_DOCS;
+        let mlen = if base + MORSEL_DOCS <= n_docs { MORSEL_DOCS } else { n_docs - base };
+        out_masks.push(morsel_empty(mlen));
+    }
+    var cnt: i64 = 0;
+    for m in 0..sel_morsels.len {
+        let base = m * MORSEL_DOCS;
+        let mlen = sel_morsels[m].len;
+        let nw = (mlen + 63) / 64;
+        for w in 0..nw {
+            var word = sel_morsels[m].words[w];
+            while word != 0 {
+                let bit = ctz(word);
+                word &= word - 1;
+                let off = w * 64 + bit;
+                if off >= mlen { break; }
+                let row = base + off;
+                if row < row_ext_ids.len {
+                    let sl = search_doc_slot(idx, row_ext_ids[row]);
+                    if sl >= 0 && sl < n_docs && idx.doc_live[sl] {
+                        let dmor = sl / MORSEL_DOCS;
+                        let dbit = sl % MORSEL_DOCS;
+                        if !morsel_get(out_masks[dmor], dbit) {
+                            morsel_set(out_masks[dmor], dbit);
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return cnt;
+}
+
+// Stage 43B: O(tenant_morsels) incremental per-tenant `MorselMask` builder (never scans other tenants' docs!).
 fn build_tenant_morsel_masks(idx: const SearchIndex&, tenant_id: u32,
                              attr_masks: const MorselMask[:], use_attr: bool,
                              out_masks: MorselMask[>..]&) -> i64 {
     out_masks.clear();
     let n_docs = idx.doc_live.len;
     let n_mor = (n_docs + MORSEL_DOCS - 1) / MORSEL_DOCS;
-    var total_set: i64 = 0;
     for m in 0..n_mor {
         let base = m * MORSEL_DOCS;
         let mlen = if base + MORSEL_DOCS <= n_docs { MORSEL_DOCS } else { n_docs - base };
-        var cand = idx.live_morsels[m];
-        cand.len = mlen;
-        if use_attr {
-            if m < attr_masks.len {
-                cand = morsel_and(cand, attr_masks[m]);
-            } else {
-                cand = morsel_empty(mlen);
-            }
-        }
-        var mm = morsel_empty(mlen);
-        let nw = (mlen + 63) / 64;
-        for w in 0..nw {
-            var word = cand.words[w];
-            while word != 0 {
-                let bit = ctz(word);
-                word &= word - 1;
-                let off = w * 64 + bit;
-                if off < mlen && idx.doc_tenant[base + off] == tenant_id {
-                    morsel_set(mm, off);
-                    total_set += 1;
+        out_masks.push(morsel_empty(mlen));
+    }
+    let ti = search_tm_find(idx, tenant_id);
+    if ti < 0 { return 0; }
+    var total_set: i64 = 0;
+    var ni = idx.tm_heads[ti];
+    while ni >= 0 {
+        let nd = idx.tm_nodes[ni as i64];
+        let m = nd.mor_id as i64;
+        if m >= 0 && m < n_mor {
+            let mlen = out_masks[m].len;
+            var mm = nd.mask;
+            mm.len = mlen;
+            if use_attr {
+                if m < attr_masks.len {
+                    mm = morsel_and(mm, attr_masks[m]);
+                } else {
+                    mm = morsel_empty(mlen);
                 }
             }
+            out_masks[m] = mm;
+            total_set += morsel_count(mm);
         }
-        out_masks.push(mm);
+        ni = nd.next;
     }
     return total_set;
+}
+
+// Helper: inserts `(slot, ext_id, dist_l2)` into ascending-distance top-M list (ascending `ext_id` tie-break).
+fn dist_topm_insert_slot(slots: u32[>..]&, ids: u32[>..]&, dists: f32[>..]&, m: i64,
+                         slot: u32, ext_id: u32, dist: f32) {
+    if m <= 0 { return; }
+    let ds = f32_to_sortable_u32(dist);
+    if ids.len == m {
+        let ls = f32_to_sortable_u32(dists[m - 1]);
+        if ds > ls || (ds == ls && ext_id >= ids[m - 1]) { return; }
+    }
+    if ids.len < m {
+        slots.push(slot);
+        ids.push(ext_id);
+        dists.push(dist);
+    } else {
+        slots[m - 1] = slot;
+        ids[m - 1] = ext_id;
+        dists[m - 1] = dist;
+    }
+    var i = ids.len - 1;
+    while i > 0 {
+        let sa = f32_to_sortable_u32(dists[i - 1]);
+        let sb = f32_to_sortable_u32(dists[i]);
+        let swap = sb < sa || (sb == sa && ids[i] < ids[i - 1]);
+        if !swap { break; }
+        let ts = slots[i - 1]; slots[i - 1] = slots[i]; slots[i] = ts;
+        let ti = ids[i - 1];   ids[i - 1] = ids[i];     ids[i] = ti;
+        let td = dists[i - 1]; dists[i - 1] = dists[i]; dists[i] = td;
+        i -= 1;
+    }
 }
 
 // Helper: inserts `(doc_id, dist_l2)` into ascending-distance top-M list (ascending `doc_id` tie-break).
@@ -1680,6 +2415,35 @@ fn dist_topm_insert(ids: u32[>..]&, dists: f32[>..]&, m: i64, doc_id: u32, dist:
     }
 }
 
+// Stage 43B (`CP-211p1`): Layer-2 hot delta 2-lookup LUT scoring using `fq.lut32` (8x fewer ops, 0 bit branches!).
+inline fn score_delta_lut(fq: const FastScanQuery&, code: const u8[:], meta: const RaBitQ1Meta&) -> f32 {
+    var acc: u32 = 0;
+    let cbytes = code.len;
+    for bi in 0..cbytes {
+        let cb = code[bi];
+        let lo = (cb & 15) as i64;
+        let hi = (cb >> 4) as i64;
+        let base = bi * 64;
+        acc += (fq.lut32[base + lo] as u32) + fq.lut32[base + 32 + hi];
+    }
+    let sum_pos_q = fq.vl * meta.pop_cnt + fq.delta * acc;
+    let signed_dot = 2.0 * sum_pos_q - fq.q_sum_rot;
+    let ip_est = meta.f_rescale * signed_dot;
+    let d2 = meta.f_add + fq.q_norm_sq - 2.0 * ip_est;
+    return if d2 > 0.0 { d2 } else { 0.0 };
+}
+
+// AVX2 vector subtract `out[j] = a[j] - b[j]` for hoisted `P(q) - P(c_i)`!
+simd fn sub_f32_slice(a: const f32[:], b: const f32[:], out: f32[:]) {
+    let n = a.len;
+    var i: i64 = 0;
+    while i + 8 <= n {
+        vsimd::store_f32x8(out, i, vsimd::load_f32x8(a, i) - vsimd::load_f32x8(b, i));
+        i += 8;
+    }
+    while i < n { out[i] = a[i] - b[i]; i += 1; }
+}
+
 // Dense vector search with:
 //   - `< 2%` selectivity exact bypass (100% pre-filter recall!),
 //   - Hardened AVX2 FastScan over top-`nprobe` CoW segments with defense-in-depth `doc_tenant == tenant_id`,
@@ -1700,29 +2464,43 @@ pure fn probe_centroid_margin(d0: f32, dc: f32) -> f32 {
     return (dc - d0) / denom;
 }
 
-// Core dense search with optional `ProbeGate` early-exit and exact `probes_used_out` telemetry.
-fn search_dense_gated(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
-                      masks: const MorselMask[:], mask_cnt: i64,
-                      k: i64, nprobe: i64, rescore_m: i64,
-                      gate: const ProbeGate&, probes_used_out: i64&,
-                      out: SearchHit[>..]&) -> bool {
+// Stage 43B: Zero-alloc dense search over `SearchScratch`:
+//   - Hoists `P(q)` ONCE outside `nprobe` loop (`P(q - c_i) = P(q) - P(c_i)` via `rot_centroids`)
+//   - Block-level `seg_blk_tmask` ACL skip BEFORE `fastscan32_1bit_l2` (`vpshufb`)
+//   - `CP-122` threshold hoist BEFORE defense-in-depth `doc_live`/`doc_tenant`/`doc_version`/`masks` checks
+//   - Layer-2 hot delta 2-lookup LUT scoring (`score_delta_lut`)
+//   - Optional SQ16 `vsimd::madd_i16` rescore or exact `f32` rescore!
+fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenant_id: u32,
+                              query: const f32[:], masks: const MorselMask[:], mask_cnt: i64,
+                              k: i64, nprobe: i64, rescore_m: i64,
+                              gate: const ProbeGate&, probes_used_out: i64&,
+                              out: SearchHit[>..]&) -> bool {
     out.clear();
     probes_used_out = 0;
     if k <= 0 || (query.len != idx.user_dim && query.len != idx.dim) || mask_cnt <= 0 { return false; }
+    if idx.raw_evicted && !idx.sq16_enabled { return false; }
     let dim = idx.dim;
     let need_pad = idx.user_dim < dim;
-    var q_pad: f32[>..] = [];
     if need_pad {
-        q_pad.resize(dim, 0.0);
-        for j in 0..idx.user_dim { q_pad[j] = query[j]; }
+        if sc.q_pad.len != dim { sc.q_pad.resize(dim, 0.0); }
+        for j in 0..idx.user_dim { sc.q_pad[j] = query[j]; }
+        for j in idx.user_dim..dim { sc.q_pad[j] = 0.0; }
     }
-    let qv: const f32[:] = if need_pad { q_pad[..] } else { query };
-    var cand_ids:   u32[>..] = [];
-    var cand_dists: f32[>..] = [];
+    let qv: const f32[:] = if need_pad { sc.q_pad[..] } else { query };
+    sc.cand_slots.clear();
+    sc.cand_ids.clear();
+    sc.cand_dists.clear();
 
     // `< 2%` selectivity exact bypass OR single-cluster small index (`<= 2048` docs): 100% exact recall!
     if morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) ||
        (idx.num_clusters == 1 && idx.live_docs <= MORSEL_DOCS) {
+        let use_sq16 = idx.sq16_enabled && idx.raw_evicted;
+        var q_sc: f32 = 0.0;
+        var q_nsq: f32 = 0.0;
+        if use_sq16 {
+            if sc.q_i16.len != dim { sc.q_i16.resize(dim, 0); }
+            q_sc, q_nsq = quantize_vec_i16(qv, sc.q_i16[..]);
+        }
         for m in 0..masks.len {
             let base = m * MORSEL_DOCS;
             let mlen = masks[m].len;
@@ -1734,16 +2512,22 @@ fn search_dense_gated(idx: const SearchIndex&, tenant_id: u32, query: const f32[
                     word &= word - 1;
                     let off = w * 64 + bit;
                     if off >= mlen { break; }
-                    let d = base + off;
-                    if d < idx.doc_live.len && idx.doc_live[d] && idx.doc_tenant[d] == tenant_id {
-                        let d2 = l2_sq_f32(qv, idx.raw_vecs[d * dim..(d + 1) * dim]);
-                        dist_topm_insert(cand_ids, cand_dists, k, d as! u32, d2);
+                    let sl = base + off;
+                    if sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id {
+                        let d2 = if use_sq16 {
+                            rescore_sq16_l2(sc.q_i16[..], q_sc, q_nsq,
+                                            idx.doc_i16[sl * dim..(sl + 1) * dim],
+                                            idx.doc_i16_scale[sl], idx.doc_i16_norm_sq[sl], dim)
+                        } else {
+                            l2_sq_f32(qv, idx.raw_vecs[sl * dim..(sl + 1) * dim])
+                        };
+                        dist_topm_insert(sc.cand_ids, sc.cand_dists, k, search_ext_id(idx, sl), d2);
                     }
                 }
             }
         }
-        for i in 0..cand_ids.len {
-            out.push(SearchHit { doc_id: cand_ids[i], score: cand_dists[i] });
+        for i in 0..sc.cand_ids.len {
+            out.push(SearchHit { doc_id: sc.cand_ids[i], score: sc.cand_dists[i] });
         }
         probes_used_out = 1;
         return true;
@@ -1751,98 +2535,129 @@ fn search_dense_gated(idx: const SearchIndex&, tenant_id: u32, query: const f32[
 
     // Standard IVF + RaBitQ FastScan path over top-`nprobe` centroids (with optional 14 ns `ProbeGate`)
     let probe_n = if nprobe <= 0 { 1 } else if nprobe > idx.num_clusters { idx.num_clusters } else { nprobe };
-    var c_dists: f32[>..] = [];
-    c_dists.resize(idx.num_clusters, 0.0);
+    if sc.c_dists.len != idx.num_clusters { sc.c_dists.resize(idx.num_clusters, 0.0); }
     for ci in 0..idx.num_clusters {
-        c_dists[ci] = -l2_sq_f32(qv, idx.centroids[ci * dim..(ci + 1) * dim]);
+        sc.c_dists[ci] = -l2_sq_f32(qv, idx.centroids[ci * dim..(ci + 1) * dim]);
     }
-    var probe_cids: i64[>..] = [];
-    sort_simd::argtopk_desc(c_dists[..], probe_n, probe_cids);
+    sort_simd::argtopk_desc(sc.c_dists[..], probe_n, sc.probe_cids);
 
-    let raw_d0: f32 = if probe_cids.len > 0 { -c_dists[probe_cids[0]] } else { 0.0 };
+    let raw_d0: f32 = if sc.probe_cids.len > 0 { -sc.c_dists[sc.probe_cids[0]] } else { 0.0 };
     let min_p = max(1, gate.min_probes);
 
+    // Stage 43B (`CP-106`): Compute `P(q)` ONCE outside the `nprobe` loop!
+    if sc.q_base_rot.len != dim { sc.q_base_rot.resize(dim, 0.0); }
+    if sc.q_rot.len != dim { sc.q_rot.resize(dim, 0.0); }
+    rabitq_rotate(qv, sc.q_base_rot[..], idx.rot_seed);
+
     let top_m = if rescore_m < k { k } else { rescore_m };
-    var q_rot: f32[>..] = [];
-    q_rot.resize(dim, 0.0);
-    var fq = FastScanQuery {};
     var blk_dists: f32[32] = [0.0; 32];
     let cbytes = dim / 8;
     let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
+    let q_tbit = tenant_bloom_bit(tenant_id);
 
-    for pi in 0..probe_cids.len {
-        let ci = probe_cids[pi];
+    for pi in 0..sc.probe_cids.len {
+        let ci = sc.probe_cids[pi];
         if gate.enabled && pi >= min_p {
-            let dc = -c_dists[ci];
+            let dc = -sc.c_dists[ci];
             if probe_centroid_margin(raw_d0, dc) > gate.tau { break; }
         }
         probes_used_out += 1;
-        for j in 0..dim { q_rot[j] = qv[j] - idx.centroids[ci * dim + j]; }
-        rabitq_rotate_inplace(q_rot[..], idx.rot_seed);
-        prepare_fastscan_query(q_rot[..], fq);
+        // `P(q - c_i) = P(q) - P(c_i)` in 1 AVX2 subtract (0 FWHT inside nprobe loop!)
+        sub_f32_slice(sc.q_base_rot[..], idx.rot_centroids[ci * dim..(ci + 1) * dim], sc.q_rot[..]);
+        prepare_fastscan_query(sc.q_rot[..], sc.fq);
 
-        // Scan Layer 1 immutable CoW segment via 32-vector AVX2 FastScan blocks
+        // Scan Layer 1 immutable CoW segment via 32-vector AVX2 FastScan blocks + block-level ACL skip!
         let seg = idx.segs[ci];
         let seg_n = seg.n_vecs;
         let n_blks = (seg_n + FASTSCAN_GROUP_SZ - 1) / FASTSCAN_GROUP_SZ;
         for bi in 0..n_blks {
+            if seg.blk_off + bi < idx.seg_blk_tmask.len &&
+               (idx.seg_blk_tmask[seg.blk_off + bi] & q_tbit) == 0 {
+                continue; // 0 matching tenants in this 32-vec block -> skip `vpshufb` completely!
+            }
             let s0 = bi * FASTSCAN_GROUP_SZ;
             let cnt = if s0 + FASTSCAN_GROUP_SZ <= seg_n { FASTSCAN_GROUP_SZ } else { seg_n - s0 };
             let p_base = seg.packed_off + bi * blk_bytes;
             let m_base = seg.meta_off + s0;
-            fastscan32_1bit_l2(fq, idx.seg_packed[p_base..p_base + blk_bytes],
+            fastscan32_1bit_l2(sc.fq, idx.seg_packed[p_base..p_base + blk_bytes],
                                idx.seg_metas[m_base..m_base + cnt], cnt, blk_dists[..]);
             for vi in 0..cnt {
-                let d = idx.seg_metas[m_base + vi].doc_id as i64;
-                let mor = d / MORSEL_DOCS;
-                if d < idx.doc_live.len && idx.doc_live[d] && idx.doc_tenant[d] == tenant_id &&
-                   idx.doc_version[d] == idx.seg_vers[m_base + vi] &&
-                   mor < masks.len && morsel_get(masks[mor], d % MORSEL_DOCS) {
-                    dist_topm_insert(cand_ids, cand_dists, top_m, d as! u32, blk_dists[vi]);
+                let d_est = blk_dists[vi];
+                // Stage 43B (`CP-122`): Hoist top-M threshold check BEFORE defense-in-depth random loads!
+                if sc.cand_ids.len == top_m &&
+                   f32_to_sortable_u32(d_est) > f32_to_sortable_u32(sc.cand_dists[top_m - 1]) {
+                    continue;
+                }
+                let sl = idx.seg_metas[m_base + vi].doc_id as i64;
+                let mor = sl / MORSEL_DOCS;
+                if sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id &&
+                   idx.doc_version[sl] == idx.seg_vers[m_base + vi] &&
+                   mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
+                    dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
+                                          sl as! u32, search_ext_id(idx, sl), d_est);
                 }
             }
         }
-        // Scan Layer 2 bounded hot delta chain
+        // Scan Layer 2 bounded hot delta chain via 2-lookup LUT scoring (`score_delta_lut`!)
         var di = idx.deltas[ci].head;
         while di >= 0 {
             let e = idx.delta_entries[di as i64];
-            let d = e.doc_id as i64;
-            let mor = d / MORSEL_DOCS;
-            if d < idx.doc_live.len && idx.doc_live[d] && idx.doc_tenant[d] == tenant_id &&
-               idx.doc_version[d] == e.doc_ver &&
-               mor < masks.len && morsel_get(masks[mor], d % MORSEL_DOCS) {
-                var pos_sum: f32 = 0.0;
-                let code = idx.delta_codes[e.code_off..e.code_off + cbytes];
-                for bi in 0..cbytes {
-                    let cb = code[bi];
-                    for bit in 0..8 {
-                        if ((cb >> (bit as! u8)) & 1) != 0 { pos_sum += q_rot[bi * 8 + bit]; }
-                    }
-                }
-                let ip_est = e.meta.f_rescale * (2.0 * pos_sum - fq.q_sum_rot);
-                let d2 = e.meta.f_add + fq.q_norm_sq - 2.0 * ip_est;
-                dist_topm_insert(cand_ids, cand_dists, top_m, e.doc_id, if d2 > 0.0 { d2 } else { 0.0 });
+            let sl = e.doc_id as i64;
+            let mor = sl / MORSEL_DOCS;
+            if sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id &&
+               idx.doc_version[sl] == e.doc_ver &&
+               mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
+                let d2 = score_delta_lut(sc.fq, idx.delta_codes[e.code_off..e.code_off + cbytes], e.meta);
+                dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
+                                      sl as! u32, search_ext_id(idx, sl), d2);
             }
             di = e.next;
         }
     }
 
-    // Exact rescore top-M candidates with 8-ahead prefetching over `raw_vecs`!
-    var final_ids:   u32[>..] = [];
-    var final_dists: f32[>..] = [];
-    for i in 0..cand_ids.len {
-        if i + ilp::PREFETCH_DIST < cand_ids.len {
-            let pd = cand_ids[i + ilp::PREFETCH_DIST] as i64;
-            if pd * dim < idx.raw_vecs.len { prefetch_read(idx.raw_vecs[pd * dim], 2); }
+    // Exact (or SQ16 `vsimd::madd_i16`) rescore top-M candidates with 8-ahead prefetching!
+    sc.final_ids.clear();
+    sc.final_dists.clear();
+    if idx.sq16_enabled && idx.raw_evicted {
+        if sc.q_i16.len != dim { sc.q_i16.resize(dim, 0); }
+        let q_sc, q_nsq = quantize_vec_i16(qv, sc.q_i16[..]);
+        for i in 0..sc.cand_slots.len {
+            if i + ilp::PREFETCH_DIST < sc.cand_slots.len {
+                let ps = sc.cand_slots[i + ilp::PREFETCH_DIST] as i64;
+                if ps * dim < idx.doc_i16.len { prefetch_read(idx.doc_i16[ps * dim], 2); }
+            }
+            let sl = sc.cand_slots[i] as i64;
+            let d2 = rescore_sq16_l2(sc.q_i16[..], q_sc, q_nsq,
+                                     idx.doc_i16[sl * dim..(sl + 1) * dim],
+                                     idx.doc_i16_scale[sl], idx.doc_i16_norm_sq[sl], dim);
+            dist_topm_insert(sc.final_ids, sc.final_dists, k, sc.cand_ids[i], d2);
         }
-        let d = cand_ids[i] as i64;
-        let exact_d2 = l2_sq_f32(qv, idx.raw_vecs[d * dim..(d + 1) * dim]);
-        dist_topm_insert(final_ids, final_dists, k, cand_ids[i], exact_d2);
+    } else {
+        for i in 0..sc.cand_slots.len {
+            if i + ilp::PREFETCH_DIST < sc.cand_slots.len {
+                let ps = sc.cand_slots[i + ilp::PREFETCH_DIST] as i64;
+                if ps * dim < idx.raw_vecs.len { prefetch_read(idx.raw_vecs[ps * dim], 2); }
+            }
+            let sl = sc.cand_slots[i] as i64;
+            let exact_d2 = l2_sq_f32(qv, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+            dist_topm_insert(sc.final_ids, sc.final_dists, k, sc.cand_ids[i], exact_d2);
+        }
     }
-    for i in 0..final_ids.len {
-        out.push(SearchHit { doc_id: final_ids[i], score: final_dists[i] });
+    for i in 0..sc.final_ids.len {
+        out.push(SearchHit { doc_id: sc.final_ids[i], score: sc.final_dists[i] });
     }
     return false;
+}
+
+// Core dense search with optional `ProbeGate` early-exit and exact `probes_used_out` telemetry.
+fn search_dense_gated(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
+                      masks: const MorselMask[:], mask_cnt: i64,
+                      k: i64, nprobe: i64, rescore_m: i64,
+                      gate: const ProbeGate&, probes_used_out: i64&,
+                      out: SearchHit[>..]&) -> bool {
+    var sc = SearchScratch {};
+    return search_dense_gated_scratch(idx, sc, tenant_id, query, masks, mask_cnt,
+                                      k, nprobe, rescore_m, gate, probes_used_out, out);
 }
 
 // Dense search with backward-compatible 9-arg signature (`ProbeGate` off = 0% tax).
@@ -1944,22 +2759,49 @@ fn rrf_fuse(dense_hits: const SearchHit[:], lex_hits: const LexHit[:],
     }
 }
 
+// Unified single-LSN hybrid query reusing `SearchScratch` (0 heap allocs/query after warmup!).
+fn search_hybrid_scratch(idx: const SearchIndex&, lex: const LexicalIndex&, sc: SearchScratch&,
+                         tenant_id: u32, query_vec: const f32[:], query_terms: const u32[:],
+                         query_weights_u16: const u16[:], attr_masks: const MorselMask[:],
+                         use_attr: bool, k: i64, nprobe: i64, rescore_m: i64,
+                         out: SearchHit[>..]&) -> bool {
+    assert(query_terms.len == query_weights_u16.len);
+    let mask_cnt = build_tenant_morsel_masks(idx, tenant_id, attr_masks, use_attr, sc.masks);
+    let no_gate = ProbeGate {};
+    var used: i64 = 0;
+    let bypassed = search_dense_gated_scratch(idx, sc, tenant_id, query_vec, sc.masks[..], mask_cnt,
+                                              k * 2, nprobe, rescore_m, no_gate, used, sc.d_hits);
+    sc.l_hits.clear();
+    if query_terms.len > 0 {
+        let _, _ = search_bmw_u16(lex, tenant_id, query_terms, query_weights_u16, sc.masks[..], k * 2, sc.l_hits);
+        // Defense-in-depth: filter lexical hits against `idx` liveness, tenant & `sc.masks`
+        // (protects against out-of-sync `delete_doc` without `delete_hybrid`).
+        var w_out: i64 = 0;
+        for i in 0..sc.l_hits.len {
+            let h = sc.l_hits[i];
+            let sl = search_doc_slot(idx, h.doc_id);
+            if sl >= 0 && sl < idx.doc_live.len && idx.doc_live[sl] &&
+               idx.doc_tenant[sl] == tenant_id &&
+               (sl / MORSEL_DOCS) < sc.masks.len &&
+               morsel_get(sc.masks[sl / MORSEL_DOCS], sl % MORSEL_DOCS) {
+                sc.l_hits[w_out] = h;
+                w_out += 1;
+            }
+        }
+        sc.l_hits.resize(w_out, LexHit {});
+    }
+    rrf_fuse(sc.d_hits[..], sc.l_hits[..], k, RRF_K_DEFAULT, out);
+    return bypassed;
+}
+
 // Unified single-LSN hybrid query (256 B `MorselMask` + Dense RaBitQ + Lexical BMW + deterministic RRF).
 fn search_hybrid(idx: const SearchIndex&, lex: const LexicalIndex&, tenant_id: u32,
                  query_vec: const f32[:], query_terms: const u32[:], query_weights_u16: const u16[:],
                  attr_masks: const MorselMask[:], use_attr: bool,
                  k: i64, nprobe: i64, rescore_m: i64, out: SearchHit[>..]&) -> bool {
-    assert(query_terms.len == query_weights_u16.len);
-    var masks: MorselMask[>..] = [];
-    let mask_cnt = build_tenant_morsel_masks(idx, tenant_id, attr_masks, use_attr, masks);
-    var d_hits: SearchHit[>..] = [];
-    let bypassed = search_dense(idx, tenant_id, query_vec, masks[..], mask_cnt, k * 2, nprobe, rescore_m, d_hits);
-    var l_hits: LexHit[>..] = [];
-    if query_terms.len > 0 {
-        let _, _ = search_bmw_u16(lex, tenant_id, query_terms, query_weights_u16, masks[..], k * 2, l_hits);
-    }
-    rrf_fuse(d_hits[..], l_hits[..], k, RRF_K_DEFAULT, out);
-    return bypassed;
+    var sc = SearchScratch {};
+    return search_hybrid_scratch(idx, lex, sc, tenant_id, query_vec, query_terms, query_weights_u16,
+                                 attr_masks, use_attr, k, nprobe, rescore_m, out);
 }
 
 // ---- Thin Asymmetric S3 Tiering Policy (~90 LOC over generic `<C>` `ObjectStore` seam) ----
@@ -2107,6 +2949,514 @@ fn tier_fetch_rescore_vector<C>(store: C&, man: const ColdVecManifest&, doc_id: 
     vec_out.resize(man.dim, 0.0);
     for i in 0..man.dim { vec_out[i] = binary::f32_of_bits(binary::u32le(raw[..], i * 4)); }
     return true;
+}
+
+// ---- Stage 43B (`A6-P0`): Segmented Cold Rescore Tier (1,024-Vec Chunks, NVMe + S3 + 64-Slot LRU) ----
+// Replaces full-corpus monolithic re-uploads with immutable 1,024-vector chunks (each with per-vec BLAKE3 tag8),
+// allowing `idx.raw_vecs` to be evicted (`raw_evicted = true`) while BOTH `<2%` exact bypass, IVF rescore,
+// AND `split_cluster_cow_cold` stay 100% live and bit-exact!
+const COLD_CHUNK_VECS: i64 = 1024;
+const COLD_NVME_TID:   u8  = 60; // Reserved internal `GforkCore` table id (< `STREAM_TABLE_ID = 61`, `< `CURSOR_TABLE_ID = 63`)
+const COLD_LRU_SLOTS:  i64 = 64;
+
+struct ColdChunkDesc {
+    chunk_id: i64    = 0,
+    n_vecs:   i64    = 0,
+    digest:   u8[32] = [0; 32],
+    in_nvme:  bool   = false,
+    in_s3:    bool   = false,
+}
+
+root struct SegmentedColdTier {
+    dim:           i64                = 0,
+    vec_bytes:     i64                = 0,
+    record_stride: i64                = 0,
+    chunks:        ColdChunkDesc[>..] = [],
+    lru_slot:      i64[64]            = [-1; 64],
+    lru_ver:       u32[64]            = [0; 64],
+    lru_tick:      u64[64]            = [0; 64],
+    lru_vecs:      f32[>..]           = [], // `64 * dim`
+    tick:          u64                = 0,
+    hits:          u64                = 0,
+    misses:        u64                = 0,
+    nvme_reads:    u64                = 0,
+    s3_reads:      u64                = 0,
+    cold_errors:   u64                = 0,
+}
+
+fn compute_vec_tag8_ver(slot: u32, ver: u32, vec_bytes: const u8[:], tag_out: u8[8]&) {
+    var buf: u8[>..] = [];
+    buf.resize(8 + vec_bytes.len, 0);
+    binary::put_u32le(buf[..], 0, slot);
+    binary::put_u32le(buf[..], 4, ver);
+    buf[8..8 + vec_bytes.len].copy_from(vec_bytes);
+    let dig = blake3::hash(buf[..]);
+    for i in 0..COLD_TAG_BYTES { tag_out[i] = dig[i]; }
+}
+
+fn cold_ensure_wal_space<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, need_bytes: i64) -> bool {
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if need_bytes <= 0 || need_bytes > wal_cap { return false; }
+    if (core.wal_tail_off as! i64) + need_bytes <= wal_cap { return true; }
+    gfork_core::freeze_warm(core);
+    if !gfork_core::flush_cold(core, dev, s) { return false; }
+    return gfork_core::rotate_wal(core, dev, s);
+}
+
+fn cold_chunk_key(chunk_id: i64, digest: const u8[32]&, out_key: u8[>..]&) {
+    out_key.clear();
+    format(out_key, "search/cold/c", chunk_id, "-");
+    var hex: u8[>..] = [];
+    blake3::to_hex(digest, hex);
+    out_key.append(hex[..16]);
+}
+
+fn cold_nvme_vec_key(slot: i64, out_key: u8[>..]&) {
+    out_key.clear();
+    out_key.resize(8, 0);
+    binary::put_u64le(out_key[..], 0, slot as! u64);
+}
+
+fn cold_tier_init(cold: SegmentedColdTier&, dim: i64) {
+    cold.dim = dim;
+    cold.vec_bytes = dim * 4;
+    cold.record_stride = dim * 4 + COLD_TAG_BYTES;
+    cold.chunks.clear();
+    for i in 0..COLD_LRU_SLOTS {
+        cold.lru_slot[i] = -1;
+        cold.lru_ver[i] = 0;
+        cold.lru_tick[i] = 0;
+    }
+    cold.lru_vecs.clear();
+    cold.lru_vecs.resize(COLD_LRU_SLOTS * dim, 0.0);
+    cold.tick = 0;
+    cold.hits = 0;
+    cold.misses = 0;
+    cold.nvme_reads = 0;
+    cold.s3_reads = 0;
+    cold.cold_errors = 0;
+}
+
+fn cold_lru_lookup(cold: SegmentedColdTier&, slot: i64, ver: u32, out: f32[>..]&) -> bool {
+    let dim = cold.dim;
+    for i in 0..COLD_LRU_SLOTS {
+        if cold.lru_slot[i] == slot && cold.lru_ver[i] == ver {
+            cold.tick += 1;
+            cold.lru_tick[i] = cold.tick;
+            cold.hits += 1;
+            out.clear();
+            out.append(cold.lru_vecs[i * dim..(i + 1) * dim]);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn cold_lru_insert(cold: SegmentedColdTier&, slot: i64, ver: u32, vec: const f32[:]) {
+    let dim = cold.dim;
+    if vec.len != dim || cold.lru_vecs.len < COLD_LRU_SLOTS * dim { return; }
+    var victim: i64 = 0;
+    var min_t = cold.lru_tick[0];
+    for i in 0..COLD_LRU_SLOTS {
+        if cold.lru_slot[i] == slot || cold.lru_slot[i] < 0 {
+            victim = i;
+            break;
+        }
+        if cold.lru_tick[i] < min_t {
+            min_t = cold.lru_tick[i];
+            victim = i;
+        }
+    }
+    cold.tick += 1;
+    cold.lru_slot[victim] = slot;
+    cold.lru_ver[victim] = ver;
+    cold.lru_tick[victim] = cold.tick;
+    for j in 0..dim { cold.lru_vecs[victim * dim + j] = vec[j]; }
+}
+
+// Uploads `idx.raw_vecs` in immutable 1,024-vector S3 chunks with versioned per-vector BLAKE3 `tag8`!
+// Preserves existing `in_nvme` chunk flags when NVMe was populated first.
+fn tier_upload_segmented<C>(idx: SearchIndex&, store: C&, cold: SegmentedColdTier&,
+                            evict_raw: bool = false) -> bool {
+    let n_slots = idx.doc_live.len;
+    let dim = idx.dim;
+    if dim <= 0 || idx.raw_evicted { return false; }
+    if cold.dim != dim { cold_tier_init(cold, dim); }
+    let vbytes = cold.vec_bytes;
+    let stride = cold.record_stride;
+    let n_chunks = (n_slots + COLD_CHUNK_VECS - 1) / COLD_CHUNK_VECS;
+    var slab: u8[>..] = [];
+    var tag: u8[8] = [0; 8];
+    var skey: u8[>..] = [];
+    var etag: u8[>..] = [];
+    for cid in 0..n_chunks {
+        let s0 = cid * COLD_CHUNK_VECS;
+        let cnt = min(COLD_CHUNK_VECS, n_slots - s0);
+        slab.clear();
+        slab.resize(cnt * stride, 0);
+        for loc in 0..cnt {
+            let sl = s0 + loc;
+            let base = loc * stride;
+            if idx.doc_live[sl] {
+                for j in 0..dim {
+                    binary::put_u32le(slab[..], base + j * 4, binary::bits_of_f32(idx.raw_vecs[sl * dim + j]));
+                }
+            }
+            compute_vec_tag8_ver(sl as! u32, idx.doc_vec_ver[sl], slab[base..base + vbytes], tag);
+            for ti in 0..COLD_TAG_BYTES { slab[base + vbytes + ti] = tag[ti]; }
+        }
+        let dig = blake3::hash(slab[..]);
+        cold_chunk_key(cid, dig, skey);
+        var uploaded = false;
+        for _ in 0..3 {
+            let rc = ::obj_put_if_absent(store, skey[..], slab[..], etag);
+            if rc == storage_sim::OBJ_OK { uploaded = true; break; }
+            var chk: u8[>..] = [];
+            if ::obj_get(store, skey[..], chk, etag) {
+                let got_d = blake3::hash(chk[..]);
+                if blake3::digest_eq(got_d, dig) {
+                    uploaded = true;
+                    break;
+                }
+            }
+        }
+        if !uploaded { return false; }
+        if cid < cold.chunks.len {
+            cold.chunks[cid].n_vecs = cnt;
+            cold.chunks[cid].digest = dig;
+            cold.chunks[cid].in_s3 = true;
+        } else {
+            cold.chunks.push(ColdChunkDesc {
+                chunk_id: cid, n_vecs: cnt, digest: dig, in_nvme: false, in_s3: true,
+            });
+        }
+    }
+    if evict_raw {
+        idx.raw_vecs.clear();
+        idx.raw_evicted = true;
+    }
+    return true;
+}
+
+// Writes per-slot raw `f32` rescore vectors + versioned BLAKE3 `tag8` into local NVMe `GforkCore` (`COLD_NVME_TID = 60`).
+fn tier_upload_segmented_nvme<D>(idx: SearchIndex&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                 cold: SegmentedColdTier&, evict_raw: bool = false) -> bool {
+    let n_slots = idx.doc_live.len;
+    let dim = idx.dim;
+    if dim <= 0 || idx.raw_evicted { return false; }
+    if cold.dim != dim { cold_tier_init(cold, dim); }
+    let vbytes = cold.vec_bytes;
+    let stride = cold.record_stride;
+    let need_rec = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 8 + stride);
+    var kbuf: u8[>..] = [];
+    var rec: u8[>..] = [];
+    rec.resize(stride, 0);
+    var tag: u8[8] = [0; 8];
+    for sl in 0..n_slots {
+        if !idx.doc_live[sl] { continue; }
+        if !cold_ensure_wal_space(core, dev, s, need_rec) { return false; }
+        for j in 0..dim {
+            binary::put_u32le(rec[..], j * 4, binary::bits_of_f32(idx.raw_vecs[sl * dim + j]));
+        }
+        compute_vec_tag8_ver(sl as! u32, idx.doc_vec_ver[sl], rec[0..vbytes], tag);
+        for ti in 0..COLD_TAG_BYTES { rec[vbytes + ti] = tag[ti]; }
+        cold_nvme_vec_key(sl, kbuf);
+        let _, ok = gfork_core::put(core, dev, s, COLD_NVME_TID, kbuf[..], rec[..], (sl + 1) as! u64);
+        if !ok { return false; }
+    }
+    let n_chunks = (n_slots + COLD_CHUNK_VECS - 1) / COLD_CHUNK_VECS;
+    while cold.chunks.len < n_chunks {
+        let cid = cold.chunks.len;
+        let cnt = min(COLD_CHUNK_VECS, n_slots - cid * COLD_CHUNK_VECS);
+        cold.chunks.push(ColdChunkDesc { chunk_id: cid, n_vecs: cnt, in_nvme: true, in_s3: false });
+    }
+    for ci in 0..n_chunks { cold.chunks[ci].in_nvme = true; }
+    if evict_raw {
+        idx.raw_vecs.clear();
+        idx.raw_evicted = true;
+    }
+    return true;
+}
+
+// Fetches ONE dense slot's `f32` vector from RAM (if resident) -> 64-slot versioned LRU -> S3 ranged-GET (versioned BLAKE3 `tag8` verified!).
+fn fetch_slot_vec_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&, store: C&,
+                          slot: i64, vec_out: f32[>..]&) -> bool {
+    let dim = idx.dim;
+    if slot < 0 || slot >= idx.doc_live.len || !idx.doc_live[slot] || dim <= 0 { return false; }
+    if !idx.raw_evicted && (slot + 1) * dim <= idx.raw_vecs.len {
+        vec_out.clear();
+        vec_out.append(idx.raw_vecs[slot * dim..(slot + 1) * dim]);
+        return true;
+    }
+    let ver = idx.doc_vec_ver[slot];
+    if cold_lru_lookup(cold, slot, ver, vec_out) { return true; }
+    cold.misses += 1;
+    let cid = slot / COLD_CHUNK_VECS;
+    let loc = slot % COLD_CHUNK_VECS;
+    if cid < 0 || cid >= cold.chunks.len || !cold.chunks[cid].in_s3 || loc >= cold.chunks[cid].n_vecs {
+        return false;
+    }
+    var skey: u8[>..] = [];
+    cold_chunk_key(cid, cold.chunks[cid].digest, skey);
+    var raw: u8[>..] = [];
+    if !::obj_get_range(store, skey[..], loc * cold.record_stride, cold.record_stride, raw) { return false; }
+    if raw.len != cold.record_stride { return false; }
+    var exp_tag: u8[8] = [0; 8];
+    compute_vec_tag8_ver(slot as! u32, ver, raw[0..cold.vec_bytes], exp_tag);
+    for ti in 0..COLD_TAG_BYTES {
+        if raw[cold.vec_bytes + ti] != exp_tag[ti] { return false; }
+    }
+    vec_out.clear();
+    vec_out.resize(dim, 0.0);
+    for j in 0..dim { vec_out[j] = binary::f32_of_bits(binary::u32le(raw[..], j * 4)); }
+    cold.s3_reads += 1;
+    cold_lru_insert(cold, slot, ver, vec_out[..]);
+    return true;
+}
+
+// Fetches ONE dense slot's `f32` vector from local NVMe `GforkCore` (`COLD_NVME_TID = 60`, versioned BLAKE3 `tag8` verified!).
+fn fetch_slot_vec_nvme<D>(idx: const SearchIndex&, cold: SegmentedColdTier&,
+                          core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          slot: i64, vec_out: f32[>..]&) -> bool {
+    let dim = idx.dim;
+    if slot < 0 || slot >= idx.doc_live.len || !idx.doc_live[slot] || dim <= 0 { return false; }
+    if !idx.raw_evicted && (slot + 1) * dim <= idx.raw_vecs.len {
+        vec_out.clear();
+        vec_out.append(idx.raw_vecs[slot * dim..(slot + 1) * dim]);
+        return true;
+    }
+    let ver = idx.doc_vec_ver[slot];
+    if cold_lru_lookup(cold, slot, ver, vec_out) { return true; }
+    cold.misses += 1;
+    var kbuf: u8[>..] = [];
+    var raw: u8[>..] = [];
+    cold_nvme_vec_key(slot, kbuf);
+    let found, ok = gfork_core::get(core, dev, s, COLD_NVME_TID, kbuf[..], raw);
+    if !ok || !found || raw.len != cold.record_stride { return false; }
+    var exp_tag: u8[8] = [0; 8];
+    compute_vec_tag8_ver(slot as! u32, ver, raw[0..cold.vec_bytes], exp_tag);
+    for ti in 0..COLD_TAG_BYTES {
+        if raw[cold.vec_bytes + ti] != exp_tag[ti] { return false; }
+    }
+    vec_out.clear();
+    vec_out.resize(dim, 0.0);
+    for j in 0..dim { vec_out[j] = binary::f32_of_bits(binary::u32le(raw[..], j * 4)); }
+    cold.nvme_reads += 1;
+    cold_lru_insert(cold, slot, ver, vec_out[..]);
+    return true;
+}
+
+// Cold-tier-aware CoW cluster split (hydrates member vectors via `fetch_slot_vec_cold` when `raw_evicted == true`!).
+fn split_cluster_cow_cold<C>(idx: SearchIndex&, cold: SegmentedColdTier&, store: C&, cid: i64) -> bool {
+    if !idx.raw_evicted { return split_cluster_cow(idx, cid); }
+    if cid < 0 || cid >= idx.num_clusters { return false; }
+    let dim = idx.dim;
+    var member_docs: i64[>..] = [];
+    let old_seg = idx.segs[cid];
+    for i in 0..old_seg.n_vecs {
+        let m = idx.seg_metas[old_seg.meta_off + i];
+        let v = idx.seg_vers[old_seg.meta_off + i];
+        let sl = m.doc_id as i64;
+        if sl < idx.doc_live.len && idx.doc_live[sl] &&
+           idx.doc_version[sl] == v && idx.doc_cluster[sl] == cid {
+            member_docs.push(sl);
+        }
+    }
+    var di = idx.deltas[cid].head;
+    while di >= 0 {
+        let e = idx.delta_entries[di as i64];
+        let sl = e.doc_id as i64;
+        if sl < idx.doc_live.len && idx.doc_live[sl] &&
+           idx.doc_version[sl] == e.doc_ver && idx.doc_cluster[sl] == cid {
+            member_docs.push(sl);
+        }
+        di = e.next;
+    }
+    if member_docs.len < 4 { return compact_cluster_cow(idx, cid); }
+    // Hydrate ALL member vectors BEFORE mutating `idx` (atomic on cold I/O error + 1 fetch/member!).
+    var m_vecs: f32[>..] = [];
+    m_vecs.resize(member_docs.len * dim, 0.0);
+    var tmp: f32[>..] = [];
+    for mi in 0..member_docs.len {
+        if !fetch_slot_vec_cold(idx, cold, store, member_docs[mi], tmp) { return false; }
+        for k in 0..dim { m_vecs[mi * dim + k] = tmp[k]; }
+    }
+    var c0: f32[>..] = [];
+    c0.append(m_vecs[0..dim]);
+    var d1_idx: i64 = 1;
+    var max_d2: f32 = -1.0;
+    for mi in 0..member_docs.len {
+        let d2 = l2_sq_f32(c0[..], m_vecs[mi * dim..(mi + 1) * dim]);
+        if d2 > max_d2 { max_d2 = d2; d1_idx = mi; }
+    }
+    var c1: f32[>..] = [];
+    c1.append(m_vecs[d1_idx * dim..(d1_idx + 1) * dim]);
+    let new_cid = idx.num_clusters;
+    idx.num_clusters += 1;
+    for k in 0..dim { idx.centroids[cid * dim + k] = c0[k]; }
+    idx.centroids.append(c1[..]);
+    search_update_rot_centroid(idx, cid);
+    search_update_rot_centroid(idx, new_cid);
+    idx.segs.push(ClusterSeg { cluster_id: new_cid as! i32, seg_gen: 1, .. });
+    idx.deltas.push(ClusterDelta {});
+    idx.live_delta_entries -= idx.deltas[cid].count;
+    idx.deltas[cid] = ClusterDelta {};
+    for mi in 0..member_docs.len {
+        let sl = member_docs[mi];
+        let mv = m_vecs[mi * dim..(mi + 1) * dim];
+        let dist0 = l2_sq_f32(mv, c0[..]);
+        let dist1 = l2_sq_f32(mv, c1[..]);
+        let target = if dist1 < dist0 { new_cid } else { cid };
+        idx.doc_version[sl] += 1;
+        idx.doc_cluster[sl] = target as! i32;
+        let meta = encode_rabitq1(mv, idx.centroids[target * dim..(target + 1) * dim],
+                                  idx.rot_seed, sl as! u32, idx.scratch_code[..], idx.scratch_rot[..]);
+        push_delta_entry(idx, target, sl as! u32, idx.doc_version[sl], meta, idx.scratch_code[..]);
+    }
+    if !compact_cluster_cow(idx, cid) { return false; }
+    if !compact_cluster_cow(idx, new_cid) { return false; }
+    idx.cow_splits += 1;
+    return true;
+}
+
+// Cold-tier-aware dense search covering BOTH `<2%` exact selectivity bypass AND IVF exact rescore
+// even when `idx.raw_vecs` has been evicted (`raw_evicted == true`)!
+fn search_dense_gated_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&, store: C&,
+                              tenant_id: u32, query: const f32[:], masks: const MorselMask[:], mask_cnt: i64,
+                              k: i64, nprobe: i64, rescore_m: i64,
+                              gate: const ProbeGate&, probes_used_out: i64&,
+                              out: SearchHit[>..]&) -> bool {
+    if !idx.raw_evicted {
+        return search_dense_gated(idx, tenant_id, query, masks, mask_cnt, k, nprobe, rescore_m,
+                                  gate, probes_used_out, out);
+    }
+    out.clear();
+    probes_used_out = 0;
+    if k <= 0 || (query.len != idx.user_dim && query.len != idx.dim) || mask_cnt <= 0 { return false; }
+    let dim = idx.dim;
+    var sc = SearchScratch {};
+    let need_pad = idx.user_dim < dim;
+    if need_pad {
+        sc.q_pad.resize(dim, 0.0);
+        for j in 0..idx.user_dim { sc.q_pad[j] = query[j]; }
+    }
+    let qv: const f32[:] = if need_pad { sc.q_pad[..] } else { query };
+
+    // 1. `< 2%` selectivity exact bypass OR small single-cluster index -> fetch cold vectors via LRU/S3!
+    if morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) ||
+       (idx.num_clusters == 1 && idx.live_docs <= MORSEL_DOCS) {
+        for m in 0..masks.len {
+            let base = m * MORSEL_DOCS;
+            let mlen = masks[m].len;
+            let nw = (mlen + 63) / 64;
+            for w in 0..nw {
+                var word = masks[m].words[w];
+                while word != 0 {
+                    let bit = ctz(word);
+                    word &= word - 1;
+                    let off = w * 64 + bit;
+                    if off >= mlen { break; }
+                    let sl = base + off;
+                    if sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id {
+                        if !fetch_slot_vec_cold(idx, cold, store, sl, sc.fetch_buf) {
+                            cold.cold_errors += 1;
+                            out.clear();
+                            return false;
+                        }
+                        let d2 = l2_sq_f32(qv, sc.fetch_buf[..]);
+                        dist_topm_insert(sc.cand_ids, sc.cand_dists, k, search_ext_id(idx, sl), d2);
+                    }
+                }
+            }
+        }
+        for i in 0..sc.cand_ids.len {
+            out.push(SearchHit { doc_id: sc.cand_ids[i], score: sc.cand_dists[i] });
+        }
+        probes_used_out = 1;
+        return true;
+    }
+
+    // 2. IVF FastScan candidate generation -> cold-tier BLAKE3-verified exact rescore!
+    let probe_n = if nprobe <= 0 { 1 } else if nprobe > idx.num_clusters { idx.num_clusters } else { nprobe };
+    sc.c_dists.resize(idx.num_clusters, 0.0);
+    for ci in 0..idx.num_clusters {
+        sc.c_dists[ci] = -l2_sq_f32(qv, idx.centroids[ci * dim..(ci + 1) * dim]);
+    }
+    sort_simd::argtopk_desc(sc.c_dists[..], probe_n, sc.probe_cids);
+    let raw_d0: f32 = if sc.probe_cids.len > 0 { -sc.c_dists[sc.probe_cids[0]] } else { 0.0 };
+    let min_p = max(1, gate.min_probes);
+    sc.q_base_rot.resize(dim, 0.0);
+    sc.q_rot.resize(dim, 0.0);
+    rabitq_rotate(qv, sc.q_base_rot[..], idx.rot_seed);
+    let top_m = if rescore_m < k { k } else { rescore_m };
+    var blk_dists: f32[32] = [0.0; 32];
+    let cbytes = dim / 8;
+    let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
+    let q_tbit = tenant_bloom_bit(tenant_id);
+    for pi in 0..sc.probe_cids.len {
+        let ci = sc.probe_cids[pi];
+        if gate.enabled && pi >= min_p {
+            let dc = -sc.c_dists[ci];
+            if probe_centroid_margin(raw_d0, dc) > gate.tau { break; }
+        }
+        probes_used_out += 1;
+        sub_f32_slice(sc.q_base_rot[..], idx.rot_centroids[ci * dim..(ci + 1) * dim], sc.q_rot[..]);
+        prepare_fastscan_query(sc.q_rot[..], sc.fq);
+        let seg = idx.segs[ci];
+        let seg_n = seg.n_vecs;
+        let n_blks = (seg_n + FASTSCAN_GROUP_SZ - 1) / FASTSCAN_GROUP_SZ;
+        for bi in 0..n_blks {
+            if seg.blk_off + bi < idx.seg_blk_tmask.len &&
+               (idx.seg_blk_tmask[seg.blk_off + bi] & q_tbit) == 0 { continue; }
+            let s0 = bi * FASTSCAN_GROUP_SZ;
+            let cnt = if s0 + FASTSCAN_GROUP_SZ <= seg_n { FASTSCAN_GROUP_SZ } else { seg_n - s0 };
+            let p_base = seg.packed_off + bi * blk_bytes;
+            let m_base = seg.meta_off + s0;
+            fastscan32_1bit_l2(sc.fq, idx.seg_packed[p_base..p_base + blk_bytes],
+                               idx.seg_metas[m_base..m_base + cnt], cnt, blk_dists[..]);
+            for vi in 0..cnt {
+                let d_est = blk_dists[vi];
+                if sc.cand_ids.len == top_m &&
+                   f32_to_sortable_u32(d_est) > f32_to_sortable_u32(sc.cand_dists[top_m - 1]) { continue; }
+                let sl = idx.seg_metas[m_base + vi].doc_id as i64;
+                let mor = sl / MORSEL_DOCS;
+                if sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id &&
+                   idx.doc_version[sl] == idx.seg_vers[m_base + vi] &&
+                   mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
+                    dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
+                                          sl as! u32, search_ext_id(idx, sl), d_est);
+                }
+            }
+        }
+        var di = idx.deltas[ci].head;
+        while di >= 0 {
+            let e = idx.delta_entries[di as i64];
+            let sl = e.doc_id as i64;
+            let mor = sl / MORSEL_DOCS;
+            if sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id &&
+               idx.doc_version[sl] == e.doc_ver &&
+               mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
+                let d2 = score_delta_lut(sc.fq, idx.delta_codes[e.code_off..e.code_off + cbytes], e.meta);
+                dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
+                                      sl as! u32, search_ext_id(idx, sl), d2);
+            }
+            di = e.next;
+        }
+    }
+    for i in 0..sc.cand_slots.len {
+        let sl = sc.cand_slots[i] as i64;
+        if !fetch_slot_vec_cold(idx, cold, store, sl, sc.fetch_buf) {
+            cold.cold_errors += 1;
+            out.clear();
+            return false;
+        }
+        let exact_d2 = l2_sq_f32(qv, sc.fetch_buf[..]);
+        dist_topm_insert(sc.final_ids, sc.final_dists, k, sc.cand_ids[i], exact_d2);
+    }
+    for i in 0..sc.final_ids.len {
+        out.push(SearchHit { doc_id: sc.final_ids[i], score: sc.final_dists[i] });
+    }
+    return false;
 }
 
 // ============================================================================

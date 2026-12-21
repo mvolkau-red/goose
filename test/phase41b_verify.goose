@@ -184,8 +184,11 @@ fn test_2_flow_fused_outbox_sweeper_and_saga_fsm(r: test::Suite&) {
     assert(gfork_kv::kv_recover(kv_r, core_r, dev, s));
     var sp_r = gfork_stream::StreamPartition {};
     assert(gfork_stream::recover_stream_wal(sp_r, core_r, dev, s, "saga_q"));
-    // Timer wakeup at wall_ns=5000 triggers reverse compensation (`comp:refund` THEN `comp:release` at PRIO_P0!)
-    let _, sw_app, sw_ok = flow::saga_on_timer_wakeup(kv_r, core_r, dev, s, sp_r, "sg1", "tm1", 5000);
+    // Step 1's `step_timeout_ns=5000` does NOT clobber global `deadline_ns=9000` after advancing to step 2!
+    let _, sw_early, sw_eok = flow::saga_on_timer_wakeup(kv_r, core_r, dev, s, sp_r, "sg1", "tm_early", 5000);
+    assert(!sw_early && sw_eok);
+    // Global timer wakeup at wall_ns=9000 triggers reverse compensation (`comp:refund` THEN `comp:release` at PRIO_P0!)
+    let _, sw_app, sw_ok = flow::saga_on_timer_wakeup(kv_r, core_r, dev, s, sp_r, "sg1", "tm1", 9000);
     var cm = gfork_stream::ClaimedMsg {};
     let m0 = time::mono_from_ns(1000);
     // Drain PRIO_P0 messages at wall_ns=4000 (before the 5000 timer frame becomes visible -> sees ONLY reverse comps!)

@@ -317,6 +317,14 @@ fn emit_meta_len(bw: compress_core::BitWriter&, out: u8[>..]&, mlen: i64) {
     }
 }
 
+// Backward-compatible 11-arg `encode_metablock` overload (allocates local `cmds` scratch).
+fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[:], base: i64, end: i64,
+                    htab: i32[:], hshift: u32, max_back: i64, dist_ring: i64[:], ring_idx: i64&,
+                    is_last: bool) {
+    var cmds: BrCmd[>..] = [];
+    encode_metablock(bw, out, win, base, end, htab, hshift, max_back, dist_ring, ring_idx, cmds, is_last);
+}
+
 // Encodes one Brotli meta-block `win[base..end]` (`1 <= end - base <= 65536`) using persistent
 // `htab`, reusable `cmds` scratch, & `dist_ring` over `win[0..end]` (`max_dist <= max_back`).
 fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[:], base: i64, end: i64,

@@ -1025,3 +1025,65 @@ fn emit_profile_record_jsonl(out: u8[>..]&, r: const ProfileRecord&) {
     json::format_string(out, r.bottleneck);
     out.append("}\n");
 }
+
+// ---- Phase 43B (`CP-015`): Pure Zero-Alloc Spearman Rank Correlation & `ProxyGate` Calibration ----
+// Shared by `stdlib/gpu_hybrid.goose` AND `packages/gfork_opt/` with 0 `stdlib/ -> packages/` imports!
+
+pure fn spearman_rho(a: const f64[:], b: const f64[:]) -> f64 {
+    let n = min(a.len, b.len);
+    if n < 2 { return 0.0; }
+    for i in 0..n {
+        if !is_finite(a[i]) || !is_finite(b[i]) { return 0.0; }
+    }
+    let mean = 0.5 * (n - 1);
+    var num = 0.0;
+    var da = 0.0;
+    var db = 0.0;
+    for i in 0..n {
+        var lt_a = 0.0;
+        var eq_a = 0.0;
+        var lt_b = 0.0;
+        var eq_b = 0.0;
+        let ai = a[i];
+        let bi = b[i];
+        for j in 0..n {
+            if a[j] < ai { lt_a += 1.0; } else if a[j] == ai { eq_a += 1.0; }
+            if b[j] < bi { lt_b += 1.0; } else if b[j] == bi { eq_b += 1.0; }
+        }
+        let xa = (lt_a + 0.5 * (eq_a - 1.0)) - mean;
+        let xb = (lt_b + 0.5 * (eq_b - 1.0)) - mean;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }
+    if !(da > 0.0) || !(db > 0.0) { return 0.0; }
+    return clamp(num / sqrt(da * db), -1.0, 1.0);
+}
+
+// Permutation-invariant sim-vs-live fidelity gate: certifies BOTH rank correlation
+// (`Spearman rho >= min_rho`, default 0.6) AND magnitude error (`|sim/live - 1| <= max_rel_err`, default 0.25).
+pure fn proxy_gate_eval(sim_vals: const f64[:], live_vals: const f64[:],
+                        min_rho: f64 = 0.6, max_rel_err: f64 = 0.25,
+                        min_pairs: i64 = 6) -> bool, f64, f64 {
+    let n = sim_vals.len;
+    let min_req = max(min_pairs, 2);
+    if n < min_req || n != live_vals.len || !is_finite(max_rel_err) || max_rel_err < 0.0 ||
+       !is_finite(min_rho) {
+        return false, 0.0, 1e30;
+    }
+    var worst_err = 0.0;
+    for i in 0..n {
+        let sv = sim_vals[i];
+        let lv = live_vals[i];
+        if !is_finite(sv) || !is_finite(lv) || sv <= 0.0 || lv <= 0.0 {
+            return false, 0.0, 1e30;
+        }
+        let ratio = sv / lv;
+        if !is_finite(ratio) { return false, 0.0, 1e30; }
+        let rel = abs(ratio - 1.0);
+        if rel > worst_err { worst_err = rel; }
+    }
+    let rho = spearman_rho(sim_vals, live_vals);
+    let ok = is_finite(rho) && rho >= min_rho && worst_err <= max_rel_err;
+    return ok, rho, worst_err;
+}

@@ -382,18 +382,19 @@ root struct GforkReadReplica {
     buckets:       dictionary<u64, i64>    = dictionary<u64, i64> {},
 }
 
-// Consumes one frozen `"GWAL"` `SharedPage<u8>` delta into a worker-local CQRS read replica:
-// zero-alloc two-pass scan validates CRC32C chain & strict monotonic LSN BEFORE advancing `applied_lsn`!
-fn gfork_replica_apply_page(rep: GforkReadReplica&, page: linear SharedPage<u8>) -> bool, i64 {
+// Stage 43B: Zero-copy `shared_view(page)` + Single-CRC Pass-1 WAL page consumer with direct
+// `#view`/SSE callback `F(op: u8, table_id: u8, lsn: u64, key: const u8[:], val: const u8[:])`!
+// Pass 1 validates the full CRC32C chain & strict monotonic LSN BEFORE mutating state; Pass 2 uses
+// zero-CRC `decode_wal_frame_hdr` (0 heap copies, 1x CRC32C!).
+fn wal_page_apply_with<F>(rep: GforkReadReplica&, page: linear SharedPage<u8>) -> bool, i64 {
     defer shared_release(page);
-    let nbytes = shared_bytes(page);
+    let pg = shared_view(page);
+    let nbytes = pg.len;
     if nbytes < gfork_core::SHARED_WAL_HDR_BYTES { return false, 0; }
-    var hdr: u8[28] = [0; 28];
-    if !shared_read_bytes(page, 0, hdr[..]) { return false, 0; }
-    if binary::u32le(hdr[..], 0) != gfork_core::SHARED_WAL_MAGIC { return false, 0; }
-    let base_lsn = binary::u64le(hdr[..], 4);
-    let start_u  = binary::u64le(hdr[..], 12);
-    let pay_u    = binary::u64le(hdr[..], 20);
+    if binary::u32le(pg, 0) != gfork_core::SHARED_WAL_MAGIC { return false, 0; }
+    let base_lsn = binary::u64le(pg, 4);
+    let start_u  = binary::u64le(pg, 12);
+    let pay_u    = binary::u64le(pg, 20);
     if start_u > 0x7FFFFFFFFFFFFFFF || pay_u == 0 || pay_u > ((nbytes - gfork_core::SHARED_WAL_HDR_BYTES) as! u64) {
         return false, 0;
     }
@@ -419,11 +420,9 @@ fn gfork_replica_apply_page(rep: GforkReadReplica&, page: linear SharedPage<u8>)
             return false, 0;
         }
     }
-    var chunk: u8[>..] = [];
-    chunk.resize(pay_len, 0);
-    if !shared_read_bytes(page, gfork_core::SHARED_WAL_HDR_BYTES, chunk[..]) { return false, 0; }
+    let chunk = pg[gfork_core::SHARED_WAL_HDR_BYTES..gfork_core::SHARED_WAL_HDR_BYTES + pay_len];
 
-    // Pass 1 (zero temp vectors!): verify every frame's CRC32C chain, contiguity, and `U64_MAX` overflow!
+    // Pass 1 (zero copies, 1x CRC32C!): verify every frame's CRC32C chain, contiguity, and `U64_MAX` overflow!
     var v_off = skip;
     var v_crc = chk_crc;
     var v_lsn = rep.applied_lsn;
@@ -443,36 +442,43 @@ fn gfork_replica_apply_page(rep: GforkReadReplica&, page: linear SharedPage<u8>)
         v_off += fr.total_len;
     }
 
-    // Pass 2: apply all pre-validated frames in-place, advancing `applied_lsn` strictly AFTER each apply.
+    // Pass 2 (zero-CRC header parse): apply all pre-validated frames in-place + fire `F`!
     rep.wal_base_lsn = chk_base;
     rep.wal_pos = chk_pos;
     rep.wal_crc = chk_crc;
     var applied: i64 = 0;
     var a_off = skip;
-    var a_crc = chk_crc;
     while a_off < pay_len {
-        let fr = gfork_core::decode_wal_frame(chunk[a_off..], a_crc);
+        let fr = gfork_core::decode_wal_frame_hdr(chunk[a_off..]);
+        if !fr.ok || fr.total_len <= 0 || fr.total_len > pay_len - a_off { return false, applied; }
         if fr.lsn > rep.applied_lsn {
+            let ko = a_off + gfork_core::WAL_REC_HDR;
+            let ke = ko + fr.key_len;
+            let ve = a_off + fr.total_len;
             if fr.table_id < gfork_core::STREAM_TABLE_ID &&
                (fr.op == gfork_core::OP_PUT || fr.op == gfork_core::OP_DEL) {
-                let ko = a_off + gfork_core::WAL_REC_HDR;
-                let ke = ko + fr.key_len;
-                let ve = a_off + fr.total_len;
                 let _ = gfork_core::arena_index_put(rep.buckets, rep.recs, rep.arena,
                                                     fr.table_id, fr.op == gfork_core::OP_DEL, fr.lsn, 0, 0,
                                                     chunk[ko..ke], chunk[ke..ve], true);
             }
+            F(fr.op, fr.table_id, fr.lsn, chunk[ko..ke], chunk[ke..ve]);
             rep.applied_lsn = fr.lsn;
             rep.frames_applied += 1;
             applied += 1;
         }
-        a_crc = fr.frame_crc;
         rep.wal_crc = fr.frame_crc;
         rep.wal_pos += fr.total_len;
         a_off += fr.total_len;
     }
     rep.pages_drained += 1;
     return true, applied;
+}
+
+// Consumes one frozen `"GWAL"` `SharedPage<u8>` delta into a worker-local CQRS read replica.
+fn gfork_replica_apply_page(rep: GforkReadReplica&, page: linear SharedPage<u8>) -> bool, i64 {
+    return wal_page_apply_with(rep, page) { _op, _tid, _lsn, _k, _v =>
+        let _ = _op; let _ = _tid; let _ = _lsn; let _ = _k.len; let _ = _v.len;
+    };
 }
 
 #if TARGET_OS != "wasi" {
@@ -645,12 +651,16 @@ fn ws_try_upgrade(req_buf: const u8[:], req: const http::Req&, wbuf: u8[>..]&) -
 
 // Zero-copy credit-paced WebSocket push over `io_ring::submit_send_shared` (`SharedPage<u8>`!).
 #if TARGET_OS != "wasi" {
+fn ws_freeze_frame(opcode: u8, payload: const u8[:]) -> linear SharedPage<u8>, bool {
+    var frame: u8[>..] = [];
+    ws::write_frame(frame, opcode, payload);
+    return sse::shared_freeze_bytes(frame[..]);
+}
+
 fn ws_push_shared_frame(ring: i64, sidx: i64, gen: i64, opcode: u8, payload: const u8[:],
                         credit: ilp::CreditWindow&) -> bool {
     if !ilp::credit_acquire(credit, 1) { return false; }
-    var frame: u8[>..] = [];
-    ws::write_frame(frame, opcode, payload);
-    let sp, ok = sse::shared_freeze_bytes(frame[..]);
+    let sp, ok = ws_freeze_frame(opcode, payload);
     defer shared_release(sp);
     if !ok {
         let _ = ilp::credit_release(credit, 1);
@@ -658,6 +668,48 @@ fn ws_push_shared_frame(ring: i64, sidx: i64, gen: i64, opcode: u8, payload: con
     }
     let sent = io_ring::submit_send_shared(ring, sidx, gen, sp, 0, shared_bytes(sp));
     if !sent { let _ = ilp::credit_release(credit, 1); }
+    return sent;
+}
+
+// Stage 43B: 1-frame-for-N-subscribers zero-copy WebSocket fan-out over a single frozen `SharedPage<u8>`!
+fn ws_fanout_shared_page(ring: i64, sidxs: const i64[:], gens: const i64[:],
+                         sp: const SharedPage<u8>&, credit: ilp::CreditWindow&) -> i64 {
+    let n = min(sidxs.len, gens.len);
+    let flen = shared_bytes(sp);
+    if n <= 0 || flen <= 0 { return 0; }
+    var sent_cnt: i64 = 0;
+    for i in 0..n {
+        if !ilp::credit_acquire(credit, 1) { break; }
+        if io_ring::submit_send_shared(ring, sidxs[i], gens[i], sp, 0, flen) {
+            sent_cnt += 1;
+        } else {
+            let _ = ilp::credit_release(credit, 1);
+        }
+    }
+    return sent_cnt;
+}
+
+fn ws_fanout_shared_frame(ring: i64, sidxs: const i64[:], gens: const i64[:],
+                          opcode: u8, payload: const u8[:], credit: ilp::CreditWindow&) -> i64 {
+    let sp, ok = ws_freeze_frame(opcode, payload);
+    defer shared_release(sp);
+    if !ok { return 0; }
+    return ws_fanout_shared_page(ring, sidxs, gens, sp, credit);
+}
+
+// Stage 43B: Cross-worker zero-copy WebSocket broadcast via `shared_clone` + `shared_mput` (1 allocation for all workers!).
+fn ws_broadcast_workers(worker_tids: const i64[:], opcode: u8, payload: const u8[:]) -> i64 {
+    if worker_tids.len <= 0 { return 0; }
+    let sp, ok = ws_freeze_frame(opcode, payload);
+    defer shared_release(sp);
+    if !ok { return 0; }
+    var sent: i64 = 0;
+    for tid in worker_tids {
+        let cl = shared_clone(sp);
+        if shared_mput(tid, cl) {
+            sent += 1;
+        }
+    }
     return sent;
 }
 }

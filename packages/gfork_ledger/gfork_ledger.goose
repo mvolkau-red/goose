@@ -867,11 +867,24 @@ fn create_transfers_batch(eng: LedgerEngine&, xfrs: const Transfer[:], batch_ts:
     var applied: i64 = 0;
 
     for i in 0..n {
-        if ht_len > 0 && xht_len > 0 && i + ilp::PREFETCH_DIST < n {
-            let pf_i = i + ilp::PREFETCH_DIST;
-            prefetch_read(eng.xfr_ht[(hash_u128(xfrs[pf_i].id) & xht_mask) as! i64], 2);
-            prefetch_read(eng.acct_ht[(hash_u128(xfrs[pf_i].debit_account_id) & ht_mask) as! i64], 2);
-            prefetch_read(eng.acct_ht[(hash_u128(xfrs[pf_i].credit_account_id) & ht_mask) as! i64], 2);
+        if ht_len > 0 && xht_len > 0 {
+            // Stage 43B 2-hop AMAC prefetch:
+            //   Hop 1 (`i + 8`): prefetch hash-table buckets `xfr_ht` & `acct_ht`
+            //   Hop 2 (`i + 4`): prefetch target 128 B `Account` structs in `eng.accounts[idx]`!
+            if i + ilp::PREFETCH_DIST < n {
+                let pf_i = i + ilp::PREFETCH_DIST;
+                prefetch_read(eng.xfr_ht[(hash_u128(xfrs[pf_i].id) & xht_mask) as! i64], 2);
+                prefetch_read(eng.acct_ht[(hash_u128(xfrs[pf_i].debit_account_id) & ht_mask) as! i64], 2);
+                prefetch_read(eng.acct_ht[(hash_u128(xfrs[pf_i].credit_account_id) & ht_mask) as! i64], 2);
+            }
+            let pf2_d = ilp::PREFETCH_DIST >> 1;
+            if i + pf2_d < n {
+                let pf2 = i + pf2_d;
+                let de = eng.acct_ht[(hash_u128(xfrs[pf2].debit_account_id) & ht_mask) as! i64];
+                if de > 0 && (de - 1) < eng.accounts.len { prefetch_read(eng.accounts[(de - 1) as i64], 3); }
+                let ce = eng.acct_ht[(hash_u128(xfrs[pf2].credit_account_id) & ht_mask) as! i64];
+                if ce > 0 && (ce - 1) < eng.accounts.len { prefetch_read(eng.accounts[(ce - 1) as i64], 3); }
+            }
         }
         let is_linked = (xfrs[i].flags & XFR_FLAG_LINKED) != 0;
         let in_chain = chain_start >= 0;
@@ -1033,8 +1046,10 @@ fn encode_accounts_batch(accts: const Account[:], batch_ts: u64, out: u8[>..]&) 
     dst[0] = BATCH_TAG_ACCTS;
     binary::put_u32le(dst, 1, accts.len as! u32);
     binary::put_u64le(dst, 5, batch_ts);
-    for i in 0..accts.len {
-        encode_account_128(accts[i], dst, BATCH_WIRE_HDR + i * 128);
+    // Stage 43B: Direct 128 B zero-padding POD bulk copy (`#assert sizeof<Account> == 128`, little-endian)!
+    if accts.len > 0 {
+        let raw = bytes_of(accts);
+        copy_from(dst[BATCH_WIRE_HDR..needed], raw);
     }
     return true;
 }
@@ -1047,8 +1062,10 @@ fn encode_transfers_batch(xfrs: const Transfer[:], batch_ts: u64, out: u8[>..]&)
     dst[0] = BATCH_TAG_XFRS;
     binary::put_u32le(dst, 1, xfrs.len as! u32);
     binary::put_u64le(dst, 5, batch_ts);
-    for i in 0..xfrs.len {
-        encode_transfer_128(xfrs[i], dst, BATCH_WIRE_HDR + i * 128);
+    // Stage 43B: Direct 128 B zero-padding POD bulk copy (`#assert sizeof<Transfer> == 128`, little-endian)!
+    if xfrs.len > 0 {
+        let raw = bytes_of(xfrs);
+        copy_from(dst[BATCH_WIRE_HDR..needed], raw);
     }
     return true;
 }
@@ -1077,8 +1094,18 @@ fn format_batch_key(kind_ch: u8, seq: u64, buf: u8[32]&) -> i64 {
     return 5 + d;
 }
 
+// Stage 43B: Shared WAL space/rotation guard for ledger batch commits (prevents failure on WAL wrap!).
+fn ledger_ensure_wal_space<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, need_bytes: i64) -> bool {
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    if need_bytes <= 0 || need_bytes > wal_cap { return false; }
+    if (core.wal_tail_off as i64) + need_bytes <= wal_cap { return true; }
+    gfork_core::freeze_warm(core);
+    if !gfork_core::flush_cold(core, dev, s) { return false; }
+    return gfork_core::rotate_wal(core, dev, s);
+}
+
 // Durably writes an account or transfer batch as ONE multi-page CRC32C WAL frame (`GforkCore`) +
-// optional BLAKE3 MMR append (`tamper_evident == true`), then executes it deterministically in RAM.
+// CPU/IO-overlapped SIMD BLAKE3 MMR append (`tamper_evident == true`), then executes in RAM.
 fn commit_accounts_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                           mlog: merkle_log::MerkleLog&, tamper_evident: bool,
                           accts: const Account[:], batch_ts: u64,
@@ -1087,10 +1114,20 @@ fn commit_accounts_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev:
     if !encode_accounts_batch(accts, eff_ts, eng.wal_buf) { return 0, 0, false; }
     var kbuf: u8[32] = [0; 32];
     let klen = format_batch_key(97, eng.batches_ok + 1, kbuf); // 'a'
-    let lsn, ok = gfork_core::put(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + klen + eng.wal_buf.len);
+    if !ledger_ensure_wal_space(core, dev, s, need) { return 0, 0, false; }
+    var dig: u8[32] = [0; 32];
+    var lsn: u64 = 0;
+    var ok = false;
+    if tamper_evident {
+        lsn, ok = gfork_core::put_overlap(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts) {
+            dig = blake3::hash(eng.wal_buf[..]);
+        };
+    } else {
+        lsn, ok = gfork_core::put(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts);
+    }
     if !ok { return 0, 0, false; }
     if tamper_evident {
-        let dig = blake3::hash(eng.wal_buf[..]);
         if merkle_log::append_leaf_digest(mlog, dig, lsn) < 0 { return 0, 0, false; }
     }
     let n_ok = create_accounts_batch(eng, accts, eff_ts, errs_out);
@@ -1105,10 +1142,20 @@ fn commit_transfers_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev
     if !encode_transfers_batch(xfrs, eff_ts, eng.wal_buf) { return 0, 0, false; }
     var kbuf: u8[32] = [0; 32];
     let klen = format_batch_key(116, eng.batches_ok + 1, kbuf); // 't'
-    let lsn, ok = gfork_core::put(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + klen + eng.wal_buf.len);
+    if !ledger_ensure_wal_space(core, dev, s, need) { return 0, 0, false; }
+    var dig: u8[32] = [0; 32];
+    var lsn: u64 = 0;
+    var ok = false;
+    if tamper_evident {
+        lsn, ok = gfork_core::put_overlap(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts) {
+            dig = blake3::hash(eng.wal_buf[..]);
+        };
+    } else {
+        lsn, ok = gfork_core::put(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts);
+    }
     if !ok { return 0, 0, false; }
     if tamper_evident {
-        let dig = blake3::hash(eng.wal_buf[..]);
         if merkle_log::append_leaf_digest(mlog, dig, lsn) < 0 { return 0, 0, false; }
     }
     let n_ok = create_transfers_batch(eng, xfrs, eff_ts, errs_out);

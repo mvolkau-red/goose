@@ -8,7 +8,7 @@
 //     and `Backend.CpuEmu`, folded deterministically with Z3-verified `@monoid(0)` `gfork_columns::agg_add_u64`.
 namespace gpu_hybrid;
 
-import std, os, math, gpu, gfork_columns, sort_simd;
+import std, os, math, gpu, gfork_columns, sort_simd, prof;
 
 // Portable 32-bit-ABI grid-stride Filter+Sum kernel (`val > thresh` -> exact 64-bit sum via split lo/hi u32
 // + carry + hit count): caps grid at <=256 blocks (3 KB total readback!) so every thread amortizes
@@ -83,25 +83,83 @@ fn k_hybrid_filter_sum_u32(vals: const u32[:], thresh: u32,
     }
 }
 
-// Portable 32-bit-ABI Filter+GroupBy(8) kernel (`vals[i] > thresh`, group = `keys[i] & 7`)
-// using 100% portable 32-bit `atomic_add_u32` (statement-level hoisted in `GlslEmitter` -> `cute_spirv`!)
-// and exact carry propagation into `out_hi[g]` so 64-bit sums are bit-exact on BOTH CUDA & Vulkan!
+// Portable 32-bit-ABI SMEM-reduced Filter+GroupBy(8) kernel (`vals[i] > thresh`, group = `keys[i] & 7`):
+// Reduces each of the 8 groups across the 256-thread workgroup in `SharedTile<u32, 256>` (3 KiB SMEM)
+// and emits ONLY 1 global `atomic_add_u32` per non-zero group per block (256x fewer global atomics!),
+// with exact carry propagation into `out_hi[g]` on BOTH CUDA (PTX) & Vulkan (SPIR-V)!
 #gpu::kernel(256)
 fn k_hybrid_filter_gb8_u32(keys: const u32[:], vals: const u32[:], thresh: u32,
                            out_lo: u32[:], out_hi: u32[:], out_cnt: u32[:]) {
     let i = gpu::gid_x()
+    let tid = gpu::tid_x()
+    var s_lo: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_hi: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_cnt: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+
+    var hit: u32 = 0
+    var mv: u32 = 0
+    var mg: u32 = 8
     if i < keys.len && i < vals.len {
         let v = vals[i]
         if v > thresh {
-            let g = keys[i] & 7
-            if g < out_lo.len && g < out_hi.len && g < out_cnt.len {
-                let prev = gpu::atomic_add_u32(out_lo, g, v)
-                if prev + v < prev {
-                    let _ = gpu::atomic_add_u32(out_hi, g, 1)
-                }
-                let _ = gpu::atomic_add_u32(out_cnt, g, 1)
-            }
+            hit = 1
+            mv = v
+            mg = keys[i] & 7
         }
+    }
+    var g: u32 = 0
+    while g < 8 {
+        var lo: u32 = 0
+        var hi: u32 = 0
+        var cn: u32 = 0
+        if hit != 0 && mg == g {
+            lo = mv
+            cn = 1
+        }
+        if tid < 256 {
+            s_lo.data[tid] = lo
+            s_hi.data[tid] = hi
+            s_cnt.data[tid] = cn
+        }
+        gpu::workgroup_barrier()
+        var stride: u32 = 128
+        while stride > 0 {
+            var n_lo = lo
+            var n_hi = hi
+            var n_cn = cn
+            let partner = tid + stride
+            if tid < stride && tid < 256 && partner < 256 {
+                let o_lo = s_lo.data[partner]
+                let o_hi = s_hi.data[partner]
+                let o_cn = s_cnt.data[partner]
+                let sum_lo = n_lo + o_lo
+                let carry: u32 = select(sum_lo < n_lo, 1 as u32, 0 as u32)
+                n_lo = sum_lo
+                n_hi = n_hi + o_hi + carry
+                n_cn = n_cn + o_cn
+            }
+            gpu::workgroup_barrier()
+            lo = n_lo
+            hi = n_hi
+            cn = n_cn
+            if tid < 256 {
+                s_lo.data[tid] = lo
+                s_hi.data[tid] = hi
+                s_cnt.data[tid] = cn
+            }
+            gpu::workgroup_barrier()
+            stride = stride >> 1
+        }
+        if tid == 0 && cn > 0 && g < out_lo.len && g < out_hi.len && g < out_cnt.len {
+            let prev = gpu::atomic_add_u32(out_lo, g, lo)
+            let carry: u32 = select(prev + lo < prev, 1 as u32, 0 as u32)
+            let tot_hi = hi + carry
+            if tot_hi > 0 {
+                let _ = gpu::atomic_add_u32(out_hi, g, tot_hi)
+            }
+            let _ = gpu::atomic_add_u32(out_cnt, g, cn)
+        }
+        g += 1
     }
 }
 
@@ -148,8 +206,10 @@ struct HybridState {
     calls:            i64  = 0,
 }
 
+const MIN_GPU_ANALYTICAL_ROWS: i64 = 131072; // 64 x 2,048-row morsels (blocks <128k / OLTP!)
+
 struct HybridConfig {
-    min_gpu_morsels_uma:  i64  = 16,
+    min_gpu_morsels_uma:  i64  = 64,
     min_gpu_morsels_disc: i64  = 64,
     cpu_wave_morsels:     i64  = 16,
     init_gpu_batch:       i64  = 32,
@@ -157,36 +217,36 @@ struct HybridConfig {
     backoff_ratio:        f64  = 0.25,
     timeout_ms:           i64  = 1500, // bounded GPU TDR wait before CPU AVX2 fallback
     force_hybrid:         bool = false, // for tests on small datasets
+    is_oltp:              bool = false, // strictly blocks GPU on OLTP point/short queries
 }
 
 // Portable warm-start prior table indexed by `(HybridOp x MemoryTier x Residency)` —
-// replaces ad-hoc 32k/64k magic cutoffs without baking rigid host-specific constants into `.rodata`.
+// enforces `>= 64` morsels (`>= 128k` rows) analytical floor while tuning batch sizes per tier.
 pure fn default_config_for(op: HybridOp, tier: gpu::MemoryTier, res: Residency) -> HybridConfig {
     let is_disc = tier == gpu::MemoryTier.Discrete;
     let is_res = res == Residency.Resident;
-    var min_uma: i64 = 16;
+    var min_uma: i64 = 64;
     var min_disc: i64 = 64;
     var init_b: i64 = 32;
     match op {
         .Scan => {
-            min_uma = if is_res { 16 } else { 24 };
-            min_disc = if is_res { 32 } else { 64 };
+            min_uma = if is_res { 64 } else { 96 };
+            min_disc = if is_res { 64 } else { 128 };
             init_b = if is_disc { 48 } else { 24 };
         },
         .FmaScore => {
-            // Higher arithmetic intensity favors earlier GPU crossover on resident slabs.
-            min_uma = if is_res { 8 } else { 16 };
-            min_disc = if is_res { 16 } else { 32 };
+            min_uma = if is_res { 64 } else { 96 };
+            min_disc = if is_res { 64 } else { 96 };
             init_b = if is_disc { 32 } else { 16 };
         },
         .GroupBy => {
-            min_uma = if is_res { 16 } else { 24 };
-            min_disc = if is_res { 32 } else { 64 };
+            min_uma = if is_res { 64 } else { 96 };
+            min_disc = if is_res { 64 } else { 128 };
             init_b = if is_disc { 48 } else { 24 };
         },
         .HashProbe => {
-            min_uma = if is_res { 16 } else { 32 };
-            min_disc = if is_res { 32 } else { 64 };
+            min_uma = if is_res { 64 } else { 96 };
+            min_disc = if is_res { 64 } else { 128 };
             init_b = if is_disc { 64 } else { 32 };
         },
     };
@@ -199,6 +259,7 @@ pure fn default_config_for(op: HybridOp, tier: gpu::MemoryTier, res: Residency) 
         backoff_ratio:        0.25,
         timeout_ms:           1500,
         force_hybrid:         false,
+        is_oltp:              false,
     };
 }
 
@@ -206,6 +267,7 @@ pure fn should_use_gpu(ctx: const gpu::DeviceContext&, n_elems: i64, morsel_rows
                        cfg: const HybridConfig&, st: const HybridState&) -> bool {
     if gpu::backend(ctx) == gpu::Backend.CpuEmu || n_elems <= 0 || morsel_rows <= 0 { return false; }
     if cfg.force_hybrid { return true; }
+    if cfg.is_oltp || n_elems < MIN_GPU_ANALYTICAL_ROWS { return false; }
     if st.backed_off && st.backoff_cooldown > 0 { return false; }
     let m_total = (n_elems + morsel_rows - 1) / morsel_rows;
     let min_m = if gpu::memory_tier(ctx) == gpu::MemoryTier.Discrete {
@@ -233,6 +295,30 @@ fn hybrid_try_gpu(ctx: const gpu::DeviceContext&, n_elems: i64, morsel_rows: i64
 fn hybrid_record_gpu_fault(st: HybridState&) {
     st.backed_off = true;
     st.backoff_cooldown = 4;
+}
+
+// Phase 43B (`CP-018`): Records per-call `cpu_mpms`/`gpu_mpms` EWMA throughput across ALL GPU drivers
+// so `hybrid_gpu_speedup(st)` is live and auto-backs off when GPU regresses below `backoff_ratio * cpu_mpms`.
+fn hybrid_record_throughput(st: HybridState&, ran_gpu: bool, n_elems: i64, dt_ns: i64, cfg: const HybridConfig&) {
+    let dt_ms = max(dt_ns / 1e6, 1e-4);
+    let morsels = max(1.0, (n_elems as f64) / gfork_columns::RG_ROWS);
+    let rate = morsels / dt_ms;
+    if ran_gpu {
+        st.gpu_mpms = ewma_update(st.gpu_mpms, rate);
+        if !cfg.force_hybrid && st.cpu_mpms > 0.0 && st.gpu_mpms < cfg.backoff_ratio * st.cpu_mpms {
+            hybrid_record_gpu_fault(st);
+        }
+    } else {
+        st.cpu_mpms = ewma_update(st.cpu_mpms, rate);
+    }
+}
+
+// Phase 43B (`CP-015`): Shared pure-stdlib `prof::proxy_gate_eval` calibration for GPU roofline models.
+fn hybrid_calibrate_proxy(st: HybridState&, sim_ms: const f64[:], live_ms: const f64[:],
+                          min_rho: f64 = 0.6, max_rel_err: f64 = 0.25) -> bool, f64, f64 {
+    let ok, rho, worst = prof::proxy_gate_eval(sim_ms, live_ms, min_rho, max_rel_err);
+    if !ok { hybrid_record_gpu_fault(st); }
+    return ok, rho, worst;
 }
 
 struct HybridStats {
@@ -621,7 +707,8 @@ fn filter_sum_u32(ctx: const gpu::DeviceContext&, gpu_ok: bool,
     } else {
         cfg.min_gpu_morsels_uma
     }
-    if !gpu_ok || gpu::backend(ctx) == gpu::Backend.CpuEmu || (!cfg.force_hybrid && m_total < min_m) {
+    if !gpu_ok || gpu::backend(ctx) == gpu::Backend.CpuEmu ||
+       (!cfg.force_hybrid && (cfg.is_oltp || n < MIN_GPU_ANALYTICAL_ROWS || m_total < min_m)) {
         var res = FilterSumResult {}
         res.stats.total_morsels = m_total
         res.stats.bypassed = true
@@ -957,22 +1044,318 @@ fn k_hybrid_hash_probe_u32(tab_hi: const u32[:], tab_lo: const u32[:], tab_ent: 
     }
 }
 
-// Host driver: GPU/CPU Hybrid Fused Filter + `fma.rn.f32` Score + Top-K over zero-copy `GpuSharedRo` slabs.
-// Gated by `default_config_for(.FmaScore, tier, .Resident)` + persistent `HybridState` (falls back to AVX2!).
-fn filter_score_topk_gpu(ctx: const gpu::DeviceContext&,
-                         f0_ro: const gpu::GpuSharedRo<f32>&, f1_ro: const gpu::GpuSharedRo<f32>&,
-                         f2_ro: const gpu::GpuSharedRo<f32>&, tags_ro: const gpu::GpuSharedRo<u32>&,
-                         f0_cpu: const f32[:], f1_cpu: const f32[:], f2_cpu: const f32[:], tags_cpu: const u32[:],
-                         want_tag: u8, min_f0: f32,
-                         w0: f32, w1: f32, w2: f32, bias: f32,
-                         k: i64, cfg: HybridConfig, st: HybridState&,
-                         out_rows: i64[>..]&, out_scores: f32[>..]&) -> bool {
+// ---- Phase 43B: Cached Kernel Loaders, SMEM Top-K (`<64 KB` PCIe Readback), & SMEM 4b LUT Top-M ----
+
+fn load_fma_score_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_hybrid_fma_score_f32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_fma_score_f32")
+}
+
+fn load_dict_mask_filter_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_hybrid_dict_mask_filter_u32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_dict_mask_filter_u32")
+}
+
+fn load_quant_scan_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_hybrid_quant_scan_u32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_quant_scan_u32")
+}
+
+fn load_hash_probe_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_hybrid_hash_probe_u32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_hash_probe_u32")
+}
+
+// Portable workgroup SMEM Top-K kernel (`<= 256` blocks, `<= 32` candidates/block -> `<64 KB` PCIe readback!).
+// Each thread keeps Top-2 `(sc0, id0)` + `(sc1, id1)` over grid-stride rows, runs in-SMEM descending
+// bitonic-256 sort on `(sc0, id0)` (strictly `IK_TID_X` writes), emits block Top-`k_blk` via `warp_alloc_u32`,
+// and writes `blk_max_sc1[bid]` so host certifies 100% mathematical exactness in 1 pass!
+#gpu::kernel(256)
+fn k_hybrid_fma_score_topk_f32(f0: const f32[:], f1: const f32[:], f2: const f32[:],
+                               tags_u32: const u32[:], want_tag: u32, min_f0: f32,
+                               w0: f32, w1: f32, w2: f32, bias: f32, k_blk: u32, nblks: u32,
+                               out_scores: f32[:], out_rows: u32[:],
+                               out_cnt: u32[:], blk_max_sc1: f32[:]) {
+    let tid = gpu::tid_x()
+    let bid = gpu::bid_x()
+    let n = f0.len as! u32
+    var s_sc: gpu::SharedTile<f32, 256> = gpu::SharedTile<f32, 256> { data: [SCORE_MISS_F32; 256] }
+    var s_id: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_c1: gpu::SharedTile<f32, 256> = gpu::SharedTile<f32, 256> { data: [SCORE_MISS_F32; 256] }
+
+    var sc0: f32 = SCORE_MISS_F32
+    var id0: u32 = 0
+    var sc1: f32 = SCORE_MISS_F32
+    if nblks > 0 && nblks <= 0x00ffffff {
+        let gstride = nblks * 256
+        var idx = gpu::gid_x()
+        while idx < n && idx < f0.len && idx < f1.len && idx < f2.len {
+            let tw_idx = idx >> 2
+            if tw_idx < tags_u32.len {
+                let tag = (tags_u32[tw_idx] >> ((idx & 3) * 8)) & 255
+                let v0 = f0[idx]
+                if tag == want_tag && v0 >= min_f0 {
+                    let s0 = v0 * w0 + bias
+                    let s1 = f1[idx] * w1 + s0
+                    let sc = f2[idx] * w2 + s1
+                    if sc > -3.0e38 {
+                        if sc > sc0 || (sc == sc0 && idx < id0) {
+                            sc1 = sc0
+                            sc0 = sc
+                            id0 = idx
+                        } else if sc > sc1 {
+                            sc1 = sc
+                        }
+                    }
+                }
+            }
+            idx += gstride
+        }
+    }
+    if tid < 256 {
+        s_sc.data[tid] = sc0
+        s_id.data[tid] = id0
+        s_c1.data[tid] = sc1
+    }
+    gpu::workgroup_barrier()
+
+    // In-SMEM bitonic-256 sort descending by `(score desc, row asc)` (strictly `IK_TID_X` writes).
+    var klen: u32 = 2
+    while klen <= 256 {
+        var j: u32 = klen >> 1
+        while j > 0 {
+            let ixj = tid ^ j
+            var take_other = false
+            var ot_s: f32 = SCORE_MISS_F32
+            var ot_i: u32 = 0
+            if tid < 256 && ixj < 256 {
+                let asc = (tid & klen) != 0
+                let my_s = s_sc.data[tid]
+                let my_i = s_id.data[tid]
+                ot_s = s_sc.data[ixj]
+                ot_i = s_id.data[ixj]
+                let my_better = (my_s > ot_s) || (my_s == ot_s && my_i < ot_i)
+                take_other = if ixj > tid {
+                    if asc { my_better } else { !my_better }
+                } else {
+                    if asc { !my_better } else { my_better }
+                }
+            }
+            gpu::workgroup_barrier()
+            if take_other && tid < 256 {
+                s_sc.data[tid] = ot_s
+                s_id.data[tid] = ot_i
+            }
+            gpu::workgroup_barrier()
+            j = j >> 1
+        }
+        klen = klen << 1
+    }
+
+    // Reduce `sc1` max per block into `blk_max_sc1[bid]` for host exactness certification.
+    var st_r: u32 = 128
+    while st_r > 0 {
+        var cur: f32 = SCORE_MISS_F32
+        let p_r = tid + st_r
+        if tid < 256 {
+            cur = s_c1.data[tid]
+            if tid < st_r && p_r < 256 {
+                let oth = s_c1.data[p_r]
+                if oth > cur { cur = oth }
+            }
+        }
+        gpu::workgroup_barrier()
+        if tid < 256 { s_c1.data[tid] = cur }
+        gpu::workgroup_barrier()
+        st_r = st_r >> 1
+    }
+    if tid == 0 {
+        if bid < blk_max_sc1.len {
+            blk_max_sc1[bid] = s_c1.data[0]
+        }
+    }
+    let active = tid < 256 && tid < k_blk && s_sc.data[tid] > -3.0e38
+    if out_cnt.len > 0 {
+        let slot = gpu::warp_alloc_u32(out_cnt, 0, active)
+        if active && tid < 256 && slot < out_scores.len && slot < out_rows.len {
+            out_scores[slot] = s_sc.data[tid]
+            out_rows[slot] = s_id.data[tid]
+        }
+    }
+}
+
+fn load_fma_score_topk_smem_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_hybrid_fma_score_topk_f32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_fma_score_topk_f32")
+}
+
+// Portable workgroup SMEM 4-bit RaBitQ LUT Top-M kernel (`GforkSearch` `>= 1M` resident vecs, `<64 KB` PCIe readback!).
+// Stages `lut_u32` in 1 KiB `SharedTile<u32, 256>` tiles (256 dims/tile, supports arbitrary `dim in 64..4096`),
+// computes exact RaBitQ L2 distance, skips ACL-masked docs, and returns certified Top-M via SMEM bitonic-256!
+#gpu::kernel(256)
+fn k_hybrid_lut4_topm_f32(codes_u32: const u32[:], f_add: const f32[:], f_rescale: const f32[:],
+                          pop_cnt: const u32[:], acl_bits: const u32[:], lut_u32: const u32[:],
+                          n_vecs: u32, words_per_vec: u32, q_norm_sq: f32, q_sum_rot: f32,
+                          vl: f32, delta: f32, m_blk: u32, nblks: u32,
+                          out_scores: f32[:], out_rows: u32[:],
+                          out_cnt: u32[:], blk_max_sc1: f32[:]) {
+    let tid = gpu::tid_x()
+    let bid = gpu::bid_x()
+    var sm_lut: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_sc: gpu::SharedTile<f32, 256> = gpu::SharedTile<f32, 256> { data: [SCORE_MISS_F32; 256] }
+    var s_id: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_c1: gpu::SharedTile<f32, 256> = gpu::SharedTile<f32, 256> { data: [SCORE_MISS_F32; 256] }
+
+    var sc0: f32 = SCORE_MISS_F32
+    var id0: u32 = 0
+    var sc1: f32 = SCORE_MISS_F32
+    let use_acl = acl_bits.len > 0
+    let total_lut_words = words_per_vec * 32 // 8 nibbles/word * 4 u32 LUT words/nibble
+    if nblks > 0 && nblks <= 0x00ffffff && words_per_vec > 0 {
+        let gstride = nblks * 256
+        // Process in grid-stride waves so every thread participates symmetrically in SMEM LUT tile loads!
+        var base_v: u32 = bid * 256
+        while base_v < n_vecs {
+            let v = base_v + tid
+            var allowed = v < n_vecs && v < f_add.len && v < f_rescale.len && v < pop_cnt.len
+            if allowed && use_acl {
+                let aw = v >> 5
+                allowed = aw < acl_bits.len && ((acl_bits[aw] >> (v & 31)) & 1) != 0
+            }
+            var acc: u32 = 0
+            var tile_base: u32 = 0
+            while tile_base < total_lut_words {
+                let li = tile_base + tid
+                if tid < 256 { sm_lut.data[tid] = if li < lut_u32.len { lut_u32[li] } else { 0 } }
+                gpu::workgroup_barrier()
+                if allowed {
+                    let w_start = tile_base >> 5
+                    let w_end0 = w_start + 8
+                    let w_end = if w_end0 < words_per_vec { w_end0 } else { words_per_vec }
+                    var w = w_start
+                    while w < w_end {
+                        let cidx = v * words_per_vec + w
+                        if cidx < codes_u32.len {
+                            let cw = codes_u32[cidx]
+                            let local_w = w - w_start
+                            var nb: u32 = 0
+                            while nb < 8 {
+                                let nib = (cw >> (nb * 4)) & 15
+                                let sm_i = (local_w * 8 + nb) * 4 + (nib >> 2)
+                                if sm_i < 256 {
+                                    let lut_w = sm_lut.data[sm_i]
+                                    acc += (lut_w >> ((nib & 3) * 8)) & 255
+                                }
+                                nb += 1
+                            }
+                        }
+                        w += 1
+                    }
+                }
+                gpu::workgroup_barrier()
+                tile_base += 256
+            }
+            if allowed {
+                let sum_pos = vl * (pop_cnt[v] as f32) + delta * (acc as f32)
+                let sdot = 2.0 * sum_pos - q_sum_rot
+                let d2_raw = f_add[v] + q_norm_sq - 2.0 * f_rescale[v] * sdot
+                let d2 = if d2_raw > 0.0 { d2_raw } else { 0.0 }
+                let sc = -d2 // maximize `-d2` == minimize L2^2 distance
+                if sc > -3.0e38 {
+                    if sc > sc0 || (sc == sc0 && v < id0) {
+                        sc1 = sc0; sc0 = sc; id0 = v
+                    } else if sc > sc1 {
+                        sc1 = sc
+                    }
+                }
+            }
+            base_v += gstride
+        }
+    }
+    if tid < 256 {
+        s_sc.data[tid] = sc0
+        s_id.data[tid] = id0
+        s_c1.data[tid] = sc1
+    }
+    gpu::workgroup_barrier()
+
+    var klen: u32 = 2
+    while klen <= 256 {
+        var j: u32 = klen >> 1
+        while j > 0 {
+            let ixj = tid ^ j
+            var take_other = false
+            var ot_s: f32 = SCORE_MISS_F32
+            var ot_i: u32 = 0
+            if tid < 256 && ixj < 256 {
+                let asc = (tid & klen) != 0
+                let my_s = s_sc.data[tid]
+                let my_i = s_id.data[tid]
+                ot_s = s_sc.data[ixj]
+                ot_i = s_id.data[ixj]
+                let my_better = (my_s > ot_s) || (my_s == ot_s && my_i < ot_i)
+                take_other = if ixj > tid {
+                    if asc { my_better } else { !my_better }
+                } else {
+                    if asc { !my_better } else { my_better }
+                }
+            }
+            gpu::workgroup_barrier()
+            if take_other && tid < 256 { s_sc.data[tid] = ot_s; s_id.data[tid] = ot_i }
+            gpu::workgroup_barrier()
+            j = j >> 1
+        }
+        klen = klen << 1
+    }
+    var st_r: u32 = 128
+    while st_r > 0 {
+        var cur: f32 = SCORE_MISS_F32
+        let p_r = tid + st_r
+        if tid < 256 {
+            cur = s_c1.data[tid]
+            if tid < st_r && p_r < 256 {
+                let oth = s_c1.data[p_r]
+                if oth > cur { cur = oth }
+            }
+        }
+        gpu::workgroup_barrier()
+        if tid < 256 { s_c1.data[tid] = cur }
+        gpu::workgroup_barrier()
+        st_r = st_r >> 1
+    }
+    if tid == 0 {
+        if bid < blk_max_sc1.len { blk_max_sc1[bid] = s_c1.data[0] }
+    }
+    let active = tid < 256 && tid < m_blk && s_sc.data[tid] > -3.0e38
+    if out_cnt.len > 0 {
+        let slot = gpu::warp_alloc_u32(out_cnt, 0, active)
+        if active && tid < 256 && slot < out_scores.len && slot < out_rows.len {
+            out_scores[slot] = s_sc.data[tid]
+            out_rows[slot] = s_id.data[tid]
+        }
+    }
+}
+
+fn load_lut4_topm_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_hybrid_lut4_topm_f32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_lut4_topm_f32")
+}
+
+// Cached-kernel Host driver: GPU/CPU Hybrid Fused Filter + `fma.rn.f32` Score + Top-K (`CP-018` EWMA recorded!).
+fn filter_score_topk_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&, kern_ok: bool,
+                                 f0_ro: const gpu::GpuSharedRo<f32>&, f1_ro: const gpu::GpuSharedRo<f32>&,
+                                 f2_ro: const gpu::GpuSharedRo<f32>&, tags_ro: const gpu::GpuSharedRo<u32>&,
+                                 f0_cpu: const f32[:], f1_cpu: const f32[:], f2_cpu: const f32[:], tags_cpu: const u32[:],
+                                 want_tag: u8, min_f0: f32,
+                                 w0: f32, w1: f32, w2: f32, bias: f32,
+                                 k: i64, cfg: HybridConfig, st: HybridState&,
+                                 out_rows: i64[>..]&, out_scores: f32[>..]&) -> bool {
     out_rows.clear()
     out_scores.clear()
     let n = f0_cpu.len
     let need_tags = (n + 3) >> 2
     if n <= 0 || k <= 0 || f1_cpu.len != n || f2_cpu.len != n || tags_cpu.len < need_tags { return false }
-    let use_gpu = n <= MAX_DIRECT_GRID_ELEMS &&
+    let use_gpu = kern_ok && n <= MAX_DIRECT_GRID_ELEMS &&
                   hybrid_try_gpu(ctx, n, gfork_columns::RG_ROWS, cfg, st) &&
                   gpu::shared_ro_len<f32>(f0_ro) == n &&
                   gpu::shared_ro_len<f32>(f1_ro) == n &&
@@ -982,10 +1365,9 @@ fn filter_score_topk_gpu(ctx: const gpu::DeviceContext&,
     scores.resize(n, SCORE_MISS_F32)
     var ran_gpu = false
     if use_gpu {
-        let bdl = gpu_bundle(k_hybrid_fma_score_f32)
-        let kern, kok = gpu::load_bundle(ctx, bdl, "k_hybrid_fma_score_f32")
+        let t0 = clock_ns()
         let d_out, dok = gpu::alloc_shared<f32>(ctx, n)
-        if kok && dok {
+        if dok {
             let nblks = gpu::grid_1d(n as! u32, 256)
             var pass = gpu::begin_compute(ctx)
             let kargs: u64[16] = [
@@ -1003,14 +1385,15 @@ fn filter_score_topk_gpu(ctx: const gpu::DeviceContext&,
             if gstat == gpu::DeviceStatus.Ok {
                 gpu::readback_f32s(ctx, d_out, scores[..])
                 ran_gpu = true
+                hybrid_record_throughput(st, true, n, clock_ns() - t0, cfg)
             } else {
                 hybrid_record_gpu_fault(st)
             }
         }
         gpu::free<f32>(d_out)
-        gpu::unload(kern)
     }
     if !ran_gpu {
+        let t0 = clock_ns()
         for i in 0..n {
             let tag = ((tags_cpu[i >> 2] >> (((i & 3) * 8) as! u32)) & 255) as! u8
             if tag == want_tag && f0_cpu[i] >= min_f0 {
@@ -1020,6 +1403,7 @@ fn filter_score_topk_gpu(ctx: const gpu::DeviceContext&,
                 scores[i] = if sc > -3.0e38 { sc } else { SCORE_MISS_F32 }
             }
         }
+        hybrid_record_throughput(st, false, n, clock_ns() - t0, cfg)
     }
     var top_idx: i64[>..] = []
     sort_simd::argtopk_desc(scores[..], min(k, n), top_idx)
@@ -1032,25 +1416,324 @@ fn filter_score_topk_gpu(ctx: const gpu::DeviceContext&,
     return ran_gpu
 }
 
-// Host driver: GPU/CPU Hybrid Workgroup `SharedTile` 4096-bit Dict-Mask Filter (`GforkColumns`).
-fn dict_mask_filter_gpu(ctx: const gpu::DeviceContext&,
-                        codes_ro: const gpu::GpuSharedRo<u32>&, codes_cpu: const u32[:],
-                        dict_mask: const u32[:], dict_count: i64,
-                        cfg: HybridConfig, st: HybridState&) -> i64, bool {
+// Host driver: GPU/CPU Hybrid Fused Filter + `fma.rn.f32` Score + Top-K over zero-copy `GpuSharedRo` slabs.
+fn filter_score_topk_gpu(ctx: const gpu::DeviceContext&,
+                         f0_ro: const gpu::GpuSharedRo<f32>&, f1_ro: const gpu::GpuSharedRo<f32>&,
+                         f2_ro: const gpu::GpuSharedRo<f32>&, tags_ro: const gpu::GpuSharedRo<u32>&,
+                         f0_cpu: const f32[:], f1_cpu: const f32[:], f2_cpu: const f32[:], tags_cpu: const u32[:],
+                         want_tag: u8, min_f0: f32,
+                         w0: f32, w1: f32, w2: f32, bias: f32,
+                         k: i64, cfg: HybridConfig, st: HybridState&,
+                         out_rows: i64[>..]&, out_scores: f32[>..]&) -> bool {
+    let kern, kok = load_fma_score_kernel(ctx)
+    let ran = filter_score_topk_with_kernel(ctx, kern, kok, f0_ro, f1_ro, f2_ro, tags_ro,
+                                            f0_cpu, f1_cpu, f2_cpu, tags_cpu,
+                                            want_tag, min_f0, w0, w1, w2, bias, k, cfg, st, out_rows, out_scores)
+    gpu::unload(kern)
+    return ran
+}
+
+// Exact deterministic `(score desc, row asc)` top-k selector across all GPU workgroup candidates
+// (immune to nondeterministic `warp_alloc_u32` block append order when scores tie at the k-th boundary!).
+fn select_topk_desc_tiebreak(h_sc: const f32[:], h_rw: const u32[:], k: i64, out_idx: i64[>..]&) {
+    out_idx.clear()
+    if k <= 0 || h_sc.len == 0 || h_rw.len < h_sc.len { return }
+    for i in 0..h_sc.len {
+        let sc = h_sc[i]
+        if !(sc > -3.0e38) { continue }
+        let rw = h_rw[i]
+        let cur_n = out_idx.len
+        if cur_n == k {
+            let last = out_idx[k - 1]
+            let lsc = h_sc[last]
+            if sc < lsc || (sc == lsc && rw >= h_rw[last]) { continue }
+            out_idx[k - 1] = i
+        } else {
+            out_idx.push(i)
+        }
+        var p = out_idx.len - 1
+        while p > 0 {
+            let prev = out_idx[p - 1]
+            let psc = h_sc[prev]
+            if sc > psc || (sc == psc && rw < h_rw[prev]) {
+                out_idx[p] = prev
+                out_idx[p - 1] = i
+                p -= 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+// SMEM Top-K Driver (`<64 KB` PCIe readback, exactness-certified via `blk_max_sc1`, cached kernel!).
+fn filter_score_topk_smem_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&, kern_ok: bool,
+                                      f0_ro: const gpu::GpuSharedRo<f32>&, f1_ro: const gpu::GpuSharedRo<f32>&,
+                                      f2_ro: const gpu::GpuSharedRo<f32>&, tags_ro: const gpu::GpuSharedRo<u32>&,
+                                      f0_cpu: const f32[:], f1_cpu: const f32[:], f2_cpu: const f32[:], tags_cpu: const u32[:],
+                                      want_tag: u8, min_f0: f32,
+                                      w0: f32, w1: f32, w2: f32, bias: f32,
+                                      k: i64, cfg: HybridConfig, st: HybridState&,
+                                      out_rows: i64[>..]&, out_scores: f32[>..]&) -> bool {
+    out_rows.clear()
+    out_scores.clear()
+    let n = f0_cpu.len
+    let need_tags = (n + 3) >> 2
+    if n <= 0 || k <= 0 || f1_cpu.len != n || f2_cpu.len != n || tags_cpu.len < need_tags { return false }
+    let use_gpu = kern_ok && k <= 32 && n <= MAX_DIRECT_GRID_ELEMS &&
+                  hybrid_try_gpu(ctx, n, gfork_columns::RG_ROWS, cfg, st) &&
+                  gpu::shared_ro_len<f32>(f0_ro) == n &&
+                  gpu::shared_ro_len<f32>(f1_ro) == n &&
+                  gpu::shared_ro_len<f32>(f2_ro) == n &&
+                  gpu::shared_ro_len<u32>(tags_ro) >= need_tags
+    if use_gpu {
+        let t0 = clock_ns()
+        let raw_nb = gpu::grid_1d(n as! u32, 256)
+        let nblks: u32 = if raw_nb > 256 { 256 } else { raw_nb }
+        let k_blk: u32 = min(k, 32) as! u32
+        let max_cands: i64 = (nblks as i64) * k_blk
+        let d_sc, ok1 = gpu::alloc_shared<f32>(ctx, max_cands)
+        let d_rw, ok2 = gpu::alloc_shared<u32>(ctx, max_cands)
+        let d_cn, ok3 = gpu::alloc_shared<u32>(ctx, 1)
+        let d_c1, ok4 = gpu::alloc_shared<f32>(ctx, nblks)
+        var exact_ok = false
+        if ok1 && ok2 && ok3 && ok4 {
+            let z1: u32[1] = [0]
+            gpu::upload_slice<u32>(ctx, d_cn, z1[..])
+            var pass = gpu::begin_compute(ctx)
+            let kargs: u64[24] = [
+                gpu::shared_ro_ptr<f32>(f0_ro), gpu::arg_u32(n as! u32),
+                gpu::shared_ro_ptr<f32>(f1_ro), gpu::arg_u32(n as! u32),
+                gpu::shared_ro_ptr<f32>(f2_ro), gpu::arg_u32(n as! u32),
+                gpu::shared_ro_ptr<u32>(tags_ro), gpu::arg_u32(need_tags as! u32),
+                gpu::arg_u32(want_tag), gpu::arg_f32(min_f0),
+                gpu::arg_f32(w0), gpu::arg_f32(w1), gpu::arg_f32(w2), gpu::arg_f32(bias),
+                gpu::arg_u32(k_blk), gpu::arg_u32(nblks),
+                gpu::buf_ptr<f32>(d_sc), gpu::arg_u32(max_cands as! u32),
+                gpu::buf_ptr<u32>(d_rw), gpu::arg_u32(max_cands as! u32),
+                gpu::buf_ptr<u32>(d_cn), gpu::arg_u32(1),
+                gpu::buf_ptr<f32>(d_c1), gpu::arg_u32(nblks),
+            ]
+            gpu::dispatch(pass, kern, nblks, 1, 1, 256, 1, 1, 0, kargs[..])
+            let pc = gpu::submit_compute(pass)
+            let gstat, _ = gpu::try_await_compute(pc, cfg.timeout_ms)
+            if gstat == gpu::DeviceStatus.Ok {
+                var h_cn: u32[1] = [0]
+                gpu::readback_u32s(ctx, d_cn, h_cn[..])
+                let got = min(h_cn[0] as i64, max_cands)
+                var h_c1: f32[>..] = []
+                h_c1.resize(nblks as i64, SCORE_MISS_F32)
+                gpu::readback_f32s(ctx, d_c1, h_c1[..])
+                var max_sc1: f32 = SCORE_MISS_F32
+                for b in 0..(nblks as i64) { if h_c1[b] > max_sc1 { max_sc1 = h_c1[b] } }
+                var h_sc: f32[>..] = []
+                var h_rw: u32[>..] = []
+                if got > 0 {
+                    h_sc.resize(got, SCORE_MISS_F32)
+                    h_rw.resize(got, 0)
+                    gpu::readback_f32s(ctx, d_sc, h_sc[..])
+                    gpu::readback_u32s(ctx, d_rw, h_rw[..])
+                    var top_i: i64[>..] = []
+                    select_topk_desc_tiebreak(h_sc[..], h_rw[..], k, top_i)
+                    let kth = if top_i.len >= k { h_sc[top_i[k - 1]] } else { SCORE_MISS_F32 }
+                    if max_sc1 < kth || (got < k && !(max_sc1 > -3.0e38)) {
+                        for ti in top_i {
+                            if !(h_sc[ti] > -3.0e38) { break }
+                            out_rows.push(h_rw[ti])
+                            out_scores.push(h_sc[ti])
+                        }
+                        exact_ok = true
+                    }
+                } else if !(max_sc1 > -3.0e38) {
+                    exact_ok = true
+                }
+                if exact_ok { hybrid_record_throughput(st, true, n, clock_ns() - t0, cfg) }
+            } else {
+                hybrid_record_gpu_fault(st)
+            }
+        }
+        gpu::free<f32>(d_sc); gpu::free<u32>(d_rw); gpu::free<u32>(d_cn); gpu::free<f32>(d_c1)
+        if exact_ok { st.calls += 1; return true }
+    }
+    // Exact CPU fallback (also handles adversarial stride-collision where `max_sc1 >= kth`)
+    let t0 = clock_ns()
+    var scores: f32[>..] = []
+    scores.resize(n, SCORE_MISS_F32)
+    for i in 0..n {
+        let tag = ((tags_cpu[i >> 2] >> (((i & 3) * 8) as! u32)) & 255) as! u8
+        if tag == want_tag && f0_cpu[i] >= min_f0 {
+            let s0 = f0_cpu[i] * w0 + bias
+            let s1 = f1_cpu[i] * w1 + s0
+            let sc = f2_cpu[i] * w2 + s1
+            scores[i] = if sc > -3.0e38 { sc } else { SCORE_MISS_F32 }
+        }
+    }
+    var top_idx: i64[>..] = []
+    sort_simd::argtopk_desc(scores[..], min(k, n), top_idx)
+    for idx in top_idx {
+        if !(scores[idx] > -3.0e38) { break }
+        out_rows.push(idx)
+        out_scores.push(scores[idx])
+    }
+    hybrid_record_throughput(st, false, n, clock_ns() - t0, cfg)
+    st.calls += 1
+    return false
+}
+
+// Host driver: GPU/CPU Hybrid SMEM 4-bit RaBitQ LUT Top-M (`GforkSearch` `>= 1M` resident vecs, `<64 KB` readback!).
+fn lut4_topm_gpu_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&, kern_ok: bool,
+                             codes_ro: const gpu::GpuSharedRo<u32>&, f_add_ro: const gpu::GpuSharedRo<f32>&,
+                             f_res_ro: const gpu::GpuSharedRo<f32>&, pop_ro: const gpu::GpuSharedRo<u32>&,
+                             codes_cpu: const u32[:], f_add_cpu: const f32[:], f_res_cpu: const f32[:],
+                             pop_cpu: const u32[:], acl_bits: const u32[:], lut_u32: const u32[:],
+                             n_vecs: i64, words_per_vec: i64, q_norm_sq: f32, q_sum_rot: f32,
+                             vl: f32, delta: f32, top_m: i64, cfg: HybridConfig, st: HybridState&,
+                             out_rows: i64[>..]&, out_dists: f32[>..]&) -> bool {
+    out_rows.clear()
+    out_dists.clear()
+    if n_vecs <= 0 || words_per_vec <= 0 || top_m <= 0 ||
+       f_add_cpu.len < n_vecs || f_res_cpu.len < n_vecs || pop_cpu.len < n_vecs ||
+       codes_cpu.len < n_vecs * words_per_vec || lut_u32.len < words_per_vec * 32 {
+        return false
+    }
+    let use_gpu = kern_ok && top_m <= 32 && n_vecs <= MAX_DIRECT_GRID_ELEMS &&
+                  words_per_vec <= 0xFFFFFFFF / n_vecs &&
+                  hybrid_try_gpu(ctx, n_vecs, gfork_columns::RG_ROWS, cfg, st) &&
+                  gpu::shared_ro_len<u32>(codes_ro) >= n_vecs * words_per_vec &&
+                  gpu::shared_ro_len<f32>(f_add_ro) >= n_vecs &&
+                  gpu::shared_ro_len<f32>(f_res_ro) >= n_vecs &&
+                  gpu::shared_ro_len<u32>(pop_ro) >= n_vecs
+    if use_gpu {
+        let t0 = clock_ns()
+        let raw_nb = gpu::grid_1d(n_vecs as! u32, 256)
+        let nblks: u32 = if raw_nb > 256 { 256 } else { raw_nb }
+        let m_blk: u32 = min(top_m, 32) as! u32
+        let max_cands = (nblks as i64) * (m_blk as i64)
+        let d_acl, ok0 = gpu::alloc_shared<u32>(ctx, max(acl_bits.len, 1))
+        let d_lut, ok1 = gpu::alloc_shared<u32>(ctx, lut_u32.len)
+        let d_sc,  ok2 = gpu::alloc_shared<f32>(ctx, max_cands)
+        let d_rw,  ok3 = gpu::alloc_shared<u32>(ctx, max_cands)
+        let d_cn,  ok4 = gpu::alloc_shared<u32>(ctx, 1)
+        let d_c1,  ok5 = gpu::alloc_shared<f32>(ctx, nblks as i64)
+        var exact_ok = false
+        if ok0 && ok1 && ok2 && ok3 && ok4 && ok5 {
+            if acl_bits.len > 0 { gpu::upload_slice<u32>(ctx, d_acl, acl_bits) }
+            gpu::upload_slice<u32>(ctx, d_lut, lut_u32)
+            let z1: u32[1] = [0]
+            gpu::upload_slice<u32>(ctx, d_cn, z1[..])
+            var pass = gpu::begin_compute(ctx)
+            let kargs: u64[28] = [
+                gpu::shared_ro_ptr<u32>(codes_ro), gpu::arg_u32((n_vecs * words_per_vec) as! u32),
+                gpu::shared_ro_ptr<f32>(f_add_ro), gpu::arg_u32(n_vecs as! u32),
+                gpu::shared_ro_ptr<f32>(f_res_ro), gpu::arg_u32(n_vecs as! u32),
+                gpu::shared_ro_ptr<u32>(pop_ro),   gpu::arg_u32(n_vecs as! u32),
+                gpu::buf_ptr<u32>(d_acl),          gpu::arg_u32(acl_bits.len as! u32),
+                gpu::buf_ptr<u32>(d_lut),          gpu::arg_u32(lut_u32.len as! u32),
+                gpu::arg_u32(n_vecs as! u32),      gpu::arg_u32(words_per_vec as! u32),
+                gpu::arg_f32(q_norm_sq),           gpu::arg_f32(q_sum_rot),
+                gpu::arg_f32(vl),                  gpu::arg_f32(delta),
+                gpu::arg_u32(m_blk),               gpu::arg_u32(nblks),
+                gpu::buf_ptr<f32>(d_sc),           gpu::arg_u32(max_cands as! u32),
+                gpu::buf_ptr<u32>(d_rw),           gpu::arg_u32(max_cands as! u32),
+                gpu::buf_ptr<u32>(d_cn),           gpu::arg_u32(1),
+                gpu::buf_ptr<f32>(d_c1),           gpu::arg_u32(nblks),
+            ]
+            gpu::dispatch(pass, kern, nblks, 1, 1, 256, 1, 1, 0, kargs[..])
+            let pc = gpu::submit_compute(pass)
+            let gstat, _ = gpu::try_await_compute(pc, cfg.timeout_ms)
+            if gstat == gpu::DeviceStatus.Ok {
+                var h_cn: u32[1] = [0]
+                gpu::readback_u32s(ctx, d_cn, h_cn[..])
+                let got = min(h_cn[0] as i64, max_cands)
+                var h_c1: f32[>..] = []
+                h_c1.resize(nblks as i64, SCORE_MISS_F32)
+                gpu::readback_f32s(ctx, d_c1, h_c1[..])
+                var max_sc1: f32 = SCORE_MISS_F32
+                for b in 0..(nblks as i64) { if h_c1[b] > max_sc1 { max_sc1 = h_c1[b] } }
+                if got > 0 {
+                    var h_sc: f32[>..] = []
+                    var h_rw: u32[>..] = []
+                    h_sc.resize(got, SCORE_MISS_F32)
+                    h_rw.resize(got, 0)
+                    gpu::readback_f32s(ctx, d_sc, h_sc[..])
+                    gpu::readback_u32s(ctx, d_rw, h_rw[..])
+                    var top_i: i64[>..] = []
+                    select_topk_desc_tiebreak(h_sc[..], h_rw[..], top_m, top_i)
+                    let kth = if top_i.len >= top_m { h_sc[top_i[top_m - 1]] } else { SCORE_MISS_F32 }
+                    if max_sc1 < kth || (got < top_m && !(max_sc1 > -3.0e38)) {
+                        for ti in top_i {
+                            if !(h_sc[ti] > -3.0e38) { break }
+                            out_rows.push(h_rw[ti])
+                            out_dists.push(-h_sc[ti])
+                        }
+                        exact_ok = true
+                    }
+                } else if !(max_sc1 > -3.0e38) {
+                    exact_ok = true
+                }
+                if exact_ok { hybrid_record_throughput(st, true, n_vecs, clock_ns() - t0, cfg) }
+            } else {
+                hybrid_record_gpu_fault(st)
+            }
+        }
+        gpu::free<u32>(d_acl); gpu::free<u32>(d_lut)
+        gpu::free<f32>(d_sc);  gpu::free<u32>(d_rw); gpu::free<u32>(d_cn); gpu::free<f32>(d_c1)
+        if exact_ok { st.calls += 1; return true }
+    }
+    let t0 = clock_ns()
+    let use_acl = acl_bits.len > 0
+    var neg_d: f32[>..] = []
+    neg_d.resize(n_vecs, SCORE_MISS_F32)
+    for v in 0..n_vecs {
+        if use_acl {
+            let aw = v >> 5
+            if aw >= acl_bits.len || ((acl_bits[aw] >> ((v & 31) as! u32)) & 1) == 0 { continue }
+        }
+        var acc: u32 = 0
+        for w in 0..words_per_vec {
+            let cw = codes_cpu[v * words_per_vec + w]
+            for nb in 0..8 {
+                let nib = (cw >> ((nb * 4) as! u32)) & 15
+                let lw = lut_u32[(w * 8 + nb) * 4 + ((nib >> 2) as i64)]
+                acc += (lw >> ((nib & 3) * 8)) & 255
+            }
+        }
+        let sum_pos = vl * (pop_cpu[v] as f32) + delta * (acc as f32)
+        let sdot = 2.0 * sum_pos - q_sum_rot
+        let d2_raw = f_add_cpu[v] + q_norm_sq - 2.0 * f_res_cpu[v] * sdot
+        let d2 = if d2_raw > 0.0 { d2_raw } else { 0.0 }
+        neg_d[v] = -d2
+    }
+    var top_i: i64[>..] = []
+    sort_simd::argtopk_desc(neg_d[..], min(top_m, n_vecs), top_i)
+    for ti in top_i {
+        if !(neg_d[ti] > -3.0e38) { break }
+        out_rows.push(ti)
+        out_dists.push(-neg_d[ti])
+    }
+    hybrid_record_throughput(st, false, n_vecs, clock_ns() - t0, cfg)
+    st.calls += 1
+    return false
+}
+
+// Cached-kernel Host driver: GPU/CPU Hybrid Workgroup `SharedTile` 4096-bit Dict-Mask Filter (`CP-018` EWMA!).
+fn dict_mask_filter_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&, kern_ok: bool,
+                                codes_ro: const gpu::GpuSharedRo<u32>&, codes_cpu: const u32[:],
+                                dict_mask: const u32[:], dict_count: i64,
+                                cfg: HybridConfig, st: HybridState&) -> i64, bool {
     let n = codes_cpu.len
     if n <= 0 || dict_count <= 0 { return 0, false }
-    if n <= 0xFFFFFFFF && dict_count <= 4096 &&
+    if kern_ok && n <= 0xFFFFFFFF && dict_count <= 4096 &&
        hybrid_try_gpu(ctx, n, gfork_columns::RG_ROWS, cfg, st) &&
        gpu::shared_ro_len<u32>(codes_ro) == n {
-        let bdl = gpu_bundle(k_hybrid_dict_mask_filter_u32)
-        let kern, kok = gpu::load_bundle(ctx, bdl, "k_hybrid_dict_mask_filter_u32")
+        let t0 = clock_ns()
         let raw_nb = gpu::grid_1d(n as! u32, 256)
         let nblks: u32 = if raw_nb > 256 { 256 } else { raw_nb }
         let d_mask, mok = gpu::alloc_shared<u32>(ctx, max(dict_mask.len, 1))
         let d_cnt, cok = gpu::alloc_shared<u32>(ctx, nblks)
         var ran = false
         var hits: i64 = 0
-        if kok && mok && cok {
+        if mok && cok {
             if dict_mask.len > 0 { gpu::upload_slice<u32>(ctx, d_mask, dict_mask) }
             var pass = gpu::begin_compute(ctx)
             let kargs: u64[7] = [
@@ -1068,15 +1751,16 @@ fn dict_mask_filter_gpu(ctx: const gpu::DeviceContext&,
                 gpu::readback_u32s(ctx, d_cnt, h_cnt[..])
                 for b in 0..(nblks as i64) { hits += h_cnt[b] }
                 ran = true
+                hybrid_record_throughput(st, true, n, clock_ns() - t0, cfg)
             } else {
                 hybrid_record_gpu_fault(st)
             }
         }
         gpu::free<u32>(d_mask)
         gpu::free<u32>(d_cnt)
-        gpu::unload(kern)
         if ran { st.calls += 1; return hits, true }
     }
+    let t0 = clock_ns()
     var hits: i64 = 0
     for c in codes_cpu {
         let ci: i64 = c
@@ -1084,27 +1768,37 @@ fn dict_mask_filter_gpu(ctx: const gpu::DeviceContext&,
             if ((dict_mask[ci >> 5] >> ((ci & 31) as! u32)) & 1) != 0 { hits += 1 }
         }
     }
+    hybrid_record_throughput(st, false, n, clock_ns() - t0, cfg)
     st.calls += 1
     return hits, false
 }
 
-// Host driver: GPU/CPU Hybrid Packed 4x`i8` Quantized Column Scan (4x VRAM bandwidth win).
-fn quant_scan_i8x4_gpu(ctx: const gpu::DeviceContext&,
-                       q_ro: const gpu::GpuSharedRo<u32>&, q_cpu: const u32[:],
-                       w_packed: u32, min_dot: i32,
-                       cfg: HybridConfig, st: HybridState&) -> i64, bool {
+fn dict_mask_filter_gpu(ctx: const gpu::DeviceContext&,
+                        codes_ro: const gpu::GpuSharedRo<u32>&, codes_cpu: const u32[:],
+                        dict_mask: const u32[:], dict_count: i64,
+                        cfg: HybridConfig, st: HybridState&) -> i64, bool {
+    let kern, kok = load_dict_mask_filter_kernel(ctx)
+    let hits, ran = dict_mask_filter_with_kernel(ctx, kern, kok, codes_ro, codes_cpu, dict_mask, dict_count, cfg, st)
+    gpu::unload(kern)
+    return hits, ran
+}
+
+// Cached-kernel Host driver: GPU/CPU Hybrid Packed 4x`i8` Quantized Column Scan (`CP-018` EWMA!).
+fn quant_scan_i8x4_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&, kern_ok: bool,
+                               q_ro: const gpu::GpuSharedRo<u32>&, q_cpu: const u32[:],
+                               w_packed: u32, min_dot: i32,
+                               cfg: HybridConfig, st: HybridState&) -> i64, bool {
     let n = q_cpu.len
     if n <= 0 { return 0, false }
-    if n <= 0xFFFFFFFF && hybrid_try_gpu(ctx, n, gfork_columns::RG_ROWS, cfg, st) &&
+    if kern_ok && n <= 0xFFFFFFFF && hybrid_try_gpu(ctx, n, gfork_columns::RG_ROWS, cfg, st) &&
        gpu::shared_ro_len<u32>(q_ro) == n {
-        let bdl = gpu_bundle(k_hybrid_quant_scan_u32)
-        let kern, kok = gpu::load_bundle(ctx, bdl, "k_hybrid_quant_scan_u32")
+        let t0 = clock_ns()
         let raw_nb = gpu::grid_1d(n as! u32, 256)
         let nblks: u32 = if raw_nb > 256 { 256 } else { raw_nb }
         let d_cnt, cok = gpu::alloc_shared<u32>(ctx, nblks)
         var ran = false
         var hits: i64 = 0
-        if kok && cok {
+        if cok {
             var pass = gpu::begin_compute(ctx)
             let kargs: u64[6] = [
                 gpu::shared_ro_ptr<u32>(q_ro), gpu::arg_u32(n as! u32),
@@ -1120,26 +1814,38 @@ fn quant_scan_i8x4_gpu(ctx: const gpu::DeviceContext&,
                 gpu::readback_u32s(ctx, d_cnt, h_cnt[..])
                 for b in 0..(nblks as i64) { hits += h_cnt[b] }
                 ran = true
+                hybrid_record_throughput(st, true, n, clock_ns() - t0, cfg)
             } else {
                 hybrid_record_gpu_fault(st)
             }
         }
         gpu::free<u32>(d_cnt)
-        gpu::unload(kern)
         if ran { st.calls += 1; return hits, true }
     }
+    let t0 = clock_ns()
     let hits = gfork_columns::quant_scan_i8x4_cpu(q_cpu, w_packed, min_dot)
+    hybrid_record_throughput(st, false, n, clock_ns() - t0, cfg)
     st.calls += 1
     return hits, false
 }
 
-// Host driver: GPU/CPU Hybrid Split-32-Bit Bulk Hash Probe (`GforkKV` analytical `mget_bulk_gpu`).
-fn hash_probe_bulk_gpu(ctx: const gpu::DeviceContext&,
-                       tab_hi_ro: const gpu::GpuSharedRo<u32>&, tab_lo_ro: const gpu::GpuSharedRo<u32>&,
-                       tab_ent_ro: const gpu::GpuSharedRo<u32>&,
-                       tab_hi_cpu: const u32[:], tab_lo_cpu: const u32[:], tab_ent_cpu: const u32[:],
-                       mask: u32, q_hi: const u32[:], q_lo: const u32[:],
-                       cfg: HybridConfig, st: HybridState&, out_ent: u32[>..]&) -> bool {
+fn quant_scan_i8x4_gpu(ctx: const gpu::DeviceContext&,
+                       q_ro: const gpu::GpuSharedRo<u32>&, q_cpu: const u32[:],
+                       w_packed: u32, min_dot: i32,
+                       cfg: HybridConfig, st: HybridState&) -> i64, bool {
+    let kern, kok = load_quant_scan_kernel(ctx)
+    let hits, ran = quant_scan_i8x4_with_kernel(ctx, kern, kok, q_ro, q_cpu, w_packed, min_dot, cfg, st)
+    gpu::unload(kern)
+    return hits, ran
+}
+
+// Cached-kernel Host driver: GPU/CPU Hybrid Split-32-Bit Bulk Hash Probe (`CP-018` EWMA!).
+fn hash_probe_bulk_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&, kern_ok: bool,
+                               tab_hi_ro: const gpu::GpuSharedRo<u32>&, tab_lo_ro: const gpu::GpuSharedRo<u32>&,
+                               tab_ent_ro: const gpu::GpuSharedRo<u32>&,
+                               tab_hi_cpu: const u32[:], tab_lo_cpu: const u32[:], tab_ent_cpu: const u32[:],
+                               mask: u32, q_hi: const u32[:], q_lo: const u32[:],
+                               cfg: HybridConfig, st: HybridState&, out_ent: u32[>..]&) -> bool {
     let nq = q_lo.len
     out_ent.clear()
     out_ent.resize(nq, PROBE_OVERFLOW_U32)
@@ -1149,18 +1855,17 @@ fn hash_probe_bulk_gpu(ctx: const gpu::DeviceContext&,
         for i in 0..nq { out_ent[i] = PROBE_MISS_U32 }
         return false
     }
-    if nq <= MAX_DIRECT_GRID_ELEMS && tlen <= 0xFFFFFFFF &&
+    if kern_ok && nq <= MAX_DIRECT_GRID_ELEMS && tlen <= 0xFFFFFFFF &&
        hybrid_try_gpu(ctx, nq, gfork_columns::RG_ROWS, cfg, st) &&
        gpu::shared_ro_len<u32>(tab_hi_ro) == tlen &&
        gpu::shared_ro_len<u32>(tab_lo_ro) == tlen &&
        gpu::shared_ro_len<u32>(tab_ent_ro) == tlen {
-        let bdl = gpu_bundle(k_hybrid_hash_probe_u32)
-        let kern, kok = gpu::load_bundle(ctx, bdl, "k_hybrid_hash_probe_u32")
+        let t0 = clock_ns()
         let d_qhi, ok1 = gpu::alloc_shared<u32>(ctx, nq)
         let d_qlo, ok2 = gpu::alloc_shared<u32>(ctx, nq)
         let d_out, ok3 = gpu::alloc_shared<u32>(ctx, nq)
         var ran = false
-        if kok && ok1 && ok2 && ok3 {
+        if ok1 && ok2 && ok3 {
             gpu::upload_slice<u32>(ctx, d_qhi, q_hi)
             gpu::upload_slice<u32>(ctx, d_qlo, q_lo)
             let nblks = gpu::grid_1d(nq as! u32, 256)
@@ -1180,14 +1885,15 @@ fn hash_probe_bulk_gpu(ctx: const gpu::DeviceContext&,
             if gstat == gpu::DeviceStatus.Ok {
                 gpu::readback_u32s(ctx, d_out, out_ent[..])
                 ran = true
+                hybrid_record_throughput(st, true, nq, clock_ns() - t0, cfg)
             } else {
                 hybrid_record_gpu_fault(st)
             }
         }
         gpu::free<u32>(d_qhi); gpu::free<u32>(d_qlo); gpu::free<u32>(d_out)
-        gpu::unload(kern)
         if ran { st.calls += 1; return true }
     }
+    let t0 = clock_ns()
     let max_probes: i64 = if mask < 64 { (mask as i64) + 1 } else { 64 }
     for i in 0..nq {
         let thi = q_hi[i]
@@ -1211,8 +1917,23 @@ fn hash_probe_bulk_gpu(ctx: const gpu::DeviceContext&,
         }
         out_ent[i] = res
     }
+    hybrid_record_throughput(st, false, nq, clock_ns() - t0, cfg)
     st.calls += 1
     return false
+}
+
+fn hash_probe_bulk_gpu(ctx: const gpu::DeviceContext&,
+                       tab_hi_ro: const gpu::GpuSharedRo<u32>&, tab_lo_ro: const gpu::GpuSharedRo<u32>&,
+                       tab_ent_ro: const gpu::GpuSharedRo<u32>&,
+                       tab_hi_cpu: const u32[:], tab_lo_cpu: const u32[:], tab_ent_cpu: const u32[:],
+                       mask: u32, q_hi: const u32[:], q_lo: const u32[:],
+                       cfg: HybridConfig, st: HybridState&, out_ent: u32[>..]&) -> bool {
+    let kern, kok = load_hash_probe_kernel(ctx)
+    let ran = hash_probe_bulk_with_kernel(ctx, kern, kok, tab_hi_ro, tab_lo_ro, tab_ent_ro,
+                                          tab_hi_cpu, tab_lo_cpu, tab_ent_cpu, mask, q_hi, q_lo,
+                                          cfg, st, out_ent)
+    gpu::unload(kern)
+    return ran
 }
 
 // Stage 40C: Safe finite GPU/CPU throughput ratio (`gpu_mpms / cpu_mpms`) for unified `SmoothE` CostModel calibration.

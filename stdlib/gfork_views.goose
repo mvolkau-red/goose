@@ -138,21 +138,26 @@ fn group_reset(st: GroupViewState&) {
     st.lsn = 0;
 }
 
+// Stage 43B: Single-probe `with_entry` in-place mutation + O(1) zero-delta skip!
 fn group_apply_delta(st: GroupViewState&, key: i64, d_cnt: i64, d_val: i64, lsn: u64 = 0) {
-    let cur = st.buckets.get(key);
-    let old_c: i64 = if cur != null { cur.cnt } else { 0 };
-    let old_s: i64 = if cur != null { cur.sum } else { 0 };
-    let new_c = old_c + d_cnt;
-    let new_s = old_s + d_val;
+    if d_cnt == 0 && d_val == 0 {
+        if lsn > st.lsn { st.lsn = lsn; }
+        return;
+    }
     st.total_rows += d_cnt;
-    if new_c == 0 && new_s == 0 {
-        if cur != null {
-            let _ = st.buckets.remove(key);
-            if st.live_keys > 0 { st.live_keys -= 1; }
+    var need_remove = false;
+    st.buckets.with_entry(key, GroupBucket {}) { b, was_new =>
+        b.cnt += d_cnt;
+        b.sum += d_val;
+        if b.cnt == 0 && b.sum == 0 {
+            need_remove = true;
+        } else if was_new {
+            st.live_keys += 1;
         }
-    } else {
-        if cur == null { st.live_keys += 1; }
-        let _ = st.buckets.insert(key, GroupBucket { cnt: new_c, sum: new_s });
+    };
+    if need_remove {
+        let _ = st.buckets.remove(key);
+        if st.live_keys > 0 { st.live_keys -= 1; }
     }
     if lsn > st.lsn { st.lsn = lsn; }
 }
@@ -298,32 +303,35 @@ fn window_reset(st: TumblingWindowState&) {
 }
 
 // Applies a delta `(d_cnt, d_val)` for event timestamp `ts_ms`. Rejects late events (`ts_ms < watermark_ms`)!
+// Stage 43B: Single-probe `with_entry` + O(1) zero-delta skip!
 fn window_apply_delta(st: TumblingWindowState&, ts_ms: i64, d_cnt: i64, d_val: i64, lsn: u64 = 0) -> bool {
     if st.win_ms <= 0 || ts_ms < 0 { return false; }
     if ts_ms < st.watermark_ms {
         st.late_dropped += 1;
         return false;
     }
+    if d_cnt == 0 && d_val == 0 {
+        if lsn > st.lsn { st.lsn = lsn; }
+        return true;
+    }
     let b = ts_ms / st.win_ms;
-    let cur = st.buckets.get(b);
-    let old_c: i64 = if cur != null { cur.cnt } else { 0 };
-    let old_s: i64 = if cur != null { cur.sum } else { 0 };
-    let new_c = old_c + d_cnt;
-    let new_s = old_s + d_val;
-    if new_c == 0 && new_s == 0 {
-        if cur != null {
-            let _ = st.buckets.remove(b);
-            if st.live_windows > 0 { st.live_windows -= 1; }
-        }
-    } else {
-        if cur == null {
+    var need_remove = false;
+    st.buckets.with_entry(b, GroupBucket {}) { cur, was_new =>
+        cur.cnt += d_cnt;
+        cur.sum += d_val;
+        if cur.cnt == 0 && cur.sum == 0 {
+            need_remove = true;
+        } else if was_new {
             st.live_windows += 1;
             if !st.has_min || b < st.min_bucket {
                 st.min_bucket = b;
                 st.has_min = true;
             }
         }
-        let _ = st.buckets.insert(b, GroupBucket { cnt: new_c, sum: new_s });
+    };
+    if need_remove {
+        let _ = st.buckets.remove(b);
+        if st.live_windows > 0 { st.live_windows -= 1; }
     }
     if lsn > st.lsn { st.lsn = lsn; }
     return true;
@@ -597,6 +605,9 @@ fn topk_reset(st: TopKState&) {
 }
 
 fn topk_insert_sorted(top: TopKEntry[>..]&, cap: i64, e: TopKEntry) {
+    if cap <= 0 { return; }
+    // Stage 43B: O(1) tail fast-reject before linear scan!
+    if top.len >= cap && !topk_better(e, top[top.len - 1]) { return; }
     var pos: i64 = top.len;
     for i in 0..top.len {
         if topk_better(e, top[i]) { pos = i; break; }
@@ -623,9 +634,10 @@ fn topk_refill_from_scores(st: TopKState&) {
     }
 }
 
+// Stage 43B: Single-probe `with_entry` + 2-tier TopK fast path (skips O(N) refill when lowered entry stays above tail!).
 fn topk_upsert(st: TopKState&, key: i64, score: i64, lsn: u64 = 0) {
     if st.k <= 0 { st.k = 10; }
-    let _ = st.scores.insert(key, TopKScore { val: score });
+    st.scores.with_entry(key, TopKScore { val: score }) { sc, _ => sc.val = score; };
     var in_top: i64 = -1;
     for i in 0..st.top.len {
         if st.top[i].key == key { in_top = i; break; }
@@ -633,10 +645,14 @@ fn topk_upsert(st: TopKState&, key: i64, score: i64, lsn: u64 = 0) {
     let e = TopKEntry { key: key, score: score };
     if in_top >= 0 {
         let lowered = topk_better(st.top[in_top], e);
+        let prev_tail = st.top[st.top.len - 1];
+        let was_last = in_top == st.top.len - 1;
         var j = in_top;
         while j + 1 < st.top.len { st.top[j] = st.top[j + 1]; j += 1; }
         let _ = st.top.pop();
-        if lowered && st.scores.count > st.top.len {
+        // If the lowered item still beats the previous Top-K floor (and wasn't itself the floor),
+        // no outside item can surpass it -> O(k) re-insert instead of O(N) scan!
+        if lowered && st.scores.count > st.k && (was_last || !topk_better(e, prev_tail)) {
             topk_refill_from_scores(st);
         } else {
             topk_insert_sorted(st.top, st.k, e);
@@ -1268,33 +1284,157 @@ fn emit_views() {
             }
         }
         if codec_ok {
-            // shortcut: handles inline <=3799 B WAL records; upgrade with chunk map if >3799 B chunked records are streamed.
+            // Stage 43B: Dirty-field-skip + atomic fail-closed `<R>_apply_wal_op`!
+            // Snapshots only watched view fields before `_decode_wal_apply`; skips unchanged views in O(1)
+            // and fuses same-key updates into 1 delta probe instead of delete+insert!
             format(out, "fn ", tbl, "_apply_wal_op(t: ", tbl, "Table&, ", v_params[..],
                    ", op: u8, table_id: u8, lsn: u64, key: const u8[:], val: const u8[:]) -> bool {\n");
             format(out, "    if table_id != ", tbl, "_TABLE_ID { return true; }\n");
             out.append("    let pk, ok_pk = gfork_records::wal_decode_pk_key(key);\n");
             out.append("    if !ok_pk { return false; }\n");
             format(out, "    let old_row = ", tbl, "_by_pk(t, pk);\n");
-            out.append("    if op == 2 {\n"); // OP_DEL
+            out.append("    if op == 2 {\n");
             out.append("        if old_row >= 0 {\n");
             format(out, "            ", tbl, "_dispatch_views_delete(", v_args[..], ", t, old_row, lsn);\n");
             format(out, "            let _ = ", tbl, "_delete(t, pk);\n");
             out.append("        }\n");
             out.append("        return true;\n");
             out.append("    }\n");
-            out.append("    if op != 1 { return true; }\n"); // Ignore non-PUT/DEL
+            out.append("    if op != 1 { return true; }\n");
             out.append("    let raw, ok_unw = gfork_records::wal_unwrap_inline(val);\n");
             out.append("    if !ok_unw { return false; }\n");
-            out.append("    if old_row >= 0 {\n");
-            format(out, "        ", tbl, "_dispatch_views_delete(", v_args[..], ", t, old_row, lsn);\n");
+            out.append("    if old_row < 0 {\n");
+            format(out, "        let nr, ok_ap = ", tbl, "_decode_wal_apply(t, raw, true, pk);\n");
+            out.append("        if !ok_ap || nr < 0 { return false; }\n");
+            format(out, "        ", tbl, "_dispatch_views_insert(", v_args[..], ", t, nr, lsn);\n");
+            out.append("        return true;\n");
             out.append("    }\n");
+            // Snapshot watched view fields from `old_row` BEFORE mutating the table!
+            for j in 0..v_tbls.len {
+                if v_tbls[j] != tbl { continue; }
+                let vop = v_ops[j];
+                let vfld = v_flds[j];
+                let vgrp = v_grps[j];
+                let vgk = v_gkinds[j];
+                let vflt = v_flts[j];
+                let vwin = v_wins[j];
+                let vtf = v_tflds[j];
+                let need_v = vop == VIEW_OP_SUM || vop == VIEW_OP_AVG || vop == VIEW_OP_GROUP_SUM || vop == VIEW_OP_GROUP_AVG;
+                if vflt.valid {
+                    format(out, "    let _of_", j, ": bool = t.hot[old_row].", vflt.fld, " ", vflt.op, " ", vflt.lit, ";\n");
+                }
+                if need_v {
+                    format(out, "    let _ov_", j, ": i64 = t.hot[old_row].", vfld, ";\n");
+                }
+                if vwin > 0 {
+                    format(out, "    let _ot_", j, ": i64 = t.hot[old_row].", vtf, ";\n");
+                } else if vgk == 1 {
+                    format(out, "    let _og_", j, ": i64 = t.hot[old_row].", vgrp, ";\n");
+                } else if vgk == 2 {
+                    ct_emit_str_key_build(out, pool, fds[..], owner, tbl, vgrp, "t", "old_row", str("_ok_", j)[..]);
+                }
+            }
             format(out, "    let nr, ok_ap = ", tbl, "_decode_wal_apply(t, raw, true, pk);\n");
-            out.append("    if !ok_ap || nr < 0 {\n");
-            out.append("        if old_row >= 0 { ");
-            format(out, tbl, "_dispatch_views_insert(", v_args[..], ", t, old_row, lsn); }\n");
-            out.append("        return false;\n");
-            out.append("    }\n");
-            format(out, "    ", tbl, "_dispatch_views_insert(", v_args[..], ", t, nr, lsn);\n");
+            out.append("    if !ok_ap || nr < 0 { return false; }\n");
+            for j in 0..v_tbls.len {
+                if v_tbls[j] != tbl { continue; }
+                let vn = v_names[j];
+                let vop = v_ops[j];
+                let vfld = v_flds[j];
+                let vgrp = v_grps[j];
+                let vgk = v_gkinds[j];
+                let vflt = v_flts[j];
+                let vwin = v_wins[j];
+                let vtf = v_tflds[j];
+                out.append("    {\n");
+                if vflt.valid {
+                    format(out, "        let _of = _of_", j, ";\n");
+                    format(out, "        let _nf = t.hot[nr].", vflt.fld, " ", vflt.op, " ", vflt.lit, ";\n");
+                } else {
+                    out.append("        let _of = true;\n        let _nf = true;\n");
+                }
+                if vwin > 0 {
+                    format(out, "        let _ot = _ot_", j, ";\n        let _nt = t.hot[nr].", vtf, ";\n");
+                    if vop == VIEW_OP_COUNT {
+                        out.append("        if _of == _nf && (!_of || _ot == _nt) {\n");
+                        format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { let _ = gfork_views::window_apply_delta(v_", vn, ".inner, _ot, -1, -1, lsn); }\n");
+                        format(out, "            if _nf { let _ = gfork_views::window_apply_delta(v_", vn, ".inner, _nt, 1, 1, lsn); }\n");
+                        out.append("        }\n");
+                    } else {
+                        format(out, "        let _ov = _ov_", j, ";\n        let _nv = t.hot[nr].", vfld, ";\n");
+                        out.append("        if _of == _nf && (!_of || (_ot == _nt && _ov == _nv)) {\n");
+                        format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                        out.append("        } else if _of && _nf && _ot == _nt {\n");
+                        format(out, "            let _ = gfork_views::window_apply_delta(v_", vn, ".inner, _nt, 0, _nv - _ov, lsn);\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { let _ = gfork_views::window_apply_delta(v_", vn, ".inner, _ot, -1, -_ov, lsn); }\n");
+                        format(out, "            if _nf { let _ = gfork_views::window_apply_delta(v_", vn, ".inner, _nt, 1, _nv, lsn); }\n");
+                        out.append("        }\n");
+                    }
+                } else if vop == VIEW_OP_COUNT {
+                    out.append("        if _of == _nf {\n");
+                    format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                    out.append("        } else if _nf {\n");
+                    format(out, "            gfork_views::scalar_apply_delta(v_", vn, ".inner, 1, 1, lsn);\n");
+                    out.append("        } else {\n");
+                    format(out, "            gfork_views::scalar_apply_delta(v_", vn, ".inner, -1, -1, lsn);\n");
+                    out.append("        }\n");
+                } else if vop == VIEW_OP_SUM || vop == VIEW_OP_AVG {
+                    format(out, "        let _ov = _ov_", j, ";\n        let _nv = t.hot[nr].", vfld, ";\n");
+                    out.append("        if _of == _nf && (!_of || _ov == _nv) {\n");
+                    format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                    out.append("        } else if _of && _nf {\n");
+                    format(out, "            gfork_views::scalar_apply_delta(v_", vn, ".inner, 0, _nv - _ov, lsn);\n");
+                    out.append("        } else if _nf {\n");
+                    format(out, "            gfork_views::scalar_apply_delta(v_", vn, ".inner, 1, _nv, lsn);\n");
+                    out.append("        } else {\n");
+                    format(out, "            gfork_views::scalar_apply_delta(v_", vn, ".inner, -1, -_ov, lsn);\n");
+                    out.append("        }\n");
+                } else if vgk == 1 {
+                    format(out, "        let _og = _og_", j, ";\n        let _ng = t.hot[nr].", vgrp, ";\n");
+                    if vop == VIEW_OP_GROUP_COUNT {
+                        out.append("        if _of == _nf && (!_of || _og == _ng) {\n");
+                        format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { gfork_views::group_apply_delta(v_", vn, ".inner, _og, -1, -1, lsn); }\n");
+                        format(out, "            if _nf { gfork_views::group_apply_delta(v_", vn, ".inner, _ng, 1, 1, lsn); }\n");
+                        out.append("        }\n");
+                    } else {
+                        format(out, "        let _ov = _ov_", j, ";\n        let _nv = t.hot[nr].", vfld, ";\n");
+                        out.append("        if _of == _nf && (!_of || (_og == _ng && _ov == _nv)) {\n");
+                        format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                        out.append("        } else if _of && _nf && _og == _ng {\n");
+                        format(out, "            gfork_views::group_apply_delta(v_", vn, ".inner, _ng, 0, _nv - _ov, lsn);\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { gfork_views::group_apply_delta(v_", vn, ".inner, _og, -1, -_ov, lsn); }\n");
+                        format(out, "            if _nf { gfork_views::group_apply_delta(v_", vn, ".inner, _ng, 1, _nv, lsn); }\n");
+                        out.append("        }\n");
+                    }
+                } else {
+                    ct_emit_str_key_build(out, pool, fds[..], owner, tbl, vgrp, "t", "nr", "_nk");
+                    if vop == VIEW_OP_GROUP_COUNT {
+                        format(out, "        if _of == _nf && (!_of || _ok_", j, "[..] == _nk[..]) {\n");
+                        format(out, "            if lsn > v_", vn, ".lsn { v_", vn, ".lsn = lsn; }\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { gfork_views::str_group_apply_fields(v_", vn, ".live_keys, v_", vn, ".total_rows, v_", vn, ".lsn, v_", vn, ".arena, v_", vn, ".idx, v_", vn, ".buckets, _ok_", j, "[..], -1, -1, lsn); }\n");
+                        format(out, "            if _nf { gfork_views::str_group_apply_fields(v_", vn, ".live_keys, v_", vn, ".total_rows, v_", vn, ".lsn, v_", vn, ".arena, v_", vn, ".idx, v_", vn, ".buckets, _nk[..], 1, 1, lsn); }\n");
+                        out.append("        }\n");
+                    } else {
+                        format(out, "        let _ov = _ov_", j, ";\n        let _nv = t.hot[nr].", vfld, ";\n");
+                        format(out, "        if _of == _nf && (!_of || (_ok_", j, "[..] == _nk[..] && _ov == _nv)) {\n");
+                        format(out, "            if lsn > v_", vn, ".lsn { v_", vn, ".lsn = lsn; }\n");
+                        format(out, "        } else if _of && _nf && _ok_", j, "[..] == _nk[..] {\n");
+                        format(out, "            gfork_views::str_group_apply_fields(v_", vn, ".live_keys, v_", vn, ".total_rows, v_", vn, ".lsn, v_", vn, ".arena, v_", vn, ".idx, v_", vn, ".buckets, _nk[..], 0, _nv - _ov, lsn);\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { gfork_views::str_group_apply_fields(v_", vn, ".live_keys, v_", vn, ".total_rows, v_", vn, ".lsn, v_", vn, ".arena, v_", vn, ".idx, v_", vn, ".buckets, _ok_", j, "[..], -1, -_ov, lsn); }\n");
+                        format(out, "            if _nf { gfork_views::str_group_apply_fields(v_", vn, ".live_keys, v_", vn, ".total_rows, v_", vn, ".lsn, v_", vn, ".arena, v_", vn, ".idx, v_", vn, ".buckets, _nk[..], 1, _nv, lsn); }\n");
+                        out.append("        }\n");
+                    }
+                }
+                out.append("    }\n");
+            }
             out.append("    return true;\n}\n");
         }
     }
@@ -1403,6 +1543,11 @@ fn check_views() {
                 continue;
             }
         }
-        ct_badge_sym(owner, str("@dbsp(", op_s, " on ", tbl, ")")[..]);
+        var watched: i64 = 0;
+        if need_fld { watched += 1; }
+        if need_grp { watched += 1; }
+        if has_flt { watched += 1; }
+        if has_tfld { watched += 1; }
+        ct_badge_sym(owner, str("@dbsp(", op_s, " on ", tbl, ", watched=", watched, ")")[..]);
     }
 }
