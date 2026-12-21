@@ -1,5 +1,8 @@
 # GPU Portability, Hybrid CPU+GPU Compute & Multi-Device Scalability for Gfork
 
+> [!NOTE]
+> **Implementation Feedback (`HEAD 8ee2abb8`, 2026-12-21)**: Zero-SDK CUDA + Vulkan (`packages/vk_rt/`) + UMA `gpu_hybrid` `WorkDeque` + SMEM Top-K/GroupBy/4b-LUT + `dual_gpu_filter_sum_u32` all shipped (`36C`, `43B`). Follow-up bare-metal audit ([`research_distributed_compute_and_demos.md`](research_distributed_compute_and_demos.md), **`CP-147`**) uncovered 3 multi-GPU/overlap ceilings: (1) `gpu::upload_slice:1057` calls `stream_sync` synchronously & `vk_rt.c:918` blocks in `vkWaitForFences` on 1 staging buffer; (2) `dual_gpu_filter_sum_u32:757-879` reloads PTX/SPIR-V & reallocs 8 VRAM buffers per call with static `split_pct_a`; (3) `runtime_os.h:3820` lacks NUMA-local allocation. Scheduled cleanly into **`44D`** (dual-stream N-GPU `WorkDeque` + CUDA P2P / Vulkan async transfer queue beside compressed NVMe→GPU SMEM) and **`47A`** (`os::alloc_huge_numa`).
+
 > **Date**: 2026-12-15 *(Trio + Pragmatic Balance Judge Converged Blueprint)*  
 > **Status**: Post-Phase-34 Research & Architecture Blueprint (feeds **Stage 35B**, **Stage 36C**, and demand-gated **Post-36** packages; builds beyond [research_gpu_vx_bend2_mojo.md](research_gpu_vx_bend2_mojo.md))  
 > **Live Reference**: [docs/gfork_gpu.md](../gfork_gpu.md) · [docs/benchmarks.md §5](../benchmarks.md#5-verified-gpu-compute--live-gtx-1050-ti-sm_61-benchgpureadmemd) · [docs/design/gpu_stream.tla](gpu_stream.tla)

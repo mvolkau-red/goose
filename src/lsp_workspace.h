@@ -546,6 +546,7 @@ struct Workspace {
         if (where.fileidx != fileidx) where = DiagLoc { fileidx, 1, 0, 0, 0 };
         WriteRangeOf(j, where, files[(size_t)fileidx].text);
         j.Member("severity", (int64_t)(d.warning ? 2 : 1));
+        if (!d.code.empty()) j.Member("code", d.code);
         j.Member("source", "goose");
         // The related lines at no known place stay part of the message.
         auto message = d.message;

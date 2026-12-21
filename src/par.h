@@ -222,7 +222,7 @@ struct ParCheck {
         if (c->builtin >= 0) {
             switch (c->builtin) {
                 case B_ASSERT: case B_ABORT: case B_LEN: case B_CAP: case B_DEFAULT: case B_TUPLE_CTOR: case B_COPY:
-                case B_INDEX_OF: case B_RANGE_INDEX: case B_BYTES_OF: case B_RAW_SLICE: case B_REQUIRE_STATIC: case B_HARDWARE_THREADS:
+                case B_INDEX_OF: case B_RANGE_INDEX: case B_BYTES_OF: case B_RAW_SLICE: case B_RAW_SLICE_MUT: case B_REQUIRE_STATIC: case B_HARDWARE_THREADS:
                 case B_FILE: case B_LINE: case B_FUNC: case B_PREFETCH_READ: case B_PREFETCH_WRITE:
                 case B_LIKELY: case B_UNLIKELY: case B_SELECT: case B_CT_MASK: case B_CT_SELECT: case B_CPU_PAUSE:
                     return "";
@@ -428,7 +428,23 @@ struct ParCheck {
                     return;
                 }
         }
-        if (!simd) ast.parwrites[sp] = elems;
+        if (!simd) {
+            ast.parwrites[sp] = elems;
+            auto can_restrict = [&](VarDef *v) -> bool {
+                if (!v || v->isglobal || !v->type) return false;
+                for (size_t i = 0; env && i < env->params.size(); i++) {
+                    if (env->params[i] == v) {
+                        if (i >= env->roots.size()) return false;
+                        auto &r = env->roots[i];
+                        return r.exact && r.cls > 0 && r.depthkey != 0 && !r.unknown;
+                    }
+                }
+                return v->type->kind == TY_ARRAY;
+            };
+            auto &pr = ast.parrestrict[sp];
+            for (auto w : written) if (can_restrict(w)) pr.insert(w);
+            for (auto &[r, at] : arrays) if (can_restrict(r)) pr.insert(r);
+        }
     }
 
     // Phase 28B/28C: GPU kernel admission — race-free disjoint writes, allowed scalar/SoA

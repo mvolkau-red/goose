@@ -6,7 +6,7 @@
 //        with minimum subproof arity enforced per kind (`slice >= 3`, `index*`/`pop_n`/`gpu_atomic >= 2`, etc.).
 //      - `"shortest_path"`: exact 128-bit sum of chained non-negative edges `src -> ... -> dst` is `<= bound`.
 //      - `"neg_cycle"`: exact 128-bit sum of closed non-negative cycle `v0 -> ... -> v0` is `< 0`.
-//      - `"cond_proved"`: permitted ONLY for `"assert"` / `"requires"` claims.
+//      - `"cond_proved"`: unconditionally forbidden (`CP-025`, fail-closed).
 //   3. Z3 Unsat-Core Claim Certificates (`claims.z3`):
 //      - Valid kind, 64-hex BLAKE3 `smt_hash`, strictly sorted `core` IDs in `[-1, pc_total)`.
 //
@@ -60,9 +60,10 @@ pure fn min_subproofs_for_bce_kind(k: const u8[:]) -> i64 {
 }
 
 struct Edge {
-    u: i64,
-    v: i64,
-    w: i64,
+    u:    i64,
+    v:    i64,
+    w:    i64,
+    prov: i64,
 }
 
 struct VerifyStats {
@@ -120,17 +121,18 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
             } else {
                 has_edges = true;
                 json::each_element(r) {
-                    var e = Edge { u: -1, v: -1, w: 0 };
+                    var e = Edge { u: -1, v: -1, w: 0, prov: 0 };
                     var idx: i64 = 0;
                     json::each_element(r) {
                         let v = json::read_int(r);
                         if idx == 0 { e.u = v; }
                         else if idx == 1 { e.v = v; }
                         else if idx == 2 { e.w = v; }
+                        else if idx == 3 { e.prov = v; }
                         idx += 1;
                     };
-                    if idx != 3 || e.u < 0 || e.v < 0 {
-                        fail_msg(st, errors, str(ctx, ": malformed or negative-vertex edge tuple"));
+                    if idx != 4 || e.u < 0 || e.v < 0 || e.prov < 1 || e.prov > 8 {
+                        fail_msg(st, errors, str(ctx, ": malformed edge tuple (expected 4-tuple [u,v,w,prov] with prov in 1..8)"));
                     } else {
                         edges.push(e);
                     }
@@ -143,6 +145,7 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
     st.bce_subproofs += 1;
 
     if kind[..] == "cond_proved" {
+        fail_msg(st, errors, str(ctx, ": 0-edge cond_proved fallback is forbidden (`CP-025`)"));
         return true;
     }
     if kind[..] == "shortest_path" {
@@ -269,6 +272,10 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
     var has_verdict = false;
     var spec_lock: u8[>..] = [];
     var has_spec_lock = false;
+    var has_bounds = false;
+    var bounds_bce_elided: i64 = -1;
+    var bounds_idx_elided: i64 = 0;
+    var bounds_slice_elided: i64 = 0;
     var has_z3 = false;
     var has_bce = false;
     json::each_member_decoded(r) { key =>
@@ -278,6 +285,14 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
         } else if key == "spec_lock_blake3" {
             read_str_into(r, spec_lock, scratch);
             has_spec_lock = true;
+        } else if key == "bounds" {
+            has_bounds = true;
+            json::each_member_decoded(r) { bk =>
+                if bk == "bce_elided" { bounds_bce_elided = json::read_int(r); }
+                else if bk == "index_elided" { bounds_idx_elided = json::read_int(r); }
+                else if bk == "slice_elided" { bounds_slice_elided = json::read_int(r); }
+                else { json::skip(r); }
+            };
         } else if key == "claims" {
             st.has_claims = true;
             json::each_member_decoded(r) { ck =>
@@ -296,7 +311,6 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                         var bfn: u8[>..] = [];
                         var bline: i64 = 0;
                         var nsub: i64 = 0;
-                        var cond_proved_cnt: i64 = 0;
                         json::each_member_decoded(r) { bk =>
                             if bk == "kind" { read_str_into(r, bkind, scratch); }
                             else if bk == "fn" { read_str_into(r, bfn, scratch); }
@@ -304,9 +318,7 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                             else if bk == "subproofs" {
                                 json::each_element(r) {
                                     let ctx = str("bce[", bi, "](", bfn[..], ":", bline, ")[", nsub, "]");
-                                    if verify_bce_subproof(r, st, errors, scratch, ctx[..]) {
-                                        cond_proved_cnt += 1;
-                                    }
+                                    let _ = verify_bce_subproof(r, st, errors, scratch, ctx[..]);
                                     nsub += 1;
                                 };
                             } else { json::skip(r); }
@@ -317,9 +329,6 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                             fail_msg(st, errors, str("bce[", bi, "]: unknown BCE claim kind `", bkind[..], "`"));
                         } else if nsub < min_sub {
                             fail_msg(st, errors, str("bce[", bi, "](", bkind[..], "): expected >= ", min_sub, " subproofs, got ", nsub));
-                        }
-                        if cond_proved_cnt > 0 && bkind[..] != "assert" && bkind[..] != "requires" {
-                            fail_msg(st, errors, str("bce[", bi, "](", bkind[..], "): cond_proved not permitted for bounds claim"));
                         }
                         bi += 1;
                     };
@@ -342,6 +351,17 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
     }
     if !st.has_claims || !has_z3 || !has_bce {
         fail_msg(st, errors, "VerdictManifest missing `claims.{z3,bce}` (run with --verdict=claims or --verdict=full)");
+    }
+    if has_bounds {
+        if bounds_bce_elided >= 0 {
+            if st.bce_claims != bounds_bce_elided {
+                fail_msg(st, errors, str("BCE claim count mismatch: claims.bce.len=", st.bce_claims,
+                                         " != bounds.bce_elided=", bounds_bce_elided));
+            }
+        } else if st.bce_claims == 0 && (bounds_idx_elided > 0 || bounds_slice_elided > 0) {
+            fail_msg(st, errors, str("missing BCE claims: bounds elided ", bounds_idx_elided + bounds_slice_elided,
+                                     " checks but claims.bce is empty"));
+        }
     }
     return st.failures == 0;
 }

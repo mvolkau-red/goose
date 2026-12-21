@@ -61,7 +61,8 @@ int RunQueryValidity(Ast &ast, const string &fn_pat, const string &sources_csv,
                      const string &invalidators_csv, const string &fmt, FILE *out);
 int RunQueryEffects(Ast &ast, const Purity &purity,
                     const string &fn_pat, const string &req_csv,
-                    const string &fmt, FILE *out);
+                    const string &fmt, FILE *out, bool assumptions = false);
+int RunQueryGoals(Ast &ast, const string &fmt, FILE *out);
 int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FILE *out);
 
 struct UnslopConfig {

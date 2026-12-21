@@ -133,7 +133,7 @@ struct BCE {
     Ast &ast;
 
     // Reporting: totals plus per-source-line outcomes for --bce-test and --bce-hot.
-    int idxelided = 0, idxtotal = 0, slelided = 0, sltotal = 0, assertelided = 0;
+    int idxelided = 0, idxtotal = 0, slelided = 0, sltotal = 0, popelided = 0, assertelided = 0;
     int opt_limit = -1, opt_used_local = 0;
     int *opt_used = nullptr;
     bool TakeOpt() {
@@ -893,10 +893,26 @@ struct BCE {
         return d != INF && d <= c;
     }
     void RecordClaim(const char *kind, Line l, const vector<tuple<Base, Base, int64_t>> &qs, Node *cond = nullptr);
+    // `CP-027` Principle #9 hooks (implemented in Gfork-only `src/bce_claims.h`):
+    void JudgeNochkBinary(Binary *b);
+    void JudgeNochkCast(AsCast *ac);
+    Term ExtOpTerm(Binary *b);
+    // `CP-025` O(path_len) cached proof snapshot from `DistsFrom` (active only when `claims != nullptr`):
+    struct ProofCache {
+        Base src {};
+        vector<Base> nodes;
+        vector<BceWitnessEdge> edges;
+        vector<int64_t> dist;
+        vector<int> prev_edge;
+        vector<Fact> facts_snap;
+        size_t ixpid_sz = 0, tmplen_sz = 0, tmpival_sz = 0, lelen_sz = 0;
+        int cyc_v = -1;
+        bool valid = false;
+    } proof_cache;
 
     // The smallest c for which `l <= r + c` is provable, INF when nothing is.
     int64_t Dist(Base l, Base r) {
-        if (l == r) return 0;
+        if (l == r) { proof_cache.valid = false; return 0; }
         return DistsFrom(l, span(&r, 1))[0];
     }
 
@@ -932,37 +948,37 @@ struct BCE {
             for (size_t i = 0; i < nodes.size(); i++) if (nodes[i] == b) return (int)i;
             return -1;
         };
-        struct Edge { int a, b; int64_t w; };
+        struct Edge { int a, b; int64_t w; uint8_t prov; };
         small_vector<Edge, 32> edges;
-        for (auto &f : flow.facts) edges.push_back({ idx(f.l), idx(f.r), f.c });
+        for (auto &f : flow.facts) edges.push_back({ idx(f.l), idx(f.r), f.c, 1 });
         for (size_t i = 0; i < nodes.size(); i++) {
             auto &b = nodes[i];
             if (b.kind == BK_LEN) {
-                edges.push_back({ 0, (int)i, 0 });         // 0 <= len.
+                edges.push_back({ 0, (int)i, 0, 2 });         // 0 <= len.
                 // len <= 2^48 (§10.4), or a limited array's capacity.
                 auto cap = places[b.id].cap;
-                edges.push_back({ (int)i, 0, cap >= 0 && cap < LENMAX ? cap : LENMAX });
+                edges.push_back({ (int)i, 0, cap >= 0 && cap < LENMAX ? cap : LENMAX, 3 });
             } else if (b.kind == BK_TMP) {
                 auto it = tmpival.find(b.id);
                 if (it != tmpival.end()) {
-                    edges.push_back({ 0, (int)i, SatSub(0, it->second.first) });
-                    edges.push_back({ (int)i, 0, it->second.second });
+                    edges.push_back({ 0, (int)i, SatSub(0, it->second.first), 4 });
+                    edges.push_back({ (int)i, 0, it->second.second, 4 });
                 }
             } else if (b.kind == BK_VAR) {
                 auto v = varof[b.id];
                 auto t = v->type;
                 if (t && t->kind == TY_INT && IntBits(t->intstorage) < 64) {
                     auto [lo, hi] = IntRange(t->intstorage);
-                    edges.push_back({ 0, (int)i, -lo });
-                    edges.push_back({ (int)i, 0, hi });
+                    edges.push_back({ 0, (int)i, -lo, 5 });
+                    edges.push_back({ (int)i, 0, hi, 5 });
                 }
-                if (Ge0(v)) edges.push_back({ 0, (int)i, 0 });
+                if (Ge0(v)) edges.push_back({ 0, (int)i, 0, 6 });
                 if (IsIndexT(t)) {
-                    edges.push_back({ 0, (int)i, 0 });   // Unsigned, u64 too.
+                    edges.push_back({ 0, (int)i, 0, 7 });   // Unsigned, u64 too.
                     auto at = t->ix->arr ? t->ix->arr->type : nullptr;
                     if (at && IsArrayKind(at, A_FIXED) && at->arr->size >= 0) {
                         auto upper = at->arr->size + (t->ix->upto ? 0 : -1);
-                        if (upper >= 0) edges.push_back({ (int)i, 0, std::min(upper, LENMAX) });
+                        if (upper >= 0) edges.push_back({ (int)i, 0, std::min(upper, LENMAX), 7 });
                     }
                 }
                 auto it = lelen.find(v);
@@ -970,7 +986,7 @@ struct BCE {
                     for (auto [pid, c] : it->second) {
                         if (!LeLenHolds(b, v, pid)) continue;
                         auto li = idx(LenBase(pid));
-                        if (li >= 0) edges.push_back({ (int)i, li, c });
+                        if (li >= 0) edges.push_back({ (int)i, li, c, 8 });
                     }
             }
         }
@@ -980,20 +996,48 @@ struct BCE {
                 auto [pid, slack] = IndexBoundOf(nodes[i]);
                 if (pid < 0) continue;
                 auto li = idx(LenBase(pid));
-                if (li >= 0) edges.push_back({ (int)i, li, slack });
+                if (li >= 0) edges.push_back({ (int)i, li, slack, 7 });
             }
         small_vector<int64_t, 16> dist;
         dist.resize(nodes.size(), INF);
         dist[idx(l)] = 0;
+        const bool track_prev = claims && !rev;
+        small_vector<int, 16> prev_e;
+        if (track_prev) prev_e.resize(nodes.size(), -1);
+        int cyc_v = -1;
         for (size_t round = 0; round < nodes.size(); round++) {
             auto changed = false;
-            for (auto &e : edges) {
+            for (int ei = 0; ei < (int)edges.size(); ei++) {
+                auto &e = edges[ei];
                 auto a = rev ? e.b : e.a, b = rev ? e.a : e.b;
                 if (dist[a] == INF) continue;
                 auto nd = SatAdd(dist[a], e.w);
-                if (nd < dist[b]) { dist[b] = nd; changed = true; }
+                if (nd < dist[b]) {
+                    dist[b] = nd;
+                    if (track_prev) {
+                        prev_e[b] = ei;
+                        if (round + 1 == nodes.size()) cyc_v = b;
+                    }
+                    changed = true;
+                }
             }
             if (!changed) break;
+        }
+        if (track_prev) {
+            proof_cache.valid = true;
+            proof_cache.src = l;
+            proof_cache.nodes.assign(nodes.begin(), nodes.end());
+            proof_cache.edges.clear();
+            proof_cache.edges.reserve(edges.size());
+            for (auto &e : edges) proof_cache.edges.push_back({ e.a, e.b, e.w, e.prov });
+            proof_cache.dist.assign(dist.begin(), dist.end());
+            proof_cache.prev_edge.assign(prev_e.begin(), prev_e.end());
+            proof_cache.facts_snap = flow.facts;
+            proof_cache.ixpid_sz = ixpid.size();
+            proof_cache.tmplen_sz = tmplen.size();
+            proof_cache.tmpival_sz = tmpival.size();
+            proof_cache.lelen_sz = lelen.size();
+            proof_cache.cyc_v = cyc_v;
         }
         small_vector<int64_t, 4> r;
         for (auto &b : to) r.push_back(dist[idx(b)]);
@@ -1309,7 +1353,7 @@ struct BCE {
         auto t = OpType(b);
         if (!MachineInt(t)) return {};
         auto kt = TermOf(b->right);
-        if (!kt.ok || kt.b.kind != BK_ZERO) return {};
+        if (!kt.ok || kt.b.kind != BK_ZERO) return ExtOpTerm(b);
         auto k = kt.off & (IntBits(t->intstorage) - 1);
         if (k >= 60) return {};
         auto xt = TermOf(b->left);
@@ -1403,6 +1447,8 @@ struct BCE {
             return Derived(n, [&] { return ShlTerm(b); });
         if (auto b = Is<Binary>(n); b && (b->op == T_MOD || b->op == T_BITAND))
             return Derived(n, [&] { return RangedOpTerm(b); });
+        if (auto b = Is<Binary>(n); b && b->op == T_BITOR)
+            return Derived(n, [&] { return ExtOpTerm(b); });
         if (auto b = Is<Binary>(n); b && (b->op == T_DIV || b->op == T_SHR))
             return Derived(n, [&] { return QuotTerm(b); });
         if (auto ac = Is<AsCast>(n))
@@ -4632,6 +4678,7 @@ GOOSE_IMPL bool Binary::BceWalk(BCE &b) {
     if (b.mode != BCE::M_KILLS && b.nextgen != gen)
         b.effectfulterms.insert(this);
     if (op == T_DIV || op == T_MOD || op == T_SHR) b.JudgeUnsigned(this);
+    if (b.mode == BCE::M_JUDGE && !b.probing) b.JudgeNochkBinary(this);
     return true;
 }
 
@@ -4654,6 +4701,7 @@ GOOSE_IMPL bool Index::BceWalk(BCE &b) {
 GOOSE_IMPL bool AsCast::BceWalk(BCE &b) {
     b.Walk(child);
     if (totype && totype->ix) b.JudgeIndexCast(this);
+    if (b.mode == BCE::M_JUDGE && !b.probing) b.JudgeNochkCast(this);
     return true;
 }
 
@@ -4885,6 +4933,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                 if (b.mode == BCE::M_JUDGE && lt.ok &&
                     b.Query(BCE::Zero(), lt.b, BCE::SatSub(lt.off, 1)) && b.TakeOpt()) {
                     nobc = true;
+                    b.popelided++;
                     if (b.claims) b.RecordClaim("pop", line, {{BCE::Zero(), lt.b, BCE::SatSub(lt.off, 1)}});
                 }
                 else if (b.mode == BCE::M_JUDGE && !nobc)
@@ -4906,6 +4955,7 @@ GOOSE_IMPL bool Call::BceWalk(BCE &b) {
                     b.Query(BCE::Zero(), nt.b, nt.off) &&
                     b.Query(nt.b, lt.b, BCE::SatSub(lt.off, nt.off)) && b.TakeOpt()) {
                     nobc = true;
+                    b.popelided++;
                     if (b.claims) b.RecordClaim("pop_n", line, {{BCE::Zero(), nt.b, nt.off}, {nt.b, lt.b, BCE::SatSub(lt.off, nt.off)}});
                 }
                 else if (b.mode == BCE::M_JUDGE && !nobc)

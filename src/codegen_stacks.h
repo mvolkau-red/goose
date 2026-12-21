@@ -85,9 +85,13 @@ GOOSE_IMPL vector<FnSpec *> CodeGen::MainRoots() {
     auto mainsf = ast.MainFunction();
     if (mainsf && !mainsf->specs.empty() && sinfo.count(mainsf->specs[0]))
         roots.push_back(mainsf->specs[0]);
-    for (auto sf : ast.functions)
-        if (sf->isexport && sf->specs.size() == 1 && sinfo.count(sf->specs[0]))
+    for (auto sf : ast.functions) {
+        if (!sf->isexport) continue;
+        bool vo = false;
+        for (auto &n : sf->notes) if (n.name == "verify_only") { vo = true; break; }
+        if (!vo && sf->specs.size() == 1 && sinfo.count(sf->specs[0]))
             roots.push_back(sf->specs[0]);
+    }
     return roots;
 }
 

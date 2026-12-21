@@ -75,6 +75,7 @@ struct BceHotCheck {
 struct BceWitnessEdge {
     int from = 0, to = 0;
     int64_t w = 0;
+    uint8_t prov = 1;  // `CP-025`: 1=fact, 2=len_ge0, 3=len_cap, 4=tmp_ival, 5=int_range, 6=ge0, 7=index_bound, 8=lelen
 };
 
 struct BceSubProof {
@@ -108,6 +109,7 @@ struct BceSummary {
     vector<BceCheckfreeFail> checkfreefails;  // Step 42-0 (G3): deferred for post-Z3 checkfree discharge
     int idxelided = 0, idxtotal = 0;
     int slelided = 0, sltotal = 0;
+    int popelided = 0, assertelided = 0;
     int annotation_fails = 0;
 };
 
@@ -134,6 +136,7 @@ struct Z3RunConfig {
     bool z3_stats = false;
     unsigned z3_quake = 0;
     string spec_lock_expected;
+    string dump_smt_dir;        // `CP-141`: --dump-smt=<dir> (empty = disabled, 0 ns)
     struct ExtraVerdictItem {
         string rule;
         string level;

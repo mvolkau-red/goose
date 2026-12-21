@@ -4,9 +4,11 @@
 and develops on branch `fork` ([PR #1](https://github.com/mvolkau-red/goose/pull/1)).
 For the current state, benchmark baselines, and agent handover, see [HANDOVER.md](../HANDOVER.md)
 and the [gfork skill](../.agents/skills/gfork/SKILL.md).
-For the living **Feature Coherence & Keyword Minimization Matrix** across all current and planned
-features, see [docs/design/feature_coherence.md](design/feature_coherence.md). Complete phase
-roadmaps live in [docs/design/followup_plan_phases22_plus.md](design/followup_plan_phases22_plus.md);
+For the authoritative **Gfork-vs-Goose Syntax Delta, 95/5 One-Way Rules & Live DX Gap Matrix**,
+see [docs/gfork_syntax_and_dx.md](gfork_syntax_and_dx.md) *(superseding the archived Phase-21
+[docs/design/feature_coherence.md](design/feature_coherence.md))*. Complete phase roadmaps live in
+[docs/design/future_plan_phases37_plus.md](design/future_plan_phases37_plus.md) &
+[docs/design/future_plan_phases46_plus.md](design/future_plan_phases46_plus.md);
 earlier design notes and known gaps are in [docs/design/report_fork.md](design/report_fork.md) and
 [docs/design/deficiencies.md](design/deficiencies.md). Compile-time cost is measured with
 `bench/compile_cost.goose`.
@@ -32,10 +34,11 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
   script cache (`--cache` / `--no-cache`, automatic for `#!` scripts: ~3 ms warm startup with
   automatic `.deps` invalidation).
 
-**Metaprogramming & Embedded DSLs (0 new reserved keywords)**
-- Unified `@note` / `@note(...)` metadata on top-level declarations and struct/variant fields,
-  exposed to `#run` via `comptime.decl_notes()` (`DT_NOTE`), and preserved by `--dump` / `--roundtrip`.
-- Batched, content-cached `@const_check` on `pure fn` (runs compile-time checks on constant calls
+**Metaprogramming & Embedded DSLs (0 new reserved keywords, strict 4-sigil `#`/`@`/`$`/`const` split)**
+- Unified `#note` / `#!note` (comptime/codegen) & `@note` / `@!note` (verification/specs ONLY) metadata on
+  top-level declarations and struct/variant fields, exposed to `#run` via `comptime.decl_notes()` (`DT_NOTE`),
+  and preserved by `--dump` / `--roundtrip`.
+- Batched, content-cached `#const_check` on `pure fn` (runs compile-time checks on constant calls
   and `<ns>::check_segments` for `from_interpolation`), deterministic `--comptime-steps N` step
   budget (loops + function entries), `comptime.gensym(prefix)`, and `#run` with threads/`par for`
   enabled on TinyCC JIT.
@@ -66,7 +69,7 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
   sealed capability handles, `#import_dir`, contextual `expect` / `@expect pure fn` (`--expects`),
   `goose sim` + `stdlib/sim.goose` (baton scheduler, virtual clock, SplitMix64 RNG, fault injection,
   V4 check fire counters, `sim::sometimes`, P-style `monitor_expect`, `--verify-tla`),
-  `stdlib/linearizability.goose` (Wing–Gong / Porcupine checker), and `tools/tla/` (`tlc.goose` with
+  `stdlib/linearize.goose` (Wing–Gong / Porcupine checker), and `tools/tla/` (`tlc.goose` with
   persistent `mput`/`mget` sharded parallel BFS, 16-state-ahead `prefetch_read` MLP in `drain()`,
   `ModelValue`, `Sequences`, `Bags`, `FiniteSets!IsFiniteSet`, `TLC!{:>, @@, Permutations, SortSeq, Print, PrintT, Assert, RandomElement}`,
   floor `\div`, Euclidean `%`, `^`, `Int`, parameterized `LET`, multi-binder functions, tuple destructuring,
@@ -382,6 +385,6 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
 
 ## Next
 
-Phases 0–42 are **100% COMPLETE** on `fork` (synced with upstream `origin/master` `be0d98b2`, 0 new reserved keywords, `docs/agents.md` `101/110`). See:
-- [Phases 37–45+ Roadmap](design/future_plan_phases37_plus.md) (next: **`Step 42-Ship`** → **`Step 43-0`** → **Phase 43** 12/12 production domain core `🟡 → ✅`)
-- [Current-State Benchmark Ledger](benchmarks.md) & [Live 98/2 Capability Matrix](gfork_capability_matrix.md)
+Phases 0 & 11–43 are **100% COMPLETE** on `fork` (synced with upstream `origin/master` `a051413d`, 0 new reserved keywords, `docs/agents.md` `101/110`). See:
+- [Phases 37–45 Roadmap](design/future_plan_phases37_plus.md) & [Phases 46–49+ Roadmap](design/future_plan_phases46_plus.md) (next: **`Step 44-0`** → **Phase 44** Verified ML Economy + Offline `goose tune`)
+- [Gfork Syntax & Live DX Gap Matrix](gfork_syntax_and_dx.md) · [Current-State Benchmark Ledger](benchmarks.md) · [Live 98/2 Capability Matrix](gfork_capability_matrix.md)

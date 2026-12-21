@@ -402,6 +402,7 @@ GOOSE_IMPL void CodeGen::ResetFnState() {
     cursors.clear();
     poolbases.clear();
     fvptr.clear();
+    erasedvars.clear();
     fnused.clear();
     fnnextsuffix.clear();
     nrvo.clear();
@@ -1259,6 +1260,9 @@ GOOSE_IMPL void CodeGen::EmitExports() {
     auto refusal = false;
     for (auto sf : ast.functions) {
         if (!sf->isexport) continue;
+        bool vo = false;
+        for (auto &n : sf->notes) if (n.name == "verify_only") { vo = true; break; }
+        if (vo) continue;
         if (sf->specs.size() != 1 || !sinfo.count(sf->specs[0]))
             Fail(sf->line, cat("export fn ", sf->name, " has no emitted specialization"));
         auto sp = sf->specs[0];

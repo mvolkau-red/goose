@@ -92,14 +92,18 @@ fn check_compile_fails(goose_exe: const u8[:], tmp_path: const u8[:], src: const
 }
 
 fn test_shared_page_kinds(s: test::Suite&) {
-    // 1. HUGE_ALLOC
+    // 1. SLAB_ALLOC (< 2 MiB) & HUGE_ALLOC (>= 2 MiB)
     var pb, pok = page_alloc<u8>(64);
     test::check(s, "sp_huge_alloc_ok", pok);
     let msg = "wave3a-huge-slab-payload";
     test::check(s, "sp_huge_write", page_write_bytes(pb, 0, msg));
     let sp_huge, fok = freeze_shared(pb);
     defer shared_release(sp_huge);
-    test::check(s, "sp_huge_freeze_ok", fok && shared_kind(sp_huge) == SP_HUGE_ALLOC);
+    test::check(s, "sp_huge_freeze_ok", fok && shared_kind(sp_huge) == SP_SLAB_ALLOC);
+    var pb2, pok2 = page_alloc<u8>(2 * 1024 * 1024);
+    let sp_big, fok2 = freeze_shared(pb2);
+    defer shared_release(sp_big);
+    test::check(s, "sp_2m_huge_alloc_ok", pok2 && fok2 && shared_kind(sp_big) == SP_HUGE_ALLOC);
     var got_huge: u8[>..] = [];
     with_shared_slice(sp_huge) { v =>
         if v.len >= msg.len { got_huge.append(v[0..msg.len]); }

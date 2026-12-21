@@ -3835,11 +3835,62 @@ GS_API uint8_t gs_os_pin_thread(int64_t core_id) {
 #endif
 }
 
+/* Stage 37A-2 / Wave 3A / Step 44-0 (`CP-137` + `CP-014b`): Unified linear zero-copy slab backing
+   `SharedPage<T>`. 64-byte cache-line-isolated atomic-refcounted descriptor dispatching teardown by
+   backing kind. Slabs `< 2 MiB` embed the 64B header inline ahead of the 64B-aligned payload
+   (`GS_SP_SLAB_ALLOC = 5`, 0 OS VM syscalls & 0 separate header alloc). */
+#define GS_HUGE_SLAB_THRESHOLD ((int64_t)(2 * 1024 * 1024))
+#define GS_SP_HUGE_ALLOC    0u
+#define GS_SP_MMAP_RO       1u
+#define GS_SP_STATIC_RODATA 2u
+#define GS_SP_IORING_PBUF   3u
+#define GS_SP_GPU_UMA       4u
+#define GS_SP_SLAB_ALLOC    5u
+
+typedef struct {
+    uint64_t ptr;
+    int64_t  bytes;
+    volatile uint64_t refs;
+    uint32_t kind;
+    uint32_t pad;
+    void    *raw_base;
+    uint64_t pad2[3];
+} gs_shared_page;
+_Static_assert(sizeof(gs_shared_page) <= 64, "gs_shared_page must fit in 64B slab header");
+
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
+static size_t gs_huge_cached_pg(void) {
+    static size_t cached = 0;
+    if (!cached) {
+        long ps = sysconf(_SC_PAGESIZE);
+        cached = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    }
+    return cached;
+}
+#endif
+
 GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
     if (bytes <= 0 || bytes > ((int64_t)1 << 40)) return 0;
+    if (bytes < GS_HUGE_SLAB_THRESHOLD) {
+        /* Inline 64B gs_shared_page header + 64B-aligned payload in one heap allocation. */
+        size_t total = (size_t)bytes + 128u;
+        void *raw = malloc(total);
+        if (!raw) return 0;
+        uintptr_t hdr_addr = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
+        gs_shared_page *sp = (gs_shared_page *)hdr_addr;
+        uint8_t *payload = (uint8_t *)(hdr_addr + 64u);
+        sp->ptr = (uint64_t)(uintptr_t)payload;
+        sp->bytes = bytes;
+        sp->refs = 1;
+        sp->kind = GS_SP_SLAB_ALLOC;
+        sp->pad = 0;
+        sp->raw_base = raw;
+        sp->pad2[0] = sp->pad2[1] = sp->pad2[2] = 0;
+        memset(payload, 0, (size_t)bytes);
+        return (uint64_t)(uintptr_t)payload;
+    }
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t pg = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    size_t pg = gs_huge_cached_pg();
     if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - (pg - 1u))) return 0;
     size_t sz = ((size_t)bytes + (pg - 1u)) & ~(pg - 1u);
     int mflags = MAP_PRIVATE |
@@ -3869,9 +3920,13 @@ GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
 
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes) {
     if (!ptr || bytes <= 0) return;
+    if (bytes < GS_HUGE_SLAB_THRESHOLD) {
+        gs_shared_page *sp = (gs_shared_page *)((uintptr_t)ptr - 64u);
+        free(sp->raw_base);
+        return;
+    }
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t pg = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    size_t pg = gs_huge_cached_pg();
     if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - (pg - 1u))) return;
     size_t sz = ((size_t)bytes + (pg - 1u)) & ~(pg - 1u);
     munmap((void *)(uintptr_t)ptr, sz);
@@ -3902,21 +3957,21 @@ GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst
     return 1;
 }
 
-/* Stage 37A-2 / Wave 3A: Unified linear zero-copy slab backing `SharedPage<T>`.
-   32-byte atomic-refcounted descriptor dispatching teardown by backing kind. */
-#define GS_SP_HUGE_ALLOC    0u
-#define GS_SP_MMAP_RO       1u
-#define GS_SP_STATIC_RODATA 2u
-#define GS_SP_IORING_PBUF   3u
-#define GS_SP_GPU_UMA       4u
-
-typedef struct {
-    uint64_t ptr;
-    int64_t  bytes;
-    volatile uint64_t refs;
-    uint32_t kind;
-    uint32_t pad;
-} gs_shared_page;
+static uint64_t gs_sp_fetch_add(volatile uint64_t *p, uint64_t delta) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_fetch_add(p, delta, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedExchangeAdd64((volatile __int64 *)p, (__int64)delta);
+#elif defined(__TINYC__) && defined(__x86_64__)
+    uint64_t v = delta;
+    __asm__ __volatile__("lock xaddq %0, (%1)" : "+r"(v) : "r"(p) : "memory", "cc");
+    return v;
+#else
+    uint64_t prev = *p;
+    *p = prev + delta;
+    return prev;
+#endif
+}
 
 static uint64_t gs_sp_sub_fetch(volatile uint64_t *p, uint64_t delta) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
@@ -3947,9 +4002,14 @@ static uint64_t gs_sp_load(const volatile uint64_t *p) {
 }
 
 /* Takes ownership of `(ptr, bytes)` allocated by `gs_os_alloc_huge`.
-   If header allocation fails, frees `ptr` so callers never leak. */
+   For `< 2 MiB`, reuses the inline 64B header ahead of `ptr` with zero heap allocation! */
 GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes) {
     if (!ptr || bytes <= 0) return 0;
+    if (bytes < GS_HUGE_SLAB_THRESHOLD) {
+        gs_shared_page *sp = (gs_shared_page *)((uintptr_t)ptr - 64u);
+        sp->bytes = bytes;
+        return (uint64_t)(uintptr_t)sp;
+    }
     gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
     if (!sp) {
         gs_os_free_huge(ptr, bytes);
@@ -3973,7 +4033,7 @@ GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s) {
     return (uint64_t)(uintptr_t)sp;
 }
 
-GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
+GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager) {
     int64_t sz = 0;
     uint64_t base = gs_os_mmap_open(path, &sz);
     if (!base) return 0;
@@ -3989,26 +4049,43 @@ GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
 #if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
     if (sp->ptr && sz > 0) {
 #ifdef MADV_WILLNEED
-        (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_WILLNEED);
+        if (eager) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_WILLNEED);
 #endif
 #ifdef MADV_HUGEPAGE
         if (sz >= 2 * 1024 * 1024) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_HUGEPAGE);
 #endif
     }
+#else
+    (void)eager;
 #endif
     return (uint64_t)(uintptr_t)sp;
 }
 
-GS_API uint64_t gs_os_shared_page_clone(uint64_t h) {
-    if (!h) return 0;
+GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
+    return gs_os_mmap_open_shared_ex(path, 1);
+}
+
+GS_API void gs_os_shared_page_advise_willneed(uint64_t h) {
+    if (!h) return;
+    const gs_shared_page *sp = (const gs_shared_page *)(uintptr_t)h;
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__) && defined(MADV_WILLNEED)
+    if (sp->kind == GS_SP_MMAP_RO && sp->ptr && sp->bytes > 0)
+        (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sp->bytes, MADV_WILLNEED);
+#else
+    (void)sp;
+#endif
+}
+
+GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n) {
+    if (!h || n <= 0) return 0;
     gs_shared_page *sp = (gs_shared_page *)(uintptr_t)h;
-    uint64_t cur = gs_sp_load(&sp->refs);
-    for (;;) {
-        if (cur == 0 || cur > (UINT64_MAX >> 1)) return 0;
-        uint64_t prev = gs_atomic_cas_u64((void *)&sp->refs, cur, cur + 1);
-        if (prev == cur) return h;
-        cur = prev;
-    }
+    uint64_t prev = gs_sp_fetch_add(&sp->refs, (uint64_t)n);
+    if (prev == 0 || prev > (UINT64_MAX >> 1) - (uint64_t)n) gs_panic("shared_page refcount overflow");
+    return h;
+}
+
+GS_API uint64_t gs_os_shared_page_clone(uint64_t h) {
+    return gs_os_shared_page_add_refs(h, 1);
 }
 
 GS_API void gs_os_shared_page_release(uint64_t h) {
@@ -4016,6 +4093,9 @@ GS_API void gs_os_shared_page_release(uint64_t h) {
     gs_shared_page *sp = (gs_shared_page *)(uintptr_t)h;
     if (gs_sp_sub_fetch(&sp->refs, 1) == 0) {
         switch (sp->kind) {
+            case GS_SP_SLAB_ALLOC:
+                free(sp->raw_base);
+                return;
             case GS_SP_HUGE_ALLOC:
                 gs_os_free_huge(sp->ptr, sp->bytes);
                 break;

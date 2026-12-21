@@ -261,7 +261,8 @@ inline void Ast::Classify(Diagnostic &d) const {
         d.code = "G0018";
     } else if (has("escapes") || has("outlives") || has("dangling")) {
         d.code = "G0019";
-    } else if (has("non-exhaustive") || has("not exhaustive")) {
+    } else if (has("non-exhaustive") || has("not exhaustive") ||
+               has("match does not cover variant ") || has("match requires a _ arm")) {
         d.code = "G0020";
     } else if (has("effect constraint") || has("effects<")) {
         d.code = "G0021";

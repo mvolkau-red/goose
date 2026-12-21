@@ -3809,6 +3809,51 @@ static void TestFn1OutBytes(const void *p, int64_t len) {
 }
 
 int Main(int argc, char **argv) {
+    // Hidden Windows parallel libtcc shard worker (`CP-138`):
+    // `goose --tcc-worker <libpath> <incdir> <debug 0|1> <batch_file>`
+    if (argc >= 6 && strcmp(argv[1], "--tcc-worker") == 0) {
+        string libpath = argv[2], incdir = argv[3], bfile = argv[5];
+        bool dbg = (argv[4][0] == '1');
+        string raw;
+        if (!LoadFile(bfile, raw)) {
+            fprintf(stderr, "tcc-worker: cannot read %s\n", bfile.c_str());
+            return 1;
+        }
+        auto read_str = [&](size_t &pos, string &out) -> bool {
+            if (pos + 4 > raw.size()) return false;
+            uint32_t len = 0;
+            for (int k = 0; k < 4; k++) len |= ((uint32_t)(uint8_t)raw[pos + k]) << (8 * k);
+            pos += 4;
+            if (pos + len > raw.size()) return false;
+            out.assign(raw.data() + pos, len);
+            pos += len;
+            return true;
+        };
+        size_t pos = 0;
+        string csrc, tmp, dst, err;
+        std::error_code ec;
+        while (pos < raw.size()) {
+            if (!read_str(pos, csrc) || !read_str(pos, tmp) || !read_str(pos, dst)) {
+                fprintf(stderr, "tcc-worker: truncated batch record\n");
+                return 1;
+            }
+            if (!CompileJitObject(csrc, libpath, tmp, dbg, incdir, err, true)) {
+                filesystem::remove(filesystem::path(tmp), ec);
+                if (!err.empty()) {
+                    fwrite(err.data(), 1, err.size(), stderr);
+                    if (err.back() != '\n') fputc('\n', stderr);
+                }
+                return 1;
+            }
+            if (!cas::PublishFile(tmp, dst) && !PathExists(dst)) {
+                filesystem::remove(filesystem::path(tmp), ec);
+                fprintf(stderr, "tcc-worker: failed to publish %s\n", dst.c_str());
+                return 1;
+            }
+            filesystem::remove(filesystem::path(tmp), ec);
+        }
+        return 0;
+    }
     auto exe = ExePath(argv[0]);
     // The verb forms, `goose run|build|check|doc|fetch|format|toolchain|version|help ...`.
     // A first argument that is none of them is read as an option or a file,
@@ -3901,6 +3946,8 @@ int Main(int argc, char **argv) {
     uint64_t simseed = 1;
     int64_t simsteps = 1000, sim_explore_n = 0, sim_explore_depth = 8;
     string query_kind, query_fn, query_sources, query_invalidators, query_require;
+    bool query_assumptions = false;
+    string dump_smt_dir;
     double comptimelimit = 0;
     int64_t comptimesteps = 0;
     int64_t comptimemem = -1;
@@ -4196,8 +4243,13 @@ int Main(int argc, char **argv) {
             if (arg == "--k") tla_prove_k = (unsigned)v;
             else if (arg == "--bmc") tla_prove_bmc = (unsigned)v;
             else tla_spacer_rlimit = (unsigned)v;
-        }
-        else if (arg == "--z3-bounds") z3bounds = 1;
+        } else if (arg == "--assumptions") {
+            query_assumptions = true;
+        } else if (arg.rfind("--dump-smt=", 0) == 0) {
+            dump_smt_dir = arg.substr(11);
+        } else if (arg == "--dump-smt" && i + 1 < argc) {
+            dump_smt_dir = argv[++i];
+        } else if (arg == "--z3-bounds") z3bounds = 1;
         else if (arg == "--z3-bounds=hot") z3bounds = 2;
         else if (arg == "--z3-stats") z3_stats = true;
         else if ((arg == "--z3-rlimit" || arg == "--z3-quake") && i + 1 < argc) {
@@ -4821,6 +4873,13 @@ int Main(int argc, char **argv) {
             nocgen = true;
             nobce = true;
             noz3 = true;
+        } else if (!files.empty() && files[0] == "goals" && files.size() == 2) {
+            query_kind = "goals";
+            string qfile = ResolveGooseStem(files[1]);
+            files = { qfile };
+            nocgen = true;
+            nobce = true;
+            noz3 = true;
         } else if (!files.empty() && files[0] == "unslop" && files.size() == 2) {
             query_kind = "unslop";
             string qfile = ResolveGooseStem(files[1]);
@@ -4832,7 +4891,8 @@ int Main(int argc, char **argv) {
             fprintf(stderr,
                     "usage:\n"
                     "  goose query validity <file.goose> <Fn|*> <sources> <invalidators> [--format=text|json]\n"
-                    "  goose query effects <file.goose> [Fn|*] [--require noalloc,noblock,nopanic,nosuspend] [--format=text|json]\n"
+                    "  goose query effects <file.goose> [Fn|*] [--require ...] [--assumptions] [--format=text|json]\n"
+                    "  goose query goals <file.goose> [--format=text|json]\n"
                     "  goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
                     "  goose query cache [file.goose] [--format=text|json]\n");
             return 1;
@@ -4962,6 +5022,7 @@ int Main(int argc, char **argv) {
     string filename, outfile;
     vector<string> includes;
     vector<string> cfiles;  // The C units of this build, including the owner first.
+    PrehashedC prehash;
     // What a JIT run compiles and starts, once the compile produced it.
     string program;
     // Sharded C TUs when `goose build` compiles across multiple objects.
@@ -5239,9 +5300,12 @@ int Main(int argc, char **argv) {
         if (verb == "query" && query_kind == "validity") {
             return RunQueryValidity(ast, query_fn, query_sources, query_invalidators, verdict_format, stdout);
         }
+        if (verb == "query" && query_kind == "goals") {
+            return RunQueryGoals(ast, verdict_format, stdout);
+        }
         if (verb == "query" && query_kind == "effects" && nobce && noz3) {
             purity->RefreshTrapEffects();
-            return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout);
+            return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout, query_assumptions);
         }
         if (verb == "query" && query_kind == "unslop") {
             UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
@@ -5642,7 +5706,8 @@ int Main(int argc, char **argv) {
             auto t_z3 = chrono::steady_clock::now();
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs,
-                               verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake, spec_lock_expected };
+                               verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake, spec_lock_expected,
+                               dump_smt_dir };
             if (deliver_full) {
                 zcfg.unslop_proven = urep.proven;
                 for (auto &uf : urep.findings) {
@@ -5678,7 +5743,7 @@ int Main(int argc, char **argv) {
                 if (!ast.errors.empty()) return 1;
             }
             if (verb == "query" && query_kind == "effects") {
-                return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout);
+                return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout, query_assumptions);
             }
         }
         // Phase 28B/28C: verify GPU kernels abortfree + emit PTX/GLSL/SPIR-V/reduce blobs.
@@ -5847,7 +5912,10 @@ int Main(int argc, char **argv) {
                                .generic_string();
                 return CodeGen::ResetLines(text, abs);
             };
+            prehash = PrehashedC {};
             if (!cg.splitbuild) {
+                prehash.mono_self_contained = (out.rfind("#include \"", 0) != 0 && out.find("\n#include \"") == string::npos);
+                if (prehash.mono_self_contained) prehash.unit_hashes.push_back(Blake3::HashHex(out));
                 write(outfile, out);
                 cfiles.push_back(outfile);
             } else {
@@ -5857,7 +5925,10 @@ int Main(int argc, char **argv) {
                 // owner file. The common part declares shared data.
                 auto n = min(splitn, max((size_t)1, cg.spectexts.size()));
                 if (n == 1) {
-                    write(outfile, resetunit(outfile, cat("#define GS_SPLIT_OWNER 1\n", out)));
+                    auto mstr = resetunit(outfile, cat("#define GS_SPLIT_OWNER 1\n", out));
+                    prehash.mono_self_contained = (mstr.rfind("#include \"", 0) != 0 && mstr.find("\n#include \"") == string::npos);
+                    if (prehash.mono_self_contained) prehash.unit_hashes.push_back(Blake3::HashHex(mstr));
+                    write(outfile, std::move(mstr));
                     cfiles.push_back(outfile);
                 } else {
                     auto codeat = out.size() - cg.code.size();
@@ -5889,7 +5960,10 @@ int Main(int argc, char **argv) {
                         done += end - begin;
                     }
                     const string headerfile = "goose_split_decls.h";
-                    write(cat(builddir, "/", headerfile), out.substr(0, codeat));
+                    auto hdr = out.substr(0, codeat);
+                    prehash.decls_hash = Blake3::HashHex(hdr);
+                    write(cat(builddir, "/", headerfile), std::move(hdr));
+                    prehash.unit_hashes.reserve(n);
                     for (size_t u = 0; u < n; u++) {
                         string unit = cat(u == 0 ? "#define GS_SPLIT_OWNER 1\n" : "",
                                           "#include \"", headerfile, "\"\n");
@@ -5899,7 +5973,9 @@ int Main(int argc, char **argv) {
                         // Derive siblings from the full owner name: a root named
                         // goose_split_1.goose must not collide with unit 1.
                         auto path = u == 0 ? outfile : cat(outfile, ".part.", u, ".c");
-                        write(path, resetunit(path, std::move(unit)));
+                        auto ustr = resetunit(path, std::move(unit));
+                        prehash.unit_hashes.push_back(Blake3::HashHex(ustr));
+                        write(path, std::move(ustr));
                         cfiles.push_back(path);
                     }
                     if (stats) fprintf(msgs, "split generated C into %zu units\n", n);
@@ -6194,7 +6270,7 @@ int Main(int argc, char **argv) {
                 } else {
                     auto t_b = chrono::steady_clock::now();
                     brc = BuildExecutable(filename, outfile, cfiles, builddir, tc, buildopts, msgs,
-                                          rsps, astp->packages[0].output);
+                                          rsps, astp->packages[0].output, &prehash);
                     st.cc_ms = ms_since(t_b);
                 }
                 if (measure && !brc) {

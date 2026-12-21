@@ -1859,7 +1859,7 @@ enum QueryKind {
     Q_HAS_NOTE, Q_NOTE_ARG,
     Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF, Q_TYPENAME,
     Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY,
-    Q_EFFECTS_HAS, Q_EFFECTS_MASK
+    Q_EFFECTS_HAS, Q_EFFECTS_MASK, Q_EFFECTS_SUBSET
 };
 
 NODE(ConstQuery)
@@ -3660,6 +3660,8 @@ struct Ast {
     // What each par for's chunk function stores to, as the types of the elements it owns
     // (ParCheck): the code generator cuts chunks at 64-byte multiples of them.
     unordered_map<FnSpec *, vector<TypeExpr *>> parwrites;
+    // Freevars proven non-aliasing (`ParCheck::Apart`) for each `par for` chunk function (`CP-136`).
+    unordered_map<FnSpec *, unordered_set<const VarDef *>> parrestrict;
     vector<FnSpec *> fvenvs;     // FnSpec::isfunval environments, which only the checker reads.
     // The specializations exemplar checks made (FnSpec::exemplar), which
     // only the language server reads.

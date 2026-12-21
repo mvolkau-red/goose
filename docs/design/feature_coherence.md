@@ -1,6 +1,9 @@
 # Feature Coherence & Keyword Minimization Matrix
 
-Status: living architecture tracker (2026-12-09, Phases 11–21 complete; synced with upstream `fb318d84`). Tracks every Goose core feature, fork addition,
+> [!NOTE]
+> **ARCHIVED (Phase 21 Snapshot, 2026-12-09 — Superseded)**: Replaced by the live **[Gfork Syntax Additions & Live DX Gap Matrix](../gfork_syntax_and_dx.md)** and **[DX Singularity & Jai/Odin/Roc Blueprint](research_dx_singularity_and_jai_odin_roc.md)** (`HEAD 8ee2abb8`, Phases 0 & 11–43 ✅ COMPLETE). Historical notes below predate the Phase 31A strict 4-sigil split (`#`/`@`/`$`/`const`), `vsimd`, and the empirical kill of `#syntax jai(indent)`.
+
+Status: archived Phase 21 snapshot (2026-12-09, Phases 11–21 complete; synced with upstream `fb318d84`). Tracks every Goose core feature, fork addition,
 in-flight upgrade, and researched direction in one place so features reinforce each other instead
 of overlapping or bloating the language.
 

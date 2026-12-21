@@ -127,6 +127,8 @@ struct Purity {
     // Direct effect bitmask captured for inline FunVal bodies (`effects<F>()` on closures).
     unordered_map<const Node *, uint32_t> fv_effmask;
     unordered_map<const Node *, bool> fv_impure;
+    struct DeclassifySite { FnSpec *caller = nullptr; SFunction *callee = nullptr; Line line; };
+    vector<DeclassifySite> declassify_sites;
 
     int npure = 0, ndeclared = 0, nbodies = 0;
     bool done = false;
@@ -151,7 +153,7 @@ struct Purity {
             m |= EffectsOf(sp);
         }
         if (sf->specs.empty()) {
-            if (sf->isextern) m |= ClassifyExternEffects(sf);
+            if (sf->isextern) m |= ClassifyExternEffects(ast, sf);
             if (sf->trusted) m |= EF_TRUSTED;
             if (sf->isthread) m |= EF_THREAD;
             if (sf->iscoro) m |= EF_SUSPEND;
@@ -183,9 +185,17 @@ struct Purity {
         return false;
     }
 
-    static uint32_t ClassifyExternEffects(const SFunction *sf) {
+    static uint32_t ClassifyExternEffects(const Ast &ast, const SFunction *sf) {
         if (!sf || !sf->isextern) return EF_NONE;
-        if (sf->ispure || IsSimSafePureIntrinsic(sf->cname)) return EF_NONE;
+        if (IsSimSafePureIntrinsic(sf->cname)) return EF_NONE;
+        // Compiler-owned pure runtime intrinsics in `stdlib/` (`gs_*`) carry no FFI assumption;
+        // all user/package `pure extern fn` preserve `EF_EXTERN` (`CP-024a`) while staying `IsPure == true`.
+        if (sf->ispure) {
+            if (ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() &&
+                sf->cname.rfind("gs_", 0) == 0)
+                return EF_NONE;
+            return EF_EXTERN;
+        }
         uint32_t m = EF_EXTERN;
         string s = cat(sf->cname, " ", sf->qname);
         for (auto &ch : s) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
@@ -502,7 +512,7 @@ struct Purity {
                 auto ct_hook = comptimeok && (cn == "gs_ct_emit" || cn == "gs_ct_decls" ||
                                               cn == "gs_ct_table" || cn == "gs_ct_fail" ||
                                               cn == "gs_ct_progress");
-                if (sp->sf->isextern) AddDirectEffect(sp, ClassifyExternEffects(sp->sf), sp->sf->line);
+                if (sp->sf->isextern) AddDirectEffect(sp, ClassifyExternEffects(ast, sp->sf), sp->sf->line);
                 if (!sp->sf->isextern || (!sp->sf->ispure && !ct_hook)) {
                     impure[sp] = { sp->sf->line, sp->sf->isextern ? cat("is the extern fn ", sp->sf->name,
                                    ", not declared pure") : "has no body", nullptr };
@@ -560,7 +570,9 @@ struct Purity {
                 ndeclared += sp->body && sp->sf->ispure;
             }
         Judge();
+        RunSecretTaint();
     }
+    inline void RunSecretTaint();
 
     // Recomputes `EF_ABORT` (and `EF_AS_NARROW`) from post-Optimizer + post-BCE + post-Z3
     // surviving traps and propagates transitively through `callers`.
@@ -642,7 +654,51 @@ struct Purity {
 
     // Evaluates deferred `#requires`/`#assert`/`const assert` conditions containing `effects<F>()`.
     void EvalDeferredEffectAsserts(bool trap_phase) {
-        auto eval_q_mask = [&](const ConstQuery *q, bool &is_pure_out, FnSpec *&blame_sp, string &err_out) -> pair<bool, uint32_t> {
+        // Helper to match explicit generic args `effects<helper<T>>()` (`CP-028`) to concrete `FnSpec`s.
+        auto match_specs = [&](ConstQuery *q) -> vector<FnSpec *> {
+            vector<FnSpec *> out;
+            if (!q || !q->resolved_sf || q->types.empty()) return out;
+            auto sf = q->resolved_sf;
+            for (auto sp : sf->specs) {
+                if (!sp || sp->isfunval) continue;
+                bool ok = true;
+                for (size_t i = 0; i < q->types.size() && ok; i++) {
+                    if (i >= sf->generics.size()) { ok = false; break; }
+                    auto gname = sf->generics[i].name;
+                    auto qa = q->types[i];
+                    bool matched = false;
+                    if (qa && qa->kind == TY_UNRESOLVED && qa->named) {
+                        auto want = qa->named->name;
+                        for (auto &[fn_g, bind] : sp->fnvals) {
+                            if (fn_g == gname && bind.named &&
+                                (bind.named->qname == want || bind.named->name == want)) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched && qa) {
+                        for (auto &[ty_g, bt] : sp->bindings) {
+                            if (ty_g == gname && bt) {
+                                string bd, qd;
+                                bt->Dump(bd);
+                                qa->Dump(qd);
+                                if (bd == qd || (qa->kind == TY_UNRESOLVED && qa->named && bd == qa->named->name)) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!matched) ok = false;
+                }
+                if (ok) out.push_back(sp);
+            }
+            if (out.size() == 1) q->resolved_spec = out[0];
+            return out;
+        };
+
+        auto eval_q_mask = [&](ConstQuery *q, bool &is_pure_out, FnSpec *&blame_sp, string &err_out) -> pair<bool, uint32_t> {
             blame_sp = nullptr;
             if (q->resolved_fv_body) {
                 auto it = fv_effmask.find(q->resolved_fv_body);
@@ -652,6 +708,24 @@ struct Purity {
                 }
                 is_pure_out = fv_impure.find(q->resolved_fv_body) == fv_impure.end() || !fv_impure.at(q->resolved_fv_body);
                 return { true, it->second };
+            }
+            if (!q->resolved_spec && q->resolved_sf && !q->types.empty()) {
+                auto matched = match_specs(q);
+                if (matched.empty()) {
+                    err_out = cat("effects<", q->resolved_sf->qname, "<...>>(): no checked specialization matches generic arguments (fail-closed)");
+                    return { false, 0u };
+                }
+                if (!q->resolved_spec) {
+                    uint32_t m = 0u;
+                    bool all_pure = true;
+                    for (auto sp : matched) {
+                        m |= EffectsOf(sp);
+                        if (!IsPure(sp)) { all_pure = false; if (!blame_sp) blame_sp = sp; }
+                    }
+                    if (!blame_sp) blame_sp = matched[0];
+                    is_pure_out = all_pure;
+                    return { true, m };
+                }
             }
             if (q->resolved_spec) {
                 blame_sp = q->resolved_spec;
@@ -672,9 +746,20 @@ struct Purity {
             return { false, 0u };
         };
 
-        auto eval_int = [&](const Node *n, string &err_out, auto &&self) -> pair<bool, int64_t> {
+        auto eval_int = [&](Node *n, string &err_out, auto &&self) -> pair<bool, int64_t> {
             if (!n) return { false, 0 };
             if (auto il = Is<IntLit>(n)) return { true, il->val };
+            if (auto id = Is<Ident>(n)) {
+                uint32_t bit = ParseEffectBit(id->name);
+                if (bit == EF_PURE_SENTINEL) return { true, 0 };
+                if (bit != 0) return { true, (int64_t)bit };
+                return { false, 0 };
+            }
+            if (auto u = Is<Unary>(n); u && u->op == T_BITNOT) {
+                auto [ok, v] = self(u->child, err_out, self);
+                if (!ok) return { false, 0 };
+                return { true, (~v) & ((1LL << EF_BIT_COUNT) - 1) };
+            }
             if (auto q = Is<ConstQuery>(n); q && q->query == Q_EFFECTS_MASK) {
                 bool p = false; FnSpec *bsp = nullptr;
                 auto [ok, m] = eval_q_mask(q, p, bsp, err_out);
@@ -691,7 +776,7 @@ struct Purity {
             return { false, 0 };
         };
 
-        auto eval_bool = [&](const Node *n, string &blame, string &err_out, auto &&self) -> pair<bool, bool> {
+        auto eval_bool = [&](Node *n, string &blame, string &err_out, auto &&self) -> pair<bool, bool> {
             if (!n) { err_out = "invalid expression in effects<F>() constraint"; return { false, false }; }
             if (auto bl = Is<BoolLit>(n)) return { true, bl->val };
             if (auto u = Is<Unary>(n); u && u->op == T_NOT) {
@@ -733,7 +818,24 @@ struct Purity {
                 if (present && bsp) blame = DescribeEffect(bsp, bit);
                 return { true, present };
             }
-            err_out = "unsupported sub-expression inside effects<F>() constraint (only effects<F>(), !, &&, ||, ==, != supported)";
+            if (auto q = Is<ConstQuery>(n); q && q->query == Q_EFFECTS_SUBSET) {
+                bool isp = false;
+                FnSpec *bsp = nullptr;
+                auto [ok, m] = eval_q_mask(q, isp, bsp, err_out);
+                if (!ok) return { false, false };
+                auto [rok, rm] = eval_int(q->resolved, err_out, eval_int);
+                if (!rok) {
+                    if (err_out.empty()) err_out = "unsupported mask expression in effects<F>().subset_of(...)";
+                    return { false, false };
+                }
+                uint32_t extra = m & ~((uint32_t)rm);
+                if (extra && bsp) {
+                    uint32_t first_bit = extra & (0u - extra);
+                    blame = DescribeEffect(bsp, first_bit);
+                }
+                return { true, extra == 0 };
+            }
+            err_out = "unsupported sub-expression inside effects<F>() constraint (only effects<F>(), .has(), .subset_of(), ~, !, &&, ||, &, |, ^, ==, != supported)";
             return { false, false };
         };
 
@@ -809,5 +911,15 @@ struct Purity {
         RunChildren(n, [&](Node *ch) { Clause(ch); });
     }
 };
+
+}  // namespace goose
+
+#include "secret_taint.h"
+
+namespace goose {
+
+inline void Purity::RunSecretTaint() {
+    SecretTaintChecker { ast, *this }.Run();
+}
 
 }  // namespace goose

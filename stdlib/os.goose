@@ -174,6 +174,9 @@ trusted fn free_huge(h: linear HugeBuf) { free_huge_raw(h.base, h.size); }
 extern fn shared_page_new_raw(ptr: u64, bytes: i64) -> u64 = "gs_os_shared_page_new";
 extern fn shared_page_from_static_raw(s: const u8[:]) -> u64 = "gs_os_shared_page_from_static";
 extern fn mmap_open_shared_raw(path: const u8[:]) -> u64 = "gs_os_mmap_open_shared";
+extern fn mmap_open_shared_ex_raw(path: const u8[:], eager: u8) -> u64 = "gs_os_mmap_open_shared_ex";
+extern fn shared_page_advise_willneed_raw(h: u64) = "gs_os_shared_page_advise_willneed";
+extern fn shared_page_add_refs_raw(h: u64, n: i64) -> u64 = "gs_os_shared_page_add_refs";
 extern fn shared_page_clone_raw(h: u64) -> u64 = "gs_os_shared_page_clone";
 extern fn shared_page_release_raw(h: u64) = "gs_os_shared_page_release";
 extern fn shared_page_kind_raw(h: u64) -> i64 = "gs_os_shared_page_kind";
@@ -188,14 +191,17 @@ const SP_MMAP_RO:       i64 = 1;
 const SP_STATIC_RODATA: i64 = 2;
 const SP_IORING_PBUF:   i64 = 3;
 const SP_GPU_UMA:       i64 = 4;
+const SP_SLAB_ALLOC:    i64 = 5;
 
 struct PageBuf<T> {
     sealed base:  u64,
     sealed count: i64,
 }
 
+// 24-byte handle caching `ptr` (`CP-137`) so `shared_view` / `shared_ptr` / `shared_bytes` are 0-FFI.
 struct SharedPage<T> {
     sealed handle: u64,
+    sealed ptr:    u64,
     sealed count:  i64,
 }
 
@@ -215,16 +221,29 @@ trusted fn page_len<T>(p: const PageBuf<T>&) -> i64 { p.count }
 trusted fn page_bytes<T>(p: const PageBuf<T>&) -> i64 { p.count * sizeof<T> }
 trusted fn page_ptr<T>(p: const PageBuf<T>&) -> u64 { p.base }
 
+trusted fn page_slice_mut<T>(p: PageBuf<T>&) -> u8[:] {
+    return __raw_slice_mut(p, p.base, page_bytes(p));
+}
+trusted fn page_view<T>(p: const PageBuf<T>&) -> const u8[:] {
+    return __raw_slice(p, p.base, page_bytes(p));
+}
+
 trusted fn page_write_bytes<T>(p: PageBuf<T>&, byte_off: i64, src: const u8[:]) -> bool {
     let cap = page_bytes(p);
     if p.base == 0 || byte_off < 0 || byte_off > cap || src.len > cap - byte_off { return false; }
-    return huge_write_raw(p.base, cap, byte_off, src);
+    if src.len == 0 { return true; }
+    let dst = page_slice_mut(p);
+    move_from(dst[byte_off..byte_off + src.len], src);
+    return true;
 }
 
 trusted fn page_read_bytes<T>(p: const PageBuf<T>&, byte_off: i64, dst: u8[:]) -> bool {
     let cap = page_bytes(p);
     if p.base == 0 || byte_off < 0 || byte_off > cap || dst.len > cap - byte_off { return false; }
-    return huge_read_raw(p.base, cap, byte_off, dst);
+    if dst.len == 0 { return true; }
+    let src = page_view(p);
+    move_from(dst, src[byte_off..byte_off + dst.len]);
+    return true;
 }
 
 trusted fn page_write_slice<T>(p: PageBuf<T>&, elem_off: i64, src: const T[:]) -> bool {
@@ -262,7 +281,7 @@ trusted fn page_qget<T>() -> linear PageBuf<T> {
     return PageBuf<T> { base: raw.base, count: raw.count };
 }
 trusted fn shared_mput<T>(dst_tid: i64, s: linear SharedPage<T>) -> bool {
-    let raw = SharedPage<T> { handle: s.handle, count: s.count };
+    let raw = SharedPage<T> { handle: s.handle, ptr: s.ptr, count: s.count };
     let _ .= s;
     if mput(dst_tid, raw) { return true; }
     if raw.handle != 0 { shared_page_release_raw(raw.handle); }
@@ -270,15 +289,15 @@ trusted fn shared_mput<T>(dst_tid: i64, s: linear SharedPage<T>) -> bool {
 }
 trusted fn shared_mget<T>() -> linear SharedPage<T> {
     let raw = mget<SharedPage<T>>();
-    return SharedPage<T> { handle: raw.handle, count: raw.count };
+    return SharedPage<T> { handle: raw.handle, ptr: raw.ptr, count: raw.count };
 }
 trusted fn shared_mpoll<T>() -> linear SharedPage<T>, bool {
     let raw, ok = mpoll<SharedPage<T>>();
-    if !ok { return SharedPage<T> { handle: 0, count: 0 }, false; }
-    return SharedPage<T> { handle: raw.handle, count: raw.count }, true;
+    if !ok { return SharedPage<T> { handle: 0, ptr: 0, count: 0 }, false; }
+    return SharedPage<T> { handle: raw.handle, ptr: raw.ptr, count: raw.count }, true;
 }
 trusted fn shared_qput<T>(s: linear SharedPage<T>) -> bool {
-    let raw = SharedPage<T> { handle: s.handle, count: s.count };
+    let raw = SharedPage<T> { handle: s.handle, ptr: s.ptr, count: s.count };
     let _ .= s;
     if qput(raw) { return true; }
     if raw.handle != 0 { shared_page_release_raw(raw.handle); }
@@ -286,7 +305,7 @@ trusted fn shared_qput<T>(s: linear SharedPage<T>) -> bool {
 }
 trusted fn shared_qget<T>() -> linear SharedPage<T> {
     let raw = qget<SharedPage<T>>();
-    return SharedPage<T> { handle: raw.handle, count: raw.count };
+    return SharedPage<T> { handle: raw.handle, ptr: raw.ptr, count: raw.count };
 }
 
 // Pony `tag`-inspired typed actor handle (`CP-135`): user code cannot forge `id` or send wrong `M`!
@@ -305,11 +324,12 @@ fn worker_wait<M>(w: WorkerRef<M>) {
 
 // Zero-copy freeze: transfers slab ownership from `linear PageBuf<T>` into an immutable `SharedPage<T>`.
 trusted fn freeze_shared<T>(p: linear PageBuf<T>) -> linear SharedPage<T>, bool {
+    let base = p.base;
     let cnt = p.count;
     let total = page_bytes(p);
-    let h = shared_page_new_raw(p.base, total);
-    if h == 0 { return SharedPage<T> { handle: 0, count: 0 }, false; }
-    return SharedPage<T> { handle: h, count: cnt }, true;
+    let h = shared_page_new_raw(base, total);
+    if h == 0 { return SharedPage<T> { handle: 0, ptr: 0, count: 0 }, false; }
+    return SharedPage<T> { handle: h, ptr: base, count: cnt }, true;
 }
 
 // Pony `recover iso -> val` ergonomic builder (`CP-135`): allocates `var pb`, invokes `F(pb)` to fill,
@@ -329,11 +349,11 @@ trusted fn build_shared<T, F>(count: i64) -> linear SharedPage<T>, bool {
 
 trusted fn shared_clone<T>(s: const SharedPage<T>&) -> linear SharedPage<T> {
     let h = shared_page_clone_raw(s.handle);
-    return SharedPage<T> { handle: h, count: if h != 0 { s.count } else { 0 } };
+    return SharedPage<T> { handle: h, ptr: if h != 0 { s.ptr } else { 0 }, count: if h != 0 { s.count } else { 0 } };
 }
 
 trusted fn shared_empty<T>() -> linear SharedPage<T> {
-    return SharedPage<T> { handle: 0, count: 0 };
+    return SharedPage<T> { handle: 0, ptr: 0, count: 0 };
 }
 
 trusted fn shared_release<T>(s: linear SharedPage<T>) {
@@ -347,21 +367,33 @@ trusted fn shared_into_raw<T>(s: linear SharedPage<T>) -> u64 {
 }
 
 trusted fn shared_from_raw<T>(h: u64, count: i64) -> linear SharedPage<T> {
-    return SharedPage<T> { handle: h, count: if h != 0 { count } else { 0 } };
+    if h == 0 { return SharedPage<T> { handle: 0, ptr: 0, count: 0 }; }
+    return SharedPage<T> { handle: h, ptr: shared_page_ptr_raw(h), count: count };
 }
 
 trusted fn shared_len<T>(s: const SharedPage<T>&) -> i64 { s.count }
-trusted fn shared_bytes<T>(s: const SharedPage<T>&) -> i64 { shared_page_len_raw(s.handle) }
-trusted fn shared_ptr<T>(s: const SharedPage<T>&) -> u64 { shared_page_ptr_raw(s.handle) }
+trusted fn shared_bytes<T>(s: const SharedPage<T>&) -> i64 { s.count * sizeof<T> }
+trusted fn shared_ptr<T>(s: const SharedPage<T>&) -> u64 { s.ptr }
 trusted fn shared_refs<T>(s: const SharedPage<T>&) -> u64 { shared_page_refs_raw(s.handle) }
 trusted fn shared_kind<T>(s: const SharedPage<T>&) -> i64 { shared_page_kind_raw(s.handle) }
 trusted fn shared_release_fn_ptr() -> u64 { shared_page_release_fn_raw() }
 
 // Zero-copy read-only mmap backed by unified `linear SharedPage<u8>` (0 `memcpy`, auto-unmapped on last release).
 trusted fn mmap_open_shared(path: const u8[:]) -> linear SharedPage<u8>, bool {
-    let h = mmap_open_shared_raw(path);
-    if h == 0 { return SharedPage<u8> { handle: 0, count: 0 }, false; }
-    return SharedPage<u8> { handle: h, count: shared_page_len_raw(h) }, true;
+    let h = mmap_open_shared_ex_raw(path, 1);
+    if h == 0 { return SharedPage<u8> { handle: 0, ptr: 0, count: 0 }, false; }
+    return SharedPage<u8> { handle: h, ptr: shared_page_ptr_raw(h), count: shared_page_len_raw(h) }, true;
+}
+
+// Lazy-fault mmap (`CP-014b`): skips eager `MADV_WILLNEED` until header validation passes.
+trusted fn mmap_open_shared_lazy(path: const u8[:]) -> linear SharedPage<u8>, bool {
+    let h = mmap_open_shared_ex_raw(path, 0);
+    if h == 0 { return SharedPage<u8> { handle: 0, ptr: 0, count: 0 }, false; }
+    return SharedPage<u8> { handle: h, ptr: shared_page_ptr_raw(h), count: shared_page_len_raw(h) }, true;
+}
+
+trusted fn mmap_advise_willneed(s: const SharedPage<u8>&) {
+    if s.handle != 0 { shared_page_advise_willneed_raw(s.handle); }
 }
 
 // Wraps static/rodata bytes (`#embed_file`, string literal, `#run` slice) into a zero-copy
@@ -369,16 +401,14 @@ trusted fn mmap_open_shared(path: const u8[:]) -> linear SharedPage<u8>, bool {
 trusted fn shared_from_static(s: const u8[:]) -> linear SharedPage<u8>, bool {
     __require_static(s);
     let h = shared_page_from_static_raw(s);
-    if h == 0 { return SharedPage<u8> { handle: 0, count: 0 }, false; }
-    return SharedPage<u8> { handle: h, count: s.len }, true;
+    if h == 0 { return SharedPage<u8> { handle: 0, ptr: 0, count: 0 }, false; }
+    return SharedPage<u8> { handle: h, ptr: shared_page_ptr_raw(h), count: s.len }, true;
 }
 
-// Zero-copy borrow of a `SharedPage<T>`'s raw bytes as a provenance-bound `const u8[:]` (Axiom A1).
+// Zero-copy borrow of a `SharedPage<T>`'s raw bytes as a provenance-bound `const u8[:]` (Axiom A1, 0-FFI).
 // Attempting to use the returned slice after `shared_release(page)` is a compile-time error!
 trusted fn shared_view<T>(s: const SharedPage<T>&) -> const u8[:] {
-    let p = shared_page_ptr_raw(s.handle);
-    let n = shared_page_len_raw(s.handle);
-    return __raw_slice(s, p, n);
+    return __raw_slice(s, s.ptr, s.count * sizeof<T>);
 }
 
 // Scoped zero-copy borrow callback over a `SharedPage<T>`'s raw bytes (Axiom A1).

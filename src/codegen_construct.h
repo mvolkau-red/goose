@@ -926,12 +926,12 @@ GOOSE_IMPL void CodeGen::FoBytes(TypeExpr *t, const string &obj, const string &p
             continue;
         }
         auto ft = si->ftypes[i];
+        if (ZeroField(ft)) continue;
         auto flv = FieldC(obj, fields, si->ftypes, i);
         if (IsResz(ft)) {
             if (IsFrameObj(ft)) FoBytes(ft, flv, at, tobytes);
             return;
         }
-        if (ZeroField(ft)) continue;
         if (tobytes) L("*(", CT(ft), " *)", at, " = ", flv, ";");
         else L(flv, " = *(", CT(ft), " *)", at, ";");
         off += FixedSize(ft);
@@ -1272,6 +1272,10 @@ GOOSE_IMPL void CodeGen::StructLitAt(StructLit *sl, const string &base, bool inr
             if (fields[i].ispad) continue;
             auto init = sl->InitFor((int)i);
             auto ft = ftypes[i];
+            if (ZeroField(ft)) {
+                if (init) GenAny(init, Dst {});
+                continue;
+            }
             auto path = FieldC(b, fields, ftypes, i);
             if (!init) {   // Omitted optional: null. A frame's state: not started.
                 assert(ft->kind == TY_REF || fields[i].hidden);
@@ -1296,7 +1300,8 @@ GOOSE_IMPL void CodeGen::StructLitAt(StructLit *sl, const string &base, bool inr
         auto si = SI(et);
         // Nothing writes the C object of a struct or a variant without
         // fields, and copying one nothing wrote is undefined.
-        if (LastRealField(si->st->fields) < 0) L("GS_MEMZERO(&", base, ", sizeof(", base, "));");
+        if (!ZeroField(et) && LastRealField(si->st->fields) < 0)
+            L("GS_MEMZERO(&", base, ", sizeof(", base, "));");
         fieldset(base, si->st->fields, si->ftypes, StructLayout(si), 0);
         return;
     }

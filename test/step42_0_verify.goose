@@ -106,11 +106,11 @@ fn main() { print(one_val()); }
              find(err1[..], "\"verdict\":\"PASS\"") >= 0 &&
              find(err3[..], "\"verdict\":\"PASS\"") >= 0 &&
              find(err1[..], "\"claims\":{\"z3\":[") >= 0 &&
-             find(err3[..], "z3fn8: 3 hit, 1 miss") >= 0 &&
+             find(err3[..], "z3fn9: 3 hit, 1 miss") >= 0 &&
              frc1 == 0 && frc2 == 0 && frc3 == 0 &&
              fe1[..] == fe2[..] &&
              find(fe1[..], "\"verdict\":\"PASS\"") >= 0 &&
-             find(fe3[..], "z3fn8: 2 hit, 0 miss") >= 0;
+             find(fe3[..], "z3fn9: 2 hit, 0 miss") >= 0;
     test::check(r, "g1_g2_z3fn8_opaque_and_sealed_verdict_full_replay", ok);
 }
 

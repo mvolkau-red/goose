@@ -12,6 +12,7 @@ specification. The other documents cover the library, tools, and compiler.
 | [README](../README.md) | What Goose is and why, in one page, with the numbers. | You want to know whether to look further. |
 | [Tutorial](tutorial.md) | The language by example, concentrating on what is different about Goose: where values live, the array family, references that survive growth, enums in two sizes, `return … from`, threads. | You are new to Goose. It takes about an afternoon to read. |
 | [Language reference](reference.md) | Every feature organized by topic, with a compiling example for each, linking into the specification for every rule. | You know the basics and want complete coverage, or want to look something up. |
+| [Gfork Syntax Additions & Live DX Gap Matrix](gfork_syntax_and_dx.md) | Concise Gfork-vs-Goose syntax delta (`0` new reserved keywords, strict 4-sigil rules), 95/5 One-Way table ("Write THIS, Never THAT"), and live DX gap/tarpit tracker. | You already know Goose/Rust/Go/Zig and want the exact Gfork delta & canonical idioms. |
 | [Specification](goose_spec.md) | The exact rules, in the language an implementor needs: size classes, construction, the lifetime and shrink rules, the compilation model, the representation. | You want to know why something did not compile, or are writing an implementation. |
 
 ## Library and tools

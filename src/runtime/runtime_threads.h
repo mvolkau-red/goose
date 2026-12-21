@@ -175,6 +175,79 @@ typedef pthread_cond_t gs_cond;
 
 #endif
 
+/* Atomic helpers shared by queues, mailboxes, and the par-for pool (`CP-136`). */
+#if !defined(__TINYC__) && (defined(__GNUC__) || defined(__clang__))
+#define GS_PAR_ATOMIC 1
+static inline int64_t gs_at_load64(const volatile int64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void gs_at_store64(volatile int64_t *p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+static inline int32_t gs_at_load32s(const volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline int32_t gs_at_load32s_sc(const volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+static inline int32_t gs_at_fadd32s_sc(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST); }
+static inline int gs_at_cas32s(volatile int32_t *p, int32_t exp, int32_t des) {
+    return __atomic_compare_exchange_n(p, &exp, des, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline uint32_t gs_at_load32_sc(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline void gs_at_store32_sc(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+static inline uint32_t gs_at_fadd32u_sc(volatile uint32_t *p, uint32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST); }
+#elif defined(_MSC_VER) && !defined(__TINYC__)
+#define GS_PAR_ATOMIC 1
+static inline int64_t gs_at_load64(const volatile int64_t *p) {
+#if defined(_M_ARM64)
+    return (int64_t)__ldar64((const volatile unsigned __int64 *)p);
+#elif defined(_M_X64)
+    int64_t v = (int64_t)__iso_volatile_load64((const volatile __int64 *)p);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return InterlockedOr64((volatile LONG64 *)p, 0);
+#endif
+}
+static inline void gs_at_store64(volatile int64_t *p, int64_t v) { InterlockedExchange64((volatile LONG64 *)p, v); }
+static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return InterlockedExchangeAdd64((volatile LONG64 *)p, d); }
+static inline int32_t gs_at_load32s(const volatile int32_t *p) {
+#if defined(_M_ARM64)
+    return (int32_t)__ldar32((const volatile unsigned int *)p);
+#elif defined(_M_X64)
+    int32_t v = (int32_t)__iso_volatile_load32((const volatile int *)p);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return (int32_t)InterlockedOr((volatile LONG *)p, 0);
+#endif
+}
+static inline int32_t gs_at_load32s_sc(const volatile int32_t *p) { return gs_at_load32s(p); }
+static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return (int32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d); }
+static inline int32_t gs_at_fadd32s_sc(volatile int32_t *p, int32_t d) { return gs_at_fadd32s(p, d); }
+static inline int gs_at_cas32s(volatile int32_t *p, int32_t exp, int32_t des) {
+    return InterlockedCompareExchange((volatile LONG *)p, (LONG)des, (LONG)exp) == (LONG)exp;
+}
+static inline uint32_t gs_at_load32(const volatile uint32_t *p) {
+#if defined(_M_ARM64)
+    return (uint32_t)__ldar32((const volatile unsigned int *)p);
+#elif defined(_M_X64)
+    uint32_t v = (uint32_t)__iso_volatile_load32((const volatile int *)p);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return (uint32_t)InterlockedOr((volatile LONG *)p, 0);
+#endif
+}
+static inline uint32_t gs_at_load32_sc(const volatile uint32_t *p) { return gs_at_load32(p); }
+static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline void gs_at_store32_sc(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline uint32_t gs_at_fadd32u_sc(volatile uint32_t *p, uint32_t d) {
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d);
+}
+#else
+#define GS_PAR_ATOMIC 0
+#endif
+
 /* ---------------------------------------------------------------------------
    Workers. Each runs its thread program on a fresh stack block; flat argument
    values are packed by the caller into one contiguous buffer and unpacked by
@@ -210,6 +283,7 @@ typedef struct gs_mbox {
     gs_mutex mutex;
     gs_cond cond;
     int wake_r, wake_w;   /* the doorbell pipe of mail_fd(), -1 until asked for */
+    char pad_line[16];    /* pad Win64 48B struct to 64B cache line (`CP-136`) */
 } gs_mbox;
 #define GS_THASH 4096
 static gs_thread *gs_thash[GS_THASH];
@@ -434,7 +508,8 @@ GS_API void gs_free_msg(uint8_t *msg) {
 
 struct gs_qstate {
     gs_qnode *head, *tail;
-    int64_t count, limit;
+    int64_t count;
+    volatile int64_t limit;
     gs_mutex mutex;
     gs_cond cond;
 };
@@ -555,7 +630,11 @@ GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line) {
     if (n <= 0) gs_abort(GS_E_QBOUND, file, line);
     struct gs_qstate *s = *q;
     gs_mutex_lock(&s->mutex);
-    s->limit = n;
+    #if GS_PAR_ATOMIC
+        gs_at_store64(&s->limit, n);
+    #else
+        s->limit = n;
+    #endif
     gs_mutex_unlock(&s->mutex);
 }
 
@@ -641,10 +720,14 @@ static gs_mbox *gs_my_mbox(void) {
 
 static int64_t gs_qlimit_of(gs_queue *q) {
     struct gs_qstate *s = *q;
-    gs_mutex_lock(&s->mutex);
-    int64_t n = s->limit;
-    gs_mutex_unlock(&s->mutex);
-    return n;
+    #if GS_PAR_ATOMIC
+        return gs_at_load64(&s->limit);
+    #else
+        gs_mutex_lock(&s->mutex);
+        int64_t n = s->limit;
+        gs_mutex_unlock(&s->mutex);
+        return n;
+    #endif
 }
 
 /* Links n, which the mailbox then owns, unless it holds `limit` messages.
@@ -800,28 +883,14 @@ GS_API int64_t gs_mail_fd(void) {
 #include <limits.h>
 #endif
 
-#if !defined(__TINYC__) && (defined(__GNUC__) || defined(__clang__))
-#define GS_PAR_ATOMIC 1
-static inline int64_t gs_at_load64(const volatile int64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline void gs_at_store64(volatile int64_t *p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
-static inline int32_t gs_at_load32s(const volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
-static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-#elif defined(_MSC_VER) && !defined(__TINYC__)
-#define GS_PAR_ATOMIC 1
-static inline int64_t gs_at_load64(const volatile int64_t *p) { return InterlockedOr64((volatile LONG64 *)p, 0); }
-static inline void gs_at_store64(volatile int64_t *p, int64_t v) { InterlockedExchange64((volatile LONG64 *)p, v); }
-static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return InterlockedExchangeAdd64((volatile LONG64 *)p, d); }
-static inline int32_t gs_at_load32s(const volatile int32_t *p) { return (int32_t)InterlockedOr((volatile LONG *)p, 0); }
-static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
-static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return (int32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d); }
-static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return (uint32_t)InterlockedOr((volatile LONG *)p, 0); }
-static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
-#else
-#define GS_PAR_ATOMIC 0
+#if defined(_WIN32) && GS_PAR_ATOMIC
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+typedef BOOL (WINAPI *gs_woa_fn)(volatile VOID *, PVOID, SIZE_T, DWORD);
+typedef VOID (WINAPI *gs_wba_fn)(PVOID);
+static gs_woa_fn gs_win_wait_addr;
+static gs_wba_fn gs_win_wake_one, gs_win_wake_all;
 #endif
 
 #define GS_PAR_SPIN 256
@@ -830,11 +899,12 @@ static struct {
     gs_mutex mu;
     gs_cond wake, done;
     int64_t n;                 /* pool threads; -1 until the first loop */
-    int busy;
+    volatile int32_t inited;   /* 1 once gs_par_start() has finished */
+    volatile int32_t busy;     /* atomic 0/1 claim for active par-for loop */
     char pad_gen[64];          /* Isolate spin-read gen/waiters from lock/cond line. */
-    volatile uint32_t gen;     /* monotonic loop generation (futex word on Linux) */
+    volatile uint32_t gen;     /* monotonic loop generation (futex / WaitOnAddress word) */
     volatile uint32_t waiters; /* parked worker count, to skip wake syscall when spinning */
-    volatile uint32_t caller_wait; /* caller parked on active futex (Linux) */
+    volatile uint32_t caller_wait; /* caller parked on active futex / WaitOnAddress */
     char pad0[64];             /* Isolate contended chunk counter `next`. */
     volatile int64_t next;
     char pad_act[64];          /* Isolate completion counter `active` from `next`. */
@@ -846,7 +916,7 @@ static struct {
     void (*fn_c)(void *, int64_t, int64_t, int64_t);
     void *env;
     int64_t lo, hi, grain, chunks;
-} gs_par = { GS_MUTEX_INIT, GS_COND_INIT, GS_COND_INIT, -1 };
+} gs_par = { GS_MUTEX_INIT, GS_COND_INIT, GS_COND_INIT, -1, 0, 0 };
 static GS_TLS int gs_par_in;           /* this thread is running chunks of a loop */
 
 /* The first iteration of chunk c of p, rounded down to a multiple of grain. */
@@ -931,6 +1001,19 @@ static void *gs_par_thread(void *p)
                     while ((g = __atomic_load_n(&gs_par.gen, __ATOMIC_SEQ_CST)) == seen)
                         syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
                     __atomic_fetch_sub(&gs_par.waiters, 1, __ATOMIC_RELAXED);
+                #elif defined(_WIN32)
+                    if (gs_win_wait_addr) {
+                        gs_at_fadd32u_sc(&gs_par.waiters, 1u);
+                        while ((g = gs_at_load32_sc(&gs_par.gen)) == seen)
+                            gs_win_wait_addr((volatile VOID *)&gs_par.gen, &seen, sizeof(seen), INFINITE);
+                        gs_at_fadd32u_sc(&gs_par.waiters, (uint32_t)-1);
+                    } else {
+                        gs_mutex_lock(&gs_par.mu);
+                        gs_par.waiters++;
+                        while ((g = gs_at_load32(&gs_par.gen)) == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
+                        gs_par.waiters--;
+                        gs_mutex_unlock(&gs_par.mu);
+                    }
                 #else
                     gs_mutex_lock(&gs_par.mu);
                     gs_par.waiters++;
@@ -945,6 +1028,17 @@ static void *gs_par_thread(void *p)
                 if (__atomic_fetch_add(&gs_par.active, -1, __ATOMIC_SEQ_CST) == 1) {
                     if (__atomic_load_n(&gs_par.caller_wait, __ATOMIC_SEQ_CST))
                         syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+                }
+            #elif defined(_WIN32)
+                if (gs_at_fadd32s_sc(&gs_par.active, -1) == 1) {
+                    if (gs_win_wait_addr) {
+                        if (gs_at_load32_sc(&gs_par.caller_wait))
+                            gs_win_wake_one((PVOID)&gs_par.active);
+                    } else {
+                        gs_mutex_lock(&gs_par.mu);
+                        gs_cond_signal(&gs_par.done);
+                        gs_mutex_unlock(&gs_par.mu);
+                    }
                 }
             #else
                 if (gs_at_fadd32s(&gs_par.active, -1) == 1) {
@@ -969,6 +1063,17 @@ static void *gs_par_thread(void *p)
 
 /* Decides the pool's size and makes its threads. Under gs_par.mu. */
 static void gs_par_start(void) {
+    #if defined(_WIN32) && GS_PAR_ATOMIC
+        HMODULE synch = GetModuleHandleW(L"api-ms-win-core-synch-l1-2-0.dll");
+        if (!synch) synch = LoadLibraryExW(L"api-ms-win-core-synch-l1-2-0.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (synch) {
+            gs_win_wait_addr = (gs_woa_fn)(void *)GetProcAddress(synch, "WaitOnAddress");
+            gs_win_wake_one  = (gs_wba_fn)(void *)GetProcAddress(synch, "WakeByAddressSingle");
+            gs_win_wake_all  = (gs_wba_fn)(void *)GetProcAddress(synch, "WakeByAddressAll");
+            if (!gs_win_wait_addr || !gs_win_wake_one || !gs_win_wake_all)
+                gs_win_wait_addr = NULL;
+        }
+    #endif
     int64_t n = gs_hardware_threads();
     const char *env = getenv("GOOSE_THREADS");
     if (env && *env) {
@@ -1003,6 +1108,26 @@ static void gs_par_start(void) {
     }
 }
 
+static void gs_par_ensure_init(void) {
+    #if GS_PAR_ATOMIC
+        if (GS_LIKELY(gs_at_load32s(&gs_par.inited))) return;
+    #endif
+    gs_mutex_lock(&gs_par.mu);
+    if (gs_par.n < 0) gs_par_start();
+    #if GS_PAR_ATOMIC
+        gs_at_store32s(&gs_par.inited, 1);
+    #else
+        gs_par.inited = 1;
+    #endif
+    gs_mutex_unlock(&gs_par.mu);
+}
+
+GS_API int64_t gs_par_max_chunks(void) {
+    gs_par_ensure_init();
+    int64_t c = gs_par.n + 1;
+    return c < 1 ? 1 : (c > 1024 ? 1024 : c);
+}
+
 static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
                           void (*fn_c)(void *, int64_t, int64_t, int64_t),
                           void *env, int64_t lo, int64_t hi, int64_t grain) {
@@ -1011,33 +1136,41 @@ static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
         if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
         return 1;
     }
-    gs_mutex_lock(&gs_par.mu);
-    if (gs_par.n < 0) gs_par_start();
-    if (gs_par.n == 0 || gs_par.busy || (uint64_t)hi - (uint64_t)lo < 2) {
-        gs_mutex_unlock(&gs_par.mu);
-        if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
-        return 1;
-    }
-    gs_par.busy = 1;
-    gs_par.fn = fn;
-    gs_par.fn_c = fn_c;
-    gs_par.env = env;
-    gs_par.lo = lo;
-    gs_par.hi = hi;
-    gs_par.grain = grain;
-    int64_t nchunks = gs_par.n + 1;
-    gs_par.chunks = nchunks;
     #if GS_PAR_ATOMIC
+        gs_par_ensure_init();
+        if (gs_par.n == 0 || (uint64_t)hi - (uint64_t)lo < 2 || !gs_at_cas32s(&gs_par.busy, 0, 1)) {
+            if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
+            return 1;
+        }
+        gs_par.fn = fn;
+        gs_par.fn_c = fn_c;
+        gs_par.env = env;
+        gs_par.lo = lo;
+        gs_par.hi = hi;
+        gs_par.grain = grain;
+        int64_t nchunks = gs_par.n + 1;
+        gs_par.chunks = nchunks;
         gs_at_store64(&gs_par.next, 0);
         gs_at_store32s(&gs_par.active, (int32_t)gs_par.n);
         gs_par.msg = NULL;
         uint32_t next_gen = gs_par.gen + 1;
         #ifdef __linux__
             __atomic_store_n(&gs_par.gen, next_gen, __ATOMIC_SEQ_CST);
-            gs_mutex_unlock(&gs_par.mu);
             if (__atomic_load_n(&gs_par.waiters, __ATOMIC_SEQ_CST) > 0)
                 syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        #elif defined(_WIN32)
+            if (gs_win_wait_addr) {
+                gs_at_store32_sc(&gs_par.gen, next_gen);
+                if (gs_at_load32_sc(&gs_par.waiters) > 0)
+                    gs_win_wake_all((PVOID)&gs_par.gen);
+            } else {
+                gs_mutex_lock(&gs_par.mu);
+                gs_at_store32(&gs_par.gen, next_gen);
+                if (gs_par.waiters > 0) gs_cond_broadcast(&gs_par.wake);
+                gs_mutex_unlock(&gs_par.mu);
+            }
         #else
+            gs_mutex_lock(&gs_par.mu);
             gs_at_store32(&gs_par.gen, next_gen);
             if (gs_par.waiters > 0) gs_cond_broadcast(&gs_par.wake);
             gs_mutex_unlock(&gs_par.mu);
@@ -1054,21 +1187,47 @@ static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
                 while ((rem = __atomic_load_n(&gs_par.active, __ATOMIC_SEQ_CST)) > 0)
                     syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAIT_PRIVATE, rem, NULL, NULL, 0);
                 __atomic_store_n(&gs_par.caller_wait, 0, __ATOMIC_RELAXED);
+            #elif defined(_WIN32)
+                if (gs_win_wait_addr) {
+                    gs_at_store32_sc(&gs_par.caller_wait, 1u);
+                    while ((rem = gs_at_load32s_sc(&gs_par.active)) > 0)
+                        gs_win_wait_addr((volatile VOID *)&gs_par.active, &rem, sizeof(rem), INFINITE);
+                    gs_at_store32(&gs_par.caller_wait, 0u);
+                } else {
+                    gs_mutex_lock(&gs_par.mu);
+                    while (gs_at_load32s(&gs_par.active) > 0) gs_cond_wait(&gs_par.done, &gs_par.mu);
+                    gs_mutex_unlock(&gs_par.mu);
+                }
             #else
                 gs_mutex_lock(&gs_par.mu);
                 while (gs_at_load32s(&gs_par.active) > 0) gs_cond_wait(&gs_par.done, &gs_par.mu);
                 gs_mutex_unlock(&gs_par.mu);
             #endif
         }
-        gs_mutex_lock(&gs_par.mu);
-        gs_par.busy = 0;
+        /* All workers observed active == 0 with acquire semantics before here, so reading msg is race-free. */
         uint8_t *msg = gs_par.msg;
         int64_t len = gs_par.msglen;
         gs_par.msg = NULL;
-        gs_mutex_unlock(&gs_par.mu);
+        gs_at_store32s(&gs_par.busy, 0);
     #else
+        gs_mutex_lock(&gs_par.mu);
+        if (gs_par.n < 0) gs_par_start();
+        if (gs_par.n == 0 || gs_par.busy || (uint64_t)hi - (uint64_t)lo < 2) {
+            gs_mutex_unlock(&gs_par.mu);
+            if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
+            return 1;
+        }
+        gs_par.busy = 1;
+        gs_par.fn = fn;
+        gs_par.fn_c = fn_c;
+        gs_par.env = env;
+        gs_par.lo = lo;
+        gs_par.hi = hi;
+        gs_par.grain = grain;
+        int64_t nchunks = gs_par.n + 1;
+        gs_par.chunks = nchunks;
         gs_par.next = 0;
-        gs_par.active = gs_par.n;
+        gs_par.active = (int32_t)gs_par.n;
         gs_par.msg = NULL;
         gs_par.gen++;
         gs_cond_broadcast(&gs_par.wake);

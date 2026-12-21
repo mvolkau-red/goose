@@ -1694,7 +1694,7 @@ struct Parser {
         for (auto f = fileidx; ast.runsites.count(f); f = ast.runsites[f].fileidx) depth++;
         if (depth >= 8) Error("#run nests too deep: its text emits a #run, which emits one again");
         name = cat(rq.file, "#run", rq.nth);
-        if (ast.eval_notes_fn && !rq.value && !rq.internal) ast.eval_notes_fn(ast);
+        if (OriginFile() == 0 && ast.eval_notes_fn && !rq.value && !rq.internal) ast.eval_notes_fn(ast);
         try {
             result = ast.comptime(rq, name);
         } catch (CompileError &e) {
@@ -4883,21 +4883,35 @@ struct Parser {
                 q->fn_ns = curns;
                 q->name = first;
             }
+            if (IsNext(T_LT)) {
+                do {
+                    q->types.push_back(ParseType());
+                } while (IsNext(T_COMMA));
+                ExpectClosingAngle("effects target generic arguments");
+            }
             ExpectClosingAngle("effects query");
             Expect(T_LPAREN, "effects<F>() requires ()");
             Expect(T_RPAREN, "effects<F>() takes no arguments");
             if (IsNext(T_DOT)) {
                 auto meth = ExpectIdent("effects<F>() method");
-                if (meth != "has") Error(cat("effects<F>() only supports .has(<Effect>), got .", meth));
-                Expect(T_LPAREN, "effects<F>().has(...)");
-                if (lex.tok == T_STRLIT) {
-                    q->arg = string(lex.sval);
-                    lex.Next();
+                if (meth == "has") {
+                    Expect(T_LPAREN, "effects<F>().has(...)");
+                    if (lex.tok == T_STRLIT) {
+                        q->arg = string(lex.sval);
+                        lex.Next();
+                    } else {
+                        q->arg = string(ExpectIdent("effect name"));
+                    }
+                    Expect(T_RPAREN, "effects<F>().has(...)");
+                    q->query = Q_EFFECTS_HAS;
+                } else if (meth == "subset_of") {
+                    Expect(T_LPAREN, "effects<F>().subset_of(...)");
+                    q->resolved = ParseExpr();
+                    Expect(T_RPAREN, "effects<F>().subset_of(...)");
+                    q->query = Q_EFFECTS_SUBSET;
                 } else {
-                    q->arg = string(ExpectIdent("effect name"));
+                    Error(cat("effects<F>() supports .has(<Effect>) or .subset_of(<Mask>), got .", meth));
                 }
-                Expect(T_RPAREN, "effects<F>().has(...)");
-                q->query = Q_EFFECTS_HAS;
             }
             return Finish(q);
         }

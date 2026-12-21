@@ -165,9 +165,8 @@ fn aead_open(key32: const u8[:], nonce12: const u8[:], aad: const u8[:],
 
 // ---- Drop-In `merkle_log` `Signer` Seam (Ed25519, 64B Signature) ----
 
-#secret
 sealed struct Ed25519Signer {
-    priv: u8[32] = [0; 32],
+    #secret priv: u8[32] = [0; 32],
     pub:  u8[32] = [0; 32],
 }
 

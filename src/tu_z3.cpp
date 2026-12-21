@@ -78,8 +78,9 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     prover->collect_claims = (cfg.verdict_mode == "claims" || cfg.verdict_mode == "full");
     prover->z3_stats = cfg.z3_stats;
     prover->z3_quake = cfg.z3_quake;
+    prover->dump_smt_dir = cfg.dump_smt_dir;
     prover->enable_fn_cache = !cfg.report && !cfg.test &&
-                              !cfg.z3_stats && cfg.z3_quake == 0;
+                              !cfg.z3_stats && cfg.z3_quake == 0 && cfg.dump_smt_dir.empty();
     if (cfg.mutate) prover->Mutate();
     prover->Run();
     return prover->FinishAndReport(bce, cfg);

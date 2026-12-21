@@ -201,7 +201,8 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         }
         case B_TO_BYTES: return EmitToBytes(an, d0, ln);
         case B_BYTES_OF: return EmitBytesOf(c, an, ln);
-        case B_RAW_SLICE: {
+        case B_RAW_SLICE:
+        case B_RAW_SLICE_MUT: {
             if (an[0]->exprtype && IsPlainRef(an[0]->exprtype)) (void)GenX(an[0]);
             else (void)GenLoc(an[0]);
             auto pv = GenPure(an[1]);

@@ -218,9 +218,25 @@ GOOSE_IMPL void CodeGen::FindSplitRootParams() {
     unordered_map<const VarDef *, const VarDef *> standsfor;
     set<const VarDef *> fixed;
     unordered_map<const VarDef *, vector<const VarDef *>> forwards;
-    for (auto sp : livespecs)
-        for (auto p : sp->params)
-            if (rootref(p) && !knownrootparams.count(p)) standsfor[p] = p;
+    auto split_count = [&](const VarDef *v) -> int {
+        auto ri = SI(v->type->ref->sub);
+        int cnt = 0;
+        for (size_t f = 0; f < ri->ftypes.size(); f++) {
+            if (!ri->ftypes[f]) continue;
+            cnt += IsResz(ri->ftypes[f]) ? 2 : 1;
+        }
+        return cnt;
+    };
+    for (auto sp : livespecs) {
+        int fn_split = 0;
+        for (auto p : sp->params) {
+            if (!rootref(p) || knownrootparams.count(p)) continue;
+            int sc = split_count(p);
+            if (sc > 8 || fn_split + sc > 8) continue;   // `CP-026a`: prevent Win64 ABI stack-push explosions.
+            fn_split += sc;
+            standsfor[p] = p;
+        }
+    }
     if (standsfor.empty()) return;
     auto opaque = [&](FnSpec *k) {
         if (k) for (auto p : k->params) fixed.insert(p);
@@ -320,8 +336,13 @@ GOOSE_IMPL void CodeGen::PushRootMembers(vector<string> &args, TypeExpr *t, stri
 }
 
 GOOSE_IMPL void CodeGen::CollectSpecs() {
+    auto is_verify_only = [](const SFunction *sf) {
+        if (!sf) return false;
+        for (auto &n : sf->notes) if (n.name == "verify_only") return true;
+        return false;
+    };
     for (auto sp : ast.fnspecs)
-        if (sp->live && sp->body) livespecs.push_back(sp);
+        if (sp->live && sp->body && !is_verify_only(sp->sf)) livespecs.push_back(sp);
     // Names: suffix whenever the goose name maps to more than one live
     // spec (overloads or multiple specializations).
     map<string_view, int> namecount;
@@ -337,7 +358,8 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                      sp->sf != ast.MainFunction();
         for (size_t i = 0; i < sp->rets.size(); i++)
             if (si.cret < 0 && IsFix(sp->rets[i]) && !PtrAbi(sp->rets[i]) &&
-                !NeedsResultLocation(sp->rets[i]))
+                !NeedsResultLocation(sp->rets[i]) &&
+                !(EraseZeroSpec(sp) && ZeroField(sp->rets[i])))
                 si.cret = (int)i;
         for (auto t : sp->needs)
             if (!fromids.count(t)) fromids[t] = (int)fromids.size() + 1;
@@ -639,7 +661,8 @@ GOOSE_IMPL bool CodeGen::SliceRestrict(FnSpec *sp, size_t i) {
     // without blocking identically-qualified specializations from merging.
     auto &ra = sp->roots[i];
     if (!ra.exact || ra.cls <= 0 || ra.depthkey == 0 || ra.unknown) return false;
-    if (sp->sf->isextern || sp->sf->isexport || !SInfo(sp).freevars.empty()) return false;
+    if (sp->sf->isextern || sp->sf->isexport) return false;
+    for (auto fv : SInfo(sp).freevars) if (!FvByValue(fv)) return false;
     for (size_t j = 0; j < sp->roots.size(); j++) {
         if (j == i) continue;
         if (j < sp->views.size() && sp->views[j].cls == ra.cls) return false;
@@ -702,6 +725,10 @@ GOOSE_IMPL string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
     for (size_t i = 0; i < sp->params.size(); i++) {
         auto vd = sp->params[i];
         auto pt = sp->argtypes[i];
+        if (EraseZeroParam(sp, i)) {
+            if (decls) erasedvars.insert(vd);
+            continue;
+        }
         auto pn = decls ? LocalName(vd) : cat("p", i);
         if (IsPoolParam(sp, i)) {
             EmitCoreTypes();
@@ -751,8 +778,12 @@ GOOSE_IMPL string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
     }
     auto fvn = 0;
     for (auto fv : si.freevars) {
-        auto fn = decls ? LocalName(const_cast<VarDef *>(fv)) : cat("fv", fvn++);
         auto ft = fv->type;
+        if (ZeroField(ft) && CanEraseZeroVar(fv)) {
+            if (decls) erasedvars.insert(fv);
+            continue;
+        }
+        auto fn = decls ? LocalName(const_cast<VarDef *>(fv)) : cat("fv", fvn++);
         if (fv->reusable) {
             EmitCoreTypes();
             addval(ft, true, "gs_pref", fn);
@@ -768,12 +799,18 @@ GOOSE_IMPL string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
             add(cat("uint8_t *", fn));
         } else if (FvByValue(fv)) {
             add(cat(VarCT(fv), " ", fn));
+        } else if (ParRestrictSliceFv(sp, fv)) {
+            addval(ft, false, VarCT(fv), fn, true);
+        } else if (ParRestrictFv(sp, fv) && ft->kind == TY_ARRAY && ft->arr && ft->arr->akind == A_FIXED) {
+            add(cat(VarCT(fv), " *__restrict ", fn));
+            if (decls) fvptr.insert(fv);
         } else {
             add(cat(VarCT(fv), " *", fn));
             if (decls) fvptr.insert(fv);
         }
     }
     for (size_t i = 0; i < sp->rets.size(); i++) {
+        if (EraseZeroSpec(sp) && ZeroField(sp->rets[i])) continue;
         if (IsResz(sp->rets[i]) || (er && i == 0)) {
             // Elements go to the destination stack; the count comes back
             // through the length out-parameter (C.3's element-run form —

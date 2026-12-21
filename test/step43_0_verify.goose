@@ -184,6 +184,7 @@ fn main() {
         let p_sf = str(wdir, "/gs43_sec_field_", tag, ".goose");
         defer { let _ = delete_file(p_sf[..]); }
         assert(write_file(p_sf[..], """
+import secret;
 struct KeyBox {
     @secret
     key: u64,
@@ -194,7 +195,7 @@ fn mix_key(k: KeyBox, salt: u64) -> u64 {
 }
 fn main() {
     let kb = KeyBox { key: 99, pub_id: 7 };
-    print(mix_key(kb, 123));
+    print(secret::declassify(mix_key(kb, 123)));
 }
 """));
         var out4: u8[>..] = []; var err4: u8[>..] = [];
@@ -232,7 +233,7 @@ fn main() {
         test::check(r, "2a.cf_req_cold_pass", rc1 == 0 && (has(o1[..], "verdict: PASS") || has(e1[..], "verdict: PASS")));
         test::check(r, "2b.cf_req_warm_cas_hit",
                     rc2 == 0 && (has(o2[..], "verdict: PASS") || has(e2[..], "verdict: PASS")) &&
-                    (has(e2[..], "z3fn8: 1 hit") || has(e2[..], "z3fn8: 2 hit")));
+                    (has(e2[..], "z3fn9: 1 hit") || has(e2[..], "z3fn9: 2 hit")));
 
         let p_op = str(wdir, "/gs43_op_blame_", tag, ".goose");
         defer { let _ = delete_file(p_op[..]); }

@@ -744,7 +744,7 @@ struct AstSemanticHasher {
                 auto x = static_cast<const ConstQuery *>(n);
                 h.UpdateByte((uint8_t)x->query);
                 Str(h, x->fn_ns);
-                if (x->query == Q_EFFECTS_HAS || x->query == Q_EFFECTS_MASK) {
+                if (x->query == Q_EFFECTS_HAS || x->query == Q_EFFECTS_MASK || x->query == Q_EFFECTS_SUBSET) {
                     int tid = x->explicit_ns ? -1 : sc.LookupTy(x->name);
                     if (tid >= 0) { Tag(h, "$t"); U64(h, (uint64_t)tid); }
                     else Str(h, x->name);
@@ -754,6 +754,7 @@ struct AstSemanticHasher {
                 Str(h, x->arg);
                 U64(h, (uint64_t)x->types.size());
                 for (auto t : x->types) HashType(h, t, sc, depth + 1, concrete_mode);
+                if (x->query == Q_EFFECTS_SUBSET && x->resolved) HashNode(h, x->resolved, sc, depth + 1, concrete_mode);
                 break;
             }
             case NK_ConstAssert: {

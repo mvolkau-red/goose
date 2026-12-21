@@ -1387,12 +1387,15 @@ GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t 
                        int64_t grain);
 GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
                             int64_t hi, int64_t grain);
+GS_API int64_t gs_par_max_chunks(void);
 #define GS_PAR_FOR(fn, env, lo, hi, grain) gs_par_for((fn), (env), (lo), (hi), (grain))
 #define GS_PAR_FOR_C(fn, env, lo, hi, grain) gs_par_for_c((fn), (env), (lo), (hi), (grain))
+#define GS_PAR_MAX_CHUNKS() gs_par_max_chunks()
 #else
 #define GS_PAR_FOR(fn, env, lo, hi, grain) (fn)((env), (lo), (hi))
 #define GS_PAR_FOR_C(fn, env, lo, hi, grain) \
     ((lo) < (hi) ? ((fn)((env), 0, (lo), (hi)), (int64_t)1) : (int64_t)0)
+#define GS_PAR_MAX_CHUNKS() ((int64_t)1)
 #endif
 
 )GSRT"
@@ -5073,7 +5076,22 @@ R"GSRT(static void gs_crc32c_tbl_init(void) {
 
 )GSRT"
 R"GSRT(/* Race-free one-time init for both gs_rt_start() and callers before it (e.g. --shared libs). */
-static void gs_hw_ensure_init(void) {
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__)
+static inline int gs_hw_load_inited(void) {
+#if defined(_M_ARM64)
+    return (int)__ldar32((const volatile unsigned int *)&gs_hw_inited);
+#elif defined(_M_X64)
+    int v = __iso_volatile_load32((const volatile int *)&gs_hw_inited);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return (int)_InterlockedOr((volatile long *)&gs_hw_inited, 0);
+#endif
+}
+#endif
+
+)GSRT"
+R"GSRT(static void gs_hw_ensure_init(void) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     if (GS_LIKELY(__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) == 2)) return;
     int expected = 0;
@@ -5084,14 +5102,14 @@ static void gs_hw_ensure_init(void) {
     } else {
         while (__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
     }
-#elif defined(_MSC_VER)
-    if (GS_LIKELY(_InterlockedOr((volatile long *)&gs_hw_inited, 0) == 2)) return;
+#elif defined(_MSC_VER) && !defined(__TINYC__)
+    if (GS_LIKELY(gs_hw_load_inited() == 2)) return;
     if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
         gs_scan_init();
         gs_crc32c_tbl_init();
         _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
     } else {
-        while (_InterlockedOr((volatile long *)&gs_hw_inited, 0) != 2) gs_cpu_pause();
+        while (gs_hw_load_inited() != 2) gs_cpu_pause();
     }
 #else
     if (!gs_hw_inited) {
@@ -5590,6 +5608,80 @@ typedef pthread_cond_t gs_cond;
 R"GSRT(#endif
 
 )GSRT"
+R"GSRT(/* Atomic helpers shared by queues, mailboxes, and the par-for pool (`CP-136`). */
+#if !defined(__TINYC__) && (defined(__GNUC__) || defined(__clang__))
+#define GS_PAR_ATOMIC 1
+static inline int64_t gs_at_load64(const volatile int64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void gs_at_store64(volatile int64_t *p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+static inline int32_t gs_at_load32s(const volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline int32_t gs_at_load32s_sc(const volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+static inline int32_t gs_at_fadd32s_sc(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST); }
+static inline int gs_at_cas32s(volatile int32_t *p, int32_t exp, int32_t des) {
+    return __atomic_compare_exchange_n(p, &exp, des, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline uint32_t gs_at_load32_sc(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline void gs_at_store32_sc(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+static inline uint32_t gs_at_fadd32u_sc(volatile uint32_t *p, uint32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST); }
+#elif defined(_MSC_VER) && !defined(__TINYC__)
+#define GS_PAR_ATOMIC 1
+static inline int64_t gs_at_load64(const volatile int64_t *p) {
+#if defined(_M_ARM64)
+    return (int64_t)__ldar64((const volatile unsigned __int64 *)p);
+#elif defined(_M_X64)
+    int64_t v = (int64_t)__iso_volatile_load64((const volatile __int64 *)p);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return InterlockedOr64((volatile LONG64 *)p, 0);
+#endif
+}
+static inline void gs_at_store64(volatile int64_t *p, int64_t v) { InterlockedExchange64((volatile LONG64 *)p, v); }
+static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return InterlockedExchangeAdd64((volatile LONG64 *)p, d); }
+static inline int32_t gs_at_load32s(const volatile int32_t *p) {
+#if defined(_M_ARM64)
+    return (int32_t)__ldar32((const volatile unsigned int *)p);
+#elif defined(_M_X64)
+    int32_t v = (int32_t)__iso_volatile_load32((const volatile int *)p);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return (int32_t)InterlockedOr((volatile LONG *)p, 0);
+#endif
+}
+static inline int32_t gs_at_load32s_sc(const volatile int32_t *p) { return gs_at_load32s(p); }
+static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return (int32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d); }
+static inline int32_t gs_at_fadd32s_sc(volatile int32_t *p, int32_t d) { return gs_at_fadd32s(p, d); }
+static inline int gs_at_cas32s(volatile int32_t *p, int32_t exp, int32_t des) {
+    return InterlockedCompareExchange((volatile LONG *)p, (LONG)des, (LONG)exp) == (LONG)exp;
+}
+static inline uint32_t gs_at_load32(const volatile uint32_t *p) {
+#if defined(_M_ARM64)
+    return (uint32_t)__ldar32((const volatile unsigned int *)p);
+#elif defined(_M_X64)
+    uint32_t v = (uint32_t)__iso_volatile_load32((const volatile int *)p);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return (uint32_t)InterlockedOr((volatile LONG *)p, 0);
+#endif
+}
+static inline uint32_t gs_at_load32_sc(const volatile uint32_t *p) { return gs_at_load32(p); }
+static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline void gs_at_store32_sc(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static inline uint32_t gs_at_fadd32u_sc(volatile uint32_t *p, uint32_t d) {
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d);
+}
+#else
+#define GS_PAR_ATOMIC 0
+#endif
+
+)GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
    Workers. Each runs its thread program on a fresh stack block; flat argument
    values are packed by the caller into one contiguous buffer and unpacked by
@@ -5627,6 +5719,7 @@ typedef struct gs_mbox {
     gs_mutex mutex;
     gs_cond cond;
     int wake_r, wake_w;   /* the doorbell pipe of mail_fd(), -1 until asked for */
+    char pad_line[16];    /* pad Win64 48B struct to 64B cache line (`CP-136`) */
 } gs_mbox;
 #define GS_THASH 4096
 static gs_thread *gs_thash[GS_THASH];
@@ -5863,7 +5956,8 @@ R"GSRT(/* ----------------------------------------------------------------------
 )GSRT"
 R"GSRT(struct gs_qstate {
     gs_qnode *head, *tail;
-    int64_t count, limit;
+    int64_t count;
+    volatile int64_t limit;
     gs_mutex mutex;
     gs_cond cond;
 };
@@ -5993,7 +6087,11 @@ R"GSRT(GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line)
     if (n <= 0) gs_abort(GS_E_QBOUND, file, line);
     struct gs_qstate *s = *q;
     gs_mutex_lock(&s->mutex);
-    s->limit = n;
+    #if GS_PAR_ATOMIC
+        gs_at_store64(&s->limit, n);
+    #else
+        s->limit = n;
+    #endif
     gs_mutex_unlock(&s->mutex);
 }
 
@@ -6088,10 +6186,14 @@ static gs_mbox *gs_my_mbox(void) {
 )GSRT"
 R"GSRT(static int64_t gs_qlimit_of(gs_queue *q) {
     struct gs_qstate *s = *q;
-    gs_mutex_lock(&s->mutex);
-    int64_t n = s->limit;
-    gs_mutex_unlock(&s->mutex);
-    return n;
+    #if GS_PAR_ATOMIC
+        return gs_at_load64(&s->limit);
+    #else
+        gs_mutex_lock(&s->mutex);
+        int64_t n = s->limit;
+        gs_mutex_unlock(&s->mutex);
+        return n;
+    #endif
 }
 
 )GSRT"
@@ -6259,28 +6361,14 @@ R"GSRT(#ifdef __linux__
 #endif
 
 )GSRT"
-R"GSRT(#if !defined(__TINYC__) && (defined(__GNUC__) || defined(__clang__))
-#define GS_PAR_ATOMIC 1
-static inline int64_t gs_at_load64(const volatile int64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline void gs_at_store64(volatile int64_t *p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
-static inline int32_t gs_at_load32s(const volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
-static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-#elif defined(_MSC_VER) && !defined(__TINYC__)
-#define GS_PAR_ATOMIC 1
-static inline int64_t gs_at_load64(const volatile int64_t *p) { return InterlockedOr64((volatile LONG64 *)p, 0); }
-static inline void gs_at_store64(volatile int64_t *p, int64_t v) { InterlockedExchange64((volatile LONG64 *)p, v); }
-static inline int64_t gs_at_fadd64(volatile int64_t *p, int64_t d) { return InterlockedExchangeAdd64((volatile LONG64 *)p, d); }
-static inline int32_t gs_at_load32s(const volatile int32_t *p) { return (int32_t)InterlockedOr((volatile LONG *)p, 0); }
-static inline void gs_at_store32s(volatile int32_t *p, int32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
-static inline int32_t gs_at_fadd32s(volatile int32_t *p, int32_t d) { return (int32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d); }
-static inline uint32_t gs_at_load32(const volatile uint32_t *p) { return (uint32_t)InterlockedOr((volatile LONG *)p, 0); }
-static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
-#else
-#define GS_PAR_ATOMIC 0
+R"GSRT(#if defined(_WIN32) && GS_PAR_ATOMIC
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+typedef BOOL (WINAPI *gs_woa_fn)(volatile VOID *, PVOID, SIZE_T, DWORD);
+typedef VOID (WINAPI *gs_wba_fn)(PVOID);
+static gs_woa_fn gs_win_wait_addr;
+static gs_wba_fn gs_win_wake_one, gs_win_wake_all;
 #endif
 
 )GSRT"
@@ -6291,11 +6379,12 @@ R"GSRT(static struct {
     gs_mutex mu;
     gs_cond wake, done;
     int64_t n;                 /* pool threads; -1 until the first loop */
-    int busy;
+    volatile int32_t inited;   /* 1 once gs_par_start() has finished */
+    volatile int32_t busy;     /* atomic 0/1 claim for active par-for loop */
     char pad_gen[64];          /* Isolate spin-read gen/waiters from lock/cond line. */
-    volatile uint32_t gen;     /* monotonic loop generation (futex word on Linux) */
+    volatile uint32_t gen;     /* monotonic loop generation (futex / WaitOnAddress word) */
     volatile uint32_t waiters; /* parked worker count, to skip wake syscall when spinning */
-    volatile uint32_t caller_wait; /* caller parked on active futex (Linux) */
+    volatile uint32_t caller_wait; /* caller parked on active futex / WaitOnAddress */
     char pad0[64];             /* Isolate contended chunk counter `next`. */
     volatile int64_t next;
     char pad_act[64];          /* Isolate completion counter `active` from `next`. */
@@ -6307,7 +6396,7 @@ R"GSRT(static struct {
     void (*fn_c)(void *, int64_t, int64_t, int64_t);
     void *env;
     int64_t lo, hi, grain, chunks;
-} gs_par = { GS_MUTEX_INIT, GS_COND_INIT, GS_COND_INIT, -1 };
+} gs_par = { GS_MUTEX_INIT, GS_COND_INIT, GS_COND_INIT, -1, 0, 0 };
 static GS_TLS int gs_par_in;           /* this thread is running chunks of a loop */
 
 )GSRT"
@@ -6396,6 +6485,19 @@ static void *gs_par_thread(void *p)
                     while ((g = __atomic_load_n(&gs_par.gen, __ATOMIC_SEQ_CST)) == seen)
                         syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
                     __atomic_fetch_sub(&gs_par.waiters, 1, __ATOMIC_RELAXED);
+                #elif defined(_WIN32)
+                    if (gs_win_wait_addr) {
+                        gs_at_fadd32u_sc(&gs_par.waiters, 1u);
+                        while ((g = gs_at_load32_sc(&gs_par.gen)) == seen)
+                            gs_win_wait_addr((volatile VOID *)&gs_par.gen, &seen, sizeof(seen), INFINITE);
+                        gs_at_fadd32u_sc(&gs_par.waiters, (uint32_t)-1);
+                    } else {
+                        gs_mutex_lock(&gs_par.mu);
+                        gs_par.waiters++;
+                        while ((g = gs_at_load32(&gs_par.gen)) == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
+                        gs_par.waiters--;
+                        gs_mutex_unlock(&gs_par.mu);
+                    }
                 #else
                     gs_mutex_lock(&gs_par.mu);
                     gs_par.waiters++;
@@ -6410,6 +6512,17 @@ static void *gs_par_thread(void *p)
                 if (__atomic_fetch_add(&gs_par.active, -1, __ATOMIC_SEQ_CST) == 1) {
                     if (__atomic_load_n(&gs_par.caller_wait, __ATOMIC_SEQ_CST))
                         syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+                }
+            #elif defined(_WIN32)
+                if (gs_at_fadd32s_sc(&gs_par.active, -1) == 1) {
+                    if (gs_win_wait_addr) {
+                        if (gs_at_load32_sc(&gs_par.caller_wait))
+                            gs_win_wake_one((PVOID)&gs_par.active);
+                    } else {
+                        gs_mutex_lock(&gs_par.mu);
+                        gs_cond_signal(&gs_par.done);
+                        gs_mutex_unlock(&gs_par.mu);
+                    }
                 }
             #else
                 if (gs_at_fadd32s(&gs_par.active, -1) == 1) {
@@ -6435,6 +6548,17 @@ static void *gs_par_thread(void *p)
 )GSRT"
 R"GSRT(/* Decides the pool's size and makes its threads. Under gs_par.mu. */
 static void gs_par_start(void) {
+    #if defined(_WIN32) && GS_PAR_ATOMIC
+        HMODULE synch = GetModuleHandleW(L"api-ms-win-core-synch-l1-2-0.dll");
+        if (!synch) synch = LoadLibraryExW(L"api-ms-win-core-synch-l1-2-0.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (synch) {
+            gs_win_wait_addr = (gs_woa_fn)(void *)GetProcAddress(synch, "WaitOnAddress");
+            gs_win_wake_one  = (gs_wba_fn)(void *)GetProcAddress(synch, "WakeByAddressSingle");
+            gs_win_wake_all  = (gs_wba_fn)(void *)GetProcAddress(synch, "WakeByAddressAll");
+            if (!gs_win_wait_addr || !gs_win_wake_one || !gs_win_wake_all)
+                gs_win_wait_addr = NULL;
+        }
+    #endif
     int64_t n = gs_hardware_threads();
     const char *env = getenv("GOOSE_THREADS");
     if (env && *env) {
@@ -6470,6 +6594,28 @@ static void gs_par_start(void) {
 }
 
 )GSRT"
+R"GSRT(static void gs_par_ensure_init(void) {
+    #if GS_PAR_ATOMIC
+        if (GS_LIKELY(gs_at_load32s(&gs_par.inited))) return;
+    #endif
+    gs_mutex_lock(&gs_par.mu);
+    if (gs_par.n < 0) gs_par_start();
+    #if GS_PAR_ATOMIC
+        gs_at_store32s(&gs_par.inited, 1);
+    #else
+        gs_par.inited = 1;
+    #endif
+    gs_mutex_unlock(&gs_par.mu);
+}
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_par_max_chunks(void) {
+    gs_par_ensure_init();
+    int64_t c = gs_par.n + 1;
+    return c < 1 ? 1 : (c > 1024 ? 1024 : c);
+}
+
+)GSRT"
 R"GSRT(static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
                           void (*fn_c)(void *, int64_t, int64_t, int64_t),
                           void *env, int64_t lo, int64_t hi, int64_t grain) {
@@ -6478,33 +6624,41 @@ R"GSRT(static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
         if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
         return 1;
     }
-    gs_mutex_lock(&gs_par.mu);
-    if (gs_par.n < 0) gs_par_start();
-    if (gs_par.n == 0 || gs_par.busy || (uint64_t)hi - (uint64_t)lo < 2) {
-        gs_mutex_unlock(&gs_par.mu);
-        if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
-        return 1;
-    }
-    gs_par.busy = 1;
-    gs_par.fn = fn;
-    gs_par.fn_c = fn_c;
-    gs_par.env = env;
-    gs_par.lo = lo;
-    gs_par.hi = hi;
-    gs_par.grain = grain;
-    int64_t nchunks = gs_par.n + 1;
-    gs_par.chunks = nchunks;
     #if GS_PAR_ATOMIC
+        gs_par_ensure_init();
+        if (gs_par.n == 0 || (uint64_t)hi - (uint64_t)lo < 2 || !gs_at_cas32s(&gs_par.busy, 0, 1)) {
+            if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
+            return 1;
+        }
+        gs_par.fn = fn;
+        gs_par.fn_c = fn_c;
+        gs_par.env = env;
+        gs_par.lo = lo;
+        gs_par.hi = hi;
+        gs_par.grain = grain;
+        int64_t nchunks = gs_par.n + 1;
+        gs_par.chunks = nchunks;
         gs_at_store64(&gs_par.next, 0);
         gs_at_store32s(&gs_par.active, (int32_t)gs_par.n);
         gs_par.msg = NULL;
         uint32_t next_gen = gs_par.gen + 1;
         #ifdef __linux__
             __atomic_store_n(&gs_par.gen, next_gen, __ATOMIC_SEQ_CST);
-            gs_mutex_unlock(&gs_par.mu);
             if (__atomic_load_n(&gs_par.waiters, __ATOMIC_SEQ_CST) > 0)
                 syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        #elif defined(_WIN32)
+            if (gs_win_wait_addr) {
+                gs_at_store32_sc(&gs_par.gen, next_gen);
+                if (gs_at_load32_sc(&gs_par.waiters) > 0)
+                    gs_win_wake_all((PVOID)&gs_par.gen);
+            } else {
+                gs_mutex_lock(&gs_par.mu);
+                gs_at_store32(&gs_par.gen, next_gen);
+                if (gs_par.waiters > 0) gs_cond_broadcast(&gs_par.wake);
+                gs_mutex_unlock(&gs_par.mu);
+            }
         #else
+            gs_mutex_lock(&gs_par.mu);
             gs_at_store32(&gs_par.gen, next_gen);
             if (gs_par.waiters > 0) gs_cond_broadcast(&gs_par.wake);
             gs_mutex_unlock(&gs_par.mu);
@@ -6521,21 +6675,47 @@ R"GSRT(static int64_t gs_par_run(void (*fn)(void *, int64_t, int64_t),
                 while ((rem = __atomic_load_n(&gs_par.active, __ATOMIC_SEQ_CST)) > 0)
                     syscall(SYS_futex, (int32_t *)&gs_par.active, FUTEX_WAIT_PRIVATE, rem, NULL, NULL, 0);
                 __atomic_store_n(&gs_par.caller_wait, 0, __ATOMIC_RELAXED);
+            #elif defined(_WIN32)
+                if (gs_win_wait_addr) {
+                    gs_at_store32_sc(&gs_par.caller_wait, 1u);
+                    while ((rem = gs_at_load32s_sc(&gs_par.active)) > 0)
+                        gs_win_wait_addr((volatile VOID *)&gs_par.active, &rem, sizeof(rem), INFINITE);
+                    gs_at_store32(&gs_par.caller_wait, 0u);
+                } else {
+                    gs_mutex_lock(&gs_par.mu);
+                    while (gs_at_load32s(&gs_par.active) > 0) gs_cond_wait(&gs_par.done, &gs_par.mu);
+                    gs_mutex_unlock(&gs_par.mu);
+                }
             #else
                 gs_mutex_lock(&gs_par.mu);
                 while (gs_at_load32s(&gs_par.active) > 0) gs_cond_wait(&gs_par.done, &gs_par.mu);
                 gs_mutex_unlock(&gs_par.mu);
             #endif
         }
-        gs_mutex_lock(&gs_par.mu);
-        gs_par.busy = 0;
+        /* All workers observed active == 0 with acquire semantics before here, so reading msg is race-free. */
         uint8_t *msg = gs_par.msg;
         int64_t len = gs_par.msglen;
         gs_par.msg = NULL;
-        gs_mutex_unlock(&gs_par.mu);
+        gs_at_store32s(&gs_par.busy, 0);
     #else
+        gs_mutex_lock(&gs_par.mu);
+        if (gs_par.n < 0) gs_par_start();
+        if (gs_par.n == 0 || gs_par.busy || (uint64_t)hi - (uint64_t)lo < 2) {
+            gs_mutex_unlock(&gs_par.mu);
+            if (fn_c) fn_c(env, 0, lo, hi); else fn(env, lo, hi);
+            return 1;
+        }
+        gs_par.busy = 1;
+        gs_par.fn = fn;
+        gs_par.fn_c = fn_c;
+        gs_par.env = env;
+        gs_par.lo = lo;
+        gs_par.hi = hi;
+        gs_par.grain = grain;
+        int64_t nchunks = gs_par.n + 1;
+        gs_par.chunks = nchunks;
         gs_par.next = 0;
-        gs_par.active = gs_par.n;
+        gs_par.active = (int32_t)gs_par.n;
         gs_par.msg = NULL;
         gs_par.gen++;
         gs_cond_broadcast(&gs_par.wake);
@@ -7405,6 +7585,9 @@ GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst
 GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes);
 GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s);
 GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path);
+GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager);
+GS_API void gs_os_shared_page_advise_willneed(uint64_t h);
+GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n);
 GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
 GS_API void gs_os_shared_page_release(uint64_t h);
 GS_API int64_t gs_os_shared_page_kind(uint64_t h);
@@ -12558,11 +12741,65 @@ R"GSRT(GS_API uint8_t gs_os_pin_thread(int64_t core_id) {
 }
 
 )GSRT"
+R"GSRT(/* Stage 37A-2 / Wave 3A / Step 44-0 (`CP-137` + `CP-014b`): Unified linear zero-copy slab backing
+   `SharedPage<T>`. 64-byte cache-line-isolated atomic-refcounted descriptor dispatching teardown by
+   backing kind. Slabs `< 2 MiB` embed the 64B header inline ahead of the 64B-aligned payload
+   (`GS_SP_SLAB_ALLOC = 5`, 0 OS VM syscalls & 0 separate header alloc). */
+#define GS_HUGE_SLAB_THRESHOLD ((int64_t)(2 * 1024 * 1024))
+#define GS_SP_HUGE_ALLOC    0u
+#define GS_SP_MMAP_RO       1u
+#define GS_SP_STATIC_RODATA 2u
+#define GS_SP_IORING_PBUF   3u
+#define GS_SP_GPU_UMA       4u
+#define GS_SP_SLAB_ALLOC    5u
+
+)GSRT"
+R"GSRT(typedef struct {
+    uint64_t ptr;
+    int64_t  bytes;
+    volatile uint64_t refs;
+    uint32_t kind;
+    uint32_t pad;
+    void    *raw_base;
+    uint64_t pad2[3];
+} gs_shared_page;
+_Static_assert(sizeof(gs_shared_page) <= 64, "gs_shared_page must fit in 64B slab header");
+
+)GSRT"
+R"GSRT(#if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
+static size_t gs_huge_cached_pg(void) {
+    static size_t cached = 0;
+    if (!cached) {
+        long ps = sysconf(_SC_PAGESIZE);
+        cached = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    }
+    return cached;
+}
+#endif
+
+)GSRT"
 R"GSRT(GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
     if (bytes <= 0 || bytes > ((int64_t)1 << 40)) return 0;
+    if (bytes < GS_HUGE_SLAB_THRESHOLD) {
+        /* Inline 64B gs_shared_page header + 64B-aligned payload in one heap allocation. */
+        size_t total = (size_t)bytes + 128u;
+        void *raw = malloc(total);
+        if (!raw) return 0;
+        uintptr_t hdr_addr = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
+        gs_shared_page *sp = (gs_shared_page *)hdr_addr;
+        uint8_t *payload = (uint8_t *)(hdr_addr + 64u);
+        sp->ptr = (uint64_t)(uintptr_t)payload;
+        sp->bytes = bytes;
+        sp->refs = 1;
+        sp->kind = GS_SP_SLAB_ALLOC;
+        sp->pad = 0;
+        sp->raw_base = raw;
+        sp->pad2[0] = sp->pad2[1] = sp->pad2[2] = 0;
+        memset(payload, 0, (size_t)bytes);
+        return (uint64_t)(uintptr_t)payload;
+    }
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t pg = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    size_t pg = gs_huge_cached_pg();
     if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - (pg - 1u))) return 0;
     size_t sz = ((size_t)bytes + (pg - 1u)) & ~(pg - 1u);
     int mflags = MAP_PRIVATE |
@@ -12593,9 +12830,13 @@ R"GSRT(GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
 )GSRT"
 R"GSRT(GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes) {
     if (!ptr || bytes <= 0) return;
+    if (bytes < GS_HUGE_SLAB_THRESHOLD) {
+        gs_shared_page *sp = (gs_shared_page *)((uintptr_t)ptr - 64u);
+        free(sp->raw_base);
+        return;
+    }
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(__wasi__) && !defined(__wasm__)
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t pg = (ps > 4096) ? (size_t)ps : (size_t)4096;
+    size_t pg = gs_huge_cached_pg();
     if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - (pg - 1u))) return;
     size_t sz = ((size_t)bytes + (pg - 1u)) & ~(pg - 1u);
     munmap((void *)(uintptr_t)ptr, sz);
@@ -12629,22 +12870,21 @@ R"GSRT(GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl
 }
 
 )GSRT"
-R"GSRT(/* Stage 37A-2 / Wave 3A: Unified linear zero-copy slab backing `SharedPage<T>`.
-   32-byte atomic-refcounted descriptor dispatching teardown by backing kind. */
-#define GS_SP_HUGE_ALLOC    0u
-#define GS_SP_MMAP_RO       1u
-#define GS_SP_STATIC_RODATA 2u
-#define GS_SP_IORING_PBUF   3u
-#define GS_SP_GPU_UMA       4u
-
-)GSRT"
-R"GSRT(typedef struct {
-    uint64_t ptr;
-    int64_t  bytes;
-    volatile uint64_t refs;
-    uint32_t kind;
-    uint32_t pad;
-} gs_shared_page;
+R"GSRT(static uint64_t gs_sp_fetch_add(volatile uint64_t *p, uint64_t delta) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return __atomic_fetch_add(p, delta, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    return (uint64_t)_InterlockedExchangeAdd64((volatile __int64 *)p, (__int64)delta);
+#elif defined(__TINYC__) && defined(__x86_64__)
+    uint64_t v = delta;
+    __asm__ __volatile__("lock xaddq %0, (%1)" : "+r"(v) : "r"(p) : "memory", "cc");
+    return v;
+#else
+    uint64_t prev = *p;
+    *p = prev + delta;
+    return prev;
+#endif
+}
 
 )GSRT"
 R"GSRT(static uint64_t gs_sp_sub_fetch(volatile uint64_t *p, uint64_t delta) {
@@ -12678,9 +12918,14 @@ R"GSRT(static uint64_t gs_sp_load(const volatile uint64_t *p) {
 
 )GSRT"
 R"GSRT(/* Takes ownership of `(ptr, bytes)` allocated by `gs_os_alloc_huge`.
-   If header allocation fails, frees `ptr` so callers never leak. */
+   For `< 2 MiB`, reuses the inline 64B header ahead of `ptr` with zero heap allocation! */
 GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes) {
     if (!ptr || bytes <= 0) return 0;
+    if (bytes < GS_HUGE_SLAB_THRESHOLD) {
+        gs_shared_page *sp = (gs_shared_page *)((uintptr_t)ptr - 64u);
+        sp->bytes = bytes;
+        return (uint64_t)(uintptr_t)sp;
+    }
     gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
     if (!sp) {
         gs_os_free_huge(ptr, bytes);
@@ -12706,7 +12951,7 @@ R"GSRT(GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s) {
 }
 
 )GSRT"
-R"GSRT(GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
+R"GSRT(GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager) {
     int64_t sz = 0;
     uint64_t base = gs_os_mmap_open(path, &sz);
     if (!base) return 0;
@@ -12722,27 +12967,47 @@ R"GSRT(GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
 #if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
     if (sp->ptr && sz > 0) {
 #ifdef MADV_WILLNEED
-        (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_WILLNEED);
+        if (eager) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_WILLNEED);
 #endif
 #ifdef MADV_HUGEPAGE
         if (sz >= 2 * 1024 * 1024) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_HUGEPAGE);
 #endif
     }
+#else
+    (void)eager;
 #endif
     return (uint64_t)(uintptr_t)sp;
 }
 
 )GSRT"
-R"GSRT(GS_API uint64_t gs_os_shared_page_clone(uint64_t h) {
-    if (!h) return 0;
+R"GSRT(GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
+    return gs_os_mmap_open_shared_ex(path, 1);
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_os_shared_page_advise_willneed(uint64_t h) {
+    if (!h) return;
+    const gs_shared_page *sp = (const gs_shared_page *)(uintptr_t)h;
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__) && defined(MADV_WILLNEED)
+    if (sp->kind == GS_SP_MMAP_RO && sp->ptr && sp->bytes > 0)
+        (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sp->bytes, MADV_WILLNEED);
+#else
+    (void)sp;
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n) {
+    if (!h || n <= 0) return 0;
     gs_shared_page *sp = (gs_shared_page *)(uintptr_t)h;
-    uint64_t cur = gs_sp_load(&sp->refs);
-    for (;;) {
-        if (cur == 0 || cur > (UINT64_MAX >> 1)) return 0;
-        uint64_t prev = gs_atomic_cas_u64((void *)&sp->refs, cur, cur + 1);
-        if (prev == cur) return h;
-        cur = prev;
-    }
+    uint64_t prev = gs_sp_fetch_add(&sp->refs, (uint64_t)n);
+    if (prev == 0 || prev > (UINT64_MAX >> 1) - (uint64_t)n) gs_panic("shared_page refcount overflow");
+    return h;
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_clone(uint64_t h) {
+    return gs_os_shared_page_add_refs(h, 1);
 }
 
 )GSRT"
@@ -12751,6 +13016,9 @@ R"GSRT(GS_API void gs_os_shared_page_release(uint64_t h) {
     gs_shared_page *sp = (gs_shared_page *)(uintptr_t)h;
     if (gs_sp_sub_fetch(&sp->refs, 1) == 0) {
         switch (sp->kind) {
+            case GS_SP_SLAB_ALLOC:
+                free(sp->raw_base);
+                return;
             case GS_SP_HUGE_ALLOC:
                 gs_os_free_huge(sp->ptr, sp->bytes);
                 break;

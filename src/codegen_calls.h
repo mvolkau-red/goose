@@ -75,7 +75,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitCall(Call *c, Dst d0, vector<Dst> *alldst
 GOOSE_IMPL void CodeGen::EmitCallInto(Call *c, vector<Dst> &dsts) {
     auto rets = EmitCall(c, dsts.empty() ? Dst {} : dsts[0], &dsts);
     for (size_t i = 0; i < dsts.size() && i < rets.size(); i++) {
-        if (dsts[i].k != DK_LVALUE || rets[i].empty()) continue;
+        if (dsts[i].k != DK_LVALUE || rets[i].empty() || (dsts[i].t && ZeroField(dsts[i].t))) continue;
         if (NeedsDeref(c->rettypes[i], dsts[i].t)) {
             Loc lv;
             lv.t = c->rettypes[i];
@@ -177,6 +177,10 @@ GOOSE_IMPL bool CodeGen::EmitArg(FnSpec *sp, const vector<Node *> &an, size_t i,
                              vector<string> &args, bool later) {
     auto node = an[i];
     auto pt = sp->argtypes[i];
+    if (EraseZeroParam(sp, i)) {
+        GenAny(node, Dst {});
+        return false;
+    }
     if (IsPoolParam(sp, i)) {
         PushArg(args, pt, true, GenPrefVal(node));
         return false;
@@ -580,7 +584,8 @@ GOOSE_IMPL bool CodeGen::DiesAtCall(Node *n, TypeExpr *pt) {
 }
 
 // A free variable of the callee, from the caller's frame (or passed on).
-GOOSE_IMPL void CodeGen::EmitFvArg(const VarDef *fv, vector<string> &args) {
+GOOSE_IMPL void CodeGen::EmitFvArg(FnSpec *callee, const VarDef *orig_fv, const VarDef *fv, vector<string> &args) {
+    if (orig_fv && orig_fv->type && ZeroField(orig_fv->type) && CanEraseZeroVar(orig_fv)) return;
     auto name = VName(fv);
     // gs_init_globals has no curspec, and its locals no ownerspec.
     auto ours = fv->ownerspec == curspec;
@@ -608,6 +613,10 @@ GOOSE_IMPL void CodeGen::EmitFvArg(const VarDef *fv, vector<string> &args) {
     }
     if (FvByValue(fv)) {
         args.push_back(fvptr.count(fv) ? cat("(*", name, ")") : name);
+        return;
+    }
+    if (ParRestrictSliceFv(callee, orig_fv)) {
+        PushArg(args, fv->type, false, fvptr.count(fv) ? cat("(*", name, ")") : name);
         return;
     }
     args.push_back(fvptr.count(fv) ? name : cat("&", name));
@@ -680,15 +689,20 @@ GOOSE_IMPL void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &
     if (sp->sf->parreduce != RED_NONE) {
         auto rt = sp->rets[ki.cret];
         auto rct = CT(rt);
-        Append(fields, "    ", rct, " partials[1024];\n    uint8_t ran[1024];\n");
+        int64_t rsz = IsFix(rt) ? FixedSize(rt) : 8;
+        int64_t pad = 64 - ((rsz + 1) & 63);
+        if (pad == 64) pad = 0;
+        string slotpad = pad > 0 ? cat(" uint8_t pad[", pad, "];") : "";
+        Append(fields, "    struct { ", rct, " val; uint8_t ran;", slotpad, " } slots[1024];\n");
         Append(parthunks, "typedef struct {\n    void *gl;\n", fields, "} ", env, ";\n",
                "static void ", thunk, "(void *e_, int64_t chunk, int64_t lo, int64_t hi) {\n    ",
-               env, " *e = (", env, " *)e_;\n    gs_gl = e->gl;\n    e->partials[chunk] = ",
-               ki.cname, "(lo, hi", call, ");\n    e->ran[chunk] = 1;\n}\n\n");
-        auto t = T(), nc = T(), ci = T();
+               env, " *e = (", env, " *)e_;\n    gs_gl = e->gl;\n    e->slots[chunk].val = ",
+               ki.cname, "(lo, hi", call, ");\n    e->slots[chunk].ran = 1;\n}\n\n");
+        auto t = T(), nc = T(), ci = T(), mc = T();
         L(env, " ", t, ";");
         L(t, ".gl = gs_gl;");
-        L("memset(", t, ".ran, 0, sizeof(", t, ".ran));");
+        L("int64_t ", mc, " = GS_PAR_MAX_CHUNKS();");
+        L("for (int64_t ", ci, " = 0; ", ci, " < ", mc, "; ", ci, "++) ", t, ".slots[", ci, "].ran = 0;");
         for (size_t i = 2; i < args.size(); i++) L(t, ".f", i, " = ", args[i], ";");
         L("int64_t ", nc, " = GS_PAR_FOR_C(", thunk, ", &", t, ", ", args[0], ", ", args[1], ", ",
           grain, ");");
@@ -700,9 +714,9 @@ GOOSE_IMPL void CodeGen::EmitParCall(Call *c, FnSpec *sp, const vector<string> &
         }
         L("for (int64_t ", ci, " = 0; ", ci, " < ", nc, "; ", ci, "++) {");
         ind++;
-        L("if (", t, ".ran[", ci, "]) {");
+        L("if (", t, ".slots[", ci, "].ran) {");
         ind++;
-        EmitReduceStep(sp->sf->parreduce, rt, retout, cat(t, ".partials[", ci, "]"));
+        EmitReduceStep(sp->sf->parreduce, rt, retout, cat(t, ".slots[", ci, "].val"));
         ind--;
         L("}");
         ind--;
@@ -784,10 +798,11 @@ GOOSE_IMPL vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vec
     // reads where it lies (EmitArg), which a result must not overwrite.
     auto lent = false;
     for (size_t i = 0; i < an.size(); i++) lent |= EmitArg(sp, an, i, args, later[i + 1]);
-    for (auto fv : ki.freevars) EmitFvArg(c->FreeVarArg(fv), args);
+    for (auto fv : ki.freevars) EmitFvArg(sp, fv, c->FreeVarArg(fv), args);
     vector<string> retex(sp->rets.size());
     for (size_t i = 0; i < sp->rets.size(); i++) {
         auto rt = sp->rets[i];
+        if (EraseZeroSpec(sp) && ZeroField(rt)) { retex[i] = cat("((", CT(rt), "){0})"); continue; }
         Dst dd = alldst && i < alldst->size() ? (*alldst)[i]
                                               : (i == 0 ? d0 : Dst {});
         if (IsResz(rt)) {
@@ -955,6 +970,7 @@ GOOSE_IMPL void CodeGen::EmitRfCheck(FnSpec *callee) {
         string retv;
         for (size_t i = 0; i < curspec->rets.size(); i++) {
             auto rt = curspec->rets[i];
+            if (EraseZeroSpec(curspec) && ZeroField(rt)) continue;
             if (NeedsResultLocation(rt)) continue;   // The channel names the receiver itself.
             auto lret = cat("gs_lret_", tid, "_", i);
             // The value is on our destination, behind anything the calls it
@@ -1169,6 +1185,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
     Dst reprefix;
     for (size_t i = 0; i < sp0->rets.size(); i++) {
         auto rt = sp0->rets[i];
+        if (EraseZeroSpec(sp0) && ZeroField(rt)) { retex[i] = cat("((", CT(rt), "){0})"); continue; }
         Dst dd = alldst && i < alldst->size() ? (*alldst)[i] : (i == 0 ? d0 : Dst {});
         if (IsResz(rt)) {
             if (dd.k == DK_STACK && !dd.lenlv.empty()) {
@@ -1249,16 +1266,22 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
         for (size_t i = 0; i < an.size(); i++) {
             int k = pos_to_k[i];
             if (k < 0) {
-                args.insert(args.end(), shared[i].begin(), shared[i].end());
+                if (EraseZeroParam(sp, i)) continue;
+                if (shared[i].empty() && ZeroField(sp->argtypes[i]))
+                    args.push_back(cat("((", CT(sp->argtypes[i]), "){0})"));
+                else
+                    args.insert(args.end(), shared[i].begin(), shared[i].end());
                 continue;
             }
+            if (EraseZeroParam(sp, i)) continue;
             auto pt = sp->argtypes[i];
             if (IsResz(pt)) Fail(c->line, "resizable by-value dispatch payloads are unsupported");
             if (PtrAbi(pt)) args.push_back(cat("&", vargs[k]));
             else PushArg(args, pt, IsPoolParam(sp, i), vargs[k]);
         }
-        for (auto fv : ki.freevars) EmitFvArg(c->FreeVarArg(fv), args);
+        for (auto fv : ki.freevars) EmitFvArg(sp, fv, c->FreeVarArg(fv), args);
         for (size_t i = 0; i < sp->rets.size(); i++) {
+            if (EraseZeroSpec(sp) && ZeroField(sp->rets[i])) continue;
             if (IsResz(sp->rets[i])) {
                 args.push_back(dststk[i]);
                 args.push_back(cat("&", dstlen[i]));

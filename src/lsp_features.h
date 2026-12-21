@@ -803,6 +803,31 @@ inline HoverText FieldHover(const Field &f) {
     return { cat(f.isconst ? "let " : "", f.name, ": ", TypeText(f.type)), DocText(f.doc), {} };
 }
 
+inline HoverText TodoHoleHover(const Located &loc, const Occurrence &occ, const Call *call) {
+    HoverText h;
+    auto &an = *loc.an;
+    string gty = call && call->exprtype ? TypeText(call->exprtype) : string("void");
+    h.header = cat("hole ? : ", gty);
+    string ctx_doc;
+    auto enclosing = FunctionsAround(an, *loc.fi, occ.start);
+    if (!enclosing.empty()) {
+        auto esf = enclosing.back();
+        for (auto &p : esf->params) {
+            bool lin = p.type && p.type->lq;
+            Append(ctx_doc, "- `", lin ? "linear " : "", p.name, " : ",
+                   p.type ? TypeText(p.type) : string("?"), "`\n");
+        }
+        if (!esf->requires_.empty() || !esf->ensures_.empty()) {
+            Append(ctx_doc, "\nContracts:\n");
+            for (auto r : esf->requires_) { string rs; r->Dump(rs, 0); Append(ctx_doc, "- `requires ", rs, "`\n"); }
+            for (auto e : esf->ensures_) { string es; e->Dump(es, 0); Append(ctx_doc, "- `ensures ", es, "`\n"); }
+        }
+    }
+    h.doc = ctx_doc.empty() ? string("Typed hole (`todo()`): fill with a value of the goal type.")
+                            : cat("Visible bindings in scope:\n", ctx_doc);
+    return h;
+}
+
 inline HoverText HoverIdent(const Located &loc, const Occurrence &occ) {
     HoverText h;
     auto &an = *loc.an;
@@ -834,7 +859,11 @@ inline HoverText HoverIdent(const Located &loc, const Occurrence &occ) {
     if (auto g = ConstantNamed(an, id); g && g->type) return VarDefHover(an, g);
     if (occ.callee) {
         auto call = ResolvedCall(loc, occ);
-        if (auto sf = CalleeOf(call)) return FnHover(sf);
+        if (auto sf = CalleeOf(call)) {
+            if (sf->name == "todo" && (sf->ns.empty() || sf->ns == "std"))
+                return TodoHoleHover(loc, occ, call);
+            return FnHover(sf);
+        }
         if (call && call->builtin >= 0 && !(BuiltinByKind(call->builtin).flags & BF_INTERNAL))
             return BuiltinCallHover(loc, occ, BuiltinByKind(call->builtin));
         if (call && call->fvbody) {
@@ -891,7 +920,11 @@ inline HoverText HoverDot(const Located &loc, const Occurrence &occ) {
     }
     if (occ.callee) {
         auto call = ResolvedCall(loc, occ);
-        if (auto sf = CalleeOf(call)) return FnHover(sf);
+        if (auto sf = CalleeOf(call)) {
+            if (sf->name == "todo" && (sf->ns.empty() || sf->ns == "std"))
+                return TodoHoleHover(loc, occ, call);
+            return FnHover(sf);
+        }
         if (call && call->builtin >= 0 && !(BuiltinByKind(call->builtin).flags & BF_INTERNAL))
             return BuiltinCallHover(loc, occ, BuiltinByKind(call->builtin));
         auto u = ResolveUfcs(loc, occ.start, d);

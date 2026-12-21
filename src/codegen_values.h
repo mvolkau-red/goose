@@ -221,6 +221,11 @@ GOOSE_IMPL void CodeGen::PinLoc(Loc &lv) {
 GOOSE_IMPL CodeGen::Loc CodeGen::VarLoc(VarDef *vd) {
     Loc l;
     l.t = vd->type;
+    if (erasedvars.count(vd)) {
+        l.val = true;
+        l.s = cat("((", CT(vd->type), "){0})");
+        return l;
+    }
     if (IsRoot(l.t) && !fvptr.count(vd)) l.rootowner = vd;
     if (auto ait = refalias.find(vd); ait != refalias.end()) {
         auto tg = const_cast<VarDef *>(ait->second);
@@ -1684,6 +1689,10 @@ GOOSE_IMPL void CodeGen::LeafAny(Node *n, const Dst &d) {
     if (IsDivergeStmt(n)) { GenStmt2(n); return; }
     if (d.k == DK_STACK) { GenConstruct(n, d.s, d.t, d.lenlv); return; }
     if (d.k == DK_LVALUE) {
+        if (d.t && ZeroField(d.t)) {
+            LeafAny(n, Dst {});
+            return;
+        }
         if (d.pool) { L(d.s, " = ", GenPrefVal(n), ";"); return; }
         if (GenIntoLimited(n, d.t, d.s, true)) return;   // The source may lie in d.s.
         // A literal holding relative references builds at the destination;
@@ -1706,6 +1715,14 @@ GOOSE_IMPL void CodeGen::LeafAny(Node *n, const Dst &d) {
         return;
     }
     if (IsVoidT(n->exprtype)) { Fail(n->line, "internal: valueless leaf"); }
+    if (ZeroField(n->exprtype)) {
+        if (auto sl = Is<StructLit>(n)) {
+            for (auto &fi : sl->inits) GenAny(fi.val, Dst {});
+        } else if (!Is<Ident>(n)) {
+            L("(void)(", GenVal(n), ");");
+        }
+        return;
+    }
     // A resizable value is reached through its location: a path's is where
     // it is stored, anything else is built on a temporary stack the
     // enclosing scope releases (GenRzTmp). The location is still evaluated

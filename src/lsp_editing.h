@@ -575,6 +575,88 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
                 }
                 continue;
             }
+            // `CP-144` (Agda/Idris 2 `C-c C-c` case-split): G0020 missing match arm(s) quick-fix.
+            {
+                auto code = JsonStr(d.Get("code"));
+                const string_view pfx_var = "match does not cover variant ";
+                const string_view pfx_wild = "match requires a _ arm";
+                bool is_var = message.find(pfx_var) != string_view::npos;
+                bool is_wild = message.find(pfx_wild) != string_view::npos;
+                if (code == "G0020" || is_var || is_wild) {
+                    // Locate the closing `}` of the `match ... { ... }` starting at/near `start`.
+                    size_t brace_open = text.find('{', start);
+                    if (brace_open != string_view::npos) {
+                        int depth = 0;
+                        bool in_str = false, in_chr = false, in_lc = false, in_bc = false;
+                        size_t close_pos = string_view::npos;
+                        for (size_t k = brace_open; k < text.size(); k++) {
+                            char ch = text[k];
+                            char nx = (k + 1 < text.size()) ? text[k + 1] : 0;
+                            if (in_lc) { if (ch == '\n') in_lc = false; continue; }
+                            if (in_bc) { if (ch == '*' && nx == '/') { in_bc = false; k++; } continue; }
+                            if (in_str) {
+                                if (ch == '\\' && k + 1 < text.size()) k++;
+                                else if (ch == '"') in_str = false;
+                                continue;
+                            }
+                            if (in_chr) {
+                                if (ch == '\\' && k + 1 < text.size()) k++;
+                                else if (ch == '\'') in_chr = false;
+                                continue;
+                            }
+                            if (ch == '/' && nx == '/') { in_lc = true; k++; continue; }
+                            if (ch == '/' && nx == '*') { in_bc = true; k++; continue; }
+                            if (ch == '"') { in_str = true; continue; }
+                            if (ch == '\'') { in_chr = true; continue; }
+                            if (ch == '{') depth++;
+                            else if (ch == '}') {
+                                if (--depth == 0) { close_pos = k; break; }
+                            }
+                        }
+                        if (close_pos != string_view::npos) {
+                            // Compute indentation of the match line.
+                            size_t ls = start;
+                            while (ls > 0 && text[ls - 1] != '\n') ls--;
+                            string ind_s;
+                            for (size_t k = ls; k < text.size() && (text[k] == ' ' || text[k] == '\t'); k++)
+                                ind_s.push_back(text[k]);
+                            string arm_text;
+                            if (is_var) {
+                                vector<string> missing_arms;
+                                set<string> seen_arms;
+                                auto extract_pat = [&](string_view msg) {
+                                    auto p = msg.find(pfx_var);
+                                    if (p == string_view::npos) return;
+                                    auto vn = msg.substr(p + pfx_var.size());
+                                    auto sp = vn.find_first_of(" \r\n,;:");
+                                    if (sp != string_view::npos) vn = vn.substr(0, sp);
+                                    auto dot = vn.rfind('.');
+                                    string pat = dot != string_view::npos ? string(vn.substr(dot)) : cat(".", vn);
+                                    if (!pat.empty() && seen_arms.insert(pat).second) missing_arms.push_back(std::move(pat));
+                                };
+                                extract_pat(message);
+                                for (auto &ad : an.diags) {
+                                    if (ad.where.fileidx != loc.fi->fileidx) continue;
+                                    auto aoff = t.OffsetOf(ad.where.line, max(ad.where.col, 1));
+                                    if (aoff >= 0 && (size_t)aoff == start) extract_pat(ad.message);
+                                }
+                                for (auto &pat : missing_arms)
+                                    Append(arm_text, ind_s, "    ", pat, " => todo(),\n");
+                                arm_text += ind_s;
+                            } else {
+                                arm_text = cat(ind_s, "    _ => todo(),\n", ind_s);
+                            }
+                            // Check whether we need a leading newline before the inserted arm.
+                            size_t ins = close_pos;
+                            while (ins > brace_open + 1 && (text[ins - 1] == ' ' || text[ins - 1] == '\t')) ins--;
+                            string prefix = (ins > brace_open + 1 && text[ins - 1] != '\n') ? "\n" : "";
+                            action("Add missing match arm(s)", "quickfix", &d, true,
+                                   { { ins, close_pos, cat(prefix, arm_text) } });
+                            continue;
+                        }
+                    }
+                }
+            }
             declarationfix(d, message, start);
             auto u = UnknownNameIn(message);
             if (u.kind == UnknownName::NONE) continue;

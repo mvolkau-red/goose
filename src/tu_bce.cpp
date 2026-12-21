@@ -26,6 +26,8 @@ BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims,
     out.idxtotal = bce.idxtotal;
     out.slelided = bce.slelided;
     out.sltotal = bce.sltotal;
+    out.popelided = bce.popelided;
+    out.assertelided = bce.assertelided;
     return out;
 }
 

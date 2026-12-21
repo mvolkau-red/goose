@@ -176,7 +176,7 @@ GOOSE_IMPL bool TypeCheck::TryDeferEffectAssert(ConstAssert *ca) {
     bool has_eff = false;
     function<void(const Node *)> scan = [&](const Node *n) {
         if (!n) return;
-        if (auto q = Is<ConstQuery>(n); q && (q->query == Q_EFFECTS_HAS || q->query == Q_EFFECTS_MASK))
+        if (auto q = Is<ConstQuery>(n); q && (q->query == Q_EFFECTS_HAS || q->query == Q_EFFECTS_MASK || q->query == Q_EFFECTS_SUBSET))
             has_eff = true;
         n->Children(scan);
     };
@@ -187,17 +187,18 @@ GOOSE_IMPL bool TypeCheck::TryDeferEffectAssert(ConstAssert *ca) {
     bool needs_abort = false;
     function<void(Node *)> resolve = [&](Node *n) {
         if (!n) return;
-        if (auto q = Is<ConstQuery>(n); q && (q->query == Q_EFFECTS_HAS || q->query == Q_EFFECTS_MASK)) {
+        if (auto q = Is<ConstQuery>(n); q && (q->query == Q_EFFECTS_HAS || q->query == Q_EFFECTS_MASK || q->query == Q_EFFECTS_SUBSET)) {
             if (q->query == Q_EFFECTS_HAS) {
                 uint32_t bit = ParseEffectBit(q->arg);
                 if (!bit) Error(q, cat("unknown effect name `", q->arg,
                                        "` (expected Pure, Alloc, Blocking, OsTime, Fs, Net, Thread, Extern, Trusted, Abort, AsNarrow, Impure, Suspend)"));
                 if (bit == EF_ABORT) needs_abort = true;
             } else {
-                needs_abort = true;  // Full bitmask includes EF_ABORT, so evaluate post-BCE+Z3.
+                needs_abort = true;  // Full bitmask / subset_of includes EF_ABORT, so evaluate post-BCE+Z3.
             }
+            if (q->query == Q_EFFECTS_SUBSET && q->resolved) resolve(q->resolved);
             // Resolve target: 1) current specialization's generic fnval binding `F` (only if unqualified);
-            //                 2) named function lookup (fail-closed on ambiguous overloads).
+            //                 2) named function lookup + explicit generic args (`CP-028`).
             FnSpec *cur_sp = frames.empty() ? nullptr : frames.back().spec;
             if (cur_sp && !q->explicit_ns) {
                 for (auto &[gn, bind] : cur_sp->fnvals) {
@@ -216,6 +217,45 @@ GOOSE_IMPL bool TypeCheck::TryDeferEffectAssert(ConstAssert *ca) {
                     Error(q, cat("effects<", q->name, ">(): ambiguous overloaded function `", q->name, "`"));
                 } else {
                     Error(q, cat("effects<", q->name, ">(): unknown function `", q->name, "`"));
+                }
+            }
+            // Substitute generic type/fnval args in `q->types` (`CP-028`) so Purity can bind exact `FnSpec*`.
+            for (auto &ta : q->types) {
+                if (!ta) continue;
+                if (cur_sp && ta->kind == TY_UNRESOLVED && ta->named && ta->named->args.empty()) {
+                    bool bound_fv = false;
+                    for (auto &[gn, bind] : cur_sp->fnvals) {
+                        if (gn == ta->named->name && bind.named) {
+                            auto nt = ast.NewType(TY_UNRESOLVED, ta->line);
+                            nt->named = ast.NewDetail<TypeName>();
+                            nt->named->name = bind.named->qname;
+                            ta = nt;
+                            bound_fv = true;
+                            break;
+                        }
+                    }
+                    if (bound_fv) continue;
+                    for (auto &[gn, bt] : cur_sp->bindings) {
+                        if (gn == ta->named->name && bt) { ta = bt; bound_fv = true; break; }
+                    }
+                    if (bound_fv) continue;
+                }
+                if (ta->kind == TY_UNRESOLVED && ta->named) {
+                    auto fns = ast.LookupFunctions(ta->named->name, q->fn_ns);
+                    if (fns.size() == 1) {
+                        auto nt = ast.NewType(TY_UNRESOLVED, ta->line);
+                        nt->named = ast.NewDetail<TypeName>();
+                        nt->named->name = fns[0]->qname;
+                        ta = nt;
+                        continue;
+                    }
+                    if (fns.empty()) {
+                        auto sub = Subst(ta);
+                        if (!HasGenerics(sub)) {
+                            ValidateType(sub, q->line, VT_POINTEE);
+                            ta = ast.PlainOf(sub);
+                        }
+                    }
                 }
             }
         }
@@ -547,6 +587,7 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
         }
         case Q_EFFECTS_HAS:
         case Q_EFFECTS_MASK:
+        case Q_EFFECTS_SUBSET:
             Error(q, "effects<F>() is only valid inside #requires, #assert, or const assert");
     }
     Error(q, "internal: unknown const query");

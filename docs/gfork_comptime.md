@@ -1,8 +1,8 @@
 # Gfork Comptime Capabilities Reference
 
-> **Status**: Authoritative reference through **Phase 38 ✅ COMPLETE** (Stage 36A unified BLAKE3 CAS & `<1 ms` LSP semantic badges; Stage 36B transitive `effects<F>()` Axiom A3; Phase 37 `#platform bench;` / `#bench(zero_alloc = true)` & CT/WASM/audit checks; **Phase 38** 6 daily 5–50× CAS speedups [`expect1`/`constcheck1` per-def closure CAS, `#check #run` `@decls_mask` parity, `z3fn1` whole-fn fast-skip, `bench1` & `mono_obj1` `.o` CAS, parallel + Axiom-A3 `test_pass1` & `tla_pass1` CAS, comment-immune/multi-fn `goose dev`], `src_func()`/`SrcLoc` + `SVariant.notes`, `stdlib/cas.goose` [`cas.v2`], `#bench` 4-sigil purity, `oidc::p()` `app::Plugin`, and symbol-checked `#doc"""... ${@ref(...)} ..."""` emitting 0 bytes in `--release`).
+> **Status**: Authoritative reference through **Phase 43 ✅ COMPLETE** (`HEAD 8ee2abb8`; Phases 36–43 added Axiom A3 `effects<F>()`, unified BLAKE3 CAS + 6 daily CAS speedups, `#bench` 4-sigil purity, `#doc"""..."""`, `DT_FIELD_ACCESS`, `comptime::PtrHash`/`emit_static_dispatch`, `#sm::machine` Futamura shells, & `BitPackedSoA`/`SplitSoA` MEVE).
 > **Standing Maintenance Rule**: Whenever a phase adds, modifies, or prunes any `#` comptime directive, `$` template feature, `const` parameter/query, or `stdlib/comptime.goose` API, this document **must** be updated in the same commit.
-> **Companion Guides**: [Agent Guide](agents.md) · [llms.txt](llms.txt) · [CLI Flags & Env Reference](gfork_cli_flags.md) · [Verification & Formal Methods](gfork_verification_and_formal.md) · [Mk-Lang Synergy & Pruning Audit](design/research_mk_lang_synergies.md) · [Phases 31+ Roadmap](design/followup_plan_phases31_plus.md)
+> **Companion Guides**: [Syntax & DX](gfork_syntax_and_dx.md) · [Agent Guide](agents.md) · [llms.txt](llms.txt) · [CLI Flags & Env Reference](gfork_cli_flags.md) · [Verification & Formal Methods](gfork_verification_and_formal.md) · [Phases 37–45 Roadmap](design/future_plan_phases37_plus.md)
 
 ---
 
@@ -40,7 +40,7 @@ Gfork enforces a strict, grep-able separation of concerns with **0 new reserved 
 
 ---
 
-## 4. Type & Layout Queries (All 18 `ConstQuery` Operations)
+## 4. Type & Layout Queries (All 21 `QueryKind` Operations)
 
 Grounded directly in `src/ast.h` (`enum QueryKind`) and `src/type_queries.h` (`StableTypeGraph`, matching Goose's `#pragma pack(1)` + `pad` ABI):
 
@@ -96,7 +96,7 @@ All comptime execution, compiled `.o` shards, Z3 proofs, GPU PTX/GLSL/SPIR-V ker
 | --- | --- | --- | --- | --- |
 | **`#import_file` / `#import_dir`** | `#import_file "schema.sql" as SCHEMA;`, `#import_file "logo.png" as LOGO;`, `#import_dir "views";` | Embeds static text/bytes (`const u8[:]`) at compile time and declares hermetic file dependencies for `#run`, `goose dev` watcher, and `--comptime-strict`. | Single self-contained binary (no runtime asset path bugs); automatic rebuild/hot-reload when assets change. | Large embedded assets increase binary size and C rodata compile time. |
 | **`#html` & `#template` (`stdlib/template.goose`)** | `$for item in items { ... }`, `$if cond { ... } $else { ... }`, `$do { <any Goose stmt> }`, `${expr}` (HTML-escaped in `#html`), `${=raw}` (unescaped). | Compiles templates directly into zero-alloc Goose buffer appends at Stage 1 with AVX2 `LUT_HTML` escaping (**12.0 GB/s** Win / **9.55 GB/s** WSL2). | **1.77× faster** than `fourneau-zig` on 8.7 KB `/catalog` (`145.9k req/s`); typechecked at compile time; 100% XSS-escaped by default. | Template syntax errors point into generated code if braces are unbalanced (mitigated by comment/string-aware lexer). |
-| **`stdlib/dispatch.goose`** *(largely superseded in Stage 32D)* | `#insert #run dispatch::emit_match(...)` / `emit_route_dispatch(...)`. | Legacy Stage-1 word-compare code generator; **`http::mime_for_ext` and `#platform web` (`stdlib/platform/web.goose`) now use native Stage 32D O(1) `StrPat` prefix-trie `match` directly** (keeping `stdlib/dispatch.goose` only for legacy callers). | Zero `#insert #run` boilerplate for standard string/method routing with native compile-time shadow warnings. | Use native `match` for new routers/tables; reserve `#match_expansion` for custom DS/DB probes. |
+| **`stdlib/dispatch.goose`** *(deleted in Stage 34C)* | Superseded by native Stage 32D O(1) `StrPat` prefix-trie `match` & Phase 43E `comptime::emit_static_dispatch` (SWAR / `match` / `.rodata` `PtrHash`). | Zero `#insert #run` boilerplate for standard string/method routing with native compile-time shadow warnings. | Use native `match` or `comptime::emit_static_dispatch`; reserve `#match_expansion` for custom DS/DB probes. |
 
 ---
 

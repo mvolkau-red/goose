@@ -1033,8 +1033,13 @@ GOOSE_IMPL void CodeGen::BindLocal(VarDef *d, Node *init, bool forlocal) {
         if (init) GenAny(init, FreshLv(it->second, d->type));
         return;
     }
-    auto name = LocalName(d);
     auto t = d->type;
+    if (ZeroField(t) && CanEraseZeroVar(d)) {
+        if (init) GenAny(init, Dst {});
+        erasedvars.insert(d);
+        return;
+    }
+    auto name = LocalName(d);
     if (IsRoot(t)) {
         auto sl = Is<StructLit>(init);
         assert(sl && sl->sinst->st->isroot);
@@ -1066,7 +1071,7 @@ GOOSE_IMPL void CodeGen::BindLocal(VarDef *d, Node *init, bool forlocal) {
         return;
     }
     if (!init) {
-        L(VarCT(d), " ", name, ";");
+        L(VarCT(d), " ", name, ZeroField(t) ? " = {0};" : ";");
         return;
     }
     if (PrefVar(d)) {
@@ -1085,7 +1090,7 @@ GOOSE_IMPL void CodeGen::BindLocal(VarDef *d, Node *init, bool forlocal) {
     // variable itself rather than through an initializer copy.
     if (IsCtl(init) || Is<Call>(init) || (Is<SliceExpr>(init) && t->kind == TY_SLICE) ||
         ((Is<StructLit>(init) || Is<ArrayLit>(init)) && HasRelRef(t))) {
-        L(CT(t), " ", name, ";");
+        L(CT(t), " ", name, ZeroField(t) ? " = {0};" : ";");
         GenAny(init, FreshLv(name, t));
         return;
     }
@@ -1104,8 +1109,8 @@ GOOSE_IMPL void CodeGen::BindLocal(VarDef *d, Node *init, bool forlocal) {
 // value's base pointer -- at the top of a data stack of its own, or of its
 // destination's for a named result, and returns where its value is built.
 GOOSE_IMPL Dst CodeGen::DeclStackLocal(VarDef *d, bool forlocal) {
-    auto name = LocalName(d);
     auto t = d->type;
+    auto name = LocalName(d);
     auto resz = IsResz(t);
     if (resz) EmitCoreTypes();
     string stk;
@@ -1329,6 +1334,7 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
             vector<string> starts(sp->rets.size());
             for (size_t i = 0; i < sp->rets.size(); i++) {
                 auto rt = sp->rets[i];
+                if (EraseZeroSpec(sp) && ZeroField(rt)) continue;
                 auto dst = cat("gs_dst", i);
                 if (IsResz(rt)) chans[i] = Dst { DK_STACK, dst, rt, cat("(*gs_rl", i, ")") };
                 else if (IsBytesT(rt)) chans[i] = Dst { DK_STACK, dst };
@@ -1340,7 +1346,7 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
             }
             auto fixed = GenForward(c, sp->rets, chans);
             for (size_t i = 0; i < sp->rets.size(); i++) {
-                if (IsBytesT(sp->rets[i])) continue;
+                if (IsBytesT(sp->rets[i]) || (EraseZeroSpec(sp) && ZeroField(sp->rets[i]))) continue;
                 if ((int)i == si.cret) retv = fixed[i];
                 else if (!NeedsResultLocation(sp->rets[i]) && fixed[i] != chans[i].s)
                     L("*gs_r", i, " = ", fixed[i], ";");
@@ -1356,6 +1362,10 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
     assert(vals.size() == sp->rets.size());
     for (size_t i = 0; i < vals.size(); i++) {
         auto rt = sp->rets[i];
+        if (EraseZeroSpec(sp) && ZeroField(rt)) {
+            GenAny(vals[i], Dst {});
+            continue;
+        }
         auto id = Is<Ident>(vals[i]);
         auto named = id && id->vdef ? nrvo.find(id->vdef) : nrvo.end();
         auto dst = cat("gs_dst", i);
@@ -1495,6 +1505,10 @@ GOOSE_IMPL void CodeGen::GenFromReturn(Return *r) {
         }
     if (r->vals.size() == rets.size()) {
         for (size_t i = 0; i < rets.size(); i++) {
+            if (EraseZeroSpec(t) && ZeroField(rets[i])) {
+                GenAny(r->vals[i], Dst {});
+                continue;
+            }
             if (IsResz(rets[i]))
                 GenConstruct(r->vals[i], cat("gs_fdst_", tid, "_", i), rets[i],
                              cat("gs_lret_", tid, "_", i));
@@ -1510,6 +1524,7 @@ GOOSE_IMPL void CodeGen::GenFromReturn(Return *r) {
         // Forward one call's values into the channels.
         vector<Dst> chans;
         for (size_t i = 0; i < rets.size(); i++) {
+            if (EraseZeroSpec(t) && ZeroField(rets[i])) { chans.push_back(Dst {}); continue; }
             auto stk = cat("gs_fdst_", tid, "_", i), lret = cat("gs_lret_", tid, "_", i);
             if (NeedsResultLocation(rets[i])) lret = cat("(*", lret, ")");
             if (IsResz(rets[i])) chans.push_back(Dst { DK_STACK, stk, rets[i], lret });
@@ -1518,7 +1533,8 @@ GOOSE_IMPL void CodeGen::GenFromReturn(Return *r) {
         }
         auto fixed = GenForward(Is<Call>(r->vals[0]), rets, chans);
         for (size_t i = 0; i < rets.size(); i++)
-            if (!fixed[i].empty() && fixed[i] != chans[i].s) L(chans[i].s, " = ", fixed[i], ";");
+            if (!fixed[i].empty() && fixed[i] != chans[i].s && !(EraseZeroSpec(t) && ZeroField(rets[i])))
+                L(chans[i].s, " = ", fixed[i], ";");
     }
     assert(curinfo && curinfo->hasrf);
     PropagateReturn(cat(tid));
@@ -1536,6 +1552,7 @@ GOOSE_IMPL string CodeGen::FromChannels(FnSpec *t, const string &tid) {
     string decls;
     auto &rets = t->rets;
     for (size_t i = 0; i < rets.size(); i++) {
+        if (EraseZeroSpec(t) && ZeroField(rets[i])) continue;
         if (IsFix(rets[i])) {
             Append(decls, DataLinkage(), "GS_TLS ", CT(rets[i]), NeedsResultLocation(rets[i]) ? " *" : " ",
                    "gs_lret_", tid, "_", i, ";\n");

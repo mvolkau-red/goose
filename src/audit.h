@@ -219,6 +219,16 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
     struct EffRule { uint32_t bit; string eff_name; bool is_allow; string pat; };
     vector<Rule> rules;
     vector<EffRule> eff_rules;
+    bool deny_ct_impure = false;
+    bool deny_ct_native = false;
+    vector<string> allow_ct_dirs;
+    auto canon_path = [](const string &p) -> string {
+        std::error_code ec;
+        auto abs = filesystem::absolute(filesystem::path(p), ec);
+        if (ec) return filesystem::path(p).lexically_normal().generic_string();
+        auto wc = filesystem::weakly_canonical(abs, ec);
+        return (ec ? abs.lexically_normal() : wc).generic_string();
+    };
     auto trim = [](string s) {
         auto a = s.find_first_not_of(" \t\r\n");
         if (a == string::npos) return string();
@@ -232,6 +242,8 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
         auto line = trim(text.substr(pos, nl - pos));
         pos = nl + 1;
         if (line.empty() || line[0] == '#') continue;
+        if (line == "deny-comptime-impure") { deny_ct_impure = true; continue; }
+        if (line == "deny-comptime-native") { deny_ct_native = true; continue; }
         auto sp = line.find_first_of(" \t");
         if (sp == string::npos) {
             report_err(cat("audit-policy: ", policy_path, ":", lineno,
@@ -264,6 +276,14 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
                 continue;
             }
             eff_rules.push_back({ bit, ename, verb == "allow-effect", pat });
+        }
+        else if (verb == "allow-comptime-dir") {
+            if (rest == "*") allow_ct_dirs.push_back("*");
+            else {
+                auto pfx = canon_path(rest);
+                if (!pfx.empty() && pfx.back() != '/') pfx += '/';
+                allow_ct_dirs.push_back(std::move(pfx));
+            }
         }
         else report_err(cat("audit-policy: ", policy_path, ":", lineno, ": unknown directive '", verb, "'"));
     }
@@ -340,6 +360,49 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
                                     blame.empty() ? "" : cat(" (", blame, ")"));
                     d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
                     ast.Report(d);
+                }
+            }
+        }
+    }
+    if (deny_ct_impure || deny_ct_native || !allow_ct_dirs.empty()) {
+        auto report_ct = [&](const Ast::ComptimeTcbEntry &ct, string msg) {
+            int fidx = -1;
+            for (size_t i = 0; i < ast.sources.size(); i++) {
+                if (ast.sources[i].first == ct.file) { fidx = (int)i; break; }
+            }
+            if (fidx >= 0 && ast.sources[fidx].second) {
+                Diagnostic d;
+                d.where = { fidx, ct.line, 1, ct.line, 1 };
+                d.message = std::move(msg);
+                d.text = RenderDiagnostic(d, ast.sources[fidx].first, *ast.sources[fidx].second);
+                ast.Report(d);
+            } else {
+                report_err(std::move(msg));
+            }
+        };
+        for (auto &ct : ast.comptime_tcb) {
+            if (deny_ct_impure && !ct.pure) {
+                report_ct(ct, cat("--audit-policy: impure comptime #", ct.kind, " (", ct.call, ") in ",
+                                  ct.file, ":", ct.line, " is disallowed by ", policy_path));
+            }
+            if (deny_ct_native && ct.native) {
+                report_ct(ct, cat("--audit-policy: native comptime #", ct.kind, " (", ct.call, ") in ",
+                                  ct.file, ":", ct.line, " is disallowed by ", policy_path));
+            }
+            if (!allow_ct_dirs.empty()) {
+                for (auto &rd : ct.reads) {
+                    auto crd = canon_path(rd);
+                    bool ok_dir = false;
+                    for (auto &pfx : allow_ct_dirs) {
+                        if (pfx == "*" || (crd.size() >= pfx.size() && crd.compare(0, pfx.size(), pfx) == 0)) {
+                            ok_dir = true;
+                            break;
+                        }
+                    }
+                    if (!ok_dir) {
+                        report_ct(ct, cat("--audit-policy: comptime #", ct.kind, " (", ct.call, ") read ",
+                                          crd, " outside allow-comptime-dir in ", policy_path));
+                    }
                 }
             }
         }

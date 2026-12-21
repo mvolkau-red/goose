@@ -1295,12 +1295,15 @@ GS_API void gs_par_for(void (*fn)(void *, int64_t, int64_t), void *env, int64_t 
                        int64_t grain);
 GS_API int64_t gs_par_for_c(void (*fn)(void *, int64_t, int64_t, int64_t), void *env, int64_t lo,
                             int64_t hi, int64_t grain);
+GS_API int64_t gs_par_max_chunks(void);
 #define GS_PAR_FOR(fn, env, lo, hi, grain) gs_par_for((fn), (env), (lo), (hi), (grain))
 #define GS_PAR_FOR_C(fn, env, lo, hi, grain) gs_par_for_c((fn), (env), (lo), (hi), (grain))
+#define GS_PAR_MAX_CHUNKS() gs_par_max_chunks()
 #else
 #define GS_PAR_FOR(fn, env, lo, hi, grain) (fn)((env), (lo), (hi))
 #define GS_PAR_FOR_C(fn, env, lo, hi, grain) \
     ((lo) < (hi) ? ((fn)((env), 0, (lo), (hi)), (int64_t)1) : (int64_t)0)
+#define GS_PAR_MAX_CHUNKS() ((int64_t)1)
 #endif
 
 /* One queue per flat element type the program uses (the compiler emits a

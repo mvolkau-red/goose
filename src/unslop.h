@@ -393,7 +393,7 @@ inline void WalkUsage(Node *n, unordered_map<const VarDef *, VarUsage> &usage, s
             }
             if (c->builtin == B_MOVE_FROM && an.size() >= 2) mark(an[1], true);
             if ((c->builtin == B_TAKE || c->builtin == B_REPLACE || c->builtin == B_RESUME ||
-                 c->builtin == B_RAW_SLICE) && !an.empty()) mark(an[0], true);
+                 c->builtin == B_RAW_SLICE || c->builtin == B_RAW_SLICE_MUT) && !an.empty()) mark(an[0], true);
             if (!an.empty() && an[0] && an[0]->exprtype) {
                 const TypeExpr *a0t = an[0]->exprtype;
                 if (a0t->kind == TY_REF && a0t->ref && a0t->ref->sub) a0t = a0t->ref->sub;

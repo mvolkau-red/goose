@@ -584,13 +584,35 @@ struct Builder {
                         argv.push_back(opts.target.abi == "msvc"
                                            ? "-Wl,/STACK:67108864"
                                            : "-Wl,--stack,67108864");
+                    } else if (opts.dryrun) {
+                        argv.push_back("-Wl,--stack,67108864");
                     } else {
-                        auto probe = CcPrefix();
-                        probe.push_back("-dumpmachine");
-                        auto r = opts.dryrun ? ProcessResult {} : RunProcess(probe);
-                        argv.push_back(r.output.find("msvc") != string::npos
-                                           ? "-Wl,/STACK:67108864"
-                                           : "-Wl,--stack,67108864");
+                        static mutex dm_mu;
+                        static unordered_map<string, bool> dm_cache;
+                        bool is_msvc = false, hit = false;
+                        {
+                            lock_guard<mutex> lk(dm_mu);
+                            if (auto it = dm_cache.find(tc.id); it != dm_cache.end()) {
+                                is_msvc = it->second;
+                                hit = true;
+                            }
+                        }
+                        if (!hit) {
+                            auto dm_key = cas::KeyHex("dumpmachine1", tc.id);
+                            string saved;
+                            if (cas::Z3CacheEnabled() && cas::Get(dm_key, saved, "txt") && !saved.empty()) {
+                                is_msvc = (saved[0] == '1');
+                            } else {
+                                auto probe = CcPrefix();
+                                probe.push_back("-dumpmachine");
+                                auto r = RunProcess(probe);
+                                is_msvc = (r.output.find("msvc") != string::npos);
+                                if (cas::Z3CacheEnabled()) cas::Put(dm_key, is_msvc ? "1" : "0", "txt");
+                            }
+                            lock_guard<mutex> lk(dm_mu);
+                            dm_cache[tc.id] = is_msvc;
+                        }
+                        argv.push_back(is_msvc ? "-Wl,/STACK:67108864" : "-Wl,--stack,67108864");
                     }
                 } else if (TargetOs() == "macos") {
                     argv.push_back("-Wl,-stack_size,0x4000000");
@@ -982,6 +1004,80 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                         }
                     }
                 } else
+#elif defined(_WIN32)
+                // Windows parallel libtcc shards (`CP-138`): libtcc holds process-global state, so
+                // dispatch stripes 1..nw-1 to `goose --tcc-worker` child processes while parent builds stripe 0.
+                unsigned nw = missing.size() >= 8
+                    ? (unsigned)std::min<size_t>(std::min<unsigned>(6u, std::max(1u, std::thread::hardware_concurrency())),
+                                                 missing.size() / 3)
+                    : 1u;
+                if (nw > 1) {
+                    ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc x", nw, ")"));
+                    vector<string> bfiles(nw);
+                    auto append_u32 = [](string &buf, uint32_t v) {
+                        for (int k = 0; k < 4; k++) buf.push_back((char)((v >> (8 * k)) & 0xFFu));
+                    };
+                    auto nonce = (uint64_t)chrono::steady_clock::now().time_since_epoch().count();
+                    bool prep_ok = true;
+                    for (unsigned w = 1; w < nw && prep_ok; w++) {
+                        string bdata;
+                        bdata.reserve(missing.size() / nw * 4096);
+                        for (size_t m = w; m < missing.size(); m += nw) {
+                            auto &j = jobs[missing[m]];
+                            std::error_code lec;
+                            filesystem::create_directories(filesystem::path(j.objpath).parent_path(), lec);
+                            auto tmp = cas::TempPathFor(j.objpath, cat(".tcc.", m, ".o"));
+                            string csrc;
+                            csrc.reserve(sp.common_h.size() + j.body.size() + 4);
+                            csrc.append(sp.common_h);
+                            csrc.push_back('\n');
+                            csrc.append(j.body);
+                            append_u32(bdata, (uint32_t)csrc.size()); bdata.append(csrc);
+                            append_u32(bdata, (uint32_t)tmp.size());  bdata.append(tmp);
+                            append_u32(bdata, (uint32_t)j.objpath.size()); bdata.append(j.objpath);
+                        }
+                        bfiles[w] = cat(builddir, "/tcc_batch_", nonce, "_", w, ".bin");
+                        FILE *bfp = fopen(bfiles[w].c_str(), "wb");
+                        if (!bfp || (!bdata.empty() && fwrite(bdata.data(), 1, bdata.size(), bfp) != bdata.size()))
+                            prep_ok = false;
+                        if (bfp) fclose(bfp);
+                    }
+                    struct CleanBatches {
+                        vector<string> &fs;
+                        ~CleanBatches() {
+                            std::error_code ec;
+                            for (auto &f : fs) if (!f.empty()) filesystem::remove(filesystem::path(f), ec);
+                        }
+                    } clean_batches { bfiles };
+                    if (prep_ok) {
+                        auto gexe = ExePath("goose");
+                        vector<std::thread> wthreads;
+                        vector<string> werrs(nw);
+                        vector<char> woks(nw, 1);
+                        for (unsigned w = 1; w < nw; w++) {
+                            wthreads.emplace_back([&, w] {
+                                auto r = RunProcess({ gexe, "--tcc-worker", tcc_libpath, builddir,
+                                                      opts.debug ? "1" : "0", bfiles[w] });
+                                if (r.code != 0) { woks[w] = 0; werrs[w] = r.output; }
+                            });
+                        }
+                        string csrc;
+                        for (size_t m = 0; m < missing.size(); m += nw) {
+                            if (!compile_one_tcc(m, csrc, werrs[0])) { woks[0] = 0; break; }
+                        }
+                        for (auto &th : wthreads) th.join();
+                        for (unsigned w = 0; w < nw; w++) {
+                            if (!woks[w]) {
+                                tcc_ok = false;
+                                if (tcc_err.empty()) tcc_err = werrs[w].empty() ? "libtcc parallel shard worker failed" : werrs[w];
+                            }
+                        }
+                    } else {
+                        string csrc;
+                        for (size_t m = 0; m < missing.size(); m++)
+                            if (!compile_one_tcc(m, csrc, tcc_err)) { tcc_ok = false; break; }
+                    }
+                } else
 #endif
                 {
                     ProgressStep step(cat("compiling ", missing.size(), " shards (libtcc)"));
@@ -1181,10 +1277,17 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
 // links the executable, or with --shared the shared library (lib<stem>.so,
 // lib<stem>.dylib or <stem>.dll), named by -o, the program's sidecar
 // (`output`) or the root file. The exit code.
+struct PrehashedC {
+    string decls_hash;
+    vector<string> unit_hashes;
+    bool mono_self_contained = false;
+};
+
 inline int BuildExecutable(const string &rootfile, const string &cfile,
                            const vector<string> &cfiles, const string &builddir,
                            const Toolchain &tc, const BuildOptions &opts, FILE *msgs,
-                           const vector<string> &nativersps, const string &output) {
+                           const vector<string> &nativersps, const string &output,
+                           const PrehashedC *prehash = nullptr) {
     Builder b { tc, opts, msgs };
     vector<string> objects;
     if (!opts.standalone) {
@@ -1215,19 +1318,29 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
         for (auto &c : cfiles) unitobjects.push_back(cat(c, ext));
         string decls_hash;
         if (can_obj_cas) {
-            string decls_src;
-            if (LoadFile(cat(builddir, "/goose_split_decls.h"), decls_src) && !decls_src.empty())
-                decls_hash = Blake3::HashHex(decls_src);
+            if (prehash && !prehash->decls_hash.empty()) {
+                decls_hash = prehash->decls_hash;
+            } else {
+                string decls_src;
+                if (LoadFile(cat(builddir, "/goose_split_decls.h"), decls_src) && !decls_src.empty())
+                    decls_hash = Blake3::HashHex(decls_src);
+            }
         }
         vector<char> ok(cfiles.size(), 0);
         vector<exception_ptr> errors(cfiles.size());
         auto compile = [&](size_t i) {
             try {
                 if (!decls_hash.empty()) {
-                    string usrc;
-                    if (LoadFile(cfiles[i], usrc) && !usrc.empty()) {
+                    string uh;
+                    if (prehash && i < prehash->unit_hashes.size() && !prehash->unit_hashes[i].empty()) {
+                        uh = prehash->unit_hashes[i];
+                    } else {
+                        string usrc;
+                        if (LoadFile(cfiles[i], usrc) && !usrc.empty()) uh = Blake3::HashHex(usrc);
+                    }
+                    if (!uh.empty()) {
                         auto ukey = cas::KeyHex2("split_obj1",
-                                                 cat(decls_hash, "|", Blake3::HashHex(usrc)),
+                                                 cat(decls_hash, "|", uh),
                                                  mode_tag);
                         auto cached_obj = cas::ObjectPath(ukey, oext);
                         if (PathExists(cached_obj)) {
@@ -1287,10 +1400,17 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
     } else if (can_obj_cas && !cfile.empty()) {
         // Stage 38B: Monolithic `--release` / standard `.o` CAS (`mono_obj1`), skipping C compile
         // when generated C & toolchain profile match an already-compiled object in `$GOOSE_HOME/cas`.
-        string csrc;
-        if (LoadFile(cfile, csrc) && !csrc.empty() &&
-            csrc.rfind("#include \"", 0) != 0 && csrc.find("\n#include \"") == string::npos) {
-            auto mkey = cas::KeyHex2("mono_obj1", Blake3::HashHex(csrc), mode_tag);
+        string mhash;
+        if (prehash && prehash->mono_self_contained && !prehash->unit_hashes.empty()) {
+            mhash = prehash->unit_hashes[0];
+        } else {
+            string csrc;
+            if (LoadFile(cfile, csrc) && !csrc.empty() &&
+                csrc.rfind("#include \"", 0) != 0 && csrc.find("\n#include \"") == string::npos)
+                mhash = Blake3::HashHex(csrc);
+        }
+        if (!mhash.empty()) {
+            auto mkey = cas::KeyHex2("mono_obj1", mhash, mode_tag);
             auto cached_obj = cas::ObjectPath(mkey, oext);
             if (!PathExists(cached_obj)) {
                 std::error_code ec;

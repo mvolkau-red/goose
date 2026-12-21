@@ -766,6 +766,9 @@ GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst
 GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes);
 GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s);
 GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path);
+GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager);
+GS_API void gs_os_shared_page_advise_willneed(uint64_t h);
+GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n);
 GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
 GS_API void gs_os_shared_page_release(uint64_t h);
 GS_API int64_t gs_os_shared_page_kind(uint64_t h);

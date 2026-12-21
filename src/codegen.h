@@ -836,6 +836,7 @@ struct CodeGen {
     // starts at (GenSlice).
     unordered_map<const VarDef *, string> cursors;
     set<const VarDef *> fvptr;           // Captured fixed vars arriving as pointers.
+    set<const VarDef *> erasedvars;      // ZeroField (`CP-023`) locals/params/fvs erased to 0 C storage.
 
     // A named result built at its destination (§7.3): the local's elements are
     // written where the value ends up, so only its metadata travels at the
@@ -1786,7 +1787,27 @@ struct CodeGen {
         if (k == TY_INT) return fv->type->intstorage != IS_VARINT;
         return k == TY_FLT || k == TY_BOOL;
     }
-    void EmitFvArg(const VarDef *fv, vector<string> &args);
+    // Whether `fv` is a `par for` chunk freevar proven non-aliasing by `ParCheck::Apart` (`CP-136`).
+    static bool EraseZeroSpec(FnSpec *sp) {
+        return sp && sp->sf && !sp->sf->isextern && !sp->sf->isexport;
+    }
+    static bool CanEraseZeroVar(const VarDef *d) {
+        return d && !d->isglobal && !d->captured && !d->addrtaken && !d->refwrite;
+    }
+    bool EraseZeroParam(FnSpec *sp, size_t i) {
+        return EraseZeroSpec(sp) && i < sp->argtypes.size() && i < sp->params.size() &&
+               ZeroField(sp->argtypes[i]) && CanEraseZeroVar(sp->params[i]);
+    }
+    bool ParRestrictFv(FnSpec *sp, const VarDef *fv) const {
+        if (!sp || !sp->sf || !sp->sf->ispar || !fv) return false;
+        auto it = ast.parrestrict.find(sp);
+        return it != ast.parrestrict.end() && it->second.count(fv) > 0;
+    }
+    bool ParRestrictSliceFv(FnSpec *sp, const VarDef *fv) const {
+        return ParRestrictFv(sp, fv) && fv->type && fv->type->kind == TY_SLICE &&
+               !fv->reusable && !fv->isvar && !fv->assigned_after && !fv->addrtaken && !fv->isglobal;
+    }
+    void EmitFvArg(FnSpec *callee, const VarDef *orig_fv, const VarDef *fv, vector<string> &args);
     static string JoinArgs(const vector<string> &args);
     void EmitSpecInvoke(Call *c, FnSpec *sp, const string &callee, vector<string> &args,
                         const vector<Node *> &an, Line ln, string &retout, bool declret);
@@ -2543,6 +2564,7 @@ struct CodeGen {
         CompileError fatal_err { "" };
         std::mutex err_mu;
         auto t_par0 = chrono::steady_clock::now();
+        const size_t chunk = std::clamp<size_t>(n / (nthreads * 4), 4, 16);
         vector<std::thread> pool;
         pool.reserve(nthreads);
         for (unsigned t = 0; t < nthreads; t++) {
@@ -2550,9 +2572,9 @@ struct CodeGen {
                 CodeGen w(*this, WorkerTag {});
                 for (;;) {
                     if (fatal.load(std::memory_order_relaxed)) break;
-                    size_t start = next.fetch_add(32, std::memory_order_relaxed);
+                    size_t start = next.fetch_add(chunk, std::memory_order_relaxed);
                     if (start >= n) break;
-                    size_t end = std::min(n, start + 32);
+                    size_t end = std::min(n, start + chunk);
                     for (size_t i = start; i < end; i++) {
                         auto sp = livespecs[i];
                         w.code.clear();

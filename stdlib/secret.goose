@@ -82,6 +82,9 @@ pure fn u64_wrap(x: u64) -> SecretU64 {
 // Narrow explicit escape hatch for serializing or releasing a declassified scalar.
 pure fn u64_expose(s: SecretU64) -> u64 { return s.val; }
 
+// Explicit audited declassification boundary (`CP-029`, tracked by `query effects --assumptions`).
+pure fn declassify<T>(x: T) -> T { return x; }
+
 @constant_time("strict")
 pure fn u64_nz_mask(x: u64) -> u64 {
     let v = ct_detail::barrier_u64(x);

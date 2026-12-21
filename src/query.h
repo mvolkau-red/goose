@@ -427,11 +427,12 @@ int RunQueryValidity(Ast &ast, const string &fn_pat, const string &sources_csv,
     return findings.empty() ? 0 : 1;
 }
 
-// Stage 36B: `goose query effects <file> <Fn|*> [--require noalloc,noblock,nopanic,nosuspend,...]`
-// Reports transitive Axiom A3 effects per matching function with exact blame chains.
+// Stage 36B + Step 44-0 (`CP-024a`): `goose query effects <file> <Fn|*> [--require ...] [--assumptions]`
+// Reports transitive Axiom A3 effects per matching function with exact blame chains, and with
+// `--assumptions` emits a Coq `Print Assumptions`-style transitive TCB slice.
 int RunQueryEffects(Ast &ast, const Purity &purity,
                            const string &fn_pat, const string &req_csv,
-                           const string &fmt, FILE *out) {
+                           const string &fmt, FILE *out, bool assumptions) {
     using namespace query_detail;
     auto reqs = SplitCsv(req_csv);
     struct ReqSpec { string raw; uint32_t forbid_bit; bool require_pure; };
@@ -461,12 +462,83 @@ int RunQueryEffects(Ast &ast, const Purity &purity,
         parsed_reqs.push_back({ r, bit, false });
     }
 
+    struct TcbSlice {
+        vector<string> ext_fns, trusted_fns, as_narrow_fns, z3_opaque_fns, partial_rec_fns, declassify_fns;
+    };
+    auto collect_tcb = [&](SFunction *root_sf) -> TcbSlice {
+        TcbSlice sl;
+        if (!assumptions || !root_sf) return sl;
+        unordered_set<FnSpec *> vis;
+        vector<FnSpec *> q;
+        for (auto sp : root_sf->specs) if (sp && !sp->isfunval && vis.insert(sp).second) q.push_back(sp);
+        set<string> s_ext, s_tr, s_nar, s_opaq, s_rec, s_dec;
+        if (root_sf->isextern && (purity.ClassifyExternEffects(ast, root_sf) & EF_EXTERN))
+            s_ext.insert(string(root_sf->qname));
+        for (size_t qi = 0; qi < q.size(); qi++) {
+            auto sp = q[qi];
+            auto sf = sp->sf;
+            if (!sf) continue;
+            if (sf->isextern && (purity.ClassifyExternEffects(ast, sf) & EF_EXTERN))
+                s_ext.insert(string(sf->qname));
+            if (sf->trusted) s_tr.insert(string(sf->qname));
+            if (purity.EffectsOf(sp) & EF_AS_NARROW) s_nar.insert(string(sf->qname));
+            bool has_dec = false;
+            for (auto &nt : sf->notes) {
+                if (nt.name == "z3::opaque" || (nt.name == "opaque" && nt.ns == "z3")) s_opaq.insert(string(sf->qname));
+                if (nt.name == "z3::decreases" || (nt.name == "decreases" && nt.ns == "z3")) has_dec = true;
+            }
+            if (sp->body) {
+                // Collect reachable specs and detect both direct and mutual recursion cycles (`sp ->+ sp`).
+                bool in_cycle = false;
+                vector<FnSpec *> cwork;
+                set<FnSpec *> cvis;
+                auto scan_body = [&](FnSpec *cur_c, bool enqueue_global) {
+                    if (!cur_c || !cur_c->body) return;
+                    function<void(Node *)> walk = [&](Node *n) {
+                        if (!n) return;
+                        if (auto c = Is<Call>(n); c && c->builtin < 0) {
+                            auto visit_cal = [&](FnSpec *cal) {
+                                if (!cal) return;
+                                if (enqueue_global && vis.insert(cal).second) q.push_back(cal);
+                                if (cal == sp || (cal->sf && cal->sf == sf)) in_cycle = true;
+                                else if (!in_cycle && cvis.insert(cal).second) cwork.push_back(cal);
+                            };
+                            visit_cal(c->spec);
+                            for (auto ds : c->dispatch) visit_cal(ds);
+                        }
+                        RunChildren(n, walk);
+                    };
+                    walk(cur_c->body);
+                };
+                scan_body(sp, true);
+                while (!cwork.empty() && !in_cycle) {
+                    auto next_c = cwork.back();
+                    cwork.pop_back();
+                    scan_body(next_c, false);
+                }
+                if (in_cycle && !has_dec) s_rec.insert(string(sf->qname));
+            }
+            for (auto &ds : purity.declassify_sites) {
+                if (ds.caller == sp && ds.callee)
+                    s_dec.insert(cat(sf->qname, " -> ", ds.callee->qname, ":", ds.line.line));
+            }
+        }
+        sl.ext_fns.assign(s_ext.begin(), s_ext.end());
+        sl.trusted_fns.assign(s_tr.begin(), s_tr.end());
+        sl.as_narrow_fns.assign(s_nar.begin(), s_nar.end());
+        sl.z3_opaque_fns.assign(s_opaq.begin(), s_opaq.end());
+        sl.partial_rec_fns.assign(s_rec.begin(), s_rec.end());
+        sl.declassify_fns.assign(s_dec.begin(), s_dec.end());
+        return sl;
+    };
+
     struct FnEffRow {
         string name, file;
         int line = 0;
         bool is_pure = false;
         uint32_t mask = 0;
         vector<pair<string, string>> violations;  // (req_name, blame)
+        TcbSlice tcb;
     };
     vector<FnEffRow> rows;
     int total_violations = 0;
@@ -508,6 +580,7 @@ int RunQueryEffects(Ast &ast, const Purity &purity,
                 total_violations++;
             }
         }
+        row.tcb = collect_tcb(sf);
         rows.push_back(std::move(row));
     }
 
@@ -530,7 +603,24 @@ int RunQueryEffects(Ast &ast, const Purity &purity,
                         j ? "," : "", JsonQ(r.violations[j].first).c_str(),
                         JsonQ(r.violations[j].second).c_str());
             }
-            fprintf(out, "]}");
+            fprintf(out, "]");
+            if (assumptions) {
+                auto emit_arr = [&](const char *k, const vector<string> &v, bool comma) {
+                    fprintf(out, "%s\"%s\":[", comma ? "," : "", k);
+                    for (size_t vi = 0; vi < v.size(); vi++)
+                        fprintf(out, "%s%s", vi ? "," : "", JsonQ(v[vi]).c_str());
+                    fprintf(out, "]");
+                };
+                fprintf(out, ",\"assumptions\":{");
+                emit_arr("extern", r.tcb.ext_fns, false);
+                emit_arr("trusted", r.tcb.trusted_fns, true);
+                emit_arr("as_narrow", r.tcb.as_narrow_fns, true);
+                emit_arr("z3_opaque", r.tcb.z3_opaque_fns, true);
+                emit_arr("partial_recursive", r.tcb.partial_rec_fns, true);
+                emit_arr("secret_declassify", r.tcb.declassify_fns, true);
+                fprintf(out, "}");
+            }
+            fprintf(out, "}");
         }
         fprintf(out, "]}\n");
     } else {
@@ -541,6 +631,20 @@ int RunQueryEffects(Ast &ast, const Purity &purity,
                     FormatEffectMask(r.mask, r.is_pure).c_str());
             for (auto &[rq, bl] : r.violations)
                 fprintf(out, "    FAIL --require %s: %s\n", rq.c_str(), bl.c_str());
+            if (assumptions) {
+                auto show = [&](const char *lbl, const vector<string> &v) {
+                    if (v.empty()) return;
+                    fprintf(out, "    assumptions.%s:", lbl);
+                    for (auto &s : v) fprintf(out, " %s", s.c_str());
+                    fprintf(out, "\n");
+                };
+                show("extern", r.tcb.ext_fns);
+                show("trusted", r.tcb.trusted_fns);
+                show("as_narrow", r.tcb.as_narrow_fns);
+                show("z3_opaque", r.tcb.z3_opaque_fns);
+                show("partial_recursive", r.tcb.partial_rec_fns);
+                show("secret_declassify", r.tcb.declassify_fns);
+            }
         }
     }
     return total_violations == 0 ? 0 : 1;
@@ -605,6 +709,146 @@ int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FIL
             for (auto &r : fn_rows)
                 fprintf(out, "  fn %s: ast=%s badge=%s\n",
                         r.name.c_str(), r.fn_hash.substr(0, 16).c_str(), r.badge_hit ? "HIT" : "MISS");
+        }
+    }
+    return 0;
+}
+
+// Step 44-0 (`CP-144` Agda/Idris 2 Hole Oracle): `goose query goals <file> [--format=text|json]`
+// Reports every `todo()` / `todo<T>()` hole in user source with its inferred goal type, visible
+// local bindings (flagging `linear` bindings), and enclosing function's `requires`/`ensures`.
+int RunQueryGoals(Ast &ast, const string &fmt, FILE *out) {
+    using namespace query_detail;
+    struct GoalLocal { string name, type; bool is_linear = false; };
+    struct GoalRow {
+        string file, fn, goal_type;
+        int line = 0, col = 0;
+        vector<GoalLocal> locals;
+        vector<string> requires_clauses, ensures_clauses;
+    };
+    vector<GoalRow> goals;
+    set<tuple<int, int, int>> seen;
+    auto type_str = [](const TypeExpr *t) -> string {
+        if (!t) return "void";
+        string s;
+        t->Dump(s);
+        return s.empty() ? "void" : s;
+    };
+    auto node_str = [](const Node *n) -> string {
+        if (!n) return "";
+        string s;
+        n->Dump(s, 0);
+        return s;
+    };
+    for (auto sp : ast.fnspecs) {
+        if (!sp || sp->isfunval || !sp->sf || !sp->body) continue;
+        auto sf = sp->sf;
+        if (sf->line.fileidx < 0 || sf->line.fileidx >= (int)ast.sources.size()) continue;
+        if (ast.StdlibFile(sf->line.fileidx)) continue;
+        vector<string> reqs, enss;
+        for (auto r : sf->requires_) reqs.push_back(node_str(r));
+        for (auto e : sf->ensures_) enss.push_back(node_str(e));
+
+        vector<VarDef *> scope;
+        for (auto p : sp->params) if (p) scope.push_back(p);
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n) return;
+            if (auto c = Is<Call>(n); c && c->spec && c->spec->sf &&
+                c->spec->sf->name == "todo" && (c->spec->sf->ns.empty() || c->spec->sf->ns == "std")) {
+                Line ln = c->line;
+                if (ln.fileidx >= 0 && ln.fileidx < (int)ast.sources.size() &&
+                    !ast.StdlibFile(ln.fileidx) &&
+                    seen.insert({ ln.fileidx, ln.line, ln.col }).second) {
+                    GoalRow g;
+                    g.file = ast.sources[ln.fileidx].first;
+                    g.fn = string(sf->qname);
+                    g.line = max(1, ln.line);
+                    g.col = max(1, ln.col);
+                    g.goal_type = type_str(c->exprtype);
+                    g.requires_clauses = reqs;
+                    g.ensures_clauses = enss;
+                    set<string> seen_v;
+                    for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
+                        auto vd = *it;
+                        if (!vd || vd->name.empty() || vd->name.rfind("__", 0) == 0) continue;
+                        if (!seen_v.insert(string(vd->name)).second) continue;
+                        bool lin = vd->type && vd->type->lq;
+                        g.locals.push_back({ string(vd->name), type_str(vd->type), lin });
+                    }
+                    std::reverse(g.locals.begin(), g.locals.end());
+                    goals.push_back(std::move(g));
+                }
+                return;
+            }
+            if (auto bl = Is<Block>(n)) {
+                size_t mark = scope.size();
+                for (auto st : bl->stmts) {
+                    walk(st);
+                    if (auto vd = Is<VarDecl>(st)) {
+                        for (auto d : vd->defs) if (d) scope.push_back(d);
+                    }
+                }
+                if (bl->tail) walk(bl->tail);
+                scope.resize(mark);
+                return;
+            }
+            if (auto fl = Is<ForLoop>(n)) {
+                walk(fl->iter);
+                size_t mark = scope.size();
+                if (fl->vdef) scope.push_back(fl->vdef);
+                if (fl->idxdef) scope.push_back(fl->idxdef);
+                walk(fl->body);
+                scope.resize(mark);
+                return;
+            }
+            if (auto me = Is<MatchExpr>(n)) {
+                walk(me->scrutinee);
+                for (auto &arm : me->arms) {
+                    size_t mark = scope.size();
+                    if (arm.binder) scope.push_back(arm.binder);
+                    for (auto cap : arm.captures) if (cap) scope.push_back(cap);
+                    walk(arm.guard);
+                    walk(arm.body);
+                    scope.resize(mark);
+                }
+                return;
+            }
+            RunChildren(n, walk);
+        };
+        walk(sp->body);
+    }
+
+    if (fmt == "json") {
+        fprintf(out, "{\"query\":\"goals\",\"count\":%zu,\"goals\":[", goals.size());
+        for (size_t i = 0; i < goals.size(); i++) {
+            auto &g = goals[i];
+            fprintf(out, "%s{\"file\":%s,\"line\":%d,\"col\":%d,\"fn\":%s,\"goal_type\":%s,\"locals\":[",
+                    i ? "," : "", JsonQ(g.file).c_str(), g.line, g.col, JsonQ(g.fn).c_str(),
+                    JsonQ(g.goal_type).c_str());
+            for (size_t j = 0; j < g.locals.size(); j++) {
+                fprintf(out, "%s{\"name\":%s,\"type\":%s,\"linear\":%s}",
+                        j ? "," : "", JsonQ(g.locals[j].name).c_str(), JsonQ(g.locals[j].type).c_str(),
+                        g.locals[j].is_linear ? "true" : "false");
+            }
+            fprintf(out, "],\"requires\":[");
+            for (size_t j = 0; j < g.requires_clauses.size(); j++)
+                fprintf(out, "%s%s", j ? "," : "", JsonQ(g.requires_clauses[j]).c_str());
+            fprintf(out, "],\"ensures\":[");
+            for (size_t j = 0; j < g.ensures_clauses.size(); j++)
+                fprintf(out, "%s%s", j ? "," : "", JsonQ(g.ensures_clauses[j]).c_str());
+            fprintf(out, "]}");
+        }
+        fprintf(out, "]}\n");
+    } else {
+        fprintf(out, "query goals: %zu goal(s)\n", goals.size());
+        for (size_t i = 0; i < goals.size(); i++) {
+            auto &g = goals[i];
+            fprintf(out, "  ?%zu (%s:%d:%d in %s) : %s\n",
+                    i, g.file.c_str(), g.line, g.col, g.fn.c_str(), g.goal_type.c_str());
+            for (auto &l : g.locals)
+                fprintf(out, "    %s%s : %s\n", l.is_linear ? "linear " : "", l.name.c_str(), l.type.c_str());
+            for (auto &rq : g.requires_clauses) fprintf(out, "    requires %s\n", rq.c_str());
+            for (auto &en : g.ensures_clauses) fprintf(out, "    ensures %s\n", en.c_str());
         }
     }
     return 0;

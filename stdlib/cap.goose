@@ -1,53 +1,43 @@
-// Capability handles for effect-policed Goose programs.
+// Capability handles for effect-policed Goose programs (`CP-023`: zero-cost Coq `Prop` erasure).
 //
-// Each handle carries `sealed` fields, so user code outside this module cannot
-// construct or forge a capability. Combined with `goose --audit-policy`, only
-// stdlib (or explicitly allow-listed entry modules) may call OS externs, while
-// application code receives attenuated capabilities explicitly.
+// `RootCap`, `Clock`, and `Rng` are `sealed struct`s so user code outside this module cannot
+// construct or forge them — `RootCap` is a 0-byte `ZeroField` witness erased completely at C
+// codegen with 0 runtime token checks! `Fs` and `Net` keep `sealed` fields with non-empty
+// root/prefix invariants so unminted `Fs {}`/`Net {}` fail closed with 0 `CAP_TOKEN` fields.
 
 import std;
 import os;
 
 namespace cap;
 
-struct RootCap {
-    sealed token: u64 = 0,
-}
+sealed struct RootCap {}
 
 struct Fs {
-    sealed token: u64 = 0,
     sealed allow_write: bool = false,
     sealed root: u8[>..] = [],
 }
 
-struct Clock {
-    sealed token: u64 = 0,
+sealed struct Clock {
     sealed virtual_ms: i64 = 0,
     sealed deterministic: bool = false,
 }
 
-struct Rng {
-    sealed token: u64 = 0,
+sealed struct Rng {
     sealed state: u64 = 1,
 }
 
 struct Net {
-    sealed token: u64 = 0,
     sealed host_prefix: u8[>..] = [],
 }
 
-const CAP_TOKEN: u64 = 0x524F4F545F434150;
-
 // Mint the root capability once at program entry (main).
 fn root() -> RootCap {
-    return RootCap { token: CAP_TOKEN };
+    return RootCap {};
 }
 
 // Attenuate RootCap into a directory-jailed filesystem capability.
-fn sub_fs(r: RootCap&, root_dir: const u8[:], allow_write: bool, out: Fs&) {
-    assert(r.token == CAP_TOKEN);
+fn sub_fs(r: RootCap, root_dir: const u8[:], allow_write: bool, out: Fs&) {
     assert(root_dir.len > 0 && find_byte(root_dir, 0) < 0);
-    out.token = CAP_TOKEN;
     out.root.clear();
     out.root.append(root_dir);
     out.allow_write = allow_write;
@@ -64,24 +54,19 @@ pure fn is_safe_rel(p: const u8[:]) -> bool {
 fn narrow_fs(parent: const Fs&, subdir: const u8[:], allow_write: bool, out: Fs&) {
     let ok = resolve_path(parent, subdir, out.root);
     assert(ok);
-    out.token = CAP_TOKEN;
     out.allow_write = parent.allow_write && allow_write;
 }
 
-fn sub_clock(r: const RootCap&, deterministic: bool) -> Clock {
-    assert(r.token == CAP_TOKEN);
-    return Clock { token: CAP_TOKEN, virtual_ms: 0, deterministic: deterministic };
+fn sub_clock(r: RootCap, deterministic: bool) -> Clock {
+    return Clock { virtual_ms: 0, deterministic: deterministic };
 }
 
-fn sub_rng(r: const RootCap&, seed: u64) -> Rng {
-    assert(r.token == CAP_TOKEN);
-    return Rng { token: CAP_TOKEN, state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed } };
+fn sub_rng(r: RootCap, seed: u64) -> Rng {
+    return Rng { state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed } };
 }
 
-fn sub_net(r: const RootCap&, host_prefix: const u8[:], out: Net&) {
-    assert(r.token == CAP_TOKEN);
+fn sub_net(r: RootCap, host_prefix: const u8[:], out: Net&) {
     assert(host_prefix.len > 0);
-    out.token = CAP_TOKEN;
     out.host_prefix.clear();
     out.host_prefix.append(host_prefix);
 }
@@ -120,7 +105,7 @@ fn dir_entry_kind(dir: const u8[:], name: const u8[:]) -> u8 {
 }
 
 fn resolve_path(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
-    if fs.token != CAP_TOKEN || !is_safe_rel(rel) {
+    if fs.root.len == 0 || !is_safe_rel(rel) {
         return false;
     }
     out.clear();
@@ -170,20 +155,18 @@ fn fs_read_file(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn fs_write_file(fs: Fs&, rel: const u8[:], data: const u8[:]) -> bool {
-    if fs.token != CAP_TOKEN || !fs.allow_write { return false; }
+    if fs.root.len == 0 || !fs.allow_write { return false; }
     var path: u8[>..] = [];
     if !resolve_path(fs, rel, path) { return false; }
     return write_file(path, data);
 }
 
 fn clock_now_ms(c: Clock&) -> i64 {
-    assert(c.token == CAP_TOKEN);
     if !c.deterministic { return clock_ns() / 1000000; }
     return c.virtual_ms;
 }
 
 fn clock_advance_ms(c: Clock&, dt_ms: i64) {
-    assert(c.token == CAP_TOKEN);
     assert(c.deterministic);
     assert(dt_ms >= 0);
     c.virtual_ms += dt_ms;
@@ -191,12 +174,11 @@ fn clock_advance_ms(c: Clock&, dt_ms: i64) {
 
 // SplitMix64 deterministic generator (reuses `std::splitmix64_next`).
 fn rng_u64(r: Rng&) -> u64 {
-    assert(r.token == CAP_TOKEN);
     return splitmix64_next(r.state);
 }
 
 fn net_allowed(n: Net&, host: const u8[:]) -> bool {
-    if n.token != CAP_TOKEN || n.host_prefix.len == 0 { return false; }
+    if n.host_prefix.len == 0 { return false; }
     if !starts_with(host, n.host_prefix) { return false; }
     if host.len == n.host_prefix.len { return true; }
     let next = host[n.host_prefix.len];

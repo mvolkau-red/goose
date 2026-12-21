@@ -7,7 +7,7 @@ description: >-
   prominent forks, running multi-round `/ponytails` + semantic compression
   audits, benchmarking (dragrace, compiler, TLA+, SIMD, GPU), or updating docs
   and PR #1 in this repository.
-version: "2026-12-21.1"
+version: "2026-12-21.2"
 ---
 
 # Gfork Development Playbook
@@ -134,3 +134,5 @@ All of the following must pass before committing:
 - **TLS BIO & Backpressure**: Memory-BIO `tls_read_app`/`tls_write_app` return `-2` (`WANT_READ`/`WANT_WRITE`) and `0` (`close_notify` EOF) — never treat `-2` as fatal; gate H1 & H2 `recv_muted` symmetrically on BOTH `in_flight >= cap` and `credit_avail <= 0`.
 - **Mutant-Proof Tests**: Negative wire/parser tests MUST append valid trailing frames (e.g. PG `'Z'`) AND assert the exact `last_err` substring so a disabled check can't pass via accidental EOF; always assert exact `min`/`max` zone-map boundaries, empty/singleton, and `>sample_step` duplicate clusters.
 - **Zero-Warning & Phase-Start Discipline**: Always fetch `origin/master` (`git log fork..origin/master`), re-read the top rules of `docs/design/future_plan_phases37_plus.md` + `docs/design/correction_plan.md`, and run `goose check` for 0 warnings before Round-1 review.
+- **Taint & Proof-Cache Soundness**: In `#secret` taint, only skip whole-struct taint on statically `#secret` fields and whole-var `Is<Ident>(lval)` copies (never field-projected lvals or non-`#secret` writes/inits); never reuse graph proof caches across flow/fact mutations without an explicit snapshot/epoch check.
+- **Read-Only Parallel Workers**: Parallel compiler/Z3 workers MUST stay 100% read-only on shared AST (`pending_*` / local result sets merged deterministically on the main thread after `join`).

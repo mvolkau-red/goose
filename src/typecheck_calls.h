@@ -426,7 +426,12 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
         auto param_hint = [&](size_t pos, Node *a) -> TypeExpr * {
             bool want_str = Is<StrInterp>(a) != nullptr;
             bool want_enum = Is<Ident>(a) != nullptr || Is<StructLit>(a) != nullptr;
-            if (!want_str && !want_enum) return nullptr;
+            bool want_todo = false;
+            if (auto tc = Is<Call>(a); tc && tc->args.empty() && tc->tyargs.empty() && !tc->trailing) {
+                if (auto tid = Is<Ident>(tc->callee); tid && (tid->ns.empty() || tid->ns == "std") && tid->name == "todo")
+                    want_todo = true;
+            }
+            if (!want_str && !want_enum && !want_todo) return nullptr;
             size_t total_args = (prenode ? 1 : 0) + c->args.size();
             TypeExpr *found = nullptr;
             for (auto sf : cands) {
@@ -439,7 +444,10 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
                 if (!raw || HasGenerics(raw)) return nullptr;
                 auto pt = Subst(raw);
                 auto lt = LoadType(pt);
-                if (want_str && ((lt->kind == TY_SLICE && IsU8(lt->sub)) ||
+                if (want_todo) {
+                    if (!found) found = pt;
+                    else if (!TypeEq(LoadType(found), lt)) return nullptr;
+                } else if (want_str && ((lt->kind == TY_SLICE && IsU8(lt->sub)) ||
                                  (lt->kind == TY_ARRAY && IsU8(lt->arr->sub)))) {
                     if (!found) found = pt;
                     else if (!TypeEq(LoadType(found), lt)) return nullptr;
@@ -1080,6 +1088,18 @@ GOOSE_IMPL bool TypeCheck::TryMatch(SFunction *sf, Call *c, vector<Val> &argvals
         return false;
     };
     auto need = (N - K) + (c->trailing ? 1 : 0);
+    // `CP-144`: Allow bare `todo()` to infer `<T>` from expected non-void `callresulttype`.
+    if (sf->name == "todo" && (sf->ns.empty() || sf->ns == "std") && c->tyargs.empty() && need == 0) {
+        bool has_nonvoid_exp = callresulttype && callresulttype->kind != TY_VOID;
+        if (sf->generics.empty() && has_nonvoid_exp) {
+            why = "expected non-void type (matching todo<T>)";
+            return false;
+        }
+        if (sf->generics.size() == 1 && unbound.size() == 1 && has_nonvoid_exp) {
+            mi.bindings.push_back({ unbound[0], callresulttype });
+            unbound.clear();
+        }
+    }
     if (unbound.size() != need) {
         if (!need)
             for (auto g : unbound) if (undecided(g)) return false;

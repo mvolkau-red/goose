@@ -11,6 +11,17 @@
 //   goose run tools/evidence_bundle.goose -- --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned) [--allow-failed]
 import std, os, proc, json, base64, blake3, tls_crypto, merkle_log, cas, doc;
 
+fn hex_to_bytes(h: const u8[:], dst: u8[:]) -> bool {
+    if h.len != dst.len * 2 { return false; }
+    for i in 0..dst.len {
+        let hi = ascii::hex_value(h[i * 2]);
+        let lo = ascii::hex_value(h[i * 2 + 1]);
+        if hi < 0 || lo < 0 { return false; }
+        dst[i] = ((hi << 4) | lo) as! u8;
+    }
+    return true;
+}
+
 const EVIDENCE_SCHEMA: const u8[:] = "gfork.evidence.v2";
 
 const ZERO_HEX64: const u8[:] = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -313,6 +324,61 @@ fn verify_bundle(bundle_json: const u8[:], expected_pub_pem: const u8[:],
         reset_claims(claims_out);
         return false;
     }
+    // `CP-025`: Cryptographically verify Ed25519 Merkle checkpoint signature AND replay leaf digests!
+    var pub32: u8[32] = [0; 32];
+    var root32: u8[32] = [0; 32];
+    var chain32: u8[32] = [0; 32];
+    var sig64: u8[64] = [0; 64];
+    var vm32: u8[32] = [0; 32];
+    var dr32: u8[32] = [0; 32];
+    var asm32: u8[32] = [0; 32];
+    if !hex_to_bytes(claims_out.merkle_pub_hex[..], pub32[..]) ||
+       !hex_to_bytes(claims_out.merkle_root_hex[..], root32[..]) ||
+       !hex_to_bytes(claims_out.merkle_chain_hex[..], chain32[..]) ||
+       !hex_to_bytes(claims_out.merkle_sig_hex[..], sig64[..]) ||
+       !hex_to_bytes(claims_out.verdict_manifest_blake3[..], vm32[..]) ||
+       !hex_to_bytes(claims_out.dr_receipt_blake3[..], dr32[..]) {
+        reset_claims(claims_out);
+        return false;
+    }
+    // Replay Merkle log leaves from verified manifest / optional DR & ASM digests to bind root & chain.
+    var rlog = merkle_log::MerkleLog {};
+    let _ = merkle_log::append_leaf_digest(rlog, vm32, 1);
+    var expected_lsn: u64 = 1;
+    if claims_out.dr_receipt_blake3[..] != ZERO_HEX64 {
+        expected_lsn += 1;
+        let _ = merkle_log::append_leaf_digest(rlog, dr32, expected_lsn);
+    }
+    if claims_out.asm_verify_blake3.len == 64 && claims_out.asm_verify_blake3[..] != ZERO_HEX64 {
+        if !hex_to_bytes(claims_out.asm_verify_blake3[..], asm32[..]) {
+            reset_claims(claims_out);
+            return false;
+        }
+        expected_lsn += 1;
+        let _ = merkle_log::append_leaf_digest(rlog, asm32, expected_lsn);
+    }
+    if rlog.leaf_count != claims_out.merkle_tree_size ||
+       merkle_log::root_at(rlog, rlog.leaf_count)[..] != root32[..] ||
+       rlog.chain_head[..] != chain32[..] {
+        reset_claims(claims_out);
+        return false;
+    }
+    let cp = merkle_log::SignedCheckpoint {
+        epoch_id: rlog.epoch_id,
+        tree_size: claims_out.merkle_tree_size,
+        sealed_lsn: rlog.sealed_lsn,
+        lsn: rlog.last_lsn,
+        mmr_root: root32,
+        chain_head: chain32,
+        witness_id: 1,
+        sig: sig64,
+    };
+    var cp_payload: u8[108] = [0; 108];
+    merkle_log::encode_checkpoint_payload(cp, cp_payload);
+    if tls_crypto::ed25519_verify_raw(pub32[..], cp_payload[..], sig64[..]) != 1 {
+        reset_claims(claims_out);
+        return false;
+    }
     return true;
 }
 
@@ -330,7 +396,7 @@ fn resolve_goose_bin(out: u8[>..]&) {
     out.append("goose");
 }
 
-// Parses top-level `"verdict"` and `"spec_lock_blake3"` from `VerdictManifest` JSON strictly.
+// Parses top-level `"verdict"` and `"hardened_spec_lock_blake3"` from `VerdictManifest` JSON strictly (`CP-025`).
 fn parse_verdict_manifest(verdict_json: const u8[:], verdict_pass_out: bool&, spec_lock_out: u8[>..]&) -> bool {
     verdict_pass_out = false;
     spec_lock_out.clear();
@@ -347,7 +413,7 @@ fn parse_verdict_manifest(verdict_json: const u8[:], verdict_pass_out: bool&, sp
             let v = json::read_string(r, scratch);
             if v == "PASS" { verdict_pass_out = true; seen_verdict = true; }
             else if v == "FAIL" { verdict_pass_out = false; seen_verdict = true; }
-        } else if key == "spec_lock_blake3" {
+        } else if key == "hardened_spec_lock_blake3" {
             scratch.clear();
             let sl = json::read_string(r, scratch);
             if is_lower_hex(sl, 64) {
@@ -452,10 +518,29 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     var manifest_pass = false;
     var spec_lock_hex: u8[>..] = [];
     if !parse_verdict_manifest(manifest_raw, manifest_pass, spec_lock_hex) {
-        write_stderr("evidence_bundle: malformed VerdictManifest JSON (missing verdict or 64-hex spec_lock_blake3)\n");
+        write_stderr("evidence_bundle: malformed VerdictManifest JSON (missing verdict or 64-hex hardened_spec_lock_blake3)\n");
         return false;
     }
-    let verdict_ok = (rc == 0) && manifest_pass;
+    var verdict_ok = (rc == 0) && manifest_pass;
+    // `CP-025`: Invoke independent `tools/verify_claims.goose` on `manifest_raw` inside `evidence_bundle`!
+    if verdict_ok && file_exists("tools/verify_claims.goose") {
+        let tmp_m = str(".gs_ev_manifest_", time_ns(), ".json");
+        if write_file(tmp_m[..], manifest_raw) {
+            var vc_out: u8[>..] = [];
+            var vc_err: u8[>..] = [];
+            let vc_rc = proc::run_args([gbin_s, "run", "--fast", "--no-z3", "tools/verify_claims.goose", "--", tmp_m[..], "--json"],
+                                       vc_out, vc_err);
+            let _ = delete_file(tmp_m[..]);
+            if vc_rc != 0 {
+                verdict_ok = false;
+                write_stderr(str("evidence_bundle: verify_claims failed (exit ", vc_rc, "): ",
+                                 if vc_err.len > 0 { vc_err[..] } else { vc_out[..] }, "\n")[..]);
+            }
+        } else if require_pass {
+            write_stderr("evidence_bundle: cannot write temp manifest for verify_claims\n");
+            return false;
+        }
+    }
     if require_pass && (!verdict_ok || (policy_path.len > 0 && !policy_ok)) {
         write_stderr(str("evidence_bundle: --require-pass failed (`--verdict=full` exited ", rc, ")\n")[..]);
         return false;
@@ -534,12 +619,15 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
 
     var log = merkle_log::MerkleLog {};
     let d0 = blake3::hash(manifest_raw);
-    let _ = merkle_log::append_leaf_digest(log, d0, 1);
+    var cur_lsn: u64 = 1;
+    let _ = merkle_log::append_leaf_digest(log, d0, cur_lsn);
     if dr_receipt_path.len > 0 {
-        let _ = merkle_log::append_leaf_digest(log, dr_d, 2);
+        cur_lsn += 1;
+        let _ = merkle_log::append_leaf_digest(log, dr_d, cur_lsn);
     }
     if asm_verify {
-        let _ = merkle_log::append_leaf_digest(log, asm_d, 3);
+        cur_lsn += 1;
+        let _ = merkle_log::append_leaf_digest(log, asm_d, cur_lsn);
     }
     let ed, ok_ed = tls_crypto::ed25519_signer_generate();
     defer tls_crypto::ed25519_signer_zeroize(ed);
@@ -584,8 +672,9 @@ fn selftest() -> bool {
     if tls_crypto::keygen_pem(tls_crypto::ALG_ED25519, other_priv, other_pub) != 1 { return false; }
     defer secure_zero(other_priv[..]);
 
+    let vm_sample: const u8[:] = "{\"verdict\":\"PASS\",\"hardened_spec_lock_blake3\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}";
     var log = merkle_log::MerkleLog {};
-    let d0 = blake3::hash("audit:bundle:init");
+    let d0 = blake3::hash(vm_sample);
     let _ = merkle_log::append_leaf_digest(log, d0, 1);
     let ed, ok_ed = tls_crypto::ed25519_signer_generate();
     defer tls_crypto::ed25519_signer_zeroize(ed);
@@ -609,7 +698,7 @@ fn selftest() -> bool {
     var cas_key: u8[>..] = [];
     if !build_bundle("examples/live_auction.goose", 1734372000, true, true, true, true,
                      "{\"trusted\":0,\"extern\":0}",
-                     "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+                     vm_sample,
                      sl_hex, doc_hex[..], "zero_trust.policy",
                      ckpt, ed.pub[..], priv_pem[..], pub_pem[..], bundle, cas_key) {
         return false;
@@ -679,13 +768,61 @@ fn selftest() -> bool {
        cdi_asm_only[..] == cdi_mmr_only[..] || cdi_all[..] == cdi_both[..] { return false; }
     if !parse_asm_gates_pass("{\"schema\":\"gfork.asm_gates.v1\",\"verdict\":\"PASS\",\"failed\":0,\"gates\":[]}") { return false; }
     if parse_asm_gates_pass("{\"schema\":\"gfork.asm_gates.v1\",\"verdict\":\"FAIL\",\"failed\":1,\"gates\":[]}") { return false; }
+    // CP-025: Forged Ed25519 Merkle checkpoint signature MUST fail verification even under valid outer envelope!
+    var bad_ckpt = ckpt;
+    bad_ckpt.sig[0] = bad_ckpt.sig[0] ^ 1;
+    var forged_b: u8[>..] = [];
+    var forged_k: u8[>..] = [];
+    if !build_bundle("examples/live_auction.goose", 1734372000, true, true, true, true,
+                     "{\"trusted\":0,\"extern\":0}", vm_sample,
+                     sl_hex, doc_hex[..], "zero_trust.policy",
+                     bad_ckpt, ed.pub[..], priv_pem[..], pub_pem[..], forged_b, forged_k) {
+        return false;
+    }
+    if verify_bundle(forged_b[..], pub_pem[..], got) { return false; }
+
+    // CP-025 (M2a): parse_verdict_manifest must accept valid hardened_spec_lock_blake3 & reject missing/bad hex!
+    var vp_ok = false;
+    var vp_sl: u8[>..] = [];
+    let vm_valid = str("{\"verdict\":\"PASS\",\"hardened_spec_lock_blake3\":\"", sl_hex, "\"}");
+    if !parse_verdict_manifest(vm_valid[..], vp_ok, vp_sl) || !vp_ok || vp_sl[..] != sl_hex { return false; }
+    if parse_verdict_manifest("{\"verdict\":\"PASS\"}", vp_ok, vp_sl) { return false; }
+    if parse_verdict_manifest("{\"verdict\":\"PASS\",\"hardened_spec_lock_blake3\":\"ZZZZ\"}", vp_ok, vp_sl) { return false; }
+
+    // CP-025 (M2b): Validly outer-signed bundle with tampered dice_cdi_blake3 MUST fail verify_bundle!
+    var bad_env = EvidenceEnvelope { claims_json: [], claims_blake3: [], sig_alg: [], sig_b64: [], pub_key_pem: [] };
+    if !json::decode<EvidenceEnvelope>(bundle[..], bad_env) { return false; }
+    let cdi_pos = find(bad_env.claims_json[..], "\"dice_cdi_blake3\":\"");
+    if cdi_pos < 0 || cdi_pos + 20 >= bad_env.claims_json.len { return false; }
+    bad_env.claims_json[cdi_pos + 19] = if bad_env.claims_json[cdi_pos + 19] == '0' { '1' } else { '0' };
+    let bad_d = blake3::hash(bad_env.claims_json[..]);
+    bad_env.claims_blake3.clear();
+    hex_encode(bad_d[..], bad_env.claims_blake3);
+    var bad_msg: u8[>..] = [];
+    signing_input(bad_env.claims_blake3[..], bad_msg);
+    var bad_sig: u8[>..] = [];
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv_pem[..], bad_msg[..], bad_sig) { return false; }
+    bad_env.sig_b64.clear();
+    base64::encode(bad_env.sig_b64, bad_sig[..]);
+    var bad_cdi_bundle: u8[>..] = [];
+    json::encode<EvidenceEnvelope>(bad_cdi_bundle, bad_env);
+    if verify_bundle(bad_cdi_bundle[..], pub_pem[..], got) { return false; }
+
+    var log_dr = merkle_log::MerkleLog {};
+    let _ = merkle_log::append_leaf_digest(log_dr, d0, 1);
+    var dr32_t: u8[32] = [0; 32];
+    var asm32_t: u8[32] = [0; 32];
+    if !hex_to_bytes(dr_hex_t, dr32_t[..]) || !hex_to_bytes(asm_hex_t, asm32_t[..]) { return false; }
+    let _ = merkle_log::append_leaf_digest(log_dr, dr32_t, 2);
+    let _ = merkle_log::append_leaf_digest(log_dr, asm32_t, 3);
+    let ckpt_dr = merkle_log::make_checkpoint(log_dr, ed, 1);
     var b_dr: u8[>..] = [];
     var k_dr: u8[>..] = [];
     if !build_bundle("examples/live_auction.goose", 1734372000, true, true, true, true,
                      "{\"trusted\":0,\"extern\":0}",
-                     "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+                     vm_sample,
                      sl_hex, doc_hex[..], "zero_trust.policy",
-                     ckpt, ed.pub[..], priv_pem[..], pub_pem[..], b_dr, k_dr,
+                     ckpt_dr, ed.pub[..], priv_pem[..], pub_pem[..], b_dr, k_dr,
                      ZERO_HEX64, ZERO_HEX64, dr_hex_t, mmr_hex_t, asm_hex_t) {
         return false;
     }

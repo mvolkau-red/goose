@@ -363,13 +363,8 @@ GOOSE_IMPL string CodeGen::FieldC(const string &obj, const vector<Field> &fields
                                  const vector<TypeExpr *> &ftypes, size_t i) {
     auto ft = ftypes[i];
     if (!ZeroField(ft)) return cat(obj, ".", Sanitize(fields[i].name));
-    auto name = cat("gs_zv_", Mangle(ft));
-    if (!zerovars.count(name)) {
-        BailIfWorker();
-        zerovars.insert(name);
-        Append(data, DataLinkage(), CT(ft), " ", name, ";", "\n");
-    }
-    return name;
+    // `CP-023`: never emit shared mutable global `gs_zv_*` (fixes multi-thread C11 data race UB).
+    return cat("((", CT(ft), "){0})");
 }
 
 // ------------------------------------------------------------------
@@ -1409,7 +1404,7 @@ GOOSE_IMPL bool CodeGen::HasFieldDefaults(TypeExpr *t) {
 // checker builds its default as a literal (TypeCheck::CheckBuiltin).
 GOOSE_IMPL void CodeGen::EmitDefaultInto(const string &lv, TypeExpr *t) {
     assert(!HasFieldDefaults(t));
-    (void)t;
+    if (ZeroField(t)) return;
     L("GS_MEMZERO(&", lv, ", sizeof(", lv, "));");
 }
 

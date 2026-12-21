@@ -395,14 +395,20 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
         }
         case B_CPU_PAUSE:
             return VoidVal();
-        case B_RAW_SLICE: {
+        case B_RAW_SLICE:
+        case B_RAW_SLICE_MUT: {
+            bool is_mut = c->builtin == B_RAW_SLICE_MUT;
             if (!InTrusted())
-                Error(c, "__raw_slice may only be called inside a `trusted fn`");
+                Error(c, is_mut ? "__raw_slice_mut may only be called inside a `trusted fn`"
+                                : "__raw_slice may only be called inside a `trusted fn`");
             auto ov = CheckV(args[0], nullptr);
             args[0]->exprtype = ov.type;
             NoTemporaryLiteral(args[0], ov.type);
             if (!ov.lvalue && !IsPlainRef(ov.type))
-                Error(args[0], "__raw_slice owner must be a stored value or reference");
+                Error(args[0], is_mut ? "__raw_slice_mut owner must be a stored value or reference"
+                                      : "__raw_slice owner must be a stored value or reference");
+            if (is_mut && !ov.writable)
+                Error(args[0], "__raw_slice_mut owner must be writable");
             auto ot = ov.type;
             if (ot && ot->kind == TY_REF) ot = ot->ref->sub;
             if (ot) ot = LoadType(ot);
@@ -410,9 +416,9 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             CheckArg(args[1], ast.inttypes[IS_U64]);
             CheckArg(args[2], ast.inttypes[IS_I64]);
             Val v;
-            v.type = cu8slice;
+            v.type = is_mut ? ast.SliceOf(ast.inttypes[IS_U8], c->line) : cu8slice;
             v.SetProv(ov);
-            v.writable = false;
+            v.writable = is_mut;
             v.reusable = false;
             v.byteview = true;
             v.freshview = true;

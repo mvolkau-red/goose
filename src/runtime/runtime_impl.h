@@ -2823,6 +2823,20 @@ static void gs_crc32c_tbl_init(void) {
 }
 
 /* Race-free one-time init for both gs_rt_start() and callers before it (e.g. --shared libs). */
+#if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__)
+static inline int gs_hw_load_inited(void) {
+#if defined(_M_ARM64)
+    return (int)__ldar32((const volatile unsigned int *)&gs_hw_inited);
+#elif defined(_M_X64)
+    int v = __iso_volatile_load32((const volatile int *)&gs_hw_inited);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return (int)_InterlockedOr((volatile long *)&gs_hw_inited, 0);
+#endif
+}
+#endif
+
 static void gs_hw_ensure_init(void) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     if (GS_LIKELY(__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) == 2)) return;
@@ -2834,14 +2848,14 @@ static void gs_hw_ensure_init(void) {
     } else {
         while (__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
     }
-#elif defined(_MSC_VER)
-    if (GS_LIKELY(_InterlockedOr((volatile long *)&gs_hw_inited, 0) == 2)) return;
+#elif defined(_MSC_VER) && !defined(__TINYC__)
+    if (GS_LIKELY(gs_hw_load_inited() == 2)) return;
     if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
         gs_scan_init();
         gs_crc32c_tbl_init();
         _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
     } else {
-        while (_InterlockedOr((volatile long *)&gs_hw_inited, 0) != 2) gs_cpu_pause();
+        while (gs_hw_load_inited() != 2) gs_cpu_pause();
     }
 #else
     if (!gs_hw_inited) {

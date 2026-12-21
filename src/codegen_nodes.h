@@ -1358,7 +1358,8 @@ GOOSE_IMPL void Call::CgAny(CodeGen &cg, const Dst &d) {
     // slot, CtlValX) the plain reference it will encode. A relative lvalue --
     // an element of default<Rel[N]>()'s temporary, copied into place later --
     // takes the encoding.
-    if (!rets.empty() && !cg.IsVoidT(exprtype) &&
+    if (!rets.empty() && !rets[0].empty() && !cg.IsVoidT(exprtype) &&
+        !(d.t && cg.ZeroField(d.t)) &&
         (!cg.IsBytesT(exprtype) || IsVarintT(exprtype) || exprtype->kind == TY_REF)) {
         auto r0 = cg.CallVal0(this, rets[0], d.t);
         if (d.k == DK_LVALUE && d.t && IsRelRef(d.t))
@@ -1474,7 +1475,10 @@ GOOSE_IMPL void VarDecl::CgStmt(CodeGen &cg) {
         assert(c);
         vector<Dst> dsts;
         for (auto d : defs) {
-            if (cg.IsResz(d->type) || cg.IsBytesT(d->type)) {
+            if (cg.ZeroField(d->type) && CodeGen::CanEraseZeroVar(d)) {
+                cg.erasedvars.insert(d);
+                dsts.push_back(Dst {});
+            } else if (cg.IsResz(d->type) || cg.IsBytesT(d->type)) {
                 dsts.push_back(cg.DeclStackLocal(d, true));
             } else {
                 auto name = cg.LocalName(d);
@@ -1497,6 +1501,10 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     auto yields = HasYield(rhs);
     auto lv = quiet || !cg.StableDest(lval) ? cg.GenLocNow(lval) : cg.GenLoc(lval);
     if (pointee) cg.DerefLoc(lv);
+    if (op == T_ASSIGN && cg.ZeroField(lv.t)) {
+        cg.GenAny(rhs, Dst {});
+        return;
+    }
     // A whole row of an soa array is stored to each of its columns.
     if (!lv.colbase.empty()) {
         if (op != T_ASSIGN) cg.Fail(line, "internal: compound assignment to a row of an soa array");
