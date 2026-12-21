@@ -1452,9 +1452,12 @@ struct SearchHit {
     score:  f32 = 0.0, // higher is better for RRF/similarity; lower is better for L2
 }
 
+enum SearchMetric { L2, Cosine, Dot }
+
 root struct SearchIndex {
     dim:                i64                 = 64,
     user_dim:           i64                 = 64,
+    metric:             SearchMetric        = SearchMetric.L2,
     auto_centroid:      bool                = false,
     rot_seed:           u64                 = 0x39B05EA2C41F0001,
     delta_limit:        i64                 = 128,
@@ -3713,4 +3716,394 @@ fn search_apply_wal_op(idx: SearchIndex&, lex: LexicalIndex&, op: u8, table_id: 
         return true;
     }
     return false;
+}
+
+// ============================================================================
+// Stage 43C: Built-In Tokenizer / Auto-BM25, Cosine & Dot Metrics,
+// `compact_lexical_index`, `merge_cluster_cow`, & BLAKE3 Snapshot Save/Load!
+// ============================================================================
+
+pure fn ascii_lower_alnum(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b + 32; }
+    if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' { return b; }
+    return 0;
+}
+
+// Built-in zero-dependency ASCII/UTF-8 lowercase tokenizer with per-document term-frequency dedup!
+fn lex_tokenize(text: const u8[:], out_terms: u32[>..]&, out_tfs: u32[>..]&) -> i64 {
+    out_terms.clear();
+    out_tfs.clear();
+    var total_toks: i64 = 0;
+    var i: i64 = 0;
+    while i < text.len {
+        while i < text.len && ascii_lower_alnum(text[i]) == 0 { i += 1; }
+        if i >= text.len { break; }
+        var h: u64 = 14695981039346656037;
+        while i < text.len {
+            let c = ascii_lower_alnum(text[i]);
+            if c == 0 { break; }
+            h ^= c;
+            h *= 1099511628211;
+            i += 1;
+        }
+        let tid: u32 = ((h ^ (h >> 32)) as! u32) | 1;
+        total_toks += 1;
+        var found = false;
+        for j in 0..out_terms.len {
+            if out_terms[j] == tid {
+                out_tfs[j] += 1;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            out_terms.push(tid);
+            out_tfs.push(1);
+        }
+    }
+    return total_toks;
+}
+
+// Tokenizes `text`, updates per-tenant length stats & doc version, computes quantized `u16` BM25 impacts,
+// and indexes into `LexicalIndex`!
+fn lex_index_text(lex: LexicalIndex&, doc_id: u32, tenant_id: u32, text: const u8[:],
+                  preferred_slot: i64 = -1) -> i64 {
+    var terms: u32[>..] = [];
+    var tfs: u32[>..] = [];
+    let dl = lex_tokenize(text, terms, tfs);
+    let sl = lex_ensure_slot(lex, doc_id, preferred_slot);
+    if sl < 0 { return 0; }
+    if lex.doc_lex_live[sl] {
+        let old_ti = lex_find_tenant(lex, lex.doc_lex_tenant[sl]);
+        if lex.tenant_stats[old_ti].doc_count > 0 { lex.tenant_stats[old_ti].doc_count -= 1; }
+        if lex.tenant_stats[old_ti].total_len >= lex.doc_lex_len[sl] {
+            lex.tenant_stats[old_ti].total_len -= lex.doc_lex_len[sl];
+        }
+        lex.doc_lex_ver[sl] += 1;
+    }
+    let dl_u32 = min(dl, 0x7FFFFFFF) as! u32;
+    lex.doc_lex_live[sl] = true;
+    lex.doc_lex_tenant[sl] = tenant_id;
+    lex.doc_lex_len[sl] = dl_u32;
+    let ti = lex_find_tenant(lex, tenant_id);
+    lex.tenant_stats[ti].doc_count += 1;
+    lex.tenant_stats[ti].total_len += dl_u32;
+    if dl == 0 { return 0; }
+    let tn = lex.tenant_stats[ti].doc_count;
+    let tlen = lex.tenant_stats[ti].total_len;
+    for j in 0..terms.len {
+        // Compute live document frequency `df` for `(tenant_id, terms[j])` so rare terms score higher!
+        var df: u64 = 1;
+        let li = lex_find_list(lex, tenant_id, terms[j]);
+        if li >= 0 {
+            var bi = lex.lists[li].head_blk;
+            while bi >= 0 {
+                var pi = lex.blocks[bi].head_p;
+                while pi >= 0 {
+                    let p = lex.postings[pi];
+                    let psl = p.doc_id as i64;
+                    if psl >= 0 && psl < lex.doc_lex_live.len && lex.doc_lex_live[psl] && lex.doc_lex_ver[psl] == p.ver {
+                        df += 1;
+                    }
+                    pi = p.next;
+                }
+                bi = lex.blocks[bi].next_blk;
+            }
+        }
+        let imp_f = bm25_impact(tfs[j], dl_u32, min(df, tn), tn, tlen);
+        let imp_u16 = quantize_impact_u16(imp_f, 1000.0);
+        lex_add_posting_slot(lex, tenant_id, sl, terms[j], imp_u16);
+    }
+    return terms.len;
+}
+
+// Tokenizes `query_text` and runs exact WAND/BMW lexical search over `LexicalIndex`!
+fn lex_search_text(lex: const LexicalIndex&, tenant_id: u32, query_text: const u8[:],
+                   masks: const MorselMask[:], k: i64, out_hits: LexHit[>..]&) -> i64 {
+    var q_terms: u32[>..] = [];
+    var q_tfs: u32[>..] = [];
+    let _ = lex_tokenize(query_text, q_terms, q_tfs);
+    if q_terms.len == 0 { out_hits.clear(); return 0; }
+    var q_w: u16[>..] = [];
+    for j in 0..q_terms.len { q_w.push(min(65535, q_tfs[j]) as! u16); }
+    let _, _ = search_bmw_u16(lex, tenant_id, q_terms[..], q_w[..], masks, k, out_hits);
+    return out_hits.len;
+}
+
+// Reclaims deleted & stale-version postings from `LexicalIndex`, rebuilding tight `block_max_u16` blocks!
+fn compact_lexical_index(lex: LexicalIndex&) -> i64 {
+    let old_n = lex.postings.len;
+    if old_n == 0 { return 0; }
+    var keep_t: u32[>..] = [];
+    var keep_term: u32[>..] = [];
+    var keep_sl: i64[>..] = [];
+    var keep_imp: u16[>..] = [];
+    for li in 0..lex.lists.len {
+        let lst = lex.lists[li];
+        var bi = lst.head_blk;
+        while bi >= 0 {
+            let blk = lex.blocks[bi];
+            var pi = blk.head_p;
+            while pi >= 0 {
+                let p = lex.postings[pi];
+                let sl = p.doc_id as i64;
+                if sl >= 0 && sl < lex.doc_lex_live.len && lex.doc_lex_live[sl] &&
+                   lex.doc_lex_ver[sl] == p.ver && lex.doc_lex_tenant[sl] == lst.tenant_id {
+                    keep_t.push(lst.tenant_id);
+                    keep_term.push(lst.term_id);
+                    keep_sl.push(sl);
+                    keep_imp.push(p.impact_u16);
+                }
+                pi = p.next;
+            }
+            bi = blk.next_blk;
+        }
+    }
+    lex.lists.clear();
+    lex.blocks.clear();
+    lex.postings.clear();
+    lex.ht_keys.clear();
+    lex.ht_vals.clear();
+    for i in 0..keep_sl.len {
+        lex_add_posting_slot(lex, keep_t[i], keep_sl[i], keep_term[i], keep_imp[i]);
+    }
+    return max(0, old_n - lex.postings.len);
+}
+
+// ---- Cosine & Dot-Product Similarity Metrics ----
+
+fn search_set_metric(idx: SearchIndex&, metric: SearchMetric) {
+    idx.metric = metric;
+}
+
+pure fn dot_f32(a: const f32[:], b: const f32[:]) -> f32 {
+    let n = min(a.len, b.len);
+    var acc: f64 = 0.0;
+    for i in 0..n { acc += (a[i] as f64) * b[i]; }
+    return acc as f32;
+}
+
+fn normalize_vec_l2(src: const f32[:], dst: f32[>..]&) {
+    dst.clear();
+    dst.resize(src.len, 0.0);
+    var nsq: f64 = 0.0;
+    for i in 0..src.len { nsq += (src[i] as f64) * src[i]; }
+    if !(nsq > 1e-24) { return; }
+    let inv = (1.0 / sqrt(nsq)) as f32;
+    for i in 0..src.len { dst[i] = src[i] * inv; }
+}
+
+// Upsert & search helpers honoring `idx.metric` (`L2`, `Cosine` unit-normalized, `Dot` MIPS)!
+fn upsert_doc_metric(idx: SearchIndex&, doc_id: u32, tenant_id: u32, vec: const f32[:]) -> bool {
+    if idx.metric == SearchMetric.Cosine {
+        var norm: f32[>..] = [];
+        normalize_vec_l2(vec, norm);
+        return upsert_doc(idx, doc_id, tenant_id, norm[..]);
+    }
+    return upsert_doc(idx, doc_id, tenant_id, vec);
+}
+
+fn search_dense_metric(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
+                       masks: const MorselMask[:], mask_cnt: i64,
+                       k: i64, nprobe: i64, rescore_m: i64,
+                       out: SearchHit[>..]&) -> bool {
+    out.clear();
+    if k <= 0 || mask_cnt <= 0 { return false; }
+    if idx.metric == SearchMetric.L2 {
+        return search_dense(idx, tenant_id, query, masks, mask_cnt, k, nprobe, rescore_m, out);
+    }
+    if idx.metric == SearchMetric.Cosine {
+        var qn: f32[>..] = [];
+        normalize_vec_l2(query, qn);
+        let byp = search_dense(idx, tenant_id, qn[..], masks, mask_cnt, k, nprobe, rescore_m, out);
+        // Convert squared Euclidean distance on unit sphere (`2*(1 - cos)`) to exact cosine similarity!
+        for i in 0..out.len { out[i].score = 1.0 - 0.5 * out[i].score; }
+        return byp;
+    }
+    // `SearchMetric.Dot`: exact inner-product scoring across masked live tenant slots (requires raw vecs!).
+    if idx.raw_evicted { return false; }
+    let dim = idx.dim;
+    var qpad: f32[>..] = [];
+    qpad.resize(dim, 0.0);
+    let cp = min(query.len, idx.user_dim);
+    for j in 0..cp { qpad[j] = query[j]; }
+    var best_ids: u32[>..] = [];
+    var best_neg_dots: f32[>..] = [];
+    for m in 0..masks.len {
+        let base = m * MORSEL_DOCS;
+        let mlen = masks[m].len;
+        let nw = (mlen + 63) / 64;
+        for w in 0..nw {
+            var word = masks[m].words[w];
+            while word != 0 {
+                let bit = ctz(word);
+                word &= word - 1;
+                let off = w * 64 + bit;
+                if off >= mlen { break; }
+                let sl = base + off;
+                if sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id {
+                    let dp = dot_f32(qpad[..], idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+                    dist_topm_insert(best_ids, best_neg_dots, k, search_ext_id(idx, sl), -dp);
+                }
+            }
+        }
+    }
+    for i in 0..best_ids.len {
+        out.push(SearchHit { doc_id: best_ids[i], score: -best_neg_dots[i] });
+    }
+    return true;
+}
+
+// CoW Cluster Merge (`merge_cluster_cow`): merges sparse cluster `src_cid` into `dst_cid` and
+// swap-removes `src_cid` from the centroid directory so future upserts/probes never hit a dead cluster!
+fn merge_cluster_cow(idx: SearchIndex&, dst_cid: i64, src_cid: i64) -> bool {
+    if idx.raw_evicted || dst_cid < 0 || src_cid < 0 || dst_cid == src_cid ||
+       dst_cid >= idx.num_clusters || src_cid >= idx.num_clusters {
+        return false;
+    }
+    let dim = idx.dim;
+    var members: i64[>..] = [];
+    for sl in 0..idx.doc_live.len {
+        if idx.doc_live[sl] && (idx.doc_cluster[sl] == dst_cid || idx.doc_cluster[sl] == src_cid) {
+            members.push(sl);
+        }
+    }
+    if members.len > 0 {
+        for k in 0..dim { idx.centroids[dst_cid * dim + k] = 0.0; }
+        for sl in members {
+            for k in 0..dim { idx.centroids[dst_cid * dim + k] += idx.raw_vecs[sl * dim + k]; }
+        }
+        let inv = 1.0 / (members.len as f32);
+        for k in 0..dim { idx.centroids[dst_cid * dim + k] *= inv; }
+        search_update_rot_centroid(idx, dst_cid);
+    }
+    idx.live_delta_entries -= idx.deltas[dst_cid].count + idx.deltas[src_cid].count;
+    idx.deltas[dst_cid] = ClusterDelta {};
+    idx.deltas[src_cid] = ClusterDelta {};
+    idx.live_seg_vecs -= idx.segs[dst_cid].n_vecs + idx.segs[src_cid].n_vecs;
+    idx.segs[dst_cid] = ClusterSeg { cluster_id: dst_cid as! i32, seg_gen: idx.segs[dst_cid].seg_gen + 1, .. };
+    idx.segs[src_cid] = ClusterSeg { cluster_id: src_cid as! i32, seg_gen: idx.segs[src_cid].seg_gen + 1, .. };
+    for sl in members {
+        idx.doc_version[sl] += 1;
+        idx.doc_cluster[sl] = dst_cid as! i32;
+        let meta = encode_rabitq1(idx.raw_vecs[sl * dim..(sl + 1) * dim],
+                                  idx.centroids[dst_cid * dim..(dst_cid + 1) * dim],
+                                  idx.rot_seed, sl as! u32, idx.scratch_code[..], idx.scratch_rot[..]);
+        push_delta_entry(idx, dst_cid, sl as! u32, idx.doc_version[sl], meta, idx.scratch_code[..]);
+    }
+    let ok_c = compact_cluster_cow(idx, dst_cid);
+    // Swap-remove `src_cid` with `last_cid` so `num_clusters` shrinks cleanly & `src_cid` never attracts routes!
+    let last_cid = idx.num_clusters - 1;
+    if src_cid != last_cid {
+        for k in 0..dim {
+            idx.centroids[src_cid * dim + k] = idx.centroids[last_cid * dim + k];
+            idx.rot_centroids[src_cid * dim + k] = idx.rot_centroids[last_cid * dim + k];
+        }
+        idx.segs[src_cid] = idx.segs[last_cid];
+        idx.segs[src_cid].cluster_id = src_cid as! i32;
+        idx.deltas[src_cid] = idx.deltas[last_cid];
+        for sl in 0..idx.doc_live.len {
+            if idx.doc_live[sl] && idx.doc_cluster[sl] == last_cid {
+                idx.doc_cluster[sl] = src_cid as! i32;
+            }
+        }
+    }
+    idx.num_clusters -= 1;
+    idx.centroids.resize(idx.num_clusters * dim, 0.0);
+    idx.rot_centroids.resize(idx.num_clusters * dim, 0.0);
+    let _ = idx.segs.pop();
+    let _ = idx.deltas.pop();
+    let cur_d = atomic_snap_read(idx.dir_snap);
+    let _ = atomic_snap_publish(idx.dir_snap, DirSnap {
+        gen:          cur_d.gen + 1,
+        read_lsn:     idx.read_lsn,
+        num_clusters: idx.num_clusters,
+        live_docs:    idx.live_docs,
+    });
+    return ok_c;
+}
+
+// ---- Versioned BLAKE3-Checksummed Index Snapshot Save / Load ----
+const SEARCH_SNAP_MAGIC: u32 = 0x504E5347; // "GSNP"
+const SEARCH_SNAP_HDR:   i64 = 40; // [magic:4][ver:4][user_dim:4][metric:4][rot_seed:8][n_clust:4][n_live:4][read_lsn:8]
+
+fn search_save_snapshot(idx: const SearchIndex&, out: u8[>..]&) -> bool {
+    out.clear();
+    if idx.raw_evicted || idx.user_dim <= 0 || idx.num_clusters <= 0 { return false; }
+    var live_slots: i64[>..] = [];
+    for sl in 0..idx.doc_live.len { if idx.doc_live[sl] { live_slots.push(sl); } }
+    let udim = idx.user_dim;
+    let dim = idx.dim;
+    let met_u: u32 = match idx.metric { .L2 => 0, .Cosine => 1, .Dot => 2 };
+    let body_len = SEARCH_SNAP_HDR + idx.num_clusters * dim * 4 + live_slots.len * (8 + udim * 4);
+    out.resize(body_len + 32, 0);
+    binary::put_u32le(out[..], 0, SEARCH_SNAP_MAGIC);
+    binary::put_u32le(out[..], 4, 1);
+    binary::put_u32le(out[..], 8, udim as! u32);
+    binary::put_u32le(out[..], 12, met_u);
+    binary::put_u64le(out[..], 16, idx.rot_seed);
+    binary::put_u32le(out[..], 24, idx.num_clusters as! u32);
+    binary::put_u32le(out[..], 28, live_slots.len as! u32);
+    binary::put_u64le(out[..], 32, idx.read_lsn);
+    var pos = SEARCH_SNAP_HDR;
+    for i in 0..(idx.num_clusters * dim) {
+        binary::put_u32le(out[..], pos, binary::bits_of_f32(idx.centroids[i]));
+        pos += 4;
+    }
+    for sl in live_slots {
+        binary::put_u32le(out[..], pos, search_ext_id(idx, sl)); pos += 4;
+        binary::put_u32le(out[..], pos, idx.doc_tenant[sl]); pos += 4;
+        for j in 0..udim {
+            binary::put_u32le(out[..], pos, binary::bits_of_f32(idx.raw_vecs[sl * dim + j]));
+            pos += 4;
+        }
+    }
+    let dig = blake3::hash(out[0..body_len]);
+    for i in 0..32 { out[body_len + i] = dig[i]; }
+    return true;
+}
+
+fn search_load_snapshot(idx: SearchIndex&, buf: const u8[:]) -> bool {
+    if buf.len < SEARCH_SNAP_HDR + 32 { return false; }
+    let body_len = buf.len - 32;
+    let got_d = blake3::hash(buf[0..body_len]);
+    var want_d: u8[32] = [0; 32];
+    for i in 0..32 { want_d[i] = buf[body_len + i]; }
+    if !blake3::digest_eq(got_d, want_d) { return false; }
+    if binary::u32le(buf, 0) != SEARCH_SNAP_MAGIC || binary::u32le(buf, 4) != 1 { return false; }
+    let udim = binary::u32le(buf, 8) as i64;
+    let met_u = binary::u32le(buf, 12);
+    let seed = binary::u64le(buf, 16);
+    let nc = binary::u32le(buf, 24) as i64;
+    let n_live = binary::u32le(buf, 28) as i64;
+    let r_lsn = binary::u64le(buf, 32);
+    if udim <= 0 || udim > MAX_SEARCH_DIM || nc <= 0 || n_live < 0 || met_u > 2 { return false; }
+    var pdim: i64 = 64;
+    while pdim < udim { pdim *= 2; }
+    if SEARCH_SNAP_HDR + nc * pdim * 4 + n_live * (8 + udim * 4) != body_len { return false; }
+    var cents: f32[>..] = [];
+    cents.resize(nc * udim, 0.0);
+    var pos = SEARCH_SNAP_HDR;
+    for ci in 0..nc {
+        for j in 0..pdim {
+            let fv = binary::f32_of_bits(binary::u32le(buf, pos));
+            pos += 4;
+            if j < udim { cents[ci * udim + j] = fv; }
+        }
+    }
+    if !search_init(idx, udim, cents[..], seed) { return false; }
+    idx.metric = if met_u == 1 { SearchMetric.Cosine } else if met_u == 2 { SearchMetric.Dot } else { SearchMetric.L2 };
+    var vbuf: f32[>..] = [];
+    vbuf.resize(udim, 0.0);
+    for _ in 0..n_live {
+        let eid = binary::u32le(buf, pos); pos += 4;
+        let tid = binary::u32le(buf, pos); pos += 4;
+        for j in 0..udim {
+            vbuf[j] = binary::f32_of_bits(binary::u32le(buf, pos));
+            pos += 4;
+        }
+        if !upsert_doc(idx, eid, tid, vbuf[..]) { return false; }
+    }
+    search_publish_lsn(idx, r_lsn);
+    return true;
 }

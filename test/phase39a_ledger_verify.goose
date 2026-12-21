@@ -311,13 +311,13 @@ fn test_tigerbeetle_semantics() -> bool {
 
     // Account 4 (`CREDITS_MUST_NOT_EXCEED_DEBITS`) enforces `ExceedsDebits`, and unimplemented flags fail closed!
     let esc_bad: gfork_ledger::Transfer[2] = [
-        mk_xfr(504, 1, 4, 50, 1, 1),     // crediting Escrow with 0 debits -> ExceedsDebits!
-        mk_xfr(505, 1, 2, 10, 1, 1, 16), // unimplemented flag bit 16 -> InvalidFlags!
+        mk_xfr(504, 1, 4, 50, 1, 1),      // crediting Escrow with 0 debits -> ExceedsDebits!
+        mk_xfr(505, 1, 2, 10, 1, 1, 512), // unimplemented flag bit 512 -> InvalidFlags!
     ];
     assert(gfork_ledger::create_transfers_batch(eng, esc_bad[..], 26000000000, errs) == 0 &&
            errs.len == 2 && errs[0].err == gfork_ledger::LedgerErr.ExceedsDebits &&
            errs[1].err == gfork_ledger::LedgerErr.InvalidFlags);
-    let bad_acct_flag: gfork_ledger::Account[1] = [ mk_acct(99, 1, 10, 32) ]; // unimplemented bit 32 -> InvalidFlags!
+    let bad_acct_flag: gfork_ledger::Account[1] = [ mk_acct(99, 1, 10, 256) ]; // unimplemented bit 256 -> InvalidFlags!
     assert(gfork_ledger::create_accounts_batch(eng, bad_acct_flag[..], 27000000000, errs) == 0 &&
            errs.len == 1 && errs[0].err == gfork_ledger::LedgerErr.InvalidFlags);
 

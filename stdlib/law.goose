@@ -37,9 +37,10 @@ struct LawSpec {
     target2: const u8[:] = "",
 }
 
-const idempotent  = LawSpec { kind: "idempotent" };
-const commutative = LawSpec { kind: "commutative" };
-const associative = LawSpec { kind: "associative" };
+const idempotent       = LawSpec { kind: "idempotent" };
+const commutative      = LawSpec { kind: "commutative" };
+const associative      = LawSpec { kind: "associative" };
+const order_preserving = LawSpec { kind: "order_preserving" };
 pure fn roundtrip(target: const u8[:]) -> LawSpec { return LawSpec { kind: "roundtrip", target: target }; }
 pure fn non_malleable(target: const u8[:]) -> LawSpec { return LawSpec { kind: "non_malleable", target: target }; }
 pure fn equiv(target: const u8[:]) -> LawSpec { return LawSpec { kind: "equiv", target: target }; }
@@ -313,6 +314,17 @@ fn emit_proofs() {
                        ") -> bool", req_s[..], " ensures result { return ", arg2, "(", p0, ", ", owner, "(", p0, ", ", p1,
                        ")) == ", arg, "(", p0, ", ", p1, "); }\n");
             }
+            z3_count += 1;
+        } else if kind == "order_preserving" {
+            let ok_int_p = p_tys.len == 1 && (p_tys[0] == "i8" || p_tys[0] == "i16" || p_tys[0] == "i32" || p_tys[0] == "i64" ||
+                                              p_tys[0] == "u8" || p_tys[0] == "u16" || p_tys[0] == "u32" || p_tys[0] == "u64");
+            let ok_int_r = rty == "i8" || rty == "i16" || rty == "i32" || rty == "i64" ||
+                           rty == "u8" || rty == "u16" || rty == "u32" || rty == "u64";
+            if !ok_int_p || !ok_int_r || req_cond.len > 0 {
+                fail(str("@law::order_preserving on `", owner, "` requires total fn(Int) -> Int without `requires`"), "<law>", 1);
+            }
+            format(code, "export fn law_z3_", z3_count, "_", safe_nm[..], "(a: ", p_tys[0], ", b: ", p_tys[0],
+                   ") -> bool ensures result { return (a < b) == (", owner, "(a) < ", owner, "(b)); }\n");
             z3_count += 1;
         } else {
             fail(str("unknown @law kind `", kind, "` on `", owner, "`"), "<law>", 1);

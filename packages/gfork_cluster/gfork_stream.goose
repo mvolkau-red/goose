@@ -1747,3 +1747,372 @@ fn verify_stream_spec(rep: spec::VerifyReport&) {
         rep,
     );
 }
+
+// ============================================================================
+// Stage 43C: NATS Dot-Wildcard Subject Router (`*`/`>`), `_INBOX` Req-Reply,
+// Record Keys/Headers Envelope, Consumer-Group Lag/Seek, DLQ Peek/Purge & Quotas
+// ============================================================================
+
+// Exact NATS dot-delimited subject matcher (`*` = 1 non-empty token, `>` = final 1+ tokens).
+pure fn subject_match(pattern: const u8[:], subject: const u8[:]) -> bool {
+    if pattern.len == 0 || subject.len == 0 { return false; }
+    var pi: i64 = 0;
+    var si: i64 = 0;
+    while true {
+        if pi >= pattern.len && si >= subject.len { return true; }
+        if pi >= pattern.len || si >= subject.len { return false; }
+        let ps = pi;
+        while pi < pattern.len && pattern[pi] != '.' { pi += 1; }
+        let ptok = pattern[ps..pi];
+        if ptok.len == 0 { return false; }
+        let p_more = pi < pattern.len && pattern[pi] == '.';
+        if p_more {
+            pi += 1;
+            if pi >= pattern.len { return false; } // trailing dot
+        }
+        if ptok.len == 1 && ptok[0] == '>' {
+            // `>` MUST be the final token and match >= 1 non-empty subject tokens.
+            if p_more { return false; }
+            var chk = si;
+            while chk < subject.len {
+                let ts = chk;
+                while chk < subject.len && subject[chk] != '.' { chk += 1; }
+                if chk == ts { return false; }
+                if chk < subject.len {
+                    chk += 1;
+                    if chk >= subject.len { return false; }
+                }
+            }
+            return true;
+        }
+        let ss = si;
+        while si < subject.len && subject[si] != '.' { si += 1; }
+        let stok = subject[ss..si];
+        if stok.len == 0 { return false; }
+        let s_more = si < subject.len && subject[si] == '.';
+        if s_more {
+            si += 1;
+            if si >= subject.len { return false; }
+        }
+        if !(ptok.len == 1 && ptok[0] == '*') {
+            if ptok != stok { return false; }
+        }
+        if p_more != s_more {
+            // Only allow if remaining pattern is `>` right after this token? No, `>` requires >= 1 token.
+            return false;
+        }
+    }
+    return false;
+}
+
+struct SubjectSub {
+    sub_id:    u64  = 0,
+    pat_off:   i64  = 0,
+    pat_len:   i64  = 0,
+    queue_off: i64  = 0,
+    queue_len: i64  = 0,
+    alive:     bool = true,
+}
+
+root struct SubjectRouter {
+    subs:       SubjectSub[>..] = [],
+    arena:      u8[>..]         = [],
+    next_id:    u64             = 1,
+    rr_tick:    u64             = 0,
+    inbox_seq:  u64             = 1,
+}
+
+fn router_subscribe(r: SubjectRouter&, pattern: const u8[:], queue_group: const u8[:] = "") -> u64 {
+    if pattern.len == 0 { return 0; }
+    let sid = r.next_id;
+    r.next_id += 1;
+    let po = r.arena.len;
+    r.arena.append(pattern);
+    let qo = r.arena.len;
+    if queue_group.len > 0 { r.arena.append(queue_group); }
+    r.subs.push(SubjectSub {
+        sub_id: sid, pat_off: po, pat_len: pattern.len,
+        queue_off: qo, queue_len: queue_group.len, alive: true,
+    });
+    return sid;
+}
+
+fn router_compact(r: SubjectRouter&) {
+    var alive_cnt: i64 = 0;
+    for sb in r.subs { if sb.alive { alive_cnt += 1; } }
+    if r.subs.len < 64 || alive_cnt * 2 > r.subs.len { return; }
+    var ns: SubjectSub[>..] = [];
+    var na: u8[>..] = [];
+    for sb in r.subs {
+        if !sb.alive { continue; }
+        let po = na.len;
+        na.append(r.arena[sb.pat_off..sb.pat_off + sb.pat_len]);
+        let qo = na.len;
+        if sb.queue_len > 0 { na.append(r.arena[sb.queue_off..sb.queue_off + sb.queue_len]); }
+        ns.push(SubjectSub {
+            sub_id: sb.sub_id, pat_off: po, pat_len: sb.pat_len,
+            queue_off: qo, queue_len: sb.queue_len, alive: true,
+        });
+    }
+    r.subs.clear(); for x in ns { r.subs.push(x); }
+    r.arena.clear(); r.arena.append(na[..]);
+}
+
+fn router_unsubscribe(r: SubjectRouter&, sub_id: u64) -> bool {
+    for i in 0..r.subs.len {
+        if r.subs[i].alive && r.subs[i].sub_id == sub_id {
+            r.subs[i].alive = false;
+            router_compact(r);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Routes `subject` to all matching broadcast subscribers plus 1 round-robin member per matching queue group!
+fn router_match(r: SubjectRouter&, subject: const u8[:], out_sub_ids: u64[>..]&) -> i64 {
+    out_sub_ids.clear();
+    if subject.len == 0 { return 0; }
+    var q_seen_off: i64[>..] = [];
+    var q_seen_len: i64[>..] = [];
+    var q_cand_subs: i64[>..] = [];
+    var q_cand_grp:  i64[>..] = [];
+    for i in 0..r.subs.len {
+        let sb = r.subs[i];
+        if !sb.alive { continue; }
+        let pat = r.arena[sb.pat_off..sb.pat_off + sb.pat_len];
+        if !subject_match(pat, subject) { continue; }
+        if sb.queue_len == 0 {
+            out_sub_ids.push(sb.sub_id);
+        } else {
+            let qg = r.arena[sb.queue_off..sb.queue_off + sb.queue_len];
+            var gi: i64 = -1;
+            for j in 0..q_seen_off.len {
+                if r.arena[q_seen_off[j]..q_seen_off[j] + q_seen_len[j]] == qg { gi = j; break; }
+            }
+            if gi < 0 {
+                gi = q_seen_off.len;
+                q_seen_off.push(sb.queue_off);
+                q_seen_len.push(sb.queue_len);
+            }
+            q_cand_subs.push(i);
+            q_cand_grp.push(gi);
+        }
+    }
+    if q_seen_off.len > 0 {
+        let tick = r.rr_tick;
+        r.rr_tick += 1;
+        for gi in 0..q_seen_off.len {
+            var cnt: i64 = 0;
+            for j in 0..q_cand_grp.len { if q_cand_grp[j] == gi { cnt += 1; } }
+            let pick = (tick % (cnt as! u64)) as! i64;
+            var seen: i64 = 0;
+            for j in 0..q_cand_grp.len {
+                if q_cand_grp[j] == gi {
+                    if seen == pick {
+                        out_sub_ids.push(r.subs[q_cand_subs[j]].sub_id);
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+    }
+    return out_sub_ids.len;
+}
+
+// Generates a high-entropy `_INBOX.<token>` reply subject (unpredictable 64-bit keyed BLAKE3 mix!).
+fn make_inbox_subject(r: SubjectRouter&, out: u8[>..]&) -> u64 {
+    let seq = r.inbox_seq;
+    r.inbox_seq += 1;
+    var seed_b: u8[16] = [0; 16];
+    binary::put_u64le(seed_b[..], 0, seq);
+    binary::put_u64le(seed_b[..], 8, (clock_ns() as! u64) ^ 0x9E3779B97F4A7C15);
+    let dig = blake3::hash(seed_b[..]);
+    var hx: u8[>..] = [];
+    blake3::to_hex(dig, hx);
+    out.clear();
+    format(out, "_INBOX.", hx[..16]);
+    return seq;
+}
+
+// ---- Record Keys & Headers Envelope (`"GSH1"`) ----
+// Format: `"GSH1"` (4B) | `key_len:u32le` | `n_hdrs:u16le` | `key` | (`klen:u16le` `vlen:u32le` `k` `v`)* | `body`.
+
+struct StreamHeader {
+    k_off: i64 = 0,
+    k_len: i64 = 0,
+    v_off: i64 = 0,
+    v_len: i64 = 0,
+}
+
+fn encode_msg_envelope(rec_key: const u8[:], hdr_keys: const (const u8[:])[:],
+                       hdr_vals: const (const u8[:])[:], body: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if hdr_keys.len != hdr_vals.len || hdr_keys.len > 256 || rec_key.len > 65536 { return false; }
+    out.append("GSH1");
+    binary::write_u32le(out, rec_key.len as! u32);
+    binary::write_u16le(out, hdr_keys.len as! u16);
+    if rec_key.len > 0 { out.append(rec_key); }
+    for i in 0..hdr_keys.len {
+        let hk = hdr_keys[i];
+        let hv = hdr_vals[i];
+        if hk.len > 65535 || hv.len > 0x7FFFFFFF { out.clear(); return false; }
+        binary::write_u16le(out, hk.len as! u16);
+        binary::write_u32le(out, hv.len as! u32);
+        if hk.len > 0 { out.append(hk); }
+        if hv.len > 0 { out.append(hv); }
+    }
+    if body.len > 0 { out.append(body); }
+    return true;
+}
+
+fn decode_msg_envelope(raw: const u8[:], key_off: i64&, key_len: i64&,
+                       hdrs_out: StreamHeader[>..]&, body_off: i64&, body_len: i64&) -> bool {
+    hdrs_out.clear();
+    key_off = 0; key_len = 0; body_off = 0; body_len = 0;
+    if raw.len < 10 || raw[0..4] != "GSH1" { return false; }
+    let kl = binary::u32le(raw, 4) as i64;
+    let nh = binary::u16le(raw, 8) as i64;
+    var pos: i64 = 10;
+    if kl < 0 || kl > raw.len - pos || nh > 256 { return false; }
+    key_off = pos;
+    key_len = kl;
+    pos += kl;
+    for _ in 0..nh {
+        if pos + 6 > raw.len { hdrs_out.clear(); return false; }
+        let hkl = binary::u16le(raw, pos) as i64;
+        let hvl = binary::u32le(raw, pos + 2) as i64;
+        pos += 6;
+        if hkl < 0 || hvl < 0 || hkl > raw.len - pos || hvl > raw.len - pos - hkl {
+            hdrs_out.clear();
+            return false;
+        }
+        let hko = pos;
+        let hvo = pos + hkl;
+        hdrs_out.push(StreamHeader { k_off: hko, k_len: hkl, v_off: hvo, v_len: hvl });
+        pos = hvo + hvl;
+    }
+    body_off = pos;
+    body_len = raw.len - pos;
+    return true;
+}
+
+// ---- Consumer-Group Lag & Offset Seek ----
+
+fn group_lag<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                group: const u8[:]) -> u64, bool {
+    let acked, ok = load_group_cursor_wal(core, dev, s, group, p.name[..]);
+    if !ok { return 0, false; }
+    let latest: u64 = if p.next_offset > 0 { p.next_offset - 1 } else { 0 };
+    if acked >= latest { return 0, true; }
+    return latest - acked, true;
+}
+
+fn seek_group_cursor<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                        group: const u8[:], target_offset: u64, now_ms: u64 = 0) -> bool {
+    let latest: u64 = if p.next_offset > 0 { p.next_offset - 1 } else { 0 };
+    if target_offset > latest { return false; }
+    let _, ok = commit_group_cursor(core, dev, s, group, p.name[..], target_offset, now_ms);
+    return ok;
+}
+
+// ---- DLQ Peek & Purge ----
+
+// Peeks DLQ items from an in-memory partition (returns `-1` on WAL-backed partitions; use `dlq_peek_wal`!).
+fn dlq_peek(p: const StreamPartition&, max_items: i64,
+            offsets_out: u64[>..]&, payloads_out: u8[][>..]&) -> i64 {
+    offsets_out.clear();
+    payloads_out.clear();
+    if p.wal_backed { return -1; }
+    let lim = if max_items <= 0 { p.dlq_offsets.len } else { min(max_items, p.dlq_offsets.len) };
+    for i in 0..lim {
+        let off = p.dlq_offsets[i];
+        offsets_out.push(off);
+        let idx = find_msg_idx(p, off);
+        if idx >= 0 && p.msgs[idx].p_off + p.msgs[idx].p_len <= p.payload_arena.len {
+            payloads_out.push(str(p.payload_arena[p.msgs[idx].p_off..p.msgs[idx].p_off + p.msgs[idx].p_len]));
+        } else {
+            payloads_out.push(str(""));
+        }
+    }
+    return offsets_out.len;
+}
+
+// Peeks DLQ items from a WAL-backed partition, loading durable payloads from `GforkCore` (`STREAM_TABLE_ID`).
+fn dlq_peek_wal<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                   max_items: i64, offsets_out: u64[>..]&, payloads_out: u8[][>..]&) -> i64, bool {
+    offsets_out.clear();
+    payloads_out.clear();
+    if !p.wal_backed { return dlq_peek(p, max_items, offsets_out, payloads_out), true; }
+    let lim = if max_items <= 0 { p.dlq_offsets.len } else { min(max_items, p.dlq_offsets.len) };
+    var wkey: u8[>..] = [];
+    var raw: u8[>..] = [];
+    for i in 0..lim {
+        let off = p.dlq_offsets[i];
+        stream_wal_key_bin(p.name[..], off, false, wkey);
+        let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
+        if !iok || !found { return offsets_out.len, false; }
+        let dec = decode_stream_wal_val(raw[..]);
+        if !dec.ok { return offsets_out.len, false; }
+        offsets_out.push(off);
+        payloads_out.push(str(raw[dec.pay_off..dec.pay_off + dec.pay_len]));
+    }
+    return offsets_out.len, true;
+}
+
+fn dlq_purge(p: StreamPartition&, max_items: i64 = -1) -> i64 {
+    if p.dlq_offsets.len == 0 { return 0; }
+    let take = if max_items < 0 || max_items >= p.dlq_offsets.len { p.dlq_offsets.len } else { max_items };
+    var rem: u64[>..] = [];
+    for i in take..p.dlq_offsets.len { rem.push(p.dlq_offsets[i]); }
+    p.dlq_offsets.clear();
+    for x in rem { p.dlq_offsets.push(x); }
+    return take;
+}
+
+// ---- Per-Tenant Disk & QPS Quota Guard ----
+
+struct TenantQuota {
+    tenant_id:  u32 = 0,
+    max_bytes:  i64 = 0, // <= 0 means unlimited
+    used_bytes: i64 = 0,
+    max_qps:    i64 = 0, // <= 0 means unlimited
+    window_sec: i64 = 0,
+    window_ops: i64 = 0,
+}
+
+fn quota_check_admit(quotas: TenantQuota[>..]&, tenant_id: u32, payload_bytes: i64, now_sec: i64) -> bool {
+    if payload_bytes < 0 { return false; }
+    for i in 0..quotas.len {
+        if quotas[i].tenant_id == tenant_id {
+            // Only advance window forward (backward clock jumps MUST NOT reset QPS!).
+            if now_sec > quotas[i].window_sec {
+                quotas[i].window_sec = now_sec;
+                quotas[i].window_ops = 0;
+            }
+            if quotas[i].max_qps > 0 && quotas[i].window_ops >= quotas[i].max_qps {
+                return false;
+            }
+            // Overflow-safe byte-cap check (`used + payload <= max_bytes`).
+            if quotas[i].max_bytes > 0 &&
+               (quotas[i].used_bytes >= quotas[i].max_bytes || payload_bytes > quotas[i].max_bytes - quotas[i].used_bytes) {
+                return false;
+            }
+            quotas[i].window_ops += 1;
+            quotas[i].used_bytes += payload_bytes;
+            return true;
+        }
+    }
+    return true; // Unconstrained tenant by default unless explicitly configured
+}
+
+fn quota_release_bytes(quotas: TenantQuota[>..]&, tenant_id: u32, freed_bytes: i64) {
+    if freed_bytes <= 0 { return; }
+    for i in 0..quotas.len {
+        if quotas[i].tenant_id == tenant_id {
+            quotas[i].used_bytes = max(0, quotas[i].used_bytes - freed_bytes);
+            return;
+        }
+    }
+}

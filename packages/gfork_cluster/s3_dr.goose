@@ -12,6 +12,7 @@ import sim;
 import time;
 import binary;
 import blake3;
+import bits;
 import storage_sim;
 import gfork_core;
 import tls_crypto;
@@ -21,6 +22,7 @@ namespace s3_dr;
 
 const MANIFEST_MAGIC:    u32         = 0x31524447; // "GDR1"
 const MANIFEST_FMT_V2:   u32         = 2;
+const MANIFEST_FMT_V3:   u32         = 3;          // v2 + per-chunk `bits::BinaryFuse8` (`0.39%` FPR, 3 lookups, 0 FN!)
 const BLOOM_WORDS:       i64         = 32;         // 2048 bits (256 bytes)
 const CHUNK_META_LEN:    i64         = 93;         // v1: 8+8+8+4 + 32(digest) + 32(obj_digest) + 1(encrypted)
 const CHUNK_META_V2_LEN: i64         = 109;        // v2: + 16B per-chunk 128-bit Bloom `(bloom_lo, bloom_hi)`
@@ -74,6 +76,8 @@ root struct DrManifest {
     branch:        u8[>..]                      = [],
     bloom:         u64[BLOOM_WORDS]             = [0; 32],
     chunks:        ChunkMeta[>..]               = [],
+    chunk_fuses:   bits::BinaryFuseDesc[>..]    = [],
+    chunk_fuse_fp: u8[>..]                      = [],
     cursors:       gfork_core::DurableCursor[>..] = [],
     manifest_hash: u8[32]                       = [0; 32],
     sig:           u8[64]                       = [0; 64],
@@ -223,7 +227,8 @@ fn encode_manifest_body(m: const DrManifest&, out: u8[>..]&) -> bool {
     binary::put_u64le(hdr[..], 44, m.epoch);
     binary::put_u32le(hdr[..], 52, m.branch.len as! u32);
     binary::put_u32le(hdr[..], 56, m.chunks.len as! u32);
-    binary::put_u32le(hdr[..], 60, MANIFEST_FMT_V2);
+    let has_fuses = m.chunks.len > 0 && m.chunk_fuses.len == m.chunks.len;
+    binary::put_u32le(hdr[..], 60, if has_fuses { MANIFEST_FMT_V3 } else { MANIFEST_FMT_V2 });
     out.append(hdr[..]);
     out.append(m.branch[..]);
     var bbuf: u8[256] = [0; 256];
@@ -259,6 +264,11 @@ fn encode_manifest_body(m: const DrManifest&, out: u8[>..]&) -> bool {
         binary::put_u64le(ctail[..], 8, cur.updated_ms);
         out.append(ctail[..]);
     }
+    if has_fuses {
+        for fi in 0..m.chunk_fuses.len {
+            bits::bf8_desc_encode(m.chunk_fuses[fi], m.chunk_fuse_fp[..], out);
+        }
+    }
     return true;
 }
 
@@ -291,6 +301,8 @@ fn reset_manifest(out: DrManifest&) {
     out.branch.clear();
     for i in 0..BLOOM_WORDS { out.bloom[i] = 0; }
     out.chunks.clear();
+    out.chunk_fuses.clear();
+    out.chunk_fuse_fp.clear();
     out.cursors.clear();
     out.manifest_hash = [0; 32];
     out.sig = [0; 64];
@@ -305,7 +317,8 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
     if !ok_hdr { return false; }
     if binary::span_u32le<64>(hdr, 0) != MANIFEST_MAGIC { return false; }
     let fmt_ver = binary::span_u32le<64>(hdr, 60);
-    if fmt_ver != 0 && fmt_ver != MANIFEST_FMT_V2 { return false; }
+    if fmt_ver != 0 && fmt_ver != MANIFEST_FMT_V2 && fmt_ver != MANIFEST_FMT_V3 { return false; }
+    let has_v2 = fmt_ver == MANIFEST_FMT_V2 || fmt_ver == MANIFEST_FMT_V3;
     out.version = binary::span_u64le<64>(hdr, 4);
     out.base_lsn = binary::span_u64le<64>(hdr, 12);
     out.max_lsn = binary::span_u64le<64>(hdr, 20);
@@ -315,8 +328,8 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
     let blen = binary::span_u32le<64>(hdr, 52) as i64;
     let nch = binary::span_u32le<64>(hdr, 56) as i64;
     if blen <= 0 || blen > 128 || nch < 0 || nch > 1000000 { return false; }
-    let ch_stride = if fmt_ver == MANIFEST_FMT_V2 { CHUNK_META_V2_LEN } else { CHUNK_META_LEN };
-    let min_body = HDR_LEN + blen + 256 + nch * ch_stride + (if fmt_ver == MANIFEST_FMT_V2 { 56 } else { 0 });
+    let ch_stride = if has_v2 { CHUNK_META_V2_LEN } else { CHUNK_META_LEN };
+    let min_body = HDR_LEN + blen + 256 + nch * ch_stride + (if has_v2 { 56 } else { 0 });
     if raw.len < min_body + 96 { return false; }
     var pos: i64 = HDR_LEN;
     out.branch.append(raw[pos..pos + blen]);
@@ -335,15 +348,15 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
             max_lsn:   binary::u64le(raw, pos + 16),
             disk_len:  binary::u32le(raw, pos + 24),
             encrypted: enc_b == 1,
-            bloom_lo:  if fmt_ver == MANIFEST_FMT_V2 { binary::u64le(raw, pos + 93) } else { 0 },
-            bloom_hi:  if fmt_ver == MANIFEST_FMT_V2 { binary::u64le(raw, pos + 101) } else { 0 },
+            bloom_lo:  if has_v2 { binary::u64le(raw, pos + 93) } else { 0 },
+            bloom_hi:  if has_v2 { binary::u64le(raw, pos + 101) } else { 0 },
         };
         binary::copy_bytes(c.digest[..], raw[pos + 28..pos + 60]);
         binary::copy_bytes(c.obj_digest[..], raw[pos + 60..pos + 92]);
         out.chunks.push(c);
         pos += ch_stride;
     }
-    if fmt_ver == MANIFEST_FMT_V2 {
+    if has_v2 {
         out.schema_ver = binary::u32le(raw, pos + 0);
         out.aead_kid = binary::u32le(raw, pos + 4);
         out.signer_kid = binary::u32le(raw, pos + 8);
@@ -364,6 +377,11 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
             dc.updated_ms = binary::u64le(raw, pos + 8);
             pos += 16;
             out.cursors.push(dc);
+        }
+        if fmt_ver == MANIFEST_FMT_V3 {
+            for _ in 0..nch {
+                if !bits::bf8_desc_decode(raw[..raw.len - 96], pos, out.chunk_fuses, out.chunk_fuse_fp) { return false; }
+            }
         }
     }
     if pos + 96 != raw.len { return false; }
@@ -449,6 +467,22 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
     if has_parent {
         for i in 0..BLOOM_WORDS { man_out.bloom[i] |= pman.bloom[i]; }
         for pch in pman.chunks { man_out.chunks.push(pch); }
+        if pman.chunk_fuses.len == pman.chunks.len {
+            for pf in pman.chunk_fuses {
+                let re_off = man_out.chunk_fuse_fp.len;
+                if pf.fp_len > 0 && pf.fp_off >= 0 && pf.fp_off + pf.fp_len <= pman.chunk_fuse_fp.len {
+                    man_out.chunk_fuse_fp.append(pman.chunk_fuse_fp[pf.fp_off..pf.fp_off + pf.fp_len]);
+                    man_out.chunk_fuses.push(bits::BinaryFuseDesc {
+                        seed: pf.seed, seg_len: pf.seg_len, seg_len_mask: pf.seg_len_mask,
+                        seg_cnt_len: pf.seg_cnt_len, fp_off: re_off, fp_len: pf.fp_len,
+                    });
+                } else {
+                    man_out.chunk_fuses.push(bits::BinaryFuseDesc {});
+                }
+            }
+        } else {
+            for _ in 0..pman.chunks.len { man_out.chunk_fuses.push(bits::BinaryFuseDesc {}); }
+        }
     }
 
     var seg_buf: u8[>..] = [];
@@ -463,13 +497,16 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
         if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false; }
         var c_blo: u64 = 0;
         var c_bhi: u64 = 0;
+        var c_khs: u64[>..] = [];
         for rec in recs {
             let rk = s_arena[rec.k_off..rec.k_off + rec.k_len];
             bloom_set(man_out.bloom, rk);
             let blo, bhi = chunk_bloom_bits(rk);
             c_blo |= blo;
             c_bhi |= bhi;
+            c_khs.push(gfork_core::key_hash64(rec.table_id, rk));
         }
+        let _ = bits::bf8_append_slab(c_khs[..], man_out.chunk_fuses, man_out.chunk_fuse_fp);
 
         // Use immutable `desc.seg_id` in AAD instead of positional `idx` so merging/compacting never breaks decryption!
         var obj_dig = desc.digest;
@@ -608,6 +645,8 @@ root struct LazyDrHandle {
     schema_ver:        u32                       = 1,
     bloom:             u64[BLOOM_WORDS]          = [0; 32],
     chunks:            ChunkMeta[>..]            = [],
+    chunk_fuses:       bits::BinaryFuseDesc[>..] = [],
+    chunk_fuse_fp:     u8[>..]                   = [],
     aead:              AeadCfg                   = AeadCfg {},
     hydrated:          u8[>..]                   = [],
     chunk_use_tick:    u64[>..]                  = [],
@@ -632,6 +671,8 @@ fn reset_lazy_handle(h: LazyDrHandle&) {
     h.schema_ver = 1;
     for i in 0..BLOOM_WORDS { h.bloom[i] = 0; }
     h.chunks.clear();
+    h.chunk_fuses.clear();
+    h.chunk_fuse_fp.clear();
     h.hydrated.clear();
     h.chunk_use_tick.clear();
     h.use_clock = 0;
@@ -722,6 +763,10 @@ fn open_lazy_restore<D, C, S>(h: LazyDrHandle&, core: gfork_core::GforkCore&, de
         h.chunk_use_tick.push(0);
         if ch.seg_id > max_seg_id { max_seg_id = ch.seg_id; }
     }
+    for fi in 0..man.chunk_fuses.len {
+        h.chunk_fuses.push(man.chunk_fuses[fi]);
+    }
+    h.chunk_fuse_fp.append(man.chunk_fuse_fp[..]);
     h.aead = aead;
     // Restore durable cursors, schema version, and `next_seg_id` ceiling before local writes!
     core.cfg.schema_ver = man.schema_ver;
@@ -759,8 +804,17 @@ fn lazy_touch_lru_lsn(h: LazyDrHandle&, lsn: u64) {
     }
 }
 
-// Linearizable lazy point read: global + per-chunk Bloom skip, bounded LRU cache, and immutable `seg_id` AEAD AAD.
-// Never returns a stale/resurrected cached record while any newer unhydrated chunk's Bloom can match `key`!
+pure fn lazy_chunk_may_contain(h: const LazyDrHandle&, idx: i64, table_id: u8, key: const u8[:], k_blo: u64, k_bhi: u64) -> bool {
+    if idx < h.chunk_fuses.len && h.chunk_fuses[idx].fp_len > 0 {
+        return bits::bf8_slab_contains(h.chunk_fuses[idx], h.chunk_fuse_fp[..], gfork_core::key_hash64(table_id, key));
+    }
+    let ch = h.chunks[idx];
+    return (ch.bloom_lo == 0 && ch.bloom_hi == 0) ||
+           ((ch.bloom_lo & k_blo) == k_blo && (ch.bloom_hi & k_bhi) == k_bhi);
+}
+
+// Linearizable lazy point read: global + per-chunk BinaryFuse8/Bloom skip, bounded LRU cache, and immutable `seg_id` AEAD AAD.
+// Never returns a stale/resurrected cached record while any newer unhydrated chunk's filter can match `key`!
 fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out: u8[>..]&) -> bool, bool {
     out.clear();
     if !h.ready { return false, false; }
@@ -772,9 +826,7 @@ fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out:
         var has_newer_cand = false;
         for j in 0..h.chunks.len {
             if h.hydrated[j] == 0 && h.chunks[j].max_lsn > cached_lsn {
-                let ch = h.chunks[j];
-                if (ch.bloom_lo == 0 && ch.bloom_hi == 0) ||
-                   ((ch.bloom_lo & k_blo) == k_blo && (ch.bloom_hi & k_bhi) == k_bhi) {
+                if lazy_chunk_may_contain(h, j, table_id, key, k_blo, k_bhi) {
                     has_newer_cand = true;
                     break;
                 }
@@ -813,8 +865,7 @@ fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out:
         let ch = h.chunks[i];
         if min_needed_lsn > 0 && ch.max_lsn <= min_needed_lsn { break; }
         if h.hydrated[i] == 0 {
-            if (ch.bloom_lo != 0 || ch.bloom_hi != 0) &&
-               ((ch.bloom_lo & k_blo) != k_blo || (ch.bloom_hi & k_bhi) != k_bhi) {
+            if !lazy_chunk_may_contain(h, i, table_id, key, k_blo, k_bhi) {
                 h.chunk_bloom_skips += 1;
                 i -= 1;
                 continue;

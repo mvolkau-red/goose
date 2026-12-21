@@ -14,7 +14,7 @@
 //     and `_idem/<key>` atomic idempotency-key helpers
 //   - Cross-shard Durable-Intent 2PC (`gfork_2pc`) with monotone Lamport `commit_ts`
 //   - Total-Cluster-Annihilation PITR DR with authenticated WAL chain + witnessed MMR root
-import std, os, sim, binary, blake3, storage_sim, gfork_core, merkle_log, gfork_2pc, ilp;
+import std, os, sim, binary, blake3, bits, law, storage_sim, gfork_core, merkle_log, gfork_2pc, ilp;
 
 namespace gfork_kv;
 
@@ -38,6 +38,7 @@ struct KvConfig {
     disk_cap_bytes:   i64        = 524288,
     pin_cores:        bool       = false,
     max_watch_events: i64        = 4096, // Bounded watch ring cap on WAL rotation (0 = prune strictly to `min_retained_lsn`)
+    max_memory_bytes: i64        = 0,    // Optional `maxmemory` LRU cap in bytes (`0` = unlimited)
 }
 
 // Each virtual shard header occupies its own 128-byte cache-line pair (zero false sharing).
@@ -65,8 +66,9 @@ struct KvEntry {
     hash:      u64  = 0,
     tomb:           bool = false,
     is_cold:        bool = false,
-    prep_tx:        u64  = 0, // Non-zero while locked by an active 2PC Preparing transaction
-    expire_wall_ns: i64  = 0, // Optional lazy key TTL (0 = never expires; 0% tax on non-TTL keys)
+    prep_tx:          u64  = 0, // Non-zero while locked by an active 2PC Preparing transaction
+    expire_wall_ns:   i64  = 0, // Optional key TTL (0 = never expires; 0% tax on non-TTL keys)
+    last_access_tick: u64  = 0, // Monotonic LRU touch tick for `max_memory_bytes` eviction
 }
 
 struct KvBatchOp {
@@ -189,10 +191,21 @@ root struct GforkKV {
     // Tamper-evident leaf digests aligned 1:1 with `MerkleLog` leaf indices
     leaf_dig:   u8[32][>..]                = [],
     // Staged 2PC writes (at most 1 active prepared txn staged per KV instance)
-    staged_tx:  u64                        = 0,
-    staged_idx: i64                        = -1,
-    staged_ops: KvBatchOp[>..]             = [],
-    staged_buf: u8[>..]                    = [],
+    staged_tx:       u64                   = 0,
+    staged_idx:      i64                   = -1,
+    staged_ops:      KvBatchOp[>..]        = [],
+    staged_buf:      u8[>..]               = [],
+    // Stage 43C: O(log N) TTL min-heap, LRU eviction, non-blocking AsyncWal, BinaryFuse8 cold filters & OCC versionstamp
+    access_tick:     u64                   = 0,
+    evictions:       i64                   = 0,
+    ttl_heap_exp:    i64[>..]              = [],
+    ttl_heap_ent:    i64[>..]              = [],
+    async_ops:       KvBatchOp[>..]           = [],
+    async_buf:       u8[>..]                  = [],
+    cold_fuse_descs: bits::BinaryFuseDesc[>..] = [],
+    cold_fuse_fp:    u8[>..]                  = [],
+    cold_fuse_skips: i64                      = 0,
+    versionstamp:    u64                      = 0,
 }
 
 fn kv_reset_mem(kv: GforkKV&, cfg_in: KvConfig, init_cap: i64 = 256) {
@@ -230,6 +243,16 @@ fn kv_reset_mem(kv: GforkKV&, cfg_in: KvConfig, init_cap: i64 = 256) {
     kv.staged_idx = -1;
     kv.staged_ops.clear();
     kv.staged_buf.clear();
+    kv.access_tick = 0;
+    kv.evictions = 0;
+    kv.ttl_heap_exp.clear();
+    kv.ttl_heap_ent.clear();
+    kv.async_ops.clear();
+    kv.async_buf.clear();
+    kv.cold_fuse_descs.clear();
+    kv.cold_fuse_fp.clear();
+    kv.cold_fuse_skips = 0;
+    kv.versionstamp = 0;
     if cfg.pin_cores { let _ = pin_thread(0); }
 }
 
@@ -401,6 +424,158 @@ fn kv_ordered_insert(kv: GforkKV&, ei: i64) {
     kv.ord_dir_min[di + 1] = nmin;
 }
 
+// Stage 43C: Prunes tombstoned/evicted entry `ei` from `ord_leaf_ents` so ordered scans never walk dead tombstones!
+fn kv_ordered_remove(kv: GforkKV&, ei: i64) {
+    if !kv.cfg.ordered || kv.ord_dir_blk.len == 0 { return; }
+    let key = entry_key(kv, ei);
+    let di = kv_ord_find_dir(kv, key);
+    let bi = kv.ord_dir_blk[di];
+    let base = bi * ORD_LEAF_CAP;
+    let blen = kv.ord_leaf_len[bi];
+    let pos = kv_ord_leaf_lb(kv, bi, key);
+    if pos >= blen || kv.ord_leaf_ents[base + pos] != ei { return; }
+    for i in pos..(blen - 1) {
+        kv.ord_leaf_ents[base + i] = kv.ord_leaf_ents[base + i + 1];
+    }
+    let nlen = blen - 1;
+    kv.ord_leaf_len[bi] = nlen;
+    if nlen == 0 {
+        for j in di..(kv.ord_dir_blk.len - 1) {
+            kv.ord_dir_blk[j] = kv.ord_dir_blk[j + 1];
+            kv.ord_dir_min[j] = kv.ord_dir_min[j + 1];
+        }
+        let _ = kv.ord_dir_blk.pop();
+        let _ = kv.ord_dir_min.pop();
+    } else if pos == 0 {
+        kv.ord_dir_min[di] = kv.ord_leaf_ents[base];
+    }
+}
+
+// Stage 43C: O(log N) min-heap TTL helpers + `max_memory_bytes` LRU eviction!
+fn kv_ttl_heap_push(kv: GforkKV&, exp_ns: i64, ei: i64) {
+    var i = kv.ttl_heap_exp.len;
+    kv.ttl_heap_exp.push(exp_ns);
+    kv.ttl_heap_ent.push(ei);
+    while i > 0 {
+        let p = (i - 1) >> 1;
+        if kv.ttl_heap_exp[p] <= kv.ttl_heap_exp[i] { break; }
+        let te = kv.ttl_heap_exp[p]; kv.ttl_heap_exp[p] = kv.ttl_heap_exp[i]; kv.ttl_heap_exp[i] = te;
+        let ti = kv.ttl_heap_ent[p]; kv.ttl_heap_ent[p] = kv.ttl_heap_ent[i]; kv.ttl_heap_ent[i] = ti;
+        i = p;
+    }
+}
+
+fn kv_expire_due(kv: GforkKV&, now_wall_ns: i64) -> i64 {
+    kv.now_wall_ns = now_wall_ns;
+    var expired: i64 = 0;
+    while kv.ttl_heap_exp.len > 0 && kv.ttl_heap_exp[0] <= now_wall_ns {
+        let exp0 = kv.ttl_heap_exp[0];
+        let ei = kv.ttl_heap_ent[0];
+        let last_e = kv.ttl_heap_exp.pop();
+        let last_i = kv.ttl_heap_ent.pop();
+        if kv.ttl_heap_exp.len > 0 {
+            kv.ttl_heap_exp[0] = last_e;
+            kv.ttl_heap_ent[0] = last_i;
+            var p: i64 = 0;
+            let n = kv.ttl_heap_exp.len;
+            loop {
+                let l = p * 2 + 1;
+                if l >= n { break; }
+                var sm = l;
+                if l + 1 < n && kv.ttl_heap_exp[l + 1] < kv.ttl_heap_exp[l] { sm = l + 1; }
+                if kv.ttl_heap_exp[p] <= kv.ttl_heap_exp[sm] { break; }
+                let te = kv.ttl_heap_exp[p]; kv.ttl_heap_exp[p] = kv.ttl_heap_exp[sm]; kv.ttl_heap_exp[sm] = te;
+                let ti = kv.ttl_heap_ent[p]; kv.ttl_heap_ent[p] = kv.ttl_heap_ent[sm]; kv.ttl_heap_ent[sm] = ti;
+                p = sm;
+            }
+        }
+        if ei >= 0 && ei < kv.ents.len && !kv.ents[ei].tomb &&
+           kv.ents[ei].expire_wall_ns == exp0 && kv.ents[ei].prep_tx == 0 {
+            let old_vlen = if !kv.ents[ei].is_cold { kv.ents[ei].val_len } else { 0 };
+            kv.live_arena_bytes = max(0, kv.live_arena_bytes - old_vlen);
+            kv.ents[ei].tomb = true;
+            kv.ents[ei].val_len = 0;
+            kv.ents[ei].expire_wall_ns = 0;
+            kv_ordered_remove(kv, ei);
+            expired += 1;
+        }
+    }
+    return expired;
+}
+
+fn kv_evict_lru_to_budget(kv: GforkKV&, keep_ei: i64) {
+    let cap = kv.cfg.max_memory_bytes;
+    if cap <= 0 { return; }
+    // Durable modes (`QuorumSync`/`S3BatchSync`) spill via `kv_flush_cold` rather than RAM-only tombs (0 resurrection!).
+    if kv.cfg.durability != Durability.Volatile && kv.cfg.durability != Durability.AsyncWal { return; }
+    while kv.live_arena_bytes > cap {
+        var victim: i64 = -1;
+        var min_tick: u64 = 0xFFFFFFFFFFFFFFFF;
+        for i in 0..kv.ents.len {
+            if i == keep_ei { continue; }
+            let e = kv.ents[i];
+            if !e.tomb && !e.is_cold && e.prep_tx == 0 && e.val_len > 0 && e.last_access_tick < min_tick {
+                min_tick = e.last_access_tick;
+                victim = i;
+            }
+        }
+        if victim < 0 { break; }
+        let vlen = kv.ents[victim].val_len;
+        kv.live_arena_bytes = max(0, kv.live_arena_bytes - vlen);
+        kv.ents[victim].tomb = true;
+        kv.ents[victim].val_len = 0;
+        kv.ents[victim].expire_wall_ns = 0;
+        kv_ordered_remove(kv, victim);
+        kv.evictions += 1;
+        if kv.cfg.durability == Durability.AsyncWal {
+            let ko = kv.async_buf.len;
+            kv.async_buf.append(entry_key(kv, victim));
+            kv.async_ops.push(KvBatchOp { is_del: true, key_off: ko, key_len: kv.ents[victim].key_len, val_off: 0, val_len: 0 });
+        }
+    }
+}
+
+fn kv_rebuild_cold_fuses<D>(kv: GforkKV&, core: const gfork_core::GforkCore&, dev: D&, s: sim::Sim&) {
+    kv.cold_fuse_descs.clear();
+    kv.cold_fuse_fp.clear();
+    var seg_raw: u8[>..] = [];
+    var recs: gfork_core::KvRec[>..] = [];
+    var seg_arena: u8[>..] = [];
+    var khs: u64[>..] = [];
+    for si in 0..core.cold_segs.len {
+        let seg = core.cold_segs[si];
+        seg_raw.clear();
+        let r = gfork_core::bio_read(dev, s, seg.disk_off as! i64, seg.disk_len, seg_raw);
+        if r.status == storage_sim::IoStatus.Ok &&
+           gfork_core::decode_cold_segment(seg_raw[..], seg.digest, recs, seg_arena) {
+            khs.clear();
+            for rec in recs {
+                if rec.table_id < gfork_core::STREAM_TABLE_ID {
+                    khs.push(gfork_core::key_hash64(rec.table_id, seg_arena[rec.k_off..rec.k_off + rec.k_len]));
+                }
+            }
+            if khs.len > 0 {
+                let _ = bits::bf8_append_slab(khs[..], kv.cold_fuse_descs, kv.cold_fuse_fp);
+            }
+        } else {
+            // Fail-open sentinel only on read/decode error (never on empty non-KV segments!).
+            kv.cold_fuse_descs.push(bits::BinaryFuseDesc {});
+        }
+    }
+}
+
+pure fn kv_cold_fuses_may_contain(kv: const GforkKV&, tid: u8, key: const u8[:]) -> bool {
+    if kv.cold_fuse_descs.len == 0 { return true; }
+    let kh = gfork_core::key_hash64(tid, key);
+    for fi in 0..kv.cold_fuse_descs.len {
+        let d = kv.cold_fuse_descs[fi];
+        if d.fp_len == 0 || bits::bf8_slab_contains(d, kv.cold_fuse_fp[..], kh) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Reclaims dead/overwritten and Cold-evicted (`is_cold == true`) value bytes from `kv.arena`
 // while preserving all `ents` indices (O(1) hash table, 2-level ordered index & events stay intact).
 fn kv_compact_arena(kv: GforkKV&) -> i64 {
@@ -464,12 +639,15 @@ fn kv_upsert_mem_hinted(kv: GforkKV&, shard_id: i64, key: const u8[:], val: cons
         kv.ents[ei].tomb = is_del;
         kv.ents[ei].is_cold = false;
         kv.ents[ei].expire_wall_ns = 0;
-        if !is_del { kv_ordered_insert(kv, ei); }
+        kv.access_tick += 1;
+        kv.ents[ei].last_access_tick = kv.access_tick;
+        if is_del { kv_ordered_remove(kv, ei); } else { kv_ordered_insert(kv, ei); }
     } else {
         let ko = kv.arena.len;
         kv.arena.append(key);
         kv.live_arena_bytes += key.len + new_vlen;
         ei = kv.ents.len;
+        kv.access_tick += 1;
         kv.ents.push(KvEntry {
             shard_id:  shard_id,
             key_off:   ko,
@@ -479,10 +657,11 @@ fn kv_upsert_mem_hinted(kv: GforkKV&, shard_id: i64, key: const u8[:], val: cons
             lsn:       lsn,
             commit_ts: commit_ts,
             hash:      h,
-            tomb:           is_del,
-            is_cold:        false,
-            prep_tx:        0,
-            expire_wall_ns: 0,
+            tomb:             is_del,
+            is_cold:          false,
+            prep_tx:          0,
+            expire_wall_ns:   0,
+            last_access_tick: kv.access_tick,
         });
         kv.tab_h[slot] = h;
         kv.tab_ent[slot] = ei;
@@ -492,6 +671,9 @@ fn kv_upsert_mem_hinted(kv: GforkKV&, shard_id: i64, key: const u8[:], val: cons
     if emit_event {
         kv.ev_lsn.push(lsn);
         kv.ev_ent.push(ei);
+    }
+    if !is_del && kv.cfg.max_memory_bytes > 0 && kv.live_arena_bytes > kv.cfg.max_memory_bytes {
+        kv_evict_lru_to_budget(kv, ei);
     }
     if kv.arena.len >= 65536 && kv.live_arena_bytes * 2 <= kv.arena.len {
         let _ = kv_compact_arena(kv);
@@ -529,6 +711,12 @@ fn kv_rebuild_from_core(kv: GforkKV&, core: const gfork_core::GforkCore&) {
     kv.staged_idx = -1;
     kv.staged_ops.clear();
     kv.staged_buf.clear();
+    kv.ttl_heap_exp.clear();
+    kv.ttl_heap_ent.clear();
+    kv.async_ops.clear();
+    kv.async_buf.clear();
+    kv.cold_fuse_descs.clear();
+    kv.cold_fuse_fp.clear();
     for i in 0..MAX_SHARDS { kv.hdrs[i] = ShardHeader { shard_id: i }; }
     kv.global_lsn = core.bounds.tail;
     kv.lamport_ts = core.bounds.tail;
@@ -546,6 +734,69 @@ fn kv_rebuild_from_core(kv: GforkKV&, core: const gfork_core::GforkCore&) {
         if n.lsn > kv.hdrs[sid].shard_lsn { kv.hdrs[sid].shard_lsn = n.lsn; }
         if cts > kv.hdrs[sid].commit_ts { kv.hdrs[sid].commit_ts = cts; }
     }
+}
+
+// Restores durable TTL metadata (`TX_TABLE_ID` `"_ttl/<key>"` -> 8 B `expire_wall_ns`) across BOTH
+// cold segments AND hot nodes AFTER all keys (hot + cold) are loaded (0 expired-key resurrection!).
+fn kv_restore_ttls<D>(kv: GforkKV&, core: const gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    var best_lsn: u64[>..] = [];
+    best_lsn.resize(kv.ents.len, 0);
+    // 1. Scan cold segments in order
+    var raw: u8[>..] = [];
+    var recs: gfork_core::KvRec[>..] = [];
+    var seg_arena: u8[>..] = [];
+    for si in 0..core.cold_segs.len {
+        let seg = core.cold_segs[si];
+        raw.clear();
+        let r = gfork_core::bio_read(dev, s, seg.disk_off as! i64, seg.disk_len, raw);
+        if r.status != storage_sim::IoStatus.Ok { return false; }
+        if !gfork_core::decode_cold_segment(raw[..], seg.digest, recs, seg_arena) { return false; }
+        for rec in recs {
+            if rec.table_id != TX_TABLE_ID || rec.k_len <= 5 { continue; }
+            let tk = seg_arena[rec.k_off..rec.k_off + rec.k_len];
+            if !starts_with(tk, "_ttl/") { continue; }
+            let uk = tk[5..];
+            let sl = kv_find_slot(kv, uk, kv_hash64(uk));
+            if sl < 0 { continue; }
+            let ei = kv.tab_ent[sl];
+            if rec.lsn < kv.ents[ei].lsn || rec.lsn < best_lsn[ei] { continue; }
+            best_lsn[ei] = rec.lsn;
+            if !rec.deleted && rec.v_len == 8 {
+                let exp_ns = binary::u64le(seg_arena[..], rec.v_off) as! i64;
+                kv.ents[ei].expire_wall_ns = if exp_ns > 0 { exp_ns } else { 0 };
+            } else {
+                kv.ents[ei].expire_wall_ns = 0;
+            }
+        }
+    }
+    // 2. Apply newer hot_nodes
+    for i in 0..core.hot_nodes.len {
+        let n = core.hot_nodes[i];
+        if !n.active || n.table_id != TX_TABLE_ID || n.k_len <= 5 { continue; }
+        let tk = core.kv_arena[n.k_off..n.k_off + n.k_len];
+        if !starts_with(tk, "_ttl/") { continue; }
+        let uk = tk[5..];
+        let sl = kv_find_slot(kv, uk, kv_hash64(uk));
+        if sl < 0 { continue; }
+        let ei = kv.tab_ent[sl];
+        if n.lsn < kv.ents[ei].lsn || n.lsn < best_lsn[ei] { continue; }
+        best_lsn[ei] = n.lsn;
+        if !n.deleted && n.v_len == 8 {
+            let exp_ns = binary::u64le(core.kv_arena[..], n.v_off) as! i64;
+            kv.ents[ei].expire_wall_ns = if exp_ns > 0 { exp_ns } else { 0 };
+        } else {
+            kv.ents[ei].expire_wall_ns = 0;
+        }
+    }
+    // 3. Push final winning TTLs into min-heap
+    kv.ttl_heap_exp.clear();
+    kv.ttl_heap_ent.clear();
+    for ei in 0..kv.ents.len {
+        if !kv.ents[ei].tomb && kv.ents[ei].expire_wall_ns > 0 {
+            kv_ttl_heap_push(kv, kv.ents[ei].expire_wall_ns, ei);
+        }
+    }
+    return true;
 }
 
 fn kv_load_cold_segs<D>(kv: GforkKV&, core: const gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
@@ -598,19 +849,24 @@ fn kv_open_direct(kv: GforkKV&, core: gfork_core::GforkCore&, dev: storage_sim::
     if !gfork_core::open_direct(core, dev, s, dir_path, file_path, ccfg, create_fresh) { return false; }
     if !create_fresh {
         kv_rebuild_from_core(kv, core);
-        if !kv_load_cold_segs(kv, core, dev, s) {
+        if !kv_load_cold_segs(kv, core, dev, s) || !kv_restore_ttls(kv, core, dev, s) {
             storage_sim::direct_close(dev);
             return false;
         }
+        kv_rebuild_cold_fuses(kv, core, dev, s);
     }
     return true;
 }
 
 fn kv_flush_cold<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, evict_ram: bool = false) -> bool {
     if kv.cfg.durability == Durability.Volatile { return true; }
+    if kv.async_ops.len > 0 {
+        if !kv_flush_async_wal(kv, core, dev, s) { return false; }
+    }
     gfork_core::freeze_warm(core);
     let ok = gfork_core::flush_cold(core, dev, s);
     if !ok { return false; }
+    kv_rebuild_cold_fuses(kv, core, dev, s);
     if evict_ram {
         let flushed = core.bounds.flushed;
         for i in 0..kv.ents.len {
@@ -623,10 +879,96 @@ fn kv_flush_cold<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim:
     return true;
 }
 
+// Flushes pending non-blocking `Durability.AsyncWal` group-commit buffer to durable WAL.
+// Drops already-committed chunks incrementally so a mid-flush I/O error never replays prior ops!
+fn kv_flush_async_wal<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    if kv.async_ops.len == 0 { return true; }
+    var off: i64 = 0;
+    let total = kv.async_ops.len;
+    while off < total {
+        let end = min(off + gfork_core::WORKER_RING_CAP, total);
+        var need_bytes: i64 = 0;
+        var cur_used = gfork_core::WAL_PAGE_HDR;
+        for i in off..end {
+            let op = kv.async_ops[i];
+            let fbytes = gfork_core::WAL_REC_HDR + op.key_len + op.val_len;
+            if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + fbytes > gfork_core::PAGE_SIZE {
+                need_bytes += gfork_core::align_page_up(cur_used);
+                cur_used = gfork_core::WAL_PAGE_HDR;
+            }
+            cur_used += fbytes;
+            if cur_used > gfork_core::PAGE_SIZE {
+                need_bytes += gfork_core::align_page_up(cur_used);
+                cur_used = gfork_core::WAL_PAGE_HDR;
+            }
+        }
+        if cur_used > gfork_core::WAL_PAGE_HDR { need_bytes += gfork_core::align_page_up(cur_used); }
+        let wal_cap = gfork_core::effective_wal_cap(core);
+        var step_ok = need_bytes <= wal_cap;
+        if step_ok && (core.wal_tail_off as! i64) + need_bytes > wal_cap {
+            gfork_core::freeze_warm(core);
+            step_ok = gfork_core::flush_cold(core, dev, s) && gfork_core::rotate_wal(core, dev, s);
+            if step_ok { kv_rebuild_cold_fuses(kv, core, dev, s); }
+        }
+        if step_ok {
+            for i in off..end {
+                let op = kv.async_ops[i];
+                let k = kv.async_buf[op.key_off..op.key_off + op.key_len];
+                let tid = kv_table_id(kv_shard_of(k, kv.cfg.n_shards));
+                let ok_e = if op.is_del {
+                    gfork_core::enqueue_del(core, 0, tid, k, kv.lamport_ts)
+                } else {
+                    let v = kv.async_buf[op.val_off..op.val_off + op.val_len];
+                    gfork_core::enqueue_put(core, 0, tid, k, v, kv.lamport_ts)
+                };
+                if !ok_e {
+                    gfork_core::init_workers(core);
+                    step_ok = false;
+                    break;
+                }
+            }
+        }
+        if step_ok {
+            let cr = gfork_core::commit_batch(core, dev, s);
+            if cr.ok {
+                if cr.last_lsn > kv.global_lsn { kv.global_lsn = cr.last_lsn; }
+                off = end;
+                continue;
+            }
+        }
+        // Preserve ONLY uncommitted tail `[off..total)` so retries never replay committed prefixes!
+        if off > 0 {
+            var rem_ops: KvBatchOp[>..] = [];
+            var rem_buf: u8[>..] = [];
+            for i in off..total {
+                let op = kv.async_ops[i];
+                let nko = rem_buf.len;
+                rem_buf.append(kv.async_buf[op.key_off..op.key_off + op.key_len]);
+                let nvo = rem_buf.len;
+                if !op.is_del && op.val_len > 0 {
+                    rem_buf.append(kv.async_buf[op.val_off..op.val_off + op.val_len]);
+                }
+                rem_ops.push(KvBatchOp {
+                    is_del: op.is_del, key_off: nko, key_len: op.key_len, val_off: nvo, val_len: op.val_len,
+                });
+            }
+            kv.async_ops.clear(); for ro in rem_ops { kv.async_ops.push(ro); }
+            kv.async_buf.clear(); kv.async_buf.append(rem_buf[..]);
+        }
+        return false;
+    }
+    kv.async_ops.clear();
+    kv.async_buf.clear();
+    return true;
+}
+
 fn kv_recover<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     if !gfork_core::recover(core, dev, s) { return false; }
     kv_rebuild_from_core(kv, core);
-    return kv_load_cold_segs(kv, core, dev, s);
+    if !kv_load_cold_segs(kv, core, dev, s) { return false; }
+    if !kv_restore_ttls(kv, core, dev, s) { return false; }
+    kv_rebuild_cold_fuses(kv, core, dev, s);
+    return true;
 }
 
 // Prunes watch-ring entries with `lsn < min_lsn` (and optional `max_events` cap) in place.
@@ -705,6 +1047,19 @@ fn kv_put<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     if kv.cfg.durability == Durability.Volatile {
         kv.global_lsn += 1;
         lsn = kv.global_lsn;
+    } else if kv.cfg.durability == Durability.AsyncWal {
+        let fbytes = gfork_core::WAL_REC_HDR + key.len + val.len;
+        if key.len > 65535 || fbytes > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR {
+            return 0, false;
+        }
+        if kv.async_ops.len >= 32 {
+            if !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
+        }
+        kv.global_lsn += 1;
+        lsn = kv.global_lsn;
+        let ako = kv.async_buf.len; kv.async_buf.append(key);
+        let avo = kv.async_buf.len; kv.async_buf.append(val);
+        kv.async_ops.push(KvBatchOp { is_del: false, key_off: ako, key_len: key.len, val_off: avo, val_len: val.len });
     } else {
         let fbytes = gfork_core::WAL_REC_HDR + key.len + val.len;
         if key.len > 65535 || fbytes > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR {
@@ -724,6 +1079,11 @@ fn kv_put<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     kv.hdrs[sid].shard_lsn = lsn;
     kv.hdrs[sid].commit_ts = cts;
     kv.hdrs[sid].puts += 1;
+    // Durable `max_memory_bytes`: spill cold instead of RAM-only eviction (0 data loss / 0 resurrection!).
+    if kv.cfg.max_memory_bytes > 0 && kv.live_arena_bytes > kv.cfg.max_memory_bytes &&
+       kv.cfg.durability != Durability.Volatile && kv.cfg.durability != Durability.AsyncWal {
+        let _ = kv_flush_cold(kv, core, dev, s, true);
+    }
     return lsn, true;
 }
 
@@ -735,17 +1095,48 @@ pure fn kv_is_expired(kv: const GforkKV&, e: const KvEntry&) -> bool {
     return e.expire_wall_ns > 0 && kv.now_wall_ns > 0 && kv.now_wall_ns >= e.expire_wall_ns;
 }
 
-// Writes `key -> val` with optional lazy wall-clock expiry `expire_wall_ns` (`0` = no expiry).
-// shortcut: RAM-only lazy TTL (not persisted across `kv_recover`; use `kv_del` for durable expiry).
+// Writes `key -> val` with durable O(log N) min-heap wall-clock expiry `expire_wall_ns` (`0` = no expiry).
+// Persists `"_ttl/<key>"` in `TX_TABLE_ID` when durable so TTL survives `kv_recover` (fails closed on TTL write error!).
 fn kv_put_ttl<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                  key: const u8[:], val: const u8[:], expire_wall_ns: i64) -> u64, bool {
     let lsn, ok = kv_put(kv, core, dev, s, key, val);
     if !ok { return 0, false; }
     if expire_wall_ns > 0 {
+        if kv.cfg.durability != Durability.Volatile {
+            if kv.cfg.durability == Durability.AsyncWal && kv.async_ops.len > 0 {
+                if !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
+            }
+            var tk: u8[>..] = [];
+            tk.append("_ttl/");
+            tk.append(key);
+            if tk.len > 65535 { return 0, false; }
+            var tv: u8[8] = [0; 8];
+            binary::put_u64le(tv[..], 0, expire_wall_ns as! u64);
+            let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + tk.len + 8);
+            if !kv_ensure_wal_space(kv, core, dev, s, need) { return 0, false; }
+            let tlsn, tok = gfork_core::put(core, dev, s, TX_TABLE_ID, tk[..], tv[..], kv.lamport_ts);
+            if !tok { return 0, false; }
+            if tlsn > kv.global_lsn { kv.global_lsn = tlsn; }
+        }
         let sl = kv_find_slot(kv, key, kv_hash64(key));
-        if sl >= 0 { kv.ents[kv.tab_ent[sl]].expire_wall_ns = expire_wall_ns; }
+        if sl >= 0 {
+            let ei = kv.tab_ent[sl];
+            kv.ents[ei].expire_wall_ns = expire_wall_ns;
+            kv_ttl_heap_push(kv, expire_wall_ns, ei);
+        }
     }
     return lsn, true;
+}
+
+pure fn kv_ttl_remaining_ms(kv: const GforkKV&, key: const u8[:]) -> i64 {
+    let sl = kv_find_slot(kv, key, kv_hash64(key));
+    if sl < 0 { return -2; } // key does not exist (Valkey/Redis convention)
+    let e = kv.ents[kv.tab_ent[sl]];
+    if e.tomb || kv_is_expired(kv, e) { return -2; }
+    if e.expire_wall_ns <= 0 { return -1; } // persistent (no TTL)
+    if kv.now_wall_ns <= 0 { return e.expire_wall_ns / 1000000; }
+    let rem = e.expire_wall_ns - kv.now_wall_ns;
+    return if rem <= 0 { -2 } else { (rem + 999999) / 1000000 };
 }
 
 fn kv_put_merkle<D>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: merkle_log::MerkleLog&,
@@ -766,6 +1157,15 @@ fn kv_del<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, 
     if kv.cfg.durability == Durability.Volatile {
         kv.global_lsn += 1;
         lsn = kv.global_lsn;
+    } else if kv.cfg.durability == Durability.AsyncWal {
+        if key.len > 65535 { return 0, false; }
+        if kv.async_ops.len >= 32 {
+            if !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
+        }
+        kv.global_lsn += 1;
+        lsn = kv.global_lsn;
+        let ako = kv.async_buf.len; kv.async_buf.append(key);
+        kv.async_ops.push(KvBatchOp { is_del: true, key_off: ako, key_len: key.len, val_off: 0, val_len: 0 });
     } else {
         let fbytes = gfork_core::WAL_REC_HDR + key.len;
         if key.len > 65535 { return 0, false; }
@@ -823,6 +1223,10 @@ fn kv_batch_commit_view<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, 
         if ops.len > gfork_core::WORKER_RING_CAP || core.n_workers <= 0 ||
            core.w_heads.len < core.n_workers || core.w_tails.len < core.n_workers {
             return 0, false;
+        }
+        // Preserve strict WAL ordering under `Durability.AsyncWal`: flush buffered puts/dels BEFORE batch commit!
+        if kv.async_ops.len > 0 {
+            if !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
         }
         // Never clobber or mis-assign LSNs when any worker ring already has pending ops!
         for wi in 0..core.n_workers {
@@ -980,15 +1384,25 @@ fn kv_get<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     let e = kv.ents[ei];
     if e.tomb || kv_is_expired(kv, e) { return false, true; }
     if !e.is_cold {
+        kv.access_tick += 1;
+        kv.ents[ei].last_access_tick = kv.access_tick;
         out.clear();
         out.append(entry_val(kv, ei));
         kv.hdrs[sid].hits += 1;
         return true, true;
     }
-    kv.hdrs[sid].cold_reads += 1;
     let tid = kv_table_id(sid);
+    if !kv_cold_fuses_may_contain(kv, tid, key) {
+        kv.cold_fuse_skips += 1;
+        return false, true;
+    }
+    kv.hdrs[sid].cold_reads += 1;
     let found, ok = gfork_core::get(core, dev, s, tid, key, out);
-    if found && ok { kv.hdrs[sid].hits += 1; }
+    if found && ok {
+        kv.access_tick += 1;
+        kv.ents[ei].last_access_tick = kv.access_tick;
+        kv.hdrs[sid].hits += 1;
+    }
     return found, ok;
 }
 
@@ -2056,4 +2470,756 @@ fn kv_put_mem(kv: GforkKV&, key: const u8[:], val: const u8[:]) -> u64, bool {
 
 fn kv_del_mem(kv: GforkKV&, key: const u8[:]) -> u64, bool {
     return kv_write_mem(kv, key, "", true);
+}
+
+// ============================================================================
+// Stage 43C Primitive 1: Z3-Proved Order-Preserving Tuple / Subspace Codec,
+// 16-Key SIMD B-Tree (`SimdBTree16`), Cold-Safe Reverse/Cursor Range Scans,
+// Point-Key `KvTx` OCC (`kv_cas`, `versionstamp`), `kv_tx_recover_all_staged`,
+// & Chunked `>4 MiB` `kv_put_large` / `kv_get_large`!
+// ============================================================================
+
+const TUPLE_TAG_BYTES: u8 = 0x01;
+const TUPLE_TAG_I64:   u8 = 0x14;
+const TUPLE_TAG_U64:   u8 = 0x15;
+const TUPLE_TAG_F64:   u8 = 0x16;
+
+// Z3-proved via `@law::order_preserving`: XOR sign bit maps signed `i64` strictly monotonically to `u64`!
+@law::order_preserving
+pure fn tuple_i64_to_u64(v: i64) -> u64 {
+    return (v as! u64) ^ 0x8000000000000000;
+}
+
+pure fn tuple_u64_to_i64(u: u64) -> i64 {
+    return (u ^ 0x8000000000000000) as! i64;
+}
+
+// IEEE-754 order-preserving `f64 -> u64` mapping (negative flips all bits; non-negative flips sign bit).
+pure fn tuple_f64_to_u64(v: f64) -> u64 {
+    let b = binary::bits_of_f64(v);
+    return if (b >> 63) != 0 { ~b } else { b ^ 0x8000000000000000 };
+}
+
+pure fn tuple_u64_to_f64(u: u64) -> f64 {
+    let b = if (u >> 63) != 0 { u ^ 0x8000000000000000 } else { ~u };
+    return binary::f64_of_bits(b);
+}
+
+fn tuple_append_i64(out: u8[>..]&, v: i64) {
+    out.push(TUPLE_TAG_I64);
+    binary::write_u64be(out, tuple_i64_to_u64(v));
+}
+
+fn tuple_decode_i64(buf: const u8[:], pos: i64&) -> i64, bool {
+    if pos < 0 || buf.len - pos < 9 || buf[pos] != TUPLE_TAG_I64 { return 0, false; }
+    let u = binary::u64be(buf, pos + 1);
+    pos += 9;
+    return tuple_u64_to_i64(u), true;
+}
+
+fn tuple_append_u64(out: u8[>..]&, v: u64) {
+    out.push(TUPLE_TAG_U64);
+    binary::write_u64be(out, v);
+}
+
+fn tuple_decode_u64(buf: const u8[:], pos: i64&) -> u64, bool {
+    if pos < 0 || buf.len - pos < 9 || buf[pos] != TUPLE_TAG_U64 { return 0, false; }
+    let u = binary::u64be(buf, pos + 1);
+    pos += 9;
+    return u, true;
+}
+
+fn tuple_append_f64(out: u8[>..]&, v: f64) {
+    out.push(TUPLE_TAG_F64);
+    binary::write_u64be(out, tuple_f64_to_u64(v));
+}
+
+fn tuple_decode_f64(buf: const u8[:], pos: i64&) -> f64, bool {
+    if pos < 0 || buf.len - pos < 9 || buf[pos] != TUPLE_TAG_F64 { return 0.0, false; }
+    let u = binary::u64be(buf, pos + 1);
+    pos += 9;
+    return tuple_u64_to_f64(u), true;
+}
+
+// FoundationDB-style order-preserving byte-string encoding: `0x00 -> 0x00 0xFF`, terminated by `0x00 0x00`.
+fn tuple_append_bytes(out: u8[>..]&, s: const u8[:]) {
+    out.push(TUPLE_TAG_BYTES);
+    for b in s {
+        if b == 0 {
+            out.push(0);
+            out.push(0xFF);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0);
+    out.push(0);
+}
+
+fn tuple_decode_bytes(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
+    out.clear();
+    if pos < 0 || pos >= buf.len || buf[pos] != TUPLE_TAG_BYTES { return false; }
+    var p = pos + 1;
+    while p < buf.len {
+        let b = buf[p];
+        p += 1;
+        if b == 0 {
+            if p >= buf.len { return false; }
+            let nxt = buf[p];
+            p += 1;
+            if nxt == 0 {
+                pos = p;
+                return true;
+            }
+            if nxt == 0xFF {
+                out.push(0);
+                continue;
+            }
+            return false; // non-canonical escape
+        }
+        out.push(b);
+    }
+    return false;
+}
+
+// Exclusive upper bound for subspace prefix range scans (`strinc`: increment rightmost non-0xFF byte).
+fn tuple_subspace_end(prefix: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    var i = prefix.len;
+    while i > 0 {
+        i -= 1;
+        if prefix[i] < 0xFF {
+            out.append(prefix[..i]);
+            out.push(prefix[i] + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- Shared Pure-Goose 16-Key SIMD B-Tree Backbone (`SimdBTree16`) ----
+// Shared by `GforkKV` ordered scans & `#record` non-unique/range secondary indexes!
+const BT16_CAP: i64 = 16;
+
+#align(64)
+struct Bt16Node {
+    is_leaf:   bool    = true,
+    n:         i32     = 0,
+    next_leaf: i32     = -1,
+    prev_leaf: i32     = -1,
+    keys:      i64[16] = [0; 16],
+    vals:      i64[16] = [0; 16], // payload value (leaf) or tie-break secondary key
+    children:  i32[17] = [-1; 17],
+}
+
+struct SimdBTree16 {
+    root_idx: i32          = -1,
+    len:      i64          = 0,
+    nodes:    Bt16Node[>..] = [],
+}
+
+fn bt16_init(bt: SimdBTree16&) {
+    bt.nodes.clear();
+    bt.nodes.push(Bt16Node { is_leaf: true, n: 0, next_leaf: -1, prev_leaf: -1 });
+    bt.root_idx = 0;
+    bt.len = 0;
+}
+
+// Branchless 16-key count-less-than search (`sum_{i<n} (keys[i] < key)`): auto-vectorizes cleanly!
+simd fn bt16_lower_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
+    var lt: i32 = 0;
+    for i in 0..16 {
+        if i < n && keys[i] < key { lt += 1; }
+    }
+    return lt;
+}
+
+simd fn bt16_upper_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
+    var le: i32 = 0;
+    for i in 0..16 {
+        if i < n && keys[i] <= key { le += 1; }
+    }
+    return le;
+}
+
+pure fn bt16_upper_bound_kv(keys: const i64[16]&, vals: const i64[16]&, n: i32, key: i64, val: i64) -> i32 {
+    var le: i32 = 0;
+    for i in 0..16 {
+        if i < n && (keys[i] < key || (keys[i] == key && vals[i] <= val)) { le += 1; }
+    }
+    return le;
+}
+
+fn bt16_find_leaf(bt: const SimdBTree16&, key: i64) -> i32 {
+    var cur = bt.root_idx;
+    if cur < 0 { return -1; }
+    while !bt.nodes[cur].is_leaf {
+        let pos = bt16_upper_bound(bt.nodes[cur].keys, bt.nodes[cur].n, key);
+        cur = bt.nodes[cur].children[pos];
+    }
+    return cur;
+}
+
+fn bt16_get(bt: const SimdBTree16&, key: i64) -> i64, bool {
+    var li = bt16_find_leaf(bt, key);
+    if li < 0 { return 0, false; }
+    // Skip left past any empty leaves or duplicate-key leaf boundary!
+    while bt.nodes[li].prev_leaf >= 0 {
+        let pl = bt.nodes[li].prev_leaf;
+        if bt.nodes[pl].n == 0 || bt.nodes[pl].keys[bt.nodes[pl].n - 1] >= key { li = pl; }
+        else { break; }
+    }
+    while li >= 0 {
+        let nd = bt.nodes[li];
+        if nd.n > 0 {
+            let pos = bt16_lower_bound(nd.keys, nd.n, key);
+            if pos < nd.n && nd.keys[pos] == key { return nd.vals[pos], true; }
+            if nd.keys[nd.n - 1] > key { break; }
+        }
+        li = nd.next_leaf;
+    }
+    return 0, false;
+}
+
+// Inserts `(key, val)`; when `allow_dup == false`, overwrites matching `key` in place.
+// Uses composite `(key, val)` separators in internal nodes when `allow_dup == true` for strict total order!
+fn bt16_insert(bt: SimdBTree16&, key: i64, val: i64, allow_dup: bool = false) {
+    if bt.root_idx < 0 || bt.nodes.len == 0 { bt16_init(bt); }
+    var path: i32[32] = [-1; 32];
+    var depth: i64 = 0;
+    var cur = bt.root_idx;
+    while !bt.nodes[cur].is_leaf {
+        assert(depth < 32);
+        path[depth] = cur;
+        depth += 1;
+        let pos = if allow_dup {
+            bt16_upper_bound_kv(bt.nodes[cur].keys, bt.nodes[cur].vals, bt.nodes[cur].n, key, val)
+        } else {
+            bt16_upper_bound(bt.nodes[cur].keys, bt.nodes[cur].n, key)
+        };
+        cur = bt.nodes[cur].children[pos];
+    }
+    var n = bt.nodes[cur].n;
+    var pos = bt16_lower_bound(bt.nodes[cur].keys, n, key);
+    if !allow_dup && pos < n && bt.nodes[cur].keys[pos] == key {
+        bt.nodes[cur].vals[pos] = val;
+        return;
+    }
+    if allow_dup {
+        // Order duplicate keys deterministically by `(key, val)`.
+        while pos < n && bt.nodes[cur].keys[pos] == key && bt.nodes[cur].vals[pos] < val { pos += 1; }
+        if pos < n && bt.nodes[cur].keys[pos] == key && bt.nodes[cur].vals[pos] == val { return; }
+    }
+    if n < 16 {
+        var j = n;
+        while j > pos {
+            bt.nodes[cur].keys[j] = bt.nodes[cur].keys[j - 1];
+            bt.nodes[cur].vals[j] = bt.nodes[cur].vals[j - 1];
+            j -= 1;
+        }
+        bt.nodes[cur].keys[pos] = key;
+        bt.nodes[cur].vals[pos] = val;
+        bt.nodes[cur].n = n + 1;
+        bt.len += 1;
+        return;
+    }
+    // Leaf full (16 keys): split into 8 + 9 and propagate promoted `(sep_k, sep_v)` up `path`.
+    var tk: i64[17] = [0; 17];
+    var tv: i64[17] = [0; 17];
+    for i in 0..pos { tk[i] = bt.nodes[cur].keys[i]; tv[i] = bt.nodes[cur].vals[i]; }
+    tk[pos] = key; tv[pos] = val;
+    for i in pos..16 { tk[i + 1] = bt.nodes[cur].keys[i]; tv[i + 1] = bt.nodes[cur].vals[i]; }
+    let r_idx = bt.nodes.len as! i32;
+    let old_next = bt.nodes[cur].next_leaf;
+    var rnode = Bt16Node { is_leaf: true, n: 9, next_leaf: old_next, prev_leaf: cur };
+    for i in 0..8 { bt.nodes[cur].keys[i] = tk[i]; bt.nodes[cur].vals[i] = tv[i]; }
+    bt.nodes[cur].n = 8;
+    for i in 0..9 { rnode.keys[i] = tk[8 + i]; rnode.vals[i] = tv[8 + i]; }
+    bt.nodes[cur].next_leaf = r_idx;
+    if old_next >= 0 { bt.nodes[old_next].prev_leaf = r_idx; }
+    bt.nodes.push(rnode);
+    bt.len += 1;
+
+    var sep_k = bt.nodes[r_idx].keys[0];
+    var sep_v = bt.nodes[r_idx].vals[0];
+    var left_c = cur;
+    var right_c = r_idx;
+    while depth > 0 {
+        depth -= 1;
+        let par = path[depth];
+        let pn = bt.nodes[par].n;
+        var cpos: i32 = 0;
+        while cpos <= pn && bt.nodes[par].children[cpos] != left_c { cpos += 1; }
+        if pn < 16 {
+            var j = pn;
+            while j > cpos {
+                bt.nodes[par].keys[j] = bt.nodes[par].keys[j - 1];
+                bt.nodes[par].vals[j] = bt.nodes[par].vals[j - 1];
+                bt.nodes[par].children[j + 1] = bt.nodes[par].children[j];
+                j -= 1;
+            }
+            bt.nodes[par].keys[cpos] = sep_k;
+            bt.nodes[par].vals[cpos] = sep_v;
+            bt.nodes[par].children[cpos + 1] = right_c;
+            bt.nodes[par].n = pn + 1;
+            return;
+        }
+        // Internal node full: split 8 / promoted / 8
+        var ik: i64[17] = [0; 17];
+        var iv: i64[17] = [0; 17];
+        var ic: i32[18] = [-1; 18];
+        for i in 0..cpos { ik[i] = bt.nodes[par].keys[i]; iv[i] = bt.nodes[par].vals[i]; }
+        ik[cpos] = sep_k; iv[cpos] = sep_v;
+        for i in cpos..16 { ik[i + 1] = bt.nodes[par].keys[i]; iv[i + 1] = bt.nodes[par].vals[i]; }
+        for i in 0..(cpos + 1) { ic[i] = bt.nodes[par].children[i]; }
+        ic[cpos + 1] = right_c;
+        for i in (cpos + 1)..17 { ic[i + 1] = bt.nodes[par].children[i]; }
+        let new_in = bt.nodes.len as! i32;
+        var inode = Bt16Node { is_leaf: false, n: 8 };
+        for i in 0..8 { bt.nodes[par].keys[i] = ik[i]; bt.nodes[par].vals[i] = iv[i]; }
+        for i in 0..9 { bt.nodes[par].children[i] = ic[i]; }
+        bt.nodes[par].n = 8;
+        for i in 0..8 { inode.keys[i] = ik[9 + i]; inode.vals[i] = iv[9 + i]; }
+        for i in 0..9 { inode.children[i] = ic[9 + i]; }
+        bt.nodes.push(inode);
+        sep_k = ik[8];
+        sep_v = iv[8];
+        left_c = par;
+        right_c = new_in;
+    }
+    let nr = bt.nodes.len as! i32;
+    var root_nd = Bt16Node { is_leaf: false, n: 1 };
+    root_nd.keys[0] = sep_k;
+    root_nd.vals[0] = sep_v;
+    root_nd.children[0] = left_c;
+    root_nd.children[1] = right_c;
+    bt.nodes.push(root_nd);
+    bt.root_idx = nr;
+}
+
+fn bt16_delete(bt: SimdBTree16&, key: i64, val: i64 = 0, match_val: bool = false) -> bool {
+    var li = bt16_find_leaf(bt, key);
+    if li < 0 { return false; }
+    // Walk left past empty leaves (`n == 0`) AND duplicate-key leaf boundaries!
+    while bt.nodes[li].prev_leaf >= 0 {
+        let pl = bt.nodes[li].prev_leaf;
+        if bt.nodes[pl].n == 0 || bt.nodes[pl].keys[bt.nodes[pl].n - 1] >= key { li = pl; }
+        else { break; }
+    }
+    while li >= 0 {
+        let n = bt.nodes[li].n;
+        if n > 0 {
+            var pos = bt16_lower_bound(bt.nodes[li].keys, n, key);
+            while pos < n && bt.nodes[li].keys[pos] == key {
+                if !match_val || bt.nodes[li].vals[pos] == val {
+                    for j in pos..(n - 1) {
+                        bt.nodes[li].keys[j] = bt.nodes[li].keys[j + 1];
+                        bt.nodes[li].vals[j] = bt.nodes[li].vals[j + 1];
+                    }
+                    bt.nodes[li].n = n - 1;
+                    bt.len = max(0, bt.len - 1);
+                    return true;
+                }
+                pos += 1;
+            }
+            if bt.nodes[li].keys[n - 1] > key { break; }
+        }
+        li = bt.nodes[li].next_leaf;
+    }
+    return false;
+}
+
+// Range scan `[lo, hi]` inclusive (forward or reverse) over `SimdBTree16` (empty-leaf safe!).
+fn bt16_range(bt: const SimdBTree16&, lo: i64, hi: i64, limit: i64, reverse: bool,
+              out_keys: i64[>..]&, out_vals: i64[>..]&) {
+    out_keys.clear();
+    out_vals.clear();
+    if limit <= 0 || bt.root_idx < 0 || lo > hi { return; }
+    if !reverse {
+        var li = bt16_find_leaf(bt, lo);
+        while li >= 0 && bt.nodes[li].prev_leaf >= 0 {
+            let pl = bt.nodes[li].prev_leaf;
+            if bt.nodes[pl].n == 0 || bt.nodes[pl].keys[bt.nodes[pl].n - 1] >= lo { li = pl; }
+            else { break; }
+        }
+        while li >= 0 && out_keys.len < limit {
+            let nd = bt.nodes[li];
+            for i in 0..nd.n {
+                let k = nd.keys[i];
+                if k > hi { return; }
+                if k >= lo {
+                    out_keys.push(k);
+                    out_vals.push(nd.vals[i]);
+                    if out_keys.len >= limit { return; }
+                }
+            }
+            li = nd.next_leaf;
+        }
+    } else {
+        var li = bt16_find_leaf(bt, hi);
+        while li >= 0 && bt.nodes[li].next_leaf >= 0 {
+            let nl = bt.nodes[li].next_leaf;
+            if bt.nodes[nl].n == 0 || bt.nodes[nl].keys[0] <= hi { li = nl; }
+            else { break; }
+        }
+        while li >= 0 && out_keys.len < limit {
+            let nd = bt.nodes[li];
+            var i = nd.n - 1;
+            while i >= 0 {
+                let k = nd.keys[i];
+                if k < lo { return; }
+                if k <= hi {
+                    out_keys.push(k);
+                    out_vals.push(nd.vals[i]);
+                    if out_keys.len >= limit { return; }
+                }
+                i -= 1;
+            }
+            li = nd.prev_leaf;
+        }
+    }
+}
+
+// ---- Cold-Safe Reverse & Cursor Ordered Range Scans ----
+
+fn kv_scan_range_rev(kv: const GforkKV&, start_key: const u8[:], end_key: const u8[:],
+                     limit: i64, out_ents: i64[>..]&) {
+    out_ents.clear();
+    if !kv.cfg.ordered || limit <= 0 || kv.ord_dir_blk.len == 0 { return; }
+    var di = if end_key.len > 0 { kv_ord_find_dir(kv, end_key) } else { kv.ord_dir_blk.len - 1 };
+    while di >= 0 && out_ents.len < limit {
+        let bi = kv.ord_dir_blk[di];
+        let base = bi * ORD_LEAF_CAP;
+        var pos = kv.ord_leaf_len[bi] - 1;
+        while pos >= 0 && out_ents.len < limit {
+            let ei = kv.ord_leaf_ents[base + pos];
+            let ek = entry_key(kv, ei);
+            if start_key.len > 0 && bytes_cmp(ek, start_key) < 0 { return; }
+            if (end_key.len == 0 || bytes_cmp(ek, end_key) < 0) &&
+               !kv.ents[ei].tomb && !kv_is_expired(kv, kv.ents[ei]) {
+                out_ents.push(ei);
+            }
+            pos -= 1;
+        }
+        di -= 1;
+    }
+}
+
+// Cursor-paginated ordered scan over `[start_key, end_key)` resuming strictly after/before `cursor_key`,
+// automatically hydrating Cold values via `gfork_core::get` when `val_out` is populated!
+fn kv_scan_cursor<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                     start_key: const u8[:], end_key: const u8[:], cursor_key: const u8[:],
+                     limit: i64, reverse: bool,
+                     out_keys: u8[][>..]&, out_vals: u8[][>..]&) -> bool {
+    out_keys.clear();
+    out_vals.clear();
+    if !kv.cfg.ordered || limit <= 0 { return true; }
+    var ents: i64[>..] = [];
+    if !reverse {
+        let lo = if cursor_key.len > 0 && bytes_cmp(cursor_key, start_key) >= 0 { cursor_key } else { start_key };
+        kv_scan_range(kv, lo, end_key, limit + 1, ents);
+        for ei in ents {
+            if out_keys.len >= limit { break; }
+            let ek = entry_key(kv, ei);
+            if cursor_key.len > 0 && bytes_cmp(ek, cursor_key) <= 0 { continue; }
+            var vb: u8[>..] = [];
+            let found, ok = kv_get(kv, core, dev, s, ek, vb);
+            if !ok { return false; }
+            if !found { continue; }
+            var kb: u8[>..] = []; kb.append(ek);
+            out_keys.push(kb[..]);
+            out_vals.push(vb[..]);
+        }
+    } else {
+        let hi = if cursor_key.len > 0 && (end_key.len == 0 || bytes_cmp(cursor_key, end_key) < 0) { cursor_key } else { end_key };
+        kv_scan_range_rev(kv, start_key, hi, limit + 1, ents);
+        for ei in ents {
+            if out_keys.len >= limit { break; }
+            let ek = entry_key(kv, ei);
+            if cursor_key.len > 0 && bytes_cmp(ek, cursor_key) >= 0 { continue; }
+            var vb: u8[>..] = [];
+            let found, ok = kv_get(kv, core, dev, s, ek, vb);
+            if !ok { return false; }
+            if !found { continue; }
+            var kb: u8[>..] = []; kb.append(ek);
+            out_keys.push(kb[..]);
+            out_vals.push(vb[..]);
+        }
+    }
+    return true;
+}
+
+// ---- Point-Key `KvTx` OCC (`read_set` + `write_set` + `kv_cas` + monotonic `versionstamp`) ----
+
+struct KvTxRead {
+    k_off:    i64 = 0,
+    k_len:    i64 = 0,
+    read_lsn: u64 = 0, // 0 if key was absent/tomb/expired when read
+}
+
+root struct KvTx {
+    active:   bool           = false,
+    start_lsn: u64           = 0,
+    reads:    KvTxRead[>..]  = [],
+    w_ops:    KvBatchOp[>..] = [],
+    w_buf:    u8[>..]        = [],
+    read_buf: u8[>..]        = [],
+}
+
+fn kv_tx_begin(kv: const GforkKV&, tx: KvTx&) {
+    tx.active = true;
+    tx.start_lsn = kv.global_lsn;
+    tx.reads.clear();
+    tx.w_ops.clear();
+    tx.w_buf.clear();
+    tx.read_buf.clear();
+}
+
+fn kv_tx_abort(tx: KvTx&) {
+    tx.active = false;
+    tx.reads.clear();
+    tx.w_ops.clear();
+    tx.w_buf.clear();
+    tx.read_buf.clear();
+}
+
+fn kv_tx_get<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                tx: KvTx&, key: const u8[:], out: u8[>..]&) -> bool, bool {
+    out.clear();
+    if !tx.active { return false, false; }
+    // Read-your-own-writes from local `tx.w_ops` first!
+    var wi = tx.w_ops.len - 1;
+    while wi >= 0 {
+        let op = tx.w_ops[wi];
+        if tx.w_buf[op.key_off..op.key_off + op.key_len] == key {
+            if op.is_del { return false, true; }
+            out.append(tx.w_buf[op.val_off..op.val_off + op.val_len]);
+            return true, true;
+        }
+        wi -= 1;
+    }
+    let sl = kv_find_slot(kv, key, kv_hash64(key));
+    var r_lsn: u64 = 0;
+    if sl >= 0 {
+        let e = kv.ents[kv.tab_ent[sl]];
+        if !e.tomb && !kv_is_expired(kv, e) { r_lsn = e.lsn; }
+    }
+    let ko = tx.read_buf.len;
+    tx.read_buf.append(key);
+    tx.reads.push(KvTxRead { k_off: ko, k_len: key.len, read_lsn: r_lsn });
+    if r_lsn == 0 { return false, true; }
+    return kv_get(kv, core, dev, s, key, out);
+}
+
+fn kv_tx_put(tx: KvTx&, key: const u8[:], val: const u8[:]) -> bool {
+    if !tx.active { return false; }
+    let ko = tx.w_buf.len; tx.w_buf.append(key);
+    let vo = tx.w_buf.len; tx.w_buf.append(val);
+    tx.w_ops.push(KvBatchOp { is_del: false, key_off: ko, key_len: key.len, val_off: vo, val_len: val.len });
+    return true;
+}
+
+fn kv_tx_del(tx: KvTx&, key: const u8[:]) -> bool {
+    if !tx.active { return false; }
+    let ko = tx.w_buf.len; tx.w_buf.append(key);
+    tx.w_ops.push(KvBatchOp { is_del: true, key_off: ko, key_len: key.len, val_off: 0, val_len: 0 });
+    return true;
+}
+
+// Validates ALL `tx.reads` against live `ents[ei].lsn` (strict serializable OCC!) and commits `tx.w_ops`
+// atomically in ONE WAL batch, returning `(versionstamp, committed)`.
+fn kv_tx_commit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                   tx: KvTx&) -> u64, bool {
+    if !tx.active { return 0, false; }
+    // Validate every read key (abort on any concurrent modification or 2PC lock!).
+    for r in tx.reads {
+        let rk = tx.read_buf[r.k_off..r.k_off + r.k_len];
+        let sl = kv_find_slot(kv, rk, kv_hash64(rk));
+        var cur_lsn: u64 = 0;
+        if sl >= 0 {
+            let e = kv.ents[kv.tab_ent[sl]];
+            if e.prep_tx != 0 {
+                kv_tx_abort(tx);
+                kv.hdrs[0].tx_aborts += 1;
+                return 0, false;
+            }
+            if !e.tomb && !kv_is_expired(kv, e) { cur_lsn = e.lsn; }
+        }
+        if cur_lsn != r.read_lsn {
+            kv_tx_abort(tx);
+            kv.hdrs[0].tx_aborts += 1;
+            return 0, false;
+        }
+    }
+    if tx.w_ops.len == 0 {
+        kv_tx_abort(tx);
+        kv.versionstamp += 1;
+        kv.hdrs[0].tx_commits += 1;
+        return kv.versionstamp, true;
+    }
+    if tx.w_ops.len > gfork_core::WORKER_RING_CAP {
+        kv_tx_abort(tx);
+        kv.hdrs[0].tx_aborts += 1;
+        return 0, false;
+    }
+    let last_lsn, ok = kv_batch_commit_view(kv, core, dev, s, tx.w_buf[..], tx.w_ops[..]);
+    kv_tx_abort(tx);
+    if !ok {
+        kv.hdrs[0].tx_aborts += 1;
+        return 0, false;
+    }
+    kv.versionstamp = max(kv.versionstamp + 1, last_lsn);
+    kv.hdrs[0].tx_commits += 1;
+    return kv.versionstamp, true;
+}
+
+// Single-key atomic compare-and-swap (`has_expected == false` means insert-if-absent `NX`!).
+fn kv_cas<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+             key: const u8[:], expected: const u8[:], has_expected: bool,
+             new_val: const u8[:]) -> u64, bool {
+    var tx = KvTx {};
+    kv_tx_begin(kv, tx);
+    var cur: u8[>..] = [];
+    let found, ok_g = kv_tx_get(kv, core, dev, s, tx, key, cur);
+    if !ok_g { kv_tx_abort(tx); return 0, false; }
+    if has_expected {
+        if !found || cur[..] != expected { kv_tx_abort(tx); return 0, false; }
+    } else {
+        if found { kv_tx_abort(tx); return 0, false; }
+    }
+    let _ = kv_tx_put(tx, key, new_val);
+    return kv_tx_commit(kv, core, dev, s, tx);
+}
+
+pure fn parse_u64_dec(s: const u8[:]) -> u64, bool {
+    if s.len == 0 || s.len > 20 { return 0, false; }
+    var v: u64 = 0;
+    for b in s {
+        if b < '0' || b > '9' { return 0, false; }
+        let d = (b - '0') as u64;
+        if v > (0xFFFFFFFFFFFFFFFF - d) / 10 { return 0, false; }
+        v = v * 10 + d;
+    }
+    return v, true;
+}
+
+// Crash-recovery sweep: discovers ALL active `TX_TABLE_ID` `"_2pc/intent/"` entries across hot+cold
+// and resolves any in `TxStatus.Preparing` via `kv_tx_recover_staged`!
+fn kv_tx_recover_all_staged<D>(kv: GforkKV&, core: gfork_core::GforkCore&, coord: gfork_2pc::TwoPcCoordinator&,
+                               dev: D&, s: sim::Sim&, force_abort: bool = true) -> i64, bool {
+    var tx_ids: u64[>..] = [];
+    for n in core.hot_nodes {
+        if !n.active || n.deleted || n.table_id != TX_TABLE_ID || n.k_len <= 12 { continue; }
+        let k = core.kv_arena[n.k_off..n.k_off + n.k_len];
+        if !starts_with(k, "_2pc/intent/") { continue; }
+        let u, ok_p = parse_u64_dec(k[12..]);
+        if !ok_p || u == 0 { continue; }
+        var dup = false;
+        for ex in tx_ids { if ex == u { dup = true; break; } }
+        if !dup { tx_ids.push(u); }
+    }
+    var seg_raw: u8[>..] = [];
+    var recs: gfork_core::KvRec[>..] = [];
+    var seg_arena: u8[>..] = [];
+    for seg in core.cold_segs {
+        seg_raw.clear();
+        let r = gfork_core::bio_read(dev, s, seg.disk_off as! i64, seg.disk_len, seg_raw);
+        if r.status != storage_sim::IoStatus.Ok { return 0, false; }
+        if !gfork_core::decode_cold_segment(seg_raw[..], seg.digest, recs, seg_arena) { return 0, false; }
+        for rec in recs {
+            if rec.deleted || rec.table_id != TX_TABLE_ID || rec.k_len <= 12 { continue; }
+            let k = seg_arena[rec.k_off..rec.k_off + rec.k_len];
+            if !starts_with(k, "_2pc/intent/") { continue; }
+            let u, ok_p = parse_u64_dec(k[12..]);
+            if !ok_p || u == 0 { continue; }
+            var dup = false;
+            for ex in tx_ids { if ex == u { dup = true; break; } }
+            if !dup { tx_ids.push(u); }
+        }
+    }
+    var recovered: i64 = 0;
+    for tx_id in tx_ids {
+        var raw: u8[>..] = [];
+        let found, iok = gfork_core::get(core, dev, s, TX_TABLE_ID, str("_2pc/intent/", tx_id)[..], raw);
+        if !iok { return recovered, false; }
+        if !found { continue; }
+        let intent, dok = gfork_2pc::decode_intent(raw[..]);
+        if dok && intent.status == gfork_2pc::TxStatus.Preparing {
+            let _, rok = kv_tx_recover_staged(kv, core, coord, dev, s, tx_id, force_abort);
+            // Note: `force_abort == true` intentionally returns `rok == false` after aborting cleanly;
+            // re-read intent to confirm terminal transition (`Committed` or `Aborted`)!
+            let _ = rok;
+            var post_raw: u8[>..] = [];
+            let pf, piok = gfork_core::get(core, dev, s, TX_TABLE_ID, str("_2pc/intent/", tx_id)[..], post_raw);
+            if !piok || !pf { return recovered, false; }
+            let post_it, pdok = gfork_2pc::decode_intent(post_raw[..]);
+            if !pdok || post_it.status == gfork_2pc::TxStatus.Preparing { return recovered, false; }
+            recovered += 1;
+        }
+    }
+    return recovered, true;
+}
+
+// ---- Chunked `>4 MiB` Large-Object Support (`kv_put_large` / `kv_get_large`) ----
+const BLOB_MANIFEST_MAGIC: u32 = 0x424C4247; // "GBLB"
+const BLOB_MANIFEST_BYTES: i64 = 28;         // `[magic:4][gen:8][total_len:8][n_chunks:4][chunk_sz:4]`
+
+fn kv_put_large<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                   key: const u8[:], val: const u8[:], chunk_sz_in: i64 = 65536) -> u64, bool {
+    let wal_cap = gfork_core::effective_wal_cap(core);
+    let max_chunk = min(gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 128,
+                        max(4096, (wal_cap / 2) - 512));
+    let chunk_sz = clamp(chunk_sz_in, 1024, max_chunk);
+    // Always write the tagged 28 B `"GBLB"` manifest so arbitrary 28-byte user payloads starting with `"GBLB"` never collide!
+    let gen = kv.lamport_ts + 1;
+    let n_chunks = if val.len == 0 { 0 } else { (val.len + chunk_sz - 1) / chunk_sz };
+    let kh = blake3::hash(key);
+    var khex: u8[>..] = [];
+    blake3::to_hex(kh, khex);
+    for ci in 0..n_chunks {
+        let s0 = ci * chunk_sz;
+        let s1 = min(s0 + chunk_sz, val.len);
+        let ckey = str("_blob/", khex[..16], "/", gen, "/", ci);
+        let _, cok = kv_put(kv, core, dev, s, ckey[..], val[s0..s1]);
+        if !cok { return 0, false; }
+    }
+    // Atomic manifest commit under `key`: partial chunk writes are invisible until this succeeds!
+    var man: u8[28] = [0; 28];
+    binary::put_u32le(man[..], 0, BLOB_MANIFEST_MAGIC);
+    binary::put_u64le(man[..], 4, gen);
+    binary::put_u64le(man[..], 12, val.len as! u64);
+    binary::put_u32le(man[..], 20, n_chunks as! u32);
+    binary::put_u32le(man[..], 24, chunk_sz as! u32);
+    return kv_put(kv, core, dev, s, key, man[..]);
+}
+
+fn kv_get_large<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                   key: const u8[:], out: u8[>..]&) -> bool, bool {
+    out.clear();
+    var man: u8[>..] = [];
+    let found, ok = kv_get(kv, core, dev, s, key, man);
+    if !ok || !found { return false, ok; }
+    if man.len != BLOB_MANIFEST_BYTES || binary::u32le(man[..], 0) != BLOB_MANIFEST_MAGIC {
+        out.append(man[..]);
+        return true, true;
+    }
+    let gen = binary::u64le(man[..], 4);
+    let total_len = binary::u64le(man[..], 12) as! i64;
+    let n_chunks = binary::u32le(man[..], 20) as i64;
+    let chunk_sz = binary::u32le(man[..], 24) as i64;
+    if total_len < 0 || n_chunks < 0 || chunk_sz < 1024 || n_chunks > 1048576 { return false, false; }
+    let expect_chunks = if total_len == 0 { 0 } else { (total_len + chunk_sz - 1) / chunk_sz };
+    if n_chunks != expect_chunks { return false, false; }
+    let kh = blake3::hash(key);
+    var khex: u8[>..] = [];
+    blake3::to_hex(kh, khex);
+    var cbuf: u8[>..] = [];
+    for ci in 0..n_chunks {
+        let ckey = str("_blob/", khex[..16], "/", gen, "/", ci);
+        let cf, cok = kv_get(kv, core, dev, s, ckey[..], cbuf);
+        if !cok || !cf { out.clear(); return false, false; }
+        out.append(cbuf[..]);
+    }
+    if out.len != total_len { out.clear(); return false, false; }
+    return true, true;
 }

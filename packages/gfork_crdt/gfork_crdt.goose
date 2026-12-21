@@ -281,33 +281,214 @@ fn dk_replace_all<V>(k: DotKernel<V>&, replica: u16, val: V, delta_out: DotKerne
     return true;
 }
 
+// O(N log N) deterministic sort helper on `(replica, seq)` for `DotEntry<V>` slices.
+pure fn dot_lt(r1: u16, s1: u64, r2: u16, s2: u64) -> bool {
+    return r1 < r2 || (r1 == r2 && s1 < s2);
+}
+
+// Guaranteed O(N log N) worst-case iterative heapsort on `(replica, seq)` (0 heap allocations).
+fn dk_sort_entries<V>(a: DotEntry<V>[:]) {
+    let n = a.len;
+    if n <= 1 { return; }
+    var start = n / 2;
+    while start > 0 {
+        start -= 1;
+        var root = start;
+        loop {
+            let ch = root * 2 + 1;
+            if ch >= n { break; }
+            var sw = root;
+            if dot_lt(a[sw].replica, a[sw].seq, a[ch].replica, a[ch].seq) { sw = ch; }
+            if ch + 1 < n && dot_lt(a[sw].replica, a[sw].seq, a[ch + 1].replica, a[ch + 1].seq) { sw = ch + 1; }
+            if sw == root { break; }
+            let tmp = a[root]; a[root] = a[sw]; a[sw] = tmp;
+            root = sw;
+        }
+    }
+    var end = n - 1;
+    while end > 0 {
+        let tmp = a[end]; a[end] = a[0]; a[0] = tmp;
+        var root: i64 = 0;
+        loop {
+            let ch = root * 2 + 1;
+            if ch >= end { break; }
+            var sw = root;
+            if dot_lt(a[sw].replica, a[sw].seq, a[ch].replica, a[ch].seq) { sw = ch; }
+            if ch + 1 < end && dot_lt(a[sw].replica, a[sw].seq, a[ch + 1].replica, a[ch + 1].seq) { sw = ch + 1; }
+            if sw == root { break; }
+            let t2 = a[root]; a[root] = a[sw]; a[sw] = t2;
+            root = sw;
+        }
+        end -= 1;
+    }
+}
+
 // Exact Almeida-Shoker-Baquero δ-CRDT `DotKernel` join (fail-closed on untrusted/malformed `src`!).
+// Stage 43C: O(N log N) sorted-dot merge (eliminates O(N^2) duplicate check & `dk_has_dot` scans!).
 fn dk_join<V>(dst: DotKernel<V>&, src: const DotKernel<V>&) -> bool {
-    // Reject malformed untrusted `src` whose entries violate `dom(entries) ⊆ ctx` or carry duplicate dots!
-    for i in 0..src.entries.len {
-        let e = src.entries[i];
+    // Copy & sort `src.entries` on `(replica, seq)` so duplicate-dot validation is strictly O(N)!
+    var s_sorted: DotEntry<V>[>..] = [];
+    for e in src.entries {
         if !ctx_contains(src.ctx, e.replica, e.seq) { return false; }
-        for j in 0..i {
-            if src.entries[j].replica == e.replica && src.entries[j].seq == e.seq { return false; }
+        s_sorted.push(e);
+    }
+    dk_sort_entries(s_sorted[..]);
+    for i in 1..s_sorted.len {
+        if s_sorted[i].replica == s_sorted[i - 1].replica && s_sorted[i].seq == s_sorted[i - 1].seq {
+            return false;
         }
     }
     let orig_dst_ctx = dst.ctx;
     var next_ctx = dst.ctx;
     if !ctx_join(next_ctx, src.ctx) { return false; }
+
+    var d_sorted: DotEntry<V>[>..] = [];
+    for e in dst.entries { d_sorted.push(e); }
+    dk_sort_entries(d_sorted[..]);
+
+    // Linear two-pointer merge over `d_sorted` and `s_sorted`:
+    //   - Dot in BOTH: keep (idempotent)
+    //   - Dot only in `dst`: keep iff `!ctx_contains(src.ctx, d)`
+    //   - Dot only in `src`: keep iff `!ctx_contains(orig_dst_ctx, d)`
     var kept: DotEntry<V>[>..] = [];
-    for e in dst.entries {
-        if dk_has_dot(src, e.replica, e.seq) || !ctx_contains(src.ctx, e.replica, e.seq) {
-            kept.push(e);
+    var di: i64 = 0;
+    var si: i64 = 0;
+    while di < d_sorted.len && si < s_sorted.len {
+        let de = d_sorted[di];
+        let se = s_sorted[si];
+        if de.replica == se.replica && de.seq == se.seq {
+            kept.push(de);
+            di += 1;
+            si += 1;
+        } else if dot_lt(de.replica, de.seq, se.replica, se.seq) {
+            if !ctx_contains(src.ctx, de.replica, de.seq) { kept.push(de); }
+            di += 1;
+        } else {
+            if !ctx_contains(orig_dst_ctx, se.replica, se.seq) { kept.push(se); }
+            si += 1;
         }
     }
-    for e in src.entries {
-        if !ctx_contains(orig_dst_ctx, e.replica, e.seq) && !dk_has_dot(dst, e.replica, e.seq) {
-            kept.push(e);
-        }
+    while di < d_sorted.len {
+        let de = d_sorted[di];
+        if !ctx_contains(src.ctx, de.replica, de.seq) { kept.push(de); }
+        di += 1;
+    }
+    while si < s_sorted.len {
+        let se = s_sorted[si];
+        if !ctx_contains(orig_dst_ctx, se.replica, se.seq) { kept.push(se); }
+        si += 1;
     }
     dst.entries.clear();
     for e in kept { dst.entries.push(e); }
     dst.ctx = next_ctx;
+    return true;
+}
+
+// Stage 43C: Anti-entropy causal diff (`ctx_diff` & `dk_diff`).
+// O(MAX_REPLICAS * cloud_len + max_dots) DoS-safe missing-dot count & bounded sample (0 hangs even on vv=U64_MAX!).
+fn ctx_diff(local: const DotContext&, remote: const DotContext&,
+            missing_out: Dot[>..]&, max_dots: i64 = 256) -> i64 {
+    missing_out.clear();
+    let lim = ctx_limit(local);
+    let rlim = ctx_limit(remote);
+    let r_cl = if remote.cloud_len > 0 && remote.cloud_len <= MAX_CLOUD_DOTS { remote.cloud_len } else { 0 };
+    let l_cl = if local.cloud_len > 0 && local.cloud_len <= MAX_CLOUD_DOTS { local.cloud_len } else { 0 };
+    let cap_dots = if max_dots < 0 { 0 } else { max_dots };
+    var total_u: u64 = 0;
+    for r in 0..lim {
+        let lv = local.vv[r];
+        let rv = if r < rlim { remote.vv[r] } else { 0 };
+        if lv > rv {
+            // Count distinct remote cloud dots strictly inside `(rv, lv]` in O(remote.cloud_len)!
+            var in_cloud: u64 = 0;
+            for ci in 0..r_cl {
+                let d = remote.cloud[ci];
+                if d.replica == r && d.seq > rv && d.seq <= lv {
+                    var dup = false;
+                    for prev in 0..ci {
+                        if remote.cloud[prev].replica == d.replica && remote.cloud[prev].seq == d.seq {
+                            dup = true; break;
+                        }
+                    }
+                    if !dup { in_cloud += 1; }
+                }
+            }
+            let diff_r = (lv - rv) - in_cloud;
+            if total_u > U64_MAX - diff_r { total_u = U64_MAX; } else { total_u += diff_r; }
+            var sq = rv + 1;
+            while sq <= lv && missing_out.len < cap_dots {
+                if !ctx_contains(remote, r as! u16, sq) {
+                    missing_out.push(Dot { replica: r as! u16, seq: sq });
+                }
+                if sq == U64_MAX { break; }
+                sq += 1;
+            }
+        }
+    }
+    for i in 0..l_cl {
+        let d = local.cloud[i];
+        if !ctx_contains(remote, d.replica, d.seq) {
+            if total_u < U64_MAX { total_u += 1; }
+            if missing_out.len < cap_dots { missing_out.push(d); }
+        }
+    }
+    return if total_u > 9223372036854775807 { 9223372036854775807 } else { total_u as! i64 };
+}
+
+// Builds an exact anti-entropy δ-sync payload from `local` to a peer whose causal frontier is `remote_ctx`:
+// heals arbitrarily large (>64-packet-drop) gaps in ONE round-trip without overflowing `MAX_CLOUD_DOTS`.
+// Note: whenever `delta_out.ctx = local.ctx`, ALL live `local.entries` MUST accompany `local.ctx` so
+// `dk_join(remote, delta_out)` never misinterprets shared live entries as tombstones!
+fn dk_diff<V>(local: const DotKernel<V>&, remote_ctx: const DotContext&, delta_out: DotKernel<V>&) -> bool {
+    delta_out.entries.clear();
+    delta_out.ctx = DotContext {};
+    var any_change = false;
+    let lim = ctx_limit(local.ctx);
+    let rlim = ctx_limit(remote_ctx);
+    for r in 0..lim {
+        let rv = if r < rlim { remote_ctx.vv[r] } else { 0 };
+        if local.ctx.vv[r] > rv { any_change = true; break; }
+    }
+    if !any_change {
+        for i in 0..local.ctx.cloud_len {
+            let d = local.ctx.cloud[i];
+            if !ctx_contains(remote_ctx, d.replica, d.seq) { any_change = true; break; }
+        }
+    }
+    if !any_change {
+        for e in local.entries {
+            if !ctx_contains(remote_ctx, e.replica, e.seq) { any_change = true; break; }
+        }
+    }
+    if !any_change {
+        // Implicit tombstones: `local` has removed dots (`|local.ctx| > local.entries.len`) that `remote`
+        // may still keep live even when `local.ctx <= remote_ctx` — must still ship `local` for SEC!
+        var ctx_dots: u64 = 0;
+        for r in 0..lim {
+            let v = local.ctx.vv[r];
+            if ctx_dots > U64_MAX - v { ctx_dots = U64_MAX; break; }
+            ctx_dots += v;
+        }
+        let l_cl = if local.ctx.cloud_len > 0 && local.ctx.cloud_len <= MAX_CLOUD_DOTS { local.ctx.cloud_len } else { 0 };
+        for i in 0..l_cl {
+            let d = local.ctx.cloud[i];
+            let r = d.replica as i64;
+            let vv_r = if r >= 0 && r < lim { local.ctx.vv[r] } else { 0 };
+            if d.seq > vv_r {
+                var dup = false;
+                for prev in 0..i {
+                    if local.ctx.cloud[prev].replica == d.replica && local.ctx.cloud[prev].seq == d.seq {
+                        dup = true; break;
+                    }
+                }
+                if !dup && ctx_dots < U64_MAX { ctx_dots += 1; }
+            }
+        }
+        if ctx_dots > (local.entries.len as! u64) { any_change = true; }
+    }
+    if !any_change { return false; }
+    delta_out.ctx = local.ctx;
+    for e in local.entries { delta_out.entries.push(e); }
     return true;
 }
 
@@ -775,6 +956,240 @@ fn decode_gcounter_delta(raw: const u8[:], pos: i64&, out: GCounter&) -> bool {
     out = tmp;
     pos = p;
     return true;
+}
+
+// ---- Stage 43C: Complete Canonical Non-Malleable Wire Codecs for ALL 8 δ-CRDT Types ----
+
+pure fn zigzag_enc64(v: i64) -> u64 {
+    let uv = v as! u64;
+    let sign = (v >> 63) as! u64;
+    return (uv << 1) ^ sign;
+}
+
+pure fn zigzag_dec64(u: u64) -> i64 {
+    return (if (u & 1) != 0 { ~(u >> 1) } else { u >> 1 }) as! i64;
+}
+
+fn write_sleb64_canon(out: u8[>..]&, v: i64) {
+    binary::write_uleb128(out, zigzag_enc64(v));
+}
+
+fn read_sleb64_canon(raw: const u8[:], at: i64) -> i64, i64, bool {
+    let u, n, ok = read_uleb128_canon(raw, at);
+    if !ok { return 0, 0, false; }
+    return zigzag_dec64(u), n, true;
+}
+
+fn encode_pncounter_delta(c: const PNCounter&, out: u8[>..]&) {
+    encode_gcounter_delta(c.p, out);
+    encode_gcounter_delta(c.n, out);
+}
+
+fn decode_pncounter_delta(raw: const u8[:], pos: i64&, out: PNCounter&) -> bool {
+    var p = pos;
+    var tmp = PNCounter {};
+    if !decode_gcounter_delta(raw, p, tmp.p) { return false; }
+    if !decode_gcounter_delta(raw, p, tmp.n) { return false; }
+    out = tmp;
+    pos = p;
+    return true;
+}
+
+fn encode_lww_i64(r: const LWWReg<i64>&, out: u8[>..]&) {
+    binary::write_uleb128(out, r.hlc);
+    binary::write_uleb128(out, r.replica);
+    write_sleb64_canon(out, r.val);
+}
+
+fn decode_lww_i64(raw: const u8[:], pos: i64&, out: LWWReg<i64>&) -> bool {
+    var p = pos;
+    let h, n0, ok0 = read_uleb128_canon(raw, p);
+    if !ok0 { return false; }
+    p += n0;
+    let rep, n1, ok1 = read_uleb128_canon(raw, p);
+    if !ok1 || rep > 0xFFFF { return false; }
+    p += n1;
+    let v, n2, ok2 = read_sleb64_canon(raw, p);
+    if !ok2 { return false; }
+    p += n2;
+    out = LWWReg<i64> { val: v, hlc: h, replica: rep as! u16 };
+    pos = p;
+    return true;
+}
+
+fn encode_dk_i64(dk: const DotKernel<i64>&, out: u8[>..]&) {
+    encode_dot_context(dk.ctx, out);
+    var sorted: DotEntry<i64>[>..] = [];
+    for e in dk.entries { sorted.push(e); }
+    dk_sort_entries(sorted[..]);
+    binary::write_uleb128(out, sorted.len as! u64);
+    for e in sorted {
+        binary::write_uleb128(out, e.replica);
+        binary::write_uleb128(out, e.seq);
+        write_sleb64_canon(out, e.val);
+    }
+}
+
+fn decode_dk_i64(raw: const u8[:], pos: i64&, out: DotKernel<i64>&) -> bool {
+    var p = pos;
+    var tmp = DotKernel<i64> {};
+    if !decode_dot_context(raw, p, tmp.ctx) { return false; }
+    let cnt, n0, ok0 = read_uleb128_canon(raw, p);
+    if !ok0 || cnt > 65536 { return false; }
+    p += n0;
+    var prev_r: i64 = -1;
+    var prev_s: u64 = 0;
+    var i: u64 = 0;
+    while i < cnt {
+        let r, nr, okr = read_uleb128_canon(raw, p);
+        if !okr || r >= (ctx_limit(tmp.ctx) as! u64) { return false; }
+        p += nr;
+        let sq, ns, oks = read_uleb128_canon(raw, p);
+        if !oks || sq == 0 { return false; }
+        p += ns;
+        let ri = r as! i64;
+        if ri < prev_r || (ri == prev_r && sq <= prev_s) { return false; }
+        if !ctx_contains(tmp.ctx, r as! u16, sq) { return false; }
+        let v, nv, okv = read_sleb64_canon(raw, p);
+        if !okv { return false; }
+        p += nv;
+        prev_r = ri;
+        prev_s = sq;
+        tmp.entries.push(DotEntry<i64> { replica: r as! u16, seq: sq, val: v });
+        i += 1;
+    }
+    out.ctx = tmp.ctx;
+    out.entries.clear();
+    for e in tmp.entries { out.entries.push(e); }
+    pos = p;
+    return true;
+}
+
+fn encode_mvreg_i64(r: const MVReg<i64>&, out: u8[>..]&) { encode_dk_i64(r.dk, out); }
+fn decode_mvreg_i64(raw: const u8[:], pos: i64&, out: MVReg<i64>&) -> bool { return decode_dk_i64(raw, pos, out.dk); }
+
+fn encode_awset_i64(s: const AWSet<i64>&, out: u8[>..]&) { encode_dk_i64(s.dk, out); }
+fn decode_awset_i64(raw: const u8[:], pos: i64&, out: AWSet<i64>&) -> bool { return decode_dk_i64(raw, pos, out.dk); }
+
+fn encode_dk_flag(dk: const DotKernel<u8>&, out: u8[>..]&) {
+    encode_dot_context(dk.ctx, out);
+    var sorted: DotEntry<u8>[>..] = [];
+    for e in dk.entries { sorted.push(e); }
+    dk_sort_entries(sorted[..]);
+    binary::write_uleb128(out, sorted.len as! u64);
+    for e in sorted {
+        binary::write_uleb128(out, e.replica);
+        binary::write_uleb128(out, e.seq);
+    }
+}
+
+fn decode_dk_flag(raw: const u8[:], pos: i64&, out: DotKernel<u8>&) -> bool {
+    var p = pos;
+    var tmp = DotKernel<u8> {};
+    if !decode_dot_context(raw, p, tmp.ctx) { return false; }
+    let cnt, n0, ok0 = read_uleb128_canon(raw, p);
+    if !ok0 || cnt > 65536 { return false; }
+    p += n0;
+    var prev_r: i64 = -1;
+    var prev_s: u64 = 0;
+    var i: u64 = 0;
+    while i < cnt {
+        let r, nr, okr = read_uleb128_canon(raw, p);
+        if !okr || r >= (ctx_limit(tmp.ctx) as! u64) { return false; }
+        p += nr;
+        let sq, ns, oks = read_uleb128_canon(raw, p);
+        if !oks || sq == 0 { return false; }
+        p += ns;
+        let ri = r as! i64;
+        if ri < prev_r || (ri == prev_r && sq <= prev_s) { return false; }
+        if !ctx_contains(tmp.ctx, r as! u16, sq) { return false; }
+        prev_r = ri;
+        prev_s = sq;
+        tmp.entries.push(DotEntry<u8> { replica: r as! u16, seq: sq, val: 1 });
+        i += 1;
+    }
+    out.ctx = tmp.ctx;
+    out.entries.clear();
+    for e in tmp.entries { out.entries.push(e); }
+    pos = p;
+    return true;
+}
+
+fn encode_ewflag(f: const EWFlag&, out: u8[>..]&) { encode_dk_flag(f.dk, out); }
+fn decode_ewflag(raw: const u8[:], pos: i64&, out: EWFlag&) -> bool { return decode_dk_flag(raw, pos, out.dk); }
+
+fn encode_dwflag(f: const DWFlag&, out: u8[>..]&) { encode_dk_flag(f.dk, out); }
+fn decode_dwflag(raw: const u8[:], pos: i64&, out: DWFlag&) -> bool { return decode_dk_flag(raw, pos, out.dk); }
+
+fn encode_awmap_i64(m: const AWMap<i64, i64>&, out: u8[>..]&) {
+    encode_dot_context(m.dk.ctx, out);
+    var sorted: DotEntry<AWMapKV<i64, i64>>[>..] = [];
+    for e in m.dk.entries { sorted.push(e); }
+    dk_sort_entries(sorted[..]);
+    binary::write_uleb128(out, sorted.len as! u64);
+    for e in sorted {
+        binary::write_uleb128(out, e.replica);
+        binary::write_uleb128(out, e.seq);
+        write_sleb64_canon(out, e.val.key);
+        write_sleb64_canon(out, e.val.val);
+    }
+}
+
+fn decode_awmap_i64(raw: const u8[:], pos: i64&, out: AWMap<i64, i64>&) -> bool {
+    var p = pos;
+    var tmp = AWMap<i64, i64> {};
+    if !decode_dot_context(raw, p, tmp.dk.ctx) { return false; }
+    let cnt, n0, ok0 = read_uleb128_canon(raw, p);
+    if !ok0 || cnt > 65536 { return false; }
+    p += n0;
+    var prev_r: i64 = -1;
+    var prev_s: u64 = 0;
+    var i: u64 = 0;
+    while i < cnt {
+        let r, nr, okr = read_uleb128_canon(raw, p);
+        if !okr || r >= (ctx_limit(tmp.dk.ctx) as! u64) { return false; }
+        p += nr;
+        let sq, ns, oks = read_uleb128_canon(raw, p);
+        if !oks || sq == 0 { return false; }
+        p += ns;
+        let ri = r as! i64;
+        if ri < prev_r || (ri == prev_r && sq <= prev_s) { return false; }
+        if !ctx_contains(tmp.dk.ctx, r as! u16, sq) { return false; }
+        let k, nk, okk = read_sleb64_canon(raw, p);
+        if !okk { return false; }
+        p += nk;
+        let v, nv, okv = read_sleb64_canon(raw, p);
+        if !okv { return false; }
+        p += nv;
+        prev_r = ri;
+        prev_s = sq;
+        tmp.dk.entries.push(DotEntry<AWMapKV<i64, i64>> {
+            replica: r as! u16, seq: sq, val: AWMapKV<i64, i64> { key: k, val: v },
+        });
+        i += 1;
+    }
+    out.dk.ctx = tmp.dk.ctx;
+    out.dk.entries.clear();
+    for e in tmp.dk.entries { out.dk.entries.push(e); }
+    pos = p;
+    return true;
+}
+
+// Convenience anti-entropy diff wrappers for every dot-based CRDT.
+fn mvreg_diff<T>(local: const MVReg<T>&, remote: const MVReg<T>&, delta_out: MVReg<T>&) -> bool {
+    return dk_diff(local.dk, remote.dk.ctx, delta_out.dk);
+}
+fn awset_diff<K>(local: const AWSet<K>&, remote: const AWSet<K>&, delta_out: AWSet<K>&) -> bool {
+    return dk_diff(local.dk, remote.dk.ctx, delta_out.dk);
+}
+fn ewflag_diff(local: const EWFlag&, remote: const EWFlag&, delta_out: EWFlag&) -> bool {
+    return dk_diff(local.dk, remote.dk.ctx, delta_out.dk);
+}
+fn dwflag_diff(local: const DWFlag&, remote: const DWFlag&, delta_out: DWFlag&) -> bool {
+    return dk_diff(local.dk, remote.dk.ctx, delta_out.dk);
+}
+fn awmap_diff<K, V>(local: const AWMap<K, V>&, remote: const AWMap<K, V>&, delta_out: AWMap<K, V>&) -> bool {
+    return dk_diff(local.dk, remote.dk.ctx, delta_out.dk);
 }
 
 // `#bits`-framed δ-CRDT delta-group envelope: `[magic:u16le("CR")][kind:u8][flags:u8][epoch:u32le][plen:u32le][body]`.

@@ -12,7 +12,7 @@
 //   - Native `@spec::model("gfork_ledger")` finite-state formal model + `TEMP_LEADSTO` liveness
 namespace gfork_ledger;
 
-import std, os, sim, binary, blake3, ilp, storage_sim, gfork_core, merkle_log, spec, gfork_cluster.s3_dr;
+import std, os, sim, binary, blake3, bits, ilp, storage_sim, gfork_core, merkle_log, spec, gfork_cluster.s3_dr;
 
 // ============================================================================
 // 1. Constants, Flag Bitmasks, Error Codes, & Exact 128 B `#align(64)` ABI
@@ -23,22 +23,30 @@ const MAX_TABLE_RECORDS: i64 = 536870912; // 2^29 cap preventing `i32` slot inde
 const LEDGER_TABLE_ID:   u8  = 40;
 const BATCH_TAG_ACCTS:   u8  = 1;
 const BATCH_TAG_XFRS:    u8  = 2;
-const BATCH_TAG_CKPT:    u8  = 3; // Account-balance + active-pending-transfer checkpoint frame
-const CKPT_WIRE_HDR:     i64 = 37; // [tag=3:1][ckpt_lsn:8][last_ts:8][batches_ok:8][n_accts:4][n_pend:4][crc32c:4]
-const U64_MAX:           u64 = 18446744073709551615;
+const BATCH_TAG_CKPT:      u8  = 3; // Account-balance + active-pending-transfer checkpoint frame
+const BATCH_TAG_CKPT_PART: u8  = 4; // Stage 43C: Multi-frame account checkpoint (`>32k` accounts!)
+const CKPT_WIRE_HDR:       i64 = 37; // [tag=3:1][ckpt_lsn:8][last_ts:8][batches_ok:8][n_accts:4][n_pend:4][crc32c:4]
+const CKPT_PART_HDR:       i64 = 53; // [tag=4:1][ckpt_id:8][part:4][n_parts:4][ckpt_lsn:8][last_ts:8][batches_ok:8][n_accts:4][n_pend:4][crc32c:4]
+const U64_MAX:             u64 = 18446744073709551615;
 
 // Account flags (canonical TigerBeetle bit positions; fail-closed on unimplemented bits!)
 const ACCT_FLAG_LINKED:                         u16 = 1;
 const ACCT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS: u16 = 2;
 const ACCT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS: u16 = 4;
-const ACCT_FLAGS_VALID_MASK:                    u16 = 7;
+const ACCT_FLAG_HISTORY:                        u16 = 8;  // Stage 43C: record balance history snapshot per transfer
+const ACCT_FLAG_CLOSED:                         u16 = 32; // Stage 43C: closed account rejects all further transfers
+const ACCT_FLAGS_VALID_MASK:                    u16 = 1 | 2 | 4 | 8 | 32;
 
 // Transfer flags (canonical TigerBeetle bit positions; fail-closed on unimplemented bits!)
 const XFR_FLAG_LINKED:                 u16 = 1;
 const XFR_FLAG_PENDING:                u16 = 2;
 const XFR_FLAG_POST_PENDING_TRANSFER:  u16 = 4;
 const XFR_FLAG_VOID_PENDING_TRANSFER:  u16 = 8;
-const XFR_FLAGS_VALID_MASK:            u16 = 15;
+const XFR_FLAG_BALANCING_DEBIT:        u16 = 16;  // Stage 43C: clamp amount to debit account's available credit
+const XFR_FLAG_BALANCING_CREDIT:       u16 = 32;  // Stage 43C: clamp amount to credit account's available debit
+const XFR_FLAG_CLOSING_DEBIT:          u16 = 64;  // Stage 43C: close debit account atomically on commit
+const XFR_FLAG_CLOSING_CREDIT:         u16 = 128; // Stage 43C: close credit account atomically on commit
+const XFR_FLAGS_VALID_MASK:            u16 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128;
 
 // Transfer lifecycle states
 const XFR_ST_POSTED:          u8 = 1;
@@ -126,6 +134,7 @@ enum LedgerErr {
     ExceedsPendingTransferAmount,
     TimeoutReservedForPendingTransfer,
     TableFull,
+    AccountClosed,
 }
 
 struct BatchResult {
@@ -252,6 +261,32 @@ pure fn u256_eq(a: U256, b: U256) -> bool {
            u128_le(u128_add(nc_post, nc_pend), d_post);
 }
 
+// Proof 6 (Stage 43C): `XFR_FLAG_BALANCING_DEBIT` clamped transfer preserves `debits_posted + debits_pending <= credits_posted`!
+#cold
+pure fn z3_prove_balancing_debit_cap_sound(d_post: U128, d_pend: U128, c_post: U128, req_amt: U128) -> bool
+    requires u128_le(d_post, u128_add(d_post, d_pend)) &&
+             u128_le(u128_add(d_post, d_pend), c_post)
+    ensures result {
+    let used = u128_add(d_post, d_pend);
+    let avail = u128_sub(c_post, used);
+    let eff = if u128_lt(avail, req_amt) { avail } else { req_amt };
+    let nd = u128_add(d_post, eff);
+    return u128_le(d_post, nd) && u128_le(nd, u128_add(nd, d_pend)) && u128_le(u128_add(nd, d_pend), c_post);
+}
+
+// Proof 7 (Stage 43C): `XFR_FLAG_BALANCING_CREDIT` clamped transfer preserves `credits_posted + credits_pending <= debits_posted`!
+#cold
+pure fn z3_prove_balancing_credit_cap_sound(c_post: U128, c_pend: U128, d_post: U128, req_amt: U128) -> bool
+    requires u128_le(c_post, u128_add(c_post, c_pend)) &&
+             u128_le(u128_add(c_post, c_pend), d_post)
+    ensures result {
+    let used = u128_add(c_post, c_pend);
+    let avail = u128_sub(d_post, used);
+    let eff = if u128_lt(avail, req_amt) { avail } else { req_amt };
+    let nc = u128_add(c_post, eff);
+    return u128_le(c_post, nc) && u128_le(nc, u128_add(nc, c_pend)) && u128_le(u128_add(nc, c_pend), d_post);
+}
+
 // ============================================================================
 // 4. Boot-Allocated Ledger Engine, Min-Heap Expiry & Atomic Undo Stack
 // ============================================================================
@@ -264,12 +299,22 @@ const UNDO_XFR_STATE:     u8 = 4;
 struct UndoEntry {
     kind:        u8   = 0,
     prev_state:  u8   = 0,
+    prev_flags:  u16  = 0,
     slot_idx:    i32  = -1,
     ht_slot:     i32  = -1,
     prev_dp:     U128 = U128 { lo: 0, hi: 0 },
     prev_dpost:  U128 = U128 { lo: 0, hi: 0 },
     prev_cp:     U128 = U128 { lo: 0, hi: 0 },
     prev_cpost:  U128 = U128 { lo: 0, hi: 0 },
+}
+
+struct AccountBalanceHist {
+    account_id:      U128 = U128 { lo: 0, hi: 0 },
+    debits_pending:  U128 = U128 { lo: 0, hi: 0 },
+    debits_posted:   U128 = U128 { lo: 0, hi: 0 },
+    credits_pending: U128 = U128 { lo: 0, hi: 0 },
+    credits_posted:  U128 = U128 { lo: 0, hi: 0 },
+    timestamp:       u64  = 0,
 }
 
 struct ExpiryNode {
@@ -292,9 +337,14 @@ root struct LedgerEngine {
     wal_buf:       u8[>..]           = [], // boot-allocated reusable WAL batch serialization buffer
     last_ts:       u64               = 0,
     // Metrics
-    batches_ok:    u64               = 0,
-    expired_count: u64               = 0,
-    rollbacks:     u64               = 0,
+    batches_ok:       u64                    = 0,
+    expired_count:    u64                    = 0,
+    rollbacks:        u64                    = 0,
+    // Stage 43C: Balance history (`ACCT_FLAG_HISTORY`) & flat-slab `bits::BinaryFuse16` Cold `xfr_ht` (18 bits/key, 0 raw keys)!
+    bal_history:      AccountBalanceHist[>..]    = [],
+    cold_xfr_descs:   bits::BinaryFuseDesc[>..]  = [],
+    cold_xfr_fp:      u16[>..]                   = [],
+    cold_xfr_evicted: i64                        = 0,
 }
 
 pure fn next_pow2(n: i64) -> i64 {
@@ -337,6 +387,10 @@ fn ledger_init(eng: LedgerEngine&, max_accounts: i64 = 65536, max_transfers: i64
     eng.batches_ok = 0;
     eng.expired_count = 0;
     eng.rollbacks = 0;
+    eng.bal_history.clear();
+    eng.cold_xfr_descs.clear();
+    eng.cold_xfr_fp.clear();
+    eng.cold_xfr_evicted = 0;
 }
 
 // Finds account index (`>= 0`) and hash-table slot (`sl`), or `(-1, empty_ht_slot)` if absent.
@@ -444,6 +498,10 @@ fn rollback_undo_to(eng: LedgerEngine&, mark: i64) {
             eng.accounts[ai].debits_posted = u.prev_dpost;
             eng.accounts[ai].credits_pending = u.prev_cp;
             eng.accounts[ai].credits_posted = u.prev_cpost;
+            eng.accounts[ai].flags = u.prev_flags;
+            while u.ht_slot >= 0 && eng.bal_history.len > u.ht_slot {
+                let _ = eng.bal_history.pop();
+            }
         } else if u.kind == UNDO_XFR_STATE {
             eng.xfr_states[u.slot_idx as i64] = u.prev_state;
         } else if u.kind == UNDO_XFR_INSERT {
@@ -462,13 +520,29 @@ fn push_acct_bal_undo(eng: LedgerEngine&, ai: i32) {
     let a = eng.accounts[ai];
     eng.undo_stack.push(UndoEntry {
         kind:       UNDO_ACCT_BAL,
+        prev_flags: a.flags,
         slot_idx:   ai,
+        ht_slot:    eng.bal_history.len as! i32,
         prev_dp:    a.debits_pending,
         prev_dpost: a.debits_posted,
         prev_cp:    a.credits_pending,
         prev_cpost: a.credits_posted,
         ..
     });
+}
+
+fn record_acct_history(eng: LedgerEngine&, ai: i32, ts: u64) {
+    let a = eng.accounts[ai];
+    if (a.flags & ACCT_FLAG_HISTORY) != 0 {
+        eng.bal_history.push(AccountBalanceHist {
+            account_id:      a.id,
+            debits_pending:  a.debits_pending,
+            debits_posted:   a.debits_posted,
+            credits_pending: a.credits_pending,
+            credits_posted:  a.credits_posted,
+            timestamp:       ts,
+        });
+    }
 }
 
 // ============================================================================
@@ -649,14 +723,17 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
     let is_pend = (xfr_in.flags & XFR_FLAG_PENDING) != 0;
     let is_post = (xfr_in.flags & XFR_FLAG_POST_PENDING_TRANSFER) != 0;
     let is_void = (xfr_in.flags & XFR_FLAG_VOID_PENDING_TRANSFER) != 0;
-    if (is_pend && (is_post || is_void)) || (is_post && is_void) {
+    let is_bal = (xfr_in.flags & (XFR_FLAG_BALANCING_DEBIT | XFR_FLAG_BALANCING_CREDIT)) != 0;
+    let is_close = (xfr_in.flags & (XFR_FLAG_CLOSING_DEBIT | XFR_FLAG_CLOSING_CREDIT)) != 0;
+    if (is_pend && (is_post || is_void)) || (is_post && is_void) ||
+       (is_bal && (is_post || is_void)) || (is_close && (is_pend || is_void)) {
         return LedgerErr.FlagsAreMutuallyExclusive;
     }
     if xfr_in.timeout > 0 && !is_pend { return LedgerErr.TimeoutReservedForPendingTransfer; }
     if (is_post || is_void) && u128_is_zero(xfr_in.pending_id) { return LedgerErr.PendingIdMustNotBeZero; }
     if !is_post && !is_void && !u128_is_zero(xfr_in.pending_id) { return LedgerErr.PendingIdMustBeZero; }
 
-    // Idempotency check on transfer ID
+    // Idempotency check on transfer ID (hot RAM + fail-closed Cold BinaryFuse16 guard against double-spend!)
     let ex_xi, xht_sl = xfr_lookup(eng, xfr_in.id);
     if ex_xi >= 0 {
         if (eng.transfers[ex_xi].flags & (~XFR_FLAG_LINKED)) != (xfr_in.flags & (~XFR_FLAG_LINKED)) {
@@ -665,6 +742,9 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
         if !xfr_matches_idempotent(eng, eng.transfers[ex_xi], xfr_in) {
             return LedgerErr.ExistsWithDifferentFields;
         }
+        return LedgerErr.Exists;
+    }
+    if ledger_xfr_may_exist_cold(eng, xfr_in.id) {
         return LedgerErr.Exists;
     }
     if eng.transfers.len >= eng.max_transfers || xht_sl < 0 { return LedgerErr.TableFull; }
@@ -691,6 +771,9 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
         let ci, _ = acct_lookup(eng, pt.credit_account_id);
         if di < 0 { return LedgerErr.DebitAccountNotFound; }
         if ci < 0 { return LedgerErr.CreditAccountNotFound; }
+        if (eng.accounts[di].flags & ACCT_FLAG_CLOSED) != 0 || (eng.accounts[ci].flags & ACCT_FLAG_CLOSED) != 0 {
+            return LedgerErr.AccountClosed;
+        }
 
         // Exact TigerBeetle POST_PENDING amount rules:
         //   - VOID_PENDING => post_amt = 0, full pending released
@@ -739,6 +822,12 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
         }
         eng.accounts[di] = cand_d;
         eng.accounts[ci] = cand_c;
+        if is_post {
+            if (xfr_in.flags & XFR_FLAG_CLOSING_DEBIT) != 0 { eng.accounts[di].flags |= ACCT_FLAG_CLOSED; }
+            if (xfr_in.flags & XFR_FLAG_CLOSING_CREDIT) != 0 { eng.accounts[ci].flags |= ACCT_FLAG_CLOSED; }
+        }
+        record_acct_history(eng, di, ts);
+        record_acct_history(eng, ci, ts);
         eng.xfr_states[p_xi] = if is_post { XFR_ST_PENDING_POSTED } else { XFR_ST_PENDING_VOIDED };
 
         var stored = xfr_in;
@@ -777,21 +866,39 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
 
     let d_flags = eng.accounts[di].flags;
     let c_flags = eng.accounts[ci].flags;
+    if (d_flags & ACCT_FLAG_CLOSED) != 0 || (c_flags & ACCT_FLAG_CLOSED) != 0 {
+        return LedgerErr.AccountClosed;
+    }
+    var eff_amt = xfr_in.amount;
+    if (xfr_in.flags & XFR_FLAG_BALANCING_DEBIT) != 0 {
+        let d_used, ok_du = u128_add_checked(eng.accounts[di].debits_posted, eng.accounts[di].debits_pending);
+        let d_avail = if ok_du && u128_le(d_used, eng.accounts[di].credits_posted) {
+            u128_sub(eng.accounts[di].credits_posted, d_used)
+        } else { u128_zero() };
+        if u128_lt(d_avail, eff_amt) { eff_amt = d_avail; }
+    }
+    if (xfr_in.flags & XFR_FLAG_BALANCING_CREDIT) != 0 {
+        let c_used, ok_cu = u128_add_checked(eng.accounts[ci].credits_posted, eng.accounts[ci].credits_pending);
+        let c_avail = if ok_cu && u128_le(c_used, eng.accounts[ci].debits_posted) {
+            u128_sub(eng.accounts[ci].debits_posted, c_used)
+        } else { u128_zero() };
+        if u128_lt(c_avail, eff_amt) { eff_amt = c_avail; }
+    }
     var nd_post = eng.accounts[di].debits_posted;
     var nd_pend = eng.accounts[di].debits_pending;
     var nc_post = eng.accounts[ci].credits_posted;
     var nc_pend = eng.accounts[ci].credits_pending;
     if is_pend {
-        let nd, ok_d = u128_add_checked(nd_pend, xfr_in.amount);
+        let nd, ok_d = u128_add_checked(nd_pend, eff_amt);
         if !ok_d { return LedgerErr.OverflowDebitsPending; }
-        let nc, ok_c = u128_add_checked(nc_pend, xfr_in.amount);
+        let nc, ok_c = u128_add_checked(nc_pend, eff_amt);
         if !ok_c { return LedgerErr.OverflowCreditsPending; }
         nd_pend = nd;
         nc_pend = nc;
     } else {
-        let nd, ok_d = u128_add_checked(nd_post, xfr_in.amount);
+        let nd, ok_d = u128_add_checked(nd_post, eff_amt);
         if !ok_d { return LedgerErr.OverflowDebitsPosted; }
-        let nc, ok_c = u128_add_checked(nc_post, xfr_in.amount);
+        let nc, ok_c = u128_add_checked(nc_post, eff_amt);
         if !ok_c { return LedgerErr.OverflowCreditsPosted; }
         nd_post = nd;
         nc_post = nc;
@@ -813,8 +920,13 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
         eng.accounts[di].debits_posted = nd_post;
         eng.accounts[ci].credits_posted = nc_post;
     }
+    if (xfr_in.flags & XFR_FLAG_CLOSING_DEBIT) != 0 { eng.accounts[di].flags |= ACCT_FLAG_CLOSED; }
+    if (xfr_in.flags & XFR_FLAG_CLOSING_CREDIT) != 0 { eng.accounts[ci].flags |= ACCT_FLAG_CLOSED; }
+    record_acct_history(eng, di, ts);
+    record_acct_history(eng, ci, ts);
 
     var stored = xfr_in;
+    stored.amount = eff_amt;
     stored.timestamp = ts;
     let idx = eng.transfers.len as! i32;
     eng.transfers.push(stored);
@@ -1658,4 +1770,360 @@ fn verify_model(rep: spec::VerifyReport&) -> bool {
     let opts = spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: true, .. };
     spec::verify_exact<LedgerModel>(inits[..], actions[..], invs[..], wits[..], temps[..], opts, rep);
     return rep.ok;
+}
+
+// ============================================================================
+// Stage 43C: Multi-Frame Account Checkpoints (`>32k` Accounts!), BinaryFuse16
+// Cold `xfr_ht` (`>10M` Historical Transfers), & Indexed Account/Ledger Queries
+// ============================================================================
+
+// Evicts older non-pending transfers out of RAM `xfr_ht` into an immutable flat-slab `bits::BinaryFuse16`
+// (`18 bits/key`, `0.0015%` FPR, `0` FN, `0` raw `u64` key retention!), keeping `keep_recent` + ALL pending transfers.
+// Fail-closed: if `bf16_append_slab` fails, leaves `eng.transfers` & `xfr_ht` completely untouched!
+fn ledger_evict_cold_xfrs(eng: LedgerEngine&, keep_recent: i64 = 1024) -> i64 {
+    let n = eng.transfers.len;
+    if n <= keep_recent { return 0; }
+    let cutoff = n - keep_recent;
+    var kept_x: Transfer[>..] = [];
+    var kept_s: u8[>..] = [];
+    var evict_khs: u64[>..] = [];
+    for i in 0..n {
+        let is_pend = i < eng.xfr_states.len && eng.xfr_states[i] == XFR_ST_PENDING;
+        if i < cutoff && !is_pend {
+            evict_khs.push(hash_u128(eng.transfers[i].id));
+        } else {
+            kept_x.push(eng.transfers[i]);
+            kept_s.push(eng.xfr_states[i]);
+        }
+    }
+    if evict_khs.len == 0 { return 0; }
+    if !bits::bf16_append_slab(evict_khs[..], eng.cold_xfr_descs, eng.cold_xfr_fp) {
+        return 0;
+    }
+    eng.transfers.clear();
+    eng.xfr_states.clear();
+    for i in 0..eng.xfr_ht.len { eng.xfr_ht[i] = 0; }
+    eng.exp_heap.clear();
+    for i in 0..kept_x.len {
+        let xf = kept_x[i];
+        let st = kept_s[i];
+        let _, sl = xfr_lookup(eng, xf.id);
+        let idx = eng.transfers.len as! i32;
+        eng.transfers.push(xf);
+        eng.xfr_states.push(st);
+        if sl >= 0 { eng.xfr_ht[sl as i64] = idx + 1; }
+        if st == XFR_ST_PENDING && xf.timeout > 0 {
+            let dur_ns = (xf.timeout as u64) * 1000000000;
+            let exp_ts = if dur_ns <= U64_MAX - xf.timestamp { xf.timestamp + dur_ns } else { U64_MAX };
+            heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
+        }
+    }
+    let evicted = evict_khs.len;
+    eng.cold_xfr_evicted += evicted;
+    return evicted;
+}
+
+pure fn ledger_xfr_may_exist_cold(eng: const LedgerEngine&, id: U128) -> bool {
+    if eng.cold_xfr_descs.len == 0 { return false; }
+    let kh = hash_u128(id);
+    for di in 0..eng.cold_xfr_descs.len {
+        if bits::bf16_slab_contains(eng.cold_xfr_descs[di], eng.cold_xfr_fp[..], kh) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Multi-frame account+pending checkpoint (`BATCH_TAG_CKPT_PART = 4`): scales past the 32,767-account
+// single-frame WAL limit by splitting into N CRC32C-verified frames under `lb/ckpt/<id>/<part>`.
+fn checkpoint_ledger_wal_multi<D>(eng: const LedgerEngine&, core: gfork_core::GforkCore&,
+                                  dev: D&, s: sim::Sim&, max_accts_per_frame: i64 = 16000) -> u64, i64, bool {
+    let per_f = clamp(max_accts_per_frame, 1, 16384);
+    var pend_idxs: i64[>..] = [];
+    for i in 0..eng.transfers.len {
+        if i < eng.xfr_states.len && eng.xfr_states[i] == XFR_ST_PENDING {
+            pend_idxs.push(i);
+        }
+    }
+    let n_a = eng.accounts.len;
+    let n_p = pend_idxs.len;
+    let n_a_parts = if n_a == 0 { 1 } else { (n_a + per_f - 1) / per_f };
+    let n_p_parts = if n_p == 0 { 0 } else { (n_p + per_f - 1) / per_f };
+    let total_parts = n_a_parts + n_p_parts;
+    let ckpt_id = core.bounds.tail + 1;
+    let ckpt_lsn = core.bounds.tail;
+    var last_lsn: u64 = 0;
+    var buf: u8[>..] = [];
+    for pi in 0..total_parts {
+        var a0: i64 = 0; var a_cnt: i64 = 0;
+        var p0: i64 = 0; var p_cnt: i64 = 0;
+        if pi < n_a_parts {
+            a0 = pi * per_f;
+            a_cnt = min(per_f, n_a - a0);
+        } else {
+            p0 = (pi - n_a_parts) * per_f;
+            p_cnt = min(per_f, n_p - p0);
+        }
+        let tot_b = CKPT_PART_HDR + a_cnt * 128 + p_cnt * 136;
+        buf.clear();
+        buf.resize(tot_b, 0);
+        buf[0] = BATCH_TAG_CKPT_PART;
+        binary::put_u64le(buf[..], 1, ckpt_id);
+        binary::put_u32le(buf[..], 9, pi as! u32);
+        binary::put_u32le(buf[..], 13, total_parts as! u32);
+        binary::put_u64le(buf[..], 17, ckpt_lsn);
+        binary::put_u64le(buf[..], 25, eng.last_ts);
+        binary::put_u64le(buf[..], 33, eng.batches_ok);
+        binary::put_u32le(buf[..], 41, a_cnt as! u32);
+        binary::put_u32le(buf[..], 45, p_cnt as! u32);
+        var pos = CKPT_PART_HDR;
+        for j in 0..a_cnt {
+            encode_account_128(eng.accounts[a0 + j], buf[..], pos);
+            pos += 128;
+        }
+        for j in 0..p_cnt {
+            let xf = eng.transfers[pend_idxs[p0 + j]];
+            encode_transfer_128(xf, buf[..], pos);
+            pos += 128;
+            let dur_ns = (xf.timeout as u64) * 1000000000;
+            let exp_ts: u64 = if xf.timeout > 0 {
+                if dur_ns <= U64_MAX - xf.timestamp { xf.timestamp + dur_ns } else { U64_MAX }
+            } else { 0 };
+            binary::put_u64le(buf[..], pos, exp_ts);
+            pos += 8;
+        }
+        let crc = crc32c(buf[CKPT_PART_HDR..], crc32c(buf[0..49], 0));
+        binary::put_u32le(buf[..], 49, crc);
+        let ck = str("lb/ckpt/", ckpt_id, "/", pi);
+        let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + ck.len + buf.len);
+        if !ledger_ensure_wal_space(core, dev, s, need) { return 0, 0, false; }
+        let lsn, ok = gfork_core::put(core, dev, s, LEDGER_TABLE_ID, ck[..], buf[..], eng.last_ts);
+        if !ok { return 0, 0, false; }
+        last_lsn = lsn;
+    }
+    return last_lsn, total_parts, true;
+}
+
+// Reconstructs a `LedgerEngine` from a complete multi-frame checkpoint (`BATCH_TAG_CKPT_PART = 4`)
+// stored in `core` + `dev` (verifies CRC32C on every part & exact `0..n_parts-1` completeness!).
+fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
+                                      dev: D&, s: sim::Sim&) -> bool {
+    var seg_buf: u8[>..] = [];
+    var c_recs: gfork_core::KvRec[>..] = [];
+    var c_arena: u8[>..] = [];
+    var best_id: u64 = 0;
+    var best_nparts: i64 = 0;
+    var best_last_ts: u64 = 0;
+    var best_batches: u64 = 0;
+    var best_end_lsn: u64 = 0;
+
+    // Gather all valid `BATCH_TAG_CKPT_PART` frames across Cold -> Warm -> Hot.
+    var p_ids: u64[>..] = [];
+    var p_idxs: i64[>..] = [];
+    var p_tots: i64[>..] = [];
+    var p_lsns: u64[>..] = [];
+    var p_offs: i64[>..] = [];
+    var p_lens: i64[>..] = [];
+    var p_slab: u8[>..] = [];
+
+    for desc in core.cold_segs {
+        let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
+        if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, c_recs, c_arena) { return false; }
+        for rec in c_recs {
+            if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.v_len < CKPT_PART_HDR { continue; }
+            let fv = c_arena[rec.v_off..rec.v_off + rec.v_len];
+            if fv[0] != BATCH_TAG_CKPT_PART { continue; }
+            let want_crc = binary::u32le(fv, 49);
+            if crc32c(fv[CKPT_PART_HDR..], crc32c(fv[0..49], 0)) != want_crc { continue; }
+            p_ids.push(binary::u64le(fv, 1));
+            p_idxs.push(binary::u32le(fv, 9) as i64);
+            p_tots.push(binary::u32le(fv, 13) as i64);
+            p_lsns.push(rec.lsn);
+            p_offs.push(p_slab.len);
+            p_lens.push(fv.len);
+            p_slab.append(fv);
+        }
+    }
+    for rec in core.warm_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.v_len < CKPT_PART_HDR { continue; }
+        let fv = core.kv_arena[rec.v_off..rec.v_off + rec.v_len];
+        if fv[0] != BATCH_TAG_CKPT_PART { continue; }
+        let want_crc = binary::u32le(fv, 49);
+        if crc32c(fv[CKPT_PART_HDR..], crc32c(fv[0..49], 0)) != want_crc { continue; }
+        p_ids.push(binary::u64le(fv, 1));
+        p_idxs.push(binary::u32le(fv, 9) as i64);
+        p_tots.push(binary::u32le(fv, 13) as i64);
+        p_lsns.push(rec.lsn);
+        p_offs.push(p_slab.len);
+        p_lens.push(fv.len);
+        p_slab.append(fv);
+    }
+    for rec in core.hot_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.v_len < CKPT_PART_HDR { continue; }
+        let fv = core.kv_arena[rec.v_off..rec.v_off + rec.v_len];
+        if fv[0] != BATCH_TAG_CKPT_PART { continue; }
+        let want_crc = binary::u32le(fv, 49);
+        if crc32c(fv[CKPT_PART_HDR..], crc32c(fv[0..49], 0)) != want_crc { continue; }
+        p_ids.push(binary::u64le(fv, 1));
+        p_idxs.push(binary::u32le(fv, 9) as i64);
+        p_tots.push(binary::u32le(fv, 13) as i64);
+        p_lsns.push(rec.lsn);
+        p_offs.push(p_slab.len);
+        p_lens.push(fv.len);
+        p_slab.append(fv);
+    }
+    // Find highest `ckpt_id` whose `0..n_parts-1` are ALL present!
+    for i in 0..p_ids.len {
+        let cid = p_ids[i];
+        let np = p_tots[i];
+        if cid <= best_id || np <= 0 { continue; }
+        var ok_all = true;
+        var max_l: u64 = 0;
+        for want_p in 0..np {
+            var found_p = false;
+            for j in 0..p_ids.len {
+                if p_ids[j] == cid && p_idxs[j] == want_p && p_tots[j] == np {
+                    found_p = true;
+                    if p_lsns[j] > max_l { max_l = p_lsns[j]; }
+                    break;
+                }
+            }
+            if !found_p { ok_all = false; break; }
+        }
+        if ok_all {
+            best_id = cid;
+            best_nparts = np;
+            best_end_lsn = max_l;
+            let fv0 = p_slab[p_offs[i]..p_offs[i] + p_lens[i]];
+            best_last_ts = binary::u64le(fv0, 25);
+            best_batches = binary::u64le(fv0, 33);
+        }
+    }
+    if best_id == 0 { return replay_from_core_dev(eng, core, dev, s); }
+    ledger_init(eng, eng.max_accounts, eng.max_transfers);
+    for want_p in 0..best_nparts {
+        for j in 0..p_ids.len {
+            if p_ids[j] == best_id && p_idxs[j] == want_p && p_tots[j] == best_nparts {
+                let fv = p_slab[p_offs[j]..p_offs[j] + p_lens[j]];
+                let na = binary::u32le(fv, 41) as i64;
+                let np = binary::u32le(fv, 45) as i64;
+                if CKPT_PART_HDR + na * 128 + np * 136 != fv.len { return false; }
+                var pos = CKPT_PART_HDR;
+                for _ in 0..na {
+                    let a = decode_account_128(fv, pos);
+                    pos += 128;
+                    let ex, sl = acct_lookup(eng, a.id);
+                    if ex >= 0 || sl < 0 { return false; }
+                    let idx = eng.accounts.len as! i32;
+                    eng.accounts.push(a);
+                    eng.acct_ht[sl as i64] = idx + 1;
+                }
+                for _ in 0..np {
+                    let xf = decode_transfer_128(fv, pos);
+                    pos += 128;
+                    let exp_ts = binary::u64le(fv, pos);
+                    pos += 8;
+                    let ex, sl = xfr_lookup(eng, xf.id);
+                    if ex >= 0 || sl < 0 { return false; }
+                    let idx = eng.transfers.len as! i32;
+                    eng.transfers.push(xf);
+                    eng.xfr_states.push(XFR_ST_PENDING);
+                    eng.xfr_ht[sl as i64] = idx + 1;
+                    if exp_ts > 0 {
+                        heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
+                    }
+                }
+                break;
+            }
+        }
+    }
+    eng.last_ts = best_last_ts;
+    eng.batches_ok = best_batches;
+    // Replay post-checkpoint tail batches (`lsn > best_end_lsn`) across Cold -> Warm -> Hot!
+    var accts_buf: Account[>..] = [];
+    var xfrs_buf: Transfer[>..] = [];
+    var errs: BatchResult[>..] = [];
+    var last_tail_lsn = best_end_lsn;
+    for desc in core.cold_segs {
+        if desc.max_lsn <= best_end_lsn { continue; }
+        seg_buf.clear();
+        let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
+        if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, c_recs, c_arena) { return false; }
+        for rec in c_recs {
+            if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.lsn <= last_tail_lsn { continue; }
+            let fv = c_arena[rec.v_off..rec.v_off + rec.v_len];
+            if fv.len > 0 && (fv[0] == BATCH_TAG_CKPT_PART || fv[0] == BATCH_TAG_CKPT) { continue; }
+            last_tail_lsn = rec.lsn;
+            if !replay_one_batch_val(eng, fv, accts_buf, xfrs_buf, errs) { return false; }
+        }
+    }
+    for rec in core.warm_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.lsn <= last_tail_lsn { continue; }
+        let fv = core.kv_arena[rec.v_off..rec.v_off + rec.v_len];
+        if fv.len > 0 && (fv[0] == BATCH_TAG_CKPT_PART || fv[0] == BATCH_TAG_CKPT) { continue; }
+        last_tail_lsn = rec.lsn;
+        if !replay_one_batch_val(eng, fv, accts_buf, xfrs_buf, errs) { return false; }
+    }
+    for rec in core.hot_log {
+        if rec.table_id != LEDGER_TABLE_ID || rec.deleted || rec.lsn <= last_tail_lsn { continue; }
+        let fv = core.kv_arena[rec.v_off..rec.v_off + rec.v_len];
+        if fv.len > 0 && (fv[0] == BATCH_TAG_CKPT_PART || fv[0] == BATCH_TAG_CKPT) { continue; }
+        last_tail_lsn = rec.lsn;
+        if !replay_one_batch_val(eng, fv, accts_buf, xfrs_buf, errs) { return false; }
+    }
+    return audit_global_conservation(eng);
+}
+
+// Indexed Account-Transfer & `(ledger, code)` Queries + Historical Balance Query (`ACCT_FLAG_HISTORY`)!
+fn get_account_transfers(eng: const LedgerEngine&, acct_id: U128, limit: i64, reverse: bool,
+                         out_xfrs: Transfer[>..]&) {
+    out_xfrs.clear();
+    if limit <= 0 { return; }
+    let n = eng.transfers.len;
+    if !reverse {
+        for i in 0..n {
+            let t = eng.transfers[i];
+            if u128_eq(t.debit_account_id, acct_id) || u128_eq(t.credit_account_id, acct_id) {
+                out_xfrs.push(t);
+                if out_xfrs.len >= limit { return; }
+            }
+        }
+    } else {
+        var i = n - 1;
+        while i >= 0 {
+            let t = eng.transfers[i];
+            if u128_eq(t.debit_account_id, acct_id) || u128_eq(t.credit_account_id, acct_id) {
+                out_xfrs.push(t);
+                if out_xfrs.len >= limit { return; }
+            }
+            i -= 1;
+        }
+    }
+}
+
+fn query_transfers_by_ledger_code(eng: const LedgerEngine&, ledger: u32, code: u16, limit: i64,
+                                  out_xfrs: Transfer[>..]&) {
+    out_xfrs.clear();
+    if limit <= 0 { return; }
+    for t in eng.transfers {
+        if t.ledger == ledger && (code == 0 || t.code == code) {
+            out_xfrs.push(t);
+            if out_xfrs.len >= limit { return; }
+        }
+    }
+}
+
+fn get_account_balances(eng: const LedgerEngine&, acct_id: U128, limit: i64,
+                        out_hist: AccountBalanceHist[>..]&) {
+    out_hist.clear();
+    if limit <= 0 { return; }
+    var i = eng.bal_history.len - 1;
+    while i >= 0 && out_hist.len < limit {
+        if u128_eq(eng.bal_history[i].account_id, acct_id) {
+            out_hist.push(eng.bal_history[i]);
+        }
+        i -= 1;
+    }
 }

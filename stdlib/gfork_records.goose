@@ -9,7 +9,7 @@
 //       and Z3-verified `#migrate(from = V1, to = V2, ver = N)`!
 namespace gfork_records;
 
-import std, math, binary, comptime, app, sim, gfork_core, vsimd, dictionary, ilp, sort_simd;
+import std, math, binary, comptime, app, sim, gfork_core, gfork_kv, vsimd, dictionary, ilp, sort_simd;
 
 const I32_MAX: i64 = 2147483647;
 const MAX_IDX_CAP: i64 = 1073741824; // 1 << 30
@@ -44,6 +44,32 @@ pure inline fn arena_view(a: const VarArena&, h: StrHandle) -> const u8[:] {
     let e: i64 = s + h.len;
     if e > a.buf.len { return a.buf[0..0]; }
     return a.buf[s..e];
+}
+
+// Stage 43C: Live `VarArena` compaction — copies ONLY live non-null handles into a fresh tightly packed
+// buffer, updates every `StrHandle.off` in place (0 dangling handles!), and returns reclaimed bytes.
+fn arena_compact_handles(a: VarArena&, handles: StrHandle[:]) -> i64 {
+    let old_len = a.buf.len;
+    if old_len == 0 { return 0; }
+    var nb: u8[>..] = [];
+    for i in 0..handles.len {
+        let h = handles[i];
+        if h.off < 0 { continue; }
+        if h.len <= 0 {
+            handles[i].off = nb.len as! i32;
+            continue;
+        }
+        let s: i64 = h.off;
+        let e: i64 = s + h.len;
+        if e > a.buf.len { continue; }
+        assert(nb.len + h.len <= 2147483647);
+        let new_off = nb.len as! i32;
+        nb.append(a.buf[s..e]);
+        handles[i].off = new_off;
+    }
+    a.buf.clear();
+    a.buf.append(nb[..]);
+    return max(0, old_len - a.buf.len);
 }
 
 // ============================================================================
@@ -888,6 +914,144 @@ fn order_del(ord: DescOrderIdx&, row_idx: i32) {
     let _ = ord.asc.pop();
 }
 
+// Stage 43C: Tuple-backed non-unique & `i64`/composite range secondary indexes reusing Primitive 1's `SimdBTree16`!
+root struct RangeI64Idx {
+    bt: gfork_kv::SimdBTree16 = gfork_kv::SimdBTree16 {},
+}
+
+fn range_i64_insert(idx: RangeI64Idx&, key: i64, row_idx: i32) {
+    gfork_kv::bt16_insert(idx.bt, key, row_idx, true);
+}
+
+fn range_i64_delete(idx: RangeI64Idx&, key: i64, row_idx: i32) -> bool {
+    return gfork_kv::bt16_delete(idx.bt, key, row_idx, true);
+}
+
+fn range_i64_scan(idx: const RangeI64Idx&, lo: i64, hi: i64, limit: i64, reverse: bool, out_rows: i32[>..]&) {
+    out_rows.clear();
+    var ks: i64[>..] = [];
+    var vs: i64[>..] = [];
+    gfork_kv::bt16_range(idx.bt, lo, hi, limit, reverse, ks, vs);
+    for v in vs { out_rows.push(v as! i32); }
+}
+
+// Composite order-preserving Tuple secondary index (supports arbitrary multi-column Tuple keys!).
+root struct TupleRangeIdx {
+    buf:  u8[>..]  = [],
+    offs: i64[>..] = [],
+    lens: i64[>..] = [],
+    rows: i32[>..] = [],
+}
+
+pure fn tuple_bytes_cmp(a: const u8[:], b: const u8[:]) -> i64 {
+    let lim = if a.len < b.len { a.len } else { b.len };
+    for i in 0..lim {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; }
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
+fn tuple_idx_lb(idx: const TupleRangeIdx&, key: const u8[:]) -> i64 {
+    var lo: i64 = 0;
+    var hi = idx.offs.len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let mk = idx.buf[idx.offs[mid]..idx.offs[mid] + idx.lens[mid]];
+        if tuple_bytes_cmp(mk, key) < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn tuple_idx_insert(idx: TupleRangeIdx&, tuple_key: const u8[:], row_idx: i32) {
+    var pos = tuple_idx_lb(idx, tuple_key);
+    while pos < idx.offs.len {
+        let mk = idx.buf[idx.offs[pos]..idx.offs[pos] + idx.lens[pos]];
+        if tuple_bytes_cmp(mk, tuple_key) != 0 { break; }
+        if idx.rows[pos] == row_idx { return; }
+        if idx.rows[pos] > row_idx { break; }
+        pos += 1;
+    }
+    let ko = idx.buf.len;
+    idx.buf.append(tuple_key);
+    idx.offs.push(0);
+    idx.lens.push(0);
+    idx.rows.push(0);
+    var i = idx.offs.len - 1;
+    while i > pos {
+        idx.offs[i] = idx.offs[i - 1];
+        idx.lens[i] = idx.lens[i - 1];
+        idx.rows[i] = idx.rows[i - 1];
+        i -= 1;
+    }
+    idx.offs[pos] = ko;
+    idx.lens[pos] = tuple_key.len;
+    idx.rows[pos] = row_idx;
+}
+
+fn tuple_idx_delete(idx: TupleRangeIdx&, tuple_key: const u8[:], row_idx: i32) -> bool {
+    var pos = tuple_idx_lb(idx, tuple_key);
+    while pos < idx.offs.len {
+        let mk = idx.buf[idx.offs[pos]..idx.offs[pos] + idx.lens[pos]];
+        if tuple_bytes_cmp(mk, tuple_key) != 0 { return false; }
+        if idx.rows[pos] == row_idx {
+            let n = idx.offs.len;
+            for j in pos..(n - 1) {
+                idx.offs[j] = idx.offs[j + 1];
+                idx.lens[j] = idx.lens[j + 1];
+                idx.rows[j] = idx.rows[j + 1];
+            }
+            let _ = idx.offs.pop();
+            let _ = idx.lens.pop();
+            let _ = idx.rows.pop();
+            // Compact `idx.buf` when dead bytes exceed half the buffer (`>= 4 KiB` threshold).
+            if idx.buf.len >= 4096 {
+                var live_b: i64 = 0;
+                for l in idx.lens { live_b += l; }
+                if live_b * 2 <= idx.buf.len {
+                    var nb: u8[>..] = [];
+                    for i in 0..idx.offs.len {
+                        let o = idx.offs[i];
+                        let l = idx.lens[i];
+                        idx.offs[i] = nb.len;
+                        if l > 0 { nb.append(idx.buf[o..o + l]); }
+                    }
+                    idx.buf.clear();
+                    idx.buf.append(nb[..]);
+                }
+            }
+            return true;
+        }
+        pos += 1;
+    }
+    return false;
+}
+
+// Scans `[lo_key, hi_key)` (empty `hi_key` = unbounded), forward or reverse.
+fn tuple_idx_scan(idx: const TupleRangeIdx&, lo_key: const u8[:], hi_key: const u8[:],
+                  limit: i64, reverse: bool, out_rows: i32[>..]&) {
+    out_rows.clear();
+    if limit <= 0 || idx.offs.len == 0 { return; }
+    if !reverse {
+        var pos = if lo_key.len > 0 { tuple_idx_lb(idx, lo_key) } else { 0 };
+        while pos < idx.offs.len && out_rows.len < limit {
+            let mk = idx.buf[idx.offs[pos]..idx.offs[pos] + idx.lens[pos]];
+            if hi_key.len > 0 && tuple_bytes_cmp(mk, hi_key) >= 0 { break; }
+            out_rows.push(idx.rows[pos]);
+            pos += 1;
+        }
+    } else {
+        var pos = if hi_key.len > 0 { tuple_idx_lb(idx, hi_key) - 1 } else { idx.offs.len - 1 };
+        while pos >= 0 && out_rows.len < limit {
+            let mk = idx.buf[idx.offs[pos]..idx.offs[pos] + idx.lens[pos]];
+            if lo_key.len > 0 && tuple_bytes_cmp(mk, lo_key) < 0 { break; }
+            out_rows.push(idx.rows[pos]);
+            pos -= 1;
+        }
+    }
+}
+
 // ============================================================================
 // 6. `GforkCore` Crash-Atomic WAL & `version_fence` Schema Migration Adapter
 // ============================================================================
@@ -895,6 +1059,7 @@ fn order_del(ord: DescOrderIdx&, row_idx: i32) {
 const MAX_WAL_REC_VAL:  i64 = 3800;
 const WAL_REC_INLINE:   u8  = 0;
 const WAL_REC_CHUNKED:  u8  = 1;
+const WAL_REC_MIGRATED: u8  = 2; // Online disk `#migrate` envelope: `[2][ver:u16le][payload]`
 const MAX_WAL_CHUNKS:   i64 = 60; // Fits with manifest inside 1 atomic `WORKER_RING_CAP` (64) batch!
 
 fn wal_ensure_space<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, needed_bytes: i64) -> bool {
@@ -1017,6 +1182,144 @@ fn wal_del_record<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     let need = (total_pending + 1) * gfork_core::PAGE_SIZE;
     if !wal_ensure_space(core, dev, s, need) { return 0, false; }
     return gfork_core::del(core, dev, s, table_id, kb[..], ts_ms);
+}
+
+// Stage 43C: Online disk `#migrate` envelope `[2][ver:u16le][payload]` + auto-WAL CRUD helpers!
+fn wal_put_versioned<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                        table_id: u8, pk: i64, schema_ver: u16, payload: const u8[:], ts_ms: u64) -> u64, bool {
+    var env: u8[>..] = [];
+    env.resize(3 + payload.len, 0);
+    env[0] = WAL_REC_MIGRATED;
+    binary::put_u16le(env[..], 1, schema_ver);
+    if payload.len > 0 { env[3..3 + payload.len].copy_from(payload); }
+    return wal_put_record(core, dev, s, table_id, pk, env[..], ts_ms);
+}
+
+fn wal_get_versioned<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                        table_id: u8, pk: i64, ver_out: u16&, payload_out: u8[>..]&) -> bool, bool {
+    ver_out = 0;
+    payload_out.clear();
+    var raw: u8[>..] = [];
+    let found, ok = wal_get_record(core, dev, s, table_id, pk, raw);
+    if !ok || !found { return false, ok; }
+    if raw.len >= 3 && raw[0] == WAL_REC_MIGRATED {
+        ver_out = binary::u16le(raw[..], 1);
+        if raw.len > 3 { payload_out.append(raw[3..]); }
+        return true, true;
+    }
+    // Legacy unversioned record -> schema version 1
+    ver_out = 1;
+    payload_out.append(raw[..]);
+    return true, true;
+}
+
+// Stage 43C: `Last-Event-ID`/`NeedResync` auth-bound `#policy` subscriptions + `snap_as_of` time-travel queries!
+enum SubPollStatus {
+    Ok,
+    Empty,
+    NeedResync,
+    Unauthorized,
+}
+
+struct RecordSub {
+    table_id:       u8   = 0,
+    last_event_lsn: u64  = 0,
+    max_gap:        u64  = 10000,
+    policy_ok:      bool = false,
+}
+
+fn rec_sub_open(table_id: u8, last_event_lsn: u64, policy_allowed: bool,
+                max_gap: u64 = 10000) -> RecordSub {
+    return RecordSub {
+        table_id:       table_id,
+        last_event_lsn: last_event_lsn,
+        max_gap:        max_gap,
+        policy_ok:      policy_allowed,
+    };
+}
+
+fn rec_sub_poll_with<F: fn(u8, u64, const u8[:], const u8[:]) -> bool>(sub: RecordSub&,
+                                                                       core: const gfork_core::GforkCore&) -> SubPollStatus, i64 {
+    if !sub.policy_ok { return SubPollStatus.Unauthorized, 0; }
+    let tail = core.bounds.tail;
+    if tail <= sub.last_event_lsn { return SubPollStatus.Empty, 0; }
+    if sub.max_gap > 0 && (tail - sub.last_event_lsn) > sub.max_gap {
+        return SubPollStatus.NeedResync, 0;
+    }
+    if (core.min_retained_lsn > 1 && sub.last_event_lsn + 1 < core.min_retained_lsn) ||
+       (core.bounds.flushed > 0 && sub.last_event_lsn < core.bounds.flushed) {
+        return SubPollStatus.NeedResync, 0;
+    }
+    var delivered: i64 = 0;
+    for rec in core.warm_log {
+        if rec.lsn <= sub.last_event_lsn { continue; }
+        if rec.table_id == sub.table_id {
+            let op: u8 = if rec.deleted { 2 } else { 1 };
+            let k = core.kv_arena[rec.k_off..rec.k_off + rec.k_len];
+            let v = core.kv_arena[rec.v_off..rec.v_off + rec.v_len];
+            if !F(op, rec.lsn, k, v) { return if delivered > 0 { SubPollStatus.Ok } else { SubPollStatus.Empty }, delivered; }
+            delivered += 1;
+        }
+        sub.last_event_lsn = rec.lsn;
+    }
+    for rec in core.hot_log {
+        if rec.lsn <= sub.last_event_lsn { continue; }
+        if rec.table_id == sub.table_id {
+            let op: u8 = if rec.deleted { 2 } else { 1 };
+            let k = core.kv_arena[rec.k_off..rec.k_off + rec.k_len];
+            let v = core.kv_arena[rec.v_off..rec.v_off + rec.v_len];
+            if !F(op, rec.lsn, k, v) { return if delivered > 0 { SubPollStatus.Ok } else { SubPollStatus.Empty }, delivered; }
+            delivered += 1;
+        }
+        sub.last_event_lsn = rec.lsn;
+    }
+    return if delivered > 0 { SubPollStatus.Ok } else { SubPollStatus.Empty }, delivered;
+}
+
+// Point-in-time `snap_as_of` query reconstructing exact `#record` state as of historical `as_of_lsn`!
+fn rec_snap_as_of<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                     table_id: u8, pk: i64, as_of_lsn: u64,
+                     ver_out: u16&, payload_out: u8[>..]&) -> bool, bool {
+    ver_out = 0;
+    payload_out.clear();
+    if table_id >= 63 || as_of_lsn == 0 { return false, false; }
+    var snap = gfork_core::TempSnap {};
+    if !gfork_core::snap_as_of(core, dev, s, as_of_lsn, snap) { return false, false; }
+    var kb: u8[8] = [0; 8];
+    binary::put_u64le(kb[..], 0, pk as! u64);
+    var raw: u8[>..] = [];
+    if !gfork_core::temp_snap_get(snap, table_id, kb[..], raw) { return false, true; }
+    if raw.len == 0 { return false, false; }
+    var body: u8[>..] = [];
+    if raw[0] == WAL_REC_INLINE {
+        if raw.len > 1 { body.append(raw[1..]); }
+    } else if raw[0] == WAL_REC_CHUNKED && raw.len == 17 {
+        let total_len = (load_le32(raw[..], 1) as! u32) as i64;
+        let n_chunks = (load_le32(raw[..], 5) as! u32) as i64;
+        let gen: u64 = load_le64(raw[..], 9) as! u64;
+        if n_chunks <= 0 || n_chunks > MAX_WAL_CHUNKS { return false, false; }
+        var chunk: u8[>..] = [];
+        for ci in 0..n_chunks {
+            var ck: u8[20] = [0; 20];
+            binary::put_u64le(ck[..], 0, pk as! u64);
+            binary::put_u64le(ck[..], 8, gen);
+            binary::put_u32le(ck[..], 16, ci as! u32);
+            chunk.clear();
+            if !gfork_core::temp_snap_get(snap, table_id, ck[..], chunk) { return false, false; }
+            body.append(chunk[..]);
+        }
+        if body.len != total_len { return false, false; }
+    } else {
+        return false, false;
+    }
+    if body.len >= 3 && body[0] == WAL_REC_MIGRATED {
+        ver_out = binary::u16le(body[..], 1);
+        if body.len > 3 { payload_out.append(body[3..]); }
+    } else {
+        ver_out = 1;
+        payload_out.append(body[..]);
+    }
+    return true, true;
 }
 
 // Compact binary row codec primitives used by generated `<Rec>_encode_wal` / `<Rec>_decode_wal_apply`

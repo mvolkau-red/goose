@@ -21,6 +21,8 @@ root struct NodeConfig {
     dir:              u8[>..]    = [],
     shards:           i64        = 1,
     durability:       u8[>..]    = [],
+    ordered:          bool       = true,
+    max_memory_bytes: i64        = 0,
     wal_bytes:        i64        = DEFAULT_WAL_BYTES,
     disk_bytes:       i64        = DEFAULT_DISK_BYTES,
     max_conns:        i64        = 0,
@@ -75,6 +77,9 @@ fn parse_node_args(cfg: NodeConfig&, av: u8[:][:]) {
         if a == "--dir" && i + 1 < av.len { cfg.dir.clear(); cfg.dir.append(av[i + 1]); i += 2; continue; }
         if a == "--shards" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.shards = v; } i += 2; continue; }
         if a == "--durability" && i + 1 < av.len { cfg.durability.clear(); cfg.durability.append(av[i + 1]); i += 2; continue; }
+        if a == "--ordered" { cfg.ordered = true; i += 1; continue; }
+        if a == "--unordered" { cfg.ordered = false; i += 1; continue; }
+        if a == "--max-memory-bytes" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 0 { cfg.max_memory_bytes = v; } i += 2; continue; }
         if a == "--max-conns" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.max_conns = v; } i += 2; continue; }
         if a == "--max-active-conns" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v > 0 { cfg.max_active_conns = min(v, NODE_MAX_SLOTS); } i += 2; continue; }
         if a == "--idle-timeout-ms" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 0 { cfg.idle_timeout_ms = v; } i += 2; continue; }
@@ -305,17 +310,90 @@ fn try_dispatch_http_probe(kv: const gfork_kv::GforkKV&, core: const gfork_core:
     return true, hdr_end + 4, true;
 }
 
-// Dispatches arbitrarily pipelined mixed KV/RESP3/HTTP-probe + cluster frames (`OP_VSR_MSG`, `OP_VSR_SYNC_REQ`,
+// Handles `SUBSCRIBE`/`UNSUBSCRIBE`/`PUBLISH` directly in `gfork_node` so live `io_ring` slots receive
+// real-time `*3\r\n$7\r\nmessage\r\n...` Pub/Sub fanout!
+fn try_dispatch_node_pubsub(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g: i64,
+                            buf: const u8[:], tx: u8[>..]&) -> bool, i64 {
+    if buf.len == 0 || buf[0] != '*' { return false, 0; }
+    var aoff: i64[>..] = [];
+    var alen: i64[>..] = [];
+    var next_p: i64 = 0;
+    let pst = gfork_wire::parse_resp_frame(buf, next_p, aoff, alen);
+    if pst != gfork_wire::RESP_OK { return false, 0; }
+    let cmd = buf[aoff[0]..aoff[0] + alen[0]];
+    if gfork_wire::ascii_eq_ci(cmd, "SUBSCRIBE") {
+        if aoff.len < 2 {
+            tx.append("-ERR wrong number of arguments\r\n");
+            return true, next_p;
+        }
+        for i in 1..aoff.len {
+            let ch = buf[aoff[i]..aoff[i] + alen[i]];
+            let cnt = gfork_wire::pubsub_subscribe(pubsub, sl, g, ch);
+            tx.append("*3\r\n$9\r\nsubscribe\r\n");
+            gfork_wire::resp_write_bulk(tx, ch);
+            format(tx, ":", cnt, "\r\n");
+        }
+        return true, next_p;
+    }
+    if gfork_wire::ascii_eq_ci(cmd, "UNSUBSCRIBE") {
+        if aoff.len == 1 {
+            let rem = gfork_wire::pubsub_unsubscribe(pubsub, sl, g, "");
+            tx.append("*3\r\n$11\r\nunsubscribe\r\n$0\r\n\r\n");
+            format(tx, ":", rem, "\r\n");
+        } else {
+            for i in 1..aoff.len {
+                let ch = buf[aoff[i]..aoff[i] + alen[i]];
+                let rem = gfork_wire::pubsub_unsubscribe(pubsub, sl, g, ch);
+                tx.append("*3\r\n$11\r\nunsubscribe\r\n");
+                gfork_wire::resp_write_bulk(tx, ch);
+                format(tx, ":", rem, "\r\n");
+            }
+        }
+        return true, next_p;
+    }
+    if gfork_wire::ascii_eq_ci(cmd, "PUBLISH") {
+        if aoff.len < 3 {
+            tx.append("-ERR wrong number of arguments\r\n");
+            return true, next_p;
+        }
+        let ch = buf[aoff[1]..aoff[1] + alen[1]];
+        let msg = buf[aoff[2]..aoff[2] + alen[2]];
+        var t_slots: i64[>..] = [];
+        var t_gens: i64[>..] = [];
+        let _ = gfork_wire::pubsub_collect_targets(pubsub, ch, t_slots, t_gens);
+        var pmsg: u8[>..] = [];
+        gfork_wire::resp_format_pubsub_msg(ch, msg, pmsg);
+        var sent_n: i64 = 0;
+        var self_matched = false;
+        for ti in 0..t_slots.len {
+            if t_slots[ti] == sl && t_gens[ti] == g {
+                // Avoid colliding `io_ring::submit_send` on the caller's own slot (`submit_send_recv` sends `tx`!).
+                self_matched = true;
+                sent_n += 1;
+            } else if io_ring::submit_send(ring, t_slots[ti], t_gens[ti], pmsg[..]) {
+                sent_n += 1;
+            }
+        }
+        format(tx, ":", sent_n, "\r\n");
+        if self_matched { tx.append(pmsg[..]); }
+        return true, next_p;
+    }
+    return false, 0;
+}
+
+// Dispatches arbitrarily pipelined mixed KV/RESP2/RESP3/HTTP-probe + cluster frames (`OP_VSR_MSG`, `OP_VSR_SYNC_REQ`,
 // `OP_VSR_REPAIR`, `OP_WAL_PUSH`, `OP_AUTH`) in a single `EV_RECV` pass with optional `--auth-token` gate!
-fn dispatch_node_frame<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g: i64,
+                          kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                           rep: gfork_vsr::VsrReplica&, mlog: merkle_log::MerkleLog&,
                           vnet: gfork_vsr::VsrNet&, tr: trace_ir::TraceLog&,
                           lr: learner::WalLearner&, vsr_enabled: bool,
-                          auth_token: const u8[:], slot_authed: bool&, active_conns: i64,
+                          auth_token: const u8[:], slot_authed: bool&, slot_resp_ver: i64&,
+                          now_ms: i64, active_conns: i64,
                           buf: const u8[:], tx: u8[>..]&) -> i64, bool {
     let is_http, h_cons, h_quit = try_dispatch_http_probe(kv, core, rep, active_conns, auth_token, buf, tx);
     if is_http { return h_cons, h_quit; }
-    // Non-binary RESP3 stream goes straight to auto-pipeline (with constant-time AUTH gate when configured).
+    // Non-binary RESP2/RESP3 stream goes straight to auto-pipeline (with constant-time AUTH gate when configured).
     if buf.len == 0 || buf[0] != 0x4B {
         if auth_token.len > 0 && !slot_authed && buf.len > 0 {
             if buf[0] != '*' {
@@ -332,22 +410,56 @@ fn dispatch_node_frame<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, 
                 return 0, true;
             }
             let cmd = buf[aoff[0]..aoff[0] + alen[0]];
+            var start_after: i64 = 0;
             if gfork_wire::ascii_eq_ci(cmd, "AUTH") && aoff.len >= 2 {
-                let tok = buf[aoff[1]..aoff[1] + alen[1]];
-                if crypto::ct_eq(tok, auth_token) {
-                    slot_authed = true;
-                    tx.append("+OK\r\n");
-                    if next_p < buf.len {
-                        let c2, q2 = gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, buf[next_p..], tx);
-                        return next_p + c2, q2;
-                    }
-                    return next_p, false;
+                // Support both `AUTH <pass>` and `AUTH <user> <pass>`.
+                let tok_idx = if aoff.len >= 3 { 2 } else { 1 };
+                let tok = buf[aoff[tok_idx]..aoff[tok_idx] + alen[tok_idx]];
+                if !crypto::ct_eq(tok, auth_token) {
+                    tx.append("-ERR invalid auth token\r\n");
+                    return next_p, true;
                 }
-                tx.append("-ERR invalid auth token\r\n");
+                slot_authed = true;
+                tx.append("+OK\r\n");
+                start_after = next_p;
+            } else if gfork_wire::ascii_eq_ci(cmd, "HELLO") && aoff.len >= 5 &&
+                      gfork_wire::ascii_eq_ci(buf[aoff[2]..aoff[2] + alen[2]], "AUTH") {
+                let tok = buf[aoff[4]..aoff[4] + alen[4]];
+                if !crypto::ct_eq(tok, auth_token) {
+                    tx.append("-WRONGPASS invalid auth token\r\n");
+                    return next_p, true;
+                }
+                slot_authed = true;
+                start_after = 0; // Fall through into main loop so `HELLO` + any pipelined Pub/Sub frames run!
+            } else {
+                tx.append("-NOAUTH authentication required\r\n");
                 return next_p, true;
             }
-            tx.append("-NOAUTH authentication required\r\n");
-            return next_p, true;
+            if start_after >= buf.len { return start_after, false; }
+            // Continue into the unified Pub/Sub-aware RESP pipeline below for `buf[start_after..]`!
+            var rpos = start_after;
+            while rpos < buf.len && buf[rpos] == '*' {
+                let did_ps, ps_c = try_dispatch_node_pubsub(ring, pubsub, sl, g, buf[rpos..], tx);
+                if did_ps { rpos += ps_c; continue; }
+                let c2, q2 = gfork_wire::dispatch_resp_pipeline_ver(kv, core, dev, s, buf[rpos..], slot_resp_ver, now_ms, tx, true);
+                rpos += c2;
+                if q2 || c2 == 0 { return rpos, q2; }
+            }
+            return rpos, false;
+        }
+        if buf.len > 0 && buf[0] == '*' {
+            var rpos: i64 = 0;
+            while rpos < buf.len && buf[rpos] == '*' {
+                let did_ps, ps_c = try_dispatch_node_pubsub(ring, pubsub, sl, g, buf[rpos..], tx);
+                if did_ps {
+                    rpos += ps_c;
+                    continue;
+                }
+                let c2, q2 = gfork_wire::dispatch_resp_pipeline_ver(kv, core, dev, s, buf[rpos..], slot_resp_ver, now_ms, tx, true);
+                rpos += c2;
+                if q2 || c2 == 0 { return rpos, q2; }
+            }
+            return rpos, false;
         }
         return gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, buf, tx);
     }
@@ -476,10 +588,12 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
     var rem_slab: u8[>..] = [];
     var rem_off:  i64[NODE_MAX_SLOTS] = [0; NODE_MAX_SLOTS];
     var rem_len:  i64[NODE_MAX_SLOTS] = [0; NODE_MAX_SLOTS];
-    var slot_gen:     i64[NODE_MAX_SLOTS]  = [-1; NODE_MAX_SLOTS];
-    var slot_closing: bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
-    var slot_authed:  bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
-    var slot_last_ns: i64[NODE_MAX_SLOTS]  = [0; NODE_MAX_SLOTS];
+    var slot_gen:      i64[NODE_MAX_SLOTS]  = [-1; NODE_MAX_SLOTS];
+    var slot_closing:  bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
+    var slot_authed:   bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
+    var slot_resp_ver: i64[NODE_MAX_SLOTS]  = [2; NODE_MAX_SLOTS];
+    var slot_last_ns:  i64[NODE_MAX_SLOTS]  = [0; NODE_MAX_SLOTS];
+    var pubsub = gfork_wire::PubSubHub {};
     var rem_live: i64 = 0;
     var handled:  i64 = 0;
     var active_conns: i64 = 0;
@@ -508,6 +622,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 slot_gen[sl] = g;
                 slot_closing[sl] = false;
                 slot_authed[sl] = cfg.auth_token.len == 0;
+                slot_resp_ver[sl] = 2;
                 slot_last_ns[sl] = now_ns;
                 active_conns += 1;
                 if !io_ring::submit_recv(ring, sl, g) {
@@ -528,14 +643,17 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 var quit = false;
                 var over_limit = false;
                 var sa = slot_authed[sl];
+                var srv = slot_resp_ver[sl];
+                // Wall-clock milliseconds (`time_ns() / NS_PER_MS`) so durable `SET EX`/`EXPIRE` survive restarts!
+                let now_ms = time_ns() / time::NS_PER_MS;
                 if rem_len[sl] == 0 {
                     // Zero-copy fast path: dispatch directly over the kernel RX buffer slice!
                     io_ring::with_rx_slice(lease) { v =>
                         if v.len > gfork_wire::MAX_RX_BUF {
                             over_limit = true;
                         } else {
-                            let c, q = dispatch_node_frame(kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                           cfg.auth_token[..], sa, active_conns, v, tx);
+                            let c, q = dispatch_node_frame(ring, pubsub, sl, g, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
+                                                           cfg.auth_token[..], sa, srv, now_ms, active_conns, v, tx);
                             quit = q;
                             if !quit && c < v.len {
                                 save_slot_rem(sl, v[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -553,8 +671,8 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     if scratch.len > gfork_wire::MAX_RX_BUF {
                         over_limit = true;
                     } else {
-                        let c, q = dispatch_node_frame(kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                       cfg.auth_token[..], sa, active_conns, scratch[..], tx);
+                        let c, q = dispatch_node_frame(ring, pubsub, sl, g, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
+                                                       cfg.auth_token[..], sa, srv, now_ms, active_conns, scratch[..], tx);
                         quit = q;
                         if !quit && c < scratch.len {
                             save_slot_rem(sl, scratch[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -562,8 +680,10 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     }
                 }
                 slot_authed[sl] = sa;
+                slot_resp_ver[sl] = srv;
                 compact_rem_slab(rem_slab, scratch, rem_off[..], rem_len[..], rem_live);
                 if over_limit {
+                    gfork_wire::pubsub_remove_slot(pubsub, sl, g);
                     clear_slot_rem(sl, rem_off[..], rem_len[..], rem_live);
                     slot_gen[sl] = -1;
                     slot_closing[sl] = false;
@@ -571,6 +691,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     handled += 1;
                     io_ring::submit_close(ring, sl, g);
                 } else if quit {
+                    gfork_wire::pubsub_remove_slot(pubsub, sl, g);
                     clear_slot_rem(sl, rem_off[..], rem_len[..], rem_live);
                     if tx.len > 0 && tx.len <= gfork_wire::MAX_RX_BUF {
                         slot_closing[sl] = true;
@@ -591,6 +712,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 } else if tx.len > 0 {
                     // Fail-closed: close slot cleanly if `submit_send_recv` fails (0 connection slot leak!).
                     if !io_ring::submit_send_recv(ring, sl, g, tx[..]) {
+                        gfork_wire::pubsub_remove_slot(pubsub, sl, g);
                         clear_slot_rem(sl, rem_off[..], rem_len[..], rem_live);
                         slot_gen[sl] = -1;
                         slot_closing[sl] = false;
@@ -600,6 +722,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     }
                 } else {
                     if !io_ring::submit_recv(ring, sl, g) {
+                        gfork_wire::pubsub_remove_slot(pubsub, sl, g);
                         clear_slot_rem(sl, rem_off[..], rem_len[..], rem_live);
                         slot_gen[sl] = -1;
                         slot_closing[sl] = false;
@@ -610,6 +733,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 }
             } else if k == io_ring::EV_CLOSE {
                 if slot_gen[sl] == g {
+                    gfork_wire::pubsub_remove_slot(pubsub, sl, g);
                     clear_slot_rem(sl, rem_off[..], rem_len[..], rem_live);
                     slot_gen[sl] = -1;
                     slot_closing[sl] = false;
@@ -632,6 +756,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
             for sl in 0..NODE_MAX_SLOTS {
                 if slot_gen[sl] >= 0 && (now_ns - slot_last_ns[sl]) >= idle_ns {
                     let g = slot_gen[sl];
+                    gfork_wire::pubsub_remove_slot(pubsub, sl, g);
                     clear_slot_rem(sl, rem_off[..], rem_len[..], rem_live);
                     slot_gen[sl] = -1;
                     slot_closing[sl] = false;
@@ -662,12 +787,13 @@ fn main() {
         gfork_kv::Durability.QuorumSync
     };
     let kcfg = gfork_kv::KvConfig {
-        n_shards:       cfg.shards,
-        durability:     dur,
-        ordered:        false,
-        tamper_evident: false,
-        wal_zone_bytes: cfg.wal_bytes,
-        disk_cap_bytes: cfg.disk_bytes,
+        n_shards:         cfg.shards,
+        durability:       dur,
+        ordered:          cfg.ordered,
+        tamper_evident:   false,
+        wal_zone_bytes:   cfg.wal_bytes,
+        disk_cap_bytes:   cfg.disk_bytes,
+        max_memory_bytes: cfg.max_memory_bytes,
     };
     on_signal();
 

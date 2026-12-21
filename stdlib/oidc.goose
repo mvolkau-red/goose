@@ -1942,15 +1942,306 @@ fn gdpr_shred_subject<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
 }
 
 // ============================================================================
-// Stage 38B 95/5 Level-1 `app::wire` Plugin (`oidc::p()`)
-// Replaces phantom `#auth::mount` with a real zero-ceremony `app::Plugin`
-// that emits `oidc_default_jwks_cache()` init & runs compile-time auth checks.
+// Stage 43C: Live Outbound IdP Discovery / JWKS / Token Exchange over `http_client`
+//            + Real Turnkey BFF Route Handlers (`/auth/login`, `/auth/callback`, `/auth/logout`)
 // ============================================================================
+
+root struct TokenExchangeResp {
+    id_token:      u8[>..] = [],
+    access_token:  u8[>..] = [],
+    refresh_token: u8[>..] = [],
+    token_type:    u8[>..] = [],
+    expires_in:    i64     = 0,
+}
+
+// Live OIDC Discovery fetch (`GET <issuer>/.well-known/openid-configuration`) over `http_client`.
+fn fetch_discovery_http(issuer_url: const u8[:], opts: const http_client::RequestOpts&,
+                        dns: http_client::DnsCache&, out_doc: OidcDiscovery&,
+                        allow_http_loopback: bool = false) -> bool {
+    if !endpoint_url_ok(issuer_url, allow_http_loopback) { return false; }
+    var disc_url: u8[>..] = [];
+    disc_url.append(strip_trailing_slash(issuer_url));
+    disc_url.append("/.well-known/openid-configuration");
+    let hdrs: http_client::Header[1] = [http_client::Header { name: "Accept", value: "application/json" }];
+    var resp = http_client::Response {};
+    http_client::request("GET", disc_url[..], hdrs[..], "", opts, dns, resp);
+    if !resp.ok || resp.status != 200 { return false; }
+    return parse_discovery_json(resp.body[..], issuer_url, out_doc, allow_http_loopback);
+}
+
+// Live JWKS refresh (`GET <jwks_uri>`) with `SingleFlight` + `CircuitBreaker` + atomic snapshot publish!
+fn fetch_jwks_http(jwks_uri: const u8[:], opts: const http_client::RequestOpts&,
+                   dns: http_client::DnsCache&, cache: JwksCache&,
+                   kid_hint: const u8[:], now_mono: time::MonoNs,
+                   allow_http_loopback: bool = false) -> bool {
+    if !endpoint_url_ok(jwks_uri, allow_http_loopback) { return false; }
+    let slot, is_leader = jwks_try_begin_refresh(cache, kid_hint, now_mono);
+    if !is_leader { return false; }
+    let hdrs: http_client::Header[1] = [http_client::Header { name: "Accept", value: "application/json" }];
+    var resp = http_client::Response {};
+    http_client::request("GET", jwks_uri, hdrs[..], "", opts, dns, resp);
+    if !resp.ok || resp.status != 200 {
+        jwks_finish_refresh(cache, slot, false, now_mono);
+        return false;
+    }
+    var snap = JwksSnapshot {};
+    if !parse_jwks_json(resp.body[..], now_mono, snap) {
+        jwks_finish_refresh(cache, slot, false, now_mono);
+        return false;
+    }
+    let _ = jwks_publish(cache, snap);
+    jwks_finish_refresh(cache, slot, true, now_mono);
+    return true;
+}
+
+// Live OAuth 2.1 Authorization Code + PKCE `S256` token exchange (`POST <token_endpoint>`).
+fn exchange_code_http(token_endpoint: const u8[:], client_id: const u8[:],
+                      client_secret: const u8[:], redirect_uri: const u8[:],
+                      code: const u8[:], code_verifier: const u8[:],
+                      opts: const http_client::RequestOpts&, dns: http_client::DnsCache&,
+                      out_tok: TokenExchangeResp&,
+                      allow_http_loopback: bool = false) -> bool {
+    out_tok.id_token.clear();
+    out_tok.access_token.clear();
+    out_tok.refresh_token.clear();
+    out_tok.token_type.clear();
+    out_tok.expires_in = 0;
+    if !endpoint_url_ok(token_endpoint, allow_http_loopback) ||
+       client_id.len == 0 || redirect_uri.len == 0 || code.len == 0 || code_verifier.len == 0 {
+        return false;
+    }
+    var form: u8[>..] = [];
+    defer secure_zero(form[..]);
+    form.append("grant_type=authorization_code&code=");
+    append_url_encoded(form, code);
+    form.append("&redirect_uri=");
+    append_url_encoded(form, redirect_uri);
+    form.append("&client_id=");
+    append_url_encoded(form, client_id);
+    if client_secret.len > 0 {
+        form.append("&client_secret=");
+        append_url_encoded(form, client_secret);
+    }
+    form.append("&code_verifier=");
+    append_url_encoded(form, code_verifier);
+
+    let hdrs: http_client::Header[2] = [
+        http_client::Header { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+        http_client::Header { name: "Accept", value: "application/json" },
+    ];
+    var resp = http_client::Response {};
+    defer secure_zero(resp.body[..]);
+    http_client::request("POST", token_endpoint, hdrs[..], form[..], opts, dns, resp);
+    if !resp.ok || resp.status != 200 || resp.body.len == 0 || resp.body.len > 65536 {
+        return false;
+    }
+    if !json::decode(resp.body[..], out_tok, true, true) || out_tok.id_token.len == 0 {
+        secure_zero(out_tok.id_token[..]); out_tok.id_token.clear();
+        secure_zero(out_tok.access_token[..]); out_tok.access_token.clear();
+        secure_zero(out_tok.refresh_token[..]); out_tok.refresh_token.clear();
+        out_tok.token_type.clear();
+        out_tok.expires_in = 0;
+        return false;
+    }
+    return true;
+}
+
+pure fn safe_bff_redirect_path(p: const u8[:]) -> const u8[:] {
+    if p.len == 0 || p[0] != '/' { return "/"; }
+    if p.len >= 2 && (p[1] == '/' || p[1] == '\\') { return "/"; }
+    for b in p {
+        if b == '\r' || b == '\n' || b == 0 || b == '\\' { return "/"; }
+    }
+    return p;
+}
+
+root struct BffConfig {
+    issuer_id:           u8[>..] = "default",
+    expected_issuer:     u8[>..] = [],
+    auth_endpoint:       u8[>..] = [],
+    token_endpoint:      u8[>..] = [],
+    client_id:           u8[>..] = [],
+    client_secret:       u8[>..] = [],
+    redirect_origin:     u8[>..] = [],
+    scope:               u8[>..] = "openid profile email",
+    post_login_path:     u8[>..] = "/",
+    post_logout_path:    u8[>..] = "/",
+    session_ttl_sec:     i64     = 3600,
+    clock_skew_sec:      i64     = 60,
+    allow_http_loopback: bool    = false,
+}
+
+root struct BffHttpReply {
+    status:     i64     = 500,
+    location:   u8[>..] = [],
+    set_cookie: u8[>..] = [],
+    body:       u8[>..] = [],
+}
+
+// BFF Route `/auth/login`: mints one-shot PKCE `S256` `linear PendingAuthTx` and returns `302 Found`.
+trusted fn bff_handle_login(cfg: const BffConfig&, now_mono: time::MonoNs,
+                            out_reply: BffHttpReply&) -> linear PendingAuthTx, bool {
+    out_reply.status = 400;
+    out_reply.location.clear();
+    out_reply.set_cookie.clear();
+    out_reply.body.clear();
+    var auth_url: u8[>..] = [];
+    let tx, ok = begin_auth_tx(cfg.issuer_id[..], cfg.expected_issuer[..], cfg.auth_endpoint[..],
+                               cfg.client_id[..], cfg.redirect_origin[..], cfg.scope[..],
+                               now_mono, auth_url, cfg.allow_http_loopback);
+    if !ok {
+        out_reply.body.append("invalid auth configuration");
+        return tx, false;
+    }
+    out_reply.status = 302;
+    out_reply.location.append(auth_url[..]);
+    return tx, true;
+}
+
+// BFF Route `/auth/<issuer_id>/callback`: consumes `linear PendingAuthTx` (enforcing RFC 9207 `iss`,
+// constant-time `state`, PKCE `code_verifier`), exchanges `code` with IdP, verifies ID token & `nonce`,
+// mints `__Host-sid` session in `GforkKV`, and emits `302 Found` + `Set-Cookie`!
+trusted fn bff_handle_callback<D>(cfg: const BffConfig&, var tx: linear PendingAuthTx,
+                                  cb_path: const u8[:], cb_iss: const u8[:],
+                                  cb_state: const u8[:], cb_code: const u8[:],
+                                  jwks_cache: const JwksCache&, adapter: IdpAdapter,
+                                  allowed_algs: u8, opts: const http_client::RequestOpts&,
+                                  dns: http_client::DnsCache&,
+                                  kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                                  dev: D&, s: sim::Sim&,
+                                  now_mono: time::MonoNs, now_wall: time::WallSec,
+                                  out_reply: BffHttpReply&) -> VerifiedViewer, bool {
+    out_reply.status = 401;
+    out_reply.location.clear();
+    out_reply.set_cookie.clear();
+    out_reply.body.clear();
+    var verifier: u8[>..] = [];
+    var nonce: u8[>..] = [];
+    defer {
+        secure_zero(verifier[..]);
+        secure_zero(nonce[..]);
+    }
+    if !finish_auth_tx(tx, cb_path, cb_iss, cb_state, cb_code, now_mono, verifier, nonce) {
+        out_reply.body.append("invalid callback state or issuer");
+        return VerifiedViewer {}, false;
+    }
+    var redir: u8[>..] = [];
+    format(redir, strip_trailing_slash(cfg.redirect_origin[..]), cb_path);
+    var tok = TokenExchangeResp {};
+    defer {
+        secure_zero(tok.access_token[..]);
+        secure_zero(tok.refresh_token[..]);
+    }
+    if !exchange_code_http(cfg.token_endpoint[..], cfg.client_id[..], cfg.client_secret[..],
+                           redir[..], cb_code, verifier[..], opts, dns, tok, cfg.allow_http_loopback) {
+        out_reply.status = 502;
+        out_reply.body.append("token exchange failed");
+        return VerifiedViewer {}, false;
+    }
+    var claims = OidcClaims {};
+    let snap = atomic_snap_read(jwks_cache.snap);
+    if !verify_jwt(tok.id_token[..], snap, cfg.expected_issuer[..], cfg.client_id[..],
+                   nonce[..], adapter, allowed_algs, now_wall, cfg.clock_skew_sec, claims, false) {
+        out_reply.body.append("id_token verification failed");
+        return VerifiedViewer {}, false;
+    }
+    var sid: u8[>..] = [];
+    var fam: u8[>..] = [];
+    defer {
+        secure_zero(sid[..]);
+        secure_zero(fam[..]);
+    }
+    let viewer, ok_m = bff_mint_session(kv, core, dev, s, claims, tok.refresh_token[..],
+                                        now_wall, cfg.session_ttl_sec, sid, fam);
+    if !ok_m {
+        out_reply.status = 500;
+        out_reply.body.append("session mint failed");
+        return VerifiedViewer {}, false;
+    }
+    if !format_host_sid_cookie(sid[..], cfg.session_ttl_sec, out_reply.set_cookie) {
+        out_reply.status = 500;
+        out_reply.body.append("cookie format failed");
+        return VerifiedViewer {}, false;
+    }
+    out_reply.status = 302;
+    out_reply.location.append(safe_bff_redirect_path(cfg.post_login_path[..]));
+    return viewer, true;
+}
+
+// BFF Route `/auth/logout`: enforces Fetch Metadata/Origin CSRF check, revokes session & family in `GforkKV`
+// fail-closed (returns 500 if revocation commit fails!), and clears `__Host-sid` (`Max-Age=0`)!
+fn bff_handle_logout<D>(cfg: const BffConfig&, method: const u8[:],
+                        sec_fetch_site: const u8[:], origin: const u8[:],
+                        cookie_hdr: const u8[:],
+                        kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                        dev: D&, s: sim::Sim&, out_reply: BffHttpReply&) -> bool {
+    out_reply.status = 403;
+    out_reply.location.clear();
+    out_reply.set_cookie.clear();
+    out_reply.body.clear();
+    if method != "POST" {
+        out_reply.status = 405;
+        out_reply.body.append("method not allowed");
+        return false;
+    }
+    if !check_csrf_fetch_metadata(method, sec_fetch_site, origin, cfg.redirect_origin[..]) {
+        out_reply.body.append("csrf check failed");
+        return false;
+    }
+    var sid: u8[>..] = [];
+    defer secure_zero(sid[..]);
+    if extract_host_sid(cookie_hdr, sid) {
+        let k_sid = str("sid:", sid[..]);
+        var sraw: u8[>..] = [];
+        let found, gok = gfork_kv::kv_get(kv, core, dev, s, k_sid[..], sraw);
+        if !gok {
+            out_reply.status = 500;
+            out_reply.body.append("session store read failed");
+            return false;
+        }
+        var dec = DecodedSession {};
+        var batch = gfork_kv::KvBatch {};
+        gfork_kv::batch_del(batch, k_sid[..]);
+        if found && decode_session_rec(sraw[..], sid[..], dec) && dec.fam_len > 0 {
+            let k_fam = str("fam:", dec.fam_id[..dec.fam_len]);
+            var rev_f: u8[>..] = [];
+            encode_family_rec(dec.generation, true, "", rev_f);
+            gfork_kv::batch_put(batch, k_fam[..], rev_f[..]);
+        }
+        let _, ok_c = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
+        if !ok_c {
+            out_reply.status = 500;
+            out_reply.body.append("session revocation commit failed");
+            return false;
+        }
+    }
+    format_clear_host_sid_cookie(out_reply.set_cookie);
+    out_reply.status = 302;
+    out_reply.location.append(safe_bff_redirect_path(cfg.post_logout_path[..]));
+    return true;
+}
+
+// ============================================================================
+// Stage 38B + 43C 95/5 Level-1 `app::wire` Plugin (`oidc::p()`)
+// Emits `oidc_default_jwks_cache()` AND turnkey BFF route entrypoints
+// (`oidc_bff_login` / `oidc_bff_logout`) + compile-time auth checks.
+// ============================================================================
+
+trusted fn bff_handle_login_ns(cfg: const BffConfig&, now_ns: i64,
+                               out_reply: BffHttpReply&) -> linear PendingAuthTx, bool {
+    return bff_handle_login(cfg, time::mono_from_ns(now_ns), out_reply);
+}
 
 fn emit_plugin_wiring() {
     var out: u8[>..] = [];
     out.append("fn oidc_default_jwks_cache() -> oidc::JwksCache {\n");
     out.append("    return oidc::jwks_cache_new(30000);\n");
+    out.append("}\n");
+    out.append("fn oidc_bff_login(cfg: const oidc::BffConfig&, now_ns: i64, reply: oidc::BffHttpReply&) -> linear oidc::PendingAuthTx, bool {\n");
+    out.append("    return oidc::bff_handle_login_ns(cfg, now_ns, reply);\n");
+    out.append("}\n");
+    out.append("fn oidc_bff_logout<KV, C, D, S>(cfg: const oidc::BffConfig&, method: const u8[:], sfs: const u8[:], orig: const u8[:], cookie: const u8[:], kv: KV&, core: C&, dev: D&, s: S&, reply: oidc::BffHttpReply&) -> bool {\n");
+    out.append("    return oidc::bff_handle_logout(cfg, method, sfs, orig, cookie, kv, core, dev, s, reply);\n");
     out.append("}\n");
     emit(out[..]);
 }

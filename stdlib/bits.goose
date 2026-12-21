@@ -186,3 +186,417 @@ fn not(a: mask&) {
     for i in a.words.len { a.words[i] = ~a.words[i]; }
     mask_tail_bits(a);
 }
+
+// ============================================================================
+// Stage 43C (`CP-205`): Pure-Goose 8-bit & 16-bit Binary Fuse Filters
+// (Graf & Lemire, JEA '22: 3-wise fuse peeling, 0 false negatives, 3 lookups,
+//  ~9 bits/key at 0.39% FPR [BinaryFuse8] & ~18 bits/key at 0.0015% FPR [BinaryFuse16]).
+// Shared across GforkLedger, s3_dr, GforkKV, and GforkColumns (0 upward imports!).
+// ============================================================================
+
+struct BinaryFuse8 {
+    seed:         u64     = 0,
+    seg_len:      u32     = 0,
+    seg_len_mask: u32     = 0,
+    seg_cnt_len:  u32     = 0,
+    fingerprints: u8[>..] = [],
+}
+
+struct BinaryFuse16 {
+    seed:         u64      = 0,
+    seg_len:      u32      = 0,
+    seg_len_mask: u32      = 0,
+    seg_cnt_len:  u32      = 0,
+    fingerprints: u16[>..] = [],
+}
+
+pure fn bf_mix64(x0: u64) -> u64 {
+    var x = x0;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+pure fn bf_hashes(h: u64, seg_len: u32, seg_len_mask: u32, seg_cnt_len: u32) -> u32, u32, u32 {
+    let hi = mul_hi(h, seg_cnt_len) as! u32;
+    let h0 = hi;
+    var h1 = h0 + seg_len;
+    var h2 = h1 + seg_len;
+    h1 ^= ((h >> 18) as! u32) & seg_len_mask;
+    h2 ^= (h as! u32) & seg_len_mask;
+    return h0, h1, h2;
+}
+
+pure fn bf_choose_params(n: i64) -> u32, u32, u32, i64 {
+    var sl: u32 = 16;
+    if n > 1048576 { sl = 4096; }
+    else if n > 65536 { sl = 1024; }
+    else if n > 4096 { sl = 256; }
+    else if n > 256 { sl = 64; }
+    let sl_i = sl as i64;
+    // Graf-Lemire 3-wise sizing: ~1.14x at scale, slightly looser for tiny n so peeling succeeds in 1-2 tries.
+    var cap = if n >= 4096 { (n * 115) / 100 + 2 * sl_i } else { (n * 130) / 100 + 3 * sl_i };
+    let rem = cap % sl_i;
+    if rem != 0 { cap += sl_i - rem; }
+    if cap < 3 * sl_i { cap = 3 * sl_i; }
+    let seg_cnt = (cap / sl_i) as! u32;
+    let seg_cnt_len = (seg_cnt - 2) * sl;
+    return sl, sl - 1, seg_cnt_len, cap;
+}
+
+// Dedup `keys` into sorted unique `u64` array so duplicate input keys never stall fuse peeling.
+fn bf_sort_dedup_u64(keys: const u64[:], uniq_out: u64[>..]&) {
+    uniq_out.clear();
+    if keys.len == 0 { return; }
+    uniq_out.append(keys);
+    // Iterative heapsort (O(N log N), 0 recursion, 0 extra imports).
+    let n = uniq_out.len;
+    var start = n / 2;
+    while start > 0 {
+        start -= 1;
+        var root = start;
+        loop {
+            let child = root * 2 + 1;
+            if child >= n { break; }
+            var sw = root;
+            if uniq_out[sw] < uniq_out[child] { sw = child; }
+            if child + 1 < n && uniq_out[sw] < uniq_out[child + 1] { sw = child + 1; }
+            if sw == root { break; }
+            let tmp = uniq_out[root]; uniq_out[root] = uniq_out[sw]; uniq_out[sw] = tmp;
+            root = sw;
+        }
+    }
+    var end = n - 1;
+    while end > 0 {
+        let tmp = uniq_out[end]; uniq_out[end] = uniq_out[0]; uniq_out[0] = tmp;
+        var root: i64 = 0;
+        loop {
+            let child = root * 2 + 1;
+            if child >= end { break; }
+            var sw = root;
+            if uniq_out[sw] < uniq_out[child] { sw = child; }
+            if child + 1 < end && uniq_out[sw] < uniq_out[child + 1] { sw = child + 1; }
+            if sw == root { break; }
+            let t2 = uniq_out[root]; uniq_out[root] = uniq_out[sw]; uniq_out[sw] = t2;
+            root = sw;
+        }
+        end -= 1;
+    }
+    var w: i64 = 1;
+    for r in 1..n {
+        if uniq_out[r] != uniq_out[w - 1] {
+            uniq_out[w] = uniq_out[r];
+            w += 1;
+        }
+    }
+    uniq_out.resize(w, 0);
+}
+
+// Shared 3-wise Binary Fuse peeling engine: returns `(ok, seed, seg_len, seg_len_mask, seg_cnt_len, cap)`
+// with peeled `(stack_h, stack_pos)` ready for 8-bit or 16-bit fingerprint back-substitution!
+fn bf_peel_core(uniq: const u64[:], stack_h: u64[>..]&, stack_pos: u32[>..]&) -> bool, u64, u32, u32, u32, i64 {
+    stack_h.clear();
+    stack_pos.clear();
+    let n = uniq.len;
+    if n == 0 { return true, 0, 0, 0, 0, 0; }
+    var sl, sl_mask, scl, cap = bf_choose_params(n);
+    var t2count: u32[>..] = [];
+    var t2hash: u64[>..] = [];
+    var alone: u32[>..] = [];
+    var seed: u64 = 0x726B2B9D438B9D4D;
+    for attempt in 0..64 {
+        if attempt == 24 || attempt == 44 {
+            // Widen capacity slightly on rare adversarial seed collisions so build never fails.
+            cap += (sl as i64) * 4;
+            let seg_cnt = (cap / sl) as! u32;
+            scl = (seg_cnt - 2) * sl;
+        }
+        seed = bf_mix64(seed + 0x9E3779B97F4A7C15 + (attempt as! u64));
+        t2count.clear(); t2count.resize(cap, 0);
+        t2hash.clear();  t2hash.resize(cap, 0);
+        alone.clear();
+        stack_h.clear();
+        stack_pos.clear();
+        for k in uniq {
+            let h = bf_mix64(k + seed);
+            let h0, h1, h2 = bf_hashes(h, sl, sl_mask, scl);
+            t2count[h0] += 1; t2hash[h0] ^= h;
+            t2count[h1] += 1; t2hash[h1] ^= h;
+            t2count[h2] += 1; t2hash[h2] ^= h;
+        }
+        for i in 0..cap {
+            if t2count[i] == 1 { alone.push(i as! u32); }
+        }
+        var ai: i64 = 0;
+        while ai < alone.len {
+            let pos = alone[ai];
+            ai += 1;
+            if t2count[pos] != 1 { continue; }
+            let h = t2hash[pos];
+            stack_h.push(h);
+            stack_pos.push(pos);
+            let h0, h1, h2 = bf_hashes(h, sl, sl_mask, scl);
+            t2count[h0] -= 1; t2hash[h0] ^= h;
+            if t2count[h0] == 1 { alone.push(h0); }
+            t2count[h1] -= 1; t2hash[h1] ^= h;
+            if t2count[h1] == 1 { alone.push(h1); }
+            t2count[h2] -= 1; t2hash[h2] ^= h;
+            if t2count[h2] == 1 { alone.push(h2); }
+        }
+        if stack_h.len == n {
+            return true, seed, sl, sl_mask, scl, cap;
+        }
+    }
+    return false, 0, 0, 0, 0, 0;
+}
+
+fn bf8_build(bf: BinaryFuse8&, keys: const u64[:]) -> bool {
+    bf.seed = 0; bf.seg_len = 0; bf.seg_len_mask = 0; bf.seg_cnt_len = 0;
+    bf.fingerprints.clear();
+    if keys.len == 0 { return true; }
+    var uniq: u64[>..] = [];
+    bf_sort_dedup_u64(keys, uniq);
+    var stack_h: u64[>..] = [];
+    var stack_pos: u32[>..] = [];
+    let ok, seed, sl, sl_mask, scl, cap = bf_peel_core(uniq[..], stack_h, stack_pos);
+    if !ok { return false; }
+    bf.seed = seed;
+    bf.seg_len = sl;
+    bf.seg_len_mask = sl_mask;
+    bf.seg_cnt_len = scl;
+    bf.fingerprints.resize(cap, 0);
+    var i = stack_h.len;
+    while i > 0 {
+        i -= 1;
+        let h = stack_h[i];
+        let pos = stack_pos[i];
+        let h0, h1, h2 = bf_hashes(h, sl, sl_mask, scl);
+        let fp = (h ^ (h >> 32)) as! u8;
+        let cur = bf.fingerprints[h0] ^ bf.fingerprints[h1] ^ bf.fingerprints[h2];
+        bf.fingerprints[pos] ^= cur ^ fp;
+    }
+    return true;
+}
+
+pure fn bf8_contains(bf: const BinaryFuse8&, key: u64) -> bool {
+    if bf.fingerprints.len == 0 || bf.seg_cnt_len == 0 { return false; }
+    let h = bf_mix64(key + bf.seed);
+    let h0, h1, h2 = bf_hashes(h, bf.seg_len, bf.seg_len_mask, bf.seg_cnt_len);
+    if h0 >= bf.fingerprints.len || h1 >= bf.fingerprints.len || h2 >= bf.fingerprints.len {
+        return false;
+    }
+    let fp = (h ^ (h >> 32)) as! u8;
+    return (bf.fingerprints[h0] ^ bf.fingerprints[h1] ^ bf.fingerprints[h2]) == fp;
+}
+
+fn bf16_build(bf: BinaryFuse16&, keys: const u64[:]) -> bool {
+    bf.seed = 0; bf.seg_len = 0; bf.seg_len_mask = 0; bf.seg_cnt_len = 0;
+    bf.fingerprints.clear();
+    if keys.len == 0 { return true; }
+    var uniq: u64[>..] = [];
+    bf_sort_dedup_u64(keys, uniq);
+    var stack_h: u64[>..] = [];
+    var stack_pos: u32[>..] = [];
+    let ok, seed, sl, sl_mask, scl, cap = bf_peel_core(uniq[..], stack_h, stack_pos);
+    if !ok { return false; }
+    bf.seed = seed;
+    bf.seg_len = sl;
+    bf.seg_len_mask = sl_mask;
+    bf.seg_cnt_len = scl;
+    bf.fingerprints.resize(cap, 0);
+    var i = stack_h.len;
+    while i > 0 {
+        i -= 1;
+        let h = stack_h[i];
+        let pos = stack_pos[i];
+        let h0, h1, h2 = bf_hashes(h, sl, sl_mask, scl);
+        let fp = (h ^ (h >> 32)) as! u16;
+        let cur = bf.fingerprints[h0] ^ bf.fingerprints[h1] ^ bf.fingerprints[h2];
+        bf.fingerprints[pos] ^= cur ^ fp;
+    }
+    return true;
+}
+
+pure fn bf16_contains(bf: const BinaryFuse16&, key: u64) -> bool {
+    if bf.fingerprints.len == 0 || bf.seg_cnt_len == 0 { return false; }
+    let h = bf_mix64(key + bf.seed);
+    let h0, h1, h2 = bf_hashes(h, bf.seg_len, bf.seg_len_mask, bf.seg_cnt_len);
+    if h0 >= bf.fingerprints.len || h1 >= bf.fingerprints.len || h2 >= bf.fingerprints.len {
+        return false;
+    }
+    let fp = (h ^ (h >> 32)) as! u16;
+    return (bf.fingerprints[h0] ^ bf.fingerprints[h1] ^ bf.fingerprints[h2]) == fp;
+}
+
+fn bf8_encode(bf: const BinaryFuse8&, out: u8[>..]&) {
+    let base = out.len;
+    out.resize(base + 24 + bf.fingerprints.len, 0);
+    store_le64(out[..], base + 0, bf.seed);
+    store_le32(out[..], base + 8, bf.seg_len);
+    store_le32(out[..], base + 12, bf.seg_len_mask);
+    store_le32(out[..], base + 16, bf.seg_cnt_len);
+    store_le32(out[..], base + 20, bf.fingerprints.len as! u32);
+    if bf.fingerprints.len > 0 {
+        out[base + 24..base + 24 + bf.fingerprints.len].copy_from(bf.fingerprints[..]);
+    }
+}
+
+fn bf8_decode(buf: const u8[:], pos: i64&, out: BinaryFuse8&) -> bool {
+    if pos < 0 || buf.len - pos < 24 { return false; }
+    let seed = load_le64(buf, pos + 0);
+    let sl = load_le32(buf, pos + 8) as! u32;
+    let sl_mask = load_le32(buf, pos + 12) as! u32;
+    let scl = load_le32(buf, pos + 16) as! u32;
+    let n = (load_le32(buf, pos + 20) as! u32) as i64;
+    if n < 0 || n > buf.len - (pos + 24) { return false; }
+    if n > 0 {
+        if sl == 0 || sl > 0x10000000 || (sl & (sl - 1)) != 0 || sl_mask != sl - 1 { return false; }
+        if scl == 0 || (scl & sl_mask) != 0 || scl + 2 * (sl as i64) > n { return false; }
+    }
+    out.seed = seed;
+    out.seg_len = sl;
+    out.seg_len_mask = sl_mask;
+    out.seg_cnt_len = scl;
+    out.fingerprints.clear();
+    if n > 0 { out.fingerprints.append(buf[pos + 24..pos + 24 + n]); }
+    pos += 24 + n;
+    return true;
+}
+
+fn bf16_encode(bf: const BinaryFuse16&, out: u8[>..]&) {
+    let base = out.len;
+    let n = bf.fingerprints.len;
+    out.resize(base + 24 + n * 2, 0);
+    store_le64(out[..], base + 0, bf.seed);
+    store_le32(out[..], base + 8, bf.seg_len);
+    store_le32(out[..], base + 12, bf.seg_len_mask);
+    store_le32(out[..], base + 16, bf.seg_cnt_len);
+    store_le32(out[..], base + 20, n as! u32);
+    for i in 0..n {
+        let v = bf.fingerprints[i];
+        out[base + 24 + i * 2] = v as! u8;
+        out[base + 24 + i * 2 + 1] = (v >> 8) as! u8;
+    }
+}
+
+fn bf16_decode(buf: const u8[:], pos: i64&, out: BinaryFuse16&) -> bool {
+    if pos < 0 || buf.len - pos < 24 { return false; }
+    let seed = load_le64(buf, pos + 0);
+    let sl = load_le32(buf, pos + 8) as! u32;
+    let sl_mask = load_le32(buf, pos + 12) as! u32;
+    let scl = load_le32(buf, pos + 16) as! u32;
+    let n = (load_le32(buf, pos + 20) as! u32) as i64;
+    if n < 0 || n > (buf.len - (pos + 24)) / 2 { return false; }
+    if n > 0 {
+        if sl == 0 || sl > 0x10000000 || (sl & (sl - 1)) != 0 || sl_mask != sl - 1 { return false; }
+        if scl == 0 || (scl & sl_mask) != 0 || scl + 2 * (sl as i64) > n { return false; }
+    }
+    out.seed = seed;
+    out.seg_len = sl;
+    out.seg_len_mask = sl_mask;
+    out.seg_cnt_len = scl;
+    out.fingerprints.clear();
+    out.fingerprints.resize(n, 0);
+    for i in 0..n {
+        let lo = buf[pos + 24 + i * 2] as u16;
+        let hi = buf[pos + 24 + i * 2 + 1] as u16;
+        out.fingerprints[i] = lo | (hi << 8);
+    }
+    pos += 24 + n * 2;
+    return true;
+}
+
+// Flat-slab 8-bit Binary Fuse descriptor (zero nested arrays — idiomatic Goose for multi-chunk engines!).
+struct BinaryFuseDesc {
+    seed:         u64 = 0,
+    seg_len:      u32 = 0,
+    seg_len_mask: u32 = 0,
+    seg_cnt_len:  u32 = 0,
+    fp_off:       i64 = 0,
+    fp_len:       i64 = 0,
+}
+
+fn bf8_append_slab(keys: const u64[:], descs: BinaryFuseDesc[>..]&, fp_slab: u8[>..]&) -> bool {
+    var bf = BinaryFuse8 {};
+    if !bf8_build(bf, keys) {
+        descs.push(BinaryFuseDesc {});
+        return false;
+    }
+    let off = fp_slab.len;
+    if bf.fingerprints.len > 0 { fp_slab.append(bf.fingerprints[..]); }
+    descs.push(BinaryFuseDesc {
+        seed: bf.seed, seg_len: bf.seg_len, seg_len_mask: bf.seg_len_mask,
+        seg_cnt_len: bf.seg_cnt_len, fp_off: off, fp_len: bf.fingerprints.len,
+    });
+    return true;
+}
+
+pure fn bf8_slab_contains(d: const BinaryFuseDesc&, fp_slab: const u8[:], key: u64) -> bool {
+    if d.fp_len <= 0 || d.seg_cnt_len == 0 || d.fp_off < 0 || d.fp_off + d.fp_len > fp_slab.len {
+        return false;
+    }
+    let h = bf_mix64(key + d.seed);
+    let h0, h1, h2 = bf_hashes(h, d.seg_len, d.seg_len_mask, d.seg_cnt_len);
+    if h0 >= d.fp_len || h1 >= d.fp_len || h2 >= d.fp_len {
+        return false;
+    }
+    let fp = (h ^ (h >> 32)) as! u8;
+    return (fp_slab[d.fp_off + h0] ^ fp_slab[d.fp_off + h1] ^ fp_slab[d.fp_off + h2]) == fp;
+}
+
+fn bf8_desc_encode(d: const BinaryFuseDesc&, fp_slab: const u8[:], out: u8[>..]&) {
+    let base = out.len;
+    let n = if d.fp_len > 0 && d.fp_off >= 0 && d.fp_off + d.fp_len <= fp_slab.len { d.fp_len } else { 0 };
+    out.resize(base + 24 + n, 0);
+    store_le64(out[..], base + 0, d.seed);
+    store_le32(out[..], base + 8, d.seg_len);
+    store_le32(out[..], base + 12, d.seg_len_mask);
+    store_le32(out[..], base + 16, d.seg_cnt_len);
+    store_le32(out[..], base + 20, n as! u32);
+    if n > 0 { out[base + 24..base + 24 + n].copy_from(fp_slab[d.fp_off..d.fp_off + n]); }
+}
+
+fn bf8_desc_decode(buf: const u8[:], pos: i64&, descs: BinaryFuseDesc[>..]&, fp_slab: u8[>..]&) -> bool {
+    if pos < 0 || buf.len - pos < 24 { return false; }
+    let seed = load_le64(buf, pos + 0);
+    let sl = load_le32(buf, pos + 8) as! u32;
+    let sl_mask = load_le32(buf, pos + 12) as! u32;
+    let scl = load_le32(buf, pos + 16) as! u32;
+    let n = (load_le32(buf, pos + 20) as! u32) as i64;
+    if n < 0 || n > buf.len - (pos + 24) { return false; }
+    if n > 0 {
+        if sl == 0 || sl > 0x10000000 || (sl & (sl - 1)) != 0 || sl_mask != sl - 1 { return false; }
+        if scl == 0 || (scl & sl_mask) != 0 || scl + 2 * (sl as i64) > n { return false; }
+    }
+    let off = fp_slab.len;
+    if n > 0 { fp_slab.append(buf[pos + 24..pos + 24 + n]); }
+    descs.push(BinaryFuseDesc {
+        seed: seed, seg_len: sl, seg_len_mask: sl_mask, seg_cnt_len: scl, fp_off: off, fp_len: n,
+    });
+    pos += 24 + n;
+    return true;
+}
+
+// Flat-slab 16-bit Binary Fuse helpers (18 bits/key, 0.0015% FPR, 0 raw key retention!).
+fn bf16_append_slab(keys: const u64[:], descs: BinaryFuseDesc[>..]&, fp_slab: u16[>..]&) -> bool {
+    var bf = BinaryFuse16 {};
+    if !bf16_build(bf, keys) { return false; }
+    let off = fp_slab.len;
+    if bf.fingerprints.len > 0 { fp_slab.append(bf.fingerprints[..]); }
+    descs.push(BinaryFuseDesc {
+        seed: bf.seed, seg_len: bf.seg_len, seg_len_mask: bf.seg_len_mask,
+        seg_cnt_len: bf.seg_cnt_len, fp_off: off, fp_len: bf.fingerprints.len,
+    });
+    return true;
+}
+
+pure fn bf16_slab_contains(d: const BinaryFuseDesc&, fp_slab: const u16[:], key: u64) -> bool {
+    if d.fp_len <= 0 || d.seg_cnt_len == 0 || d.fp_off < 0 || d.fp_off + d.fp_len > fp_slab.len {
+        return false;
+    }
+    let h = bf_mix64(key + d.seed);
+    let h0, h1, h2 = bf_hashes(h, d.seg_len, d.seg_len_mask, d.seg_cnt_len);
+    if h0 >= d.fp_len || h1 >= d.fp_len || h2 >= d.fp_len { return false; }
+    let fp = (h ^ (h >> 32)) as! u16;
+    return (fp_slab[d.fp_off + h0] ^ fp_slab[d.fp_off + h1] ^ fp_slab[d.fp_off + h2]) == fp;
+}

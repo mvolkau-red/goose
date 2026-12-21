@@ -8,6 +8,7 @@
 import std;
 import math;
 import binary;
+import bits;
 import vsimd;
 import sort_simd;
 import search;
@@ -548,6 +549,7 @@ struct ChunkMeta {
     str_base:   i64     = 0, // base offset into str_data or dict_data
     valid_off:  i64     = -1, // -1 if non-null; else start index in tbl.valid_words
     has_null:   bool    = false,
+    fuse_idx:   i32     = -1, // Stage 43C: optional `bits::BinaryFuse8` dictionary-pruning filter index
     zone:       ZoneMap = ZoneMap {},
 }
 
@@ -572,6 +574,9 @@ root struct Table {
     str_data:   u8[>..]        = [],
     dict_offs:  u32[>..]       = [],
     dict_data:  u8[>..]        = [],
+    // Stage 43C: Shared `bits::BinaryFuse8` flat-slab dictionary/string filters (3-probe O(1) RG pruning!)
+    dict_fuse_descs: bits::BinaryFuseDesc[>..] = [],
+    dict_fuse_fp:    u8[>..]                   = [],
 }
 
 fn table_reset(tbl: Table&) {
@@ -582,6 +587,8 @@ fn table_reset(tbl: Table&) {
     tbl.valid_words.clear();
     tbl.total_rows = 0;
     tbl.read_lsn = 0;
+    tbl.dict_fuse_descs.clear();
+    tbl.dict_fuse_fp.clear();
     tbl.i32s.clear();
     tbl.i64s.clear();
     tbl.u32s.clear();
@@ -890,18 +897,36 @@ fn append_str_chunk(tbl: Table&, strs: const u8[:][:], valid_mask: const u64[:] 
         cm.str_base = tbl.dict_data.len;
         tbl.dict_offs.append(pool.dict_offs[..]);
         tbl.dict_data.append(pool.dict_data[..]);
+        if cm.dict_count > 0 {
+            var dkhs: u64[>..] = [];
+            for di in 0..cm.dict_count {
+                dkhs.push(dict_hash_bytes(dict_entry(tbl, cm, di)));
+            }
+            let fidx = tbl.dict_fuse_descs.len as! i32;
+            if bits::bf8_append_slab(dkhs[..], tbl.dict_fuse_descs, tbl.dict_fuse_fp) {
+                cm.fuse_idx = fidx;
+            }
+        }
     } else {
         cm.codec = Codec.RawVarlen;
         cm.off = tbl.str_offs.len;
         cm.str_base = tbl.str_data.len;
         var rel: u32 = 0;
         tbl.str_offs.push(0);
+        var skhs: u64[>..] = [];
         for i in 0..strs.len {
             if chunk_is_valid(tbl, cm, i) {
                 tbl.str_data.append(strs[i]);
                 rel += strs[i].len as! u32;
+                skhs.push(dict_hash_bytes(strs[i]));
             }
             tbl.str_offs.push(rel);
+        }
+        if skhs.len > 0 {
+            let fidx = tbl.dict_fuse_descs.len as! i32;
+            if bits::bf8_append_slab(skhs[..], tbl.dict_fuse_descs, tbl.dict_fuse_fp) {
+                cm.fuse_idx = fidx;
+            }
         }
     }
     tbl.chunks.push(cm);
@@ -928,6 +953,16 @@ fn append_dict_str_chunk(tbl: Table&, codes: const u32[:], d_offs: const u32[:],
     cm.str_base = tbl.dict_data.len;
     tbl.dict_offs.append(d_offs);
     tbl.dict_data.append(d_data);
+    if cm.dict_count > 0 {
+        var dkhs: u64[>..] = [];
+        for di in 0..cm.dict_count {
+            dkhs.push(dict_hash_bytes(dict_entry(tbl, cm, di)));
+        }
+        let fidx = tbl.dict_fuse_descs.len as! i32;
+        if bits::bf8_append_slab(dkhs[..], tbl.dict_fuse_descs, tbl.dict_fuse_fp) {
+            cm.fuse_idx = fidx;
+        }
+    }
     tbl.chunks.push(cm);
 }
 
@@ -1186,6 +1221,12 @@ simd fn filter_eq_f64(tbl: const Table&, cm: const ChunkMeta&, target: f64) -> S
 simd fn filter_str_eq(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:]) -> SelMask {
     var m = SelMask { len: cm.len, words: [0; 32] };
     if cm.zone.non_null_count == 0 { return m; }
+    // Stage 43C: O(1) 3-probe `bits::BinaryFuse8` negative-lookup RG prune!
+    if cm.fuse_idx >= 0 && cm.fuse_idx < tbl.dict_fuse_descs.len {
+        if !bits::bf8_slab_contains(tbl.dict_fuse_descs[cm.fuse_idx], tbl.dict_fuse_fp[..], dict_hash_bytes(needle)) {
+            return m;
+        }
+    }
     if cm.codec == Codec.Dict {
         var found: i64 = -1;
         for d in 0..cm.dict_count {
@@ -2516,4 +2557,412 @@ fn table_apply_wal_op(tbl: Table&, op: u8, table_id: u8, lsn: u64,
         return true;
     }
     return false;
+}
+
+// ============================================================================
+// Stage 43C: 98% Analytical Query Surface — General `i64`/`Str` Hash GroupBy
+// (`MIN`/`MAX`/`AVG`/`COUNT(DISTINCT)`), Left/Semi/Anti Hash Joins,
+// `ROW_NUMBER`/`LAG`/Running-`SUM` Window Functions, & `#record`->`Columns` Bridge!
+// ============================================================================
+
+struct HashGroupRes {
+    key_i64:      i64 = 0,
+    key_off:      i64 = 0,
+    key_len:      i64 = 0,
+    count:        i64 = 0,
+    distinct_cnt: i64 = 0,
+    sum:          f64 = 0.0,
+    min_v:        f64 = 0.0,
+    max_v:        f64 = 0.0,
+    avg_v:        f64 = 0.0,
+}
+
+pure fn gc_mix64(x0: u64) -> u64 {
+    var x = x0 ^ (x0 >> 30);
+    x *= 0xBF58476D1CE4E5B9;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+// Distinct `(group_idx, val_bits)` open-addressed set helper for exact `COUNT(DISTINCT)`.
+fn gc_distinct_add(ht_g: i32[>..]&, ht_v: u64[>..]&, gidx: i32, vbits: u64, used: i64&) -> bool {
+    if ht_g.len == 0 || (used + 1) * 2 >= ht_g.len {
+        let ncap = if ht_g.len == 0 { 64 } else { ht_g.len * 2 };
+        var ng: i32[>..] = []; ng.resize(ncap, -1);
+        var nv: u64[>..] = []; nv.resize(ncap, 0);
+        let nmask = (ncap - 1) as! u64;
+        for i in 0..ht_g.len {
+            if ht_g[i] >= 0 {
+                var p = (gc_mix64(((ht_g[i] as u64) << 32) ^ ht_v[i]) & nmask) as! i64;
+                while ng[p] >= 0 { p = (p + 1) & (ncap - 1); }
+                ng[p] = ht_g[i]; nv[p] = ht_v[i];
+            }
+        }
+        ht_g.clear(); ht_g.append(ng[..]);
+        ht_v.clear(); ht_v.append(nv[..]);
+    }
+    let cap = ht_g.len;
+    let mask = (cap - 1) as! u64;
+    var p = (gc_mix64(((gidx as u64) << 32) ^ vbits) & mask) as! i64;
+    while true {
+        if ht_g[p] < 0 {
+            ht_g[p] = gidx; ht_v[p] = vbits; used += 1;
+            return true;
+        }
+        if ht_g[p] == gidx && ht_v[p] == vbits { return false; }
+        p = (p + 1) & (cap - 1);
+    }
+    return false;
+}
+
+// General `i64`-keyed Hash GroupBy computing exact `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, & `COUNT(DISTINCT)`!
+fn hash_groupby_i64_f64(tbl: const Table&, group_col: i64, val_col: i64,
+                        out_groups: HashGroupRes[>..]&) -> bool {
+    out_groups.clear();
+    if group_col < 0 || group_col >= tbl.schema.len || val_col < 0 || val_col >= tbl.schema.len { return false; }
+    if tbl.schema[group_col].col_type != ColType.I64 || tbl.schema[val_col].col_type != ColType.F64 { return false; }
+    var ht_k: i64[>..] = []; ht_k.resize(64, 0);
+    var ht_v: i32[>..] = []; ht_v.resize(64, -1);
+    var d_g: i32[>..] = []; var d_v: u64[>..] = []; var d_used: i64 = 0;
+
+    for rg in 0..tbl.rg_rows.len {
+        let gc = chunk_at(tbl, rg, group_col);
+        let vc = chunk_at(tbl, rg, val_col);
+        for r in 0..gc.len {
+            if !chunk_is_valid(tbl, gc, r) || !chunk_is_valid(tbl, vc, r) { continue; }
+            let gk = tbl.i64s[gc.off + r];
+            let fv = tbl.f64s[vc.off + r];
+            if fv != fv { continue; } // SQL ignores NaN in aggregates
+            if (out_groups.len + 1) * 2 >= ht_v.len {
+                let ncap = ht_v.len * 2;
+                var nk: i64[>..] = []; nk.resize(ncap, 0);
+                var nv: i32[>..] = []; nv.resize(ncap, -1);
+                let nm = (ncap - 1) as! u64;
+                for i in 0..ht_v.len {
+                    if ht_v[i] >= 0 {
+                        var p = (gc_mix64(ht_k[i] as! u64) & nm) as! i64;
+                        while nv[p] >= 0 { p = (p + 1) & (ncap - 1); }
+                        nk[p] = ht_k[i]; nv[p] = ht_v[i];
+                    }
+                }
+                ht_k.clear(); ht_k.append(nk[..]);
+                ht_v.clear(); ht_v.append(nv[..]);
+            }
+            let cap = ht_v.len;
+            var p = (gc_mix64(gk as! u64) & ((cap - 1) as! u64)) as! i64;
+            var gi: i32 = -1;
+            while true {
+                if ht_v[p] < 0 {
+                    gi = out_groups.len as! i32;
+                    ht_k[p] = gk; ht_v[p] = gi;
+                    out_groups.push(HashGroupRes {
+                        key_i64: gk, count: 1, distinct_cnt: 0, sum: fv, min_v: fv, max_v: fv, avg_v: fv,
+                    });
+                    break;
+                }
+                if ht_k[p] == gk {
+                    gi = ht_v[p];
+                    out_groups[gi].count += 1;
+                    out_groups[gi].sum += fv;
+                    if fv < out_groups[gi].min_v { out_groups[gi].min_v = fv; }
+                    if fv > out_groups[gi].max_v { out_groups[gi].max_v = fv; }
+                    break;
+                }
+                p = (p + 1) & (cap - 1);
+            }
+            let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
+            if gc_distinct_add(d_g, d_v, gi, norm_b, d_used) {
+                out_groups[gi].distinct_cnt += 1;
+            }
+        }
+    }
+    for i in 0..out_groups.len {
+        if out_groups[i].count > 0 {
+            out_groups[i].avg_v = out_groups[i].sum / out_groups[i].count;
+        }
+    }
+    return true;
+}
+
+// General `Str`-keyed Hash GroupBy computing exact `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, & `COUNT(DISTINCT)`!
+fn hash_groupby_str_f64(tbl: const Table&, group_col: i64, val_col: i64,
+                        out_keys_buf: u8[>..]&, out_groups: HashGroupRes[>..]&) -> bool {
+    out_keys_buf.clear();
+    out_groups.clear();
+    if group_col < 0 || group_col >= tbl.schema.len || val_col < 0 || val_col >= tbl.schema.len { return false; }
+    if tbl.schema[group_col].col_type != ColType.Str || tbl.schema[val_col].col_type != ColType.F64 { return false; }
+    var ht_h: u64[>..] = []; ht_h.resize(64, 0);
+    var ht_v: i32[>..] = []; ht_v.resize(64, -1);
+    var d_g: i32[>..] = []; var d_v: u64[>..] = []; var d_used: i64 = 0;
+
+    for rg in 0..tbl.rg_rows.len {
+        let gc = chunk_at(tbl, rg, group_col);
+        let vc = chunk_at(tbl, rg, val_col);
+        for r in 0..gc.len {
+            if !chunk_is_valid(tbl, gc, r) || !chunk_is_valid(tbl, vc, r) { continue; }
+            let sk = str_get(tbl, gc, r);
+            let fv = tbl.f64s[vc.off + r];
+            if fv != fv { continue; }
+            let h = dict_hash_bytes(sk);
+            if (out_groups.len + 1) * 2 >= ht_v.len {
+                let ncap = ht_v.len * 2;
+                var nh: u64[>..] = []; nh.resize(ncap, 0);
+                var nv: i32[>..] = []; nv.resize(ncap, -1);
+                let nm = (ncap - 1) as! u64;
+                for i in 0..ht_v.len {
+                    if ht_v[i] >= 0 {
+                        var p = (ht_h[i] & nm) as! i64;
+                        while nv[p] >= 0 { p = (p + 1) & (ncap - 1); }
+                        nh[p] = ht_h[i]; nv[p] = ht_v[i];
+                    }
+                }
+                ht_h.clear(); ht_h.append(nh[..]);
+                ht_v.clear(); ht_v.append(nv[..]);
+            }
+            let cap = ht_v.len;
+            var p = (h & ((cap - 1) as! u64)) as! i64;
+            var gi: i32 = -1;
+            while true {
+                if ht_v[p] < 0 {
+                    gi = out_groups.len as! i32;
+                    let koff = out_keys_buf.len;
+                    out_keys_buf.append(sk);
+                    ht_h[p] = h; ht_v[p] = gi;
+                    out_groups.push(HashGroupRes {
+                        key_off: koff, key_len: sk.len, count: 1, distinct_cnt: 0,
+                        sum: fv, min_v: fv, max_v: fv, avg_v: fv,
+                    });
+                    break;
+                }
+                let cand = ht_v[p];
+                if ht_h[p] == h &&
+                   out_groups[cand].key_len == sk.len &&
+                   compare(out_keys_buf[out_groups[cand].key_off..out_groups[cand].key_off + out_groups[cand].key_len], sk) == 0 {
+                    gi = cand;
+                    out_groups[gi].count += 1;
+                    out_groups[gi].sum += fv;
+                    if fv < out_groups[gi].min_v { out_groups[gi].min_v = fv; }
+                    if fv > out_groups[gi].max_v { out_groups[gi].max_v = fv; }
+                    break;
+                }
+                p = (p + 1) & (cap - 1);
+            }
+            let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
+            if gc_distinct_add(d_g, d_v, gi, norm_b, d_used) {
+                out_groups[gi].distinct_cnt += 1;
+            }
+        }
+    }
+    for i in 0..out_groups.len {
+        if out_groups[i].count > 0 {
+            out_groups[i].avg_v = out_groups[i].sum / out_groups[i].count;
+        }
+    }
+    return true;
+}
+
+// Left / Semi / Anti / Inner Hash Join on `i64` join keys (`right_row = -1` for unmatched Left/Anti rows!).
+enum JoinKind { Inner, Left, Semi, Anti }
+
+fn hash_join_i64_kind(left_tbl: const Table&, left_col: i64,
+                      right_tbl: const Table&, right_col: i64,
+                      kind: JoinKind, out: JoinMatch[>..]&) -> bool {
+    out.clear();
+    if left_col < 0 || left_col >= left_tbl.schema.len || right_col < 0 || right_col >= right_tbl.schema.len { return false; }
+    if left_tbl.schema[left_col].col_type != ColType.I64 || right_tbl.schema[right_col].col_type != ColType.I64 { return false; }
+    // Build hash map on right table: `(key -> linked list of right row ids)`.
+    var r_cap: i64 = 64;
+    while r_cap < (right_tbl.total_rows + 1) * 2 { r_cap *= 2; }
+    var head: i32[>..] = []; head.resize(r_cap, -1);
+    var r_keys: i64[>..] = [];
+    var r_rows: i64[>..] = [];
+    var r_next: i32[>..] = [];
+    let r_mask = (r_cap - 1) as! u64;
+    var r_global: i64 = 0;
+    for rg in 0..right_tbl.rg_rows.len {
+        let rc = chunk_at(right_tbl, rg, right_col);
+        for r in 0..rc.len {
+            if chunk_is_valid(right_tbl, rc, r) {
+                let k = right_tbl.i64s[rc.off + r];
+                let slot = (gc_mix64(k as! u64) & r_mask) as! i64;
+                let ni = r_keys.len as! i32;
+                r_keys.push(k);
+                r_rows.push(r_global + r);
+                r_next.push(head[slot]);
+                head[slot] = ni;
+            }
+        }
+        r_global += rc.len;
+    }
+    // Probe with left table!
+    var l_global: i64 = 0;
+    for rg in 0..left_tbl.rg_rows.len {
+        let lc = chunk_at(left_tbl, rg, left_col);
+        for r in 0..lc.len {
+            let lr = l_global + r;
+            var matched = false;
+            if chunk_is_valid(left_tbl, lc, r) {
+                let k = left_tbl.i64s[lc.off + r];
+                let slot = (gc_mix64(k as! u64) & r_mask) as! i64;
+                var cur = head[slot];
+                while cur >= 0 {
+                    if r_keys[cur] == k {
+                        matched = true;
+                        if kind == JoinKind.Inner || kind == JoinKind.Left {
+                            out.push(JoinMatch { left_row: lr, right_row: r_rows[cur] });
+                        } else if kind == JoinKind.Semi {
+                            out.push(JoinMatch { left_row: lr, right_row: r_rows[cur] });
+                            break;
+                        } else {
+                            break; // Anti: found match -> suppress left row
+                        }
+                    }
+                    cur = r_next[cur];
+                }
+            }
+            if !matched && (kind == JoinKind.Left || kind == JoinKind.Anti) {
+                out.push(JoinMatch { left_row: lr, right_row: -1 });
+            }
+        }
+        l_global += lc.len;
+    }
+    return true;
+}
+
+// SQL Window Functions: `ROW_NUMBER()`, `LAG(val, lag_k)`, & Running `SUM(val)` over
+// `PARTITION BY part_col ORDER BY order_col ASC` (outputs aligned 1:1 to original table rows!).
+fn window_partition_f64(tbl: const Table&, part_col: i64, order_col: i64, val_col: i64, lag_k: i64,
+                        out_row_num: i64[>..]&, out_lag: f64[>..]&,
+                        out_lag_valid: bool[>..]&, out_run_sum: f64[>..]&) -> bool {
+    out_row_num.clear(); out_lag.clear(); out_lag_valid.clear(); out_run_sum.clear();
+    if part_col < 0 || part_col >= tbl.schema.len || order_col < 0 || order_col >= tbl.schema.len ||
+       val_col < 0 || val_col >= tbl.schema.len || lag_k < 0 { return false; }
+    if tbl.schema[part_col].col_type != ColType.I64 ||
+       tbl.schema[order_col].col_type != ColType.I64 ||
+       tbl.schema[val_col].col_type != ColType.F64 { return false; }
+    let n = tbl.total_rows;
+    out_row_num.resize(n, 0);
+    out_lag.resize(n, 0.0);
+    out_lag_valid.resize(n, false);
+    out_run_sum.resize(n, 0.0);
+    if n == 0 { return true; }
+
+    var pvals: i64[>..] = []; pvals.resize(n, 0);
+    var pvalid: bool[>..] = []; pvalid.resize(n, true);
+    var ovals: i64[>..] = []; ovals.resize(n, 0);
+    var ovalid: bool[>..] = []; ovalid.resize(n, true);
+    var fvals: f64[>..] = []; fvals.resize(n, 0.0);
+    var fvalid: bool[>..] = []; fvalid.resize(n, true);
+    var perm: i64[>..] = []; perm.resize(n, 0);
+    var row_i: i64 = 0;
+    for rg in 0..tbl.rg_rows.len {
+        let pc = chunk_at(tbl, rg, part_col);
+        let oc = chunk_at(tbl, rg, order_col);
+        let vc = chunk_at(tbl, rg, val_col);
+        for r in 0..pc.len {
+            let pv = chunk_is_valid(tbl, pc, r);
+            let ov = chunk_is_valid(tbl, oc, r);
+            let vv = chunk_is_valid(tbl, vc, r);
+            pvalid[row_i] = pv;
+            pvals[row_i] = if pv { tbl.i64s[pc.off + r] } else { 0 };
+            ovalid[row_i] = ov;
+            ovals[row_i] = if ov { tbl.i64s[oc.off + r] } else { 0 };
+            fvalid[row_i] = vv;
+            fvals[row_i] = if vv { tbl.f64s[vc.off + r] } else { 0.0 };
+            perm[row_i] = row_i;
+            row_i += 1;
+        }
+    }
+    // Iterative heapsort of `perm` by `(pvalid, part ASC, ovalid, order ASC, row_idx ASC)` (NULLs last/distinct!).
+    var start = n / 2;
+    while start > 0 {
+        start -= 1;
+        var root = start;
+        loop {
+            let ch = root * 2 + 1;
+            if ch >= n { break; }
+            var sw = root;
+            let a = perm[sw]; let b = perm[ch];
+            let a_lt_b = (pvalid[a] && !pvalid[b]) || (pvalid[a] == pvalid[b] && (pvals[a] < pvals[b] || (pvals[a] == pvals[b] &&
+                         ((ovalid[a] && !ovalid[b]) || (ovalid[a] == ovalid[b] && (ovals[a] < ovals[b] || (ovals[a] == ovals[b] && a < b)))))));
+            if a_lt_b { sw = ch; }
+            if ch + 1 < n {
+                let c = perm[sw]; let d = perm[ch + 1];
+                let c_lt_d = (pvalid[c] && !pvalid[d]) || (pvalid[c] == pvalid[d] && (pvals[c] < pvals[d] || (pvals[c] == pvals[d] &&
+                             ((ovalid[c] && !ovalid[d]) || (ovalid[c] == ovalid[d] && (ovals[c] < ovals[d] || (ovals[c] == ovals[d] && c < d)))))));
+                if c_lt_d { sw = ch + 1; }
+            }
+            if sw == root { break; }
+            let tmp = perm[root]; perm[root] = perm[sw]; perm[sw] = tmp;
+            root = sw;
+        }
+    }
+    var end = n - 1;
+    while end > 0 {
+        let tmp = perm[end]; perm[end] = perm[0]; perm[0] = tmp;
+        var root: i64 = 0;
+        loop {
+            let ch = root * 2 + 1;
+            if ch >= end { break; }
+            var sw = root;
+            let a = perm[sw]; let b = perm[ch];
+            let a_lt_b = (pvalid[a] && !pvalid[b]) || (pvalid[a] == pvalid[b] && (pvals[a] < pvals[b] || (pvals[a] == pvals[b] &&
+                         ((ovalid[a] && !ovalid[b]) || (ovalid[a] == ovalid[b] && (ovals[a] < ovals[b] || (ovals[a] == ovals[b] && a < b)))))));
+            if a_lt_b { sw = ch; }
+            if ch + 1 < end {
+                let c = perm[sw]; let d = perm[ch + 1];
+                let c_lt_d = (pvalid[c] && !pvalid[d]) || (pvalid[c] == pvalid[d] && (pvals[c] < pvals[d] || (pvals[c] == pvals[d] &&
+                             ((ovalid[c] && !ovalid[d]) || (ovalid[c] == ovalid[d] && (ovals[c] < ovals[d] || (ovals[c] == ovals[d] && c < d)))))));
+                if c_lt_d { sw = ch + 1; }
+            }
+            if sw == root { break; }
+            let t2 = perm[root]; perm[root] = perm[sw]; perm[sw] = t2;
+            root = sw;
+        }
+        end -= 1;
+    }
+    // Single linear pass over sorted partitions propagating NULL validity accurately!
+    var p_start: i64 = 0;
+    while p_start < n {
+        let cur_pv = pvalid[perm[p_start]];
+        let cur_p = pvals[perm[p_start]];
+        var rsum: f64 = 0.0;
+        var pos = p_start;
+        while pos < n && pvalid[perm[pos]] == cur_pv && pvals[perm[pos]] == cur_p {
+            let orig = perm[pos];
+            let local_i = pos - p_start;
+            if fvalid[orig] { rsum += fvals[orig]; }
+            out_row_num[orig] = local_i + 1;
+            out_run_sum[orig] = rsum;
+            if local_i >= lag_k {
+                let src_orig = perm[pos - lag_k];
+                if fvalid[src_orig] {
+                    out_lag[orig] = fvals[src_orig];
+                    out_lag_valid[orig] = true;
+                }
+            }
+            pos += 1;
+        }
+        p_start = pos;
+    }
+    return true;
+}
+
+// Zero-copy `#record` SoA -> `GforkColumns::Table` projection helper (projects dense SoA slices in 2,048-row morsels!).
+fn project_record_soa_i64_f64(tbl: Table&, id_name: const u8[:], ids: const i64[:],
+                              val_name: const u8[:], vals: const f64[:]) -> bool {
+    if ids.len != vals.len { return false; }
+    table_reset(tbl);
+    table_add_col(tbl, id_name, ColType.I64, false);
+    table_add_col(tbl, val_name, ColType.F64, false);
+    var off: i64 = 0;
+    while off < ids.len {
+        let take = min(RG_ROWS, ids.len - off);
+        push_rg_header(tbl, take);
+        append_i64_chunk(tbl, ids[off..off + take]);
+        append_f64_chunk(tbl, vals[off..off + take]);
+        off += take;
+    }
+    return true;
 }
