@@ -37,6 +37,7 @@ struct ConnSlot {
     seen_data:   bool = false,
     tls_ready:   bool = false,
     close_tx:    bool = false,
+    recv_muted:  bool = false,
 }
 #assert sizeof<ConnSlot> <= 64, "ConnSlot must fit inside one 64-byte L1 cache line";
 
@@ -771,6 +772,9 @@ root struct Ctx {
     h2_hblk:      u8[>..]                       = [],
     h2_body:      u8[>..]                       = [],
     gz_buf:       u8[>..]                       = [],
+    zst_ws:       zstd::ZstdWorkspace           = zstd::ZstdWorkspace { .. },
+    br_ws:        brotli::BrotliWorkspace       = brotli::BrotliWorkspace { .. },
+    gz_ws:        gzip::GzipWorkspace           = gzip::GzipWorkspace { .. },
     db_path:      u8[>..]                       = [],
     pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
 }
@@ -885,9 +889,9 @@ fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && ctx.h2_body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
         ctx.gz_buf.clear();
-        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress(ctx.h2_body[..], ctx.gz_buf); }
-        else if ctx.accept_enc == http::ENC_BR { brotli::compress(ctx.h2_body[..], ctx.gz_buf); }
-        else { gzip::compress(ctx.h2_body[..], ctx.gz_buf); }
+        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress_with(ctx.zst_ws, ctx.h2_body[..], ctx.gz_buf); }
+        else if ctx.accept_enc == http::ENC_BR { brotli::compress_with(ctx.br_ws, ctx.h2_body[..], ctx.gz_buf); }
+        else { gzip::compress_with(ctx.gz_ws, ctx.h2_body[..], ctx.gz_buf); }
         if ctx.gz_buf.len > 0 && ctx.gz_buf.len < ctx.h2_body.len { enc = ctx.accept_enc; }
     }
     if ctx.is_h2 {
@@ -974,9 +978,9 @@ fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
         ctx.gz_buf.clear();
-        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress(body, ctx.gz_buf); }
-        else if ctx.accept_enc == http::ENC_BR { brotli::compress(body, ctx.gz_buf); }
-        else { gzip::compress(body, ctx.gz_buf); }
+        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress_with(ctx.zst_ws, body, ctx.gz_buf); }
+        else if ctx.accept_enc == http::ENC_BR { brotli::compress_with(ctx.br_ws, body, ctx.gz_buf); }
+        else { gzip::compress_with(ctx.gz_ws, body, ctx.gz_buf); }
         if ctx.gz_buf.len > 0 && ctx.gz_buf.len < body.len { enc = ctx.accept_enc; }
     }
     let payload = if enc != http::ENC_NONE { ctx.gz_buf[..] } else { body };
@@ -1600,6 +1604,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     }
 
     var slots: ConnSlot[>..] = [];
+    let conn_credit_cap = env_i64_or("GOOSE_CONN_CREDIT", 64, 1, 4096);
+    var slot_credits: ilp::CreditWindow[>..] = [];
     var push_credit = ilp::credit_new(64);
     var rem_pool = bitmap_pool<RemBuf> {};
     var h2_pool = bitmap_pool<H2ConnState> {};
@@ -1646,6 +1652,19 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         slots[sidx].is_h2 = false;
         slots[sidx].h2_ready = false;
         slots[sidx].seen_data = false;
+        slots[sidx].recv_muted = false;
+        if sidx < slot_credits.len { slot_credits[sidx] = ilp::credit_new(conn_credit_cap); }
+    }
+
+    fn maybe_resume_recv(sidx: i64, g: i64) {
+        if sidx >= 0 && sidx < slots.len && slots[sidx].fd >= 0 && slots[sidx].gen == g &&
+           slots[sidx].recv_muted && sidx < slot_credits.len &&
+           ilp::credit_avail(slot_credits[sidx]) > 0 && slots[sidx].in_flight < conn_credit_cap {
+            slots[sidx].recv_muted = false;
+            if !io_ring::submit_recv(ring, sidx, g) {
+                close_conn(sidx, g);
+            }
+        }
     }
 
     fn close_conn(sidx: i64, g: i64) {
@@ -1930,10 +1949,24 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             release_aux(sidx);
             let _ = io_ring::submit_send_close(ring, sidx, g, ctx.wbuf[..]);
         } else if ctx.wbuf.len > 0 {
-            if !io_ring::submit_send_recv(ring, sidx, g, ctx.wbuf[..]) {
-                close_conn(sidx, g);
+            // `submit_send_recv` chains 1 send -> 1 recv without emitting `EV_SEND_DONE` (0 credit leak!).
+            // Only fall back to credit-tracked `submit_send` + `recv_muted` when pending sends/writes saturate credit.
+            if sidx < slot_credits.len && ilp::credit_avail(slot_credits[sidx]) > 0 && slots[sidx].in_flight < conn_credit_cap {
+                slots[sidx].recv_muted = false;
+                if !io_ring::submit_send_recv(ring, sidx, g, ctx.wbuf[..]) {
+                    close_conn(sidx, g);
+                }
+            } else {
+                slots[sidx].recv_muted = true;
+                if sidx < slot_credits.len { let _ = ilp::credit_acquire(slot_credits[sidx], 1); }
+                if !io_ring::submit_send(ring, sidx, g, ctx.wbuf[..]) {
+                    close_conn(sidx, g);
+                }
             }
+        } else if slots[sidx].in_flight >= conn_credit_cap || (sidx < slot_credits.len && ilp::credit_avail(slot_credits[sidx]) <= 0) {
+            slots[sidx].recv_muted = true;
         } else {
+            slots[sidx].recv_muted = false;
             if !io_ring::submit_recv(ring, sidx, g) {
                 close_conn(sidx, g);
             }
@@ -1990,13 +2023,18 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                             let hi = slots[cidx].h2_idx as i64;
                             if hi >= 0 {
                                 h2_write_resp_headers(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch.len);
+                                if cidx < slot_credits.len { let _ = ilp::credit_acquire(slot_credits[cidx], 1); }
                                 if !h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, h2_sid, ctx.scratch[..], now_sec) ||
                                    !io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]) {
                                     close_conn(cidx, target_gen);
+                                } else if slots[cidx].recv_muted {
+                                    maybe_resume_recv(cidx, target_gen);
                                 }
                             } else {
                                 h2_reply(ctx.wbuf, ctx.h2_hblk, h2_sid, st_code, "application/json", ctx.scratch[..]);
+                                if cidx < slot_credits.len { let _ = ilp::credit_acquire(slot_credits[cidx], 1); }
                                 if !io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]) { close_conn(cidx, target_gen); }
+                                else if slots[cidx].recv_muted { maybe_resume_recv(cidx, target_gen); }
                             }
                         } else {
                             let bp = http::begin_response(http::open_response(cidx), ctx.wbuf, st_code, "application/json", ka);
@@ -2006,12 +2044,16 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                 release_aux(cidx);
                                 let _ = io_ring::submit_send_close(ring, cidx, target_gen, ctx.wbuf[..]);
                             } else {
+                                if cidx < slot_credits.len { let _ = ilp::credit_acquire(slot_credits[cidx], 1); }
                                 if !io_ring::submit_send(ring, cidx, target_gen, ctx.wbuf[..]) {
                                     close_conn(cidx, target_gen);
                                 } else if slots[cidx].in_flight == 0 && slots[cidx].rem_idx >= 0 {
                                     ctx.rbuf.clear();
                                     take_rem(cidx);
                                     if ctx.rbuf.len > 0 { process_h1_proactor(cidx, target_gen); }
+                                    else if slots[cidx].recv_muted { maybe_resume_recv(cidx, target_gen); }
+                                } else if slots[cidx].recv_muted {
+                                    maybe_resume_recv(cidx, target_gen);
                                 }
                             }
                         }
@@ -2074,8 +2116,18 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                             slots[sidx].last_rx_sec = now_sec;
                         }
                         if ctx.wbuf.len > 0 {
-                            if !io_ring::submit_send_recv(ring, sidx, g, ctx.wbuf[..]) { close_conn(sidx, g); }
+                            if sidx < slot_credits.len && ilp::credit_avail(slot_credits[sidx]) > 0 && slots[sidx].in_flight < conn_credit_cap {
+                                slots[sidx].recv_muted = false;
+                                if !io_ring::submit_send_recv(ring, sidx, g, ctx.wbuf[..]) { close_conn(sidx, g); }
+                            } else {
+                                slots[sidx].recv_muted = true;
+                                if sidx < slot_credits.len { let _ = ilp::credit_acquire(slot_credits[sidx], 1); }
+                                if !io_ring::submit_send(ring, sidx, g, ctx.wbuf[..]) { close_conn(sidx, g); }
+                            }
+                        } else if slots[sidx].in_flight >= conn_credit_cap || (sidx < slot_credits.len && ilp::credit_avail(slot_credits[sidx]) <= 0) {
+                            slots[sidx].recv_muted = true;
                         } else {
+                            slots[sidx].recv_muted = false;
                             if !io_ring::submit_recv(ring, sidx, g) { close_conn(sidx, g); }
                         }
                     }
@@ -2085,12 +2137,18 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             } else if k == io_ring::EV_ACCEPT {
                 if sidx >= slots.len {
                     slots.resize(sidx + 1, ConnSlot { .. });
+                    slot_credits.resize(sidx + 1, ilp::credit_new(conn_credit_cap));
                 } else if slots[sidx].fd >= 0 {
                     release_aux(sidx);
                 }
                 slots[sidx] = ConnSlot { fd: sidx, gen: g, last_rx_sec: now_sec, tls_ready: true, .. };
+                slot_credits[sidx] = ilp::credit_new(conn_credit_cap);
             } else if k == io_ring::EV_SEND_DONE {
                 if sidx >= 0 && sidx < slots.len && slots[sidx].fd >= 0 && slots[sidx].gen == g {
+                    if sidx < slot_credits.len {
+                        let _ = ilp::credit_release(slot_credits[sidx], 1);
+                        if slots[sidx].recv_muted { maybe_resume_recv(sidx, g); }
+                    }
                     if slots[sidx].push_slot >= 0 {
                         let _ = ilp::credit_release(push_credit, 1);
                     }

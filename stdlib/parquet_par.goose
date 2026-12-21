@@ -3,7 +3,7 @@
 // callers of `parquet` never pull in `thread_fn` roots.
 namespace parquet_par;
 
-import std, parquet;
+import std, parquet, os;
 
 fn eval_rg_gb_u32(bytes: const u8[:], cm: const parquet::ReadColChunkMeta&, nullable: bool,
                   thresh: u32, num_groups: i64, scratch: u32[>..]&,
@@ -30,6 +30,10 @@ fn eval_rg_gb_u32(bytes: const u8[:], cm: const parquet::ReadColChunkMeta&, null
         nullable:   bool                      = false,
         thresh:     u32                       = 0,
         num_groups: i64                       = 8,
+        page_h:     u64                       = 0, // owned SharedPage<u8> raw handle (zero per-chunk copy!)
+        page_tot:   i64                       = 0,
+        page_off:   i64                       = 0,
+        page_len:   i64                       = 0,
         bytes:      u8[>..]                   = [],
     }
 
@@ -52,7 +56,23 @@ fn eval_rg_gb_u32(bytes: const u8[:], cm: const parquet::ReadColChunkMeta&, null
             let job = mget<RgWorkJob>();
             if job.ki < 0 { break; }
             let dst_tid = if job.reply_to >= -1 { job.reply_to } else { default_reply };
-            if job.mode == 0 {
+            if job.page_h != 0 {
+                let sp = shared_from_raw<u8>(job.page_h, job.page_tot);
+                let view = shared_view(sp)[job.page_off..job.page_off + job.page_len];
+                if job.mode == 0 {
+                    let ok = parquet::decode_u32_col_chunk(view, job.cm, job.nullable, scratch);
+                    let good = ok && scratch.len == job.cm.num_values;
+                    if !good { scratch.clear(); }
+                    let _ = mput(dst_tid, RgDecodeRes { ki: job.ki, ok: good, vals: copy(scratch) });
+                } else {
+                    var res = RgGbRes { ki: job.ki, ok: false };
+                    res.ok = eval_rg_gb_u32(view, job.cm, job.nullable,
+                                            job.thresh, job.num_groups, scratch,
+                                            res.sums[..], res.counts[..]);
+                    let _ = mput(dst_tid, res);
+                }
+                shared_release(sp);
+            } else if job.mode == 0 {
                 let ok = parquet::decode_u32_col_chunk(job.bytes[..], job.cm, job.nullable, scratch);
                 let good = ok && scratch.len == job.cm.num_values;
                 if !good { scratch.clear(); }
@@ -65,6 +85,55 @@ fn eval_rg_gb_u32(bytes: const u8[:], cm: const parquet::ReadColChunkMeta&, null
                 let _ = mput(dst_tid, res);
             }
         }
+    }
+
+    fn freeze_raw_chunks(raw: const u8[:]) -> linear SharedPage<u8>, bool {
+        if raw.len <= 0 { return shared_empty<u8>(), false; }
+        return build_shared<u8>(raw.len) { pb => page_write_bytes(pb, 0, raw) };
+    }
+
+    // Dispatches row-group jobs for partitions `slot != 0` across `wids` via zero-copy `SharedPage`
+    // (with owned-buffer fallback if `freeze_raw_chunks` fails). Returns `(sent, all_ok)`.
+    fn dispatch_rg_jobs(wids: const i64[:], nw: i64, nk: i64, reply_to: i64, mode: u8,
+                        raw_chunks: const u8[:], cms: const parquet::ReadColChunkMeta[:],
+                        col_null: bool, chunk_offs: const i64[:], chunk_lens: const i64[:],
+                        thresh: u32, num_groups: i64) -> i64, bool {
+        var sent: i64 = 0;
+        var all_ok = true;
+        let sp, sp_ok = freeze_raw_chunks(raw_chunks);
+        var cbuf: u8[>..] = [];
+        for ki in 0..nk {
+            let slot = ki % nw;
+            if slot == 0 { continue; }
+            let coff = chunk_offs[ki];
+            let clen = chunk_lens[ki];
+            if sp_ok {
+                let ph = shared_into_raw(shared_clone(sp));
+                if mput(wids[slot - 1], RgWorkJob {
+                    ki: ki, reply_to: reply_to, mode: mode, cm: cms[ki], nullable: col_null,
+                    thresh: thresh, num_groups: num_groups,
+                    page_h: ph, page_tot: raw_chunks.len, page_off: coff, page_len: clen,
+                }) {
+                    sent += 1;
+                } else {
+                    shared_release(shared_from_raw<u8>(ph, raw_chunks.len));
+                    all_ok = false;
+                }
+            } else {
+                cbuf.clear();
+                cbuf.append(raw_chunks[coff..coff + clen]);
+                if mput(wids[slot - 1], RgWorkJob {
+                    ki: ki, reply_to: reply_to, mode: mode, cm: cms[ki], nullable: col_null,
+                    thresh: thresh, num_groups: num_groups, bytes: copy(cbuf),
+                }) {
+                    sent += 1;
+                } else {
+                    all_ok = false;
+                }
+            }
+        }
+        shared_release(sp);
+        return sent, all_ok;
     }
 }
 
@@ -159,24 +228,9 @@ fn decode_u32_col_chunks(raw_chunks: const u8[:], meta: const parquet::ParquetFi
             for _ in 1..nw {
                 wids.push(thread_spawn(rg_worker, reply_to));
             }
-            var sent: i64 = 0;
-            var all_ok = true;
-            var cbuf: u8[>..] = [];
-            for ki in 0..nk {
-                let slot = ki % nw;
-                if slot == 0 { continue; }
-                let coff = chunk_offs[ki];
-                let clen = chunk_lens[ki];
-                cbuf.clear();
-                cbuf.append(raw_chunks[coff..coff + clen]);
-                if mput(wids[slot - 1], RgWorkJob {
-                    ki: ki, reply_to: reply_to, mode: 0, cm: cms[ki], nullable: col_null, bytes: copy(cbuf),
-                }) {
-                    sent += 1;
-                } else {
-                    all_ok = false;
-                }
-            }
+            let sent, d_ok = dispatch_rg_jobs(wids[..], nw, nk, reply_to, 0, raw_chunks, cms[..],
+                                              col_null, chunk_offs, chunk_lens, 0, 8);
+            var all_ok = d_ok;
             var local: u32[>..] = [];
             var ki0: i64 = 0;
             while ki0 < nk {
@@ -263,25 +317,9 @@ fn filter_groupby_u32_chunks(raw_chunks: const u8[:], meta: const parquet::Parqu
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             for _ in 1..nw { wids.push(thread_spawn(rg_worker, reply_to)); }
-            var sent: i64 = 0;
-            var all_ok = true;
-            var cbuf: u8[>..] = [];
-            for ki in 0..nk {
-                let slot = ki % nw;
-                if slot == 0 { continue; }
-                let coff = chunk_offs[ki];
-                let clen = chunk_lens[ki];
-                cbuf.clear();
-                cbuf.append(raw_chunks[coff..coff + clen]);
-                if mput(wids[slot - 1], RgWorkJob {
-                    ki: ki, reply_to: reply_to, mode: 1, cm: cms[ki], nullable: col_null,
-                    thresh: thresh, num_groups: num_groups, bytes: copy(cbuf),
-                }) {
-                    sent += 1;
-                } else {
-                    all_ok = false;
-                }
-            }
+            let sent, d_ok = dispatch_rg_jobs(wids[..], nw, nk, reply_to, 1, raw_chunks, cms[..],
+                                              col_null, chunk_offs, chunk_lens, thresh, num_groups);
+            var all_ok = d_ok;
             var l_sums: u64[64] = [0; 64];
             var l_cnts: i64[64] = [0; 64];
             var scratch: u32[>..] = [];
@@ -375,24 +413,9 @@ fn decode_u32_col_chunks_pool(pool: const RgPool&, raw_chunks: const u8[:],
             var nw = pool.wids.len + 1;
             if nw > nk { nw = nk; }
             let reply_to = worker_id();
-            var sent: i64 = 0;
-            var all_ok = true;
-            var cbuf: u8[>..] = [];
-            for ki in 0..nk {
-                let slot = ki % nw;
-                if slot == 0 { continue; }
-                let coff = chunk_offs[ki];
-                let clen = chunk_lens[ki];
-                cbuf.clear();
-                cbuf.append(raw_chunks[coff..coff + clen]);
-                if mput(pool.wids[slot - 1], RgWorkJob {
-                    ki: ki, reply_to: reply_to, mode: 0, cm: cms[ki], nullable: col_null, bytes: copy(cbuf),
-                }) {
-                    sent += 1;
-                } else {
-                    all_ok = false;
-                }
-            }
+            let sent, d_ok = dispatch_rg_jobs(pool.wids[..], nw, nk, reply_to, 0, raw_chunks, cms[..],
+                                              col_null, chunk_offs, chunk_lens, 0, 8);
+            var all_ok = d_ok;
             var local: u32[>..] = [];
             var ki0: i64 = 0;
             while ki0 < nk {
@@ -464,25 +487,9 @@ fn filter_groupby_u32_chunks_pool(pool: const RgPool&, raw_chunks: const u8[:],
             var nw = pool.wids.len + 1;
             if nw > nk { nw = nk; }
             let reply_to = worker_id();
-            var sent: i64 = 0;
-            var all_ok = true;
-            var cbuf: u8[>..] = [];
-            for ki in 0..nk {
-                let slot = ki % nw;
-                if slot == 0 { continue; }
-                let coff = chunk_offs[ki];
-                let clen = chunk_lens[ki];
-                cbuf.clear();
-                cbuf.append(raw_chunks[coff..coff + clen]);
-                if mput(pool.wids[slot - 1], RgWorkJob {
-                    ki: ki, reply_to: reply_to, mode: 1, cm: cms[ki], nullable: col_null,
-                    thresh: thresh, num_groups: num_groups, bytes: copy(cbuf),
-                }) {
-                    sent += 1;
-                } else {
-                    all_ok = false;
-                }
-            }
+            let sent, d_ok = dispatch_rg_jobs(pool.wids[..], nw, nk, reply_to, 1, raw_chunks, cms[..],
+                                              col_null, chunk_offs, chunk_lens, thresh, num_groups);
+            var all_ok = d_ok;
             var l_sums: u64[64] = [0; 64];
             var l_cnts: i64[64] = [0; 64];
             var scratch: u32[>..] = [];

@@ -9,6 +9,7 @@ import zstd;
 import brotli;
 import gzip;
 import ws;
+import search;
 
 namespace sse;
 
@@ -16,10 +17,8 @@ namespace sse;
 fn write_prefixed_lines(out: u8[>..]&, prefix: const u8[:], text: const u8[:]) {
     var pos: i64 = 0;
     loop {
-        var nl = text.len;
-        for i in pos..text.len {
-            if text[i] == '\n' || text[i] == '\r' { nl = i; break; }
-        }
+        let rel = search::scan_fast(search::LUT_CRLF, text[pos..]);
+        let nl = pos + rel;
         out.append(prefix);
         if nl > pos { out.append(text[pos..nl]); }
         out.push('\n');
@@ -35,13 +34,13 @@ fn write_prefixed_lines(out: u8[>..]&, prefix: const u8[:], text: const u8[:]) {
 // Appends one SSE event directly into `out` (splitting multi-line `data` per WHATWG spec).
 fn write_event(out: u8[>..]&, ev_name: const u8[:], id: const u8[:], data: const u8[:]) {
     if ev_name.len > 0 {
-        assert(find_byte(ev_name, '\r') < 0 && find_byte(ev_name, '\n') < 0);
+        assert(search::find_any(search::LUT_CRLF, ev_name) < 0);
         out.append("event: ");
         out.append(ev_name);
         out.push('\n');
     }
     if id.len > 0 {
-        assert(find_byte(id, '\r') < 0 && find_byte(id, '\n') < 0);
+        assert(search::find_any(search::LUT_CRLF, id) < 0);
         out.append("id: ");
         out.append(id);
         out.push('\n');
@@ -59,15 +58,15 @@ fn write_keepalive(out: u8[>..]&) {
 fn patch_elements(out: u8[>..]&, elements_html: const u8[:],
                   selector: const u8[:] = "", mode: const u8[:] = "", lsn: u64 = 0,
                   event_name: const u8[:] = "datastar-patch-elements") {
-    assert(event_name.len > 0 && find_byte(event_name, '\r') < 0 && find_byte(event_name, '\n') < 0);
+    assert(event_name.len > 0 && search::find_any(search::LUT_CRLF, event_name) < 0);
     format(out, "event: ", event_name, "\n");
     if lsn > 0 { format(out, "id: ", lsn, "\n"); }
     if selector.len > 0 {
-        assert(find_byte(selector, '\r') < 0 && find_byte(selector, '\n') < 0);
+        assert(search::find_any(search::LUT_CRLF, selector) < 0);
         format(out, "data: selector ", selector, "\n");
     }
     if mode.len > 0 {
-        assert(find_byte(mode, '\r') < 0 && find_byte(mode, '\n') < 0);
+        assert(search::find_any(search::LUT_CRLF, mode) < 0);
         format(out, "data: mode ", mode, "\n");
     }
     write_prefixed_lines(out, "data: elements ", elements_html);
@@ -92,7 +91,7 @@ fn patch_signals<T>(out: u8[>..]&, val: const T&, only_if_missing: bool = false,
                     event_name: const u8[:] = "datastar-patch-signals")
     #requires !holds_note<T, "secret">, "sse::patch_signals refuses to serialize #secret types over SSE"
 {
-    assert(event_name.len > 0 && find_byte(event_name, '\r') < 0 && find_byte(event_name, '\n') < 0);
+    assert(event_name.len > 0 && search::find_any(search::LUT_CRLF, event_name) < 0);
     format(out, "event: ", event_name, "\n");
     if only_if_missing { out.append("data: onlyIfMissing true\n"); }
     out.append("data: signals ");
@@ -130,7 +129,7 @@ fn signals<T>(method: const u8[:], query: const u8[:], body: const u8[:],
 }
 
 fn datastar_remove_elements(out: u8[>..]&, selector: const u8[:]) {
-    assert(find_byte(selector, '\r') < 0 && find_byte(selector, '\n') < 0);
+    assert(search::find_any(search::LUT_CRLF, selector) < 0);
     format(out, "event: datastar-patch-elements\ndata: mode remove\ndata: selector ", selector, "\n\n");
 }
 
@@ -243,8 +242,8 @@ fn datastar_write_dragrace_stream(out: u8[>..]&, next_count: i64, chunked: bool)
 }
 
 fn dmax_swap(out: u8[>..]&, target: const u8[:], fragment_html: const u8[:], mode: const u8[:] = "morph") {
-    assert(find_byte(target, '\r') < 0 && find_byte(target, '\n') < 0);
-    assert(find_byte(mode, '\r') < 0 && find_byte(mode, '\n') < 0);
+    assert(search::find_any(search::LUT_CRLF, target) < 0);
+    assert(search::find_any(search::LUT_CRLF, mode) < 0);
     format(out, "event: dmax-swap\ndata: target ", target, "\ndata: mode ", mode, "\n");
     write_prefixed_lines(out, "data: html ", fragment_html);
     out.push('\n');
@@ -447,9 +446,12 @@ root struct SharedStream {
     delivered:          i64                  = 0,
     per_frame_compress: bool                 = false, // true = independent compressed frame per broadcast (safe for late joiners!)
     // Stage 43D: Pre-shared Zstd dictionary for late-joiner RFC-concatenable frames + 64-bit identical-tick skip!
-    zstd_dict:          zstd::ZstdDict       = zstd::ZstdDict { .. },
-    has_zstd_dict:      bool                 = false,
-    dedup_identical:    bool                 = false,
+    zstd_dict:          zstd::ZstdDict         = zstd::ZstdDict { .. },
+    has_zstd_dict:      bool                   = false,
+    zst_ws:             zstd::ZstdWorkspace    = zstd::ZstdWorkspace { .. },
+    br_ws:              brotli::BrotliWorkspace = brotli::BrotliWorkspace { .. },
+    gz_ws:              gzip::GzipWorkspace    = gzip::GzipWorkspace { .. },
+    dedup_identical:    bool                   = false,
     last_frame_hash:    u64                  = 0,
     has_last_frame:     bool                 = false,
     last_frame:         u8[>..]              = [],
@@ -578,9 +580,9 @@ fn shared_compress_tiers(ss: SharedStream&, raw_sse: const u8[:], lsn: u64) {
     if ss.n_zst > 0 {
         if ss.per_frame_compress {
             if ss.has_zstd_dict {
-                zstd::compress_with_dict(raw_sse, ss.zstd_dict, ss.zst_frame);
+                zstd::compress_with_dict_ws(ss.zst_ws, raw_sse, ss.zstd_dict, ss.zst_frame);
             } else {
-                zstd::compress(raw_sse, ss.zst_frame);
+                zstd::compress_with(ss.zst_ws, raw_sse, ss.zst_frame);
             }
         } else {
             shared_ensure_tier(ss, http::ENC_ZSTD);
@@ -590,7 +592,7 @@ fn shared_compress_tiers(ss: SharedStream&, raw_sse: const u8[:], lsn: u64) {
     }
     if ss.n_br > 0 {
         if ss.per_frame_compress {
-            brotli::compress(raw_sse, ss.br_frame);
+            brotli::compress_with(ss.br_ws, raw_sse, ss.br_frame);
         } else {
             shared_ensure_tier(ss, http::ENC_BR);
             brotli::brotli_stream_push_flush(ss.br, raw_sse, ss.br_frame);
@@ -599,7 +601,7 @@ fn shared_compress_tiers(ss: SharedStream&, raw_sse: const u8[:], lsn: u64) {
     }
     if ss.n_gz > 0 {
         if ss.per_frame_compress {
-            gzip::compress(raw_sse, ss.gz_frame);
+            gzip::compress_with(ss.gz_ws, raw_sse, ss.gz_frame);
         } else {
             shared_ensure_tier(ss, http::ENC_GZIP);
             gzip::gzip_stream_push_flush(ss.gz, raw_sse, ss.gz_frame);
@@ -672,16 +674,7 @@ fn shared_finish(ss: SharedStream&, zst_tail: u8[>..]&, br_tail: u8[>..]&, gz_ta
 // Freezes a byte slice ONCE into an immutable `linear SharedPage<u8>` for zero-copy fan-out.
 fn shared_freeze_bytes(src: const u8[:]) -> linear SharedPage<u8>, bool {
     if src.len <= 0 { return shared_empty<u8>(), true; }
-    var pb, ok = page_alloc<u8>(src.len);
-    if !ok {
-        page_free(pb);
-        return shared_empty<u8>(), false;
-    }
-    if !page_write_bytes(pb, 0, src) {
-        page_free(pb);
-        return shared_empty<u8>(), false;
-    }
-    return freeze_shared(pb);
+    return build_shared<u8>(src.len) { pb => page_write_bytes(pb, 0, src) };
 }
 
 fn shared_freeze_if(active: bool, src: const u8[:]) -> linear SharedPage<u8>, bool {
@@ -764,12 +757,12 @@ fn shared_broadcast_workers(ss: SharedStream&, proof: SharedViewProof, raw_sse: 
                             worker_tids: const i64[:], lsn: u64 = 0) -> i64 {
     let _ = proof;
     if raw_sse.len == 0 || raw_sse.len > 0x7FFFFFFF || worker_tids.len == 0 { return 0; }
-    var framed: u8[>..] = [];
-    framed.resize(SHARED_SSE_HDR_BYTES, 0);
-    store_le32(framed[..], 0, SHARED_SSE_MAGIC);
-    store_le32(framed[..], 4, raw_sse.len as u32);
-    framed.append(raw_sse);
-    let sp, ok = shared_freeze_bytes(framed[..]);
+    var hdr: u8[8] = [0; 8];
+    store_le32(hdr[..], 0, SHARED_SSE_MAGIC);
+    store_le32(hdr[..], 4, raw_sse.len as u32);
+    let sp, ok = build_shared<u8>(SHARED_SSE_HDR_BYTES + raw_sse.len) { pb =>
+        page_write_bytes(pb, 0, hdr[..]) && page_write_bytes(pb, SHARED_SSE_HDR_BYTES, raw_sse)
+    };
     defer shared_release(sp);
     if !ok { return 0; }
     var sent: i64 = 0;

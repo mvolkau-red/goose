@@ -15,7 +15,7 @@
 //   5. Native `@spec::model("gfork_search_lire")` finite-state model with interleaved CoW splits & `TEMP_LEADSTO`
 namespace gfork_search;
 
-import std, math, binary, blake3, vsimd, sort_simd, ilp, storage_sim, gfork_core, gpu, spec;
+import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec;
 
 // ============================================================================
 // 1. `View2D<T>`, Constants, 256 B `MorselMask` & 6 Z3 `QF_BV` Proofs
@@ -362,6 +362,36 @@ simd fn l2_sq_f32(a: const f32[:], b: const f32[:]) -> f32 {
     return sum;
 }
 
+simd fn sub_f32_simd(x: const f32[:], c: const f32[:], dst: f32[:]) {
+    let n = dst.len;
+    var i: i64 = 0;
+    while i + 8 <= n {
+        vsimd::store_f32x8(dst, i, vsimd::load_f32x8(x, i) - vsimd::load_f32x8(c, i));
+        i += 8;
+    }
+    while i < n { dst[i] = x[i] - c[i]; i += 1; }
+}
+
+simd fn rabitq1_pack_simd(rot: const f32[:], code_out: u8[:]) -> f64, f64, u32 {
+    let dim = rot.len;
+    let cbytes = dim / 8;
+    let zero = vsimd::splat_f32x8(0.0);
+    var acc_sq = vsimd::splat_f32x8(0.0);
+    var acc_abs = vsimd::splat_f32x8(0.0);
+    var pop_cnt: u32 = 0;
+    for bi in 0..cbytes {
+        let v = vsimd::load_f32x8(rot, bi * 8);
+        acc_sq = vsimd::fma_f32x8(v, v, acc_sq);
+        let neg = zero - v;
+        let av = vsimd::max_f32x8(v, neg);
+        acc_abs = acc_abs + av;
+        let m = vsimd::movemask_f32x8(vsimd::cmple_f32x8(zero, v));
+        code_out[bi] = m as! u8;
+        pop_cnt += popcount(m) as! u32;
+    }
+    return vsimd::hsum_f32x8(acc_sq), vsimd::hsum_f32x8(acc_abs), pop_cnt;
+}
+
 // Encodes ONE vector residual `x - c` into 1-bit RaBitQ (`dim / 8` code bytes + 16 B `RaBitQ1Meta`, 0 heap allocs!).
 // For $D = 1536$: `192 B + 16 B = 208 B/vec` (29.5x smaller than `f32`).
 fn encode_rabitq1(x: const f32[:], centroid: const f32[:], rot_seed: u64, doc_id: u32,
@@ -370,29 +400,9 @@ fn encode_rabitq1(x: const f32[:], centroid: const f32[:], rot_seed: u64, doc_id
     let cbytes = dim / 8;
     assert(dim >= 64 && dim <= MAX_SEARCH_DIM && (dim & 63) == 0);
     assert(centroid.len == dim && code_out.len == cbytes && rot_scratch.len == dim);
-    for i in 0..dim { rot_scratch[i] = x[i] - centroid[i]; }
+    sub_f32_simd(x, centroid, rot_scratch);
     rabitq_rotate_inplace(rot_scratch, rot_seed);
-
-    var norm_sq: f64 = 0.0;
-    var abs_sum: f64 = 0.0;
-    for i in 0..dim {
-        let v = rot_scratch[i] as f64;
-        norm_sq += v * v;
-        abs_sum += if v >= 0.0 { v } else { -v };
-    }
-
-    var pop_cnt: u32 = 0;
-    for bi in 0..cbytes {
-        var byte_v: u8 = 0;
-        let base = bi * 8;
-        for bit in 0..8 {
-            if rot_scratch[base + bit] >= 0.0 {
-                byte_v |= (1 as u8) << (bit as! u8);
-                pop_cnt += 1;
-            }
-        }
-        code_out[bi] = byte_v;
-    }
+    let norm_sq, abs_sum, pop_cnt = rabitq1_pack_simd(rot_scratch, code_out);
 
     // Exact unbiased RaBitQ inner-product scaling:
     //   `o_dot_xb = (abs_sum / norm) / sqrt(D)` => `(norm / o_dot_xb) / sqrt(D) == norm_sq / abs_sum`!
@@ -3729,36 +3739,59 @@ pure fn ascii_lower_alnum(b: u8) -> u8 {
     return 0;
 }
 
-// Built-in zero-dependency ASCII/UTF-8 lowercase tokenizer with per-document term-frequency dedup!
+// Built-in zero-dependency ASCII/UTF-8 lowercase tokenizer with O(1) term-frequency dedup + SWAR hashing!
 fn lex_tokenize(text: const u8[:], out_terms: u32[>..]&, out_tfs: u32[>..]&) -> i64 {
     out_terms.clear();
     out_tfs.clear();
     var total_toks: i64 = 0;
     var i: i64 = 0;
+    // Fast 0-alloc 64-slot open-addressed stack table for <=32 unique terms; spills to O(1) dictionary above 32.
+    var stk_k: u32[64] = [0; 64];
+    var stk_v: i32[64] = [-1; 64];
+    var big_map: dictionary<u32, i64> = dictionary<u32, i64> {};
+    var use_big = false;
     while i < text.len {
         while i < text.len && ascii_lower_alnum(text[i]) == 0 { i += 1; }
         if i >= text.len { break; }
-        var h: u64 = 14695981039346656037;
-        while i < text.len {
-            let c = ascii_lower_alnum(text[i]);
-            if c == 0 { break; }
-            h ^= c;
-            h *= 1099511628211;
-            i += 1;
-        }
+        let start = i;
+        while i < text.len && ascii_lower_alnum(text[i]) != 0 { i += 1; }
+        let h = swar::hash_ascii_lower(text[start..i]);
         let tid: u32 = ((h ^ (h >> 32)) as! u32) | 1;
         total_toks += 1;
-        var found = false;
-        for j in 0..out_terms.len {
-            if out_terms[j] == tid {
-                out_tfs[j] += 1;
-                found = true;
-                break;
+        if !use_big {
+            var sl = ((tid as i64) * 2654435761) & 63;
+            var found = false;
+            for _ in 0..64 {
+                if stk_v[sl] < 0 { break; }
+                if stk_k[sl] == tid {
+                    out_tfs[stk_v[sl] as i64] += 1;
+                    found = true;
+                    break;
+                }
+                sl = (sl + 1) & 63;
             }
-        }
-        if !found {
-            out_terms.push(tid);
-            out_tfs.push(1);
+            if !found {
+                let idx = out_terms.len;
+                out_terms.push(tid);
+                out_tfs.push(1);
+                if idx < 32 {
+                    stk_k[sl] = tid;
+                    stk_v[sl] = idx as! i32;
+                } else {
+                    use_big = true;
+                    for k in 0..out_terms.len { big_map.insert(out_terms[k], k); }
+                }
+            }
+        } else {
+            let ex = big_map.get(tid);
+            if ex != null {
+                out_tfs[ex] += 1;
+            } else {
+                let idx = out_terms.len;
+                out_terms.push(tid);
+                out_tfs.push(1);
+                big_map.insert(tid, idx);
+            }
         }
     }
     return total_toks;
@@ -3876,21 +3909,28 @@ fn search_set_metric(idx: SearchIndex&, metric: SearchMetric) {
     idx.metric = metric;
 }
 
-pure fn dot_f32(a: const f32[:], b: const f32[:]) -> f32 {
-    let n = min(a.len, b.len);
-    var acc: f64 = 0.0;
-    for i in 0..n { acc += (a[i] as f64) * b[i]; }
-    return acc as f32;
+fn dot_f32(a: const f32[:], b: const f32[:]) -> f32 {
+    return vsimd::dot_f32(a, b);
+}
+
+simd fn scale_f32_simd(src: const f32[:], dst: f32[:], inv: f32) {
+    let n = dst.len;
+    let vi = vsimd::splat_f32x8(inv);
+    var i: i64 = 0;
+    while i + 8 <= n {
+        vsimd::store_f32x8(dst, i, vsimd::load_f32x8(src, i) * vi);
+        i += 8;
+    }
+    while i < n { dst[i] = src[i] * inv; i += 1; }
 }
 
 fn normalize_vec_l2(src: const f32[:], dst: f32[>..]&) {
     dst.clear();
     dst.resize(src.len, 0.0);
-    var nsq: f64 = 0.0;
-    for i in 0..src.len { nsq += (src[i] as f64) * src[i]; }
+    let nsq = vsimd::norm_sq_f32(src) as f64;
     if !(nsq > 1e-24) { return; }
     let inv = (1.0 / sqrt(nsq)) as f32;
-    for i in 0..src.len { dst[i] = src[i] * inv; }
+    scale_f32_simd(src, dst[..], inv);
 }
 
 // Upsert & search helpers honoring `idx.metric` (`L2`, `Cosine` unit-normalized, `Dot` MIPS)!
@@ -4036,7 +4076,7 @@ fn search_save_snapshot(idx: const SearchIndex&, out: u8[>..]&) -> bool {
     let dim = idx.dim;
     let met_u: u32 = match idx.metric { .L2 => 0, .Cosine => 1, .Dot => 2 };
     let body_len = SEARCH_SNAP_HDR + idx.num_clusters * dim * 4 + live_slots.len * (8 + udim * 4);
-    out.resize(body_len + 32, 0);
+    out.resize(SEARCH_SNAP_HDR, 0);
     binary::put_u32le(out[..], 0, SEARCH_SNAP_MAGIC);
     binary::put_u32le(out[..], 4, 1);
     binary::put_u32le(out[..], 8, udim as! u32);
@@ -4045,21 +4085,17 @@ fn search_save_snapshot(idx: const SearchIndex&, out: u8[>..]&) -> bool {
     binary::put_u32le(out[..], 24, idx.num_clusters as! u32);
     binary::put_u32le(out[..], 28, live_slots.len as! u32);
     binary::put_u64le(out[..], 32, idx.read_lsn);
-    var pos = SEARCH_SNAP_HDR;
-    for i in 0..(idx.num_clusters * dim) {
-        binary::put_u32le(out[..], pos, binary::bits_of_f32(idx.centroids[i]));
-        pos += 4;
-    }
+    out.append(bytes_of(idx.centroids[0..(idx.num_clusters * dim)]));
+    var rec_hdr: u8[8] = [0; 8];
     for sl in live_slots {
-        binary::put_u32le(out[..], pos, search_ext_id(idx, sl)); pos += 4;
-        binary::put_u32le(out[..], pos, idx.doc_tenant[sl]); pos += 4;
-        for j in 0..udim {
-            binary::put_u32le(out[..], pos, binary::bits_of_f32(idx.raw_vecs[sl * dim + j]));
-            pos += 4;
-        }
+        binary::put_u32le(rec_hdr[..], 0, search_ext_id(idx, sl));
+        binary::put_u32le(rec_hdr[..], 4, idx.doc_tenant[sl]);
+        out.append(rec_hdr[..]);
+        out.append(bytes_of(idx.raw_vecs[sl * dim..sl * dim + udim]));
     }
+    assert(out.len == body_len);
     let dig = blake3::hash(out[0..body_len]);
-    for i in 0..32 { out[body_len + i] = dig[i]; }
+    out.append(dig[..]);
     return true;
 }
 

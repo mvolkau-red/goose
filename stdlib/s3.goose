@@ -11,6 +11,7 @@ import crypto;
 import base64;
 import storage_sim;
 import http_client;
+import search;
 
 namespace s3;
 
@@ -92,32 +93,28 @@ fn client_init(c: S3Client&, cfg: S3Config) {
     c.last_err.clear();
 }
 
-// ---- RFC 3986 URI Percent-Encoding for AWS SigV4 ----
-
-pure fn is_unreserved(b: u8) -> bool {
-    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
-           b == '-' || b == '_' || b == '.' || b == '~';
-}
+// ---- RFC 3986 URI Percent-Encoding for AWS SigV4 (SIMD `search::LUT_URL_ENC`) ----
 
 fn uri_encode(s: const u8[:], encode_slash: bool, out: u8[>..]&) {
     let hex = "0123456789ABCDEF";
-    for b in s {
-        if is_unreserved(b) || (!encode_slash && b == '/') {
-            out.push(b);
+    var pos: i64 = 0;
+    while pos < s.len {
+        let clean = search::scan_fast(search::LUT_URL_ENC, s[pos..]);
+        if clean > 0 { out.append(s[pos..pos + clean]); pos += clean; }
+        if pos >= s.len { break; }
+        let b = s[pos];
+        if !encode_slash && b == '/' {
+            out.push('/');
         } else {
             out.push('%');
             out.push(hex[((b >> 4) & 15) as i64]);
             out.push(hex[(b & 15) as i64]);
         }
+        pos += 1;
     }
 }
 
-pure fn hex_val(b: u8) -> i64 {
-    if b >= '0' && b <= '9' { return b - '0'; }
-    if b >= 'a' && b <= 'f' { return b - 'a' + 10; }
-    if b >= 'A' && b <= 'F' { return b - 'A' + 10; }
-    return -1;
-}
+pure fn hex_val(b: u8) -> i64 { ascii::hex_value(b) }
 
 // Formats UTC `WallSec` into AWS SigV4 `amz_date` (`YYYYMMDDTHHMMSSZ`, 16B) and `date_stamp` (`YYYYMMDD`, 8B).
 fn format_amz_dates(wall: time::WallSec, amz_date: u8[>..]&, date_stamp: u8[>..]&) {

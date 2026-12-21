@@ -401,7 +401,7 @@ fn emit_router() {
     var use_ex_ptrhash = false;
     var ex_nb: i64 = 0;
     var ex_m:  i64 = 0;
-    if ex_off.len > 8 {
+    if ex_off.len > 24 {
         var ehashes: u64[>..] = [];
         for idx in 0..ex_off.len {
             ehashes.push(ptr_fnv1a(ex_pool[ex_off[idx]..ex_off[idx] + ex_len[idx]]));
@@ -410,12 +410,17 @@ fn emit_router() {
         var eslots:  i64[>..] = [];
         if ptrhash_solve(ehashes[..], ex_nb, ex_m, epilots, eslots) {
             use_ex_ptrhash = true;
+            var ekoffs: u32[>..] = [];
+            for idx in 0..ex_off.len { ekoffs.push(ex_off[idx] as! u32); }
+            ekoffs.push(ex_pool.len as! u32);
             ptrhash_emit_u8_const(consts, "__WEB_EX_PILOTS", epilots[..]);
             ptrhash_emit_i16_const(consts, "__WEB_EX_SLOT", eslots[..]);
+            ptrhash_emit_u8_const(consts, "__WEB_EX_KDATA", ex_pool[..]);
+            emit_const_u32_array(consts, "__WEB_EX_KOFFS", ekoffs[..]);
         }
     }
 
-    // Group `:param` routes by `(method, static_prefix)` for `n_param > 8` PtrHash tier.
+    // Group `:param` routes by `(method, static_prefix)` for `n_param > 24` PtrHash tier.
     var use_pr_ptrhash = false;
     var pr_nb: i64 = 0;
     var pr_m:  i64 = 0;
@@ -427,7 +432,7 @@ fn emit_router() {
     var pr_slc:   i64[>..] = [];
     var pr_depths: i64[>..] = [];
     var pr_has_star = false;
-    if n_param > 8 {
+    if n_param > 24 {
         var pr_seen: bool[>..] = [];
         pr_seen.resize(rspecs.len, false);
         var phashes: u64[>..] = [];
@@ -477,29 +482,28 @@ fn emit_router() {
         if use_ex_ptrhash {
             format(dcode, "    let __eh = web::ptr_fnv1a(path);\n");
             format(dcode, "    let __ep = __WEB_EX_PILOTS[(__eh & ", ex_nb - 1, ") as i64];\n");
-            format(dcode, "    let __es = __WEB_EX_SLOT[web::ptr_slot(__eh, __ep, ", ex_m - 1, ")];\n");
-            dcode.append("    match __es {\n");
+            format(dcode, "    let __es = __WEB_EX_SLOT[web::ptr_slot(__eh, __ep, ", ex_m - 1, ")] as i64;\n");
+            dcode.append("    if __es >= 0 && path == __WEB_EX_KDATA[__WEB_EX_KOFFS[__es] as i64..__WEB_EX_KOFFS[__es + 1] as i64] {\n");
+            dcode.append("        match __es {\n");
             for idx in 0..ex_off.len {
                 let p = ex_pool[ex_off[idx]..ex_off[idx] + ex_len[idx]];
-                format(dcode, "        ", idx, " => { if path == \"");
-                append_str_lit(dcode, p);
-                dcode.append("\" {\n            match meth {\n");
+                format(dcode, "            ", idx, " => {\n                match meth {\n");
                 var star_body: u8[>..] = [];
                 var has_star = false;
                 for r2 in rspecs {
                     if r2.colon >= 0 || r2.path[..] != p { continue; }
                     if r2.method[..] == "*" { has_star = true; star_body.append(r2.body[..]); continue; }
-                    dcode.append("                \"");
+                    dcode.append("                    \"");
                     append_pat_lit(dcode, r2.method[..]);
                     format(dcode, "\" => { ", r2.body[..], " return; },\n");
                 }
-                if has_star { format(dcode, "                _ => { ", star_body[..], " return; },\n"); }
-                else { dcode.append("                _ => {},\n"); }
-                dcode.append("            };\n        } },\n");
+                if has_star { format(dcode, "                    _ => { ", star_body[..], " return; },\n"); }
+                else { dcode.append("                    _ => {},\n"); }
+                dcode.append("                };\n            },\n");
             }
-            dcode.append("        _ => {},\n    };\n");
+            dcode.append("            _ => {},\n        };\n    }\n");
         } else {
-            // Tier 1 (N <= 8): byte-for-byte identical SWAR `gs_pm_le64` `match path` (0.0% Dragrace delta).
+            // Tier 1 (N <= 24): compiler SWAR `gs_pm_le64` `match path` (0.0% Dragrace delta, 0 hash tax!).
             dcode.append("    match path {\n");
             for idx in 0..ex_off.len {
                 let p = ex_pool[ex_off[idx]..ex_off[idx] + ex_len[idx]];

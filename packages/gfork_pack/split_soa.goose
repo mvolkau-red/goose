@@ -1,0 +1,196 @@
+// Stage 43E MEVE Core: Pure-Goose `DT_FIELD_ACCESS` `SplitSoA` + Stage-2 Sympathy Audit
+//   - Composes `#cold` (`DT_NOTE`) into explicit `<Name>HotSlab` + `<Name>ColdSlab` columnar containers
+//     (0 C++ layout rewriting; lifts 32-field `soa struct` cap for 40+ field `#record` schemas!).
+//   - Stage-2 `#check #run` `check_split_soa` & `check_sympathy` audit `DT_FIELD_ACCESS`, `DT_LAYOUT`,
+//     `DT_FIELD_LAYOUT`, and `DT_CLAUSE` for `>64 B` hot structs, padding waste, and entropy ratio!
+namespace gfork_pack;
+
+import std, comptime;
+
+pure fn has_field_note(pool: const u8[:], notes: const DeclNote[:], full_name: const u8[:],
+                       short_name: const u8[:], fname: const u8[:], tag: const u8[:]) -> bool {
+    for n in notes {
+        if ct_short_name(decl_str(pool, n.name)) != tag { continue; }
+        let ow = decl_str(pool, n.owner);
+        let dot = find_byte(ow, '.');
+        if dot <= 0 { continue; }
+        let sn = ow[..dot];
+        let fnm = ow[dot + 1..];
+        if fnm == fname && (sn == full_name || ct_short_name(sn) == short_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pure fn has_decl_note(pool: const u8[:], notes: const DeclNote[:], owner: const u8[:], tag: const u8[:]) -> bool {
+    let sh = ct_short_name(owner);
+    for n in notes {
+        if ct_short_name(decl_str(pool, n.name)) != tag { continue; }
+        let ow = decl_str(pool, n.owner);
+        if ow == owner || ct_short_name(ow) == sh { return true; }
+    }
+    return false;
+}
+
+// Stage-1 `#insert #run gfork_pack::emit_split_soa("MyRec");`
+// Emits `<Name>HotSlab`, `<Name>ColdSlab`, `<Name>SplitSoA`, `push`, `get`, `hot_bytes`, `cold_bytes`.
+fn emit_split_soa(struct_name: const u8[:]) {
+    let pool = decl_pool();
+    let sts = decl_structs();
+    let flds = decl_fields();
+    let notes = decl_notes();
+
+    var si: i64 = -1;
+    for i in 0..sts.len {
+        let nm = decl_str(pool[..], sts[i].name);
+        if nm == struct_name || ct_short_name(nm) == struct_name {
+            si = i;
+            break;
+        }
+    }
+    if si < 0 {
+        fail(str("gfork_pack::emit_split_soa: unknown struct `", struct_name, "`"), "<gfork_pack>", 1);
+    }
+    let full_name = decl_str(pool[..], sts[si].name);
+    let short = ct_short_name(full_name);
+
+    var h_names: (const u8[:])[>..] = [];
+    var h_tys: (const u8[:])[>..] = [];
+    var c_names: (const u8[:])[>..] = [];
+    var c_tys: (const u8[:])[>..] = [];
+    for f in flds {
+        if decl_str(pool[..], f.owner) != full_name { continue; }
+        let fnm = decl_str(pool[..], f.name);
+        let fty = decl_str(pool[..], f.ty);
+        if has_field_note(pool[..], notes[..], full_name, short, fnm, "cold") {
+            c_names.push(fnm);
+            c_tys.push(fty);
+        } else {
+            h_names.push(fnm);
+            h_tys.push(fty);
+        }
+    }
+
+    var code: u8[>..] = [];
+    format(code, "root struct ", short, "HotSlab {\n    len: i64 = 0,\n");
+    for i in 0..h_names.len {
+        format(code, "    ", h_names[i], ": ", h_tys[i], "[>..] = [],\n");
+    }
+    code.append("}\n");
+
+    format(code, "root struct ", short, "ColdSlab {\n    len: i64 = 0,\n");
+    for i in 0..c_names.len {
+        format(code, "    ", c_names[i], ": ", c_tys[i], "[>..] = [],\n");
+    }
+    code.append("}\n");
+
+    format(code, "pure fn ", short, "SplitSoA_hot_field_count() -> i64 { return ", h_names.len, "; }\n");
+    format(code, "pure fn ", short, "SplitSoA_cold_field_count() -> i64 { return ", c_names.len, "; }\n");
+
+    format(code, "fn ", short, "SplitSoA_push(hot: ", short, "HotSlab&, cold: ", short, "ColdSlab&, r: const ", full_name, "&) {\n");
+    for i in 0..h_names.len { format(code, "    hot.", h_names[i], ".push(r.", h_names[i], ");\n"); }
+    for i in 0..c_names.len { format(code, "    cold.", c_names[i], ".push(r.", c_names[i], ");\n"); }
+    code.append("    hot.len += 1;\n    cold.len += 1;\n}\n");
+
+    format(code, "fn ", short, "SplitSoA_get(hot: const ", short, "HotSlab&, cold: const ", short, "ColdSlab&, i: i64) -> ", full_name, " {\n");
+    format(code, "    return ", full_name, " {\n");
+    for i in 0..h_names.len { format(code, "        ", h_names[i], ": hot.", h_names[i], "[i],\n"); }
+    for i in 0..c_names.len { format(code, "        ", c_names[i], ": cold.", c_names[i], "[i],\n"); }
+    code.append("    };\n}\n");
+
+    format(code, "pure fn ", short, "SplitSoA_hot_bytes(hot: const ", short, "HotSlab&) -> i64 {\n    var b: i64 = 0;\n");
+    for i in 0..h_names.len { format(code, "    b += hot.", h_names[i], ".len * sizeof<", h_tys[i], ">;\n"); }
+    code.append("    return b;\n}\n");
+
+    format(code, "pure fn ", short, "SplitSoA_cold_bytes(cold: const ", short, "ColdSlab&) -> i64 {\n    var b: i64 = 0;\n");
+    for i in 0..c_names.len { format(code, "    b += cold.", c_names[i], ".len * sizeof<", c_tys[i], ">;\n"); }
+    code.append("    return b;\n}\n");
+
+    emit(code[..]);
+}
+
+// Stage-2 `#check #run gfork_pack::check_split_soa("hot_");`
+// Uses `DT_FIELD_ACCESS` to fail compilation if any hot-prefixed or `#hot` function touches a `#cold` field!
+fn check_split_soa(hot_fn_prefix: const u8[:] = "") {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let accesses = decl_field_accesses();
+
+    for acc in accesses {
+        if acc.fn_ < 0 || acc.fn_ >= fns.len { continue; }
+        if acc.fn_ < locs.len && (locs[acc.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let fn_nm = decl_str(pool[..], fns[acc.fn_].name);
+        let fn_short = ct_short_name(fn_nm);
+        let is_hot = (hot_fn_prefix.len > 0 && starts_with(fn_short, hot_fn_prefix)) ||
+                     has_decl_note(pool[..], notes[..], fn_nm, "hot");
+        if !is_hot { continue; }
+        let own = decl_str(pool[..], acc.owner);
+        let fld = decl_str(pool[..], acc.field);
+        if has_field_note(pool[..], notes[..], own, ct_short_name(own), fld, "cold") {
+            let rfile = if acc.fn_ < locs.len { decl_str(pool[..], locs[acc.fn_].file) } else { "<sympathy>" };
+            check_error(rfile, acc.line,
+                        str("gfork_pack::check_split_soa: hot function `", fn_nm,
+                            "` accesses `#cold` field `", own, ".", fld, "`"));
+        }
+    }
+}
+
+// Stage-2 `#check #run gfork_pack::check_sympathy(64, false);`
+// Audits `DT_LAYOUT`, `DT_FIELD_LAYOUT`, `DT_CLAUSE`, and `DT_NOTE` for `>64 B` `#hot` structs,
+// padding waste, and `allocated_bytes` vs `z3_entropy_bits` compression headroom.
+fn check_sympathy(max_hot_bytes: i64 = 64, fail_on_warn: bool = false) {
+    let pool = decl_pool();
+    let sts = decl_structs();
+    let flds = decl_fields();
+    let clauses = decl_clauses();
+    let notes = decl_notes();
+    let layouts = decl_layouts();
+    let flayouts = decl_field_layouts();
+
+    for lay in layouts {
+        if (lay.is_soa & LAYOUT_CORO) != 0 { continue; }
+        let own = decl_str(pool[..], lay.owner);
+        var si: i64 = -1;
+        for i in 0..sts.len {
+            if decl_str(pool[..], sts[i].name) == own { si = i; break; }
+        }
+        if si < 0 { continue; }
+        let sfile = decl_str(pool[..], sts[si].file);
+        if find_bytes(sfile, "stdlib/") >= 0 || find_bytes(sfile, "stdlib\\") >= 0 { continue; }
+
+        let is_hot = has_decl_note(pool[..], notes[..], own, "hot");
+        var sum_fbytes: i64 = 0;
+        for fl in flayouts {
+            if decl_str(pool[..], fl.owner) == own { sum_fbytes += fl.size; }
+        }
+        let pad_bytes = if lay.size > sum_fbytes { lay.size - sum_fbytes } else { 0 };
+
+        var inv_text: u8[>..] = [];
+        for cl in clauses {
+            if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == -(si + 1) {
+                if inv_text.len > 0 { inv_text.append(" && "); }
+                inv_text.append(decl_str(pool[..], cl.text));
+            }
+        }
+        var z3_bits: i64 = 0;
+        for f in flds {
+            if decl_str(pool[..], f.owner) != own { continue; }
+            let _, bw, _ = resolve_field_pack_spec(inv_text[..], decl_str(pool[..], f.name), decl_str(pool[..], f.ty));
+            z3_bits += bw;
+        }
+        let ent_bytes = (z3_bits + 7) >> 3;
+        if is_hot && lay.size > max_hot_bytes {
+            let msg = str("sympathy: #hot struct `", own, "` is ", lay.size, " B (> ", max_hot_bytes,
+                          " B L1 cache line; pad=", pad_bytes, " B, z3_entropy=", z3_bits,
+                          " bits / ", ent_bytes, " B) — split #cold fields or use gfork_pack::emit_bitpacked_soa");
+            if fail_on_warn {
+                check_error(sfile, sts[si].line, msg[..]);
+            } else {
+                eprint("warning: ", sfile, ":", sts[si].line, ": ", msg[..]);
+            }
+        }
+    }
+}

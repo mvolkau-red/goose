@@ -6,6 +6,7 @@ import std;
 import os;
 import time;
 import json;
+import binary;
 
 namespace log;
 
@@ -43,16 +44,7 @@ pure fn trace_valid(c: TraceCtx) -> bool {
 }
 
 fn append_hex_u64(out: u8[>..]&, v: u64) {
-    let hex = "0123456789abcdef";
-    var buf: u8[16] = [0; 16];
-    var i: i64 = 15;
-    var x = v;
-    while i >= 0 {
-        buf[i] = hex[(x & 15) as i64];
-        x >>= 4;
-        i -= 1;
-    }
-    out.append(buf);
+    binary::append_hex_u64(out, v);
 }
 
 pure fn hex_nibble(c: u8) -> i64 {
@@ -75,15 +67,14 @@ pure fn parse_hex_u64(s: const u8[:]) -> u64, bool {
 // Appends W3C `traceparent` header value (55 bytes: `00-<32hex>-<16hex>-<2hex>`).
 fn format_traceparent(out: u8[>..]&, c: TraceCtx) -> bool {
     if !trace_valid(c) { return false; }
-    let hex = "0123456789abcdef";
     out.append("00-");
-    append_hex_u64(out, c.trace_hi);
-    append_hex_u64(out, c.trace_lo);
+    binary::append_hex_u64(out, c.trace_hi);
+    binary::append_hex_u64(out, c.trace_lo);
     out.push('-');
-    append_hex_u64(out, c.span_id);
+    binary::append_hex_u64(out, c.span_id);
     out.push('-');
-    out.push(hex[((c.flags >> 4) & 15) as i64]);
-    out.push(hex[(c.flags & 15) as i64]);
+    let fb: u8[1] = [c.flags];
+    binary::append_hex(out, fb[..]);
     return true;
 }
 

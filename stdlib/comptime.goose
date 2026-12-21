@@ -615,3 +615,207 @@ fn ptrhash_emit_i16_const(out: u8[>..]&, cname: const u8[:], arr: const i64[:]) 
     }
     out.append("];\n");
 }
+
+// ---- Shared Stage 43E Comptime SWAR, `.rodata` Array & 3-Tier Static Dispatch Kit (`CP-215`) ----
+
+pure inline fn ct_ascii_lower8(w: u64) -> u64 {
+    let h8: u64 = 0x8080808080808080;
+    let m = w & ~h8;
+    let is_upper = ~w & (m + 0x3F3F3F3F3F3F3F3F) & ~(m + 0x2525252525252525) & h8;
+    return w | (is_upper >> 2);
+}
+
+// Packs up to 8 bytes little-endian into a single `u64` (0-padded high bytes; caller checks `s.len <= 8`).
+pure inline fn swar_pack_u64(s: const u8[:]) -> u64 {
+    let n = s.len;
+    if n == 8 { return load_le64(s, 0); }
+    var w: u64 = 0;
+    var i: i64 = 0;
+    if n >= 4 {
+        w = load_le32(s, 0);
+        i = 4;
+    }
+    while i < n {
+        w |= (s[i] as u64) << ((i * 8) as! u64);
+        i += 1;
+    }
+    return w;
+}
+
+// Case-insensitive ASCII `swar_pack_u64` (lowercases `'A'..'Z'` branchlessly in 1 SWAR op).
+pure inline fn swar_pack_ci_u64(s: const u8[:]) -> u64 {
+    return ct_ascii_lower8(swar_pack_u64(s));
+}
+
+// 8-byte word-mix case-insensitive ASCII hash for Tier-2 PtrHash tables.
+pure inline fn ptrhash_fnv1a_ci(s: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037 ^ (s.len as! u64);
+    var i: i64 = 0;
+    while i + 8 <= s.len {
+        let w = ct_ascii_lower8(load_le64(s, i));
+        h = (h ^ w) * 0x9e3779b97f4a7c15;
+        h ^= h >> 31;
+        i += 8;
+    }
+    while i < s.len {
+        var b = s[i];
+        if b >= 'A' && b <= 'Z' { b += 32; }
+        h = (h ^ b) * 1099511628211;
+        i += 1;
+    }
+    return ptrhash_avalanche(h);
+}
+
+fn emit_const_u8_array(out: u8[>..]&, cname: const u8[:], arr: const u8[:]) {
+    ptrhash_emit_u8_const(out, cname, arr);
+}
+
+fn emit_const_u16_array(out: u8[>..]&, cname: const u8[:], arr: const u16[:]) {
+    format(out, "const ", cname, ": u16[", arr.len, "] = [");
+    for i in 0..arr.len {
+        if i > 0 { out.append(", "); }
+        format(out, arr[i] as i64);
+    }
+    out.append("];\n");
+}
+
+fn emit_const_u32_array(out: u8[>..]&, cname: const u8[:], arr: const u32[:]) {
+    format(out, "const ", cname, ": u32[", arr.len, "] = [");
+    for i in 0..arr.len {
+        if i > 0 { out.append(", "); }
+        format(out, arr[i] as i64);
+    }
+    out.append("];\n");
+}
+
+fn emit_const_i32_array(out: u8[>..]&, cname: const u8[:], arr: const i32[:]) {
+    format(out, "const ", cname, ": i32[", arr.len, "] = [");
+    for i in 0..arr.len {
+        if i > 0 { out.append(", "); }
+        format(out, arr[i] as i64);
+    }
+    out.append("];\n");
+}
+
+fn emit_escaped_str_lit(out: u8[>..]&, s: const u8[:]) {
+    out.push('"');
+    for b in s {
+        if b == '"' || b == '\\' { out.push('\\'); out.push(b); }
+        else if b == '\n' { out.append("\\n"); }
+        else if b == '\r' { out.append("\\r"); }
+        else if b == '\t' { out.append("\\t"); }
+        else if b == 0 { out.append("\\0"); }
+        else { out.push(b); }
+    }
+    out.push('"');
+}
+
+// 1-line 3-tier static string->index dispatcher (`0..N-1` or `-1` on miss):
+//   - Tier 0 (`max_len <= 8`): single `swar_pack[_ci]_u64` + `match` (0 loops, 0 hash!)
+//   - Tier 1 (`N <= 24`): direct `match` (exact) or length-bucketed `eq_ignore_ascii_case` (CI)
+//   - Tier 2 (`N > 24`): PtrHash `.rodata` `PILOTS`/`SLOTS` + packed `KEYS_DATA`/`KEYS_OFF` (1 verify, 0 ladders!)
+fn emit_static_dispatch(out: u8[>..]&, fn_name: const u8[:], keys: const (const u8[:])[:],
+                        case_insensitive: bool = false) -> bool {
+    let n = keys.len;
+    if n <= 0 {
+        format(out, "pure fn ", fn_name, "(s: const u8[:]) -> i64 { return -1; }\n");
+        return true;
+    }
+    var max_len: i64 = 0;
+    var has_nul = false;
+    for k in keys {
+        if k.len > max_len { max_len = k.len; }
+        if find_byte(k, 0) >= 0 { has_nul = true; }
+    }
+    // Tier 0: SWAR <= 8 B (no embedded NUL so packed u64 uniquely encodes length + bytes)
+    if max_len <= 8 && !has_nul {
+        var vals: u64[>..] = [];
+        var unique = true;
+        for i in 0..n {
+            let v = if case_insensitive { swar_pack_ci_u64(keys[i]) } else { swar_pack_u64(keys[i]) };
+            for j in 0..i { if vals[j] == v { unique = false; break; } }
+            vals.push(v);
+        }
+        if unique {
+            let pack_fn = if case_insensitive { "swar_pack_ci_u64" } else { "swar_pack_u64" };
+            format(out, "pure fn ", fn_name, "(s: const u8[:]) -> i64 {\n");
+            out.append("    if s.len > 8 { return -1; }\n");
+            format(out, "    return match ", pack_fn, "(s) {\n");
+            for i in 0..n {
+                format(out, "        ", vals[i], " => if s.len == ", keys[i].len, " { ", i, " } else { -1 },\n");
+            }
+            out.append("        _ => -1,\n    };\n}\n");
+            return true;
+        }
+    }
+    // Tier 1: N <= 24 direct `match` / length-bucketed CI
+    if n <= 24 {
+        format(out, "pure fn ", fn_name, "(s: const u8[:]) -> i64 {\n");
+        if !case_insensitive {
+            out.append("    return match s {\n");
+            for i in 0..n {
+                out.append("        ");
+                emit_escaped_str_lit(out, keys[i]);
+                format(out, " => ", i, ",\n");
+            }
+            out.append("        _ => -1,\n    };\n}\n");
+        } else {
+            out.append("    match s.len {\n");
+            for L in 0..(max_len + 1) {
+                var any = false;
+                for i in 0..n { if keys[i].len == L { any = true; break; } }
+                if !any { continue; }
+                format(out, "        ", L, " => {\n");
+                for i in 0..n {
+                    if keys[i].len == L {
+                        out.append("            if eq_ignore_ascii_case(s, ");
+                        emit_escaped_str_lit(out, keys[i]);
+                        format(out, ") { return ", i, "; }\n");
+                    }
+                }
+                out.append("            return -1;\n        },\n");
+            }
+            out.append("        _ => return -1,\n    };\n    return -1;\n}\n");
+        }
+        return true;
+    }
+    // Tier 2: N > 24 PtrHash + packed `.rodata` key table (single O(1) verification, 0 `match sl` ladders!)
+    var hashes: u64[>..] = [];
+    for k in keys {
+        hashes.push(if case_insensitive { ptrhash_fnv1a_ci(k) } else { ptrhash_fnv1a(k) });
+    }
+    var nb: i64 = 0;
+    var m: i64 = 0;
+    var pilots: u8[>..] = [];
+    var slots: i64[>..] = [];
+    if !ptrhash_solve(hashes[..], nb, m, pilots, slots) { return false; }
+    var kdata: u8[>..] = [];
+    var koffs: u32[>..] = [];
+    for k in keys {
+        koffs.push(kdata.len as! u32);
+        kdata.append(k);
+    }
+    koffs.push(kdata.len as! u32);
+    let p_nm = str(fn_name, "_PILOTS");
+    let s_nm = str(fn_name, "_SLOTS");
+    let d_nm = str(fn_name, "_KDATA");
+    let o_nm = str(fn_name, "_KOFFS");
+    ptrhash_emit_u8_const(out, p_nm, pilots[..]);
+    ptrhash_emit_i16_const(out, s_nm, slots[..]);
+    ptrhash_emit_u8_const(out, d_nm, kdata[..]);
+    emit_const_u32_array(out, o_nm, koffs[..]);
+    let hash_fn = if case_insensitive { "ptrhash_fnv1a_ci" } else { "ptrhash_fnv1a" };
+    let eq_fn = if case_insensitive { "eq_ignore_ascii_case" } else { "==" };
+    format(out, "pure fn ", fn_name, "(s: const u8[:]) -> i64 {\n");
+    format(out, "    let h = ", hash_fn, "(s);\n");
+    format(out, "    let p = ", p_nm, "[(h & ", nb - 1, ") as i64];\n");
+    format(out, "    let idx = ", s_nm, "[ptrhash_slot(h, p, ", m - 1, ")] as i64;\n");
+    out.append("    if idx < 0 { return -1; }\n");
+    format(out, "    let k = ", d_nm, "[", o_nm, "[idx] as i64..", o_nm, "[idx + 1] as i64];\n");
+    if case_insensitive {
+        format(out, "    return if ", eq_fn, "(s, k) { idx } else { -1 };\n}\n");
+    } else {
+        out.append("    return if s == k { idx } else { -1 };\n}\n");
+    }
+    return true;
+}

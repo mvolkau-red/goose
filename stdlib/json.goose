@@ -1568,43 +1568,43 @@ fn write_obj<T>(out: u8[>..]&, v: T)
 // - `skip_unknown = true` skips unknown values while validating full RFC 8259 syntax via `skip`.
 // - 32-deep JSONPath error context (`$.user.items[2].port: expected an integer at byte 48`).
 
-struct StrictJson {
+root struct StrictJson {
     r:            Reader,
-    strict:       bool     = true,
-    skip_unknown: bool     = false,
-    depth:        i64      = 0,
-    path_len:     i32      = 0,
-    path_lens:    i32[32]  = [0; 32],
-    path_buf:     u8[512]  = [0; 512],
+    strict:       bool      = true,
+    skip_unknown: bool      = false,
+    track_path:   bool      = false,
+    depth:        i64       = 0,
+    path_lens:    i32[>..]  = [],
+    path_buf:     u8[>..]   = [],
 }
 
 fn strict_push_byte(s: StrictJson&, b: u8) {
-    if (s.path_len as i64) < 512 {
-        s.path_buf[s.path_len as i64] = b;
-        s.path_len += 1;
-    }
+    if s.path_buf.len < 512 { s.path_buf.push(b); }
 }
 
 fn strict_push_bytes(s: StrictJson&, bytes: const u8[:]) {
-    for b in bytes {
-        if (s.path_len as i64) >= 512 { break; }
-        s.path_buf[s.path_len as i64] = b;
-        s.path_len += 1;
-    }
+    let room = 512 - s.path_buf.len;
+    if room <= 0 { return; }
+    let take = if bytes.len < room { bytes.len } else { room };
+    s.path_buf.append(bytes[..take]);
 }
 
-fn strict_push_member(s: StrictJson&, name: const u8[:]) {
+inline fn strict_push_member(s: StrictJson&, name: const u8[:]) {
+    if !s.track_path { return; }
     if s.depth >= 0 && s.depth < 32 {
-        s.path_lens[s.depth] = s.path_len;
+        if s.path_lens.len <= s.depth { s.path_lens.resize(s.depth + 1, 0); }
+        s.path_lens[s.depth] = s.path_buf.len as! i32;
         strict_push_byte(s, '.');
         strict_push_bytes(s, name);
     }
     s.depth += 1;
 }
 
-fn strict_push_elem(s: StrictJson&, idx: i64) {
+inline fn strict_push_elem(s: StrictJson&, idx: i64) {
+    if !s.track_path { return; }
     if s.depth >= 0 && s.depth < 32 {
-        s.path_lens[s.depth] = s.path_len;
+        if s.path_lens.len <= s.depth { s.path_lens.resize(s.depth + 1, 0); }
+        s.path_lens[s.depth] = s.path_buf.len as! i32;
         strict_push_byte(s, '[');
         var dig: u8[24] = [0; 24];
         var n: i64 = 0;
@@ -1629,18 +1629,18 @@ fn strict_push_elem(s: StrictJson&, idx: i64) {
     s.depth += 1;
 }
 
-fn strict_pop(s: StrictJson&) {
+inline fn strict_pop(s: StrictJson&) {
+    if !s.track_path { return; }
     if s.depth <= 0 { return; }
     s.depth -= 1;
-    if s.r.error.len == 0 && s.depth < 32 {
-        s.path_len = s.path_lens[s.depth];
+    if s.r.error.len == 0 && s.depth < s.path_lens.len {
+        s.path_buf.resize(s.path_lens[s.depth] as i64, 0);
     }
 }
 
 fn strict_error_msg(s: const StrictJson&) -> u8[>..] {
-    let plen = s.path_len as i64;
-    if plen > 0 {
-        return str("json: $", s.path_buf[..plen], ": ", s.r.error, " at byte ", s.r.error_at);
+    if s.path_buf.len > 0 {
+        return str("json: $", s.path_buf[..], ": ", s.r.error, " at byte ", s.r.error_at);
     }
     return str("json: ", s.r.error, " at byte ", s.r.error_at);
 }
@@ -1736,15 +1736,13 @@ fn decode_array<E>(s: StrictJson&, v: E[>..]&) {
 
 fn decode_struct<T>(s: StrictJson&, v: T&) {
     var seen_mask: u64 = 0;
-    var seen_extra: bool[>..] = [];
-    let small_struct = struct_field_count<T>() <= 64;
-    // O(1) compiler-emitted `switch(slen)` + byte-trie + `gs_pm_le64` key dispatch (zero linear scan).
-    each_member_decoded(s.r) { key =>
-        match key {
-            const for <N, A> in fields<T> {
-                N => {
-                    let fi = struct_field_index<T>(N);
-                    if small_struct {
+    if struct_field_count<T>() <= 64 {
+        // O(1) compiler-emitted `switch(slen)` + byte-trie + `gs_pm_le64` key dispatch (zero `seen_extra` codegen!).
+        each_member_decoded(s.r) { key =>
+            match key {
+                const for <N, A> in fields<T> {
+                    N => {
+                        let fi = struct_field_index<T>(N);
                         let bit: u64 = (1 as u64) << (fi as! u64);
                         if s.strict && (seen_mask & bit) != 0 {
                             strict_push_member(s, N);
@@ -1756,7 +1754,42 @@ fn decode_struct<T>(s: StrictJson&, v: T&) {
                             decode_val(s, v.A);
                             strict_pop(s);
                         }
+                    },
+                },
+                _ => {
+                    if s.skip_unknown {
+                        skip(s.r);
                     } else {
+                        strict_push_member(s, key);
+                        fail(s.r, "unknown field");
+                        strict_pop(s);
+                    }
+                },
+            };
+        };
+        if s.strict && s.r.error.len == 0 {
+            let req_m = struct_req_mask64<T>();
+            if (seen_mask & req_m) != req_m {
+                var fi: i64 = 0;
+                const for <N, A> in fields<T> {
+                    const if !has_default<A> {
+                        if ((seen_mask >> (fi as! u64)) & 1) == 0 && s.r.error.len == 0 {
+                            strict_push_member(s, N);
+                            fail(s.r, "missing required field");
+                            strict_pop(s);
+                        }
+                    }
+                    fi += 1;
+                }
+            }
+        }
+    } else {
+        var seen_extra: bool[>..] = [];
+        each_member_decoded(s.r) { key =>
+            match key {
+                const for <N, A> in fields<T> {
+                    N => {
+                        let fi = struct_field_index<T>(N);
                         let dup = if fi < 64 {
                             ((seen_mask >> (fi as! u64)) & 1) != 0
                         } else {
@@ -1777,35 +1810,25 @@ fn decode_struct<T>(s: StrictJson&, v: T&) {
                             decode_val(s, v.A);
                             strict_pop(s);
                         }
+                    },
+                },
+                _ => {
+                    if s.skip_unknown {
+                        skip(s.r);
+                    } else {
+                        strict_push_member(s, key);
+                        fail(s.r, "unknown field");
+                        strict_pop(s);
                     }
                 },
-            },
-            _ => {
-                if s.skip_unknown {
-                    skip(s.r);
-                } else {
-                    strict_push_member(s, key);
-                    fail(s.r, "unknown field");
-                    strict_pop(s);
-                }
-            },
+            };
         };
-    };
-    // Single-instruction `(seen_mask & REQ_MASK) != REQ_MASK` happy-path check!
-    if s.strict && s.r.error.len == 0 {
-        let req_m = struct_req_mask64<T>();
-        if (seen_mask & req_m) != req_m || struct_has_extra_req<T>() {
-            var fi: i64 = 0;
-            const for <N, A> in fields<T> {
-                const if !has_default<A> {
-                    if small_struct {
-                        let was_seen = ((seen_mask >> (fi as! u64)) & 1) != 0;
-                        if !was_seen && s.r.error.len == 0 {
-                            strict_push_member(s, N);
-                            fail(s.r, "missing required field");
-                            strict_pop(s);
-                        }
-                    } else {
+        if s.strict && s.r.error.len == 0 {
+            let req_m = struct_req_mask64<T>();
+            if (seen_mask & req_m) != req_m || struct_has_extra_req<T>() {
+                var fi: i64 = 0;
+                const for <N, A> in fields<T> {
+                    const if !has_default<A> {
                         let was_seen = if fi < 64 {
                             ((seen_mask >> (fi as! u64)) & 1) != 0
                         } else {
@@ -1817,8 +1840,8 @@ fn decode_struct<T>(s: StrictJson&, v: T&) {
                             strict_pop(s);
                         }
                     }
+                    fi += 1;
                 }
-                fi += 1;
             }
         }
     }
@@ -1869,14 +1892,23 @@ fn decode_val<T>(s: StrictJson&, v: T&) {
     }
 }
 
+// Zero-path happy-path runner: skips path formatting completely on valid JSON,
+// re-parsing with `track_path: true` ONLY on error for bit-exact JSONPath diagnostics (`CP-132`).
+fn decode_inner<T>(text: const u8[:], out: T&, strict: bool, skip_unknown: bool) -> bool, u8[>..] {
+    var s = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown, track_path: false };
+    decode_val(s, out);
+    if finish(s.r) { return true, []; }
+    var se = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown, track_path: true };
+    decode_val(se, out);
+    let _ = finish(se.r);
+    return false, strict_error_msg(se);
+}
+
 // Decodes RFC 8259 JSON into `out` with UTF-8 validation, strict required-field, duplicate-key, &
 // unknown-key enforcement by default (mutable string fields use `u8[>..]` since `u8[]` is frozen).
 fn decode<T>(text: const u8[:], out: T&, strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
     if !valid_utf8(text) { return false, str("json: invalid UTF-8"); }
-    var s = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown };
-    decode_val(s, out);
-    if !finish(s.r) { return false, strict_error_msg(s); }
-    return true, [];
+    return decode_inner(text, out, strict, skip_unknown);
 }
 
 // Zero-rescan witness-gated decoder: skips duplicate `valid_utf8` scan when caller already holds
@@ -1884,19 +1916,13 @@ fn decode<T>(text: const u8[:], out: T&, strict: bool = true, skip_unknown: bool
 // 0-byte witness is not slice-bound (tracked explicitly by `--verdict` / `--audit`).
 trusted fn decode_utf8<T>(text: const u8[:], _w: http::ValidUtf8Witness, out: T&,
                           strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
-    var s = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown };
-    decode_val(s, out);
-    if !finish(s.r) { return false, strict_error_msg(s); }
-    return true, [];
+    return decode_inner(text, out, strict, skip_unknown);
 }
 
 // Stage 43D (Pulled `50B` Core): Zero-`trusted` slice-bound UTF-8 decoder (0 TCB bloat, 0 duplicate UTF-8 scan!).
 fn decode_utf8_slice<T>(w: http::ValidUtf8Slice, out: T&,
                         strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
-    var s = StrictJson { r: reader(http::utf8_bytes(w)), strict: strict, skip_unknown: skip_unknown };
-    decode_val(s, out);
-    if !finish(s.r) { return false, strict_error_msg(s); }
-    return true, [];
+    return decode_inner(http::utf8_bytes(w), out, strict, skip_unknown);
 }
 
 fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {

@@ -832,6 +832,141 @@ fn query_params(c: PgConn&, sql: const u8[:], params: const (const u8[:])[:], re
     return query_params_with(c, nt, sql, params, res);
 }
 
+// Stage 43E (`CP-216`): Zero-copy `const for` streaming PostgreSQL row decoder!
+// Decodes every `'D'` DataRow directly from `c.rx` into a stack `var row: Row` (0 `PgCell`, 0 arena copy).
+fn collect_query_rows_with<Row, T, F>(c: PgConn&, tls: T&) -> i64, bool
+    #requires is_struct<Row>, "pgwire::collect_query_rows_with requires a struct Row type" {
+    var expected_cols: i64 = 0;
+    const for <N, A, FTy> in fields<Row> { expected_cols += 1; }
+    var nrows: i64 = 0;
+    var got_err = false;
+    while true {
+        let tag, off, plen, rok = read_msg_span_with(c, tls);
+        if !rok { return nrows, false; }
+        let pl = c.rx[off..off + plen];
+        if tag == 'T' {
+            if pl.len < 2 { close_with(c, tls); let _ = set_err(c, "pgwire: truncated RowDescription"); return nrows, false; }
+            let nc = binary::u16be(pl, 0) as i64;
+            if nc != expected_cols {
+                close_with(c, tls);
+                let _ = set_err(c, "pgwire: RowDescription column count mismatch");
+                return nrows, false;
+            }
+        } else if tag == 'D' {
+            if pl.len < 2 { close_with(c, tls); let _ = set_err(c, "pgwire: truncated DataRow"); return nrows, false; }
+            let nc = binary::u16be(pl, 0) as i64;
+            if nc != expected_cols {
+                close_with(c, tls);
+                let _ = set_err(c, "pgwire: DataRow column count mismatch");
+                return nrows, false;
+            }
+            var p: i64 = 2;
+            var row = default<Row>();
+            var decode_ok = true;
+            const for <N, A, FTy> in fields<Row> {
+                if decode_ok {
+                    if p + 4 > pl.len {
+                        decode_ok = false;
+                    } else {
+                        let raw_len = binary::u32be(pl, p) as! i32;
+                        p += 4;
+                        if raw_len == -1 {
+                            // NULL -> field keeps default value
+                        } else if raw_len < -1 || p + (raw_len as i64) > pl.len {
+                            decode_ok = false;
+                        } else {
+                            let fl = raw_len as i64;
+                            let cell = pl[p..p + fl];
+                            p += fl;
+                            const if is_int<FTy> {
+                                let iv, iok = parse_int(cell);
+                                if !iok { decode_ok = false; } else { row.A = iv as! FTy; }
+                            } else const if is_float<FTy> {
+                                let fv, fok = parse_flt(cell);
+                                if !fok { decode_ok = false; } else { row.A = fv as! FTy; }
+                            } else const if same<FTy, bool> {
+                                if cell == "t" || cell == "true" || cell == "1" || cell == "T" {
+                                    row.A = true;
+                                } else if cell == "f" || cell == "false" || cell == "0" || cell == "F" {
+                                    row.A = false;
+                                } else {
+                                    decode_ok = false;
+                                }
+                            } else const if same<FTy, const u8[:]> {
+                                row.A = cell;
+                            } else {
+                                #assert false, "pgwire::query_rows<Row>: unsupported field type";
+                            }
+                        }
+                    }
+                }
+            }
+            if !decode_ok {
+                close_with(c, tls);
+                let _ = set_err(c, "pgwire: malformed DataRow field");
+                return nrows, false;
+            }
+            F(row);
+            nrows += 1;
+        } else if tag == 'E' {
+            parse_error_field(pl, c.last_err);
+            got_err = true;
+        } else if tag == 'G' || tag == 'H' {
+            close_with(c, tls);
+            let _ = set_err(c, "pgwire: COPY protocol not supported");
+            return nrows, false;
+        } else if tag == 'Z' {
+            return nrows, !got_err;
+        }
+    }
+    return nrows, false;
+}
+
+fn query_rows_simple_with<Row, T, F>(c: PgConn&, tls: T&, sql: const u8[:]) -> i64, bool
+    #requires is_struct<Row>, "pgwire::query_rows_simple_with requires a struct Row type" {
+    if !c.open { return 0, false; }
+    if has_nul(sql) { let _ = set_err(c, "pgwire: embedded NUL in SQL"); return 0, false; }
+    var pl: u8[>..] = [];
+    pl.append(sql);
+    pl.push(0);
+    if !send_msg_with(c, tls, 'Q', pl[..]) { return 0, false; }
+    return collect_query_rows_with<Row>(c, tls) { row => F(row); };
+}
+
+fn query_rows_simple<Row, F>(c: PgConn&, sql: const u8[:]) -> i64, bool
+    #requires is_struct<Row>, "pgwire::query_rows_simple requires a struct Row type" {
+    var nt = NoTls {};
+    return query_rows_simple_with<Row>(c, nt, sql) { row => F(row); };
+}
+
+fn query_rows_params_with<Row, T, F>(c: PgConn&, tls: T&, sql: const u8[:],
+                                     params: const (const u8[:])[:]) -> i64, bool
+    #requires is_struct<Row>, "pgwire::query_rows_params_with requires a struct Row type" {
+    if !c.open { return 0, false; }
+    if has_nul(sql) { let _ = set_err(c, "pgwire: embedded NUL in SQL"); return 0, false; }
+    if params.len > 65535 { let _ = set_err(c, "pgwire: too many parameters"); return 0, false; }
+    var batch: u8[>..] = [];
+    batch.push('P');
+    let p_len_off = batch.len;
+    binary::write_u32be(batch, 0);
+    batch.push(0);
+    batch.append(sql); batch.push(0);
+    binary::write_u16be(batch, 0);
+    let p_sz = batch.len - p_len_off;
+    if p_sz > MAX_MSG_BYTES { let _ = set_err(c, "pgwire: Parse frame too large"); return 0, false; }
+    binary::put_u32be(batch[..], p_len_off, p_sz as! u32);
+    if !append_bind_exec(batch, "", params, true) { let _ = set_err(c, "pgwire: Bind frame too large"); return 0, false; }
+    batch.push('S'); binary::write_u32be(batch, 4);
+    if !send_raw_with(c, tls, batch[..]) { return 0, false; }
+    return collect_query_rows_with<Row>(c, tls) { row => F(row); };
+}
+
+fn query_rows_params<Row, F>(c: PgConn&, sql: const u8[:], params: const (const u8[:])[:]) -> i64, bool
+    #requires is_struct<Row>, "pgwire::query_rows_params requires a struct Row type" {
+    var nt = NoTls {};
+    return query_rows_params_with<Row>(c, nt, sql, params) { row => F(row); };
+}
+
 // Stage 43B: Named server-side prepared statement (`Parse + Sync` once, reuse for N pipelined `Bind+Execute`!).
 fn prepare_stmt_with<T>(c: PgConn&, tls: T&, stmt_name: const u8[:], sql: const u8[:], res: QueryResult&) -> bool {
     if !c.open { return false; }

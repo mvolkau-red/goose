@@ -4,6 +4,7 @@
 import std;
 import json;
 import html;
+import binary;
 
 namespace trace_ir;
 
@@ -412,16 +413,7 @@ fn inspect_html(log: const TraceLog&, title: const u8[:], out: u8[>..]&) {
 
 // Lowercase fixed-width 16-hex-char formatter for 64-bit OTLP IDs.
 fn append_hex_u64(out: u8[>..]&, v: u64) {
-    let hex = "0123456789abcdef";
-    var buf: u8[16] = [0; 16];
-    var i: i64 = 15;
-    var x = v;
-    while i >= 0 {
-        buf[i] = hex[(x & 15) as i64];
-        x >>= 4;
-        i -= 1;
-    }
-    out.append(buf);
+    binary::append_hex_u64(out, v);
 }
 
 fn append_otlp_u64_attr(out: u8[>..]&, key: const u8[:], v: u64) {

@@ -135,6 +135,29 @@ pure fn ascii_lower8(w: u64) -> u64 {
     return w | (is_upper >> 2);
 }
 
+// 8-byte SWAR case-insensitive ASCII 64-bit hash (uses `ascii_lower8` + 64-bit word mix).
+pure fn hash_ascii_lower(s: const u8[:]) -> u64 {
+    var h: u64 = 0xCBF29CE484222325 ^ (s.len as! u64);
+    var i: i64 = 0;
+    while i + 8 <= s.len {
+        let w = ascii_lower8(load_le64(s, i));
+        h = (h ^ w) * 0x9E3779B97F4A7C15;
+        h ^= h >> 31;
+        i += 8;
+    }
+    while i < s.len {
+        var b = s[i];
+        if b >= 'A' && b <= 'Z' { b += 32; }
+        h = (h ^ b) * 0x100000001B3;
+        i += 1;
+    }
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCD;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53;
+    return h ^ (h >> 33);
+}
+
 // Eisel-Lemire SWAR 8-digit ASCII decimal validator & parser (0 branches; single source in `std`).
 pure fn is_eight_digits(w: u64) -> bool { std_is_eight_digits(w) }
 pure fn parse_eight_digits(w: u64) -> u64 { std_parse_eight_digits(w) }

@@ -1062,11 +1062,73 @@ recursive fn qp_parse_primary(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 
             qp.pos += 1;
         }
         let o, l = prog_str(pr, name);
-        return prog_add(pr, Expr { kind: EX_CALL, left: arg, str_off: o, str_len: l, .. });
+        let bi = resolve_builtin_tag(name);
+        return prog_add(pr, Expr { kind: EX_CALL, aux: bi, left: arg, str_off: o, str_len: l, .. });
     }
     qp.err = true;
     return -1;
 }
+
+// Parse-time builtin tags stored in `Expr.aux` (`CP-214`: 0 per-value string comparisons in `eval_expr`!).
+const BI_UNKNOWN:       i32 = 0;
+const BI_EMPTY:         i32 = 1;
+const BI_NOT:           i32 = 2;
+const BI_SELECT:        i32 = 3;
+const BI_MAP:           i32 = 4;
+const BI_LENGTH:        i32 = 5;
+const BI_TYPE:          i32 = 6;
+const BI_KEYS:          i32 = 7;
+const BI_KEYS_UNSORTED: i32 = 8;
+const BI_VALUES:        i32 = 9;
+const BI_HAS:           i32 = 10;
+const BI_CONTAINS:      i32 = 11;
+const BI_STARTSWITH:    i32 = 12;
+const BI_ENDSWITH:      i32 = 13;
+const BI_TONUMBER:      i32 = 14;
+const BI_TOSTRING:      i32 = 15;
+const BI_ASCII_DOWN:    i32 = 16;
+const BI_ASCII_UP:      i32 = 17;
+const BI_TO_ENTRIES:    i32 = 18;
+const BI_FROM_ENTRIES:  i32 = 19;
+const BI_ADD:           i32 = 20;
+const BI_SORT:          i32 = 21;
+const BI_UNIQUE:        i32 = 22;
+const BI_REVERSE:       i32 = 23;
+const BI_MIN:           i32 = 24;
+const BI_MAX:           i32 = 25;
+const BI_FIRST:         i32 = 26;
+const BI_LAST:          i32 = 27;
+
+pure fn resolve_builtin_tag(nm: const u8[:]) -> i32 = match nm {
+    "empty" => BI_EMPTY,
+    "not" => BI_NOT,
+    "select" => BI_SELECT,
+    "map" => BI_MAP,
+    "length" => BI_LENGTH,
+    "type" => BI_TYPE,
+    "keys" => BI_KEYS,
+    "keys_unsorted" => BI_KEYS_UNSORTED,
+    "values" => BI_VALUES,
+    "has" => BI_HAS,
+    "contains" => BI_CONTAINS,
+    "startswith" => BI_STARTSWITH,
+    "endswith" => BI_ENDSWITH,
+    "tonumber" => BI_TONUMBER,
+    "tostring" => BI_TOSTRING,
+    "ascii_downcase" => BI_ASCII_DOWN,
+    "ascii_upcase" => BI_ASCII_UP,
+    "to_entries" => BI_TO_ENTRIES,
+    "from_entries" => BI_FROM_ENTRIES,
+    "add" => BI_ADD,
+    "sort" => BI_SORT,
+    "unique" => BI_UNIQUE,
+    "reverse" => BI_REVERSE,
+    "min" => BI_MIN,
+    "max" => BI_MAX,
+    "first" => BI_FIRST,
+    "last" => BI_LAST,
+    _ => BI_UNKNOWN,
+};
 
 // ---- General Evaluator -------------------------------------------------------------------
 
@@ -1450,253 +1512,254 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
         return;
     }
     if e.kind == EX_CALL {
-        let nm = prog_str_slice(pr, e);
-        if nm == "empty" { return; }
-        if nm == "not" { stk.push(jdoc_bool(d, !jval_truthy(d, cur))); return; }
-        if nm == "select" {
-            let m0 = stk.len;
-            eval_expr(pr, e.left, cur, d, env, vdoc, stk);
-            var w = m0;
-            for k in m0..stk.len { if jval_truthy(d, stk[k]) { stk[w] = cur; w += 1; } }
-            stk.resize(w, 0);
-            return;
-        }
-        if nm == "map" {
-            let v = d.vals[cur];
-            let mark = stk.len;
-            if v.kind == JV_ARR {
-                for i in 0..v.len { eval_expr(pr, e.left, d.items[v.off + i], d, env, vdoc, stk); }
-            } else if v.kind == JV_OBJ {
-                for i in 0..v.len { eval_expr(pr, e.left, d.items[v.off + i * 2 + 1], d, env, vdoc, stk); }
-            }
-            let aid = jdoc_arr(d, stk[mark..]);
-            stk.resize(mark, 0);
-            stk.push(aid);
-            return;
-        }
-        if nm == "length" {
-            let v = d.vals[cur];
-            if v.kind == JV_NULL { stk.push(jdoc_int(d, 0)); }
-            else if v.kind == JV_STR || v.kind == JV_ARR || v.kind == JV_OBJ { stk.push(jdoc_int(d, v.len)); }
-            else if v.kind == JV_NUM { stk.push(jdoc_num(d, if v.num < 0.0 { -v.num } else { v.num })); }
-            else { stk.push(jdoc_null(d)); }
-            return;
-        }
-        if nm == "type" {
-            let k = d.vals[cur].kind;
-            let t = if k == JV_NULL { "null" }
-                    else if k == JV_FALSE || k == JV_TRUE { "boolean" }
-                    else if k == JV_NUM { "number" }
-                    else if k == JV_STR { "string" }
-                    else if k == JV_ARR { "array" }
-                    else { "object" };
-            stk.push(jdoc_str(d, t));
-            return;
-        }
-        if nm == "keys" || nm == "keys_unsorted" {
-            let v = d.vals[cur];
-            var es: i32[>..] = [];
-            if v.kind == JV_OBJ {
-                for i in 0..v.len { es.push(d.items[v.off + i * 2]); }
-                if nm == "keys" && es.len > 1 {
-                    sort(es[..]) { a, b => cmp_bytes(jdoc_str_slice(d, a), jdoc_str_slice(d, b)) < 0 };
-                }
-            } else if v.kind == JV_ARR {
-                for i in 0..v.len { es.push(jdoc_int(d, i)); }
-            }
-            stk.push(jdoc_arr(d, es[..]));
-            return;
-        }
-        if nm == "values" {
-            if d.vals[cur].kind != JV_NULL { stk.push(cur); }
-            return;
-        }
-        if nm == "has" {
-            let mark = stk.len;
-            eval_expr(pr, e.left, cur, d, env, vdoc, stk);
-            if stk.len == mark { stk.push(jdoc_bool(d, false)); return; }
-            let arg0 = stk[mark];
-            stk.resize(mark, 0);
-            let v = d.vals[cur];
-            if v.kind == JV_OBJ && d.vals[arg0].kind == JV_STR {
-                let want = jdoc_str_slice(d, arg0);
-                var ok = false;
-                for i in 0..v.len {
-                    if jdoc_str_slice(d, d.items[v.off + i * 2]) == want { ok = true; break; }
-                }
-                stk.push(jdoc_bool(d, ok));
-            } else if v.kind == JV_ARR && d.vals[arg0].kind == JV_NUM {
-                let av = d.vals[arg0];
-                var idx: i64 = 0;
-                var ok_i = false;
-                if av.is_int { idx = av.inum; ok_i = true; }
-                else { idx, ok_i = safe_f64_to_i64(av.num); }
-                stk.push(jdoc_bool(d, ok_i && av.num >= 0.0 && idx >= 0 && idx < v.len));
-            } else {
-                stk.push(jdoc_bool(d, false));
-            }
-            return;
-        }
-        if nm == "contains" || nm == "startswith" || nm == "endswith" {
-            let mark = stk.len;
-            eval_expr(pr, e.left, cur, d, env, vdoc, stk);
-            let has_a = stk.len > mark;
-            let arg0 = if has_a { stk[mark] } else { -1 };
-            stk.resize(mark, 0);
-            if has_a && d.vals[cur].kind == JV_STR && d.vals[arg0].kind == JV_STR {
-                let s = jdoc_str_slice(d, cur);
-                let sub = jdoc_str_slice(d, arg0);
-                let ok = if nm == "contains" { find_bytes(s, sub) >= 0 }
-                         else if nm == "startswith" { s.len >= sub.len && s[..sub.len] == sub }
-                         else { s.len >= sub.len && s[s.len - sub.len..] == sub };
-                stk.push(jdoc_bool(d, ok));
-            } else {
-                stk.push(jdoc_bool(d, false));
-            }
-            return;
-        }
-        if nm == "tonumber" {
-            let v = d.vals[cur];
-            if v.kind == JV_NUM { stk.push(cur); return; }
-            if v.kind == JV_STR {
-                let s = jdoc_str_slice(d, cur);
-                let iv, ok_i = parse_int(s);
-                if ok_i { stk.push(jdoc_int(d, iv)); return; }
-                let fv, ok_f = parse_flt(s);
-                if ok_f { stk.push(jdoc_num(d, fv)); return; }
-            }
-            stk.push(jdoc_null(d));
-            return;
-        }
-        if nm == "tostring" {
-            if d.vals[cur].kind == JV_STR { stk.push(cur); return; }
-            var tmp:   u8[>..]  = [];
-            var ework: i32[>..] = [];
-            emit_jval(tmp, d, cur, JqOpts { compact: true, .. }, 0, ework);
-            stk.push(jdoc_str(d, tmp[..]));
-            return;
-        }
-        if nm == "ascii_downcase" || nm == "ascii_upcase" {
-            if d.vals[cur].kind == JV_STR {
-                var tmp: u8[>..] = [];
-                let s = jdoc_str_slice(d, cur);
-                if nm == "ascii_downcase" {
-                    for b in s { tmp.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }); }
-                } else {
-                    for b in s { tmp.push(if b >= 'a' && b <= 'z' { b - 32 } else { b }); }
-                }
-                stk.push(jdoc_str(d, tmp[..]));
-            } else {
-                stk.push(cur);
-            }
-            return;
-        }
-        if nm == "to_entries" {
-            let v = d.vals[cur];
-            var es: i32[>..] = [];
-            if v.kind == JV_OBJ {
-                for i in 0..v.len {
-                    let k_k = jdoc_str(d, "key");
-                    let v_k = jdoc_str(d, "value");
-                    let k_v = d.items[v.off + i * 2];
-                    let v_v = d.items[v.off + i * 2 + 1];
-                    es.push(jdoc_obj(d, [k_k, k_v, v_k, v_v]));
-                }
-            }
-            stk.push(jdoc_arr(d, es[..]));
-            return;
-        }
-        if nm == "from_entries" {
-            let v = d.vals[cur];
-            var kv: i32[>..] = [];
-            if v.kind == JV_ARR {
-                for i in 0..v.len {
-                    let elem = d.items[v.off + i];
-                    var kid = jdoc_obj_get(d, elem, "key");
-                    if d.vals[kid].kind == JV_NULL { kid = jdoc_obj_get(d, elem, "Key"); }
-                    if d.vals[kid].kind == JV_NULL { kid = jdoc_obj_get(d, elem, "name"); }
-                    if d.vals[kid].kind == JV_NULL { kid = jdoc_obj_get(d, elem, "Name"); }
-                    var vid = jdoc_obj_get(d, elem, "value");
-                    if d.vals[vid].kind == JV_NULL { vid = jdoc_obj_get(d, elem, "Value"); }
-                    if d.vals[kid].kind == JV_STR {
-                        let ks = jdoc_str_slice(d, kid);
-                        var rep = false;
-                        var qi: i64 = 0;
-                        while qi < kv.len {
-                            if jdoc_str_slice(d, kv[qi]) == ks { kv[qi + 1] = vid; rep = true; break; }
-                            qi += 2;
-                        }
-                        if !rep { kv.push(kid); kv.push(vid); }
-                    }
-                }
-            }
-            stk.push(jdoc_obj(d, kv[..]));
-            return;
-        }
-        if nm == "add" {
-            let v = d.vals[cur];
-            if v.kind == JV_ARR {
-                if v.len == 0 { stk.push(jdoc_null(d)); return; }
-                var acc = d.items[v.off];
-                for i in 1..v.len { acc = jdoc_add(d, acc, d.items[v.off + i]); }
-                stk.push(acc);
-            } else {
-                stk.push(jdoc_null(d));
-            }
-            return;
-        }
-        if nm == "sort" || nm == "unique" || nm == "reverse" || nm == "min" || nm == "max" {
-            let v = d.vals[cur];
-            if v.kind != JV_ARR { stk.push(jdoc_null(d)); return; }
-            if nm == "min" || nm == "max" {
-                if v.len == 0 { stk.push(jdoc_null(d)); return; }
-                var best = d.items[v.off];
-                for i in 1..v.len {
-                    let c = jval_cmp(d, d.items[v.off + i], best);
-                    if (nm == "min" && c < 0) || (nm == "max" && c > 0) { best = d.items[v.off + i]; }
-                }
-                stk.push(best);
+        match e.aux {
+            BI_EMPTY => { return; },
+            BI_NOT => { stk.push(jdoc_bool(d, !jval_truthy(d, cur))); return; },
+            BI_SELECT => {
+                let m0 = stk.len;
+                eval_expr(pr, e.left, cur, d, env, vdoc, stk);
+                var w = m0;
+                for k in m0..stk.len { if jval_truthy(d, stk[k]) { stk[w] = cur; w += 1; } }
+                stk.resize(w, 0);
                 return;
-            }
-            var es: i32[>..] = [];
-            for i in 0..v.len { es.push(d.items[v.off + i]); }
-            if nm == "reverse" {
-                var lo: i64 = 0;
-                var hi = es.len - 1;
-                while lo < hi { es[lo], es[hi] = es[hi], es[lo]; lo += 1; hi -= 1; }
+            },
+            BI_MAP => {
+                let v = d.vals[cur];
+                let mark = stk.len;
+                if v.kind == JV_ARR {
+                    for i in 0..v.len { eval_expr(pr, e.left, d.items[v.off + i], d, env, vdoc, stk); }
+                } else if v.kind == JV_OBJ {
+                    for i in 0..v.len { eval_expr(pr, e.left, d.items[v.off + i * 2 + 1], d, env, vdoc, stk); }
+                }
+                let aid = jdoc_arr(d, stk[mark..]);
+                stk.resize(mark, 0);
+                stk.push(aid);
+                return;
+            },
+            BI_LENGTH => {
+                let v = d.vals[cur];
+                if v.kind == JV_NULL { stk.push(jdoc_int(d, 0)); }
+                else if v.kind == JV_STR || v.kind == JV_ARR || v.kind == JV_OBJ { stk.push(jdoc_int(d, v.len)); }
+                else if v.kind == JV_NUM { stk.push(jdoc_num(d, if v.num < 0.0 { -v.num } else { v.num })); }
+                else { stk.push(jdoc_null(d)); }
+                return;
+            },
+            BI_TYPE => {
+                let k = d.vals[cur].kind;
+                let t = if k == JV_NULL { "null" }
+                        else if k == JV_FALSE || k == JV_TRUE { "boolean" }
+                        else if k == JV_NUM { "number" }
+                        else if k == JV_STR { "string" }
+                        else if k == JV_ARR { "array" }
+                        else { "object" };
+                stk.push(jdoc_str(d, t));
+                return;
+            },
+            BI_KEYS | BI_KEYS_UNSORTED => {
+                let v = d.vals[cur];
+                var es: i32[>..] = [];
+                if v.kind == JV_OBJ {
+                    for i in 0..v.len { es.push(d.items[v.off + i * 2]); }
+                    if e.aux == BI_KEYS && es.len > 1 {
+                        sort(es[..]) { a, b => cmp_bytes(jdoc_str_slice(d, a), jdoc_str_slice(d, b)) < 0 };
+                    }
+                } else if v.kind == JV_ARR {
+                    for i in 0..v.len { es.push(jdoc_int(d, i)); }
+                }
                 stk.push(jdoc_arr(d, es[..]));
                 return;
-            }
-            if es.len > 1 { sort(es[..]) { a, b => jval_cmp(d, a, b) < 0 }; }
-            if nm == "unique" {
-                var u: i32[>..] = [];
-                for i in 0..es.len {
-                    if i == 0 || jval_cmp(d, es[i], es[i - 1]) != 0 { u.push(es[i]); }
-                }
-                stk.push(jdoc_arr(d, u[..]));
+            },
+            BI_VALUES => {
+                if d.vals[cur].kind != JV_NULL { stk.push(cur); }
                 return;
-            }
-            stk.push(jdoc_arr(d, es[..]));
-            return;
-        }
-        if nm == "first" || nm == "last" {
-            if e.left >= 0 {
+            },
+            BI_HAS => {
                 let mark = stk.len;
                 eval_expr(pr, e.left, cur, d, env, vdoc, stk);
-                if stk.len > mark {
-                    let pick = if nm == "first" { stk[mark] } else { stk[stk.len - 1] };
-                    stk.resize(mark, 0);
-                    stk.push(pick);
-                }
-            } else if d.vals[cur].kind == JV_ARR && d.vals[cur].len > 0 {
+                if stk.len == mark { stk.push(jdoc_bool(d, false)); return; }
+                let arg0 = stk[mark];
+                stk.resize(mark, 0);
                 let v = d.vals[cur];
-                stk.push(if nm == "first" { d.items[v.off] } else { d.items[v.off + v.len - 1] });
-            } else {
+                if v.kind == JV_OBJ && d.vals[arg0].kind == JV_STR {
+                    let want = jdoc_str_slice(d, arg0);
+                    var ok = false;
+                    for i in 0..v.len {
+                        if jdoc_str_slice(d, d.items[v.off + i * 2]) == want { ok = true; break; }
+                    }
+                    stk.push(jdoc_bool(d, ok));
+                } else if v.kind == JV_ARR && d.vals[arg0].kind == JV_NUM {
+                    let av = d.vals[arg0];
+                    var idx: i64 = 0;
+                    var ok_i = false;
+                    if av.is_int { idx = av.inum; ok_i = true; }
+                    else { idx, ok_i = safe_f64_to_i64(av.num); }
+                    stk.push(jdoc_bool(d, ok_i && av.num >= 0.0 && idx >= 0 && idx < v.len));
+                } else {
+                    stk.push(jdoc_bool(d, false));
+                }
+                return;
+            },
+            BI_CONTAINS | BI_STARTSWITH | BI_ENDSWITH => {
+                let mark = stk.len;
+                eval_expr(pr, e.left, cur, d, env, vdoc, stk);
+                let has_a = stk.len > mark;
+                let arg0 = if has_a { stk[mark] } else { -1 };
+                stk.resize(mark, 0);
+                if has_a && d.vals[cur].kind == JV_STR && d.vals[arg0].kind == JV_STR {
+                    let s = jdoc_str_slice(d, cur);
+                    let sub = jdoc_str_slice(d, arg0);
+                    let ok = if e.aux == BI_CONTAINS { find_bytes(s, sub) >= 0 }
+                             else if e.aux == BI_STARTSWITH { s.len >= sub.len && s[..sub.len] == sub }
+                             else { s.len >= sub.len && s[s.len - sub.len..] == sub };
+                    stk.push(jdoc_bool(d, ok));
+                } else {
+                    stk.push(jdoc_bool(d, false));
+                }
+                return;
+            },
+            BI_TONUMBER => {
+                let v = d.vals[cur];
+                if v.kind == JV_NUM { stk.push(cur); return; }
+                if v.kind == JV_STR {
+                    let s = jdoc_str_slice(d, cur);
+                    let iv, ok_i = parse_int(s);
+                    if ok_i { stk.push(jdoc_int(d, iv)); return; }
+                    let fv, ok_f = parse_flt(s);
+                    if ok_f { stk.push(jdoc_num(d, fv)); return; }
+                }
                 stk.push(jdoc_null(d));
-            }
-            return;
-        }
-        stk.push(jdoc_null(d));
+                return;
+            },
+            BI_TOSTRING => {
+                if d.vals[cur].kind == JV_STR { stk.push(cur); return; }
+                var tmp:   u8[>..]  = [];
+                var ework: i32[>..] = [];
+                emit_jval(tmp, d, cur, JqOpts { compact: true, .. }, 0, ework);
+                stk.push(jdoc_str(d, tmp[..]));
+                return;
+            },
+            BI_ASCII_DOWN | BI_ASCII_UP => {
+                if d.vals[cur].kind == JV_STR {
+                    var tmp: u8[>..] = [];
+                    let s = jdoc_str_slice(d, cur);
+                    if e.aux == BI_ASCII_DOWN {
+                        for b in s { tmp.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }); }
+                    } else {
+                        for b in s { tmp.push(if b >= 'a' && b <= 'z' { b - 32 } else { b }); }
+                    }
+                    stk.push(jdoc_str(d, tmp[..]));
+                } else {
+                    stk.push(cur);
+                }
+                return;
+            },
+            BI_TO_ENTRIES => {
+                let v = d.vals[cur];
+                var es: i32[>..] = [];
+                if v.kind == JV_OBJ {
+                    for i in 0..v.len {
+                        let k_k = jdoc_str(d, "key");
+                        let v_k = jdoc_str(d, "value");
+                        let k_v = d.items[v.off + i * 2];
+                        let v_v = d.items[v.off + i * 2 + 1];
+                        es.push(jdoc_obj(d, [k_k, k_v, v_k, v_v]));
+                    }
+                }
+                stk.push(jdoc_arr(d, es[..]));
+                return;
+            },
+            BI_FROM_ENTRIES => {
+                let v = d.vals[cur];
+                var kv: i32[>..] = [];
+                if v.kind == JV_ARR {
+                    for i in 0..v.len {
+                        let elem = d.items[v.off + i];
+                        var kid = jdoc_obj_get(d, elem, "key");
+                        if d.vals[kid].kind == JV_NULL { kid = jdoc_obj_get(d, elem, "Key"); }
+                        if d.vals[kid].kind == JV_NULL { kid = jdoc_obj_get(d, elem, "name"); }
+                        if d.vals[kid].kind == JV_NULL { kid = jdoc_obj_get(d, elem, "Name"); }
+                        var vid = jdoc_obj_get(d, elem, "value");
+                        if d.vals[vid].kind == JV_NULL { vid = jdoc_obj_get(d, elem, "Value"); }
+                        if d.vals[kid].kind == JV_STR {
+                            let ks = jdoc_str_slice(d, kid);
+                            var rep = false;
+                            var qi: i64 = 0;
+                            while qi < kv.len {
+                                if jdoc_str_slice(d, kv[qi]) == ks { kv[qi + 1] = vid; rep = true; break; }
+                                qi += 2;
+                            }
+                            if !rep { kv.push(kid); kv.push(vid); }
+                        }
+                    }
+                }
+                stk.push(jdoc_obj(d, kv[..]));
+                return;
+            },
+            BI_ADD => {
+                let v = d.vals[cur];
+                if v.kind == JV_ARR {
+                    if v.len == 0 { stk.push(jdoc_null(d)); return; }
+                    var acc = d.items[v.off];
+                    for i in 1..v.len { acc = jdoc_add(d, acc, d.items[v.off + i]); }
+                    stk.push(acc);
+                } else {
+                    stk.push(jdoc_null(d));
+                }
+                return;
+            },
+            BI_SORT | BI_UNIQUE | BI_REVERSE | BI_MIN | BI_MAX => {
+                let v = d.vals[cur];
+                if v.kind != JV_ARR { stk.push(jdoc_null(d)); return; }
+                if e.aux == BI_MIN || e.aux == BI_MAX {
+                    if v.len == 0 { stk.push(jdoc_null(d)); return; }
+                    var best = d.items[v.off];
+                    for i in 1..v.len {
+                        let c = jval_cmp(d, d.items[v.off + i], best);
+                        if (e.aux == BI_MIN && c < 0) || (e.aux == BI_MAX && c > 0) { best = d.items[v.off + i]; }
+                    }
+                    stk.push(best);
+                    return;
+                }
+                var es: i32[>..] = [];
+                for i in 0..v.len { es.push(d.items[v.off + i]); }
+                if e.aux == BI_REVERSE {
+                    var lo: i64 = 0;
+                    var hi = es.len - 1;
+                    while lo < hi { es[lo], es[hi] = es[hi], es[lo]; lo += 1; hi -= 1; }
+                    stk.push(jdoc_arr(d, es[..]));
+                    return;
+                }
+                if es.len > 1 { sort(es[..]) { a, b => jval_cmp(d, a, b) < 0 }; }
+                if e.aux == BI_UNIQUE {
+                    var u: i32[>..] = [];
+                    for i in 0..es.len {
+                        if i == 0 || jval_cmp(d, es[i], es[i - 1]) != 0 { u.push(es[i]); }
+                    }
+                    stk.push(jdoc_arr(d, u[..]));
+                    return;
+                }
+                stk.push(jdoc_arr(d, es[..]));
+                return;
+            },
+            BI_FIRST | BI_LAST => {
+                if e.left >= 0 {
+                    let mark = stk.len;
+                    eval_expr(pr, e.left, cur, d, env, vdoc, stk);
+                    if stk.len > mark {
+                        let pick = if e.aux == BI_FIRST { stk[mark] } else { stk[stk.len - 1] };
+                        stk.resize(mark, 0);
+                        stk.push(pick);
+                    }
+                } else if d.vals[cur].kind == JV_ARR && d.vals[cur].len > 0 {
+                    let v = d.vals[cur];
+                    stk.push(if e.aux == BI_FIRST { d.items[v.off] } else { d.items[v.off + v.len - 1] });
+                } else {
+                    stk.push(jdoc_null(d));
+                }
+                return;
+            },
+            _ => { stk.push(jdoc_null(d)); },
+        };
     }
 }
 
@@ -1809,7 +1872,7 @@ fn try_compile_fast_plan(pr: const Prog&, opts: JqOpts, fp: FastPlan&) {
     // Optional leading `select(...) | body` stage.
     if r.kind == EX_PIPE {
         let le = pr.exprs[r.left];
-        if le.kind == EX_CALL && prog_str_slice(pr, le) == "select" && le.left >= 0 {
+        if le.kind == EX_CALL && le.aux == BI_SELECT && le.left >= 0 {
             if !try_compile_pred(pr, le.left, fp) { fp.mode = FP_NONE; return; }
             body = r.right;
         }

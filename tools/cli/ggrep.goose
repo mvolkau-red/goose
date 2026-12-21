@@ -126,144 +126,14 @@ pure fn glob_dir_pruned(gf: const GlobFilter&, rel: const u8[:], base: const u8[
 }
 
 pure fn has_ext_ci(path: const u8[:], ext: const u8[:]) -> bool {
-    if path.len < ext.len { return false; }
-    let s = path[path.len - ext.len..];
-    for i in 0..ext.len {
-        var a = s[i];
-        var b = ext[i];
-        if a >= 'A' && a <= 'Z' { a += 32; }
-        if b >= 'A' && b <= 'Z' { b += 32; }
-        if a != b { return false; }
-    }
-    return true;
-}
-
-// Decodes an LZ4 block allowing back-references to `win_start` (supports both independent & dependent blocks).
-fn lz4_decode_block_win(src: const u8[:], out: u8[>..]&, win_start: i64, max_total: i64) -> bool {
-    var ip: i64 = 0;
-    while ip < src.len {
-        let tok = src[ip];
-        ip += 1;
-        var lit_len: i64 = tok >> 4;
-        if lit_len == 15 {
-            loop {
-                if ip >= src.len { return false; }
-                let b = src[ip] as i64;
-                ip += 1;
-                lit_len += b;
-                if b != 255 { break; }
-            }
-        }
-        if lit_len > src.len - ip || lit_len > max_total - out.len { return false; }
-        if lit_len > 0 {
-            out.append(src[ip..ip + lit_len]);
-            ip += lit_len;
-        }
-        if ip >= src.len { return true; }
-        if ip + 2 > src.len { return false; }
-        let offset = src[ip] | ((src[ip + 1] as i64) << 8);
-        ip += 2;
-        if offset == 0 || offset > out.len - win_start { return false; }
-        var mlen: i64 = ((tok & 15) as i64) + 4;
-        if (tok & 15) == 15 {
-            loop {
-                if ip >= src.len { return false; }
-                let b = src[ip] as i64;
-                ip += 1;
-                mlen += b;
-                if b != 255 { break; }
-            }
-        }
-        if mlen > max_total - out.len { return false; }
-        let dst = out.len;
-        out.resize(dst + mlen, 0);
-        let src_off = dst - offset;
-        if offset >= mlen {
-            out[dst..dst + mlen].copy_from(out[src_off..src_off + mlen]);
-        } else {
-            var copied = offset;
-            out[dst..dst + offset].copy_from(out[src_off..src_off + offset]);
-            while copied < mlen {
-                let step = min(copied, mlen - copied);
-                out[dst + copied..dst + copied + step].copy_from(out[dst..dst + step]);
-                copied += step;
-            }
-        }
-    }
-    return true;
-}
-
-// Decodes one or more standard LZ4 Frames (magic 0x184D2204, v1.6, independent & dependent blocks).
-fn lz4_frame_decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = MAX_DECOMP_BYTES) -> bool {
-    if src.len < 7 { return false; }
-    let orig = out.len;
-    let limit = orig + max_out;
-    var p: i64 = 0;
-    while p < src.len {
-        if p + 4 > src.len { out.resize(orig, 0); return false; }
-        let magic = load_le32(src, p);
-        p += 4;
-        if magic >= 0x184D2A50 && magic <= 0x184D2A5F {
-            if p + 4 > src.len { out.resize(orig, 0); return false; }
-            let skip_sz = load_le32(src, p) as i64;
-            p += 4;
-            if skip_sz > src.len - p { out.resize(orig, 0); return false; }
-            p += skip_sz;
-            continue;
-        }
-        if magic != 0x184D2204 || p + 3 > src.len { out.resize(orig, 0); return false; }
-        let flg = src[p];
-        let version = (flg >> 6) & 3;
-        if version != 1 { out.resize(orig, 0); return false; }
-        let b_indep = ((flg >> 5) & 1) != 0;
-        let has_blk_ck = ((flg >> 4) & 1) != 0;
-        let has_cnt_sz = ((flg >> 3) & 1) != 0;
-        let has_cnt_ck = ((flg >> 2) & 1) != 0;
-        let has_dict = (flg & 1) != 0;
-        if has_dict { out.resize(orig, 0); return false; }
-        p += 2; // FLG + BD
-        if has_cnt_sz { p += 8; }
-        p += 1; // HC
-        if p > src.len { out.resize(orig, 0); return false; }
-        let frame_start = out.len;
-        var got_end = false;
-        while p + 4 <= src.len {
-            let bsz_raw = load_le32(src, p);
-            p += 4;
-            if bsz_raw == 0 { got_end = true; break; }
-            let uncomp = (bsz_raw & 0x80000000) != 0;
-            let bsz = (bsz_raw & 0x7FFFFFFF) as i64;
-            if bsz > src.len - p { out.resize(orig, 0); return false; }
-            if uncomp {
-                if bsz > limit - out.len { out.resize(orig, 0); return false; }
-                out.append(src[p..p + bsz]);
-            } else {
-                let win_start = if b_indep { out.len } else { frame_start };
-                if !lz4_decode_block_win(src[p..p + bsz], out, win_start, limit) {
-                    out.resize(orig, 0);
-                    return false;
-                }
-            }
-            p += bsz;
-            if has_blk_ck {
-                if p + 4 > src.len { out.resize(orig, 0); return false; }
-                p += 4;
-            }
-        }
-        if !got_end { out.resize(orig, 0); return false; }
-        if has_cnt_ck {
-            if p + 4 > src.len { out.resize(orig, 0); return false; }
-            p += 4;
-        }
-    }
-    return true;
+    return path.len >= ext.len && eq_ignore_ascii_case(path[path.len - ext.len..], ext);
 }
 
 // Checks magic bytes / extension and decompresses `.lz4` into `dbuf` (`.zst`/`.gz` stream in `try_search_compressed`).
 fn try_decompress(path: const u8[:], fbuf: const u8[:], dbuf: u8[>..]&) -> bool {
     if fbuf.len >= 7 && load_le32(fbuf, 0) == 0x184D2204 {
         dbuf.clear();
-        return lz4_frame_decompress(fbuf, dbuf, MAX_DECOMP_BYTES);
+        return lz4::decompress_frame(fbuf, dbuf, MAX_DECOMP_BYTES);
     }
     if has_ext_ci(path, ".lz4") && fbuf.len > 0 {
         dbuf.clear();

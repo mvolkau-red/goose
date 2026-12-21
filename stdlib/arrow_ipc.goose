@@ -187,16 +187,16 @@ fn fb_read_string(buf: const u8[:], fpos: i64) -> const u8[:], bool {
     return buf[sp + 4..sp + 4 + n], true;
 }
 
-fn fb_build_schema(b: FbBuilder&, tbl: const gfork_columns::Table&) -> i64 {
-    let ncols = tbl.schema.len;
+fn fb_build_schema_specs(b: FbBuilder&, names: const (const u8[:])[:],
+                         types: const gfork_columns::ColType[:], nulls: const bool[:]) -> i64 {
+    let ncols = names.len;
     var field_offs: i64[>..] = [];
     for ci in 0..ncols {
-        let spec = tbl.schema[ci];
-        let name_off = fb_string(b, gfork_columns::col_name(tbl, ci));
+        let name_off = fb_string(b, names[ci]);
         let empty_children = fb_vec_uoff(b, []);
         var type_enum: u8 = ARROW_INT;
         var type_off: i64 = 0;
-        match spec.col_type {
+        match types[ci] {
             .Bool => {
                 type_enum = ARROW_BOOL;
                 let ts = b.rev.len;
@@ -259,7 +259,7 @@ fn fb_build_schema(b: FbBuilder&, tbl: const gfork_columns::Table&) -> i64 {
         fb_put_uoff(b, type_off);       let f3 = b.rev.len;
         fb_put_uoff(b, name_off);       let f0 = b.rev.len;
         fb_put_u8(b, type_enum);        let f2 = b.rev.len;
-        fb_put_u8(b, if spec.nullable { 1 } else { 0 }); let f1 = b.rev.len;
+        fb_put_u8(b, if nulls[ci] { 1 } else { 0 }); let f1 = b.rev.len;
         field_offs.push(fb_end_table(b, fs, [f0, f1, f2, f3, 0, f5]));
     }
     let fields_vec = fb_vec_uoff(b, field_offs[..]);
@@ -267,6 +267,18 @@ fn fb_build_schema(b: FbBuilder&, tbl: const gfork_columns::Table&) -> i64 {
     fb_put_uoff(b, fields_vec); let s1 = b.rev.len;
     fb_put_u16(b, 0);           let s0 = b.rev.len;
     return fb_end_table(b, ss, [s0, s1]);
+}
+
+fn fb_build_schema(b: FbBuilder&, tbl: const gfork_columns::Table&) -> i64 {
+    var names: (const u8[:])[>..] = [];
+    var types: gfork_columns::ColType[>..] = [];
+    var nulls: bool[>..] = [];
+    for ci in 0..tbl.schema.len {
+        names.push(gfork_columns::col_name(tbl, ci));
+        types.push(tbl.schema[ci].col_type);
+        nulls.push(tbl.schema[ci].nullable);
+    }
+    return fb_build_schema_specs(b, names[..], types[..], nulls[..]);
 }
 
 fn fb_wrap_message(b: FbBuilder&, hdr_type: u8, hdr_off: i64, body_len: i64) -> u8[>..] {
@@ -497,6 +509,261 @@ fn write_file(tbl: const gfork_columns::Table&, use_zstd: bool = false) -> u8[>.
     return out;
 }
 
+// Shared Arrow IPC V5 batch + optional file-footer finalizer for `write_soa_*` / `write_cols_*`.
+fn emit_single_batch_msg(out: u8[>..]&, nrows: i64, use_zstd: bool,
+                         nodes: const NodeMeta[:], bufs: const BufMeta[:],
+                         body: const u8[:], blocks: BlockMeta[>..]&) {
+    var rb = FbBuilder {};
+    var comp_off: i64 = 0;
+    if use_zstd {
+        let cs = rb.rev.len;
+        fb_put_u8(rb, 0);                let c1 = rb.rev.len;
+        fb_put_u8(rb, COMP_ZSTD as! u8); let c0 = rb.rev.len;
+        comp_off = fb_end_table(rb, cs, [c0, c1]);
+    }
+    fb_align(rb, 8, bufs.len * 16);
+    var bi = bufs.len - 1;
+    while bi >= 0 {
+        fb_put_i64(rb, bufs[bi].len);
+        fb_put_i64(rb, bufs[bi].off);
+        bi -= 1;
+    }
+    fb_put_u32(rb, bufs.len as! u32);
+    let bufs_vec = rb.rev.len;
+
+    fb_align(rb, 8, nodes.len * 16);
+    var ni = nodes.len - 1;
+    while ni >= 0 {
+        fb_put_i64(rb, nodes[ni].nulls);
+        fb_put_i64(rb, nodes[ni].len);
+        ni -= 1;
+    }
+    fb_put_u32(rb, nodes.len as! u32);
+    let nodes_vec = rb.rev.len;
+
+    let rbs = rb.rev.len;
+    fb_put_i64(rb, nrows); let r0 = rb.rev.len;
+    var r3: i64 = 0;
+    if use_zstd { fb_put_uoff(rb, comp_off); r3 = rb.rev.len; }
+    fb_put_uoff(rb, bufs_vec);  let r2 = rb.rev.len;
+    fb_put_uoff(rb, nodes_vec); let r1 = rb.rev.len;
+    let rb_off = if use_zstd {
+        fb_end_table(rb, rbs, [r0, r1, r2, r3])
+    } else {
+        fb_end_table(rb, rbs, [r0, r1, r2])
+    };
+    let mfb = fb_wrap_message(rb, MSG_BATCH, rb_off, body.len);
+    blocks.push(emit_encapsulated_msg(out, mfb[..], body));
+    binary::write_u32le(out, 0xFFFFFFFF);
+    binary::write_u32le(out, 0);
+}
+
+fn finish_arrow_file_specs(out: u8[>..]&, names: const (const u8[:])[:],
+                           types: const gfork_columns::ColType[:], nulls: const bool[:],
+                           blocks: const BlockMeta[:]) {
+    var fb = FbBuilder {};
+    let sch_off = fb_build_schema_specs(fb, names, types, nulls);
+    fb_align(fb, 8, 0);
+    fb_put_u32(fb, 0);
+    let dicts_vec = fb.rev.len;
+    fb_align(fb, 8, blocks.len * 24);
+    var i = blocks.len - 1;
+    while i >= 0 {
+        fb_put_i64(fb, blocks[i].body_len);
+        fb_put_i32(fb, 0);
+        fb_put_i32(fb, blocks[i].meta_len);
+        fb_put_i64(fb, blocks[i].off);
+        i -= 1;
+    }
+    fb_put_u32(fb, blocks.len as! u32);
+    let batches_vec = fb.rev.len;
+
+    let fs = fb.rev.len;
+    fb_put_uoff(fb, batches_vec);    let f3 = fb.rev.len;
+    fb_put_uoff(fb, dicts_vec);      let f2 = fb.rev.len;
+    fb_put_uoff(fb, sch_off);        let f1 = fb.rev.len;
+    fb_put_u16(fb, META_V5 as! u16); let f0 = fb.rev.len;
+    let foff = fb_end_table(fb, fs, [f0, f1, f2, f3]);
+    let footer_bytes = fb_finish(fb, foff);
+    out.append(footer_bytes[..]);
+    binary::write_i32le(out, footer_bytes.len as! i32);
+    out.append("ARROW1");
+}
+
+// Stage 43E (`CP-216`): Zero-copy `const for` Arrow IPC V5 writer directly from a `soa struct` array!
+fn write_soa_inner<R>(rows: const R[>..]&, use_zstd: bool, as_file: bool) -> u8[>..]
+    #requires is_struct<R>, "arrow_ipc::write_soa requires a struct type" {
+    var out: u8[>..] = [];
+    if as_file { out.append("ARROW1\0\0"); }
+    let nrows = rows.len;
+    var names: (const u8[:])[>..] = [];
+    var types: gfork_columns::ColType[>..] = [];
+    var nulls: bool[>..] = [];
+    const for <N, A, FTy> in fields<R> {
+        names.push(N);
+        nulls.push(false);
+        const if same<FTy, bool> { types.push(gfork_columns::ColType.Bool); }
+        else const if same<FTy, i32> { types.push(gfork_columns::ColType.I32); }
+        else const if same<FTy, u32> { types.push(gfork_columns::ColType.U32); }
+        else const if same<FTy, i64> { types.push(gfork_columns::ColType.I64); }
+        else const if same<FTy, u64> { types.push(gfork_columns::ColType.U64); }
+        else const if same<FTy, f32> { types.push(gfork_columns::ColType.F32); }
+        else const if same<FTy, f64> { types.push(gfork_columns::ColType.F64); }
+        else const if same<FTy, u128> { types.push(gfork_columns::ColType.Dec128); }
+        else const if same<FTy, const u8[:]> { types.push(gfork_columns::ColType.Str); }
+        else { #assert false, "arrow_ipc::write_soa<R>: unsupported field type"; }
+    }
+    var sb = FbBuilder {};
+    let soff = fb_build_schema_specs(sb, names[..], types[..], nulls[..]);
+    let sfb = fb_wrap_message(sb, MSG_SCHEMA, soff, 0);
+    let _ = emit_encapsulated_msg(out, sfb[..], []);
+
+    var raw: u8[>..] = [];
+    var offs: u8[>..] = [];
+    var data: u8[>..] = [];
+    var body: u8[>..] = [];
+    var comp: u8[>..] = [];
+    var nodes: NodeMeta[>..] = [];
+    var bufs: BufMeta[>..] = [];
+    var blocks: BlockMeta[>..] = [];
+    var zws = zstd::ZstdWorkspace { .. };
+
+    const for <N, A, FTy> in fields<R> {
+        nodes.push(NodeMeta { len: nrows, nulls: 0 });
+        bufs.push(push_body_buf(body, [], use_zstd, zws, comp));
+        const if same<FTy, bool> {
+            raw.clear();
+            let nb = (nrows + 7) >> 3;
+            raw.resize(nb, 0);
+            for r in 0..nrows { if rows[r].A { raw[r >> 3] |= (1 as u8) << ((r & 7) as! u8); } }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, i32> {
+            raw.clear();
+            for r in 0..nrows { binary::write_i32le(raw, rows[r].A); }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, u32> {
+            raw.clear();
+            for r in 0..nrows { binary::write_u32le(raw, rows[r].A); }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, i64> {
+            raw.clear();
+            for r in 0..nrows { binary::write_i64le(raw, rows[r].A); }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, u64> {
+            raw.clear();
+            for r in 0..nrows { binary::write_u64le(raw, rows[r].A); }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, f32> {
+            raw.clear();
+            for r in 0..nrows { binary::write_f32le(raw, rows[r].A); }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, f64> {
+            raw.clear();
+            for r in 0..nrows { binary::write_f64le(raw, rows[r].A); }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, u128> {
+            raw.clear();
+            var tmp16: u8[16] = [0; 16];
+            for r in 0..nrows {
+                let v = rows[r].A;
+                binary::put_u64le(tmp16[..], 0, v as! u64);
+                binary::put_u64le(tmp16[..], 8, (v >> 64) as! u64);
+                raw.append(tmp16[..]);
+            }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else const if same<FTy, const u8[:]> {
+            offs.clear();
+            data.clear();
+            binary::write_i32le(offs, 0);
+            for r in 0..nrows {
+                data.append(rows[r].A);
+                binary::write_i32le(offs, data.len as! i32);
+            }
+            bufs.push(push_body_buf(body, offs[..], use_zstd, zws, comp));
+            bufs.push(push_body_buf(body, data[..], use_zstd, zws, comp));
+        }
+    }
+    emit_single_batch_msg(out, nrows, use_zstd, nodes[..], bufs[..], body[..], blocks);
+    if as_file { finish_arrow_file_specs(out, names[..], types[..], nulls[..], blocks[..]); }
+    return out;
+}
+
+fn write_soa_stream<R>(rows: const R[>..]&, use_zstd: bool = false) -> u8[>..]
+    #requires is_struct<R>, "arrow_ipc::write_soa_stream requires a struct type" {
+    return write_soa_inner<R>(rows, use_zstd, false);
+}
+
+fn write_soa_file<R>(rows: const R[>..]&, use_zstd: bool = false) -> u8[>..]
+    #requires is_struct<R>, "arrow_ipc::write_soa_file requires a struct type" {
+    return write_soa_inner<R>(rows, use_zstd, true);
+}
+
+// Stage 43E (`CP-216`): Zero-copy `const for` Arrow IPC V5 writer directly from a column-bundle struct `S`!
+fn write_cols_inner<S>(cols: const S&, use_zstd: bool, as_file: bool) -> u8[>..]
+    #requires is_struct<S>, "arrow_ipc::write_cols requires a struct of column slices/arrays" {
+    var out: u8[>..] = [];
+    if as_file { out.append("ARROW1\0\0"); }
+    var nrows: i64 = -1;
+    var names: (const u8[:])[>..] = [];
+    var types: gfork_columns::ColType[>..] = [];
+    var nulls: bool[>..] = [];
+    const for <N, A, FTy> in fields<S> {
+        let clen = cols.A.len;
+        if nrows < 0 { nrows = clen; } else { assert(clen == nrows); }
+        names.push(N);
+        nulls.push(false);
+        const if same<FTy, bool[>..]> || same<FTy, const bool[:]> || same<FTy, bool[:]> { types.push(gfork_columns::ColType.Bool); }
+        else const if same<FTy, i32[>..]> || same<FTy, const i32[:]> || same<FTy, i32[:]> { types.push(gfork_columns::ColType.I32); }
+        else const if same<FTy, u32[>..]> || same<FTy, const u32[:]> || same<FTy, u32[:]> { types.push(gfork_columns::ColType.U32); }
+        else const if same<FTy, i64[>..]> || same<FTy, const i64[:]> || same<FTy, i64[:]> { types.push(gfork_columns::ColType.I64); }
+        else const if same<FTy, u64[>..]> || same<FTy, const u64[:]> || same<FTy, u64[:]> { types.push(gfork_columns::ColType.U64); }
+        else const if same<FTy, f32[>..]> || same<FTy, const f32[:]> || same<FTy, f32[:]> { types.push(gfork_columns::ColType.F32); }
+        else const if same<FTy, f64[>..]> || same<FTy, const f64[:]> || same<FTy, f64[:]> { types.push(gfork_columns::ColType.F64); }
+        else const if same<FTy, u128[>..]> || same<FTy, const u128[:]> || same<FTy, u128[:]> { types.push(gfork_columns::ColType.Dec128); }
+        else { #assert false, "arrow_ipc::write_cols<S>: unsupported column type"; }
+    }
+    if nrows < 0 { nrows = 0; }
+    var sb = FbBuilder {};
+    let soff = fb_build_schema_specs(sb, names[..], types[..], nulls[..]);
+    let sfb = fb_wrap_message(sb, MSG_SCHEMA, soff, 0);
+    let _ = emit_encapsulated_msg(out, sfb[..], []);
+
+    var raw: u8[>..] = [];
+    var body: u8[>..] = [];
+    var comp: u8[>..] = [];
+    var nodes: NodeMeta[>..] = [];
+    var bufs: BufMeta[>..] = [];
+    var blocks: BlockMeta[>..] = [];
+    var zws = zstd::ZstdWorkspace { .. };
+
+    const for <N, A, FTy> in fields<S> {
+        nodes.push(NodeMeta { len: nrows, nulls: 0 });
+        bufs.push(push_body_buf(body, [], use_zstd, zws, comp));
+        const if same<FTy, bool[>..]> || same<FTy, const bool[:]> || same<FTy, bool[:]> {
+            raw.clear();
+            let nb = (nrows + 7) >> 3;
+            raw.resize(nb, 0);
+            for r in 0..nrows { if cols.A[r] { raw[r >> 3] |= (1 as u8) << ((r & 7) as! u8); } }
+            bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
+        } else {
+            bufs.push(push_body_buf(body, bytes_of(cols.A[..]), use_zstd, zws, comp));
+        }
+    }
+    emit_single_batch_msg(out, nrows, use_zstd, nodes[..], bufs[..], body[..], blocks);
+    if as_file { finish_arrow_file_specs(out, names[..], types[..], nulls[..], blocks[..]); }
+    return out;
+}
+
+fn write_cols_stream<S>(cols: const S&, use_zstd: bool = false) -> u8[>..]
+    #requires is_struct<S>, "arrow_ipc::write_cols_stream requires a struct of column slices/arrays" {
+    return write_cols_inner<S>(cols, use_zstd, false);
+}
+
+fn write_cols_file<S>(cols: const S&, use_zstd: bool = false) -> u8[>..]
+    #requires is_struct<S>, "arrow_ipc::write_cols_file requires a struct of column slices/arrays" {
+    return write_cols_inner<S>(cols, use_zstd, true);
+}
+
 // ---- Arrow IPC V5 Reader (Stream + File) ----
 // Supports all 8 Arrow wire types (`I8/I16/U8/U16/Date32/Date64/Timestamp/Decimal128/LargeUtf8+LargeBinary`),
 // both `COMP_LZ4_FRAME = 0` and `COMP_ZSTD = 1`, and `>2048`-row RecordBatch morseling!
@@ -663,6 +930,31 @@ inline fn fill_morsel_vmask(vbuf: const u8[:], r0: i64, take: i64, vmask: u64[32
         let am = gfork_columns::sel_all(take);
         for w in 0..32 { vmask[w] = am.words[w]; }
         return false;
+    }
+    if (r0 & 7) == 0 {
+        let base_b = r0 >> 3;
+        let full_w = take >> 6;
+        var all_ones: u64 = ~0;
+        for w in 0..full_w {
+            let v = load_le64(vbuf, base_b + w * 8);
+            vmask[w] = v;
+            all_ones &= v;
+        }
+        var has_null = all_ones != ~0;
+        let rem = take & 63;
+        if rem > 0 {
+            let rem_bytes = (rem + 7) >> 3;
+            let b0 = base_b + full_w * 8;
+            var tail: u64 = 0;
+            for bi in 0..rem_bytes {
+                tail |= (vbuf[b0 + bi] as u64) << ((bi * 8) as! u64);
+            }
+            let rmask = ((1 as u64) << (rem as! u64)) - 1;
+            tail &= rmask;
+            vmask[full_w] = tail;
+            if tail != rmask { has_null = true; }
+        }
+        return has_null;
     }
     var has_null = false;
     for r in 0..take {

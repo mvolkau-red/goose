@@ -614,7 +614,9 @@ fn emit_machines() {
             }
         }
 
-        // Comptime `.rodata` `PtrHash` for string verb -> cmd_id O(1) dispatch (with collision guard + linear fallback).
+        // Optimal 2-tier string verb -> cmd_id dispatch (`CP-214`):
+        //   - N <= 24: compiler SWAR `match verb` (0 hash overhead!)
+        //   - N > 24:  `.rodata` `PtrHash` + packed `KEYS_DATA`/`KEYS_OFF` (1 O(1) verify, 0 `match sl` ladders!)
         if cmd_vars.len > 0 {
             var vhashes: u64[>..] = [];
             var vlower_pool: u8[>..] = [];
@@ -640,26 +642,29 @@ fn emit_machines() {
                 var m_sz: i64 = 0;
                 var pilots: u8[>..] = [];
                 var slots:  i64[>..] = [];
-                if cmd_vars.len <= 32767 && ptrhash_solve(vhashes[..], nb, m_sz, pilots, slots) {
+                if cmd_vars.len > 24 && cmd_vars.len <= 32767 && ptrhash_solve(vhashes[..], nb, m_sz, pilots, slots) {
+                    var koffs: u32[>..] = [];
+                    for ci in 0..cmd_vars.len { koffs.push(voff[ci] as! u32); }
+                    koffs.push(vlower_pool.len as! u32);
                     ptrhash_emit_u8_const(out, str(s, "_VERB_PILOTS")[..], pilots[..]);
                     ptrhash_emit_i16_const(out, str(s, "_VERB_SLOT")[..], slots[..]);
+                    ptrhash_emit_u8_const(out, str(s, "_VERB_KDATA")[..], vlower_pool[..]);
+                    emit_const_u32_array(out, str(s, "_VERB_KOFFS")[..], koffs[..]);
                     format(out, "pure fn ", s, "_verb_id(verb: const u8[:]) -> i64 {\n");
                     format(out, "    let h = sm::ptr_fnv1a(verb);\n");
                     format(out, "    let p = ", s, "_VERB_PILOTS[(h & ", nb - 1, ") as i64];\n");
-                    format(out, "    let sl = ", s, "_VERB_SLOT[sm::ptr_slot(h, p, ", m_sz - 1, ")];\n");
-                    out.append("    match sl {\n");
-                    for ci in 0..cmd_vars.len {
-                        let lv = vlower_pool[voff[ci]..voff[ci] + vlen_arr[ci]];
-                        format(out, "        ", ci, " => { if verb == \"", lv, "\" { return ", ci, "; } },\n");
-                    }
-                    out.append("        _ => {},\n    };\n    return -1;\n}\n");
+                    format(out, "    let sl = ", s, "_VERB_SLOT[sm::ptr_slot(h, p, ", m_sz - 1, ")] as i64;\n");
+                    out.append("    if sl < 0 { return -1; }\n");
+                    format(out, "    let k = ", s, "_VERB_KDATA[", s, "_VERB_KOFFS[sl] as i64..", s, "_VERB_KOFFS[sl + 1] as i64];\n");
+                    out.append("    return if verb == k { sl } else { -1 };\n}\n");
                 } else {
                     format(out, "pure fn ", s, "_verb_id(verb: const u8[:]) -> i64 {\n");
+                    out.append("    return match verb {\n");
                     for ci in 0..cmd_vars.len {
                         let lv = vlower_pool[voff[ci]..voff[ci] + vlen_arr[ci]];
-                        format(out, "    if verb == \"", lv, "\" { return ", ci, "; }\n");
+                        format(out, "        \"", lv, "\" => ", ci, ",\n");
                     }
-                    out.append("    return -1;\n}\n");
+                    out.append("        _ => -1,\n    };\n}\n");
                 }
             }
         }

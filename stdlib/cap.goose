@@ -55,7 +55,7 @@ fn sub_fs(r: RootCap&, root_dir: const u8[:], allow_write: bool, out: Fs&) {
 
 pure fn is_safe_rel(p: const u8[:]) -> bool {
     if p.len == 0 || p[0] == '/' || p[0] == '\\' { return false; }
-    if p.len >= 2 && p[1] == ':' { return false; }   // Windows drive-relative / drive-rooted path
+    if find_byte(p, ':') >= 0 { return false; }      // Windows drive paths & NTFS alternate data streams (`:$DATA`)
     if find_byte(p, 0) >= 0 { return false; }
     return !has_dotdot(p);
 }
@@ -99,15 +99,68 @@ pure fn has_dotdot(p: const u8[:]) -> bool {
     return false;
 }
 
+// Returns entry kind (`'d'`, `'f'`, `'l'`, `'o'`), `0` if directory was listed cleanly and entry is absent,
+// or `255` if listing failed (fail-closed against unreadable execute-only parent directories!).
+fn dir_entry_kind(dir: const u8[:], name: const u8[:]) -> u8 {
+    var buf: u8[>..] = [];
+    if !read_dir_fast(dir, buf) { return 255; }
+    var pos: i64 = 0;
+    let ci = TARGET_OS == "windows" || TARGET_OS == "macos";
+    while pos < buf.len {
+        let kind = buf[pos];
+        pos += 1;
+        let start = pos;
+        while pos < buf.len && buf[pos] != 0 { pos += 1; }
+        let entry = buf[start..pos];
+        if pos < buf.len { pos += 1; }
+        let hit = if ci { eq_ignore_ascii_case(entry, name) } else { entry == name };
+        if hit { return kind; }
+    }
+    return 0;
+}
+
 fn resolve_path(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
     if fs.token != CAP_TOKEN || !is_safe_rel(rel) {
         return false;
     }
     out.clear();
     out.append(fs.root);
-    if out.len > 0 && out[out.len - 1] != '/' && out[out.len - 1] != '\\' { out.push('/'); }
-    out.append(rel);
+    // Component-by-component symlink/junction guard (uses `read_dir_fast` `'l'` tag across Win32/Linux/macOS).
+    var pos: i64 = 0;
+    while pos < rel.len {
+        while pos < rel.len && (rel[pos] == '/' || rel[pos] == '\\') { pos += 1; }
+        if pos >= rel.len { break; }
+        let start = pos;
+        while pos < rel.len && rel[pos] != '/' && rel[pos] != '\\' { pos += 1; }
+        let seg = rel[start..pos];
+        if seg == "." { continue; }
+        // Windows strips trailing dots/spaces (`link.` / `link ` -> `link`), which could bypass exact lookup.
+        if TARGET_OS == "windows" && seg.len > 0 && (seg[seg.len - 1] == '.' || seg[seg.len - 1] == ' ') {
+            out.clear();
+            return false;
+        }
+        var look = pos;
+        while look < rel.len && (rel[look] == '/' || rel[look] == '\\') { look += 1; }
+        let has_more = look < rel.len;
+        let k = dir_entry_kind(out[..], seg);
+        if k == 'l' || k == 255 {
+            out.clear();
+            return false;
+        }
+        if k == 0 && has_more {
+            out.clear();
+            return false;
+        }
+        if out.len > 0 && out[out.len - 1] != '/' && out[out.len - 1] != '\\' { out.push('/'); }
+        out.append(seg);
+    }
     return true;
+}
+
+fn fs_mmap_shared(fs: const Fs&, rel: const u8[:]) -> linear SharedPage<u8>, bool {
+    var path: u8[>..] = [];
+    if !resolve_path(fs, rel, path) { return shared_empty<u8>(), false; }
+    return mmap_open_shared(path[..]);
 }
 
 fn fs_read_file(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {

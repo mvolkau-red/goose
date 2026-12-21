@@ -288,6 +288,19 @@ trusted fn shared_qget<T>() -> linear SharedPage<T> {
     let raw = qget<SharedPage<T>>();
     return SharedPage<T> { handle: raw.handle, count: raw.count };
 }
+
+// Pony `tag`-inspired typed actor handle (`CP-135`): user code cannot forge `id` or send wrong `M`!
+sealed struct WorkerRef<M> {
+    id: i64,
+}
+fn worker_from_tid<M>(tid: i64) -> WorkerRef<M> { return WorkerRef<M> { id: tid }; }
+fn worker_ref_id<M>(w: WorkerRef<M>) -> i64 { w.id }
+fn worker_send<M>(dst: WorkerRef<M>, msg: M) -> bool {
+    return mput(dst.id, msg);
+}
+fn worker_wait<M>(w: WorkerRef<M>) {
+    thread_wait(w.id);
+}
 }
 
 // Zero-copy freeze: transfers slab ownership from `linear PageBuf<T>` into an immutable `SharedPage<T>`.
@@ -297,6 +310,21 @@ trusted fn freeze_shared<T>(p: linear PageBuf<T>) -> linear SharedPage<T>, bool 
     let h = shared_page_new_raw(p.base, total);
     if h == 0 { return SharedPage<T> { handle: 0, count: 0 }, false; }
     return SharedPage<T> { handle: h, count: cnt }, true;
+}
+
+// Pony `recover iso -> val` ergonomic builder (`CP-135`): allocates `var pb`, invokes `F(pb)` to fill,
+// frees on error, and freezes into `linear SharedPage<T>` with zero temp copies.
+trusted fn build_shared<T, F>(count: i64) -> linear SharedPage<T>, bool {
+    var pb, ok = page_alloc<T>(count);
+    if !ok {
+        page_free(pb);
+        return shared_empty<T>(), false;
+    }
+    if !F(pb) {
+        page_free(pb);
+        return shared_empty<T>(), false;
+    }
+    return freeze_shared<T>(pb);
 }
 
 trusted fn shared_clone<T>(s: const SharedPage<T>&) -> linear SharedPage<T> {
@@ -316,6 +344,10 @@ trusted fn shared_into_raw<T>(s: linear SharedPage<T>) -> u64 {
     let h = s.handle;
     let _ .= s;
     return h;
+}
+
+trusted fn shared_from_raw<T>(h: u64, count: i64) -> linear SharedPage<T> {
+    return SharedPage<T> { handle: h, count: if h != 0 { count } else { 0 } };
 }
 
 trusted fn shared_len<T>(s: const SharedPage<T>&) -> i64 { s.count }

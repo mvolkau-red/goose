@@ -583,10 +583,9 @@ fn encode_metablock(bw: compress_core::BitWriter&, out: u8[>..]&, win: const u8[
 
 // ---- Reusable One-Shot Workspace & Persistent 64 KiB Sliding-Window `BrotliStream` ----
 
-root struct BrotliWorkspace {
+// Fixed-size POD reusable workspace (eliminates 64 KiB per-call `htab` stack zero-init; embeddable anywhere!).
+struct BrotliWorkspace {
     htab: i32[16384],
-    cmds: BrCmd[>..] = [],
-    bw:   compress_core::BitWriter,
 }
 
 struct BrotliStream {
@@ -657,14 +656,14 @@ fn brotli_stream_finish(s: BrotliStream&, out: u8[>..]&) {
     s.started = false;
 }
 
-// One-shot RFC 7932 Brotli compressor using a reusable `BrotliWorkspace` (sized `htab`, zero per-call alloc).
+// One-shot RFC 7932 Brotli compressor using a reusable `BrotliWorkspace` (sized reusable `htab`, avoids 64 KiB stack zero-fill).
 fn compress_with(ws: BrotliWorkspace&, src: const u8[:], out: u8[>..]&) {
-    ws.bw = compress_core::BitWriter {};
+    var bw = compress_core::BitWriter {};
     // RFC 7932 §9.1: WBITS = 18 is 4 bits: bit 0 = 1, bits 1..3 = 001 -> value 3.
-    compress_core::bw_put(ws.bw, out, 3, 4);
+    compress_core::bw_put(bw, out, 3, 4);
     if src.len == 0 {
-        compress_core::bw_put(ws.bw, out, 3, 2); // ISLAST=1, ISLASTEMPTY=1
-        compress_core::bw_flush_all(ws.bw, out);
+        compress_core::bw_put(bw, out, 3, 2); // ISLAST=1, ISLASTEMPTY=1
+        compress_core::bw_flush_all(bw, out);
         return;
     }
     let hlen: i64 = if src.len <= 2048 { 1024 } else if src.len <= 16384 { 4096 } else { 16384 };
@@ -672,16 +671,17 @@ fn compress_with(ws: BrotliWorkspace&, src: const u8[:], out: u8[>..]&) {
     for i in 0..hlen { ws.htab[i] = -1; }
     var dist_ring: i64[4] = [16, 15, 11, 4];
     var ring_idx: i64 = 3;
+    var cmds: BrCmd[>..] = [];
     let max_back: i64 = 262128; // (1 << 18) - 16
     var pos: i64 = 0;
     while pos < src.len {
         let take = min(src.len - pos, 65536);
         let is_last = pos + take >= src.len;
-        encode_metablock(ws.bw, out, src, pos, pos + take, ws.htab[..hlen], hshift, max_back,
-                         dist_ring[..], ring_idx, ws.cmds, is_last);
+        encode_metablock(bw, out, src, pos, pos + take, ws.htab[..hlen], hshift, max_back,
+                         dist_ring[..], ring_idx, cmds, is_last);
         pos += take;
     }
-    compress_core::bw_flush_all(ws.bw, out);
+    compress_core::bw_flush_all(bw, out);
 }
 
 // One-shot RFC 7932 Brotli compressor (WBITS=18 = 256 KiB sliding window, zero static-dict bloat).

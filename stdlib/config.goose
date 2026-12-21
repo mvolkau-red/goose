@@ -13,13 +13,11 @@ namespace config;
 
 pure fn parse_bool_val(s: const u8[:]) -> bool, bool {
     let t = trim(s);
-    if t == "1" || t == "true" || t == "TRUE" || t == "True" || t == "yes" || t == "on" {
-        return true, true;
-    }
-    if t == "0" || t == "false" || t == "FALSE" || t == "False" || t == "no" || t == "off" {
-        return false, true;
-    }
-    return false, false;
+    match t {
+        "1" | "true" | "TRUE" | "True" | "yes" | "on" => return true, true,
+        "0" | "false" | "FALSE" | "False" | "no" | "off" => return false, true,
+        _ => return false, false,
+    };
 }
 
 fn assign_field(dst: i64&, raw: const u8[:]) -> bool {

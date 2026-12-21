@@ -16,7 +16,7 @@
 //   - C8/C9 (Revocation & Refresh Replay): Multi-gen Refresh Token Rotation + Family Revocation &
 //     RFC 8966 Back-Channel Logout write atomic tombstones to `GforkKV` WAL -> `<1 ms` HTTP/SSE/Stream kill.
 //   - C10 (AuthZ): unforgeable `sealed struct VerifiedViewer` + Pattern #6 `linear DualApproval` + `linear ApprovalCap`.
-import std, os, sim, time, secret, base64, binary, blake3, crypto, json, ilp, http_client, gfork_kv, tls_crypto, app, comptime;
+import std, os, sim, time, secret, base64, binary, blake3, crypto, json, ilp, url, http_client, gfork_kv, tls_crypto, app, comptime;
 
 namespace oidc;
 
@@ -139,14 +139,11 @@ struct JwksCache {
     snap:                 AtomicSnap<JwksSnapshot>    = atomic_snap_init(JwksSnapshot {}),
     flight:               ilp::SingleFlight           = ilp::single_flight_new(),
     breaker:              http_client::CircuitBreaker = http_client::cb_init(3, 30000, 1, 1),
-    neg_cur:              u64[64]                     = [0; 64],
-    neg_prev:             u64[64]                     = [0; 64],
-    neg_window_start:     time::MonoNs                = time::MonoNs { ns: 0 },
-    has_neg_window:       bool                        = false,
     neg_window_ms:        i64                         = 60000,
     min_refresh_ms:       i64                         = 30000,
     last_refresh_attempt: time::MonoNs                = time::MonoNs { ns: 0 },
     has_refreshed:        bool                        = false,
+    neg:                  ilp::RollingSetFixed<64>    = ilp::RollingSetFixed<64> { .. },
 }
 
 const JWKS_FLIGHT_KEY: u64 = 0x4A574B53464C4754;
@@ -162,53 +159,16 @@ fn jwks_cache_new(min_refresh_ms: i64 = 30000) -> JwksCache {
     };
 }
 
-fn jwks_neg_rotate(c: JwksCache&, now: time::MonoNs) {
-    if !c.has_neg_window {
-        c.neg_window_start = now;
-        c.has_neg_window = true;
-        return;
-    }
-    if now.ns < c.neg_window_start.ns { return; }
-    if c.neg_window_start.ns < 0 && now.ns > 9223372036854775807 + c.neg_window_start.ns {
-        for i in 0..64 { c.neg_cur[i] = 0; c.neg_prev[i] = 0; }
-        c.neg_window_start = now;
-        return;
-    }
-    let elapsed = time::mono_elapsed_ms(now, c.neg_window_start);
-    if elapsed >= c.neg_window_ms * 2 {
-        for i in 0..64 { c.neg_cur[i] = 0; c.neg_prev[i] = 0; }
-        c.neg_window_start = now;
-    } else if elapsed >= c.neg_window_ms {
-        for i in 0..64 { c.neg_prev[i] = c.neg_cur[i]; c.neg_cur[i] = 0; }
-        c.neg_window_start = now;
-    }
-}
-
-pure fn neg_bank_has(bank: const u64[64]&, tag: u64) -> bool {
-    let base = (tag & 63) as! i64;
-    for step in 0..64 {
-        let v = bank[(base + step) & 63];
-        if v == 0 { return false; }
-        if v == tag { return true; }
-    }
-    return false;
-}
-
-fn neg_bank_insert(bank: u64[64]&, tag: u64) {
-    let base = (tag & 63) as! i64;
-    for step in 0..64 {
-        let idx = (base + step) & 63;
-        if bank[idx] == 0 || bank[idx] == tag {
-            bank[idx] = tag;
-            return;
-        }
+fn jwks_neg_ensure(c: JwksCache&, now: time::MonoNs) {
+    if c.neg.st.cap <= 0 {
+        ilp::rolling_fixed_init(c.neg, c.neg_window_ms * time::NS_PER_MS, now);
     }
 }
 
 fn jwks_neg_has(c: JwksCache&, h64: u64, now: time::MonoNs) -> bool {
-    jwks_neg_rotate(c, now);
+    if c.neg.st.cap <= 0 { return false; }
     let tag = if h64 == 0 { 1 as u64 } else { h64 };
-    return neg_bank_has(c.neg_cur, tag) || neg_bank_has(c.neg_prev, tag);
+    return ilp::rolling_fixed_contains(c.neg, tag, now);
 }
 
 fn jwks_publish(c: JwksCache&, next: JwksSnapshot) -> u64 {
@@ -257,11 +217,11 @@ fn jwks_abort_refresh(c: JwksCache&, slot: i64) {
 }
 
 fn jwks_mark_unknown_kid(c: JwksCache&, kid: const u8[:], now: time::MonoNs) {
-    jwks_neg_rotate(c, now);
+    jwks_neg_ensure(c, now);
     let kh = blake3::hash(kid);
     let h64 = binary::u64le(kh[..], 0);
     let tag = if h64 == 0 { 1 as u64 } else { h64 };
-    neg_bank_insert(c.neg_cur, tag);
+    let _ = ilp::rolling_fixed_insert(c.neg, tag, now);
 }
 
 // ============================================================================
@@ -620,14 +580,14 @@ root struct OidcClaims {
     aud_count:             i32           = 0,
 }
 
-pure fn role_bit_from_name(role: const u8[:]) -> u64 {
-    if role == "admin" || role == "org_admin" { return 1; }
-    if role == "editor" || role == "writer" { return 2; }
-    if role == "viewer" || role == "reader" || role == "user" { return 4; }
-    if role == "auditor" { return 8; }
-    if role == "operator" { return 16; }
-    return 0;
-}
+pure fn role_bit_from_name(role: const u8[:]) -> u64 = match role {
+    "admin" | "org_admin" => 1,
+    "editor" | "writer" => 2,
+    "viewer" | "reader" | "user" => 4,
+    "auditor" => 8,
+    "operator" => 16,
+    _ => 0,
+};
 
 fn json_set_str(r: json::Reader&, scratch: u8[>..]&, dst: u8[>..]&) {
     dst.clear();
@@ -677,123 +637,110 @@ fn parse_claims_json(raw: const u8[:], expected_aud: const u8[:], adapter: IdpAd
     var scratch: u8[>..] = [];
     var seen: u32 = 0;
     json::each_member_decoded(r) { key =>
-        if key == "iss" {
-            if mark_seen_bit(seen, 1 << 0, r) { json_set_str(r, scratch, out.iss); }
-        } else if key == "sub" {
-            if mark_seen_bit(seen, 1 << 1, r) { json_set_str(r, scratch, out.sub); }
-        } else if key == "nonce" {
-            if mark_seen_bit(seen, 1 << 2, r) {
-                json_set_str(r, scratch, out.nonce);
-                out.has_nonce = true;
-            }
-        } else if key == "sid" {
-            if mark_seen_bit(seen, 1 << 3, r) { json_set_str(r, scratch, out.sid); }
-        } else if key == "jti" {
-            if mark_seen_bit(seen, 1 << 4, r) { json_set_str(r, scratch, out.jti); }
-        } else if key == "acr" {
-            if mark_seen_bit(seen, 1 << 5, r) { json_set_str(r, scratch, out.acr); }
-        } else if key == "azp" {
-            if mark_seen_bit(seen, 1 << 6, r) { json_set_str(r, scratch, out.azp); }
-        } else if key == "org_id" {
-            if mark_seen_bit(seen, 1 << 7, r) { json_set_str(r, scratch, out.org_id); }
-        } else if key == "exp" {
-            if mark_seen_bit(seen, 1 << 8, r) {
-                out.exp = time::wall_from_sec(json::read_int(r));
-                out.has_exp = true;
-            }
-        } else if key == "nbf" {
-            if mark_seen_bit(seen, 1 << 9, r) {
-                out.nbf = time::wall_from_sec(json::read_int(r));
-                out.has_nbf = true;
-            }
-        } else if key == "iat" {
-            if mark_seen_bit(seen, 1 << 10, r) {
-                out.iat = time::wall_from_sec(json::read_int(r));
-                out.has_iat = true;
-            }
-        } else if key == "aud" {
-            if mark_seen_bit(seen, 1 << 11, r) {
-                let c = json::peek(r);
-                if c == '"' {
-                    json_set_str(r, scratch, out.aud);
-                    out.aud_count = 1;
-                    if expected_aud.len > 0 && out.aud[..] == expected_aud { out.aud_matched = true; }
-                } else if c == '[' {
-                    json::each_element(r) {
-                        scratch.clear();
-                        let v = json::read_string(r, scratch);
-                        out.aud_count += 1;
-                        if out.aud.len == 0 { out.aud.append(v); }
-                        if expected_aud.len > 0 && v == expected_aud { out.aud_matched = true; }
-                    };
-                } else {
-                    json::fail(r, "expected aud string or array");
+        match key {
+            "iss" => { if mark_seen_bit(seen, 1 << 0, r) { json_set_str(r, scratch, out.iss); } },
+            "sub" => { if mark_seen_bit(seen, 1 << 1, r) { json_set_str(r, scratch, out.sub); } },
+            "nonce" => {
+                if mark_seen_bit(seen, 1 << 2, r) {
+                    json_set_str(r, scratch, out.nonce);
+                    out.has_nonce = true;
                 }
-            }
-        } else if key == "events" {
-            if mark_seen_bit(seen, 1 << 12, r) {
-                var seen_bcl = false;
-                json::each_member_decoded(r) { ek =>
-                    if ek == BCL_EVENT_URI {
-                        if seen_bcl { json::fail(r, "duplicate backchannel-logout event"); }
-                        seen_bcl = true;
-                        var non_empty = false;
-                        json::each_member_decoded(r) { _ =>
-                            non_empty = true;
-                            json::skip(r);
-                        };
-                        if !non_empty && r.error.len == 0 { out.is_backchannel_logout = true; }
-                    } else {
-                        json::skip(r);
-                    }
-                };
-            }
-        } else if key == "organization" && adapter == IdpAdapter.KeycloakOrg {
-            if mark_seen_bit(seen, 1 << 13, r) {
-                let c = json::peek(r);
-                if c == '"' {
-                    if out.org_id.len == 0 { json_set_str(r, scratch, out.org_id); }
-                    else { json::skip(r); }
-                } else if c == '{' {
-                    json::each_member_decoded(r) { ok =>
-                        if out.org_id.len == 0 { out.org_id.append(ok); }
-                        json::skip(r);
-                    };
-                } else if c == '[' {
-                    json::each_element(r) {
-                        if json::peek(r) == '"' {
+            },
+            "sid" => { if mark_seen_bit(seen, 1 << 3, r) { json_set_str(r, scratch, out.sid); } },
+            "jti" => { if mark_seen_bit(seen, 1 << 4, r) { json_set_str(r, scratch, out.jti); } },
+            "acr" => { if mark_seen_bit(seen, 1 << 5, r) { json_set_str(r, scratch, out.acr); } },
+            "azp" => { if mark_seen_bit(seen, 1 << 6, r) { json_set_str(r, scratch, out.azp); } },
+            "org_id" => { if mark_seen_bit(seen, 1 << 7, r) { json_set_str(r, scratch, out.org_id); } },
+            "exp" => {
+                if mark_seen_bit(seen, 1 << 8, r) {
+                    out.exp = time::wall_from_sec(json::read_int(r));
+                    out.has_exp = true;
+                }
+            },
+            "nbf" => {
+                if mark_seen_bit(seen, 1 << 9, r) {
+                    out.nbf = time::wall_from_sec(json::read_int(r));
+                    out.has_nbf = true;
+                }
+            },
+            "iat" => {
+                if mark_seen_bit(seen, 1 << 10, r) {
+                    out.iat = time::wall_from_sec(json::read_int(r));
+                    out.has_iat = true;
+                }
+            },
+            "aud" => {
+                if mark_seen_bit(seen, 1 << 11, r) {
+                    let c = json::peek(r);
+                    if c == '"' {
+                        json_set_str(r, scratch, out.aud);
+                        out.aud_count = 1;
+                        if expected_aud.len > 0 && out.aud[..] == expected_aud { out.aud_matched = true; }
+                    } else if c == '[' {
+                        json::each_element(r) {
                             scratch.clear();
                             let v = json::read_string(r, scratch);
-                            if out.org_id.len == 0 { out.org_id.append(v); }
+                            out.aud_count += 1;
+                            if out.aud.len == 0 { out.aud.append(v); }
+                            if expected_aud.len > 0 && v == expected_aud { out.aud_matched = true; }
+                        };
+                    } else {
+                        json::fail(r, "expected aud string or array");
+                    }
+                }
+            },
+            "events" => {
+                if mark_seen_bit(seen, 1 << 12, r) {
+                    var seen_bcl = false;
+                    json::each_member_decoded(r) { ek =>
+                        if ek == BCL_EVENT_URI {
+                            if seen_bcl { json::fail(r, "duplicate backchannel-logout event"); }
+                            seen_bcl = true;
+                            var non_empty = false;
+                            json::each_member_decoded(r) { _ =>
+                                non_empty = true;
+                                json::skip(r);
+                            };
+                            if !non_empty && r.error.len == 0 { out.is_backchannel_logout = true; }
                         } else {
                             json::skip(r);
                         }
                     };
+                }
+            },
+            "organization" => {
+                if adapter == IdpAdapter.KeycloakOrg {
+                    if mark_seen_bit(seen, 1 << 13, r) {
+                        let c = json::peek(r);
+                        if c == '"' {
+                            if out.org_id.len == 0 { json_set_str(r, scratch, out.org_id); }
+                            else { json::skip(r); }
+                        } else if c == '{' {
+                            json::each_member_decoded(r) { ok =>
+                                if out.org_id.len == 0 { out.org_id.append(ok); }
+                                json::skip(r);
+                            };
+                        } else if c == '[' {
+                            json::each_element(r) {
+                                if json::peek(r) == '"' {
+                                    scratch.clear();
+                                    let v = json::read_string(r, scratch);
+                                    if out.org_id.len == 0 { out.org_id.append(v); }
+                                } else {
+                                    json::skip(r);
+                                }
+                            };
+                        } else {
+                            json::skip(r);
+                        }
+                    }
                 } else {
                     json::skip(r);
                 }
-            }
-        } else if key == "realm_access" && adapter == IdpAdapter.KeycloakOrg {
-            if mark_seen_bit(seen, 1 << 14, r) {
-                json::each_member_decoded(r) { rk =>
-                    if rk == "roles" && json::peek(r) == '[' {
-                        json::each_element(r) {
-                            if json::peek(r) == '"' {
-                                scratch.clear();
-                                out.roles_mask |= role_bit_from_name(json::read_string(r, scratch));
-                            } else {
-                                json::skip(r);
-                            }
-                        };
-                    } else {
-                        json::skip(r);
-                    }
-                };
-            }
-        } else if key == "resource_access" && adapter == IdpAdapter.KeycloakOrg && client_id.len > 0 {
-            if mark_seen_bit(seen, 1 << 15, r) {
-                json::each_member_decoded(r) { ck =>
-                    if ck == client_id && json::peek(r) == '{' {
+            },
+            "realm_access" => {
+                if adapter == IdpAdapter.KeycloakOrg {
+                    if mark_seen_bit(seen, 1 << 14, r) {
                         json::each_member_decoded(r) { rk =>
                             if rk == "roles" && json::peek(r) == '[' {
                                 json::each_element(r) {
@@ -808,30 +755,58 @@ fn parse_claims_json(raw: const u8[:], expected_aud: const u8[:], adapter: IdpAd
                                 json::skip(r);
                             }
                         };
-                    } else {
-                        json::skip(r);
                     }
-                };
-            }
-        } else if key == "roles" || key == "groups" {
-            let bit: u32 = if key == "roles" { 1 << 16 } else { 1 << 17 };
-            if mark_seen_bit(seen, bit, r) {
-                if json::peek(r) == '[' {
-                    json::each_element(r) {
-                        if json::peek(r) == '"' {
-                            scratch.clear();
-                            out.roles_mask |= role_bit_from_name(json::read_string(r, scratch));
-                        } else {
-                            json::skip(r);
-                        }
-                    };
                 } else {
                     json::skip(r);
                 }
-            }
-        } else {
-            json::skip(r);
-        }
+            },
+            "resource_access" => {
+                if adapter == IdpAdapter.KeycloakOrg && client_id.len > 0 {
+                    if mark_seen_bit(seen, 1 << 15, r) {
+                        json::each_member_decoded(r) { ck =>
+                            if ck == client_id && json::peek(r) == '{' {
+                                json::each_member_decoded(r) { rk =>
+                                    if rk == "roles" && json::peek(r) == '[' {
+                                        json::each_element(r) {
+                                            if json::peek(r) == '"' {
+                                                scratch.clear();
+                                                out.roles_mask |= role_bit_from_name(json::read_string(r, scratch));
+                                            } else {
+                                                json::skip(r);
+                                            }
+                                        };
+                                    } else {
+                                        json::skip(r);
+                                    }
+                                };
+                            } else {
+                                json::skip(r);
+                            }
+                        };
+                    }
+                } else {
+                    json::skip(r);
+                }
+            },
+            "roles" | "groups" => {
+                let bit: u32 = if key == "roles" { 1 << 16 } else { 1 << 17 };
+                if mark_seen_bit(seen, bit, r) {
+                    if json::peek(r) == '[' {
+                        json::each_element(r) {
+                            if json::peek(r) == '"' {
+                                scratch.clear();
+                                out.roles_mask |= role_bit_from_name(json::read_string(r, scratch));
+                            } else {
+                                json::skip(r);
+                            }
+                        };
+                    } else {
+                        json::skip(r);
+                    }
+                }
+            },
+            _ => { json::skip(r); },
+        };
     };
     if !json::finish(r) {
         claims_clear(out);
@@ -1014,18 +989,7 @@ fn rand_b64url_32(out43: u8[43]&) -> bool {
 }
 
 fn append_url_encoded(out: u8[>..]&, s: const u8[:]) {
-    let hex = "0123456789ABCDEF";
-    for c in s {
-        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                 c == '-' || c == '_' || c == '.' || c == '~';
-        if ok {
-            out.push(c);
-        } else {
-            out.push('%');
-            out.push(hex[(c >> 4) & 15]);
-            out.push(hex[c & 15]);
-        }
-    }
+    url::encode_component(out, s);
 }
 
 pure fn strip_trailing_slash(u: const u8[:]) -> const u8[:] {
@@ -1302,11 +1266,7 @@ struct DecodedSession {
 }
 
 fn hex_encode_32(src: const u8[32]&, out: u8[>..]&) {
-    let hex = "0123456789abcdef";
-    for i in 0..32 {
-        out.push(hex[(src[i] >> 4) & 15]);
-        out.push(hex[src[i] & 15]);
-    }
+    binary::append_hex(out, src[..]);
 }
 
 fn encode_session_rec(sub: const u8[:], org: const u8[:], fam: const u8[:], idp_sid: const u8[:],
@@ -1743,7 +1703,7 @@ fn handle_backchannel_logout<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkC
     let j64 = binary::u64le(jh[..], 0);
     if ilp::rolling_contains(jti_seen, j64, now_mono) { return false; }
     // Fail closed if `jti_seen` is uninitialized or saturated (prevents silent replay bypass!).
-    if jti_seen.cap <= 0 || jti_seen.active_count >= jti_seen.cap { return false; }
+    if jti_seen.st.cap <= 0 || jti_seen.st.active_count >= jti_seen.st.cap { return false; }
 
     var committed = false;
     if claims.sid.len > 0 {

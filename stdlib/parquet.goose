@@ -739,6 +739,303 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
     return out;
 }
 
+// Shared Thrift Compact single-row-group Parquet v2 footer emitter for `write_soa` / `write_cols`.
+fn write_flat_parquet_footer(out: u8[>..]&, nrows: i64, col_names: const (const u8[:])[:],
+                             col_convs: const i32[:], col_tlens: const i32[:],
+                             metas: const WrittenColMeta[:]) {
+    let ncols = metas.len;
+    let footer_start = out.len;
+    var flid: i64 = 0;
+    tc_i32(out, flid, 1, 2);
+    tc_list_hdr(out, flid, 2, CT_STRUCT, ncols + 1);
+    var rlid: i64 = 0;
+    tc_bin(out, rlid, 4, "schema");
+    tc_i32(out, rlid, 5, ncols as! i32);
+    out.push(0);
+    for ci in 0..ncols {
+        var slid: i64 = 0;
+        tc_i32(out, slid, 1, metas[ci].pt);
+        if col_tlens[ci] > 0 { tc_i32(out, slid, 2, col_tlens[ci]); }
+        tc_i32(out, slid, 3, REP_REQUIRED);
+        tc_bin(out, slid, 4, col_names[ci]);
+        if col_convs[ci] != CONV_NONE { tc_i32(out, slid, 6, col_convs[ci]); }
+        out.push(0);
+    }
+    tc_i64(out, flid, 3, nrows);
+    tc_list_hdr(out, flid, 4, CT_STRUCT, 1);
+    var glid: i64 = 0;
+    tc_list_hdr(out, glid, 1, CT_STRUCT, ncols);
+    var rg_uncomp: i64 = 0;
+    for ci in 0..ncols {
+        let cm = metas[ci];
+        rg_uncomp += cm.uncomp_size;
+        var clid: i64 = 0;
+        tc_i64(out, clid, 2, cm.data_page_off);
+        tc_field_hdr(out, clid, 3, CT_STRUCT);
+        var mlid: i64 = 0;
+        tc_i32(out, mlid, 1, cm.pt);
+        tc_list_hdr(out, mlid, 2, CT_I32, 2);
+        gfork_columns::put_uleb128(out, zz_encode(ENC_PLAIN));
+        gfork_columns::put_uleb128(out, zz_encode(ENC_RLE));
+        tc_list_hdr(out, mlid, 3, CT_BINARY, 1);
+        gfork_columns::put_uleb128(out, col_names[ci].len as! u64);
+        out.append(col_names[ci]);
+        tc_i32(out, mlid, 4, cm.codec);
+        tc_i64(out, mlid, 5, cm.num_values);
+        tc_i64(out, mlid, 6, cm.uncomp_size);
+        tc_i64(out, mlid, 7, cm.comp_size);
+        tc_i64(out, mlid, 9, cm.data_page_off);
+        tc_field_hdr(out, mlid, 12, CT_STRUCT);
+        var stlid: i64 = 0;
+        tc_i64(out, stlid, 3, 0);
+        if cm.minmax_len > 0 {
+            tc_bin(out, stlid, 5, cm.max_bytes[..cm.minmax_len]);
+            tc_bin(out, stlid, 6, cm.min_bytes[..cm.minmax_len]);
+        }
+        out.push(0);
+        out.push(0);
+        out.push(0);
+    }
+    tc_i64(out, glid, 2, rg_uncomp);
+    tc_i64(out, glid, 3, nrows);
+    out.push(0);
+    tc_bin(out, flid, 6, "gfork-parquet-v2");
+    out.push(0);
+    let footer_len = out.len - footer_start;
+    binary::write_u32le(out, footer_len as! u32);
+    out.append("PAR1");
+}
+
+fn emit_flat_v2_page(out: u8[>..]&, raw_vals: const u8[:], nrows: i64, use_zstd: bool,
+                     zws: zstd::ZstdWorkspace&, comp_vals: u8[>..]&, cm: WrittenColMeta&) {
+    cm.data_page_off = out.len;
+    comp_vals.clear();
+    let is_comp = use_zstd && raw_vals.len > 0;
+    if is_comp { zstd::compress_with(zws, raw_vals, comp_vals); }
+    else { comp_vals.append(raw_vals); }
+    let hdr_start = out.len;
+    var lid: i64 = 0;
+    tc_i32(out, lid, 1, PAGE_DATA_V2);
+    tc_i32(out, lid, 2, raw_vals.len as! i32);
+    tc_i32(out, lid, 3, comp_vals.len as! i32);
+    tc_field_hdr(out, lid, 8, CT_STRUCT);
+    var v2lid: i64 = 0;
+    tc_i32(out, v2lid, 1, nrows as! i32);
+    tc_i32(out, v2lid, 2, 0);
+    tc_i32(out, v2lid, 3, nrows as! i32);
+    tc_i32(out, v2lid, 4, ENC_PLAIN);
+    tc_i32(out, v2lid, 5, 0);
+    tc_i32(out, v2lid, 6, 0);
+    tc_bool(out, v2lid, 7, is_comp);
+    out.push(0);
+    out.push(0);
+    let hdr_len = out.len - hdr_start;
+    out.append(comp_vals[..]);
+    cm.uncomp_size = hdr_len + raw_vals.len;
+    cm.comp_size = hdr_len + comp_vals.len;
+}
+
+// Stage 43E (`CP-216`): Zero-copy `const for` Parquet v2 writer directly from a `soa struct`
+// (or AoS struct) array with 0 intermediate `gfork_columns::Table`!
+fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
+    #requires is_struct<R>, "parquet::write_soa requires a struct type" {
+    var out: u8[>..] = [];
+    out.append("PAR1");
+    let nrows = rows.len;
+    var col_names: (const u8[:])[>..] = [];
+    var col_convs: i32[>..] = [];
+    var col_tlens: i32[>..] = [];
+    var metas: WrittenColMeta[>..] = [];
+    var raw_vals: u8[>..] = [];
+    var comp_vals: u8[>..] = [];
+    var zws = zstd::ZstdWorkspace { .. };
+
+    const for <N, A, FTy> in fields<R> {
+        raw_vals.clear();
+        var pt: i32 = PT_INT64;
+        var conv: i32 = CONV_NONE;
+        var tlen: i32 = 0;
+        var cm = WrittenColMeta {
+            pt: PT_INT64,
+            codec: if use_zstd { CODEC_ZSTD } else { CODEC_UNCOMPRESSED },
+            enc: ENC_PLAIN,
+            num_values: nrows,
+        };
+        const if same<FTy, bool> {
+            pt = PT_BOOLEAN;
+            var acc: u8 = 0;
+            var cnt: u8 = 0;
+            for r in 0..nrows {
+                if rows[r].A { acc |= (1 as u8) << cnt; }
+                cnt += 1;
+                if cnt == 8 { raw_vals.push(acc); acc = 0; cnt = 0; }
+            }
+            if cnt > 0 { raw_vals.push(acc); }
+        } else const if same<FTy, i32> {
+            pt = PT_INT32;
+            var lo: i32 = 2147483647;
+            var hi: i32 = -2147483648;
+            for r in 0..nrows {
+                let v = rows[r].A;
+                binary::write_i32le(raw_vals, v);
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            if nrows > 0 {
+                binary::put_u32le(cm.min_bytes[..], 0, lo as! u32);
+                binary::put_u32le(cm.max_bytes[..], 0, hi as! u32);
+                cm.minmax_len = 4;
+            }
+        } else const if same<FTy, u32> {
+            pt = PT_INT32; conv = CONV_UINT_32;
+            var lo: u32 = 4294967295;
+            var hi: u32 = 0;
+            for r in 0..nrows {
+                let v = rows[r].A;
+                binary::write_u32le(raw_vals, v);
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            if nrows > 0 {
+                binary::put_u32le(cm.min_bytes[..], 0, lo);
+                binary::put_u32le(cm.max_bytes[..], 0, hi);
+                cm.minmax_len = 4;
+            }
+        } else const if same<FTy, i64> {
+            pt = PT_INT64;
+            var lo: i64 = 9223372036854775807;
+            var hi: i64 = -9223372036854775807 - 1;
+            for r in 0..nrows {
+                let v = rows[r].A;
+                binary::write_i64le(raw_vals, v);
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            if nrows > 0 {
+                binary::put_u64le(cm.min_bytes[..], 0, lo as! u64);
+                binary::put_u64le(cm.max_bytes[..], 0, hi as! u64);
+                cm.minmax_len = 8;
+            }
+        } else const if same<FTy, u64> {
+            pt = PT_INT64; conv = CONV_UINT_64;
+            var lo: u64 = 0xFFFFFFFFFFFFFFFF;
+            var hi: u64 = 0;
+            for r in 0..nrows {
+                let v = rows[r].A;
+                binary::write_u64le(raw_vals, v);
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            if nrows > 0 {
+                binary::put_u64le(cm.min_bytes[..], 0, lo);
+                binary::put_u64le(cm.max_bytes[..], 0, hi);
+                cm.minmax_len = 8;
+            }
+        } else const if same<FTy, f32> {
+            pt = PT_FLOAT;
+            for r in 0..nrows { binary::write_f32le(raw_vals, rows[r].A); }
+        } else const if same<FTy, f64> {
+            pt = PT_DOUBLE;
+            for r in 0..nrows { binary::write_f64le(raw_vals, rows[r].A); }
+        } else const if same<FTy, u128> {
+            pt = PT_FLBA; tlen = 16;
+            var tmp16: u8[16] = [0; 16];
+            for r in 0..nrows {
+                u128_to_le_bytes(tmp16[..], 0, rows[r].A);
+                raw_vals.append(tmp16[..]);
+            }
+        } else const if same<FTy, const u8[:]> {
+            pt = PT_BYTE_ARRAY; conv = CONV_UTF8;
+            for r in 0..nrows {
+                let sv = rows[r].A;
+                binary::write_u32le(raw_vals, sv.len as! u32);
+                raw_vals.append(sv);
+            }
+        } else {
+            #assert false, "parquet::write_soa<R>: unsupported field type";
+        }
+        cm.pt = pt;
+        emit_flat_v2_page(out, raw_vals[..], nrows, use_zstd, zws, comp_vals, cm);
+        col_names.push(N);
+        col_convs.push(conv);
+        col_tlens.push(tlen);
+        metas.push(cm);
+    }
+    write_flat_parquet_footer(out, nrows, col_names[..], col_convs[..], col_tlens[..], metas[..]);
+    return out;
+}
+
+// Stage 43E (`CP-216`): Zero-copy `const for` Parquet v2 writer directly from a column-bundle
+// struct `S` (each field is a contiguous numeric slice/array `i32[>..]`, `i64[:]`, `f64[>..]`, etc.).
+fn write_cols<S>(cols: const S&, use_zstd: bool = true) -> u8[>..]
+    #requires is_struct<S>, "parquet::write_cols requires a struct of column slices/arrays" {
+    var out: u8[>..] = [];
+    out.append("PAR1");
+    var nrows: i64 = -1;
+    var col_names: (const u8[:])[>..] = [];
+    var col_convs: i32[>..] = [];
+    var col_tlens: i32[>..] = [];
+    var metas: WrittenColMeta[>..] = [];
+    var comp_vals: u8[>..] = [];
+    var bool_raw: u8[>..] = [];
+    var zws = zstd::ZstdWorkspace { .. };
+
+    const for <N, A, FTy> in fields<S> {
+        let clen = cols.A.len;
+        if nrows < 0 { nrows = clen; } else { assert(clen == nrows); }
+        var pt: i32 = PT_INT64;
+        var conv: i32 = CONV_NONE;
+        var tlen: i32 = 0;
+        var cm = WrittenColMeta {
+            pt: PT_INT64,
+            codec: if use_zstd { CODEC_ZSTD } else { CODEC_UNCOMPRESSED },
+            enc: ENC_PLAIN,
+            num_values: clen,
+        };
+        const if same<FTy, bool[>..]> || same<FTy, const bool[:]> || same<FTy, bool[:]> {
+            pt = PT_BOOLEAN;
+            bool_raw.clear();
+            var acc: u8 = 0;
+            var cnt: u8 = 0;
+            for r in 0..clen {
+                if cols.A[r] { acc |= (1 as u8) << cnt; }
+                cnt += 1;
+                if cnt == 8 { bool_raw.push(acc); acc = 0; cnt = 0; }
+            }
+            if cnt > 0 { bool_raw.push(acc); }
+            cm.pt = pt;
+            emit_flat_v2_page(out, bool_raw[..], clen, use_zstd, zws, comp_vals, cm);
+        } else {
+            const if same<FTy, i32[>..]> || same<FTy, const i32[:]> || same<FTy, i32[:]> {
+                pt = PT_INT32;
+            } else const if same<FTy, u32[>..]> || same<FTy, const u32[:]> || same<FTy, u32[:]> {
+                pt = PT_INT32; conv = CONV_UINT_32;
+            } else const if same<FTy, i64[>..]> || same<FTy, const i64[:]> || same<FTy, i64[:]> {
+                pt = PT_INT64;
+            } else const if same<FTy, u64[>..]> || same<FTy, const u64[:]> || same<FTy, u64[:]> {
+                pt = PT_INT64; conv = CONV_UINT_64;
+            } else const if same<FTy, f32[>..]> || same<FTy, const f32[:]> || same<FTy, f32[:]> {
+                pt = PT_FLOAT;
+            } else const if same<FTy, f64[>..]> || same<FTy, const f64[:]> || same<FTy, f64[:]> {
+                pt = PT_DOUBLE;
+            } else const if same<FTy, u128[>..]> || same<FTy, const u128[:]> || same<FTy, u128[:]> {
+                pt = PT_FLBA; tlen = 16;
+            } else {
+                #assert false, "parquet::write_cols<S>: unsupported column type";
+            }
+            cm.pt = pt;
+            emit_flat_v2_page(out, bytes_of(cols.A[..]), clen, use_zstd, zws, comp_vals, cm);
+        }
+        col_names.push(N);
+        col_convs.push(conv);
+        col_tlens.push(tlen);
+        metas.push(cm);
+    }
+    if nrows < 0 { nrows = 0; }
+    write_flat_parquet_footer(out, nrows, col_names[..], col_convs[..], col_tlens[..], metas[..]);
+    return out;
+}
+
 // ---- Parquet v1/v2 Reader & Streaming Zero-I/O Metadata/Page API ----
 struct ReadColChunkMeta {
     pt:                 i32   = 0,

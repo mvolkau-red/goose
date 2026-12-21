@@ -434,12 +434,15 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
         tx_active.push(if is_committed(h.txs[ti].status) { 1 } else { 0 });
     }
 
+    var last_reg_oi = dictionary<i64, i64> {};
+    var first_app_v = dictionary<i64, i64> {};
+    var prev_app_v  = dictionary<i64, i64> {};
     for ti in 0..ntx {
         let tx = h.txs[ti];
         let ab = is_aborted(tx.status);
-        var last_reg_oi = dictionary<i64, i64> {};
-        var first_app_v = dictionary<i64, i64> {};
-        var prev_app_v  = dictionary<i64, i64> {};
+        last_reg_oi.clear();
+        first_app_v.clear();
+        prev_app_v.clear();
         for oi in tx.op_start..(tx.op_start + tx.op_len) {
             let op = h.ops[oi];
             match op.kind {

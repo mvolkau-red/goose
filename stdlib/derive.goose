@@ -40,16 +40,16 @@ namespace derive;
 // lowers field dispatch into a length/byte jump table instead of O(F) `memcmp` scans.
 fn read_struct<F, T>(f: F&, v: T&) {
     visit_members(f) { key =>
-        var known = false;
-        const for <N, A> in fields<T> {
-            if !known && key.len == N.len && (N.len == 0 || key[0] == N[0]) && key == N {
-                known = true;
-                enter_member(f, N);
-                read_value(f, v.A);
-                leave(f);
-            }
-        }
-        if !known { unknown_member(f, key); }
+        match key {
+            const for <N, A> in fields<T> {
+                N => {
+                    enter_member(f, N);
+                    read_value(f, v.A);
+                    leave(f);
+                },
+            },
+            _ => { unknown_member(f, key); },
+        };
     };
 }
 

@@ -294,13 +294,19 @@ fn stream_part_hash64(name: const u8[:]) -> u64 {
     return if h == 0 { 1 } else { h };
 }
 
-fn stream_wal_key_bin(part_name: const u8[:], offset: u64, is_status: bool, out: u8[>..]&) {
-    out.clear();
-    out.resize(16, 0);
+fn stream_wal_key16(part_name: const u8[:], offset: u64, is_status: bool) -> u8[16] {
+    var out: u8[16] = [0; 16];
     let ph = stream_part_hash64(part_name);
     let off_b = if is_status { offset | STREAM_STATUS_BIT } else { offset & (~STREAM_STATUS_BIT) };
     binary::put_u64le(out[..], 0, ph);
     binary::put_u64le(out[..], 8, off_b);
+    return out;
+}
+
+fn stream_wal_key_bin(part_name: const u8[:], offset: u64, is_status: bool, out: u8[>..]&) {
+    let k = stream_wal_key16(part_name, offset, is_status);
+    out.clear();
+    out.append(k[..]);
 }
 
 fn stream_wal_key(part_name: const u8[:], offset: u64, out: u8[>..]&) {
@@ -588,11 +594,10 @@ fn produce_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s:
             return 0, false, false;
         }
     }
-    var wkey: u8[>..] = [];
+    let wkey = stream_wal_key16(p.name[..], off, false);
     var wval: u8[>..] = [];
-    stream_wal_key(p.name[..], off, wkey);
     encode_stream_wal_val(producer_id, producer_seq, visible_at_wall_ns, MsgStatus.Ready, 0, prio & 3, payload, wval);
-    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + wkey.len + wval.len);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 16 + wval.len);
     if !stream_ensure_wal_space(core, dev, s, need) { return 0, false, false; }
     let _, ok_w = gfork_core::put(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], wval[..], off);
     if !ok_w { return 0, false, false; }
@@ -845,9 +850,8 @@ fn claim_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: s
     if p.wal_backed {
         let idx = find_msg_idx(p, out.offset);
         if idx < 0 { return false; }
-        var wkey: u8[>..] = [];
+        let wkey = stream_wal_key16(p.name[..], out.offset, false);
         var raw: u8[>..] = [];
-        stream_wal_key(p.name[..], out.offset, wkey);
         let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
         let dec = if iok && found { decode_stream_wal_val(raw[..]) } else { DecodedStreamWalVal {} };
         if !dec.ok || !persist_wal_status(p, core, dev, s, idx) {
@@ -874,11 +878,10 @@ fn claim_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: s
 fn persist_wal_status<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                          idx: i64) -> bool {
     let m = p.msgs[idx];
-    var skey: u8[>..] = [];
-    stream_wal_key_bin(p.name[..], m.offset, true, skey);
+    let skey = stream_wal_key16(p.name[..], m.offset, true);
     var sval: u8[24] = [0; 24];
     encode_status_delta(m, sval);
-    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + skey.len + STREAM_STATUS_BYTES);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 16 + STREAM_STATUS_BYTES);
     if !stream_ensure_wal_space(core, dev, s, need) { return false; }
     let _, pok = gfork_core::put(core, dev, s, gfork_core::STREAM_TABLE_ID, skey[..], sval[..], m.offset);
     return pok;
@@ -1191,33 +1194,35 @@ fn commit_group_cursor<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     return gfork_core::put(core, dev, s, gfork_core::STREAM_TABLE_ID, ckey[..], cval[..], acked_offset);
 }
 
-// Hot in-memory cursor lookup (for full cold+warm+hot durability across WAL rotations, use `load_group_cursor_wal`).
-pure fn load_group_cursor(core: const gfork_core::GforkCore&, group: const u8[:], part_name: const u8[:]) -> u64 {
-    var ckey: u8[>..] = [];
-    ckey.append("_cg/");
-    ckey.append(group);
-    ckey.push('/');
-    ckey.append(part_name);
-    var best_lsn: u64 = 0;
-    var best_off: u64 = 0;
-    for n in core.hot_nodes {
-        if n.active && !n.deleted && n.table_id == gfork_core::STREAM_TABLE_ID &&
-           n.k_len == ckey.len && n.v_len == 16 &&
-           core.kv_arena[n.k_off..n.k_off + n.k_len] == ckey[..] {
-            if n.lsn >= best_lsn {
-                best_lsn = n.lsn;
-                best_off = binary::u64le(core.kv_arena[..], n.v_off);
-            }
+// Hot O(1) in-memory cursor lookup via `arena_index_find` + stack key buffer (0 heap allocs for <=128 B keys!).
+fn load_group_cursor(core: const gfork_core::GforkCore&, group: const u8[:], part_name: const u8[:]) -> u64 {
+    let clen = 4 + group.len + 1 + part_name.len;
+    var kstack: u8[128] = [0; 128];
+    var kheap: u8[>..] = [];
+    if clen <= 128 {
+        kstack[0] = '_'; kstack[1] = 'c'; kstack[2] = 'g'; kstack[3] = '/';
+        if group.len > 0 { kstack[4..4 + group.len].copy_from(group); }
+        kstack[4 + group.len] = '/';
+        if part_name.len > 0 { kstack[5 + group.len..clen].copy_from(part_name); }
+    } else {
+        kheap.append("_cg/");
+        kheap.append(group);
+        kheap.push('/');
+        kheap.append(part_name);
+    }
+    let ckey = if clen <= 128 { kstack[0..clen] } else { kheap[..] };
+    let idx = gfork_core::arena_index_find(core.hot_buckets, core.hot_nodes[..], core.kv_arena[..],
+                                           gfork_core::STREAM_TABLE_ID, ckey, false);
+    if idx >= 0 {
+        let n = core.hot_nodes[idx];
+        if n.active && !n.deleted && n.v_len == 16 {
+            return binary::u64le(core.kv_arena[..], n.v_off);
         }
     }
-    if best_lsn > 0 { return best_off; }
-    // Backward-compatible fallback for legacy superblock cursors.
-    var want: u8[>..] = [];
-    want.append(group);
-    want.push('/');
-    want.append(part_name);
+    // Backward-compatible fallback for legacy superblock cursors (uses ckey[4..] == "<group>/<part>").
+    let want = ckey[4..];
     for cur in core.cursors {
-        if gfork_core::cursor_name(cur) == want[..] { return cur.acked_lsn; }
+        if gfork_core::cursor_name(cur) == want { return cur.acked_lsn; }
     }
     return 0;
 }

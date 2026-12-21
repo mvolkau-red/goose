@@ -664,6 +664,74 @@ simd fn fastscan32_lut4_acc(lut32: const u8[:], packed_blk: const u8[:], cbytes:
     }
 }
 
+// Hardware AVX2/SSE2/NEON 64-byte dual-byte match bitmask (`a` or `b`).
+inline fn mask64_pair(s: const u8[:], off: i64, a: u8, b: u8) -> u64 {
+    let va = splat_u8x32(a);
+    let vb = splat_u8x32(b);
+    let v0 = load_u8x32(s, off);
+    let v1 = load_u8x32(s, off + 32);
+    let m0 = movemask_u8x32(cmpeq_u8x32(v0, va) | cmpeq_u8x32(v0, vb));
+    let m1 = movemask_u8x32(cmpeq_u8x32(v1, va) | cmpeq_u8x32(v1, vb)) as u64;
+    return m0 | (m1 << 32);
+}
+
+// Inline 8-lane AVX2/FMA `f32` dot product (callable inside `simd fn` without dispatch/vzeroupper).
+inline fn dot_f32_in(a: const f32[:], b: const f32[:]) -> f32 {
+    let n = if a.len < b.len { a.len } else { b.len };
+    var acc0 = splat_f32x8(0.0);
+    var acc1 = splat_f32x8(0.0);
+    var i: i64 = 0;
+    while i + 16 <= n {
+        acc0 = fma_f32x8(load_f32x8(a, i),     load_f32x8(b, i),     acc0);
+        acc1 = fma_f32x8(load_f32x8(a, i + 8), load_f32x8(b, i + 8), acc1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        acc0 = fma_f32x8(load_f32x8(a, i), load_f32x8(b, i), acc0);
+        i += 8;
+    }
+    var sum = hsum_f32x8(acc0 + acc1);
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    return sum;
+}
+
+simd fn dot_f32(a: const f32[:], b: const f32[:]) -> f32 {
+    return dot_f32_in(a, b);
+}
+
+// Inline 8-lane AVX2/FMA `f32` squared L2 norm.
+inline fn norm_sq_f32_in(a: const f32[:]) -> f32 {
+    let n = a.len;
+    var acc0 = splat_f32x8(0.0);
+    var acc1 = splat_f32x8(0.0);
+    var i: i64 = 0;
+    while i + 16 <= n {
+        let v0 = load_f32x8(a, i);
+        let v1 = load_f32x8(a, i + 8);
+        acc0 = fma_f32x8(v0, v0, acc0);
+        acc1 = fma_f32x8(v1, v1, acc1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let v0 = load_f32x8(a, i);
+        acc0 = fma_f32x8(v0, v0, acc0);
+        i += 8;
+    }
+    var sum = hsum_f32x8(acc0 + acc1);
+    while i < n {
+        sum += a[i] * a[i];
+        i += 1;
+    }
+    return sum;
+}
+
+simd fn norm_sq_f32(a: const f32[:]) -> f32 {
+    return norm_sq_f32_in(a);
+}
+
 // Z3 QF_BV equivalence proof: carry-less multiply by `~0` equals 6-step inclusive prefix-XOR.
 pure fn verify_clmul_prefix_xor(w: u64) -> bool
 ensures result {

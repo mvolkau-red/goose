@@ -1686,7 +1686,13 @@ fn sum_u64_chunk_ilp(vals: const u64[:]) -> u64 {
     return acc;
 }
 
-pure fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
+#align(128)
+struct FilterSumSlot {
+    sum: f64 = 0.0,
+    cnt: i64 = 0,
+}
+
+simd fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
                               kc: const ChunkMeta&, vc: const ChunkMeta&,
                               thresh: f64, t_zone: u64) -> f64, i64 {
     if !zone_may_match_gt(kc.zone, t_zone) { return 0.0, 0; }
@@ -1695,11 +1701,28 @@ pure fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
     let k_off = kc.off;
     let v_off = vc.off;
     if !kc.has_null && !vc.has_null {
-        for r in 0..kc.len {
+        let vt = vsimd::splat_f64x4(thresh);
+        let vz = vsimd::splat_f64x4(0.0);
+        var acc = vsimd::splat_f64x4(0.0);
+        var r: i64 = 0;
+        while r + 4 <= kc.len {
+            let vk = vsimd::load_f64x4(f64s, k_off + r);
+            let m = vsimd::cmplt_f64x4(vt, vk);
+            let bm = vsimd::movemask_f64x4(m);
+            if bm != 0 {
+                let vv = vsimd::load_f64x4(f64s, v_off + r);
+                acc = acc + vsimd::blendv_f64x4(vz, vv, m);
+                cnt += popcount(bm);
+            }
+            r += 4;
+        }
+        s = vsimd::hsum_f64x4(acc);
+        while r < kc.len {
             if f64s[k_off + r] > thresh {
                 s += f64s[v_off + r];
                 cnt += 1;
             }
+            r += 1;
         }
     } else {
         for r in 0..kc.len {
@@ -1715,23 +1738,21 @@ pure fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
 
 fn par_filter_sum_f64_inner(f64s: const f64[:], vwords: const u64[:], chunks: const ChunkMeta[:],
                             nrg: i64, ncols: i64, key_col: i64, thresh: f64, val_col: i64) -> f64, i64 {
-    var sums: f64[>..] = [];
-    var cnts: i64[>..] = [];
-    sums.resize(nrg, 0.0);
-    cnts.resize(nrg, 0);
+    var slots: FilterSumSlot[>..] = [];
+    slots.resize(nrg, FilterSumSlot {});
     let t_zone = f64_to_zone_u64(thresh);
     par for rg_i in 0..nrg {
         let s, c = morsel_filter_sum_f64(f64s, vwords,
                                          chunks[rg_i * ncols + key_col],
                                          chunks[rg_i * ncols + val_col], thresh, t_zone);
-        sums[rg_i] = s;
-        cnts[rg_i] = c;
+        slots[rg_i].sum = s;
+        slots[rg_i].cnt = c;
     }
     var total_sum: f64 = 0.0;
     var total_cnt: i64 = 0;
     for i in 0..nrg {
-        total_sum += sums[i];
-        total_cnt += cnts[i];
+        total_sum += slots[i].sum;
+        total_cnt += slots[i].cnt;
     }
     return total_sum, total_cnt;
 }
@@ -2379,7 +2400,44 @@ inline fn topk_f64_sift_down(h_vals: f64[:], h_rows: i64[:], n: i64, i0: i64) {
     }
 }
 
-// Stage 43B: Streaming `O(k)` min-heap + ZoneMap skip (0 `O(N)` temp arrays!).
+// 4-lane AVX2 `cmplt_f64x4` fast-skip for non-null Top-K chunks once the min-heap is full (`CP-132`).
+simd fn topk_f64_scan_full(vals: const f64[:], off: i64, n: i64, row_base: i64,
+                           h_vals: f64[:], h_rows: i64[:], k: i64) {
+    var thresh = h_vals[0];
+    var vt = vsimd::splat_f64x4(thresh);
+    var i: i64 = 0;
+    while i + 4 <= n {
+        let vx = vsimd::load_f64x4(vals, off + i);
+        let bm = vsimd::movemask_f64x4(vsimd::cmplt_f64x4(vt, vx));
+        if bm != 0 {
+            var m = bm;
+            while m != 0 {
+                let lane = ctz(m);
+                let x = vals[off + i + lane];
+                if x > h_vals[0] {
+                    h_vals[0] = x;
+                    h_rows[0] = row_base + i + lane;
+                    topk_f64_sift_down(h_vals, h_rows, k, 0);
+                    thresh = h_vals[0];
+                    vt = vsimd::splat_f64x4(thresh);
+                }
+                m &= m - 1;
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        let x = vals[off + i];
+        if x > h_vals[0] {
+            h_vals[0] = x;
+            h_rows[0] = row_base + i;
+            topk_f64_sift_down(h_vals, h_rows, k, 0);
+        }
+        i += 1;
+    }
+}
+
+// Stage 43B/43E: Streaming `O(k)` min-heap + ZoneMap skip + 4-lane AVX2 `cmplt_f64x4` fast-skip!
 fn topk_rows_f64(tbl: const Table&, col: i64, k: i64, idx_out: i64[>..]&) {
     idx_out.clear();
     if k <= 0 || tbl.rg_rows.len == 0 { return; }
@@ -2401,25 +2459,28 @@ fn topk_rows_f64(tbl: const Table&, col: i64, k: i64, idx_out: i64[>..]&) {
         }
         if !c.has_null {
             let off = c.off;
-            for i in 0..c.len {
-                let x = tbl.f64s[off + i];
-                if x != x { continue; }
-                let row = row_base + i;
-                if h_vals.len < k {
-                    var j = h_vals.len;
-                    h_vals.push(x);
-                    h_rows.push(row);
-                    while j > 0 {
-                        let p = (j - 1) >> 1;
-                        if !topk_f64_worse(h_vals[j], h_rows[j], h_vals[p], h_rows[p]) { break; }
-                        let tv = h_vals[j]; h_vals[j] = h_vals[p]; h_vals[p] = tv;
-                        let tr = h_rows[j]; h_rows[j] = h_rows[p]; h_rows[p] = tr;
-                        j = p;
+            if h_vals.len == k {
+                topk_f64_scan_full(tbl.f64s[..], off, c.len, row_base, h_vals[..], h_rows[..], k);
+            } else {
+                var i: i64 = 0;
+                while i < c.len && h_vals.len < k {
+                    let x = tbl.f64s[off + i];
+                    if x == x {
+                        var j = h_vals.len;
+                        h_vals.push(x);
+                        h_rows.push(row_base + i);
+                        while j > 0 {
+                            let p = (j - 1) >> 1;
+                            if !topk_f64_worse(h_vals[j], h_rows[j], h_vals[p], h_rows[p]) { break; }
+                            let tv = h_vals[j]; h_vals[j] = h_vals[p]; h_vals[p] = tv;
+                            let tr = h_rows[j]; h_rows[j] = h_rows[p]; h_rows[p] = tr;
+                            j = p;
+                        }
                     }
-                } else if x > h_vals[0] {
-                    h_vals[0] = x;
-                    h_rows[0] = row;
-                    topk_f64_sift_down(h_vals[..], h_rows[..], k, 0);
+                    i += 1;
+                }
+                if i < c.len && h_vals.len == k {
+                    topk_f64_scan_full(tbl.f64s[..], off + i, c.len - i, row_base + i, h_vals[..], h_rows[..], k);
                 }
             }
         } else {
@@ -3026,11 +3087,16 @@ fn hash_join_i64_kind(left_tbl: const Table&, left_col: i64,
         }
         r_global += rc.len;
     }
-    // Probe with left table!
+    // Probe with left table (8-row lookahead `prefetch_read` on `head[slot]` hides DRAM miss latency!).
     var l_global: i64 = 0;
     for rg in 0..left_tbl.rg_rows.len {
         let lc = chunk_at(left_tbl, rg, left_col);
         for r in 0..lc.len {
+            if r + 8 < lc.len {
+                let pk = left_tbl.i64s[lc.off + r + 8];
+                let psl = (gc_mix64(pk as! u64) & r_mask) as! i64;
+                prefetch_read(head[psl], 0);
+            }
             let lr = l_global + r;
             var matched = false;
             if chunk_is_valid(left_tbl, lc, r) {
@@ -3105,54 +3171,11 @@ fn window_partition_f64(tbl: const Table&, part_col: i64, order_col: i64, val_co
             row_i += 1;
         }
     }
-    // Iterative heapsort of `perm` by `(pvalid, part ASC, ovalid, order ASC, row_idx ASC)` (NULLs last/distinct!).
-    var start = n / 2;
-    while start > 0 {
-        start -= 1;
-        var root = start;
-        loop {
-            let ch = root * 2 + 1;
-            if ch >= n { break; }
-            var sw = root;
-            let a = perm[sw]; let b = perm[ch];
-            let a_lt_b = (pvalid[a] && !pvalid[b]) || (pvalid[a] == pvalid[b] && (pvals[a] < pvals[b] || (pvals[a] == pvals[b] &&
-                         ((ovalid[a] && !ovalid[b]) || (ovalid[a] == ovalid[b] && (ovals[a] < ovals[b] || (ovals[a] == ovals[b] && a < b)))))));
-            if a_lt_b { sw = ch; }
-            if ch + 1 < n {
-                let c = perm[sw]; let d = perm[ch + 1];
-                let c_lt_d = (pvalid[c] && !pvalid[d]) || (pvalid[c] == pvalid[d] && (pvals[c] < pvals[d] || (pvals[c] == pvals[d] &&
-                             ((ovalid[c] && !ovalid[d]) || (ovalid[c] == ovalid[d] && (ovals[c] < ovals[d] || (ovals[c] == ovals[d] && c < d)))))));
-                if c_lt_d { sw = ch + 1; }
-            }
-            if sw == root { break; }
-            let tmp = perm[root]; perm[root] = perm[sw]; perm[sw] = tmp;
-            root = sw;
-        }
-    }
-    var end = n - 1;
-    while end > 0 {
-        let tmp = perm[end]; perm[end] = perm[0]; perm[0] = tmp;
-        var root: i64 = 0;
-        loop {
-            let ch = root * 2 + 1;
-            if ch >= end { break; }
-            var sw = root;
-            let a = perm[sw]; let b = perm[ch];
-            let a_lt_b = (pvalid[a] && !pvalid[b]) || (pvalid[a] == pvalid[b] && (pvals[a] < pvals[b] || (pvals[a] == pvals[b] &&
-                         ((ovalid[a] && !ovalid[b]) || (ovalid[a] == ovalid[b] && (ovals[a] < ovals[b] || (ovals[a] == ovals[b] && a < b)))))));
-            if a_lt_b { sw = ch; }
-            if ch + 1 < end {
-                let c = perm[sw]; let d = perm[ch + 1];
-                let c_lt_d = (pvalid[c] && !pvalid[d]) || (pvalid[c] == pvalid[d] && (pvals[c] < pvals[d] || (pvals[c] == pvals[d] &&
-                             ((ovalid[c] && !ovalid[d]) || (ovalid[c] == ovalid[d] && (ovals[c] < ovals[d] || (ovals[c] == ovals[d] && c < d)))))));
-                if c_lt_d { sw = ch + 1; }
-            }
-            if sw == root { break; }
-            let t2 = perm[root]; perm[root] = perm[sw]; perm[sw] = t2;
-            root = sw;
-        }
-        end -= 1;
-    }
+    // Sort `perm` by `(pvalid, part ASC, ovalid, order ASC, row_idx ASC)` (NULLs last/distinct!) via `std::sort`.
+    sort(perm[..]) { a, b =>
+        (pvalid[a] && !pvalid[b]) || (pvalid[a] == pvalid[b] && (pvals[a] < pvals[b] || (pvals[a] == pvals[b] &&
+        ((ovalid[a] && !ovalid[b]) || (ovalid[a] == ovalid[b] && (ovals[a] < ovals[b] || (ovals[a] == ovals[b] && a < b)))))))
+    };
     // Single linear pass over sorted partitions propagating NULL validity accurately!
     var p_start: i64 = 0;
     while p_start < n {

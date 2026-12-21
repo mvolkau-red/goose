@@ -137,19 +137,34 @@ fn sf_reset(sf: SingleFlight&, slot_idx: i64) {
 // Fail-closed: never silently evicts active replay-protection entries when saturated.
 const RS_MAX_CAP: i64 = 1048576;
 
-root struct RollingSet {
-    window_ns:    i64      = 60000000000,
-    cap:          i64      = 0,
-    mask:         i64      = 0,
-    cur_start_ns: i64      = 0,
-    cur_bank:     i64      = 0,
-    gen:          u64      = 1,
-    keys0:        u64[>..] = [],
-    gen0:         u64[>..] = [],
-    keys1:        u64[>..] = [],
-    gen1:         u64[>..] = [],
-    active_count: i64      = 0,
-    prev_count:   i64      = 0,
+struct RollingSlot {
+    k0: u64 = 0,
+    g0: u64 = 0,
+    k1: u64 = 0,
+    g1: u64 = 0,
+}
+
+struct RollingState {
+    window_ns:    i64 = 60000000000,
+    cap:          i64 = 0,
+    mask:         i64 = 0,
+    cur_start_ns: i64 = 0,
+    cur_bank:     i64 = 0,
+    gen:          u64 = 1,
+    active_count: i64 = 0,
+    prev_count:   i64 = 0,
+}
+
+// Dynamic-capacity embeddable `RollingSet` (co-locates `(k, g)` in 16 B for 1-miss probes).
+struct RollingSet {
+    st:    RollingState      = RollingState {},
+    slots: RollingSlot[>..]  = [],
+}
+
+// Fixed-capacity `RollingSet` (100% fixed-size POD, embeddable inside `#align(N)` structs like `oidc::JwksCache`!).
+struct RollingSetFixed<const CAP: i64> {
+    st:    RollingState = RollingState {},
+    slots: RollingSlot[CAP],
 }
 
 pure fn next_pow2_i64(n: i64) -> i64 {
@@ -158,105 +173,120 @@ pure fn next_pow2_i64(n: i64) -> i64 {
     return p;
 }
 
+fn rs_state_init(st: RollingState&, cap: i64, window_ns: i64, start_ns: time::MonoNs) {
+    st.window_ns = max(window_ns, 1);
+    st.cap = cap;
+    st.mask = cap - 1;
+    st.cur_start_ns = start_ns.ns;
+    st.cur_bank = 0;
+    st.gen = 1;
+    st.active_count = 0;
+    st.prev_count = 0;
+}
+
 fn rolling_set_init(rs: RollingSet&, capacity: i64, window_ns: i64, start_ns: time::MonoNs) {
     let bounded = clamp(capacity, 8, RS_MAX_CAP / 2);
     let cap = next_pow2_i64(bounded * 2);
-    rs.window_ns = max(window_ns, 1);
-    rs.cap = cap;
-    rs.mask = cap - 1;
-    rs.cur_start_ns = start_ns.ns;
-    rs.cur_bank = 0;
-    rs.gen = 1;
-    rs.active_count = 0;
-    rs.prev_count = 0;
-    rs.keys0.clear();
-    rs.keys0.resize(cap, 0);
-    rs.gen0.clear();
-    rs.gen0.resize(cap, 0);
-    rs.keys1.clear();
-    rs.keys1.resize(cap, 0);
-    rs.gen1.clear();
-    rs.gen1.resize(cap, 0);
+    rs_state_init(rs.st, cap, window_ns, start_ns);
+    rs.slots.clear();
+    rs.slots.resize(cap, RollingSlot {});
 }
 
-fn rolling_maybe_rotate(rs: RollingSet&, now: time::MonoNs) {
-    if rs.cap <= 0 || now.ns <= rs.cur_start_ns { return; }
+fn rolling_fixed_init<const CAP: i64>(rs: RollingSetFixed<CAP>&, window_ns: i64, start_ns: time::MonoNs) {
+    assert(CAP > 0 && (CAP & (CAP - 1)) == 0);
+    rs_state_init(rs.st, CAP, window_ns, start_ns);
+    for i in 0..CAP { rs.slots[i] = RollingSlot {}; }
+}
+
+fn rs_maybe_rotate(st: RollingState&, now: time::MonoNs) {
+    if st.cap <= 0 || now.ns <= st.cur_start_ns { return; }
     // Safe subtraction: handle negative `cur_start_ns` without signed `i64` overflow.
-    if rs.cur_start_ns < 0 && now.ns > 9223372036854775807 + rs.cur_start_ns {
-        rs.gen += 2;
-        rs.active_count = 0;
-        rs.prev_count = 0;
-        rs.cur_start_ns = now.ns;
+    if st.cur_start_ns < 0 && now.ns > 9223372036854775807 + st.cur_start_ns {
+        st.gen += 2;
+        st.active_count = 0;
+        st.prev_count = 0;
+        st.cur_start_ns = now.ns;
         return;
     }
-    let dt = now.ns - rs.cur_start_ns;
-    if dt < rs.window_ns { return; }
-    if (dt / 2) >= rs.window_ns {
-        rs.gen += 2;
-        rs.active_count = 0;
-        rs.prev_count = 0;
-        rs.cur_start_ns = now.ns;
+    let dt = now.ns - st.cur_start_ns;
+    if dt < st.window_ns { return; }
+    if (dt / 2) >= st.window_ns {
+        st.gen += 2;
+        st.active_count = 0;
+        st.prev_count = 0;
+        st.cur_start_ns = now.ns;
         return;
     }
-    rs.cur_bank = 1 - rs.cur_bank;
-    rs.prev_count = rs.active_count;
-    rs.gen += 1;
-    rs.active_count = 0;
-    rs.cur_start_ns += rs.window_ns;
+    st.cur_bank = 1 - st.cur_bank;
+    st.prev_count = st.active_count;
+    st.gen += 1;
+    st.active_count = 0;
+    st.cur_start_ns += st.window_ns;
 }
 
-pure fn rs_probe_contains(keys: const u64[:], gens: const u64[:], cap: i64, mask: i64, target_gen: u64, h: u64) -> bool {
+pure fn rs_probe_contains(slots: const RollingSlot[:], bank: i64, cap: i64, mask: i64, target_gen: u64, h: u64) -> bool {
     var idx = (h as! i64) & mask;
     for _ in 0..cap {
-        if gens[idx] != target_gen { return false; }
-        if keys[idx] == h { return true; }
+        let g = if bank == 0 { slots[idx].g0 } else { slots[idx].g1 };
+        if g != target_gen { return false; }
+        let k = if bank == 0 { slots[idx].k0 } else { slots[idx].k1 };
+        if k == h { return true; }
         idx = (idx + 1) & mask;
     }
     return false;
 }
 
-fn rolling_contains(rs: RollingSet&, h: u64, now: time::MonoNs) -> bool {
-    if rs.cap <= 0 { return false; }
-    rolling_maybe_rotate(rs, now);
-    if rs.cur_bank == 0 {
-        if rs_probe_contains(rs.keys0[..], rs.gen0[..], rs.cap, rs.mask, rs.gen, h) { return true; }
-        if rs.gen > 1 && rs_probe_contains(rs.keys1[..], rs.gen1[..], rs.cap, rs.mask, rs.gen - 1, h) { return true; }
-    } else {
-        if rs_probe_contains(rs.keys1[..], rs.gen1[..], rs.cap, rs.mask, rs.gen, h) { return true; }
-        if rs.gen > 1 && rs_probe_contains(rs.keys0[..], rs.gen0[..], rs.cap, rs.mask, rs.gen - 1, h) { return true; }
-    }
+fn rs_contains_impl(st: RollingState&, slots: const RollingSlot[:], h: u64, now: time::MonoNs) -> bool {
+    if st.cap <= 0 { return false; }
+    rs_maybe_rotate(st, now);
+    if rs_probe_contains(slots, st.cur_bank, st.cap, st.mask, st.gen, h) { return true; }
+    if st.gen > 1 && rs_probe_contains(slots, 1 - st.cur_bank, st.cap, st.mask, st.gen - 1, h) { return true; }
     return false;
 }
 
-fn rs_bank_insert(keys: u64[:], gens: u64[:], cap: i64, mask: i64, gen: u64, h: u64) -> bool {
+fn rs_bank_insert(slots: RollingSlot[:], bank: i64, cap: i64, mask: i64, gen: u64, h: u64) -> bool {
     var idx = (h as! i64) & mask;
     for _ in 0..cap {
-        if gens[idx] != gen {
-            keys[idx] = h;
-            gens[idx] = gen;
+        let g = if bank == 0 { slots[idx].g0 } else { slots[idx].g1 };
+        if g != gen {
+            if bank == 0 { slots[idx].k0 = h; slots[idx].g0 = gen; }
+            else { slots[idx].k1 = h; slots[idx].g1 = gen; }
             return true;
         }
-        if keys[idx] == h { return false; }
+        let k = if bank == 0 { slots[idx].k0 } else { slots[idx].k1 };
+        if k == h { return false; }
         idx = (idx + 1) & mask;
     }
     // Fail-closed: table is full; never silently overwrite active replay-protection keys.
     return false;
 }
 
+fn rs_insert_impl(st: RollingState&, slots: RollingSlot[:], h: u64, now: time::MonoNs) -> bool {
+    if st.cap <= 0 { return false; }
+    if rs_contains_impl(st, slots, h, now) { return false; }
+    if st.active_count >= st.cap { return false; }
+    let inserted = rs_bank_insert(slots, st.cur_bank, st.cap, st.mask, st.gen, h);
+    if inserted { st.active_count += 1; }
+    return inserted;
+}
+
+fn rolling_contains(rs: RollingSet&, h: u64, now: time::MonoNs) -> bool {
+    return rs_contains_impl(rs.st, rs.slots[..], h, now);
+}
+
 // Inserts `h` if not already present in the current or previous window.
 // Returns `true` if `h` is newly inserted (not a replay and table has capacity),
 // `false` if already seen (replay) or table is uninitialized/saturated (fail-closed).
 fn rolling_insert(rs: RollingSet&, h: u64, now: time::MonoNs) -> bool {
-    if rs.cap <= 0 { return false; }
-    if rolling_contains(rs, h, now) { return false; }
-    if rs.active_count >= rs.cap { return false; }
-    let inserted = if rs.cur_bank == 0 {
-        rs_bank_insert(rs.keys0[..], rs.gen0[..], rs.cap, rs.mask, rs.gen, h)
-    } else {
-        rs_bank_insert(rs.keys1[..], rs.gen1[..], rs.cap, rs.mask, rs.gen, h)
-    };
-    if inserted { rs.active_count += 1; }
-    return inserted;
+    return rs_insert_impl(rs.st, rs.slots[..], h, now);
+}
+
+fn rolling_fixed_contains<const CAP: i64>(rs: RollingSetFixed<CAP>&, h: u64, now: time::MonoNs) -> bool {
+    return rs_contains_impl(rs.st, rs.slots[..], h, now);
+}
+
+fn rolling_fixed_insert<const CAP: i64>(rs: RollingSetFixed<CAP>&, h: u64, now: time::MonoNs) -> bool {
+    return rs_insert_impl(rs.st, rs.slots[..], h, now);
 }
 
 // ---- Opt-In CoDel + Gradient2 Adaptive Concurrency Load Shedder (Stage 37A-3b) ----

@@ -3,7 +3,7 @@
 // wait-free AtomicSnap<T> canary controller, CAS trial cache, and Parquet/Arrow export.
 namespace gfork_opt;
 
-import std, math, cas, spec, gfork_prism, gfork_columns, parquet, arrow_ipc;
+import std, math, cas, spec, prof, gfork_prism, gfork_columns, parquet, arrow_ipc;
 
 // -----------------------------------------------------------------------------
 // 1. Sequential Anytime-Valid Inference (SAVI) — Paired-Sign Betting E-Process
@@ -261,7 +261,7 @@ fn safety_ctrl_observe<T>(c: SafetyCtrl<T>&, cand_lat: f64, base_lat: f64, min_p
 // -----------------------------------------------------------------------------
 // 2b. Phase 43B: `SafetyCtrl<RuntimeKnobs>` Closed-Loop Autotune (`BwK` + `DtACI` + `<3 ns` `AtomicSnap`)
 // -----------------------------------------------------------------------------
-// Pure 32-byte POD (half cache-line -> `<3 ns` wait-free `AtomicSnap` read & instant rollback!).
+// Pure 36-byte POD (fits in one cache line -> `<3 ns` wait-free `AtomicSnap` read & instant rollback!).
 struct RuntimeKnobs {
     kv_batch_max:     i32 = 64,   // GforkKV group-commit / AMAC mget batch (8..256)
     kv_prefetch_dist: i32 = 8,    // GforkKV AMAC pipeline depth (2..16)
@@ -271,6 +271,7 @@ struct RuntimeKnobs {
     stream_batch_max: i32 = 64,   // gfork_stream group-commit / replay batch (1..512)
     stream_cache_mb:  i32 = 64,   // hot arena cap (MiB)
     gpu_min_morsels:  i32 = 64,   // gpu_hybrid analytical floor (always >= 64 = 128k rows!)
+    par_max_workers:  i32 = 0,    // Stage 43E USL beta concurrency cap (0 = hw threads)
 }
 
 // Online DtACI adaptive conformal tail-latency drift detector (non-poisonable baseline EMA).
@@ -334,7 +335,59 @@ fn sanitize_knobs(k: RuntimeKnobs) -> RuntimeKnobs {
         stream_batch_max: clamp(k.stream_batch_max, 1, 512),
         stream_cache_mb:  clamp(k.stream_cache_mb, 4, 4096),
         gpu_min_morsels:  max(64, k.gpu_min_morsels),
+        par_max_workers:  clamp(k.par_max_workers, 0, 256),
     };
+}
+
+// Stage 43E: Universal Scalability Law (USL) beta auto-throttling wired into `SafetyCtrl<RuntimeKnobs>`.
+// Computes optimal concurrency `N* = clamp(floor(sqrt((1 - alpha) / beta)), 1, hw_threads)` from
+// `prof::usl_fit`, proposes the cap via `linear ActuationToken`, and enforces `<3 ns` wait-free
+// `AtomicSnap` reads + instant rollback on SLA breach.
+pure fn usl_optimal_workers(fit: const prof::UslFit&, hw_threads: i64) -> i64 {
+    let hw = max(1, hw_threads);
+    if !fit.ok || !fit.retrograde || !(fit.n_peak > 0.0) || !is_finite(fit.n_peak) {
+        return hw;
+    }
+    if fit.n_peak >= hw { return hw; }
+    let peak = floor(fit.n_peak) as! i64;
+    return clamp(peak, 1, hw);
+}
+
+fn safety_ctrl_apply_usl(c: SafetyCtrl<RuntimeKnobs>&, ns: const f64[:], ts: const f64[:],
+                         hw_threads: i64, tok: linear ActuationToken) -> prof::UslFit, bool {
+    let fit = prof::usl_fit(ns, ts);
+    let hw = max(1, hw_threads);
+    if !fit.ok || !fit.retrograde {
+        let _ = consume_actuation_token(tok);
+        return fit, false;
+    }
+    let n_star = usl_optimal_workers(fit, hw);
+    var cand = safety_ctrl_read(c);
+    cand.par_max_workers = n_star as! i32;
+    let proposed = safety_ctrl_propose(c, sanitize_knobs(cand), tok);
+    return fit, proposed;
+}
+
+fn safety_ctrl_effective_workers(c: const SafetyCtrl<RuntimeKnobs>&, hw_threads: i64 = 0) -> i64 {
+    let hw = if hw_threads > 0 { hw_threads } else { max(1, hardware_threads()) };
+    let cap = safety_ctrl_read(c).par_max_workers as i64;
+    if cap > 0 && cap < hw { return cap; }
+    return hw;
+}
+
+fn safety_ctrl_par_map<T, F>(c: const SafetyCtrl<RuntimeKnobs>&, n: i64, out: T[:]) -> i64 {
+    if n <= 0 || out.len <= 0 { return 0; }
+    let nw = min(min(n, out.len), safety_ctrl_effective_workers(c, hardware_threads()));
+    if nw <= 1 {
+        out[0] = F(0, n);
+        return 1;
+    }
+    par for wi in 0..nw {
+        let lo = (wi * n) / nw;
+        let hi = ((wi + 1) * n) / nw;
+        out[wi] = F(lo, hi);
+    }
+    return nw;
 }
 
 fn autotune_init(at: RuntimeAutotuner&, bwk: BwkRouter&, profiles: const RuntimeKnobs[:], safe_arm: i64,

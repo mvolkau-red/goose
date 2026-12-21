@@ -561,7 +561,7 @@ struct KvRec {
 // Shared flat-arena intrusive hash index helper (reused by both `GforkCore` and `TempSnap`).
 // Searches exact `(table_id, key)` match; when `include_inactive` is true, also finds evicted
 // slots so subsequent writes reuse the slot in place with zero zombie chain growth.
-fn arena_index_find(buckets: dictionary<u64, i64>&, nodes: const KvRec[:], arena: const u8[:],
+fn arena_index_find(buckets: const dictionary<u64, i64>&, nodes: const KvRec[:], arena: const u8[:],
                     table_id: u8, key: const u8[:], include_inactive: bool) -> i64 {
     let kh = key_hash64(table_id, key);
     let head_opt = ::get(buckets, kh);
@@ -720,12 +720,7 @@ fn cs_fmt_etag(ver: u64, out: u8[>..]&) {
     out.push('"');
 }
 
-fn cs_hex_nib(b: u8) -> i64 {
-    if b >= '0' && b <= '9' { return b - '0'; }
-    if b >= 'a' && b <= 'f' { return b - 'a' + 10; }
-    if b >= 'A' && b <= 'F' { return b - 'A' + 10; }
-    return -1;
-}
+fn cs_hex_nib(b: u8) -> i64 { ascii::hex_value(b) }
 
 fn cs_parse_chunk_key(key: const u8[:], dig_out: u8[32]&) -> bool {
     if key.len != 71 || key[..7] != "chunks/" { return false; }
@@ -1063,23 +1058,14 @@ fn unregister_wal_subscriber(c: GforkCore&, tid: i64, ring_h: i64 = -1) {
 // Packs raw encoded WAL frames into ONE immutable `linear SharedPage<u8>` with 28B `"GWAL"` wire header.
 fn pack_shared_wal_delta(raw: const u8[:], base_lsn: u64, start_pos: i64) -> linear SharedPage<u8>, bool {
     if raw.len <= 0 || start_pos < 0 { return shared_empty<u8>(), false; }
-    let total = SHARED_WAL_HDR_BYTES + raw.len;
-    var pg, ok = page_alloc<u8>(total);
-    if !ok {
-        page_free(pg);
-        return shared_empty<u8>(), false;
-    }
     var hdr: u8[28] = [0; 28];
     binary::put_u32le(hdr[..], 0, SHARED_WAL_MAGIC);
     binary::put_u64le(hdr[..], 4, base_lsn);
     binary::put_u64le(hdr[..], 12, start_pos as! u64);
     binary::put_u64le(hdr[..], 20, raw.len as! u64);
-    let ok_w = page_write_bytes(pg, 0, hdr[..]) && page_write_bytes(pg, SHARED_WAL_HDR_BYTES, raw);
-    if !ok_w {
-        page_free(pg);
-        return shared_empty<u8>(), false;
-    }
-    return freeze_shared<u8>(pg);
+    return build_shared<u8>(SHARED_WAL_HDR_BYTES + raw.len) { pb =>
+        page_write_bytes(pb, 0, hdr[..]) && page_write_bytes(pb, SHARED_WAL_HDR_BYTES, raw)
+    };
 }
 
 // Monomorphized zero-overhead BlockIo overloads (`SimBlockDev` vs `DirectIoRing`).
@@ -2498,13 +2484,9 @@ fn restore_until(target_lsn: u64, snap: const SnapshotManifest&, store: ContentS
 
 // Generic `<C>` ObjectStore chunk key formatting (`chunks/<64hex>`).
 fn chunk_obj_key(digest: const u8[32]&, out: u8[>..]&) {
-    let hex = "0123456789abcdef";
     out.clear();
     out.append("chunks/");
-    for b in digest {
-        out.push(hex[((b >> 4) & 15) as i64]);
-        out.push(hex[(b & 15) as i64]);
-    }
+    binary::append_hex(out, digest[..]);
 }
 
 // Monomorphized `<D, C>` snapshot upload over ANY `ObjectStore` (`ContentStore`, `SimS3`, `S3Client`).

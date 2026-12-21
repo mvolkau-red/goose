@@ -73,15 +73,9 @@ pure fn skip_ws(s: const u8[:], pos0: i64) -> i64 {
     return p;
 }
 
-pure fn is_hex_digit(c: u8) -> bool {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-}
+pure fn is_hex_digit(c: u8) -> bool { ascii::hex_value(c) >= 0 }
 
-pure fn hex_val(c: u8) -> u32 {
-    if c >= '0' && c <= '9' { return c - '0'; }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
-    return c - 'A' + 10;
-}
+pure fn hex_val(c: u8) -> u32 { ascii::hex_value(c) as! u32 }
 
 // Strict RFC 8259 string scanner validating all escape sequences (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
 pure fn scan_str_end(s: const u8[:], q0: i64) -> i64, bool {

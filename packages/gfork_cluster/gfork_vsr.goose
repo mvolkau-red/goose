@@ -1938,35 +1938,14 @@ pure fn overlaps_any_live(segs: const gfork_core::ColdSegDesc[:], off: u64, len:
 // When `by_lsn_only == true` (ledger / append-only `.Forever` tables), sorts strictly by ascending `lsn`
 // so `gfork_ledger::replay_from_core_dev` NEVER bricks on monotonic-LSN check after compaction!
 fn sort_recs_mergesort(recs: gfork_core::KvRec[>..]&, arena: const u8[:], by_lsn_only: bool) {
-    let n = recs.len;
-    if n <= 1 { return; }
-    var tmp: gfork_core::KvRec[>..] = [];
-    tmp.resize(n, gfork_core::KvRec {});
-    var width: i64 = 1;
-    while width < n {
-        var lo: i64 = 0;
-        while lo < n {
-            let mid = min(lo + width, n);
-            let hi = min(lo + width * 2, n);
-            var i = lo;
-            var j = mid;
-            var k = lo;
-            while i < mid && j < hi {
-                let le = if by_lsn_only {
-                    recs[i].lsn <= recs[j].lsn
-                } else {
-                    cmp_rec_key(recs[i], recs[j], arena) <= 0
-                };
-                if le { tmp[k] = recs[i]; i += 1; }
-                else { tmp[k] = recs[j]; j += 1; }
-                k += 1;
-            }
-            while i < mid { tmp[k] = recs[i]; i += 1; k += 1; }
-            while j < hi { tmp[k] = recs[j]; j += 1; k += 1; }
-            for m in lo..hi { recs[m] = tmp[m]; }
-            lo += width * 2;
-        }
-        width *= 2;
+    if recs.len <= 1 { return; }
+    if by_lsn_only {
+        sort(recs[..]) { a, b => a.lsn < b.lsn };
+    } else {
+        sort(recs[..]) { a, b =>
+            let c = cmp_rec_key(a, b, arena);
+            c < 0 || (c == 0 && a.lsn < b.lsn)
+        };
     }
 }
 

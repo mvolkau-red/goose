@@ -395,49 +395,59 @@ fn deque_claim_tail(dq: WorkDeque&, want: i64) -> i64, i64 {
     }
 }
 
+#align(128)
+struct CpuMorselSlot {
+    sum:  u64 = 0,
+    hits: u64 = 0,
+}
+
+simd fn eval_morsel_u32_simd(vals: const u32[:], start: i64, end: i64, thresh: u32) -> u64, u64 {
+    let vt = vsimd::splat_u32x8(thresh)
+    let vz = vsimd::splat_u32x8(0)
+    var stot: u64 = 0
+    var ctot: u64 = 0
+    var i = start
+    while i + 8 <= end {
+        let v = vsimd::load_u32x8(vals, i)
+        let mask = vsimd::cmpgt_u32x8(v, vt)
+        let bm = vsimd::movemask_u32x8(mask)
+        if bm != 0 {
+            let sel = vsimd::blendv_u32x8(vz, v, mask)
+            ctot += popcount(bm) as! u64
+            stot += (sel.v[0] as u64) + (sel.v[1] as u64) + (sel.v[2] as u64) + (sel.v[3] as u64) +
+                    (sel.v[4] as u64) + (sel.v[5] as u64) + (sel.v[6] as u64) + (sel.v[7] as u64)
+        }
+        i += 8
+    }
+    while i < end {
+        let v = vals[i]
+        if v > thresh { stot += v; ctot += 1 }
+        i += 1
+    }
+    return stot, ctot
+}
+
 // CPU AVX2 morsel evaluator over `[m_lo, m_hi)` (`morsel_rows = 2048`), folded with Z3 `@monoid(0)` `agg_add_u64`.
 fn cpu_eval_morsels_u32(vals: const u32[:], thresh: u32, m_lo: i64, m_hi: i64,
                         morsel_rows: i64) -> u64, u64 {
     let nm = m_hi - m_lo
     if nm <= 0 { return 0, 0 }
-    var p_sums: u64[>..] = []
-    var p_hits: u64[>..] = []
-    p_sums.resize(nm, 0)
-    p_hits.resize(nm, 0)
+    var slots: CpuMorselSlot[>..] = []
+    slots.resize(nm, CpuMorselSlot {})
     let n = vals.len
     par for mi in 0..nm {
         let start = (m_lo + mi) * morsel_rows
         var end = start + morsel_rows
         if end > n { end = n }
-        var s0: u64 = 0; var s1: u64 = 0; var s2: u64 = 0; var s3: u64 = 0
-        var c0: u64 = 0; var c1: u64 = 0; var c2: u64 = 0; var c3: u64 = 0
-        var i = start
-        while i + 4 <= end {
-            let v0 = vals[i];     let v1 = vals[i + 1]
-            let v2 = vals[i + 2]; let v3 = vals[i + 3]
-            let h0 = v0 > thresh; let h1 = v1 > thresh
-            let h2 = v2 > thresh; let h3 = v3 > thresh
-            s0 += select(h0, v0 as u64, 0 as u64); c0 += select(h0, 1 as u64, 0 as u64)
-            s1 += select(h1, v1 as u64, 0 as u64); c1 += select(h1, 1 as u64, 0 as u64)
-            s2 += select(h2, v2 as u64, 0 as u64); c2 += select(h2, 1 as u64, 0 as u64)
-            s3 += select(h3, v3 as u64, 0 as u64); c3 += select(h3, 1 as u64, 0 as u64)
-            i += 4
-        }
-        var stot = (s0 + s1) + (s2 + s3)
-        var ctot = (c0 + c1) + (c2 + c3)
-        while i < end {
-            let v = vals[i]
-            if v > thresh { stot += v; ctot += 1 }
-            i += 1
-        }
-        p_sums[mi] = stot
-        p_hits[mi] = ctot
+        let stot, ctot = eval_morsel_u32_simd(vals, start, end, thresh)
+        slots[mi].sum = stot
+        slots[mi].hits = ctot
     }
     var sum: u64 = 0
     var hits: u64 = 0
     for mi in 0..nm {
-        sum = gfork_columns::agg_add_u64(sum, p_sums[mi])
-        hits = gfork_columns::agg_add_u64(hits, p_hits[mi])
+        sum = gfork_columns::agg_add_u64(sum, slots[mi].sum)
+        hits = gfork_columns::agg_add_u64(hits, slots[mi].hits)
     }
     return sum, hits
 }

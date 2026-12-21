@@ -969,6 +969,10 @@ fn fill<T>(xs: T[:], v: T) { for i in xs.len { xs[i] .= v; } }
 // `dst.copy_from(src)` names the direction the call takes.
 fn copy_from<T>(dst: T[:], src: T[:]) {
     assert(dst.len == src.len);
+    const if is_int<T> || is_float<T> || is_bool<T> {
+        dst.move_from(src);
+        return;
+    }
     for i in dst.len { dst[i] .= src[i]; }
 }
 

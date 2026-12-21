@@ -319,12 +319,7 @@ fn lex_match_kw(src: const u8[:], lx: Lexer&, kw: const u8[:]) -> bool {
     return true;
 }
 
-pure fn hex_digit(b: u8) -> i64 {
-    if b >= '0' && b <= '9' { return b - '0'; }
-    if b >= 'a' && b <= 'f' { return 10 + (b - 'a'); }
-    if b >= 'A' && b <= 'F' { return 10 + (b - 'A'); }
-    return -1;
-}
+pure fn hex_digit(b: u8) -> i64 { ascii::hex_value(b) }
 
 fn lex_read_str(src: const u8[:], lx: Lexer&, out: u8[>..]&) -> bool {
     // Assumes src[lx.pos] == '"'.

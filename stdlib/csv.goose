@@ -227,3 +227,134 @@ fn format_field(out: u8[>..]&, s: u8[:], sep: u8 = ',') {
     out.append(s[start..]);
     out.push('"');
 }
+
+// Stage 43E (`CP-216`): Zero-copy `const for` typed CSV row decoder!
+// Decodes every RFC 4180 record directly into a stack `var row: T` without allocating a per-row
+// `fields` vector; invokes `F(row)` for each valid row. Returns -1 on success or the byte offset
+// of the first malformed record / field parse error.
+// shortcut: `const u8[:]` fields borrow directly from `text` without copying, leaving RFC 4180
+// doubled quotes (`""`) intact (call `csv::unescape_in_place` on a mutable copy if unescaping is needed).
+fn decode_rows<T, F>(text: const u8[:], sep: u8 = ',', skip_header: bool = false) -> i64
+    #requires is_struct<T>, "csv::decode_rows requires a struct type" {
+    assert(sep != '"' && sep != '\n' && sep != '\r');
+    var special_chars: u8[3] = [sep, '\n', '"'];
+    let special_set = byte_set(special_chars[..]);
+    var pos:      i64 = 0;
+    var blk_off:  i64 = -64;
+    var blk_mask: u64 = 0;
+
+    if skip_header && pos < text.len {
+        let nl = find_byte(text[pos..], '\n');
+        if nl < 0 { return -1; }
+        pos += nl + 1;
+    }
+
+    while pos < text.len {
+        let row_start = pos;
+        var row = default<T>();
+        var row_ended = false;
+        var ok = true;
+        var err_pos = row_start;
+        const for <N, A, FTy> in fields<T> {
+            if ok {
+                if row_ended {
+                    ok = false;
+                    err_pos = pos;
+                } else {
+                    var cell: const u8[:] = text[0..0];
+                    if pos < text.len && text[pos] == '"' {
+                        pos += 1;
+                        let start = pos;
+                        var closed = false;
+                        loop {
+                            let hit = find_byte(text[pos..], '"');
+                            if hit < 0 { err_pos = text.len; ok = false; break; }
+                            pos += hit;
+                            if pos + 1 < text.len && text[pos + 1] == '"' { pos += 2; continue; }
+                            closed = true;
+                            break;
+                        }
+                        if closed {
+                            cell = text[start..pos];
+                            pos += 1;
+                            if pos + 1 < text.len && text[pos] == '\r' && text[pos + 1] == '\n' { pos += 1; }
+                            if !(pos >= text.len || text[pos] == sep || text[pos] == '\n') {
+                                err_pos = pos;
+                                ok = false;
+                            }
+                            blk_off = -64;
+                        }
+                    } else {
+                        let start = pos;
+                        loop {
+                            let rel = pos - blk_off;
+                            if rel < 0 || rel >= 64 {
+                                if pos >= text.len { break; }
+                                blk_off = pos;
+                                blk_mask = byte_mask64(text[pos..], special_set);
+                            }
+                            let shifted = blk_mask >> ((pos - blk_off) as! u64);
+                            if shifted != 0 {
+                                pos += ctz(shifted);
+                                break;
+                            }
+                            pos = min(blk_off + 64, text.len);
+                            blk_off = -64;
+                        }
+                        if pos < text.len && text[pos] == '"' {
+                            err_pos = pos;
+                            ok = false;
+                        } else {
+                            let crlf = pos > start && pos < text.len && text[pos] == '\n' && text[pos - 1] == '\r';
+                            cell = text[start..if crlf { pos - 1 } else { pos }];
+                        }
+                    }
+                    if ok {
+                        if pos >= text.len {
+                            row_ended = true;
+                        } else {
+                            let d = text[pos];
+                            pos += 1;
+                            if d != sep { row_ended = true; }
+                        }
+                        const if is_int<FTy> {
+                            let iv, iok = parse_int(cell);
+                            if !iok { ok = false; err_pos = row_start; } else { row.A = iv as! FTy; }
+                        } else const if is_float<FTy> {
+                            let fv, fok = parse_flt(cell);
+                            if !fok { ok = false; err_pos = row_start; } else { row.A = fv as! FTy; }
+                        } else const if same<FTy, bool> {
+                            if cell == "true" || cell == "1" || cell == "TRUE" || cell == "t" { row.A = true; }
+                            else if cell == "false" || cell == "0" || cell == "FALSE" || cell == "f" { row.A = false; }
+                            else { ok = false; err_pos = row_start; }
+                        } else const if same<FTy, const u8[:]> {
+                            row.A = cell;
+                        } else {
+                            #assert false, "csv::decode_rows<T>: unsupported field type";
+                        }
+                    }
+                }
+            }
+        }
+        if !ok { return err_pos; }
+        // Quote-aware skip of any trailing extra columns when `T` projects a prefix of the CSV.
+        var in_q = false;
+        while !row_ended && pos < text.len {
+            let ch = text[pos];
+            pos += 1;
+            if in_q {
+                if ch == '"' {
+                    if pos < text.len && text[pos] == '"' { pos += 1; }
+                    else { in_q = false; }
+                }
+            } else {
+                if ch == '"' { in_q = true; }
+                else if ch == '\n' { row_ended = true; }
+            }
+            blk_off = -64;
+        }
+        if in_q { return text.len; }
+        F(row);
+    }
+    return -1;
+}

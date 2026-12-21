@@ -175,8 +175,18 @@ fn ctx_next_dot(ctx: DotContext&, replica: u16) -> Dot, bool {
     return d, true;
 }
 
+simd fn ctx_join_vv(dst: u64[:], src: const u64[:]) {
+    var i: i64 = 0;
+    while i < MAX_REPLICAS {
+        let va = vsimd::load_u64x4(dst, i);
+        let vb = vsimd::load_u64x4(src, i);
+        vsimd::store_u64x4(dst, i, vsimd::max_u64x4(va, vb));
+        i += 4;
+    }
+}
+
 // Atomic vectorized AVX2 `max_u64x4` join over 64-replica version vectors + bounded out-of-order cloud merge.
-// Performs full work on a stack copy `tmp` and commits to `dst` ONLY after all validations succeed!
+// Zero-copy in-place fast path when `src.cloud_len == 0`; rollback copy `tmp` only when cloud dots must merge!
 fn ctx_join(dst: DotContext&, src: const DotContext&) -> bool {
     if dst.cloud_len < 0 || dst.cloud_len > MAX_CLOUD_DOTS ||
        src.cloud_len < 0 || src.cloud_len > MAX_CLOUD_DOTS {
@@ -193,17 +203,18 @@ fn ctx_join(dst: DotContext&, src: const DotContext&) -> bool {
         let r = d.replica as i64;
         if r < 0 || r >= slim || d.seq == 0 { return false; }
     }
+    let wlim = if dlim >= slim { dlim } else { slim };
+    if src.cloud_len == 0 {
+        if dst.epoch == 0 && src.epoch != 0 { dst.epoch = src.epoch; }
+        dst.max_replicas = wlim as! u16;
+        ctx_join_vv(dst.vv[..], src.vv[..]);
+        if dst.cloud_len > 0 { ctx_compact(dst); }
+        return true;
+    }
     var tmp = dst;
     if tmp.epoch == 0 && src.epoch != 0 { tmp.epoch = src.epoch; }
-    let wlim = if dlim >= slim { dlim } else { slim };
     tmp.max_replicas = wlim as! u16;
-    var i: i64 = 0;
-    while i < MAX_REPLICAS {
-        let va = vsimd::load_u64x4(tmp.vv[..], i);
-        let vb = vsimd::load_u64x4(src.vv[..], i);
-        vsimd::store_u64x4(tmp.vv[..], i, vsimd::max_u64x4(va, vb));
-        i += 4;
-    }
+    ctx_join_vv(tmp.vv[..], src.vv[..]);
     ctx_compact(tmp);
     for j in 0..src.cloud_len {
         let d = src.cloud[j];
@@ -281,46 +292,13 @@ fn dk_replace_all<V>(k: DotKernel<V>&, replica: u16, val: V, delta_out: DotKerne
     return true;
 }
 
-// O(N log N) deterministic sort helper on `(replica, seq)` for `DotEntry<V>` slices.
 pure fn dot_lt(r1: u16, s1: u64, r2: u16, s2: u64) -> bool {
     return r1 < r2 || (r1 == r2 && s1 < s2);
 }
 
-// Guaranteed O(N log N) worst-case iterative heapsort on `(replica, seq)` (0 heap allocations).
+// O(N log N) deterministic sort helper on `(replica, seq)` for `DotEntry<V>` slices (`std::sort`).
 fn dk_sort_entries<V>(a: DotEntry<V>[:]) {
-    let n = a.len;
-    if n <= 1 { return; }
-    var start = n / 2;
-    while start > 0 {
-        start -= 1;
-        var root = start;
-        loop {
-            let ch = root * 2 + 1;
-            if ch >= n { break; }
-            var sw = root;
-            if dot_lt(a[sw].replica, a[sw].seq, a[ch].replica, a[ch].seq) { sw = ch; }
-            if ch + 1 < n && dot_lt(a[sw].replica, a[sw].seq, a[ch + 1].replica, a[ch + 1].seq) { sw = ch + 1; }
-            if sw == root { break; }
-            let tmp = a[root]; a[root] = a[sw]; a[sw] = tmp;
-            root = sw;
-        }
-    }
-    var end = n - 1;
-    while end > 0 {
-        let tmp = a[end]; a[end] = a[0]; a[0] = tmp;
-        var root: i64 = 0;
-        loop {
-            let ch = root * 2 + 1;
-            if ch >= end { break; }
-            var sw = root;
-            if dot_lt(a[sw].replica, a[sw].seq, a[ch].replica, a[ch].seq) { sw = ch; }
-            if ch + 1 < end && dot_lt(a[sw].replica, a[sw].seq, a[ch + 1].replica, a[ch + 1].seq) { sw = ch + 1; }
-            if sw == root { break; }
-            let t2 = a[root]; a[root] = a[sw]; a[sw] = t2;
-            root = sw;
-        }
-        end -= 1;
-    }
+    sort(a) { x, y => dot_lt(x.replica, x.seq, y.replica, y.seq) };
 }
 
 // Exact Almeida-Shoker-Baquero δ-CRDT `DotKernel` join (fail-closed on untrusted/malformed `src`!).
@@ -510,7 +488,7 @@ fn gcounter_inc(c: GCounter&, replica: u16, by: u64, delta_out: GCounter&) -> bo
     return true;
 }
 
-fn gcounter_join(dst: GCounter&, src: const GCounter&) {
+simd fn gcounter_join(dst: GCounter&, src: const GCounter&) {
     var i: i64 = 0;
     while i < MAX_REPLICAS {
         let va = vsimd::load_u64x4(dst.slots[..], i);
@@ -521,7 +499,7 @@ fn gcounter_join(dst: GCounter&, src: const GCounter&) {
 }
 
 // High-throughput bulk AVX2 elementwise `u64` max join (`dst[i] = max(dst[i], src[i])`).
-fn gcounter_merge_bulk_avx2(dst: u64[:], src: const u64[:]) {
+simd fn gcounter_merge_bulk_avx2(dst: u64[:], src: const u64[:]) {
     let n = if dst.len < src.len { dst.len } else { src.len };
     var i: i64 = 0;
     while i + 4 <= n {
@@ -843,15 +821,8 @@ fn encode_dot_context(ctx: const DotContext&, out: u8[>..]&) {
     let cl = norm.cloud_len;
     var sorted: Dot[64] = [Dot {}; 64];
     for i in 0..cl { sorted[i] = norm.cloud[i]; }
-    for i in 1..cl {
-        let cur = sorted[i];
-        var j = i;
-        while j > 0 && (sorted[j - 1].replica > cur.replica ||
-                        (sorted[j - 1].replica == cur.replica && sorted[j - 1].seq > cur.seq)) {
-            sorted[j] = sorted[j - 1];
-            j -= 1;
-        }
-        sorted[j] = cur;
+    if cl > 1 {
+        sort(sorted[0..cl]) { x, y => x.replica < y.replica || (x.replica == y.replica && x.seq < y.seq) };
     }
     var ulen: i64 = 0;
     for i in 0..cl {
@@ -1232,20 +1203,16 @@ fn delta_digest32(raw: const u8[:]) -> u8[32] {
 // Freezes a `#bits` delta-group ONCE into an immutable zero-copy `linear SharedPage<u8>`
 // for `gfork_wire`/SSE/WS/S3 fan-out (zero per-subscriber memcpy!).
 fn freeze_delta_shared(kind: u8, flags: u8, epoch: u32, payload: const u8[:]) -> linear SharedPage<u8>, bool {
-    var framed: u8[>..] = [];
-    if !encode_delta_group(kind, flags, epoch, payload, framed) || framed.len <= 0 {
-        return shared_empty<u8>(), false;
-    }
-    var pb, ok = page_alloc<u8>(framed.len);
-    if !ok {
-        page_free(pb);
-        return shared_empty<u8>(), false;
-    }
-    if !page_write_bytes(pb, 0, framed[..]) {
-        page_free(pb);
-        return shared_empty<u8>(), false;
-    }
-    return freeze_shared(pb);
+    if payload.len > 0x7FFFFFFF { return shared_empty<u8>(), false; }
+    var hdr: u8[12] = [0; 12];
+    binary::put_u16le(hdr[..], 0, CRDT_DELTA_MAGIC);
+    hdr[2] = kind;
+    hdr[3] = flags;
+    binary::put_u32le(hdr[..], 4, epoch);
+    binary::put_u32le(hdr[..], 8, payload.len as! u32);
+    return build_shared<u8>(12 + payload.len) { pb =>
+        page_write_bytes(pb, 0, hdr[..]) && (payload.len == 0 || page_write_bytes(pb, 12, payload))
+    };
 }
 
 fn read_delta_shared(page: const SharedPage<u8>&, out: u8[>..]&) -> DecodedDeltaGroup {

@@ -171,12 +171,7 @@ pure fn synth_skip_literal(src: const u8[:], start: i64) -> i64, bool {
     return start, true;
 }
 
-pure fn synth_hex_val(b: u8) -> i64 {
-    if b >= '0' && b <= '9' { return b - '0'; }
-    if b >= 'a' && b <= 'f' { return 10 + (b - 'a'); }
-    if b >= 'A' && b <= 'F' { return 10 + (b - 'A'); }
-    return -1;
-}
+pure fn synth_hex_val(b: u8) -> i64 { ascii::hex_value(b) }
 
 // Detects `${` string interpolation inside `"..."` or `"""..."""` (decoding `\xHH` escapes identically to `src/lexer.h`!).
 pure fn synth_literal_has_interp(src: const u8[:], start: i64, end: i64) -> bool {

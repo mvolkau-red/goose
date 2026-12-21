@@ -637,22 +637,13 @@ const WAL_SHARED_HDR: i64 = 16; // `[u32le start_crc][u32le reserved][u64le pay_
 fn wal_pack_shared(from_off: i64, start_crc: u32) -> linear SharedPage<u8>, bool {
     if from_off < 0 || from_off >= G_WAL.frames.len { return shared_empty<u8>(), false; }
     let raw = G_WAL.frames[from_off..];
-    var pg, ok_a = page_alloc<u8>(WAL_SHARED_HDR + raw.len);
-    if !ok_a {
-        page_free(pg);
-        return shared_empty<u8>(), false;
-    }
     var hdr: u8[16] = [0; 16];
     binary::put_u32le(hdr[..], 0, start_crc);
     binary::put_u32le(hdr[..], 4, 0);
     binary::put_u64le(hdr[..], 8, raw.len as! u64);
-    let ok = page_write_bytes(pg, 0, hdr[..]) && page_write_bytes(pg, WAL_SHARED_HDR, raw);
-    if !ok {
-        page_free(pg);
-        return shared_empty<u8>(), false;
-    }
-    let sp, ok_f = freeze_shared<u8>(pg);
-    return sp, ok_f;
+    return build_shared<u8>(WAL_SHARED_HDR + raw.len) { pb =>
+        page_write_bytes(pb, 0, hdr[..]) && page_write_bytes(pb, WAL_SHARED_HDR, raw)
+    };
 }
 
 // Two-phase CRC32C-verified apply of one `SharedPage<u8>` WAL delta chunk to this worker's slabs.

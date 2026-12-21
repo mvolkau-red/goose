@@ -54,11 +54,11 @@ import std;
 import dictionary;
 import search;
 
-let MAX_STATES = 10000;     // per DFA
-let MAX_WORK = 50000000;    // per DFA: its states' threads times its columns
-let MAX_INSTS = 10000;      // per program
-let MAX_PREFIX = 8;         // leading byte positions the prefix test considers
-let MAX_REPEAT = 1000;      // the largest count a {n,m} may give
+const MAX_STATES = 10000;     // per DFA
+const MAX_WORK = 50000000;    // per DFA: its states' threads times its columns
+const MAX_INSTS = 10000;      // per program
+const MAX_PREFIX = 8;         // leading byte positions the prefix test considers
+const MAX_REPEAT = 1000;      // the largest count a {n,m} may give
 
 // --- the syntax tree ---------------------------------------------------------
 
@@ -67,21 +67,30 @@ enum Look { TextStart, TextEnd, LineStart, LineEnd, Boundary, NotBoundary }
 
 // The kinds of byte an assertion tells apart on either side of a position:
 // none (the start or the end of the text), a newline, a word byte, another.
-let AT_EDGE = 0;
-let AT_NEWLINE = 1;
-let AT_WORD = 2;
-let AT_OTHER = 3;
+const AT_EDGE = 0;
+const AT_NEWLINE = 1;
+const AT_WORD = 2;
+const AT_OTHER = 3;
 
-// The kind of each byte: a table, which costs the searches less than the
-// tests would.
-let KINDS: u8[256] = kinds();
-
-fn kinds() -> u8[256] {
-    var t: u8[256] = [AT_OTHER; 256];
-    for b in 256 { if ascii::is_alnum(b as u8) || b == '_' { t[b] = AT_WORD; } }
-    t['\n'] = AT_NEWLINE;
-    return t;
-}
+// The kind of each byte: true `.rodata` const LUT (0 bytes in `gs_globals_t`, 0 worker init!).
+const KINDS: u8[256] = [
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 3, 3, 3, 3, 3, // 0..15 ('\n'=10 -> AT_NEWLINE=1)
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, // 16..31
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, // 32..47
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, // 48..63 ('0'..'9' -> AT_WORD=2)
+    3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 64..79 ('A'..'O')
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 2, // 80..95 ('P'..'Z', '_'=95)
+    3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 96..111 ('a'..'o')
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, // 112..127 ('p'..'z')
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+];
 
 fn kind(b: u8) -> i64 { KINDS[b] }
 
@@ -1827,4 +1836,169 @@ fn from_quote(pat: const u8[:]) -> Regex {
     var buf: u8[>..] = [];
     buf.append(pat);
     return compile(buf);
+}
+
+// Stage 43E (`CP-217`): Compile-time `.rodata` regex baker (with strict `<= 4 KiB` DSB cap!).
+// Usage: `#insert #run emit(regex::bake("scan_iso", "[0-9]{4}-[0-9]{2}-[0-9]{2}"));`
+// Emits `<fn_name>_find_end`, `<fn_name>_find`, `<fn_name>_is_match` with 0 runtime compile cost.
+// Unrolled direct state-switch is emitted ONLY when `!re.looks && n_states <= 16 && trans.len <= 1024`;
+// larger DFAs stay compact `.rodata` table-driven to protect the CPU µop cache (DSB).
+fn bake_u8_const(out: u8[>..]&, name: const u8[:], vals: const u8[:]) {
+    format(out, "const ", name, ": u8[", vals.len, "] = [");
+    for i in 0..vals.len {
+        if i > 0 { out.append(", "); }
+        format(out, vals[i] as i64);
+    }
+    out.append("];\n");
+}
+
+fn bake_i32_const(out: u8[>..]&, name: const u8[:], vals: const i32[:]) {
+    format(out, "const ", name, ": i32[", vals.len, "] = [");
+    for i in 0..vals.len {
+        if i > 0 { out.append(", "); }
+        format(out, vals[i] as i64);
+    }
+    out.append("];\n");
+}
+
+fn bake(fn_name: const u8[:], pat: const u8[:]) -> u8[>..] {
+    let re = from_quote(pat);
+    var out: u8[>..] = [];
+    let pfx = str("_rx_", fn_name, "_");
+
+    // Fast path 1: Pure literal (unanchored or anchored, including empty anchored patterns like `^$`).
+    if re.literal.len > 0 || re.lit_anchor != 0 {
+        let ll = re.literal.len;
+        if ll > 0 {
+            bake_u8_const(out, str(pfx, "LIT"), re.literal[..]);
+        }
+        format(out, "fn ", fn_name, "_find(text: const u8[:], at: i64 = 0) -> i64, i64 {\n");
+        format(out, "    if at < 0 || at > text.len { return -1, -1; }\n");
+        if ll == 0 {
+            if re.lit_anchor == 1 {
+                out.append("    if at == 0 { return 0, 0; }\n    return -1, -1;\n}\n");
+            } else if re.lit_anchor == 2 {
+                out.append("    return text.len, text.len;\n}\n");
+            } else if re.lit_anchor == 3 {
+                out.append("    if at == 0 && text.len == 0 { return 0, 0; }\n    return -1, -1;\n}\n");
+            } else {
+                out.append("    return at, at;\n}\n");
+            }
+        } else if re.lit_anchor == 1 {
+            format(out, "    if at == 0 && text.len >= ", ll, " && text[..", ll, "] == ", pfx, "LIT[..] { return 0, ", ll, "; }\n    return -1, -1;\n}\n");
+        } else if re.lit_anchor == 2 {
+            format(out, "    if text.len >= ", ll, " && text.len - ", ll, " >= at && text[text.len - ", ll, "..] == ", pfx, "LIT[..] { return text.len - ", ll, ", text.len; }\n    return -1, -1;\n}\n");
+        } else if re.lit_anchor == 3 {
+            format(out, "    if at == 0 && text.len == ", ll, " && text == ", pfx, "LIT[..] { return 0, ", ll, "; }\n    return -1, -1;\n}\n");
+        } else {
+            format(out, "    let p = find_bytes(text[at..], ", pfx, "LIT[..]);\n");
+            format(out, "    if p >= 0 { return at + p, at + p + ", ll, "; }\n    return -1, -1;\n}\n");
+        }
+        format(out, "fn ", fn_name, "_find_end(text: const u8[:], at: i64 = 0) -> i64 { let _, e = ", fn_name, "_find(text, at); return e; }\n");
+        format(out, "fn ", fn_name, "_is_match(text: const u8[:]) -> bool { let s, _ = ", fn_name, "_find(text, 0); return s >= 0; }\n");
+        return out;
+    }
+
+    // Fast path 2: Pure Teddy multi-literal alternation.
+    if re.pure_teddy {
+        var pats: (const u8[:])[>..] = [];
+        for i in 0..re.teddy.n_pats {
+            let po = re.teddy.pat_offs[i] as i64;
+            let pl = re.teddy.pat_lens[i] as i64;
+            pats.push(re.teddy.pats[po..po + pl]);
+        }
+        let td_fn = str(pfx, "teddy");
+        out.append(search::bake_teddy(td_fn[..], pats[..]));
+        bake_i32_const(out, str(pfx, "PLENS"), re.teddy.pat_lens[..re.teddy.n_pats]);
+        format(out, "fn ", fn_name, "_find(text: const u8[:], at: i64 = 0) -> i64, i64 {\n");
+        format(out, "    let p, pid = ", td_fn, "(text, at);\n");
+        format(out, "    if p >= 0 { return p, p + ", pfx, "PLENS[pid]; }\n    return -1, -1;\n}\n");
+        format(out, "fn ", fn_name, "_find_end(text: const u8[:], at: i64 = 0) -> i64 { let _, e = ", fn_name, "_find(text, at); return e; }\n");
+        format(out, "fn ", fn_name, "_is_match(text: const u8[:]) -> bool { let s, _ = ", fn_name, "_find(text, 0); return s >= 0; }\n");
+        return out;
+    }
+
+    // General `.rodata` DFA baker (`CLASSES` + `FWD` + `REV`). Fail closed if DFA build failed!
+    if re.fwd.trans.len == 0 || re.rev.trans.len == 0 || re.fwd.eoi == 0 {
+        out.append("#assert false, \"regex::bake: pattern failed to compile to DFA\";\n");
+        return out;
+    }
+    bake_u8_const(out, str(pfx, "CLS"), re.classes[..]);
+    bake_i32_const(out, str(pfx, "REV"), re.rev.trans[..]);
+    let n_cols = (re.fwd.eoi as i64) + (if re.looks { 1 } else { 0 });
+    let n_states = if n_cols > 0 { re.fwd.trans.len / n_cols } else { 0 };
+    var nz_edges: i64 = 0;
+    if !re.looks && n_states > 0 && n_states <= 16 && re.fwd.trans.len <= 1024 {
+        for v in re.fwd.trans { if v != 0 { nz_edges += 1; } }
+    }
+    let use_switch = !re.looks && n_states > 0 && n_states <= 16 && re.fwd.trans.len <= 1024 && nz_edges <= 128;
+    if !use_switch {
+        bake_i32_const(out, str(pfx, "FWD"), re.fwd.trans[..]);
+    }
+
+    if re.looks {
+        bake_i32_const(out, str(pfx, "FSTARTS"), re.fwd.starts[..]);
+        bake_i32_const(out, str(pfx, "RSTARTS"), re.rev.starts[..]);
+        format(out, "fn ", fn_name, "_find_end(text: const u8[:], at: i64 = 0) -> i64 {\n");
+        out.append("    if at < 0 || at > text.len { return -1; }\n");
+        out.append("    var last: i64 = -1;\n    var i = at;\n");
+        format(out, "    var s = ", pfx, "FSTARTS[if i == 0 { 0 } else { regex::KINDS[text[i - 1]] as i64 }];\n");
+        out.append("    while i < text.len {\n");
+        format(out, "        s = ", pfx, "FWD[s + ", pfx, "CLS[text[i]]];\n");
+        format(out, "        if s < ", re.fwd.match_end as i64, " {\n            if s == 0 { return last; }\n            last = i;\n        }\n");
+        out.append("        i += 1;\n    }\n");
+        format(out, "    s = ", pfx, "FWD[s + ", re.fwd.eoi as i64, "];\n");
+        format(out, "    if s != 0 && s < ", re.fwd.match_end as i64, " { last = text.len; }\n    return last;\n}\n");
+        format(out, "fn ", fn_name, "_find(text: const u8[:], at: i64 = 0) -> i64, i64 {\n");
+        format(out, "    let e = ", fn_name, "_find_end(text, at);\n    if e < 0 { return -1, -1; }\n");
+        format(out, "    var s = ", pfx, "RSTARTS[if e == text.len { 0 } else { regex::KINDS[text[e]] as i64 }];\n");
+        out.append("    var first: i64 = -1;\n    var i = e;\n    while i > at {\n");
+        format(out, "        s = ", pfx, "REV[s + ", pfx, "CLS[text[i - 1]]];\n");
+        format(out, "        if s < ", re.rev.match_end as i64, " { if s == 0 { return first, e; } first = i; }\n");
+        out.append("        i -= 1;\n    }\n");
+        format(out, "    s = ", pfx, "REV[s + (if at == 0 { ", re.rev.eoi as i64, " } else { ", pfx, "CLS[text[at - 1]] as i32 })];\n");
+        format(out, "    if s != 0 && s < ", re.rev.match_end as i64, " { first = at; }\n    return first, e;\n}\n");
+    } else {
+        let start_st = re.fwd.start / n_cols;
+        let match_st = re.fwd.match_end / n_cols;
+        format(out, "fn ", fn_name, "_find_end(text: const u8[:], at: i64 = 0) -> i64 {\n");
+        out.append("    if at < 0 || at > text.len { return -1; }\n");
+        format(out, "    var last: i64 = ", if re.nullable { "at" } else { "-1" }, ";\n");
+        out.append("    var i = at;\n");
+        if use_switch {
+            format(out, "    var s: i32 = ", start_st, ";\n");
+            out.append("    while i < text.len {\n");
+            format(out, "        let c = ", pfx, "CLS[text[i]];\n");
+            out.append("        s = match s {\n");
+            for st in 1..n_states {
+                format(out, "            ", st, " => match c {\n");
+                for c in 0..n_cols {
+                    let nxt = re.fwd.trans[st * n_cols + c] / n_cols;
+                    if nxt != 0 {
+                        format(out, "                ", c, " => ", nxt, ",\n");
+                    }
+                }
+                out.append("                _ => 0,\n            },\n");
+            }
+            out.append("            _ => 0,\n        };\n        i += 1;\n");
+            format(out, "        if s < ", match_st, " { if s == 0 { return last; } last = i; }\n");
+            out.append("    }\n    return last;\n}\n");
+        } else {
+            format(out, "    var s: i32 = ", re.fwd.start as i64, ";\n");
+            out.append("    while i < text.len {\n");
+            format(out, "        s = ", pfx, "FWD[s + ", pfx, "CLS[text[i]]];\n        i += 1;\n");
+            format(out, "        if s < ", re.fwd.match_end as i64, " { if s == 0 { return last; } last = i; }\n");
+            out.append("    }\n    return last;\n}\n");
+        }
+        format(out, "fn ", fn_name, "_find(text: const u8[:], at: i64 = 0) -> i64, i64 {\n");
+        format(out, "    let e = ", fn_name, "_find_end(text, at);\n    if e < 0 { return -1, -1; }\n");
+        format(out, "    var s: i32 = ", re.rev.start as i64, ";\n");
+        format(out, "    var first: i64 = if s < ", re.rev.match_end as i64, " { e } else { -1 };\n");
+        out.append("    var i = e;\n    while i > at {\n");
+        format(out, "        s = ", pfx, "REV[s + ", pfx, "CLS[text[i - 1]]];\n        i -= 1;\n");
+        format(out, "        if s < ", re.rev.match_end as i64, " { if s == 0 { break; } first = i; }\n");
+        out.append("    }\n    return first, e;\n}\n");
+    }
+    format(out, "fn ", fn_name, "_is_match(text: const u8[:]) -> bool { return ", fn_name, "_find_end(text, 0) >= 0; }\n");
+    return out;
 }

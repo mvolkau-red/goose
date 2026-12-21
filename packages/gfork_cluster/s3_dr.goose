@@ -1254,11 +1254,6 @@ fn lazy_get_shared<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:
         return shared_empty<u8>(), false, ok;
     }
     if tmp.len == 0 { return shared_empty<u8>(), true, true; }
-    var pb, aok = page_alloc<u8>(tmp.len);
-    if !aok || !page_write_bytes(pb, 0, tmp[..]) {
-        page_free(pb);
-        return shared_empty<u8>(), false, false;
-    }
-    let pg, fok = freeze_shared(pb);
+    let pg, fok = build_shared<u8>(tmp.len) { pb => page_write_bytes(pb, 0, tmp[..]) };
     return pg, fok, fok;
 }

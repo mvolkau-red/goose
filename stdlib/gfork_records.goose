@@ -516,64 +516,6 @@ fn str_idx_mget(idx: const StrIdx&, arena: const VarArena&,
     };
 }
 
-// Single-pass fused multi-predicate + AVX2 `fma_f32x8` linear-scoring + Top-K projection (0 intermediate selection arrays!).
-simd fn filter_score_soa_inner(f0: const f32[:], f1: const f32[:], f2: const f32[:],
-                               tags: const u8[:], want_tag: u8, min_f0: f32,
-                               w0: f32, w1: f32, w2: f32, bias: f32,
-                               scores: f32[:]) {
-    let n = f0.len;
-    let vw0 = vsimd::splat_f32x8(w0);
-    let vw1 = vsimd::splat_f32x8(w1);
-    let vw2 = vsimd::splat_f32x8(w2);
-    let vbias = vsimd::splat_f32x8(bias);
-    let vmin = vsimd::splat_f32x8(min_f0);
-    let vmiss = vsimd::splat_f32x8(-3.4e38);
-    let vsent = vsimd::splat_f32x8(-3.0e38);
-    var i: i64 = 0;
-    while i + 8 <= n {
-        // Fast 8-row tag check before loading remaining columns.
-        var tmask: u32 = 0;
-        for lane in 0..8 {
-            if tags[i + lane] == want_tag { tmask |= (1 as u32) << (lane as! u32); }
-        }
-        if tmask == 0 {
-            vsimd::store_f32x8(scores, i, vmiss);
-            i += 8;
-            continue;
-        }
-        let v0 = vsimd::load_f32x8(f0, i);
-        let pmask = vsimd::movemask_f32x8(vsimd::cmple_f32x8(vmin, v0)) & tmask;
-        if pmask == 0 {
-            vsimd::store_f32x8(scores, i, vmiss);
-            i += 8;
-            continue;
-        }
-        let v1 = vsimd::load_f32x8(f1, i);
-        let v2 = vsimd::load_f32x8(f2, i);
-        let raw_s = vsimd::fma_f32x8(v2, vw2, vsimd::fma_f32x8(v1, vw1, vsimd::fma_f32x8(v0, vw0, vbias)));
-        // Sanitize NaN / sub-sentinel lanes via ordered cmplt(-3.0e38 < raw_s) so NaN never freezes argtopk_desc!
-        let valid_m = vsimd::cmplt_f32x8(vsent, raw_s);
-        let s = vsimd::blendv_f32x8(vmiss, raw_s, valid_m);
-        if pmask == 255 {
-            vsimd::store_f32x8(scores, i, s);
-        } else {
-            for lane in 0..8 {
-                scores[i + lane] = if ((pmask >> (lane as! u32)) & 1) != 0 { s.v[lane] } else { -3.4e38 };
-            }
-        }
-        i += 8;
-    }
-    while i < n {
-        if tags[i] == want_tag && f0[i] >= min_f0 {
-            let sc = mul_add(f2[i], w2, mul_add(f1[i], w1, mul_add(f0[i], w0, bias)));
-            scores[i] = if sc > -3.0e38 { sc } else { -3.4e38 };
-        } else {
-            scores[i] = -3.4e38;
-        }
-        i += 1;
-    }
-}
-
 inline fn fss_heap_worse(s_a: f32, r_a: i64, s_b: f32, r_b: i64) -> bool {
     if s_a != s_b { return s_a < s_b; }
     return r_a > r_b;

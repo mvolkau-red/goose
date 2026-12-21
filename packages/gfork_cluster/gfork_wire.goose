@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, merkle_log, trace_ir, tcp;
+import std, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, merkle_log, trace_ir, tcp, comptime;
 
 namespace gfork_wire;
 
@@ -312,21 +312,33 @@ fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
     batch.buf.clear();
 }
 
-// Dispatches a pipelined batch of 1..N binary requests in a single buffer!
+// Reusable zero-alloc per-connection binary wire pipeline scratch (`CP-131`).
+root struct WireScratch {
+    val_tmp:   u8[>..]                  = [],
+    lz4_tmp:   u8[>..]                  = [],
+    set_ops:   gfork_kv::KvBatchOp[>..] = [],
+    set_rids:  u32[>..]                 = [],
+    get_koffs: i64[>..]                 = [],
+    get_klens: i64[>..]                 = [],
+    get_rids:  u32[>..]                 = [],
+    mget_ents: i64[>..]                 = [],
+}
+
+// Dispatches a pipelined batch of 1..N binary requests using caller-owned reusable `WireScratch` (`0` alloc/recv!).
 // Coalesces consecutive `OP_SET` frames (up to P64) into zero-copy `kv_batch_commit_view`,
 // and consecutive `OP_GET` frames into 8-lane AMAC `kv_mget_indices`!
 // Returns `(consumed_bytes, close_connection)`.
-fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
-                             rx: const u8[:], tx: u8[>..]&) -> i64, bool {
+fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                  rx: const u8[:], tx: u8[>..]&, sc: WireScratch&) -> i64, bool {
     var pos: i64 = 0;
-    var val_tmp: u8[>..] = [];
-    var lz4_tmp: u8[>..] = [];
-    var set_ops: gfork_kv::KvBatchOp[>..] = [];
-    var set_rids: u32[>..] = [];
-    var get_koffs: i64[>..] = [];
-    var get_klens: i64[>..] = [];
-    var get_rids: u32[>..] = [];
-    var mget_ents: i64[>..] = [];
+    sc.val_tmp.clear();
+    sc.lz4_tmp.clear();
+    sc.set_ops.clear();
+    sc.set_rids.clear();
+    sc.get_koffs.clear();
+    sc.get_klens.clear();
+    sc.get_rids.clear();
+    sc.mget_ents.clear();
     while pos + REQ_HDR_BYTES <= rx.len {
         var ok_magic = false;
         var op: u8 = 0;
@@ -348,13 +360,13 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             _ => {},
         };
         if !ok_magic {
-            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
-            flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
             return pos, true;
         }
         if klen < 0 || vlen < 0 || klen > MAX_WIRE_KEY || vlen > MAX_WIRE_VAL {
-            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
-            flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
             encode_resp(ST_ERR, req_id, kv.global_lsn, "FRAME_TOO_LARGE", tx);
             return pos, true;
         }
@@ -367,19 +379,19 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
         let is_lz4 = (fl & WIRE_FLAG_LZ4) != 0;
         pos += need;
         if is_lz4 {
-            if !wire_decompress_lz4(rx[voff..vend], lz4_tmp) {
-                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
-                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+            if !wire_decompress_lz4(rx[voff..vend], sc.lz4_tmp) {
+                flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+                flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_LZ4", tx);
                 return pos, true;
             }
             if op == OP_SET {
-                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
-                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+                flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+                flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 if wire_is_reserved_key(key) {
                     encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
                 } else {
-                    let lsn_s, ok_s = gfork_kv::kv_put(kv, core, dev, s, key, lz4_tmp[..]);
+                    let lsn_s, ok_s = gfork_kv::kv_put(kv, core, dev, s, key, sc.lz4_tmp[..]);
                     if ok_s { encode_resp(ST_OK, req_id, lsn_s, "", tx); }
                     else { encode_resp(ST_ERR, req_id, kv.global_lsn, "PUT_FAILED", tx); }
                 }
@@ -388,51 +400,51 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
         }
         if op == OP_SET {
             if wire_is_reserved_key(key) {
-                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
-                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+                flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+                flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
                 continue;
             }
-            if get_koffs.len > 0 {
-                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+            if sc.get_koffs.len > 0 {
+                flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
             }
-            if set_ops.len >= gfork_core::WORKER_RING_CAP {
-                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+            if sc.set_ops.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
             }
-            set_ops.push(gfork_kv::KvBatchOp { is_del: false, key_off: koff, key_len: klen, val_off: voff, val_len: vlen });
-            set_rids.push(req_id);
+            sc.set_ops.push(gfork_kv::KvBatchOp { is_del: false, key_off: koff, key_len: klen, val_off: voff, val_len: vlen });
+            sc.set_rids.push(req_id);
             continue;
         }
-        if set_ops.len > 0 {
-            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+        if sc.set_ops.len > 0 {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
         }
-        let val = if is_lz4 { lz4_tmp[..] } else { rx[voff..vend] };
+        let val = if is_lz4 { sc.lz4_tmp[..] } else { rx[voff..vend] };
         if op == OP_GET {
             if wire_is_reserved_key(key) {
-                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+                flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
                 continue;
             }
-            if get_koffs.len >= gfork_core::WORKER_RING_CAP {
-                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+            if sc.get_koffs.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
             }
-            get_koffs.push(koff);
-            get_klens.push(klen);
-            get_rids.push(req_id);
+            sc.get_koffs.push(koff);
+            sc.get_klens.push(klen);
+            sc.get_rids.push(req_id);
             continue;
         }
-        if get_koffs.len > 0 {
-            flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+        if sc.get_koffs.len > 0 {
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
         }
         if op == OP_PING {
             encode_resp(ST_OK, req_id, kv.global_lsn, "PONG", tx);
         } else if op == OP_LSN {
             encode_resp(ST_OK, req_id, kv.global_lsn, "", tx);
         } else if op == OP_INFO {
-            val_tmp.clear();
-            format(val_tmp, "lsn=", kv.global_lsn, " keys=", kv.ents.len,
+            sc.val_tmp.clear();
+            format(sc.val_tmp, "lsn=", kv.global_lsn, " keys=", kv.ents.len,
                    " shards=", kv.cfg.n_shards, " arena=", kv.arena.len);
-            encode_resp(ST_OK, req_id, kv.global_lsn, val_tmp[..], tx);
+            encode_resp(ST_OK, req_id, kv.global_lsn, sc.val_tmp[..], tx);
         } else if op == OP_AUTH {
             encode_resp(ST_OK, req_id, kv.global_lsn, "OK", tx);
         } else if op == OP_DEL {
@@ -448,15 +460,15 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
                 continue;
             }
-            val_tmp.clear();
-            let found, io_ok = gfork_kv::kv_get(kv, core, dev, s, key, val_tmp);
+            sc.val_tmp.clear();
+            let found, io_ok = gfork_kv::kv_get(kv, core, dev, s, key, sc.val_tmp);
             if !io_ok {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
                 continue;
             }
             var cur: i64 = 0;
             if found {
-                let pv, pok = parse_int(val_tmp[..]);
+                let pv, pok = parse_int(sc.val_tmp[..]);
                 if !pok {
                     encode_resp(ST_ERR, req_id, kv.global_lsn, "NOT_INT", tx);
                     continue;
@@ -482,13 +494,13 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             var hkey: u8[>..] = [];
             hkey.push(0x05);
             gfork_kv::tuple_append_bytes(hkey, key);
-            val_tmp.clear();
-            let hf, hiok = gfork_kv::kv_get(kv, core, dev, s, hkey[..], val_tmp);
+            sc.val_tmp.clear();
+            let hf, hiok = gfork_kv::kv_get(kv, core, dev, s, hkey[..], sc.val_tmp);
             if !hiok {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
                 continue;
             }
-            let prev_seq: u64 = if hf && val_tmp.len == 8 { binary::u64le(val_tmp[..], 0) } else { 0 };
+            let prev_seq: u64 = if hf && sc.val_tmp.len == 8 { binary::u64le(sc.val_tmp[..], 0) } else { 0 };
             if prev_seq == 0xFFFFFFFFFFFFFFFF {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "SEQ_OVERFLOW", tx);
                 continue;
@@ -532,13 +544,13 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
                 var sp = pfx_len;
                 let eseq, ok_s = gfork_kv::tuple_decode_u64(ek, sp);
                 if !ok_s { continue; }
-                val_tmp.clear();
-                let found, iok = gfork_kv::kv_get(kv, core, dev, s, ek, val_tmp);
+                sc.val_tmp.clear();
+                let found, iok = gfork_kv::kv_get(kv, core, dev, s, ek, sc.val_tmp);
                 if !iok { io_err = true; break; }
                 if !found { continue; }
                 binary::write_u64le(body, eseq);
-                binary::write_u32le(body, val_tmp.len as! u32);
-                body.append(val_tmp[..]);
+                binary::write_u32le(body, sc.val_tmp.len as! u32);
+                body.append(sc.val_tmp[..]);
                 written += 1;
             }
             if io_err {
@@ -561,13 +573,13 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             ckey.push(0x06);
             ckey.append(key);
             var cur_slots: u64[64] = [0; 64];
-            val_tmp.clear();
-            let cf, ciok = gfork_kv::kv_get(kv, core, dev, s, ckey[..], val_tmp);
+            sc.val_tmp.clear();
+            let cf, ciok = gfork_kv::kv_get(kv, core, dev, s, ckey[..], sc.val_tmp);
             if !ciok {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
                 continue;
             }
-            if cf && !wire_decode_gcounter(val_tmp[..], cur_slots) {
+            if cf && !wire_decode_gcounter(sc.val_tmp[..], cur_slots) {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_CRDT", tx);
                 continue;
             }
@@ -583,11 +595,11 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             var ckey: u8[>..] = [];
             ckey.push(0x06);
             ckey.append(key);
-            val_tmp.clear();
-            let cf, ciok = gfork_kv::kv_get(kv, core, dev, s, ckey[..], val_tmp);
+            sc.val_tmp.clear();
+            let cf, ciok = gfork_kv::kv_get(kv, core, dev, s, ckey[..], sc.val_tmp);
             if !ciok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
             else if !cf { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
-            else { encode_resp(ST_OK, req_id, kv.global_lsn, val_tmp[..], tx); }
+            else { encode_resp(ST_OK, req_id, kv.global_lsn, sc.val_tmp[..], tx); }
         } else if op == OP_WAL_TAIL {
             // key = (from_lsn: u64le, from_pos: u64le, base_lsn: u64le) [24 bytes]
             if key.len != 24 {
@@ -644,11 +656,11 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
                 continue;
             }
             let take = cur - start_pos;
-            val_tmp.clear();
-            binary::write_u64le(val_tmp, core.wal_archive_base_lsn);
-            binary::write_u64le(val_tmp, start_pos as! u64);
-            if take > 0 { val_tmp.append(core.wal_archive[start_pos..start_pos + take]); }
-            encode_resp(ST_OK, req_id, core.bounds.tail, val_tmp[..], tx);
+            sc.val_tmp.clear();
+            binary::write_u64le(sc.val_tmp, core.wal_archive_base_lsn);
+            binary::write_u64le(sc.val_tmp, start_pos as! u64);
+            if take > 0 { sc.val_tmp.append(core.wal_archive[start_pos..start_pos + take]); }
+            encode_resp(ST_OK, req_id, core.bounds.tail, sc.val_tmp[..], tx);
         } else if op == OP_WATCH_FROM {
             // key = (last_lsn: u64le, table_mask: u64le) [16 bytes] -> returns latest matching LSN & count.
             if key.len != 16 {
@@ -669,9 +681,9 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
                     if n.lsn > max_lsn { max_lsn = n.lsn; }
                 }
             }
-            val_tmp.clear();
-            binary::write_u32le(val_tmp, hits);
-            encode_resp(ST_OK, req_id, max_lsn, val_tmp[..], tx);
+            sc.val_tmp.clear();
+            binary::write_u32le(sc.val_tmp, hits);
+            encode_resp(ST_OK, req_id, max_lsn, sc.val_tmp[..], tx);
         } else if op == OP_VSR_MSG {
             // Zero-copy `VsrMsg` frame verify via `decode_vsr_msg_view` (0 key/val alloc!).
             var vm = gfork_vsr::VsrMsg {};
@@ -693,13 +705,19 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
             encode_resp(ST_ERR, req_id, kv.global_lsn, "UNKNOWN_OP", tx);
         }
     }
-    if set_ops.len > 0 {
-        flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+    if sc.set_ops.len > 0 {
+        flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
     }
-    if get_koffs.len > 0 {
-        flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+    if sc.get_koffs.len > 0 {
+        flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
     }
     return pos, false;
+}
+
+fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                             rx: const u8[:], tx: u8[>..]&) -> i64, bool {
+    var sc = WireScratch {};
+    return dispatch_wire_pipeline_with(kv, core, dev, s, rx, tx, sc);
 }
 
 // Encodes VSR log suffix `(from_op .. r.state.op_no]` for `OP_VSR_SYNC_REQ` response (`[count:u32le][vsr_op_recs...]`).
@@ -897,14 +915,70 @@ fn wire_encode_gcounter(slots: const u64[64]&, out: u8[>..]&) {
 //    Tuple-Backed Hashes & Sorted Sets, Live Pub/Sub Fanout)
 // ============================================================================
 
-pure fn ascii_eq_ci(a: const u8[:], upper_lit: const u8[:]) -> bool {
-    if a.len != upper_lit.len { return false; }
-    for i in 0..a.len {
-        let c = a[i];
-        let u = if c >= 'a' && c <= 'z' { c - 32 } else { c };
-        if u != upper_lit[i] { return false; }
-    }
-    return true;
+// Tier-0 SWAR `swar_pack_ci_u64` O(1) RESP command & `SET` option dispatch (`CP-131` + `CP-215`:
+// 1 branchless 8-byte lowercase pack + 1 `match`, 0 linear `ascii_eq_ci` chains, 0 comptime overhead!).
+pure fn resp_cmd_id(cmd: const u8[:]) -> i64 {
+    if cmd.len < 3 || cmd.len > 8 { return -1; }
+    let n = cmd.len;
+    return match swar_pack_ci_u64(cmd) {
+        0x0000000000746573 => if n == 3 { 0 } else { -1 },  // "set"
+        0x0000006F6C6C6568 => if n == 5 { 1 } else { -1 },  // "hello"
+        0x0000746E65696C63 => if n == 6 { 2 } else { -1 },  // "client"
+        0x00000000676E6970 => if n == 4 { 3 } else { -1 },  // "ping"
+        0x000000006F666E69 => if n == 4 { 4 } else { -1 },  // "info"
+        0x0000000068747561 => if n == 4 { 5 } else { -1 },  // "auth"
+        0x0000000000746567 => if n == 3 { 6 } else { -1 },  // "get"
+        0x00000000006C7474 => if n == 3 { 7 } else { -1 },  // "ttl"
+        0x000000006C747470 => if n == 4 { 8 } else { -1 },  // "pttl"
+        0x0000657269707865 => if n == 6 { 9 } else { -1 },  // "expire"
+        0x0065726970786570 => if n == 7 { 10 } else { -1 }, // "pexpire"
+        0x000000006E616373 => if n == 4 { 11 } else { -1 }, // "scan"
+        0x0000000074657368 => if n == 4 { 12 } else { -1 }, // "hset"
+        0x0000000074656768 => if n == 4 { 13 } else { -1 }, // "hget"
+        0x000000006C656468 => if n == 4 { 14 } else { -1 }, // "hdel"
+        0x006C6C6174656768 => if n == 7 { 15 } else { -1 }, // "hgetall"
+        0x000000006464617A => if n == 4 { 16 } else { -1 }, // "zadd"
+        0x000065726F63737A => if n == 6 { 17 } else { -1 }, // "zscore"
+        0x000000006D65727A => if n == 4 { 18 } else { -1 }, // "zrem"
+        0x000065676E61727A => if n == 6 { 19 } else { -1 }, // "zrange"
+        0x00000000006C6564 => if n == 3 { 20 } else { -1 }, // "del"
+        0x0000737473697865 => if n == 6 { 21 } else { -1 }, // "exists"
+        0x000000007465676D => if n == 4 { 22 } else { -1 }, // "mget"
+        0x0000000072636E69 => if n == 4 { 23 } else { -1 }, // "incr"
+        0x006873696C627570 => if n == 7 { 24 } else { -1 }, // "publish"
+        0x0000000074697571 => if n == 4 { 25 } else { -1 }, // "quit"
+        _ => -1,
+    };
+}
+
+pure fn resp_set_opt_id(opt: const u8[:]) -> i64 {
+    if opt.len != 2 { return -1; }
+    return match swar_pack_ci_u64(opt) {
+        0x7865 => 0, // "ex"
+        0x7870 => 1, // "px"
+        0x786E => 2, // "nx"
+        0x7878 => 3, // "xx"
+        _ => -1,
+    };
+}
+
+// Reusable zero-alloc per-connection RESP2/RESP3 scratch (`CP-131`).
+root struct RespScratch {
+    aoff:      i64[>..]                 = [],
+    alen:      i64[>..]                 = [],
+    val_tmp:   u8[>..]                  = [],
+    key_tmp:   u8[>..]                  = [],
+    key_tmp2:  u8[>..]                  = [],
+    mget_ents: i64[>..]                 = [],
+    set_ops:   gfork_kv::KvBatchOp[>..] = [],
+    set_rids:  u32[>..]                 = [],
+    matched:   i64[>..]                 = [],
+    h_ents:    i64[>..]                 = [],
+    body:      u8[>..]                  = [],
+    fld_buf:   u8[>..]                  = [],
+    parsed_sc: f64[>..]                 = [],
+    z_ents:    i64[>..]                 = [],
+    mem_buf:   u8[>..]                  = [],
 }
 
 fn resp_find_crlf(buf: const u8[:], start: i64) -> i64 {
@@ -1133,542 +1207,587 @@ fn parse_resp_frame(rx: const u8[:], pos: i64&, arg_offs: i64[>..]&, arg_lens: i
     return RESP_OK;
 }
 
-// Full Valkey-compatible RESP2/RESP3 pipeline dispatcher with per-connection `resp_ver` (`2` or `3`),
-// `HELLO 2/3`, `CLIENT SETINFO`, `SET EX/PX/NX/XX`, `TTL`/`PTTL`/`EXPIRE`, `SCAN`, Tuple-backed
-// `HSET`/`HGET`/`HDEL`/`HGETALL` & `ZADD`/`ZREM`/`ZSCORE`/`ZRANGE`, and `PubSubHub` fanout hooks!
-fn dispatch_resp_pipeline_ver<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
-                                 rx: const u8[:], resp_ver: i64&, now_ms: i64,
-                                 tx: u8[>..]&, stop_on_pubsub: bool = false) -> i64, bool {
+// Full Valkey-compatible RESP2/RESP3 pipeline dispatcher with reusable `RespScratch` (`0` alloc/recv!)
+// and Tier-0 SWAR `swar_pack_ci_u64` command & option dispatch (`CP-131` + `CP-215`).
+fn dispatch_resp_pipeline_ver_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                      rx: const u8[:], resp_ver: i64&, now_ms: i64,
+                                      tx: u8[>..]&, sc: RespScratch&, stop_on_pubsub: bool = false) -> i64, bool {
     var pos: i64 = 0;
-    var aoff: i64[>..] = [];
-    var alen: i64[>..] = [];
-    var val_tmp: u8[>..] = [];
-    var key_tmp: u8[>..] = [];
-    var key_tmp2: u8[>..] = [];
-    var mget_ents: i64[>..] = [];
-    var set_ops: gfork_kv::KvBatchOp[>..] = [];
-    var set_rids: u32[>..] = [];
+    sc.aoff.clear(); sc.alen.clear(); sc.val_tmp.clear(); sc.key_tmp.clear(); sc.key_tmp2.clear();
+    sc.mget_ents.clear(); sc.set_ops.clear(); sc.set_rids.clear();
     while pos < rx.len {
         var next_pos = pos;
-        let pst = parse_resp_frame(rx, next_pos, aoff, alen);
+        let pst = parse_resp_frame(rx, next_pos, sc.aoff, sc.alen);
         if pst == RESP_INCOMPLETE { break; }
         if pst == RESP_INVALID {
-            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, true, tx);
             tx.append("-ERR protocol\r\n");
             return pos, true;
         }
-        let cmd = rx[aoff[0]..aoff[0] + alen[0]];
+        let cmd = rx[sc.aoff[0]..sc.aoff[0] + sc.alen[0]];
+        let cid = resp_cmd_id(cmd);
+        let is_sub = cid < 0 && cmd.len == 9 && eq_ignore_ascii_case(cmd, "SUBSCRIBE");
+        let is_unsub = cid < 0 && cmd.len == 11 && eq_ignore_ascii_case(cmd, "UNSUBSCRIBE");
         // When invoked by `gfork_node` (`stop_on_pubsub == true`), yield cleanly BEFORE any Pub/Sub
         // frame so pipelined `SET ...` + `SUBSCRIBE`/`PUBLISH` routes to live `PubSubHub`!
-        if stop_on_pubsub && (ascii_eq_ci(cmd, "SUBSCRIBE") || ascii_eq_ci(cmd, "UNSUBSCRIBE") || ascii_eq_ci(cmd, "PUBLISH")) {
-            if set_ops.len > 0 { flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx); }
+        if stop_on_pubsub && (is_sub || is_unsub || cid == 24) {
+            if sc.set_ops.len > 0 { flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, true, tx); }
             return pos, false;
         }
         pos = next_pos;
         // Plain 3-arg `SET k v` stays on the zero-copy P64 batch coalescing fast path!
-        if ascii_eq_ci(cmd, "SET") && aoff.len == 3 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
+        if cid == 0 && sc.aoff.len == 3 {
+            let k = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
             if wire_is_reserved_key(k) {
-                if set_ops.len > 0 { flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx); }
+                if sc.set_ops.len > 0 { flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, true, tx); }
                 tx.append("-ERR reserved key prefix\r\n");
                 continue;
             }
-            if set_ops.len >= gfork_core::WORKER_RING_CAP {
-                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
+            if sc.set_ops.len >= gfork_core::WORKER_RING_CAP {
+                flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, true, tx);
             }
-            set_ops.push(gfork_kv::KvBatchOp {
-                is_del: false, key_off: aoff[1], key_len: alen[1], val_off: aoff[2], val_len: alen[2],
+            sc.set_ops.push(gfork_kv::KvBatchOp {
+                is_del: false, key_off: sc.aoff[1], key_len: sc.alen[1], val_off: sc.aoff[2], val_len: sc.alen[2],
             });
             continue;
         }
-        if set_ops.len > 0 {
-            flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
+        if sc.set_ops.len > 0 {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, true, tx);
         }
-        if ascii_eq_ci(cmd, "SET") && aoff.len > 3 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
-            if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
-            let v = rx[aoff[2]..aoff[2] + alen[2]];
-            var ttl_ms: i64 = -1;
-            var only_nx = false;
-            var only_xx = false;
-            var bad_opt = false;
-            var ai: i64 = 3;
-            while ai < aoff.len {
-                let opt = rx[aoff[ai]..aoff[ai] + alen[ai]];
-                if ascii_eq_ci(opt, "EX") && ai + 1 < aoff.len {
-                    let sec, ok_i = parse_int(rx[aoff[ai + 1]..aoff[ai + 1] + alen[ai + 1]]);
-                    if !ok_i || sec <= 0 || sec > MAX_TTL_SEC { bad_opt = true; break; }
-                    ttl_ms = sec * 1000;
-                    ai += 2;
-                } else if ascii_eq_ci(opt, "PX") && ai + 1 < aoff.len {
-                    let ms, ok_i = parse_int(rx[aoff[ai + 1]..aoff[ai + 1] + alen[ai + 1]]);
-                    if !ok_i || ms <= 0 || ms > MAX_TTL_MS { bad_opt = true; break; }
-                    ttl_ms = ms;
-                    ai += 2;
-                } else if ascii_eq_ci(opt, "NX") {
-                    only_nx = true;
-                    ai += 1;
-                } else if ascii_eq_ci(opt, "XX") {
-                    only_xx = true;
-                    ai += 1;
-                } else {
-                    bad_opt = true;
-                    break;
-                }
-            }
-            if bad_opt || (only_nx && only_xx) {
-                tx.append("-ERR syntax error\r\n");
-                continue;
-            }
-            let safe_now_ms = if now_ms < 0 { 0 } else if now_ms > I64_MAX / time::NS_PER_MS { I64_MAX / time::NS_PER_MS } else { now_ms };
-            let now_ns = safe_now_ms * time::NS_PER_MS;
-            let _ = gfork_kv::kv_expire_due(kv, now_ns);
-            let exists = gfork_kv::kv_exists(kv, k);
-            if (only_nx && exists) || (only_xx && !exists) {
-                resp_write_null(tx, resp_ver);
-                continue;
-            }
-            var ok_w = false;
-            if ttl_ms > 0 {
-                let delta_ns = ttl_ms * time::NS_PER_MS;
-                if now_ns > I64_MAX - delta_ns {
-                    tx.append("-ERR invalid expire time\r\n");
-                    continue;
-                }
-                let _, ok_t = gfork_kv::kv_put_ttl(kv, core, dev, s, k, v, now_ns + delta_ns);
-                ok_w = ok_t;
-            } else {
-                let _, ok_p = gfork_kv::kv_put(kv, core, dev, s, k, v);
-                ok_w = ok_p;
-            }
-            tx.append(if ok_w { "+OK\r\n" } else { "-ERR write\r\n" });
-        } else if ascii_eq_ci(cmd, "HELLO") {
-            var target_v: i64 = resp_ver;
-            if aoff.len >= 2 {
-                let pv, ok_v = parse_int(rx[aoff[1]..aoff[1] + alen[1]]);
-                if !ok_v || (pv != 2 && pv != 3) {
-                    tx.append("-NOPROTO unsupported protocol version\r\n");
-                    continue;
-                }
-                target_v = pv;
-            }
-            resp_ver = target_v;
-            if resp_ver >= 3 { tx.append("%7\r\n"); } else { tx.append("*14\r\n"); }
-            resp_write_bulk(tx, "server"); resp_write_bulk(tx, "gfork");
-            resp_write_bulk(tx, "version"); resp_write_bulk(tx, "1.0.0");
-            resp_write_bulk(tx, "proto"); format(tx, ":", resp_ver, "\r\n");
-            resp_write_bulk(tx, "id"); tx.append(":1\r\n");
-            resp_write_bulk(tx, "mode"); resp_write_bulk(tx, "standalone");
-            resp_write_bulk(tx, "role"); resp_write_bulk(tx, "master");
-            resp_write_bulk(tx, "modules"); tx.append("*0\r\n");
-        } else if ascii_eq_ci(cmd, "CLIENT") {
-            if aoff.len >= 2 && ascii_eq_ci(rx[aoff[1]..aoff[1] + alen[1]], "ID") {
-                tx.append(":1\r\n");
-            } else {
-                tx.append("+OK\r\n");
-            }
-        } else if ascii_eq_ci(cmd, "PING") {
-            if aoff.len >= 2 { resp_write_bulk(tx, rx[aoff[1]..aoff[1] + alen[1]]); }
-            else { tx.append("+PONG\r\n"); }
-        } else if ascii_eq_ci(cmd, "INFO") {
-            val_tmp.clear();
-            format(val_tmp, "lsn:", kv.global_lsn, "\r\nkeys:", kv.ents.len,
-                   "\r\nshards:", kv.cfg.n_shards, "\r\narena_bytes:", kv.arena.len,
-                   "\r\nevictions:", kv.evictions, "\r\n");
-            resp_write_bulk(tx, val_tmp[..]);
-        } else if ascii_eq_ci(cmd, "AUTH") {
-            if aoff.len < 2 { tx.append("-ERR wrong number of arguments\r\n"); }
-            else { tx.append("+OK\r\n"); }
-        } else if ascii_eq_ci(cmd, "GET") && aoff.len >= 2 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
-            if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
-            let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
-            let view, vhit = gfork_kv::kv_get_view(kv, k);
-            if vhit {
-                resp_write_bulk(tx, view);
-            } else {
-                val_tmp.clear();
-                let found, ok = gfork_kv::kv_get(kv, core, dev, s, k, val_tmp);
-                if !ok { tx.append("-ERR io\r\n"); }
-                else if !found { resp_write_null(tx, resp_ver); }
-                else { resp_write_bulk(tx, val_tmp[..]); }
-            }
-        } else if (ascii_eq_ci(cmd, "TTL") || ascii_eq_ci(cmd, "PTTL")) && aoff.len >= 2 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
-            if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
-            let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
-            let rem = gfork_kv::kv_ttl_remaining_ms(kv, k);
-            if rem < 0 {
-                format(tx, ":", rem, "\r\n");
-            } else if ascii_eq_ci(cmd, "TTL") {
-                format(tx, ":", (rem + 999) / 1000, "\r\n");
-            } else {
-                format(tx, ":", rem, "\r\n");
-            }
-        } else if (ascii_eq_ci(cmd, "EXPIRE") || ascii_eq_ci(cmd, "PEXPIRE")) && aoff.len >= 3 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
-            if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
-            let tv, ok_i = parse_int(rx[aoff[2]..aoff[2] + alen[2]]);
-            if !ok_i {
-                tx.append("-ERR value is not an integer\r\n");
-                continue;
-            }
-            val_tmp.clear();
-            let found, gok = gfork_kv::kv_get(kv, core, dev, s, k, val_tmp);
-            if !gok { tx.append("-ERR io\r\n"); }
-            else if !found { tx.append(":0\r\n"); }
-            else if tv <= 0 {
-                let _, dok = gfork_kv::kv_del(kv, core, dev, s, k);
-                tx.append(if dok { ":1\r\n" } else { "-ERR io\r\n" });
-            } else {
-                let is_ex = ascii_eq_ci(cmd, "EXPIRE");
-                if (is_ex && tv > MAX_TTL_SEC) || (!is_ex && tv > MAX_TTL_MS) {
-                    tx.append("-ERR invalid expire time\r\n");
-                    continue;
-                }
-                let delta_ns = (if is_ex { tv * 1000 } else { tv }) * time::NS_PER_MS;
-                let safe_now_ms = if now_ms < 0 { 0 } else if now_ms > I64_MAX / time::NS_PER_MS { I64_MAX / time::NS_PER_MS } else { now_ms };
-                let now_ns = safe_now_ms * time::NS_PER_MS;
-                if now_ns > I64_MAX - delta_ns {
-                    tx.append("-ERR invalid expire time\r\n");
-                    continue;
-                }
-                let _, pok = gfork_kv::kv_put_ttl(kv, core, dev, s, k, val_tmp[..], now_ns + delta_ns);
-                tx.append(if pok { ":1\r\n" } else { "-ERR io\r\n" });
-            }
-        } else if ascii_eq_ci(cmd, "SCAN") && aoff.len >= 2 {
-            let cur_i, ok_cur = parse_int(rx[aoff[1]..aoff[1] + alen[1]]);
-            if !ok_cur || cur_i < 0 {
-                tx.append("-ERR invalid cursor\r\n");
-                continue;
-            }
-            var match_pat = rx[0..0];
-            var count: i64 = 10;
-            var ai: i64 = 2;
-            while ai + 1 < aoff.len {
-                let opt = rx[aoff[ai]..aoff[ai] + alen[ai]];
-                if ascii_eq_ci(opt, "MATCH") {
-                    match_pat = rx[aoff[ai + 1]..aoff[ai + 1] + alen[ai + 1]];
-                } else if ascii_eq_ci(opt, "COUNT") {
-                    let c, ok_c = parse_int(rx[aoff[ai + 1]..aoff[ai + 1] + alen[ai + 1]]);
-                    if ok_c && c > 0 { count = min(1024, c); }
-                }
-                ai += 2;
-            }
-            let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
-            var matched: i64[>..] = [];
-            var ei = cur_i;
-            while ei < kv.ents.len && matched.len < count {
-                let e = kv.ents[ei];
-                if !e.tomb && !gfork_kv::kv_is_expired(kv, e) && e.prep_tx == 0 {
-                    let ek = gfork_kv::entry_key(kv, ei);
-                    // Hide internal Tuple/Stream/CRDT subspace keys (`0x01..0x06`) from plain user `SCAN`!
-                    if !wire_is_reserved_key(ek) &&
-                       (match_pat.len == 0 || resp_glob_match(match_pat, ek)) {
-                        matched.push(ei);
-                    }
-                }
-                ei += 1;
-            }
-            let next_cur = if ei < kv.ents.len { str(ei) } else { str("0") };
-            tx.append("*2\r\n");
-            resp_write_bulk(tx, next_cur[..]);
-            format(tx, "*", matched.len, "\r\n");
-            for mi in matched { resp_write_bulk(tx, gfork_kv::entry_key(kv, mi)); }
-        } else if ascii_eq_ci(cmd, "HSET") && aoff.len >= 4 && ((aoff.len - 2) % 2 == 0) {
-            let hk = rx[aoff[1]..aoff[1] + alen[1]];
-            var added: i64 = 0;
-            var io_err = false;
-            var ai: i64 = 2;
-            while ai + 1 < aoff.len {
-                let fld = rx[aoff[ai]..aoff[ai] + alen[ai]];
-                let fval = rx[aoff[ai + 1]..aoff[ai + 1] + alen[ai + 1]];
-                resp_hash_key(hk, fld, key_tmp);
-                let existed = gfork_kv::kv_exists(kv, key_tmp[..]);
-                let _, pok = gfork_kv::kv_put(kv, core, dev, s, key_tmp[..], fval);
-                if !pok { io_err = true; break; }
-                if !existed { added += 1; }
-                ai += 2;
-            }
-            if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", added, "\r\n"); }
-        } else if ascii_eq_ci(cmd, "HGET") && aoff.len >= 3 {
-            let hk = rx[aoff[1]..aoff[1] + alen[1]];
-            let fld = rx[aoff[2]..aoff[2] + alen[2]];
-            resp_hash_key(hk, fld, key_tmp);
-            val_tmp.clear();
-            let found, gok = gfork_kv::kv_get(kv, core, dev, s, key_tmp[..], val_tmp);
-            if !gok { tx.append("-ERR io\r\n"); }
-            else if !found { resp_write_null(tx, resp_ver); }
-            else { resp_write_bulk(tx, val_tmp[..]); }
-        } else if ascii_eq_ci(cmd, "HDEL") && aoff.len >= 3 {
-            let hk = rx[aoff[1]..aoff[1] + alen[1]];
-            var removed: i64 = 0;
-            var io_err = false;
-            for ai in 2..aoff.len {
-                let fld = rx[aoff[ai]..aoff[ai] + alen[ai]];
-                resp_hash_key(hk, fld, key_tmp);
-                if gfork_kv::kv_exists(kv, key_tmp[..]) {
-                    let _, dok = gfork_kv::kv_del(kv, core, dev, s, key_tmp[..]);
-                    if !dok { io_err = true; break; }
-                    removed += 1;
-                }
-            }
-            if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", removed, "\r\n"); }
-        } else if ascii_eq_ci(cmd, "HGETALL") && aoff.len >= 2 {
-            if !kv.cfg.ordered { tx.append("-ERR requires --ordered\r\n"); continue; }
-            let hk = rx[aoff[1]..aoff[1] + alen[1]];
-            resp_hash_prefix(hk, key_tmp);
-            let pfx_len = key_tmp.len;
-            gfork_kv::tuple_subspace_end(key_tmp[..], key_tmp2);
-            var h_ents: i64[>..] = [];
-            gfork_kv::kv_scan_range(kv, key_tmp[..], key_tmp2[..], 4096, h_ents);
-            var body: u8[>..] = [];
-            var pairs: i64 = 0;
-            var io_err = false;
-            var fld_buf: u8[>..] = [];
-            for ei in h_ents {
-                let ek = gfork_kv::entry_key(kv, ei);
-                var fp = pfx_len;
-                if !gfork_kv::tuple_decode_bytes(ek, fp, fld_buf) { continue; }
-                val_tmp.clear();
-                let found, gok = gfork_kv::kv_get(kv, core, dev, s, ek, val_tmp);
-                if !gok { io_err = true; break; }
-                if !found { continue; }
-                resp_write_bulk(body, fld_buf[..]);
-                resp_write_bulk(body, val_tmp[..]);
-                pairs += 1;
-            }
-            if io_err {
-                tx.append("-ERR io\r\n");
-            } else {
-                if resp_ver >= 3 { format(tx, "%", pairs, "\r\n"); }
-                else { format(tx, "*", pairs * 2, "\r\n"); }
-                tx.append(body[..]);
-            }
-        } else if ascii_eq_ci(cmd, "ZADD") && aoff.len >= 4 && ((aoff.len - 2) % 2 == 0) {
-            let zk = rx[aoff[1]..aoff[1] + alen[1]];
-            // Pre-validate ALL float scores BEFORE mutating KV (atomic rejection on invalid score!).
-            var parsed_sc: f64[>..] = [];
-            var bad_sc = false;
-            var ai: i64 = 2;
-            while ai + 1 < aoff.len {
-                let sc, ok_sc = resp_parse_f64(rx[aoff[ai]..aoff[ai] + alen[ai]]);
-                if !ok_sc { bad_sc = true; break; }
-                parsed_sc.push(sc);
-                ai += 2;
-            }
-            if bad_sc {
-                tx.append("-ERR value is not a valid float\r\n");
-                continue;
-            }
-            var added: i64 = 0;
-            var io_err = false;
-            for pi in 0..parsed_sc.len {
-                let sc = parsed_sc[pi];
-                let mi = 2 + pi * 2 + 1;
-                let mem = rx[aoff[mi]..aoff[mi] + alen[mi]];
-                resp_zset_rev_key(zk, mem, key_tmp);
-                val_tmp.clear();
-                let prev_f, pgok = gfork_kv::kv_get(kv, core, dev, s, key_tmp[..], val_tmp);
-                if !pgok { io_err = true; break; }
-                var batch = gfork_kv::KvBatch {};
-                if prev_f && val_tmp.len == 8 {
-                    let old_sc = binary::f64_of_bits(binary::u64le(val_tmp[..], 0));
-                    resp_zset_fwd_key(zk, old_sc, mem, key_tmp2);
-                    gfork_kv::batch_del(batch, key_tmp2[..]);
-                } else {
-                    added += 1;
-                }
-                resp_zset_fwd_key(zk, sc, mem, key_tmp2);
-                var sb: u8[8] = [0; 8];
-                binary::put_u64le(sb[..], 0, binary::bits_of_f64(sc));
-                gfork_kv::batch_put(batch, key_tmp2[..], "");
-                gfork_kv::batch_put(batch, key_tmp[..], sb[..]);
-                let _, bok = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
-                if !bok { io_err = true; break; }
-            }
-            if io_err { tx.append("-ERR io\r\n"); }
-            else { format(tx, ":", added, "\r\n"); }
-        } else if ascii_eq_ci(cmd, "ZSCORE") && aoff.len >= 3 {
-            let zk = rx[aoff[1]..aoff[1] + alen[1]];
-            let mem = rx[aoff[2]..aoff[2] + alen[2]];
-            resp_zset_rev_key(zk, mem, key_tmp);
-            val_tmp.clear();
-            let found, gok = gfork_kv::kv_get(kv, core, dev, s, key_tmp[..], val_tmp);
-            if !gok { tx.append("-ERR io\r\n"); }
-            else if !found || val_tmp.len != 8 { resp_write_null(tx, resp_ver); }
-            else {
-                let sc = binary::f64_of_bits(binary::u64le(val_tmp[..], 0));
-                let ss = str(sc);
-                resp_write_bulk(tx, ss[..]);
-            }
-        } else if ascii_eq_ci(cmd, "ZREM") && aoff.len >= 3 {
-            let zk = rx[aoff[1]..aoff[1] + alen[1]];
-            var removed: i64 = 0;
-            var io_err = false;
-            for ai in 2..aoff.len {
-                let mem = rx[aoff[ai]..aoff[ai] + alen[ai]];
-                resp_zset_rev_key(zk, mem, key_tmp);
-                val_tmp.clear();
-                let found, gok = gfork_kv::kv_get(kv, core, dev, s, key_tmp[..], val_tmp);
-                if !gok { io_err = true; break; }
-                if found && val_tmp.len == 8 {
-                    let old_sc = binary::f64_of_bits(binary::u64le(val_tmp[..], 0));
-                    resp_zset_fwd_key(zk, old_sc, mem, key_tmp2);
-                    var batch = gfork_kv::KvBatch {};
-                    gfork_kv::batch_del(batch, key_tmp2[..]);
-                    gfork_kv::batch_del(batch, key_tmp[..]);
-                    let _, bok = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
-                    if !bok { io_err = true; break; }
-                    removed += 1;
-                }
-            }
-            if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", removed, "\r\n"); }
-        } else if ascii_eq_ci(cmd, "ZRANGE") && aoff.len >= 4 {
-            if !kv.cfg.ordered { tx.append("-ERR requires --ordered\r\n"); continue; }
-            let zk = rx[aoff[1]..aoff[1] + alen[1]];
-            let start_i, ok_s = parse_int(rx[aoff[2]..aoff[2] + alen[2]]);
-            let stop_i, ok_e = parse_int(rx[aoff[3]..aoff[3] + alen[3]]);
-            if !ok_s || !ok_e {
-                tx.append("-ERR value is not an integer\r\n");
-                continue;
-            }
-            var with_scores = false;
-            if aoff.len >= 5 && ascii_eq_ci(rx[aoff[4]..aoff[4] + alen[4]], "WITHSCORES") {
-                with_scores = true;
-            }
-            resp_zset_fwd_prefix(zk, key_tmp);
-            let pfx_len = key_tmp.len;
-            gfork_kv::tuple_subspace_end(key_tmp[..], key_tmp2);
-            var z_ents: i64[>..] = [];
-            gfork_kv::kv_scan_range(kv, key_tmp[..], key_tmp2[..], 4096, z_ents);
-            let total = z_ents.len;
-            var s0 = if start_i < 0 { total + start_i } else { start_i };
-            var e0 = if stop_i < 0 { total + stop_i } else { stop_i };
-            if s0 < 0 { s0 = 0; }
-            if e0 >= total { e0 = total - 1; }
-            if total == 0 || s0 > e0 || s0 >= total {
-                tx.append("*0\r\n");
-            } else {
-                let cnt = e0 - s0 + 1;
-                format(tx, "*", if with_scores { cnt * 2 } else { cnt }, "\r\n");
-                var mem_buf: u8[>..] = [];
-                for idx in s0..e0 + 1 {
-                    let ek = gfork_kv::entry_key(kv, z_ents[idx]);
-                    var dp = pfx_len;
-                    let sc, ok1 = gfork_kv::tuple_decode_f64(ek, dp);
-                    let ok2 = ok1 && gfork_kv::tuple_decode_bytes(ek, dp, mem_buf);
-                    if !ok2 {
-                        resp_write_bulk(tx, "");
-                        if with_scores { resp_write_bulk(tx, "0"); }
-                    } else {
-                        resp_write_bulk(tx, mem_buf[..]);
-                        if with_scores {
-                            let ss = str(sc);
-                            resp_write_bulk(tx, ss[..]);
-                        }
-                    }
-                }
-            }
-        } else if ascii_eq_ci(cmd, "DEL") && aoff.len >= 2 {
-            var removed: i64 = 0;
-            var io_err = false;
-            var res_err = false;
-            for i in 1..aoff.len {
-                let k = rx[aoff[i]..aoff[i] + alen[i]];
-                if wire_is_reserved_key(k) { res_err = true; break; }
-                if gfork_kv::kv_exists(kv, k) {
-                    let _, ok = gfork_kv::kv_del(kv, core, dev, s, k);
-                    if !ok { io_err = true; break; }
-                    removed += 1;
-                }
-            }
-            if res_err { tx.append("-ERR reserved key prefix\r\n"); }
-            else if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", removed, "\r\n"); }
-        } else if ascii_eq_ci(cmd, "EXISTS") && aoff.len >= 2 {
-            let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
-            var cnt: i64 = 0;
-            for i in 1..aoff.len {
-                let k = rx[aoff[i]..aoff[i] + alen[i]];
-                if !wire_is_reserved_key(k) && gfork_kv::kv_exists(kv, k) { cnt += 1; }
-            }
-            format(tx, ":", cnt, "\r\n");
-        } else if ascii_eq_ci(cmd, "MGET") && aoff.len >= 2 {
-            let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
-            let n = aoff.len - 1;
-            gfork_kv::kv_mget_indices(kv, rx, aoff[1..], alen[1..], mget_ents);
-            var body: u8[>..] = [];
-            var io_err = false;
-            for i in 0..n {
-                let k = rx[aoff[1 + i]..aoff[1 + i] + alen[1 + i]];
-                let ei = if wire_is_reserved_key(k) { -1 } else { mget_ents[i] };
-                if ei < 0 {
-                    resp_write_null(body, resp_ver);
-                } else if !kv.ents[ei].is_cold {
-                    resp_write_bulk(body, gfork_kv::entry_val(kv, ei));
-                } else {
-                    val_tmp.clear();
-                    let found, ok = gfork_kv::kv_get(kv, core, dev, s, k, val_tmp);
-                    if !ok { io_err = true; break; }
-                    if found { resp_write_bulk(body, val_tmp[..]); } else { resp_write_null(body, resp_ver); }
-                }
-            }
-            if io_err {
-                tx.append("-ERR io\r\n");
-            } else {
-                format(tx, "*", n, "\r\n");
-                tx.append(body[..]);
-            }
-        } else if ascii_eq_ci(cmd, "INCR") && aoff.len >= 2 {
-            let k = rx[aoff[1]..aoff[1] + alen[1]];
-            if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
-            val_tmp.clear();
-            let found, io_ok = gfork_kv::kv_get(kv, core, dev, s, k, val_tmp);
-            if !io_ok {
-                tx.append("-ERR io\r\n");
-                continue;
-            }
-            var cur: i64 = 0;
-            if found {
-                let pv, pok = parse_int(val_tmp[..]);
-                if !pok {
-                    tx.append("-ERR value is not an integer\r\n");
-                    continue;
-                }
-                cur = pv;
-            }
-            if cur == I64_MAX {
-                tx.append("-ERR integer overflow\r\n");
-                continue;
-            }
-            cur += 1;
-            let ns = str(cur);
-            let _, ok = gfork_kv::kv_put(kv, core, dev, s, k, ns[..]);
-            if ok { format(tx, ":", cur, "\r\n"); } else { tx.append("-ERR incr\r\n"); }
-        } else if ascii_eq_ci(cmd, "PUBLISH") && aoff.len >= 3 {
-            // Standalone pipeline has no `PubSubHub` subscribers (never corrupts KV with `kv_put`!).
-            tx.append(":0\r\n");
-        } else if ascii_eq_ci(cmd, "SUBSCRIBE") && aoff.len >= 2 {
-            let ch = rx[aoff[1]..aoff[1] + alen[1]];
+        if is_sub && sc.aoff.len >= 2 {
+            let ch = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
             tx.append("*3\r\n$9\r\nsubscribe\r\n");
             resp_write_bulk(tx, ch);
             tx.append(":1\r\n");
-        } else if ascii_eq_ci(cmd, "UNSUBSCRIBE") {
-            let ch = if aoff.len >= 2 { rx[aoff[1]..aoff[1] + alen[1]] } else { rx[0..0] };
+            continue;
+        }
+        if is_unsub {
+            let ch = if sc.aoff.len >= 2 { rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]] } else { rx[0..0] };
             tx.append("*3\r\n$11\r\nunsubscribe\r\n");
             resp_write_bulk(tx, ch);
             tx.append(":0\r\n");
-        } else if ascii_eq_ci(cmd, "QUIT") {
-            tx.append("+OK\r\n");
-            return pos, true;
-        } else {
-            tx.append("-ERR unknown command\r\n");
+            continue;
         }
+        match cid {
+            0 => { // SET (>3 args)
+                if sc.aoff.len <= 3 { tx.append("-ERR unknown command\r\n"); continue; }
+                let k = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
+                let v = rx[sc.aoff[2]..sc.aoff[2] + sc.alen[2]];
+                var ttl_ms: i64 = -1;
+                var only_nx = false;
+                var only_xx = false;
+                var bad_opt = false;
+                var ai: i64 = 3;
+                while ai < sc.aoff.len {
+                    let opt = rx[sc.aoff[ai]..sc.aoff[ai] + sc.alen[ai]];
+                    match resp_set_opt_id(opt) {
+                        0 => { // EX
+                            if ai + 1 >= sc.aoff.len { bad_opt = true; break; }
+                            let sec, ok_i = parse_int(rx[sc.aoff[ai + 1]..sc.aoff[ai + 1] + sc.alen[ai + 1]]);
+                            if !ok_i || sec <= 0 || sec > MAX_TTL_SEC { bad_opt = true; break; }
+                            ttl_ms = sec * 1000;
+                            ai += 2;
+                        },
+                        1 => { // PX
+                            if ai + 1 >= sc.aoff.len { bad_opt = true; break; }
+                            let ms, ok_i = parse_int(rx[sc.aoff[ai + 1]..sc.aoff[ai + 1] + sc.alen[ai + 1]]);
+                            if !ok_i || ms <= 0 || ms > MAX_TTL_MS { bad_opt = true; break; }
+                            ttl_ms = ms;
+                            ai += 2;
+                        },
+                        2 => { only_nx = true; ai += 1; }, // NX
+                        3 => { only_xx = true; ai += 1; }, // XX
+                        _ => { bad_opt = true; break; },
+                    };
+                }
+                if bad_opt || (only_nx && only_xx) {
+                    tx.append("-ERR syntax error\r\n");
+                    continue;
+                }
+                let safe_now_ms = if now_ms < 0 { 0 } else if now_ms > I64_MAX / time::NS_PER_MS { I64_MAX / time::NS_PER_MS } else { now_ms };
+                let now_ns = safe_now_ms * time::NS_PER_MS;
+                let _ = gfork_kv::kv_expire_due(kv, now_ns);
+                let exists = gfork_kv::kv_exists(kv, k);
+                if (only_nx && exists) || (only_xx && !exists) {
+                    resp_write_null(tx, resp_ver);
+                    continue;
+                }
+                var ok_w = false;
+                if ttl_ms > 0 {
+                    let delta_ns = ttl_ms * time::NS_PER_MS;
+                    if now_ns > I64_MAX - delta_ns {
+                        tx.append("-ERR invalid expire time\r\n");
+                        continue;
+                    }
+                    let _, ok_t = gfork_kv::kv_put_ttl(kv, core, dev, s, k, v, now_ns + delta_ns);
+                    ok_w = ok_t;
+                } else {
+                    let _, ok_p = gfork_kv::kv_put(kv, core, dev, s, k, v);
+                    ok_w = ok_p;
+                }
+                tx.append(if ok_w { "+OK\r\n" } else { "-ERR write\r\n" });
+            },
+            1 => { // HELLO
+                var target_v: i64 = resp_ver;
+                if sc.aoff.len >= 2 {
+                    let pv, ok_v = parse_int(rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]]);
+                    if !ok_v || (pv != 2 && pv != 3) {
+                        tx.append("-NOPROTO unsupported protocol version\r\n");
+                        continue;
+                    }
+                    target_v = pv;
+                }
+                resp_ver = target_v;
+                if resp_ver >= 3 { tx.append("%7\r\n"); } else { tx.append("*14\r\n"); }
+                resp_write_bulk(tx, "server"); resp_write_bulk(tx, "gfork");
+                resp_write_bulk(tx, "version"); resp_write_bulk(tx, "1.0.0");
+                resp_write_bulk(tx, "proto"); format(tx, ":", resp_ver, "\r\n");
+                resp_write_bulk(tx, "id"); tx.append(":1\r\n");
+                resp_write_bulk(tx, "mode"); resp_write_bulk(tx, "standalone");
+                resp_write_bulk(tx, "role"); resp_write_bulk(tx, "master");
+                resp_write_bulk(tx, "modules"); tx.append("*0\r\n");
+            },
+            2 => { // CLIENT
+                if sc.aoff.len >= 2 && eq_ignore_ascii_case(rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]], "ID") {
+                    tx.append(":1\r\n");
+                } else {
+                    tx.append("+OK\r\n");
+                }
+            },
+            3 => { // PING
+                if sc.aoff.len >= 2 { resp_write_bulk(tx, rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]]); }
+                else { tx.append("+PONG\r\n"); }
+            },
+            4 => { // INFO
+                sc.val_tmp.clear();
+                format(sc.val_tmp, "lsn:", kv.global_lsn, "\r\nkeys:", kv.ents.len,
+                       "\r\nshards:", kv.cfg.n_shards, "\r\narena_bytes:", kv.arena.len,
+                       "\r\nevictions:", kv.evictions, "\r\n");
+                resp_write_bulk(tx, sc.val_tmp[..]);
+            },
+            5 => { // AUTH
+                if sc.aoff.len < 2 { tx.append("-ERR wrong number of arguments\r\n"); }
+                else { tx.append("+OK\r\n"); }
+            },
+            6 => { // GET
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                let k = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
+                let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
+                let view, vhit = gfork_kv::kv_get_view(kv, k);
+                if vhit {
+                    resp_write_bulk(tx, view);
+                } else {
+                    sc.val_tmp.clear();
+                    let found, ok = gfork_kv::kv_get(kv, core, dev, s, k, sc.val_tmp);
+                    if !ok { tx.append("-ERR io\r\n"); }
+                    else if !found { resp_write_null(tx, resp_ver); }
+                    else { resp_write_bulk(tx, sc.val_tmp[..]); }
+                }
+            },
+            7 | 8 => { // TTL / PTTL
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                let k = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
+                let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
+                let rem = gfork_kv::kv_ttl_remaining_ms(kv, k);
+                if rem < 0 {
+                    format(tx, ":", rem, "\r\n");
+                } else if cid == 7 {
+                    format(tx, ":", (rem + 999) / 1000, "\r\n");
+                } else {
+                    format(tx, ":", rem, "\r\n");
+                }
+            },
+            9 | 10 => { // EXPIRE / PEXPIRE
+                if sc.aoff.len < 3 { tx.append("-ERR unknown command\r\n"); continue; }
+                let k = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
+                let tv, ok_i = parse_int(rx[sc.aoff[2]..sc.aoff[2] + sc.alen[2]]);
+                if !ok_i {
+                    tx.append("-ERR value is not an integer\r\n");
+                    continue;
+                }
+                sc.val_tmp.clear();
+                let found, gok = gfork_kv::kv_get(kv, core, dev, s, k, sc.val_tmp);
+                if !gok { tx.append("-ERR io\r\n"); }
+                else if !found { tx.append(":0\r\n"); }
+                else if tv <= 0 {
+                    let _, dok = gfork_kv::kv_del(kv, core, dev, s, k);
+                    tx.append(if dok { ":1\r\n" } else { "-ERR io\r\n" });
+                } else {
+                    let is_ex = cid == 9;
+                    if (is_ex && tv > MAX_TTL_SEC) || (!is_ex && tv > MAX_TTL_MS) {
+                        tx.append("-ERR invalid expire time\r\n");
+                        continue;
+                    }
+                    let delta_ns = (if is_ex { tv * 1000 } else { tv }) * time::NS_PER_MS;
+                    let safe_now_ms = if now_ms < 0 { 0 } else if now_ms > I64_MAX / time::NS_PER_MS { I64_MAX / time::NS_PER_MS } else { now_ms };
+                    let now_ns = safe_now_ms * time::NS_PER_MS;
+                    if now_ns > I64_MAX - delta_ns {
+                        tx.append("-ERR invalid expire time\r\n");
+                        continue;
+                    }
+                    let _, pok = gfork_kv::kv_put_ttl(kv, core, dev, s, k, sc.val_tmp[..], now_ns + delta_ns);
+                    tx.append(if pok { ":1\r\n" } else { "-ERR io\r\n" });
+                }
+            },
+            11 => { // SCAN
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                let cur_i, ok_cur = parse_int(rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]]);
+                if !ok_cur || cur_i < 0 {
+                    tx.append("-ERR invalid cursor\r\n");
+                    continue;
+                }
+                var match_pat = rx[0..0];
+                var count: i64 = 10;
+                var ai: i64 = 2;
+                while ai + 1 < sc.aoff.len {
+                    let opt = rx[sc.aoff[ai]..sc.aoff[ai] + sc.alen[ai]];
+                    if eq_ignore_ascii_case(opt, "MATCH") {
+                        match_pat = rx[sc.aoff[ai + 1]..sc.aoff[ai + 1] + sc.alen[ai + 1]];
+                    } else if eq_ignore_ascii_case(opt, "COUNT") {
+                        let c, ok_c = parse_int(rx[sc.aoff[ai + 1]..sc.aoff[ai + 1] + sc.alen[ai + 1]]);
+                        if ok_c && c > 0 { count = min(1024, c); }
+                    }
+                    ai += 2;
+                }
+                let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
+                sc.matched.clear();
+                var ei = cur_i;
+                while ei < kv.ents.len && sc.matched.len < count {
+                    let e = kv.ents[ei];
+                    if !e.tomb && !gfork_kv::kv_is_expired(kv, e) && e.prep_tx == 0 {
+                        let ek = gfork_kv::entry_key(kv, ei);
+                        if !wire_is_reserved_key(ek) &&
+                           (match_pat.len == 0 || resp_glob_match(match_pat, ek)) {
+                            sc.matched.push(ei);
+                        }
+                    }
+                    ei += 1;
+                }
+                let next_cur = if ei < kv.ents.len { str(ei) } else { str("0") };
+                tx.append("*2\r\n");
+                resp_write_bulk(tx, next_cur[..]);
+                format(tx, "*", sc.matched.len, "\r\n");
+                for mi in sc.matched { resp_write_bulk(tx, gfork_kv::entry_key(kv, mi)); }
+            },
+            12 => { // HSET
+                if sc.aoff.len < 4 || ((sc.aoff.len - 2) % 2 != 0) { tx.append("-ERR unknown command\r\n"); continue; }
+                let hk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                var added: i64 = 0;
+                var io_err = false;
+                var ai: i64 = 2;
+                while ai + 1 < sc.aoff.len {
+                    let fld = rx[sc.aoff[ai]..sc.aoff[ai] + sc.alen[ai]];
+                    let fval = rx[sc.aoff[ai + 1]..sc.aoff[ai + 1] + sc.alen[ai + 1]];
+                    resp_hash_key(hk, fld, sc.key_tmp);
+                    let existed = gfork_kv::kv_exists(kv, sc.key_tmp[..]);
+                    let _, pok = gfork_kv::kv_put(kv, core, dev, s, sc.key_tmp[..], fval);
+                    if !pok { io_err = true; break; }
+                    if !existed { added += 1; }
+                    ai += 2;
+                }
+                if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", added, "\r\n"); }
+            },
+            13 => { // HGET
+                if sc.aoff.len < 3 { tx.append("-ERR unknown command\r\n"); continue; }
+                let hk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                let fld = rx[sc.aoff[2]..sc.aoff[2] + sc.alen[2]];
+                resp_hash_key(hk, fld, sc.key_tmp);
+                sc.val_tmp.clear();
+                let found, gok = gfork_kv::kv_get(kv, core, dev, s, sc.key_tmp[..], sc.val_tmp);
+                if !gok { tx.append("-ERR io\r\n"); }
+                else if !found { resp_write_null(tx, resp_ver); }
+                else { resp_write_bulk(tx, sc.val_tmp[..]); }
+            },
+            14 => { // HDEL
+                if sc.aoff.len < 3 { tx.append("-ERR unknown command\r\n"); continue; }
+                let hk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                var removed: i64 = 0;
+                var io_err = false;
+                for ai in 2..sc.aoff.len {
+                    let fld = rx[sc.aoff[ai]..sc.aoff[ai] + sc.alen[ai]];
+                    resp_hash_key(hk, fld, sc.key_tmp);
+                    if gfork_kv::kv_exists(kv, sc.key_tmp[..]) {
+                        let _, dok = gfork_kv::kv_del(kv, core, dev, s, sc.key_tmp[..]);
+                        if !dok { io_err = true; break; }
+                        removed += 1;
+                    }
+                }
+                if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", removed, "\r\n"); }
+            },
+            15 => { // HGETALL
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                if !kv.cfg.ordered { tx.append("-ERR requires --ordered\r\n"); continue; }
+                let hk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                resp_hash_prefix(hk, sc.key_tmp);
+                let pfx_len = sc.key_tmp.len;
+                gfork_kv::tuple_subspace_end(sc.key_tmp[..], sc.key_tmp2);
+                sc.h_ents.clear();
+                gfork_kv::kv_scan_range(kv, sc.key_tmp[..], sc.key_tmp2[..], 4096, sc.h_ents);
+                sc.body.clear();
+                var pairs: i64 = 0;
+                var io_err = false;
+                for ei in sc.h_ents {
+                    let ek = gfork_kv::entry_key(kv, ei);
+                    var fp = pfx_len;
+                    if !gfork_kv::tuple_decode_bytes(ek, fp, sc.fld_buf) { continue; }
+                    sc.val_tmp.clear();
+                    let found, gok = gfork_kv::kv_get(kv, core, dev, s, ek, sc.val_tmp);
+                    if !gok { io_err = true; break; }
+                    if !found { continue; }
+                    resp_write_bulk(sc.body, sc.fld_buf[..]);
+                    resp_write_bulk(sc.body, sc.val_tmp[..]);
+                    pairs += 1;
+                }
+                if io_err {
+                    tx.append("-ERR io\r\n");
+                } else {
+                    if resp_ver >= 3 { format(tx, "%", pairs, "\r\n"); }
+                    else { format(tx, "*", pairs * 2, "\r\n"); }
+                    tx.append(sc.body[..]);
+                }
+            },
+            16 => { // ZADD
+                if sc.aoff.len < 4 || ((sc.aoff.len - 2) % 2 != 0) { tx.append("-ERR unknown command\r\n"); continue; }
+                let zk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                sc.parsed_sc.clear();
+                var bad_sc = false;
+                var ai: i64 = 2;
+                while ai + 1 < sc.aoff.len {
+                    let sc_v, ok_sc = resp_parse_f64(rx[sc.aoff[ai]..sc.aoff[ai] + sc.alen[ai]]);
+                    if !ok_sc { bad_sc = true; break; }
+                    sc.parsed_sc.push(sc_v);
+                    ai += 2;
+                }
+                if bad_sc {
+                    tx.append("-ERR value is not a valid float\r\n");
+                    continue;
+                }
+                var added: i64 = 0;
+                var io_err = false;
+                for pi in 0..sc.parsed_sc.len {
+                    let sc_v = sc.parsed_sc[pi];
+                    let mi = 2 + pi * 2 + 1;
+                    let mem = rx[sc.aoff[mi]..sc.aoff[mi] + sc.alen[mi]];
+                    resp_zset_rev_key(zk, mem, sc.key_tmp);
+                    sc.val_tmp.clear();
+                    let prev_f, pgok = gfork_kv::kv_get(kv, core, dev, s, sc.key_tmp[..], sc.val_tmp);
+                    if !pgok { io_err = true; break; }
+                    var batch = gfork_kv::KvBatch {};
+                    if prev_f && sc.val_tmp.len == 8 {
+                        let old_sc = binary::f64_of_bits(binary::u64le(sc.val_tmp[..], 0));
+                        resp_zset_fwd_key(zk, old_sc, mem, sc.key_tmp2);
+                        gfork_kv::batch_del(batch, sc.key_tmp2[..]);
+                    } else {
+                        added += 1;
+                    }
+                    resp_zset_fwd_key(zk, sc_v, mem, sc.key_tmp2);
+                    var sb: u8[8] = [0; 8];
+                    binary::put_u64le(sb[..], 0, binary::bits_of_f64(sc_v));
+                    gfork_kv::batch_put(batch, sc.key_tmp2[..], "");
+                    gfork_kv::batch_put(batch, sc.key_tmp[..], sb[..]);
+                    let _, bok = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
+                    if !bok { io_err = true; break; }
+                }
+                if io_err { tx.append("-ERR io\r\n"); }
+                else { format(tx, ":", added, "\r\n"); }
+            },
+            17 => { // ZSCORE
+                if sc.aoff.len < 3 { tx.append("-ERR unknown command\r\n"); continue; }
+                let zk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                let mem = rx[sc.aoff[2]..sc.aoff[2] + sc.alen[2]];
+                resp_zset_rev_key(zk, mem, sc.key_tmp);
+                sc.val_tmp.clear();
+                let found, gok = gfork_kv::kv_get(kv, core, dev, s, sc.key_tmp[..], sc.val_tmp);
+                if !gok { tx.append("-ERR io\r\n"); }
+                else if !found || sc.val_tmp.len != 8 { resp_write_null(tx, resp_ver); }
+                else {
+                    let sc_v = binary::f64_of_bits(binary::u64le(sc.val_tmp[..], 0));
+                    let ss = str(sc_v);
+                    resp_write_bulk(tx, ss[..]);
+                }
+            },
+            18 => { // ZREM
+                if sc.aoff.len < 3 { tx.append("-ERR unknown command\r\n"); continue; }
+                let zk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                var removed: i64 = 0;
+                var io_err = false;
+                for ai in 2..sc.aoff.len {
+                    let mem = rx[sc.aoff[ai]..sc.aoff[ai] + sc.alen[ai]];
+                    resp_zset_rev_key(zk, mem, sc.key_tmp);
+                    sc.val_tmp.clear();
+                    let found, gok = gfork_kv::kv_get(kv, core, dev, s, sc.key_tmp[..], sc.val_tmp);
+                    if !gok { io_err = true; break; }
+                    if found && sc.val_tmp.len == 8 {
+                        let old_sc = binary::f64_of_bits(binary::u64le(sc.val_tmp[..], 0));
+                        resp_zset_fwd_key(zk, old_sc, mem, sc.key_tmp2);
+                        var batch = gfork_kv::KvBatch {};
+                        gfork_kv::batch_del(batch, sc.key_tmp2[..]);
+                        gfork_kv::batch_del(batch, sc.key_tmp[..]);
+                        let _, bok = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
+                        if !bok { io_err = true; break; }
+                        removed += 1;
+                    }
+                }
+                if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", removed, "\r\n"); }
+            },
+            19 => { // ZRANGE
+                if sc.aoff.len < 4 { tx.append("-ERR unknown command\r\n"); continue; }
+                if !kv.cfg.ordered { tx.append("-ERR requires --ordered\r\n"); continue; }
+                let zk = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                let start_i, ok_s = parse_int(rx[sc.aoff[2]..sc.aoff[2] + sc.alen[2]]);
+                let stop_i, ok_e = parse_int(rx[sc.aoff[3]..sc.aoff[3] + sc.alen[3]]);
+                if !ok_s || !ok_e {
+                    tx.append("-ERR value is not an integer\r\n");
+                    continue;
+                }
+                var with_scores = false;
+                if sc.aoff.len >= 5 && eq_ignore_ascii_case(rx[sc.aoff[4]..sc.aoff[4] + sc.alen[4]], "WITHSCORES") {
+                    with_scores = true;
+                }
+                resp_zset_fwd_prefix(zk, sc.key_tmp);
+                let pfx_len = sc.key_tmp.len;
+                gfork_kv::tuple_subspace_end(sc.key_tmp[..], sc.key_tmp2);
+                sc.z_ents.clear();
+                gfork_kv::kv_scan_range(kv, sc.key_tmp[..], sc.key_tmp2[..], 4096, sc.z_ents);
+                let total = sc.z_ents.len;
+                var s0 = if start_i < 0 { total + start_i } else { start_i };
+                var e0 = if stop_i < 0 { total + stop_i } else { stop_i };
+                if s0 < 0 { s0 = 0; }
+                if e0 >= total { e0 = total - 1; }
+                if total == 0 || s0 > e0 || s0 >= total {
+                    tx.append("*0\r\n");
+                } else {
+                    let cnt = e0 - s0 + 1;
+                    format(tx, "*", if with_scores { cnt * 2 } else { cnt }, "\r\n");
+                    for idx in s0..e0 + 1 {
+                        let ek = gfork_kv::entry_key(kv, sc.z_ents[idx]);
+                        var dp = pfx_len;
+                        let sc_v, ok1 = gfork_kv::tuple_decode_f64(ek, dp);
+                        let ok2 = ok1 && gfork_kv::tuple_decode_bytes(ek, dp, sc.mem_buf);
+                        if !ok2 {
+                            resp_write_bulk(tx, "");
+                            if with_scores { resp_write_bulk(tx, "0"); }
+                        } else {
+                            resp_write_bulk(tx, sc.mem_buf[..]);
+                            if with_scores {
+                                let ss = str(sc_v);
+                                resp_write_bulk(tx, ss[..]);
+                            }
+                        }
+                    }
+                }
+            },
+            20 => { // DEL
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                var removed: i64 = 0;
+                var io_err = false;
+                var res_err = false;
+                for i in 1..sc.aoff.len {
+                    let k = rx[sc.aoff[i]..sc.aoff[i] + sc.alen[i]];
+                    if wire_is_reserved_key(k) { res_err = true; break; }
+                    if gfork_kv::kv_exists(kv, k) {
+                        let _, ok = gfork_kv::kv_del(kv, core, dev, s, k);
+                        if !ok { io_err = true; break; }
+                        removed += 1;
+                    }
+                }
+                if res_err { tx.append("-ERR reserved key prefix\r\n"); }
+                else if io_err { tx.append("-ERR io\r\n"); } else { format(tx, ":", removed, "\r\n"); }
+            },
+            21 => { // EXISTS
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
+                var cnt: i64 = 0;
+                for i in 1..sc.aoff.len {
+                    let k = rx[sc.aoff[i]..sc.aoff[i] + sc.alen[i]];
+                    if !wire_is_reserved_key(k) && gfork_kv::kv_exists(kv, k) { cnt += 1; }
+                }
+                format(tx, ":", cnt, "\r\n");
+            },
+            22 => { // MGET
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                let _ = gfork_kv::kv_expire_due(kv, now_ms * time::NS_PER_MS);
+                let n = sc.aoff.len - 1;
+                gfork_kv::kv_mget_indices(kv, rx, sc.aoff[1..], sc.alen[1..], sc.mget_ents);
+                sc.body.clear();
+                var io_err = false;
+                for i in 0..n {
+                    let k = rx[sc.aoff[1 + i]..sc.aoff[1 + i] + sc.alen[1 + i]];
+                    let ei = if wire_is_reserved_key(k) { -1 } else { sc.mget_ents[i] };
+                    if ei < 0 {
+                        resp_write_null(sc.body, resp_ver);
+                    } else if !kv.ents[ei].is_cold {
+                        resp_write_bulk(sc.body, gfork_kv::entry_val(kv, ei));
+                    } else {
+                        sc.val_tmp.clear();
+                        let found, ok = gfork_kv::kv_get(kv, core, dev, s, k, sc.val_tmp);
+                        if !ok { io_err = true; break; }
+                        if found { resp_write_bulk(sc.body, sc.val_tmp[..]); } else { resp_write_null(sc.body, resp_ver); }
+                    }
+                }
+                if io_err {
+                    tx.append("-ERR io\r\n");
+                } else {
+                    format(tx, "*", n, "\r\n");
+                    tx.append(sc.body[..]);
+                }
+            },
+            23 => { // INCR
+                if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
+                let k = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                if wire_is_reserved_key(k) { tx.append("-ERR reserved key prefix\r\n"); continue; }
+                sc.val_tmp.clear();
+                let found, io_ok = gfork_kv::kv_get(kv, core, dev, s, k, sc.val_tmp);
+                if !io_ok {
+                    tx.append("-ERR io\r\n");
+                    continue;
+                }
+                var cur: i64 = 0;
+                if found {
+                    let pv, pok = parse_int(sc.val_tmp[..]);
+                    if !pok {
+                        tx.append("-ERR value is not an integer\r\n");
+                        continue;
+                    }
+                    cur = pv;
+                }
+                if cur == I64_MAX {
+                    tx.append("-ERR integer overflow\r\n");
+                    continue;
+                }
+                cur += 1;
+                let ns = str(cur);
+                let _, ok = gfork_kv::kv_put(kv, core, dev, s, k, ns[..]);
+                if ok { format(tx, ":", cur, "\r\n"); } else { tx.append("-ERR incr\r\n"); }
+            },
+            24 => { // PUBLISH
+                if sc.aoff.len < 3 { tx.append("-ERR unknown command\r\n"); continue; }
+                tx.append(":0\r\n");
+            },
+            25 => { // QUIT
+                tx.append("+OK\r\n");
+                return pos, true;
+            },
+            _ => {
+                tx.append("-ERR unknown command\r\n");
+            },
+        };
     }
-    if set_ops.len > 0 {
-        flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, true, tx);
+    if sc.set_ops.len > 0 {
+        flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, true, tx);
     }
     return pos, false;
+}
+
+fn dispatch_resp_pipeline_ver<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                 rx: const u8[:], resp_ver: i64&, now_ms: i64,
+                                 tx: u8[>..]&, stop_on_pubsub: bool = false) -> i64, bool {
+    var sc = RespScratch {};
+    return dispatch_resp_pipeline_ver_with(kv, core, dev, s, rx, resp_ver, now_ms, tx, sc, stop_on_pubsub);
 }
 
 // Backward-compatible RESP3 wrapper (`resp_ver = 3`, monotonic clock `now_ms = clock_ns() / 1_000_000`).
@@ -1678,19 +1797,26 @@ fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
     return dispatch_resp_pipeline_ver(kv, core, dev, s, rx, rv, clock_ns() / time::NS_PER_MS, tx);
 }
 
-// Shared auto-detecting dispatcher (`0x474B` binary vs `*` RESP3) used by both `tcp` & `io_ring`.
-// Returns `(consumed_bytes, close_connection)`.
-fn dispatch_auto_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
-                             rx: const u8[:], tx: u8[>..]&) -> i64, bool {
+// Shared auto-detecting dispatcher (`0x474B` binary vs `*` RESP3) with reusable per-connection scratch.
+fn dispatch_auto_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                  rx: const u8[:], tx: u8[>..]&, wsc: WireScratch&, rsc: RespScratch&) -> i64, bool {
     if rx.len == 0 { return 0, false; }
     if rx.len == 1 && rx[0] == 0x4B { return 0, false; }
     if rx.len >= 2 && rx[0] == 0x4B && rx[1] == 0x47 {
-        return dispatch_wire_pipeline(kv, core, dev, s, rx, tx);
+        return dispatch_wire_pipeline_with(kv, core, dev, s, rx, tx, wsc);
     }
     if rx[0] == '*' {
-        return dispatch_resp3_pipeline(kv, core, dev, s, rx, tx);
+        var rv: i64 = 3;
+        return dispatch_resp_pipeline_ver_with(kv, core, dev, s, rx, rv, clock_ns() / time::NS_PER_MS, tx, rsc);
     }
     return 0, true;
+}
+
+fn dispatch_auto_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                             rx: const u8[:], tx: u8[>..]&) -> i64, bool {
+    var wsc = WireScratch {};
+    var rsc = RespScratch {};
+    return dispatch_auto_pipeline_with(kv, core, dev, s, rx, tx, wsc, rsc);
 }
 
 // Track 39B-F*: 3-state incremental wire frame cursor (`NeedHeader` -> `NeedPayload` -> `Ready`).
@@ -1799,6 +1925,9 @@ fn decode_req_canonical(buf: const u8[:], op_out: u8&, req_id_out: u32&,
 fn serve_connection<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, conn: i64) {
     var rx: u8[>..] = [];
     var tx: u8[>..] = [];
+    var rem: u8[>..] = [];
+    var wsc = WireScratch {};
+    var rsc = RespScratch {};
     var cur = FrameCursor {};
     while true {
         let n = tcp::recv(conn, rx, 10000);
@@ -1818,7 +1947,7 @@ fn serve_connection<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev
             frame_cursor_reset(cur);
         }
         tx.clear();
-        let consumed, quit = dispatch_auto_pipeline(kv, core, dev, s, rx[..], tx);
+        let consumed, quit = dispatch_auto_pipeline_with(kv, core, dev, s, rx[..], tx, wsc, rsc);
         if tx.len > 0 {
             if !tcp::send(conn, tx[..], 10000) { break; }
         }
@@ -1826,7 +1955,7 @@ fn serve_connection<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev
             if consumed >= rx.len {
                 rx.clear();
             } else {
-                var rem: u8[>..] = [];
+                rem.clear();
                 rem.append(rx[consumed..]);
                 rx.clear();
                 rx.append(rem[..]);

@@ -2,7 +2,7 @@
 // (Scalar + 4-Row XMM Single-Chunk SIMD + 4-Way SIMD128 + 8-Way AVX2 Transpose/vpshufb + SIMD Parent Merging).
 // Verified bit-exact against official BLAKE3 v1.0 test vectors (standard, keyed, derive-key,
 // single-block, multi-chunk Merkle tree, and large multi-megabyte segments).
-import std, vsimd;
+import std, vsimd, binary;
 
 namespace blake3;
 
@@ -1062,11 +1062,7 @@ pure fn digest_eq(a: const u8[32]&, b: const u8[32]&) -> bool {
 }
 
 fn to_hex(digest: const u8[32]&, out: u8[>..]&) {
-    let hex = "0123456789abcdef";
-    for b in digest {
-        out.push(hex[(b >> 4) as i64]);
-        out.push(hex[(b & 0x0F) as i64]);
-    }
+    binary::append_hex(out, digest[..]);
 }
 
 fn hash_hex(data: const u8[:], out: u8[>..]&) {

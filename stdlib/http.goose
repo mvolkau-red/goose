@@ -908,6 +908,34 @@ pure fn hpack_static_entry(idx: i64) -> const u8[:], const u8[:] {
     };
 }
 
+// Stage 43E (`CP-217`): 128-byte `.rodata` PtrHash reverse index for all 52 unique RFC 7541 Appendix A
+// static header names -> first canonical static table index (1..61), or 0 if not in static table.
+const HPACK_REV_PILOTS: u8[64] = [
+    1, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0,
+    0, 2, 0, 0, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 1, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 7,
+    0, 5, 0, 0, 0, 0, 0, 23, 0, 4, 0, 0, 0, 0, 0, 0,
+];
+const HPACK_REV_SLOTS: u8[64] = [
+    30, 52, 0, 36, 0, 0, 57, 0, 21, 19, 6, 44, 18, 24, 4, 46,
+    27, 0, 54, 33, 42, 32, 47, 41, 50, 16, 45, 49, 25, 26, 23, 31,
+    40, 56, 61, 17, 0, 59, 51, 35, 15, 34, 43, 0, 20, 0, 29, 38,
+    0, 0, 22, 60, 0, 37, 53, 8, 55, 0, 48, 58, 2, 28, 1, 39,
+];
+
+pure fn hpack_static_index(name: const u8[:]) -> i64 {
+    if name.len < 3 || name.len > 27 { return 0; }
+    var h: u64 = 0xcbf29ce484222325;
+    for b in name { h = (h ^ b) * 0x100000001b3; }
+    let bkt = ((h >> 58) & 63) as! i64;
+    let p = HPACK_REV_PILOTS[bkt] as u64;
+    let sl = ((h ^ (p * 0x517cc1b727220a95)) & 63) as! i64;
+    let idx = HPACK_REV_SLOTS[sl] as i64;
+    if idx == 0 { return 0; }
+    let nm, _ = hpack_static_entry(idx);
+    return if nm == name { idx } else { 0 };
+}
+
 const HPACK_MAX_CAP:     i64 = 4096;
 const HPACK_MAX_ENTRIES: i64 = 128; // RFC 7541 §4.1: each entry >= 32 B -> max 4096/32 = 128 entries.
 

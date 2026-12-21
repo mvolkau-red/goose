@@ -648,11 +648,8 @@ fn decode_chunked_status(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> boo
         if sz_s.len == 0 || sz_s.len > 15 { return false, false; }
         var sz: i64 = 0;
         for b in sz_s {
-            var d: i64 = -1;
-            if b >= '0' && b <= '9' { d = b - '0'; }
-            else if b >= 'a' && b <= 'f' { d = b - 'a' + 10; }
-            else if b >= 'A' && b <= 'F' { d = b - 'A' + 10; }
-            else { return false, false; }
+            let d = ascii::hex_value(b);
+            if d < 0 { return false, false; }
             sz = (sz << 4) | d;
         }
         p = e + 2;
@@ -739,7 +736,8 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
             if col <= 0 { continue; }
             let hname = trim_ows(line[..col]);
             let hval = trim_ows(line[col + 1..]);
-            if eq_ignore_ascii_case(hname, "content-length") {
+            if hname.len == 14 && (load_le64(hname, 0) | 0x0020202020202020) == 0x2D746E65746E6F63 &&
+               eq_ignore_ascii_case(hname[8..], "length") {
                 let cv, ok_cv = parse_dec_i64(hval);
                 if !ok_cv || cv < 0 || (method != "HEAD" && cv > max_body) {
                     err.append("invalid or oversized Content-Length");
@@ -751,8 +749,9 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
                 }
                 has_cl = true;
                 cl_val = cv;
-            } else if eq_ignore_ascii_case(hname, "transfer-encoding") {
-                if has_te || !eq_ignore_ascii_case(hval, "chunked") {
+            } else if hname.len == 17 && (load_le64(hname, 0) | 0x2020202020202020) == 0x726566736E617274 &&
+                      eq_ignore_ascii_case(hname[8..], "-encoding") {
+                if has_te || hval.len != 7 || !eq_ignore_ascii_case(hval, "chunked") {
                     err.append("unsupported or duplicate Transfer-Encoding");
                     return true;
                 }
@@ -824,11 +823,8 @@ fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:],
             if sz_s.len == 0 || sz_s.len > 15 { st.complete = true; return true; }
             var sz: i64 = 0;
             for b in sz_s {
-                var d: i64 = -1;
-                if b >= '0' && b <= '9' { d = b - '0'; }
-                else if b >= 'a' && b <= 'f' { d = b - 'a' + 10; }
-                else if b >= 'A' && b <= 'F' { d = b - 'A' + 10; }
-                else { st.complete = true; return true; }
+                let d = ascii::hex_value(b);
+                if d < 0 { st.complete = true; return true; }
                 sz = (sz << 4) | d;
             }
             let data_start = e + 2;
@@ -913,23 +909,51 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
             resp.err.append("invalid header name or CR/LF/CTL in header value");
             return;
         }
-        if eq_ignore_ascii_case(h.name, "host") ||
-           eq_ignore_ascii_case(h.name, "connection") ||
-           eq_ignore_ascii_case(h.name, "transfer-encoding") ||
-           eq_ignore_ascii_case(h.name, "content-length") {
-            resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
-            return;
-        }
-        if is_cross_origin_redir &&
-           (eq_ignore_ascii_case(h.name, "authorization") ||
-            eq_ignore_ascii_case(h.name, "proxy-authorization") ||
-            eq_ignore_ascii_case(h.name, "cookie")) {
-            continue;
-        }
-        if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") {
-            continue;
-        }
-        if eq_ignore_ascii_case(h.name, "traceparent") { has_traceparent = true; }
+        // Length-bucketed SWAR header guard (`CP-217`: skips 9 linear CI scans on non-matching lengths!).
+        var skip_hdr = false;
+        match h.name.len {
+            4 => {
+                if (load_le32(h.name, 0) | 0x20202020) == 0x74736F68 {
+                    resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
+                    return;
+                }
+            },
+            6 => {
+                if is_cross_origin_redir && eq_ignore_ascii_case(h.name, "cookie") { skip_hdr = true; }
+            },
+            10 => {
+                if eq_ignore_ascii_case(h.name, "connection") {
+                    resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
+                    return;
+                }
+            },
+            11 => {
+                if eq_ignore_ascii_case(h.name, "traceparent") { has_traceparent = true; }
+            },
+            12 => {
+                if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") { skip_hdr = true; }
+            },
+            13 => {
+                if is_cross_origin_redir && eq_ignore_ascii_case(h.name, "authorization") { skip_hdr = true; }
+            },
+            14 => {
+                if eq_ignore_ascii_case(h.name, "content-length") {
+                    resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
+                    return;
+                }
+            },
+            17 => {
+                if eq_ignore_ascii_case(h.name, "transfer-encoding") {
+                    resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
+                    return;
+                }
+            },
+            19 => {
+                if is_cross_origin_redir && eq_ignore_ascii_case(h.name, "proxy-authorization") { skip_hdr = true; }
+            },
+            _ => {},
+        };
+        if skip_hdr { continue; }
         req.append(h.name);
         req.append(": ");
         req.append(h.value);

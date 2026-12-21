@@ -2838,8 +2838,8 @@ fn bt16_init(bt: SimdBTree16&) {
     bt.len = 0;
 }
 
-// Branchless 16-key count-less-than search (`sum_{i<n} (keys[i] < key)`): auto-vectorizes cleanly!
-simd fn bt16_lower_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
+// Branchless 16-key count-less-than search (`sum_{i<n} (keys[i] < key)`): inline for outer `simd fn`s!
+pure inline fn bt16_lower_bound_in(keys: const i64[16]&, n: i32, key: i64) -> i32 {
     var lt: i32 = 0;
     for i in 0..16 {
         if i < n && keys[i] < key { lt += 1; }
@@ -2847,7 +2847,7 @@ simd fn bt16_lower_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
     return lt;
 }
 
-simd fn bt16_upper_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
+pure inline fn bt16_upper_bound_in(keys: const i64[16]&, n: i32, key: i64) -> i32 {
     var le: i32 = 0;
     for i in 0..16 {
         if i < n && keys[i] <= key { le += 1; }
@@ -2855,7 +2855,15 @@ simd fn bt16_upper_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
     return le;
 }
 
-pure fn bt16_upper_bound_kv(keys: const i64[16]&, vals: const i64[16]&, n: i32, key: i64, val: i64) -> i32 {
+simd fn bt16_lower_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
+    return bt16_lower_bound_in(keys, n, key);
+}
+
+simd fn bt16_upper_bound(keys: const i64[16]&, n: i32, key: i64) -> i32 {
+    return bt16_upper_bound_in(keys, n, key);
+}
+
+pure inline fn bt16_upper_bound_kv(keys: const i64[16]&, vals: const i64[16]&, n: i32, key: i64, val: i64) -> i32 {
     var le: i32 = 0;
     for i in 0..16 {
         if i < n && (keys[i] < key || (keys[i] == key && vals[i] <= val)) { le += 1; }
@@ -2863,18 +2871,22 @@ pure fn bt16_upper_bound_kv(keys: const i64[16]&, vals: const i64[16]&, n: i32, 
     return le;
 }
 
-fn bt16_find_leaf(bt: const SimdBTree16&, key: i64) -> i32 {
+inline fn bt16_find_leaf_in(bt: const SimdBTree16&, key: i64) -> i32 {
     var cur = bt.root_idx;
     if cur < 0 { return -1; }
     while !bt.nodes[cur].is_leaf {
-        let pos = bt16_upper_bound(bt.nodes[cur].keys, bt.nodes[cur].n, key);
+        let pos = bt16_upper_bound_in(bt.nodes[cur].keys, bt.nodes[cur].n, key);
         cur = bt.nodes[cur].children[pos];
     }
     return cur;
 }
 
-fn bt16_get(bt: const SimdBTree16&, key: i64) -> i64, bool {
-    var li = bt16_find_leaf(bt, key);
+simd fn bt16_find_leaf(bt: const SimdBTree16&, key: i64) -> i32 {
+    return bt16_find_leaf_in(bt, key);
+}
+
+simd fn bt16_get(bt: const SimdBTree16&, key: i64) -> i64, bool {
+    var li = bt16_find_leaf_in(bt, key);
     if li < 0 { return 0, false; }
     // Skip left past any empty leaves or duplicate-key leaf boundary!
     while bt.nodes[li].prev_leaf >= 0 {
@@ -2883,13 +2895,13 @@ fn bt16_get(bt: const SimdBTree16&, key: i64) -> i64, bool {
         else { break; }
     }
     while li >= 0 {
-        let nd = bt.nodes[li];
-        if nd.n > 0 {
-            let pos = bt16_lower_bound(nd.keys, nd.n, key);
-            if pos < nd.n && nd.keys[pos] == key { return nd.vals[pos], true; }
-            if nd.keys[nd.n - 1] > key { break; }
+        let nn = bt.nodes[li].n;
+        if nn > 0 {
+            let pos = bt16_lower_bound_in(bt.nodes[li].keys, nn, key);
+            if pos < nn && bt.nodes[li].keys[pos] == key { return bt.nodes[li].vals[pos], true; }
+            if bt.nodes[li].keys[nn - 1] > key { break; }
         }
-        li = nd.next_leaf;
+        li = bt.nodes[li].next_leaf;
     }
     return 0, false;
 }
@@ -3056,17 +3068,17 @@ fn bt16_range(bt: const SimdBTree16&, lo: i64, hi: i64, limit: i64, reverse: boo
             else { break; }
         }
         while li >= 0 && out_keys.len < limit {
-            let nd = bt.nodes[li];
-            for i in 0..nd.n {
-                let k = nd.keys[i];
+            let nn = bt.nodes[li].n;
+            for i in 0..nn {
+                let k = bt.nodes[li].keys[i];
                 if k > hi { return; }
                 if k >= lo {
                     out_keys.push(k);
-                    out_vals.push(nd.vals[i]);
+                    out_vals.push(bt.nodes[li].vals[i]);
                     if out_keys.len >= limit { return; }
                 }
             }
-            li = nd.next_leaf;
+            li = bt.nodes[li].next_leaf;
         }
     } else {
         var li = bt16_find_leaf(bt, hi);
@@ -3076,19 +3088,18 @@ fn bt16_range(bt: const SimdBTree16&, lo: i64, hi: i64, limit: i64, reverse: boo
             else { break; }
         }
         while li >= 0 && out_keys.len < limit {
-            let nd = bt.nodes[li];
-            var i = nd.n - 1;
+            var i = bt.nodes[li].n - 1;
             while i >= 0 {
-                let k = nd.keys[i];
+                let k = bt.nodes[li].keys[i];
                 if k < lo { return; }
                 if k <= hi {
                     out_keys.push(k);
-                    out_vals.push(nd.vals[i]);
+                    out_vals.push(bt.nodes[li].vals[i]);
                     if out_keys.len >= limit { return; }
                 }
                 i -= 1;
             }
-            li = nd.prev_leaf;
+            li = bt.nodes[li].prev_leaf;
         }
     }
 }

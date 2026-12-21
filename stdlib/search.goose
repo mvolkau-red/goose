@@ -488,3 +488,156 @@ pure fn assert_all_luts() -> u8 {
     assert(verify_all_luts());
     return 1;
 }
+
+// Stage 43E (`CP-217`): Compile-time specialized `.rodata` Teddy SIMD multi-literal generator!
+// Usage: `#insert #run emit(search::bake_teddy("scan_toks", ["ERROR", "FATAL", "PANIC"]));`
+fn teddy_emit_u8_const(out: u8[>..]&, name: const u8[:], vals: const u8[:]) {
+    format(out, "const ", name, ": u8[", vals.len, "] = [");
+    for i in 0..vals.len {
+        if i > 0 { out.append(", "); }
+        format(out, vals[i] as i64);
+    }
+    out.append("];\n");
+}
+
+fn teddy_emit_i32_const(out: u8[>..]&, name: const u8[:], vals: const i32[:]) {
+    format(out, "const ", name, ": i32[", vals.len, "] = [");
+    for i in 0..vals.len {
+        if i > 0 { out.append(", "); }
+        format(out, vals[i] as i64);
+    }
+    out.append("];\n");
+}
+
+fn bake_teddy(fn_name: const u8[:], patterns: (const u8[:])[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    let t = teddy_build(patterns);
+    if t.n_pats <= 0 {
+        if patterns.len > 0 {
+            out.append("#assert false, \"search::bake_teddy: unsupported pattern set (need 1..64 non-empty patterns)\";\n");
+            return out;
+        }
+        format(out, "fn ", fn_name, "(hay: const u8[:], at: i64 = 0) -> i64, i64 { return -1, -1; }\n");
+        return out;
+    }
+    let pfx = str("_td_", fn_name, "_");
+    teddy_emit_u8_const(out, str(pfx, "LO0"), t.lo0[..]);
+    teddy_emit_u8_const(out, str(pfx, "HI0"), t.hi0[..]);
+    if t.fp_len >= 2 {
+        teddy_emit_u8_const(out, str(pfx, "LO1"), t.lo1[..]);
+        teddy_emit_u8_const(out, str(pfx, "HI1"), t.hi1[..]);
+    }
+    if t.fp_len >= 3 {
+        teddy_emit_u8_const(out, str(pfx, "LO2"), t.lo2[..]);
+        teddy_emit_u8_const(out, str(pfx, "HI2"), t.hi2[..]);
+    }
+    if t.fp_len >= 4 {
+        teddy_emit_u8_const(out, str(pfx, "LO3"), t.lo3[..]);
+        teddy_emit_u8_const(out, str(pfx, "HI3"), t.hi3[..]);
+    }
+    teddy_emit_i32_const(out, str(pfx, "POFF"), t.pat_offs[..t.n_pats]);
+    teddy_emit_i32_const(out, str(pfx, "PLEN"), t.pat_lens[..t.n_pats]);
+    let nbkts: i64 = if t.is_fat { 16 } else { 8 };
+    teddy_emit_i32_const(out, str(pfx, "BCNT"), t.bkt_cnt[..nbkts]);
+    teddy_emit_i32_const(out, str(pfx, "BPAT"), t.bkt_pats[..nbkts * 8]);
+    teddy_emit_u8_const(out, str(pfx, "PATS"), t.pats[..]);
+
+    format(out, "inline fn ", pfx, "verify(hay: const u8[:], pos: i64, bmask: u32) -> i64 {\n");
+    out.append("    var m = bmask;\n    var best: i64 = -1;\n    while m != 0 {\n        let b = ctz(m);\n");
+    format(out, "        let cnt: i64 = ", pfx, "BCNT[b];\n");
+    out.append("        for k in 0..cnt {\n");
+    format(out, "            let pid: i64 = ", pfx, "BPAT[b * 8 + k];\n");
+    out.append("            if best >= 0 && pid >= best { break; }\n");
+    format(out, "            let po: i64 = ", pfx, "POFF[pid];\n            let pl: i64 = ", pfx, "PLEN[pid];\n");
+    format(out, "            if pos + pl <= hay.len && hay[pos..pos + pl] == ", pfx, "PATS[po..po + pl] { best = pid; }\n");
+    out.append("        }\n        m &= m - 1;\n    }\n    return best;\n}\n");
+
+    format(out, "simd fn ", fn_name, "(hay: const u8[:], at: i64 = 0) -> i64, i64 {\n");
+    format(out, "    if at < 0 || at + ", t.min_len, " > hay.len { return -1, -1; }\n");
+    format(out, "    let v_lo0 = vsimd::load_u8x32(", pfx, "LO0[..], 0);\n");
+    format(out, "    let v_hi0 = vsimd::load_u8x32(", pfx, "HI0[..], 0);\n");
+    if t.fp_len >= 2 {
+        format(out, "    let v_lo1 = vsimd::load_u8x32(", pfx, "LO1[..], 0);\n");
+        format(out, "    let v_hi1 = vsimd::load_u8x32(", pfx, "HI1[..], 0);\n");
+    }
+    if t.fp_len >= 3 {
+        format(out, "    let v_lo2 = vsimd::load_u8x32(", pfx, "LO2[..], 0);\n");
+        format(out, "    let v_hi2 = vsimd::load_u8x32(", pfx, "HI2[..], 0);\n");
+    }
+    if t.fp_len >= 4 {
+        format(out, "    let v_lo3 = vsimd::load_u8x32(", pfx, "LO3[..], 0);\n");
+        format(out, "    let v_hi3 = vsimd::load_u8x32(", pfx, "HI3[..], 0);\n");
+    }
+    out.append("    let v_0f = vsimd::splat_u8x32(0x0F);\n    let v_zero = vsimd::splat_u8x32(0);\n");
+    format(out, "    let limit = hay.len - ", t.min_len - 1, ";\n    var off = at;\n");
+    if !t.is_fat {
+        format(out, "    let simd_end = hay.len - ", 31 + t.fp_len, ";\n");
+        out.append("    while off <= simd_end && off < limit {\n");
+        out.append("        let v0 = vsimd::load_u8x32(hay, off);\n");
+        out.append("        var cand = vsimd::pshufb_u8x32(v_lo0, v0 & v_0f) & vsimd::pshufb_u8x32(v_hi0, vsimd::shr4_u8x32(v0));\n");
+        if t.fp_len >= 2 {
+            out.append("        let v1 = vsimd::load_u8x32(hay, off + 1);\n");
+            out.append("        cand = cand & vsimd::pshufb_u8x32(v_lo1, v1 & v_0f) & vsimd::pshufb_u8x32(v_hi1, vsimd::shr4_u8x32(v1));\n");
+        }
+        if t.fp_len >= 3 {
+            out.append("        let v2 = vsimd::load_u8x32(hay, off + 2);\n");
+            out.append("        cand = cand & vsimd::pshufb_u8x32(v_lo2, v2 & v_0f) & vsimd::pshufb_u8x32(v_hi2, vsimd::shr4_u8x32(v2));\n");
+        }
+        if t.fp_len >= 4 {
+            out.append("        let v3 = vsimd::load_u8x32(hay, off + 3);\n");
+            out.append("        cand = cand & vsimd::pshufb_u8x32(v_lo3, v3 & v_0f) & vsimd::pshufb_u8x32(v_hi3, vsimd::shr4_u8x32(v3));\n");
+        }
+        out.append("        var hit = ~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(cand, v_zero));\n");
+        out.append("        while hit != 0 {\n            let bit = ctz(hit);\n            let pos = off + bit;\n");
+        format(out, "            if pos < limit { let pid = ", pfx, "verify(hay, pos, cand.v[bit]); if pid >= 0 { return pos, pid; } }\n");
+        out.append("            hit &= hit - 1;\n        }\n        off += 32;\n    }\n");
+    } else {
+        format(out, "    let simd_end = hay.len - ", 15 + t.fp_len, ";\n");
+        out.append("    while off <= simd_end && off < limit {\n");
+        out.append("        let v0 = vsimd::broadcast16_u8x32(vsimd::load_u8x16(hay, off));\n");
+        out.append("        var cand = vsimd::pshufb_u8x32(v_lo0, v0 & v_0f) & vsimd::pshufb_u8x32(v_hi0, vsimd::shr4_u8x32(v0));\n");
+        if t.fp_len >= 2 {
+            out.append("        let v1 = vsimd::broadcast16_u8x32(vsimd::load_u8x16(hay, off + 1));\n");
+            out.append("        cand = cand & vsimd::pshufb_u8x32(v_lo1, v1 & v_0f) & vsimd::pshufb_u8x32(v_hi1, vsimd::shr4_u8x32(v1));\n");
+        }
+        if t.fp_len >= 3 {
+            out.append("        let v2 = vsimd::broadcast16_u8x32(vsimd::load_u8x16(hay, off + 2));\n");
+            out.append("        cand = cand & vsimd::pshufb_u8x32(v_lo2, v2 & v_0f) & vsimd::pshufb_u8x32(v_hi2, vsimd::shr4_u8x32(v2));\n");
+        }
+        if t.fp_len >= 4 {
+            out.append("        let v3 = vsimd::broadcast16_u8x32(vsimd::load_u8x16(hay, off + 3));\n");
+            out.append("        cand = cand & vsimd::pshufb_u8x32(v_lo3, v3 & v_0f) & vsimd::pshufb_u8x32(v_hi3, vsimd::shr4_u8x32(v3));\n");
+        }
+        out.append("        let raw_hit = ~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(cand, v_zero));\n");
+        out.append("        var hit = (raw_hit & 0xFFFF) | (raw_hit >> 16);\n");
+        out.append("        while hit != 0 {\n            let bit = ctz(hit);\n            let pos = off + bit;\n");
+        format(out, "            if pos < limit { let bmask: u32 = cand.v[bit] | ((cand.v[16 + bit] as u32) << 8); let pid = ", pfx, "verify(hay, pos, bmask); if pid >= 0 { return pos, pid; } }\n");
+        out.append("            hit &= hit - 1;\n        }\n        off += 16;\n    }\n");
+    }
+    out.append("    while off < limit {\n        let b0 = hay[off];\n");
+    format(out, "        var bmask = (", pfx, "LO0[b0 & 15] & ", pfx, "HI0[b0 >> 4]) as u32;\n");
+    if t.is_fat {
+        format(out, "        bmask |= ((", pfx, "LO0[16 + (b0 & 15)] & ", pfx, "HI0[16 + (b0 >> 4)]) as u32) << 8;\n");
+    }
+    if t.fp_len >= 2 {
+        out.append("        if bmask != 0 { let b1 = hay[off + 1]; ");
+        format(out, "var m1 = (", pfx, "LO1[b1 & 15] & ", pfx, "HI1[b1 >> 4]) as u32; ");
+        if t.is_fat { format(out, "m1 |= ((", pfx, "LO1[16 + (b1 & 15)] & ", pfx, "HI1[16 + (b1 >> 4)]) as u32) << 8; "); }
+        out.append("bmask &= m1; }\n");
+    }
+    if t.fp_len >= 3 {
+        out.append("        if bmask != 0 { let b2 = hay[off + 2]; ");
+        format(out, "var m2 = (", pfx, "LO2[b2 & 15] & ", pfx, "HI2[b2 >> 4]) as u32; ");
+        if t.is_fat { format(out, "m2 |= ((", pfx, "LO2[16 + (b2 & 15)] & ", pfx, "HI2[16 + (b2 >> 4)]) as u32) << 8; "); }
+        out.append("bmask &= m2; }\n");
+    }
+    if t.fp_len >= 4 {
+        out.append("        if bmask != 0 { let b3 = hay[off + 3]; ");
+        format(out, "var m3 = (", pfx, "LO3[b3 & 15] & ", pfx, "HI3[b3 >> 4]) as u32; ");
+        if t.is_fat { format(out, "m3 |= ((", pfx, "LO3[16 + (b3 & 15)] & ", pfx, "HI3[16 + (b3 >> 4)]) as u32) << 8; "); }
+        out.append("bmask &= m3; }\n");
+    }
+    format(out, "        if bmask != 0 { let pid = ", pfx, "verify(hay, off, bmask); if pid >= 0 { return off, pid; } }\n");
+    out.append("        off += 1;\n    }\n    return -1, -1;\n}\n");
+    return out;
+}

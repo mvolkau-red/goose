@@ -714,6 +714,8 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
     }
 
     // 2. Validate `@spec::refines` notes, inject Z3 refinement contracts & optional Stage 3 trace hooks.
+    let params = decl_params();
+    let rets = decl_rets();
     let refs = notes<RefinesNote>(pool[..]);
     for r in refs {
         let fpath, fline = find_fn_loc(pool[..], fns[..], locs[..], r.owner);
@@ -722,6 +724,7 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
             continue;
         }
         // Accept either a direct function target (`ns::act` / `act`) or `Model::action` (`ns::Model::action`).
+        var abs_fn: const u8[:] = r.val.target;
         if !has_fn(pool[..], fns[..], r.val.target) {
             let sep = find_last_sep(r.val.target);
             if sep > 0 {
@@ -737,6 +740,7 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
                                 str("@spec::refines on `", r.owner, "` references unknown action `", aname, "`"));
                     continue;
                 }
+                abs_fn = aname;
             } else {
                 check_error(fpath, fline,
                             str("@spec::refines on `", r.owner, "` references unknown action `", r.val.target, "`"));
@@ -751,14 +755,57 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
         if r.val.req.len > 0 {
             ct_add_requires(r.owner, r.val.req);
         }
+        var auto_verdi = false;
         if r.val.ens.len > 0 {
             ct_add_ensures(r.owner, r.val.ens);
+        } else if r.val.view.len > 0 {
+            // Stage 43E (`CP-140b`): Auto-emit Verdi commuting-diagram Z3 `ensures`:
+            //   `view(result) == abs_step(view(c))` when impl, abs, and view are total 1-arg -> 1-ret fns!
+            var impl_fi: i64 = -1;
+            var abs_fi: i64 = -1;
+            var view_fi: i64 = -1;
+            for fi in 0..fns.len {
+                let nm = decl_str(pool[..], fns[fi].name);
+                if nm == r.owner { impl_fi = fi; }
+                else if impl_fi < 0 && sym_matches(nm, r.owner) { impl_fi = fi; }
+                if nm == abs_fn { abs_fi = fi; }
+                else if abs_fi < 0 && sym_matches(nm, abs_fn) { abs_fi = fi; }
+                if nm == r.val.view { view_fi = fi; }
+                else if view_fi < 0 && sym_matches(nm, r.val.view) { view_fi = fi; }
+            }
+            if impl_fi >= 0 && abs_fi >= 0 && view_fi >= 0 {
+                var impl_np: i64 = 0; var impl_p0_idx: i64 = -1; var impl_has_var = false;
+                var abs_np: i64 = 0; var abs_has_var = false;
+                var view_np: i64 = 0; var view_has_var = false;
+                for pi in 0..params.len {
+                    let pr = params[pi];
+                    if pr.fn_ == impl_fi { impl_np += 1; impl_p0_idx = pi; if pr.isvar != 0 { impl_has_var = true; } }
+                    if pr.fn_ == abs_fi { abs_np += 1; if pr.isvar != 0 { abs_has_var = true; } }
+                    if pr.fn_ == view_fi { view_np += 1; if pr.isvar != 0 { view_has_var = true; } }
+                }
+                var impl_nr: i64 = 0; var abs_nr: i64 = 0; var view_nr: i64 = 0;
+                for rt in rets {
+                    if rt.fn_ == impl_fi { impl_nr += 1; }
+                    if rt.fn_ == abs_fi { abs_nr += 1; }
+                    if rt.fn_ == view_fi { view_nr += 1; }
+                }
+                if impl_np == 1 && !impl_has_var && impl_nr == 1 && impl_p0_idx >= 0 &&
+                   abs_np == 1 && !abs_has_var && abs_nr == 1 &&
+                   view_np == 1 && !view_has_var && view_nr == 1 {
+                    let impl_p0 = decl_str(pool[..], params[impl_p0_idx].name);
+                    if impl_p0.len > 0 {
+                        let verdi_ens = str(r.val.view, "(result) == ", abs_fn, "(", r.val.view, "(", impl_p0, "))");
+                        ct_add_ensures(r.owner, verdi_ens[..]);
+                        auto_verdi = true;
+                    }
+                }
+            }
         }
         if enable_hooks && r.val.hook.len > 0 {
             ct_wrap_fn(r.owner, "", r.val.hook);
         }
-        if r.val.req.len > 0 || r.val.ens.len > 0 {
-            ct_badge_sym(r.owner, str("refines ", r.val.target, " (contract)")[..]);
+        if r.val.req.len > 0 || r.val.ens.len > 0 || auto_verdi {
+            ct_badge_sym(r.owner, str("refines ", r.val.target, if auto_verdi { " (Verdi Z3)" } else { " (contract)" })[..]);
         } else if enable_hooks && r.val.hook.len > 0 {
             ct_badge_sym(r.owner, str("refines ", r.val.target, " (hook)")[..]);
         } else {

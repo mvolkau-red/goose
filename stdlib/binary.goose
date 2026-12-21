@@ -607,3 +607,29 @@ fn write_sleb128(out: u8[>..]&, v: i64) {
         out.push(b | 0x80);
     }
 }
+
+const HEX_LOWER: u8[16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+];
+
+// Canonical lowercase hex encoder (reused across `blake3`, `gfork_core`, `log`, `oidc`, `trace_ir`, `synth`).
+fn append_hex(out: u8[>..]&, bytes: const u8[:]) {
+    let base = out.len;
+    let n = bytes.len;
+    if n == 0 { return; }
+    out.resize(base + n * 2, 0);
+    for i in 0..n {
+        let b = bytes[i] as i64;
+        out[base + i * 2] = HEX_LOWER[b >> 4];
+        out[base + i * 2 + 1] = HEX_LOWER[b & 15];
+    }
+}
+
+fn append_hex_u64(out: u8[>..]&, v: u64) {
+    let base = out.len;
+    out.resize(base + 16, 0);
+    for i in 0..16 {
+        let shift = ((15 - i) * 4) as! u64;
+        out[base + i] = HEX_LOWER[((v >> shift) & 15) as i64];
+    }
+}

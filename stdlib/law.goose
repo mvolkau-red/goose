@@ -413,3 +413,49 @@ fn check_streaming_parity<F: fn(const u8[:], const i64[:], u8[>..]&) -> bool>(in
     }
     return true;
 }
+
+// Stage 43E (`CP-140a`): Coq-by-Reflection Exhaustive Finite-Domain Proof Kit (0 TCB!).
+// Evaluates a pure property over 100% of a finite domain (`256` u8s, `65,536` u16s, or `65,536` u8 pairs)
+// in `<2 ms`, returning `(true, -1)` on total proof or `(false, counterexample)` on the first failure.
+fn check_all_u8<F>(label: const u8[:] = "") -> bool, i64 {
+    let _ = label;
+    for i in 0..256 {
+        if !F(i as! u8) { return false, i; }
+    }
+    return true, -1;
+}
+
+fn check_all_u16<F>(label: const u8[:] = "") -> bool, i64 {
+    let _ = label;
+    for i in 0..65536 {
+        if !F(i as! u16) { return false, i; }
+    }
+    return true, -1;
+}
+
+fn check_all_u8_pair<F>(label: const u8[:] = "") -> bool, i64 {
+    let _ = label;
+    for a in 0..256 {
+        for b in 0..256 {
+            if !F(a as! u8, b as! u8) { return false, (a << 8) | b; }
+        }
+    }
+    return true, -1;
+}
+
+fn prove_all_u8<F>(label: const u8[:]) {
+    let ok, cex = check_all_u8(label) { x => F(x) };
+    if !ok { check_error("<law>", 1, str("law::prove_all_u8 `", label, "` failed at x=", cex)); }
+}
+
+fn prove_all_u16<F>(label: const u8[:]) {
+    let ok, cex = check_all_u16(label) { x => F(x) };
+    if !ok { check_error("<law>", 1, str("law::prove_all_u16 `", label, "` failed at x=", cex)); }
+}
+
+fn prove_all_u8_pair<F>(label: const u8[:]) {
+    let ok, cex = check_all_u8_pair(label) { a, b => F(a, b) };
+    if !ok {
+        check_error("<law>", 1, str("law::prove_all_u8_pair `", label, "` failed at a=", cex >> 8, ", b=", cex & 255));
+    }
+}

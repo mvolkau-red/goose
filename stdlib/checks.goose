@@ -11,6 +11,7 @@ import std;
 import comptime;
 import blake3;
 import app;
+import ilp;
 
 namespace checks;
 
@@ -1815,5 +1816,150 @@ fn anti_slop(max_bool_fields: i64 = 3, fail: bool = false) {
                 }
             }
         }
+    }
+}
+
+// 10. Actor / worker mailbox topology verifier (`CP-135c`):
+//     - Collects every non-stdlib `thread fn` and `@actor`-annotated worker root.
+//     - Propagates transitive `mput:<T>` sends and `mget:<T>`/`mpoll:<T>` receives over `decl_call_edges()`.
+//     - Verifies the actor-to-actor message graph is acyclic via `ilp::dag_is_acyclic()`.
+//     - Flags transitive `EF_BLOCKING` effects on `@actor`-annotated workers.
+fn actor_topology() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let edges = decl_call_edges();
+    let bnodes = decl_body_nodes();
+    let effs = decl_effects();
+    let nf = fns.len;
+    if nf == 0 { return; }
+
+    var is_actor_note: bool[>..] = [];
+    is_actor_note.resize(nf, false);
+    mark_fns_with_note(pool[..], fns[..], locs[..], "actor", is_actor_note[..]);
+
+    var actor_fns: i64[>..] = [];
+    for i in 0..nf {
+        if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        let is_thr = (fns[i].flags & DECL_THREAD) != 0;
+        if is_thr || is_actor_note[i] {
+            actor_fns.push(i);
+        }
+    }
+    let na = actor_fns.len;
+    if na == 0 { return; }
+
+    // Reject transitive blocking effects on `@actor`-annotated workers.
+    for ef in effs {
+        if ef.kind != EFFECT_MASK || ef.fn_ < 0 || ef.fn_ >= nf || !is_actor_note[ef.fn_] { continue; }
+        if (ef.line & EF_BLOCKING) != 0 {
+            let rfile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, ef.file) };
+            let rline = if ef.fn_ < locs.len { locs[ef.fn_].line } else { 1 };
+            check_error(rfile, rline,
+                        str("checks::actor_topology: @actor `", decl_str(pool, fns[ef.fn_].name),
+                            "` has transitive Blocking effect (", decl_str(pool, ef.detail), ")"));
+        }
+    }
+
+    // Build call-graph CSR.
+    var head: i64[>..] = [];
+    head.resize(nf + 1, 0);
+    for e in edges {
+        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
+            head[e.caller + 1] += 1;
+        }
+    }
+    for i in 0..nf { head[i + 1] += head[i]; }
+    var cur: i64[>..] = copy(head);
+    var adj: i64[>..] = [];
+    adj.resize(head[nf], 0);
+    for e in edges {
+        if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf {
+            adj[cur[e.caller]] = e.callee;
+            cur[e.caller] += 1;
+        }
+    }
+
+    // Index `mput:` / `mget:` / `mpoll:` body nodes by function.
+    var fn_send_a: i64[>..] = [];
+    var fn_send_ty: (const u8[:])[>..] = [];
+    var fn_recv_a: i64[>..] = [];
+    var fn_recv_ty: (const u8[:])[>..] = [];
+    for bn in bnodes {
+        if bn.kind != BODY_CALL || bn.fn_ < 0 || bn.fn_ >= nf { continue; }
+        let tgt = decl_str(pool, bn.target);
+        if starts_with(tgt, "mput:") {
+            var ty = tgt[5..];
+            if ends_with(ty, "!discard") { ty = ty[..ty.len - 8]; }
+            if ty.len > 0 { fn_send_a.push(bn.fn_); fn_send_ty.push(ty); }
+        } else if starts_with(tgt, "mget:") {
+            let ty = tgt[5..];
+            if ty.len > 0 { fn_recv_a.push(bn.fn_); fn_recv_ty.push(ty); }
+        } else if starts_with(tgt, "mpoll:") {
+            let ty = tgt[6..];
+            if ty.len > 0 { fn_recv_a.push(bn.fn_); fn_recv_ty.push(ty); }
+        }
+    }
+
+    // Collect transitive sends & receives per actor via BFS over the call graph.
+    var act_send_id: i64[>..] = [];
+    var act_send_ty: (const u8[:])[>..] = [];
+    var act_recv_id: i64[>..] = [];
+    var act_recv_ty: (const u8[:])[>..] = [];
+    var vis: bool[>..] = [];
+    var q: i64[>..] = [];
+    for ai in 0..na {
+        vis.resize(nf, false);
+        fill(vis[..], false);
+        q.clear();
+        let root = actor_fns[ai];
+        vis[root] = true;
+        q.push(root);
+        var qh: i64 = 0;
+        while qh < q.len {
+            let u = q[qh];
+            qh += 1;
+            for ei in head[u]..head[u + 1] {
+                let v = adj[ei];
+                if !vis[v] { vis[v] = true; q.push(v); }
+            }
+        }
+        for si in 0..fn_send_a.len {
+            if vis[fn_send_a[si]] {
+                act_send_id.push(ai);
+                act_send_ty.push(fn_send_ty[si]);
+            }
+        }
+        for ri in 0..fn_recv_a.len {
+            if vis[fn_recv_a[ri]] {
+                act_recv_id.push(ai);
+                act_recv_ty.push(fn_recv_ty[ri]);
+            }
+        }
+    }
+
+    // Build deduplicated directed actor graph (`u -> v` when actor `u` sends `T` and actor `v` receives `T`).
+    var eu: i64[>..] = [];
+    var ev: i64[>..] = [];
+    for si in 0..act_send_id.len {
+        let u = act_send_id[si];
+        let sty = act_send_ty[si];
+        for ri in 0..act_recv_id.len {
+            let v = act_recv_id[ri];
+            if u == v || act_recv_ty[ri] != sty { continue; }
+            var dup = false;
+            for k in 0..eu.len {
+                if eu[k] == u && ev[k] == v { dup = true; break; }
+            }
+            if !dup { eu.push(u); ev.push(v); }
+        }
+    }
+
+    if !ilp::dag_is_acyclic(na, eu[..], ev[..]) {
+        let f0 = actor_fns[0];
+        let rfile = if f0 < locs.len { decl_str(pool, locs[f0].file) } else { decl_str(pool, fns[f0].file) };
+        let rline = if f0 < locs.len { locs[f0].line } else { fns[f0].line };
+        check_error(rfile, rline,
+                    "checks::actor_topology: cyclic actor mailbox topology detected (break feedback loops asynchronously via WAL)");
     }
 }

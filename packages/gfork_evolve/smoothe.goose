@@ -4,12 +4,12 @@ namespace gfork_evolve;
 
 import std, math, egraph, csr, prof, gpu_hybrid;
 
-const NUM_EGRAPH_OPS: i64 = 21; // OP_CONST(0) .. OP_ZONE_SKIP(20)
+const NUM_EGRAPH_OPS: i64 = 23; // OP_CONST(0) .. OP_DELTA(22)
 const MAX_LGG_DEPTH:  i64 = 128;
 
 struct SmoothEGrad {
     soft_cost: f64     = 0.0,
-    d_op:      f64[21] = [0.0; 21], // exact d(soft_cost)/d(op_cost[op])
+    d_op:      f64[23] = [0.0; 23], // exact d(soft_cost)/d(op_cost[op])
     converged: bool    = false,
 }
 
@@ -257,7 +257,7 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
 fn calibrate_physical_cost_model(base_cm: const egraph::CostModel&, g: egraph::EGraph&, root_cls: u32,
                                  obs_rec: const prof::ProfileRecord&, hs: const gpu_hybrid::HybridState&,
                                  target_cost: f64, lr: f64 = 0.25, beta: f64 = 1.0) -> egraph::CostModel, SmoothEGrad {
-    var op_c: f64[21] = [1.0; 21];
+    var op_c: f64[23] = [1.0; 23];
     cost_model_to_vec(base_cm, op_c[..]);
     let gpu_spd = gpu_hybrid::hybrid_gpu_speedup(hs);
     if gpu_spd > 1.25 {

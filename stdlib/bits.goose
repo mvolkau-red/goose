@@ -249,39 +249,8 @@ fn bf_sort_dedup_u64(keys: const u64[:], uniq_out: u64[>..]&) {
     uniq_out.clear();
     if keys.len == 0 { return; }
     uniq_out.append(keys);
-    // Iterative heapsort (O(N log N), 0 recursion, 0 extra imports).
+    radix_sort_u64(uniq_out[..]);
     let n = uniq_out.len;
-    var start = n / 2;
-    while start > 0 {
-        start -= 1;
-        var root = start;
-        loop {
-            let child = root * 2 + 1;
-            if child >= n { break; }
-            var sw = root;
-            if uniq_out[sw] < uniq_out[child] { sw = child; }
-            if child + 1 < n && uniq_out[sw] < uniq_out[child + 1] { sw = child + 1; }
-            if sw == root { break; }
-            let tmp = uniq_out[root]; uniq_out[root] = uniq_out[sw]; uniq_out[sw] = tmp;
-            root = sw;
-        }
-    }
-    var end = n - 1;
-    while end > 0 {
-        let tmp = uniq_out[end]; uniq_out[end] = uniq_out[0]; uniq_out[0] = tmp;
-        var root: i64 = 0;
-        loop {
-            let child = root * 2 + 1;
-            if child >= end { break; }
-            var sw = root;
-            if uniq_out[sw] < uniq_out[child] { sw = child; }
-            if child + 1 < end && uniq_out[sw] < uniq_out[child + 1] { sw = child + 1; }
-            if sw == root { break; }
-            let t2 = uniq_out[root]; uniq_out[root] = uniq_out[sw]; uniq_out[sw] = t2;
-            root = sw;
-        }
-        end -= 1;
-    }
     var w: i64 = 1;
     for r in 1..n {
         if uniq_out[r] != uniq_out[w - 1] {
@@ -466,17 +435,13 @@ fn bf8_decode(buf: const u8[:], pos: i64&, out: BinaryFuse8&) -> bool {
 fn bf16_encode(bf: const BinaryFuse16&, out: u8[>..]&) {
     let base = out.len;
     let n = bf.fingerprints.len;
-    out.resize(base + 24 + n * 2, 0);
+    out.resize(base + 24, 0);
     store_le64(out[..], base + 0, bf.seed);
     store_le32(out[..], base + 8, bf.seg_len);
     store_le32(out[..], base + 12, bf.seg_len_mask);
     store_le32(out[..], base + 16, bf.seg_cnt_len);
     store_le32(out[..], base + 20, n as! u32);
-    for i in 0..n {
-        let v = bf.fingerprints[i];
-        out[base + 24 + i * 2] = v as! u8;
-        out[base + 24 + i * 2 + 1] = (v >> 8) as! u8;
-    }
+    if n > 0 { out.append(bytes_of(bf.fingerprints[..])); }
 }
 
 fn bf16_decode(buf: const u8[:], pos: i64&, out: BinaryFuse16&) -> bool {
@@ -497,10 +462,20 @@ fn bf16_decode(buf: const u8[:], pos: i64&, out: BinaryFuse16&) -> bool {
     out.seg_cnt_len = scl;
     out.fingerprints.clear();
     out.fingerprints.resize(n, 0);
-    for i in 0..n {
+    var i: i64 = 0;
+    while i + 4 <= n {
+        let w = load_le64(buf, pos + 24 + i * 2);
+        out.fingerprints[i + 0] = (w & 0xFFFF) as! u16;
+        out.fingerprints[i + 1] = ((w >> 16) & 0xFFFF) as! u16;
+        out.fingerprints[i + 2] = ((w >> 32) & 0xFFFF) as! u16;
+        out.fingerprints[i + 3] = ((w >> 48) & 0xFFFF) as! u16;
+        i += 4;
+    }
+    while i < n {
         let lo = buf[pos + 24 + i * 2] as u16;
         let hi = buf[pos + 24 + i * 2 + 1] as u16;
         out.fingerprints[i] = lo | (hi << 8);
+        i += 1;
     }
     pos += 24 + n * 2;
     return true;

@@ -7,7 +7,7 @@
 //
 // Zero-Tax Default Guarantee: 0% overhead unless a bucket/DB explicitly opts into
 // tamper-evident verification.
-import std, binary, blake3;
+import std, binary, blake3, crypto;
 
 namespace merkle_log;
 
@@ -124,13 +124,6 @@ pure fn is_pow2(n: i64) -> bool {
     return n > 0 && (n & (n - 1)) == 0;
 }
 
-@constant_time
-pure fn sig64_eq(a: const u8[64]&, b: const u8[64]&) -> bool {
-    var diff: u64 = 0;
-    for i in 0..64 { diff |= a[i] ^ b[i]; }
-    return ct_mask(diff == 0) != 0;
-}
-
 // ============================================================================
 // 1. 1-Line `Signer` Seam (64B Sig Slot: BLAKE3-HMAC in 34A2; Ed25519 in 37A)
 // ============================================================================
@@ -161,7 +154,7 @@ fn sign_bytes(s: const WitnessSigner&, payload: const u8[:]) -> u8[64] {
 
 fn verify_bytes(s: const WitnessSigner&, payload: const u8[:], sig: const u8[64]&) -> bool {
     let expected = sign_bytes(s, payload);
-    return sig64_eq(expected, sig);
+    return crypto::ct_eq(expected[..], sig[..]);
 }
 
 struct SignedCheckpoint {
