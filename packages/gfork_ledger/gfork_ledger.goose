@@ -323,14 +323,30 @@ struct ExpiryNode {
     xfr_idx:    i32 = 0,
 }
 
+// Stage 43D (`CP-210c`): Single-cache-line 64 B hot account projection for L1-resident lookups & prefetching!
+#align(64)
+struct AccountHot {
+    id:             U128 = U128 { lo: 0, hi: 0 },
+    debits_posted:  U128 = U128 { lo: 0, hi: 0 },
+    credits_posted: U128 = U128 { lo: 0, hi: 0 },
+    ledger:         u32  = 0,
+    flags:          u16  = 0,
+    _pad16:         u16  = 0,
+    _pad64:         u64  = 0,
+}
+#assert sizeof<AccountHot> == 64;
+
 root struct LedgerEngine {
     max_accounts:  i64               = 65536,
     max_transfers: i64               = 131072,
     accounts:      Account[>..]      = [],
+    acct_hot:      AccountHot[>..]   = [], // 64 B CL0 hot projection synced 1:1 with `accounts` (`CP-210c`)
     acct_ht:       i32[>..]          = [], // open-addressed: index + 1 (0 = empty)
+    acct_h2:       u8[>..]           = [], // 1 B H2 hash tag per slot (`CP-210c` — skips 128 B miss on collision!)
     transfers:     Transfer[>..]     = [],
     xfr_states:    u8[>..]           = [],
     xfr_ht:        i32[>..]          = [], // open-addressed: index + 1 (0 = empty)
+    xfr_h2:        u8[>..]           = [], // 1 B H2 hash tag per slot (`CP-210c`)
     exp_heap:      ExpiryNode[>..]   = [], // min-heap by `expires_ts`
     pending_exp:   ExpiryNode[>..]   = [], // chain-local deferred expiry pushes (0 zombies on rollback!)
     undo_stack:    UndoEntry[>..]    = [],
@@ -363,6 +379,20 @@ pure fn hash_u128(id: U128) -> u64 {
     return x;
 }
 
+pure inline fn ledger_h2(h: u64) -> u8 {
+    let t = (h >> 56) as! u8;
+    return if t == 0 { 1 } else { t };
+}
+
+inline fn acct_sync_hot(eng: LedgerEngine&, idx: i64) {
+    let a = eng.accounts[idx];
+    let ah = AccountHot {
+        id: a.id, debits_posted: a.debits_posted, credits_posted: a.credits_posted,
+        ledger: a.ledger, flags: a.flags, ..
+    };
+    if idx < eng.acct_hot.len { eng.acct_hot[idx] = ah; } else { eng.acct_hot.push(ah); }
+}
+
 fn ledger_init(eng: LedgerEngine&, max_accounts: i64 = 65536, max_transfers: i64 = 131072) {
     let ma = if max_accounts < 16 { 16 } else if max_accounts > MAX_TABLE_RECORDS { MAX_TABLE_RECORDS } else { max_accounts };
     let mt = if max_transfers < 16 { 16 } else if max_transfers > MAX_TABLE_RECORDS { MAX_TABLE_RECORDS } else { max_transfers };
@@ -371,6 +401,8 @@ fn ledger_init(eng: LedgerEngine&, max_accounts: i64 = 65536, max_transfers: i64
     // Pre-allocate backing arrays once at boot so hot transfer batches never realloc!
     eng.accounts.resize(ma, Account { .. });
     eng.accounts.clear();
+    eng.acct_hot.resize(ma, AccountHot { .. });
+    eng.acct_hot.clear();
     eng.transfers.resize(mt, Transfer { .. });
     eng.transfers.clear();
     eng.xfr_states.resize(mt, 0);
@@ -379,10 +411,16 @@ fn ledger_init(eng: LedgerEngine&, max_accounts: i64 = 65536, max_transfers: i64
     eng.pending_exp.clear();
     eng.undo_stack.clear();
     eng.wal_buf.clear();
+    let ah_cap = next_pow2(ma * 2);
     eng.acct_ht.clear();
-    eng.acct_ht.resize(next_pow2(ma * 2), 0);
+    eng.acct_ht.resize(ah_cap, 0);
+    eng.acct_h2.clear();
+    eng.acct_h2.resize(ah_cap, 0);
+    let xh_cap = next_pow2(mt * 2);
     eng.xfr_ht.clear();
-    eng.xfr_ht.resize(next_pow2(mt * 2), 0);
+    eng.xfr_ht.resize(xh_cap, 0);
+    eng.xfr_h2.clear();
+    eng.xfr_h2.resize(xh_cap, 0);
     eng.last_ts = 0;
     eng.batches_ok = 0;
     eng.expired_count = 0;
@@ -394,15 +432,20 @@ fn ledger_init(eng: LedgerEngine&, max_accounts: i64 = 65536, max_transfers: i64
 }
 
 // Finds account index (`>= 0`) and hash-table slot (`sl`), or `(-1, empty_ht_slot)` if absent.
+// Uses 1 B `acct_h2` tags + 64 B `acct_hot` to skip 128 B `Account` cache misses on hash collisions!
 fn acct_lookup(eng: const LedgerEngine&, id: U128) -> i32, i32 {
     let cap = eng.acct_ht.len;
     let mask = (cap - 1) as! u64;
-    var sl = (hash_u128(id) & mask) as! i64;
+    let h = hash_u128(id);
+    let tag = ledger_h2(h);
+    var sl = (h & mask) as! i64;
     for _ in 0..cap {
-        let e = eng.acct_ht[sl];
-        if e == 0 { return -1, sl as! i32; }
-        let idx = e - 1;
-        if u128_eq(eng.accounts[idx].id, id) { return idx, sl as! i32; }
+        let t = eng.acct_h2[sl];
+        if t == 0 { return -1, sl as! i32; }
+        if t == tag {
+            let idx = eng.acct_ht[sl] - 1;
+            if idx >= 0 && u128_eq(eng.acct_hot[idx].id, id) { return idx, sl as! i32; }
+        }
         sl = (sl + 1) & (cap - 1);
     }
     return -1, -1;
@@ -411,12 +454,16 @@ fn acct_lookup(eng: const LedgerEngine&, id: U128) -> i32, i32 {
 fn xfr_lookup(eng: const LedgerEngine&, id: U128) -> i32, i32 {
     let cap = eng.xfr_ht.len;
     let mask = (cap - 1) as! u64;
-    var sl = (hash_u128(id) & mask) as! i64;
+    let h = hash_u128(id);
+    let tag = ledger_h2(h);
+    var sl = (h & mask) as! i64;
     for _ in 0..cap {
-        let e = eng.xfr_ht[sl];
-        if e == 0 { return -1, sl as! i32; }
-        let idx = e - 1;
-        if u128_eq(eng.transfers[idx].id, id) { return idx, sl as! i32; }
+        let t = eng.xfr_h2[sl];
+        if t == 0 { return -1, sl as! i32; }
+        if t == tag {
+            let idx = eng.xfr_ht[sl] - 1;
+            if idx >= 0 && u128_eq(eng.transfers[idx].id, id) { return idx, sl as! i32; }
+        }
         sl = (sl + 1) & (cap - 1);
     }
     return -1, -1;
@@ -499,6 +546,7 @@ fn rollback_undo_to(eng: LedgerEngine&, mark: i64) {
             eng.accounts[ai].credits_pending = u.prev_cp;
             eng.accounts[ai].credits_posted = u.prev_cpost;
             eng.accounts[ai].flags = u.prev_flags;
+            acct_sync_hot(eng, ai);
             while u.ht_slot >= 0 && eng.bal_history.len > u.ht_slot {
                 let _ = eng.bal_history.pop();
             }
@@ -507,10 +555,11 @@ fn rollback_undo_to(eng: LedgerEngine&, mark: i64) {
         } else if u.kind == UNDO_XFR_INSERT {
             let _ = eng.transfers.pop();
             let _ = eng.xfr_states.pop();
-            if u.ht_slot >= 0 { eng.xfr_ht[u.ht_slot as i64] = 0; }
+            if u.ht_slot >= 0 { eng.xfr_ht[u.ht_slot as i64] = 0; eng.xfr_h2[u.ht_slot as i64] = 0; }
         } else if u.kind == UNDO_ACCT_INSERT {
             let _ = eng.accounts.pop();
-            if u.ht_slot >= 0 { eng.acct_ht[u.ht_slot as i64] = 0; }
+            let _ = eng.acct_hot.pop();
+            if u.ht_slot >= 0 { eng.acct_ht[u.ht_slot as i64] = 0; eng.acct_h2[u.ht_slot as i64] = 0; }
         }
     }
     eng.rollbacks += 1;
@@ -620,7 +669,9 @@ fn apply_one_account(eng: LedgerEngine&, acct_in: const Account&, ts: u64, recor
     stored.timestamp = ts;
     let idx = eng.accounts.len as! i32;
     eng.accounts.push(stored);
+    acct_sync_hot(eng, idx);
     eng.acct_ht[ht_sl as i64] = idx + 1;
+    eng.acct_h2[ht_sl as i64] = ledger_h2(hash_u128(stored.id));
     if record_undo {
         eng.undo_stack.push(UndoEntry { kind: UNDO_ACCT_INSERT, slot_idx: idx, ht_slot: ht_sl, .. });
     }
@@ -841,6 +892,9 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
         eng.transfers.push(stored);
         eng.xfr_states.push(XFR_ST_POSTED);
         eng.xfr_ht[xht_sl as i64] = idx + 1;
+        eng.xfr_h2[xht_sl as i64] = ledger_h2(hash_u128(stored.id));
+        acct_sync_hot(eng, di);
+        acct_sync_hot(eng, ci);
         if record_undo {
             eng.undo_stack.push(UndoEntry { kind: UNDO_XFR_INSERT, slot_idx: idx, ht_slot: xht_sl, .. });
         }
@@ -932,6 +986,9 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
     eng.transfers.push(stored);
     eng.xfr_states.push(if is_pend { XFR_ST_PENDING } else { XFR_ST_POSTED });
     eng.xfr_ht[xht_sl as i64] = idx + 1;
+    eng.xfr_h2[xht_sl as i64] = ledger_h2(hash_u128(stored.id));
+    acct_sync_hot(eng, di);
+    acct_sync_hot(eng, ci);
     if record_undo {
         eng.undo_stack.push(UndoEntry { kind: UNDO_XFR_INSERT, slot_idx: idx, ht_slot: xht_sl, .. });
     }
@@ -967,9 +1024,15 @@ fn create_transfers_batch(eng: LedgerEngine&, xfrs: const Transfer[:], batch_ts:
     if ht_len > 0 && xht_len > 0 {
         let warm = if n < ilp::PREFETCH_DIST { n } else { ilp::PREFETCH_DIST };
         for w in 0..warm {
-            prefetch_read(eng.xfr_ht[(hash_u128(xfrs[w].id) & xht_mask) as! i64], 2);
-            prefetch_read(eng.acct_ht[(hash_u128(xfrs[w].debit_account_id) & ht_mask) as! i64], 2);
-            prefetch_read(eng.acct_ht[(hash_u128(xfrs[w].credit_account_id) & ht_mask) as! i64], 2);
+            let xs = (hash_u128(xfrs[w].id) & xht_mask) as! i64;
+            let ds = (hash_u128(xfrs[w].debit_account_id) & ht_mask) as! i64;
+            let cs = (hash_u128(xfrs[w].credit_account_id) & ht_mask) as! i64;
+            prefetch_read(eng.xfr_h2[xs], 2);
+            prefetch_read(eng.xfr_ht[xs], 2);
+            prefetch_read(eng.acct_h2[ds], 2);
+            prefetch_read(eng.acct_ht[ds], 2);
+            prefetch_read(eng.acct_h2[cs], 2);
+            prefetch_read(eng.acct_ht[cs], 2);
         }
     }
 
@@ -980,22 +1043,28 @@ fn create_transfers_batch(eng: LedgerEngine&, xfrs: const Transfer[:], batch_ts:
 
     for i in 0..n {
         if ht_len > 0 && xht_len > 0 {
-            // Stage 43B 2-hop AMAC prefetch:
-            //   Hop 1 (`i + 8`): prefetch hash-table buckets `xfr_ht` & `acct_ht`
-            //   Hop 2 (`i + 4`): prefetch target 128 B `Account` structs in `eng.accounts[idx]`!
+            // Stage 43B/43D 2-hop AMAC prefetch:
+            //   Hop 1 (`i + 8`): prefetch H2 tag bytes (`xfr_h2`/`acct_h2`) & hash buckets (`xfr_ht`/`acct_ht`)
+            //   Hop 2 (`i + 4`): prefetch 64 B `AccountHot` structs in `eng.acct_hot[idx]`!
             if i + ilp::PREFETCH_DIST < n {
                 let pf_i = i + ilp::PREFETCH_DIST;
-                prefetch_read(eng.xfr_ht[(hash_u128(xfrs[pf_i].id) & xht_mask) as! i64], 2);
-                prefetch_read(eng.acct_ht[(hash_u128(xfrs[pf_i].debit_account_id) & ht_mask) as! i64], 2);
-                prefetch_read(eng.acct_ht[(hash_u128(xfrs[pf_i].credit_account_id) & ht_mask) as! i64], 2);
+                let xs = (hash_u128(xfrs[pf_i].id) & xht_mask) as! i64;
+                let ds = (hash_u128(xfrs[pf_i].debit_account_id) & ht_mask) as! i64;
+                let cs = (hash_u128(xfrs[pf_i].credit_account_id) & ht_mask) as! i64;
+                prefetch_read(eng.xfr_h2[xs], 2);
+                prefetch_read(eng.xfr_ht[xs], 2);
+                prefetch_read(eng.acct_h2[ds], 2);
+                prefetch_read(eng.acct_ht[ds], 2);
+                prefetch_read(eng.acct_h2[cs], 2);
+                prefetch_read(eng.acct_ht[cs], 2);
             }
             let pf2_d = ilp::PREFETCH_DIST >> 1;
             if i + pf2_d < n {
                 let pf2 = i + pf2_d;
                 let de = eng.acct_ht[(hash_u128(xfrs[pf2].debit_account_id) & ht_mask) as! i64];
-                if de > 0 && (de - 1) < eng.accounts.len { prefetch_read(eng.accounts[(de - 1) as i64], 3); }
+                if de > 0 && (de - 1) < eng.acct_hot.len { prefetch_read(eng.acct_hot[(de - 1) as i64], 3); }
                 let ce = eng.acct_ht[(hash_u128(xfrs[pf2].credit_account_id) & ht_mask) as! i64];
-                if ce > 0 && (ce - 1) < eng.accounts.len { prefetch_read(eng.accounts[(ce - 1) as i64], 3); }
+                if ce > 0 && (ce - 1) < eng.acct_hot.len { prefetch_read(eng.acct_hot[(ce - 1) as i64], 3); }
             }
         }
         let is_linked = (xfrs[i].flags & XFR_FLAG_LINKED) != 0;
@@ -1426,7 +1495,9 @@ fn apply_ledger_checkpoint(eng: LedgerEngine&, val: const u8[:]) -> bool {
         if ex >= 0 || sl < 0 { return false; }
         let idx = eng.accounts.len as! i32;
         eng.accounts.push(a);
+        acct_sync_hot(eng, idx);
         eng.acct_ht[sl] = idx + 1;
+        eng.acct_h2[sl] = ledger_h2(hash_u128(a.id));
     }
     for _ in 0..n_p {
         let xf = decode_transfer_128(val, pos);
@@ -1439,6 +1510,7 @@ fn apply_ledger_checkpoint(eng: LedgerEngine&, val: const u8[:]) -> bool {
         eng.transfers.push(xf);
         eng.xfr_states.push(XFR_ST_PENDING);
         eng.xfr_ht[sl] = idx + 1;
+        eng.xfr_h2[sl] = ledger_h2(hash_u128(xf.id));
         if exp_ts > 0 {
             heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
         }
@@ -1568,14 +1640,7 @@ fn replay_from_s3_dr<D, C>(eng: LedgerEngine&, lh: const s3_dr::LazyDrHandle&, s
         gfork_core::chunk_obj_key(ch.obj_digest, kbuf);
         raw.clear(); etag.clear();
         if !::obj_get(store, kbuf[..], raw, etag) { return false; }
-        plain.clear();
-        if ch.encrypted {
-            if !lh.aead.enabled || !s3_dr::open_chunk_aead(lh.aead, ch.max_lsn, ch.seg_id, ch.digest, raw[..], plain) {
-                return false;
-            }
-        } else {
-            plain.append(raw[..]);
-        }
+        if !s3_dr::unpack_dr_chunk(lh.aead, ch, raw[..], plain) { return false; }
         if !gfork_core::decode_cold_segment(plain[..], ch.digest, c_recs, c_arena) { return false; }
         for rec in c_recs {
             if rec.table_id != LEDGER_TABLE_ID { continue; }
@@ -1802,7 +1867,7 @@ fn ledger_evict_cold_xfrs(eng: LedgerEngine&, keep_recent: i64 = 1024) -> i64 {
     }
     eng.transfers.clear();
     eng.xfr_states.clear();
-    for i in 0..eng.xfr_ht.len { eng.xfr_ht[i] = 0; }
+    for i in 0..eng.xfr_ht.len { eng.xfr_ht[i] = 0; eng.xfr_h2[i] = 0; }
     eng.exp_heap.clear();
     for i in 0..kept_x.len {
         let xf = kept_x[i];
@@ -1811,7 +1876,7 @@ fn ledger_evict_cold_xfrs(eng: LedgerEngine&, keep_recent: i64 = 1024) -> i64 {
         let idx = eng.transfers.len as! i32;
         eng.transfers.push(xf);
         eng.xfr_states.push(st);
-        if sl >= 0 { eng.xfr_ht[sl as i64] = idx + 1; }
+        if sl >= 0 { eng.xfr_ht[sl as i64] = idx + 1; eng.xfr_h2[sl as i64] = ledger_h2(hash_u128(xf.id)); }
         if st == XFR_ST_PENDING && xf.timeout > 0 {
             let dur_ns = (xf.timeout as u64) * 1000000000;
             let exp_ts = if dur_ns <= U64_MAX - xf.timestamp { xf.timestamp + dur_ns } else { U64_MAX };
@@ -2017,7 +2082,9 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
                     if ex >= 0 || sl < 0 { return false; }
                     let idx = eng.accounts.len as! i32;
                     eng.accounts.push(a);
+                    acct_sync_hot(eng, idx);
                     eng.acct_ht[sl as i64] = idx + 1;
+                    eng.acct_h2[sl as i64] = ledger_h2(hash_u128(a.id));
                 }
                 for _ in 0..np {
                     let xf = decode_transfer_128(fv, pos);
@@ -2030,6 +2097,7 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
                     eng.transfers.push(xf);
                     eng.xfr_states.push(XFR_ST_PENDING);
                     eng.xfr_ht[sl as i64] = idx + 1;
+                    eng.xfr_h2[sl as i64] = ledger_h2(hash_u128(xf.id));
                     if exp_ts > 0 {
                         heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
                     }

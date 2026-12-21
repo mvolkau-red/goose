@@ -7,13 +7,15 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, sim, time, binary, storage_sim, gfork_core, gfork_kv, gfork_vsr, merkle_log, trace_ir, tcp;
+import std, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, merkle_log, trace_ir, tcp;
 
 namespace gfork_wire;
 
-const WIRE_MAGIC:     u16 = 0x474B; // "GK"
-const REQ_HDR_BYTES:  i64 = 16;
-const RESP_HDR_BYTES: i64 = 20;
+const WIRE_MAGIC:         u16 = 0x474B; // "GK"
+const REQ_HDR_BYTES:      i64 = 16;
+const RESP_HDR_BYTES:     i64 = 20;
+const WIRE_FLAG_LZ4:      u8  = 1;      // Stage 43D: optional LZ4 payload compression for >= 2 KiB values (`0` header bloat!)
+const WIRE_LZ4_MIN_BYTES: i64 = 2048;
 const MAX_WIRE_KEY:   i64 = 65536;
 const MAX_WIRE_VAL:   i64 = 4259916; // 4 MiB + 64 KiB key + 76 B VSR2 header so OP_VSR_MSG carries max VSR2 frames
 const MAX_RX_BUF:       i64 = 4325468; // REQ_HDR_BYTES (16) + MAX_WIRE_KEY (65536) + MAX_WIRE_VAL (4259916)
@@ -62,12 +64,12 @@ const RESP_OK:         i64 = 1;
 // 1. Native Binary Wire Codec (P1..P16 Pipelining, DoS-Bounded)
 // ============================================================================
 
-fn encode_req(op: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>..]&) {
+fn encode_req_flags(op: u8, flags: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>..]&) {
     let base = out.len;
     out.resize(base + REQ_HDR_BYTES, 0);
     binary::put_u16le(out[..], base + 0, WIRE_MAGIC);
     out[base + 2] = op;
-    out[base + 3] = 0;
+    out[base + 3] = flags;
     binary::put_u32le(out[..], base + 4, req_id);
     binary::put_u32le(out[..], base + 8, key.len as! u32);
     binary::put_u32le(out[..], base + 12, val.len as! u32);
@@ -75,16 +77,70 @@ fn encode_req(op: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>
     if val.len > 0 { out.append(val); }
 }
 
-fn encode_resp(status: u8, req_id: u32, lsn: u64, val: const u8[:], out: u8[>..]&) {
+fn encode_req(op: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>..]&) {
+    encode_req_flags(op, 0, req_id, key, val, out);
+}
+
+// Stage 43D: Auto-negotiates LZ4 via reserved header flag `rfl & 1` for values >= 2 KiB (bails if < 1.25x!).
+// Wire format when `rfl & 1`: `[orig_len:u32le][lz4_block]`.
+fn encode_req_lz4(op: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>..]&) {
+    if val.len >= WIRE_LZ4_MIN_BYTES && val.len <= MAX_WIRE_VAL {
+        var cbuf: u8[>..] = [];
+        binary::write_u32le(cbuf, val.len as! u32);
+        lz4::compress_block(val, cbuf);
+        if cbuf.len * 5 < val.len * 4 && cbuf.len <= MAX_WIRE_VAL {
+            encode_req_flags(op, WIRE_FLAG_LZ4, req_id, key, cbuf[..], out);
+            return;
+        }
+    }
+    encode_req_flags(op, 0, req_id, key, val, out);
+}
+
+fn encode_resp_flags(status: u8, flags: u8, req_id: u32, lsn: u64, val: const u8[:], out: u8[>..]&) {
     let base = out.len;
     out.resize(base + RESP_HDR_BYTES, 0);
     binary::put_u16le(out[..], base + 0, WIRE_MAGIC);
     out[base + 2] = status;
-    out[base + 3] = 0;
+    out[base + 3] = flags;
     binary::put_u32le(out[..], base + 4, req_id);
     binary::put_u64le(out[..], base + 8, lsn);
     binary::put_u32le(out[..], base + 16, val.len as! u32);
     if val.len > 0 { out.append(val); }
+}
+
+fn encode_resp(status: u8, req_id: u32, lsn: u64, val: const u8[:], out: u8[>..]&) {
+    encode_resp_flags(status, 0, req_id, lsn, val, out);
+}
+
+fn encode_resp_lz4(status: u8, req_id: u32, lsn: u64, val: const u8[:], out: u8[>..]&) {
+    if val.len >= WIRE_LZ4_MIN_BYTES && val.len <= MAX_WIRE_VAL {
+        var cbuf: u8[>..] = [];
+        binary::write_u32le(cbuf, val.len as! u32);
+        lz4::compress_block(val, cbuf);
+        if cbuf.len * 5 < val.len * 4 && cbuf.len <= MAX_WIRE_VAL {
+            encode_resp_flags(status, WIRE_FLAG_LZ4, req_id, lsn, cbuf[..], out);
+            return;
+        }
+    }
+    encode_resp_flags(status, 0, req_id, lsn, val, out);
+}
+
+fn wire_decompress_lz4(raw: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if raw.len < 4 { return false; }
+    let orig_len = binary::u32le(raw, 0) as i64;
+    if orig_len < 0 || orig_len > MAX_WIRE_VAL { return false; }
+    if !lz4::decompress_block(raw[4..], out, orig_len) || out.len != orig_len {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+// Stage 43D (`CP-127c`): `ilp::DbrRope` wire admission guard (sheds low-priority ops under Red pressure).
+fn wire_admit_request(rope: const ilp::DbrRope&, op: u8, req_id: u32) -> bool {
+    let hi_pri = op == OP_PING || op == OP_AUTH || op == OP_LSN || op == OP_QUIT || op == OP_VSR_MSG;
+    return ilp::dbr_admit(rope, "/wire", hi_pri, req_id);
 }
 
 fn encode_moved_payload(epoch: u64, target_shard: u32, target_addr: const u8[:], out: u8[>..]&) {
@@ -108,6 +164,38 @@ fn decode_moved_payload(buf: const u8[:], epoch: u64&, target_shard: u32&, addr_
     };
     if !ok { return false; }
     if buf.len > 12 { addr_out.append(buf[12..]); }
+    return true;
+}
+
+fn decode_resp_val(buf: const u8[:], pos: i64&, status: u8&, req_id: u32&, lsn: u64&,
+                   val_out: u8[>..]&) -> bool {
+    val_out.clear();
+    if pos < 0 || pos + RESP_HDR_BYTES > buf.len { return false; }
+    var ok_hdr = false;
+    var fl: u8 = 0;
+    var vlen: i64 = 0;
+    match buf[pos..pos + RESP_HDR_BYTES] {
+        #bits(magic: u16le, st: u8, rfl: u8, rid: u32le, rlsn: u64le, vl: u32le) => {
+            if magic == WIRE_MAGIC && (rfl == 0 || rfl == WIRE_FLAG_LZ4) {
+                status = st;
+                fl = rfl;
+                req_id = rid;
+                lsn = rlsn;
+                vlen = vl;
+                ok_hdr = true;
+            }
+        },
+        _ => {},
+    };
+    if !ok_hdr { return false; }
+    if vlen < 0 || vlen > MAX_WIRE_VAL || vlen > buf.len - (pos + RESP_HDR_BYTES) { return false; }
+    let raw = buf[pos + RESP_HDR_BYTES..pos + RESP_HDR_BYTES + vlen];
+    if (fl & WIRE_FLAG_LZ4) != 0 {
+        if !wire_decompress_lz4(raw, val_out) { return false; }
+    } else if raw.len > 0 {
+        val_out.append(raw);
+    }
+    pos += RESP_HDR_BYTES + vlen;
     return true;
 }
 
@@ -232,6 +320,7 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
                              rx: const u8[:], tx: u8[>..]&) -> i64, bool {
     var pos: i64 = 0;
     var val_tmp: u8[>..] = [];
+    var lz4_tmp: u8[>..] = [];
     var set_ops: gfork_kv::KvBatchOp[>..] = [];
     var set_rids: u32[>..] = [];
     var get_koffs: i64[>..] = [];
@@ -241,14 +330,16 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
     while pos + REQ_HDR_BYTES <= rx.len {
         var ok_magic = false;
         var op: u8 = 0;
+        var fl: u8 = 0;
         var req_id: u32 = 0;
         var klen: i64 = 0;
         var vlen: i64 = 0;
         match rx[pos..pos + REQ_HDR_BYTES] {
             #bits(magic: u16le, rop: u8, rfl: u8, rid: u32le, kl: u32le, vl: u32le) => {
-                if magic == WIRE_MAGIC && rfl == 0 {
+                if magic == WIRE_MAGIC && (rfl == 0 || rfl == WIRE_FLAG_LZ4) {
                     ok_magic = true;
                     op = rop;
+                    fl = rfl;
                     req_id = rid;
                     klen = kl;
                     vlen = vl;
@@ -271,9 +362,30 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
         if need > rx.len - pos { break; }
         let koff = pos + REQ_HDR_BYTES;
         let voff = koff + klen;
+        let vend = pos + need;
         let key = rx[koff..voff];
-        let val = rx[voff..pos + need];
+        let is_lz4 = (fl & WIRE_FLAG_LZ4) != 0;
         pos += need;
+        if is_lz4 {
+            if !wire_decompress_lz4(rx[voff..vend], lz4_tmp) {
+                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_LZ4", tx);
+                return pos, true;
+            }
+            if op == OP_SET {
+                flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
+                flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);
+                if wire_is_reserved_key(key) {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
+                } else {
+                    let lsn_s, ok_s = gfork_kv::kv_put(kv, core, dev, s, key, lz4_tmp[..]);
+                    if ok_s { encode_resp(ST_OK, req_id, lsn_s, "", tx); }
+                    else { encode_resp(ST_ERR, req_id, kv.global_lsn, "PUT_FAILED", tx); }
+                }
+                continue;
+            }
+        }
         if op == OP_SET {
             if wire_is_reserved_key(key) {
                 flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
@@ -294,6 +406,7 @@ fn dispatch_wire_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
         if set_ops.len > 0 {
             flush_wire_set_view(kv, core, dev, s, rx, set_ops, set_rids, false, tx);
         }
+        let val = if is_lz4 { lz4_tmp[..] } else { rx[voff..vend] };
         if op == OP_GET {
             if wire_is_reserved_key(key) {
                 flush_wire_get_batch(kv, core, dev, s, rx, get_koffs, get_klens, get_rids, mget_ents, val_tmp, tx);

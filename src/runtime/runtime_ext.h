@@ -1067,6 +1067,13 @@ static GS_INLINE uint32_t gs_v32_movemask_32_sw(const void *a) {
     for (int i = 0; i < 8; i++) m |= ((pa[i] >> 31) & 1u) << i;
     return m;
 }
+static GS_INLINE uint32_t gs_v32_cmpgt_mask8_f32_bytes_sw(sl_u8 s, int64_t boff, float thresh) {
+    float v[8];
+    memcpy(v, s.data + boff, 32);
+    uint32_t m = 0;
+    for (int i = 0; i < 8; i++) { if (v[i] > thresh) m |= (1u << i); }
+    return m;
+}
 static GS_INLINE void gs_v32_cmplt_f32_sw(const void *a, const void *b, void *out) {
     float pa[8], pb[8]; uint32_t r[8];
     memcpy(pa, a, 32); memcpy(pb, b, 32);
@@ -1419,6 +1426,10 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_pmovzxbd_hw(const void *src8, void *out
 static GS_TGT_AVX2 GS_INLINE uint32_t gs_v32_movemask_32_hw(const void *a) {
     return (uint32_t)_mm256_movemask_ps(_mm256_loadu_ps((const float *)a));
 }
+static GS_TGT_AVX2 GS_INLINE uint32_t gs_v32_cmpgt_mask8_f32_bytes_hw(sl_u8 s, int64_t boff, float thresh) {
+    return (uint32_t)_mm256_movemask_ps(
+        _mm256_cmp_ps(_mm256_set1_ps(thresh), _mm256_loadu_ps((const float *)(s.data + boff)), _CMP_LT_OQ));
+}
 static GS_TGT_AVX2 GS_INLINE void gs_v32_cmplt_f32_hw(const void *a, const void *b, void *out) {
     _mm256_storeu_ps((float *)out, _mm256_cmp_ps(_mm256_loadu_ps((const float *)a),
                                                  _mm256_loadu_ps((const float *)b), _CMP_LT_OQ));
@@ -1714,6 +1725,12 @@ static GS_INLINE uint32_t gs_v32_movemask_32_hw(const void *a) {
     return (uint32_t)wasm_i32x4_bitmask(wasm_v128_load(p)) |
            ((uint32_t)wasm_i32x4_bitmask(wasm_v128_load(p + 16)) << 4);
 }
+static GS_INLINE uint32_t gs_v32_cmpgt_mask8_f32_bytes_hw(sl_u8 s, int64_t boff, float thresh) {
+    const uint8_t *p = s.data + boff;
+    v128_t vt = wasm_f32x4_splat(thresh);
+    return (uint32_t)wasm_i32x4_bitmask(wasm_f32x4_lt(vt, wasm_v128_load(p))) |
+           ((uint32_t)wasm_i32x4_bitmask(wasm_f32x4_lt(vt, wasm_v128_load(p + 16))) << 4);
+}
 GS_W2_BIN(gs_v32_cmplt_f32_hw, wasm_f32x4_lt)
 GS_W2_BIN(gs_v32_cmple_f32_hw, wasm_f32x4_le)
 GS_W2_BIN(gs_v32_cmpeq_f32_hw, wasm_f32x4_eq)
@@ -1881,3 +1898,4 @@ GS_W2_BIN(gs_v32_sign_i8_hw, gs_w_sign_i8_16)
 #define gs_v32_perm2x128_hi(a, b, o) GS_SIMD_CAT(gs_v32_perm2x128_hi_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_rotr_u32(a, r, o) GS_SIMD_CAT(gs_v32_rotr_u32_, GS_SIMD_AVX2_MODE)((a), (r), (o))
 #define gs_v16_rotr_u32(a, r, o) GS_SIMD_CAT(gs_v16_rotr_u32_, GS_SIMD_AVX2_MODE)((a), (r), (o))
+#define gs_v32_cmpgt_mask8_f32_bytes(s, boff, thresh) GS_SIMD_CAT(gs_v32_cmpgt_mask8_f32_bytes_, GS_SIMD_AVX2_MODE)((s), (boff), (thresh))

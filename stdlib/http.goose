@@ -1449,12 +1449,42 @@ trusted fn abort_response(port: linear ResponsePort) {
     let _ .= port;
 }
 
-// Zero-byte sealed compile-time UTF-8 proof witness (unforgeable outside this module / trusted fns).
+// Zero-byte sealed compile-time UTF-8 proof witness (legacy compat).
 sealed struct ValidUtf8Witness {}
 
 trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
     if !valid_utf8(s) { return ValidUtf8Witness {}, false; }
     return ValidUtf8Witness {}, true;
+}
+
+// Stage 43D (Pulled `50B` Core): Zero-`trusted` slice-bound UTF-8 & ASCII witnesses!
+// Exact 16 B slice ABI, unforgeable outside `stdlib/http.goose`, `0` `trusted fn`s!
+sealed struct ValidUtf8Slice {
+    raw: const u8[:] = "",
+}
+
+pure fn validate_utf8_slice(s: const u8[:]) -> ValidUtf8Slice, bool {
+    if !valid_utf8(s) { return ValidUtf8Slice { raw: s[0..0] }, false; }
+    return ValidUtf8Slice { raw: s }, true;
+}
+
+pure inline fn utf8_bytes(w: ValidUtf8Slice) -> const u8[:] {
+    return w.raw;
+}
+
+sealed struct AsciiSlice {
+    raw: const u8[:] = "",
+}
+
+pure fn validate_ascii_slice(s: const u8[:]) -> AsciiSlice, bool {
+    for b in s {
+        if b >= 128 { return AsciiSlice { raw: s[0..0] }, false; }
+    }
+    return AsciiSlice { raw: s }, true;
+}
+
+pure inline fn ascii_bytes(w: AsciiSlice) -> const u8[:] {
+    return w.raw;
 }
 
 // ---- HTTP/1.1 Client, Cookie & MIME Helpers ----

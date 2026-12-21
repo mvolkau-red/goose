@@ -248,3 +248,63 @@ fn handle_moved(rt: StaticShardRouter&, payload: const u8[:], hop: i64,
     }
     return true, RouteDecision { kind: RouteTargetKind.Primary, shard_id: target_sid, node_id: ep.primary_id, epoch: new_epoch };
 }
+
+// Stage 43D (`CP-127c`): Wait-free `AtomicSnap<RoutingTableSnap>` publication & read-only concurrent routing!
+struct RoutingTableSnap {
+    n_shards:     i64             = 0,
+    global_epoch: u64             = 1,
+    shards:       ShardEndpoint[64] = [ShardEndpoint {}; 64],
+}
+
+fn router_snap_init(rt: const StaticShardRouter&) -> AtomicSnap<RoutingTableSnap> {
+    return atomic_snap_init(RoutingTableSnap {
+        n_shards:     rt.n_shards,
+        global_epoch: rt.global_epoch,
+        shards:       rt.shards,
+    });
+}
+
+fn router_snap_publish(snap: AtomicSnap<RoutingTableSnap>&, rt: const StaticShardRouter&) -> u64 {
+    return atomic_snap_publish(snap, RoutingTableSnap {
+        n_shards:     rt.n_shards,
+        global_epoch: rt.global_epoch,
+        shards:       rt.shards,
+    });
+}
+
+fn route_write_snap(snap: const AtomicSnap<RoutingTableSnap>&, key: const u8[:]) -> RouteDecision {
+    let rt = atomic_snap_read(snap);
+    if rt.n_shards <= 0 || rt.n_shards > MAX_SHARDS { return RouteDecision {}; }
+    let sid = shard_of_key(key, rt.n_shards);
+    let ep = rt.shards[sid as i64];
+    if !ep.primary_alive {
+        return RouteDecision { kind: RouteTargetKind.Unavailable, shard_id: sid, node_id: -1, epoch: ep.epoch };
+    }
+    return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
+}
+
+fn route_read_snap(snap: const AtomicSnap<RoutingTableSnap>&, key: const u8[:],
+                   min_lsn: u64, prefer_learner: bool = true, rr_hint: i64 = 0) -> RouteDecision {
+    let rt = atomic_snap_read(snap);
+    if rt.n_shards <= 0 || rt.n_shards > MAX_SHARDS { return RouteDecision {}; }
+    let sid = shard_of_key(key, rt.n_shards);
+    let ep = rt.shards[sid as i64];
+    if prefer_learner && ep.learner_count > 0 {
+        let start = (if rr_hint >= 0 { rr_hint } else { 0 }) % ep.learner_count;
+        for step in 0..ep.learner_count {
+            let slot = (start + step) % ep.learner_count;
+            if ep.learner_alives[slot] && ep.learner_ids[slot] >= 0 && ep.learner_lsns[slot] >= min_lsn {
+                return RouteDecision {
+                    kind: RouteTargetKind.Learner,
+                    shard_id: sid,
+                    node_id: ep.learner_ids[slot],
+                    epoch: ep.epoch,
+                };
+            }
+        }
+    }
+    if !ep.primary_alive {
+        return RouteDecision { kind: RouteTargetKind.Unavailable, shard_id: sid, node_id: -1, epoch: ep.epoch };
+    }
+    return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
+}

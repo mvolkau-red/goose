@@ -470,41 +470,142 @@ fn dbr_admit(rope: const DbrRope&, path: const u8[:], priority_hi: bool, seq: u6
 //     set `keep_alive = true` if work remains (default `true`), `false` if already finished.
 //   - When `is_init == false`: advance `slot` one hop (issuing `prefetch_read` for next hop);
 //     leave `keep_alive = true` while still in flight, set `keep_alive = false` when finished!
-fn interleave_coros<C, F>(n: i64, width: i64 = 8) {
-    if n <= 0 { return; }
-    let w = clamp(width, 1, 16);
-    var ring:   C[16]    = [default<C>(); 16];
-    var active: bool[16] = [false; 16];
-    var next_i: i64 = 0;
-    var alive:  i64 = 0;
+struct CoroRing<C, const W: i64> {
+    slots: C[W],
+}
 
-    // Round-robin AMAC scheduling: advance active lanes and refill idle slots with fresh `default<C>()`.
-    loop {
-        for k in 0..w {
-            if active[k] {
-                var ka = true;
-                F(-1, false, &ring[k], &ka);
-                if !ka {
-                    active[k] = false;
-                    alive -= 1;
-                }
+// Stage 43D (`CP-123b`): Compile-time `<const W: i64>` AMAC scheduler with `u32` active bitmask + `ctz`
+// (eliminates `bool[16]` scans; `w_limit` supports arbitrary runtime widths without code duplication).
+fn interleave_coros_w<const W: i64, C, F>(n: i64, w_limit: i64 = 16) {
+    if n <= 0 { return; }
+    var ring = CoroRing<C, W> { .. };
+    var active_mask: u32 = 0;
+    let w_val = clamp(min(ring.slots.len, w_limit), 1, 16);
+    let full_mask: u32 = if w_val == 16 { 0xFFFF } else { ((1 as u32) << (w_val as u32)) - 1 };
+    var next_i: i64 = 0;
+
+    // Fill initial slots directly.
+    var init_free = full_mask;
+    while init_free != 0 && next_i < n {
+        let k = ctz(init_free as u64);
+        init_free &= init_free - 1;
+        while next_i < n {
+            let i = next_i;
+            next_i += 1;
+            var ka = true;
+            F(i, true, &ring.slots[k], &ka);
+            if ka {
+                active_mask |= (1 as u32) << (k as u32);
+                break;
             }
-            if !active[k] {
+            ring.slots[k] = default<C>();
+        }
+    }
+
+    // Main AMAC loop: iterate ONLY active lanes via `ctz`, refilling completed slots in-place.
+    while active_mask != 0 {
+        var todo = active_mask;
+        while todo != 0 {
+            let k = ctz(todo as u64);
+            todo &= todo - 1;
+            var ka = true;
+            F(-1, false, &ring.slots[k], &ka);
+            if !ka {
+                active_mask &= ~((1 as u32) << (k as u32));
                 while next_i < n {
                     let i = next_i;
                     next_i += 1;
-                    ring[k] = default<C>();
-                    var ka = true;
-                    F(i, true, &ring[k], &ka);
-                    if ka {
-                        active[k] = true;
-                        alive += 1;
+                    ring.slots[k] = default<C>();
+                    var ka2 = true;
+                    F(i, true, &ring.slots[k], &ka2);
+                    if ka2 {
+                        active_mask |= (1 as u32) << (k as u32);
                         break;
                     }
                 }
             }
         }
-        if alive == 0 && next_i >= n { break; }
+    }
+}
+
+fn interleave_coros<C, F>(n: i64, width: i64 = 8) {
+    if n <= 0 { return; }
+    let w = clamp(width, 1, 16);
+    if w == 8 {
+        interleave_coros_w<8, C>(n) { idx, is_init, slot, ka => F(idx, is_init, slot, ka) };
+    } else if w == 16 {
+        interleave_coros_w<16, C>(n) { idx, is_init, slot, ka => F(idx, is_init, slot, ka) };
+    } else if w == 4 {
+        interleave_coros_w<4, C>(n) { idx, is_init, slot, ka => F(idx, is_init, slot, ka) };
+    } else {
+        interleave_coros_w<16, C>(n, w) { idx, is_init, slot, ka => F(idx, is_init, slot, ka) };
+    }
+}
+
+// Stage 43D (Pulled `50B` Core): Native stackless `coro fn` `<const W>` AMAC scheduler!
+// Multiplexes up to `W` (`1..16`) live Goose `coro fn` value frames on the stack (zero heap allocs,
+// zero manual state machines!) using a `u32` active bitmask + `ctz`:
+//   - `F(idx: i64, is_done: bool, frame: C&)`:
+//     - When `is_done == false`: assign `frame = my_coro { ... }` for work item `idx` (`0..n-1`).
+//     - When `is_done == true`: consume completed `frame` (e.g., `out[idx] = result(frame)`).
+fn interleave_coro_fn<const W: i64, C, F>(n: i64) {
+    if n <= 0 { return; }
+    var ring = CoroRing<C, W> { .. };
+    var idxs = CoroRing<i64, W> { .. };
+    let w_val = clamp(ring.slots.len, 1, 16);
+    var active_mask: u32 = 0;
+    var next_i: i64 = 0;
+    let init_cnt = if n < w_val { n } else { w_val };
+    for k in 0..init_cnt {
+        if next_i >= n { break; }
+        let i = next_i;
+        next_i += 1;
+        F(i, false, &ring.slots[k]);
+        idxs.slots[k] = i;
+        let _, yielded = resume(ring.slots[k]);
+        if yielded {
+            active_mask |= (1 as u32) << (k as u32);
+        } else {
+            F(i, true, &ring.slots[k]);
+            while next_i < n {
+                let ni = next_i;
+                next_i += 1;
+                F(ni, false, &ring.slots[k]);
+                idxs.slots[k] = ni;
+                let _, y2 = resume(ring.slots[k]);
+                if y2 {
+                    active_mask |= (1 as u32) << (k as u32);
+                    break;
+                } else {
+                    F(ni, true, &ring.slots[k]);
+                }
+            }
+        }
+    }
+    while active_mask != 0 {
+        var todo = active_mask;
+        while todo != 0 {
+            let k = ctz(todo as u64);
+            todo &= todo - 1;
+            let _, yielded = resume(ring.slots[k]);
+            if !yielded {
+                F(idxs.slots[k], true, &ring.slots[k]);
+                active_mask &= ~((1 as u32) << (k as u32));
+                while next_i < n {
+                    let ni = next_i;
+                    next_i += 1;
+                    F(ni, false, &ring.slots[k]);
+                    idxs.slots[k] = ni;
+                    let _, y2 = resume(ring.slots[k]);
+                    if y2 {
+                        active_mask |= (1 as u32) << (k as u32);
+                        break;
+                    } else {
+                        F(ni, true, &ring.slots[k]);
+                    }
+                }
+            }
+        }
     }
 }
 

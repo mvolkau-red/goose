@@ -14,13 +14,28 @@
 //     and `_idem/<key>` atomic idempotency-key helpers
 //   - Cross-shard Durable-Intent 2PC (`gfork_2pc`) with monotone Lamport `commit_ts`
 //   - Total-Cluster-Annihilation PITR DR with authenticated WAL chain + witnessed MMR root
-import std, os, sim, binary, blake3, bits, law, storage_sim, gfork_core, merkle_log, gfork_2pc, ilp;
+import std, os, sim, binary, blake3, bits, law, vsimd, storage_sim, gfork_core, merkle_log, gfork_2pc, ilp;
 
 namespace gfork_kv;
 
-const MAX_SHARDS:  i64 = 60; // Exact 1:1 mapping to GforkCore table IDs 1..60 (61=stream, 62=2PC, 63=cursors)
-const HASH_EMPTY:  u64 = 0;
-const TX_TABLE_ID: u8  = gfork_core::TX_TABLE_ID;
+const MAX_SHARDS:   i64 = 60; // Exact 1:1 mapping to GforkCore table IDs 1..60 (61=stream, 62=2PC, 63=cursors)
+const HASH_EMPTY:   u64 = 0;
+const SWISS_EMPTY:  u8  = 0x80; // Top bit = 1 => empty; occupied slots store 7-bit H2 tag (`0..127`)
+const HOT_FL_TOMB:  u32 = 1;
+const HOT_FL_COLD:  u32 = 2;
+const HOT_FL_TTL:   u32 = 4;
+const HOT_FL_BIG:   u32 = 8;
+const TX_TABLE_ID:  u8  = gfork_core::TX_TABLE_ID;
+
+// Compact 24 B hot metadata aligned 1:1 with `ents[]` (2.67 entries/CL vs 104 B `KvEntry`, `CP-210a`!).
+struct KvHotMeta {
+    key_off: u32 = 0,
+    key_len: u32 = 0,
+    val_off: u32 = 0,
+    val_len: u32 = 0,
+    hash_lo: u32 = 0,
+    flags:   u32 = 0,
+}
 
 enum Durability {
     QuorumSync,  // Durable CRC32C WAL fsync (+ VSR quorum in multi-node clusters)
@@ -108,12 +123,16 @@ fn batch_del(b: KvBatch&, key: const u8[:]) {
 // ============================================================================
 
 pure fn kv_hash64(key: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in key {
-        h ^= b;
-        h *= 1099511628211;
-    }
+    // Stage 43D (`CP-210a`): 8B-word-mixed `std::hash` + avalanche finalizer (never 0!).
+    var h = hash(key);
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCD;
+    h ^= h >> 33;
     return if h == HASH_EMPTY { 1 } else { h };
+}
+
+pure inline fn kv_h2(h: u64) -> u8 {
+    return ((h >> 57) & 0x7F) as! u8;
 }
 
 pure fn kv_shard_of(key: const u8[:], n_shards: i64) -> i64 {
@@ -169,14 +188,15 @@ root struct GforkKV {
     lamport_ts:    u64                        = 0,
     s3_synced_lsn: u64                        = 0,
     now_wall_ns:   i64                        = 0,
-    // Hot power-of-two flat open-addressed SwissTable-style index
+    // Stage 43D (`CP-210a`): 5 B/slot SIMD SwissTable (`1 B tab_ctrl` + `4 B tab_ent`, +16 mirrored tail!)
     tab_cap:    i64                        = 0,
     tab_mask:   i64                        = 0,
     tab_used:   i64                        = 0,
-    tab_h:      u64[>..]                   = [],
-    tab_ent:    i64[>..]                   = [],
-    // Dense KV entry table + grow-only byte arena (zero-copy Hot/Warm reads + watermark compaction!)
+    tab_ctrl:   u8[>..]                    = [],
+    tab_ent:    i32[>..]                   = [],
+    // Dense KV entry table + compact 24 B hot lookup slice + grow-only byte arena
     ents:             KvEntry[>..]         = [],
+    hot_meta:         KvHotMeta[>..]       = [],
     arena:            u8[>..]              = [],
     live_arena_bytes: i64                  = 0,
     arena_gen:        u64                  = 0,
@@ -224,11 +244,12 @@ fn kv_reset_mem(kv: GforkKV&, cfg_in: KvConfig, init_cap: i64 = 256) {
     kv.tab_cap = cap;
     kv.tab_mask = cap - 1;
     kv.tab_used = 0;
-    kv.tab_h.clear();
-    kv.tab_h.resize(cap, HASH_EMPTY);
+    kv.tab_ctrl.clear();
+    kv.tab_ctrl.resize(cap + 16, SWISS_EMPTY);
     kv.tab_ent.clear();
     kv.tab_ent.resize(cap, -1);
     kv.ents.clear();
+    kv.hot_meta.clear();
     kv.arena.clear();
     kv.live_arena_bytes = 0;
     kv.arena_gen += 1;
@@ -270,44 +291,95 @@ pure fn entry_val(kv: const GforkKV&, ei: i64) -> const u8[:] {
     return kv.arena[e.val_off..e.val_off + e.val_len];
 }
 
+inline fn kv_sync_hot_meta(kv: GforkKV&, ei: i64) {
+    let e = kv.ents[ei];
+    var fl: u32 = 0;
+    if e.tomb { fl |= HOT_FL_TOMB; }
+    if e.is_cold { fl |= HOT_FL_COLD; }
+    if e.expire_wall_ns > 0 { fl |= HOT_FL_TTL; }
+    if e.key_off > 0x7FFFFFFF || e.val_off > 0x7FFFFFFF || e.key_len > 0x7FFFFFFF || e.val_len > 0x7FFFFFFF {
+        fl |= HOT_FL_BIG;
+    }
+    let hm = KvHotMeta {
+        key_off: e.key_off as! u32,
+        key_len: e.key_len as! u32,
+        val_off: e.val_off as! u32,
+        val_len: e.val_len as! u32,
+        hash_lo: (e.hash & 0xFFFFFFFF) as! u32,
+        flags:   fl,
+    };
+    if ei < kv.hot_meta.len { kv.hot_meta[ei] = hm; } else { kv.hot_meta.push(hm); }
+}
+
+inline fn kv_ctrl_set(ctrl: u8[:], cap: i64, slot: i64, c: u8) {
+    ctrl[slot] = c;
+    if slot < 16 { ctrl[cap + slot] = c; }
+}
+
 fn kv_rehash(kv: GforkKV&, new_cap: i64) {
     let mask = new_cap - 1;
-    var nh: u64[>..] = [];
-    var ne: i64[>..] = [];
-    nh.resize(new_cap, HASH_EMPTY);
+    var nc: u8[>..] = [];
+    var ne: i32[>..] = [];
+    nc.resize(new_cap + 16, SWISS_EMPTY);
     ne.resize(new_cap, -1);
+    let vemp = vsimd::splat_u8x16(SWISS_EMPTY);
     var used: i64 = 0;
     for i in 0..kv.tab_cap {
-        let h = kv.tab_h[i];
-        if h != HASH_EMPTY {
+        if kv.tab_ctrl[i] != SWISS_EMPTY {
             let ei = kv.tab_ent[i];
-            var slot = (h as! i64) & mask;
-            while nh[slot] != HASH_EMPTY { slot = (slot + 1) & mask; }
-            nh[slot] = h;
-            ne[slot] = ei;
-            used += 1;
+            let h = kv.ents[ei].hash;
+            let h2 = kv_h2(h);
+            var pos = (h as! i64) & mask;
+            loop {
+                let g = vsimd::load_u8x16(nc[..], pos);
+                let em = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vemp)) as u64;
+                if em != 0 {
+                    let sl = (pos + ctz(em)) & mask;
+                    kv_ctrl_set(nc[..], new_cap, sl, h2);
+                    ne[sl] = ei;
+                    used += 1;
+                    break;
+                }
+                pos = (pos + 16) & mask;
+            }
         }
     }
     kv.tab_cap = new_cap;
     kv.tab_mask = mask;
     kv.tab_used = used;
-    kv.tab_h.clear();
-    kv.tab_h.append(nh[..]);
+    kv.tab_ctrl.clear();
+    kv.tab_ctrl.append(nc[..]);
     kv.tab_ent.clear();
     kv.tab_ent.append(ne[..]);
 }
 
+// 16-wide SIMD SwissTable lookup (`5 B/slot`, 0 wrap-around branches via +16 mirrored ctrl tail!).
 fn kv_find_slot(kv: const GforkKV&, key: const u8[:], h: u64) -> i64 {
+    let cap = kv.tab_cap;
+    if cap <= 0 { return -1; }
     let mask = kv.tab_mask;
-    var slot = (h as! i64) & mask;
-    for _ in 0..kv.tab_cap {
-        let th = kv.tab_h[slot];
-        if th == HASH_EMPTY { return -1; }
-        if th == h {
-            let ei = kv.tab_ent[slot];
-            if ei >= 0 && entry_key(kv, ei) == key { return slot; }
+    let h2 = kv_h2(h);
+    let vh2 = vsimd::splat_u8x16(h2);
+    let vemp = vsimd::splat_u8x16(SWISS_EMPTY);
+    var pos = (h as! i64) & mask;
+    var probed: i64 = 0;
+    while probed < cap {
+        let g = vsimd::load_u8x16(kv.tab_ctrl[..], pos);
+        var m = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vh2)) as u64;
+        while m != 0 {
+            let bit = ctz(m);
+            m &= m - 1;
+            let sl = (pos + bit) & mask;
+            let ei = kv.tab_ent[sl];
+            if ei >= 0 && kv.ents[ei].hash == h && entry_key(kv, ei) == key {
+                return sl;
+            }
         }
-        slot = (slot + 1) & mask;
+        if vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vemp)) != 0 {
+            return -1;
+        }
+        pos = (pos + 16) & mask;
+        probed += 16;
     }
     return -1;
 }
@@ -496,6 +568,7 @@ fn kv_expire_due(kv: GforkKV&, now_wall_ns: i64) -> i64 {
             kv.ents[ei].tomb = true;
             kv.ents[ei].val_len = 0;
             kv.ents[ei].expire_wall_ns = 0;
+            kv_sync_hot_meta(kv, ei);
             kv_ordered_remove(kv, ei);
             expired += 1;
         }
@@ -525,6 +598,7 @@ fn kv_evict_lru_to_budget(kv: GforkKV&, keep_ei: i64) {
         kv.ents[victim].tomb = true;
         kv.ents[victim].val_len = 0;
         kv.ents[victim].expire_wall_ns = 0;
+        kv_sync_hot_meta(kv, victim);
         kv_ordered_remove(kv, victim);
         kv.evictions += 1;
         if kv.cfg.durability == Durability.AsyncWal {
@@ -595,6 +669,7 @@ fn kv_compact_arena(kv: GforkKV&) -> i64 {
             kv.ents[i].val_off = 0;
             kv.ents[i].val_len = 0;
         }
+        kv_sync_hot_meta(kv, i);
     }
     secure_zero(kv.arena[..]);
     kv.arena.clear();
@@ -609,20 +684,36 @@ fn kv_upsert_mem_hinted(kv: GforkKV&, shard_id: i64, key: const u8[:], val: cons
     if (kv.tab_used + 1) * 10 >= kv.tab_cap * 7 {
         kv_rehash(kv, kv.tab_cap * 2);
     }
+    let cap = kv.tab_cap;
     let mask = kv.tab_mask;
-    var slot = (h as! i64) & mask;
+    let h2 = kv_h2(h);
+    let vh2 = vsimd::splat_u8x16(h2);
+    let vemp = vsimd::splat_u8x16(SWISS_EMPTY);
+    var pos = (h as! i64) & mask;
     var found_slot: i64 = -1;
-    for _ in 0..kv.tab_cap {
-        let th = kv.tab_h[slot];
-        if th == HASH_EMPTY { break; }
-        if th == h {
-            let ei = kv.tab_ent[slot];
-            if ei >= 0 && entry_key(kv, ei) == key {
-                found_slot = slot;
+    var ins_slot: i64 = -1;
+    var probed: i64 = 0;
+    while probed < cap {
+        let g = vsimd::load_u8x16(kv.tab_ctrl[..], pos);
+        var m = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vh2)) as u64;
+        while m != 0 {
+            let bit = ctz(m);
+            m &= m - 1;
+            let sl = (pos + bit) & mask;
+            let ei_cand = kv.tab_ent[sl];
+            if ei_cand >= 0 && kv.ents[ei_cand].hash == h && entry_key(kv, ei_cand) == key {
+                found_slot = sl;
                 break;
             }
         }
-        slot = (slot + 1) & mask;
+        if found_slot >= 0 { break; }
+        let em = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vemp)) as u64;
+        if em != 0 {
+            ins_slot = (pos + ctz(em)) & mask;
+            break;
+        }
+        pos = (pos + 16) & mask;
+        probed += 16;
     }
     let vo = kv.arena.len;
     let new_vlen = if is_del { 0 } else { val.len };
@@ -641,6 +732,7 @@ fn kv_upsert_mem_hinted(kv: GforkKV&, shard_id: i64, key: const u8[:], val: cons
         kv.ents[ei].expire_wall_ns = 0;
         kv.access_tick += 1;
         kv.ents[ei].last_access_tick = kv.access_tick;
+        kv_sync_hot_meta(kv, ei);
         if is_del { kv_ordered_remove(kv, ei); } else { kv_ordered_insert(kv, ei); }
     } else {
         let ko = kv.arena.len;
@@ -663,8 +755,9 @@ fn kv_upsert_mem_hinted(kv: GforkKV&, shard_id: i64, key: const u8[:], val: cons
             expire_wall_ns:   0,
             last_access_tick: kv.access_tick,
         });
-        kv.tab_h[slot] = h;
-        kv.tab_ent[slot] = ei;
+        kv_sync_hot_meta(kv, ei);
+        kv_ctrl_set(kv.tab_ctrl[..], kv.tab_cap, ins_slot, h2);
+        kv.tab_ent[ins_slot] = ei as! i32;
         kv.tab_used += 1;
         if !is_del { kv_ordered_insert(kv, ei); }
     }
@@ -692,11 +785,12 @@ fn kv_rebuild_from_core(kv: GforkKV&, core: const gfork_core::GforkCore&) {
     kv.tab_cap = cap;
     kv.tab_mask = cap - 1;
     kv.tab_used = 0;
-    kv.tab_h.clear();
-    kv.tab_h.resize(cap, HASH_EMPTY);
+    kv.tab_ctrl.clear();
+    kv.tab_ctrl.resize(cap + 16, SWISS_EMPTY);
     kv.tab_ent.clear();
     kv.tab_ent.resize(cap, -1);
     kv.ents.clear();
+    kv.hot_meta.clear();
     kv.arena.clear();
     kv.live_arena_bytes = 0;
     kv.arena_gen += 1;
@@ -795,6 +889,7 @@ fn kv_restore_ttls<D>(kv: GforkKV&, core: const gfork_core::GforkCore&, dev: D&,
         if !kv.ents[ei].tomb && kv.ents[ei].expire_wall_ns > 0 {
             kv_ttl_heap_push(kv, kv.ents[ei].expire_wall_ns, ei);
         }
+        kv_sync_hot_meta(kv, ei);
     }
     return true;
 }
@@ -872,6 +967,7 @@ fn kv_flush_cold<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim:
         for i in 0..kv.ents.len {
             if !kv.ents[i].tomb && kv.ents[i].lsn <= flushed {
                 kv.ents[i].is_cold = true;
+                kv_sync_hot_meta(kv, i);
             }
         }
         let _ = kv_compact_arena(kv);
@@ -1039,9 +1135,11 @@ fn kv_put<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
              key: const u8[:], val: const u8[:]) -> u64, bool {
     let h = kv_hash64(key);
     let sid = if kv.cfg.n_shards <= 1 { 0 } else { (h % (kv.cfg.n_shards as! u64)) as i64 };
-    let existing = kv_find_slot(kv, key, h);
-    if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 {
-        return 0, false;
+    if kv.staged_tx != 0 {
+        let existing = kv_find_slot(kv, key, h);
+        if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 {
+            return 0, false;
+        }
     }
     var lsn: u64 = 0;
     if kv.cfg.durability == Durability.Volatile {
@@ -1096,16 +1194,59 @@ pure fn kv_is_expired(kv: const GforkKV&, e: const KvEntry&) -> bool {
 }
 
 // Writes `key -> val` with durable O(log N) min-heap wall-clock expiry `expire_wall_ns` (`0` = no expiry).
-// Persists `"_ttl/<key>"` in `TX_TABLE_ID` when durable so TTL survives `kv_recover` (fails closed on TTL write error!).
+// In durable sync modes (`QuorumSync`/`S3BatchSync`), fuses `(key -> val, _ttl/<key> -> exp)` into ONE
+// crash-atomic WAL `commit_batch` (1 `fdatasync`, 1 WAL page, 0 immortal-key crash window!).
 fn kv_put_ttl<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                  key: const u8[:], val: const u8[:], expire_wall_ns: i64) -> u64, bool {
+    if expire_wall_ns > 0 && kv.cfg.durability != Durability.Volatile && kv.cfg.durability != Durability.AsyncWal {
+        let h = kv_hash64(key);
+        let sid = if kv.cfg.n_shards <= 1 { 0 } else { (h % (kv.cfg.n_shards as! u64)) as i64 };
+        if kv.staged_tx != 0 {
+            let existing = kv_find_slot(kv, key, h);
+            if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
+        }
+        var tk: u8[>..] = [];
+        tk.append("_ttl/");
+        tk.append(key);
+        if key.len > 65535 || tk.len > 65535 { return 0, false; }
+        let f1 = gfork_core::WAL_REC_HDR + key.len + val.len;
+        let f2 = gfork_core::WAL_REC_HDR + tk.len + 8;
+        if f1 > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR { return 0, false; }
+        let need = if gfork_core::WAL_PAGE_HDR + f1 + f2 <= gfork_core::PAGE_SIZE {
+            gfork_core::PAGE_SIZE
+        } else {
+            gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + f1) + gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + f2)
+        };
+        if !kv_ensure_wal_space(kv, core, dev, s, need) { return 0, false; }
+        var tv: u8[8] = [0; 8];
+        binary::put_u64le(tv[..], 0, expire_wall_ns as! u64);
+        let tid = kv_table_id(sid);
+        let cts = kv.lamport_ts + 1;
+        let ok1 = gfork_core::enqueue_put(core, 0, tid, key, val, cts);
+        let ok2 = ok1 && gfork_core::enqueue_put(core, 0, TX_TABLE_ID, tk[..], tv[..], cts);
+        if !ok2 { gfork_core::init_workers(core); return 0, false; }
+        let cr = gfork_core::commit_batch(core, dev, s);
+        if !cr.ok { return 0, false; }
+        let key_lsn = cr.first_lsn;
+        if cr.last_lsn > kv.global_lsn { kv.global_lsn = cr.last_lsn; }
+        kv.lamport_ts = cts;
+        let ei = kv_upsert_mem_hinted(kv, sid, key, val, key_lsn, cts, false, h);
+        kv.ents[ei].expire_wall_ns = expire_wall_ns;
+        kv_sync_hot_meta(kv, ei);
+        kv_ttl_heap_push(kv, expire_wall_ns, ei);
+        kv.hdrs[sid].shard_lsn = cr.last_lsn;
+        kv.hdrs[sid].commit_ts = cts;
+        kv.hdrs[sid].puts += 1;
+        if kv.cfg.max_memory_bytes > 0 && kv.live_arena_bytes > kv.cfg.max_memory_bytes {
+            let _ = kv_flush_cold(kv, core, dev, s, true);
+        }
+        return key_lsn, true;
+    }
     let lsn, ok = kv_put(kv, core, dev, s, key, val);
     if !ok { return 0, false; }
     if expire_wall_ns > 0 {
-        if kv.cfg.durability != Durability.Volatile {
-            if kv.cfg.durability == Durability.AsyncWal && kv.async_ops.len > 0 {
-                if !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
-            }
+        if kv.cfg.durability == Durability.AsyncWal {
+            if kv.async_ops.len > 0 && !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
             var tk: u8[>..] = [];
             tk.append("_ttl/");
             tk.append(key);
@@ -1122,13 +1263,14 @@ fn kv_put_ttl<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Si
         if sl >= 0 {
             let ei = kv.tab_ent[sl];
             kv.ents[ei].expire_wall_ns = expire_wall_ns;
+            kv_sync_hot_meta(kv, ei);
             kv_ttl_heap_push(kv, expire_wall_ns, ei);
         }
     }
     return lsn, true;
 }
 
-pure fn kv_ttl_remaining_ms(kv: const GforkKV&, key: const u8[:]) -> i64 {
+fn kv_ttl_remaining_ms(kv: const GforkKV&, key: const u8[:]) -> i64 {
     let sl = kv_find_slot(kv, key, kv_hash64(key));
     if sl < 0 { return -2; } // key does not exist (Valkey/Redis convention)
     let e = kv.ents[kv.tab_ent[sl]];
@@ -1149,9 +1291,11 @@ fn kv_put_merkle<D>(kv: GforkKV&, core: gfork_core::GforkCore&, mlog: merkle_log
 
 fn kv_del<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, key: const u8[:]) -> u64, bool {
     let sid = kv_shard_of(key, kv.cfg.n_shards);
-    let existing = kv_find_slot(kv, key, kv_hash64(key));
-    if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 {
-        return 0, false;
+    if kv.staged_tx != 0 {
+        let existing = kv_find_slot(kv, key, kv_hash64(key));
+        if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 {
+            return 0, false;
+        }
     }
     var lsn: u64 = 0;
     if kv.cfg.durability == Durability.Volatile {
@@ -1207,8 +1351,10 @@ fn kv_batch_commit_view<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, 
         let k = buf[op.key_off..op.key_off + op.key_len];
         let h = kv_hash64(k);
         op_hashes.push(h);
-        let existing = kv_find_slot(kv, k, h);
-        if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
+        if kv.staged_tx != 0 {
+            let existing = kv_find_slot(kv, k, h);
+            if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
+        }
     }
     let cts = kv.lamport_ts + 1;
     var applied_lsns: u64[>..] = [];
@@ -1361,12 +1507,20 @@ fn kv_exists(kv: const GforkKV&, key: const u8[:]) -> bool {
     return !e.tomb && !kv_is_expired(kv, e);
 }
 
-// Zero-copy Hot/Warm RAM embedded read (10-30 ns, zero allocations!).
+// Zero-copy Hot/Warm RAM embedded read (10-30 ns, zero allocations, 24 B `KvHotMeta` fast path!).
 fn kv_get_view(kv: const GforkKV&, key: const u8[:]) -> const u8[:], bool {
     let h = kv_hash64(key);
     let slot = kv_find_slot(kv, key, h);
     if slot < 0 { return "", false; }
     let ei = kv.tab_ent[slot];
+    if ei < kv.hot_meta.len {
+        let hm = kv.hot_meta[ei];
+        if hm.flags == 0 {
+            let vo = hm.val_off as i64;
+            let vl = hm.val_len as i64;
+            return kv.arena[vo..vo + vl], true;
+        }
+    }
     let e = kv.ents[ei];
     if e.tomb || e.is_cold || kv_is_expired(kv, e) { return "", false; }
     return entry_val(kv, ei), true;
@@ -1409,14 +1563,15 @@ fn kv_get<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
 struct KvMgetCoro {
     qi:     i64 = 0,
     h:      u64 = 0,
-    slot:   i64 = 0,
+    pos:    i64 = 0,
     probes: i64 = 0,
+    match_m: u64 = 0,
+    has_emp: bool = false,
     ei:     i64 = -1,
-    stage:  i64 = 0, // 0 = probe tab_h/tab_ent, 1 = prefetch arena[key_off], 2 = exact key compare
+    stage:  i64 = 0, // 0 = SIMD SwissTable 16-tag group probe, 1 = prefetch arena[key_off], 2 = exact key compare
 }
 
-// Track 37C-Perf-3: 3-stage AMAC batched `mget` powered by `ilp::interleave_coros`!
-// Hides dependent LLC misses across `tab_h -> ents[ei] -> arena[key_off]` with 0 heap scratch.
+// Track 37C-Perf-3 + Stage 43D (`CP-210a`): 3-stage AMAC batched `mget` over 5 B/slot SIMD SwissTable!
 fn kv_mget_indices(kv: const GforkKV&, keys_buf: const u8[:], key_offs: const i64[:], key_lens: const i64[:],
                    out_ents: i64[>..]&) {
     let n = key_offs.len;
@@ -1425,61 +1580,99 @@ fn kv_mget_indices(kv: const GforkKV&, keys_buf: const u8[:], key_offs: const i6
     if n == 0 || key_lens.len != n || kv.tab_cap == 0 { return; }
     let mask = kv.tab_mask;
     let cap = kv.tab_cap;
-    let tab_h = kv.tab_h[..];
+    let tab_ctrl = kv.tab_ctrl[..];
     let tab_ent = kv.tab_ent[..];
     let arena = kv.arena[..];
+    let vemp = vsimd::splat_u8x16(SWISS_EMPTY);
     ilp::interleave_coros<KvMgetCoro>(n, 8) { qi, is_init, c, keep =>
         if is_init {
             let k = keys_buf[key_offs[qi]..key_offs[qi] + key_lens[qi]];
             let h = kv_hash64(k);
             c.qi = qi;
             c.h = h;
-            c.slot = (h as! i64) & mask;
+            c.pos = (h as! i64) & mask;
             c.probes = 0;
+            c.match_m = 0;
+            c.has_emp = false;
             c.ei = -1;
             c.stage = 0;
-            prefetch_read(tab_h[c.slot], 3);
-            prefetch_read(tab_ent[c.slot], 3);
+            prefetch_read(tab_ctrl[c.pos], 3);
+            prefetch_read(tab_ent[c.pos], 3);
         } else if c.stage == 0 {
-            let cur = tab_h[c.slot];
-            if cur == HASH_EMPTY {
-                keep = false;
-            } else if cur == c.h {
-                let ei = tab_ent[c.slot];
+            if c.match_m == 0 {
+                let g = vsimd::load_u8x16(tab_ctrl, c.pos);
+                c.match_m = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vsimd::splat_u8x16(kv_h2(c.h)))) as u64;
+                c.has_emp = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vemp)) != 0;
+            }
+            if c.match_m != 0 {
+                let bit = ctz(c.match_m);
+                c.match_m &= c.match_m - 1;
+                let sl = (c.pos + bit) & mask;
+                let ei = tab_ent[sl];
                 if ei >= 0 && ei < kv.ents.len {
                     c.ei = ei;
                     c.stage = 1;
-                    prefetch_read(kv.ents[ei], 3);
+                    if ei < kv.hot_meta.len { prefetch_read(kv.hot_meta[ei], 3); }
+                    else { prefetch_read(kv.ents[ei], 3); }
                 } else {
                     keep = false;
                 }
+            } else if c.has_emp {
+                keep = false;
             } else {
-                c.probes += 1;
+                c.probes += 16;
                 if c.probes >= cap {
                     keep = false;
                 } else {
-                    c.slot = (c.slot + 1) & mask;
-                    prefetch_read(tab_h[c.slot], 3);
-                    prefetch_read(tab_ent[c.slot], 3);
+                    c.pos = (c.pos + 16) & mask;
+                    prefetch_read(tab_ctrl[c.pos], 3);
+                    prefetch_read(tab_ent[c.pos], 3);
                 }
             }
         } else if c.stage == 1 {
-            let e = kv.ents[c.ei];
             let klen = key_lens[c.qi];
-            if e.key_len == klen {
-                if e.key_len > 0 && e.key_off >= 0 && e.key_off < arena.len {
-                    prefetch_read(arena[e.key_off], 3);
+            var match_meta = false;
+            var koff_pf: i64 = -1;
+            if c.ei < kv.hot_meta.len {
+                let hm = kv.hot_meta[c.ei];
+                if (hm.flags & HOT_FL_BIG) == 0 {
+                    if hm.hash_lo == (c.h as! u32) && (hm.key_len as i64) == klen {
+                        match_meta = true;
+                        koff_pf = hm.key_off;
+                    }
+                } else {
+                    let e = kv.ents[c.ei];
+                    if e.hash == c.h && e.key_len == klen {
+                        match_meta = true;
+                        koff_pf = e.key_off;
+                    }
+                }
+            } else {
+                let e = kv.ents[c.ei];
+                if e.hash == c.h && e.key_len == klen {
+                    match_meta = true;
+                    koff_pf = e.key_off;
+                }
+            }
+            if match_meta {
+                if klen > 0 && koff_pf >= 0 && koff_pf < arena.len {
+                    prefetch_read(arena[koff_pf], 3);
                 }
                 c.stage = 2;
             } else {
-                c.probes += 1;
-                if c.probes >= cap {
-                    keep = false;
-                } else {
-                    c.slot = (c.slot + 1) & mask;
-                    c.stage = 0;
-                    prefetch_read(tab_h[c.slot], 3);
-                    prefetch_read(tab_ent[c.slot], 3);
+                c.stage = 0;
+                if c.match_m == 0 {
+                    if c.has_emp {
+                        keep = false;
+                    } else {
+                        c.probes += 16;
+                        if c.probes >= cap { keep = false; }
+                        else {
+                            c.pos = (c.pos + 16) & mask;
+                            prefetch_read(tab_ctrl[c.pos], 3);
+                            prefetch_read(tab_ent[c.pos], 3);
+                        }
+                    }
                 }
             }
         } else {
@@ -1489,14 +1682,19 @@ fn kv_mget_indices(kv: const GforkKV&, keys_buf: const u8[:], key_offs: const i6
                 if !e.tomb && !kv_is_expired(kv, e) { out_ents[c.qi] = c.ei; }
                 keep = false;
             } else {
-                c.probes += 1;
-                if c.probes >= cap {
-                    keep = false;
-                } else {
-                    c.slot = (c.slot + 1) & mask;
-                    c.stage = 0;
-                    prefetch_read(tab_h[c.slot], 3);
-                    prefetch_read(tab_ent[c.slot], 3);
+                c.stage = 0;
+                if c.match_m == 0 {
+                    if c.has_emp {
+                        keep = false;
+                    } else {
+                        c.probes += 16;
+                        if c.probes >= cap { keep = false; }
+                        else {
+                            c.pos = (c.pos + 16) & mask;
+                            prefetch_read(tab_ctrl[c.pos], 3);
+                            prefetch_read(tab_ent[c.pos], 3);
+                        }
+                    }
                 }
             }
         }
@@ -1553,15 +1751,28 @@ fn kv_export_hash_snap32(kv: const GforkKV&, out_hi: u32[>..]&, out_lo: u32[>..]
     let cap = kv.tab_cap;
     if cap <= 0 { return 0; }
     assert(cap <= 0x80000000);
+    let mask = kv.tab_mask;
     out_hi.resize(cap, 0);
     out_lo.resize(cap, 0);
     out_ent.resize(cap, 0xFFFFFFFF);
+    // Emit linear-probed `(out_hi, out_lo, out_ent)` for GPU `k_hybrid_hash_probe_u32` compatibility!
     for i in 0..cap {
-        let h = kv.tab_h[i];
-        out_hi[i] = (h >> 32) as! u32;
-        out_lo[i] = (h & 0xFFFFFFFF) as! u32;
-        let ei = kv.tab_ent[i];
-        out_ent[i] = if ei >= 0 { ei as! u32 } else { 0xFFFFFFFF };
+        if kv.tab_ctrl[i] != SWISS_EMPTY {
+            let ei = kv.tab_ent[i];
+            if ei >= 0 && ei < kv.ents.len {
+                let h = kv.ents[ei].hash;
+                var sl = (h as! i64) & mask;
+                for _ in 0..cap {
+                    if out_hi[sl] == 0 && out_lo[sl] == 0 {
+                        out_hi[sl] = (h >> 32) as! u32;
+                        out_lo[sl] = (h & 0xFFFFFFFF) as! u32;
+                        out_ent[sl] = ei as! u32;
+                        break;
+                    }
+                    sl = (sl + 1) & mask;
+                }
+            }
+        }
     }
     return kv.tab_mask as! u32;
 }
@@ -2447,12 +2658,14 @@ fn kv_open_mem(kv: GforkKV&, ordered: bool = false, init_cap: i64 = 256) {
 
 fn kv_write_mem(kv: GforkKV&, key: const u8[:], val: const u8[:], is_del: bool) -> u64, bool {
     if kv.cfg.durability != Durability.Volatile || kv.tab_cap <= 0 ||
-       kv.tab_h.len < kv.tab_cap || kv.tab_ent.len < kv.tab_cap || kv.cfg.n_shards <= 0 {
+       kv.tab_ctrl.len < kv.tab_cap + 16 || kv.tab_ent.len < kv.tab_cap || kv.cfg.n_shards <= 0 {
         return 0, false;
     }
     let sid = kv_shard_of(key, kv.cfg.n_shards);
-    let existing = kv_find_slot(kv, key, kv_hash64(key));
-    if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
+    if kv.staged_tx != 0 {
+        let existing = kv_find_slot(kv, key, kv_hash64(key));
+        if existing >= 0 && kv.ents[kv.tab_ent[existing]].prep_tx != 0 { return 0, false; }
+    }
     kv.global_lsn += 1;
     let lsn = kv.global_lsn;
     kv.lamport_ts += 1;

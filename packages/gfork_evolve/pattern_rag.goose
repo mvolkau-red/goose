@@ -141,12 +141,33 @@ struct GraduatedRule {
     cert_hex_len:     i64     = 0,
 }
 
+const MAX_TIER_A_SNAP_RULES: i64 = 32;
+
+struct TierARuleSnap {
+    count:     i64               = 0,
+    rules:     GraduatedRule[32] = [GraduatedRule {}; 32],
+    doc_count: i64               = 0,
+}
+
 root struct PatternRag {
-    metas:       PatternMeta[>..]   = [],
-    text_pool:   u8[>..]            = [],
-    graduated:   GraduatedRule[>..] = [],
-    next_id:     u32                = 1,
-    initialized: bool               = false,
+    metas:       PatternMeta[>..]          = [],
+    text_pool:   u8[>..]                   = [],
+    graduated:   GraduatedRule[>..]        = [],
+    tier_a_snap: AtomicSnap<TierARuleSnap> = AtomicSnap<TierARuleSnap> { .. },
+    next_id:     u32                       = 1,
+    initialized: bool                      = false,
+}
+
+fn rag_publish_tier_a_snap(rag: PatternRag&) -> u64 {
+    var snap = TierARuleSnap { doc_count: rag.metas.len, .. };
+    let lim = if rag.graduated.len < MAX_TIER_A_SNAP_RULES { rag.graduated.len } else { MAX_TIER_A_SNAP_RULES };
+    snap.count = lim;
+    for i in 0..lim { snap.rules[i] = rag.graduated[i]; }
+    return atomic_snap_publish(rag.tier_a_snap, snap);
+}
+
+fn rag_tier_a_snap_read(rag: const PatternRag&) -> const TierARuleSnap& {
+    return atomic_snap_read(rag.tier_a_snap);
 }
 
 // Deterministic α-renaming-invariant structural n-gram extractor & zero-neural sparse-projection
@@ -416,6 +437,7 @@ fn rag_record_verified_use(rag: PatternRag&, doc_id: u32,
                     cert_hex_off: co,
                     cert_hex_len: cl,
                 });
+                let _ = rag_publish_tier_a_snap(rag);
                 return true;
             }
             return false;

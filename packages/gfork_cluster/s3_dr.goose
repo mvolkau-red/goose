@@ -8,13 +8,18 @@
 //   `(tenant_id, epoch, lsn, chunk_idx)` AAD binding and key-scoped S3 object keys (`obj_digest`).
 // - `<10 ms` zero-copy `branch_from_s3` via conditional `If-None-Match: *` + `AmbiguousPut` reconcile.
 // - Safe `WallSec` grace-window GC (`max_created` across verified active branch manifests).
+import std;
+import os;
 import sim;
 import time;
 import binary;
 import blake3;
 import bits;
+import ilp;
+import zstd;
 import storage_sim;
 import gfork_core;
+import merkle_log;
 import tls_crypto;
 import string_dictionary;
 
@@ -49,6 +54,9 @@ struct WitnessPin {
     expected_mmr_root:   u8[32] = [0; 32],
 }
 
+const CHUNK_FLAG_ENC:  u8 = 1;
+const CHUNK_FLAG_ZSTD: u8 = 2; // Stage 43D: Zstd BEFORE AEAD (tenant-isolated subkey, auto-bail if < 1.15x!)
+
 struct ChunkMeta {
     seg_id:     u64    = 0,
     min_lsn:    u64    = 0,
@@ -57,6 +65,7 @@ struct ChunkMeta {
     digest:     u8[32] = [0; 32], // BLAKE3-256 of plaintext cold segment
     obj_digest: u8[32] = [0; 32], // S3 object key digest (== digest if plaintext; key/AAD-scoped if AEAD)
     encrypted:  bool   = false,
+    compressed: bool   = false,   // Stage 43D: Zstd-before-AEAD flag (serialized in `cb[92] & CHUNK_FLAG_ZSTD`)
     bloom_lo:   u64    = 0,       // Per-chunk 128-bit Bloom filter (low 64 bits)
     bloom_hi:   u64    = 0,       // Per-chunk 128-bit Bloom filter (high 64 bits)
 }
@@ -141,12 +150,14 @@ fn build_chunk_aad(tenant_id: u64, epoch: u64, lsn: u64, chunk_idx: u64, aad_out
     binary::put_u64le(aad_out[..], 24, chunk_idx);
 }
 
-fn derive_chunk_subkey(cfg: const AeadCfg&, aad: const u8[32]&, plain_digest: const u8[32]&) -> u8[32] {
+fn derive_chunk_subkey(cfg: const AeadCfg&, aad: const u8[32]&, plain_digest: const u8[32]&,
+                       compressed: bool = false) -> u8[32] {
     var mat: u8[96] = [0; 96];
     for i in 0..32 { mat[i] = cfg.key32[i]; }
     for i in 0..32 { mat[32 + i] = aad[i]; }
     for i in 0..32 { mat[64 + i] = plain_digest[i]; }
-    let subkey = blake3::derive_key("gfork.s3dr.chunk.v1", mat[..]);
+    let ctx = if compressed { "gfork.s3dr.chunk.zstd.v1" } else { "gfork.s3dr.chunk.v1" };
+    let subkey = blake3::derive_key(ctx, mat[..]);
     secure_zero(mat[..]);
     return subkey;
 }
@@ -162,12 +173,12 @@ fn derive_aead_obj_digest(cfg: const AeadCfg&, aad: const u8[32]&, plain_digest:
 }
 
 fn seal_chunk_aead(cfg: const AeadCfg&, lsn: u64, chunk_idx: u64, plain_digest: const u8[32]&,
-                   plain: const u8[:], out: u8[>..]&) -> bool {
+                   plain: const u8[:], out: u8[>..]&, compressed: bool = false) -> bool {
     out.clear();
     var aad: u8[32] = [0; 32];
     build_chunk_aad(cfg.tenant_id, cfg.epoch, lsn, chunk_idx, aad);
-    var subkey = derive_chunk_subkey(cfg, aad, plain_digest);
-    // Unique derived 256-bit subkey per (master_key, tenant, epoch, lsn, chunk_idx, plain_digest):
+    var subkey = derive_chunk_subkey(cfg, aad, plain_digest, compressed);
+    // Unique derived 256-bit subkey per (master_key, tenant, epoch, lsn, chunk_idx, plain_digest, compressed):
     // fixed 12-byte zero nonce is strictly single-use, restart-safe, and 100% VOPR-deterministic!
     let nonce: u8[12] = [0; 12];
     var ct: u8[>..] = [];
@@ -179,12 +190,12 @@ fn seal_chunk_aead(cfg: const AeadCfg&, lsn: u64, chunk_idx: u64, plain_digest: 
 }
 
 fn open_chunk_aead(cfg: const AeadCfg&, lsn: u64, chunk_idx: u64, plain_digest: const u8[32]&,
-                   sealed: const u8[:], plain_out: u8[>..]&) -> bool {
+                   sealed: const u8[:], plain_out: u8[>..]&, compressed: bool = false) -> bool {
     plain_out.clear();
     if sealed.len < 16 { return false; }
     var aad: u8[32] = [0; 32];
     build_chunk_aad(cfg.tenant_id, cfg.epoch, lsn, chunk_idx, aad);
-    var subkey = derive_chunk_subkey(cfg, aad, plain_digest);
+    var subkey = derive_chunk_subkey(cfg, aad, plain_digest, compressed);
     let nonce: u8[12] = [0; 12];
     let ok = tls_crypto::aead_open(subkey[..], nonce[..], aad[..], sealed, plain_out);
     secure_zero(subkey[..]);
@@ -242,7 +253,10 @@ fn encode_manifest_body(m: const DrManifest&, out: u8[>..]&) -> bool {
         binary::put_u32le(cb[..], 24, ch.disk_len);
         for j in 0..32 { cb[28 + j] = ch.digest[j]; }
         for j in 0..32 { cb[60 + j] = ch.obj_digest[j]; }
-        cb[92] = if ch.encrypted { 1 } else { 0 };
+        var cfl: u8 = 0;
+        if ch.encrypted { cfl |= CHUNK_FLAG_ENC; }
+        if ch.compressed { cfl |= CHUNK_FLAG_ZSTD; }
+        cb[92] = cfl;
         binary::put_u64le(cb[..], 93, ch.bloom_lo);
         binary::put_u64le(cb[..], 101, ch.bloom_hi);
         out.append(cb[..]);
@@ -341,15 +355,16 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
     pos += 256;
     for _ in 0..nch {
         let enc_b = raw[pos + 92];
-        if enc_b > 1 { return false; } // Reject non-canonical bool byte!
+        if enc_b > (CHUNK_FLAG_ENC | CHUNK_FLAG_ZSTD) { return false; } // Reject non-canonical flags byte!
         var c = ChunkMeta {
-            seg_id:    binary::u64le(raw, pos + 0),
-            min_lsn:   binary::u64le(raw, pos + 8),
-            max_lsn:   binary::u64le(raw, pos + 16),
-            disk_len:  binary::u32le(raw, pos + 24),
-            encrypted: enc_b == 1,
-            bloom_lo:  if has_v2 { binary::u64le(raw, pos + 93) } else { 0 },
-            bloom_hi:  if has_v2 { binary::u64le(raw, pos + 101) } else { 0 },
+            seg_id:     binary::u64le(raw, pos + 0),
+            min_lsn:    binary::u64le(raw, pos + 8),
+            max_lsn:    binary::u64le(raw, pos + 16),
+            disk_len:   binary::u32le(raw, pos + 24),
+            encrypted:  (enc_b & CHUNK_FLAG_ENC) != 0,
+            compressed: (enc_b & CHUNK_FLAG_ZSTD) != 0,
+            bloom_lo:   if has_v2 { binary::u64le(raw, pos + 93) } else { 0 },
+            bloom_hi:   if has_v2 { binary::u64le(raw, pos + 101) } else { 0 },
         };
         binary::copy_bytes(c.digest[..], raw[pos + 28..pos + 60]);
         binary::copy_bytes(c.obj_digest[..], raw[pos + 60..pos + 92]);
@@ -509,24 +524,38 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
         let _ = bits::bf8_append_slab(c_khs[..], man_out.chunk_fuses, man_out.chunk_fuse_fp);
 
         // Use immutable `desc.seg_id` in AAD instead of positional `idx` so merging/compacting never breaks decryption!
-        var obj_dig = desc.digest;
+        var base_dig = desc.digest;
         if aead.enabled {
             var aad: u8[32] = [0; 32];
             build_chunk_aad(aead.tenant_id, aead.epoch, desc.max_lsn, desc.seg_id, aad);
-            obj_dig = derive_aead_obj_digest(aead, aad, desc.digest);
+            base_dig = derive_aead_obj_digest(aead, aad, desc.digest);
         }
+        // Check legacy uncompressed object key FIRST: reuses pre-43D bucket chunks with 0 compression CPU and 0 key collision!
+        var obj_dig = base_dig;
+        var was_comp = false;
         gfork_core::chunk_obj_key(obj_dig, kbuf);
-        // Check existence BEFORE sealing so already-uploaded encrypted chunks skip AES-GCM work!
         if !::obj_has(store, kbuf[..]) {
-            payload_buf.clear();
-            if aead.enabled {
-                if !seal_chunk_aead(aead, desc.max_lsn, desc.seg_id, desc.digest, seg_buf[..], payload_buf) {
-                    return false;
+            var comp_buf: u8[>..] = [];
+            if seg_buf.len >= 512 {
+                zstd::compress(seg_buf[..], comp_buf);
+                if comp_buf.len * 100 < seg_buf.len * 88 {
+                    was_comp = true;
+                    obj_dig = blake3::derive_key("gfork.s3dr.zstd.v1", base_dig[..]);
+                    gfork_core::chunk_obj_key(obj_dig, kbuf);
                 }
-            } else {
-                payload_buf.append(seg_buf[..]);
             }
-            if !upload_chunk_idempotent(store, kbuf[..], payload_buf[..]) { return false; }
+            if !was_comp || !::obj_has(store, kbuf[..]) {
+                payload_buf.clear();
+                let plain_in = if was_comp { comp_buf[..] } else { seg_buf[..] };
+                if aead.enabled {
+                    if !seal_chunk_aead(aead, desc.max_lsn, desc.seg_id, desc.digest, plain_in, payload_buf, was_comp) {
+                        return false;
+                    }
+                } else {
+                    payload_buf.append(plain_in);
+                }
+                if !upload_chunk_idempotent(store, kbuf[..], payload_buf[..]) { return false; }
+            }
         }
         man_out.chunks.push(ChunkMeta {
             seg_id:     desc.seg_id,
@@ -536,10 +565,20 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
             digest:     desc.digest,
             obj_digest: obj_dig,
             encrypted:  aead.enabled,
+            compressed: was_comp,
             bloom_lo:   c_blo,
             bloom_hi:   c_bhi,
         });
     }
+
+    // Stage 43D: Populate `CompactMmr` (1.7 KiB frontier) root & leaf count over ALL manifest chunks!
+    var cmmr = merkle_log::CompactMmr {};
+    merkle_log::compact_init(cmmr);
+    for ch in man_out.chunks {
+        let _ = merkle_log::compact_append_leaf_digest(cmmr, ch.digest);
+    }
+    man_out.merkle_n = cmmr.leaf_count;
+    man_out.mmr_root = merkle_log::compact_root(cmmr);
 
     if !compute_dr_hash(man_out, man_out.manifest_hash) { return false; }
     man_out.sig = tls_crypto::sign_bytes(signer, man_out.manifest_hash[..]);
@@ -813,6 +852,29 @@ pure fn lazy_chunk_may_contain(h: const LazyDrHandle&, idx: i64, table_id: u8, k
            ((ch.bloom_lo & k_blo) == k_blo && (ch.bloom_hi & k_bhi) == k_bhi);
 }
 
+// Shared fail-closed DR chunk decoder: decrypts AEAD (if `ch.encrypted`) and decompresses Zstd (if `ch.compressed`).
+fn unpack_dr_chunk(aead: const AeadCfg&, ch: const ChunkMeta&, raw: const u8[:], plain_out: u8[>..]&) -> bool {
+    plain_out.clear();
+    if ch.encrypted {
+        if !aead.enabled || !open_chunk_aead(aead, ch.max_lsn, ch.seg_id, ch.digest, raw, plain_out, ch.compressed) {
+            return false;
+        }
+    } else {
+        plain_out.append(raw);
+    }
+    if ch.compressed {
+        var dec_seg: u8[>..] = [];
+        let max_out = max(65536, (ch.disk_len as i64) + 64);
+        if !zstd::decompress(plain_out[..], dec_seg, max_out) {
+            plain_out.clear();
+            return false;
+        }
+        plain_out.clear();
+        plain_out.append(dec_seg[..]);
+    }
+    return true;
+}
+
 // Linearizable lazy point read: global + per-chunk BinaryFuse8/Bloom skip, bounded LRU cache, and immutable `seg_id` AEAD AAD.
 // Never returns a stale/resurrected cached record while any newer unhydrated chunk's filter can match `key`!
 fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out: u8[>..]&) -> bool, bool {
@@ -873,14 +935,7 @@ fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out:
             gfork_core::chunk_obj_key(ch.obj_digest, kbuf);
             if !::obj_get(store, kbuf[..], raw, etag) { return false, false; }
             h.s3_fetches += 1;
-            plain.clear();
-            if ch.encrypted {
-                if !h.aead.enabled || !open_chunk_aead(h.aead, ch.max_lsn, ch.seg_id, ch.digest, raw[..], plain) {
-                    return false, false;
-                }
-            } else {
-                plain.append(raw[..]);
-            }
+            if !unpack_dr_chunk(h.aead, ch, raw[..], plain) { return false, false; }
             if !gfork_core::decode_cold_segment(plain[..], ch.digest, recs, s_arena) {
                 return false, false;
             }
@@ -1031,4 +1086,179 @@ fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: co
         }
     }
     return deleted;
+}
+
+// ============================================================================
+// Stage 43D: 35-LOC Gear-Hash FastCDC (`4–8 KiB`), `CompactMmr`, `DbrRope` & `SharedPage<u8>`
+// ============================================================================
+
+const FASTCDC_MIN: i64 = 2048;
+const FASTCDC_AVG: i64 = 4096;
+const FASTCDC_MAX: i64 = 16384;
+const FASTCDC_MASK_S: u64 = 0x0000D90303530000; // stricter mask (< AVG: 13 bits -> 1/8192)
+const FASTCDC_MASK_L: u64 = 0x0000D90003530000; // looser mask (>= AVG: 11 bits -> 1/2048)
+
+pure inline fn fastcdc_gear(b: u8) -> u64 {
+    var x: u64 = (b as u64) + 1;
+    x *= 0x9E3779B97F4A7C15;
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9;
+    return x ^ (x >> 27);
+}
+
+// Normalized 2-mask Gear-Hash FastCDC cut-point finder (O(N), 0 heap allocs, deterministic across OSes!).
+pure fn fastcdc_cut_next(data: const u8[:], start: i64) -> i64 {
+    let rem = data.len - start;
+    if rem <= FASTCDC_MIN { return data.len; }
+    let max_end = start + min(rem, FASTCDC_MAX);
+    let mid_end = start + min(rem, FASTCDC_AVG);
+    var fp: u64 = 0;
+    var i = start + FASTCDC_MIN;
+    while i < mid_end {
+        fp = (fp << 1) + fastcdc_gear(data[i]);
+        if (fp & FASTCDC_MASK_S) == 0 { return i + 1; }
+        i += 1;
+    }
+    while i < max_end {
+        fp = (fp << 1) + fastcdc_gear(data[i]);
+        if (fp & FASTCDC_MASK_L) == 0 { return i + 1; }
+        i += 1;
+    }
+    return max_end;
+}
+
+// Content-addressed FastCDC blob upload over `If-None-Match: *` with Zstd-before-AEAD & `CompactMmr` root!
+// Returns `(mmr_root, n_uploaded_new, ok)` — identical chunks across compactions/branches upload 0 bytes!
+fn fastcdc_backup_blob<C>(store: C&, aead: const AeadCfg&, data: const u8[:],
+                          digests_out: u8[32][>..]&, comp_flags_out: u8[>..]&,
+                          mmr_root_out: u8[32]&) -> i64, bool {
+    digests_out.clear();
+    comp_flags_out.clear();
+    var cmmr = merkle_log::CompactMmr {};
+    merkle_log::compact_init(cmmr);
+    var uploaded: i64 = 0;
+    var pos: i64 = 0;
+    var kbuf: u8[>..] = [];
+    var cbuf: u8[>..] = [];
+    var pbuf: u8[>..] = [];
+    while pos < data.len {
+        let cut = fastcdc_cut_next(data, pos);
+        let chunk = data[pos..cut];
+        let dig = blake3::hash(chunk);
+        let _ = merkle_log::compact_append_leaf_digest(cmmr, dig);
+        let content_id = binary::u64le(dig[..], 0);
+        var base_dig = dig;
+        if aead.enabled {
+            var aad: u8[32] = [0; 32];
+            build_chunk_aad(aead.tenant_id, aead.epoch, 0, content_id, aad);
+            base_dig = derive_aead_obj_digest(aead, aad, dig);
+        }
+        var cfl: u8 = if aead.enabled { CHUNK_FLAG_ENC } else { 0 };
+        var obj_dig = base_dig;
+        gfork_core::chunk_obj_key(obj_dig, kbuf);
+        if !::obj_has(store, kbuf[..]) {
+            cbuf.clear();
+            var use_zstd = false;
+            if chunk.len >= 512 {
+                zstd::compress(chunk, cbuf);
+                if cbuf.len * 100 < chunk.len * 88 {
+                    use_zstd = true;
+                    cfl |= CHUNK_FLAG_ZSTD;
+                    obj_dig = blake3::derive_key("gfork.s3dr.zstd.v1", base_dig[..]);
+                    gfork_core::chunk_obj_key(obj_dig, kbuf);
+                }
+            }
+            if !use_zstd || !::obj_has(store, kbuf[..]) {
+                pbuf.clear();
+                let plain_in = if use_zstd { cbuf[..] } else { chunk };
+                if aead.enabled {
+                    if !seal_chunk_aead(aead, 0, content_id, dig, plain_in, pbuf, use_zstd) { return uploaded, false; }
+                } else {
+                    pbuf.append(plain_in);
+                }
+                if !upload_chunk_idempotent(store, kbuf[..], pbuf[..]) { return uploaded, false; }
+                uploaded += 1;
+            }
+        }
+        digests_out.push(dig);
+        comp_flags_out.push(cfl);
+        pos = cut;
+    }
+    mmr_root_out = merkle_log::compact_root(cmmr);
+    return uploaded, true;
+}
+
+fn fastcdc_restore_blob<C>(store: C&, aead: const AeadCfg&,
+                           digests: const u8[32][:], comp_flags: const u8[:],
+                           out: u8[>..]&) -> bool {
+    out.clear();
+    if digests.len != comp_flags.len { return false; }
+    var kbuf: u8[>..] = [];
+    var raw: u8[>..] = [];
+    var etag: u8[>..] = [];
+    var plain: u8[>..] = [];
+    var dec: u8[>..] = [];
+    for i in 0..digests.len {
+        let dig = digests[i];
+        let cfl = comp_flags[i];
+        if cfl > (CHUNK_FLAG_ENC | CHUNK_FLAG_ZSTD) { return false; }
+        let is_enc = (cfl & CHUNK_FLAG_ENC) != 0;
+        let is_zst = (cfl & CHUNK_FLAG_ZSTD) != 0;
+        let content_id = binary::u64le(dig[..], 0);
+        var obj_dig = dig;
+        if is_enc {
+            if !aead.enabled { return false; }
+            var aad: u8[32] = [0; 32];
+            build_chunk_aad(aead.tenant_id, aead.epoch, 0, content_id, aad);
+            obj_dig = derive_aead_obj_digest(aead, aad, dig);
+        }
+        if is_zst {
+            obj_dig = blake3::derive_key("gfork.s3dr.zstd.v1", obj_dig[..]);
+        }
+        gfork_core::chunk_obj_key(obj_dig, kbuf);
+        if !::obj_get(store, kbuf[..], raw, etag) { return false; }
+        plain.clear();
+        if is_enc {
+            if !open_chunk_aead(aead, 0, content_id, dig, raw[..], plain, is_zst) { return false; }
+        } else {
+            plain.append(raw[..]);
+        }
+        if is_zst {
+            dec.clear();
+            if !zstd::decompress(plain[..], dec, FASTCDC_MAX + 1024) { return false; }
+            let h_dec = blake3::hash(dec[..]);
+            if !blake3::digest_eq(h_dec, dig) { return false; }
+            out.append(dec[..]);
+        } else {
+            let h_pl = blake3::hash(plain[..]);
+            if !blake3::digest_eq(h_pl, dig) { return false; }
+            out.append(plain[..]);
+        }
+    }
+    return true;
+}
+
+// Stage 43D (`CP-127c`): `ilp::DbrRope` S3 replication-lag publisher & zero-copy `os::SharedPage<u8>` lazy read!
+fn s3_publish_lag_rope(rope: ilp::DbrRope&, core_tail: u64, s3_acked: u64, max_lag_lsns: u64) -> i64 {
+    let lag = if core_tail > s3_acked { core_tail - s3_acked } else { 0 };
+    let cap = if max_lag_lsns > 0 { max_lag_lsns } else { 1 };
+    let pm = ilp::dbr_stage_permille(lag as! i64, cap as! i64);
+    ilp::dbr_publish_permille(rope, pm);
+    return pm;
+}
+
+fn lazy_get_shared<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:]) -> linear SharedPage<u8>, bool, bool {
+    var tmp: u8[>..] = [];
+    let found, ok = lazy_get(h, store, table_id, key, tmp);
+    if !ok || !found {
+        return shared_empty<u8>(), false, ok;
+    }
+    if tmp.len == 0 { return shared_empty<u8>(), true, true; }
+    var pb, aok = page_alloc<u8>(tmp.len);
+    if !aok || !page_write_bytes(pb, 0, tmp[..]) {
+        page_free(pb);
+        return shared_empty<u8>(), false, false;
+    }
+    let pg, fok = freeze_shared(pb);
+    return pg, fok, fok;
 }

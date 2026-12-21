@@ -10,7 +10,7 @@
 //   - Direct `sse::SharedViewProof` -> `sse::SharedStream` & `ws` push helpers.
 namespace gfork_views;
 
-import std, comptime, app, dictionary, gfork_columns, gfork_records, vsimd;
+import std, comptime, app, dictionary, egraph, gfork_columns, gfork_records, vsimd;
 
 // ============================================================================
 // 1. Z3-Verified Abelian Group + Watermark Eviction Laws (Proved ONCE, 0 unknown!)
@@ -894,6 +894,19 @@ pure fn ct_group_by_kind(pool: const u8[:], fds: const DeclField[:], owner: cons
     return if cnt >= 2 { 2 } else { 0 };
 }
 
+pure fn ct_group_has_cold(pool: const u8[:], cold_notes: const DeclNote[:], owner: const u8[:],
+                          tbl: const u8[:], grp: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < grp.len {
+        var j = i;
+        while j < grp.len && grp[j] != ',' { j += 1; }
+        let part = ct_trim(grp[i..j]);
+        if part.len > 0 && ct_has_note_in_ns(pool, cold_notes, owner, str(tbl, ".", part)[..]) { return true; }
+        i = j + 1;
+    }
+    return false;
+}
+
 pure fn ct_pk_field(pool: const u8[:], pks: const DeclNote[:], owner: const u8[:], tbl: const u8[:]) -> const u8[:] {
     for pk in pks {
         let own = decl_str(pool, pk.owner);
@@ -930,6 +943,44 @@ fn ct_emit_str_key_build(out: u8[>..]&, pool: const u8[:], fds: const DeclField[
     }
 }
 
+// Stage 43D: Unified `egraph` DBSP View Optimizer (shares `stdlib/egraph.goose` rule family 15 with `gfork_query`!).
+fn plan_view_egraph(view_op: i64, has_filter: bool, watched_mask: u64,
+                    is_join_view: bool = false, rule_order: const u8[:] = []) -> u8, i64 {
+    var eg = egraph::EGraph {};
+    var rel = egraph::add_scan(eg, 1);
+    if is_join_view {
+        let rt = egraph::add_scan(eg, 2);
+        rel = egraph::add_join(eg, rel, rt, 1);
+    }
+    if has_filter {
+        let pred = egraph::add_bool_var(eg, 1);
+        rel = egraph::add(eg, egraph::ENode { op: egraph::OP_FILTER, a: pred, b: rel, imm: 1 });
+    }
+    if watched_mask != 0 {
+        rel = egraph::add_project(eg, rel, watched_mask as! i64);
+    }
+    rel = egraph::add_agg(eg, rel, view_op);
+    rel = egraph::add_delta(eg, rel, 1);
+    if rule_order.len == 0 {
+        let _ = egraph::saturate(eg, 8);
+    } else {
+        var sc = egraph::BackoffScheduler {};
+        egraph::sched_init(sc);
+        for _ in 0..8 {
+            if egraph::saturate_step_ordered(eg, sc, rule_order) == 0 { break; }
+        }
+    }
+    let best, cost = egraph::extract_best(eg, rel);
+    return best.op, cost;
+}
+
+pure fn ct_view_field_bit(s: const u8[:]) -> u64 {
+    if s.len == 0 { return 0; }
+    var h: u64 = 14695981039346656037;
+    for b in s { h = (h ^ b) * 1099511628211; }
+    return (1 as u64) << (h & 63);
+}
+
 // Stage-1.5 `assemble`: emits `<View>State`, O(1) incremental `on_insert`/`on_delete`/`on_update`,
 // `get`/`get_count`/`get_avg`, full `rebuild`, `#policy` inheritance, AND auto-wired `<Rec>Views` +
 // `<Rec>_dispatch_views_insert/delete` + `<Rec>_rebuild_views` + `<Rec>_apply_wal_op`!
@@ -942,6 +993,7 @@ fn emit_views() {
     let rnotes = decl_notes_by(pool, "record");
     let pnotes = decl_notes_by(pool, "policy");
     let pk_notes = decl_notes_by(pool, "pk");
+    let cold_notes = decl_notes_by(pool, "cold");
     if vnotes.len == 0 { return; }
 
     var out: u8[>..] = [];
@@ -987,19 +1039,22 @@ fn emit_views() {
         let need_fld = op == VIEW_OP_SUM || op == VIEW_OP_AVG || op == VIEW_OP_GROUP_SUM || op == VIEW_OP_GROUP_AVG;
         let need_grp = op == VIEW_OP_GROUP_COUNT || op == VIEW_OP_GROUP_SUM || op == VIEW_OP_GROUP_AVG;
         if (need_fld != has_fld) || (need_grp != has_grp) { continue; }
-        if need_fld && !ct_has_int_field(pool, fds[..], owner, tbl, fld) { continue; }
+        if need_fld && (!ct_has_int_field(pool, fds[..], owner, tbl, fld) ||
+                        ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", fld)[..])) { continue; }
         let gkind = if need_grp { ct_group_by_kind(pool, fds[..], owner, tbl, grp) } else { 0 };
-        if need_grp && gkind == 0 { continue; }
+        if need_grp && (gkind == 0 || ct_group_has_cold(pool, cold_notes[..], owner, tbl, grp)) { continue; }
         var flt = CtFilterSpec {};
         if has_flt {
             flt = ct_parse_filter(flt_s);
-            if !flt.valid || !ct_has_int_field(pool, fds[..], owner, tbl, flt.fld) { continue; }
+            if !flt.valid || !ct_has_int_field(pool, fds[..], owner, tbl, flt.fld) ||
+               ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", flt.fld)[..]) { continue; }
         }
         var win_ms: i64 = 0;
         if has_win || has_tfld {
             if !has_win || !has_tfld || need_grp { continue; }
             let wm, ok_w = ct_parse_i64_lit(win_s);
-            if !ok_w || wm <= 0 || !ct_has_int_field(pool, fds[..], owner, tbl, tfld) { continue; }
+            if !ok_w || wm <= 0 || !ct_has_int_field(pool, fds[..], owner, tbl, tfld) ||
+               ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", tfld)[..]) { continue; }
             win_ms = wm;
         }
         seen.push(vname);
@@ -1016,8 +1071,16 @@ fn emit_views() {
 
         let has_pol = ct_has_note_in_ns(pool, pnotes[..], owner, tbl);
         let pk_fld = ct_pk_field(pool, pk_notes[..], owner, tbl);
+        var wmask: u64 = 0;
+        if need_fld { wmask |= ct_view_field_bit(fld); }
+        if need_grp { wmask |= ct_view_field_bit(grp); }
+        if flt.valid { wmask |= ct_view_field_bit(flt.fld); }
+        if win_ms > 0 { wmask |= ct_view_field_bit(tfld); }
+        let vplan_op, vplan_cost = plan_view_egraph(op, flt.valid, wmask);
         emit_line_dir(out, decl_str(pool, vn.file), vn.line);
         format(out, "const ", vname, "_OP: i64 = ", op, ";\n");
+        format(out, "const ", vname, "_PLAN_OP: u8 = ", vplan_op, ";\n");
+        format(out, "const ", vname, "_PLAN_COST: i64 = ", vplan_cost, ";\n");
         if has_pol {
             format(out, "const ", vname, "_SHARED_VIEW_SAFE: bool = ", tbl, "_SHARED_VIEW_SAFE;\n");
             format(out, "pure fn ", vname, "_can_read(row_owner: i64, viewer_uid: i64, is_admin: bool) -> bool {\n");
@@ -1449,8 +1512,10 @@ fn check_views() {
     let pool = decl_pool();
     let sts = decl_structs();
     let fds = decl_fields();
+    let facc = decl_field_accesses();
     let vnotes = decl_notes_by(pool, "view");
     let rnotes = decl_notes_by(pool, "record");
+    let cold_notes = decl_notes_by(pool, "cold");
     var seen: (const u8[:])[>..] = [];
 
     for vn in vnotes {
@@ -1517,14 +1582,26 @@ fn check_views() {
             check_error(file, vn.line, str("gfork_views: #view `", vname, "` requires integer `field` on `", tbl, "`")[..]);
             continue;
         }
+        if need_fld && ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", fld)[..]) {
+            check_error(file, vn.line, str("gfork_views: #view `", vname, "` cannot aggregate `#cold` field `", fld, "`")[..]);
+            continue;
+        }
         if need_grp && (!has_grp || ct_group_by_kind(pool, fds[..], owner, tbl, grp) == 0) {
             check_error(file, vn.line, str("gfork_views: #view `", vname, "` requires valid integer, string, or composite `group_by` on `", tbl, "`")[..]);
+            continue;
+        }
+        if need_grp && ct_group_has_cold(pool, cold_notes[..], owner, tbl, grp) {
+            check_error(file, vn.line, str("gfork_views: #view `", vname, "` cannot group by `#cold` field in `", grp, "`")[..]);
             continue;
         }
         if has_flt {
             let flt = ct_parse_filter(flt_s);
             if !flt.valid || !ct_has_int_field(pool, fds[..], owner, tbl, flt.fld) {
                 check_error(file, vn.line, str("gfork_views: #view `", vname, "` invalid `filter` (expected `<int_field> ==|!=|<|<=|>|>= <int>` on `", tbl, "`)")[..]);
+                continue;
+            }
+            if ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", flt.fld)[..]) {
+                check_error(file, vn.line, str("gfork_views: #view `", vname, "` cannot filter on `#cold` field `", flt.fld, "`")[..]);
                 continue;
             }
         }
@@ -1542,12 +1619,23 @@ fn check_views() {
                 check_error(file, vn.line, str("gfork_views: #view `", vname, "` requires positive integer `window_ms` and integer `time_field` on `", tbl, "`")[..]);
                 continue;
             }
+            if ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", tfld)[..]) {
+                check_error(file, vn.line, str("gfork_views: #view `", vname, "` cannot window on `#cold` field `", tfld, "`")[..]);
+                continue;
+            }
         }
         var watched: i64 = 0;
         if need_fld { watched += 1; }
         if need_grp { watched += 1; }
         if has_flt { watched += 1; }
         if has_tfld { watched += 1; }
-        ct_badge_sym(owner, str("@dbsp(", op_s, " on ", tbl, ", watched=", watched, ")")[..]);
+        let tbl_hot = str(tbl, "HotRow");
+        var dt_reads: i64 = 0;
+        for fa in facc {
+            if (fa.access & FIELD_READ) != 0 && ct_same_ns_match(owner, decl_str(pool, fa.owner), tbl_hot[..]) {
+                dt_reads += 1;
+            }
+        }
+        ct_badge_sym(owner, str("@dbsp(", op_s, " on ", tbl, ", watched=", watched, ", reads=", dt_reads, ")")[..]);
     }
 }

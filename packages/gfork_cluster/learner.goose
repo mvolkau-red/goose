@@ -8,7 +8,43 @@
 //     stale-key-pruning `learner_resync_from_core`, and causal `min_lsn` Read-Your-Writes!
 namespace learner;
 
-import std, os, sim, time, binary, ilp, gfork_core, gfork_kv, gfork_wire, tcp, string_dictionary;
+import std, os, sim, time, binary, ilp, lz4, zstd, gfork_core, gfork_kv, gfork_wire, tcp, string_dictionary;
+
+// Stage 43D: Cross-AZ `OP_WAL_PUSH` compression modes (HARD BAN on compressing localhost `SharedPage<u8>`!).
+enum WalCompressMode {
+    None, // 0: raw WAL frames
+    Lz4,  // 1: 10G intra-region cross-AZ (>= 1 KiB, auto-bail if ratio < 1.25x!)
+    Zstd, // 2: WAN cross-region (>= 1 KiB, auto-bail if ratio < 1.25x!)
+}
+
+const WAL_PUSH_COMP_MIN: i64 = 1024;
+
+fn encode_wal_push_val(base_lsn: u64, start_pos: i64, raw_frames: const u8[:],
+                       mode: WalCompressMode, val_out: u8[>..]&) -> bool {
+    val_out.clear();
+    if start_pos < 0 || start_pos >= 0x4000000000000000 || raw_frames.len == 0 || 16 + raw_frames.len > gfork_wire::MAX_WIRE_VAL { return false; }
+    if mode != WalCompressMode.None && raw_frames.len >= WAL_PUSH_COMP_MIN {
+        var cbuf: u8[>..] = [];
+        let tag: u64 = if mode == WalCompressMode.Lz4 {
+            lz4::compress_block(raw_frames, cbuf);
+            1
+        } else {
+            zstd::compress(raw_frames, cbuf);
+            2
+        };
+        if (cbuf.len + 4) * 5 < raw_frames.len * 4 && 20 + cbuf.len <= gfork_wire::MAX_WIRE_VAL {
+            binary::write_u64le(val_out, base_lsn);
+            binary::write_u64le(val_out, (start_pos as! u64) | (tag << 62));
+            binary::write_u32le(val_out, raw_frames.len as! u32);
+            val_out.append(cbuf[..]);
+            return true;
+        }
+    }
+    binary::write_u64le(val_out, base_lsn);
+    binary::write_u64le(val_out, start_pos as! u64);
+    val_out.append(raw_frames);
+    return true;
+}
 
 enum LearnerReadStatus {
     Hit,
@@ -253,14 +289,15 @@ fn learner_pull_tcp<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core
 // releases the credit strictly upon receiving learner ack `ST_OK`, and returns `(ok, learner_applied_lsn)`.
 fn learner_push_tcp(conn: i64, req_id: u32, cw: ilp::CreditWindow&, rope: ilp::DbrRope&,
                     base_lsn: u64, start_pos: i64, raw_frames: const u8[:],
-                    timeout_ms: i64 = 3000) -> bool, u64 {
+                    timeout_ms: i64 = 3000, compress: WalCompressMode = WalCompressMode.None) -> bool, u64 {
     if raw_frames.len == 0 || 16 + raw_frames.len > gfork_wire::MAX_WIRE_VAL { return false, 0; }
     let dec = ilp::credit_decide(cw, ilp::OverflowPolicy.BlockCredit, rope, "/wal_push", false, req_id);
     if dec != ilp::PushDecision.Admitted { return false, 0; }
     var val: u8[>..] = [];
-    binary::write_u64le(val, base_lsn);
-    binary::write_u64le(val, start_pos as! u64);
-    val.append(raw_frames);
+    if !encode_wal_push_val(base_lsn, start_pos, raw_frames, compress, val) {
+        let _ = ilp::credit_release_rope(cw, rope, 1);
+        return false, 0;
+    }
     var tx: u8[>..] = [];
     gfork_wire::encode_req(gfork_wire::OP_WAL_PUSH, req_id, "", val[..], tx);
     if !tcp::send(conn, tx[..], timeout_ms) {
@@ -311,14 +348,15 @@ fn push_pipe_init(p: WalPushPipeline&) {
 fn push_pipe_submit(p: WalPushPipeline&, conn: i64, req_id: u32,
                     cw: ilp::CreditWindow&, rope: ilp::DbrRope&,
                     base_lsn: u64, start_pos: i64, raw_frames: const u8[:],
-                    timeout_ms: i64 = 3000) -> bool {
+                    timeout_ms: i64 = 3000, compress: WalCompressMode = WalCompressMode.None) -> bool {
     if raw_frames.len == 0 || 16 + raw_frames.len > gfork_wire::MAX_WIRE_VAL { return false; }
     let dec = ilp::credit_decide(cw, ilp::OverflowPolicy.BlockCredit, rope, "/wal_push", false, req_id);
     if dec != ilp::PushDecision.Admitted { return false; }
     var val: u8[>..] = [];
-    binary::write_u64le(val, base_lsn);
-    binary::write_u64le(val, start_pos as! u64);
-    val.append(raw_frames);
+    if !encode_wal_push_val(base_lsn, start_pos, raw_frames, compress, val) {
+        let _ = ilp::credit_release_rope(cw, rope, 1);
+        return false;
+    }
     var tx: u8[>..] = [];
     gfork_wire::encode_req(gfork_wire::OP_WAL_PUSH, req_id, "", val[..], tx);
     if !tcp::send(conn, tx[..], timeout_ms) {
@@ -374,8 +412,32 @@ fn learner_handle_wal_push<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfo
         return false;
     }
     let base_lsn = binary::u64le(val, 0);
-    let start_pos = binary::u64le(val, 8) as i64;
-    let st, _ = learner_apply_wal_chunk(lr, kv, core, dev, s, val[16..], base_lsn, start_pos);
+    let raw_sp = binary::u64le(val, 8);
+    let ctag = raw_sp >> 62;
+    let start_pos = (raw_sp & 0x3FFFFFFFFFFFFFFF) as i64;
+    var dec_buf: u8[>..] = [];
+    if ctag != 0 {
+        if ctag == 3 || val.len < 20 {
+            gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, lr.applied_lsn, "BAD_WAL_COMP", tx);
+            return false;
+        }
+        let orig_len: i64 = binary::u32le(val, 16);
+        if orig_len <= 0 || orig_len > gfork_wire::MAX_WIRE_VAL {
+            gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, lr.applied_lsn, "BAD_WAL_COMP", tx);
+            return false;
+        }
+        let dok = if ctag == 1 {
+            lz4::decompress_block(val[20..], dec_buf, orig_len) && dec_buf.len == orig_len
+        } else {
+            zstd::decompress(val[20..], dec_buf, orig_len) && dec_buf.len == orig_len
+        };
+        if !dok {
+            gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, lr.applied_lsn, "BAD_WAL_COMP", tx);
+            return false;
+        }
+    }
+    let frames = if ctag != 0 { dec_buf[..] } else { val[16..] };
+    let st, _ = learner_apply_wal_chunk(lr, kv, core, dev, s, frames, base_lsn, start_pos);
     if st == LearnerPullStatus.Ok {
         gfork_wire::encode_resp(gfork_wire::ST_OK, req_id, lr.applied_lsn, "PUSH_ACK", tx);
         return true;

@@ -151,12 +151,12 @@ fn sub_reset_after_resync(s: SubRing&, synced_lsn: u64) {
 // ============================================================================
 
 pure fn key_hash64(table_id: u8, key: const u8[:]) -> u64 {
-    let t64: u64 = table_id;
-    var h: u64 = 14695981039346656037 ^ t64;
-    for b in key {
-        let b64: u64 = b;
-        h = (h ^ b64) * 1099511628211;
-    }
+    // Stage 43D (`CP-121`): 8B-word-mixed `std::hash` + table_id domain mix (pure, CTFE-safe, never 0!).
+    let base: u64 = (table_id as u64) * 0x9E3779B97F4A7C15 ^ 0x517CC1B727220A95;
+    var h = hash(key) ^ base;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCD;
+    h ^= h >> 33;
     return if h == 0 { 1 } else { h };
 }
 
@@ -313,22 +313,36 @@ fn decode_indirect_manifest(buf: const u8[:], expected_digest: const u8[32]&, se
     if buf.len < PAGE_SIZE { return false; }
     let actual = blake3::hash(buf);
     if !blake3::digest_eq(actual, expected_digest) { return false; }
-    let magic = binary::u32le(buf, 0);
-    let cnt = binary::u32le(buf, 4) as i64;
-    if magic != SB_IND_MAGIC || cnt < 0 || 8 + cnt * SB_SEG_BYTES > buf.len { return false; }
-    for i in 0..cnt {
-        let base = 8 + i * SB_SEG_BYTES;
+    let cur = binary::open_single_read(buf);
+    let hdr_sp, hok, cur1 = binary::open_single_read_span<8>(buf, cur);
+    if !hok { let _ = binary::close_single_read(cur1); return false; }
+    let magic = binary::span_u32le(hdr_sp, 0);
+    let cnt = binary::span_u32le(hdr_sp, 4) as i64;
+    if magic != SB_IND_MAGIC || cnt < 0 || 8 + cnt * SB_SEG_BYTES > buf.len {
+        let _ = binary::close_single_read(cur1);
+        return false;
+    }
+    var c_loop: linear binary::SingleReadCursor = cur1;
+    for _ in 0..cnt {
+        let seg_sp, sok, c_next = binary::open_single_read_span<72>(buf, c_loop);
+        c_loop = c_next;
+        if !sok {
+            let _ = binary::close_single_read(c_loop);
+            segs_out.clear();
+            return false;
+        }
         var d = ColdSegDesc {
-            seg_id:    binary::u64le(buf, base + 0),
-            min_lsn:   binary::u64le(buf, base + 8),
-            max_lsn:   binary::u64le(buf, base + 16),
-            disk_off:  binary::u64le(buf, base + 24),
-            disk_len:  binary::u32le(buf, base + 32),
-            rec_count: binary::u32le(buf, base + 36),
+            seg_id:    binary::span_u64le(seg_sp, 0),
+            min_lsn:   binary::span_u64le(seg_sp, 8),
+            max_lsn:   binary::span_u64le(seg_sp, 16),
+            disk_off:  binary::span_u64le(seg_sp, 24),
+            disk_len:  binary::span_u32le(seg_sp, 32),
+            rec_count: binary::span_u32le(seg_sp, 36),
         };
-        binary::copy_bytes(d.digest[..], buf[base + 40..base + 72]);
+        binary::copy_bytes(d.digest[..], binary::span_bytes(seg_sp, 40, 32));
         segs_out.push(d);
     }
+    let _ = binary::close_single_read(c_loop);
     return true;
 }
 
@@ -564,12 +578,13 @@ fn arena_index_find(buckets: dictionary<u64, i64>&, nodes: const KvRec[:], arena
 }
 
 // Inserts or updates `(table_id, key)` in place using ONE single hash probe (`with_entry`),
-// enforcing `lsn >= existing.lsn` when `monotonic`.
-fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
-                   table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
-                   key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec {
+// returning `(rec, was_active)` so `apply_entry_mem` needs zero redundant pre-put lookups (`CP-121`)!
+fn arena_index_put_status(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
+                          table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
+                          key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec, bool {
     let kh = key_hash64(table_id, key);
     var out_rec = KvRec {};
+    var was_active = false;
     buckets.with_entry(kh, -1) { head, _ =>
         var existing: i64 = -1;
         var idx = head;
@@ -581,7 +596,8 @@ fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8
             }
             idx = r.next;
         }
-        if monotonic && existing >= 0 && nodes[existing].active && lsn < nodes[existing].lsn {
+        was_active = existing >= 0 && nodes[existing].active;
+        if monotonic && was_active && lsn < nodes[existing].lsn {
             out_rec = nodes[existing];
         } else {
             let ko = arena.len;
@@ -613,7 +629,14 @@ fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8
             out_rec = rec;
         }
     };
-    return out_rec;
+    return out_rec, was_active;
+}
+
+fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
+                   table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
+                   key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec {
+    let rec, _ = arena_index_put_status(buckets, nodes, arena, table_id, deleted, lsn, ts, epoch, key, val, monotonic);
+    return rec;
 }
 
 struct WalReq {
@@ -1389,9 +1412,8 @@ fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: c
         }
         return;
     }
-    let was_active = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false) >= 0;
-    let rec = arena_index_put(c.hot_buckets, c.hot_nodes, c.kv_arena,
-                              table_id, op == OP_DEL, lsn, ts, c.epochs.current_epoch, key, val, false);
+    let rec, was_active = arena_index_put_status(c.hot_buckets, c.hot_nodes, c.kv_arena,
+                                                 table_id, op == OP_DEL, lsn, ts, c.epochs.current_epoch, key, val, false);
     if !was_active { c.hot_active_count += 1; }
     c.hot_log.push(rec);
 }

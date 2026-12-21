@@ -2,6 +2,7 @@
 // and bounded multi-tab pub/sub hub with backpressure slow-client eviction.
 import std;
 import os;
+import ilp;
 import http;
 import json;
 import zstd;
@@ -445,6 +446,25 @@ root struct SharedStream {
     evicted:            i64                  = 0,
     delivered:          i64                  = 0,
     per_frame_compress: bool                 = false, // true = independent compressed frame per broadcast (safe for late joiners!)
+    // Stage 43D: Pre-shared Zstd dictionary for late-joiner RFC-concatenable frames + 64-bit identical-tick skip!
+    zstd_dict:          zstd::ZstdDict       = zstd::ZstdDict { .. },
+    has_zstd_dict:      bool                 = false,
+    dedup_identical:    bool                 = false,
+    last_frame_hash:    u64                  = 0,
+    has_last_frame:     bool                 = false,
+    last_frame:         u8[>..]              = [],
+    skipped_identical:  i64                  = 0,
+}
+
+fn shared_set_zstd_dict(ss: SharedStream&, raw_dict: const u8[:]) -> bool {
+    if !zstd::zstd_dict_load(raw_dict, ss.zstd_dict) { return false; }
+    ss.has_zstd_dict = true;
+    return true;
+}
+
+// Stage 43D (`CP-127c`): `ilp::DbrRope` backpressure admission gate for SSE fan-out!
+fn shared_admit_dbr(rope: const ilp::DbrRope&, path: const u8[:], priority_hi: bool, seq: u32) -> bool {
+    return ilp::dbr_admit(rope, path, priority_hi, seq);
 }
 
 fn shared_ensure_tier(ss: SharedStream&, enc: u8) {
@@ -515,6 +535,9 @@ fn shared_subscribe(ss: SharedStream&, accept_encoding: const u8[:], cap_bytes: 
     else if enc == http::ENC_BR { ss.n_br += 1; }
     else if enc == http::ENC_GZIP { ss.n_gz += 1; }
     else { ss.n_none += 1; }
+    // Invalidate identical-frame cache so newly joined subscribers never miss their first broadcast!
+    ss.has_last_frame = false;
+    ss.last_frame.clear();
     return slot, enc;
 }
 
@@ -554,7 +577,11 @@ fn shared_compress_tiers(ss: SharedStream&, raw_sse: const u8[:], lsn: u64) {
     ss.gz_frame.clear();
     if ss.n_zst > 0 {
         if ss.per_frame_compress {
-            zstd::compress(raw_sse, ss.zst_frame);
+            if ss.has_zstd_dict {
+                zstd::compress_with_dict(raw_sse, ss.zstd_dict, ss.zst_frame);
+            } else {
+                zstd::compress(raw_sse, ss.zst_frame);
+            }
         } else {
             shared_ensure_tier(ss, http::ENC_ZSTD);
             zstd::zstd_stream_push_flush(ss.zst, raw_sse, ss.zst_frame);
@@ -596,6 +623,19 @@ pure fn shared_tier_len(ss: const SharedStream&, enc: u8, raw_len: i64) -> i64 {
 fn shared_broadcast(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8[:], lsn: u64 = 0) -> i64 {
     let _ = proof;
     if raw_sse.len == 0 { return 0; }
+    if ss.dedup_identical {
+        let fh = hash(raw_sse);
+        if ss.has_last_frame && fh == ss.last_frame_hash &&
+           raw_sse.len == ss.last_frame.len && raw_sse == ss.last_frame[..] {
+            ss.skipped_identical += 1;
+            if lsn > ss.last_lsn { ss.last_lsn = lsn; }
+            return 0;
+        }
+        ss.last_frame_hash = fh;
+        ss.has_last_frame = true;
+        ss.last_frame.clear();
+        ss.last_frame.append(raw_sse);
+    }
     shared_compress_tiers(ss, raw_sse, lsn);
 
     var sent: i64 = 0;

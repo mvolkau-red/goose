@@ -131,6 +131,7 @@ extern fn simd_raw::v32_min_f32(a: const f32x8&, b: const f32x8&, o: f32x8&) = "
 extern fn simd_raw::v32_max_f32(a: const f32x8&, b: const f32x8&, o: f32x8&) = "gs_v32_max_f32";
 extern fn simd_raw::v32_blendv_f32(a: const f32x8&, b: const f32x8&, m: const f32x8&, o: f32x8&) = "gs_v32_blendv_32";
 extern fn simd_raw::v32_movemask_f32(a: const f32x8&) -> u32 = "gs_v32_movemask_32";
+pure extern fn simd_raw::v32_cmpgt_mask8_f32_bytes(b: const u8[:], boff: i64, thresh: f32) -> u32 = "gs_v32_cmpgt_mask8_f32_bytes";
 
 extern fn simd_raw::v32_cmpeq_u64(a: const u64x4&, b: const u64x4&, o: u64x4&) = "gs_v32_cmpeq_u64";
 extern fn simd_raw::v32_cmpgt_i64(a: const u64x4&, b: const u64x4&, o: u64x4&) = "gs_v32_cmpgt_i64";
@@ -162,15 +163,22 @@ extern fn simd_raw::v32_rotr_u32(a: const u32x8&, r: i64, o: u32x8&) = "gs_v32_r
 extern fn simd_raw::v16_rotr_u32(a: const u32x4&, r: i64, o: u32x4&) = "gs_v16_rotr_u32";
 
 // ---- Splats ----
-inline fn splat_u8x16(x: u8) -> u8x16 { return u8x16 { v: [x; 16] }; }
-inline fn splat_u32x4(x: u32) -> u32x4 { return u32x4 { v: [x; 4] }; }
-inline fn splat_u8x32(x: u8) -> u8x32 { return u8x32 { v: [x; 32] }; }
-inline fn splat_i16x16(x: i16) -> i16x16 { return i16x16 { v: [x; 16] }; }
-inline fn splat_u16x16(x: u16) -> u16x16 { return u16x16 { v: [x; 16] }; }
-inline fn splat_u32x8(x: u32) -> u32x8 { return u32x8 { v: [x; 8] }; }
-inline fn splat_u64x4(x: u64) -> u64x4 { return u64x4 { v: [x; 4] }; }
-inline fn splat_f32x8(x: f32) -> f32x8 { return f32x8 { v: [x; 8] }; }
-inline fn splat_f64x4(x: f64) -> f64x4 { return f64x4 { v: [x; 4] }; }
+pure inline fn splat_u8x16(x: u8) -> u8x16 { return u8x16 { v: [x; 16] }; }
+pure inline fn splat_u32x4(x: u32) -> u32x4 { return u32x4 { v: [x; 4] }; }
+pure inline fn splat_u8x32(x: u8) -> u8x32 { return u8x32 { v: [x; 32] }; }
+pure inline fn splat_i16x16(x: i16) -> i16x16 { return i16x16 { v: [x; 16] }; }
+pure inline fn splat_u16x16(x: u16) -> u16x16 { return u16x16 { v: [x; 16] }; }
+pure inline fn splat_u32x8(x: u32) -> u32x8 { return u32x8 { v: [x; 8] }; }
+pure inline fn splat_u64x4(x: u64) -> u64x4 { return u64x4 { v: [x; 4] }; }
+pure inline fn splat_f32x8(x: f32) -> f32x8 { return f32x8 { v: [x; 8] }; }
+pure inline fn splat_f64x4(x: f64) -> f64x4 { return f64x4 { v: [x; 4] }; }
+
+// Pure AVX2/SIMD128 8-wide float `>` movemask usable directly inside `par for` workers (`CP-123a`).
+pure inline fn cmpgt_mask8_f32_pure(s: const f32[:], off: i64, thresh: f32) -> u32
+requires off >= 0 && off <= s.len - 8 {
+    assert(off >= 0 && off <= s.len - 8);
+    return simd_raw::v32_cmpgt_mask8_f32_bytes(bytes_of(s), off * 4, thresh);
+}
 
 // ---- Slice-bounded safe loads / stores (bounds elided by BCE in loops) ----
 inline fn load_u8x16(s: const u8[:], off: i64) -> u8x16

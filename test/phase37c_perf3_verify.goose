@@ -772,7 +772,7 @@ fn test_perf3_audit_edge_cases(r: test::Suite&) {
                       psums.len == 8 && pcnts.len == 8;
     var mtbl = gfork_columns::Table {};
     var dsums: f64[>..] = []; var dcnts: i64[>..] = [];
-    let bad_cm = gfork_columns::ChunkMeta { codec: gfork_columns::Codec.Dict, dict_count: 4, len: 10 };
+    let bad_cm = gfork_columns::ChunkMeta { codec: gfork_columns::Codec.Dict, len: 10, dict_count: 4 };
     let mis_cm = gfork_columns::ChunkMeta { col_type: gfork_columns::ColType.F64, codec: gfork_columns::Codec.Plain, len: 5 };
     let pr_cm = gfork_columns::ChunkMeta { col_type: gfork_columns::ColType.F32, codec: gfork_columns::Codec.Plain, len: 10 };
     let gb_rej = !gfork_columns::filter_dict_groupby_f64(mtbl, bad_cm, mis_cm, pr_cm, 0.0, dsums, dcnts);

@@ -523,6 +523,25 @@ fn vsr_recover<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim:
         let _ = vsr_state_advance_commit(r.state, saved_commit);
     }
     r.applied_no = saved_applied;
+    // Stage 43D (`CP-127b`): Under 1x-payload-write `durable_prepare`, payloads live once in `_vsr/op/<n>`
+    // and `_vsr/meta` holds the durable commit watermark; re-materialize `(saved_base_op..saved_applied]`
+    // into `core`'s in-memory hot index so user reads see all committed ops while uncommitted ops stay hidden!
+    if !r.is_witness && saved_applied > saved_base_op {
+        var mi = saved_base_op;
+        while mi < saved_applied {
+            let idx = (mi - r.log_base_op) as i64;
+            if idx >= 0 && idx < r.ops.len {
+                let mop = r.ops[idx];
+                if !mop.is_fence {
+                    let mk = r.op_arena[mop.k_off..mop.k_off + mop.k_len];
+                    let mv = r.op_arena[mop.v_off..mop.v_off + mop.v_len];
+                    let mts = if mop.commit_ts > 0 { mop.commit_ts } else { mop.op_no };
+                    gfork_core::apply_entry_mem(core, mop.op_kind, mop.table_id, mk, mv, core.bounds.tail, mts);
+                }
+            }
+            mi += 1;
+        }
+    }
     if saved_view > saved_lnv {
         r.role = ReplicaRole.ViewChange;
         r.svc_mask = (1 as u64) << (r.id as! u64);
@@ -596,7 +615,7 @@ fn append_vsr_op(r: VsrReplica&, op_no: u64, view: u64, schema_ver: u32,
 
 // Stage 39A Ceiling 4: Bounded `ops`/`op_ack_masks`/`op_arena` compaction strictly for committed &
 // applied prefix `up_to_op <= min(r.applied_no, r.state.commit_no)` (0 RAM leak on sustained ledger load!).
-fn truncate_log(r: VsrReplica&, up_to_op: u64) -> bool {
+fn truncate_log_inner(r: VsrReplica&, up_to_op: u64) -> bool {
     if r.state.halted || up_to_op <= r.log_base_op { return false; }
     let max_safe = min(r.applied_no, r.state.commit_no);
     let target = min(up_to_op, max_safe);
@@ -634,6 +653,27 @@ fn truncate_log(r: VsrReplica&, up_to_op: u64) -> bool {
         r.op_arena.pop_n(byte_drop);
     }
     r.log_base_op = target;
+    return true;
+}
+
+// Fail-closed under 1x `durable_prepare`: callers must use `truncate_log_durable` so `core` hot state
+// is flushed to cold disk segments BEFORE advancing `log_base_op` past `_vsr/op/*`!
+fn truncate_log(r: VsrReplica&, up_to_op: u64) -> bool {
+    if r.durable_prepare { return false; }
+    return truncate_log_inner(r, up_to_op);
+}
+
+// Crash-safe durable log compaction for 1x `durable_prepare`: flushes materialized `core` hot state
+// into durable cold segments FIRST, then compacts `r.ops` and persists updated `_vsr/meta`!
+fn truncate_log_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                           up_to_op: u64) -> bool {
+    if r.state.halted || up_to_op <= r.log_base_op { return false; }
+    if r.durable_prepare {
+        gfork_core::freeze_warm(core);
+        if !gfork_core::flush_cold(core, dev, s) { return false; }
+    }
+    if !truncate_log_inner(r, up_to_op) { return false; }
+    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
     return true;
 }
 
@@ -684,12 +724,80 @@ fn apply_committed_with<D, F>(r: VsrReplica&, core: gfork_core::GforkCore&, dev:
         if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
         return true;
     }
+    // Stage 43D (`CP-127b`): True 1x payload write on `Prepare` + compact 69 B `_vsr/meta` commit watermark!
+    // When `durable_prepare == true`, every op payload was ALREADY fsynced once under `_vsr/op/<op_no>`;
+    // on `Commit`, advance `applied_no`, persist ONLY the 69 B `_vsr/meta` watermark (1 WAL frame!),
+    // then materialize committed user entries into `core` in-memory + fire state-machine callback `F`!
+    if r.durable_prepare {
+        let start_applied = r.applied_no;
+        var batch_hasher = blake3::Hasher {};
+        blake3::init(batch_hasher);
+        var hashed_any = false;
+        var incomplete = false;
+        while r.applied_no < r.state.commit_no {
+            if r.applied_no < r.log_base_op { incomplete = true; break; }
+            let idx = (r.applied_no - r.log_base_op) as i64;
+            if idx >= r.ops.len { incomplete = true; break; }
+            let op = r.ops[idx];
+            if op.is_fence {
+                if op.target_ver > r.max_supported_ver { safe_halt(r); return false; }
+                vsr_state_set_schema(r.state, op.target_ver);
+                core.cfg.schema_ver = op.target_ver;
+                if !gfork_core::write_superblock_durable(core, dev, s) { safe_halt(r); return false; }
+                r.applied_no += 1;
+                continue;
+            }
+            if r.tamper_evident {
+                let k = r.op_arena[op.k_off..op.k_off + op.k_len];
+                let v = r.op_arena[op.v_off..op.v_off + op.v_len];
+                var op_hdr: u8[26] = [0; 26];
+                binary::put_u64le(op_hdr[..], 0, op.op_no);
+                op_hdr[8] = op.op_kind;
+                op_hdr[9] = op.table_id;
+                binary::put_u64le(op_hdr[..], 10, k.len as! u64);
+                binary::put_u64le(op_hdr[..], 18, v.len as! u64);
+                blake3::update(batch_hasher, op_hdr[..]);
+                blake3::update(batch_hasher, k);
+                blake3::update(batch_hasher, v);
+                hashed_any = true;
+            }
+            r.applied_no += 1;
+        }
+        if r.applied_no == start_applied { return !incomplete; }
+        if !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
+        let commit_lsn = core.bounds.tail;
+        if r.tamper_evident && hashed_any {
+            var bd: u8[32] = [0; 32];
+            blake3::finalize(batch_hasher, bd);
+            if !merkle_log::append_batch(mlog, commit_lsn, bd) {
+                safe_halt(r);
+                return false;
+            }
+        }
+        var ci = start_applied;
+        while ci < r.applied_no {
+            if ci >= r.log_base_op {
+                let oidx = (ci - r.log_base_op) as i64;
+                if oidx >= 0 && oidx < r.ops.len {
+                    let aop = r.ops[oidx];
+                    if !aop.is_fence {
+                        let ak = r.op_arena[aop.k_off..aop.k_off + aop.k_len];
+                        let av = r.op_arena[aop.v_off..aop.v_off + aop.v_len];
+                        let ats = if aop.commit_ts > 0 { aop.commit_ts } else { aop.op_no };
+                        gfork_core::apply_entry_mem(core, aop.op_kind, aop.table_id, ak, av, commit_lsn, ats);
+                        F(aop.op_kind, aop.table_id, aop.op_no, ats, ak, av);
+                    }
+                }
+            }
+            ci += 1;
+        }
+        return !incomplete;
+    }
     var batch_hasher = blake3::Hasher {};
     blake3::init(batch_hasher);
     var pending_in_batch: i64 = 0;
     var cur_wal_used: i64 = gfork_core::WAL_PAGE_HDR;
     var batch_wal_need: i64 = 0;
-    var meta_fused = false;
     let wal_cap = gfork_core::effective_wal_cap(core);
     let start_applied = r.applied_no;
     while r.applied_no < r.state.commit_no {
@@ -769,25 +877,8 @@ fn apply_committed_with<D, F>(r: VsrReplica&, core: gfork_core::GforkCore&, dev:
         }
     }
     if pending_in_batch > 0 {
-        // Stage 43B: Fuse `_vsr/meta` into the final commit batch (1 fewer `fdatasync` per commit!)
-        if r.durable_prepare && pending_in_batch < gfork_core::WORKER_RING_CAP {
-            let mfbytes = gfork_core::WAL_REC_HDR + 9 + VSR_META_BYTES;
-            let meta_need = if cur_wal_used > gfork_core::WAL_PAGE_HDR && cur_wal_used + mfbytes > gfork_core::PAGE_SIZE {
-                batch_wal_need + gfork_core::align_page_up(cur_wal_used) + gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + mfbytes)
-            } else {
-                batch_wal_need + gfork_core::align_page_up(cur_wal_used + mfbytes)
-            };
-            if (core.wal_tail_off as i64) + meta_need <= wal_cap {
-                var meta: u8[>..] = [];
-                encode_vsr_meta(r, meta);
-                if gfork_core::enqueue_put(core, 0, gfork_core::TX_TABLE_ID, "_vsr/meta", meta[..], r.state.op_no) {
-                    meta_fused = true;
-                }
-            }
-        }
         if !flush_apply_batch(r, core, dev, mlog, s, batch_hasher) { return false; }
     }
-    if r.durable_prepare && !meta_fused && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
     // Invoke state-machine callback `F` strictly AFTER WAL durability!
     var ci = start_applied;
     while ci < r.applied_no {

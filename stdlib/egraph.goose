@@ -30,6 +30,10 @@ const OP_JOIN:        u8 = 17;   // join(left = a, right = b, imm = join_key_id)
 const OP_INDEX_PROBE: u8 = 18;   // index_probe(key_pred = a, rel = b, imm = idx_id)
 const OP_AGG:         u8 = 19;   // agg(rel = a, imm = agg_kind)
 const OP_ZONE_SKIP:   u8 = 20;   // zone_skip(pred = a, rel = b, imm = col_id)
+const OP_PROJECT:     u8 = 21;   // project(rel = a, imm = field_mask)
+const OP_DELTA:       u8 = 22;   // delta(rel = a, imm = stream_id)
+const JOIN_PK_FLAG:   i64 = 1 << 60; // Set on `OP_JOIN.imm` ONLY when join key is a provably unique primary key
+const AGG_LINEAR_MAX: i64 = 6;       // Linear Abelian DBSP aggregates (0..6: count/sum/avg/group_*); >6 non-linear!
 
 struct ENode {
     op:  u8,
@@ -40,7 +44,7 @@ struct ENode {
 
 pure fn arity(op: u8) -> i64 {
     if op == OP_CONST || op == OP_VAR || op == OP_SCAN { return 0; }
-    if op == OP_NOT || op == OP_LNOT || op == OP_AGG { return 1; }
+    if op == OP_NOT || op == OP_LNOT || op == OP_AGG || op == OP_PROJECT || op == OP_DELTA { return 1; }
     return 2;
 }
 
@@ -52,6 +56,8 @@ struct CostModel {
     index_probe_cost: i64 = 4,
     zone_skip_cost:   i64 = 12,
     agg_cost:         i64 = 6,
+    project_cost:     i64 = 2,
+    delta_cost:       i64 = 3,
 }
 
 pure fn default_cost_model() -> CostModel = CostModel {};
@@ -65,6 +71,8 @@ pure fn gpu_cost_model() -> CostModel {
         index_probe_cost: 6,
         zone_skip_cost:   5,
         agg_cost:         3,
+        project_cost:     1,
+        delta_cost:       2,
     };
 }
 
@@ -79,6 +87,8 @@ pure fn op_cost_with(op: u8, cm: const CostModel&) -> i64 {
         OP_INDEX_PROBE => cm.index_probe_cost,
         OP_ZONE_SKIP   => cm.zone_skip_cost,
         OP_AGG         => cm.agg_cost,
+        OP_PROJECT     => cm.project_cost,
+        OP_DELTA       => cm.delta_cost,
         _              => 1,
     };
 }
@@ -154,6 +164,9 @@ fn add_scan(g: EGraph&, table_id: i64) -> u32 { add(g, ENode { op: OP_SCAN, a: 0
 fn add_join(g: EGraph&, left: u32, right: u32, join_key_id: i64 = 0) -> u32 {
     return add(g, ENode { op: OP_JOIN, a: left, b: right, imm: join_key_id });
 }
+fn add_pk_join(g: EGraph&, left: u32, right: u32, join_key_id: i64 = 1) -> u32 {
+    return add(g, ENode { op: OP_JOIN, a: left, b: right, imm: join_key_id | JOIN_PK_FLAG });
+}
 fn add_index_probe(g: EGraph&, key_pred: u32, rel: u32, idx_id: i64 = 0) -> u32 {
     return add(g, ENode { op: OP_INDEX_PROBE, a: key_pred, b: rel, imm: idx_id });
 }
@@ -162,6 +175,12 @@ fn add_zone_skip(g: EGraph&, pred: u32, rel: u32, col_id: i64 = 0) -> u32 {
 }
 fn add_agg(g: EGraph&, rel: u32, agg_kind: i64 = 0) -> u32 {
     return add(g, ENode { op: OP_AGG, a: rel, b: 0, imm: agg_kind });
+}
+fn add_project(g: EGraph&, rel: u32, field_mask: i64 = 0) -> u32 {
+    return add(g, ENode { op: OP_PROJECT, a: rel, b: 0, imm: field_mask });
+}
+fn add_delta(g: EGraph&, rel: u32, stream_id: i64 = 0) -> u32 {
+    return add(g, ENode { op: OP_DELTA, a: rel, b: 0, imm: stream_id });
 }
 
 fn merge(g: EGraph&, a: u32, b: u32) -> bool {
@@ -498,8 +517,15 @@ fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
                         }
                     }
                 }
-            } else if op == OP_JOIN && sched_allowed(sc, 13) {
-                mrg(g, sc, 13, cls, add_join(g, n.b, n.a, n.imm), merges);
+            } else if op == OP_JOIN && (sched_allowed(sc, 13) || sched_allowed(sc, 15)) {
+                if sched_allowed(sc, 13) {
+                    mrg(g, sc, 13, cls, add_join(g, n.b, n.a, n.imm), merges);
+                }
+                // Stage 43D (Rule family 15): Redundant primary-key self-join elimination `Join(R, R, pk) => R`!
+                // Sound ONLY when `JOIN_PK_FLAG` proves the join key is unique (`|R \bowtie_{pk} R| == |R|`).
+                if find(g, n.a) == find(g, n.b) && (n.imm & JOIN_PK_FLAG) != 0 && sched_allowed(sc, 15) {
+                    mrg(g, sc, 15, cls, n.a, merges);
+                }
             }
         } else if arity(op) == 1 {
             let ca, ha = class_const(g, n.a);
@@ -516,6 +542,45 @@ fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
                         if g.nodes[j].op == op {
                             if op == OP_LNOT && !class_is_bool(g, g.nodes[j].a) { continue; }
                             mrg(g, sc, 14, cls, g.nodes[j].a, merges);
+                        }
+                    }
+                }
+            } else if op == OP_PROJECT && sched_allowed(sc, 15) {
+                // Stage 43D (Rule family 15): Sound projection fusion & constant-predicate filter pushdown!
+                let ra = find(g, n.a) as i64;
+                if ra >= 0 && ra < csr::slice_len(cls_csr) {
+                    for nid in csr::slice_get(cls_csr, ra) {
+                        if !sched_allowed(sc, 15) { break; }
+                        let ch = g.nodes[nid as i64];
+                        if ch.op == OP_PROJECT {
+                            let fused_m = if n.imm == 0 { ch.imm } else if ch.imm == 0 { n.imm } else { n.imm & ch.imm };
+                            mrg(g, sc, 15, cls, add_project(g, ch.a, fused_m), merges);
+                        } else if ch.op == OP_FILTER && n.imm != 0 {
+                            let _, pred_is_const = class_const(g, ch.a);
+                            if pred_is_const {
+                                let pushed = add_project(g, ch.b, n.imm);
+                                mrg(g, sc, 15, cls, add(g, ENode { op: OP_FILTER, a: ch.a, b: pushed, imm: ch.imm }), merges);
+                            }
+                        }
+                    }
+                }
+            } else if op == OP_DELTA && sched_allowed(sc, 15) {
+                // Stage 43D (Rule family 15): DBSP linear Z-set delta commutation (`Delta(Filter/Project/LinearAgg) => op(Delta)`)!
+                // Non-linear aggregates (`imm < 0 || imm > AGG_LINEAR_MAX`) NEVER commute with `Delta`!
+                let ra = find(g, n.a) as i64;
+                if ra >= 0 && ra < csr::slice_len(cls_csr) {
+                    for nid in csr::slice_get(cls_csr, ra) {
+                        if !sched_allowed(sc, 15) { break; }
+                        let ch = g.nodes[nid as i64];
+                        if ch.op == OP_FILTER {
+                            let dr = add_delta(g, ch.b, n.imm);
+                            mrg(g, sc, 15, cls, add(g, ENode { op: OP_FILTER, a: ch.a, b: dr, imm: ch.imm }), merges);
+                        } else if ch.op == OP_PROJECT {
+                            let dr = add_delta(g, ch.a, n.imm);
+                            mrg(g, sc, 15, cls, add_project(g, dr, ch.imm), merges);
+                        } else if ch.op == OP_AGG && ch.imm >= 0 && ch.imm <= AGG_LINEAR_MAX {
+                            let dr = add_delta(g, ch.a, n.imm);
+                            mrg(g, sc, 15, cls, add_agg(g, dr, ch.imm), merges);
                         }
                     }
                 }
@@ -607,9 +672,14 @@ fn extract_best_with(g: EGraph&, root_cls: u32, cm: const CostModel&) -> ENode, 
             let raw_c = op_cost_with(n.op, cm);
             var cost = if raw_c < 0 { 0 } else if raw_c > inf { inf } else { raw_c };
             if ar >= 1 {
-                let ca = best_cost[find(g, n.a) as i64];
-                if ca >= inf { continue; }
-                cost = if cost > inf - ca { inf } else { cost + ca };
+                let ra = find(g, n.a) as i64;
+                if n.op == OP_DELTA && has_scan[ra] != 0 {
+                    // O(1) incremental DBSP WAL delta replaces full table scan!
+                } else {
+                    let ca = best_cost[ra];
+                    if ca >= inf { continue; }
+                    cost = if cost > inf - ca { inf } else { cost + ca };
+                }
             }
             if ar >= 2 {
                 let rb = find(g, n.b) as i64;

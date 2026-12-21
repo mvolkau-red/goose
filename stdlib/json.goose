@@ -1890,6 +1890,15 @@ trusted fn decode_utf8<T>(text: const u8[:], _w: http::ValidUtf8Witness, out: T&
     return true, [];
 }
 
+// Stage 43D (Pulled `50B` Core): Zero-`trusted` slice-bound UTF-8 decoder (0 TCB bloat, 0 duplicate UTF-8 scan!).
+fn decode_utf8_slice<T>(w: http::ValidUtf8Slice, out: T&,
+                        strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
+    var s = StrictJson { r: reader(http::utf8_bytes(w)), strict: strict, skip_unknown: skip_unknown };
+    decode_val(s, out);
+    if !finish(s.r) { return false, strict_error_msg(s); }
+    return true, [];
+}
+
 fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {
     let x = read_int(f.r);
     if x < lo || x > hi { fail(f.r, "integer out of range"); return 0; }

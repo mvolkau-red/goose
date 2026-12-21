@@ -13,6 +13,7 @@ import vsimd;
 import sort_simd;
 import search;
 import regex;
+import blake3;
 
 namespace gfork_columns;
 
@@ -26,7 +27,7 @@ const DICT_MAX_PROBE: i64 = 16;
 const DICT_SLOTS: i64 = 8192; // 2x DICT_MAX_CAP => <=50% load factor
 
 enum ColType { I32, I64, U32, U64, F32, F64, Bool, Str, Dec128 }
-enum Codec { Plain, ForBitpack, Rle, Dict, RawVarlen, Zstd }
+enum Codec { Plain, ForBitpack, Rle, Dict, RawVarlen, Zstd, Fsst, Alp }
 
 // ---- NaN-safe totalOrder & SQL -0.0 == +0.0 Canonicalization ----
 pure fn i32_to_sortable_u64(x: i32) -> u64 {
@@ -184,11 +185,8 @@ fn dict_pool_init(p: DictPool&) {
 }
 
 inline fn dict_hash_bytes(s: const u8[:]) -> u64 {
-    var h: u64 = 0xCBF29CE484222325 ^ (s.len as! u64);
-    for b in s {
-        h ^= b;
-        h *= 0x100000001B3;
-    }
+    // Stage 43D (`CP-116`): 8B-word-mixed `std::hash` + Murmur3 finalizer (`3-5x` faster dict ingest!).
+    var h = hash(s);
     h ^= h >> 33;
     h *= 0xFF51AFD7ED558CCD;
     h ^= h >> 33;
@@ -196,12 +194,9 @@ inline fn dict_hash_bytes(s: const u8[:]) -> u64 {
 }
 
 inline fn dict_eq(data: const u8[:], off: u32, slen: u32, s: const u8[:]) -> bool {
-    if slen != s.len { return false; }
     let o: i64 = off;
-    for i in 0..s.len {
-        if data[o + i] != s[i] { return false; }
-    }
-    return true;
+    let n: i64 = slen;
+    return n == s.len && data[o..o + n] == s;
 }
 
 // Interns `s` into bounded `DictPool`, returning code >= 0 or -1 on bailout to RAW_VARLEN.
@@ -311,6 +306,54 @@ simd fn bitpack_u32(vals: const u32[:], bw: i64, out: u8[>..]&) {
     if bits > 0 { out.push((acc & 0xFF) as! u8); }
 }
 
+// Stage 43D (`CP-116`, `CP-204`): Compile-time `<const BW: i64>` 64-bit `load_le64` bit-unpacker!
+// Unpacks arbitrary bit-widths `1..32` at 8 values per iteration via 64-bit unaligned loads (`3-6x` faster!).
+simd fn bitunpack_u32_bw<const BW: i64>(src: const u8[:], pos: i64&, count: i64, dst: u32[:]) -> bool {
+    if BW < 0 || BW > 32 || count < 0 || count > dst.len || pos < 0 || pos > src.len { return false; }
+    if BW == 0 {
+        for i in 0..count { dst[i] = 0; }
+        return true;
+    }
+    let need_bytes = (count >> 3) * BW + (((count & 7) * BW + 7) >> 3);
+    if need_bytes > src.len - pos { return false; }
+    let end_pos = pos + need_bytes;
+    let mask: u64 = if BW == 32 { 0xFFFFFFFF } else { ((1 as u64) << (BW as! u64)) - 1 };
+    var bit_pos: i64 = 0;
+    var i: i64 = 0;
+    // Fast 64-bit load loop whenever `[pos + byte_off .. +8)` lies strictly inside `src`!
+    while i < count {
+        let byte_off = bit_pos >> 3;
+        if pos + byte_off + 8 > src.len { break; }
+        let sh = (bit_pos & 7) as! u64;
+        let w = load_le64(src, pos + byte_off) >> sh;
+        dst[i] = (w & mask) as! u32;
+        bit_pos += BW;
+        i += 1;
+    }
+    // Tail fallback for last <= 7 bytes at end of `src`.
+    if i < count {
+        var bpos = pos + (bit_pos >> 3);
+        var brem = bit_pos & 7;
+        var acc: u64 = if bpos < end_pos { (src[bpos] as u64) >> (brem as! u64) } else { 0 };
+        var bits: i64 = if bpos < end_pos { 8 - brem } else { 0 };
+        if bpos < end_pos { bpos += 1; }
+        while i < count {
+            while bits < BW {
+                if bpos >= end_pos { return false; }
+                acc |= (src[bpos] as u64) << (bits as! u64);
+                bpos += 1;
+                bits += 8;
+            }
+            dst[i] = (acc & mask) as! u32;
+            acc >>= (BW as! u64);
+            bits -= BW;
+            i += 1;
+        }
+    }
+    pos = end_pos;
+    return true;
+}
+
 simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32[:]) -> bool {
     if bw < 0 || bw > 32 || count < 0 || count > dst.len || pos < 0 || pos > src.len { return false; }
     if bw == 0 {
@@ -371,6 +414,39 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
             dst[i + 1] = (w >> 32) as! u32;
             i += 2;
         }
+    } else {
+        // Stage 43D (`CP-116`): 64-bit `load_le64` arbitrary-`bw` unpack (replaces byte-at-a-time loop!).
+        let mask_g: u64 = ((1 as u64) << (bw as! u64)) - 1;
+        var bit_pos: i64 = 0;
+        while i < count {
+            let bo = bit_pos >> 3;
+            if pos + bo + 8 > src.len { break; }
+            let w = load_le64(src, pos + bo) >> ((bit_pos & 7) as! u64);
+            dst[i] = (w & mask_g) as! u32;
+            bit_pos += bw;
+            i += 1;
+        }
+        if i < count {
+            var bpos = pos + (bit_pos >> 3);
+            var brem = bit_pos & 7;
+            var acc: u64 = if bpos < end_pos { (src[bpos] as u64) >> (brem as! u64) } else { 0 };
+            var bits: i64 = if bpos < end_pos { 8 - brem } else { 0 };
+            if bpos < end_pos { bpos += 1; }
+            while i < count {
+                while bits < bw {
+                    if bpos >= end_pos { return false; }
+                    acc |= (src[bpos] as u64) << (bits as! u64);
+                    bpos += 1;
+                    bits += 8;
+                }
+                dst[i] = (acc & mask_g) as! u32;
+                acc >>= (bw as! u64);
+                bits -= bw;
+                i += 1;
+            }
+        }
+        pos = end_pos;
+        return true;
     }
     var acc: u64 = 0;
     var bits: i64 = 0;
@@ -391,6 +467,35 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
     return true;
 }
 
+// Stage 43D (`CP-116`): Fused `v - lo` FOR bitpacking (0 temp `deltas` heap allocation!).
+simd fn bitpack_u32_for(vals: const u32[:], lo: u32, bw: i64, out: u8[>..]&) {
+    if bw <= 0 || bw > 32 || vals.len == 0 { return; }
+    let n = vals.len;
+    let need_bytes = (n >> 3) * bw + (((n & 7) * bw + 7) >> 3);
+    let base_out = out.len;
+    out.resize(base_out + need_bytes, 0);
+    var wpos = base_out;
+    let mask: u64 = if bw >= 32 { 0xFFFFFFFF } else { ((1 as u64) << (bw as! u64)) - 1 };
+    var acc: u64 = 0;
+    var bits: i64 = 0;
+    for v in vals {
+        acc |= ((v - lo) & mask) << (bits as! u64);
+        bits += bw;
+        if bits >= 32 {
+            store_le32(out[..], wpos, (acc & 0xFFFFFFFF) as! u32);
+            wpos += 4;
+            acc >>= 32;
+            bits -= 32;
+        }
+    }
+    while bits > 0 {
+        out[wpos] = (acc & 0xFF) as! u8;
+        wpos += 1;
+        acc >>= 8;
+        bits -= 8;
+    }
+}
+
 simd fn encode_for_u32(vals: const u32[:], out: u8[>..]&) {
     let n = vals.len;
     binary::write_u32le(out, n as! u32);
@@ -405,17 +510,7 @@ simd fn encode_for_u32(vals: const u32[:], out: u8[>..]&) {
     binary::write_u32le(out, lo);
     out.push(bw as! u8);
     if bw == 0 { return; }
-    var deltas: u32[>..] = [];
-    deltas.resize(n, 0);
-    let vbase = vsimd::splat_u32x8(lo);
-    var i: i64 = 0;
-    while i + 8 <= n {
-        let v = vsimd::load_u32x8(vals, i) - vbase;
-        vsimd::store_u32x8(deltas[..], i, v);
-        i += 8;
-    }
-    while i < n { deltas[i] = vals[i] - lo; i += 1; }
-    bitpack_u32(deltas[..], bw, out);
+    bitpack_u32_for(vals, lo, bw, out);
 }
 
 simd fn decode_for_u32(src: const u8[:], out: u32[>..]&, max_n: i64 = 67108864) -> bool {
@@ -539,17 +634,50 @@ struct ColSpec {
     name_len: i64     = 0,
 }
 
+// Stage 43D (Pulled `50B` Core): Zero-`trusted` Slice-Bound Columnar Witnesses (`SortedI64Slice`, `NoNullNoNanF64Slice`)!
+sealed struct SortedI64Slice {
+    raw: const i64[:] = [],
+}
+
+pure fn validate_sorted_i64(s: const i64[:]) -> SortedI64Slice, bool {
+    for i in 1..s.len {
+        if s[i] < s[i - 1] { return SortedI64Slice { raw: s[0..0] }, false; }
+    }
+    return SortedI64Slice { raw: s }, true;
+}
+
+pure inline fn sorted_i64_view(w: SortedI64Slice) -> const i64[:] {
+    return w.raw;
+}
+
+sealed struct NoNullNoNanF64Slice {
+    raw: const f64[:] = [],
+}
+
+pure fn validate_finite_f64(s: const f64[:]) -> NoNullNoNanF64Slice, bool {
+    for x in s {
+        if (x - x) != 0.0 { return NoNullNoNanF64Slice { raw: s[0..0] }, false; } // rejects both NaN and +/-Inf!
+    }
+    return NoNullNoNanF64Slice { raw: s }, true;
+}
+
+pure inline fn finite_f64_view(w: NoNullNoNanF64Slice) -> const f64[:] {
+    return w.raw;
+}
+
+// Stage 43D (`CP-210b`): Hot fields (`col_type, codec, len, off, valid_off, has_null, fuse_idx`) packed into CL0 (<= 64 B)!
 struct ChunkMeta {
     col_type:   ColType = ColType.I64,
     codec:      Codec   = Codec.Plain,
-    len:        i64     = 0,
-    off:        i64     = 0, // start index into typed slab (or u32s for Dict codes, str_offs for RawVarlen)
-    dict_off:   i64     = 0, // start index into dict_offs (has dict_count + 1 entries)
-    dict_count: i64     = 0,
-    str_base:   i64     = 0, // base offset into str_data or dict_data
-    valid_off:  i64     = -1, // -1 if non-null; else start index in tbl.valid_words
+    len:        i64     = 0,  // CL0: row count
+    off:        i64     = 0,  // CL0: start index into typed slab (or u32s for Dict codes, str_offs for RawVarlen)
+    valid_off:  i64     = -1, // CL0: -1 if non-null; else start index in tbl.valid_words
     has_null:   bool    = false,
     fuse_idx:   i32     = -1, // Stage 43C: optional `bits::BinaryFuse8` dictionary-pruning filter index
+    // CL1 (Cold metadata & ZoneMap):
+    dict_off:   i64     = 0,  // start index into dict_offs (has dict_count + 1 entries)
+    dict_count: i64     = 0,
+    str_base:   i64     = 0,  // base offset into str_data or dict_data
     zone:       ZoneMap = ZoneMap {},
 }
 
@@ -577,6 +705,11 @@ root struct Table {
     // Stage 43C: Shared `bits::BinaryFuse8` flat-slab dictionary/string filters (3-probe O(1) RG pruning!)
     dict_fuse_descs: bits::BinaryFuseDesc[>..] = [],
     dict_fuse_fp:    u8[>..]                   = [],
+    // Stage 43D: FSST tables, ALP compressed slab, per-RG BLAKE3 digests & inline RFC-6962 MMR (0 packages/ imports!)
+    fsst_tables:     FsstTable[>..]            = [],
+    alp_data:        u8[>..]                   = [],
+    rg_digests:      u8[32][>..]               = [],
+    rg_mmr:          RgCompactMmr              = RgCompactMmr {},
 }
 
 fn table_reset(tbl: Table&) {
@@ -589,6 +722,10 @@ fn table_reset(tbl: Table&) {
     tbl.read_lsn = 0;
     tbl.dict_fuse_descs.clear();
     tbl.dict_fuse_fp.clear();
+    tbl.fsst_tables.clear();
+    tbl.alp_data.clear();
+    tbl.rg_digests.clear();
+    rg_mmr_init(tbl.rg_mmr);
     tbl.i32s.clear();
     tbl.i64s.clear();
     tbl.u32s.clear();
@@ -1247,6 +1384,8 @@ simd fn filter_str_eq(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[
             if codes[i] == (found as! u32) { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
             i += 1;
         }
+    } else if cm.codec == Codec.Fsst {
+        return filter_str_fsst_eq(tbl, cm, needle);
     } else {
         for i in 0..cm.len {
             if chunk_is_valid(tbl, cm, i) {
@@ -1334,6 +1473,18 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
             let code: i64 = tbl.u32s[cm.off + i];
             if code < cm.dict_count && hit[code] != 0 { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
         }
+    } else if cm.codec == Codec.Fsst {
+        let lut = search::build_nibble_lut([needle[0]]);
+        var scratch: u8[>..] = [];
+        for i in 0..cm.len {
+            if chunk_is_valid(tbl, cm, i) && fsst_get_row(tbl, cm, i, scratch) {
+                let sv = scratch[..];
+                let first = search::scan_fast(lut, sv);
+                if first >= 0 && find_bytes(sv[first..], needle) >= 0 {
+                    m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+                }
+            }
+        }
     } else {
         let lut = search::build_nibble_lut([needle[0]]);
         for i in 0..cm.len {
@@ -1377,6 +1528,13 @@ fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Re
         for i in 0..cm.len {
             let code: i64 = tbl.u32s[cm.off + i];
             if code < cm.dict_count && hit[code] != 0 { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+        }
+    } else if cm.codec == Codec.Fsst {
+        var scratch: u8[>..] = [];
+        for i in 0..cm.len {
+            if chunk_is_valid(tbl, cm, i) && fsst_get_row(tbl, cm, i, scratch) && regex::matches(re, scratch[..]) {
+                m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+            }
         }
     } else {
         for i in 0..cm.len {
@@ -1604,17 +1762,9 @@ inline fn gt_f32_mask8(p: const f32[:], r: i64, thresh: f32) -> u64 {
     return vsimd::movemask_f32x8(vsimd::cmplt_f32x8(vsimd::splat_f32x8(thresh), vsimd::load_f32x8(p, r)));
 }
 
-// Pure branchless 8-wide mask for `par for` workers (Clang auto-vectorizes under `simd fn`!).
+// Pure AVX2/SIMD128 8-wide float `>` movemask for `par for` workers (`CP-123a`: zero scalar branches!).
 pure inline fn gt_f32_mask8_par(p: const f32[:], r: i64, thresh: f32) -> u64 {
-    let b0: u64 = if p[r] > thresh { 1 } else { 0 };
-    let b1: u64 = if p[r + 1] > thresh { 2 } else { 0 };
-    let b2: u64 = if p[r + 2] > thresh { 4 } else { 0 };
-    let b3: u64 = if p[r + 3] > thresh { 8 } else { 0 };
-    let b4: u64 = if p[r + 4] > thresh { 16 } else { 0 };
-    let b5: u64 = if p[r + 5] > thresh { 32 } else { 0 };
-    let b6: u64 = if p[r + 6] > thresh { 64 } else { 0 };
-    let b7: u64 = if p[r + 7] > thresh { 128 } else { 0 };
-    return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7;
+    return vsimd::cmpgt_mask8_f32_pure(p, r, thresh);
 }
 
 simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
@@ -1968,8 +2118,8 @@ pure fn hash_i64(k: i64) -> u64 {
 }
 
 fn par_probe_words_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
-                       l_ncols: i64, l_col: i64, heads: const i64[:], r_keys: const i64[:],
-                       r_next: const i64[:], mask: u64, nwords: i64, hit_words: u64[:]) {
+                       l_ncols: i64, l_col: i64, heads: const i32[:], r_keys: const i64[:],
+                       r_next: const i32[:], mask: u64, nwords: i64, hit_words: u64[:]) {
     par for wid in 0..nwords {
         let rg_i = wid >> 5;
         hit_words[wid] = probe_word64_i64(l_i64s, vwords, l_chunks[rg_i * l_ncols + l_col],
@@ -1977,7 +2127,7 @@ fn par_probe_words_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: con
     }
 }
 pure fn probe_word64_i64(l_i64s: const i64[:], vwords: const u64[:], c: const ChunkMeta&, w: i64,
-                         heads: const i64[:], r_keys: const i64[:], r_next: const i64[:],
+                         heads: const i32[:], r_keys: const i64[:], r_next: const i32[:],
                          mask: u64) -> u64 {
     let r0 = w << 6;
     if r0 >= c.len { return 0; }
@@ -1990,7 +2140,7 @@ pure fn probe_word64_i64(l_i64s: const i64[:], vwords: const u64[:], c: const Ch
         }
         if !valid_at(vwords, c.valid_off, i) { continue; }
         let k = l_i64s[c.off + i];
-        var cur = heads[(hash_i64(k) & mask) as! i64];
+        var cur: i64 = heads[(hash_i64(k) & mask) as! i64];
         while cur >= 0 {
             if r_keys[cur] == k {
                 hits |= (1 as u64) << ((i - r0) as! u64);
@@ -2002,26 +2152,99 @@ pure fn probe_word64_i64(l_i64s: const i64[:], vwords: const u64[:], c: const Ch
     return hits;
 }
 
-// Single-pass parallel probe: stores the first matching right-side row directly in `first_hit[row]`
-// (zero second-pass re-hashing or random `heads[]` lookups during materialization!).
+struct JoinHits8 {
+    h0: i32 = -1, h1: i32 = -1, h2: i32 = -1, h3: i32 = -1,
+    h4: i32 = -1, h5: i32 = -1, h6: i32 = -1, h7: i32 = -1,
+}
+
+pure inline fn probe_chain_i32(k: i64, head: i32, r_keys: const i64[:], r_next: const i32[:]) -> i32 {
+    var cur: i64 = head;
+    while cur >= 0 {
+        if r_keys[cur] == k { return cur as! i32; }
+        cur = r_next[cur];
+    }
+    return -1;
+}
+
+// True 2-hop 8-lane AMAC probe: prefetches all 8 `heads[]` buckets concurrently, then all 8 `r_keys[]`
+// targets concurrently, then resolves all 8 chains into a 32 B POD `JoinHits8` (100% `par for`-pure!).
+pure fn probe_8rows_amac_i64(l_i64s: const i64[:], vwords: const u64[:], c: const ChunkMeta&,
+                             loc0: i64, heads: const i32[:], r_keys: const i64[:], r_next: const i32[:],
+                             mask: u64) -> JoinHits8 {
+    let n = c.len;
+    let base = c.off + loc0;
+    let v0 = loc0 + 0 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 0));
+    let v1 = loc0 + 1 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 1));
+    let v2 = loc0 + 2 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 2));
+    let v3 = loc0 + 3 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 3));
+    let v4 = loc0 + 4 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 4));
+    let v5 = loc0 + 5 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 5));
+    let v6 = loc0 + 6 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 6));
+    let v7 = loc0 + 7 < n && (!c.has_null || valid_at(vwords, c.valid_off, loc0 + 7));
+    let k0 = if v0 { l_i64s[base + 0] } else { 0 };
+    let k1 = if v1 { l_i64s[base + 1] } else { 0 };
+    let k2 = if v2 { l_i64s[base + 2] } else { 0 };
+    let k3 = if v3 { l_i64s[base + 3] } else { 0 };
+    let k4 = if v4 { l_i64s[base + 4] } else { 0 };
+    let k5 = if v5 { l_i64s[base + 5] } else { 0 };
+    let k6 = if v6 { l_i64s[base + 6] } else { 0 };
+    let k7 = if v7 { l_i64s[base + 7] } else { 0 };
+    let s0 = if v0 { (hash_i64(k0) & mask) as! i64 } else { 0 };
+    let s1 = if v1 { (hash_i64(k1) & mask) as! i64 } else { 0 };
+    let s2 = if v2 { (hash_i64(k2) & mask) as! i64 } else { 0 };
+    let s3 = if v3 { (hash_i64(k3) & mask) as! i64 } else { 0 };
+    let s4 = if v4 { (hash_i64(k4) & mask) as! i64 } else { 0 };
+    let s5 = if v5 { (hash_i64(k5) & mask) as! i64 } else { 0 };
+    let s6 = if v6 { (hash_i64(k6) & mask) as! i64 } else { 0 };
+    let s7 = if v7 { (hash_i64(k7) & mask) as! i64 } else { 0 };
+    // Hop 1: 8-way parallel prefetch of `heads[s0..s7]`
+    if v0 { prefetch_read(heads[s0], 0); }
+    if v1 { prefetch_read(heads[s1], 0); }
+    if v2 { prefetch_read(heads[s2], 0); }
+    if v3 { prefetch_read(heads[s3], 0); }
+    if v4 { prefetch_read(heads[s4], 0); }
+    if v5 { prefetch_read(heads[s5], 0); }
+    if v6 { prefetch_read(heads[s6], 0); }
+    if v7 { prefetch_read(heads[s7], 0); }
+    let d0: i32 = if v0 { heads[s0] } else { -1 };
+    let d1: i32 = if v1 { heads[s1] } else { -1 };
+    let d2: i32 = if v2 { heads[s2] } else { -1 };
+    let d3: i32 = if v3 { heads[s3] } else { -1 };
+    let d4: i32 = if v4 { heads[s4] } else { -1 };
+    let d5: i32 = if v5 { heads[s5] } else { -1 };
+    let d6: i32 = if v6 { heads[s6] } else { -1 };
+    let d7: i32 = if v7 { heads[s7] } else { -1 };
+    // Hop 2: 8-way parallel prefetch of `r_keys[d0..d7]`
+    if d0 >= 0 { prefetch_read(r_keys[d0], 0); }
+    if d1 >= 0 { prefetch_read(r_keys[d1], 0); }
+    if d2 >= 0 { prefetch_read(r_keys[d2], 0); }
+    if d3 >= 0 { prefetch_read(r_keys[d3], 0); }
+    if d4 >= 0 { prefetch_read(r_keys[d4], 0); }
+    if d5 >= 0 { prefetch_read(r_keys[d5], 0); }
+    if d6 >= 0 { prefetch_read(r_keys[d6], 0); }
+    if d7 >= 0 { prefetch_read(r_keys[d7], 0); }
+    return JoinHits8 {
+        h0: if d0 >= 0 { probe_chain_i32(k0, d0, r_keys, r_next) } else { -1 },
+        h1: if d1 >= 0 { probe_chain_i32(k1, d1, r_keys, r_next) } else { -1 },
+        h2: if d2 >= 0 { probe_chain_i32(k2, d2, r_keys, r_next) } else { -1 },
+        h3: if d3 >= 0 { probe_chain_i32(k3, d3, r_keys, r_next) } else { -1 },
+        h4: if d4 >= 0 { probe_chain_i32(k4, d4, r_keys, r_next) } else { -1 },
+        h5: if d5 >= 0 { probe_chain_i32(k5, d5, r_keys, r_next) } else { -1 },
+        h6: if d6 >= 0 { probe_chain_i32(k6, d6, r_keys, r_next) } else { -1 },
+        h7: if d7 >= 0 { probe_chain_i32(k7, d7, r_keys, r_next) } else { -1 },
+    };
+}
+
+// Stage 43D (`CP-210b`): 8-lane AMAC parallel probe over compact `i32` heads/links (`-50%` RAM)!
 fn par_probe_rows_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
-                      l_ncols: i64, l_col: i64, heads: const i64[:], r_keys: const i64[:],
-                      r_next: const i64[:], mask: u64, total_rows: i64, first_hit: i64[:]) {
-    par for row in 0..total_rows {
-        let c = l_chunks[(row >> 11) * l_ncols + l_col];
-        let loc = row & 2047;
-        if c.has_null && !valid_at(vwords, c.valid_off, loc) {
-            first_hit[row] = -1;
-        } else {
-            let k = l_i64s[c.off + loc];
-            var cur = heads[(hash_i64(k) & mask) as! i64];
-            var found: i64 = -1;
-            while cur >= 0 {
-                if r_keys[cur] == k { found = cur; break; }
-                cur = r_next[cur];
-            }
-            first_hit[row] = found;
-        }
+                      l_ncols: i64, l_col: i64, heads: const i32[:], r_keys: const i64[:],
+                      r_next: const i32[:], mask: u64, nblks: i64, hits8: JoinHits8[:]) {
+    par for blk in 0..nblks {
+        let row0 = blk << 3;
+        let rg_i = row0 >> 11;
+        let loc0 = row0 & 2047;
+        hits8[blk] = probe_8rows_amac_i64(l_i64s, vwords, l_chunks[rg_i * l_ncols + l_col],
+                                          loc0, heads, r_keys, r_next, mask);
     }
 }
 
@@ -2031,10 +2254,10 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
     var cap: i64 = 16;
     while cap < right.total_rows * 2 { cap <<= 1; }
     let mask = (cap - 1) as! u64;
-    var heads: i64[>..] = [];
+    var heads: i32[>..] = [];
     heads.resize(cap, -1);
     var r_keys: i64[>..] = [];
-    var r_next: i64[>..] = [];
+    var r_next: i32[>..] = [];
     r_keys.resize(right.total_rows, 0);
     r_next.resize(right.total_rows, -1);
     var has_dups = false;
@@ -2047,7 +2270,7 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
                 let k = right.i64s[c.off + i];
                 let slot = (hash_i64(k) & mask) as! i64;
                 if !has_dups {
-                    var scan = heads[slot];
+                    var scan: i64 = heads[slot];
                     while scan >= 0 {
                         if r_keys[scan] == k { has_dups = true; break; }
                         scan = r_next[scan];
@@ -2055,7 +2278,7 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
                 }
                 r_keys[r_row] = k;
                 r_next[r_row] = heads[slot];
-                heads[slot] = r_row;
+                heads[slot] = r_row as! i32;
             }
             r_row += 1;
         }
@@ -2070,22 +2293,30 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
         }
     }
     if uniform_rgs {
-        var first_hit: i64[>..] = [];
-        first_hit.resize(left.total_rows, -1);
+        let nblks = (left.total_rows + 7) >> 3;
+        var hits8: JoinHits8[>..] = [];
+        hits8.resize(nblks, JoinHits8 {});
         par_probe_rows_i64(left.i64s[..], left.valid_words[..], left.chunks[..], l_ncols, l_col,
-                           heads[..], r_keys[..], r_next[..], mask, left.total_rows, first_hit[..]);
-        for row in 0..left.total_rows {
-            var cur = first_hit[row];
-            if cur < 0 { continue; }
-            result.push(JoinMatch { left_row: row, right_row: cur });
-            if has_dups {
-                let k = r_keys[cur];
-                cur = r_next[cur];
-                while cur >= 0 {
-                    if r_keys[cur] == k {
-                        result.push(JoinMatch { left_row: row, right_row: cur });
-                    }
+                           heads[..], r_keys[..], r_next[..], mask, nblks, hits8[..]);
+        for blk in 0..nblks {
+            let b = hits8[blk];
+            let hs: i32[8] = [b.h0, b.h1, b.h2, b.h3, b.h4, b.h5, b.h6, b.h7];
+            let base = blk << 3;
+            for lane in 0..8 {
+                let row = base + lane;
+                if row >= left.total_rows { break; }
+                var cur: i64 = hs[lane];
+                if cur < 0 { continue; }
+                result.push(JoinMatch { left_row: row, right_row: cur });
+                if has_dups {
+                    let k = r_keys[cur];
                     cur = r_next[cur];
+                    while cur >= 0 {
+                        if r_keys[cur] == k {
+                            result.push(JoinMatch { left_row: row, right_row: cur });
+                        }
+                        cur = r_next[cur];
+                    }
                 }
             }
         }
@@ -2112,7 +2343,7 @@ fn par_hash_join_i64(left: const Table&, l_col: i64, right: const Table&, r_col:
             while word != 0 {
                 let i = (w << 6) + ctz(word);
                 let k = left.i64s[c.off + i];
-                var cur = heads[(hash_i64(k) & mask) as! i64];
+                var cur: i64 = heads[(hash_i64(k) & mask) as! i64];
                 while cur >= 0 {
                     if r_keys[cur] == k {
                         result.push(JoinMatch { left_row: base + i, right_row: cur });
@@ -2965,4 +3196,977 @@ fn project_record_soa_i64_f64(tbl: Table&, id_name: const u8[:], ids: const i64[
         off += take;
     }
     return true;
+}
+
+// ============================================================================
+// Stage 43D Wave 3: FSST (VLDB '20), ALP (SIGMOD '24), Exact 128-Bit `PgmIndex128`,
+// Phase-44 Callback Hooks, & Per-RG BLAKE3 Digest + Inline RFC 6962 `RgCompactMmr`
+// (0 `stdlib/ -> packages/` upward imports!)
+// ============================================================================
+
+// ---- 1. FSST (VLDB '20): 256-Symbol L1D Table + Single-Row Random Access + Compressed Predicates ----
+const FSST_ESC: u8 = 255;
+
+struct FsstTable {
+    sym_len:    u8[256]  = [0; 256],
+    sym_val:    u64[256] = [0; 256],
+    first_head: i16[256] = [-1; 256],
+    first_next: i16[256] = [-1; 256],
+    n_syms:     i64      = 0,
+}
+
+pure fn fsst_pack_sym(s: const u8[:], off: i64, slen: i64) -> u64 {
+    var v: u64 = 0;
+    for k in 0..slen {
+        v |= (s[off + k] as u64) << ((k * 8) as! u64);
+    }
+    return v;
+}
+
+pure fn fsst_len_mask(slen: i64) -> u64 {
+    return if slen >= 8 { ~0 as u64 } else { ((1 as u64) << ((slen * 8) as! u64)) - 1 };
+}
+
+fn fsst_rebuild_index(t: FsstTable&) {
+    for b in 0..256 { t.first_head[b] = -1; t.first_next[b] = -1; }
+    // Insert symbols sorted ascending by length so head-insertion leaves longest symbols FIRST!
+    for want_len in 1..9 {
+        var c = t.n_syms - 1;
+        while c >= 0 {
+            if t.sym_len[c] == want_len {
+                let fb = (t.sym_val[c] & 0xFF) as! i64;
+                t.first_next[c] = t.first_head[fb];
+                t.first_head[fb] = c as! i16;
+            }
+            c -= 1;
+        }
+    }
+}
+
+pure fn fsst_match_at(t: const FsstTable&, s: const u8[:], pos: i64) -> i64 {
+    let rem = s.len - pos;
+    if rem <= 0 { return -1; }
+    let fb: i64 = s[pos];
+    var cur: i64 = t.first_head[fb];
+    if cur < 0 { return -1; }
+    if rem >= 8 {
+        let w = load_le64(s, pos);
+        while cur >= 0 {
+            let sl: i64 = t.sym_len[cur];
+            if (w & fsst_len_mask(sl)) == t.sym_val[cur] { return cur; }
+            cur = t.first_next[cur];
+        }
+        return -1;
+    }
+    while cur >= 0 {
+        let sl: i64 = t.sym_len[cur];
+        if sl <= rem {
+            let sv = t.sym_val[cur];
+            var ok = true;
+            for k in 0..sl {
+                if s[pos + k] != (((sv >> ((k * 8) as! u64)) & 0xFF) as! u8) { ok = false; break; }
+            }
+            if ok { return cur; }
+        }
+        cur = t.first_next[cur];
+    }
+    return -1;
+}
+
+fn fsst_compress_one(t: const FsstTable&, s: const u8[:], out: u8[>..]&) {
+    var i: i64 = 0;
+    while i < s.len {
+        let code = fsst_match_at(t, s, i);
+        if code >= 0 {
+            out.push(code as! u8);
+            i += t.sym_len[code];
+        } else {
+            out.push(FSST_ESC);
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+}
+
+fn fsst_decompress_one(t: const FsstTable&, comp: const u8[:], out: u8[>..]&) -> bool {
+    var i: i64 = 0;
+    while i < comp.len {
+        let c = comp[i];
+        if c == FSST_ESC {
+            if i + 1 >= comp.len { return false; }
+            out.push(comp[i + 1]);
+            i += 2;
+        } else {
+            let ci: i64 = c;
+            if ci >= t.n_syms { return false; }
+            let sl: i64 = t.sym_len[ci];
+            let sv = t.sym_val[ci];
+            for k in 0..sl {
+                out.push(((sv >> ((k * 8) as! u64)) & 0xFF) as! u8);
+            }
+            i += 1;
+        }
+    }
+    return true;
+}
+
+// Compressed-domain equality: deterministic greedy encoding + injective decoding => exact `comp == needle_comp`!
+pure fn fsst_eq_compressed(comp: const u8[:], needle_comp: const u8[:]) -> bool {
+    return comp.len == needle_comp.len && comp == needle_comp;
+}
+
+// Compressed-domain prefix predicate: inspects only symbols up to `prefix.len` bytes, 0 heap allocs!
+pure fn fsst_prefix_pred(t: const FsstTable&, comp: const u8[:], prefix: const u8[:]) -> bool {
+    if prefix.len == 0 { return true; }
+    var i: i64 = 0;
+    var p: i64 = 0;
+    while i < comp.len && p < prefix.len {
+        let c = comp[i];
+        if c == FSST_ESC {
+            if i + 1 >= comp.len || comp[i + 1] != prefix[p] { return false; }
+            p += 1;
+            i += 2;
+        } else {
+            let ci: i64 = c;
+            if ci >= t.n_syms { return false; }
+            let sl: i64 = t.sym_len[ci];
+            let sv = t.sym_val[ci];
+            for k in 0..sl {
+                if p >= prefix.len { return true; }
+                if (((sv >> ((k * 8) as! u64)) & 0xFF) as! u8) != prefix[p] { return false; }
+                p += 1;
+            }
+            i += 1;
+        }
+    }
+    return p == prefix.len;
+}
+
+// Deterministic VLDB '20 multi-generation frequency-weighted FSST trainer (fits <= 255 symbols in L1D).
+fn fsst_train(strs: const u8[:][:]) -> FsstTable {
+    var t = FsstTable {};
+    // Collect bounded sample <= 16 KiB / 256 strings.
+    var samp_idx: i64[>..] = [];
+    var samp_bytes: i64 = 0;
+    let step = if strs.len > 256 { strs.len / 256 } else { 1 };
+    var si: i64 = 0;
+    while si < strs.len && samp_idx.len < 256 && samp_bytes < 16384 {
+        if strs[si].len > 0 {
+            samp_idx.push(si);
+            samp_bytes += strs[si].len;
+        }
+        si += step;
+    }
+    if samp_idx.len == 0 {
+        fsst_rebuild_index(t);
+        return t;
+    }
+
+    // Open-addressed candidate table (4096 slots, 0 collisions missed for top symbols).
+    const CAND_CAP: i64 = 4096;
+    const CAND_MASK: i64 = 4095;
+    var c_val: u64[>..] = []; c_val.resize(CAND_CAP, 0);
+    var c_len: u8[>..]  = []; c_len.resize(CAND_CAP, 0);
+    var c_cnt: i32[>..] = []; c_cnt.resize(CAND_CAP, 0);
+
+    fn cand_add(c_val: u64[>..]&, c_len: u8[>..]&, c_cnt: i32[>..]&, v: u64, sl: u8) {
+        let h = gc_mix64(v ^ ((sl as u64) << 56));
+        var p = (h as! i64) & CAND_MASK;
+        for _ in 0..32 {
+            if c_len[p] == 0 {
+                c_val[p] = v; c_len[p] = sl; c_cnt[p] = 1;
+                return;
+            }
+            if c_val[p] == v && c_len[p] == sl {
+                c_cnt[p] += 1;
+                return;
+            }
+            p = (p + 1) & CAND_MASK;
+        }
+    }
+
+    // Gen 0: count frequent 1-, 2-, 4-, and 8-byte substrings directly from sample.
+    for idx in samp_idx {
+        let s = strs[idx];
+        for i in 0..s.len {
+            cand_add(c_val, c_len, c_cnt, s[i], 1);
+            if i + 2 <= s.len { cand_add(c_val, c_len, c_cnt, fsst_pack_sym(s, i, 2), 2); }
+            if i + 4 <= s.len { cand_add(c_val, c_len, c_cnt, fsst_pack_sym(s, i, 4), 4); }
+            if i + 8 <= s.len { cand_add(c_val, c_len, c_cnt, fsst_pack_sym(s, i, 8), 8); }
+        }
+    }
+
+    // Helper: select top <= 255 symbols by weighted gain `(len * cnt)` into `t`.
+    fn select_top(t: FsstTable&, c_val: const u64[:], c_len: const u8[:], c_cnt: const i32[:]) {
+        var ids: i32[>..] = [];
+        var gains: i64[>..] = [];
+        for p in 0..c_len.len {
+            if c_len[p] > 0 && c_cnt[p] > 0 {
+                let cl: i64 = c_len[p];
+                let cc: i64 = c_cnt[p];
+                ids.push(p as! i32);
+                gains.push(cl * cc);
+            }
+        }
+        let take = if ids.len < 255 { ids.len } else { 255 };
+        t.n_syms = 0;
+        for k in 0..take {
+            var best = k;
+            for j in k + 1..ids.len {
+                if gains[j] > gains[best] || (gains[j] == gains[best] && c_val[ids[j]] < c_val[ids[best]]) {
+                    best = j;
+                }
+            }
+            let ti = ids[k]; ids[k] = ids[best]; ids[best] = ti;
+            let tg = gains[k]; gains[k] = gains[best]; gains[best] = tg;
+            let slot: i64 = ids[k];
+            t.sym_val[k] = c_val[slot];
+            t.sym_len[k] = c_len[slot];
+            t.n_syms += 1;
+        }
+        fsst_rebuild_index(t);
+    }
+
+    select_top(t, c_val[..], c_len[..], c_cnt[..]);
+
+    // 3 VLDB '20 symbol-pair merge generations: encode sample, count single & adjacent-pair gains!
+    for _ in 0..3 {
+        for p in 0..CAND_CAP { c_len[p] = 0; c_cnt[p] = 0; }
+        for idx in samp_idx {
+            let s = strs[idx];
+            var i: i64 = 0;
+            var prev_v: u64 = 0;
+            var prev_l: i64 = 0;
+            while i < s.len {
+                let code = fsst_match_at(t, s, i);
+                var cur_v: u64 = 0;
+                var cur_l: i64 = 0;
+                if code >= 0 {
+                    cur_v = t.sym_val[code];
+                    cur_l = t.sym_len[code];
+                } else {
+                    cur_v = s[i];
+                    cur_l = 1;
+                }
+                cand_add(c_val, c_len, c_cnt, cur_v, cur_l as! u8);
+                if prev_l > 0 && prev_l + cur_l <= 8 {
+                    let merged = prev_v | (cur_v << ((prev_l * 8) as! u64));
+                    cand_add(c_val, c_len, c_cnt, merged, (prev_l + cur_l) as! u8);
+                }
+                prev_v = cur_v;
+                prev_l = cur_l;
+                i += cur_l;
+            }
+        }
+        select_top(t, c_val[..], c_len[..], c_cnt[..]);
+    }
+    return t;
+}
+
+fn append_str_chunk_fsst(tbl: Table&, strs: const u8[:][:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    var cm = init_chunk_meta(tbl, ColType.Str, strs.len, valid_mask, has_null);
+    let ft = fsst_train(strs);
+    let tidx = tbl.fsst_tables.len;
+    tbl.fsst_tables.push(ft);
+    cm.codec = Codec.Fsst;
+    cm.dict_off = tidx;
+    cm.off = tbl.str_offs.len;
+    cm.str_base = tbl.str_data.len;
+    var rel: u32 = 0;
+    tbl.str_offs.push(0);
+    var skhs: u64[>..] = [];
+    for i in 0..strs.len {
+        if chunk_is_valid(tbl, cm, i) {
+            cm.zone.non_null_count += 1;
+            let b0 = tbl.str_data.len;
+            fsst_compress_one(tbl.fsst_tables[tidx], strs[i], tbl.str_data);
+            rel += (tbl.str_data.len - b0) as! u32;
+            skhs.push(dict_hash_bytes(strs[i]));
+        } else {
+            cm.zone.null_count += 1;
+        }
+        tbl.str_offs.push(rel);
+    }
+    if skhs.len > 0 {
+        let fidx = tbl.dict_fuse_descs.len as! i32;
+        if bits::bf8_append_slab(skhs[..], tbl.dict_fuse_descs, tbl.dict_fuse_fp) {
+            cm.fuse_idx = fidx;
+        }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn fsst_get_row(tbl: const Table&, cm: const ChunkMeta&, row: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    if row < 0 || row >= cm.len { return false; }
+    if cm.codec != Codec.Fsst {
+        out.append(str_get(tbl, cm, row));
+        return true;
+    }
+    if cm.dict_off < 0 || cm.dict_off >= tbl.fsst_tables.len { return false; }
+    let s = cm.str_base + tbl.str_offs[cm.off + row];
+    let e = cm.str_base + tbl.str_offs[cm.off + row + 1];
+    return fsst_decompress_one(tbl.fsst_tables[cm.dict_off], tbl.str_data[s..e], out);
+}
+
+fn filter_str_fsst_eq(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:]) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if cm.zone.non_null_count == 0 || cm.codec != Codec.Fsst || cm.dict_off < 0 || cm.dict_off >= tbl.fsst_tables.len {
+        return m;
+    }
+    if cm.fuse_idx >= 0 && cm.fuse_idx < tbl.dict_fuse_descs.len {
+        if !bits::bf8_slab_contains(tbl.dict_fuse_descs[cm.fuse_idx], tbl.dict_fuse_fp[..], dict_hash_bytes(needle)) {
+            return m;
+        }
+    }
+    var needle_comp: u8[>..] = [];
+    fsst_compress_one(tbl.fsst_tables[cm.dict_off], needle, needle_comp);
+    for i in 0..cm.len {
+        if chunk_is_valid(tbl, cm, i) {
+            let s = cm.str_base + tbl.str_offs[cm.off + i];
+            let e = cm.str_base + tbl.str_offs[cm.off + i + 1];
+            if fsst_eq_compressed(tbl.str_data[s..e], needle_comp[..]) {
+                m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+            }
+        }
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+fn filter_str_fsst_prefix(tbl: const Table&, cm: const ChunkMeta&, prefix: const u8[:]) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    if cm.zone.non_null_count == 0 || cm.codec != Codec.Fsst || cm.dict_off < 0 || cm.dict_off >= tbl.fsst_tables.len {
+        return m;
+    }
+    for i in 0..cm.len {
+        if chunk_is_valid(tbl, cm, i) {
+            let s = cm.str_base + tbl.str_offs[cm.off + i];
+            let e = cm.str_base + tbl.str_offs[cm.off + i + 1];
+            if fsst_prefix_pred(tbl.fsst_tables[cm.dict_off], tbl.str_data[s..e], prefix) {
+                m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+            }
+        }
+    }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+// ---- 2. ALP (SIGMOD '24): Bit-Exact Lossless `f64` Codec w/ AVX2 `fma_f64x4` + Fused FOR BitPack ----
+const ALP_POW10: f64[19] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0,
+    1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0,
+    100000000000000.0, 1000000000000000.0, 10000000000000000.0, 100000000000000000.0,
+    1000000000000000000.0,
+];
+const ALP_INV10: f64[19] = [
+    1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001, 0.000001, 0.0000001, 0.00000001,
+    0.000000001, 0.0000000001, 0.00000000001, 0.000000000001, 0.0000000000001,
+    0.00000000000001, 0.000000000000001, 0.0000000000000001, 0.00000000000000001,
+    0.000000000000000001,
+];
+const ALP_SWEET: f64 = 6755399441055744.0; // (1<<51) + (1<<52): IEEE-754 branchless round-to-nearest-even!
+
+pure inline fn alp_round_i64(x: f64) -> i64, bool {
+    if x != x || x < -4503599627370495.0 || x > 4503599627370495.0 { return 0, false; }
+    let r = (x + ALP_SWEET) - ALP_SWEET;
+    return r as! i64, true;
+}
+
+pure inline fn alp_dec_scalar(d: i64, e: i64, f: i64) -> f64 {
+    return (d * ALP_POW10[f]) * ALP_INV10[e];
+}
+
+// Encodes up to 65,535 `f64` values bit-exactly (preserving `-0.0`, NaN payloads, Inf, subnormals via sparse exceptions).
+simd fn alp_encode_f64(vals: const f64[:], out: u8[>..]&) -> bool {
+    let n = vals.len;
+    if n > 65535 { return false; }
+    binary::write_u32le(out, n as! u32);
+    if n == 0 {
+        out.push(0); out.push(0); out.push(0);
+        binary::write_u16le(out, 0);
+        binary::write_u64le(out, 0);
+        return true;
+    }
+    // Sample up to 32 values to pick optimal `(exp, fac)` minimizing total compressed bits!
+    var samp: f64[32] = [0.0; 32];
+    var ns: i64 = 0;
+    let step = if n > 32 { n / 32 } else { 1 };
+    var si: i64 = 0;
+    while si < n && ns < 32 { samp[ns] = vals[si]; ns += 1; si += step; }
+
+    var best_e: i64 = 0;
+    var best_f: i64 = 0;
+    var best_bits: i64 = n * 64 + 1024;
+    for e in 0..16 {
+        for f in 0..e + 1 {
+            let enc_scale = ALP_POW10[e] * ALP_INV10[f];
+            var lo: i64 = 0;
+            var hi: i64 = 0;
+            var have = false;
+            var exc: i64 = 0;
+            for k in 0..ns {
+                let x = samp[k];
+                let d, ok = alp_round_i64(x * enc_scale);
+                if ok && binary::bits_of_f64(alp_dec_scalar(d, e, f)) == binary::bits_of_f64(x) {
+                    if !have { lo = d; hi = d; have = true; }
+                    else { if d < lo { lo = d; } if d > hi { hi = d; } }
+                } else {
+                    exc += 1;
+                }
+            }
+            if !have { continue; }
+            let span = (hi as! u64) - (lo as! u64);
+            if span > 0xFFFFFFFF { continue; }
+            let bw = bit_width_u64(span);
+            let est_exc = (exc * n) / ns;
+            let est_bits = n * bw + est_exc * 80;
+            if est_bits < best_bits {
+                best_bits = est_bits;
+                best_e = e;
+                best_f = f;
+            }
+        }
+    }
+
+    // Encode all values with `(best_e, best_f)` and collect bit-exact exceptions!
+    let enc_scale = ALP_POW10[best_e] * ALP_INV10[best_f];
+    var enc_ints: i64[>..] = []; enc_ints.resize(n, 0);
+    var is_exc:   u8[>..]  = []; is_exc.resize(n, 0);
+    var exc_pos:  u16[>..] = [];
+    var exc_bits: u64[>..] = [];
+    var lo: i64 = 0;
+    var hi: i64 = 0;
+    var have = false;
+    for i in 0..n {
+        let x = vals[i];
+        let xbits = binary::bits_of_f64(x);
+        let d, ok = alp_round_i64(x * enc_scale);
+        if ok && binary::bits_of_f64(alp_dec_scalar(d, best_e, best_f)) == xbits {
+            enc_ints[i] = d;
+            if !have { lo = d; hi = d; have = true; }
+            else { if d < lo { lo = d; } if d > hi { hi = d; } }
+        } else {
+            is_exc[i] = 1;
+            exc_pos.push(i as! u16);
+            exc_bits.push(xbits);
+        }
+    }
+
+    let span = if have { (hi as! u64) - (lo as! u64) } else { 0 };
+    if !have || span > 0xFFFFFFFF || (n * bit_width_u64(span) + exc_pos.len * 80 >= n * 64) {
+        // Uncompressed raw fallback (`bw = 64`) when ALP cannot shrink (still 100% bit-exact!).
+        out.push(0); out.push(0); out.push(64);
+        binary::write_u16le(out, 0);
+        binary::write_u64le(out, 0);
+        for x in vals { binary::write_u64le(out, binary::bits_of_f64(x)); }
+        return true;
+    }
+
+    let bw = bit_width_u64(span);
+    var deltas: u32[>..] = []; deltas.resize(n, 0);
+    for i in 0..n {
+        if is_exc[i] == 0 {
+            deltas[i] = ((enc_ints[i] as! u64) - (lo as! u64)) as! u32;
+        }
+    }
+    out.push(best_e as! u8);
+    out.push(best_f as! u8);
+    out.push(bw as! u8);
+    binary::write_u16le(out, exc_pos.len as! u16);
+    binary::write_u64le(out, lo as! u64);
+    if bw > 0 { bitpack_u32_for(deltas[..], 0, bw, out); }
+    for ep in exc_pos { binary::write_u16le(out, ep); }
+    for eb in exc_bits { binary::write_u64le(out, eb); }
+    return true;
+}
+
+// Decodes ALP-encoded `f64` stream bit-exactly using `bitunpack_u32` + AVX2 `vsimd::fma_f64x4`!
+simd fn alp_decode_f64(src: const u8[:], out: f64[>..]&, max_n: i64 = 67108864) -> bool {
+    if src.len < 17 { return false; }
+    let n: i64 = binary::u32le(src, 0);
+    let e: i64 = src[4];
+    let f: i64 = src[5];
+    let bw: i64 = src[6];
+    let exc_cnt: i64 = binary::u16le(src, 7);
+    let base_i64 = binary::u64le(src, 9) as! i64;
+    if n < 0 || n > max_n || e > 18 || f > 18 || exc_cnt > n { return false; }
+    // Validate codec & exact payload byte budget BEFORE allocating `out` / `deltas` (blocks 768 MiB alloc bombs!).
+    if bw == 64 {
+        if exc_cnt != 0 || src.len - 17 < n * 8 { return false; }
+        out.resize(n, 0.0);
+        for i in 0..n { out[i] = binary::f64_of_bits(load_le64(src, 17 + i * 8)); }
+        return true;
+    }
+    if bw > 32 { return false; }
+    let packed_bytes = if bw > 0 { (n >> 3) * bw + (((n & 7) * bw + 7) >> 3) } else { 0 };
+    let exc_bytes = exc_cnt * 10;
+    if packed_bytes > src.len - 17 || exc_bytes > src.len - 17 - packed_bytes { return false; }
+    out.resize(n, 0.0);
+    if n == 0 { return true; }
+    var deltas: u32[>..] = []; deltas.resize(n, 0);
+    var pos: i64 = 17;
+    if bw > 0 {
+        if !bitunpack_u32(src, pos, n, bw, deltas[..]) { return false; }
+    }
+    let vf = vsimd::splat_f64x4(ALP_POW10[f]);
+    let vie = vsimd::splat_f64x4(ALP_INV10[e]);
+    let vz = vsimd::splat_f64x4(0.0);
+    var i: i64 = 0;
+    while i + 4 <= n {
+        let d0 = ((base_i64 as! u64) + deltas[i]) as! i64;
+        let d1 = ((base_i64 as! u64) + deltas[i + 1]) as! i64;
+        let d2 = ((base_i64 as! u64) + deltas[i + 2]) as! i64;
+        let d3 = ((base_i64 as! u64) + deltas[i + 3]) as! i64;
+        let vd = vsimd::f64x4 { v: [d0, d1, d2, d3] };
+        let scaled = vsimd::fma_f64x4(vd, vf, vz);
+        let fin = vsimd::fma_f64x4(scaled, vie, vz);
+        out[i]     = fin.v[0];
+        out[i + 1] = fin.v[1];
+        out[i + 2] = fin.v[2];
+        out[i + 3] = fin.v[3];
+        i += 4;
+    }
+    while i < n {
+        let d = ((base_i64 as! u64) + deltas[i]) as! i64;
+        out[i] = alp_dec_scalar(d, e, f);
+        i += 1;
+    }
+    let exc_bytes = exc_cnt * 10;
+    if exc_bytes > src.len - pos { return false; }
+    let bits_off = pos + exc_cnt * 2;
+    for k in 0..exc_cnt {
+        let p: i64 = binary::u16le(src, pos + k * 2);
+        if p < 0 || p >= n { return false; }
+        out[p] = binary::f64_of_bits(load_le64(src, bits_off + k * 8));
+    }
+    return true;
+}
+
+fn append_f64_chunk_alp(tbl: Table&, vals: const f64[:], valid_mask: const u64[:] = [], has_null: bool = false) -> bool {
+    var cm = init_chunk_meta(tbl, ColType.F64, vals.len, valid_mask, has_null);
+    cm.codec = Codec.Alp;
+    cm.off = tbl.alp_data.len;
+    for i in 0..vals.len {
+        let x = vals[i];
+        if !chunk_is_valid(tbl, cm, i) { cm.zone.null_count += 1; }
+        else if x != x { cm.zone.has_nan = true; }
+        else { zone_update(cm.zone, f64_to_zone_u64(x)); }
+    }
+    let b0 = tbl.alp_data.len;
+    if !alp_encode_f64(vals, tbl.alp_data) { return false; }
+    cm.dict_count = tbl.alp_data.len - b0; // encoded byte length
+    tbl.chunks.push(cm);
+    return true;
+}
+
+fn alp_decode_chunk(tbl: const Table&, cm: const ChunkMeta&, out: f64[>..]&) -> bool {
+    if cm.codec != Codec.Alp || cm.off < 0 || cm.dict_count < 0 || cm.off + cm.dict_count > tbl.alp_data.len {
+        return false;
+    }
+    return alp_decode_f64(tbl.alp_data[cm.off..cm.off + cm.dict_count], out, RG_ROWS);
+}
+
+// ---- 3. Exact 128-Bit Integer `PgmIndex128` (`mul_hi` + `U128`, 0 `f64` precision loss > 2^53) ----
+struct PgmSeg128 {
+    key0:       u64 = 0, // sortable u64 of segment's first unique key
+    slope_int:  u64 = 0, // floor(dy / dx)
+    slope_frac: u64 = 0, // floor(((dy % dx) * 2^64) / dx)
+    intercept:  i64 = 0, // first row index for key0
+}
+
+struct PgmIndex128 {
+    eps:  i64             = 16,
+    n:    i64             = 0,
+    segs: PgmSeg128[>..]  = [],
+}
+
+// Exact 64-bit integer fractional division `floor((rem * 2^64) / den)` for `0 <= rem < den` (0 floats, bit-exact across OSes!).
+pure fn pgm_div_frac_u64(rem0: u64, den: u64) -> u64 {
+    if den == 0 || rem0 == 0 { return 0; }
+    var q: u64 = 0;
+    var r = rem0 % den;
+    for b in 0..64 {
+        let carry = (r >> 63) != 0;
+        r <<= 1;
+        if carry || r >= den {
+            r -= den;
+            q |= (1 as u64) << ((63 - b) as! u64);
+        }
+    }
+    return q;
+}
+
+// Single-`mul_hi` exact 128-bit integer prediction: zero `f64` rounding loss even for keys > 2^53!
+pure inline fn pgm_predict_seg(seg: const PgmSeg128&, k: u64, n: i64) -> i64 {
+    if k <= seg.key0 { return seg.intercept; }
+    let d = k - seg.key0;
+    let hi_int = mul_hi(d, seg.slope_int);
+    if hi_int != 0 { return n; }
+    let lo_int = d * seg.slope_int;
+    let frac = mul_hi(d, seg.slope_frac);
+    let delta = lo_int + frac;
+    if delta < lo_int || delta >= (n as! u64) { return n; }
+    let p = seg.intercept + (delta as! i64);
+    return if p > n { n } else { p };
+}
+
+// Z3-proved search window bounds guaranteeing `0 <= lo <= pred <= hi <= n`.
+pure fn pgm_window_lo(pred: i64, eps: i64, n: i64) -> i64
+    requires n >= 0 && n <= 1000000000000 && eps >= 0 && eps <= 1048576 && pred >= 0 && pred <= n
+    ensures result >= 0 && result <= pred
+{
+    return if pred > eps { pred - eps } else { 0 };
+}
+
+pure fn pgm_window_hi(pred: i64, eps: i64, n: i64) -> i64
+    requires n >= 0 && n <= 1000000000000 && eps >= 0 && eps <= 1048576 && pred >= 0 && pred <= n
+    ensures result >= pred && result <= n
+{
+    return if pred + eps + 1 < n { pred + eps + 1 } else { n };
+}
+
+pure inline fn pgm_u128_mul(a: u64, b: u64) -> U128 {
+    return U128 { lo: a * b, hi: mul_hi(a, b) };
+}
+
+// Exact O(N) Ferragina-Vinciguerra shrinking-cone PGM builder in 128-bit integer arithmetic (`U128` + `mul_hi`).
+// Zero `f64` rounding loss even for keys > 2^53; bit-exact across OSes!
+fn pgm_build_u64_dedup(keys: const u64[:], eps0: i64 = 16) -> PgmIndex128 {
+    let eps = if eps0 < 2 { 2 } else if eps0 > 1048576 { 1048576 } else { eps0 };
+    let e_cone = if eps > 2 { eps - 2 } else { 1 };
+    var idx = PgmIndex128 { eps: eps, n: keys.len };
+    if keys.len == 0 { return idx; }
+    // Deduplicate to strictly increasing `(ukey, urow)` pairs (`first_row_idx` for exact `lower_bound`!).
+    var ukeys: u64[>..] = [];
+    var urows: i64[>..] = [];
+    ukeys.push(keys[0]);
+    urows.push(0);
+    for i in 1..keys.len {
+        if keys[i] != keys[i - 1] {
+            ukeys.push(keys[i]);
+            urows.push(i);
+        }
+    }
+    let m = ukeys.len;
+    var start: i64 = 0;
+    while start < m {
+        let x0 = ukeys[start];
+        let y0 = urows[start];
+        var lo_num: u64 = 0;
+        var lo_den: u64 = 1;
+        var hi_num: u64 = 0;
+        var hi_den: u64 = 0; // `hi_den == 0` represents +infinity
+        var end = start + 1;
+        while end < m {
+            let dx = ukeys[end] - x0;
+            let dy = (urows[end] - y0) as! u64;
+            let cand_lo_num: u64 = if dy > (e_cone as! u64) { dy - (e_cone as! u64) } else { 0 };
+            let cand_hi_num: u64 = dy + (e_cone as! u64);
+            // Check cone intersection: `cand_lo <= hi` AND `lo <= cand_hi` using exact `U128` cross-products!
+            if hi_den != 0 && u128_lt(pgm_u128_mul(hi_num, dx), pgm_u128_mul(cand_lo_num, hi_den)) {
+                break;
+            }
+            if u128_lt(pgm_u128_mul(cand_hi_num, lo_den), pgm_u128_mul(lo_num, dx)) {
+                break;
+            }
+            // Tighten cone `[lo, hi]`.
+            if u128_lt(pgm_u128_mul(lo_num, dx), pgm_u128_mul(cand_lo_num, lo_den)) {
+                lo_num = cand_lo_num;
+                lo_den = dx;
+            }
+            if hi_den == 0 || u128_lt(pgm_u128_mul(cand_hi_num, hi_den), pgm_u128_mul(hi_num, dx)) {
+                hi_num = cand_hi_num;
+                hi_den = dx;
+            }
+            end += 1;
+        }
+        var s_int: u64 = 0;
+        var s_frac: u64 = 0;
+        if hi_den != 0 {
+            s_int = hi_num / hi_den;
+            s_frac = pgm_div_frac_u64(hi_num % hi_den, hi_den);
+        }
+        idx.segs.push(PgmSeg128 { key0: x0, slope_int: s_int, slope_frac: s_frac, intercept: y0 });
+        start = end;
+    }
+    return idx;
+}
+
+pure fn pgm_find_seg(idx: const PgmIndex128&, k: u64) -> i64 {
+    var lo: i64 = 0;
+    var hi = idx.segs.len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if idx.segs[mid].key0 <= k { lo = mid + 1; } else { hi = mid; }
+    }
+    return if lo > 0 { lo - 1 } else { 0 };
+}
+
+fn pgm_build_i64(w: SortedI64Slice, eps: i64 = 16) -> PgmIndex128 {
+    let raw = sorted_i64_view(w);
+    var ukeys: u64[>..] = [];
+    ukeys.resize(raw.len, 0);
+    for i in 0..raw.len { ukeys[i] = i64_to_sortable_u64(raw[i]); }
+    return pgm_build_u64_dedup(ukeys[..], eps);
+}
+
+pure fn pgm_lower_bound_i64(idx: const PgmIndex128&, w: SortedI64Slice, target: i64) -> i64 {
+    let raw = sorted_i64_view(w);
+    let n = raw.len;
+    if n == 0 { return 0; }
+    if idx.segs.len == 0 || idx.n != n {
+        var lo0: i64 = 0; var hi0 = n;
+        while lo0 < hi0 {
+            let mid = lo0 + ((hi0 - lo0) >> 1);
+            if raw[mid] < target { lo0 = mid + 1; } else { hi0 = mid; }
+        }
+        return lo0;
+    }
+    let k = i64_to_sortable_u64(target);
+    if k <= idx.segs[0].key0 { return 0; }
+    let si = pgm_find_seg(idx, k);
+    let pred = pgm_predict_seg(idx.segs[si], k, n);
+    var lo = pgm_window_lo(pred, idx.eps, n);
+    var hi = pgm_window_hi(pred, idx.eps, n);
+    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
+    if hi < next_start && raw[hi] < target { hi = next_start; }
+    if lo > 0 && raw[lo - 1] >= target { lo = idx.segs[si].intercept; }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if raw[mid] < target { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn pgm_build_f64(w: NoNullNoNanF64Slice, eps: i64 = 16) -> PgmIndex128, bool {
+    let raw = finite_f64_view(w);
+    var ukeys: u64[>..] = [];
+    ukeys.resize(raw.len, 0);
+    for i in 0..raw.len {
+        ukeys[i] = f64_to_zone_u64(raw[i]);
+        if i > 0 && ukeys[i] < ukeys[i - 1] {
+            return PgmIndex128 { eps: eps, n: 0 }, false;
+        }
+    }
+    return pgm_build_u64_dedup(ukeys[..], eps), true;
+}
+
+pure fn pgm_lower_bound_f64(idx: const PgmIndex128&, w: NoNullNoNanF64Slice, target: f64) -> i64 {
+    let raw = finite_f64_view(w);
+    let n = raw.len;
+    if n == 0 || target != target { return n; }
+    let k = f64_to_zone_u64(target);
+    if idx.segs.len == 0 || idx.n != n {
+        var lo0: i64 = 0; var hi0 = n;
+        while lo0 < hi0 {
+            let mid = lo0 + ((hi0 - lo0) >> 1);
+            if f64_to_zone_u64(raw[mid]) < k { lo0 = mid + 1; } else { hi0 = mid; }
+        }
+        return lo0;
+    }
+    if k <= idx.segs[0].key0 { return 0; }
+    let si = pgm_find_seg(idx, k);
+    let pred = pgm_predict_seg(idx.segs[si], k, n);
+    var lo = pgm_window_lo(pred, idx.eps, n);
+    var hi = pgm_window_hi(pred, idx.eps, n);
+    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
+    if hi < next_start && f64_to_zone_u64(raw[hi]) < k { hi = next_start; }
+    if lo > 0 && f64_to_zone_u64(raw[lo - 1]) >= k { lo = idx.segs[si].intercept; }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if f64_to_zone_u64(raw[mid]) < k { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+// Generic Phase-44 Callback Hooks (0 `stdlib/ -> packages/` upward imports!).
+fn select_codec_with<F>(col_type: ColType, n_rows: i64, distinct_est: i64, avg_len: i64) -> Codec {
+    return F(col_type, n_rows, distinct_est, avg_len);
+}
+
+fn order_predicates_with<F>(pred_ids: const i32[:], out_order: i32[>..]&) {
+    out_order.clear();
+    var scores: f64[>..] = [];
+    for pid in pred_ids {
+        out_order.push(pid);
+        scores.push(F(pid));
+    }
+    // Insertion sort by ascending estimated cost/selectivity score (typical <= 16 predicates).
+    for i in 1..out_order.len {
+        let kp = out_order[i];
+        let ks = scores[i];
+        var j = i - 1;
+        while j >= 0 && scores[j] > ks {
+            out_order[j + 1] = out_order[j];
+            scores[j + 1] = scores[j];
+            j -= 1;
+        }
+        out_order[j + 1] = kp;
+        scores[j + 1] = ks;
+    }
+}
+
+// ---- 4. Per-RG `rg_digest: u8[32]` + Inline RFC 6962 `RgCompactMmr` (Bit-Exact w/ `merkle_log::CompactMmr`) ----
+const RG_MMR_MAX_PEAKS: i64 = 54;
+
+struct RgCompactMmr {
+    peaks:      u8[32][54] = [[0; 32]; 54],
+    leaf_count: u64        = 0,
+}
+
+fn rg_mmr_init(m: RgCompactMmr&) {
+    let z: u8[32] = [0; 32];
+    for i in 0..RG_MMR_MAX_PEAKS { m.peaks[i] = z; }
+    m.leaf_count = 0;
+}
+
+fn rg_mmr_leaf_hash(raw_digest: const u8[32]&) -> u8[32] {
+    var buf: u8[33] = [0; 33];
+    buf[0] = 0x00;
+    for i in 0..32 { buf[1 + i] = raw_digest[i]; }
+    return blake3::hash(buf[..]);
+}
+
+fn rg_mmr_append(m: RgCompactMmr&, raw_digest: const u8[32]&) -> u64 {
+    let idx = m.leaf_count;
+    var h = rg_mmr_leaf_hash(raw_digest);
+    var lvl: i64 = 0;
+    var c = idx;
+    while (c & 1) == 1 && lvl + 1 < RG_MMR_MAX_PEAKS {
+        h = blake3::hash_pair(m.peaks[lvl], h);
+        c >>= 1;
+        lvl += 1;
+    }
+    m.peaks[lvl] = h;
+    m.leaf_count = idx + 1;
+    return idx;
+}
+
+fn rg_mmr_root(m: const RgCompactMmr&) -> u8[32] {
+    if m.leaf_count == 0 { return blake3::hash(""); }
+    var have = false;
+    var acc: u8[32] = [0; 32];
+    var bits = m.leaf_count;
+    var lvl: i64 = 0;
+    while bits != 0 && lvl < RG_MMR_MAX_PEAKS {
+        if (bits & 1) != 0 {
+            if !have { acc = m.peaks[lvl]; have = true; }
+            else { acc = blake3::hash_pair(m.peaks[lvl], acc); }
+        }
+        bits >>= 1;
+        lvl += 1;
+    }
+    return acc;
+}
+
+pure fn col_type_tag(ct: ColType) -> u64 {
+    return match ct {
+        .I32 => 0, .I64 => 1, .U32 => 2, .U64 => 3, .F32 => 4,
+        .F64 => 5, .Bool => 6, .Str => 7, .Dec128 => 8,
+    };
+}
+
+pure fn codec_tag(c: Codec) -> u64 {
+    return match c {
+        .Plain => 0, .ForBitpack => 1, .Rle => 2, .Dict => 3,
+        .RawVarlen => 4, .Zstd => 5, .Fsst => 6, .Alp => 7,
+    };
+}
+
+// Seals a row-group's cryptographic BLAKE3-256 digest and updates `tbl.rg_digests` + `tbl.rg_mmr`.
+fn seal_rg_digest(tbl: Table&, rg_i: i64) -> u8[32] {
+    if rg_i < 0 || rg_i >= tbl.rg_rows.len { return [0; 32]; }
+    var h = blake3::Hasher {};
+    blake3::init(h);
+    var hdr: u8[16] = [0; 16];
+    binary::put_u64le(hdr[..], 0, tbl.rg_rows[rg_i] as! u64);
+    binary::put_u64le(hdr[..], 8, tbl.schema.len as! u64);
+    blake3::update(h, hdr[..]);
+    var chdr: u8[56] = [0; 56];
+    for ci in 0..tbl.schema.len {
+        let cm = chunk_at(tbl, rg_i, ci);
+        binary::put_u64le(chdr[..], 0, col_type_tag(cm.col_type));
+        binary::put_u64le(chdr[..], 8, codec_tag(cm.codec));
+        binary::put_u64le(chdr[..], 16, cm.len as! u64);
+        binary::put_u64le(chdr[..], 24, cm.zone.min_u64);
+        binary::put_u64le(chdr[..], 32, cm.zone.max_u64);
+        binary::put_u64le(chdr[..], 40, cm.zone.null_count as! u64);
+        let cflags: u64 = (if cm.has_null { 1 } else { 0 }) | (if cm.zone.has_nan { 2 } else { 0 });
+        binary::put_u64le(chdr[..], 48, cflags);
+        blake3::update(h, chdr[..]);
+        if cm.has_null && cm.valid_off >= 0 {
+            let nw = (cm.len + 63) >> 6;
+            blake3::update(h, bytes_of(tbl.valid_words[cm.valid_off..cm.valid_off + nw]));
+        }
+        if cm.codec == Codec.Alp {
+            blake3::update(h, tbl.alp_data[cm.off..cm.off + cm.dict_count]);
+        } else if cm.codec == Codec.Fsst || cm.codec == Codec.RawVarlen {
+            if cm.codec == Codec.Fsst && cm.dict_off >= 0 && cm.dict_off < tbl.fsst_tables.len {
+                let ft = tbl.fsst_tables[cm.dict_off];
+                var ns_b: u8[8] = [0; 8];
+                binary::put_u64le(ns_b[..], 0, ft.n_syms as! u64);
+                blake3::update(h, ns_b[..]);
+                blake3::update(h, bytes_of(ft.sym_len[..]));
+                blake3::update(h, bytes_of(ft.sym_val[..]));
+            }
+            let s = cm.str_base + tbl.str_offs[cm.off];
+            let e = cm.str_base + tbl.str_offs[cm.off + cm.len];
+            blake3::update(h, bytes_of(tbl.str_offs[cm.off..cm.off + cm.len + 1]));
+            blake3::update(h, tbl.str_data[s..e]);
+        } else if cm.codec == Codec.Dict {
+            blake3::update(h, bytes_of(tbl.u32s[cm.off..cm.off + cm.len]));
+            blake3::update(h, bytes_of(tbl.dict_offs[cm.dict_off..cm.dict_off + cm.dict_count + 1]));
+            let ds = cm.str_base + tbl.dict_offs[cm.dict_off];
+            let de = cm.str_base + tbl.dict_offs[cm.dict_off + cm.dict_count];
+            blake3::update(h, tbl.dict_data[ds..de]);
+        } else if cm.col_type == ColType.I32 {
+            blake3::update(h, bytes_of(tbl.i32s[cm.off..cm.off + cm.len]));
+        } else if cm.col_type == ColType.U32 {
+            blake3::update(h, bytes_of(tbl.u32s[cm.off..cm.off + cm.len]));
+        } else if cm.col_type == ColType.I64 {
+            blake3::update(h, bytes_of(tbl.i64s[cm.off..cm.off + cm.len]));
+        } else if cm.col_type == ColType.U64 {
+            blake3::update(h, bytes_of(tbl.u64s[cm.off..cm.off + cm.len]));
+        } else if cm.col_type == ColType.F32 {
+            blake3::update(h, bytes_of(tbl.f32s[cm.off..cm.off + cm.len]));
+        } else if cm.col_type == ColType.F64 {
+            blake3::update(h, bytes_of(tbl.f64s[cm.off..cm.off + cm.len]));
+        } else if cm.col_type == ColType.Bool {
+            blake3::update(h, tbl.bools[cm.off..cm.off + cm.len]);
+        } else if cm.col_type == ColType.Dec128 {
+            blake3::update(h, bytes_of(tbl.decs[cm.off..cm.off + cm.len]));
+        }
+    }
+    var dig: u8[32] = [0; 32];
+    blake3::finalize(h, dig);
+    let z: u8[32] = [0; 32];
+    while tbl.rg_digests.len <= rg_i { tbl.rg_digests.push(z); }
+    tbl.rg_digests[rg_i] = dig;
+    if (rg_i as! u64) == tbl.rg_mmr.leaf_count {
+        let _ = rg_mmr_append(tbl.rg_mmr, dig);
+    } else {
+        // Out-of-order re-seal: rebuild compact MMR cleanly over `rg_digests`.
+        rg_mmr_init(tbl.rg_mmr);
+        for d in tbl.rg_digests { let _ = rg_mmr_append(tbl.rg_mmr, d); }
+    }
+    return dig;
+}
+
+// O(1) root fast-path + O(delta RGs) diff over sealed `rg_digests` for incremental Parquet/S3/DBSP sync!
+fn table_diff_rgs(a: const Table&, b: const Table&, out_changed: i64[>..]&) -> i64 {
+    out_changed.clear();
+    if a.rg_digests.len == b.rg_digests.len && a.rg_mmr.leaf_count == (a.rg_digests.len as! u64) &&
+       b.rg_mmr.leaf_count == (b.rg_digests.len as! u64) {
+        let ra = rg_mmr_root(a.rg_mmr);
+        let rb = rg_mmr_root(b.rg_mmr);
+        if ra[..] == rb[..] { return 0; }
+    }
+    let max_rg = if a.rg_digests.len > b.rg_digests.len { a.rg_digests.len } else { b.rg_digests.len };
+    for i in 0..max_rg {
+        if i >= a.rg_digests.len || i >= b.rg_digests.len || a.rg_digests[i][..] != b.rg_digests[i][..] {
+            out_changed.push(i);
+        }
+    }
+    return out_changed.len;
 }
