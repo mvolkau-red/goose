@@ -7,6 +7,7 @@ description: >-
   prominent forks, running multi-round `/ponytails` + semantic compression
   audits, benchmarking (dragrace, compiler, TLA+, SIMD, GPU), or updating docs
   and PR #1 in this repository.
+version: "2026-12-21.1"
 ---
 
 # Gfork Development Playbook
@@ -125,3 +126,11 @@ All of the following must pass before committing:
   - `test/phase27c_verify.goose` and `test/phase27d_verify.goose` take `<exe>` as positional arg `av[1]` (not `--exe <exe>`).
   - `test/phase29*_verify.goose` and `test/phase30_verify.goose` take `-- --exe <exe>`.
   - See [HANDOVER.md](../../../HANDOVER.md) for current machine paths, pre-existing upstream fixture notes, and parked future opportunities.
+
+### Pre-Flight Reviewer-Catch Guardrails (Avoid Recurring Round-1/2 Rework)
+- **SWAR & Dispatch**: Never apply `| 0x20` to non-letter bytes like `'-'` (`'\r' | 0x20 == '-'` smuggling — use `0x00` on non-letters); guard every Tier-0 SWAR `match` arm with exact `s.len == <len>` (blocks `"GET\0"`); escape `\0` in generated string literals.
+- **Fail-Closed Parsing & Narrowing**: Validate untrusted counts/bounds BEFORE `.resize(...)`; guard `f64 >= limit` BEFORE `floor(x) as! i64`; guard `u64 > 0xFFFFFFFF` / signed `< 0` BEFORE `as! u32`; validate `bool` strictly (`true`/`false` else error); make CSV skips quote-aware; reject `{ } ? | ^ if match` in comptime invariant parsers.
+- **Goose Gotchas**: `stdlib/os.goose` and `stdlib/comptime.goose` have NO namespace (never write `os::` / `comptime::`); `return` inside a trailing closure returns from the enclosing function; avoid redundant `as!` on implicit widenings (`u8->i32`, `u32->u64/i64`).
+- **TLS BIO & Backpressure**: Memory-BIO `tls_read_app`/`tls_write_app` return `-2` (`WANT_READ`/`WANT_WRITE`) and `0` (`close_notify` EOF) — never treat `-2` as fatal; gate H1 & H2 `recv_muted` symmetrically on BOTH `in_flight >= cap` and `credit_avail <= 0`.
+- **Mutant-Proof Tests**: Negative wire/parser tests MUST append valid trailing frames (e.g. PG `'Z'`) AND assert the exact `last_err` substring so a disabled check can't pass via accidental EOF; always assert exact `min`/`max` zone-map boundaries, empty/singleton, and `>sample_step` duplicate clusters.
+- **Zero-Warning & Phase-Start Discipline**: Always fetch `origin/master` (`git log fork..origin/master`), re-read the top rules of `docs/design/future_plan_phases37_plus.md` + `docs/design/correction_plan.md`, and run `goose check` for 0 warnings before Round-1 review.
