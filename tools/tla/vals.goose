@@ -183,33 +183,38 @@ fn mk_fun(mark: i64) -> i64 {
     return intern(V_FUN, off, words.len - off);
 }
 
+// Stage 44A (`CP-124`): Branchless `select()` binary search in `set_pos` & `fun_at` (kills mispredict storms!).
 fn set_pos(s: i64, x: i64) -> i64 {
-    var lo: i64 = 0;
-    var hi = vlen(s);
+    let n = vlen(s);
+    if n == 0 { return -1; }
     let off = vh[s].off;
+    var lo: i64 = 0;
+    var hi = n;
     while lo < hi {
-        let m = (lo + hi) / 2;
-        let y = words[off + m] as i64;
-        if y == x { return m; }
-        if y < x { lo = m + 1; } else { hi = m; }
+        let m = (lo + hi) >> 1;
+        let lt = words[off + m] < x;
+        lo = select(lt, m + 1, lo);
+        hi = select(lt, hi, m);
     }
-    return -1;
+    return if lo < n && words[off + lo] == x { lo } else { -1 };
 }
 
 fn set_has(s: i64, x: i64) -> bool { return set_pos(s, x) >= 0; }
 
 // f[x] for a function value, -1 when x is not in the domain.
 fn fun_at(f: i64, x: i64) -> i64 {
-    var lo: i64 = 0;
-    var hi = vlen(f) / 2;
+    let n = vlen(f) >> 1;
+    if n == 0 { return -1; }
     let off = vh[f].off;
+    var lo: i64 = 0;
+    var hi = n;
     while lo < hi {
-        let m = (lo + hi) / 2;
-        let y = words[off + 2 * m] as i64;
-        if y == x { return words[off + 2 * m + 1]; }
-        if y < x { lo = m + 1; } else { hi = m; }
+        let m = (lo + hi) >> 1;
+        let lt = words[off + 2 * m] < x;
+        lo = select(lt, m + 1, lo);
+        hi = select(lt, hi, m);
     }
-    return -1;
+    return if lo < n && words[off + 2 * lo] == x { words[off + 2 * lo + 1] } else { -1 };
 }
 
 // op 0 union, 1 intersection, 2 difference; direct merge of two sorted runs into `words`.

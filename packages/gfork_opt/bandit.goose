@@ -24,6 +24,7 @@ root struct DLinUcb {
     step:          i64               = 0,
     v_mats:        f64[>..]          = [], // n_arms * dim * dim
     b_vecs:        f64[>..]          = [], // n_arms * dim
+    theta_vecs:    f64[>..]          = [], // n_arms * dim (cached V_a^{-1} b_a, CP-110!)
     l_mats:        f64[>..]          = [], // n_arms * dim * dim
     perms:         i64[>..]          = [], // n_arms * dim
     metas:         CholeskyMeta[>..] = [], // n_arms
@@ -71,6 +72,8 @@ fn dlinucb_rebuild_arm(b: DLinUcb&, a: i64) {
                                     b.l_mats[base..base + d * d], b.perms[bbase..bbase + d]);
     b.metas[a] = m;
     b.jitters[a] = jit;
+    potrs_buf(m, b.l_mats[base..base + d * d], b.perms[bbase..bbase + d],
+              b.b_vecs[bbase..bbase + d], b.theta_vecs[bbase..bbase + d]);
 }
 
 fn dlinucb_init(b: DLinUcb&, n_arms: i64, dim: i64, alpha: f64 = 1.0,
@@ -86,6 +89,8 @@ fn dlinucb_init(b: DLinUcb&, n_arms: i64, dim: i64, alpha: f64 = 1.0,
     b.v_mats.resize(b.n_arms * b.dim * b.dim, 0.0);
     b.b_vecs.clear();
     b.b_vecs.resize(b.n_arms * b.dim, 0.0);
+    b.theta_vecs.clear();
+    b.theta_vecs.resize(b.n_arms * b.dim, 0.0);
     b.l_mats.clear();
     b.l_mats.resize(b.n_arms * b.dim * b.dim, 0.0);
     b.perms.clear();
@@ -125,15 +130,17 @@ fn dlinucb_select(b: DLinUcb&, ctx: const f64[:]) -> i64 {
     for a in 0..b.n_arms {
         let base = a * d * d;
         let bbase = a * d;
-        potrs_buf(b.metas[a], b.l_mats[base..base + d * d], b.perms[bbase..bbase + d],
-                  b.b_vecs[bbase..bbase + d], b.scratch_theta[..]);
-        potrs_buf(b.metas[a], b.l_mats[base..base + d * d], b.perms[bbase..bbase + d],
-                  b.scratch_x[..], b.scratch_vx[..]);
+        if !b.metas[a].pivoted {
+            trsv_lower_buf(b.metas[a], b.l_mats[base..base + d * d], b.scratch_x[..], b.scratch_vx[..]);
+        } else {
+            for i in 0..d { b.scratch_theta[i] = b.scratch_x[b.perms[bbase + i]]; }
+            trsv_lower_buf(b.metas[a], b.l_mats[base..base + d * d], b.scratch_theta[..], b.scratch_vx[..]);
+        }
         var mean: f64 = 0.0;
         var quad: f64 = 0.0;
         for i in 0..d {
-            mean += b.scratch_theta[i] * b.scratch_x[i];
-            quad += b.scratch_x[i] * b.scratch_vx[i];
+            mean += b.theta_vecs[bbase + i] * b.scratch_x[i];
+            quad += b.scratch_vx[i] * b.scratch_vx[i];
         }
         let ucb = mean + b.alpha * sqrt(if quad > 0.0 { quad } else { 0.0 });
         if is_finite(ucb) && ucb > best_score {
@@ -156,14 +163,12 @@ fn dlinucb_select_ts(b: DLinUcb&, ctx: const f64[:], v_scale: f64, rng_s: u64&) 
     for a in 0..b.n_arms {
         let base = a * d * d;
         let bbase = a * d;
-        potrs_buf(b.metas[a], b.l_mats[base..base + d * d], b.perms[bbase..bbase + d],
-                  b.b_vecs[bbase..bbase + d], b.scratch_theta[..]);
         for i in 0..d { b.scratch_vx[i] = vs * cma_next_normal(rng_s); }
         trsv_upper_buf(b.metas[a], b.l_mats[base..base + d * d], b.scratch_vx[..], b.scratch_x[..]);
         var sample_r: f64 = 0.0;
         for i in 0..d {
             let pi = b.perms[bbase + i];
-            sample_r += (b.scratch_theta[pi] + b.scratch_x[i]) * ctx[pi];
+            sample_r += (b.theta_vecs[bbase + pi] + b.scratch_x[i]) * ctx[pi];
         }
         if is_finite(sample_r) && sample_r > best_val {
             best_val = sample_r;
@@ -205,6 +210,8 @@ fn dlinucb_update(b: DLinUcb&, arm: i64, ctx: const f64[:], reward: f64) {
             b.metas[arm] = m;
             b.jitters[arm] = jit;
         }
+        potrs_buf(b.metas[arm], b.l_mats[base..base + d * d], b.perms[bbase..bbase + d],
+                  b.b_vecs[bbase..bbase + d], b.theta_vecs[bbase..bbase + d]);
         return;
     }
     // Global `gamma` discount across ALL arms (matches `dlinucb_rebuild_arm`'s exact `gamma^age`!),
@@ -230,6 +237,8 @@ fn dlinucb_update(b: DLinUcb&, arm: i64, ctx: const f64[:], reward: f64) {
                                         b.l_mats[ab..ab + d * d], b.perms[abb..abb + d]);
         b.metas[a] = m;
         b.jitters[a] = jit;
+        potrs_buf(m, b.l_mats[ab..ab + d * d], b.perms[abb..abb + d],
+                  b.b_vecs[abb..abb + d], b.theta_vecs[abb..abb + d]);
     }
 }
 

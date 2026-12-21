@@ -179,7 +179,7 @@ fn test_ssrf_cache_singleflight_and_ctx() {
     for _ in 0..n_hit {
         let dig, _ = gfork_decide::build_cache_key(dec, gfork_decide::TAG_NOUL, prompt);
         let v, ok = gfork_decide::hot_cache_get(dec, dig);
-        if ok { h_sink += v.len; }
+        if ok && v.ok { h_sink += if v.bool_val { 1 } else { 0 }; }
     }
     let cache_hit_ns = (clock_ns() - st) / (n_hit as f64);
     assert(h_sink > 0);

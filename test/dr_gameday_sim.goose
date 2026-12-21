@@ -316,19 +316,19 @@ fn test_3_bidirectional_falsify_and_proxy_gate(r: test::Suite&) {
     var policy: i32[>..] = [];
     var choices: i64[>..] = [];
     let pr0 = gfork_prism::prism_reach_policy(m, tgts[..], gfork_prism::PrismMode.PminPess, gfork_prism::PrismConfig {}, policy, choices);
-    var me = gfork_opt::MapElites {};
-    gfork_opt::map_elites_init(me, 16, 5, 2, 41403);
-    let seeded = gfork_opt::map_elites_seed_from_policy(me, policy[..], 2, 4, 41403) { g, sd, desc =>
+    var camp = gfork_opt::FalsifyCampaign {};
+    gfork_opt::falsify_campaign_init(camp, 16, 5, 2, 1, 41403);
+    let seeded = gfork_opt::falsify_campaign_seed_policy(camp, policy[..], 2, 0, 4, 41403) { _arm, g, sd, desc =>
         eval_compound_dr_fault(g, sd, desc)
     };
-    let _ = gfork_opt::falsify_run(me, 40) { g, sd, desc =>
+    let _ = gfork_opt::falsify_campaign_run(camp, 40) { _arm, g, sd, desc =>
         eval_compound_dr_fault(g, sd, desc)
     };
     // 2. Recalibrate IMDP choice 1 with newly gathered VOPR observations (`falsify_calibrate_imdp`)!
     let new_counts: i64[2] = [495, 5];
     let rec_ok = gfork_opt::falsify_calibrate_imdp(m, 1, new_counts[..], 0.05);
     let pr1 = gfork_prism::prism_reach(m, tgts[..], gfork_prism::PrismMode.PminPess);
-    let falsify_ok = pr0.p_lo > 0.0 && seeded >= 1 && me.evals >= 40 && rec_ok && pr1.p_lo > pr0.p_lo;
+    let falsify_ok = pr0.p_lo > 0.0 && seeded >= 1 && camp.evals >= 40 && rec_ok && pr1.p_lo > pr0.p_lo;
 
     // 3. Shared `ProxyGate` sim-vs-live calibration check (PASS on calibrated, FAIL on bad rho or >25% error!)
     var pg_good = gfork_opt::ProxyGate {};

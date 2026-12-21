@@ -1604,6 +1604,88 @@ fn val_cmp(rt: const AwkRt&, src: const u8[:], a: AwkVal, b: AwkVal) -> i64 {
     return cmp_bytes(sa, sb);
 }
 
+// Stage 44A (`CP-133`): Single-dispatch AVX2 `FS=" "` whitespace splitter & single-byte delimiter splitter
+// (eliminates per-64B `csv::scan_delim_nl_64` `vzeroupper` dispatch cliff -> 1 dispatch per line!).
+simd fn split_fields_ws_simd(line: const u8[:], base_off: i64, limit: i64,
+                             f_offs: i32[>..]&, f_lens: i32[>..]&) {
+    let n = line.len;
+    var blk: i64 = 0;
+    var in_tok = false;
+    var tok_start: i64 = 0;
+    while blk + 64 <= n && f_offs.len < limit {
+        let ws = vsimd::mask64_pair(line, blk, ' ', '\t');
+        if ws == 0 {
+            if !in_tok { in_tok = true; tok_start = blk; }
+        } else if ws == ~0 {
+            if in_tok {
+                f_offs.push((base_off + tok_start) as! i32);
+                f_lens.push((blk - tok_start) as! i32);
+                in_tok = false;
+            }
+        } else {
+            var pos: i64 = 0;
+            while pos < 64 && f_offs.len < limit {
+                if !in_tok {
+                    let non_ws = (~ws) >> (pos as! u64);
+                    if non_ws == 0 { break; }
+                    let adv = ctz(non_ws);
+                    pos += adv;
+                    if pos >= 64 { break; }
+                    in_tok = true;
+                    tok_start = blk + pos;
+                }
+                let rem_ws = ws >> (pos as! u64);
+                if rem_ws == 0 { break; }
+                let adv = ctz(rem_ws);
+                pos += adv;
+                f_offs.push((base_off + tok_start) as! i32);
+                f_lens.push((blk + pos - tok_start) as! i32);
+                in_tok = false;
+            }
+        }
+        blk += 64;
+    }
+    var p = blk;
+    while p < n && f_offs.len < limit {
+        let is_w = line[p] == ' ' || line[p] == '\t';
+        if !in_tok {
+            if !is_w { in_tok = true; tok_start = p; }
+        } else if is_w {
+            f_offs.push((base_off + tok_start) as! i32);
+            f_lens.push((p - tok_start) as! i32);
+            in_tok = false;
+        }
+        p += 1;
+    }
+    if in_tok && f_offs.len < limit {
+        f_offs.push((base_off + tok_start) as! i32);
+        f_lens.push((n - tok_start) as! i32);
+    }
+}
+
+simd fn split_fields_single_simd(line: const u8[:], base_off: i64, sep: u8, limit: i64,
+                                 f_offs: i32[>..]&, f_lens: i32[>..]&) -> i64 {
+    let vsep = vsimd::splat_u8x32(sep);
+    var p: i64 = 0;
+    var blk: i64 = 0;
+    while blk + 64 <= line.len && f_offs.len < limit {
+        let m0: u64 = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(vsimd::load_u8x32(line, blk), vsep));
+        let m1: u64 = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(vsimd::load_u8x32(line, blk + 32), vsep));
+        var sm = m0 | (m1 << 32);
+        while sm != 0 {
+            let bit = ctz(sm);
+            let pos = blk + bit;
+            f_offs.push((base_off + p) as! i32);
+            f_lens.push((pos - p) as! i32);
+            p = pos + 1;
+            if f_offs.len >= limit { break; }
+            sm &= sm - 1;
+        }
+        blk += 64;
+    }
+    return p;
+}
+
 fn ensure_fields(rt: AwkRt&, src: const u8[:], pr: const AwkProg&, fs_res: regex::Regex[>..]&) {
     if rt.fields_ok { return; }
     rt.fields_ok = true;
@@ -1615,16 +1697,20 @@ fn ensure_fields(rt: AwkRt&, src: const u8[:], pr: const AwkProg&, fs_res: regex
     let limit: i64 = if pr.has_dyn_field { 1000000 } else { pr.max_const_field };
 
     if rt.fs_ws {
-        var p: i64 = 0;
-        let n = line.len;
-        while p < n {
-            while p < n && (line[p] == ' ' || line[p] == '\t') { p += 1; }
-            if p >= n { break; }
-            let s = p;
-            while p < n && line[p] != ' ' && line[p] != '\t' { p += 1; }
-            rt.f_offs.push((base_off + s) as! i32);
-            rt.f_lens.push((p - s) as! i32);
-            if rt.f_offs.len >= limit { break; }
+        if line.len >= 64 {
+            split_fields_ws_simd(line, base_off, limit, rt.f_offs, rt.f_lens);
+        } else {
+            var p: i64 = 0;
+            let n = line.len;
+            while p < n {
+                while p < n && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+                if p >= n { break; }
+                let s = p;
+                while p < n && line[p] != ' ' && line[p] != '\t' { p += 1; }
+                rt.f_offs.push((base_off + s) as! i32);
+                rt.f_lens.push((p - s) as! i32);
+                if rt.f_offs.len >= limit { break; }
+            }
         }
     } else if rt.fs_single {
         if line.len > 0 {
@@ -1645,20 +1731,7 @@ fn ensure_fields(rt: AwkRt&, src: const u8[:], pr: const AwkProg&, fs_res: regex
                 }
             } else {
                 if line.len >= 64 {
-                    var blk: i64 = 0;
-                    while blk + 64 <= line.len && rt.f_offs.len < limit {
-                        var sm, _ = csv::scan_delim_nl_64(line, blk, sep);
-                        while sm != 0 {
-                            let bit = ctz(sm);
-                            let pos = blk + bit;
-                            rt.f_offs.push((base_off + p) as! i32);
-                            rt.f_lens.push((pos - p) as! i32);
-                            p = pos + 1;
-                            if rt.f_offs.len >= limit { break; }
-                            sm &= sm - 1;
-                        }
-                        blk += 64;
-                    }
+                    p = split_fields_single_simd(line, base_off, sep, limit, rt.f_offs, rt.f_lens);
                 }
                 if rt.f_offs.len < limit {
                     loop {

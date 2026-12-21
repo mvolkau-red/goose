@@ -4,6 +4,6 @@
 // 100% Pure Goose (0 C++ LOC, 0 `stdlib/` bloat).
 namespace gfork_evolve;
 
-import smoothe, synth, eggmind, pattern_rag, driver;
+import smoothe, synth, eggmind, pattern_rag, driver, unslop_pack, z3_cegis;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";

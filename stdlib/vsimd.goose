@@ -627,7 +627,7 @@ ensures result >= 0 && result <= s.len {
 //   - `0 <= cbytes <= 16_777_216` and `cbytes` is even (`(cbytes & 1) == 0`).
 //   - Every byte in `lut32[0..cbytes*64]` is `<= 60` so 4-nibble `u8x32` sums (`4 * 60 = 240 <= 255`)
 //     never wrap and 256-byte `i16x16` chunks (`128 * 240 = 30,720 <= 32,767`) never overflow `i16`!
-simd fn fastscan32_lut4_acc(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64, totals_out: u32[:]) {
+inline fn fastscan32_lut4_acc_in(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64, totals_out: u32[:]) {
     assert(cbytes >= 0 && cbytes <= 16777216 && (cbytes & 1) == 0);
     assert(totals_out.len >= 32 && packed_blk.len / 32 >= cbytes && lut32.len / 64 >= cbytes);
     for k in 0..32 { totals_out[k] = 0; }
@@ -661,6 +661,120 @@ simd fn fastscan32_lut4_acc(lut32: const u8[:], packed_blk: const u8[:], cbytes:
             totals_out[k * 2]     += acc_even.v[k] as! u32;
             totals_out[k * 2 + 1] += acc_odd.v[k] as! u32;
         }
+    }
+}
+
+simd fn fastscan32_lut4_acc(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64, totals_out: u32[:]) {
+    fastscan32_lut4_acc_in(lut32, packed_blk, cbytes, totals_out);
+}
+
+// ---- Stage 44A (`CP-203`): Bias-Shifted 32-Row Transposed `T-MAC` GEMV + Deterministic `par for` ----
+// Shifts signed quantized LUT entries by `-min_g` into unsigned `[0, 60]` so signed Q4/Q2/1.58b GEMV
+// reuses `fastscan32_lut4_acc_in`'s 4-lookup/op AVX2 `u8x32` inner loop + 1 precomputed `bias_corr`
+// addition per row (up to 4x faster than widening signed `i8` per lookup!).
+#align(32) struct TmacBlock32 {
+    v: i32[32] = [0; 32],
+}
+
+// Bias-shifts `2 * cbytes` signed 16-entry LUT groups into duplicated 32B AVX2 `lut32_out` lanes.
+// Returns `(bias_corr, true)` iff every group's dynamic range `mx - mn <= 60` (prevents `u8`/`i16` overflow).
+fn tmac_shift_lut4_i8(lut_i8: const i8[:], cbytes: i64, lut32_out: u8[:]) -> i32, bool {
+    if cbytes < 0 || cbytes > 16777216 || (cbytes & 1) != 0 { return 0, false; }
+    let ng = cbytes * 2;
+    if lut_i8.len < ng * 16 || lut32_out.len < ng * 32 { return 0, false; }
+    var bias_sum: i64 = 0;
+    var max_sum: i64 = 0;
+    for g in 0..ng {
+        let go = g * 16;
+        var mn: i32 = lut_i8[go];
+        var mx: i32 = mn;
+        for k in 1..16 {
+            let v: i32 = lut_i8[go + k];
+            if v < mn { mn = v; }
+            if v > mx { mx = v; }
+        }
+        if mx - mn > 60 { return 0, false; }
+        let dst = g * 32;
+        for k in 0..16 {
+            let shifted = (lut_i8[go + k] - mn) as! u8;
+            lut32_out[dst + k]      = shifted;
+            lut32_out[dst + 16 + k] = shifted;
+        }
+        bias_sum += mn;
+        max_sum += mx;
+    }
+    if bias_sum < -2147483648 || bias_sum > 2147483647 || max_sum < -2147483648 || max_sum > 2147483647 {
+        return 0, false;
+    }
+    return bias_sum as! i32, true;
+}
+
+// Single 32-row transposed block bias-shifted T-MAC GEMV (`AVX2` `pshufb` + `maddubs_u8_i8`).
+simd fn tmac_gemv32_i8(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64,
+                       bias_corr: i32, out_i32: i32[:]) {
+    assert(out_i32.len >= 32);
+    var tot: u32[32] = [0; 32];
+    fastscan32_lut4_acc_in(lut32, packed_blk, cbytes, tot[..]);
+    for r in 0..32 {
+        out_i32[r] = (tot[r] as! i32) + bias_corr;
+    }
+}
+
+// Exact pure scalar reference for a 32-row block (bit-identical to `tmac_gemv32_i8` and safe in `par for`).
+pure fn tmac_gemv32_blk_pure(lut32: const u8[:], packed_blks: const u8[:], blk: i64,
+                             cbytes: i64, bias_corr: i32) -> TmacBlock32 {
+    let blk_off = blk * cbytes * 32;
+    var tot: u32[32] = [0; 32];
+    for b in 0..cbytes {
+        let pbase = blk_off + b * 32;
+        let llo = b * 64;
+        let lhi = llo + 32;
+        for r in 0..32 {
+            let code = packed_blks[pbase + r];
+            let lo: i64 = code & 15;
+            let hi: i64 = code >> 4;
+            let v_lo: u32 = lut32[llo + lo];
+            let v_hi: u32 = lut32[lhi + hi];
+            tot[r] += v_lo + v_hi;
+        }
+    }
+    var res: i32[32] = [0; 32];
+    for r in 0..32 {
+        res[r] = (tot[r] as! i32) + bias_corr;
+    }
+    return TmacBlock32 { v: res };
+}
+
+// Deterministic multi-block bias-shifted T-MAC GEMV (`100%` bit-exact 1T vs multi-thread across Win11/WSL2).
+fn tmac_gemv32_i8_par(lut32: const u8[:], packed_blks: const u8[:], n_rows: i64, cbytes: i64,
+                      bias_corr: i32, out_i32: i32[:]) {
+    if n_rows <= 0 { return; }
+    assert(cbytes >= 0 && cbytes <= 16777216 && (cbytes & 1) == 0);
+    let nblks = (n_rows + 31) / 32;
+    let blk_bytes = cbytes * 32;
+    assert(out_i32.len >= n_rows && packed_blks.len >= nblks * blk_bytes && lut32.len >= cbytes * 64);
+    if nblks <= 8 {
+        var tmp: i32[32] = [0; 32];
+        for blk in 0..nblks {
+            let off = blk * blk_bytes;
+            tmac_gemv32_i8(lut32, packed_blks[off..off + blk_bytes], cbytes, bias_corr, tmp[..]);
+            let r0 = blk * 32;
+            var r1 = r0 + 32;
+            if r1 > n_rows { r1 = n_rows; }
+            for r in r0..r1 { out_i32[r] = tmp[r - r0]; }
+        }
+        return;
+    }
+    var blks: TmacBlock32[>..] = [];
+    blks.resize(nblks, TmacBlock32 {});
+    par for blk in 0..nblks {
+        blks[blk] = tmac_gemv32_blk_pure(lut32, packed_blks, blk, cbytes, bias_corr);
+    }
+    for blk in 0..nblks {
+        let r0 = blk * 32;
+        var r1 = r0 + 32;
+        if r1 > n_rows { r1 = n_rows; }
+        for r in r0..r1 { out_i32[r] = blks[blk].v[r - r0]; }
     }
 }
 

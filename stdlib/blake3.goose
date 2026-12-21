@@ -1015,6 +1015,133 @@ fn hash(data: const u8[:]) -> u8[32] {
     return out;
 }
 
+// Stage 44A (`CP-014a`): 100% `pure fn` BLAKE3-256 (0 extern/FFI/globals -> `--comptime-pure --comptime-strict` safe!).
+pure fn compress_pure(cv: u32[8], m_in: u32[16], counter: u64, block_len: u32, flags: u32) -> u32[8] {
+    var v: u32[16] = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        IV0, IV1, IV2, IV3,
+        (counter & 0xFFFFFFFF) as! u32, ((counter >> 32) & 0xFFFFFFFF) as! u32,
+        block_len, flags,
+    ];
+    var m = m_in;
+    let perm: u8[16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    for r in 0..7 {
+        v[0] = v[0] + v[4] + m[0];  v[12] = rotr16(v[12] ^ v[0]); v[8]  = v[8]  + v[12]; v[4] = rotr12(v[4] ^ v[8]);
+        v[0] = v[0] + v[4] + m[1];  v[12] = rotr8(v[12] ^ v[0]);  v[8]  = v[8]  + v[12]; v[4] = rotr7(v[4] ^ v[8]);
+        v[1] = v[1] + v[5] + m[2];  v[13] = rotr16(v[13] ^ v[1]); v[9]  = v[9]  + v[13]; v[5] = rotr12(v[5] ^ v[9]);
+        v[1] = v[1] + v[5] + m[3];  v[13] = rotr8(v[13] ^ v[1]);  v[9]  = v[9]  + v[13]; v[5] = rotr7(v[5] ^ v[9]);
+        v[2] = v[2] + v[6] + m[4];  v[14] = rotr16(v[14] ^ v[2]); v[10] = v[10] + v[14]; v[6] = rotr12(v[6] ^ v[10]);
+        v[2] = v[2] + v[6] + m[5];  v[14] = rotr8(v[14] ^ v[2]);  v[10] = v[10] + v[14]; v[6] = rotr7(v[6] ^ v[10]);
+        v[3] = v[3] + v[7] + m[6];  v[15] = rotr16(v[15] ^ v[3]); v[11] = v[11] + v[15]; v[7] = rotr12(v[7] ^ v[11]);
+        v[3] = v[3] + v[7] + m[7];  v[15] = rotr8(v[15] ^ v[3]);  v[11] = v[11] + v[15]; v[7] = rotr7(v[7] ^ v[11]);
+
+        v[0] = v[0] + v[5] + m[8];  v[15] = rotr16(v[15] ^ v[0]); v[10] = v[10] + v[15]; v[5] = rotr12(v[5] ^ v[10]);
+        v[0] = v[0] + v[5] + m[9];  v[15] = rotr8(v[15] ^ v[0]);  v[10] = v[10] + v[15]; v[5] = rotr7(v[5] ^ v[10]);
+        v[1] = v[1] + v[6] + m[10]; v[12] = rotr16(v[12] ^ v[1]); v[11] = v[11] + v[12]; v[6] = rotr12(v[6] ^ v[11]);
+        v[1] = v[1] + v[6] + m[11]; v[12] = rotr8(v[12] ^ v[1]);  v[11] = v[11] + v[12]; v[6] = rotr7(v[6] ^ v[11]);
+        v[2] = v[2] + v[7] + m[12]; v[13] = rotr16(v[13] ^ v[2]); v[8]  = v[8]  + v[13]; v[7] = rotr12(v[7] ^ v[8]);
+        v[2] = v[2] + v[7] + m[13]; v[13] = rotr8(v[13] ^ v[2]);  v[8]  = v[8]  + v[13]; v[7] = rotr7(v[7] ^ v[8]);
+        v[3] = v[3] + v[4] + m[14]; v[14] = rotr16(v[14] ^ v[3]); v[9]  = v[9]  + v[14]; v[4] = rotr12(v[4] ^ v[9]);
+        v[3] = v[3] + v[4] + m[15]; v[14] = rotr8(v[14] ^ v[3]);  v[9]  = v[9]  + v[14]; v[4] = rotr7(v[4] ^ v[9]);
+        if r < 6 {
+            var nm: u32[16] = [0; 16];
+            for k in 0..16 { nm[k] = m[perm[k]]; }
+            m = nm;
+        }
+    }
+    return [
+        v[0] ^ v[8], v[1] ^ v[9], v[2] ^ v[10], v[3] ^ v[11],
+        v[4] ^ v[12], v[5] ^ v[13], v[6] ^ v[14], v[7] ^ v[15],
+    ];
+}
+
+pure fn chunk_cv_pure(data: const u8[:], off: i64, len: i64, counter: u64, is_root: bool) -> u32[8] {
+    var cv: u32[8] = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
+    var pos: i64 = 0;
+    var blk_idx: i64 = 0;
+    while true {
+        var rem = len - pos;
+        if rem > 64 { rem = 64; }
+        var m: u32[16] = [0; 16];
+        for w in 0..16 {
+            let bo = w * 4;
+            var word: u32 = 0;
+            if bo < rem     { let b0: u32 = data[off + pos + bo]; word |= b0; }
+            if bo + 1 < rem { word |= (data[off + pos + bo + 1] as u32) << 8; }
+            if bo + 2 < rem { word |= (data[off + pos + bo + 2] as u32) << 16; }
+            if bo + 3 < rem { word |= (data[off + pos + bo + 3] as u32) << 24; }
+            m[w] = word;
+        }
+        let is_last = pos + rem >= len;
+        var fl: u32 = 0;
+        if blk_idx == 0 { fl |= CHUNK_START; }
+        if is_last {
+            fl |= CHUNK_END;
+            if is_root { fl |= ROOT; }
+        }
+        cv = compress_pure(cv, m, counter, rem as! u32, fl);
+        if is_last { break; }
+        pos += 64;
+        blk_idx += 1;
+    }
+    return cv;
+}
+
+pure fn hash_pure(data: const u8[:]) -> u8[32] {
+    let iv: u32[8] = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
+    var final_cv: u32[8] = iv;
+    if data.len <= CHUNK_LEN {
+        final_cv = chunk_cv_pure(data, 0, data.len, 0, true);
+    } else {
+        var cv_stack: u32[432] = [0; 432];
+        var stack_len: i64 = 0;
+        var pos: i64 = 0;
+        var cidx: u64 = 0;
+        while pos + CHUNK_LEN < data.len {
+            var cur = chunk_cv_pure(data, pos, CHUNK_LEN, cidx, false);
+            pos += CHUNK_LEN;
+            cidx += 1;
+            var total = cidx;
+            while (total & 1) == 0 && stack_len > 0 {
+                stack_len -= 1;
+                let base = stack_len * 8;
+                var pm: u32[16] = [0; 16];
+                for w in 0..8 {
+                    pm[w] = cv_stack[base + w];
+                    pm[8 + w] = cur[w];
+                }
+                cur = compress_pure(iv, pm, 0, 64, PARENT);
+                total >>= 1;
+            }
+            let dst = stack_len * 8;
+            for w in 0..8 { cv_stack[dst + w] = cur[w]; }
+            stack_len += 1;
+        }
+        var cur = chunk_cv_pure(data, pos, data.len - pos, cidx, false);
+        while stack_len > 0 {
+            stack_len -= 1;
+            let base = stack_len * 8;
+            var pm: u32[16] = [0; 16];
+            for w in 0..8 {
+                pm[w] = cv_stack[base + w];
+                pm[8 + w] = cur[w];
+            }
+            let fl = if stack_len == 0 { PARENT | ROOT } else { PARENT };
+            cur = compress_pure(iv, pm, 0, 64, fl);
+        }
+        final_cv = cur;
+    }
+    var out: u8[32] = [0; 32];
+    for w in 0..8 {
+        let x = final_cv[w];
+        out[w * 4]     = (x & 255) as! u8;
+        out[w * 4 + 1] = ((x >> 8) & 255) as! u8;
+        out[w * 4 + 2] = ((x >> 16) & 255) as! u8;
+        out[w * 4 + 3] = ((x >> 24) & 255) as! u8;
+    }
+    return out;
+}
+
 fn keyed_hash(key_bytes: const u8[32]&, data: const u8[:]) -> u8[32] {
     var key: u32[8] = [0; 8];
     for w in 0..8 { key[w] = rd32_le(key_bytes[..], w * 4); }

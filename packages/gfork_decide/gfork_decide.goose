@@ -52,15 +52,13 @@ root struct DecideHandle {
     crc:          gfork_opt::CrcCalibrator    = gfork_opt::CrcCalibrator {},
     aci_tau:      f64                         = 0.50,
     aci_gamma:    f64                         = 0.02,
-    // Bounded worker-local power-of-two BLAKE3 hot cache (exact 256-bit digest match, 0 heap alloc on hit!)
+    // Bounded worker-local power-of-two BLAKE3 hot cache (exact 256-bit digest + 32B POD ParsedFlat, CP-117!)
     c_cap:        i64                         = 0,
     c_mask:       i64                         = 0,
     c_used:       i64                         = 0,
     c_slot_ent:   i64[>..]                    = [],
     c_digs:       u8[32][>..]                 = [],
-    c_off:        i64[>..]                    = [],
-    c_len:        i64[>..]                    = [],
-    c_arena:      u8[>..]                     = [],
+    c_vals:       ParsedFlat[>..]             = [],
     req_buf:      u8[>..]                     = [],
     key_buf:      u8[>..]                     = [],
     resp_buf:     u8[>..]                     = [],
@@ -77,6 +75,7 @@ const TIER0_B1_W: f64[16] = [
     -2.725062, -3.165805, -2.303177, -2.240765, -0.436432, -10.560494, 1.752840, 2.836261,
 ];
 const TIER0_B1_BIAS: f64 = 5.241557;
+const TIER0_B1_THRESH: f64 = 1.815; // Calibrated 5%-FPR threshold (`CP-013`, replacing 26.25%-FPR `0.0`!)
 
 pure fn tier0_b1_score(feats: const f64[:]) -> f64
     requires feats.len >= 16
@@ -87,7 +86,7 @@ pure fn tier0_b1_score(feats: const f64[:]) -> f64
 }
 
 // Pure, non-blocking Tier-0 `.rodata` decision with fail-closed NaN/Inf guard & hard §8.2 shield override!
-pure fn tier0_triage_slop(feats: const f64[:], threshold: f64 = 0.0) -> Decision<bool>
+pure fn tier0_triage_slop(feats: const f64[:], threshold: f64 = TIER0_B1_THRESH) -> Decision<bool>
     requires feats.len >= 16
 {
     let sc = tier0_b1_score(feats);
@@ -138,9 +137,7 @@ fn hot_cache_reset(dec: DecideHandle&, cap_in: i64 = 256) {
     dec.c_slot_ent.clear();
     dec.c_slot_ent.resize(cap, -1);
     dec.c_digs.clear();
-    dec.c_off.clear();
-    dec.c_len.clear();
-    dec.c_arena.clear();
+    dec.c_vals.clear();
 }
 
 fn hot_cache_rehash(dec: DecideHandle&, new_cap: i64) {
@@ -158,25 +155,24 @@ fn hot_cache_rehash(dec: DecideHandle&, new_cap: i64) {
     dec.c_slot_ent.append(slots[..]);
 }
 
-fn hot_cache_get(dec: const DecideHandle&, dig: const u8[32]&) -> const u8[:], bool {
-    if dec.c_cap <= 0 { return "", false; }
+fn hot_cache_get(dec: const DecideHandle&, dig: const u8[32]&) -> ParsedFlat, bool {
+    if dec.c_cap <= 0 { return ParsedFlat {}, false; }
     var sl = (dig_slot_hash(dig) as! i64) & dec.c_mask;
     for _ in 0..dec.c_cap {
         let ei = dec.c_slot_ent[sl];
-        if ei < 0 { return "", false; }
+        if ei < 0 { return ParsedFlat {}, false; }
         if dig_eq32(dec.c_digs[ei], dig) {
-            let off = dec.c_off[ei];
-            return dec.c_arena[off..off + dec.c_len[ei]], true;
+            return dec.c_vals[ei], true;
         }
         sl = (sl + 1) & dec.c_mask;
     }
-    return "", false;
+    return ParsedFlat {}, false;
 }
 
-fn hot_cache_put(dec: DecideHandle&, dig: const u8[32]&, val: const u8[:]) {
-    if val.len <= 0 || val.len > 65536 { return; }
-    // Hard memory & entry cap: reset generation cleanly before crossing 4 MiB or 4,096 entries!
-    if dec.c_cap <= 0 || dec.c_used >= HOT_CACHE_MAX_ENTRIES || dec.c_arena.len + val.len > HOT_CACHE_MAX_ARENA {
+fn hot_cache_put(dec: DecideHandle&, dig: const u8[32]&, val: ParsedFlat) {
+    if !val.ok { return; }
+    // Hard entry cap: reset generation cleanly before crossing 4,096 entries (128 KiB POD)!
+    if dec.c_cap <= 0 || dec.c_used >= HOT_CACHE_MAX_ENTRIES {
         hot_cache_reset(dec, 256);
     }
     if (dec.c_used + 1) * 10 >= dec.c_cap * 7 {
@@ -186,20 +182,14 @@ fn hot_cache_put(dec: DecideHandle&, dig: const u8[32]&, val: const u8[:]) {
     while dec.c_slot_ent[sl] >= 0 {
         let ei = dec.c_slot_ent[sl];
         if dig_eq32(dec.c_digs[ei], dig) {
-            let off = dec.c_arena.len;
-            dec.c_arena.append(val);
-            dec.c_off[ei] = off;
-            dec.c_len[ei] = val.len;
+            dec.c_vals[ei] = val;
             return;
         }
         sl = (sl + 1) & dec.c_mask;
     }
     let ei = dec.c_digs.len;
-    let off = dec.c_arena.len;
-    dec.c_arena.append(val);
     dec.c_digs.push(dig);
-    dec.c_off.push(off);
-    dec.c_len.push(val.len);
+    dec.c_vals.push(val);
     dec.c_slot_ent[sl] = ei;
     dec.c_used += 1;
 }
@@ -252,9 +242,7 @@ fn close(dec: DecideHandle&) {
     dec.c_used = 0;
     dec.c_slot_ent.clear();
     dec.c_digs.clear();
-    dec.c_off.clear();
-    dec.c_len.clear();
-    dec.c_arena.clear();
+    dec.c_vals.clear();
     dec.req_buf.clear();
     dec.key_buf.clear();
     dec.resp_buf.clear();
@@ -308,9 +296,10 @@ fn cache_seed_full(dec: DecideHandle&, tag: u8, p1: u64, p2: u64, prompt: const 
     let n_ch: i64 = if tag == TAG_CHOICE { p1 as! i64 } else { 0 };
     let lo: f64 = if tag == TAG_SCORE { float_text::f64_from_bits(p1) } else { 0.0 };
     let hi: f64 = if tag == TAG_SCORE { float_text::f64_from_bits(p2) } else { 0.0 };
-    if !parse_flat_tagged(dec.flat_buf[..], tag, n_ch, lo, hi).ok { return false; }
+    let parsed = parse_flat_tagged(dec.flat_buf[..], tag, n_ch, lo, hi);
+    if !parsed.ok { return false; }
     let dig, _ = build_cache_key_full(dec, tag, p1, p2, dec.clean_buf[..]);
-    hot_cache_put(dec, dig, dec.flat_buf[..]);
+    hot_cache_put(dec, dig, parsed);
     return true;
 }
 
@@ -331,13 +320,12 @@ fn decide_eval_core(dec: DecideHandle&, tag: u8, prompt: const u8[:],
     let p2: u64 = if tag == TAG_SCORE { float_text::f64_to_bits(hi) } else { 0 };
     let dig, sfh = build_cache_key_full(dec, tag, p1, p2, dec.clean_buf[..]);
 
-    // 1. Worker-local BLAKE3 hot cache fast path (stores unwrapped flat JSON -> 0 heap allocs on hit!)
+    // 1. Worker-local BLAKE3 hot cache fast path (stores 32B POD ParsedFlat directly -> 0 JSON parse, 0 alloc on hit!)
     if dec.cfg.enable_cache {
         let cached, hit = hot_cache_get(dec, dig);
         if hit {
             dec.cache_hits += 1;
-            let parsed = parse_flat_tagged(cached, tag, n_choices, lo, hi);
-            return parsed, true, parsed.ok;
+            return cached, true, cached.ok;
         }
     }
     dec.cache_misses += 1;
@@ -364,7 +352,7 @@ fn decide_eval_core(dec: DecideHandle&, tag: u8, prompt: const u8[:],
     }
     http_client::cb_record_success(dec.cb);
     if dec.cfg.enable_cache {
-        hot_cache_put(dec, dig, dec.flat_buf[..]);
+        hot_cache_put(dec, dig, parsed);
     }
     return parsed, false, true;
 }

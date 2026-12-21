@@ -50,8 +50,8 @@ var sometimes_hit: u64 = 0;      // bit i set once sometimes predicate i held in
 var track_post_fault: bool = false;
 var action_is_fault: bool[>..] = [];
 var state_post_fault: u8[>..] = [];
-var pf_edge_src: i64[>..] = [];
-var pf_edge_dst: i64[>..] = [];
+var pf_edge_src: u32[>..] = [];
+var pf_edge_dst: u32[>..] = [];
 var sometimes_post_fault_hit: u64 = 0;
 var trace_mode = false;
 var trace_collect: i64[>..] = [];      // collected successor slot rows during trace v2
@@ -65,6 +65,9 @@ var exact_mode = false;                // --exact: 0-collision state comparison 
 var use_exact = false;                 // active exact mode (false when VIEW/SYMMETRY intentionally collapses states)
 var exact_collisions: i64 = 0;         // count of 32-bit hash-prefix collisions resolved via exact compare
 var exact_last_idx: i64 = -1;          // state index matched or inserted by exact_probe_or_add
+var exact_last_slot: i64 = -1;         // reserved empty slot when exact_probe_or_add(..., -2) misses (CP-124)
+var hunt_mode = false;                 // Stage 44A opt-in `--mode=hunt` best-first/beam frontier (fail-closed exit 13)
+var hunt_beam_width: i64 = 256;        // beam width per wave in `--mode=hunt`
 var is_worker = false;                 // true inside persistent level-BFS worker threads
 var por_mode = false;                  // --por: static read/write-set ample-set POR with C3 cycle proviso
 var por_saw_old = false;
@@ -402,23 +405,28 @@ fn fps_has(t: u64[:], fp: u64) -> bool {
     }
 }
 
+fn exact_ensure_cap(t: u64[>..<]&, count: i64&) {
+    if (count + 1) * 4 <= t.len * 3 { return; }
+    var old: u64[>..] = [];
+    for x in t { if x != 0 { old.push(x); } }
+    let n = if t.len == 0 { 1024 } else { t.len * 3 / 2 };
+    t.clear();
+    t.resize(n, 0);
+    for x in old {
+        var i = ((((x >> 32) * (n as! u64)) >> 32)) as! i64;
+        while t[i] != 0 { i += 1; if i == n { i = 0; } }
+        t[i] = x;
+    }
+}
+
 // Exact 0-collision seen-set table storing `(fp_top32 << 32) | (state_idx + 1)` in `t`,
 // comparing packed `row_words` in `sts` on every top-32 hash match.
-// When `new_idx < 0`, performs a read-only membership probe.
+// `new_idx == -1`: read-only probe; `new_idx == -2`: probe + reserve `exact_last_slot` (CP-124, 1 probe!);
+// `new_idx >= 0`: probe + insert immediately.
 fn exact_probe_or_add(t: u64[>..<]&, count: i64&, fp: u64, s: i64[:], new_idx: i64) -> bool {
-    if new_idx >= 0 && (count + 1) * 4 > t.len * 3 {
-        var old: u64[>..] = [];
-        for x in t { if x != 0 { old.push(x); } }
-        let n = if t.len == 0 { 1024 } else { t.len * 3 / 2 };
-        t.clear();
-        t.resize(n, 0);
-        for x in old {
-            var i = ((((x >> 32) * (n as! u64)) >> 32)) as! i64;
-            while t[i] != 0 { i += 1; if i == n { i = 0; } }
-            t[i] = x;
-        }
-    }
+    if new_idx >= 0 || new_idx == -2 { exact_ensure_cap(t, count); }
     exact_last_idx = -1;
+    exact_last_slot = -1;
     let n = t.len;
     if n == 0 { return false; }
     let fits = pack_fits(s);
@@ -432,6 +440,7 @@ fn exact_probe_or_add(t: u64[>..<]&, count: i64&, fp: u64, s: i64[:], new_idx: i
     loop {
         let e = t[i];
         if e == 0 {
+            exact_last_slot = i;
             if new_idx >= 0 {
                 assert(new_idx < 4294967294);
                 t[i] = hi_shifted | ((new_idx + 1) as! u64);
@@ -452,6 +461,76 @@ fn exact_probe_or_add(t: u64[>..<]&, count: i64&, fp: u64, s: i64[:], new_idx: i
         }
         i += 1;
         if i == n { i = 0; }
+    }
+}
+
+// Stage 44A (`CP-212`): 2-stage AMAC seen-table batch probe for `--exact` (overlaps `stab[slot]` + `sts[idx*rw]` DRAM misses!).
+var eb_packed: u32[>..] = [];
+
+fn exact_amac_probe_batch(t: const u64[:], n_b: i64, fps: const u64[:], packed: const u32[:],
+                          rw: i64, out_hit: bool[:], out_idx: i64[:]) {
+    let n = t.len;
+    if n == 0 || n_b <= 0 {
+        for bi in 0..n_b { out_hit[bi] = false; out_idx[bi] = -1; }
+        return;
+    }
+    var lane_st: u8[16] = [0; 16]; // 0 = PROBE_STAB, 1 = COMPARE_STS, 2 = DONE
+    var lane_slot: i64[16] = [0; 16];
+    var lane_idx: i64[16] = [-1; 16];
+    var lane_hi: u64[16] = [0; 16];
+    var active = n_b;
+    for bi in 0..n_b {
+        let hi = fps[bi] >> 32;
+        lane_hi[bi] = hi;
+        let sl = (((hi * (n as! u64)) >> 32)) as! i64;
+        lane_slot[bi] = sl;
+        out_hit[bi] = false;
+        out_idx[bi] = -1;
+        prefetch_read(t[sl], 2);
+    }
+    while active > 0 {
+        for bi in 0..n_b {
+            let st = lane_st[bi];
+            if st == 2 { continue; }
+            if st == 0 {
+                let sl = lane_slot[bi];
+                let e = t[sl];
+                if e == 0 {
+                    lane_st[bi] = 2;
+                    active -= 1;
+                } else if (e >> 32) == lane_hi[bi] {
+                    let idx = ((e & 4294967295) - 1) as! i64;
+                    lane_idx[bi] = idx;
+                    lane_st[bi] = 1;
+                    prefetch_read(sts[idx * rw], 2);
+                } else {
+                    var nsl = sl + 1;
+                    if nsl == n { nsl = 0; }
+                    lane_slot[bi] = nsl;
+                    prefetch_read(t[nsl], 2);
+                }
+            } else {
+                let idx = lane_idx[bi];
+                let sbase = idx * rw;
+                let pbase = bi * rw;
+                var eq = true;
+                for w in 0..rw {
+                    if sts[sbase + w] != packed[pbase + w] { eq = false; break; }
+                }
+                if eq {
+                    out_hit[bi] = true;
+                    out_idx[bi] = idx;
+                    lane_st[bi] = 2;
+                    active -= 1;
+                } else {
+                    var nsl = lane_slot[bi] + 1;
+                    if nsl == n { nsl = 0; }
+                    lane_slot[bi] = nsl;
+                    lane_st[bi] = 0;
+                    prefetch_read(t[nsl], 2);
+                }
+            }
+        }
     }
 }
 
@@ -555,27 +634,78 @@ recursive fn flush_emit_batch() {
     let save_act = cur_action_id;
     if eb_sav.len < nv { eb_sav.resize(nv, 0); }
     for v in 0..nv { eb_sav[v] = nxt[v]; }
-    for bi in 0..n_b {
-        if vio_kind != 0 { break; }
-        let fp = eb_fp[bi];
-        ord = eb_ord[bi];
-        cur_action_id = eb_act[bi];
-        let base = bi * nv;
-        for v in 0..nv { nxt[v] = eb_slots[base + v]; }
-        nxt_ver += 1;
-        let new_here = !fps_add(wseen, wseen_n, fp);
-        if new_here {
-            let d = failing_invariant();
-            if d >= 0 { record_violation(1, d, true); break; }
+    if use_exact && !is_worker {
+        // Stage 44A (`CP-212`): Batched AMAC probe overlapping `stab` & `sts` DRAM misses + single-pass direct commit!
+        var all_fit = true;
+        if eb_packed.len < n_b * row_words { eb_packed.resize(n_b * row_words, 0); }
+        for bi in 0..n_b {
+            let base = bi * nv;
+            for v in 0..nv { nxt[v] = eb_slots[base + v]; }
+            if !pack_fits(nxt) { all_fit = false; break; }
+            exact_cand.clear();
+            pack_state_to(nxt, exact_cand);
+            let pbase = bi * row_words;
+            for w in 0..row_words { eb_packed[pbase + w] = exact_cand[w]; }
         }
-        let dp = hook_prop();
-        if dp >= 0 { record_violation(2, dp, true); break; }
-        if new_here {
-            wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
-            wout.push((fp & 4294967295) as! u32);
-            wout.push((fp >> 32) as! u32);
-            for v in 0..nv { wout.push(nxt[v] as! u32); }
-            if coverage_mode { wout.push((if cur_action_id < 0 { 4294967295 } else { cur_action_id as! u32 })); }
+        var amac_hit: bool[16] = [false; 16];
+        var amac_idx: i64[16] = [-1; 16];
+        if all_fit {
+            exact_amac_probe_batch(stab[..], n_b, eb_fp[..], eb_packed[..], row_words, amac_hit[..], amac_idx[..]);
+        }
+        for bi in 0..n_b {
+            if vio_kind != 0 { break; }
+            let fp = eb_fp[bi];
+            ord = eb_ord[bi];
+            cur_action_id = eb_act[bi];
+            let base = bi * nv;
+            for v in 0..nv { nxt[v] = eb_slots[base + v]; }
+            nxt_ver += 1;
+            var new_here = false;
+            if all_fit && amac_hit[bi] {
+                new_here = false;
+            } else {
+                new_here = !exact_probe_or_add(stab, stab_n, fp, nxt, -2);
+            }
+            if new_here {
+                let d = failing_invariant();
+                if d >= 0 { record_violation(1, d, true); break; }
+            }
+            let dp = hook_prop();
+            if dp >= 0 { record_violation(2, dp, true); break; }
+            if new_here {
+                assert(nstates < 4294967294);
+                stab[exact_last_slot] = ((fp >> 32) << 32) | ((nstates + 1) as! u64);
+                stab_n += 1;
+                exact_last_idx = nstates;
+                if coverage_mode && cur_action_id >= 0 && cur_action_id < act_distinct.len { act_distinct[cur_action_id] += 1; }
+                pack_push(nxt);
+                parent.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+                nstates += 1;
+            }
+        }
+    } else {
+        for bi in 0..n_b {
+            if vio_kind != 0 { break; }
+            let fp = eb_fp[bi];
+            ord = eb_ord[bi];
+            cur_action_id = eb_act[bi];
+            let base = bi * nv;
+            for v in 0..nv { nxt[v] = eb_slots[base + v]; }
+            nxt_ver += 1;
+            let new_here = !fps_add(wseen, wseen_n, fp);
+            if new_here {
+                let d = failing_invariant();
+                if d >= 0 { record_violation(1, d, true); break; }
+            }
+            let dp = hook_prop();
+            if dp >= 0 { record_violation(2, dp, true); break; }
+            if new_here {
+                wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+                wout.push((fp & 4294967295) as! u32);
+                wout.push((fp >> 32) as! u32);
+                for v in 0..nv { wout.push(nxt[v] as! u32); }
+                if coverage_mode { wout.push((if cur_action_id < 0 { 4294967295 } else { cur_action_id as! u32 })); }
+            }
         }
     }
     ord = save_ord;
@@ -693,11 +823,18 @@ recursive fn emit() {
     }
     let rec_graph = live_need_graph();
     // shortcut: up to 15 sibling successors of the same state may increment `wgen` before a mid-batch violation breaks in `flush_emit_batch()`.
-    if !rec_graph && !use_exact && !initmode && !por_mode && !track_post_fault && wseen.len >= 4096 {
+    let can_batch_fp = !use_exact && wseen.len >= 4096;
+    let can_batch_ex = use_exact && !is_worker && stab.len >= 4096;
+    if !rec_graph && !initmode && !por_mode && !track_post_fault && (can_batch_fp || can_batch_ex) {
         let need_sl = EMIT_BATCH * nv;
         if eb_slots.len < need_sl { eb_slots.resize(need_sl, 0); }
-        let slot = ((((fp >> 32) * (wseen.len as! u64)) >> 32)) as! i64;
-        prefetch_read(wseen[slot], 2);
+        if can_batch_fp {
+            let slot = ((((fp >> 32) * (wseen.len as! u64)) >> 32)) as! i64;
+            prefetch_read(wseen[slot], 2);
+        } else {
+            let slot = ((((fp >> 32) * (stab.len as! u64)) >> 32)) as! i64;
+            prefetch_read(stab[slot], 2);
+        }
         let bi = eb_cnt;
         eb_fp[bi] = fp;
         eb_ord[bi] = ord;
@@ -709,8 +846,8 @@ recursive fn emit() {
         return;
     }
     if rec_graph && use_exact {
-        // Exact graph mode (single-threaded): resolve/insert immediately so e_dst holds exact state indices (0 collisions).
-        let seen = exact_probe_or_add(stab, stab_n, fp, nxt, -1);
+        // Exact graph mode (single-threaded): CP-124 single-probe reserve (`-2`) + O(1) commit!
+        let seen = exact_probe_or_add(stab, stab_n, fp, nxt, -2);
         var dst_idx = exact_last_idx;
         if !seen {
             let d = failing_invariant();
@@ -721,7 +858,10 @@ recursive fn emit() {
             if d >= 0 { record_violation(2, d, true); return; }
         }
         if !seen {
-            let _ = exact_probe_or_add(stab, stab_n, fp, nxt, nstates);
+            assert(nstates < 4294967294);
+            stab[exact_last_slot] = ((fp >> 32) << 32) | ((nstates + 1) as! u64);
+            stab_n += 1;
+            exact_last_idx = nstates;
             dst_idx = nstates;
             if coverage_mode && cur_action_id >= 0 && cur_action_id < act_distinct.len { act_distinct[cur_action_id] += 1; }
             s_fp.push(fp);
@@ -740,8 +880,8 @@ recursive fn emit() {
             nstates += 1;
         }
         if track_post_fault && cur_index >= 0 && dst_idx >= 0 {
-            pf_edge_src.push(cur_index);
-            pf_edge_dst.push(dst_idx);
+            pf_edge_src.push(cur_index as! u32);
+            pf_edge_dst.push(dst_idx as! u32);
             if cur_action_id >= 0 && cur_action_id < action_is_fault.len && action_is_fault[cur_action_id] &&
                dst_idx < state_post_fault.len {
                 state_post_fault[dst_idx] = 1;
@@ -763,8 +903,8 @@ recursive fn emit() {
         if !is_worker {
             new_here = !exact_probe_or_add(stab, stab_n, fp, nxt, -1);
             if track_post_fault && !new_here && cur_index >= 0 && exact_last_idx >= 0 {
-                pf_edge_src.push(cur_index);
-                pf_edge_dst.push(exact_last_idx);
+                pf_edge_src.push(cur_index as! u32);
+                pf_edge_dst.push(exact_last_idx as! u32);
                 if cur_action_id >= 0 && cur_action_id < action_is_fault.len && action_is_fault[cur_action_id] &&
                    exact_last_idx < state_post_fault.len {
                     state_post_fault[exact_last_idx] = 1;
@@ -1091,11 +1231,12 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         if use_exact {
             if exact_probe_or_add(stab, stab_n, fp, nxt, nstates) {
                 if track_post_fault && exact_last_idx >= 0 && exact_last_idx < state_post_fault.len {
+                    let par_i: i64 = par;
                     if par != 4294967295 {
-                        pf_edge_src.push(par as i64);
-                        pf_edge_dst.push(exact_last_idx);
+                        pf_edge_src.push(par);
+                        pf_edge_dst.push(exact_last_idx as! u32);
                     }
-                    let pf_old: u8 = if (par != 4294967295 && (par as i64) < state_post_fault.len && state_post_fault[par as i64] != 0) ||
+                    let pf_old: u8 = if (par != 4294967295 && par_i < state_post_fault.len && state_post_fault[par_i] != 0) ||
                                         (act_id >= 0 && act_id < action_is_fault.len && action_is_fault[act_id]) { 1 } else { 0 };
                     if pf_old != 0 { state_post_fault[exact_last_idx] = 1; }
                 }
@@ -1121,7 +1262,8 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         pack_push(nxt);
         parent.push(par);
         if track_post_fault {
-            let pf_new: u8 = if (par != 4294967295 && (par as i64) < state_post_fault.len && state_post_fault[par as i64] != 0) ||
+            let par_i: i64 = par;
+            let pf_new: u8 = if (par != 4294967295 && par_i < state_post_fault.len && state_post_fault[par_i] != 0) ||
                                 (act_id >= 0 && act_id < action_is_fault.len && action_is_fault[act_id]) { 1 } else { 0 };
             state_post_fault.push(pf_new);
         }
@@ -1994,6 +2136,175 @@ fn search(workers_asked: i64) {
         print("The depth of the complete state graph search is ", depth, ".");
         if use_exact { print("Exact state comparison: enabled (0 hash collisions missed, ", exact_collisions, " prefix collisions resolved)."); }
         if por_mode { print("Partial-order reduction: ", por_reduced_states, " state(s) reduced via ample sets."); }
+    } else if !suppress_pass_verdict {
+        emit_verdict_and_exit(true, "", "", 0);
+    }
+}
+
+// ---- Stage 44A: Isolated Opt-In `--mode=hunt` Best-First / Beam Bug-Hunting Frontier ----
+// Feeds exact `sts`/`parent` into `report_violation()` -> `trace_and_exit()` (0% false positives!),
+// enforces deterministic `(score DESC, fp ASC, order ASC)` tie-breaking, and ALWAYS fails CLOSED
+// with exit `13` (`tla/budget/exceeded`) when budget expires or any frontier state was pruned!
+struct HuntNode {
+    score: i64 = 0,
+    fp:    u64 = 0,
+    order: i64 = 0,
+    idx:   u32 = 0,
+    depth: u32 = 0,
+}
+
+pure inline fn hunt_better(a: HuntNode, b: HuntNode) -> bool {
+    if a.score != b.score { return a.score > b.score; }
+    if a.fp != b.fp { return a.fp < b.fp; }
+    return a.order < b.order;
+}
+
+fn hunt_sort_nodes(arr: HuntNode[:]) {
+    let n = arr.len;
+    if n <= 1 { return; }
+    var start = (n >> 1) - 1;
+    while start >= 0 {
+        var root = start;
+        while root * 2 + 1 < n {
+            var ch = root * 2 + 1;
+            if ch + 1 < n && hunt_better(arr[ch], arr[ch + 1]) { ch += 1; }
+            if hunt_better(arr[root], arr[ch]) {
+                let t = arr[root]; arr[root] = arr[ch]; arr[ch] = t;
+                root = ch;
+            } else { break; }
+        }
+        start -= 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let t = arr[end]; arr[end] = arr[0]; arr[0] = t;
+        var root: i64 = 0;
+        while root * 2 + 1 < end {
+            var ch = root * 2 + 1;
+            if ch + 1 < end && hunt_better(arr[ch], arr[ch + 1]) { ch += 1; }
+            if hunt_better(arr[root], arr[ch]) {
+                let t2 = arr[root]; arr[root] = arr[ch]; arr[ch] = t2;
+                root = ch;
+            } else { break; }
+        }
+        end -= 1;
+    }
+}
+
+fn search_hunt() {
+    let rec_graph = live_need_graph();
+    use_exact = exact_mode && !hook_has_view_or_sym();
+    live_dst_is_idx = rec_graph && use_exact;
+    if por_mode && rec_graph { por_mode = false; }
+    if coverage_mode {
+        let na = hook_nactions();
+        act_attempts.clear(); act_attempts.resize(na, 0);
+        act_firings.clear(); act_firings.resize(na, 0);
+        act_distinct.clear(); act_distinct.resize(na, 0);
+    }
+    wseen_all = false;
+    pack_init();
+    worker_ids.clear();
+    initmode = true;
+    cur_index = -1;
+    cur_action_id = -1;
+    hook_init();
+    initmode = false;
+    generated += wgen;
+    offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
+    report_violation();
+    drain(wout, 0, 9223372036854775807);
+    wout.clear();
+    t_init = clock();
+    n_init = nstates;
+
+    let eff_budget = if max_states_limit > 0 { max_states_limit } else { 50000 };
+    let beam = if hunt_beam_width > 0 { hunt_beam_width } else { 256 };
+    var frontier: HuntNode[>..] = [];
+    var order_seq: i64 = 0;
+    var prow: u32[>..] = [];
+    var crow: u32[>..] = [];
+    for s in 0..nstates {
+        crow.clear();
+        unpack_into(s, 1, crow);
+        var fp_v: u64 = 14695981039346656037;
+        for v in 0..nv { fp_v = (fp_v ^ crow[v]) * 1099511628211; }
+        frontier.push(HuntNode { score: 0, fp: fp_v, order: order_seq, idx: s as! u32, depth: 0 });
+        order_seq += 1;
+    }
+
+    var max_depth: i64 = 0;
+    var beam_pruned = false;
+    var next_front: HuntNode[>..] = [];
+    while frontier.len > 0 {
+        hunt_sort_nodes(frontier[..]);
+        var k_exp = frontier.len;
+        if k_exp > beam {
+            k_exp = beam;
+            beam_pruned = true;
+        }
+        next_front.clear();
+        for fi in 0..k_exp {
+            let nd = frontier[fi];
+            let s_idx: i64 = nd.idx;
+            let n_depth: i64 = (nd.depth as i64) + 1;
+            if n_depth > max_depth { max_depth = n_depth; }
+            let before_n = nstates;
+            let before_some = sometimes_hit;
+            wout.clear();
+            wgen = 0;
+            ubuf.clear();
+            unpack_into(s_idx, 1, ubuf);
+            prow.clear();
+            for v in 0..nv { prow.push(ubuf[v]); }
+            expand_job(s_idx, 1, ubuf[0..nv]);
+            generated += wgen;
+            offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
+            report_violation();
+            drain(wout, 0, 9223372036854775807);
+            wout.clear();
+            let some_bonus: i64 = if sometimes_hit != before_some { 1000 } else { 0 };
+            for ns in before_n..nstates {
+                crow.clear();
+                unpack_into(ns, 1, crow);
+                var diff_slots: i64 = 0;
+                var val_sum: i64 = 0;
+                var fp_v: u64 = 14695981039346656037;
+                for v in 0..nv {
+                    let cv: i64 = crow[v];
+                    if cv != prow[v] { diff_slots += 1; }
+                    val_sum += cv & 0xFFFF;
+                    fp_v = (fp_v ^ (cv as! u64)) * 1099511628211;
+                }
+                let sc = some_bonus + n_depth * 16 + diff_slots * 8 + val_sum;
+                next_front.push(HuntNode {
+                    score: sc, fp: fp_v, order: order_seq,
+                    idx: ns as! u32, depth: n_depth as! u32,
+                });
+                order_seq += 1;
+            }
+            if nstates >= eff_budget {
+                final_depth = max_depth;
+                let msg = str("Hunt mode budget exceeded (INCONCLUSIVE): ", nstates, " >= ", eff_budget);
+                if output_format == 0 { print(msg); }
+                emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
+            }
+        }
+        frontier.clear();
+        for x in next_front { frontier.push(x); }
+    }
+    final_depth = max_depth;
+    if beam_pruned {
+        let msg = str("Hunt mode beam pruned (INCONCLUSIVE): beam=", beam, ", explored=", nstates, " states");
+        if output_format == 0 { print(msg); }
+        emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
+    }
+    if rec_graph { live_check(); }
+    check_post_search();
+    t_end = clock();
+    if output_format == 0 {
+        print("Model checking completed (hunt exhausted full graph). No error has been found.");
+        print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
     } else if !suppress_pass_verdict {
         emit_verdict_and_exit(true, "", "", 0);
     }

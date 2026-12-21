@@ -7,7 +7,7 @@ description: >-
   prominent forks, running multi-round `/ponytails` + semantic compression
   audits, benchmarking (dragrace, compiler, TLA+, SIMD, GPU), or updating docs
   and PR #1 in this repository.
-version: "2026-12-21.2"
+version: "2026-12-21.3"
 ---
 
 # Gfork Development Playbook
@@ -136,3 +136,5 @@ All of the following must pass before committing:
 - **Zero-Warning & Phase-Start Discipline**: Always fetch `origin/master` (`git log fork..origin/master`), re-read the top rules of `docs/design/future_plan_phases37_plus.md` + `docs/design/correction_plan.md`, and run `goose check` for 0 warnings before Round-1 review.
 - **Taint & Proof-Cache Soundness**: In `#secret` taint, only skip whole-struct taint on statically `#secret` fields and whole-var `Is<Ident>(lval)` copies (never field-projected lvals or non-`#secret` writes/inits); never reuse graph proof caches across flow/fact mutations without an explicit snapshot/epoch check.
 - **Read-Only Parallel Workers**: Parallel compiler/Z3 workers MUST stay 100% read-only on shared AST (`pending_*` / local result sets merged deterministically on the main thread after `join`).
+- **Comptime-Pure Packages & `#gpu::kernel`**: Any `#insert #run` inside a package imported under `--comptime-pure` MUST avoid non-pure `&`-ref helpers (build output in local `var out` or `pure fn`); never pass `--no-z3` on files importing `#gpu::kernel` (`abortfree` needs Z3!).
+- **Isolated Mutant Gates & Uncoupled Guards**: In `Workspace: "share"` mutant gates, always set `GOOSE_STDLIB="$PWD/stdlib"` + `GOOSE_BIN` so child processes test mutated stdlib/packages; uncouple interacting fail-closed guards (e.g., budget-cap vs beam-prune, exact SAVI `n=9` boundary, non-extern stdlib wrappers for `sandbox_policy`).

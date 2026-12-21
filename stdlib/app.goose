@@ -82,10 +82,29 @@ fn find_pkg_dir_for_plugin(pool: const u8[:], fns: const DeclFn[:], p: const Plu
     return false;
 }
 
+const SANDBOX_DEFAULT_ALLOWED: i64 = EF_ALLOC | EF_BLOCKING | EF_ABORT | EF_AS_NARROW | EF_IMPURE | EF_SUSPEND | EF_DEBUG;
+
+// Roc-style declarative sandbox plugin preset (zero-FFI compile-time Axiom A3 check over `effects<F>()`).
+pure fn sandbox_plugin() -> Plugin = Plugin {
+    name: "sandbox",
+    import_mod: "checks",
+    check_call: "checks::sandbox_policy()",
+}
+
+// Standalone `#insert #run app::sandbox_policy(allowed_effects, file_substr);` directive.
+fn sandbox_policy(allowed_effects: i64 = SANDBOX_DEFAULT_ALLOWED, file_substr: const u8[:] = "") {
+    var out: u8[>..] = [];
+    format(out, "#import checks;\n#check #run checks::sandbox_policy(", allowed_effects, ", \"");
+    ct_escape_quoted(file_substr, out);
+    out.append("\");\n");
+    emit(out);
+}
+
 // Emits deduplicated plugin `#import`s, 2-phase whole-program directives (`produce` before `assemble`),
 // Stage-2 `#check #run` checks, `APP_BUILD_MODE` / `APP_TOPOLOGY` constants (supporting all 9 compiler
 // `BUILD_MODE` values), and `app_start()` dispatching across `run` | `test` | `sim` | `tla` | `verify`.
-fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[:] = "fused") {
+fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[:] = "fused",
+        sandbox: bool = false, sandbox_allowed: i64 = SANDBOX_DEFAULT_ALLOWED) {
     assert(mode == "run" || mode == "build" || mode == "check" || mode == "test" ||
            mode == "sim" || mode == "tla" || mode == "verify" || mode == "bench" || mode == "doc");
     assert(topology == "fused" || topology == "service" || topology == "worker" || topology == "learner");
@@ -149,6 +168,14 @@ fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[
     for p in plugins {
         let c = trim_call(p.check_call);
         if c.len > 0 { format(out, "#check #run ", c, ";\n"); }
+    }
+    if sandbox {
+        var has_checks = false;
+        for m in seen_mods {
+            if m == "checks" { has_checks = true; break; }
+        }
+        if !has_checks { out.append("#import checks;\n"); }
+        format(out, "#check #run checks::sandbox_policy(", sandbox_allowed, ");\n");
     }
     out.append("const APP_BUILD_MODE: const u8[:] = \"");
     ct_escape_quoted(mode, out);

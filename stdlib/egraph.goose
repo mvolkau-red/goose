@@ -285,41 +285,27 @@ fn sched_record_hit(sc: BackoffScheduler&, rule_id: i64) {
 }
 
 // Builds a dense O(N) CSR index mapping each canonical e-class `c` to its member e-node IDs
-// in `0..n_init`, eliminating all 4 O(N^2) inner scans in `saturate_step`!
+// in `0..n_init`, eliminating all 4 O(N^2) inner scans & zero extra data copies (`CP-117`)!
 fn build_class_csr(g: EGraph&, n_init: i64, out_csr: csr::CsrSlice<u32>&) {
     let nc = g.parent.len;
     var counts: u32[>..] = [];
     counts.resize(nc, 0);
     for j in 0..n_init {
-        let r = find(g, g.node_cls[j]) as i64;
-        if r >= 0 && r < nc { counts[r] += 1; }
+        let r = find(g, g.node_cls[j]);
+        g.node_cls[j] = r;
+        let ri = r as i64;
+        if ri >= 0 && ri < nc { counts[ri] += 1; }
     }
-    var offs: u32[>..] = [];
-    offs.resize(nc + 1, 0);
-    var acc: u32 = 0;
-    for c in 0..nc {
-        offs[c] = acc;
-        acc += counts[c];
-    }
-    offs[nc] = acc;
     var write_pos: u32[>..] = [];
     write_pos.resize(nc, 0);
-    for c in 0..nc { write_pos[c] = offs[c]; }
-    var data: u32[>..] = [];
-    data.resize(acc as i64, 0);
+    csr::slice_init_scatter<u32>(out_csr, counts[..], write_pos[..], 0);
     for j in 0..n_init {
-        let r = find(g, g.node_cls[j]) as i64;
-        if r >= 0 && r < nc {
-            let p = write_pos[r] as i64;
-            data[p] = j as! u32;
-            write_pos[r] += 1;
+        let ri = g.node_cls[j] as i64;
+        if ri >= 0 && ri < nc {
+            let p = write_pos[ri] as i64;
+            out_csr.data[p] = j as! u32;
+            write_pos[ri] += 1;
         }
-    }
-    csr::slice_clear(out_csr);
-    for c in 0..nc {
-        let lo = offs[c] as i64;
-        let hi = offs[c + 1] as i64;
-        let _ = csr::slice_push(out_csr, data[lo..hi]);
     }
 }
 

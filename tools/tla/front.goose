@@ -79,55 +79,48 @@ let T_SUPSETEQ = 67; // \supseteq
 
 fn is_id_char(c: u8) -> bool { ascii::is_alpha(c) || ascii::is_digit(c) || c == '_' }
 
-// Stage 42A: `.rodata` PtrHash tables (`UNI_OP_*`, `ASC_OP_*`, `BI_OP_*`, `ptr_fnv1a`, `ptr_slot`)
-// are generated at comptime in acyclic `pcal.goose`.
-
-// Unicode operators (UTF-8) via O(1) `.rodata` PtrHash (3-byte first, then 2-byte).
+// Stage 44A (`CP-133`): SWAR / PtrHash dispatchers generated in `pcal.goose` via `comptime::emit_static_dispatch`.
 fn uni_kind(i: i64) -> i64, i64 {
     if i + 3 <= src.len {
-        let s3 = src[i..i + 3];
-        let h = ptr_fnv1a(s3);
-        let sl = ptr_slot(h, UNI_OP_PILOT[(h & 31) as i64]);
-        if UNI_OP_V1[sl] >= 0 && UNI_OP_KEY[sl] == s3 { return UNI_OP_V1[sl], UNI_OP_V2[sl]; }
+        let idx = uni_op_idx(src[i..i + 3]);
+        if idx >= 0 { return UNI_OP_V1[idx], UNI_OP_V2[idx]; }
     }
     if i + 2 <= src.len {
-        let s2 = src[i..i + 2];
-        let h = ptr_fnv1a(s2);
-        let sl = ptr_slot(h, UNI_OP_PILOT[(h & 31) as i64]);
-        if UNI_OP_V1[sl] >= 0 && UNI_OP_KEY[sl] == s2 { return UNI_OP_V1[sl], UNI_OP_V2[sl]; }
+        let idx = uni_op_idx(src[i..i + 2]);
+        if idx >= 0 { return UNI_OP_V1[idx], UNI_OP_V2[idx]; }
     }
     return -1, 0;
 }
 
-// ASCII operators via O(1) `.rodata` PtrHash (3-byte first, then 2-byte, then 1-byte match).
+// ASCII operators: 1-byte-only fast-path `match` FIRST (`CP-133`), then SWAR 3B/2B only on prefix-ambiguous chars!
 fn ascii_kind(i: i64) -> i64, i64 {
+    let c = src[i];
+    let k1 = match c {
+        '#' => T_NEQ, '+' => T_PLUS, '*' => T_STAR, '%' => T_PERCENT, '^' => T_POW,
+        ',' => T_COMMA, ')' => T_RP, ']' => T_RB, '{' => T_LC, '}' => T_RC,
+        '\'' => T_PRIME, '!' => T_BANG,
+        _ => -1,
+    };
+    if k1 >= 0 { return k1, 1; }
     if i + 3 <= src.len {
-        let s3 = src[i..i + 3];
-        let h = ptr_fnv1a(s3);
-        let sl = ptr_slot(h, ASC_OP_PILOT[(h & 31) as i64]);
-        if ASC_OP_V1[sl] >= 0 && ASC_OP_KEY[sl] == s3 { return ASC_OP_V1[sl], ASC_OP_V2[sl]; }
+        let idx = asc_op_idx(src[i..i + 3]);
+        if idx >= 0 { return ASC_OP_V1[idx], ASC_OP_V2[idx]; }
     }
     if i + 2 <= src.len {
-        let s2 = src[i..i + 2];
-        let h = ptr_fnv1a(s2);
-        let sl = ptr_slot(h, ASC_OP_PILOT[(h & 31) as i64]);
-        if ASC_OP_V1[sl] >= 0 && ASC_OP_KEY[sl] == s2 { return ASC_OP_V1[sl], ASC_OP_V2[sl]; }
+        let idx = asc_op_idx(src[i..i + 2]);
+        if idx >= 0 { return ASC_OP_V1[idx], ASC_OP_V2[idx]; }
     }
-    let c = src[i];
     let k = match c {
-        '~' => T_NOT, '#' => T_NEQ, '=' => T_EQ, '<' => T_LT, '>' => T_GT,
-        '+' => T_PLUS, '-' => T_MINUS, '*' => T_STAR, '%' => T_PERCENT, '^' => T_POW, '.' => T_DOT, ',' => T_COMMA,
-        ':' => T_COLON, '(' => T_LP, ')' => T_RP, '[' => T_LB, ']' => T_RB,
-        '{' => T_LC, '}' => T_RC, '\'' => T_PRIME, '!' => T_BANG, '@' => T_AT,
+        '~' => T_NOT, '=' => T_EQ, '<' => T_LT, '>' => T_GT, '-' => T_MINUS,
+        '.' => T_DOT, ':' => T_COLON, '(' => T_LP, '[' => T_LB, '@' => T_AT,
         _ => -1,
     };
     return k, 1;
 }
 
 fn builtin_lookup(s: const u8[:]) -> i64, i64 {
-    let h = ptr_fnv1a(s);
-    let sl = ptr_slot(h, BI_OP_PILOT[(h & 31) as i64]);
-    if BI_OP_V1[sl] >= 0 && BI_OP_KEY[sl] == s { return BI_OP_V1[sl], BI_OP_V2[sl]; }
+    let idx = bi_op_idx(s);
+    if idx >= 0 { return idx, BI_OP_V2[idx]; }
     return -1, 0;
 }
 
@@ -450,20 +443,8 @@ fn lex(from: i64) {
             var j = i + 1;
             while j < src.len && ascii::is_alpha(src[j]) { j += 1; }
             let w = src[i + 1..j];
-            let k = if w == "in" { T_IN } else if w == "notin" { T_NOTIN }
-                else if w == "cup" || w == "union" { T_CUP } else if w == "cap" || w == "intersect" { T_CAP }
-                else if w == "subseteq" { T_SUBEQ }
-                else if w == "subset" { T_PSUBSET } else if w == "supset" { T_PSUPSET } else if w == "supseteq" { T_SUPSETEQ }
-                else if w == "land" { T_AND } else if w == "lor" { T_OR }
-                else if w == "lnot" || w == "neg" { T_NOT }
-                else if w == "leq" || w == "le" { T_LE } else if w == "geq" || w == "ge" { T_GE }
-                else if w == "neq" { T_NEQ } else if w == "equiv" { T_EQUIV }
-                else if w == "E" { T_EXISTS } else if w == "A" { T_FORALL }
-                else if w == "X" || w == "times" { T_TIMES }
-                else if w == "div" { T_DIV }
-                else if w == "oplus" { T_BAGADD } else if w == "ominus" { T_BAGSUB }
-                else if w == "sqsubseteq" { T_SQSUBEQ }
-                else if w == "o" || w == "circ" { T_CIRC } else { -1 };
+            let bidx = bs_op_idx(w);
+            let k: i64 = if bidx >= 0 { BS_OP_V1[bidx] } else { -1 };
             if k >= 0 { toks.push(Tok { k: k, line: line, col: col, a: i, b: j }); i = j; continue; }
             toks.push(Tok { k: T_SETMINUS, line: line, col: col, a: i, b: i + 1 });
             i += 1;

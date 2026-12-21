@@ -21,7 +21,7 @@ Most day-to-day engineering and CI workflows only need a handful of defaults (**
 | **CI verification gate** | `goose check --verdict=full --format=sarif --audit-policy policy.txt file.goose` | Single exit-code `VerdictManifest` gate: Z3 contracts, `@law`/`@monoid`, BCE Farkas claims, GPU abortfree, mutation audit, FFI/trusted audit policy, `spec_lock_blake3`, SARIF 2.1.0 output. |
 | **Deterministic simulation** | `goose sim --seed 1 --steps 1000 --verify-tla Spec.tla file.goose` | Seeded PRNG + virtual clock (`stdlib/sim.goose`), `@expect`/`@sometimes`/monitors, `--check-coverage` ON by default (`--no-coverage` opt-out), JSONL trace checked against TLA+. |
 | **Benchmarks & Roofline** | `goose bench [--alloc\|--deterministic\|--gpu\|--filter P\|--baseline F] file.goose` | Cached (`bench1` CAS) `--release --cpu=native` `#bench` runner with `gfork.profile.v1` JSONL, 7-class Roofline triage, & static `#bench(zero_alloc = true)` enforcement. |
-| **TLA+ verification & PR audit** | `goose tla check Spec` / `goose tla audit Spec` | Adaptive 4-tier pipeline (`--workers auto`, bare stem + sibling `.cfg` resolution) or `<1 s` behavioral PR audit (`--deep`, `--base`, `--faults`, `--unfair`, `--trace`, `shrink`). |
+| **TLA+ verification & PR audit** | `goose tla check --adaptive Spec` / `goose tla audit Spec` | Adaptive 4-tier pipeline (`--adaptive`, `--workers auto`, bare stem + sibling `.cfg` resolution; bare `check` runs Tier-1 `tlc` until `CP-153`) or `<1 s` behavioral PR audit (`--deep`, `--base`, `--faults`, `--unfair`, `--fail-on warn`, `--trace`, `shrink`). |
 | **Build script runner** | `goose do [step]` | Runs cached `./build.goose` with forwarded step arguments. |
 
 ---

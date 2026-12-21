@@ -232,10 +232,11 @@ fn main() {
                 str("luts=", luts_ok, " swar=", swar_ok, " kh=", kh_ok, " disp=", disp_ok, " err=", rc_disp.err[..]));
 
     // -------------------------------------------------------------------------
-    // Test 5: Stage 30C — Comptime-baked `json::write_obj` & SQLite `StmtSet` (`reg_stmt`/`get_stmt`)
+    // Test 5: Stage 30C — Comptime-baked `json::encode` & SQLite `StmtSet` (`reg_stmt`/`get_stmt`)
     // -------------------------------------------------------------------------
     var jout: u8[>..] = [];
-    json::write_obj(jout, .{ id: 42, slug: "hello-world", ok: true });
+    let jrec = .{ id: 42, slug: "hello-world", ok: true };
+    json::encode(jout, jrec);
     let json_ok = jout[..] == "{\"id\":42,\"slug\":\"hello-world\",\"ok\":true}";
     let db = sqlite::open(":memory:");
     let _ = sqlite::exec(db, "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT) STRICT;");

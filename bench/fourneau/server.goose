@@ -91,5 +91,5 @@ $for i in 0..96 {
     _ = r.hash_password("s3cr3t!", "salt42", 4); let tok = r.jwt_sign("{\"sub\":\"bench@fourneau.dev\"}", JWT_SECRET)
     let lsn = conduit_kv::record_session(tok)
     r.set_gfork_lsn(lsn)
-    r.json(201) { out => out.append("{\"user\":"); json::write_obj(out, .{ email: "bench@fourneau.dev", token: tok }); out.push('}') }
+    r.json(201) { out => out.append("{\"user\":"); let u = .{ email: "bench@fourneau.dev", token: tok }; json::encode(out, u); out.push('}') }
 }

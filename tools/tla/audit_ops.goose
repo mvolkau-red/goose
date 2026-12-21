@@ -739,52 +739,55 @@ fn run_fast_audit_json() {
     var post_fault_states: i64 = 0;
     let pf_untracked_sym = has_fault_actions && !use_exact;
     if has_fault_actions && !pf_untracked_sym && state_post_fault.len > 0 {
-        // O(V + E) CSR BFS propagation of post-fault reachability across tree (`parent`) and cross/back (`pf_edge_*`) edges.
+        // O(V + E) CSR BFS propagation of post-fault reachability across tree (`parent`) and cross/back (`pf_edge_*`) edges (`CP-212`: u32 IDs!).
         let nv_pf = state_post_fault.len;
-        var deg: i64[>..] = [];
+        var deg: u32[>..] = [];
         deg.resize(nv_pf + 1, 0);
         for s in 0..nv_pf {
             let p = parent[s];
-            if p != 4294967295 && (p as i64) < nv_pf { deg[(p as i64) + 1] += 1; }
+            let pi: i64 = p;
+            if p != 4294967295 && pi < nv_pf { deg[pi + 1] += 1; }
         }
         for ei in 0..pf_edge_src.len {
-            let u = pf_edge_src[ei];
-            let v = pf_edge_dst[ei];
-            if u >= 0 && u < nv_pf && v >= 0 && v < nv_pf { deg[u + 1] += 1; }
+            let u: i64 = pf_edge_src[ei];
+            let v: i64 = pf_edge_dst[ei];
+            if u < nv_pf && v < nv_pf { deg[u + 1] += 1; }
         }
         for s in 0..nv_pf { deg[s + 1] += deg[s]; }
-        var cur_off: i64[>..] = [];
+        var cur_off: u32[>..] = [];
         cur_off.resize(nv_pf, 0);
         for s in 0..nv_pf { cur_off[s] = deg[s]; }
-        var adj: i64[>..] = [];
-        adj.resize(deg[nv_pf], 0);
+        var adj: u32[>..] = [];
+        adj.resize(deg[nv_pf] as i64, 0);
         for s in 0..nv_pf {
             let p = parent[s];
-            if p != 4294967295 && (p as i64) < nv_pf {
-                let pu = p as i64;
-                adj[cur_off[pu]] = s;
-                cur_off[pu] += 1;
+            let pi: i64 = p;
+            if p != 4294967295 && pi < nv_pf {
+                adj[cur_off[pi] as i64] = s as! u32;
+                cur_off[pi] += 1;
             }
         }
         for ei in 0..pf_edge_src.len {
-            let u = pf_edge_src[ei];
-            let v = pf_edge_dst[ei];
-            if u >= 0 && u < nv_pf && v >= 0 && v < nv_pf {
-                adj[cur_off[u]] = v;
+            let u: i64 = pf_edge_src[ei];
+            let v: i64 = pf_edge_dst[ei];
+            if u < nv_pf && v < nv_pf {
+                adj[cur_off[u] as i64] = v as! u32;
                 cur_off[u] += 1;
             }
         }
-        var q: i64[>..] = [];
-        for s in 0..nv_pf { if state_post_fault[s] != 0 { q.push(s); } }
+        var q: u32[>..] = [];
+        for s in 0..nv_pf { if state_post_fault[s] != 0 { q.push(s as! u32); } }
         var qh: i64 = 0;
         while qh < q.len {
-            let u = q[qh];
+            let u: i64 = q[qh];
             qh += 1;
-            for ei in deg[u]..deg[u + 1] {
-                let v = adj[ei];
+            let e_lo: i64 = deg[u];
+            let e_hi: i64 = deg[u + 1];
+            for ei in e_lo..e_hi {
+                let v: i64 = adj[ei];
                 if state_post_fault[v] == 0 {
                     state_post_fault[v] = 1;
-                    q.push(v);
+                    q.push(v as! u32);
                 }
             }
         }

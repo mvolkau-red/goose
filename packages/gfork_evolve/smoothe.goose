@@ -13,7 +13,7 @@ struct SmoothEGrad {
     converged: bool    = false,
 }
 
-// Convert `egraph::CostModel` -> dense `f64[21]` cost vector for differentiable `SmoothE`.
+// Convert `egraph::CostModel` -> dense `f64[23]` cost vector for differentiable `SmoothE`.
 fn cost_model_to_vec(cm: const egraph::CostModel&, out: f64[:]) {
     assert(out.len >= NUM_EGRAPH_OPS);
     for op in 0..NUM_EGRAPH_OPS {
@@ -37,7 +37,7 @@ pure fn safe_finite(x: f64, fallback: f64) -> f64 {
     return if is_finite_f64(x) { x } else { fallback };
 }
 
-// Project calibrated `f64[21]` costs back into an integer `egraph::CostModel` (strictly >= 1).
+// Project calibrated `f64[23]` costs back into an integer `egraph::CostModel` (strictly >= 1).
 pure fn vec_to_cost_model(v: const f64[:], base: const egraph::CostModel&) -> egraph::CostModel {
     var cm = base;
     if v.len < NUM_EGRAPH_OPS { return cm; }
@@ -115,8 +115,10 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
 
     var c_cur: f64[>..] = [];
     var c_nxt: f64[>..] = [];
+    var enode_cost: f64[>..] = [];
     c_cur.resize(nc, 1.0e9);
     c_nxt.resize(nc, 1.0e9);
+    enode_cost.resize(nn, 1.0e18);
 
     var fwd_converged = false;
     for _ in 0..iters {
@@ -127,15 +129,17 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
             if row.len <= 0 { continue; }
             var min_e: f64 = 1.0e30;
             for ni_u in row {
-                let e = eval_enode_cost(g, g.nodes[ni_u as i64], k, op_costs, has_scan[..], c_cur[..]);
+                let ni = ni_u as i64;
+                let e = eval_enode_cost(g, g.nodes[ni], k, op_costs, has_scan[..], c_cur[..]);
                 if !is_finite_f64(e) { any_bad = true; break; }
+                enode_cost[ni] = e;
                 if e < min_e { min_e = e; }
             }
             if any_bad { break; }
             if min_e >= 1.0e17 { c_nxt[k] = 1.0e9; continue; }
             var sum_w: f64 = 0.0;
             for ni_u in row {
-                let e = eval_enode_cost(g, g.nodes[ni_u as i64], k, op_costs, has_scan[..], c_cur[..]);
+                let e = enode_cost[ni_u as i64];
                 if e < 1.0e17 {
                     let arg = -beta * (e - min_e);
                     if arg > -700.0 && arg <= 0.0 { sum_w += exp(arg); }
@@ -155,7 +159,7 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
     if !fwd_converged || !is_finite_f64(c_cur[root]) || c_cur[root] >= 1.0e8 { return res; }
     res.soft_cost = c_cur[root];
 
-    // Precompute converged per-node softmax weights `w[ni]` inside each class `k`.
+    // Precompute converged per-node softmax weights `w[ni]` inside each class `k` (1 eval per node via `enode_cost`).
     var node_w: f64[>..] = [];
     node_w.resize(nn, 0.0);
     for k in 0..nc {
@@ -163,14 +167,16 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
         if row.len <= 0 || c_cur[k] >= 1.0e8 { continue; }
         var min_e: f64 = 1.0e30;
         for ni_u in row {
-            let e = eval_enode_cost(g, g.nodes[ni_u as i64], k, op_costs, has_scan[..], c_cur[..]);
+            let ni = ni_u as i64;
+            let e = eval_enode_cost(g, g.nodes[ni], k, op_costs, has_scan[..], c_cur[..]);
+            enode_cost[ni] = e;
             if e < min_e { min_e = e; }
         }
         if min_e >= 1.0e17 { continue; }
         var sum_w: f64 = 0.0;
         for ni_u in row {
             let ni = ni_u as i64;
-            let e = eval_enode_cost(g, g.nodes[ni], k, op_costs, has_scan[..], c_cur[..]);
+            let e = enode_cost[ni];
             var wj: f64 = 0.0;
             if e < 1.0e17 {
                 let arg = -beta * (e - min_e);

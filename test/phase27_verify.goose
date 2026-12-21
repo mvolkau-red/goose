@@ -133,7 +133,7 @@ fn main() {
                 ng == 46 && ceq == 12,
                 str("acc=", acc, " ng=", ng, " ceq=", ceq, " tv=", tv))
 
-    // 2. 27B.1: #html $do { ... } + extensible html_append hook + json::write_obj + sqlite::exec_ok/tx
+    // 2. 27B.1: #html $do { ... } + extensible html_append hook + json::encode + sqlite::exec_ok/tx
     var w: u8[>..] = []
     #html"""
 <div>
@@ -143,7 +143,8 @@ $for i in 0..3 {
 }</div>
 """
     var jo: u8[>..] = []
-    json::write_obj(jo, Pt { x: 11, y: 22, z: 33 })
+    let pt = Pt { x: 11, y: 22, z: 33 }
+    json::encode(jo, pt)
     let db = sqlite::open(":memory:")
     assert(db != 0)
     sqlite::exec_ok(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT) STRICT;")

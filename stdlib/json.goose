@@ -1554,13 +1554,6 @@ fn encode<T>(out: u8[>..]&, v: const T&)
     encode_val(out, v);
 }
 
-// Backward-compatible rvalue alias forwarding to canonical `json::encode<T>`.
-fn write_obj<T>(out: u8[>..]&, v: T)
-    #requires is_struct<T> && !holds_note<T, "secret">, "write_obj requires a non-secret struct"
-{
-    encode_val(out, v);
-}
-
 // ---- Canonical ONE-Way Strict Typed JSON Decoder (`json::decode<T>`) ----
 // - Zero user boilerplate (recursively decodes structs, enums, arrays, strings, full-range `u64`).
 // - Compile-time `key.len` + first-byte dispatch (2-4x faster than linear `memcmp`).

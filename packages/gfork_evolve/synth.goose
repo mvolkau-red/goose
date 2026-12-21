@@ -7,64 +7,20 @@
 //   <leaf pure-Goose implementation lines>
 //   @end
 namespace gfork_evolve;
+import blake3;
 
-pure fn synth_rotl64(x: u64, k: u64) -> u64 {
-    return (x << k) | (x >> (64 - k));
+// Stage 44A (`CP-014a`): Unified onto canonical `blake3::hash_pure` (100% `--comptime-pure --comptime-strict` safe!).
+pure fn synth_hash256(data: const u8[:]) -> u8[32] {
+    return blake3::hash_pure(data);
 }
 
-// 100% `pure fn` 256-bit ARX sponge with domain-separated `10*` padding (`0x80` delimiter + length in capacity lane `s3`,
-// NEVER mixed into rate lane `s0` before absorption -> zero trivial collisions!). Passes `--comptime-pure --comptime-strict`!
-pure fn synth_hash256(data: const u8[:]) -> u64[4] {
-    var s0: u64 = 0x6A09E667F3BCC908;
-    var s1: u64 = 0xBB67AE8584CAA73B;
-    var s2: u64 = 0x3C6EF372FE94F82B;
-    var s3: u64 = 0xA54FF53A5F1D36F1 ^ (data.len as! u64);
-    let n = data.len;
-    var i: i64 = 0;
-    while i <= n {
-        var lane: u64 = 0;
-        var b: i64 = 0;
-        while b < 8 {
-            let pos = i + b;
-            let byte_v: u64 = if pos < n {
-                data[pos]
-            } else if pos == n {
-                0x80 // `10*` pad delimiter bit
-            } else {
-                0
-            };
-            lane |= byte_v << ((b * 8) as! u64);
-            b += 1;
-        }
-        s0 ^= lane;
-        for _ in 0..4 {
-            s0 += s1; s1 = synth_rotl64(s1, 13) ^ s0; s0 = synth_rotl64(s0, 32);
-            s2 += s3; s3 = synth_rotl64(s3, 16) ^ s2;
-            s0 += s3; s3 = synth_rotl64(s3, 21) ^ s0;
-            s2 += s1; s1 = synth_rotl64(s1, 17) ^ s2; s2 = synth_rotl64(s2, 32);
-        }
-        if i + 8 > n { break; }
-        i += 8;
-    }
-    s2 ^= 0xFF ^ (n as! u64);
-    for _ in 0..8 {
-        s0 += s1; s1 = synth_rotl64(s1, 13) ^ s0; s0 = synth_rotl64(s0, 32);
-        s2 += s3; s3 = synth_rotl64(s3, 16) ^ s2;
-        s0 += s3; s3 = synth_rotl64(s3, 21) ^ s0;
-        s2 += s1; s1 = synth_rotl64(s1, 17) ^ s2; s2 = synth_rotl64(s2, 32);
-    }
-    return [s0, s1, s2, s3];
-}
-
-pure fn synth_hash256_to_hex(h: u64[4]) -> u8[64] {
+pure fn synth_hash256_to_hex(h: u8[32]) -> u8[64] {
     let hex_ch: const u8[:] = "0123456789abcdef";
     var out: u8[64] = [0; 64];
-    for w in 0..4 {
-        let v = h[w];
-        for n in 0..16 {
-            let nib = ((v >> (((15 - n) * 4) as! u64)) & 15) as i64;
-            out[w * 16 + n] = hex_ch[nib];
-        }
+    for i in 0..32 {
+        let b = h[i];
+        out[i * 2]     = hex_ch[(b >> 4) as i64];
+        out[i * 2 + 1] = hex_ch[(b & 15) as i64];
     }
     return out;
 }
@@ -323,7 +279,7 @@ pure fn synth_body_has_reserved_line(norm: const u8[:]) -> bool {
     return false;
 }
 
-pure fn synth_digest_eq_hex(dig: u64[4], hex64: const u8[:]) -> bool {
+pure fn synth_digest_eq_hex(dig: u8[32], hex64: const u8[:]) -> bool {
     let want = synth_hash256_to_hex(dig);
     return synth_bytes_eq(want[..], hex64);
 }

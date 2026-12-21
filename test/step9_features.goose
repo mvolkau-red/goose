@@ -73,10 +73,10 @@ let rz2 = sh"${exe} check -O0 --contracts-report ${bad_c}".run();
 test::check(tr, "step9_z3_flags_non_inductive_kept",
             rz2.code == 0 && find(str(rz2.out[..], rz2.err[..])[..], "kept (not proved)") >= 0);
 
-// 4. Inline `#check #tla"""..."""` + per-handler Z3 refinement
+// 4. Inline `#check #run tla::check_inline(...)` + per-handler Z3 refinement (CP-149: canonical verbatim TLA+)
 let tla_ok = fs::join(tmp[..], "inline_tla_ok.goose");
 let _ = write_file(tla_ok[..],
-    "#import tla;\npure fn step_inc(x: i64) -> i64 { return x + 1; }\nfn main() { assert(step_inc(2) == 3); print(\"inline-tla-ok\"); }\n#check #tla\"\"\"\nVAR x : 0..5\nINIT x = 0\nACTION inc: x < 5 -> x' = x + 1\nACTION reset: x == 5 -> x' = 0\nINVARIANT bounded: x >= 0 && x <= 5\nREFINES step_inc: requires x >= 0 && x < 5 ensures result > x && result <= 5\n\"\"\";\n");
+    "#import tla;\n#import comptime;\npure fn step_inc(x: i64) -> i64 { return x + 1; }\nfn main() { assert(step_inc(2) == 3); print(\"inline-tla-ok\"); }\n#check #run {\n    tla::check_inline(\"Step9Ok\",\n        \"---- MODULE Step9Ok ----\\nEXTENDS Naturals\\nVARIABLE x\\nInit == x = 0\\nNext == (x < 5 /\\\\ x' = x + 1) \\\\/ (x = 5 /\\\\ x' = 0)\\nBounded == x >= 0 /\\\\ x <= 5\\n====\\n\",\n        \"INIT Init\\nNEXT Next\\nINVARIANT Bounded\\n\");\n    ct_add_requires(\"step_inc\", \"x >= 0 && x < 5\");\n    ct_add_ensures(\"step_inc\", \"result > x && result <= 5\");\n};\n");
 let r4a = sh"${exe} run -O0 --contracts-report ${tla_ok}".run();
 test::check(tr, "step9_inline_tla_refines_pass",
             r4a.code == 0 && find(r4a.out[..], "inline-tla-ok") >= 0 &&
@@ -84,17 +84,17 @@ test::check(tr, "step9_inline_tla_refines_pass",
 
 let tla_rbad = fs::join(tmp[..], "inline_tla_ref_bad.goose");
 let _ = write_file(tla_rbad[..],
-    "#import tla;\npure fn step_inc(x: i64) -> i64 { return x + 10; }\nfn main() { let _ = step_inc(2); }\n#check #tla\"\"\"\nVAR x : 0..5\nINIT x = 0\nACTION inc: x < 5 -> x' = x + 1\nINVARIANT bounded: x >= 0 && x <= 5\nREFINES step_inc: requires x >= 0 && x < 5 ensures result > x && result <= 5\n\"\"\";\n");
+    "#import tla;\n#import comptime;\npure fn step_inc(x: i64) -> i64 { return x + 10; }\nfn main() { let _ = step_inc(2); }\n#check #run {\n    tla::check_inline(\"Step9RefBad\",\n        \"---- MODULE Step9RefBad ----\\nEXTENDS Naturals\\nVARIABLE x\\nInit == x = 0\\nNext == (x < 5 /\\\\ x' = x + 1) \\\\/ (x = 5 /\\\\ x' = 0)\\nBounded == x >= 0 /\\\\ x <= 5\\n====\\n\",\n        \"INIT Init\\nNEXT Next\\nINVARIANT Bounded\\n\");\n    ct_add_requires(\"step_inc\", \"x >= 0 && x < 5\");\n    ct_add_ensures(\"step_inc\", \"result > x && result <= 5\");\n};\n");
 let r4b = sh"${exe} check -O0 --contracts-report ${tla_rbad}".run();
 test::check(tr, "step9_inline_tla_refines_catch",
             r4b.code == 0 && find(str(r4b.out[..], r4b.err[..])[..], "kept (not proved)") >= 0);
 
 let tla_bad = fs::join(tmp[..], "inline_tla_bad.goose");
 let _ = write_file(tla_bad[..],
-    "#import tla;\nfn main() {}\n#check #tla\"\"\"\nVAR x : 0..5\nINIT x = 0\nACTION inc: x < 10 -> x' = x + 1\nINVARIANT bounded: x <= 3\n\"\"\";\n");
+    "#import tla;\nfn main() {}\n#check #run tla::check_inline(\"Step9Bad\",\n    \"---- MODULE Step9Bad ----\\nEXTENDS Naturals\\nVARIABLE x\\nInit == x = 0\\nNext == x < 10 /\\\\ x' = x + 1\\nBounded == x <= 3\\n====\\n\",\n    \"INIT Init\\nNEXT Next\\nINVARIANT Bounded\\n\");\n");
 let r4c = sh"${exe} check ${tla_bad}".run();
 test::check(tr, "step9_inline_tla_invariant_violated",
-            r4c.code != 0 && find(str(r4c.out[..], r4c.err[..])[..], "#tla invariant `bounded` violated") >= 0);
+            r4c.code != 0 && find(str(r4c.out[..], r4c.err[..])[..], "Bounded") >= 0);
 
 // 5. TLC gaps: multi-binder functions, f[x,y], tuple destructuring, SelectSeq + LAMBDA
 let gaps_tla = fs::join(tmp[..], "TlcGaps.tla");

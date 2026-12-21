@@ -435,9 +435,27 @@ struct ParsedFlat {
     ok:         bool = false,
 }
 
-pure fn parse_flat_tagged(s: const u8[:], tag: u8, n_choices: i64, lo: f64, hi: f64) -> ParsedFlat {
-    if tag == TAG_CHOICE && n_choices <= 0 { return ParsedFlat {}; }
-    if tag == TAG_SCORE && (!is_finite_f64(lo) || !is_finite_f64(hi) || lo > hi) { return ParsedFlat {}; }
+// Length-safe SWAR key/literal comparators (`CP-204`: exact `len` check BEFORE `load_le32`/`load_le64`!).
+pure inline fn swar_eq_confidence(k: const u8[:]) -> bool {
+    return k.len == 10 && load_le64(k, 0) == 0x6E656469666E6F63 && k[8] == 'c' && k[9] == 'e';
+}
+
+pure inline fn swar_eq_answer(k: const u8[:]) -> bool {
+    return k.len == 6 && load_le32(k, 0) == 0x77736E61 && k[4] == 'e' && k[5] == 'r';
+}
+
+pure inline fn swar_eq_choice(k: const u8[:]) -> bool {
+    return k.len == 6 && load_le32(k, 0) == 0x696F6863 && k[4] == 'c' && k[5] == 'e';
+}
+
+pure inline fn swar_eq_score(k: const u8[:]) -> bool {
+    return k.len == 5 && load_le32(k, 0) == 0x726F6373 && k[4] == 'e';
+}
+
+// Comptime-specialized `<const TAG: u8>` strict schema parser (dead tag branches fold away at compile time!).
+pure fn parse_flat_comptime<const TAG: u8>(s: const u8[:], n_choices: i64, lo: f64, hi: f64) -> ParsedFlat {
+    if TAG == TAG_CHOICE && n_choices <= 0 { return ParsedFlat {}; }
+    if TAG == TAG_SCORE && (!is_finite_f64(lo) || !is_finite_f64(hi) || lo > hi) { return ParsedFlat {}; }
     var p = skip_ws(s, 0);
     if p >= s.len || s[p] != '{' { return ParsedFlat {}; }
     p = skip_ws(s, p + 1);
@@ -463,62 +481,69 @@ pure fn parse_flat_tagged(s: const u8[:], tag: u8, n_choices: i64, lo: f64, hi: 
         p = skip_ws(s, ke);
         if p >= s.len || s[p] != ':' { return ParsedFlat {}; }
         p = skip_ws(s, p + 1);
-        if slice_eq(key, "confidence") {
-            if have_conf { return ParsedFlat {}; } // Reject duplicate `"confidence"`!
+        if swar_eq_confidence(key) {
+            if have_conf { return ParsedFlat {}; }
             let cv, np, cok = parse_strict_f64(s, p);
             if !cok || !valid_confidence(cv) { return ParsedFlat {}; }
             res.confidence = cv;
             have_conf = true;
             p = np;
-        } else if tag == TAG_NOUL && slice_eq(key, "answer") {
-            if have_val { return ParsedFlat {}; } // Reject duplicate `"answer"`!
-            if p + 4 <= s.len && slice_eq(s[p..p + 4], "true") {
+        } else if TAG == TAG_NOUL {
+            if !swar_eq_answer(key) || have_val { return ParsedFlat {}; }
+            if p + 4 <= s.len && load_le32(s, p) == 0x65757274 {
                 res.bool_val = true; have_val = true; p += 4;
-            } else if p + 5 <= s.len && slice_eq(s[p..p + 5], "false") {
+            } else if p + 5 <= s.len && load_le32(s, p) == 0x736C6166 && s[p + 4] == 'e' {
                 res.bool_val = false; have_val = true; p += 5;
             } else { return ParsedFlat {}; }
-        } else if tag == TAG_CHOICE && slice_eq(key, "choice") {
-            if have_val { return ParsedFlat {}; }
+        } else if TAG == TAG_CHOICE {
+            if !swar_eq_choice(key) || have_val { return ParsedFlat {}; }
             let iv, np, iok = parse_strict_i64(s, p);
             if !iok || iv < 0 || iv >= n_choices { return ParsedFlat {}; }
             res.int_val = iv; have_val = true; p = np;
-        } else if tag == TAG_SCORE && slice_eq(key, "score") {
-            if have_val { return ParsedFlat {}; }
+        } else if TAG == TAG_SCORE {
+            if !swar_eq_score(key) || have_val { return ParsedFlat {}; }
             let sv, np, sok = parse_strict_f64(s, p);
             if !sok || sv < lo || sv > hi { return ParsedFlat {}; }
             res.score_val = sv; have_val = true; p = np;
         } else {
-            return ParsedFlat {}; // Fail-closed on additionalProperties!
+            return ParsedFlat {};
         }
         p = skip_ws(s, p);
     }
     return ParsedFlat {};
 }
 
+pure fn parse_flat_tagged(s: const u8[:], tag: u8, n_choices: i64, lo: f64, hi: f64) -> ParsedFlat {
+    if tag == TAG_NOUL   { return parse_flat_comptime<TAG_NOUL>(s, 0, 0.0, 0.0); }
+    if tag == TAG_CHOICE { return parse_flat_comptime<TAG_CHOICE>(s, n_choices, 0.0, 0.0); }
+    if tag == TAG_SCORE  { return parse_flat_comptime<TAG_SCORE>(s, 0, lo, hi); }
+    return ParsedFlat {};
+}
+
 fn parse_noul_json(raw: const u8[:]) -> bool, f64, bool {
-    let flat = parse_flat_tagged(raw, TAG_NOUL, 0, 0.0, 0.0);
+    let flat = parse_flat_comptime<TAG_NOUL>(raw, 0, 0.0, 0.0);
     if flat.ok { return flat.bool_val, flat.confidence, true; }
     var inner: u8[>..] = [];
     if !extract_schema_json(raw, inner) { return false, 0.0, false; }
-    let r = parse_flat_tagged(inner[..], TAG_NOUL, 0, 0.0, 0.0);
+    let r = parse_flat_comptime<TAG_NOUL>(inner[..], 0, 0.0, 0.0);
     return r.bool_val, r.confidence, r.ok;
 }
 
 fn parse_choice_json(raw: const u8[:], n_choices: i64) -> i64, f64, bool {
-    let flat = parse_flat_tagged(raw, TAG_CHOICE, n_choices, 0.0, 0.0);
+    let flat = parse_flat_comptime<TAG_CHOICE>(raw, n_choices, 0.0, 0.0);
     if flat.ok { return flat.int_val, flat.confidence, true; }
     var inner: u8[>..] = [];
     if !extract_schema_json(raw, inner) { return 0, 0.0, false; }
-    let r = parse_flat_tagged(inner[..], TAG_CHOICE, n_choices, 0.0, 0.0);
+    let r = parse_flat_comptime<TAG_CHOICE>(inner[..], n_choices, 0.0, 0.0);
     return r.int_val, r.confidence, r.ok;
 }
 
 fn parse_score_json(raw: const u8[:], lo: f64, hi: f64) -> f64, f64, bool {
-    let flat = parse_flat_tagged(raw, TAG_SCORE, 0, lo, hi);
+    let flat = parse_flat_comptime<TAG_SCORE>(raw, 0, lo, hi);
     if flat.ok { return flat.score_val, flat.confidence, true; }
     var inner: u8[>..] = [];
     if !extract_schema_json(raw, inner) { return 0.0, 0.0, false; }
-    let r = parse_flat_tagged(inner[..], TAG_SCORE, 0, lo, hi);
+    let r = parse_flat_comptime<TAG_SCORE>(inner[..], 0, lo, hi);
     return r.score_val, r.confidence, r.ok;
 }
 

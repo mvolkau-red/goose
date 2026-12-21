@@ -28,8 +28,35 @@ struct GpModel {
     z_solve:     f64[512]     = [0.0; 512], // cached L^{-1} y_norm (O(qN) incremental update!)
     alpha:       f64[512]     = [0.0; 512], // K^{-1} y_norm
     chol_invd:   f64[512]     = [1.0; 512], // cached 1.0 / L[r, r] (0 divisions in hot trsv!)
-    chol_perm:   i64[512]     = [0; 512],   // permutation if pivoted
+    chol_perm:   u16[512]     = [0; 512],   // permutation if pivoted (CP-125: 1 KiB vs 4 KiB)
     buf:         f64[>..]     = [],         // [0..cap*cap): lower Cholesky L; [xs_off..): X (n x dim)
+}
+
+// Reusable zero-alloc scratch workspace for `gp_nll_and_grad_scratch` across L-BFGS-B iterations (`CP-125`).
+root struct GpScratch {
+    cap_n: i64      = 0,
+    kmat:  f64[>..] = [],
+    l_buf: f64[>..] = [],
+    perm:  i64[>..] = [],
+    alpha: f64[>..] = [],
+    k_inv: f64[>..] = [],
+    wmat:  f64[>..] = [],
+    tmp_e: f64[>..] = [],
+    tmp_c: f64[>..] = [],
+}
+
+fn gp_scratch_ensure(sc: GpScratch&, n: i64) {
+    if sc.cap_n >= n { return; }
+    let nn = n * n;
+    sc.kmat.resize(nn, 0.0);
+    sc.l_buf.resize(nn, 0.0);
+    sc.perm.resize(n, 0);
+    sc.alpha.resize(n, 0.0);
+    sc.k_inv.resize(nn, 0.0);
+    sc.wmat.resize(nn, 0.0);
+    sc.tmp_e.resize(n, 0.0);
+    sc.tmp_c.resize(n, 0.0);
+    sc.cap_n = n;
 }
 
 fn gp_refresh_inv_ls(m: GpModel&) {
@@ -128,89 +155,84 @@ fn gp_factorize(m: GpModel&, stride_k: i64) -> bool {
             kmat[j * st + i] = v;
         }
     }
-    let cm, cj, ok = chol_factor_buf(kmat[..], n, st, m.buf[0..m.xs_off], m.chol_perm[0..m.cap]);
+    var perm_tmp: i64[512] = [0; 512];
+    let cm, cj, ok = chol_factor_buf(kmat[..], n, st, m.buf[0..m.xs_off], perm_tmp[0..n]);
     if !ok { return false; }
     m.chol_meta = cm;
     m.chol_jitter = cj;
-    for i in 0..n { m.chol_invd[i] = 1.0 / m.buf[i * st + i]; }
+    for i in 0..n {
+        m.chol_invd[i] = 1.0 / m.buf[i * st + i];
+        m.chol_perm[i] = perm_tmp[i] as! u16;
+    }
     if !m.chol_meta.pivoted {
         trsv_lower_invdiag(m.chol_meta, m.buf[0..m.xs_off], m.chol_invd[0..n], m.ys_norm[0..n], m.z_solve[0..n]);
         trsv_upper_invdiag(m.chol_meta, m.buf[0..m.xs_off], m.chol_invd[0..n], m.z_solve[0..n], m.alpha[0..n]);
     } else {
-        potrs_buf(m.chol_meta, m.buf[0..m.xs_off], m.chol_perm[0..n], m.ys_norm[0..n], m.alpha[0..n]);
+        potrs_buf(m.chol_meta, m.buf[0..m.xs_off], perm_tmp[0..n], m.ys_norm[0..n], m.alpha[0..n]);
     }
     return true;
 }
 
-// Compute negative Marginal Log-Likelihood (NLL) and exact analytical gradient w.r.t.
-// theta = [log(sf2), log(sn2), log(ls_0), ..., log(ls_{dim-1})].
-fn gp_nll_and_grad(m: GpModel&, theta: const f64[:], grad: f64[:]) -> f64 {
+// Zero-alloc scratch-backed NLL + analytical gradient (`CP-125`: 0 heap allocs across L-BFGS-B iterations!).
+fn gp_nll_and_grad_scratch(m: GpModel&, theta: const f64[:], grad: f64[:], sc: GpScratch&) -> f64 {
     let n = m.n;
     let dim = m.dim;
     let n_cont = dim - m.n_cat;
     let xoff = m.xs_off;
     let sf2 = exp(clamp(theta[0], -8.0, 6.0));
     let sn2 = exp(clamp(theta[1], -14.0, 2.0));
-    var ls: f64[64] = [0.0; 64];
-    for d in 0..dim { ls[d] = exp(clamp(theta[2 + d], -4.0, 3.0)); }
+    var inv_ls: f64[64] = [0.0; 64];
+    for d in 0..dim { inv_ls[d] = 1.0 / exp(clamp(theta[2 + d], -4.0, 3.0)); }
 
-    var kmat: f64[>..] = [];
-    kmat.resize(n * n, 0.0);
+    gp_scratch_ensure(sc, n);
+    let nn = n * n;
     for i in 0..n {
-        kmat[i * n + i] = sf2 + sn2;
+        sc.kmat[i * n + i] = sf2 + sn2;
         for j in (i + 1)..n {
-            let v = gp_kernel_eval(m.buf[..], xoff + i * dim, m.buf[..], xoff + j * dim, dim, m.n_cat, sf2, m.mix_a, ls[0..dim]);
-            kmat[i * n + j] = v;
-            kmat[j * n + i] = v;
+            let v = gp_kernel_eval_inv(m.buf[..], xoff + i * dim, m.buf[..], xoff + j * dim, dim, m.n_cat, sf2, m.mix_a, inv_ls[0..dim]);
+            sc.kmat[i * n + j] = v;
+            sc.kmat[j * n + i] = v;
         }
     }
-    var cf = CholeskyFactor {};
-    if !chol_factor(kmat[..], n, n, cf) {
+    let cm, _, ok_f = chol_factor_buf(sc.kmat[0..nn], n, n, sc.l_buf[0..nn], sc.perm[0..n]);
+    if !ok_f {
         for p in 0..(2 + dim) { grad[p] = 0.0; }
         return 1e12;
     }
-    var alpha: f64[>..] = [];
-    var k_inv: f64[>..] = [];
-    alpha.resize(n, 0.0);
-    k_inv.resize(n * n, 0.0);
-    potrs(cf, m.ys_norm[0..n], alpha[..]);
-    chol_inv(cf, k_inv[..]);
+    potrs_buf(cm, sc.l_buf[0..nn], sc.perm[0..n], m.ys_norm[0..n], sc.alpha[0..n]);
+    chol_inv_buf(cm, sc.l_buf[0..nn], sc.perm[0..n], sc.k_inv[0..nn], sc.tmp_e[0..n], sc.tmp_c[0..n]);
 
     var data_fit = 0.0;
-    for i in 0..n { data_fit += m.ys_norm[i] * alpha[i]; }
-    let nll = 0.5 * (data_fit + chol_logdet(cf) + n * 1.8378770664093453);
+    for i in 0..n { data_fit += m.ys_norm[i] * sc.alpha[i]; }
+    let nll = 0.5 * (data_fit + chol_logdet_buf(cm, sc.l_buf[0..nn]) + n * 1.8378770664093453);
 
     // Precompute W = alpha * alpha^T - K^{-1}; d(NLL)/d(theta) = -0.5 * tr(W * dK/dtheta).
-    var wmat: f64[>..] = [];
-    wmat.resize(n * n, 0.0);
     for i in 0..n {
-        let ai = alpha[i];
+        let ai = sc.alpha[i];
         let io = i * n;
-        for j in 0..n { wmat[io + j] = ai * alpha[j] - k_inv[io + j]; }
+        for j in 0..n { sc.wmat[io + j] = ai * sc.alpha[j] - sc.k_inv[io + j]; }
     }
-    // 1. dNLL / d(log sf2) & dNLL / d(log sn2)
     var g_sf2 = 0.0;
     var g_sn2 = 0.0;
     for i in 0..n {
         let io = i * n;
-        g_sn2 += wmat[io + i] * sn2;
+        g_sn2 += sc.wmat[io + i] * sn2;
         for j in 0..n {
-            let k_noiseless = kmat[io + j] - (if i == j { sn2 } else { 0.0 });
-            g_sf2 += wmat[io + j] * k_noiseless;
+            let k_noiseless = sc.kmat[io + j] - (if i == j { sn2 } else { 0.0 });
+            g_sf2 += sc.wmat[io + j] * k_noiseless;
         }
     }
     grad[0] = -0.5 * g_sf2;
     grad[1] = -0.5 * g_sn2;
-    // 2. dNLL / d(log ls_d) for continuous & categorical dims.
     for d in 0..dim { grad[2 + d] = 0.0; }
     for i in 0..n {
         let xi = xoff + i * dim;
         for j in (i + 1)..n {
-            let wij = wmat[i * n + j];
+            let wij = sc.wmat[i * n + j];
             let xj = xoff + j * dim;
             var r2 = 0.0;
             for d in 0..n_cont {
-                let df = (m.buf[xi + d] - m.buf[xj + d]) / ls[d];
+                let df = (m.buf[xi + d] - m.buf[xj + d]) * inv_ls[d];
                 r2 += df * df;
             }
             let r = sqrt(r2);
@@ -219,22 +241,21 @@ fn gp_nll_and_grad(m: GpModel&, theta: const f64[:], grad: f64[:]) -> f64 {
             let k_cont = if n_cont > 0 { (1.0 + sr + (sr * sr) * (1.0 / 3.0)) * e_c } else { 1.0 };
             var h = 0.0;
             for d in n_cont..dim {
-                if abs(m.buf[xi + d] - m.buf[xj + d]) > 1e-9 { h += 1.0 / ls[d]; }
+                if abs(m.buf[xi + d] - m.buf[xj + d]) > 1e-9 { h += inv_ls[d]; }
             }
             let k_cat = if m.n_cat > 0 { exp(-h) } else { 1.0 };
             let c_scale = if m.n_cat <= 0 { sf2 } else { sf2 * ((1.0 - m.mix_a) * k_cat + 0.5 * m.mix_a) };
-            // d(k_cont)/d(log ls_d) = (5/3) * (1 + sr) * exp(-sr) * (dx/ls_d)^2
             let dkc_factor = (5.0 / 3.0) * (1.0 + sr) * e_c * c_scale;
             for d in 0..n_cont {
-                let df = (m.buf[xi + d] - m.buf[xj + d]) / ls[d];
+                let df = (m.buf[xi + d] - m.buf[xj + d]) * inv_ls[d];
                 let dk = dkc_factor * (df * df);
-                grad[2 + d] -= wij * dk; // 2 * 0.5 = 1 for symmetric (i, j) + (j, i)
+                grad[2 + d] -= wij * dk;
             }
             if m.n_cat > 0 {
                 let cat_scale = if n_cont <= 0 { sf2 } else { sf2 * ((1.0 - m.mix_a) * k_cont + 0.5 * m.mix_a) };
                 for d in n_cont..dim {
                     if abs(m.buf[xi + d] - m.buf[xj + d]) > 1e-9 {
-                        let dk = cat_scale * k_cat * (1.0 / ls[d]);
+                        let dk = cat_scale * k_cat * inv_ls[d];
                         grad[2 + d] -= wij * dk;
                     }
                 }
@@ -242,6 +263,13 @@ fn gp_nll_and_grad(m: GpModel&, theta: const f64[:], grad: f64[:]) -> f64 {
         }
     }
     return nll;
+}
+
+// Compute negative Marginal Log-Likelihood (NLL) and exact analytical gradient w.r.t.
+// theta = [log(sf2), log(sn2), log(ls_0), ..., log(ls_{dim-1})].
+fn gp_nll_and_grad(m: GpModel&, theta: const f64[:], grad: f64[:]) -> f64 {
+    var sc = GpScratch {};
+    return gp_nll_and_grad_scratch(m, theta, grad, sc);
 }
 
 // Warm-started Projected L-BFGS-B (m=7 limited-memory two-loop + Armijo backtracking on [lo, hi]).
@@ -409,8 +437,9 @@ fn gp_fit(m: GpModel&, xs_in: const f64[:], ys_in: const f64[:], n: i64, lbfgs_i
             lo[2 + d] = -3.0;
             hi[2 + d] = 2.0;
         }
+        var sc = GpScratch {};
         let _ = lbfgsb_minimize(th[..], lo[..], hi[..], lbfgs_iters) { t, g =>
-            gp_nll_and_grad(m, t, g)
+            gp_nll_and_grad_scratch(m, t, g, sc)
         };
         m.sf2 = exp(clamp(th[0], -5.0, 4.0));
         m.sn2 = exp(clamp(th[1], -12.0, 0.5));
@@ -443,8 +472,9 @@ fn gp_append_obs(m: GpModel&, x_new: const f64[:], y_new: const f64[:], q: i64) 
             );
         }
         c_stack[0] = m.sf2 + m.sn2;
+        var no_perm: i64[0] = [];
         ok_app = chol_append_buf(
-            m.chol_meta, m.chol_jitter, m.buf[0..xoff], m.chol_perm[0..m.cap],
+            m.chol_meta, m.chol_jitter, m.buf[0..xoff], no_perm[..],
             m.chol_invd[0..old_n], b_stack[0..old_n], c_stack[0..1], 1,
         );
     } else {
@@ -467,8 +497,9 @@ fn gp_append_obs(m: GpModel&, x_new: const f64[:], y_new: const f64[:], q: i64) 
                 c_self[c * q + r] = v;
             }
         }
+        var no_perm: i64[0] = [];
         ok_app = chol_append_buf(
-            m.chol_meta, m.chol_jitter, m.buf[0..xoff], m.chol_perm[0..m.cap],
+            m.chol_meta, m.chol_jitter, m.buf[0..xoff], no_perm[..],
             m.chol_invd[0..old_n], b_cross[..], c_self[..], q,
         );
     }
@@ -481,6 +512,7 @@ fn gp_append_obs(m: GpModel&, x_new: const f64[:], y_new: const f64[:], q: i64) 
         m.ys[nr] = y_new[r];
         m.ys_norm[nr] = (y_new[r] - m.y_mean) / m.y_std;
         m.chol_invd[nr] = 1.0 / m.buf[nr * st + nr];
+        m.chol_perm[nr] = nr as! u16;
     }
     m.n = n2;
     // Incremental O(q*N) forward solve for the q new rows of L * z = y_norm!
@@ -512,7 +544,7 @@ fn gp_predict(m: const GpModel&, x: const f64[:]) -> f64, f64 {
         trsv_lower_invdiag(m.chol_meta, m.buf[0..xoff], m.chol_invd[0..n], kstar[0..n], v[0..n]);
     } else {
         var kp: f64[512] = [0.0; 512];
-        for i in 0..n { kp[i] = kstar[m.chol_perm[i]]; }
+        for i in 0..n { kp[i] = kstar[m.chol_perm[i] as i64]; }
         trsv_lower_buf(m.chol_meta, m.buf[0..xoff], kp[0..n], v[0..n]);
     }
     let v2 = chol_dot4(v[0..n], 0, v[0..n], 0, n);
@@ -578,8 +610,8 @@ inline fn exp_neg_f64x4(x: vsimd::f64x4) -> vsimd::f64x4 {
     return p * scale;
 }
 
-// 4-candidate simultaneous AVX2 f64x4 GP prediction with caller-owned scratch (0 memset, 0 heap allocs!).
-fn gp_predict4_scratch(
+// 4-candidate simultaneous AVX2 f64x4 GP prediction with caller-owned scratch (0 memset, 0 heap allocs, CP-111 `simd fn` + hoisted `xs4_t`!).
+simd fn gp_predict4_scratch(
     m:      const GpModel&, xs4: const f64[:],
     kstar:  vsimd::f64x4[:], v: vsimd::f64x4[:],
     mu_out: f64[4]&, var_out: f64[4]&,
@@ -609,6 +641,14 @@ fn gp_predict4_scratch(
     let vone = vsimd::splat_f64x4(1.0);
     let vs5 = vsimd::splat_f64x4(2.2360679774997896964);
     let inv_ls = m.inv_ls[0..n_cont];
+    var xs4_t: vsimd::f64x4[64] = [vsimd::f64x4 { v: [0.0, 0.0, 0.0, 0.0] }; 64];
+    var v_inv_ls: vsimd::f64x4[64] = [vsimd::f64x4 { v: [0.0, 0.0, 0.0, 0.0] }; 64];
+    if m.n_cat == 0 {
+        for d in 0..n_cont {
+            xs4_t[d] = vsimd::f64x4 { v: [xs4[d], xs4[dim + d], xs4[2 * dim + d], xs4[3 * dim + d]] };
+            v_inv_ls[d] = vsimd::splat_f64x4(inv_ls[d]);
+        }
+    }
     for i in 0..n {
         let xi = xoff + i * dim;
         var kv = vsimd::f64x4 { v: [0.0, 0.0, 0.0, 0.0] };
@@ -616,16 +656,7 @@ fn gp_predict4_scratch(
             let xrow = m.buf[xi..(xi + n_cont)];
             var r2 = vsimd::splat_f64x4(0.0);
             for d in 0..n_cont {
-                let xid = xrow[d];
-                let il = inv_ls[d];
-                let df = vsimd::f64x4 {
-                    v: [
-                        (xs4[d] - xid) * il,
-                        (xs4[dim + d] - xid) * il,
-                        (xs4[2 * dim + d] - xid) * il,
-                        (xs4[3 * dim + d] - xid) * il,
-                    ],
-                };
+                let df = (xs4_t[d] - vsimd::splat_f64x4(xrow[d])) * v_inv_ls[d];
                 r2 = vsimd::fma_f64x4(df, df, r2);
             }
             let r = vsimd::f64x4 { v: [sqrt(r2.v[0]), sqrt(r2.v[1]), sqrt(r2.v[2]), sqrt(r2.v[3])] };

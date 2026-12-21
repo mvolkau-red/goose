@@ -39,7 +39,7 @@ pure fn chol_dot4_ref(a: const f64[:], a_off: i64, b: const f64[:], b_off: i64, 
 
 // AVX2 f64x4 FMA inner product verified against `chol_dot4_ref` via `@verify::shadow`.
 @verify::shadow("gfork_opt::chol_dot4_ref")
-fn chol_dot4(a: const f64[:], a_off: i64, b: const f64[:], b_off: i64, len: i64) -> f64
+simd fn chol_dot4(a: const f64[:], a_off: i64, b: const f64[:], b_off: i64, len: i64) -> f64
     requires len >= 0 && a_off >= 0 && b_off >= 0 && a_off + len <= a.len && b_off + len <= b.len
 {
     var acc = vsimd::splat_f64x4(0.0);
@@ -221,13 +221,32 @@ fn chol_factor(a: const f64[:], n: i64, stride: i64, cf: CholeskyFactor&) -> boo
     return chol_factor_pivoted(a, n, stride, 1e-4 * max_diag, cf);
 }
 
-// Slice-level Cholesky factorization (writes directly into caller buffers).
+// Slice-level Cholesky factorization (writes directly in-place into caller buffers — 0 heap allocs on SPD path, CP-110).
 fn chol_factor_buf(a: const f64[:], n: i64, stride: i64, l_out: f64[:], perm_out: i64[:]) -> CholeskyMeta, f64, bool {
     if n < 0 || stride < n || stride > 4096 || a.len < n * stride || l_out.len < n * stride || perm_out.len < n {
         return CholeskyMeta {}, 0.0, false;
     }
+    var max_diag = 1.0;
+    for i in 0..n {
+        let io = i * stride;
+        for j in 0..n {
+            if !is_finite(a[io + j]) { return CholeskyMeta {}, 0.0, false; }
+        }
+        let d = abs(a[io + i]);
+        if d > max_diag { max_diag = d; }
+    }
+    for i in 0..n { perm_out[i] = i; }
+    let ladder: f64[6] = [0.0, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4];
+    for step in 0..6 {
+        let jit = ladder[step] * max_diag;
+        if chol_try_unpivoted(a, n, stride, jit, l_out) {
+            let m, mok = cholesky_meta_new(n, stride, false);
+            if !mok { return CholeskyMeta {}, 0.0, false; }
+            return m, jit, true;
+        }
+    }
     var cf = CholeskyFactor {};
-    if !chol_factor(a, n, stride, cf) { return CholeskyMeta {}, 0.0, false; }
+    if !chol_factor_pivoted(a, n, stride, 1e-4 * max_diag, cf) { return CholeskyMeta {}, 0.0, false; }
     for i in 0..(n * stride) { l_out[i] = cf.l[i]; }
     for i in 0..n { perm_out[i] = cf.perm[i]; }
     return cf.meta, cf.jitter, true;
@@ -253,7 +272,7 @@ fn trsv_lower_invdiag(meta: CholeskyMeta, l_buf: const f64[:], inv_diag: const f
     }
 }
 
-fn trsv_upper_buf(meta: CholeskyMeta, l_buf: const f64[:], b: const f64[:], x: f64[:]) {
+simd fn trsv_upper_buf(meta: CholeskyMeta, l_buf: const f64[:], b: const f64[:], x: f64[:]) {
     let n = meta.n;
     let st = meta.stride;
     for i in 0..n { x[i] = b[i]; }
@@ -279,7 +298,7 @@ fn trsv_upper_buf(meta: CholeskyMeta, l_buf: const f64[:], b: const f64[:], x: f
 }
 
 // Row-major AVX2 FMA saxpy backward substitution using cached `inv_diag` (0 FP64 divisions, 100% contiguous reads!).
-fn trsv_upper_invdiag(meta: CholeskyMeta, l_buf: const f64[:], inv_diag: const f64[:], b: const f64[:], x: f64[:]) {
+simd fn trsv_upper_invdiag(meta: CholeskyMeta, l_buf: const f64[:], inv_diag: const f64[:], b: const f64[:], x: f64[:]) {
     let n = meta.n;
     let st = meta.stride;
     for i in 0..n { x[i] = b[i]; }
@@ -306,21 +325,39 @@ fn trsv_upper_invdiag(meta: CholeskyMeta, l_buf: const f64[:], inv_diag: const f
 
 fn potrs_buf(meta: CholeskyMeta, l_buf: const f64[:], perm_buf: const i64[:], b: const f64[:], x: f64[:]) {
     let n = meta.n;
-    if !meta.pivoted && n <= 512 {
-        var tmp: f64[512] = [0.0; 512];
-        trsv_lower_buf(meta, l_buf, b, tmp[0..n]);
-        trsv_upper_buf(meta, l_buf, tmp[0..n], x);
-        return;
-    }
-    var tmp: f64[>..] = [];
-    tmp.resize(n, 0.0);
     if !meta.pivoted {
+        if n <= 32 {
+            var tmp32: f64[32] = [0.0; 32];
+            trsv_lower_buf(meta, l_buf, b, tmp32[0..n]);
+            trsv_upper_buf(meta, l_buf, tmp32[0..n], x);
+            return;
+        }
+        if n <= 512 {
+            var tmp: f64[512] = [0.0; 512];
+            trsv_lower_buf(meta, l_buf, b, tmp[0..n]);
+            trsv_upper_buf(meta, l_buf, tmp[0..n], x);
+            return;
+        }
+        var tmp: f64[>..] = [];
+        tmp.resize(n, 0.0);
         trsv_lower_buf(meta, l_buf, b, tmp[..]);
         trsv_upper_buf(meta, l_buf, tmp[..], x);
         return;
     }
+    if n <= 32 {
+        var bp32: f64[32] = [0.0; 32];
+        var xp32: f64[32] = [0.0; 32];
+        var tmp32: f64[32] = [0.0; 32];
+        for i in 0..n { bp32[i] = b[perm_buf[i]]; }
+        trsv_lower_buf(meta, l_buf, bp32[0..n], tmp32[0..n]);
+        trsv_upper_buf(meta, l_buf, tmp32[0..n], xp32[0..n]);
+        for i in 0..n { x[perm_buf[i]] = xp32[i]; }
+        return;
+    }
+    var tmp: f64[>..] = [];
     var bp: f64[>..] = [];
     var xp: f64[>..] = [];
+    tmp.resize(n, 0.0);
     bp.resize(n, 0.0);
     xp.resize(n, 0.0);
     for i in 0..n { bp[i] = b[perm_buf[i]]; }
@@ -337,7 +374,7 @@ fn chol_append_buf(
     let n = meta.n;
     let n2 = n + q;
     let st = meta.stride;
-    if n2 > st || b_cross.len < q * n || c_self.len < q * q || l_buf.len < n2 * st || perm_buf.len < n2 { return false; }
+    if n2 > st || b_cross.len < q * n || c_self.len < q * q || l_buf.len < n2 * st || (perm_buf.len > 0 && perm_buf.len < n2) { return false; }
     let use_id = inv_diag.len >= n;
     for r in 0..q {
         let dst = (n + r) * st;
@@ -371,7 +408,7 @@ fn chol_append_buf(
         }
         if !ok1 { return false; }
         l_buf[ro + n] = sqrt(d_ok);
-        perm_buf[n] = n;
+        if perm_buf.len >= n2 { perm_buf[n] = n; }
         let m, mok = cholesky_meta_new(n2, st, false);
         if !mok { return false; }
         meta = m;
@@ -408,7 +445,7 @@ fn chol_append_buf(
         let dst = (n + r) * st;
         for c in 0..q { l_buf[dst + n + c] = ls[r * q + c]; }
     }
-    for r in 0..q { perm_buf[n + r] = n + r; }
+    if perm_buf.len >= n2 { for r in 0..q { perm_buf[n + r] = n + r; } }
     let m, mok = cholesky_meta_new(n2, st, false);
     if !mok { return false; }
     meta = m;
@@ -442,6 +479,27 @@ pure fn chol_logdet(cf: const CholeskyFactor&) -> f64 {
     return 2.0 * s;
 }
 
+// Zero-alloc scratch-reusing explicit inverse K^{-1} (n x n row-major) & logdet from slice buffers (`CP-125`).
+pure fn chol_logdet_buf(meta: CholeskyMeta, l_buf: const f64[:]) -> f64 {
+    var s = 0.0;
+    for i in 0..meta.n {
+        let d = l_buf[i * meta.stride + i];
+        if d > 0.0 { s += log(d); }
+    }
+    return 2.0 * s;
+}
+
+fn chol_inv_buf(meta: CholeskyMeta, l_buf: const f64[:], perm_buf: const i64[:],
+                inv_out: f64[:], e_tmp: f64[:], col_tmp: f64[:]) {
+    let n = meta.n;
+    for j in 0..n {
+        for i in 0..n { e_tmp[i] = 0.0; }
+        e_tmp[j] = 1.0;
+        potrs_buf(meta, l_buf, perm_buf, e_tmp[0..n], col_tmp[0..n]);
+        for i in 0..n { inv_out[i * n + j] = col_tmp[i]; }
+    }
+}
+
 // Compute explicit inverse K^{-1} (n x n row-major) from Cholesky factor.
 fn chol_inv(cf: const CholeskyFactor&, inv_out: f64[:]) {
     let n = cf.meta.n;
@@ -449,12 +507,7 @@ fn chol_inv(cf: const CholeskyFactor&, inv_out: f64[:]) {
     var col: f64[>..] = [];
     e.resize(n, 0.0);
     col.resize(n, 0.0);
-    for j in 0..n {
-        for i in 0..n { e[i] = 0.0; }
-        e[j] = 1.0;
-        potrs(cf, e[..], col[..]);
-        for i in 0..n { inv_out[i * n + j] = col[i]; }
-    }
+    chol_inv_buf(cf.meta, cf.l[..], cf.perm[..], inv_out, e[..], col[..]);
 }
 
 // O(q * N^2) block Schur-complement append (delegates to `chol_append_buf`).

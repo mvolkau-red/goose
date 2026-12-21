@@ -409,11 +409,11 @@ pure recursive fn path_glob_match(pat: const u8[:], path: const u8[:]) -> bool {
             }
             return false;
         }
-        // Extract one segment of `pat` and one segment of `path`.
-        var pe = pi;
-        while pe < pat.len && pat[pe] != '/' { pe += 1; }
-        var te = ti;
-        while te < path.len && path[te] != '/' { te += 1; }
+        // Extract one segment of `pat` and one segment of `path` (SIMD `find_byte`, CP-133).
+        let psl = find_byte(pat[pi..], '/');
+        let pe = if psl >= 0 { pi + psl } else { pat.len };
+        let tsl = find_byte(path[ti..], '/');
+        let te = if tsl >= 0 { ti + tsl } else { path.len };
         if !seg_glob_match(pat[pi..pe], path[ti..te]) { return false; }
         pi = if pe < pat.len { pe + 1 } else { pe };
         ti = if te < path.len { te + 1 } else { te };
@@ -457,8 +457,8 @@ fn ignore_add_content(gi: GitIgnore&, base_dir: const u8[:], content: const u8[:
 
     var lp: i64 = 0;
     while lp < content.len {
-        var le = lp;
-        while le < content.len && content[le] != '\n' { le += 1; }
+        let nl = find_byte(content[lp..], '\n');
+        let le = if nl >= 0 { lp + nl } else { content.len };
         var line = content[lp..le];
         lp = if le < content.len { le + 1 } else { le };
         if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1]; }
@@ -491,9 +491,7 @@ fn ignore_add_content(gi: GitIgnore&, base_dir: const u8[:], content: const u8[:
             line = line[1..];
         }
         if line.len == 0 { continue; }
-        for b in line {
-            if b == '/' { has_slash = true; break; }
-        }
+        if !has_slash && find_byte(line, '/') >= 0 { has_slash = true; }
 
         let pat_off = gi.text.len as! i32;
         gi.text.append(line);
@@ -532,9 +530,10 @@ fn ignore_load_from_raw(gi: GitIgnore&, rel_dir: const u8[:], full_dir: const u8
         let kind = raw[pos];
         pos += 1;
         let ns = pos;
-        while pos < raw.len && raw[pos] != 0 { pos += 1; }
-        let name = raw[ns..pos];
-        if pos < raw.len { pos += 1; }
+        let z = find_byte(raw[ns..], 0);
+        let ne = if z >= 0 { ns + z } else { raw.len };
+        let name = raw[ns..ne];
+        pos = if z >= 0 { ne + 1 } else { raw.len };
         if kind == 'f' || kind == 'l' {
             if name == ".gitignore" { has_gi = true; }
             else if name == ".ignore" { has_ig = true; }
@@ -697,9 +696,9 @@ fn next_fast_entry(raw: const u8[:], pos: i64&, opts: WalkOpts) -> u8, i64, i64 
         let kind = raw[pos];
         pos += 1;
         let ns = pos;
-        while pos < raw.len && raw[pos] != 0 { pos += 1; }
-        let ne = pos;
-        if pos < raw.len { pos += 1; }
+        let z = find_byte(raw[ns..], 0);
+        let ne = if z >= 0 { ns + z } else { raw.len };
+        pos = if z >= 0 { ne + 1 } else { raw.len };
         if ne <= ns { continue; }
         let name = raw[ns..ne];
         if !opts.include_hidden && name[0] == '.' { continue; }
@@ -881,9 +880,10 @@ fn append_packed_entries(buf: const u8[:], out: PathArena&) {
         let k = buf[bp];
         bp += 1;
         let s = bp;
-        while bp < buf.len && buf[bp] != 0 { bp += 1; }
-        if bp > s { arena_push(out, k, buf[s..bp]); }
-        if bp < buf.len { bp += 1; }
+        let z = find_byte(buf[s..], 0);
+        let e = if z >= 0 { s + z } else { buf.len };
+        if e > s { arena_push(out, k, buf[s..e]); }
+        bp = if z >= 0 { e + 1 } else { buf.len };
     }
 }
 

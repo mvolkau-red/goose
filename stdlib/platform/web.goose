@@ -11,6 +11,7 @@ struct Params {
     workers:    i64  = 1,
     db:         bool = false,
     allow_quit: bool = false,
+    sandbox:    bool = false,
 }
 
 fn prelude(p: Params) {
@@ -265,6 +266,7 @@ fn entry_sim(p: Params) {
 
 fn check(p: Params) {
     if !p.db { checks::forbid_blocking_in_handlers("handle_", "web::Route"); }
+    if p.sandbox { checks::sandbox_policy(); }
     checks::must_use();
     checks::assert_layout("web_rt::ConnSlot", 64);
 }

@@ -717,10 +717,10 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
         res.rag_hits = hits.len;
     }
 
-    // 4. Always-valid `SAVI` PMU gate (`gfork_opt::savi_update_pair(cand, base)` minimizes latency: win iff `cand < base`!).
+    // 4. Always-valid `SAVI` PMU gate (`CP-013` fail-closed: rejects `n_samp == 0`, `n_samp < 10`, non-finite, or !savi_ok!).
     let safe_alpha = if is_finite_f64(cfg.alpha) && cfg.alpha > 0.0 && cfg.alpha <= 0.5 { cfg.alpha } else { 0.05 };
     var savi = gfork_opt::savi_init(safe_alpha);
-    var bad_samp = base_samples.len != cand_samples.len;
+    var bad_samp = base_samples.len < 10 || base_samples.len != cand_samples.len;
     let n_samp = if bad_samp { 0 } else { base_samples.len };
     var sum_base: f64 = 0.0;
     var sum_cand: f64 = 0.0;
@@ -737,10 +737,7 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
         if gfork_opt::savi_update_pair(savi, c_ns, b_ns) { savi_ok = true; }
     }
     let speedup = if !bad_samp && sum_cand > 0.0 && sum_base > 0.0 { sum_base / sum_cand } else { 0.0 };
-    // For `n_samp >= 10`, require true SAVI H0 rejection (`savi_ok`); for small-N (`1..9`), require strict
-    // paired-sign majority (`wins > n_pairs / 2`) AND `>= 1.02x` mean speedup (immune to outlier masking!).
-    let small_n_ok = n_samp < 10 && savi.n_pairs > 0 && savi.wins * 2 > savi.n_pairs && speedup >= 1.02;
-    if bad_samp || (n_samp > 0 && (speedup < 1.0 || (!savi_ok && !small_n_ok))) {
+    if bad_samp || speedup < 1.0 || !savi_ok {
         res.savi_rejected = true;
     }
 

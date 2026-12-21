@@ -20,6 +20,7 @@ import zstd;
 import storage_sim;
 import gfork_core;
 import merkle_log;
+import secret;
 import tls_crypto;
 import string_dictionary;
 
@@ -34,10 +35,9 @@ const CHUNK_META_V2_LEN: i64         = 109;        // v2: + 16B per-chunk 128-bi
 const HDR_LEN:           i64         = 64;         // magic(4)+ver(8)+base(8)+max(8)+wall(8)+tenant(8)+epoch(8)+blen(4)+nch(4)+fmt_ver(4)
 const DR_PARENT_KEY:     const u8[:] = "_dr/parent_manifest";
 
-#secret
 struct AeadCfg {
     enabled:    bool   = false,
-    key32:      u8[32] = [0; 32],
+    #secret key32: u8[32] = [0; 32],
     tenant_id:  u64    = 0,
     epoch:      u64    = 1,
     aead_kid:   u32    = 0,
@@ -169,7 +169,7 @@ fn derive_aead_obj_digest(cfg: const AeadCfg&, aad: const u8[32]&, plain_digest:
     for i in 0..32 { mat[64 + i] = plain_digest[i]; }
     let obj_d = blake3::derive_key("gfork.s3dr.objkey.v1", mat[..]);
     secure_zero(mat[..]);
-    return obj_d;
+    return secret::declassify(obj_d);
 }
 
 fn seal_chunk_aead(cfg: const AeadCfg&, lsn: u64, chunk_idx: u64, plain_digest: const u8[32]&,

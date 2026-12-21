@@ -229,7 +229,7 @@ fn save_baseline(path: const u8[:], metrics: const Metric[:]) -> bool {
     out.append("{\"metrics\":[\n");
     for i in 0..metrics.len {
         out.append("  ");
-        json::write_obj(out, metrics[i]);
+        json::encode(out, metrics[i]);
         if i + 1 < metrics.len { out.push(','); }
         out.push('\n');
     }

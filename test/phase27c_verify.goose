@@ -61,7 +61,8 @@ fn main() {
     var anon_sum: i64 = 0
     for it in ANON_ITEMS { anon_sum += it.v + it.k.len }
     var jo: u8[>..] = []
-    json::write_obj(jo, .{ id: 99, slug: "hello", ok: true })
+    let jrec = .{ id: 99, slug: "hello", ok: true }
+    json::encode(jo, jrec)
     test::check(r, "p1_structural_records_and_inline_struct_type",
                 o.x == 1 && o.y == 2 &&
                 TARGET_PTS[0].x == 10 && TARGET_PTS[1].y == 40 &&

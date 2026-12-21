@@ -3,7 +3,7 @@
 // + Single-LSN `SharedPage<u8>` `WalLearner` RYW Bridge across `GforkSearch` + `GforkColumns`!
 namespace gfork_evolve;
 
-import std, math, blake3, binary, egraph, prof, gfork_search, gfork_columns, learner, smoothe, eggmind;
+import std, math, blake3, binary, vsimd, egraph, prof, gfork_search, gfork_columns, learner, smoothe, eggmind;
 
 // Multi-tenant Pattern-RAG isolation IDs (strictly enforced by `gfork_search` `doc_tenant == tenant_id`!):
 const TENANT_CLASS_A_SLOP: u32 = 1; // Proven lossless / Class-A slop exemplars
@@ -150,12 +150,16 @@ struct TierARuleSnap {
 }
 
 root struct PatternRag {
-    metas:       PatternMeta[>..]          = [],
-    text_pool:   u8[>..]                   = [],
-    graduated:   GraduatedRule[>..]        = [],
-    tier_a_snap: AtomicSnap<TierARuleSnap> = AtomicSnap<TierARuleSnap> { .. },
-    next_id:     u32                       = 1,
-    initialized: bool                      = false,
+    metas:            PatternMeta[>..]               = [],
+    text_pool:        u8[>..]                        = [],
+    graduated:        GraduatedRule[>..]             = [],
+    tier_a_snap:      AtomicSnap<TierARuleSnap>      = AtomicSnap<TierARuleSnap> { .. },
+    // Incremental per-tenant & per-shield-bit MorselMasks (tenant 1..5 -> [0..4], shield bits 0..3 -> [0..3])!
+    inc_morsels:      i64                            = 0,
+    tenant_masks:     gfork_search::MorselMask[>..]  = [], // 5 * inc_morsels
+    shield_bit_masks: gfork_search::MorselMask[>..]  = [], // 4 * inc_morsels
+    next_id:          u32                            = 1,
+    initialized:      bool                           = false,
 }
 
 fn rag_publish_tier_a_snap(rag: PatternRag&) -> u64 {
@@ -197,20 +201,83 @@ pure fn fnv1a_32(s: const u8[:]) -> u32 {
     return h;
 }
 
-// Classifies a token into an α-invariant structural kind (keywords/ops preserved, user identifiers -> "$ID",
-// numbers -> "$NUM") so renamed functions map to the EXACT same depth-2/3 n-grams & FWHT vector!
+// 25-keyword O(1) `.rodata` hash dispatch (replaces 25-branch `||` chain + preserves exact `fnv1a_32` hash!).
 pure fn alpha_canon_tok(tok: const u8[:]) -> u32 {
-    if tok.len == 0 { return 0; }
-    if tok[0] >= '0' && tok[0] <= '9' { return 0x4E554D01; } // $NUM
-    if tok == "for" || tok == "while" || tok == "loop" || tok == "if" || tok == "else" ||
-       tok == "return" || tok == "let" || tok == "var" || tok == "fn" || tok == "pure" ||
-       tok == "struct" || tok == "soa" || tok == "match" || tok == "requires" || tok == "ensures" ||
-       tok == "push" || tok == "resize" || tok == "clear" || tok == "len" || tok == "bool" ||
-       tok == "u8" || tok == "u32" || tok == "i64" || tok == "f32" || tok == "f64" {
-        return fnv1a_32(tok);
-    }
-    if !is_ident_ch(tok[0]) { return fnv1a_32(tok); } // operators/punctuation preserved!
+    let n = tok.len;
+    if n == 0 { return 0; }
+    let c0 = tok[0];
+    if c0 >= '0' && c0 <= '9' { return 0x4E554D01; } // $NUM
+    if !is_ident_ch(c0) { return fnv1a_32(tok); }     // operators/punctuation preserved!
+    if n < 2 || n > 8 { return 0x49440001; }
+    // Length + first-byte switch eliminates 25 sequential string compares (~1-2 branches, 0 heap!).
+    let is_kw = match n {
+        2 => { (c0 == 'i' && tok == "if") || (c0 == 'f' && tok == "fn") || (c0 == 'u' && tok == "u8") },
+        3 => {
+            match c0 {
+                'f' => { tok == "for" || tok == "f32" || tok == "f64" },
+                'l' => { tok == "let" || tok == "len" },
+                'v' => { tok == "var" },
+                's' => { tok == "soa" },
+                'u' => { tok == "u32" },
+                'i' => { tok == "i64" },
+                _   => { false },
+            }
+        },
+        4 => {
+            match c0 {
+                'e' => { tok == "else" },
+                'l' => { tok == "loop" },
+                'p' => { tok == "pure" || tok == "push" },
+                'b' => { tok == "bool" },
+                _   => { false },
+            }
+        },
+        5 => {
+            match c0 {
+                'w' => { tok == "while" },
+                'm' => { tok == "match" },
+                'c' => { tok == "clear" },
+                _   => { false },
+            }
+        },
+        6 => {
+            match c0 {
+                'r' => { tok == "return" || tok == "resize" },
+                's' => { tok == "struct" },
+                _   => { false },
+            }
+        },
+        7 => { c0 == 'e' && tok == "ensures" },
+        8 => { c0 == 'r' && tok == "requires" },
+        _ => { false },
+    };
+    if is_kw { return fnv1a_32(tok); }
     return 0x49440001; // $ID (immune to alpha-renaming!)
+}
+
+// Single-dispatch AVX2 `vsimd::fma_f32x8` L2 normalization of a 256-dim embedding (0 heap allocs!).
+simd fn l2_normalize_256(v: f32[:]) {
+    var acc0 = vsimd::splat_f32x8(0.0);
+    var acc1 = vsimd::splat_f32x8(0.0);
+    var d: i64 = 0;
+    while d + 16 <= RAG_VEC_DIM {
+        let a = vsimd::load_f32x8(v, d);
+        let b = vsimd::load_f32x8(v, d + 8);
+        acc0 = vsimd::fma_f32x8(a, a, acc0);
+        acc1 = vsimd::fma_f32x8(b, b, acc1);
+        d += 16;
+    }
+    let norm2: f64 = vsimd::hsum_f32x8(acc0 + acc1);
+    if norm2 > 1.0e-12 {
+        let inv = vsimd::splat_f32x8((1.0 / sqrt(norm2)) as f32);
+        var k: i64 = 0;
+        while k + 8 <= RAG_VEC_DIM {
+            vsimd::store_f32x8(v, k, vsimd::load_f32x8(v, k) * inv);
+            k += 8;
+        }
+    } else {
+        v[0] = 1.0;
+    }
 }
 
 fn encode_structural_features(src: const u8[:], terms_out: u32[>..]&, imps_out: u16[>..]&, vec_out: f32[>..]&) {
@@ -263,38 +330,59 @@ fn encode_structural_features(src: const u8[:], terms_out: u32[>..]&, imps_out: 
         vec_out[0] = 1.0;
     }
 
-    // Deduplicate terms with bounded impact counts (`<= 65535`).
+    // O(1) stack open-addressed deduplication with bounded impact counts (`<= 65535`, max 64 unique terms!).
+    var ht_key: u32[128] = [0; 128];
+    var ht_idx: i8[128]  = [-1; 128];
     for rt in raw_terms {
-        var found: i64 = -1;
-        for j in 0..terms_out.len {
-            if terms_out[j] == rt { found = j; break; }
+        var sl = ((rt ^ (rt >> 7) ^ (rt >> 14)) & 127) as i64;
+        while ht_idx[sl] >= 0 && ht_key[sl] != rt {
+            sl = (sl + 1) & 127;
         }
-        if found >= 0 {
-            if imps_out[found] < 60000 { imps_out[found] += 256; }
+        if ht_idx[sl] >= 0 {
+            let j: i64 = ht_idx[sl];
+            if imps_out[j] < 60000 { imps_out[j] += 256; }
         } else if terms_out.len < 64 {
+            let j = terms_out.len;
+            ht_key[sl] = rt;
+            ht_idx[sl] = j as! i8;
             terms_out.push(rt);
             imps_out.push(512);
         }
     }
 
-    // L2-normalize the $D=256$ structural embedding (guard zero norm).
-    var norm2: f64 = 0.0;
-    for d in 0..RAG_VEC_DIM {
-        let vd: f64 = vec_out[d];
-        norm2 += vd * vd;
+    // Single-dispatch AVX2 `vsimd::fma_f32x8` L2-normalization of $D=256$ structural embedding.
+    l2_normalize_256(vec_out[..]);
+}
+
+fn rag_ensure_inc_morsels(rag: PatternRag&, need: i64) {
+    if need <= rag.inc_morsels { return; }
+    var new_tm: gfork_search::MorselMask[>..] = [];
+    var new_sm: gfork_search::MorselMask[>..] = [];
+    new_tm.resize(5 * need, gfork_search::MorselMask {});
+    new_sm.resize(4 * need, gfork_search::MorselMask {});
+    let old = rag.inc_morsels;
+    if old > 0 {
+        for t in 0..5 {
+            for mi in 0..old { new_tm[t * need + mi] = rag.tenant_masks[t * old + mi]; }
+        }
+        for s in 0..4 {
+            for mi in 0..old { new_sm[s * need + mi] = rag.shield_bit_masks[s * old + mi]; }
+        }
     }
-    if norm2 > 1.0e-12 {
-        let inv = (1.0 / sqrt(norm2)) as f32;
-        for d in 0..RAG_VEC_DIM { vec_out[d] *= inv; }
-    } else {
-        vec_out[0] = 1.0;
-    }
+    rag.tenant_masks.clear();
+    rag.tenant_masks.append(new_tm[..]);
+    rag.shield_bit_masks.clear();
+    rag.shield_bit_masks.append(new_sm[..]);
+    rag.inc_morsels = need;
 }
 
 fn rag_init(rag: PatternRag&, s_idx: gfork_search::SearchIndex&, s_lex: gfork_search::LexicalIndex&) -> bool {
     rag.metas.clear();
     rag.text_pool.clear();
     rag.graduated.clear();
+    rag.inc_morsels = 0;
+    rag.tenant_masks.clear();
+    rag.shield_bit_masks.clear();
     rag.next_id = 1;
     gfork_search::lex_reset(s_lex);
     let ok = gfork_search::search_init(s_idx, RAG_VEC_DIM);
@@ -343,12 +431,33 @@ fn rag_upsert(rag: PatternRag&, s_idx: gfork_search::SearchIndex&, s_lex: gfork_
         after_off: ao, after_len: al,
         cert_hex_off: co, cert_hex_len: cl,
     });
+    let d_slot = gfork_search::search_doc_slot(s_idx, doc_id);
+    if d_slot >= 0 {
+        let mi = d_slot / gfork_search::MORSEL_DOCS;
+        let bit = d_slot % gfork_search::MORSEL_DOCS;
+        rag_ensure_inc_morsels(rag, mi + 1);
+        let w = bit >> 6;
+        let bmask = (1 as u64) << ((bit & 63) as! u64);
+        if tenant_id >= 1 && tenant_id <= 5 {
+            let tid0: i64 = tenant_id - 1;
+            let ti = tid0 * rag.inc_morsels + mi;
+            rag.tenant_masks[ti].words[w] |= bmask;
+            if bit + 1 > rag.tenant_masks[ti].len { rag.tenant_masks[ti].len = bit + 1; }
+        }
+        for sb in 0..4 {
+            if (shield_mask & ((1 as u32) << (sb as! u32))) != 0 {
+                let si = sb * rag.inc_morsels + mi;
+                rag.shield_bit_masks[si].words[w] |= bmask;
+                if bit + 1 > rag.shield_bit_masks[si].len { rag.shield_bit_masks[si].len = bit + 1; }
+            }
+        }
+    }
     rag.next_id += 1;
     return doc_id, true;
 }
 
 // Tier-B `<0.25 ms` hybrid query (`search_bmw_u16` + FWHT D=256 1-bit RaBitQ + `rrf_fuse` with
-// `MorselMask` §8.2 shield & bottleneck pre-filter + strict multi-tenant isolation!).
+// incremental O(`n_morsels`) `(tenant, shield)` `MorselMask` pre-filter & strict multi-tenant isolation!).
 fn rag_query_top3(rag: const PatternRag&, s_idx: const gfork_search::SearchIndex&, s_lex: const gfork_search::LexicalIndex&,
                   tenant_id: u32, target_shield_mask: u32,
                   want_bn: prof::BottleneckClass, filter_bn: bool,
@@ -360,24 +469,41 @@ fn rag_query_top3(rag: const PatternRag&, s_idx: const gfork_search::SearchIndex
     var vec: f32[>..] = [];
     encode_structural_features(query_src, terms, imps, vec);
 
-    // Build attribute `MorselMask` enforcing §8.2 shield compatibility & optional bottleneck filter!
+    // O(n_morsels) incremental `(tenant, shield)` MorselMask fast path when `!filter_bn` & tenant in 1..5!
     let n_morsels = s_idx.live_morsels.len;
     var attr_masks: gfork_search::MorselMask[>..] = [];
     attr_masks.resize(n_morsels, gfork_search::MorselMask {});
-    let bn_u8 = bottleneck_to_u8(want_bn);
-    for m in rag.metas {
-        if m.tenant_id != tenant_id { continue; }
-        // Exclude any exemplar whose `shield_mask` conflicts with the target's §8.2 shields!
-        if (m.shield_mask & target_shield_mask) != 0 { continue; }
-        if filter_bn && m.bottleneck != bn_u8 { continue; }
-        let d = gfork_search::search_doc_slot(s_idx, m.doc_id);
-        if d < 0 { continue; }
-        let mi = d / gfork_search::MORSEL_DOCS;
-        let bit = d % gfork_search::MORSEL_DOCS;
-        if mi >= 0 && mi < attr_masks.len {
-            let w = bit >> 6;
-            attr_masks[mi].words[w] |= (1 as u64) << ((bit & 63) as! u64);
-            if bit + 1 > attr_masks[mi].len { attr_masks[mi].len = bit + 1; }
+    if !filter_bn && tenant_id >= 1 && tenant_id <= 5 && (target_shield_mask & ~15) == 0 && rag.inc_morsels > 0 {
+        let tid0: i64 = tenant_id - 1;
+        let tbase = tid0 * rag.inc_morsels;
+        let lim = if n_morsels < rag.inc_morsels { n_morsels } else { rag.inc_morsels };
+        for mi in 0..lim {
+            var m = rag.tenant_masks[tbase + mi];
+            for sb in 0..4 {
+                if (target_shield_mask & ((1 as u32) << (sb as! u32))) != 0 {
+                    let sidx = sb * rag.inc_morsels + mi;
+                    for w in 0..gfork_search::MORSEL_WORDS {
+                        m.words[w] &= ~rag.shield_bit_masks[sidx].words[w];
+                    }
+                }
+            }
+            attr_masks[mi] = m;
+        }
+    } else {
+        let bn_u8 = bottleneck_to_u8(want_bn);
+        for m in rag.metas {
+            if m.tenant_id != tenant_id { continue; }
+            if (m.shield_mask & target_shield_mask) != 0 { continue; }
+            if filter_bn && m.bottleneck != bn_u8 { continue; }
+            let d = gfork_search::search_doc_slot(s_idx, m.doc_id);
+            if d < 0 { continue; }
+            let mi = d / gfork_search::MORSEL_DOCS;
+            let bit = d % gfork_search::MORSEL_DOCS;
+            if mi >= 0 && mi < attr_masks.len {
+                let w = bit >> 6;
+                attr_masks[mi].words[w] |= (1 as u64) << ((bit & 63) as! u64);
+                if bit + 1 > attr_masks[mi].len { attr_masks[mi].len = bit + 1; }
+            }
         }
     }
 

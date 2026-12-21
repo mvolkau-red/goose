@@ -21,7 +21,7 @@ fn test_smoothe_and_estitch() {
     let _ = egraph::merge(g, m, sh);
     egraph::rebuild(g);
 
-    var op_c: f64[21] = [1.0; 21];
+    var op_c: f64[23] = [1.0; 23];
     let base_cm = egraph::default_cost_model();
     gfork_evolve::cost_model_to_vec(base_cm, op_c[..]);
 
@@ -405,9 +405,9 @@ fn main() {
                                         prof::BottleneckClass.Alloc, "deforest", base_src, good_cand);
 
     let cfg = gfork_evolve::OptimizeConfig {};
-    let base_ns: f64[5] = [1200.0, 1180.0, 1210.0, 1190.0, 1205.0];
-    let fast_ns: f64[5] = [410.0, 405.0, 415.0, 400.0, 412.0];
-    let slow_ns: f64[5] = [1350.0, 1340.0, 1360.0, 1355.0, 1345.0];
+    let base_ns: f64[10] = [1200.0, 1180.0, 1210.0, 1190.0, 1205.0, 1195.0, 1202.0, 1188.0, 1212.0, 1198.0];
+    let fast_ns: f64[10] = [410.0, 405.0, 415.0, 400.0, 412.0, 408.0, 414.0, 403.0, 411.0, 407.0];
+    let slow_ns: f64[10] = [1350.0, 1340.0, 1360.0, 1355.0, 1345.0, 1352.0, 1348.0, 1362.0, 1351.0, 1349.0];
 
     var r_good = gfork_evolve::OptimizeResult {};
     assert(gfork_evolve::optimize(base_f[..], "hot_sum", good_cand, base_ns[..], fast_ns[..], rag, s_idx, s_lex, cfg, r_good));

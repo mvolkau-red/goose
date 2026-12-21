@@ -724,40 +724,35 @@ pure fn eggmind_schedule_rules(sched: i64) -> const u8[:] {
     return EGGMIND_RULE_ALL[..];
 }
 
+// 23-byte O(1) `.rodata` bucket LUT for `egraph::OP_*` (CP-111: eliminates 12-branch if-else chain).
+const EGGMIND_OP_BUCKET: u8[23] = [
+    0, 1, 2, 2, 3, 4, 4, 5, 5, 5, 5, 6, 7, 7, 7, 8, 9, 10, 11, 11, 11, 11, 11,
+];
+
 // O(N) structural feature extraction from an `EGraph` (0 heap allocations).
 fn eggmind_extract_features(g: const egraph::EGraph&, nan_shield: bool, bnd_shield: bool,
                             out: f32[16]&) {
     for i in 0..16 { out[i] = 0.0; }
     let nn = g.nodes.len;
     let nc = g.parent.len;
-    let nn_f = if nn > 0 { nn as f32 } else { 1.0 };
-    let n_norm = (nn as f32) / 256.0;
-    let c_norm = (nc as f32) / 256.0;
+    let inv_nn: f32 = if nn > 0 { 1.0 / nn } else { 1.0 };
+    let n_norm = (nn as f32) * (1.0 / 256.0);
+    let c_norm = (nc as f32) * (1.0 / 256.0);
     out[0] = if n_norm > 4.0 { 4.0 } else { n_norm };
     out[1] = if c_norm > 4.0 { 4.0 } else { c_norm };
     var cnt: i64[12] = [0; 12];
     for i in 0..nn {
-        let op = g.nodes[i].op;
-        if op == egraph::OP_CONST { cnt[0] += 1; }
-        else if op == egraph::OP_VAR { cnt[1] += 1; }
-        else if op == egraph::OP_ADD || op == egraph::OP_SUB { cnt[2] += 1; }
-        else if op == egraph::OP_MUL { cnt[3] += 1; }
-        else if op == egraph::OP_SHL || op == egraph::OP_SHR { cnt[4] += 1; }
-        else if op == egraph::OP_AND || op == egraph::OP_OR || op == egraph::OP_XOR || op == egraph::OP_NOT { cnt[5] += 1; }
-        else if op == egraph::OP_EQ { cnt[6] += 1; }
-        else if op == egraph::OP_LAND || op == egraph::OP_LOR || op == egraph::OP_LNOT { cnt[7] += 1; }
-        else if op == egraph::OP_FILTER { cnt[8] += 1; }
-        else if op == egraph::OP_SCAN { cnt[9] += 1; }
-        else if op == egraph::OP_JOIN { cnt[10] += 1; }
-        else { cnt[11] += 1; }
+        let op: i64 = g.nodes[i].op;
+        let b: i64 = if op < 23 { EGGMIND_OP_BUCKET[op] } else { 11 };
+        cnt[b] += 1;
     }
-    for k in 0..12 { out[2 + k] = cnt[k] / nn_f; }
+    for k in 0..12 { out[2 + k] = cnt[k] * inv_nn; }
     out[14] = if nan_shield { 1.0 } else { 0.0 };
     out[15] = if bnd_shield { 1.0 } else { 0.0 };
 }
 
-// SIMD `vsimd::fma_f32x8` forward pass over frozen 21.52 KiB `.rodata` weights (0 heap allocs).
-fn eggmind_predict_from_features(x: const f32[16]&) -> i64 {
+// SIMD `vsimd::fma_f32x8` forward pass over frozen 21.52 KiB `.rodata` weights (0 heap allocs, CP-111 `simd fn`).
+simd fn eggmind_predict_from_features(x: const f32[16]&) -> i64 {
     for i in 0..16 {
         if !(x[i] * 0.0 == 0.0) { return EGGMIND_SCHED_FULL; }
     }
@@ -775,28 +770,134 @@ fn eggmind_predict_from_features(x: const f32[16]&) -> i64 {
     var h2: f32[64] = [0.0; 64];
     for o in 0..64 {
         let base = o * 64;
-        var acc = z8;
+        var acc0 = z8;
+        var acc1 = z8;
         var k: i64 = 0;
         while k < 64 {
-            acc = vsimd::fma_f32x8(vsimd::load_f32x8(EGGMIND_W2[..], base + k),
-                                   vsimd::load_f32x8(h1[..], k), acc);
-            k += 8;
+            acc0 = vsimd::fma_f32x8(vsimd::load_f32x8(EGGMIND_W2[..], base + k),
+                                    vsimd::load_f32x8(h1[..], k), acc0);
+            acc1 = vsimd::fma_f32x8(vsimd::load_f32x8(EGGMIND_W2[..], base + k + 8),
+                                    vsimd::load_f32x8(h1[..], k + 8), acc1);
+            k += 16;
         }
-        let v = vsimd::hsum_f32x8(acc) + EGGMIND_B2[o];
+        let v = vsimd::hsum_f32x8(acc0 + acc1) + EGGMIND_B2[o];
         h2[o] = if v > 0.0 { v } else { 0.0 };
     }
     var best_cls: i64 = EGGMIND_SCHED_FULL;
     var best_val: f32 = -1.0e30 as f32;
     for c in 0..4 {
         let base = c * 64;
-        var acc = z8;
+        var acc0 = z8;
+        var acc1 = z8;
         var k: i64 = 0;
         while k < 64 {
-            acc = vsimd::fma_f32x8(vsimd::load_f32x8(EGGMIND_W3[..], base + k),
-                                   vsimd::load_f32x8(h2[..], k), acc);
-            k += 8;
+            acc0 = vsimd::fma_f32x8(vsimd::load_f32x8(EGGMIND_W3[..], base + k),
+                                    vsimd::load_f32x8(h2[..], k), acc0);
+            acc1 = vsimd::fma_f32x8(vsimd::load_f32x8(EGGMIND_W3[..], base + k + 8),
+                                    vsimd::load_f32x8(h2[..], k + 8), acc1);
+            k += 16;
         }
-        let logit = vsimd::hsum_f32x8(acc) + EGGMIND_B3[c];
+        let logit = vsimd::hsum_f32x8(acc0 + acc1) + EGGMIND_B3[c];
+        if logit > best_val {
+            best_val = logit;
+            best_cls = c;
+        }
+    }
+    return best_cls;
+}
+
+// Compact symmetric Q4 (nibble-packed) quantized `.rodata` representation (`3,744 B` = 3.66 KiB vs 21.52 KiB f32!).
+// Packs 2 signed 4-bit weights `[-7..+7]` biased by `+8` into each byte + per-row `f32` scale.
+struct EggMindQ4Pack {
+    w1_q4: u8[512]   = [0; 512],
+    s1:    f32[64]   = [0.0; 64],
+    w2_q4: u8[2048]  = [0; 2048],
+    s2:    f32[64]   = [0.0; 64],
+    w3_q4: u8[128]   = [0; 128],
+    s3:    f32[4]    = [0.0; 4],
+}
+
+fn quant_row_q4(src: const f32[:], row_off: i64, cols: i64, dst_q4: u8[:], dst_off: i64) -> f32 {
+    var mx: f32 = 0.0;
+    for k in 0..cols {
+        let v = src[row_off + k];
+        let a = if v < 0.0 { -v } else { v };
+        if a > mx { mx = a; }
+    }
+    let scale = if mx > 1.0e-12 { mx / 7.0 } else { 1.0 };
+    let inv_s = 1.0 / scale;
+    var k: i64 = 0;
+    while k < cols {
+        let f0 = src[row_off + k] * inv_s;
+        var q0: i32 = (if f0 >= 0.0 { f0 + 0.5 } else { f0 - 0.5 }) as! i32;
+        if q0 < -7 { q0 = -7; }
+        if q0 > 7 { q0 = 7; }
+        let f1 = src[row_off + k + 1] * inv_s;
+        var q1: i32 = (if f1 >= 0.0 { f1 + 0.5 } else { f1 - 0.5 }) as! i32;
+        if q1 < -7 { q1 = -7; }
+        if q1 > 7 { q1 = 7; }
+        dst_q4[dst_off + (k >> 1)] = (((q0 + 8) as! u8) & 15) | ((((q1 + 8) as! u8) & 15) << 4);
+        k += 2;
+    }
+    return scale;
+}
+
+fn eggmind_pack_q4() -> EggMindQ4Pack {
+    var p = EggMindQ4Pack {};
+    for o in 0..64 {
+        p.s1[o] = quant_row_q4(EGGMIND_W1[..], o * 16, 16, p.w1_q4[..], o * 8);
+    }
+    for o in 0..64 {
+        p.s2[o] = quant_row_q4(EGGMIND_W2[..], o * 64, 64, p.w2_q4[..], o * 32);
+    }
+    for c in 0..4 {
+        p.s3[c] = quant_row_q4(EGGMIND_W3[..], c * 64, 64, p.w3_q4[..], c * 32);
+    }
+    return p;
+}
+
+pure fn eggmind_predict_from_features_q4(pack: const EggMindQ4Pack&, x: const f32[16]&) -> i64 {
+    for i in 0..16 {
+        if !(x[i] * 0.0 == 0.0) { return EGGMIND_SCHED_FULL; }
+    }
+    var h1: f32[64] = [0.0; 64];
+    for o in 0..64 {
+        let base = o * 8;
+        var acc: f32 = 0.0;
+        for b in 0..8 {
+            let byte = pack.w1_q4[base + b];
+            let q0: f32 = ((byte & 15) as i32) - 8;
+            let q1: f32 = ((byte >> 4) as i32) - 8;
+            acc += q0 * x[b * 2] + q1 * x[b * 2 + 1];
+        }
+        let v = acc * pack.s1[o] + EGGMIND_B1[o];
+        h1[o] = if v > 0.0 { v } else { 0.0 };
+    }
+    var h2: f32[64] = [0.0; 64];
+    for o in 0..64 {
+        let base = o * 32;
+        var acc: f32 = 0.0;
+        for b in 0..32 {
+            let byte = pack.w2_q4[base + b];
+            let q0: f32 = ((byte & 15) as i32) - 8;
+            let q1: f32 = ((byte >> 4) as i32) - 8;
+            acc += q0 * h1[b * 2] + q1 * h1[b * 2 + 1];
+        }
+        let v = acc * pack.s2[o] + EGGMIND_B2[o];
+        h2[o] = if v > 0.0 { v } else { 0.0 };
+    }
+    var best_cls: i64 = EGGMIND_SCHED_FULL;
+    var best_val: f32 = -1.0e30 as f32;
+    for c in 0..4 {
+        let base = c * 32;
+        var acc: f32 = 0.0;
+        for b in 0..32 {
+            let byte = pack.w3_q4[base + b];
+            let q0: f32 = ((byte & 15) as i32) - 8;
+            let q1: f32 = ((byte >> 4) as i32) - 8;
+            acc += q0 * h2[b * 2] + q1 * h2[b * 2 + 1];
+        }
+        let logit = acc * pack.s3[c] + EGGMIND_B3[c];
         if logit > best_val {
             best_val = logit;
             best_cls = c;

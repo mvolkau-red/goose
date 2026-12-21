@@ -5,7 +5,7 @@
 // await/when, skip, print, assert, goto, and nested labels.
 // Uses global mark-stacks (zero dynamic locals across recursive calls).
 
-import std;
+import std, comptime;
 #import std, comptime;
 
 // ---------------------------------------------------------------- lexer
@@ -1563,109 +1563,11 @@ fn pcal_translate(text: const u8[:]) -> i64 {
     return cend + 2;
 }
 
-// Stage 42A: Comptime `.rodata` PtrHash (pilot-byte MPHF) tables for `front.goose`
-// (hosted in acyclic `pcal.goose` so circular `front <-> interp` imports stay comptime-free
-// and compiled TLA checkers carry 0 B of lexer/frontend tables).
-pure fn ptr_fnv1a(s: const u8[:]) -> u32 {
-    var h: u32 = 2166136261;
-    for b in s { h = (h ^ b) * 16777619; }
-    return h;
-}
-
-pure fn ptr_slot(h: u32, pilot: u8) -> i64 {
-    let x = h ^ ((pilot as u32) * 2654435761);
-    return ((x ^ (x >> 16)) * 2246822519) >> 26;
-}
-
+// Stage 44A (`CP-133`): Deleted 105-LOC duplicate PtrHash generator — delegates directly to
+// canonical `stdlib/comptime.goose::emit_static_dispatch` (SWAR Tier-0 for <= 8B ops, PtrHash
+// Tier-2 for `BI_OP` [40] and `\op` `BS_OP` [30]; 0 B overhead in compiled checkers!).
 #insert #run {
-    fn ct_fnv1a(s: const u8[:]) -> u32 {
-        var h: u32 = 2166136261;
-        for b in s { h = (h ^ b) * 16777619; }
-        return h;
-    }
-    fn ct_slot(h: u32, pilot: u8) -> i64 {
-        let x = h ^ ((pilot as u32) * 2654435761);
-        return ((x ^ (x >> 16)) * 2246822519) >> 26;
-    }
-    fn ct_emit_ptrhash(pfx: const u8[:], keys: const (const u8[:])[:], v1s: const i64[:], v2s: const i64[:]) {
-        var b_cnt: i64[32] = [0; 32];
-        var kh: u32[64] = [0; 64];
-        var kb: i64[64] = [0; 64];
-        let n = keys.len;
-        for i in 0..n {
-            let h = ct_fnv1a(keys[i]);
-            kh[i] = h;
-            let b = (h & 31) as i64;
-            kb[i] = b;
-            b_cnt[b] += 1;
-        }
-        var order: i64[32] = [0; 32];
-        for b in 0..32 { order[b] = b; }
-        for i in 0..32 {
-            for j in i + 1..32 {
-                if b_cnt[order[j]] > b_cnt[order[i]] {
-                    let tmp = order[i]; order[i] = order[j]; order[j] = tmp;
-                }
-            }
-        }
-        var used: bool[64] = [false; 64];
-        var pilots: u8[32] = [0; 32];
-        var slot_k: i64[64] = [-1; 64];
-        for oi in 0..32 {
-            let b = order[oi];
-            if b_cnt[b] == 0 { continue; }
-            var found = false;
-            for pv in 0..256 {
-                let p = pv as! u8;
-                var ok = true;
-                var local: i64[8] = [0; 8];
-                var ln: i64 = 0;
-                for i in 0..n {
-                    if kb[i] != b { continue; }
-                    let sl = ct_slot(kh[i], p);
-                    if used[sl] { ok = false; break; }
-                    for k in 0..ln { if local[k] == sl { ok = false; break; } }
-                    if !ok { break; }
-                    local[ln] = sl;
-                    ln += 1;
-                }
-                if ok {
-                    pilots[b] = p;
-                    for i in 0..n {
-                        if kb[i] != b { continue; }
-                        let sl = ct_slot(kh[i], p);
-                        used[sl] = true;
-                        slot_k[sl] = i;
-                    }
-                    found = true;
-                    break;
-                }
-            }
-            assert(found);
-        }
-        var out: u8[>..] = [];
-        format(out, "const ", pfx, "_PILOT: u8[32] = [");
-        for b in 0..32 { if b > 0 { out.append(","); } format(out, pilots[b]); }
-        format(out, "];\nconst ", pfx, "_KEY: (const u8[:])[64] = [");
-        for s in 0..64 {
-            if s > 0 { out.append(","); }
-            out.push('"');
-            if slot_k[s] >= 0 {
-                let k = keys[slot_k[s]];
-                for ch in k {
-                    if ch == '\\' || ch == '"' { out.push('\\'); }
-                    out.push(ch);
-                }
-            }
-            out.push('"');
-        }
-        format(out, "];\nconst ", pfx, "_V1: i8[64] = [");
-        for s in 0..64 { if s > 0 { out.append(","); } format(out, if slot_k[s] >= 0 { v1s[slot_k[s]] } else { -1 }); }
-        format(out, "];\nconst ", pfx, "_V2: u8[64] = [");
-        for s in 0..64 { if s > 0 { out.append(","); } format(out, if slot_k[s] >= 0 { v2s[slot_k[s]] } else { 0 }); }
-        out.append("];\n");
-        emit(out[..]);
-    }
+    var out: u8[>..] = [];
     let u_keys: (const u8[:])[29] = [
         "∧", "∨", "¬", "∈", "∉", "∪", "∩", "⊆", "↦", "→",
         "⇒", "⇔", "≡", "≠", "∃", "∀", "□", "◇", "∘", "≤",
@@ -1681,7 +1583,12 @@ pure fn ptr_slot(h: u32, pilot: u8) -> i64 {
         3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
         3, 3, 2, 3, 3, 3, 3, 3, 2,
     ];
-    ct_emit_ptrhash("UNI_OP", u_keys[..], u_v1[..], u_v2[..]);
+    assert(emit_static_dispatch(out, "uni_op_idx", u_keys[..]));
+    out.append("const UNI_OP_V1: i8[29] = [");
+    for i in 0..29 { if i > 0 { out.push(','); } format(out, u_v1[i]); }
+    out.append("];\nconst UNI_OP_V2: u8[29] = [");
+    for i in 0..29 { if i > 0 { out.push(','); } format(out, u_v2[i]); }
+    out.append("];\n");
 
     let a_keys: (const u8[:])[22] = [
         "/\\", "\\/", "|->", "->", "=>", "<=>", "~>", "[]", "<-", "==",
@@ -1698,7 +1605,12 @@ pure fn ptr_slot(h: u32, pilot: u8) -> i64 {
         2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
         3, 3,
     ];
-    ct_emit_ptrhash("ASC_OP", a_keys[..], a_v1[..], a_v2[..]);
+    assert(emit_static_dispatch(out, "asc_op_idx", a_keys[..]));
+    out.append("const ASC_OP_V1: i8[22] = [");
+    for i in 0..22 { if i > 0 { out.push(','); } format(out, a_v1[i]); }
+    out.append("];\nconst ASC_OP_V2: u8[22] = [");
+    for i in 0..22 { if i > 0 { out.push(','); } format(out, a_v2[i]); }
+    out.append("];\n");
 
     let b_keys: (const u8[:])[40] = [
         "Seq", "Cardinality", "ToString", "Len", "Append", "Head", "Tail", "SubSeq", "SelectSeq", "IsFiniteSet",
@@ -1706,17 +1618,30 @@ pure fn ptr_slot(h: u32, pilot: u8) -> i64 {
         "CopiesIn", "BagCardinality", "BagUnion", "SubBag", "Max", "Min", "Sum", "FoldSet", "Front", "Last",
         "Cons", "Reverse", "Range", "ToSet", "RemoveAt", "InsertAt", "FoldLeft", "FoldRight", "Restrict", "IsInjective",
     ];
-    let b_v1: i64[40] = [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
-        10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-        30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-    ];
     let b_v2: i64[40] = [
         1, 1, 1, 1, 2, 1, 1, 3, 2, 1,
         1, 2, 2, 1, 2, 1, 1, 1, 1, 2,
         2, 1, 1, 1, 1, 1, 1, 3, 1, 1,
         2, 1, 1, 1, 2, 3, 3, 3, 2, 1,
     ];
-    ct_emit_ptrhash("BI_OP", b_keys[..], b_v1[..], b_v2[..]);
+    assert(emit_static_dispatch(out, "bi_op_idx", b_keys[..]));
+    out.append("const BI_OP_V2: u8[40] = [");
+    for i in 0..40 { if i > 0 { out.push(','); } format(out, b_v2[i]); }
+    out.append("];\n");
+
+    let bs_keys: (const u8[:])[30] = [
+        "in", "notin", "cup", "union", "cap", "intersect", "subseteq", "subset", "supset", "supseteq",
+        "land", "lor", "lnot", "neg", "leq", "le", "geq", "ge", "neq", "equiv",
+        "E", "A", "X", "times", "div", "oplus", "ominus", "sqsubseteq", "o", "circ",
+    ];
+    let bs_v1: i64[30] = [
+        13, 14, 15, 15, 16, 16, 18, 65, 66, 67,
+        10, 11, 12, 12, 32, 32, 33, 33, 22, 53,
+        25, 26, 56, 56, 60, 62, 63, 64, 29, 29,
+    ];
+    assert(emit_static_dispatch(out, "bs_op_idx", bs_keys[..]));
+    out.append("const BS_OP_V1: i8[30] = [");
+    for i in 0..30 { if i > 0 { out.push(','); } format(out, bs_v1[i]); }
+    out.append("];\n");
+    emit(out[..]);
 };

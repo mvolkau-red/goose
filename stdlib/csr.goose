@@ -95,3 +95,24 @@ pure fn slice_get<T>(c: const CsrSlice<T>&, i: i64) -> const T[:] {
     assert(hi <= c.data.len);
     return c.data[lo..hi];
 }
+
+// Direct zero-copy scatter builder (`CP-117`): computes monotonic prefix sums from `counts[0..n_rows]`
+// into sealed `c.offs`, resizes `c.data`, and initializes `write_pos[0..n_rows]` in place so callers
+// scatter straight into `c.data` with 0 secondary data allocation or copy!
+fn slice_init_scatter<T>(c: CsrSlice<T>&, counts: const u32[:], write_pos: u32[:], fill: T) {
+    let nr = counts.len;
+    assert(write_pos.len >= nr);
+    c.offs.clear();
+    c.offs.resize(nr + 1, 0);
+    var acc: i64 = 0;
+    for r in 0..nr {
+        assert(acc <= 0xFFFFFFFF);
+        c.offs[r] = acc as! u32;
+        write_pos[r] = acc as! u32;
+        acc += counts[r];
+    }
+    assert(acc <= 0xFFFFFFFF);
+    c.offs[nr] = acc as! u32;
+    c.data.clear();
+    c.data.resize(acc, fill);
+}

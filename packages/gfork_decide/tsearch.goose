@@ -157,6 +157,51 @@ pure fn verify_pointer_grounded(reg: const ChunkRegistry&, caller_tenant: u32,
 
 // Decoupled 3-rollout `T-Search` pointer-only retrieval over live Stage 39B `GforkSearch`:
 // Deduplicates per-rollout doc_ids, fuses via deterministic RRF (`1 / (60 + rank + 1)`),
+// Deterministic `(score desc, id asc)` comparator & O(N log N) heapsort for T-Search RRF hits (`CP-117`).
+pure inline fn tsearch_hit_better(sa: f64, ia: u32, sb: f64, ib: u32) -> bool {
+    return sa > sb || (sa == sb && ia < ib);
+}
+
+fn tsearch_sort_hits(ids: u32[:], scs: f64[:]) {
+    let n = ids.len;
+    if n <= 1 { return; }
+    // Max-heap ordered by WORST at root so extracting from end leaves `(score desc, id asc)`.
+    var start = (n >> 1) - 1;
+    while start >= 0 {
+        var root = start;
+        while root * 2 + 1 < n {
+            var ch = root * 2 + 1;
+            if ch + 1 < n && tsearch_hit_better(scs[ch], ids[ch], scs[ch + 1], ids[ch + 1]) {
+                ch += 1;
+            }
+            if tsearch_hit_better(scs[root], ids[root], scs[ch], ids[ch]) {
+                let ti = ids[root]; ids[root] = ids[ch]; ids[ch] = ti;
+                let ts = scs[root]; scs[root] = scs[ch]; scs[ch] = ts;
+                root = ch;
+            } else { break; }
+        }
+        start -= 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let ti = ids[end]; ids[end] = ids[0]; ids[0] = ti;
+        let ts = scs[end]; scs[end] = scs[0]; scs[0] = ts;
+        var root: i64 = 0;
+        while root * 2 + 1 < end {
+            var ch = root * 2 + 1;
+            if ch + 1 < end && tsearch_hit_better(scs[ch], ids[ch], scs[ch + 1], ids[ch + 1]) {
+                ch += 1;
+            }
+            if tsearch_hit_better(scs[root], ids[root], scs[ch], ids[ch]) {
+                let ti2 = ids[root]; ids[root] = ids[ch]; ids[ch] = ti2;
+                let ts2 = scs[root]; scs[root] = scs[ch]; scs[ch] = ts2;
+                root = ch;
+            } else { break; }
+        }
+        end -= 1;
+    }
+}
+
 // enforces Layer-3a grounding + tenant ACL, and fails CLOSED (`escalate = true`) on uninitialized CRC!
 fn tsearch_retrieve_grounded(idx: const gfork_search::SearchIndex&,
                              reg: const ChunkRegistry&,
@@ -171,14 +216,35 @@ fn tsearch_retrieve_grounded(idx: const gfork_search::SearchIndex&,
     if k_out_in <= 0 { return 0, true; }
     let k_out = if k_out_in > MAX_TSEARCH_K { MAX_TSEARCH_K } else { k_out_in };
 
+    // CP-117: Build tenant MorselMask ONCE and share across all 3 dense rollouts!
+    var masks: gfork_search::MorselMask[>..] = [];
+    let empty_attr: gfork_search::MorselMask[0] = [];
+    let cnt = gfork_search::build_tenant_morsel_masks(idx, caller_tenant, empty_attr[..], false, masks);
+    if cnt <= 0 { return 0, true; }
+    var isq: i64 = 1;
+    while (isq + 1) * (isq + 1) <= idx.num_clusters { isq += 1; }
+    let nprobe = clamp(isq, 1, 16);
+    let k_req = k_out * 2;
+    let rescore_m = clamp(k_req * 6, 32, 256);
+
     var h0: gfork_search::SearchHit[>..] = [];
     var h1: gfork_search::SearchHit[>..] = [];
     var h2: gfork_search::SearchHit[>..] = [];
-    let _ = gfork_search::search_dense_simple(idx, q_rollout0, h0, k_out * 2, caller_tenant);
-    let _ = gfork_search::search_dense_simple(idx, q_rollout1, h1, k_out * 2, caller_tenant);
-    let _ = gfork_search::search_dense_simple(idx, q_rollout2, h2, k_out * 2, caller_tenant);
+    let _ = gfork_search::search_dense(idx, caller_tenant, q_rollout0, masks[..], cnt, k_req, nprobe, rescore_m, h0);
+    let _ = gfork_search::search_dense(idx, caller_tenant, q_rollout1, masks[..], cnt, k_req, nprobe, rescore_m, h1);
+    let _ = gfork_search::search_dense(idx, caller_tenant, q_rollout2, masks[..], cnt, k_req, nprobe, rescore_m, h2);
 
-    // Deterministic 3-rollout RRF (`k=60`) with per-pass duplicate doc_id suppression!
+    // Deterministic 3-rollout RRF (`k=60`) with O(N) open-addressed dedup (`CP-117`)!
+    let n_raw = h0.len + h1.len + h2.len;
+    if n_raw == 0 { return 0, true; }
+    var cap: i64 = 16;
+    while cap < n_raw * 2 { cap <<= 1; }
+    let mask = (cap - 1) as! u64;
+    var ht_id: u32[>..] = [];
+    var ht_idx: i32[>..] = [];
+    ht_id.resize(cap, 0);
+    ht_idx.resize(cap, -1);
+
     var ids: u32[>..] = [];
     var scs: f64[>..] = [];
     var seen_pass: u8[>..] = [];
@@ -188,18 +254,20 @@ fn tsearch_retrieve_grounded(idx: const gfork_search::SearchIndex&,
         for r in 0..cur.len {
             let cid = cur[r].doc_id;
             let add = 1.0 / (60.0 + (r + 1));
-            var found = false;
-            for j in 0..ids.len {
-                if ids[j] == cid {
-                    if (seen_pass[j] & pbit) == 0 {
-                        scs[j] += add;
-                        seen_pass[j] |= pbit;
-                    }
-                    found = true;
-                    break;
-                }
+            var sl = (gfork_search::splitmix64(cid) & mask) as! i64;
+            while ht_idx[sl] >= 0 && ht_id[sl] != cid {
+                sl = (sl + 1) & (cap - 1);
             }
-            if !found {
+            if ht_idx[sl] >= 0 {
+                let j = ht_idx[sl] as i64;
+                if (seen_pass[j] & pbit) == 0 {
+                    scs[j] += add;
+                    seen_pass[j] |= pbit;
+                }
+            } else {
+                let j = ids.len;
+                ht_id[sl] = cid;
+                ht_idx[sl] = j as! i32;
                 ids.push(cid);
                 scs.push(add);
                 seen_pass.push(pbit);
@@ -207,20 +275,9 @@ fn tsearch_retrieve_grounded(idx: const gfork_search::SearchIndex&,
         }
     }
 
-    // Deterministic sort `(rrf_score desc, chunk_id asc)` + Layer-3a Grounding & Tenant ACL gate!
+    // Deterministic O(N log N) sort `(rrf_score desc, chunk_id asc)` + Layer-3a Grounding & Tenant ACL gate!
+    tsearch_sort_hits(ids[..], scs[..]);
     let n = ids.len;
-    for i in 0..n {
-        var best = i;
-        for j in (i + 1)..n {
-            if scs[j] > scs[best] || (scs[j] == scs[best] && ids[j] < ids[best]) {
-                best = j;
-            }
-        }
-        if best != i {
-            let ti = ids[i]; ids[i] = ids[best]; ids[best] = ti;
-            let ts = scs[i]; scs[i] = scs[best]; scs[best] = ts;
-        }
-    }
 
     for i in 0..n {
         if out_ptrs.len >= k_out { break; }

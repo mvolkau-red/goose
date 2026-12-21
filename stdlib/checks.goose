@@ -1963,3 +1963,129 @@ fn actor_topology() {
                     "checks::actor_topology: cyclic actor mailbox topology detected (break feedback loops asynchronously via WAL)");
     }
 }
+
+// ---- Stage 44A (`CP-149`): Roc-Style Declarative `sandbox_policy` Over Axiom A3 `effects<F>()` ----
+// Forbids ambient `Fs | Net | OsTime | Thread | Extern | Trusted` effects in user app functions unless
+// explicitly allowed via `allowed_effects` OR capability-mediated via a strict `cap::Fs` / `cap::Net` /
+// `cap::Clock` parameter (and blocks forging `cap::root()`, calling `@sandbox_host` helpers, or bypassing
+// `cap::*` with direct ambient `os::*` / `fs::*` / `proc::*` / `extern` calls!).
+const SANDBOX_DEFAULT_ALLOWED: i64 = EF_ALLOC | EF_BLOCKING | EF_ABORT | EF_AS_NARROW | EF_IMPURE | EF_SUSPEND | EF_DEBUG;
+
+pure fn sandbox_strip_param_ty(ty: const u8[:]) -> const u8[:] {
+    let s0 = trim(ty);
+    let s1 = if starts_with(s0, "const ") { trim(s0[6..]) } else { s0 };
+    return if s1.len > 0 && s1[s1.len - 1] == '&' { trim(s1[..s1.len - 1]) } else { s1 };
+}
+
+pure fn sandbox_is_cap_ty(ty: const u8[:], cap_name: const u8[:]) -> bool {
+    return sandbox_strip_param_ty(ty) == cap_name;
+}
+
+fn sandbox_policy(allowed_effects: i64 = SANDBOX_DEFAULT_ALLOWED, file_substr: const u8[:] = "",
+                  allow_cap_params: bool = true) {
+    let pool   = decl_pool();
+    let fns    = decl_fns();
+    let locs   = decl_fn_locs();
+    let effs   = decl_effects();
+    let params = decl_params();
+    let edges  = decl_call_edges();
+    let nf     = fns.len;
+
+    var fn_eff: i64[>..] = [];
+    var fn_det: i64[>..] = [];
+    var is_host: bool[>..] = [];
+    fn_eff.resize(nf, 0);
+    fn_det.resize(nf, -1);
+    is_host.resize(nf, false);
+    mark_fns_with_note(pool[..], fns[..], locs[..], "sandbox_host", is_host[..]);
+    mark_fns_with_note(pool[..], fns[..], locs[..], "platform_host", is_host[..]);
+    for ei in 0..effs.len {
+        let e = effs[ei];
+        if e.kind == EFFECT_MASK && e.fn_ >= 0 && e.fn_ < nf {
+            fn_eff[e.fn_] = e.line;
+            fn_det[e.fn_] = ei;
+        }
+    }
+
+    for fi in 0..nf {
+        let f = fns[fi];
+        let nm = decl_str(pool, f.name);
+        let ffile = if fi < locs.len { decl_str(pool, locs[fi].file) } else { decl_str(pool, f.file) };
+        let fline = if fi < locs.len { locs[fi].line } else { f.line };
+        let lflags = if fi < locs.len { locs[fi].flags } else { 0 };
+        if (lflags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        if is_non_program_path(ffile) { continue; }
+        if path_contains(ffile, "comptime-generated/") || starts_with(ffile, "<") { continue; }
+        if file_substr.len > 0 && !path_contains(ffile, file_substr) { continue; }
+        if is_host[fi] { continue; }
+
+        if (f.flags & DECL_EXTERN) != 0 {
+            if (allowed_effects & EF_EXTERN) == 0 {
+                check_error(ffile, fline,
+                            str("sandbox_policy: user extern fn `", nm, "` is forbidden under sandbox policy"));
+            }
+            continue;
+        }
+
+        var cap_grant: i64 = 0;
+        if allow_cap_params {
+            for p in params {
+                if p.fn_ != fi { continue; }
+                let pty = decl_str(pool, p.ty);
+                if sandbox_is_cap_ty(pty, "cap::Fs") { cap_grant |= EF_FS; }
+                else if sandbox_is_cap_ty(pty, "cap::Net") { cap_grant |= EF_NET; }
+                else if sandbox_is_cap_ty(pty, "cap::Clock") { cap_grant |= EF_OS_TIME; }
+            }
+        }
+
+        // Anti-forgery, host-isolation & ambient-bypass gate:
+        // - Cannot call `cap::root()` or any `@sandbox_host`/`@platform_host` helper.
+        // - Cannot directly invoke `extern fn` when `EF_EXTERN` is not allowed.
+        // - Even with a `cap::*` parameter, stdlib/pkg callees carrying ambient effects MUST reside in
+        //   `cap.goose` (blocks bypassing `cap::Fs` jail via direct `os::read_file` / `proc::run_args`!).
+        for ce in edges {
+            if ce.caller != fi || ce.callee < 0 || ce.callee >= nf { continue; }
+            let cal = ce.callee;
+            let cnm = decl_str(pool, fns[cal].name);
+            let cfile = if cal < locs.len { decl_str(pool, locs[cal].file) } else { "" };
+            let clflags = if cal < locs.len { locs[cal].flags } else { 0 };
+            let in_cap_mod = path_contains(cfile, "cap.goose");
+            if cnm == "cap::root" || (cnm == "root" && in_cap_mod) {
+                check_error(ffile, fline,
+                            str("sandbox_policy: sandboxed fn `", nm, "` cannot call `cap::root()` (mint capabilities in `@sandbox_host` / platform entry)"));
+                continue;
+            }
+            if is_host[cal] {
+                check_error(ffile, fline,
+                            str("sandbox_policy: sandboxed fn `", nm, "` cannot call `@sandbox_host` fn `", cnm, "`"));
+                continue;
+            }
+            if (allowed_effects & EF_EXTERN) == 0 && (fns[cal].flags & DECL_EXTERN) != 0 {
+                check_error(ffile, fline,
+                            str("sandbox_policy: sandboxed fn `", nm, "` cannot call extern fn `", cnm, "` directly"));
+                continue;
+            }
+            let ceff = fn_eff[cal] & ~EF_PURE;
+            let camb = ceff & ~allowed_effects;
+            if camb != 0 && (clflags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 {
+                let cap_ok = in_cap_mod && ((camb & ~(cap_grant | EF_EXTERN)) == 0);
+                if !cap_ok {
+                    check_error(ffile, fline,
+                                str("sandbox_policy: sandboxed fn `", nm, "` cannot call ambient stdlib/pkg fn `", cnm,
+                                    "` directly — mediate I/O through `cap::*`"));
+                }
+            }
+        }
+        // Capability-mediated calls in `cap.goose` wrap stdlib OS `extern` FFI internally;
+        // direct `extern` and ambient non-`cap.goose` stdlib/pkg calls are already blocked above!
+        if cap_grant != 0 { cap_grant |= EF_EXTERN; }
+
+        let eff_mask = fn_eff[fi] & ~EF_PURE;
+        let forbidden = eff_mask & ~(allowed_effects | cap_grant);
+        if forbidden != 0 {
+            let det_s = if fn_det[fi] >= 0 { decl_str(pool, effs[fn_det[fi]].detail) } else { "ambient_io" };
+            check_error(ffile, fline,
+                        str("sandbox_policy: app fn `", nm, "` uses forbidden ambient effects (", det_s, ") — inject a `cap::*` handle or move I/O to platform"));
+        }
+    }
+}

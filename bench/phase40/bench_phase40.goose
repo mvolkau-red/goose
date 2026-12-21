@@ -228,7 +228,7 @@ fn bench_evolve_and_fastscan() {
     let _ = egraph::merge(g, flt, zs);
     let _ = egraph::merge(g, flt, ip);
     egraph::rebuild(g);
-    var op_c: f64[21] = [1.0; 21];
+    var op_c: f64[23] = [1.0; 23];
     let base_cm = egraph::default_cost_model();
     gfork_evolve::cost_model_to_vec(base_cm, op_c[..]);
     let n_sm: i64 = 5000;

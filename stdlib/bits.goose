@@ -575,3 +575,171 @@ pure fn bf16_slab_contains(d: const BinaryFuseDesc&, fp_slab: const u16[:], key:
     let fp = (h ^ (h >> 32)) as! u16;
     return (fp_slab[d.fp_off + h0] ^ fp_slab[d.fp_off + h1] ^ fp_slab[d.fp_off + h2]) == fp;
 }
+
+// ---- Stage 44A (`CP-149`): Typed Zero-Cost `BitSet<E>` (Enum-Safe, Z3 QF_BV Native) ----
+// 8-byte POD bitset over any payload-less enum `E` (<= 64 variants). Compiles to single-instruction
+// `u64` bitwise ops + `popcount`/`ctz` and lowers directly to Z3 `QF_BV` with zero runtime overhead.
+struct BitSet<E>
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    sealed bits: u64 = 0,
+}
+
+pure inline fn bitset_validate<E>()
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    var idx: i64 = 0;
+    #for <VN, V> in variants<E> {
+        #for <FN, FA> in fields<V> {
+            #assert false, "bits::BitSet requires a payload-less (unit) enum";
+        }
+        idx += 1;
+    }
+    assert(idx <= 64);
+}
+
+pure inline fn bitset_bit<E>(e: E) -> u64
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    bitset_validate<E>();
+    var idx: i64 = 0;
+    #for <VN, V> in variants<E> {
+        if e == V { return (1 as u64) << (idx as! u64); }
+        idx += 1;
+    }
+    return 0;
+}
+
+pure inline fn bitset_all_mask<E>() -> u64
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    bitset_validate<E>();
+    var m: u64 = 0;
+    var idx: i64 = 0;
+    #for <VN, V> in variants<E> {
+        m |= (1 as u64) << (idx as! u64);
+        idx += 1;
+    }
+    return m;
+}
+
+pure inline fn bitset_empty<E>() -> BitSet<E>
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    bitset_validate<E>();
+    return BitSet<E> { bits: 0 };
+}
+
+pure inline fn bitset_of<E>(e: E) -> BitSet<E>
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    return BitSet<E> { bits: bitset_bit(e) };
+}
+
+pure inline fn bitset_all<E>() -> BitSet<E>
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    return BitSet<E> { bits: bitset_all_mask<E>() };
+}
+
+pure inline fn bitset_from_raw<E>(raw_bits: u64) -> BitSet<E>
+    #requires is_enum<E>, "bits::BitSet requires an enum type"
+{
+    return BitSet<E> { bits: raw_bits & bitset_all_mask<E>() };
+}
+
+pure inline fn raw<E>(s: BitSet<E>) -> u64
+    #requires is_enum<E>
+{
+    return s.bits;
+}
+
+pure inline fn has<E>(s: BitSet<E>, e: E) -> bool
+    #requires is_enum<E>
+{
+    return (s.bits & bitset_bit(e)) != 0;
+}
+
+pure inline fn is_empty<E>(s: BitSet<E>) -> bool
+    #requires is_enum<E>
+{
+    return s.bits == 0;
+}
+
+pure inline fn count<E>(s: BitSet<E>) -> i64
+    #requires is_enum<E>
+{
+    return popcount(s.bits);
+}
+
+pure inline fn first_set<E>(s: BitSet<E>) -> E, bool
+    #requires is_enum<E>
+{
+    bitset_validate<E>();
+    if s.bits == 0 { return default<E>(), false; }
+    let target = ctz(s.bits);
+    var idx: i64 = 0;
+    #for <VN, V> in variants<E> {
+        if idx == target { return V, true; }
+        idx += 1;
+    }
+    return default<E>(), false;
+}
+
+inline fn set<E>(s: BitSet<E>&, e: E)
+    #requires is_enum<E>
+{
+    s.bits |= bitset_bit(e);
+}
+
+inline fn clear<E>(s: BitSet<E>&, e: E)
+    #requires is_enum<E>
+{
+    s.bits &= ~bitset_bit(e);
+}
+
+inline fn toggle<E>(s: BitSet<E>&, e: E)
+    #requires is_enum<E>
+{
+    s.bits ^= bitset_bit(e);
+}
+
+pure inline fn union_with<E>(a: BitSet<E>, b: BitSet<E>) -> BitSet<E>
+    #requires is_enum<E>
+{
+    return BitSet<E> { bits: a.bits | b.bits };
+}
+
+pure inline fn intersect<E>(a: BitSet<E>, b: BitSet<E>) -> BitSet<E>
+    #requires is_enum<E>
+{
+    return BitSet<E> { bits: a.bits & b.bits };
+}
+
+pure inline fn difference<E>(a: BitSet<E>, b: BitSet<E>) -> BitSet<E>
+    #requires is_enum<E>
+{
+    return BitSet<E> { bits: a.bits & ~b.bits };
+}
+
+pure inline fn is_subset<E>(a: BitSet<E>, b: BitSet<E>) -> bool
+    #requires is_enum<E>
+{
+    return (a.bits & ~b.bits) == 0;
+}
+
+inline fn each_set<E, F>(s: BitSet<E>)
+    #requires is_enum<E>
+{
+    bitset_validate<E>();
+    var w = s.bits;
+    while w != 0 {
+        let target = ctz(w);
+        var idx: i64 = 0;
+        #for <VN, V> in variants<E> {
+            if idx == target { F(V); }
+            idx += 1;
+        }
+        w &= w - 1;
+    }
+}

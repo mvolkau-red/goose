@@ -737,12 +737,16 @@ fn emit_static_dispatch(out: u8[>..]&, fn_name: const u8[:], keys: const (const 
             vals.push(v);
         }
         if unique {
-            let pack_fn = if case_insensitive { "swar_pack_ci_u64" } else { "swar_pack_u64" };
             format(out, "pure fn ", fn_name, "(s: const u8[:]) -> i64 {\n");
-            out.append("    if s.len > 8 { return -1; }\n");
-            format(out, "    return match ", pack_fn, "(s) {\n");
+            out.append("    let n = s.len;\n    if n > 8 { return -1; }\n    var w: u64 = 0;\n");
+            if case_insensitive {
+                out.append("    for i in 0..n { var b = s[i]; if b >= 'A' && b <= 'Z' { b += 32; } w |= (b as u64) << ((i as u64) * 8); }\n");
+            } else {
+                out.append("    for i in 0..n { w |= (s[i] as u64) << ((i as u64) * 8); }\n");
+            }
+            out.append("    return match w {\n");
             for i in 0..n {
-                format(out, "        ", vals[i], " => if s.len == ", keys[i].len, " { ", i, " } else { -1 },\n");
+                format(out, "        ", vals[i], " => if n == ", keys[i].len, " { ", i, " } else { -1 },\n");
             }
             out.append("        _ => -1,\n    };\n}\n");
             return true;
@@ -804,14 +808,23 @@ fn emit_static_dispatch(out: u8[>..]&, fn_name: const u8[:], keys: const (const 
     ptrhash_emit_i16_const(out, s_nm, slots[..]);
     ptrhash_emit_u8_const(out, d_nm, kdata[..]);
     emit_const_u32_array(out, o_nm, koffs[..]);
-    let hash_fn = if case_insensitive { "ptrhash_fnv1a_ci" } else { "ptrhash_fnv1a" };
     let eq_fn = if case_insensitive { "eq_ignore_ascii_case" } else { "==" };
     format(out, "pure fn ", fn_name, "(s: const u8[:]) -> i64 {\n");
-    format(out, "    let h = ", hash_fn, "(s);\n");
+    out.append("    var h: u64 = 14695981039346656037;\n");
+    if case_insensitive {
+        out.append("    for b in s { var c = b; if c >= 'A' && c <= 'Z' { c += 32; } h ^= c; h *= 1099511628211; }\n");
+    } else {
+        out.append("    for b in s { h ^= b; h *= 1099511628211; }\n");
+    }
+    out.append("    h ^= h >> 33; h *= 0xff51afd7ed558ccd; h ^= h >> 33;\n");
     format(out, "    let p = ", p_nm, "[(h & ", nb - 1, ") as i64];\n");
-    format(out, "    let idx = ", s_nm, "[ptrhash_slot(h, p, ", m - 1, ")] as i64;\n");
+    out.append("    var sx = h ^ (((p as u64) + 1) * 0x9e3779b97f4a7c15);\n");
+    out.append("    sx ^= sx >> 30; sx *= 0xbf58476d1ce4e5b9; sx ^= sx >> 27;\n");
+    format(out, "    let idx = ", s_nm, "[(sx & ", m - 1, ") as i64] as i64;\n");
     out.append("    if idx < 0 { return -1; }\n");
-    format(out, "    let k = ", d_nm, "[", o_nm, "[idx] as i64..", o_nm, "[idx + 1] as i64];\n");
+    format(out, "    let lo = ", o_nm, "[idx] as i64;\n");
+    format(out, "    let hi = ", o_nm, "[idx + 1] as i64;\n");
+    format(out, "    let k = ", d_nm, "[lo..hi];\n");
     if case_insensitive {
         format(out, "    return if ", eq_fn, "(s, k) { idx } else { -1 };\n}\n");
     } else {

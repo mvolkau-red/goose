@@ -41,13 +41,15 @@ struct WalkOutMsg {
             var off: i64 = 0;
             while off < p.len {
                 let fstart = off;
-                while off < p.len && p[off] != 0 { off += 1; }
-                let full = p[fstart..off];
-                if off < p.len { off += 1; }
+                let zf = find_byte(p[fstart..], 0);
+                let fend = if zf >= 0 { fstart + zf } else { p.len };
+                let full = p[fstart..fend];
+                off = if zf >= 0 { fend + 1 } else { p.len };
                 let rstart = off;
-                while off < p.len && p[off] != 0 { off += 1; }
-                let rel = p[rstart..off];
-                if off < p.len { off += 1; }
+                let zr = find_byte(p[rstart..], 0);
+                let rend = if zr >= 0 { rstart + zr } else { p.len };
+                let rel = p[rstart..rend];
+                off = if zr >= 0 { rend + 1 } else { p.len };
                 if full.len > 0 {
                     let _ = fs::walk_subtree_dfs(full, rel, batch.depth, gi, init.opts, local_out);
                 }
@@ -133,9 +135,10 @@ fn walk_parallel(root: const u8[:], opts: fs::WalkOpts, out: fs::PathArena&) -> 
                             let k = sub_raw[gp];
                             gp += 1;
                             let ns = gp;
-                            while gp < sub_raw.len && sub_raw[gp] != 0 { gp += 1; }
-                            let nm = sub_raw[ns..gp];
-                            if gp < sub_raw.len { gp += 1; }
+                            let z = find_byte(sub_raw[ns..], 0);
+                            let ne = if z >= 0 { ns + z } else { sub_raw.len };
+                            let nm = sub_raw[ns..ne];
+                            gp = if z >= 0 { ne + 1 } else { sub_raw.len };
                             if (k == 'f' || k == 'l') && (nm == ".gitignore" || nm == ".ignore") {
                                 has_nested_gi = true;
                                 break;

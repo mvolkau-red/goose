@@ -12,6 +12,7 @@ import proc;
 import json;
 import csr;
 import core;
+import gfork_opt;
 
 root struct AuditOpts {
     deep:        bool      = false,
@@ -641,7 +642,9 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
         var mav: (const u8[:])[>..] = [tools.tlc, "--list-mutants", t.spec];
         if t.cfg.len > 0 { mav.push(t.cfg); }
         if proc::run_args(mav, mout, merr, "", "", opts.timeout_ms) == 0 {
-            var live_ids: i64[>..] = [];
+            var cand_ids: i64[>..] = [];
+            var cand_kind_hash: u64[>..] = [];
+            var cand_act_hash: u64[>..] = [];
             var mr = json::reader(mout);
             var sbuf: u8[>..] = [];
             json::each_member(mr) { k =>
@@ -649,22 +652,56 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
                     json::each_element(mr) {
                         var mid: i64 = -1;
                         var mact: u8[>..] = [];
+                        var mkind: u8[>..] = [];
                         json::each_member(mr) { mk =>
                             if mk == "id" { mid = json::read_int(mr); }
                             else if mk == "action" { sbuf.clear(); mact.append(json::read_string(mr, sbuf)); }
+                            else if mk == "kind" { sbuf.clear(); mkind.append(json::read_string(mr, sbuf)); }
                             else { json::skip(mr); }
                         };
                         if mid >= 0 {
                             rep.mutants_total += 1;
                             if name_in_newline_list(rep.dead_action_names, mact) {
                                 rep.mutants_dead_skipped += 1;
-                            } else if live_ids.len < opts.max_mutants {
-                                live_ids.push(mid);
+                            } else {
+                                cand_ids.push(mid);
+                                cand_kind_hash.push(hash(mkind[..]));
+                                cand_act_hash.push(hash(mact[..]));
                             }
                         }
                     };
                 } else { json::skip(mr); }
             };
+            // Stage 44A: Stratified diversity selection via unified `gfork_opt::FalsifyCampaign` when candidates > `max_mutants`!
+            var live_ids: i64[>..] = [];
+            if cand_ids.len <= opts.max_mutants {
+                for id in cand_ids { live_ids.push(id); }
+            } else {
+                var mcamp = gfork_opt::FalsifyCampaign {};
+                gfork_opt::falsify_campaign_init(mcamp, max(8, opts.max_mutants), 2, 2, 4, 4401);
+                var chosen: bool[>..] = [];
+                chosen.resize(cand_ids.len, false);
+                var g2: f64[2] = [0.0, 0.0];
+                var d2: f64[2] = [0.0, 0.0];
+                for ci in 0..cand_ids.len {
+                    if live_ids.len >= opts.max_mutants { break; }
+                    let kh = cand_kind_hash[ci];
+                    let ah = cand_act_hash[ci];
+                    let arm = (kh & 3) as! i64;
+                    d2[0] = (ah & 1023) / 1024.0;
+                    d2[1] = (kh & 1023) / 1024.0;
+                    g2[0] = d2[0]; g2[1] = d2[1];
+                    let improved = gfork_opt::falsify_campaign_rank_arm(mcamp, arm, 0.5, d2[..], g2[..], 1.0 / (ci + 1), ci as! u64);
+                    if improved {
+                        live_ids.push(cand_ids[ci]);
+                        chosen[ci] = true;
+                    }
+                }
+                for ci in 0..cand_ids.len {
+                    if live_ids.len >= opts.max_mutants { break; }
+                    if !chosen[ci] { live_ids.push(cand_ids[ci]); }
+                }
+            }
             #if TARGET_OS != "wasi" {
                 let ht = hardware_threads();
                 let nw_raw = if opts.workers > 0 { opts.workers } else if ht > 1 { ht } else { 1 };

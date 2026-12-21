@@ -557,6 +557,29 @@ fn main() {
             a0 += 2;
             continue;
         }
+        if av.len > a0 && starts_with(av[a0], "--mode=") {
+            let mv = av[a0][7..];
+            if mv == "hunt" { hunt_mode = true; }
+            else if mv == "bfs" { hunt_mode = false; }
+            else { print("unknown --mode value: ", mv, " (expected bfs or hunt)"); exit(2); }
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--mode" {
+            let mv = av[a0 + 1];
+            if mv == "hunt" { hunt_mode = true; }
+            else if mv == "bfs" { hunt_mode = false; }
+            else { print("unknown --mode value: ", mv, " (expected bfs or hunt)"); exit(2); }
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--beam-width" {
+            let bw, ok = parse_int(av[a0 + 1]);
+            if !ok || bw <= 0 { print("--beam-width takes a positive integer"); exit(2); }
+            hunt_beam_width = bw;
+            a0 += 2;
+            continue;
+        }
         if av.len > a0 + 1 && av[a0] == "--max-states" {
             let ms, ok = parse_int(av[a0 + 1]);
             if !ok || ms <= 0 { print("--max-states takes a positive integer"); exit(2); }
@@ -724,6 +747,8 @@ fn main() {
     t_parse = clock();   // the end of loading; the search takes it from here
     if do_sim {
         simulate(sim_seed, sim_depth, sim_traces);
+    } else if hunt_mode {
+        search_hunt();
     } else {
         search(workers);
     }
