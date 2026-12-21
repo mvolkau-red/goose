@@ -6393,17 +6393,26 @@ string ExePath(const char *argv0) {
 }
 
 // The compile's native stack: address space reserved up front, of which only
-// what a program's depth reaches is ever committed. The typechecker stops at
+// what a program's depth reaches is ever committed. A call on the compile-time
+// call path takes about 30 KB of it in an MSVC Debug build, whose frames are
+// the largest, and a third of that in a clang -O3 one. The typechecker stops at
 // stackfloor, STACKHEADROOM short of the end, which leaves room for the frames
 // a body nests below its last check and for reporting the error.
-// An MSVC Debug build keeps every temporary of a function in its own stack slot, which
-// the ownership flow state (a FlowState is on the stack at every level) made a tenth deeper
-// per call than the 2000-call chain the tests check fits in 64 MB: reserved, not committed.
-// Keep 64 MB everywhere else (Linux ASan rejects stacks >= 128 MB in __asan_handle_no_return).
-#if defined(_MSC_VER) && !defined(NDEBUG)
-constexpr size_t COMPILERSTACK = (size_t)128 << 20;
+//
+// A compiler built with AddressSanitizer gets half: when an exception leaves
+// frames behind, ASan's runtime clears their shadow only if they span under
+// 64 MB, and past that it reports errors in the memory later frames reuse.
+#if defined(__SANITIZE_ADDRESS__)
+    #define GOOSE_ASAN 1
+#elif defined(__has_feature)
+    #if __has_feature(address_sanitizer)
+        #define GOOSE_ASAN 1
+    #endif
+#endif
+#ifdef GOOSE_ASAN
+    constexpr size_t COMPILERSTACK = (size_t)64 << 20;
 #else
-constexpr size_t COMPILERSTACK = (size_t)64 << 20;
+    constexpr size_t COMPILERSTACK = (size_t)128 << 20;
 #endif
 constexpr size_t STACKHEADROOM = (size_t)4 << 20;
 

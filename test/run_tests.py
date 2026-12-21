@@ -1667,7 +1667,7 @@ def main():
     # cost time and memory quadratic in its length, and C that MSVC rejects
     # past 128 levels and clang past 256. A chain of 6000 that calls each next
     # function from 32 blocks deep takes more stack than any build of the
-    # compiler has, a clang -O3 one holding about 2500 of those calls, and is
+    # compiler has, a clang -O3 one holding about 1100 of those calls, and is
     # an error rather than a crash.
     def call_chain_checks():
         f = call_chain_file
@@ -2264,6 +2264,62 @@ def main():
 
         r.section("compiler roots, runtime lifecycle and clang")
 
+        # test/cc_bugs/README.md has an entry for every C compiler bug Goose
+        # works around, and a comment "C compiler bug workaround [id]" marks
+        # each place in the source that exists for one. An id without an
+        # entry, a listed site without its comment or a listed test that is
+        # gone means a workaround was added or taken out without its entry,
+        # and the README says what has to hold before one goes. cl's switches
+        # are in src/toolchain.h for the compiler and in scripts/toolchain.py
+        # for this suite, and have to be the same list.
+        def cc_bug_index():
+            root = HERE.parent
+            readme = (HERE / "cc_bugs" / "README.md").read_text(encoding="utf-8")
+            entries = {m.group(1): m.group(2)
+                       for m in re.finditer(r"^## ([a-z0-9-]+)\n(.*?)(?=^## |\Z)", readme, re.M | re.S)}
+            tagged = {}     # id -> the files with its comment
+            for d in ("src", "scripts", "stdlib"):
+                for p in sorted((root / d).rglob("*")):
+                    # runtime_inline.h is src/runtime's text again.
+                    if p.suffix not in (".h", ".cpp", ".py", ".goose") or p.name == "runtime_inline.h":
+                        continue
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                    for i in re.findall(r"C compiler bug workaround \[([a-z0-9-]+)\]", text):
+                        tagged.setdefault(i, set()).add(p.relative_to(root).as_posix())
+            problems = []
+
+            def field(body, name):
+                m = re.search(rf"^- \*\*{name}:\*\*(.*?)(?=^- \*\*|\Z)", body, re.M | re.S)
+                return re.findall(r"`([^`]+)`", m.group(1)) if m else []
+
+            for i, files in sorted(tagged.items()):
+                if i not in entries:
+                    problems.append(f"[{i}] in {', '.join(sorted(files))} has no entry")
+            for i, body in sorted(entries.items()):
+                sites = field(body, "Sites")
+                if not sites:
+                    problems.append(f"[{i}] lists no site")
+                for f in sites:
+                    if f not in tagged.get(i, ()):
+                        problems.append(f"[{i}] lists {f}, which has no comment "
+                                        f"\"C compiler bug workaround [{i}]\"")
+                for f in sorted(tagged.get(i, set()) - set(sites)):
+                    problems.append(f"[{i}] is in {f}, which its entry does not list")
+                for f in field(body, "Test"):
+                    if f.startswith("test/") and not (root / f).exists():
+                        problems.append(f"[{i}] names the test {f}, which does not exist")
+            switches = [re.findall(r'"(/d2[A-Za-z0-9-]+)"', (root / f).read_text(encoding="utf-8"))
+                        for f in ("src/toolchain.h", "scripts/toolchain.py")]
+            if switches[0] != switches[1]:
+                problems.append(f"src/toolchain.h passes cl {switches[0]} and scripts/toolchain.py {switches[1]}")
+            if problems:
+                r.fail("cc bug index", "test/cc_bugs/README.md and the source disagree:\n  " +
+                       "\n  ".join(problems))
+            else:
+                r.ok(f"cc bug index ({len(entries)} entries, {sum(len(v) for v in tagged.values())} sites)")
+
+        r.show_task(cc_bug_index)
+
         # Algebraic properties of the compiler's root domain are easier to
         # exhaust over small abstract states than to express in Goose, and
         # its containers to compare with the standard ones directly.
@@ -2533,6 +2589,11 @@ def main():
                                          "base64_encode_url", "base64_decode_url"))
             r.show_task(clang_mul_add)
             r.show_task(clang_vec)
+            # C compiler bug [clang-uniform-division] (test/cc_bugs/README.md):
+            # the AVX-512 versions are where clang vectorizes these loops.
+            r.show_task(clang_simd, "simd_uniform_divisor", HERE / "codegen" / "simd_uniform_divisor.goose",
+                        lambda ctext: [f for f in ("rem_under_if_g", "rem_after_continue_g", "quotient_g")
+                                       if f"{f}_simd1(" not in ctext or f"{f}_simd2(" not in ctext])
 
     r.section("driver, diagnostics and language server")
 

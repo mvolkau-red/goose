@@ -580,11 +580,30 @@ GOOSE_IMPL string CodeGen::DivX(bool div, IntStorage s, const string &l, const s
         return t;
     };
     auto a = pure(l), b = pure(r);
-    if (div) return cat("gs_div_", IntSfx(s), "(", a, ", ", b, ", ", LocArgs(line), ")");
-    if (IsUnsigned(s)) return cat("gs_mod_", IntSfx(s), "(", a, ", ", b, ", ", LocArgs(line), ")");
+    auto ct = IntCT(s);
+    if (div) return DivQ(ct, cat("gs_div_", IntSfx(s), "(", a, ", ", b, ", ", LocArgs(line), ")"), r);
+    if (IsUnsigned(s))
+        return DivQ(ct, cat("gs_mod_", IntSfx(s), "(", a, ", ", b, ", ", LocArgs(line), ")"), r);
     auto t = T();
     L("int64_t ", t, ";");
-    return cat("gs_mod_", IntSfx(s), "(", t, ", ", a, ", ", b, ", ", LocArgs(line), ")");
+    return DivQ(ct, cat("gs_mod_", IntSfx(s), "(", t, ", ", a, ", ", b, ", ", LocArgs(line), ")"), r);
+}
+
+// C compiler bug workaround [clang-uniform-division] (test/cc_bugs/README.md).
+// The result q, of C type ct, of a division by the C expression `divisor`:
+// through runtime.h's GS_DIVQ, which keeps clang's loop vectorizer away from
+// a loop that divides inside, unless the divisor is an integer literal. Every
+// division and remainder the C has by anything else goes through here.
+inline string CodeGen::DivQ(const string &ct, const string &q, const string &divisor) {
+    auto core = divisor;
+    while (core.size() > 2 && core.front() == '(' && core.back() == ')' &&
+           core.find_first_of("()", 1) == core.size() - 1)
+        core = core.substr(1, core.size() - 2);
+    size_t i = !core.empty() && core[0] == '-' ? 1 : 0;
+    bool literal = i < core.size() && isdigit((uint8_t)core[i]);
+    for (; i < core.size(); i++)
+        if (!isdigit((uint8_t)core[i]) && !strchr("uUlL", core[i])) literal = false;
+    return literal ? q : cat("GS_DIVQ(", ct, ", ", q, ")");
 }
 
 // Scalar `l op r` at type t, an integer or a float type: the one table of
@@ -639,17 +658,17 @@ GOOSE_IMPL string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const 
         case T_MUL:   return cat("gs_mul_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_DIV: case T_MOD:
             if (nonneg)
-                return cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ", "(uint64_t)(",
-                           rx, "))");
+                return DivQ(ct, cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ",
+                                    "(uint64_t)(", rx, "))"), r);
             if (nochk) {
                 if (IsUnsigned(s))
-                    return cat("(", ct, ")(", lx, op == T_DIV ? " / " : " % ", rx, ")");
+                    return DivQ(ct, cat("(", ct, ")(", lx, op == T_DIV ? " / " : " % ", rx, ")"), r);
                 if (op == T_DIV)
-                    return cat("(", ct, ")((int64_t)(", lx, ") / (int64_t)(", rx, "))");
+                    return DivQ(ct, cat("(", ct, ")((int64_t)(", lx, ") / (int64_t)(", rx, "))"), r);
                 // Signed Euclidean `%` with Z3-discharged zero/MIN-div-(-1) check (unsigned add avoids UB on INT64_MIN).
                 auto a = T(), b = T(), rem = T();
                 L("int64_t ", a, " = (int64_t)(", lx, "), ", b, " = (int64_t)(", rx, ");");
-                L("int64_t ", rem, " = ", a, " % ", b, "; if (", rem, " < 0) ", rem,
+                L("int64_t ", rem, " = ", DivQ("int64_t", cat(a, " % ", b), r), "; if (", rem, " < 0) ", rem,
                   " = (int64_t)((uint64_t)", rem, " + (", b, " < 0 ? ((uint64_t)0 - (uint64_t)", b, ") : (uint64_t)", b, "));");
                 return cat("(", ct, ")(", rem, ")");
             }
@@ -711,8 +730,10 @@ GOOSE_IMPL CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool n
         idx = GenPure(idxnode);
     }
     if (lv.t->kind == TY_SLICE) {
-        // MSVC /O2 can discard stores through a copied slice header while
-        // retaining earlier values in its fixed-array owner (typecheck's
+        // C compiler bug workaround [msvc-slice-header-copy]
+        // (test/cc_bugs/README.md). MSVC /O2 can discard stores through a
+        // copied slice header while retaining earlier values in its
+        // fixed-array owner (typecheck's
         // slices() exercises this after Goose inlining). Loading the base
         // into a scalar pointer avoids that aggregate-alias miscompilation;
         // native optimizers still hoist it when the slice is loop-invariant.
