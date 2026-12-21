@@ -198,10 +198,14 @@ fn read_exact_with<T>(c: PgConn&, tls: T&, n: i64) -> bool {
         }
         if c.tls_active {
             // Drain any already-buffered TLS plaintext before touching the socket!
+            // `tls_read_app` contract: >0 bytes read, 0 = clean EOF (close_notify), -2 = WANT_READ/WRITE, -1 = error.
             let got_app = ::tls_read_app(tls, c.rx, 16384);
-            if got_app < 0 { close_with(c, tls); return set_err(c, "pgwire: TLS read error"); }
+            if got_app == -1 || got_app < -2 { close_with(c, tls); return set_err(c, "pgwire: TLS read error"); }
+            if got_app == 0 { close_with(c, tls); return set_err(c, "pgwire: TLS peer closed"); }
             if c.rx.len - c.rx_pos >= n { return true; }
             if got_app > 0 { continue; }
+            // `got_app == -2` (WANT_READ / WANT_WRITE): flush any pending TLS control records first.
+            if !flush_tls_out(c, tls) { return false; }
             let rem_ns = deadline_ns - clock_ns();
             if rem_ns <= 0 { close_with(c, tls); return set_err(c, "pgwire: read timeout"); }
             var rem_ms = rem_ns / 1000000;
@@ -297,9 +301,22 @@ fn send_raw_with<T>(c: PgConn&, tls: T&, data: const u8[:]) -> bool {
         }
         return true;
     }
+    let deadline_ns = clock_ns() + (if c.timeout_ms > 0 { c.timeout_ms } else { 1000 }) * 1000000;
     var off: i64 = 0;
     while off < data.len {
         let w = ::tls_write_app(tls, data[off..]);
+        if w == -2 {
+            if !flush_tls_out(c, tls) { return false; }
+            let rem_ns = deadline_ns - clock_ns();
+            if rem_ns <= 0 { close_with(c, tls); return set_err(c, "pgwire: TLS write timeout"); }
+            var rem_ms = rem_ns / 1000000;
+            if rem_ms < 1 { rem_ms = 1; }
+            c.tls_rx_tmp.clear();
+            let got = tcp::recv(c.sock, c.tls_rx_tmp, rem_ms);
+            if got <= 0 { close_with(c, tls); return set_err(c, "pgwire: TLS write peer closed"); }
+            if ::tls_feed_net(tls, c.tls_rx_tmp[..]) < 0 { close_with(c, tls); return set_err(c, "pgwire: TLS feed error"); }
+            continue;
+        }
         if w <= 0 {
             close_with(c, tls);
             return set_err(c, "pgwire: TLS write error");
