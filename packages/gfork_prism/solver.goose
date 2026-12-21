@@ -164,7 +164,7 @@ fn init_bracket(n_init: i64, state_to_q: const i64[:], lo: const f64[:], hi: con
 
 // Exact K-step Bounded Reachability: P_{mode}(<> <= horizon Target) with outward rounding.
 fn prism_bounded_reach(m: const MdpGraph&, targets: const u8[:], horizon: i64,
-                       mode: PrismMode, cmp: PrismCmp = .CmpNone,
+                       mode: PrismMode, cmp: PrismCmp = PrismCmp.CmpNone,
                        threshold: f64 = 0.0) -> PrismResult {
     var res = PrismResult { states: m.n_states, choices: m.c_act.len };
     if !mdp_validate(m) || targets.len != m.n_states || horizon < 0 { return res; }
@@ -172,41 +172,41 @@ fn prism_bounded_reach(m: const MdpGraph&, targets: const u8[:], horizon: i64,
     let max_pol = mode_max_policy(mode);
     let max_nat = mode_max_nature(mode);
 
-    var cur_lo: f64[>..] = [];
-    var cur_hi: f64[>..] = [];
-    var nxt_lo: f64[>..] = [];
-    var nxt_hi: f64[>..] = [];
-    cur_lo.resize(n, 0.0);
-    cur_hi.resize(n, 0.0);
-    nxt_lo.resize(n, 0.0);
-    nxt_hi.resize(n, 0.0);
+    // Stage 44B (`CP-134`): `step & 1` ping-pong buffers (0 per-step array copies!).
+    var lo_buf: f64[>..] = [];
+    var hi_buf: f64[>..] = [];
+    lo_buf.resize(n * 2, 0.0);
+    hi_buf.resize(n * 2, 0.0);
     for s in 0..n {
         if targets[s] != 0 {
-            cur_lo[s] = 1.0;
-            cur_hi[s] = 1.0;
+            lo_buf[s] = 1.0;
+            hi_buf[s] = 1.0;
+            lo_buf[n + s] = 1.0;
+            hi_buf[n + s] = 1.0;
         }
     }
 
     var scratch: i64[>..] = [];
-    for _ in 0..horizon {
+    for step in 0..horizon {
+        let src = (step & 1) * n;
+        let dst = ((step + 1) & 1) * n;
         for s in 0..n {
             if targets[s] != 0 {
-                nxt_lo[s] = 1.0;
-                nxt_hi[s] = 1.0;
+                lo_buf[dst + s] = 1.0;
+                hi_buf[dst + s] = 1.0;
             } else {
-                nxt_lo[s] = bellman_state(m, s, cur_lo[..], max_pol, max_nat, false, scratch);
-                nxt_hi[s] = bellman_state(m, s, cur_hi[..], max_pol, max_nat, true, scratch);
-                if nxt_lo[s] > nxt_hi[s] { return res; } // Fail-closed on unexpected interval inversion!
+                let nlo = bellman_state(m, s, lo_buf[src..src + n], max_pol, max_nat, false, scratch);
+                let nhi = bellman_state(m, s, hi_buf[src..src + n], max_pol, max_nat, true, scratch);
+                if nlo > nhi { return res; } // Fail-closed on unexpected interval inversion!
+                lo_buf[dst + s] = nlo;
+                hi_buf[dst + s] = nhi;
             }
-        }
-        for s in 0..n {
-            cur_lo[s] = nxt_lo[s];
-            cur_hi[s] = nxt_hi[s];
         }
     }
 
+    let fin = (horizon & 1) * n;
     let empty_map: i64[0] = [];
-    let p_lo, p_hi = init_bracket(m.n_init, empty_map[..], cur_lo[..], cur_hi[..], max_pol);
+    let p_lo, p_hi = init_bracket(m.n_init, empty_map[..], lo_buf[fin..fin + n], hi_buf[fin..fin + n], max_pol);
     res.p_lo = p_lo;
     res.p_hi = p_hi;
     res.iters = horizon;
@@ -384,10 +384,12 @@ fn solve_reach_core(gm: const MdpGraph&, n_init: i64, s2q: const i64[:],
 // Shared qualitative + MEC-quotient + OVI/II reachability solver core (used by both `prism_reach` and `prism_reach_policy`).
 fn prism_solve_reach_internal(m: const MdpGraph&, targets: const u8[:], mode: PrismMode,
                               cfg: PrismConfig, save_vals: bool,
-                              out_orig_v: f64[>..]&, out_s0: u8[>..]&, out_s1: u8[>..]&,
+                              out_orig_v: f64[>..]&, out_orig_hi: f64[>..]&,
+                              out_s0: u8[>..]&, out_s1: u8[>..]&,
                               out_s0_strict_lo: bool&) -> PrismResult, bool {
     var res = PrismResult { states: m.n_states, choices: m.c_act.len };
     out_orig_v.clear();
+    out_orig_hi.clear();
     out_s0.clear();
     out_s1.clear();
     out_s0_strict_lo = false;
@@ -446,14 +448,16 @@ fn prism_solve_reach_internal(m: const MdpGraph&, targets: const u8[:], mode: Pr
 
     if save_vals {
         let exp_qn = if used_q { q_lo.len } else { n };
-        if q_lo.len == 0 || (!used_q && q_lo.len != n) {
+        if q_lo.len == 0 || q_hi.len != q_lo.len || (!used_q && q_lo.len != n) {
             return res, false;
         }
         out_orig_v.resize(n, 0.0);
+        out_orig_hi.resize(n, 0.0);
         for s in 0..n {
             let qi = if used_q { s2q[s] } else { s };
-            if qi < 0 || qi >= exp_qn { out_orig_v.clear(); return res, false; }
+            if qi < 0 || qi >= exp_qn { out_orig_v.clear(); out_orig_hi.clear(); return res, false; }
             out_orig_v[s] = q_lo[qi];
+            out_orig_hi[s] = q_hi[qi];
         }
     }
     return res, true;
@@ -463,11 +467,158 @@ fn prism_solve_reach_internal(m: const MdpGraph&, targets: const u8[:], mode: Pr
 fn prism_reach(m: const MdpGraph&, targets: const u8[:], mode: PrismMode,
                cfg: PrismConfig = PrismConfig {}) -> PrismResult {
     var d_v: f64[>..] = [];
+    var d_hi: f64[>..] = [];
     var d_s0: u8[>..] = [];
     var d_s1: u8[>..] = [];
     var d_strict = false;
-    let res, _ = prism_solve_reach_internal(m, targets, mode, cfg, false, d_v, d_s0, d_s1, d_strict);
+    let res, _ = prism_solve_reach_internal(m, targets, mode, cfg, false, d_v, d_hi, d_s0, d_s1, d_strict);
     return res;
+}
+
+// Sound Unbounded Reachability exporting the full per-state `[lo, hi]` Tarski OVI certificate (`CP-142a`).
+fn prism_reach_with_cert(m: const MdpGraph&, targets: const u8[:], mode: PrismMode,
+                         cfg: PrismConfig, out_lo: f64[>..]&, out_hi: f64[>..]&) -> PrismResult, bool {
+    out_lo.clear();
+    out_hi.clear();
+    var d_s0: u8[>..] = [];
+    var d_s1: u8[>..] = [];
+    var d_strict = false;
+    return prism_solve_reach_internal(m, targets, mode, cfg, true, out_lo, out_hi, d_s0, d_s1, d_strict);
+}
+
+// Helper: certifies that choice `c` of state `s` guarantees strictly positive probability of entering `routed`
+// under the mode's nature semantics (and, when `!graph_preserving && max_nat`, while still achieving `E_p[lo] >= lo[s]`).
+pure fn cert_choice_progresses(m: const MdpGraph&, c: i64, lo: const f64[:], lo_s: f64, cv: f64,
+                               routed: const u8[:], graph_preserving: bool, max_nat: bool) -> bool {
+    let e0 = m.c_off[c];
+    let e1 = m.c_off[c + 1];
+    if graph_preserving {
+        for e in e0..e1 {
+            if m.e_prob_hi[e] > 0.0 && routed[m.e_dst[e]] != 0 { return true; }
+        }
+        return false;
+    }
+    // Forced progress into `routed` (sound for ALL non-graph-preserving modes):
+    var sum_out_hi_up: f64 = 0.0;
+    var has_routed_hi = false;
+    for e in e0..e1 {
+        if routed[m.e_dst[e]] != 0 {
+            if m.e_prob_lo[e] > 0.0 { return true; }
+            if m.e_prob_hi[e] > 0.0 { has_routed_hi = true; }
+        } else {
+            sum_out_hi_up = add_up(sum_out_hi_up, m.e_prob_hi[e]);
+        }
+    }
+    if sum_out_hi_up < 1.0 { return true; }
+    if !max_nat || !has_routed_hi { return false; }
+
+    // Optimistic non-graph-preserving nature (`PmaxOpt` / `PminOpt`):
+    // Require genuine positive slack `sum_lo_up < 1.0` (blocks zero-slack Forgery A) AND that
+    // a maximizer achieving `>= lo_s` can allocate strictly positive mass into `routed` (blocks Forgery B)!
+    var sum_lo_up: f64 = 0.0;
+    for e in e0..e1 { sum_lo_up = add_up(sum_lo_up, m.e_prob_lo[e]); }
+    if !(sum_lo_up < 1.0) { return false; }
+    if cv > lo_s { return true; } // convex mix `(1-eps)*p_max + eps*p_routed` stays `>= lo_s`!
+
+    var has_best_r = false;
+    var best_r_val: f64 = 0.0;
+    for e in e0..e1 {
+        if routed[m.e_dst[e]] != 0 && sub_dn(m.e_prob_hi[e], m.e_prob_lo[e]) > 0.0 {
+            let v = lo[m.e_dst[e]];
+            if !has_best_r || v > best_r_val { best_r_val = v; has_best_r = true; }
+        }
+    }
+    if !has_best_r { return false; }
+    let rem_dn = max(0.0, sub_dn(1.0, sum_lo_up));
+    var cap_above_up: f64 = 0.0;
+    for e in e0..e1 {
+        if lo[m.e_dst[e]] > best_r_val {
+            let cap = max(0.0, sub_up(m.e_prob_hi[e], m.e_prob_lo[e]));
+            cap_above_up = add_up(cap_above_up, cap);
+        }
+    }
+    return cap_above_up < rem_dn;
+}
+
+// Stage 44B (`CP-142a`): Independent 1-Pass Outward-Rounded Knaster-Tarski OVI Certificate Checker!
+// Evicts the iterative OVI/II solver AND MEC collapse completely from the TCB: verifies in a single
+// Bellman pass that `lo <= T_down(lo)` (pre-fixed point), `T_up(hi) <= hi` (post-fixed point -> lfp(T) <= hi),
+// `hi[s] - lo[s] <= eps`, targets == 1.0, and certifies `lo <= lfp(T)` across ALL 4 modes via unified
+// outward-rounded backward witness routing (blocks ALL self-loop, EC, and non-graph-preserving forgeries!).
+fn prism_verify_ovi_cert(m: const MdpGraph&, targets: const u8[:],
+                         lo: const f64[:], hi: const f64[:],
+                         mode: PrismMode, eps: f64 = 1.0e-5) -> bool {
+    if !mdp_validate(m) || !is_finite_f64(eps) || eps < 0.0 { return false; }
+    let n = m.n_states;
+    if targets.len != n || lo.len != n || hi.len != n { return false; }
+    let max_pol = mode_max_policy(mode);
+    let max_nat = mode_max_nature(mode);
+
+    var graph_preserving = true;
+    for e in 0..m.e_dst.len {
+        if m.e_prob_hi[e] > 0.0 && m.e_prob_lo[e] == 0.0 {
+            graph_preserving = false;
+            break;
+        }
+    }
+
+    // 1. Outward-rounded Knaster-Tarski pre/post fixed-point & width checks across all states.
+    var scratch: i64[>..] = [];
+    for s in 0..n {
+        let l = lo[s];
+        let u = hi[s];
+        if !is_finite_f64(l) || !is_finite_f64(u) || l < 0.0 || u > 1.0 || l > u { return false; }
+        if sub_up(u, l) > eps { return false; }
+        if targets[s] != 0 {
+            if l != 1.0 || u != 1.0 { return false; }
+            continue;
+        }
+        let t_dn = bellman_state(m, s, lo, max_pol, max_nat, false, scratch);
+        let t_up = bellman_state(m, s, hi, max_pol, max_nat, true, scratch);
+        if l > t_dn || t_up > u { return false; }
+    }
+
+    // 2. Unified EC-free backward witness routing from `targets` (certifies `lo <= lfp(T)` for all 4 modes!).
+    var routed: u8[>..] = [];
+    routed.resize(n, 0);
+    for s in 0..n { if targets[s] != 0 { routed[s] = 1; } }
+    var changed = true;
+    while changed {
+        changed = false;
+        for s in 0..n {
+            if routed[s] != 0 || lo[s] == 0.0 { continue; }
+            let c0 = m.s_off[s];
+            let c1 = m.s_off[s + 1];
+            if max_pol {
+                for c in c0..c1 {
+                    let cv = imdp_choice_eval(m, c, lo, max_nat, false, scratch);
+                    if cv < lo[s] { continue; }
+                    if cert_choice_progresses(m, c, lo, lo[s], cv, routed[..], graph_preserving, max_nat) {
+                        routed[s] = 1;
+                        changed = true;
+                        break;
+                    }
+                }
+            } else {
+                var all_prog = true;
+                for c in c0..c1 {
+                    let cv = imdp_choice_eval(m, c, lo, max_nat, false, scratch);
+                    if cv < lo[s] || !cert_choice_progresses(m, c, lo, lo[s], cv, routed[..], graph_preserving, max_nat) {
+                        all_prog = false;
+                        break;
+                    }
+                }
+                if all_prog {
+                    routed[s] = 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for s in 0..n {
+        if lo[s] > 0.0 && routed[s] == 0 { return false; }
+    }
+    return true;
 }
 
 // Extracts an optimal / worst-case adversary positional policy `sigma*` (`out_act[s]`, `out_choice[s]`)
@@ -480,10 +631,11 @@ fn prism_reach_policy(m: const MdpGraph&, targets: const u8[:], mode: PrismMode,
     out_act.clear();
     out_choice.clear();
     var orig_v: f64[>..] = [];
+    var orig_hi: f64[>..] = [];
     var s0: u8[>..] = [];
     var s1: u8[>..] = [];
     var s0_strict_lo = false;
-    let res, ok = prism_solve_reach_internal(m, targets, mode, cfg, true, orig_v, s0, s1, s0_strict_lo);
+    let res, ok = prism_solve_reach_internal(m, targets, mode, cfg, true, orig_v, orig_hi, s0, s1, s0_strict_lo);
     if !ok || orig_v.len != m.n_states { return res; }
 
     let n = m.n_states;

@@ -467,6 +467,7 @@ fn parse_u64_after(s: const u8[:], key: const u8[:]) -> i64, bool {
 fn run_main(av: u8[:][:]) -> i64 {
     var budget_ms: i64 = 2000;
     var force_compile = false;
+    var gpu_mode: i64 = 0; // 0 = off, 1 = --gpu / --gpu=auto, 2 = --tier 3
     var no_deadlock = false;
     var int32_mode = false;
     var exact_mode = false;
@@ -495,10 +496,13 @@ fn run_main(av: u8[:][:]) -> i64 {
     while i < av.len {
         let a = av[i];
         if a == "--compile" { force_compile = true; i += 1; continue; }
+        if a == "--gpu" || a == "--gpu=auto" { gpu_mode = 1; i += 1; continue; }
+        if a == "--gpu=off" { gpu_mode = 0; i += 1; continue; }
         if a == "--tier" && i + 1 < av.len {
-            if av[i + 1] == "2" { force_compile = true; }
+            if av[i + 1] == "3" { force_compile = true; gpu_mode = 2; }
+            else if av[i + 1] == "2" { force_compile = true; }
             else if av[i + 1] == "1" { force_compile = false; use_spacer = false; budget_ms = 86400000; }
-            else { eprint("error: --tier must be 1 or 2, got: ", av[i + 1]); return 2; }
+            else { eprint("error: --tier must be 1, 2, or 3, got: ", av[i + 1]); return 2; }
             i += 2;
             continue;
         }
@@ -912,6 +916,114 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         if format_s.len == 0 || format_s == "text" {
             eprint("[tla-auto] interpreter budget (", budget_ms, " ms) exceeded; compiling specialized checker...");
+        }
+    }
+
+    // Phase 1.5 (Stage 44B `CP-154a`): Optional Tier-3 GPU Exact BFS (`--gpu` / `--gpu=auto` / `--tier 3`)
+    // Uses BLAKE3 CAS (`cas.v2\0tla_gpu_bin\0`), graceful Tier-2 CPU fallback on unsupported specs/no GPU,
+    // and automatic Tier-1 `tlc` shortest-trace replay when GPU finds a violation (exit 12)!
+    let can_use_gpu = gpu_mode > 0 && trace_path.len == 0 && !coverage_mode && !por_mode
+                      && !no_deadlock && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0
+                      && !int32_mode && (format_s.len == 0 || format_s == "text");
+    if can_use_gpu {
+        var gh = blake3::Hasher { .. };
+        blake3::init(gh);
+        blake3::update(gh, "cas.v2\0tla_gpu_bin\0");
+        blake3::update(gh, norm_spec);
+        blake3::update(gh, "\0CFG\0");
+        blake3::update(gh, norm_cfg);
+        blake3::update(gh, "\0ENV\0");
+        blake3::update(gh, env_hex);
+        blake3::update(gh, str("\0SKIP\0", skip_inv_mask));
+        var gdig: u8[32] = [0; 32];
+        blake3::finalize(gh, gdig);
+        var ghex: u8[>..] = [];
+        blake3::to_hex(gdig, ghex);
+
+        var gcas_root: u8[>..] = [];
+        cas::base_dir(gcas_root);
+        var gshard: u8[>..] = [];
+        fs::join(gshard, gcas_root, ghex[..2]);
+        let gpid = pid();
+        if fs::make_dirs(gshard) {
+            var gbin: u8[>..] = [];
+            var gtmp: u8[>..] = [];
+            #if TARGET_OS == "windows" {
+                fs::join(gbin, gshard, str(ghex, ".tla_gpu.exe"));
+                fs::join(gtmp, gshard, str(".", ghex, ".", gpid, ".gpu.tmp.exe"));
+            } else {
+                fs::join(gbin, gshard, str(ghex, ".tla_gpu"));
+                fs::join(gtmp, gshard, str(".", ghex, ".", gpid, ".gpu.tmp"));
+            }
+            var gpu_ready = path_exists(gbin);
+            if !gpu_ready {
+                var gwdir: u8[>..] = [];
+                fs::join(gwdir, gcas_root, str("tmp/tla_gpu_", ghex[..12], "_", gpid));
+                if fs::make_dirs(gwdir) {
+                    var ggen: u8[>..] = [];
+                    fs::join(ggen, gwdir, str("tla_gpu_", ghex[..16], ".goose"));
+                    var lgcmd: u8[>..] = [];
+                    push_arg(lgcmd, t2g_bin);
+                    push_arg(lgcmd, "--lift-gpu");
+                    if skip_inv_mask > 0 { push_arg(lgcmd, "--skip-inv"); push_arg(lgcmd, str(skip_inv_mask)); }
+                    push_arg(lgcmd, spec_path);
+                    push_arg(lgcmd, cfg_path);
+                    push_lib_args(lgcmd);
+                    var lgout: u8[>..] = [];
+                    var lgerr: u8[>..] = [];
+                    let lgc = exec_raw(lgcmd, "", "", 0, lgout, lgerr);
+                    if lgc == 0 && write_file(ggen, lgout) {
+                        var gbcmd: u8[>..] = [];
+                        push_arg(gbcmd, goose_bin);
+                        push_arg(gbcmd, "build");
+                        push_arg(gbcmd, ggen);
+                        push_arg(gbcmd, "-o");
+                        push_arg(gbcmd, gtmp);
+                        var gbout: u8[>..] = [];
+                        var gberr: u8[>..] = [];
+                        if exec_raw(gbcmd, "", "", 0, gbout, gberr) == 0 {
+                            if rename_file(gtmp, gbin) || path_exists(gbin) { gpu_ready = true; }
+                        }
+                    }
+                    let _ = fs::remove_tree(gwdir);
+                    let _ = delete_file(gtmp);
+                }
+            }
+            if gpu_ready {
+                var grcmd: u8[>..] = [];
+                push_arg(grcmd, gbin);
+                var grout: u8[>..] = [];
+                var grerr: u8[>..] = [];
+                let grc = exec_raw(grcmd, "", "", 0, grout, grerr);
+                if grc == 0 {
+                    publish_tla_inv_pass(grout[..]);
+                    if grout.len > 0 { write_stdout(grout); }
+                    return 0;
+                }
+                if grc == 12 {
+                    // Violation confirmed on GPU -> replay shortest human trace via Tier-1 `tlc`!
+                    var rpl_cmd: u8[>..] = [];
+                    push_arg(rpl_cmd, tlc_bin);
+                    push_checker_flags(rpl_cmd);
+                    push_arg(rpl_cmd, spec_path);
+                    push_arg(rpl_cmd, cfg_path);
+                    push_lib_args(rpl_cmd);
+                    var rpl_out: u8[>..] = [];
+                    var rpl_err: u8[>..] = [];
+                    let rpl_rc = exec_raw(rpl_cmd, "", "", 10000, rpl_out, rpl_err);
+                    if rpl_rc == 12 && rpl_out.len > 0 {
+                        write_stdout(rpl_out);
+                        if rpl_err.len > 0 { write_stderr(rpl_err); }
+                    } else {
+                        if grout.len > 0 { write_stdout(grout); }
+                        if grerr.len > 0 { write_stderr(grerr); }
+                    }
+                    return 12;
+                }
+                eprint("[tla-auto] Tier-3 GPU unavailable or overflowed (rc=", grc, "); falling back to Tier-2 CPU...");
+            } else {
+                eprint("[tla-auto] Tier-3 GPU lift unsupported for spec; falling back to Tier-2 CPU...");
+            }
         }
     }
 

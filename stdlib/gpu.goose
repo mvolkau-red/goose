@@ -486,6 +486,84 @@ trusted fn open_backend(dev_idx: i32, req_backend: Backend) -> linear DeviceCont
     }, true
 }
 
+fn gpu_has_ci_sub(hay: const u8[:], needle_lo: const u8[:]) -> bool {
+    if needle_lo.len == 0 || hay.len < needle_lo.len { return false }
+    let lim = hay.len - needle_lo.len + 1
+    for i in 0..lim {
+        var ok = true
+        for j in 0..needle_lo.len {
+            var c = hay[i + j]
+            if c >= 'A' && c <= 'Z' { c += 32 }
+            if c != needle_lo[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+// Stage 44B (`CP-154a`): Detect CPU/software Vulkan renderers (`DEV_CPU`, `llvmpipe`, `swiftshader`, `lavapipe`).
+fn is_software_device(b: Backend, dev_idx: i32 = 0) -> bool {
+    if b == Backend.CpuEmu { return true }
+    if b == Backend.Cuda { return false }
+    if vk_rt::device_type(dev_idx) == vk_rt::DEV_CPU { return true }
+    let nm = device_name_for(Backend.Vulkan, dev_idx)
+    return gpu_has_ci_sub(nm[..], "llvmpipe") || gpu_has_ci_sub(nm[..], "swiftshader") || gpu_has_ci_sub(nm[..], "lavapipe")
+}
+
+fn best_vulkan_device() -> i32, bool {
+    let vn = vk_rt::available()
+    for i in 0..vn {
+        let di = i as! i32
+        if vk_rt::device_type(di) == vk_rt::DEV_DISCRETE && !is_software_device(Backend.Vulkan, di) {
+            return di, true
+        }
+    }
+    for i in 0..vn {
+        let di = i as! i32
+        if vk_rt::device_type(di) == vk_rt::DEV_INTEGRATED && !is_software_device(Backend.Vulkan, di) {
+            return di, true
+        }
+    }
+    for i in 0..vn {
+        let di = i as! i32
+        if !is_software_device(Backend.Vulkan, di) { return di, true }
+    }
+    return 0, false
+}
+
+// Ranks hardware GPUs: CUDA dGPU > Vulkan Discrete > Vulkan Integrated > other non-software Vulkan.
+// Honors explicit `GOOSE_GPU_BACKEND` override when set; skips `llvmpipe`/CPU Vulkan renderers!
+fn best_hardware_device() -> Backend, i32, bool {
+    var ev: u8[>..] = []
+    if env("GOOSE_GPU_BACKEND", ev) {
+        if compare(ev[..], "emu") == 0 { return Backend.CpuEmu, 0, true }
+        if compare(ev[..], "cuda") == 0 {
+            if cuda_rt::available() > 0 { return Backend.Cuda, 0, true }
+            return Backend.Cuda, 0, false
+        }
+        if compare(ev[..], "vulkan") == 0 {
+            let di, ok = best_vulkan_device()
+            return Backend.Vulkan, di, ok
+        }
+    }
+    if cuda_rt::available() > 0 { return Backend.Cuda, 0, true }
+    let di, ok = best_vulkan_device()
+    if ok { return Backend.Vulkan, di, true }
+    return Backend.Cuda, 0, false
+}
+
+trusted fn open_best() -> linear DeviceContext, bool {
+    let b, idx, ok = best_hardware_device()
+    if !ok {
+        return DeviceContext {
+            dev: 0, ctx: 0, stream: 0,
+            sm_major: 0, sm_minor: 0, smem_bytes: 0, max_threads: 0, sm_count: 0,
+            backend: Backend.Cuda, tier: MemoryTier.Discrete,
+        }, false
+    }
+    return open_backend(idx, b)
+}
+
 trusted fn open(dev_idx: i32 = 0) -> linear DeviceContext, bool {
     var ev: u8[>..] = []
     if env("GOOSE_GPU_BACKEND", ev) {

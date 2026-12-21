@@ -39,6 +39,8 @@ root struct CheckOpts {
     budget_ms:  i64       = 2000,
     overrides:  u8[][>..] = [],
     libs:       u8[][>..] = [],
+    int32:      bool      = false,
+    gpu:        bool      = false,
 }
 
 fn exe_suffix() -> const u8[:] {
@@ -343,7 +345,15 @@ fn check(spec: const u8[:], cfg: const u8[:], opts: const CheckOpts&) -> i64, u8
         if tools.tla2goose.len > 0 { av.push("--tla2goose"); av.push(tools.tla2goose); }
         if tools.goose.len > 0 { av.push("--goose"); av.push(tools.goose); }
         if tools.runtime_dir.len > 0 { av.push("--tla-runtime-dir"); av.push(tools.runtime_dir); }
+        if opts.gpu { av.push("--gpu"); }
         bud_i = csr::csr_push(owned, str(opts.budget_ms));
+    } else if opts.gpu && tools.tla_auto.len > 0 {
+        av.push(tools.tla_auto);
+        av.push("--gpu");
+        if tools.tlc.len > 0 { av.push("--tlc"); av.push(tools.tlc); }
+        if tools.tla2goose.len > 0 { av.push("--tla2goose"); av.push(tools.tla2goose); }
+        if tools.goose.len > 0 { av.push("--goose"); av.push(tools.goose); }
+        if tools.runtime_dir.len > 0 { av.push("--tla-runtime-dir"); av.push(tools.runtime_dir); }
     } else {
         if tools.tlc.len == 0 { return 2, "tlc binary not found (build tools/tla/tlc.goose or set GOOSE_TLC_BIN)"; }
         av.push(tools.tlc);
@@ -358,6 +368,7 @@ fn check(spec: const u8[:], cfg: const u8[:], opts: const CheckOpts&) -> i64, u8
 
     if bud_i >= 0 { av.push("--budget"); av.push(csr::csr_get(owned, bud_i)); }
     if opts.exact { av.push("--exact"); }
+    if opts.int32 { av.push("--int32"); }
     if opts.coverage { av.push("--check-coverage"); }
     if opts.unfair { av.push("--unfair"); }
     if opts.workers.len > 0 { av.push("--workers"); av.push(opts.workers); }
@@ -461,9 +472,10 @@ fn dump_graph(spec: const u8[:], cfg: const u8[:], fmt: const u8[:] = "dot",
     return norm_rc(rc), out[..];
 }
 
-fn trace_validate(spec: const u8[:], cfg: const u8[:], trace_path: const u8[:],
-                  max_stutter: i64 = 2, format: const u8[:] = "text",
-                  tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+fn trace_validate_opts(spec: const u8[:], cfg: const u8[:], trace_path: const u8[:],
+                       max_stutter: i64, format: const u8[:],
+                       tlc_bin: const u8[:], timeout_ms: i64,
+                       libs: const (u8[])[:], int32: bool) -> i64, u8[] {
     let t = resolve_target(spec, cfg);
     if t.err.len > 0 { return 2, copy(t.err); }
     let tools = discover_tools(tlc_bin);
@@ -472,6 +484,10 @@ fn trace_validate(spec: const u8[:], cfg: const u8[:], trace_path: const u8[:],
     let fmt_s = str("--format=", format);
     var av: (const u8[:])[>..] = [tools.tlc, "--trace", trace_path, "--trace-max-stutter", st_s];
     if format.len > 0 && format != "text" { av.push(fmt_s); }
+    if int32 { av.push("--int32"); }
+    for lb in libs {
+        if lb.len > 0 { av.push("--lib"); av.push(lb[..]); }
+    }
     av.push(t.spec);
     if t.cfg.len > 0 { av.push(t.cfg); }
     var out: u8[>..] = [];
@@ -480,6 +496,13 @@ fn trace_validate(spec: const u8[:], cfg: const u8[:], trace_path: const u8[:],
     if rc == -2 { return 124, "timeout exceeded"; }
     if out.len == 0 && err.len > 0 { return norm_rc(rc), err[..]; }
     return norm_rc(rc), out[..];
+}
+
+fn trace_validate(spec: const u8[:], cfg: const u8[:], trace_path: const u8[:],
+                  max_stutter: i64 = 2, format: const u8[:] = "text",
+                  tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+    let no_libs: u8[][>..] = [];
+    return trace_validate_opts(spec, cfg, trace_path, max_stutter, format, tlc_bin, timeout_ms, no_libs[..], false);
 }
 
 fn lift_spec(spec: const u8[:], cfg: const u8[:], out_path: const u8[:] = "",

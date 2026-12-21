@@ -11,7 +11,8 @@ namespace gfork_decide;
 import time, blake3, binary, http_client, math, gfork_prism;
 #import spec, gpu;
 import gfork_opt from "../gfork_opt";
-import schema, client, tsearch, sim_model;
+import gfork_ml from "../gfork_ml";
+import schema, client, tsearch, sim_model, ml_glue;
 
 const HOT_CACHE_MAX_ENTRIES: i64 = 4096;
 const HOT_CACHE_MAX_ARENA:   i64 = 4194304; // 4 MiB hard worker-local RAM cap (prevents OOM DoS!)
@@ -80,9 +81,34 @@ const TIER0_B1_THRESH: f64 = 1.815; // Calibrated 5%-FPR threshold (`CP-013`, re
 pure fn tier0_b1_score(feats: const f64[:]) -> f64
     requires feats.len >= 16
 {
-    var s = TIER0_B1_BIAS;
-    for i in 0..16 { s += TIER0_B1_W[i] * feats[i]; }
-    return s;
+    return gfork_ml::linear_score_f64(TIER0_B1_W[..], TIER0_B1_BIAS, feats[0..16]);
+}
+
+// Generic Stage 44B non-blocking Tier-0 decision wrapper (`CP-202`): evaluates a pure caller/baked
+// model closure `{ tier0_ok(val, conf) }` and enforces fail-closed finite confidence & `min_conf` floor!
+struct Tier0Out<T> {
+    value:      T,
+    confidence: f64  = 0.0,
+    ok:         bool = false,
+}
+
+pure fn tier0_ok<T>(value: T, confidence: f64) -> Tier0Out<T> {
+    return Tier0Out<T> { value: value, confidence: confidence, ok: true };
+}
+
+pure fn decide_tier0<T, F>(fallback: T, min_conf: f64) -> Decision<T> {
+    let r: Tier0Out<T> = F();
+    if !r.ok || !is_finite_f64(r.confidence) || !is_finite_f64(min_conf)
+       || r.confidence < 0.0 || r.confidence > 1.0 || r.confidence < min_conf {
+        return Decision<T> {
+            value: fallback, source: DecisionSource.Fallback,
+            confidence: 0.0, abstained: true, cache_hit: false, latency_ns: 0,
+        };
+    }
+    return Decision<T> {
+        value: r.value, source: DecisionSource.Tier0Rodata,
+        confidence: r.confidence, abstained: false, cache_hit: false, latency_ns: 0,
+    };
 }
 
 // Pure, non-blocking Tier-0 `.rodata` decision with fail-closed NaN/Inf guard & hard §8.2 shield override!

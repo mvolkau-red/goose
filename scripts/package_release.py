@@ -397,6 +397,7 @@ def main():
 
     copy_tracked("stdlib", out)
     copy_tracked("tools/tla", out)
+    copy_tracked("packages/gfork_tla", out)
     # Place any prebuilt TLA+ tool binaries beside `out/goose` matching `src/main.cpp` & `packages/gfork_tla/core.goose`.
     for src_tool, dst_tool in (("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"), ("tla_auto", "tla-auto")):
         dst_path = out / (dst_tool + EXE_SUFFIX)

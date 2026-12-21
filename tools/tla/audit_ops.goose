@@ -1066,8 +1066,8 @@ fn run_init_core_json() {
 //   0 = UpdateToUnchanged (`x' = e` -> `x' = x`)
 //   1 = FlipCmp (`<`/`<=`/`>`/`>=`/`=`/`#` on unprimed guard comparisons)
 //   2 = InvertNot (`~P` -> `P`)
-//   3 = UnchangedHavoc (`UNCHANGED x` -> `x' \in ObservedDomain(x)` for `2 <= |D| <= 16`)
-struct MutantSite { node_id: i64, kind: i64, line: i64, act_id: i64 }
+//   3 = UnchangedHavoc (`UNCHANGED x` or `UNCHANGED <<x, y>>` -> `x' \in ObservedDomain(x)` for `2 <= |D| <= 16`)
+struct MutantSite { node_id: i64, kind: i64, line: i64, act_id: i64, sub_idx: i64 = -1 }
 
 // Mark defs referenced by invariants/properties so mutations NEVER corrupt shared specification predicates!
 recursive fn mark_protected_defs(n: i64, prot: bool[>..]&) {
@@ -1123,7 +1123,16 @@ recursive fn scan_mutants_in(n: i64, act_id: i64, out: MutantSite[>..]&, seen_de
         var t = nd.a;
         while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
         if t >= 0 && nodes[t].k == N_VAR {
-            out.push(MutantSite { node_id: n, kind: 3, line: nd.line & 1048575, act_id: act_id });
+            out.push(MutantSite { node_id: n, kind: 3, line: nd.line & 1048575, act_id: act_id, sub_idx: -1 });
+        } else if t >= 0 && nodes[t].k == N_TUPLE {
+            for ki in 0..nodes[t].n {
+                if out.len >= 128 { break; }
+                var ek = kid(t, ki);
+                while ek >= 0 && nodes[ek].k == N_SUBST { ek = nodes[ek].a; }
+                if ek >= 0 && nodes[ek].k == N_VAR {
+                    out.push(MutantSite { node_id: n, kind: 3, line: nd.line & 1048575, act_id: act_id, sub_idx: ki });
+                }
+            }
         }
     }
     if !has_raw_kids(n) {
@@ -1230,23 +1239,57 @@ fn apply_mutant_site(m: MutantSite) {
     } else if m.kind == 3 {
         var t = nodes[n].a;
         while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
-        let vv = nodes[t].a;
-        var dom: i64[>..] = [];
-        collect_observed_domain(vv, dom);
-        if dom.len < 2 || dom.len > 16 {
-            eprint("mutant skipped: UnchangedHavoc domain size ", dom.len, " outside [2..16]");
-            exit(2);
+        let ln = nodes[n].line;
+        if m.sub_idx < 0 {
+            let vv = nodes[t].a;
+            var dom: i64[>..] = [];
+            collect_observed_domain(vv, dom);
+            if dom.len < 2 || dom.len > 16 {
+                eprint("mutant skipped: UnchangedHavoc domain size ", dom.len, " outside [2..16]");
+                exit(2);
+            }
+            let mark = tmp.len;
+            for val in dom { tmp.push(val); }
+            let set_v = mk_set(mark);
+            let dom_nd = node(N_CONSTV, set_v, 0, ln);
+            let prime_nd = node(N_PRIME, t, 0, ln);
+            nodes[n].k = N_IN;
+            nodes[n].a = prime_nd;
+            nodes[n].b = dom_nd;
+            nodes[n].c = 0;
+            nodes[n].n = 0;
+        } else {
+            // Tuple `UNCHANGED <<v0, v1, ...>>`: havoc element `m.sub_idx`, preserve `UNCHANGED` on remaining elements!
+            var ek = kid(t, m.sub_idx);
+            while ek >= 0 && nodes[ek].k == N_SUBST { ek = nodes[ek].a; }
+            let vv = nodes[ek].a;
+            var dom: i64[>..] = [];
+            collect_observed_domain(vv, dom);
+            if dom.len < 2 || dom.len > 16 {
+                eprint("mutant skipped: UnchangedHavoc domain size ", dom.len, " outside [2..16]");
+                exit(2);
+            }
+            let mark = tmp.len;
+            for val in dom { tmp.push(val); }
+            let set_v = mk_set(mark);
+            let dom_nd = node(N_CONSTV, set_v, 0, ln);
+            let prime_nd = node(N_PRIME, ek, 0, ln);
+            let in_nd = node(N_IN, prime_nd, dom_nd, ln);
+            let tn = nodes[t].n;
+            if tn <= 1 {
+                nodes[n] = nodes[in_nd];
+            } else {
+                var conj: i64[>..] = [];
+                conj.push(in_nd);
+                for j in 0..tn {
+                    if j != m.sub_idx { conj.push(node(N_UNCHANGED, kid(t, j), 0, ln)); }
+                }
+                let amark = tmp.len;
+                for cnd in conj { tmp.push(cnd); }
+                let and_nd = node_kids(N_AND, 0, amark, ln);
+                nodes[n] = nodes[and_nd];
+            }
         }
-        let mark = tmp.len;
-        for val in dom { tmp.push(val); }
-        let set_v = mk_set(mark);
-        let dom_nd = node(N_CONSTV, set_v, 0, nodes[n].line);
-        let prime_nd = node(N_PRIME, t, 0, nodes[n].line);
-        nodes[n].k = N_IN;
-        nodes[n].a = prime_nd;
-        nodes[n].b = dom_nd;
-        nodes[n].c = 0;
-        nodes[n].n = 0;
     }
     // Re-mark constant & variable masks cleanly so no stale ancestor `cache`/`rm`/`pm` survives!
     for idx in first_resolved..nodes.len {

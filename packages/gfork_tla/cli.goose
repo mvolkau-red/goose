@@ -62,7 +62,7 @@ fn has_another_positional_after(av: u8[:][:], idx: i64, already_pos: i64) -> boo
         if a.len > 0 && a[0] == '-' {
             if (a == "--faults" || a == "--trace" || a == "--fail-on" || a == "--format"
                 || a == "--max-states" || a == "--max-mutants" || a == "--workers" || a == "-w"
-                || a == "--timeout" || a == "--tlc") && j + 1 < av.len {
+                || a == "--timeout" || a == "--tlc" || a == "--lib") && j + 1 < av.len {
                 j += 2;
                 continue;
             }
@@ -116,7 +116,14 @@ fn main() {
             if starts_with(a, "--format=") { set_str(opts.format, a[9..]); i += 1; continue; }
             if a == "--max-states" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-states takes a positive integer"); exit(2); } opts.max_states = v; i += 2; continue; }
             if a == "--max-mutants" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-mutants takes a positive integer"); exit(2); } opts.max_mutants = v; i += 2; continue; }
-            if (a == "--workers" || a == "-w") && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--workers takes a count"); exit(2); } opts.workers = v; i += 2; continue; }
+            if a == "--int32" { opts.int32 = true; i += 1; continue; }
+            if a == "--lib" && i + 1 < av.len { opts.libs.push(av[i + 1][..]); i += 2; continue; }
+            if (a == "--workers" || a == "-w") && i + 1 < av.len {
+                if av[i + 1] == "auto" { opts.workers = 0; i += 2; continue; }
+                let v, ok = parse_int(av[i + 1]);
+                if !ok || v < 0 { eprint("--workers takes a count or 'auto'"); exit(2); }
+                opts.workers = v; i += 2; continue;
+            }
             if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } opts.timeout_ms = v * 1000; i += 2; continue; }
             if a == "--tlc" && i + 1 < av.len { set_str(opts.tlc_bin, av[i + 1]); i += 2; continue; }
             reject_unknown_flag(verb, a);
@@ -145,7 +152,7 @@ fn main() {
                 print(arr);
             } else if opts.format == "sarif" {
                 var sf: u8[>..] = [];
-                sf.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"gfork-tla-audit\",\"rules\":[{\"id\":\"tla/audit/error\"},{\"id\":\"tla/audit/dead-action\"},{\"id\":\"tla/audit/unreached-sometimes\"},{\"id\":\"tla/audit/vacuous-clause\"},{\"id\":\"tla/audit/uncaught-fault\"},{\"id\":\"tla/audit/unfair-passed\"},{\"id\":\"tla/audit/surviving-mutant\"},{\"id\":\"tla/audit/trace-failed\"},{\"id\":\"tla/audit/coi-bloat\"},{\"id\":\"tla/audit/static-lint\"}]}},\"results\":[");
+                sf.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"gfork-tla-audit\",\"rules\":[{\"id\":\"tla/audit/error\"},{\"id\":\"tla/audit/dead-action\"},{\"id\":\"tla/audit/unreached-sometimes\"},{\"id\":\"tla/audit/post-fault-unreached\"},{\"id\":\"tla/audit/vacuous-clause\"},{\"id\":\"tla/audit/uncaught-fault\"},{\"id\":\"tla/audit/unfair-passed\"},{\"id\":\"tla/audit/surviving-mutant\"},{\"id\":\"tla/audit/trace-failed\"},{\"id\":\"tla/audit/coi-bloat\"},{\"id\":\"tla/audit/static-lint\"}]}},\"results\":[");
                 var first = true;
                 for tgt in targets {
                     let ok = gfork_tla::audit(tgt.spec, tgt.cfg, opts, rep);
@@ -220,6 +227,9 @@ fn main() {
         while i < av.len {
             let a = av[i];
             if a == "--adaptive" { opts.adaptive = true; i += 1; continue; }
+            if a == "--no-adaptive" { opts.adaptive = false; i += 1; continue; }
+            if a == "--int32" { opts.int32 = true; i += 1; continue; }
+            if a == "--gpu" || a == "--gpu=auto" { opts.gpu = true; i += 1; continue; }
             if a == "--exact" { opts.exact = true; i += 1; continue; }
             if a == "--no-exact" { opts.exact = false; i += 1; continue; }
             if a == "--coverage" || a == "--check-coverage" { opts.coverage = true; i += 1; continue; }

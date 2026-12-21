@@ -337,26 +337,53 @@ fn emit_line_reset(out: u8[>..]&) {
     out.append("//#line 0 \"\"\n");
 }
 
+pure fn ct_escape_field_str(s: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    for c in s {
+        if c == '\\' { out.append("\\\\"); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c == '\r' { out.append("\\r"); }
+        else { out.push(c); }
+    }
+    return out;
+}
+
+pure fn ct_i64_dec(v: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    if v == 0 { out.push('0'); return out; }
+    var u: u64 = 0;
+    if v < 0 { out.push('-'); u = ((-(v + 1)) as! u64) + 1; } else { u = v as! u64; }
+    var rev: u8[24] = [0; 24];
+    var n: i64 = 0;
+    while u > 0 { rev[n] = '0' + ((u % 10) as! u8); u /= 10; n += 1; }
+    while n > 0 { n -= 1; out.push(rev[n]); }
+    return out;
+}
+
 fn emit_diag_cmd(kind: const u8[:], file: const u8[:], line: i64, msg: const u8[:]) {
     var b: u8[>..] = [];
-    format(b, kind, "\t", file, "\t", line, "\t");
-    ct_escape_field(msg, b);
+    b.append(kind); b.push('\t'); b.append(file); b.push('\t');
+    let ls = ct_i64_dec(line); b.append(ls[..]); b.push('\t');
+    let esc = ct_escape_field_str(msg); b.append(esc[..]);
     b.push('\n');
     emit(b);
 }
 
 fn emit_fn_cmd(kind: const u8[:], fn_qname: const u8[:], payload: const u8[:]) {
     var b: u8[>..] = [];
-    format(b, kind, "\t", fn_qname, "\t");
-    ct_escape_field(payload, b);
+    b.append(kind); b.push('\t'); b.append(fn_qname); b.push('\t');
+    let esc = ct_escape_field_str(payload); b.append(esc[..]);
     b.push('\n');
     emit(b);
 }
 
 fn emit_edit_cmd(kind: const u8[:], file: const u8[:], start: i64, end: i64, replacement: const u8[:]) {
     var b: u8[>..] = [];
-    format(b, kind, "\t", file, "\t", start, "\t", end, "\t");
-    ct_escape_field(replacement, b);
+    b.append(kind); b.push('\t'); b.append(file); b.push('\t');
+    let ss = ct_i64_dec(start); b.append(ss[..]); b.push('\t');
+    let es = ct_i64_dec(end); b.append(es[..]); b.push('\t');
+    let esc = ct_escape_field_str(replacement); b.append(esc[..]);
     b.push('\n');
     emit(b);
 }

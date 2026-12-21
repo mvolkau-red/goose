@@ -4491,6 +4491,7 @@ struct LiftEnv {
 
 var lift_lib_mode: bool     = false;
 var l_gpu_mode:    bool     = false;
+var l_gpu_u32:     bool     = false;
 var l_vk:       i64[>..]     = [];  // per-var LV_* kind
 var l_vdom:     i64[>..]     = [];  // per-var domain V_SET id (for LV_ARR_*)
 var l_vcodom:   i64[>..]     = [];  // per-var codomain V_SET id (for LV_ARR_INT in --lift-gpu)
@@ -6176,6 +6177,20 @@ fn lift_gpu_emit_leaf(out: u8[>..]&) {
     out.append("emitted = 1;\n");
     out.append("if !");
     lift_gpu_emit_bounds_cond(out, "nxt_");
+    if l_gpu_u32 {
+        out.append(" {\n    if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n    if 0 < viol.len { let _ = gpu::atomic_cas_u32(viol, 0, 0, key); }\n    return;\n}\n");
+        format(out, "{\n    let _ns", tag, ": u32 = (");
+        lift_gpu_emit_pack_expr(out, "nxt_");
+        format(out, ") as! u32;\n    let _h", tag, " = gpu_bfs::mix32(_ns", tag, ");\n    var _pr", tag, ": u32 = 0;\n");
+        format(out, "    while _pr", tag, " < 64 {\n        let _sl", tag, " = (_h", tag, " + _pr", tag, ") & table_mask;\n");
+        format(out, "        if _sl", tag, " < seen.len {\n            let _pv", tag, " = gpu::atomic_cas_u32(seen, _sl", tag, ", 0, _ns", tag, ");\n");
+        format(out, "            if _pv", tag, " == _ns", tag, " { break; }\n            if _pv", tag, " == 0 {\n");
+        format(out, "                if 0 < meta.len {\n                    let _pos", tag, " = gpu::atomic_add_u32(meta, 0, 1);\n");
+        format(out, "                    if _pos", tag, " < nxt_front.len { nxt_front[_pos", tag, "] = _ns", tag, "; }\n");
+        format(out, "                    else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n                }\n                break;\n            }\n        }\n        _pr", tag, " += 1;\n    }\n");
+        format(out, "    if _pr", tag, " >= 64 { if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); } }\n}\n");
+        return;
+    }
     out.append(" {\n    if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n    if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n    return;\n}\n");
     format(out, "{\n    let _ns", tag, ": u64 = ");
     lift_gpu_emit_pack_expr(out, "nxt_");
@@ -6188,7 +6203,7 @@ fn lift_gpu_emit_leaf(out: u8[>..]&) {
     format(out, "                    if 0 < meta.len {\n                        let _pos", tag, " = gpu::atomic_add_u32(meta, 0, 1);\n");
     format(out, "                        if _pos", tag, " < nxt_front.len { nxt_front[_pos", tag, "] = _ns", tag, "; }\n");
     format(out, "                        else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n                    }\n                    break;\n                }\n            }\n        }\n        _pr", tag, " += 1;\n    }\n");
-    format(out, "    if _pr", tag, " >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n}\n");
+    format(out, "    if _pr", tag, " >= 64 { if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); } }\n}\n");
 }
 
 recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, is_init: bool) {
@@ -6906,16 +6921,27 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     l_primed = false;
     out.append("}\n\n");
 
-    // PTX-6.0 `#gpu::kernel(256) fn bfs_step` with scalar unpacked locals (`cur_<v>`, `nxt_<v>`).
+    // Portable `<= 31`-bit `u32` (CUDA + Vulkan Intel/AMD iGPU/dGPU via `gpu_bundle`) or `32..63`-bit `u64` PTX!
     l_gpu_mode = true;
+    l_gpu_u32 = total_bits <= 31;
     out.append("#gpu::kernel(256)\n");
-    out.append("fn bfs_step(cur_front: const u64[:], cur_len: u32,\n");
-    out.append("            nxt_front: u64[:], seen: u64[:], table_mask: u32,\n");
-    out.append("            meta: u32[:], viol: u64[:]) {\n");
-    out.append("    let gid = gpu::gid_x();\n");
-    out.append("    if gid < cur_len && gid < cur_front.len {\n");
-    out.append("        let key = cur_front[gid];\n");
-    out.append("        let raw = key - 1;\n");
+    if l_gpu_u32 {
+        out.append("fn bfs_step(cur_front: const u32[:], cur_len: u32,\n");
+        out.append("            nxt_front: u32[:], seen: u32[:], table_mask: u32,\n");
+        out.append("            meta: u32[:], viol: u32[:]) {\n");
+        out.append("    let gid = gpu::gid_x();\n");
+        out.append("    if gid < cur_len && gid < cur_front.len {\n");
+        out.append("        let key = cur_front[gid];\n");
+        out.append("        let raw: u64 = key - 1;\n");
+    } else {
+        out.append("fn bfs_step(cur_front: const u64[:], cur_len: u32,\n");
+        out.append("            nxt_front: u64[:], seen: u64[:], table_mask: u32,\n");
+        out.append("            meta: u32[:], viol: u64[:]) {\n");
+        out.append("    let gid = gpu::gid_x();\n");
+        out.append("    if gid < cur_len && gid < cur_front.len {\n");
+        out.append("        let key = cur_front[gid];\n");
+        out.append("        let raw = key - 1;\n");
+    }
     for v in 0..nv {
         let vnm = name_text(var_names[v]);
         let sh = l_gpu_shift[v];
@@ -6960,13 +6986,14 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         }
     }
     // Check all invariants on `cur_<v>` before expanding.
+    let viol_cas = if l_gpu_u32 { "gpu::atomic_cas_u32" } else { "gpu::atomic_cas_u64" };
     if invariants.len > 0 {
         out.append("        if !(");
         for i in 0..invariants.len {
             if i > 0 { out.append(" && "); }
             lift_emit_expr(out, defs[invariants[i]].body, -1);
         }
-        out.append(") {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n            return;\n        }\n");
+        format(out, ") {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = ", viol_cas, "(viol, 0, 0, key); }\n            return;\n        }\n");
     }
     out.append("        var emitted: u32 = 0;\n");
     let na = if act_nodes.len > 0 { act_nodes.len } else { 1 };
@@ -6987,7 +7014,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         lift_emit_act_seq(out, 0, 1, ai, false);
     }
     if check_deadlock {
-        out.append("        if emitted == 0 {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n        }\n");
+        format(out, "        if emitted == 0 {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = ", viol_cas, "(viol, 0, 0, key); }\n        }\n");
     }
     out.append("    }\n}\n\n");
     l_gpu_mode = false;
@@ -7001,11 +7028,19 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         out.append("        if av[ai] == \"--spill-dir\" && ai + 1 < av.len { spill.clear(); spill.append(av[ai + 1]); ai += 2; continue; }\n");
         out.append("        ai += 1;\n    }\n");
         format(out, "    var inits: ", state_ty[..], "[>..] = [];\n    init_states(inits);\n");
-        out.append("    var init_keys: u64[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } init_keys.push(pack_state(s)); }\n");
-        out.append("    let ctx, ok_ctx = gpu::open(0);\n    if !ok_ctx { eprint(\"error: no GPU device available\"); exit(2); }\n");
-        out.append("    let k, ok_k = gpu::load_ptx(ctx, gpu_ptx(bfs_step), \"bfs_step\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load PTX\"); exit(2); }\n");
-        out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
-        out.append("    gpu_bfs::run_exact_bfs(ctx, k, init_keys[..], gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
+        if l_gpu_u32 {
+            out.append("    var init_keys: u32[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } init_keys.push(pack_state(s) as! u32); }\n");
+            out.append("    let ctx, ok_ctx = gpu::open_best();\n    if !ok_ctx { eprint(\"error: no hardware GPU device available\"); exit(2); }\n");
+            out.append("    let k, ok_k = gpu::load_bundle(ctx, gpu_bundle(bfs_step), \"bfs_step\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load GPU bundle\"); exit(2); }\n");
+            out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
+            out.append("    gpu_bfs::run_exact_bfs_u32(ctx, k, init_keys[..], gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
+        } else {
+            out.append("    var init_keys: u64[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } init_keys.push(pack_state(s)); }\n");
+            out.append("    let ctx, ok_ctx = gpu::open_best();\n    if !ok_ctx { eprint(\"error: no hardware GPU device available\"); exit(2); }\n");
+            out.append("    let k, ok_k = gpu::load_ptx(ctx, gpu_ptx(bfs_step), \"bfs_step\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load PTX (64-bit GPU BFS requires CUDA)\"); exit(2); }\n");
+            out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
+            out.append("    gpu_bfs::run_exact_bfs(ctx, k, init_keys[..], gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
+        }
         out.append("    gpu::unload(k);\n    gpu::close(ctx);\n");
         out.append("    if rep.violation {\n        print(\"Error: Violation found on GPU (key=\", rep.viol_key, \", states=\", rep.states, \").\");\n        exit(12);\n    }\n");
         out.append("    if !rep.ok { eprint(\"error: \", rep.err[..]); exit(2); }\n");
@@ -7013,6 +7048,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         out.append("    print(rep.states, \" distinct states found across \", rep.levels, \" levels (\");\n");
         out.append("    print(rep.states_per_s / 1000000.0, \" Mstates/s).\");\n}\n");
     }
+    l_gpu_u32 = false;
     emit(out);
 }
 

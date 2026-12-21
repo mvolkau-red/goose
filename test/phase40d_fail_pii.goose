@@ -1,5 +1,6 @@
 // Negative Compile-Fail Test (Contract #1): transitive `#pii` MUST be rejected by `gfork_decide`!
 #import spec, gpu;
+import gfork_ml from "../packages/gfork_ml";
 import gfork_decide from "../packages/gfork_decide";
 
 #pii

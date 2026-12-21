@@ -28,6 +28,24 @@ root struct AuditOpts {
     tlc_bin:     u8[>..]   = "",
     faults:      u8[][>..] = [],
     traces:      u8[][>..] = [],
+    libs:        u8[][>..] = [],
+    int32:       bool      = false,
+}
+
+// Per-survivor mutant diagnostics (`CP-153`: emitted in text, MD, JSON & SARIF with real line numbers).
+struct SurvivorInfo {
+    id:         i64    = -1,
+    line:       i64    = 1,
+    kind_len:   i64    = 0,
+    kind_buf:   u8[32] = [0; 32],
+    act_len:    i64    = 0,
+    act_buf:    u8[96] = [0; 96],
+}
+
+fn surv_copy(dst: u8[:], src: const u8[:]) -> i64 {
+    let n = if src.len < dst.len { src.len } else { dst.len };
+    for i in 0..n { dst[i] = src[i]; }
+    return n;
 }
 
 root struct AuditReport {
@@ -66,6 +84,7 @@ root struct AuditReport {
     mutants_invalid:       i64     = 0,
     mutants_budget:        i64     = 0,
     mutants_dead_skipped:  i64     = 0,
+    survivors:             SurvivorInfo[>..] = [],
     traces_checked:        i64     = 0,
     traces_failed:         i64     = 0,
     trace_cand_cap_hits:   i64     = 0,
@@ -86,28 +105,35 @@ struct MutantJob {
     tlc:        u8[],
     spec:       u8[],
     cfg:        u8[],
+    libs:       u8[][],
+    int32:      bool,
     max_states: i64,
     timeout_ms: i64,
     ids:        i64[],
 }
 
 struct MutantRes {
-    killed:   i64,
-    survived: i64,
-    invalid:  i64,
-    budget:   i64,
+    killed:       i64,
+    survived:     i64,
+    invalid:      i64,
+    budget:       i64,
+    survived_ids: i64[],
 }
 
 fn run_mutant_batch(tlc: const u8[:], spec: const u8[:], cfg: const u8[:],
+                    libs: const (const u8[:])[:], int32_m: bool,
                     max_states: i64, timeout_ms: i64, ids: i64[:]) -> MutantRes {
     var killed: i64 = 0;
     var survived: i64 = 0;
     var invalid: i64 = 0;
     var budget: i64 = 0;
+    var surv_ids: i64[>..] = [];
     let ms_s = str(max_states);
     for mid in ids {
         let mid_s = str(mid);
         var av: (const u8[:])[>..] = [tlc, "--exact", "--mutant-id", mid_s, "--format=json"];
+        if int32_m { av.push("--int32"); }
+        for lb in libs { av.push("--lib"); av.push(lb); }
         if max_states > 0 { av.push("--max-states"); av.push(ms_s); }
         av.push(spec);
         if cfg.len > 0 { av.push(cfg); }
@@ -116,17 +142,19 @@ fn run_mutant_batch(tlc: const u8[:], spec: const u8[:], cfg: const u8[:],
         let rc = proc::run_args(av, out, err, "", "", timeout_ms);
         if rc == 12 { killed += 1; }
         else if rc == 2 { invalid += 1; }
-        else if rc == 0 { survived += 1; }
+        else if rc == 0 { survived += 1; surv_ids.push(mid); }
         else { budget += 1; } // 13 (budget exceeded) or -2 (timeout)
     }
-    return MutantRes { killed: killed, survived: survived, invalid: invalid, budget: budget };
+    return MutantRes { killed: killed, survived: survived, invalid: invalid, budget: budget, survived_ids: surv_ids[..] };
 }
 
 #if TARGET_OS != "wasi" {
 thread_fn mutant_worker(wid: i64) {
     let _ = wid;
     let job = mget<MutantJob>();
-    let res = run_mutant_batch(job.tlc, job.spec, job.cfg, job.max_states, job.timeout_ms, job.ids);
+    var lviews: (const u8[:])[>..] = [];
+    for lb in job.libs { lviews.push(lb[..]); }
+    let res = run_mutant_batch(job.tlc, job.spec, job.cfg, lviews[..], job.int32, job.max_states, job.timeout_ms, job.ids);
     let _ = mput(job.caller_tid, res);
 }
 }
@@ -276,7 +304,8 @@ fn resolve_git_rel_path(p: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn run_base_audit(tlc_bin: const u8[:], spec: const u8[:], cfg: const u8[:], base_ref_in: const u8[:],
-                  timeout_ms: i64, base_rep: AuditReport&, err_out: u8[>..]&) -> bool {
+                  timeout_ms: i64, libs: const (u8[])[:], int32: bool,
+                  base_rep: AuditReport&, err_out: u8[>..]&) -> bool {
     err_out.clear();
     // JSON baseline file shortcut
     if base_ref_in.len > 0 && ends_with(base_ref_in, ".json") {
@@ -369,7 +398,12 @@ fn run_base_audit(tlc_bin: const u8[:], spec: const u8[:], cfg: const u8[:], bas
     }
     var out: u8[>..] = [];
     var err: u8[>..] = [];
-    var av: (const u8[:])[>..] = [tlc_bin, "--audit-json", b_spec];
+    var av: (const u8[:])[>..] = [tlc_bin, "--audit-json"];
+    if int32 { av.push("--int32"); }
+    for lb in libs {
+        if lb.len > 0 { av.push("--lib"); av.push(lb[..]); }
+    }
+    av.push(b_spec);
     if b_cfg.len > 0 && file_exists(b_cfg) { av.push(b_cfg); }
     let rc = proc::run_args(av, out, err, "", "", timeout_ms);
     if rc != 0 {
@@ -415,6 +449,10 @@ fn format_audit_outputs(rep: AuditReport&) {
         format(txt, "  mutants: ", rep.mutants_killed, "/", denom, " killed (", pct, "%), ",
                rep.mutants_survived, " survived, ", rep.mutants_invalid, " invalid, ",
                rep.mutants_budget, " budget, ", rep.mutants_dead_skipped, " dead-skipped\n");
+        for sv in rep.survivors {
+            format(txt, "    survivor #", sv.id, ": ", sv.kind_buf[..sv.kind_len],
+                   " in action `", sv.act_buf[..sv.act_len], "` (line ", sv.line, ")\n");
+        }
     }
     if rep.fault_actions_count > 0 {
         format(txt, "  post-fault: ", rep.post_fault_states, " states, unreached_sometimes=", rep.post_fault_unreached, "\n");
@@ -457,6 +495,11 @@ fn format_audit_outputs(rep: AuditReport&) {
     if rep.mutants_total > 0 {
         let denom = rep.mutants_killed + rep.mutants_survived + rep.mutants_budget;
         format(md, "| AST Mutants (`--deep`) | `", rep.mutants_killed, "/", denom, "` killed | surv=`", rep.mutants_survived, "` inv=`", rep.mutants_invalid, "` bud=`", rep.mutants_budget, "` skip=`", rep.mutants_dead_skipped, "` |\n");
+        let show_s = if rep.survivors.len > 8 { 8 } else { rep.survivors.len };
+        for si in 0..show_s {
+            let sv = rep.survivors[si];
+            format(md, "| Survivor `#", sv.id, "` | `", sv.kind_buf[..sv.kind_len], "` | `", sv.act_buf[..sv.act_len], "` L", sv.line, " |\n");
+        }
     }
     if rep.fault_actions_count > 0 {
         format(md, "| Post-Fault Recovery | `", rep.post_fault_states, "` states | unreached_sometimes=`", rep.post_fault_unreached, "` |\n");
@@ -497,7 +540,17 @@ fn format_audit_outputs(rep: AuditReport&) {
            ",\"unfair_failed\":", if rep.unfair_failed { "true" } else { "false" },
            ",\"mutants\":{\"total\":", rep.mutants_total, ",\"killed\":", rep.mutants_killed,
            ",\"survived\":", rep.mutants_survived, ",\"invalid\":", rep.mutants_invalid,
-           ",\"budget\":", rep.mutants_budget, ",\"dead_skipped\":", rep.mutants_dead_skipped, "}",
+           ",\"budget\":", rep.mutants_budget, ",\"dead_skipped\":", rep.mutants_dead_skipped, ",\"survivors\":[");
+    for si in 0..rep.survivors.len {
+        let sv = rep.survivors[si];
+        if si > 0 { j.push(','); }
+        format(j, "{\"id\":", sv.id, ",\"kind\":");
+        json_esc_into(j, sv.kind_buf[..sv.kind_len]);
+        j.append(",\"action\":");
+        json_esc_into(j, sv.act_buf[..sv.act_len]);
+        format(j, ",\"line\":", sv.line, "}");
+    }
+    format(j, "]}",
            ",\"traces\":{\"checked\":", rep.traces_checked, ",\"failed\":", rep.traces_failed,
            ",\"cand_cap_hits\":", rep.trace_cand_cap_hits, "}",
            ",\"regressions\":", rep.regressions, "}");
@@ -507,16 +560,20 @@ fn format_audit_outputs(rep: AuditReport&) {
     // 4. SARIF 2.1.0 (also retains raw `sarif_results` for multi-spec directory merging!)
     var res_items: u8[>..] = [];
     var first_r = true;
-    fn push_sarif(buf: u8[>..]&, first: bool&, spec_p: const u8[:], rule_id: const u8[:], lvl: const u8[:], msg: const u8[:]) {
+    fn push_sarif_at(buf: u8[>..]&, first: bool&, spec_p: const u8[:], rule_id: const u8[:], lvl: const u8[:], msg: const u8[:], line: i64) {
         if !first { buf.push(','); }
         first = false;
+        let ln = if line > 0 { line } else { 1 };
         buf.append("{\"ruleId\":");
         json_esc_into(buf, rule_id);
         format(buf, ",\"level\":\"", lvl, "\",\"message\":{\"text\":");
         json_esc_into(buf, msg);
         buf.append("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":");
         json_esc_into(buf, spec_p);
-        buf.append("},\"region\":{\"startLine\":1,\"startColumn\":1}}}]}");
+        format(buf, "},\"region\":{\"startLine\":", ln, ",\"startColumn\":1}}}]}");
+    }
+    fn push_sarif(buf: u8[>..]&, first: bool&, spec_p: const u8[:], rule_id: const u8[:], lvl: const u8[:], msg: const u8[:]) {
+        push_sarif_at(buf, first, spec_p, rule_id, lvl, msg, 1);
     }
     if rep.err_msg.len > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/error", "error", rep.err_msg); }
     if rep.dead_actions > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/dead-action", "warning", str(rep.dead_actions, " dead action(s) never fired")); }
@@ -525,7 +582,15 @@ fn format_audit_outputs(rep: AuditReport&) {
     if rep.vacuous_warn > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/vacuous-clause", "warning", str(rep.vacuous_warn, " vacuous implication/forall clause(s)")); }
     if rep.faults_uncaught > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/uncaught-fault", "error", str(rep.faults_uncaught, " seeded fault(s) were not caught")); }
     if rep.unfair_checked && !rep.unfair_failed { push_sarif(res_items, first_r, spec_lbl, "tla/audit/unfair-passed", "error", "liveness passed without fairness (--unfair)"); }
-    if rep.mutants_survived > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/surviving-mutant", "warning", str(rep.mutants_survived, " AST mutant(s) survived")); }
+    if rep.survivors.len > 0 {
+        for sv in rep.survivors {
+            push_sarif_at(res_items, first_r, spec_lbl, "tla/audit/surviving-mutant", "warning",
+                          str("surviving mutant #", sv.id, " (", sv.kind_buf[..sv.kind_len],
+                              ") in action `", sv.act_buf[..sv.act_len], "`"), sv.line);
+        }
+    } else if rep.mutants_survived > 0 {
+        push_sarif(res_items, first_r, spec_lbl, "tla/audit/surviving-mutant", "warning", str(rep.mutants_survived, " AST mutant(s) survived"));
+    }
     if rep.traces_failed > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/trace-failed", "error", str(rep.traces_failed, " production trace(s) violated spec")); }
     if rep.coi_bloat_vars > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/coi-bloat", "warning", str(rep.coi_bloat_vars, " state variable(s) unread by any invariant/property/witness")); }
     if rep.must_assign + rep.must_prime + rep.vacuous_fairness > 0 {
@@ -566,6 +631,7 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     rep.unfair_checked = false; rep.unfair_failed = false;
     rep.mutants_total = 0; rep.mutants_killed = 0; rep.mutants_survived = 0;
     rep.mutants_invalid = 0; rep.mutants_budget = 0; rep.mutants_dead_skipped = 0;
+    rep.survivors.clear();
     rep.traces_checked = 0; rep.traces_failed = 0; rep.trace_cand_cap_hits = 0;
     rep.has_base_diff = false; rep.base_states_distinct = 0; rep.regressions = 0;
     rep.raw_fast_json.clear(); rep.dead_action_names.clear();
@@ -586,7 +652,10 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     // 1. Fast Tier single-BFS + static audit (`tlc --audit-json`)
     var out: u8[>..] = [];
     var err: u8[>..] = [];
-    var av: (const u8[:])[>..] = [tools.tlc, "--audit-json", t.spec];
+    var av: (const u8[:])[>..] = [tools.tlc, "--audit-json"];
+    if opts.int32 { av.push("--int32"); }
+    for lb in opts.libs { av.push("--lib"); av.push(lb[..]); }
+    av.push(t.spec);
     if t.cfg.len > 0 { av.push(t.cfg); }
     let rc = proc::run_args(av, out, err, "", "", opts.timeout_ms);
     if rc != 0 {
@@ -615,7 +684,10 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
         for vi in 0..csr::csr_len(vals) {
             rep.faults_checked += 1;
             let ov = format_override_arg(t.cfg, str(key, "=", csr::csr_get(vals, vi)));
-            var fav: (const u8[:])[>..] = [tools.tlc, "--exact", "--override", ov, t.spec];
+            var fav: (const u8[:])[>..] = [tools.tlc, "--exact", "--override", ov];
+            if opts.int32 { fav.push("--int32"); }
+            for lb in opts.libs { fav.push("--lib"); fav.push(lb[..]); }
+            fav.push(t.spec);
             if t.cfg.len > 0 { fav.push(t.cfg); }
             var fout: u8[>..] = [];
             var ferr: u8[>..] = [];
@@ -627,7 +699,10 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     // 3. Negative-case `--unfair` (liveness MUST fail without fairness; 0 temp `.cfg` files!)
     if opts.unfair {
         rep.unfair_checked = true;
-        var uav: (const u8[:])[>..] = [tools.tlc, "--exact", "--unfair", t.spec];
+        var uav: (const u8[:])[>..] = [tools.tlc, "--exact", "--unfair"];
+        if opts.int32 { uav.push("--int32"); }
+        for lb in opts.libs { uav.push("--lib"); uav.push(lb[..]); }
+        uav.push(t.spec);
         if t.cfg.len > 0 { uav.push(t.cfg); }
         var uout: u8[>..] = [];
         var uerr: u8[>..] = [];
@@ -639,28 +714,38 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     if opts.deep {
         var mout: u8[>..] = [];
         var merr: u8[>..] = [];
-        var mav: (const u8[:])[>..] = [tools.tlc, "--list-mutants", t.spec];
+        var mav: (const u8[:])[>..] = [tools.tlc, "--list-mutants"];
+        if opts.int32 { mav.push("--int32"); }
+        for lb in opts.libs { mav.push("--lib"); mav.push(lb[..]); }
+        mav.push(t.spec);
         if t.cfg.len > 0 { mav.push(t.cfg); }
         if proc::run_args(mav, mout, merr, "", "", opts.timeout_ms) == 0 {
             var cand_ids: i64[>..] = [];
             var cand_kind_hash: u64[>..] = [];
             var cand_act_hash: u64[>..] = [];
+            var all_meta: SurvivorInfo[>..] = [];
             var mr = json::reader(mout);
             var sbuf: u8[>..] = [];
             json::each_member(mr) { k =>
                 if k == "mutants" {
                     json::each_element(mr) {
                         var mid: i64 = -1;
+                        var mline: i64 = 1;
                         var mact: u8[>..] = [];
                         var mkind: u8[>..] = [];
                         json::each_member(mr) { mk =>
                             if mk == "id" { mid = json::read_int(mr); }
+                            else if mk == "line" { mline = json::read_int(mr); }
                             else if mk == "action" { sbuf.clear(); mact.append(json::read_string(mr, sbuf)); }
                             else if mk == "kind" { sbuf.clear(); mkind.append(json::read_string(mr, sbuf)); }
                             else { json::skip(mr); }
                         };
                         if mid >= 0 {
                             rep.mutants_total += 1;
+                            var si = SurvivorInfo { id: mid, line: if mline > 0 { mline } else { 1 } };
+                            si.kind_len = surv_copy(si.kind_buf[..], mkind[..]);
+                            si.act_len = surv_copy(si.act_buf[..], mact[..]);
+                            all_meta.push(si);
                             if name_in_newline_list(rep.dead_action_names, mact) {
                                 rep.mutants_dead_skipped += 1;
                             } else {
@@ -672,6 +757,9 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
                     };
                 } else { json::skip(mr); }
             };
+            var lviews: (const u8[:])[>..] = [];
+            for lb in opts.libs { lviews.push(lb[..]); }
+            var surv_all_ids: i64[>..] = [];
             // Stage 44A: Stratified diversity selection via unified `gfork_opt::FalsifyCampaign` when candidates > `max_mutants`!
             var live_ids: i64[>..] = [];
             if cand_ids.len <= opts.max_mutants {
@@ -725,17 +813,19 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
                             let ok_put = mput(tids[w], MutantJob {
                                 caller_tid: my_tid,
                                 tlc: copy(tools.tlc), spec: copy(t.spec), cfg: copy(t.cfg),
+                                libs: copy(opts.libs), int32: opts.int32,
                                 max_states: opts.max_states, timeout_ms: opts.timeout_ms,
                                 ids: chunk[..],
                             });
                             if ok_put {
                                 sent_n += 1;
                             } else {
-                                let mres = run_mutant_batch(tools.tlc, t.spec, t.cfg, opts.max_states, opts.timeout_ms, chunk);
+                                let mres = run_mutant_batch(tools.tlc, t.spec, t.cfg, lviews[..], opts.int32, opts.max_states, opts.timeout_ms, chunk);
                                 rep.mutants_killed += mres.killed;
                                 rep.mutants_survived += mres.survived;
                                 rep.mutants_invalid += mres.invalid;
                                 rep.mutants_budget += mres.budget;
+                                for sid in mres.survived_ids { surv_all_ids.push(sid); }
                             }
                         }
                         for _ in 0..sent_n {
@@ -744,26 +834,35 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
                             rep.mutants_survived += mres.survived;
                             rep.mutants_invalid += mres.invalid;
                             rep.mutants_budget += mres.budget;
+                            for sid in mres.survived_ids { surv_all_ids.push(sid); }
                         }
                         for tid in tids { let _ = thread_wait(tid); }
                     } else {
                         for tid in tids {
-                            let _ = mput(tid, MutantJob { caller_tid: my_tid, tlc: "", spec: "", cfg: "", max_states: 0, timeout_ms: 0, ids: [] });
+                            let _ = mput(tid, MutantJob { caller_tid: my_tid, tlc: "", spec: "", cfg: "", libs: [], int32: false, max_states: 0, timeout_ms: 0, ids: [] });
                             let _ = mget<MutantRes>();
                             let _ = thread_wait(tid);
                         }
-                        let mres = run_mutant_batch(tools.tlc, t.spec, t.cfg, opts.max_states, opts.timeout_ms, live_ids);
+                        let mres = run_mutant_batch(tools.tlc, t.spec, t.cfg, lviews[..], opts.int32, opts.max_states, opts.timeout_ms, live_ids);
                         rep.mutants_killed += mres.killed;
                         rep.mutants_survived += mres.survived;
                         rep.mutants_invalid += mres.invalid;
                         rep.mutants_budget += mres.budget;
+                        for sid in mres.survived_ids { surv_all_ids.push(sid); }
                     }
                 } else if live_ids.len > 0 {
-                    let mres = run_mutant_batch(tools.tlc, t.spec, t.cfg, opts.max_states, opts.timeout_ms, live_ids);
+                    let mres = run_mutant_batch(tools.tlc, t.spec, t.cfg, lviews[..], opts.int32, opts.max_states, opts.timeout_ms, live_ids);
                     rep.mutants_killed += mres.killed;
                     rep.mutants_survived += mres.survived;
                     rep.mutants_invalid += mres.invalid;
                     rep.mutants_budget += mres.budget;
+                    for sid in mres.survived_ids { surv_all_ids.push(sid); }
+                }
+            }
+            // Populate deterministic ID-sorted survivor metadata on `rep.survivors`!
+            for mi in all_meta {
+                for sid in surv_all_ids {
+                    if sid == mi.id { rep.survivors.push(mi); break; }
                 }
             }
         }
@@ -773,7 +872,7 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     for tp in opts.traces {
         if tp.len == 0 { continue; }
         rep.traces_checked += 1;
-        let trc, tout = trace_validate(t.spec, t.cfg, tp, 2, "json", tools.tlc, opts.timeout_ms);
+        let trc, tout = trace_validate_opts(t.spec, t.cfg, tp, 2, "json", tools.tlc, opts.timeout_ms, opts.libs[..], opts.int32);
         if trc != 0 { rep.traces_failed += 1; }
         var tr = json::reader(tout);
         json::each_member(tr) { k =>
@@ -786,7 +885,7 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     if opts.has_base || opts.base_ref.len > 0 {
         var brep = AuditReport {};
         var berr: u8[>..] = [];
-        if !run_base_audit(tools.tlc, t.spec, t.cfg, opts.base_ref, opts.timeout_ms, brep, berr) {
+        if !run_base_audit(tools.tlc, t.spec, t.cfg, opts.base_ref, opts.timeout_ms, opts.libs[..], opts.int32, brep, berr) {
             return fail_audit(rep, berr);
         }
         rep.has_base_diff = true;

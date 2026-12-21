@@ -76,6 +76,37 @@ fn imdp_choice_eval(m: const MdpGraph&, c: i64, vals: const f64[:],
         return clamp01(vals[m.e_dst[e0]]);
     }
 
+    // Stage 44B (`CP-134`): Closed-form `k == 2` IMDP fast path (0 sort, 0 scratch, exact outward rounding!).
+    if k == 2 {
+        let v0 = vals[m.e_dst[e0]];
+        let v1 = vals[m.e_dst[e0 + 1]];
+        if v0 == v1 { return clamp01(v0); }
+        let pick0 = if want_max_nature { v0 >= v1 } else { v0 <= v1 };
+        let ea = if pick0 { e0 } else { e0 + 1 };
+        let eb = if pick0 { e0 + 1 } else { e0 };
+        let va = if pick0 { v0 } else { v1 };
+        let vb = if pick0 { v1 } else { v0 };
+        let p_a_hi = min(1.0, min(m.e_prob_hi[ea], max(0.0, sub_up(1.0, m.e_prob_lo[eb]))));
+        let p_a_lo = max(0.0, min(m.e_prob_hi[ea], max(0.0, sub_dn(1.0, m.e_prob_lo[eb]))));
+        if want_max_nature {
+            let dv_up = max(0.0, sub_up(va, vb));
+            let dv_dn = max(0.0, sub_dn(va, vb));
+            return clamp01(if round_up {
+                add_up(vb, mul_up(p_a_hi, dv_up))
+            } else {
+                add_dn(vb, mul_dn(p_a_lo, dv_dn))
+            });
+        } else {
+            let dv_up = max(0.0, sub_up(vb, va));
+            let dv_dn = max(0.0, sub_dn(vb, va));
+            return clamp01(if round_up {
+                sub_up(vb, mul_dn(p_a_lo, dv_dn))
+            } else {
+                sub_dn(vb, mul_up(p_a_hi, dv_up))
+            });
+        }
+    }
+
     // Fast path for exact MDP / DTMC choices (e_prob_lo == e_prob_hi on every edge).
     var all_eq = m.is_exact;
     if !all_eq {

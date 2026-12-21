@@ -2735,7 +2735,13 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
                     cr = find_cparam(mods.len - 1, cn);
                     if cr < 0 { cr = find_rawdef_in_chain(mods.len - 1, cn); }
                 }
-                if cr < 0 { fail(ts.line, str("cfg: ", w, " is not a constant or operator of the specification")); }
+                if cr < 0 {
+                    if w == "Nat" || w == "Int" || w == "Seq" {
+                        fail(ts.line, str("cfg: built-in infinite set `", w,
+                                          "` cannot be overridden directly via `<-`; define a finite `CONSTANT` (e.g. `MaxVal`) or custom domain operator in the spec instead"));
+                    }
+                    fail(ts.line, str("cfg: ", w, " is not a constant or operator of the specification"));
+                }
                 if cr != tr {
                     rawdefs[cr].p0 = rawdefs[tr].p0;
                     rawdefs[cr].np = rawdefs[tr].np;
@@ -2746,7 +2752,13 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
                 continue;
             } else { fail(ts.line, str("cfg: expected = or <- after ", w)); }
             let cr = find_cparam(mods.len - 1, cn);
-            if cr < 0 { fail(ts.line, str("cfg: ", w, " is not a constant of the specification")); }
+            if cr < 0 {
+                if w == "Nat" || w == "Int" || w == "Seq" {
+                    fail(ts.line, str("cfg: built-in infinite set `", w,
+                                      "` cannot be assigned directly in `.cfg`; define a finite `CONSTANT` (e.g. `MaxVal`) or bounded set operator in the spec instead"));
+                }
+                fail(ts.line, str("cfg: ", w, " is not a constant of the specification"));
+            }
             rawdefs[cr].body = body;
         }
     }

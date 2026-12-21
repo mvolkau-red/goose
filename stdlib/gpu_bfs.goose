@@ -452,3 +452,165 @@ fn run_exact_bfs(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
         rep.states_per_s = rep.states / (rep.kernel_ms / 1000.0);
     }
 }
+
+// Stage 44B (`CP-154a`): Portable 32-bit exact GPU BFS over `u32` SSBOs & `atomic_cas_u32`!
+// Runs identically via `gpu_bundle` SPIR-V/PTX on Intel UHD/Iris/Arc iGPUs, AMD RDNA, NVIDIA CUDA & CpuEmu
+// for any finite state space fitting in `<= 31` bits (`2.14B` distinct states, `key = packed + 1`).
+pure inline fn mix32(x: u32) -> u32 {
+    var h = x;
+    h ^= h >> 16;
+    h *= 0x85ebca6b;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35;
+    h ^= h >> 16;
+    return h;
+}
+
+fn run_exact_bfs_u32(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
+                     init_keys: const u32[:], cfg: GpuBfsCfg, rep: GpuBfsReport&) {
+    let t0 = clock();
+    rep.ok = true;
+    rep.states = 0;
+    rep.levels = 0;
+    rep.violation = false;
+    rep.viol_key = 0;
+    rep.spills = 0;
+    rep.spill_bytes = 0;
+    rep.overflowed = false;
+    rep.kernel_ms = 0.0;
+    rep.total_ms = 0.0;
+    rep.states_per_s = 0.0;
+    rep.err.clear();
+
+    if init_keys.len == 0 { return; }
+    if cfg.table_bits < 6 || cfg.table_bits > 29 {
+        rep.ok = false;
+        rep.err.append("table_bits must be in 6..29");
+        return;
+    }
+    let table_cap: i64 = 1 << cfg.table_bits;
+    let table_mask: u32 = (table_cap - 1) as! u32;
+    let fcap = if cfg.frontier_cap < init_keys.len { init_keys.len } else { cfg.frontier_cap };
+    if fcap > 0x7fffffff {
+        rep.ok = false;
+        rep.err.append("frontier_cap exceeds u32 GPU index range");
+        return;
+    }
+
+    var uniq_init: u32[>..] = [];
+    for ik in init_keys {
+        if ik == 0 {
+            rep.ok = false;
+            rep.err.append("init_keys contains reserved 0 sentinel (use packed_state + 1)");
+            return;
+        }
+        var dup = false;
+        for uk in uniq_init { if uk == ik { dup = true; break; } }
+        if !dup { uniq_init.push(ik); }
+    }
+    if uniq_init.len >= table_cap {
+        rep.ok = false;
+        rep.err.append("init_keys count exceeds VRAM seen-table capacity");
+        return;
+    }
+
+    var h_seen: u32[>..] = [];
+    h_seen.resize(table_cap, 0);
+    for ik in uniq_init {
+        let h = mix32(ik);
+        var placed = false;
+        for p in 0..table_cap {
+            let sl = ((h + (p as! u32)) & table_mask) as i64;
+            if h_seen[sl] == 0 { h_seen[sl] = ik; placed = true; break; }
+            if h_seen[sl] == ik { placed = true; break; }
+        }
+        if !placed {
+            rep.ok = false;
+            rep.err.append("init_keys failed to insert into seen table");
+            return;
+        }
+    }
+
+    let d_seen, ok_s = gpu::alloc<u32>(ctx, table_cap);
+    let d_fa,   ok_a = gpu::alloc<u32>(ctx, fcap);
+    let d_fb,   ok_b = gpu::alloc<u32>(ctx, fcap);
+    let d_meta, ok_m = gpu::alloc<u32>(ctx, 4);
+    let d_viol, ok_v = gpu::alloc<u32>(ctx, 2);
+    if !ok_s || !ok_a || !ok_b || !ok_m || !ok_v {
+        gpu::free<u32>(d_seen);
+        gpu::free<u32>(d_fa);
+        gpu::free<u32>(d_fb);
+        gpu::free<u32>(d_meta);
+        gpu::free<u32>(d_viol);
+        rep.ok = false;
+        rep.err.append("VRAM allocation failed: ");
+        rep.err.append(gpu::last_error()[..]);
+        return;
+    }
+
+    gpu::upload_slice<u32>(ctx, d_seen, h_seen[..]);
+    gpu::upload_slice<u32>(ctx, d_fa, uniq_init[..]);
+    gpu::memset_u32<u32>(ctx, d_viol, 0);
+    gpu::memset_u32<u32>(ctx, d_meta, 0);
+
+    var cur_len: u32 = uniq_init.len as! u32;
+    var total_unique: i64 = uniq_init.len;
+    var use_a = true;
+    var h_meta: u32[4] = [0, 0, 0, 0];
+    var h_viol: u32[2] = [0, 0];
+    let bx: u32 = if cfg.block_x > 0 { cfg.block_x } else { 256 };
+
+    while cur_len > 0 {
+        if cfg.max_levels > 0 && rep.levels >= cfg.max_levels { break; }
+        gpu::memset_u32<u32>(ctx, d_meta, 0);
+        let cur_ptr = if use_a { gpu::buf_ptr<u32>(d_fa) } else { gpu::buf_ptr<u32>(d_fb) };
+        let nxt_ptr = if use_a { gpu::buf_ptr<u32>(d_fb) } else { gpu::buf_ptr<u32>(d_fa) };
+        let args: u64[12] = [
+            cur_ptr, gpu::arg_u32(fcap as! u32),
+            gpu::arg_u32(cur_len),
+            nxt_ptr, gpu::arg_u32(fcap as! u32),
+            gpu::buf_ptr<u32>(d_seen), gpu::arg_u32(table_cap as! u32),
+            gpu::arg_u32(table_mask),
+            gpu::buf_ptr<u32>(d_meta), gpu::arg_u32(4),
+            gpu::buf_ptr<u32>(d_viol), gpu::arg_u32(2),
+        ];
+        var pass = gpu::begin_compute(ctx);
+        gpu::dispatch(pass, k, gpu::grid_1d(cur_len, bx), 1, 1, bx, 1, 1, 0, args[..]);
+        let _, kms = gpu::end_compute(pass);
+        rep.kernel_ms += kms;
+        gpu::readback_u32s(ctx, d_meta, h_meta[..]);
+        rep.levels += 1;
+        if h_meta[1] != 0 {
+            gpu::readback_u32s(ctx, d_viol, h_viol[..]);
+            rep.ok = false;
+            rep.violation = true;
+            rep.viol_key = h_viol[0];
+            let raw_n: i64 = h_meta[0];
+            total_unique += if raw_n > fcap { fcap } else { raw_n };
+            break;
+        }
+        let raw_next: i64 = h_meta[0];
+        if h_meta[2] != 0 || raw_next > fcap {
+            rep.overflowed = true;
+            rep.ok = false;
+            rep.err.append("u32 GPU seen-table or frontier overflow (increase --table-bits / --frontier-cap)");
+            total_unique += if raw_next > fcap { fcap } else { raw_next };
+            break;
+        }
+        total_unique += raw_next;
+        cur_len = h_meta[0];
+        use_a = !use_a;
+    }
+
+    rep.states = total_unique;
+    gpu::free<u32>(d_seen);
+    gpu::free<u32>(d_fa);
+    gpu::free<u32>(d_fb);
+    gpu::free<u32>(d_meta);
+    gpu::free<u32>(d_viol);
+
+    rep.total_ms = (clock() - t0) * 1000.0;
+    if rep.kernel_ms > 0.0 {
+        rep.states_per_s = rep.states / (rep.kernel_ms / 1000.0);
+    }
+}

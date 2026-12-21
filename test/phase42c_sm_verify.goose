@@ -13,6 +13,7 @@
 #import gfork_prism;
 import std, os, fs, proc, sim, storage_sim, time, http_client, prof, gfork_core, gfork_kv, gfork_stream, gfork_search, sse, gfork_prism, flow;
 import gfork_opt from "../packages/gfork_opt";
+import gfork_ml from "../packages/gfork_ml";
 import gfork_decide from "../packages/gfork_decide";
 import gfork_evolve from "../packages/gfork_evolve";
 

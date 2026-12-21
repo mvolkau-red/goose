@@ -7,7 +7,7 @@ description: >-
   prominent forks, running multi-round `/ponytails` + semantic compression
   audits, benchmarking (dragrace, compiler, TLA+, SIMD, GPU), or updating docs
   and PR #1 in this repository.
-version: "2026-12-21.3"
+version: "2026-12-21.4"
 ---
 
 # Gfork Development Playbook
@@ -138,3 +138,4 @@ All of the following must pass before committing:
 - **Read-Only Parallel Workers**: Parallel compiler/Z3 workers MUST stay 100% read-only on shared AST (`pending_*` / local result sets merged deterministically on the main thread after `join`).
 - **Comptime-Pure Packages & `#gpu::kernel`**: Any `#insert #run` inside a package imported under `--comptime-pure` MUST avoid non-pure `&`-ref helpers (build output in local `var out` or `pure fn`); never pass `--no-z3` on files importing `#gpu::kernel` (`abortfree` needs Z3!).
 - **Isolated Mutant Gates & Uncoupled Guards**: In `Workspace: "share"` mutant gates, always set `GOOSE_STDLIB="$PWD/stdlib"` + `GOOSE_BIN` so child processes test mutated stdlib/packages; uncouple interacting fail-closed guards (e.g., budget-cap vs beam-prune, exact SAVI `n=9` boundary, non-extern stdlib wrappers for `sandbox_policy`).
+- **Effects, Outward-Rounded Certs & Single-Read Parsers**: `effects<F>().has(...)` takes one effect (`!has(Alloc) && !has(Blocking)`, never `|`); test Step-2 outward-rounded certificate guards (`gfork_prism`) with outward-bracketed `lo/hi` (`+-1e-6`) so Step-1 1-ULP checks don't make Step-2 mutants vacuous; never re-read `MAP_SHARED` bytes after `SingleReadCursor` (stream BLAKE3 during single-read with a cumulative node+byte budget).

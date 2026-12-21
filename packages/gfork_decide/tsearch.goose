@@ -5,11 +5,12 @@
 //     & tenant ACL (`<0.1 ms`, `0%` fabrication!) + 3-rollout deterministic RRF + CRC escalation!
 namespace gfork_decide;
 
-import std, math, schema;
+import std, schema;
 #import spec, gpu;
 import gfork_prism from "../gfork_prism";
 import gfork_search from "../gfork_search";
 import gfork_opt from "../gfork_opt";
+import gfork_ml from "../gfork_ml";
 
 const MAX_REGISTRY_CHUNKS: i64 = 1048576; // 1M chunk ceiling (prevents OOM DoS on huge u32 chunk_id!)
 const MAX_TSEARCH_K:       i64 = 256;
@@ -43,60 +44,9 @@ pure fn banach_certify_radius(rad_in: f64, spec_cap: f64, km_alpha: f64) -> Bana
 // returning `(action_idx, sigmoid_margin_conf, steps_used)`; fails closed `(0, 0.0, 0)` on non-finite input!
 pure fn trm_contractive_decide(x: const f64[4]&, w_rec: const f64[16]&, w_head: const f64[16]&,
                                km_alpha: f64, max_steps: i64, halt_eps: f64) -> i64, f64, i64 {
-    if !is_finite_f64(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) ||
-       !is_finite_f64(halt_eps) || !(halt_eps >= 0.0) {
-        return 0, 0.0, 0;
-    }
-    for i in 0..4 { if !is_finite_f64(x[i]) { return 0, 0.0, 0; } }
-    for i in 0..16 {
-        if !is_finite_f64(w_rec[i]) || !is_finite_f64(w_head[i]) { return 0, 0.0, 0; }
-    }
-    var z: f64[4] = [0.0; 4];
-    var steps_used: i64 = 0;
     let lim = if max_steps < 1 { 1 } else if max_steps > 16 { 16 } else { max_steps };
-    let eps2 = halt_eps * halt_eps;
-    for _ in 0..lim {
-        var nxt: f64[4] = [0.0; 4];
-        var dz2: f64 = 0.0;
-        for i in 0..4 {
-            var s = x[i];
-            for j in 0..4 { s += w_rec[i * 4 + j] * z[j]; }
-            let tz = tanh(s);
-            nxt[i] = (1.0 - km_alpha) * z[i] + km_alpha * tz;
-            let d = nxt[i] - z[i];
-            dz2 += d * d;
-        }
-        z = nxt;
-        steps_used += 1;
-        if dz2 <= eps2 { break; }
-    }
-    var logits: f64[4] = [0.0; 4];
-    for c in 0..4 {
-        var lg: f64 = 0.0;
-        for j in 0..4 { lg += w_head[c * 4 + j] * z[j]; }
-        if !is_finite_f64(lg) { return 0, 0.0, steps_used; }
-        logits[c] = lg;
-    }
-    var best_act: i64 = 0;
-    var best_val = logits[0];
-    for c in 1..4 {
-        if logits[c] > best_val {
-            best_val = logits[c];
-            best_act = c;
-        }
-    }
-    var second_init = false;
-    var second_val: f64 = 0.0;
-    for c in 0..4 {
-        if c == best_act { continue; }
-        if !second_init || logits[c] > second_val {
-            second_val = logits[c];
-            second_init = true;
-        }
-    }
-    let margin = best_val - second_val;
-    let conf = 1.0 / (1.0 + exp(-margin));
-    return best_act, if valid_confidence(conf) { conf } else { 0.0 }, steps_used;
+    let act, conf, steps = gfork_ml::trm_contractive_step4_f64(x, w_rec, w_head, km_alpha, lim, halt_eps);
+    return act, if valid_confidence(conf) { conf } else { 0.0 }, steps;
 }
 
 // ============================================================================

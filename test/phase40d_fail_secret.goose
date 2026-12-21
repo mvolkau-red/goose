@@ -1,6 +1,7 @@
 // Negative Compile-Fail Test (Contract #1): `#secret` MUST be rejected by `gfork_decide`!
 import secret;
 #import spec, gpu;
+import gfork_ml from "../packages/gfork_ml";
 import gfork_decide from "../packages/gfork_decide";
 
 fn main() {
