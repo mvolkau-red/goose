@@ -29,12 +29,7 @@ pure fn cmp_bytes(a: const u8[:], b: const u8[:]) -> i64 {
 }
 
 pure fn fnv1a_arr_key(aid: i32, s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037 ^ ((aid as! u64) * 1099511628211);
-    for b in s {
-        h ^= b;
-        h *= 1099511628211;
-    }
-    return h;
+    return hash(s) ^ ((aid as! u64) * 11400714819323198485);
 }
 
 const SAFE_INT_MAX: i64 = 4503599627370495; // 2^52 - 1

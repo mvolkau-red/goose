@@ -614,3 +614,22 @@ fn run_exact_bfs_u32(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
         rep.states_per_s = rep.states / (rep.kernel_ms / 1000.0);
     }
 }
+
+// Stage 44D (`CP-154b`): True when the active GPU context supports 64-bit atomic exact BFS
+// (`CUDA` or `Vulkan` with `VK_KHR_shader_atomic_int64` `shaderBufferInt64Atomics`).
+fn supports_exact_bfs_64(ctx: const gpu::DeviceContext&) -> bool {
+    return gpu::has_atomic_int64(ctx);
+}
+
+// Stage 44D (`CP-154b`): Adaptive Exact BFS dispatch selecting 64-bit (`run_exact_bfs`) when hardware
+// advertises 64-bit buffer atomics and a 64-bit kernel is loaded, or portable 32-bit (`run_exact_bfs_u32`)
+// on iGPUs / Vulkan devices without 64-bit atomics!
+fn run_exact_bfs_adaptive(ctx: const gpu::DeviceContext&, k64: const gpu::Kernel&, k32: const gpu::Kernel&,
+                          has_k64: bool, init_keys_u64: const u64[:], init_keys_u32: const u32[:],
+                          cfg: BfsConfig, rep: BfsReport&) {
+    if has_k64 && supports_exact_bfs_64(ctx) && init_keys_u64.len > 0 {
+        run_exact_bfs(ctx, k64, init_keys_u64, cfg, rep);
+    } else {
+        run_exact_bfs_u32(ctx, k32, init_keys_u32, cfg, rep);
+    }
+}

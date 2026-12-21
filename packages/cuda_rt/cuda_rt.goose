@@ -31,6 +31,11 @@ extern fn staging_pool_bytes() -> i64 = "goose_cuda_staging_pool_bytes";
 extern fn stream_create() -> u64 = "goose_cuda_stream_create";
 extern fn stream_sync(stream: u64) -> i32 = "goose_cuda_stream_sync";
 extern fn stream_destroy(stream: u64) = "goose_cuda_stream_destroy";
+extern fn stream_wait_event(stream: u64, ev: u64) -> i32 = "goose_cuda_stream_wait_event";
+extern fn dtod_async(dst_dptr: u64, src_dptr: u64, nbytes: i64, stream: u64) -> i32 = "goose_cuda_dtod_async";
+extern fn can_access_peer(dev_a: i32, dev_b: i32) -> i32 = "goose_cuda_can_access_peer";
+extern fn enable_peer_access(peer_ctx: u64) -> i32 = "goose_cuda_enable_peer_access";
+extern fn peer_copy_async(dst_dptr: u64, dst_ctx: u64, src_dptr: u64, src_ctx: u64, nbytes: i64, stream: u64) -> i32 = "goose_cuda_peer_copy_async";
 
 extern fn event_create() -> u64 = "goose_cuda_event_create";
 extern fn event_record(ev: u64, stream: u64) -> i32 = "goose_cuda_event_record";

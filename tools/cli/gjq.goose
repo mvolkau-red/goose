@@ -292,12 +292,7 @@ fn unescape_jstr_into(raw_inner: const u8[:], out: u8[>..]&) -> bool {
 }
 
 pure fn fnv1a_jkey(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in s {
-        h ^= b;
-        h *= 1099511628211;
-    }
-    return h;
+    return hash(s);
 }
 
 fn dedup_obj_scratch(d: JDoc&, mark: i64) {
@@ -2661,13 +2656,10 @@ fn main() {
                                 wids.push(tid);
                                 let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
                             }
-                            var ch_tmp: u8[>..] = [];
                             for k in 1..ns {
-                                ch_tmp.clear();
-                                ch_tmp.append(buf[sl_s[k]..sl_e[k]]);
-                                let _ = mput(wids[k - 1], NdjsonWorkMsg {
-                                    done: false, idx: k, chunk: copy(ch_tmp),
-                                });
+                                var wmsg = NdjsonWorkMsg { done: false, idx: k, .. };
+                                wmsg.chunk.append(buf[sl_s[k]..sl_e[k]]);
+                                let _ = mput(wids[k - 1], copy(wmsg));
                             }
                             main_ob.clear();
                             let ok0, a0, l0 = run_fast_ndjson(buf[sl_s[0]..sl_e[0]], fp, opts, main_ob);

@@ -246,17 +246,23 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
             let kind, ns, ne = fs::next_fast_entry(raw[..], pos, wopts);
             if kind == 0 { break; }
             let name = raw[ns..ne];
-
-            child_f.clear();
-            if cur_full[..] == "." { child_f.append(name); } else { fs::join(child_f, cur_full[..], name); }
             let is_d = kind == 'd';
+            // CP-152: Filter non-directories BEFORE `fs::join` when `!opts.full_path`!
+            if !is_d && !opts.full_path {
+                if !entry_matches(kind, "", name, opts, el, pat, pat_norm, re, mscratch) { continue; }
+            }
+
             if wopts.respect_gitignore {
                 child_r.clear();
                 if cur_rel.len == 0 { child_r.append(name); } else { fs::join(child_r, cur_rel[..], name); }
                 if fs::is_ignored(gi, child_r[..], is_d) { continue; }
             }
+            child_f.clear();
+            if cur_full[..] == "." { child_f.append(name); } else { fs::join(child_f, cur_full[..], name); }
 
-            if entry_matches(kind, child_f[..], name, opts, el, pat, pat_norm, re, mscratch) {
+            let matched = if !is_d && !opts.full_path { true }
+                          else { entry_matches(kind, child_f[..], name, opts, el, pat, pat_norm, re, mscratch) };
+            if matched {
                 emit_entry(out, opts, kind, child_f[..]);
                 count += 1;
             }
@@ -367,13 +373,19 @@ fn expand_fd_dir(dir_full: const u8[:], dir_rel: const u8[:], dir_depth: i64,
         let kind, ns, ne = fs::next_fast_entry(raw, pos, wopts);
         if kind == 0 { break; }
         let name = raw[ns..ne];
-        child_f.clear();
-        if dir_full == "." { child_f.append(name); } else { fs::join(child_f, dir_full, name); }
+        let is_d = kind == 'd';
+        // CP-152: Filter non-directories BEFORE `fs::join` when `!opts.full_path`!
+        if !is_d && !opts.full_path {
+            if !entry_matches(kind, "", name, opts, el, pat, pat_norm, re, mscratch) { continue; }
+        }
         child_r.clear();
         if dir_rel.len == 0 { child_r.append(name); } else { fs::join(child_r, dir_rel, name); }
-        let is_d = kind == 'd';
         if wopts.respect_gitignore && fs::is_ignored(gi, child_r[..], is_d) { continue; }
-        if entry_matches(kind, child_f[..], name, opts, el, pat, pat_norm, re, mscratch) {
+        child_f.clear();
+        if dir_full == "." { child_f.append(name); } else { fs::join(child_f, dir_full, name); }
+        let matched = if !is_d && !opts.full_path { true }
+                      else { entry_matches(kind, child_f[..], name, opts, el, pat, pat_norm, re, mscratch) };
+        if matched {
             emit_entry(root_out, opts, kind, child_f[..]);
             cnt += 1;
         }

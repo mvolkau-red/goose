@@ -3611,22 +3611,36 @@ struct ContractProver {
                         return Fresh(n->exprtype, "u128");
                     }
                 }
-                // Track 39B-F*: Exact Z3 QF_BV semantics for `gs_clz` (before `SiteOf`, since `clz` has an extern `ensures`).
+                // Track 39B-F* + CP-032: Exact Z3 QF_BV semantics for `gs_clz` and `gs_ctz` (with zero-ext for `<64`-bit args).
                 if (call->builtin < 0 && call->spec && call->spec->sf && call->spec->sf->isextern &&
-                    call->spec->sf->cname == "gs_clz" && call->args.size() == 1) {
-                    auto a0 = To64(E(call->args[0]), call->args[0]);
+                    (call->spec->sf->cname == "gs_clz" || call->spec->sf->cname == "gs_ctz") && call->args.size() == 1) {
+                    auto raw0 = E(call->args[0]);
+                    Z3_ast a0 = nullptr;
+                    if (raw0 && IsBv(raw0)) {
+                        unsigned w0 = Z3_get_bv_sort_size(c, Z3_get_sort(c, raw0));
+                        a0 = (w0 < 64) ? Z3_mk_zero_ext(c, 64 - w0, raw0) : (w0 == 64 ? raw0 : To64(raw0, call->args[0]));
+                    } else {
+                        a0 = To64(raw0, call->args[0]);
+                    }
                     if (a0 && IsBv(a0) && Z3_get_bv_sort_size(c, Z3_get_sort(c, a0)) == 64) {
                         auto s64 = Z3_mk_bv_sort(c, 64);
                         auto s1 = Z3_mk_bv_sort(c, 1);
                         auto one1 = Z3_mk_unsigned_int64(c, 1, s1);
                         Z3_ast acc = Z3_mk_int64(c, 64, s64);
-                        for (int bit = 0; bit < 64; bit++) {
-                            auto bbit = Z3_mk_extract(c, (unsigned)bit, (unsigned)bit, a0);
-                            acc = Z3_mk_ite(c, Z3_mk_eq(c, bbit, one1), Z3_mk_int64(c, 63 - bit, s64), acc);
+                        if (call->spec->sf->cname == "gs_clz") {
+                            for (int bit = 0; bit < 64; bit++) {
+                                auto bbit = Z3_mk_extract(c, (unsigned)bit, (unsigned)bit, a0);
+                                acc = Z3_mk_ite(c, Z3_mk_eq(c, bbit, one1), Z3_mk_int64(c, 63 - bit, s64), acc);
+                            }
+                        } else {
+                            for (int bit = 63; bit >= 0; bit--) {
+                                auto bbit = Z3_mk_extract(c, (unsigned)bit, (unsigned)bit, a0);
+                                acc = Z3_mk_ite(c, Z3_mk_eq(c, bbit, one1), Z3_mk_int64(c, bit, s64), acc);
+                            }
                         }
                         return acc;
                     }
-                    return Fresh(n->exprtype, "clz");
+                    return Fresh(n->exprtype, call->spec->sf->cname == "gs_clz" ? "clz" : "ctz");
                 }
                 Site site;
                 if (!snapping && SiteOf(call, site)) return ModularCall(call, site);
@@ -3690,9 +3704,8 @@ struct ContractProver {
                     auto rs = call->rettypes.size() <= 1 ? SortOf(call->exprtype) : nullptr;
                     bool all_modeled = (rs != nullptr || (rsi != nullptr && rsi->st->fields.size() <= 16));
                     bool any_struct_arg = false;
-                    vector<Z3_sort> dom;
                     for (size_t i = 0; i < av.size(); i++) {
-                        if (av[i]) dom.push_back(Z3_get_sort(c, av[i]));
+                        if (av[i]) {}
                         else if (asv[i].si) any_struct_arg = true;
                         else all_modeled = false;
                     }
@@ -3714,13 +3727,44 @@ struct ContractProver {
                             }
                         }
                         if (rs && !any_struct_arg) {
+                            // CP-032: coerce each UF arg to the callee parameter's BV width/sort so implicit
+                            // widening under `-O0`/`--fast` never triggers a Z3 UF domain sort mismatch.
+                            vector<Z3_ast> uav = av;
+                            vector<Z3_sort> udom;
+                            udom.reserve(uav.size());
+                            bool has_recv = Is<Dot>(call->callee) && call->builtin < 0;
+                            for (size_t i = 0; i < uav.size(); i++) {
+                                if (i < call->spec->params.size() && call->spec->params[i] && call->spec->params[i]->type) {
+                                    Node *src_node = (has_recv && i == 0)
+                                        ? Is<Dot>(call->callee)->obj
+                                        : ((i >= (has_recv ? 1u : 0u) && i - (has_recv ? 1u : 0u) < call->args.size())
+                                           ? call->args[i - (has_recv ? 1u : 0u)] : nullptr);
+                                    auto ps = SortOf(call->spec->params[i]->type);
+                                    if (ps && Z3_get_sort(c, uav[i]) != ps && IsBv(uav[i]) && Z3_get_sort_kind(c, ps) == Z3_BV_SORT) {
+                                        unsigned sw = Z3_get_bv_sort_size(c, Z3_get_sort(c, uav[i]));
+                                        unsigned dw = Z3_get_bv_sort_size(c, ps);
+                                        if (sw < dw) {
+                                            bool src_uns = !src_node || SourceUnsigned(src_node);
+                                            uav[i] = src_uns ? Z3_mk_zero_ext(c, dw - sw, uav[i])
+                                                             : Z3_mk_sign_ext(c, dw - sw, uav[i]);
+                                        } else if (sw > dw) {
+                                            uav[i] = Z3_mk_extract(c, dw - 1, 0, uav[i]);
+                                        }
+                                    }
+                                }
+                                udom.push_back(Z3_get_sort(c, uav[i]));
+                            }
                             auto &f = ufs[call->spec];
                             if (!f) f = Z3_mk_func_decl(c, Z3_mk_string_symbol(c, string(call->spec->sf->name).c_str()),
-                                                        (unsigned)dom.size(), dom.data(), rs);
+                                                        (unsigned)udom.size(), udom.data(), rs);
+                            bool sorts_ok = (Z3_get_domain_size(c, f) == uav.size());
+                            for (size_t i = 0; sorts_ok && i < uav.size(); i++)
+                                if (Z3_get_domain(c, f, (unsigned)i) != Z3_get_sort(c, uav[i])) sorts_ok = false;
+                            if (!sorts_ok) return Fresh(n->exprtype, "call");
                             if (IsZ3Opaque(call->spec) && call->spec->sf)
                                 opaque_uf_origin[f] = string(call->spec->sf->qname);
                             st.has_uf = true;
-                            return Z3_mk_app(c, f, (unsigned)av.size(), av.data());
+                            return Z3_mk_app(c, f, (unsigned)uav.size(), uav.data());
                         }
                     }
                 }

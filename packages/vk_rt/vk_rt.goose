@@ -19,7 +19,11 @@ extern fn device_memory_tier(dev_idx: i32) -> i32 = "goose_vk_device_memory_tier
 extern fn ctx_open(dev_idx: i32) -> u64 = "goose_vk_ctx_open";
 extern fn ctx_close(ctx: u64) = "goose_vk_ctx_close";
 extern fn ctx_memory_tier(ctx: u64) -> i32 = "goose_vk_ctx_memory_tier";
+extern fn ctx_has_atomic_int64(ctx: u64) -> i32 = "goose_vk_ctx_has_atomic_int64";
+extern fn ctx_has_transfer_queue(ctx: u64) -> i32 = "goose_vk_ctx_has_transfer_queue";
 extern fn ctx_sync(ctx: u64) -> i32 = "goose_vk_ctx_sync";
+extern fn xfer_sync(ctx: u64) -> i32 = "goose_vk_xfer_sync";
+extern fn upload_bytes_async(ctx: u64, buf: u64, off: i64, src: const u8[:]) -> i32 = "goose_vk_upload_bytes_async";
 extern fn set_timeout_ms(ms: i64) = "goose_vk_set_timeout_ms";
 
 extern fn alloc(ctx: u64, nbytes: i64, shared: i32) -> u64 = "goose_vk_alloc";

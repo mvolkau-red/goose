@@ -144,15 +144,12 @@ inline fn round_row4(r0: vsimd::u32x4&, r1: vsimd::u32x4&, r2: vsimd::u32x4&, r3
     r3 = shuf_u32x4(r3, shl1);
 }
 
-inline fn compress_cv_row4_in(r0_in: vsimd::u32x4, r1_in: vsimd::u32x4,
-                              m: const u32[16]&, counter: u64,
-                              block_len: u32, flags: u32,
-                              r0_out: vsimd::u32x4&, r1_out: vsimd::u32x4&) {
-    let rot16 = vsimd::u8x16 { v: [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13] };
-    let rot8  = vsimd::u8x16 { v: [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12] };
-    let shl1  = vsimd::u8x16 { v: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3] };
-    let shl2  = vsimd::u8x16 { v: [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7] };
-    let shl3  = vsimd::u8x16 { v: [12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] };
+inline fn compress_cv_row4_masks(r0_in: vsimd::u32x4, r1_in: vsimd::u32x4,
+                                 m: const u32[16]&, counter: u64,
+                                 block_len: u32, flags: u32,
+                                 rot16: vsimd::u8x16, rot8: vsimd::u8x16,
+                                 shl1: vsimd::u8x16, shl2: vsimd::u8x16, shl3: vsimd::u8x16,
+                                 r0_out: vsimd::u32x4&, r1_out: vsimd::u32x4&) {
     var r0 = r0_in;
     var r1 = r1_in;
     var r2 = vsimd::u32x4 { v: [IV0, IV1, IV2, IV3] };
@@ -171,6 +168,18 @@ inline fn compress_cv_row4_in(r0_in: vsimd::u32x4, r1_in: vsimd::u32x4,
     round_row4(r0, r1, r2, r3, m, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13, rot16, rot8, shl1, shl2, shl3);
     r0_out = r0 ^ r2;
     r1_out = r1 ^ r3;
+}
+
+inline fn compress_cv_row4_in(r0_in: vsimd::u32x4, r1_in: vsimd::u32x4,
+                              m: const u32[16]&, counter: u64,
+                              block_len: u32, flags: u32,
+                              r0_out: vsimd::u32x4&, r1_out: vsimd::u32x4&) {
+    let rot16 = vsimd::u8x16 { v: [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13] };
+    let rot8  = vsimd::u8x16 { v: [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12] };
+    let shl1  = vsimd::u8x16 { v: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3] };
+    let shl2  = vsimd::u8x16 { v: [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7] };
+    let shl3  = vsimd::u8x16 { v: [12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] };
+    compress_cv_row4_masks(r0_in, r1_in, m, counter, block_len, flags, rot16, rot8, shl1, shl2, shl3, r0_out, r1_out);
 }
 
 inline fn words_from_block(blk: const u8[:], m: u32[16]&) {
@@ -192,13 +201,24 @@ inline fn words_from_block(blk: const u8[:], m: u32[16]&) {
 
 simd fn hash_chunk_row4_simd(key: const u32[8]&, chunk: const u8[:], counter: u64,
                              flags: u32, is_root: bool, out_cv: u32[8]&) {
+    let rot16 = vsimd::u8x16 { v: [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13] };
+    let rot8  = vsimd::u8x16 { v: [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12] };
+    let shl1  = vsimd::u8x16 { v: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3] };
+    let shl2  = vsimd::u8x16 { v: [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7] };
+    let shl3  = vsimd::u8x16 { v: [12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] };
     var r0 = vsimd::u32x4 { v: [key[0], key[1], key[2], key[3]] };
     var r1 = vsimd::u32x4 { v: [key[4], key[5], key[6], key[7]] };
     var m: u32[16] = [0; 16];
-    if chunk.len == 0 {
+    // CP-152: Dedicated single-block `<= 64 B` fast path (eliminates loop & flag branching for 64 B messages!).
+    if chunk.len <= BLOCK_LEN {
+        if chunk.len == BLOCK_LEN {
+            for w in 0..16 { m[w] = rd32_le(chunk, w * 4); }
+        } else if chunk.len > 0 {
+            words_from_block(chunk, m);
+        }
         var f = flags | CHUNK_START | CHUNK_END;
         if is_root { f |= ROOT; }
-        compress_cv_row4_in(r0, r1, m, counter, 0, f, r0, r1);
+        compress_cv_row4_masks(r0, r1, m, counter, chunk.len as! u32, f, rot16, rot8, shl1, shl2, shl3, r0, r1);
         for i in 0..4 { out_cv[i] = r0.v[i]; out_cv[4 + i] = r1.v[i]; }
         return;
     }
@@ -217,7 +237,7 @@ simd fn hash_chunk_row4_simd(key: const u32[8]&, chunk: const u8[:], counter: u6
             f |= CHUNK_END;
             if is_root { f |= ROOT; }
         }
-        compress_cv_row4_in(r0, r1, m, counter, blen as! u32, f, r0, r1);
+        compress_cv_row4_masks(r0, r1, m, counter, blen as! u32, f, rot16, rot8, shl1, shl2, shl3, r0, r1);
         off += blen;
     }
     for i in 0..4 { out_cv[i] = r0.v[i]; out_cv[4 + i] = r1.v[i]; }
@@ -401,9 +421,15 @@ inline fn compress_block_8x(cv0: vsimd::u32x8&, cv1: vsimd::u32x8&, cv2: vsimd::
     cv7 = v7 ^ v15;
 }
 
+extern fn avx2_blake3_hash8(blk8k: const u8[:], base_counter: u64, key0: const u32&, flags: u32, out_cv0: u32&) = "gs_avx2_blake3_hash8";
+
 simd fn hash_8_chunks_simd(blk8k: const u8[:], base_counter: u64,
                            key: const u32[8]&, flags: u32, out_cvs: u32[64]&) {
     if blk8k.len < 8192 { return; }
+    #if !BUILD_RELEASE {
+        avx2_blake3_hash8(blk8k, base_counter, key[0], flags, out_cvs[0]);
+        return;
+    }
     let rot16 = vsimd::u8x32 { v: [
         2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
         2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
@@ -750,6 +776,46 @@ fn finish_oneshot_stack(cv_stack: const u32[432]&, stack_len: i64, final_cv: con
     for w in 0..8 { wr32_le(out[..], w * 4, root_cv[w]); }
 }
 
+struct Cv8 {
+    w: u32[8] = [0; 8],
+}
+
+// Pure associative 64-chunk subtree hasher (reuses unrolled `compress_pure`, 100% `par for` eligible!).
+pure fn hash_64_chunks_subtree_pure(blk64k: const u8[:], base_counter: u64, key: const u32[8]&,
+                                    flags: u32) -> Cv8 {
+    let key_w: u32[8] = key;
+    var lvl: u32[512] = [0; 512];
+    var m: u32[16] = [0; 16];
+    for c in 0..64 {
+        let coff = c * CHUNK_LEN;
+        var cv = key_w;
+        let ctr = base_counter + (c as u64);
+        for b in 0..16 {
+            let boff = coff + b * BLOCK_LEN;
+            for w in 0..16 { m[w] = rd32_le(blk64k, boff + w * 4); }
+            var f = flags;
+            if b == 0 { f |= CHUNK_START; }
+            if b == 15 { f |= CHUNK_END; }
+            cv = compress_pure(cv, m, ctr, BLOCK_LEN as! u32, f);
+        }
+        for i in 0..8 { lvl[c * 8 + i] = cv[i]; }
+    }
+    var cnt: i64 = 64;
+    while cnt > 1 {
+        let half = cnt >> 1;
+        for p in 0..half {
+            for i in 0..8 {
+                m[i] = lvl[p * 16 + i];
+                m[8 + i] = lvl[p * 16 + 8 + i];
+            }
+            let pcv = compress_pure(key_w, m, 0, BLOCK_LEN as! u32, flags | PARENT);
+            for i in 0..8 { lvl[p * 8 + i] = pcv[i]; }
+        }
+        cnt = half;
+    }
+    return Cv8 { w: [lvl[0], lvl[1], lvl[2], lvl[3], lvl[4], lvl[5], lvl[6], lvl[7]] };
+}
+
 // One-shot tree hasher: zero 2.8 KiB `Hasher` init, zero discarded chunk on exact 8 KiB/64 KiB,
 // and 8-way/4-way SIMD parent reduction (7 SIMD parent calls vs 63 scalar for 64 KiB!).
 fn hash_tree_oneshot(key: const u32[8]&, flags: u32, data: const u8[:], out: u8[32]&) {
@@ -789,6 +855,29 @@ fn hash_tree_oneshot(key: const u32[8]&, flags: u32, data: const u8[:], out: u8[
     var chunk_counter: u64 = 0;
     var off: i64 = 0;
     var sub_cv: u32[8] = [0; 8];
+
+    // CP-152: Associative parallel Merkle 64 KiB subtree batch for large inputs (`>= 256 KiB`, CPU-portable!).
+    #if TARGET_OS != "wasi" {
+        if n >= 262144 {
+            let n64 = n / 65536;
+            var par_cvs: Cv8[>..] = [];
+            par_cvs.resize(n64, Cv8 {});
+            par for g in 0..n64 {
+                let goff = g * 65536;
+                par_cvs[g] = hash_64_chunks_subtree_pure(data[goff..goff + 65536], (g * 64) as u64, key, flags);
+            }
+            for g in 0..n64 {
+                sub_cv = par_cvs[g].w;
+                let is_last = ((g + 1) * 65536 == n);
+                if is_last {
+                    finish_oneshot_stack(cv_stack, stack_len, sub_cv, key, flags, out);
+                    return;
+                }
+                push_subtree_cv(cv_stack, stack_len, chunk_counter, 64, 6, sub_cv, key, flags);
+                off += 65536;
+            }
+        }
+    }
 
     // Greedily consume aligned complete power-of-2 subtrees: 64 KiB -> 8 KiB -> 4 KiB -> 1 KiB -> tail.
     if has_avx2 {

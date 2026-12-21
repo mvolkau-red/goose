@@ -327,8 +327,62 @@ pure fn teddy_find_ref(t: const Teddy&, hay: const u8[:], at: i64) -> i64, i64 {
     return -1, -1;
 }
 
+extern fn avx2_teddy_find(lo0: const u8[:], hi0: const u8[:], lo1: const u8[:], hi1: const u8[:],
+                          fp_len: i64, hay: const u8[:], at: i64, mask_out: u64&) -> i64 = "gs_avx2_teddy_find";
+
 simd fn teddy_find_simd(t: const Teddy&, hay: const u8[:], at: i64) -> i64, i64 {
     if t.n_pats <= 0 || at < 0 || at + t.min_len > hay.len { return -1, -1; }
+    #if !BUILD_RELEASE {
+        if !t.is_fat && t.fp_len >= 1 && t.fp_len <= 2 && hay.len - at >= 31 + t.fp_len {
+            let limit_f = hay.len - t.min_len + 1;
+            var scan_off = at;
+            while scan_off + 31 + t.fp_len <= hay.len && scan_off < limit_f {
+                var hmask: u64 = 0;
+                let hit_off = avx2_teddy_find(t.lo0[..], t.hi0[..], t.lo1[..], t.hi1[..],
+                                              t.fp_len, hay, scan_off, hmask);
+                if hit_off == -2 { break; }
+                if hit_off < 0 {
+                    scan_off = hay.len - (31 + t.fp_len) + 1;
+                    if scan_off < at { scan_off = at; }
+                    break;
+                }
+                while hmask != 0 {
+                    let bit = ctz(hmask);
+                    let pos = hit_off + bit;
+                    if pos < limit_f {
+                        let b0 = hay[pos];
+                        var bm: u32 = t.lo0[b0 & 15] & t.hi0[b0 >> 4];
+                        if t.fp_len >= 2 {
+                            let b1 = hay[pos + 1];
+                            bm &= t.lo1[b1 & 15] & t.hi1[b1 >> 4];
+                        }
+                        let pid = teddy_verify_buckets(t, hay, pos, bm);
+                        if pid >= 0 { return pos, pid; }
+                    }
+                    hmask &= hmask - 1;
+                }
+                scan_off = hit_off + 32;
+            }
+            if scan_off > at {
+                // Scalar tail from `scan_off` to `limit_f`.
+                var tail_off = scan_off;
+                while tail_off < limit_f {
+                    let b0 = hay[tail_off];
+                    var bm: u32 = t.lo0[b0 & 15] & t.hi0[b0 >> 4];
+                    if t.fp_len >= 2 {
+                        let b1 = hay[tail_off + 1];
+                        bm &= t.lo1[b1 & 15] & t.hi1[b1 >> 4];
+                    }
+                    if bm != 0 {
+                        let pid = teddy_verify_buckets(t, hay, tail_off, bm);
+                        if pid >= 0 { return tail_off, pid; }
+                    }
+                    tail_off += 1;
+                }
+                return -1, -1;
+            }
+        }
+    }
     let v_lo0  = vsimd::load_u8x32(t.lo0[..], 0);
     let v_hi0  = vsimd::load_u8x32(t.hi0[..], 0);
     let v_lo1  = vsimd::load_u8x32(t.lo1[..], 0);

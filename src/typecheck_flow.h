@@ -2168,9 +2168,23 @@ GOOSE_IMPL Val TypeCheck::CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wan
             b->stmts.push_back(m);
             CheckStmt(m);
             res = VoidVal();
+        } else if (!is_coalesce && ev.type && ev.type->kind == TY_BOOL) {
+            // Case 5 (CP-150): bare `-> bool` statement-level `?` failure check (`ok_fn()?;`).
+            vd->names = { vname };
+            vd->defs = { d0 };
+            auto rv = DecayRef(ev);
+            CheckBindingRoot(d0, rv, te->expr);
+            finish_local(d0, rv.type, &rv, te->expr);
+            b->stmts.push_back(vd);
+            auto fail = build_fail_block(nullptr, nullptr, nullptr, {});
+            auto guard = ast.New<IfExpr>(line, ast.New<Unary>(line, T_NOT, ast.New<Ident>(line, vname, te->ns)),
+                                         fail, nullptr);
+            b->stmts.push_back(guard);
+            CheckStmt(guard);
+            res = VoidVal();
         } else {
             auto op = is_coalesce ? "??" : "?";
-            Error(te, cat("`", op, "` expects a `(T, bool)` or `(T, E)` call, an optional `T?`, or an `Ok`/`Err` or `Some`/`None` enum, got ",
+            Error(te, cat("`", op, "` expects a `bool`, `(T1, ..., bool|E)` call, an optional `T?`, or an `Ok`/`Err` or `Some`/`None` enum, got ",
                           ev.type ? TypeStr(ev.type) : string("void")));
         }
     }
@@ -4102,6 +4116,44 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
         return;
     }
     if (vd->inits.size() == 1 && vd->names.size() > 1) {
+        // CP-150: Generalize `?` to N>=3 multi-value bindings (`let a, b = f()?;`, `var a, b = f()?;`, `a, b = f()?;`).
+        if (auto te = Is<TryExpr>(vd->inits[0])) {
+            if (global) Error(te, "`?` is not allowed in a global initializer");
+            if (vd->reusable) Error(te, "`reusable` is not supported on multi-value `?` bindings");
+            if (ann) Error(vd, "a type annotation is not supported on multi-value bindings");
+            if (te->kind == TRY_COALESCE) Error(te, "`??` is not supported on multi-value bindings");
+            if (!Is<Call>(te->expr)) Error(te, "`?` on a multi-value binding expects a multi-return call");
+            vd->lowered_stmts.clear();
+            auto n = ++ntries;
+            auto okname = ast.Intern(cat("__try", n, "ok"));
+            auto call_vd = ast.New<VarDecl>(vd->line, vd->isvar);
+            call_vd->byref = vd->byref;
+            call_vd->reusable = vd->reusable;
+            call_vd->results = vd->results;
+            call_vd->ns = vd->ns;
+            call_vd->names = vd->names;
+            call_vd->names.push_back(okname);
+            call_vd->inits.push_back(te->expr);
+            CheckVarDecl(call_vd, false);
+            vd->lowered_stmts.push_back(call_vd);
+            vector<pair<VarDef *, decltype(VarDef::lin)>> saved_lin;
+            for (size_t i = 0; i + 1 < call_vd->defs.size(); i++) {
+                auto d = call_vd->defs[i];
+                if (d && d->linear) {
+                    saved_lin.push_back({ d, d->lin });
+                    d->lin.state = LS_EMPTY;
+                    d->lin.at = te;
+                }
+            }
+            auto ok_try = ast.New<TryExpr>(te->line, ast.New<Ident>(te->line, okname, te->ns), te->dflt, te->kind);
+            ok_try->ns = te->ns;
+            CheckStmt(ok_try);
+            vd->lowered_stmts.push_back(ok_try);
+            if (reachable) {
+                for (auto &[d, li] : saved_lin) d->lin = li;
+            }
+            return;
+        }
         // let a, b = f();
         if (ann) Error(vd, "a type annotation is not supported on multi-value bindings");
         vector<VarDef *> defs;

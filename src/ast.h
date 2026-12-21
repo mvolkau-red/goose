@@ -526,7 +526,9 @@ inline bool IsComptimeReservedNote(string_view name) {
 inline bool IsVerifyReservedNote(string_view name) {
     if (name.size() >= 2 && name[0] == ':' && name[1] == ':') name.remove_prefix(2);
     if (name == "monoid" || name == "associative" || name == "commutative" ||
-        name == "must_use" || name == "expect" || name == "sometimes")
+        name == "must_use" || name == "expect" || name == "sometimes" ||
+        name == "todo" || name == "debug_trace" || name == "constant_time" ||
+        name == "boundary" || name == "anti_slop_exempt")
         return true;
     if (name.size() >= 6 && name.substr(0, 6) == "spec::") return true;
     if (name.size() >= 6 && name.substr(0, 6) == "vopr::") return true;

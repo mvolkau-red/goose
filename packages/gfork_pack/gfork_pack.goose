@@ -5,6 +5,6 @@
 // Zero C++ edits, zero new `stdlib/` files, 100% pure Goose.
 namespace gfork_pack;
 
-import bitpacked_soa, elias_fano, split_soa;
+import bitpacked_soa, elias_fano, split_soa, branch_policy;
 
-const PACKAGE_VERSION: const u8[:] = "0.1.0";
+const PACKAGE_VERSION: const u8[:] = "0.2.0";

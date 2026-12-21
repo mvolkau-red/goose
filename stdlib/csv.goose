@@ -81,9 +81,16 @@ fn each_record<F>(text: const u8[:], sep: u8 = ',') -> i64 {
     return -1;
 }
 
+extern fn avx2_scan_delim_nl_64(s: const u8[:], off: i64, sep: u8, nl_out: u64&) -> u64 = "gs_avx2_scan_delim_nl_64";
+
 // 64-byte AVX2/SSE2/NEON separator & newline bitmask pair (shared with `gawk`).
 simd fn scan_delim_nl_64(text: const u8[:], off: i64, sep: u8) -> u64, u64
 requires off >= 0 && off + 64 <= text.len {
+    #if !BUILD_RELEASE {
+        var nm_fast: u64 = 0;
+        let sm_fast = avx2_scan_delim_nl_64(text, off, sep, nm_fast);
+        return sm_fast, nm_fast;
+    }
     let v0 = vsimd::load_u8x32(text, off);
     let v1 = vsimd::load_u8x32(text, off + 32);
     let vs = vsimd::splat_u8x32(sep);

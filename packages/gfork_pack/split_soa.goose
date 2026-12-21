@@ -194,3 +194,75 @@ fn check_sympathy(max_hot_bytes: i64 = 64, fail_on_warn: bool = false) {
         }
     }
 }
+
+// Stage 44D (`CP-150`): Emit machine-readable Stage-1 reflection TSV rows for `tools/sympathy.goose`.
+fn dump_sympathy_tsv() {
+    let pool = decl_pool();
+    let sts = decl_structs();
+    let flds = decl_fields();
+    let clauses = decl_clauses();
+    let notes = decl_notes();
+    let layouts = decl_layouts();
+    let flayouts = decl_field_layouts();
+    let accs = decl_field_accesses();
+    let fns = decl_fns();
+
+    for lay in layouts {
+        if (lay.is_soa & LAYOUT_CORO) != 0 || lay.size <= 0 { continue; }
+        let own = decl_str(pool[..], lay.owner);
+        var si: i64 = -1;
+        for i in 0..sts.len {
+            if decl_str(pool[..], sts[i].name) == own { si = i; break; }
+        }
+        if si < 0 { continue; }
+        let sfile = decl_str(pool[..], sts[si].file);
+        if find_bytes(sfile, "stdlib/") >= 0 || find_bytes(sfile, "stdlib\\") >= 0
+           || find_bytes(sfile, "packages/gfork_pack") >= 0 || find_bytes(sfile, "packages\\gfork_pack") >= 0 { continue; }
+
+        let is_hot = has_decl_note(pool[..], notes[..], own, "hot");
+        var sum_f: i64 = 0;
+        for fl in flayouts {
+            if decl_str(pool[..], fl.owner) == own { sum_f += fl.size; }
+        }
+        let pad_b = if lay.size > sum_f { lay.size - sum_f } else { 0 };
+
+        var inv: u8[>..] = [];
+        for cl in clauses {
+            if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == -(si + 1) {
+                if inv.len > 0 { inv.append(" && "); }
+                inv.append(decl_str(pool[..], cl.text));
+            }
+        }
+        let short_own = ct_short_name(own);
+        var nf: i64 = 0; var nc: i64 = 0; var nm: i64 = 0; var zbits: i64 = 0; var hc: i64 = 0;
+        for f in flds {
+            if decl_str(pool[..], f.owner) != own { continue; }
+            let fnm = decl_str(pool[..], f.name);
+            nf += 1;
+            if has_field_note(pool[..], notes[..], own, short_own, fnm, "cold") {
+                nc += 1;
+                for a in accs {
+                    if decl_str(pool[..], a.owner) == own && decl_str(pool[..], a.field) == fnm
+                       && a.fn_ >= 0 && a.fn_ < fns.len
+                       && has_decl_note(pool[..], notes[..], decl_str(pool[..], fns[a.fn_].name), "hot") {
+                        hc += 1;
+                    }
+                }
+            }
+            if has_field_note(pool[..], notes[..], own, short_own, fnm, "mono") { nm += 1; }
+            let _, bw, _ = resolve_field_pack_spec(inv[..], fnm, decl_str(pool[..], f.ty));
+            zbits += bw;
+        }
+        print("SYM_S\t", own, "\t", if is_hot { 1 } else { 0 }, "\t", lay.size, "\t", pad_b, "\t",
+              zbits, "\t", nf, "\t", nc, "\t", nm, "\t", hc);
+    }
+    for f in fns {
+        let ffile = decl_str(pool[..], f.file);
+        if find_bytes(ffile, "stdlib/") >= 0 || find_bytes(ffile, "stdlib\\") >= 0
+           || find_bytes(ffile, "packages/gfork_pack") >= 0 || find_bytes(ffile, "packages\\gfork_pack") >= 0 { continue; }
+        let fnm = decl_str(pool[..], f.name);
+        if has_decl_note(pool[..], notes[..], fnm, "hot") {
+            print("SYM_F\t", fnm);
+        }
+    }
+}

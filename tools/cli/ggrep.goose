@@ -231,12 +231,12 @@ fn search_span(path: const u8[:], data: const u8[:], opts: GrepOpts,
             let rel = find_bytes(data[scan..], needle);
             if rel < 0 { break; }
             let hit = scan + rel;
-            let ls = find_line_start(data, hit);
             let nl = find_byte(data[hit + needle.len..], '\n');
             let le_raw = if nl >= 0 { hit + needle.len + nl } else { data.len };
-            let le = if le_raw > ls && data[le_raw - 1] == '\r' { le_raw - 1 } else { le_raw };
             hits += 1;
             if !opts.count_only {
+                let ls = find_line_start(data, hit);
+                let le = if le_raw > ls && data[le_raw - 1] == '\r' { le_raw - 1 } else { le_raw };
                 if need_lno {
                     lno += count_newlines(data[last_nl_pos..ls]);
                     last_nl_pos = ls;
@@ -258,21 +258,47 @@ fn search_span(path: const u8[:], data: const u8[:], opts: GrepOpts,
         var last_nl_pos: i64 = 0;
         var lno:         i64 = base_lno;
         while scan < data.len {
-            var ms, me = regex::find_from(re, data, scan);
+            // CP-152: Skip reverse-DFA `find_start` whenever `--json` column offset is not requested!
+            var ms: i64 = 0;
+            var me: i64 = -1;
+            if opts.json_out {
+                ms, me = regex::find_from(re, data, scan);
+            } else {
+                me = regex::find_end(re, data, scan);
+                ms = me;
+            }
             if me < 0 { break; }
-            let ls = find_line_start(data, ms);
             let nl = find_byte(data[me..], '\n');
             let le_raw = if nl >= 0 { me + nl } else { data.len };
+            let crlf_touch = le_raw > 0 && data[le_raw - 1] == '\r' && me == le_raw;
+            if !crlf_touch && opts.files_only {
+                emit_file_only(out, opts, path);
+                return 1;
+            }
+            if !crlf_touch && opts.count_only {
+                hits += 1;
+                if max_more >= 0 && hits >= max_more { break; }
+                if le_raw >= data.len { break; }
+                scan = le_raw + 1;
+                continue;
+            }
+            let ls = find_line_start(data, if ms > 0 && ms == me { me - 1 } else { ms });
             let le = if le_raw > ls && data[le_raw - 1] == '\r' { le_raw - 1 } else { le_raw };
             // On CRLF files, re-verify if the match touched the stripped trailing '\r'.
             if me > le {
-                let rms, rme = regex::find(re, data[ls..le]);
-                if rme < 0 {
+                if opts.json_out {
+                    let rms, rme = regex::find(re, data[ls..le]);
+                    if rme < 0 {
+                        if le_raw >= data.len { break; }
+                        scan = le_raw + 1;
+                        continue;
+                    }
+                    ms = ls + rms;
+                } else if !regex::is_match(re, data[ls..le]) {
                     if le_raw >= data.len { break; }
                     scan = le_raw + 1;
                     continue;
                 }
-                ms = ls + rms;
             }
             hits += 1;
             if opts.files_only {
@@ -284,7 +310,8 @@ fn search_span(path: const u8[:], data: const u8[:], opts: GrepOpts,
                     lno += count_newlines(data[last_nl_pos..ls]);
                     last_nl_pos = ls;
                 }
-                emit_match_line(out, opts, path, lno, ms - ls + 1, data[ls..le]);
+                let col_out = if opts.json_out { ms - ls + 1 } else { 1 };
+                emit_match_line(out, opts, path, lno, col_out, data[ls..le]);
             }
             if max_more >= 0 && hits >= max_more { break; }
             if le_raw >= data.len { break; }
@@ -311,6 +338,8 @@ fn search_span(path: const u8[:], data: const u8[:], opts: GrepOpts,
         if opts.use_literal {
             let hit = find_bytes(line, needle);
             if hit >= 0 { matched = true; col = hit + 1; }
+        } else if !opts.json_out {
+            matched = regex::is_match(re, line);
         } else {
             let ms, me = regex::find(re, line);
             if me >= 0 { matched = true; col = ms + 1; }
@@ -478,6 +507,20 @@ fn process_file_at(path: const u8[:], parent_fd: i64, name: const u8[:],
     if opts.list_files {
         emit_file_only(out, opts, path);
         return 1;
+    }
+    // CP-152: Zero-copy `mmap_open_shared` fast path for large uncompressed regular files (`>= 64 KiB`).
+    if !opts.search_zip && parent_fd < 0 {
+        let fi, ok_st = stat(path);
+        if ok_st && fi.is_file && fi.size >= 65536 {
+            let sp, ok_mm = mmap_open_shared(path);
+            defer shared_release<u8>(sp);
+            if ok_mm {
+                let mv = shared_view<u8>(sp);
+                if mv.len >= 65536 {
+                    return search_buffer(path, mv, opts, re, needle, out);
+                }
+            }
+        }
     }
     fbuf.clear();
     let ok_rd = if TARGET_OS == "linux" && parent_fd >= 0 && name.len > 0 {

@@ -40,3 +40,4 @@ gfork_crdt     gfork_crdt     ./packages/gfork_crdt         local
 gfork_sm       gfork_sm       ./packages/gfork_sm           local
 gfork_sm_web   gfork_sm_web   ./packages/gfork_sm_web       local
 gfork_bridge   gfork_bridge   ./packages/gfork_bridge       local
+gfork_ml       gfork_ml       ./packages/gfork_ml           local

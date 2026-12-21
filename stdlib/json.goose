@@ -436,7 +436,21 @@ simd fn scan_structural_simd(text: const u8[:], out: u32[>..]&) {
     }
 }
 
+extern fn avx2_json_scan_structural(text: const u8[:], out: u32&, out_cap: i64) -> i64 = "gs_avx2_json_scan_structural";
+
 fn scan_structural(text: const u8[:], out: u32[>..]&) {
+    #if !BUILD_RELEASE {
+        if text.len >= 64 && text.len <= 16777216 {
+            let base = out.len;
+            out.resize(base + text.len, 0);
+            let cnt = avx2_json_scan_structural(text, out[base], text.len);
+            if cnt >= 0 {
+                out.resize(base + cnt, 0);
+                return;
+            }
+            out.resize(base, 0);
+        }
+    }
     scan_structural_simd(text, out);
 }
 

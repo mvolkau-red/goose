@@ -974,6 +974,8 @@ struct ProfileRecord {
     p99_ns:            f64         = 0.0,
     gb_per_sec:        f64         = 0.0,
     ipc:               f64         = 0.0,
+    br_miss_per_ki:    f64         = 0.0,
+    hw_pmu_ok:         bool        = false,
     cycles_per_op:     f64         = 0.0,
     alloc_ops_per_op:  f64         = 0.0,
     bump_bytes_per_op: f64         = 0.0,
@@ -992,6 +994,8 @@ pure fn profile_record_from_bench(name: const u8[:], b: Bench, peak_mem_gbs: f64
         p99_ns:            b.p99_ns,
         gb_per_sec:        b.gb_per_sec,
         ipc:               b.ipc,
+        br_miss_per_ki:    b.br_miss_per_ki,
+        hw_pmu_ok:         b.hw_pmu_ok,
         cycles_per_op:     b.cycles_per_op,
         alloc_ops_per_op:  b.alloc_ops_per_op,
         bump_bytes_per_op: b.bump_bytes_per_op,
@@ -1016,6 +1020,8 @@ fn emit_profile_record_jsonl(out: u8[>..]&, r: const ProfileRecord&) {
     out.append(",\"p99_ns\":"); format_json_f64(out, r.p99_ns);
     out.append(",\"gb_per_sec\":"); format_json_f64(out, r.gb_per_sec);
     out.append(",\"ipc\":"); format_json_f64(out, r.ipc);
+    out.append(",\"br_miss_per_ki\":"); format_json_f64(out, r.br_miss_per_ki);
+    out.append(if r.hw_pmu_ok { ",\"hw_pmu_ok\":true" } else { ",\"hw_pmu_ok\":false" });
     out.append(",\"cycles_per_op\":"); format_json_f64(out, r.cycles_per_op);
     out.append(",\"alloc_ops_per_op\":"); format_json_f64(out, r.alloc_ops_per_op);
     out.append(",\"bump_bytes_per_op\":"); format_json_f64(out, r.bump_bytes_per_op);

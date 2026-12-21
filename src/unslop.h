@@ -998,7 +998,7 @@ inline void HashCommentStrippedSource(Blake3 &kh, const string &src) {
 
 inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const string &cwd_lo, bool library) {
     Blake3 kh;
-    kh.Update("unslop1\nv3\n");
+    kh.Update("unslop1\nv4\n");
     kh.Update(CompilerVersion()); kh.UpdateByte(0);
     kh.Update(cfg.level); kh.UpdateByte(0);
     kh.Update(cfg.fn_pat); kh.UpdateByte(0);
@@ -1616,8 +1616,195 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     }
 
     // 4b. Track 40B-Structural: Tier-2 Advisory (`U6`), Structural (`U7-U10`), & Dir-3 Deep Z3 Mutants.
-    if (cfg.level != "proven")
-        RunUnslopStructural(ast, purity, cfg, usage, all, diff_preloaded ? &diff_fi_ranges : nullptr);
+    if (cfg.level != "proven") {
+        if (cfg.level != "fix")
+            RunUnslopStructural(ast, purity, cfg, usage, all, diff_preloaded ? &diff_fi_ranges : nullptr);
+        // 4c. CP-150 Rule U11 (advisory, auto-migrated by `goose fix`):
+        //   (a) legacy `const if` / `const for` -> `#if` / `#for`
+        //   (b) lossless `let v, ok = f(); if !ok { return <defaults>, false; }` -> `let v = f()?;`
+        if (want_advisory || cfg.level == "fix") {
+            set<tuple<int, int, int>> u11_seen;
+            for (int fi = 0; fi < (int)ast.sources.size(); fi++) {
+                if (SkipFile(ast, fi) || ast.runsites.count(fi) > 0 || !ast.sources[fi].second) continue;
+                if (diff_preloaded && diff_fi_ranges.find(fi) == diff_fi_ranges.end()) continue;
+                string_view src = *ast.sources[fi].second;
+                if (src.find("const ") == string_view::npos) continue;
+                int ln_no = 1;
+                size_t line_start = 0;
+                bool in_blk = false;
+                for (size_t p = 0; p < src.size(); ) {
+                    char c = src[p];
+                    if (c == '\n') { ln_no++; p++; line_start = p; continue; }
+                    if (in_blk) {
+                        if (c == '*' && p + 1 < src.size() && src[p + 1] == '/') { in_blk = false; p += 2; }
+                        else p++;
+                        continue;
+                    }
+                    if (c == '/' && p + 1 < src.size() && src[p + 1] == '/') {
+                        while (p < src.size() && src[p] != '\n') p++;
+                        continue;
+                    }
+                    if (c == '/' && p + 1 < src.size() && src[p + 1] == '*') { in_blk = true; p += 2; continue; }
+                    if (c == '"' && p + 2 < src.size() && src[p + 1] == '"' && src[p + 2] == '"') {
+                        size_t eq = src.find("\"\"\"", p + 3);
+                        if (eq == string_view::npos) break;
+                        for (size_t k = p; k < eq + 3; k++) if (src[k] == '\n') { ln_no++; line_start = k + 1; }
+                        p = eq + 3;
+                        continue;
+                    }
+                    if (c == '"' || c == '\'') {
+                        char q = c; p++;
+                        while (p < src.size() && src[p] != q) {
+                            if (src[p] == '\n') { ln_no++; line_start = p + 1; }
+                            if (src[p] == '\\' && p + 1 < src.size()) p++;
+                            p++;
+                        }
+                        if (p < src.size()) p++;
+                        continue;
+                    }
+                    bool prev_ok = (p == 0 || !IsIdentChar(src[p - 1]));
+                    if (prev_ok && p + 6 <= src.size() && src.compare(p, 5, "const") == 0 &&
+                        (src[p + 5] == ' ' || src[p + 5] == '\t')) {
+                        size_t q = p + 5;
+                        while (q < src.size() && (src[q] == ' ' || src[q] == '\t')) q++;
+                        const char *kw = nullptr;
+                        if (q + 2 <= src.size() && src.compare(q, 2, "if") == 0 &&
+                            (q + 2 == src.size() || !IsIdentChar(src[q + 2]))) kw = "if";
+                        else if (q + 3 <= src.size() && src.compare(q, 3, "for") == 0 &&
+                                 (q + 3 == src.size() || !IsIdentChar(src[q + 3]))) kw = "for";
+                        if (kw && span_in_diff(fi, ln_no, ln_no)) {
+                            // Never rewrite `else const if` in partial `--diff-base` mode without its opening `const if`.
+                            bool skip_else_chain = false;
+                            if (diff_preloaded && strcmp(kw, "if") == 0) {
+                                size_t b = p;
+                                while (b > 0 && (src[b - 1] == ' ' || src[b - 1] == '\t' || src[b - 1] == '\r' || src[b - 1] == '\n')) b--;
+                                if (b >= 4 && src.compare(b - 4, 4, "else") == 0 && (b == 4 || !IsIdentChar(src[b - 5])))
+                                    skip_else_chain = true;
+                            }
+                            if (!skip_else_chain) {
+                                int col = (int)(p - line_start) + 1;
+                                if (u11_seen.insert({ fi, ln_no, col }).second) {
+                                    string repl = string("#") + kw;
+                                    add_finding_t("U11", "S1", "advisory", "syntax_migration", fi, ln_no, col, ln_no,
+                                                  "<file>", kw,
+                                                  cat("legacy `const ", kw, "` can be migrated to `", repl, "`"),
+                                                  cat("replace `const ", kw, "` with `", repl, "`"),
+                                                  "rewrite_hash_const", 1, cat("u11c:", kw), true);
+                                }
+                            }
+                            p = q + strlen(kw);
+                            continue;
+                        }
+                    }
+                    p++;
+                }
+            }
+            for (auto &[sf, specs] : specs_by_sf) {
+                if (specs.empty() || !sf || !sf->body || !FnPatMatches(cfg.fn_pat, string(sf->name), string(sf->qname))) continue;
+                int fi = sf->line.fileidx;
+                if (SkipFile(ast, fi) || ast.runsites.count(fi) > 0) continue;
+                if (diff_preloaded && !span_in_diff(fi, sf->line.line, sf->end.line)) continue;
+                // Only rewrite `if !ok { return <defaults>, false; }` when ALL specs return trailing `bool`
+                // and every preceding return type is non-linear and defaultable.
+                auto is_default_lit = [](Node *e) -> bool {
+                    if (!e) return false;
+                    if (auto il = Is<IntLit>(e)) return il->val == 0;
+                    if (auto fl = Is<FltLit>(e)) return fl->val == 0.0;
+                    if (auto bl = Is<BoolLit>(e)) return !bl->val;
+                    if (auto sl = Is<StrLit>(e)) return sl->val.empty();
+                    if (Is<NullLit>(e)) return true;
+                    if (auto al = Is<ArrayLit>(e)) return al->elems.empty() && !al->fillval && !al->capexpr;
+                    return false;
+                };
+                bool fn_ret_ok = true;
+                size_t expected_rets = specs[0]->rets.size();
+                for (auto sp : specs) {
+                    if (sp->rets.size() != expected_rets || sp->rets.empty() || !sp->rets.back() ||
+                        sp->rets.back()->kind != TY_BOOL) {
+                        fn_ret_ok = false; break;
+                    }
+                    for (size_t ri = 0; ri + 1 < sp->rets.size(); ri++) {
+                        auto rt = sp->rets[ri];
+                        unordered_set<const TypeExpr *> lseen;
+                        if (!rt || rt->kind == TY_REF || TypeHoldsLinear(rt, lseen)) {
+                            fn_ret_ok = false; break;
+                        }
+                    }
+                    if (!fn_ret_ok) break;
+                }
+                if (!fn_ret_ok) continue;
+                function<void(Block *)> scan_blk = [&](Block *blk) {
+                    if (!blk) return;
+                    for (size_t si = 0; si < blk->stmts.size(); si++) {
+                        Node *st = blk->stmts[si];
+                        function<void(Node *)> visit_sub = [&](Node *sub) {
+                            if (!sub || Is<FunVal>(sub)) return;
+                            if (auto bl = Is<Block>(sub)) scan_blk(bl);
+                            else RunChildren(sub, visit_sub);
+                        };
+                        visit_sub(st);
+                        if (si + 1 >= blk->stmts.size()) continue;
+                        auto vd = Is<VarDecl>(st);
+                        auto ife = Is<IfExpr>(blk->stmts[si + 1]);
+                        if (!vd || !ife || vd->isvar || vd->byref || vd->pat || vd->results ||
+                            vd->inits.size() != 1 || vd->names.size() < 2 || !Is<Call>(vd->inits[0]))
+                            continue;
+                        if (ife->elseb) continue;
+                        auto un = Is<Unary>(ife->cond);
+                        if (!un || un->op != T_NOT) continue;
+                        auto cid = Is<Ident>(un->child);
+                        string_view ok_nm = vd->names.back();
+                        if (!cid || cid->name != ok_nm) continue;
+                        auto tb = Is<Block>(ife->thenb);
+                        if (!tb || tb->stmts.size() != 1 || tb->tail) continue;
+                        auto ret = Is<Return>(tb->stmts[0]);
+                        if (!ret || ret->vals.size() != expected_rets || ret->vals.empty()) continue;
+                        auto bl = Is<BoolLit>(ret->vals.back());
+                        if (!bl || bl->val) continue;
+                        bool all_def_vals = true;
+                        for (size_t ri = 0; ri + 1 < ret->vals.size(); ri++) {
+                            if (!is_default_lit(ret->vals[ri])) { all_def_vals = false; break; }
+                        }
+                        if (!all_def_vals) continue;
+                        // Verify `ok_nm` is ONLY read once (in this `if !ok`) and non-ok bindings stay lossless!
+                        bool ok_single_read = true;
+                        bool found_def = false;
+                        for (auto sp : specs) {
+                            function<void(Node *)> check_u = [&](Node *nn) {
+                                if (!nn || !ok_single_read) return;
+                                if (auto svd = Is<VarDecl>(nn); svd && svd->line.fileidx == vd->line.fileidx &&
+                                    svd->line.line == vd->line.line && svd->line.col == vd->line.col &&
+                                    svd->defs.size() == vd->names.size()) {
+                                    auto od = svd->defs.back();
+                                    if (!od || !od->type || od->type->kind != TY_BOOL) { ok_single_read = false; return; }
+                                    if (svd->defs.size() == 2 && svd->defs[0] && svd->defs[0]->type &&
+                                        IsArrayKind(svd->defs[0]->type, A_GROW)) {
+                                        ok_single_read = false; return;
+                                    }
+                                    found_def = true;
+                                    auto &u = usage[od];
+                                    if (u.reads != 1 || u.writes != 0 || u.addrof != 0) ok_single_read = false;
+                                }
+                                RunChildren(nn, check_u);
+                            };
+                            check_u(sp->body);
+                        }
+                        if (!found_def || !ok_single_read) continue;
+                        int eln = ife->end.line >= vd->line.line ? ife->end.line : ife->line.line;
+                        if (!span_in_diff(fi, vd->line.line, eln)) continue;
+                        if (u11_seen.insert({ fi, vd->line.line, vd->line.col }).second) {
+                            add_finding_t("U11", "S1", "advisory", "try_propagation", fi, vd->line.line, vd->line.col, eln,
+                                          string(sf->qname), string(ok_nm),
+                                          cat("manual `if !", ok_nm, " { return ..., false; }` can be simplified with `?`"),
+                                          "replace with trailing `?` propagation",
+                                          "rewrite_try", 2, cat("u11t:", ok_nm), true);
+                        }
+                    }
+                };
+                scan_blk(sf->body);
+            }
+        }
+    }
 
     // NEVER write partial `--diff-base`-filtered findings into the whole-program `unslop1` CAS!
     if (!unslop_cas_key.empty() && !diff_attempted) cas::Put(unslop_cas_key, SerializeUnslopFindings(all), "dat");
@@ -1782,7 +1969,7 @@ vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport
     };
     vector<UnslopSpanEdit> out;
     for (auto &f : rep.findings) {
-        if (f.tier != "proven_lossless" || !f.safe_edit) continue;
+        if ((f.tier != "proven_lossless" && f.rule != "U11") || !f.safe_edit) continue;
         int fi = f.fileidx;
         if (fi < 0 || fi >= (int)ast.sources.size() || !ast.sources[fi].second) continue;
         if (SkipFile(ast, fi)) continue;
@@ -1887,6 +2074,78 @@ vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport
             if (comma != string_view::npos && comma < semi) continue;
             if (only_ws_or_line_comment(ln.substr(semi + 1)))
                 out.push_back({ fi, ls, nl, "" });
+        } else if (f.rule == "U11" && f.edit_kind == "rewrite_hash_const" && (f.sym == "if" || f.sym == "for")) {
+            size_t off = DiagLineColToOffset(src, f.line, f.col);
+            if (off + 6 <= src.size() && src.compare(off, 5, "const") == 0 &&
+                (src[off + 5] == ' ' || src[off + 5] == '\t')) {
+                size_t q = off + 5;
+                while (q < src.size() && (src[q] == ' ' || src[q] == '\t')) q++;
+                size_t klen = f.sym.size();
+                if (q + klen <= src.size() && src.compare(q, klen, f.sym) == 0 &&
+                    (q + klen == src.size() || !IsIdentChar(src[q + klen]))) {
+                    out.push_back({ fi, off, q + klen, string("#") + f.sym });
+                }
+            }
+        } else if (f.rule == "U11" && f.edit_kind == "rewrite_try" && !f.sym.empty()) {
+            size_t ls = LineStartOffset(src, f.line);
+            size_t off = DiagLineColToOffset(src, f.line, f.col);
+            int eln = f.end_line >= f.line ? f.end_line : f.line;
+            size_t nl = NextLineStartOffset(src, eln);
+            if (off < ls || nl <= off || nl > src.size()) continue;
+            string_view chunk = src.substr(off, nl - off);
+            // Find the semicolon ending the `let ..., ok = call(...);` declaration.
+            size_t semi = string_view::npos;
+            int parens = 0;
+            bool unsafe = false;
+            for (size_t p = 0; p < chunk.size() && !unsafe; p++) {
+                if (skip_str_or_comment(chunk, p, unsafe)) continue;
+                char c = chunk[p];
+                if (c == '(' || c == '[' || c == '{') parens++;
+                else if (c == ')' || c == ']' || c == '}') { if (parens > 0) parens--; else unsafe = true; }
+                else if (c == ';' && parens == 0) { semi = p; break; }
+            }
+            if (unsafe || semi == string_view::npos) continue;
+            string_view decl = chunk.substr(0, semi);
+            size_t eq = decl.find('=');
+            if (eq == string_view::npos) continue;
+            string_view lhs = decl.substr(0, eq);
+            string_view rhs = decl.substr(eq + 1);
+            // Strip trailing `, <ok_name>` from LHS.
+            size_t l_end = lhs.size();
+            while (l_end > 0 && (lhs[l_end - 1] == ' ' || lhs[l_end - 1] == '\t')) l_end--;
+            if (l_end < f.sym.size() || lhs.substr(l_end - f.sym.size(), f.sym.size()) != f.sym) continue;
+            size_t before_ok = l_end - f.sym.size();
+            while (before_ok > 0 && (lhs[before_ok - 1] == ' ' || lhs[before_ok - 1] == '\t')) before_ok--;
+            if (before_ok == 0 || lhs[before_ok - 1] != ',') continue;
+            size_t new_lhs_end = before_ok - 1;
+            while (new_lhs_end > 0 && (lhs[new_lhs_end - 1] == ' ' || lhs[new_lhs_end - 1] == '\t')) new_lhs_end--;
+            size_t r_end = rhs.size();
+            while (r_end > 0 && (rhs[r_end - 1] == ' ' || rhs[r_end - 1] == '\t')) r_end--;
+            if (r_end == 0 || rhs[r_end - 1] != ')') continue;
+            // Verify remainder of chunk is ONLY the `if !<ok> { return ...; }` statement!
+            string_view tail = chunk.substr(semi + 1);
+            size_t tp = 0;
+            while (tp < tail.size() && (tail[tp] == ' ' || tail[tp] == '\t' || tail[tp] == '\r' || tail[tp] == '\n')) tp++;
+            if (tp + 2 > tail.size() || tail.compare(tp, 2, "if") != 0) continue;
+            int br = 0;
+            size_t close_br = string_view::npos;
+            for (size_t p = tp; p < tail.size() && !unsafe; p++) {
+                if (skip_str_or_comment(tail, p, unsafe)) continue;
+                if (tail[p] == '{') br++;
+                else if (tail[p] == '}') {
+                    br--;
+                    if (br == 0) { close_br = p; break; }
+                    if (br < 0) unsafe = true;
+                }
+            }
+            if (!unsafe && close_br != string_view::npos && only_ws_or_line_comment(tail.substr(close_br + 1))) {
+                string repl;
+                repl.append(lhs.substr(0, new_lhs_end));
+                repl.append(" =");
+                repl.append(rhs.substr(0, r_end));
+                repl.append("?;");
+                out.push_back({ fi, off, off + semi + 1 + close_br + 1, std::move(repl) });
+            }
         }
     }
     return out;

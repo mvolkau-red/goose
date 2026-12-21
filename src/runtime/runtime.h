@@ -545,16 +545,28 @@ static inline uint64_t gs_hw_caps_detect(void) {
     return caps;
 }
 
+#if defined(__TINYC__)
+GS_API uint64_t gs_hw_caps_rt(void);
 static inline uint64_t gs_hw_caps(void) {
     static uint64_t cached = 0;
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    uint64_t v = cached;
+    if (!v) {
+        v = gs_hw_caps_rt() | (1ull << 63);
+        cached = v;
+    }
+    return v & ~(1ull << 63);
+}
+#else
+static inline uint64_t gs_hw_caps(void) {
+    static uint64_t cached = 0;
+#if (defined(__GNUC__) || defined(__clang__))
     uint64_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (!v) {
         v = gs_hw_caps_detect() | (1ull << 63);
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
-#elif defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
-    uint64_t v = (uint64_t)_InterlockedCompareExchange64((volatile long long *)&cached, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    uint64_t v = (uint64_t)__iso_volatile_load64((const volatile __int64 *)&cached);
     if (!v) {
         v = gs_hw_caps_detect() | (1ull << 63);
         _InterlockedExchange64((volatile long long *)&cached, (long long)v);
@@ -568,6 +580,7 @@ static inline uint64_t gs_hw_caps(void) {
 #endif
     return v & ~(1ull << 63);
 }
+#endif
 
 #if GS_SIMD >= 1
 #define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
@@ -1851,28 +1864,40 @@ static GS_INLINE int64_t gs_alloc_prof_ops_get(void)   { return 0; }
    little-endian word loads (folds to 1 instruction on x86-64/ARM64/TinyCC) and
    overflow-checked decimal integer parsers for typed StrPat captures (`${id: i64}`). */
 static inline uint64_t gs_pm_le64(const uint8_t *p) {
+#if defined(__TINYC__) && (defined(__x86_64__) || defined(__aarch64__))
+    return *(const uint64_t *)p;
+#else
     uint64_t v;
     memcpy(&v, p, 8);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     v = __builtin_bswap64(v);
 #endif
     return v;
+#endif
 }
 static inline uint32_t gs_pm_le32(const uint8_t *p) {
+#if defined(__TINYC__) && (defined(__x86_64__) || defined(__aarch64__))
+    return *(const uint32_t *)p;
+#else
     uint32_t v;
     memcpy(&v, p, 4);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     v = __builtin_bswap32(v);
 #endif
     return v;
+#endif
 }
 static inline uint16_t gs_pm_le16(const uint8_t *p) {
+#if defined(__TINYC__) && (defined(__x86_64__) || defined(__aarch64__))
+    return *(const uint16_t *)p;
+#else
     uint16_t v;
     memcpy(&v, p, 2);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     v = (uint16_t)((v >> 8) | (v << 8));
 #endif
     return v;
+#endif
 }
 static inline uint8_t gs_pm_parse_i64(const uint8_t *p, int64_t n, int64_t lo, int64_t hi, int64_t *out) {
     if (n <= 0) return 0;

@@ -141,6 +141,9 @@ inline bool IsJitSymbolAllowedInPure(const char *name) {
         "gs_crc32c_bytes", "gs_crc32_ieee_bytes", "gs_copy_nt_bytes",
         "gs_jit_match_byte16", "gs_jit_match_high_bit16", "gs_html_escape_scan",
         "gs_http_find_crlf", "gs_lut16", "gs_nibble_find16", "gs_valid_utf8",
+        "gs_hw_caps_rt", "gs_avx2_count_byte", "gs_avx2_scan_delim_nl_64",
+        "gs_avx2_json_scan_structural", "gs_avx2_teddy_find",
+        "gs_avx2_fastscan32_lut4_acc", "gs_avx2_blake3_hash8",
         // Comptime compiler hooks
         "gs_ct_emit", "gs_ct_decls", "gs_ct_table", "gs_ct_check",
         "gs_ct_depth_fail", "gs_ct_progress", "gs_ct_fail",

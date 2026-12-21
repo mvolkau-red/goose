@@ -75,6 +75,11 @@ typedef CUresult (CUDAAPI *pfn_cuMemsetD32Async)(CUdeviceptr, unsigned int, size
 typedef CUresult (CUDAAPI *pfn_cuStreamCreate)(CUstream *, unsigned int);
 typedef CUresult (CUDAAPI *pfn_cuStreamSynchronize)(CUstream);
 typedef CUresult (CUDAAPI *pfn_cuStreamDestroy_v2)(CUstream);
+typedef CUresult (CUDAAPI *pfn_cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
+typedef CUresult (CUDAAPI *pfn_cuMemcpyDtoDAsync_v2)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+typedef CUresult (CUDAAPI *pfn_cuDeviceCanAccessPeer)(int *, CUdevice, CUdevice);
+typedef CUresult (CUDAAPI *pfn_cuCtxEnablePeerAccess)(CUcontext, unsigned int);
+typedef CUresult (CUDAAPI *pfn_cuMemcpyPeerAsync)(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, size_t, CUstream);
 typedef CUresult (CUDAAPI *pfn_cuEventCreate)(CUevent *, unsigned int);
 typedef CUresult (CUDAAPI *pfn_cuEventRecord)(CUevent, CUstream);
 typedef CUresult (CUDAAPI *pfn_cuEventSynchronize)(CUevent);
@@ -115,6 +120,11 @@ static struct {
     pfn_cuStreamCreate cuStreamCreate;
     pfn_cuStreamSynchronize cuStreamSynchronize;
     pfn_cuStreamDestroy_v2 cuStreamDestroy_v2;
+    pfn_cuStreamWaitEvent cuStreamWaitEvent;
+    pfn_cuMemcpyDtoDAsync_v2 cuMemcpyDtoDAsync_v2;
+    pfn_cuDeviceCanAccessPeer cuDeviceCanAccessPeer;
+    pfn_cuCtxEnablePeerAccess cuCtxEnablePeerAccess;
+    pfn_cuMemcpyPeerAsync cuMemcpyPeerAsync;
     pfn_cuEventCreate cuEventCreate;
     pfn_cuEventRecord cuEventRecord;
     pfn_cuEventSynchronize cuEventSynchronize;
@@ -557,6 +567,12 @@ static int ensure_cuda_loaded(void) {
     g_cu.cuMemHostUnregister = (pfn_cuMemHostUnregister)cu_sym(lib, "cuMemHostUnregister");
     g_cu.cuMemHostGetDevicePointer_v2 = (pfn_cuMemHostGetDevicePointer_v2)cu_sym(lib, "cuMemHostGetDevicePointer_v2");
     g_cu.cuFuncGetAttribute = (pfn_cuFuncGetAttribute)cu_sym(lib, "cuFuncGetAttribute");
+    /* CP-147a: Optional multi-stream & P2P DMA symbols. */
+    g_cu.cuStreamWaitEvent = (pfn_cuStreamWaitEvent)cu_sym(lib, "cuStreamWaitEvent");
+    g_cu.cuMemcpyDtoDAsync_v2 = (pfn_cuMemcpyDtoDAsync_v2)cu_sym(lib, "cuMemcpyDtoDAsync_v2");
+    g_cu.cuDeviceCanAccessPeer = (pfn_cuDeviceCanAccessPeer)cu_sym(lib, "cuDeviceCanAccessPeer");
+    g_cu.cuCtxEnablePeerAccess = (pfn_cuCtxEnablePeerAccess)cu_sym(lib, "cuCtxEnablePeerAccess");
+    g_cu.cuMemcpyPeerAsync = (pfn_cuMemcpyPeerAsync)cu_sym(lib, "cuMemcpyPeerAsync");
 
     CUresult rc = g_cu.cuInit(0);
     if (rc != CU_SUCCESS_CODE) {
@@ -712,6 +728,46 @@ int32_t goose_cuda_stream_sync(uint64_t stream_h) {
 void goose_cuda_stream_destroy(uint64_t stream_h) {
     if (!ensure_cuda_loaded() || !stream_h) return;
     g_cu.cuStreamDestroy_v2((CUstream)(uintptr_t)stream_h);
+}
+
+int32_t goose_cuda_stream_wait_event(uint64_t stream_h, uint64_t ev_h) {
+    if (!ensure_cuda_loaded() || !ev_h || !g_cu.cuStreamWaitEvent) return -1;
+    return (int32_t)g_cu.cuStreamWaitEvent((CUstream)(uintptr_t)stream_h, (CUevent)(uintptr_t)ev_h, 0);
+}
+
+int32_t goose_cuda_dtod_async(uint64_t dst_dptr, uint64_t src_dptr, int64_t nbytes, uint64_t stream_h) {
+    if (!ensure_cuda_loaded() || !g_cu.cuMemcpyDtoDAsync_v2 || nbytes < 0) return -1;
+    if (nbytes == 0) return 0;
+    if (!dst_dptr || !src_dptr) return -1;
+    return (int32_t)g_cu.cuMemcpyDtoDAsync_v2((CUdeviceptr)dst_dptr, (CUdeviceptr)src_dptr,
+                                              (size_t)nbytes, (CUstream)(uintptr_t)stream_h);
+}
+
+int32_t goose_cuda_can_access_peer(int32_t dev_a, int32_t dev_b) {
+    if (!ensure_cuda_loaded() || !g_cu.cuDeviceCanAccessPeer) return 0;
+    CUdevice da = 0, db = 0;
+    if (g_cu.cuDeviceGet(&da, dev_a) != CU_SUCCESS_CODE || g_cu.cuDeviceGet(&db, dev_b) != CU_SUCCESS_CODE) return 0;
+    int ok = 0;
+    if (g_cu.cuDeviceCanAccessPeer(&ok, da, db) != CU_SUCCESS_CODE) return 0;
+    return ok ? 1 : 0;
+}
+
+int32_t goose_cuda_enable_peer_access(uint64_t peer_ctx_h) {
+    if (!ensure_cuda_loaded() || !peer_ctx_h || !g_cu.cuCtxEnablePeerAccess) return -1;
+    CUresult rc = g_cu.cuCtxEnablePeerAccess((CUcontext)(uintptr_t)peer_ctx_h, 0);
+    if (rc == CU_SUCCESS_CODE || rc == 704) return 0; /* CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED */
+    return (int32_t)rc;
+}
+
+int32_t goose_cuda_peer_copy_async(uint64_t dst_dptr, uint64_t dst_ctx_h,
+                                   uint64_t src_dptr, uint64_t src_ctx_h,
+                                   int64_t nbytes, uint64_t stream_h) {
+    if (!ensure_cuda_loaded() || !g_cu.cuMemcpyPeerAsync || nbytes < 0) return -1;
+    if (nbytes == 0) return 0;
+    if (!dst_dptr || !src_dptr || !dst_ctx_h || !src_ctx_h) return -1;
+    return (int32_t)g_cu.cuMemcpyPeerAsync((CUdeviceptr)dst_dptr, (CUcontext)(uintptr_t)dst_ctx_h,
+                                           (CUdeviceptr)src_dptr, (CUcontext)(uintptr_t)src_ctx_h,
+                                           (size_t)nbytes, (CUstream)(uintptr_t)stream_h);
 }
 
 uint64_t goose_cuda_event_create(void) {

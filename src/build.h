@@ -884,7 +884,12 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
             rtobj = FindCachedLinuxRuntimeObject(opts.debug);
             if (rtobj.empty()) {
                 if (!ensure_tc()) return 1;
-                Builder b { tc, opts, msgs };
+                // CP-151: Compile the cached Linux `--fast` runtime at `-O3` (`fast=false, release=!debug`)
+                // so TinyCC `--fast` links full-speed AVX2 `GS_API` kernels with zero warm-rebuild cost.
+                BuildOptions rt_opts = opts;
+                rt_opts.fast = false;
+                rt_opts.release = !opts.debug;
+                Builder b { tc, rt_opts, msgs };
                 rtobj = RuntimeObject(b);
             }
         #endif

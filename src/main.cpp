@@ -3154,9 +3154,31 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     }
     bool any_exact = false;
     for (auto &m : matches) if (m.exact) { any_exact = true; break; }
+    bool json_out = (fmt == "json");
     size_t total_insns = 0, simd_ops = 0, cmov_ops = 0, stack_ops = 0, trap_calls = 0;
+    uint64_t code_bytes = 0;
+    vector<string> matched_syms;
     string mca_body, mca_scoped;
     bool mca_in_region = false, mca_has_region = false;
+    auto parse_hex_addr = [](const string &l, size_t colon, uint64_t &addr) -> bool {
+        size_t s = 0;
+        while (s < colon && (l[s] == ' ' || l[s] == '\t')) s++;
+        if (s >= colon) return false;
+        uint64_t v = 0;
+        bool any = false;
+        for (size_t i = s; i < colon; i++) {
+            char ch = l[i];
+            uint64_t d = 0;
+            if (ch >= '0' && ch <= '9') d = (uint64_t)(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') d = (uint64_t)(ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') d = (uint64_t)(ch - 'A' + 10);
+            else return false;
+            v = (v << 4) | d;
+            any = true;
+        }
+        if (any) addr = v;
+        return any;
+    };
     auto is_mca_skip = [](const string &s) -> bool {
         auto sp = s.find_first_of(" \t");
         string_view mn = sp == string::npos ? string_view(s) : string_view(s).substr(0, sp);
@@ -3172,12 +3194,20 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     };
     for (auto &m : matches) {
         if (any_exact && !m.exact) continue;
+        matched_syms.push_back(m.sym);
         mca_in_region = false;
-        printf("; ==== %s (%s) ====\n", m.sym.c_str(), disasm.c_str());
+        uint64_t first_addr = 0, last_addr = 0;
+        bool has_addr = false;
+        if (!json_out) printf("; ==== %s (%s) ====\n", m.sym.c_str(), disasm.c_str());
         for (auto &l : m.lines) {
-            printf("%s\n", l.c_str());
+            if (!json_out) printf("%s\n", l.c_str());
             auto colon = l.find(':');
             if (colon == string::npos) continue;
+            uint64_t addr = 0;
+            if (parse_hex_addr(l, colon, addr)) {
+                if (!has_addr) { first_addr = addr; has_addr = true; }
+                last_addr = addr;
+            }
             auto rest = l.substr(colon + 1);
             auto first = rest.find_first_not_of(" \t");
             if (first == string::npos) continue;
@@ -3207,47 +3237,103 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 if (mca_in_region) Append(mca_scoped, "  ", clean, "\n");
             }
         }
+        if (has_addr && last_addr >= first_addr) code_bytes += (last_addr - first_addr) + 4;
     }
-    printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
-           total_insns, simd_ops, cmov_ops, stack_ops, trap_calls);
+    if (!json_out)
+        printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
+               total_insns, simd_ops, cmov_ops, stack_ops, trap_calls);
+    size_t ct_insns = 0, ct_callees = 0;
+    vector<string> ct_violations;
     if (!ct_mode.empty()) {
-        vector<string> ct_roots;
-        for (auto &m : matches) {
-            if (any_exact && !m.exact) continue;
-            ct_roots.push_back(m.sym);
-        }
-        size_t ct_insns = 0, ct_callees = 0;
-        vector<string> ct_violations;
-        run_ct_check(ct_roots, ct_mode, ct_insns, ct_callees, ct_violations);
-        if (ct_violations.empty()) {
-            printf("; [goose asm --ct=%s] PASS (0 violations across %zu insns, %zu local callees)\n",
-                   ct_mode.c_str(), ct_insns, ct_callees);
-        } else {
-            fprintf(stderr, "; [goose asm --ct=%s] FAIL (%zu violation(s) across %zu insns, %zu local callees):\n",
-                    ct_mode.c_str(), ct_violations.size(), ct_insns, ct_callees);
-            for (auto &v : ct_violations) fprintf(stderr, "  %s\n", v.c_str());
-            return 1;
+        run_ct_check(matched_syms, ct_mode, ct_insns, ct_callees, ct_violations);
+        if (!json_out) {
+            if (ct_violations.empty()) {
+                printf("; [goose asm --ct=%s] PASS (0 violations across %zu insns, %zu local callees)\n",
+                       ct_mode.c_str(), ct_insns, ct_callees);
+            } else {
+                fprintf(stderr, "; [goose asm --ct=%s] FAIL (%zu violation(s) across %zu insns, %zu local callees):\n",
+                        ct_mode.c_str(), ct_violations.size(), ct_insns, ct_callees);
+                for (auto &v : ct_violations) fprintf(stderr, "  %s\n", v.c_str());
+                return 1;
+            }
         }
     }
+    bool mca_available = false, mca_ok = false;
+    double mca_ipc = 0.0, mca_rthroughput = 0.0, mca_uops_per_cycle = 0.0;
+    int mca_total_cycles = 0, mca_total_uops = 0;
+    string mca_err;
+    auto parse_mca_num = [](string_view s, string_view key, double &val) -> bool {
+        size_t pos = s.find(key);
+        if (pos == string_view::npos) return false;
+        pos += key.size();
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == ':')) pos++;
+        if (pos >= s.size()) return false;
+        char *endp = nullptr;
+        double d = strtod(s.data() + pos, &endp);
+        if (endp == s.data() + pos || !std::isfinite(d)) return false;
+        val = d;
+        return true;
+    };
     if (use_mca) {
         auto mprobe = RunProcess({ "llvm-mca", "--version" });
         if (!mprobe.started || mprobe.code != 0) {
-            fprintf(stderr, "note: llvm-mca not found on PATH; skipping port-pressure analysis\n");
-        } else if (!mca_body.empty()) {
-            const string &use_body = (mca_has_region && !mca_scoped.empty()) ? mca_scoped : mca_body;
-            auto sfile = cat(work, "/mca.s");
-            WriteFileMakingDirs(sfile, is_x86 ? cat(".intel_syntax noprefix\n.text\n# LLVM-MCA-BEGIN\n", use_body, "# LLVM-MCA-END\n")
-                                              : cat(".text\n// LLVM-MCA-BEGIN\n", use_body, "// LLVM-MCA-END\n"));
-            vector<string> mcmd = { "llvm-mca" };
-            if (!cpu.empty()) mcmd.push_back(cat("-mcpu=", cpu));
-            mcmd.push_back(sfile);
-            auto mres = RunProcess(mcmd);
-            if (!mres.started || mres.code != 0) {
-                fprintf(stderr, "warning: llvm-mca exited with code %d\n%s", mres.code, mres.output.c_str());
-            } else {
-                printf("\n; ==== llvm-mca ====\n%s", mres.output.c_str());
+            mca_err = "llvm-mca not found on PATH";
+            if (!json_out) fprintf(stderr, "note: llvm-mca not found on PATH; skipping port-pressure analysis\n");
+        } else {
+            mca_available = true;
+            if (!mca_body.empty()) {
+                const string &use_body = (mca_has_region && !mca_scoped.empty()) ? mca_scoped : mca_body;
+                auto sfile = cat(work, "/mca.s");
+                WriteFileMakingDirs(sfile, is_x86 ? cat(".intel_syntax noprefix\n.text\n# LLVM-MCA-BEGIN\n", use_body, "# LLVM-MCA-END\n")
+                                                  : cat(".text\n// LLVM-MCA-BEGIN\n", use_body, "// LLVM-MCA-END\n"));
+                vector<string> mcmd = { "llvm-mca" };
+                if (json_out) mcmd.push_back("--json");
+                if (!cpu.empty()) mcmd.push_back(cat("-mcpu=", cpu));
+                mcmd.push_back(sfile);
+                auto mres = RunProcess(mcmd);
+                if (!mres.started || mres.code != 0) {
+                    mca_err = cat("llvm-mca exited with code ", mres.code);
+                    if (!json_out) fprintf(stderr, "warning: llvm-mca exited with code %d\n%s", mres.code, mres.output.c_str());
+                } else {
+                    mca_ok = true;
+                    if (!json_out) {
+                        printf("\n; ==== llvm-mca ====\n%s", mres.output.c_str());
+                    } else {
+                        size_t jb = mres.output.find('{');
+                        if (jb != string::npos) {
+                            string_view msv(mres.output.data() + jb, mres.output.size() - jb);
+                            double dv = 0.0;
+                            if (parse_mca_num(msv, "\"IPC\"", dv)) mca_ipc = dv;
+                            if (parse_mca_num(msv, "\"BlockRThroughput\"", dv)) mca_rthroughput = dv;
+                            if (parse_mca_num(msv, "\"uOpsPerCycle\"", dv)) mca_uops_per_cycle = dv;
+                            if (parse_mca_num(msv, "\"TotalCycles\"", dv)) mca_total_cycles = (int)dv;
+                            if (parse_mca_num(msv, "\"TotaluOps\"", dv)) mca_total_uops = (int)dv;
+                        }
+                    }
+                }
             }
         }
+    }
+    if (json_out) {
+        // CP-213: Structured `gfork.asm_mca.v1` JSON output for `tools/tune.goose` & `tools/sympathy.goose`.
+        printf("{\"schema\":\"gfork.asm_mca.v1\",\"file\":%s,\"cpu\":%s,\"disasm\":%s,\"symbols\":[",
+               JsonQ(file).c_str(), JsonQ(cpu.empty() ? "native" : cpu).c_str(), JsonQ(disasm).c_str());
+        for (size_t i = 0; i < matched_syms.size(); i++)
+            printf("%s%s", i ? "," : "", JsonQ(matched_syms[i]).c_str());
+        printf("],\"insns\":%zu,\"code_bytes\":%llu,\"dsb_safe\":%s,\"simd\":%zu,\"cmov\":%zu,\"stack_mem\":%zu,\"traps\":%zu,"
+               "\"mca_requested\":%s,\"mca_available\":%s,\"mca_ok\":%s,\"mca_scoped\":%s,"
+               "\"ipc\":%.4f,\"block_rthroughput\":%.4f,\"uops_per_cycle\":%.4f,\"total_cycles\":%d,\"total_uops\":%d",
+               total_insns, (unsigned long long)code_bytes, code_bytes <= 4096 ? "true" : "false",
+               simd_ops, cmov_ops, stack_ops, trap_calls,
+               use_mca ? "true" : "false", mca_available ? "true" : "false", mca_ok ? "true" : "false",
+               (mca_has_region && !mca_scoped.empty()) ? "true" : "false",
+               mca_ipc, mca_rthroughput, mca_uops_per_cycle, mca_total_cycles, mca_total_uops);
+        if (!mca_err.empty()) printf(",\"mca_error\":%s", JsonQ(mca_err).c_str());
+        if (!ct_mode.empty())
+            printf(",\"ct_mode\":%s,\"ct_pass\":%s,\"ct_violations\":%zu",
+                   JsonQ(ct_mode).c_str(), ct_violations.empty() ? "true" : "false", ct_violations.size());
+        printf("}\n");
+        if (!ct_mode.empty() && !ct_violations.empty()) return 1;
     }
     return 0;
 }
@@ -5160,7 +5246,7 @@ int Main(int argc, char **argv) {
             vector<UnslopSpanEdit> extra_edits;
             if (had_zero_errors) {
                 ast.SnapshotPreOptFnHashes(true);
-                UnslopConfig fcfg { unslop_fn, 0, 0, unslop_diff_base, "text", false, false, "proven" };
+                UnslopConfig fcfg { unslop_fn, 0, 0, unslop_diff_base, "text", false, false, "fix" };
                 auto urep = RunUnslopPreOpt(ast, *fix_purity, fcfg, library);
                 extra_edits = CollectUnslopSpanEdits(ast, urep);
             }

@@ -923,7 +923,8 @@ trusted fn upload_async<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>,
         return p
     }
     if buf.backend == Backend.Vulkan {
-        assert(vk_rt::upload_bytes(ctx.ctx, buf.dptr, 0, raw) == 0)
+        // CP-147a: Non-blocking DMA submit onto dedicated `VK_QUEUE_TRANSFER_BIT` queue when available!
+        assert(vk_rt::upload_bytes_async(ctx.ctx, buf.dptr, 0, raw) == 0)
         let p = PendingUpload<T> {
             ctx: buf.ctx, dptr: buf.dptr, len: buf.len, bytes: buf.bytes,
             staging: 0, event: 0, shared: buf.shared, emu_id: -1, backend: Backend.Vulkan,
@@ -983,10 +984,53 @@ trusted fn await_upload<T>(p: linear PendingUpload<T>) -> linear GpuBuf<T>, Sync
         cuda_rt::event_destroy(p.event)
         cuda_rt::staging_free(p.staging)
         assert(rc == 0)
+    } else if p.backend == Backend.Vulkan {
+        if p.ctx != 0 { assert(vk_rt::xfer_sync(p.ctx) == 0) }
     }
     let buf = GpuBuf<T> { ctx: p.ctx, dptr: p.dptr, len: p.len, bytes: p.bytes, shared: p.shared, emu_id: p.emu_id, backend: p.backend }
     let _ .= p
     return buf, Synced {}
+}
+
+// Stage 44D (`CP-147a` + `CP-154b`): Vulkan capability queries & CUDA P2P / transfer-stream helpers.
+fn has_atomic_int64(ctx: const DeviceContext&) -> bool {
+    if ctx.backend == Backend.Cuda { return true }
+    if ctx.backend == Backend.Vulkan { return vk_rt::ctx_has_atomic_int64(ctx.ctx) != 0 }
+    return true
+}
+
+fn has_transfer_queue(ctx: const DeviceContext&) -> bool {
+    if ctx.backend == Backend.Cuda { return true }
+    if ctx.backend == Backend.Vulkan { return vk_rt::ctx_has_transfer_queue(ctx.ctx) != 0 }
+    return false
+}
+
+fn can_access_peer(a: const DeviceContext&, b: const DeviceContext&) -> bool {
+    if a.backend != Backend.Cuda || b.backend != Backend.Cuda { return false }
+    if a.dev == b.dev { return true }
+    return cuda_rt::can_access_peer(a.dev, b.dev) != 0
+}
+
+trusted fn enable_peer_access(src: const DeviceContext&, dst: const DeviceContext&) -> bool {
+    if !can_access_peer(src, dst) { return false }
+    if src.dev == dst.dev { return true }
+    if cuda_rt::ctx_bind(src.ctx) != 0 { return false }
+    return cuda_rt::enable_peer_access(dst.ctx) == 0
+}
+
+trusted fn peer_copy_sync<T>(dst_ctx: const DeviceContext&, dst: const GpuBuf<T>&,
+                             src_ctx: const DeviceContext&, src: const GpuBuf<T>&) -> bool {
+    if dst.bytes != src.bytes || dst.bytes <= 0 { return false }
+    if dst_ctx.backend != Backend.Cuda || src_ctx.backend != Backend.Cuda { return false }
+    if dst.backend != Backend.Cuda || src.backend != Backend.Cuda { return false }
+    if dst.ctx != dst_ctx.ctx || src.ctx != src_ctx.ctx || dst.dptr == 0 || src.dptr == 0 { return false }
+    if cuda_rt::ctx_bind(dst_ctx.ctx) != 0 { return false }
+    if dst_ctx.dev == src_ctx.dev {
+        if cuda_rt::dtod_async(dst.dptr, src.dptr, dst.bytes, dst_ctx.stream) != 0 { return false }
+        return cuda_rt::stream_sync(dst_ctx.stream) == 0
+    }
+    if cuda_rt::peer_copy_async(dst.dptr, dst_ctx.ctx, src.dptr, src_ctx.ctx, dst.bytes, dst_ctx.stream) != 0 { return false }
+    return cuda_rt::stream_sync(dst_ctx.stream) == 0
 }
 
 trusted fn await_download<T>(p: linear PendingDownload<T>) -> linear GpuBuf<T>, T[>..], Synced {

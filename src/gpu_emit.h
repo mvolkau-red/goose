@@ -2963,7 +2963,8 @@ inline string BuildGpuBundleMeta(FnSpec *fn, bool is_reduce) {
 }
 
 inline string PackGpuBundle(const string &ptx, const string &gshd, const string &meta,
-                            int bx, int by, int bz, bool is_reduce, uint8_t param_count, bool pure_elem = false) {
+                            int bx, int by, int bz, bool is_reduce, uint8_t param_count,
+                            bool pure_elem = false) {
     auto push_u16 = [](string &s, uint16_t v) {
         s.push_back((char)(v & 0xff)); s.push_back((char)((v >> 8) & 0xff));
     };
@@ -2977,7 +2978,8 @@ inline string PackGpuBundle(const string &ptx, const string &gshd, const string 
     uint32_t ptx_len = (uint32_t)ptx.size();
     uint32_t gshd_off = (ptx_off + ptx_len + 3u) & ~3u;
     uint32_t gshd_len = (uint32_t)gshd.size();
-    uint8_t flags = (is_reduce ? 1u : 0u) | (ptx_len ? 2u : 0u) | (gshd_len ? 4u : 0u) | (pure_elem ? 8u : 0u);
+    uint8_t flags = (is_reduce ? 1u : 0u) | (ptx_len ? 2u : 0u) | (gshd_len ? 4u : 0u) |
+                    (pure_elem ? 8u : 0u);
     string b;
     b.reserve(gshd_off + gshd_len);
     b.append("GBDL", 4);

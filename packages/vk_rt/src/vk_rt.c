@@ -139,10 +139,15 @@ typedef void (VK_CALL *PFN_vkVoidFunction)(void);
 #define VK_STYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT  1000178000u
 #define VK_STYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT   1000178001u
 #define VK_STYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT 1000178002u
+#define VK_STYPE_PHYSICAL_DEVICE_FEATURES_2           1000059000u
 #define VK_STYPE_PHYSICAL_DEVICE_PROPERTIES_2         1000059001u
+#define VK_STYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES 1000180000u
 #define VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT              0x00000080u
 
+#define VK_QUEUE_GRAPHICS_BIT           0x00000001u
 #define VK_QUEUE_COMPUTE_BIT            0x00000002u
+#define VK_QUEUE_TRANSFER_BIT           0x00000004u
+#define VK_SHARING_MODE_CONCURRENT      1u
 #define VK_MEM_DEVICE_LOCAL_BIT         0x00000001u
 #define VK_MEM_HOST_VISIBLE_BIT         0x00000002u
 #define VK_MEM_HOST_COHERENT_BIT        0x00000004u
@@ -242,6 +247,24 @@ typedef struct {
     VkPhysicalDeviceSparseProperties sparseProperties;
 } VkPhysicalDeviceProperties;
 
+typedef struct { uint32_t sType; void *pNext; VkBool32 shaderBufferInt64Atomics; VkBool32 shaderSharedInt64Atomics; } VkPhysicalDeviceShaderAtomicInt64Features;
+typedef struct {
+    VkBool32 robustBufferAccess, fullDrawIndexUint32, imageCubeArray, independentBlend;
+    VkBool32 geometryShader, tessellationShader, sampleRateShading, dualSrcBlend;
+    VkBool32 logicOp, multiDrawIndirect, drawIndirectFirstInstance, depthClamp;
+    VkBool32 depthBiasClamp, fillModeNonSolid, depthBounds, wideLines;
+    VkBool32 largePoints, alphaToOne, multiViewport, samplerAnisotropy;
+    VkBool32 textureCompressionETC2, textureCompressionASTC_LDR, textureCompressionBC, occlusionQueryPrecise;
+    VkBool32 pipelineStatisticsQuery, vertexPipelineStoresAndAtomics, fragmentStoresAndAtomics, shaderTessellationAndGeometryPointSize;
+    VkBool32 shaderImageGatherExtended, shaderStorageImageExtendedFormats, shaderStorageImageMultisample, shaderStorageImageReadWithoutFormat;
+    VkBool32 shaderStorageImageWriteWithoutFormat, shaderUniformBufferArrayDynamicIndexing, shaderSampledImageArrayDynamicIndexing, shaderStorageBufferArrayDynamicIndexing;
+    VkBool32 shaderStorageImageArrayDynamicIndexing, shaderClipDistance, shaderCullDistance, shaderFloat64;
+    VkBool32 shaderInt64, shaderInt16, shaderResourceResidency, shaderResourceMinLod;
+    VkBool32 sparseBinding, sparseResidencyBuffer, sparseResidencyImage2D, sparseResidencyImage3D;
+    VkBool32 sparseResidency2Samples, sparseResidency4Samples, sparseResidency8Samples, sparseResidency16Samples;
+    VkBool32 sparseResidencyAliased, variableMultisampleRate, inheritedQueries;
+} VkPhysicalDeviceFeatures;
+typedef struct { uint32_t sType; void *pNext; VkPhysicalDeviceFeatures features; } VkPhysicalDeviceFeatures2;
 typedef struct { uint32_t sType; const void *pNext; VkFlags flags; uint32_t queueFamilyIndex; uint32_t queueCount; const float *pQueuePriorities; } VkDeviceQueueCreateInfo;
 typedef struct { uint32_t sType; const void *pNext; VkFlags flags; uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo *pQueueCreateInfos; uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames; uint32_t enabledExtensionCount; const char *const *ppEnabledExtensionNames; const void *pEnabledFeatures; } VkDeviceCreateInfo;
 typedef struct { uint32_t sType; const void *pNext; VkFlags flags; VkDeviceSize size; VkFlags usage; uint32_t sharingMode; uint32_t queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices; } VkBufferCreateInfo;
@@ -282,6 +305,7 @@ typedef VkResult (VK_CALL *PFN_vkCreateInstance)(const VkInstanceCreateInfo *, c
 typedef VkResult (VK_CALL *PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
 typedef void (VK_CALL *PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
 typedef void (VK_CALL *PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+typedef void (VK_CALL *PFN_vkGetPhysicalDeviceFeatures2)(VkPhysicalDevice, VkPhysicalDeviceFeatures2 *);
 typedef void (VK_CALL *PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
 typedef void (VK_CALL *PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
 typedef VkResult (VK_CALL *PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
@@ -370,6 +394,7 @@ static PFN_vkCreateInstance g_vkCreateInstance;
 static PFN_vkEnumeratePhysicalDevices g_vkEnumPhysicalDevices;
 static PFN_vkGetPhysicalDeviceProperties g_vkGetPhysicalDeviceProperties;
 static PFN_vkGetPhysicalDeviceProperties2 g_vkGetPhysicalDeviceProperties2;
+static PFN_vkGetPhysicalDeviceFeatures2 g_vkGetPhysicalDeviceFeatures2;
 static PFN_vkGetPhysicalDeviceMemoryProperties g_vkGetPhysicalDeviceMemoryProperties;
 static PFN_vkGetPhysicalDeviceQueueFamilyProperties g_vkGetPhysicalDeviceQueueFamilyProperties;
 static PFN_vkCreateDevice g_vkCreateDevice;
@@ -430,6 +455,8 @@ static int gvk_find_mem(const VkPhysicalDeviceMemoryProperties *mp, uint32_t typ
     return coh_fb >= 0 ? coh_fb : fallback;
 }
 
+static int g_vk_inst_vk11 = 0;
+
 static void gvk_init_impl(void) {
 #ifdef _WIN32
     g_vk_lib = vk_dl_open("vulkan-1.dll");
@@ -485,7 +512,10 @@ static void gvk_init_impl(void) {
     }
 
     VkResult r = g_vkCreateInstance(&ici, NULL, &g_vk_inst);
-    if (r != VK_SUCCESS) {
+    if (r == VK_SUCCESS) {
+        g_vk_inst_vk11 = 1;
+    } else {
+        g_vk_inst_vk11 = 0;
         app.apiVersion = VK_MAKE_API_VERSION(0, 1, 0, 0);
         r = g_vkCreateInstance(&ici, NULL, &g_vk_inst);
     }
@@ -497,6 +527,9 @@ static void gvk_init_impl(void) {
     g_vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceProperties2");
     if (!g_vkGetPhysicalDeviceProperties2)
         g_vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceProperties2KHR");
+    g_vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceFeatures2");
+    if (!g_vkGetPhysicalDeviceFeatures2)
+        g_vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceFeatures2KHR");
     g_vkGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceMemoryProperties");
     g_vkGetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)g_vkGetInstanceProcAddr(g_vk_inst, "vkGetPhysicalDeviceQueueFamilyProperties");
     g_vkCreateDevice = (PFN_vkCreateDevice)g_vkGetInstanceProcAddr(g_vk_inst, "vkCreateDevice");
@@ -602,6 +635,7 @@ typedef struct VkPassObj {
 
 typedef struct VkRetiredOneshot {
     VkCommandBuffer cmd;
+    VkCommandPool pool;
     VkFence fence;
     VkBufObj *detached_stage;
     struct VkRetiredOneshot *next;
@@ -611,6 +645,9 @@ struct VkCtxObj {
     int dev_idx;
     int tier;
     uint32_t qfam;
+    uint32_t xfer_qfam;
+    int has_dedicated_xfer;
+    int has_atomic_int64;
     uint32_t ts_bits;
     float ts_period;
     uint64_t min_ubo_align;
@@ -628,6 +665,12 @@ struct VkCtxObj {
     VkDevice dev;
     VkQueue queue;
     VkCommandPool cpool;
+    VkQueue xfer_queue;
+    VkCommandPool xfer_cpool;
+    VkFence xfer_fence;
+    VkCommandBuffer xfer_cmd;
+    int xfer_inflight;
+    int xfer_dirty;
     VkPipelineCache pcache;
     VkPhysicalDeviceMemoryProperties mprops;
     /* Reusable staging buffer (bounded 64 MiB cap) for Discrete transfers (guarded by mu). */
@@ -800,6 +843,12 @@ static VkBufObj *gvk_alloc_buf_ex(VkCtxObj *c, uint64_t nbytes, VkFlags usage,
     bci.sType = VK_STYPE_BUFFER_CREATE_INFO;
     bci.size = nbytes;
     bci.usage = usage;
+    uint32_t fams[2] = { c->qfam, c->xfer_qfam };
+    if (c->has_dedicated_xfer && c->xfer_qfam != c->qfam) {
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices = fams;
+    }
     VkBuffer buf = 0;
     VkResult r = c->CreateBuffer(c->dev, &bci, NULL, &buf);
     if (r != VK_SUCCESS) { gvk_set_res("vkCreateBuffer", r); return NULL; }
@@ -853,6 +902,8 @@ static void gvk_destroy_buf_hw(VkBufObj *o) {
     free(o);
 }
 
+static int32_t gvk_xfer_sync_locked(VkCtxObj *c);
+
 static void gvk_free_buf(VkBufObj *o) {
     if (!o) return;
     VkCtxObj *c = o->ctx;
@@ -860,6 +911,7 @@ static void gvk_free_buf(VkBufObj *o) {
     if (c && !was_internal) {
         int defer_retire = 0;
         gvk_ctx_lock(c);
+        if (c->xfer_inflight) (void)gvk_xfer_sync_locked(c);
         if (c->has_timed_out) {
             o->next_retired = c->retired_bufs;
             c->retired_bufs = o;
@@ -1009,27 +1061,45 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
     if (qcnt > 32) qcnt = 32;
     VkQueueFamilyProperties qps[32];
     g_vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qcnt, qps);
-    int qfam = -1;
+    int qfam = -1, xfer_qfam = -1;
     for (uint32_t i = 0; i < qcnt; i++) {
         if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
             /* Prefer dedicated compute queue if present, otherwise first compute-capable. */
-            if (!(qps[i].queueFlags & 1u)) { qfam = (int)i; break; }
+            if (!(qps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { qfam = (int)i; break; }
             if (qfam < 0) qfam = (int)i;
         }
     }
     if (qfam < 0) { gvk_set_err("no compute queue family"); return 0; }
+    for (uint32_t i = 0; i < qcnt; i++) {
+        if ((int)i != qfam && (qps[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+            !(qps[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+            xfer_qfam = (int)i;
+            break;
+        }
+    }
+    int has_dedicated_xfer = (xfer_qfam >= 0);
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci; memset(&qci, 0, sizeof(qci));
-    qci.sType = VK_STYPE_DEVICE_QUEUE_CREATE_INFO;
-    qci.queueFamilyIndex = (uint32_t)qfam;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qcis[2];
+    memset(qcis, 0, sizeof(qcis));
+    qcis[0].sType = VK_STYPE_DEVICE_QUEUE_CREATE_INFO;
+    qcis[0].queueFamilyIndex = (uint32_t)qfam;
+    qcis[0].queueCount = 1;
+    qcis[0].pQueuePriorities = &prio;
+    uint32_t qci_cnt = 1;
+    if (has_dedicated_xfer) {
+        qcis[1].sType = VK_STYPE_DEVICE_QUEUE_CREATE_INFO;
+        qcis[1].queueFamilyIndex = (uint32_t)xfer_qfam;
+        qcis[1].queueCount = 1;
+        qcis[1].pQueuePriorities = &prio;
+        qci_cnt = 2;
+    }
 
-    /* Probe device extensions: mandatory VK_KHR_portability_subset (MoltenVK) + optional VK_EXT_external_memory_host (Vulkan 1.1+). */
-    const char *dev_exts[2];
+    /* Probe device extensions: VK_KHR_portability_subset, VK_EXT_external_memory_host, VK_KHR_shader_atomic_int64. */
+    const char *dev_exts[4];
     uint32_t dev_ext_cnt = 0;
     int has_ext_host_mem = 0;
+    int has_atomic_int64 = 0;
     uint64_t min_host_align = 0;
     int is_vk11 = (g_vk_props[dev_idx].apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0));
     if (g_vkEnumDevExts) {
@@ -1038,7 +1108,7 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
             VkExtensionProperties *ep = (VkExtensionProperties *)malloc(sizeof(VkExtensionProperties) * ec);
             if (ep) {
                 if (g_vkEnumDevExts(pdev, NULL, &ec, ep) == VK_SUCCESS) {
-                    for (uint32_t i = 0; i < ec; i++) {
+                    for (uint32_t i = 0; i < ec && dev_ext_cnt < 4; i++) {
                         if (strcmp(ep[i].extensionName, "VK_KHR_portability_subset") == 0) {
                             dev_exts[dev_ext_cnt++] = "VK_KHR_portability_subset";
                         } else if (is_vk11 && g_vkGetPhysicalDeviceProperties2 &&
@@ -1057,8 +1127,21 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
                                 has_ext_host_mem = 1;
                                 min_host_align = eh.minImportedHostPointerAlignment;
                             }
+                        } else if (g_vk_inst_vk11 && is_vk11 && g_vkGetPhysicalDeviceFeatures2 && !has_atomic_int64 &&
+                                   strcmp(ep[i].extensionName, "VK_KHR_shader_atomic_int64") == 0) {
+                            VkPhysicalDeviceShaderAtomicInt64Features sa64;
+                            memset(&sa64, 0, sizeof(sa64));
+                            sa64.sType = VK_STYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+                            VkPhysicalDeviceFeatures2 f2;
+                            memset(&f2, 0, sizeof(f2));
+                            f2.sType = VK_STYPE_PHYSICAL_DEVICE_FEATURES_2;
+                            f2.pNext = &sa64;
+                            g_vkGetPhysicalDeviceFeatures2(pdev, &f2);
+                            if (f2.features.shaderInt64 && sa64.shaderBufferInt64Atomics) {
+                                dev_exts[dev_ext_cnt++] = "VK_KHR_shader_atomic_int64";
+                                has_atomic_int64 = 1;
+                            }
                         }
-                        if (dev_ext_cnt == 2) break;
                     }
                 }
                 free(ep);
@@ -1066,10 +1149,21 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
         }
     }
 
+    VkPhysicalDeviceFeatures en_feats;
+    memset(&en_feats, 0, sizeof(en_feats));
+    VkPhysicalDeviceShaderAtomicInt64Features sa64_en;
+    memset(&sa64_en, 0, sizeof(sa64_en));
     VkDeviceCreateInfo dci; memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STYPE_DEVICE_CREATE_INFO;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = qci_cnt;
+    dci.pQueueCreateInfos = qcis;
+    if (has_atomic_int64) {
+        en_feats.shaderInt64 = 1;
+        sa64_en.sType = VK_STYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+        sa64_en.shaderBufferInt64Atomics = 1;
+        dci.pEnabledFeatures = &en_feats;
+        dci.pNext = &sa64_en;
+    }
     if (dev_ext_cnt > 0) {
         dci.enabledExtensionCount = dev_ext_cnt;
         dci.ppEnabledExtensionNames = dev_exts;
@@ -1093,6 +1187,9 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
     c->dev_idx = dev_idx;
     c->tier = g_vk_tier[dev_idx];
     c->qfam = (uint32_t)qfam;
+    c->xfer_qfam = has_dedicated_xfer ? (uint32_t)xfer_qfam : (uint32_t)qfam;
+    c->has_dedicated_xfer = has_dedicated_xfer;
+    c->has_atomic_int64 = has_atomic_int64;
     c->ts_bits = qps[qfam].timestampValidBits;
     c->ts_period = g_vk_props[dev_idx].limits.timestampPeriod;
     c->min_ubo_align = g_vk_props[dev_idx].limits.minUniformBufferOffsetAlignment;
@@ -1111,6 +1208,8 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
         return 0;
     }
     c->GetDeviceQueue(c->dev, c->qfam, 0, &c->queue);
+    if (c->has_dedicated_xfer) c->GetDeviceQueue(c->dev, c->xfer_qfam, 0, &c->xfer_queue);
+    else c->xfer_queue = c->queue;
 
     VkCommandPoolCreateInfo cpci; memset(&cpci, 0, sizeof(cpci));
     cpci.sType = VK_STYPE_COMMAND_POOL_CREATE_INFO;
@@ -1126,6 +1225,21 @@ uint64_t goose_vk_ctx_open(int32_t dev_idx) {
         gvk_set_res("vkCreateCommandPool", r);
         return 0;
     }
+    if (c->has_dedicated_xfer) {
+        VkCommandPoolCreateInfo xcpci; memset(&xcpci, 0, sizeof(xcpci));
+        xcpci.sType = VK_STYPE_COMMAND_POOL_CREATE_INFO;
+        xcpci.flags = VK_CMD_POOL_RESET_BIT;
+        xcpci.queueFamilyIndex = c->xfer_qfam;
+        if (c->CreateCommandPool(c->dev, &xcpci, NULL, &c->xfer_cpool) != VK_SUCCESS) {
+            c->has_dedicated_xfer = 0;
+            c->xfer_qfam = c->qfam;
+            c->xfer_queue = c->queue;
+            c->xfer_cpool = 0;
+        }
+    }
+    VkFenceCreateInfo xfci; memset(&xfci, 0, sizeof(xfci));
+    xfci.sType = VK_STYPE_FENCE_CREATE_INFO;
+    (void)c->CreateFence(c->dev, &xfci, NULL, &c->xfer_fence);
     VkPipelineCacheCreateInfo pcci; memset(&pcci, 0, sizeof(pcci));
     pcci.sType = VK_STYPE_PIPELINE_CACHE_CREATE_INFO;
     (void)c->CreatePipelineCache(c->dev, &pcci, NULL, &c->pcache);
@@ -1154,7 +1268,7 @@ static void gvk_ctx_destroy_now(VkCtxObj *c) {
             VkRetiredOneshot *ro = c->retired_oneshots;
             c->retired_oneshots = ro->next;
             if (ro->fence) c->DestroyFence(c->dev, ro->fence, NULL);
-            if (ro->cmd) c->FreeCommandBuffers(c->dev, c->cpool, 1, &ro->cmd);
+            if (ro->cmd) c->FreeCommandBuffers(c->dev, ro->pool ? ro->pool : c->cpool, 1, &ro->cmd);
             if (ro->detached_stage) gvk_destroy_buf_hw(ro->detached_stage);
             free(ro);
         }
@@ -1168,6 +1282,13 @@ static void gvk_ctx_destroy_now(VkCtxObj *c) {
             c->retired_bufs = rb->next_retired;
             gvk_destroy_buf_hw(rb);
         }
+        if (c->xfer_cmd) {
+            VkCommandPool xp = c->xfer_cpool ? c->xfer_cpool : c->cpool;
+            c->FreeCommandBuffers(c->dev, xp, 1, &c->xfer_cmd);
+            c->xfer_cmd = NULL;
+        }
+        if (c->xfer_fence) { c->DestroyFence(c->dev, c->xfer_fence, NULL); c->xfer_fence = 0; }
+        if (c->xfer_cpool) { c->DestroyCommandPool(c->dev, c->xfer_cpool, NULL); c->xfer_cpool = 0; }
         if (c->stage) { gvk_destroy_buf_hw(c->stage); c->stage = NULL; }
         if (c->pcache) { c->DestroyPipelineCache(c->dev, c->pcache, NULL); c->pcache = 0; }
         if (c->cpool) { c->DestroyCommandPool(c->dev, c->cpool, NULL); c->cpool = 0; }
@@ -1214,6 +1335,7 @@ int32_t goose_vk_ctx_sync(uint64_t ctx_h) {
     VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
     if (!c || !c->queue) return -1;
     gvk_ctx_lock(c);
+    if (c->xfer_inflight && gvk_xfer_sync_locked(c) != 0) { gvk_ctx_unlock(c); return -1; }
     VkResult r = c->QueueWaitIdle(c->queue);
     gvk_ctx_unlock(c);
     if (r != VK_SUCCESS) { gvk_set_res("vkQueueWaitIdle", r); return -1; }
@@ -1361,6 +1483,7 @@ int32_t goose_vk_memset_u32(uint64_t ctx_h, uint64_t buf_h, uint32_t val, int64_
         return goose_vk_host_flush(buf_h);
     }
     gvk_ctx_lock(c);
+    if (c->xfer_inflight && gvk_xfer_sync_locked(c) != 0) { gvk_ctx_unlock(c); return -1; }
     VkCommandBuffer cmd = gvk_begin_oneshot_locked(c);
     if (!cmd) { gvk_ctx_unlock(c); return -1; }
     c->CmdFillBuffer(cmd, b->buf, 0, nbytes, val);
@@ -1373,6 +1496,8 @@ int32_t goose_vk_memset_u32(uint64_t ctx_h, uint64_t buf_h, uint32_t val, int64_
     gvk_ctx_unlock(c);
     return rc;
 }
+
+static int32_t gvk_xfer_sync_locked(VkCtxObj *c);
 
 int32_t goose_vk_upload_bytes(uint64_t ctx_h, uint64_t buf_h, int64_t off, gvk_sl_cu8 src) {
     VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
@@ -1388,6 +1513,7 @@ int32_t goose_vk_upload_bytes(uint64_t ctx_h, uint64_t buf_h, int64_t off, gvk_s
     }
     uint64_t total = (uint64_t)src.len;
     gvk_ctx_lock(c);
+    if (c->xfer_inflight && gvk_xfer_sync_locked(c) != 0) { gvk_ctx_unlock(c); return -1; }
     VkBufObj *st = gvk_ensure_stage_locked(c, total);
     if (!st) { gvk_ctx_unlock(c); return -1; }
     uint64_t done = 0;
@@ -1412,6 +1538,122 @@ int32_t goose_vk_upload_bytes(uint64_t ctx_h, uint64_t buf_h, int64_t off, gvk_s
     return 0;
 }
 
+int32_t goose_vk_ctx_has_atomic_int64(uint64_t ctx_h) {
+    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
+    return (c && c->has_atomic_int64) ? 1 : 0;
+}
+
+int32_t goose_vk_ctx_has_transfer_queue(uint64_t ctx_h) {
+    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
+    return (c && c->has_dedicated_xfer) ? 1 : 0;
+}
+
+static int32_t gvk_xfer_sync_locked(VkCtxObj *c) {
+    if (!c || !c->xfer_inflight) return 0;
+    VkResult r = c->WaitForFences(c->dev, 1, &c->xfer_fence, 1, gvk_load_timeout_ns());
+    c->xfer_inflight = 0;
+    VkCommandPool xp = c->xfer_cpool ? c->xfer_cpool : c->cpool;
+    if (r == VK_SUCCESS) {
+        (void)c->ResetFences(c->dev, 1, &c->xfer_fence);
+        if (c->xfer_cmd) { c->FreeCommandBuffers(c->dev, xp, 1, &c->xfer_cmd); c->xfer_cmd = NULL; }
+        return 0;
+    }
+    /* Timeout or DeviceLost: retire cmd, fence, and stage so nothing is reused or destroyed mid-DMA. */
+    c->has_timed_out = 1;
+    VkRetiredOneshot *ro = (VkRetiredOneshot *)calloc(1, sizeof(VkRetiredOneshot));
+    if (ro) {
+        ro->cmd = c->xfer_cmd;
+        ro->pool = xp;
+        ro->fence = c->xfer_fence;
+        ro->detached_stage = c->stage;
+        ro->next = c->retired_oneshots;
+        c->retired_oneshots = ro;
+    }
+    c->xfer_cmd = NULL;
+    c->xfer_fence = 0;
+    c->stage = NULL;
+    gvk_set_res("vkWaitForFences(xfer)", r);
+    return -1;
+}
+
+int32_t goose_vk_xfer_sync(uint64_t ctx_h) {
+    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
+    if (!c) return -1;
+    gvk_ctx_lock(c);
+    int32_t rc = gvk_xfer_sync_locked(c);
+    gvk_ctx_unlock(c);
+    return rc;
+}
+
+int32_t goose_vk_upload_bytes_async(uint64_t ctx_h, uint64_t buf_h, int64_t off, gvk_sl_cu8 src) {
+    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
+    VkBufObj *b = (VkBufObj *)(uintptr_t)buf_h;
+    if (!c || !b || b->ctx != c || off < 0 || src.len < 0) return -1;
+    if (src.len == 0) return 0;
+    if (!src.data || (uint64_t)off > b->size || (uint64_t)src.len > b->size - (uint64_t)off) return -1;
+    if (b->mapped) {
+        gvk_uma_sync_inflight(c);
+        memcpy((uint8_t *)b->mapped + off, src.data, (size_t)src.len);
+        return goose_vk_host_flush(buf_h);
+    }
+    if ((uint64_t)src.len > (64ULL << 20))
+        return goose_vk_upload_bytes(ctx_h, buf_h, off, src);
+    gvk_ctx_lock(c);
+    if (!c->xfer_fence || !c->xfer_queue) {
+        gvk_ctx_unlock(c);
+        return goose_vk_upload_bytes(ctx_h, buf_h, off, src);
+    }
+    if (gvk_xfer_sync_locked(c) != 0) { gvk_ctx_unlock(c); return -1; }
+    if (!c->xfer_fence) {
+        gvk_ctx_unlock(c);
+        return goose_vk_upload_bytes(ctx_h, buf_h, off, src);
+    }
+    VkBufObj *st = gvk_ensure_stage_locked(c, (uint64_t)src.len);
+    if (!st || st->size < (uint64_t)src.len) {
+        gvk_ctx_unlock(c);
+        return goose_vk_upload_bytes(ctx_h, buf_h, off, src);
+    }
+    memcpy(st->mapped, src.data, (size_t)src.len);
+    VkCommandPool xp = c->xfer_cpool ? c->xfer_cpool : c->cpool;
+    VkCommandBufferAllocateInfo ai; memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = xp;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd = NULL;
+    if (c->AllocateCommandBuffers(c->dev, &ai, &cmd) != VK_SUCCESS) { gvk_ctx_unlock(c); return -1; }
+    VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_CMD_BUF_ONE_TIME_SUBMIT_BIT;
+    if (c->BeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        c->FreeCommandBuffers(c->dev, xp, 1, &cmd);
+        gvk_ctx_unlock(c);
+        return -1;
+    }
+    VkBufferCopy reg = { 0, (uint64_t)off, (uint64_t)src.len };
+    c->CmdCopyBuffer(cmd, st->buf, b->buf, 1, &reg);
+    if (c->EndCommandBuffer(cmd) != VK_SUCCESS) {
+        c->FreeCommandBuffers(c->dev, xp, 1, &cmd);
+        gvk_ctx_unlock(c);
+        return -1;
+    }
+    VkSubmitInfo si; memset(&si, 0, sizeof(si));
+    si.sType = VK_STYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VkResult r = c->QueueSubmit(c->xfer_queue, 1, &si, c->xfer_fence);
+    if (r != VK_SUCCESS) {
+        c->FreeCommandBuffers(c->dev, xp, 1, &cmd);
+        gvk_ctx_unlock(c);
+        gvk_set_res("vkQueueSubmit(xfer)", r);
+        return -1;
+    }
+    c->xfer_cmd = cmd;
+    c->xfer_inflight = 1;
+    c->xfer_dirty = 1;
+    gvk_ctx_unlock(c);
+    return 0;
+}
+
 static int32_t gvk_download_raw(VkCtxObj *c, VkBufObj *b, int64_t off, void *dst, uint64_t nbytes) {
     if (!c || !b || b->ctx != c || off < 0) return -1;
     if (nbytes == 0) return 0;
@@ -1424,6 +1666,7 @@ static int32_t gvk_download_raw(VkCtxObj *c, VkBufObj *b, int64_t off, void *dst
         return 0;
     }
     gvk_ctx_lock(c);
+    if (c->xfer_inflight && gvk_xfer_sync_locked(c) != 0) { gvk_ctx_unlock(c); return -1; }
     VkBufObj *st = gvk_ensure_stage_locked(c, nbytes);
     if (!st) { gvk_ctx_unlock(c); return -1; }
     uint64_t done = 0;
@@ -1943,6 +2186,14 @@ int32_t goose_vk_pass_dispatch(uint64_t pass_h, uint64_t pipe_h,
         gvk_buf_add_list(p->read, &p->n_read, &p->haz_overflow, ((VkBufObj *)(uintptr_t)ro_bufs.data[i])->buf);
     for (uint32_t i = 0; i < k->num_rw; i++)
         gvk_buf_add_list(p->written, &p->n_written, &p->haz_overflow, ((VkBufObj *)(uintptr_t)rw_bufs.data[i])->buf);
+    if (c->xfer_dirty) {
+        VkMemoryBarrier xmb; memset(&xmb, 0, sizeof(xmb));
+        xmb.sType = VK_STYPE_MEMORY_BARRIER;
+        xmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        xmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        c->CmdPipelineBarrier(p->cmd, VK_STAGE_TRANSFER_BIT, VK_STAGE_COMPUTE_BIT, 0, 1, &xmb, 0, NULL, 0, NULL);
+        c->xfer_dirty = 0;
+    }
     c->CmdBindPipeline(p->cmd, VK_PIPELINE_BIND_COMPUTE, k->pipe);
     c->CmdBindDescriptorSets(p->cmd, VK_PIPELINE_BIND_COMPUTE, k->layout, 0, 3, sets, 0, NULL);
     c->CmdDispatch(p->cmd, gx, gy, gz);
@@ -1961,6 +2212,7 @@ int32_t goose_vk_pass_submit(uint64_t pass_h) {
     if (!p || p->submitted) return -1;
     VkCtxObj *c = p->ctx;
     gvk_ctx_lock(c);
+    if (c->xfer_inflight && gvk_xfer_sync_locked(c) != 0) { gvk_ctx_unlock(c); return -1; }
     if (!p->ended) {
         if (p->ndisp > 0) {
             /* Make GPU compute writes visible to subsequent UMA host reads after fence wait (Vulkan 1.1+). */
