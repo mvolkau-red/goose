@@ -362,7 +362,7 @@ tla-clean:
   1. **Built-in stdlib `.cfg` overrides (`Nat <- MyNat`, `Seq <- BoundedSeq`, `Int <- BoundedInt`)** currently fail (`front.goose:2745-2757`) because built-in modules are skipped from `rawdefs`. *Workaround:* bind a thin `EXTENDS` sidecar defining `MyNat == 0..3` or override user-defined constants/operators (`Op <- [Mod] Target`).
   2. **16 Built-in `CommunityModules` ops** (no JVM): `FiniteSetsExt` (`Max`, `Min`, `Sum`, `FoldSet`), `SequencesExt` (`Front`, `Last`, `Cons`, `Reverse`, `Range`, `ToSet`, `RemoveAt`, `InsertAt`, `FoldLeft`, `FoldRight`), `Functions` (`Restrict`, `IsInjective`). Other modules (`BagsExt`, `Graphs`, `Relations`, etc.) require pure-TLA+ `.tla` files on `TLA_LIBRARY` (Java overrides are unsupported).
   3. **Forced single-threaded fallback**: `engine.goose:1919` forces `workers = 0` whenever liveness/CTL/LTL/DTMC, `--por`, `--coverage`, or audit mode is active; `--exact` is disabled when `VIEW` or `SYMMETRY` is active.
-  4. **Current `goose tla` flag notes**: `goose tla check` supports `--adaptive`, `--gpu`, `--int32`, `--lib`, `--workers auto` (flipping bare `check` to default `CheckOpts.adaptive = true` is queued in **`Step 46-0`** [`CP-156`]); use `TLA_LIBRARY=...` for non-`check` verbs, pass `--format=dot|mermaid` on `goose tla graph`, and pass explicit `--trace a.jsonl --trace b.jsonl` (no glob expansion).
+  4. **Current `goose tla` flag notes**: `goose tla check` defaults `CheckOpts.adaptive = true` (`--no-adaptive` opt-out, shipped in **`Step 46-0`** `c532ee9f`), and supports `--gpu`, `--int32`, `--lib`, `--workers auto`; use `TLA_LIBRARY=...` for non-`check` verbs, pass `--format=dot|mermaid` on `goose tla graph`, and pass explicit `--trace a.jsonl --trace b.jsonl` (no glob expansion).
 
 ---
 
@@ -459,7 +459,7 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 
 ---
 
-## 5. Live TLA+ Capability Matrix (By Tier — `HEAD 5bd8bb7e`)
+## 5. Live TLA+ Capability Matrix (By Tier — `HEAD c532ee9f`)
 
 **Legend**: ✅ **Shipped & Verified** · ⚠️ **Partial / Bounded Subset** · ❌ **Not Supported / Fail-Closed** · 🚫 **Permanently Out-of-Scope (Killed)**
 
