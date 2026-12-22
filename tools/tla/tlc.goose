@@ -540,6 +540,9 @@ fn main() {
     var list_mutants_mode = false;
     var list_mutants_all_mode = false;
     var mutant_id: i64 = -1;
+    var load_sts_path: u8[>..] = [];
+    var probe_mutant_id: i64 = -1;
+    var partial_retain_var: u8[>..] = [];
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--trace" { trace_arg = a0 + 1; a0 += 2; continue; }
@@ -566,6 +569,31 @@ fn main() {
             let mid, ok = parse_int(av[a0 + 1]);
             if !ok || mid < 0 { print("--mutant-id takes a non-negative integer"); exit(2); }
             mutant_id = mid;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--save-sts" {
+            save_sts_path.clear();
+            save_sts_path.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--load-sts" {
+            load_sts_path.clear();
+            load_sts_path.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--probe-mutant" {
+            let pid_m, ok = parse_int(av[a0 + 1]);
+            if !ok || pid_m < 0 { print("--probe-mutant takes a non-negative integer"); exit(2); }
+            probe_mutant_id = pid_m;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--partial-retain-var" {
+            partial_retain_var.clear();
+            partial_retain_var.append(av[a0 + 1]);
             a0 += 2;
             continue;
         }
@@ -748,6 +776,46 @@ fn main() {
     if init_core_mode {
         run_init_core_json();
         return;
+    }
+    if probe_mutant_id >= 0 {
+        por_mode = false;
+        if load_sts_path.len > 0 {
+            if !load_sts_snapshot(load_sts_path[..]) {
+                eprint("error: failed to load tla_sts1 snapshot: ", load_sts_path);
+                exit(2);
+            }
+        } else {
+            suppress_pass_verdict = true;
+            output_format = 1;
+            exact_mode = true;
+            search(0);
+            suppress_pass_verdict = false;
+        }
+        run_probe_mutant_on_sts(probe_mutant_id);
+        return;
+    }
+    if load_sts_path.len > 0 {
+        // Soundness (CP-167): fail closed when action PROPERTIES, temporal/CTL/prob liveness, or post-fault
+        // reachability are active — snapshot scan checks state invariants & @sometimes only!
+        if props.len > 0 || live_need_graph() || track_post_fault {
+            eprint("error: --load-sts cannot skip BFS when PROPERTIES, temporal/CTL/prob, or @sometimes_after_fault are active");
+            exit(2);
+        }
+        if !load_sts_snapshot(load_sts_path[..]) {
+            eprint("error: failed to load tla_sts1 snapshot: ", load_sts_path);
+            exit(2);
+        }
+        t_parse = clock();
+        t_init = t_parse;
+        scan_invariants_from_snapshot();
+        return;
+    }
+    if partial_retain_var.len > 0 {
+        por_mode = false;
+        if !synthesize_and_apply_partial_retain(partial_retain_var[..]) {
+            eprint("mutant skipped: no primed assignment found for var ", partial_retain_var);
+            exit(2);
+        }
     }
     if mutant_id >= 0 {
         por_mode = false;

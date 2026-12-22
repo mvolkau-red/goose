@@ -4688,6 +4688,10 @@ int Main(int argc, char **argv) {
         contractsmutate = true;
         audit = true;
     }
+    // Stage 48A: Single-shot `goose build --verdict=full` compiles & embeds `.note.gfork.cert`
+    // directly after full verification passes (eliminating check-vs-build TOCTOU!).
+    bool build_with_cert = (verb == "build" && verdict && verdict_mode == "full");
+    if (build_with_cert) nocgen = false;
     if (audit && !verdict && verdict_format == "sarif") {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
         return 1;
@@ -5873,12 +5877,14 @@ int Main(int argc, char **argv) {
                 }
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
+        string build_cert_json;
         if (!noz3 || contracts_off || verdict) {
             auto t_z3 = chrono::steady_clock::now();
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs,
                                verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake, spec_lock_expected,
                                dump_smt_dir };
+            if (build_with_cert) zcfg.cert_json_out = &build_cert_json;
             if (deliver_full) {
                 zcfg.unslop_proven = urep.proven;
                 for (auto &uf : urep.findings) {
@@ -6012,8 +6018,10 @@ int Main(int argc, char **argv) {
         // so it goes in after them rather than up front.
         auto runtime_ext_text = RuntimeFileText("runtime_ext.h");
         auto stackcfg = StackConfigOf(cdefines);
+        if (build_with_cert) buildopts.cert_json = std::move(build_cert_json);
         bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
                          && !buildopts.staticlib && !buildopts.noshards && !buildopts.dryrun && !debuginfo
+                         && buildopts.cert_json.empty()
                          && !splitoption
                          && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
         bool slim_ext = jit && includes.empty() && outfile.empty() && !useshards;

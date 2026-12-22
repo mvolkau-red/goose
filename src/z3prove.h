@@ -7946,6 +7946,41 @@ struct ContractProver {
             int b_st = bce_sum ? bce_sum->sltotal : slicetotal;
             int b_bce_elided = bce_sum ? (bce_sum->idxelided + bce_sum->slelided + bce_sum->popelided + bce_sum->assertelided) : 0;
             const char *mode_s = cfg.verdict_mode.empty() ? "default" : cfg.verdict_mode.c_str();
+            for (auto &ct : ast.comptime_tcb) comptime_tcb_fns.push_back(ct.call);
+            auto norm_str_arr = [](vector<string> &v) {
+                std::sort(v.begin(), v.end());
+                v.erase(std::unique(v.begin(), v.end()), v.end());
+            };
+            norm_str_arr(assumed_extern_fns);
+            norm_str_arr(trusted_fns);
+            norm_str_arr(comptime_tcb_fns);
+            norm_str_arr(partial_recursive_fns);
+            // Stage 48A: Build canonical `gfork.cert.v1` JSON for single-shot `goose build --verdict=full`
+            // `.note.gfork.cert` / `.gfcert` embedding (64-zero `text_blake3` patched in-place post-link).
+            if (cfg.cert_json_out && pass) {
+                auto append_jarr = [](string &dst, const char *k, const vector<string> &v) {
+                    Append(dst, ",\"", k, "\":[");
+                    for (size_t idx = 0; idx < v.size(); idx++) {
+                        if (idx) dst.push_back(',');
+                        dst += JsonQ(v[idx]);
+                    }
+                    dst.push_back(']');
+                };
+                string cjson;
+                Append(cjson, "{\"schema\":\"gfork.cert.v1\",\"verdict\":\"PASS\",\"mode\":\"", mode_s,
+                       "\",\"text_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"",
+                       ",\"spec_lock_blake3\":\"", spec_lock_hex,
+                       "\",\"hardened_spec_lock_blake3\":\"", hardened_spec_lock_hex,
+                       "\",\"contracts_proved\":", proven, ",\"contracts_total\":", total,
+                       ",\"laws_proved\":", lawproven, ",\"bce_elided\":", b_bce_elided,
+                       ",\"surviving_traps\":", trap_total);
+                append_jarr(cjson, "assumed_extern_fns", assumed_extern_fns);
+                append_jarr(cjson, "trusted_fns", trusted_fns);
+                append_jarr(cjson, "comptime_tcb_fns", comptime_tcb_fns);
+                append_jarr(cjson, "partial_recursive_fns", partial_recursive_fns);
+                cjson.push_back('}');
+                *cfg.cert_json_out = std::move(cjson);
+            }
             if (cfg.verdict_format == "json") {
                 fprintf(cfg.msgs,
                         "{\"verdict\":\"%s\",\"mode\":\"%s\",\"spec_lock_blake3\":\"%s\",\"hardened_spec_lock_blake3\":\"%s\","
@@ -7987,10 +8022,7 @@ struct ContractProver {
                             JsonQ(file).c_str(), max(1, sf->line.line));
                 }
                 fprintf(cfg.msgs, "],");
-                for (auto &ct : ast.comptime_tcb) comptime_tcb_fns.push_back(ct.call);
-                auto emit_str_arr = [&](const char *k, vector<string> &v) {
-                    std::sort(v.begin(), v.end());
-                    v.erase(std::unique(v.begin(), v.end()), v.end());
+                auto emit_str_arr = [&](const char *k, const vector<string> &v) {
                     fprintf(cfg.msgs, "\"%s\":[", k);
                     for (size_t idx = 0; idx < v.size(); idx++)
                         fprintf(cfg.msgs, "%s%s", idx ? "," : "", JsonQ(v[idx]).c_str());

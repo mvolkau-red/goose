@@ -713,7 +713,7 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
         for (size_t i = 0; i < ni; i++) {
             if (results[i].tautology) continue;
             auto check_sub = [&](size_t j) -> bool {
-                if (j == i || j >= ni || results[j].tautology || !inv_sat[j]) return false;
+                if (j == i || j >= ni || results[j].tautology || !inv_sat[j] || !results[j].subsumed_by.empty()) return false;
                 Z3_solver_push(ctx, audit_slv);
                 Z3_solver_assert(ctx, audit_slv, inv0[j]);
                 Z3_solver_assert(ctx, audit_slv, Z3_mk_not(ctx, inv0[i]));
@@ -726,6 +726,40 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
             if (ni <= 16) {
                 for (size_t j = 0; j < ni; j++)
                     if (j != typeok_idx && check_sub(j)) break;
+            }
+            // CP-168b: Full-conjunction subsumption (detects `I_1 /\ I_2 => I_i` missed by pairwise checks).
+            if (results[i].subsumed_by.empty() && ni >= 3 && ni <= 16) {
+                vector<Z3_ast> others;
+                vector<size_t> oidx;
+                for (size_t j = 0; j < ni; j++) {
+                    if (j == i || results[j].tautology || !inv_sat[j] || !results[j].subsumed_by.empty()) continue;
+                    others.push_back(inv0[j]);
+                    oidx.push_back(j);
+                }
+                if (others.size() >= 2) {
+                    Z3_solver_push(ctx, audit_slv);
+                    for (auto a : others) Z3_solver_assert(ctx, audit_slv, a);
+                    bool conj_sat = (Z3_solver_check(ctx, audit_slv) == Z3_L_TRUE);
+                    if (conj_sat) {
+                        Z3_solver_assert(ctx, audit_slv, Z3_mk_not(ctx, inv0[i]));
+                        if (Z3_solver_check(ctx, audit_slv) == Z3_L_FALSE) {
+                            vector<Z3_ast> core_in = others;
+                            core_in.push_back(Z3_mk_not(ctx, inv0[i]));
+                            vector<unsigned> core_ids;
+                            Z3ExtractUnsatCore(ctx, rlimit, core_in, core_ids);
+                            string label;
+                            for (unsigned cid : core_ids) {
+                                if ((size_t)cid < oidx.size()) {
+                                    if (!label.empty()) label += "&";
+                                    label += invs[oidx[(size_t)cid]].name;
+                                }
+                            }
+                            if (label.empty()) label = "conjunction";
+                            results[i].subsumed_by = std::move(label);
+                        }
+                    }
+                    Z3_solver_pop(ctx, audit_slv, 1);
+                }
             }
         }
         Z3_solver_dec_ref(ctx, audit_slv);

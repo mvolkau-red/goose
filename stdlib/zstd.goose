@@ -322,10 +322,19 @@ struct FseEntry {
     base: u16 = 0,
 }
 
+// CP-169b: Fused 8-byte sequence FSE entry (eliminates 2 dependent LUT loads + symbol range checks per seq!).
+struct SeqFseEntry {
+    base_val:   u32 = 0, // LL_BASE[sym], ML_BASE[sym], or `1 << sym` (for OF)
+    fse_base:   u16 = 0,
+    extra_bits: u8  = 0, // LL_BITS[sym], ML_BITS[sym], or `sym` (for OF)
+    nb:         u8  = 0,
+}
+
 struct FseTable {
-    log:   i64           = 0,
-    ready: bool          = false,
-    table: FseEntry[512], // max sequence accuracy_log = 9 (512 entries)
+    log:   i64              = 0,
+    ready: bool             = false,
+    table: FseEntry[512],    // max sequence accuracy_log = 9 (512 entries)
+    seq:   SeqFseEntry[512], // fused 8B sequence LUT populated once per block in `load_seq_table`
 }
 
 fn fse_build(norm: const i16[:], max_sym: i64, log: i64, out: FseTable&) -> bool {
@@ -1058,25 +1067,53 @@ struct FrameState {
     lits_len: i64 = 0,
 }
 
+// Populates fused 8B `tab.seq` entries (`kind`: 0=LL, 1=ML, 2=OF) and validates `sym <= max_sym` once per block!
+fn fuse_seq_table(tab: FseTable&, kind: i64, max_sym: i64) -> bool {
+    let sz: i64 = 1 << (tab.log as! u64);
+    for i in 0..sz {
+        let e = tab.table[i];
+        let s = e.sym as i64;
+        if s > max_sym { return false; }
+        let bv: u32 = if kind == 0 {
+            LL_BASE[s] as! u32
+        } else if kind == 1 {
+            ML_BASE[s] as! u32
+        } else {
+            ((1 as u32) << (s as! u32))
+        };
+        let eb: u8 = if kind == 0 {
+            LL_BITS[s]
+        } else if kind == 1 {
+            ML_BITS[s]
+        } else {
+            e.sym
+        };
+        tab.seq[i] = SeqFseEntry { base_val: bv, fse_base: e.base, extra_bits: eb, nb: e.nb };
+    }
+    return true;
+}
+
 fn load_seq_table(src: const u8[:], p: i64&, mode: u8, predef: const FseEntry[:],
-                  def_log: i64, max_sym: i64, max_log: i64, tab: FseTable&) -> bool {
+                  def_log: i64, max_sym: i64, max_log: i64, kind: i64, tab: FseTable&) -> bool {
     if mode == 0 {
         for i in 0..predef.len { tab.table[i] = predef[i]; }
         tab.log = def_log;
-        tab.ready = true;
-        return true;
+        tab.ready = fuse_seq_table(tab, kind, max_sym);
+        return tab.ready;
     }
     if mode == 1 {
         if p >= src.len { return false; }
         fse_build_rle(src[p], tab);
         p += 1;
-        return true;
+        tab.ready = fuse_seq_table(tab, kind, max_sym);
+        return tab.ready;
     }
     if mode == 2 {
         let used = fse_read_table(src[p..], max_sym, max_log, tab);
         if used < 0 { return false; }
         p += used;
-        return true;
+        tab.ready = fuse_seq_table(tab, kind, max_sym);
+        return tab.ready;
     }
     return tab.ready;
 }
@@ -1228,9 +1265,9 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
     let of_mode = (modes >> 4) & 3;
     let ml_mode = (modes >> 2) & 3;
 
-    if !load_seq_table(blk, p, ll_mode, PREDEF_LL_DEC[..], 6, 35, 9, fs.ll_fse) { return false; }
-    if !load_seq_table(blk, p, of_mode, PREDEF_OF_DEC[..], 5, 31, 8, fs.of_fse) { return false; }
-    if !load_seq_table(blk, p, ml_mode, PREDEF_ML_DEC[..], 6, 52, 9, fs.ml_fse) { return false; }
+    if !load_seq_table(blk, p, ll_mode, PREDEF_LL_DEC[..], 6, 35, 9, 0, fs.ll_fse) { return false; }
+    if !load_seq_table(blk, p, of_mode, PREDEF_OF_DEC[..], 5, 31, 8, 2, fs.of_fse) { return false; }
+    if !load_seq_table(blk, p, ml_mode, PREDEF_ML_DEC[..], 6, 52, 9, 1, fs.ml_fse) { return false; }
 
     var rb, ok_rb = rev_init(blk[p..]);
     if !ok_rb { return false; }
@@ -1248,19 +1285,16 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
     var r2 = fs.rep[2];
 
     for seq_i in 0..n_seq {
-        let ll_e = fs.ll_fse.table[ll_st];
-        let of_e = fs.of_fse.table[of_st];
-        let ml_e = fs.ml_fse.table[ml_st];
-        let ll_code = ll_e.sym as i64;
-        let of_code = of_e.sym as i64;
-        let ml_code = ml_e.sym as i64;
-        if unlikely(ll_code > 35 || ml_code > 52 || of_code > 31) { return false; }
+        let ll_e = fs.ll_fse.seq[ll_st];
+        let of_e = fs.of_fse.seq[of_st];
+        let ml_e = fs.ml_fse.seq[ml_st];
+        let of_code = of_e.extra_bits as i64;
+        let ml_b_cnt = ml_e.extra_bits as i64;
+        let ll_b_cnt = ll_e.extra_bits as i64;
 
         // Single branchless refill covers OF+ML+LL extra bits in the common case (`<= 56` bits).
         rev_refill(rb);
         let of_extra = rev_read_norefill(rb, of_code) as i64;
-        let ml_b_cnt = ML_BITS[ml_code] as i64;
-        let ll_b_cnt = LL_BITS[ll_code] as i64;
         var ml_extra: i64 = 0;
         var ll_extra: i64 = 0;
         if likely(of_code + ml_b_cnt + ll_b_cnt <= 56) {
@@ -1272,9 +1306,9 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
         }
         if unlikely(rb.bits_left < 0) { return false; }
 
-        let of_val: i64 = (1 << (of_code as! u64)) + of_extra;
-        let ml = ML_BASE[ml_code] + ml_extra;
-        let ll = LL_BASE[ll_code] + ll_extra;
+        let of_val: i64 = of_e.base_val + of_extra;
+        let ml = ml_e.base_val + ml_extra;
+        let ll = ll_e.base_val + ll_extra;
 
         var offset: i64 = 0;
         if of_code > 1 {
@@ -1320,7 +1354,7 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
 
         let avail = op - hist_avail_base;
         if unlikely(offset <= 0 || offset > avail || offset > win_size) { return false; }
-        compress_core::wildcopy8(win, op, op - offset, ml);
+        compress_core::wildcopy16(win, op, op - offset, ml);
         op += ml;
 
         if likely(seq_i + 1 < n_seq) {
@@ -1330,9 +1364,9 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
             let ml_b = rev_read_norefill(rb, ml_e.nb) as i64;
             let of_b = rev_read_norefill(rb, of_e.nb) as i64;
             if unlikely(rb.bits_left < 0) { return false; }
-            ll_st = ll_e.base + ll_b;
-            ml_st = ml_e.base + ml_b;
-            of_st = of_e.base + of_b;
+            ll_st = ll_e.fse_base + ll_b;
+            ml_st = ml_e.fse_base + ml_b;
+            of_st = of_e.fse_base + of_b;
         }
     }
 
@@ -1385,13 +1419,13 @@ fn zstd_dict_load(raw: const u8[:], dict: ZstdDict&) -> bool {
         if hu < 0 { return false; }
         p += hu;
         let ou = fse_read_table(raw[p..], 31, 8, dict.of_fse);
-        if ou < 0 { return false; }
+        if ou < 0 || !fuse_seq_table(dict.of_fse, 2, 31) { return false; }
         p += ou;
         let mu = fse_read_table(raw[p..], 52, 9, dict.ml_fse);
-        if mu < 0 { return false; }
+        if mu < 0 || !fuse_seq_table(dict.ml_fse, 1, 52) { return false; }
         p += mu;
         let lu = fse_read_table(raw[p..], 35, 9, dict.ll_fse);
-        if lu < 0 { return false; }
+        if lu < 0 || !fuse_seq_table(dict.ll_fse, 0, 35) { return false; }
         p += lu;
         if p + 12 > raw.len { return false; }
         let r0 = (load_le32(raw, p) as! u32) as i64;

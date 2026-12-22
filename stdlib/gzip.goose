@@ -795,6 +795,8 @@ fn gzip_dec_init(d: GzipDec&, src: const u8[:], max_out: i64 = 67108864) -> bool
 }
 
 // Inner hot inflate loop: decodes into `d.buf[..]` up to `op_limit` (`<= win_len + GZ_CHUNK`).
+// CP-169b: Hoists `d.br` to local non-aliased scalars (eliminates C `uint8_t*` strict-aliasing spills!)
+// + `wildcopy16` (`16 B/iter` match copy).
 // Returns: `1` if `op_limit` reached (yield chunk), `2` if EOB reached, `-1` on error.
 fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist: const HuffTable&,
                       op_limit: i64) -> i64 {
@@ -803,46 +805,59 @@ fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist
     let out_base = d.win_len;
     let max_rem = d.max_out - d.total_out;
     let cap_op = if max_rem < op_limit - out_base { out_base + max_rem } else { op_limit };
+    var br = d.br;
 
     // Fast path: 1 branchless 64-bit `load_le64` refill gives >= 56 bits (covers worst-case 48-bit match!).
-    while d.br.pos <= src_fast_end && op < cap_op {
-        br_refill_fast(d.br, src);
-        var s = huff_decode_fast(lit, d.br);
-        if unlikely(s < 0) { br_mask_top(d.br); d.op = op; return -1; }
+    while br.pos <= src_fast_end && op < cap_op {
+        br_refill_fast(br, src);
+        var s = huff_decode_fast(lit, br);
+        if unlikely(s < 0) { br_mask_top(br); d.br = br; d.op = op; return -1; }
         if s < 256 {
             d.buf[op] = s as! u8;
             op += 1;
             // Decode a second symbol from the same 64-bit refill if plenty of bits remain!
-            if op < cap_op && d.br.nb >= 15 {
-                s = huff_decode_fast(lit, d.br);
-                if unlikely(s < 0) { br_mask_top(d.br); d.op = op; return -1; }
+            if op < cap_op && br.nb >= 15 {
+                s = huff_decode_fast(lit, br);
+                if unlikely(s < 0) { br_mask_top(br); d.br = br; d.op = op; return -1; }
                 if s < 256 {
                     d.buf[op] = s as! u8;
                     op += 1;
-                    continue;
+                    // Decode a third literal from the same 64-bit refill when bits allow!
+                    if op < cap_op && br.nb >= 15 {
+                        s = huff_decode_fast(lit, br);
+                        if unlikely(s < 0) { br_mask_top(br); d.br = br; d.op = op; return -1; }
+                        if s < 256 {
+                            d.buf[op] = s as! u8;
+                            op += 1;
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
                 }
                 if s == 256 {
-                    br_mask_top(d.br);
+                    br_mask_top(br);
+                    d.br = br;
                     d.op = op;
                     return 2;
                 }
-                // Match on second symbol: refill once for >= 48 bits, or handle via safe tail if near EOF.
-                if d.br.pos <= src_fast_end {
-                    br_refill_fast(d.br, src);
+                // Match on second/third symbol: refill once for >= 48 bits, or handle via safe tail if near EOF.
+                if br.pos <= src_fast_end {
+                    br_refill_fast(br, src);
                 } else {
-                    br_mask_top(d.br);
+                    br_mask_top(br);
                     let li = s - 257;
-                    if li < 0 || li >= 29 { d.op = op; return -1; }
-                    let ex, ok1 = br_take(d.br, src, LEN_EXTRA[li]);
-                    if !ok1 { d.op = op; return -1; }
+                    if li < 0 || li >= 29 { d.br = br; d.op = op; return -1; }
+                    let ex, ok1 = br_take(br, src, LEN_EXTRA[li]);
+                    if !ok1 { d.br = br; d.op = op; return -1; }
                     let mlen = LEN_BASE[li] + ex;
-                    let ds, ok2 = huff_decode_safe(dist, d.br, src);
-                    if !ok2 || ds < 0 || ds >= 30 { d.op = op; return -1; }
-                    let dex, ok3 = br_take(d.br, src, DIST_EXTRA[ds]);
-                    if !ok3 { d.op = op; return -1; }
+                    let ds, ok2 = huff_decode_safe(dist, br, src);
+                    if !ok2 || ds < 0 || ds >= 30 { d.br = br; d.op = op; return -1; }
+                    let dex, ok3 = br_take(br, src, DIST_EXTRA[ds]);
+                    if !ok3 { d.br = br; d.op = op; return -1; }
                     let dist_v = DIST_BASE[ds] + dex;
-                    if dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem { d.op = op; return -1; }
-                    compress_core::wildcopy8(d.buf[..], op, op - dist_v, mlen);
+                    if dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem { d.br = br; d.op = op; return -1; }
+                    compress_core::wildcopy16(d.buf[..], op, op - dist_v, mlen);
                     op += mlen;
                     continue;
                 }
@@ -851,29 +866,31 @@ fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist
             }
         }
         if s == 256 {
-            br_mask_top(d.br);
+            br_mask_top(br);
+            d.br = br;
             d.op = op;
             return 2;
         }
         let li = s - 257;
-        if unlikely(li < 0 || li >= 29) { br_mask_top(d.br); d.op = op; return -1; }
+        if unlikely(li < 0 || li >= 29) { br_mask_top(br); d.br = br; d.op = op; return -1; }
         let lex = LEN_EXTRA[li] as i64;
-        let mlen = LEN_BASE[li] + ((d.br.bits & (((1 as u64) << (lex as! u64)) - 1)) as i64);
-        d.br.bits >>= lex as! u64;
-        d.br.nb -= lex;
-        let ds = huff_decode_fast(dist, d.br);
-        if unlikely(ds < 0 || ds >= 30) { br_mask_top(d.br); d.op = op; return -1; }
+        let mlen = LEN_BASE[li] + ((br.bits & (((1 as u64) << (lex as! u64)) - 1)) as i64);
+        br.bits >>= lex as! u64;
+        br.nb -= lex;
+        let ds = huff_decode_fast(dist, br);
+        if unlikely(ds < 0 || ds >= 30) { br_mask_top(br); d.br = br; d.op = op; return -1; }
         let dex = DIST_EXTRA[ds] as i64;
-        let dist_v = DIST_BASE[ds] + ((d.br.bits & (((1 as u64) << (dex as! u64)) - 1)) as i64);
-        d.br.bits >>= dex as! u64;
-        d.br.nb -= dex;
-        if unlikely(dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem) { br_mask_top(d.br); d.op = op; return -1; }
-        compress_core::wildcopy8(d.buf[..], op, op - dist_v, mlen);
+        let dist_v = DIST_BASE[ds] + ((br.bits & (((1 as u64) << (dex as! u64)) - 1)) as i64);
+        br.bits >>= dex as! u64;
+        br.nb -= dex;
+        if unlikely(dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem) { br_mask_top(br); d.br = br; d.op = op; return -1; }
+        compress_core::wildcopy16(d.buf[..], op, op - dist_v, mlen);
         op += mlen;
     }
 
-    // Mask out any preloaded bits above `d.br.nb` before safe tail or yield.
-    br_mask_top(d.br);
+    // Mask out any preloaded bits above `br.nb` before safe tail or yield.
+    br_mask_top(br);
+    d.br = br;
     if op >= op_limit {
         d.op = op;
         return 1;
@@ -902,7 +919,7 @@ fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist
             if !ok3 { d.op = op; return -1; }
             let dist_v = DIST_BASE[ds] + dex;
             if dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem { d.op = op; return -1; }
-            compress_core::wildcopy8(d.buf[..], op, op - dist_v, mlen);
+            compress_core::wildcopy16(d.buf[..], op, op - dist_v, mlen);
             op += mlen;
         }
     }

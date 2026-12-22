@@ -11,6 +11,7 @@
 import blake3;
 import cas;
 import json;
+import auto_plan_sm;
 
 fn is_ident_byte(c: u8) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
@@ -77,7 +78,7 @@ fn normalize_tla_source(src: const u8[:], out: u8[>..]&) {
                     scan += 1;
                 }
                 let blk = src[i..scan];
-                if find_sub(blk, "--algorithm") >= 0 || find_sub(blk, "--fair") >= 0 {
+                if find_bytes(blk, "--algorithm") >= 0 || find_bytes(blk, "--fair") >= 0 {
                     // Flush current line prefix + verbatim PlusCal block preserving line structure.
                     while i < scan {
                         if src[i] == '\r' { i += 1; continue; }
@@ -290,11 +291,11 @@ fn split_leaf_invariants(
             if pk + 1 < prev.len && prev[pk] == '\\' && prev[pk + 1] == '*' { continue; }
         }
         var end_li = match_li + 1;
-        var bad = find_sub(norm_spec[ls[match_li]..le[match_li]], "\\*") >= 0;
+        var bad = find_bytes(norm_spec[ls[match_li]..le[match_li]], "\\*") >= 0;
         while end_li < ls.len {
             let ln = norm_spec[ls[end_li]..le[end_li]];
             if is_top_boundary(ln) { break; }
-            if (ln.len > 0 && ln[0] != ' ' && ln[0] != '\t') || find_sub(ln, "\\*") >= 0 { bad = true; break; }
+            if (ln.len > 0 && ln[0] != ' ' && ln[0] != '\t') || find_bytes(ln, "\\*") >= 0 { bad = true; break; }
             end_li += 1;
         }
         if bad { continue; }
@@ -550,34 +551,11 @@ fn push_arg(buf: u8[>..]&, s: const u8[:]) {
 }
 
 fn json_escape_into(out: u8[>..]&, s: const u8[:]) {
-    let hex = "0123456789abcdef";
-    out.push('"');
-    for c in s {
-        if c == '"' { out.append("\\\""); }
-        else if c == '\\' { out.append("\\\\"); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 {
-            out.append("\\u00");
-            out.push(hex[(c >> 4) as i64]);
-            out.push(hex[(c & 15) as i64]);
-        }
-        else { out.push(c); }
-    }
-    out.push('"');
-}
-
-fn find_sub(hay: const u8[:], needle: const u8[:]) -> i64 {
-    if needle.len == 0 || needle.len > hay.len { return -1; }
-    for i in 0..(hay.len - needle.len + 1) {
-        if hay[i..i + needle.len] == needle { return i; }
-    }
-    return -1;
+    json::format_string(out, s);
 }
 
 fn parse_u64_after(s: const u8[:], key: const u8[:]) -> i64, bool {
-    let p = find_sub(s, key);
+    let p = find_bytes(s, key);
     if p < 0 { return 0, false; }
     var i = p + key.len;
     var val: i64 = 0;
@@ -893,6 +871,22 @@ fn run_main(av: u8[:][:]) -> i64 {
         if format_s == "json" || format_s == "sarif" { push_arg(flags_sig, spec_path); }
     }
 
+    // Stage 48A (`CP-167`): `AutoPlanState` `#sm::machine` governs tier escalation & cache-publish soundness!
+    let force_interp = overrides_s.len > 0 || unfair_mode || max_states_s.len > 0 || emit_test_s.len > 0;
+    let can_use_gpu = gpu_mode > 0 && trace_path.len == 0 && !coverage_mode && !por_mode
+                      && !no_deadlock && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0
+                      && !int32_mode && (format_s.len == 0 || format_s == "text");
+    let allow_z3_cfg = !int32_mode && use_spacer && trace_path.len == 0 && !coverage_mode
+                       && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0 && emit_test_s.len == 0;
+    var plan = AutoPlanState {
+        can_cache: can_cache_pass,
+        allow_gpu: can_use_gpu,
+        allow_z3: allow_z3_cfg,
+        force_interp: force_interp,
+        force_compile: force_compile || budget_ms <= 0,
+    };
+    plan = evolve(plan, AutoPlanCmd.Start);
+
     var verdict_key: u8[>..] = [];
     if can_cache_pass {
         var vmat: u8[>..] = [];
@@ -927,10 +921,12 @@ fn run_main(av: u8[:][:]) -> i64 {
                 }
             };
             if json::finish(jr) && got_schema && got_key && got_rc && (cached_rc == 0 || cached_rc == 12) {
+                plan = evolve(plan, if cached_rc == 0 { AutoPlanCmd.VerdictHitPass } else { AutoPlanCmd.VerdictHitViol });
                 if cached_out.len > 0 { write_stdout(cached_out[..]); }
                 return cached_rc;
             }
         }
+        plan = evolve(plan, AutoPlanCmd.VerdictMiss);
     }
 
     var skip_inv_mask: i64 = 0;
@@ -964,9 +960,11 @@ fn run_main(av: u8[:][:]) -> i64 {
             }
         }
         if base_hit && all_invs_hit {
+            plan = evolve(plan, AutoPlanCmd.InvHitPass);
             if cached_base.len > 0 { write_stdout(cached_base); }
             return 0;
         }
+        plan = evolve(plan, AutoPlanCmd.InvMiss);
     }
 
     fn publish_tla_verdict(rc_val: i64, out_bytes: const u8[:]) {
@@ -986,6 +984,51 @@ fn run_main(av: u8[:][:]) -> i64 {
             let _ = cas::put(inv_keys_buf[inv_keys_s[ii]..inv_keys_e[ii]], "ok", "PASS", cas_root[..]);
         }
     }
+
+    // Stage 48A (`CP-167`): Frontier `tla_sts1` Zstd Reachable State-Graph CAS Snapshot!
+    // Keyed strictly by `graph_key` + graph-affecting flags so adding/editing an invariant hits `--load-sts`
+    // with 0 BFS transitions (>= 10x faster on 100k+ states!).
+    var sts_flags_sig: u8[>..] = [];
+    if no_deadlock { push_arg(sts_flags_sig, "--no-deadlock"); }
+    if int32_mode { push_arg(sts_flags_sig, "--int32"); }
+    if exact_mode { push_arg(sts_flags_sig, "--exact"); }
+    var sts_key: u8[>..] = [];
+    cas::key_hex2("tla_sts1", graph_key[..], sts_flags_sig[..], sts_key);
+    var sts_shard_dir: u8[>..] = [];
+    fs::join(sts_shard_dir, cas_root[..], sts_key[..2]);
+    var sts_path: u8[>..] = [];
+    fs::join(sts_path, sts_shard_dir, str(sts_key, ".tla_sts"));
+    let can_use_sts = can_cache_pass && !force_interp && trace_path.len == 0 && !coverage_mode && !por_mode;
+    if can_use_sts && path_exists(sts_path[..]) {
+        var scmd: u8[>..] = [];
+        push_arg(scmd, tlc_bin);
+        push_arg(scmd, "--load-sts");
+        push_arg(scmd, sts_path[..]);
+        push_checker_flags(scmd);
+        push_arg(scmd, spec_path);
+        push_arg(scmd, cfg_path);
+        push_lib_args(scmd);
+        var sout: u8[>..] = [];
+        var serr: u8[>..] = [];
+        let src_c = exec_raw(scmd, "", "", 0, sout, serr);
+        if src_c == 0 {
+            let dec = decide(plan, AutoPlanCmd.StsHitPass);
+            plan = evolve(plan, AutoPlanCmd.StsHitPass);
+            if dec.publish_pass { publish_tla_inv_pass(sout[..]); }
+            if sout.len > 0 { write_stdout(sout); }
+            if serr.len > 0 { write_stderr(serr); }
+            return 0;
+        }
+        if src_c == 12 {
+            let dec = decide(plan, AutoPlanCmd.StsHitViol);
+            plan = evolve(plan, AutoPlanCmd.StsHitViol);
+            if dec.publish_viol { publish_tla_verdict(12, sout[..]); }
+            if sout.len > 0 { write_stdout(sout); }
+            if serr.len > 0 { write_stderr(serr); }
+            return 12;
+        }
+    }
+    if can_cache_pass { plan = evolve(plan, AutoPlanCmd.StsMiss); }
 
     // Phase 0 (29A + 31B + 42D `tla_prove1` CAS): Fast Z3 prove (1/k-induction + CTI/BMC + Spacer CHC) pre-check
     // with persistent positive & negative/partial CAS caching (`2-5x` faster iterative TLA+!).
@@ -1066,7 +1109,9 @@ fn run_main(av: u8[:][:]) -> i64 {
                 } else {
                     format(zout, "Model checking completed (Z3 prove: 1/k-ind + Spacer CHC). No error has been found.\n  ", safe_v, " invariant(s) proved safe for all reachable states (BFS skipped).\n");
                 }
-                publish_tla_inv_pass(zout[..]);
+                let dec = decide(plan, AutoPlanCmd.Z3ProvedAll);
+                plan = evolve(plan, AutoPlanCmd.Z3ProvedAll);
+                if dec.publish_pass { publish_tla_inv_pass(zout[..]); }
                 write_stdout(zout);
                 return 0;
             }
@@ -1077,6 +1122,7 @@ fn run_main(av: u8[:][:]) -> i64 {
                 }
             }
         }
+        plan = evolve(plan, AutoPlanCmd.Z3PartialOrUnknown);
     }
 
     // Pre-compute Tier-2 CAS binary path so warm compiled checkers run IMMEDIATELY before burning the 2000ms `tlc` budget!
@@ -1106,12 +1152,16 @@ fn run_main(av: u8[:][:]) -> i64 {
         fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp"));
     }
     let warm_bin_exists = path_exists(bin_path[..]);
+    plan.warm_bin = warm_bin_exists;
 
     // Phase 1: Try interpreted `tlc` within budget unless `--compile` is forced OR a warm Tier-2 binary already exists!
-    let force_interp = overrides_s.len > 0 || unfair_mode || max_states_s.len > 0 || emit_test_s.len > 0;
     if force_interp || (!force_compile && !warm_bin_exists && budget_ms > 0) {
         var cmd: u8[>..] = [];
         push_arg(cmd, tlc_bin);
+        if can_use_sts && !path_exists(sts_path[..]) && fs::make_dirs(sts_shard_dir) {
+            push_arg(cmd, "--save-sts");
+            push_arg(cmd, sts_path[..]);
+        }
         push_checker_flags(cmd);
         push_tlc_extra_flags(cmd);
         push_arg(cmd, spec_path);
@@ -1126,23 +1176,32 @@ fn run_main(av: u8[:][:]) -> i64 {
             return 2;
         }
         if code != -2 {
-            if code == 0 { publish_tla_inv_pass(out[..]); }
-            else if code == 12 { publish_tla_verdict(12, out[..]); }
+            if code == 0 {
+                let dec = decide(plan, AutoPlanCmd.TlcPass);
+                plan = evolve(plan, AutoPlanCmd.TlcPass);
+                if dec.publish_pass { publish_tla_inv_pass(out[..]); }
+            } else if code == 12 {
+                let dec = decide(plan, AutoPlanCmd.TlcViol);
+                plan = evolve(plan, AutoPlanCmd.TlcViol);
+                if dec.publish_viol { publish_tla_verdict(12, out[..]); }
+            } else {
+                plan = evolve(plan, AutoPlanCmd.TlcError);
+            }
             if out.len > 0 { write_stdout(out); }
             if err.len > 0 { write_stderr(err); }
             return code;
         }
+        plan = evolve(plan, AutoPlanCmd.TlcTimeout);
         if format_s.len == 0 || format_s == "text" {
             eprint("[tla-auto] interpreter budget (", budget_ms, " ms) exceeded; compiling specialized checker...");
         }
+    } else if plan.stage == AP_STAGE_TLC_BUDGET {
+        plan = evolve(plan, AutoPlanCmd.TlcTimeout);
     }
 
     // Phase 1.5 (Stage 44B `CP-154a`): Optional Tier-3 GPU Exact BFS (`--gpu` / `--gpu=auto` / `--tier 3`)
     // Uses BLAKE3 CAS (`cas.v2\0tla_gpu_bin\0`), graceful Tier-2 CPU fallback on unsupported specs/no GPU,
     // and automatic Tier-1 `tlc` shortest-trace replay when GPU finds a violation (exit 12)!
-    let can_use_gpu = gpu_mode > 0 && trace_path.len == 0 && !coverage_mode && !por_mode
-                      && !no_deadlock && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0
-                      && !int32_mode && (format_s.len == 0 || format_s == "text");
     if can_use_gpu {
         var gh = blake3::Hasher { .. };
         blake3::init(gh);
@@ -1214,11 +1273,15 @@ fn run_main(av: u8[:][:]) -> i64 {
                 var grerr: u8[>..] = [];
                 let grc = exec_raw(grcmd, "", "", 0, grout, grerr);
                 if grc == 0 {
-                    publish_tla_inv_pass(grout[..]);
+                    let dec = decide(plan, AutoPlanCmd.GpuPass);
+                    plan = evolve(plan, AutoPlanCmd.GpuPass);
+                    if dec.publish_pass { publish_tla_inv_pass(grout[..]); }
                     if grout.len > 0 { write_stdout(grout); }
                     return 0;
                 }
                 if grc == 12 {
+                    let dec = decide(plan, AutoPlanCmd.GpuViol);
+                    plan = evolve(plan, AutoPlanCmd.GpuViol);
                     // Violation confirmed on GPU -> replay shortest human trace via Tier-1 `tlc`!
                     var rpl_cmd: u8[>..] = [];
                     push_arg(rpl_cmd, tlc_bin);
@@ -1228,22 +1291,26 @@ fn run_main(av: u8[:][:]) -> i64 {
                     push_lib_args(rpl_cmd);
                     var rpl_out: u8[>..] = [];
                     var rpl_err: u8[>..] = [];
-                    let rpl_rc = exec_raw(rpl_cmd, "", "", 10000, rpl_out, rpl_err);
+                    let rpl_rc = if dec.replay_gpu_12 { exec_raw(rpl_cmd, "", "", 10000, rpl_out, rpl_err) } else { -1 };
                     if rpl_rc == 12 && rpl_out.len > 0 {
-                        publish_tla_verdict(12, rpl_out[..]);
+                        if dec.publish_viol { publish_tla_verdict(12, rpl_out[..]); }
                         write_stdout(rpl_out);
                         if rpl_err.len > 0 { write_stderr(rpl_err); }
                     } else {
-                        publish_tla_verdict(12, grout[..]);
+                        if dec.publish_viol { publish_tla_verdict(12, grout[..]); }
                         if grout.len > 0 { write_stdout(grout); }
                         if grerr.len > 0 { write_stderr(grerr); }
                     }
                     return 12;
                 }
+                plan = evolve(plan, AutoPlanCmd.GpuFallback);
                 eprint("[tla-auto] Tier-3 GPU unavailable or overflowed (rc=", grc, "); falling back to Tier-2 CPU...");
             } else {
+                plan = evolve(plan, AutoPlanCmd.GpuFallback);
                 eprint("[tla-auto] Tier-3 GPU lift unsupported for spec; falling back to Tier-2 CPU...");
             }
+        } else {
+            plan = evolve(plan, AutoPlanCmd.GpuFallback);
         }
     }
 
@@ -1259,6 +1326,10 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         var fcmd: u8[>..] = [];
         push_arg(fcmd, tlc_bin);
+        if can_use_sts && !path_exists(sts_path[..]) && fs::make_dirs(sts_shard_dir) {
+            push_arg(fcmd, "--save-sts");
+            push_arg(fcmd, sts_path[..]);
+        }
         push_checker_flags(fcmd);
         push_tlc_extra_flags(fcmd);
         push_arg(fcmd, spec_path);
@@ -1269,8 +1340,17 @@ fn run_main(av: u8[:][:]) -> i64 {
         let frc = exec_raw(fcmd, "", "", 0, fout, ferr);
         if fout.len > 0 { write_stdout(fout); }
         if ferr.len > 0 { write_stderr(ferr); }
-        if frc == 0 { publish_tla_inv_pass(fout[..]); }
-        else if frc == 12 { publish_tla_verdict(12, fout[..]); }
+        if frc == 0 {
+            let dec = decide(plan, AutoPlanCmd.FallbackPass);
+            plan = evolve(plan, AutoPlanCmd.FallbackPass);
+            if dec.publish_pass { publish_tla_inv_pass(fout[..]); }
+        } else if frc == 12 {
+            let dec = decide(plan, AutoPlanCmd.FallbackViol);
+            plan = evolve(plan, AutoPlanCmd.FallbackViol);
+            if dec.publish_viol { publish_tla_verdict(12, fout[..]); }
+        } else {
+            plan = evolve(plan, AutoPlanCmd.FallbackError);
+        }
         return if frc == -1 { 2 } else { frc };
     }
 
@@ -1311,6 +1391,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         let gcode = exec_raw(gcmd, "", "", 0, gout, gerr);
         if gcode == -1 { eprint("error: failed to execute ", t2g_bin); return 2; }
         if gcode == 4 || gcode < 0 || gcode > 125 {
+            plan = evolve(plan, AutoPlanCmd.CpuShapeEscape);
             // Tier-2 unsupported construct / shape escape / compiler crash: cleanly fall back to interpreted Tier-1 `tlc`!
             let why: u8[>..] = if gcode == 4 { "Tier-2 compiler unsupported construct (exit 4)" }
                                else { str("Tier-2 compiler abnormal exit (", gcode, ")") };
@@ -1357,12 +1438,19 @@ fn run_main(av: u8[:][:]) -> i64 {
     let rcode = exec_raw(rcmd, "", "", 0, rout, rerr);
     if rcode == -1 { eprint("error: failed to execute ", bin_path); return 2; }
     if rcode == 4 {
+        plan = evolve(plan, AutoPlanCmd.CpuShapeEscape);
         return run_tlc_fallback("Tier-2 compiled checker runtime shape escape (exit 4)");
     }
     if rcode == 0 {
-        publish_tla_inv_pass(rout[..]);
+        let dec = decide(plan, AutoPlanCmd.CpuPass);
+        plan = evolve(plan, AutoPlanCmd.CpuPass);
+        if dec.publish_pass { publish_tla_inv_pass(rout[..]); }
     } else if rcode == 12 {
-        publish_tla_verdict(12, rout[..]);
+        let dec = decide(plan, AutoPlanCmd.CpuViol);
+        plan = evolve(plan, AutoPlanCmd.CpuViol);
+        if dec.publish_viol { publish_tla_verdict(12, rout[..]); }
+    } else {
+        plan = evolve(plan, AutoPlanCmd.CpuError);
     }
     if rout.len > 0 { write_stdout(rout); }
     if rerr.len > 0 { write_stderr(rerr); }

@@ -134,6 +134,46 @@ requires dst_off >= 0 && src_off >= 0 && src_off < dst_off && mlen >= 0 &&
     }
 }
 
+// Overlap-safe 16-byte `wildcopy16` (`2x store_le64` per iter, requires `dst_off + mlen + 16 <= dst.len`).
+inline fn wildcopy16(dst: u8[:], dst_off: i64, src_off: i64, mlen: i64)
+requires dst_off >= 0 && src_off >= 0 && src_off < dst_off && mlen >= 0 &&
+         dst_off <= dst.len - 16 && mlen <= dst.len - 16 - dst_off {
+    if mlen <= 0 { return; }
+    let dist = dst_off - src_off;
+    let end = dst_off + mlen;
+    if dist >= 16 {
+        var s = src_off;
+        var d = dst_off;
+        while d < end {
+            store_le64(dst, d, load_le64(dst, s));
+            store_le64(dst, d + 8, load_le64(dst, s + 8));
+            s += 16;
+            d += 16;
+        }
+        return;
+    }
+    if dist == 1 || dist == 2 || dist == 4 || dist == 8 {
+        let pat: u64 = if dist == 1 {
+            (dst[src_off] as u64) * 0x0101010101010101
+        } else if dist == 2 {
+            (dst[src_off] | ((dst[src_off + 1] as u64) << 8)) * 0x0001000100010001
+        } else if dist == 4 {
+            let p32 = load_le32(dst, src_off);
+            p32 | (p32 << 32)
+        } else {
+            load_le64(dst, src_off)
+        };
+        var d = dst_off;
+        while d < end {
+            store_le64(dst, d, pat);
+            store_le64(dst, d + 8, pat);
+            d += 16;
+        }
+        return;
+    }
+    wildcopy8(dst, dst_off, src_off, mlen);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Bit reversal & length-limited canonical Huffman builder (`max_bits <= 15`)
 // ---------------------------------------------------------------------------

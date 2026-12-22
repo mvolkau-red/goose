@@ -206,8 +206,10 @@ fn mk_fun(mark: i64) -> i64 {
     return intern(V_FUN, off, cnt);
 }
 
-// Stage 44A (`CP-124`): Branchless `select()` binary search in `set_pos` & `fun_at` (kills mispredict storms!).
-fn set_pos(s: i64, x: i64) -> i64 {
+// Stage 44A (`CP-124`) + 48A (`CP-167`): Branchless `select()` binary search with Z3/BCE contracts.
+fn set_pos(s: i64, x: i64) -> i64
+    ensures result >= -1
+{
     let n = vlen(s);
     if n == 0 { return -1; }
     let off = vh[s].off;
@@ -225,7 +227,9 @@ fn set_pos(s: i64, x: i64) -> i64 {
 fn set_has(s: i64, x: i64) -> bool { return set_pos(s, x) >= 0; }
 
 // f[x] for a function value, -1 when x is not in the domain.
-fn fun_at(f: i64, x: i64) -> i64 {
+fn fun_at(f: i64, x: i64) -> i64
+    ensures result >= -1
+{
     let n = vlen(f) >> 1;
     if n == 0 { return -1; }
     let off = vh[f].off;
@@ -560,7 +564,10 @@ fn rt_mask_to_set(m: u64, u: i64) -> i64 {
     return mk_set(mark);
 }
 
-fn rt_set_to_mask(s: i64, u: i64) -> i64 {
+fn rt_set_to_mask(s: i64, u: i64) -> i64
+    requires s >= 0 && u >= 0
+    ensures result >= -1
+{
     if vk(s) != V_SET { return -1; }
     var m: i64 = 0;
     let n = vlen(s);
@@ -630,13 +637,21 @@ struct VMask {
 
 pure fn vm_zero() -> VMask { return VMask { w: [0; 4] }; }
 
-pure fn vm_all(n: i64) -> VMask {
+pure fn vm_all(n: i64) -> VMask
+    requires n >= 0 && n <= MAX_TLA_VARS
+{
     var m = VMask { w: [0; 4] };
     for v in 0..n { m.w[v >> 6] |= (1 as u64) << ((v & 63) as! u64); }
     return m;
 }
 
 pure fn vm_has(m: VMask, v: i64) -> bool {
+    return ((m.w[v >> 6] >> ((v & 63) as! u64)) & 1) != 0;
+}
+
+pure fn vm_has_checked(m: VMask, v: i64) -> bool
+    requires v >= 0 && v < MAX_TLA_VARS
+{
     return ((m.w[v >> 6] >> ((v & 63) as! u64)) & 1) != 0;
 }
 

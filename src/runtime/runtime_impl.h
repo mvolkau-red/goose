@@ -2104,10 +2104,17 @@ static void gs_scan_init(void) {}
     k = GS_BMASK_DROP(MASK(TEST(LOAD(p + n - (W)))), (W) - (n - i));                   \
     return k ? i + GS_BMASK_FIRST(k) : -1;
 
-/* The same over np >= W positions for two sets, d bytes apart. */
+/* The same over np >= W positions for two sets, d bytes apart (2xW unrolled for 64B/iter AVX2). */
 #define GS_PAIR_LOOP_W(TESTA, TESTB, W, LOAD, MASK, AND)                               \
     int64_t i = 0;                                                                     \
     gs_bmask k;                                                                        \
+    for (; i + 2 * (W) <= np; i += 2 * (W)) {                                          \
+        gs_bmask k0 = MASK(AND(TESTA(LOAD(p + i)), TESTB(LOAD(p + i + d))));           \
+        gs_bmask k1 = MASK(AND(TESTA(LOAD(p + i + (W))), TESTB(LOAD(p + i + (W) + d)))); \
+        if (GS_UNLIKELY(k0 | k1)) {                                                    \
+            return k0 ? i + GS_BMASK_FIRST(k0) : i + (W) + GS_BMASK_FIRST(k1);         \
+        }                                                                              \
+    }                                                                                  \
     for (; i + (W) <= np; i += (W)) {                                                  \
         k = MASK(AND(TESTA(LOAD(p + i)), TESTB(LOAD(p + i + d))));                     \
         if (k) return i + GS_BMASK_FIRST(k);                                           \

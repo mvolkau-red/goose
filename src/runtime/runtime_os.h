@@ -961,11 +961,56 @@ GS_API uint8_t gs_os_read_file_at(int64_t parent_fd, sl_u8 name, gs_rref out) {
     if (n <= 0) return 0;
     int fd = openat((int)parent_fd, cname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
-    FILE *f = fdopen(fd, "rb");
-    if (!f) { close(fd); return 0; }
-    int64_t got = gs_os_read_stream(f, 0, INT64_MAX, out);
-    fclose(f);
-    return got >= 0;
+    int64_t old_len = out.hdr->len;
+    uint8_t *old_top = out.stk->top;
+    int err = 0;
+    struct stat st;
+    int64_t fsz = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) ? (int64_t)st.st_size : 0;
+    int done_eof = 0;
+    if (fsz > 0) {
+        gs_region *region = NULL;
+        for (long i = 0; i < gs_nregions; i++) {
+            if (gs_regions[i].stack == out.stk) { region = &gs_regions[i]; break; }
+        }
+        if (region) {
+            uintptr_t used = (uintptr_t)out.stk->top - (uintptr_t)region->base;
+            if (used <= region->usable && (uint64_t)fsz + 1u <= region->usable - used) {
+                int64_t want_tot = fsz + 1;
+                int64_t got = 0;
+                while (got < want_tot) {
+                    int64_t rem = want_tot - got;
+                    size_t chunk = rem > (1 << 20) ? (size_t)(1u << 20) : (size_t)rem;
+                    ssize_t r;
+                    do { r = read(fd, out.stk->top, chunk); } while (r < 0 && errno == EINTR);
+                    if (r < 0) { err = 1; break; }
+                    if (r == 0) { done_eof = 1; break; }
+                    out.stk->top += r;
+                    out.hdr->len += (int64_t)r;
+                    got += (int64_t)r;
+                    // shortcut: regular local-FS short read at exact fstat size indicates EOF in 1 syscall
+                    // (concurrently growing NFS/FUSE files would require a second read returning 0).
+                    if ((size_t)r < chunk && got == fsz) { done_eof = 1; break; }
+                }
+            }
+        }
+    }
+    if (!err && !done_eof) {
+        uint8_t buf[16384];
+        for (;;) {
+            ssize_t r;
+            do { r = read(fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
+            if (r < 0) { err = 1; break; }
+            if (r == 0) break;
+            gs_bld_append(out, buf, (int64_t)r);
+        }
+    }
+    close(fd);
+    if (err) {
+        out.hdr->len = old_len;
+        out.stk->top = old_top;
+        return 0;
+    }
+    return 1;
 #else
     (void)parent_fd;
     (void)name;

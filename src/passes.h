@@ -148,6 +148,7 @@ struct Z3RunConfig {
     int unslop_proven = 0;
     int todo_dbg_count = 0;
     vector<ExtraVerdictItem> extra_items;
+    string *cert_json_out = nullptr;   // Stage 48A: populated on PASS for `goose build --verdict=full` `.note.gfork.cert`
 };
 
 struct FormatResult {

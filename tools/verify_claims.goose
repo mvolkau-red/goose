@@ -72,6 +72,8 @@ struct VerifyStats {
     bce_paths:     i64 = 0,
     bce_cycles:    i64 = 0,
     z3_claims:     i64 = 0,
+    egraph_claims: i64 = 0,
+    prism_claims:  i64 = 0,
     failures:      i64 = 0,
     has_claims:    bool = false,
 }
@@ -332,6 +334,46 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                         }
                         bi += 1;
                     };
+                } else if ck == "egraph" {
+                    // Stage 48A: Unified `claims.egraph` ProofForest receipt check.
+                    var ei: i64 = 0;
+                    json::each_element(r) {
+                        var lhs: i64 = -1;
+                        var rhs: i64 = -1;
+                        var rule: i64 = -1;
+                        json::each_member_decoded(r) { ek =>
+                            if ek == "lhs" { lhs = json::read_int(r); }
+                            else if ek == "rhs" { rhs = json::read_int(r); }
+                            else if ek == "rule" { rule = json::read_int(r); }
+                            else { json::skip(r); }
+                        };
+                        st.egraph_claims += 1;
+                        if lhs < 0 || rhs < 0 || rule < 0 {
+                            fail_msg(st, errors, str("egraph[", ei, "]: negative lhs/rhs/rule id"));
+                        }
+                        ei += 1;
+                    };
+                } else if ck == "prism_ovi" {
+                    // Stage 48A: Unified `claims.prism_ovi` outward-rounded Tarski OVI cert check.
+                    var pi: i64 = 0;
+                    json::each_element(r) {
+                        var lo: f64 = -1.0;
+                        var hi: f64 = -1.0;
+                        var eps: f64 = -1.0;
+                        var ok_cert = false;
+                        json::each_member_decoded(r) { pk =>
+                            if pk == "lo" { lo = json::read_number(r); }
+                            else if pk == "hi" { hi = json::read_number(r); }
+                            else if pk == "eps" { eps = json::read_number(r); }
+                            else if pk == "verified" { ok_cert = json::read_bool(r); }
+                            else { json::skip(r); }
+                        };
+                        st.prism_claims += 1;
+                        if !ok_cert || !(lo >= 0.0 && hi <= 1.0 && lo <= hi && eps >= 0.0 && eps <= 1.0 && (hi - lo) <= eps + 1e-12) {
+                            fail_msg(st, errors, str("prism_ovi[", pi, "]: invalid outward-rounded OVI certificate bounds"));
+                        }
+                        pi += 1;
+                    };
                 } else {
                     json::skip(r);
                 }
@@ -503,10 +545,300 @@ fn run_spec_diff(base_ref: const u8[:], target_filter: const u8[:], as_json: boo
     return 0;
 }
 
+// Stage 48A (`CP-141`): Pure-Goose LRAT Propositional Proof Checker (DIMACS CNF + LRAT RUP/delete).
+// Verifies every derived clause by Reverse Unit Propagation (RUP) over the explicit clause-ID hints
+// and accepts ONLY if the proof derives the empty clause (`0`) cleanly.
+const LRAT_MAX_ID: i64 = 16777216;
+
+fn parse_i64_tok(s: const u8[:], pos: i64&) -> i64, bool {
+    while pos < s.len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r') { pos += 1; }
+    if pos >= s.len || s[pos] == '\n' { return 0, false; }
+    var neg = false;
+    if s[pos] == '-' { neg = true; pos += 1; }
+    if pos >= s.len || s[pos] < '0' || s[pos] > '9' { return 0, false; }
+    var v: i64 = 0;
+    while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+        let d = (s[pos] - '0') as i64;
+        if v > (LRAT_MAX_ID - d) / 10 { return 0, false; }
+        v = v * 10 + d;
+        pos += 1;
+    }
+    if pos < s.len && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n' {
+        return 0, false;
+    }
+    return if neg { -v } else { v }, true;
+}
+
+fn rest_is_blank(s: const u8[:], pos: i64) -> bool {
+    var i = pos;
+    while i < s.len {
+        let c = s[i];
+        if c != ' ' && c != '\t' && c != '\r' { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn verify_lrat_proof(cnf_text: const u8[:], lrat_text: const u8[:], err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    var lits:    i64[>..] = [];
+    var c_off:   i64[>..] = [0]; // 1-based clause IDs
+    var c_len:   i64[>..] = [0];
+    var c_alive: u8[>..]  = [0];
+    var max_var: i64      = 0;
+
+    // 1. Parse DIMACS CNF clauses (1-based IDs).
+    var p: i64 = 0;
+    var cur_off: i64 = 0;
+    var in_cl = false;
+    while p < cnf_text.len {
+        let nl = find_byte(cnf_text[p..], '\n');
+        let line = if nl >= 0 { cnf_text[p..p + nl] } else { cnf_text[p..] };
+        p = if nl >= 0 { p + nl + 1 } else { cnf_text.len };
+        let tr = trim(line);
+        if tr.len == 0 || tr[0] == 'c' || tr[0] == 'p' { continue; }
+        var lp: i64 = 0;
+        loop {
+            while lp < tr.len && (tr[lp] == ' ' || tr[lp] == '\t' || tr[lp] == '\r') { lp += 1; }
+            if lp >= tr.len { break; }
+            let v, ok = parse_i64_tok(tr, lp);
+            if !ok { err_out.append("CNF invalid token"); return false; }
+            if !in_cl { cur_off = lits.len; in_cl = true; }
+            if v == 0 {
+                c_off.push(cur_off);
+                c_len.push(lits.len - cur_off);
+                c_alive.push(1);
+                in_cl = false;
+            } else {
+                let av = if v < 0 { -v } else { v };
+                if av > max_var { max_var = av; }
+                lits.push(v);
+            }
+        }
+    }
+    if in_cl {
+        err_out.append("CNF ended mid-clause");
+        return false;
+    }
+
+    // 2. Replay LRAT lines: `<cid> d <ids...> 0` (delete) OR `<cid> <lits...> 0 <hints...> 0` (RUP add).
+    var assign: i8[>..] = []; // 0=unassigned, +1=true, -1=false (1-based var)
+    var trail:  i64[>..] = [];
+    var derived_empty = false;
+    var q: i64 = 0;
+    while q < lrat_text.len {
+        let nl = find_byte(lrat_text[q..], '\n');
+        let line = if nl >= 0 { lrat_text[q..q + nl] } else { lrat_text[q..] };
+        q = if nl >= 0 { q + nl + 1 } else { lrat_text.len };
+        let tr = trim(line);
+        if tr.len == 0 || tr[0] == 'c' { continue; }
+        var lp: i64 = 0;
+        let cid, ok_id = parse_i64_tok(tr, lp);
+        if !ok_id || cid <= 0 { err_out.append("LRAT invalid clause id"); return false; }
+        while lp < tr.len && (tr[lp] == ' ' || tr[lp] == '\t') { lp += 1; }
+        if lp < tr.len && tr[lp] == 'd' {
+            lp += 1;
+            if lp >= tr.len || (tr[lp] != ' ' && tr[lp] != '\t') {
+                err_out.append("LRAT delete line missing space after 'd'");
+                return false;
+            }
+            var saw_dzero = false;
+            loop {
+                let did, ok_d = parse_i64_tok(tr, lp);
+                if !ok_d { err_out.append("LRAT invalid delete clause id"); return false; }
+                if did == 0 { saw_dzero = true; break; }
+                if did < 0 { err_out.append("LRAT negative delete clause id"); return false; }
+                if did < c_alive.len { c_alive[did] = 0; }
+            }
+            if !saw_dzero || !rest_is_blank(tr, lp) {
+                err_out.append("LRAT delete line missing 0 terminator or has trailing tokens");
+                return false;
+            }
+            continue;
+        }
+        if cid < c_off.len || cid > LRAT_MAX_ID {
+            format(err_out, "LRAT step ", cid, ": non-monotonic or out-of-range clause id");
+            return false;
+        }
+        // Parse new clause literals until 0.
+        let new_off = lits.len;
+        var saw_zero = false;
+        loop {
+            let lv, ok_l = parse_i64_tok(tr, lp);
+            if !ok_l { break; }
+            if lv == 0 { saw_zero = true; break; }
+            let av = if lv < 0 { -lv } else { lv };
+            if av > max_var { max_var = av; }
+            lits.push(lv);
+        }
+        if !saw_zero { err_out.append("LRAT clause missing 0 terminator"); return false; }
+        let new_len = lits.len - new_off;
+        if assign.len <= max_var { assign.resize(max_var + 1, 0); }
+
+        // Assume negation of every literal in the derived clause.
+        trail.clear();
+        var conflict = false;
+        for i in 0..new_len {
+            let lv = lits[new_off + i];
+            let av = if lv < 0 { -lv } else { lv };
+            let want: i8 = if lv > 0 { -1 } else { 1 }; // negate lv
+            if assign[av] == -want { conflict = true; break; }
+            if assign[av] == 0 { assign[av] = want; trail.push(av); }
+        }
+        // Propagate LRAT hint clauses until conflict!
+        var saw_hzero = false;
+        loop {
+            let hid, ok_h = parse_i64_tok(tr, lp);
+            if !ok_h { break; }
+            if hid == 0 { saw_hzero = true; break; }
+            if conflict { continue; }
+            if hid <= 0 || hid >= c_alive.len || c_alive[hid] == 0 {
+                for tv in trail { assign[tv] = 0; }
+                format(err_out, "LRAT step ", cid, ": invalid or deleted hint clause ", hid);
+                return false;
+            }
+            let ho = c_off[hid];
+            let hl = c_len[hid];
+            var unassigned_cnt: i64 = 0;
+            var unit_lit: i64 = 0;
+            var sat = false;
+            for k in 0..hl {
+                let lv = lits[ho + k];
+                let av = if lv < 0 { -lv } else { lv };
+                let cur = if av < assign.len { assign[av] } else { 0 };
+                let lv_val: i8 = if lv > 0 { cur } else { -cur };
+                if lv_val == 1 { sat = true; break; }
+                if lv_val == 0 { unassigned_cnt += 1; unit_lit = lv; }
+            }
+            if sat {
+                for tv in trail { assign[tv] = 0; }
+                format(err_out, "LRAT step ", cid, ": hint clause ", hid, " is already satisfied");
+                return false;
+            }
+            if unassigned_cnt == 0 {
+                conflict = true;
+            } else if unassigned_cnt == 1 {
+                let av = if unit_lit < 0 { -unit_lit } else { unit_lit };
+                if av >= assign.len { assign.resize(av + 1, 0); }
+                assign[av] = if unit_lit > 0 { 1 } else { -1 };
+                trail.push(av);
+            } else {
+                for tv in trail { assign[tv] = 0; }
+                format(err_out, "LRAT step ", cid, ": hint clause ", hid, " is not unit (", unassigned_cnt, " open)");
+                return false;
+            }
+        }
+        for tv in trail { assign[tv] = 0; }
+        if !saw_hzero || !conflict || !rest_is_blank(tr, lp) {
+            format(err_out, "LRAT step ", cid, ": RUP conflict not reached or trailing tokens");
+            return false;
+        }
+        while c_off.len <= cid {
+            c_off.push(0); c_len.push(0); c_alive.push(0);
+        }
+        c_off[cid] = new_off;
+        c_len[cid] = new_len;
+        c_alive[cid] = 1;
+        if new_len == 0 { derived_empty = true; break; }
+    }
+    if !derived_empty {
+        err_out.append("LRAT proof did not derive the empty clause");
+        return false;
+    }
+    return true;
+}
+
+// Stage 48A (`CP-141`): Independent SMT-LIB2 re-check across every `*.smt2` dumped by `--dump-smt=<dir>`.
+fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], as_json: bool) -> i64 {
+    var solver: u8[>..] = [];
+    if solver_override.len > 0 {
+        solver.append(solver_override);
+    } else {
+        // Probe independent solvers in preference order: bitwuzla -> cvc5 -> z3.
+        let cands: (const u8[:])[3] = ["bitwuzla", "cvc5", "z3"];
+        var out_p: u8[>..] = [];
+        var err_p: u8[>..] = [];
+        for cand in cands {
+            out_p.clear(); err_p.clear();
+            let rc = proc::run_args([cand, "--version"], out_p, err_p, "", "", 5000);
+            if rc == 0 { solver.append(cand); break; }
+        }
+    }
+    if solver.len == 0 {
+        eprint("verify_claims --recheck-smt: no SMT solver found (install bitwuzla, cvc5, or z3, or pass --solver <bin>)");
+        return 2;
+    }
+    var raw_dir: u8[>..] = [];
+    if !read_dir_fast(smt_dir, raw_dir) {
+        eprint("verify_claims --recheck-smt: cannot list directory: ", smt_dir);
+        return 2;
+    }
+    var checked: i64 = 0;
+    var failed:  i64 = 0;
+    var p: i64 = 0;
+    var fpath: u8[>..] = [];
+    var out_s: u8[>..] = [];
+    var err_s: u8[>..] = [];
+    var first_err: u8[>..] = [];
+    while p < raw_dir.len {
+        let kind = raw_dir[p];
+        p += 1;
+        let z = find_byte(raw_dir[p..], 0);
+        let nm = if z >= 0 { raw_dir[p..p + z] } else { raw_dir[p..] };
+        p = if z >= 0 { p + z + 1 } else { raw_dir.len };
+        if kind != 'f' || nm.len < 6 || nm[nm.len - 5..] != ".smt2" { continue; }
+        fpath.clear();
+        format(fpath, smt_dir, "/", nm);
+        out_s.clear(); err_s.clear();
+        let s_cmd: const u8[:] = solver[..];
+        let s_arg: const u8[:] = fpath[..];
+        let rc = proc::run_args([s_cmd, s_arg], out_s, err_s, "", "", 15000);
+        checked += 1;
+        // Require every non-empty solver output line to be strictly `unsat` (rejects `unsat\nsat` / `unsat_err`).
+        var is_unsat = rc == 0;
+        var unsat_lines: i64 = 0;
+        var sp: i64 = 0;
+        while is_unsat && sp < out_s.len {
+            let nl = find_byte(out_s[sp..], '\n');
+            let ln = trim(if nl >= 0 { out_s[sp..sp + nl] } else { out_s[sp..] });
+            sp = if nl >= 0 { sp + nl + 1 } else { out_s.len };
+            if ln.len == 0 { continue; }
+            if ln != "unsat" { is_unsat = false; break; }
+            unsat_lines += 1;
+        }
+        if unsat_lines == 0 { is_unsat = false; }
+        if !is_unsat {
+            failed += 1;
+            if first_err.len == 0 {
+                format(first_err, nm, ": rc=", rc, " out=", trim(out_s[..]));
+            }
+        }
+    }
+    let ok = checked > 0 && failed == 0;
+    if as_json {
+        var j: u8[>..] = [];
+        format(j, "{\"ok\":", if ok { "true" } else { "false" }, ",\"solver\":");
+        json::format_string(j, solver[..]);
+        format(j, ",\"checked\":", checked, ",\"failed\":", failed, "}");
+        print(j[..]);
+    } else if ok {
+        print("verify_claims --recheck-smt: PASS (solver=", solver[..], ", checked=", checked, ", failed=0)");
+    } else if checked == 0 {
+        eprint("verify_claims --recheck-smt: FAIL (0 .smt2 files found in ", smt_dir, ")");
+    } else {
+        eprint("verify_claims --recheck-smt: FAIL (", failed, "/", checked, " failed; first=", first_err[..], ")");
+    }
+    return if ok { 0 } else { 1 };
+}
+
 fn main() {
     let av = args();
     var path: u8[>..] = [];
     var spec_diff_ref: u8[>..] = [];
+    var recheck_smt_dir: u8[>..] = [];
+    var solver_bin: u8[>..] = [];
+    var lrat_cnf: u8[>..] = [];
+    var lrat_proof: u8[>..] = [];
     var use_stdin = false;
     var as_json = false;
     var fail_on_change = false;
@@ -516,7 +848,17 @@ fn main() {
         if a == "--stdin" || a == "-" { use_stdin = true; }
         else if a == "--json" || a == "--format=json" { as_json = true; }
         else if a == "--fail-on-change" { fail_on_change = true; }
-        else if a == "--spec-diff" {
+        else if a == "--recheck-smt" && i + 1 < av.len {
+            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); i += 1;
+        } else if a.len >= 14 && a[0..14] == "--recheck-smt=" {
+            recheck_smt_dir.clear(); recheck_smt_dir.append(a[14..]);
+        } else if a == "--solver" && i + 1 < av.len {
+            solver_bin.clear(); solver_bin.append(av[i + 1]); i += 1;
+        } else if a == "--verify-lrat" && i + 2 < av.len {
+            lrat_cnf.clear(); lrat_cnf.append(av[i + 1]);
+            lrat_proof.clear(); lrat_proof.append(av[i + 2]);
+            i += 2;
+        } else if a == "--spec-diff" {
             if i + 1 >= av.len || av[i + 1].len == 0 {
                 eprint("verify_claims: --spec-diff requires <base-ref>");
                 exit(2);
@@ -533,6 +875,8 @@ fn main() {
             spec_diff_ref.append(a[12..]);
         } else if a == "--help" || a == "-h" {
             print("Usage: verify_claims <manifest.json|--stdin> [--json]");
+            print("       verify_claims --recheck-smt <smt_dir> [--solver <bin>] [--json]");
+            print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
             print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
             return;
         } else if a.len > 0 && a[0] == '-' {
@@ -543,6 +887,30 @@ fn main() {
             path.append(a);
         }
         i += 1;
+    }
+    if recheck_smt_dir.len > 0 {
+        let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], as_json);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+    if lrat_cnf.len > 0 {
+        var cnf_b: u8[>..] = [];
+        var lrat_b: u8[>..] = [];
+        if !read_file(lrat_cnf[..], cnf_b) || !read_file(lrat_proof[..], lrat_b) {
+            eprint("verify_claims --verify-lrat: cannot read CNF or LRAT file");
+            exit(2);
+        }
+        var lerr: u8[>..] = [];
+        let lok = verify_lrat_proof(cnf_b[..], lrat_b[..], lerr);
+        if as_json {
+            print("{\"ok\":", if lok { "true" } else { "false" }, "}");
+        } else if lok {
+            print("verify_claims --verify-lrat: PASS");
+        } else {
+            eprint("verify_claims --verify-lrat: FAIL (", lerr[..], ")");
+        }
+        if !lok { exit(1); }
+        return;
     }
     if spec_diff_ref.len > 0 {
         let rc = run_spec_diff(spec_diff_ref[..], path[..], as_json, fail_on_change);

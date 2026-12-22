@@ -1017,7 +1017,47 @@ fn run_fast_audit_json() {
         if i > 0 { j.push(','); }
         json_escape_into(j, name_text(defs[sym_hints[i]].name));
     }
+    // Stage 48A (`CP-168b`): Per-invariant variable read sets and unique-variable coverage `U(I_k)`.
+    var inv_masks: VMask[>..] = [];
+    for ii in 0..invariants.len {
+        var im = vm_zero();
+        collect_vars_read(defs[invariants[ii]].body, im, false);
+        inv_masks.push(im);
+    }
+    j.append("],\"invariant_vars\":[");
+    for ii in 0..invariants.len {
+        if ii > 0 { j.push(','); }
+        j.append("{\"name\":");
+        json_escape_into(j, name_text(defs[invariants[ii]].name));
+        j.append(",\"vars\":[");
+        var vc2: i64 = 0;
+        for v in 0..nuv {
+            if vm_has(inv_masks[ii], v) {
+                if vc2 > 0 { j.push(','); }
+                vc2 += 1;
+                json_escape_into(j, hook_var_name(v));
+            }
+        }
+        j.append("],\"unique_vars\":[");
+        var uvc: i64 = 0;
+        for v in 0..nuv {
+            if !vm_has(inv_masks[ii], v) { continue; }
+            var shared = false;
+            for jj in 0..invariants.len {
+                if jj != ii && vm_has(inv_masks[jj], v) { shared = true; break; }
+            }
+            if !shared {
+                if uvc > 0 { j.push(','); }
+                uvc += 1;
+                json_escape_into(j, hook_var_name(v));
+            }
+        }
+        j.append("]}");
+    }
     j.append("]}");
+    if save_sts_path.len > 0 && n > 0 && !truncated {
+        let _ = save_sts_snapshot(save_sts_path[..]);
+    }
     print(j);
 }
 
@@ -1302,6 +1342,8 @@ fn mutant_kind_name(k: i64, sub_idx: i64 = -1) -> const u8[:] {
     if k == 6 { return "ShiftBound"; }
     if k == 7 { return "DropIfBranch"; }
     if k == 8 { return "DropSetOp"; }
+    if k == 9 { return "PartialActionRetain"; }
+    if k == 10 { return "SwapSameTypeVar"; }
     return "Unknown";
 }
 
@@ -1467,6 +1509,46 @@ fn apply_mutant_site(m: MutantSite) {
         // DropSetOp: `A \cup B` / `A \cap B` / `A \ B` -> `A` (`sub_idx == 0`) or `B` (`sub_idx == 1`)
         let target_n = if m.sub_idx == 0 { nodes[n].a } else { nodes[n].b };
         if target_n >= 0 { nodes[n] = nodes[target_n]; }
+    } else if m.kind == 9 {
+        // PartialActionRetain (`CP-168b`): Retain all sibling updates while havocing target primed var `v'`.
+        var t = nodes[nodes[n].a].a;
+        while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
+        let vv = nodes[t].a;
+        var dom: i64[>..] = [];
+        collect_observed_domain(vv, dom);
+        // Augment integer domains with out-of-range witnesses so range invariants on `U(I_k)` are also tested!
+        var has_int = false;
+        var min_i: i64 = 9223372036854775807;
+        var max_i: i64 = -9223372036854775807;
+        for val in dom {
+            if vk(val) == V_INT {
+                has_int = true;
+                let iv = vh[val].off;
+                if iv < min_i { min_i = iv; }
+                if iv > max_i { max_i = iv; }
+            }
+        }
+        if has_int && dom.len < 16 {
+            dom.push(mk_int(min_i - 1));
+            if dom.len < 16 { dom.push(mk_int(max_i + 1)); }
+        }
+        if dom.len < 2 {
+            eprint("mutant skipped: PartialActionRetain domain size ", dom.len, " < 2");
+            exit(2);
+        }
+        let mark = tmp.len;
+        for val in dom { tmp.push(val); }
+        let set_v = mk_set(mark);
+        let dom_nd = node(N_CONSTV, set_v, 0, ln);
+        nodes[n].k = N_IN;
+        nodes[n].b = dom_nd;
+        nodes[n].c = 0;
+        nodes[n].n = 0;
+    } else if m.kind == 10 {
+        // SwapSameTypeVar (`CP-168b`): Swap state variable reference `v1` with same-kind `m.sub_idx` (`v2`).
+        if nodes[n].k == N_VAR && m.sub_idx >= 0 && m.sub_idx < nv {
+            nodes[n].a = m.sub_idx;
+        }
     }
     // Re-mark constant & variable masks cleanly so no stale ancestor `cache`/`rm`/`pm` survives!
     for idx in first_resolved..nodes.len {
@@ -1479,6 +1561,457 @@ fn apply_mutant_site(m: MutantSite) {
     rmasks.clear();
     pmasks.clear();
     mark_constants();
+}
+
+// ---- Stage 48A (`CP-168b`): `PartialActionRetain` Synthesizer for `U(I_k)` Unique-Var Guarded Redundancy ----
+recursive fn find_primed_assign_for_var(n: i64, tv: i64, seen_defs: i64[>..]&) -> i64 {
+    if n < 0 { return -1; }
+    let nd = nodes[n];
+    if nd.k == N_SUBST { return find_primed_assign_for_var(nd.a, tv, seen_defs); }
+    if nd.k == N_DEF {
+        for sd in seen_defs { if sd == nd.a { return -1; } }
+        seen_defs.push(nd.a);
+        return find_primed_assign_for_var(defs[nd.a].body, tv, seen_defs);
+    }
+    if (nd.k == N_EQ || nd.k == N_IN) && nodes[nd.a].k == N_PRIME {
+        var t = nodes[nd.a].a;
+        while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
+        if t >= 0 && nodes[t].k == N_VAR && nodes[t].a == tv { return n; }
+    }
+    if !has_raw_kids(n) {
+        for i in 0..nd.n {
+            let r = find_primed_assign_for_var(kid(n, i), tv, seen_defs);
+            if r >= 0 { return r; }
+        }
+    }
+    if a_ref(n) {
+        let r = find_primed_assign_for_var(nd.a, tv, seen_defs);
+        if r >= 0 { return r; }
+    }
+    if b_ref(nd.k) && nd.b >= 0 {
+        let r = find_primed_assign_for_var(nd.b, tv, seen_defs);
+        if r >= 0 { return r; }
+    }
+    if nd.k == N_IF && nd.c >= 0 {
+        let r = find_primed_assign_for_var(nd.c, tv, seen_defs);
+        if r >= 0 { return r; }
+    }
+    return -1;
+}
+
+fn synthesize_and_apply_partial_retain(var_name: const u8[:]) -> bool {
+    var tv: i64 = -1;
+    for v in 0..nv {
+        if hook_var_name(v) == var_name { tv = v; break; }
+    }
+    if tv < 0 { return false; }
+    var best_node: i64 = -1;
+    var best_act: i64 = -1;
+    for a in 0..act_nodes.len {
+        var seen: i64[>..] = [];
+        let nd = find_primed_assign_for_var(act_nodes[a], tv, seen);
+        if nd >= 0 {
+            best_node = nd;
+            best_act = a;
+            // Prefer an action that also writes/touches other variables (true partial-retain)!
+            var wm = vm_zero();
+            collect_vars_written(act_nodes[a], wm);
+            var wcnt: i64 = 0;
+            for v in 0..nv { if vm_has(wm, v) { wcnt += 1; } }
+            if wcnt >= 2 { break; }
+        }
+    }
+    if best_node < 0 { return false; }
+    let ms = MutantSite { node_id: best_node, kind: 9, line: nodes[best_node].line & 1048575, act_id: best_act };
+    apply_mutant_site(ms);
+    return true;
+}
+
+// ---- Stage 48A (`CP-168b`): Zero-BFS `tla_sts1` Survivor Equivalence Probes ----
+fn compute_fps_set_sig(fps: u64[>..]&) -> u64, u64, i64 {
+    if fps.len == 0 { return 0, 0, 0; }
+    sort(fps[..]);
+    var h1: u64 = 14695981039346656037;
+    var h2: u64 = 0x9e3779b97f4a7c15;
+    var cnt: i64 = 0;
+    var prev: u64 = 0;
+    for i in 0..fps.len {
+        let f = fps[i];
+        if cnt == 0 || f != prev {
+            h1 = hash_mix(h1 ^ f);
+            h2 = hash_mix(h2 + (f * 0xbf58476d1ce4e5b9));
+            prev = f;
+            cnt += 1;
+        }
+    }
+    return h1, h2, cnt;
+}
+
+fn eval_step_sig_for_cur(act_id: i64, fps_buf: u64[>..]&, row_buf: i64[>..]&) -> u64, u64, i64 {
+    trace_collect.clear();
+    trace_collect_act.clear();
+    trace_mode = true;
+    initmode = false;
+    for v in 0..nv { nxt[v] = -1; }
+    if act_id >= 0 && act_id < act_nodes.len {
+        cur_action_id = act_id;
+        hook_next_action(act_id);
+    } else {
+        cur_action_id = -1;
+        hook_next();
+    }
+    trace_mode = false;
+    fps_buf.clear();
+    let ns = if nv > 0 { trace_collect.len / nv } else { 0 };
+    if row_buf.len < nv { row_buf.resize(nv, 0); }
+    for si in 0..ns {
+        for v in 0..nv { row_buf[v] = trace_collect[si * nv + v]; }
+        fps_buf.push(state_fp(row_buf[..]));
+    }
+    return compute_fps_set_sig(fps_buf);
+}
+
+fn eval_init_sig(fps_buf: u64[>..]&, row_buf: i64[>..]&) -> u64, u64, i64 {
+    trace_collect.clear();
+    trace_collect_act.clear();
+    trace_mode = true;
+    initmode = true;
+    for v in 0..nv { cur[v] = -1; nxt[v] = -1; }
+    cur_ver += 1;
+    hook_init();
+    initmode = false;
+    trace_mode = false;
+    fps_buf.clear();
+    let ns = if nv > 0 { trace_collect.len / nv } else { 0 };
+    if row_buf.len < nv { row_buf.resize(nv, 0); }
+    for si in 0..ns {
+        for v in 0..nv { row_buf[v] = trace_collect[si * nv + v]; }
+        fps_buf.push(state_fp(row_buf[..]));
+    }
+    return compute_fps_set_sig(fps_buf);
+}
+
+// Step 1 of 4-step pure-helper domain inference: scan `src` for `\* @domain OpName(Dom1, Dom2, ...)`
+fn parse_domain_annotation(op_name: const u8[:], np: i64, out_doms: i64[>..]&) -> bool {
+    out_doms.clear();
+    let needle = str("@domain ", op_name, "(");
+    var pos0: i64 = 0;
+    while pos0 < src.len {
+        let rel = find_bytes(src[pos0..], needle[..]);
+        if rel < 0 { return false; }
+        let at = pos0 + rel;
+        let arg_s = at + needle.len;
+        var p = arg_s;
+        var dp: i64 = 1;
+        while p < src.len && src[p] != '\n' && dp > 0 {
+            if src[p] == '(' { dp += 1; } else if src[p] == ')' { dp -= 1; }
+            p += 1;
+        }
+        if dp == 0 && p > arg_s {
+            let inner = src[arg_s..p - 1];
+            var seg_s: i64 = 0;
+            var bd: i64 = 0;
+            for ci in 0..inner.len + 1 {
+                let end_s = ci == inner.len;
+                var split = end_s;
+                if !end_s {
+                    let ch = inner[ci];
+                    if ch == '{' || ch == '(' || ch == '[' { bd += 1; }
+                    else if (ch == '}' || ch == ')' || ch == ']') && bd > 0 { bd -= 1; }
+                    else if ch == ',' && bd == 0 { split = true; }
+                }
+                if split {
+                    let expr_s = inner[seg_s..ci];
+                    let nd = parse_expr_in_root(expr_s);
+                    if nd < 0 || nodes[nd].isk != 1 { out_doms.clear(); return false; }
+                    let sv = eval(nd, -1);
+                    if vk(sv) != V_SET || vlen(sv) == 0 { out_doms.clear(); return false; }
+                    out_doms.push(sv);
+                    seg_s = ci + 1;
+                }
+            }
+            if out_doms.len == np { return true; }
+            out_doms.clear();
+        }
+        pos0 = at + needle.len;
+    }
+    return false;
+}
+
+// Step 2 of 4-step pure-helper domain inference: scan ALL static call sites, union bounded binder domains,
+// and fail closed (`any_unresolved = true`) if ANY call site passes an unresolved/non-constant-binder arg!
+recursive fn infer_callsite_domains_rec(n: i64, target_def: i64, bnames: i64[>..]&, bdoms: i64[>..]&,
+                                        out_doms: i64[>..]&, any_call: bool&, any_unresolved: bool&, seen_defs: i64[>..]&) {
+    if n < 0 || any_unresolved { return; }
+    let nd = nodes[n];
+    if nd.k == N_SUBST { infer_callsite_domains_rec(nd.a, target_def, bnames, bdoms, out_doms, any_call, any_unresolved, seen_defs); return; }
+    if nd.k == N_DEF {
+        for sd in seen_defs { if sd == nd.a { return; } }
+        seen_defs.push(nd.a);
+        infer_callsite_domains_rec(defs[nd.a].body, target_def, bnames, bdoms, out_doms, any_call, any_unresolved, seen_defs);
+        return;
+    }
+    if nd.k == N_EXISTS || nd.k == N_FORALL {
+        let bm = bnames.len;
+        for bi in 0..nd.n {
+            let b = kid(n, bi);
+            if nodes[b].c == 0 && nodes[b].b >= 0 && nodes[nodes[b].b].isk == 1 {
+                let sv = eval(nodes[b].b, -1);
+                if vk(sv) == V_SET && vlen(sv) > 0 {
+                    bnames.push(nodes[b].a);
+                    bdoms.push(sv);
+                }
+            }
+        }
+        infer_callsite_domains_rec(nd.a, target_def, bnames, bdoms, out_doms, any_call, any_unresolved, seen_defs);
+        bnames.resize(bm);
+        bdoms.resize(bm);
+        return;
+    }
+    if nd.k == N_APPLY && nd.a == target_def && nd.n == out_doms.len {
+        any_call = true;
+        for pi in 0..nd.n {
+            let arg = kid(n, pi);
+            var matched = false;
+            if nodes[arg].k == N_BOUND {
+                var bi = bnames.len - 1;
+                while bi >= 0 {
+                    if bnames[bi] == nodes[arg].a {
+                        out_doms[pi] = if out_doms[pi] < 0 { bdoms[bi] } else { set_op(out_doms[pi], bdoms[bi], 0) };
+                        matched = true;
+                        break;
+                    }
+                    bi -= 1;
+                }
+            }
+            if !matched { any_unresolved = true; return; }
+        }
+    }
+    if !has_raw_kids(n) {
+        for i in 0..nd.n { infer_callsite_domains_rec(kid(n, i), target_def, bnames, bdoms, out_doms, any_call, any_unresolved, seen_defs); }
+    }
+    if a_ref(n) { infer_callsite_domains_rec(nd.a, target_def, bnames, bdoms, out_doms, any_call, any_unresolved, seen_defs); }
+    if b_ref(nd.k) && nd.b >= 0 { infer_callsite_domains_rec(nd.b, target_def, bnames, bdoms, out_doms, any_call, any_unresolved, seen_defs); }
+    if nd.k == N_IF && nd.c >= 0 { infer_callsite_domains_rec(nd.c, target_def, bnames, bdoms, out_doms, any_call, any_unresolved, seen_defs); }
+}
+
+fn infer_pure_helper_domains(def_idx: i64, out_doms: i64[>..]&) -> bool {
+    let d = defs[def_idx];
+    let np = d.np;
+    if np == 0 { out_doms.clear(); return true; }
+    let op_nm = name_text(d.name);
+    // Step 1: Explicit `\* @domain OpName(S1, ...)` (constant-only sets).
+    if parse_domain_annotation(op_nm, np, out_doms) { return true; }
+    // Step 2: Exhaustive static call-site binder union across `Next` & `Init` (fail-closed on any unresolved call site!).
+    out_doms.clear();
+    out_doms.resize(np, -1);
+    var any_call = false;
+    var any_unresolved = false;
+    var bnames: i64[>..] = [];
+    var bdoms: i64[>..] = [];
+    var seen: i64[>..] = [];
+    for a in 0..act_nodes.len {
+        infer_callsite_domains_rec(act_nodes[a], def_idx, bnames, bdoms, out_doms, any_call, any_unresolved, seen);
+    }
+    if init_n >= 0 {
+        infer_callsite_domains_rec(init_n, def_idx, bnames, bdoms, out_doms, any_call, any_unresolved, seen);
+    }
+    if !any_call || any_unresolved { out_doms.clear(); return false; }
+    for pi in 0..np {
+        if out_doms[pi] < 0 { out_doms.clear(); return false; }
+    }
+    // Bound Cartesian product <= 4096 (fail closed if domain blows up!)
+    var prod: i64 = 1;
+    for sv in out_doms {
+        let sz = vlen(sv);
+        if sz <= 0 { out_doms.clear(); return false; }
+        prod *= sz;
+        if prod > 4096 { out_doms.clear(); return false; }
+    }
+    return true;
+}
+
+fn emit_probe_json(verdict: const u8[:], scope: const u8[:], mid: i64, kind_s: const u8[:],
+                   scanned: i64, witness: i64, reason: const u8[:] = "") {
+    var j: u8[>..] = [];
+    j.append("{\"verdict\":"); json_escape_into(j, verdict);
+    j.append(",\"scope\":"); json_escape_into(j, scope);
+    format(j, ",\"mutant_id\":", mid, ",\"kind\":");
+    json_escape_into(j, kind_s);
+    format(j, ",\"states_scanned\":", scanned, ",\"witness_idx\":", witness);
+    if reason.len > 0 {
+        j.append(",\"reason\":");
+        json_escape_into(j, reason);
+    }
+    j.push('}');
+    print(j);
+}
+
+fn run_probe_mutant_on_sts(mid: i64) {
+    var ms: MutantSite[>..] = [];
+    collect_all_mutants(ms, 2048);
+    if mid < 0 || mid >= ms.len {
+        eprint("error: --probe-mutant out of range (", mid, " >= ", ms.len, ")");
+        exit(2);
+    }
+    let m = ms[mid];
+    let kname = mutant_kind_name(m.kind, m.sub_idx);
+    var fps_buf: u64[>..] = [];
+    var row_buf: i64[>..] = [];
+    row_buf.resize(nv, 0);
+
+    // Case A: Action mutant (`m.act_id >= 0`) — zero-BFS step-relation equality `S_orig(s) == S_mut(s)` over `tla_sts1`!
+    // Soundness: when the mutant sits inside a shared helper def (`m.op_def >= 0`), probe FULL `Next` (`-1`) AND `Init`
+    // so divergence in any other action or Init calling that helper is never missed!
+    if m.act_id >= 0 {
+        let probe_act = if m.op_def >= 0 { -1 } else { m.act_id };
+        var oh_init1: u64 = 0; var oh_init2: u64 = 0; var oh_init_cnt: i64 = 0;
+        if m.op_def >= 0 {
+            oh_init1, oh_init2, oh_init_cnt = eval_init_sig(fps_buf, row_buf);
+        }
+        var orig_h1: u64[>..] = [];
+        var orig_h2: u64[>..] = [];
+        var orig_cnt: i64[>..] = [];
+        orig_h1.resize(nstates, 0);
+        orig_h2.resize(nstates, 0);
+        orig_cnt.resize(nstates, 0);
+        var u_chunk: u32[>..] = [];
+        var base: i64 = 0;
+        while base < nstates {
+            let cnt = min(256, nstates - base);
+            u_chunk.clear();
+            unpack_into(base, cnt, u_chunk);
+            for k in 0..cnt {
+                let si = base + k;
+                for v in 0..nv { cur[v] = u_chunk[k * nv + v]; }
+                cur_ver += 1;
+                let h1, h2, sc = eval_step_sig_for_cur(probe_act, fps_buf, row_buf);
+                orig_h1[si] = h1;
+                orig_h2[si] = h2;
+                orig_cnt[si] = sc;
+            }
+            base += cnt;
+        }
+        apply_mutant_site(m);
+        if m.op_def >= 0 {
+            let mh_i1, mh_i2, mh_ic = eval_init_sig(fps_buf, row_buf);
+            if mh_ic != oh_init_cnt || mh_i1 != oh_init1 || mh_i2 != oh_init2 {
+                emit_probe_json("PROBE_VIOLATED", "action", mid, kname, 1, 0);
+                return;
+            }
+        }
+        base = 0;
+        while base < nstates {
+            let cnt = min(256, nstates - base);
+            u_chunk.clear();
+            unpack_into(base, cnt, u_chunk);
+            for k in 0..cnt {
+                let si = base + k;
+                for v in 0..nv { cur[v] = u_chunk[k * nv + v]; }
+                cur_ver += 1;
+                let h1, h2, sc = eval_step_sig_for_cur(probe_act, fps_buf, row_buf);
+                if sc != orig_cnt[si] || h1 != orig_h1[si] || h2 != orig_h2[si] {
+                    emit_probe_json("PROBE_VIOLATED", "action", mid, kname, si + 1, si);
+                    return;
+                }
+            }
+            base += cnt;
+        }
+        emit_probe_json("EQUIVALENT_IN_CFG", "action", mid, kname, nstates, -1);
+        return;
+    }
+
+    // Case B: `Init` mutant (`m.act_id < 0 && m.op_def < 0`) — `Init_orig == Init_mut` set equality!
+    if m.op_def < 0 {
+        let oh1, oh2, ocnt = eval_init_sig(fps_buf, row_buf);
+        apply_mutant_site(m);
+        let mh1, mh2, mcnt = eval_init_sig(fps_buf, row_buf);
+        if mcnt != ocnt || mh1 != oh1 || mh2 != oh2 {
+            emit_probe_json("PROBE_VIOLATED", "init", mid, kname, 1, 0);
+        } else {
+            emit_probe_json("EQUIVALENT_IN_CFG", "init", mid, kname, 1, -1);
+        }
+        return;
+    }
+
+    // Case C: Pure / derived helper operator (`m.op_def >= 0`) — 4-step sound domain inference or fail-closed `PROBE_INCONCLUSIVE`!
+    let d = defs[m.op_def];
+    var pdoms: i64[>..] = [];
+    if !infer_pure_helper_domains(m.op_def, pdoms) {
+        emit_probe_json("PROBE_INCONCLUSIVE", "pure_helper", mid, kname, 0, -1, "unbounded_or_unknown_param_domain");
+        return;
+    }
+    var u_chunk: u32[>..] = [];
+    var idx_tup: i64[>..] = [];
+    idx_tup.resize(d.np, 0);
+
+    fn eval_op_over_tuples(def_i: i64, doms: const i64[:], idx_t: i64[>..]&, out_h: u64&) {
+        let dd = defs[def_i];
+        var h: u64 = 14695981039346656037;
+        if dd.np == 0 {
+            let rv = eval(dd.body, -1);
+            out_h = hash_mix(h ^ (rv as! u64));
+            return;
+        }
+        for i in 0..dd.np { idx_t[i] = 0; }
+        loop {
+            let emark = envs.len;
+            var e: i64 = -1;
+            for i in 0..dd.np {
+                e = bind(params[dd.p0 + i], velem(doms[i], idx_t[i]), e);
+            }
+            let rv = eval(dd.body, e);
+            envs.resize(emark);
+            h = hash_mix(h ^ (rv as! u64));
+            var p = dd.np - 1;
+            while p >= 0 {
+                idx_t[p] += 1;
+                if idx_t[p] < vlen(doms[p]) { break; }
+                idx_t[p] = 0;
+                p -= 1;
+            }
+            if p < 0 { break; }
+        }
+        out_h = h;
+    }
+
+    var orig_hs: u64[>..] = [];
+    orig_hs.resize(nstates, 0);
+    var base: i64 = 0;
+    while base < nstates {
+        let cnt = min(256, nstates - base);
+        u_chunk.clear();
+        unpack_into(base, cnt, u_chunk);
+        for k in 0..cnt {
+            let si = base + k;
+            for v in 0..nv { cur[v] = u_chunk[k * nv + v]; }
+            cur_ver += 1;
+            var hv: u64 = 0;
+            eval_op_over_tuples(m.op_def, pdoms[..], idx_tup, hv);
+            orig_hs[si] = hv;
+        }
+        base += cnt;
+    }
+    apply_mutant_site(m);
+    base = 0;
+    while base < nstates {
+        let cnt = min(256, nstates - base);
+        u_chunk.clear();
+        unpack_into(base, cnt, u_chunk);
+        for k in 0..cnt {
+            let si = base + k;
+            for v in 0..nv { cur[v] = u_chunk[k * nv + v]; }
+            cur_ver += 1;
+            var hv: u64 = 0;
+            eval_op_over_tuples(m.op_def, pdoms[..], idx_tup, hv);
+            if hv != orig_hs[si] {
+                emit_probe_json("PROBE_VIOLATED", "pure_helper", mid, kname, si + 1, si);
+                return;
+            }
+        }
+        base += cnt;
+    }
+    emit_probe_json("EQUIVALENT_IN_CFG", "pure_helper", mid, kname, nstates, -1);
 }
 
 fn run_list_mutants_json(max_cap: i64 = 128) {
