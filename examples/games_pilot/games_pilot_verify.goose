@@ -15,6 +15,7 @@ import world;
 import gsim;
 import render_gpu;
 import p3_ml;
+import percept;
 
 // Compile-time Axiom A3 effect proofs on both Futamura-baked P3 neural networks!
 #assert !effects<p3_ml::P3SurfDet_infer>().has(Alloc) && !effects<p3_ml::P3SurfDet_infer>().has(Blocking);
@@ -262,12 +263,18 @@ fn verify_live_blackbox_p3() {
     let b_rec = (hit_bot as f64) * 100.0 / max(1, gt_bot);
     let bleed = (bleed_fg as f64) * 100.0 / max(1, gt_fg);
     let avg_ms = sum_ms / n_frames;
+    let aud = percept::audit_frame_perception(p3_fb[..], host_gbuf[..], p3_matte[..], w, h);
+    var cfg_test = p3_ml::AdBlendConfig {};
+    let cfg_loaded = p3_ml::load_blend_cfg("examples/games_pilot/ad_blend.cfg", cfg_test);
     print("GATE_BLACKBOX_P3 static_rec=", s_rec, "% bot_back_rec=", b_rec,
           "% fg_bleed=", bleed, "% avg_p3_ms=", avg_ms);
+    print("GATE_PERCEPT_POLISH hud_apca=", aud.hud_apca_lc, " ad_apca=", aud.ad_apca_lc,
+          " bg_clutter=", aud.bg_clutter, " cfg_loaded=", cfg_loaded, " pass=", aud.pass_all);
     assert(s_rec >= 85.0);
     assert(b_rec >= 45.0);
     assert(bleed < 0.05); // Real engine achieves ~0.0001%; catches even small crosshair/bot-edge occlusion failures!
     assert(avg_ms < 12.0);
+    assert(aud.pass_all);
 }
 
 fn main() {

@@ -11,6 +11,7 @@ import world;
 import gsim;
 import render_gpu;
 import p3_ml;
+import percept;
 
 // Writes canonical Win32 XRGB8888/BGRA `u32[:]` framebuffer to lossless binary PPM (`P6`).
 fn write_ppm_bgra(path: const u8[:], fb: const u32[:], w: i64, h: i64) -> bool {
@@ -100,6 +101,8 @@ fn main() {
     var enable_p3 = true;
     var scene_id: i32 = 0;
     var sim_lag: i64 = 0;
+    var blend_prof: u8[>..] = [];
+    var blend_cfg_path: u8[>..] = [];
     var rec_dir: u8[>..] = [];
     var rec_stride: i64 = 1;
     let av = args();
@@ -123,6 +126,12 @@ fn main() {
         } else if av[ai] == "--sim-lag" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
             if ok && v >= 0 && v <= 4 { sim_lag = v; }
+            ai += 1;
+        } else if av[ai] == "--blend-profile" && ai + 1 < av.len {
+            blend_prof.clear(); blend_prof.append(av[ai + 1]);
+            ai += 1;
+        } else if av[ai] == "--blend-cfg" && ai + 1 < av.len {
+            blend_cfg_path.clear(); blend_cfg_path.append(av[ai + 1]);
             ai += 1;
         } else if av[ai] == "--stride" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
@@ -161,6 +170,14 @@ fn main() {
     assert(ok_bank);
     var p3_st = p3_ml::P3StreamEngine {};
     p3_ml::engine_init(p3_st, w, h);
+    if blend_cfg_path.len > 0 {
+        let _ = p3_ml::load_blend_cfg(blend_cfg_path[..], p3_st.blend);
+    } else {
+        let _ = p3_ml::load_blend_cfg("examples/games_pilot/ad_blend.cfg", p3_st.blend);
+    }
+    if blend_prof.len > 0 {
+        p3_st.blend = p3_ml::blend_profile_preset(blend_prof[..]);
+    }
 
     // Allocate VRAM buffers ONCE (0 heap/VRAM allocs in frame loop!)
     let d_macro,  o1 = gpu::alloc<u32>(ctx, world::MACRO_N);
@@ -204,6 +221,7 @@ fn main() {
         var lag_p3_tmp: u32[>..] = [];
         if sim_lag > 0 { lag_p3_tmp.resize(w * h, 0); }
 
+        var last_audit = percept::FramePerceptAudit {};
         for fi in 0..n_frames {
             for _ in 0..4 {
                 let inp = gsim::demo_director_input(st);
@@ -245,6 +263,9 @@ fn main() {
                 total_p3_ms += tel.pipe_ms;
                 total_drift += tel.uv_drift_px;
                 total_jump += tel.uv_jump;
+                if fi == n_frames / 2 {
+                    last_audit = percept::audit_frame_perception(p3_fb[..], host_gbuf[..], p3_matte[..], w, h);
+                }
                 // Post-hoc blind evaluation against held-out `host_gbuf`!
                 for i in 0..(w * h) {
                     let gb = host_gbuf[i];
@@ -293,6 +314,10 @@ fn main() {
                   " uv_jump=", total_jump / n_frames, " sim_lag=", sim_lag,
                   " gt_static_px=", gt_static_px, " gt_bot_px=", gt_bot_px,
                   " sla_breaches=", p3_st.total_breach, " dgpu_vram_MiB=0");
+            print("PERCEPT_AUDIT bot_apca=", last_audit.bot_fg_apca_lc,
+                  " hud_apca=", last_audit.hud_apca_lc, " ad_apca=", last_audit.ad_apca_lc,
+                  " bot_cvd_de=", last_audit.bot_cvd_de, " bg_clutter=", last_audit.bg_clutter,
+                  " biome_chroma=", last_audit.biome_harmony, " pass=", last_audit.pass_all);
         }
     } else {
         // Interactive Playable Win32 Window Mode (live Q3 Rocket Arena + real-time Black-Box P3!)

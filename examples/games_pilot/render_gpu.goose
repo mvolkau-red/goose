@@ -210,6 +210,7 @@ fn k_render_arena(w: u32, h: u32,
 
     var acc_r: f32 = 0.0; var acc_g: f32 = 0.0; var acc_b: f32 = 0.0;
     var thru: f32 = 1.0;
+    var from_mirror: i32 = 0;
     var primary_surf: u32 = 0; // 0=none, 1..4=static ads, 5=CCTV, 6..9=bot backs!
     var primary_fg: u32 = 0;
     var primary_u: f32 = 0.0;
@@ -595,76 +596,133 @@ fn k_render_arena(w: u32, h: u32,
         var reflect_k: f32 = 0.0;
 
         if hit_kind == 0 {
-            lr = 0.018; lg = 0.028; lb = 0.042; // Overcast industrial night sky
+            // 4-Season Atrium Skylight dome (Winter cerulean-frost / Summer golden-warm / Autumn slate / Spring sunlit sky)
+            let sx_s = f_clamp((rdx + 0.5), 0.0, 1.0);
+            let sz_s = f_clamp((rdz + 0.5), 0.0, 1.0);
+            let sw_win = (1.0 - sx_s) * (1.0 - sz_s);
+            let sw_sum = sx_s * (1.0 - sz_s);
+            let sw_aut = sx_s * sz_s;
+            let sw_spr = (1.0 - sx_s) * sz_s;
+            lr = sw_win * 0.095 + sw_sum * 0.145 + sw_aut * 0.022 + sw_spr * 0.115;
+            lg = sw_win * 0.135 + sw_sum * 0.115 + sw_aut * 0.030 + sw_spr * 0.155;
+            lb = sw_win * 0.185 + sw_sum * 0.075 + sw_aut * 0.044 + sw_spr * 0.185;
         } else if hit_kind == 1 {
+            // ---- 4-SEASON ATOMIC HEART CUBE BIOME WEIGHTS ----
+            // Framed directly across our 3 camera acts so ALL 4 seasons clash dramatically around The Cube!
+            //   NW (x<32, z>=32, Front-Left of Scene 1):  Freezing Snowy Winter (frost slate, snow ledges, snowflakes)
+            //   NE (x>=32, z>=32, Front-Right of Scene 1): Hot Steamy Summer (sun-baked ochre/terracotta, rising steam)
+            //   SE (x>=32, z<32, Scene 2 Banner Breach):  Moisty Gloomy Autumn (wet basalt, sodium sconces, drizzle)
+            //   SW (x<32, z<32, Scene 3 Mirror Hall):     Fresh Sparkling Sunny Spring (pale limestone, verdigris, dew glints)
+            let bsx = f_clamp((hx - 28.0) * 0.125, 0.0, 1.0);
+            let bsz = f_clamp((hz - 28.0) * 0.125, 0.0, 1.0);
+            let w_win = (1.0 - bsx) * bsz;         // Freezing Snowy Winter (NW, z>=32)
+            let w_sum = bsx * bsz;                 // Hot Steamy Summer (NE, z>=32)
+            let w_aut = bsx * (1.0 - bsz);         // Moisty Gloomy Autumn (SE, z<32)
+            let w_spr = (1.0 - bsx) * (1.0 - bsz); // Fresh Sparkling Sunny Spring (SW, z<32)
+
             var ar: f32 = 0.10; var ag: f32 = 0.11; var ab: f32 = 0.12;
             var em_r: f32 = 0.0; var em_g: f32 = 0.0; var em_b: f32 = 0.0;
-            let tex = f_noise2(hx * 2.2 + hy * 1.1, hz * 2.2 + hy * 0.7);
-            let grime = f_noise2(hx * 5.2, hy * 1.6) * 0.18;
-            let damp = 0.68 + 0.32 * f_clamp(hy / 3.5, 0.0, 1.0);
+            // Valve TF2 / `dm-style` low-clutter architectural paneling (suppresses noisy speckles for crisp silhouettes!)
+            let tex = f_noise2(hx * 1.15 + hy * 0.65, hz * 1.15 + hy * 0.45);
+            let grime = f_noise2(hx * 3.1, hy * 1.2) * 0.11;
+            let damp = 0.76 + 0.24 * f_clamp(hy / 3.8, 0.0, 1.0);
             let fhx = f_fract(hx); let fhy = f_fract(hy); let fhz = f_fract(hz);
-            let seam: f32 = if fhx < 0.05 || fhy < 0.05 || fhz < 0.05 { 0.72 } else { 1.0 };
+            let seam: f32 = if fhx < 0.045 || fhy < 0.045 || fhz < 0.045 { 0.78 } else { 1.0 };
+
+            // OKLCH-harmonized seasonal architectural tint (distinct 4-season drama while keeping figures crisp!)
+            let sea_r = w_win * 0.145 + w_sum * 0.245 + w_aut * 0.082 + w_spr * 0.180;
+            let sea_g = w_win * 0.195 + w_sum * 0.152 + w_aut * 0.085 + w_spr * 0.215;
+            let sea_b = w_win * 0.275 + w_sum * 0.095 + w_aut * 0.092 + w_spr * 0.175;
+
             if hit_mat == 1 {
-                let v = (0.085 + tex * 0.055 - grime * 0.08) * seam * damp;
-                ar = v * 0.96; ag = v * 1.00; ab = v * 1.06;
+                let v = (0.86 + tex * 0.22 - grime * 0.35) * seam * damp;
+                ar = sea_r * v; ag = sea_g * v; ab = sea_b * v;
+                // Snow ledges on upward-facing Winter faces & fresh moss accents on Spring lower ledges!
+                if w_win > 0.35 && hit_ny > 0.5 {
+                    let sk = w_win * 0.55;
+                    ar = ar * (1.0 - sk) + 0.34 * sk;
+                    ag = ag * (1.0 - sk) + 0.38 * sk;
+                    ab = ab * (1.0 - sk) + 0.44 * sk;
+                } else if w_spr > 0.35 && hy < 3.5 && tex > 0.58 {
+                    let mk = w_spr * 0.38;
+                    ar = ar * (1.0 - mk) + 0.095 * mk;
+                    ag = ag * (1.0 - mk) + 0.195 * mk;
+                    ab = ab * (1.0 - mk) + 0.115 * mk;
+                }
                 // Darken recessed concrete behind blown-out banners for dramatic 3D crater parallax!
                 if hx > 60.5 && hy > 7.0 && hy < 13.5 && hz > 12.5 && hz < 23.5 { ar *= 0.42; ag *= 0.40; ab *= 0.38; }
             } else if hit_mat == 2 {
-                // Wet oil-slick obsidian plaza with Schlick Fresnel & subtle thin-film oil sheen!
+                // 4-Season Plaza Floor: Winter Frozen Ice / Summer Sun-Baked Stone / Autumn Oil-Slick Puddles / Spring Sparkling Wet Limestone!
                 let pud = f_noise2(hx * 0.28, hz * 0.28);
-                let is_wet = pud > 0.42;
-                let v = (0.030 + tex * 0.025) * seam;
-                ar = v * 0.92; ag = v * 1.00; ab = v * 1.08;
+                let is_wet = pud > 0.40 || w_win > 0.45;
+                let fv = (0.55 + tex * 0.18) * seam;
+                ar = (w_win * 0.22 + w_sum * 0.16 + w_aut * 0.042 + w_spr * 0.18) * fv;
+                ag = (w_win * 0.27 + w_sum * 0.125 + w_aut * 0.046 + w_spr * 0.20) * fv;
+                ab = (w_win * 0.34 + w_sum * 0.088 + w_aut * 0.052 + w_spr * 0.18) * fv;
                 if is_wet && hit_ny > 0.5 {
-                    let rip = f_sin(hx * 13.0 + time_s * 5.0) * f_cos(hz * 13.0 - time_s * 4.5) * 0.022;
+                    let rip = f_sin(hx * 11.0 + time_s * 4.5) * f_cos(hz * 11.0 - time_s * 4.0) * (0.018 * (1.0 - w_win * 0.7));
                     hit_nx += rip; hit_nz -= rip;
                     let ndv = 1.0 - f_clamp(f_abs(rdy), 0.0, 1.0);
-                    reflect_k = 0.25 + 0.52 * ndv * ndv * ndv;
-                    if pud < 0.54 {
-                        // Thin-film motor-oil rim sheen
-                        let ph = ndv * 11.0 + pud * 18.0;
-                        em_r = 0.026 * (0.55 + 0.45 * f_sin(ph));
-                        em_g = 0.026 * (0.55 + 0.45 * f_sin(ph + 2.1));
-                        em_b = 0.026 * (0.55 + 0.45 * f_sin(ph + 4.2));
+                    reflect_k = (0.22 + 0.44 * ndv * ndv * ndv) * (0.65 + 0.35 * (w_win + w_aut));
+                    if w_spr > 0.35 {
+                        // Fresh sparkling sunlit Spring dew glints!
+                        let spk = f_hash2(f_floor(hx * 6.0), f_floor(hz * 6.0));
+                        let twk = f_sin(time_s * 5.0 + spk * 40.0);
+                        if spk > 0.92 && twk > 0.55 {
+                            em_r += 0.42 * w_spr; em_g += 0.48 * w_spr; em_b += 0.44 * w_spr;
+                        }
+                    } else if w_aut > 0.35 && pud < 0.54 {
+                        let ph = ndv * 10.0 + pud * 16.0;
+                        em_r = 0.020 * (0.55 + 0.45 * f_sin(ph));
+                        em_g = 0.020 * (0.55 + 0.45 * f_sin(ph + 2.1));
+                        em_b = 0.020 * (0.55 + 0.45 * f_sin(ph + 4.2));
                     }
                 }
             } else if hit_mat == 3 {
-                // Oxidized Soviet brass with verdigris seam patina
-                if seam < 0.9 { ar = 0.06; ag = 0.09; ab = 0.07; }
-                else { ar = 0.26 + tex * 0.07; ag = 0.16 + tex * 0.04; ab = 0.065 + tex * 0.02; }
+                // Oxidized Soviet brass + Spring verdigris copper patina
+                if seam < 0.9 || w_spr > 0.5 { ar = 0.085; ag = 0.155; ab = 0.130; }
+                else { ar = 0.26 + tex * 0.05; ag = 0.17 + tex * 0.03; ab = 0.075 + tex * 0.02; }
             } else if hit_mat == 4 {
-                // Deep industrial furnace molten slag conduit (no neon yellow!)
-                let pulse = 0.88 + 0.20 * f_sin(time_s * 4.0 + hx * 0.5);
-                ar = 0.12; ag = 0.05; ab = 0.03;
-                em_r = 1.25 * pulse; em_g = 0.34 * pulse; em_b = 0.045 * pulse;
+                // Recessed industrial heat conduit under dark steel floor grate (eliminates flat bright yellow floor clutter!)
+                let grx = f_fract(hx * 2.5); let grz = f_fract(hz * 2.5);
+                let is_bar = grx < 0.34 || grz < 0.34;
+                if is_bar {
+                    ar = 0.045; ag = 0.048; ab = 0.052;
+                } else {
+                    let pulse = 0.85 + 0.15 * f_sin(time_s * 3.5 + hx * 0.5);
+                    ar = 0.09; ag = 0.04; ab = 0.02;
+                    em_r = 0.58 * pulse; em_g = 0.19 * pulse; em_b = 0.035 * pulse;
+                }
             } else if hit_mat == 5 {
-                // Destructible rust-stained cracked concrete pillars
-                let crk: f32 = if f_abs(tex - 0.5) < 0.045 { 0.42 } else { 1.0 };
-                ar = 0.17 * crk * seam * damp; ag = 0.155 * crk * seam * damp; ab = 0.135 * crk * seam * damp;
+                // Destructible concrete pillars tinted subtly by their seasonal quadrant!
+                let crk: f32 = if f_abs(tex - 0.5) < 0.038 { 0.52 } else { 1.0 };
+                ar = (0.11 + sea_r * 0.45) * crk * seam * damp;
+                ag = (0.105 + sea_g * 0.45) * crk * seam * damp;
+                ab = (0.098 + sea_b * 0.45) * crk * seam * damp;
             } else if hit_mat == 6 {
-                // Destructible steel-slate industrial crate w/ dim amber hazard trim (no acid cyan!)
                 let haz = fhy < 0.14 || fhy > 0.86;
-                ar = 0.075 * seam; ag = 0.115 * seam; ab = 0.130 * seam;
-                if haz { em_r = 0.18; em_g = 0.085; em_b = 0.02; }
+                ar = 0.08 * seam; ag = 0.11 * seam; ab = 0.125 * seam;
+                if haz { em_r = 0.16; em_g = 0.08; em_b = 0.02; }
             } else if hit_mat == 7 {
-                // Industrial gunmetal repulsor jump pad w/ pulsing sodium-amber coil
                 let ring = f_sin((f_fract(hx * 0.5) - 0.5) * 16.0 + time_s * 7.0);
                 ar = 0.06; ag = 0.07; ab = 0.08;
-                em_r = 0.55 + ring * 0.16; em_g = 0.30 + ring * 0.10; em_b = 0.09;
+                em_r = 0.48 + ring * 0.14; em_g = 0.28 + ring * 0.09; em_b = 0.10;
             } else if hit_mat == 8 {
-                // Aged condensation-grimed chrome mirror wall!
-                ar = 0.045; ag = 0.058; ab = 0.072;
+                ar = 0.05; ag = 0.062; ab = 0.076;
                 let edge_cond = f_noise2(hz * 0.8, hy * 0.8);
                 reflect_k = 0.72 + edge_cond * 0.14;
             } else {
-                // Upper brutalist steel grate catwalk (`mat == 9`)
                 let gx3 = f_fract(hx * 3.0); let gz3 = f_fract(hz * 3.0);
-                let grate: f32 = if gx3 < 0.25 || gz3 < 0.25 { 0.48 } else { 1.0 };
+                let grate: f32 = if gx3 < 0.25 || gz3 < 0.25 { 0.52 } else { 1.0 };
                 ar = 0.11 * grate; ag = 0.12 * grate; ab = 0.13 * grate;
             }
-            lr = ar * (sky_ndotl * 0.42 + core_ndotl * core_att * 1.25 + sc_lit * 1.15) + em_r;
-            lg = ag * (sky_ndotl * 0.55 + core_ndotl * core_att * 0.52 + sc_lit * 0.56) + em_g;
-            lb = ab * (sky_ndotl * 0.70 + core_ndotl * core_att * 0.18 + sc_lit * 0.18) + em_b;
+            // Leyendecker / TF2 seasonal sky + warm key lighting balance:
+            let sky_r = w_win * 0.58 + w_sum * 0.92 + w_aut * 0.36 + w_spr * 0.86;
+            let sky_g = w_win * 0.74 + w_sum * 0.78 + w_aut * 0.46 + w_spr * 0.94;
+            let sky_b = w_win * 0.98 + w_sum * 0.58 + w_aut * 0.62 + w_spr * 0.96;
+            lr = ar * (sky_ndotl * sky_r + core_ndotl * core_att * 1.10 + sc_lit * 1.05) + em_r;
+            lg = ag * (sky_ndotl * sky_g + core_ndotl * core_att * 0.48 + sc_lit * 0.54) + em_g;
+            lb = ab * (sky_ndotl * sky_b + core_ndotl * core_att * 0.20 + sc_lit * 0.20) + em_b;
         } else if hit_kind == 2 {
             if hit_mat == 20 {
                 let pulse = 1.05 + 0.28 * f_sin(time_s * 4.5 + hy * 2.0);
@@ -708,7 +766,7 @@ fn k_render_arena(w: u32, h: u32,
                 lr = placeholder_ad_r(hit_u, hit_v, hit_id, time_s) * sc_k;
                 lg = placeholder_ad_g(hit_u, hit_v, hit_id, time_s) * sc_k;
                 lb = placeholder_ad_b(hit_u, hit_v, hit_id, time_s) * sc_k;
-                if bounce == 0 {
+                if bounce == 0 || (bounce == 1 && from_mirror != 0 && primary_surf == 0) {
                     primary_surf = hit_id + 1;
                     primary_u = hit_u; primary_v = hit_v;
                 }
@@ -731,16 +789,20 @@ fn k_render_arena(w: u32, h: u32,
             }
             if bounce == 0 { primary_fg = 1; }
         } else if hit_kind == 4 {
-            // Articulated Soviet-Industrial AI Bot (`40=gunmetal`, `41=titanium head`, `42=brass pauldron`, `43=amber visor/slit`)
+            // Articulated Soviet-Industrial AI Bot + Valve TF2 / `dm-style` Dynamic Fresnel Rim Highlight!
+            // Guarantees APCA figure-ground readability against BOTH bright Snowy Winter & dark Gloomy Autumn!
             let lit = sky_ndotl * 0.55 + core_ndotl * core_att * 0.85 + sc_lit * 0.65;
+            let nv_dot = f_abs(hit_nx * rdx + hit_ny * rdy + hit_nz * rdz);
+            let rim1 = f_clamp(1.0 - nv_dot, 0.0, 1.0);
+            let rim = rim1 * rim1 * rim1 * 0.26;
             if hit_mat == 43 {
-                lr = 1.25; lg = 0.52; lb = 0.10; // Recessed warm amber visor / chest slit (NO acid cyan!)
+                lr = 1.25; lg = 0.52; lb = 0.10;
             } else if hit_mat == 42 {
-                lr = 0.22 * lit; lg = 0.15 * lit; lb = 0.075 * lit; // Aged Soviet brass
+                lr = 0.24 * lit + rim * 1.1; lg = 0.16 * lit + rim * 0.85; lb = 0.08 * lit + rim * 0.45;
             } else if hit_mat == 41 {
-                lr = 0.14 * lit; lg = 0.16 * lit; lb = 0.18 * lit; // Brushed titanium helmet
+                lr = 0.15 * lit + rim * 0.85; lg = 0.17 * lit + rim * 0.95; lb = 0.20 * lit + rim * 1.10;
             } else {
-                lr = 0.075 * lit; lg = 0.088 * lit; lb = 0.095 * lit; // Matte olive-gunmetal armor
+                lr = 0.065 * lit + rim * 0.75; lg = 0.078 * lit + rim * 0.85; lb = 0.088 * lit + rim * 0.95;
             }
             if bounce == 0 { primary_fg = 1; }
         } else if hit_kind == 5 {
@@ -750,7 +812,7 @@ fn k_render_arena(w: u32, h: u32,
             lr = placeholder_ad_r(hit_u, hit_v, sid, time_s) * lit;
             lg = placeholder_ad_g(hit_u, hit_v, sid, time_s) * lit;
             lb = placeholder_ad_b(hit_u, hit_v, sid, time_s) * lit;
-            if bounce == 0 {
+            if bounce == 0 || (bounce == 1 && from_mirror != 0 && primary_surf == 0) {
                 primary_surf = 6 + hit_id;
                 primary_u = hit_u; primary_v = hit_v;
             }
@@ -759,15 +821,22 @@ fn k_render_arena(w: u32, h: u32,
             if bounce == 0 { primary_fg = 1; }
         }
 
-        // ---- 7. Steel-Blue-to-Sodium Height Fog, Volumetric Sconce Halos, Absorptive Smoke & Sparks! ----
+        // ---- 7. 4-Season Atmospheric Height-Fog (Snowy Winter / Steamy Summer / Gloomy Autumn / Sunny Spring!) ----
         let y_mid = 0.5 * (roy + hy);
-        let fog_density = 0.017 * f_exp_neg(f_max(0.0, y_mid - 1.2) * 0.24) + 0.0038;
+        let fsx = f_clamp((hx - 28.0) * 0.125, 0.0, 1.0);
+        let fsz = f_clamp((hz - 28.0) * 0.125, 0.0, 1.0);
+        let fw_win = (1.0 - fsx) * fsz;
+        let fw_sum = fsx * fsz;
+        let fw_aut = fsx * (1.0 - fsz);
+        let fw_spr = (1.0 - fsx) * (1.0 - fsz);
+        let fog_base = fw_win * 0.0085 + fw_sum * 0.013 + fw_aut * 0.016 + fw_spr * 0.0085;
+        let fog_density = fog_base * f_exp_neg(f_max(0.0, y_mid - 1.2) * 0.26) + 0.0022;
         let fog_t = 1.0 - f_exp_neg(best_t * fog_density);
         let dist_core_xz = f_sqrt((hx - 32.0) * (hx - 32.0) + (hz - 32.0) * (hz - 32.0));
-        let warm_k = f_clamp(1.0 - dist_core_xz / 22.0, 0.0, 1.0);
-        let fog_r = 0.042 + warm_k * 0.175;
-        let fog_g = 0.065 + warm_k * 0.042;
-        let fog_b = 0.085 - warm_k * 0.045;
+        let warm_k = f_clamp(1.0 - dist_core_xz / 20.0, 0.0, 1.0);
+        let fog_r = (fw_win * 0.105 + fw_sum * 0.215 + fw_aut * 0.052 + fw_spr * 0.135) + warm_k * 0.105;
+        let fog_g = (fw_win * 0.165 + fw_sum * 0.135 + fw_aut * 0.064 + fw_spr * 0.180) + warm_k * 0.030;
+        let fog_b = (fw_win * 0.255 + fw_sum * 0.075 + fw_aut * 0.080 + fw_spr * 0.175) - warm_k * 0.028;
         lr = lr * (1.0 - fog_t) + fog_r * fog_t;
         lg = lg * (1.0 - fog_t) + fog_g * fog_t;
         lb = lb * (1.0 - fog_t) + fog_b * fog_t;
@@ -833,15 +902,43 @@ fn k_render_arena(w: u32, h: u32,
             }
         }
 
-        // Subtle muted drizzle streaks (Blade Runner 2049 damp atmosphere)
+        // 4-Season Atmospheric Particles (NW Snowflakes / NE Rising Steam Wisps / SE Autumn Drizzle / SW Sunlit Dew Motes!)
         if bounce == 0 && best_t > 2.5 {
-            let rx_s = hx * 1.7 + hy * 0.16;
-            let ry_s = hy * 0.55 + time_s * 13.0;
-            let rn = f_hash2(f_floor(rx_s * 2.5), f_floor(hz * 2.5));
-            let ry_f = f_fract(ry_s + rn * 7.0);
-            if rn > 0.955 && ry_f < 0.24 {
-                let rain_i = 0.14 * f_exp_neg(best_t * 0.035);
-                lr += rain_i * 0.55; lg += rain_i * 0.68; lb += rain_i * 0.80;
+            if fw_win > 0.35 {
+                // Freezing Snowy Winter drifting flakes
+                let snx = hx * 1.4 + f_sin(time_s * 1.6 + hy) * 0.35;
+                let sny = hy * 1.1 + time_s * 2.4;
+                let snn = f_hash2(f_floor(snx * 2.2), f_floor(hz * 2.2));
+                let snf = f_fract(sny + snn * 9.0);
+                if snn > 0.935 && snf < 0.16 {
+                    let sni = 0.24 * fw_win * f_exp_neg(best_t * 0.025);
+                    lr += sni * 0.85; lg += sni * 0.94; lb += sni * 1.05;
+                }
+            } else if fw_sum > 0.35 {
+                // Hot Steamy Summer rising vapor wisps
+                let stm = f_noise2(hx * 0.55 + time_s * 0.25, hy * 0.45 - time_s * 1.15);
+                if stm > 0.62 && hy < 11.0 {
+                    let st_a = (stm - 0.62) * 0.28 * fw_sum * f_exp_neg(best_t * 0.03);
+                    lr += st_a * 0.85; lg += st_a * 0.72; lb += st_a * 0.52;
+                }
+            } else if fw_aut > 0.35 {
+                // Moisty Gloomy Autumn falling drizzle streaks
+                let rx_s = hx * 1.7 + hy * 0.16;
+                let ry_s = hy * 0.55 + time_s * 13.0;
+                let rn = f_hash2(f_floor(rx_s * 2.5), f_floor(hz * 2.5));
+                let ry_f = f_fract(ry_s + rn * 7.0);
+                if rn > 0.955 && ry_f < 0.24 {
+                    let rain_i = 0.15 * fw_aut * f_exp_neg(best_t * 0.035);
+                    lr += rain_i * 0.58; lg += rain_i * 0.70; lb += rain_i * 0.82;
+                }
+            } else if fw_spr > 0.35 {
+                // Fresh Sparkling Sunny Spring floating pollen/dew sparkles
+                let spn = f_hash2(f_floor(hx * 2.0), f_floor(hz * 2.0));
+                let spf = f_fract(hy * 0.7 - time_s * 0.6 + spn * 8.0);
+                if spn > 0.95 && spf < 0.10 {
+                    let spi = 0.22 * fw_spr * f_exp_neg(best_t * 0.03);
+                    lr += spi * 0.95; lg += spi * 1.00; lb += spi * 0.82;
+                }
             }
         }
 
@@ -852,6 +949,7 @@ fn k_render_arena(w: u32, h: u32,
         acc_b += thru * lb * keep;
 
         if reflect_k < 0.05 || bounce + 1 >= max_bounces { break; }
+        from_mirror = if hit_kind == 1 && hit_mat == 8 { 1 } else { 0 };
         thru *= reflect_k;
         let dot_rn = rdx * hit_nx + rdy * hit_ny + rdz * hit_nz;
         rox = hx + hit_nx * 0.04; roy = hy + hit_ny * 0.04; roz = hz + hit_nz * 0.04;
@@ -1024,8 +1122,17 @@ fn pack_scene_uniforms(st: const gsim::ArenaSim&, w: const world::ArenaWorld&,
     let cp = cos(pitch); let sp = sin(pitch);
     let sy = sin(yaw);   let cyw = cos(yaw);
     let fx = sy * cp;  let fy = sp;  let fz = cyw * cp;
-    let rx = cyw;      let ry: f32 = 0.0; let rz = -sy;
-    let ux = -sy * sp; let uy = cp;  let uz = -cyw * sp;
+    let rx0 = cyw;      let ry0: f32 = 0.0; let rz0 = -sy;
+    let ux0 = -sy * sp; let uy0 = cp;       let uz0 = -cyw * sp;
+    // Apply critically damped FPS camera strafe-roll banking (zero GPU cost!)
+    let cr = if is_cctv { 1.0 as f32 } else { cos(st.player.cam_roll) };
+    let sr = if is_cctv { 0.0 as f32 } else { sin(st.player.cam_roll) };
+    let rx = rx0 * cr + ux0 * sr;
+    let ry = ry0 * cr + uy0 * sr;
+    let rz = rz0 * cr + uz0 * sr;
+    let ux = ux0 * cr - rx0 * sr;
+    let uy = uy0 * cr - ry0 * sr;
+    let uz = uz0 * cr - rz0 * sr;
 
     scene_f[0] = cx; scene_f[1] = cy; scene_f[2] = cz;
     scene_f[3] = fx; scene_f[4] = fy; scene_f[5] = fz;
@@ -1039,7 +1146,7 @@ fn pack_scene_uniforms(st: const gsim::ArenaSim&, w: const world::ArenaWorld&,
     scene_f[17] = CCTV_W;
     scene_f[18] = CCTV_H;
     scene_f[19] = st.player_flash;
-    scene_f[20] = sin(st.player.bob_phase);
+    scene_f[20] = sin(st.player.bob_phase) + st.player.sway_x * 38.0;
     scene_f[21] = abs(cos(st.player.bob_phase));
     scene_f[22] = st.player.recoil;
     scene_f[23] = f_clamp(st.player.hp / 100.0, 0.0, 1.0);

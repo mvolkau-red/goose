@@ -56,6 +56,8 @@ struct Actor {
     knockback_t: f32 = 0.0,
     land_brake_t: f32 = 0.0,
     land_dip: f32 = 0.0,
+    cam_roll: f32 = 0.0, // Velocity-banked strafe roll (+/-2.2 deg, ~110ms snap-back!)
+    sway_x: f32 = 0.0,   // Inertial turn weapon lag (+/-0.035 screen units)
     reload_t: f32 = 0.0,
     recoil: f32 = 0.0,
     bob_phase: f32 = 0.0,
@@ -201,6 +203,14 @@ fn step_actor_pmove(w: const world::ArenaWorld&, a: Actor&, inp: const PlayerInp
     let cy = cos(a.yaw);
     let fx = sy; let fz = cy;
     let rx = cy; let rz = -sy;
+    // Quantitative FPS Game-Feel Micro-Mechanics:
+    //  1) Velocity-banked camera strafe roll (max +/-2.1 deg = 0.036 rad, ~110ms critically damped settle!)
+    let lat_v = a.vx * rx + a.vz * rz;
+    let roll_tgt = clamp_f32(-lat_v * 0.0036, -0.036, 0.036);
+    a.cam_roll += (roll_tgt - a.cam_roll) * clamp_f32(DT * 16.0, 0.0, 1.0);
+    //  2) Inertial mouse/turn weapon sway lag (capped +/-0.032 screen units)
+    let sway_tgt = clamp_f32(-inp.yaw_d * 0.45 - lat_v * 0.0018, -0.032, 0.032);
+    a.sway_x += (sway_tgt - a.sway_x) * clamp_f32(DT * 14.0, 0.0, 1.0);
     var wx = fx * inp.fwd + rx * inp.strafe;
     var wz = fz * inp.fwd + rz * inp.strafe;
     let wlen = sqrt(wx * wx + wz * wz);

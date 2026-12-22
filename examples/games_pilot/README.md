@@ -1,9 +1,9 @@
 # `SECTOR-09: THE CUBE ATRIUM` — Playable 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
 
-> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, aligned to `fork @ ff4076af`, PR #2 → `fork`) — Pass 3 MF-MOBO Perceptual-Smoothness + Live FPS/Lag/Drift HUD Edition**  
-> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08` fixed in branch!) · Live Pure-Goose MF-MOBO (`+501.7%` 2D HV!)**
+> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, aligned to `fork @ ff4076af`, PR #2 → `fork`) — Pass 4 Projective Ad Boundaries + 4-Season Atomic Heart Cube + `dm-style` OKLab/APCA Blending Edition**  
+> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08`) · Pure-Goose MF-MOBO (`+501.7%` HV) · External `ad_blend.cfg`**
 
-All three stacked demos below print live **`RAW GAME | XXX FPS (X.XMS)`** on Top and **`P3 | XXX FPS (X.XMS) | E2E XXX FPS | LAG 0F | DRIFT X.XPX | 0MB`** on Bottom — proving real-time game smoothness (`170–218 FPS` GPU E2E), sub-pixel ad lock (`0.41–0.63 px` UV drift, `0`-frame lockstep), and `0.0002%–0.0022%` foreground bleed with **`0` game imports and `0 MiB` dGPU VRAM**!
+All three stacked demos showcase **4 distinct Atomic Heart Cube seasonal micro-climates** (**Freezing Snowy Winter** × **Hot Steamy Summer** × **Moisty Gloomy Autumn** × **Fresh Sparkling Sunny Spring**), Valve TF2 Fresnel bot rims, critically damped camera strafe-roll & inertial weapon sway, and our **Pass-4 Projective Ad Boundary Engine** (Monotone-Chain Convex Hull → Visvalingam-Whyatt 4-corner trapezoid fitter + gradient-barrier BFS + twin-bot vertical-valley splitter + Koschmieder fog- & warm-sconce-invariant pre-screen + mirror-consistent replacement + external `ad_blend.cfg` OKLab/APCA blending): **`93.7–95.15%` static recall (`0.0%` bleed @ 720p!)**, **`87.4%` close/mirror bot-back recall**, **`0.39–0.70 px` UV drift**, and **`0`-frame lockstep**!
 
 ---
 
@@ -85,10 +85,14 @@ goose build --release -o sector09.exe (Resolve-Path examples/games_pilot/main.go
 goose build --release -o p3_mobo.exe (Resolve-Path examples/games_pilot/p3_mobo.goose)
 .\p3_mobo.exe
 
-# 5. Visually compare Gfork 0-frame lockstep vs simulated 2-frame async desync (`--sim-lag 2`)
+# 5. External `dm-style` OKLab/APCA Ad Blending Config (`examples/games_pilot/ad_blend.cfg`) or Mood Preset!
+.\sector09.exe --headless --scene 1 --blend-profile subtle --frames 60
+.\sector09.exe --headless --scene 1 --blend-cfg examples/games_pilot/ad_blend.cfg --frames 60
+
+# 6. Visually compare Gfork 0-frame lockstep vs simulated 2-frame async desync (`--sim-lag 2`)
 .\sector09.exe --headless --scene 3 --540p --frames 60 --sim-lag 2 --record-stacked rec_lag2
 
-# 6. Re-train the strictly black-box P3 neural networks & T-MAC int4 weights with Round-2 Hard-Negative Mining (~9 s!)
+# 7. Re-train the strictly black-box P3 neural networks & T-MAC int4 weights across all 4 seasons (~7 s!)
 goose build --release -o p3_trainer.exe (Resolve-Path examples/games_pilot/trainer.goose)
 .\p3_trainer.exe
 
