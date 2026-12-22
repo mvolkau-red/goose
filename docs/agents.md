@@ -55,13 +55,13 @@
 | Checked chaos / VOPR binary (`-O3` + `GS_DEBUG` + contracts ON) | `goose build --profile checked file.goose -o app_chk` |
 | Peak release binary | `goose build --release --cpu=native --lto=thin file.goose -o app` |
 | Run `@expect` / `expect` tests | `goose test file.goose` |
-| Full CI verification gate (incl. `surviving_traps`) | `goose check --verdict --format=json file.goose` (or `--format=sarif` / `GOOSE_FORMAT=json`) |
+| Full CI verification gate (incl. `surviving_traps`) | `goose check --verdict=full --format=json file.goose` (or `--format=sarif` / `GOOSE_FORMAT=json`) |
 | FFI / `trusted` / effect supply-chain perimeter | `goose check --audit --format=json --audit-policy policy.txt file.goose` |
 | Profile slow `#run` / `#check` blocks | `goose check --comptime-trace file.goose` |
-| Explain error code or apply proven auto-fixes | `goose explain <CODE>` / `goose fix --apply-proven file.goose` |
+| Explain error code or apply proven auto-fixes | `goose explain <CODE>` / `goose fix file.goose` |
 | Audit, shrink, check, or query TLA+ specs | `goose tla audit Spec [--deep --base --faults K=v --unfair]` · `goose tla shrink Spec [--cfg\|--core]` · `goose tla check Spec` |
 | Deterministic VOPR / schedule search / replay | `goose sim file.goose --seed 1 --check-coverage --verify-determinism` / `--explore-schedules 64 --explore-depth 6` / `--replay-schedule '1,1,0'` |
-| Static compiler queries (`validity`/`effects`/`cache`) | `goose query validity file.goose Fn src inv` · `goose query effects file.goose Fn --require noalloc,noblock,nopanic` · `goose query cache` |
+| Static compiler queries (`validity`/`effects`/`goals`/`unslop`/`cache`) | `goose query validity file.goose Fn src inv` · `goose query effects file.goose Fn --require noalloc,noblock,nopanic` · `goose query goals\|unslop\|cache` |
 | Build & install pure-Goose CLI suite (`ggrep`/`gfd`/`gdu`/`gjq`/`gawk`) | `goose do cli-tools` (installs into `$GOOSE_HOME/bin/`) |
 | Canonical formatting gate | `goose format --verify file.goose` |
 

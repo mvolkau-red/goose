@@ -89,6 +89,21 @@ fn ring_free(h: i64) { http_io::ior_ring_free(h); }
 fn listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 =
     http_io::ior_listen(h, host, port, reuseport);
 
+// Stage 45B (`CP-030`): Outbound non-blocking connect adopting socket directly into the ring.
+// Returns `(slot, gen, ok)`.
+fn connect(h: i64, host: const u8[:], port: i64, timeout_ms: i64 = 5000) -> i64, i64, bool {
+    let packed = http_io::ior_connect(h, host, port, timeout_ms);
+    if packed < 0 { return -1, 0, false; }
+    let slot = packed & 0xFFFFFFFF;
+    let gen = ((packed as! u64) >> 32) as i64;
+    return slot, gen, true;
+}
+
+// Stage 45B (`CP-030`): Enable Linux kTLS AES-GCM-128/256 offload on an active ring slot (returns false on non-Linux).
+fn enable_ktls(h: i64, slot: i64, gen: i64, is_tx: bool,
+               key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> bool =
+    http_io::ior_enable_ktls(h, slot, gen, is_tx, key, iv, salt, rec_seq);
+
 fn adopt_listen(h: i64, listen_fd: i64) -> bool = http_io::ior_adopt_listen(h, listen_fd);
 fn local_port(h: i64) -> i64 = http_io::ior_local_port(h);
 fn wake_fd(h: i64) -> i64 = http_io::ior_wake_fd(h);

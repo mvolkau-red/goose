@@ -17,18 +17,18 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Library and tools
 
-* [Standard library](stdlib.md): forty+ modules under `stdlib/` — core data
+* [Standard library](stdlib.md): 97 modules under `stdlib/` (110 incl. `platform/` & `specs/`) — core data
   structures (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
-  `slot_pool`, `slice_pool`, `bits`), math (`vec`, `mat`, `quat`, `math`), OS/tooling
-  (`os`, `fs`, `proc`, `cli`, `build`, `comptime`, `ffi`, `test`), formats/SWAR (`binary`,
-  `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`), web/crypto (`http`, `html`,
-  `sse`, `crypto`, `oidc`, `sql`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_columns`), verification, living docs & GPU (`tla`, `spec`, `law`, `doc`, `cas`, `sim`,
-  `linearize`, `elle`, `egraph`, `cap`, `checks`, `exception`, `gpu`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`), plus `gfx`,
-  `audio`, `physics`, `ui`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_ml`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, and `gfork_pack` packages (plus DR, sympathy & silicon autotuning tools `tools/dr_gameday.goose`, `tools/sympathy.goose`, `tools/tune.goose`, `scripts/dr_drill.sh`, and `test/dr_gameday_sim.goose`).
+  `slot_pool`, `slice_pool`, `bits`, `csr`, `ilp`), math (`vec`, `mat`, `quat`, `math`), OS/tooling
+  (`os`, `fs`, `fs_par`, `proc`, `cli`, `build`, `comptime`, `ffi`, `test`, `prof`), formats/SIMD/codecs (`binary`,
+  `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`, `vsimd`, `sort_simd`, `blake3`, `zstd`, `gzip`, `brotli`, `lz4`), web/net/storage (`http`, `http_client`, `html`,
+  `sse`, `web_rt`, `web_routes`, `io_ring`, `crypto`, `oidc`, `s3`, `pgwire`, `sql`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_views`, `gfork_query`, `gfork_columns`, `parquet`, `parquet_par`, `arrow_ipc`), verification, living docs & GPU (`tla`, `spec`, `law`, `doc`, `cas`, `sim`,
+  `linearize`, `elle`, `egraph`, `cap`, `checks`, `exception`, `gpu`, `gpu_col`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`), plus `gfx`,
+  `audio`, `physics`, `ui`, `http_io`, `tcp`, `sqlite`, `tls_crypto`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_bridge`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_ml`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, and `gfork_pack` packages (plus DR, sympathy & silicon autotuning tools `tools/dr_gameday.goose`, `tools/sympathy.goose`, `tools/tune.goose`, `scripts/dr_drill.sh`, and `test/dr_gameday_sim.goose`).
 * [Live 98/2 Capability & Bridge Matrix](gfork_capability_matrix.md): live-tracked, file:line-verified status across all 12 rival domains (SQLite/Turso, FoundationDB, SpacetimeDB, TigerBeetle, Valkey, DuckDB, ClickHouse, Kafka, NATS, RabbitMQ, Temporal/Restate, Turbopuffer), subsystem ceilings, and principled 2% bridges.
-* [Gfork Active Roadmaps & Correction Ledger](design/future_plan_phases37_plus.md): active roadmap for Phases 37–45 (incl. promoted Post-Goose MEVE `43D`/`43E` & offline `goose tune` `44D`) + [Phases 46–49+ Roadmap](design/future_plan_phases46_plus.md) covering prod replay, mixed-version upgrade proofs, hosted `--shared` dylib + first-class C#/.NET & polyglot SDKs, zero-IndexedDB browser `OpfsBlockDev` sync, `.note.gfork.cert`, and fused verified Agent Memory + `fff`-class Codebase Search; plus the [Living Correction & Distillation Plan](design/correction_plan.md).
+* [Gfork Active Roadmaps & Correction Ledger](design/future_plan_phases37_plus.md): **Phases 37–45 ✅ 100% COMPLETE** (incl. MEVE `43D`/`43E`, `gfork_ml`/`goose tune` `44A`–`44D`, Active-Pair `ProofForest` E-Graph `45A`, & Live Distributed Scale-Out + 0-Avro 2% Bridges + 4 Demos `45B`) → handing off to **[Phases 46–49+ Roadmap](design/future_plan_phases46_plus.md)** (**start at `Step 46-0`** → prod replay, mixed-version upgrade proofs, hosted `--shared` dylib + first-class C#/.NET & polyglot SDKs, zero-IndexedDB browser `OpfsBlockDev` sync, `.note.gfork.cert`, and fused verified Agent Memory + `fff`-class Codebase Search); plus the [Living Correction & Distillation Plan](design/correction_plan.md).
 * [TLA+ Adoption Guide & Live TLA+ Capability Matrix](gfork_tla_adoption_guide.md): Tier-1 `tlc`, Tier-2 `tla2goose`, `--lift` / `--lift-gpu`, Z3 `--prove`, `goose tla` PR audit/shrink/mutation, and live by-tier support vs. gap tracking.
-* [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0, GLSL/SPIR-V 1.3 & WebGPU WGSL (`gpu_wgsl`) lowering, static Z3/BCE abortfree + race-free proofs, linear DMA handles (`stdlib/gpu.goose`), GPU Exact BFS (`gpu_bfs`), and GPU multi-seed VOPR (`gpu_vopr`).
+* [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0, GLSL/SPIR-V 1.3 (incl. optional `VK_KHR_shader_atomic_int64` & async transfer queue) & WebGPU WGSL (`gpu_wgsl`) lowering, static Z3/BCE abortfree + race-free proofs, `gpu::open_best()`, linear DMA handles (`stdlib/gpu.goose`), compressed 4-bit GPU SMEM (`gpu_hybrid`), GPU Exact BFS (`gpu_bfs`), and GPU multi-seed VOPR (`gpu_vopr`).
 * [The command line](command_line.md): every command and option of
   `goose`: running, building and checking programs, what the compiler
   prints, writing the C yourself, the formatter and the language server.
@@ -47,7 +47,7 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Benchmarks
 
-* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Phase 39 Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`), Phase 40 & 40.5 Quantitative Verification / `gfork_evolve` / `gfork_decide`, Phase 41 Fused EDA / Durable VSR / `gfork_crdt` / Certified DR, Phase 42 Non-Java TLA+ & `#sm::machine` DX, Phase 43 12/12 Production Domain Core + MEVE (`BitPackedSoA`, `EliasFano`, `SplitSoA`), and Phase 44 Verified Sub-Microsecond ML Economy (`gfork_ml`, `ModelSlotRing`, Real-Game `P3` WebP, `tools/tune.goose`, compressed GPU SMEM).
+* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Phase 39 Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`), Phase 40 & 40.5 Quantitative Verification / `gfork_evolve` / `gfork_decide`, Phase 41 Fused EDA / Durable VSR / `gfork_crdt` / Certified DR, Phase 42 Non-Java TLA+ & `#sm::machine` DX, Phase 43 12/12 Production Domain Core + MEVE (`BitPackedSoA`, `EliasFano`, `SplitSoA`), Phase 44 Verified Sub-Microsecond ML Economy (`gfork_ml`, `ModelSlotRing`, Real-Game `P3` WebP, `tools/tune.goose`, compressed GPU SMEM), and Phase 45 Active-Pair Parallel Proof-Producing E-Graph, `HttpConnPool` (`80.58×`), `0x474B` CRDT/Edge Relays & 4 Distributed Demos.
 * [Summary](../bench/summary.md): what the sixteen benchmarks show, gains
   and losses, and why.
 * [Results](../bench/results.md): every measurement, against idiomatic and

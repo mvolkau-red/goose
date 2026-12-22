@@ -612,6 +612,83 @@ fn emit_router() {
     emit(dcode[..]);
     emit("}\n");
     emit(str("export fn goose_web_route_count() -> i64 { return ", rcount, "; }\n"));
+    // Stage 45B (`CP-146`): Zero-runtime-cost comptime OpenAPI 3.1 JSON descriptor for all `#web::get`/`#web::post`/`#web::sse` paths!
+    // Flattens `rspecs` via iteration (variable-size structs) so multi-method routes group cleanly under one path key.
+    var oa_arena: u8[>..] = [];
+    var oa_po: i64[>..] = [];
+    var oa_pl: i64[>..] = [];
+    var oa_mb: u8[>..] = [];
+    for r in rspecs {
+        let po = oa_arena.len;
+        oa_arena.append(r.path[..]);
+        oa_po.push(po);
+        oa_pl.push(r.path.len);
+        let m = r.method[..];
+        var mbit: u8 = 2;
+        if m == "GET" || m == "*" { mbit = 1; }
+        else if m == "POST" { mbit = 2; }
+        else if m == "PUT" { mbit = 4; }
+        else if m == "DELETE" { mbit = 8; }
+        else if m == "PATCH" { mbit = 16; }
+        else if m == "HEAD" { mbit = 32; }
+        else if m == "OPTIONS" { mbit = 64; }
+        oa_mb.push(mbit);
+    }
+    var oa: u8[>..] = [];
+    oa.append("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"gfork-web\",\"version\":\"1.0.0\"},\"paths\":{");
+    var emitted_path: bool[>..] = [];
+    emitted_path.resize(oa_po.len, false);
+    let mkeys: const u8[:][7] = ["get", "post", "put", "delete", "patch", "head", "options"];
+    var first_p = true;
+    for i in 0..oa_po.len {
+        if emitted_path[i] { continue; }
+        if !first_p { oa.push(','); }
+        first_p = false;
+        oa.push('"');
+        let raw_p = oa_arena[oa_po[i]..oa_po[i] + oa_pl[i]];
+        var pi: i64 = 0;
+        while pi < raw_p.len {
+            if raw_p[pi] == ':' && (pi == 0 || raw_p[pi - 1] == '/') {
+                oa.push('{');
+                pi += 1;
+                while pi < raw_p.len && raw_p[pi] != '/' {
+                    let cb = raw_p[pi];
+                    if cb == '"' || cb == '\\' { oa.push('\\'); }
+                    oa.push(cb);
+                    pi += 1;
+                }
+                oa.push('}');
+            } else {
+                let cb = raw_p[pi];
+                if cb == '"' || cb == '\\' { oa.push('\\'); }
+                oa.push(cb);
+                pi += 1;
+            }
+        }
+        oa.append("\":{");
+        var emitted_m: u8 = 0;
+        for j in i..oa_po.len {
+            if emitted_path[j] || oa_arena[oa_po[j]..oa_po[j] + oa_pl[j]] != raw_p { continue; }
+            emitted_path[j] = true;
+            emitted_m |= oa_mb[j];
+        }
+        var first_m = true;
+        for mi in 0..7 {
+            if (emitted_m & ((1 as u8) << (mi as! u8))) == 0 { continue; }
+            if !first_m { oa.push(','); }
+            first_m = false;
+            oa.push('"');
+            oa.append(mkeys[mi]);
+            oa.append("\":{\"responses\":{\"200\":{\"description\":\"ok\"}}}");
+        }
+        oa.push('}');
+    }
+    oa.append("}}");
+    var oafn: u8[>..] = [];
+    oafn.append("pure fn web_openapi_json() -> const u8[:] { return \"");
+    append_str_lit(oafn, oa[..]);
+    oafn.append("\"; }\n");
+    emit(oafn[..]);
     emit("fn __web_init_db(db: i64) {\n");
     if init_db_fn.len > 0 {
         emit("    ");

@@ -31,15 +31,15 @@
 
 </details>
 
-The standard library has forty+ modules under `stdlib/`: core
+The standard library has 97 top-level modules under `stdlib/` (110 incl. `platform/` & `specs/`): core
 modules (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
 `slot_pool`, `slice_pool`, `bits`, `vec`, `mat`, `quat`, `math`, `os`, `path`, `time`,
 `comptime`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `exception`),
-plus fork modules for SWAR/web/tooling/verification/GPU (`swar`,
-`dust`, `derive`, `fs`, `proc`, `cli`, `build`, `test`, `cap`, `checks`,
-`http`, `html`, `sse`, `crypto`, `oidc`, `sql`, `tla`, `spec`, `law`, `doc`, `cas`, `sim`, `linearize`, `elle`,
-`egraph`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_columns`, `gpu`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`, and internal helper `slice_pool_internal`). The `audio`, `gfx`,
-`physics`, `ui`, `cuda_rt`, `vk_rt`, `tls_crypto`, `gfork_tla`, `gfork_cluster`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, and `gfork_pack` modules are provided by external/local packages
+plus fork modules for SIMD/codecs/web/net/storage/verification/GPU (`swar`, `vsimd`, `sort_simd`, `blake3`, `zstd`, `gzip`, `brotli`, `lz4`, `csr`, `ilp`,
+`dust`, `derive`, `fs`, `fs_par`, `proc`, `cli`, `build`, `test`, `prof`, `cap`, `checks`,
+`http`, `http_client`, `html`, `sse`, `web_rt`, `web_routes`, `io_ring`, `crypto`, `oidc`, `s3`, `pgwire`, `sql`, `tla`, `spec`, `law`, `doc`, `cas`, `sim`, `linearize`, `elle`,
+`egraph`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_views`, `gfork_query`, `gfork_columns`, `parquet`, `parquet_par`, `arrow_ipc`, `gpu`, `gpu_col`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`, and internal helper `slice_pool_internal`). The `audio`, `gfx`,
+`physics`, `ui`, `http_io`, `tcp`, `sqlite`, `cuda_rt`, `vk_rt`, `tls_crypto`, `gfork_tla`, `gfork_cluster`, `gfork_bridge`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_ml`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, and `gfork_pack` modules are provided by external/local packages
 alongside `stdlib/`.
 See [fork_changes.md](fork_changes.md) for the fork modules' API overview and [gfork_gpu.md](gfork_gpu.md) for the verified GPU compute guide (`gpu`, `gpu_bfs`, `gpu_vopr`, `cuda_rt`, `vk_rt`).
 Import each module by name,

@@ -7,18 +7,22 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, merkle_log, trace_ir, tcp, comptime;
+import std, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime;
 
 namespace gfork_wire;
 
 const WIRE_MAGIC:         u16 = 0x474B; // "GK"
 const REQ_HDR_BYTES:      i64 = 16;
 const RESP_HDR_BYTES:     i64 = 20;
+const EXT_HDR_BYTES:      i64 = 40;     // Stage 45B (`CP-145`): [trace_id:16][span_id:8][min_lsn:u64le][tenant_id:u64le]
 const WIRE_FLAG_LZ4:      u8  = 1;      // Stage 43D: optional LZ4 payload compression for >= 2 KiB values (`0` header bloat!)
+const WIRE_FLAG_EXT:      u8  = 2;      // Stage 45B: optional 40 B causal/tenant extension header (`0 B` when off!)
+const WIRE_FLAG_MORE:     u8  = 8;      // Stage 45B: multi-frame `>4 MiB` streaming continuation flag
+const WIRE_FLAG_MASK:     u8  = WIRE_FLAG_LZ4 | WIRE_FLAG_EXT | WIRE_FLAG_MORE;
 const WIRE_LZ4_MIN_BYTES: i64 = 2048;
 const MAX_WIRE_KEY:   i64 = 65536;
 const MAX_WIRE_VAL:   i64 = 4259916; // 4 MiB + 64 KiB key + 76 B VSR2 header so OP_VSR_MSG carries max VSR2 frames
-const MAX_RX_BUF:       i64 = 4325468; // REQ_HDR_BYTES (16) + MAX_WIRE_KEY (65536) + MAX_WIRE_VAL (4259916)
+const MAX_RX_BUF:       i64 = REQ_HDR_BYTES + EXT_HDR_BYTES + MAX_WIRE_KEY + MAX_WIRE_VAL;
 const I64_MAX:          i64 = 9223372036854775807;
 const MAX_TTL_SEC:      i64 = 315360000;    // 10-year cap prevents `sec * 1000` / `* NS_PER_MS` i64 overflow!
 const MAX_TTL_MS:       i64 = 315360000000;
@@ -50,6 +54,11 @@ const OP_STREAM_PUB:     u8 = 18; // Stage 43C: Append ordered stream record (`k
 const OP_STREAM_CONSUME: u8 = 19; // Stage 43C: Range-read stream records (`key = part`, `val = from_seq:u64le + max_n:u32le`)
 const OP_CRDT_MERGE:     u8 = 20; // Stage 43C: Atomic semilattice GCounter/delta merge (`key = crdt_key`, `val = uleb128 delta`)
 const OP_CRDT_GET:       u8 = 21; // Stage 43C: Read canonical merged CRDT state (`key = crdt_key`)
+const OP_STREAM_CLAIM:   u8 = 22; // Stage 45B (`CP-145`): Lease-claim earliest ready stream item (`key=part`, `val=[now_ms:8][vis_ms:8]`)
+const OP_STREAM_ACK:     u8 = 23; // Stage 45B (`CP-145`): Fence-checked ack deleting stream item & lease (`key=part`, `val=[seq:8][fence:8]`)
+const OP_STREAM_NACK:    u8 = 24; // Stage 45B (`CP-145`): Fence-checked nack with backoff visibility (`key=part`, `val=[seq:8][fence:8][vis_ms:8]`)
+const OP_CRDT_SYNC:      u8 = 25; // Stage 45B (`CP-145`): All-8-family `gfork_crdt` delta-group (`0x5243`) + `0x03` CALM anti-entropy sync
+const OP_SCATTER_OP:     u8 = 26; // Stage 45B (`CP-145`): Local shard prefix fold (`val=[agg_op:1][max_n:4]`: 0=COUNT, 1=SUM_I64, 2=SCAN)
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
@@ -79,6 +88,108 @@ fn encode_req_flags(op: u8, flags: u8, req_id: u32, key: const u8[:], val: const
 
 fn encode_req(op: u8, req_id: u32, key: const u8[:], val: const u8[:], out: u8[>..]&) {
     encode_req_flags(op, 0, req_id, key, val, out);
+}
+
+// Stage 45B (`CP-145`): Optional 40-byte causal/tenant extension header (`WIRE_FLAG_EXT = 2`, 0 B overhead when off!).
+struct WireExtHdr {
+    trace_hi:  u64 = 0,
+    trace_lo:  u64 = 0,
+    span_id:   u64 = 0,
+    min_lsn:   u64 = 0,
+    tenant_id: u64 = 0,
+}
+
+fn encode_req_ext(op: u8, extra_flags: u8, req_id: u32, ext: const WireExtHdr&,
+                  key: const u8[:], val: const u8[:], out: u8[>..]&) {
+    let base = out.len;
+    out.resize(base + REQ_HDR_BYTES + EXT_HDR_BYTES, 0);
+    binary::put_u16le(out[..], base + 0, WIRE_MAGIC);
+    out[base + 2] = op;
+    out[base + 3] = (extra_flags & WIRE_FLAG_MASK) | WIRE_FLAG_EXT;
+    binary::put_u32le(out[..], base + 4, req_id);
+    binary::put_u32le(out[..], base + 8, key.len as! u32);
+    binary::put_u32le(out[..], base + 12, val.len as! u32);
+    binary::put_u64le(out[..], base + 16, ext.trace_hi);
+    binary::put_u64le(out[..], base + 24, ext.trace_lo);
+    binary::put_u64le(out[..], base + 32, ext.span_id);
+    binary::put_u64le(out[..], base + 40, ext.min_lsn);
+    binary::put_u64le(out[..], base + 48, ext.tenant_id);
+    if key.len > 0 { out.append(key); }
+    if val.len > 0 { out.append(val); }
+}
+
+pure fn decode_ext_hdr(buf: const u8[:], off: i64) -> WireExtHdr, bool {
+    if off < 0 || off + EXT_HDR_BYTES > buf.len { return WireExtHdr {}, false; }
+    return WireExtHdr {
+        trace_hi:  binary::u64le(buf, off + 0),
+        trace_lo:  binary::u64le(buf, off + 8),
+        span_id:   binary::u64le(buf, off + 16),
+        min_lsn:   binary::u64le(buf, off + 24),
+        tenant_id: binary::u64le(buf, off + 32),
+    }, true;
+}
+
+// Stage 45B (`CP-145`): Multi-frame `WIRE_FLAG_MORE = 8` streaming codec for `>4 MiB` payloads!
+fn encode_req_stream_chunks(op: u8, req_id: u32, key: const u8[:], payload: const u8[:],
+                            chunk_max: i64, out: u8[>..]&) -> i64 {
+    let lim = if chunk_max > 0 && chunk_max <= MAX_WIRE_VAL { chunk_max } else { 1048576 };
+    if payload.len == 0 {
+        encode_req_flags(op, 0, req_id, key, "", out);
+        return 1;
+    }
+    var off: i64 = 0;
+    var n_chunks: i64 = 0;
+    while off < payload.len {
+        let take = min(lim, payload.len - off);
+        let more = off + take < payload.len;
+        let fl: u8 = if more { WIRE_FLAG_MORE } else { 0 };
+        let kslice: const u8[:] = if n_chunks == 0 { key } else { "" };
+        encode_req_flags(op, fl, req_id, kslice, payload[off..off + take], out);
+        off += take;
+        n_chunks += 1;
+    }
+    return n_chunks;
+}
+
+fn decode_req_stream_chunks(buf: const u8[:], pos: i64&, op_out: u8&, req_id_out: u32&,
+                            key_out: u8[>..]&, payload_out: u8[>..]&, max_total: i64 = 67108864) -> bool {
+    key_out.clear();
+    payload_out.clear();
+    if max_total < 0 { return false; }
+    var p = pos;
+    var first = true;
+    while true {
+        if p < 0 || p + REQ_HDR_BYTES > buf.len { return false; }
+        let magic = binary::u16le(buf, p);
+        let op = buf[p + 2];
+        let fl = buf[p + 3];
+        let rid = binary::u32le(buf, p + 4);
+        let kl = binary::u32le(buf, p + 8) as i64;
+        let vl = binary::u32le(buf, p + 12) as i64;
+        if magic != WIRE_MAGIC || (fl & ~WIRE_FLAG_MASK) != 0 || (fl & WIRE_FLAG_LZ4) != 0 { return false; }
+        if kl < 0 || vl < 0 || kl > MAX_WIRE_KEY || vl > MAX_WIRE_VAL { return false; }
+        let ext_sz = if (fl & WIRE_FLAG_EXT) != 0 { EXT_HDR_BYTES } else { 0 };
+        let need = REQ_HDR_BYTES + ext_sz + kl + vl;
+        if need > buf.len - p { return false; }
+        let koff = p + REQ_HDR_BYTES + ext_sz;
+        let voff = koff + kl;
+        if first {
+            op_out = op;
+            req_id_out = rid;
+            if kl > 0 { key_out.append(buf[koff..voff]); }
+            first = false;
+        } else if op != op_out || rid != req_id_out {
+            return false;
+        }
+        if vl > max_total - payload_out.len { return false; }
+        if vl > 0 { payload_out.append(buf[voff..p + need]); }
+        p += need;
+        if (fl & WIRE_FLAG_MORE) == 0 {
+            pos = p;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Stage 43D: Auto-negotiates LZ4 via reserved header flag `rfl & 1` for values >= 2 KiB (bails if < 1.25x!).
@@ -348,7 +459,7 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         var vlen: i64 = 0;
         match rx[pos..pos + REQ_HDR_BYTES] {
             #bits(magic: u16le, rop: u8, rfl: u8, rid: u32le, kl: u32le, vl: u32le) => {
-                if magic == WIRE_MAGIC && (rfl == 0 || rfl == WIRE_FLAG_LZ4) {
+                if magic == WIRE_MAGIC && (rfl & ~WIRE_FLAG_MASK) == 0 {
                     ok_magic = true;
                     op = rop;
                     fl = rfl;
@@ -370,14 +481,21 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             encode_resp(ST_ERR, req_id, kv.global_lsn, "FRAME_TOO_LARGE", tx);
             return pos, true;
         }
-        let need = REQ_HDR_BYTES + klen + vlen;
+        let ext_sz = if (fl & WIRE_FLAG_EXT) != 0 { EXT_HDR_BYTES } else { 0 };
+        let need = REQ_HDR_BYTES + ext_sz + klen + vlen;
         if need > rx.len - pos { break; }
-        let koff = pos + REQ_HDR_BYTES;
+        let koff = pos + REQ_HDR_BYTES + ext_sz;
         let voff = koff + klen;
         let vend = pos + need;
         let key = rx[koff..voff];
         let is_lz4 = (fl & WIRE_FLAG_LZ4) != 0;
         pos += need;
+        if (fl & WIRE_FLAG_MORE) != 0 {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
+            encode_resp(ST_ERR, req_id, kv.global_lsn, "UNSUPPORTED_MORE", tx);
+            return pos, true;
+        }
         if is_lz4 {
             if !wire_decompress_lz4(rx[voff..vend], sc.lz4_tmp) {
                 flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
@@ -600,6 +718,205 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             if !ciok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
             else if !cf { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
             else { encode_resp(ST_OK, req_id, kv.global_lsn, sc.val_tmp[..], tx); }
+        } else if op == OP_STREAM_CLAIM {
+            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len != 16 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_CLAIM_REQ", tx);
+                continue;
+            }
+            let now_ms = binary::u64le(val, 0);
+            let vis_ms = max(1 as u64, binary::u64le(val, 8));
+            var lo: u8[>..] = [];
+            lo.push(0x04);
+            gfork_kv::tuple_append_bytes(lo, key);
+            let pfx_len = lo.len;
+            var hi: u8[>..] = [];
+            gfork_kv::tuple_subspace_end(lo[..], hi);
+            var out_ents: i64[>..] = [];
+            gfork_kv::kv_scan_range(kv, lo[..], hi[..], 1024, out_ents);
+            var claimed = false;
+            var io_err = false;
+            for ei in out_ents {
+                let ek = gfork_kv::entry_key(kv, ei);
+                var sp = pfx_len;
+                let eseq, ok_s = gfork_kv::tuple_decode_u64(ek, sp);
+                if !ok_s { continue; }
+                var lkey: u8[>..] = [];
+                lkey.push(0x05);
+                gfork_kv::tuple_append_bytes(lkey, key);
+                gfork_kv::tuple_append_u64(lkey, eseq);
+                sc.val_tmp.clear();
+                let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lkey[..], sc.val_tmp);
+                if !liok { io_err = true; break; }
+                var fence: u64 = 1;
+                var deliv: u32 = 1;
+                if lf && sc.val_tmp.len == 20 {
+                    let prev_fence = binary::u64le(sc.val_tmp[..], 0);
+                    let until_ms = binary::u64le(sc.val_tmp[..], 8);
+                    let prev_deliv = binary::u32le(sc.val_tmp[..], 16);
+                    if now_ms < until_ms { continue; }
+                    fence = prev_fence + 1;
+                    deliv = prev_deliv + 1;
+                }
+                var mval: u8[>..] = [];
+                let mf, miok = gfork_kv::kv_get(kv, core, dev, s, ek, mval);
+                if !miok { io_err = true; break; }
+                if !mf || mval.len > MAX_WIRE_VAL - 20 { continue; }
+                let vis_until: u64 = if vis_ms > 0xFFFFFFFFFFFFFFFF - now_ms { 0xFFFFFFFFFFFFFFFF } else { now_ms + vis_ms };
+                var lbuf: u8[20] = [0; 20];
+                binary::put_u64le(lbuf[..], 0, fence);
+                binary::put_u64le(lbuf[..], 8, vis_until);
+                binary::put_u32le(lbuf[..], 16, deliv);
+                let lsn_c, ok_c = gfork_kv::kv_put(kv, core, dev, s, lkey[..], lbuf[..]);
+                if !ok_c { io_err = true; break; }
+                var resp_b: u8[>..] = [];
+                binary::write_u64le(resp_b, eseq);
+                binary::write_u64le(resp_b, fence);
+                binary::write_u32le(resp_b, deliv);
+                resp_b.append(mval[..]);
+                encode_resp(ST_OK, req_id, lsn_c, resp_b[..], tx);
+                claimed = true;
+                break;
+            }
+            if io_err { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+            else if !claimed { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
+        } else if op == OP_STREAM_ACK {
+            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len != 16 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_ACK_REQ", tx);
+                continue;
+            }
+            let eseq = binary::u64le(val, 0);
+            let want_fence = binary::u64le(val, 8);
+            var lkey: u8[>..] = [];
+            lkey.push(0x05);
+            gfork_kv::tuple_append_bytes(lkey, key);
+            gfork_kv::tuple_append_u64(lkey, eseq);
+            sc.val_tmp.clear();
+            let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lkey[..], sc.val_tmp);
+            if !liok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            if !lf || sc.val_tmp.len != 20 || binary::u64le(sc.val_tmp[..], 0) != want_fence {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "FENCE_MISMATCH", tx);
+                continue;
+            }
+            var ekey: u8[>..] = [];
+            ekey.push(0x04);
+            gfork_kv::tuple_append_bytes(ekey, key);
+            gfork_kv::tuple_append_u64(ekey, eseq);
+            var batch = gfork_kv::KvBatch {};
+            gfork_kv::batch_del(batch, lkey[..]);
+            gfork_kv::batch_del(batch, ekey[..]);
+            let lsn_a, ok_a = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
+            if ok_a { encode_resp(ST_OK, req_id, lsn_a, "", tx); }
+            else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+        } else if op == OP_STREAM_NACK {
+            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len != 24 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_NACK_REQ", tx);
+                continue;
+            }
+            let eseq = binary::u64le(val, 0);
+            let want_fence = binary::u64le(val, 8);
+            let vis_at_ms = binary::u64le(val, 16);
+            var lkey: u8[>..] = [];
+            lkey.push(0x05);
+            gfork_kv::tuple_append_bytes(lkey, key);
+            gfork_kv::tuple_append_u64(lkey, eseq);
+            sc.val_tmp.clear();
+            let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lkey[..], sc.val_tmp);
+            if !liok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            if !lf || sc.val_tmp.len != 20 || binary::u64le(sc.val_tmp[..], 0) != want_fence {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "FENCE_MISMATCH", tx);
+                continue;
+            }
+            let prev_deliv = binary::u32le(sc.val_tmp[..], 16);
+            var lbuf: u8[20] = [0; 20];
+            binary::put_u64le(lbuf[..], 0, want_fence);
+            binary::put_u64le(lbuf[..], 8, vis_at_ms);
+            binary::put_u32le(lbuf[..], 16, prev_deliv);
+            let lsn_n, ok_n = gfork_kv::kv_put(kv, core, dev, s, lkey[..], lbuf[..]);
+            if ok_n { encode_resp(ST_OK, req_id, lsn_n, "", tx); }
+            else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+        } else if op == OP_CRDT_SYNC {
+            if key.len == 0 || key.len > 256 || val.len == 0 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_CRDT_SYNC", tx);
+                continue;
+            }
+            var ckey: u8[>..] = [];
+            ckey.push(0x06);
+            ckey.append(key);
+            sc.val_tmp.clear();
+            let cf, ciok = gfork_kv::kv_get(kv, core, dev, s, ckey[..], sc.val_tmp);
+            if !ciok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var merged: u8[>..] = [];
+            var ok_sync = false;
+            if val[0] == 0x03 && val.len >= 5 {
+                // `flow::commit_step_calm` 0x03 CALM delta frame: validate framing & prevent CRDT-kind clobber!
+                let olen = binary::u32le(val, 1) as i64;
+                if olen > 0 && olen <= val.len - 5 && (!cf || (sc.val_tmp.len >= 5 && sc.val_tmp[0] == 0x03)) {
+                    merged.append(val);
+                    ok_sync = true;
+                }
+            } else {
+                ok_sync = wire_crdt_sync_merge(if cf { sc.val_tmp[..] } else { "" }, val, merged);
+            }
+            if !ok_sync || merged.len > MAX_WIRE_VAL {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_CRDT_FRAME", tx);
+                continue;
+            }
+            let lsn_s, ok_m = gfork_kv::kv_put(kv, core, dev, s, ckey[..], merged[..]);
+            if ok_m { encode_resp(ST_OK, req_id, lsn_s, merged[..], tx); }
+            else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+        } else if op == OP_SCATTER_OP {
+            if !kv.cfg.ordered || val.len != 5 || val[0] > 2 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_SCATTER_REQ", tx);
+                continue;
+            }
+            let agg_op = val[0];
+            let max_n = min(4096, max(1, binary::u32le(val, 1) as i64));
+            var hi: u8[>..] = [];
+            if key.len > 0 {
+                gfork_kv::tuple_subspace_end(key, hi);
+            }
+            var out_ents: i64[>..] = [];
+            gfork_kv::kv_scan_range(kv, key, hi[..], max_n, out_ents);
+            var cnt: u64 = 0;
+            var written_cnt: u32 = 0;
+            var sum_v: u64 = 0;
+            var sbody: u8[>..] = [];
+            if agg_op == 2 { binary::write_u32le(sbody, 0); }
+            var io_err = false;
+            for ei in out_ents {
+                let ek = gfork_kv::entry_key(kv, ei);
+                if wire_is_reserved_key(ek) { continue; }
+                if agg_op == 1 || agg_op == 2 {
+                    sc.val_tmp.clear();
+                    let found, iok = gfork_kv::kv_get(kv, core, dev, s, ek, sc.val_tmp);
+                    if !iok { io_err = true; break; }
+                    if !found { continue; }
+                    cnt += 1;
+                    if agg_op == 1 && sc.val_tmp.len >= 8 {
+                        sum_v = sum_v + binary::u64le(sc.val_tmp[..], 0);
+                    } else if agg_op == 2 {
+                        if 8 + ek.len + sc.val_tmp.len > MAX_WIRE_VAL - sbody.len { break; }
+                        binary::write_u32le(sbody, ek.len as! u32);
+                        sbody.append(ek);
+                        binary::write_u32le(sbody, sc.val_tmp.len as! u32);
+                        sbody.append(sc.val_tmp[..]);
+                        written_cnt += 1;
+                    }
+                } else {
+                    cnt += 1;
+                }
+            }
+            if io_err {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
+            } else if agg_op == 2 {
+                binary::put_u32le(sbody[..], 0, written_cnt);
+                encode_resp(ST_OK, req_id, kv.global_lsn, sbody[..], tx);
+            } else {
+                var r16: u8[16] = [0; 16];
+                binary::put_u64le(r16[..], 0, cnt);
+                binary::put_u64le(r16[..], 8, sum_v);
+                encode_resp(ST_OK, req_id, kv.global_lsn, r16[..], tx);
+            }
         } else if op == OP_WAL_TAIL {
             // key = (from_lsn: u64le, from_pos: u64le, base_lsn: u64le) [24 bytes]
             if key.len != 24 {
@@ -1831,6 +2148,7 @@ enum FrameState {
 struct FrameCursor {
     state:         FrameState = FrameState.NeedHeader,
     op:            u8         = 0,
+    flags:         u8         = 0,
     req_id:        u32        = 0,
     klen:          i64        = 0,
     vlen:          i64        = 0,
@@ -1843,6 +2161,7 @@ struct FrameCursor {
 fn frame_cursor_reset(c: FrameCursor&) {
     c.state = FrameState.NeedHeader;
     c.op = 0;
+    c.flags = 0;
     c.req_id = 0;
     c.klen = 0;
     c.vlen = 0;
@@ -1865,14 +2184,16 @@ fn frame_cursor_advance(c: FrameCursor&, rx: const u8[:], pos: i64) -> bool {
         c.header_parses += 1;
         var ok_magic = false;
         var op: u8 = 0;
+        var fl: u8 = 0;
         var req_id: u32 = 0;
         var klen: i64 = 0;
         var vlen: i64 = 0;
         match rx[pos..pos + REQ_HDR_BYTES] {
             #bits(magic: u16le, rop: u8, rfl: u8, rid: u32le, kl: u32le, vl: u32le) => {
-                if magic == WIRE_MAGIC && rfl == 0 {
+                if magic == WIRE_MAGIC && (rfl & ~WIRE_FLAG_MASK) == 0 {
                     ok_magic = true;
                     op = rop;
+                    fl = rfl;
                     req_id = rid;
                     klen = kl;
                     vlen = vl;
@@ -1889,11 +2210,13 @@ fn frame_cursor_advance(c: FrameCursor&, rx: const u8[:], pos: i64) -> bool {
             c.too_large = true;
             return false;
         }
+        let ext_sz = if (fl & WIRE_FLAG_EXT) != 0 { EXT_HDR_BYTES } else { 0 };
         c.op = op;
+        c.flags = fl;
         c.req_id = req_id;
         c.klen = klen;
         c.vlen = vlen;
-        c.need = REQ_HDR_BYTES + klen + vlen;
+        c.need = REQ_HDR_BYTES + ext_sz + klen + vlen;
         c.state = FrameState.NeedPayload;
     }
     if c.state == FrameState.NeedPayload {
@@ -1912,12 +2235,86 @@ fn decode_req_canonical(buf: const u8[:], op_out: u8&, req_id_out: u32&,
     val_out.clear();
     var c = FrameCursor {};
     if !frame_cursor_advance(c, buf, 0) { return false; }
-    if c.need != buf.len { return false; }
+    if c.flags != 0 || c.need != buf.len { return false; }
     op_out = c.op;
     req_id_out = c.req_id;
     key_out.append(buf[REQ_HDR_BYTES..REQ_HDR_BYTES + c.klen]);
     val_out.append(buf[REQ_HDR_BYTES + c.klen..c.need]);
     return true;
+}
+
+// Stage 45B (`CP-145`): All-8-family `gfork_crdt` delta-group (`0x5243`) semilattice join helper!
+fn wire_crdt_sync_merge(cur_raw: const u8[:], inc_raw: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let inc_g = gfork_crdt::decode_delta_group(inc_raw);
+    if !inc_g.ok { return false; }
+    let inc_p = inc_raw[inc_g.off..inc_g.off + inc_g.len];
+    var has_cur = false;
+    var cur_p: const u8[:] = cur_raw[0..0];
+    var cur_epoch: u32 = inc_g.epoch;
+    if cur_raw.len > 0 {
+        let cur_g = gfork_crdt::decode_delta_group(cur_raw);
+        if !cur_g.ok || cur_g.kind != inc_g.kind { return false; }
+        if cur_g.epoch != 0 && inc_g.epoch != 0 && cur_g.epoch != inc_g.epoch { return false; }
+        has_cur = true;
+        cur_p = cur_raw[cur_g.off..cur_g.off + cur_g.len];
+        if cur_g.epoch > cur_epoch { cur_epoch = cur_g.epoch; }
+    }
+    var mpay: u8[>..] = [];
+    var cp: i64 = 0;
+    var ip: i64 = 0;
+    if inc_g.kind == gfork_crdt::KIND_GCOUNTER {
+        var a = gfork_crdt::GCounter {}; var b = gfork_crdt::GCounter {};
+        if has_cur && (!gfork_crdt::decode_gcounter_delta(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_gcounter_delta(inc_p, ip, b) || ip != inc_p.len { return false; }
+        gfork_crdt::gcounter_join(a, b);
+        gfork_crdt::encode_gcounter_delta(a, mpay);
+    } else if inc_g.kind == gfork_crdt::KIND_PNCOUNTER {
+        var a = gfork_crdt::PNCounter {}; var b = gfork_crdt::PNCounter {};
+        if has_cur && (!gfork_crdt::decode_pncounter_delta(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_pncounter_delta(inc_p, ip, b) || ip != inc_p.len { return false; }
+        gfork_crdt::pncounter_join(a, b);
+        gfork_crdt::encode_pncounter_delta(a, mpay);
+    } else if inc_g.kind == gfork_crdt::KIND_LWWREG {
+        var a = gfork_crdt::LWWReg<i64> { val: 0 }; var b = gfork_crdt::LWWReg<i64> { val: 0 };
+        if has_cur && (!gfork_crdt::decode_lww_i64(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_lww_i64(inc_p, ip, b) || ip != inc_p.len { return false; }
+        if has_cur { gfork_crdt::lww_join(a, b); } else { a = b; }
+        gfork_crdt::encode_lww_i64(a, mpay);
+    } else if inc_g.kind == gfork_crdt::KIND_MVREG {
+        var a = gfork_crdt::MVReg<i64> {}; var b = gfork_crdt::MVReg<i64> {};
+        if has_cur && (!gfork_crdt::decode_mvreg_i64(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_mvreg_i64(inc_p, ip, b) || ip != inc_p.len { return false; }
+        if !gfork_crdt::mvreg_join(a, b) { return false; }
+        gfork_crdt::encode_mvreg_i64(a, mpay);
+    } else if inc_g.kind == gfork_crdt::KIND_AWSET {
+        var a = gfork_crdt::AWSet<i64> {}; var b = gfork_crdt::AWSet<i64> {};
+        if has_cur && (!gfork_crdt::decode_awset_i64(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_awset_i64(inc_p, ip, b) || ip != inc_p.len { return false; }
+        if !gfork_crdt::awset_join(a, b) { return false; }
+        gfork_crdt::encode_awset_i64(a, mpay);
+    } else if inc_g.kind == gfork_crdt::KIND_EWFLAG {
+        var a = gfork_crdt::EWFlag {}; var b = gfork_crdt::EWFlag {};
+        if has_cur && (!gfork_crdt::decode_ewflag(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_ewflag(inc_p, ip, b) || ip != inc_p.len { return false; }
+        if !gfork_crdt::ewflag_join(a, b) { return false; }
+        gfork_crdt::encode_ewflag(a, mpay);
+    } else if inc_g.kind == gfork_crdt::KIND_DWFLAG {
+        var a = gfork_crdt::DWFlag {}; var b = gfork_crdt::DWFlag {};
+        if has_cur && (!gfork_crdt::decode_dwflag(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_dwflag(inc_p, ip, b) || ip != inc_p.len { return false; }
+        if !gfork_crdt::dwflag_join(a, b) { return false; }
+        gfork_crdt::encode_dwflag(a, mpay);
+    } else if inc_g.kind == gfork_crdt::KIND_AWMAP {
+        var a = gfork_crdt::AWMap<i64, i64> {}; var b = gfork_crdt::AWMap<i64, i64> {};
+        if has_cur && (!gfork_crdt::decode_awmap_i64(cur_p, cp, a) || cp != cur_p.len) { return false; }
+        if !gfork_crdt::decode_awmap_i64(inc_p, ip, b) || ip != inc_p.len { return false; }
+        if !gfork_crdt::awmap_join(a, b) { return false; }
+        gfork_crdt::encode_awmap_i64(a, mpay);
+    } else {
+        return false;
+    }
+    return gfork_crdt::encode_delta_group(inc_g.kind, inc_g.flags, cur_epoch, mpay[..], out);
 }
 
 // Auto-detects binary (`0x474B`) vs RESP3 (`*`) with DoS-bounded RX buffering, 3-state `FrameCursor`

@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, sim, storage_sim, gfork_core, crypto, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
+import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, sim, storage_sim, gfork_core, crypto, log, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
 
 namespace web_rt;
 
@@ -323,18 +323,20 @@ struct TxBuf {
 
 // Allocated from `h2_data_pool` ONLY for HTTP/2 requests carrying DATA frames (`POST /echo`, `POST /api/...`).
 struct H2StreamReq {
-    sid:        u32       = 0,
-    method_len: u16       = 0,
-    path_len:   u16       = 0,
-    query_len:  u16       = 0,
-    auth_len:   u16       = 0,
-    body_len:   i32       = 0,
-    accept_enc: u8        = 0,
-    method:     u8[16]    = [0; 16],
-    path:       u8[256]   = [0; 256],
-    query:      u8[1024]  = [0; 1024],
-    auth:       u8[512]   = [0; 512],
-    body:       u8[16384] = [0; 16384],
+    sid:             u32       = 0,
+    method_len:      u16       = 0,
+    path_len:        u16       = 0,
+    query_len:       u16       = 0,
+    auth_len:        u16       = 0,
+    traceparent_len: u16       = 0,
+    body_len:        i32       = 0,
+    accept_enc:      u8        = 0,
+    method:          u8[16]    = [0; 16],
+    path:            u8[256]   = [0; 256],
+    query:           u8[1024]  = [0; 1024],
+    auth:            u8[512]   = [0; 512],
+    traceparent:     u8[64]    = [0; 64],
+    body:            u8[16384] = [0; 16384],
 }
 
 struct PendingWrite {
@@ -765,8 +767,9 @@ root struct Ctx {
     h2_in_method: u8[>..]                       = [],
     h2_in_path:   u8[>..]                       = [],
     h2_in_query:  u8[>..]                       = [],
-    h2_in_auth:   u8[>..]                       = [],
-    h2_in_body:   u8[>..]                       = [],
+    h2_in_auth:        u8[>..]                       = [],
+    h2_in_traceparent: u8[>..]                       = [],
+    h2_in_body:        u8[>..]                       = [],
     scratch:      u8[>..]                       = [],
     scratch2:     u8[>..]                       = [],
     h2_hblk:      u8[>..]                       = [],
@@ -1010,39 +1013,171 @@ fn send_401_cold(ctx: Ctx&, port: linear http::ResponsePort) {
     send_bytes(ctx, port, ctx.wbuf, 401, "text/plain", "unauthorized");
 }
 
-// On-demand HTTP/1.1 `X-Gfork-LSN` request header parser for authenticated RYW routes (0 cost on 1/3-param routes).
-// Pipelining-safe: slices from current request's `ctx.m_off`, skips request line, and rejects trailing garbage.
-fn req_gfork_lsn(ctx: const Ctx&) -> u64 {
-    if ctx.is_h2 || ctx.rbuf.len == 0 || ctx.m_off < 0 || ctx.m_off >= ctx.rbuf.len { return 0; }
+// Stage 45B (`CP-145`): On-demand zero-allocation HTTP/1.1 & H2 request header reader (0 hot-path tax when unused!).
+// shortcut: on HTTP/2 only captured request headers (`traceparent`, `authorization`) are retained in `H2Req`/`H2StreamReq`.
+fn req_header(ctx: const Ctx&, name: const u8[:]) -> const u8[:] {
+    if name.len == 0 { return ""; }
+    if ctx.is_h2 {
+        if eq_ignore_ascii_case(name, "traceparent") {
+            return if ctx.h2_from_buf { ctx.h2_in_traceparent[..] } else { http::h2_req_traceparent(ctx.h2_req) };
+        }
+        if eq_ignore_ascii_case(name, "authorization") { return auth_header(ctx); }
+        return "";
+    }
+    if ctx.rbuf.len == 0 || ctx.m_off < 0 || ctx.m_off >= ctx.rbuf.len { return ""; }
     let req = ctx.rbuf[ctx.m_off..];
     let hdr_end = find_bytes(req, "\r\n\r\n");
     let lim = if hdr_end >= 0 { hdr_end } else { req.len };
     let first_nl = find_bytes(req[..lim], "\r\n");
-    if first_nl < 0 { return 0; }
+    if first_nl < 0 { return ""; }
     var p: i64 = first_nl + 2;
     while p < lim {
         var e = p;
         while e < lim && req[e] != '\r' && req[e] != '\n' { e += 1; }
-        if e - p > 12 && eq_ignore_ascii_case(req[p..p + 12], "x-gfork-lsn:") {
-            var q = p + 12;
+        if e - p > name.len && req[p + name.len] == ':' && eq_ignore_ascii_case(req[p..p + name.len], name) {
+            var q = p + name.len + 1;
             while q < e && (req[q] == ' ' || req[q] == '\t') { q += 1; }
-            var acc: u64 = 0;
-            var digs: i64 = 0;
-            while q < e && req[q] >= '0' && req[q] <= '9' {
-                let d = (req[q] - '0') as u64;
-                if acc > (18446744073709551615 - d) / 10 { return 0; }
-                acc = acc * 10 + d;
-                digs += 1;
-                q += 1;
-            }
-            while q < e && (req[q] == ' ' || req[q] == '\t') { q += 1; }
-            if digs > 0 && q == e { return acc; }
-            return 0;
+            var r = e;
+            while r > q && (req[r - 1] == ' ' || req[r - 1] == '\t') { r -= 1; }
+            return req[q..r];
         }
         p = e + 1;
         if p < lim && req[p] == '\n' { p += 1; }
     }
-    return 0;
+    return "";
+}
+
+// Stage 45B (`CP-145`): Inbound W3C `traceparent` parser (00-<trace32>-<span16>-<flags2>) over H1 & H2!
+fn req_traceparent(ctx: const Ctx&) -> log::TraceCtx, bool {
+    let raw = req_header(ctx, "traceparent");
+    if raw.len == 0 { return log::TraceCtx {}, false; }
+    return log::parse_traceparent(raw);
+}
+
+// Stage 45B (`CP-146`): Flight-lite chunked HTTP/2 + HTTP/1.1 Arrow IPC multi-batch streaming helpers!
+fn flight_write_h2_start(w: u8[>..]&, sid: u32) {
+    var hblk: u8[>..] = [];
+    http::hpack_encode_response(hblk, 200, ARROW_IPC_CTYPE, -1);
+    http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS, sid, hblk[..]);
+}
+
+// Splits arbitrarily large Arrow IPC batches into RFC 9113 `<= 16384 B` DATA frames (0 FRAME_SIZE_ERROR / panic!).
+fn flight_write_h2_batch(w: u8[>..]&, sid: u32, arrow_batch: const u8[:], is_last: bool = false) {
+    if arrow_batch.len == 0 {
+        if is_last { http::h2_write_frame(w, http::H2_DATA, http::H2_FLAG_END_STREAM, sid, ""); }
+        return;
+    }
+    var off: i64 = 0;
+    while off < arrow_batch.len {
+        let take = min(http::H2_MAX_FRAME_SIZE, arrow_batch.len - off);
+        let fin = is_last && (off + take >= arrow_batch.len);
+        let fl: u8 = if fin { http::H2_FLAG_END_STREAM } else { 0 };
+        http::h2_write_frame(w, http::H2_DATA, fl, sid, arrow_batch[off..off + take]);
+        off += take;
+    }
+}
+
+fn flight_write_h1_start(w: u8[>..]&, keep_alive: bool = true) {
+    w.append("HTTP/1.1 200 OK\r\nContent-Type: ");
+    w.append(ARROW_IPC_CTYPE);
+    w.append("\r\nTransfer-Encoding: chunked\r\nConnection: ");
+    w.append(if keep_alive { "keep-alive\r\n\r\n" } else { "close\r\n\r\n" });
+}
+
+fn flight_write_h1_batch(w: u8[>..]&, arrow_batch: const u8[:]) {
+    if arrow_batch.len == 0 { return; }
+    let hex = "0123456789abcdef";
+    var n = arrow_batch.len as! u64;
+    var tmp: u8[16] = [0; 16];
+    var k: i64 = 0;
+    while n > 0 { tmp[k] = hex[(n & 15) as i64]; n >>= 4; k += 1; }
+    while k > 0 { k -= 1; w.push(tmp[k]); }
+    w.append("\r\n");
+    w.append(arrow_batch);
+    w.append("\r\n");
+}
+
+fn flight_write_h1_end(w: u8[>..]&) {
+    w.append("0\r\n\r\n");
+}
+
+pure fn is_ident_byte(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+// Stage 45B (`CP-146`): Connect-JSON (`POST /pkg.Svc/Method`) & Verified Webhook HMAC ACL helpers!
+fn connect_parse_route(path: const u8[:]) -> const u8[:], const u8[:], bool {
+    if path.len < 4 || path[0] != '/' { return "", "", false; }
+    let sl = find_byte(path[1..], '/');
+    if sl <= 0 || sl + 2 >= path.len { return "", "", false; }
+    let svc = path[1..1 + sl];
+    let meth = path[2 + sl..];
+    var has_dot = false;
+    var prev_dot = true;
+    for b in svc {
+        if b == '.' {
+            if prev_dot { return "", "", false; }
+            has_dot = true;
+            prev_dot = true;
+        } else if is_ident_byte(b) {
+            prev_dot = false;
+        } else {
+            return "", "", false;
+        }
+    }
+    if !has_dot || prev_dot || meth.len == 0 { return "", "", false; }
+    for b in meth {
+        if !is_ident_byte(b) { return "", "", false; }
+    }
+    return svc, meth, true;
+}
+
+fn webhook_verify_hmac(secret: const u8[:], ts_hdr: const u8[:], sig_hex: const u8[:],
+                       body: const u8[:], now_wall_sec: i64, max_skew_sec: i64 = 300) -> bool {
+    if secret.len == 0 || ts_hdr.len == 0 || ts_hdr.len > 18 || sig_hex.len != 64 || max_skew_sec < 0 {
+        return false;
+    }
+    var ts: i64 = 0;
+    for b in ts_hdr {
+        if b < '0' || b > '9' { return false; }
+        ts = ts * 10 + (b - '0');
+    }
+    let diff: u64 = if now_wall_sec >= ts {
+        (now_wall_sec as! u64) - (ts as! u64)
+    } else {
+        (ts as! u64) - (now_wall_sec as! u64)
+    };
+    if diff > (max_skew_sec as! u64) { return false; }
+    var msg: u8[>..] = [];
+    msg.append(ts_hdr); msg.push('.'); msg.append(body);
+    let mac = crypto::hmac_sha256(secret, msg[..]);
+    let hex = "0123456789abcdef";
+    var want: u8[64] = [0; 64];
+    var got_lc: u8[64] = [0; 64];
+    for i in 0..32 {
+        want[i * 2] = hex[(mac[i] >> 4) as i64];
+        want[i * 2 + 1] = hex[(mac[i] & 15) as i64];
+    }
+    for i in 0..64 {
+        let c = sig_hex[i];
+        got_lc[i] = if c >= 'A' && c <= 'F' { c + 32 } else { c };
+    }
+    return crypto::ct_eq(want[..], got_lc[..]);
+}
+
+// On-demand HTTP/1.1 `X-Gfork-LSN` request header parser for authenticated RYW routes (reuses `req_header`).
+fn req_gfork_lsn(ctx: const Ctx&) -> u64 {
+    if ctx.is_h2 { return 0; }
+    let v = req_header(ctx, "x-gfork-lsn");
+    if v.len == 0 { return 0; }
+    var acc: u64 = 0;
+    for b in v {
+        if b < '0' || b > '9' { return 0; }
+        let d = (b - '0') as u64;
+        if acc > (18446744073709551615 - d) / 10 { return 0; }
+        acc = acc * 10 + d;
+    }
+    return acc;
 }
 
 // Built-in production liveness/readiness probes (`/healthz`, `/readyz`), `/quit` & 404 fallback.
@@ -1427,6 +1562,35 @@ trusted fn db_write(r: linear Ctx&, sql: const u8[:], p1: const u8[:], p2: const
     let port = http::open_response(r.conn_fd);
     let _ = submit_write3(r, port, r.wbuf, sql, p1, p2, p3);
 }
+trusted fn arrow_ipc(r: linear Ctx&, arrow_bytes: const u8[:]) {
+    let port = http::open_response(r.conn_fd);
+    send_arrow_ipc_bytes(r, port, r.wbuf, arrow_bytes);
+}
+trusted fn connect_json_ok(r: linear Ctx&, json_body: const u8[:]) {
+    let port = http::open_response(r.conn_fd);
+    send_bytes(r, port, r.wbuf, 200, "application/json", json_body);
+}
+fn append_json_str_esc(out: u8[>..]&, s: const u8[:]) {
+    let h = "0123456789abcdef";
+    for c in s {
+        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c < 32 { out.append("\\u00"); out.push(h[c >> 4]); out.push(h[c & 15]); }
+        else { out.push(c); }
+    }
+}
+trusted fn connect_json_err(r: linear Ctx&, code: const u8[:], msg: const u8[:]) {
+    let port = http::open_response(r.conn_fd);
+    var b: u8[>..] = [];
+    b.append("{\"code\":\"");
+    append_json_str_esc(b, code);
+    b.append("\",\"message\":\"");
+    append_json_str_esc(b, msg);
+    b.append("\"}");
+    send_bytes(r, port, r.wbuf, 400, "application/json", b[..]);
+}
 
 struct ServerCfg {
     port:              i64  = 8080,
@@ -1736,7 +1900,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     }
 
     fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
+                            query: const u8[:], auth: const u8[:], tracep: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
         let hi = slots[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
@@ -1760,6 +1924,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_in_path.clear(); ctx.h2_in_path.append(path);
         ctx.h2_in_query.clear(); ctx.h2_in_query.append(query);
         ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(auth);
+        ctx.h2_in_traceparent.clear(); ctx.h2_in_traceparent.append(tracep);
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
         ctx.h2_flow_on = false;
@@ -1828,7 +1993,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     let path = http::h2_req_path(ctx.h2_req);
                     let query = http::h2_req_query(ctx.h2_req);
                     let auth = http::h2_req_auth(ctx.h2_req);
-                    if slots[sidx].h2_d_idx >= 0 || meth.len > 16 || path.len > 256 || query.len > 1024 || auth.len > 512 {
+                    let tracep = http::h2_req_traceparent(ctx.h2_req);
+                    if slots[sidx].h2_d_idx >= 0 || meth.len > 16 || path.len > 256 || query.len > 1024 || auth.len > 512 || tracep.len > 64 {
                         return -1;
                     }
                     let di = bp_alloc(h2d_pool, H2StreamReq { .. });
@@ -1838,12 +2004,14 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     h2d_pool.items[di].path_len = path.len as! u16;
                     h2d_pool.items[di].query_len = query.len as! u16;
                     h2d_pool.items[di].auth_len = auth.len as! u16;
+                    h2d_pool.items[di].traceparent_len = tracep.len as! u16;
                     h2d_pool.items[di].body_len = 0;
                     h2d_pool.items[di].accept_enc = ctx.h2_req.accept_enc;
                     if meth.len > 0 { copy_from(h2d_pool.items[di].method[0..meth.len], meth); }
                     if path.len > 0 { copy_from(h2d_pool.items[di].path[0..path.len], path); }
                     if query.len > 0 { copy_from(h2d_pool.items[di].query[0..query.len], query); }
                     if auth.len > 0 { copy_from(h2d_pool.items[di].auth[0..auth.len], auth); }
+                    if tracep.len > 0 { copy_from(h2d_pool.items[di].traceparent[0..tracep.len], tracep); }
                 }
             } else if fh.ftype == http::H2_RST_STREAM && fh.stream_id != 0 {
                 h2_flow_rst_stream(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id);
@@ -1881,6 +2049,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         let pl = h2d_pool.items[di].path_len as i64;
                         let ql = h2d_pool.items[di].query_len as i64;
                         let al = h2d_pool.items[di].auth_len as i64;
+                        let tpl = h2d_pool.items[di].traceparent_len as i64;
                         let bl = h2d_pool.items[di].body_len as i64;
                         let aenc = h2d_pool.items[di].accept_enc;
                         let ok_f = dispatch_h2_buffered(sidx, fh.stream_id,
@@ -1888,6 +2057,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                                         h2d_pool.items[di].path[0..pl],
                                                         h2d_pool.items[di].query[0..ql],
                                                         h2d_pool.items[di].auth[0..al],
+                                                        h2d_pool.items[di].traceparent[0..tpl],
                                                         h2d_pool.items[di].body[0..bl], aenc);
                         bp_free(h2d_pool, di);
                         slots[sidx].h2_d_idx = -1;
@@ -2433,7 +2603,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     }
 
     fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
+                            query: const u8[:], auth: const u8[:], tracep: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
         let hi = pool.items[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
@@ -2457,6 +2627,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.h2_in_path.clear(); ctx.h2_in_path.append(path);
         ctx.h2_in_query.clear(); ctx.h2_in_query.append(query);
         ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(auth);
+        ctx.h2_in_traceparent.clear(); ctx.h2_in_traceparent.append(tracep);
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
         ctx.h2_flow_on = false;
@@ -2525,8 +2696,9 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     let path = http::h2_req_path(ctx.h2_req);
                     let query = http::h2_req_query(ctx.h2_req);
                     let auth = http::h2_req_auth(ctx.h2_req);
+                    let tracep = http::h2_req_traceparent(ctx.h2_req);
                     // shortcut: 1 active H2 DATA stream per connection; reject concurrent or oversized headers.
-                    if pool.items[sidx].h2_d_idx >= 0 || meth.len > 16 || path.len > 256 || query.len > 1024 || auth.len > 512 {
+                    if pool.items[sidx].h2_d_idx >= 0 || meth.len > 16 || path.len > 256 || query.len > 1024 || auth.len > 512 || tracep.len > 64 {
                         return -1;
                     }
                     let di = bp_alloc(h2d_pool, H2StreamReq { .. });
@@ -2536,12 +2708,14 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     h2d_pool.items[di].path_len = path.len as! u16;
                     h2d_pool.items[di].query_len = query.len as! u16;
                     h2d_pool.items[di].auth_len = auth.len as! u16;
+                    h2d_pool.items[di].traceparent_len = tracep.len as! u16;
                     h2d_pool.items[di].body_len = 0;
                     h2d_pool.items[di].accept_enc = ctx.h2_req.accept_enc;
                     if meth.len > 0 { copy_from(h2d_pool.items[di].method[0..meth.len], meth); }
                     if path.len > 0 { copy_from(h2d_pool.items[di].path[0..path.len], path); }
                     if query.len > 0 { copy_from(h2d_pool.items[di].query[0..query.len], query); }
                     if auth.len > 0 { copy_from(h2d_pool.items[di].auth[0..auth.len], auth); }
+                    if tracep.len > 0 { copy_from(h2d_pool.items[di].traceparent[0..tracep.len], tracep); }
                 }
             } else if fh.ftype == http::H2_RST_STREAM && fh.stream_id != 0 {
                 h2_flow_rst_stream(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id);
@@ -2581,6 +2755,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                         let pl = h2d_pool.items[di].path_len as i64;
                         let ql = h2d_pool.items[di].query_len as i64;
                         let al = h2d_pool.items[di].auth_len as i64;
+                        let tpl = h2d_pool.items[di].traceparent_len as i64;
                         let bl = h2d_pool.items[di].body_len as i64;
                         let aenc = h2d_pool.items[di].accept_enc;
                         let ok_f = dispatch_h2_buffered(sidx, fh.stream_id,
@@ -2588,6 +2763,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                                                         h2d_pool.items[di].path[0..pl],
                                                         h2d_pool.items[di].query[0..ql],
                                                         h2d_pool.items[di].auth[0..al],
+                                                        h2d_pool.items[di].traceparent[0..tpl],
                                                         h2d_pool.items[di].body[0..bl], aenc);
                         bp_free(h2d_pool, di);
                         pool.items[sidx].h2_d_idx = -1;

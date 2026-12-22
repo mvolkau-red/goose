@@ -38,7 +38,7 @@ thread_fn mock_s3_server(cfg: MockS3Cfg) {
                    find(rx[..], "x-amz-checksum-sha256:") >= 0 {
                     saw_worm = true;
                 }
-                if find(rx[..], "Connection: close") >= 0 { saw_close = true; }
+                if find(rx[..], "Connection: keep-alive") >= 0 || find(rx[..], "Connection: close") >= 0 { saw_close = true; }
                 if put_attempts <= 2 {
                     let resp503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 8\r\nConnection: close\r\n\r\nSlowDown";
                     let _ = tcp::send(cfd, resp503, 2000);

@@ -17,13 +17,21 @@
 typedef struct { const uint8_t *data; int64_t len; } tcp_bytes;
 #pragma pack(pop)
 
+#define TCP_STRIPES 64u
+
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
-static SRWLOCK tcp_mutex = SRWLOCK_INIT;
-#define tcp_lock() AcquireSRWLockExclusive(&tcp_mutex)
-#define tcp_unlock() ReleaseSRWLockExclusive(&tcp_mutex)
+typedef SRWLOCK tcp_lock_t;
+static SRWLOCK tcp_init_mu = SRWLOCK_INIT;
+#define tcp_stripe_lock(st) AcquireSRWLockExclusive(&(st)->lock)
+#define tcp_stripe_unlock(st) ReleaseSRWLockExclusive(&(st)->lock)
+static volatile LONG tcp_rr_counter = 0;
+static inline uint32_t tcp_next_stripe(void) {
+    return (uint32_t)InterlockedIncrement(&tcp_rr_counter) & (TCP_STRIPES - 1u);
+}
+static inline void tcp_stripes_ensure_init(void) {}
 #ifndef WSA_FLAG_NO_HANDLE_INHERIT
 #define WSA_FLAG_NO_HANDLE_INHERIT 0x80
 #endif
@@ -48,9 +56,18 @@ typedef int tcp_socklen;
 #include <sys/syscall.h>
 #endif
 
-static pthread_mutex_t tcp_mutex = PTHREAD_MUTEX_INITIALIZER;
-#define tcp_lock() pthread_mutex_lock(&tcp_mutex)
-#define tcp_unlock() pthread_mutex_unlock(&tcp_mutex)
+typedef pthread_mutex_t tcp_lock_t;
+#define tcp_stripe_lock(st) pthread_mutex_lock(&(st)->lock)
+#define tcp_stripe_unlock(st) pthread_mutex_unlock(&(st)->lock)
+static uint32_t tcp_rr_counter = 0;
+static inline uint32_t tcp_next_stripe(void) {
+    return __atomic_fetch_add(&tcp_rr_counter, 1u, __ATOMIC_RELAXED) & (TCP_STRIPES - 1u);
+}
+static pthread_once_t tcp_stripes_once = PTHREAD_ONCE_INIT;
+static void tcp_stripes_init_fn(void);
+static inline void tcp_stripes_ensure_init(void) {
+    pthread_once(&tcp_stripes_once, tcp_stripes_init_fn);
+}
 typedef int tcp_fd;
 typedef socklen_t tcp_socklen;
 #define TCP_INVALID_FD (-1)
@@ -150,78 +167,119 @@ typedef struct {
     uint8_t closing;
 } tcp_slot;
 
-static tcp_slot *tcp_slots;
-static size_t tcp_capacity;
-static uint32_t tcp_count, tcp_free;
+/* 64-way striped socket table (`CP-145`): 64-byte aligned per stripe to eliminate false sharing. */
+#if defined(_MSC_VER)
+__declspec(align(64))
+#endif
+typedef struct {
+    tcp_lock_t lock;
+    tcp_slot *slots;
+    size_t capacity;
+    uint32_t count, free_head;
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+tcp_stripe;
 
-static int tcp_grow(void) {
-    size_t limit = SIZE_MAX / sizeof *tcp_slots;
-    if (limit > UINT32_MAX) limit = UINT32_MAX;
-    if (tcp_capacity == limit) return 0;
-    size_t capacity = tcp_capacity ? tcp_capacity * 2 : 16;
+static tcp_stripe tcp_stripes[TCP_STRIPES];
+
+#ifndef _WIN32
+static void tcp_stripes_init_fn(void) {
+    for (uint32_t i = 0; i < TCP_STRIPES; i++) {
+        pthread_mutex_init(&tcp_stripes[i].lock, NULL);
+    }
+}
+#endif
+
+static inline uint32_t tcp_handle_stripe(int64_t handle) {
+    uint32_t idx = (uint32_t)handle;
+    return (idx - 1u) & (TCP_STRIPES - 1u);
+}
+
+static inline uint32_t tcp_handle_local_idx(int64_t handle) {
+    uint32_t idx = (uint32_t)handle;
+    return ((idx - 1u) >> 6) + 1u;
+}
+
+static int tcp_grow(tcp_stripe *st) {
+    size_t limit = SIZE_MAX / sizeof *st->slots;
+    size_t max_lidx = (size_t)(UINT32_MAX >> 6);
+    if (limit > max_lidx) limit = max_lidx;
+    if (st->capacity == limit) return 0;
+    size_t capacity = st->capacity ? st->capacity * 2 : 16;
     if (capacity > limit) capacity = limit;
-    tcp_slot *slots = realloc(tcp_slots, capacity * sizeof *slots);
+    tcp_slot *slots = realloc(st->slots, capacity * sizeof *slots);
     if (!slots) return 0;
-    tcp_slots = slots;
-    tcp_capacity = capacity;
+    st->slots = slots;
+    st->capacity = capacity;
     return 1;
 }
 
 /* Takes ownership of f, including where a slot cannot be allocated. */
 static int64_t tcp_register(tcp_fd f) {
     if (f == TCP_INVALID_FD) return -1;
-    tcp_lock();
-    uint32_t index = tcp_free;
-    if (index) {
-        tcp_free = tcp_slots[index - 1].next_free;
+    tcp_stripes_ensure_init();
+    uint32_t sidx = tcp_next_stripe();
+    tcp_stripe *st = &tcp_stripes[sidx];
+    tcp_stripe_lock(st);
+    uint32_t lidx = st->free_head;
+    if (lidx) {
+        st->free_head = st->slots[lidx - 1].next_free;
     } else {
-        if (tcp_count == tcp_capacity && !tcp_grow()) {
-            tcp_unlock();
+        if (st->count == st->capacity && !tcp_grow(st)) {
+            tcp_stripe_unlock(st);
             tcp_close_fd(f);
             return -1;
         }
-        index = ++tcp_count;
-        tcp_slots[index - 1].generation = 0;
+        lidx = ++st->count;
+        st->slots[lidx - 1].generation = 0;
     }
-    tcp_slot *slot = &tcp_slots[index - 1];
+    tcp_slot *slot = &st->slots[lidx - 1];
     slot->fd = f;
     slot->pins = 0;
     slot->closing = 0;
-    int64_t handle = ((int64_t)++slot->generation << 32) | index;
-    tcp_unlock();
+    uint32_t gidx = (((lidx - 1u) << 6) | sidx) + 1u;
+    int64_t handle = ((int64_t)++slot->generation << 32) | gidx;
+    tcp_stripe_unlock(st);
     return handle;
 }
 
-/* The caller holds tcp_mutex. */
-static tcp_slot *tcp_lookup(int64_t handle) {
-    uint32_t index = (uint32_t)handle;
-    if (handle <= 0 || index == 0 || index > tcp_count) return NULL;
-    tcp_slot *slot = &tcp_slots[index - 1];
+/* The caller holds st->lock. */
+static tcp_slot *tcp_lookup(tcp_stripe *st, int64_t handle) {
+    uint32_t gidx = (uint32_t)handle;
+    if (handle <= 0 || gidx == 0) return NULL;
+    uint32_t lidx = tcp_handle_local_idx(handle);
+    if (lidx == 0 || lidx > st->count) return NULL;
+    tcp_slot *slot = &st->slots[lidx - 1];
     if (slot->closing || slot->fd == TCP_INVALID_FD ||
         slot->generation != ((uint64_t)handle >> 32)) return NULL;
     return slot;
 }
 
 static tcp_fd tcp_acquire(int64_t handle) {
-    tcp_lock();
-    tcp_slot *slot = tcp_lookup(handle);
+    if (handle <= 0 || (uint32_t)handle == 0) return TCP_INVALID_FD;
+    tcp_stripes_ensure_init();
+    tcp_stripe *st = &tcp_stripes[tcp_handle_stripe(handle)];
+    tcp_stripe_lock(st);
+    tcp_slot *slot = tcp_lookup(st, handle);
     tcp_fd f = TCP_INVALID_FD;
     if (slot) {
         ++slot->pins;
         f = slot->fd;
     }
-    tcp_unlock();
+    tcp_stripe_unlock(st);
     return f;
 }
 
-/* The caller holds the mutex and the slot has no pins. */
-static tcp_fd tcp_retire(tcp_slot *slot, uint32_t index) {
+/* The caller holds st->lock and the slot has no pins. */
+static tcp_fd tcp_retire(tcp_stripe *st, tcp_slot *slot, uint32_t lidx) {
     tcp_fd f = slot->fd;
     slot->fd = TCP_INVALID_FD;
     /* Retire the slot instead of reissuing a handle after wraparound. */
     if (slot->generation < INT32_MAX) {
-        slot->next_free = tcp_free;
-        tcp_free = index;
+        slot->next_free = st->free_head;
+        st->free_head = lidx;
     }
     return f;
 }
@@ -229,20 +287,24 @@ static tcp_fd tcp_retire(tcp_slot *slot, uint32_t index) {
 /* A successful acquire keeps this slot occupied until the matching release.
    Report whether the operation finished before another thread closed it. */
 static int tcp_release(int64_t handle) {
-    uint32_t index = (uint32_t)handle;
-    tcp_lock();
-    tcp_slot *slot = &tcp_slots[index - 1];
+    uint32_t lidx = tcp_handle_local_idx(handle);
+    tcp_stripe *st = &tcp_stripes[tcp_handle_stripe(handle)];
+    tcp_stripe_lock(st);
+    tcp_slot *slot = &st->slots[lidx - 1];
     int closing = slot->closing;
-    tcp_fd f = --slot->pins == 0 && closing ? tcp_retire(slot, index) : TCP_INVALID_FD;
-    tcp_unlock();
+    tcp_fd f = --slot->pins == 0 && closing ? tcp_retire(st, slot, lidx) : TCP_INVALID_FD;
+    tcp_stripe_unlock(st);
     if (f != TCP_INVALID_FD) tcp_close_fd(f);
     return !closing;
 }
 
 static int tcp_is_open(int64_t handle) {
-    tcp_lock();
-    int open = tcp_lookup(handle) != NULL;
-    tcp_unlock();
+    if (handle <= 0 || (uint32_t)handle == 0) return 0;
+    tcp_stripes_ensure_init();
+    tcp_stripe *st = &tcp_stripes[tcp_handle_stripe(handle)];
+    tcp_stripe_lock(st);
+    int open = tcp_lookup(st, handle) != NULL;
+    tcp_stripe_unlock(st);
     return open;
 }
 
@@ -250,13 +312,13 @@ static int tcp_startup(void) {
 #ifdef _WIN32
     /* Keep Winsock initialized for the lifetime of sockets handed to C. */
     static int state;
-    tcp_lock();
+    AcquireSRWLockExclusive(&tcp_init_mu);
     if (state == 0) {
         WSADATA d;
         state = WSAStartup(MAKEWORD(2, 2), &d) == 0 ? 1 : -1;
     }
     int ok = state > 0;
-    tcp_unlock();
+    ReleaseSRWLockExclusive(&tcp_init_mu);
     return ok;
 #else
     return 1;
@@ -525,25 +587,31 @@ int64_t goose_tcp_recv(int64_t s, gs_rref out, int64_t timeout_ms) {
 
 /* Invalidate the handle now. The last pinned operation closes the descriptor. */
 uint8_t goose_tcp_close(int64_t s) {
-    tcp_lock();
-    tcp_slot *slot = tcp_lookup(s);
+    if (s <= 0 || (uint32_t)s == 0) return 0;
+    tcp_stripes_ensure_init();
+    tcp_stripe *st = &tcp_stripes[tcp_handle_stripe(s)];
+    tcp_stripe_lock(st);
+    tcp_slot *slot = tcp_lookup(st, s);
     if (!slot) {
-        tcp_unlock();
+        tcp_stripe_unlock(st);
         return 0;
     }
     slot->closing = 1;
-    tcp_fd f = slot->pins == 0 ? tcp_retire(slot, (uint32_t)s) : TCP_INVALID_FD;
-    tcp_unlock();
+    tcp_fd f = slot->pins == 0 ? tcp_retire(st, slot, tcp_handle_local_idx(s)) : TCP_INVALID_FD;
+    tcp_stripe_unlock(st);
     if (f != TCP_INVALID_FD) tcp_close_fd(f);
     return 1;
 }
 
 /* Transfer an idle socket into the caller's native ownership. */
 uint64_t goose_tcp_take_native(int64_t s) {
-    tcp_lock();
-    tcp_slot *slot = tcp_lookup(s);
-    tcp_fd f = slot && slot->pins == 0 ? tcp_retire(slot, (uint32_t)s) : TCP_INVALID_FD;
-    tcp_unlock();
+    if (s <= 0 || (uint32_t)s == 0) return UINT64_MAX;
+    tcp_stripes_ensure_init();
+    tcp_stripe *st = &tcp_stripes[tcp_handle_stripe(s)];
+    tcp_stripe_lock(st);
+    tcp_slot *slot = tcp_lookup(st, s);
+    tcp_fd f = slot && slot->pins == 0 ? tcp_retire(st, slot, tcp_handle_local_idx(s)) : TCP_INVALID_FD;
+    tcp_stripe_unlock(st);
     return f == TCP_INVALID_FD ? UINT64_MAX : (uint64_t)f;
 }
 

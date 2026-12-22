@@ -9,7 +9,7 @@
 //     epoch monotonicity and loop protection!
 namespace shard_router;
 
-import gfork_wire;
+import std, time, binary, tcp, gfork_wire;
 
 const MAX_SHARDS:             i64 = 64;
 const MAX_LEARNERS_PER_SHARD: i64 = 8;
@@ -42,7 +42,7 @@ struct RouteDecision {
     epoch:    u64             = 0,
 }
 
-root struct StaticShardRouter {
+struct StaticShardRouter {
     n_shards:       i64               = 0,
     global_epoch:   u64               = 1,
     max_moved_hops: i64               = 3,
@@ -307,4 +307,528 @@ fn route_read_snap(snap: const AtomicSnap<RoutingTableSnap>&, key: const u8[:],
         return RouteDecision { kind: RouteTargetKind.Unavailable, shard_id: sid, node_id: -1, epoch: ep.epoch };
     }
     return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
+}
+
+// ============================================================================
+// Stage 45B (`CP-146`): Turnkey `ClusterClient` (Jump/Rendezvous Hash, `host:port`
+// Pool, Static/DNS/S3-Manifest Discovery, `ST_MOVED` Retry, Hedged Reads,
+// `scatter_fold<M>`, Keyed Virtual-Actor Forwarding) & `S3Lease` Scatter-Gather!
+// ============================================================================
+
+const MAX_CLUSTER_NODES: i64 = 128;
+
+// Lamping-Veach Jump Consistent Hash: O(ln N), 0 memory, minimal key movement on resize.
+pure fn jump_hash(key_hash: u64, n_buckets: i64) -> u32 {
+    if n_buckets <= 1 { return 0; }
+    let lim = if n_buckets > 2147483647 { 2147483647 } else { n_buckets };
+    var k = key_hash;
+    var b: i64 = -1;
+    var j: i64 = 0;
+    while j < lim {
+        b = j;
+        k = k * 2862933555777941757 + 1;
+        let denom = ((k >> 33) + 1) as f64;
+        j = ((b + 1) * (2147483648.0 / denom)) as! i64;
+    }
+    return b as! u32;
+}
+
+pure fn fnv1a_u64(data: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in data { h = (h ^ b) * 1099511628211; }
+    return h;
+}
+
+// HRW Rendezvous hash: picks the highest-scoring ALIVE node ID (tolerates heterogeneous drops with 0 ring rebuild).
+pure fn rendezvous_shard(key: const u8[:], node_ids: const u64[:], alive: const bool[:]) -> i64 {
+    if node_ids.len == 0 || node_ids.len != alive.len { return -1; }
+    let kh = fnv1a_u64(key);
+    var best_idx: i64 = -1;
+    var best_score: u64 = 0;
+    for i in 0..node_ids.len {
+        if !alive[i] { continue; }
+        var x = kh ^ (node_ids[i] * 0x9E3779B97F4A7C15);
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCD;
+        x ^= x >> 33;
+        x *= 0xC4CEB9FE1A85EC53;
+        x ^= x >> 33;
+        if best_idx < 0 || x > best_score {
+            best_score = x;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+struct NodeAddr {
+    in_use:   bool    = false,
+    node_id:  i64     = -1,
+    host_buf: u8[128] = [0; 128],
+    host_len: i32     = 0,
+    port:     i64     = 0,
+    sock:     i64     = -1,
+    alive:    bool    = true,
+}
+
+root struct ClusterClient {
+    router:          StaticShardRouter = StaticShardRouter {},
+    nodes:           NodeAddr[128]     = [NodeAddr {}; 128],
+    node_count:      i64               = 0,
+    next_req_id:     u32               = 1,
+    timeout_ms:      i64               = 2000,
+    hedge_delay_ms:  i64               = 15,
+    max_moved_hops:  i64               = 3,
+    auth_token:      u8[>..]           = [],
+    rpc_calls:       i64               = 0,
+    moved_retries:   i64               = 0,
+    hedged_wins:     i64               = 0,
+}
+
+fn parse_host_port(addr: const u8[:], host_out: u8[>..]&, port_out: i64&) -> bool {
+    host_out.clear();
+    port_out = 0;
+    if addr.len < 3 { return false; }
+    var h_start: i64 = 0;
+    var h_end: i64 = 0;
+    var p_start: i64 = 0;
+    if addr[0] == '[' {
+        let rb = find_byte(addr, ']');
+        if rb <= 1 || rb + 2 >= addr.len || addr[rb + 1] != ':' { return false; }
+        h_start = 1; h_end = rb; p_start = rb + 2;
+    } else {
+        let col = find_byte(addr, ':');
+        if col <= 0 || col + 1 >= addr.len || find_byte(addr[col + 1..], ':') >= 0 { return false; }
+        h_start = 0; h_end = col; p_start = col + 1;
+    }
+    if h_end - h_start > 128 { return false; }
+    var p: i64 = 0;
+    for i in p_start..addr.len {
+        let b = addr[i];
+        if b < '0' || b > '9' { return false; }
+        p = p * 10 + (b - '0');
+        if p > 65535 { return false; }
+    }
+    if p <= 0 { return false; }
+    host_out.append(addr[h_start..h_end]);
+    port_out = p;
+    return true;
+}
+
+fn cluster_close(cc: ClusterClient&) {
+    for i in 0..cc.node_count {
+        if cc.nodes[i].sock >= 0 {
+            let _ = tcp::close(cc.nodes[i].sock);
+            cc.nodes[i].sock = -1;
+        }
+    }
+}
+
+fn cluster_register_node(cc: ClusterClient&, node_id: i64, host: const u8[:], port: i64) -> bool {
+    if host.len <= 0 || host.len > 128 || port <= 0 || port > 65535 { return false; }
+    for i in 0..cc.node_count {
+        if cc.nodes[i].node_id == node_id {
+            if cc.nodes[i].sock >= 0 { let _ = tcp::close(cc.nodes[i].sock); cc.nodes[i].sock = -1; }
+            cc.nodes[i].host_len = host.len as! i32;
+            copy_from(cc.nodes[i].host_buf[..host.len], host);
+            cc.nodes[i].port = port;
+            cc.nodes[i].alive = true;
+            return true;
+        }
+    }
+    if cc.node_count >= MAX_CLUSTER_NODES { return false; }
+    let idx = cc.node_count;
+    cc.node_count += 1;
+    cc.nodes[idx].in_use = true;
+    cc.nodes[idx].node_id = node_id;
+    cc.nodes[idx].host_len = host.len as! i32;
+    copy_from(cc.nodes[idx].host_buf[..host.len], host);
+    cc.nodes[idx].port = port;
+    cc.nodes[idx].sock = -1;
+    cc.nodes[idx].alive = true;
+    return true;
+}
+
+// Static topology init: validates all `host:port` entries before atomically replacing `cc` topology!
+fn cluster_init_static(cc: ClusterClient&, shard_addrs: const (const u8[:])[:], epoch: u64 = 1) -> bool {
+    if shard_addrs.len <= 0 || shard_addrs.len > MAX_SHARDS { return false; }
+    var hbuf: u8[>..] = [];
+    var hoffs: i64[>..] = [];
+    var hlens: i64[>..] = [];
+    var ports: i64[>..] = [];
+    var host: u8[>..] = [];
+    for s in 0..shard_addrs.len {
+        var port: i64 = 0;
+        if !parse_host_port(shard_addrs[s], host, port) { return false; }
+        hoffs.push(hbuf.len); hlens.push(host.len); hbuf.append(host[..]); ports.push(port);
+    }
+    cluster_close(cc);
+    cc.node_count = 0;
+    router_init(cc.router, shard_addrs.len, epoch);
+    for s in 0..shard_addrs.len {
+        if !cluster_register_node(cc, s, hbuf[hoffs[s]..hoffs[s] + hlens[s]], ports[s]) { return false; }
+        router_set_shard(cc.router, s as! u32, s, -1, false, true);
+    }
+    return true;
+}
+
+// S3-manifest discovery (0 Etcd!): validates all lines before atomically swapping `cc` topology!
+fn cluster_discover_s3<C>(cc: ClusterClient&, store: C&, manifest_key: const u8[:], epoch: u64 = 1) -> bool {
+    var raw: u8[>..] = [];
+    var etag_ig: u8[>..] = [];
+    if !::obj_get(store, manifest_key, raw, etag_ig) || raw.len == 0 { return false; }
+    var hbuf: u8[>..] = [];
+    var hoffs: i64[>..] = [];
+    var hlens: i64[>..] = [];
+    var ports: i64[>..] = [];
+    var host: u8[>..] = [];
+    var p: i64 = 0;
+    while p < raw.len {
+        let nl = find_byte(raw[p..], '\n');
+        let e = if nl < 0 { raw.len } else { p + nl };
+        var line = raw[p..e];
+        if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1]; }
+        if line.len > 0 && line[0] != '#' {
+            var port: i64 = 0;
+            if !parse_host_port(line, host, port) { return false; }
+            hoffs.push(hbuf.len); hlens.push(host.len); hbuf.append(host[..]); ports.push(port);
+        }
+        p = if nl < 0 { raw.len } else { e + 1 };
+    }
+    if hoffs.len <= 0 || hoffs.len > MAX_SHARDS { return false; }
+    cluster_close(cc);
+    cc.node_count = 0;
+    router_init(cc.router, hoffs.len, epoch);
+    for s in 0..hoffs.len {
+        if !cluster_register_node(cc, s, hbuf[hoffs[s]..hoffs[s] + hlens[s]], ports[s]) { return false; }
+        router_set_shard(cc.router, s as! u32, s, -1, false, true);
+    }
+    return true;
+}
+
+// DNS seed-host discovery (`tcp::resolve` A/AAAA -> shard ring on `default_port`, 0 Etcd!).
+fn cluster_discover_dns(cc: ClusterClient&, hostname: const u8[:], default_port: i64, epoch: u64 = 1) -> bool {
+    if hostname.len == 0 || default_port <= 0 || default_port > 65535 { return false; }
+    var ips: u8[>..] = [];
+    if !tcp::resolve(hostname, ips) || ips.len == 0 { return false; }
+    var hbuf: u8[>..] = [];
+    var hoffs: i64[>..] = [];
+    var hlens: i64[>..] = [];
+    var p: i64 = 0;
+    while p < ips.len && hoffs.len < MAX_SHARDS {
+        let nl = find_byte(ips[p..], '\n');
+        let e = if nl < 0 { ips.len } else { p + nl };
+        let ip = ips[p..e];
+        p = if nl < 0 { ips.len } else { e + 1 };
+        if ip.len == 0 || ip.len > 128 { continue; }
+        hoffs.push(hbuf.len); hlens.push(ip.len); hbuf.append(ip);
+    }
+    if hoffs.len == 0 { return false; }
+    cluster_close(cc);
+    cc.node_count = 0;
+    router_init(cc.router, hoffs.len, epoch);
+    for s in 0..hoffs.len {
+        if !cluster_register_node(cc, s, hbuf[hoffs[s]..hoffs[s] + hlens[s]], default_port) { return false; }
+        router_set_shard(cc.router, s as! u32, s, -1, false, true);
+    }
+    return true;
+}
+
+fn cluster_find_node(cc: const ClusterClient&, node_id: i64) -> i64 {
+    for i in 0..cc.node_count {
+        if cc.nodes[i].node_id == node_id { return i; }
+    }
+    return -1;
+}
+
+fn cluster_recv_wire_resp(fd: i64, rx: u8[>..]&, timeout_ms: i64) -> bool {
+    rx.clear();
+    let deadline = clock_ns() + max(1, timeout_ms) * time::NS_PER_MS;
+    loop {
+        if rx.len >= gfork_wire::RESP_HDR_BYTES {
+            let vl = binary::u32le(rx[..], 16) as i64;
+            if vl < 0 || vl > gfork_wire::MAX_WIRE_VAL { return false; }
+            if rx.len >= gfork_wire::RESP_HDR_BYTES + vl { return true; }
+        }
+        let rem = (deadline - clock_ns()) / time::NS_PER_MS;
+        if rem <= 0 { return false; }
+        let n = tcp::recv(fd, rx, max(1, rem));
+        if n <= 0 { return false; }
+        if rx.len > gfork_wire::MAX_RX_BUF { return false; }
+    }
+}
+
+pure fn cluster_op_idempotent(op: u8) -> bool {
+    return op == gfork_wire::OP_PING || op == gfork_wire::OP_GET || op == gfork_wire::OP_LSN ||
+           op == gfork_wire::OP_INFO || op == gfork_wire::OP_CRDT_GET || op == gfork_wire::OP_SCATTER_OP ||
+           op == gfork_wire::OP_SET || op == gfork_wire::OP_DEL;
+}
+
+fn cluster_rpc_node(cc: ClusterClient&, node_id: i64, op: u8, key: const u8[:], val: const u8[:],
+                    resp_val_out: u8[>..]&, lsn_out: u64&, custom_timeout_ms: i64 = 0,
+                    allow_retry: bool = true) -> u8 {
+    resp_val_out.clear();
+    lsn_out = 0;
+    let idx = cluster_find_node(cc, node_id);
+    if idx < 0 { return gfork_wire::ST_ERR; }
+    let tmo = if custom_timeout_ms > 0 { custom_timeout_ms } else { cc.timeout_ms };
+    var tx: u8[>..] = [];
+    var rx: u8[>..] = [];
+    for attempt in 0..2 {
+        let was_pooled = cc.nodes[idx].sock >= 0;
+        if !was_pooled {
+            let host = cc.nodes[idx].host_buf[..cc.nodes[idx].host_len];
+            let fd, ok_c = tcp::connect(host, cc.nodes[idx].port, tmo);
+            if !ok_c { cc.nodes[idx].alive = false; return gfork_wire::ST_ERR; }
+            cc.nodes[idx].sock = fd;
+            cc.nodes[idx].alive = true;
+            if cc.auth_token.len > 0 {
+                tx.clear();
+                let arid = cc.next_req_id; cc.next_req_id += 1;
+                gfork_wire::encode_req(gfork_wire::OP_AUTH, arid, cc.auth_token[..], "", tx);
+                var ast: u8 = 0; var arr: u32 = 0; var alsn: u64 = 0; var apos: i64 = 0;
+                var aval: u8[>..] = [];
+                if !tcp::send(fd, tx[..], tmo) || !cluster_recv_wire_resp(fd, rx, tmo) ||
+                   !gfork_wire::decode_resp_val(rx[..], apos, ast, arr, alsn, aval) ||
+                   apos != rx.len || arr != arid || ast != gfork_wire::ST_OK {
+                    let _ = tcp::close(fd); cc.nodes[idx].sock = -1;
+                    return gfork_wire::ST_ERR;
+                }
+            }
+        }
+        tx.clear();
+        let rid = cc.next_req_id; cc.next_req_id += 1;
+        gfork_wire::encode_req(op, rid, key, val, tx);
+        let fd = cc.nodes[idx].sock;
+        let sent_ok = tcp::send(fd, tx[..], tmo);
+        if !sent_ok || !cluster_recv_wire_resp(fd, rx, tmo) {
+            let _ = tcp::close(fd);
+            cc.nodes[idx].sock = -1;
+            let can_retry = allow_retry && attempt == 0 && was_pooled && (!sent_ok || cluster_op_idempotent(op));
+            if can_retry { continue; }
+            cc.nodes[idx].alive = false;
+            return gfork_wire::ST_ERR;
+        }
+        var st: u8 = gfork_wire::ST_ERR;
+        var rrid: u32 = 0;
+        var rpos: i64 = 0;
+        if !gfork_wire::decode_resp_val(rx[..], rpos, st, rrid, lsn_out, resp_val_out) ||
+           rpos != rx.len || rrid != rid {
+            let _ = tcp::close(fd);
+            cc.nodes[idx].sock = -1;
+            resp_val_out.clear();
+            return gfork_wire::ST_ERR;
+        }
+        cc.rpc_calls += 1;
+        return st;
+    }
+    return gfork_wire::ST_ERR;
+}
+
+fn cluster_call_from_dec(cc: ClusterClient&, dec_in: RouteDecision, key: const u8[:], op: u8,
+                         val: const u8[:], resp_val_out: u8[>..]&, lsn_out: u64&) -> u8 {
+    var dec = dec_in;
+    if dec.kind == RouteTargetKind.Unavailable { return gfork_wire::ST_ERR; }
+    cc.router.max_moved_hops = cc.max_moved_hops;
+    var hop: i64 = 0;
+    while hop <= cc.max_moved_hops {
+        let st = cluster_rpc_node(cc, dec.node_id, op, key, val, resp_val_out, lsn_out);
+        if st != gfork_wire::ST_MOVED { return st; }
+        var new_addr: u8[>..] = [];
+        let ok_m, ndec = handle_moved(cc.router, resp_val_out[..], hop, new_addr);
+        if !ok_m || ndec.kind == RouteTargetKind.Unavailable { return gfork_wire::ST_ERR; }
+        if new_addr.len > 0 {
+            var h: u8[>..] = []; var p: i64 = 0;
+            if !parse_host_port(new_addr[..], h, p) { return gfork_wire::ST_ERR; }
+            if !cluster_register_node(cc, ndec.node_id, h[..], p) { return gfork_wire::ST_ERR; }
+        }
+        cc.moved_retries += 1;
+        dec = ndec;
+        hop += 1;
+    }
+    return gfork_wire::ST_ERR;
+}
+
+// Turnkey routed RPC with automatic `ST_MOVED` redirect & endpoint refresh!
+fn cluster_call(cc: ClusterClient&, key: const u8[:], op: u8, val: const u8[:],
+                min_lsn: u64, is_write: bool, resp_val_out: u8[>..]&, lsn_out: u64&) -> u8 {
+    let dec = if is_write { route_write(cc.router, key) } else { route_read(cc.router, key, min_lsn, true) };
+    return cluster_call_from_dec(cc, dec, key, op, val, resp_val_out, lsn_out);
+}
+
+// Hedged read (`CP-146`): tries learner/primary with short `hedge_delay_ms`, hedges to distinct shard primary on timeout/miss/stale!
+fn cluster_read_hedged(cc: ClusterClient&, key: const u8[:], min_lsn: u64,
+                       resp_val_out: u8[>..]&, lsn_out: u64&) -> u8 {
+    let d1 = route_read(cc.router, key, min_lsn, true);
+    if d1.kind == RouteTargetKind.Unavailable { return gfork_wire::ST_ERR; }
+    let d2 = route_write(cc.router, key);
+    let has_distinct_hedge = d2.kind != RouteTargetKind.Unavailable && d2.node_id != d1.node_id;
+    let t1 = if has_distinct_hedge { cc.hedge_delay_ms } else { cc.timeout_ms };
+    let st1 = cluster_rpc_node(cc, d1.node_id, gfork_wire::OP_GET, key, "", resp_val_out, lsn_out, t1, false);
+    if st1 == gfork_wire::ST_MOVED {
+        let stm = cluster_call_from_dec(cc, d1, key, gfork_wire::OP_GET, "", resp_val_out, lsn_out);
+        if (stm == gfork_wire::ST_OK || stm == gfork_wire::ST_NOT_FOUND) && lsn_out >= min_lsn {
+            return stm;
+        }
+        resp_val_out.clear();
+        return gfork_wire::ST_ERR;
+    }
+    if (st1 == gfork_wire::ST_OK || st1 == gfork_wire::ST_NOT_FOUND) && lsn_out >= min_lsn {
+        return st1;
+    }
+    if !has_distinct_hedge {
+        resp_val_out.clear();
+        return gfork_wire::ST_ERR;
+    }
+    // Hedge to owning shard primary (guaranteed fresh LSN)!
+    let st2 = cluster_call_from_dec(cc, d2, key, gfork_wire::OP_GET, "", resp_val_out, lsn_out);
+    if (st2 == gfork_wire::ST_OK || st2 == gfork_wire::ST_NOT_FOUND) && lsn_out >= min_lsn {
+        cc.hedged_wins += 1;
+        return st2;
+    }
+    resp_val_out.clear();
+    return gfork_wire::ST_ERR;
+}
+
+// Generic `scatter_fold<M, F>`: fans out across every shard `0..n_shards` and folds partial results into `acc: M&`!
+fn scatter_fold<M, F>(cc: ClusterClient&, op: u8, key_prefix: const u8[:], val: const u8[:], acc: M&) -> i64 {
+    if cc.router.n_shards <= 0 || cc.router.n_shards > MAX_SHARDS { return 0; }
+    var ok_shards: i64 = 0;
+    var rbuf: u8[>..] = [];
+    for s in 0..cc.router.n_shards {
+        let ep = cc.router.shards[s];
+        if !ep.primary_alive { continue; }
+        var lsn: u64 = 0;
+        let st = cluster_rpc_node(cc, ep.primary_id, op, key_prefix, val, rbuf, lsn);
+        if st == gfork_wire::ST_OK {
+            F(acc, s as! u32, st, lsn, rbuf[..]);
+            ok_shards += 1;
+        }
+    }
+    return ok_shards;
+}
+
+// Keyed virtual-actor forwarding: maps `actor_key` via Jump Consistent Hash to owning shard primary with `ST_MOVED` retry!
+fn cluster_actor_forward(cc: ClusterClient&, actor_key: const u8[:], payload: const u8[:],
+                         resp_val_out: u8[>..]&, lsn_out: u64&) -> u8 {
+    if cc.router.n_shards <= 0 || cc.router.n_shards > MAX_SHARDS { return gfork_wire::ST_ERR; }
+    let sid = jump_hash(fnv1a_u64(actor_key), cc.router.n_shards);
+    let ep = cc.router.shards[sid as i64];
+    if !ep.primary_alive { return gfork_wire::ST_ERR; }
+    let dec = RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
+    return cluster_call_from_dec(cc, dec, actor_key, gfork_wire::OP_SET, payload, resp_val_out, lsn_out);
+}
+
+// ---- `S3Lease`: Zero-Coordinator Stateless Scatter-Gather Lease over S3 CAS (`If-None-Match` / `If-Match`) ----
+struct S3Lease {
+    key_buf:          u8[256] = [0; 256],
+    key_len:          i32     = 0,
+    owner_id:         u64     = 0,
+    fence_token:      u64     = 0,
+    expires_wall_sec: i64     = 0,
+    etag_buf:         u8[128] = [0; 128],
+    etag_len:         i32     = 0,
+}
+
+fn s3_lease_set_meta(out: S3Lease&, key: const u8[:], etag: const u8[:],
+                     owner_id: u64, fence: u64, exp: i64) -> bool {
+    if key.len == 0 || key.len > 256 || etag.len == 0 || etag.len > 128 { return false; }
+    out.key_len = key.len as! i32;
+    copy_from(out.key_buf[..key.len], key);
+    out.etag_len = etag.len as! i32;
+    copy_from(out.etag_buf[..etag.len], etag);
+    out.owner_id = owner_id;
+    out.fence_token = fence;
+    out.expires_wall_sec = exp;
+    return true;
+}
+
+fn s3_lease_encode(owner_id: u64, fence: u64, expires_sec: i64, out: u8[>..]&) {
+    out.clear();
+    out.resize(24, 0);
+    binary::put_u64le(out[..], 0, owner_id);
+    binary::put_u64le(out[..], 8, fence);
+    binary::put_u64le(out[..], 16, expires_sec as! u64);
+}
+
+pure fn s3_lease_decode(raw: const u8[:]) -> u64, u64, i64, bool {
+    if raw.len != 24 { return 0, 0, 0, false; }
+    return binary::u64le(raw, 0), binary::u64le(raw, 8), binary::u64le(raw, 16) as! i64, true;
+}
+
+// Acquires an exclusive fenced lease key over any `ObjectStore` (`SimS3` / `s3::S3Client`).
+// Unclaimed -> `If-None-Match: *` (`obj_put_if_absent`); expired/released -> atomic CAS takeover (`obj_put_cas`) bumping `fence_token`!
+fn s3_lease_acquire<C>(store: C&, lease_key: const u8[:], owner_id: u64, ttl_sec: i64,
+                       now: time::WallSec, out: S3Lease&) -> bool {
+    if lease_key.len == 0 || lease_key.len > 256 || owner_id == 0 || ttl_sec <= 0 ||
+       now.sec > 9223372036854775807 - ttl_sec { return false; }
+    let exp = now.sec + ttl_sec;
+    var body: u8[>..] = [];
+    s3_lease_encode(owner_id, 1, exp, body);
+    var etag: u8[>..] = [];
+    let st = ::obj_put_if_absent(store, lease_key, body[..], etag);
+    if st == 0 {
+        return s3_lease_set_meta(out, lease_key, etag[..], owner_id, 1, exp);
+    }
+    var cur_raw: u8[>..] = [];
+    var cur_etag: u8[>..] = [];
+    if !::obj_get(store, lease_key, cur_raw, cur_etag) || cur_etag.len == 0 { return false; }
+    let _, cur_fence, cur_exp, ok_d = s3_lease_decode(cur_raw[..]);
+    if !ok_d || now.sec < cur_exp || cur_fence == 0xFFFFFFFFFFFFFFFF { return false; }
+    let next_fence = cur_fence + 1;
+    s3_lease_encode(owner_id, next_fence, exp, body);
+    var new_etag: u8[>..] = [];
+    if ::obj_put_cas(store, lease_key, cur_etag[..], body[..], new_etag) != 0 { return false; }
+    return s3_lease_set_meta(out, lease_key, new_etag[..], owner_id, next_fence, exp);
+}
+
+fn s3_lease_renew<C>(store: C&, lease: S3Lease&, ttl_sec: i64, now: time::WallSec) -> bool {
+    if lease.key_len <= 0 || lease.etag_len <= 0 || ttl_sec <= 0 ||
+       now.sec > 9223372036854775807 - ttl_sec { return false; }
+    let exp = now.sec + ttl_sec;
+    var body: u8[>..] = [];
+    s3_lease_encode(lease.owner_id, lease.fence_token, exp, body);
+    var new_etag: u8[>..] = [];
+    if ::obj_put_cas(store, lease.key_buf[..lease.key_len], lease.etag_buf[..lease.etag_len], body[..], new_etag) != 0 {
+        return false;
+    }
+    if new_etag.len == 0 || new_etag.len > 128 { return false; }
+    lease.expires_wall_sec = exp;
+    lease.etag_len = new_etag.len as! i32;
+    copy_from(lease.etag_buf[..new_etag.len], new_etag[..]);
+    return true;
+}
+
+// Atomic CAS release (0 TOCTOU split-brain!): writes an expired tombstone (`owner=0, expires=0`) preserving monotonic `fence_token`!
+fn s3_lease_release<C>(store: C&, lease: S3Lease&) -> bool {
+    if lease.key_len <= 0 || lease.etag_len <= 0 { return false; }
+    var body: u8[>..] = [];
+    s3_lease_encode(0, lease.fence_token, 0, body);
+    var new_etag: u8[>..] = [];
+    if ::obj_put_cas(store, lease.key_buf[..lease.key_len], lease.etag_buf[..lease.etag_len], body[..], new_etag) != 0 {
+        return false;
+    }
+    lease.etag_len = 0;
+    lease.expires_wall_sec = 0;
+    return true;
+}
+
+// Claims up to `max_claims` stateless scatter-gather partitions under `<prefix>/part-<i>` via `S3Lease`!
+fn s3_scatter_claim_partitions<C>(store: C&, prefix: const u8[:], n_parts: i64, owner_id: u64,
+                                  ttl_sec: i64, now: time::WallSec, max_claims: i64,
+                                  claimed_parts_out: i64[>..]&, leases_out: S3Lease[>..]&) -> i64 {
+    claimed_parts_out.clear();
+    leases_out.clear();
+    var k: u8[>..] = [];
+    for p in 0..n_parts {
+        if claimed_parts_out.len >= max_claims { break; }
+        k.clear();
+        format(k, prefix, "/part-", p);
+        var ls = S3Lease {};
+        if s3_lease_acquire(store, k[..], owner_id, ttl_sec, now, ls) {
+            claimed_parts_out.push(p);
+            leases_out.push(ls);
+        }
+    }
+    return claimed_parts_out.len;
 }

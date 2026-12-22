@@ -1155,12 +1155,13 @@ fn hpack_decode_field(t: HpackTable&, blk: const u8[:], pos: i64&, out_buf: u8[>
 
 // Compact single-pass HTTP/2 decoded request (replaces 5 per-worker header offset arrays).
 struct H2Req {
-    method_off: i64     = 0, method_len: i64 = 0,
-    path_off:   i64     = 0, path_len: i64 = 0,
-    query_off:  i64     = 0, query_len: i64 = 0,
-    auth_off:   i64     = 0, auth_len: i64 = 0,
-    accept_enc: u8      = 0,
-    buf:        u8[>..] = [],
+    method_off:      i64     = 0, method_len:      i64 = 0,
+    path_off:        i64     = 0, path_len:        i64 = 0,
+    query_off:       i64     = 0, query_len:       i64 = 0,
+    auth_off:        i64     = 0, auth_len:        i64 = 0,
+    traceparent_off: i64     = 0, traceparent_len: i64 = 0,
+    accept_enc:      u8      = 0,
+    buf:             u8[>..] = [],
 }
 
 pure fn h2_req_method(r: const H2Req&) -> const u8[:] {
@@ -1175,6 +1176,9 @@ pure fn h2_req_query(r: const H2Req&) -> const u8[:] {
 pure fn h2_req_auth(r: const H2Req&) -> const u8[:] {
     return r.buf[r.auth_off..r.auth_off + r.auth_len];
 }
+pure fn h2_req_traceparent(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.traceparent_off..r.traceparent_off + r.traceparent_len];
+}
 
 // Single-pass HPACK decoder extracting required `:method` & `:path` (split into path + query),
 // `accept-encoding`, and `authorization`.
@@ -1184,6 +1188,7 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.path_off = 0;   r.path_len = 0;
     r.query_off = 0;  r.query_len = 0;
     r.auth_off = 0;   r.auth_len = 0;
+    r.traceparent_off = 0; r.traceparent_len = 0;
     r.accept_enc = ENC_NONE;
     var pos: i64 = 0;
     while pos < blk.len {
@@ -1203,6 +1208,8 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
             }
         } else if nl == 7 && nm == ":method" {
             r.method_off = vo; r.method_len = vl;
+        } else if nl == 11 && eq_ignore_ascii_case(nm, "traceparent") {
+            r.traceparent_off = vo; r.traceparent_len = vl;
         } else if nl == 13 && eq_ignore_ascii_case(nm, "authorization") {
             r.auth_off = vo; r.auth_len = vl;
         } else if nl == 15 && eq_ignore_ascii_case(nm, "accept-encoding") {
