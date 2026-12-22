@@ -169,10 +169,14 @@ fn audit_frame_perception(p3_fb: const u32[:], gbuf: const u32[:], matte: const 
                 bot_de_sum += machado_deuteranopia_de(pr, pg, pb, br, bg_, bb);
                 bot_n += 1;
             } else if mv == 1 {
-                let bgp = p3_fb[max(0, y - 16) * w + x];
-                let br = bgra_r(bgp); let bg_ = bgra_g(bgp); let bb = bgra_b(bgp);
-                ad_lc_sum += abs(apca_lc(pr, pg, pb, br, bg_, bb));
-                ad_n += 1;
+                // Exterior-ring check: only compare against true non-ad wall pixels (fixes interior self-sampling!)
+                let ay = max(0, y - 16);
+                if matte[ay * w + x] == 0 {
+                    let bgp = p3_fb[ay * w + x];
+                    let br = bgra_r(bgp); let bg_ = bgra_g(bgp); let bb = bgra_b(bgp);
+                    ad_lc_sum += abs(apca_lc(pr, pg, pb, br, bg_, bb));
+                    ad_n += 1;
+                }
             } else if is_fg == 0 && sid == 0 {
                 // Background architecture feature-congestion / high-frequency clutter check
                 let px2 = p3_fb[y * w + (x + 2)];

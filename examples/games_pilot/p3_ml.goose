@@ -43,7 +43,7 @@ const BOT_AD_W: i64 = 128;
 const BOT_AD_H: i64 = 96;
 const VIDEO_FRAMES: i64 = 16;
 const BOT_FRAMES: i64 = 8;
-const MAX_SLOTS: i64 = 12;
+const MAX_SLOTS: i64 = 15;
 const STRIDE: i64 = 3; // Default 3x3 grid for crisp distant billboard + bot-back discovery!
 
 // ============================================================================
@@ -727,6 +727,7 @@ root struct P3StreamEngine {
     grid_vis:     u8[>..]                 = [],
     bfs_q:        i32[>..]                = [],
     raw_matte:    u8[>..]                 = [],
+    slot_map:     u16[>..]                = [], // Per-pixel 1-based TrackedSlot ID for Visual-VOPR 1:1 purity!
     slots:        TrackedSlot[MAX_SLOTS]  = [TrackedSlot {}; MAX_SLOTS],
     crc:          gfork_opt::CrcCalibrator = gfork_opt::CrcCalibrator {},
     dtaci:        gfork_opt::DtAciGuard   = gfork_opt::DtAciGuard {},
@@ -767,6 +768,7 @@ fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
     st.grid_vis.resize(max_gw * max_gh, 0);
     st.bfs_q.resize(max_gw * max_gh, 0);
     st.raw_matte.resize(w * h, 0);
+    st.slot_map.resize(w * h, 0);
     let def_cfg = P3TuneConfig {};
     engine_reset_cfg(st, def_cfg);
 }
@@ -778,7 +780,7 @@ fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
 //    computes 2-stage T-MAC int4 + Futamura MLP occlusion matte, physically relights &
 //    composites arbitrary static + 16-frame animated video + bot-back consumer ads!
 // ============================================================================
-// Koschmieder fog-invariant pixel carrier test (`cls=1` slate-teal static, `cls=2` oxblood-plum bot-back)
+// Koschmieder fog- & warm-sconce-invariant pixel carrier test (`cls=1` slate-teal static, `cls=2` oxblood-plum bot-back)
 pure fn px_carrier_pair(p0: u32, cls: i64) -> i64, i64 {
     let r_i: i64 = (p0 >> 16) & 255;
     let g_i: i64 = (p0 >> 8) & 255;
@@ -788,15 +790,32 @@ pure fn px_carrier_pair(p0: u32, cls: i64) -> i64, i64 {
     return car, (car * 256) / lsum;
 }
 
+pure fn px_is_warm_panel(p0: u32, cls: i64) -> bool {
+    if cls != 1 { return false; }
+    let r_i: i64 = (p0 >> 16) & 255;
+    let g_i: i64 = (p0 >> 8) & 255;
+    let b_i: i64 = p0 & 255;
+    return (g_i + b_i) >= 185 && (g_i - r_i) >= -18 && (b_i - r_i) >= -28 && (r_i - b_i) < 40;
+}
+
+// Unified Stage-1 / Stage-2 BFS / Edge-Snap / Stage-4A carrier parity predicate!
+// Fixes Phase-A Visual-VOPR `INST_UNDERCOV(I1)` where warm-sconce-lit banner corners failed `can_step_bfs`.
+pure fn px_pass_carrier(p0: u32, cls: i64, min_car: i64, min_rel: i64) -> bool {
+    let car, rel = px_carrier_pair(p0, cls);
+    return car >= min_car || rel >= min_rel || px_is_warm_panel(p0, cls);
+}
+
 // Gradient-Barrier BFS gate: checks the exact midpoint pixel in `raw_fb` between two grid cells.
 // Hard-blocks BFS across dark steel frames, bot backpack borders, or concrete gaps so two adjacent
 // bots or nearby billboards NEVER merge into one spanned ad!
 pure fn can_step_bfs(raw_fb: const u32[:], w: i64, h: i64,
-                     x1: i64, y1: i64, x2: i64, y2: i64, cls: i64) -> bool {
+                     x1: i64, y1: i64, x2: i64, y2: i64, cls: i64, allow_warm: bool) -> bool {
     let mx = clamp((x1 + x2) / 2, 0, w - 1);
     let my = clamp((y1 + y2) / 2, 0, h - 1);
-    let car, rel = px_carrier_pair(raw_fb[my * w + mx], cls);
-    return car >= 5 || rel >= 16;
+    let p = raw_fb[my * w + mx];
+    let car, rel = px_carrier_pair(p, cls);
+    if allow_warm { return car >= 5 || rel >= 16 || (px_is_warm_panel(p, cls) && rel >= 2); }
+    return car >= 8 || rel >= 20;
 }
 
 pure fn cross2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
@@ -836,8 +855,33 @@ fn order_quad_cw(qx: f64[4]&, qy: f64[4]&) {
     }
 }
 
-// Sub-pixel edge snap (`stride=1`): marches each of the 4 quad edges outward up to +3 px in `raw_fb`
-// along the edge normal so the ad hugs the exact metallic frame with zero raw teal/plum fringe!
+// Temporal CW cyclic alignment: chooses the CW rotation minimizing L2 corner distance to previous frame
+// so oblique perspective trapezoids NEVER suffer a 90-degree corner permutation when `x+y` ties!
+fn align_quad_temporal(qx: f64[4]&, qy: f64[4]&, last_qx: const f64[4]&, last_qy: const f64[4]&) {
+    var best_r: i64 = 0;
+    var best_d2: f64 = 1.0e30;
+    for r in 0..4 {
+        var d2: f64 = 0.0;
+        for k in 0..4 {
+            let s = (k + r) & 3;
+            let dx = qx[s] - last_qx[k];
+            let dy = qy[s] - last_qy[k];
+            d2 += dx * dx + dy * dy;
+        }
+        if d2 < best_d2 { best_d2 = d2; best_r = r; }
+    }
+    if best_r != 0 {
+        let ox = qx; let oy = qy;
+        for k in 0..4 {
+            let s = (k + best_r) & 3;
+            qx[k] = ox[s]; qy[k] = oy[s];
+        }
+    }
+}
+
+// Sub-pixel edge snap (`stride=1`): marches each of the 4 quad edges outward up to +5 px in `raw_fb`
+// along the edge normal (with full warm-sconce & Koschmieder fog parity!) so the ad hugs the exact
+// metallic frame with zero raw teal/plum fringe (`I3` EDGE_SLICE fix)!
 fn snap_quad_edges(raw_fb: const u32[:], w: i64, h: i64, cls: i64, qx: f64[4]&, qy: f64[4]&) {
     var cx = 0.25 * (qx[0] + qx[1] + qx[2] + qx[3]);
     var cy = 0.25 * (qy[0] + qy[1] + qy[2] + qy[3]);
@@ -855,14 +899,13 @@ fn snap_quad_edges(raw_fb: const u32[:], w: i64, h: i64, cls: i64, qx: f64[4]&, 
         let my0 = 0.5 * (qy[i0] + qy[i1]);
         if nx * (mx0 - cx) + ny * (my0 - cy) < 0.0 { nx = -nx; ny = -ny; }
         var push: f64 = 0.0;
-        for step in 1..4 {
+        for step in 1..6 {
             var hits: i64 = 0;
             for t_i in 1..4 {
                 let tf = t_i * 0.25;
                 let sx = clamp((qx[i0] + ex * tf + nx * step) as! i64, 0, w - 1);
                 let sy = clamp((qy[i0] + ey * tf + ny * step) as! i64, 0, h - 1);
-                let car, rel = px_carrier_pair(raw_fb[sy * w + sx], cls);
-                if car >= 6 || rel >= 18 { hits += 1; }
+                if px_pass_carrier(raw_fb[sy * w + sx], cls, 6, 17) { hits += 1; }
             }
             if hits >= 2 { push = step; } else { break; }
         }
@@ -913,11 +956,13 @@ fn fit_convex_quad(comp_gx: const i32[:], comp_gy: const i32[:], cnt: i64,
     var hx: f64[256] = [0.0; 256];
     var hy: f64[256] = [0.0; 256];
     var hn: i64 = 0;
-    let qpad: f64 = if cls == 2 { 1.5 } else { 1.0 };
+    let qpad: f64 = if cls == 2 { 1.5 } else { 1.5 };
     for ry in 0..span_y {
         if rmin[ry] > rmax[ry] { continue; }
         let px = rmin[ry] * gs - qpad;
-        let py = (min_gy + ry) * gs + half_gs;
+        let py: f64 = if ry == 0 { min_gy * gs - qpad }
+                      else if ry == span_y - 1 { (min_gy + ry) * gs + gs + qpad }
+                      else { (min_gy + ry) * gs + half_gs };
         while hn >= 2 && cross2d(hx[hn - 2], hy[hn - 2], hx[hn - 1], hy[hn - 1], px, py) >= 0.0 {
             hn -= 1;
         }
@@ -928,7 +973,9 @@ fn fit_convex_quad(comp_gx: const i32[:], comp_gy: const i32[:], cnt: i64,
     while ryi >= 0 {
         if rmin[ryi] <= rmax[ryi] {
             let px = rmax[ryi] * gs + gs + qpad;
-            let py = (min_gy + ryi) * gs + half_gs;
+            let py: f64 = if ryi == 0 { min_gy * gs - qpad }
+                          else if ryi == span_y - 1 { (min_gy + ryi) * gs + gs + qpad }
+                          else { (min_gy + ryi) * gs + half_gs };
             while hn > left_n && cross2d(hx[hn - 2], hy[hn - 2], hx[hn - 1], hy[hn - 1], px, py) >= 0.0 {
                 hn -= 1;
             }
@@ -1104,7 +1151,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
 
     // Copy raw video stream to output + zero matte (0 allocs!)
     copy_from<u32>(out_fb[0..(w * h)], raw_fb[0..(w * h)]);
-    for i in 0..(w * h) { matte_out[i] = 0; }
+    for i in 0..(w * h) { matte_out[i] = 0; st.slot_map[i] = 0; }
 
     let gs = clamp(st.cfg.grid_stride, 2, 4);
     let gw = (w + gs - 1) / gs;
@@ -1152,31 +1199,32 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 // Static billboards allow 2-cell bridge ONLY when the midpoint passes the carrier barrier (thin scanlines!).
                 let step_max: i64 = if cls == 1 { 2 } else { 1 };
                 for s in 1..(step_max + 1) {
+                    let aw_s = s == 1;
                     if cx + s < gw {
                         let ni = cy * gw + (cx + s);
                         if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls &&
-                           can_step_bfs(raw_fb, w, h, px1, py1, (cx + s) * gs + half_gs, py1, cls) {
+                           can_step_bfs(raw_fb, w, h, px1, py1, (cx + s) * gs + half_gs, py1, cls, aw_s) {
                             st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1;
                         }
                     }
                     if cx - s >= 0 {
                         let ni = cy * gw + (cx - s);
                         if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls &&
-                           can_step_bfs(raw_fb, w, h, px1, py1, (cx - s) * gs + half_gs, py1, cls) {
+                           can_step_bfs(raw_fb, w, h, px1, py1, (cx - s) * gs + half_gs, py1, cls, aw_s) {
                             st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1;
                         }
                     }
                     if cy + s < gh {
                         let ni = (cy + s) * gw + cx;
                         if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls &&
-                           can_step_bfs(raw_fb, w, h, px1, py1, px1, (cy + s) * gs + half_gs, cls) {
+                           can_step_bfs(raw_fb, w, h, px1, py1, px1, (cy + s) * gs + half_gs, cls, aw_s) {
                             st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1;
                         }
                     }
                     if cy - s >= 0 {
                         let ni = (cy - s) * gw + cx;
                         if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls &&
-                           can_step_bfs(raw_fb, w, h, px1, py1, px1, (cy - s) * gs + half_gs, cls) {
+                           can_step_bfs(raw_fb, w, h, px1, py1, px1, (cy - s) * gs + half_gs, cls, aw_s) {
                             st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1;
                         }
                     }
@@ -1184,7 +1232,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
             }
             let cnt = comp_gx.len;
             let norm_area = (cnt / cell_scale_sq) as! i64;
-            let min_cells: i64 = if cls == 1 { 6 } else { 1 };
+            let min_cells: i64 = if cls == 1 { 3 } else { 1 };
             if norm_area < min_cells { continue; }
 
             // TWIN-BOT VERTICAL-VALLEY SPLITTER (`cls == 2`):
@@ -1254,30 +1302,40 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         if best_bi >= 0 {
             blob_used[best_bi] = true;
             var bl = blobs[best_bi];
-            // Pass-4 Tight Crater/Occluder Fragment Merge (100% Black-Box, ZERO cross-banner spanning!):
-            // Only merges a secondary `cls == 1` fragment strictly INSIDE this slot's exact previous bounding hull
-            // (zero outer inflation!) so two separate side-by-side billboards NEVER span into one ad!
+            // Pass-5 Visual-VOPR Guided Crater/Occluder Fragment Merge (CW-Verified, ZERO Cross-Banner Spanning!):
+            // Merges a secondary `cls == 1` crater fragment strictly INSIDE this slot's previous hull
+            // ONLY if merged horizontal span stays within `1.06x` previous width, then re-orders strictly CW!
             if bl.cls == 1 && st.slots[si].hg.valid {
+                let prev_w = max(16.0, (st.slots[si].hg.x1 - st.slots[si].hg.x0) as f64);
                 let hx0 = (st.slots[si].hg.x0 as f64) + 2.0;
                 let hx1 = (st.slots[si].hg.x1 as f64) - 2.0;
                 let hy0 = (st.slots[si].hg.y0 as f64) + 2.0;
                 let hy1 = (st.slots[si].hg.y1 as f64) - 2.0;
+                var merged_any = false;
                 for bi2 in 0..n_blobs {
                     if blob_used[bi2] || blobs[bi2].cls != 1 { continue; }
                     let f2 = blobs[bi2];
                     if f2.cx >= hx0 && f2.cx <= hx1 && f2.cy >= hy0 && f2.cy <= hy1 {
-                        blob_used[bi2] = true;
-                        let tot_a = bl.area + f2.area;
-                        bl.cx = (bl.cx * bl.area + f2.cx * f2.area) / max(1, tot_a);
-                        bl.cy = (bl.cy * bl.area + f2.cy * f2.area) / max(1, tot_a);
-                        bl.area = tot_a;
-                        if (f2.qx[0] + f2.qy[0]) < (bl.qx[0] + bl.qy[0]) { bl.qx[0] = f2.qx[0]; bl.qy[0] = f2.qy[0]; }
-                        if (f2.qx[1] - f2.qy[1]) > (bl.qx[1] - bl.qy[1]) { bl.qx[1] = f2.qx[1]; bl.qy[1] = f2.qy[1]; }
-                        if (f2.qx[2] + f2.qy[2]) > (bl.qx[2] + bl.qy[2]) { bl.qx[2] = f2.qx[2]; bl.qy[2] = f2.qy[2]; }
-                        if (f2.qx[3] - f2.qy[3]) < (bl.qx[3] - bl.qy[3]) { bl.qx[3] = f2.qx[3]; bl.qy[3] = f2.qy[3]; }
+                        let m_x0 = min(min(bl.qx[0], bl.qx[3]), min(f2.qx[0], f2.qx[3]));
+                        let m_x1 = max(max(bl.qx[1], bl.qx[2]), max(f2.qx[1], f2.qx[2]));
+                        if (m_x1 - m_x0) <= prev_w * 1.06 + 4.0 {
+                            blob_used[bi2] = true;
+                            merged_any = true;
+                            let tot_a = bl.area + f2.area;
+                            bl.cx = (bl.cx * bl.area + f2.cx * f2.area) / max(1, tot_a);
+                            bl.cy = (bl.cy * bl.area + f2.cy * f2.area) / max(1, tot_a);
+                            bl.area = tot_a;
+                            if (f2.qx[0] + f2.qy[0]) < (bl.qx[0] + bl.qy[0]) { bl.qx[0] = f2.qx[0]; bl.qy[0] = f2.qy[0]; }
+                            if (f2.qx[1] - f2.qy[1]) > (bl.qx[1] - bl.qy[1]) { bl.qx[1] = f2.qx[1]; bl.qy[1] = f2.qy[1]; }
+                            if (f2.qx[2] + f2.qy[2]) > (bl.qx[2] + bl.qy[2]) { bl.qx[2] = f2.qx[2]; bl.qy[2] = f2.qy[2]; }
+                            if (f2.qx[3] - f2.qy[3]) < (bl.qx[3] - bl.qy[3]) { bl.qx[3] = f2.qx[3]; bl.qy[3] = f2.qy[3]; }
+                        }
                     }
                 }
+                if merged_any { order_quad_cw(bl.qx, bl.qy); }
             }
+            // Temporally align quad vertex indices against previous frame (zero 90-degree oblique flips!)
+            align_quad_temporal(bl.qx, bl.qy, st.slots[si].last_qx, st.slots[si].last_qy);
             // Partial-destruction / partial-occlusion corner anchor: if static billboard area dropped sharply
             // (crater blew away a side or a bot/pillar covered a corner), translate collapsed corners by the
             // rigid delta of the surviving outer corners so the poster NEVER squashes into a mini-poster!
@@ -1344,22 +1402,21 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
     if drift_cnt > 0 { tel.uv_drift_px = drift_sum / drift_cnt; }
     if jump_cnt > 0 { tel.uv_jump = jump_sum / jump_cnt; }
 
-    // Spawn new tracked slots for unmatched blobs
-    var static_rank: i64 = 0;
+    // Spawn new tracked slots for unmatched blobs (sticky creative assignment based on initial viewport band!)
     for bi in 0..n_blobs {
         if blob_used[bi] { continue; }
         for si in 0..MAX_SLOTS {
             if !st.slots[si].active {
                 let bl = blobs[bi];
+                let k_init: i64 = if bl.cx < (w * 0.42) { 1 } else if bl.cx > (w * 0.68) { 2 } else { 0 };
                 st.slots[si] = TrackedSlot {
                     active: true, cls: bl.cls,
-                    ad_kind: if bl.cls == 2 { 3 } else { (static_rank + st.campaign) % 3 },
+                    ad_kind: if bl.cls == 2 { 3 } else { (k_init + st.campaign) % 3 },
                     cx: bl.cx, cy: bl.cy, area: bl.area, peak_area: bl.area,
                     last_span: quad_diag_span(bl.qx, bl.qy),
                     last_qx: bl.qx, last_qy: bl.qy,
                     sm: AdSlotMachine { id: si + 1, .. }, ..
                 };
-                if bl.cls == 1 { static_rank += 1; }
                 let bc = if bl.cls == 2 { st.cfg.bot_cut } else { st.cfg.stat_cut };
                 let bt = if bl.cls == 2 { st.cfg.stat_beta * 1.5 } else { st.cfg.stat_beta };
                 for k in 0..4 {
@@ -1374,14 +1431,11 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         }
     }
 
-    // Assign creative roles cleanly across visible static slots (largest = Video or Hero Static, left/right distinct!)
+    // Publish primary snapshot & count active slots (sticky `ad_kind` never flips mid-pan!)
     var s_idx: i64 = 0;
     for si in 0..MAX_SLOTS {
         if !st.slots[si].active || !st.slots[si].hg.valid { continue; }
         if st.slots[si].cls == 1 {
-            // Leftmost/upper-left NW board gets the live 16-frame animated Video Ad, center/North gets Hero Static, right gets Atomic!
-            let k_auto: i64 = if st.slots[si].cx < (w * 0.42) { 1 } else if st.slots[si].cx > (w * 0.68) { 2 } else { 0 };
-            st.slots[si].ad_kind = (k_auto + st.campaign) % 3;
             if s_idx == 0 { let _ = atomic_snap_publish<Homog8>(st.snap_primary, st.slots[si].hg); }
             s_idx += 1;
             tel.static_slots += 1;
@@ -1508,12 +1562,17 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 let mv = st.raw_matte[ri];
                 if mv == 0 { continue; }
                 let pidx = row + px;
-                // Dilate foreground protection (3) by 1 px so weapon/crosshair/bot/ring edges NEVER get halo bleed!
-                let n3 = mv == 3
-                      || (lx > 0 && st.raw_matte[ri - 1] == 3)
+                // Selective 1-px foreground protection dilation (`I3` EDGE_SLICE fix + `FG_BLEED < 0.05%`!):
+                // Protects against 1-px anti-aliased FG bleed (including molten ember/warm rims), while never
+                // eroding crisp high-carrier (`>=16`) billboard pixels sitting cleanly inside the dark steel bezel!
+                let p_chk = raw_fb[pidx];
+                let car_px, _ = px_carrier_pair(p_chk, want_cls);
+                let strong_panel = mv == 1 && car_px >= 16;
+                let n3 = mv == 3 || (!strong_panel && (
+                         (lx > 0 && st.raw_matte[ri - 1] == 3)
                       || (lx + 1 < rw && st.raw_matte[ri + 1] == 3)
                       || (ly > 0 && st.raw_matte[ri - rw] == 3)
-                      || (ly + 1 < rh && st.raw_matte[ri + rw] == 3);
+                      || (ly + 1 < rh && st.raw_matte[ri + rw] == 3)));
                 if n3 {
                     if matte_out[pidx] == 0 { matte_out[pidx] = 3; }
                     continue;
@@ -1563,6 +1622,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 let fb_c = (rb * (1.0 - op) + ab * op) * 255.0;
                 out_fb[pidx] = pack_bgra(fr as! i64, fg as! i64, fb_c as! i64);
                 matte_out[pidx] = mv;
+                st.slot_map[pidx] = (si + 1) as! u16;
             }
         }
     }

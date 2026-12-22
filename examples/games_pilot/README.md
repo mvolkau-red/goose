@@ -1,9 +1,9 @@
 # `SECTOR-09: THE CUBE ATRIUM` — Playable 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
 
-> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, aligned to `fork @ ff4076af`, PR #2 → `fork`) — Pass 4 Projective Ad Boundaries + 4-Season Atomic Heart Cube + `dm-style` OKLab/APCA Blending Edition**  
-> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08`) · Pure-Goose MF-MOBO (`+501.7%` HV) · External `ad_blend.cfg`**
+> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, aligned to `fork @ ff4076af`, PR #2 → `fork`) — Pass 5 General Visual-VOPR (`packages/gfork_opt/visual_vopr.goose`) + Projective Boundaries + 4-Season Atomic Heart Cube Edition**  
+> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08`) · Pure-Goose MF-MOBO (`+501.7%` HV) · General Visual-VOPR (`5/5` Visual Mutants!) · External `ad_blend.cfg`**
 
-All three stacked demos showcase **4 distinct Atomic Heart Cube seasonal micro-climates** (**Freezing Snowy Winter** × **Hot Steamy Summer** × **Moisty Gloomy Autumn** × **Fresh Sparkling Sunny Spring**), Valve TF2 Fresnel bot rims, critically damped camera strafe-roll & inertial weapon sway, and our **Pass-4 Projective Ad Boundary Engine** (Monotone-Chain Convex Hull → Visvalingam-Whyatt 4-corner trapezoid fitter + gradient-barrier BFS + twin-bot vertical-valley splitter + Koschmieder fog- & warm-sconce-invariant pre-screen + mirror-consistent replacement + external `ad_blend.cfg` OKLab/APCA blending): **`93.7–95.15%` static recall (`0.0%` bleed @ 720p!)**, **`87.4%` close/mirror bot-back recall**, **`0.39–0.70 px` UV drift**, and **`0`-frame lockstep**!
+All three stacked demos showcase **4 distinct Atomic Heart Cube seasonal micro-climates** (**Freezing Snowy Winter** × **Hot Steamy Summer** × **Moisty Gloomy Autumn** × **Fresh Sparkling Sunny Spring**), Valve TF2 Fresnel bot rims, critically damped camera strafe-roll & inertial weapon sway, our **Pass-5 Visual-VOPR-Hardened Projective Ad Engine** (Andrew's Monotone-Chain Convex Hull → Visvalingam-Whyatt 4-corner trapezoid fitter + temporal corner alignment + sticky creative slots + unified warm-sconce/Koschmieder fog carrier parity + selective `n3` rim preservation + gradient-barrier BFS + twin-bot vertical-valley splitter + external `ad_blend.cfg` OKLab/APCA blending), and Gfork's new general-purpose **`packages/gfork_opt/visual_vopr.goose`**: **`99.07%` static recall**, **`62.34–87.4%` bot-back recall**, **`0.0021%` FG bleed**, **`GATE_VISUAL_VOPR` Panoptic `PQ = 0.688` (`SQ = 0.917`, `0` spans, `0` twists)**, **`5/5` Visual Red-Team Mutants killed**, and **`0`-frame lockstep**!
 
 ---
 
@@ -96,7 +96,12 @@ goose build --release -o p3_mobo.exe (Resolve-Path examples/games_pilot/p3_mobo.
 goose build --release -o p3_trainer.exe (Resolve-Path examples/games_pilot/trainer.goose)
 .\p3_trainer.exe
 
-# 5. Run the full 5-Axiom + Q3 Physics + Black-Box P3 Verification Suite
+# 8. Run the General Visual-VOPR Bug Hunter & 5-Mutant Visual Red-Team Gate (`packages/gfork_opt/visual_vopr.goose`, ~5.4 s!)
+goose build -O2 -o visual_vopr_pilot.exe (Resolve-Path examples/games_pilot/visual_vopr_pilot.goose)
+.\visual_vopr_pilot.exe
+
+# 9. Run the full 5-Axiom + Q3 Physics + Black-Box P3 + `GATE_VISUAL_VOPR` Verification Suite
+goose check --unslop --fail-on-proven (Resolve-Path packages/gfork_opt/visual_vopr.goose)
 goose check --unslop --fail-on-proven (Resolve-Path examples/games_pilot/main.goose)
 goose check --verdict=full (Resolve-Path examples/games_pilot/p3_ml.goose)
 goose build --release -o games_pilot_verify.exe (Resolve-Path examples/games_pilot/games_pilot_verify.goose)

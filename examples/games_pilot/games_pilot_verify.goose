@@ -266,15 +266,43 @@ fn verify_live_blackbox_p3() {
     let aud = percept::audit_frame_perception(p3_fb[..], host_gbuf[..], p3_matte[..], w, h);
     var cfg_test = p3_ml::AdBlendConfig {};
     let cfg_loaded = p3_ml::load_blend_cfg("examples/games_pilot/ad_blend.cfg", cfg_test);
+
+    // GATE_VISUAL_VOPR: Per-Instance Panoptic `PQ = SQ * RQ`, Anti-Spanning (`I2`), Quad Convexity (`I4`), & Exterior-Ring APCA (`I7`)!
+    var gt_inst: u16[>..] = []; gt_inst.resize(w * h, 0);
+    var fg_m: u8[>..] = []; fg_m.resize(w * h, 0);
+    for i in 0..(w * h) {
+        let gb = host_gbuf[i];
+        let sid = gb & 15;
+        let is_fg = (gb >> 4) & 1;
+        gt_inst[i] = if ((sid >= 1 && sid <= 4) || (sid >= 6 && sid <= 9)) && is_fg == 0 { sid as! u16 } else { 0 };
+        fg_m[i] = is_fg as! u8;
+    }
+    let vth = gfork_opt::VisualThresholds {};
+    var vrep = gfork_opt::VisualReport {};
+    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], p3_st.slot_map[..], fg_m[..], w, h, 909, n_frames - 1, vth, vrep);
+    for si in 0..p3_ml::MAX_SLOTS {
+        if p3_st.slots[si].active && p3_st.slots[si].hg.valid {
+            let _ = gfork_opt::audit_quad_geometry(si + 1, 909, n_frames - 1, p3_st.slots[si].last_qx, p3_st.slots[si].last_qy, p3_st.slots[si].hg.h, vrep);
+        }
+    }
+    var v_spans: i64 = 0; var v_twists: i64 = 0;
+    for k in 0..vrep.n_findings {
+        if vrep.findings[k].code == gfork_opt::VDEF_SPAN_MERGE { v_spans += 1; }
+        if vrep.findings[k].code == gfork_opt::VDEF_QUAD_TWIST { v_twists += 1; }
+    }
+
     print("GATE_BLACKBOX_P3 static_rec=", s_rec, "% bot_back_rec=", b_rec,
           "% fg_bleed=", bleed, "% avg_p3_ms=", avg_ms);
     print("GATE_PERCEPT_POLISH hud_apca=", aud.hud_apca_lc, " ad_apca=", aud.ad_apca_lc,
           " bg_clutter=", aud.bg_clutter, " cfg_loaded=", cfg_loaded, " pass=", aud.pass_all);
+    print("GATE_VISUAL_VOPR pq=", vrep.pq, " sq=", vrep.sq, " rq=", vrep.rq,
+          " spans=", v_spans, " twists=", v_twists, " ad_ext_apca=", vrep.ad_ext_apca);
     assert(s_rec >= 85.0);
     assert(b_rec >= 45.0);
     assert(bleed < 0.05); // Real engine achieves ~0.0001%; catches even small crosshair/bot-edge occlusion failures!
     assert(avg_ms < 12.0);
     assert(aud.pass_all);
+    assert(vrep.pq >= 0.65 && vrep.sq >= 0.80 && v_spans == 0 && v_twists == 0);
 }
 
 fn main() {

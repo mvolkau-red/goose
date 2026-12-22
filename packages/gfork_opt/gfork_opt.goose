@@ -3,6 +3,6 @@
 // Zero C++ compiler edits, zero stdlib bloat, 100% pure Goose.
 namespace gfork_opt;
 
-import linalg, ad, qmc, gp, mobo, bandit, cascade, safety_ctrl, falsify;
+import linalg, ad, qmc, gp, mobo, bandit, cascade, safety_ctrl, falsify, visual_vopr;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";
