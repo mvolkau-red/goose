@@ -2,6 +2,7 @@
 // Invoked via `goose bindgen <src.goose> --lang=<lang> --out <dir> [--prefix=<pfx>] [--lib=<name>]`.
 // Runs Stage-2 `#check #run` over `packages/gfork_bridge/glue.goose` (0 per-language C++ codegen in `src/`!).
 import os, fs, proc;
+import bind_emit from "../packages/gfork_bridge";
 
 fn print_usage() {
     print("Usage: goose bindgen <src.goose> --lang=abi|c|zig|roc|wasm|ts|wit|csharp|java|python|go|rust --out <dir> [options]\n");
@@ -18,6 +19,8 @@ fn norm_slashes(s: const u8[:], out: u8[>..]&) {
 
 pure fn is_safe_ident(s: const u8[:]) -> bool {
     if s.len == 0 { return false; }
+    let c0 = s[0];
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false; }
     for b in s {
         let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
         if !ok { return false; }
@@ -215,6 +218,23 @@ fn main() {
         exit(1);
     }
 
+    // Stage 47C: Stage self-contained `glue.goose` in an isolated temp dir so `import glue`
+    // NEVER collides with user files importing `arrow_c` or `gfork_bridge` from `packages/gfork_bridge/`!
+    let gtd, ok_gtd = temp_dir();
+    if !ok_gtd { eprint("goose bindgen: temp_dir failed"); exit(1); }
+    var glue_dir: u8[>..] = [];
+    fs::join(glue_dir, gtd[..], str("gfork_bg_glue_", pid(), "_", clock_ns()));
+    if !fs::make_dirs(glue_dir[..]) { eprint("goose bindgen: failed creating temp glue dir"); exit(1); }
+    defer { let _ = fs::remove_tree(glue_dir[..]); }
+    var src_glue_p: u8[>..] = [];
+    var dst_glue_p: u8[>..] = [];
+    fs::join(src_glue_p, bridge_dir[..], "glue.goose");
+    fs::join(dst_glue_p, glue_dir[..], "glue.goose");
+    if !fs::copy_file(src_glue_p[..], dst_glue_p[..]) {
+        eprint("goose bindgen: failed staging glue.goose");
+        exit(1);
+    }
+
     var src_bytes: u8[>..] = [];
     if !read_file(src_path[..], src_bytes) {
         eprint("goose bindgen: failed to read ", src_path[..]);
@@ -242,7 +262,7 @@ fn main() {
     var pfx_esc: u8[>..] = [];
     escape_goose_str(prefix[..], pfx_esc);
     var bridge_esc: u8[>..] = [];
-    escape_goose_path(bridge_dir[..], bridge_esc);
+    escape_goose_path(glue_dir[..], bridge_esc);
 
     let split_at = after_leading_namespace(src_bytes[..]);
     var drv: u8[>..] = [];
@@ -263,7 +283,7 @@ fn main() {
         var e_esc: u8[>..] = [];
         escape_goose_path(extra_out[..], e_esc);
         format(drv, "#check #run gfork_glue::write_glue(\"\", \"", e_esc[..], "\");\n");
-    } else if lang[..] == "wasm" || lang[..] == "ts" {
+    } else if lang[..] == "wasm" {
         var jsp: u8[>..] = [];
         var dtsp: u8[>..] = [];
         fs::join(jsp, norm_out[..], str(lib_name[..], ".mjs"));
@@ -279,11 +299,8 @@ fn main() {
         var w_esc: u8[>..] = [];
         escape_goose_path(extra_out[..], w_esc);
         format(drv, "#check #run gfork_glue::write_wasm_glue(\"\", \"\", \"", w_esc[..], "\", \"./", lib_esc[..], ".wasm\");\n");
-    } else if lang[..] == "csharp" || lang[..] == "java" || lang[..] == "python" ||
-              lang[..] == "go" || lang[..] == "rust" {
-        eprint("goose bindgen: --lang=", lang[..], " SDK emitter is scheduled for Stage 47C; use --lang=abi|c|zig|roc|wasm|ts|wit");
-        exit(2);
-    } else if lang[..] != "abi" {
+    } else if lang[..] != "abi" && lang[..] != "csharp" && lang[..] != "java" && lang[..] != "python" &&
+              lang[..] != "ts" && lang[..] != "go" && lang[..] != "rust" && lang[..] != "all" {
         eprint("goose bindgen: unsupported --lang=", lang[..]);
         exit(2);
     }
@@ -300,6 +317,15 @@ fn main() {
         if r.err.len > 0 { write_stderr(r.err[..]); }
         if r.out.len > 0 { write_stderr(r.out[..]); }
         exit(r.code);
+    }
+
+    // Stage 47C: Run pure-Goose polyglot SDK emitters directly over the emitted `gfork_abi.v1` JSON!
+    if lang[..] == "csharp" || lang[..] == "java" || lang[..] == "python" ||
+       lang[..] == "ts" || lang[..] == "go" || lang[..] == "rust" || lang[..] == "all" {
+        if !bind_emit::emit_lang(lang[..], abi_path[..], norm_out[..], extra_out) {
+            eprint("goose bindgen: emitter failed writing SDK files to ", norm_out[..]);
+            exit(1);
+        }
     }
     print("goose bindgen: wrote ", abi_path[..]);
     if extra_out.len > 0 { print(" + ", extra_out[..]); }
