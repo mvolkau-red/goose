@@ -1075,6 +1075,9 @@ fn bio_write(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const
 fn bio_write(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
     return storage_sim::direct_write_block(dev, off, data);
 }
+fn bio_write(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    return storage_sim::opfs_write_block(dev, s, off, data);
+}
 
 fn bio_read(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
     return storage_sim::sim_dev_read_block(dev, s, off, len, out);
@@ -1082,12 +1085,18 @@ fn bio_read(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, len: i64, ou
 fn bio_read(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
     return storage_sim::direct_read_block(dev, off, len, out);
 }
+fn bio_read(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
+    return storage_sim::opfs_read_block(dev, s, off, len, out);
+}
 
 fn bio_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&) -> storage_sim::IoResult {
     return storage_sim::sim_dev_fsync(dev, s);
 }
 fn bio_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&) -> storage_sim::IoResult {
     return storage_sim::direct_fsync(dev, true);
+}
+fn bio_fsync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&) -> storage_sim::IoResult {
+    return storage_sim::opfs_fsync(dev, s);
 }
 
 fn bio_write_sync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
@@ -1097,6 +1106,9 @@ fn bio_write_sync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: 
 }
 fn bio_write_sync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
     return storage_sim::direct_write_sync(dev, off, data, true);
+}
+fn bio_write_sync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    return storage_sim::opfs_write_sync(dev, s, off, data);
 }
 
 fn bio_write_sync_overlap<F>(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
@@ -1108,6 +1120,12 @@ fn bio_write_sync_overlap<F>(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: 
 fn bio_write_sync_overlap<F>(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
     return storage_sim::direct_write_sync_overlap(dev, off, data, true) { F(); };
 }
+fn bio_write_sync_overlap<F>(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    let wr = storage_sim::opfs_write_block(dev, s, off, data);
+    if !storage_sim::io_ok(wr) { return wr; }
+    F();
+    return storage_sim::opfs_fsync(dev, s);
+}
 
 fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
     return storage_sim::sim_dev_dir_fsync(dev, s);
@@ -1115,10 +1133,18 @@ fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u
 fn bio_dir_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
     return storage_sim::direct_dir_fsync(dir_path);
 }
+fn bio_dir_fsync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
+    let _ = dir_path;
+    return storage_sim::io_ok(storage_sim::opfs_fsync(dev, s));
+}
 fn bio_clear_lse(dev: storage_sim::SimBlockDev&, sector: i64) {
     storage_sim::sim_dev_clear_lse(dev, sector);
 }
 fn bio_clear_lse(dev: storage_sim::DirectIoRing&, sector: i64) {
+    let _ = dev.fd;
+    let _ = sector;
+}
+fn bio_clear_lse(dev: storage_sim::OpfsBlockDev&, sector: i64) {
     let _ = dev.fd;
     let _ = sector;
 }
@@ -1311,6 +1337,53 @@ fn open_direct(c: GforkCore&, dev: storage_sim::DirectIoRing&, s: sim::Sim&,
         ok = recover(c, dev, s);
     }
     if !ok { storage_sim::direct_close(dev); }
+    return ok;
+}
+
+// Stage 47D: Open `GforkCore` over browser `OpfsBlockDev` (`FileSystemSyncAccessHandle`, 0 IndexedDB, 0 COOP/COEP!).
+// Automatically falls back to in-RAM `SimBlockDev` in restricted private/incognito sessions.
+// Fails closed on non-virgin corrupt images when `create_fresh == false` (NEVER silently wipes user data!).
+fn is_all_zero_bytes(b: const u8[:]) -> bool {
+    for x in b { if x != 0 { return false; } }
+    return true;
+}
+
+fn open_opfs(c: GforkCore&, dev: storage_sim::OpfsBlockDev&, s: sim::Sim&,
+             slot: i32 = 0, cfg: CoreConfig = CoreConfig { .. },
+             create_fresh: bool = true, in_ram_fallback: bool = false) -> bool {
+    c.dir_path.clear();
+    c.dir_synced = !create_fresh;
+    if !storage_sim::opfs_open(dev, slot, cfg.disk_cap_bytes, in_ram_fallback, storage_sim::SECTOR_SIZE) {
+        return false;
+    }
+    reset_core_state(c, cfg);
+    var ok = false;
+    if create_fresh || dev.in_ram_fallback {
+        var zeros: u8[>..] = [];
+        zeros.resize(PAGE_SIZE, 0);
+        if storage_sim::io_ok(bio_write(dev, s, SB_SLOT_B_OFF, zeros[..])) {
+            ok = write_superblock_durable(c, dev, s);
+        }
+    } else {
+        ok = recover(c, dev, s);
+        if !ok {
+            // ONLY initialize blank A/B superblocks if BOTH superblock pages A & B are provably virgin (all-zero)!
+            // Any non-zero corrupt/mismatched image fails closed to prevent silent data loss.
+            var sb_a: u8[>..] = [];
+            var sb_b: u8[>..] = [];
+            let ra = bio_read(dev, s, SB_SLOT_A_OFF, PAGE_SIZE, sb_a);
+            let rb = bio_read(dev, s, SB_SLOT_B_OFF, PAGE_SIZE, sb_b);
+            if storage_sim::io_ok(ra) && storage_sim::io_ok(rb)
+                && is_all_zero_bytes(sb_a[..]) && is_all_zero_bytes(sb_b[..]) {
+                var zeros: u8[>..] = [];
+                zeros.resize(PAGE_SIZE, 0);
+                if storage_sim::io_ok(bio_write(dev, s, SB_SLOT_B_OFF, zeros[..])) {
+                    ok = write_superblock_durable(c, dev, s);
+                }
+            }
+        }
+    }
+    if !ok { storage_sim::opfs_close(dev); }
     return ok;
 }
 

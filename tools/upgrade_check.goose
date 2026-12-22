@@ -1,0 +1,1808 @@
+// Phase 46 / Stage 46B: Full Mixed-Version Rolling-Upgrade & Rollback Proofs (`V_n <-> V_{n+1}`).
+// (`tools/upgrade_check.goose` — 0 C++, 0 C, 100% pure Goose).
+//
+// Pipeline:
+//   1. Exact `V_n` extraction via `git archive --format=tar` + pure-Goose POSIX ustar/PAX/GNU-longname reader.
+//   2. Comment/string-aware, file-qualified static contract diff (`#record` + `invariant`, `#sm::machine`,
+//      `#migrate`, wire protocol constants, real `propose_version_fence(` + `fence_require_all = true` checks).
+//   3. Exact BFS (`sm::verify_mixed_version_bfs`) over 3-node & 5-node mixed clusters.
+//   4. Live heterogeneous 3-node & 5-node `gfork_vsr` + `gfork_wire` (`VSR2`) + `gfork_records` (`[2][ver:u16le]`)
+//      VOPR with active packet drops, `durable_prepare`/`vsr_recover` crash-recovery, and strict 100%-quorum fences.
+//   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --contracts-report`).
+
+import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm;
+
+// ---- Strict Input Validation & Pure-Goose POSIX ustar / PAX / GNU-Longname Tar Reader ----
+
+pure fn is_ident_ch(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+pure fn valid_git_ref(r: const u8[:]) -> bool {
+    if r.len == 0 || r.len > 128 || r[0] == '-' { return false; }
+    for i in 0..r.len {
+        let b = r[i];
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                 b == '.' || b == '_' || b == '/' || b == '@' || b == '^' || b == '~' || b == '-';
+        if !ok { return false; }
+        if b == '.' && i + 1 < r.len && r[i + 1] == '.' { return false; }
+    }
+    return true;
+}
+
+pure fn valid_cli_path(p: const u8[:]) -> bool {
+    if p.len == 0 || p.len > 512 || p[0] == '-' { return false; }
+    for b in p {
+        if b < 32 || b == 127 { return false; }
+    }
+    return true;
+}
+
+// Fail-closed tar entry path check (forbids `..`, absolute `/`/`\`, control chars; allows PAX paths up to 1024 B).
+pure fn valid_tar_path(p: const u8[:]) -> bool {
+    if p.len == 0 || p.len > 1024 || p[0] == '/' || p[0] == '\\' { return false; }
+    for i in 0..p.len {
+        let b = p[i];
+        if b < 32 || b == 127 || b == '\\' { return false; }
+        if b == '.' && i + 1 < p.len && p[i + 1] == '.' {
+            let prev_ok = i == 0 || p[i - 1] == '/';
+            let next_ok = i + 2 == p.len || p[i + 2] == '/';
+            if prev_ok && next_ok { return false; }
+        }
+    }
+    return true;
+}
+
+pure fn valid_rel_path(p: const u8[:]) -> bool {
+    if p.len == 0 || p.len > 256 || p[0] == '-' || !valid_tar_path(p) { return false; }
+    for b in p { if b == ':' { return false; } }
+    return true;
+}
+
+pure fn parse_tar_octal(buf: const u8[:]) -> i64, bool {
+    var i: i64 = 0;
+    while i < buf.len && (buf[i] == ' ' || buf[i] == 0) { i += 1; }
+    if i >= buf.len { return 0, true; }
+    var acc: i64 = 0;
+    while i < buf.len && buf[i] != 0 && buf[i] != ' ' {
+        let b = buf[i];
+        if b < '0' || b > '7' { return 0, false; }
+        if acc > 1152921504606846975 { return 0, false; }
+        acc = (acc << 3) + (b - '0');
+        i += 1;
+    }
+    return acc, true;
+}
+
+pure fn tar_cstr_end(buf: const u8[:]) -> i64 {
+    for i in 0..buf.len {
+        if buf[i] == 0 { return i; }
+    }
+    return buf.len;
+}
+
+pure fn tar_header_checksum_ok(hdr: const u8[:]) -> bool {
+    if hdr.len < 512 { return false; }
+    let expect, ok = parse_tar_octal(hdr[148..156]);
+    if !ok { return false; }
+    var u_sum: i64 = 0;
+    var s_sum: i64 = 0;
+    for i in 0..512 {
+        let b: i64 = if i >= 148 && i < 156 { 32 } else { hdr[i] };
+        u_sum += b;
+        s_sum += if b >= 128 { b - 256 } else { b };
+    }
+    return u_sum == expect || s_sum == expect;
+}
+
+// Parses PAX `'x'` extended header records (`<len> <key>=<val>\n`) for `path=` and `size=`.
+fn parse_pax_records(data: const u8[:], pax_path: u8[>..]&, pax_size: i64&) -> bool {
+    var i: i64 = 0;
+    while i < data.len {
+        let sp = find_byte(data[i..], ' ');
+        if sp <= 0 { return false; }
+        let rlen, ok_l = parse_int(data[i..i + sp]);
+        if !ok_l || rlen <= sp + 2 || rlen > data.len - i { return false; }
+        let rec = data[i + sp + 1..i + rlen - 1];
+        if data[i + rlen - 1] != '\n' { return false; }
+        if starts_with(rec, "path=") {
+            pax_path.clear();
+            pax_path.append(rec[5..]);
+        } else if starts_with(rec, "size=") {
+            let sz, ok_s = parse_int(rec[5..]);
+            if !ok_s || sz < 0 { return false; }
+            pax_size = sz;
+        }
+        i += rlen;
+    }
+    return true;
+}
+
+// Extracts all `.goose` files from an in-memory POSIX ustar/PAX/GNU-longname archive (`git archive --format=tar`).
+// Rejects truncated archives (missing zero EOF), integer size overflows, corrupt checksums, and tar-slip paths!
+fn extract_tar_goose_files(tar_bytes: const u8[:], paths: csr::CsrBytes&, srcs: csr::CsrBytes&) -> bool {
+    csr::csr_clear(paths);
+    csr::csr_clear(srcs);
+    if tar_bytes.len < 1024 || (tar_bytes.len % 512) != 0 { return false; }
+    var pos: i64 = 0;
+    var saw_zero_eof = false;
+    var full_name: u8[>..] = [];
+    var pax_path:  u8[>..] = [];
+    var pax_size:  i64 = -1;
+    while pos + 512 <= tar_bytes.len {
+        let hdr = tar_bytes[pos..pos + 512];
+        var all_zero = true;
+        for b in hdr {
+            if b != 0 { all_zero = false; break; }
+        }
+        if all_zero { saw_zero_eof = true; break; }
+        if !tar_header_checksum_ok(hdr) { return false; }
+        let raw_sz, ok_sz = parse_tar_octal(hdr[124..136]);
+        if !ok_sz || raw_sz < 0 { return false; }
+        let tflag = hdr[156];
+        let fsize = if (tflag == 0 || tflag == '0') && pax_size >= 0 { pax_size } else { raw_sz };
+        let data_pos = pos + 512;
+        if fsize < 0 || fsize > tar_bytes.len - data_pos { return false; }
+        let blocks = (fsize + 511) / 512;
+        if blocks > (tar_bytes.len - data_pos) / 512 { return false; }
+
+        if tflag == 'x' {
+            if !parse_pax_records(tar_bytes[data_pos..data_pos + fsize], pax_path, pax_size) { return false; }
+        } else if tflag == 'L' {
+            let gn = tar_bytes[data_pos..data_pos + fsize];
+            let ge = tar_cstr_end(gn);
+            pax_path.clear();
+            pax_path.append(gn[..ge]);
+        } else if tflag == 0 || tflag == '0' {
+            full_name.clear();
+            if pax_path.len > 0 {
+                full_name.append(pax_path[..]);
+            } else {
+                let nend = tar_cstr_end(hdr[0..100]);
+                let pend = tar_cstr_end(hdr[345..500]);
+                if pend > 0 {
+                    full_name.append(hdr[345..345 + pend]);
+                    if full_name[full_name.len - 1] != '/' { full_name.push('/'); }
+                }
+                full_name.append(hdr[0..nend]);
+            }
+            pax_path.clear();
+            pax_size = -1;
+            if !valid_tar_path(full_name[..]) { return false; }
+            if ends_with(full_name[..], ".goose") {
+                let _ = csr::csr_push(paths, full_name[..]);
+                let _ = csr::csr_push(srcs, tar_bytes[data_pos..data_pos + fsize]);
+            }
+        } else if tflag != 'g' {
+            pax_path.clear();
+            pax_size = -1;
+        }
+        pos = data_pos + blocks * 512;
+    }
+    return saw_zero_eof;
+}
+
+fn load_git_archive_goose_files(repo: const u8[:], git_ref: const u8[:], rel_path: const u8[:],
+                                paths: csr::CsrBytes&, srcs: csr::CsrBytes&) -> bool {
+    if !valid_git_ref(git_ref) { return false; }
+    if repo.len > 0 && !valid_cli_path(repo) { return false; }
+    if rel_path.len > 0 && !valid_rel_path(rel_path) { return false; }
+    let td, ok_td = temp_dir();
+    if !ok_td { return false; }
+    let tar_path = str(td[..], "/gfork_upg_", pid(), "_", clock_ns(), ".tar");
+    defer { let _ = delete_file(tar_path[..]); }
+
+    var av: (const u8[:])[>..] = [];
+    av.push("git");
+    if repo.len > 0 { av.push("-C"); av.push(repo); }
+    av.push("archive");
+    av.push("--format=tar");
+    av.push("-o");
+    av.push(tar_path[..]);
+    av.push(git_ref);
+    if rel_path.len > 0 { av.push("--"); av.push(rel_path); }
+    let res = proc::run(av[..]);
+    if res.code != 0 { return false; }
+    var raw: u8[>..] = [];
+    if !read_file(tar_path[..], raw) { return false; }
+    return extract_tar_goose_files(raw[..], paths, srcs);
+}
+
+// ---- Comment/String-Aware, File-Qualified Static Schema & Wire Contract Analyzer ----
+
+pure fn trim_ascii(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b: i64 = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n') { b -= 1; }
+    return s[a..b];
+}
+
+pure fn strip_quotes(s: const u8[:]) -> const u8[:] {
+    let t = trim_ascii(s);
+    if t.len >= 2 && t[0] == '"' && t[t.len - 1] == '"' { return t[1..t.len - 1]; }
+    return t;
+}
+
+pure fn skip_lit(src: const u8[:], start: i64) -> i64 {
+    if start >= src.len { return start; }
+    let q = src[start];
+    if q == '"' && start + 2 < src.len && src[start + 1] == '"' && src[start + 2] == '"' {
+        var i = start + 3;
+        while i + 2 < src.len {
+            if src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"' { return i + 3; }
+            i += 1;
+        }
+        return src.len;
+    }
+    var i = start + 1;
+    while i < src.len {
+        if src[i] == '\\' && i + 1 < src.len { i += 2; continue; }
+        if src[i] == q { return i + 1; }
+        i += 1;
+    }
+    return src.len;
+}
+
+pure fn skip_ws_comments(src: const u8[:], start: i64) -> i64 {
+    var i = start;
+    while i < src.len {
+        let b = src[i];
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1; continue; }
+        if b == '/' && i + 1 < src.len && src[i + 1] == '/' {
+            i += 2;
+            while i < src.len && src[i] != '\n' { i += 1; }
+            continue;
+        }
+        if b == '/' && i + 1 < src.len && src[i + 1] == '*' {
+            i += 2;
+            var depth: i64 = 1;
+            while i + 1 < src.len && depth > 0 {
+                if src[i] == '/' && src[i + 1] == '*' { depth += 1; i += 2; continue; }
+                if src[i] == '*' && src[i + 1] == '/' { depth -= 1; i += 2; continue; }
+                i += 1;
+            }
+            if depth > 0 { return src.len; }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+pure fn skip_paren_group(src: const u8[:], open_p: i64) -> i64 {
+    if open_p >= src.len || src[open_p] != '(' { return open_p; }
+    var p = open_p + 1;
+    var pd: i64 = 1;
+    while p < src.len && pd > 0 {
+        p = skip_ws_comments(src, p);
+        if p >= src.len { break; }
+        if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+        if src[p] == '(' { pd += 1; } else if src[p] == ')' { pd -= 1; }
+        p += 1;
+    }
+    return p;
+}
+
+pure fn is_wire_const_name(nm: const u8[:]) -> bool {
+    return nm == "WIRE_MAGIC" || nm == "REQ_HDR_BYTES" || nm == "RESP_HDR_BYTES" ||
+           nm == "EXT_HDR_BYTES" || nm == "VSR_OP_HDR" || nm == "VSR_META_BYTES" ||
+           nm == "VSR_META_MAGIC" || nm == "VSR_WIRE_MAGIC" || nm == "VSR_WIRE_HDR" ||
+           nm == "WAL_REC_MIGRATED" || starts_with(nm, "OP_") ||
+           starts_with(nm, "WIRE_FLAG_") || starts_with(nm, "ST_");
+}
+
+pure fn is_fence_call_ident(tok: const u8[:]) -> bool {
+    return tok == "propose_version_fence" || tok == "propose_version_fence_durable" ||
+           tok == "apply_version_fence";
+}
+
+pure fn is_vsr_or_records_def_file(fk: const u8[:]) -> bool {
+    return ends_with(fk, "gfork_vsr.goose") || ends_with(fk, "gfork_records.goose");
+}
+
+fn append_compact_sig(src: const u8[:], out: u8[>..]&) {
+    var i: i64 = 0;
+    while i < src.len {
+        i = skip_ws_comments(src, i);
+        if i >= src.len { break; }
+        if src[i] == '"' || src[i] == '\'' {
+            let e = skip_lit(src, i);
+            out.append(src[i..e]);
+            i = e;
+            continue;
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+}
+
+const CI_WIRE: u8 = 1;
+const CI_REC:  u8 = 2;
+const CI_SM:   u8 = 3;
+const CI_MIG:  u8 = 4;
+
+struct ContractItem {
+    kind:     u8  = 0,
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    val_off:  i64 = 0,
+    val_len:  i64 = 0,
+    ver:      u32 = 0,
+}
+
+root struct ContractSnapshot {
+    items:                 ContractItem[>..]     = [],
+    arena:                 u8[>..]               = [],
+    // Stage 47B (`CP-166`): O(1) hash index `(kind, qname) -> first item index` (`5-50x` faster `snap_find`).
+    name_index:            dictionary<u64, i64>  = dictionary<u64, i64> {},
+    has_version_fence:     bool                  = false,
+    has_fence_require_all: bool                  = false,
+    fence_ver_dynamic:     bool                  = false,
+    max_fence_ver:         u32                   = 0,
+    bad_migrate_ver:       bool                  = false,
+    dup_symbol:            bool                  = false,
+}
+
+pure fn snap_key_hash(kind: u8, qname: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ (kind as u64);
+    h *= 0x100000001b3;
+    for b in qname {
+        h ^= b;
+        h *= 0x100000001b3;
+    }
+    return h ^ ((qname.len as! u64) << 48);
+}
+
+fn snap_find(s: const ContractSnapshot&, kind: u8, qname: const u8[:]) -> i64 {
+    let h = snap_key_hash(kind, qname);
+    let found = s.name_index.get(h);
+    if !found { return -1; }
+    let idx = found;
+    if idx >= 0 && idx < s.items.len {
+        let it = s.items[idx];
+        if it.kind == kind && s.arena[it.name_off..it.name_off + it.name_len] == qname { return idx; }
+    }
+    // Hash collision fallback: linear scan only on rare 64-bit collision.
+    for i in 0..s.items.len {
+        let it = s.items[i];
+        if it.kind == kind && s.arena[it.name_off..it.name_off + it.name_len] == qname { return i; }
+    }
+    return -1;
+}
+
+fn snap_push(s: ContractSnapshot&, kind: u8, qname: const u8[:], val: const u8[:], ver: u32 = 0) {
+    if snap_find(s, kind, qname) >= 0 { s.dup_symbol = true; }
+    let no = s.arena.len;
+    s.arena.append(qname);
+    let vo = s.arena.len;
+    s.arena.append(val);
+    let idx = s.items.len;
+    s.items.push(ContractItem {
+        kind: kind, name_off: no, name_len: qname.len,
+        val_off: vo, val_len: val.len, ver: ver,
+    });
+    let h = snap_key_hash(kind, qname);
+    if !s.name_index.contains(h) { let _ = s.name_index.insert(h, idx); }
+}
+
+fn parse_struct_fields_sig(src: const u8[:], open_brace: i64, sig_out: u8[>..]&) -> i64 {
+    sig_out.clear();
+    var p = open_brace + 1;
+    var bd: i64 = 1;
+    var nfields: i64 = 0;
+    while p < src.len && bd > 0 {
+        p = skip_ws_comments(src, p);
+        if p >= src.len { break; }
+        if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+        if src[p] == '{' { bd += 1; p += 1; continue; }
+        if src[p] == '}' { bd -= 1; p += 1; continue; }
+        if bd == 1 && (src[p] == '#' || src[p] == '@') {
+            p += 1;
+            while p < src.len && (is_ident_ch(src[p]) || src[p] == ':') { p += 1; }
+            let q = skip_ws_comments(src, p);
+            if q < src.len && src[q] == '(' { p = skip_paren_group(src, q); }
+            continue;
+        }
+        if bd == 1 && is_ident_ch(src[p]) {
+            let fs = p;
+            while p < src.len && is_ident_ch(src[p]) { p += 1; }
+            let fname = src[fs..p];
+            p = skip_ws_comments(src, p);
+            if p < src.len && src[p] == ':' && (p + 1 >= src.len || src[p + 1] != ':') {
+                p += 1;
+                let ts = p;
+                var pd: i64 = 0;
+                var br: i64 = 0;
+                var ag: i64 = 0;
+                while p < src.len {
+                    p = skip_ws_comments(src, p);
+                    if p >= src.len { break; }
+                    let ch = src[p];
+                    if ch == '"' || ch == '\'' { p = skip_lit(src, p); continue; }
+                    if ch == '(' { pd += 1; } else if ch == ')' && pd > 0 { pd -= 1; }
+                    else if ch == '[' { br += 1; } else if ch == ']' && br > 0 { br -= 1; }
+                    else if br == 0 && pd == 0 && ch == '<' { ag += 1; }
+                    else if br == 0 && pd == 0 && ch == '>' && ag > 0 { ag -= 1; }
+                    else if pd == 0 && br == 0 && ag == 0 && (ch == '=' || ch == ',' || ch == '}') { break; }
+                    p += 1;
+                }
+                if nfields > 0 { sig_out.push(';'); }
+                sig_out.append(fname);
+                sig_out.push(':');
+                append_compact_sig(src[ts..p], sig_out);
+                nfields += 1;
+                // Skip optional default initializer (comment/string/bracket-aware!).
+                var ipd: i64 = 0;
+                var ibr: i64 = 0;
+                while p < src.len {
+                    p = skip_ws_comments(src, p);
+                    if p >= src.len { break; }
+                    let ch = src[p];
+                    if ch == '"' || ch == '\'' { p = skip_lit(src, p); continue; }
+                    if ch == '(' { ipd += 1; p += 1; continue; }
+                    if ch == ')' && ipd > 0 { ipd -= 1; p += 1; continue; }
+                    if ch == '[' { ibr += 1; p += 1; continue; }
+                    if ch == ']' && ibr > 0 { ibr -= 1; p += 1; continue; }
+                    if ch == '{' { bd += 1; p += 1; continue; }
+                    if ch == '}' {
+                        if bd == 1 && ipd == 0 && ibr == 0 { break; }
+                        if bd > 1 { bd -= 1; }
+                        p += 1; continue;
+                    }
+                    if bd == 1 && ipd == 0 && ibr == 0 && ch == ',' { p += 1; break; }
+                    p += 1;
+                }
+                continue;
+            }
+        }
+        p += 1;
+    }
+    return p;
+}
+
+// Extracts target schema version integer from `propose_version_fence(..., <ver>, ...)` or `apply_version_fence(..., <ver>)`.
+// Returns false on wrong arity, missing version arg, or invalid literal (`< 2` or `> 65535`).
+fn record_fence_call_ver(tok: const u8[:], args: const u8[:], snap: ContractSnapshot&) -> bool {
+    // `propose_version_fence(r, net, s, ver, ...)` -> arg idx 3
+    // `propose_version_fence_durable(r, core, dev, net, s, ver, ...)` -> arg idx 5
+    // `apply_version_fence(core, dev, s, ver)` -> arg idx 3
+    let want_idx: i64 = if tok == "propose_version_fence_durable" { 5 } else { 3 };
+    var idx: i64 = 0;
+    var seg_s: i64 = 0;
+    var pd: i64 = 0;
+    var br: i64 = 0;
+    var i: i64 = 0;
+    while i <= args.len {
+        let at_end = i == args.len;
+        var split = at_end;
+        if !at_end {
+            let ch = args[i];
+            if ch == '"' || ch == '\'' { i = skip_lit(args, i); continue; }
+            if ch == '(' { pd += 1; } else if ch == ')' && pd > 0 { pd -= 1; }
+            else if ch == '[' { br += 1; } else if ch == ']' && br > 0 { br -= 1; }
+            else if ch == ',' && pd == 0 && br == 0 { split = true; }
+        }
+        if split {
+            if idx == want_idx {
+                let av = trim_ascii(args[seg_s..i]);
+                if av.len == 0 { return false; }
+                let vn, ok = parse_int(av);
+                if ok {
+                    if vn < 2 || vn > 65535 { return false; }
+                    let vu = vn as! u32;
+                    if vu > snap.max_fence_ver { snap.max_fence_ver = vu; }
+                    return true;
+                }
+                snap.fence_ver_dynamic = true;
+                return true;
+            }
+            idx += 1;
+            seg_s = i + 1;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnapshot&) {
+    let ignore_fence = is_vsr_or_records_def_file(file_key);
+    var i: i64 = 0;
+    var tmp_sig: u8[>..] = [];
+    var qname:   u8[>..] = [];
+    var prev_was_fn = false;
+    while i < src.len {
+        i = skip_ws_comments(src, i);
+        if i >= src.len { break; }
+        let b = src[i];
+        if b == '"' || b == '\'' { i = skip_lit(src, i); prev_was_fn = false; continue; }
+
+        if b == '#' {
+            prev_was_fn = false;
+            let ns = i + 1;
+            var np = ns;
+            while np < src.len && (is_ident_ch(src[np]) || src[np] == ':') { np += 1; }
+            let nname = src[ns..np];
+            var p = skip_ws_comments(src, np);
+            var arg_s: i64 = 0;
+            var arg_e: i64 = 0;
+            if p < src.len && src[p] == '(' {
+                arg_s = p + 1;
+                p = skip_paren_group(src, p);
+                arg_e = if p > arg_s { p - 1 } else { arg_s };
+            }
+            if nname == "migrate" && arg_e > arg_s {
+                let args = src[arg_s..arg_e];
+                var mfrom: const u8[:] = args[0..0];
+                var mto:   const u8[:] = args[0..0];
+                var mver:  u32 = 2;
+                var saw_ver = false;
+                var ai: i64 = 0;
+                while ai < args.len {
+                    var sep = ai;
+                    while sep < args.len && args[sep] != ',' { sep += 1; }
+                    let seg = trim_ascii(args[ai..sep]);
+                    let eq = find_byte(seg, '=');
+                    if eq > 0 {
+                        let k = trim_ascii(seg[..eq]);
+                        let v = strip_quotes(seg[eq + 1..]);
+                        if k == "from" { mfrom = v; }
+                        else if k == "to" { mto = v; }
+                        else if k == "ver" {
+                            saw_ver = true;
+                            let vn, ok_v = parse_int(v);
+                            if !ok_v || vn < 2 || vn > 65535 { snap.bad_migrate_ver = true; }
+                            else { mver = vn as! u32; }
+                        }
+                    }
+                    ai = sep + 1;
+                }
+                if mfrom.len > 0 && mto.len > 0 {
+                    qname.clear();
+                    qname.append(file_key); qname.append("::"); qname.append(mfrom);
+                    tmp_sig.clear();
+                    tmp_sig.append(file_key); tmp_sig.append("::"); tmp_sig.append(mto);
+                    snap_push(snap, CI_MIG, qname[..], tmp_sig[..], if saw_ver { mver } else { 2 as u32 });
+                }
+            } else if nname == "record" || nname == "sm::machine" {
+                var scan = p;
+                var found_st = false;
+                for _ in 0..8 {
+                    scan = skip_ws_comments(src, scan);
+                    if scan < src.len && (src[scan] == '#' || src[scan] == '@') {
+                        scan += 1;
+                        while scan < src.len && (is_ident_ch(src[scan]) || src[scan] == ':') { scan += 1; }
+                        let q = skip_ws_comments(src, scan);
+                        if q < src.len && src[q] == '(' { scan = skip_paren_group(src, q); }
+                        continue;
+                    }
+                    let ws = scan;
+                    while scan < src.len && is_ident_ch(src[scan]) { scan += 1; }
+                    let tok = src[ws..scan];
+                    if tok == "root" || tok == "sealed" || tok == "soa" { continue; }
+                    if tok == "struct" { found_st = true; }
+                    break;
+                }
+                if found_st {
+                    scan = skip_ws_comments(src, scan);
+                    let st_s = scan;
+                    while scan < src.len && is_ident_ch(src[scan]) { scan += 1; }
+                    let st_name = src[st_s..scan];
+                    // Capture optional `invariant <expr>` clause before `{`!
+                    let hdr_s = scan;
+                    while scan < src.len && src[scan] != '{' {
+                        scan = skip_ws_comments(src, scan);
+                        if scan >= src.len || src[scan] == '{' { break; }
+                        if src[scan] == '"' || src[scan] == '\'' { scan = skip_lit(src, scan); continue; }
+                        scan += 1;
+                    }
+                    if st_name.len > 0 && scan < src.len && src[scan] == '{' {
+                        let _ = parse_struct_fields_sig(src, scan, tmp_sig);
+                        let hdr_tail = trim_ascii(src[hdr_s..scan]);
+                        let inv_pos = find(hdr_tail, "invariant");
+                        if inv_pos >= 0 {
+                            tmp_sig.append("|inv:");
+                            append_compact_sig(hdr_tail[inv_pos..], tmp_sig);
+                        }
+                        qname.clear();
+                        qname.append(file_key); qname.append("::"); qname.append(st_name);
+                        if nname == "record" { snap_push(snap, CI_REC, qname[..], tmp_sig[..]); }
+                        else { snap_push(snap, CI_SM, qname[..], tmp_sig[..]); }
+                    }
+                }
+            }
+            i = np;
+            continue;
+        }
+
+        if is_ident_ch(b) {
+            let ts = i;
+            while i < src.len && is_ident_ch(src[i]) { i += 1; }
+            let tok = src[ts..i];
+            if !ignore_fence {
+                if !prev_was_fn && is_fence_call_ident(tok) {
+                    let q = skip_ws_comments(src, i);
+                    if q < src.len && src[q] == '(' {
+                        let pe = skip_paren_group(src, q);
+                        if pe > q + 1 && record_fence_call_ver(tok, src[q + 1..pe - 1], snap) {
+                            snap.has_version_fence = true;
+                            if tok == "apply_version_fence" { snap.has_fence_require_all = true; }
+                        }
+                    }
+                } else if tok == "fence_require_all" {
+                    // Require explicit `fence_require_all = true` assignment (never `false` or `: bool` field decl!).
+                    let q = skip_ws_comments(src, i);
+                    if q < src.len && src[q] == '=' && (q + 1 >= src.len || src[q + 1] != '=') {
+                        var vp = skip_ws_comments(src, q + 1);
+                        let vs = vp;
+                        while vp < src.len && is_ident_ch(src[vp]) { vp += 1; }
+                        if src[vs..vp] == "true" { snap.has_fence_require_all = true; }
+                    }
+                }
+            }
+            if tok == "const" {
+                var p = skip_ws_comments(src, i);
+                let ns = p;
+                while p < src.len && is_ident_ch(src[p]) { p += 1; }
+                let cname = src[ns..p];
+                if is_wire_const_name(cname) {
+                    while p < src.len && src[p] != '=' && src[p] != ';' {
+                        p = skip_ws_comments(src, p);
+                        if p >= src.len || src[p] == '=' || src[p] == ';' { break; }
+                        if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+                        p += 1;
+                    }
+                    if p < src.len && src[p] == '=' {
+                        p += 1;
+                        let vs = p;
+                        while p < src.len && src[p] != ';' {
+                            p = skip_ws_comments(src, p);
+                            if p >= src.len || src[p] == ';' { break; }
+                            if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+                            p += 1;
+                        }
+                        tmp_sig.clear();
+                        append_compact_sig(src[vs..p], tmp_sig);
+                        qname.clear();
+                        qname.append(file_key); qname.append("::"); qname.append(cname);
+                        snap_push(snap, CI_WIRE, qname[..], tmp_sig[..]);
+                    }
+                }
+            }
+            prev_was_fn = tok == "fn";
+            continue;
+        }
+        prev_was_fn = false;
+        i += 1;
+    }
+}
+
+struct StaticDiffResult {
+    has_breaking_wire:     bool = false,
+    has_irreversible_v2:   bool = false,
+    has_version_fence:     bool = false,
+    has_fence_require_all: bool = false,
+    wire_checked:          i64  = 0,
+    records_checked:       i64  = 0,
+    machines_checked:      i64  = 0,
+    migrations_found:      i64  = 0,
+}
+
+fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&, reason_out: u8[>..]&) -> StaticDiffResult {
+    reason_out.clear();
+    var r = StaticDiffResult {};
+    r.has_fence_require_all = new_c.has_fence_require_all;
+    if new_c.bad_migrate_ver {
+        r.has_breaking_wire = true;
+        reason_out.append("invalid_migrate_ver");
+    }
+    if new_c.dup_symbol {
+        r.has_breaking_wire = true;
+        if reason_out.len == 0 { reason_out.append("duplicate_contract_symbol"); }
+    }
+
+    var max_old_mig_ver: u32 = 0;
+    var max_new_mig_ver: u32 = 0;
+
+    // Pass 1: Verify every `old_c` wire const, `#record`, `#migrate`, and `#sm::machine` against `new_c`.
+    for it in old_c.items {
+        let qn = old_c.arena[it.name_off..it.name_off + it.name_len];
+        let ov = old_c.arena[it.val_off..it.val_off + it.val_len];
+        let idx = snap_find(new_c, it.kind, qn);
+        if it.kind == CI_WIRE {
+            r.wire_checked += 1;
+            if idx < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "removed_wire_const:", qn); }
+            } else {
+                let nit = new_c.items[idx];
+                if new_c.arena[nit.val_off..nit.val_off + nit.val_len] != ov {
+                    r.has_breaking_wire = true;
+                    if reason_out.len == 0 { format(reason_out, "mutated_wire_const:", qn); }
+                }
+            }
+        } else if it.kind == CI_REC {
+            r.records_checked += 1;
+            if idx < 0 {
+                let midx = snap_find(new_c, CI_MIG, qn);
+                if midx < 0 {
+                    r.has_breaking_wire = true;
+                    if reason_out.len == 0 { format(reason_out, "removed_record_without_migrate:", qn); }
+                } else {
+                    let mit = new_c.items[midx];
+                    let mto = new_c.arena[mit.val_off..mit.val_off + mit.val_len];
+                    if snap_find(new_c, CI_REC, mto) < 0 {
+                        r.has_breaking_wire = true;
+                        if reason_out.len == 0 { format(reason_out, "migrate_target_record_missing:", mto); }
+                    } else {
+                        r.has_irreversible_v2 = true;
+                    }
+                }
+            } else {
+                let nit = new_c.items[idx];
+                if new_c.arena[nit.val_off..nit.val_off + nit.val_len] != ov {
+                    r.has_breaking_wire = true;
+                    if reason_out.len == 0 { format(reason_out, "mutated_record_in_place:", qn); }
+                }
+            }
+        } else if it.kind == CI_MIG {
+            if it.ver > max_old_mig_ver { max_old_mig_ver = it.ver; }
+            if idx < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "removed_migrate:", qn); }
+            } else {
+                let nit = new_c.items[idx];
+                if new_c.arena[nit.val_off..nit.val_off + nit.val_len] != ov || nit.ver < it.ver {
+                    r.has_breaking_wire = true;
+                    if reason_out.len == 0 { format(reason_out, "mutated_or_downgraded_migrate:", qn); }
+                }
+            }
+        } else if it.kind == CI_SM {
+            r.machines_checked += 1;
+            if idx < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "removed_sm_machine:", qn); }
+            } else {
+                let nit = new_c.items[idx];
+                let nsig = new_c.arena[nit.val_off..nit.val_off + nit.val_len];
+                if nsig != ov {
+                    let additive = (ov.len == 0 && nsig.len > 0) ||
+                                   (nsig.len > ov.len && nsig[..ov.len] == ov && nsig[ov.len] == ';');
+                    if additive { r.has_irreversible_v2 = true; }
+                    else {
+                        r.has_breaking_wire = true;
+                        if reason_out.len == 0 { format(reason_out, "mutated_sm_machine_state:", qn); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Inspect newly added wire `OP_*` constants & `#migrate` declarations in `new_c`.
+    for it in new_c.items {
+        let qn = new_c.arena[it.name_off..it.name_off + it.name_len];
+        if it.kind == CI_WIRE {
+            let sep = find(qn, "::");
+            let short = if sep >= 0 { qn[sep + 2..] } else { qn };
+            if starts_with(short, "OP_") && snap_find(old_c, CI_WIRE, qn) < 0 {
+                r.has_irreversible_v2 = true;
+            }
+        } else if it.kind == CI_MIG {
+            r.migrations_found += 1;
+            if it.ver > max_new_mig_ver { max_new_mig_ver = it.ver; }
+            let mto = new_c.arena[it.val_off..it.val_off + it.val_len];
+            if snap_find(new_c, CI_REC, mto) < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "migrate_target_record_missing:", mto); }
+            }
+            let oidx = snap_find(old_c, CI_MIG, qn);
+            if oidx < 0 || old_c.items[oidx].ver < it.ver {
+                r.has_irreversible_v2 = true;
+            }
+        }
+    }
+
+    // Verify `version_fence` target version covers any newly bumped `#migrate(..., ver = N)` (blocks V2->V3 stale fence!).
+    let fence_ver_ok = new_c.fence_ver_dynamic ||
+                       (max_new_mig_ver <= max_old_mig_ver) ||
+                       (new_c.max_fence_ver >= max_new_mig_ver);
+    r.has_version_fence = new_c.has_version_fence && fence_ver_ok;
+    return r;
+}
+
+// ---- Live Heterogeneous 3-Node & 5-Node `gfork_vsr` + `VSR2` + `[2][ver:u16le]` VOPR ----
+
+struct VoprUpgradeStats {
+    ok:                 bool = true,
+    seeds_passed:       i64  = 0,
+    mixed_failovers:    i64  = 0,
+    rollbacks_verified: i64  = 0,
+    fences_verified:    i64  = 0,
+    wire_frames_ok:     i64  = 0,
+    drops_exercised:    i64  = 0,
+}
+
+fn pump_mixed_net_3(net: gfork_vsr::VsrNet&, s: sim::Sim&, clk: const time::SimClock&, tr: trace_ir::TraceLog&,
+                    r0: gfork_vsr::VsrReplica&, c0: gfork_core::GforkCore&, d0: storage_sim::SimBlockDev&, m0: merkle_log::MerkleLog&,
+                    r1: gfork_vsr::VsrReplica&, c1: gfork_core::GforkCore&, d1: storage_sim::SimBlockDev&, m1: merkle_log::MerkleLog&,
+                    r2: gfork_vsr::VsrReplica&, c2: gfork_core::GforkCore&, d2: storage_sim::SimBlockDev&, m2: merkle_log::MerkleLog&,
+                    wire_ok_cnt: i64&) -> bool {
+    var msg = gfork_vsr::VsrMsg {};
+    var mk: u8[>..] = [];
+    var mv: u8[>..] = [];
+    var req_seq: u32 = 1;
+    for _ in 0..400 {
+        if net.queue.len == 0 { break; }
+        let idx = sim::next_range(s, 0, net.queue.len);
+        msg = net.queue[idx];
+        let last = net.queue.len - 1;
+        if idx != last { net.queue[idx] = net.queue[last]; }
+        let _ = net.queue.pop();
+        mk.clear();
+        mv.clear();
+        if msg.k_len > 0 { mk.append(net.arena[msg.k_off..msg.k_off + msg.k_len]); }
+        if msg.v_len > 0 { mv.append(net.arena[msg.v_off..msg.v_off + msg.v_len]); }
+        if !gfork_wire::verify_mixed_vsr2_wire_roundtrip(msg, mk[..], mv[..], req_seq) { return false; }
+        wire_ok_cnt += 1;
+        req_seq += 1;
+
+        let now_m = time::clock_mono(clk);
+        if msg.to_id == 0 {
+            let need = gfork_vsr::handle_msg(r0, c0, d0, m0, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 1 { gfork_vsr::finish_sync_from_peer(r0, r1, c0, d0, m0, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r0, r2, c0, d0, m0, net, s, tr, now_m); }
+        } else if msg.to_id == 1 {
+            let need = gfork_vsr::handle_msg(r1, c1, d1, m1, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r1, r0, c1, d1, m1, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r1, r2, c1, d1, m1, net, s, tr, now_m); }
+        } else if msg.to_id == 2 {
+            let need = gfork_vsr::handle_msg(r2, c2, d2, m2, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r2, r0, c2, d2, m2, net, s, tr, now_m); }
+            else if need == 1 { gfork_vsr::finish_sync_from_peer(r2, r1, c2, d2, m2, net, s, tr, now_m); }
+        }
+    }
+    return true;
+}
+
+fn pump_mixed_net_5(net: gfork_vsr::VsrNet&, s: sim::Sim&, clk: const time::SimClock&, tr: trace_ir::TraceLog&,
+                    r0: gfork_vsr::VsrReplica&, c0: gfork_core::GforkCore&, d0: storage_sim::SimBlockDev&, m0: merkle_log::MerkleLog&,
+                    r1: gfork_vsr::VsrReplica&, c1: gfork_core::GforkCore&, d1: storage_sim::SimBlockDev&, m1: merkle_log::MerkleLog&,
+                    r2: gfork_vsr::VsrReplica&, c2: gfork_core::GforkCore&, d2: storage_sim::SimBlockDev&, m2: merkle_log::MerkleLog&,
+                    r3: gfork_vsr::VsrReplica&, c3: gfork_core::GforkCore&, d3: storage_sim::SimBlockDev&, m3: merkle_log::MerkleLog&,
+                    r4: gfork_vsr::VsrReplica&, c4: gfork_core::GforkCore&, d4: storage_sim::SimBlockDev&, m4: merkle_log::MerkleLog&,
+                    wire_ok_cnt: i64&) -> bool {
+    var msg = gfork_vsr::VsrMsg {};
+    var mk: u8[>..] = [];
+    var mv: u8[>..] = [];
+    var req_seq: u32 = 1;
+    for _ in 0..800 {
+        if net.queue.len == 0 { break; }
+        let idx = sim::next_range(s, 0, net.queue.len);
+        msg = net.queue[idx];
+        let last = net.queue.len - 1;
+        if idx != last { net.queue[idx] = net.queue[last]; }
+        let _ = net.queue.pop();
+        mk.clear();
+        mv.clear();
+        if msg.k_len > 0 { mk.append(net.arena[msg.k_off..msg.k_off + msg.k_len]); }
+        if msg.v_len > 0 { mv.append(net.arena[msg.v_off..msg.v_off + msg.v_len]); }
+        if !gfork_wire::verify_mixed_vsr2_wire_roundtrip(msg, mk[..], mv[..], req_seq) { return false; }
+        wire_ok_cnt += 1;
+        req_seq += 1;
+
+        let now_m = time::clock_mono(clk);
+        if msg.to_id == 0 {
+            let need = gfork_vsr::handle_msg(r0, c0, d0, m0, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 1 { gfork_vsr::finish_sync_from_peer(r0, r1, c0, d0, m0, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r0, r2, c0, d0, m0, net, s, tr, now_m); }
+            else if need == 3 { gfork_vsr::finish_sync_from_peer(r0, r3, c0, d0, m0, net, s, tr, now_m); }
+            else if need == 4 { gfork_vsr::finish_sync_from_peer(r0, r4, c0, d0, m0, net, s, tr, now_m); }
+        } else if msg.to_id == 1 {
+            let need = gfork_vsr::handle_msg(r1, c1, d1, m1, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r1, r0, c1, d1, m1, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r1, r2, c1, d1, m1, net, s, tr, now_m); }
+            else if need == 3 { gfork_vsr::finish_sync_from_peer(r1, r3, c1, d1, m1, net, s, tr, now_m); }
+            else if need == 4 { gfork_vsr::finish_sync_from_peer(r1, r4, c1, d1, m1, net, s, tr, now_m); }
+        } else if msg.to_id == 2 {
+            let need = gfork_vsr::handle_msg(r2, c2, d2, m2, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r2, r0, c2, d2, m2, net, s, tr, now_m); }
+            else if need == 1 { gfork_vsr::finish_sync_from_peer(r2, r1, c2, d2, m2, net, s, tr, now_m); }
+            else if need == 3 { gfork_vsr::finish_sync_from_peer(r2, r3, c2, d2, m2, net, s, tr, now_m); }
+            else if need == 4 { gfork_vsr::finish_sync_from_peer(r2, r4, c2, d2, m2, net, s, tr, now_m); }
+        } else if msg.to_id == 3 {
+            let need = gfork_vsr::handle_msg(r3, c3, d3, m3, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r3, r0, c3, d3, m3, net, s, tr, now_m); }
+            else if need == 1 { gfork_vsr::finish_sync_from_peer(r3, r1, c3, d3, m3, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r3, r2, c3, d3, m3, net, s, tr, now_m); }
+            else if need == 4 { gfork_vsr::finish_sync_from_peer(r3, r4, c3, d3, m3, net, s, tr, now_m); }
+        } else if msg.to_id == 4 {
+            let need = gfork_vsr::handle_msg(r4, c4, d4, m4, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r4, r0, c4, d4, m4, net, s, tr, now_m); }
+            else if need == 1 { gfork_vsr::finish_sync_from_peer(r4, r1, c4, d4, m4, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r4, r2, c4, d4, m4, net, s, tr, now_m); }
+            else if need == 3 { gfork_vsr::finish_sync_from_peer(r4, r3, c4, d4, m4, net, s, tr, now_m); }
+        }
+    }
+    return true;
+}
+
+fn encode_record_env(ver: u16, payload: const u8[:], out: u8[>..]&) {
+    out.clear();
+    out.resize(3 + payload.len, 0);
+    out[0] = gfork_records::WAL_REC_MIGRATED;
+    binary::put_u16le(out[..], 1, ver);
+    if payload.len > 0 { out[3..3 + payload.len].copy_from(payload); }
+}
+
+fn verify_record_env_in_core(c: gfork_core::GforkCore&, d: storage_sim::SimBlockDev&, s: sim::Sim&,
+                             k: const u8[:], expect_ver: u16, expect_payload: const u8[:]) -> bool {
+    var raw: u8[>..] = [];
+    if !gfork_core::get(c, d, s, 0, k, raw) { return false; }
+    if raw.len < 3 || raw[0] != gfork_records::WAL_REC_MIGRATED { return false; }
+    let v = binary::u16le(raw[..], 1);
+    return v == expect_ver && raw[3..] == expect_payload;
+}
+
+fn send_prepare_for_op(primary: const gfork_vsr::VsrReplica&, to_id: i64, op_no: u64,
+                       net: gfork_vsr::VsrNet&, s: sim::Sim&) {
+    if op_no < primary.log_base_op + 1 { return; }
+    let idx = (op_no - primary.log_base_op - 1) as i64;
+    if idx < 0 || idx >= primary.ops.len { return; }
+    let op = primary.ops[idx];
+    let k = primary.op_arena[op.k_off..op.k_off + op.k_len];
+    let v = primary.op_arena[op.v_off..op.v_off + op.v_len];
+    gfork_vsr::net_send(net, s, gfork_vsr::VsrMsg {
+        kind: gfork_vsr::VsrMsgKind.Prepare,
+        from_id: primary.id, to_id: to_id, view: primary.state.view,
+        op_no: op.op_no, commit_no: primary.state.commit_no, commit_ts: op.commit_ts,
+        schema_ver: op.schema_ver, is_fence: op.is_fence, target_ver: op.target_ver,
+        op_kind: op.op_kind, table_id: op.table_id, ..
+    }, k, v);
+}
+
+fn run_mixed_version_vopr_3(seeds: i64) -> VoprUpgradeStats {
+    var st = VoprUpgradeStats {};
+    let cfg = gfork_core::CoreConfig { wal_zone_bytes: 131072, disk_cap_bytes: 524288, .. };
+    var env_buf: u8[>..] = [];
+    for sd in 0..seeds {
+        var s = sim::Sim {};
+        sim::init_seed(s, (460000 + sd) as u64, 50000);
+        var clk = time::sim_clock_init(1000000, 1700000000);
+        var tr = trace_ir::TraceLog {};
+        var net = gfork_vsr::VsrNet {};
+        gfork_vsr::net_init(net, 3);
+        let use_durable = (sd & 1) == 1;
+
+        var d0 = storage_sim::SimBlockDev {}; var d1 = storage_sim::SimBlockDev {}; var d2 = storage_sim::SimBlockDev {};
+        var c0 = gfork_core::GforkCore {}; var c1 = gfork_core::GforkCore {}; var c2 = gfork_core::GforkCore {};
+        if !gfork_core::open_sim(c0, d0, s, cfg) || !gfork_core::open_sim(c1, d1, s, cfg) || !gfork_core::open_sim(c2, d2, s, cfg) {
+            st.ok = false; return st;
+        }
+        var m0 = merkle_log::MerkleLog {}; var m1 = merkle_log::MerkleLog {}; var m2 = merkle_log::MerkleLog {};
+        merkle_log::init_log(m0); merkle_log::init_log(m1); merkle_log::init_log(m2);
+
+        let t0 = time::clock_mono(clk);
+        var r0 = gfork_vsr::VsrReplica {}; var r1 = gfork_vsr::VsrReplica {}; var r2 = gfork_vsr::VsrReplica {};
+        if use_durable {
+            gfork_vsr::replica_init_durable(r0, 0, 3, 1, false, false, 0, t0);
+            gfork_vsr::replica_init_durable(r1, 1, 3, 1, false, false, 0, t0);
+            gfork_vsr::replica_init_durable(r2, 2, 3, 1, false, false, 0, t0);
+        } else {
+            gfork_vsr::replica_init(r0, 0, 3, 1, false, t0);
+            gfork_vsr::replica_init(r1, 1, 3, 1, false, t0);
+            gfork_vsr::replica_init(r2, 2, 3, 1, false, t0);
+        }
+        r0.fence_require_all = true; r1.fence_require_all = true; r2.fence_require_all = true;
+
+        // Phase A: Active packet drops (`drop_ppm = 40000`) + retry ticks in `V_1` baseline!
+        net.drop_ppm = 40000;
+        encode_record_env(1, "acct:100:v1", env_buf);
+        let op1 = if use_durable {
+            gfork_vsr::propose_put_durable(r0, c0, d0, net, s, 0, "rec:1", env_buf[..], tr, t0)
+        } else {
+            gfork_vsr::propose_put(r0, net, s, 0, "rec:1", env_buf[..], tr, t0)
+        };
+        if op1 == 0 { st.ok = false; return st; }
+        for _ in 0..8 {
+            if !pump_mixed_net_3(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.wire_frames_ok) {
+                st.ok = false; return st;
+            }
+            if r0.state.commit_no == 1 && r1.state.commit_no == 1 && r2.state.commit_no == 1 { break; }
+            send_prepare_for_op(r0, 1, 1, net, s);
+            send_prepare_for_op(r0, 2, 1, net, s);
+            gfork_vsr::broadcast_primary_heartbeat(r0, net, s, time::clock_mono(clk));
+        }
+        if r0.state.commit_no != 1 || r1.state.commit_no != 1 || r2.state.commit_no != 1 { st.ok = false; return st; }
+
+        // Phase B: Rolling upgrade `r1 -> V_2` + failover `V_1 (r0) -> V_2 (r1)` under active drops!
+        if !gfork_vsr::upgrade_replica_binary(r1, 2) { st.ok = false; return st; }
+        time::sim_clock_advance_ms(clk, 600);
+        let t1 = time::clock_mono(clk);
+        if use_durable {
+            gfork_vsr::start_view_change_durable(r1, c1, d1, net, s, 1, tr, t1);
+            gfork_vsr::start_view_change_durable(r2, c2, d2, net, s, 1, tr, t1);
+        } else {
+            gfork_vsr::start_view_change(r1, net, s, 1, tr, t1);
+            gfork_vsr::start_view_change(r2, net, s, 1, tr, t1);
+        }
+        for _ in 0..8 {
+            if !pump_mixed_net_3(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.wire_frames_ok) {
+                st.ok = false; return st;
+            }
+            if gfork_vsr::is_primary(r1) && r1.state.view == 1 { break; }
+            gfork_vsr::broadcast_start_view_change(r1, net, s);
+            gfork_vsr::broadcast_start_view_change(r2, net, s);
+        }
+        if !gfork_vsr::is_primary(r1) || r1.state.view != 1 { st.ok = false; return st; }
+        st.mixed_failovers += 1;
+
+        encode_record_env(1, "acct:250:v1", env_buf);
+        let op2 = if use_durable {
+            gfork_vsr::propose_put_durable(r1, c1, d1, net, s, 0, "rec:2", env_buf[..], tr, t1)
+        } else {
+            gfork_vsr::propose_put(r1, net, s, 0, "rec:2", env_buf[..], tr, t1)
+        };
+        if op2 == 0 { st.ok = false; return st; }
+        for _ in 0..8 {
+            if !pump_mixed_net_3(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.wire_frames_ok) {
+                st.ok = false; return st;
+            }
+            if r0.state.commit_no == 2 && r1.state.commit_no == 2 && r2.state.commit_no == 2 { break; }
+            send_prepare_for_op(r1, 0, 2, net, s);
+            send_prepare_for_op(r1, 2, 2, net, s);
+            gfork_vsr::broadcast_primary_heartbeat(r1, net, s, time::clock_mono(clk));
+        }
+        if r0.state.commit_no != 2 || r1.state.commit_no != 2 || r2.state.commit_no != 2 { st.ok = false; return st; }
+
+        // Phase C: Emergency rollback (`r1`: `V_2 -> V_1`) + failover back to `V_1` primary (`r2`, view 2)!
+        net.drop_ppm = 0;
+        if !gfork_vsr::upgrade_replica_binary(r1, 1) { st.ok = false; return st; }
+        time::sim_clock_advance_ms(clk, 600);
+        let t2 = time::clock_mono(clk);
+        if use_durable {
+            gfork_vsr::start_view_change_durable(r2, c2, d2, net, s, 2, tr, t2);
+            gfork_vsr::start_view_change_durable(r0, c0, d0, net, s, 2, tr, t2);
+        } else {
+            gfork_vsr::start_view_change(r2, net, s, 2, tr, t2);
+            gfork_vsr::start_view_change(r0, net, s, 2, tr, t2);
+        }
+        if !pump_mixed_net_3(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if !gfork_vsr::is_primary(r2) || r2.state.view != 2 { st.ok = false; return st; }
+        if !verify_record_env_in_core(c0, d0, s, "rec:2", 1, "acct:250:v1") ||
+           !verify_record_env_in_core(c1, d1, s, "rec:2", 1, "acct:250:v1") ||
+           !verify_record_env_in_core(c2, d2, s, "rec:2", 1, "acct:250:v1") {
+            st.ok = false; return st;
+        }
+        st.rollbacks_verified += 1;
+
+        // Phase D: Upgrade 2/3 (`r0=V2`, `r2=V2`, `r1=V1`) -> strict `version_fence(2)` MUST stay uncommitted
+        // AND pipelining normal ops behind the uncommitted fence MUST be blocked (P0-1 regression check!).
+        if !gfork_vsr::upgrade_replica_binary(r0, 2) || !gfork_vsr::upgrade_replica_binary(r2, 2) {
+            st.ok = false; return st;
+        }
+        let vers_2of3: u32[3] = [r0.max_supported_ver, r1.max_supported_ver, r2.max_supported_ver];
+        if gfork_vsr::all_replicas_support_ver(vers_2of3[..], 2) { st.ok = false; return st; }
+        let fop = if use_durable {
+            gfork_vsr::propose_version_fence_durable(r2, c2, d2, net, s, 2, tr, t2)
+        } else {
+            gfork_vsr::propose_version_fence(r2, net, s, 2, tr, t2)
+        };
+        if fop != 3 { st.ok = false; return st; }
+        // Pipelining a PUT behind uncommitted strict `version_fence` MUST be refused fail-closed!
+        let pip_op = if use_durable {
+            gfork_vsr::propose_put_durable(r2, c2, d2, net, s, 0, "blocked", "x", tr, t2)
+        } else {
+            gfork_vsr::propose_put(r2, net, s, 0, "blocked", "x", tr, t2)
+        };
+        if pip_op != 0 { st.ok = false; return st; }
+        if !pump_mixed_net_3(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if r2.state.commit_no != 2 || r2.state.schema_ver != 1 || r1.state.halted { st.ok = false; return st; }
+
+        // Complete rolling upgrade (`r1 -> V_2`, 3/3 = 100%) -> re-deliver `Prepare(op=3, fence=2)` cleanly via VSR!
+        if !gfork_vsr::upgrade_replica_binary(r1, 2) { st.ok = false; return st; }
+        send_prepare_for_op(r2, 1, 3, net, s);
+        if !pump_mixed_net_3(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if r0.state.schema_ver != 2 || r1.state.schema_ver != 2 || r2.state.schema_ver != 2 { st.ok = false; return st; }
+
+        // Post-fence: commit `[2][ver=2]` migrated record, verify rollback rejected, AND test durable `vsr_recover`!
+        encode_record_env(2, "acct:250:v2_migrated", env_buf);
+        let op4 = if use_durable {
+            gfork_vsr::propose_put_durable(r2, c2, d2, net, s, 0, "rec:2", env_buf[..], tr, t2)
+        } else {
+            gfork_vsr::propose_put(r2, net, s, 0, "rec:2", env_buf[..], tr, t2)
+        };
+        if op4 != 4 { st.ok = false; return st; }
+        if !pump_mixed_net_3(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if !verify_record_env_in_core(c0, d0, s, "rec:2", 2, "acct:250:v2_migrated") ||
+           !verify_record_env_in_core(c1, d1, s, "rec:2", 2, "acct:250:v2_migrated") ||
+           !verify_record_env_in_core(c2, d2, s, "rec:2", 2, "acct:250:v2_migrated") {
+            st.ok = false; return st;
+        }
+        if gfork_vsr::upgrade_replica_binary(r0, 1) ||
+           gfork_vsr::upgrade_replica_binary(r1, 1) ||
+           gfork_vsr::upgrade_replica_binary(r2, 1) {
+            st.ok = false; return st;
+        }
+        if use_durable {
+            // Durable crash-recovery MUST reject booting a rolled-back V1 binary on `schema_ver=2` AND preserve `fence_require_all`!
+            var rec_v1 = gfork_vsr::VsrReplica {};
+            if gfork_vsr::vsr_recover(rec_v1, c2, d2, s, 2, 3, 1, false, false, 0, t2) { st.ok = false; return st; }
+            var rec_v2 = gfork_vsr::VsrReplica {};
+            if !gfork_vsr::vsr_recover(rec_v2, c2, d2, s, 2, 3, 2, false, false, 0, t2) { st.ok = false; return st; }
+            if rec_v2.state.schema_ver != 2 || !rec_v2.fence_require_all { st.ok = false; return st; }
+        }
+        st.fences_verified += 1;
+        st.drops_exercised += net.dropped_cnt as i64;
+        st.seeds_passed += 1;
+    }
+    return st;
+}
+
+// 5-node heterogeneous VSR VOPR: tests mixed failover, emergency rollback, and 100%-quorum fence blocked at 3/5 & 4/5!
+fn run_mixed_version_vopr_5(seeds: i64) -> VoprUpgradeStats {
+    var st = VoprUpgradeStats {};
+    let cfg = gfork_core::CoreConfig { wal_zone_bytes: 131072, disk_cap_bytes: 524288, .. };
+    var env_buf: u8[>..] = [];
+    for sd in 0..seeds {
+        var s = sim::Sim {};
+        sim::init_seed(s, (465000 + sd) as u64, 50000);
+        var clk = time::sim_clock_init(1000000, 1700000000);
+        var tr = trace_ir::TraceLog {};
+        var net = gfork_vsr::VsrNet {};
+        gfork_vsr::net_init(net, 5);
+
+        var d0 = storage_sim::SimBlockDev {}; var d1 = storage_sim::SimBlockDev {}; var d2 = storage_sim::SimBlockDev {};
+        var d3 = storage_sim::SimBlockDev {}; var d4 = storage_sim::SimBlockDev {};
+        var c0 = gfork_core::GforkCore {}; var c1 = gfork_core::GforkCore {}; var c2 = gfork_core::GforkCore {};
+        var c3 = gfork_core::GforkCore {}; var c4 = gfork_core::GforkCore {};
+        if !gfork_core::open_sim(c0, d0, s, cfg) || !gfork_core::open_sim(c1, d1, s, cfg) ||
+           !gfork_core::open_sim(c2, d2, s, cfg) || !gfork_core::open_sim(c3, d3, s, cfg) ||
+           !gfork_core::open_sim(c4, d4, s, cfg) {
+            st.ok = false; return st;
+        }
+        var m0 = merkle_log::MerkleLog {}; var m1 = merkle_log::MerkleLog {}; var m2 = merkle_log::MerkleLog {};
+        var m3 = merkle_log::MerkleLog {}; var m4 = merkle_log::MerkleLog {};
+        merkle_log::init_log(m0); merkle_log::init_log(m1); merkle_log::init_log(m2);
+        merkle_log::init_log(m3); merkle_log::init_log(m4);
+
+        let t0 = time::clock_mono(clk);
+        var r0 = gfork_vsr::VsrReplica {}; var r1 = gfork_vsr::VsrReplica {}; var r2 = gfork_vsr::VsrReplica {};
+        var r3 = gfork_vsr::VsrReplica {}; var r4 = gfork_vsr::VsrReplica {};
+        gfork_vsr::replica_init(r0, 0, 5, 1, false, t0); r0.fence_require_all = true;
+        gfork_vsr::replica_init(r1, 1, 5, 1, false, t0); r1.fence_require_all = true;
+        gfork_vsr::replica_init(r2, 2, 5, 1, false, t0); r2.fence_require_all = true;
+        gfork_vsr::replica_init(r3, 3, 5, 1, false, t0); r3.fence_require_all = true;
+        gfork_vsr::replica_init(r4, 4, 5, 1, false, t0); r4.fence_require_all = true;
+
+        // Upgrade 2/5 -> failover V1 (r0) -> V2 (r1) -> write V1 record -> emergency rollback r1 -> V1!
+        if !gfork_vsr::upgrade_replica_binary(r1, 2) || !gfork_vsr::upgrade_replica_binary(r2, 2) {
+            st.ok = false; return st;
+        }
+        time::sim_clock_advance_ms(clk, 600);
+        let t1 = time::clock_mono(clk);
+        gfork_vsr::start_view_change(r1, net, s, 1, tr, t1);
+        gfork_vsr::start_view_change(r2, net, s, 1, tr, t1);
+        gfork_vsr::start_view_change(r3, net, s, 1, tr, t1);
+        if !pump_mixed_net_5(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, r3, c3, d3, m3, r4, c4, d4, m4, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if !gfork_vsr::is_primary(r1) || r1.state.view != 1 { st.ok = false; return st; }
+        st.mixed_failovers += 1;
+
+        encode_record_env(1, "acct5:v1", env_buf);
+        if gfork_vsr::propose_put(r1, net, s, 0, "rec5:1", env_buf[..], tr, t1) != 1 { st.ok = false; return st; }
+        if !pump_mixed_net_5(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, r3, c3, d3, m3, r4, c4, d4, m4, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if !gfork_vsr::upgrade_replica_binary(r1, 1) { st.ok = false; return st; }
+        st.rollbacks_verified += 1;
+
+        // Upgrade to 3/5 (`r0, r1, r2` = V2, `r3, r4` = V1) -> fence MUST stay blocked!
+        if !gfork_vsr::upgrade_replica_binary(r0, 2) || !gfork_vsr::upgrade_replica_binary(r1, 2) {
+            st.ok = false; return st;
+        }
+        if gfork_vsr::propose_version_fence(r1, net, s, 2, tr, t1) != 2 { st.ok = false; return st; }
+        if !pump_mixed_net_5(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, r3, c3, d3, m3, r4, c4, d4, m4, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if r1.state.commit_no != 1 || r1.state.schema_ver != 1 || r3.state.halted || r4.state.halted {
+            st.ok = false; return st;
+        }
+
+        // Upgrade to 4/5 (`r3` = V2, `r4` still V1) -> fence MUST STILL stay blocked!
+        if !gfork_vsr::upgrade_replica_binary(r3, 2) { st.ok = false; return st; }
+        send_prepare_for_op(r1, 3, 2, net, s);
+        if !pump_mixed_net_5(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, r3, c3, d3, m3, r4, c4, d4, m4, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if r1.state.commit_no != 1 || r1.state.schema_ver != 1 || r4.state.halted { st.ok = false; return st; }
+
+        // Upgrade 5/5 (`r4` = V2, 100% quorum!) -> fence commits on ALL 5 replicas & blocks rollback on ALL 5!
+        if !gfork_vsr::upgrade_replica_binary(r4, 2) { st.ok = false; return st; }
+        send_prepare_for_op(r1, 4, 2, net, s);
+        if !pump_mixed_net_5(net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, r3, c3, d3, m3, r4, c4, d4, m4, st.wire_frames_ok) {
+            st.ok = false; return st;
+        }
+        if r0.state.schema_ver != 2 || r1.state.schema_ver != 2 || r2.state.schema_ver != 2 ||
+           r3.state.schema_ver != 2 || r4.state.schema_ver != 2 {
+            st.ok = false; return st;
+        }
+        if gfork_vsr::upgrade_replica_binary(r0, 1) || gfork_vsr::upgrade_replica_binary(r1, 1) ||
+           gfork_vsr::upgrade_replica_binary(r2, 1) || gfork_vsr::upgrade_replica_binary(r3, 1) ||
+           gfork_vsr::upgrade_replica_binary(r4, 1) {
+            st.ok = false; return st;
+        }
+        st.fences_verified += 1;
+        st.seeds_passed += 1;
+    }
+    return st;
+}
+
+// ---- Mermaid Diagram Emission & Z3 `#migrate` Proof Runner ----
+
+fn emit_upgrade_mermaid(bfs: const sm::MixedVerBfsResult&, replicas: i64, out: u8[>..]&) {
+    var tlog = trace_ir::TraceLog {};
+    if !bfs.safe && bfs.cex_len > 0 {
+        for i in 0..bfs.cex_len {
+            trace_ir::record(tlog, (i + 1) as u64, (i + 1) as u64, 1, (i + 1) as u64,
+                             trace_ir::EventKind.Call, "operator", "cluster", sm::mv_step_name(bfs.cex_steps[i]));
+        }
+        trace_ir::record(tlog, (bfs.cex_len + 1) as u64, (bfs.cex_len + 1) as u64, 1, (bfs.cex_len + 1) as u64,
+                         trace_ir::EventKind.Fault, "cluster", "verifier", sm::mv_violation_name(bfs.violation_code));
+    } else {
+        let lbl = str("verified_", replicas, "node_bfs_", bfs.states_visited, "_states");
+        trace_ir::record(tlog, 1, 1, 1, 1, trace_ir::EventKind.Call, "operator", "cluster", "rolling_upgrade_v1_to_v2");
+        trace_ir::record(tlog, 2, 2, 1, 2, trace_ir::EventKind.Call, "cluster", "cluster", "mixed_leader_failover_v1_v2");
+        trace_ir::record(tlog, 3, 3, 1, 3, trace_ir::EventKind.Call, "operator", "cluster", "emergency_rollback_v2_to_v1_ok");
+        trace_ir::record(tlog, 4, 4, 1, 4, trace_ir::EventKind.Commit, "cluster", "verifier", lbl[..]);
+    }
+    trace_ir::emit_mermaid_seq(tlog, out);
+}
+
+fn resolve_goose_bin(out: u8[>..]&) {
+    out.clear();
+    if env("GOOSE_BIN", out) && out.len > 0 { return; }
+    if TARGET_OS == "windows" {
+        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
+    } else {
+        if file_exists("/home/dadhi/goose_wsl_mod/goose") { out.append("/home/dadhi/goose_wsl_mod/goose"); return; }
+        if file_exists("build/goose") { out.append("build/goose"); return; }
+    }
+    out.append("goose");
+}
+
+// Conservative check: returns false if `fpath` may depend on external local modules or `#import_file` assets
+// not captured by hashing `fpath` alone (fail-closed soundness for `upg_mig1` CAS!).
+fn is_self_contained_z3_file(fpath: const u8[:]) -> bool {
+    var src: u8[>..] = [];
+    if !read_file(fpath, src) { return false; }
+    if find(src[..], "from \"") >= 0 || find(src[..], "#import_file") >= 0 || find(src[..], "#import ") >= 0 {
+        return false;
+    }
+    let dir = fs::dir(fpath);
+    var pos: i64 = 0;
+    while pos < src.len {
+        var eol = pos;
+        while eol < src.len && src[eol] != '\n' { eol += 1; }
+        let line = trim(src[pos..eol]);
+        pos = eol + 1;
+        if line.len > 7 && line[..7] == "import " {
+            let rest = line[7..];
+            var cur: i64 = 0;
+            while cur < rest.len && rest[cur] != ';' {
+                while cur < rest.len && (rest[cur] == ' ' || rest[cur] == '\t' || rest[cur] == ',') { cur += 1; }
+                let s = cur;
+                while cur < rest.len && is_ident_ch(rest[cur]) { cur += 1; }
+                if cur > s && dir.len > 0 {
+                    var sib: u8[>..] = [];
+                    fs::join(sib, dir, str(rest[s..cur], ".goose"));
+                    if file_exists(sib[..]) { return false; }
+                }
+                while cur < rest.len && rest[cur] != ',' && rest[cur] != ';' { cur += 1; }
+            }
+        }
+    }
+    return true;
+}
+
+fn check_one_z3_file(gbin: const u8[:], fpath: const u8[:], memo: cas::StatMemo&, cas_dir: const u8[:]) -> bool {
+    // Stage 47B (`CP-166`): CAS `upg_mig1` receipt keyed by pure content BLAKE3(goose_bin) + BLAKE3(fpath).
+    var bin_hex: u8[>..] = [];
+    var file_hex: u8[>..] = [];
+    var ckey: u8[>..] = [];
+    let have_key = is_self_contained_z3_file(fpath) &&
+                   cas::hash_file_memo(memo, gbin, bin_hex, cas_dir) &&
+                   cas::hash_file_memo(memo, fpath, file_hex, cas_dir);
+    if have_key {
+        cas::key_hex2("upg_mig1", bin_hex[..], file_hex[..], ckey);
+        var rec: u8[>..] = [];
+        if cas::get_receipt(ckey[..], rec, cas_dir) {
+            var r = json::reader(rec[..]);
+            var scratch: u8[>..] = [];
+            var got_schema = false;
+            var got_key = false;
+            var got_ok = false;
+            var cached_ok = false;
+            json::each_member(r) { k =>
+                if k == "schema" {
+                    scratch.clear();
+                    if json::read_string(r, scratch) == "gfork.receipt.v1" { got_schema = true; }
+                } else if k == "key" {
+                    scratch.clear();
+                    if json::read_string(r, scratch) == ckey[..] { got_key = true; }
+                } else if k == "ok" {
+                    cached_ok = json::read_bool(r);
+                    got_ok = true;
+                } else {
+                    json::skip(r);
+                }
+            };
+            if json::finish(r) && got_schema && got_key && got_ok { return cached_ok; }
+        }
+    }
+    let av: (const u8[:])[] = [gbin, "check", fpath, "--contracts-report"];
+    let r = proc::run(av[..]);
+    if r.code < 0 { return false; } // Transient spawn failure: never cache!
+    var ok_res = false;
+    if r.code == 0 {
+        var comb: u8[>..] = [];
+        comb.append(r.out[..]);
+        comb.append(r.err[..]);
+        var has_bad = find(comb[..], "refuted") >= 0 || find(comb[..], "ensures kept") >= 0 ||
+                      find(comb[..], "requires kept") >= 0 || find(comb[..], "invariant kept") >= 0;
+        if !has_bad {
+            // Reject ANY unproved/rlimit/not-modeled `kept (` verdict except benign `__z3_migrate_*` `(return)` wrapper lines!
+            var ls: i64 = 0;
+            while ls < comb.len {
+                var le = ls;
+                while le < comb.len && comb[le] != '\n' { le += 1; }
+                let line = comb[ls..le];
+                if find(line, "kept (") >= 0 && find(line, "(return)") < 0 { has_bad = true; break; }
+                ls = le + 1;
+            }
+        }
+        ok_res = !has_bad && find(comb[..], "requires proved") >= 0 && find(comb[..], "ensures proved") >= 0;
+    }
+    if have_key {
+        let _ = cas::put_receipt(ckey[..], "upgrade_check.z3", ok_res, "{}", cas_dir);
+    }
+    return ok_res;
+}
+
+pure fn file_has_parsed_migrate(snap: const ContractSnapshot&, file_key: const u8[:]) -> bool {
+    for it in snap.items {
+        if it.kind != CI_MIG { continue; }
+        let qn = snap.arena[it.name_off..it.name_off + it.name_len];
+        if qn.len > file_key.len + 2 && qn[..file_key.len] == file_key &&
+           qn[file_key.len] == ':' && qn[file_key.len + 1] == ':' {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn verify_z3_migrate_files(to_file: const u8[:], new_paths: const csr::CsrBytes&,
+                           new_srcs: const csr::CsrBytes&, new_c: const ContractSnapshot&) -> bool {
+    var gbin: u8[>..] = [];
+    resolve_goose_bin(gbin);
+    var cas_dir: u8[>..] = [];
+    cas::discover_base_dir(to_file, cas_dir);
+    var memo = cas::StatMemo {};
+    defer cas::stat_memo_flush(memo);
+    if to_file.len > 0 {
+        return check_one_z3_file(gbin[..], to_file, memo, cas_dir[..]);
+    }
+    // Git-archive mode: materialize only files that actually contain parsed `#migrate` decls (ignores comments!).
+    let td, ok_td = temp_dir();
+    if !ok_td { return false; }
+    let work = str(td[..], "/gfork_z3mig_", pid(), "_", clock_ns());
+    if !fs::make_dirs(work[..]) { return false; }
+    defer { let _ = fs::remove_tree(work[..]); }
+    let n = csr::csr_len(new_srcs);
+    var checked: i64 = 0;
+    for i in 0..n {
+        if !file_has_parsed_migrate(new_c, csr::csr_get(new_paths, i)) { continue; }
+        let out_f = str(work[..], "/mig_", i, ".goose");
+        if !write_file(out_f[..], csr::csr_get(new_srcs, i)) { return false; }
+        if !check_one_z3_file(gbin[..], out_f[..], memo, cas_dir[..]) { return false; }
+        checked += 1;
+    }
+    // Fail closed: `--verify-z3` must verify at least 1 `#migrate` file (never silently report `z3_ok: true` on 0 checks!).
+    return checked > 0;
+}
+
+// ---- Synthetic Tar Builder for Self-Test (PAX / GNU-Longname / Truncated / Tar-Slip) ----
+
+fn write_tar_octal(dst: u8[:], val: i64) {
+    var v = val;
+    var i = dst.len - 2;
+    dst[dst.len - 1] = 0;
+    while i >= 0 {
+        dst[i] = ('0' + (v & 7)) as! u8;
+        v = v >> 3;
+        i -= 1;
+    }
+}
+
+fn append_tar_entry(out: u8[>..]&, name: const u8[:], tflag: u8, payload: const u8[:]) {
+    let base = out.len;
+    out.resize(base + 512, 0);
+    let nlen = min(name.len, 100);
+    for i in 0..nlen { out[base + i] = name[i]; }
+    write_tar_octal(out[base + 124..base + 136], payload.len);
+    out[base + 156] = tflag;
+    out[base + 257..base + 263].copy_from("ustar\0");
+    out[base + 263] = '0'; out[base + 264] = '0';
+    for i in 148..156 { out[base + i] = ' '; }
+    var sum: i64 = 0;
+    for i in 0..512 { sum += out[base + i]; }
+    write_tar_octal(out[base + 148..base + 155], sum);
+    out[base + 155] = ' ';
+    if payload.len > 0 {
+        out.append(payload);
+        let rem = payload.len % 512;
+        if rem > 0 { out.resize(out.len + (512 - rem), 0); }
+    }
+}
+
+fn run_selftest() -> bool {
+    // 1. Compatible V1 -> V2: PASS!
+    let v1_src = """
+const WIRE_MAGIC: u16 = 0x474B;
+const OP_GET: u8 = 2;
+#record
+struct AcctV1 { id: i64, arr: i64[2] = [1, 2] /* } */, bal: i64 }
+""";
+    let v2_ok_src = """
+const WIRE_MAGIC: u16 = 0x474B;
+const OP_GET: u8 = 2;
+#record
+struct AcctV1 { id: i64, arr: i64[2] = [1, 2], bal: i64 }
+""";
+    var c_old = ContractSnapshot {};
+    var c_new = ContractSnapshot {};
+    scan_contract_src("<file>", v1_src, c_old);
+    scan_contract_src("<file>", v2_ok_src, c_new);
+    var reason: u8[>..] = [];
+    let d_ok = diff_contracts(c_old, c_new, reason);
+    assert(!d_ok.has_breaking_wire && !d_ok.has_irreversible_v2);
+    let b_ok = sm::verify_mixed_version_bfs(sm::MixedVerBfsConfig {
+        n_replicas: 3,
+        has_breaking_wire: d_ok.has_breaking_wire,
+        has_irreversible_v2: d_ok.has_irreversible_v2,
+        has_version_fence: d_ok.has_version_fence,
+        ..
+    });
+    assert(b_ok.safe && b_ok.mixed_failover_states > 0 && b_ok.rollback_states > 0);
+
+    // 2. Quoted `#migrate(from = "AcctV1", to = "AcctV2", ver = 2)` WITHOUT real call (spoofed!) -> FAIL CLOSED!
+    let v2_spoof = """
+const WIRE_MAGIC: u16 = 0x474B;
+const OP_GET: u8 = 2;
+// propose_version_fence(r, net, s, 2)
+#record
+struct AcctV1 { id: i64, arr: i64[2] = [1, 2], bal: i64 }
+#record
+struct AcctV2 { id: i64, arr: i64[2] = [1, 2], bal: i64, tier: u8 }
+#migrate(from = "AcctV1", to = "AcctV2", ver = 2)
+pure fn mig_acct(a: AcctV1) -> AcctV2 { return AcctV2 { id: a.id, arr: a.arr, bal: a.bal, tier: 1 }; }
+fn fake() { let _ = version_fence; r.fence_require_all = false; }
+""";
+    var c_sp = ContractSnapshot {};
+    scan_contract_src("<file>", v2_spoof, c_sp);
+    let d_sp = diff_contracts(c_old, c_sp, reason);
+    assert(!d_sp.has_breaking_wire && d_sp.has_irreversible_v2 && !d_sp.has_version_fence && !d_sp.has_fence_require_all);
+
+    // 3. Real `propose_version_fence(r, net, s, 2, tr, now)` + `r.fence_require_all = true` -> PASS!
+    let v2_fenced = """
+const WIRE_MAGIC: u16 = 0x474B;
+const OP_GET: u8 = 2;
+#record
+struct AcctV1 { id: i64, arr: i64[2] = [1, 2], bal: i64 }
+#record
+struct AcctV2 { id: i64, arr: i64[2] = [1, 2], bal: i64, tier: u8 }
+#migrate(from = "AcctV1", to = "AcctV2", ver = 2)
+pure fn mig_acct(a: AcctV1) -> AcctV2 { return AcctV2 { id: a.id, arr: a.arr, bal: a.bal, tier: 1 }; }
+fn activate() {
+    r.fence_require_all = true;
+    let _ = gfork_vsr::propose_version_fence(r, net, s, 2, tr, now);
+}
+""";
+    var c_fn = ContractSnapshot {};
+    scan_contract_src("<file>", v2_fenced, c_fn);
+    let d_fn = diff_contracts(c_old, c_fn, reason);
+    assert(!d_fn.has_breaking_wire && d_fn.has_irreversible_v2 && d_fn.has_version_fence && d_fn.has_fence_require_all);
+
+    // 4. Stale v2 fence on `V_2 -> V_3` (`ver = 3`) -> FAIL CLOSED!
+    let v3_stale_fence = """
+const WIRE_MAGIC: u16 = 0x474B;
+const OP_GET: u8 = 2;
+#record
+struct AcctV1 { id: i64, arr: i64[2] = [1, 2], bal: i64 }
+#record
+struct AcctV2 { id: i64, arr: i64[2] = [1, 2], bal: i64, tier: u8 }
+#record
+struct AcctV3 { id: i64, arr: i64[2] = [1, 2], bal: i64, tier: u8, flags: u32 }
+#migrate(from = "AcctV1", to = "AcctV2", ver = 2)
+pure fn mig_acct(a: AcctV1) -> AcctV2 { return AcctV2 { id: a.id, arr: a.arr, bal: a.bal, tier: 1 }; }
+#migrate(from = "AcctV2", to = "AcctV3", ver = 3)
+pure fn mig_acct3(a: AcctV2) -> AcctV3 { return AcctV3 { id: a.id, arr: a.arr, bal: a.bal, tier: a.tier, flags: 0 }; }
+fn activate() {
+    r.fence_require_all = true;
+    let _ = gfork_vsr::propose_version_fence(r, net, s, 2, tr, now);
+}
+""";
+    var c_v3 = ContractSnapshot {};
+    scan_contract_src("<file>", v3_stale_fence, c_v3);
+    let d_v3 = diff_contracts(c_fn, c_v3, reason);
+    assert(d_v3.has_irreversible_v2 && !d_v3.has_version_fence);
+
+    // 4b. Invalid fence literal (`ver = 1`) and wrong-arity call (`propose_version_fence(x)`) MUST NOT set fence!
+    var c_badf = ContractSnapshot {};
+    scan_contract_src("<file>", "fn f() { let _ = propose_version_fence(r, net, s, 1, tr, now); let _ = propose_version_fence(x); }", c_badf);
+    assert(!c_badf.has_version_fence && !c_badf.fence_ver_dynamic);
+
+    // 5. Tar/PAX/GNU-Longname & negative security tests (PAX path, GNU 'L', truncated tar, tar-slip, bad checksum)!
+    var t_ok: u8[>..] = [];
+    let pax_rec = "28 path=deep/long_pax.goose\n";
+    append_tar_entry(t_ok, "PaxHeader/x", 'x', pax_rec);
+    append_tar_entry(t_ok, "truncated_hdr", '0', "const OP_X: u8 = 1;");
+    append_tar_entry(t_ok, "././@LongLink", 'L', "gnu/long_name.goose\0");
+    append_tar_entry(t_ok, "trunc_gnu", '0', "const OP_Y: u8 = 2;");
+    t_ok.resize(t_ok.len + 1024, 0);
+    var tp = csr::CsrBytes {};
+    var ts = csr::CsrBytes {};
+    assert(extract_tar_goose_files(t_ok[..], tp, ts));
+    assert(csr::csr_len(tp) == 2 && csr::csr_get(tp, 0) == "deep/long_pax.goose" && csr::csr_get(tp, 1) == "gnu/long_name.goose");
+    // Truncated tar (missing zero EOF block) MUST fail closed!
+    assert(!extract_tar_goose_files(t_ok[..t_ok.len - 1024], tp, ts));
+    // Tar-slip (`../evil.goose`) MUST fail closed!
+    var t_slip: u8[>..] = [];
+    append_tar_entry(t_slip, "../evil.goose", '0', "x");
+    t_slip.resize(t_slip.len + 1024, 0);
+    assert(!extract_tar_goose_files(t_slip[..], tp, ts));
+    // Corrupt checksum MUST fail closed!
+    t_ok[10] ^= 0xFF;
+    assert(!extract_tar_goose_files(t_ok[..], tp, ts));
+
+    // 6. Live 3-node (with active drops + durable recovery) & 5-node heterogeneous VSR VOPR!
+    let v3 = run_mixed_version_vopr_3(8);
+    assert(v3.ok && v3.seeds_passed == 8 && v3.mixed_failovers == 8 &&
+           v3.rollbacks_verified == 8 && v3.fences_verified == 8 && v3.drops_exercised > 0);
+    let v5 = run_mixed_version_vopr_5(4);
+    assert(v5.ok && v5.seeds_passed == 4 && v5.fences_verified == 4 && v5.wire_frames_ok > 0);
+
+    print("UPGRADE_CHECK_SELFTEST: PASS (v3_seeds=", v3.seeds_passed,
+          " v5_seeds=", v5.seeds_passed, " drops=", v3.drops_exercised,
+          " wire_frames=", v3.wire_frames_ok + v5.wire_frames_ok, ")\n");
+    return true;
+}
+
+fn print_usage() {
+    print("""
+Usage: goose run tools/upgrade_check.goose -- [options]
+  --from <git_sha>        Production V_n git commit/tag (extracted via `git archive`)
+  --to <git_sha>          Target V_{n+1} git commit/tag (default: HEAD)
+  --repo <dir>            Git repository path (default: current directory)
+  --path <rel_path>       Restrict git archive to a relative file or directory
+  --from-file <v1.goose>  Direct V_n source file (instead of git archive)
+  --to-file <v2.goose>    Direct V_{n+1} source file (instead of git archive)
+  --replicas <3|5>        Cluster size for VOPR & Mermaid (default: 3; BFS always checks 3 & 5)
+  --seeds <N>             Deterministic VOPR seeds (default: 16, range 1..200)
+  --verify-z3             Run `goose check --contracts-report` on target `#migrate` file(s)
+  --out-mermaid <file>    Emit Mermaid sequenceDiagram (upgrade timeline or BFS counterexample)
+  --format=json|text      Output format (default: text)
+  --selftest              Run built-in Stage 46B self-test
+""");
+}
+
+struct CliCfg {
+    replicas:    i64  = 3,
+    seeds:       i64  = 16,
+    format_json: bool = false,
+    verify_z3:   bool = false,
+    selftest:    bool = false,
+}
+
+fn main() {
+    let av = args();
+    var cfg = CliCfg {};
+    var from_ref:  u8[>..] = [];
+    var to_ref:    u8[>..] = []; to_ref.append("HEAD");
+    var repo_dir:  u8[>..] = [];
+    var rel_path:  u8[>..] = [];
+    var from_file: u8[>..] = [];
+    var to_file:   u8[>..] = [];
+    var out_mmd:   u8[>..] = [];
+
+    var i: i64 = 1;
+    while i < av.len {
+        let a = av[i];
+        if a == "--help" || a == "-h" { print_usage(); return; }
+        if a == "--selftest" { cfg.selftest = true; i += 1; continue; }
+        if a == "--verify-z3" { cfg.verify_z3 = true; i += 1; continue; }
+        if a == "--format=json" { cfg.format_json = true; i += 1; continue; }
+        if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
+        if i + 1 >= av.len {
+            print("goose upgrade-check: unknown or incomplete flag: ", a, "\n");
+            exit(2);
+        }
+        let v = av[i + 1];
+        if a == "--format" {
+            if v == "json" { cfg.format_json = true; }
+            else if v == "text" { cfg.format_json = false; }
+            else { print("goose upgrade-check: invalid --format: ", v, "\n"); exit(2); }
+            i += 2; continue;
+        }
+        if a == "--from" { from_ref.clear(); from_ref.append(v); i += 2; continue; }
+        if a == "--to" { to_ref.clear(); to_ref.append(v); i += 2; continue; }
+        if a == "--repo" { repo_dir.clear(); repo_dir.append(v); i += 2; continue; }
+        if a == "--path" { rel_path.clear(); rel_path.append(v); i += 2; continue; }
+        if a == "--from-file" { from_file.clear(); from_file.append(v); i += 2; continue; }
+        if a == "--to-file" { to_file.clear(); to_file.append(v); i += 2; continue; }
+        if a == "--out-mermaid" { out_mmd.clear(); out_mmd.append(v); i += 2; continue; }
+        if a == "--replicas" {
+            let n, ok = parse_int(v);
+            if !ok || (n != 3 && n != 5) { print("goose upgrade-check: --replicas must be 3 or 5\n"); exit(2); }
+            cfg.replicas = n; i += 2; continue;
+        }
+        if a == "--seeds" {
+            let n, ok = parse_int(v);
+            if !ok || n < 1 || n > 200 { print("goose upgrade-check: --seeds must be 1..200\n"); exit(2); }
+            cfg.seeds = n; i += 2; continue;
+        }
+        print("goose upgrade-check: unknown flag: ", a, "\n");
+        exit(2);
+    }
+
+    if cfg.selftest {
+        if !run_selftest() { exit(1); }
+        return;
+    }
+
+    if repo_dir.len > 0 && !valid_cli_path(repo_dir[..]) { print("goose upgrade-check: invalid --repo\n"); exit(2); }
+    if out_mmd.len > 0 && !valid_cli_path(out_mmd[..]) { print("goose upgrade-check: invalid --out-mermaid\n"); exit(2); }
+
+    var old_paths = csr::CsrBytes {};
+    var old_srcs  = csr::CsrBytes {};
+    var new_paths = csr::CsrBytes {};
+    var new_srcs  = csr::CsrBytes {};
+
+    if from_file.len > 0 || to_file.len > 0 {
+        if !valid_cli_path(from_file[..]) || !valid_cli_path(to_file[..]) {
+            print("goose upgrade-check: invalid --from-file or --to-file\n");
+            exit(2);
+        }
+        var f1: u8[>..] = [];
+        var f2: u8[>..] = [];
+        if !read_file(from_file[..], f1) || !read_file(to_file[..], f2) {
+            print("goose upgrade-check: failed to read --from-file / --to-file\n");
+            exit(2);
+        }
+        let _ = csr::csr_push(old_paths, "<file>");
+        let _ = csr::csr_push(old_srcs, f1[..]);
+        let _ = csr::csr_push(new_paths, "<file>");
+        let _ = csr::csr_push(new_srcs, f2[..]);
+    } else {
+        if from_ref.len == 0 {
+            print("goose upgrade-check: specify --from <git_sha> or (--from-file + --to-file)\n");
+            exit(2);
+        }
+        if !load_git_archive_goose_files(repo_dir[..], from_ref[..], rel_path[..], old_paths, old_srcs) {
+            print("goose upgrade-check: failed to extract V_n via `git archive` for --from\n");
+            exit(2);
+        }
+        if !load_git_archive_goose_files(repo_dir[..], to_ref[..], rel_path[..], new_paths, new_srcs) {
+            print("goose upgrade-check: failed to extract V_{n+1} via `git archive` for --to\n");
+            exit(2);
+        }
+        if csr::csr_len(old_srcs) == 0 || csr::csr_len(new_srcs) == 0 {
+            print("goose upgrade-check: no .goose files extracted in --from or --to archive\n");
+            exit(2);
+        }
+    }
+
+    var old_c = ContractSnapshot {};
+    var new_c = ContractSnapshot {};
+    for oi in 0..csr::csr_len(old_srcs) { scan_contract_src(csr::csr_get(old_paths, oi), csr::csr_get(old_srcs, oi), old_c); }
+    for ni in 0..csr::csr_len(new_srcs) { scan_contract_src(csr::csr_get(new_paths, ni), csr::csr_get(new_srcs, ni), new_c); }
+
+    var reason: u8[>..] = [];
+    let diff = diff_contracts(old_c, new_c, reason);
+
+    // Exact BFS across BOTH 3-node and 5-node mixed clusters (enforcing `diff.has_fence_require_all`!).
+    let bfs3 = sm::verify_mixed_version_bfs(sm::MixedVerBfsConfig {
+        n_replicas: 3,
+        has_breaking_wire: diff.has_breaking_wire,
+        has_irreversible_v2: diff.has_irreversible_v2,
+        has_version_fence: diff.has_version_fence,
+        fence_require_all: diff.has_fence_require_all,
+        fence_blocks_rollback: true,
+    });
+    let bfs5 = sm::verify_mixed_version_bfs(sm::MixedVerBfsConfig {
+        n_replicas: 5,
+        has_breaking_wire: diff.has_breaking_wire,
+        has_irreversible_v2: diff.has_irreversible_v2,
+        has_version_fence: diff.has_version_fence,
+        fence_require_all: diff.has_fence_require_all,
+        fence_blocks_rollback: true,
+    });
+    let bfs_main = if !bfs3.safe { bfs3 } else if !bfs5.safe { bfs5 } else if cfg.replicas == 5 { bfs5 } else { bfs3 };
+    let bfs_safe = bfs3.safe && bfs5.safe;
+
+    // Live heterogeneous VSR + VSR2 + `[2][ver:u16le]` VOPR (3-node or 5-node!).
+    var vopr = VoprUpgradeStats {};
+    if bfs_safe {
+        vopr = if cfg.replicas == 5 { run_mixed_version_vopr_5(cfg.seeds) } else { run_mixed_version_vopr_3(cfg.seeds) };
+    }
+
+    // Optional Stage-42D Z3 `#migrate` proof verification via `goose check --contracts-report`!
+    var z3_ok = true;
+    if cfg.verify_z3 {
+        if !verify_z3_migrate_files(to_file[..], new_paths, new_srcs, new_c) {
+            z3_ok = false;
+            if reason.len == 0 { reason.append("z3_migrate_proof_failed"); }
+        }
+    }
+
+    let safe = !diff.has_breaking_wire && bfs_safe && vopr.ok && z3_ok;
+    var viol: u8[>..] = [];
+    if !safe {
+        if reason.len > 0 { viol.append(reason[..]); }
+        else if !bfs_safe { viol.append(sm::mv_violation_name(bfs_main.violation_code)); }
+        else if !vopr.ok { viol.append("vopr_mixed_version_failed"); }
+        else { viol.append("unknown_violation"); }
+    } else {
+        viol.append("none");
+    }
+
+    if out_mmd.len > 0 {
+        var mmd: u8[>..] = [];
+        emit_upgrade_mermaid(bfs_main, cfg.replicas, mmd);
+        if !write_file(out_mmd[..], mmd[..]) {
+            print("goose upgrade-check: failed to write --out-mermaid\n");
+            exit(2);
+        }
+    }
+
+    if cfg.format_json {
+        var jout: u8[>..] = [];
+        var jw = json::Writer { out: jout, indent: 0 };
+        json::write_object(jw) {
+            json::write_key(jw, "safe");                  json::write_bool(jw, safe);
+            json::write_key(jw, "bfs_safe");              json::write_bool(jw, bfs_safe);
+            json::write_key(jw, "vopr_safe");             json::write_bool(jw, vopr.ok);
+            json::write_key(jw, "z3_ok");                 json::write_bool(jw, z3_ok);
+            json::write_key(jw, "has_breaking_wire");     json::write_bool(jw, diff.has_breaking_wire);
+            json::write_key(jw, "has_irreversible_v2");   json::write_bool(jw, diff.has_irreversible_v2);
+            json::write_key(jw, "has_version_fence");     json::write_bool(jw, diff.has_version_fence);
+            json::write_key(jw, "has_fence_require_all"); json::write_bool(jw, diff.has_fence_require_all);
+            json::write_key(jw, "bfs_states");            json::write_int(jw, bfs3.states_visited + bfs5.states_visited);
+            json::write_key(jw, "vopr_seeds");            json::write_int(jw, vopr.seeds_passed);
+            json::write_key(jw, "vopr_failovers");        json::write_int(jw, vopr.mixed_failovers);
+            json::write_key(jw, "vopr_rollbacks");        json::write_int(jw, vopr.rollbacks_verified);
+            json::write_key(jw, "vopr_fences");           json::write_int(jw, vopr.fences_verified);
+            json::write_key(jw, "vopr_drops");            json::write_int(jw, vopr.drops_exercised);
+            json::write_key(jw, "wire_frames_ok");        json::write_int(jw, vopr.wire_frames_ok);
+            json::write_key(jw, "violation");             json::write_string(jw, viol[..]);
+        };
+        jout.push('\n');
+        print(jout[..]);
+    } else {
+        print("goose upgrade-check: safe=", if safe { 1 } else { 0 },
+              " bfs_states=", bfs3.states_visited + bfs5.states_visited,
+              " vopr_seeds=", vopr.seeds_passed,
+              " drops=", vopr.drops_exercised,
+              " wire_frames=", vopr.wire_frames_ok,
+              " violation=", viol[..], "\n");
+    }
+    if !safe { exit(1); }
+}

@@ -1,5 +1,6 @@
 // Reusable back-to-back A/B benchmark & profiling harness (`stdlib/prof.goose`).
-// Measures wall latency percentiles (min/p50/p95/p99/mean), Linux `/proc/<pid>/stat`
+// Measures wall latency percentiles (min/p50/p95/p99/mean), cross-OS
+// (Linux `/proc/<pid>/stat` & Win32 `GetProcessTimes`/`GetProcessMemoryInfo`)
 // user/kernel CPU ticks and peak RSS, exact win/loss factors (`x` and `%`), and
 // automatic regression alerts (`>3%` default threshold).
 import std, os, math, json, sort_simd;
@@ -33,10 +34,15 @@ struct Delta {
     higher_is_better: bool = true,
 }
 
-// Parses `/proc/<pid>/stat` fields 14 (utime) and 15 (stime) on Linux.
-// Handles process names containing spaces/parentheses by scanning from the last `)`.
+// Reads process user/kernel CPU ticks (10 ms units): `/proc/<pid>/stat` on Linux, `GetProcessTimes` on Win32 (`CP-158`).
 fn proc_cpu_ticks(target_pid: i64) -> CpuTicks {
-    if TARGET_OS != "linux" || target_pid <= 0 { return CpuTicks {}; }
+    if target_pid <= 0 { return CpuTicks {}; }
+    if TARGET_OS != "linux" {
+        var ut: i64 = 0;
+        var st: i64 = 0;
+        let ok = proc_cpu_ticks_raw(target_pid, ut, st);
+        return CpuTicks { utime: ut, stime: st, ok: ok };
+    }
     let text, ok = read_file(str("/proc/", target_pid, "/stat")[..]);
     if !ok || text.len == 0 { return CpuTicks {}; }
     var rp: i64 = text.len - 1;
@@ -65,9 +71,13 @@ fn proc_cpu_ticks(target_pid: i64) -> CpuTicks {
     return CpuTicks { utime: ut, stime: st, ok: got_u && got_s };
 }
 
-// Reads VmHWM (peak RSS in KiB) from `/proc/<pid>/status` on Linux; returns 0 elsewhere.
+// Reads peak RSS in KiB: `/proc/<pid>/status` VmHWM on Linux, `GetProcessMemoryInfo` on Win32 (`CP-158`).
 fn proc_peak_rss_kib(target_pid: i64) -> i64 {
-    if TARGET_OS != "linux" || target_pid <= 0 { return 0; }
+    if target_pid <= 0 { return 0; }
+    if TARGET_OS != "linux" {
+        let kib = proc_peak_rss_kib_raw(target_pid);
+        return if kib > 0 { kib } else { 0 };
+    }
     let text, ok = read_file(str("/proc/", target_pid, "/status")[..]);
     if !ok { return 0; }
     var rss: i64 = 0;

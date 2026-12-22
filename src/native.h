@@ -566,7 +566,7 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
     vector<string> listed;
     string listedhash, aotstamp, jitstamp;
     auto stamps = [&](const string &depshash) {
-        auto made = cat(b.tc.id, "\n", b.ProfileTag(false), "\n", inputshash, "\n", depshash, "\n",
+        auto made = cat(b.tc.id, "\n", b.ProfileTag(true), "\n", inputshash, "\n", depshash, "\n",
                         Hex8(sidecartext), "\n", Hex8(externtext), "\n", Hex8(GooseHeader()), "\n");
         aotstamp = cat(made, "aot\n");
         jitstamp = cat(made, "jit\n");

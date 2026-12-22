@@ -731,21 +731,60 @@ fn binary_search<T, F>(xs: T[:], v: T) -> i64, bool {
     return lo, lo < xs.len && !F(v, xs[lo]);
 }
 
-// Byte-slice substring search using hardware SIMD `find_byte` (`memchr`) + last-byte filter.
+// Static byte-frequency rank table (higher = more common in English/code/logs;
+// used by Muła 2-byte rare-pair `find_bytes` to pick the two rarest bytes in `sub`).
+const FIND_BYTE_FREQ: u8[256] = [
+    1,  1,  1,  1,  1,  1,  1,  1,  1, 40, 60,  1,  1, 30,  1,  1, // 0..15
+    1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1, // 16..31
+  255, 10, 45, 15, 10, 10, 10, 20, 35, 35, 20, 15, 55, 45, 55, 35, // 32..47 (' '=255)
+   70, 65, 55, 50, 45, 45, 45, 45, 45, 45, 45, 30, 20, 40, 20, 10, // 48..63 ('0'..'9')
+   10, 30, 18, 25, 22, 32, 18, 18, 22, 28,  8, 12, 22, 22, 25, 25, // 64..79 ('A'..'O')
+   22,  6, 25, 28, 28, 18, 10, 16,  8, 12,  6, 20, 15, 20,  8, 25, // 80..95 ('P'..'Z', '_'=25)
+    8,180, 90,120,130,220,100, 95,140,175, 40, 65,135,110,175,180, // 96..111 ('a'..'o')
+  105, 30,165,170,200,125, 70, 90, 50, 95, 30, 25, 15, 25,  8,  1, // 112..127 ('p'..'z')
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+    2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+];
+
+// Byte-slice substring search using rarest-byte AVX2 `find_byte` (`memchr`) + second-rarest-byte filter.
 pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
     if sub.len == 0 { return 0; }
     if sub.len > xs.len { return -1; }
     let first = sub[0];
     if sub.len == 1 { return find_byte(xs, first); }
     let limit = xs.len - sub.len + 1;
-    let last_idx = sub.len - 1;
-    let last = sub[last_idx];
+    var r1: i64 = 0;
+    var r2: i64 = sub.len - 1;
+    if limit >= 64 && sub.len > 2 {
+        var f1 = FIND_BYTE_FREQ[sub[0]];
+        for j in 1..sub.len {
+            let fj = FIND_BYTE_FREQ[sub[j]];
+            if fj < f1 { f1 = fj; r1 = j; }
+        }
+        r2 = if r1 == 0 { 1 } else { 0 };
+        var f2 = FIND_BYTE_FREQ[sub[r2]];
+        let b1 = sub[r1];
+        for j in 0..sub.len {
+            if j == r1 { continue; }
+            let fj = FIND_BYTE_FREQ[sub[j]];
+            let better = fj < f2 || (fj == f2 && sub[j] != b1 && sub[r2] == b1);
+            if better { f2 = fj; r2 = j; }
+        }
+    }
+    let b1 = sub[r1];
+    let b2 = sub[r2];
     var i: i64 = 0;
     while i < limit {
-        let hit = find_byte(xs[i..limit], first);
+        let hit = find_byte(xs[i + r1..limit + r1], b1);
         if hit < 0 { return -1; }
         i += hit;
-        if xs[i + last_idx] == last && xs[i..i + sub.len] == sub { return i; }
+        if xs[i + r2] == b2 && xs[i..i + sub.len] == sub { return i; }
         i += 1;
     }
     return -1;

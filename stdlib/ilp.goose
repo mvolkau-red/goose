@@ -959,12 +959,12 @@ fn active_pair_reduce_wave_1t(a: ActivePairArena&, out_res: NetStepOut[>..]&) ->
 }
 
 // Multi-core `par for` active-pair wave reduction (100% bit-identical to 1T `active_pair_reduce_wave_1t`).
-// Delegates small waves (`np < 1024`) and WASI directly to `active_pair_reduce_wave_1t` with zero temp heap allocs!
+// Adaptive crossover (`CP-157`): delegates waves `< 262,144` pairs and WASI directly to 1T (0 wakeup/snapshot tax!).
 fn active_pair_reduce_wave_par(a: ActivePairArena&, out_res: NetStepOut[>..]&) -> i64 {
     #if TARGET_OS == "wasi" {
         return active_pair_reduce_wave_1t(a, out_res);
     } else {
-        if net_active_len(a) < 1024 {
+        if net_active_len(a) < 262144 {
             return active_pair_reduce_wave_1t(a, out_res);
         }
         let tok = active_pair_begin_wave(a);

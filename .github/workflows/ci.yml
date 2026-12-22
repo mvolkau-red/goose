@@ -138,7 +138,7 @@ jobs:
           echo "docs/agents.md: $lines / 110 lines"
           test "$lines" -le 110
 
-      - name: Test fork verification suites (Phases 11-42, TLA+, Z3, DR GameDay)
+      - name: Test fork verification suites (Phases 11-45, TLA+, Z3, DR GameDay)
         if: runner.os == 'Linux'
         run: |
           for s in test/step6_features.goose test/step7_features.goose test/step8_features.goose test/step9_features.goose test/step10_features.goose test/phase29a_verify.goose test/phase29b_verify.goose; do
@@ -159,29 +159,29 @@ jobs:
           build/goose build test/tla_examples_verify.goose -o build/tla_examples_verify
           ./build/tla_ci ./build/tlc
           ./build/tla_examples_verify ./build/tlc
-          for v in test/dr_gameday_sim.goose test/phase38c_verify.goose test/track40b_structural_verify.goose test/phase42a_tla_verify.goose test/phase42b_dx_verify.goose test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose; do
+          export GOOSE_BIN="$PWD/build/goose"
+          for v in test/dr_gameday_sim.goose test/phase38c_verify.goose test/track40b_structural_verify.goose test/phase42a_tla_verify.goose test/phase42b_dx_verify.goose test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose test/phase43a_verify.goose test/phase43b_verify.goose test/phase43c_verify.goose test/phase43d_verify.goose test/phase43e_verify.goose test/phase44a_verify.goose test/phase44b_verify.goose test/phase44c_verify.goose test/phase44d_verify.goose test/phase45a_verify.goose test/phase45b_verify.goose examples/verified_claim_sm.goose examples/demo1_vsr_fintech_ledger.goose examples/demo2_s3_parquet_search_scatter.goose examples/demo3_calm_3region_hybrid.goose examples/demo4_hetero_cpu_gpu_job_farm.goose; do
             build/goose run "$v"
           done
           build/goose check examples/live_auction.goose --unslop --fail-on-proven
           build/goose check bench/fourneau/conduit_dx.goose --unslop --fail-on-proven
 
-      - name: Test cross-platform Gfork Z3, DR GameDay & Phase 42 smoke (macOS/Windows)
+      - name: Test cross-platform Gfork Z3, DR GameDay & Phases 42-45 smoke (macOS/Windows)
         if: runner.os != 'Linux'
         shell: bash
         run: |
           EXT="${{ runner.os == 'Windows' && '.exe' || '' }}"
           GBIN="build/${{ runner.os == 'Windows' && 'Debug/goose.exe' || 'goose' }}"
           export PATH="$PWD/build/Debug:$PWD/build:$PATH"
-          export GOOSE_BIN="$PWD/$GBIN"
+          export GOOSE_BIN="${{ github.workspace }}/$GBIN"
           "$GBIN" build -O2 tools/tla/tlc.goose -o "build/tlc$EXT"
           "$GBIN" build -O2 tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
           "$GBIN" build -O2 tools/tla/auto.goose -o "build/tla_auto$EXT"
           "$GBIN" check examples/live_auction.goose --unslop --fail-on-proven
           "$GBIN" check bench/fourneau/conduit_dx.goose --unslop --fail-on-proven
-          "$GBIN" run test/dr_gameday_sim.goose
-          "$GBIN" run test/phase42b_dx_verify.goose
-          "$GBIN" run test/phase42c_sm_verify.goose
-          "$GBIN" run test/phase42d_dx_verify.goose
+          for v in test/dr_gameday_sim.goose test/phase42b_dx_verify.goose test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose test/phase43c_verify.goose test/phase44b_verify.goose test/phase45a_verify.goose test/phase45b_verify.goose examples/verified_claim_sm.goose examples/demo1_vsr_fintech_ledger.goose; do
+            "$GBIN" run "$v"
+          done
 
       - uses: actions/setup-node@v4
         with:

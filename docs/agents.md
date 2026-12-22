@@ -59,7 +59,7 @@
 | FFI / `trusted` / effect supply-chain perimeter | `goose check --audit --format=json --audit-policy policy.txt file.goose` |
 | Profile slow `#run` / `#check` blocks | `goose check --comptime-trace file.goose` |
 | Explain error code or apply proven auto-fixes | `goose explain <CODE>` / `goose fix file.goose` |
-| Audit, shrink, check, or query TLA+ specs | `goose tla audit Spec [--deep --base --faults K=v --unfair]` · `goose tla shrink Spec [--cfg\|--core]` · `goose tla check Spec` |
+| Init, review, audit, shrink, or check TLA+ specs | `goose tla init` · `goose tla review [--format=agent\|--finalize]` · `goose tla audit Spec [--deep --base]` · `goose tla check\|shrink Spec` |
 | Deterministic VOPR / schedule search / replay | `goose sim file.goose --seed 1 --check-coverage --verify-determinism` / `--explore-schedules 64 --explore-depth 6` / `--replay-schedule '1,1,0'` |
 | Static compiler queries (`validity`/`effects`/`goals`/`unslop`/`cache`) | `goose query validity file.goose Fn src inv` · `goose query effects file.goose Fn --require noalloc,noblock,nopanic` · `goose query goals\|unslop\|cache` |
 | Build & install pure-Goose CLI suite (`ggrep`/`gfd`/`gdu`/`gjq`/`gawk`) | `goose do cli-tools` (installs into `$GOOSE_HOME/bin/`) |

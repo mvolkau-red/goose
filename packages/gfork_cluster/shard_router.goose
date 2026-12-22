@@ -9,7 +9,7 @@
 //     epoch monotonicity and loop protection!
 namespace shard_router;
 
-import std, time, binary, tcp, gfork_wire;
+import std, time, binary, csr, tcp, gfork_wire;
 
 const MAX_SHARDS:             i64 = 64;
 const MAX_LEARNERS_PER_SHARD: i64 = 8;
@@ -452,21 +452,20 @@ fn cluster_register_node(cc: ClusterClient&, node_id: i64, host: const u8[:], po
 // Static topology init: validates all `host:port` entries before atomically replacing `cc` topology!
 fn cluster_init_static(cc: ClusterClient&, shard_addrs: const (const u8[:])[:], epoch: u64 = 1) -> bool {
     if shard_addrs.len <= 0 || shard_addrs.len > MAX_SHARDS { return false; }
-    var hbuf: u8[>..] = [];
-    var hoffs: i64[>..] = [];
-    var hlens: i64[>..] = [];
+    var hosts = csr::CsrBytes {};
     var ports: i64[>..] = [];
     var host: u8[>..] = [];
     for s in 0..shard_addrs.len {
         var port: i64 = 0;
         if !parse_host_port(shard_addrs[s], host, port) { return false; }
-        hoffs.push(hbuf.len); hlens.push(host.len); hbuf.append(host[..]); ports.push(port);
+        let _ = csr::csr_push(hosts, host[..]);
+        ports.push(port);
     }
     cluster_close(cc);
     cc.node_count = 0;
     router_init(cc.router, shard_addrs.len, epoch);
     for s in 0..shard_addrs.len {
-        if !cluster_register_node(cc, s, hbuf[hoffs[s]..hoffs[s] + hlens[s]], ports[s]) { return false; }
+        if !cluster_register_node(cc, s, csr::csr_get(hosts, s), ports[s]) { return false; }
         router_set_shard(cc.router, s as! u32, s, -1, false, true);
     }
     return true;
@@ -477,9 +476,7 @@ fn cluster_discover_s3<C>(cc: ClusterClient&, store: C&, manifest_key: const u8[
     var raw: u8[>..] = [];
     var etag_ig: u8[>..] = [];
     if !::obj_get(store, manifest_key, raw, etag_ig) || raw.len == 0 { return false; }
-    var hbuf: u8[>..] = [];
-    var hoffs: i64[>..] = [];
-    var hlens: i64[>..] = [];
+    var hosts = csr::CsrBytes {};
     var ports: i64[>..] = [];
     var host: u8[>..] = [];
     var p: i64 = 0;
@@ -491,16 +488,18 @@ fn cluster_discover_s3<C>(cc: ClusterClient&, store: C&, manifest_key: const u8[
         if line.len > 0 && line[0] != '#' {
             var port: i64 = 0;
             if !parse_host_port(line, host, port) { return false; }
-            hoffs.push(hbuf.len); hlens.push(host.len); hbuf.append(host[..]); ports.push(port);
+            let _ = csr::csr_push(hosts, host[..]);
+            ports.push(port);
         }
         p = if nl < 0 { raw.len } else { e + 1 };
     }
-    if hoffs.len <= 0 || hoffs.len > MAX_SHARDS { return false; }
+    let nh = csr::csr_len(hosts);
+    if nh <= 0 || nh > MAX_SHARDS { return false; }
     cluster_close(cc);
     cc.node_count = 0;
-    router_init(cc.router, hoffs.len, epoch);
-    for s in 0..hoffs.len {
-        if !cluster_register_node(cc, s, hbuf[hoffs[s]..hoffs[s] + hlens[s]], ports[s]) { return false; }
+    router_init(cc.router, nh, epoch);
+    for s in 0..nh {
+        if !cluster_register_node(cc, s, csr::csr_get(hosts, s), ports[s]) { return false; }
         router_set_shard(cc.router, s as! u32, s, -1, false, true);
     }
     return true;
@@ -511,24 +510,23 @@ fn cluster_discover_dns(cc: ClusterClient&, hostname: const u8[:], default_port:
     if hostname.len == 0 || default_port <= 0 || default_port > 65535 { return false; }
     var ips: u8[>..] = [];
     if !tcp::resolve(hostname, ips) || ips.len == 0 { return false; }
-    var hbuf: u8[>..] = [];
-    var hoffs: i64[>..] = [];
-    var hlens: i64[>..] = [];
+    var hosts = csr::CsrBytes {};
     var p: i64 = 0;
-    while p < ips.len && hoffs.len < MAX_SHARDS {
+    while p < ips.len && csr::csr_len(hosts) < MAX_SHARDS {
         let nl = find_byte(ips[p..], '\n');
         let e = if nl < 0 { ips.len } else { p + nl };
         let ip = ips[p..e];
         p = if nl < 0 { ips.len } else { e + 1 };
         if ip.len == 0 || ip.len > 128 { continue; }
-        hoffs.push(hbuf.len); hlens.push(ip.len); hbuf.append(ip);
+        let _ = csr::csr_push(hosts, ip);
     }
-    if hoffs.len == 0 { return false; }
+    let nh = csr::csr_len(hosts);
+    if nh == 0 { return false; }
     cluster_close(cc);
     cc.node_count = 0;
-    router_init(cc.router, hoffs.len, epoch);
-    for s in 0..hoffs.len {
-        if !cluster_register_node(cc, s, hbuf[hoffs[s]..hoffs[s] + hlens[s]], default_port) { return false; }
+    router_init(cc.router, nh, epoch);
+    for s in 0..nh {
+        if !cluster_register_node(cc, s, csr::csr_get(hosts, s), default_port) { return false; }
         router_set_shard(cc.router, s as! u32, s, -1, false, true);
     }
     return true;
@@ -564,6 +562,31 @@ pure fn cluster_op_idempotent(op: u8) -> bool {
            op == gfork_wire::OP_SET || op == gfork_wire::OP_DEL;
 }
 
+// Ensures `cc.nodes[idx].sock` is connected (and authenticated if `auth_token` is set).
+fn cluster_ensure_conn(cc: ClusterClient&, idx: i64, tmo: i64) -> bool {
+    if cc.nodes[idx].sock >= 0 { return true; }
+    let host = cc.nodes[idx].host_buf[..cc.nodes[idx].host_len];
+    let fd, ok_c = tcp::connect(host, cc.nodes[idx].port, tmo);
+    if !ok_c { cc.nodes[idx].alive = false; return false; }
+    cc.nodes[idx].sock = fd;
+    cc.nodes[idx].alive = true;
+    if cc.auth_token.len > 0 {
+        var tx: u8[>..] = [];
+        var rx: u8[>..] = [];
+        let arid = cc.next_req_id; cc.next_req_id += 1;
+        gfork_wire::encode_req(gfork_wire::OP_AUTH, arid, cc.auth_token[..], "", tx);
+        var ast: u8 = 0; var arr: u32 = 0; var alsn: u64 = 0; var apos: i64 = 0;
+        var aval: u8[>..] = [];
+        if !tcp::send(fd, tx[..], tmo) || !cluster_recv_wire_resp(fd, rx, tmo) ||
+           !gfork_wire::decode_resp_val(rx[..], apos, ast, arr, alsn, aval) ||
+           apos != rx.len || arr != arid || ast != gfork_wire::ST_OK {
+            let _ = tcp::close(fd); cc.nodes[idx].sock = -1;
+            return false;
+        }
+    }
+    return true;
+}
+
 fn cluster_rpc_node(cc: ClusterClient&, node_id: i64, op: u8, key: const u8[:], val: const u8[:],
                     resp_val_out: u8[>..]&, lsn_out: u64&, custom_timeout_ms: i64 = 0,
                     allow_retry: bool = true) -> u8 {
@@ -576,25 +599,8 @@ fn cluster_rpc_node(cc: ClusterClient&, node_id: i64, op: u8, key: const u8[:], 
     var rx: u8[>..] = [];
     for attempt in 0..2 {
         let was_pooled = cc.nodes[idx].sock >= 0;
-        if !was_pooled {
-            let host = cc.nodes[idx].host_buf[..cc.nodes[idx].host_len];
-            let fd, ok_c = tcp::connect(host, cc.nodes[idx].port, tmo);
-            if !ok_c { cc.nodes[idx].alive = false; return gfork_wire::ST_ERR; }
-            cc.nodes[idx].sock = fd;
-            cc.nodes[idx].alive = true;
-            if cc.auth_token.len > 0 {
-                tx.clear();
-                let arid = cc.next_req_id; cc.next_req_id += 1;
-                gfork_wire::encode_req(gfork_wire::OP_AUTH, arid, cc.auth_token[..], "", tx);
-                var ast: u8 = 0; var arr: u32 = 0; var alsn: u64 = 0; var apos: i64 = 0;
-                var aval: u8[>..] = [];
-                if !tcp::send(fd, tx[..], tmo) || !cluster_recv_wire_resp(fd, rx, tmo) ||
-                   !gfork_wire::decode_resp_val(rx[..], apos, ast, arr, alsn, aval) ||
-                   apos != rx.len || arr != arid || ast != gfork_wire::ST_OK {
-                    let _ = tcp::close(fd); cc.nodes[idx].sock = -1;
-                    return gfork_wire::ST_ERR;
-                }
-            }
+        if !was_pooled && !cluster_ensure_conn(cc, idx, tmo) {
+            return gfork_wire::ST_ERR;
         }
         tx.clear();
         let rid = cc.next_req_id; cc.next_req_id += 1;
@@ -690,17 +696,89 @@ fn cluster_read_hedged(cc: ClusterClient&, key: const u8[:], min_lsn: u64,
     return gfork_wire::ST_ERR;
 }
 
-// Generic `scatter_fold<M, F>`: fans out across every shard `0..n_shards` and folds partial results into `acc: M&`!
+// Generic `scatter_fold<M, F>` (`CP-157`): 2-phase pipelined fan-out across all alive shards
+// (Phase 1: send all distinct-node shard requests back-to-back in `O(1 * RTT)`; Phase 2: receive
+// & fold in deterministic shard order `0..n_shards`, cleanly serializing shards co-hosted on the same node!).
 fn scatter_fold<M, F>(cc: ClusterClient&, op: u8, key_prefix: const u8[:], val: const u8[:], acc: M&) -> i64 {
-    if cc.router.n_shards <= 0 || cc.router.n_shards > MAX_SHARDS { return 0; }
-    var ok_shards: i64 = 0;
-    var rbuf: u8[>..] = [];
-    for s in 0..cc.router.n_shards {
+    let ns = cc.router.n_shards;
+    if ns <= 0 || ns > MAX_SHARDS { return 0; }
+    let tmo = cc.timeout_ms;
+    var nidxs:          i64[64]  = [-1; 64];
+    var rids:           u32[64]  = [0; 64];
+    var was_p:          bool[64] = [false; 64];
+    var deferred:       bool[64] = [false; 64];
+    var node_in_flight: bool[128] = [false; 128];
+    var tx: u8[>..] = [];
+    // Phase 1: Send to every alive distinct-node shard concurrently (overlap all N shard latencies into 1 RTT!).
+    for s in 0..ns {
         let ep = cc.router.shards[s];
         if !ep.primary_alive { continue; }
+        let idx = cluster_find_node(cc, ep.primary_id);
+        if idx < 0 || idx >= MAX_CLUSTER_NODES { continue; }
+        // Never pipeline two frames onto one socket: defer co-hosted shards until Phase 2 drains the socket!
+        if node_in_flight[idx] {
+            deferred[s] = true;
+            continue;
+        }
+        let pooled = cc.nodes[idx].sock >= 0;
+        if !cluster_ensure_conn(cc, idx, tmo) { continue; }
+        tx.clear();
+        let rid = cc.next_req_id; cc.next_req_id += 1;
+        gfork_wire::encode_req(op, rid, key_prefix, val, tx);
+        if !tcp::send(cc.nodes[idx].sock, tx[..], tmo) {
+            let _ = tcp::close(cc.nodes[idx].sock);
+            cc.nodes[idx].sock = -1;
+            if pooled && cluster_ensure_conn(cc, idx, tmo) && tcp::send(cc.nodes[idx].sock, tx[..], tmo) {
+                nidxs[s] = idx; rids[s] = rid; was_p[s] = false; node_in_flight[idx] = true;
+            } else {
+                cc.nodes[idx].alive = false;
+            }
+            continue;
+        }
+        nidxs[s] = idx;
+        rids[s] = rid;
+        was_p[s] = pooled;
+        node_in_flight[idx] = true;
+    }
+    // Phase 2: Collect replies in deterministic shard order (retrying stale pooled sockets & running deferred co-hosted shards).
+    var ok_shards: i64 = 0;
+    var rx: u8[>..] = [];
+    var rbuf: u8[>..] = [];
+    for s in 0..ns {
+        if deferred[s] {
+            let ep = cc.router.shards[s];
+            var dlsn: u64 = 0;
+            let dst = cluster_rpc_node(cc, ep.primary_id, op, key_prefix, val, rbuf, dlsn, tmo, true);
+            if dst == gfork_wire::ST_OK {
+                F(acc, s as! u32, dst, dlsn, rbuf[..]);
+                ok_shards += 1;
+            }
+            continue;
+        }
+        let idx = nidxs[s];
+        if idx < 0 { continue; }
+        let fd = cc.nodes[idx].sock;
+        var st: u8 = gfork_wire::ST_ERR;
         var lsn: u64 = 0;
-        let st = cluster_rpc_node(cc, ep.primary_id, op, key_prefix, val, rbuf, lsn);
-        if st == gfork_wire::ST_OK {
+        var ok_r = fd >= 0 && cluster_recv_wire_resp(fd, rx, tmo);
+        if ok_r {
+            var rrid: u32 = 0; var rpos: i64 = 0;
+            rbuf.clear();
+            ok_r = gfork_wire::decode_resp_val(rx[..], rpos, st, rrid, lsn, rbuf) &&
+                   rpos == rx.len && rrid == rids[s];
+        }
+        if !ok_r {
+            if fd >= 0 { let _ = tcp::close(fd); cc.nodes[idx].sock = -1; }
+            if was_p[s] && cluster_op_idempotent(op) {
+                st = cluster_rpc_node(cc, cc.nodes[idx].node_id, op, key_prefix, val, rbuf, lsn, tmo, false);
+                ok_r = st == gfork_wire::ST_OK;
+            } else {
+                cc.nodes[idx].alive = false;
+            }
+        } else {
+            cc.rpc_calls += 1;
+        }
+        if ok_r && st == gfork_wire::ST_OK {
             F(acc, s as! u32, st, lsn, rbuf[..]);
             ok_shards += 1;
         }

@@ -56,13 +56,6 @@ static int gs_abort_on_fail = 0;
 #endif
 #endif
 
-GS_API GS_NORETURN void gs_panic(const char *msg) {
-    fprintf(stderr, "goose runtime error: %s\n", msg);
-    gs_end_fail();
-}
-
-/* Where an abort in a contained worker returns to (gs_run_contained), and
-   the message it leaves there for thread_wait; NULL on every other thread. */
 #if !defined(__wasi__) && !defined(__wasm__)
 typedef struct {
     jmp_buf jump;
@@ -71,6 +64,43 @@ typedef struct {
 } gs_contained;
 static GS_TLS gs_contained *gs_contain;
 #endif
+
+#ifdef GS_HOSTED_LIB
+/* H1: Hosted dylib TLS error slot so panics/OOBs return structured errors instead of killing the host. */
+static GS_TLS char gs_last_err_buf[1024];
+static GS_TLS int64_t gs_last_err_len = 0;
+
+GS_HOSTED_API const char *gs_last_error_get(int64_t *out_len) {
+    if (out_len) *out_len = gs_last_err_len;
+    return gs_last_err_len > 0 ? gs_last_err_buf : NULL;
+}
+
+GS_HOSTED_API void gs_last_error_clear(void) {
+    gs_last_err_len = 0;
+    gs_last_err_buf[0] = '\0';
+}
+
+GS_HOSTED_API void gs_last_error_set(const void *msg, int64_t len) {
+    if (!msg || len <= 0) { gs_last_error_clear(); return; }
+    int64_t n = len < (int64_t)sizeof(gs_last_err_buf) - 1 ? len : (int64_t)sizeof(gs_last_err_buf) - 1;
+    memcpy(gs_last_err_buf, msg, (size_t)n);
+    gs_last_err_buf[n] = '\0';
+    gs_last_err_len = n;
+}
+#endif
+
+static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, int line);
+
+GS_API GS_NORETURN void gs_panic(const char *msg) {
+#if defined(GS_HOSTED_LIB) && !defined(__wasi__) && !defined(__wasm__)
+    if (gs_contain) {
+        const char *m = msg ? msg : "goose runtime error";
+        gs_fail(m, (int64_t)strlen(m), NULL, 0);
+    }
+#endif
+    fprintf(stderr, "goose runtime error: %s\n", msg);
+    gs_end_fail();
+}
 
 /* The end of a failed check or abort(msg) (§9.3), whose message is `len`
    bytes at `msg` and the location after it. A contained worker's keeps the
@@ -314,7 +344,11 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
         const gs_region *r = &gs_regions[i];
         if ((uintptr_t)at - (uintptr_t)r->base <= r->size) {
             char msg[GS_OVERFLOW_TEXT];
-            fwrite(msg, 1, gs_overflow_text(msg, r), stderr);
+            size_t n = gs_overflow_text(msg, r);
+#if defined(GS_HOSTED_LIB) && !defined(__wasi__) && !defined(__wasm__)
+            if (gs_contain) gs_fail(msg, (int64_t)n, NULL, 0);
+#endif
+            fwrite(msg, 1, n, stderr);
             gs_end_fail();
         }
     }
@@ -425,14 +459,17 @@ static size_t gs_os_page_size(void) {
 /* Installed by main as the runtime starts, before any worker can. */
 static void gs_regions_init(void) {
     gs_page_size = gs_os_page_size();
+#ifndef GS_HOSTED_LIB
     gs_fault_handle = AddVectoredExceptionHandler(1, gs_fault_filter);
     if (!gs_fault_handle)
         gs_panic("cannot install data stack fault handler");
+#endif
 }
 
 /* Run by each thread program's thread as it starts. TinyCC's kernel32.def
    does not list SetThreadStackGuarantee, so a program it builds looks it up. */
 static void gs_native_stack_init(void) {
+#ifndef GS_HOSTED_LIB
     ULONG room = GS_STACK_GUARANTEE;
     #ifdef __TINYC__
         BOOL (WINAPI *guarantee)(PULONG) = (BOOL (WINAPI *)(PULONG))GetProcAddress(
@@ -441,6 +478,7 @@ static void gs_native_stack_init(void) {
     #else
         SetThreadStackGuarantee(&room);
     #endif
+#endif
 }
 
 static void gs_native_stack_free(void) {}
@@ -472,6 +510,34 @@ static void gs_fault_uninstall(void) {
     }
     gs_fault_handle = NULL;
 }
+
+#ifdef GS_HOSTED_LIB
+static SRWLOCK gs_hosted_mu = SRWLOCK_INIT;
+static DWORD gs_fls_idx = FLS_OUT_OF_INDEXES;
+static void (*gs_fls_detach_fn)(void);
+static VOID WINAPI gs_fls_cb(PVOID p) {
+    if (p && gs_fls_detach_fn) gs_fls_detach_fn();
+}
+GS_HOSTED_API void gs_hosted_init_lock(void) { AcquireSRWLockExclusive(&gs_hosted_mu); }
+GS_HOSTED_API void gs_hosted_init_unlock(void) { ReleaseSRWLockExclusive(&gs_hosted_mu); }
+GS_HOSTED_API void gs_hosted_reg_detach(void (*fn)(void)) {
+    gs_fls_detach_fn = fn;
+    if (gs_fls_idx == FLS_OUT_OF_INDEXES) gs_fls_idx = FlsAlloc(gs_fls_cb);
+}
+GS_HOSTED_API void gs_hosted_mark_thread(void) {
+    if (gs_fls_idx != FLS_OUT_OF_INDEXES) FlsSetValue(gs_fls_idx, (PVOID)1);
+}
+GS_HOSTED_API void gs_hosted_unmark_thread(void) {
+    if (gs_fls_idx != FLS_OUT_OF_INDEXES) FlsSetValue(gs_fls_idx, NULL);
+}
+static void gs_hosted_free_detach_key(void) {
+    if (gs_fls_idx != FLS_OUT_OF_INDEXES) {
+        FlsFree(gs_fls_idx);
+        gs_fls_idx = FLS_OUT_OF_INDEXES;
+    }
+    gs_fls_detach_fn = NULL;
+}
+#endif
 
 /* Whether this is the first call of gs_end; and where the later ones wait. */
 static int gs_end_first(void) {
@@ -541,6 +607,13 @@ static int gs_end_first(void) {
 static GS_NORETURN void gs_park(void) {
     _Exit(1);
 }
+#ifdef GS_HOSTED_LIB
+static void gs_hosted_init_lock(void) {}
+static void gs_hosted_init_unlock(void) {}
+static void gs_hosted_reg_detach(void (*fn)(void)) { (void)fn; }
+static void gs_hosted_mark_thread(void) {}
+static void gs_hosted_unmark_thread(void) {}
+#endif
 
 #else  /* posix */
 
@@ -603,6 +676,7 @@ static size_t gs_os_page_size(void) {
 
 static void gs_regions_init(void) {
     gs_page_size = gs_os_page_size();
+#ifndef GS_HOSTED_LIB
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = gs_fault_handler;
@@ -616,6 +690,7 @@ static void gs_regions_init(void) {
             gs_panic("cannot install data stack fault handler");
         gs_fault_installed |= 2;
     #endif
+#endif
 }
 
 #ifdef __linux__
@@ -632,6 +707,7 @@ static size_t gs_sigstack_size(void) {
    the fault handler, unless the thread has one (ASan gives every thread its
    own), and the bounds of the thread's stack. */
 static void gs_native_stack_init(void) {
+#ifndef GS_HOSTED_LIB
     stack_t ss;
     uintptr_t lo = 0, hi = 0;
     if (!sigaltstack(NULL, &ss) && (ss.ss_flags & SS_DISABLE)) {
@@ -660,6 +736,7 @@ static void gs_native_stack_init(void) {
         gs_native_lo = lo - GS_NATIVE_SLOP;
         gs_native_hi = hi;
     }
+#endif
 }
 
 /* At a thread program's end, the alternate stack gs_native_stack_init gave
@@ -687,7 +764,7 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
                    #endif
                    , -1, 0);
     if (p == MAP_FAILED) return NULL;
-    if (mprotect((uint8_t *)p + usable, size - usable, PROT_NONE)) {
+    if (size > usable && mprotect((uint8_t *)p + usable, size - usable, PROT_NONE)) {
         munmap(p, size);
         gs_panic("cannot protect data stack guard gap");
     }
@@ -711,6 +788,38 @@ static void gs_fault_uninstall(void) {
     #endif
     gs_fault_installed = 0;
 }
+
+#ifdef GS_HOSTED_LIB
+static pthread_mutex_t gs_hosted_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t gs_tls_detach_key;
+static int gs_tls_detach_key_ok = 0;
+static void (*gs_tls_detach_fn)(void);
+static void gs_pthread_detach_cb(void *p) {
+    if (p && gs_tls_detach_fn) gs_tls_detach_fn();
+}
+GS_HOSTED_API void gs_hosted_init_lock(void) { pthread_mutex_lock(&gs_hosted_mu); }
+GS_HOSTED_API void gs_hosted_init_unlock(void) { pthread_mutex_unlock(&gs_hosted_mu); }
+GS_HOSTED_API void gs_hosted_reg_detach(void (*fn)(void)) {
+    gs_tls_detach_fn = fn;
+    if (!gs_tls_detach_key_ok) {
+        if (pthread_key_create(&gs_tls_detach_key, gs_pthread_detach_cb) == 0)
+            gs_tls_detach_key_ok = 1;
+    }
+}
+GS_HOSTED_API void gs_hosted_mark_thread(void) {
+    if (gs_tls_detach_key_ok) pthread_setspecific(gs_tls_detach_key, (void *)1);
+}
+GS_HOSTED_API void gs_hosted_unmark_thread(void) {
+    if (gs_tls_detach_key_ok) pthread_setspecific(gs_tls_detach_key, NULL);
+}
+static void gs_hosted_free_detach_key(void) {
+    if (gs_tls_detach_key_ok) {
+        pthread_key_delete(gs_tls_detach_key);
+        gs_tls_detach_key_ok = 0;
+    }
+    gs_tls_detach_fn = NULL;
+}
+#endif
 
 /* Whether this is the first call of gs_end; and where the later ones wait.
    TinyCC names the memory orders in its stdatomic.h alone. */
@@ -806,6 +915,34 @@ GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need
         }
         return;
     }
+#elif defined(GS_HOSTED_LIB) && defined(_WIN32)
+    /* H2: Zero-VEH explicit chunk VirtualAlloc(MEM_COMMIT) stack growth on hosted Win32 dylibs. */
+    gs_region *reg = NULL;
+    for (long i = 0; i < gs_nregions; i++) {
+        if (gs_regions[i].stack == stk) { reg = &gs_regions[i]; break; }
+    }
+    if (reg) {
+        uintptr_t t_addr = (uintptr_t)top;
+        uintptr_t end_addr = (uintptr_t)(reg->base + reg->usable);
+        if (t_addr >= (uintptr_t)reg->base && t_addr <= end_addr && need <= (uint64_t)(end_addr - t_addr)) {
+            uint8_t *want = (uint8_t *)(t_addr + (size_t)need);
+            if (want <= reg->committed) {
+                stk->lim = reg->committed;
+                return;
+            }
+            size_t deficit = (size_t)(want - reg->committed);
+            size_t add = deficit < GS_COMMIT_CHUNK ? GS_COMMIT_CHUNK : deficit;
+            size_t pg = gs_page_size ? gs_page_size : 4096u;
+            add = (add + pg - 1u) & ~(pg - 1u);
+            size_t avail = (size_t)(reg->base + reg->usable - reg->committed);
+            if (add > avail) add = avail;
+            if (add >= deficit && VirtualAlloc(reg->committed, add, MEM_COMMIT, PAGE_READWRITE)) {
+                reg->committed += add;
+                stk->lim = reg->committed;
+                return;
+            }
+        }
+    }
 #else
     (void)stk;
     (void)need;
@@ -885,7 +1022,16 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_regions[i].committed = p;
     gs_regions[i].colsn = 0;
 #if GS_GROW_CHECK
+#if defined(GS_HOSTED_LIB) && defined(_WIN32)
+    /* H2: Commit initial 64 KiB chunk without VEH; subsequent growth commits via gs_grow_or_overflow. */
+    size_t init_c = usable < (64u << 10) ? usable : (64u << 10);
+    if (!VirtualAlloc(p, init_c, MEM_COMMIT, PAGE_READWRITE))
+        gs_panic("out of memory committing initial data stack chunk");
+    gs_regions[i].committed = p + init_c;
+    stack->lim = p + init_c;
+#else
     stack->lim = p + usable;
+#endif
 #endif
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
 
@@ -967,6 +1113,15 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
     }
 #endif
     if (write) {
+#if defined(GS_HOSTED_LIB) && defined(_WIN32)
+        /* Zero-VEH hosted DLL: commit [committed, e) eagerly so backward SoA column writes never AV. */
+        if (reg->committed < e) {
+            if (!VirtualAlloc(reg->committed, (size_t)(e - reg->committed), MEM_COMMIT, PAGE_READWRITE))
+                gs_stack_overflow(at);
+            reg->committed = e;
+            reg->stack->lim = e;
+        }
+#endif
         for (int64_t k = 1; k < n; k++) memcpy(c[0] - 8 * k, &c[k], sizeof(uint8_t *));
         memcpy(c[0] - 8 * n, &rows, sizeof(int64_t));
         reg->colsbase = c[0];
@@ -1047,6 +1202,10 @@ GS_API uint8_t gs_trim_memory(void) {
         gs_region *r = &gs_regions[i];
         uintptr_t base = (uintptr_t)r->base, top = (uintptr_t)r->stack->top;
         if (r->colsn > 0 && (uint8_t *)top == r->colsat) {
+#if defined(GS_HOSTED_LIB) && defined(_WIN32)
+            /* Zero-VEH hosted DLL: do not MEM_DECOMMIT SoA column pages (no VEH to recommit on push). */
+            continue;
+#endif
             /* An soa array may be live here: each column keeps the pages of
                its rows, and the rest of its run is discarded. Without a note
                to say how many rows there are, the region is left alone. */
@@ -1085,6 +1244,9 @@ GS_API uint8_t gs_trim_memory(void) {
 #ifdef _WIN32
         /* Everything from start up is decommitted now. */
         r->committed = (uint8_t *)start;
+#if GS_GROW_CHECK && defined(GS_HOSTED_LIB)
+        r->stack->lim = r->committed;
+#endif
 #endif
     }
     return (uint8_t)ok;
@@ -2276,6 +2438,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
         spare -= mainregions;
         gs_thread_cap = spare > workerregions ? spare / workerregions : 1;
     }
+#ifndef GS_HOSTED_LIB
     // Unbuffered stdout: output is never lost to an abort or a killed run,
     // and interleaves correctly with stderr diagnostics. Revisit if print
     // throughput ever matters.
@@ -2290,6 +2453,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
         _setmode(_fileno(stdout), _O_BINARY);
         _setmode(_fileno(stderr), _O_BINARY);
     #endif
+#endif
     gs_regions_init();
     gs_regions_begin(mainregions);
     /* An executable's main has already raised the limit; a C host of a
@@ -2341,6 +2505,11 @@ static void gs_rt_release(void) {
         gs_panic("goose_exit: an attached foreign thread has not called goose_thread_detach");
     gs_release_regions();
     gs_fault_uninstall();
+#ifdef GS_HOSTED_LIB
+#if !defined(__wasi__) && !defined(__wasm__)
+    gs_hosted_free_detach_key();
+#endif
+#endif
     gs_abort_on_fail = 0;
     gs_argc = 0;
     gs_argv = NULL;

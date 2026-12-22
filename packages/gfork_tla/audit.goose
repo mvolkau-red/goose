@@ -91,6 +91,10 @@ root struct AuditReport {
     has_base_diff:         bool    = false,
     base_states_distinct:  i64     = 0,
     regressions:           i64     = 0,
+    z3_tautologies:        i64     = 0,
+    z3_subsumed:           i64     = 0,
+    z3_init_unsat:         i64     = 0,
+    z3_detail:             u8[>..] = "",
     raw_fast_json:         u8[>..] = "",
     dead_action_names:     u8[>..] = "",
     summary_text:          u8[>..] = "",
@@ -211,6 +215,17 @@ fn parse_fast_audit_json(raw: const u8[:], rep: AuditReport&) -> bool {
             rep.post_fault_states = json::read_int(r);
         } else if key == "post_fault_unreached_sometimes" {
             json::each_element(r) { json::skip(r); rep.post_fault_unreached += 1; };
+        } else if key == "mutants" {
+            json::each_member(r) { mk =>
+                if mk == "survived" { rep.mutants_survived = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "z3_tautologies" {
+            rep.z3_tautologies = json::read_int(r);
+        } else if key == "z3_subsumed" {
+            rep.z3_subsumed = json::read_int(r);
+        } else if key == "z3_init_unsat" {
+            rep.z3_init_unsat = json::read_int(r);
         } else {
             json::skip(r);
         }
@@ -461,6 +476,12 @@ fn format_audit_outputs(rep: AuditReport&) {
         format(txt, "  traces: ", rep.traces_checked - rep.traces_failed, "/", rep.traces_checked,
                " valid (cand_cap_hits=", rep.trace_cand_cap_hits, ")\n");
     }
+    if rep.z3_tautologies + rep.z3_subsumed + rep.z3_init_unsat > 0 {
+        format(txt, "  z3-audit: tautologies=", rep.z3_tautologies,
+               ", subsumed=", rep.z3_subsumed, ", init_unsat_core=", rep.z3_init_unsat);
+        if rep.z3_detail.len > 0 { format(txt, " (", rep.z3_detail, ")"); }
+        txt.push('\n');
+    }
     if rep.has_base_diff {
         format(txt, "  base-diff: base_states=", rep.base_states_distinct, " -> ", rep.states_distinct,
                ", regressions=", rep.regressions, "\n");
@@ -507,6 +528,9 @@ fn format_audit_outputs(rep: AuditReport&) {
     if rep.traces_checked > 0 {
         format(md, "| Production Traces | `", rep.traces_checked - rep.traces_failed, "/", rep.traces_checked, "` valid | cap_hits=`", rep.trace_cand_cap_hits, "` |\n");
     }
+    if rep.z3_tautologies + rep.z3_subsumed + rep.z3_init_unsat > 0 {
+        format(md, "| Z3 Spec Audit | taut=`", rep.z3_tautologies, "` sub=`", rep.z3_subsumed, "` unsat=`", rep.z3_init_unsat, "` | `prove_spec` |\n");
+    }
     format(md, "\n**Errors**: `", rep.errors, "` · **Warnings**: `", rep.warnings, "`");
     if rep.has_base_diff { format(md, " · **Regressions**: `", rep.regressions, "`"); }
     md.push('\n');
@@ -551,6 +575,9 @@ fn format_audit_outputs(rep: AuditReport&) {
         format(j, ",\"line\":", sv.line, "}");
     }
     format(j, "]}",
+           ",\"z3_tautologies\":", rep.z3_tautologies,
+           ",\"z3_subsumed\":", rep.z3_subsumed,
+           ",\"z3_init_unsat\":", rep.z3_init_unsat,
            ",\"traces\":{\"checked\":", rep.traces_checked, ",\"failed\":", rep.traces_failed,
            ",\"cand_cap_hits\":", rep.trace_cand_cap_hits, "}",
            ",\"regressions\":", rep.regressions, "}");
@@ -593,6 +620,9 @@ fn format_audit_outputs(rep: AuditReport&) {
     }
     if rep.traces_failed > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/trace-failed", "error", str(rep.traces_failed, " production trace(s) violated spec")); }
     if rep.coi_bloat_vars > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/coi-bloat", "warning", str(rep.coi_bloat_vars, " state variable(s) unread by any invariant/property/witness")); }
+    if rep.z3_tautologies > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/z3-tautology", "warning", str(rep.z3_tautologies, " Z3-proved tautology invariant(s)")); }
+    if rep.z3_subsumed > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/z3-subsumed", "warning", str(rep.z3_subsumed, " Z3-proved subsumed invariant(s)")); }
+    if rep.z3_init_unsat > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/z3-init-unsat", "error", "Init is Z3-unsatisfiable (empty initial state set)"); }
     if rep.must_assign + rep.must_prime + rep.vacuous_fairness > 0 {
         push_sarif(res_items, first_r, spec_lbl, "tla/audit/static-lint", "warning",
                    str("static lint: must_assign=", rep.must_assign, " must_prime=", rep.must_prime, " vacuous_fairness=", rep.vacuous_fairness));
@@ -634,6 +664,7 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     rep.survivors.clear();
     rep.traces_checked = 0; rep.traces_failed = 0; rep.trace_cand_cap_hits = 0;
     rep.has_base_diff = false; rep.base_states_distinct = 0; rep.regressions = 0;
+    rep.z3_tautologies = 0; rep.z3_subsumed = 0; rep.z3_init_unsat = 0; rep.z3_detail.clear();
     rep.raw_fast_json.clear(); rep.dead_action_names.clear();
     rep.summary_text.clear(); rep.summary_md.clear(); rep.summary_json.clear();
     rep.summary_sarif.clear(); rep.sarif_results.clear();
@@ -666,6 +697,48 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     rep.raw_fast_json.append(out);
     if !parse_fast_audit_json(out, rep) {
         return fail_audit(rep, "failed parsing --audit-json output");
+    }
+
+    // 1b. Stage 47B (`CP-168a`): Wire already-shipped Z3 `prove_spec` (`tautologies`/`subsumed`/`init_unsat_core`).
+    if tools.tla2goose.len > 0 && tools.goose.len > 0 {
+        let z3_tmo = if opts.timeout_ms > 0 && opts.timeout_ms < 5000 { opts.timeout_ms } else { 5000 };
+        var zlibs: (const u8[:])[>..] = [];
+        for lb in opts.libs { zlibs.push(lb[..]); }
+        let zrc, zout = prove_spec_libs(t.spec, t.cfg, 2, 8, 1000000, "json", opts.tlc_bin, z3_tmo, zlibs[..]);
+        if (zrc == 0 || zrc == 12) && zout.len > 0 && zout[0] == '{' {
+            var zr = json::reader(zout);
+            var zb: u8[>..] = [];
+            json::each_member(zr) { zk =>
+                if zk == "tautologies" {
+                    json::each_element(zr) {
+                        zb.clear();
+                        let nm = json::read_string(zr, zb);
+                        rep.z3_tautologies += 1;
+                        if rep.z3_detail.len > 0 { rep.z3_detail.append(", "); }
+                        format(rep.z3_detail, "tautology:", nm);
+                    };
+                } else if zk == "subsumed" {
+                    json::each_element(zr) {
+                        var inv_n: u8[>..] = [];
+                        var by_n: u8[>..] = [];
+                        json::each_member(zr) { sk =>
+                            if sk == "inv" { zb.clear(); inv_n.append(json::read_string(zr, zb)); }
+                            else if sk == "by" { zb.clear(); by_n.append(json::read_string(zr, zb)); }
+                            else { json::skip(zr); }
+                        };
+                        rep.z3_subsumed += 1;
+                        if rep.z3_detail.len > 0 { rep.z3_detail.append(", "); }
+                        format(rep.z3_detail, inv_n, "<=", by_n);
+                    };
+                } else if zk == "init_unsat_core" {
+                    var cnt: i64 = 0;
+                    json::each_element(zr) { json::skip(zr); cnt += 1; };
+                    if cnt > 0 { rep.z3_init_unsat += 1; }
+                } else {
+                    json::skip(zr);
+                }
+            };
+        }
     }
 
     // 2. Negative-case `--faults Const=v1,v2` (uses `--override`: 0 temp `.cfg` files!; respects `{...}`/`<<...>>`)
@@ -898,14 +971,17 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
         if rep.vacuous_fairness > brep.vacuous_fairness { rep.regressions += rep.vacuous_fairness - brep.vacuous_fairness; }
         if rep.coi_bloat_vars > brep.coi_bloat_vars { rep.regressions += rep.coi_bloat_vars - brep.coi_bloat_vars; }
         if rep.post_fault_unreached > brep.post_fault_unreached { rep.regressions += rep.post_fault_unreached - brep.post_fault_unreached; }
+        if rep.mutants_survived > brep.mutants_survived { rep.regressions += rep.mutants_survived - brep.mutants_survived; }
+        if rep.z3_tautologies > brep.z3_tautologies { rep.regressions += rep.z3_tautologies - brep.z3_tautologies; }
+        if rep.z3_subsumed > brep.z3_subsumed { rep.regressions += rep.z3_subsumed - brep.z3_subsumed; }
     }
 
     // 7. Tally errors & warnings + evaluate `--fail-on` gate.
-    rep.errors = rep.unreached_sometimes + rep.faults_uncaught + rep.traces_failed;
+    rep.errors = rep.unreached_sometimes + rep.faults_uncaught + rep.traces_failed + rep.z3_init_unsat;
     if rep.unfair_checked && !rep.unfair_failed { rep.errors += 1; }
     rep.warnings = rep.dead_actions + rep.vacuous_warn + rep.must_assign + rep.must_prime
                  + rep.vacuous_fairness + rep.mutants_survived + rep.coi_bloat_vars
-                 + rep.post_fault_unreached;
+                 + rep.post_fault_unreached + rep.z3_tautologies + rep.z3_subsumed;
 
     let eff_fail = if opts.fail_on.len > 0 { opts.fail_on[..] }
                    else if rep.has_base_diff { "regression" }

@@ -106,9 +106,13 @@ inline string ForwardSlashes(string path) {
     return path;
 }
 
-// `dir` absolute, with forward slashes and one trailing slash.
+// `dir` canonicalized & absolute (`CP-162` GI-14 `weakly_canonical`), with forward slashes and one trailing slash.
 inline string PackageDir(const string &dir) {
-    auto abs = ForwardSlashes(AbsolutePath(dir));
+    const string d = dir.empty() ? string(".") : dir;
+    std::error_code ec;
+    auto p = filesystem::absolute(filesystem::path(d), ec);
+    auto wc = ec ? filesystem::path(AbsolutePath(d)) : filesystem::weakly_canonical(p, ec);
+    auto abs = ForwardSlashes(ec ? AbsolutePath(d) : wc.generic_string());
     while (abs.size() > 1 && abs.back() == '/') abs.pop_back();
     return abs + "/";
 }

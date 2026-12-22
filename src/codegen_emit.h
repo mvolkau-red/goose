@@ -1148,11 +1148,12 @@ GOOSE_IMPL void CodeGen::InitGlobalStack(VarDef *d) {
 
 static string HostExportAttr(bool sharedlibrary, const string &sym) {
     if (!sharedlibrary) return "";
-    return cat("#ifdef _WIN32\n__declspec(dllexport)\n#elif defined(__wasm__)\n__attribute__((export_name(\"", sym, "\")))\n#endif\n");
+    return cat("#ifdef _WIN32\n__declspec(dllexport)\n#elif defined(__wasm__)\n__attribute__((export_name(\"", sym,
+               "\")))\n#elif defined(__GNUC__) || defined(__clang__)\n__attribute__((visibility(\"default\")))\n#endif\n");
 }
 
 GOOSE_IMPL void CodeGen::EmitProgramInit() {
-    Append(data, DataLinkage(), "int gs_program_initialized;\n");
+    Append(data, DataLinkage(), "volatile int gs_program_initialized;\n");
     // What an export's wrapper admits a call on (§7.11): 0 on a thread other
     // than the one the program started on, 1 there while no Goose code runs,
     // 2 while Goose code runs on the thread. Only 1 does: the export enters
@@ -1165,6 +1166,7 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     // The worker thunks follow, each opening its program's block.
     BoundStacks();
     auto mainstacks = ProgramStacks(MainRoots(), true);
+    mainstacks_count = mainstacks;
     auto mainsf = ast.MainFunction();
     CheckStackLimit("the main program", mainstacks, mainsf ? mainsf->line : Line {});
     int64_t workerregions = 0;
@@ -1196,7 +1198,7 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     Append(code, "    gs_entry_state = 2;\n    gs_gl = &gs_globals_main;\n    gs_init_globals(1);\n");
     if (IsWasmTarget() && mainstacks > 0)
         Append(code, "    gs_wasm_promote_tail(GS(0));\n");
-    Append(code, "    gs_program_initialized = 1;\n}\n\n");
+    Append(code, "#ifndef GS_HOSTED_LIB\n    gs_program_initialized = 1;\n#endif\n}\n\n");
     // A C host starts the program here: its globals, then fn main() if there
     // is one, which may call the exports and can hold the host's own setup.
     // It ends the program with goose_exit, which gives back what the start
@@ -1204,26 +1206,68 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
     // faults), so that goose_init can start a program in the process again:
     // this one, or another build of it that a host reloads.
     if (library) {
-        Append(code, HostExportAttr(sharedlibrary, "goose_init"), "void goose_init(int argc, char **argv) {\n"
+        auto Sym = [&](const string &s) { return symbol_prefix.empty() ? s : cat(symbol_prefix, s); };
+        auto s_init = Sym("goose_init");
+        auto s_attach = Sym("goose_thread_attach");
+        auto s_detach = Sym("goose_thread_detach");
+        auto s_exit = Sym("goose_exit");
+        auto s_lerr = Sym("goose_last_error");
+        auto s_cerr = Sym("goose_clear_error");
+        Append(code, HostExportAttr(sharedlibrary, s_detach), "void ", s_detach, "(void);\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_init), "void ", s_init, "(int argc, char **argv) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_lock();\n"
+                     "    if (!gs_program_initialized) {\n"
+                     "        gs_program_init(argc, argv);\n"
+                     "        gs_hosted_reg_detach(", s_detach, ");\n",
+                     MainCall(),
+                     "        gs_entry_state = 1;\n"
+                     "        gs_program_initialized = 1;\n"
+                     "    }\n"
+                     "    gs_hosted_init_unlock();\n"
+                     "#else\n"
                      "    if (gs_program_initialized) return;\n"
                      "    gs_program_init(argc, argv);\n",
-                     MainCall(), "    gs_entry_state = 1;\n}\n\n");
-        Append(code, HostExportAttr(sharedlibrary, "goose_thread_attach"), "void goose_thread_attach(void) {\n"
+                     MainCall(),
+                     "    gs_entry_state = 1;\n"
+                     "#endif\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_attach), "void ", s_attach, "(void) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_lock();\n"
+                     "    if (!gs_program_initialized) {\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "        gs_panic(\"goose_init must be called before goose_thread_attach\");\n"
+                     "    }\n"
+                     "    if (gs_entry_state != 0) { gs_hosted_init_unlock(); return; }\n"
+                     "#else\n"
                      "    if (!gs_program_initialized)\n"
                      "        gs_panic(\"goose_init must be called before goose_thread_attach\");\n"
                      "    if (gs_entry_state != 0) return;\n"
+                     "#endif\n"
                      "    gs_thread_attach_rt(", mainstacks + globalregions, ");\n"
                      "    gs_stack_block(", mainstacks, ");\n"
                      "    gs_gl = gs_aligned_calloc_n(sizeof(gs_globals_t), GS_ALIGNOF(gs_globals_t));\n"
-                     "    if (!gs_gl) gs_panic(\"out of memory allocating thread globals\");\n"
+                     "    if (!gs_gl) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
+                     "        gs_panic(\"out of memory allocating thread globals\");\n"
+                     "    }\n"
                      "    gs_is_attached = 1;\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_mark_thread();\n"
+                     "    gs_hosted_init_unlock();\n"
+                     "#endif\n"
                      "    gs_entry_state = 2;\n"
                      "    gs_init_globals(0);\n"
                      "    gs_entry_state = 1;\n}\n\n");
-        Append(code, HostExportAttr(sharedlibrary, "goose_thread_detach"), "void goose_thread_detach(void) {\n"
+        Append(code, HostExportAttr(sharedlibrary, s_detach), "void ", s_detach, "(void) {\n"
                      "    if (!gs_is_attached) return;\n"
                      "    if (gs_entry_state == 2)\n"
                      "        gs_panic(\"goose_thread_detach cannot be called re-entrantly from inside Goose code\");\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_unmark_thread();\n"
+                     "#endif\n"
                      "    gs_entry_state = 0;\n"
                      "    gs_is_attached = 0;\n"
                      "    gs_aligned_free(gs_gl);\n"
@@ -1232,19 +1276,52 @@ GOOSE_IMPL void CodeGen::EmitProgramInit() {
                      "    gs_stks = NULL;\n"
                      "    gs_nstks = 0;\n"
                      "    gs_thread_detach_rt();\n}\n\n");
-        Append(code, HostExportAttr(sharedlibrary, "goose_exit"), "void goose_exit(void) {\n"
-                     "    if (!gs_program_initialized) return;\n"
-                     "    if (gs_is_attached)\n"
+        Append(code, HostExportAttr(sharedlibrary, s_lerr), "const char *", s_lerr, "(gs_i64 *out_len) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    int64_t n = 0;\n"
+                     "    const char *p = gs_last_error_get(&n);\n"
+                     "    if (out_len) *out_len = (gs_i64)n;\n"
+                     "    return p;\n"
+                     "#else\n"
+                     "    if (out_len) *out_len = 0;\n"
+                     "    return NULL;\n"
+                     "#endif\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_cerr), "void ", s_cerr, "(void) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_last_error_clear();\n"
+                     "#endif\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_exit), "void ", s_exit, "(void) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_lock();\n"
+                     "#endif\n"
+                     "    if (!gs_program_initialized) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
+                     "        return;\n"
+                     "    }\n"
+                     "    if (gs_is_attached) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
                      "        gs_panic(\"goose_exit must be called on goose_init's thread, not an attached foreign thread\");\n"
-                     "    if (gs_entry_state != 1)\n"
+                     "    }\n"
+                     "    if (gs_entry_state != 1) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
                      "        gs_panic(\"goose_exit must be called on goose_init's thread while no Goose code is running\");\n"
+                     "    }\n"
                      "    gs_entry_state = 0;\n"
                      "    gs_rt_stop();\n"
                      "    gs_aligned_free(gs_stks);\n"
                      "    gs_stks = NULL;\n"
                      "    gs_nstks = 0;\n");
         for (auto &q : qnames) Append(code, "    gs_qfree(&", q, ");\n");
-        Append(code, "    gs_program_initialized = 0;\n}\n\n");
+        Append(code, "    gs_program_initialized = 0;\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_unlock();\n"
+                     "#endif\n}\n\n");
     }
 }
 
@@ -1267,16 +1344,28 @@ GOOSE_IMPL void CodeGen::EmitExports() {
             Fail(sf->line, cat("export fn ", sf->name, " has no emitted specialization"));
         auto sp = sf->specs[0];
         auto &si = sinfo[sp];
+        auto Sym = [&](const string &s) { return symbol_prefix.empty() ? s : cat(symbol_prefix, s); };
+        auto esym = Sym(sf->cname);
         auto returnslice = !sp->rets.empty() && sp->rets[0]->kind == TY_SLICE;
-        string params, args;
+        string params, args, flat_prelude;
         vector<string> argv;
         for (size_t i = 0; i < sp->argtypes.size(); i++) {
             auto arg = Unique(cat("gs_export_arg", i));
-            Append(params, params.empty() ? "" : ", ", CT(sp->argtypes[i]), " ", arg);
+            auto at = sp->argtypes[i];
+            if (flat_c_abi && at->kind == TY_SLICE) {
+                auto elem = IsBytesT(at->sub) ? string("uint8_t") : CT(at->sub);
+                auto cqual = (at->cq || (at->sub && at->sub->cq)) ? "const " : "";
+                Append(params, params.empty() ? "" : ", ", cqual, elem, " *", arg, "_ptr, gs_i64 ", arg, "_len");
+                Append(flat_prelude, "    if (", arg, "_len < 0) gs_panic(\"negative slice length\");\n",
+                       "    if (", arg, "_len > 0 && !", arg, "_ptr) gs_panic(\"null slice pointer with positive length\");\n",
+                       "    ", CT(at), " ", arg, " = { (", elem, " *)", arg, "_ptr, ", arg, "_len };\n");
+            } else {
+                Append(params, params.empty() ? "" : ", ", CT(at), " ", arg);
+            }
             // The host passes by C value; a parameter the callee takes by
             // pointer gets the wrapper's own copy (PtrAbi).
-            if (PtrAbi(sp->argtypes[i])) argv.push_back(cat("&", arg));
-            else PushArg(argv, sp->argtypes[i], IsPoolParam(sp, i), arg);
+            if (PtrAbi(at)) argv.push_back(cat("&", arg));
+            else PushArg(argv, at, IsPoolParam(sp, i), arg);
         }
         // A result the callee writes through an out-pointer lands in a local
         // the wrapper returns by C value.
@@ -1291,7 +1380,7 @@ GOOSE_IMPL void CodeGen::EmitExports() {
         if (si.needssp) args += "0";
         auto ret = sp->rets.empty() ? string("void")
                    : returnslice ? string("const uint8_t *") : CT(sp->rets[0]);
-        Append(exportprotos, ret, " ", sf->cname, "(", params, ");\n");
+        Append(exportprotos, ret, " ", esym, "(", params, ");\n");
         if (!refusal) {
             refusal = true;
             Append(code, "static GS_NORETURN void gs_export_refused(const char *reentered) {\n"
@@ -1303,32 +1392,81 @@ GOOSE_IMPL void CodeGen::EmitExports() {
                          "    gs_panic(reentered);\n"
                          "}\n\n");
         }
-        auto fn_export = HostExportAttr(sharedlibrary, sf->cname);
-        Append(code, fn_export, ret, " ", sf->cname, "(", params, ") {\n"
-                     "    if (gs_entry_state != 1)\n"
+        bool is_checkfree = checkfree_exports && checkfree_exports->count(sp) > 0 && !si.needssp && flat_prelude.empty() && !returnslice;
+        auto fn_export = HostExportAttr(sharedlibrary, esym);
+        auto zero_ret = [&]() -> string {
+            if (returnslice) return cat("if (", outlen, ") *", outlen, " = 0; return NULL;");
+            if (sp->rets.empty()) return "return;";
+            return cat("{ ", ret, " gs_zero_ret; memset(&gs_zero_ret, 0, sizeof(gs_zero_ret)); return gs_zero_ret; }");
+        };
+        Append(code, fn_export, ret, " ", esym, "(", params, ") {\n");
+        if (library) {
+            Append(code, "#ifdef GS_HOSTED_LIB\n"
+                         "    if (GS_UNLIKELY(gs_entry_state == 0 && gs_program_initialized)) ", Sym("goose_thread_attach"), "();\n"
+                         "#endif\n");
+        }
+        Append(code, "    if (gs_entry_state != 1)\n"
                      "        gs_export_refused(\"export fn ", sf->name, " was called by C that "
                      "Goose code called, before it returned; only a C host may call an export, "
                      "between its calls into Goose\");\n"
                      "    gs_entry_state = 2;\n");
+        if (is_checkfree) {
+            Append(code, "    /* Axiom A3 checkfree: GS_HOSTED_LIB setjmp elided (0 ns overhead). */\n"
+                         "#ifdef GS_HOSTED_LIB\n"
+                         "    gs_last_error_clear();\n"
+                         "#endif\n");
+        } else if (library) {
+            int64_t ntops = mainstacks_count > 0 ? mainstacks_count : 1;
+            Append(code, "#if defined(GS_HOSTED_LIB) && !defined(__wasi__) && !defined(__wasm__)\n"
+                         "    uint8_t *gs_saved_tops[", ntops, "];\n"
+                         "    int64_t gs_saved_nstks = gs_nstks < ", ntops, " ? gs_nstks : ", ntops, ";\n"
+                         "    for (int64_t gs_si = 0; gs_si < gs_saved_nstks; gs_si++) gs_saved_tops[gs_si] = gs_stks[gs_si].top;\n"
+                         "    gs_contained *gs_outer_c = gs_contain;\n"
+                         "    int64_t gs_saved_ct = gs_tls_state()->ct_depth;\n"
+                         "    int gs_saved_cn = gs_cols_mark();\n"
+                         "    gs_contained gs_ec = { 0 };\n"
+                         "    gs_last_error_clear();\n"
+                         "    if (gs_setjmp(gs_ec.jump)) {\n"
+                         "        gs_contain = gs_outer_c;\n"
+                         "        gs_tls_state()->ct_depth = gs_saved_ct;\n"
+                         "        gs_cols_release(gs_saved_cn);\n"
+                         "        for (int64_t gs_si = 0; gs_si < gs_saved_nstks; gs_si++) gs_stks[gs_si].top = gs_saved_tops[gs_si];\n"
+                         "        gs_last_error_set(gs_ec.msg, gs_ec.len);\n"
+                         "        free(gs_ec.msg);\n"
+                         "        gs_entry_state = 1;\n"
+                         "        ", zero_ret(), "\n"
+                         "    }\n"
+                         "    gs_contain = &gs_ec;\n"
+                         "#endif\n");
+        }
+        Append(code, flat_prelude);
+        auto restore_contain = (!is_checkfree && library)
+            ? string("#if defined(GS_HOSTED_LIB) && !defined(__wasi__) && !defined(__wasm__)\n"
+                     "    gs_contain = gs_outer_c;\n"
+                     "    gs_tls_state()->ct_depth = gs_saved_ct;\n"
+                     "    gs_cols_release(gs_saved_cn);\n"
+                     "#endif\n")
+            : string();
         if (returnslice) {
             auto value = Unique("gs_export_result");
             Append(code, "    if (!", outlen,
                    ") gs_panic(\"exported slice length pointer is null\");\n");
             Append(code, "    ", CT(sp->rets[0]), " ", value, " = ", si.cname, "(", args,
-                   ");\n"
+                   ");\n", restore_contain,
                    "    gs_entry_state = 1;\n"
                    "    *", outlen, " = ", value, ".len;\n"
                    "    return (const uint8_t *)", value, ".data;\n");
         } else if (sp->rets.empty()) {
-            Append(code, "    ", si.cname, "(", args, ");\n    gs_entry_state = 1;\n");
+            Append(code, "    ", si.cname, "(", args, ");\n", restore_contain, "    gs_entry_state = 1;\n");
         } else if (!outres.empty()) {
             Append(code, "    ", CT(sp->rets[0]), " ", outres, ";\n",
-                   "    ", si.cname, "(", args, ");\n",
+                   "    ", si.cname, "(", args, ");\n", restore_contain,
                    "    gs_entry_state = 1;\n"
                    "    return ", outres, ";\n");
         } else {
             auto value = Unique("gs_export_result");
             Append(code, "    ", CT(sp->rets[0]), " ", value, " = ", si.cname, "(", args, ");\n",
+                   restore_contain,
                    "    gs_entry_state = 1;\n"
                    "    return ", value, ";\n");
         }
@@ -1340,7 +1478,8 @@ GOOSE_IMPL string CodeGen::ExportHeader() {
     // The scalar aliases as the runtime defines them (runtime.h), which the
     // exported signatures and the type definitions spell their scalars by;
     // a host's unit that has them already may repeat them.
-    string header = "#pragma once\n#include <stdint.h>\n"
+    string header = "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"
+                    "#ifndef GS_EXPORT_CORE_TYPES\n#define GS_EXPORT_CORE_TYPES 1\n"
                     "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n"
                     "#define GS_ALIGN1 __attribute__((aligned(1)))\n"
                     "#define GS_ALIGN_PRE(n)\n"
@@ -1359,14 +1498,18 @@ GOOSE_IMPL string CodeGen::ExportHeader() {
                     "typedef float gs_f32 GS_ALIGN1;\n"
                     "typedef double gs_f64 GS_ALIGN1;\n"
                     "typedef struct gs_stack gs_stack;\n"
+                    "#endif\n"
                     "#pragma pack(push, 1)\n";
     header += tdecls;
     header += "#pragma pack(pop)\n\n";
+    auto Sym = [&](const string &s) { return symbol_prefix.empty() ? s : cat(symbol_prefix, s); };
     header += "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
-              "void goose_init(int argc, char **argv);\n"
-              "void goose_thread_attach(void);\n"
-              "void goose_thread_detach(void);\n"
-              "void goose_exit(void);\n";
+              "void " + Sym("goose_init") + "(int argc, char **argv);\n"
+              "void " + Sym("goose_thread_attach") + "(void);\n"
+              "void " + Sym("goose_thread_detach") + "(void);\n"
+              "const char *" + Sym("goose_last_error") + "(gs_i64 *out_len);\n"
+              "void " + Sym("goose_clear_error") + "(void);\n"
+              "void " + Sym("goose_exit") + "(void);\n";
     header += exportprotos;
     header += "#ifdef __cplusplus\n}\n#endif\n";
     return header;

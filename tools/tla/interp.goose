@@ -29,6 +29,9 @@ var ip_props: IProbProp[>..] = [];
 var il_labels: u8[>..] = [];
 
 // ---------------------------------------------------------------- evaluation
+const MAX_EVAL_DEPTH: i64 = 1024;
+var eval_depth: i64 = 0;
+
 struct EnvE { name: i64, val: i64, up: i64 }
 var envs: EnvE[>..<] = [];
 
@@ -328,12 +331,21 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             return eval_primed(t, e2);
         },
         N_SUBST => { return eval(nd.a, -1); },
-        N_DEF => { return eval(defs[nd.a].body, -1); },
+        N_DEF => {
+            if eval_depth >= MAX_EVAL_DEPTH { fail(ln, "recursion depth exceeded (1024)"); }
+            eval_depth += 1;
+            let v = eval(defs[nd.a].body, -1);
+            eval_depth -= 1;
+            return v;
+        },
         N_APPLY => {
+            if eval_depth >= MAX_EVAL_DEPTH { fail(ln, "recursion depth exceeded (1024)"); }
             let d = defs[nd.a];
             var e: i64 = -1;
             for i in 0..d.np { e = bind(params[d.p0 + i], eval(kid(n, i), env), e); }
+            eval_depth += 1;
             let v = eval(d.body, e);
+            eval_depth -= 1;
             envs.resize(envs.len - d.np);
             return v;
         },

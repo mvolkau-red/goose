@@ -448,22 +448,22 @@ fn stream_finish(ss: StreamSearch&, path: const u8[:], opts: GrepOpts,
 
 // Streams `.zst` and `.gz` in L2-hot 128 KiB blocks (zero 20 MB DRAM materialization, instant `-l`/`-m` exit!).
 fn try_search_compressed(path: const u8[:], fbuf: const u8[:], opts: GrepOpts,
-                         re: regex::Regex&, needle: const u8[:], dbuf: u8[>..]&,
-                         out: u8[>..]&) -> i64, bool {
+                         re: regex::Regex&, needle: const u8[:],
+                         zdec: zstd::ZstdDec&, gdec: gzip::GzipDec&,
+                         dbuf: u8[>..]&, out: u8[>..]&) -> i64, bool {
     if opts.max_count == 0 { return 0, true; }
     if fbuf.len >= 4 && zstd::is_zstd(fbuf) {
         let out_start = out.len;
-        var dec = zstd::ZstdDec { .. };
-        zstd::zstd_dec_init(dec, MAX_DECOMP_BYTES);
+        zstd::zstd_dec_init(zdec, MAX_DECOMP_BYTES);
         var ss = StreamSearch { .. };
         loop {
-            let s, e, st = zstd::zstd_dec_next(dec, fbuf);
+            let s, e, st = zstd::zstd_dec_next(zdec, fbuf);
             if st < 0 {
                 out.resize(out_start, 0);
                 return 0, false;
             }
             if st == 1 {
-                if !stream_feed(ss, path, dec.win[s..e], opts, re, needle, out) {
+                if !stream_feed(ss, path, zdec.win[s..e], opts, re, needle, out) {
                     if ss.is_bin { out.resize(out_start, 0); return 0, true; }
                     return stream_finish(ss, path, opts, re, needle, out), true;
                 }
@@ -475,17 +475,16 @@ fn try_search_compressed(path: const u8[:], fbuf: const u8[:], opts: GrepOpts,
     }
     if fbuf.len >= 18 && fbuf[0] == 0x1F && fbuf[1] == 0x8B && fbuf[2] == 8 {
         let out_start = out.len;
-        var dec = gzip::GzipDec { .. };
-        if !gzip::gzip_dec_init(dec, fbuf, MAX_DECOMP_BYTES) { return 0, false; }
+        if !gzip::gzip_dec_init(gdec, fbuf, MAX_DECOMP_BYTES) { return 0, false; }
         var ss = StreamSearch { .. };
         loop {
-            let s, e, st = gzip::gzip_dec_next(dec, fbuf);
+            let s, e, st = gzip::gzip_dec_next(gdec, fbuf);
             if st < 0 {
                 out.resize(out_start, 0);
                 return 0, false;
             }
             if st == 1 {
-                if !stream_feed(ss, path, dec.buf[s..e], opts, re, needle, out) {
+                if !stream_feed(ss, path, gdec.buf[s..e], opts, re, needle, out) {
                     if ss.is_bin { out.resize(out_start, 0); return 0, true; }
                     return stream_finish(ss, path, opts, re, needle, out), true;
                 }
@@ -501,23 +500,28 @@ fn try_search_compressed(path: const u8[:], fbuf: const u8[:], opts: GrepOpts,
     return 0, false;
 }
 
-fn process_file_at(path: const u8[:], parent_fd: i64, name: const u8[:],
+fn process_file_at<Z, G>(path: const u8[:], parent_fd: i64, name: const u8[:],
                    opts: GrepOpts, re: regex::Regex&, needle: const u8[:],
-                   fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&) -> i64 {
+                   zdec: Z&, gdec: G&,
+                   fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&,
+                   allow_mmap: bool = false) -> i64 {
     if opts.list_files {
         emit_file_only(out, opts, path);
         return 1;
     }
-    // CP-152: Zero-copy `mmap_open_shared` fast path for large uncompressed regular files (`>= 64 KiB`).
-    if !opts.search_zip && parent_fd < 0 {
-        let fi, ok_st = stat(path);
-        if ok_st && fi.is_file && fi.size >= 65536 {
-            let sp, ok_mm = mmap_open_shared(path);
-            defer shared_release<u8>(sp);
-            if ok_mm {
-                let mv = shared_view<u8>(sp);
-                if mv.len >= 65536 {
-                    return search_buffer(path, mv, opts, re, needle, out);
+    // CP-169a: Gate zero-copy `mmap_open_shared` strictly to explicit single CLI files (`>= 4 MiB`)
+    // so multi-threaded directory scans avoid per-file `stat()`, `mmap_lock`, & TLB shootdowns.
+    #if !same<Z, zstd::ZstdDec> {
+        if allow_mmap && parent_fd < 0 {
+            let fi, ok_st = stat(path);
+            if ok_st && fi.is_file && fi.size >= 4194304 {
+                let sp, ok_mm = mmap_open_shared(path);
+                defer shared_release<u8>(sp);
+                if ok_mm {
+                    let mv = shared_view<u8>(sp);
+                    if mv.len >= 4194304 {
+                        return search_buffer(path, mv, opts, re, needle, out);
+                    }
                 }
             }
         }
@@ -529,16 +533,18 @@ fn process_file_at(path: const u8[:], parent_fd: i64, name: const u8[:],
         read_file(path, fbuf)
     };
     if !ok_rd { return 0; }
-    if opts.search_zip {
-        let hits, ok = try_search_compressed(path, fbuf[..], opts, re, needle, dbuf, out);
+    #if same<Z, zstd::ZstdDec> {
+        let hits, ok = try_search_compressed(path, fbuf[..], opts, re, needle, zdec, gdec, dbuf, out);
         if ok { return hits; }
     }
     return search_buffer(path, fbuf[..], opts, re, needle, out);
 }
 
-fn process_file(path: const u8[:], opts: GrepOpts, re: regex::Regex&, needle: const u8[:],
-                fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&) -> i64 {
-    return process_file_at(path, -1, "", opts, re, needle, fbuf, dbuf, out);
+fn process_file<Z, G>(path: const u8[:], opts: GrepOpts, re: regex::Regex&, needle: const u8[:],
+                zdec: Z&, gdec: G&,
+                fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&,
+                allow_mmap: bool = false) -> i64 {
+    return process_file_at(path, -1, "", opts, re, needle, zdec, gdec, fbuf, dbuf, out, allow_mmap);
 }
 
 // Checks only pattern instructions (excluding the 2-inst unanchored `(?s:.)*?` tail appended by regex::build).
@@ -579,10 +585,11 @@ fn compile_grep_pattern(pat: const u8[:], opts: GrepOpts, err: u8[>..]&) -> rege
     return re, needle, true;
 }
 
-fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
+fn walk_and_search_dir<Z, G>(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                        base_gi: const fs::GitIgnore&, gf: const GlobFilter&, opts: GrepOpts,
-                       re:      regex::Regex&, needle: const u8[:], fbuf: u8[>..]&, dbuf: u8[>..]&,
-                       out: u8[>..]&) -> i64 {
+                       re:      regex::Regex&, needle: const u8[:],
+                       zdec: Z&, gdec: G&,
+                       fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&) -> i64 {
     let wopts = fs::WalkOpts {
         respect_gitignore: !opts.no_ignore,
         include_hidden:    opts.hidden,
@@ -705,7 +712,7 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
                 }
             } else if kind == 'f' {
                 if glob_accepts(gf, child_r[..], name) {
-                    total_hits += process_file_at(child_f[..], cur_fd, name, opts, re, needle, fbuf, dbuf, out);
+                    total_hits += process_file_at(child_f[..], cur_fd, name, opts, re, needle, zdec, gdec, fbuf, dbuf, out);
                 }
             }
         }
@@ -724,6 +731,62 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
 }
 
 #if TARGET_OS != "wasi" {
+    fn grep_worker_loop<Z, G>(wid: i64, reply_to: i64, opts: GrepOpts, ok_re: bool,
+                              re: regex::Regex&, needle: const u8[:],
+                              gi: const fs::GitIgnore&, gf: const GlobFilter&,
+                              zdec: Z&, gdec: G&) {
+        var fbuf: u8[>..] = [];
+        var dbuf: u8[>..] = [];
+        var out:  u8[>..] = [];
+        loop {
+            let sm = mget<GrepSeedMsg>();
+            if sm.done { break; }
+            out.clear();
+            var hits: i64 = 0;
+            if ok_re {
+                let sp = sm.payload[..];
+                if sm.kind == 'b' {
+                    var p0: i64 = 0;
+                    while p0 < sp.len {
+                        let z = find_byte(sp[p0..], 0);
+                        let end = if z >= 0 { p0 + z } else { sp.len };
+                        if end > p0 {
+                            hits += process_file(sp[p0..end], opts, re, needle, zdec, gdec, fbuf, dbuf, out);
+                        }
+                        p0 = if z >= 0 { end + 1 } else { sp.len };
+                    }
+                } else {
+                    let z = find_byte(sp, 0);
+                    let full = if z >= 0 { sp[..z] } else { sp };
+                    let rel = if z >= 0 && z + 1 <= sp.len { sp[z + 1..] } else { "" };
+                    if sm.kind == 'f' {
+                        hits = process_file(full, opts, re, needle, zdec, gdec, fbuf, dbuf, out);
+                    } else {
+                        hits = walk_and_search_dir(full, rel, sm.depth, gi, gf, opts, re, needle,
+                                                   zdec, gdec, fbuf, dbuf, out);
+                    }
+                }
+            }
+            let _ = mput(reply_to, GrepOutMsg { wid: wid, matches: hits, out: copy(out) });
+        }
+    }
+
+    fn grep_worker_zip(wid: i64, reply_to: i64, opts: GrepOpts, ok_re: bool,
+                       re: regex::Regex&, needle: const u8[:],
+                       gi: const fs::GitIgnore&, gf: const GlobFilter&) {
+        var zdec = zstd::ZstdDec { .. };
+        var gdec = gzip::GzipDec { .. };
+        grep_worker_loop(wid, reply_to, opts, ok_re, re, needle, gi, gf, zdec, gdec);
+    }
+
+    fn grep_worker_plain(wid: i64, reply_to: i64, opts: GrepOpts, ok_re: bool,
+                         re: regex::Regex&, needle: const u8[:],
+                         gi: const fs::GitIgnore&, gf: const GlobFilter&) {
+        var dz: u8 = 0;
+        var dg: u8 = 0;
+        grep_worker_loop(wid, reply_to, opts, ok_re, re, needle, gi, gf, dz, dg);
+    }
+
     thread_fn grep_worker(reply_to: i64) {
         let init = mget<GrepInitMsg>();
         let wid = init.wid;
@@ -762,39 +825,10 @@ fn walk_and_search_dir(root_full: const u8[:], root_rel: const u8[:], start_dept
         var gi = fs::GitIgnore { .. };
         fs::unpack_gitignore(p, off, gi);
 
-        var fbuf: u8[>..] = [];
-        var dbuf: u8[>..] = [];
-        var out:  u8[>..] = [];
-        loop {
-            let sm = mget<GrepSeedMsg>();
-            if sm.done { break; }
-            out.clear();
-            var hits: i64 = 0;
-            if ok_re {
-                let sp = sm.payload[..];
-                if sm.kind == 'b' {
-                    var p0: i64 = 0;
-                    while p0 < sp.len {
-                        let z = find_byte(sp[p0..], 0);
-                        let end = if z >= 0 { p0 + z } else { sp.len };
-                        if end > p0 {
-                            hits += process_file(sp[p0..end], opts, re, needle[..], fbuf, dbuf, out);
-                        }
-                        p0 = if z >= 0 { end + 1 } else { sp.len };
-                    }
-                } else {
-                    let z = find_byte(sp, 0);
-                    let full = if z >= 0 { sp[..z] } else { sp };
-                    let rel = if z >= 0 && z + 1 <= sp.len { sp[z + 1..] } else { "" };
-                    if sm.kind == 'f' {
-                        hits = process_file(full, opts, re, needle[..], fbuf, dbuf, out);
-                    } else {
-                        hits = walk_and_search_dir(full, rel, sm.depth, gi, gf, opts, re, needle[..],
-                                                   fbuf, dbuf, out);
-                    }
-                }
-            }
-            let _ = mput(reply_to, GrepOutMsg { wid: wid, matches: hits, out: copy(out) });
+        if opts.search_zip {
+            grep_worker_zip(wid, reply_to, opts, ok_re, re, needle[..], gi, gf);
+        } else {
+            grep_worker_plain(wid, reply_to, opts, ok_re, re, needle[..], gi, gf);
         }
     }
 }
@@ -897,8 +931,8 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
     let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 8) };
     var nw = if hw > 1 { hw } else { 1 };
 
-    // Expand one level if top-level dir has fewer seeds than `nw * 4` so pull work-stealing stays balanced.
-    if nw > 1 && seeds.len / 4 < nw && (opts.max_depth < 0 || opts.max_depth > 2) {
+    // Expand one level only when top-level dir has fewer seeds than `nw * 2` (preserves `parent_fd` `openat`).
+    if nw > 1 && seeds.len < nw * 2 && (opts.max_depth < 0 || opts.max_depth > 2) {
         var expanded: SeedItem[>..] = [];
         var sub_raw:  u8[>..]       = [];
         for i in 0..seeds.len {
@@ -943,8 +977,8 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             fs::pack_gitignore(hdr, root_gi);
 
             // Pack next seed (batching up to `file_batch` consecutive flat `'f'` seeds into one `'b'`
-            // message to eliminate per-file mailbox ping-pong on wide flat directories).
-            let file_batch = max(1, min(32, seeds.len / (nw * 4)));
+            // message to eliminate per-file mailbox ping-pong on wide flat directories without starving small dirs).
+            let file_batch = max(1, min(32, seeds.len / (nw * 2)));
             var next_seed: i64 = 0;
 
             // Spawn `nw` pull work-stealing workers; main streams stdout & dispatches next unclaimed seed/batch!
@@ -984,15 +1018,33 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
     var dbuf:  u8[>..] = [];
     var out:   u8[>..] = [];
     var total: i64     = 0;
-    for i in 0..seeds.len {
-        let s = seeds[i];
-        let full = seed_text[s.full_off..s.full_off + s.full_len];
-        let rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
-        if s.kind == 'f' {
-            total += process_file(full, opts, re, needle, fbuf, dbuf, out);
-        } else {
-            total += walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
-                                         fbuf, dbuf, out);
+    if opts.search_zip {
+        var zdec = zstd::ZstdDec { .. };
+        var gdec = gzip::GzipDec { .. };
+        for i in 0..seeds.len {
+            let s = seeds[i];
+            let full = seed_text[s.full_off..s.full_off + s.full_len];
+            let rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
+            if s.kind == 'f' {
+                total += process_file(full, opts, re, needle, zdec, gdec, fbuf, dbuf, out);
+            } else {
+                total += walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
+                                             zdec, gdec, fbuf, dbuf, out);
+            }
+        }
+    } else {
+        var dz: u8 = 0;
+        var dg: u8 = 0;
+        for i in 0..seeds.len {
+            let s = seeds[i];
+            let full = seed_text[s.full_off..s.full_off + s.full_len];
+            let rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
+            if s.kind == 'f' {
+                total += process_file(full, opts, re, needle, dz, dg, fbuf, dbuf, out);
+            } else {
+                total += walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
+                                             dz, dg, fbuf, dbuf, out);
+            }
         }
     }
     if out.len > 0 { write_stdout(out[..]); }
@@ -1023,6 +1075,40 @@ fn print_help() {
     write_stdout("  -., --hidden              Search hidden files and directories\n");
     write_stdout("  -u, --no-ignore           Do not respect .gitignore files\n");
     write_stdout("      --json                Emit structured NDJSON agent output\n");
+}
+
+fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: GrepOpts,
+                       gf: const GlobFilter&, re: regex::Regex&, needle: const u8[:],
+                       zdec: Z&, gdec: G&) -> i64, bool {
+    var total:   i64     = 0;
+    var had_err: bool    = false;
+    var fbuf:    u8[>..] = [];
+    var dbuf:    u8[>..] = [];
+    var out:     u8[>..] = [];
+    for p in paths {
+        if p == "-" {
+            fbuf.clear();
+            read_stdin(fbuf);
+            out.clear();
+            #if same<Z, zstd::ZstdDec> {
+                let hits, ok = try_search_compressed("<stdin>", fbuf[..], opts, re, needle, zdec, gdec, dbuf, out);
+                if ok { total += hits; } else { total += search_buffer("<stdin>", fbuf[..], opts, re, needle, out); }
+            } else {
+                total += search_buffer("<stdin>", fbuf[..], opts, re, needle, out);
+            }
+            if out.len > 0 { write_stdout(out[..]); }
+        } else if is_dir(p) {
+            total += search_dir_parallel(p, pat, opts, gf, re, needle);
+        } else if file_exists(p) {
+            out.clear();
+            total += process_file(p, opts, re, needle, zdec, gdec, fbuf, dbuf, out, true);
+            if out.len > 0 { write_stdout(out[..]); }
+        } else {
+            write_stderr(str("ggrep: ", p, ": No such file or directory\n")[..]);
+            had_err = true;
+        }
+    }
+    return total, had_err;
 }
 
 fn main() {
@@ -1174,34 +1260,16 @@ fn main() {
     for p in paths { if p != "-" && is_dir(p) { any_dir = true; } }
     opts.show_filename = opts.with_filename || (!opts.no_filename && (paths.len > 1 || any_dir));
 
-    var total:   i64     = 0;
-    var had_err: bool    = false;
-    var fbuf:    u8[>..] = [];
-    var dbuf:    u8[>..] = [];
-    var out:     u8[>..] = [];
-
-    for p in paths {
-        if p == "-" {
-            fbuf.clear();
-            read_stdin(fbuf);
-            out.clear();
-            if opts.search_zip {
-                let hits, ok = try_search_compressed("<stdin>", fbuf[..], opts, re, needle[..], dbuf, out);
-                if ok { total += hits; } else { total += search_buffer("<stdin>", fbuf[..], opts, re, needle[..], out); }
-            } else {
-                total += search_buffer("<stdin>", fbuf[..], opts, re, needle[..], out);
-            }
-            if out.len > 0 { write_stdout(out[..]); }
-        } else if is_dir(p) {
-            total += search_dir_parallel(p, pat[..], opts, gf, re, needle[..]);
-        } else if file_exists(p) {
-            out.clear();
-            total += process_file(p, opts, re, needle[..], fbuf, dbuf, out);
-            if out.len > 0 { write_stdout(out[..]); }
-        } else {
-            write_stderr(str("ggrep: ", p, ": No such file or directory\n")[..]);
-            had_err = true;
-        }
+    var total:   i64  = 0;
+    var had_err: bool = false;
+    if opts.search_zip {
+        var zdec = zstd::ZstdDec { .. };
+        var gdec = gzip::GzipDec { .. };
+        total, had_err = run_cli_paths(paths[..], pat[..], opts, gf, re, needle[..], zdec, gdec);
+    } else {
+        var dz: u8 = 0;
+        var dg: u8 = 0;
+        total, had_err = run_cli_paths(paths[..], pat[..], opts, gf, re, needle[..], dz, dg);
     }
     if had_err { exit(2); }
     exit(if total > 0 || opts.list_files { 0 } else { 1 });

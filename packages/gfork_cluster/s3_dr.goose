@@ -13,6 +13,7 @@ import os;
 import sim;
 import time;
 import binary;
+import csr;
 import blake3;
 import bits;
 import ilp;
@@ -613,13 +614,24 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
     return false;
 }
 
-// Deterministic per-microbatch AEAD subkey derived solely from `(master_key, tenant, epoch, last_lsn, first_lsn)`
-// so encrypted WAL microbatches are symmetrically decryptable without out-of-band plaintext digests!
-fn derive_wal_batch_subkey(cfg: const AeadCfg&, aad: const u8[32]&) -> u8[32] {
-    var mat: u8[64] = [0; 64];
+// Deterministic per-microbatch AEAD AAD & subkey binding `(tenant, epoch, last_lsn, first_lsn, blake3(branch))`
+// so cross-branch WAL ciphertext substitution is cryptographically rejected!
+fn build_wal_batch_aad(cfg: const AeadCfg&, branch: const u8[:],
+                       first_lsn: u64, last_lsn: u64, aad_out: u8[64]&) {
+    var base32: u8[32] = [0; 32];
+    build_chunk_aad(cfg.tenant_id, cfg.epoch, last_lsn, first_lsn, base32);
+    let br_h = blake3::hash(branch);
+    for i in 0..32 {
+        aad_out[i] = base32[i];
+        aad_out[32 + i] = br_h[i];
+    }
+}
+
+fn derive_wal_batch_subkey(cfg: const AeadCfg&, aad64: const u8[64]&) -> u8[32] {
+    var mat: u8[96] = [0; 96];
     for i in 0..32 { mat[i] = cfg.key32[i]; }
-    for i in 0..32 { mat[32 + i] = aad[i]; }
-    let subkey = blake3::derive_key("gfork.s3dr.wal.v1", mat[..]);
+    for i in 0..64 { mat[32 + i] = aad64[i]; }
+    let subkey = blake3::derive_key("gfork.s3dr.wal.v2", mat[..]);
     secure_zero(mat[..]);
     return subkey;
 }
@@ -633,11 +645,11 @@ fn upload_wal_microbatch<C>(core: gfork_core::GforkCore&, store: C&, aead: const
     format(wkey, "wal/", branch, "/", first_lsn, "_", last_lsn, ".wal");
     var payload: u8[>..] = [];
     if aead.enabled {
-        var aad: u8[32] = [0; 32];
-        build_chunk_aad(aead.tenant_id, aead.epoch, last_lsn, first_lsn, aad);
-        var subkey = derive_wal_batch_subkey(aead, aad);
+        var aad64: u8[64] = [0; 64];
+        build_wal_batch_aad(aead, branch, first_lsn, last_lsn, aad64);
+        var subkey = derive_wal_batch_subkey(aead, aad64);
         let nonce: u8[12] = [0; 12];
-        let ok_s = tls_crypto::aead_seal(subkey[..], nonce[..], aad[..], raw_frames, payload);
+        let ok_s = tls_crypto::aead_seal(subkey[..], nonce[..], aad64[..], raw_frames, payload);
         secure_zero(subkey[..]);
         if !ok_s { return false; }
     } else {
@@ -648,7 +660,7 @@ fn upload_wal_microbatch<C>(core: gfork_core::GforkCore&, store: C&, aead: const
     return true;
 }
 
-// Symmetric WAL micro-batch downloader/verifier (decrypts & authenticates AEAD AAD when `aead.enabled`).
+// Symmetric WAL micro-batch downloader/verifier (decrypts & authenticates branch-bound AEAD AAD when `aead.enabled`).
 fn download_wal_microbatch<C>(store: C&, aead: const AeadCfg&, branch: const u8[:],
                               first_lsn: u64, last_lsn: u64, out_frames: u8[>..]&) -> bool {
     out_frames.clear();
@@ -660,11 +672,11 @@ fn download_wal_microbatch<C>(store: C&, aead: const AeadCfg&, branch: const u8[
     if !::obj_get(store, wkey[..], raw, et) { return false; }
     if aead.enabled {
         if raw.len < 16 { return false; }
-        var aad: u8[32] = [0; 32];
-        build_chunk_aad(aead.tenant_id, aead.epoch, last_lsn, first_lsn, aad);
-        var subkey = derive_wal_batch_subkey(aead, aad);
+        var aad64: u8[64] = [0; 64];
+        build_wal_batch_aad(aead, branch, first_lsn, last_lsn, aad64);
+        var subkey = derive_wal_batch_subkey(aead, aad64);
         let nonce: u8[12] = [0; 12];
-        let ok_o = tls_crypto::aead_open(subkey[..], nonce[..], aad[..], raw[..], out_frames);
+        let ok_o = tls_crypto::aead_open(subkey[..], nonce[..], aad64[..], raw[..], out_frames);
         secure_zero(subkey[..]);
         return ok_o;
     }
@@ -976,7 +988,8 @@ fn lazy_get<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:], out:
 // ---- `<10 ms` Zero-Copy Copy-on-Write Branching ----
 
 fn branch_from_s3<C, S>(store: C&, signer: const S&, src_branch: const u8[:],
-                        new_branch: const u8[:], now_wall: time::WallSec) -> bool {
+                        new_branch: const u8[:], now_wall: time::WallSec,
+                        aead: AeadCfg = AeadCfg {}) -> bool {
     if !valid_branch_name(src_branch) || !valid_branch_name(new_branch) { return false; }
     var skey: u8[>..] = [];
     manifest_key(src_branch, skey);
@@ -987,6 +1000,7 @@ fn branch_from_s3<C, S>(store: C&, signer: const S&, src_branch: const u8[:],
     if !decode_manifest(raw[..], bm) { return false; }
     if bm.branch[..] != src_branch { return false; }
     if !tls_crypto::verify_bytes(signer, bm.manifest_hash[..], bm.sig) { return false; }
+    if aead.enabled && (bm.tenant_id != aead.tenant_id || bm.epoch != aead.epoch) { return false; }
 
     bm.branch.clear();
     bm.branch.append(new_branch);
@@ -1256,4 +1270,340 @@ fn lazy_get_shared<C>(h: LazyDrHandle&, store: C&, table_id: u8, key: const u8[:
     if tmp.len == 0 { return shared_empty<u8>(), true, true; }
     let pg, fok = build_shared<u8>(tmp.len) { pb => page_write_bytes(pb, 0, tmp[..]) };
     return pg, fok, fok;
+}
+
+// ============================================================================
+// Phase 46 / Stage 46A: Zero-Tax CoW Production Replay Slice Extraction (`s3_dr`)
+// ============================================================================
+
+struct ReplayOp {
+    lsn:      u64 = 0,
+    ts:       u64 = 0,
+    op:       u8  = 0,
+    table_id: u8  = 0,
+    key_idx:  i64 = -1,
+    val_idx:  i64 = -1,
+}
+
+struct ReplayPullStats {
+    wal_batches_fetched: i64  = 0,
+    cold_chunks_fetched: i64  = 0,
+    total_ops:           i64  = 0,
+    branch_created:      bool = false,
+}
+
+pure fn parse_u64_strict(s: const u8[:]) -> u64, bool {
+    if s.len == 0 || s.len > 20 { return 0, false; }
+    if s.len > 1 && s[0] == '0' { return 0, false; }
+    var v: u64 = 0;
+    for b in s {
+        if b < '0' || b > '9' { return 0, false; }
+        let d = (b - '0') as u64;
+        if v > (gfork_core::U64_MAX - d) / 10 { return 0, false; }
+        v = v * 10 + d;
+    }
+    return v, true;
+}
+
+// Strictly parses `"wal/<branch>/<first>_<last>.wal"` (fail-closed on traversal or malformed bounds).
+pure fn parse_wal_batch_key(key: const u8[:], branch: const u8[:]) -> u64, u64, bool {
+    if !valid_branch_name(branch) { return 0, 0, false; }
+    let pfx_len = 4 + branch.len + 1; // "wal/" + branch + "/"
+    if key.len <= pfx_len + 4 { return 0, 0, false; }
+    if key[..4] != "wal/" || key[4..4 + branch.len] != branch || key[4 + branch.len] != '/' {
+        return 0, 0, false;
+    }
+    if key[key.len - 4..] != ".wal" { return 0, 0, false; }
+    let stem = key[pfx_len..key.len - 4];
+    let us = find_byte(stem, '_');
+    if us <= 0 || us + 1 >= stem.len { return 0, 0, false; }
+    let f, ok_f = parse_u64_strict(stem[..us]);
+    let l, ok_l = parse_u64_strict(stem[us + 1..]);
+    if !ok_f || !ok_l || l < f { return 0, 0, false; }
+    return f, l, true;
+}
+
+// Lists ONLY WAL microbatches overlapping `[start_lsn .. end_lsn]`, sorted ascending by `(first_lsn, last_lsn)`.
+fn list_wal_microbatches<C>(store: C&, branch: const u8[:], start_lsn: u64, end_lsn: u64,
+                            out_firsts: u64[>..]&, out_lasts: u64[>..]&) -> i64, bool {
+    out_firsts.clear();
+    out_lasts.clear();
+    if !valid_branch_name(branch) || end_lsn < start_lsn { return 0, false; }
+    var pfx: u8[>..] = [];
+    format(pfx, "wal/", branch, "/");
+    var keys: u8[][>..] = [];
+    if !::obj_list(store, pfx[..], keys) { return 0, false; }
+    for k in keys {
+        let f, l, ok = parse_wal_batch_key(k[..], branch);
+        if !ok { continue; }
+        if l < start_lsn || f > end_lsn { continue; }
+        out_firsts.push(f);
+        out_lasts.push(l);
+    }
+    // Insertion sort ascending by `(first, last)` (small batch count, 0 allocs).
+    for i in 1..out_firsts.len {
+        let kf = out_firsts[i];
+        let kl = out_lasts[i];
+        var j = i - 1;
+        while j >= 0 && (out_firsts[j] > kf || (out_firsts[j] == kf && out_lasts[j] > kl)) {
+            out_firsts[j + 1] = out_firsts[j];
+            out_lasts[j + 1] = out_lasts[j];
+            j -= 1;
+        }
+        out_firsts[j + 1] = kf;
+        out_lasts[j + 1] = kl;
+    }
+    return out_firsts.len, true;
+}
+
+// Decodes & CRC32C-verifies a raw `gfork_core` WAL frame stream, collecting frames in `[start_lsn .. end_lsn]`.
+// When `expect_first > 0`, enforces non-empty stream, strict monotonic LSNs, and exact `[expect_first .. expect_last]` bounds!
+// Fails closed on any truncated frame, bad magic, out-of-order LSN, or CRC32C chain mismatch!
+fn decode_wal_stream_range(raw: const u8[:], start_lsn: u64, end_lsn: u64,
+                           initial_prev_crc: u32, check_chain: bool,
+                           ops: ReplayOp[>..]&, keys: csr::CsrBytes&, vals: csr::CsrBytes&,
+                           last_crc_out: u32&, expect_first: u64 = 0, expect_last: u64 = 0) -> bool {
+    if expect_first > 0 && raw.len == 0 { return false; }
+    var pos: i64 = 0;
+    var expected_prev = initial_prev_crc;
+    var first = true;
+    var first_seen: u64 = 0;
+    var prev_seen: u64 = 0;
+    var n_frames: i64 = 0;
+    while pos < raw.len {
+        if raw.len - pos < gfork_core::WAL_REC_HDR { return false; }
+        let use_prev = if !check_chain && first {
+            binary::u32le(raw, pos + 28)
+        } else {
+            expected_prev
+        };
+        let fr = gfork_core::decode_wal_frame(raw[pos..], use_prev);
+        if !fr.ok || fr.total_len <= 0 || fr.total_len > raw.len - pos { return false; }
+        if !first && fr.lsn <= prev_seen { return false; }
+        if first { first_seen = fr.lsn; }
+        prev_seen = fr.lsn;
+        n_frames += 1;
+        expected_prev = fr.frame_crc;
+        first = false;
+        if fr.lsn >= start_lsn && fr.lsn <= end_lsn {
+            let k_off = pos + gfork_core::WAL_REC_HDR;
+            let v_off = k_off + fr.key_len;
+            let k_idx = csr::csr_push(keys, raw[k_off..v_off]);
+            let v_idx = csr::csr_push(vals, raw[v_off..v_off + fr.val_len]);
+            ops.push(ReplayOp {
+                lsn: fr.lsn,
+                ts: fr.ts,
+                op: fr.op,
+                table_id: fr.table_id,
+                key_idx: k_idx,
+                val_idx: v_idx,
+            });
+        }
+        pos += fr.total_len;
+    }
+    if pos != raw.len { return false; }
+    if expect_first > 0 {
+        if n_frames == 0 || first_seen != expect_first || prev_seen != expect_last { return false; }
+    }
+    last_crc_out = expected_prev;
+    return true;
+}
+
+pure fn wal_intervals_cover(bfs: const u64[:], bls: const u64[:], lsn: u64) -> bool {
+    for i in 0..bfs.len {
+        if lsn >= bfs[i] && lsn <= bls[i] { return true; }
+    }
+    return false;
+}
+
+fn replay_sift_down(ops: ReplayOp[:], root_in: i64, end_excl: i64) {
+    var root = root_in;
+    loop {
+        let left = root * 2 + 1;
+        if left >= end_excl { break; }
+        var best = root;
+        if ops[left].lsn > ops[best].lsn { best = left; }
+        let right = left + 1;
+        if right < end_excl && ops[right].lsn > ops[best].lsn { best = right; }
+        if best == root { break; }
+        let tmp = ops[root];
+        ops[root] = ops[best];
+        ops[best] = tmp;
+        root = best;
+    }
+}
+
+// O(N log N) in-place heapsort by ascending `lsn` (0 allocations; avoids O(N^2) on mixed cold+WAL pulls!).
+fn replay_sort_by_lsn(ops: ReplayOp[:]) {
+    let n = ops.len;
+    if n < 2 { return; }
+    var sorted = true;
+    for i in 1..n {
+        if ops[i].lsn < ops[i - 1].lsn { sorted = false; break; }
+    }
+    if sorted { return; }
+    var start = (n - 2) / 2;
+    while start >= 0 {
+        replay_sift_down(ops, start, n);
+        start -= 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let tmp = ops[end];
+        ops[end] = ops[0];
+        ops[0] = tmp;
+        replay_sift_down(ops, 0, end);
+        end -= 1;
+    }
+}
+
+fn clear_replay_out(ops: ReplayOp[>..]&, keys: csr::CsrBytes&, vals: csr::CsrBytes&, stats_out: ReplayPullStats&) {
+    ops.clear();
+    csr::csr_clear(keys);
+    csr::csr_clear(vals);
+    stats_out = ReplayPullStats {};
+}
+
+// `<10 ms` CoW branch + selective LSN-range extraction over any `<C>` `ObjectStore` (`SimS3` or live `s3::S3Client`!):
+//   1. Creates a zero-copy CoW branch (`branch_from_s3`) when `replay_branch` is non-empty and != `src_branch`,
+//      then reads any manifest from `replay_branch` (eliminating TOCTOU against live writers).
+//   2. Downloads ONLY WAL microbatches overlapping `[start_lsn .. end_lsn]` (authenticating branch-bound AEAD AAD,
+//      exact `[first..last]` frame LSN bounds, AND cross-microbatch CRC32C chain continuity!).
+//   3. Detects leading, trailing, AND interior WAL gaps; verifies manifest signature & tenant/epoch (failing closed
+//      if manifest is missing when cold chunks are needed or fails verification); fetches ONLY touched cold chunks.
+//   4. Sorts in O(N log N) and deduplicates identical overlapping-batch LSNs (failing closed on conflicting LSNs!).
+fn pull_cow_replay_slice<C, S>(store: C&, signer: const S&, aead: const AeadCfg&,
+                               src_branch: const u8[:], replay_branch: const u8[:],
+                               start_lsn: u64, end_lsn: u64, now_wall: time::WallSec,
+                               ops: ReplayOp[>..]&, keys: csr::CsrBytes&, vals: csr::CsrBytes&,
+                               stats_out: ReplayPullStats&) -> bool {
+    clear_replay_out(ops, keys, vals, stats_out);
+    if !valid_branch_name(src_branch) || end_lsn < start_lsn { return false; }
+
+    var manifest_branch: u8[>..] = [];
+    if replay_branch.len > 0 && replay_branch != src_branch {
+        if !branch_from_s3(store, signer, src_branch, replay_branch, now_wall, aead) { return false; }
+        stats_out.branch_created = true;
+        manifest_branch.append(replay_branch);
+    } else {
+        manifest_branch.append(src_branch);
+    }
+
+    // Step 1: Selective WAL microbatches overlapping `[start_lsn .. end_lsn]` with cross-batch CRC32C chain checks!
+    var bfs: u64[>..] = [];
+    var bls: u64[>..] = [];
+    let nb, ok_l = list_wal_microbatches(store, src_branch, start_lsn, end_lsn, bfs, bls);
+    if !ok_l { clear_replay_out(ops, keys, vals, stats_out); return false; }
+    var raw_wal: u8[>..] = [];
+    var last_crc: u32 = 0;
+    var cov_max: u64 = 0;
+    var cov_crc: u32 = 0;
+    var has_gap = false;
+    for bi in 0..nb {
+        if !download_wal_microbatch(store, aead, src_branch, bfs[bi], bls[bi], raw_wal) {
+            clear_replay_out(ops, keys, vals, stats_out);
+            return false;
+        }
+        let check_chain = (bi == 0 && bfs[0] == 1) ||
+                          (bi > 0 && cov_max < gfork_core::U64_MAX && bfs[bi] == cov_max + 1);
+        let init_crc = if bi == 0 { 0 as u32 } else { cov_crc };
+        if !decode_wal_stream_range(raw_wal[..], start_lsn, end_lsn, init_crc, check_chain,
+                                    ops, keys, vals, last_crc, bfs[bi], bls[bi]) {
+            clear_replay_out(ops, keys, vals, stats_out);
+            return false;
+        }
+        if bi == 0 {
+            if bfs[0] > start_lsn { has_gap = true; }
+            cov_max = bls[0];
+            cov_crc = last_crc;
+        } else {
+            if cov_max < gfork_core::U64_MAX && bfs[bi] > cov_max + 1 { has_gap = true; }
+            if bls[bi] >= cov_max { cov_max = bls[bi]; cov_crc = last_crc; }
+        }
+        stats_out.wal_batches_fetched += 1;
+    }
+    let tail_gap = nb == 0 || cov_max < end_lsn;
+
+    // Step 2: Verify manifest signature & tenant/epoch whenever a manifest exists (or fail closed on gaps!).
+    var mkey: u8[>..] = [];
+    manifest_key(manifest_branch[..], mkey);
+    var mraw: u8[>..] = [];
+    var met: u8[>..] = [];
+    let got_man = ::obj_get(store, mkey[..], mraw, met);
+    if got_man {
+        var man = DrManifest {};
+        if !decode_manifest(mraw[..], man) || man.branch[..] != manifest_branch[..] ||
+           (aead.enabled && (man.tenant_id != aead.tenant_id || man.epoch != aead.epoch)) ||
+           !tls_crypto::verify_bytes(signer, man.manifest_hash[..], man.sig) {
+            clear_replay_out(ops, keys, vals, stats_out);
+            return false;
+        }
+        if has_gap || tail_gap {
+            var ckey: u8[>..] = [];
+            var craw: u8[>..] = [];
+            var cet: u8[>..] = [];
+            var plain: u8[>..] = [];
+            var recs: gfork_core::KvRec[>..] = [];
+            var s_arena: u8[>..] = [];
+            for ch in man.chunks {
+                if ch.max_lsn < start_lsn || ch.min_lsn > end_lsn { continue; }
+                // Skip chunk only if a single WAL batch completely covers `[ch.min_lsn .. ch.max_lsn]`.
+                var covered = false;
+                for bi in 0..nb {
+                    if ch.min_lsn >= bfs[bi] && ch.max_lsn <= bls[bi] { covered = true; break; }
+                }
+                if covered { continue; }
+                gfork_core::chunk_obj_key(ch.obj_digest, ckey);
+                if !::obj_get(store, ckey[..], craw, cet) ||
+                   !unpack_dr_chunk(aead, ch, craw[..], plain) ||
+                   !gfork_core::decode_cold_segment(plain[..], ch.digest, recs, s_arena) {
+                    clear_replay_out(ops, keys, vals, stats_out);
+                    return false;
+                }
+                stats_out.cold_chunks_fetched += 1;
+                for rec in recs {
+                    if rec.lsn < start_lsn || rec.lsn > end_lsn { continue; }
+                    if wal_intervals_cover(bfs[..], bls[..], rec.lsn) { continue; }
+                    let ki = csr::csr_push(keys, s_arena[rec.k_off..rec.k_off + rec.k_len]);
+                    let vi = csr::csr_push(vals, s_arena[rec.v_off..rec.v_off + rec.v_len]);
+                    ops.push(ReplayOp {
+                        lsn: rec.lsn,
+                        ts: rec.ts,
+                        op: if rec.deleted { gfork_core::OP_DEL } else { gfork_core::OP_PUT },
+                        table_id: rec.table_id,
+                        key_idx: ki,
+                        val_idx: vi,
+                    });
+                }
+            }
+        }
+    } else if nb == 0 || has_gap || (tail_gap && end_lsn != gfork_core::U64_MAX) {
+        // Fail closed when WAL coverage has gaps and no manifest exists to fill them!
+        clear_replay_out(ops, keys, vals, stats_out);
+        return false;
+    }
+
+    // Step 3: O(N log N) sort + fail-closed LSN deduplication (rejects conflicting payloads at the same LSN!).
+    replay_sort_by_lsn(ops[..]);
+    if ops.len > 1 {
+        var wr: i64 = 1;
+        for rd in 1..ops.len {
+            let prev = ops[wr - 1];
+            let cur = ops[rd];
+            if cur.lsn == prev.lsn {
+                if cur.op != prev.op || cur.table_id != prev.table_id ||
+                   csr::csr_get(keys, cur.key_idx) != csr::csr_get(keys, prev.key_idx) ||
+                   csr::csr_get(vals, cur.val_idx) != csr::csr_get(vals, prev.val_idx) {
+                    clear_replay_out(ops, keys, vals, stats_out);
+                    return false;
+                }
+                continue;
+            }
+            ops[wr] = cur;
+            wr += 1;
+        }
+        ops.pop_n(ops.len - wr);
+    }
+    stats_out.total_ops = ops.len;
+    return true;
 }

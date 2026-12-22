@@ -910,6 +910,15 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
     if (K->sf->ispar) return nullptr;
     // Keep GPU thread-coordinate/barrier intrinsics intact for Z3 & PTX/GLSL lowering.
     if (K->sf->ns == "gpu" && curspec && Ast::IsGpuKernel(curspec->sf)) return nullptr;
+    // Keep GPU hardware SFU math intrinsics intact for direct PTX/SPIR-V lowering (`GI-01/08`).
+    if (curspec && Ast::IsGpuKernel(curspec->sf) &&
+        (K->sf->ns == "math" || K->sf->ns == "std" || K->sf->ns.empty()) &&
+        (K->sf->name == "rsqrt" || K->sf->name == "fract" || K->sf->name == "min" ||
+         K->sf->name == "max" || K->sf->name == "clamp" || K->sf->name == "abs" ||
+         K->sf->name == "sqrt" || K->sf->name == "sin" || K->sf->name == "cos" ||
+         K->sf->name == "exp" || K->sf->name == "exp2" || K->sf->name == "log2" ||
+         K->sf->name == "floor" || K->sf->name == "ceil" || K->sf->name == "mul_add"))
+        return nullptr;
     auto &info = inlineinfo[K];
     if (!K->live || !K->body) return nullptr;
     auto hints = ParseFnHintNotes(K->sf->notes);

@@ -129,6 +129,7 @@ const EFFECT_EXTERN = 2;
 const EFFECT_TRUSTED = 3;
 const EFFECT_THREAD = 4;
 const EFFECT_MASK = 5;  // `row.line` holds the transitive Axiom A3 bitmask (`EF_*`), `row.detail` its CSV summary.
+const EFFECT_EXPORT_CNAME = 6; // `row.detail` holds the exact exported C symbol (`sf->cname`) for `export fn`.
 
 // Transitive Axiom A3 effect bits (matching `src/purity.h` `enum EffectBit`).
 const EF_ALLOC:     i64 = 1;
@@ -151,6 +152,8 @@ const FN_LOC_STDLIB = 2;
 const FN_LOC_EXPORT = 4;
 const FN_LOC_EXTERN = 8;
 const FN_LOC_PKG = 16;
+const FN_LOC_CHECKFREE = 32;        // Axiom A3: `(effects & EF_ABORT) == 0`
+const FN_LOC_NONBLOCKING_PURE = 64; // Axiom A3: pure + no Abort/Blocking/Fs/Net/Thread/Suspend (C# [SuppressGCTransition] / Panama critical(true))
 
 const BODY_CALL = 1;
 const BODY_LOOP = 2;

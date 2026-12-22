@@ -127,7 +127,7 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_MAX_STACKS 1024
 #endif
 #ifndef GS_GROW_CHECK
-#if defined(__wasm__) || defined(__wasi__)
+#if defined(__wasm__) || defined(__wasi__) || defined(GS_HOSTED_LIB)
 #define GS_GROW_CHECK 1
 #else
 #define GS_GROW_CHECK 0
@@ -138,12 +138,14 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_STACK_RESERVE (4ull << 20)     /* Initial partition per stack on wasm64. */
 #elif defined(__wasi__) || defined(__wasm__)
 #define GS_STACK_RESERVE (256ull << 10)   /* Compact 256 KiB partition on wasm32 (tail grows in-place!). */
+#elif defined(GS_HOSTED_LIB)
+#define GS_STACK_RESERVE (16ull << 20)    /* H4: Compact 16 MiB VA per stack for 64+ foreign ThreadPool threads. */
 #else
 #define GS_STACK_RESERVE (2048ull << 20)  /* Address space reserved per stack. */
 #endif
 #endif
 #ifndef GS_STACK_GAP
-#if defined(__wasi__) || defined(__wasm__)
+#if defined(__wasi__) || defined(__wasm__) || defined(GS_HOSTED_LIB)
 #define GS_STACK_GAP 0ull
 #else
 #define GS_STACK_GAP (1ull << 20)   /* Unmapped tail so runaway growth aborts. */
@@ -1255,6 +1257,19 @@ GS_API void gs_release_regions(void);
    what handled faults before the runtime started does again. A thread
    program still running is a runtime error. */
 GS_API void gs_rt_stop(void);
+#ifdef GS_HOSTED_LIB
+/* H1/H3: Hosted dylib panic-to-TLS error bridge, thread-safe init lock, and thread-exit auto-detach.
+   GS_HOSTED_API expands to GS_API without matching `^GS_API ` in jit_symbols.inc scraping. */
+#define GS_HOSTED_API GS_API
+GS_HOSTED_API const char *gs_last_error_get(int64_t *out_len);
+GS_HOSTED_API void gs_last_error_clear(void);
+GS_HOSTED_API void gs_last_error_set(const void *msg, int64_t len);
+GS_HOSTED_API void gs_hosted_init_lock(void);
+GS_HOSTED_API void gs_hosted_init_unlock(void);
+GS_HOSTED_API void gs_hosted_reg_detach(void (*fn)(void));
+GS_HOSTED_API void gs_hosted_mark_thread(void);
+GS_HOSTED_API void gs_hosted_unmark_thread(void);
+#endif
 
 /* ---------------------------------------------------------------------------
    Dynamic externs (§7.10): the shared libraries the program's extern blocks
@@ -1340,6 +1355,7 @@ GS_API uint8_t gs_qput(gs_queue *q, const void *data, int64_t size);
 GS_API gs_qnode *gs_qget(gs_queue *q);
 GS_API gs_qnode *gs_qwait(gs_queue *q, int64_t ms);
 GS_API gs_qnode *gs_qpoll(gs_queue *q);
+GS_API void gs_qnode_free(gs_qnode *n);
 GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line);
 /* Frees a queue and the messages left in it, once no thread program can
    use it (goose_exit); gs_qinit makes it again. */

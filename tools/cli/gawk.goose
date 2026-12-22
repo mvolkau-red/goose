@@ -3039,9 +3039,13 @@ fn attach_prefilters(pr: AwkProg&, res: const regex::Regex[>..]& ) {
 }
 
 struct AwkParJobMsg {
-    idx:     i64  = 0,
-    has_end: bool = false,
-    payload: u8[>..],
+    idx:      i64  = 0,
+    has_end:  bool = false,
+    page_h:   u64  = 0,
+    page_tot: i64  = 0,
+    page_off: i64  = 0,
+    page_len: i64  = 0,
+    payload:  u8[>..],
 }
 
 struct AwkParOutMsg {
@@ -3184,10 +3188,21 @@ fn run_par_monoid_slice(prog_src: const u8[:], fs_str: const u8[:], init_blob: c
         off += 64;
         for i in 0..64 { w_arrs[i] = p[off + i]; }
         off += 64;
-        let chunk = p[off..];
         var out_pay: u8[>..] = [];
-        let ok, nr = run_par_monoid_slice(prog_src, fs_str, init_blob, w_vars, w_arrs,
+        var ok = false;
+        var nr: i64 = 0;
+        if job.page_h != 0 {
+            let sp = shared_from_raw<u8>(job.page_h, job.page_tot);
+            defer shared_release<u8>(sp);
+            let mv = shared_view<u8>(sp);
+            let chunk = mv[job.page_off..job.page_off + job.page_len];
+            ok, nr = run_par_monoid_slice(prog_src, fs_str, init_blob, w_vars, w_arrs,
                                           chunk, job.has_end, out_pay);
+        } else {
+            let chunk = p[off..];
+            ok, nr = run_par_monoid_slice(prog_src, fs_str, init_blob, w_vars, w_arrs,
+                                          chunk, job.has_end, out_pay);
+        }
         let _ = mput(reply_to, AwkParOutMsg {
             idx: job.idx, par_ok: ok, nr: nr, payload: copy(out_pay),
         });
@@ -3203,36 +3218,48 @@ fn try_run_file_par_monoid(f: const u8[:], prog_src: const u8[:], pr: const AwkP
     #if TARGET_OS != "wasi" {
         // Re-check accumulator state before every file so earlier float/overflowed files are never clobbered.
         if !rt_monoid_state_ok(pr, rt, w_vars, w_arrs) { return false; }
-        let nw = min(hardware_threads(), 4);
+        let nw = min(hardware_threads(), 6);
         if nw <= 1 { return false; }
         let st, ok_st = stat(f);
         // Cap whole-file parallel load at 128 MiB to preserve O(1) streaming RSS and safe i32 field offsets.
         if !ok_st || st.size < 524288 || st.size > 134217728 { return false; }
-        par_buf.clear();
-        if !read_file(f, par_buf) {
+
+        // CP-169a: Zero-copy single-file `mmap_open_shared` + `shared_clone` (eliminates 22.5 MiB copy!).
+        let sp, ok_mm = mmap_open_shared(f);
+        defer shared_release<u8>(sp);
+        var use_mm = false;
+        if ok_mm {
+            let mv = shared_view<u8>(sp);
+            if mv.len >= 524288 && mv.len <= 134217728 { use_mm = true; }
+        }
+        if !use_mm {
             par_buf.clear();
-            return false;
+            if !read_file(f, par_buf) {
+                par_buf.clear();
+                return false;
+            }
+            if par_buf.len < 524288 || par_buf.len > 134217728 {
+                if par_buf.len > 134217728 { par_buf.clear(); }
+                return false;
+            }
         }
-        if par_buf.len < 524288 || par_buf.len > 134217728 {
-            if par_buf.len > 134217728 { par_buf.clear(); }
-            return false;
-        }
+        let src_all: const u8[:] = if use_mm { shared_view<u8>(sp) } else { par_buf[..] };
 
         var sl_s: i64[8] = [0; 8];
         var sl_e: i64[8] = [0; 8];
         var ns:   i64    = 0;
         var cur_p: i64 = 0;
-        let n = par_buf.len;
+        let n = src_all.len;
         for pi in 0..nw {
             if cur_p >= n { break; }
             var end_p = n;
             if pi + 1 < nw {
                 let target = ((pi + 1) * n) / nw;
                 if target > cur_p && target < n {
-                    let nl_off = find_byte(par_buf[target..n], '\n');
+                    let nl_off = find_byte(src_all[target..n], '\n');
                     end_p = if nl_off >= 0 { target + nl_off + 1 } else { n };
                 } else {
-                    let nl_off = find_byte(par_buf[cur_p..n], '\n');
+                    let nl_off = find_byte(src_all[cur_p..n], '\n');
                     end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { n };
                 }
             }
@@ -3274,6 +3301,8 @@ fn try_run_file_par_monoid(f: const u8[:], prog_src: const u8[:], pr: const AwkP
         let reply_to = worker_id();
         var wids: i64[>..] = [];
         var pay:  u8[>..]  = [];
+        var sent_w: i64 = 0;
+        var all_ok = true;
         for k in 1..ns {
             let tid = thread_spawn(awk_par_worker, reply_to);
             wids.push(tid);
@@ -3286,24 +3315,42 @@ fn try_run_file_par_monoid(f: const u8[:], prog_src: const u8[:], pr: const AwkP
             pay.append(init_blob[..]);
             for i in 0..64 { pay.push(w_vars[i]); }
             for i in 0..64 { pay.push(w_arrs[i]); }
-            pay.append(par_buf[sl_s[k]..sl_e[k]]);
-            let _ = mput(tid, AwkParJobMsg {
-                idx: k, has_end: has_end && (k == ns - 1), payload: copy(pay),
-            });
+            let ph: u64 = if use_mm { shared_into_raw(shared_clone(sp)) } else { 0 };
+            if ph != 0 {
+                if mput(tid, AwkParJobMsg {
+                    idx: k, has_end: has_end && (k == ns - 1),
+                    page_h: ph, page_tot: n, page_off: sl_s[k], page_len: sl_e[k] - sl_s[k],
+                    payload: copy(pay),
+                }) {
+                    sent_w += 1;
+                } else {
+                    shared_release<u8>(shared_from_raw<u8>(ph, n));
+                    all_ok = false;
+                }
+            } else {
+                pay.append(src_all[sl_s[k]..sl_e[k]]);
+                if mput(tid, AwkParJobMsg {
+                    idx: k, has_end: has_end && (k == ns - 1), payload: copy(pay),
+                }) {
+                    sent_w += 1;
+                } else {
+                    all_ok = false;
+                }
+            }
         }
         var pay0: u8[>..] = [];
         let ok0, nr0 = run_par_monoid_slice(prog_src, fs_str, init_blob[..], w_vars, w_arrs,
-                                            par_buf[sl_s[0]..sl_e[0]], false, pay0);
+                                            src_all[sl_s[0]..sl_e[0]], false, pay0);
+        if !ok0 { all_ok = false; }
         var w_pool: u8[>..] = [];
         var w_off:  i64[8]  = [0; 8];
         var w_len:  i64[8]  = [0; 8];
         var w_nr:   i64[8]  = [0; 8];
-        var all_ok = ok0;
         w_off[0] = 0;
         w_len[0] = pay0.len;
         w_nr[0] = nr0;
         w_pool.append(pay0[..]);
-        for _ in 1..ns {
+        for _ in 0..sent_w {
             let msg = mget<AwkParOutMsg>();
             let k = msg.idx;
             if !msg.par_ok { all_ok = false; }

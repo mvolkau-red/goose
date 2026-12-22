@@ -12,6 +12,7 @@ import base64;
 import storage_sim;
 import http_client;
 import search;
+import csr;
 
 namespace s3;
 
@@ -599,37 +600,68 @@ fn ensure_bucket(c: S3Client&) -> bool {
     return false;
 }
 
-// Stage 45B (`CP-031`): Concurrent keep-alive S3 range fetcher (`s3::get_ranges_par`, `20-50x` hydration!).
+// Stage 45B (`CP-031`) + Step 46-0 (`CP-156`/`CP-157`): Concurrent keep-alive S3 range fetcher
+// (`S3RangePool` persistent workers + one-shot `get_ranges_par`, canonical `csr::CsrBytes` output!).
 struct ByteRange {
     off: i64 = 0,
     len: i64 = 0,
 }
 
-#if TARGET_OS != "wasi" {
-struct RangeRes {
-    idx:  i64     = 0,
-    ok:   bool    = false,
-    data: u8[>..] = [],
+fn get_ranges_seq(c: S3Client&, key: const u8[:], ranges: const ByteRange[:], out: csr::CsrBytes&) -> bool {
+    var tmp: u8[>..] = [];
+    for i in 0..ranges.len {
+        tmp.clear();
+        if !::obj_get_range(c, key, ranges[i].off, ranges[i].len, tmp) {
+            csr::csr_clear(out);
+            return false;
+        }
+        let _ = csr::csr_push(out, tmp[..]);
+    }
+    return true;
 }
 
-thread_fn s3_range_worker(parent: i64, ep: u8[>..], reg: u8[>..], bkt: u8[>..],
+#if TARGET_OS != "wasi" {
+struct RangeRes {
+    batch_id: u64     = 0,
+    idx:      i64     = 0,
+    ok:       bool    = false,
+    data:     u8[>..] = [],
+}
+
+struct RangePoolTask {
+    stop:     bool  = false,
+    batch_id: u64   = 0,
+    reply:    i64   = 0,
+    key:      u8[]  = [],
+    idxs:     i64[] = [],
+    offs:     i64[] = [],
+    lens:     i64[] = [],
+}
+
+fn s3_worker_init_client(cli: S3Client&, ep: const u8[:], reg: const u8[:], bkt: const u8[:],
+                         ak: const u8[:], sk: const u8[:], tok: const u8[:], ca: const u8[:],
+                         flags: i64, timeout_ms: i64, max_retries: i64,
+                         retry_base_ms: i64, retry_max_ms: i64, worm_sec: i64) {
+    client_init(cli, S3Config {
+        endpoint: ep, region: reg, bucket: bkt,
+        access_key: ak, secret_key: sk, session_token: tok,
+        allow_local: (flags & 1) != 0, timeout_ms: timeout_ms, max_retries: max_retries,
+        retry_base_ms: retry_base_ms, retry_max_ms: retry_max_ms,
+        worm_compliance_sec: worm_sec, verify_tls: (flags & 2) != 0, min_tls13: (flags & 4) != 0,
+        ca_pem: ca, ..
+    });
+}
+
+thread_fn s3_range_worker(parent: i64, batch_id: u64, ep: u8[>..], reg: u8[>..], bkt: u8[>..],
                           ak: u8[>..], var sk: u8[>..], var tok: u8[>..], ca: u8[>..], key: u8[>..],
                           idxs: i64[>..], offs: i64[>..], lens: i64[>..],
                           flags: i64, timeout_ms: i64, max_retries: i64,
                           retry_base_ms: i64, retry_max_ms: i64, worm_sec: i64) {
-    defer {
-        secure_zero(sk[..]);
-        secure_zero(tok[..]);
-    }
     var cli = S3Client {};
-    client_init(cli, S3Config {
-        endpoint: ep[..], region: reg[..], bucket: bkt[..],
-        access_key: ak[..], secret_key: sk[..], session_token: tok[..],
-        allow_local: (flags & 1) != 0, timeout_ms: timeout_ms, max_retries: max_retries,
-        retry_base_ms: retry_base_ms, retry_max_ms: retry_max_ms,
-        worm_compliance_sec: worm_sec, verify_tls: (flags & 2) != 0, min_tls13: (flags & 4) != 0,
-        ca_pem: ca[..], ..
-    });
+    s3_worker_init_client(cli, ep[..], reg[..], bkt[..], ak[..], sk[..], tok[..], ca[..],
+                          flags, timeout_ms, max_retries, retry_base_ms, retry_max_ms, worm_sec);
+    secure_zero(sk[..]);
+    secure_zero(tok[..]);
     defer {
         secure_zero(cli.secret_key[..]);
         secure_zero(cli.session_token[..]);
@@ -638,53 +670,214 @@ thread_fn s3_range_worker(parent: i64, ep: u8[>..], reg: u8[>..], bkt: u8[>..],
     for j in 0..idxs.len {
         var out: u8[>..] = [];
         let ok = ::obj_get_range(cli, key[..], offs[j], lens[j], out);
-        let _ = mput(parent, RangeRes { idx: idxs[j], ok: ok, data: copy(out) });
+        let _ = mput(parent, RangeRes { batch_id: batch_id, idx: idxs[j], ok: ok, data: copy(out) });
     }
+}
+
+thread_fn s3_range_pool_worker(ep: u8[>..], reg: u8[>..], bkt: u8[>..],
+                               ak: u8[>..], var sk: u8[>..], var tok: u8[>..], ca: u8[>..],
+                               flags: i64, timeout_ms: i64, max_retries: i64,
+                               retry_base_ms: i64, retry_max_ms: i64, worm_sec: i64) {
+    var cli = S3Client {};
+    s3_worker_init_client(cli, ep[..], reg[..], bkt[..], ak[..], sk[..], tok[..], ca[..],
+                          flags, timeout_ms, max_retries, retry_base_ms, retry_max_ms, worm_sec);
+    secure_zero(sk[..]);
+    secure_zero(tok[..]);
+    defer {
+        secure_zero(cli.secret_key[..]);
+        secure_zero(cli.session_token[..]);
+        client_close(cli);
+    }
+    loop {
+        let task = mget<RangePoolTask>();
+        if task.stop { break; }
+        for j in 0..task.idxs.len {
+            var out: u8[>..] = [];
+            let ok = ::obj_get_range(cli, task.key[..], task.offs[j], task.lens[j], out);
+            let _ = mput(task.reply, RangeRes { batch_id: task.batch_id, idx: task.idxs[j], ok: ok, data: copy(out) });
+        }
+    }
+}
+
+// Shared `batch_id`-tagged mailbox collector (ignores late replies from any previously timed-out batch!).
+fn collect_range_results(n: i64, batch_id: u64, timeout_ms: i64, sleep_s: f64,
+                         out: csr::CsrBytes&) -> bool {
+    var all_ok = true;
+    var tmp_buf: u8[>..] = [];
+    var tmp_offs: i64[>..] = []; tmp_offs.resize(n, 0);
+    var tmp_lens: i64[>..] = []; tmp_lens.resize(n, 0);
+    var seen: bool[>..] = []; seen.resize(n, false);
+    let wait_ms = if timeout_ms > 0 { min(timeout_ms, 60000) * 2 } else { 30000 };
+    let deadline_ns = clock_ns() + wait_ms * time::NS_PER_MS;
+    var got_cnt: i64 = 0;
+    while got_cnt < n {
+        let r, got = mpoll<RangeRes>();
+        if got {
+            if r.batch_id != batch_id { continue; }
+            got_cnt += 1;
+            if !r.ok || r.idx < 0 || r.idx >= n || seen[r.idx] {
+                all_ok = false;
+            } else {
+                seen[r.idx] = true;
+                tmp_offs[r.idx] = tmp_buf.len;
+                tmp_lens[r.idx] = r.data.len;
+                tmp_buf.append(r.data[..]);
+            }
+            continue;
+        }
+        if clock_ns() >= deadline_ns {
+            all_ok = false;
+            break;
+        }
+        sleep(sleep_s);
+    }
+    for i in 0..n { if !seen[i] { all_ok = false; } }
+    if !all_ok {
+        csr::csr_clear(out);
+        return false;
+    }
+    for i in 0..n {
+        let _ = csr::csr_push(out, tmp_buf[tmp_offs[i]..tmp_offs[i] + tmp_lens[i]]);
+    }
+    return true;
 }
 }
 
-fn get_ranges_par(c: S3Client&, key: const u8[:], ranges: const ByteRange[:],
-                  out_buf: u8[>..]&, out_offs: i64[>..]&, out_lens: i64[>..]&,
-                  max_workers: i64 = 8) -> bool {
-    out_buf.clear();
-    out_offs.clear();
-    out_lens.clear();
+// Persistent warm keep-alive worker pool (`CP-157`): amortizes thread spawn & TCP/TLS handshake
+// across repeated `s3_range_pool_get` batches (0 per-call spawn/dial overhead, batch_id-safe!).
+root struct S3RangePool {
+    workers:        i64[>..] = [],
+    next_batch_id:  u64      = 1,
+    timeout_ms:     i64      = 15000,
+    max_retries:    i64      = 4,
+    retry_base_ms:  i64      = 50,
+    retry_max_ms:   i64      = 2000,
+    worm_sec:       i64      = 0,
+    endpoint:       u8[>..]  = [],
+    region:         u8[>..]  = [],
+    bucket:         u8[>..]  = [],
+    access_key:     u8[>..]  = [],
+    secret_key:     u8[>..]  = [],
+    tok:            u8[>..]  = [],
+    ca_pem:         u8[>..]  = [],
+    flags:          i64      = 0,
+}
+
+fn s3_range_pool_open(pool: S3RangePool&, cfg: const S3Config&, n_workers: i64 = 4) {
+    s3_range_pool_close(pool);
+    pool.timeout_ms = cfg.timeout_ms;
+    pool.max_retries = cfg.max_retries;
+    pool.retry_base_ms = cfg.retry_base_ms;
+    pool.retry_max_ms = cfg.retry_max_ms;
+    pool.worm_sec = cfg.worm_compliance_sec;
+    let flags: i64 = (if cfg.allow_local { 1 } else { 0 }) | (if cfg.verify_tls { 2 } else { 0 }) | (if cfg.min_tls13 { 4 } else { 0 });
+    pool.flags = flags;
+    #if TARGET_OS == "wasi" {
+        pool.endpoint.clear(); pool.endpoint.append(cfg.endpoint[..]);
+        pool.region.clear(); pool.region.append(cfg.region[..]);
+        pool.bucket.clear(); pool.bucket.append(cfg.bucket[..]);
+        pool.access_key.clear(); pool.access_key.append(cfg.access_key[..]);
+        pool.secret_key.clear(); pool.secret_key.append(cfg.secret_key[..]);
+        pool.tok.clear(); pool.tok.append(cfg.session_token[..]);
+        pool.ca_pem.clear(); pool.ca_pem.append(cfg.ca_pem[..]);
+    } else {
+        let nw = clamp(n_workers, 1, 16);
+        for _ in 0..nw {
+            var ep_c: u8[>..] = []; ep_c.append(cfg.endpoint[..]);
+            var rg_c: u8[>..] = []; rg_c.append(cfg.region[..]);
+            var bk_c: u8[>..] = []; bk_c.append(cfg.bucket[..]);
+            var ak_c: u8[>..] = []; ak_c.append(cfg.access_key[..]);
+            var sk_c: u8[>..] = []; sk_c.append(cfg.secret_key[..]);
+            var tk_c: u8[>..] = []; tk_c.append(cfg.session_token[..]);
+            var ca_c: u8[>..] = []; ca_c.append(cfg.ca_pem[..]);
+            pool.workers.push(thread_spawn(s3_range_pool_worker, copy(ep_c), copy(rg_c), copy(bk_c),
+                                           copy(ak_c), copy(sk_c), copy(tk_c), copy(ca_c),
+                                           flags, cfg.timeout_ms, cfg.max_retries,
+                                           cfg.retry_base_ms, cfg.retry_max_ms, cfg.worm_compliance_sec));
+            secure_zero(sk_c[..]);
+            secure_zero(tk_c[..]);
+        }
+    }
+}
+
+fn s3_range_pool_close(pool: S3RangePool&) {
+    #if TARGET_OS != "wasi" {
+        for tid in pool.workers {
+            let _ = mput(tid, RangePoolTask { stop: true, .. });
+        }
+        for tid in pool.workers {
+            let _ = thread_wait(tid);
+        }
+        pool.workers.clear();
+        while true {
+            let _, stale = mpoll<RangeRes>();
+            if !stale { break; }
+        }
+    }
+    secure_zero(pool.secret_key[..]); pool.secret_key.clear();
+    secure_zero(pool.tok[..]); pool.tok.clear();
+}
+
+fn s3_range_pool_get(pool: S3RangePool&, key: const u8[:], ranges: const ByteRange[:],
+                     out: csr::CsrBytes&) -> bool {
+    csr::csr_clear(out);
     let n = ranges.len;
     if n == 0 { return true; }
-    out_offs.resize(n, 0);
-    out_lens.resize(n, 0);
+    #if TARGET_OS == "wasi" {
+        var cli = S3Client {};
+        client_init(cli, S3Config {
+            endpoint: pool.endpoint[..], region: pool.region[..], bucket: pool.bucket[..],
+            access_key: pool.access_key[..], secret_key: pool.secret_key[..], session_token: pool.tok[..],
+            allow_local: (pool.flags & 1) != 0, timeout_ms: pool.timeout_ms, max_retries: pool.max_retries,
+            retry_base_ms: pool.retry_base_ms, retry_max_ms: pool.retry_max_ms,
+            worm_compliance_sec: pool.worm_sec, verify_tls: (pool.flags & 2) != 0,
+            min_tls13: (pool.flags & 4) != 0, ca_pem: pool.ca_pem[..], ..
+        });
+        defer { secure_zero(cli.secret_key[..]); secure_zero(cli.session_token[..]); client_close(cli); }
+        return get_ranges_seq(cli, key, ranges, out);
+    } else {
+        if pool.workers.len == 0 { return false; }
+        let bid = pool.next_batch_id;
+        pool.next_batch_id += 1;
+        let nw = min(n, pool.workers.len);
+        let me = worker_id();
+        for w in 0..nw {
+            var kcopy: u8[>..] = []; kcopy.append(key);
+            var w_idxs: i64[>..] = [];
+            var w_offs: i64[>..] = [];
+            var w_lens: i64[>..] = [];
+            var j = w;
+            while j < n {
+                w_idxs.push(j);
+                w_offs.push(ranges[j].off);
+                w_lens.push(ranges[j].len);
+                j += nw;
+            }
+            let _ = mput(pool.workers[w], RangePoolTask {
+                stop: false, batch_id: bid, reply: me, key: kcopy[..],
+                idxs: w_idxs[..], offs: w_offs[..], lens: w_lens[..],
+            });
+        }
+        return collect_range_results(n, bid, pool.timeout_ms, 0.0002, out);
+    }
+}
+
+fn get_ranges_par(c: S3Client&, key: const u8[:], ranges: const ByteRange[:],
+                  out: csr::CsrBytes&, max_workers: i64 = 8) -> bool {
+    csr::csr_clear(out);
+    let n = ranges.len;
+    if n == 0 { return true; }
     // Sequential keep-alive fast path for 1 range, `max_workers <= 1`, or WASI.
     #if TARGET_OS == "wasi" {
-        var tmp: u8[>..] = [];
-        for i in 0..n {
-            tmp.clear();
-            if !::obj_get_range(c, key, ranges[i].off, ranges[i].len, tmp) {
-                out_buf.clear(); out_offs.clear(); out_lens.clear();
-                return false;
-            }
-            out_offs[i] = out_buf.len;
-            out_lens[i] = tmp.len;
-            out_buf.append(tmp[..]);
-        }
-        return true;
+        return get_ranges_seq(c, key, ranges, out);
     } else {
         if n <= 1 || max_workers <= 1 {
-            var tmp: u8[>..] = [];
-            for i in 0..n {
-                tmp.clear();
-                if !::obj_get_range(c, key, ranges[i].off, ranges[i].len, tmp) {
-                    out_buf.clear(); out_offs.clear(); out_lens.clear();
-                    return false;
-                }
-                out_offs[i] = out_buf.len;
-                out_lens[i] = tmp.len;
-                out_buf.append(tmp[..]);
-            }
-            return true;
+            return get_ranges_seq(c, key, ranges, out);
         }
         let nw = min(n, min(max_workers, 16));
         let flags: i64 = (if c.allow_local { 1 } else { 0 }) | (if c.verify_tls { 2 } else { 0 }) | (if c.min_tls13 { 4 } else { 0 });
         let me = worker_id();
+        let bid = (clock_ns() as! u64) | 0x8000000000000000;
         var tids: i64[>..] = [];
         for w in 0..nw {
             var ep_c: u8[>..] = []; ep_c.append(c.endpoint[..]);
@@ -705,7 +898,7 @@ fn get_ranges_par(c: S3Client&, key: const u8[:], ranges: const ByteRange[:],
                 w_lens.push(ranges[j].len);
                 j += nw;
             }
-            tids.push(thread_spawn(s3_range_worker, me, copy(ep_c), copy(rg_c), copy(bk_c),
+            tids.push(thread_spawn(s3_range_worker, me, bid, copy(ep_c), copy(rg_c), copy(bk_c),
                                    copy(ak_c), copy(sk_c), copy(tk_c), copy(ca_c), copy(kcopy),
                                    copy(w_idxs), copy(w_offs), copy(w_lens),
                                    flags, c.timeout_ms, c.max_retries,
@@ -713,51 +906,16 @@ fn get_ranges_par(c: S3Client&, key: const u8[:], ranges: const ByteRange[:],
             secure_zero(sk_c[..]);
             secure_zero(tk_c[..]);
         }
-        var all_ok = true;
-        var tmp_buf: u8[>..] = [];
-        var tmp_offs: i64[>..] = []; tmp_offs.resize(n, 0);
-        var tmp_lens: i64[>..] = []; tmp_lens.resize(n, 0);
-        var seen: bool[>..] = []; seen.resize(n, false);
-        let wait_ms = if c.timeout_ms > 0 { min(c.timeout_ms, 60000) * 2 } else { 30000 };
-        let deadline_ns = clock_ns() + wait_ms * time::NS_PER_MS;
-        var got_cnt: i64 = 0;
-        while got_cnt < n {
-            let r, got = mpoll<RangeRes>();
-            if got {
-                got_cnt += 1;
-                if !r.ok || r.idx < 0 || r.idx >= n || seen[r.idx] {
-                    all_ok = false;
-                } else {
-                    seen[r.idx] = true;
-                    tmp_offs[r.idx] = tmp_buf.len;
-                    tmp_lens[r.idx] = r.data.len;
-                    tmp_buf.append(r.data[..]);
-                }
-                continue;
-            }
-            if clock_ns() >= deadline_ns {
-                all_ok = false;
-                break;
-            }
-            sleep(0.001);
-        }
+        let ok = collect_range_results(n, bid, c.timeout_ms, 0.001, out);
         for tid in tids { let _ = thread_wait(tid); }
         while true {
             let _, stale = mpoll<RangeRes>();
             if !stale { break; }
         }
-        for i in 0..n { if !seen[i] { all_ok = false; } }
-        if !all_ok {
-            out_buf.clear(); out_offs.clear(); out_lens.clear();
+        if !ok {
             c.last_err.clear(); c.last_err.append("s3 get_ranges_par failed");
-            return false;
         }
-        for i in 0..n {
-            out_offs[i] = out_buf.len;
-            out_lens[i] = tmp_lens[i];
-            out_buf.append(tmp_buf[tmp_offs[i]..tmp_offs[i] + tmp_lens[i]]);
-        }
-        return true;
+        return ok;
     }
 }
 

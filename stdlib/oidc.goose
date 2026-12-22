@@ -8,7 +8,7 @@
 //   - C3 (JWKS cache-busting DoS): `AtomicSnap<JwksSnapshot>` + `ilp::SingleFlight` +
 //     `http_client::CircuitBreaker` + `MonoNs` cooldown + 2-gen linear-probed negative `kid` cache.
 //   - C4 (Mix-Up RFC 9207 & code theft): mandatory PKCE `S256` (no `plain` API), per-issuer
-//     callback path + RFC 9207 `iss` check bound to one-shot `#secret linear PendingAuthTx`.
+//     callback path + RFC 9207 `iss` check bound to one-shot `linear PendingAuthTx` (field-granular `#secret code_verifier`).
 //   - C5 (Front-channel tampering): RFC 9126 PAR request builder + RFC 7523 `private_key_jwt`.
 //   - C6/C7 (XSS / Session Fixation / CSRF): BFF stores tokens in `GforkKV (QuorumSync)`, mints
 //     fresh 256-bit CSPRNG `__Host-sid` (`HttpOnly; Secure; SameSite=Lax; Path=/`), rejects
@@ -260,9 +260,8 @@ fn tenant_id_from_org(org: const u8[:]) -> u64 {
     return if h == 0 { 1 } else { h };
 }
 
-// One-shot OAuth 2.1 authorization transaction (`#secret` + `linear` at API boundary).
+// One-shot OAuth 2.1 authorization transaction (field-granular `#secret code_verifier` + `linear` at API boundary).
 // Statically prevents PKCE verifier reuse, Mix-Up cross-wiring, or secret logging!
-#secret
 sealed struct PendingAuthTx {
     issuer_id:       u8[32]       = [0; 32],
     issuer_id_len:   i32          = 0,
@@ -272,7 +271,7 @@ sealed struct PendingAuthTx {
     cb_len:          i32          = 0,
     state:           u8[43]       = [0; 43],
     nonce:           u8[43]       = [0; 43],
-    code_verifier:   u8[43]       = [0; 43],
+    #secret code_verifier: u8[43] = [0; 43],
     created_at:      time::MonoNs = time::MonoNs { ns: 0 },
     max_age_ms:      i64          = 600000,
 }
@@ -1967,9 +1966,20 @@ fn exchange_code_http(token_endpoint: const u8[:], client_id: const u8[:],
     out_tok.token_type.clear();
     out_tok.expires_in = 0;
     if !endpoint_url_ok(token_endpoint, allow_http_loopback) ||
-       client_id.len == 0 || redirect_uri.len == 0 || code.len == 0 || code_verifier.len == 0 {
+       client_id.len == 0 || redirect_uri.len == 0 || code.len == 0 ||
+       code_verifier.len < 43 || code_verifier.len > 128 {
         return false;
     }
+    // RFC 7636 §4.1: validate `code_verifier` bytes strictly in `[A-Za-z0-9._~-]` without LUT/secret branches!
+    var cv_ok: u8 = 1;
+    for b in code_verifier {
+        let is_up  = ((b >= 'A') as u8) & ((b <= 'Z') as u8);
+        let is_lo  = ((b >= 'a') as u8) & ((b <= 'z') as u8);
+        let is_dig = ((b >= '0') as u8) & ((b <= '9') as u8);
+        let is_sym = ((b == '-') as u8) | ((b == '.') as u8) | ((b == '_') as u8) | ((b == '~') as u8);
+        cv_ok &= is_up | is_lo | is_dig | is_sym;
+    }
+    if secret::declassify(cv_ok) == 0 { return false; }
     var form: u8[>..] = [];
     defer secure_zero(form[..]);
     form.append("grant_type=authorization_code&code=");
@@ -1983,7 +1993,9 @@ fn exchange_code_http(token_endpoint: const u8[:], client_id: const u8[:],
         append_url_encoded(form, client_secret);
     }
     form.append("&code_verifier=");
-    append_url_encoded(form, code_verifier);
+    // RFC 7636 §4.1: PKCE `code_verifier` uses strictly URL-unreserved bytes (`[A-Za-z0-9._~-]`);
+    // append directly to avoid secret-dependent hex LUT indexing in `url::encode_component`.
+    form.append(code_verifier);
 
     let hdrs: http_client::Header[2] = [
         http_client::Header { name: "Content-Type", value: "application/x-www-form-urlencoded" },

@@ -56,11 +56,27 @@ trusted fn spawn(av: (const u8[:])[:], cwd: const u8[:] = "", env: const u8[:] =
     return Child { handle: h }, h != 0;
 }
 
+trusted fn spawn_ex(av: (const u8[:])[:], cwd: const u8[:] = "", env: const u8[:] = "",
+                    capture_stderr: bool = false) -> linear Child, bool {
+    var buf: u8[>..] = [];
+    pack_argv(av, buf);
+    let h = spawn_ex_raw(buf, cwd, env, capture_stderr);
+    return Child { handle: h }, h != 0;
+}
+
 trusted fn write(c: Child&, data: const u8[:]) -> i64 { child_write_raw(c.handle, data) }
 trusted fn close_stdin(c: Child&) { child_close_stdin_raw(c.handle); }
 trusted fn read_line(c: Child&, out: u8[>..]&) -> bool { child_read_line_raw(c.handle, out) }
+// Timeout-safe line reader (`CP-158`): returns 1 on line/final partial, 0 on EOF, -1 on timeout.
+trusted fn read_line_timeout(c: Child&, out: u8[>..]&, timeout_ms: i64) -> i64 {
+    return child_read_line_timeout_raw(c.handle, out, timeout_ms);
+}
+// Drains captured stderr (when spawned via `spawn_ex(..., capture_stderr = true)`).
+trusted fn read_stderr(c: Child&, out: u8[>..]&) -> i64 { child_read_stderr_raw(c.handle, out) }
 trusted fn wait(c: linear Child) -> i64 { child_wait_raw(c.handle) }
 trusted fn kill(c: linear Child) -> i64 { child_kill_raw(c.handle) }
+// Kills child + entire descendant process group / Win32 JobObject (`CP-158`).
+trusted fn kill_tree(c: linear Child) -> i64 { child_kill_tree_raw(c.handle) }
 
 // Process command built by `sh"..."` (never invokes a shell; argv is NUL-delimited).
 struct Cmd {
@@ -261,41 +277,19 @@ fn timeout(c: Cmd, ms: i64) -> Cmd {
     };
 }
 
-trusted fn spawn_impl(c: const Cmd&) -> linear Child, bool {
-    let h = spawn_raw(c.argv[..], c.cwd_dir[..], c.env_buf[..]);
+trusted fn spawn_impl(c: const Cmd&, capture_stderr: bool = false) -> linear Child, bool {
+    let h = spawn_ex_raw(c.argv[..], c.cwd_dir[..], c.env_buf[..], capture_stderr);
     return Child { handle: h }, h != 0;
 }
 
 fn run_impl(c: const Cmd&) -> Out {
-    if c.has_stdin {
-        assert(c.timeout_ms == 0);
-        // shortcut: stdin pipe path via spawn_raw does not capture stderr separately.
-        var ch, ok = spawn_impl(c);
-        if !ok {
-            let _ = wait(ch);
-            return Out { code: -1, out: [], err: [] };
-        }
-        var off: i64 = 0;
-        let data = c.stdin_buf[..];
-        while off < data.len {
-            let n = write(ch, data[off..]);
-            if n <= 0 { break; }
-            off += n;
-        }
-        close_stdin(ch);
-        var out: u8[>..] = [];
-        var line: u8[>..] = [];
-        while read_line(ch, line) {
-            out.append(line[..]);
-            out.push(10);
-            line.clear();
-        }
-        let code = wait(ch);
-        return Out { code: code, out: out[..], err: [] };
-    }
     var out: u8[>..] = [];
     var err: u8[>..] = [];
-    let code = exec_raw(c.argv[..], c.cwd_dir[..], c.env_buf[..], c.timeout_ms, out, err);
+    let code = if c.has_stdin {
+        exec_stdin_raw(c.argv[..], c.cwd_dir[..], c.env_buf[..], c.stdin_buf[..], c.timeout_ms, out, err)
+    } else {
+        exec_raw(c.argv[..], c.cwd_dir[..], c.env_buf[..], c.timeout_ms, out, err)
+    };
     return Out { code: code, out: out[..], err: err[..] };
 }
 

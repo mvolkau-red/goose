@@ -643,6 +643,7 @@ enum
 	GLSLstd450FMix          = 46,
 	GLSLstd450Step          = 48,
 	GLSLstd450SmoothStep    = 49,
+	GLSLstd450Fma           = 50,
 	GLSLstd450Length        = 66,
 	GLSLstd450Distance      = 67,
 	GLSLstd450Cross         = 68,
@@ -4158,6 +4159,7 @@ static void cspv_init_intrins(void)
 	cspv_add_intrin("mix", CSPV_INTRIN_EXT, GLSLstd450FMix, 3);
 	cspv_add_intrin("step", CSPV_INTRIN_EXT, GLSLstd450Step, 2);
 	cspv_add_intrin("smoothstep", CSPV_INTRIN_EXT, GLSLstd450SmoothStep, 3);
+	cspv_add_intrin("fma", CSPV_INTRIN_EXT, GLSLstd450Fma, 3);
 	cspv_add_intrin("mod", CSPV_INTRIN_EXT, -1, 2); // Handled specially: core OpFMod.
 	cspv_add_intrin("normalize", CSPV_INTRIN_EXT, GLSLstd450Normalize, 1);
 	cspv_add_intrin("cross", CSPV_INTRIN_EXT, GLSLstd450Cross, 2);

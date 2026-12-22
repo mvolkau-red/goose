@@ -27,6 +27,7 @@ fn unassigned_mask() -> VMask {
 
 var kst: Cont[>..<] = [];
 var kbase: i64 = 0;
+var act_depth: i64 = 0;
 var enabled_mode = false;
 var enabled_hit = false;
 
@@ -86,12 +87,21 @@ recursive fn act(n: i64, env: i64) {
     if k == N_OR { for i in 0..nd.n { act(kid(n, i), env); } return; }
     if k == N_EXISTS { act_exists(n, 0, env); return; }
     if k == N_IF { if eval_bool(nd.a, env) { act(nd.b, env); } else { act(nd.c, env); } return; }
-    if k == N_DEF { act(defs[nd.a].body, -1); return; }
+    if k == N_DEF {
+        if act_depth >= MAX_EVAL_DEPTH { fail(nd.line, "action recursion depth exceeded (1024)"); }
+        act_depth += 1;
+        act(defs[nd.a].body, -1);
+        act_depth -= 1;
+        return;
+    }
     if k == N_APPLY {
+        if act_depth >= MAX_EVAL_DEPTH { fail(nd.line, "action recursion depth exceeded (1024)"); }
         let d = defs[nd.a];
         var e: i64 = -1;
         for i in 0..d.np { e = bind(params[d.p0 + i], eval(kid(n, i), env), e); }
+        act_depth += 1;
         act(d.body, e);
+        act_depth -= 1;
         envs.resize(envs.len - d.np);
         return;
     }
@@ -528,6 +538,7 @@ fn main() {
     var audit_json_mode = false;
     var init_core_mode = false;
     var list_mutants_mode = false;
+    var list_mutants_all_mode = false;
     var mutant_id: i64 = -1;
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
@@ -550,6 +561,7 @@ fn main() {
         if av.len > a0 && av[a0] == "--audit-json" { audit_json_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--init-core" { init_core_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--list-mutants" { list_mutants_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--list-mutants-all" { list_mutants_all_mode = true; a0 += 1; continue; }
         if av.len > a0 + 1 && av[a0] == "--mutant-id" {
             let mid, ok = parse_int(av[a0 + 1]);
             if !ok || mid < 0 { print("--mutant-id takes a non-negative integer"); exit(2); }
@@ -721,8 +733,12 @@ fn main() {
         run_dump_graph(av[dump_graph_arg]);
         return;
     }
+    if list_mutants_all_mode {
+        run_list_mutants_json(2048);
+        return;
+    }
     if list_mutants_mode {
-        run_list_mutants_json();
+        run_list_mutants_json(128);
         return;
     }
     if audit_json_mode {
@@ -736,7 +752,7 @@ fn main() {
     if mutant_id >= 0 {
         por_mode = false;
         var ms: MutantSite[>..] = [];
-        collect_all_mutants(ms);
+        collect_all_mutants(ms, 2048);
         if mutant_id >= ms.len { eprint("error: --mutant-id out of range (", mutant_id, " >= ", ms.len, ")"); exit(2); }
         apply_mutant_site(ms[mutant_id]);
     }

@@ -957,9 +957,11 @@ trusted fn download_async<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -
         return p
     }
     if buf.backend == Backend.Vulkan {
+        let req = vk_rt::dtoh_async(ctx.ctx, buf.dptr, buf.bytes)
+        assert(req != 0)
         let p = PendingDownload<T> {
             ctx: buf.ctx, dptr: buf.dptr, len: buf.len, bytes: buf.bytes,
-            staging: 0, event: 0, shared: buf.shared, emu_id: -1, backend: Backend.Vulkan,
+            staging: req, event: 0, shared: buf.shared, emu_id: -1, backend: Backend.Vulkan,
         }
         let _ .= buf
         return p
@@ -968,7 +970,15 @@ trusted fn download_async<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -
     let stg = cuda_rt::dtoh_async_staged(buf.dptr, buf.bytes, ctx.stream)
     assert(stg != 0)
     let ev = cuda_rt::event_create()
-    assert(ev != 0 && cuda_rt::event_record(ev, ctx.stream) == 0)
+    if ev == 0 {
+        cuda_rt::staging_free(stg)
+        assert(false)
+    }
+    if cuda_rt::event_record(ev, ctx.stream) != 0 {
+        cuda_rt::event_destroy(ev)
+        cuda_rt::staging_free(stg)
+        assert(false)
+    }
     let p = PendingDownload<T> {
         ctx: buf.ctx, dptr: buf.dptr, len: buf.len, bytes: buf.bytes,
         staging: stg, event: ev, shared: buf.shared, emu_id: -1, backend: Backend.Cuda,
@@ -1040,7 +1050,7 @@ trusted fn await_download<T>(p: linear PendingDownload<T>) -> linear GpuBuf<T>, 
         emu_append_to_buf(p.emu_id, p.bytes, img)
     } else if p.backend == Backend.Vulkan {
         emu_append_uleb(img, p.bytes as! u64)
-        assert(vk_rt::download_image(p.ctx, p.dptr, p.bytes, img) == 0)
+        assert(vk_rt::dtoh_await_image(p.staging, img) == 0)
     } else {
         if p.ctx != 0 { assert(cuda_rt::ctx_bind(p.ctx) == 0) }
         let rc = cuda_rt::event_sync(p.event)
@@ -1063,7 +1073,7 @@ trusted fn await_download_f32(p: linear PendingDownload<f32>, dst: f32[:]) -> li
         assert(p.len <= dst.len)
         emu_read_f32s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
-        assert(p.len <= dst.len && vk_rt::download_f32(p.ctx, p.dptr, dst[0..p.len]) == 0)
+        assert(vk_rt::dtoh_await_f32(p.staging, dst) == 0)
     } else {
         if p.ctx != 0 { assert(cuda_rt::ctx_bind(p.ctx) == 0) }
         let rc = cuda_rt::event_sync(p.event)
@@ -1085,7 +1095,7 @@ trusted fn await_download_u32(p: linear PendingDownload<u32>, dst: u32[:]) -> li
         assert(p.len <= dst.len)
         emu_read_u32s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
-        assert(p.len <= dst.len && vk_rt::download_u32(p.ctx, p.dptr, dst[0..p.len]) == 0)
+        assert(vk_rt::dtoh_await_u32(p.staging, dst) == 0)
     } else {
         if p.ctx != 0 { assert(cuda_rt::ctx_bind(p.ctx) == 0) }
         let rc = cuda_rt::event_sync(p.event)
@@ -1107,7 +1117,7 @@ trusted fn await_download_i32(p: linear PendingDownload<i32>, dst: i32[:]) -> li
         assert(p.len <= dst.len)
         emu_read_i32s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
-        assert(p.len <= dst.len && vk_rt::download_i32(p.ctx, p.dptr, dst[0..p.len]) == 0)
+        assert(vk_rt::dtoh_await_i32(p.staging, dst) == 0)
     } else {
         if p.ctx != 0 { assert(cuda_rt::ctx_bind(p.ctx) == 0) }
         let rc = cuda_rt::event_sync(p.event)
@@ -1129,7 +1139,7 @@ trusted fn await_download_u64(p: linear PendingDownload<u64>, dst: u64[:]) -> li
         assert(p.len <= dst.len)
         emu_read_u64s(p.emu_id, dst[0..p.len])
     } else if p.backend == Backend.Vulkan {
-        assert(p.len <= dst.len && vk_rt::download_u64(p.ctx, p.dptr, dst[0..p.len]) == 0)
+        assert(vk_rt::dtoh_await_u64(p.staging, dst) == 0)
     } else {
         if p.ctx != 0 { assert(cuda_rt::ctx_bind(p.ctx) == 0) }
         let rc = cuda_rt::event_sync(p.event)

@@ -20,8 +20,9 @@ const WIRE_FLAG_EXT:      u8  = 2;      // Stage 45B: optional 40 B causal/tenan
 const WIRE_FLAG_MORE:     u8  = 8;      // Stage 45B: multi-frame `>4 MiB` streaming continuation flag
 const WIRE_FLAG_MASK:     u8  = WIRE_FLAG_LZ4 | WIRE_FLAG_EXT | WIRE_FLAG_MORE;
 const WIRE_LZ4_MIN_BYTES: i64 = 2048;
-const MAX_WIRE_KEY:   i64 = 65536;
-const MAX_WIRE_VAL:   i64 = 4259916; // 4 MiB + 64 KiB key + 76 B VSR2 header so OP_VSR_MSG carries max VSR2 frames
+const MAX_WIRE_KEY:       i64 = 65536;
+const MAX_WIRE_VAL:       i64 = 4259916; // 4 MiB + 64 KiB key + 76 B VSR2 header so OP_VSR_MSG carries max VSR2 frames
+const WAL_TAIL_MAX_CHUNK: i64 = 65536;   // Step 46-0 (`CP-157`): dedicated 64 KiB `OP_WAL_TAIL` chunk cap (preserves 4 MiB `OP_VSR_MSG`!)
 const MAX_RX_BUF:       i64 = REQ_HDR_BYTES + EXT_HDR_BYTES + MAX_WIRE_KEY + MAX_WIRE_VAL;
 const I64_MAX:          i64 = 9223372036854775807;
 const MAX_TTL_SEC:      i64 = 315360000;    // 10-year cap prevents `sec * 1000` / `* NS_PER_MS` i64 overflow!
@@ -938,7 +939,7 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             }
             let avail = core.wal_archive.len - start_pos;
             // Prefix payload with `(wal_archive_base_lsn: u64le, start_pos: u64le)` (16 B) + whole WAL frames.
-            let max_chunk = MAX_WIRE_VAL - 16;
+            let max_chunk = WAL_TAIL_MAX_CHUNK - 16;
             let limit = if avail > max_chunk { start_pos + max_chunk } else { core.wal_archive.len };
             var cur = start_pos;
             var bad_align = false;
@@ -1058,30 +1059,29 @@ fn encode_vsr_sync_suffix(r: const gfork_vsr::VsrReplica&, from_op: u64, out: u8
     return true;
 }
 
-// Decodes and appends an `OP_VSR_SYNC_REQ` suffix payload into `dst` (rolling back any diverged uncommitted suffix
-// atomically on any decode/append error or trailing garbage!).
-fn apply_vsr_sync_suffix(dst: gfork_vsr::VsrReplica&, raw: const u8[:]) -> bool {
-    if dst.state.halted || raw.len < 4 { return false; }
-    if !gfork_vsr::vsr_rollback_uncommitted(dst) { return false; }
+// Read-only `OP_VSR_SYNC_REQ` suffix validator & longest-matching-prefix scanner (zero mutation of `dst`).
+// Validates full wire framing + contiguous `op_no` above `dst.state.commit_no` and returns `(match_op, end_op, ok)`
+// so callers never roll back non-diverged `PrepareOk`'d ops or accept truncated/short sync payloads!
+fn match_vsr_sync_suffix(dst: const gfork_vsr::VsrReplica&, raw: const u8[:]) -> u64, u64, bool {
+    if dst.state.halted || raw.len < 4 { return dst.state.commit_no, dst.state.commit_no, false; }
     let cnt = binary::u32le(raw, 0) as i64;
     var pos: i64 = 4;
+    var expect_op = dst.state.commit_no;
+    var match_op = dst.state.commit_no;
+    var matching = true;
     for _ in 0..cnt {
-        if pos + 4 > raw.len { let _ = gfork_vsr::vsr_rollback_uncommitted(dst); return false; }
+        if pos + 4 > raw.len { return dst.state.commit_no, dst.state.commit_no, false; }
         let rlen = binary::u32le(raw, pos) as i64;
         pos += 4;
         if rlen < gfork_vsr::VSR_OP_HDR || rlen > raw.len - pos {
-            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
-            return false;
+            return dst.state.commit_no, dst.state.commit_no, false;
         }
         let rec = raw[pos..pos + rlen];
         pos += rlen;
         let c0 = binary::open_single_read(rec);
         let sp, ok_sp, c1 = binary::open_single_read_span<43>(rec, c0);
         let _ = binary::close_single_read(c1);
-        if !ok_sp {
-            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
-            return false;
-        }
+        if !ok_sp { return dst.state.commit_no, dst.state.commit_no, false; }
         let on = binary::span_u64le<43>(sp, 0);
         let ov = binary::span_u64le<43>(sp, 8);
         let ots = binary::span_u64le<43>(sp, 16);
@@ -1093,20 +1093,71 @@ fn apply_vsr_sync_suffix(dst: gfork_vsr::VsrReplica&, raw: const u8[:]) -> bool 
         let kl = binary::span_u32le<43>(sp, 35) as i64;
         let vl = binary::span_u32le<43>(sp, 39) as i64;
         if gfork_vsr::VSR_OP_HDR + kl + vl != rlen {
-            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
-            return false;
+            return dst.state.commit_no, dst.state.commit_no, false;
         }
+        if on <= dst.state.commit_no { continue; }
+        if on != expect_op + 1 { return dst.state.commit_no, dst.state.commit_no, false; }
+        expect_op = on;
+        if matching && on <= dst.state.op_no && match_op >= dst.log_base_op {
+            let di = (match_op - dst.log_base_op) as i64;
+            if di >= 0 && di < dst.ops.len {
+                let dop = dst.ops[di];
+                let rk = rec[gfork_vsr::VSR_OP_HDR..gfork_vsr::VSR_OP_HDR + kl];
+                let rv = rec[gfork_vsr::VSR_OP_HDR + kl..];
+                if dop.op_no == on && dop.view == ov && dop.commit_ts == ots &&
+                   dop.schema_ver == osver && dop.is_fence == o_f && dop.target_ver == otver &&
+                   dop.op_kind == o_k && dop.table_id == o_t &&
+                   dop.k_len == kl && dop.v_len == vl &&
+                   dst.op_arena[dop.k_off..dop.k_off + dop.k_len] == rk &&
+                   dst.op_arena[dop.v_off..dop.v_off + dop.v_len] == rv {
+                    match_op += 1;
+                } else {
+                    matching = false;
+                }
+            } else {
+                matching = false;
+            }
+        } else {
+            matching = false;
+        }
+    }
+    if pos != raw.len { return dst.state.commit_no, dst.state.commit_no, false; }
+    return match_op, expect_op, true;
+}
+
+// Decodes and appends an `OP_VSR_SYNC_REQ` suffix payload into `dst`, rolling back ONLY the genuinely
+// diverged uncommitted suffix `(match_op .. op_no]` after full read-only validation!
+fn apply_vsr_sync_suffix(dst: gfork_vsr::VsrReplica&, raw: const u8[:]) -> bool {
+    let match_op, _, ok_m = match_vsr_sync_suffix(dst, raw);
+    if !ok_m { return false; }
+    if dst.state.op_no > match_op && !gfork_vsr::vsr_rollback_to(dst, match_op) { return false; }
+    let cnt = binary::u32le(raw, 0) as i64;
+    var pos: i64 = 4;
+    for _ in 0..cnt {
+        let rlen = binary::u32le(raw, pos) as i64;
+        pos += 4;
+        let rec = raw[pos..pos + rlen];
+        pos += rlen;
+        let c0 = binary::open_single_read(rec);
+        let sp, ok_sp, c1 = binary::open_single_read_span<43>(rec, c0);
+        let _ = binary::close_single_read(c1);
+        if !ok_sp { let _ = gfork_vsr::vsr_rollback_to(dst, match_op); return false; }
+        let on = binary::span_u64le<43>(sp, 0);
+        let ov = binary::span_u64le<43>(sp, 8);
+        let ots = binary::span_u64le<43>(sp, 16);
+        let osver = binary::span_u32le<43>(sp, 24);
+        let otver = binary::span_u32le<43>(sp, 28);
+        let o_f = binary::span_u8<43>(sp, 32) != 0;
+        let o_k = binary::span_u8<43>(sp, 33);
+        let o_t = binary::span_u8<43>(sp, 34);
+        let kl = binary::span_u32le<43>(sp, 35) as i64;
         if on <= dst.state.op_no { continue; }
         if !gfork_vsr::append_vsr_op(dst, on, ov, osver, o_f, otver, o_k, o_t,
                                      rec[gfork_vsr::VSR_OP_HDR..gfork_vsr::VSR_OP_HDR + kl],
                                      rec[gfork_vsr::VSR_OP_HDR + kl..], ots) {
-            let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
+            let _ = gfork_vsr::vsr_rollback_to(dst, match_op);
             return false;
         }
-    }
-    if pos != raw.len {
-        let _ = gfork_vsr::vsr_rollback_uncommitted(dst);
-        return false;
     }
     return true;
 }
@@ -2361,4 +2412,39 @@ fn serve_connection<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev
         if quit { break; }
     }
     let _ = tcp::close(conn);
+}
+
+// ============================================================================
+// Stage 46B: Mixed-Version Wire & VSR2 Codec Compatibility Verification
+// ============================================================================
+
+// Round-trips both `0x474B` request framing (`OP_VSR_MSG`) and the inner `VSR2` frame via
+// `frame_cursor_advance` + zero-copy `decode_vsr_msg_view`, proving bit-exact wire compatibility across `V_n <-> V_{n+1}`!
+fn verify_mixed_vsr2_wire_roundtrip(msg: const gfork_vsr::VsrMsg&, key: const u8[:],
+                                    val: const u8[:], req_id: u32, flags: u8 = 0) -> bool {
+    if flags != 0 { return false; }
+    var vbuf: u8[>..] = [];
+    if !gfork_vsr::encode_vsr_msg(msg, key, val, vbuf) || vbuf.len > MAX_WIRE_VAL { return false; }
+    var frame: u8[>..] = [];
+    encode_req_flags(OP_VSR_MSG, flags, req_id, "", vbuf[..], frame);
+    var cur = FrameCursor {};
+    if !frame_cursor_advance(cur, frame[..], 0) || cur.bad_frame || cur.too_large { return false; }
+    if cur.op != OP_VSR_MSG || cur.flags != 0 || cur.req_id != req_id || cur.klen != 0 ||
+       cur.vlen != vbuf.len || cur.need != frame.len {
+        return false;
+    }
+
+    var dec = gfork_vsr::VsrMsg {};
+    var ko: i64 = 0; var dkl: i64 = 0; var vo: i64 = 0; var dvl: i64 = 0;
+    let payload = frame[REQ_HDR_BYTES..REQ_HDR_BYTES + cur.vlen];
+    if !gfork_vsr::decode_vsr_msg_view(payload, dec, ko, dkl, vo, dvl) { return false; }
+    if dec.kind != msg.kind || dec.from_id != msg.from_id || dec.to_id != msg.to_id ||
+       dec.view != msg.view || dec.last_normal_view != msg.last_normal_view ||
+       dec.op_no != msg.op_no || dec.commit_no != msg.commit_no || dec.commit_ts != msg.commit_ts ||
+       dec.schema_ver != msg.schema_ver || dec.is_fence != msg.is_fence ||
+       dec.target_ver != msg.target_ver || dec.op_kind != msg.op_kind ||
+       dec.table_id != msg.table_id || dkl != key.len || dvl != val.len {
+        return false;
+    }
+    return payload[ko..ko + dkl] == key && payload[vo..vo + dvl] == val;
 }

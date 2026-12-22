@@ -165,7 +165,7 @@ struct Dfa { start: i32, match_end: i32, special: i32, eoi: i32, starts: i32[4],
 // forward DFA is in its start state: by the prefix test, by the inner byte,
 // to the next line start where every match starts at one, by SIMD Teddy
 // multi-literal prefiltering, or not at all.
-enum Skip { Scan, Prefix, Inner, Line, Teddy }
+enum Skip { Scan, Prefix, PrefixLit, Inner, Line, Teddy }
 
 // The prefix test: every match is at least `len` bytes long, and its bytes
 // at offsets `at1` and `at2` lie in `set1` and `set2`, so a match can only
@@ -200,7 +200,8 @@ struct Regex {
     places:  Place[],
     prog:    Inst[],
     sets:    (bool[256])[],
-    literal: u8[],           // non-empty when the entire pattern is an exact literal
+    literal:    u8[],        // non-empty when the entire pattern is an exact literal
+    prefix_lit: u8[],        // non-empty (len >= 3) when every match starts with this exact prefix literal
 }
 
 // --- byte sets -----------------------------------------------------------------
@@ -277,7 +278,7 @@ fn nothing() -> Regex {
         skip:    Skip.Scan,
         filter:  Prefilter { len: 0, at1: 0, at2: 0, set1: none, set2: none },
         teddy:   search::teddy_empty(), inner: none,
-        fwd:     dead, rev: dead, before: dead, places: [], prog: [Inst.Match], sets: [], literal: [],
+        fwd:     dead, rev: dead, before: dead, places: [], prog: [Inst.Match], sets: [], literal: [], prefix_lit: [],
     };
 }
 
@@ -899,6 +900,24 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     // Where every match starts at a line start, the next newline is the
     // place to look, unless the prefix test is rarer still. The inner byte
     // is not used with assertions, which the part before it could hold.
+    // Extract guaranteed exact leading literal prefix (`len >= 3`) from `prefix` sets
+    // so patterns like `err_[0-9]+` skip at AVX2 rare-byte-pair `find_bytes` speed!
+    var plit_buf: u8[>..] = [];
+    if !no_dfa && !has_teddy && prefix.len >= 3 {
+        for j in 0..prefix.len {
+            var cnt: i64 = 0;
+            var ch: u8 = 0;
+            for b in 256 {
+                if prefix[j][b] {
+                    cnt += 1;
+                    ch = b as u8;
+                    if cnt > 1 { break; }
+                }
+            }
+            if cnt == 1 { plit_buf.push(ch); } else { break; }
+        }
+        if plit_buf.len < 3 { plit_buf.clear(); }
+    }
     var skip = Skip.Scan;
     var bprog: Inst[>..] = [];
     var bentry = push(bprog, Inst.Match);
@@ -907,6 +926,8 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     } else if !no_dfa {
         if looks && anchored(root, false) {
             // one attempt, at the start of the text: no place to skip to
+        } else if plit_buf.len >= 3 {
+            skip = Skip.PrefixLit;
         } else if looks && anchored(root, true) && filter_share >= frequency('\n') / 100.0 {
             skip = Skip.Line;
             inner = [false; 256];
@@ -960,6 +981,7 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
         prog:       copy(prog),
         sets:       copy(sets),
         literal:    copy(lit_buf),
+        prefix_lit: copy(plit_buf),
     };
     if too_big { stop(str("regex: the pattern's DFA would be too large: ", pattern)); }
     return re;
@@ -1377,11 +1399,24 @@ fn skip_teddy(t: const search::Teddy&, text: const u8[:], i: i64) -> i64 {
     return if p >= 0 { p } else { text.len };
 }
 
+inline fn skip_prefix_lit(f: Prefilter&, lit: const u8[:], text: u8[:], i: i64) -> i64 {
+    let fits = text.len - max(f.len, lit.len) + 1;
+    var pos = i;
+    while pos < fits {
+        let p = skip_prefix(f, text, pos);
+        if p >= fits { return text.len; }
+        if text[p..p + lit.len] == lit { return p; }
+        pos = p + 1;
+    }
+    return text.len;
+}
+
 // Where the search goes on when the forward DFA is in its start state at
 // i, which no match starts before: the first position a match can start at.
 fn resume(re: Regex&, text: u8[:], i: i64) -> i64 {
     match re.skip {
         Prefix => skip_prefix(re.filter, text, i),
+        PrefixLit => skip_prefix_lit(re.filter, re.prefix_lit, text, i),
         Inner => skip_inner(re, text, i),
         Teddy => skip_teddy(re.teddy, text, i),
         Scan => i,
@@ -1467,6 +1502,7 @@ fn find_end_looks(re: Regex&, text: u8[:], at: i64) -> i64 {
     fn resume(i: i64) -> i64 {
         match re.skip {
             Prefix => skip_prefix(re.filter, text, i),
+            PrefixLit => skip_prefix_lit(re.filter, re.prefix_lit, text, i),
             Line => skip_line(re, text, i),
             Teddy => skip_teddy(re.teddy, text, i),
             _ => i,         // the inner byte is not used with assertions

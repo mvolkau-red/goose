@@ -479,3 +479,334 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
     }
     return rep;
 }
+
+// ============================================================================
+// Phase 46 / Stage 46A: Compile-Time `#pii`/`#secret` Replay Scrubbing Reflection
+// ============================================================================
+
+const SCRUB_SAFE:   u8 = 0;
+const SCRUB_PII:    u8 = 1;
+const SCRUB_SECRET: u8 = 2;
+
+// Classifies a single field `(owner, fname, fty)` transitively as `SCRUB_SECRET` (2), `SCRUB_PII` (1), or `SCRUB_SAFE` (0).
+// Matches BOTH whole-struct/variant notes (`ow == owner`) AND direct field notes (`ow == owner + "." + fname`).
+fn ct_classify_field_sensitivity(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
+                                 aliases: const DeclAlias[:], rnotes: const DeclNote[:],
+                                 owner: const u8[:], fname: const u8[:], fty: const u8[:]) -> u8 {
+    var direct_pii = false;
+    for rn in rnotes {
+        let nm = decl_str(pool, rn.name);
+        if nm != "secret" && nm != "pii" { continue; }
+        let ow = decl_str(pool, rn.owner);
+        let dot = find_byte(ow, '.');
+        let matched = ow == owner || (dot > 0 && ow[..dot] == owner && ow[dot + 1..] == fname);
+        if matched {
+            if nm == "secret" { return SCRUB_SECRET; }
+            direct_pii = true;
+        }
+    }
+    if ct_type_has_note(pool, fds, vars, aliases, rnotes, owner, fty, "secret", 0) {
+        return SCRUB_SECRET;
+    }
+    if direct_pii || ct_type_has_note(pool, fds, vars, aliases, rnotes, owner, fty, "pii", 0) {
+        return SCRUB_PII;
+    }
+    return SCRUB_SAFE;
+}
+
+fn ct_push_scrub_rule(names: (const u8[:])[>..]&, kinds: u8[>..]&, fnm: const u8[:], k: u8) {
+    if k == SCRUB_SAFE || fnm.len == 0 { return; }
+    for i in 0..names.len {
+        if names[i] == fnm {
+            if k > kinds[i] { kinds[i] = k; }
+            return;
+        }
+    }
+    names.push(fnm);
+    kinds.push(k);
+}
+
+// Stage-1 `#insert #run sm::ct_emit_replay_scrub_rules();` emitter:
+// reflects over ALL structs (incl. whole-struct `#pii`/`#secret`) AND enum variant fields (`#sm::machine` cmds/events)
+// and emits `.rodata` `REPLAY_SCRUB_FIELDS` + `REPLAY_SCRUB_KINDS` (`1 = #pii`, `2 = #secret`)!
+fn ct_emit_replay_scrub_rules() {
+    let pool    = decl_pool();
+    let sts     = decl_structs();
+    let fds     = decl_fields();
+    let vars    = decl_variants();
+    let aliases = decl_aliases();
+    let rnotes_all = decl_notes();
+    // Stage 47B (`CP-166`): 1-pass `#secret`/`#pii` prefilter avoids O(S * F * N_all_notes) `#run` scan!
+    var rnotes: DeclNote[>..] = [];
+    for rn in rnotes_all {
+        let nm = decl_str(pool[..], rn.name);
+        if nm == "secret" || nm == "pii" { rnotes.push(rn); }
+    }
+
+    var names: (const u8[:])[>..] = [];
+    var kinds: u8[>..] = [];
+    if rnotes.len > 0 {
+        for st in sts {
+            let owner = decl_str(pool[..], st.name);
+            for fd in fds {
+                if decl_str(pool[..], fd.owner) != owner { continue; }
+                let fnm = decl_str(pool[..], fd.name);
+                let fty = ct_trim(decl_str(pool[..], fd.ty));
+                let k = ct_classify_field_sensitivity(pool[..], fds[..], vars[..], aliases[..], rnotes[..], owner, fnm, fty);
+                ct_push_scrub_rule(names, kinds, fnm, k);
+            }
+        }
+        // Also reflect enum variant fields (`Enum.Variant` + `Enum.Variant.field`) for `#sm::machine` commands/events!
+        for vr in vars {
+            let vow = decl_str(pool[..], vr.owner);
+            let vname = decl_str(pool[..], vr.name);
+            var var_k: u8 = SCRUB_SAFE;
+            for rn in rnotes {
+                let nm = decl_str(pool[..], rn.name);
+                let ow = decl_str(pool[..], rn.owner);
+                if ow == vow || ct_var_owner_eq(ow, vow, vname, false) {
+                    let nk = if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII };
+                    if nk > var_k { var_k = nk; }
+                }
+            }
+            for fd in fds {
+                let fow = decl_str(pool[..], fd.owner);
+                if !ct_var_owner_eq(fow, vow, vname, false) { continue; }
+                let fnm = decl_str(pool[..], fd.name);
+                let fty = ct_trim(decl_str(pool[..], fd.ty));
+                var fk = var_k;
+                for rn in rnotes {
+                    let nm = decl_str(pool[..], rn.name);
+                    let ow = decl_str(pool[..], rn.owner);
+                    if ow.len == fow.len + 1 + fnm.len && ow[..fow.len] == fow && ow[fow.len] == '.' && ow[fow.len + 1..] == fnm {
+                        let nk = if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII };
+                        if nk > fk { fk = nk; }
+                    }
+                }
+                if fk < SCRUB_SECRET && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "secret", 0) {
+                    fk = SCRUB_SECRET;
+                } else if fk < SCRUB_PII && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "pii", 0) {
+                    fk = SCRUB_PII;
+                }
+                ct_push_scrub_rule(names, kinds, fnm, fk);
+            }
+        }
+    }
+
+    var out: u8[>..] = [];
+    let n = names.len;
+    format(out, "const REPLAY_SCRUB_COUNT: i64 = ", n, ";\n");
+    if n == 0 {
+        out.append("const REPLAY_SCRUB_FIELDS: (const u8[:])[1] = [\"\"];\n");
+        out.append("const REPLAY_SCRUB_KINDS: u8[1] = [0];\n");
+    } else {
+        format(out, "const REPLAY_SCRUB_FIELDS: (const u8[:])[", n, "] = [");
+        for i in 0..n {
+            if i > 0 { out.append(", "); }
+            out.push('"');
+            out.append(names[i]);
+            out.push('"');
+        }
+        out.append("];\n");
+        format(out, "const REPLAY_SCRUB_KINDS: u8[", n, "] = [");
+        for i in 0..n {
+            if i > 0 { out.append(", "); }
+            format(out, kinds[i]);
+        }
+        out.append("];\n");
+    }
+    emit(out[..]);
+}
+
+// Fail-closed output leak audit: confirms 0 non-empty raw `#pii`/`#secret` byte sequences appear in `buf`.
+pure fn replay_audit_no_raw_leak(buf: const u8[:], raw_sensitive: const (const u8[:])[:]) -> bool {
+    for needle in raw_sensitive {
+        if needle.len > 0 && find(buf, needle) >= 0 { return false; }
+    }
+    return true;
+}
+
+// ============================================================================
+// Stage 46B: Exact BFS Mixed-Version Rolling-Upgrade & Rollback Verifier
+// ============================================================================
+// Exhaustively explores every reachable heterogeneous (`N_old` V_n + `N_new` V_{n+1})
+// rolling-upgrade, leader-failover (`V_n <-> V_{n+1}`), emergency-rollback (`V_{n+1} -> V_n`),
+// and `version_fence` barrier state to prove global safety or emit the shortest counterexample!
+
+const MV_STEP_INIT:         u8 = 0;
+const MV_STEP_UPGRADE_NODE: u8 = 1;
+const MV_STEP_FAILOVER:     u8 = 2;
+const MV_STEP_ROLLBACK:     u8 = 3;
+const MV_STEP_FENCE_COMMIT: u8 = 4;
+const MV_STEP_EMIT_V2_OP:   u8 = 5;
+
+const MV_VIOL_NONE:               u8 = 0;
+const MV_VIOL_BREAKING_WIRE:      u8 = 1;
+const MV_VIOL_V1_SEES_IRREV_V2:   u8 = 2;
+const MV_VIOL_PREMATURE_FENCE:    u8 = 3;
+const MV_VIOL_POST_FENCE_ROLLBK:  u8 = 4;
+
+struct MixedVerBfsConfig {
+    n_replicas:            i64  = 3,
+    has_breaking_wire:     bool = false,
+    has_irreversible_v2:   bool = false,
+    has_version_fence:     bool = false,
+    fence_require_all:     bool = true,
+    fence_blocks_rollback: bool = true,
+}
+
+struct MixedVerBfsResult {
+    safe:                   bool   = true,
+    states_visited:         i64    = 0,
+    transitions:            i64    = 0,
+    mixed_failover_states:  i64    = 0,
+    rollback_states:        i64    = 0,
+    violation_code:         u8     = MV_VIOL_NONE,
+    cex_len:                i64    = 0,
+    cex_steps:              u8[16] = [0; 16],
+}
+
+// Packs `(n_new: 0..7, primary_is_new: 0..1, fence_committed: 0..1, v2_emitted: 0..1, rolled_back: 0..1)` into `0..127`.
+pure fn mv_pack_state(n_new: i64, p_new: bool, fenced: bool, v2_op: bool, rbk: bool) -> i64 {
+    return (n_new & 7) |
+           (if p_new  { 8  } else { 0 }) |
+           (if fenced { 16 } else { 0 }) |
+           (if v2_op  { 32 } else { 0 }) |
+           (if rbk    { 64 } else { 0 });
+}
+
+pure fn mv_step_name(step: u8) -> const u8[:] {
+    if step == MV_STEP_UPGRADE_NODE { return "upgrade_node_v1_to_v2"; }
+    if step == MV_STEP_FAILOVER     { return "leader_failover_v1_v2"; }
+    if step == MV_STEP_ROLLBACK     { return "emergency_rollback_v2_to_v1"; }
+    if step == MV_STEP_FENCE_COMMIT { return "commit_version_fence_v2"; }
+    if step == MV_STEP_EMIT_V2_OP   { return "emit_irreversible_v2_op"; }
+    return "init_v1_cluster";
+}
+
+pure fn mv_violation_name(code: u8) -> const u8[:] {
+    if code == MV_VIOL_BREAKING_WIRE     { return "breaking_wire_or_record_in_mixed_quorum"; }
+    if code == MV_VIOL_V1_SEES_IRREV_V2  { return "v1_replica_exposed_to_irreversible_v2_without_fence"; }
+    if code == MV_VIOL_PREMATURE_FENCE   { return "version_fence_activated_before_100pct_quorum"; }
+    if code == MV_VIOL_POST_FENCE_ROLLBK { return "rollback_allowed_after_committed_version_fence"; }
+    return "none";
+}
+
+pure fn mv_check_state_inv(cfg: MixedVerBfsConfig, n_new: i64, fenced: bool, v2_op: bool, last_step: u8) -> u8 {
+    let n = cfg.n_replicas;
+    if cfg.has_breaking_wire && n_new > 0 && n_new < n { return MV_VIOL_BREAKING_WIRE; }
+    if v2_op && n_new < n { return MV_VIOL_V1_SEES_IRREV_V2; }
+    if fenced && n_new < n {
+        return if last_step == MV_STEP_ROLLBACK { MV_VIOL_POST_FENCE_ROLLBK } else { MV_VIOL_PREMATURE_FENCE };
+    }
+    return MV_VIOL_NONE;
+}
+
+fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
+    var res = MixedVerBfsResult {};
+    let n = cfg.n_replicas;
+    if n < 3 || n > 6 {
+        res.safe = false;
+        res.violation_code = MV_VIOL_BREAKING_WIRE;
+        return res;
+    }
+    let quorum = (n / 2) + 1;
+    var visited: bool[128] = [false; 128];
+    var parent:  i64[128]  = [-1; 128];
+    var pstep:   u8[128]   = [MV_STEP_INIT; 128];
+    var queue:   i64[128]  = [0; 128];
+    var qh: i64 = 0;
+    var qt: i64 = 0;
+
+    let init_id = mv_pack_state(0, false, false, false, false);
+    visited[init_id] = true;
+    queue[qt] = init_id;
+    qt += 1;
+
+    var next_ids:   i64[8] = [0; 8];
+    var next_steps: u8[8]  = [0; 8];
+
+    while qh < qt {
+        let cur = queue[qh];
+        qh += 1;
+        res.states_visited += 1;
+
+        let n_new  = cur & 7;
+        let p_new  = (cur & 8) != 0;
+        let fenced = (cur & 16) != 0;
+        let v2_op  = (cur & 32) != 0;
+        let rbk    = (cur & 64) != 0;
+        if n_new > 0 && n_new < n && p_new { res.mixed_failover_states += 1; }
+        if rbk { res.rollback_states += 1; }
+
+        let viol = mv_check_state_inv(cfg, n_new, fenced, v2_op, pstep[cur]);
+        if viol != MV_VIOL_NONE {
+            res.safe = false;
+            res.violation_code = viol;
+            // Reconstruct shortest BFS counterexample path back to `init_id`.
+            var rev: u8[16] = [0; 16];
+            var rlen: i64 = 0;
+            var walk = cur;
+            while walk >= 0 && parent[walk] >= 0 && rlen < 16 {
+                rev[rlen] = pstep[walk];
+                rlen += 1;
+                walk = parent[walk];
+            }
+            res.cex_len = rlen;
+            for ci in 0..rlen { res.cex_steps[ci] = rev[rlen - 1 - ci]; }
+            return res;
+        }
+
+        var nn: i64 = 0;
+        // 1. Rolling upgrade one `V_n` node -> `V_{n+1}`.
+        if n_new < n {
+            let nx = n_new + 1;
+            let np = if nx == n { true } else { p_new };
+            next_ids[nn] = mv_pack_state(nx, np, fenced, v2_op, rbk);
+            next_steps[nn] = MV_STEP_UPGRADE_NODE;
+            nn += 1;
+        }
+        // 2. Leader failover between `V_n` and `V_{n+1}` primaries in mixed cluster.
+        if n_new > 0 && n_new < n {
+            next_ids[nn] = mv_pack_state(n_new, !p_new, fenced, v2_op, rbk);
+            next_steps[nn] = MV_STEP_FAILOVER;
+            nn += 1;
+        }
+        // 3. Emergency rollback one `V_{n+1}` node -> `V_n` (blocked if `fence_committed && fence_blocks_rollback`).
+        if n_new > 0 && !(fenced && cfg.fence_blocks_rollback) {
+            let nx = n_new - 1;
+            let np = if nx == 0 { false } else { p_new };
+            next_ids[nn] = mv_pack_state(nx, np, fenced, v2_op, true);
+            next_steps[nn] = MV_STEP_ROLLBACK;
+            nn += 1;
+        }
+        // 4. Commit `version_fence(V_{n+1})` on `V_{n+1}` primary.
+        if cfg.has_version_fence && !fenced && p_new {
+            let need = if cfg.fence_require_all { n } else { quorum };
+            if n_new >= need {
+                next_ids[nn] = mv_pack_state(n_new, p_new, true, v2_op, rbk);
+                next_steps[nn] = MV_STEP_FENCE_COMMIT;
+                nn += 1;
+            }
+        }
+        // 5. Emit irreversible `V_{n+1}` state/effect op on `V_{n+1}` primary (gated by `version_fence` if configured!).
+        if cfg.has_irreversible_v2 && !v2_op && p_new && (!cfg.has_version_fence || fenced) {
+            next_ids[nn] = mv_pack_state(n_new, p_new, fenced, true, rbk);
+            next_steps[nn] = MV_STEP_EMIT_V2_OP;
+            nn += 1;
+        }
+
+        for k in 0..nn {
+            res.transitions += 1;
+            let nid = next_ids[k];
+            if !visited[nid] {
+                visited[nid] = true;
+                parent[nid] = cur;
+                pstep[nid] = next_steps[k];
+                queue[qt] = nid;
+                qt += 1;
+            }
+        }
+    }
+    return res;
+}

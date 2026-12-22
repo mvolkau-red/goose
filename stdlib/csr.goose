@@ -43,6 +43,15 @@ pure fn csr_get(c: const CsrBytes&, i: i64) -> const u8[:] {
     return c.data[lo..hi];
 }
 
+// Linear scan returning the first row index matching `needle`, or -1 if absent.
+pure fn csr_find(c: const CsrBytes&, needle: const u8[:]) -> i64 {
+    let n = csr_len(c);
+    for i in 0..n {
+        if csr_get(c, i) == needle { return i; }
+    }
+    return -1;
+}
+
 pure fn csr_offs_bytes(c: const CsrBytes&) -> const u8[:] {
     return bytes_of(c.offs[..]);
 }

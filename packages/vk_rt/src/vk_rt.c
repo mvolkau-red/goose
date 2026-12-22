@@ -675,6 +675,9 @@ struct VkCtxObj {
     VkPhysicalDeviceMemoryProperties mprops;
     /* Reusable staging buffer (bounded 64 MiB cap) for Discrete transfers (guarded by mu). */
     VkBufObj *stage;
+    /* GI-04/05: 2-slot double-buffered async D2H staging ring (0 vkAllocateMemory per frame). */
+    VkBufObj *d2h_stages[2];
+    int       d2h_in_use[2];
     /* Pooled reusable compute passes (0 vkAllocateMemory/vkCreateDescriptorPool per pass). */
     VkPassObj *pass_pool[GVK_PASS_POOL_SIZE];
     /* Retired lists drained cleanly in gvk_ctx_destroy_now after DeviceWaitIdle (0 VVL DestroyDevice leaks). */
@@ -1290,6 +1293,10 @@ static void gvk_ctx_destroy_now(VkCtxObj *c) {
         if (c->xfer_fence) { c->DestroyFence(c->dev, c->xfer_fence, NULL); c->xfer_fence = 0; }
         if (c->xfer_cpool) { c->DestroyCommandPool(c->dev, c->xfer_cpool, NULL); c->xfer_cpool = 0; }
         if (c->stage) { gvk_destroy_buf_hw(c->stage); c->stage = NULL; }
+        for (int i = 0; i < 2; i++) {
+            if (c->d2h_stages[i]) { gvk_destroy_buf_hw(c->d2h_stages[i]); c->d2h_stages[i] = NULL; }
+            c->d2h_in_use[i] = 0;
+        }
         if (c->pcache) { c->DestroyPipelineCache(c->dev, c->pcache, NULL); c->pcache = 0; }
         if (c->cpool) { c->DestroyCommandPool(c->dev, c->cpool, NULL); c->cpool = 0; }
         c->DestroyDevice(c->dev, NULL);
@@ -1765,6 +1772,225 @@ int32_t goose_vk_download_u64(uint64_t ctx_h, uint64_t buf_h, gvk_sl_u64 dst) {
     VkBufObj *b = (VkBufObj *)(uintptr_t)buf_h;
     if (!b || dst.len < 0 || (uint64_t)dst.len > b->size / 8ULL) return -1;
     return gvk_download_raw((VkCtxObj *)(uintptr_t)ctx_h, b, 0, dst.data, (uint64_t)dst.len * 8ULL);
+}
+
+/* GI-04/05: Non-blocking 2-slot double-buffered VkFence async D2H readback (symmetric with CUDA CUevent). */
+typedef struct {
+    VkCtxObj       *ctx;
+    VkBufObj       *stage;
+    VkBufObj       *uma_buf;
+    VkCommandBuffer cmd;
+    VkFence         fence;
+    uint64_t        nbytes;
+    int             slot_idx;
+} VkAsyncD2h;
+
+uint64_t goose_vk_dtoh_async(uint64_t ctx_h, uint64_t buf_h, int64_t nbytes) {
+    VkCtxObj *c = (VkCtxObj *)(uintptr_t)ctx_h;
+    VkBufObj *b = (VkBufObj *)(uintptr_t)buf_h;
+    if (!c || !b || b->ctx != c || nbytes <= 0 || (uint64_t)nbytes > b->size) return 0;
+    VkAsyncD2h *req = (VkAsyncD2h *)calloc(1, sizeof(VkAsyncD2h));
+    if (!req) return 0;
+    req->ctx = c;
+    req->nbytes = (uint64_t)nbytes;
+    req->slot_idx = -1;
+    gvk_ctx_lock(c);
+    if (c->closing) {
+        gvk_ctx_unlock(c);
+        free(req);
+        return 0;
+    }
+    c->live_children++;
+    if (b->mapped) {
+        gvk_ctx_unlock(c);
+        req->uma_buf = b;
+        return (uint64_t)(uintptr_t)req;
+    }
+    if (c->xfer_inflight && gvk_xfer_sync_locked(c) != 0) {
+        gvk_ctx_unlock(c);
+        gvk_ctx_release_child(c);
+        free(req);
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < 2; i++) {
+        if (!c->d2h_in_use[i]) { slot = i; break; }
+    }
+    VkBufObj *st = NULL;
+    if (slot >= 0) {
+        if (c->d2h_stages[slot] && c->d2h_stages[slot]->size >= (uint64_t)nbytes) {
+            st = c->d2h_stages[slot];
+        } else {
+            uint64_t cap = (uint64_t)nbytes < (65536ULL) ? 65536ULL : (uint64_t)nbytes;
+            if (c->d2h_stages[slot]) { gvk_destroy_buf_hw(c->d2h_stages[slot]); c->d2h_stages[slot] = NULL; }
+            st = gvk_alloc_buf_ex(c, cap, VK_BUF_TRANSFER_DST_BIT,
+                                  VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT,
+                                  VK_MEM_HOST_CACHED_BIT, 1, 1);
+            c->d2h_stages[slot] = st;
+        }
+        if (st) c->d2h_in_use[slot] = 1;
+    } else {
+        st = gvk_alloc_buf_ex(c, (uint64_t)nbytes, VK_BUF_TRANSFER_DST_BIT,
+                              VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT,
+                              VK_MEM_HOST_CACHED_BIT, 1, 1);
+    }
+    if (!st) {
+        gvk_ctx_unlock(c);
+        gvk_ctx_release_child(c);
+        free(req);
+        return 0;
+    }
+    VkCommandBuffer cmd = gvk_begin_oneshot_locked(c);
+    if (!cmd) {
+        if (slot >= 0) c->d2h_in_use[slot] = 0;
+        else gvk_destroy_buf_hw(st);
+        gvk_ctx_unlock(c);
+        gvk_ctx_release_child(c);
+        free(req);
+        return 0;
+    }
+    VkMemoryBarrier pre_mb; memset(&pre_mb, 0, sizeof(pre_mb));
+    pre_mb.sType = VK_STYPE_MEMORY_BARRIER;
+    pre_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    c->CmdPipelineBarrier(cmd, VK_STAGE_COMPUTE_BIT | VK_STAGE_TRANSFER_BIT, VK_STAGE_TRANSFER_BIT,
+                          0, 1, &pre_mb, 0, NULL, 0, NULL);
+    VkBufferCopy reg = { 0, 0, (uint64_t)nbytes };
+    c->CmdCopyBuffer(cmd, b->buf, st->buf, 1, &reg);
+    VkMemoryBarrier post_mb; memset(&post_mb, 0, sizeof(post_mb));
+    post_mb.sType = VK_STYPE_MEMORY_BARRIER;
+    post_mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post_mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    c->CmdPipelineBarrier(cmd, VK_STAGE_TRANSFER_BIT, VK_STAGE_HOST_BIT, 0, 1, &post_mb, 0, NULL, 0, NULL);
+    VkResult r = c->EndCommandBuffer(cmd);
+    VkFence f = 0;
+    if (r == VK_SUCCESS) {
+        VkFenceCreateInfo fci; memset(&fci, 0, sizeof(fci));
+        fci.sType = VK_STYPE_FENCE_CREATE_INFO;
+        r = c->CreateFence(c->dev, &fci, NULL, &f);
+    }
+    if (r == VK_SUCCESS) {
+        VkSubmitInfo si; memset(&si, 0, sizeof(si));
+        si.sType = VK_STYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        r = c->QueueSubmit(c->queue, 1, &si, f);
+    }
+    if (r != VK_SUCCESS) {
+        if (f) c->DestroyFence(c->dev, f, NULL);
+        c->FreeCommandBuffers(c->dev, c->cpool, 1, &cmd);
+        if (slot >= 0) c->d2h_in_use[slot] = 0;
+        else gvk_destroy_buf_hw(st);
+        gvk_ctx_unlock(c);
+        gvk_ctx_release_child(c);
+        gvk_set_res("vkQueueSubmit(dtoh_async)", r);
+        free(req);
+        return 0;
+    }
+    gvk_ctx_unlock(c);
+    req->stage = st;
+    req->cmd = cmd;
+    req->fence = f;
+    req->slot_idx = slot;
+    return (uint64_t)(uintptr_t)req;
+}
+
+static int32_t gvk_dtoh_await_common(uint64_t req_h, void *dst, gs_rref *img_out, uint64_t max_bytes) {
+    if (!req_h) return -1;
+    VkAsyncD2h *req = (VkAsyncD2h *)(uintptr_t)req_h;
+    VkCtxObj *c = req->ctx;
+    uint64_t nb = req->nbytes;
+    if (req->uma_buf) {
+        gvk_uma_sync_inflight(c);
+        int32_t rc = goose_vk_host_invalidate((uint64_t)(uintptr_t)req->uma_buf);
+        void *src_ptr = req->uma_buf->mapped;
+        void *tmp_img = NULL;
+        if (rc == 0) {
+            if (img_out) {
+                tmp_img = malloc((size_t)nb);
+                if (tmp_img) memcpy(tmp_img, src_ptr, (size_t)nb);
+                else rc = -1;
+            } else if (dst && nb <= max_bytes) {
+                memcpy(dst, src_ptr, (size_t)nb);
+            } else {
+                rc = -1;
+            }
+        }
+        free(req);
+        gvk_ctx_release_child(c);
+        if (tmp_img) {
+            gs_bld_append(*img_out, tmp_img, (int64_t)nb);
+            free(tmp_img);
+        }
+        return rc;
+    }
+    VkResult r = c->WaitForFences(c->dev, 1, &req->fence, 1, gvk_load_timeout_ns());
+    int32_t rc = 0;
+    void *tmp_img = NULL;
+    /* Copy out BEFORE taking c->mu: fence is signaled so stage is exclusively owned by req,
+       avoiding mutex contention across multi-MB copies and keeping c->mu free of any longjmp. */
+    if (r == VK_SUCCESS) {
+        if (img_out) {
+            tmp_img = malloc((size_t)nb);
+            if (tmp_img) memcpy(tmp_img, req->stage->mapped, (size_t)nb);
+            else rc = -1;
+        } else if (dst && nb <= max_bytes) {
+            memcpy(dst, req->stage->mapped, (size_t)nb);
+        } else {
+            rc = -1;
+        }
+    }
+    gvk_ctx_lock(c);
+    if (r == VK_SUCCESS) {
+        c->DestroyFence(c->dev, req->fence, NULL);
+        c->FreeCommandBuffers(c->dev, c->cpool, 1, &req->cmd);
+        if (req->slot_idx >= 0) c->d2h_in_use[req->slot_idx] = 0;
+        else gvk_destroy_buf_hw(req->stage);
+    } else {
+        c->has_timed_out = 1;
+        VkRetiredOneshot *ro = (VkRetiredOneshot *)calloc(1, sizeof(VkRetiredOneshot));
+        if (ro) {
+            ro->cmd = req->cmd;
+            ro->fence = req->fence;
+            ro->detached_stage = req->stage;
+            ro->next = c->retired_oneshots;
+            c->retired_oneshots = ro;
+        }
+        if (req->slot_idx >= 0) {
+            c->d2h_stages[req->slot_idx] = NULL;
+            c->d2h_in_use[req->slot_idx] = 0;
+        }
+        gvk_set_res("vkWaitForFences(dtoh_async)", r);
+        rc = -1;
+    }
+    gvk_ctx_unlock(c);
+    free(req);
+    gvk_ctx_release_child(c);
+    if (tmp_img) {
+        gs_bld_append(*img_out, tmp_img, (int64_t)nb);
+        free(tmp_img);
+    }
+    return rc;
+}
+
+int32_t goose_vk_dtoh_await_image(uint64_t req_h, gs_rref out) {
+    return gvk_dtoh_await_common(req_h, NULL, &out, 0);
+}
+int32_t goose_vk_dtoh_await_f32(uint64_t req_h, gvk_sl_f32 dst) {
+    if (dst.len < 0) return gvk_dtoh_await_common(req_h, NULL, NULL, 0);
+    return gvk_dtoh_await_common(req_h, dst.data, NULL, (uint64_t)dst.len * 4ULL);
+}
+int32_t goose_vk_dtoh_await_u32(uint64_t req_h, gvk_sl_u32 dst) {
+    if (dst.len < 0) return gvk_dtoh_await_common(req_h, NULL, NULL, 0);
+    return gvk_dtoh_await_common(req_h, dst.data, NULL, (uint64_t)dst.len * 4ULL);
+}
+int32_t goose_vk_dtoh_await_i32(uint64_t req_h, gvk_sl_i32 dst) {
+    if (dst.len < 0) return gvk_dtoh_await_common(req_h, NULL, NULL, 0);
+    return gvk_dtoh_await_common(req_h, dst.data, NULL, (uint64_t)dst.len * 4ULL);
+}
+int32_t goose_vk_dtoh_await_u64(uint64_t req_h, gvk_sl_u64 dst) {
+    if (dst.len < 0) return gvk_dtoh_await_common(req_h, NULL, NULL, 0);
+    return gvk_dtoh_await_common(req_h, dst.data, NULL, (uint64_t)dst.len * 8ULL);
 }
 
 /* ---- Compute pipeline from GSHD v1 SPIR-V blob ---- */

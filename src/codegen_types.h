@@ -574,6 +574,7 @@ GOOSE_IMPL void CodeGen::EmitCoreTypes() {
     // region for arrays, struct start for resizable-tailed structs) plus
     // the tail element count. A reference to one points at the header.
     tdecls +=
+        "#ifndef GS_TD_CORE_TYPES\n#define GS_TD_CORE_TYPES 1\n"
         "typedef struct { uint8_t *base; int64_t len; } gs_rhdr;\n"
         "typedef struct { gs_rhdr *hdr; gs_stack *stk; } gs_rref;\n"
         "typedef struct { gs_rhdr *hdr; gs_stack *stk; gs_rhdr *fl; gs_stack *flstk; } "
@@ -582,7 +583,7 @@ GOOSE_IMPL void CodeGen::EmitCoreTypes() {
     Append(tdecls,
            "_Static_assert(sizeof(gs_rhdr) == ", PtrBytes() + 8, ", \"gs_rhdr ABI mismatch\");\n",
            "_Static_assert(sizeof(gs_rref) == ", 2 * PtrBytes(), ", \"gs_rref ABI mismatch\");\n",
-           "#endif\n\n");
+           "#endif\n#endif\n\n");
     used.insert("gs_rhdr");
     used.insert("gs_rref");
     used.insert("gs_pref");
@@ -626,7 +627,9 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
                 cdefined.insert(m);
                 auto sub = IsBytesT(r.sub) ? string("uint8_t") :
                            StructLike(r.sub) ? NameCT(r.sub) : CT(r.sub);
+                if (library) Append(tdecls, "#ifndef GS_TD_", name, "\n#define GS_TD_", name, " 1\n");
                 Append(tdecls, "typedef ", sub, " *", name, " GS_ALIGN1;\n");
+                if (library) Append(tdecls, "#endif\n");
             }
             return name;
         }
@@ -652,11 +655,14 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
                 // the element's body may hold this slice (a node type with a
                 // slice of its children): the typedef goes first, the body
                 // after it.
+                if (library) Append(tdecls, "#ifndef GS_TD_", name, "\n#define GS_TD_", name, " 1\n");
                 Append(tdecls, "typedef struct { ", NameCT(t->sub), " *data; int64_t len; } ",
                        name, ";\n"
                        "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)\n"
                        "_Static_assert(sizeof(", name, ") == ", PtrBytes() + 8, ", \"", name, " ABI size mismatch\");\n"
-                       "#endif\n\n");
+                       "#endif\n");
+                if (library) Append(tdecls, "#endif\n");
+                tdecls += "\n";
                 slicects.insert(name);
                 CT(t->sub);
                 return name;
@@ -735,6 +741,7 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
         }
         default: assert(false);
     }
+    if (library) Append(tdecls, "#ifndef GS_TD_", name, "\n#define GS_TD_", name, " 1\n");
     tdecls += d;
     function<bool(TypeExpr *)> has_zero_len_arr = [&](TypeExpr *x) -> bool {
         if (!x) return false;
@@ -759,9 +766,27 @@ GOOSE_IMPL string CodeGen::CT(TypeExpr *t, bool unaligned) {
     if (check_sa) {
         Append(tdecls,
                "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)\n",
-               "_Static_assert(sizeof(", name, ") == ", FixedSize(t), ", \"", name, " ABI size mismatch\");\n",
-               "#endif\n");
+               "_Static_assert(sizeof(", name, ") == ", FixedSize(t), ", \"", name, " ABI size mismatch\");\n");
+        if (library && t->kind == TY_STRUCT) {
+            auto si = SI(t);
+            if (!EmptyLayout(si->st->fields) && !ZeroField(t)) {
+                auto sl = StructLayout(si);
+                if (sl.size == FixedSize(t)) {
+                    for (size_t i = 0; i < si->st->fields.size(); i++) {
+                        auto &f = si->st->fields[i];
+                        if (f.ispad || !si->ftypes[i] || ZeroField(si->ftypes[i])) continue;
+                        if (i < sl.offs.size()) {
+                            Append(tdecls, "_Static_assert(offsetof(struct ", name, ", ",
+                                   Sanitize(f.name), ") == ", sl.offs[i], ", \"", name, ".",
+                                   f.name, " ABI offset mismatch\");\n");
+                        }
+                    }
+                }
+            }
+        }
+        Append(tdecls, "#endif\n");
     }
+    if (library) Append(tdecls, "#endif\n");
     tdecls += "\n";
     return name;
 }
@@ -784,7 +809,11 @@ GOOSE_IMPL string CodeGen::NameCT(TypeExpr *t) {
     EmitCoreTypes();
     auto name = Unique(m);
     ctypes[m] = name;
-    if (StructLike(t)) Append(tdecls, "typedef struct ", name, " ", name, ";\n");
+    if (StructLike(t)) {
+        if (library) Append(tdecls, "#ifndef GS_FWD_", name, "\n#define GS_FWD_", name, " 1\n");
+        Append(tdecls, "typedef struct ", name, " ", name, ";\n");
+        if (library) Append(tdecls, "#endif\n");
+    }
     if (linedirs && (t->kind == TY_STRUCT || t->kind == TY_ENUM)) {
         string g;
         t->Dump(g);
@@ -840,11 +869,12 @@ GOOSE_IMPL void CodeGen::EnsureTagEnum(EnumInst *ei) {
     auto base = raw;
     for (auto n = 1; !tagbases.insert(base).second; n++) base = cat(raw, "_m", n);
     tagprefix[ei] = base;
-    string d = "enum {\n";
+    string d = library ? cat("#ifndef GS_TAG_", base, "\n#define GS_TAG_", base, " 1\nenum {\n")
+                       : string("enum {\n");
     for (size_t vi = 0; vi < ei->en->variants.size(); vi++)
         Append(d, "    ", base, "_", Sanitize(ei->en->variants[vi].name), "_k = ", vi,
                ",\n");
-    d += "};\n\n";
+    d += library ? "};\n#endif\n\n" : "};\n\n";
     tdecls += d;
 }
 

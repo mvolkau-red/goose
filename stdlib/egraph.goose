@@ -1135,7 +1135,8 @@ fn match_nodes_par(n_init: i64,
                    parent: const u32[:], flags: const u8[:], const_val: const i64[:],
                    batches: NodeMatchBatch[:]) {
     #if TARGET_OS != "wasi" {
-        if n_init >= 128 {
+        // Adaptive crossover (`CP-157`): stay 1T below 1,024 e-nodes (avoids thread-pool wakeup tax on small graphs).
+        if n_init >= 1024 {
             par for i in 0..n_init {
                 batches[i] = match_node_pure(i, nodes, node_cls, parent, flags, const_val);
             }

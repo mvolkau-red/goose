@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Gfork Stage 47D — Head-to-Head Browser Storage Benchmark (OPFS GforkCore vs IndexedDB)</title>
+</head>
+<body>
+<pre id="out">Running...</pre>
+<script type="module">
+// Head-to-head real Chromium benchmark: GforkCore OpfsBlockDev (WASM32) vs Native IndexedDB.
+// Zero COOP/COEP headers, zero IndexedDB used by Gfork!
+
+function makeWorkerClient(workerUrl) {
+  const w = new Worker(workerUrl, { type: "module" });
+  let seq = 1;
+  const pend = new Map();
+  w.onmessage = (ev) => {
+    const { id, ok, result, error } = ev.data;
+    const p = pend.get(id);
+    if (!p) return;
+    pend.delete(id);
+    if (ok) p.resolve(result); else p.reject(new Error(error));
+  };
+  w.onerror = (ev) => {
+    const err = new Error(ev?.message || "worker error");
+    for (const p of pend.values()) p.reject(err);
+    pend.clear();
+  };
+  return {
+    call(op, args = {}) {
+      return new Promise((resolve, reject) => {
+        const id = seq++;
+        pend.set(id, { resolve, reject });
+        w.postMessage({ id, op, args });
+      });
+    },
+    terminate() { w.terminate(); },
+  };
+}
+
+function openIdb(dbName) {
+  return new Promise((resolve, reject) => {
+    const del = indexedDB.deleteDatabase(dbName);
+    del.onsuccess = del.onerror = () => {
+      const req = indexedDB.open(dbName, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+        if (!db.objectStoreNames.contains("todos")) db.createObjectStore("todos");
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    };
+  });
+}
+
+function idbPutOne(db, store, k, v, durability = "strict") {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readwrite", { durability });
+    tx.objectStore(store).put(v, k);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function idbGetOne(db, store, k) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readonly");
+    const req = tx.objectStore(store).get(k);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbPutBatch(db, store, n) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readwrite");
+    const os = tx.objectStore(store);
+    for (let i = 0; i < n; i++) os.put(`payload-row-${i}-v1`, `k:${i}`);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function idbScanCount(db, store, prefix) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readonly");
+    const os = tx.objectStore(store);
+    let cnt = 0;
+    const req = os.openCursor();
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (cur) {
+        if (typeof cur.key === "string" && cur.key.startsWith(prefix)) cnt++;
+        cur.continue();
+      } else {
+        resolve(cnt);
+      }
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbCountActiveTodos(db) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("todos", "readonly");
+    const os = tx.objectStore("todos");
+    let active = 0;
+    const req = os.openCursor();
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (cur) {
+        if (!cur.value.done) active++;
+        cur.continue();
+      } else {
+        resolve(active);
+      }
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+window.__runBench = async function runBench() {
+  const res = { coopCoep: self.crossOriginIsolated, gfork: {}, idb: {}, crashRecovery: {}, ramFallback: {}, crdtSync: {} };
+
+  // 1. GforkCore over OPFS (cold boot -> warm reopen -> strict & relaxed point puts -> 10k batch -> gets -> 10k scan -> DBSP view!)
+  const w = makeWorkerClient("/examples/local_first_todo_sync/opfs_worker.mjs");
+  const initInfo = await w.call("init", {
+    wasmUrl: "/wasm/todo_engine.wasm",
+    fileName: "gfork_bench_v1.img",
+    replicaId: 1,
+    createFresh: true,
+    diskCapKib: 4096,
+  });
+  const tFirstQ0 = performance.now();
+  await w.call("get", { key: "k:0" });
+  const firstQueryMs = performance.now() - tFirstQ0;
+  // Also measure precompiled warm-boot (HTTP/CacheStorage cached WebAssembly.Module)
+  const warmInfo = await w.call("init", {
+    wasmUrl: "/wasm/todo_engine.wasm",
+    fileName: "gfork_bench_v1.img",
+    replicaId: 1,
+    createFresh: true,
+    diskCapKib: 4096,
+  });
+  res.gfork.bootMs = initInfo.bootMs;
+  res.gfork.warmBootMs = warmInfo.bootMs;
+  res.gfork.coldToFirstQueryMs = initInfo.bootMs + firstQueryMs;
+  res.gfork.wasmBytes = initInfo.wasmBytes;
+  res.gfork.ramFallback = initInfo.ramFallback;
+
+  // Durable strict point puts (50 commits with real OPFS syncHandle.flush())
+  const POINT_PUTS = 50;
+  const tGp0 = performance.now();
+  for (let i = 0; i < POINT_PUTS; i++) {
+    const lsn = await w.call("put", { key: `p:${i}`, val: `val-${i}` });
+    if (lsn <= 0) throw new Error("gfork put failed");
+  }
+  res.gfork.pointPut50StrictMs = performance.now() - tGp0;
+
+  // Group-commit / relaxed-flush point puts (50 WAL writes + 1 trailing flush barrier)
+  await w.call("setDeferFlush", { on: true });
+  const tGpr0 = performance.now();
+  for (let i = 0; i < POINT_PUTS; i++) {
+    const lsn = await w.call("put", { key: `pr:${i}`, val: `val-${i}` });
+    if (lsn <= 0) throw new Error("gfork relaxed put failed");
+  }
+  await w.call("flush");
+  res.gfork.pointPut50CoalescedMs = performance.now() - tGpr0;
+  await w.call("setDeferFlush", { on: false });
+
+  // 10,000-row durable group-commit batch ingest (1 coalesced OPFS flush!)
+  const BATCH_N = 10000;
+  const tGb0 = performance.now();
+  const batchLsn = await w.call("putBatch", { baseId: 0, count: BATCH_N });
+  res.gfork.batch10kMs = performance.now() - tGb0;
+  if (batchLsn <= 0) throw new Error("gfork putBatch failed");
+
+  // 1,000 point gets: BOTH per-RPC postMessage AND in-WASM (zero IPC overhead)
+  const tGgw0 = performance.now();
+  const hitsWasm = await w.call("getBench", { count: 1000, modN: BATCH_N });
+  res.gfork.get1kWasmMs = performance.now() - tGgw0;
+  if (hitsWasm !== 1000) throw new Error(`bad wasm getBench hits: ${hitsWasm}`);
+
+  const tGg0 = performance.now();
+  for (let i = 0; i < 1000; i++) {
+    const v = await w.call("get", { key: `k:${(i * 7) % BATCH_N}` });
+    if (!v.startsWith("payload-row-")) throw new Error(`bad get: ${v}`);
+  }
+  res.gfork.get1kRpcMs = performance.now() - tGg0;
+
+  // 10,000-row prefix scan
+  const tGs0 = performance.now();
+  const scanCnt = await w.call("scan", { prefix: "k:" });
+  res.gfork.scan10kMs = performance.now() - tGs0;
+  res.gfork.scan10kCount = scanCnt;
+  if (scanCnt !== BATCH_N) throw new Error(`bad scan count ${scanCnt}`);
+
+  // Incremental DBSP #view O(Delta) update: seed 200 todos then measure 50 toggle + view reads!
+  const nowBase = Date.now();
+  await w.call("setDeferFlush", { on: true });
+  for (let i = 0; i < 200; i++) {
+    const lsn = await w.call("todoUpsert", { id: i + 1, title: `task-${i}`, done: (i % 2) === 0, deleted: false, physMs: nowBase + i });
+    if (lsn <= 0) throw new Error(`seed todoUpsert failed at ${i}`);
+  }
+  await w.call("flush");
+  await w.call("setDeferFlush", { on: false });
+  const tGv0 = performance.now();
+  let lastView = null;
+  for (let i = 0; i < 50; i++) {
+    const lsn = await w.call("todoUpsert", { id: i + 1, title: `task-${i}-upd`, done: true, deleted: false, physMs: nowBase + 500 + i });
+    if (lsn <= 0) throw new Error(`strict todoUpsert failed at ${i}`);
+    lastView = await w.call("view");
+  }
+  res.gfork.view50UpdatesStrictMs = performance.now() - tGv0;
+  res.gfork.viewFinal = lastView;
+  res.gfork.stats = await w.call("stats");
+
+  // 2. Instant worker-kill crash recovery test: commit sentinel, kill worker abruptly WITHOUT close(), reopen from OPFS!
+  await w.call("put", { key: "crash_sentinel", val: "survived_tab_kill_47d" });
+  const preCrashStats = await w.call("stats");
+  w.terminate(); // Abrupt kill!
+  const w2 = makeWorkerClient("/examples/local_first_todo_sync/opfs_worker.mjs");
+  const recInit = await w2.call("init", {
+    wasmUrl: "/wasm/todo_engine.wasm",
+    fileName: "gfork_bench_v1.img",
+    replicaId: 1,
+    createFresh: false,
+    diskCapKib: 4096,
+  });
+  const recoveredVal = await w2.call("get", { key: "crash_sentinel" });
+  const recoveredK0 = await w2.call("get", { key: "k:0" });
+  const recoveredK9999 = await w2.call("get", { key: "k:9999" });
+  const recView = await w2.call("view");
+  await w2.call("close");
+  w2.terminate();
+  res.crashRecovery = {
+    ok: recoveredVal === "survived_tab_kill_47d" && recoveredK0 === "payload-row-0-v1" && recoveredK9999 === "payload-row-9999-v1" && recView.total === 200,
+    recoverBootMs: recInit.bootMs,
+    preCrashLsn: preCrashStats.lsn,
+    recoveredVal,
+    recView,
+  };
+
+  // 3. Private/incognito in-RAM fallback test (zero IndexedDB!)
+  const wram = makeWorkerClient("/examples/local_first_todo_sync/opfs_worker.mjs");
+  const ramInit = await wram.call("init", {
+    wasmUrl: "/wasm/todo_engine.wasm",
+    fileName: "unused.img",
+    replicaId: 9,
+    createFresh: true,
+    forceRam: true,
+    diskCapKib: 1024,
+  });
+  await wram.call("put", { key: "incog", val: "ram_ok" });
+  const ramVal = await wram.call("get", { key: "incog" });
+  wram.terminate();
+  res.ramFallback = { ok: ramInit.ramFallback === true && ramVal === "ram_ok", ramFallback: ramInit.ramFallback };
+
+  // 4. Offline/Online Local-First Verified CRDT Sync (2 workers, concurrent offline edits, delta exchange -> 0 divergence!)
+  const wa = makeWorkerClient("/examples/local_first_todo_sync/opfs_worker.mjs");
+  const wb = makeWorkerClient("/examples/local_first_todo_sync/opfs_worker.mjs");
+  await wa.call("init", { wasmUrl: "/wasm/todo_engine.wasm", fileName: "sync_a.img", replicaId: 1, createFresh: true, forceRam: true, diskCapKib: 1024 });
+  await wb.call("init", { wasmUrl: "/wasm/todo_engine.wasm", fileName: "sync_b.img", replicaId: 2, createFresh: true, forceRam: true, diskCapKib: 1024 });
+  const tBase = Date.now();
+  await wa.call("todoUpsert", { id: 1, title: "shared-from-a", done: false, deleted: false, physMs: tBase + 10 });
+  await wa.call("todoUpsert", { id: 2, title: "only-a", done: false, deleted: false, physMs: tBase + 20 });
+  await wb.call("todoUpsert", { id: 1, title: "shared-from-b", done: true, deleted: false, physMs: tBase + 30 });
+  await wb.call("todoUpsert", { id: 3, title: "only-b", done: false, deleted: false, physMs: tBase + 25 });
+  const da = await wa.call("exportDelta", { sinceLsn: 0 });
+  const dbDelta = await wb.call("exportDelta", { sinceLsn: 0 });
+  await wa.call("applyDelta", { delta: dbDelta, physMs: tBase + 50 });
+  await wb.call("applyDelta", { delta: da, physMs: tBase + 50 });
+  const ha = await wa.call("hash");
+  const hb = await wb.call("hash");
+  const va = await wa.call("view");
+  const vb = await wb.call("view");
+  wa.terminate(); wb.terminate();
+  res.crdtSync = { ok: ha === hb && va.total === 3 && va.done === 1 && va.active === 2 && vb.done === 1, hashA: ha, hashB: hb, viewA: va };
+
+  // 5. Native Chromium IndexedDB head-to-head baseline!
+  const tIb0 = performance.now();
+  const idb = await openIdb("gfork_idb_bench_v1");
+  await idbGetOne(idb, "kv", "k:0");
+  res.idb.coldToFirstQueryMs = performance.now() - tIb0;
+
+  const tIp0 = performance.now();
+  for (let i = 0; i < POINT_PUTS; i++) await idbPutOne(idb, "kv", `p:${i}`, `val-${i}`, "strict");
+  res.idb.pointPut50StrictMs = performance.now() - tIp0;
+
+  const tIpr0 = performance.now();
+  for (let i = 0; i < POINT_PUTS; i++) await idbPutOne(idb, "kv", `pr:${i}`, `val-${i}`, "relaxed");
+  res.idb.pointPut50RelaxedMs = performance.now() - tIpr0;
+
+  const tIba0 = performance.now();
+  await idbPutBatch(idb, "kv", BATCH_N);
+  res.idb.batch10kMs = performance.now() - tIba0;
+
+  const tIg0 = performance.now();
+  for (let i = 0; i < 1000; i++) {
+    const v = await idbGetOne(idb, "kv", `k:${(i * 7) % BATCH_N}`);
+    if (!v || !v.startsWith("payload-row-")) throw new Error("bad idb get");
+  }
+  res.idb.get1kMs = performance.now() - tIg0;
+
+  const tIs0 = performance.now();
+  const idbScan = await idbScanCount(idb, "kv", "k:");
+  res.idb.scan10kMs = performance.now() - tIs0;
+  res.idb.scan10kCount = idbScan;
+
+  for (let i = 0; i < 200; i++) await idbPutOne(idb, "todos", i + 1, { title: `task-${i}`, done: (i % 2) === 0 }, "relaxed");
+  const tIv0 = performance.now();
+  let idbActive = 0;
+  for (let i = 0; i < 50; i++) {
+    await idbPutOne(idb, "todos", i + 1, { title: `task-${i}-upd`, done: true }, "strict");
+    idbActive = await idbCountActiveTodos(idb);
+  }
+  res.idb.view50UpdatesStrictMs = performance.now() - tIv0;
+  res.idb.viewFinalActive = idbActive;
+  idb.close();
+
+  document.getElementById("out").textContent = JSON.stringify(res, null, 2);
+  return res;
+};
+</script>
+</body>
+</html>

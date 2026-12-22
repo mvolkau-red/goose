@@ -14,7 +14,7 @@
 //   goose run tools/verify_claims.goose -- <manifest.json> [--json]
 //   goose --verdict=claims --format=json foo.goose | goose run tools/verify_claims.goose -- --stdin [--json]
 
-import std, os, json, proc;
+import std, os, json, proc, cas;
 
 // Exact signed 128-bit integer `(hi: i64, lo: u64)` representing `hi * 2^64 + lo`.
 struct I128 {
@@ -558,9 +558,61 @@ fn main() {
             exit(2);
         }
     }
+    var cas_dir: u8[>..] = [];
+    cas::discover_base_dir(path[..], cas_dir);
+    var ckey: u8[>..] = [];
+    cas::key_hex("claims_ok1", buf[..], ckey);
+    var rec: u8[>..] = [];
     var st = VerifyStats {};
     var errors: u8[>..] = [];
-    let ok = verify_manifest(buf[..], st, errors);
+    var ok = false;
+    var cache_hit = false;
+    if cas::get_receipt(ckey[..], rec, cas_dir[..]) {
+        // Parse cached receipt & numeric summary structurally from `gfork.receipt.v1`.
+        var r = json::reader(rec[..]);
+        var scratch: u8[>..] = [];
+        var got_schema = false;
+        var got_key = false;
+        var got_ok = false;
+        var parsed_payload = false;
+        json::each_member(r) { k =>
+            if k == "schema" {
+                scratch.clear();
+                if json::read_string(r, scratch) == "gfork.receipt.v1" { got_schema = true; }
+            } else if k == "key" {
+                scratch.clear();
+                if json::read_string(r, scratch) == ckey[..] { got_key = true; }
+            } else if k == "ok" {
+                got_ok = json::read_bool(r);
+            } else if k == "payload" {
+                json::each_member(r) { pk =>
+                    if pk == "bce_claims" { st.bce_claims = json::read_int(r); parsed_payload = true; }
+                    else if pk == "bce_subproofs" { st.bce_subproofs = json::read_int(r); }
+                    else if pk == "bce_paths" { st.bce_paths = json::read_int(r); }
+                    else if pk == "bce_cycles" { st.bce_cycles = json::read_int(r); }
+                    else if pk == "z3_claims" { st.z3_claims = json::read_int(r); }
+                    else { json::skip(r); }
+                };
+            } else {
+                json::skip(r);
+            }
+        };
+        if got_schema && got_key && got_ok && parsed_payload && json::finish(r) {
+            ok = true;
+            cache_hit = true;
+        }
+    }
+    if !cache_hit {
+        ok = verify_manifest(buf[..], st, errors);
+        var payload: u8[>..] = [];
+        format(payload, "{\"bce_claims\":", st.bce_claims,
+               ",\"bce_subproofs\":", st.bce_subproofs,
+               ",\"bce_paths\":", st.bce_paths,
+               ",\"bce_cycles\":", st.bce_cycles,
+               ",\"z3_claims\":", st.z3_claims,
+               ",\"failures\":", st.failures, "}");
+        let _ = cas::put_receipt(ckey[..], "verify_claims", ok, payload[..], cas_dir[..]);
+    }
     if as_json {
         print("{\"ok\":", if ok { "true" } else { "false" },
               ",\"bce_claims\":", st.bce_claims,
@@ -568,10 +620,12 @@ fn main() {
               ",\"bce_paths\":", st.bce_paths,
               ",\"bce_cycles\":", st.bce_cycles,
               ",\"z3_claims\":", st.z3_claims,
-              ",\"failures\":", st.failures, "}");
+              ",\"failures\":", st.failures,
+              ",\"cache_hit\":", if cache_hit { "true" } else { "false" }, "}");
     } else if ok {
         print("verify_claims: PASS (bce=", st.bce_claims, " [", st.bce_subproofs, " subproofs: ",
-              st.bce_paths, " shortest_path, ", st.bce_cycles, " neg_cycle], z3=", st.z3_claims, ")");
+              st.bce_paths, " shortest_path, ", st.bce_cycles, " neg_cycle], z3=", st.z3_claims,
+              if cache_hit { ", cas=hit" } else { "" }, ")");
     } else {
         eprint("verify_claims: FAIL (", st.failures, " error(s)):\n", errors[..]);
     }

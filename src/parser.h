@@ -1933,6 +1933,7 @@ struct Parser {
     // `#import_file "path" as name;`: the file a #run's program may read, which the program
     // sees as `let name: const u8[:]` (docs/goose_spec.md 11.4).
     void ParseImportFile() {
+        auto line = CurLine();
         lex.Next();
         if (lex.tok != T_STRLIT) Error("expected the file's path, a string, after #import_file");
         auto path = string(lex.sval);
@@ -1943,6 +1944,7 @@ struct Parser {
             if (in.first == name) Error(cat("duplicate #import_file name: ", name));
         ExpectSemi("#import_file");
         inputs.emplace_back(name, path);
+        ast.import_files.push_back({ line, name, path, string(filens) });
     }
 
     // `#insert #run f(args);` or `#tag"""..."""` in a block: the emitted statements go here.

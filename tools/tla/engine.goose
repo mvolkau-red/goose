@@ -281,18 +281,41 @@ var sym_perms: i64[>..] = [];
 // keyed by (value, permutation) would bound it when a model with many permutations is slow.
 let SYM_MEMO_MAX = 32;
 var sym_memo: u64[>..] = [];
+// Stage 47B (`CP-165`): 64K direct-mapped `(v, pi) -> u64` cache for `>= 32` permutations (kills 5-node 120-perm cliff!).
+const SYM_DM_SIZE: i64 = 65536;
+var sym_dm_key: u64[>..] = [];
+var sym_dm_val: u64[>..] = [];
 
 // Order-free structural hash of value `v` under permutation pi (an index of sym_perms), or under the
 // identity when pi < 0. The identity must hash with this same function, or a state and its image would
 // not get the same least hash.
 recursive fn perm_val_hash(v: i64, pi: i64) -> u64 {
-    let pv = if pi >= 0 { fun_at(sym_perms[pi], v) } else { -1 };
-    if pv >= 0 { return struct_hash(pv); }
     let k = vk(v);
-    if k != V_SET && k != V_FUN { return struct_hash(v); }
+    if k != V_SET && k != V_FUN {
+        // Fast-skip `fun_at` on V_SET/V_FUN while preserving full soundness for V_MVAL, V_INT (`Permutations(1..N)`), V_STR!
+        if pi >= 0 {
+            let pv = fun_at(sym_perms[pi], v);
+            if pv >= 0 { return struct_hash(pv); }
+        }
+        return struct_hash(v);
+    }
     let memo = sym_perms.len < SYM_MEMO_MAX;
     let at = v * (sym_perms.len + 1) + pi + 1;
-    if memo && at < sym_memo.len && sym_memo[at] != 0 { return sym_memo[at]; }
+    // Collision-free bit-packed key: `(v + 1) in [1 .. 2^44 - 1]`, `(pi + 2) in [1 .. 2^20 - 1]` using `|`.
+    let can_dm = !memo && v >= 0 && v < 17592186044415 && pi >= -1 && pi < 1048574;
+    var dm_slot: i64 = 0;
+    var dm_key: u64 = 0;
+    if memo {
+        if at < sym_memo.len && sym_memo[at] != 0 { return sym_memo[at]; }
+    } else if can_dm {
+        if sym_dm_key.len == 0 {
+            sym_dm_key.resize(SYM_DM_SIZE, 0);
+            sym_dm_val.resize(SYM_DM_SIZE, 0);
+        }
+        dm_key = (((v as! u64) + 1) << 20) | ((pi + 2) as! u64);
+        dm_slot = (hash_mix(dm_key) & ((SYM_DM_SIZE - 1) as! u64)) as! i64;
+        if sym_dm_key[dm_slot] == dm_key { return sym_dm_val[dm_slot]; }
+    }
     var h = hash_mix((k as! u64) + 101);
     if k == V_SET {
         var acc: u64 = 0;
@@ -305,11 +328,15 @@ recursive fn perm_val_hash(v: i64, pi: i64) -> u64 {
         }
         h = hash_mix(h ^ acc);
     }
+    let res = h | 1;
     if memo {
         while sym_memo.len <= at { sym_memo.push(0); }
-        sym_memo[at] = h | 1;
+        sym_memo[at] = res;
+    } else if can_dm {
+        sym_dm_key[dm_slot] = dm_key;
+        sym_dm_val[dm_slot] = res;
     }
-    return h | 1;
+    return res;
 }
 
 // The fingerprint of state st under SYMMETRY, or 0 without one.
@@ -405,18 +432,37 @@ fn fps_has(t: u64[:], fp: u64) -> bool {
     }
 }
 
+// Stage 47B (`CP-165`): Shared 1-pass in-place cycle-following rehash (`1/64` bitset, ~50% lower peak RSS!).
+fn u64_table_rehash(t: u64[>..<]&, old_n: i64, n: i64) {
+    t.resize(n, 0);
+    if old_n == 0 { return; }
+    var placed: u64[>..] = [];
+    placed.resize((n + 63) >> 6, 0);
+    for start in 0..old_n {
+        if ((placed[start >> 6] >> ((start & 63) as! u64)) & 1) != 0 { continue; }
+        var cur = t[start];
+        if cur == 0 { continue; }
+        t[start] = 0;
+        loop {
+            var pos = ((((cur >> 32) * (n as! u64)) >> 32)) as! i64;
+            while ((placed[pos >> 6] >> ((pos & 63) as! u64)) & 1) != 0 {
+                pos += 1;
+                if pos == n { pos = 0; }
+            }
+            let evicted = t[pos];
+            t[pos] = cur;
+            placed[pos >> 6] |= (1 as! u64) << ((pos & 63) as! u64);
+            if evicted == 0 { break; }
+            cur = evicted;
+        }
+    }
+}
+
 fn exact_ensure_cap(t: u64[>..<]&, count: i64&) {
     if (count + 1) * 4 <= t.len * 3 { return; }
-    var old: u64[>..] = [];
-    for x in t { if x != 0 { old.push(x); } }
-    let n = if t.len == 0 { 1024 } else { t.len * 3 / 2 };
-    t.clear();
-    t.resize(n, 0);
-    for x in old {
-        var i = ((((x >> 32) * (n as! u64)) >> 32)) as! i64;
-        while t[i] != 0 { i += 1; if i == n { i = 0; } }
-        t[i] = x;
-    }
+    let old_n = t.len;
+    let n = if old_n == 0 { 1024 } else { old_n * 3 / 2 };
+    u64_table_rehash(t, old_n, n);
 }
 
 // Exact 0-collision seen-set table storing `(fp_top32 << 32) | (state_idx + 1)` in `t`,
@@ -468,10 +514,10 @@ fn exact_probe_or_add(t: u64[>..<]&, count: i64&, fp: u64, s: i64[:], new_idx: i
 var eb_packed: u32[>..] = [];
 
 fn exact_amac_probe_batch(t: const u64[:], n_b: i64, fps: const u64[:], packed: const u32[:],
-                          rw: i64, out_hit: bool[:], out_idx: i64[:]) {
+                          rw: i64, out_hit: bool[:], out_idx: i64[:], out_slot: i64[:]) {
     let n = t.len;
     if n == 0 || n_b <= 0 {
-        for bi in 0..n_b { out_hit[bi] = false; out_idx[bi] = -1; }
+        for bi in 0..n_b { out_hit[bi] = false; out_idx[bi] = -1; out_slot[bi] = -1; }
         return;
     }
     var lane_st: u8[16] = [0; 16]; // 0 = PROBE_STAB, 1 = COMPARE_STS, 2 = DONE
@@ -486,6 +532,7 @@ fn exact_amac_probe_batch(t: const u64[:], n_b: i64, fps: const u64[:], packed: 
         lane_slot[bi] = sl;
         out_hit[bi] = false;
         out_idx[bi] = -1;
+        out_slot[bi] = -1;
         prefetch_read(t[sl], 2);
     }
     while active > 0 {
@@ -496,6 +543,7 @@ fn exact_amac_probe_batch(t: const u64[:], n_b: i64, fps: const u64[:], packed: 
                 let sl = lane_slot[bi];
                 let e = t[sl];
                 if e == 0 {
+                    out_slot[bi] = sl;
                     lane_st[bi] = 2;
                     active -= 1;
                 } else if (e >> 32) == lane_hi[bi] {
@@ -535,21 +583,11 @@ fn exact_amac_probe_batch(t: const u64[:], n_b: i64, fps: const u64[:], packed: 
 }
 
 // True if fingerprint fp (never 0) was in the table; otherwise it is added.
-// The table doubles at half load, rebuilt from its own slots.
 fn fps_add(t: u64[>..<]&, count: i64&, fp: u64) -> bool {
-    // fastrange: the slot is the top 32 bits of the fingerprint scaled to the size, so the size need not be a
-    // power of two and the table can run at load 3/4 and grow by half (Lemire)
     if (count + 1) * 4 > t.len * 3 {
-        var old: u64[>..] = [];
-        for x in t { if x != 0 { old.push(x); } }
-        let n = if t.len == 0 { 1024 } else { t.len * 3 / 2 };
-        t.clear();
-        t.resize(n, 0);
-        for x in old {
-            var i = ((((x >> 32) * (n as! u64)) >> 32)) as! i64;
-            while t[i] != 0 { i += 1; if i == n { i = 0; } }
-            t[i] = x;
-        }
+        let old_n = t.len;
+        let n = if old_n == 0 { 1024 } else { old_n * 3 / 2 };
+        u64_table_rehash(t, old_n, n);
     }
     let n = t.len;
     var i = ((((fp >> 32) * (n as! u64)) >> 32)) as! i64;
@@ -647,10 +685,15 @@ recursive fn flush_emit_batch() {
             let pbase = bi * row_words;
             for w in 0..row_words { eb_packed[pbase + w] = exact_cand[w]; }
         }
+        // Stage 44A + 47B (`CP-165`): Single-probe AMAC returning `amac_slot[bi]` directly (eliminates 2nd `stab` probe!).
         var amac_hit: bool[16] = [false; 16];
         var amac_idx: i64[16] = [-1; 16];
+        var amac_slot: i64[16] = [-1; 16];
+        var stab_len_snap: i64 = 0;
         if all_fit {
-            exact_amac_probe_batch(stab[..], n_b, eb_fp[..], eb_packed[..], row_words, amac_hit[..], amac_idx[..]);
+            if (stab_n + n_b) * 4 > stab.len * 3 { exact_ensure_cap(stab, stab_n); }
+            stab_len_snap = stab.len;
+            exact_amac_probe_batch(stab[..], n_b, eb_fp[..], eb_packed[..], row_words, amac_hit[..], amac_idx[..], amac_slot[..]);
         }
         for bi in 0..n_b {
             if vio_kind != 0 { break; }
@@ -663,6 +706,12 @@ recursive fn flush_emit_batch() {
             var new_here = false;
             if all_fit && amac_hit[bi] {
                 new_here = false;
+            } else if all_fit && stab.len == stab_len_snap && amac_slot[bi] >= 0 &&
+                      stab[amac_slot[bi]] == 0 && (stab_n + 1) * 4 <= stab.len * 3 {
+                // Single-probe fast commit: any earlier intra-batch duplicate or probe-chain collision
+                // already populated `stab[amac_slot[bi]]`, forcing fallback to `exact_probe_or_add`!
+                exact_last_slot = amac_slot[bi];
+                new_here = true;
             } else {
                 new_here = !exact_probe_or_add(stab, stab_n, fp, nxt, -2);
             }

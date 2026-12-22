@@ -7,7 +7,7 @@
 // Usage:
 //   gfork_node --port 19101 --data .work/node1.img --dir .work --shards 4 --durability quorum|volatile
 //   gfork_node --node-id 0 --port 19101 --peer 127.0.0.1:19102 --peer 127.0.0.1:19103 --data .work/n0.img
-import std, os, fs, sim, time, binary, crypto, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, trace_ir, learner, io_ring, tcp, tls_crypto;
+import std, os, fs, sim, time, binary, crypto, csr, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, trace_ir, learner, io_ring, tcp, tls_crypto;
 
 const NODE_MAX_SLOTS:      i64 = 1024;
 const NODE_MAX_PEERS:      i64 = 5;
@@ -17,9 +17,11 @@ const DEFAULT_DISK_BYTES:  i64 = 268435456; // 256 MiB production disk cap defau
 root struct NodeConfig {
     host:             u8[>..]    = [],
     port:             i64        = 19101,
+    unix_path:        u8[>..]    = [],
     data:             u8[>..]    = [],
     dir:              u8[>..]    = [],
     shards:           i64        = 1,
+    workers:          i64        = 1,
     durability:       u8[>..]    = [],
     ordered:          bool       = true,
     max_memory_bytes: i64        = 0,
@@ -35,14 +37,11 @@ root struct NodeConfig {
     node_id:          i64        = 0,
     is_witness:       bool       = false,
     witness_mask:     u64        = 0,
-    peer_hosts:       u8[>..]    = [],
-    peer_h_offs:      i64[>..]   = [],
-    peer_h_lens:      i64[>..]   = [],
-    peer_ports:       i64[>..]   = [],
-    peer_explicit_ids: i64[>..]  = [],
+    peer_ports:        i64[>..]      = [],
+    peer_explicit_ids: i64[>..]      = [],
 }
 
-fn add_peer_arg(cfg: NodeConfig&, spec: const u8[:]) {
+fn add_peer_arg(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, spec: const u8[:]) {
     if cfg.peer_ports.len >= NODE_MAX_PEERS { return; }
     var explicit_id: i64 = -1;
     var start: i64 = 0;
@@ -60,22 +59,22 @@ fn add_peer_arg(cfg: NodeConfig&, spec: const u8[:]) {
     if colon <= 0 || colon + 1 >= hp.len { return; }
     let port, ok_p = parse_int(hp[colon + 1..]);
     if !ok_p || port <= 0 || port > 65535 { return; }
-    cfg.peer_h_offs.push(cfg.peer_hosts.len);
-    cfg.peer_h_lens.push(colon);
-    cfg.peer_hosts.append(hp[..colon]);
+    let _ = csr::csr_push(peer_hosts, hp[..colon]);
     cfg.peer_ports.push(port);
     cfg.peer_explicit_ids.push(explicit_id);
 }
 
-fn parse_node_args(cfg: NodeConfig&, av: u8[:][:]) {
+fn parse_node_args(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, av: u8[:][:]) {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
         if a == "--host" && i + 1 < av.len { cfg.host.clear(); cfg.host.append(av[i + 1]); i += 2; continue; }
         if a == "--port" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.port = v; } i += 2; continue; }
+        if a == "--unix" && i + 1 < av.len { cfg.unix_path.clear(); cfg.unix_path.append(av[i + 1]); i += 2; continue; }
         if a == "--data" && i + 1 < av.len { cfg.data.clear(); cfg.data.append(av[i + 1]); i += 2; continue; }
         if a == "--dir" && i + 1 < av.len { cfg.dir.clear(); cfg.dir.append(av[i + 1]); i += 2; continue; }
         if a == "--shards" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.shards = v; } i += 2; continue; }
+        if a == "--workers" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 1 && v <= 64 { cfg.workers = v; } i += 2; continue; }
         if a == "--durability" && i + 1 < av.len { cfg.durability.clear(); cfg.durability.append(av[i + 1]); i += 2; continue; }
         if a == "--ordered" { cfg.ordered = true; i += 1; continue; }
         if a == "--unordered" { cfg.ordered = false; i += 1; continue; }
@@ -90,7 +89,7 @@ fn parse_node_args(cfg: NodeConfig&, av: u8[:][:]) {
         if a == "--tls-key" && i + 1 < av.len { cfg.tls_key.clear(); cfg.tls_key.append(av[i + 1]); i += 2; continue; }
         if a == "--tls-ca" && i + 1 < av.len { cfg.tls_ca.clear(); cfg.tls_ca.append(av[i + 1]); i += 2; continue; }
         if a == "--node-id" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.node_id = v; } i += 2; continue; }
-        if a == "--peer" && i + 1 < av.len { add_peer_arg(cfg, av[i + 1]); i += 2; continue; }
+        if a == "--peer" && i + 1 < av.len { add_peer_arg(cfg, peer_hosts, av[i + 1]); i += 2; continue; }
         if a == "--witness" { cfg.is_witness = true; i += 1; continue; }
         if a == "--witness-mask" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 0 { cfg.witness_mask = v as! u64; } i += 2; continue; }
         i += 1;
@@ -111,7 +110,6 @@ root struct PeerPool {
     peer_retry_ns: i64[NODE_MAX_PEERS] = [0; NODE_MAX_PEERS],
     count:         i64                 = 0,
     next_rid:      u32                 = 1,
-    kv_applied_op: u64                 = 0,
 }
 
 fn peer_pool_init(pp: PeerPool&, cfg: const NodeConfig&) {
@@ -166,9 +164,9 @@ fn peer_recv_wire_resp(fd: i64, rx: u8[>..]&, timeout_ms: i64) -> bool {
     }
 }
 
-fn peer_connect_authed(pp: PeerPool&, cfg: const NodeConfig&, pidx: i64, timeout_ms: i64) -> bool {
+fn peer_connect_authed(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&, pidx: i64, timeout_ms: i64) -> bool {
     if pp.peer_fds[pidx] >= 0 { return true; }
-    let h = cfg.peer_hosts[cfg.peer_h_offs[pidx]..cfg.peer_h_offs[pidx] + cfg.peer_h_lens[pidx]];
+    let h = csr::csr_get(peer_hosts, pidx);
     let fd, ok_conn = tcp::connect(h, cfg.peer_ports[pidx], timeout_ms);
     if !ok_conn {
         pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
@@ -193,28 +191,23 @@ fn peer_connect_authed(pp: PeerPool&, cfg: const NodeConfig&, pidx: i64, timeout
     return true;
 }
 
-// Decodes and applies committed `__vsr_kv_batch__` VSR ops into `GforkKV` via dedicated `pp.kv_applied_op` watermark
-// (so backups apply every committed batch even after `gfork_vsr::handle_msg` advances `rep.applied_no`!).
-fn apply_vsr_committed_to_kv<D>(pp: PeerPool&, rep: gfork_vsr::VsrReplica&, kv: gfork_kv::GforkKV&,
+// Single-watermark VSR -> `GforkKV` state-machine applier (`rep.defer_apply = true`):
+// drives `gfork_vsr::apply_committed_with` via `rep.applied_no` directly (zero duplicate watermark!)
+// and commits all decoded `__vsr_kv_batch__` writes in a single `GforkKV` batch.
+fn apply_vsr_committed_to_kv<D>(rep: gfork_vsr::VsrReplica&, kv: gfork_kv::GforkKV&,
                                 core: gfork_core::GforkCore&, dev: D&,
-                                mlog: merkle_log::MerkleLog&, s: sim::Sim&) {
-    if rep.applied_no < rep.state.commit_no {
-        let _ = gfork_vsr::apply_committed(rep, core, dev, mlog, s);
-    }
-    if rep.is_witness {
-        pp.kv_applied_op = rep.state.commit_no;
-        return;
-    }
-    if pp.kv_applied_op < rep.log_base_op { pp.kv_applied_op = rep.log_base_op; }
-    while pp.kv_applied_op < rep.state.commit_no {
-        let idx = (pp.kv_applied_op - rep.log_base_op) as i64;
-        if idx < 0 || idx >= rep.ops.len { break; }
-        let op = rep.ops[idx];
-        let op_key = rep.op_arena[op.k_off..op.k_off + op.k_len];
-        let op_val = rep.op_arena[op.v_off..op.v_off + op.v_len];
-        if op_key == "__vsr_kv_batch__" && op_val.len > 0 {
-            var kvb = gfork_kv::KvBatch {};
+                                mlog: merkle_log::MerkleLog&, s: sim::Sim&) -> bool {
+    if rep.state.halted { return false; }
+    if rep.applied_no >= rep.state.commit_no { return true; }
+    var kvb = gfork_kv::KvBatch {};
+    var has_kv_ops = false;
+    var decode_err = false;
+    let ok_a = gfork_vsr::apply_committed_with(rep, core, dev, mlog, s) { _k, _t, _o, _ts, op_key, op_val =>
+        if !rep.is_witness && op_key == "__vsr_kv_batch__" && op_val.len > 0 {
             var p: i64 = 0;
+            var sub_ops: u8[>..] = [];
+            var sub_keys = csr::CsrBytes {};
+            var sub_vals = csr::CsrBytes {};
             var ok_dec = true;
             while p < op_val.len {
                 if p + 5 > op_val.len { ok_dec = false; break; }
@@ -230,32 +223,57 @@ fn apply_vsr_committed_to_kv<D>(pp: PeerPool&, rep: gfork_vsr::VsrReplica&, kv: 
                 if vl < 0 || vl > op_val.len - p { ok_dec = false; break; }
                 let bv = op_val[p..p + vl];
                 p += vl;
-                if bop == gfork_wire::OP_SET { gfork_kv::batch_put(kvb, bk, bv); }
-                else if bop == gfork_wire::OP_DEL { gfork_kv::batch_del(kvb, bk); }
+                sub_ops.push(bop);
+                let _ = csr::csr_push(sub_keys, bk);
+                let _ = csr::csr_push(sub_vals, bv);
             }
             if ok_dec {
-                let _, cok = gfork_kv::kv_batch_commit(kv, core, dev, s, kvb);
-                if !cok { break; }
+                for si in 0..sub_ops.len {
+                    if sub_ops[si] == gfork_wire::OP_SET {
+                        gfork_kv::batch_put(kvb, csr::csr_get(sub_keys, si), csr::csr_get(sub_vals, si));
+                        has_kv_ops = true;
+                    } else if sub_ops[si] == gfork_wire::OP_DEL {
+                        gfork_kv::batch_del(kvb, csr::csr_get(sub_keys, si));
+                        has_kv_ops = true;
+                    }
+                }
+            } else {
+                decode_err = true;
             }
         }
-        pp.kv_applied_op += 1;
+    };
+    if !ok_a || decode_err {
+        gfork_vsr::safe_halt(rep);
+        return false;
     }
+    if has_kv_ops {
+        let _, cok = gfork_kv::kv_batch_commit(kv, core, dev, s, kvb);
+        if !cok {
+            gfork_vsr::safe_halt(rep);
+            return false;
+        }
+    }
+    return true;
 }
 
 // Stage 45B (`CP-030`): Live `OP_VSR_SYNC_REQ` catch-up from peer `target_peer_id` whenever `handle_msg` signals `need_sync >= 0`!
-fn peer_sync_from_peer<D>(pp: PeerPool&, cfg: const NodeConfig&, target_peer_id: i64,
+// Requests from `commit_no` (matching `apply_vsr_sync_suffix`'s rollback floor) and runs `gfork_vsr::finalize_sync_from_peer`
+// so both new primaries (`complete_primary_start_view` -> `StartView`) and backups (`.Normal` + `PrepareOk`) complete cleanly.
+fn peer_sync_from_peer<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&, target_peer_id: i64,
                           kv: gfork_kv::GforkKV&, rep: gfork_vsr::VsrReplica&,
                           core: gfork_core::GforkCore&, dev: D&,
-                          mlog: merkle_log::MerkleLog&, s: sim::Sim&, tr: trace_ir::TraceLog&) -> bool {
-    if target_peer_id < 0 || pp.count == 0 { return false; }
+                          mlog: merkle_log::MerkleLog&, vnet: gfork_vsr::VsrNet&,
+                          s: sim::Sim&, tr: trace_ir::TraceLog&) -> bool {
+    if target_peer_id < 0 || pp.count == 0 || rep.state.halted { return false; }
     var pidx: i64 = -1;
     for i in 0..pp.count {
         if pp.peer_ids[i] == target_peer_id { pidx = i; break; }
     }
     if pidx < 0 { return false; }
-    if !peer_connect_authed(pp, cfg, pidx, 100) { return false; }
+    if !peer_connect_authed(pp, cfg, peer_hosts, pidx, 100) { return false; }
+    let req_from_op = rep.state.commit_no;
     var k8: u8[8] = [0; 8];
-    binary::put_u64le(k8[..], 0, rep.state.op_no);
+    binary::put_u64le(k8[..], 0, req_from_op);
     var tx: u8[>..] = [];
     var rx: u8[>..] = [];
     let rid = pp.next_rid;
@@ -270,86 +288,109 @@ fn peer_sync_from_peer<D>(pp: PeerPool&, cfg: const NodeConfig&, target_peer_id:
     if !gfork_wire::decode_resp(rx[..], rpos, rst, rrid, rlsn, vo, vl) || rrid != rid || rst != gfork_wire::ST_OK {
         let _ = tcp::close(pp.peer_fds[pidx]);
         pp.peer_fds[pidx] = -1;
+        rep.dvc_pending_start_view = false;
         return false;
     }
-    if !gfork_wire::apply_vsr_sync_suffix(rep, rx[vo..vo + vl]) { return false; }
-    if rlsn > rep.state.commit_no && rlsn <= rep.state.op_no {
-        let _ = gfork_vsr::vsr_state_advance_commit(rep.state, rlsn);
-        apply_vsr_committed_to_kv(pp, rep, kv, core, dev, mlog, s);
+    // Validate full wire suffix & compute longest matching prefix BEFORE any RAM or disk rollback
+    // so non-diverged `PrepareOk`'d ops are never erased and new primaries never promote on a short log!
+    let match_op, end_op, ok_suf = gfork_wire::match_vsr_sync_suffix(rep, rx[vo..vo + vl]);
+    if !ok_suf || (rep.dvc_pending_start_view && end_op < rep.dvc_best_op_no) {
+        rep.dvc_pending_start_view = false;
+        return false;
     }
-    return true;
+    // Durable pre-rollback barrier: ONLY when a genuinely diverged uncommitted suffix exists (`op_no > match_op`),
+    // lower `_vsr/meta.op_no` to `match_op` BEFORE overwriting any `_vsr/op/<n>` slot!
+    if rep.durable_prepare && rep.state.op_no > match_op {
+        if !gfork_vsr::vsr_rollback_to(rep, match_op) {
+            rep.dvc_pending_start_view = false;
+            return false;
+        }
+        if !gfork_vsr::vsr_persist_meta(rep, core, dev, s) { gfork_vsr::safe_halt(rep); return false; }
+    }
+    if !gfork_wire::apply_vsr_sync_suffix(rep, rx[vo..vo + vl]) {
+        rep.dvc_pending_start_view = false;
+        return false;
+    }
+    gfork_vsr::finalize_sync_from_peer(rep, match_op, rlsn, core, dev, mlog, vnet, s, tr, time::mono_from_ns(clock_ns()));
+    let _ = apply_vsr_committed_to_kv(rep, kv, core, dev, mlog, s);
+    return !rep.state.halted;
 }
 
-fn peer_pool_flush<D>(pp: PeerPool&, cfg: const NodeConfig&, kv: gfork_kv::GforkKV&,
+fn peer_pool_flush<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&, kv: gfork_kv::GforkKV&,
                       rep: gfork_vsr::VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                       mlog: merkle_log::MerkleLog&, vnet: gfork_vsr::VsrNet&,
                       s: sim::Sim&, tr: trace_ir::TraceLog&) {
-    if vnet.queue.len == 0 || pp.count == 0 { return; }
+    if pp.count == 0 { return; }
     var out_q: gfork_vsr::VsrMsg[>..] = [];
-    for m in vnet.queue { out_q.push(m); }
     var out_arena: u8[>..] = [];
-    out_arena.append(vnet.arena[..]);
-    vnet.queue.clear();
-    vnet.arena.clear();
     var fbuf: u8[>..] = [];
     var tx: u8[>..] = [];
     var rx: u8[>..] = [];
-    var pending_sync: i64 = -1;
-    let now_ns = clock_ns();
-    for m in out_q {
-        var pidx: i64 = -1;
-        for i in 0..pp.count {
-            if pp.peer_ids[i] == m.to_id { pidx = i; break; }
-        }
-        if pidx < 0 { continue; }
-        if pp.peer_fds[pidx] < 0 {
-            if now_ns < pp.peer_retry_ns[pidx] { continue; }
-            if !peer_connect_authed(pp, cfg, pidx, 50) { continue; }
-        }
-        fbuf.clear();
-        let mk = out_arena[m.k_off..m.k_off + m.k_len];
-        let mv = out_arena[m.v_off..m.v_off + m.v_len];
-        if !gfork_vsr::encode_vsr_msg(m, mk, mv, fbuf) { continue; }
-        tx.clear();
-        let rid = pp.next_rid;
-        pp.next_rid += 1;
-        gfork_wire::encode_req(gfork_wire::OP_VSR_MSG, rid, "", fbuf[..], tx);
-        if !tcp::send(pp.peer_fds[pidx], tx[..], 50) || !peer_recv_wire_resp(pp.peer_fds[pidx], rx, 50) {
-            let _ = tcp::close(pp.peer_fds[pidx]);
-            pp.peer_fds[pidx] = -1;
-            pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
-            continue;
-        }
-        var rpos: i64 = 0; var rst: u8 = 0; var rrid: u32 = 0; var rlsn: u64 = 0; var vo: i64 = 0; var vl: i64 = 0;
-        if !gfork_wire::decode_resp(rx[..], rpos, rst, rrid, rlsn, vo, vl) {
-            let _ = tcp::close(pp.peer_fds[pidx]);
-            pp.peer_fds[pidx] = -1;
-            pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
-            continue;
-        }
-        if rst == gfork_wire::ST_OK && vl >= 4 {
-            // Decode packed reply `VsrMsg` frames from peer response body!
-            let body = rx[vo..vo + vl];
-            var bp: i64 = 0;
-            while bp + 4 <= body.len {
-                let fl = binary::u32le(body, bp) as i64;
-                bp += 4;
-                if fl <= 0 || fl > body.len - bp { break; }
-                var rm = gfork_vsr::VsrMsg {};
-                var rko: i64 = 0; var rkl: i64 = 0; var rvo: i64 = 0; var rvl: i64 = 0;
-                if gfork_vsr::decode_vsr_msg_view(body[bp..bp + fl], rm, rko, rkl, rvo, rvl) {
-                    let rf = body[bp..bp + fl];
-                    let ns = gfork_vsr::handle_msg(rep, core, dev, mlog, vnet, s, rm,
-                                                   rf[rko..rko + rkl], rf[rvo..rvo + rvl], tr, time::mono_from_ns(clock_ns()));
-                    apply_vsr_committed_to_kv(pp, rep, kv, core, dev, mlog, s);
-                    if ns >= 0 { pending_sync = ns; }
+    for _round in 0..4 {
+        if vnet.queue.len == 0 || rep.state.halted { break; }
+        out_q.clear();
+        for m in vnet.queue { out_q.push(m); }
+        out_arena.clear();
+        out_arena.append(vnet.arena[..]);
+        vnet.queue.clear();
+        vnet.arena.clear();
+        var pending_sync: i64 = -1;
+        let now_ns = clock_ns();
+        for m in out_q {
+            var pidx: i64 = -1;
+            for i in 0..pp.count {
+                if pp.peer_ids[i] == m.to_id { pidx = i; break; }
+            }
+            if pidx < 0 { continue; }
+            if pp.peer_fds[pidx] < 0 {
+                if now_ns < pp.peer_retry_ns[pidx] { continue; }
+                if !peer_connect_authed(pp, cfg, peer_hosts, pidx, 50) { continue; }
+            }
+            fbuf.clear();
+            let mk = out_arena[m.k_off..m.k_off + m.k_len];
+            let mv = out_arena[m.v_off..m.v_off + m.v_len];
+            if !gfork_vsr::encode_vsr_msg(m, mk, mv, fbuf) { continue; }
+            tx.clear();
+            let rid = pp.next_rid;
+            pp.next_rid += 1;
+            gfork_wire::encode_req(gfork_wire::OP_VSR_MSG, rid, "", fbuf[..], tx);
+            if !tcp::send(pp.peer_fds[pidx], tx[..], 50) || !peer_recv_wire_resp(pp.peer_fds[pidx], rx, 50) {
+                let _ = tcp::close(pp.peer_fds[pidx]);
+                pp.peer_fds[pidx] = -1;
+                pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
+                continue;
+            }
+            var rpos: i64 = 0; var rst: u8 = 0; var rrid: u32 = 0; var rlsn: u64 = 0; var vo: i64 = 0; var vl: i64 = 0;
+            if !gfork_wire::decode_resp(rx[..], rpos, rst, rrid, rlsn, vo, vl) || rrid != rid {
+                let _ = tcp::close(pp.peer_fds[pidx]);
+                pp.peer_fds[pidx] = -1;
+                pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
+                continue;
+            }
+            if rst == gfork_wire::ST_OK && vl >= 4 {
+                // Decode packed reply `VsrMsg` frames from peer response body!
+                let body = rx[vo..vo + vl];
+                var bp: i64 = 0;
+                while bp + 4 <= body.len {
+                    let fl = binary::u32le(body, bp) as i64;
+                    bp += 4;
+                    if fl <= 0 || fl > body.len - bp { break; }
+                    var rm = gfork_vsr::VsrMsg {};
+                    var rko: i64 = 0; var rkl: i64 = 0; var rvo: i64 = 0; var rvl: i64 = 0;
+                    if gfork_vsr::decode_vsr_msg_view(body[bp..bp + fl], rm, rko, rkl, rvo, rvl) {
+                        let rf = body[bp..bp + fl];
+                        let ns = gfork_vsr::handle_msg(rep, core, dev, mlog, vnet, s, rm,
+                                                       rf[rko..rko + rkl], rf[rvo..rvo + rvl], tr, time::mono_from_ns(clock_ns()));
+                        let _ = apply_vsr_committed_to_kv(rep, kv, core, dev, mlog, s);
+                        if ns >= 0 { pending_sync = ns; }
+                    }
+                    bp += fl;
                 }
-                bp += fl;
             }
         }
-    }
-    if pending_sync >= 0 {
-        let _ = peer_sync_from_peer(pp, cfg, pending_sync, kv, rep, core, dev, mlog, s, tr);
+        if pending_sync >= 0 {
+            let _ = peer_sync_from_peer(pp, cfg, peer_hosts, pending_sync, kv, rep, core, dev, mlog, vnet, s, tr);
+        }
     }
 }
 
@@ -510,7 +551,7 @@ fn try_dispatch_node_pubsub(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, 
 // `OP_VSR_REPAIR`, `OP_WAL_PUSH`, `OP_AUTH`) in a single `EV_RECV` pass with optional `--auth-token` gate!
 fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g: i64,
                           slot_tls: const u64[:], slot_tls_hs: const bool[:],
-                          pp: PeerPool&, cfg: const NodeConfig&,
+                          pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&,
                           kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                           rep: gfork_vsr::VsrReplica&, mlog: merkle_log::MerkleLog&,
                           vnet: gfork_vsr::VsrNet&, tr: trace_ir::TraceLog&,
@@ -638,7 +679,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             } else {
                 let _, ns = gfork_wire::dispatch_vsr_cluster_req(rep, core, dev, mlog, vnet, s, tr, time::mono_from_ns(clock_ns()),
                                                                  op, req_id, key, val, tx);
-                apply_vsr_committed_to_kv(pp, rep, kv, core, dev, mlog, s);
+                let _ = apply_vsr_committed_to_kv(rep, kv, core, dev, mlog, s);
                 if ns >= 0 { need_sync_out = ns; }
             }
             pos += total;
@@ -653,7 +694,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                 let prim_id = gfork_vsr::primary_of_cluster(rep.state.view, rep.n_replicas, rep.witness_mask);
                 for pi in 0..pp.count {
                     if pp.peer_ids[pi] == prim_id {
-                        let ph = cfg.peer_hosts[cfg.peer_h_offs[pi]..cfg.peer_h_offs[pi] + cfg.peer_h_lens[pi]];
+                        let ph = csr::csr_get(peer_hosts, pi);
                         format(paddr, ph, ":", cfg.peer_ports[pi]);
                         break;
                     }
@@ -723,15 +764,14 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                 pos = scan;
                 continue;
             }
-            peer_pool_flush(pp, cfg, kv, rep, core, dev, mlog, vnet, s, tr);
+            peer_pool_flush(pp, cfg, peer_hosts, kv, rep, core, dev, mlog, vnet, s, tr);
             if rep.state.commit_no < op_no {
                 for r in b_rids { gfork_wire::encode_resp(gfork_wire::ST_ERR, r, rep.state.commit_no, "QUORUM_TIMEOUT", tx); }
                 pos = scan;
                 continue;
             }
-            // Single canonical apply path shared with backups (`apply_vsr_committed_to_kv` -> 0 duplicate WAL writes!).
-            apply_vsr_committed_to_kv(pp, rep, kv, core, dev, mlog, s);
-            let cok = pp.kv_applied_op >= op_no;
+            // Single canonical apply path shared with backups (`rep.defer_apply = true` -> single `rep.applied_no` watermark!).
+            let cok = apply_vsr_committed_to_kv(rep, kv, core, dev, mlog, s) && rep.applied_no >= op_no;
             let clsn = kv.global_lsn;
             for bi in 0..b_rids.len {
                 if cok {
@@ -825,7 +865,7 @@ fn compact_rem_slab(rem_slab: u8[>..]&, scratch: u8[>..]&,
 }
 
 fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
-                 dev: D&, s: sim::Sim&, cfg: const NodeConfig&,
+                 dev: D&, s: sim::Sim&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&,
                  rep: gfork_vsr::VsrReplica&, mlog: merkle_log::MerkleLog&,
                  vnet: gfork_vsr::VsrNet&, tr: trace_ir::TraceLog&,
                  lr: learner::WalLearner&, vsr_enabled: bool, tls_ctx_h: u64 = 0) {
@@ -862,16 +902,23 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
     var active_conns: i64 = 0;
     var pp = PeerPool {};
     peer_pool_init(pp, cfg);
-    pp.kv_applied_op = rep.applied_no;
     defer peer_pool_close(pp);
     let max_active = if cfg.max_active_conns > 0 && cfg.max_active_conns <= NODE_MAX_SLOTS { cfg.max_active_conns } else { NODE_MAX_SLOTS };
     let idle_ns = if cfg.idle_timeout_ms > 0 { cfg.idle_timeout_ms * time::NS_PER_MS } else { 0 };
     var last_sweep_ns = clock_ns();
+    var pending_sync_peer: i64 = -1;
+    var defer_flush = false;
 
     while (max_conns == 0 || handled < max_conns) && signal_fired() == 0 {
-        let n = io_ring::wait(ring, kinds, slots, gens, aux, lens, 50);
+        let run_sync_peer = pending_sync_peer;
+        pending_sync_peer = -1;
+        let run_flush = defer_flush;
+        defer_flush = false;
+        let wait_ms = if run_sync_peer >= 0 || run_flush { 0 } else { 50 };
+        let n = io_ring::wait(ring, kinds, slots, gens, aux, lens, wait_ms);
         if n < 0 { break; }
         let now_ns = clock_ns();
+        var did_tx = false;
         for i in 0..n {
             let k = kinds[i];
             let sl = slots[i];
@@ -957,7 +1004,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                                 over_limit = true;
                             } else {
                                 let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
-                                                               pp, cfg, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
+                                                               pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
                                                                cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, scratch[..], tx);
                                 if q { quit = true; }
                                 if !quit && c < scratch.len {
@@ -978,7 +1025,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                             over_limit = true;
                         } else {
                             let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
-                                                           pp, cfg, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
+                                                           pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
                                                            cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, v, tx);
                             quit = q;
                             if !quit && c < v.len {
@@ -998,7 +1045,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                         over_limit = true;
                     } else {
                         let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
-                                                       pp, cfg, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
+                                                       pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
                                                        cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, scratch[..], tx);
                         quit = q;
                         if !quit && c < scratch.len {
@@ -1007,7 +1054,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     }
                 }
                 if need_sync >= 0 && vsr_enabled {
-                    let _ = peer_sync_from_peer(pp, cfg, need_sync, kv, rep, core, dev, mlog, s, tr);
+                    pending_sync_peer = need_sync;
                 }
                 slot_authed[sl] = sa;
                 slot_resp_ver[sl] = srv;
@@ -1022,6 +1069,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                         if slot_tls[sl] != 0 { tls_crypto::raw_conn_free(slot_tls[sl]); slot_tls[sl] = 0; }
                         slot_tls_hs[sl] = false;
                         slot_closing[sl] = true;
+                        did_tx = true;
                         if !io_ring::submit_send_close(ring, sl, g, tx[..]) {
                             close_node_slot(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..], slot_gen[..], slot_closing[..],
                                             rem_off[..], rem_len[..], rem_live, active_conns, handled, true);
@@ -1031,6 +1079,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                                         rem_off[..], rem_len[..], rem_live, active_conns, handled, true);
                     }
                 } else if tx.len > 0 {
+                    did_tx = true;
                     if !io_ring::submit_send_recv(ring, sl, g, tx[..]) {
                         close_node_slot(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..], slot_gen[..], slot_closing[..],
                                         rem_off[..], rem_len[..], rem_live, active_conns, handled, true);
@@ -1049,11 +1098,20 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 }
             }
         }
-        // Periodic VSR heartbeat/view-change tick + outbound peer flush!
+        // Periodic VSR sync, heartbeat/view-change tick, and outbound peer flush.
+        // Defer sync & first-round outbound flush by 1 zero-ms `io_ring::wait` whenever we just queued `tx` SQEs
+        // so Linux `io_uring` flushes our `OP_VSR_MSG` reply to the peer BEFORE any blocking outbound peer RPC!
         if vsr_enabled {
+            if run_sync_peer >= 0 {
+                let _ = peer_sync_from_peer(pp, cfg, peer_hosts, run_sync_peer, kv, rep, core, dev, mlog, vnet, s, tr);
+            }
             gfork_vsr::tick_monotonic_mono_durable(rep, core, dev, time::mono_from_ns(now_ns), vnet, s, tr);
             if vnet.queue.len > 0 {
-                peer_pool_flush(pp, cfg, kv, rep, core, dev, mlog, vnet, s, tr);
+                if did_tx && !run_flush {
+                    defer_flush = true;
+                } else {
+                    peer_pool_flush(pp, cfg, peer_hosts, kv, rep, core, dev, mlog, vnet, s, tr);
+                }
             }
         }
         // Periodic idle-connection sweep (`--idle-timeout-ms`, also reclaims stalled half-open closing slots).
@@ -1072,11 +1130,12 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
 
 fn main() {
     var cfg = NodeConfig {};
+    var peer_hosts = csr::CsrBytes {};
     cfg.host.append("127.0.0.1");
     cfg.dir.append(".");
     cfg.durability.append("quorum");
     let av = args();
-    parse_node_args(cfg, av[..]);
+    parse_node_args(cfg, peer_hosts, av[..]);
     // Stage 45B (`CP-030`): Live `--tls-cert`/`--tls-key`/`--tls-ca` listener termination via `tls_crypto` memory-BIO!
     let tls_enabled = cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 || cfg.tls_ca.len > 0;
     var tls_ctx_h: u64 = 0;
@@ -1155,6 +1214,73 @@ fn main() {
             true
         };
         req(ok_vr, "gfork_node: vsr_recover failed");
+        rep.defer_apply = true;
+        // Stagger per-replica view-change timeout by node_id to avoid simultaneous lockstep SVC collisions.
+        rep.view_change_timeout_ms = 500 + cfg.node_id * 60;
+    }
+
+    if cfg.unix_path.len > 0 {
+        // Sequential local AF_UNIX server loop (v1 sidecar transport; bounded RX, wall-clock TTL, signal-aware).
+        let ulisten, uok = tcp::listen_unix(cfg.unix_path[..]);
+        req(uok, "gfork_node: tcp::listen_unix failed");
+        defer {
+            let _ = tcp::close(ulisten);
+            let _ = delete_file(cfg.unix_path[..]);
+            if use_disk { storage_sim::direct_close(dev); }
+        }
+        print("READY unix=", cfg.unix_path[..], " lsn=", kv.global_lsn, " node=", cfg.node_id, "\n");
+        flush_stdout();
+        var pubsub = gfork_wire::PubSubHub {};
+        var pp = PeerPool {};
+        var slot_tls: u64[1] = [0];
+        var slot_tls_hs: bool[1] = [false];
+        var rx: u8[>..] = [];
+        var tx: u8[>..] = [];
+        var accepted: i64 = 0;
+        let recv_timeout_ms = if cfg.idle_timeout_ms > 0 { cfg.idle_timeout_ms } else { 30000 };
+        while signal_fired() == 0 && (cfg.max_conns <= 0 || accepted < cfg.max_conns) {
+            let cfd, cok = tcp::accept(ulisten, 500);
+            if !cok { continue; }
+            accepted += 1;
+            var authed = cfg.auth_token.len == 0;
+            var resp_ver: i64 = 2;
+            rx.clear();
+            while signal_fired() == 0 {
+                let nr = tcp::recv(cfd, rx, recv_timeout_ms);
+                if nr <= 0 || rx.len > gfork_wire::MAX_RX_BUF { break; }
+                tx.clear();
+                var need_sync: i64 = -1;
+                let now_ms = time_ns() / time::NS_PER_MS;
+                var cons: i64 = 0;
+                var quit = false;
+                if use_disk {
+                    let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
+                                                   kv, core, dev, s, rep, mlog, vnet, tr, lr, false,
+                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, rx[..], tx);
+                    cons = c;
+                    quit = q;
+                } else {
+                    let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
+                                                   kv, core, sdev, s, rep, mlog, vnet, tr, lr, false,
+                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, rx[..], tx);
+                    cons = c;
+                    quit = q;
+                }
+                if tx.len > 0 {
+                    if !tcp::send(cfd, tx[..], 5000) { break; }
+                }
+                if cons >= rx.len {
+                    rx.clear();
+                } else if cons > 0 {
+                    let rem = rx.len - cons;
+                    for k in 0..rem { rx[k] = rx[cons + k]; }
+                    rx.resize(rem, 0);
+                }
+                if quit { break; }
+            }
+            let _ = tcp::close(cfd);
+        }
+        return;
     }
 
     let rx_bufs = if TARGET_OS == "windows" { 1024 } else { 512 };
@@ -1162,16 +1288,82 @@ fn main() {
     req(ring > 0, "gfork_node: io_ring::ring_new failed");
     defer io_ring::ring_free(ring);
     let _ = io_ring::set_tx_cap(ring, gfork_wire::MAX_RX_BUF);
-    let lfd = io_ring::listen(ring, cfg.host[..], cfg.port, false);
+    let multi_workers = cfg.workers > 1 && !vsr_enabled && !use_disk && tls_ctx_h == 0;
+    let lfd = io_ring::listen(ring, cfg.host[..], cfg.port, multi_workers);
     let bound_port = io_ring::local_port(ring);
     req(lfd >= 0 && bound_port > 0, "gfork_node: io_ring::listen failed");
-    print("READY port=", bound_port, " lsn=", kv.global_lsn, " node=", cfg.node_id, " peers=", cfg.peer_ports.len, "\n");
+
+    // CP-147b: Share-nothing SO_REUSEPORT multi-worker mode (pinned per core, local NUMA node).
+    var worker_ids: i64[>..] = [];
+    if multi_workers {
+        let _ = pin_thread(0);
+        for wi in 1..cfg.workers {
+            let wid = thread_spawn(share_nothing_worker, wi, bound_port, cfg.host[..], cfg.auth_token[..],
+                                   cfg.shards, cfg.ordered, cfg.max_conns, cfg.max_active_conns,
+                                   cfg.idle_timeout_ms, cfg.max_memory_bytes);
+            worker_ids.push(wid);
+        }
+    }
+    print("READY port=", bound_port, " lsn=", kv.global_lsn, " node=", cfg.node_id,
+          " peers=", cfg.peer_ports.len, " workers=", if multi_workers { cfg.workers } else { 1 },
+          " numa=", numa_node(), "\n");
     flush_stdout();
 
     if use_disk {
-        serve_loop(ring, kv, core, dev, s, cfg, rep, mlog, vnet, tr, lr, vsr_enabled, tls_ctx_h);
+        serve_loop(ring, kv, core, dev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, vsr_enabled, tls_ctx_h);
         storage_sim::direct_close(dev);
     } else {
-        serve_loop(ring, kv, core, sdev, s, cfg, rep, mlog, vnet, tr, lr, vsr_enabled, tls_ctx_h);
+        serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, vsr_enabled, tls_ctx_h);
     }
+    for wid in worker_ids { thread_wait(wid); }
+}
+
+thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[], shards: i64, ordered: bool,
+                               max_conns: i64, max_active_conns: i64, idle_timeout_ms: i64, max_memory_bytes: i64) {
+    let _ = pin_thread(wid);
+    var cfg = NodeConfig {
+        port:             port,
+        shards:           shards,
+        workers:          2,
+        ordered:          ordered,
+        max_conns:        max_conns,
+        max_active_conns: max_active_conns,
+        idle_timeout_ms:  idle_timeout_ms,
+        max_memory_bytes: max_memory_bytes,
+        node_id:          wid,
+    };
+    cfg.host.append(host[..]);
+    cfg.auth_token.append(auth_token[..]);
+    cfg.durability.append("volatile");
+    var peer_hosts = csr::CsrBytes {};
+    let kcfg = gfork_kv::KvConfig {
+        n_shards:         shards,
+        durability:       gfork_kv::Durability.Volatile,
+        ordered:          ordered,
+        tamper_evident:   false,
+        wal_zone_bytes:   DEFAULT_WAL_BYTES,
+        disk_cap_bytes:   DEFAULT_DISK_BYTES,
+        max_memory_bytes: max_memory_bytes,
+    };
+    var s = sim::Sim {};
+    sim::init_seed(s, (1 + wid) as! u64, 10000);
+    var kv = gfork_kv::GforkKV {};
+    var core = gfork_core::GforkCore {};
+    var sdev = storage_sim::SimBlockDev {};
+    storage_sim::sim_dev_init(sdev, 65536);
+    if !gfork_kv::kv_open_sim(kv, core, sdev, s, kcfg) { return; }
+    var rep = gfork_vsr::VsrReplica {};
+    var mlog = merkle_log::MerkleLog {};
+    var vnet = gfork_vsr::VsrNet {};
+    gfork_vsr::net_init(vnet, 3);
+    var tr = trace_ir::TraceLog { enabled: false };
+    var lr = learner::WalLearner {};
+    learner::learner_init(lr, wid);
+    let rx_bufs = if TARGET_OS == "windows" { 512 } else { 256 };
+    let ring = io_ring::ring_new(NODE_MAX_SLOTS, rx_bufs, 8192);
+    if ring <= 0 { return; }
+    defer io_ring::ring_free(ring);
+    let _ = io_ring::set_tx_cap(ring, gfork_wire::MAX_RX_BUF);
+    if io_ring::listen(ring, cfg.host[..], port, true) < 0 { return; }
+    serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, false, 0);
 }

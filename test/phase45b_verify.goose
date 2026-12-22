@@ -6,7 +6,7 @@
 //   t4: `CP-145`/`CP-146` `web_rt` `req_header`/`req_traceparent` (H1 + H2), Flight-lite Arrow IPC, Connect-JSON & Webhook HMAC ACL
 //   t5: `CP-146` turnkey `ClusterClient` (live loopback RPC, `ST_MOVED`, hedged read, `scatter_fold`, actor forward) + `S3Lease`
 //   t6: `45B` 0-Avro Open Lakehouse (Hive Parquet + Delta NDJSON `_delta_log/`) + Stateless NATS/MQTT/Pandaproxy/Turbopuffer/Yjs relays
-import std, sim, time, binary, crypto, tcp, io_ring, http, http_client, s3, web_rt, log, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_crdt, gfork_stream, gfork_columns, gfork_search, parquet, arrow_ipc, shard_router;
+import std, sim, time, binary, crypto, csr, tcp, io_ring, http, http_client, s3, web_rt, log, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_crdt, gfork_stream, gfork_columns, gfork_search, parquet, arrow_ipc, shard_router;
 import lakehouse_relays from "../packages/gfork_bridge";
 
 thread_fn echo_server_worker(listen_fd: i64, n_conns: i64) {
@@ -338,9 +338,9 @@ fn t3_http_conn_pool_and_s3_ranges_par() -> bool {
         s3::ByteRange { off: 8, len: 4 },
         s3::ByteRange { off: 12, len: 4 },
     ];
-    var rbuf: u8[>..] = []; var roffs: i64[>..] = []; var rlens: i64[>..] = [];
-    assert(s3::get_ranges_par(cli, "data.bin", ranges[..], rbuf, roffs, rlens, 2));
-    assert(rbuf[..] == "0123456789ABCDEF" && roffs.len == 4 && rlens[3] == 4);
+    var rout = csr::CsrBytes {};
+    assert(s3::get_ranges_par(cli, "data.bin", ranges[..], rout, 2));
+    assert(rout.data[..] == "0123456789ABCDEF" && csr::csr_len(rout) == 4 && csr::csr_get(rout, 3) == "CDEF");
 
     let _ = thread_wait(srv);
     print("PASS: t3_http_conn_pool_and_s3_ranges_par");
@@ -490,10 +490,10 @@ fn t6_zero_avro_lakehouse_and_stateless_relays() -> bool {
     assert(!gfork_relays::delta_commit_add(s3, "t", 1, "../escape.parquet", hsz, 3, 1002));
     assert(!gfork_relays::delta_commit_add(s3, "../escape", 0, "dt=2026-12-21/f0.parquet", hsz, 3, 1002));
     assert(!gfork_relays::write_hive_parquet(s3, "/", "dt", "2026-12-21", "f0", tbl, hk, hsz));
-    var pbuf: u8[>..] = []; var po: i64[>..] = []; var pl: i64[>..] = [];
-    assert(gfork_relays::delta_list_active_files(s3, "t", pbuf, po, pl) == 1 && po.len == 1);
+    var pout = csr::CsrBytes {};
+    assert(gfork_relays::delta_list_active_files(s3, "t", pout) == 1 && csr::csr_len(pout) == 1);
     assert(gfork_relays::delta_commit_remove(s3, "t", 1, "dt=2026-12-21/f0.parquet", 1003));
-    assert(gfork_relays::delta_list_active_files(s3, "t", pbuf, po, pl) == 2 && po.len == 0);
+    assert(gfork_relays::delta_list_active_files(s3, "t", pout) == 2 && csr::csr_len(pout) == 0);
 
     // Stateless NATS, MQTT, Pandaproxy, Turbopuffer & Yjs relays (positive + negative protocol tests)!
     var s = sim::Sim {}; sim::init_seed(s, 456, 1000);

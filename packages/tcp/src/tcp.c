@@ -19,9 +19,28 @@ typedef struct { const uint8_t *data; int64_t len; } tcp_bytes;
 
 #define TCP_STRIPES 64u
 
+#include <stddef.h>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifdef __has_include
+#if __has_include(<afunix.h>)
+#include <afunix.h>
+#define TCP_HAS_AFUNIX 1
+#endif
+#elif defined(_MSC_VER)
+#include <afunix.h>
+#define TCP_HAS_AFUNIX 1
+#endif
+#ifndef TCP_HAS_AFUNIX
+#ifndef AF_UNIX
+#define AF_UNIX 1
+#endif
+struct sockaddr_un {
+    ADDRESS_FAMILY sun_family;
+    char sun_path[108];
+};
+#endif
 
 typedef SRWLOCK tcp_lock_t;
 static SRWLOCK tcp_init_mu = SRWLOCK_INIT;
@@ -43,6 +62,8 @@ typedef int tcp_socklen;
 #define TCP_CONNECTING WSAEWOULDBLOCK
 #else
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -674,4 +695,112 @@ uint8_t goose_tcp_resolve(tcp_bytes host, gs_rref out_ips) {
     }
     freeaddrinfo(list);
     return count > 0 ? 1 : 0;
+}
+
+/* Stage 47B: Local AF_UNIX Domain Sockets (Windows 10/11 `<afunix.h>` + POSIX `<sys/un.h>`). */
+static tcp_fd tcp_unix_socket(void) {
+#ifdef _WIN32
+    tcp_fd f = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (f != TCP_INVALID_FD || tcp_err() != WSAEINVAL) return tcp_prepare(f);
+#elif defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+    tcp_fd f = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (f != TCP_INVALID_FD || errno != EINVAL) return f;
+#endif
+    return tcp_prepare(tcp_noinherit(socket(AF_UNIX, SOCK_STREAM, 0)));
+}
+
+static int tcp_fill_sockaddr_un(tcp_bytes path, struct sockaddr_un *su, tcp_socklen *out_len) {
+    memset(su, 0, sizeof(*su));
+    size_t cap = sizeof(su->sun_path);
+    if (path.len <= 0 || (size_t)path.len >= cap || !path.data || memchr(path.data, 0, (size_t)path.len))
+        return 0;
+    su->sun_family = AF_UNIX;
+    memcpy(su->sun_path, path.data, (size_t)path.len);
+    su->sun_path[path.len] = '\0';
+    *out_len = (tcp_socklen)(offsetof(struct sockaddr_un, sun_path) + (size_t)path.len + 1u);
+    return 1;
+}
+
+/* Removes an existing stale AF_UNIX socket file ONLY; refuses to delete regular files or dirs! */
+static int tcp_unlink_if_socket(const char *path) {
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0 || wlen > 512) return 0;
+    WCHAR wpath[512];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen) <= 0) return 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpath, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+    }
+    FindClose(h);
+    /* IO_REPARSE_TAG_AF_UNIX == 0x80000023UL */
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && fd.dwReserved0 == 0x80000023UL) {
+        return DeleteFileW(wpath) ? 1 : 0;
+    }
+    return 0;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT ? 1 : 0;
+    if (!S_ISSOCK(st.st_mode)) return 0;
+    return unlink(path) == 0 ? 1 : 0;
+#endif
+}
+
+int64_t goose_tcp_listen_unix(tcp_bytes path) {
+    if (!tcp_startup()) return -1;
+    struct sockaddr_un su;
+    tcp_socklen slen = 0;
+    if (!tcp_fill_sockaddr_un(path, &su, &slen)) return -1;
+    if (!tcp_unlink_if_socket(su.sun_path)) return -1;
+    tcp_fd f = tcp_unix_socket();
+    if (f == TCP_INVALID_FD) return -1;
+    if (bind(f, (const struct sockaddr *)&su, slen) != 0) {
+        tcp_close_fd(f);
+        return -1;
+    }
+    if (listen(f, SOMAXCONN) != 0) {
+        tcp_close_fd(f);
+        (void)tcp_unlink_if_socket(su.sun_path);
+        return -1;
+    }
+    int64_t h = tcp_register(f);
+    if (h < 0) (void)tcp_unlink_if_socket(su.sun_path);
+    return h;
+}
+
+int64_t goose_tcp_connect_unix(tcp_bytes path, int64_t timeout_ms) {
+    if (timeout_ms < -1 || !tcp_startup()) return -1;
+    struct sockaddr_un su;
+    tcp_socklen slen = 0;
+    if (!tcp_fill_sockaddr_un(path, &su, &slen)) return -1;
+    tcp_fd f = tcp_unix_socket();
+    if (f == TCP_INVALID_FD) return -1;
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(f, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof one);
+#endif
+    uint64_t deadline = tcp_deadline(timeout_ms);
+    int ok = connect(f, (const struct sockaddr *)&su, slen) == 0;
+    if (!ok) {
+        int error = tcp_err();
+#ifndef _WIN32
+        int pending = (error == TCP_CONNECTING || error == TCP_EINTR);
+#else
+        int pending = (error == TCP_CONNECTING);
+#endif
+        if (pending) {
+            int ready = timeout_ms == 0 ? tcp_poll(f, 1, 0) : tcp_wait(0, f, 1, deadline);
+            if (ready > 0) {
+                tcp_socklen size = sizeof error;
+                ok = getsockopt(f, SOL_SOCKET, SO_ERROR, (char *)&error, &size) == 0 && error == 0;
+            }
+        }
+    }
+    if (!ok) {
+        tcp_close_fd(f);
+        return -1;
+    }
+    return tcp_register(f);
 }

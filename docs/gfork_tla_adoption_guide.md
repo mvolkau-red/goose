@@ -1,7 +1,7 @@
 # Gfork TLA+ Adoption Guide: Getting, Vendoring, CI Automation & Going Beyond TLC
 
 > **Audience**: Engineering teams with an existing real-world TLA+ / PlusCal corpus who want 10×–500× faster model checking, CI-grade verification, unbounded Z3 proofs, and service-log trace validation **while keeping 100% backward compatibility with Java TLC (`tla2tools.jar`)**.  
-> **Readiness Status Today**: **Core Engine Production-Ready (Classical TLC / PlusCal `8.0/10`, Py-Mutant Replacement `8.5/10` — Phase 45 Complete)** — Ready today for local dev & CI acceleration (`93/94` `tlaplus/Examples` parity, `11–814×` vs Java TLC), checked 64-bit `i64` arithmetic (optional `--int32`), `LET RECURSIVE`, sharded multi-worker full traces, Tier-2 compiled `CommunityModules`/HO-folds/tuple-binders, `--lift --lib` (`12.3×`), **portable CUDA + Vulkan `--lift-gpu` & `tla-auto --gpu=auto`** (`gpu::open_best()`, `<= 31`-bit portable SPIR-V `run_exact_bfs_u32` + optional `VK_KHR_shader_atomic_int64` `<= 63`-bit + N-GPU `WorkDeque`), **`--mode=hunt` (fail-closed exit `13`) & `FalsifyCampaign`**, per-survivor mutant JSON/SARIF & tuple `UNCHANGED` (`44B`), `PtrHash` frontend + split `tla_graph1`/`tla_inv1` & `tla_prove1` CAS, Verdi `@spec::refines` Z3 commuting-diagram proofs, `#sm::machine` 5-executable single-source specs, `goose tla` audit/shrink/trace/elle/linearize, `\* @sometimes`/`@deadline`/`@ctl`/`@ltl`/`@prob` annotations, and `gfork_prism` Conformal IMDP SLAs. Two small leftover `CP-153` packaging/default polish items (`gfork_tla` tarball copy + `CheckOpts.adaptive=true`) are queued in **`Step 46-0`** ([§6 Known Production Gaps & V1.0 TODOs](#6-known-production-gaps--v10-todos-prioritized-roadmap)).  
+> **Readiness Status Today**: **Core Engine Production-Ready (Classical TLC / PlusCal `8.0/10`, Py-Mutant Replacement `8.5/10` — Phase 45 + `Step 46-0` Complete)** — Ready today for local dev & CI acceleration (`93/94` `tlaplus/Examples` parity, `11–814×` vs Java TLC), checked 64-bit `i64` arithmetic (optional `--int32`), `LET RECURSIVE`, sharded multi-worker full traces, Tier-2 compiled `CommunityModules`/HO-folds/tuple-binders, `--lift --lib` (`12.3×`), **portable CUDA + Vulkan `--lift-gpu` & `tla-auto --gpu=auto`** (`gpu::open_best()`, `<= 31`-bit portable SPIR-V `run_exact_bfs_u32` + optional `VK_KHR_shader_atomic_int64` `<= 63`-bit + N-GPU `WorkDeque`), **`--mode=hunt` (fail-closed exit `13`) & `FalsifyCampaign`**, per-survivor mutant JSON/SARIF & tuple `UNCHANGED` (`44B`), `PtrHash` frontend + split `tla_graph1`/`tla_inv1` & `tla_prove1` CAS, Verdi `@spec::refines` Z3 commuting-diagram proofs, `#sm::machine` 5-executable single-source specs, `goose tla` audit/shrink/trace/elle/linearize (`CheckOpts.adaptive = true` default + `gfork_tla` release tarball bundling shipped in **`Step 46-0`**), `\* @sometimes`/`@deadline`/`@ctl`/`@ltl`/`@prob` annotations, and `gfork_prism` Conformal IMDP SLAs ([§6 Known Production Gaps & V1.0 TODOs](#6-known-production-gaps--v10-todos-prioritized-roadmap)).  
 > **Verified Against**: `mvolkau-red/goose` branch `fork` `HEAD 5bd8bb7e` (C++20 compiler + pure-Goose `tools/tla/` & `packages/gfork_tla/`).  
 > **Standing Maintenance Rule**: Whenever a stage ships a TLA+ feature, closes a Tier-1/Tier-2/`--lift`/`--prove` gap, or uncovers a new caveat, update the [§5 Live TLA+ Capability Matrix](#5-live-tla-capability-matrix-by-tier--head-5bd8bb7e) and [§6 Known Production Gaps](#6-known-production-gaps--v10-todos-prioritized-roadmap) in the same commit, and log any empirical corrections in [correction_plan.md](design/correction_plan.md).  
 > **Companion Reference**: [Verification & Formal Methods](gfork_verification_and_formal.md) · [Live 98/2 Capability Matrix](gfork_capability_matrix.md) · [CLI Flags](gfork_cli_flags.md)
@@ -17,7 +17,7 @@
 | **Unbounded Z3 Safety Proofs (`tla2goose --prove` + `goose --tla-prove`)** | ✅ **Ready** *(decidable subset)* | Run on safety specs (Int/Bool/Arrays/Sets/Records); cleanly falls back to BFS on unsupported syntax. |
 | **External Service Log Trace Validation (`--trace prod.jsonl`)** | ✅ **Ready** | Validate Go/Rust/Java/C++/Python JSONL logs against unmodified `.tla` specs today. |
 | **PlusCal Auto-Translation (`--algorithm` / `--fair algorithm`)** | ✅ **Ready** | Translates untranslated P- and C-syntax PlusCal automatically on load (or uses existing `BEGIN TRANSLATION`). |
-| **Zero-Ceremony PR Audit, Shrink & Query (`goose tla audit\|shrink\|eval\|step\|blame\|reach\|sweep`)** | ✅ **Ready** | Adopt on every PR: Fast Tier `<1 s` behavioral audit, `--deep` parallel subprocess mutation, `--base` git-archive PR diff, `--faults`/`--unfair` (0 temp `.cfg`s), `--trace` Reality Check, and minimal `shrink`. |
+| **Zero-Ceremony 98/2 Onboarding, Review, Audit & Query (`goose tla init\|review\|audit\|shrink\|eval\|step\|blame\|reach\|sweep`)** | ✅ **Ready** | Run **`goose tla init`** once (`.gfork/store.v1`, 10-line CI, 48-line cross-agent skill, opt pre-push hook) and **`goose tla review`** on every PR/push (0-flag fail-closed multi-`.cfg` BFS + Z3 + diff-scoped 8-op CAS mutants + hygiene + `--finalize` HEAD-pointer & patch verify). |
 | **Liveness (`WF_v`/`SF_v` `v' # v` up to 64), Core `CommunityModules`, `TLA_LIBRARY`, `LOCAL` & `.cfg` Overrides** | ✅ **Ready** | Shipped in Stage 36B; keep optional nightly `goose tla diff-tlc` parity gate against `tla2tools.jar` for specs using BigInt or extended `CommunityModules`. |
 | **GPU BFS directly from `.tla` (`tla2goose --lift-gpu` & `tla-auto --gpu=auto`)** | ✅ **Ready** *(CUDA + Portable Vulkan iGPU/dGPU, shipped `44B`/`44D`)* | Auto-emits `#gpu::kernel(256)` + `gpu_bundle` + `gpu::open_best()` (`94.9 Mstates/s` CUDA `<= 63`-bit, portable `<= 31`-bit Vulkan SPIR-V `run_exact_bfs_u32` on Intel/AMD/NVIDIA + optional `VK_KHR_shader_atomic_int64` `32..63`-bit + N-GPU `WorkDeque` + `tla-auto --gpu=auto` BLAKE3 CAS & CPU fallback). |
 
@@ -60,7 +60,7 @@ tlc --exact --override SendVote=SendVote_MutantBuggy --max-states 50000 Raft.tla
 
 > [!IMPORTANT]
 > **Published Tagged Release Tarballs Are Not Uploaded Yet (`P0 TODO`).**  
-> Upstream `aardappel/goose` releases do **not** include Gfork's TLA+ engine. `scripts/package_release.py` already bundles `libz3` (`--z3-lib`/`--require-z3`), `tools/tla/`, prebuilt `tlc`/`tla2goose`/`tla-auto`, and `SHA256SUMS` (adding prebuilt `gfork_tla` is queued in `Step 46-0` [`CP-155`]). Until tagged release archives are published, use **Option A (Pinned Git Submodule)** for local dev or **Option C (Pinned Container Image)** for zero-friction CI.
+> Upstream `aardappel/goose` releases do **not** include Gfork's TLA+ engine. `scripts/package_release.py` already bundles `libz3` (`--z3-lib`/`--require-z3`), `tools/tla/`, prebuilt `gfork_tla`/`tlc`/`tla2goose`/`tla-auto`, `gfork_pack`, and `SHA256SUMS` (`Step 46-0` ✅). Until tagged release archives are published, use **Option A (Pinned Git Submodule)** for local dev or **Option C (Pinned Container Image)** for zero-friction CI.
 
 ### Prerequisites (Source Build — Option A)
 - **CMake ≥ 3.27**, **C++20 compiler** (Clang, GCC, or MSVC), and a **C compiler on `PATH`** (`clang`/`gcc`/`cl`) for Tier-2 compiled checkers.
@@ -149,8 +149,21 @@ WORKDIR /workspace
 
 ---
 
-## 3. Copy-Pasteable `Makefile` (Local Dev + CI)
+## 3. Day-0 1-Command Onboarding (`goose tla init` + `goose tla review`) & Optional `Makefile`
 
+**Recommended (Stage 47B `CP-168a` — replaces the 190-line Makefile below for 98% of teams):**
+```bash
+# 1. One-time bootstrap (.gfork/store.v1 BLAKE3 CAS, 10-line CI workflow, 48-line cross-agent skill, optional pre-push hook):
+goose tla init --ci auto --skill auto --hook pre-push
+
+# 2. Daily pre-push & CI gate (0-flag fail-closed default: <50 ms warm CAS / 0.5–2.5 s edited hunk):
+goose tla review
+# For AI-assisted Tier-C prose review (<=4 KB semantic_packet -> --finalize HEAD pointer & scratch patch gate):
+goose tla review --format=agent
+goose tla review --finalize findings.json --verify-patch fix.diff --format=review-md
+```
+
+**Optional Legacy/Custom `Makefile` (when vendoring source via `third_party/gfork` + Java TLC parity):**
 Assumes your existing corpus lives in `specs/*.tla` with paired `specs/*.cfg` (and optional shared modules in `specs/lib/`). Works with Option A (`third_party/gfork`) locally and Option C (`GFORK_DIR=/opt/gfork GFORK_BIN_DIR=/opt/gfork/bin`) in CI.
 
 ```makefile
@@ -362,7 +375,7 @@ tla-clean:
   1. **Built-in stdlib `.cfg` overrides (`Nat <- MyNat`, `Seq <- BoundedSeq`, `Int <- BoundedInt`)** currently fail (`front.goose:2745-2757`) because built-in modules are skipped from `rawdefs`. *Workaround:* bind a thin `EXTENDS` sidecar defining `MyNat == 0..3` or override user-defined constants/operators (`Op <- [Mod] Target`).
   2. **16 Built-in `CommunityModules` ops** (no JVM): `FiniteSetsExt` (`Max`, `Min`, `Sum`, `FoldSet`), `SequencesExt` (`Front`, `Last`, `Cons`, `Reverse`, `Range`, `ToSet`, `RemoveAt`, `InsertAt`, `FoldLeft`, `FoldRight`), `Functions` (`Restrict`, `IsInjective`). Other modules (`BagsExt`, `Graphs`, `Relations`, etc.) require pure-TLA+ `.tla` files on `TLA_LIBRARY` (Java overrides are unsupported).
   3. **Forced single-threaded fallback**: `engine.goose:1919` forces `workers = 0` whenever liveness/CTL/LTL/DTMC, `--por`, `--coverage`, or audit mode is active; `--exact` is disabled when `VIEW` or `SYMMETRY` is active.
-  4. **Current `goose tla` flag notes**: `goose tla check` supports `--adaptive`, `--gpu`, `--int32`, `--lib`, `--workers auto` (flipping bare `check` to default `CheckOpts.adaptive = true` is queued in **`Step 46-0`** [`CP-156`]); use `TLA_LIBRARY=...` for non-`check` verbs, pass `--format=dot|mermaid` on `goose tla graph`, and pass explicit `--trace a.jsonl --trace b.jsonl` (no glob expansion).
+  4. **Current `goose tla` flag notes**: `goose tla check` defaults `CheckOpts.adaptive = true` (`--no-adaptive` opt-out, shipped in **`Step 46-0`** `c532ee9f`), and supports `--gpu`, `--int32`, `--lib`, `--workers auto`; use `TLA_LIBRARY=...` for non-`check` verbs, pass `--format=dot|mermaid` on `goose tla graph`, and pass explicit `--trace a.jsonl --trace b.jsonl` (no glob expansion).
 
 ---
 
@@ -439,7 +452,7 @@ Everything third-party TLA+ teams currently hack together with Python regex scri
 | **`goose tla audit --deep --base`** | Python regex mutants + manual PR diff review | `goose tla audit Raft --deep --base --faults Fault=a,b --unfair --fail-on warn --trace logs/run1.jsonl --format=md` *(adds parallel subprocess AST `mutate` [4 fixed mutators; `--fail-on warn` gates survivors], negative-case `--faults`/`--unfair`, Reality Check `--trace` [repeat flag per file; no glob], and PR delta table + SARIF)* |
 | **`goose tla shrink`** | Hand-trimming 80-step random traces & huge `.cfg`s | `goose tla shrink Raft` *(loop excision + 1-step forward shortcutting + step-diff + static COI `read_mask`)* · `--cfg` *(independent per-constant binary search)* · `--core` *(greedy `Init==empty` `--init-core`; Z3 `unsat_core` runs inside `goose --tla-prove`)* |
 | **`goose tla eval` / `step` / `blame` / `reach`** | Temp `.tla` with fake `Init`, `DUMP`, manual guard bisection, negated-inv hack | `goose tla eval Raft --state '{"term":2}' --expr 'Safety'` *(or `--stdin-jsonl` 10k states in ~5 ms)* · `step` · `blame --inv Safety` · `reach --to 'committed # {}'` |
-| **`goose tla check` / `prove` / `mutate` / `sweep` / `trace` / `diff-tlc` / `graph` / `lift`** | Fragmented `tlc`/`tla2goose`/`auto` binaries & Python sweep scripts | `goose tla check --adaptive Raft` *(Z3→Interp→Tier-2→GPU `--gpu`, `--workers auto`, `--int32`, `--lib`; bare `check` flips to `adaptive=true` in `Step 46-0`)* · `mutate` · `sweep --matrix N=2,3,4` · `trace` *(incl. `elle`/`linearize`)* · `diff-tlc` · `graph --format=mermaid` · `lift` |
+| **`goose tla check` / `prove` / `mutate` / `sweep` / `trace` / `diff-tlc` / `graph` / `lift`** | Fragmented `tlc`/`tla2goose`/`auto` binaries & Python sweep scripts | `goose tla check Raft` *(defaults to 4-tier adaptive Z3→Interp→Tier-2→GPU `--gpu`, `--no-adaptive` opt-out, `--workers auto`, `--int32`, `--lib`)* · `mutate` · `sweep --matrix N=2,3,4` · `trace` *(incl. `elle`/`linearize`)* · `diff-tlc` · `graph --format=mermaid` · `lift` |
 
 ```goose
 // Programmatic Goose API (same engine used by external CI, internal test/tla_ci.goose & --spec-audit):
@@ -459,7 +472,7 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 
 ---
 
-## 5. Live TLA+ Capability Matrix (By Tier — `HEAD 5bd8bb7e`)
+## 5. Live TLA+ Capability Matrix (By Tier — `HEAD c532ee9f`)
 
 **Legend**: ✅ **Shipped & Verified** · ⚠️ **Partial / Bounded Subset** · ❌ **Not Supported / Fail-Closed** · 🚫 **Permanently Out-of-Scope (Killed)**
 
@@ -499,7 +512,7 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 
 ### 6.1 P0 — Hard Blockers for Enterprise TLA+ Corpora & Effortless Vendoring
 - [x] **Dual-Use `packages/gfork_tla/` + `goose tla` CLI Verb & Relocatable Runtime Discovery (Stage 36B ✅)**: Promoted into `packages/gfork_tla/` (`src/blessed.txt`, `stdlib/tla.goose` decoupled via `GOOSE_TLC_BIN`), resolved runtime `.goose` files relative to `DirOf(argv[0])` (`--tla-runtime-dir` / `GOOSE_TLA_DIR`), wired `goose tla <verb>` & `goose sim --verify-tla` in `src/main.cpp` with `PrebuiltToolIsFresh` freshness check.
-- [ ] **Publish Tagged Gfork Release Tarballs (`scripts/package_release.py`, `CP-155` in `Step 46-0`)**: `scripts/package_release.py` already bundles `goose`, `tlc`, `tla2goose`, `tla-auto`, `libz3`, `tools/tla/`, and `SHA256SUMS`; add prebuilt **`gfork_tla`** (`package_release.py:402`) + `gfork_pack` (`src/blessed.txt`) in **`Step 46-0`** and publish tagged release archives.
+- [ ] **Publish Tagged Gfork Release Tarballs (`scripts/package_release.py`)**: `scripts/package_release.py` now bundles `goose`, `gfork_tla`, `tlc`, `tla2goose`, `tla-auto`, `gfork_pack`, `libz3`, `tools/tla/`, and `SHA256SUMS` (`Step 46-0` ✅); remaining step is uploading tagged release archives.
 - [x] **Bare `\* @sometimes` Silent-Ignore Fix (Stage 36B ✅)**: Binds bare `\* @sometimes` to the following `Op ==` (including `LOCAL Op ==`) and fails closed if orphaned.
 - [x] **Real-World TLA+ Syntax & Lexer Aliases (Stage 36B ✅)**: `[x, y \in S |-> e]`, `[<<x, y>> \in S |-> e]`, `{<<x, y>> \in S : P}`, `CHOOSE <<x, y>> \in S : P`, `EXCEPT ![a, b] = v`, `\land`/`\lor`/`\lnot`/`\neg`/`\leq`/`\le`/`\geq`/`\ge`/`\neq`/`\equiv`/`\subset`/`\supset`/`\supseteq`.
 - [x] **`TLA_LIBRARY`, Space-Safe Multi-Dir Search & `LOCAL` Scoping (Stage 36B ✅)**: Reads `TLA_LIBRARY`, uses `\n`-delimited space-safe library paths, and enforces `LOCAL` module visibility across `EXTENDS`/`INSTANCE`/`.cfg`.
@@ -512,7 +525,7 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 - [x] **Structured Counterexample Traces & Real Line Numbers in JSON/SARIF (Stage 36B ✅)**: Structured `"trace": [...]` with lossless round-trippable JSON, real `.tla` line numbers, and `--simulate` honoring `--format=json|sarif`.
 - [x] **`auto.goose` Exit-4 Tier-1 Fallback & Split `tla_graph1`/`tla_inv1` CAS (Stage 36B + 42A ✅)**: Automatically retries Tier-1 `tlc` on Tier-2 `shape_escape` (exit `4`) with strict `--tier 1|2` override, comment-stripped `.tla`/`.cfg` hashing, and per-invariant `tla_inv1` PASS reuse + sharded multi-worker full counterexample trace reconstruction (`u32` packed parents + cold-path RPC).
 - [x] **Packaged `diff-tlc` & `graph` Mermaid/DOT Runner (Stage 36B ✅)**: `goose tla diff-tlc` parity checker and `goose tla graph --format=dot|mermaid` (`--dump-graph`).
-- [x] **CLI & Mutant-Engine Adoption Polish (`CP-153`, shipped in `44B` `a90a1412`; 2 tiny leftovers in `Step 46-0`)**: Per-survivor mutant ID/kind/action/line in `audit.goose` JSON/MD/SARIF, tuple `UNCHANGED <<x, y>>` in `UnchangedHavoc` (`audit_ops.goose`), uniform `--lib`/`--int32`/`--workers auto`/`--gpu` flags in `packages/gfork_tla/cli.goose`, and clear `.cfg` `Nat`/`Seq`/`Int` override hint (`front.goose:2739,2756`) shipped in `44B`. *(Leftovers queued in **`Step 46-0`**: flip `CheckOpts.adaptive = true` in `packages/gfork_tla/core.goose:38` and add `gfork_tla` to `scripts/package_release.py:402`.)*
+- [x] **CLI & Mutant-Engine Adoption Polish (`CP-153`, `44B` `a90a1412` + `Step 46-0` ✅)**: Per-survivor mutant ID/kind/action/line in `audit.goose` JSON/MD/SARIF, tuple `UNCHANGED <<x, y>>` in `UnchangedHavoc` (`audit_ops.goose`), uniform `--lib`/`--int32`/`--workers auto`/`--gpu` flags in `packages/gfork_tla/cli.goose`, clear `.cfg` `Nat`/`Seq`/`Int` override hint (`front.goose:2739,2756`), `CheckOpts.adaptive = true` default (`packages/gfork_tla/core.goose:38`), and `gfork_tla` tarball bundling (`scripts/package_release.py:402`).
 - [x] **Adaptive Intel/AMD iGPU & Dedicated GPU TLA+ DX (`CP-154a` shipped `44B` `a90a1412`, `CP-154b` shipped `44D` `37fa3ed1`)**: Shipped `gpu::open_best()` (CUDA dGPU > Vulkan Discrete > Vulkan iGPU, skipping `llvmpipe`), portable `<= 31`-bit `gpu_bfs::run_exact_bfs_u32` (runs on Intel/AMD/NVIDIA over `atomic_cas_u32` SPIR-V), `tla2goose --lift-gpu` over `gpu_bundle` + `open_best()`, Tier-3 `tla-auto --gpu=auto` (BLAKE3 CAS + CPU fallback + shortest-trace replay), plus `44D` optional `VK_KHR_shader_atomic_int64` (`32..63`-bit Vulkan) & N-GPU iGPU+dGPU `WorkDeque` frontier stealing!
 - [x] **Standalone `elle`/`linearize` JSONL CLI (Stage 36B ✅)**: `goose tla trace --check-history elle|linearize` validating JSONL histories fail-closed.
 - [x] **Smart Zero-Ceremony CLI Defaults (Stage 36B ✅)**: Bare stem `.goose`/`.tla` resolution, sibling `.cfg` & `specs/`/`tla/`/`docs/design/` lookup, directory mode, bare `--base` merge-base detection, `--workers auto` (`hardware_threads()`), `--timeout <S>`, and `GOOSE_FORMAT` env override.

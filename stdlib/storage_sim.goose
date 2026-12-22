@@ -1741,3 +1741,219 @@ fn ::obj_mtime(st: storage_sim::SimS3&, key: const u8[:]) -> i64 {
     if idx < 0 { return -1; }
     return st.entries[idx].last_modified_sec;
 }
+
+// ============================================================================
+// 5. Stage 47D: Zero-IndexedDB Browser `OpfsBlockDev` (`FileSystemSyncAccessHandle`)
+//    Zero C++ / Zero COOP-COEP: maps directly onto WASI `path_open`/`fd_read`/`fd_write`/
+//    `fd_datasync`/`fd_filestat_set_size` inside a Dedicated Web Worker against WASM linear
+//    memory, with automatic in-RAM `SimBlockDev` fallback in private/incognito sessions or
+//    native VOPR runs!
+// ============================================================================
+
+extern fn opfs_wasi_fdatasync(fd: i32) -> i32 = "fdatasync";
+extern fn opfs_wasi_ftruncate(fd: i32, sz: i64) -> i32 = "ftruncate";
+
+root struct OpfsBlockDev {
+    slot:            i32      = 0,
+    fd:              i32      = 3,
+    disk_cap:        i64      = 0,
+    align:           i64      = PAGE_SIZE,
+    in_ram_fallback: bool     = false,
+    defer_flush:     bool     = false,
+    opened:          bool     = false,
+    writes:          i64      = 0,
+    reads:           i64      = 0,
+    flushes:         i64      = 0,
+    bytes_written:   i64      = 0,
+    bytes_read:      i64      = 0,
+    ram_volatile:    u8[>..]  = [],
+    ram_durable:     u8[>..]  = [],
+}
+
+fn opfs_block_path(slot: i32, off: i64, out: u8[>..]&) {
+    out.clear();
+    format(out, "/opfs/", slot, "/", off);
+}
+
+fn opfs_size(d: const OpfsBlockDev&) -> i64 {
+    if d.in_ram_fallback { return d.ram_durable.len; }
+    #if TARGET_ARCH == "wasm32" || TARGET_ARCH == "wasm64" {
+        var sp: u8[>..] = [];
+        format(sp, "/opfs/", d.slot, "/size");
+        let info, ok = stat(sp[..]);
+        if !ok { return -1; }
+        return info.size;
+    }
+    return d.ram_durable.len;
+}
+
+fn opfs_grow(d: OpfsBlockDev&, new_size: i64) -> bool {
+    if new_size <= 0 { return false; }
+    let aligned = round_up_sector(new_size);
+    if d.in_ram_fallback {
+        if aligned > d.ram_durable.len {
+            d.ram_durable.resize(aligned, 0);
+            d.ram_volatile.resize(aligned, 0);
+        }
+        d.disk_cap = d.ram_durable.len;
+        return true;
+    }
+    #if TARGET_ARCH == "wasm32" || TARGET_ARCH == "wasm64" {
+        if opfs_wasi_ftruncate(d.fd, aligned) != 0 { return false; }
+        d.disk_cap = aligned;
+        return true;
+    }
+    d.disk_cap = aligned;
+    return true;
+}
+
+fn opfs_close(d: OpfsBlockDev&) {
+    d.opened = false;
+}
+
+// Simulate instant tab-kill crash in in-RAM fallback mode (discards un-flushed volatile writes!).
+fn opfs_sim_crash(d: OpfsBlockDev&) {
+    if !d.in_ram_fallback { return; }
+    d.ram_volatile.clear();
+    d.ram_volatile.append(d.ram_durable[..]);
+}
+
+fn opfs_open(d: OpfsBlockDev&, slot: i32 = 0, disk_cap: i64 = 524288,
+             in_ram_fallback: bool = false, align: i64 = SECTOR_SIZE) -> bool {
+    let cap = round_up_sector(if disk_cap < PAGE_SIZE * 4 { PAGE_SIZE * 4 } else { disk_cap });
+    d.slot = if slot < 0 { 0 } else { slot };
+    d.fd = 3 + d.slot;
+    d.align = round_up_sector(align);
+    d.writes = 0;
+    d.reads = 0;
+    d.flushes = 0;
+    d.bytes_written = 0;
+    d.bytes_read = 0;
+    d.opened = false;
+
+    #if TARGET_ARCH == "wasm32" || TARGET_ARCH == "wasm64" {
+        if !in_ram_fallback {
+            d.in_ram_fallback = false;
+            let cur = opfs_size(d);
+            if cur >= 0 {
+                let target = if cur > cap { cur } else { cap };
+                if cur < target && !opfs_grow(d, target) {
+                    // Fall back cleanly to in-RAM buffer if OPFS quota/truncate fails
+                    d.in_ram_fallback = true;
+                } else {
+                    d.disk_cap = target;
+                    d.opened = true;
+                    return true;
+                }
+            } else {
+                // Restricted private/incognito mode: OPFS SyncAccessHandle unavailable -> in-RAM fallback
+                d.in_ram_fallback = true;
+            }
+        } else {
+            d.in_ram_fallback = true;
+        }
+    }
+    #if TARGET_ARCH != "wasm32" && TARGET_ARCH != "wasm64" {
+        let _ = in_ram_fallback;
+        d.in_ram_fallback = true;
+    }
+
+    if d.ram_durable.len < cap {
+        d.ram_durable.resize(cap, 0);
+        d.ram_volatile.resize(cap, 0);
+    }
+    d.disk_cap = d.ram_durable.len;
+    d.opened = true;
+    return true;
+}
+
+fn opfs_read_block(d: OpfsBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> IoResult {
+    let _ = s.seed;
+    if !d.opened { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if off < 0 || len <= 0 || (off % d.align) != 0 || (len % d.align) != 0 {
+        return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+    }
+    if off > d.disk_cap || len > d.disk_cap - off {
+        return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+    }
+    if d.in_ram_fallback {
+        out.clear();
+        out.append(d.ram_volatile[off..off + len]);
+        d.reads += 1;
+        d.bytes_read += len;
+        return IoResult { status: IoStatus.Ok, bytes: len };
+    }
+    #if TARGET_ARCH == "wasm32" || TARGET_ARCH == "wasm64" {
+        var p: u8[>..] = [];
+        opfs_block_path(d.slot, off, p);
+        out.clear();
+        let got = read_file(p[..], 0, len, out);
+        if got < 0 { return IoResult { status: IoStatus.Eio, bytes: got }; }
+        if out.len < len { out.resize(len, 0); }
+        d.reads += 1;
+        d.bytes_read += len;
+        return IoResult { status: IoStatus.Ok, bytes: len };
+    }
+    return IoResult { status: IoStatus.Eio, bytes: -1 };
+}
+
+fn opfs_write_block(d: OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> IoResult {
+    let _ = s.seed;
+    if !d.opened { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if off < 0 || data.len <= 0 || (off % d.align) != 0 || (data.len % d.align) != 0 {
+        return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+    }
+    if off > d.disk_cap || data.len > d.disk_cap - off {
+        if off > 9223372036854771712 - data.len || !opfs_grow(d, off + data.len) {
+            return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+        }
+    }
+    if d.in_ram_fallback {
+        for i in 0..data.len { d.ram_volatile[off + i] = data[i]; }
+        d.writes += 1;
+        d.bytes_written += data.len;
+        return IoResult { status: IoStatus.Ok, bytes: data.len };
+    }
+    #if TARGET_ARCH == "wasm32" || TARGET_ARCH == "wasm64" {
+        var p: u8[>..] = [];
+        opfs_block_path(d.slot, off, p);
+        if !write_file(p[..], data) {
+            return IoResult { status: IoStatus.Eio, bytes: -1 };
+        }
+        d.writes += 1;
+        d.bytes_written += data.len;
+        return IoResult { status: IoStatus.Ok, bytes: data.len };
+    }
+    return IoResult { status: IoStatus.Eio, bytes: -1 };
+}
+
+fn opfs_fsync_force(d: OpfsBlockDev&, s: sim::Sim&) -> IoResult {
+    let _ = s.seed;
+    if !d.opened { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.in_ram_fallback {
+        d.ram_durable.clear();
+        d.ram_durable.append(d.ram_volatile[..]);
+        d.flushes += 1;
+        return IoResult { status: IoStatus.Ok, bytes: 0 };
+    }
+    #if TARGET_ARCH == "wasm32" || TARGET_ARCH == "wasm64" {
+        if opfs_wasi_fdatasync(d.fd) != 0 {
+            return IoResult { status: IoStatus.Eio, bytes: -1 };
+        }
+        d.flushes += 1;
+        return IoResult { status: IoStatus.Ok, bytes: 0 };
+    }
+    return IoResult { status: IoStatus.Eio, bytes: -1 };
+}
+
+fn opfs_fsync(d: OpfsBlockDev&, s: sim::Sim&) -> IoResult {
+    if !d.opened { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.defer_flush { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
+    return opfs_fsync_force(d, s);
+}
+
+fn opfs_write_sync(d: OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> IoResult {
+    let wr = opfs_write_block(d, s, off, data);
+    if !io_ok(wr) { return wr; }
+    return opfs_fsync(d, s);
+}

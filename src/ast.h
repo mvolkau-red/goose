@@ -3700,6 +3700,16 @@ struct Ast {
     // the shader compiler's own #includes, as they happen.
     unique_ptr<set<string>> embeddedinputs;
 
+    // CP-162 (GI-12): `#import_file "path" as name;` declarations materialized as immutable
+    // runtime `.rodata` `const u8[:]` globals before resolution (zero `#insert #run` boilerplate).
+    struct ImportFileDecl {
+        Line line;
+        string name;
+        string path;
+        string filens;
+    };
+    vector<ImportFileDecl> import_files;
+
     // Phase 28B/28C: verified GPU kernel emission requests, Z3-proved @monoid
     // combiners, and `--verdict` GPU proof summary.
     struct GpuEmitReq {

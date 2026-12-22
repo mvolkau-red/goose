@@ -42,6 +42,9 @@ for src in sorted(glob.glob(os.path.join(ROOT, "docs", "*.md"))):
 for src in sorted(glob.glob(os.path.join(ROOT, "docs", "design", "*.md"))):
     name = os.path.basename(src)
     PAGES.append(("docs/design/" + name, "docs/design/" + name[:-3] + ".html"))
+for src in sorted(glob.glob(os.path.join(ROOT, "docs", "recipes", "*.md"))):
+    name = os.path.basename(src)
+    PAGES.append(("docs/recipes/" + name, "docs/recipes/" + name[:-3] + ".html"))
 PAGES.append(("docs/site/README.md", "docs/site/index.html"))
 PAGES.append(("samples/README.md", "samples/index.html"))
 for src in sorted(glob.glob(os.path.join(ROOT, "bench", "*.md"))):
