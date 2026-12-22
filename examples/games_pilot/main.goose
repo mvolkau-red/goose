@@ -99,6 +99,7 @@ fn main() {
     var use_igpu = false;
     var enable_p3 = true;
     var scene_id: i32 = 0;
+    var sim_lag: i64 = 0;
     var rec_dir: u8[>..] = [];
     var rec_stride: i64 = 1;
     let av = args();
@@ -118,6 +119,10 @@ fn main() {
         } else if av[ai] == "--frames" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
             if ok && v > 0 && v <= 1200 { n_frames = v; }
+            ai += 1;
+        } else if av[ai] == "--sim-lag" && ai + 1 < av.len {
+            let v, ok = parse_int(av[ai + 1]);
+            if ok && v >= 0 && v <= 4 { sim_lag = v; }
             ai += 1;
         } else if av[ai] == "--stride" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
@@ -188,10 +193,16 @@ fn main() {
         var total_kms: f64 = 0.0;
         var total_gpu_e2e: f64 = 0.0;
         var total_p3_ms: f64 = 0.0;
+        var total_drift: f64 = 0.0;
+        var total_jump: f64 = 0.0;
         var gt_static_px: i64 = 0; var hit_static_px: i64 = 0;
         var gt_bot_px: i64 = 0;    var hit_bot_px: i64 = 0;
         var gt_fg_px: i64 = 0;     var bleed_fg_px: i64 = 0;
         var rec_i: i64 = 0;
+        var lag_ring: u32[>..] = [];
+        if sim_lag > 0 { lag_ring.resize((sim_lag + 1) * w * h, 0); }
+        var lag_p3_tmp: u32[>..] = [];
+        if sim_lag > 0 { lag_p3_tmp.resize(w * h, 0); }
 
         for fi in 0..n_frames {
             for _ in 0..4 {
@@ -214,8 +225,26 @@ fn main() {
             // STRICTLY BLACK-BOX P3 CALL: ONLY receives raw `host_fb[..]` (NEVER `aw`, `st`, or `host_gbuf`!)
             var tel = p3_ml::P3FrameTelemetry {};
             if enable_p3 {
-                tel = p3_ml::p3_translate_stream_frame(host_fb[..], w, h, fi, ad_bank, p3_st, p3_fb[..], p3_matte[..]);
+                if sim_lag == 0 {
+                    tel = p3_ml::p3_translate_stream_frame(host_fb[..], w, h, fi, ad_bank, p3_st, p3_fb[..], p3_matte[..]);
+                } else {
+                    // Optional `--sim-lag N`: feed frame `fi - N` to P3 and paste its replaced ad pixels onto current frame `fi`
+                    // to visually contrast Gfork's 0-frame lockstep vs an N-frame async cloud/GPU overlay!
+                    let slot_cur = (fi % (sim_lag + 1)) * (w * h);
+                    copy_from<u32>(lag_ring[slot_cur..(slot_cur + w * h)], host_fb[0..(w * h)]);
+                    let src_fi = max(0, fi - sim_lag);
+                    let slot_old = (src_fi % (sim_lag + 1)) * (w * h);
+                    tel = p3_ml::p3_translate_stream_frame(lag_ring[slot_old..(slot_old + w * h)], w, h, src_fi, ad_bank, p3_st, lag_p3_tmp[..], p3_matte[..]);
+                    tel.sim_lag_frames = sim_lag;
+                    copy_from<u32>(p3_fb[0..(w * h)], host_fb[0..(w * h)]);
+                    for pi in 0..(w * h) {
+                        let mv = p3_matte[pi];
+                        if mv == 1 || mv == 2 { p3_fb[pi] = lag_p3_tmp[pi]; }
+                    }
+                }
                 total_p3_ms += tel.pipe_ms;
+                total_drift += tel.uv_drift_px;
+                total_jump += tel.uv_jump;
                 // Post-hoc blind evaluation against held-out `host_gbuf`!
                 for i in 0..(w * h) {
                     let gb = host_gbuf[i];
@@ -260,9 +289,10 @@ fn main() {
               " banner_holes=", aw.banner_holes_punched, " rj_count=", st.rj_count, " max_y=", st.max_player_y);
         if enable_p3 {
             print("BLACKBOX_P3_EVAL static_rec=", stat_rec, "% bot_back_rec=", bot_rec,
-                  "% fg_bleed=", bleed_pct, "% gt_static_px=", gt_static_px,
-                  " gt_bot_px=", gt_bot_px, " sla_breaches=", p3_st.total_breach,
-                  " dgpu_vram_MiB=0");
+                  "% fg_bleed=", bleed_pct, "% uv_drift_px=", total_drift / n_frames,
+                  " uv_jump=", total_jump / n_frames, " sim_lag=", sim_lag,
+                  " gt_static_px=", gt_static_px, " gt_bot_px=", gt_bot_px,
+                  " sla_breaches=", p3_st.total_breach, " dgpu_vram_MiB=0");
         }
     } else {
         // Interactive Playable Win32 Window Mode (live Q3 Rocket Arena + real-time Black-Box P3!)

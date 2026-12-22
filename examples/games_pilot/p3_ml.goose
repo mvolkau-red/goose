@@ -476,18 +476,22 @@ struct OneEuro {
     init:   bool = false,
 }
 
-fn one_euro_step(f: OneEuro&, raw: f64, responsive: bool) -> f64 {
+fn one_euro_step_cfg(f: OneEuro&, raw: f64, base_cut: f64, beta: f64) -> f64 {
     if !f.init {
         f.x_hat = raw; f.dx_hat = 0.0; f.init = true;
         return raw;
     }
     let dx = (raw - f.x_hat) * 30.0;
     f.dx_hat = f.dx_hat + 0.18 * (dx - f.dx_hat);
-    let base_cut: f64 = if responsive { 4.5 } else { 1.6 };
-    let cut = base_cut + 0.04 * abs(f.dx_hat);
+    let cut = base_cut + beta * abs(f.dx_hat);
     let a = cut / (cut + 4.77);
     f.x_hat = f.x_hat + a * (raw - f.x_hat);
     return f.x_hat;
+}
+
+fn one_euro_step(f: OneEuro&, raw: f64, responsive: bool) -> f64 {
+    let bc: f64 = if responsive { 4.5 } else { 1.6 };
+    return one_euro_step_cfg(f, raw, bc, 0.04);
 }
 
 fn solve_homog_inv(qx: const f64[4]&, qy: const f64[4]&, out: Homog8&) -> bool {
@@ -551,21 +555,47 @@ fn solve_homog_inv(qx: const f64[4]&, qy: const f64[4]&, out: Homog8&) -> bool {
     return true;
 }
 
+struct P3TuneConfig {
+    // Pass-3 MF-MOBO Perceptual-Smoothness Knee (`PARETO_ND_10`, `p3_mobo.goose` w/ `ProxyGate` recovery!):
+    // Cuts UV swim 6.7x (5.12 -> 0.77 px), boosts bot-back recall +7.5% (74.0% -> 81.5%), keeps bleed ~0.002%,
+    // and speeds up Stage-4A by ~2-3x via optimal double-check band (dc=0.56 vs 1.80)!
+    grid_stride:       i64 = 4,      // {2, 3, 4} Stage-1 coarse surface scan stride
+    surf_thresh:       f64 = 0.54,   // Stage-1 P3SurfDet acceptance logit
+    double_check_band: f64 = 0.56,   // Stage-4A 2nd-MLP refinement uncertainty band
+    occ_bias:          f64 = -0.14,  // Stage-4A P3OccMlp foreground-protection bias
+    carrier_min:       i64 = 4,      // Stage-4A fast carrier skip cutoff
+    stat_cut:          f64 = 13.80,  // OneEuro static billboard min cutoff
+    stat_beta:         f64 = 0.50,   // OneEuro static velocity adaptation slope
+    bot_cut:           f64 = 17.90,  // OneEuro moving bot-back min cutoff
+    crater_lock:       f64 = 0.72,   // Static partial-destruction / occlusion quad anchor ratio
+}
+
+pure fn default_pass2_cfg() -> P3TuneConfig {
+    return P3TuneConfig {
+        grid_stride: 4, surf_thresh: 0.35, double_check_band: 1.80, occ_bias: 0.0,
+        carrier_min: 8, stat_cut: 1.6, stat_beta: 0.04, bot_cut: 4.5, crater_lock: 0.72,
+    };
+}
+
 // ============================================================================
 // 4. Black-Box P3 Engine State (0 Heap Allocs in Hot Frame Loop!)
 // ============================================================================
 struct TrackedSlot {
-    active:   bool          = false,
-    cls:      i64           = 0, // 1=static billboard, 2=moving bot-back
-    ad_kind:  i64           = 0, // 0=static0, 1=video, 2=static1, 3=bot_ad
-    cx:       f64           = 0.0,
-    cy:       f64           = 0.0,
-    area:     i64           = 0,
-    missed:   i64           = 0,
-    oe_x:     OneEuro[4]    = [OneEuro {}; 4],
-    oe_y:     OneEuro[4]    = [OneEuro {}; 4],
-    hg:       Homog8        = Homog8 {},
-    sm:       AdSlotMachine = AdSlotMachine {},
+    active:    bool          = false,
+    cls:       i64           = 0, // 1=static billboard, 2=moving bot-back
+    ad_kind:   i64           = 0, // 0=static0, 1=video, 2=static1, 3=bot_ad
+    cx:        f64           = 0.0,
+    cy:        f64           = 0.0,
+    area:      i64           = 0,
+    peak_area: i64           = 0,
+    last_span: f64           = 0.0,
+    last_qx:   f64[4]        = [0.0; 4],
+    last_qy:   f64[4]        = [0.0; 4],
+    missed:    i64           = 0,
+    oe_x:      OneEuro[4]    = [OneEuro {}; 4],
+    oe_y:      OneEuro[4]    = [OneEuro {}; 4],
+    hg:        Homog8        = Homog8 {},
+    sm:        AdSlotMachine = AdSlotMachine {},
 }
 
 struct DetBlob {
@@ -585,6 +615,9 @@ struct P3FrameTelemetry {
     replaced_bot:    i64  = 0,
     occluded_fg_px:  i64  = 0,
     crc_risk_hi:     f64  = 0.0,
+    uv_drift_px:     f64  = 0.0,
+    uv_jump:         f64  = 0.0,
+    sim_lag_frames:  i64  = 0,
     sla_breach:      bool = false,
 }
 
@@ -595,6 +628,7 @@ root struct P3StreamEngine {
     gh:           i64                     = 0,
     campaign:     i64                     = 0,
     target_ms:    f64                     = 8.5,
+    cfg:          P3TuneConfig            = P3TuneConfig {},
     prev_fb:      u32[>..]                = [],
     has_prev:     bool                    = false,
     grid_cls:     u8[>..]                 = [],
@@ -611,17 +645,13 @@ root struct P3StreamEngine {
     total_breach: i64                     = 0,
 }
 
-fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
-    st.w = w; st.h = h;
-    st.gw = (w + STRIDE - 1) / STRIDE;
-    st.gh = (h + STRIDE - 1) / STRIDE;
-    st.target_ms = if w >= 1280 { 11.0 } else { 8.5 };
-    st.prev_fb.resize(w * h, 0);
+fn engine_reset_cfg(st: P3StreamEngine&, cfg: const P3TuneConfig&) {
+    st.cfg = cfg;
+    let gs = clamp(st.cfg.grid_stride, 2, 4);
+    st.cfg.grid_stride = gs;
+    st.gw = (st.w + gs - 1) / gs;
+    st.gh = (st.h + gs - 1) / gs;
     st.has_prev = false;
-    st.grid_cls.resize(st.gw * st.gh, 0);
-    st.grid_vis.resize(st.gw * st.gh, 0);
-    st.bfs_q.resize(st.gw * st.gh, 0);
-    st.raw_matte.resize(w * h, 0);
     for i in 0..MAX_SLOTS {
         st.slots[i] = TrackedSlot { sm: AdSlotMachine { id: i + 1, .. }, .. };
     }
@@ -635,6 +665,20 @@ fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
     st.total_breach = 0;
 }
 
+fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
+    st.w = w; st.h = h;
+    st.target_ms = if w >= 1280 { 11.0 } else { 8.5 };
+    let max_gw = (w + 1) / 2;
+    let max_gh = (h + 1) / 2;
+    st.prev_fb.resize(w * h, 0);
+    st.grid_cls.resize(max_gw * max_gh, 0);
+    st.grid_vis.resize(max_gw * max_gh, 0);
+    st.bfs_q.resize(max_gw * max_gh, 0);
+    st.raw_matte.resize(w * h, 0);
+    let def_cfg = P3TuneConfig {};
+    engine_reset_cfg(st, def_cfg);
+}
+
 // ============================================================================
 // 5. STRICTLY BLACK-BOX LIVE VIDEO STREAM ENTRY POINT (`0` Game Imports!)
 //    Takes ONLY raw livestream `raw_fb: const u32[:]` (as received from OBS/Twitch/Kick),
@@ -645,12 +689,13 @@ fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
 // 12-Thread Data-Race-Free `par for` Stage 1 Blind Surface Discovery (`P3SurfDet_infer` Futamura MLP!)
 // Separate parameter roots (`const u32[:]` vs `u8[:]`) prove zero aliasing statically!
 fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
-                        w: i64, h: i64, gw: i64, gh: i64, grid_cls: u8[:]) {
+                        w: i64, h: i64, gw: i64, gh: i64, gs: i64, surf_thresh: f64, grid_cls: u8[:]) {
+    let half_gs = gs / 2;
     par for gi in 0..(gw * gh) {
         let gy = gi / gw;
         let gx = gi - gy * gw;
-        let py = gy * STRIDE + 2;
-        let px = gx * STRIDE + 2;
+        let py = gy * gs + half_gs;
+        let px = gx * gs + half_gs;
         if py >= h || px >= w {
             grid_cls[gi] = 0;
         } else {
@@ -661,16 +706,16 @@ fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: b
             let b_i: i64 = p0 & 255;
             let cyan_c = (g_i + b_i) - 2 * r_i;
             let mag_c  = (r_i + b_i) - 2 * g_i;
-            // Subtle moody-enamel pre-screen (skips neutral dark concrete/sky; hands nuanced cases to 24-D Futamura MLP!)
-            if cyan_c < 14 && mag_c < 10 {
+            // Subtle moody-enamel pre-screen (skips neutral dark concrete/sky; hands nuanced cases to Futamura MLP!)
+            if cyan_c < 12 && mag_c < 10 {
                 grid_cls[gi] = 0;
             } else {
                 let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[idx])) } else { 0.0 };
                 let feat = p3_feat::extract_pixel_features(raw_fb, w, h, px, py, td);
                 let logits = P3SurfDet_infer(feat);
                 var best_c: u8 = 0;
-                if logits[1] > logits[0] && logits[1] >= logits[2] && logits[1] > 0.35 { best_c = 1; }
-                else if logits[2] > logits[0] && logits[2] > logits[1] && logits[2] > 0.35 { best_c = 2; }
+                if logits[1] > logits[0] && logits[1] >= logits[2] && logits[1] > surf_thresh { best_c = 1; }
+                else if logits[2] > logits[0] && logits[2] > logits[1] && logits[2] > surf_thresh { best_c = 2; }
                 grid_cls[gi] = best_c;
             }
         }
@@ -681,7 +726,7 @@ fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: b
 pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
                             w: i64, h: i64, cx: i64, py: i64,
                             h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, h6: f64, h7: f64,
-                            want_cls: i64, tmac_slot_bias: f64) -> u8 {
+                            want_cls: i64, occ_bias_tot: f64, dc_band: f64, carrier_min: i64) -> u8 {
     let wn = h6 * cx + h7 * py + 1.0;
     if abs(wn) <= 1.0e-6 { return 0; }
     let iw = 1.0 / wn;
@@ -692,12 +737,12 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
     let p0 = raw_fb[pidx];
     let r_i: i64 = (p0 >> 16) & 255; let g_i: i64 = (p0 >> 8) & 255; let b_i: i64 = p0 & 255;
     let carrier = if want_cls == 1 { (g_i + b_i) - 2 * r_i } else { (r_i + b_i) - 2 * g_i };
-    if carrier < 8 { return 3; }
+    if carrier < carrier_min { return 3; }
     let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[pidx])) } else { 0.0 };
     let feat = p3_feat::extract_pixel_features(raw_fb, w, h, cx, py, td);
     let o_out = P3OccMlp_infer(feat);
-    var is_occ = (o_out[0] + tmac_slot_bias) > 0.0;
-    if !is_occ && abs(o_out[0]) < 1.8 {
+    var is_occ = (o_out[0] + occ_bias_tot) > 0.0;
+    if !is_occ && abs(o_out[0]) < dc_band {
         let s_log = P3SurfDet_infer(feat);
         let is_target = if want_cls == 1 {
             s_log[1] > s_log[0] && s_log[1] >= s_log[2]
@@ -714,21 +759,27 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
 fn stage4a_par_occ(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
                    w: i64, h: i64, x0: i64, y0: i64, rw: i64, rh: i64,
                    h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, h6: f64, h7: f64,
-                   want_cls: i64, tmac_slot_bias: f64, roi_matte: u8[:]) {
+                   want_cls: i64, occ_bias_tot: f64, dc_band: f64, carrier_min: i64, roi_matte: u8[:]) {
     let n = rw * rh;
     if n < 4096 {
         for ri in 0..n {
             let ly = ri / rw; let lx = ri - ly * rw;
             roi_matte[ri] = stage4a_classify_px(raw_fb, prev_fb, has_prev, w, h, x0 + lx, y0 + ly,
-                                                h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias);
+                                                h0, h1, h2, h3, h4, h5, h6, h7, want_cls, occ_bias_tot, dc_band, carrier_min);
         }
         return;
     }
     par for ri in 0..n {
         let ly = ri / rw; let lx = ri - ly * rw;
         roi_matte[ri] = stage4a_classify_px(raw_fb, prev_fb, has_prev, w, h, x0 + lx, y0 + ly,
-                                            h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias);
+                                            h0, h1, h2, h3, h4, h5, h6, h7, want_cls, occ_bias_tot, dc_band, carrier_min);
     }
+}
+
+pure fn quad_diag_span(qx: const f64[4]&, qy: const f64[4]&) -> f64 {
+    let d0 = sqrt((qx[2] - qx[0]) * (qx[2] - qx[0]) + (qy[2] - qy[0]) * (qy[2] - qy[0]));
+    let d1 = sqrt((qx[3] - qx[1]) * (qx[3] - qx[1]) + (qy[3] - qy[1]) * (qy[3] - qy[1]));
+    return 0.5 * (d0 + d1);
 }
 
 fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
@@ -746,16 +797,21 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
     copy_from<u32>(out_fb[0..(w * h)], raw_fb[0..(w * h)]);
     for i in 0..(w * h) { matte_out[i] = 0; }
 
-    let gw = st.gw; let gh = st.gh;
+    let gs = clamp(st.cfg.grid_stride, 2, 4);
+    let gw = (w + gs - 1) / gs;
+    let gh = (h + gs - 1) / gs;
+    st.gw = gw; st.gh = gh;
     let has_prev = st.has_prev;
 
-    // ---- STAGE 1: 12-Thread Data-Race-Free `par for` Coarse `4x4` Blind Surface Discovery ----
-    stage1_discover_grid(raw_fb, st.prev_fb[..], has_prev, w, h, gw, gh, st.grid_cls[..]);
+    // ---- STAGE 1: 12-Thread Data-Race-Free `par for` Coarse Blind Surface Discovery ----
+    stage1_discover_grid(raw_fb, st.prev_fb[..], has_prev, w, h, gw, gh, gs, st.cfg.surf_thresh, st.grid_cls[..]);
 
     // ---- STAGE 2: 0-Alloc Connected-Component Flood + Exact 4-Corner Perspective Quad Fitting ----
     for i in 0..(gw * gh) { st.grid_vis[i] = 0; }
     var blobs: DetBlob[MAX_SLOTS] = [DetBlob {}; MAX_SLOTS];
     var n_blobs: i64 = 0;
+    let half_gs = gs / 2;
+    let cell_scale_sq = (4.0 * 4.0) / ((gs * gs) as f64);
 
     for gy in 0..gh {
         for gx in 0..gw {
@@ -777,16 +833,16 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 let cur = st.bfs_q[qh] as i64; qh += 1;
                 let cy = cur / gw; let cx = cur - cy * gw;
                 area += 1;
-                sx += cx * STRIDE + 2;
-                sy += cy * STRIDE + 2;
+                sx += cx * gs + half_gs;
+                sy += cy * gs + half_gs;
                 let sm = cx + cy; let df = cx - cy;
                 if sm < mn_sum { mn_sum = sm; tl_x = cx; tl_y = cy; }
                 if df > mx_dif { mx_dif = df; tr_x = cx; tr_y = cy; }
                 if sm > mx_sum { mx_sum = sm; br_x = cx; br_y = cy; }
                 if df < mn_dif { mn_dif = df; bl_x = cx; bl_y = cy; }
 
-                // 4-neighbor flood (plus 2-cell bridge for static billboards crossed by thin scanlines/rain!)
-                let step_max: i64 = if cls == 1 { 2 } else { 1 };
+                // 4-neighbor flood (plus multi-cell bridge for static billboards crossed by thin scanlines/rain!)
+                let step_max: i64 = if cls == 1 { max(2, 8 / gs) } else { 1 };
                 for s in 1..(step_max + 1) {
                     if cx + s < gw { let ni = cy * gw + (cx + s); if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls { st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1; } }
                     if cx - s >= 0 { let ni = cy * gw + (cx - s); if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls { st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1; } }
@@ -794,13 +850,14 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                     if cy - s >= 0 { let ni = (cy - s) * gw + cx; if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls { st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1; } }
                 }
             }
-            let min_cells: i64 = if cls == 1 { 14 } else { 2 };
-            if area < min_cells { continue; }
+            let norm_area = (area / cell_scale_sq) as! i64;
+            let min_cells: i64 = if cls == 1 { 12 } else { 2 };
+            if norm_area < min_cells { continue; }
             let qpad: f64 = if cls == 2 { 3.0 } else { 2.0 };
             let bl = DetBlob {
-                cls: cls, area: area, cx: sx / area, cy: sy / area,
-                qx: [tl_x * STRIDE - qpad, tr_x * STRIDE + STRIDE + qpad, br_x * STRIDE + STRIDE + qpad, bl_x * STRIDE - qpad],
-                qy: [tl_y * STRIDE - qpad, tr_y * STRIDE - qpad, br_y * STRIDE + STRIDE + qpad, bl_y * STRIDE + STRIDE + qpad],
+                cls: cls, area: norm_area, cx: sx / area, cy: sy / area,
+                qx: [tl_x * gs - qpad, tr_x * gs + gs + qpad, br_x * gs + gs + qpad, bl_x * gs - qpad],
+                qy: [tl_y * gs - qpad, tr_y * gs - qpad, br_y * gs + gs + qpad, bl_y * gs + gs + qpad],
             };
             // Keep top MAX_SLOTS blobs by area (replace smallest if full)
             if n_blobs < MAX_SLOTS {
@@ -813,10 +870,12 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         }
     }
 
-    // ---- STAGE 3: Temporal Slot Association + `OneEuro` + 8-DOF DLT `Homog8` + `#sm::machine` ----
+    // ---- STAGE 3: Temporal Slot Association + Crater-Resilient Multi-Fragment UV Anchor + `OneEuro` + 8-DOF DLT ----
     var blob_used: bool[MAX_SLOTS] = [false; MAX_SLOTS];
     let risk_hi = gfork_opt::crc_certified_risk_hi(st.crc);
     let bleed_alarm = st.total_frames >= 10 && risk_hi > 0.12;
+    var drift_sum: f64 = 0.0; var drift_cnt: i64 = 0;
+    var jump_sum: f64 = 0.0;  var jump_cnt: i64 = 0;
 
     for si in 0..MAX_SLOTS {
         if !st.slots[si].active { continue; }
@@ -831,15 +890,85 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         }
         if best_bi >= 0 {
             blob_used[best_bi] = true;
-            let bl = blobs[best_bi];
+            var bl = blobs[best_bi];
+            // Pass-3 Crater/Occluder Fragment Merge (100% Black-Box!):
+            // If a rocket crater or passing pillar/bot split one static billboard into 2+ fragments inside
+            // this slot's previous hull, merge their outer extremal corners so the billboard keeps 100% world UV scale!
+            if bl.cls == 1 && st.slots[si].hg.valid {
+                let hx0 = (st.slots[si].hg.x0 as f64) - 28.0;
+                let hx1 = (st.slots[si].hg.x1 as f64) + 28.0;
+                let hy0 = (st.slots[si].hg.y0 as f64) - 28.0;
+                let hy1 = (st.slots[si].hg.y1 as f64) + 28.0;
+                for bi2 in 0..n_blobs {
+                    if blob_used[bi2] || blobs[bi2].cls != 1 { continue; }
+                    let f2 = blobs[bi2];
+                    if f2.cx >= hx0 && f2.cx <= hx1 && f2.cy >= hy0 && f2.cy <= hy1 {
+                        blob_used[bi2] = true;
+                        let tot_a = bl.area + f2.area;
+                        bl.cx = (bl.cx * bl.area + f2.cx * f2.area) / max(1, tot_a);
+                        bl.cy = (bl.cy * bl.area + f2.cy * f2.area) / max(1, tot_a);
+                        bl.area = tot_a;
+                        if (f2.qx[0] + f2.qy[0]) < (bl.qx[0] + bl.qy[0]) { bl.qx[0] = f2.qx[0]; bl.qy[0] = f2.qy[0]; }
+                        if (f2.qx[1] - f2.qy[1]) > (bl.qx[1] - bl.qy[1]) { bl.qx[1] = f2.qx[1]; bl.qy[1] = f2.qy[1]; }
+                        if (f2.qx[2] + f2.qy[2]) > (bl.qx[2] + bl.qy[2]) { bl.qx[2] = f2.qx[2]; bl.qy[2] = f2.qy[2]; }
+                        if (f2.qx[3] - f2.qy[3]) < (bl.qx[3] - bl.qy[3]) { bl.qx[3] = f2.qx[3]; bl.qy[3] = f2.qy[3]; }
+                    }
+                }
+            }
+            // Partial-destruction / partial-occlusion corner anchor: if static billboard area dropped sharply
+            // (crater blew away a side or a bot/pillar covered a corner), translate collapsed corners by the
+            // rigid delta of the surviving outer corners so the poster NEVER squashes into a mini-poster!
+            if bl.cls == 1 && st.slots[si].peak_area > 20 &&
+               bl.area < st.slots[si].peak_area * st.cfg.crater_lock {
+                var cdx: f64[4] = [0.0; 4]; var cdy: f64[4] = [0.0; 4]; var cdist: f64[4] = [0.0; 4];
+                for k in 0..4 {
+                    cdx[k] = bl.qx[k] - st.slots[si].last_qx[k];
+                    cdy[k] = bl.qy[k] - st.slots[si].last_qy[k];
+                    cdist[k] = sqrt(cdx[k] * cdx[k] + cdy[k] * cdy[k]);
+                }
+                // Pick the 2 corners with smallest jump (surviving intact outer corners) to estimate camera pan
+                var i0: i64 = 0; var i1: i64 = 1;
+                if cdist[1] < cdist[0] { i0 = 1; i1 = 0; }
+                for k in 2..4 {
+                    if cdist[k] < cdist[i0] { i1 = i0; i0 = k; }
+                    else if cdist[k] < cdist[i1] { i1 = k; }
+                }
+                let pan_x = 0.5 * (cdx[i0] + cdx[i1]);
+                let pan_y = 0.5 * (cdy[i0] + cdy[i1]);
+                if sqrt(pan_x * pan_x + pan_y * pan_y) < 36.0 {
+                    for k in 0..4 {
+                        let px_pred = st.slots[si].last_qx[k] + pan_x;
+                        let py_pred = st.slots[si].last_qy[k] + pan_y;
+                        let err = sqrt((bl.qx[k] - px_pred) * (bl.qx[k] - px_pred) + (bl.qy[k] - py_pred) * (bl.qy[k] - py_pred));
+                        if err > 10.0 {
+                            bl.qx[k] = clamp(px_pred, 0.0, w - 1);
+                            bl.qy[k] = clamp(py_pred, 0.0, h - 1);
+                        }
+                    }
+                }
+            }
             let area_drop = st.slots[si].area > 0 && bl.area * 2 < st.slots[si].area;
+            if bl.area > st.slots[si].peak_area { st.slots[si].peak_area = bl.area; }
             st.slots[si].cx = bl.cx; st.slots[si].cy = bl.cy; st.slots[si].area = bl.area; st.slots[si].missed = 0;
             var sm_x: f64[4] = [0.0; 4]; var sm_y: f64[4] = [0.0; 4];
-            let resp = bl.cls == 2; // Moving bot-back ads use fast responsive tracking!
+            let bc = if bl.cls == 2 { st.cfg.bot_cut } else { st.cfg.stat_cut };
+            let bt = if bl.cls == 2 { st.cfg.stat_beta * 1.5 } else { st.cfg.stat_beta };
             for k in 0..4 {
-                sm_x[k] = one_euro_step(st.slots[si].oe_x[k], bl.qx[k], resp);
-                sm_y[k] = one_euro_step(st.slots[si].oe_y[k], bl.qy[k], resp);
+                sm_x[k] = one_euro_step_cfg(st.slots[si].oe_x[k], bl.qx[k], bc, bt);
+                sm_y[k] = one_euro_step_cfg(st.slots[si].oe_y[k], bl.qy[k], bc, bt);
+                let ex = sm_x[k] - bl.qx[k];
+                let ey = sm_y[k] - bl.qy[k];
+                drift_sum += sqrt(ex * ex + ey * ey);
+                drift_cnt += 1;
+                st.slots[si].last_qx[k] = sm_x[k];
+                st.slots[si].last_qy[k] = sm_y[k];
             }
+            let cur_span = quad_diag_span(sm_x, sm_y);
+            if bl.cls == 1 && st.slots[si].last_span > 16.0 {
+                jump_sum += abs(cur_span - st.slots[si].last_span) / st.slots[si].last_span;
+                jump_cnt += 1;
+            }
+            st.slots[si].last_span = cur_span;
             var hg = Homog8 {};
             if solve_homog_inv(sm_x, sm_y, hg) { st.slots[si].hg = hg; }
             st.slots[si].sm = step_ad_slot_machine(st.slots[si].sm, true, area_drop, bleed_alarm);
@@ -849,6 +978,8 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
             if st.slots[si].missed > 2 { st.slots[si].active = false; }
         }
     }
+    if drift_cnt > 0 { tel.uv_drift_px = drift_sum / drift_cnt; }
+    if jump_cnt > 0 { tel.uv_jump = jump_sum / jump_cnt; }
 
     // Spawn new tracked slots for unmatched blobs
     var static_rank: i64 = 0;
@@ -860,13 +991,17 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 st.slots[si] = TrackedSlot {
                     active: true, cls: bl.cls,
                     ad_kind: if bl.cls == 2 { 3 } else { (static_rank + st.campaign) % 3 },
-                    cx: bl.cx, cy: bl.cy, area: bl.area,
+                    cx: bl.cx, cy: bl.cy, area: bl.area, peak_area: bl.area,
+                    last_span: quad_diag_span(bl.qx, bl.qy),
+                    last_qx: bl.qx, last_qy: bl.qy,
                     sm: AdSlotMachine { id: si + 1, .. }, ..
                 };
                 if bl.cls == 1 { static_rank += 1; }
+                let bc = if bl.cls == 2 { st.cfg.bot_cut } else { st.cfg.stat_cut };
+                let bt = if bl.cls == 2 { st.cfg.stat_beta * 1.5 } else { st.cfg.stat_beta };
                 for k in 0..4 {
-                    let _ = one_euro_step(st.slots[si].oe_x[k], bl.qx[k], bl.cls == 2);
-                    let _ = one_euro_step(st.slots[si].oe_y[k], bl.qy[k], bl.cls == 2);
+                    let _ = one_euro_step_cfg(st.slots[si].oe_x[k], bl.qx[k], bc, bt);
+                    let _ = one_euro_step_cfg(st.slots[si].oe_y[k], bl.qy[k], bc, bt);
                 }
                 var hg = Homog8 {};
                 if solve_homog_inv(bl.qx, bl.qy, hg) { st.slots[si].hg = hg; }
@@ -977,10 +1112,11 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         // Coherent ROI-wide mean vote across all 16 trained hidden neurons (zero stripe bias!)
         var tmac_sum: i64 = 0;
         for ni in 0..16 { tmac_sum += out32[ni]; }
-        let tmac_slot_bias: f64 = if tmac_sum > 384 { 0.20 } else { 0.0 };
+        let tmac_slot_bias: f64 = (if tmac_sum > 384 { 0.20 } else { 0.0 }) + st.cfg.occ_bias;
 
         stage4a_par_occ(raw_fb, st.prev_fb[..], has_prev, w, h, x0, y0, rw, rh,
-                        h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias, st.raw_matte[0..(rw * rh)]);
+                        h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias,
+                        st.cfg.double_check_band, st.cfg.carrier_min, st.raw_matte[0..(rw * rh)]);
 
         // Pass 4B: 1-px Morphological Foreground Protection Dilation + Bilinear Projective Physical Relight!
         for ly in 0..rh {
@@ -1106,9 +1242,13 @@ fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const
     }
     let gms10 = max(0, (gpu_ms * 10.0) as! i64);
     let pms10 = max(0, (tel.pipe_ms * 10.0) as! i64);
-    let top_hdr = str("RAW STREAM | SECTOR-09 Q3 ARENA | F", fi, " | GPU ", gms10 / 10, ".", gms10 % 10, "MS | HUD + DESTRUCTION");
-    let bot_hdr = str("GFORK BLACK-BOX P3 | ", pms10 / 10, ".", pms10 % 10, "MS CPU | ",
-                      tel.static_slots, " STATIC + ", tel.bot_slots, " BOT ADS | 0MB DGPU");
+    let game_fps = clamp((1000.0 / max(0.5, gpu_ms) + 0.5) as! i64, 1, 999);
+    let p3_fps = clamp((1000.0 / max(0.2, tel.pipe_ms) + 0.5) as! i64, 1, 999);
+    let e2e_fps = clamp((1000.0 / max(0.5, gpu_ms + tel.pipe_ms) + 0.5) as! i64, 1, 999);
+    let drift10 = clamp((tel.uv_drift_px * 10.0 + 0.5) as! i64, 0, 999);
+    let top_hdr = str("RAW GAME | ", game_fps, " FPS (", gms10 / 10, ".", gms10 % 10, "MS) | F", fi, " | HUD + DESTRUCTION");
+    let bot_hdr = str("P3 | ", p3_fps, " FPS (", pms10 / 10, ".", pms10 % 10, "MS) | E2E ", e2e_fps,
+                      " FPS | LAG ", tel.sim_lag_frames, "F | DRIFT ", drift10 / 10, ".", drift10 % 10, "PX | 0MB");
     draw_text_bgra(stacked_out, w, sh, 10, 6, 2, top_hdr[..], 0xFFE4DDD0);
     draw_text_bgra(stacked_out, w, sh, 10, h + 10, 2, bot_hdr[..], 0xFFE6BE78);
 

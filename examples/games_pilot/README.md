@@ -1,9 +1,9 @@
 # `SECTOR-09: THE CUBE ATRIUM` — Playable 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
 
-> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, PR #2 → `fork`) — Pass 2 Moody Cinema + Banner Destruction + Silicon-Floor Edition**  
-> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08` fixed in branch!)**
+> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, aligned to `fork @ ff4076af`, PR #2 → `fork`) — Pass 3 MF-MOBO Perceptual-Smoothness + Live FPS/Lag/Drift HUD Edition**  
+> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08` fixed in branch!) · Live Pure-Goose MF-MOBO (`+501.7%` 2D HV!)**
 
-All three stacked demos below show **Top = Raw Real-Time Livestream** (portable `#gpu::kernel` `gpu_bundle` running ACES filmic shading, wet oily concrete, 4 sodium sconces, 1-bounce mirrors, live CCTV, articulated Soviet bots, lower-left HUD & destructible voxel/banner craters at **`3.38–4.43 ms` GPU kernel / `152–200 FPS` E2E**) directly above **Bottom = Gfork Strictly Black-Box P3 ML Stream Engine** (`0` game imports, `0` camera matrices, `0` 3D quads, `0` depth/G-buffer, **`0 MiB` dGPU VRAM**, **`2.50–3.80 ms` CPU AVX2**, **`0.00000%–0.00212%` foreground bleed**).
+All three stacked demos below print live **`RAW GAME | XXX FPS (X.XMS)`** on Top and **`P3 | XXX FPS (X.XMS) | E2E XXX FPS | LAG 0F | DRIFT X.XPX | 0MB`** on Bottom — proving real-time game smoothness (`170–218 FPS` GPU E2E), sub-pixel ad lock (`0.41–0.63 px` UV drift, `0`-frame lockstep), and `0.0002%–0.0022%` foreground bleed with **`0` game imports and `0 MiB` dGPU VRAM**!
 
 ---
 
@@ -23,6 +23,13 @@ All three stacked demos below show **Top = Raw Real-Time Livestream** (portable 
 ![Scene 3 Stacked Demo: Mirror Hall + Close Bot-Back Combat](../../docs/assets/games_pilot_scene3_mirrors_bot_backs.webp)
 
 *Close-quarters fight against 6-part articulated Soviet-industrial bots wielding rocket launchers (`3.38 ms` GPU kernel, `3.59 ms` P3 CPU, **`78.1%` moving bot-back recall**, **`0.00041%` FG bleed**): embeds weathered gunmetal/gold armor badges (`GFORK / Z3 OK`, `#RUN! / GFORK`) onto 12° tilted moving backpacks while protecting the bots' torsos/heads, crosshair, HUD, and background billboard behind each bot's silhouette!*
+
+---
+
+## Visual Proof: Why `<4 ms` `LAG 0F` Matters — Gfork `LAG 0F` (Top) vs Simulated 2-Frame Async Overlay `LAG 2F` (Bottom)
+![LAG 0F vs LAG 2F Desync & Trail Proof](../../docs/assets/games_pilot_lag0_vs_lag2.png)
+
+*Exact same Scene-3 frame (`F36`): **Top (`LAG 0F`, `DRIFT 0.6PX`, `0.00218%` bleed)** keeps `GFORK / Z3 OK` razor-locked onto the moving bot's backpack and `ATOMIC GFORK #SM` locked to the wall. **Bottom (`--sim-lag 2`, simulating a 33 ms async cloud/GPU overlay)** visibly detaches the badge off the bot's back onto its legs and bleeds the wall poster onto concrete (**`456×` higher FG bleed: `0.996%`**, **`-32.5%` bot recall**)!*
 
 ---
 
@@ -74,7 +81,14 @@ goose build --release -o sector09.exe (Resolve-Path examples/games_pilot/main.go
 # 3. Record stacked Raw-on-Top / Black-Box-P3-on-Bottom frames for any scenery act (--scene 1|2|3)
 .\sector09.exe --headless --scene 2 --540p --frames 132 --stride 3 --record-stacked rec_s2
 
-# 4. Re-train the strictly black-box P3 neural networks & T-MAC int4 weights with Round-2 Hard-Negative Mining (~9 s!)
+# 4. Run Pure-Goose Multi-Fidelity MOBO (`gfork_opt` GP + TuRBO + qLogNParEGO + ProxyGate) (~30 s!)
+goose build --release -o p3_mobo.exe (Resolve-Path examples/games_pilot/p3_mobo.goose)
+.\p3_mobo.exe
+
+# 5. Visually compare Gfork 0-frame lockstep vs simulated 2-frame async desync (`--sim-lag 2`)
+.\sector09.exe --headless --scene 3 --540p --frames 60 --sim-lag 2 --record-stacked rec_lag2
+
+# 6. Re-train the strictly black-box P3 neural networks & T-MAC int4 weights with Round-2 Hard-Negative Mining (~9 s!)
 goose build --release -o p3_trainer.exe (Resolve-Path examples/games_pilot/trainer.goose)
 .\p3_trainer.exe
 

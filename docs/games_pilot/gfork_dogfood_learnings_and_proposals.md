@@ -42,6 +42,31 @@
 
 ### Measured 3-GPU + Strictly Black-Box P3 Benchmark Matrix (`--release`, 0 warnings)
 
+#### Pass 3 — Pure-Goose MF-MOBO Pareto Front (`p3_mobo.goose`: Perceptual Accuracy vs Gamer FPS/Resource Pressure)
+
+Dogfooding Gfork's OWN `packages/gfork_opt/` (`GpModel`, `TurboRegion`, `gp_propose_qlogei`, `nparego_scalarize`, `pareto_hv_2d`, `ProxyGate` Spearman `>= 0.6`, `sobol_point`) directly on live GPU-rendered 3-scene framebanks (`480×270 × 36f` low-fid → `960×540 × 72f` high-fid, **`30.3 s` total**):
+- **Objectives**: Perceptual Disruption $J_{\text{perc}} = 400 \cdot \text{bleed} + 0.55(1-\text{static}) + 0.30(1-\text{bot}) + 0.045 \cdot \text{drift\_px} + 0.35 \cdot \text{uv\_jump}$ (high weight $w_{\text{perc}} \in [0.60, 0.88]$!) vs Gamer Resource Pressure $J_{\text{perf}} = t_{\text{p3}}/16.67 + 0.5\max(0,(t_{\text{p3}}-6)/6)^2$.
+- **Exact 2D Hypervolume (`pareto_hv_2d`, Ref `(1.5, 1.5)`)**: **`0.2688` (Pass-2 baseline) → `1.6178` (Pass-3 MF-MOBO) = `+501.7%` HV lift!**
+- **Live `ProxyGate` Lying-Proxy Catch**: `270p` low-fid misranked `stride=2` (`Spearman rho = 0.119 < 0.60`), automatically tripping `gfork_opt::ProxyGate` and launching 6 direct `540p` High-Fidelity `qLogNParEGO` recovery evaluations — immediately uncovering the `stride=4` (`3.55 ms`, `130 stream FPS`) & `stride=3` (`4.24 ms`) true knees!
+
+| Pareto Point (`960×540` 3-Scene Hi-Fid Bank) | $J_{\text{perc}}$ (Lower=Better) | $J_{\text{perf}}$ (Lower=Better) | P3 CPU ms | Stream FPS | Static Rec | Bot-Back Rec | FG Bleed | UV Drift (px) | Key Config (`stride / dc / scut / bcut`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Pass-2 Baseline** | `0.4761` | `1.2374` | `12.08 ms` | `~61 FPS` | `73.4%` | `74.0%` | `0.0014%` | `5.12 px` | `4 / 1.80 / 1.6 / 4.5` |
+| **MF-MOBO Ultra-Perceptual (`ND_2`)** | **`0.2450`** | `0.4619` | `7.30 ms` | `~87 FPS` | `75.1%` | **`81.6%`** | `0.0018%` | **`0.68 px`** | `2 / 1.26 / 14.0 / 22.4` |
+| **MF-MOBO Perceptual Knee (`ND_9`, $w=0.75$)** | **`0.2455`** | `0.3898` | `6.45 ms` | `~94 FPS` | **`75.3%`** | **`81.6%`** | `0.0019%` | **`0.70 px`** | `2 / 0.94 / 10.1 / 23.9` |
+| **MF-MOBO Shipped Golden Knee (`ND_10`)** ★ | **`0.2525`** (`-47%`!) | **`0.2128`** (`-83%`!) | **`3.55 ms`** (`3.4×`!) | **`~130 FPS`** | **`75.2%`** | **`81.5%`** (`+7.5%`) | **`0.0020%`** | **`0.77 px`** (`6.7×`!) | `4 / 0.56 / 13.8 / 17.9` |
+| **MF-MOBO Speed-First (`ND_13`)** | `0.2603` | **`0.2098`** | **`3.50 ms`** | **`~131 FPS`** | `73.9%` | `81.4%` | `0.0019%` | `0.78 px` | `4 / 0.25 / 8.5 / 22.9` |
+
+#### Pass-3 Live 3-Scene + `LAG 0F` vs `LAG 2F` Desync Verification (`sector09.exe`, `--release`, `ND_10` Shipped!)
+
+| Scenery / Lag Condition | GPU E2E (`FPS`) | P3 CPU (`FPS`) | Combined E2E | Static Rec | Bot-Back Rec | FG Bleed | UV Drift | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Scene 1: Plaza + HUD + CCTV (`540p`, `LAG 0F`)** | `5.88 ms` (`170 FPS`) | **`3.29 ms`** (`304 FPS`) | **`109 FPS`** | **`89.0%`** (`+3.7%`) | **`57.5%`** (`+14.0%`!) | **`0.00137%`** | **`0.41 px`** | Sub-pixel lock! |
+| **Scene 1: Plaza + HUD (`720p` HD, `LAG 0F`)** | `9.78 ms` (`102 FPS`) | `7.01 ms` (`143 FPS`) | `60 FPS` | **`91.4%`** | **`75.7%`** (`+16.8%`!) | **`0.00021%`** | **`0.44 px`** | Sub-pixel HD! |
+| **Scene 2: Pillar Breach + 2 Rebar Banner Holes (`540p`, `LAG 0F`)** | **`4.58 ms`** (`218 FPS`) | **`3.60 ms`** (`278 FPS`) | **`122 FPS`** | `64.7%` *(2 craters!)* | `22.2%` | **`0.00213%`** | **`0.59 px`** | Crater UV anchored! |
+| **Scene 3: Mirror Hall + Bot-Back Combat (`540p`, `LAG 0F`)** | **`4.90 ms`** (`204 FPS`) | `4.54 ms` (`220 FPS`) | **`106 FPS`** | **`70.4%`** (`+3.5%`) | **`79.8%`** (`+1.7%`) | **`0.00218%`** | **`0.63 px`** | Razor-locked bots! |
+| **Scene 3: Simulated Async Cloud/GPU Overlay (`--sim-lag 2`, `LAG 2F`)** | `5.17 ms` (`193 FPS`) | `4.47 ms` | Async (`+33 ms`!) | `59.5%` (`-10.9%`) | `47.3%` (`-32.5%`!) | **`0.9957%` (`456×` worse!!)** | Visible ghost trail! | Proves why `<4 ms` `LAG 0F` matters! |
+
 #### Pass 2 (Cinema ACES Filmic + Banner Destruction + HUD + Articulated Bots + Hardware GPU SFU + Hard-Negative ML)
 
 | Configuration / Scenery Act | 3D Game GPU Kernel | 3D Game GPU E2E | Black-Box P3 CPU (`0 MiB` dGPU!) | Static Ad Recall | Moving Bot-Back Recall | FG Bleed (Target `<0.05%`) | Notes |
@@ -102,3 +127,5 @@
    - Without Hard-Negative Mining, desaturated moody cyan/rust billboards can easily bleed onto glowing ember crater rims, soot coronas, or smoked-glass HUD borders. Mining the `205` hardest false-positive pixels across all 3 cinema scenes and oversampling them 3× in `trainer.goose` (`9.00 s` total!) achieved **`99.97%` holdout FG protection**, **`100.0%` bot-back holdout recall**, and **`0.00000%` live FG bleed** in `games_pilot_verify` and on Intel UHD 630 — cleanly wrapping ads around BOTH blasted jagged rebar holes AND mid-air rocket fireballs!
 9. **Surprise #9 — Pinning CUDA Readback (`GI-11`) Exposed the Real Win11 Optimus WDDM Flush Wall!**
    - Routing `goose_cuda_dtoh_sync_u32` through persistent pinned `g_stage_pool` saved ~3 ms (`30.8 -> 27.9 ms`), revealing that the remaining ~19 ms on Win11 laptops with hybrid Intel/NVIDIA Optimus is the synchronous WDDM command-queue flush per `cuStreamSynchronize` — proving that a 1-frame async double-buffered ring (not just pinned alloc) is the true fix for CUDA parity!
+10. **Surprise #10 — `gfork_opt::ProxyGate` Caught a Real `270p`→`540p` Multi-Fidelity Rank Inversion Live (`Spearman rho = 0.119`)!**
+   - During Pass-3 MF-MOBO (`p3_mobo.goose`), low-fidelity `480×270` thought Stage-1 `stride=2` was nearly free (`32k` cells) and pushed 10/12 candidates to `stride=2`, whereas at `960×540` (`130k` cells) `stride=2` cost `+2.9 ms` for only `0.007` extra perceptual score. `gfork_opt::ProxyGate` automatically tripped (`rho = 0.119 < 0.60`), triggered 6 direct `540p` `qLogNParEGO` recovery evaluations, and discovered `PARETO_ND_10` (`stride=4, dc=0.56, scut=13.8, bcut=17.9`) — cutting UV swim **6.7× (`5.12 -> 0.77 px`)**, lifting moving bot-back recall **`+7.5%`**, and speeding P3 up **`3.4×` (`+501.7%` 2D Hypervolume!)**!
