@@ -10,7 +10,7 @@
 //      VOPR with active packet drops, `durable_prepare`/`vsr_recover` crash-recovery, and strict 100%-quorum fences.
 //   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --contracts-report`).
 
-import std, os, fs, proc, sim, time, binary, csr, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm;
+import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm;
 
 // ---- Strict Input Validation & Pure-Goose POSIX ustar / PAX / GNU-Longname Tar Reader ----
 
@@ -332,17 +332,38 @@ struct ContractItem {
 }
 
 root struct ContractSnapshot {
-    items:                 ContractItem[>..] = [],
-    arena:                 u8[>..]           = [],
-    has_version_fence:     bool              = false,
-    has_fence_require_all: bool              = false,
-    fence_ver_dynamic:     bool              = false,
-    max_fence_ver:         u32               = 0,
-    bad_migrate_ver:       bool              = false,
-    dup_symbol:            bool              = false,
+    items:                 ContractItem[>..]     = [],
+    arena:                 u8[>..]               = [],
+    // Stage 47B (`CP-166`): O(1) hash index `(kind, qname) -> first item index` (`5-50x` faster `snap_find`).
+    name_index:            dictionary<u64, i64>  = dictionary<u64, i64> {},
+    has_version_fence:     bool                  = false,
+    has_fence_require_all: bool                  = false,
+    fence_ver_dynamic:     bool                  = false,
+    max_fence_ver:         u32                   = 0,
+    bad_migrate_ver:       bool                  = false,
+    dup_symbol:            bool                  = false,
 }
 
-pure fn snap_find(s: const ContractSnapshot&, kind: u8, qname: const u8[:]) -> i64 {
+pure fn snap_key_hash(kind: u8, qname: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ (kind as u64);
+    h *= 0x100000001b3;
+    for b in qname {
+        h ^= b;
+        h *= 0x100000001b3;
+    }
+    return h ^ ((qname.len as! u64) << 48);
+}
+
+fn snap_find(s: const ContractSnapshot&, kind: u8, qname: const u8[:]) -> i64 {
+    let h = snap_key_hash(kind, qname);
+    let found = s.name_index.get(h);
+    if !found { return -1; }
+    let idx = found;
+    if idx >= 0 && idx < s.items.len {
+        let it = s.items[idx];
+        if it.kind == kind && s.arena[it.name_off..it.name_off + it.name_len] == qname { return idx; }
+    }
+    // Hash collision fallback: linear scan only on rare 64-bit collision.
     for i in 0..s.items.len {
         let it = s.items[i];
         if it.kind == kind && s.arena[it.name_off..it.name_off + it.name_len] == qname { return i; }
@@ -356,10 +377,13 @@ fn snap_push(s: ContractSnapshot&, kind: u8, qname: const u8[:], val: const u8[:
     s.arena.append(qname);
     let vo = s.arena.len;
     s.arena.append(val);
+    let idx = s.items.len;
     s.items.push(ContractItem {
         kind: kind, name_off: no, name_len: qname.len,
         val_off: vo, val_len: val.len, ver: ver,
     });
+    let h = snap_key_hash(kind, qname);
+    if !s.name_index.contains(h) { let _ = s.name_index.insert(h, idx); }
 }
 
 fn parse_struct_fields_sig(src: const u8[:], open_brace: i64, sig_out: u8[>..]&) -> i64 {
@@ -1255,27 +1279,102 @@ fn resolve_goose_bin(out: u8[>..]&) {
     out.append("goose");
 }
 
-fn check_one_z3_file(gbin: const u8[:], fpath: const u8[:]) -> bool {
-    let av: (const u8[:])[] = [gbin, "check", fpath, "--contracts-report"];
-    let r = proc::run(av[..]);
-    if r.code != 0 { return false; }
-    var comb: u8[>..] = [];
-    comb.append(r.out[..]);
-    comb.append(r.err[..]);
-    if find(comb[..], "refuted") >= 0 || find(comb[..], "ensures kept") >= 0 ||
-       find(comb[..], "requires kept") >= 0 || find(comb[..], "invariant kept") >= 0 {
+// Conservative check: returns false if `fpath` may depend on external local modules or `#import_file` assets
+// not captured by hashing `fpath` alone (fail-closed soundness for `upg_mig1` CAS!).
+fn is_self_contained_z3_file(fpath: const u8[:]) -> bool {
+    var src: u8[>..] = [];
+    if !read_file(fpath, src) { return false; }
+    if find(src[..], "from \"") >= 0 || find(src[..], "#import_file") >= 0 || find(src[..], "#import ") >= 0 {
         return false;
     }
-    // Reject ANY unproved/rlimit/not-modeled `kept (` verdict except benign `__z3_migrate_*` `(return)` wrapper lines!
-    var ls: i64 = 0;
-    while ls < comb.len {
-        var le = ls;
-        while le < comb.len && comb[le] != '\n' { le += 1; }
-        let line = comb[ls..le];
-        if find(line, "kept (") >= 0 && find(line, "(return)") < 0 { return false; }
-        ls = le + 1;
+    let dir = fs::dir(fpath);
+    var pos: i64 = 0;
+    while pos < src.len {
+        var eol = pos;
+        while eol < src.len && src[eol] != '\n' { eol += 1; }
+        let line = trim(src[pos..eol]);
+        pos = eol + 1;
+        if line.len > 7 && line[..7] == "import " {
+            let rest = line[7..];
+            var cur: i64 = 0;
+            while cur < rest.len && rest[cur] != ';' {
+                while cur < rest.len && (rest[cur] == ' ' || rest[cur] == '\t' || rest[cur] == ',') { cur += 1; }
+                let s = cur;
+                while cur < rest.len && is_ident_ch(rest[cur]) { cur += 1; }
+                if cur > s && dir.len > 0 {
+                    var sib: u8[>..] = [];
+                    fs::join(sib, dir, str(rest[s..cur], ".goose"));
+                    if file_exists(sib[..]) { return false; }
+                }
+                while cur < rest.len && rest[cur] != ',' && rest[cur] != ';' { cur += 1; }
+            }
+        }
     }
-    return find(comb[..], "requires proved") >= 0 && find(comb[..], "ensures proved") >= 0;
+    return true;
+}
+
+fn check_one_z3_file(gbin: const u8[:], fpath: const u8[:], memo: cas::StatMemo&, cas_dir: const u8[:]) -> bool {
+    // Stage 47B (`CP-166`): CAS `upg_mig1` receipt keyed by pure content BLAKE3(goose_bin) + BLAKE3(fpath).
+    var bin_hex: u8[>..] = [];
+    var file_hex: u8[>..] = [];
+    var ckey: u8[>..] = [];
+    let have_key = is_self_contained_z3_file(fpath) &&
+                   cas::hash_file_memo(memo, gbin, bin_hex, cas_dir) &&
+                   cas::hash_file_memo(memo, fpath, file_hex, cas_dir);
+    if have_key {
+        cas::key_hex2("upg_mig1", bin_hex[..], file_hex[..], ckey);
+        var rec: u8[>..] = [];
+        if cas::get_receipt(ckey[..], rec, cas_dir) {
+            var r = json::reader(rec[..]);
+            var scratch: u8[>..] = [];
+            var got_schema = false;
+            var got_key = false;
+            var got_ok = false;
+            var cached_ok = false;
+            json::each_member(r) { k =>
+                if k == "schema" {
+                    scratch.clear();
+                    if json::read_string(r, scratch) == "gfork.receipt.v1" { got_schema = true; }
+                } else if k == "key" {
+                    scratch.clear();
+                    if json::read_string(r, scratch) == ckey[..] { got_key = true; }
+                } else if k == "ok" {
+                    cached_ok = json::read_bool(r);
+                    got_ok = true;
+                } else {
+                    json::skip(r);
+                }
+            };
+            if json::finish(r) && got_schema && got_key && got_ok { return cached_ok; }
+        }
+    }
+    let av: (const u8[:])[] = [gbin, "check", fpath, "--contracts-report"];
+    let r = proc::run(av[..]);
+    if r.code < 0 { return false; } // Transient spawn failure: never cache!
+    var ok_res = false;
+    if r.code == 0 {
+        var comb: u8[>..] = [];
+        comb.append(r.out[..]);
+        comb.append(r.err[..]);
+        var has_bad = find(comb[..], "refuted") >= 0 || find(comb[..], "ensures kept") >= 0 ||
+                      find(comb[..], "requires kept") >= 0 || find(comb[..], "invariant kept") >= 0;
+        if !has_bad {
+            // Reject ANY unproved/rlimit/not-modeled `kept (` verdict except benign `__z3_migrate_*` `(return)` wrapper lines!
+            var ls: i64 = 0;
+            while ls < comb.len {
+                var le = ls;
+                while le < comb.len && comb[le] != '\n' { le += 1; }
+                let line = comb[ls..le];
+                if find(line, "kept (") >= 0 && find(line, "(return)") < 0 { has_bad = true; break; }
+                ls = le + 1;
+            }
+        }
+        ok_res = !has_bad && find(comb[..], "requires proved") >= 0 && find(comb[..], "ensures proved") >= 0;
+    }
+    if have_key {
+        let _ = cas::put_receipt(ckey[..], "upgrade_check.z3", ok_res, "{}", cas_dir);
+    }
+    return ok_res;
 }
 
 pure fn file_has_parsed_migrate(snap: const ContractSnapshot&, file_key: const u8[:]) -> bool {
@@ -1294,8 +1393,12 @@ fn verify_z3_migrate_files(to_file: const u8[:], new_paths: const csr::CsrBytes&
                            new_srcs: const csr::CsrBytes&, new_c: const ContractSnapshot&) -> bool {
     var gbin: u8[>..] = [];
     resolve_goose_bin(gbin);
+    var cas_dir: u8[>..] = [];
+    cas::discover_base_dir(to_file, cas_dir);
+    var memo = cas::StatMemo {};
+    defer cas::stat_memo_flush(memo);
     if to_file.len > 0 {
-        return check_one_z3_file(gbin[..], to_file);
+        return check_one_z3_file(gbin[..], to_file, memo, cas_dir[..]);
     }
     // Git-archive mode: materialize only files that actually contain parsed `#migrate` decls (ignores comments!).
     let td, ok_td = temp_dir();
@@ -1309,7 +1412,7 @@ fn verify_z3_migrate_files(to_file: const u8[:], new_paths: const csr::CsrBytes&
         if !file_has_parsed_migrate(new_c, csr::csr_get(new_paths, i)) { continue; }
         let out_f = str(work[..], "/mig_", i, ".goose");
         if !write_file(out_f[..], csr::csr_get(new_srcs, i)) { return false; }
-        if !check_one_z3_file(gbin[..], out_f[..]) { return false; }
+        if !check_one_z3_file(gbin[..], out_f[..], memo, cas_dir[..]) { return false; }
         checked += 1;
     }
     // Fail closed: `--verify-z3` must verify at least 1 `#migrate` file (never silently report `z3_ok: true` on 0 checks!).

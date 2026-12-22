@@ -4,6 +4,8 @@ let default_timeout_ms: i64 = 30000;
 
 extern fn tcp_native::connect(host: const u8[:], port: i64, timeout_ms: i64) -> i64 = "goose_tcp_connect";
 extern fn tcp_native::listen(host: const u8[:], port: i64) -> i64 = "goose_tcp_listen";
+extern fn tcp_native::listen_unix(path: const u8[:]) -> i64 = "goose_tcp_listen_unix";
+extern fn tcp_native::connect_unix(path: const u8[:], timeout_ms: i64) -> i64 = "goose_tcp_connect_unix";
 extern fn tcp_native::accept(s: i64, timeout_ms: i64) -> i64 = "goose_tcp_accept";
 extern fn tcp_native::take(s: i64) -> u64 = "goose_tcp_take_native";
 extern fn tcp_native::local_port(s: i64) -> i64 = "goose_tcp_local_port";
@@ -29,6 +31,21 @@ fn listen(host: const u8[:], port: i64) -> i64, bool {
 }
 fn listen(port: i64) -> i64, bool {
     return tcp::listen("", port);
+}
+
+fn listen_unix(path: const u8[:]) -> i64, bool {
+    let s = tcp_native::listen_unix(path);
+    if s < 0 { return 0, false; }
+    return s, true;
+}
+
+fn connect_unix(path: const u8[:], timeout_ms: i64) -> i64, bool {
+    let s = tcp_native::connect_unix(path, timeout_ms);
+    if s < 0 { return 0, false; }
+    return s, true;
+}
+fn connect_unix(path: const u8[:]) -> i64, bool {
+    return tcp::connect_unix(path, default_timeout_ms);
 }
 
 fn accept(s: i64, timeout_ms: i64) -> i64, bool {

@@ -13,8 +13,54 @@ inline string NormalizeBase(string p) {
     return p;
 }
 
-inline string BaseDir() {
+inline string &TargetHintRef() {
+    static string hint;
+    return hint;
+}
+
+inline void SetTargetHint(string_view path) {
+    TargetHintRef() = string(path);
+}
+
+inline string WalkUpGforkStore(string_view start_path) {
+    if (start_path.empty()) return "";
+    std::error_code ec;
+    auto p = filesystem::absolute(filesystem::path(start_path), ec);
+    if (ec) return "";
+    p = p.lexically_normal();
+    if (!filesystem::is_directory(p, ec)) p = p.parent_path();
+    for (int depth = 0; depth < 64 && !p.empty(); depth++) {
+        auto marker = p / ".gfork" / "store.v1";
+        if (filesystem::is_regular_file(marker, ec)) {
+            return NormalizeBase((p / ".gfork" / "cas").generic_string());
+        }
+        auto parent = p.parent_path();
+        if (parent == p) break;
+        p = parent;
+    }
+    return "";
+}
+
+// CP-166 Universal BLAKE3 Gfork Store discovery:
+//   GFORK_STORE -> GOOSE_CAS_DIR -> nearest ancestor `.gfork/store.v1` from dir(hint) then cwd ->
+//   $GOOSE_HOME/cas -> ~/.goose/cas -> ./.goose/cas
+inline string DiscoverStoreCasDir(string_view hint_override = "") {
+    if (auto s = getenv("GFORK_STORE"); s && *s) {
+        string base = NormalizeBase(s);
+        string slash = (base == "/") ? "" : "/";
+        std::error_code ec;
+        if (filesystem::is_regular_file(filesystem::path(base) / "store.v1", ec)) return cat(base, slash, "cas");
+        if (filesystem::is_regular_file(filesystem::path(base) / ".gfork" / "store.v1", ec)) return cat(base, slash, ".gfork/cas");
+        return cat(base, slash, "cas");
+    }
     if (auto c = getenv("GOOSE_CAS_DIR"); c && *c) return NormalizeBase(c);
+    string_view hint = hint_override.empty() ? string_view(TargetHintRef()) : hint_override;
+    if (auto found = WalkUpGforkStore(hint); !found.empty()) return found;
+    std::error_code ec;
+    auto cwd = filesystem::current_path(ec);
+    if (!ec) {
+        if (auto found = WalkUpGforkStore(cwd.generic_string()); !found.empty()) return found;
+    }
     if (auto h = getenv("GOOSE_HOME"); h && *h) return cat(NormalizeBase(h), "/cas");
 #ifdef _WIN32
     if (auto h = getenv("USERPROFILE"); h && *h) return cat(NormalizeBase(h), "/.goose/cas");
@@ -24,6 +70,10 @@ inline string BaseDir() {
     if (auto h = getenv("USERPROFILE"); h && *h) return cat(NormalizeBase(h), "/.goose/cas");
 #endif
     return "./.goose/cas";
+}
+
+inline string BaseDir() {
+    return DiscoverStoreCasDir();
 }
 
 inline void FeedLenPrefixed(Blake3 &b3, string_view s) {

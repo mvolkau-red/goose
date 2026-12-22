@@ -341,8 +341,10 @@ struct ContractProver {
     ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
         : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
         auto cfg = Z3_mk_config();
+        if (!cfg) throw CompileError { "Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose, or pass --no-z3)" };
         c = Z3_mk_context(cfg);   // terms live as long as the context
         Z3_del_config(cfg);
+        if (!c) throw CompileError { "Z3 context creation failed (ensure libz3.dll / libz3.so is valid, or pass --no-z3)" };
         cache_dir = cas::Z3CacheEnabled() ? cas::BaseDir() : string();
         z3_ver = Z3_get_full_version();
         rlimit_sym = Z3_mk_string_symbol(c, "rlimit");

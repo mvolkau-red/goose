@@ -17,6 +17,7 @@ const DEFAULT_DISK_BYTES:  i64 = 268435456; // 256 MiB production disk cap defau
 root struct NodeConfig {
     host:             u8[>..]    = [],
     port:             i64        = 19101,
+    unix_path:        u8[>..]    = [],
     data:             u8[>..]    = [],
     dir:              u8[>..]    = [],
     shards:           i64        = 1,
@@ -69,6 +70,7 @@ fn parse_node_args(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, av: u8[:][:]) {
         let a = av[i];
         if a == "--host" && i + 1 < av.len { cfg.host.clear(); cfg.host.append(av[i + 1]); i += 2; continue; }
         if a == "--port" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.port = v; } i += 2; continue; }
+        if a == "--unix" && i + 1 < av.len { cfg.unix_path.clear(); cfg.unix_path.append(av[i + 1]); i += 2; continue; }
         if a == "--data" && i + 1 < av.len { cfg.data.clear(); cfg.data.append(av[i + 1]); i += 2; continue; }
         if a == "--dir" && i + 1 < av.len { cfg.dir.clear(); cfg.dir.append(av[i + 1]); i += 2; continue; }
         if a == "--shards" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.shards = v; } i += 2; continue; }
@@ -1215,6 +1217,70 @@ fn main() {
         rep.defer_apply = true;
         // Stagger per-replica view-change timeout by node_id to avoid simultaneous lockstep SVC collisions.
         rep.view_change_timeout_ms = 500 + cfg.node_id * 60;
+    }
+
+    if cfg.unix_path.len > 0 {
+        // Sequential local AF_UNIX server loop (v1 sidecar transport; bounded RX, wall-clock TTL, signal-aware).
+        let ulisten, uok = tcp::listen_unix(cfg.unix_path[..]);
+        req(uok, "gfork_node: tcp::listen_unix failed");
+        defer {
+            let _ = tcp::close(ulisten);
+            let _ = delete_file(cfg.unix_path[..]);
+            if use_disk { storage_sim::direct_close(dev); }
+        }
+        print("READY unix=", cfg.unix_path[..], " lsn=", kv.global_lsn, " node=", cfg.node_id, "\n");
+        flush_stdout();
+        var pubsub = gfork_wire::PubSubHub {};
+        var pp = PeerPool {};
+        var slot_tls: u64[1] = [0];
+        var slot_tls_hs: bool[1] = [false];
+        var rx: u8[>..] = [];
+        var tx: u8[>..] = [];
+        var accepted: i64 = 0;
+        let recv_timeout_ms = if cfg.idle_timeout_ms > 0 { cfg.idle_timeout_ms } else { 30000 };
+        while signal_fired() == 0 && (cfg.max_conns <= 0 || accepted < cfg.max_conns) {
+            let cfd, cok = tcp::accept(ulisten, 500);
+            if !cok { continue; }
+            accepted += 1;
+            var authed = cfg.auth_token.len == 0;
+            var resp_ver: i64 = 2;
+            rx.clear();
+            while signal_fired() == 0 {
+                let nr = tcp::recv(cfd, rx, recv_timeout_ms);
+                if nr <= 0 || rx.len > gfork_wire::MAX_RX_BUF { break; }
+                tx.clear();
+                var need_sync: i64 = -1;
+                let now_ms = time_ns() / time::NS_PER_MS;
+                var cons: i64 = 0;
+                var quit = false;
+                if use_disk {
+                    let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
+                                                   kv, core, dev, s, rep, mlog, vnet, tr, lr, false,
+                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, rx[..], tx);
+                    cons = c;
+                    quit = q;
+                } else {
+                    let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
+                                                   kv, core, sdev, s, rep, mlog, vnet, tr, lr, false,
+                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, rx[..], tx);
+                    cons = c;
+                    quit = q;
+                }
+                if tx.len > 0 {
+                    if !tcp::send(cfd, tx[..], 5000) { break; }
+                }
+                if cons >= rx.len {
+                    rx.clear();
+                } else if cons > 0 {
+                    let rem = rx.len - cons;
+                    for k in 0..rem { rx[k] = rx[cons + k]; }
+                    rx.resize(rem, 0);
+                }
+                if quit { break; }
+            }
+            let _ = tcp::close(cfd);
+        }
+        return;
     }
 
     let rx_bufs = if TARGET_OS == "windows" { 1024 } else { 512 };

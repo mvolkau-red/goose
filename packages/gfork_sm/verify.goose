@@ -535,55 +535,61 @@ fn ct_emit_replay_scrub_rules() {
     let fds     = decl_fields();
     let vars    = decl_variants();
     let aliases = decl_aliases();
-    let rnotes  = decl_notes();
+    let rnotes_all = decl_notes();
+    // Stage 47B (`CP-166`): 1-pass `#secret`/`#pii` prefilter avoids O(S * F * N_all_notes) `#run` scan!
+    var rnotes: DeclNote[>..] = [];
+    for rn in rnotes_all {
+        let nm = decl_str(pool[..], rn.name);
+        if nm == "secret" || nm == "pii" { rnotes.push(rn); }
+    }
 
     var names: (const u8[:])[>..] = [];
     var kinds: u8[>..] = [];
-    for st in sts {
-        let owner = decl_str(pool[..], st.name);
-        for fd in fds {
-            if decl_str(pool[..], fd.owner) != owner { continue; }
-            let fnm = decl_str(pool[..], fd.name);
-            let fty = ct_trim(decl_str(pool[..], fd.ty));
-            let k = ct_classify_field_sensitivity(pool[..], fds[..], vars[..], aliases[..], rnotes[..], owner, fnm, fty);
-            ct_push_scrub_rule(names, kinds, fnm, k);
-        }
-    }
-    // Also reflect enum variant fields (`Enum.Variant` + `Enum.Variant.field`) for `#sm::machine` commands/events!
-    for vr in vars {
-        let vow = decl_str(pool[..], vr.owner);
-        let vname = decl_str(pool[..], vr.name);
-        var var_k: u8 = SCRUB_SAFE;
-        for rn in rnotes {
-            let nm = decl_str(pool[..], rn.name);
-            if nm != "secret" && nm != "pii" { continue; }
-            let ow = decl_str(pool[..], rn.owner);
-            if ow == vow || ct_var_owner_eq(ow, vow, vname, false) {
-                let nk = if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII };
-                if nk > var_k { var_k = nk; }
+    if rnotes.len > 0 {
+        for st in sts {
+            let owner = decl_str(pool[..], st.name);
+            for fd in fds {
+                if decl_str(pool[..], fd.owner) != owner { continue; }
+                let fnm = decl_str(pool[..], fd.name);
+                let fty = ct_trim(decl_str(pool[..], fd.ty));
+                let k = ct_classify_field_sensitivity(pool[..], fds[..], vars[..], aliases[..], rnotes[..], owner, fnm, fty);
+                ct_push_scrub_rule(names, kinds, fnm, k);
             }
         }
-        for fd in fds {
-            let fow = decl_str(pool[..], fd.owner);
-            if !ct_var_owner_eq(fow, vow, vname, false) { continue; }
-            let fnm = decl_str(pool[..], fd.name);
-            let fty = ct_trim(decl_str(pool[..], fd.ty));
-            var fk = var_k;
+        // Also reflect enum variant fields (`Enum.Variant` + `Enum.Variant.field`) for `#sm::machine` commands/events!
+        for vr in vars {
+            let vow = decl_str(pool[..], vr.owner);
+            let vname = decl_str(pool[..], vr.name);
+            var var_k: u8 = SCRUB_SAFE;
             for rn in rnotes {
                 let nm = decl_str(pool[..], rn.name);
-                if nm != "secret" && nm != "pii" { continue; }
                 let ow = decl_str(pool[..], rn.owner);
-                if ow.len == fow.len + 1 + fnm.len && ow[..fow.len] == fow && ow[fow.len] == '.' && ow[fow.len + 1..] == fnm {
+                if ow == vow || ct_var_owner_eq(ow, vow, vname, false) {
                     let nk = if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII };
-                    if nk > fk { fk = nk; }
+                    if nk > var_k { var_k = nk; }
                 }
             }
-            if fk < SCRUB_SECRET && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "secret", 0) {
-                fk = SCRUB_SECRET;
-            } else if fk < SCRUB_PII && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "pii", 0) {
-                fk = SCRUB_PII;
+            for fd in fds {
+                let fow = decl_str(pool[..], fd.owner);
+                if !ct_var_owner_eq(fow, vow, vname, false) { continue; }
+                let fnm = decl_str(pool[..], fd.name);
+                let fty = ct_trim(decl_str(pool[..], fd.ty));
+                var fk = var_k;
+                for rn in rnotes {
+                    let nm = decl_str(pool[..], rn.name);
+                    let ow = decl_str(pool[..], rn.owner);
+                    if ow.len == fow.len + 1 + fnm.len && ow[..fow.len] == fow && ow[fow.len] == '.' && ow[fow.len + 1..] == fnm {
+                        let nk = if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII };
+                        if nk > fk { fk = nk; }
+                    }
+                }
+                if fk < SCRUB_SECRET && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "secret", 0) {
+                    fk = SCRUB_SECRET;
+                } else if fk < SCRUB_PII && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "pii", 0) {
+                    fk = SCRUB_PII;
+                }
+                ct_push_scrub_rule(names, kinds, fnm, fk);
             }
-            ct_push_scrub_rule(names, kinds, fnm, fk);
         }
     }
 

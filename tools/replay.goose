@@ -19,7 +19,7 @@
 //       [--out-scenario <repro.goose>] [--out-mermaid <repro.mmd>] \
 //       [--inv-mode kv_neg_bal|val_contains] [--inv-arg <arg>] [--format=text|json]
 //   goose run tools/replay.goose -- --wal <local.wal> --lsn <start..end> [--target <app.goose>] ...
-import std, os, time, sim, binary, csr, dictionary, blake3, json, trace_ir, s3, gfork_core, storage_sim, tls_crypto, s3_dr;
+import std, os, time, sim, binary, csr, dictionary, blake3, cas, json, trace_ir, s3, gfork_core, storage_sim, tls_crypto, s3_dr;
 
 const SCRUB_PII:    u8 = 1;
 const SCRUB_SECRET: u8 = 2;
@@ -89,6 +89,21 @@ pure fn trim_ascii(s: const u8[:]) -> const u8[:] {
     return s[a..b];
 }
 
+// Stage 47B (`CP-166`): 64-bit first-byte rule bloom mask + deduplicated `SeenRaw` set (`10-100x` on PII-dense replays).
+pure fn rule_first_bit(b: u8) -> u64 {
+    let lo = ascii_lower(b);
+    return (1 as u64) << (lo & 63);
+}
+
+pure fn fnv1a_raw(s: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for b in s {
+        h ^= b;
+        h *= 0x100000001b3;
+    }
+    return h ^ ((s.len as! u64) << 48);
+}
+
 // Registers a field name into `(fields, kinds)`, upgrading `SCRUB_PII -> SCRUB_SECRET` if already present.
 fn add_scrub_rule(fields: csr::CsrBytes&, kinds: u8[>..]&, name: const u8[:], kind: u8) {
     if name.len == 0 { return; }
@@ -103,6 +118,16 @@ fn add_scrub_rule(fields: csr::CsrBytes&, kinds: u8[>..]&, name: const u8[:], ki
     for b in name { low.push(ascii_lower(b)); }
     let _ = csr::csr_push(fields, low[..]);
     kinds.push(kind);
+}
+
+pure fn build_rule_bloom(fields: const csr::CsrBytes&) -> u64 {
+    var mask: u64 = 0;
+    let n = csr::csr_len(fields);
+    for i in 0..n {
+        let f = csr::csr_get(fields, i);
+        if f.len > 0 { mask |= rule_first_bit(f[0]); }
+    }
+    return mask;
 }
 
 // Skips whitespace, `// ...`, and nested `/* ... */` comments in Goose source text.
@@ -153,9 +178,7 @@ pure fn skip_lit(src: const u8[:], pos_in: i64) -> i64 {
     return src.len;
 }
 
-// Loads default fail-closed GDPR/secret rules plus scans `--target <app.goose>` for `#pii`/`#secret`
-// annotations (handling strings, `//` & `/* */` comments, chained `#note(...)`, and whole-struct annotations!).
-fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[>..]&) -> bool {
+fn load_default_scrub_rules(fields: csr::CsrBytes&, kinds: u8[>..]&) {
     csr::csr_clear(fields);
     kinds.clear();
     add_scrub_rule(fields, kinds, "password", SCRUB_SECRET);
@@ -172,10 +195,42 @@ fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[
     add_scrub_rule(fields, kinds, "ssn", SCRUB_PII);
     add_scrub_rule(fields, kinds, "phone", SCRUB_PII);
     add_scrub_rule(fields, kinds, "full_name", SCRUB_PII);
+}
+
+// Loads default fail-closed GDPR/secret rules plus scans `--target <app.goose>` for `#pii`/`#secret`
+// annotations (handling strings, `//` & `/* */` comments, chained `#note(...)`, and whole-struct annotations!).
+fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[>..]&) -> bool {
+    load_default_scrub_rules(fields, kinds);
 
     if target_path.len == 0 { return true; }
     var src: u8[>..] = [];
     if !read_file(target_path, src) { return false; }
+
+    // Stage 47B (`CP-166`): Cache ONLY compiled scrub-rule table in `.gfork/cas` (`replay_rules2`), NEVER raw PII/WAL!
+    // Serializes ALL rules `0..csr_len(fields)` so default-field upgrades (e.g. `#secret email`) are preserved identically!
+    var cas_dir: u8[>..] = [];
+    cas::discover_base_dir(target_path, cas_dir);
+    var rkey: u8[>..] = [];
+    cas::key_hex("replay_rules2", src[..], rkey);
+    var cached: u8[>..] = [];
+    if cas::get(rkey[..], "rules", cached, cas_dir[..]) && cached.len > 0 {
+        var pos: i64 = 0;
+        var ok_cache = true;
+        while pos < cached.len {
+            var eol = pos;
+            while eol < cached.len && cached[eol] != '\n' { eol += 1; }
+            let line = cached[pos..eol];
+            pos = eol + 1;
+            if line.len == 0 { continue; }
+            if line.len < 3 || line[1] != '\t' || (line[0] != '1' && line[0] != '2') {
+                ok_cache = false;
+                break;
+            }
+            add_scrub_rule(fields, kinds, line[2..], if line[0] == '2' { SCRUB_SECRET } else { SCRUB_PII });
+        }
+        if ok_cache { return true; }
+        load_default_scrub_rules(fields, kinds);
+    }
 
     var i: i64 = 0;
     while i < src.len {
@@ -270,10 +325,20 @@ fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[
         }
         i += 1;
     }
+    var ser: u8[>..] = [];
+    for ri in 0..csr::csr_len(fields) {
+        ser.push(if kinds[ri] == SCRUB_SECRET { '2' } else { '1' });
+        ser.push('\t');
+        ser.append(csr::csr_get(fields, ri));
+        ser.push('\n');
+    }
+    if ser.len == 0 { ser.push('\n'); }
+    let _ = cas::put(rkey[..], "rules", ser[..], cas_dir[..]);
     return true;
 }
 
-pure fn classify_field(fields: const csr::CsrBytes&, kinds: const u8[:], fname: const u8[:]) -> u8 {
+pure fn classify_field(fields: const csr::CsrBytes&, kinds: const u8[:], rule_bloom: u64, fname: const u8[:]) -> u8 {
+    if fname.len == 0 || (rule_bloom & rule_first_bit(fname[0])) == 0 { return 0; }
     let n = csr::csr_len(fields);
     for i in 0..n {
         if eq_ci(fname, csr::csr_get(fields, i)) { return kinds[i]; }
@@ -284,7 +349,7 @@ pure fn classify_field(fields: const csr::CsrBytes&, kinds: const u8[:], fname: 
 // Scans `:`-delimited key segments case-insensitively against compiled rules + built-in key prefixes
 // (`dek`, `sid`, `rt_used`, `pii`), returning `(kind, colon_pos)` where `colon_pos` is the delimiter after the
 // first sensitive segment (or `-1` if the whole key itself is a bare sensitive label).
-pure fn classify_kv_key_seg(fields: const csr::CsrBytes&, kinds: const u8[:], key: const u8[:]) -> u8, i64 {
+pure fn classify_kv_key_seg(fields: const csr::CsrBytes&, kinds: const u8[:], rule_bloom: u64, key: const u8[:]) -> u8, i64 {
     var seg_s: i64 = 0;
     while seg_s <= key.len {
         var seg_e = seg_s;
@@ -296,7 +361,7 @@ pure fn classify_kv_key_seg(fields: const csr::CsrBytes&, kinds: const u8[:], ke
         } else if eq_ci(seg, "pii") {
             k = SCRUB_PII;
         } else {
-            k = classify_field(fields, kinds, seg);
+            k = classify_field(fields, kinds, rule_bloom, seg);
         }
         if k != 0 {
             return k, if seg_e < key.len { seg_e } else { -1 };
@@ -308,10 +373,28 @@ pure fn classify_kv_key_seg(fields: const csr::CsrBytes&, kinds: const u8[:], ke
 }
 
 // Single canonical redaction / deterministic keyed-BLAKE3 pseudonymization emitter (zero duplication!).
-// Records ALL non-empty raw sensitive values (`len >= 1`) in `seen_raw` for fail-closed leak audit!
+// Records ALL unique non-empty raw sensitive values (`len >= 1`) in `seen_raw` (deduped via `seen_dedup`) for fail-closed leak audit!
 fn emit_scrubbed(kind: u8, salt: const u8[:], fname: const u8[:], raw_v: const u8[:],
-                 out: u8[>..]&, seen_raw: csr::CsrBytes&, pii_cnt: i64&, sec_cnt: i64&) {
-    if raw_v.len > 0 { let _ = csr::csr_push(seen_raw, raw_v); }
+                 out: u8[>..]&, seen_raw: csr::CsrBytes&, seen_dedup: dictionary<u64, i64>&,
+                 pii_cnt: i64&, sec_cnt: i64&) {
+    if raw_v.len > 0 {
+        let rh = fnv1a_raw(raw_v);
+        let first_idx = seen_dedup.get(rh);
+        if !first_idx {
+            let new_idx = csr::csr_push(seen_raw, raw_v);
+            let _ = seen_dedup.insert(rh, new_idx);
+        } else {
+            let idx = first_idx;
+            if idx < 0 || idx >= csr::csr_len(seen_raw) || csr::csr_get(seen_raw, idx) != raw_v {
+                // Hash collision fallback: exact check across all lengths so zero secrets are ever dropped.
+                var dup = false;
+                for i in 0..csr::csr_len(seen_raw) {
+                    if csr::csr_get(seen_raw, i) == raw_v { dup = true; break; }
+                }
+                if !dup { let _ = csr::csr_push(seen_raw, raw_v); }
+            }
+        }
+    }
     if kind == SCRUB_SECRET {
         out.append("<REDACTED_SECRET>");
         sec_cnt += 1;
@@ -331,10 +414,10 @@ fn emit_scrubbed(kind: u8, salt: const u8[:], fname: const u8[:], raw_v: const u
 }
 
 // Scrubs sensitive tails embedded inside KV keys (e.g. `dek:<raw>`, `tenant1:email:<raw>`, `tax_id:<raw>`).
-fn scrub_key(fields: const csr::CsrBytes&, kinds: const u8[:], key: const u8[:], salt: const u8[:],
-             out: u8[>..]&, seen_raw: csr::CsrBytes&, pii_cnt: i64&, sec_cnt: i64&) {
+fn scrub_key(fields: const csr::CsrBytes&, kinds: const u8[:], rule_bloom: u64, key: const u8[:], salt: const u8[:],
+             out: u8[>..]&, seen_raw: csr::CsrBytes&, seen_dedup: dictionary<u64, i64>&, pii_cnt: i64&, sec_cnt: i64&) {
     out.clear();
-    let kk, col = classify_kv_key_seg(fields, kinds, key);
+    let kk, col = classify_kv_key_seg(fields, kinds, rule_bloom, key);
     if kk == 0 {
         out.append(key);
         return;
@@ -343,7 +426,7 @@ fn scrub_key(fields: const csr::CsrBytes&, kinds: const u8[:], key: const u8[:],
         out.append(key[..col + 1]);
         let tail = key[col + 1..];
         if tail.len > 0 {
-            emit_scrubbed(kk, salt, key[..col], tail, out, seen_raw, pii_cnt, sec_cnt);
+            emit_scrubbed(kk, salt, key[..col], tail, out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
         }
         return;
     }
@@ -381,7 +464,8 @@ fn json_unescape_key(raw: const u8[:], out: u8[>..]&) {
 // Scans a JSON payload (starting after leading whitespace at `{` or `[`), scrubbing every sensitive field value
 // (including nested objects/arrays while properly skipping quoted strings!) and advancing past benign string tokens.
 fn scrub_json_into(val: const u8[:], salt: const u8[:], fields: const csr::CsrBytes&, kinds: const u8[:],
-                   out: u8[>..]&, seen_raw: csr::CsrBytes&, pii_cnt: i64&, sec_cnt: i64&) {
+                   rule_bloom: u64, out: u8[>..]&, seen_raw: csr::CsrBytes&, seen_dedup: dictionary<u64, i64>&,
+                   pii_cnt: i64&, sec_cnt: i64&) {
     var kdec: u8[>..] = [];
     var i: i64 = 0;
     while i < val.len {
@@ -397,7 +481,7 @@ fn scrub_json_into(val: const u8[:], salt: const u8[:], fields: const csr::CsrBy
                 var p = ke + 1;
                 while p < val.len && is_ws(val[p]) { p += 1; }
                 if p < val.len && val[p] == ':' {
-                    let fk = classify_field(fields, kinds, kdec[..]);
+                    let fk = classify_field(fields, kinds, rule_bloom, kdec[..]);
                     if fk != 0 {
                         p += 1;
                         while p < val.len && is_ws(val[p]) { p += 1; }
@@ -410,7 +494,7 @@ fn scrub_json_into(val: const u8[:], salt: const u8[:], fields: const csr::CsrBy
                                 ve += 1;
                             }
                             out.push('"');
-                            emit_scrubbed(fk, salt, kdec[..], val[vs..ve], out, seen_raw, pii_cnt, sec_cnt);
+                            emit_scrubbed(fk, salt, kdec[..], val[vs..ve], out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
                             out.push('"');
                             i = if ve < val.len { ve + 1 } else { val.len };
                             continue;
@@ -434,7 +518,7 @@ fn scrub_json_into(val: const u8[:], salt: const u8[:], fields: const csr::CsrBy
                             ve += 1;
                         }
                         out.push('"');
-                        emit_scrubbed(fk, salt, kdec[..], trim_ascii(val[p..ve]), out, seen_raw, pii_cnt, sec_cnt);
+                        emit_scrubbed(fk, salt, kdec[..], trim_ascii(val[p..ve]), out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
                         out.push('"');
                         i = ve;
                         continue;
@@ -454,18 +538,18 @@ fn scrub_json_into(val: const u8[:], salt: const u8[:], fields: const csr::CsrBy
 // Scrubs whole-key sensitive payloads, JSON objects/arrays (with leading whitespace), AND `k=v` KV payloads
 // (supporting `;`/`&`/`,`/`\n`/whitespace delimiters, quoted values, and embedded JSON values like `meta={"email":...}`)!
 fn scrub_payload(key: const u8[:], val: const u8[:], salt: const u8[:],
-                 fields: const csr::CsrBytes&, kinds: const u8[:],
-                 out: u8[>..]&, seen_raw: csr::CsrBytes&,
+                 fields: const csr::CsrBytes&, kinds: const u8[:], rule_bloom: u64,
+                 out: u8[>..]&, seen_raw: csr::CsrBytes&, seen_dedup: dictionary<u64, i64>&,
                  pii_cnt: i64&, sec_cnt: i64&) {
     out.clear();
-    let kk, _ = classify_kv_key_seg(fields, kinds, key);
+    let kk, _ = classify_kv_key_seg(fields, kinds, rule_bloom, key);
     if kk != 0 {
-        emit_scrubbed(kk, salt, key, val, out, seen_raw, pii_cnt, sec_cnt);
+        emit_scrubbed(kk, salt, key, val, out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
         return;
     }
     let trimmed = trim_ascii(val);
     if trimmed.len >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
-        scrub_json_into(val, salt, fields, kinds, out, seen_raw, pii_cnt, sec_cnt);
+        scrub_json_into(val, salt, fields, kinds, rule_bloom, out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
         return;
     }
     // Pass 2: `k=v` / `k = v` delimited KV payloads (preserves quotes, spaces around `=`, & nested `{...}`/`[...]`).
@@ -513,7 +597,7 @@ fn scrub_payload(key: const u8[:], val: const u8[:], salt: const u8[:],
         if eq > 0 {
             let fname_raw = seg[..eq];
             let fname = trim_ascii(fname_raw);
-            let fk = classify_field(fields, kinds, fname);
+            let fk = classify_field(fields, kinds, rule_bloom, fname);
             let rhs = seg[eq + 1..];
             let rhs_tr = trim_ascii(rhs);
             if fk != 0 {
@@ -521,16 +605,16 @@ fn scrub_payload(key: const u8[:], val: const u8[:], salt: const u8[:],
                 out.push('=');
                 if rhs_tr.len >= 2 && rhs_tr[0] == '"' && rhs_tr[rhs_tr.len - 1] == '"' {
                     out.push('"');
-                    emit_scrubbed(fk, salt, fname, rhs_tr[1..rhs_tr.len - 1], out, seen_raw, pii_cnt, sec_cnt);
+                    emit_scrubbed(fk, salt, fname, rhs_tr[1..rhs_tr.len - 1], out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
                     out.push('"');
                 } else {
-                    emit_scrubbed(fk, salt, fname, rhs_tr, out, seen_raw, pii_cnt, sec_cnt);
+                    emit_scrubbed(fk, salt, fname, rhs_tr, out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
                 }
             } else if rhs_tr.len >= 2 && (rhs_tr[0] == '{' || rhs_tr[0] == '[') {
                 // Benign key holding an embedded JSON payload -> recursively scrub JSON!
                 out.append(fname_raw);
                 out.push('=');
-                scrub_json_into(rhs, salt, fields, kinds, out, seen_raw, pii_cnt, sec_cnt);
+                scrub_json_into(rhs, salt, fields, kinds, rule_bloom, out, seen_raw, seen_dedup, pii_cnt, sec_cnt);
             } else {
                 out.append(seg);
             }
@@ -832,17 +916,19 @@ fn run_selftest() -> bool {
     var rfields = csr::CsrBytes {};
     var rkinds: u8[>..] = [];
     assert(load_scrub_rules("", rfields, rkinds));
+    let rbloom = build_rule_bloom(rfields);
     var skeys = csr::CsrBytes {};
     var svals = csr::CsrBytes {};
     var seen_raw = csr::CsrBytes {};
+    var seen_dedup = dictionary<u64, i64> {};
     var pii_c: i64 = 0; var sec_c: i64 = 0;
     var tmp_k: u8[>..] = [];
     var tmp_v: u8[>..] = [];
     for i in 0..ops.len {
         let k = csr::csr_get(keys, ops[i].key_idx);
         let v = csr::csr_get(vals, ops[i].val_idx);
-        scrub_key(rfields, rkinds[..], k, "selftest_salt", tmp_k, seen_raw, pii_c, sec_c);
-        scrub_payload(k, v, "selftest_salt", rfields, rkinds[..], tmp_v, seen_raw, pii_c, sec_c);
+        scrub_key(rfields, rkinds[..], rbloom, k, "selftest_salt", tmp_k, seen_raw, seen_dedup, pii_c, sec_c);
+        scrub_payload(k, v, "selftest_salt", rfields, rkinds[..], rbloom, tmp_v, seen_raw, seen_dedup, pii_c, sec_c);
         ops[i].key_idx = csr::csr_push(skeys, tmp_k[..]);
         ops[i].val_idx = csr::csr_push(svals, tmp_v[..]);
     }
@@ -852,9 +938,10 @@ fn run_selftest() -> bool {
     // Verify `email = value` (spaces around `=`) & short `1..3`-byte secret auditing (`audit_scrubbed_values`).
     var sp_out: u8[>..] = [];
     var sp_seen = csr::CsrBytes {};
+    var sp_dedup = dictionary<u64, i64> {};
     var sp_pii: i64 = 0;
     var sp_sec: i64 = 0;
-    scrub_payload("k", "email = bob@corp.example; cvv = 77", "selftest_salt", rfields, rkinds[..], sp_out, sp_seen, sp_pii, sp_sec);
+    scrub_payload("k", "email = bob@corp.example; cvv = 77", "selftest_salt", rfields, rkinds[..], rbloom, sp_out, sp_seen, sp_dedup, sp_pii, sp_sec);
     assert(find(sp_out[..], "bob@corp.example") < 0 && find(sp_out[..], "77") < 0 && sp_pii == 1 && sp_sec == 1);
     var sp_k = csr::CsrBytes {};
     var sp_v = csr::CsrBytes {};
@@ -1116,9 +1203,11 @@ fn main() {
     }
 
     // Fail-closed GDPR & `#secret`/`#pii` scrub pass (both keys and values) BEFORE replay output / file writes!
+    let rbloom = build_rule_bloom(rfields);
     var skeys = csr::CsrBytes {};
     var svals = csr::CsrBytes {};
     var seen_raw = csr::CsrBytes {};
+    var seen_dedup = dictionary<u64, i64> {};
     var pii_cnt: i64 = 0;
     var sec_cnt: i64 = 0;
     var tmp_k: u8[>..] = [];
@@ -1126,8 +1215,8 @@ fn main() {
     for oi in 0..ops.len {
         let k = csr::csr_get(keys, ops[oi].key_idx);
         let v = csr::csr_get(vals, ops[oi].val_idx);
-        scrub_key(rfields, rkinds[..], k, salt[..], tmp_k, seen_raw, pii_cnt, sec_cnt);
-        scrub_payload(k, v, salt[..], rfields, rkinds[..], tmp_v, seen_raw, pii_cnt, sec_cnt);
+        scrub_key(rfields, rkinds[..], rbloom, k, salt[..], tmp_k, seen_raw, seen_dedup, pii_cnt, sec_cnt);
+        scrub_payload(k, v, salt[..], rfields, rkinds[..], rbloom, tmp_v, seen_raw, seen_dedup, pii_cnt, sec_cnt);
         ops[oi].key_idx = csr::csr_push(skeys, tmp_k[..]);
         ops[oi].val_idx = csr::csr_push(svals, tmp_v[..]);
     }

@@ -58,6 +58,9 @@ root struct Sim {
     probe_kind:    u8[>..]   = [],
     probe_val:     i64[>..]  = [], // fires / hits / deadline_ms
     probe_pending: bool[>..] = [],
+    // Stage 47B (`CP-166`): open-addressed probe index (`0` = empty, `idx + 1` = occupied) for O(1) `probe_intern`.
+    probe_ht_slots: i64[>..] = [],
+    probe_ht_hash:  u64[>..] = [],
 }
 
 pure fn ev_before(a: SimEvent, b: SimEvent) -> bool {
@@ -118,6 +121,8 @@ fn init_seed(s: Sim&, seed: u64, max_steps: i64) {
     s.probe_off.clear();
     s.probe_len.clear();
     s.probe_kind.clear();
+    s.probe_ht_slots.clear();
+    s.probe_ht_hash.clear();
     s.probe_val.clear();
     s.probe_pending.clear();
 }
@@ -251,9 +256,53 @@ fn probe_name(s: const Sim&, i: i64) -> const u8[:] {
     return s.probe_bytes[o..o + s.probe_len[i]];
 }
 
-fn probe_intern(s: Sim&, kind: u8, name: const u8[:]) -> i64 {
+pure fn probe_key_hash(kind: u8, name: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ (kind as u64);
+    h *= 0x100000001b3;
+    for c in name {
+        h ^= c;
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+fn probe_ht_rehash(s: Sim&, new_cap: i64) {
+    s.probe_ht_slots.clear();
+    s.probe_ht_hash.clear();
+    s.probe_ht_slots.resize(new_cap, 0);
+    s.probe_ht_hash.resize(new_cap, 0);
+    let mask = (new_cap - 1) as! u64;
     for i in 0..s.probe_kind.len {
-        if s.probe_kind[i] == kind && probe_name(s, i) == name { return i; }
+        let h = probe_key_hash(s.probe_kind[i], probe_name(s, i));
+        var pos = (h & mask) as! i64;
+        while s.probe_ht_slots[pos] != 0 {
+            pos = (((pos + 1) as! u64) & mask) as! i64;
+        }
+        s.probe_ht_slots[pos] = i + 1;
+        s.probe_ht_hash[pos] = h;
+    }
+}
+
+fn probe_ht_ensure(s: Sim&) {
+    let need = (s.probe_kind.len + 1) * 2;
+    if s.probe_ht_slots.len < need {
+        var cap: i64 = if s.probe_ht_slots.len > 0 { s.probe_ht_slots.len } else { 32 };
+        while cap < need { cap *= 2; }
+        probe_ht_rehash(s, cap);
+    }
+}
+
+fn probe_intern(s: Sim&, kind: u8, name: const u8[:]) -> i64 {
+    probe_ht_ensure(s);
+    let h = probe_key_hash(kind, name);
+    let mask = (s.probe_ht_slots.len - 1) as! u64;
+    var pos = (h & mask) as! i64;
+    while s.probe_ht_slots[pos] != 0 {
+        let idx = s.probe_ht_slots[pos] - 1;
+        if s.probe_ht_hash[pos] == h && s.probe_kind[idx] == kind && probe_name(s, idx) == name {
+            return idx;
+        }
+        pos = (((pos + 1) as! u64) & mask) as! i64;
     }
     let o = s.probe_bytes.len;
     s.probe_bytes.append(name);
@@ -262,7 +311,100 @@ fn probe_intern(s: Sim&, kind: u8, name: const u8[:]) -> i64 {
     s.probe_kind.push(kind);
     s.probe_val.push(0);
     s.probe_pending.push(false);
-    return s.probe_kind.len - 1;
+    let new_idx = s.probe_kind.len - 1;
+    s.probe_ht_slots[pos] = new_idx + 1;
+    s.probe_ht_hash[pos] = h;
+    return new_idx;
+}
+
+struct DecBuf {
+    data: u8[24] = [0; 24],
+    len:  i64    = 0,
+}
+
+// Allocation-free pure decimal formatting of `i64` into fixed value struct (safe for `INT64_MIN`!).
+pure fn i64_to_dec(val: i64) -> DecBuf {
+    var out = DecBuf {};
+    var pos: i64 = 0;
+    var u: u64 = 0;
+    if val < 0 {
+        out.data[0] = '-';
+        pos = 1;
+        u = 0 - (val as! u64);
+    } else {
+        u = val as! u64;
+    }
+    var tmp: u8[24] = [0; 24];
+    var n: i64 = 0;
+    if u == 0 {
+        tmp[0] = '0';
+        n = 1;
+    } else {
+        while u > 0 && n < 24 {
+            tmp[n] = '0' + ((u % 10) as! u8);
+            u = u / 10;
+            n += 1;
+        }
+    }
+    while n > 0 && pos < 24 {
+        n -= 1;
+        out.data[pos] = tmp[n];
+        pos += 1;
+    }
+    out.len = pos;
+    return out;
+}
+
+pure fn loc_site_eq(site: const u8[:], file: const u8[:], func: const u8[:], line: i64) -> bool {
+    let p1 = file.len;
+    let p2 = p1 + 1 + func.len;
+    if site.len <= p2 + 1 { return false; }
+    if site[..p1] != file || site[p1] != ':' { return false; }
+    if site[p1 + 1..p2] != func || site[p2] != ':' { return false; }
+    let d = i64_to_dec(line);
+    return site[p2 + 1..] == d.data[..d.len];
+}
+
+pure fn fnv1a_loc_with_seed(seed: u64, file: const u8[:], func: const u8[:], line: i64) -> u64 {
+    var h = seed;
+    for c in file { h ^= c; h *= 0x100000001b3; }
+    h ^= ':'; h *= 0x100000001b3;
+    for c in func { h ^= c; h *= 0x100000001b3; }
+    h ^= ':'; h *= 0x100000001b3;
+    let d = i64_to_dec(line);
+    for i in 0..d.len { h ^= d.data[i]; h *= 0x100000001b3; }
+    return h;
+}
+
+pure fn fnv1a_loc_site(file: const u8[:], func: const u8[:], line: i64) -> u64 {
+    return fnv1a_loc_with_seed(0xcbf29ce484222325, file, func, line);
+}
+
+fn probe_intern_loc(s: Sim&, loc: SrcLoc) -> i64 {
+    probe_ht_ensure(s);
+    let seed = (0xcbf29ce484222325 ^ (PROBE_FAULT as u64)) * 0x100000001b3;
+    let h = fnv1a_loc_with_seed(seed, loc.file, loc.func, loc.line);
+    let mask = (s.probe_ht_slots.len - 1) as! u64;
+    var pos = (h & mask) as! i64;
+    while s.probe_ht_slots[pos] != 0 {
+        let idx = s.probe_ht_slots[pos] - 1;
+        if s.probe_ht_hash[pos] == h && s.probe_kind[idx] == PROBE_FAULT &&
+           loc_site_eq(probe_name(s, idx), loc.file, loc.func, loc.line) {
+            return idx;
+        }
+        pos = (((pos + 1) as! u64) & mask) as! i64;
+    }
+    let o = s.probe_bytes.len;
+    format(s.probe_bytes, loc.file, ":", loc.func, ":", loc.line);
+    s.probe_off.push(o);
+    s.probe_len.push(s.probe_bytes.len - o);
+    s.probe_kind.push(PROBE_FAULT);
+    s.probe_val.push(0);
+    s.probe_pending.push(false);
+    let new_idx = s.probe_kind.len - 1;
+    s.probe_ht_slots[pos] = new_idx + 1;
+    s.probe_ht_hash[pos] = h;
+    return new_idx;
 }
 
 // ---- Named BUGGIFY Fault Injection (constant `false` in `--release`!) ----
@@ -288,11 +430,21 @@ fn fault(s: Sim&, site: const u8[:], ppm: i64 = 50000) -> bool {
     return fired;
 }
 
-// Caller-location named BUGGIFY fault (constant `false` in `--release`, zero boilerplate site strings!).
+// Caller-location named BUGGIFY fault (constant `false` in `--release`, 0 allocs on steady-state VOPR steps!).
 inline fn fault_loc(s: Sim&, ppm: i64 = 50000, loc: SrcLoc = SrcLoc {}) -> bool {
     if BUILD_RELEASE { return false; }
-    let site = str(loc.file, ":", loc.func, ":", loc.line);
-    return fault(s, site[..], ppm);
+    let idx = probe_intern_loc(s, loc);
+    if !s.buggify_on || ppm <= 0 || s.swarm_bits <= 0 { return false; }
+    let nbits: u64 = if s.swarm_bits > 64 { 64 } else { s.swarm_bits as u64 };
+    let sh = fnv1a_loc_site(loc.file, loc.func, loc.line);
+    let bit = (sh % nbits) as i64;
+    if !swarm_enabled(s, bit) { return false; }
+    let fired = ppm >= 1000000 || rand_range(s.prng, 1000000) < ppm;
+    if fired {
+        s.probe_val[idx] += 1;
+        record_hash(s, hash_combine(sh, s.probe_val[idx] as! u64));
+    }
+    return fired;
 }
 
 // ---- Stage 38B F2: Unified Deterministic Fault Clock (`SimFaultClock`) ----

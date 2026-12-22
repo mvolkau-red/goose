@@ -910,3 +910,287 @@ fn write_wasm_glue(js_path: const u8[:], dts_path: const u8[:], wit_path: const 
         }
     }
 }
+
+// ---- Stage 47B: Canonical `gfork_abi.v1` JSON Emitter (Zero Per-Language C++ in `src/`) ----
+
+fn append_json_escaped(out: u8[>..]&, s: const u8[:]) {
+    for b in s {
+        if b == '\\' { out.append("\\\\"); }
+        else if b == '"' { out.append("\\\""); }
+        else if b == '\n' { out.append("\\n"); }
+        else if b == '\r' { out.append("\\r"); }
+        else if b == '\t' { out.append("\\t"); }
+        else if b < 32 {
+            let hx = "0123456789abcdef";
+            out.append("\\u00");
+            out.push(hx[((b >> 4) & 15) as i64]);
+            out.push(hx[(b & 15) as i64]);
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+pure fn strip_ref_const(raw: const u8[:]) -> const u8[:] {
+    let t0 = trim_ws(raw);
+    let t1 = if t0.len >= 1 && t0[t0.len - 1] == '&' { trim_ws(t0[..t0.len - 1]) } else { t0 };
+    return if t1.len > 6 && t1[0..6] == "const " { trim_ws(t1[6..]) } else { t1 };
+}
+
+pure fn is_typed_const_slice(raw: const u8[:]) -> bool {
+    let t = trim_ws(raw);
+    if t.len < 9 || t[0..6] != "const " { return false; }
+    return (t.len >= 3 && t[t.len - 3..] == "[:]") || (t.len >= 2 && t[t.len - 2..] == "[]");
+}
+
+pure fn is_typed_mut_slice(raw: const u8[:]) -> bool {
+    let t = trim_ws(raw);
+    if t.len >= 6 && t[0..6] == "const " { return false; }
+    return (t.len >= 3 && t[t.len - 3..] == "[:]") || (t.len >= 2 && t[t.len - 2..] == "[]");
+}
+
+pure fn slice_elem_type(raw: const u8[:]) -> const u8[:] {
+    let t0 = trim_ws(raw);
+    let t = if t0.len > 6 && t0[0..6] == "const " { trim_ws(t0[6..]) } else { t0 };
+    if t.len >= 3 && t[t.len - 3..] == "[:]" { return trim_ws(t[..t.len - 3]); }
+    if t.len >= 2 && t[t.len - 2..] == "[]" { return trim_ws(t[..t.len - 2]); }
+    return t;
+}
+
+fn find_export_cname(pool: const u8[:], effs: const EffectRow[:], fn_idx: i64, fallback: const u8[:]) -> const u8[:] {
+    for ef in effs {
+        if ef.fn_ == fn_idx && ef.kind == EFFECT_EXPORT_CNAME {
+            let nm = decl_str(pool, ef.detail);
+            if nm.len > 0 { return nm; }
+        }
+    }
+    return fallback;
+}
+
+fn find_effect_mask(effs: const EffectRow[:], fn_idx: i64) -> i64 {
+    for ef in effs {
+        if ef.fn_ == fn_idx && ef.kind == EFFECT_MASK { return ef.line; }
+    }
+    return 0;
+}
+
+fn find_struct_layout(pool: const u8[:], layouts: const DeclLayoutRow[:], sname: const u8[:]) -> i64, i64, bool {
+    for ly in layouts {
+        if decl_str(pool, ly.owner) == sname { return ly.size, ly.align, true; }
+    }
+    let bn = base_ident(sname);
+    for ly in layouts {
+        if base_ident(decl_str(pool, ly.owner)) == bn { return ly.size, ly.align, true; }
+    }
+    return 0, 1, false;
+}
+
+fn find_field_layout(pool: const u8[:], flayouts: const FieldLayoutRow[:], sname: const u8[:], fname: const u8[:]) -> i64, i64, i64, bool {
+    for fl in flayouts {
+        if decl_str(pool, fl.owner) == sname && decl_str(pool, fl.name) == fname {
+            return fl.byte_offset, fl.size, fl.align, true;
+        }
+    }
+    let bn = base_ident(sname);
+    for fl in flayouts {
+        if base_ident(decl_str(pool, fl.owner)) == bn && decl_str(pool, fl.name) == fname {
+            return fl.byte_offset, fl.size, fl.align, true;
+        }
+    }
+    return 0, 0, 1, false;
+}
+
+// Emits canonical deterministic `gfork_abi.v1` JSON from Stage-2 reflection tables, including
+// Axiom A3 `is_checkfree` & `is_nonblocking_pure` proofs (for C# `[SuppressGCTransition]` and
+// JDK 22+ Panama `Linker.Option.critical(true)`), flat C-ABI parameter descriptors, and exact POD layouts.
+fn emit_abi_v1(out: u8[>..]&, lib_name: const u8[:] = "gfork", symbol_prefix: const u8[:] = "") -> bool {
+    let pool     = decl_pool();
+    let fns      = decl_fns();
+    let locs     = decl_fn_locs();
+    let effs     = decl_effects();
+    let params   = decl_params();
+    let rets     = decl_rets();
+    let structs  = decl_structs();
+    let fields   = decl_fields();
+    let notes    = decl_notes();
+    let layouts  = decl_layouts();
+    let flayouts = decl_field_layouts();
+
+    // Collect struct names referenced directly by any `export fn` signature (in addition to `#record` structs).
+    var ref_structs: (const u8[:])[>..] = [];
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        for pi in 0..params.len {
+            if params[pi].fn_ != i { continue; }
+            let bt = base_ident(strip_ref_const(slice_elem_type(decl_str(pool, params[pi].ty))));
+            if bt.len > 0 { ref_structs.push(bt); }
+        }
+        for ri in 0..rets.len {
+            if rets[ri].fn_ != i { continue; }
+            let bt = base_ident(strip_ref_const(slice_elem_type(decl_str(pool, rets[ri].ty))));
+            if bt.len > 0 { ref_structs.push(bt); }
+        }
+    }
+    // Fixed-point closure: transitively include nested struct types referenced by fields of exported structs.
+    var grew = true;
+    while grew {
+        grew = false;
+        for fi in 0..fields.len {
+            let fow = base_ident(decl_str(pool, fields[fi].owner));
+            var ow_in = false;
+            for rn in ref_structs { if rn == fow { ow_in = true; break; } }
+            if !ow_in { continue; }
+            let ft = base_ident(strip_ref_const(slice_elem_type(decl_str(pool, fields[fi].ty))));
+            if ft.len == 0 { continue; }
+            var already = false;
+            for rn in ref_structs { if rn == ft { already = true; break; } }
+            if !already {
+                ref_structs.push(ft);
+                grew = true;
+            }
+        }
+    }
+
+    out.append("{\n  \"schema\": \"gfork_abi.v1\",\n  \"lib_name\": \"");
+    append_json_escaped(out, lib_name);
+    out.append("\",\n  \"symbol_prefix\": \"");
+    append_json_escaped(out, symbol_prefix);
+    out.append("\",\n  \"flat_c_abi\": true,\n  \"structs\": [");
+
+    var s_emitted: i64 = 0;
+    for si in 0..structs.len {
+        let sname = decl_str(pool, structs[si].name);
+        let bname = base_ident(sname);
+        let is_rec = is_record_struct(pool, notes[..], sname);
+        var is_ref = is_rec;
+        if !is_ref {
+            for rn in ref_structs {
+                if rn == bname { is_ref = true; break; }
+            }
+        }
+        if !is_ref { continue; }
+        let ssz, sal, has_ly = find_struct_layout(pool, layouts[..], sname);
+        if !is_rec && (!has_ly || ssz <= 0) { continue; }
+        if s_emitted > 0 { out.append(","); }
+        out.append("\n    {\n      \"name\": \"");
+        append_json_escaped(out, bname);
+        out.append("\",\n      \"qualified_name\": \"");
+        append_json_escaped(out, sname);
+        out.append("\",\n      \"c_name\": \"");
+        append_json_escaped(out, bname);
+        out.append("_g\",\n      \"is_record\": ");
+        out.append(if is_rec { "true" } else { "false" });
+        format(out, ",\n      \"size\": ", ssz, ",\n      \"align\": ", sal, ",\n      \"fields\": [");
+        var f_emitted: i64 = 0;
+        for fi in 0..fields.len {
+            if decl_str(pool, fields[fi].owner) != sname { continue; }
+            let fnm = decl_str(pool, fields[fi].name);
+            let fty = trim_ws(decl_str(pool, fields[fi].ty));
+            let foff, fsz, fal, _ = find_field_layout(pool, flayouts[..], sname, fnm);
+            if f_emitted > 0 { out.append(","); }
+            out.append("\n        {\"name\": \"");
+            append_json_escaped(out, fnm);
+            out.append("\", \"c_name\": \"");
+            append_json_escaped(out, fnm);
+            out.append("_g\", \"type\": \"");
+            append_json_escaped(out, fty);
+            format(out, "\", \"byte_offset\": ", foff, ", \"size\": ", fsz, ", \"align\": ", fal, "}");
+            f_emitted += 1;
+        }
+        if f_emitted > 0 { out.append("\n      "); }
+        out.append("]\n    }");
+        s_emitted += 1;
+    }
+    if s_emitted > 0 { out.append("\n  "); }
+    out.append("],\n  \"exports\": [");
+
+    var e_emitted: i64 = 0;
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        let qname = decl_str(pool, fns[i].name);
+        let bname = base_ident(qname);
+        let raw_cname = find_export_cname(pool, effs[..], i, bname);
+        var cname: u8[>..] = [];
+        if symbol_prefix.len > 0 && !(raw_cname.len >= symbol_prefix.len && raw_cname[..symbol_prefix.len] == symbol_prefix) {
+            cname.append(symbol_prefix);
+        }
+        cname.append(raw_cname);
+        let is_cf = (locs[i].flags & FN_LOC_CHECKFREE) != 0;
+        let is_nbp = (locs[i].flags & FN_LOC_NONBLOCKING_PURE) != 0;
+        let emask = find_effect_mask(effs[..], i);
+
+        if e_emitted > 0 { out.append(","); }
+        out.append("\n    {\n      \"name\": \"");
+        append_json_escaped(out, bname);
+        out.append("\",\n      \"c_name\": \"");
+        append_json_escaped(out, cname[..]);
+        out.append("\",\n      \"is_checkfree\": ");
+        out.append(if is_cf { "true" } else { "false" });
+        out.append(",\n      \"is_nonblocking_pure\": ");
+        out.append(if is_nbp { "true" } else { "false" });
+        format(out, ",\n      \"effect_mask\": ", emask, ",\n      \"params\": [");
+
+        var p_emitted: i64 = 0;
+        for pi in 0..params.len {
+            if params[pi].fn_ != i { continue; }
+            let pn = decl_str(pool, params[pi].name);
+            let pt = trim_ws(decl_str(pool, params[pi].ty));
+            let csl = is_typed_const_slice(pt);
+            let msl = is_typed_mut_slice(pt);
+            if p_emitted > 0 { out.append(","); }
+            out.append("\n        {\"name\": \"");
+            append_json_escaped(out, pn);
+            out.append("\", \"type\": \"");
+            append_json_escaped(out, pt);
+            out.append("\", \"is_const_slice\": ");
+            out.append(if csl { "true" } else { "false" });
+            out.append(", \"is_mut_slice\": ");
+            out.append(if msl { "true" } else { "false" });
+            if csl || msl {
+                out.append(", \"elem_type\": \"");
+                append_json_escaped(out, slice_elem_type(pt));
+                out.push('"');
+            }
+            out.push('}');
+            p_emitted += 1;
+        }
+        if p_emitted > 0 { out.append("\n      "); }
+        out.append("],\n      \"returns\": [");
+
+        var r_emitted: i64 = 0;
+        for ri in 0..rets.len {
+            if rets[ri].fn_ != i { continue; }
+            let rt = trim_ws(decl_str(pool, rets[ri].ty));
+            let csl = is_typed_const_slice(rt);
+            let msl = is_typed_mut_slice(rt);
+            if r_emitted > 0 { out.append(","); }
+            out.append("\n        {\"type\": \"");
+            append_json_escaped(out, rt);
+            out.append("\", \"is_const_slice\": ");
+            out.append(if csl { "true" } else { "false" });
+            out.append(", \"is_mut_slice\": ");
+            out.append(if msl { "true" } else { "false" });
+            if csl || msl {
+                out.append(", \"elem_type\": \"");
+                append_json_escaped(out, slice_elem_type(rt));
+                out.push('"');
+            }
+            out.push('}');
+            r_emitted += 1;
+        }
+        if r_emitted > 0 { out.append("\n      "); }
+        out.append("]\n    }");
+        e_emitted += 1;
+    }
+    if e_emitted > 0 { out.append("\n  "); }
+    out.append("]\n}\n");
+    return true;
+}
+
+fn write_abi_v1(out_path: const u8[:], lib_name: const u8[:] = "gfork", symbol_prefix: const u8[:] = "") {
+    if out_path.len == 0 { return; }
+    var buf: u8[>..] = [];
+    if emit_abi_v1(buf, lib_name, symbol_prefix) && !write_file(out_path, buf[..]) {
+        check_error(out_path, 1, str("gfork_glue: failed to write ", out_path));
+    }
+}

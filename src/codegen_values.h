@@ -1803,6 +1803,8 @@ GOOSE_IMPL string CodeGen::GenPtr(Node *n, string *stkout) {
 }
 
 GOOSE_IMPL string CodeGen::StrRaw(const string &v) {
+    // Large static blobs (e.g. `#import_file` > 16 KiB) emit as byte arrays so MSVC never hits C2026 (64 KiB string limit).
+    if (v.size() > 16384) return BlobRaw(v);
     auto it = strdata.find(v);
     if (it != strdata.end()) return it->second;
     auto name = Unique(cat("gs_str", strdata.size()));

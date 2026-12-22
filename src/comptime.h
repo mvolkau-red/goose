@@ -525,16 +525,27 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                 auto sf = fn_list[fi];
                 auto ffile = file_of(sf->line);
                 if (want_loc) {
+                    uint32_t fmask = purity->EffectsOfFn(sf);
+                    bool fisp = purity->IsPureFn(sf);
+                    bool is_cf = !sf->isextern && !sf->specs.empty() && (fmask & EF_ABORT) == 0u;
+                    bool is_nb_pure = is_cf && fisp && (fmask & (EF_BLOCKING | EF_FS | EF_NET | EF_THREAD | EF_SUSPEND)) == 0u;
                     int64_t loc_flags = (sf->trusted ? 1 : 0) |
                                         (ast.StdlibFile(sf->line.fileidx) ? 2 : 0) |
                                         (sf->isexport ? 4 : 0) |
                                         (sf->isextern ? 8 : 0) |
                                         (((sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.filepkg.size() && ast.filepkg[sf->line.fileidx] > 0) ||
-                                          ast.FetchedOrBuiltinFile(sf->line.fileidx)) ? 16 : 0);
+                                          ast.FetchedOrBuiltinFile(sf->line.fileidx)) ? 16 : 0) |
+                                        (is_cf ? 32 : 0) |
+                                        (is_nb_pure ? 64 : 0);
                     out.I(DT_FN_LOC, fi); out.S(DT_FN_LOC, ffile);
                     out.I(DT_FN_LOC, sf->line.line); out.I(DT_FN_LOC, loc_flags);
                 }
                 if (want_eff) {
+                    if (sf->isexport) {
+                        out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 6);
+                        out.S(DT_EFFECT, sf->cname.empty() ? sf->name : sf->cname);
+                        out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);
+                    }
                     if (sf->isextern) {
                         out.I(DT_EFFECT, fi); out.I(DT_EFFECT, 2); out.S(DT_EFFECT, sf->cname);
                         out.S(DT_EFFECT, ffile); out.I(DT_EFFECT, sf->line.line);

@@ -302,8 +302,16 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
 
     // Single shared Z3_context for all Stage P1/P2 checks; per-solver deterministic rlimit via Z3_params.
     auto cfg = Z3_mk_config();
+    if (!cfg) {
+        fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
+        return 2;
+    }
     auto ctx = Z3_mk_context(cfg);
     Z3_del_config(cfg);
+    if (!ctx) {
+        fprintf(stderr, "error: Z3 context creation failed\n");
+        return 2;
+    }
     Z3_set_error_handler(ctx, [](Z3_context, Z3_error_code) {});
 
     auto slv_params = Z3_mk_params(ctx);

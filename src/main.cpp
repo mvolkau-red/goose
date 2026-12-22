@@ -194,7 +194,9 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     };
     // The program is package 0; a standard library directory becomes a
     // package the first time a module in it is reached.
-    auto rootdir = DirOf(rootpath);
+    // CP-162 (GI-14): canonicalize entry-file rootdir via weakly_canonical so relative CLI paths
+    // (`examples/foo/main.goose`) match transitive `import pkg from "..."` roots identically.
+    auto rootdir = sources ? DirOf(rootpath) : PackageDir(DirOf(rootpath));
     ast.packages.push_back(Package { PathStem(rootpath), rootdir, false });
     LoadSidecar(ast.packages[0], true, ast.target.os);
 
@@ -581,6 +583,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         ast.topdecls.insert(ast.topdecls.end(), sub->topdecls.begin(), sub->topdecls.end());
         sub->topdecls.clear();
         ast.nsaliases.insert(ast.nsaliases.end(), sub->nsaliases.begin(), sub->nsaliases.end());
+        for (auto &imf : sub->import_files) ast.import_files.push_back(std::move(imf));
         for (auto &n : sub->standalone_notes) ast.standalone_notes.push_back(std::move(n));
         for (auto &[nsname, sns] : sub->namespaces) {
             auto &dns = ast.NS(nsname);
@@ -905,6 +908,48 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             d.message = cat("unknown namespace ", a.target, " in namespace alias ", a.name);
             ast.Report(d);
         }
+    // CP-162 (GI-12): Materialize `#import_file "path" as name;` as immutable runtime `.rodata`
+    // `let name: const u8[:] = <bytes>;` globals (zero `#insert #run` boilerplate for `.gfm`/`.bin` blobs).
+    if (ast.errors.empty() && !ast.import_files.empty()) {
+        for (auto &imf : ast.import_files) {
+            auto ns_sv = ast.Intern(imf.filens);
+            auto nm_sv = ast.Intern(imf.name);
+            auto &ns = ast.NS(ns_sv);
+            if (ns.globalmap.count(nm_sv)) continue;
+            if (imf.path.empty()) {
+                if (!sources) {
+                    Diagnostic d;
+                    d.where = LocOf(imf.line);
+                    d.message = "#import_file: empty path";
+                    ast.Report(d);
+                }
+                continue;
+            }
+            string origin = (imf.line.fileidx >= 0 && imf.line.fileidx < (int)ast.sources.size())
+                            ? ast.sources[imf.line.fileidx].first : rootpath;
+            auto imf_p = filesystem::path(imf.path);
+            string resolved = (imf_p.is_absolute() ? imf_p : (filesystem::path(DirOf(origin)) / imf_p)).lexically_normal().generic_string();
+            string bytes;
+            if (!LoadFile(resolved, bytes)) {
+                if (!sources) {
+                    Diagnostic d;
+                    d.where = LocOf(imf.line);
+                    d.message = cat("#import_file: cannot open ", resolved);
+                    ast.Report(d);
+                }
+                continue;
+            }
+            if (ast.embeddedinputs) ast.embeddedinputs->insert(resolved);
+            auto vd = ast.New<VarDecl>(imf.line, false);
+            vd->isglobal = true;
+            vd->ns = ns_sv;
+            vd->names.push_back(nm_sv);
+            vd->type = ast.WithQuals(ast.SliceOf(ast.inttypes[IS_U8], imf.line), true, false);
+            vd->inits.push_back(ast.New<StrLit>(imf.line, std::move(bytes)));
+            ns.globalmap[nm_sv] = vd;
+            ast.globals.push_back(vd);
+        }
+    }
     // Globals initialize in import order: everything a file imports runs before
     // the file's own, so a global initializer may name an imported global
     // (`let IDENT = Xf { ..., t: float3_0 }`). Files parse in worklist order,
@@ -2001,7 +2046,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #endif
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "asm", "bench", "check", "doc", "test", "do", "dev", "sim", "tla", "query", "fix", "explain", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "build", "asm", "bench", "check", "doc", "test", "do", "dev", "sim", "tla", "store", "bindgen", "query", "fix", "explain", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // Stage 36B: Smart Zero-Ceremony CLI Defaults helpers (fail-closed on ambiguity).
@@ -2105,6 +2150,28 @@ static int RunTla(const string &exe, int argc, char **argv, int firstarg) {
     if (cli.empty()) {
         fprintf(stderr, "goose tla: packages/gfork_tla/cli.goose not found (checked %spackages/gfork_tla/cli.goose and CWD)\n",
                 exedir.c_str());
+        return 2;
+    }
+    vector<string> cmd = { exe, "run", "--cache", cli, "--" };
+    for (int i = firstarg; i < argc; i++) cmd.push_back(argv[i]);
+    return RunPassthrough(cmd);
+}
+
+static int RunGooseTool(const string &exe, const string &tool_rel, const char *verb_name,
+                        int argc, char **argv, int firstarg) {
+    auto exedir = DirOf(exe);
+    if (!getenv("GOOSE_BIN") || !*getenv("GOOSE_BIN")) SetEnvVar("GOOSE_BIN", exe);
+    string cli;
+    vector<string> cands;
+    if (!exedir.empty()) {
+        cands.push_back(cat(exedir, tool_rel));
+        cands.push_back(cat(exedir, "../", tool_rel));
+        cands.push_back(cat(exedir, "../../", tool_rel));
+    }
+    cands.push_back(tool_rel);
+    for (auto &c : cands) if (FileExists(c)) { cli = c; break; }
+    if (cli.empty()) {
+        fprintf(stderr, "goose %s: %s not found\n", verb_name, tool_rel.c_str());
         return 2;
     }
     vector<string> cmd = { exe, "run", "--cache", cli, "--" };
@@ -4015,6 +4082,8 @@ int Main(int argc, char **argv) {
     if (verb == "asm") return RunAsm(exe, argc, argv, firstarg);
     if (verb == "bench") return RunBench(exe, argc, argv, firstarg);
     if (verb == "tla") return RunTla(exe, argc, argv, firstarg);
+    if (verb == "store") return RunGooseTool(exe, "tools/store.goose", "store", argc, argv, firstarg);
+    if (verb == "bindgen") return RunGooseTool(exe, "tools/bindgen.goose", "bindgen", argc, argv, firstarg);
     if (verb == "explain") {
         string efmt = "text";
         if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) efmt = ef;
@@ -5169,9 +5238,10 @@ int Main(int argc, char **argv) {
             DumpTokens(filename);
             return 0;
         }
+        if (!files.empty()) cas::SetTargetHint(files[0]);
         astp = make_unique<Ast>();
         auto &ast = *astp;
-        if (!depfile.empty()) ast.embeddedinputs = make_unique<set<string>>();
+        if (!depfile.empty() || scriptcache || verb == "run") ast.embeddedinputs = make_unique<set<string>>();
         if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
         ComptimeStats ctstats;
@@ -6344,6 +6414,15 @@ int Main(int argc, char **argv) {
                     if (!seen.insert(abs).second) continue;
                     auto st = file_stamp(abs);
                     if (!st.empty()) Append(deps, st, " ", abs, "\n");
+                }
+                if (astp->embeddedinputs) {
+                    for (auto &emb : *astp->embeddedinputs) {
+                        if (emb.empty() || !FileExists(emb)) continue;
+                        auto abs = AbsolutePath(emb);
+                        if (!seen.insert(abs).second) continue;
+                        auto st = file_stamp(abs);
+                        if (!st.empty()) Append(deps, st, " ", abs, "\n");
+                    }
                 }
                 WriteFileAtomic(script_deps, deps);
                 return run_cached_bin(script_bin);
