@@ -330,36 +330,38 @@ fn fill_static_ad(buf: u8[:], off: i64, style: i64) {
             let p = off + (y * AD_W + x) * 3;
             let border = x < 5 || x >= AD_W - 5 || y < 5 || y >= AD_H - 5;
             let inner = x < 9 || x >= AD_W - 9 || y < 9 || y >= AD_H - 9;
-            let diag = ((x + y) & 31) < 3;
+            let diag = ((x + y) & 31) < 2;
+            let grime: i64 = (((x * 73 + y * 151) ^ (x * 19)) & 15) - 7;
+            let scan: i64 = if (y & 3) == 0 { -8 } else { 0 };
             if style == 0 {
-                // Blade Runner Electric Cyan & Gold Tech Billboard ("GFORK // Z3 GPU")
-                var r: i64 = 10 + (y * 18) / AD_H;
-                var g: i64 = 24 + (x * 26) / AD_W;
-                var b: i64 = 48 + (y * 36) / AD_H;
-                if diag { r += 10; g += 22; b += 28; }
-                if border { r = 255; g = 188; b = 32; }
-                else if inner { r = 20; g = 235; b = 245; }
+                // Moody Blade Runner 2049 Obsidian & Oxidized Tungsten-Brass Billboard ("GFORK Z3")
+                var r: i64 = 20 + (y * 12) / AD_H + grime + scan;
+                var g: i64 = 28 + (x * 14) / AD_W + grime + scan;
+                var b: i64 = 34 + (y * 18) / AD_H + grime + scan;
+                if diag { r += 8; g += 10; b += 12; }
+                if border { r = 178; g = 132; b = 62; }
+                else if inner { r = 68; g = 118; b = 126; }
                 buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
             } else {
-                // Atomic Heart 2 Soviet-Brass Crimson & Amber Poster ("ATOMIC GFORK")
-                var r: i64 = 68 + (x * 42) / AD_W;
-                var g: i64 = 18 + (y * 20) / AD_H;
-                var b: i64 = 14 + (y * 12) / AD_H;
-                if diag { r += 26; g += 14; b += 6; }
-                if border { r = 255; g = 205; b = 60; }
-                else if inner { r = 240; g = 88; b = 28; }
+                // Atomic Heart 2 Weathered Soviet-Rust & Ochre Industrial Poster ("ATOMIC GFORK")
+                var r: i64 = 58 + (x * 26) / AD_W + grime + scan;
+                var g: i64 = 24 + (y * 14) / AD_H + grime + scan;
+                var b: i64 = 18 + (y * 8) / AD_H + grime + scan;
+                if diag { r += 14; g += 8; b += 4; }
+                if border { r = 188; g = 142; b = 68; }
+                else if inner { r = 138; g = 58; b = 34; }
                 buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
             }
         }
     }
     if style == 0 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 22, 4, "GFORK Z3", 255, 215, 65);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 62, 2, "PTX + SPIRV GPU", 75, 250, 245);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 88, 2, "130 FPS 0-MALLOC", 240, 245, 255);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 22, 4, "GFORK Z3", 218, 186, 118);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 62, 2, "PTX + SPIRV SFU", 132, 188, 194);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 88, 2, "0-MALLOC GPU", 194, 198, 202);
     } else {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 4, "ATOMIC", 255, 215, 75);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 62, 3, "GFORK #SM", 255, 245, 230);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 94, 2, "TLA+ VERIFIED", 255, 175, 55);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 4, "ATOMIC", 218, 184, 112);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 62, 3, "GFORK #SM", 216, 208, 192);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 94, 2, "TLA+ VERIFIED", 198, 138, 68);
     }
 }
 
@@ -372,65 +374,67 @@ fn fill_video_ad_frame(buf: u8[:], off: i64, vf: i64) {
             let xf = (x as f64) / AD_W;
             let p = off + (y * AD_W + x) * 3;
             let border = x < 5 || x >= AD_W - 5 || y < 5 || y >= AD_H - 5;
-            let wv = sin(xf * 12.0 + phase) * 0.25 + 0.5;
-            let on_wave = abs(yf - wv) < 0.045;
-            let on_sweep = abs(x - sweep_x) < 6;
-            var r: i64 = 16 + ((sin(xf * 4.0 + phase) * 0.5 + 0.5) * 45.0) as! i64;
-            var g: i64 = 18 + ((cos(yf * 5.0 - phase) * 0.5 + 0.5) * 38.0) as! i64;
-            var b: i64 = 48 + ((sin((xf + yf) * 4.0 + phase) * 0.5 + 0.5) * 70.0) as! i64;
-            if on_wave { r = 255; g = 185; b = 40; }
-            if on_sweep { r += 30; g += 85; b += 95; }
-            if border { r = 255; g = 70; b = 155; }
-            // Animated bottom progress bar
+            let wv = sin(xf * 10.0 + phase) * 0.22 + 0.52;
+            let on_wave = abs(yf - wv) < 0.042;
+            let on_sweep = abs(x - sweep_x) < 5;
+            let grime: i64 = (((x * 59 + y * 137) ^ (y * 23)) & 11) - 5;
+            let scan: i64 = if (y & 1) == 0 { 0 } else { -7 };
+            var r: i64 = 20 + ((sin(xf * 3.5 + phase) * 0.5 + 0.5) * 24.0) as! i64 + grime + scan;
+            var g: i64 = 24 + ((cos(yf * 4.5 - phase) * 0.5 + 0.5) * 20.0) as! i64 + grime + scan;
+            var b: i64 = 28 + ((sin((xf + yf) * 3.5 + phase) * 0.5 + 0.5) * 24.0) as! i64 + grime + scan;
+            if on_wave { r = 208; g = 132; b = 46; }
+            if on_sweep { r += 26; g += 36; b += 38; }
+            if border { r = 172; g = 112; b = 48; }
             if y >= AD_H - 15 && y <= AD_H - 9 && x >= 12 && x <= 12 + ((vf + 1) * (AD_W - 24)) / VIDEO_FRAMES {
-                r = 60; g = 250; b = 220;
+                r = 188; g = 138; b = 62;
             }
             buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
         }
     }
     let seg = vf / 4;
     if seg == 0 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "FUTAMURA #RUN", 255, 235, 85);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0-MALLOC ML BAKE", 85, 255, 245);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "FUTAMURA #RUN", 224, 192, 118);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0-MALLOC ML BAKE", 148, 192, 196);
     } else if seg == 1 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 22, 3, "T-MAC INT4", 85, 255, 245);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "BLACK-BOX STREAM", 255, 195, 75);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 22, 3, "T-MAC INT4", 156, 202, 204);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "BLACK-BOX STREAM", 216, 162, 86);
     } else if seg == 2 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "#SM TLA+ OK", 255, 145, 225);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0 B RELEASE COST", 110, 255, 185);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "#SM TLA+ OK", 218, 178, 114);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0 B RELEASE COST", 168, 198, 166);
     } else {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "GFORK ENGINE", 255, 215, 65);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "DUAL-GPU + AVX2", 95, 245, 255);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "GFORK ENGINE", 222, 186, 108);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "DUAL-GPU + AVX2", 152, 196, 202);
     }
-    draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 90, 2, "LIVE VIDEO AD", 255, 95, 165);
+    draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 90, 2, "LIVE VIDEO FEED", 198, 128, 62);
 }
 
 fn fill_bot_ad_frame(buf: u8[:], off: i64, bf: i64) {
-    let pulse: i64 = if (bf & 1) == 0 { 255 } else { 195 };
+    let pulse: i64 = if (bf & 1) == 0 { 196 } else { 154 };
     for y in 0..BOT_AD_H {
         for x in 0..BOT_AD_W {
             let p = off + (y * BOT_AD_W + x) * 3;
             let border = x < 5 || x >= BOT_AD_W - 5 || y < 5 || y >= BOT_AD_H - 5;
-            var r: i64 = 24 + (y * 28) / BOT_AD_H;
-            var g: i64 = 16 + (x * 16) / BOT_AD_W;
-            var b: i64 = 12;
-            if border { r = pulse; g = 185; b = 30; }
+            let grime: i64 = (((x * 47 + y * 97) ^ (x * 13)) & 9) - 4;
+            var r: i64 = 26 + (y * 14) / BOT_AD_H + grime;
+            var g: i64 = 28 + (x * 10) / BOT_AD_W + grime;
+            var b: i64 = 30 + grime;
+            if border { r = pulse; g = 132; b = 52; }
             buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
         }
     }
     let idx = bf / 2;
     if idx == 0 {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "GFORK", 255, 225, 65);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 56, 2, "Z3 OK", 85, 255, 235);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "GFORK", 222, 188, 108);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 56, 2, "Z3 OK", 148, 196, 194);
     } else if idx == 1 {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "0-ALC", 85, 255, 235);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "AVX2+", 255, 215, 75);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "0-ALC", 156, 202, 198);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "AVX2+", 216, 178, 104);
     } else if idx == 2 {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 20, 3, "T-MAC", 255, 195, 55);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "INT4!", 255, 125, 205);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 20, 3, "T-MAC", 218, 168, 86);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "INT4!", 204, 196, 182);
     } else {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 20, 3, "#RUN!", 110, 255, 175);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 56, 2, "GFORK", 255, 225, 65);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 20, 3, "#RUN!", 174, 204, 164);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 56, 2, "GFORK", 222, 188, 108);
     }
 }
 
@@ -657,7 +661,8 @@ fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: b
             let b_i: i64 = p0 & 255;
             let cyan_c = (g_i + b_i) - 2 * r_i;
             let mag_c  = (r_i + b_i) - 2 * g_i;
-            if cyan_c < 22 && mag_c < 22 {
+            // Subtle moody-enamel pre-screen (skips neutral dark concrete/sky; hands nuanced cases to 24-D Futamura MLP!)
+            if cyan_c < 14 && mag_c < 10 {
                 grid_cls[gi] = 0;
             } else {
                 let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[idx])) } else { 0.0 };
@@ -687,7 +692,7 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
     let p0 = raw_fb[pidx];
     let r_i: i64 = (p0 >> 16) & 255; let g_i: i64 = (p0 >> 8) & 255; let b_i: i64 = p0 & 255;
     let carrier = if want_cls == 1 { (g_i + b_i) - 2 * r_i } else { (r_i + b_i) - 2 * g_i };
-    if carrier < 14 { return 3; }
+    if carrier < 8 { return 3; }
     let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[pidx])) } else { 0.0 };
     let feat = p3_feat::extract_pixel_features(raw_fb, w, h, cx, py, td);
     let o_out = P3OccMlp_infer(feat);
@@ -947,7 +952,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         var lut_i8: i8[128] = [0; 128];
         var lut32: u8[256]  = [0; 256];
         var out32: i32[32]  = [0; 32];
-        // Sample ROI center's actual 16-D raw-pixel feature vector -> quantize all 16 features into 8 T-MAC nibble groups!
+        // Sample ROI center's actual 16-D multi-scale feature vector -> quantize across 8 T-MAC nibble groups!
         let mid_x = (x0 + x1) / 2;
         let mid_y = (y0 + y1) / 2;
         let mid_td = if has_prev { abs(p3_feat::px_luma(raw_fb[mid_y * w + mid_x]) - p3_feat::px_luma(st.prev_fb[mid_y * w + mid_x])) } else { 0.0 };
@@ -1080,10 +1085,11 @@ fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const
                          stacked_out: u32[:]) {
     let sh = h * 2 + 4; // 4-px bright electric cyan separator bar between Top & Bottom!
     if stacked_out.len < w * sh { return; }
+    // Moody slate-amber separator bar (zero acid cyan!)
     copy_from<u32>(stacked_out[0..(w * h)], raw_fb[0..(w * h)]);
     for y in h..(h + 4) {
         let row = y * w;
-        for x in 0..w { stacked_out[row + x] = 0xFF20F0E8; }
+        for x in 0..w { stacked_out[row + x] = 0xFFB8843A; }
     }
     copy_from<u32>(stacked_out[((h + 4) * w)..(sh * w)], p3_fb[0..(w * h)]);
 
@@ -1095,35 +1101,35 @@ fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const
             let p1 = stacked_out[r1 + px];
             let p2 = stacked_out[r2 + px];
             stacked_out[r1 + px] = pack_bgra(((p1 >> 16) & 255) >> 2, ((p1 >> 8) & 255) >> 2, (p1 & 255) >> 2);
-            stacked_out[r2 + px] = pack_bgra(((p2 >> 16) & 255) >> 2, ((p2 >> 8) & 255) >> 2, ((p2 & 255) >> 2) + 14);
+            stacked_out[r2 + px] = pack_bgra(((p2 >> 16) & 255) >> 2, ((p2 >> 8) & 255) >> 2, (p2 & 255) >> 2);
         }
     }
     let gms10 = max(0, (gpu_ms * 10.0) as! i64);
     let pms10 = max(0, (tel.pipe_ms * 10.0) as! i64);
-    let top_hdr = str("RAW STREAM | SECTOR-09 Q3 ARENA | F", fi, " | GPU ", gms10 / 10, ".", gms10 % 10, "MS | BOTS + CCTV + MIRRORS");
+    let top_hdr = str("RAW STREAM | SECTOR-09 Q3 ARENA | F", fi, " | GPU ", gms10 / 10, ".", gms10 % 10, "MS | HUD + DESTRUCTION");
     let bot_hdr = str("GFORK BLACK-BOX P3 | ", pms10 / 10, ".", pms10 % 10, "MS CPU | ",
-                      tel.static_slots, " STATIC + ", tel.bot_slots, " BOT ADS | VIDEO | 0MB DGPU");
-    draw_text_bgra(stacked_out, w, sh, 10, 6, 2, top_hdr[..], 0xFFF2F6FF);
-    draw_text_bgra(stacked_out, w, sh, 10, h + 10, 2, bot_hdr[..], 0xFF45FFF0);
+                      tel.static_slots, " STATIC + ", tel.bot_slots, " BOT ADS | 0MB DGPU");
+    draw_text_bgra(stacked_out, w, sh, 10, 6, 2, top_hdr[..], 0xFFE4DDD0);
+    draw_text_bgra(stacked_out, w, sh, 10, h + 10, 2, bot_hdr[..], 0xFFE6BE78);
 
-    // Crisp bottom-left Occlusion & Surface Matte Inset on Panel 2 (`160x90`, cyan=static, gold=bot-back, green=FG protected!)
-    let iw: i64 = 160; let ih: i64 = 90;
-    let ix0: i64 = 12; let iy0: i64 = sh - ih - 12;
+    // Crisp bottom-right Occlusion & Surface Matte Inset on Panel 2 (keeps lower-left tactical HUD 100% unobstructed!)
+    let iw: i64 = 148; let ih: i64 = 84;
+    let ix0: i64 = w - iw - 12; let iy0: i64 = h + 30;
     for iy in 0..ih {
         let sy = (iy * h) / ih;
         for ix in 0..iw {
             let sx = (ix * w) / iw;
             let dst_i = (iy0 + iy) * w + (ix0 + ix);
             if ix < 2 || iy < 2 || ix >= iw - 2 || iy >= ih - 2 {
-                stacked_out[dst_i] = 0xFFFFC838;
+                stacked_out[dst_i] = 0xFFB8843A;
             } else {
                 let mv = matte[sy * w + sx];
-                if mv == 1 { stacked_out[dst_i] = 0xFF30E8FF; }      // Static billboard replaced
-                else if mv == 2 { stacked_out[dst_i] = 0xFFFF65E0; } // Moving bot-back ad replaced!
-                else if mv == 3 { stacked_out[dst_i] = 0xFF45FF78; } // Foreground occluder protected!
-                else { stacked_out[dst_i] = 0xFF121A2C; }
+                if mv == 1 { stacked_out[dst_i] = 0xFF56A8B2; }      // Static banner replaced
+                else if mv == 2 { stacked_out[dst_i] = 0xFFC47A58; } // Moving bot-back ad replaced!
+                else if mv == 3 { stacked_out[dst_i] = 0xFF68A872; } // FG occluder / crater / HUD excluded!
+                else { stacked_out[dst_i] = 0xFF10141A; }
             }
         }
     }
-    draw_text_bgra(stacked_out, w, sh, ix0 + 6, iy0 + 6, 1, "BLIND ML MATTE", 0xFFFFF0A0);
+    draw_text_bgra(stacked_out, w, sh, ix0 + 6, iy0 + 6, 1, "BLIND ML MATTE", 0xFFE6BE78);
 }

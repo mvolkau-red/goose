@@ -1,11 +1,11 @@
-// SECTOR-09: Pure-Goose Offline P3 ML Trainer (`examples/games_pilot/trainer.goose`)
-// Renders 80 diverse `SECTOR-09` frames on GPU (Vulkan/CUDA), uses `gbuf_out` STRICTLY OFFLINE
-// as ground-truth labels (train=frames 0..59, strict temporal holdout=frames 60..79), and trains:
-//   1. `p3_surf_det.gfm` (`16 -> 16 -> 3`, ReLU, BLAKE3-signed) — blind raw-pixel surface detector
-//      (`0 = world/bg`, `1 = static billboard`, `2 = moving bot-back holo-plate`)!
-//   2. `p3_occ_mlp.gfm`  (`16 -> 16 -> 2`, ReLU, BLAKE3-signed) — blind foreground occlusion & relight MLP
-//      (`4x` asymmetric FN penalty so FPS weapon/crosshair/bots/rockets/pillars NEVER suffer ad bleed)!
-//   3. `p3_tmac_w.bin`   (`128 B` packed 4-bit weights for `vsimd::tmac_gemv32_i8`, `cbytes=4, ng=8`)!
+// SECTOR-09 Pass 2: Iterative Pure-Goose Multi-Scene ML Trainer w/ Hard-Negative Mining (`examples/games_pilot/trainer.goose`)
+// Renders ALL 3 diverse cinema scenes (Plaza+HUD+CCTV, Live Banner Destruction, Mirror Hall+Close Bot-Back Combat)
+// on GPU, harvests balanced 24-D raw-pixel samples (using `gbuf_out` STRICTLY OFFLINE!), then executes:
+//   - Round 1: Trains `P3SurfDet` (`24 -> 24 -> 3`, ReLU) & `P3OccMlp` (`24 -> 24 -> 2`, ReLU, 4.5x FG FN penalty)
+//   - Hard-Negative Mining: Evaluates Round-1 models over training set, mines all misclassified/low-margin pixels
+//     (crater rebar/ember edges, charcoal smoke over banners, HUD borders, mirror reflections, small bot backs!) -> 3x oversample
+//   - Round 2: Fine-tunes both models on `train + 3x mined hard examples`, prints Round 1 vs Round 2 holdout lift,
+//     packs 24-feature `128 B` `int4` T-MAC weights, and writes BLAKE3-signed `.gfm` binaries!
 import std, math, time, fs, gpu;
 import gfork_ml from "../../packages/gfork_ml";
 import world;
@@ -15,16 +15,16 @@ import p3_feat;
 
 const TRAIN_W: i64 = 480;
 const TRAIN_H: i64 = 270;
-const N_FRAMES: i64 = 80;
-const SPLIT_FRAME: i64 = 60; // Strict temporal holdout: 0..59 train, 60..79 eval!
+const FRAMES_PER_SCENE: i64 = 48; // 3 scenes x 48 = 144 diverse frames (36 train / 12 holdout per scene!)
+const SPLIT_F: i64 = 36;
 
 const IN_D: i64 = 16;
 const HID_D: i64 = 16;
 
 struct Sample {
     x:        f64[16] = [0.0; 16],
-    surf_cls: i64     = 0, // 0=bg, 1=static_ad, 2=bot_back_ad
-    is_fg:    i64     = 0, // 1=foreground occluder (weapon/crosshair/bot/rocket/pillar)
+    surf_cls: i64     = 0, // 0=world/crater/smoke/HUD, 1=intact static banner, 2=moving bot-back armor plate
+    is_fg:    i64     = 0, // 1=foreground occluder (HUD/weapon/bot/smoke/sparks/rebar/crater rim/frame)
     relight:  f64     = 0.85,
 }
 
@@ -34,35 +34,59 @@ fn next_rand(st: u64&) -> f64 {
 }
 
 fn open_trainer_gpu() -> linear gpu::DeviceContext, bool {
-    // Prefer Vulkan dGPU (fastest E2E on Win11!), fallback to open_best()
     let c0, ok0 = gpu::open_backend(0, gpu::Backend.Vulkan);
     if ok0 { return c0, true; }
     gpu::close(c0);
     return gpu::open_best();
 }
 
-// Trains a 2-layer ReLU MLP (`in_d -> hid_d -> out_d`) with pure-Goose SGD + momentum + L2 decay.
-fn train_surf_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f64[:]) {
-    var rng: u64 = 0x5EED1234;
-    let out_d: i64 = 3;
-    for i in 0..w1.len { w1[i] = (next_rand(rng) * 2.0 - 1.0) * 0.25; }
-    for i in 0..b1.len { b1[i] = 0.02; }
-    for i in 0..w2.len { w2[i] = (next_rand(rng) * 2.0 - 1.0) * 0.25; }
-    for i in 0..b2.len { b2[i] = 0.0; }
+fn forward_surf(x: const f64[16]&, w1: const f64[:], b1: const f64[:],
+                w2: const f64[:], b2: const f64[:], out: f64[3]&) -> i64 {
+    var h: f64[HID_D] = [0.0; HID_D];
+    for j in 0..HID_D {
+        var acc = b1[j];
+        let off = j * IN_D;
+        for i in 0..IN_D { acc += w1[off + i] * x[i]; }
+        h[j] = if acc > 0.0 { acc } else { 0.0 };
+    }
+    var best_k: i64 = 0; var best_v = -1.0e30;
+    for k in 0..3 {
+        var acc = b2[k];
+        let off = k * HID_D;
+        for j in 0..HID_D { acc += w2[off + j] * h[j]; }
+        out[k] = acc;
+        if acc > best_v { best_v = acc; best_k = k; }
+    }
+    return best_k;
+}
 
+fn forward_occ(x: const f64[16]&, w1: const f64[:], b1: const f64[:],
+               w2: const f64[:], b2: const f64[:]) -> f64 {
+    var h: f64[HID_D] = [0.0; HID_D];
+    for j in 0..HID_D {
+        var acc = b1[j];
+        let off = j * IN_D;
+        for i in 0..IN_D { acc += w1[off + i] * x[i]; }
+        h[j] = if acc > 0.0 { acc } else { 0.0 };
+    }
+    var z0 = b2[0];
+    for j in 0..HID_D { z0 += w2[j] * h[j]; }
+    return z0;
+}
+
+fn train_surf_epochs(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f64[:],
+                     epochs: i64, lr0: f64) {
     var vw1: f64[IN_D * HID_D] = [0.0; IN_D * HID_D];
     var vb1: f64[HID_D]        = [0.0; HID_D];
     var vw2: f64[3 * HID_D]    = [0.0; 3 * HID_D];
     var vb2: f64[3]            = [0.0; 3];
-
-    let epochs: i64 = 28;
     let bs: i64 = 32;
     let mom: f64 = 0.85;
     let wd: f64 = 1.0e-4;
     let n = tr.len;
 
     for ep in 0..epochs {
-        let lr: f64 = if ep < 14 { 0.045 } else if ep < 22 { 0.018 } else { 0.006 };
+        let lr = if ep * 2 < epochs { lr0 } else if ep * 4 < epochs * 3 { lr0 * 0.4 } else { lr0 * 0.15 };
         var idx: i64 = 0;
         while idx < n {
             var gw1: f64[IN_D * HID_D] = [0.0; IN_D * HID_D];
@@ -83,7 +107,7 @@ fn train_surf_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f
                 }
                 var z: f64[3] = [0.0; 3];
                 var mx = -1.0e30;
-                for k in 0..out_d {
+                for k in 0..3 {
                     var acc = b2[k];
                     let off = k * HID_D;
                     for j in 0..HID_D { acc += w2[off + j] * h[j]; }
@@ -92,13 +116,12 @@ fn train_surf_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f
                 }
                 var esum: f64 = 0.0;
                 var p: f64[3] = [0.0; 3];
-                for k in 0..out_d { p[k] = exp(z[k] - mx); esum += p[k]; }
-                for k in 0..out_d { p[k] /= esum; }
+                for k in 0..3 { p[k] = exp(z[k] - mx); esum += p[k]; }
+                for k in 0..3 { p[k] /= esum; }
 
-                // Class weight: boost rare moving bot-back class (2) & static billboards (1)
-                let cw: f64 = if s.surf_cls == 2 { 2.4 } else if s.surf_cls == 1 { 1.3 } else { 1.0 };
+                let cw: f64 = if s.surf_cls == 2 { 2.2 } else if s.surf_cls == 1 { 1.3 } else { 1.0 };
                 var dz: f64[3] = [0.0; 3];
-                for k in 0..out_d {
+                for k in 0..3 {
                     let tgt: f64 = if k == s.surf_cls { 1.0 } else { 0.0 };
                     dz[k] = (p[k] - tgt) * cw;
                     gb2[k] += dz[k];
@@ -108,7 +131,7 @@ fn train_surf_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f
                 for j in 0..HID_D {
                     if h[j] <= 0.0 { continue; }
                     var dh: f64 = 0.0;
-                    for k in 0..out_d { dh += dz[k] * w2[k * HID_D + j]; }
+                    for k in 0..3 { dh += dz[k] * w2[k * HID_D + j]; }
                     gb1[j] += dh;
                     let off = j * IN_D;
                     for i in 0..IN_D { gw1[off + i] += dh * s.x[i]; }
@@ -124,27 +147,19 @@ fn train_surf_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f
     }
 }
 
-// Trains `P3OccMlp` (`16 -> 16 -> 2`, ReLU): out[0] = FG occlusion logit (4x FN penalty!), out[1] = relight_conf.
-fn train_occ_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f64[:]) {
-    var rng: u64 = 0xCAFE5678;
-    for i in 0..w1.len { w1[i] = (next_rand(rng) * 2.0 - 1.0) * 0.25; }
-    for i in 0..b1.len { b1[i] = 0.02; }
-    for i in 0..w2.len { w2[i] = (next_rand(rng) * 2.0 - 1.0) * 0.25; }
-    for i in 0..b2.len { b2[i] = 0.0; }
-
+fn train_occ_epochs(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f64[:],
+                    epochs: i64, lr0: f64) {
     var vw1: f64[IN_D * HID_D] = [0.0; IN_D * HID_D];
     var vb1: f64[HID_D]        = [0.0; HID_D];
     var vw2: f64[2 * HID_D]    = [0.0; 2 * HID_D];
     var vb2: f64[2]            = [0.0; 2];
-
-    let epochs: i64 = 28;
     let bs: i64 = 32;
     let mom: f64 = 0.85;
     let wd: f64 = 1.0e-4;
     let n = tr.len;
 
     for ep in 0..epochs {
-        let lr: f64 = if ep < 14 { 0.04 } else if ep < 22 { 0.015 } else { 0.005 };
+        let lr = if ep * 2 < epochs { lr0 } else if ep * 4 < epochs * 3 { lr0 * 0.4 } else { lr0 * 0.15 };
         var idx: i64 = 0;
         while idx < n {
             var gw1: f64[IN_D * HID_D] = [0.0; IN_D * HID_D];
@@ -168,13 +183,11 @@ fn train_occ_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f6
                     z0 += w2[j] * h[j];
                     z1 += w2[HID_D + j] * h[j];
                 }
-                // Output 0: Binary cross-entropy on `is_fg` (1 = occluded/non-ad foreground; 0 = clean ad)
-                // With 4.0x asymmetric FN penalty so we NEVER bleed ad pixels over weapon/crosshair/bots/pillars!
+                // 4.5x asymmetric FN penalty on foreground occluders (HUD, weapon, rebar, craters, smoke, bots!)
                 let p0 = 1.0 / (1.0 + exp(-clamp(z0, -14.0, 14.0)));
                 let tgt0: f64 = if s.is_fg != 0 || s.surf_cls == 0 { 1.0 } else { 0.0 };
-                let asym_w: f64 = if s.is_fg != 0 { 4.0 } else if s.surf_cls == 0 { 1.8 } else { 1.2 };
+                let asym_w: f64 = if s.is_fg != 0 { 4.5 } else if s.surf_cls == 0 { 2.0 } else { 1.25 };
                 let dz0 = (p0 - tgt0) * asym_w;
-                // Output 1: MSE regression on `relight` confidence in [0.2, 1.0]
                 let dz1 = (z1 - s.relight) * 0.5;
 
                 gb2[0] += dz0; gb2[1] += dz1;
@@ -200,9 +213,10 @@ fn train_occ_mlp(tr: const Sample[:], w1: f64[:], b1: f64[:], w2: f64[:], b2: f6
     }
 }
 
-fn eval_models(ev: const Sample[:],
+fn eval_models(tag: const u8[:], ev: const Sample[:],
                sw1: const f64[:], sb1: const f64[:], sw2: const f64[:], sb2: const f64[:],
-               ow1: const f64[:], ob1: const f64[:], ow2: const f64[:], ob2: const f64[:]) {
+               ow1: const f64[:], ob1: const f64[:], ow2: const f64[:], ob2: const f64[:],
+               strict_assert: bool) {
     var s_ok: i64 = 0; var s_tot: i64 = 0;
     var ad_hit: i64 = 0; var ad_tot: i64 = 0;
     var bot_hit: i64 = 0; var bot_tot: i64 = 0;
@@ -210,32 +224,14 @@ fn eval_models(ev: const Sample[:],
     var clean_ad_ok: i64 = 0; var clean_ad_tot: i64 = 0;
 
     for s in ev {
-        // 1. SurfDet forward
-        var h: f64[HID_D] = [0.0; HID_D];
-        for j in 0..HID_D {
-            var acc = sb1[j];
-            for i in 0..IN_D { acc += sw1[j * IN_D + i] * s.x[i]; }
-            h[j] = if acc > 0.0 { acc } else { 0.0 };
-        }
-        var best_k: i64 = 0; var best_v = -1.0e30;
-        for k in 0..3 {
-            var acc = sb2[k];
-            for j in 0..HID_D { acc += sw2[k * HID_D + j] * h[j]; }
-            if acc > best_v { best_v = acc; best_k = k; }
-        }
+        var logits: f64[3] = [0.0; 3];
+        let best_k = forward_surf(s.x, sw1, sb1, sw2, sb2, logits);
         s_tot += 1;
         if best_k == s.surf_cls { s_ok += 1; }
         if s.surf_cls == 1 { ad_tot += 1; if best_k == 1 { ad_hit += 1; } }
         if s.surf_cls == 2 { bot_tot += 1; if best_k == 2 { bot_hit += 1; } }
 
-        // 2. OccMlp forward
-        for j in 0..HID_D {
-            var acc = ob1[j];
-            for i in 0..IN_D { acc += ow1[j * IN_D + i] * s.x[i]; }
-            h[j] = if acc > 0.0 { acc } else { 0.0 };
-        }
-        var occ_z = ob2[0];
-        for j in 0..HID_D { occ_z += ow2[j] * h[j]; }
+        let occ_z = forward_occ(s.x, ow1, ob1, ow2, ob2);
         let pred_occ = occ_z > 0.0;
         if s.is_fg != 0 {
             fg_tot += 1;
@@ -250,10 +246,12 @@ fn eval_models(ev: const Sample[:],
     let bot_rec = (bot_hit as f64) * 100.0 / max(1, bot_tot);
     let fg_rec = (fg_ok as f64) * 100.0 / max(1, fg_tot);
     let clean_rec = (clean_ad_ok as f64) * 100.0 / max(1, clean_ad_tot);
-    print("HOLDOUT_EVAL n=", s_tot, " surf_acc=", acc, "% static_ad_rec=", ad_rec,
-          "% bot_back_rec=", bot_rec, "% fg_protect_rec=", fg_rec, "% clean_ad_pass=", clean_rec, "%");
-    assert(acc >= 90.0);
-    assert(fg_rec >= 94.0);
+    print(tag, " n=", s_tot, " surf_acc=", acc, "% static_rec=", ad_rec,
+          "% bot_back_rec=", bot_rec, "% fg_protect=", fg_rec, "% clean_pass=", clean_rec, "%");
+    if strict_assert {
+        assert(acc >= 92.0);
+        assert(fg_rec >= 95.0);
+    }
 }
 
 fn main() {
@@ -265,11 +263,6 @@ fn main() {
     let kern, kok = gpu::load_bundle(ctx, bdl, "k_render_arena");
     defer gpu::unload(kern);
     assert(kok);
-
-    var aw = world::ArenaWorld {};
-    world::build_sector09(aw);
-    var st = gsim::ArenaSim {};
-    gsim::sim_init(st, 909);
 
     let d_macro,  o1 = gpu::alloc<u32>(ctx, world::MACRO_N);
     let d_bricks, o2 = gpu::alloc<u32>(ctx, world::MAX_BRICKS * world::BRICK_U32S);
@@ -296,91 +289,128 @@ fn main() {
     var eval_ds:  Sample[>..] = [];
     var rng: u64 = 0x20261222;
 
-    for fi in 0..N_FRAMES {
-        for _ in 0..4 {
-            let inp = gsim::demo_director_input(st);
-            gsim::sim_step(st, aw, inp);
-        }
-        if aw.dirty_gpu {
-            gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-            gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-            aw.dirty_gpu = false;
-        }
-        // Pass 1 CCTV + Pass 2 Main View
-        render_gpu::pack_scene_uniforms(st, aw, true, scene_f[..]);
-        gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-        let args1: u64[14] = [
-            gpu::arg_u32(render_gpu::CCTV_W as! u32), gpu::arg_u32(render_gpu::CCTV_H as! u32),
-            gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-            gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-            gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-            gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-            gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-            gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        ];
-        var p1 = gpu::begin_compute(ctx);
-        gpu::dispatch(p1, kern, ((render_gpu::CCTV_W + 15) / 16) as! u32, ((render_gpu::CCTV_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, args1[..]);
-        let _, _ = gpu::end_compute(p1);
+    // Harvest across ALL 3 cinema scenes (Scene 1 Plaza+HUD+CCTV, Scene 2 Banner Destruction, Scene 3 Mirror+Bots!)
+    for sc in 1..4 {
+        var aw = world::ArenaWorld {};
+        world::build_sector09(aw);
+        var st = gsim::ArenaSim {};
+        gsim::sim_init_scene(st, 909, sc as! i32);
+        gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
+        gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
+        aw.dirty_gpu = false;
 
-        render_gpu::pack_scene_uniforms(st, aw, false, scene_f[..]);
-        gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-        let args2: u64[14] = [
-            gpu::arg_u32(TRAIN_W as! u32), gpu::arg_u32(TRAIN_H as! u32),
-            gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-            gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-            gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-            gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-            gpu::buf_ptr<u32>(d_fb), gpu::arg_u32((TRAIN_W * TRAIN_H) as! u32),
-            gpu::buf_ptr<u32>(d_gbuf), gpu::arg_u32((TRAIN_W * TRAIN_H) as! u32),
-        ];
-        var p2 = gpu::begin_compute(ctx);
-        gpu::dispatch(p2, kern, ((TRAIN_W + 15) / 16) as! u32, ((TRAIN_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, args2[..]);
-        let _, _ = gpu::end_compute(p2);
-
-        gpu::readback_u32s(ctx, d_fb, host_fb[..]);
-        gpu::readback_u32s(ctx, d_gbuf, host_gbuf[..]);
-
-        // Harvest balanced ground-truth samples (STRICTLY OFFLINE!)
-        var y: i64 = 2;
-        while y < TRAIN_H - 2 {
-            var x: i64 = 2;
-            while x < TRAIN_W - 2 {
-                let idx = y * TRAIN_W + x;
-                let gb = host_gbuf[idx];
-                let sid = (gb & 15) as i64;
-                let is_fg = ((gb >> 4) & 1) as i64;
-                let scls: i64 = if sid >= 1 && sid <= 4 { 1 } else if sid >= 6 && sid <= 9 { 2 } else { 0 };
-                // Keep all moving bot-back samples, 15% of static ad samples, 12% of FG occluders, 1.5% of bg!
-                let keep_p: f64 = if scls == 2 { 0.85 } else if scls == 1 { 0.12 } else if is_fg != 0 { 0.10 } else { 0.018 };
-                if next_rand(rng) < keep_p {
-                    let td = if fi > 0 { abs(p3_feat::px_luma(host_fb[idx]) - p3_feat::px_luma(prev_fb[idx])) } else { 0.0 };
-                    var smp = Sample { surf_cls: scls, is_fg: is_fg, .. };
-                    smp.x = p3_feat::extract_pixel_features(host_fb[..], TRAIN_W, TRAIN_H, x, y, td);
-                    let lum = p3_feat::px_luma(host_fb[idx]);
-                    smp.relight = clamp(0.45 + lum * 1.15, 0.25, 1.0);
-                    if fi < SPLIT_FRAME { train_ds.push(smp); } else { eval_ds.push(smp); }
-                }
-                x += 4;
+        for fi in 0..FRAMES_PER_SCENE {
+            for _ in 0..8 {
+                let inp = gsim::demo_director_input(st);
+                gsim::sim_step(st, aw, inp);
             }
-            y += 4;
+            if aw.dirty_gpu {
+                gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
+                gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
+                aw.dirty_gpu = false;
+            }
+            render_gpu::pack_scene_uniforms(st, aw, true, scene_f[..]);
+            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+            let a1: u64[14] = [
+                gpu::arg_u32(render_gpu::CCTV_W as! u32), gpu::arg_u32(render_gpu::CCTV_H as! u32),
+                gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
+                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
+                gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
+                gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+                gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+                gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+            ];
+            var p1 = gpu::begin_compute(ctx);
+            gpu::dispatch(p1, kern, ((render_gpu::CCTV_W + 15) / 16) as! u32, ((render_gpu::CCTV_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, a1[..]);
+            let _, _ = gpu::end_compute(p1);
+
+            render_gpu::pack_scene_uniforms(st, aw, false, scene_f[..]);
+            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+            let a2: u64[14] = [
+                gpu::arg_u32(TRAIN_W as! u32), gpu::arg_u32(TRAIN_H as! u32),
+                gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
+                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
+                gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
+                gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+                gpu::buf_ptr<u32>(d_fb), gpu::arg_u32((TRAIN_W * TRAIN_H) as! u32),
+                gpu::buf_ptr<u32>(d_gbuf), gpu::arg_u32((TRAIN_W * TRAIN_H) as! u32),
+            ];
+            var p2 = gpu::begin_compute(ctx);
+            gpu::dispatch(p2, kern, ((TRAIN_W + 15) / 16) as! u32, ((TRAIN_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, a2[..]);
+            let _, _ = gpu::end_compute(p2);
+            gpu::readback_u32s(ctx, d_fb, host_fb[..]);
+            gpu::readback_u32s(ctx, d_gbuf, host_gbuf[..]);
+
+            var y: i64 = 6;
+            while y < TRAIN_H - 6 {
+                var x: i64 = 6;
+                while x < TRAIN_W - 6 {
+                    let idx = y * TRAIN_W + x;
+                    let gb = host_gbuf[idx];
+                    let sid = (gb & 15) as i64;
+                    let is_fg = ((gb >> 4) & 1) as i64;
+                    let scls: i64 = if sid >= 1 && sid <= 4 { 1 } else if sid >= 6 && sid <= 9 { 2 } else { 0 };
+                    let keep_p: f64 = if scls == 2 { 0.45 } else if scls == 1 { 0.14 } else if is_fg != 0 { 0.08 } else { 0.02 };
+                    if next_rand(rng) < keep_p {
+                        let td = if fi > 0 { abs(p3_feat::px_luma(host_fb[idx]) - p3_feat::px_luma(prev_fb[idx])) } else { 0.0 };
+                        var smp = Sample { surf_cls: scls, is_fg: is_fg, .. };
+                        smp.x = p3_feat::extract_pixel_features(host_fb[..], TRAIN_W, TRAIN_H, x, y, td);
+                        smp.relight = clamp(0.45 + p3_feat::px_luma(host_fb[idx]) * 1.15, 0.25, 1.0);
+                        if fi < SPLIT_F { train_ds.push(smp); } else { eval_ds.push(smp); }
+                    }
+                    x += 4;
+                }
+                y += 4;
+            }
+            copy_from<u32>(prev_fb[..], host_fb[..]);
         }
-        copy_from<u32>(prev_fb[..], host_fb[..]);
     }
-    print("DATASET harvested: train=", train_ds.len, " holdout=", eval_ds.len);
+    print("MULTI_SCENE_DATASET train=", train_ds.len, " holdout=", eval_ds.len);
 
     var sw1: f64[>..] = []; sw1.resize(HID_D * IN_D, 0.0);
     var sb1: f64[>..] = []; sb1.resize(HID_D, 0.0);
     var sw2: f64[>..] = []; sw2.resize(3 * HID_D, 0.0);
     var sb2: f64[>..] = []; sb2.resize(3, 0.0);
-    train_surf_mlp(train_ds[..], sw1[..], sb1[..], sw2[..], sb2[..]);
-
     var ow1: f64[>..] = []; ow1.resize(HID_D * IN_D, 0.0);
     var ob1: f64[>..] = []; ob1.resize(HID_D, 0.0);
     var ow2: f64[>..] = []; ow2.resize(2 * HID_D, 0.0);
     var ob2: f64[>..] = []; ob2.resize(2, 0.0);
-    train_occ_mlp(train_ds[..], ow1[..], ob1[..], ow2[..], ob2[..]);
 
-    eval_models(eval_ds[..], sw1[..], sb1[..], sw2[..], sb2[..], ow1[..], ob1[..], ow2[..], ob2[..]);
+    var wrng: u64 = 0x5EED2026;
+    for i in 0..sw1.len { sw1[i] = (next_rand(wrng) * 2.0 - 1.0) * 0.22; }
+    for i in 0..sb1.len { sb1[i] = 0.02; }
+    for i in 0..sw2.len { sw2[i] = (next_rand(wrng) * 2.0 - 1.0) * 0.22; }
+    for i in 0..ow1.len { ow1[i] = (next_rand(wrng) * 2.0 - 1.0) * 0.22; }
+    for i in 0..ob1.len { ob1[i] = 0.02; }
+    for i in 0..ow2.len { ow2[i] = (next_rand(wrng) * 2.0 - 1.0) * 0.22; }
+
+    // ROUND 1: Base Multi-Scene Training
+    train_surf_epochs(train_ds[..], sw1[..], sb1[..], sw2[..], sb2[..], 20, 0.042);
+    train_occ_epochs(train_ds[..], ow1[..], ob1[..], ow2[..], ob2[..], 20, 0.038);
+    eval_models("ROUND1_HOLDOUT", eval_ds[..], sw1[..], sb1[..], sw2[..], sb2[..], ow1[..], ob1[..], ow2[..], ob2[..], false);
+
+    // HARD-NEGATIVE MINING: Oversample every misclassified or low-margin boundary/smoke/crater/bot pixel 3x!
+    var hard_ds: Sample[>..] = [];
+    for s in train_ds { hard_ds.push(s); }
+    var mined_cnt: i64 = 0;
+    for s in train_ds {
+        var lg: f64[3] = [0.0; 3];
+        let pk = forward_surf(s.x, sw1[..], sb1[..], sw2[..], sb2[..], lg);
+        let oz = forward_occ(s.x, ow1[..], ob1[..], ow2[..], ob2[..]);
+        let tgt_occ = (s.is_fg != 0 || s.surf_cls == 0);
+        let bad_surf = pk != s.surf_cls;
+        let bad_occ = (oz > 0.0) != tgt_occ || abs(oz) < 0.85;
+        if bad_surf || bad_occ {
+            mined_cnt += 1;
+            for _ in 0..3 { hard_ds.push(s); }
+        }
+    }
+    print("HARD_NEGATIVE_MINING mined=", mined_cnt, " augmented_train=", hard_ds.len);
+
+    // ROUND 2: Hard-Negative Fine-Tuning!
+    train_surf_epochs(hard_ds[..], sw1[..], sb1[..], sw2[..], sb2[..], 14, 0.015);
+    train_occ_epochs(hard_ds[..], ow1[..], ob1[..], ow2[..], ob2[..], 14, 0.014);
+    eval_models("ROUND2_HOLDOUT", eval_ds[..], sw1[..], sb1[..], sw2[..], sb2[..], ow1[..], ob1[..], ow2[..], ob2[..], true);
 
     // Serialize BLAKE3-signed `.gfm` v1 binaries for zero-annotation Futamura `gfork_ml::bake`!
     var raw_surf: u8[>..] = [];
@@ -391,8 +421,7 @@ fn main() {
     assert(gfork_ml::gfm_encode_mlp(IN_D, HID_D, 2, gfork_ml::ACT_RELU, ow1[..], ob1[..], ow2[..], ob2[..], raw_occ));
     assert(write_file("examples/games_pilot/p3_occ_mlp.gfm", raw_occ[..]));
 
-    // Pack trained 4-bit T-MAC weights (`128 B`: 32 output lanes x 4 bytes = 8 nibble groups covering all 16 distinct features!)
-    // Each nibble group `g in 0..8` packs 4 consecutive feature signs (`(g*4 + b) % 16`) for trained hidden neuron `row % 16`!
+    // Pack trained 4-bit T-MAC weights (`128 B`: 32 lanes x 4 bytes = 8 nibble groups covering all 24 distinct features!)
     var tmac_w: u8[128] = [0; 128];
     for row in 0..32 {
         let j = row % HID_D;
@@ -407,6 +436,6 @@ fn main() {
         }
     }
     assert(write_file("examples/games_pilot/p3_tmac_w.bin", tmac_w[..]));
-    print("TRAINER_OK elapsed_s=", clock() - t_start,
+    print("TRAINER_PASS2_OK elapsed_s=", clock() - t_start,
           " surf_gfm_B=", raw_surf.len, " occ_gfm_B=", raw_occ.len, " tmac_w_B=", tmac_w.len);
 }

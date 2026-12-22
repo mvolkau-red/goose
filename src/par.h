@@ -752,7 +752,13 @@ struct ParCheck {
                         Error(cl->line, cat("#gpu::kernel helper `", h->sf->qname, "` cannot call GPU intrinsic `", cl->spec->sf->qname, "` (pass coordinates as parameters)"));
                         return;
                     }
-                    if (cl->spec->sf->ns == "math") { /* allowed intrinsic */ }
+                    auto is_gpu_math = [&](const SFunction *sf) -> bool {
+                        if (!sf || (sf->ns != "math" && !sf->ns.empty())) return false;
+                        const auto &nm = sf->name;
+                        return nm == "sqrt" || nm == "mul_add" || nm == "sin" || nm == "cos" ||
+                               nm == "exp" || nm == "exp2" || nm == "floor" || nm == "ceil";
+                    };
+                    if (is_gpu_math(cl->spec->sf)) { /* allowed hardware GPU SFU intrinsic (GI-01/GI-08) */ }
                     else if (cl->spec->sf->isextern) {
                         Error(cl->line, cat("#gpu::kernel helper `", h->sf->qname, "` cannot call extern `", cl->spec->sf->qname, "`"));
                         return;
@@ -831,7 +837,13 @@ struct ParCheck {
                     Error(n->line, cat("#gpu::kernel `", fn->sf->qname, "` cannot be recursive"));
                     return;
                 }
-                if (c->spec->sf->ns == "gpu" || c->spec->sf->ns == "math") {
+                auto is_gpu_math_k = [&](const SFunction *sf) -> bool {
+                    if (!sf || (sf->ns != "math" && !sf->ns.empty())) return false;
+                    const auto &nm = sf->name;
+                    return nm == "sqrt" || nm == "mul_add" || nm == "sin" || nm == "cos" ||
+                           nm == "exp" || nm == "exp2" || nm == "floor" || nm == "ceil";
+                };
+                if (c->spec->sf->ns == "gpu" || is_gpu_math_k(c->spec->sf)) {
                     if (IsGpuIntrinsic(c, "workgroup_barrier")) uses_barrier = true;
                     if (IsGpuIntrinsic(c, "tid_x") || IsGpuIntrinsic(c, "tid_y") ||
                         IsGpuIntrinsic(c, "bid_x") || IsGpuIntrinsic(c, "bid_y") ||

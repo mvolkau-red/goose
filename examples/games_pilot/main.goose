@@ -98,6 +98,7 @@ fn main() {
     var use_cuda = false;
     var use_igpu = false;
     var enable_p3 = true;
+    var scene_id: i32 = 0;
     var rec_dir: u8[>..] = [];
     var rec_stride: i64 = 1;
     let av = args();
@@ -110,7 +111,11 @@ fn main() {
         else if av[ai] == "--vulkan" { use_cuda = false; }
         else if av[ai] == "--igpu" { use_igpu = true; }
         else if av[ai] == "--no-p3" { enable_p3 = false; }
-        else if av[ai] == "--frames" && ai + 1 < av.len {
+        else if av[ai] == "--scene" && ai + 1 < av.len {
+            let v, ok = parse_int(av[ai + 1]);
+            if ok && v >= 0 && v <= 3 { scene_id = v as! i32; }
+            ai += 1;
+        } else if av[ai] == "--frames" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
             if ok && v > 0 && v <= 1200 { n_frames = v; }
             ai += 1;
@@ -144,7 +149,7 @@ fn main() {
     var aw = world::ArenaWorld {};
     world::build_sector09(aw);
     var st = gsim::ArenaSim {};
-    gsim::sim_init(st, 909);
+    gsim::sim_init_scene(st, 909, scene_id);
 
     let ad_bank, ok_bank = p3_ml::build_ad_bank_shared();
     defer shared_release<u8>(ad_bank);
@@ -249,10 +254,10 @@ fn main() {
         let stat_rec = (hit_static_px as f64) * 100.0 / max(1, gt_static_px);
         let bot_rec = (hit_bot_px as f64) * 100.0 / max(1, gt_bot_px);
         let bleed_pct = (bleed_fg_px as f64) * 100.0 / max(1, gt_fg_px);
-        print("SECTOR09_BENCH ", w, "x", h, " frames=", n_frames,
+        print("SECTOR09_BENCH sc=", scene_id, " ", w, "x", h, " frames=", n_frames,
               " gpu_kern_ms=", avg_k, " gpu_e2e_ms=", avg_ge, " p3_cpu_ms=", avg_p3,
               " rockets=", st.total_rockets, " craters=", st.total_craters, " carved_vox=", aw.carved_vox,
-              " rj_count=", st.rj_count, " max_y=", st.max_player_y);
+              " banner_holes=", aw.banner_holes_punched, " rj_count=", st.rj_count, " max_y=", st.max_player_y);
         if enable_p3 {
             print("BLACKBOX_P3_EVAL static_rec=", stat_rec, "% bot_back_rec=", bot_rec,
                   "% fg_bleed=", bleed_pct, "% gt_static_px=", gt_static_px,

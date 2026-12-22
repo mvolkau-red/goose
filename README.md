@@ -21,9 +21,16 @@
 
 ## Live Gfork Flagship Demo: `SECTOR-09` 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
 
-A full playable **Quake 3 Arena-style 3D game** (`64×32×64` destructible voxel brickmap + analytic SDF rotating Atomic Cube & chrome rings + 1-bounce mirrors + live Security Drone CCTV Jumbotron + 4 AI rocket bots with moving back-mounted ad plates) written from scratch in pure Gfork (`#gpu::kernel` `gpu_bundle` running at **102–151 FPS** on Vulkan, plus CUDA & Intel UHD 630 iGPU UMA parity), feeding a **strictly black-box EmbyAd-class P3 ML video-stream engine** (`0` game imports, `0 MiB` dGPU VRAM, **`3.38 ms` @ 540p / `5.06 ms` @ 720p** CPU AVX2, **`0.00016%`** foreground bleed, Futamura-baked `gfork_ml::bake` Stage-2 IBP + `int4` T-MAC + `#sm::machine` `--verdict=full PASS`). See [examples/games_pilot/README.md](examples/games_pilot/README.md) and [docs/games_pilot/RESEARCH_AND_PLAN.md](docs/games_pilot/RESEARCH_AND_PLAN.md).
+A full playable **Quake 3 Arena-style 3D game** (*Atomic Heart 2 "The Cube" × Blade Runner 2049* moody ACES filmic palette: `64×32×64` destructible voxel brickmap + **live 3D parallax blasted rebar banner destruction** + analytic SDF rotating Atomic Cube & chrome rings + 1-bounce mirrors + live Security Drone CCTV Jumbotron + smoked-glass HUD + 5-part brushed-steel rocket launcher + 4 articulated AI rocket bots with tilted back-mounted ad plates) written from scratch in pure Gfork (`#gpu::kernel` `gpu_bundle` with **1-cycle hardware GPU SFU** running at **`3.38–4.43 ms` kernel / `152–200 FPS` E2E @ 540p, `103 FPS` @ 720p** on Vulkan, plus CUDA & Intel UHD 630 iGPU UMA parity), feeding a **strictly black-box EmbyAd-class P3 ML video-stream engine** (`0` game imports, `0 MiB` dGPU VRAM, **`2.50–3.80 ms` @ 540p / `5.23 ms` @ 720p** CPU AVX2, **`0.00000%–0.00212%`** foreground bleed, Futamura-baked `gfork_ml::bake` Stage-2 IBP + Round-2 Hard-Negative Mining + `int4` T-MAC + `#sm::machine` `--verdict=full PASS`). See [examples/games_pilot/README.md](examples/games_pilot/README.md) and [docs/games_pilot/RESEARCH_AND_PLAN.md](docs/games_pilot/RESEARCH_AND_PLAN.md).
 
-![SECTOR-09 Stacked Demo — Top: Raw Livestream 3D Game | Bottom: Gfork Strictly Black-Box P3 Multi-Surface Static + Animated Video + Moving Bot-Back Ads](docs/assets/games_pilot_stacked_demo.webp)
+**Scenery 1 — Moody Plaza, Smoked-Glass HUD, Brushed-Steel Launcher, Live CCTV & Leaping Bot Occlusion:**
+![SECTOR-09 Scene 1 Stacked Demo — Moody Plaza + HUD + Weapon + CCTV + Leaping Bot](docs/assets/games_pilot_scene1_plaza_hud.webp)
+
+**Scenery 2 — Destructible Voxel Pillar Breach & Live Rocket Banner Destruction (3D Rebar Holes Excluded with 0% Bleed!):**
+![SECTOR-09 Scene 2 Stacked Demo — Pillar Breach + Live Banner Destruction](docs/assets/games_pilot_scene2_banner_destruction.webp)
+
+**Scenery 3 — Mirror Hall & Close-Range Articulated Bot-Back Ad Embedding (`78.1%` Moving Bot-Back Recall!):**
+![SECTOR-09 Scene 3 Stacked Demo — Mirror Hall + Close Bot-Back Combat](docs/assets/games_pilot_scene3_mirrors_bot_backs.webp)
 
 A memory-safe systems language with no heap allocator, garbage collector, or
 lifetime annotations. In this repository's benchmarks, Goose runs faster than

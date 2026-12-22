@@ -83,11 +83,23 @@ fn verify_q3_physics() {
     let dig2 = gsim::sim_digest(st2, aw2);
     for i in 0..32 { assert(dig1[i] == dig2[i]); }
     print("GATE_REPLAY_BLAKE3_OK ticks=300");
+
+    // 1D. Scene-2 Live Banner Destruction Gate (rockets breach pillar & punch >= 1 jagged hole through East Billboard!)
+    var aw3 = world::ArenaWorld {};
+    world::build_sector09(aw3);
+    var st3 = gsim::ArenaSim {};
+    gsim::sim_init_scene(st3, 909, 2);
+    for _ in 0..420 {
+        let inp = gsim::demo_director_input(st3);
+        gsim::sim_step(st3, aw3, inp);
+    }
+    print("GATE_BANNER_DESTRUCTION holes=", aw3.banner_holes_punched, " carved_vox=", aw3.carved_vox);
+    assert(aw3.banner_holes_punched >= 1 && aw3.carved_vox > 0);
 }
 
 // 2. Axiom A2 + A4: Futamura Stage-2 IBP Certification + Exhaustive `#sm::machine` Invariant Sweep
 fn verify_axioms_ml_and_sm() {
-    // 2A. Verify Stage-2 Outward-Rounded IBP cards & BLAKE3 digests on both baked `.gfm` models!
+    // 2A. Verify Stage-2 Outward-Rounded IBP cards & BLAKE3 digests on both 16-D multi-scale hard-negative-mined `.gfm` models!
     assert(p3_ml::P3SurfDet_CARD.in_d == 16 && p3_ml::P3SurfDet_CARD.hid_d == 16 && p3_ml::P3SurfDet_CARD.out_d == 3);
     assert(p3_ml::P3OccMlp_CARD.in_d == 16  && p3_ml::P3OccMlp_CARD.hid_d == 16  && p3_ml::P3OccMlp_CARD.out_d == 2);
     assert(p3_ml::P3SurfDet_CARD.blake3_hex.len == 64 && p3_ml::P3OccMlp_CARD.blake3_hex.len == 64);

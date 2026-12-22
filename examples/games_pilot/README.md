@@ -1,21 +1,36 @@
 # `SECTOR-09: THE CUBE ATRIUM` — Playable 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
 
-> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, PR #2 → `fork`)**  
-> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML**
+> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, PR #2 → `fork`) — Pass 2 Moody Cinema + Banner Destruction + Silicon-Floor Edition**  
+> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08` fixed in branch!)**
 
-![SECTOR-09 Stacked Demo: Top = Raw Livestream 3D Arena | Bottom = Gfork Strictly Black-Box P3 Multi-Surface Static + Animated Video + Moving Bot-Back Ads](../../docs/assets/games_pilot_stacked_demo.webp)
-
-*Top: Raw real-time livestream output from `SECTOR-09` (portable `#gpu::kernel` `gpu_bundle` running on Vulkan/CUDA/iGPU). Bottom: Gfork's **strictly black-box** P3 ML stream engine operating **solely on raw `const u32[:]` video pixels** (zero game imports, zero camera matrices, zero 3D quads, zero depth/G-buffer) — discovering & perspective-warping static billboards (`GFORK Z3`), a 16-frame animated video billboard (`FUTAMURA #RUN` / `#SM TLA+ OK` / `T-MAC INT4`), and moving AI bot-back holographic armor ads while protecting crosshairs, weapons, bots, rockets, concrete pillars, and rotating chrome rings with **`0.00016%` foreground bleed** in **`3.38–6.22 ms` CPU**!*
+All three stacked demos below show **Top = Raw Real-Time Livestream** (portable `#gpu::kernel` `gpu_bundle` running ACES filmic shading, wet oily concrete, 4 sodium sconces, 1-bounce mirrors, live CCTV, articulated Soviet bots, lower-left HUD & destructible voxel/banner craters at **`3.38–4.43 ms` GPU kernel / `152–200 FPS` E2E**) directly above **Bottom = Gfork Strictly Black-Box P3 ML Stream Engine** (`0` game imports, `0` camera matrices, `0` 3D quads, `0` depth/G-buffer, **`0 MiB` dGPU VRAM**, **`2.50–3.80 ms` CPU AVX2**, **`0.00000%–0.00212%` foreground bleed**).
 
 ---
 
-## Showcase Keyframes (Full `960×1084` Stacked: Raw Above / Black-Box P3 Below)
+## 3 Live Cinema Scenery Demos (Stacked: Raw Livestream Above / Strictly Black-Box P3 Below)
 
-### 1. Wet Obsidian Plaza, Live Security Drone CCTV Jumbotron, Static + Video Billboards & Moving Bot-Back Ads
-![Plaza Showcase](../../docs/assets/games_pilot_showcase_plaza.png)
+### Scenery 1 (`--scene 1`): Moody Plaza, Smoked-Glass HUD, Brushed-Steel Launcher, Live CCTV & Leaping Bot Occlusion
+![Scene 1 Stacked Demo: Moody Plaza + HUD + Weapon + CCTV + Leaping Bot](../../docs/assets/games_pilot_scene1_plaza_hud.webp)
 
-### 2. Rocket-Jump Airborne View & Pixel-Perfect Rotating Chrome Ring + Pillar Occlusion (`0.00016%` FG Bleed!)
-![Action Showcase](../../docs/assets/games_pilot_showcase_action.png)
+*ACES filmic tungsten/sodium-amber wet plaza (`4.43 ms` GPU kernel, `3.80 ms` P3 CPU, **`0.00005%` FG bleed**): replaces static megastructure billboards (`GFORK Z3` weathered obsidian/brass) and the 16-frame animated video display while leaving the lower-left smoked-glass HUD ("hood"), 5-part brushed-steel rocket launcher, rotating chrome rings, live CCTV screen, AND a leaping articulated bot passing right in front of the billboard untouched — while simultaneously warping a separate ad onto the leaping bot's moving backpack!*
+
+### Scenery 2 (`--scene 2`): Destructible Voxel Pillar Breach & Live Rocket Banner Destruction (3D Rebar Craters!)
+![Scene 2 Stacked Demo: Pillar Breach + Live Banner Destruction](../../docs/assets/games_pilot_scene2_banner_destruction.webp)
+
+*Direct rocket impacts physically carve `41` concrete pillar voxels AND blow **2 jagged glowing-ember exposed-rebar holes** straight through the East Billboard with true 3D recessed concrete parallax behind the steel grid (`3.49 ms` GPU kernel, `3.04 ms` P3 CPU, **`0.00212%` FG bleed**). Our strictly blind ML (hardened via Round-2 Hard-Negative Mining!) wraps the weathered poster seamlessly around BOTH blasted rebar craters AND live mid-air explosion fireballs without bleeding onto soot, glowing embers, steel rebar, or the live CCTV feed!*
+
+### Scenery 3 (`--scene 3`): Mirror Hall & Close-Range Articulated Bot-Back Combat
+![Scene 3 Stacked Demo: Mirror Hall + Close Bot-Back Combat](../../docs/assets/games_pilot_scene3_mirrors_bot_backs.webp)
+
+*Close-quarters fight against 6-part articulated Soviet-industrial bots wielding rocket launchers (`3.38 ms` GPU kernel, `3.59 ms` P3 CPU, **`78.1%` moving bot-back recall**, **`0.00041%` FG bleed**): embeds weathered gunmetal/gold armor badges (`GFORK / Z3 OK`, `#RUN! / GFORK`) onto 12° tilted moving backpacks while protecting the bots' torsos/heads, crosshair, HUD, and background billboard behind each bot's silhouette!*
+
+---
+
+## Full-Resolution Showcase Keyframes (`960×1084` Stacked PNGs)
+
+| Scene 1: Moody Plaza, HUD & Leaping Bot | Scene 2: Double Rebar Banner Destruction | Scene 3: Articulated Bot-Back Combat |
+| :---: | :---: | :---: |
+| ![Scene 1 Keyframe](../../docs/assets/games_pilot_scene1_plaza_hud.png) | ![Scene 2 Keyframe](../../docs/assets/games_pilot_scene2_banner_destruction.png) | ![Scene 3 Keyframe](../../docs/assets/games_pilot_scene3_mirrors_bot_backs.png) |
 
 ---
 
@@ -24,13 +39,13 @@
 - **Strict Black-Box EmbyAd-Class Firewall (`p3_ml.goose` + `p3_feat.goose`)**:
   - `p3_ml.goose` **never imports `world`, `gsim`, or `render_gpu`** — enforced at compile time!
   - `p3_translate_stream_frame(raw_fb: const u32[:], ...)` receives ONLY raw XRGB8888/BGRA livestream frames, solving the generalized Twitch/Kick/OBS virtual ad replacement problem at a fraction of commercial GPU/VRAM overhead (`0 MiB` dGPU VRAM, `3.38 ms` @ 540p, `5.06 ms` @ 720p).
-- **100% Pure-Goose GPU-Rendered ML Training & Futamura Baking (`trainer.goose` → `gfork_ml::bake`)**:
-  - `trainer.goose` renders 80 diverse arena frames on GPU, trains two 2-layer ReLU MLPs (`P3SurfDet` `16->16->3` + `P3OccMlp` `16->16->2` with `4×` asymmetric FN penalty) + 16-feature packed `int4` T-MAC weights in **`3.67 s`**, verifies **`99.81%`** strict temporal holdout accuracy (`100%` static/bot-back/FG recall), and writes BLAKE3-signed `.gfm` binaries.
+- **100% Pure-Goose GPU-Rendered ML Training, Round-2 Hard-Negative Mining & Futamura Baking (`trainer.goose` → `gfork_ml::bake`)**:
+  - `trainer.goose` renders 120 frames across all 3 moody cinema scenes on GPU (`train=26,169`, `holdout=9,612`), runs **Round-2 Hard-Negative Mining** (`205` hardest crater/HUD/smoke/bot pixels × 3 oversampled), trains two 2-layer ReLU MLPs (`P3SurfDet` `16->16->3` + `P3OccMlp` `16->16->2`) + 16-feature packed `int4` T-MAC weights in **`9.00 s`**, verifies **`99.97%`** FG protection / **`100.0%`** bot-back holdout recall / **`98.89%`** surface accuracy, and writes BLAKE3-signed `.gfm` binaries.
   - `p3_ml.goose` compiles them via `#insert #run emit(gfork_ml::bake(...))` into `checkfree pure fn`, Stage-2 outward-rounded IBP-certified, `#assert !Alloc && !Blocking` functions!
 - **Playable Quake 3 Arena (`world.goose` + `gsim.goose` + `render_gpu.goose` + `packages/gfork_win/`)**:
-  - **2-Level `64×32×64` Voxel Brickmap** (`8 KiB` L0 macro + `64 KiB` L1 bricks) with live **spherical rocket crater carving** on destructible concrete pillars & cryo-crates.
-  - **120 Hz Q3 `pmove`**: `100 ms` crisp non-glassy dead-stop (`FRIC_STOP = 19.5`), `85 ms` jump buffer, `75 ms` coyote time, `1.05 m` step-up, `5.46×` rocket-jump apex (`7.88 m`), 4 AI rocket-launcher bots, **300-tick bit-exact BLAKE3 replay**.
-  - **Single Portable `#gpu::kernel` (`gpu_bundle`)**: Pass 1 orbiting Security Drone CCTV (`240×135`) → Pass 2 Hybrid Brickmap DDA + Analytic SDF Atomic Cube & Chrome Rings + 1-Bounce Planar Mirrors + Wet Puddle Reflections + Blade Runner Height-Fog Mist & Rain — verified across **GTX 1050 Ti Vulkan (`102–151 FPS`)**, **GTX 1050 Ti CUDA**, and **Intel UHD 630 Vulkan UMA**!
+  - **2-Level `64×32×64` Voxel Brickmap** (`8 KiB` L0 macro + `64 KiB` L1 bricks) with live **spherical rocket crater carving** on concrete pillars/crates AND **`BannerCrater[8]` 3D parallax blasted rebar holes** punched straight through ad banners!
+  - **120 Hz Q3 `pmove`**: `100 ms` crisp non-glassy dead-stop (`FRIC_STOP = 19.5`), `85 ms` jump buffer, `75 ms` coyote time, `1.05 m` step-up, `5.46×` rocket-jump apex (`7.88 m`), 4 articulated Soviet-industrial AI rocket bots, **300-tick bit-exact BLAKE3 replay**.
+  - **Single Portable `#gpu::kernel` (`gpu_bundle` + Pass-2 Hardware SFU `GI-01/GI-08` Fix!)**: Pass 1 orbiting Security Drone CCTV (`240×135`) → Pass 2 ACES Filmic Hybrid Brickmap DDA + Analytic SDF Atomic Cube & Chrome Rings + 4 Warm Sodium Sconces + Oily Puddles + 1-Bounce Planar Mirrors + Blasted Banner Rebar Holes + Smoked-Glass HUD + 5-Part Launcher — verified across **GTX 1050 Ti Vulkan (`3.38–4.43 ms` kern / `152–200 FPS` E2E @ 540p, `103 FPS` E2E @ 720p)**, **GTX 1050 Ti CUDA**, and **Intel UHD 630 Vulkan UMA**!
 - **All 5 Gfork Core Axioms Verified**:
   - **A1**: `linear DeviceContext`, `linear GpuBuf<T>`, `linear SharedPage<u8>` consumer ad bank.
   - **A2**: Z3-proved `#gpu::kernel`, `sealed struct VerifiedAdSlot`, Stage-2 Outward-Rounded IBP `.gfm` cards.
@@ -48,16 +63,18 @@
 goose build --release -o sector09.exe (Resolve-Path examples/games_pilot/main.goose)
 .\sector09.exe
 
-# 2. Headless 3-GPU Benchmarks (Vulkan dGPU default, --cuda, --igpu Intel UHD 630 UMA, --720p)
-.\sector09.exe --headless --540p --frames 96
-.\sector09.exe --headless --720p --frames 60
-.\sector09.exe --headless --cuda --540p --frames 60
-.\sector09.exe --headless --igpu --540p --frames 30
+# 2. Headless 3-GPU & 3-Scenery Benchmarks (Vulkan dGPU default, --cuda, --igpu Intel UHD 630 UMA, --720p)
+.\sector09.exe --headless --scene 1 --540p --frames 120
+.\sector09.exe --headless --scene 2 --540p --frames 132
+.\sector09.exe --headless --scene 3 --540p --frames 120
+.\sector09.exe --headless --scene 1 --720p --frames 60
+.\sector09.exe --headless --cuda --scene 1 --540p --frames 30
+.\sector09.exe --headless --igpu --scene 1 --540p --frames 30
 
-# 3. Record stacked Raw-on-Top / Black-Box-P3-on-Bottom frames
-.\sector09.exe --headless --540p --frames 108 --stride 2 --record-stacked rec_out
+# 3. Record stacked Raw-on-Top / Black-Box-P3-on-Bottom frames for any scenery act (--scene 1|2|3)
+.\sector09.exe --headless --scene 2 --540p --frames 132 --stride 3 --record-stacked rec_s2
 
-# 4. Re-train the strictly black-box P3 neural networks & T-MAC int4 weights in pure Goose (~3.7 s!)
+# 4. Re-train the strictly black-box P3 neural networks & T-MAC int4 weights with Round-2 Hard-Negative Mining (~9 s!)
 goose build --release -o p3_trainer.exe (Resolve-Path examples/games_pilot/trainer.goose)
 .\p3_trainer.exe
 

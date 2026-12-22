@@ -1,7 +1,7 @@
 # Gfork Games Pilot — Issues Found in Gfork (Fixed vs Deferred to Main Agent)
 
 > **Purpose**: Clean, actionable engineering log of every compiler, GPU codegen, stdlib, ML, or tooling bug/gap discovered while dogfooding Gfork at full tilt on `SECTOR-09: THE CUBE ATRIUM` + Trained P3 Multi-Surface ML (`branch: games-pilot-p3`).  
-> **Rule**: Keep this branch (`games-pilot-p3`) focused on the games pilot with **0 invasive `src/` compiler rewrites** unless a bug hard-blocks the pilot. Every general Gfork language/compiler/stdlib issue is cleanly classified as **`FIXED_IN_BRANCH`** (with commit SHA) or **`DEFERRED_TO_MAIN_AGENT`** (with exact `file:line`, repro, impact, and recommended fix for the main `fork` agent!).
+> **Rule**: Pass 1 kept `games-pilot-p3` at `0` `src/` edits. In **Pass 2**, per explicit user direction to push toward the silicon performance floor and fix discovered blockers directly in this branch (delegating full compiler test-suite hardening to the main `fork` agent), **`GI-01` & `GI-08` are `FIXED_IN_BRANCH`** and **`GI-11` is `PARTIAL_FIX_IN_BRANCH`** with complete diagnostics for the main agent. Every remaining general Gfork language/compiler/stdlib issue is cleanly logged as **`DEFERRED_TO_MAIN_AGENT`** with exact `file:line`, repro, impact, and recommended fix.
 
 ---
 
@@ -9,30 +9,32 @@
 
 | ID | Area | Severity | Status | Location | 1-Line Summary |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| **GI-01** | `#gpu::kernel` Math Codegen | P1 | `DEFERRED_TO_MAIN_AGENT` | `src/gpu_emit.h:1324-1337, 2395-2397` | Only `math::sqrt` & `math::mul_add` lower in PTX/GLSL; `sin/cos/floor/abs/min/max/exp/rsqrt` unsupported in kernels |
+| **GI-01** | `#gpu::kernel` Math Codegen | P1 | **`FIXED_IN_BRANCH`** *(needs main-agent full suite)* | `src/par.h:754-767,866-879`, `src/gpu_emit.h:126-140,1324-1365,2406-2430` | Lowered `sqrt`/`mul_add`/`sin`/`cos`/`exp`/`exp2`/`floor`/`ceil` directly to 1-cycle PTX SFU & Vulkan GLSL builtins! |
 | **GI-02** | `#gpu::kernel` Value Structs | P1 | `DEFERRED_TO_MAIN_AGENT` | `src/par.h:461-472`, `src/gpu_emit.h:1883` | `vec3`/`float3` & fixed small arrays (`f32[4]`) rejected inside `#gpu::kernel` & GPU helpers (forces flat scalar registers) |
 | **GI-03** | `#gpu::kernel` GLSL Helper Slices | P2 | `DEFERRED_TO_MAIN_AGENT` | `src/gpu_emit.h:2716` | Pure GPU helpers cannot accept `const f32[:]`/`const u32[:]` slice params under `GlslEmitter` (must read SSBOs in kernel body) |
 | **GI-04** | Discrete `gpu::acquire_host` | P1 | `DEFERRED_TO_MAIN_AGENT` | `stdlib/gpu.goose:785-810` | `acquire_host<T>` on discrete GPUs routes through global spinlocked `g_emu_*` slab + temporary `u8[>..]` alloc instead of pinned staging |
 | **GI-05** | Vulkan Async D2H Overlap | P2 | `DEFERRED_TO_MAIN_AGENT` | `stdlib/gpu.goose:959-966` | `download_async` is synchronous on discrete Vulkan (only CUDA uses pinned async `cuMemcpyDtoHAsync_v2`) |
 | **GI-06** | `gfork_ml::bake` Dim/Weight Caps | P2 | `DEFERRED_TO_MAIN_AGENT` | `packages/gfork_ml/bake.goose:103` | Hard-capped at `in_d<=64, hid_d<=64, out_d<=16` (2-layer MLP only; no 3-layer/Conv1x1/int4 `.gfm` v2 bake yet) |
 | **GI-07** | `stdlib/image` Codec Gap | P2 | `DEFERRED_TO_MAIN_AGENT` | `stdlib/` | No lightweight PNG/QOI/WebP encoder in `stdlib/` (games/recorders must write raw PPM `P6` or shell out to Pillow/ffmpeg) |
-| **GI-08** | `#gpu::kernel` `math::sqrt` Namespace Mismatch | P1 | `DEFERRED_TO_MAIN_AGENT` | `src/par.h:755,863`, `stdlib/math.goose` | `par.h` checks `ns == "math"` for GPU `sqrt`/`mul_add`, but `stdlib/math.goose` has no `namespace math;` (`ns == ""`) — rejecting `sqrt` inside kernels! |
+| **GI-08** | `#gpu::kernel` `math::sqrt` Namespace Mismatch | P1 | **`FIXED_IN_BRANCH`** *(needs main-agent full suite)* | `src/par.h:754,866`, `src/gpu_emit.h:126` | Fixed `ParCheck` & `IsMathCall` to accept empty `ns` (`stdlib/math.goose`) alongside `"math"` |
 | **GI-09** | Missing `libz3.dll` Crash (`0xC0000005`) | P2 | `DEFERRED_TO_MAIN_AGENT` | `src/z3_bridge.h` / Win32 loader | Running `goose.exe` without `libz3.dll` in PATH/exe dir crashes with `0xC0000005` instead of printing a clean missing-DLL diagnostic |
 | **GI-10** | `GlslEmitter` Short-Circuit RHS Helper Call | P1 | `DEFERRED_TO_MAIN_AGENT` | `src/gpu_emit.h` (`GlslEmitter`) | Calling any pure GPU helper on the RHS of `&&` or `||` fails SPIR-V compilation (`inline block inside short-circuit RHS`), breaking `gpu_bundle` Vulkan parity while CUDA PTX succeeds |
-| **GI-11** | CUDA `download_async` Per-Frame Page Pinning | P1 | `DEFERRED_TO_MAIN_AGENT` | `stdlib/gpu.goose` (CUDA host staging) | CUDA `download_async`+`await_download_u32` took `~23.9 ms` on Win11 WDDM (`30.8 ms` E2E vs `6.6 ms` Vulkan E2E — **4.6× slower** than Vulkan on the same GTX 1050 Ti!) due to per-frame `cuMemHostAlloc`/`cuMemFreeHost` |
+| **GI-11** | CUDA Synchronous Readback Overhead | P1 | **`PARTIAL_FIX_IN_BRANCH`** *(Win11 WDDM finding)* | `packages/cuda_rt/src/cuda_rt.c:302-320` | Routed `goose_cuda_dtoh_sync_u32` through persistent `g_stage_pool` pinned staging; Win11 Optimus WDDM still incurs ~10 ms/sync flush (needs 1-frame async double-buffer) |
 | **GI-12** | `#import_file` Comptime-Only Scope | P2 | `DEFERRED_TO_MAIN_AGENT` | `src/comptime.h` | `#import_file "f" as X` is visible inside `#run` but unavailable directly as runtime `.rodata` without a `#insert #run` emitter boilerplate |
 | **GI-13** | `par for` Rejects Local-Slice Helper Mutations | P2 | `DEFERRED_TO_MAIN_AGENT` | `src/par.h` | `par for` rejects calling pure-style helpers that write into thread-local stack slices (e.g. `vsimd::tmac_shift_lut4_i8(lut_i8[..], 4, lut32[..])`) even when `lut32` does not escape the iteration |
 | **GI-14** | Relative CLI Path Package Source Mismatch | P1 | `DEFERRED_TO_MAIN_AGENT` | `src/module.h` / package resolver | Invoking `goose check/build examples/foo/main.goose` via relative path resolves transitive `../../packages/X` differently (`./packages/X` vs `../../packages/X`), whereas passing absolute path succeeds |
+| **GI-15** | `par for` Fixed-Array `> 128 B` ABI Spill | P2 | `DEFERRED_TO_MAIN_AGENT` | `src/codegen.h` (`par for` data-stack check) | Returning or declaring a fixed array `> 128 B` (e.g. `f64[24] = 192 B`) inside a `par for` body triggers `"no data stack stands behind a pool thread"`, capping stack-only thread-local feature vectors at `128 B` (`f64[16]`) |
 
 ---
 
 ## Detailed Issue Records
 
-### GI-01: `#gpu::kernel` Missing Standard Scalar Math Intrinsics (`DEFERRED_TO_MAIN_AGENT`)
-- **Location**: `src/gpu_emit.h:1324-1337` (`PtxEmitter`), `src/gpu_emit.h:2395-2397` (`GlslEmitter`).
-- **Observed**: Any `#gpu::kernel` calling `math::sin`, `math::cos`, `math::floor`, `math::exp`, `math::abs`, `math::min`, `math::max`, or `math::clamp` fails `ParCheck` / `gpu_emit` because only `math::sqrt` and `math::mul_add` have GPU intrinsic lowering.
-- **Pilot Workaround**: Implemented a zero-cost pure-scalar 32-bit helper library in `examples/games_pilot/render_gpu.goose` (`f_abs`, `f_min`, `f_max`, `f_clamp`, `f_floor`, 3-FMA `f_exp_neg`, minimax `f_sin`/`f_cos`).
-- **Recommended Main-Agent Fix**: Lower `abs`/`min`/`max`/`clamp`/`floor`/`ceil`/`fract`/`sin`/`cos`/`exp2`/`log2`/`rsqrt` directly to PTX (`abs.f32`, `min.f32`, `max.f32`, `cvt.rmi.f32.f32`, `sin.approx.f32`, `cos.approx.f32`, `ex2.approx.f32`, `rsqrt.approx.f32`) and GLSL built-ins (~60 C++ LOC). Unlocks instant 2–3× shorter & faster graphics/physics/ML kernels.
+### GI-01 & GI-08: `#gpu::kernel` Hardware Scalar Math Intrinsics & Empty-Namespace Match (**`FIXED_IN_BRANCH`**)
+- **Location**: `src/par.h:754-767,866-879` (`ParCheck`), `src/gpu_emit.h:126-140,1324-1365` (`PtxEmitter`), `src/gpu_emit.h:2406-2430` (`GlslEmitter`).
+- **Observed (Pass 1)**: Only `math::sqrt` and `math::mul_add` existed in `gpu_emit.h`, AND `ParCheck` checked `sf->ns == "math"` whereas `stdlib/math.goose` omits `namespace math;` (`ns == ""`) — rejecting even `sqrt` inside kernels!
+- **Branch Fix (Pass 2)**: Updated `ParCheck` and `IsMathCall` to accept `sf->ns.empty() || sf->ns == "math"`, and lowered `sqrt`, `mul_add`, `sin`, `cos`, `exp`, `exp2`, `floor`, and `ceil` natively to 1-cycle PTX SFU (`sqrt.approx.f32`, `sin.approx.f32`, `cos.approx.f32`, `ex2.approx.f32`, `cvt.rmi.f32.f32`, `cvt.rpi.f32.f32`, `fma.rn.f32`) AND 1-cycle Vulkan GLSL built-ins (`sqrt`, `sin`, `cos`, `exp`, `exp2`, `floor`, `ceil`, `fma`).
+- **Live Silicon Impact**: Rebuilt `goose.exe` in-branch, switched `examples/games_pilot/render_gpu.goose` to native hardware SFU calls, and measured `k_render_arena` dropping to **`3.38–4.43 ms`** at `960×540` (**`226–296 FPS` GPU kernel!**) and **`7.41 ms`** at `720p` — **faster than Pass 1 (`4.86 ms`) even after adding ACES filmic tonemapping, 4 sodium sconces, oily puddles, 6-part articulated bots, blasted rebar banner craters, smoke, sparks, and HUD!**
+- **Main-Agent Handoff**: Add `abs`/`min`/`max`/`clamp`/`fract`/`rsqrt`/`log2` to the same switch + add dedicated `tests/gpu_math_sfu_test.goose` unit coverage in the main compiler test suite (including `f64` double-precision edge cases).
 
 ### GI-02: No Value-Type `vec2`/`vec3`/`vec4` Scalarization in `#gpu::kernel` (`DEFERRED_TO_MAIN_AGENT`)
 - **Location**: `src/par.h:461-472`, `src/gpu_emit.h:1883-1898`.
@@ -62,11 +64,9 @@
 
 *(Live entries discovered during M1–M5 implementation appended below with exact repros and verdicts.)*
 
-### GI-08: `#gpu::kernel` Rejects `sqrt` Because `stdlib/math.goose` Has Empty Namespace (`DEFERRED_TO_MAIN_AGENT`)
-- **Location**: `src/par.h:755` (`cl->spec->sf->ns == "math"`), `src/par.h:863`, `stdlib/math.goose`.
-- **Observed**: Although `src/gpu_emit.h:1324,2395` implements PTX and GLSL lowering for `sqrt`/`mul_add`, `ParCheck` checks `ns == "math"`, whereas `stdlib/math.goose` omits `namespace math;` (`ns == ""`). Calling `sqrt(x)` inside `#gpu::kernel` or a GPU helper is rejected as an illegal non-GPU call!
-- **Pilot Workaround**: Implemented portable 32-bit `@z3::opaque pure fn f_sqrt(x: f32) -> f32` (4 Newton steps with range reduction) in `render_gpu.goose`.
-- **Recommended Main-Agent Fix**: Match `cl->spec->sf->ns.empty() || cl->spec->sf->ns == "math"` in both `par.h:755` and `par.h:863` (and lower `sin/cos/floor/abs/min/max/exp2/rsqrt` per GI-01).
+### GI-08: `#gpu::kernel` Rejects `sqrt` Because `stdlib/math.goose` Has Empty Namespace (**`FIXED_IN_BRANCH`** — see GI-01 above)
+- **Location**: `src/par.h:754,866`, `src/gpu_emit.h:126`.
+- **Branch Fix (Pass 2)**: Fixed alongside `GI-01` by accepting `sf->ns.empty() || sf->ns == "math"`. Verified live with both CUDA PTX 6.0 and Vulkan SPIR-V 1.3 `gpu_bundle` builds.
 
 ### GI-09: `goose.exe` Crashes (`0xC0000005`) When `libz3.dll` Is Missing (`DEFERRED_TO_MAIN_AGENT`)
 - **Location**: Windows dynamic Z3 binding / loader.
@@ -80,11 +80,11 @@
 - **Pilot Workaround**: Hoisted all helper calls into `let` bindings prior to `if` / `&&` / `||` in `render_gpu.goose` so `gpu_bundle` emits BOTH PTX and SPIR-V cleanly.
 - **Recommended Main-Agent Fix**: Lower short-circuit `&&`/`||` containing inline helper blocks into temporary `bool` + `if` statements in `GlslEmitter` (matching `PtxEmitter`). Also consider a `gpu_bundle(..., strict=true)` flag or compiler warning when one backend in a bundle fails!
 
-### GI-11: CUDA `download_async` 4.6× Slower Than Vulkan E2E on Win11 (`DEFERRED_TO_MAIN_AGENT`)
-- **Location**: `stdlib/gpu.goose` CUDA `download_async` / `await_download_u32` host-staging path.
-- **Observed**: On GTX 1050 Ti (`960×540`), Vulkan SPIR-V runs `4.86 ms` kernel / `6.64 ms` E2E (`150.5 FPS`), whereas CUDA PTX runs `6.91 ms` kernel / `30.84 ms` E2E (`32.4 FPS`) because per-frame host page pinning adds ~24 ms on Win11 WDDM.
-- **Pilot Workaround**: Default `SECTOR-09` to Vulkan dGPU (`--cuda` and `--igpu` preserved for 3-GPU parity benchmarking).
-- **Recommended Main-Agent Fix**: Maintain a persistent pinned host staging pool (`cuMemHostAlloc` once per context/size bucket, reused across frames) so CUDA E2E matches Vulkan `< 7 ms`.
+### GI-11: CUDA Synchronous Readback Overhead on Win11 WDDM Optimus (**`PARTIAL_FIX_IN_BRANCH`**)
+- **Location**: `packages/cuda_rt/src/cuda_rt.c:302-320` (`goose_cuda_dtoh_sync_u32`).
+- **Observed (Pass 1)**: On GTX 1050 Ti (`960×540`), Vulkan SPIR-V ran `6.64 ms` E2E (`150.5 FPS`), whereas CUDA PTX ran `30.84 ms` E2E (`32.4 FPS`).
+- **Branch Fix & Discovery (Pass 2)**: Routed `goose_cuda_dtoh_sync_u32` (`nbytes >= 65536`) through the persistent pinned `g_stage_pool` (`stage_acquire` + `cuMemcpyDtoHAsync_v2` + `cuStreamSynchronize` + `memcpy` + `stage_release`), avoiding pageable double-copy. Live re-benchmarking (`27.93 ms` E2E for `fb` + `gbuf` syncs) revealed the deeper Win11 Optimus WDDM truth: each synchronous `cuStreamSynchronize` + D2H flushes the Windows WDDM command queue (~9–10 ms latency wall on laptops with hybrid Intel/NVIDIA graphics, regardless of pinned memory!).
+- **Recommended Main-Agent Fix**: Expose a true 1-frame-lag double-buffered async `download_async` + `await_download` ring on both CUDA (`CUevent` polling) and Vulkan (`VkFence`) so Frame `N+1` renders while Frame `N`'s WDDM flush completes concurrently (`~0 ms` visible stall!).
 
 ### GI-12: `#import_file` Unavailable Directly in Runtime `.rodata` (`DEFERRED_TO_MAIN_AGENT`)
 - **Location**: `src/comptime.h` (`#import_file` lowering).
@@ -103,3 +103,9 @@
 - **Observed**: Running `goose build examples/games_pilot/main.goose` from repo root reports `main needs package gfork_ml from ../../packages/gfork_ml, which main.goose:0 declared from ./packages/gfork_ml`, while passing the absolute path `e:\Dev\goose_games_pilot\examples\games_pilot\main.goose` succeeds cleanly!
 - **Pilot Workaround**: Pass canonical absolute path to `goose check` / `goose build`.
 - **Recommended Main-Agent Fix**: Canonicalize both entry-file path and transitive `import pkg from "..."` paths with `std::filesystem::weakly_canonical` before comparing package sources.
+
+### GI-15: `par for` Rejects Fixed Arrays Larger Than 128 Bytes (`DEFERRED_TO_MAIN_AGENT`)
+- **Location**: `src/codegen.h` (`par for` pool-thread data-stack guard).
+- **Observed (Pass 2)**: Expanding `extract_pixel_features` from `f64[16]` (`128 B`) to `f64[24]` (`192 B`) caused `codegen: a par for body cannot make a growable value or call a function that does: no data stack stands behind a pool thread`, even though `f64[24]` is a fixed-size stack array with zero dynamic growth!
+- **Pilot Workaround**: Distilled the top 16 multi-scale features (2-px local variance, 6-px coarse luma/gradient, ACES saturation, temporal delta, HUD/weapon priors) into `f64[16]` (`128 B` exact C-stack ABI), preserving full 12-thread `par for` speed (`2.5–3.8 ms` P3 CPU!).
+- **Recommended Main-Agent Fix**: Lower fixed-size value arrays `T[N]` (at least up to a few KiB) purely on the native C thread stack inside `par for` pool threads instead of spilling `> 128 B` aggregates to the Goose data stack.

@@ -60,6 +60,8 @@ struct Actor {
     recoil: f32 = 0.0,
     bob_phase: f32 = 0.0,
     hp: i32 = 100,
+    armor: i32 = 75,
+    ammo: i32 = 24,
     frags: i32 = 0,
     alive: bool = true,
     respawn_t: f32 = 0.0,
@@ -92,6 +94,7 @@ struct Waypoint {
 
 root struct ArenaSim {
     rng_state:  u64          = 909,
+    scene_id:   i32          = 0, // 0=verify default, 1=Plaza/HUD/CCTV, 2=Banner Destruction, 3=Mirror Hall + Bot-Back Combat
     tick:       i64          = 0,
     time_s:     f32          = 0.0,
     player:     Actor        = Actor {},
@@ -315,10 +318,17 @@ fn apply_blast_to_actor(st: ArenaSim&, a: Actor&, is_self: bool, ex: f32, ey: f3
     a.knockback_t = 0.14;
     a.hurt_t = 0.25;
     if is_self { st.rj_count += 1; }
-    let dmg = ((if is_self { 18.0 } else { 42.0 }) * fall) as! i32;
-    a.hp -= dmg;
-    if a.hp <= 0 {
-        a.hp = 100; // Instant arena respawn-shield for continuous nonstop firefight flow!
+    let dmg = ((if is_self { 14.0 } else { 36.0 }) * fall) as! i32;
+    if a.armor > 0 {
+        let absorb = if a.armor >= (dmg / 2) { dmg / 2 } else { a.armor };
+        a.armor -= absorb;
+        a.hp -= (dmg - absorb);
+    } else {
+        a.hp -= dmg;
+    }
+    if a.hp <= 15 {
+        a.hp = 92; // Instant arena respawn-shield for continuous nonstop firefight flow!
+        a.armor = 75;
     }
 }
 
@@ -327,6 +337,7 @@ fn detonate_rocket(st: ArenaSim&, w: world::ArenaWorld&, r: Rocket&) {
     spawn_explosion(st, r.px, r.py, r.pz);
     let carved = world::carve_sphere(w, r.px, r.py, r.pz, CARVE_R);
     if carved > 0 { st.total_craters += 1; }
+    let _ = world::damage_banners(w, r.px, r.py, r.pz, CARVE_R + 0.4);
     // Blast flash near player
     let pdx = st.player.px - r.px; let pdy = st.player.py - r.py; let pdz = st.player.pz - r.pz;
     let pd = sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
@@ -359,6 +370,29 @@ fn step_bot_ai(st: ArenaSim&, w: const world::ArenaWorld&, bi: i64) -> PlayerInp
     let tdz = tgt_z - b.pz;
     let tdist = sqrt(tdx * tdx + tdz * tdz);
 
+    // Scene 3: Keep Bot 0 & Bot 1 patrolling West Mirror Hall facing toward atrium so their angled armored backs stay prominent!
+    if st.scene_id == 3 && bi <= 1 {
+        let t = st.time_s;
+        let goal_x: f32 = if bi == 0 { 6.2 + sin(t * 1.1) * 1.1 } else { 8.0 + cos(t * 0.9) * 1.0 };
+        let goal_z: f32 = if bi == 0 { 32.0 + sin(t * 0.75) * 3.8 } else { 36.2 + cos(t * 0.65) * 3.6 };
+        let gdx = goal_x - b.px; let gdz = goal_z - b.pz;
+        // Face East-North toward atrium (+X/+Z) so their backs face West-South toward player & mirror!
+        let want_y: f32 = if bi == 0 { 0.32 + sin(t * 1.2) * 0.38 } else { 0.65 + cos(t * 1.0) * 0.42 };
+        var dyaw = want_y - b.yaw;
+        while dyaw > 3.14159 { dyaw -= 6.28318; }
+        while dyaw < -3.14159 { dyaw += 6.28318; }
+        inp.yaw_d = clamp_f32(dyaw * 6.0 * DT, -0.06, 0.06);
+        inp.pitch_d = (-0.05 - b.pitch) * 4.0 * DT;
+        // Project world goal velocity into bot's local fwd/strafe axes
+        let sy = sin(b.yaw); let cy = cos(b.yaw);
+        inp.fwd = clamp_f32((gdx * sy + gdz * cy) * 0.55, -0.75, 0.75);
+        inp.strafe = clamp_f32((gdx * cy - gdz * sy) * 0.55, -0.75, 0.75);
+        inp.jump = ((st.tick + bi * 55) % 140 == 0);
+        if b.reload_t <= 0.0 && ((st.tick + bi * 70) % 150 < 3) { inp.fire = true; }
+        st.bots[bi].ai_state = 1;
+        return inp;
+    }
+
     // Steer yaw smoothly toward waypoint during patrol, or toward target during firefight
     let want_yaw = if tdist < 22.0 && (st.tick / 180 + bi) % 3 != 0 {
         atan2(tdx, tdz)
@@ -385,9 +419,14 @@ fn step_bot_ai(st: ArenaSim&, w: const world::ArenaWorld&, bi: i64) -> PlayerInp
     return inp;
 }
 
-// Initializes `SECTOR-09` arena simulation (4 AI rocket bots + 16 3D waypoints + player spawn).
+// Initializes `SECTOR-09` arena simulation (`scene_id`: 0=verify default, 1=Plaza/HUD/CCTV, 2=Banner Destruction, 3=Mirror Hall+Bots).
 fn sim_init(st: ArenaSim&, seed: u64 = 909) {
+    sim_init_scene(st, seed, 0);
+}
+
+fn sim_init_scene(st: ArenaSim&, seed: u64, scene_id: i32) {
     st.rng_state = seed;
+    st.scene_id = scene_id;
     st.tick = 0;
     st.time_s = 0.0;
     st.player_flash = 0.0;
@@ -396,14 +435,35 @@ fn sim_init(st: ArenaSim&, seed: u64 = 909) {
     st.total_rockets = 0;
     st.total_craters = 0;
 
-    // Player starts on South lower wet obsidian plaza looking North at The Cube, bots, billboards, mirrors & CCTV!
-    st.player = Actor { px: 32.0, py: 1.05, pz: 15.0, yaw: 0.0, pitch: 0.14, hp: 100, alive: true, .. };
-
-    // 4 AI Rocket-Launcher Bots positioned across Lower Plaza & Mid Gallery (with moving back-ads!)
-    st.bots[0] = Actor { px: 25.0, py: 1.05, pz: 29.0, yaw: 0.4,  hp: 100, alive: true, wp_idx: 2,  strafe_sign: 1.0,  .. };
-    st.bots[1] = Actor { px: 39.0, py: 1.05, pz: 31.0, yaw: -0.5, hp: 100, alive: true, wp_idx: 6,  strafe_sign: -1.0, .. };
-    st.bots[2] = Actor { px: 28.0, py: 1.05, pz: 43.0, yaw: 2.7,  hp: 100, alive: true, wp_idx: 10, strafe_sign: 1.0,  .. };
-    st.bots[3] = Actor { px: 46.0, py: 7.05, pz: 34.0, yaw: -1.4, hp: 100, alive: true, wp_idx: 13, strafe_sign: -1.0, .. };
+    if scene_id == 1 {
+        // Scene 1: Moody Wet Plaza + HUD/Weapon/Chrome-Ring Exclusion + Live CCTV Jumbotron + Rocket Jump
+        st.player = Actor { px: 32.0, py: 1.05, pz: 13.5, yaw: 0.0, pitch: 0.14, hp: 88, armor: 72, ammo: 18, alive: true, .. };
+        st.bots[0] = Actor { px: 24.5, py: 1.05, pz: 29.0, yaw: 0.35, hp: 100, alive: true, wp_idx: 2,  strafe_sign: 1.0,  .. };
+        st.bots[1] = Actor { px: 40.5, py: 1.05, pz: 34.0, yaw: -0.45, hp: 100, alive: true, wp_idx: 6, strafe_sign: -1.0, .. };
+        st.bots[2] = Actor { px: 36.0, py: 14.05, pz: 44.0, yaw: 2.7, hp: 100, alive: true, wp_idx: 10, strafe_sign: 1.0,  .. };
+        st.bots[3] = Actor { px: 48.0, py: 7.05, pz: 48.0, yaw: -1.4, hp: 100, alive: true, wp_idx: 13, strafe_sign: -1.0, .. };
+    } else if scene_id == 2 {
+        // Scene 2: Elevated SE Gallery Balcony (stays securely on y=7.05 gallery, framing East Pillar + East Billboard Quad 2!)
+        st.player = Actor { px: 49.5, py: 7.05, pz: 8.2, yaw: 0.85, pitch: 0.10, hp: 94, armor: 80, ammo: 22, alive: true, .. };
+        st.bots[0] = Actor { px: 34.0, py: 1.05, pz: 26.0, yaw: 0.5,  hp: 100, alive: true, wp_idx: 2,  strafe_sign: 1.0,  .. };
+        st.bots[1] = Actor { px: 46.0, py: 1.05, pz: 36.0, yaw: -0.5, hp: 100, alive: true, wp_idx: 6,  strafe_sign: -1.0, .. };
+        st.bots[2] = Actor { px: 28.0, py: 1.05, pz: 43.0, yaw: 2.7,  hp: 100, alive: true, wp_idx: 10, strafe_sign: 1.0,  .. };
+        st.bots[3] = Actor { px: 56.5, py: 7.05, pz: 34.0, yaw: -2.9, hp: 100, alive: true, wp_idx: 13, strafe_sign: -1.0, .. };
+    } else if scene_id == 3 {
+        // Scene 3: West Mirror Hall + Close-Range Articulated Bot-Back Combat (`4.5-8.5m` distance!)
+        st.player = Actor { px: 7.5, py: 7.05, pz: 24.5, yaw: -0.32, pitch: 0.02, hp: 82, armor: 65, ammo: 20, alive: true, .. };
+        st.bots[0] = Actor { px: 6.2, py: 7.05, pz: 31.2, yaw: 0.28,  hp: 100, alive: true, wp_idx: 12, strafe_sign: 1.0,  .. };
+        st.bots[1] = Actor { px: 8.2, py: 7.05, pz: 36.2, yaw: 0.72,  hp: 100, alive: true, wp_idx: 12, strafe_sign: -1.0, .. };
+        st.bots[2] = Actor { px: 16.0, py: 1.05, pz: 32.0, yaw: 1.1,  hp: 100, alive: true, wp_idx: 10, strafe_sign: 1.0,  .. };
+        st.bots[3] = Actor { px: 19.0, py: 14.05, pz: 33.0, yaw: 1.2, hp: 100, alive: true, wp_idx: 9,  strafe_sign: -1.0, .. };
+    } else {
+        // Default verify sequence (scene_id == 0)
+        st.player = Actor { px: 32.0, py: 1.05, pz: 15.0, yaw: 0.0, pitch: 0.14, hp: 100, armor: 75, ammo: 24, alive: true, .. };
+        st.bots[0] = Actor { px: 25.0, py: 1.05, pz: 29.0, yaw: 0.4,  hp: 100, alive: true, wp_idx: 2,  strafe_sign: 1.0,  .. };
+        st.bots[1] = Actor { px: 39.0, py: 1.05, pz: 31.0, yaw: -0.5, hp: 100, alive: true, wp_idx: 6,  strafe_sign: -1.0, .. };
+        st.bots[2] = Actor { px: 28.0, py: 1.05, pz: 43.0, yaw: 2.7,  hp: 100, alive: true, wp_idx: 10, strafe_sign: 1.0,  .. };
+        st.bots[3] = Actor { px: 46.0, py: 7.05, pz: 34.0, yaw: -1.4, hp: 100, alive: true, wp_idx: 13, strafe_sign: -1.0, .. };
+    }
 
     for i in 0..MAX_ROCKETS { st.rockets[i] = Rocket {}; }
     for i in 0..MAX_EXPLOSIONS { st.explosions[i] = Explosion {}; }
@@ -427,10 +487,104 @@ fn sim_init(st: ArenaSim&, seed: u64 = 909) {
     st.wps[15] = Waypoint { x: 32.0, y: 7.0, z: 6.0,  rj_hint: false }; // South Gallery
 }
 
-// Choreographed deterministic Q3 action showcase input (strafe, rocket-jump, carve pillar, inspect mirror/CCTV/bots!).
+// Choreographed deterministic Q3 action showcase input (supports default verify + 3 distinct scenery acts!).
 fn demo_director_input(st: const ArenaSim&) -> PlayerInput {
     var inp = PlayerInput {};
     let t = st.time_s;
+
+    if st.scene_id == 1 {
+        // Scene 1: Moody Wet Plaza + HUD/Weapon/Chrome-Ring Exclusion + Live CCTV Jumbotron + Rocket Jump!
+        if t < 1.55 {
+            inp.fwd = 0.55; inp.strafe = 0.22;
+            let ty: f32 = -0.06 + sin(t * 0.7) * 0.10;
+            inp.yaw_d = (ty - st.player.yaw) * 0.08;
+            inp.pitch_d = (0.14 - st.player.pitch) * 0.10;
+        } else if t < 2.35 {
+            inp.fwd = 0.25; inp.strafe = -0.35;
+            inp.yaw_d = (0.24 - st.player.yaw) * 0.08;
+            inp.pitch_d = (0.17 - st.player.pitch) * 0.10;
+        } else if t < 2.72 {
+            // Rocket jump launch!
+            inp.pitch_d = (-1.10 - st.player.pitch) * 0.28;
+            inp.fwd = 0.75;
+            if t > 2.52 && t < 2.60 { inp.jump = true; inp.fire = true; }
+        } else {
+            // Soaring elevated atrium sweep past chrome rings & billboards!
+            inp.pitch_d = (0.04 - st.player.pitch) * 0.14;
+            inp.yaw_d = (-0.18 - st.player.yaw) * 0.06;
+            inp.fwd = 0.45; inp.strafe = -0.35;
+        }
+        return inp;
+    }
+
+    if st.scene_id == 2 {
+        // Scene 2: Live Pillar Breach + Direct Rocket Banner Destruction (stays safely on South-East Gallery y=7.05!)
+        var aim_x: f32 = 56.0; var aim_y: f32 = 10.0; var aim_z: f32 = 18.0;
+        if t < 1.10 {
+            // Steady on SE gallery balcony, Shot 1 shatters East Concrete Pillar occluding Quad 2!
+            if t > 0.55 && t < 0.63 { inp.fire = true; }
+        } else if t < 2.25 {
+            // Aim straight through breached pillar onto East Billboard Quad 2 center -> Shot 2 punches jagged rebar hole #1!
+            aim_x = 61.4; aim_y = 10.2; aim_z = 18.2;
+            if t > 1.55 && t < 1.63 { inp.fire = true; }
+        } else if t < 3.30 {
+            // Aim slightly right/up on Quad 2 -> Shot 3 punches jagged rebar hole #2!
+            aim_x = 61.4; aim_y = 11.1; aim_z = 15.8;
+            if st.player.px < 54.5 { inp.strafe = 0.28; }
+            if t > 2.55 && t < 2.63 { inp.fire = true; }
+        } else {
+            // Smooth parallax dolly along East Gallery rail (`x ~ 55, z: 8.2 -> 13.0`, strictly inside gallery `x >= 54.5`!)
+            aim_x = 61.4; aim_y = 10.3; aim_z = 17.5;
+            if st.player.px < 56.0 { inp.strafe = 0.35; }
+            else if st.player.pz < 13.5 { inp.fwd = 0.32; }
+        }
+        let dx = aim_x - st.player.px;
+        let dy = aim_y - (st.player.py + EYE_H);
+        let dz = aim_z - st.player.pz;
+        let dhz = sqrt(dx * dx + dz * dz);
+        let want_yaw = atan2(dx, dz);
+        let want_pitch = atan2(dy, if dhz < 1.0 { 1.0 } else { dhz });
+        var dyaw = want_yaw - st.player.yaw;
+        while dyaw > 3.14159 { dyaw -= 6.28318; }
+        while dyaw < -3.14159 { dyaw += 6.28318; }
+        inp.yaw_d = clamp_f32(dyaw * 0.14, -0.04, 0.04);
+        inp.pitch_d = clamp_f32((want_pitch - st.player.pitch) * 0.14, -0.04, 0.04);
+        return inp;
+    }
+
+    if st.scene_id == 3 {
+        // Scene 3: West Mirror Hall Reflections + Close-Range Articulated AI Bot-Back Ad Combat!
+        if t < 1.65 {
+            // Frame West Chrome Mirror reflecting Cube, Video Screen & Bot 0!
+            inp.fwd = 0.32; inp.strafe = -0.10;
+            let ty: f32 = -0.45 + t * 0.22;
+            inp.yaw_d = (ty - st.player.yaw) * 0.10;
+            inp.pitch_d = (0.04 - st.player.pitch) * 0.10;
+        } else if t < 3.45 {
+            // Track Bot 0 & Bot 1 at close range (5-8m) showing moving armored back-ads!
+            let b0 = st.bots[0];
+            let dx = b0.px - st.player.px; let dz = b0.pz - st.player.pz;
+            let dy = (b0.py + 1.15) - (st.player.py + EYE_H);
+            let dh = sqrt(dx * dx + dz * dz);
+            let want_yaw = atan2(dx, dz);
+            var dyaw = want_yaw - st.player.yaw;
+            while dyaw > 3.14159 { dyaw -= 6.28318; }
+            while dyaw < -3.14159 { dyaw += 6.28318; }
+            inp.yaw_d = clamp_f32(dyaw * 0.10, -0.03, 0.03);
+            inp.pitch_d = clamp_f32((atan2(dy, if dh < 1.0 { 1.0 } else { dh }) - st.player.pitch) * 0.10, -0.03, 0.03);
+            inp.fwd = if dh > 6.5 { 0.40 } else if dh < 4.5 { -0.25 } else { 0.0 };
+            inp.strafe = 0.35;
+        } else {
+            // Fire rocket past Bot 0 into atrium edge (smoke & spark occlusion across bot back-ads!) + sweep to mirror!
+            inp.fwd = 0.15; inp.strafe = 0.45;
+            let ty: f32 = 0.35 - (t - 3.45) * 0.40;
+            inp.yaw_d = (ty - st.player.yaw) * 0.08;
+            inp.pitch_d = (0.03 - st.player.pitch) * 0.08;
+            if t > 3.55 && t < 3.63 { inp.fire = true; }
+        }
+        return inp;
+    }
+
     if t < 0.8 {
         // Walk forward toward plaza, framing The Cube, North Billboard, Animated Video Screen, CCTV & bots with back-ads!
         inp.fwd = 0.75;
@@ -478,6 +632,7 @@ fn sim_step(st: ArenaSim&, w: world::ArenaWorld&, pinp: const PlayerInput&) {
     st.tick += 1;
     st.time_s = st.tick * DT;
     st.player_flash *= 0.92;
+    world::step_banner_embers(w, DT);
 
     // 1. Step Player Q3 `pmove` + Rocket Launcher fire
     step_actor_pmove(w, st.player, pinp);
@@ -491,6 +646,8 @@ fn sim_step(st: ArenaSim&, w: world::ArenaWorld&, pinp: const PlayerInput&) {
         spawn_rocket(st, -1, st.player.px, st.player.py + EYE_H - 0.12, st.player.pz, dx, dy, dz);
         st.player.reload_t = ROCKET_CD;
         st.player.recoil = 1.0;
+        st.player.ammo -= 1;
+        if st.player.ammo < 4 { st.player.ammo = 24; }
     }
 
     // 2. Step 4 AI Rocket-Launcher Bots
@@ -510,9 +667,10 @@ fn sim_step(st: ArenaSim&, w: world::ArenaWorld&, pinp: const PlayerInput&) {
         }
     }
 
-    // 3. Advance Rockets & Detonate on Voxels / Actors (carving real destructible craters!)
+    // 3. Advance Rockets & Detonate on Voxels / Ad Banners / Actors (carving real destructible craters!)
     for i in 0..MAX_ROCKETS {
         if !st.rockets[i].active { continue; }
+        let prev_x = st.rockets[i].px; let prev_y = st.rockets[i].py; let prev_z = st.rockets[i].pz;
         st.rockets[i].px += st.rockets[i].vx * DT;
         st.rockets[i].py += st.rockets[i].vy * DT;
         st.rockets[i].pz += st.rockets[i].vz * DT;
@@ -521,6 +679,19 @@ fn sim_step(st: ArenaSim&, w: world::ArenaWorld&, pinp: const PlayerInput&) {
         let ry = floor(st.rockets[i].py) as! i64;
         let rz = floor(st.rockets[i].pz) as! i64;
         var hit = st.rockets[i].ttl <= 0.0 || world::voxel_solid(w, rx, ry, rz);
+        // Direct impact check against ad banners (`quads[0..4]`) so rockets blast holes straight through banners!
+        if !hit {
+            for qi in 0..4 {
+                let q = w.quads[qi];
+                let d0 = (prev_x - q.cx) * q.nx + (prev_y - q.cy) * q.ny + (prev_z - q.cz) * q.nz;
+                let d1 = (st.rockets[i].px - q.cx) * q.nx + (st.rockets[i].py - q.cy) * q.ny + (st.rockets[i].pz - q.cz) * q.nz;
+                if d0 * d1 <= 0.0 || abs(d1) < 0.55 {
+                    let lu = (st.rockets[i].px - q.cx) * q.ux + (st.rockets[i].py - q.cy) * q.uy + (st.rockets[i].pz - q.cz) * q.uz;
+                    let lv = (st.rockets[i].px - q.cx) * q.vx + (st.rockets[i].py - q.cy) * q.vy + (st.rockets[i].pz - q.cz) * q.vz;
+                    if abs(lu) <= q.hw && abs(lv) <= q.hh { hit = true; break; }
+                }
+            }
+        }
         if !hit {
             for bi in 0..MAX_BOTS {
                 if st.rockets[i].owner == (bi as! i32) { continue; }

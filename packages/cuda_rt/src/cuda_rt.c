@@ -1062,15 +1062,27 @@ int32_t goose_cuda_staging_finish_u64(uint64_t stage_h, int64_t nbytes, cuda_mut
     return staging_finish_copy(stage_h, nbytes, dst.data, dst.len, (int64_t)sizeof(uint64_t));
 }
 
-/* Zero-allocation small synchronous readback (e.g. 16-byte GPU BFS level status). */
+/* Synchronous typed readback: routes >=64 KiB transfers through persistent pinned stage pool (GI-11 fix!). */
 int32_t goose_cuda_dtoh_sync_u32(uint64_t dptr, cuda_mut_u32s dst, uint64_t stream_h) {
     if (!ensure_cuda_loaded() || !dptr || dst.len < 0 ||
         (uint64_t)dst.len > (uint64_t)(SIZE_MAX / sizeof(uint32_t)) ||
         (dst.len > 0 && !dst.data)) return -1;
     if (dst.len == 0) return 0;
+    size_t nbytes = (size_t)dst.len * sizeof(uint32_t);
+    if (nbytes >= 65536u) {
+        void *stage = stage_acquire(nbytes);
+        if (stage) {
+            CUresult rc = g_cu.cuMemcpyDtoHAsync_v2(stage, (CUdeviceptr)dptr, nbytes, (CUstream)(uintptr_t)stream_h);
+            if (rc == CU_SUCCESS_CODE) rc = g_cu.cuStreamSynchronize((CUstream)(uintptr_t)stream_h);
+            if (rc == CU_SUCCESS_CODE) memcpy(dst.data, stage, nbytes);
+            else set_errf("cuMemcpyDtoHAsync_v2/sync failed (rc=%d)", rc);
+            stage_release(stage);
+            return (int32_t)rc;
+        }
+    }
     CUresult rc = g_cu.cuStreamSynchronize((CUstream)(uintptr_t)stream_h);
     if (rc != CU_SUCCESS_CODE) { set_errf("cuStreamSynchronize failed (rc=%d)", rc); return (int32_t)rc; }
-    rc = g_cu.cuMemcpyDtoH_v2(dst.data, (CUdeviceptr)dptr, (size_t)dst.len * sizeof(uint32_t));
+    rc = g_cu.cuMemcpyDtoH_v2(dst.data, (CUdeviceptr)dptr, nbytes);
     if (rc != CU_SUCCESS_CODE) set_errf("cuMemcpyDtoH_v2 failed (rc=%d)", rc);
     return (int32_t)rc;
 }

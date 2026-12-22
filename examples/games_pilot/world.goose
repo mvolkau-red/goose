@@ -29,6 +29,7 @@ const MAT_CATWALK:    u8 = 9; // Upper brutalist steel catwalk
 
 // In-world planar display / ad billboard quad (`5` static surfaces: 3 billboards + 1 video screen + 1 live CCTV Jumbotron)
 const MAX_STATIC_QUADS: i64 = 5;
+const MAX_BANNER_CRATERS: i64 = 8;
 const QUAD_KIND_BILLBOARD: u32 = 1;
 const QUAD_KIND_VIDEO_AD:  u32 = 2;
 const QUAD_KIND_CCTV:      u32 = 3;
@@ -43,14 +44,27 @@ struct WorldQuad {
     surf_id: u32 = 0,
 }
 
+struct BannerCrater {
+    active:  bool = false,
+    quad_id: i32  = -1,
+    lu:      f32  = 0.0, // local quad X in meters [-hw, +hw]
+    lv:      f32  = 0.0, // local quad Y in meters [-hh, +hh]
+    rad:     f32  = 1.2, // crater radius in meters
+    ember:   f32  = 0.0, // smolder heat (1.0 -> 0.28)
+    seed:    f32  = 0.0, // jagged rip noise seed
+}
+
 root struct ArenaWorld {
-    macro_grid:  u32[2048]  = [0; 2048],   // 0=empty, (id+1)=L1 brick index
-    bricks:      u32[16384] = [0; 16384],  // MAX_BRICKS * 16 u32 (4 voxels/u32)
-    brick_count: i64        = 0,
-    quads:       WorldQuad[5] = [WorldQuad {}; 5],
-    carved_vox:  i64        = 0,
-    rev:         u64        = 1,
-    dirty_gpu:   bool       = true,
+    macro_grid:           u32[2048]       = [0; 2048],   // 0=empty, (id+1)=L1 brick index
+    bricks:               u32[16384]      = [0; 16384],  // MAX_BRICKS * 16 u32 (4 voxels/u32)
+    brick_count:          i64             = 0,
+    quads:                WorldQuad[5]    = [WorldQuad {}; 5],
+    banner_craters:       BannerCrater[8] = [BannerCrater {}; 8],
+    crater_head:          i64             = 0,
+    banner_holes_punched: i64             = 0,
+    carved_vox:           i64             = 0,
+    rev:                  u64             = 1,
+    dirty_gpu:            bool            = true,
 }
 
 pure inline fn macro_idx(mx: i64, my: i64, mz: i64) -> i64 =
@@ -165,11 +179,53 @@ fn carve_sphere(w: ArenaWorld&, cx: f32, cy: f32, cz: f32, radius: f32) -> i64 {
     return carved;
 }
 
+// Punches real jagged blast craters directly through any ad billboard (`quads[0..4]`) within `blast_r`!
+fn damage_banners(w: ArenaWorld&, ex: f32, ey: f32, ez: f32, blast_r: f32) -> i64 {
+    var punched: i64 = 0;
+    for qi in 0..4 {
+        let q = w.quads[qi];
+        let dx = ex - q.cx; let dy = ey - q.cy; let dz = ez - q.cz;
+        let dn = dx * q.nx + dy * q.ny + dz * q.nz;
+        let adn = abs(dn);
+        if adn >= blast_r { continue; }
+        let lu = dx * q.ux + dy * q.uy + dz * q.uz;
+        let lv = dx * q.vx + dy * q.vy + dz * q.vz;
+        if abs(lu) > q.hw + 0.8 || abs(lv) > q.hh + 0.8 { continue; }
+        let r2 = blast_r * blast_r - adn * adn;
+        let r_raw = sqrt(if r2 > 0.01 { r2 } else { 0.01 }) * 0.72;
+        let rad: f32 = if r_raw < 0.95 { 0.95 } else if r_raw > 2.05 { 2.05 } else { r_raw };
+        let ci = w.crater_head % MAX_BANNER_CRATERS;
+        w.crater_head += 1;
+        w.banner_craters[ci] = BannerCrater {
+            active: true,
+            quad_id: qi as! i32,
+            lu: lu, lv: lv, rad: rad,
+            ember: 1.0,
+            seed: (w.banner_holes_punched * 3.7 + qi * 1.9 + 0.5) as! f32,
+        };
+        w.banner_holes_punched += 1;
+        punched += 1;
+    }
+    return punched;
+}
+
+fn step_banner_embers(w: ArenaWorld&, dt: f32) {
+    for i in 0..MAX_BANNER_CRATERS {
+        if w.banner_craters[i].active && w.banner_craters[i].ember > 0.28 {
+            w.banner_craters[i].ember -= dt * 0.14;
+            if w.banner_craters[i].ember < 0.28 { w.banner_craters[i].ember = 0.28; }
+        }
+    }
+}
+
 // Builds `SECTOR-09: THE CUBE ATRIUM` (Atomic Heart 2 megastructure x Blade Runner wet noir plaza).
 fn build_sector09(w: ArenaWorld&) {
     for i in 0..MACRO_N { w.macro_grid[i] = 0; }
     w.brick_count = 0;
     w.carved_vox = 0;
+    w.crater_head = 0;
+    w.banner_holes_punched = 0;
+    for i in 0..MAX_BANNER_CRATERS { w.banner_craters[i] = BannerCrater {}; }
 
     // 1. Rain-slick wet obsidian lower plaza floor (y = 0) + hot molten central reactor ring!
     fill_box(w, 0, 0, 0, WX, 1, WZ, MAT_WET_FLOOR);
@@ -317,6 +373,15 @@ fn world_digest(w: const ArenaWorld&) -> u8[32] {
     if n_u32 > 0 {
         blake3::update(st, bytes_of(w.bricks[0..n_u32]));
     }
+    var cr_f: f32[24] = [0.0; 24];
+    for i in 0..MAX_BANNER_CRATERS {
+        if w.banner_craters[i].active {
+            cr_f[i * 3 + 0] = w.banner_craters[i].lu;
+            cr_f[i * 3 + 1] = w.banner_craters[i].lv;
+            cr_f[i * 3 + 2] = w.banner_craters[i].rad;
+        }
+    }
+    blake3::update(st, bytes_of(cr_f[..]));
     var out: u8[32] = [0; 32];
     blake3::finalize(st, out);
     return out;

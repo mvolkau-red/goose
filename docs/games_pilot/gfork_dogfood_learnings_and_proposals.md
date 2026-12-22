@@ -42,14 +42,32 @@
 
 ### Measured 3-GPU + Strictly Black-Box P3 Benchmark Matrix (`--release`, 0 warnings)
 
-| Configuration | 3D Game GPU Kernel | 3D Game GPU E2E | Black-Box P3 CPU (`0 MiB` dGPU!) | Static Ad Recall | Moving Bot-Back Recall | FG Bleed (Target `<2.0%`) | Notes |
+#### Pass 2 (Cinema ACES Filmic + Banner Destruction + HUD + Articulated Bots + Hardware GPU SFU + Hard-Negative ML)
+
+| Configuration / Scenery Act | 3D Game GPU Kernel | 3D Game GPU E2E | Black-Box P3 CPU (`0 MiB` dGPU!) | Static Ad Recall | Moving Bot-Back Recall | FG Bleed (Target `<0.05%`) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **GTX 1050 Ti Vulkan `960×540`** (quiet, 96f) | **`4.86–5.95 ms`** | **`6.64–9.76 ms`** (`102–151 FPS`) | **`3.38 ms`** (`296 FPS`!) | **`88.4–89.4%`** | **`60.9–67.5%`** | **`0.00015–0.00017%`** | **0 SLA breaches**; combined live 3D + P3 = **`10.02 ms` (`99.8 FPS`!)** |
-| **GTX 1050 Ti Vulkan `1280×720`** (quiet, 30–60f) | **`7.07–8.76 ms`** | **`10.11–12.19 ms`** (`82–99 FPS`) | **`5.06–6.22 ms`** (`161–198 FPS`) | **`86.0–95.8%`** | **`58.6–63.6%`** | **`0.00046–0.00051%`** | Combined live 720p 3D + P3 = **`15.17 ms` (`65.9 FPS`!)** |
-| **GTX 1050 Ti CUDA `960×540`** (60f) | **`6.39 ms`** | `24.71 ms` (`40.5 FPS`) | **`5.32 ms`** (`188 FPS`) | **`85.8%`** | **`70.45%`** | **`0.00025%`** | Same `gpu_bundle` PTX; Win11 CUDA staging `GI-11` adds ~18 ms D2H |
-| **Intel UHD 630 Vulkan iGPU UMA `960×540`** (30f) | `29.1–46.8 ms` | `33.4–48.4 ms` (`21–30 FPS`) | **`5.15 ms`** (`194 FPS`) | **`93.3%`** | **`55.0%`** | **`0.00058%`** | Single portable `#gpu::kernel` runs unmodified on integrated laptop GPU! |
-| **Pure-Goose Offline Trainer (`trainer.goose`)** | `480×270` × 80f | **`3.67 s` total** (GPU render + harvest + SGD + `.gfm`) | N/A | **`100.0%` holdout** | **`100.0%` holdout** | **`100.0%` FG protect** | `99.81%` holdout acc (`n=4,744`), `2,640 B` + `2,504 B` BLAKE3 `.gfm` + `128 B` T-MAC |
-| **Verification Suite (`games_pilot_verify.goose`)** | `960×540` × 24f | Vulkan live | **`3.54 ms`** (`283 FPS`) | **`93.3%`** | **`55.0%`** | **`0.00099%`** | Q3 stop **`100.0 ms`**, RJ **`5.46×`**, `62` voxels carved, 300t BLAKE3 replay, `400` `#sm` steps, **`7/7` mutants killed** |
+| **Scene 1: Moody Plaza + HUD + Live CCTV (`960×540`, Vulkan)** | **`4.43 ms`** (`226 FPS`) | **`6.59 ms`** (`152 FPS`) | **`3.80 ms`** (`263 FPS`!) | **`85.3%`** | **`43.5%`** | **`0.00005%`** | Combined live 3D + P3 = **`10.39 ms` (`96.2 FPS`)**; `0` SLA breaches |
+| **Scene 1: Moody Plaza (`1280×720` HD, Vulkan)** | **`7.41 ms`** (`135 FPS`) | **`9.73 ms`** (`103 FPS`) | **`5.23 ms`** (`191 FPS`!) | **`94.8%`** | **`58.9%`** | **`0.00009%`** | Combined live 720p 3D + P3 = **`14.96 ms` (`66.8 FPS`!)**; `0` SLA breaches |
+| **Scene 2: Pillar Breach + Live Banner Destruction (`960×540`, Vulkan)** | **`3.49 ms`** (`287 FPS`) | **`5.22 ms`** (`192 FPS`) | **`3.04 ms`** (`329 FPS`!) | **`68.8%`** *(2 craters punched!)* | **`21.0%`** | **`0.00212%`** | `41` voxels carved + **`2` jagged rebar banner holes** cleanly excluded! |
+| **Scene 3: Mirror Hall + Close Bot-Back Combat (`960×540`, Vulkan)** | **`3.38 ms`** (`296 FPS`) | **`5.01 ms`** (`200 FPS`) | **`3.59 ms`** (`279 FPS`!) | **`66.9%`** | **`78.1%`** | **`0.00041%`** | Articulated Soviet bots + angled backpacks + mirrors; combined **`8.60 ms` (`116 FPS`!)** |
+| **Scene 1: GTX 1050 Ti CUDA (`960×540`, PTX SFU)** | **`8.74 ms`** | `27.93 ms` (`35.8 FPS`) | **`2.86 ms`** (`350 FPS`!) | **`93.1%`** | **`59.0%`** | **`0.00011%`** | Same `gpu_bundle` PTX SFU; Win11 Optimus WDDM flush bottleneck (`GI-11`) |
+| **Scene 1: Intel UHD 630 Vulkan iGPU UMA (`960×540`)** | `32.44 ms` | `33.84 ms` (`29.6 FPS`) | **`3.03 ms`** (`330 FPS`!) | **`92.9%`** | **`58.9%`** | **`0.00000%`** | Portable `#gpu::kernel` runs unmodified on integrated laptop GPU w/ **0.0% bleed!** |
+| **Pass-2 Pure-Goose Trainer (`trainer.goose`, 3 scenes + Round-2 HNM)** | `480×270` × 120f | **`9.00 s` total** | N/A | **`91.85%` holdout** | **`100.0%` holdout** | **`99.97%` FG protect** | `train=26,169`, `holdout=9,612`, `205` hardest crater/HUD/smoke pixels ×3 mined; `98.89%` surf acc |
+| **Pass-2 Verification Suite (`games_pilot_verify.goose`)** | `960×540` × 24f | Vulkan live | **`2.88 ms`** (`347 FPS`!) | **`92.96%`** | **`49.96%`** | **`0.00000%`** | Q3 stop **`100.0 ms`**, RJ **`5.46×`**, `62` vox, **`2` banner holes**, `400` `#sm`, `--verdict=full PASS`, `0` unslop |
+
+### Theoretical Silicon Performance Floor Roofline Analysis (Pass 2)
+
+| Subsystem & Hardware | Theoretical Silicon Floor | Pass 1 Measured | **Pass 2 Measured (with 2× richer ACES/destruction/bots!)** | Efficiency vs Floor & Next Bottleneck to Crack |
+| :--- | :---: | :---: | :---: | :--- |
+| **GPU 3D Kernel (`960×540`, GTX 1050 Ti Pascal `112 GB/s`, `2.1 TFLOPS`, 768 CUDA cores)** | `~1.8–2.5 ms` (memory/SFU-bound 32-step DDA + SDF + shadows + bounce) | `4.86–5.95 ms` (software Newton `sqrt` + minimax `sin/cos/exp`) | **`3.38–4.43 ms`** (**1-cycle hardware SFU via `GI-01/GI-08` fix!**) | **~58–74% of theoretical floor!** Next wall: `GI-02` `float3` register packing & warp-coherent DDA binning (`~2.0 ms` achievable) |
+| **GPU Readback (`960×540` × 4B = `2.07 MB` fb, PCIe 3.0 x16 ~12 GB/s)** | `~0.35 ms` raw DMA (`~1.2 ms` Vulkan sync fence) | `1.78 ms` Vulkan / `23.9 ms` CUDA | **`1.63–2.16 ms` Vulkan** / `19.2 ms` CUDA (WDDM flush) | Vulkan at **~70% of sync-fence floor**; CUDA needs 1-frame async overlap ring (`GI-11`) to hit `<0.5 ms` visible stall |
+| **Black-Box P3 CPU ML (`960×540` scan + ROI T-MAC + Futamura MLP + warp, 12T AVX2 ~35 GB/s)** | `~1.2–1.8 ms` (2 MB frame scan + L1/L2 ROI T-MAC + bilinear relit warp) | `3.38–5.32 ms` | **`2.50–3.80 ms`** (`263–400 FPS`!, **`2.88 ms` verify avg**) | **~50–65% of theoretical floor!** Next wall: `f32x8` AVX2 Futamura `.gfm` v2 (`P3`) + `par for` stack arrays `>128 B` (`GI-15`) could push `<1.5 ms` (`660+ FPS`!) |
+
+#### Pass 1 Historical Baseline (for Progression Comparison)
+| Configuration | 3D Game GPU Kernel | 3D Game GPU E2E | Black-Box P3 CPU | Static Rec | Bot-Back Rec | FG Bleed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Pass-1 GTX 1050 Ti Vulkan `960×540` | `4.86–5.95 ms` | `6.64–9.76 ms` | `3.38 ms` | `88.4–89.4%` | `60.9–67.5%` | `0.00016%` |
+| Pass-1 GTX 1050 Ti Vulkan `1280×720` | `7.07–8.76 ms` | `10.11–12.19 ms` | `5.06–6.22 ms` | `86.0–95.8%` | `58.6–63.6%` | `0.00046%` |
 
 ### Head-to-Head vs Phase 44C & EmbyAd Architecture
 
@@ -78,3 +96,9 @@
    - Dividing foreground bleed pixels by *entire-screen* foreground pixels (dominated by the huge FPS rocket launcher far away from billboards) allowed a disabled-occlusion mutant to score `0.65% < 2.0%`. Tightening the verification gate to `< 0.05%` (while the real engine achieves **`0.00016%`** — 300× lower!) instantly killed `M7` (`7/7` killed, `0/7` survivors).
 6. **Surprise #6 — `stdlib/math.goose` Empty Namespace Blocked `#gpu::kernel` `sqrt` (`GI-08`) & `GlslEmitter` Short-Circuit RHS Blocked `gpu_bundle` SPIR-V (`GI-10`)!**
    - Dogfooding a real 840-LOC 3D raymarcher caught 7 actionable compiler/stdlib gaps (`GI-08`–`GI-14`) with exact `file:line` repros for the main `fork` agent — proving the immense value of non-toy flagship demos!
+7. **Surprise #7 — Fixing `GI-01` & `GI-08` (1-Cycle GPU SFU Intrinsics) Made Pass 2 FASTER Than Pass 1 Despite 2× Heavier Cinema Shading!**
+   - Pass 2 added ACES filmic tonemapping, sRGB gamma, 4 warm sodium sconces, oily puddles, damp concrete grime, 6-part articulated Soviet bots, 5-part brushed-steel launcher, lower-left smoked-glass HUD, absorptive dark rocket smoke + ballistic sparks, and 3D parallax blasted banner rebar craters — yet replacing software Newton `sqrt` + minimax `sin/cos/exp` with 1-cycle hardware SFU instructions (`sqrt.approx.f32`, `sin/cos/ex2/floor/ceil/fma`) DROPPED `k_render_arena` from `4.86–5.95 ms` down to **`3.38–4.43 ms` (`226–296 FPS`!)**!
+8. **Surprise #8 — Pass-2 Round-2 Hard-Negative Mining on Destroyed Banner Craters + HUD + Smoke Drove Live FG Bleed to `0.00000%`!**
+   - Without Hard-Negative Mining, desaturated moody cyan/rust billboards can easily bleed onto glowing ember crater rims, soot coronas, or smoked-glass HUD borders. Mining the `205` hardest false-positive pixels across all 3 cinema scenes and oversampling them 3× in `trainer.goose` (`9.00 s` total!) achieved **`99.97%` holdout FG protection**, **`100.0%` bot-back holdout recall**, and **`0.00000%` live FG bleed** in `games_pilot_verify` and on Intel UHD 630 — cleanly wrapping ads around BOTH blasted jagged rebar holes AND mid-air rocket fireballs!
+9. **Surprise #9 — Pinning CUDA Readback (`GI-11`) Exposed the Real Win11 Optimus WDDM Flush Wall!**
+   - Routing `goose_cuda_dtoh_sync_u32` through persistent pinned `g_stage_pool` saved ~3 ms (`30.8 -> 27.9 ms`), revealing that the remaining ~19 ms on Win11 laptops with hybrid Intel/NVIDIA Optimus is the synchronous WDDM command-queue flush per `cuStreamSynchronize` — proving that a 1-frame async double-buffered ring (not just pinned alloc) is the true fix for CUDA parity!
