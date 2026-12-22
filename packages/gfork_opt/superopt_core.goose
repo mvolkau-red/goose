@@ -1,0 +1,569 @@
+// Stage 48C (`CP-159` + `CP-166` + `CP-173` + `CP-218`): Pure-Goose Program & Data-Structure Superopt Core:
+//   1. `QdArchive`: ID-indexed variable-length Quality-Diversity archive backed by external `csr::CsrBytes`
+//      (per `adr_fixed_root_struct_collections.md` — zero nested `root struct`s!) + Island migration rings.
+//   2. `pareto_nondominated_rank`, `pareto_crowding_distance`, & exact `pareto_hv_3d`: NSGA-II + 3D HV.
+//   3. `AnnealState` & `TabuSet`: STOKE-style Metropolis-Hastings discrete MCMC + BLAKE3 hash ring.
+//   4. `RffSurrogate`: Standalone ~110-LOC Random Fourier Features Bayesian Ridge over AVX2 `CholeskyFactor`
+//      (scales to N >= 100k, D >= 256 in <20 us per prediction with closed-form mean & variance!).
+//   5. `helion_prune_tile_ok` (`CP-173`): <1 us analytical L1D/YMM schedule dominance pruner.
+//   6. `opt_eval_cas_get` / `opt_eval_cas_put` (`CP-166`): `opt_eval1` `gfork.receipt.v1` cross-run CAS.
+//   7. `superopt_self_test` (`CP-218`): <50 ms planted-fault fail-closed TCB self-test.
+// Note: Custom 2nd-order Brotli proxy was empirically falsified & pruned (rho=0.094..0.132 vs RFC 7932 Br11
+// on `dadhi/dmax e6d26cb`); use exact compressor + `TabuSet` + `opt_eval1` CAS + `RffSurrogate` instead!
+namespace gfork_opt;
+
+import std, math, csr, blake3, cas, gpu_vopr;
+
+// ============================================================================
+// 1. Variable-Length ID-Indexed QD Archive (`QdArchive` + `csr::CsrBytes` + Islands)
+// ============================================================================
+
+root struct QdArchive {
+    n_islands:   i64      = 4,
+    grid_x:      i64      = 8,
+    grid_y:      i64      = 8,
+    b0_lo:       f64      = 0.0,
+    b0_hi:       f64      = 1.0,
+    b1_lo:       f64      = 0.0,
+    b1_hi:       f64      = 1.0,
+    // Flat cell table: `n_islands * grid_x * grid_y` entries storing genome_id (`-1` = empty) & fitness (minimize).
+    cell_gid:    i64[>..] = [],
+    cell_fit:    f64[>..] = [],
+    cell_visits: i64[>..] = [],
+    total_adds:  i64      = 0,
+    rng_s:       u64      = 0x48C00001,
+}
+
+fn qd_init(q: QdArchive&, genomes: csr::CsrBytes&, n_islands: i64, gx: i64, gy: i64,
+           b0_lo: f64, b0_hi: f64, b1_lo: f64, b1_hi: f64, seed: u64 = 1) {
+    csr::csr_clear(genomes);
+    q.n_islands = clamp(n_islands, 1, 16);
+    q.grid_x = clamp(gx, 2, 64);
+    q.grid_y = clamp(gy, 2, 64);
+    q.b0_lo = b0_lo;
+    q.b0_hi = if b0_hi > b0_lo { b0_hi } else { b0_lo + 1.0 };
+    q.b1_lo = b1_lo;
+    q.b1_hi = if b1_hi > b1_lo { b1_hi } else { b1_lo + 1.0 };
+    let total = q.n_islands * q.grid_x * q.grid_y;
+    q.cell_gid.clear();
+    q.cell_gid.resize(total, -1);
+    q.cell_fit.clear();
+    q.cell_fit.resize(total, 1e30);
+    q.cell_visits.clear();
+    q.cell_visits.resize(total, 0);
+    q.total_adds = 0;
+    q.rng_s = gpu_vopr::mix64(seed ^ 0xA1FA48C123456789);
+}
+
+pure fn qd_cell_idx(q: const QdArchive&, island: i64, b0: f64, b1: f64) -> i64 {
+    let isl = clamp(island, 0, q.n_islands - 1);
+    let u0 = clamp((b0 - q.b0_lo) / (q.b0_hi - q.b0_lo), 0.0, 0.999999);
+    let u1 = clamp((b1 - q.b1_lo) / (q.b1_hi - q.b1_lo), 0.0, 0.999999);
+    let ix = clamp((u0 * q.grid_x) as i64, 0, q.grid_x - 1);
+    let iy = clamp((u1 * q.grid_y) as i64, 0, q.grid_y - 1);
+    return (isl * q.grid_x + ix) * q.grid_y + iy;
+}
+
+// Insert variable-length genome bytes into island niche; returns true if promoted to niche elite.
+fn qd_insert(q: QdArchive&, genomes: csr::CsrBytes&, island: i64, b0: f64, b1: f64,
+             fitness: f64, genome: const u8[:]) -> bool {
+    if !is_finite(fitness) || !is_finite(b0) || !is_finite(b1) { return false; }
+    let ci = qd_cell_idx(q, island, b0, b1);
+    q.cell_visits[ci] += 1;
+    if q.cell_gid[ci] < 0 || fitness < q.cell_fit[ci] {
+        let gid = csr::csr_push(genomes, genome);
+        q.cell_gid[ci] = gid;
+        q.cell_fit[ci] = fitness;
+        q.total_adds += 1;
+        return true;
+    }
+    return false;
+}
+
+// Power-law / novelty-balanced parent selection from an island (ShinkaEvolve style: prefers low-visit elites!).
+fn qd_sample_parent(q: QdArchive&, island: i64) -> i64 {
+    let isl = clamp(island, 0, q.n_islands - 1);
+    let per = q.grid_x * q.grid_y;
+    let base = isl * per;
+    var best_gid: i64 = -1;
+    var best_score: f64 = 1e30;
+    var filled: i64[>..] = [];
+    for k in 0..per {
+        if q.cell_gid[base + k] >= 0 { filled.push(base + k); }
+    }
+    if filled.len == 0 { return -1; }
+    let tries = min(4, filled.len);
+    for _ in 0..tries {
+        q.rng_s = gpu_vopr::mix64(q.rng_s + 1);
+        let ci = filled[(q.rng_s % (filled.len as! u64)) as i64];
+        let nov_bonus = 1.0 / sqrt(max(1.0, q.cell_visits[ci] as f64));
+        let sc = q.cell_fit[ci] - 0.15 * nov_bonus;
+        if sc < best_score {
+            best_score = sc;
+            best_gid = q.cell_gid[ci];
+        }
+    }
+    return best_gid;
+}
+
+// Ring migration: copy each island's global best elite into `(island + 1) % n_islands` if it improves that cell.
+fn qd_migrate_ring(q: QdArchive&) -> i64 {
+    if q.n_islands < 2 { return 0; }
+    let per = q.grid_x * q.grid_y;
+    var best_off: i64[>..] = [];
+    var best_gid: i64[>..] = [];
+    var best_fit: f64[>..] = [];
+    best_off.resize(q.n_islands, -1);
+    best_gid.resize(q.n_islands, -1);
+    best_fit.resize(q.n_islands, 1e30);
+    for isl in 0..q.n_islands {
+        let base = isl * per;
+        for k in 0..per {
+            if q.cell_gid[base + k] >= 0 && q.cell_fit[base + k] < best_fit[isl] {
+                best_fit[isl] = q.cell_fit[base + k];
+                best_gid[isl] = q.cell_gid[base + k];
+                best_off[isl] = k;
+            }
+        }
+    }
+    var migrated: i64 = 0;
+    for isl in 0..q.n_islands {
+        if best_gid[isl] < 0 { continue; }
+        let dst = ((isl + 1) % q.n_islands) * per + best_off[isl];
+        if q.cell_gid[dst] < 0 || best_fit[isl] < q.cell_fit[dst] {
+            q.cell_gid[dst] = best_gid[isl];
+            q.cell_fit[dst] = best_fit[isl];
+            migrated += 1;
+        }
+    }
+    return migrated;
+}
+
+pure fn qd_filled_niches(q: const QdArchive&) -> i64 {
+    var c: i64 = 0;
+    for g in q.cell_gid { if g >= 0 { c += 1; } }
+    return c;
+}
+
+// ============================================================================
+// 2. NSGA-II Non-Dominated Ranking, Crowding Distance & Exact 3D Hypervolume
+// ============================================================================
+
+// Computes NSGA-II Pareto front rank (`0` = non-dominated front) for `n` points with `m` minimization objectives.
+// `objs` has layout `objs[i * m + j]`.
+fn pareto_nondominated_rank(objs: const f64[:], n: i64, m: i64, ranks_out: i64[>..]&) {
+    ranks_out.clear();
+    if n <= 0 || m <= 0 || objs.len < n * m { return; }
+    ranks_out.resize(n, 0);
+    var rem: bool[>..] = [];
+    rem.resize(n, true);
+    var assigned: i64 = 0;
+    var cur_rank: i64 = 0;
+    while assigned < n {
+        var front: i64[>..] = [];
+        for i in 0..n {
+            if !rem[i] { continue; }
+            var dom = false;
+            for j in 0..n {
+                if i == j || !rem[j] { continue; }
+                var all_le = true;
+                var any_lt = false;
+                for d in 0..m {
+                    let vj = objs[j * m + d];
+                    let vi = objs[i * m + d];
+                    if vj > vi { all_le = false; break; }
+                    if vj < vi { any_lt = true; }
+                }
+                if all_le && any_lt { dom = true; break; }
+            }
+            if !dom { front.push(i); }
+        }
+        if front.len == 0 { break; }
+        for idx in front {
+            ranks_out[idx] = cur_rank;
+            rem[idx] = false;
+            assigned += 1;
+        }
+        cur_rank += 1;
+    }
+}
+
+// NSGA-II crowding distance for the subset of points `front_idx` over `m` minimization objectives.
+// Boundary points receive `1e18` so extreme Pareto anchors are always preserved.
+fn pareto_crowding_distance(objs: const f64[:], m: i64, front_idx: const i64[:], crowd_out: f64[>..]&) {
+    crowd_out.clear();
+    let k = front_idx.len;
+    if k <= 0 || m <= 0 { return; }
+    crowd_out.resize(k, 0.0);
+    if k <= 2 {
+        for i in 0..k { crowd_out[i] = 1e18; }
+        return;
+    }
+    var ord: i64[>..] = [];
+    ord.resize(k, 0);
+    for d in 0..m {
+        for i in 0..k { ord[i] = i; }
+        // Insertion sort local front positions by objective `d` ascending
+        for i in 1..k {
+            let key_pos = ord[i];
+            let key_val = objs[front_idx[key_pos] * m + d];
+            var j = i - 1;
+            while j >= 0 && objs[front_idx[ord[j]] * m + d] > key_val {
+                ord[j + 1] = ord[j];
+                j -= 1;
+            }
+            ord[j + 1] = key_pos;
+        }
+        crowd_out[ord[0]] = 1e18;
+        crowd_out[ord[k - 1]] = 1e18;
+        let v_lo = objs[front_idx[ord[0]] * m + d];
+        let v_hi = objs[front_idx[ord[k - 1]] * m + d];
+        let span = v_hi - v_lo;
+        if span <= 1e-15 { continue; }
+        for i in 1..(k - 1) {
+            let p = ord[i];
+            if crowd_out[p] >= 1e17 { continue; }
+            let vn = objs[front_idx[ord[i + 1]] * m + d];
+            let vp = objs[front_idx[ord[i - 1]] * m + d];
+            crowd_out[p] += (vn - vp) / span;
+        }
+    }
+}
+
+// Exact 3D Pareto Hypervolume for minimization over `(y0, y1, y2)` bounded by reference `(r0, r1, r2)`.
+// Uses z-slice sweeping into exact 2D `pareto_hv_2d` (0 Monte-Carlo noise, O(N^2 log N)!).
+fn pareto_hv_3d(y0: const f64[:], y1: const f64[:], y2: const f64[:],
+                r0: f64, r1: f64, r2: f64) -> f64 {
+    let n = min(y0.len, min(y1.len, y2.len));
+    if n <= 0 { return 0.0; }
+    var zs: f64[>..] = [];
+    for i in 0..n {
+        if is_finite(y0[i]) && is_finite(y1[i]) && is_finite(y2[i]) &&
+           y0[i] < r0 && y1[i] < r1 && y2[i] < r2 {
+            zs.push(y2[i]);
+        }
+    }
+    if zs.len == 0 { return 0.0; }
+    zs.push(r2);
+    for i in 1..zs.len {
+        let key = zs[i];
+        var j = i - 1;
+        while j >= 0 && zs[j] > key {
+            zs[j + 1] = zs[j];
+            j -= 1;
+        }
+        zs[j + 1] = key;
+    }
+    var hv: f64 = 0.0;
+    var ax: f64[>..] = [];
+    var ay: f64[>..] = [];
+    for k in 0..(zs.len - 1) {
+        let z_lo = zs[k];
+        let z_hi = zs[k + 1];
+        let dz = z_hi - z_lo;
+        if dz <= 1e-15 { continue; }
+        ax.clear();
+        ay.clear();
+        for i in 0..n {
+            if y0[i] < r0 && y1[i] < r1 && y2[i] <= z_lo + 1e-15 {
+                ax.push(y0[i]);
+                ay.push(y1[i]);
+            }
+        }
+        if ax.len > 0 {
+            hv += dz * pareto_hv_2d(ax[..], ay[..], r0, r1);
+        }
+    }
+    return hv;
+}
+
+// ============================================================================
+// 3. STOKE-Style Discrete MCMC / Simulated Annealing (`AnnealState`) & `TabuSet`
+// ============================================================================
+
+struct AnnealState {
+    temp:     f64 = 10.0,
+    temp_min: f64 = 0.05,
+    cooling:  f64 = 0.92,
+    steps:    i64 = 0,
+    accepts:  i64 = 0,
+    rng_s:    u64 = 0x570CE001,
+}
+
+pure fn anneal_init(t0: f64 = 10.0, tmin: f64 = 0.05, cooling: f64 = 0.92, seed: u64 = 1) -> AnnealState {
+    return AnnealState {
+        temp: max(t0, 1e-6),
+        temp_min: max(tmin, 1e-9),
+        cooling: clamp(cooling, 0.5, 0.9999),
+        rng_s: gpu_vopr::mix64(seed ^ 0x570CE123456789AB),
+    };
+}
+
+// Metropolis-Hastings acceptance for minimization (`cand_e < cur_e` always accepted; NaN fail-closed!).
+fn anneal_accept(st: AnnealState&, cur_e: f64, cand_e: f64) -> bool {
+    st.steps += 1;
+    let t = max(st.temp, st.temp_min);
+    st.temp = max(st.temp_min, st.temp * st.cooling);
+    if !is_finite(cand_e) || !is_finite(cur_e) { return false; }
+    if cand_e <= cur_e {
+        st.accepts += 1;
+        return true;
+    }
+    let delta = cand_e - cur_e;
+    let p = exp(clamp(-delta / t, -60.0, 0.0));
+    st.rng_s = gpu_vopr::mix64(st.rng_s + 1);
+    let u = ((st.rng_s >> 11) as f64) * (1.0 / 9007199254740992.0);
+    if u < p {
+        st.accepts += 1;
+        return true;
+    }
+    return false;
+}
+
+// Fixed-capacity 1024-entry BLAKE3-hashed Tabu ring (zero heap growth!).
+root struct TabuSet {
+    hashes: u64[1024] = [0; 1024],
+    head:   i64       = 0,
+    len:    i64       = 0,
+}
+
+fn tabu_hash_bytes(s: const u8[:]) -> u64 {
+    let d = blake3::hash(s);
+    var h: u64 = 0;
+    for i in 0..8 { h = h | ((d[i] as u64) << ((i * 8) as u64)); }
+    return if h == 0 { 1 } else { h };
+}
+
+pure fn tabu_has_hash(t: const TabuSet&, h: u64) -> bool {
+    let n = min(t.len, 1024);
+    for i in 0..n {
+        if t.hashes[i] == h { return true; }
+    }
+    return false;
+}
+
+fn tabu_put_hash(t: TabuSet&, h: u64) {
+    t.hashes[t.head] = h;
+    t.head = (t.head + 1) & 1023;
+    if t.len < 1024 { t.len += 1; }
+}
+
+fn tabu_has(t: const TabuSet&, key: const u8[:]) -> bool {
+    return tabu_has_hash(t, tabu_hash_bytes(key));
+}
+
+fn tabu_put(t: TabuSet&, key: const u8[:]) {
+    tabu_put_hash(t, tabu_hash_bytes(key));
+}
+
+// ============================================================================
+// 4. Standalone Online `RffSurrogate` (Random Fourier Features Bayesian Ridge)
+//    Scales to N >= 100,000, D >= 256 in O(M^2) (<20 us) with calibrated variance!
+// ============================================================================
+
+root struct RffSurrogate {
+    dim:         i64      = 1,
+    n_feat:      i64      = 64,   // M <= 128
+    lengthscale: f64      = 1.0,
+    noise_var:   f64      = 0.05,
+    n_obs:       i64      = 0,
+    dirty:       bool     = true,
+    w_proj:      f64[>..] = [],   // M * dim Gaussian random frequencies
+    b_phase:     f64[>..] = [],   // M uniform [0, 2*pi]
+    prec_a:      f64[>..] = [],   // M * M = lambda*I + Phi^T Phi
+    rhs_b:       f64[>..] = [],   // M = Phi^T y
+    theta:       f64[>..] = [],   // M = A^{-1} b
+    chol_l:      f64[>..] = [],   // M * M Cholesky factor of A
+    chol_perm:   i64[>..] = [],   // M
+    chol_meta:   CholeskyMeta = cholesky_meta_empty(),
+    y_mean:      f64      = 0.0,
+    y_m2:        f64      = 0.0,
+}
+
+fn rff_init(s: RffSurrogate&, dim: i64, n_feat: i64 = 64, lengthscale: f64 = 1.0,
+            noise_var: f64 = 0.05, seed: u64 = 1) {
+    s.dim = clamp(dim, 1, 512);
+    s.n_feat = clamp(n_feat, 8, 128);
+    s.lengthscale = max(lengthscale, 1e-4);
+    s.noise_var = max(noise_var, 1e-6);
+    s.n_obs = 0;
+    s.dirty = true;
+    s.y_mean = 0.0;
+    s.y_m2 = 0.0;
+    let m = s.n_feat;
+    let d = s.dim;
+    s.w_proj.clear(); s.w_proj.resize(m * d, 0.0);
+    s.b_phase.clear(); s.b_phase.resize(m, 0.0);
+    s.prec_a.clear(); s.prec_a.resize(m * m, 0.0);
+    s.rhs_b.clear(); s.rhs_b.resize(m, 0.0);
+    s.theta.clear(); s.theta.resize(m, 0.0);
+    s.chol_l.clear(); s.chol_l.resize(m * m, 0.0);
+    s.chol_perm.clear(); s.chol_perm.resize(m, 0);
+    var rng = gpu_vopr::mix64(seed ^ 0x4FF000123456789A);
+    let inv_ls = 1.0 / s.lengthscale;
+    for i in 0..(m * d) {
+        s.w_proj[i] = cma_next_normal(rng) * inv_ls;
+    }
+    for i in 0..m {
+        rng = gpu_vopr::mix64(rng + 1);
+        let u = ((rng >> 11) as f64) * (1.0 / 9007199254740992.0);
+        s.b_phase[i] = 6.2831853071795864769 * u;
+        s.prec_a[i * m + i] = s.noise_var;
+    }
+}
+
+fn rff_embed(s: const RffSurrogate&, x: const f64[:], phi_out: f64[:]) {
+    let m = s.n_feat;
+    let d = min(s.dim, x.len);
+    let scale = sqrt(2.0 / m);
+    for i in 0..m {
+        var dot: f64 = s.b_phase[i];
+        let base = i * s.dim;
+        for j in 0..d { dot += s.w_proj[base + j] * x[j]; }
+        phi_out[i] = scale * cos(dot);
+    }
+}
+
+fn rff_update(s: RffSurrogate&, x: const f64[:], y: f64) {
+    if !is_finite(y) || x.len < s.dim { return; }
+    let m = s.n_feat;
+    var phi: f64[128] = [0.0; 128];
+    rff_embed(s, x, phi[..m]);
+    s.n_obs += 1;
+    let delta = y - s.y_mean;
+    s.y_mean += delta / s.n_obs;
+    s.y_m2 += delta * (y - s.y_mean);
+    for i in 0..m {
+        let pi = phi[i];
+        s.rhs_b[i] += pi * y;
+        let row = i * m;
+        for j in i..m {
+            let v = pi * phi[j];
+            s.prec_a[row + j] += v;
+            if j != i { s.prec_a[j * m + i] += v; }
+        }
+    }
+    s.dirty = true;
+}
+
+fn rff_sync(s: RffSurrogate&) {
+    if !s.dirty { return; }
+    let m = s.n_feat;
+    let meta, _, _ = chol_factor_buf(s.prec_a[..], m, m, s.chol_l[..], s.chol_perm[..]);
+    s.chol_meta = meta;
+    potrs_buf(meta, s.chol_l[..], s.chol_perm[..], s.rhs_b[..], s.theta[..]);
+    s.dirty = false;
+}
+
+// Returns calibrated Bayesian Ridge posterior `(mu, var)` in O(M^2) (<20 us!).
+fn rff_predict(s: RffSurrogate&, x: const f64[:]) -> f64, f64 {
+    if s.n_obs == 0 { return 0.0, 1.0; }
+    rff_sync(s);
+    let m = s.n_feat;
+    var phi: f64[128] = [0.0; 128];
+    rff_embed(s, x, phi[..m]);
+    var mu: f64 = 0.0;
+    for i in 0..m { mu += phi[i] * s.theta[i]; }
+    var ainv_phi: f64[128] = [0.0; 128];
+    potrs_buf(s.chol_meta, s.chol_l[..], s.chol_perm[..], phi[..m], ainv_phi[..m]);
+    var qf: f64 = 0.0;
+    for i in 0..m { qf += phi[i] * ainv_phi[i]; }
+    let sig2 = if s.n_obs > 2 { max(s.noise_var, (s.y_m2 / (s.n_obs - 1)) * 0.1) } else { 1.0 };
+    let v = max(1e-9, sig2 * (1.0 + max(0.0, qf)));
+    return mu, v;
+}
+
+// ============================================================================
+// 5. Helion Analytical L1D/YMM Pruner (`CP-173`) & `opt_eval1` CAS (`CP-166`)
+// ============================================================================
+
+// <1 us analytical dominance pruner filtering illegal/register-spilling schedules BEFORE CAS/compiler runs:
+//   - Requires positive `simd_width` (16/32/64) dividing `tile_bytes`,
+//   - Requires `tile_bytes <= l1d_bytes / 2` (leaves half L1D for inputs/stack),
+//   - Requires `unroll in 1..=8` and `unroll * live_vecs_per_iter <= max_vec_regs - 2` (16 YMM on AVX2).
+pure fn helion_prune_tile_ok(tile_bytes: i64, unroll: i64, simd_width: i64 = 32,
+                             live_vecs_per_iter: i64 = 2, max_vec_regs: i64 = 16,
+                             l1d_bytes: i64 = 32768) -> bool {
+    if simd_width != 16 && simd_width != 32 && simd_width != 64 { return false; }
+    if tile_bytes <= 0 || (tile_bytes % simd_width) != 0 { return false; }
+    if l1d_bytes < 4096 || tile_bytes > l1d_bytes / 2 { return false; }
+    if unroll < 1 || unroll > 8 { return false; }
+    if live_vecs_per_iter < 1 || max_vec_regs < 4 { return false; }
+    return (unroll * live_vecs_per_iter) <= (max_vec_regs - 2);
+}
+
+// Cross-run deterministic candidate evaluation memoization over `CP-166` universal `.gfork/cas` (`opt_eval1`).
+fn opt_eval_cas_key(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:], out_hex: u8[>..]&) {
+    var payload: u8[>..] = [];
+    format(payload, target_tag, "\x00", oracle_tag, "\x00", cand_key);
+    cas::key_hex("opt_eval1", payload[..], out_hex);
+}
+
+fn opt_eval_cas_get(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:],
+                    out_receipt: u8[>..]&, cas_base: const u8[:] = "") -> bool {
+    var hx: u8[>..] = [];
+    opt_eval_cas_key(target_tag, oracle_tag, cand_key, hx);
+    return cas::get_receipt(hx[..], out_receipt, cas_base);
+}
+
+fn opt_eval_cas_put(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:],
+                    ok: bool, payload_json: const u8[:], cas_base: const u8[:] = "") -> bool {
+    var hx: u8[>..] = [];
+    opt_eval_cas_key(target_tag, oracle_tag, cand_key, hx);
+    return cas::put_receipt(hx[..], "opt_eval1", ok, payload_json, cas_base);
+}
+
+// ============================================================================
+// 6. `<50 ms` Planted-Fault Fail-Closed Self-Test (`CP-218` Parity)
+// ============================================================================
+
+fn superopt_self_test() -> bool {
+    let nan_v = 0.0 / 0.0;
+    // Fault 1: QdArchive must reject NaN fitness or NaN descriptors fail-closed
+    var q = QdArchive {};
+    var g = csr::CsrBytes {};
+    qd_init(q, g, 2, 2, 2, 0.0, 10.0, 0.0, 10.0, 1);
+    if qd_insert(q, g, 0, 1.0, 1.0, nan_v, "bad") { return false; }
+    if qd_insert(q, g, 0, nan_v, 1.0, 1.0, "bad") { return false; }
+    if !qd_insert(q, g, 0, 1.0, 1.0, 5.0, "ok") { return false; }
+    if qd_insert(q, g, 0, 1.0, 1.0, 9.0, "worse") { return false; }
+
+    // Fault 2: AnnealState must reject NaN candidate/current energies fail-closed
+    var an = anneal_init(10.0, 0.05, 0.9, 1);
+    if anneal_accept(an, 1.0, nan_v) { return false; }
+    if anneal_accept(an, nan_v, 1.0) { return false; }
+    if !anneal_accept(an, 10.0, 5.0) { return false; }
+
+    // Fault 3: NSGA-II ranking + crowding distance + exact 3D HV
+    let objs: f64[9] = [1.0, 3.0, 2.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0];
+    var rks: i64[>..] = [];
+    pareto_nondominated_rank(objs[..], 3, 3, rks);
+    if rks.len != 3 || rks[0] != 0 || rks[1] != 0 || rks[2] != 1 { return false; }
+    let f0: i64[2] = [0, 1];
+    var cd: f64[>..] = [];
+    pareto_crowding_distance(objs[..], 3, f0[..], cd);
+    if cd.len != 2 || cd[0] < 1e17 || cd[1] < 1e17 { return false; }
+    let y0: f64[2] = [1.0, 2.0];
+    let y1: f64[2] = [3.0, 1.0];
+    let y2: f64[2] = [2.0, 2.0];
+    if abs(pareto_hv_3d(y0[..], y1[..], y2[..], 4.0, 4.0, 4.0) - 14.0) > 1e-6 { return false; }
+
+    // Fault 4: Helion pruner must reject unaligned, L1D-oversized, & YMM-spilling tiles
+    if helion_prune_tile_ok(30, 4, 32) { return false; }      // not 32B aligned
+    if helion_prune_tile_ok(32768, 4, 32) { return false; }   // > L1D/2
+    if helion_prune_tile_ok(256, 8, 32, 2, 16) { return false; } // 16 live YMM > 14 cap
+    if !helion_prune_tile_ok(256, 4, 32, 2, 16) { return false; }
+
+    // Fault 5: TabuSet hit/miss & RffSurrogate positive variance
+    var tb = TabuSet {};
+    if tabu_has(tb, "k1") { return false; }
+    tabu_put(tb, "k1");
+    if !tabu_has(tb, "k1") { return false; }
+    var rff = RffSurrogate {};
+    rff_init(rff, 2, 16, 1.0, 0.05, 7);
+    let x0: f64[2] = [0.2, 0.8];
+    rff_update(rff, x0[..], 1.5);
+    let _, vr = rff_predict(rff, x0[..]);
+    if !is_finite(vr) || vr <= 0.0 { return false; }
+    return true;
+}

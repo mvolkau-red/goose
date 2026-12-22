@@ -3,7 +3,7 @@
 // + Single-LSN `SharedPage<u8>` `WalLearner` RYW Bridge across `GforkSearch` + `GforkColumns`!
 namespace gfork_evolve;
 
-import std, math, blake3, binary, vsimd, egraph, prof, gfork_search, gfork_columns, learner, smoothe, eggmind;
+import std, math, blake3, binary, vsimd, egraph, prof, gfork_search, gfork_search.code_features, gfork_columns, learner, smoothe, eggmind;
 
 // Multi-tenant Pattern-RAG isolation IDs (strictly enforced by `gfork_search` `doc_tenant == tenant_id`!):
 const TENANT_CLASS_A_SLOP: u32 = 1; // Proven lossless / Class-A slop exemplars
@@ -278,6 +278,15 @@ simd fn l2_normalize_256(v: f32[:]) {
     } else {
         v[0] = 1.0;
     }
+}
+
+// Cross-language (`Goose/JS/TS/C/Rust/Py/TLA+`) structural encoder delegating to `CP-160` leaf `code_features`.
+fn encode_structural_features_lang(src: const u8[:], lang: i64, vec_out: f32[>..]&) {
+    var v256: f32[256] = [0.0; 256];
+    code_features::encode_code_vec(src, lang, v256);
+    vec_out.clear();
+    vec_out.resize(RAG_VEC_DIM, 0.0);
+    for k in 0..256 { vec_out[k] = v256[k]; }
 }
 
 fn encode_structural_features(src: const u8[:], terms_out: u32[>..]&, imps_out: u16[>..]&, vec_out: f32[>..]&) {

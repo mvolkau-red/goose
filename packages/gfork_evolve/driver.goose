@@ -4,7 +4,13 @@
 // + Fail-Closed `--verdict=full --spec-lock` + `gfork_opt::SaviTest` Early-Kill + `cas` Caching!
 namespace gfork_evolve;
 
-import math, os, time, proc, blake3, cas, prof, gfork_opt, gfork_search, smoothe, pattern_rag, synth;
+import math, os, time, proc, blake3, cas, prof, gfork_opt, gfork_search, gfork_search.code_features, smoothe, pattern_rag, synth;
+
+// Stage 48C (`CP-159`): Target-aware anti-golfing policy (`StrictGoose` default vs `ExternalCompact` for JS/WASM).
+enum AntiGolfPolicy {
+    StrictGoose,
+    ExternalCompact,
+}
 
 // ============================================================================
 // 1. Law-2 Anti-Golfing Gate (Zero Reward-Hacking / Readability & Shield Preservation)
@@ -110,8 +116,8 @@ pure fn detect_source_shields(code: const u8[:]) -> u32 {
     return mask;
 }
 
-fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
-                      pmu_speedup: f64, out: AntiGolfReport&) -> bool {
+fn check_anti_golfing_with(base_src: const u8[:], cand_src: const u8[:],
+                           pmu_speedup: f64, policy: AntiGolfPolicy, out: AntiGolfReport&) -> bool {
     out.ok = true;
     out.reason.clear();
     if cand_src.len == 0 {
@@ -196,16 +202,29 @@ fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
     out.max_line_len = max_len;
     out.avg_ident_len = avg_id;
 
-    if max_len > 200 || max_semis >= 5 {
-        out.ok = false;
-        out.reason.append("Law-2 anti-golfing: excessive line density");
-        return false;
-    }
-    if id_cnt >= 8 && avg_id < 2.2 {
-        out.ok = false;
-        out.reason.append("Law-2 anti-golfing: obfuscated short identifiers");
-        return false;
-    }
+    match policy {
+        .StrictGoose => {
+            if max_len > 200 || max_semis >= 5 {
+                out.ok = false;
+                out.reason.append("Law-2 anti-golfing: excessive line density");
+                return false;
+            }
+            if id_cnt >= 8 && avg_id < 2.2 {
+                out.ok = false;
+                out.reason.append("Law-2 anti-golfing: obfuscated short identifiers");
+                return false;
+            }
+        },
+        .ExternalCompact => {
+            // Compact JS/TS/WASM sources (e.g. `dmax.js`) allow denser single-line helpers,
+            // but still reject runaway line-bloat (>2.5x) or minified 1-line dumps (>4096 chars/line).
+            if max_len > 4096 {
+                out.ok = false;
+                out.reason.append("ExternalCompact anti-golfing: single-line minified dump rejected");
+                return false;
+            }
+        },
+    };
     // NaN-safe bloat check: `!(pmu_speedup >= 1.15)` rejects NaN!
     if b_lines >= 4 && c_lines * 10 > b_lines * 25 && !(pmu_speedup >= 1.15) {
         out.ok = false;
@@ -225,6 +244,11 @@ fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
         }
     }
     return true;
+}
+
+fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
+                      pmu_speedup: f64, out: AntiGolfReport&) -> bool {
+    return check_anti_golfing_with(base_src, cand_src, pmu_speedup, AntiGolfPolicy.StrictGoose, out);
 }
 
 // ============================================================================
@@ -635,28 +659,13 @@ fn verify_candidate_with_spec_lock(gbin: const u8[:], cand_file: const u8[:],
     return extract_spec_lock_hex(out_json[..], got_hex) && synth_bytes_eq(got_hex[..], spec_lock_hex);
 }
 
-// Emits a plain git-reviewable unified diff between `base_src` and `cand_src`.
+// Emits a minimal git-reviewable Myers unified diff (`CP-160`) between `base_src` and `cand_src`.
 fn build_unified_diff(file_path: const u8[:], base_src: const u8[:], cand_src: const u8[:], out: u8[>..]&) {
     out.clear();
-    out.append(str("--- a/", file_path, "\n+++ b/", file_path, "\n@@ -1 +1 @@\n")[..]);
-    var pos: i64 = 0;
-    while pos < base_src.len {
-        var eol = pos;
-        while eol < base_src.len && base_src[eol] != '\n' { eol += 1; }
-        out.push('-');
-        out.append(base_src[pos..eol]);
-        out.push('\n');
-        pos = if eol < base_src.len { eol + 1 } else { base_src.len };
-    }
-    pos = 0;
-    while pos < cand_src.len {
-        var eol = pos;
-        while eol < cand_src.len && cand_src[eol] != '\n' { eol += 1; }
-        out.push('+');
-        out.append(cand_src[pos..eol]);
-        out.push('\n');
-        pos = if eol < cand_src.len { eol + 1 } else { cand_src.len };
-    }
+    var hunks: u8[>..] = [];
+    let _ = code_features::myers_diff_lines(base_src, cand_src, hunks);
+    format(out, "--- a/", file_path, "\n+++ b/", file_path, "\n");
+    out.append(hunks[..]);
 }
 
 // Zero-config `gfork_evolve::optimize(file, fn_name, cand_src, ...)`:
@@ -717,27 +726,9 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
         res.rag_hits = hits.len;
     }
 
-    // 4. Always-valid `SAVI` PMU gate (`CP-013` fail-closed: rejects `n_samp == 0`, `n_samp < 10`, non-finite, or !savi_ok!).
-    let safe_alpha = if is_finite_f64(cfg.alpha) && cfg.alpha > 0.0 && cfg.alpha <= 0.5 { cfg.alpha } else { 0.05 };
-    var savi = gfork_opt::savi_init(safe_alpha);
-    var bad_samp = base_samples.len < 10 || base_samples.len != cand_samples.len;
-    let n_samp = if bad_samp { 0 } else { base_samples.len };
-    var sum_base: f64 = 0.0;
-    var sum_cand: f64 = 0.0;
-    var savi_ok = false;
-    for i in 0..n_samp {
-        let b_ns = base_samples[i];
-        let c_ns = cand_samples[i];
-        if !is_finite_f64(b_ns) || !is_finite_f64(c_ns) || b_ns <= 0.0 || c_ns <= 0.0 {
-            bad_samp = true;
-            break;
-        }
-        sum_base += b_ns;
-        sum_cand += c_ns;
-        if gfork_opt::savi_update_pair(savi, c_ns, b_ns) { savi_ok = true; }
-    }
-    let speedup = if !bad_samp && sum_cand > 0.0 && sum_base > 0.0 { sum_base / sum_cand } else { 0.0 };
-    if bad_samp || speedup < 1.0 || !savi_ok {
+    // 4. Always-valid `SAVI` PMU gate via canonical `savi_eval_speedup` (`CP-159` dedup!).
+    let savi_pass, speedup = savi_eval_speedup(base_samples, cand_samples, cfg.alpha);
+    if !savi_pass {
         res.savi_rejected = true;
     }
 
