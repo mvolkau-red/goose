@@ -432,6 +432,38 @@ fn compute_cas_receipts_merkle_root(receipt_digests_csv: const u8[:], out_hex: u
 
 // Seals a binary produced by `goose build --verdict=full` in-place inside `.note.gfork.cert` / `.gfcert`
 // with Ed25519 + DICE* CDI + optional claims/CAS/asm/model receipts (leaving `.text` 100% untouched!).
+fn format_cert_json(ci: const CertInfo&, out_json: u8[>..]&) {
+    out_json.clear();
+    format(out_json, "{\"schema\":\"gfork.cert.v1\",\"verdict\":\"PASS\",\"mode\":");
+    json::format_string(out_json, ci.mode[..]);
+    format(out_json, ",\"text_blake3\":\"", ci.text_blake3[..],
+           "\",\"spec_lock_blake3\":\"", ci.spec_lock_blake3[..],
+           "\",\"hardened_spec_lock_blake3\":\"", ci.hardened_spec_lock[..],
+           "\",\"claims_receipt_blake3\":\"", ci.claims_receipt_blake3[..],
+           "\",\"cas_merkle_root\":\"", ci.cas_merkle_root[..],
+           "\",\"asm_verify_blake3\":\"", ci.asm_verify_blake3[..],
+           "\",\"model_mmr_blake3\":\"", ci.model_mmr_blake3[..],
+           "\",\"dice_cdi_blake3\":\"", ci.dice_cdi_blake3[..],
+           "\",\"contracts_proved\":", ci.contracts_proved,
+           ",\"contracts_total\":", ci.contracts_total,
+           ",\"laws_proved\":", ci.laws_proved,
+           ",\"bce_elided\":", ci.bce_elided,
+           ",\"surviving_traps\":", ci.surviving_traps,
+           ",\"assumed_extern_fns\":");
+    append_csv_json_array(out_json, ci.assumed_extern_csv[..]);
+    out_json.append(",\"trusted_fns\":");
+    append_csv_json_array(out_json, ci.trusted_fns_csv[..]);
+    out_json.append(",\"comptime_tcb_fns\":");
+    append_csv_json_array(out_json, ci.comptime_tcb_csv[..]);
+    out_json.append(",\"partial_recursive_fns\":");
+    append_csv_json_array(out_json, ci.partial_recursive_csv[..]);
+    out_json.append(",\"sig_alg\":\"Ed25519\",\"sig_b64\":");
+    json::format_string(out_json, ci.sig_b64[..]);
+    out_json.append(",\"pub_key_pem\":");
+    json::format_string(out_json, ci.pub_key_pem[..]);
+    out_json.push('}');
+}
+
 fn seal_binary_cert(bin_path: const u8[:], priv_pem: const u8[:], pub_pem: const u8[:],
                     claims_receipt_hex: const u8[:], cas_merkle_root_hex: const u8[:],
                     asm_verify_hex: const u8[:], model_mmr_hex: const u8[:],
@@ -504,34 +536,7 @@ fn seal_binary_cert(bin_path: const u8[:], priv_pem: const u8[:], pub_pem: const
     ci.pub_key_pem.clear(); ci.pub_key_pem.append(pub_pem);
 
     var out_json: u8[>..] = [];
-    format(out_json, "{\"schema\":\"gfork.cert.v1\",\"verdict\":\"PASS\",\"mode\":");
-    json::format_string(out_json, ci.mode[..]);
-    format(out_json, ",\"text_blake3\":\"", ci.text_blake3[..],
-           "\",\"spec_lock_blake3\":\"", ci.spec_lock_blake3[..],
-           "\",\"hardened_spec_lock_blake3\":\"", ci.hardened_spec_lock[..],
-           "\",\"claims_receipt_blake3\":\"", ci.claims_receipt_blake3[..],
-           "\",\"cas_merkle_root\":\"", ci.cas_merkle_root[..],
-           "\",\"asm_verify_blake3\":\"", ci.asm_verify_blake3[..],
-           "\",\"model_mmr_blake3\":\"", ci.model_mmr_blake3[..],
-           "\",\"dice_cdi_blake3\":\"", ci.dice_cdi_blake3[..],
-           "\",\"contracts_proved\":", ci.contracts_proved,
-           ",\"contracts_total\":", ci.contracts_total,
-           ",\"laws_proved\":", ci.laws_proved,
-           ",\"bce_elided\":", ci.bce_elided,
-           ",\"surviving_traps\":", ci.surviving_traps,
-           ",\"assumed_extern_fns\":");
-    append_csv_json_array(out_json, ci.assumed_extern_csv[..]);
-    out_json.append(",\"trusted_fns\":");
-    append_csv_json_array(out_json, ci.trusted_fns_csv[..]);
-    out_json.append(",\"comptime_tcb_fns\":");
-    append_csv_json_array(out_json, ci.comptime_tcb_csv[..]);
-    out_json.append(",\"partial_recursive_fns\":");
-    append_csv_json_array(out_json, ci.partial_recursive_csv[..]);
-    out_json.append(",\"sig_alg\":\"Ed25519\",\"sig_b64\":");
-    json::format_string(out_json, ci.sig_b64[..]);
-    out_json.append(",\"pub_key_pem\":");
-    json::format_string(out_json, ci.pub_key_pem[..]);
-    out_json.push('}');
+    format_cert_json(ci, out_json);
 
     if out_json.len > sec.pay_cap {
         err_out.append("sealed cert exceeds section capacity");
@@ -686,6 +691,204 @@ fn model_slot_admit_swap(host_bin: const u8[:], model_mmr_hex: const u8[:],
     if !verify_binary_cert(host_bin, pol, ci, err_out) { return false; }
     if ci.model_mmr_blake3[..] != model_mmr_hex {
         err_out.append("binary certificate model_mmr_blake3 does not bind requested model");
+        return false;
+    }
+    return true;
+}
+
+// Phase 48B (`CP-218`): `<200 ms` 5-mutation planted-fault TCB `--self-test` for `.note.gfork.cert`.
+// Builds a valid synthetic ELF64 binary in memory (`.text` + `.note.gfork.cert` + `.shstrtab`),
+// seals it with an ephemeral Ed25519 keypair + DICE* CDI, verifies the baseline PASSES, and then
+// asserts 5/5 fail-closed rejections on tampered `.text`, Ed25519 sig, receipt hash, TCB, and CDI.
+fn build_synthetic_elf64_cert_bin(text_bytes: const u8[:], cert_json: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let shstr = "\0.text\0.note.gfork.cert\0.shstrtab\0";
+    let hdr_sz: i64 = 64;
+    let text_off = hdr_sz;
+    let cert_off = text_off + text_bytes.len;
+    let cert_sz = CERT_HDR_BYTES + cert_json.len;
+    let shstr_off = cert_off + cert_sz;
+    let sh_off = ((shstr_off + shstr.len + 7) / 8) * 8;
+    let total = sh_off + 4 * 64;
+    out.resize(total, 0);
+
+    // ELF64 header
+    out[0] = 0x7F; out[1] = 'E'; out[2] = 'L'; out[3] = 'F';
+    out[4] = 2; out[5] = 1; out[6] = 1;
+    binary::put_u16le(out[..], 16, 2);
+    binary::put_u16le(out[..], 18, 62);
+    binary::put_u32le(out[..], 20, 1);
+    binary::put_u64le(out[..], 40, sh_off as! u64);
+    binary::put_u16le(out[..], 52, 64);
+    binary::put_u16le(out[..], 58, 64);
+    binary::put_u16le(out[..], 60, 4);
+    binary::put_u16le(out[..], 62, 3);
+
+    for i in 0..text_bytes.len { out[text_off + i] = text_bytes[i]; }
+    for i in 0..CERT_MAGIC.len { out[cert_off + i] = CERT_MAGIC[i]; }
+    binary::put_u32le(out[..], cert_off + 12, cert_json.len as! u32);
+    for i in 0..cert_json.len { out[cert_off + CERT_HDR_BYTES + i] = cert_json[i]; }
+    for i in 0..shstr.len { out[shstr_off + i] = shstr[i]; }
+
+    // Section 1: .text (SHT_PROGBITS = 1)
+    let s1 = sh_off + 64;
+    binary::put_u32le(out[..], s1 + 0, 1);
+    binary::put_u32le(out[..], s1 + 4, 1);
+    binary::put_u64le(out[..], s1 + 24, text_off as! u64);
+    binary::put_u64le(out[..], s1 + 32, text_bytes.len as! u64);
+
+    // Section 2: .note.gfork.cert (SHT_NOTE = 7)
+    let s2 = sh_off + 128;
+    binary::put_u32le(out[..], s2 + 0, 7);
+    binary::put_u32le(out[..], s2 + 4, 7);
+    binary::put_u64le(out[..], s2 + 24, cert_off as! u64);
+    binary::put_u64le(out[..], s2 + 32, cert_sz as! u64);
+
+    // Section 3: .shstrtab (SHT_STRTAB = 3)
+    let s3 = sh_off + 192;
+    binary::put_u32le(out[..], s3 + 0, 24);
+    binary::put_u32le(out[..], s3 + 4, 3);
+    binary::put_u64le(out[..], s3 + 24, shstr_off as! u64);
+    binary::put_u64le(out[..], s3 + 32, shstr.len as! u64);
+}
+
+fn self_test_cert_admit(err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    var priv: u8[>..] = [];
+    var pub:  u8[>..] = [];
+    if tls_crypto::keygen_pem(tls_crypto::ALG_ED25519, priv, pub) != 1 {
+        err_out.append("self_test_cert_admit: keygen_pem(Ed25519) failed");
+        return false;
+    }
+    let text_b = "\x55\x48\x89\xE5\xB8\x2A\x00\x00\x00\x5D\xC3\x90\x90\x90\x90\x90";
+    var text_hex: u8[>..] = [];
+    blake3::hash_hex(text_b, text_hex);
+    var sl_hex: u8[>..] = [];
+    blake3::hash_hex("gfork.selftest.spec_lock.v1", sl_hex);
+    var rcpt_hex: u8[>..] = [];
+    blake3::hash_hex("gfork.receipt.v1.selftest", rcpt_hex);
+
+    var ci = CertInfo { .. };
+    ci.schema.append("gfork.cert.v1");
+    ci.verdict.append("PASS");
+    ci.mode.append("full");
+    ci.text_blake3.append(text_hex[..]);
+    ci.spec_lock_blake3.append(sl_hex[..]);
+    ci.hardened_spec_lock.append(sl_hex[..]);
+    ci.claims_receipt_blake3.append(rcpt_hex[..]);
+    ci.cas_merkle_root.append(rcpt_hex[..]);
+    ci.asm_verify_blake3.append(CERT_ZERO_HEX64);
+    ci.model_mmr_blake3.append(CERT_ZERO_HEX64);
+    derive_cert_dice_cdi(ci, ci.dice_cdi_blake3);
+    var sign_in: u8[>..] = [];
+    format(sign_in, "gfork.cert.v1\n", ci.dice_cdi_blake3[..]);
+    var sig_raw: u8[>..] = [];
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv[..], sign_in[..], sig_raw) {
+        err_out.append("self_test_cert_admit: jws_sign failed");
+        return false;
+    }
+    ci.sig_alg.append("Ed25519");
+    base64::encode(ci.sig_b64, sig_raw[..]);
+
+    var cert_json: u8[>..] = [];
+    format_cert_json(ci, cert_json);
+    var bin: u8[>..] = [];
+    build_synthetic_elf64_cert_bin(text_b, cert_json[..], bin);
+
+    var pol = CertAdmitPolicy { .. };
+    pol.trusted_pub_pem.append(pub[..]);
+    pol.expected_spec_lock.append(sl_hex[..]);
+    pol.expected_cas_root.append(rcpt_hex[..]);
+
+    var out_ci = CertInfo { .. };
+    var cerr: u8[>..] = [];
+    if !verify_binary_cert(bin[..], pol, out_ci, cerr) {
+        format(err_out, "self_test_cert_admit: valid baseline rejected: ", cerr[..]);
+        return false;
+    }
+
+    // Mutant 1: flip 1 byte in `.text`
+    var m1 = copy(bin);
+    m1[64] ^= 0x01;
+    if verify_binary_cert(m1[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M1 (.text flip) was NOT rejected");
+        return false;
+    }
+
+    // Mutant 2: flip 1 byte in Ed25519 signature (`sig_b64`)
+    let orig_sig0 = ci.sig_b64[0];
+    ci.sig_b64[0] = if orig_sig0 == 'A' { 'B' } else { 'A' };
+    var j2: u8[>..] = [];
+    format_cert_json(ci, j2);
+    ci.sig_b64[0] = orig_sig0;
+    var m2: u8[>..] = [];
+    build_synthetic_elf64_cert_bin(text_b, j2[..], m2);
+    if verify_binary_cert(m2[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M2 (Ed25519 sig flip) was NOT rejected");
+        return false;
+    }
+
+    // Mutant 3: tamper 1 hex char in `cas_merkle_root` (`gfork.receipt.v1` Merkle root) & re-sign
+    let orig_cas0 = ci.cas_merkle_root[0];
+    var orig_cdi: u8[>..] = []; orig_cdi.append(ci.dice_cdi_blake3[..]);
+    var orig_sig: u8[>..] = []; orig_sig.append(ci.sig_b64[..]);
+    ci.cas_merkle_root[0] = if orig_cas0 == 'a' { 'b' } else { 'a' };
+    derive_cert_dice_cdi(ci, ci.dice_cdi_blake3);
+    sign_in.clear();
+    format(sign_in, "gfork.cert.v1\n", ci.dice_cdi_blake3[..]);
+    sig_raw.clear();
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv[..], sign_in[..], sig_raw) {
+        err_out.append("self_test_cert_admit: M3 sign failed");
+        return false;
+    }
+    ci.sig_b64.clear();
+    base64::encode(ci.sig_b64, sig_raw[..]);
+    var j3: u8[>..] = [];
+    format_cert_json(ci, j3);
+    ci.cas_merkle_root[0] = orig_cas0;
+    ci.dice_cdi_blake3.clear(); ci.dice_cdi_blake3.append(orig_cdi[..]);
+    ci.sig_b64.clear(); ci.sig_b64.append(orig_sig[..]);
+    var m3: u8[>..] = [];
+    build_synthetic_elf64_cert_bin(text_b, j3[..], m3);
+    if verify_binary_cert(m3[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M3 (receipt hash tamper) was NOT rejected");
+        return false;
+    }
+
+    // Mutant 4: widen TCB by adding an unapproved `trusted_fn` & re-sign
+    ci.trusted_fns_csv.append("rogue_unsafe_fn");
+    derive_cert_dice_cdi(ci, ci.dice_cdi_blake3);
+    sign_in.clear();
+    format(sign_in, "gfork.cert.v1\n", ci.dice_cdi_blake3[..]);
+    sig_raw.clear();
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv[..], sign_in[..], sig_raw) {
+        err_out.append("self_test_cert_admit: M4 sign failed");
+        return false;
+    }
+    ci.sig_b64.clear();
+    base64::encode(ci.sig_b64, sig_raw[..]);
+    var j4: u8[>..] = [];
+    format_cert_json(ci, j4);
+    ci.trusted_fns_csv.clear();
+    ci.dice_cdi_blake3.clear(); ci.dice_cdi_blake3.append(orig_cdi[..]);
+    ci.sig_b64.clear(); ci.sig_b64.append(orig_sig[..]);
+    var m4: u8[>..] = [];
+    build_synthetic_elf64_cert_bin(text_b, j4[..], m4);
+    if verify_binary_cert(m4[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M4 (unapproved trusted_fn) was NOT rejected");
+        return false;
+    }
+
+    // Mutant 5: tamper 1 byte of `dice_cdi_blake3`
+    let orig_cdi0 = ci.dice_cdi_blake3[0];
+    ci.dice_cdi_blake3[0] = if orig_cdi0 == '0' { '1' } else { '0' };
+    var j5: u8[>..] = [];
+    format_cert_json(ci, j5);
+    ci.dice_cdi_blake3[0] = orig_cdi0;
+    var m5: u8[>..] = [];
+    build_synthetic_elf64_cert_bin(text_b, j5[..], m5);
+    if verify_binary_cert(m5[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M5 (DICE CDI tamper) was NOT rejected");
         return false;
     }
     return true;

@@ -919,7 +919,7 @@ fn main() {
     var do_selftest = false;
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" {
+        if av[i] == "--selftest" || av[i] == "--self-test" {
             do_selftest = true;
         } else if av[i] == "--asm-verify" {
             asm_verify = true;
@@ -1144,5 +1144,10 @@ fn main() {
         exit(2);
     }
     assert(selftest());
-    print("evidence_bundle: selftest PASS");
+    var cerr_st: u8[>..] = [];
+    if !cert_admit::self_test_cert_admit(cerr_st) {
+        write_stderr(str("evidence_bundle --self-test: FAIL (", cerr_st[..], ")\n")[..]);
+        exit(1);
+    }
+    print("evidence_bundle: --self-test PASS (bundle + 5/5 planted-fault .note.gfork.cert rejections)");
 }

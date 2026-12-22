@@ -2426,6 +2426,165 @@ fn process_general(data: const u8[:], pr: const Prog&, opts: JqOpts, env: const 
     return true;
 }
 
+// Shared 4 MiB chunked streaming NDJSON runner (used for BOTH regular files and stdin `-`,
+// keeping `linear File` strictly scoped to the file caller!).
+fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
+                              pr: const JqProg&, env: const JqEnv&, vdoc: JqValDoc&,
+                              filter_src: const u8[>..]&,
+                              buf: u8[>..]&, carry: u8[>..]&, out: u8[>..]&,
+                              any_out: bool&, last_tr: bool&) -> bool {
+    buf.clear();
+    carry.clear();
+    let file_out_start = out.len;
+    let file_any = any_out;
+    let file_last = last_tr;
+    var first_chunk = true;
+    var flushed_any = false;
+    var stream_ok = true;
+    var wids:    i64[>..] = [];
+    var w_pool:  u8[>..]  = [];
+    var main_ob: u8[>..]  = [];
+    let par_nw:  i64      = if TARGET_OS != "wasi" { min(hardware_threads(), 4) } else { 1 };
+    let read_sz: i64      = if par_nw > 1 { 4194304 } else { 524288 };
+    loop {
+        let nr = ReadFn(buf, read_sz);
+        let is_eof = nr <= 0;
+        if is_eof && buf.len == 0 { break; }
+        let bom: i64 = if first_chunk && buf.len >= 3
+                          && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
+        var cut = buf.len;
+        if !is_eof {
+            let lnl = rfind_byte(buf[bom..], '\n');
+            if lnl < 0 { continue; }
+            cut = bom + lnl + 1;
+        }
+        first_chunk = false;
+        let start_out = out.len;
+        var ok_f = false;
+        var a_f = false;
+        var l_f = false;
+
+        #if TARGET_OS != "wasi" {
+            if par_nw > 1 && cut - bom >= 524288 {
+                var sl_s: i64[8] = [0; 8];
+                var sl_e: i64[8] = [0; 8];
+                var ns:   i64    = 0;
+                let span = cut - bom;
+                var cur_p = bom;
+                for pi in 0..par_nw {
+                    if cur_p >= cut { break; }
+                    var end_p = cut;
+                    if pi + 1 < par_nw {
+                        let target = bom + ((pi + 1) * span) / par_nw;
+                        if target > cur_p && target < cut {
+                            let nl_off = find_byte(buf[target..cut], '\n');
+                            end_p = if nl_off >= 0 { target + nl_off + 1 } else { cut };
+                        } else {
+                            let nl_off = find_byte(buf[cur_p..cut], '\n');
+                            end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { cut };
+                        }
+                    }
+                    sl_s[ns] = cur_p;
+                    sl_e[ns] = end_p;
+                    ns += 1;
+                    cur_p = end_p;
+                }
+                if ns > 1 {
+                    let reply_to = worker_id();
+                    while wids.len < ns - 1 {
+                        let tid = thread_spawn(ndjson_worker, reply_to);
+                        wids.push(tid);
+                        let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
+                    }
+                    for k in 1..ns {
+                        var wmsg = NdjsonWorkMsg { done: false, idx: k, .. };
+                        wmsg.chunk.append(buf[sl_s[k]..sl_e[k]]);
+                        let _ = mput(wids[k - 1], copy(wmsg));
+                    }
+                    main_ob.clear();
+                    let ok0, a0, l0 = run_fast_ndjson(buf[sl_s[0]..sl_e[0]], fp, opts, main_ob);
+                    w_pool.clear();
+                    var w_off:  i64[8]  = [0; 8];
+                    var w_len:  i64[8]  = [0; 8];
+                    var w_any:  bool[8] = [false; 8];
+                    var w_last: bool[8] = [false; 8];
+                    var all_ok = ok0;
+                    for _ in 1..ns {
+                        let msg = mget<NdjsonOutMsg>();
+                        let k = msg.idx;
+                        w_any[k] = msg.any_out;
+                        w_last[k] = msg.last_tr;
+                        w_off[k] = w_pool.len;
+                        w_len[k] = msg.out.len;
+                        w_pool.append(msg.out[..]);
+                        if !msg.ok { all_ok = false; }
+                    }
+                    if all_ok {
+                        ok_f = true;
+                        out.append(main_ob[..]);
+                        if a0 { a_f = true; l_f = l0; }
+                        for k in 1..ns {
+                            if w_len[k] > 0 { out.append(w_pool[w_off[k]..w_off[k] + w_len[k]]); }
+                            if w_any[k] { a_f = true; l_f = w_last[k]; }
+                        }
+                    }
+                } else {
+                    ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+                }
+            } else {
+                ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+            }
+        }
+        #if TARGET_OS == "wasi" {
+            ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+        }
+        if !ok_f {
+            #if TARGET_OS != "wasi" {
+                for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+                for tid in wids { thread_wait(tid); }
+                wids.clear();
+            }
+            if !flushed_any && !is_stdin {
+                out.resize(file_out_start, 0);
+                any_out = file_any;
+                last_tr = file_last;
+                stream_ok = false;
+            } else {
+                // For stdin (non-rewindable) or already-flushed files, keep prior chunks' output
+                // in `out[..start_out]` and hand the remaining unparsed bytes to `process_general`.
+                out.resize(start_out, 0);
+                carry.clear();
+                carry.append(buf[bom..]);
+                if !is_eof {
+                    while ReadFn(carry, 524288) > 0 {}
+                }
+                if !process_general(carry[..], pr, opts, env, vdoc, out, any_out, last_tr) {
+                    exit(5);
+                }
+                stream_ok = true;
+            }
+            break;
+        }
+        if a_f { any_out = true; last_tr = l_f; }
+        if !is_eof && out.len >= 65536 {
+            write_stdout(out[..]);
+            out.clear();
+            flushed_any = true;
+        }
+        carry.clear();
+        if cut < buf.len { carry.append(buf[cut..]); }
+        buf.clear();
+        if carry.len > 0 { buf.append(carry[..]); }
+        if is_eof { break; }
+    }
+    #if TARGET_OS != "wasi" {
+        for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+        for tid in wids { thread_wait(tid); }
+        wids.clear();
+    }
+    return stream_ok;
+}
+
 fn main() {
     let av = args();
     var opts = JqOpts { .. };
@@ -2585,162 +2744,30 @@ fn main() {
     }
 
     for f in files {
-        // Streaming chunked fast path for NDJSON files (with ordered parallel workers on >= 512 KiB batches!).
-        if f != "-" && fp.mode != FP_NONE {
-            var fh, ok_o = open_file(f, FILE_READ);
-            if !ok_o {
+        // Streaming 4 MiB chunked fast path for NDJSON files AND stdin (`f == "-"`)
+        // (with ordered parallel workers on >= 512 KiB batches!).
+        if fp.mode != FP_NONE {
+            var stream_ok = false;
+            if f == "-" {
+                stream_ok = stream_ndjson_with(true, fp, opts, pr, env, vdoc, filter_src,
+                                               buf, carry, out, any_out, last_tr) { dst, max_n =>
+                    let before_len = dst.len;
+                    let got = read_stdin(dst, max_n);
+                    if got { dst.len - before_len } else { 0 }
+                };
+            } else {
+                var fh, ok_o = open_file(f, FILE_READ);
+                if !ok_o {
+                    let _ = close_file(fh);
+                    write_stderr(str("gjq: cannot open ", f, "\n")[..]);
+                    exit(2);
+                }
+                stream_ok = stream_ndjson_with(false, fp, opts, pr, env, vdoc, filter_src,
+                                               buf, carry, out, any_out, last_tr) { dst, max_n =>
+                    file_read(fh, dst, max_n)
+                };
                 let _ = close_file(fh);
-                write_stderr(str("gjq: cannot open ", f, "\n")[..]);
-                exit(2);
             }
-            buf.clear();
-            carry.clear();
-            let file_out_start = out.len;
-            let file_any = any_out;
-            let file_last = last_tr;
-            var first_chunk = true;
-            var flushed_any = false;
-            var stream_ok = true;
-            var wids:    i64[>..] = [];
-            var w_pool:  u8[>..]  = [];
-            var main_ob: u8[>..]  = [];
-            let par_nw:  i64      = if TARGET_OS != "wasi" { min(hardware_threads(), 4) } else { 1 };
-            let read_sz: i64      = if par_nw > 1 { 4194304 } else { 524288 };
-            loop {
-                let nr = file_read(fh, buf, read_sz);
-                let is_eof = nr <= 0;
-                if is_eof && buf.len == 0 { break; }
-                let bom: i64 = if first_chunk && buf.len >= 3
-                                  && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
-                var cut = buf.len;
-                if !is_eof {
-                    let lnl = rfind_byte(buf[bom..], '\n');
-                    if lnl < 0 { continue; }
-                    cut = bom + lnl + 1;
-                }
-                first_chunk = false;
-                let start_out = out.len;
-                var ok_f = false;
-                var a_f = false;
-                var l_f = false;
-
-                #if TARGET_OS != "wasi" {
-                    if par_nw > 1 && cut - bom >= 524288 {
-                        var sl_s: i64[8] = [0; 8];
-                        var sl_e: i64[8] = [0; 8];
-                        var ns:   i64    = 0;
-                        let span = cut - bom;
-                        var cur_p = bom;
-                        for pi in 0..par_nw {
-                            if cur_p >= cut { break; }
-                            var end_p = cut;
-                            if pi + 1 < par_nw {
-                                let target = bom + ((pi + 1) * span) / par_nw;
-                                if target > cur_p && target < cut {
-                                    let nl_off = find_byte(buf[target..cut], '\n');
-                                    end_p = if nl_off >= 0 { target + nl_off + 1 } else { cut };
-                                } else {
-                                    let nl_off = find_byte(buf[cur_p..cut], '\n');
-                                    end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { cut };
-                                }
-                            }
-                            sl_s[ns] = cur_p;
-                            sl_e[ns] = end_p;
-                            ns += 1;
-                            cur_p = end_p;
-                        }
-                        if ns > 1 {
-                            let reply_to = worker_id();
-                            while wids.len < ns - 1 {
-                                let tid = thread_spawn(ndjson_worker, reply_to);
-                                wids.push(tid);
-                                let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
-                            }
-                            for k in 1..ns {
-                                var wmsg = NdjsonWorkMsg { done: false, idx: k, .. };
-                                wmsg.chunk.append(buf[sl_s[k]..sl_e[k]]);
-                                let _ = mput(wids[k - 1], copy(wmsg));
-                            }
-                            main_ob.clear();
-                            let ok0, a0, l0 = run_fast_ndjson(buf[sl_s[0]..sl_e[0]], fp, opts, main_ob);
-                            w_pool.clear();
-                            var w_off:  i64[8]  = [0; 8];
-                            var w_len:  i64[8]  = [0; 8];
-                            var w_any:  bool[8] = [false; 8];
-                            var w_last: bool[8] = [false; 8];
-                            var all_ok = ok0;
-                            for _ in 1..ns {
-                                let msg = mget<NdjsonOutMsg>();
-                                let k = msg.idx;
-                                w_any[k] = msg.any_out;
-                                w_last[k] = msg.last_tr;
-                                w_off[k] = w_pool.len;
-                                w_len[k] = msg.out.len;
-                                w_pool.append(msg.out[..]);
-                                if !msg.ok { all_ok = false; }
-                            }
-                            if all_ok {
-                                ok_f = true;
-                                out.append(main_ob[..]);
-                                if a0 { a_f = true; l_f = l0; }
-                                for k in 1..ns {
-                                    if w_len[k] > 0 { out.append(w_pool[w_off[k]..w_off[k] + w_len[k]]); }
-                                    if w_any[k] { a_f = true; l_f = w_last[k]; }
-                                }
-                            }
-                        } else {
-                            ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
-                        }
-                    } else {
-                        ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
-                    }
-                }
-                #if TARGET_OS == "wasi" {
-                    ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
-                }
-                if !ok_f {
-                    #if TARGET_OS != "wasi" {
-                        for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
-                        for tid in wids { thread_wait(tid); }
-                        wids.clear();
-                    }
-                    if !flushed_any {
-                        // Roll back ALL output from this file so general fallback starts cleanly at byte 0.
-                        out.resize(file_out_start, 0);
-                        any_out = file_any;
-                        last_tr = file_last;
-                        stream_ok = false;
-                    } else {
-                        out.resize(start_out, 0);
-                        carry.clear();
-                        carry.append(buf[bom..]);
-                        while file_read(fh, carry, 524288) > 0 {}
-                        if !process_general(carry[..], pr, opts, env, vdoc, out, any_out, last_tr) {
-                            let _ = close_file(fh);
-                            exit(5);
-                        }
-                        stream_ok = true;
-                    }
-                    break;
-                }
-                if a_f { any_out = true; last_tr = l_f; }
-                if !is_eof && out.len >= 65536 {
-                    write_stdout(out[..]);
-                    out.clear();
-                    flushed_any = true;
-                }
-                carry.clear();
-                if cut < buf.len { carry.append(buf[cut..]); }
-                buf.clear();
-                if carry.len > 0 { buf.append(carry[..]); }
-                if is_eof { break; }
-            }
-            #if TARGET_OS != "wasi" {
-                for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
-                for tid in wids { thread_wait(tid); }
-                wids.clear();
-            }
-            let _ = close_file(fh);
             if stream_ok { continue; }
         }
 

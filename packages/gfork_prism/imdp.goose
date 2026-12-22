@@ -284,3 +284,130 @@ fn imdp_recalibrate_choice(m: MdpGraph&, c: i64, counts: const i64[:], alpha: f6
     }
     return true;
 }
+
+// ============================================================================
+// Phase 48B: Conformal Multi-Tenant p99.9 SLA Isolation Receipts (IMDP)
+// ============================================================================
+// Feeds per-tenant latency histograms (`lat_ns`) into a 2-state empirical IMDP
+// (`Init -> {WithinSlo, BreachSlo}`) calibrated via `mdp_add_choice_empirical`
+// and solved with outward-rounded `imdp_choice_eval(want_max_nature=true, round_up=true)`.
+// Proves with finite-sample distribution-free confidence `1 - alpha` that a 100x
+// noisy-neighbor storm cannot push a victim tenant's breach probability above `max_breach_prob`.
+
+struct TenantSlaReceipt {
+    tenant_id:       u64  = 0,
+    n_samples:       i64  = 0,
+    n_breaches:      i64  = 0,
+    slo_ns:          i64  = 0,
+    p50_ns:          i64  = 0,
+    p99_ns:          i64  = 0,
+    p999_ns:         i64  = 0,
+    max_ns:          i64  = 0,
+    alpha:           f64  = 0.01,
+    breach_prob_lo:  f64  = 0.0,
+    breach_prob_hi:  f64  = 1.0,
+    max_breach_prob: f64  = 0.05,
+    slo_certified:   bool = false,
+}
+
+fn sort_i64_asc(a: i64[:]) {
+    let n = a.len;
+    if n <= 1 { return; }
+    // Heapsort (O(n log n) worst-case, 0 recursion, 0 allocs).
+    var start = (n / 2) - 1;
+    while start >= 0 {
+        var root = start;
+        while root * 2 + 1 < n {
+            var ch = root * 2 + 1;
+            if ch + 1 < n && a[ch + 1] > a[ch] { ch += 1; }
+            if a[root] >= a[ch] { break; }
+            let t = a[root]; a[root] = a[ch]; a[ch] = t;
+            root = ch;
+        }
+        start -= 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let t = a[end]; a[end] = a[0]; a[0] = t;
+        var root: i64 = 0;
+        while root * 2 + 1 < end {
+            var ch = root * 2 + 1;
+            if ch + 1 < end && a[ch + 1] > a[ch] { ch += 1; }
+            if a[root] >= a[ch] { break; }
+            let u = a[root]; a[root] = a[ch]; a[ch] = u;
+            root = ch;
+        }
+        end -= 1;
+    }
+}
+
+pure fn quantile_sorted_i64(sorted: const i64[:], num: i64, den: i64) -> i64 {
+    if sorted.len == 0 || den <= 0 { return 0; }
+    let idx = ((sorted.len * num + den - 1) / den) - 1;
+    if idx < 0 { return sorted[0]; }
+    if idx >= sorted.len { return sorted[sorted.len - 1]; }
+    return sorted[idx];
+}
+
+fn certify_tenant_sla_imdp(tenant_id: u64, lat_ns: const i64[:], slo_ns: i64,
+                           alpha: f64 = 0.01, max_breach_prob: f64 = 0.05) -> TenantSlaReceipt {
+    var rec = TenantSlaReceipt { tenant_id: tenant_id, .. };
+    let n = lat_ns.len;
+    if n <= 0 || slo_ns <= 0 || !is_finite_f64(alpha) || alpha <= 0.0 || alpha >= 1.0 ||
+       !is_finite_f64(max_breach_prob) || max_breach_prob < 0.0 || max_breach_prob > 1.0 {
+        return rec;
+    }
+    rec.slo_ns = slo_ns;
+    rec.alpha = alpha;
+    rec.max_breach_prob = max_breach_prob;
+    var sorted: i64[>..] = [];
+    sorted.resize(n, 0);
+    var breaches: i64 = 0;
+    for i in 0..n {
+        let v = lat_ns[i];
+        if v < 0 { return rec; }
+        sorted[i] = v;
+        if v > slo_ns { breaches += 1; }
+    }
+    sort_i64_asc(sorted[..]);
+    rec.n_samples = n;
+    rec.n_breaches = breaches;
+    rec.p50_ns = quantile_sorted_i64(sorted[..], 50, 100);
+    rec.p99_ns = quantile_sorted_i64(sorted[..], 99, 100);
+    rec.p999_ns = quantile_sorted_i64(sorted[..], 999, 1000);
+    rec.max_ns = sorted[n - 1];
+
+    // Build 3-state empirical IMDP: state 0 = Request, state 1 = WithinSlo (val=0), state 2 = BreachSlo (val=1).
+    var m = MdpGraph {};
+    mdp_reset(m, 3, 1);
+    mdp_begin_state(m);
+    let dsts: u32[2] = [1, 2];
+    let counts: i64[2] = [n - breaches, breaches];
+    if !mdp_add_choice_empirical(m, 0, dsts[..], counts[..], alpha) { return rec; }
+    mdp_begin_state(m);
+    mdp_begin_state(m);
+    mdp_finalize(m);
+
+    let vals: f64[3] = [0.0, 0.0, 1.0];
+    var scratch: i64[>..] = [];
+    rec.breach_prob_lo = imdp_choice_eval(m, 0, vals[..], false, false, scratch);
+    rec.breach_prob_hi = imdp_choice_eval(m, 0, vals[..], true, true, scratch);
+    rec.slo_certified = rec.p999_ns <= slo_ns && rec.breach_prob_hi <= max_breach_prob;
+    return rec;
+}
+
+fn format_tenant_sla_receipt_json(r: const TenantSlaReceipt&, out: u8[>..]&) {
+    out.clear();
+    format(out, "{\"schema\":\"gfork.tenant_sla.v1\",\"tenant_id\":", r.tenant_id,
+           ",\"n_samples\":", r.n_samples,
+           ",\"n_breaches\":", r.n_breaches,
+           ",\"slo_ns\":", r.slo_ns,
+           ",\"p50_ns\":", r.p50_ns,
+           ",\"p99_ns\":", r.p99_ns,
+           ",\"p999_ns\":", r.p999_ns,
+           ",\"max_ns\":", r.max_ns,
+           ",\"breach_prob_lo\":", r.breach_prob_lo,
+           ",\"breach_prob_hi\":", r.breach_prob_hi,
+           ",\"max_breach_prob\":", r.max_breach_prob,
+           ",\"slo_certified\":", if r.slo_certified { "true" } else { "false" }, "}");
+}

@@ -6,7 +6,7 @@
 //     `WSARecv`/`WSASend` + batched `GetQueuedCompletionStatusEx`).
 //   - Compile-time linear `RxLease` tokens statically prevent RX buffer leaks and UAF.
 //   - Verified by `docs/design/io_ring.tla`.
-import std, os, http_io;
+import std, os, http_io, ilp;
 
 namespace io_ring;
 
@@ -164,6 +164,23 @@ fn backend_name(h: i64) -> const u8[:] {
 }
 
 fn submit_recv(h: i64, slot: i64, gen: i64) -> bool = http_io::ior_submit_recv(h, slot, gen);
+
+// Phase 48B: Per-tenant `CreditWindow` + `DrrScheduler` recv admission (`0.0%` tax when `tenant_id == 0`).
+// Returns `(submitted, paused_by_backpressure)`: when paused, the caller leaves `submit_recv` unarmed
+// so the offending tenant's socket clamps at the kernel TCP window with 0 HoL blocking on victim tenants!
+pure fn drr_should_pause_recv(tenant_id: u64, sched: const ilp::DrrScheduler&,
+                              slot_credit: const ilp::CreditWindow&) -> bool {
+    if ilp::drr_is_bypass(tenant_id) { return ilp::credit_avail(slot_credit) <= 0; }
+    return ilp::drr_should_pause_socket(sched, tenant_id, slot_credit);
+}
+
+fn submit_recv_tenant(h: i64, slot: i64, gen: i64, tenant_id: u64,
+                      sched: const ilp::DrrScheduler&, slot_credit: const ilp::CreditWindow&) -> bool, bool {
+    if drr_should_pause_recv(tenant_id, sched, slot_credit) {
+        return true, true;
+    }
+    return submit_recv(h, slot, gen), false;
+}
 fn submit_send(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send(h, slot, gen, data);
 fn submit_send_recv(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_recv(h, slot, gen, data);
 fn submit_send_close(h: i64, slot: i64, gen: i64, data: const u8[:]) -> bool = http_io::ior_submit_send_close(h, slot, gen, data);

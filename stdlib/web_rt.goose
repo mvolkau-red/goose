@@ -760,6 +760,8 @@ root struct Ctx {
     dbr_ext_permille: i64                          = 0,
     dbr_seq:         u64                           = 0,
     dbr_rope:        ilp::DbrRope                  = ilp::DbrRope { .. },
+    tenant_id:       u64                           = 0,
+    tenant_drr:      ilp::DrrScheduler             = ilp::DrrScheduler { .. },
     rbuf:         u8[>..]                       = [],
     wbuf:         u8[>..]                       = [],
     param0:       u8[>..]                       = [],
@@ -796,6 +798,36 @@ pure fn ctx_query(c: const Ctx&) -> const u8[:] {
     if !c.is_h2 { return c.rbuf[c.q_off..c.q_off + c.q_len]; }
     if c.h2_from_buf { return c.h2_in_query[..]; }
     return http::h2_req_query(c.h2_req);
+}
+fn ctx_set_tenant_id(c: Ctx&, tenant_id: u64) { c.tenant_id = tenant_id; }
+pure fn ctx_tenant_id(c: const Ctx&) -> u64 { return c.tenant_id; }
+
+// Phase 48B: Per-slot `CreditWindow` + per-tenant `DrrScheduler` socket recv clamp (`0.0%` tax when `tenant_id == 0`).
+// Clamps ONLY offending noisy-neighbor `tenant_id` sockets at the kernel TCP window with 0 HoL blocking!
+pure fn tenant_recv_should_pause(tenant_id: u64, sched: const ilp::DrrScheduler&,
+                                 slot_credit: const ilp::CreditWindow&) -> bool {
+    return io_ring::drr_should_pause_recv(tenant_id, sched, slot_credit);
+}
+
+fn tenant_slot_credit_admit(tenant_id: u64, sched: ilp::DrrScheduler&,
+                            slot_credit: ilp::CreditWindow&, cost: i64 = 1) -> bool {
+    if ilp::drr_is_bypass(tenant_id) {
+        return ilp::credit_acquire(slot_credit, cost);
+    }
+    if !ilp::drr_credit_admit(sched, tenant_id, cost) { return false; }
+    if !ilp::credit_acquire(slot_credit, cost) {
+        let _ = ilp::drr_credit_release(sched, tenant_id, cost);
+        return false;
+    }
+    return true;
+}
+
+fn tenant_slot_credit_release(tenant_id: u64, sched: ilp::DrrScheduler&,
+                              slot_credit: ilp::CreditWindow&, cost: i64 = 1) {
+    let _ = ilp::credit_release(slot_credit, cost);
+    if !ilp::drr_is_bypass(tenant_id) {
+        let _ = ilp::drr_credit_release(sched, tenant_id, cost);
+    }
 }
 pure fn ctx_body(c: const Ctx&) -> const u8[:] {
     if !c.is_h2 { return c.rbuf[c.b_off..c.b_off + c.b_len]; }
@@ -1770,6 +1802,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var slots: ConnSlot[>..] = [];
     let conn_credit_cap = env_i64_or("GOOSE_CONN_CREDIT", 64, 1, 4096);
     var slot_credits: ilp::CreditWindow[>..] = [];
+    var slot_tenants: u64[>..] = [];
     var push_credit = ilp::credit_new(64);
     var rem_pool = bitmap_pool<RemBuf> {};
     var h2_pool = bitmap_pool<H2ConnState> {};
@@ -1818,12 +1851,15 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         slots[sidx].seen_data = false;
         slots[sidx].recv_muted = false;
         if sidx < slot_credits.len { slot_credits[sidx] = ilp::credit_new(conn_credit_cap); }
+        if sidx < slot_tenants.len { slot_tenants[sidx] = 0; }
     }
 
     fn maybe_resume_recv(sidx: i64, g: i64) {
+        let tid = if sidx >= 0 && sidx < slot_tenants.len { slot_tenants[sidx] } else { 0 };
         if sidx >= 0 && sidx < slots.len && slots[sidx].fd >= 0 && slots[sidx].gen == g &&
            slots[sidx].recv_muted && sidx < slot_credits.len &&
-           ilp::credit_avail(slot_credits[sidx]) > 0 && slots[sidx].in_flight < conn_credit_cap {
+           !io_ring::drr_should_pause_recv(tid, ctx.tenant_drr, slot_credits[sidx]) &&
+           slots[sidx].in_flight < conn_credit_cap {
             slots[sidx].recv_muted = false;
             if !io_ring::submit_recv(ring, sidx, g) {
                 close_conn(sidx, g);
@@ -2097,11 +2133,16 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.conn_gen = g;
             ctx.close_after = false;
             ctx.paused = false;
+            ctx.tenant_id = if sidx < slot_tenants.len { slot_tenants[sidx] } else { 0 };
             ctx.m_off = off + req.method_off; ctx.m_len = req.method_len;
             ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
             ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
             dispatch_with_shedder(ctx, shed_on, shedder, ctx_path(ctx)) { c => F(c); };
+            if ctx.tenant_id != 0 {
+                if sidx >= slot_tenants.len { slot_tenants.resize(sidx + 1, 0); }
+                slot_tenants[sidx] = ctx.tenant_id;
+            }
             if ctx.paused {
                 slots[sidx].in_flight += 1;
                 pause_pipeline = true;
@@ -2121,7 +2162,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         } else if ctx.wbuf.len > 0 {
             // `submit_send_recv` chains 1 send -> 1 recv without emitting `EV_SEND_DONE` (0 credit leak!).
             // Only fall back to credit-tracked `submit_send` + `recv_muted` when pending sends/writes saturate credit.
-            if sidx < slot_credits.len && ilp::credit_avail(slot_credits[sidx]) > 0 && slots[sidx].in_flight < conn_credit_cap {
+            let tid = if sidx < slot_tenants.len { slot_tenants[sidx] } else { 0 };
+            if sidx < slot_credits.len &&
+               !io_ring::drr_should_pause_recv(tid, ctx.tenant_drr, slot_credits[sidx]) &&
+               slots[sidx].in_flight < conn_credit_cap {
                 slots[sidx].recv_muted = false;
                 if !io_ring::submit_send_recv(ring, sidx, g, ctx.wbuf[..]) {
                     close_conn(sidx, g);
@@ -2133,7 +2177,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     close_conn(sidx, g);
                 }
             }
-        } else if slots[sidx].in_flight >= conn_credit_cap || (sidx < slot_credits.len && ilp::credit_avail(slot_credits[sidx]) <= 0) {
+        } else if slots[sidx].in_flight >= conn_credit_cap ||
+                  (sidx < slot_credits.len &&
+                   io_ring::drr_should_pause_recv(if sidx < slot_tenants.len { slot_tenants[sidx] } else { 0 },
+                                                  ctx.tenant_drr, slot_credits[sidx])) {
             slots[sidx].recv_muted = true;
         } else {
             slots[sidx].recv_muted = false;
@@ -2308,11 +2355,13 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 if sidx >= slots.len {
                     slots.resize(sidx + 1, ConnSlot { .. });
                     slot_credits.resize(sidx + 1, ilp::credit_new(conn_credit_cap));
+                    slot_tenants.resize(sidx + 1, 0);
                 } else if slots[sidx].fd >= 0 {
                     release_aux(sidx);
                 }
                 slots[sidx] = ConnSlot { fd: sidx, gen: g, last_rx_sec: now_sec, tls_ready: true, .. };
                 slot_credits[sidx] = ilp::credit_new(conn_credit_cap);
+                slot_tenants[sidx] = 0;
             } else if k == io_ring::EV_SEND_DONE {
                 if sidx >= 0 && sidx < slots.len && slots[sidx].fd >= 0 && slots[sidx].gen == g {
                     if sidx < slot_credits.len {
@@ -2393,6 +2442,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     }
 
     var pool = bitmap_pool<ConnSlot> {};
+    var slot_tenants: u64[>..] = [];
     var rem_pool = bitmap_pool<RemBuf> {};
     var tx_pool = bitmap_pool<TxBuf> {};
     var h2_pool = bitmap_pool<H2ConnState> {};
@@ -2454,6 +2504,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             pool.items[sidx].h2_d_idx = -1;
         }
         pool.items[sidx].fd = -1;
+        if sidx < slot_tenants.len { slot_tenants[sidx] = 0; }
         bp_free(pool, sidx);
         http_io::close(lp, fd);
     }
@@ -2803,11 +2854,16 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             ctx.conn_gen = pool.items[sidx].gen;
             ctx.close_after = false;
             ctx.paused = false;
+            ctx.tenant_id = if sidx < slot_tenants.len { slot_tenants[sidx] } else { 0 };
             ctx.m_off = off + req.method_off; ctx.m_len = req.method_len;
             ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
             ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
             dispatch_with_shedder(ctx, shed_on, shedder, ctx_path(ctx)) { c => F(c); };
+            if ctx.tenant_id != 0 {
+                if sidx >= slot_tenants.len { slot_tenants.resize(sidx + 1, 0); }
+                slot_tenants[sidx] = ctx.tenant_id;
+            }
             if ctx.paused {
                 pool.items[sidx].in_flight += 1;
                 pause_pipeline = true;

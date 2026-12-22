@@ -13,6 +13,7 @@ struct DuOpts {
     json_out:   bool = false,
     block_size: i64  = 1024,
     max_depth:  i64  = -1,
+    top_n:      i64  = -1,
     threads:    i64  = 0,
 }
 
@@ -620,6 +621,7 @@ fn print_help() {
     write_stdout("  -d, --max-depth N         Print directories up to depth N\n");
     write_stdout("  -c, --total               Produce a grand total\n");
     write_stdout("      --sort                Sort output descending by size\n");
+    write_stdout("      --top N               Show only top N largest entries (implies --sort)\n");
     write_stdout("  -j, --threads N           Number of worker threads\n");
     write_stdout("      --json                Emit structured NDJSON output\n");
 }
@@ -647,6 +649,12 @@ fn main() {
                 let v, ok = fs::parse_nonneg_i64(av[i]);
                 if !ok { write_stderr("gdu: invalid --max-depth\n"); exit(2); }
                 opts.max_depth = v;
+                i += 1;
+            } else if a == "--top" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("gdu: invalid --top\n"); exit(2); }
+                opts.top_n = v;
+                opts.sort_desc = true;
                 i += 1;
             } else if a == "--threads" && i < av.len {
                 let v, ok = fs::parse_nonneg_i64(av[i]);
@@ -718,9 +726,13 @@ fn main() {
     }
 
     var out: u8[>..] = [];
-    for i in 0..entries.len {
+    let emit_n = if opts.top_n >= 0 && opts.top_n < entries.len { opts.top_n } else { entries.len };
+    for i in 0..emit_n {
         let e = entries[i];
         emit_du_entry(out, opts, etext[e.path_off..e.path_off + e.path_len], e.bytes, e.disk, e.files);
+    }
+    if opts.top_n >= 0 && entries.len > emit_n && !opts.json_out {
+        format(out, "[shown=", emit_n, "/", entries.len, " | next: --top ", min(entries.len, emit_n * 2 + 10), " | -d 2]\n");
     }
     if opts.show_total {
         emit_du_entry(out, opts, "total", grand_b, grand_d, grand_f);

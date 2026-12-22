@@ -15,6 +15,7 @@ struct FdOpts {
     json_out:    bool = false,
     type_mask:   u8   = 0, // bit0='f', bit1='d', bit2='l' (0 => all)
     max_depth:   i64  = -1,
+    max_results: i64  = -1,
     threads:     i64  = 0,
 }
 
@@ -37,6 +38,31 @@ root struct ExtList {
     text: u8[>..],
     offs: i32[>..],
     lens: i32[>..],
+}
+
+fn excl_add(ex: ExtList&, pat_in: const u8[:]) {
+    var norm: u8[>..] = [];
+    for b in pat_in { norm.push(if b == '\\' { '/' } else { b }); }
+    var lo: i64 = 0;
+    var hi = norm.len;
+    while lo + 1 < hi && norm[lo] == '.' && norm[lo + 1] == '/' { lo += 2; }
+    while hi > lo + 1 && norm[hi - 1] == '/' { hi -= 1; }
+    if hi <= lo { return; }
+    let off = ex.text.len as! i32;
+    ex.text.append(norm[lo..hi]);
+    ex.offs.push(off);
+    ex.lens.push((hi - lo) as! i32);
+}
+
+pure fn excl_matches(ex: const ExtList&, rel: const u8[:], name: const u8[:]) -> bool {
+    if ex.offs.len == 0 { return false; }
+    for k in 0..ex.offs.len {
+        let p = ex.text[ex.offs[k]..ex.offs[k] + ex.lens[k]];
+        let has_sl = find_byte(p, '/') >= 0;
+        let hit = if has_sl { fs::path_glob_match(p, rel) } else { fs::seg_glob_match(p, name) };
+        if hit { return true; }
+    }
+    return false;
 }
 
 pure fn has_upper(s: const u8[:]) -> bool {
@@ -145,7 +171,7 @@ fn compile_fd_regex(pat: const u8[:], opts: FdOpts, err: u8[>..]&) -> regex::Reg
 }
 
 fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
-               base_gi: const fs::GitIgnore&, el: const ExtList&, opts: FdOpts,
+               base_gi: const fs::GitIgnore&, el: const ExtList&, ex: const ExtList&, opts: FdOpts,
                pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&, out: u8[>..]&) -> i64 {
     let wopts = fs::WalkOpts {
         respect_gitignore: !opts.no_ignore,
@@ -252,10 +278,11 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                 if !entry_matches(kind, "", name, opts, el, pat, pat_norm, re, mscratch) { continue; }
             }
 
-            if wopts.respect_gitignore {
+            if wopts.respect_gitignore || ex.offs.len > 0 {
                 child_r.clear();
                 if cur_rel.len == 0 { child_r.append(name); } else { fs::join(child_r, cur_rel[..], name); }
-                if fs::is_ignored(gi, child_r[..], is_d) { continue; }
+                if ex.offs.len > 0 && excl_matches(ex, child_r[..], name) { continue; }
+                if wopts.respect_gitignore && fs::is_ignored(gi, child_r[..], is_d) { continue; }
             }
             child_f.clear();
             if cur_full[..] == "." { child_f.append(name); } else { fs::join(child_f, cur_full[..], name); }
@@ -328,6 +355,22 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
             if off < ext_end { off += 1; }
         }
 
+        let ex_len = fs::read_i32_le(p, off) as i64;
+        off += 4;
+        let ex_end = off + ex_len;
+        var ex = ExtList { .. };
+        while off < ex_end {
+            let es = off;
+            while off < ex_end && p[off] != 0 { off += 1; }
+            if off > es {
+                let toff = ex.text.len as! i32;
+                ex.text.append(p[es..off]);
+                ex.offs.push(toff);
+                ex.lens.push((off - es) as! i32);
+            }
+            if off < ex_end { off += 1; }
+        }
+
         var gi = fs::GitIgnore { .. };
         fs::unpack_gitignore(p, off, gi);
 
@@ -345,7 +388,7 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                 if off < p.len { off += 1; }
                 let depth = fs::read_i32_le(p, off) as i64;
                 off += 4;
-                cnt += walk_fd_dir(full, rel, depth, gi, el, job.opts, pat, pat_norm[..], re, out);
+                cnt += walk_fd_dir(full, rel, depth, gi, el, ex, job.opts, pat, pat_norm[..], re, out);
             }
         }
         let _ = mput(reply_to, FdOutMsg { count: cnt, out: copy(out) });
@@ -353,7 +396,7 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
 }
 
 fn expand_fd_dir(dir_full: const u8[:], dir_rel: const u8[:], dir_depth: i64,
-                 gi:  const fs::GitIgnore&, el: const ExtList&, opts: FdOpts,
+                 gi:  const fs::GitIgnore&, el: const ExtList&, ex: const ExtList&, opts: FdOpts,
                  pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&,
                  raw: const u8[:], root_out: u8[>..]&, seed_text: u8[>..]&,
                  seeds: fs::DirTask[>..]&) -> i64 {
@@ -380,6 +423,7 @@ fn expand_fd_dir(dir_full: const u8[:], dir_rel: const u8[:], dir_depth: i64,
         }
         child_r.clear();
         if dir_rel.len == 0 { child_r.append(name); } else { fs::join(child_r, dir_rel, name); }
+        if ex.offs.len > 0 && excl_matches(ex, child_r[..], name) { continue; }
         if wopts.respect_gitignore && fs::is_ignored(gi, child_r[..], is_d) { continue; }
         child_f.clear();
         if dir_full == "." { child_f.append(name); } else { fs::join(child_f, dir_full, name); }
@@ -404,8 +448,35 @@ fn expand_fd_dir(dir_full: const u8[:], dir_rel: const u8[:], dir_depth: i64,
     return cnt;
 }
 
+fn write_capped_fd(chunk: const u8[:], opts: FdOpts, emitted: i64&, truncated: bool&) {
+    if chunk.len == 0 { return; }
+    if opts.max_results < 0 {
+        write_stdout(chunk);
+        return;
+    }
+    if emitted >= opts.max_results {
+        truncated = true;
+        return;
+    }
+    let delim: u8 = if opts.print0 { 0 } else { '\n' };
+    var pos: i64 = 0;
+    while pos < chunk.len && emitted < opts.max_results {
+        let d = find_byte(chunk[pos..], delim);
+        if d < 0 {
+            pos = chunk.len;
+            emitted += 1;
+            break;
+        }
+        pos += d + 1;
+        emitted += 1;
+    }
+    if pos > 0 { write_stdout(chunk[..pos]); }
+    if pos < chunk.len { truncated = true; }
+}
+
 fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: FdOpts,
-             el: const ExtList&, re: regex::Regex&) -> i64, bool {
+             el: const ExtList&, ex: const ExtList&, re: regex::Regex&,
+             emitted: i64&, truncated: bool&) -> i64, bool {
     if !is_dir(root) { return 0, false; }
     if opts.max_depth == 0 { return 0, true; }
     var raw: u8[>..] = [];
@@ -417,7 +488,7 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
     var seed_text: u8[>..]          = [];
     var seeds:     fs::DirTask[>..] = [];
     var root_out:  u8[>..]          = [];
-    var total = expand_fd_dir(root, "", 0, root_gi, el, opts, pat, pat_norm, re,
+    var total = expand_fd_dir(root, "", 0, root_gi, el, ex, opts, pat, pat_norm, re,
                               raw[..], root_out, seed_text, seeds);
 
     let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 3) };
@@ -436,7 +507,7 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
             var sub_gi = fs::GitIgnore { .. };
             if !opts.no_ignore { fs::ignore_load_from_raw(sub_gi, d_rel, d_full, sub_raw[..], scratch); }
             if sub_gi.rules.len == 0 {
-                total += expand_fd_dir(d_full, d_rel, s.depth, root_gi, el, opts, pat, pat_norm, re,
+                total += expand_fd_dir(d_full, d_rel, s.depth, root_gi, el, ex, opts, pat, pat_norm, re,
                                        sub_raw[..], root_out, seed_text, expanded);
             } else {
                 expanded.push(s);
@@ -445,7 +516,7 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
         seeds = copy(expanded);
     }
 
-    if root_out.len > 0 { write_stdout(root_out[..]); }
+    if root_out.len > 0 { write_capped_fd(root_out[..], opts, emitted, truncated); }
     if seeds.len == 0 { return total, true; }
     if nw > seeds.len { nw = seeds.len; }
 
@@ -462,6 +533,14 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
             }
             fs::push_i32_le(hdr, ext_blob.len as! i32);
             hdr.append(ext_blob[..]);
+
+            var ex_blob: u8[>..] = [];
+            for i in 0..ex.offs.len {
+                ex_blob.append(ex.text[ex.offs[i]..ex.offs[i] + ex.lens[i]]);
+                ex_blob.push(0);
+            }
+            fs::push_i32_le(hdr, ex_blob.len as! i32);
+            hdr.append(ex_blob[..]);
             fs::pack_gitignore(hdr, root_gi);
 
             // Spawn `nw - 1` helper threads for partitions `1..nw`, run partition `0` on main!
@@ -491,13 +570,13 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
                 let t = seeds[si0];
                 total += walk_fd_dir(seed_text[t.full_off..t.full_off + t.full_len],
                                      seed_text[t.rel_off..t.rel_off + t.rel_len],
-                                     t.depth, root_gi, el, opts, pat, pat_norm, re, main_out);
+                                     t.depth, root_gi, el, ex, opts, pat, pat_norm, re, main_out);
                 si0 += nw;
             }
-            if main_out.len > 0 { write_stdout(main_out[..]); }
+            if main_out.len > 0 { write_capped_fd(main_out[..], opts, emitted, truncated); }
             for _ in 1..nw {
                 let res = mget<FdOutMsg>();
-                if res.out.len > 0 { write_stdout(res.out[..]); }
+                if res.out.len > 0 { write_capped_fd(res.out[..], opts, emitted, truncated); }
                 total += res.count;
             }
             for tid in wids { thread_wait(tid); }
@@ -510,9 +589,9 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
         let t = seeds[i];
         total += walk_fd_dir(seed_text[t.full_off..t.full_off + t.full_len],
                              seed_text[t.rel_off..t.rel_off + t.rel_len],
-                             t.depth, root_gi, el, opts, pat, pat_norm, re, out);
+                             t.depth, root_gi, el, ex, opts, pat, pat_norm, re, out);
     }
-    if out.len > 0 { write_stdout(out[..]); }
+    if out.len > 0 { write_capped_fd(out[..], opts, emitted, truncated); }
     return total, true;
 }
 
@@ -521,6 +600,8 @@ fn print_help() {
     write_stdout("Usage: gfd [OPTIONS] [PATTERN] [PATH...]\n");
     write_stdout("Options:\n");
     write_stdout("  -e, --extension EXT       Filter by file extension (repeatable, incl. multi-dot)\n");
+    write_stdout("  -E, --exclude GLOB        Exclude matching files and directories (repeatable)\n");
+    write_stdout("      --max-results N       Stop emitting after N results\n");
     write_stdout("  -t, --type f|d|l          Filter by type: file, directory, symlink\n");
     write_stdout("  -g, --glob                Glob-based pattern matching\n");
     write_stdout("  -F, --fixed-strings       Literal substring pattern\n");
@@ -546,6 +627,7 @@ fn main() {
     let av = args();
     var opts = FdOpts { .. };
     var el = ExtList { .. };
+    var ex = ExtList { .. };
     var pat:   u8[>..]            = [];
     var paths: (const u8[:])[>..] = [];
     var end_flags = false;
@@ -567,7 +649,13 @@ fn main() {
             else if a == "--print0" { opts.print0 = true; }
             else if a == "--json" { opts.json_out = true; }
             else if a == "--extension" && i < av.len { ext_add(el, av[i]); i += 1; }
-            else if a == "--type" && i < av.len {
+            else if a == "--exclude" && i < av.len { excl_add(ex, av[i]); i += 1; }
+            else if a == "--max-results" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("gfd: invalid --max-results\n"); exit(2); }
+                opts.max_results = v;
+                i += 1;
+            } else if a == "--type" && i < av.len {
                 if !add_type_flag(opts, av[i]) { write_stderr("gfd: invalid --type\n"); exit(2); }
                 i += 1;
             } else if a == "--max-depth" && i < av.len {
@@ -603,6 +691,11 @@ fn main() {
                     let val = if k < a.len { a[k..] } else if i < av.len { i += 1; av[i - 1] } else { "" };
                     if val.len == 0 { write_stderr("gfd: -e requires an extension\n"); exit(2); }
                     ext_add(el, val);
+                    break;
+                } else if c == 'E' {
+                    let val = if k < a.len { a[k..] } else if i < av.len { i += 1; av[i - 1] } else { "" };
+                    if val.len == 0 { write_stderr("gfd: -E requires an exclude glob\n"); exit(2); }
+                    excl_add(ex, val);
                     break;
                 } else if c == 't' {
                     let val = if k < a.len { a[k..] } else if i < av.len { i += 1; av[i - 1] } else { "" };
@@ -645,12 +738,22 @@ fn main() {
 
     if paths.len == 0 { paths.push("."); }
     var had_err = false;
+    var emitted: i64 = 0;
+    var total_found: i64 = 0;
+    var truncated = false;
     for p in paths {
-        let _, ok = find_root(p, pat[..], pat_norm[..], opts, el, re);
+        let cnt, ok = find_root(p, pat[..], pat_norm[..], opts, el, ex, re, emitted, truncated);
+        total_found += cnt;
         if !ok {
             write_stderr(str("gfd: ", p, ": No such directory\n")[..]);
             had_err = true;
         }
+    }
+    if truncated && !opts.print0 && !opts.json_out {
+        var foot: u8[>..] = [];
+        let next_r = max(opts.max_results * 2, opts.max_results + 50);
+        format(foot, "[shown=", emitted, "/", total_found, " | next: -E <glob> | --max-results ", next_r, "]\n");
+        write_stdout(foot[..]);
     }
     exit(if had_err { 1 } else { 0 });
 }

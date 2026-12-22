@@ -15,7 +15,7 @@
 //   5. Native `@spec::model("gfork_search_lire")` finite-state model with interleaved CoW splits & `TEMP_LEADSTO`
 namespace gfork_search;
 
-import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec;
+import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec, time;
 
 // ============================================================================
 // 1. `View2D<T>`, Constants, 256 B `MorselMask` & 6 Z3 `QF_BV` Proofs
@@ -4141,5 +4141,61 @@ fn search_load_snapshot(idx: SearchIndex&, buf: const u8[:]) -> bool {
         if !upsert_doc(idx, eid, tid, vbuf[..]) { return false; }
     }
     search_publish_lsn(idx, r_lsn);
+    return true;
+}
+
+// Phase 48B: Per-Tenant Weighted DRR query-wave scheduler over `GforkSearch`.
+// Accepts `VerifiedViewer.tenant_id` (`u64`); fast-paths directly when `tenant_id == 0` (`0.0%` tax!).
+// Interleaves multi-tenant dense search waves in fair DRR order so a 100x noisy-neighbor storm
+// cannot starve victim tenants' p99.9 latency.
+fn search_dense_wave_drr(idx: const SearchIndex&, tenant_ids: const u64[:],
+                         queries_flat: const f32[:], masks: const MorselMask[:], mask_cnts: const i64[:],
+                         k: i64, nprobe: i64, rescore_m: i64, gate: const ProbeGate&,
+                         sched: ilp::DrrScheduler&,
+                         out_hits: SearchHit[>..]&, out_offs: i64[>..]&, out_lens: i64[>..]&,
+                         out_order: i64[>..]&, lat_ns_out: i64[>..]&) -> bool {
+    out_hits.clear();
+    out_offs.clear();
+    out_lens.clear();
+    out_order.clear();
+    lat_ns_out.clear();
+    let nq = tenant_ids.len;
+    let qdim = idx.user_dim;
+    if qdim <= 0 || queries_flat.len != nq * qdim || mask_cnts.len != nq { return false; }
+    if nq == 0 { return true; }
+
+    var any_mt = false;
+    for i in 0..nq {
+        if tenant_ids[i] != 0 { any_mt = true; break; }
+    }
+    var costs: i64[>..] = [];
+    let q_cost = max(1, nprobe * 64 + rescore_m);
+    if any_mt {
+        costs.resize(nq, q_cost);
+        if !ilp::drr_order_wave(sched, tenant_ids, costs[..], out_order) { return false; }
+    } else {
+        out_order.resize(nq, 0);
+        for i in 0..nq { out_order[i] = i; }
+    }
+
+    out_offs.resize(nq, 0);
+    out_lens.resize(nq, 0);
+    lat_ns_out.resize(nq, 0);
+    var sc = SearchScratch {};
+    var qhits: SearchHit[>..] = [];
+    let clk = time::system_clock();
+    let t0 = time::clock_mono(clk);
+    for step in 0..out_order.len {
+        let qi = out_order[step];
+        let qv = queries_flat[qi * qdim..(qi + 1) * qdim];
+        var probes_used: i64 = 0;
+        let _ = search_dense_gated_scratch(idx, sc, tenant_ids[qi] as! u32, qv,
+                                           masks, mask_cnts[qi], k, nprobe, rescore_m,
+                                           gate, probes_used, qhits);
+        out_offs[qi] = out_hits.len;
+        out_lens[qi] = qhits.len;
+        for h in qhits { out_hits.push(h); }
+        lat_ns_out[qi] = time::mono_diff(time::clock_mono(clk), t0).ns;
+    }
     return true;
 }

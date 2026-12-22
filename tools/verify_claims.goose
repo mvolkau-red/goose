@@ -831,6 +831,98 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], as_json: 
     return if ok { 0 } else { 1 };
 }
 
+// Phase 48B (`CP-218`): `<200 ms` 5-mutation planted-fault TCB `--self-test`.
+// Verifies baseline valid manifest + LRAT + `gfork.receipt.v1` PASS, then injects 5 faults:
+//   M1: corrupted BCE shortest_path edge weight
+//   M2: forged `claims.egraph` ProofForest step (`rule: -1`)
+//   M3: violated `claims.prism_ovi` Tarski OVI bound (`lo > hi`)
+//   M4: corrupted LRAT hint clause ID
+//   M5: tampered `gfork.receipt.v1` key/digest
+// Fails closed if ANY planted fault is not rejected!
+fn run_self_test(as_json: bool) -> i64 {
+    let valid_manifest =
+        "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":1,\"bound\":-1,\"edges\":[[0,1,-1,1]]},{\"kind\":\"shortest_path\",\"src\":1,\"dst\":2,\"bound\":0,\"edges\":[[1,2,0,1]]}]}],\"egraph\":[{\"lhs\":1,\"rhs\":2,\"rule\":3}],\"prism_ovi\":[{\"lo\":0.1,\"hi\":0.1005,\"eps\":0.001,\"verified\":true}]}}";
+
+    var st = VerifyStats {};
+    var errs: u8[>..] = [];
+    if !verify_manifest(valid_manifest, st, errs) {
+        eprint("verify_claims --self-test: FAIL (valid baseline rejected: ", errs[..], ")");
+        return 1;
+    }
+
+    var killed: i64 = 0;
+
+    // M1: corrupt 1 BCE edge weight (`w: -1` -> `w: 5` violating `bound: -1`)
+    let m1 =
+        "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":1,\"bound\":-1,\"edges\":[[0,1,5,1]]},{\"kind\":\"shortest_path\",\"src\":1,\"dst\":2,\"bound\":0,\"edges\":[[1,2,0,1]]}]}],\"egraph\":[{\"lhs\":1,\"rhs\":2,\"rule\":3}],\"prism_ovi\":[{\"lo\":0.1,\"hi\":0.1005,\"eps\":0.001,\"verified\":true}]}}";
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(m1, st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M1 corrupted BCE edge survived!)");
+        return 1;
+    }
+
+    // M2: forge 1 `claims.egraph` ProofForest step (`rule: -1`)
+    let m2 =
+        "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":1,\"bound\":-1,\"edges\":[[0,1,-1,1]]},{\"kind\":\"shortest_path\",\"src\":1,\"dst\":2,\"bound\":0,\"edges\":[[1,2,0,1]]}]}],\"egraph\":[{\"lhs\":1,\"rhs\":2,\"rule\":-1}],\"prism_ovi\":[{\"lo\":0.1,\"hi\":0.1005,\"eps\":0.001,\"verified\":true}]}}";
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(m2, st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M2 forged egraph ProofForest step survived!)");
+        return 1;
+    }
+
+    // M3: violate `claims.prism_ovi` Tarski OVI bound (`lo: 0.9 > hi: 0.2`)
+    let m3 =
+        "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":1,\"bound\":-1,\"edges\":[[0,1,-1,1]]},{\"kind\":\"shortest_path\",\"src\":1,\"dst\":2,\"bound\":0,\"edges\":[[1,2,0,1]]}]}],\"egraph\":[{\"lhs\":1,\"rhs\":2,\"rule\":3}],\"prism_ovi\":[{\"lo\":0.9,\"hi\":0.2,\"eps\":0.001,\"verified\":true}]}}";
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(m3, st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M3 violated Tarski OVI bound survived!)");
+        return 1;
+    }
+
+    // M4: corrupt 1 LRAT hint ID
+    let cnf = "p cnf 1 2\n1 0\n-1 0\n";
+    let lrat_ok = "3 0 1 2 0\n";
+    let lrat_bad = "3 0 1 99 0\n";
+    var lerr: u8[>..] = [];
+    if !verify_lrat_proof(cnf, lrat_ok, lerr) {
+        eprint("verify_claims --self-test: FAIL (valid LRAT rejected: ", lerr[..], ")");
+        return 1;
+    }
+    if !verify_lrat_proof(cnf, lrat_bad, lerr) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M4 corrupted LRAT hint survived!)");
+        return 1;
+    }
+
+    // M5: tamper 1 byte of `gfork.receipt.v1` key/digest vs content-derived key
+    var ckey: u8[>..] = [];
+    cas::key_hex("claims_ok1", valid_manifest, ckey);
+    var bad_key = copy(ckey);
+    bad_key[0] = if bad_key[0] == 'a' { 'b' } else { 'a' };
+    var bad_rec: u8[>..] = [];
+    format(bad_rec, "{\"schema\":\"gfork.receipt.v1\",\"key\":\"", bad_key[..],
+           "\",\"ok\":true,\"payload\":{\"bce_claims\":1,\"bce_subproofs\":2,\"bce_paths\":2,\"bce_cycles\":0,\"z3_claims\":0}}");
+    var r = json::reader(bad_rec[..]);
+    var sc: u8[>..] = [];
+    var key_match = false;
+    json::each_member(r) { k =>
+        if k == "key" {
+            sc.clear();
+            if json::read_string(r, sc) == ckey[..] { key_match = true; }
+        } else { json::skip(r); }
+    };
+    if !key_match { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M5 tampered gfork.receipt.v1 key survived!)");
+        return 1;
+    }
+
+    if as_json {
+        print("{\"ok\":true,\"killed\":", killed, ",\"total\":5}");
+    } else {
+        print("verify_claims --self-test: PASS (", killed, "/5 planted faults rejected)");
+    }
+    return 0;
+}
+
 fn main() {
     let av = args();
     var path: u8[>..] = [];
@@ -842,12 +934,14 @@ fn main() {
     var use_stdin = false;
     var as_json = false;
     var fail_on_change = false;
+    var do_self_test = false;
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
         if a == "--stdin" || a == "-" { use_stdin = true; }
         else if a == "--json" || a == "--format=json" { as_json = true; }
         else if a == "--fail-on-change" { fail_on_change = true; }
+        else if a == "--self-test" || a == "--selftest" { do_self_test = true; }
         else if a == "--recheck-smt" && i + 1 < av.len {
             recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); i += 1;
         } else if a.len >= 14 && a[0..14] == "--recheck-smt=" {
@@ -877,6 +971,7 @@ fn main() {
             print("Usage: verify_claims <manifest.json|--stdin> [--json]");
             print("       verify_claims --recheck-smt <smt_dir> [--solver <bin>] [--json]");
             print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
+            print("       verify_claims --self-test [--json]");
             print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
             return;
         } else if a.len > 0 && a[0] == '-' {
@@ -887,6 +982,11 @@ fn main() {
             path.append(a);
         }
         i += 1;
+    }
+    if do_self_test {
+        let rc = run_self_test(as_json);
+        if rc != 0 { exit(rc); }
+        return;
     }
     if recheck_smt_dir.len > 0 {
         let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], as_json);

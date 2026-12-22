@@ -2089,3 +2089,100 @@ fn sandbox_policy(allowed_effects: i64 = SANDBOX_DEFAULT_ALLOWED, file_substr: c
         }
     }
 }
+
+// ---- Phase 48B (`CP-218`): Compile-Time Import-Cone Ratchet (`checks::import_cone`) ----
+// Machine-enforces 1-cone package boundaries (e.g. `gfork_ml`, `CP-160` `gfork_search/code_features`,
+// `49` `gfork_mem`, and `0 stdlib/ -> packages/`) directly over Stage-1 whole-program reflection!
+pure fn path_contains_seg(hay: const u8[:], needle_in: const u8[:]) -> bool {
+    var nlen = needle_in.len;
+    while nlen > 0 && (needle_in[nlen - 1] == '/' || needle_in[nlen - 1] == '\\') { nlen -= 1; }
+    if nlen == 0 || hay.len < nlen { return false; }
+    let needle = needle_in[..nlen];
+    var i: i64 = 0;
+    while i + nlen <= hay.len {
+        let lok = i == 0 || hay[i - 1] == '/' || hay[i - 1] == '\\';
+        let rok = i + nlen == hay.len || hay[i + nlen] == '/' || hay[i + nlen] == '\\';
+        if lok && rok {
+            var ok = true;
+            for j in 0..nlen {
+                let a = if hay[i + j] == '\\' { '/' } else { hay[i + j] };
+                let b = if needle[j] == '\\' { '/' } else { needle[j] };
+                if a != b { ok = false; break; }
+            }
+            if ok { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pure fn import_cone_is_stdlib_tok(tok: const u8[:]) -> bool {
+    return tok == "stdlib" || tok == "stdlib/";
+}
+
+pure fn import_cone_matches_mod(fpath: const u8[:], lflags: i64, module_substr: const u8[:]) -> bool {
+    if import_cone_is_stdlib_tok(module_substr) {
+        return (lflags & FN_LOC_STDLIB) != 0;
+    }
+    return path_contains_seg(fpath, module_substr);
+}
+
+pure fn import_cone_allowed(cfile: const u8[:], clflags: i64, module_substr: const u8[:],
+                            allowed_deps_csv: const u8[:]) -> bool {
+    if cfile.len == 0 || starts_with(cfile, "<") || path_contains(cfile, "comptime-generated/") {
+        return true;
+    }
+    if import_cone_matches_mod(cfile, clflags, module_substr) { return true; }
+    var pos: i64 = 0;
+    while pos < allowed_deps_csv.len {
+        let cm = find_byte(allowed_deps_csv[pos..], ',');
+        let raw_tok = if cm >= 0 { allowed_deps_csv[pos..pos + cm] } else { allowed_deps_csv[pos..] };
+        pos = if cm >= 0 { pos + cm + 1 } else { allowed_deps_csv.len };
+        let tok = trim(raw_tok);
+        if tok.len == 0 { continue; }
+        if import_cone_is_stdlib_tok(tok) {
+            if (clflags & FN_LOC_STDLIB) != 0 { return true; }
+        } else if path_contains_seg(cfile, tok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn import_cone(module_substr: const u8[:], allowed_deps_csv: const u8[:]) {
+    if module_substr.len == 0 { return; }
+    let pool  = decl_pool();
+    let fns   = decl_fns();
+    let locs  = decl_fn_locs();
+    let edges = decl_call_edges();
+    let nf    = fns.len;
+
+    for e in edges {
+        if e.caller < 0 || e.caller >= nf || e.callee < 0 || e.callee >= nf { continue; }
+        let caller_file = if e.caller < locs.len { decl_str(pool, locs[e.caller].file) }
+                          else { decl_str(pool, fns[e.caller].file) };
+        let caller_flags = if e.caller < locs.len { locs[e.caller].flags } else { 0 };
+        if !import_cone_matches_mod(caller_file, caller_flags, module_substr) { continue; }
+        let callee_file = if e.callee < locs.len { decl_str(pool, locs[e.callee].file) }
+                          else { decl_str(pool, fns[e.callee].file) };
+        let clflags = if e.callee < locs.len { locs[e.callee].flags } else { 0 };
+        if !import_cone_allowed(callee_file, clflags, module_substr, allowed_deps_csv) {
+            let rfile = decl_str(pool, e.file);
+            let ef = if rfile.len > 0 { rfile } else { caller_file };
+            let el = if e.line > 0 { e.line } else if e.caller < locs.len { locs[e.caller].line } else { 1 };
+            check_error(ef, el,
+                        str("checks::import_cone: `", decl_str(pool, fns[e.caller].name),
+                            "` in `", module_substr, "` depends on forbidden module `", callee_file,
+                            "` via `", decl_str(pool, fns[e.callee].name),
+                            "` (allowed: `", allowed_deps_csv, "`)"));
+        }
+    }
+}
+
+fn forbid_stdlib_to_packages(exempt_csv: const u8[:] = "") {
+    if exempt_csv.len == 0 {
+        import_cone("stdlib", "stdlib");
+    } else {
+        import_cone("stdlib", str("stdlib,", exempt_csv));
+    }
+}

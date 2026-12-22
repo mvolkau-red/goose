@@ -9,7 +9,7 @@
 //     512 B sector-granular torn writes, silent bit-flips, Latent Sector Errors (`-EIO`),
 //     misdirected writes, stale/phantom reads, gray slowness, vanished unfsynced file creation,
 //     and exhaustive crash-at-every-write-boundary replay.
-import std, os, sim, io_ring;
+import std, os, sim, io_ring, ilp, time;
 
 namespace storage_sim;
 
@@ -513,6 +513,66 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
         base += batch;
     }
     return IoResult { status: IoStatus.Ok, bytes: total_got };
+}
+
+// Phase 48B: Per-Tenant Weighted DRR NVMe read wave over `DirectIoRing`.
+// Fast-paths directly to `direct_read_batch` with `0.0%` scheduler tax when all `tenant_ids[i] == 0`.
+// Records per-request completion latency (from wave start, capturing queueing delay!) in `lat_ns_out`.
+fn direct_read_wave_drr(d: DirectIoRing&, tenant_ids: const u64[:],
+                        offsets: const i64[:], lens: const i64[:],
+                        sched: ilp::DrrScheduler&,
+                        out_buf: u8[>..]&, out_starts: i64[>..]&,
+                        out_order: i64[>..]&, lat_ns_out: i64[>..]&) -> IoResult {
+    out_buf.clear();
+    out_starts.clear();
+    out_order.clear();
+    lat_ns_out.clear();
+    let n = offsets.len;
+    if tenant_ids.len != n || lens.len != n {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
+
+    var any_mt = false;
+    for i in 0..n {
+        if tenant_ids[i] != 0 { any_mt = true; break; }
+    }
+    let clk = time::system_clock();
+    let t0 = time::clock_mono(clk);
+    if !any_mt {
+        let r = direct_read_batch(d, offsets, lens, out_buf);
+        if !io_ok(r) { return r; }
+        let dt = time::mono_diff(time::clock_mono(clk), t0).ns;
+        var pos: i64 = 0;
+        for i in 0..n {
+            out_starts.push(pos);
+            pos += lens[i];
+            out_order.push(i);
+            lat_ns_out.push(dt);
+        }
+        return r;
+    }
+
+    if !ilp::drr_order_wave(sched, tenant_ids, lens, out_order) {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    out_starts.resize(n, 0);
+    lat_ns_out.resize(n, 0);
+    var tmp: u8[>..] = [];
+    var total_bytes: i64 = 0;
+    for step in 0..out_order.len {
+        let idx = out_order[step];
+        out_starts[idx] = out_buf.len;
+        let r = direct_read_block(d, offsets[idx], lens[idx], tmp);
+        if !io_ok(r) {
+            out_buf.clear();
+            return r;
+        }
+        out_buf.append(tmp[..]);
+        total_bytes += r.bytes;
+        lat_ns_out[idx] = time::mono_diff(time::clock_mono(clk), t0).ns;
+    }
+    return IoResult { status: IoStatus.Ok, bytes: total_bytes };
 }
 
 // ============================================================================

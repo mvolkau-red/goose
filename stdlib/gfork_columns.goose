@@ -14,6 +14,8 @@ import sort_simd;
 import search;
 import regex;
 import blake3;
+import ilp;
+import time;
 
 namespace gfork_columns;
 
@@ -1692,31 +1694,35 @@ struct FilterSumSlot {
     cnt: i64 = 0,
 }
 
-simd fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
-                              kc: const ChunkMeta&, vc: const ChunkMeta&,
-                              thresh: f64, t_zone: u64) -> f64, i64 {
+pure simd fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
+                                   kc: const ChunkMeta&, vc: const ChunkMeta&,
+                                   thresh: f64, t_zone: u64) -> f64, i64 {
     if !zone_may_match_gt(kc.zone, t_zone) { return 0.0, 0; }
     var s: f64 = 0.0;
     var cnt: i64 = 0;
     let k_off = kc.off;
     let v_off = vc.off;
     if !kc.has_null && !vc.has_null {
-        let vt = vsimd::splat_f64x4(thresh);
-        let vz = vsimd::splat_f64x4(0.0);
-        var acc = vsimd::splat_f64x4(0.0);
+        var s0: f64 = 0.0; var s1: f64 = 0.0; var s2: f64 = 0.0; var s3: f64 = 0.0;
+        var c0: i64 = 0;   var c1: i64 = 0;   var c2: i64 = 0;   var c3: i64 = 0;
         var r: i64 = 0;
         while r + 4 <= kc.len {
-            let vk = vsimd::load_f64x4(f64s, k_off + r);
-            let m = vsimd::cmplt_f64x4(vt, vk);
-            let bm = vsimd::movemask_f64x4(m);
-            if bm != 0 {
-                let vv = vsimd::load_f64x4(f64s, v_off + r);
-                acc = acc + vsimd::blendv_f64x4(vz, vv, m);
-                cnt += popcount(bm);
-            }
+            let m0 = f64s[k_off + r] > thresh;
+            let m1 = f64s[k_off + r + 1] > thresh;
+            let m2 = f64s[k_off + r + 2] > thresh;
+            let m3 = f64s[k_off + r + 3] > thresh;
+            s0 += select(m0, f64s[v_off + r], 0.0);
+            s1 += select(m1, f64s[v_off + r + 1], 0.0);
+            s2 += select(m2, f64s[v_off + r + 2], 0.0);
+            s3 += select(m3, f64s[v_off + r + 3], 0.0);
+            c0 += select(m0, 1, 0);
+            c1 += select(m1, 1, 0);
+            c2 += select(m2, 1, 0);
+            c3 += select(m3, 1, 0);
             r += 4;
         }
-        s = vsimd::hsum_f64x4(acc);
+        s = (s0 + s1) + (s2 + s3);
+        cnt = c0 + c1 + c2 + c3;
         while r < kc.len {
             if f64s[k_off + r] > thresh {
                 s += f64s[v_off + r];
@@ -4192,4 +4198,57 @@ fn table_diff_rgs(a: const Table&, b: const Table&, out_changed: i64[>..]&) -> i
         }
     }
     return out_changed.len;
+}
+
+// Phase 48B: Per-Tenant Weighted DRR morsel-scan wave over `GforkColumns`.
+// Single-tenant fast path (`tenant_id == 0` for all queries) calls `par_filter_sum_f64` directly (`0.0%` tax!).
+// Multi-tenant waves interleave queries in DRR order (cost = `nrg * RG_ROWS`) and measure per-query
+// completion latency from wave arrival (`lat_ns_out`), preventing noisy-neighbor scans from starving victims!
+fn par_filter_sum_f64_wave_drr(tbl: const Table&, tenant_ids: const u64[:],
+                               key_col: i64, threshs: const f64[:], val_col: i64,
+                               sched: ilp::DrrScheduler&,
+                               out_sums: f64[>..]&, out_cnts: i64[>..]&,
+                               out_order: i64[>..]&, lat_ns_out: i64[>..]&) -> bool {
+    out_sums.clear();
+    out_cnts.clear();
+    out_order.clear();
+    lat_ns_out.clear();
+    let nq = tenant_ids.len;
+    if threshs.len != nq { return false; }
+    if nq == 0 { return true; }
+    out_sums.resize(nq, 0.0);
+    out_cnts.resize(nq, 0);
+    lat_ns_out.resize(nq, 0);
+
+    var any_mt = false;
+    for i in 0..nq {
+        if tenant_ids[i] != 0 { any_mt = true; break; }
+    }
+    let clk = time::system_clock();
+    let t0 = time::clock_mono(clk);
+    if !any_mt {
+        out_order.resize(nq, 0);
+        for i in 0..nq {
+            let s, c = par_filter_sum_f64(tbl, key_col, threshs[i], val_col);
+            out_sums[i] = s;
+            out_cnts[i] = c;
+            out_order[i] = i;
+            lat_ns_out[i] = time::mono_diff(time::clock_mono(clk), t0).ns;
+        }
+        return true;
+    }
+
+    let nrg = tbl.rg_rows.len;
+    let q_cost = max(1, nrg * RG_ROWS);
+    var costs: i64[>..] = [];
+    costs.resize(nq, q_cost);
+    if !ilp::drr_order_wave(sched, tenant_ids, costs[..], out_order) { return false; }
+    for step in 0..out_order.len {
+        let qi = out_order[step];
+        let s, c = par_filter_sum_f64(tbl, key_col, threshs[qi], val_col);
+        out_sums[qi] = s;
+        out_cnts[qi] = c;
+        lat_ns_out[qi] = time::mono_diff(time::clock_mono(clk), t0).ns;
+    }
+    return true;
 }

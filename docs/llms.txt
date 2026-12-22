@@ -7,6 +7,7 @@
 - [docs/agents.md](agents.md): Concise guide to writing Goose/Gfork from Rust/Go/Zig priors, ownership/root-struct rules, 90/10 CLI cheat sheet, and common pitfalls.
 - [docs/gfork_syntax_and_dx.md](gfork_syntax_and_dx.md): Exact Gfork-vs-Goose syntax delta (`0` new keywords, 4-sigil split), 95/5 One-Way canonical rules, and live DX Gap Matrix.
 - [docs/gfork_cli_flags.md](gfork_cli_flags.md): Authoritative CLI verbs, build profiles (`--fast`, `--profile checked`, `--release`), `--verdict`, `--audit --format=json`, `--comptime-trace`, TLA+ tools, and `GOOSE_*` env vars.
+- [docs/gfork_cli_suite.md](gfork_cli_suite.md): Standalone pure-Goose agent CLI tools (`ggrep`, `gfd`, `gdu`, `gjq`, `gawk`) with token-bounded context/column/total/top/exclude flags and 4 MiB streaming NDJSON stdin.
 - [docs/gfork_comptime.md](gfork_comptime.md): Strict `#`/`@`/`$`/`const` sigils, 21 `QueryKind` ops (`effects<F>()`), `#run`/`#insert #run`/`#check #run`, `#comptime(native)`, `#budget(...)`, 20 flat SoA reflection tables, `#extract`/`#bits`/`#match_expansion`, and `#html`/`#template`.
 - [docs/gfork_pattern_matching.md](gfork_pattern_matching.md): Unified recursive `RPat` pattern matching, O(1) `StrPat` prefix-trie + `gs_pm_le64`, multi-scrutinee `match`, 6-site irrefutable destructuring, multi-arg Case Functions, `#extract`, `#bits`, and `#match_expansion`.
 - [docs/benchmarks.md](benchmarks.md): Master Gfork performance ledger (HTTP/Fourneau, compiler speed, TLA+/GPU Exact BFS, SIMD/SWAR, Phase 32 CLI suite & Stage 32D O(1) `StrPat` trie).

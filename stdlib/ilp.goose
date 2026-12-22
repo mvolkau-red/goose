@@ -1002,3 +1002,230 @@ fn active_pair_reduce_wave_par(a: ActivePairArena&, out_res: NetStepOut[>..]&) -
         return np;
     }
 }
+
+// ============================================================================
+// Phase 48B: Zero-Alloc Per-Tenant Weighted Deficit Round-Robin (`DRR`)
+// ============================================================================
+// Threads `VerifiedViewer.tenant_id` (`u64`) across `DirectIoRing` NVMe queues,
+// `GforkSearch` query waves, `GforkColumns` morsel scans, and per-slot `io_ring`
+// `CreditWindow` socket clamping with `0.0%` overhead when `tenant_id == 0`.
+
+const MAX_DRR_TENANTS: i64 = 64;
+
+struct DrrSlot {
+    tenant_id:   u64          = 0,
+    weight:      i64          = 1,
+    deficit:     i64          = 0,
+    credit:      CreditWindow = CreditWindow {},
+    dispatched:  i64          = 0,
+    clamped_cnt: i64          = 0,
+    active:      bool         = false,
+}
+
+struct DrrScheduler {
+    slots:            DrrSlot[64],
+    count:            i64 = 0,
+    cursor:           i64 = 0,
+    base_quantum:     i64 = 4096,
+    max_deficit:      i64 = 65536,
+    default_cred_cap: i64 = 8,
+    total_dispatched: i64 = 0,
+}
+
+pure fn drr_new(base_quantum: i64 = 4096, max_deficit: i64 = 65536, default_cred_cap: i64 = 8) -> DrrScheduler {
+    let bq = if base_quantum < 1 { 1 } else if base_quantum > 1073741824 { 1073741824 } else { base_quantum };
+    let md = if max_deficit < bq { bq } else if max_deficit > 4611686018427387903 { 4611686018427387903 } else { max_deficit };
+    let cc = if default_cred_cap < 1 { 1 } else { default_cred_cap };
+    return DrrScheduler { base_quantum: bq, max_deficit: md, default_cred_cap: cc, .. };
+}
+
+// Zero-overhead single-tenant bypass predicate (`tenant_id == 0`).
+pure inline fn drr_is_bypass(tenant_id: u64) -> bool {
+    return tenant_id == 0;
+}
+
+pure fn drr_find(s: const DrrScheduler&, tenant_id: u64) -> i64 {
+    if tenant_id == 0 { return -1; }
+    for i in 0..s.count {
+        if s.slots[i].active && s.slots[i].tenant_id == tenant_id { return i; }
+    }
+    return -1;
+}
+
+fn drr_register(s: DrrScheduler&, tenant_id: u64, weight: i64 = 1, credit_cap: i64 = 0) -> i64 {
+    if tenant_id == 0 { return -1; }
+    let w = if weight < 1 { 1 } else if weight > 1024 { 1024 } else { weight };
+    let cc = if credit_cap > 0 { credit_cap } else { s.default_cred_cap };
+    let existing = drr_find(s, tenant_id);
+    if existing >= 0 {
+        s.slots[existing].weight = w;
+        if credit_cap > 0 {
+            let inf = min(s.slots[existing].credit.in_flight, cc);
+            s.slots[existing].credit = CreditWindow {
+                cap: cc, in_flight: inf,
+                coalesced: s.slots[existing].credit.coalesced,
+                dropped: s.slots[existing].credit.dropped,
+                spilled: s.slots[existing].credit.spilled,
+                shed: s.slots[existing].credit.shed,
+            };
+        }
+        return existing;
+    }
+    if s.count >= MAX_DRR_TENANTS { return -1; }
+    let idx = s.count;
+    s.slots[idx] = DrrSlot {
+        tenant_id: tenant_id,
+        weight: w,
+        deficit: 0,
+        credit: credit_new(cc),
+        dispatched: 0,
+        clamped_cnt: 0,
+        active: true,
+    };
+    s.count += 1;
+    return idx;
+}
+
+// Finds an existing tenant slot WITHOUT overwriting its registered weight/credit cap,
+// or registers it with default weight 1 if unseen.
+fn drr_ensure(s: DrrScheduler&, tenant_id: u64) -> i64 {
+    let existing = drr_find(s, tenant_id);
+    if existing >= 0 { return existing; }
+    return drr_register(s, tenant_id, 1, 0);
+}
+
+// Per-tenant `CreditWindow` admission composing with `43E` per-slot `io_ring::submit_recv` pause.
+// Returns `true` if the tenant has credit to accept another in-flight request; `false` clamps ONLY
+// that tenant's socket at the kernel TCP window (0 HoL blocking for victim tenants!).
+fn drr_credit_admit(s: DrrScheduler&, tenant_id: u64, cost: i64 = 1) -> bool {
+    if drr_is_bypass(tenant_id) { return true; }
+    let idx = drr_ensure(s, tenant_id);
+    if idx < 0 { return false; }
+    let c = if cost < 1 { 1 } else { cost };
+    if credit_acquire(s.slots[idx].credit, c) {
+        return true;
+    }
+    s.slots[idx].clamped_cnt += 1;
+    return false;
+}
+
+fn drr_credit_release(s: DrrScheduler&, tenant_id: u64, cost: i64 = 1) -> bool {
+    if drr_is_bypass(tenant_id) { return true; }
+    let idx = drr_find(s, tenant_id);
+    if idx < 0 { return false; }
+    return credit_release(s.slots[idx].credit, if cost < 1 { 1 } else { cost });
+}
+
+pure fn drr_should_pause_socket(s: const DrrScheduler&, tenant_id: u64, slot_credit: const CreditWindow&) -> bool {
+    if drr_is_bypass(tenant_id) { return credit_avail(slot_credit) <= 0; }
+    if credit_avail(slot_credit) <= 0 { return true; }
+    let idx = drr_find(s, tenant_id);
+    if idx < 0 { return false; }
+    return credit_avail(s.slots[idx].credit) <= 0;
+}
+
+// Schedules a batch of `n` operations `(tenant_ids[i], costs[i])` into fair weighted DRR execution
+// order `order_out[0..n)`. Zero-overhead single-tenant fast path: if all `tenant_ids[i] == 0`,
+// returns identity order `0..n` directly without touching DRR state.
+fn drr_order_wave(s: DrrScheduler&, tenant_ids: const u64[:], costs: const i64[:],
+                  order_out: i64[>..]&) -> bool {
+    order_out.clear();
+    let n = tenant_ids.len;
+    if costs.len != n { return false; }
+    if n == 0 { return true; }
+
+    var any_mt = false;
+    for i in 0..n {
+        if tenant_ids[i] != 0 { any_mt = true; break; }
+    }
+    if !any_mt {
+        order_out.resize(n, 0);
+        for i in 0..n { order_out[i] = i; }
+        return true;
+    }
+
+    // Group item indices into per-slot linked lists (`next_item[i]`), zero extra heap queues!
+    var head: i64[65] = [-1; 65];
+    var tail: i64[65] = [-1; 65];
+    var next_item: i64[>..] = [];
+    next_item.resize(n, -1);
+
+    for i in 0..n {
+        let tid = tenant_ids[i];
+        var sl: i64 = 64; // bucket 64 = tenant_id == 0 or overflow fallback
+        if tid != 0 {
+            let idx = drr_ensure(s, tid);
+            if idx >= 0 && idx < MAX_DRR_TENANTS { sl = idx; }
+        }
+        if head[sl] < 0 {
+            head[sl] = i;
+            tail[sl] = i;
+        } else {
+            next_item[tail[sl]] = i;
+            tail[sl] = i;
+        }
+    }
+
+    let n_buckets = s.count + (if head[64] >= 0 { 1 } else { 0 });
+    if n_buckets <= 0 {
+        for i in 0..n { order_out.push(i); }
+        return true;
+    }
+
+    var fallback_def: i64 = 0;
+    var emitted: i64 = 0;
+    var cur = if s.cursor >= 0 && s.cursor < n_buckets { s.cursor } else { 0 };
+    while emitted < n {
+        var progressed = false;
+        for _ in 0..n_buckets {
+            let b = if cur < s.count { cur } else { 64 };
+            cur = (cur + 1) % n_buckets;
+            if head[b] < 0 { continue; }
+            let w = if b < s.count { s.slots[b].weight } else { 1 };
+            let q = w * s.base_quantum;
+            var def = if b < s.count { s.slots[b].deficit } else { fallback_def };
+            let cap = max(s.max_deficit, q);
+            def += q;
+            if def > cap { def = cap; }
+
+            var dispatched_here: i64 = 0;
+            while head[b] >= 0 {
+                let item = head[b];
+                let raw_c = costs[item];
+                let c = if raw_c < 1 { 1 } else if raw_c > cap { cap } else { raw_c };
+                if c > def {
+                    // Ensure forward progress if an item cost exceeds single quantum.
+                    if dispatched_here == 0 && def >= cap {
+                        def = c;
+                    } else {
+                        break;
+                    }
+                }
+                def -= c;
+                head[b] = next_item[item];
+                order_out.push(item);
+                emitted += 1;
+                dispatched_here += 1;
+                progressed = true;
+                s.total_dispatched += 1;
+                if b < s.count { s.slots[b].dispatched += 1; }
+            }
+            if head[b] < 0 { def = 0; }
+            if b < s.count { s.slots[b].deficit = def; } else { fallback_def = def; }
+            if emitted >= n { break; }
+        }
+        if !progressed {
+            // Drain any remaining items deterministically (unreachable under positive base_quantum).
+            for b in 0..65 {
+                while head[b] >= 0 {
+                    let item = head[b];
+                    head[b] = next_item[item];
+                    order_out.push(item);
+                    emitted += 1;
+                }
+            }
+        }
+    }
+    s.cursor = cur % (if s.count > 0 { s.count } else { 1 });
+    return true;
+}

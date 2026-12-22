@@ -23,6 +23,11 @@ struct GrepOpts {
     json_out:      bool = false,
     max_depth:     i64  = -1,
     max_count:     i64  = -1,
+    before:        i64  = 0,
+    after:         i64  = 0,
+    max_columns:   i64  = 0,
+    max_total:     i64  = -1,
+    max_bytes:     i64  = -1,
     threads:       i64  = 0,
     show_filename: bool = false,
     use_literal:   bool = false,
@@ -151,6 +156,15 @@ pure fn find_line_start(data: const u8[:], pos: i64) -> i64 {
     return if r < 0 { 0 } else { r + 1 };
 }
 
+fn append_bounded_line(out: u8[>..]&, line: const u8[:], max_cols: i64) {
+    if max_cols > 0 && line.len > max_cols {
+        out.append(line[..max_cols]);
+        format(out, "...[+", line.len - max_cols, " B]");
+    } else {
+        out.append(line);
+    }
+}
+
 fn emit_match_line(out: u8[>..]&, opts: GrepOpts, path: const u8[:], lno: i64, col: i64, line: const u8[:]) {
     if opts.json_out {
         out.append("{\"type\":\"match\",\"path\":");
@@ -160,7 +174,13 @@ fn emit_match_line(out: u8[>..]&, opts: GrepOpts, path: const u8[:], lno: i64, c
         out.append(",\"col\":");
         format(out, col);
         out.append(",\"text\":");
-        json::format_string(out, line);
+        if opts.max_columns > 0 && line.len > opts.max_columns {
+            var tmp: u8[>..] = [];
+            append_bounded_line(tmp, line, opts.max_columns);
+            json::format_string(out, tmp[..]);
+        } else {
+            json::format_string(out, line);
+        }
         out.append("}\n");
         return;
     }
@@ -172,8 +192,144 @@ fn emit_match_line(out: u8[>..]&, opts: GrepOpts, path: const u8[:], lno: i64, c
         format(out, lno);
         out.push(':');
     }
-    out.append(line);
+    append_bounded_line(out, line, opts.max_columns);
     out.push('\n');
+}
+
+fn emit_context_line(out: u8[>..]&, opts: GrepOpts, path: const u8[:], lno: i64, line: const u8[:]) {
+    if opts.json_out {
+        out.append("{\"type\":\"context\",\"path\":");
+        json::format_string(out, path);
+        out.append(",\"line\":");
+        format(out, lno);
+        out.append(",\"text\":");
+        if opts.max_columns > 0 && line.len > opts.max_columns {
+            var tmp: u8[>..] = [];
+            append_bounded_line(tmp, line, opts.max_columns);
+            json::format_string(out, tmp[..]);
+        } else {
+            json::format_string(out, line);
+        }
+        out.append("}\n");
+        return;
+    }
+    if opts.show_filename {
+        out.append(path);
+        out.push('-');
+    }
+    if opts.line_numbers {
+        format(out, lno);
+        out.push('-');
+    }
+    append_bounded_line(out, line, opts.max_columns);
+    out.push('\n');
+}
+
+// Context-aware search path (ONLY entered when `opts.before > 0 || opts.after > 0` so non-context
+// hot paths incur 0.0% overhead!). Deduplicates overlapping context and emits `--` between hunks.
+// When `opts.max_total >= 0 && !opts.json_out`, tags each emitted line with a leading 1-byte sentinel
+// (`0x01` match, `0x02` context/separator) stripped by `cap_emit_chunk` so context lines never eat `--max-total`.
+fn search_span_context(path: const u8[:], data: const u8[:], opts: GrepOpts,
+                       re: regex::Regex&, needle: const u8[:], out: u8[>..]&,
+                       base_lno: i64, max_more: i64) -> i64 {
+    let bcap = opts.before;
+    let tag_ctx = (opts.max_total >= 0 || opts.max_bytes >= 0) && !opts.json_out;
+    var ring_s:   i64[>..] = [];
+    var ring_e:   i64[>..] = [];
+    var ring_lno: i64[>..] = [];
+    var rpos: i64 = 0;
+    var rcnt: i64 = 0;
+    var hits: i64 = 0;
+    var after_rem: i64 = 0;
+    var last_emitted: i64 = -1;
+    var p: i64 = 0;
+    var lno: i64 = base_lno - 1;
+
+    while p < data.len {
+        lno += 1;
+        let nl = find_byte(data[p..], '\n');
+        let le_raw = if nl >= 0 { p + nl } else { data.len };
+        let le = if le_raw > p && data[le_raw - 1] == '\r' { le_raw - 1 } else { le_raw };
+        let ls = p;
+        let line = data[ls..le];
+        p = if nl >= 0 { le_raw + 1 } else { data.len };
+
+        var matched = false;
+        var col: i64 = 1;
+        if max_more < 0 || hits < max_more {
+            if opts.use_literal {
+                let hit = find_bytes(line, needle);
+                if hit >= 0 { matched = true; col = hit + 1; }
+            } else if !opts.json_out {
+                matched = regex::is_match(re, line);
+            } else {
+                let ms, me = regex::find(re, line);
+                if me >= 0 { matched = true; col = ms + 1; }
+            }
+            if opts.invert { matched = !matched; col = 1; }
+        }
+
+        if matched {
+            hits += 1;
+            let rlen = ring_s.len;
+            var first_ctx_lno = lno;
+            if bcap > 0 && rcnt > 0 && rlen > 0 {
+                let nkeep = if rcnt < rlen { rcnt } else { rlen };
+                let oldest = (rpos - nkeep + rlen) % rlen;
+                for bi in 0..nkeep {
+                    let idx = (oldest + bi) % rlen;
+                    if ring_lno[idx] > last_emitted {
+                        first_ctx_lno = ring_lno[idx];
+                        break;
+                    }
+                }
+            }
+            if last_emitted >= 0 && first_ctx_lno > last_emitted + 1 && !opts.json_out {
+                if tag_ctx { out.push(2); }
+                out.append("--\n");
+            }
+            if bcap > 0 && rcnt > 0 && rlen > 0 {
+                let nkeep = if rcnt < rlen { rcnt } else { rlen };
+                let oldest = (rpos - nkeep + rlen) % rlen;
+                for bi in 0..nkeep {
+                    let idx = (oldest + bi) % rlen;
+                    if ring_lno[idx] > last_emitted {
+                        if tag_ctx { out.push(2); }
+                        emit_context_line(out, opts, path, ring_lno[idx], data[ring_s[idx]..ring_e[idx]]);
+                        last_emitted = ring_lno[idx];
+                    }
+                }
+                rcnt = 0;
+            }
+            if tag_ctx { out.push(1); }
+            emit_match_line(out, opts, path, lno, col, line);
+            last_emitted = lno;
+            after_rem = opts.after;
+        } else if after_rem > 0 {
+            if tag_ctx { out.push(3); }
+            emit_context_line(out, opts, path, lno, line);
+            last_emitted = lno;
+            after_rem -= 1;
+            if max_more >= 0 && hits >= max_more && after_rem == 0 { break; }
+        } else {
+            if max_more >= 0 && hits >= max_more { break; }
+            if bcap > 0 {
+                if ring_s.len < bcap {
+                    ring_s.push(ls);
+                    ring_e.push(le);
+                    ring_lno.push(lno);
+                    rpos = ring_s.len % bcap;
+                } else {
+                    ring_s[rpos] = ls;
+                    ring_e[rpos] = le;
+                    ring_lno[rpos] = lno;
+                    rpos = (rpos + 1) % bcap;
+                }
+                if rcnt < bcap { rcnt += 1; }
+            }
+        }
+    }
+    return hits;
 }
 
 fn emit_file_only(out: u8[>..]&, opts: GrepOpts, path: const u8[:]) {
@@ -213,6 +369,11 @@ fn search_span(path: const u8[:], data: const u8[:], opts: GrepOpts,
     let need_lno = opts.line_numbers || opts.json_out;
     let max_more = if opts.max_count >= 0 { opts.max_count - hits_in } else { -1 };
     if max_more == 0 { return 0; }
+
+    // Context path (strictly gated off hot paths when `-A`/`-B`/`-C` are unused -> 0.0% tax!).
+    if (opts.before > 0 || opts.after > 0) && !opts.files_only && !opts.count_only {
+        return search_span_context(path, data, opts, re, needle, out, base_lno, max_more);
+    }
 
     // Fast Path 1: Single-line exact literal via AVX2 `find_bytes` (zero line splitting!).
     if opts.use_literal && !opts.invert {
@@ -914,8 +1075,91 @@ fn pack_next_seed(seed_text: const u8[:], seeds: const SeedItem[:], file_batch: 
     return s0.kind, s0.depth;
 }
 
+struct GrepOutCap {
+    max_total:     i64  = -1,
+    max_bytes:     i64  = -1,
+    shown_matches: i64  = 0,
+    total_matches: i64  = 0,
+    shown_bytes:   i64  = 0,
+    truncated:     bool = false,
+}
+
+fn cap_emit_chunk(cap: GrepOutCap&, chunk: const u8[:], chunk_matches: i64, opts: GrepOpts) {
+    let unit_matches = if opts.count_only || opts.files_only { count_newlines(chunk) } else { chunk_matches };
+    cap.total_matches += unit_matches;
+    if chunk.len == 0 { return; }
+    if cap.max_total < 0 && cap.max_bytes < 0 {
+        cap.shown_matches += unit_matches;
+        cap.shown_bytes += chunk.len;
+        write_stdout(chunk);
+        return;
+    }
+    if (cap.max_total >= 0 && cap.shown_matches >= cap.max_total) ||
+       (cap.max_bytes >= 0 && cap.shown_bytes >= cap.max_bytes) {
+        cap.truncated = true;
+        return;
+    }
+    let is_ctx = (opts.before > 0 || opts.after > 0) && !opts.files_only && !opts.count_only;
+    let tagged = is_ctx && !opts.json_out;
+    var pos: i64 = 0;
+    var take_end: i64 = 0;
+    var clean: u8[>..] = [];
+    while pos < chunk.len {
+        let nl = find_byte(chunk[pos..], '\n');
+        let line_end = if nl >= 0 { pos + nl + 1 } else { chunk.len };
+        var body_s = pos;
+        var is_match = true;
+        var is_after_ctx = false;
+        if tagged {
+            let tag = chunk[pos];
+            if tag == 1 || tag == 2 || tag == 3 {
+                body_s = pos + 1;
+                is_match = tag == 1;
+                is_after_ctx = tag == 3;
+            }
+        } else if is_ctx && opts.json_out {
+            is_match = find_bytes(chunk[pos..line_end], "\"type\":\"context\"") < 0;
+        }
+        let line_len = line_end - body_s;
+        if cap.max_bytes >= 0 && cap.shown_bytes + line_len > cap.max_bytes {
+            cap.truncated = true;
+            break;
+        }
+        if !is_after_ctx && cap.max_total >= 0 && cap.shown_matches >= cap.max_total {
+            cap.truncated = true;
+            break;
+        }
+        cap.shown_bytes += line_len;
+        if is_match { cap.shown_matches += 1; }
+        if tagged { clean.append(chunk[body_s..line_end]); }
+        take_end = line_end;
+        pos = line_end;
+    }
+    if tagged {
+        if clean.len > 0 { write_stdout(clean[..]); }
+    } else if take_end > 0 {
+        write_stdout(chunk[..take_end]);
+    }
+    if take_end < chunk.len { cap.truncated = true; }
+}
+
+fn emit_cap_footer(cap: const GrepOutCap&, opts: GrepOpts) {
+    if !cap.truncated { return; }
+    var foot: u8[>..] = [];
+    if opts.json_out {
+        format(foot, "{\"type\":\"summary\",\"truncated\":true,\"shown\":", cap.shown_matches,
+               ",\"total\":", cap.total_matches, ",\"bytes\":", cap.shown_bytes, "}\n");
+    } else {
+        let next_t = if cap.max_total >= 0 { max(cap.max_total * 2, cap.max_total + 20) } else { 100 };
+        format(foot, "[shown=", cap.shown_matches, "/", cap.total_matches,
+               " bytes=", cap.shown_bytes, " | next: -l | --max-total ", next_t, " | -g <glob>]\n");
+    }
+    write_stdout(foot[..]);
+}
+
 fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
-                       gf: const GlobFilter&, re: regex::Regex&, needle: const u8[:]) -> i64 {
+                       gf: const GlobFilter&, re: regex::Regex&, needle: const u8[:],
+                       cap: GrepOutCap&) -> i64 {
     if opts.max_depth == 0 { return 0; }
     var raw: u8[>..] = [];
     if !read_dir_fast(root, raw) { return 0; }
@@ -998,10 +1242,10 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             var total: i64 = 0;
             while inflight > 0 {
                 let res = mget<GrepOutMsg>();
-                if res.out.len > 0 { write_stdout(res.out[..]); }
+                cap_emit_chunk(cap, res.out[..], res.matches, opts);
                 total += res.matches;
                 let tid = wids[res.wid];
-                if next_seed < seeds.len {
+                if !cap.truncated && next_seed < seeds.len {
                     let sk, sd = pack_next_seed(seed_text[..], seeds[..], file_batch, next_seed, pay);
                     let _ = mput(tid, GrepSeedMsg { done: false, kind: sk, depth: sd, payload: copy(pay) });
                 } else {
@@ -1047,7 +1291,7 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             }
         }
     }
-    if out.len > 0 { write_stdout(out[..]); }
+    cap_emit_chunk(cap, out[..], total, opts);
     return total;
 }
 
@@ -1065,6 +1309,12 @@ fn print_help() {
     write_stdout("  -c, --count               Print count of matching lines per file\n");
     write_stdout("  -v, --invert-match        Select non-matching lines\n");
     write_stdout("  -m, --max-count N         Stop after N matches per file\n");
+    write_stdout("  -A, --after-context N     Show N lines after each match\n");
+    write_stdout("  -B, --before-context N    Show N lines before each match\n");
+    write_stdout("  -C, --context N           Show N lines before and after each match\n");
+    write_stdout("      --max-columns N       Truncate emitted lines longer than N bytes\n");
+    write_stdout("      --max-total N         Stop globally after N matching lines\n");
+    write_stdout("      --max-bytes N         Stop globally after N output bytes\n");
     write_stdout("  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n");
     write_stdout("  -a, --text                Search binary files\n");
     write_stdout("  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n");
@@ -1079,30 +1329,34 @@ fn print_help() {
 
 fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: GrepOpts,
                        gf: const GlobFilter&, re: regex::Regex&, needle: const u8[:],
-                       zdec: Z&, gdec: G&) -> i64, bool {
+                       zdec: Z&, gdec: G&, cap: GrepOutCap&) -> i64, bool {
     var total:   i64     = 0;
     var had_err: bool    = false;
     var fbuf:    u8[>..] = [];
     var dbuf:    u8[>..] = [];
     var out:     u8[>..] = [];
     for p in paths {
+        if cap.truncated { break; }
         if p == "-" {
             fbuf.clear();
             read_stdin(fbuf);
             out.clear();
+            var mcnt: i64 = 0;
             #if same<Z, zstd::ZstdDec> {
                 let hits, ok = try_search_compressed("<stdin>", fbuf[..], opts, re, needle, zdec, gdec, dbuf, out);
-                if ok { total += hits; } else { total += search_buffer("<stdin>", fbuf[..], opts, re, needle, out); }
+                mcnt = if ok { hits } else { search_buffer("<stdin>", fbuf[..], opts, re, needle, out) };
             } else {
-                total += search_buffer("<stdin>", fbuf[..], opts, re, needle, out);
+                mcnt = search_buffer("<stdin>", fbuf[..], opts, re, needle, out);
             }
-            if out.len > 0 { write_stdout(out[..]); }
+            total += mcnt;
+            cap_emit_chunk(cap, out[..], mcnt, opts);
         } else if is_dir(p) {
-            total += search_dir_parallel(p, pat, opts, gf, re, needle);
+            total += search_dir_parallel(p, pat, opts, gf, re, needle, cap);
         } else if file_exists(p) {
             out.clear();
-            total += process_file(p, opts, re, needle, zdec, gdec, fbuf, dbuf, out, true);
-            if out.len > 0 { write_stdout(out[..]); }
+            let mcnt = process_file(p, opts, re, needle, zdec, gdec, fbuf, dbuf, out, true);
+            total += mcnt;
+            cap_emit_chunk(cap, out[..], mcnt, opts);
         } else {
             write_stderr(str("ggrep: ", p, ": No such file or directory\n")[..]);
             had_err = true;
@@ -1153,6 +1407,37 @@ fn main() {
                 if !ok { write_stderr("ggrep: invalid --max-count\n"); exit(2); }
                 opts.max_count = v;
                 i += 1;
+            } else if a == "--after-context" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("ggrep: invalid --after-context\n"); exit(2); }
+                opts.after = v;
+                i += 1;
+            } else if a == "--before-context" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("ggrep: invalid --before-context\n"); exit(2); }
+                opts.before = v;
+                i += 1;
+            } else if a == "--context" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("ggrep: invalid --context\n"); exit(2); }
+                opts.before = v;
+                opts.after = v;
+                i += 1;
+            } else if a == "--max-columns" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("ggrep: invalid --max-columns\n"); exit(2); }
+                opts.max_columns = v;
+                i += 1;
+            } else if a == "--max-total" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("ggrep: invalid --max-total\n"); exit(2); }
+                opts.max_total = v;
+                i += 1;
+            } else if a == "--max-bytes" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("ggrep: invalid --max-bytes\n"); exit(2); }
+                opts.max_bytes = v;
+                i += 1;
             } else if a == "--threads" && i < av.len {
                 let v, ok = fs::parse_nonneg_i64(av[i]);
                 if !ok { write_stderr("ggrep: invalid --threads\n"); exit(2); }
@@ -1199,12 +1484,15 @@ fn main() {
                         exit(2);
                     }
                     break;
-                } else if c == 'd' || c == 'm' || c == 'j' {
+                } else if c == 'd' || c == 'm' || c == 'j' || c == 'A' || c == 'B' || c == 'C' {
                     let val = if k < a.len { a[k..] } else if i < av.len { i += 1; av[i - 1] } else { "" };
                     let v, ok = fs::parse_nonneg_i64(val);
                     if !ok { write_stderr("ggrep: invalid numeric option\n"); exit(2); }
                     if c == 'd' { opts.max_depth = v; }
                     else if c == 'm' { opts.max_count = v; }
+                    else if c == 'A' { opts.after = v; }
+                    else if c == 'B' { opts.before = v; }
+                    else if c == 'C' { opts.before = v; opts.after = v; }
                     else { opts.threads = v; }
                     break;
                 } else {
@@ -1262,15 +1550,17 @@ fn main() {
 
     var total:   i64  = 0;
     var had_err: bool = false;
+    var cap = GrepOutCap { max_total: opts.max_total, max_bytes: opts.max_bytes, .. };
     if opts.search_zip {
         var zdec = zstd::ZstdDec { .. };
         var gdec = gzip::GzipDec { .. };
-        total, had_err = run_cli_paths(paths[..], pat[..], opts, gf, re, needle[..], zdec, gdec);
+        total, had_err = run_cli_paths(paths[..], pat[..], opts, gf, re, needle[..], zdec, gdec, cap);
     } else {
         var dz: u8 = 0;
         var dg: u8 = 0;
-        total, had_err = run_cli_paths(paths[..], pat[..], opts, gf, re, needle[..], dz, dg);
+        total, had_err = run_cli_paths(paths[..], pat[..], opts, gf, re, needle[..], dz, dg, cap);
     }
+    emit_cap_footer(cap, opts);
     if had_err { exit(2); }
     exit(if total > 0 || opts.list_files { 0 } else { 1 });
 }
