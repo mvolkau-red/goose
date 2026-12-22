@@ -619,3 +619,188 @@ pure fn replay_audit_no_raw_leak(buf: const u8[:], raw_sensitive: const (const u
     }
     return true;
 }
+
+// ============================================================================
+// Stage 46B: Exact BFS Mixed-Version Rolling-Upgrade & Rollback Verifier
+// ============================================================================
+// Exhaustively explores every reachable heterogeneous (`N_old` V_n + `N_new` V_{n+1})
+// rolling-upgrade, leader-failover (`V_n <-> V_{n+1}`), emergency-rollback (`V_{n+1} -> V_n`),
+// and `version_fence` barrier state to prove global safety or emit the shortest counterexample!
+
+const MV_STEP_INIT:         u8 = 0;
+const MV_STEP_UPGRADE_NODE: u8 = 1;
+const MV_STEP_FAILOVER:     u8 = 2;
+const MV_STEP_ROLLBACK:     u8 = 3;
+const MV_STEP_FENCE_COMMIT: u8 = 4;
+const MV_STEP_EMIT_V2_OP:   u8 = 5;
+
+const MV_VIOL_NONE:               u8 = 0;
+const MV_VIOL_BREAKING_WIRE:      u8 = 1;
+const MV_VIOL_V1_SEES_IRREV_V2:   u8 = 2;
+const MV_VIOL_PREMATURE_FENCE:    u8 = 3;
+const MV_VIOL_POST_FENCE_ROLLBK:  u8 = 4;
+
+struct MixedVerBfsConfig {
+    n_replicas:            i64  = 3,
+    has_breaking_wire:     bool = false,
+    has_irreversible_v2:   bool = false,
+    has_version_fence:     bool = false,
+    fence_require_all:     bool = true,
+    fence_blocks_rollback: bool = true,
+}
+
+struct MixedVerBfsResult {
+    safe:                   bool   = true,
+    states_visited:         i64    = 0,
+    transitions:            i64    = 0,
+    mixed_failover_states:  i64    = 0,
+    rollback_states:        i64    = 0,
+    violation_code:         u8     = MV_VIOL_NONE,
+    cex_len:                i64    = 0,
+    cex_steps:              u8[16] = [0; 16],
+}
+
+// Packs `(n_new: 0..7, primary_is_new: 0..1, fence_committed: 0..1, v2_emitted: 0..1, rolled_back: 0..1)` into `0..127`.
+pure fn mv_pack_state(n_new: i64, p_new: bool, fenced: bool, v2_op: bool, rbk: bool) -> i64 {
+    return (n_new & 7) |
+           (if p_new  { 8  } else { 0 }) |
+           (if fenced { 16 } else { 0 }) |
+           (if v2_op  { 32 } else { 0 }) |
+           (if rbk    { 64 } else { 0 });
+}
+
+pure fn mv_step_name(step: u8) -> const u8[:] {
+    if step == MV_STEP_UPGRADE_NODE { return "upgrade_node_v1_to_v2"; }
+    if step == MV_STEP_FAILOVER     { return "leader_failover_v1_v2"; }
+    if step == MV_STEP_ROLLBACK     { return "emergency_rollback_v2_to_v1"; }
+    if step == MV_STEP_FENCE_COMMIT { return "commit_version_fence_v2"; }
+    if step == MV_STEP_EMIT_V2_OP   { return "emit_irreversible_v2_op"; }
+    return "init_v1_cluster";
+}
+
+pure fn mv_violation_name(code: u8) -> const u8[:] {
+    if code == MV_VIOL_BREAKING_WIRE     { return "breaking_wire_or_record_in_mixed_quorum"; }
+    if code == MV_VIOL_V1_SEES_IRREV_V2  { return "v1_replica_exposed_to_irreversible_v2_without_fence"; }
+    if code == MV_VIOL_PREMATURE_FENCE   { return "version_fence_activated_before_100pct_quorum"; }
+    if code == MV_VIOL_POST_FENCE_ROLLBK { return "rollback_allowed_after_committed_version_fence"; }
+    return "none";
+}
+
+pure fn mv_check_state_inv(cfg: MixedVerBfsConfig, n_new: i64, fenced: bool, v2_op: bool, last_step: u8) -> u8 {
+    let n = cfg.n_replicas;
+    if cfg.has_breaking_wire && n_new > 0 && n_new < n { return MV_VIOL_BREAKING_WIRE; }
+    if v2_op && n_new < n { return MV_VIOL_V1_SEES_IRREV_V2; }
+    if fenced && n_new < n {
+        return if last_step == MV_STEP_ROLLBACK { MV_VIOL_POST_FENCE_ROLLBK } else { MV_VIOL_PREMATURE_FENCE };
+    }
+    return MV_VIOL_NONE;
+}
+
+fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
+    var res = MixedVerBfsResult {};
+    let n = cfg.n_replicas;
+    if n < 3 || n > 6 {
+        res.safe = false;
+        res.violation_code = MV_VIOL_BREAKING_WIRE;
+        return res;
+    }
+    let quorum = (n / 2) + 1;
+    var visited: bool[128] = [false; 128];
+    var parent:  i64[128]  = [-1; 128];
+    var pstep:   u8[128]   = [MV_STEP_INIT; 128];
+    var queue:   i64[128]  = [0; 128];
+    var qh: i64 = 0;
+    var qt: i64 = 0;
+
+    let init_id = mv_pack_state(0, false, false, false, false);
+    visited[init_id] = true;
+    queue[qt] = init_id;
+    qt += 1;
+
+    var next_ids:   i64[8] = [0; 8];
+    var next_steps: u8[8]  = [0; 8];
+
+    while qh < qt {
+        let cur = queue[qh];
+        qh += 1;
+        res.states_visited += 1;
+
+        let n_new  = cur & 7;
+        let p_new  = (cur & 8) != 0;
+        let fenced = (cur & 16) != 0;
+        let v2_op  = (cur & 32) != 0;
+        let rbk    = (cur & 64) != 0;
+        if n_new > 0 && n_new < n && p_new { res.mixed_failover_states += 1; }
+        if rbk { res.rollback_states += 1; }
+
+        let viol = mv_check_state_inv(cfg, n_new, fenced, v2_op, pstep[cur]);
+        if viol != MV_VIOL_NONE {
+            res.safe = false;
+            res.violation_code = viol;
+            // Reconstruct shortest BFS counterexample path back to `init_id`.
+            var rev: u8[16] = [0; 16];
+            var rlen: i64 = 0;
+            var walk = cur;
+            while walk >= 0 && parent[walk] >= 0 && rlen < 16 {
+                rev[rlen] = pstep[walk];
+                rlen += 1;
+                walk = parent[walk];
+            }
+            res.cex_len = rlen;
+            for ci in 0..rlen { res.cex_steps[ci] = rev[rlen - 1 - ci]; }
+            return res;
+        }
+
+        var nn: i64 = 0;
+        // 1. Rolling upgrade one `V_n` node -> `V_{n+1}`.
+        if n_new < n {
+            let nx = n_new + 1;
+            let np = if nx == n { true } else { p_new };
+            next_ids[nn] = mv_pack_state(nx, np, fenced, v2_op, rbk);
+            next_steps[nn] = MV_STEP_UPGRADE_NODE;
+            nn += 1;
+        }
+        // 2. Leader failover between `V_n` and `V_{n+1}` primaries in mixed cluster.
+        if n_new > 0 && n_new < n {
+            next_ids[nn] = mv_pack_state(n_new, !p_new, fenced, v2_op, rbk);
+            next_steps[nn] = MV_STEP_FAILOVER;
+            nn += 1;
+        }
+        // 3. Emergency rollback one `V_{n+1}` node -> `V_n` (blocked if `fence_committed && fence_blocks_rollback`).
+        if n_new > 0 && !(fenced && cfg.fence_blocks_rollback) {
+            let nx = n_new - 1;
+            let np = if nx == 0 { false } else { p_new };
+            next_ids[nn] = mv_pack_state(nx, np, fenced, v2_op, true);
+            next_steps[nn] = MV_STEP_ROLLBACK;
+            nn += 1;
+        }
+        // 4. Commit `version_fence(V_{n+1})` on `V_{n+1}` primary.
+        if cfg.has_version_fence && !fenced && p_new {
+            let need = if cfg.fence_require_all { n } else { quorum };
+            if n_new >= need {
+                next_ids[nn] = mv_pack_state(n_new, p_new, true, v2_op, rbk);
+                next_steps[nn] = MV_STEP_FENCE_COMMIT;
+                nn += 1;
+            }
+        }
+        // 5. Emit irreversible `V_{n+1}` state/effect op on `V_{n+1}` primary (gated by `version_fence` if configured!).
+        if cfg.has_irreversible_v2 && !v2_op && p_new && (!cfg.has_version_fence || fenced) {
+            next_ids[nn] = mv_pack_state(n_new, p_new, fenced, true, rbk);
+            next_steps[nn] = MV_STEP_EMIT_V2_OP;
+            nn += 1;
+        }
+
+        for k in 0..nn {
+            res.transitions += 1;
+            let nid = next_ids[k];
+            if !visited[nid] {
+                visited[nid] = true;
+                parent[nid] = cur;
+                pstep[nid] = next_steps[k];
+                queue[qt] = nid;
+                qt += 1;
+            }
+        }
+    }
+    return res;
+}

@@ -312,6 +312,7 @@ root struct VsrReplica {
     is_witness:             bool                = false, // Stage 41B: `2+2+1` Stretch VSR witness (quorum voter, never primary, skips KV apply)
     witness_mask:           u64                 = 0,     // Bitmask of witness replica IDs in `2+2+1` cluster
     defer_apply:            bool                = false, // Step 46-0 (`CP-156`): defer commit apply so caller drives `apply_committed_with` via single `applied_no` watermark!
+    fence_require_all:      bool                = false, // Stage 46B: require 100% replica PrepareOk (`r.n_replicas`) before committing a `version_fence`!
 }
 
 fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
@@ -351,6 +352,7 @@ fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32
     r.durable_prepare = false;
     r.is_witness = false;
     r.witness_mask = 0;
+    r.fence_require_all = false;
 }
 
 // Durable / Stretch `2+2+1` initializer: persists view + prepared ops via `fdatasync` BEFORE `PrepareOk`!
@@ -390,7 +392,7 @@ fn encode_vsr_meta(r: const VsrReplica&, out: u8[>..]&) {
     binary::put_u64le(out[..], 28, r.state.commit_no);
     binary::put_u64le(out[..], 36, r.applied_no);
     binary::put_u32le(out[..], 44, r.state.schema_ver);
-    out[48] = if r.is_witness { 1 } else { 0 };
+    out[48] = (if r.is_witness { 1 } else { 0 }) | (if r.fence_require_all { 2 } else { 0 });
     binary::put_u64le(out[..], 49, r.log_base_op);
     binary::put_u32le(out[..], 57, r.log_base_crc);
     binary::put_u64le(out[..], 61, r.log_base_commit_ts);
@@ -475,15 +477,18 @@ fn vsr_recover<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim:
     let saved_commit = binary::u64le(meta[..], 28);
     let saved_applied = binary::u64le(meta[..], 36);
     let saved_sver = binary::u32le(meta[..], 44);
-    let saved_wit = meta[48] != 0;
+    let saved_wit = (meta[48] & 1) != 0;
+    let saved_fall = (meta[48] & 2) != 0;
     let saved_base_op = binary::u64le(meta[..], 49);
     let saved_base_crc = binary::u32le(meta[..], 57);
     let saved_base_cts = binary::u64le(meta[..], 61);
+    if saved_sver > max_supported_ver { return false; }
     if saved_lnv > saved_view || saved_commit > saved_op || saved_applied > saved_commit || saved_base_op > saved_applied { return false; }
     let _ = vsr_state_set_view(r.state, saved_view);
     vsr_state_set_schema(r.state, saved_sver);
     r.last_normal_view = saved_lnv;
     r.is_witness = is_witness || saved_wit;
+    r.fence_require_all = saved_fall;
     if r.is_witness { r.witness_mask |= (1 as u64) << (id as! u64); }
     r.log_base_op = saved_base_op;
     r.log_base_crc = saved_base_crc;
@@ -514,6 +519,7 @@ fn vsr_recover<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim:
         let kl = binary::u32le(raw[..], 35) as i64;
         let vl = binary::u32le(raw[..], 39) as i64;
         if on != n || VSR_OP_HDR + kl + vl != raw.len { return false; }
+        if o_f && otver > max_supported_ver { return false; }
         if !append_vsr_op(r, on, ov, osver, o_f, otver, o_k, o_t,
                           raw[VSR_OP_HDR..VSR_OP_HDR + kl], raw[VSR_OP_HDR + kl..], ots) {
             return false;
@@ -905,6 +911,18 @@ fn apply_committed<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
     return apply_committed_with(r, core, dev, mlog, s) { _k, _t, _o, _ts, _key, _val => };
 }
 
+// Returns true iff an uncommitted `version_fence` sits in `(commit_no .. op_no]`
+// (if `only_unsupported`, only matches fences with `target_ver > r.max_supported_ver`).
+pure fn has_uncommitted_fence(r: const VsrReplica&, only_unsupported: bool) -> bool {
+    var ui = if r.state.commit_no >= r.log_base_op { (r.state.commit_no - r.log_base_op) as i64 } else { 0 };
+    while ui < r.ops.len {
+        let op = r.ops[ui];
+        if op.is_fence && (!only_unsupported || op.target_ver > r.max_supported_ver) { return true; }
+        ui += 1;
+    }
+    return false;
+}
+
 // Primary proposes a KV put/del, batch payload (up to 4 MiB), or strictly monotonic `version_fence`
 // op with optional strictly monotonic `commit_ts` and broadcasts `Prepare`.
 fn propose_op(r: VsrReplica&, net: VsrNet&, s: sim::Sim&,
@@ -913,6 +931,7 @@ fn propose_op(r: VsrReplica&, net: VsrNet&, s: sim::Sim&,
               tr: trace_ir::TraceLog&, mono_now: time::MonoNs, commit_ts: u64 = 0) -> u64 {
     if r.durable_prepare { safe_halt(r); return 0; }
     if !is_primary(r) || r.state.halted { return 0; }
+    if r.fence_require_all && has_uncommitted_fence(r, false) { return 0; }
     if is_fence && (target_ver <= r.state.schema_ver || target_ver > r.max_supported_ver) {
         return 0;
     }
@@ -980,6 +999,7 @@ fn propose_op_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, 
                          key: const u8[:], val: const u8[:],
                          tr: trace_ir::TraceLog&, mono_now: time::MonoNs, commit_ts: u64 = 0) -> u64 {
     if !is_primary(r) || r.state.halted { return 0; }
+    if r.fence_require_all && has_uncommitted_fence(r, false) { return 0; }
     if is_fence && (target_ver <= r.state.schema_ver || target_ver > r.max_supported_ver) {
         return 0;
     }
@@ -1301,10 +1321,15 @@ fn complete_primary_start_view<D>(r: VsrReplica&, core: gfork_core::GforkCore&, 
         return;
     }
     // Reset ack masks for any uncommitted ops `(commit_no .. op_no]` so they require new-view quorum!
+    // Never self-ack an unsupported `version_fence` (or any op behind it) when a `V_n` replica leads!
     let self_bit = (1 as u64) << (r.id as! u64);
     var ui = if r.state.commit_no >= r.log_base_op { (r.state.commit_no - r.log_base_op) as i64 } else { 0 };
+    var blocked_fence = false;
     while ui < r.op_ack_masks.len {
-        r.op_ack_masks[ui] = self_bit;
+        if ui < r.ops.len && r.ops[ui].is_fence && r.ops[ui].target_ver > r.max_supported_ver {
+            blocked_fence = true;
+        }
+        r.op_ack_masks[ui] = if blocked_fence { 0 } else { self_bit };
         ui += 1;
     }
     if tr.enabled {
@@ -1369,17 +1394,7 @@ fn finalize_sync_from_peer<D>(dst: VsrReplica&, match_op: u64, peer_commit_no: u
     }
     // VSR §4.2 step 5: ack synced uncommitted suffix in the new view so primary never deadlocks!
     if !dst.state.halted && !is_primary(dst) && dst.state.op_no > dst.state.commit_no {
-        // Only ack uncommitted suffix if no unsupported version_fence sits in `(commit_no .. op_no]`.
-        var can_ack = true;
-        var ui = if dst.state.commit_no >= dst.log_base_op { (dst.state.commit_no - dst.log_base_op) as i64 } else { 0 };
-        while ui < dst.ops.len {
-            if dst.ops[ui].is_fence && dst.ops[ui].target_ver > dst.max_supported_ver {
-                can_ack = false;
-                break;
-            }
-            ui += 1;
-        }
-        if can_ack {
+        if !has_uncommitted_fence(dst, true) {
             net_send(net, s, VsrMsg {
                 kind: VsrMsgKind.PrepareOk,
                 from_id: dst.id,
@@ -1452,14 +1467,16 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                             persisted_ok = vsr_persist_prepare(r, core, dev, s, op_rec, key, val);
                         }
                         if persisted_ok {
-                            net_send(net, s, VsrMsg {
-                                kind: VsrMsgKind.PrepareOk,
-                                from_id: r.id,
-                                to_id: msg.from_id,
-                                view: r.state.view,
-                                op_no: msg.op_no,
-                                ..
-                            }, "", "");
+                            if !has_uncommitted_fence(r, true) {
+                                net_send(net, s, VsrMsg {
+                                    kind: VsrMsgKind.PrepareOk,
+                                    from_id: r.id,
+                                    to_id: msg.from_id,
+                                    view: r.state.view,
+                                    op_no: msg.op_no,
+                                    ..
+                                }, "", "");
+                            }
                         } else {
                             // Fail closed: roll back RAM prepare if disk fdatasync failed — NEVER send volatile PrepareOk!
                             let _ = r.ops.pop();
@@ -1495,9 +1512,13 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                 }
                 let q = quorum_size(r.n_replicas);
                 var next_c = r.state.commit_no;
-                while next_c < r.state.op_no && next_c >= r.log_base_op &&
-                      ((next_c - r.log_base_op) as i64) < r.op_ack_masks.len &&
-                      popcount(r.op_ack_masks[(next_c - r.log_base_op) as i64]) >= q {
+                while next_c < r.state.op_no && next_c >= r.log_base_op {
+                    let ai_c = (next_c - r.log_base_op) as i64;
+                    if ai_c >= r.op_ack_masks.len { break; }
+                    let need_q = if r.fence_require_all && ai_c < r.ops.len && r.ops[ai_c].is_fence {
+                        r.n_replicas
+                    } else { q };
+                    if popcount(r.op_ack_masks[ai_c]) < need_q { break; }
                     next_c += 1;
                 }
                 if next_c > r.state.commit_no {
@@ -2072,4 +2093,28 @@ fn compact_cold_deterministic<D>(core: gfork_core::GforkCore&, dev: D&,
         let _ = merkle_log::anchor_compaction_epoch(mlog, desc.digest, core.bounds.flushed);
     }
     return true, desc.digest;
+}
+
+// ============================================================================
+// Stage 46B: Rolling-Upgrade & Rollback Helpers (`V_n <-> V_{n+1}`)
+// ============================================================================
+
+// Returns true iff 100% of replicas in `vers` support `target_ver` (required before strict `version_fence` activation).
+pure fn all_replicas_support_ver(vers: const u32[:], target_ver: u32) -> bool {
+    if vers.len == 0 || target_ver == 0 { return false; }
+    for v in vers {
+        if v < target_ver { return false; }
+    }
+    return true;
+}
+
+// Simulates a rolling-restart binary upgrade (`V_n -> V_{n+1}`) or emergency rollback (`V_{n+1} -> V_n`).
+// Fail-closed: rejects restarting a halted replica or downgrading below committed `schema_ver` / any prepared fence!
+fn upgrade_replica_binary(r: VsrReplica&, new_max_ver: u32) -> bool {
+    if r.state.halted || new_max_ver == 0 || new_max_ver < r.state.schema_ver { return false; }
+    for op in r.ops {
+        if op.is_fence && op.target_ver > new_max_ver { return false; }
+    }
+    r.max_supported_ver = new_max_ver;
+    return true;
 }
