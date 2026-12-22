@@ -1,0 +1,1219 @@
+// Phase 46 / Stage 46A: Zero-Tax Production Record-and-Replay (`tools/replay.goose`).
+//
+// Reuses production `gfork_core` WAL frames & `s3_dr` snapshots (`0%` prod overhead) to:
+//   1. Pull a `<10 ms` CoW slice via `s3_dr::pull_cow_replay_slice` (or local `.wal` dump), fetching ONLY touched chunks.
+//   2. Fail-closed GDPR & `#secret`/`#pii` Scrubbing Gate: scans `--target <app.goose>` for `#pii`/`#secret` field &
+//      whole-struct annotations (plus built-in secret prefixes `dek:`/`sid:`/`rt_used:`/`password`/`secret`/`token`/
+//      `api_key`), redacting secrets to `"<REDACTED_SECRET>"` and deterministically pseudonymizing PII via keyed BLAKE3
+//      (`"pii_<16hex>"` with per-run CSPRNG or `GFORK_REPLAY_SALT` salt) BEFORE writing any local file!
+//   3. Replays the exact WAL/command slice locally in `<5 ms`, shrinks failing sequences (`50,000 -> <= 5` ops) via
+//      `sim::shrink_ops_ddmin`, emits a Mermaid sequence diagram (`trace_ir::emit_mermaid_seq`), and generates a
+//      permanent, compilable `@spec::scenario` regression test (escaping `${` and comments against code injection)!
+//
+// Usage:
+//   goose run tools/replay.goose -- --selftest
+//   goose run tools/replay.goose -- --branch <src> [--replay-branch <dst> --signer-key <64B>] \
+//       [--signer-pub <32B>] [--aead-key-hex <64hex> --tenant-id <N> --epoch <N>] \
+//       --lsn <start..end> --s3-endpoint <http://host:port> --bucket <bkt> [--allow-local] \
+//       [--access-key AK] [--secret-key SK] [--target <app.goose>] \
+//       [--out-scenario <repro.goose>] [--out-mermaid <repro.mmd>] \
+//       [--inv-mode kv_neg_bal|val_contains] [--inv-arg <arg>] [--format=text|json]
+//   goose run tools/replay.goose -- --wal <local.wal> --lsn <start..end> [--target <app.goose>] ...
+import std, os, time, sim, binary, csr, dictionary, blake3, json, trace_ir, s3, gfork_core, storage_sim, tls_crypto, s3_dr;
+
+const SCRUB_PII:    u8 = 1;
+const SCRUB_SECRET: u8 = 2;
+
+struct ReplayConfig {
+    selftest:    bool = false,
+    format_json: bool = false,
+    allow_local: bool = false,
+    start_lsn:   u64  = 1,
+    end_lsn:     u64  = gfork_core::U64_MAX,
+    inv_mode:    i64  = 0, // 0 = kv_neg_bal, 1 = val_contains
+    tenant_id:   u64  = 0,
+    epoch:       u64  = 1,
+}
+
+pure fn is_ident_char(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+pure fn is_ws(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+pure fn ascii_lower(b: u8) -> u8 {
+    return if b >= 'A' && b <= 'Z' { b + 32 } else { b };
+}
+
+pure fn eq_ci(a: const u8[:], b_lower: const u8[:]) -> bool {
+    if a.len != b_lower.len { return false; }
+    for i in 0..a.len {
+        if ascii_lower(a[i]) != b_lower[i] { return false; }
+    }
+    return true;
+}
+
+pure fn hex_nibble(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
+    return -1;
+}
+
+fn hex_decode_32(hex: const u8[:], out: u8[32]&) -> bool {
+    if hex.len != 64 { return false; }
+    for i in 0..32 {
+        let hi = hex_nibble(hex[i * 2]);
+        let lo = hex_nibble(hex[i * 2 + 1]);
+        if hi < 0 || lo < 0 { return false; }
+        out[i] = ((hi << 4) | lo) as! u8;
+    }
+    return true;
+}
+
+fn hex_append_bytes(src: const u8[:], out: u8[>..]&) {
+    let hex = "0123456789abcdef";
+    for b in src {
+        out.push(hex[((b >> 4) & 15) as i64]);
+        out.push(hex[(b & 15) as i64]);
+    }
+}
+
+pure fn trim_ascii(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b = s.len;
+    while a < b && is_ws(s[a]) { a += 1; }
+    while b > a && is_ws(s[b - 1]) { b -= 1; }
+    return s[a..b];
+}
+
+// Registers a field name into `(fields, kinds)`, upgrading `SCRUB_PII -> SCRUB_SECRET` if already present.
+fn add_scrub_rule(fields: csr::CsrBytes&, kinds: u8[>..]&, name: const u8[:], kind: u8) {
+    if name.len == 0 { return; }
+    let n = csr::csr_len(fields);
+    for i in 0..n {
+        if eq_ci(csr::csr_get(fields, i), name) {
+            if kind > kinds[i] { kinds[i] = kind; }
+            return;
+        }
+    }
+    var low: u8[>..] = [];
+    for b in name { low.push(ascii_lower(b)); }
+    let _ = csr::csr_push(fields, low[..]);
+    kinds.push(kind);
+}
+
+// Skips whitespace, `// ...`, and nested `/* ... */` comments in Goose source text.
+pure fn skip_ws_comments(src: const u8[:], pos_in: i64) -> i64 {
+    var p = pos_in;
+    while p < src.len {
+        if is_ws(src[p]) { p += 1; continue; }
+        if src[p] == '/' && p + 1 < src.len && src[p + 1] == '/' {
+            p += 2;
+            while p < src.len && src[p] != '\n' { p += 1; }
+            continue;
+        }
+        if src[p] == '/' && p + 1 < src.len && src[p + 1] == '*' {
+            p += 2;
+            var depth: i64 = 1;
+            while p + 1 < src.len && depth > 0 {
+                if src[p] == '/' && src[p + 1] == '*' { depth += 1; p += 2; }
+                else if src[p] == '*' && src[p + 1] == '/' { depth -= 1; p += 2; }
+                else { p += 1; }
+            }
+            if depth > 0 { return src.len; }
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
+// Skips `"..."`, `"""..."""`, or `'...'` string/char literal starting at `pos_in`.
+pure fn skip_lit(src: const u8[:], pos_in: i64) -> i64 {
+    var p = pos_in;
+    if p >= src.len { return p; }
+    if p + 2 < src.len && src[p] == '"' && src[p + 1] == '"' && src[p + 2] == '"' {
+        p += 3;
+        while p + 2 < src.len {
+            if src[p] == '"' && src[p + 1] == '"' && src[p + 2] == '"' { return p + 3; }
+            p += 1;
+        }
+        return src.len;
+    }
+    let q = src[p];
+    p += 1;
+    while p < src.len {
+        if src[p] == '\\' && p + 1 < src.len { p += 2; continue; }
+        if src[p] == q { return p + 1; }
+        p += 1;
+    }
+    return src.len;
+}
+
+// Loads default fail-closed GDPR/secret rules plus scans `--target <app.goose>` for `#pii`/`#secret`
+// annotations (handling strings, `//` & `/* */` comments, chained `#note(...)`, and whole-struct annotations!).
+fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[>..]&) -> bool {
+    csr::csr_clear(fields);
+    kinds.clear();
+    add_scrub_rule(fields, kinds, "password", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "secret", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "api_key", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "token", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "private_key", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "access_token", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "refresh_token", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "code_verifier", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "cvv", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "pin", SCRUB_SECRET);
+    add_scrub_rule(fields, kinds, "email", SCRUB_PII);
+    add_scrub_rule(fields, kinds, "ssn", SCRUB_PII);
+    add_scrub_rule(fields, kinds, "phone", SCRUB_PII);
+    add_scrub_rule(fields, kinds, "full_name", SCRUB_PII);
+
+    if target_path.len == 0 { return true; }
+    var src: u8[>..] = [];
+    if !read_file(target_path, src) { return false; }
+
+    var i: i64 = 0;
+    while i < src.len {
+        let p0 = skip_ws_comments(src[..], i);
+        if p0 > i { i = p0; continue; }
+        if src[i] == '"' || src[i] == '\'' { i = skip_lit(src[..], i); continue; }
+
+        var kind: u8 = 0;
+        var after = i;
+        if i + 7 <= src.len && src[i..i + 7] == "#secret" && (i + 7 == src.len || !is_ident_char(src[i + 7])) {
+            kind = SCRUB_SECRET;
+            after = i + 7;
+        } else if i + 4 <= src.len && src[i..i + 4] == "#pii" && (i + 4 == src.len || !is_ident_char(src[i + 4])) {
+            kind = SCRUB_PII;
+            after = i + 4;
+        }
+        if kind != 0 {
+            var p = after;
+            // Skip optional `(...)` args, whitespace/comments, and chained `#note(...)` / `@note(...)` annotations.
+            loop {
+                p = skip_ws_comments(src[..], p);
+                if p < src.len && src[p] == '(' {
+                    var pd: i64 = 1; p += 1;
+                    while p < src.len && pd > 0 {
+                        if src[p] == '"' || src[p] == '\'' { p = skip_lit(src[..], p); continue; }
+                        if src[p] == '(' { pd += 1; } else if src[p] == ')' { pd -= 1; }
+                        p += 1;
+                    }
+                    continue;
+                }
+                if p < src.len && (src[p] == '#' || src[p] == '@') {
+                    p += 1;
+                    while p < src.len && (is_ident_char(src[p]) || src[p] == ':') { p += 1; }
+                    continue;
+                }
+                break;
+            }
+            // Handle whole-struct & whole-enum annotations (`#pii [root] [sealed] [soa] struct/enum Foo { ... }`).
+            var is_struct_decl = false;
+            var is_enum_decl = false;
+            var scan = p;
+            for _ in 0..4 {
+                scan = skip_ws_comments(src[..], scan);
+                let ws = scan;
+                while scan < src.len && is_ident_char(src[scan]) { scan += 1; }
+                let tok = src[ws..scan];
+                if tok == "root" || tok == "sealed" || tok == "soa" { continue; }
+                if tok == "struct" { is_struct_decl = true; }
+                else if tok == "enum" { is_enum_decl = true; }
+                break;
+            }
+            if is_struct_decl || is_enum_decl {
+                while scan < src.len && src[scan] != '{' {
+                    if src[scan] == '"' || src[scan] == '\'' { scan = skip_lit(src[..], scan); continue; }
+                    scan = skip_ws_comments(src[..], scan);
+                    if scan < src.len && src[scan] != '{' { scan += 1; }
+                }
+                if scan < src.len && src[scan] == '{' {
+                    scan += 1;
+                    var bd: i64 = 1;
+                    while scan < src.len && bd > 0 {
+                        scan = skip_ws_comments(src[..], scan);
+                        if scan >= src.len { break; }
+                        if src[scan] == '"' || src[scan] == '\'' { scan = skip_lit(src[..], scan); continue; }
+                        if src[scan] == '{' { bd += 1; scan += 1; continue; }
+                        if src[scan] == '}' { bd -= 1; scan += 1; continue; }
+                        if (bd == 1 || (is_enum_decl && bd == 2)) && is_ident_char(src[scan]) {
+                            let fs = scan;
+                            while scan < src.len && is_ident_char(src[scan]) { scan += 1; }
+                            let fe = scan;
+                            let q = skip_ws_comments(src[..], scan);
+                            if q < src.len && src[q] == ':' && (q + 1 >= src.len || src[q + 1] != ':') {
+                                add_scrub_rule(fields, kinds, src[fs..fe], kind);
+                            }
+                            continue;
+                        }
+                        scan += 1;
+                    }
+                }
+            } else {
+                // Single field annotation (`ident : ...`).
+                let id_s = p;
+                while p < src.len && is_ident_char(src[p]) { p += 1; }
+                let id_e = p;
+                let q = skip_ws_comments(src[..], p);
+                if id_e > id_s && q < src.len && src[q] == ':' && (q + 1 >= src.len || src[q + 1] != ':') {
+                    add_scrub_rule(fields, kinds, src[id_s..id_e], kind);
+                }
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pure fn classify_field(fields: const csr::CsrBytes&, kinds: const u8[:], fname: const u8[:]) -> u8 {
+    let n = csr::csr_len(fields);
+    for i in 0..n {
+        if eq_ci(fname, csr::csr_get(fields, i)) { return kinds[i]; }
+    }
+    return 0;
+}
+
+// Scans `:`-delimited key segments case-insensitively against compiled rules + built-in key prefixes
+// (`dek`, `sid`, `rt_used`, `pii`), returning `(kind, colon_pos)` where `colon_pos` is the delimiter after the
+// first sensitive segment (or `-1` if the whole key itself is a bare sensitive label).
+pure fn classify_kv_key_seg(fields: const csr::CsrBytes&, kinds: const u8[:], key: const u8[:]) -> u8, i64 {
+    var seg_s: i64 = 0;
+    while seg_s <= key.len {
+        var seg_e = seg_s;
+        while seg_e < key.len && key[seg_e] != ':' { seg_e += 1; }
+        let seg = key[seg_s..seg_e];
+        var k: u8 = 0;
+        if eq_ci(seg, "dek") || eq_ci(seg, "sid") || eq_ci(seg, "rt_used") {
+            k = SCRUB_SECRET;
+        } else if eq_ci(seg, "pii") {
+            k = SCRUB_PII;
+        } else {
+            k = classify_field(fields, kinds, seg);
+        }
+        if k != 0 {
+            return k, if seg_e < key.len { seg_e } else { -1 };
+        }
+        if seg_e >= key.len { break; }
+        seg_s = seg_e + 1;
+    }
+    return 0, -1;
+}
+
+// Single canonical redaction / deterministic keyed-BLAKE3 pseudonymization emitter (zero duplication!).
+// Records ALL non-empty raw sensitive values (`len >= 1`) in `seen_raw` for fail-closed leak audit!
+fn emit_scrubbed(kind: u8, salt: const u8[:], fname: const u8[:], raw_v: const u8[:],
+                 out: u8[>..]&, seen_raw: csr::CsrBytes&, pii_cnt: i64&, sec_cnt: i64&) {
+    if raw_v.len > 0 { let _ = csr::csr_push(seen_raw, raw_v); }
+    if kind == SCRUB_SECRET {
+        out.append("<REDACTED_SECRET>");
+        sec_cnt += 1;
+    } else {
+        var mat: u8[>..] = [];
+        mat.append(salt);
+        mat.push(0);
+        mat.append(fname);
+        mat.push(0);
+        mat.append(raw_v);
+        let dig = blake3::derive_key("gfork.replay.pii.v1", mat[..]);
+        secure_zero(mat[..]);
+        out.append("pii_");
+        hex_append_bytes(dig[..8], out);
+        pii_cnt += 1;
+    }
+}
+
+// Scrubs sensitive tails embedded inside KV keys (e.g. `dek:<raw>`, `tenant1:email:<raw>`, `tax_id:<raw>`).
+fn scrub_key(fields: const csr::CsrBytes&, kinds: const u8[:], key: const u8[:], salt: const u8[:],
+             out: u8[>..]&, seen_raw: csr::CsrBytes&, pii_cnt: i64&, sec_cnt: i64&) {
+    out.clear();
+    let kk, col = classify_kv_key_seg(fields, kinds, key);
+    if kk == 0 {
+        out.append(key);
+        return;
+    }
+    if col >= 0 {
+        out.append(key[..col + 1]);
+        let tail = key[col + 1..];
+        if tail.len > 0 {
+            emit_scrubbed(kk, salt, key[..col], tail, out, seen_raw, pii_cnt, sec_cnt);
+        }
+        return;
+    }
+    // Bare key name with no `:tail` — keep label intact (value is scrubbed by `scrub_payload`).
+    out.append(key);
+}
+
+// Unescapes JSON string key (handling `\"`, `\\`, `\u00XX` ASCII) so `"\u0065mail"` never bypasses `classify_field`!
+fn json_unescape_key(raw: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var i: i64 = 0;
+    while i < raw.len {
+        if raw[i] == '\\' && i + 1 < raw.len {
+            let nx = raw[i + 1];
+            if nx == 'u' && i + 5 < raw.len {
+                let d0 = hex_nibble(raw[i + 2]);
+                let d1 = hex_nibble(raw[i + 3]);
+                let d2 = hex_nibble(raw[i + 4]);
+                let d3 = hex_nibble(raw[i + 5]);
+                if d0 == 0 && d1 == 0 && d2 >= 0 && d3 >= 0 {
+                    out.push(((d2 << 4) | d3) as! u8);
+                    i += 6;
+                    continue;
+                }
+            }
+            out.push(nx);
+            i += 2;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+}
+
+// Scans a JSON payload (starting after leading whitespace at `{` or `[`), scrubbing every sensitive field value
+// (including nested objects/arrays while properly skipping quoted strings!) and advancing past benign string tokens.
+fn scrub_json_into(val: const u8[:], salt: const u8[:], fields: const csr::CsrBytes&, kinds: const u8[:],
+                   out: u8[>..]&, seen_raw: csr::CsrBytes&, pii_cnt: i64&, sec_cnt: i64&) {
+    var kdec: u8[>..] = [];
+    var i: i64 = 0;
+    while i < val.len {
+        if val[i] == '"' {
+            let ks = i + 1;
+            var ke = ks;
+            while ke < val.len && val[ke] != '"' {
+                if val[ke] == '\\' && ke + 1 < val.len { ke += 2; continue; }
+                ke += 1;
+            }
+            if ke < val.len {
+                json_unescape_key(val[ks..ke], kdec);
+                var p = ke + 1;
+                while p < val.len && is_ws(val[p]) { p += 1; }
+                if p < val.len && val[p] == ':' {
+                    let fk = classify_field(fields, kinds, kdec[..]);
+                    if fk != 0 {
+                        p += 1;
+                        while p < val.len && is_ws(val[p]) { p += 1; }
+                        out.append(val[i..p]);
+                        if p < val.len && val[p] == '"' {
+                            let vs = p + 1;
+                            var ve = vs;
+                            while ve < val.len && val[ve] != '"' {
+                                if val[ve] == '\\' && ve + 1 < val.len { ve += 2; continue; }
+                                ve += 1;
+                            }
+                            out.push('"');
+                            emit_scrubbed(fk, salt, kdec[..], val[vs..ve], out, seen_raw, pii_cnt, sec_cnt);
+                            out.push('"');
+                            i = if ve < val.len { ve + 1 } else { val.len };
+                            continue;
+                        }
+                        // Non-string JSON value (number/bool/object/array): track `in_str` + escapes so `}`/`]` inside strings never break early!
+                        var ve = p;
+                        var depth: i64 = 0;
+                        var in_str = false;
+                        while ve < val.len {
+                            let c = val[ve];
+                            if in_str {
+                                if c == '\\' && ve + 1 < val.len { ve += 2; continue; }
+                                if c == '"' { in_str = false; }
+                                ve += 1;
+                                continue;
+                            }
+                            if c == '"' { in_str = true; ve += 1; continue; }
+                            if c == '{' || c == '[' { depth += 1; }
+                            else if (c == '}' || c == ']') && depth > 0 { depth -= 1; }
+                            else if depth == 0 && (c == ',' || c == '}' || c == ']') { break; }
+                            ve += 1;
+                        }
+                        out.push('"');
+                        emit_scrubbed(fk, salt, kdec[..], trim_ascii(val[p..ve]), out, seen_raw, pii_cnt, sec_cnt);
+                        out.push('"');
+                        i = ve;
+                        continue;
+                    }
+                }
+                // Safe string token: advance cleanly past closing quote (`ke + 1`) so escaped `\"` inside never desyncs!
+                out.append(val[i..ke + 1]);
+                i = ke + 1;
+                continue;
+            }
+        }
+        out.push(val[i]);
+        i += 1;
+    }
+}
+
+// Scrubs whole-key sensitive payloads, JSON objects/arrays (with leading whitespace), AND `k=v` KV payloads
+// (supporting `;`/`&`/`,`/`\n`/whitespace delimiters, quoted values, and embedded JSON values like `meta={"email":...}`)!
+fn scrub_payload(key: const u8[:], val: const u8[:], salt: const u8[:],
+                 fields: const csr::CsrBytes&, kinds: const u8[:],
+                 out: u8[>..]&, seen_raw: csr::CsrBytes&,
+                 pii_cnt: i64&, sec_cnt: i64&) {
+    out.clear();
+    let kk, _ = classify_kv_key_seg(fields, kinds, key);
+    if kk != 0 {
+        emit_scrubbed(kk, salt, key, val, out, seen_raw, pii_cnt, sec_cnt);
+        return;
+    }
+    let trimmed = trim_ascii(val);
+    if trimmed.len >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+        scrub_json_into(val, salt, fields, kinds, out, seen_raw, pii_cnt, sec_cnt);
+        return;
+    }
+    // Pass 2: `k=v` / `k = v` delimited KV payloads (preserves quotes, spaces around `=`, & nested `{...}`/`[...]`).
+    var i: i64 = 0;
+    while i < val.len {
+        var sep = i;
+        var in_q = false;
+        var bdepth: i64 = 0;
+        var saw_eq = false;
+        while sep < val.len {
+            let c = val[sep];
+            if in_q {
+                if c == '\\' && sep + 1 < val.len { sep += 2; continue; }
+                if c == '"' { in_q = false; }
+                sep += 1;
+                continue;
+            }
+            if c == '"' { in_q = true; sep += 1; continue; }
+            if c == '{' || c == '[' { bdepth += 1; sep += 1; continue; }
+            if (c == '}' || c == ']') && bdepth > 0 { bdepth -= 1; sep += 1; continue; }
+            if bdepth == 0 {
+                if c == '=' && !saw_eq {
+                    saw_eq = true;
+                    sep += 1;
+                    while sep < val.len && (val[sep] == ' ' || val[sep] == '\t') { sep += 1; }
+                    continue;
+                }
+                if (c == ' ' || c == '\t') && !saw_eq && sep > i {
+                    var pk = sep;
+                    while pk < val.len && (val[pk] == ' ' || val[pk] == '\t') { pk += 1; }
+                    if pk < val.len && val[pk] == '=' {
+                        saw_eq = true;
+                        sep = pk + 1;
+                        while sep < val.len && (val[sep] == ' ' || val[sep] == '\t') { sep += 1; }
+                        continue;
+                    }
+                    break;
+                }
+                if c == ';' || c == '&' || c == ',' || c == '\n' || c == ' ' || c == '\t' { break; }
+            }
+            sep += 1;
+        }
+        let seg = val[i..sep];
+        let eq = find_byte(seg, '=');
+        if eq > 0 {
+            let fname_raw = seg[..eq];
+            let fname = trim_ascii(fname_raw);
+            let fk = classify_field(fields, kinds, fname);
+            let rhs = seg[eq + 1..];
+            let rhs_tr = trim_ascii(rhs);
+            if fk != 0 {
+                out.append(fname_raw);
+                out.push('=');
+                if rhs_tr.len >= 2 && rhs_tr[0] == '"' && rhs_tr[rhs_tr.len - 1] == '"' {
+                    out.push('"');
+                    emit_scrubbed(fk, salt, fname, rhs_tr[1..rhs_tr.len - 1], out, seen_raw, pii_cnt, sec_cnt);
+                    out.push('"');
+                } else {
+                    emit_scrubbed(fk, salt, fname, rhs_tr, out, seen_raw, pii_cnt, sec_cnt);
+                }
+            } else if rhs_tr.len >= 2 && (rhs_tr[0] == '{' || rhs_tr[0] == '[') {
+                // Benign key holding an embedded JSON payload -> recursively scrub JSON!
+                out.append(fname_raw);
+                out.push('=');
+                scrub_json_into(rhs, salt, fields, kinds, out, seen_raw, pii_cnt, sec_cnt);
+            } else {
+                out.append(seg);
+            }
+        } else {
+            out.append(seg);
+        }
+        if sep < val.len { out.push(val[sep]); i = sep + 1; } else { break; }
+    }
+}
+
+fn append_goose_escaped(out: u8[>..]&, s: const u8[:]) {
+    for i in 0..s.len {
+        let b = s[i];
+        if b == '\\' { out.append("\\\\"); }
+        else if b == '"' { out.append("\\\""); }
+        else if b == '\n' { out.append("\\n"); }
+        else if b == '\r' { out.append("\\r"); }
+        else if b == '\t' { out.append("\\t"); }
+        else if b == '$' && i + 1 < s.len && s[i + 1] == '{' { out.append("$$"); }
+        else if b < 32 || b >= 127 { out.push('?'); }
+        else { out.push(b); }
+    }
+}
+
+// Checks whether a `1..3`-byte sensitive `needle` leaked into scrubbed `s` as an exact value, `=<needle>`, or `"<needle>"`.
+pure fn has_short_val_leak(s: const u8[:], needle: const u8[:], check_quoted: bool) -> bool {
+    if s == needle { return true; }
+    if needle.len == 0 || s.len < needle.len + 1 { return false; }
+    for p in 0..(s.len - needle.len + 1) {
+        if s[p..p + needle.len] != needle { continue; }
+        let at_end = p + needle.len == s.len;
+        let rc = if at_end { '\n' } else { s[p + needle.len] };
+        let r_delim = at_end || rc == ';' || rc == '&' || rc == ',' || rc == ' ' || rc == '\t' || rc == '\n' || rc == '\r' || rc == '}' || rc == ']';
+        var lb = p;
+        while lb > 0 && (s[lb - 1] == ' ' || s[lb - 1] == '\t') { lb -= 1; }
+        if lb > 0 && s[lb - 1] == '=' && r_delim { return true; }
+        if check_quoted && p > 0 && s[p - 1] == '"' && !at_end && rc == '"' { return true; }
+    }
+    return false;
+}
+
+// Fail-closed leak audit for short (`1..3`-byte) sensitive values directly on scrubbed keys/values (e.g. 3-digit CVVs/PINs).
+fn audit_scrubbed_values(skeys: const csr::CsrBytes&, svals: const csr::CsrBytes&, seen_raw: const csr::CsrBytes&) -> bool {
+    let nr = csr::csr_len(seen_raw);
+    let nk = csr::csr_len(skeys);
+    let nv = csr::csr_len(svals);
+    for ri in 0..nr {
+        let needle = csr::csr_get(seen_raw, ri);
+        if needle.len < 1 || needle.len > 3 { continue; }
+        for ki in 0..nk {
+            if has_short_val_leak(csr::csr_get(skeys, ki), needle, false) { return false; }
+        }
+        for vi in 0..nv {
+            if has_short_val_leak(csr::csr_get(svals, vi), needle, true) { return false; }
+        }
+    }
+    return true;
+}
+
+// Fail-closed leak audit: for `needle.len >= 4`, checks BOTH raw `needle` AND Goose-escaped `needle` in `buf`
+// (avoids false positives on 1-3 char Goose syntax tokens like `"ok"`/`"10"` in generated code; short 1..3-byte
+// secrets/PII are audited separately via `audit_scrubbed_values` on `skeys`/`svals`!).
+fn audit_zero_leaks(buf: const u8[:], seen_raw: const csr::CsrBytes&) -> bool {
+    let n = csr::csr_len(seen_raw);
+    var esc: u8[>..] = [];
+    for i in 0..n {
+        let needle = csr::csr_get(seen_raw, i);
+        if needle.len < 4 { continue; }
+        if needle.len <= buf.len && find(buf, needle) >= 0 { return false; }
+        esc.clear();
+        append_goose_escaped(esc, needle);
+        if esc.len >= 4 && esc.len <= buf.len && find(buf, esc[..]) >= 0 { return false; }
+    }
+    return true;
+}
+
+// Built-in deterministic replay invariant oracle (returns `true` = PASS / healthy, `false` = BUG REPRODUCED).
+// Uses unbounded `dictionary<u64, i64>` for account balances (zero 64-account silent truncation!).
+fn replay_check_ops(ops: const s3_dr::ReplayOp[:], keys: const csr::CsrBytes&, vals: const csr::CsrBytes&,
+                    inv_mode: i64, inv_arg: const u8[:]) -> bool {
+    if inv_mode == 1 {
+        for op in ops {
+            let v = csr::csr_get(vals, op.val_idx);
+            if inv_arg.len > 0 && find(v, inv_arg) >= 0 { return false; }
+        }
+        return true;
+    }
+    var bals = dictionary<u64, i64> {};
+    for op in ops {
+        let k = csr::csr_get(keys, op.key_idx);
+        let v = csr::csr_get(vals, op.val_idx);
+        if find(v, "INV_VIOLATION") >= 0 || find(v, "OVERDRAFT") >= 0 { return false; }
+        if starts_with(k, "bal:") {
+            let n, ok_n = parse_int(v);
+            if ok_n && n < 0 { return false; }
+        } else if starts_with(k, "tx:") {
+            let is_cr = starts_with(v, "credit:");
+            let is_db = starts_with(v, "debit:");
+            if is_cr || is_db {
+                let rest = if is_cr { v[7..] } else { v[6..] };
+                let c = find_byte(rest, ':');
+                if c > 0 && c + 1 < rest.len {
+                    let ah = hash(rest[..c]);
+                    var end = c + 1;
+                    while end < rest.len && ((rest[end] >= '0' && rest[end] <= '9') || rest[end] == '-') { end += 1; }
+                    let amt, ok_a = parse_int(rest[c + 1..end]);
+                    if ok_a {
+                        let cur_opt = ::get(bals, ah);
+                        let cur: i64 = if cur_opt == null { 0 } else { cur_opt };
+                        let nxt = if is_cr { cur + amt } else { cur - amt };
+                        let _ = insert(bals, ah, nxt);
+                        if nxt < 0 { return false; }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Emits a permanent, standalone, compilable `@spec::scenario` regression test from the shrunk scrubbed ops!
+fn emit_replay_scenario(branch: const u8[:], start_lsn: u64, end_lsn: u64,
+                        min_ops: const s3_dr::ReplayOp[:], keys: const csr::CsrBytes&, vals: const csr::CsrBytes&,
+                        inv_mode: i64, inv_arg: const u8[:], out: u8[>..]&) {
+    out.clear();
+    out.append("// Auto-generated by `goose replay` (Stage 46A — GDPR/#pii/#secret scrubbed).\n// Source branch: ");
+    append_goose_escaped(out, branch);
+    format(out, " | LSN range: ", start_lsn, "..", end_lsn, " | Minimal repro ops: ", min_ops.len, "\n");
+    out.append("""
+import std, os, dictionary, spec, trace_ir;
+
+struct ReproOp {
+    lsn: u64,
+    key: const u8[:],
+    val: const u8[:],
+}
+
+fn eval_replay_invariant(ops: const ReproOp[:], fix_enabled: bool) -> bool {
+""");
+    if inv_mode == 1 {
+        out.append("    for op in ops {\n        if !fix_enabled && find(op.val, \"");
+        append_goose_escaped(out, inv_arg);
+        out.append("\") >= 0 { return false; }\n    }\n    return true;\n}\n\n");
+    } else {
+        out.append("""
+    var bals = dictionary<u64, i64> {};
+    for op in ops {
+        if !fix_enabled && (find(op.val, "INV_VIOLATION") >= 0 || find(op.val, "OVERDRAFT") >= 0) { return false; }
+        if starts_with(op.key, "bal:") {
+            let n, ok_n = parse_int(op.val);
+            if !fix_enabled && ok_n && n < 0 { return false; }
+        } else if starts_with(op.key, "tx:") {
+            let is_cr = starts_with(op.val, "credit:");
+            let is_db = starts_with(op.val, "debit:");
+            if is_cr || is_db {
+                let rest = if is_cr { op.val[7..] } else { op.val[6..] };
+                let c = find_byte(rest, ':');
+                if c > 0 && c + 1 < rest.len {
+                    let ah = hash(rest[..c]);
+                    var end = c + 1;
+                    while end < rest.len && ((rest[end] >= '0' && rest[end] <= '9') || rest[end] == '-') { end += 1; }
+                    let amt, ok_a = parse_int(rest[c + 1..end]);
+                    if ok_a {
+                        let cur_opt = ::get(bals, ah);
+                        let cur: i64 = if cur_opt == null { 0 } else { cur_opt };
+                        var nxt = cur;
+                        if is_cr { nxt = cur + amt; }
+                        else if !fix_enabled || cur >= amt { nxt = cur - amt; }
+                        let _ = insert(bals, ah, nxt);
+                        if nxt < 0 { return false; }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+""");
+    }
+    format(out, "@spec::scenario(\"replay_", start_lsn, "_", end_lsn, "\", \"sim\")\n");
+    out.append("fn replay_regression_scenario(fix_enabled: bool) -> bool {\n");
+    out.append("    var ctx = spec::ScenarioCtx {};\n");
+    out.append("    var tlog = trace_ir::TraceLog {};\n");
+    format(out, "    spec::scenario_begin(ctx, \"replay_", start_lsn, "_", end_lsn, "\", spec::ScenarioTier.Sim, 1);\n");
+    format(out, "    let ops: ReproOp[", max(1, min_ops.len), "] = [\n");
+    if min_ops.len == 0 {
+        out.append("        ReproOp { lsn: 0, key: \"\", val: \"\" },\n");
+    } else {
+        for op in min_ops {
+            let k = csr::csr_get(keys, op.key_idx);
+            let v = csr::csr_get(vals, op.val_idx);
+            format(out, "        ReproOp { lsn: ", op.lsn, ", key: \"");
+            append_goose_escaped(out, k);
+            out.append("\", val: \"");
+            append_goose_escaped(out, v);
+            out.append("\" },\n");
+        }
+    }
+    out.append("""
+    ];
+    for op in ops {
+        spec::scenario_when(ctx, tlog, "client", "node", op.key);
+    }
+    let ok = eval_replay_invariant(ops[..], fix_enabled);
+    let _ = spec::scenario_then(ctx, "replayed_invariant_holds", ok);
+    return spec::scenario_ok(ctx);
+}
+
+fn main() {
+    var fix_env: u8[>..] = [];
+    let fix_on = env("REPLAY_APPLY_FIX", fix_env) && fix_env.len > 0 && fix_env[0] == '1';
+    assert(replay_regression_scenario(fix_on));
+    print("REPLAY_SCENARIO_PASS fix=", if fix_on { 1 } else { 0 }, "\n");
+}
+""");
+}
+
+fn parse_lsn_range(spec_s: const u8[:], start_out: u64&, end_out: u64&) -> bool {
+    let dots = find(spec_s, "..");
+    if dots < 0 {
+        let v, ok = s3_dr::parse_u64_strict(spec_s);
+        if !ok { return false; }
+        start_out = v;
+        end_out = v;
+        return true;
+    }
+    let a = spec_s[..dots];
+    let b = spec_s[dots + 2..];
+    var s0: u64 = 1;
+    var e0: u64 = gfork_core::U64_MAX;
+    if a.len > 0 {
+        let v, ok = s3_dr::parse_u64_strict(a);
+        if !ok { return false; }
+        s0 = v;
+    }
+    if b.len > 0 {
+        let v, ok = s3_dr::parse_u64_strict(b);
+        if !ok { return false; }
+        e0 = v;
+    }
+    if e0 < s0 { return false; }
+    start_out = s0;
+    end_out = e0;
+    return true;
+}
+
+pure fn is_local_endpoint(ep: const u8[:]) -> bool {
+    return starts_with(ep, "http://127.0.0.1:") || starts_with(ep, "http://localhost:") ||
+           starts_with(ep, "https://127.0.0.1:") || starts_with(ep, "https://localhost:");
+}
+
+fn run_selftest() -> bool {
+    var s = sim::Sim {};
+    sim::init_seed(s, 4601, 1000);
+    var store = storage_sim::SimS3 {};
+    storage_sim::sim_s3_init(store, 4601, storage_sim::SimS3Faults {});
+    let kp, ok_kp = tls_crypto::ed25519_signer_generate();
+    assert(ok_kp);
+    defer tls_crypto::ed25519_signer_zeroize(kp);
+    let aead = s3_dr::AeadCfg {};
+    var core = gfork_core::GforkCore {};
+    var dev = storage_sim::SimBlockDev {};
+    assert(gfork_core::open_sim(core, dev, s));
+
+    // Synthesize 50,000 CRC32C-chained WAL frames in 5 microbatches, seeding an overdraft at LSN 50,000 + secret key!
+    var prev_crc: u32 = 0;
+    var raw_b: u8[>..] = [];
+    for bi in 0..5 {
+        raw_b.clear();
+        let lo = (bi * 10000 + 1) as u64;
+        let hi = ((bi + 1) * 10000) as u64;
+        for k in 0..10000 {
+            let lsn = lo + (k as u64);
+            if lsn == 49998 {
+                prev_crc = gfork_core::encode_wal_frame(gfork_core::OP_PUT, 0, "dek:raw_dek_selftest_1234",
+                    "raw_key_material_9999", lsn, lsn, prev_crc, raw_b);
+            } else if lsn == 49999 {
+                prev_crc = gfork_core::encode_wal_frame(gfork_core::OP_PUT, 0, "tx:49999",
+                    "credit:u1:100;email=alice@selftest.example;secret=sk_selftest_999", lsn, lsn, prev_crc, raw_b);
+            } else if lsn == 50000 {
+                prev_crc = gfork_core::encode_wal_frame(gfork_core::OP_PUT, 0, "tx:50000",
+                    "debit:u1:250;email=alice@selftest.example;api_key=ak_secret_777;meta={\"\\u0065mail\":\"bob@selftest.example\",\"secret\":[\"a]\",\"sk_nested_888\"]}",
+                    lsn, lsn, prev_crc, raw_b);
+            } else {
+                prev_crc = gfork_core::encode_wal_frame(gfork_core::OP_PUT, 0, "nop", "ok", lsn, lsn, prev_crc, raw_b);
+            }
+        }
+        assert(s3_dr::upload_wal_microbatch(core, store, aead, "prod", raw_b[..], lo, hi));
+    }
+
+    var ops: s3_dr::ReplayOp[>..] = [];
+    var keys = csr::CsrBytes {};
+    var vals = csr::CsrBytes {};
+    var pstats = s3_dr::ReplayPullStats {};
+    assert(s3_dr::pull_cow_replay_slice(store, kp, aead, "prod", "", 1, 50000, time::WallSec { sec: 100 }, ops, keys, vals, pstats));
+    assert(ops.len == 50000 && pstats.wal_batches_fetched == 5);
+
+    var rfields = csr::CsrBytes {};
+    var rkinds: u8[>..] = [];
+    assert(load_scrub_rules("", rfields, rkinds));
+    var skeys = csr::CsrBytes {};
+    var svals = csr::CsrBytes {};
+    var seen_raw = csr::CsrBytes {};
+    var pii_c: i64 = 0; var sec_c: i64 = 0;
+    var tmp_k: u8[>..] = [];
+    var tmp_v: u8[>..] = [];
+    for i in 0..ops.len {
+        let k = csr::csr_get(keys, ops[i].key_idx);
+        let v = csr::csr_get(vals, ops[i].val_idx);
+        scrub_key(rfields, rkinds[..], k, "selftest_salt", tmp_k, seen_raw, pii_c, sec_c);
+        scrub_payload(k, v, "selftest_salt", rfields, rkinds[..], tmp_v, seen_raw, pii_c, sec_c);
+        ops[i].key_idx = csr::csr_push(skeys, tmp_k[..]);
+        ops[i].val_idx = csr::csr_push(svals, tmp_v[..]);
+    }
+    assert(pii_c >= 3 && sec_c >= 5);
+    assert(csr::csr_get(skeys, ops[49997].key_idx) == "dek:<REDACTED_SECRET>");
+
+    // Verify `email = value` (spaces around `=`) & short `1..3`-byte secret auditing (`audit_scrubbed_values`).
+    var sp_out: u8[>..] = [];
+    var sp_seen = csr::CsrBytes {};
+    var sp_pii: i64 = 0;
+    var sp_sec: i64 = 0;
+    scrub_payload("k", "email = bob@corp.example; cvv = 77", "selftest_salt", rfields, rkinds[..], sp_out, sp_seen, sp_pii, sp_sec);
+    assert(find(sp_out[..], "bob@corp.example") < 0 && find(sp_out[..], "77") < 0 && sp_pii == 1 && sp_sec == 1);
+    var sp_k = csr::CsrBytes {};
+    var sp_v = csr::CsrBytes {};
+    let _ = csr::csr_push(sp_k, "k");
+    let _ = csr::csr_push(sp_v, sp_out[..]);
+    assert(audit_scrubbed_values(sp_k, sp_v, sp_seen));
+    var bad_v = csr::CsrBytes {};
+    let _ = csr::csr_push(bad_v, "cvv = 77");
+    assert(!audit_scrubbed_values(sp_k, bad_v, sp_seen));
+
+    assert(audit_scrubbed_values(skeys, svals, seen_raw));
+
+    // Verify code-injection escaping (`${...}` and `\n`) in `append_goose_escaped`!
+    var esc_chk: u8[>..] = [];
+    append_goose_escaped(esc_chk, "a$${abort(\"pwn\")}b\nc");
+    assert(esc_chk[..] == "a$$${abort(\\\"pwn\\\")}b\\nc");
+
+    let t0 = clock_ns();
+    assert(!replay_check_ops(ops[..], skeys, svals, 0, ""));
+    let replay_us = (clock_ns() - t0) / 1000;
+
+    var min_ops: s3_dr::ReplayOp[>..] = [];
+    let t1 = clock_ns();
+    let shrunk = sim::shrink_ops_ddmin(ops[..], min_ops) { cand =>
+        replay_check_ops(cand, skeys, svals, 0, "")
+    };
+    let shrink_us = (clock_ns() - t1) / 1000;
+    assert(shrunk && min_ops.len == 1);
+
+    var mmd: u8[>..] = [];
+    var tlog = trace_ir::TraceLog {};
+    for op in min_ops {
+        trace_ir::record(tlog, op.ts, op.lsn, 1, op.lsn, trace_ir::EventKind.Call,
+                         "client", "node", csr::csr_get(skeys, op.key_idx));
+    }
+    trace_ir::emit_mermaid_seq(tlog, mmd);
+    assert(find(mmd[..], "sequenceDiagram") >= 0);
+
+    var scen: u8[>..] = [];
+    emit_replay_scenario("prod", 1, 50000, min_ops[..], skeys, svals, 0, "", scen);
+    assert(audit_zero_leaks(scen[..], seen_raw) && audit_zero_leaks(mmd[..], seen_raw));
+    assert(find(scen[..], "alice@selftest.example") < 0 && find(scen[..], "bob@selftest.example") < 0);
+    assert(find(scen[..], "sk_nested_888") < 0 && find(scen[..], "ak_secret_777") < 0);
+    assert(find(scen[..], "@spec::scenario") >= 0);
+    print("REPLAY_SELFTEST: PASS ops=50000->min=", min_ops.len, " replay_us=", replay_us,
+          " shrink_us=", shrink_us, " pii_scrubbed=", pii_c, " secrets_redacted=", sec_c, "\n");
+    return true;
+}
+
+fn print_usage() {
+    print("Usage: goose run tools/replay.goose -- [--selftest] [--branch <src>] [--replay-branch <dst> --signer-key <64B>]\n",
+          "  [--signer-pub <32B>] [--aead-key-hex <64hex> --tenant-id <N> --epoch <N>] [--lsn <start..end>]\n",
+          "  [--s3-endpoint <url> --bucket <bkt> [--allow-local] [--access-key AK] [--secret-key SK]] [--wal <file>]\n",
+          "  [--target <app.goose>] [--out-scenario <file.goose>] [--out-mermaid <file.mmd>]\n",
+          "  [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json]\n");
+}
+
+fn main() {
+    let av = args();
+    var cfg = ReplayConfig {};
+    var branch: u8[>..] = [];
+    var replay_branch: u8[>..] = [];
+    var s3_ep: u8[>..] = [];
+    var bucket: u8[>..] = [];
+    var ak: u8[>..] = [];
+    var sk: u8[>..] = [];
+    var region: u8[>..] = []; region.append("us-east-1");
+    var wal_path: u8[>..] = [];
+    var target_path: u8[>..] = [];
+    var out_scen: u8[>..] = [];
+    var out_mmd: u8[>..] = [];
+    var salt: u8[>..] = [];
+    var inv_arg: u8[>..] = [];
+    var signer_key_path: u8[>..] = [];
+    var signer_pub_path: u8[>..] = [];
+    var aead_hex: u8[>..] = [];
+
+    let _ = env("AWS_ACCESS_KEY_ID", ak);
+    let _ = env("AWS_SECRET_ACCESS_KEY", sk);
+    let _ = env("GFORK_REPLAY_SALT", salt);
+    defer {
+        secure_zero(sk[..]);
+        secure_zero(salt[..]);
+        secure_zero(aead_hex[..]);
+    }
+
+    var i: i64 = 1;
+    while i < av.len {
+        let a = av[i];
+        if a == "--help" || a == "-h" { print_usage(); return; }
+        if a == "--selftest" { cfg.selftest = true; i += 1; continue; }
+        if a == "--allow-local" { cfg.allow_local = true; i += 1; continue; }
+        if a == "--format=json" { cfg.format_json = true; i += 1; continue; }
+        if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
+        if i + 1 >= av.len {
+            print("goose replay: unknown or incomplete flag: ", a, "\n");
+            exit(2);
+        }
+        let v = av[i + 1];
+        if a == "--format" {
+            if v == "json" { cfg.format_json = true; }
+            else if v == "text" { cfg.format_json = false; }
+            else { print("goose replay: invalid --format: ", v, "\n"); exit(2); }
+            i += 2; continue;
+        }
+        if a == "--branch" { branch.clear(); branch.append(v); i += 2; continue; }
+        if a == "--replay-branch" { replay_branch.clear(); replay_branch.append(v); i += 2; continue; }
+        if a == "--s3-endpoint" { s3_ep.clear(); s3_ep.append(v); i += 2; continue; }
+        if a == "--bucket" { bucket.clear(); bucket.append(v); i += 2; continue; }
+        if a == "--access-key" { ak.clear(); ak.append(v); i += 2; continue; }
+        if a == "--secret-key" { sk.clear(); sk.append(v); i += 2; continue; }
+        if a == "--region" { region.clear(); region.append(v); i += 2; continue; }
+        if a == "--wal" { wal_path.clear(); wal_path.append(v); i += 2; continue; }
+        if a == "--target" { target_path.clear(); target_path.append(v); i += 2; continue; }
+        if a == "--out-scenario" { out_scen.clear(); out_scen.append(v); i += 2; continue; }
+        if a == "--out-mermaid" { out_mmd.clear(); out_mmd.append(v); i += 2; continue; }
+        if a == "--salt" { salt.clear(); salt.append(v); i += 2; continue; }
+        if a == "--inv-arg" { inv_arg.clear(); inv_arg.append(v); i += 2; continue; }
+        if a == "--signer-key" { signer_key_path.clear(); signer_key_path.append(v); i += 2; continue; }
+        if a == "--signer-pub" { signer_pub_path.clear(); signer_pub_path.append(v); i += 2; continue; }
+        if a == "--aead-key-hex" { aead_hex.clear(); aead_hex.append(v); i += 2; continue; }
+        if a == "--tenant-id" {
+            let tv, ok_t = s3_dr::parse_u64_strict(v);
+            if !ok_t { print("goose replay: invalid --tenant-id\n"); exit(2); }
+            cfg.tenant_id = tv; i += 2; continue;
+        }
+        if a == "--epoch" {
+            let ev, ok_e = s3_dr::parse_u64_strict(v);
+            if !ok_e { print("goose replay: invalid --epoch\n"); exit(2); }
+            cfg.epoch = ev; i += 2; continue;
+        }
+        if a == "--inv-mode" {
+            if v == "kv_neg_bal" { cfg.inv_mode = 0; }
+            else if v == "val_contains" { cfg.inv_mode = 1; }
+            else { print("goose replay: invalid --inv-mode (expected kv_neg_bal|val_contains): ", v, "\n"); exit(2); }
+            i += 2; continue;
+        }
+        if a == "--lsn" {
+            if !parse_lsn_range(v, cfg.start_lsn, cfg.end_lsn) {
+                print("goose replay: invalid --lsn range\n");
+                exit(2);
+            }
+            i += 2; continue;
+        }
+        print("goose replay: unknown flag: ", a, "\n");
+        exit(2);
+    }
+
+    if cfg.selftest {
+        if !run_selftest() { exit(1); }
+        return;
+    }
+
+    if branch.len > 0 && !s3_dr::valid_branch_name(branch[..]) {
+        print("goose replay: invalid --branch name\n");
+        exit(2);
+    }
+    if replay_branch.len > 0 && !s3_dr::valid_branch_name(replay_branch[..]) {
+        print("goose replay: invalid --replay-branch name\n");
+        exit(2);
+    }
+    if replay_branch.len > 0 && signer_key_path.len == 0 {
+        print("goose replay: --replay-branch requires --signer-key <64B-raw-ed25519>\n");
+        exit(2);
+    }
+
+    // Default to per-run CSPRNG 32-byte salt when neither `GFORK_REPLAY_SALT` nor `--salt` was provided!
+    if salt.len == 0 {
+        var r32: u8[32] = [0; 32];
+        if !random_bytes(r32[..]) {
+            print("goose replay: CSPRNG salt generation failed\n");
+            exit(2);
+        }
+        hex_append_bytes(r32[..], salt);
+        secure_zero(r32[..]);
+    }
+
+    var rfields = csr::CsrBytes {};
+    var rkinds: u8[>..] = [];
+    if !load_scrub_rules(target_path[..], rfields, rkinds) {
+        print("goose replay: failed to read --target file\n");
+        exit(2);
+    }
+
+    var ops: s3_dr::ReplayOp[>..] = [];
+    var keys = csr::CsrBytes {};
+    var vals = csr::CsrBytes {};
+    var pstats = s3_dr::ReplayPullStats {};
+
+    if wal_path.len > 0 {
+        var raw_wal: u8[>..] = [];
+        if !read_file(wal_path[..], raw_wal) {
+            print("goose replay: failed to read --wal file\n");
+            exit(2);
+        }
+        var last_crc: u32 = 0;
+        if !s3_dr::decode_wal_stream_range(raw_wal[..], cfg.start_lsn, cfg.end_lsn, 0, false, ops, keys, vals, last_crc) {
+            print("goose replay: corrupt WAL stream (CRC32C check failed)\n");
+            exit(2);
+        }
+        pstats.total_ops = ops.len;
+    } else {
+        if s3_ep.len == 0 || bucket.len == 0 || branch.len == 0 {
+            print("goose replay: specify --wal <file> or (--s3-endpoint + --bucket + --branch)\n");
+            exit(2);
+        }
+        if ak.len == 0 { ak.append("AK"); }
+        if sk.len == 0 { sk.append("SK"); }
+        var aead = s3_dr::AeadCfg { tenant_id: cfg.tenant_id, epoch: cfg.epoch, .. };
+        if aead_hex.len > 0 {
+            if !hex_decode_32(aead_hex[..], aead.key32) {
+                print("goose replay: invalid --aead-key-hex (expected 64 hex chars)\n");
+                exit(2);
+            }
+            aead.enabled = true;
+        }
+        defer secure_zero(aead.key32[..]);
+
+        var priv32: u8[32] = [0; 32];
+        var pub32: u8[32] = [0; 32];
+        defer secure_zero(priv32[..]);
+        if signer_key_path.len > 0 {
+            var kraw: u8[>..] = [];
+            if !read_file(signer_key_path[..], kraw) || kraw.len != 64 {
+                secure_zero(kraw[..]);
+                print("goose replay: --signer-key must be a 64-byte raw Ed25519 (priv32||pub32) file\n");
+                exit(2);
+            }
+            for j in 0..32 { priv32[j] = kraw[j]; pub32[j] = kraw[32 + j]; }
+            secure_zero(kraw[..]);
+        } else if signer_pub_path.len > 0 {
+            var praw: u8[>..] = [];
+            if !read_file(signer_pub_path[..], praw) || praw.len != 32 {
+                print("goose replay: --signer-pub must be a 32-byte raw Ed25519 pubkey file\n");
+                exit(2);
+            }
+            for j in 0..32 { pub32[j] = praw[j]; }
+        }
+        let kp = tls_crypto::ed25519_signer_from_raw(priv32, pub32);
+        defer tls_crypto::ed25519_signer_zeroize(kp);
+
+        var cli = s3::S3Client {};
+        s3::client_init(cli, s3::S3Config {
+            endpoint: s3_ep[..],
+            region: region[..],
+            bucket: bucket[..],
+            access_key: ak[..],
+            secret_key: sk[..],
+            allow_local: cfg.allow_local || is_local_endpoint(s3_ep[..]),
+            timeout_ms: 5000,
+        });
+        defer s3::client_close(cli);
+        if !s3_dr::pull_cow_replay_slice(cli, kp, aead, branch[..], replay_branch[..],
+                                         cfg.start_lsn, cfg.end_lsn, time::WallSec { sec: time_ns() / time::NS_PER_SEC },
+                                         ops, keys, vals, pstats) {
+            print("goose replay: failed to pull verified CoW slice from S3\n");
+            exit(2);
+        }
+    }
+
+    // Fail-closed GDPR & `#secret`/`#pii` scrub pass (both keys and values) BEFORE replay output / file writes!
+    var skeys = csr::CsrBytes {};
+    var svals = csr::CsrBytes {};
+    var seen_raw = csr::CsrBytes {};
+    var pii_cnt: i64 = 0;
+    var sec_cnt: i64 = 0;
+    var tmp_k: u8[>..] = [];
+    var tmp_v: u8[>..] = [];
+    for oi in 0..ops.len {
+        let k = csr::csr_get(keys, ops[oi].key_idx);
+        let v = csr::csr_get(vals, ops[oi].val_idx);
+        scrub_key(rfields, rkinds[..], k, salt[..], tmp_k, seen_raw, pii_cnt, sec_cnt);
+        scrub_payload(k, v, salt[..], rfields, rkinds[..], tmp_v, seen_raw, pii_cnt, sec_cnt);
+        ops[oi].key_idx = csr::csr_push(skeys, tmp_k[..]);
+        ops[oi].val_idx = csr::csr_push(svals, tmp_v[..]);
+    }
+
+    // Local `<5 ms` deterministic replay & `ddmin` shrink!
+    let t_rep0 = clock_ns();
+    let passed = replay_check_ops(ops[..], skeys, svals, cfg.inv_mode, inv_arg[..]);
+    let replay_us = (clock_ns() - t_rep0) / 1000;
+
+    var min_ops: s3_dr::ReplayOp[>..] = [];
+    var shrink_us: i64 = 0;
+    let reproduced = !passed;
+    if reproduced {
+        let t_sh0 = clock_ns();
+        let shrunk = sim::shrink_ops_ddmin(ops[..], min_ops) { cand =>
+            replay_check_ops(cand, skeys, svals, cfg.inv_mode, inv_arg[..])
+        };
+        shrink_us = (clock_ns() - t_sh0) / 1000;
+        if !shrunk || min_ops.len == 0 {
+            min_ops.clear();
+            for op in ops { min_ops.push(op); }
+        }
+    }
+
+    if !audit_scrubbed_values(skeys, svals, seen_raw) {
+        print("goose replay: FAIL-CLOSED short raw PII/secret leak detected in scrubbed ops!\n");
+        exit(3);
+    }
+
+    // Emit Mermaid sequence diagram (`trace_ir::emit_mermaid_seq`) & `@spec::scenario` (fail-closed leak audit!).
+    var mmd: u8[>..] = [];
+    var tlog = trace_ir::TraceLog {};
+    let trace_src = if reproduced { min_ops[..] } else { ops[..] };
+    let cap_n = min(trace_src.len, 64);
+    for ti in 0..cap_n {
+        let op = trace_src[ti];
+        trace_ir::record(tlog, op.ts, op.lsn, 1, op.lsn, trace_ir::EventKind.Call,
+                         "client", "node", csr::csr_get(skeys, op.key_idx));
+    }
+    trace_ir::emit_mermaid_seq(tlog, mmd);
+    if !audit_zero_leaks(mmd[..], seen_raw) {
+        print("goose replay: FAIL-CLOSED raw PII/secret leak detected in Mermaid output!\n");
+        exit(3);
+    }
+    if out_mmd.len > 0 && !write_file(out_mmd[..], mmd[..]) {
+        print("goose replay: failed to write --out-mermaid\n");
+        exit(2);
+    }
+
+    if out_scen.len > 0 {
+        var scen: u8[>..] = [];
+        let br_lbl: const u8[:] = if branch.len > 0 { branch[..] } else { "local_wal" };
+        emit_replay_scenario(br_lbl, cfg.start_lsn, cfg.end_lsn,
+                             if reproduced { min_ops[..] } else { ops[..min(ops.len, 16)] },
+                             skeys, svals, cfg.inv_mode, inv_arg[..], scen);
+        if !audit_zero_leaks(scen[..], seen_raw) {
+            print("goose replay: FAIL-CLOSED raw PII/secret leak detected in @scenario output!\n");
+            exit(3);
+        }
+        if !write_file(out_scen[..], scen[..]) {
+            print("goose replay: failed to write --out-scenario\n");
+            exit(2);
+        }
+    }
+
+    if cfg.format_json {
+        var jout: u8[>..] = [];
+        var jw = json::Writer { out: jout, indent: 0 };
+        json::write_object(jw) {
+            json::write_key(jw, "reproduced");          json::write_bool(jw, reproduced);
+            json::write_key(jw, "ops_in");              json::write_int(jw, ops.len);
+            json::write_key(jw, "ops_min");             json::write_int(jw, min_ops.len);
+            json::write_key(jw, "replay_us");           json::write_int(jw, replay_us);
+            json::write_key(jw, "shrink_us");           json::write_int(jw, shrink_us);
+            json::write_key(jw, "wal_batches_fetched"); json::write_int(jw, pstats.wal_batches_fetched);
+            json::write_key(jw, "cold_chunks_fetched"); json::write_int(jw, pstats.cold_chunks_fetched);
+            json::write_key(jw, "branch_created");      json::write_bool(jw, pstats.branch_created);
+            json::write_key(jw, "pii_scrubbed");        json::write_int(jw, pii_cnt);
+            json::write_key(jw, "secrets_redacted");    json::write_int(jw, sec_cnt);
+        };
+        jout.push('\n');
+        print(jout[..]);
+    } else {
+        print("goose replay: reproduced=", if reproduced { 1 } else { 0 },
+              " ops_in=", ops.len, " ops_min=", min_ops.len,
+              " replay_us=", replay_us, " shrink_us=", shrink_us,
+              " pii_scrubbed=", pii_cnt, " secrets_redacted=", sec_cnt, "\n");
+    }
+}

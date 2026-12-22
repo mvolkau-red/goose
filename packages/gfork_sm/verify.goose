@@ -479,3 +479,143 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
     }
     return rep;
 }
+
+// ============================================================================
+// Phase 46 / Stage 46A: Compile-Time `#pii`/`#secret` Replay Scrubbing Reflection
+// ============================================================================
+
+const SCRUB_SAFE:   u8 = 0;
+const SCRUB_PII:    u8 = 1;
+const SCRUB_SECRET: u8 = 2;
+
+// Classifies a single field `(owner, fname, fty)` transitively as `SCRUB_SECRET` (2), `SCRUB_PII` (1), or `SCRUB_SAFE` (0).
+// Matches BOTH whole-struct/variant notes (`ow == owner`) AND direct field notes (`ow == owner + "." + fname`).
+fn ct_classify_field_sensitivity(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
+                                 aliases: const DeclAlias[:], rnotes: const DeclNote[:],
+                                 owner: const u8[:], fname: const u8[:], fty: const u8[:]) -> u8 {
+    var direct_pii = false;
+    for rn in rnotes {
+        let nm = decl_str(pool, rn.name);
+        if nm != "secret" && nm != "pii" { continue; }
+        let ow = decl_str(pool, rn.owner);
+        let dot = find_byte(ow, '.');
+        let matched = ow == owner || (dot > 0 && ow[..dot] == owner && ow[dot + 1..] == fname);
+        if matched {
+            if nm == "secret" { return SCRUB_SECRET; }
+            direct_pii = true;
+        }
+    }
+    if ct_type_has_note(pool, fds, vars, aliases, rnotes, owner, fty, "secret", 0) {
+        return SCRUB_SECRET;
+    }
+    if direct_pii || ct_type_has_note(pool, fds, vars, aliases, rnotes, owner, fty, "pii", 0) {
+        return SCRUB_PII;
+    }
+    return SCRUB_SAFE;
+}
+
+fn ct_push_scrub_rule(names: (const u8[:])[>..]&, kinds: u8[>..]&, fnm: const u8[:], k: u8) {
+    if k == SCRUB_SAFE || fnm.len == 0 { return; }
+    for i in 0..names.len {
+        if names[i] == fnm {
+            if k > kinds[i] { kinds[i] = k; }
+            return;
+        }
+    }
+    names.push(fnm);
+    kinds.push(k);
+}
+
+// Stage-1 `#insert #run sm::ct_emit_replay_scrub_rules();` emitter:
+// reflects over ALL structs (incl. whole-struct `#pii`/`#secret`) AND enum variant fields (`#sm::machine` cmds/events)
+// and emits `.rodata` `REPLAY_SCRUB_FIELDS` + `REPLAY_SCRUB_KINDS` (`1 = #pii`, `2 = #secret`)!
+fn ct_emit_replay_scrub_rules() {
+    let pool    = decl_pool();
+    let sts     = decl_structs();
+    let fds     = decl_fields();
+    let vars    = decl_variants();
+    let aliases = decl_aliases();
+    let rnotes  = decl_notes();
+
+    var names: (const u8[:])[>..] = [];
+    var kinds: u8[>..] = [];
+    for st in sts {
+        let owner = decl_str(pool[..], st.name);
+        for fd in fds {
+            if decl_str(pool[..], fd.owner) != owner { continue; }
+            let fnm = decl_str(pool[..], fd.name);
+            let fty = ct_trim(decl_str(pool[..], fd.ty));
+            let k = ct_classify_field_sensitivity(pool[..], fds[..], vars[..], aliases[..], rnotes[..], owner, fnm, fty);
+            ct_push_scrub_rule(names, kinds, fnm, k);
+        }
+    }
+    // Also reflect enum variant fields (`Enum.Variant` + `Enum.Variant.field`) for `#sm::machine` commands/events!
+    for vr in vars {
+        let vow = decl_str(pool[..], vr.owner);
+        let vname = decl_str(pool[..], vr.name);
+        var var_k: u8 = SCRUB_SAFE;
+        for rn in rnotes {
+            let nm = decl_str(pool[..], rn.name);
+            if nm != "secret" && nm != "pii" { continue; }
+            let ow = decl_str(pool[..], rn.owner);
+            if ow == vow || ct_var_owner_eq(ow, vow, vname, false) {
+                let nk = if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII };
+                if nk > var_k { var_k = nk; }
+            }
+        }
+        for fd in fds {
+            let fow = decl_str(pool[..], fd.owner);
+            if !ct_var_owner_eq(fow, vow, vname, false) { continue; }
+            let fnm = decl_str(pool[..], fd.name);
+            let fty = ct_trim(decl_str(pool[..], fd.ty));
+            var fk = var_k;
+            for rn in rnotes {
+                let nm = decl_str(pool[..], rn.name);
+                if nm != "secret" && nm != "pii" { continue; }
+                let ow = decl_str(pool[..], rn.owner);
+                if ow.len == fow.len + 1 + fnm.len && ow[..fow.len] == fow && ow[fow.len] == '.' && ow[fow.len + 1..] == fnm {
+                    let nk = if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII };
+                    if nk > fk { fk = nk; }
+                }
+            }
+            if fk < SCRUB_SECRET && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "secret", 0) {
+                fk = SCRUB_SECRET;
+            } else if fk < SCRUB_PII && ct_type_has_note(pool[..], fds[..], vars[..], aliases[..], rnotes[..], vow, fty, "pii", 0) {
+                fk = SCRUB_PII;
+            }
+            ct_push_scrub_rule(names, kinds, fnm, fk);
+        }
+    }
+
+    var out: u8[>..] = [];
+    let n = names.len;
+    format(out, "const REPLAY_SCRUB_COUNT: i64 = ", n, ";\n");
+    if n == 0 {
+        out.append("const REPLAY_SCRUB_FIELDS: (const u8[:])[1] = [\"\"];\n");
+        out.append("const REPLAY_SCRUB_KINDS: u8[1] = [0];\n");
+    } else {
+        format(out, "const REPLAY_SCRUB_FIELDS: (const u8[:])[", n, "] = [");
+        for i in 0..n {
+            if i > 0 { out.append(", "); }
+            out.push('"');
+            out.append(names[i]);
+            out.push('"');
+        }
+        out.append("];\n");
+        format(out, "const REPLAY_SCRUB_KINDS: u8[", n, "] = [");
+        for i in 0..n {
+            if i > 0 { out.append(", "); }
+            format(out, kinds[i]);
+        }
+        out.append("];\n");
+    }
+    emit(out[..]);
+}
+
+// Fail-closed output leak audit: confirms 0 non-empty raw `#pii`/`#secret` byte sequences appear in `buf`.
+pure fn replay_audit_no_raw_leak(buf: const u8[:], raw_sensitive: const (const u8[:])[:]) -> bool {
+    for needle in raw_sensitive {
+        if needle.len > 0 && find(buf, needle) >= 0 { return false; }
+    }
+    return true;
+}
