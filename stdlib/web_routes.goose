@@ -612,6 +612,70 @@ fn emit_router() {
     emit(dcode[..]);
     emit("}\n");
     emit(str("export fn goose_web_route_count() -> i64 { return ", rcount, "; }\n"));
+    // Stage 45B (`CP-146`): Zero-runtime-cost comptime OpenAPI 3.1 JSON descriptor for all `@web::route` paths!
+    // Groups multi-method routes under one path key, converts `:param` -> `{param}`, and escapes JSON strings.
+    var oa: u8[>..] = [];
+    oa.append("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"gfork-web\",\"version\":\"1.0.0\"},\"paths\":{");
+    var emitted_path: bool[>..] = [];
+    emitted_path.resize(rspecs.len, false);
+    var first_p = true;
+    for i in 0..rspecs.len {
+        if emitted_path[i] { continue; }
+        if !first_p { oa.push(','); }
+        first_p = false;
+        oa.push('"');
+        let raw_p = rspecs[i].path[..];
+        var pi: i64 = 0;
+        while pi < raw_p.len {
+            if raw_p[pi] == ':' && (pi == 0 || raw_p[pi - 1] == '/') {
+                oa.push('{');
+                pi += 1;
+                while pi < raw_p.len && raw_p[pi] != '/' {
+                    let cb = raw_p[pi];
+                    if cb == '"' || cb == '\\' { oa.push('\\'); }
+                    oa.push(cb);
+                    pi += 1;
+                }
+                oa.push('}');
+            } else {
+                let cb = raw_p[pi];
+                if cb == '"' || cb == '\\' { oa.push('\\'); }
+                oa.push(cb);
+                pi += 1;
+            }
+        }
+        oa.append("\":{");
+        var first_m = true;
+        var emitted_m: u8 = 0;
+        for j in i..rspecs.len {
+            if emitted_path[j] || rspecs[j].path[..] != raw_p { continue; }
+            emitted_path[j] = true;
+            let m = rspecs[j].method[..];
+            var mbit: u8 = 2;
+            var mkey: const u8[:] = "post";
+            if m == "GET" || m == "*" { mbit = 1; mkey = "get"; }
+            else if m == "POST" { mbit = 2; mkey = "post"; }
+            else if m == "PUT" { mbit = 4; mkey = "put"; }
+            else if m == "DELETE" { mbit = 8; mkey = "delete"; }
+            else if m == "PATCH" { mbit = 16; mkey = "patch"; }
+            else if m == "HEAD" { mbit = 32; mkey = "head"; }
+            else if m == "OPTIONS" { mbit = 64; mkey = "options"; }
+            if (emitted_m & mbit) != 0 { continue; }
+            emitted_m |= mbit;
+            if !first_m { oa.push(','); }
+            first_m = false;
+            oa.push('"');
+            oa.append(mkey);
+            oa.append("\":{\"responses\":{\"200\":{\"description\":\"ok\"}}}");
+        }
+        oa.push('}');
+    }
+    oa.append("}}");
+    var oafn: u8[>..] = [];
+    oafn.append("pure fn web_openapi_json() -> const u8[:] = \"");
+    append_str_lit(oafn, oa[..]);
+    oafn.append("\";\n");
+    emit(oafn[..]);
     emit("fn __web_init_db(db: i64) {\n");
     if init_db_fn.len > 0 {
         emit("    ");

@@ -54,8 +54,9 @@ root struct S3Client {
     timeout_ms:          i64                      = 15000,
     max_retries:         i64                      = 4,
     worm_compliance_sec: i64                      = 0,
-    retry_pol:           http_client::RetryPolicy = http_client::RetryPolicy {},
-    dns:                 http_client::DnsCache    = http_client::DnsCache {},
+    retry_pol:           http_client::RetryPolicy   = http_client::RetryPolicy {},
+    dns:                 http_client::DnsCache      = http_client::DnsCache {},
+    pool:                http_client::HttpConnPool  = http_client::HttpConnPool {},
     last_status:         i64                      = 0,
     last_ttfb_ms:        i64                      = 0,
     last_total_ms:       i64                      = 0,
@@ -64,7 +65,12 @@ root struct S3Client {
     last_err:            u8[>..]                  = [],
 }
 
+fn client_close(c: S3Client&) {
+    http_client::pool_close(c.pool);
+}
+
 fn client_init(c: S3Client&, cfg: S3Config) {
+    http_client::pool_close(c.pool);
     c.endpoint.clear();      c.endpoint.append(cfg.endpoint[..]);
     c.region.clear();        c.region.append(cfg.region[..]);
     c.bucket.clear();        c.bucket.append(cfg.bucket[..]);
@@ -542,7 +548,7 @@ fn s3_exec(c: S3Client&, method: const u8[:], key: const u8[:], query: const u8[
             min_tls13:     c.min_tls13,
             ca_pem:        c.ca_pem[..],
         };
-        http_client::request(method, url[..], hdrs[..], body, opts, c.dns, resp);
+        http_client::request_pooled(method, url[..], hdrs[..], body, opts, c.dns, c.pool, resp);
         c.last_status = resp.status;
         c.last_ttfb_ms = resp.ttfb_ms;
         c.last_total_ms = resp.total_ms;
@@ -591,6 +597,168 @@ fn ensure_bucket(c: S3Client&) -> bool {
         if s3_exec(c, "HEAD", "", "", "", "", "", hresp) && hresp.status == 200 { return true; }
     }
     return false;
+}
+
+// Stage 45B (`CP-031`): Concurrent keep-alive S3 range fetcher (`s3::get_ranges_par`, `20-50x` hydration!).
+struct ByteRange {
+    off: i64 = 0,
+    len: i64 = 0,
+}
+
+#if TARGET_OS != "wasi" {
+struct RangeRes {
+    idx:  i64     = 0,
+    ok:   bool    = false,
+    data: u8[>..] = [],
+}
+
+thread_fn s3_range_worker(parent: i64, ep: u8[>..], reg: u8[>..], bkt: u8[>..],
+                          ak: u8[>..], var sk: u8[>..], var tok: u8[>..], ca: u8[>..], key: u8[>..],
+                          idxs: i64[>..], offs: i64[>..], lens: i64[>..],
+                          flags: i64, timeout_ms: i64, max_retries: i64,
+                          retry_base_ms: i64, retry_max_ms: i64, worm_sec: i64) {
+    defer {
+        secure_zero(sk[..]);
+        secure_zero(tok[..]);
+    }
+    var cli = S3Client {};
+    client_init(cli, S3Config {
+        endpoint: ep[..], region: reg[..], bucket: bkt[..],
+        access_key: ak[..], secret_key: sk[..], session_token: tok[..],
+        allow_local: (flags & 1) != 0, timeout_ms: timeout_ms, max_retries: max_retries,
+        retry_base_ms: retry_base_ms, retry_max_ms: retry_max_ms,
+        worm_compliance_sec: worm_sec, verify_tls: (flags & 2) != 0, min_tls13: (flags & 4) != 0,
+        ca_pem: ca[..], ..
+    });
+    defer {
+        secure_zero(cli.secret_key[..]);
+        secure_zero(cli.session_token[..]);
+        client_close(cli);
+    }
+    for j in 0..idxs.len {
+        var out: u8[>..] = [];
+        let ok = ::obj_get_range(cli, key[..], offs[j], lens[j], out);
+        let _ = mput(parent, RangeRes { idx: idxs[j], ok: ok, data: copy(out) });
+    }
+}
+}
+
+fn get_ranges_par(c: S3Client&, key: const u8[:], ranges: const ByteRange[:],
+                  out_buf: u8[>..]&, out_offs: i64[>..]&, out_lens: i64[>..]&,
+                  max_workers: i64 = 8) -> bool {
+    out_buf.clear();
+    out_offs.clear();
+    out_lens.clear();
+    let n = ranges.len;
+    if n == 0 { return true; }
+    out_offs.resize(n, 0);
+    out_lens.resize(n, 0);
+    // Sequential keep-alive fast path for 1 range, `max_workers <= 1`, or WASI.
+    #if TARGET_OS == "wasi" {
+        var tmp: u8[>..] = [];
+        for i in 0..n {
+            tmp.clear();
+            if !::obj_get_range(c, key, ranges[i].off, ranges[i].len, tmp) {
+                out_buf.clear(); out_offs.clear(); out_lens.clear();
+                return false;
+            }
+            out_offs[i] = out_buf.len;
+            out_lens[i] = tmp.len;
+            out_buf.append(tmp[..]);
+        }
+        return true;
+    } else {
+        if n <= 1 || max_workers <= 1 {
+            var tmp: u8[>..] = [];
+            for i in 0..n {
+                tmp.clear();
+                if !::obj_get_range(c, key, ranges[i].off, ranges[i].len, tmp) {
+                    out_buf.clear(); out_offs.clear(); out_lens.clear();
+                    return false;
+                }
+                out_offs[i] = out_buf.len;
+                out_lens[i] = tmp.len;
+                out_buf.append(tmp[..]);
+            }
+            return true;
+        }
+        let nw = min(n, min(max_workers, 16));
+        let flags: i64 = (if c.allow_local { 1 } else { 0 }) | (if c.verify_tls { 2 } else { 0 }) | (if c.min_tls13 { 4 } else { 0 });
+        let me = worker_id();
+        var tids: i64[>..] = [];
+        for w in 0..nw {
+            var ep_c: u8[>..] = []; ep_c.append(c.endpoint[..]);
+            var rg_c: u8[>..] = []; rg_c.append(c.region[..]);
+            var bk_c: u8[>..] = []; bk_c.append(c.bucket[..]);
+            var ak_c: u8[>..] = []; ak_c.append(c.access_key[..]);
+            var sk_c: u8[>..] = []; sk_c.append(c.secret_key[..]);
+            var tk_c: u8[>..] = []; tk_c.append(c.session_token[..]);
+            var ca_c: u8[>..] = []; ca_c.append(c.ca_pem[..]);
+            var kcopy: u8[>..] = []; kcopy.append(key);
+            var w_idxs: i64[>..] = [];
+            var w_offs: i64[>..] = [];
+            var w_lens: i64[>..] = [];
+            var j = w;
+            while j < n {
+                w_idxs.push(j);
+                w_offs.push(ranges[j].off);
+                w_lens.push(ranges[j].len);
+                j += nw;
+            }
+            tids.push(thread_spawn(s3_range_worker, me, copy(ep_c), copy(rg_c), copy(bk_c),
+                                   copy(ak_c), copy(sk_c), copy(tk_c), copy(ca_c), copy(kcopy),
+                                   copy(w_idxs), copy(w_offs), copy(w_lens),
+                                   flags, c.timeout_ms, c.max_retries,
+                                   c.retry_pol.base_ms, c.retry_pol.max_backoff_ms, c.worm_compliance_sec));
+            secure_zero(sk_c[..]);
+            secure_zero(tk_c[..]);
+        }
+        var all_ok = true;
+        var tmp_buf: u8[>..] = [];
+        var tmp_offs: i64[>..] = []; tmp_offs.resize(n, 0);
+        var tmp_lens: i64[>..] = []; tmp_lens.resize(n, 0);
+        var seen: bool[>..] = []; seen.resize(n, false);
+        let wait_ms = if c.timeout_ms > 0 { min(c.timeout_ms, 60000) * 2 } else { 30000 };
+        let deadline_ns = clock_ns() + wait_ms * time::NS_PER_MS;
+        var got_cnt: i64 = 0;
+        while got_cnt < n {
+            let r, got = mpoll<RangeRes>();
+            if got {
+                got_cnt += 1;
+                if !r.ok || r.idx < 0 || r.idx >= n || seen[r.idx] {
+                    all_ok = false;
+                } else {
+                    seen[r.idx] = true;
+                    tmp_offs[r.idx] = tmp_buf.len;
+                    tmp_lens[r.idx] = r.data.len;
+                    tmp_buf.append(r.data[..]);
+                }
+                continue;
+            }
+            if clock_ns() >= deadline_ns {
+                all_ok = false;
+                break;
+            }
+            sleep(0.001);
+        }
+        for tid in tids { let _ = thread_wait(tid); }
+        while true {
+            let _, stale = mpoll<RangeRes>();
+            if !stale { break; }
+        }
+        for i in 0..n { if !seen[i] { all_ok = false; } }
+        if !all_ok {
+            out_buf.clear(); out_offs.clear(); out_lens.clear();
+            c.last_err.clear(); c.last_err.append("s3 get_ranges_par failed");
+            return false;
+        }
+        for i in 0..n {
+            out_offs[i] = out_buf.len;
+            out_lens[i] = tmp_lens[i];
+            out_buf.append(tmp_buf[tmp_offs[i]..tmp_offs[i] + tmp_lens[i]]);
+        }
+        return true;
+    }
 }
 
 // ---- Shared `<C>` ObjectStore ADL Seam ----

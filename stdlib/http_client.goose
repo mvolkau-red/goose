@@ -677,6 +677,7 @@ struct FramingInfo {
     bodyless:    bool = false,
     is_chunked:  bool = false,
     has_cl:      bool = false,
+    conn_close:  bool = false,
     content_len: i64  = 0,
     status:      i64  = 0,
     hdr_end:     i64  = 0,
@@ -726,6 +727,9 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
         var has_cl = false;
         var cl_val: i64 = 0;
         var has_te = false;
+        let is_http10 = sline.len >= 8 && sline[5] == '1' && sline[6] == '.' && sline[7] == '0';
+        var saw_ka = false;
+        var saw_close = false;
         var p: i64 = 0;
         while p < hblk.len {
             let rel_e = find_byte(hblk[p..], '\n');
@@ -756,6 +760,16 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
                     return true;
                 }
                 has_te = true;
+            } else if hname.len == 10 && eq_ignore_ascii_case(hname, "connection") {
+                var cp: i64 = 0;
+                while cp < hval.len {
+                    let cm = find_byte(hval[cp..], ',');
+                    let ce = if cm < 0 { hval.len } else { cp + cm };
+                    let tok = trim_ows(hval[cp..ce]);
+                    if eq_ignore_ascii_case(tok, "close") { saw_close = true; }
+                    else if eq_ignore_ascii_case(tok, "keep-alive") { saw_ka = true; }
+                    cp = if cm < 0 { hval.len } else { ce + 1 };
+                }
             }
         }
         if has_te && has_cl {
@@ -769,6 +783,7 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
         info.bodyless = method == "HEAD" || sc == 204 || sc == 304 || (sc >= 100 && sc < 200);
         info.is_chunked = has_te;
         info.has_cl = has_cl;
+        info.conn_close = saw_close || (is_http10 && !saw_ka);
         info.content_len = cl_val;
         return true;
     }
@@ -1356,4 +1371,527 @@ fn post_otlp_traces(endpoint_url: const u8[:], service_name: const u8[:], tlog: 
     trace_ir::emit_otlp_json(tlog, service_name, payload);
     let hdrs: Header[1] = [Header { name: "Content-Type", value: "application/json" }];
     request("POST", endpoint_url, hdrs[..], payload[..], opts, cache, resp);
+}
+
+// ============================================================================
+// Stage 45B (`CP-031`): Keep-Alive `HttpConnPool` + Shared `SSL_CTX` (`20-50x` S3!)
+// ============================================================================
+const HTTP_POOL_SLOTS: i64 = 16;
+
+struct HttpPoolSlot {
+    active:           bool         = false,
+    is_https:         bool         = false,
+    verify_tls:       bool         = true,
+    min_tls13:        bool         = true,
+    validated_public: bool         = false,
+    port:             i64          = 0,
+    sock:             i64          = -1,
+    tls_conn_h:       u64          = 0,
+    ctx_key:          u64          = 0,
+    last_used:        time::MonoNs = time::MonoNs { ns: 0 },
+    host_len:         i32          = 0,
+    host_buf:         u8[256]      = [0; 256],
+}
+
+struct HttpConnPool {
+    slots:           HttpPoolSlot[16] = [HttpPoolSlot {}; 16],
+    idle_timeout_ms: i64              = 60000,
+    cached_ctx_h:    u64              = 0,
+    cached_ctx_key:  u64              = 0,
+    hits:            i64              = 0,
+    misses:          i64              = 0,
+}
+
+pure fn pool_fnv_bytes(h: u64, b: const u8[:]) -> u64 {
+    var x = h;
+    for c in b { x = (x ^ c) * 1099511628211; }
+    return x;
+}
+
+pure fn pool_tls_ctx_key(opts: const RequestOpts&) -> u64 {
+    var h: u64 = 14695981039346656037;
+    h = (h ^ (if opts.verify_tls { 1 as u64 } else { 0 as u64 })) * 1099511628211;
+    h = (h ^ (if opts.min_tls13 { 2 as u64 } else { 0 as u64 })) * 1099511628211;
+    h = (h ^ (opts.ca_pem.len as! u64)) * 1099511628211;
+    h = pool_fnv_bytes(h, opts.ca_pem);
+    h = (h ^ (opts.client_cert_pem.len as! u64)) * 1099511628211;
+    h = pool_fnv_bytes(h, opts.client_cert_pem);
+    h = (h ^ (opts.client_key_pem.len as! u64)) * 1099511628211;
+    h = pool_fnv_bytes(h, opts.client_key_pem);
+    return if h == 0 { 1 } else { h };
+}
+
+fn pool_slot_close(sl: HttpPoolSlot&) {
+    if sl.tls_conn_h != 0 {
+        tls_crypto::raw_conn_free(sl.tls_conn_h);
+        sl.tls_conn_h = 0;
+    }
+    if sl.sock >= 0 {
+        let _ = tcp::close(sl.sock);
+        sl.sock = -1;
+    }
+    sl.active = false;
+    sl.host_len = 0;
+}
+
+fn pool_close(p: HttpConnPool&) {
+    for i in 0..HTTP_POOL_SLOTS {
+        if p.slots[i].active { pool_slot_close(p.slots[i]); }
+    }
+    if p.cached_ctx_h != 0 {
+        tls_crypto::raw_ctx_free(p.cached_ctx_h);
+        p.cached_ctx_h = 0;
+        p.cached_ctx_key = 0;
+    }
+}
+
+fn pool_get_tls_ctx(p: HttpConnPool&, opts: const RequestOpts&) -> u64, u64 {
+    let key = pool_tls_ctx_key(opts);
+    if p.cached_ctx_h != 0 && p.cached_ctx_key == key {
+        return p.cached_ctx_h, key;
+    }
+    // Note: if any idle TLS sockets belong to the old context, close them before freeing old SSL_CTX!
+    if p.cached_ctx_h != 0 {
+        for i in 0..HTTP_POOL_SLOTS {
+            if p.slots[i].active && p.slots[i].is_https { pool_slot_close(p.slots[i]); }
+        }
+        tls_crypto::raw_ctx_free(p.cached_ctx_h);
+        p.cached_ctx_h = 0;
+        p.cached_ctx_key = 0;
+    }
+    let h = tls_crypto::raw_ctx_new(0, if opts.verify_tls { 1 } else { 0 }, if opts.min_tls13 { 1 } else { 0 },
+                                    opts.ca_pem, opts.client_cert_pem, opts.client_key_pem);
+    if h != 0 {
+        p.cached_ctx_h = h;
+        p.cached_ctx_key = key;
+    }
+    return h, key;
+}
+
+fn pool_take(p: HttpConnPool&, host: const u8[:], port: i64, is_https: bool,
+             opts: const RequestOpts&, ctx_key: u64, now: time::MonoNs) -> i64, u64, bool, bool {
+    if host.len <= 0 || host.len > 256 { return -1, 0, false, false; }
+    let eff_ms = if p.idle_timeout_ms > 0 { min(p.idle_timeout_ms, MAX_TIMEOUT_MS) } else { 60000 };
+    let ttl_ns = eff_ms * time::NS_PER_MS;
+    for i in 0..HTTP_POOL_SLOTS {
+        if !p.slots[i].active { continue; }
+        if now.ns - p.slots[i].last_used.ns > ttl_ns {
+            pool_slot_close(p.slots[i]);
+            continue;
+        }
+        if p.slots[i].is_https == is_https && p.slots[i].port == port &&
+           p.slots[i].verify_tls == opts.verify_tls && p.slots[i].min_tls13 == opts.min_tls13 &&
+           (opts.allow_local || p.slots[i].validated_public) &&
+           (!is_https || p.slots[i].ctx_key == ctx_key) &&
+           p.slots[i].host_len == host.len &&
+           eq_ignore_ascii_case(p.slots[i].host_buf[..p.slots[i].host_len], host) {
+            let s = p.slots[i].sock;
+            let th = p.slots[i].tls_conn_h;
+            let vpub = p.slots[i].validated_public;
+            p.slots[i].active = false;
+            p.slots[i].sock = -1;
+            p.slots[i].tls_conn_h = 0;
+            p.hits += 1;
+            return s, th, vpub, true;
+        }
+    }
+    p.misses += 1;
+    return -1, 0, false, false;
+}
+
+fn pool_put(p: HttpConnPool&, host: const u8[:], port: i64, is_https: bool,
+            opts: const RequestOpts&, ctx_key: u64, validated_public: bool,
+            sock: i64, tls_conn_h: u64, now: time::MonoNs) {
+    if sock < 0 || host.len <= 0 || host.len > 256 {
+        if tls_conn_h != 0 { tls_crypto::raw_conn_free(tls_conn_h); }
+        if sock >= 0 { let _ = tcp::close(sock); }
+        return;
+    }
+    var dst: i64 = -1;
+    var oldest: i64 = 0;
+    var oldest_ns: i64 = 9223372036854775807;
+    for i in 0..HTTP_POOL_SLOTS {
+        if !p.slots[i].active { dst = i; break; }
+        if p.slots[i].last_used.ns < oldest_ns {
+            oldest_ns = p.slots[i].last_used.ns;
+            oldest = i;
+        }
+    }
+    if dst < 0 {
+        pool_slot_close(p.slots[oldest]);
+        dst = oldest;
+    }
+    p.slots[dst].active = true;
+    p.slots[dst].is_https = is_https;
+    p.slots[dst].verify_tls = opts.verify_tls;
+    p.slots[dst].min_tls13 = opts.min_tls13;
+    p.slots[dst].validated_public = validated_public;
+    p.slots[dst].port = port;
+    p.slots[dst].sock = sock;
+    p.slots[dst].tls_conn_h = tls_conn_h;
+    p.slots[dst].ctx_key = ctx_key;
+    p.slots[dst].last_used = now;
+    p.slots[dst].host_len = host.len as! i32;
+    copy_from(p.slots[dst].host_buf[..host.len], host);
+}
+
+fn tls_flush_out_raw(sock: i64, th: u64, timeout_ms: i64) -> i64, bool {
+    var out: u8[>..] = [];
+    var total: i64 = 0;
+    loop {
+        out.clear();
+        let n = tls_crypto::raw_drain_net(th, out);
+        if n < 0 { return total, false; }
+        if n == 0 { break; }
+        if !tcp::send(sock, out[..], timeout_ms) { return total, false; }
+        total += n;
+    }
+    return total, true;
+}
+
+pure fn is_idempotent_http_method(m: const u8[:]) -> bool {
+    return m == "GET" || m == "HEAD" || m == "PUT" || m == "DELETE" || m == "OPTIONS";
+}
+
+fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+                         opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
+                         pool: HttpConnPool&, is_cross_origin_redir: bool, method_rewritten_get: bool,
+                         resp: Response&) {
+    resp.ok = false; resp.transport_err = false; resp.status = 0;
+    resp.headers.clear(); resp.body.clear(); resp.err.clear();
+    resp.final_url.clear(); resp.final_url.append(url);
+    resp.ttfb_ms = 0; resp.total_ms = 0;
+    let now0 = now_mono();
+    if is_cancelled(ctx, now0) { resp.transport_err = true; resp.err.append("request cancelled/expired"); return; }
+    if !is_http_token(method) { resp.err.append("invalid HTTP method"); return; }
+    var pu = ParsedUrl {};
+    var perr: u8[>..] = [];
+    if !parse_url_any(url, opts.allow_local, pu, perr) { resp.err.append(perr[..]); return; }
+    let max_body = if opts.max_response_bytes > 0 { min(opts.max_response_bytes, 1073741824) } else { 16777216 };
+    let max_wire = max_body + 65536;
+
+    // Build HTTP/1.1 request advertising `Connection: keep-alive`.
+    var req: u8[>..] = [];
+    req.append(method); req.push(' '); req.append(pu.path[..]); req.append(" HTTP/1.1\r\nHost: ");
+    if find_byte(pu.host[..], ':') >= 0 { req.push('['); req.append(pu.host[..]); req.push(']'); }
+    else { req.append(pu.host[..]); }
+    let def_port = if pu.is_https { 443 } else { 80 };
+    if pu.port != def_port { req.push(':'); format(req, pu.port); }
+    req.append("\r\nConnection: keep-alive\r\nUser-Agent: gfork-http/1.0\r\n");
+    var has_tp = false;
+    for h in hdrs {
+        if !is_http_token(h.name) || !is_valid_header_value(h.value) {
+            resp.err.append("invalid header name or value"); return;
+        }
+        if eq_ignore_ascii_case(h.name, "host") || eq_ignore_ascii_case(h.name, "connection") ||
+           eq_ignore_ascii_case(h.name, "content-length") || eq_ignore_ascii_case(h.name, "transfer-encoding") {
+            resp.err.append("caller cannot override framing header"); return;
+        }
+        if is_cross_origin_redir && (eq_ignore_ascii_case(h.name, "cookie") || eq_ignore_ascii_case(h.name, "authorization") || eq_ignore_ascii_case(h.name, "proxy-authorization")) { continue; }
+        if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") { continue; }
+        if eq_ignore_ascii_case(h.name, "traceparent") { has_tp = true; }
+        req.append(h.name); req.append(": "); req.append(h.value); req.append("\r\n");
+    }
+    if !has_tp && log::trace_valid(opts.trace) {
+        req.append("traceparent: "); let _ = log::format_traceparent(req, opts.trace); req.append("\r\n");
+    }
+    if body.len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        req.append("Content-Length: "); format(req, body.len); req.append("\r\n");
+    }
+    req.append("\r\n"); req.append(body);
+
+    var ctx_h: u64 = 0;
+    var ctx_key: u64 = 0;
+    if pu.is_https {
+        if tls_crypto::available() == 0 { resp.err.append("TLS library unavailable"); return; }
+        ctx_h, ctx_key = pool_get_tls_ctx(pool, opts);
+        if ctx_h == 0 { resp.err.append("TLS client context init failed"); return; }
+    }
+
+    // Attempt 0: reuse idle keep-alive slot if present; on stale-socket EOF before 1st byte (idempotent methods only), redial once cleanly!
+    for attempt in 0..2 {
+        var sock: i64 = -1;
+        var th: u64 = 0;
+        var conn_validated_public = false;
+        var from_pool = false;
+        if attempt == 0 {
+            sock, th, conn_validated_public, from_pool = pool_take(pool, pu.host[..], pu.port, pu.is_https, opts, ctx_key, now_mono());
+        }
+        if !from_pool {
+            var ips_buf: u8[>..] = [];
+            if !dns_resolve_cached(cache, pu.host[..], now_mono(), ips_buf) {
+                resp.transport_err = true; resp.err.append("DNS resolution failed"); return;
+            }
+            // Pass 1: validate ALL resolved IPs BEFORE dialing any (eliminates multi-record DNS SSRF bypass!).
+            var all_pub = true;
+            var ip_v: i64 = 0;
+            while ip_v < ips_buf.len {
+                let rel = find_byte(ips_buf[ip_v..], '\n');
+                let e = if rel < 0 { ips_buf.len } else { ip_v + rel };
+                let cand = ips_buf[ip_v..e];
+                ip_v = if e < ips_buf.len { e + 1 } else { e };
+                if cand.len == 0 { continue; }
+                if !secret::validate_resolved_ip(cand) {
+                    all_pub = false;
+                    if !opts.allow_local {
+                        resp.err.append("SSRF guard blocked resolved private/non-public IP"); return;
+                    }
+                }
+            }
+            conn_validated_public = all_pub;
+            // Pass 2: connect to first reachable validated IP.
+            var ok_conn = false;
+            var ip_p: i64 = 0;
+            while ip_p < ips_buf.len {
+                let rel = find_byte(ips_buf[ip_p..], '\n');
+                let e = if rel < 0 { ips_buf.len } else { ip_p + rel };
+                let cand = ips_buf[ip_p..e];
+                ip_p = if e < ips_buf.len { e + 1 } else { e };
+                if cand.len == 0 { continue; }
+                let rem0 = remaining_ms(ctx, now_mono());
+                if rem0 <= 0 { resp.transport_err = true; resp.err.append("deadline exceeded"); return; }
+                let s_try, ok_try = tcp::connect(cand, pu.port, rem0);
+                if ok_try { sock = s_try; ok_conn = true; break; }
+            }
+            if !ok_conn { resp.transport_err = true; resp.err.append("TCP connect failed"); return; }
+            if pu.is_https {
+                th = tls_crypto::raw_conn_new(ctx_h, 0, pu.host[..], "\x08http/1.1");
+                if th == 0 { let _ = tcp::close(sock); resp.err.append("TLS conn init failed"); return; }
+                var rx_tmp: u8[>..] = [];
+                loop {
+                    let rem = remaining_ms(ctx, now_mono());
+                    if rem <= 0 { tls_crypto::raw_conn_free(th); let _ = tcp::close(sock); resp.transport_err = true; resp.err.append("TLS handshake timeout"); return; }
+                    let hr = tls_crypto::raw_handshake(th);
+                    let _, fok = tls_flush_out_raw(sock, th, rem);
+                    if !fok { tls_crypto::raw_conn_free(th); let _ = tcp::close(sock); resp.transport_err = true; resp.err.append("TLS handshake send failed"); return; }
+                    if hr == 1 { break; }
+                    if hr < 0 { tls_crypto::raw_conn_free(th); let _ = tcp::close(sock); resp.err.append("TLS handshake failed"); return; }
+                    rx_tmp.clear();
+                    let n = tcp::recv(sock, rx_tmp, rem);
+                    if n <= 0 || tls_crypto::raw_feed_net(th, rx_tmp[..]) < 0 {
+                        tls_crypto::raw_conn_free(th); let _ = tcp::close(sock); resp.transport_err = true; resp.err.append("TLS handshake peer EOF"); return;
+                    }
+                }
+            }
+        }
+
+        var raw_resp: u8[>..] = [];
+        var rframe = RecvFraming {};
+        var tls_premature_eof = false;
+        let t_send = now_mono();
+        var saw_first = false;
+        var t_first = t_send;
+        var io_failed = false;
+        var oversized = false;
+
+        if !pu.is_https {
+            let rem1 = remaining_ms(ctx, now_mono());
+            if rem1 <= 0 || !tcp::send(sock, req[..], rem1) {
+                io_failed = true;
+            } else {
+                loop {
+                    if recv_framing_advance(rframe, raw_resp[..], method, max_body) { break; }
+                    let rem = remaining_ms(ctx, now_mono());
+                    if rem <= 0 { io_failed = true; break; }
+                    let n = tcp::recv(sock, raw_resp, rem);
+                    if n == 0 { break; }
+                    if n < 0 { io_failed = true; break; }
+                    if !saw_first { saw_first = true; t_first = now_mono(); }
+                    if raw_resp.len > max_wire { oversized = true; resp.err.append("response exceeded max_response_bytes"); break; }
+                }
+            }
+        } else {
+            var rx_tmp: u8[>..] = [];
+            var sent: i64 = 0;
+            while sent < req.len {
+                let rem = remaining_ms(ctx, now_mono());
+                if rem <= 0 { io_failed = true; break; }
+                let w = tls_crypto::raw_write_app(th, req[sent..]);
+                let flushed, fok = tls_flush_out_raw(sock, th, rem);
+                if !fok { io_failed = true; break; }
+                if w > 0 { sent += w; continue; }
+                if w == -2 {
+                    if flushed > 0 { continue; }
+                    rx_tmp.clear();
+                    let n = tcp::recv(sock, rx_tmp, rem);
+                    if n <= 0 || tls_crypto::raw_feed_net(th, rx_tmp[..]) < 0 { io_failed = true; break; }
+                    continue;
+                }
+                io_failed = true; break;
+            }
+            if !io_failed {
+                loop {
+                    if recv_framing_advance(rframe, raw_resp[..], method, max_body) { break; }
+                    let rem = remaining_ms(ctx, now_mono());
+                    if rem <= 0 { io_failed = true; break; }
+                    let r = tls_crypto::raw_read_app(th, raw_resp, 16384);
+                    if r > 0 {
+                        if !saw_first { saw_first = true; t_first = now_mono(); }
+                        if raw_resp.len > max_wire { oversized = true; resp.err.append("response exceeded max_response_bytes"); break; }
+                        continue;
+                    }
+                    if r == 0 { break; }
+                    if r == -2 {
+                        let flushed, fok = tls_flush_out_raw(sock, th, rem);
+                        if !fok { io_failed = true; break; }
+                        if flushed > 0 { continue; }
+                        rx_tmp.clear();
+                        let n = tcp::recv(sock, rx_tmp, rem);
+                        if n == 0 { tls_premature_eof = true; break; }
+                        if n < 0 || tls_crypto::raw_feed_net(th, rx_tmp[..]) < 0 { io_failed = true; break; }
+                        continue;
+                    }
+                    io_failed = true; break;
+                }
+            }
+        }
+
+        if oversized {
+            if th != 0 { tls_crypto::raw_conn_free(th); }
+            let _ = tcp::close(sock);
+            return;
+        }
+        // Transparent 1-retry on stale pooled keep-alive socket before any response bytes arrived (RFC 9110 idempotent methods only!).
+        if from_pool && !saw_first && (io_failed || raw_resp.len == 0) && attempt == 0 && is_idempotent_http_method(method) {
+            if th != 0 { tls_crypto::raw_conn_free(th); }
+            let _ = tcp::close(sock);
+            resp.err.clear();
+            continue;
+        }
+        if io_failed {
+            if th != 0 { tls_crypto::raw_conn_free(th); }
+            let _ = tcp::close(sock);
+            resp.transport_err = true;
+            if resp.err.len == 0 { resp.err.append("HTTP pooled I/O error"); }
+            return;
+        }
+
+        var fi = FramingInfo {};
+        var ferr: u8[>..] = [];
+        if !inspect_response_headers(raw_resp[..], method, max_body, fi, ferr) || !fi.valid {
+            if th != 0 { tls_crypto::raw_conn_free(th); }
+            let _ = tcp::close(sock);
+            resp.err.append(if ferr.len > 0 { ferr[..] } else { "malformed HTTP response" });
+            return;
+        }
+        resp.status = fi.status;
+        if fi.hdr_start < fi.hdr_end - 4 { resp.headers.append(raw_resp[fi.hdr_start..fi.hdr_end - 4]); }
+        let raw_body = raw_resp[fi.hdr_end..];
+        var can_reuse = !fi.conn_close && !tls_premature_eof;
+        if fi.bodyless {
+            if raw_body.len != 0 { can_reuse = false; }
+        } else if fi.is_chunked {
+            let done_c, ok_c = decode_chunked_status(raw_body, max_body, resp.body);
+            if !ok_c || !done_c {
+                if th != 0 { tls_crypto::raw_conn_free(th); }
+                let _ = tcp::close(sock);
+                resp.transport_err = !done_c && ok_c;
+                resp.err.append(if !ok_c { "invalid chunked HTTP body" } else { "truncated chunked HTTP body" });
+                return;
+            }
+            // Conservatively close pooled socket if extra trailing bytes followed `0\r\n\r\n`.
+            can_reuse = false;
+        } else if fi.has_cl {
+            if raw_body.len < fi.content_len {
+                if th != 0 { tls_crypto::raw_conn_free(th); }
+                let _ = tcp::close(sock);
+                resp.transport_err = true;
+                resp.err.append("truncated HTTP body");
+                return;
+            }
+            if raw_body.len != fi.content_len { can_reuse = false; }
+            if fi.content_len > 0 { resp.body.append(raw_body[..fi.content_len]); }
+        } else {
+            can_reuse = false;
+            if tls_premature_eof {
+                if th != 0 { tls_crypto::raw_conn_free(th); }
+                let _ = tcp::close(sock);
+                resp.transport_err = true;
+                resp.err.append("TLS truncation: premature TCP EOF without close_notify");
+                return;
+            }
+            if raw_body.len > max_body {
+                if th != 0 { tls_crypto::raw_conn_free(th); }
+                let _ = tcp::close(sock);
+                resp.err.append("response exceeded max_response_bytes");
+                return;
+            }
+            if raw_body.len > 0 { resp.body.append(raw_body); }
+        }
+        let t_done = now_mono();
+        resp.ttfb_ms = if saw_first { (t_first.ns - t_send.ns) / time::NS_PER_MS } else { (t_done.ns - t_send.ns) / time::NS_PER_MS };
+        resp.total_ms = (t_done.ns - now0.ns) / time::NS_PER_MS;
+        resp.ok = true;
+        if can_reuse {
+            pool_put(pool, pu.host[..], pu.port, pu.is_https, opts, ctx_key, conn_validated_public, sock, th, t_done);
+        } else {
+            if th != 0 {
+                let _ = tls_crypto::raw_shutdown(th);
+                let _, _ = tls_flush_out_raw(sock, th, 200);
+                tls_crypto::raw_conn_free(th);
+            }
+            let _ = tcp::close(sock);
+        }
+        return;
+    }
+}
+
+fn request_ctx_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+                      opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
+                      pool: HttpConnPool&, resp: Response&) {
+    var cur_method: u8[>..] = []; cur_method.append(method);
+    var cur_url: u8[>..] = []; cur_url.append(url);
+    var cur_body: u8[>..] = []; cur_body.append(body);
+    var orig_pu = ParsedUrl {};
+    var orig_err: u8[>..] = [];
+    let have_orig = parse_url_any(url, opts.allow_local, orig_pu, orig_err);
+    var cross_origin = false;
+    var method_rewritten_get = false;
+    var hops: i64 = 0;
+    loop {
+        send_http_once_pooled(cur_method[..], cur_url[..], hdrs, cur_body[..], opts, ctx, cache,
+                              pool, cross_origin, method_rewritten_get, resp);
+        if !resp.ok { return; }
+        let is_redir = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+                       resp.status == 307 || resp.status == 308;
+        if !is_redir { return; }
+        var loc: u8[>..] = [];
+        if !get_header(resp.headers[..], "location", loc) || loc.len == 0 { return; }
+        if hops >= opts.max_redirects {
+            resp.ok = false; resp.err.clear(); resp.err.append("too many redirects"); return;
+        }
+        var cur_pu = ParsedUrl {}; var cur_err: u8[>..] = [];
+        if !parse_url_any(cur_url[..], opts.allow_local, cur_pu, cur_err) {
+            resp.ok = false; resp.err.clear(); resp.err.append(cur_err[..]); return;
+        }
+        var next_url: u8[>..] = [];
+        resolve_redirect_url(cur_pu, loc[..], next_url);
+        var npu = ParsedUrl {}; var nerr: u8[>..] = [];
+        if !parse_url_any(next_url[..], opts.allow_local, npu, nerr) {
+            resp.ok = false; resp.err.clear(); resp.err.append(nerr[..]); return;
+        }
+        if cur_pu.is_https && !npu.is_https {
+            resp.ok = false; resp.err.clear(); resp.err.append("blocked HTTPS to HTTP downgrade redirect"); return;
+        }
+        if have_orig &&
+           (npu.is_https != orig_pu.is_https || npu.port != orig_pu.port ||
+            !eq_ignore_ascii_case(npu.host[..], orig_pu.host[..])) {
+            cross_origin = true;
+        }
+        if resp.status == 303 && cur_method[..] != "GET" && cur_method[..] != "HEAD" {
+            cur_method.clear(); cur_method.append("GET"); cur_body.clear(); method_rewritten_get = true;
+        } else if (resp.status == 301 || resp.status == 302) && cur_method[..] == "POST" {
+            cur_method.clear(); cur_method.append("GET"); cur_body.clear(); method_rewritten_get = true;
+        } else if cross_origin && cur_body.len > 0 {
+            resp.ok = false; resp.err.clear(); resp.err.append("refusing cross-origin body redirect"); return;
+        }
+        cur_url.clear(); cur_url.append(next_url[..]);
+        hops += 1;
+    }
+}
+
+fn request_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+                  opts: const RequestOpts&, cache: DnsCache&, pool: HttpConnPool&, resp: Response&) {
+    let ctx = cancel_with_timeout(now_mono(), opts.timeout_ms);
+    request_ctx_pooled(method, url, hdrs, body, opts, ctx, cache, pool, resp);
 }

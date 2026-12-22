@@ -626,7 +626,7 @@ fn supports_exact_bfs_64(ctx: const gpu::DeviceContext&) -> bool {
 // on iGPUs / Vulkan devices without 64-bit atomics!
 fn run_exact_bfs_adaptive(ctx: const gpu::DeviceContext&, k64: const gpu::Kernel&, k32: const gpu::Kernel&,
                           has_k64: bool, init_keys_u64: const u64[:], init_keys_u32: const u32[:],
-                          cfg: BfsConfig, rep: BfsReport&) {
+                          cfg: GpuBfsCfg, rep: GpuBfsReport&) {
     if has_k64 && supports_exact_bfs_64(ctx) && init_keys_u64.len > 0 {
         run_exact_bfs(ctx, k64, init_keys_u64, cfg, rep);
     } else {
