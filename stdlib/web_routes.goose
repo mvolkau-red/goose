@@ -612,7 +612,7 @@ fn emit_router() {
     emit(dcode[..]);
     emit("}\n");
     emit(str("export fn goose_web_route_count() -> i64 { return ", rcount, "; }\n"));
-    // Stage 45B (`CP-146`): Zero-runtime-cost comptime OpenAPI 3.1 JSON descriptor for all `@web::route` paths!
+    // Stage 45B (`CP-146`): Zero-runtime-cost comptime OpenAPI 3.1 JSON descriptor for all `#web::get`/`#web::post`/`#web::sse` paths!
     // Flattens `rspecs` via iteration (variable-size structs) so multi-method routes group cleanly under one path key.
     var oa_arena: u8[>..] = [];
     var oa_po: i64[>..] = [];
