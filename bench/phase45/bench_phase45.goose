@@ -3,7 +3,7 @@
 //   2. 45A `egraph` dirty-worklist + `saturate_step_par` (`PROVE=false` 0-tax vs `PROVE=true` `ProofForest`)
 //   3. 45B `HttpConnPool` keep-alive vs fresh `Connection: close` (200 loopback GETs) + `s3::get_ranges_par` (16x16KiB)
 //   4. 45B `0x474B` Wire `OP_CRDT_SYNC` + Stateless `NatsRelay` & `MqttRelay` WAL-backed throughput
-import std, sim, time, binary, tcp, http_client, s3, ilp, egraph, gpu, gpu_hybrid;
+import std, sim, time, binary, csr, tcp, http_client, s3, ilp, egraph, gpu, gpu_hybrid;
 import storage_sim, gfork_core, gfork_kv, gfork_crdt;
 import gfork_cluster.gfork_wire, gfork_cluster.gfork_stream;
 import lakehouse_relays from "../../packages/gfork_bridge";
@@ -293,25 +293,31 @@ fn bench_3_http_pool_and_s3_par() {
     defer s3::client_close(cli);
     var ranges: s3::ByteRange[>..] = [];
     for i in 0..n_ranges { ranges.push(s3::ByteRange { off: i * 16384, len: 16384 }); }
-    var ob1: u8[>..] = []; var oo1: i64[>..] = []; var ol1: i64[>..] = [];
+    var ob1 = csr::CsrBytes {};
     let t_s1_0 = clock_ns();
-    assert(s3::get_ranges_par(cli, "obj.bin", ranges[..], ob1, oo1, ol1, 1));
+    assert(s3::get_ranges_par(cli, "obj.bin", ranges[..], ob1, 1));
     let t_s1_us = (clock_ns() - t_s1_0) / 1000;
     s3::client_close(cli);
 
-    s3::client_init(cli, s3::S3Config {
+    var rpool = s3::S3RangePool {};
+    let pcfg = s3::S3Config {
         endpoint: ep[..], region: "us-east-1", bucket: "bkt",
         access_key: "AK", secret_key: "SK", allow_local: true, timeout_ms: 2000,
-    });
-    var ob4: u8[>..] = []; var oo4: i64[>..] = []; var ol4: i64[>..] = [];
+    };
+    s3::s3_range_pool_open(rpool, pcfg, 4);
+    defer s3::s3_range_pool_close(rpool);
+    var ob4 = csr::CsrBytes {};
+    // Warm up the 4 persistent keep-alive connections once, then measure warm parallel fetch!
+    assert(s3::s3_range_pool_get(rpool, "obj.bin", ranges[..], ob4));
     let t_s4_0 = clock_ns();
-    assert(s3::get_ranges_par(cli, "obj.bin", ranges[..], ob4, oo4, ol4, 4));
+    assert(s3::s3_range_pool_get(rpool, "obj.bin", ranges[..], ob4));
     let t_s4_us = (clock_ns() - t_s4_0) / 1000;
-    assert(ob1.len == n_ranges * 16384 && ob1[..] == ob4[..]);
+    assert(ob1.data.len == n_ranges * 16384 && ob1.data[..] == ob4.data[..]);
+    s3::s3_range_pool_close(rpool);
     let _ = thread_wait(stid);
     print("BENCH_45B_HTTP_POOL_200: fresh_us=", t_fresh_us, " pool_us=", t_pool_us,
           " hits=", pool.hits, " speedup_x100=", (t_fresh_us * 100) / max(1, t_pool_us));
-    print("BENCH_45B_S3_RANGES_16x16K: seq1w_us=", t_s1_us, " par4w_us=", t_s4_us, " bytes=", ob4.len);
+    print("BENCH_45B_S3_RANGES_16x16K: seq1w_us=", t_s1_us, " par4w_pool_us=", t_s4_us, " bytes=", ob4.data.len);
 }
 
 fn bench_4_wire_crdt_and_relays() {

@@ -715,7 +715,7 @@ fn test_vsr_learner_and_router(s: test::Suite&) {
         assert(bok && blsn > last_big_lsn);
         last_big_lsn = blsn;
     }
-    assert(p_core.wal_archive.len > gfork_wire::MAX_WIRE_VAL);
+    assert(p_core.wal_archive.len > gfork_wire::WAL_TAIL_MAX_CHUNK);
     var chunks: i64 = 0;
     var pag_ok = true;
     while tcp_lr.applied_lsn < last_big_lsn && chunks < 8 {

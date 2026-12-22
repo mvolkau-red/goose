@@ -7,7 +7,7 @@
 //   6. Yjs/Loro opaque-update room relay over `gfork_stream` + S3 snapshot compaction
 namespace gfork_relays;
 
-import std, sim, binary, parquet, gfork_columns, gfork_core, gfork_stream, gfork_search;
+import std, sim, binary, csr, parquet, gfork_columns, gfork_core, gfork_stream, gfork_search;
 
 // ============================================================================
 // 1. Zero-Avro Open Lakehouse: Hive-Partitioned S3 Parquet + Delta NDJSON `_delta_log/`
@@ -103,24 +103,177 @@ fn append_json_escaped(out: u8[>..]&, s: const u8[:]) {
     }
 }
 
-fn extract_json_path_field(line: const u8[:], out: u8[>..]&) -> bool {
+pure fn hex_nib(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return b - '0'; }
+    if b >= 'a' && b <= 'f' { return 10 + (b - 'a'); }
+    if b >= 'A' && b <= 'F' { return 10 + (b - 'A'); }
+    return -1;
+}
+
+pure fn is_json_ws(b: u8) -> bool = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+
+fn skip_json_ws(s: const u8[:], pos: i64&) {
+    while pos < s.len && is_json_ws(s[pos]) { pos += 1; }
+}
+
+// Decodes a JSON string starting at `pos` (opening `"`) into `out`, tolerating `\uXXXX`
+// (UTF-8 encoded BMP + surrogate pairs) and standard escapes for Spark/DuckDB/Polars/delta-rs interop.
+fn decode_json_string(s: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
     out.clear();
-    let pk = find(line, "\"path\":\"");
-    if pk < 0 { return false; }
-    var i = pk + 8;
-    while i < line.len {
-        let c = line[i];
-        if c == '"' { return out.len > 0; }
+    if pos >= s.len || s[pos] != '"' { return false; }
+    var i = pos + 1;
+    while i < s.len {
+        let c = s[i];
+        if c == '"' { pos = i + 1; return true; }
         if c == '\\' {
-            if i + 1 >= line.len { return false; }
-            let n = line[i + 1];
+            if i + 1 >= s.len { return false; }
+            let n = s[i + 1];
             if n == '"' || n == '\\' || n == '/' { out.push(n); i += 2; continue; }
+            if n == 'n' { out.push('\n'); i += 2; continue; }
+            if n == 'r' { out.push('\r'); i += 2; continue; }
+            if n == 't' { out.push('\t'); i += 2; continue; }
+            if n == 'b' { out.push(8); i += 2; continue; }
+            if n == 'f' { out.push(12); i += 2; continue; }
+            if n == 'u' {
+                if i + 6 > s.len { return false; }
+                let h0 = hex_nib(s[i + 2]); let h1 = hex_nib(s[i + 3]);
+                let h2 = hex_nib(s[i + 4]); let h3 = hex_nib(s[i + 5]);
+                if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 { return false; }
+                var cp: u32 = ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3) as! u32;
+                i += 6;
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if i + 6 > s.len || s[i] != '\\' || s[i + 1] != 'u' { return false; }
+                    let l0 = hex_nib(s[i + 2]); let l1 = hex_nib(s[i + 3]);
+                    let l2 = hex_nib(s[i + 4]); let l3 = hex_nib(s[i + 5]);
+                    if l0 < 0 || l1 < 0 || l2 < 0 || l3 < 0 { return false; }
+                    let lo: u32 = ((l0 << 12) | (l1 << 8) | (l2 << 4) | l3) as! u32;
+                    if lo < 0xDC00 || lo > 0xDFFF { return false; }
+                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    i += 6;
+                } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                    return false;
+                }
+                if cp < 0x80 {
+                    out.push(cp as! u8);
+                } else if cp < 0x800 {
+                    out.push((0xC0 | (cp >> 6)) as! u8);
+                    out.push((0x80 | (cp & 0x3F)) as! u8);
+                } else if cp < 0x10000 {
+                    out.push((0xE0 | (cp >> 12)) as! u8);
+                    out.push((0x80 | ((cp >> 6) & 0x3F)) as! u8);
+                    out.push((0x80 | (cp & 0x3F)) as! u8);
+                } else {
+                    out.push((0xF0 | (cp >> 18)) as! u8);
+                    out.push((0x80 | ((cp >> 12) & 0x3F)) as! u8);
+                    out.push((0x80 | ((cp >> 6) & 0x3F)) as! u8);
+                    out.push((0x80 | (cp & 0x3F)) as! u8);
+                }
+                continue;
+            }
             return false;
         }
+        if c < 32 { return false; }
         out.push(c);
         i += 1;
     }
     return false;
+}
+
+// Parses whitespace-tolerant Delta NDJSON action header: `{ "add" : { ...` or `{ "remove" : { ...`.
+// Returns `1` for `add`, `2` for `remove`, `0` otherwise, advancing `body_pos` past the action `{`.
+fn delta_line_action(line: const u8[:], body_pos: i64&) -> i64 {
+    var p: i64 = 0;
+    skip_json_ws(line, p);
+    if p >= line.len || line[p] != '{' { return 0; }
+    p += 1;
+    skip_json_ws(line, p);
+    var key: u8[>..] = [];
+    if !decode_json_string(line, p, key) { return 0; }
+    let kind: i64 = if key[..] == "add" { 1 } else if key[..] == "remove" { 2 } else { 0 };
+    if kind == 0 { return 0; }
+    skip_json_ws(line, p);
+    if p >= line.len || line[p] != ':' { return 0; }
+    p += 1;
+    skip_json_ws(line, p);
+    if p >= line.len || line[p] != '{' { return 0; }
+    body_pos = p;
+    return kind;
+}
+
+// Extracts top-level `"path" : "..."` string from a Delta action object starting at `start_pos`
+// (tolerating arbitrary JSON whitespace and `\uXXXX` escapes).
+fn extract_json_path_field(line: const u8[:], out: u8[>..]&, start_pos: i64 = 0) -> bool {
+    out.clear();
+    let target_depth: i64 = if start_pos < line.len && line[start_pos] == '{' { 1 } else { 0 };
+    var i = start_pos;
+    var depth: i64 = 0;
+    var kbuf: u8[>..] = [];
+    while i < line.len {
+        let c = line[i];
+        if c == '{' { depth += 1; i += 1; continue; }
+        if c == '}' {
+            depth -= 1;
+            i += 1;
+            if depth < target_depth { break; }
+            continue;
+        }
+        if c == '"' {
+            if !decode_json_string(line, i, kbuf) { return false; }
+            var j = i;
+            skip_json_ws(line, j);
+            if j < line.len && line[j] == ':' {
+                j += 1;
+                skip_json_ws(line, j);
+                if kbuf[..] == "path" && depth == target_depth {
+                    return decode_json_string(line, j, out) && out.len > 0;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Optional Delta `_delta_log/_last_checkpoint` JSON reader (`{"version": N, ...}`).
+// Matches strictly top-level `"version"` (`depth == 1`) with JSON delimiter check after digits.
+fn delta_read_last_checkpoint<C>(store: C&, table_prefix: const u8[:]) -> i64, bool {
+    if !is_safe_opt_prefix(table_prefix) { return 0, false; }
+    var pfx = table_prefix;
+    while pfx.len > 0 && pfx[pfx.len - 1] == '/' { pfx = pfx[..pfx.len - 1]; }
+    var ck_key: u8[>..] = [];
+    if pfx.len > 0 { format(ck_key, pfx, "/"); }
+    ck_key.append("_delta_log/_last_checkpoint");
+    var raw: u8[>..] = [];
+    var etag_ig: u8[>..] = [];
+    if !::obj_get(store, ck_key[..], raw, etag_ig) || raw.len == 0 { return 0, false; }
+    var i: i64 = 0;
+    var depth: i64 = 0;
+    var kbuf: u8[>..] = [];
+    while i < raw.len {
+        let c = raw[i];
+        if c == '{' { depth += 1; i += 1; continue; }
+        if c == '}' { depth -= 1; i += 1; continue; }
+        if c == '"' {
+            if !decode_json_string(raw[..], i, kbuf) { return 0, false; }
+            skip_json_ws(raw[..], i);
+            if i < raw.len && raw[i] == ':' {
+                i += 1;
+                skip_json_ws(raw[..], i);
+                if kbuf[..] == "version" && depth == 1 {
+                    let st = i;
+                    while i < raw.len && raw[i] >= '0' && raw[i] <= '9' { i += 1; }
+                    if i == st { return 0, false; }
+                    if i < raw.len && !is_json_ws(raw[i]) && raw[i] != ',' && raw[i] != '}' { return 0, false; }
+                    let v, ok = parse_int(raw[st..i]);
+                    return if ok && v >= 0 { v } else { 0 }, ok && v >= 0;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return 0, false;
 }
 
 // Atomic 0-Avro Delta Lake NDJSON commit (`If-None-Match: *` on `_delta_log/%020d.json`!).
@@ -159,69 +312,64 @@ fn delta_commit_remove<C>(store: C&, table_prefix: const u8[:], version: i64, re
     return ::obj_put_if_absent(store, lkey[..], ndjson[..], etag) == 0;
 }
 
-// Replays `_delta_log/00000000000000000000.json ..` until first missing version and returns active Parquet paths!
-// shortcut: replays up to 4096 contiguous log versions stopping on first missing object (no checkpoint compaction yet).
-fn delta_list_active_files<C>(store: C&, table_prefix: const u8[:],
-                              paths_buf_out: u8[>..]&, path_offs_out: i64[>..]&, path_lens_out: i64[>..]&) -> i64 {
-    paths_buf_out.clear();
-    path_offs_out.clear();
-    path_lens_out.clear();
+// Replays `_delta_log/00000000000000000000.json ..` (also probing optional `_last_checkpoint`
+// when version 0 was pruned) until first missing version and returns active Parquet paths in `out: csr::CsrBytes&`!
+fn delta_list_active_files<C>(store: C&, table_prefix: const u8[:], out: csr::CsrBytes&) -> i64 {
+    csr::csr_clear(out);
     if !is_safe_opt_prefix(table_prefix) { return 0; }
-    var active_buf: u8[>..] = [];
-    var active_offs: i64[>..] = [];
-    var active_lens: i64[>..] = [];
+    var active = csr::CsrBytes {};
     var active_live: bool[>..] = [];
     var lkey: u8[>..] = [];
     var raw: u8[>..] = [];
     var dec_path: u8[>..] = [];
     var ver: i64 = 0;
-    while ver < 4096 {
-        delta_log_key(table_prefix, ver, lkey);
-        raw.clear();
-        var etag_ig: u8[>..] = [];
-        if !::obj_get(store, lkey[..], raw, etag_ig) { break; }
+    // Probe `_last_checkpoint` if version 0 JSON log was pruned by an external writer (Spark/DuckDB/delta-rs).
+    delta_log_key(table_prefix, 0, lkey);
+    var etag0: u8[>..] = [];
+    let have_v0 = ::obj_get(store, lkey[..], raw, etag0);
+    if !have_v0 {
+        let ck_ver, has_ck = delta_read_last_checkpoint(store, table_prefix);
+        if has_ck && ck_ver > 0 { ver = ck_ver; }
+    }
+    var read_any = false;
+    let ver_end = ver + 4096;
+    while ver < ver_end {
+        if !(ver == 0 && have_v0) {
+            delta_log_key(table_prefix, ver, lkey);
+            raw.clear();
+            var etag_ig: u8[>..] = [];
+            if !::obj_get(store, lkey[..], raw, etag_ig) { break; }
+        }
+        read_any = true;
         var p: i64 = 0;
         while p < raw.len {
             let nl = find_byte(raw[p..], '\n');
             let e = if nl < 0 { raw.len } else { p + nl };
-            var line = raw[p..e];
+            let line = raw[p..e];
             p = if nl < 0 { raw.len } else { e + 1 };
-            while line.len > 0 && (line[0] == ' ' || line[0] == '\t') { line = line[1..]; }
-            let is_add = starts_with(line, "{\"add\":");
-            let is_rem = !is_add && starts_with(line, "{\"remove\":");
-            if !is_add && !is_rem { continue; }
-            if !extract_json_path_field(line, dec_path) || !is_safe_rel_path(dec_path[..]) { continue; }
+            var body_pos: i64 = 0;
+            let act = delta_line_action(line, body_pos);
+            if act == 0 { continue; }
+            if !extract_json_path_field(line, dec_path, body_pos) || !is_safe_rel_path(dec_path[..]) { continue; }
             let fpath = dec_path[..];
-            if is_add {
-                var found_idx: i64 = -1;
-                for i in 0..active_offs.len {
-                    if active_buf[active_offs[i]..active_offs[i] + active_lens[i]] == fpath {
-                        found_idx = i; break;
-                    }
-                }
+            let found_idx = csr::csr_find(active, fpath);
+            if act == 1 {
                 if found_idx >= 0 {
                     active_live[found_idx] = true;
                 } else {
-                    active_offs.push(active_buf.len);
-                    active_lens.push(fpath.len);
-                    active_buf.append(fpath);
+                    let _ = csr::csr_push(active, fpath);
                     active_live.push(true);
                 }
-            } else {
-                for i in 0..active_offs.len {
-                    if active_buf[active_offs[i]..active_offs[i] + active_lens[i]] == fpath {
-                        active_live[i] = false;
-                    }
-                }
+            } else if found_idx >= 0 {
+                active_live[found_idx] = false;
             }
         }
         ver += 1;
     }
-    for i in 0..active_offs.len {
+    if !read_any { return 0; }
+    for i in 0..csr::csr_len(active) {
         if !active_live[i] { continue; }
-        path_offs_out.push(paths_buf_out.len);
-        path_lens_out.push(active_lens[i]);
-        paths_buf_out.append(active_buf[active_offs[i]..active_offs[i] + active_lens[i]]);
+        let _ = csr::csr_push(out, csr::csr_get(active, i));
     }
     return ver;
 }

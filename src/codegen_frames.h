@@ -341,8 +341,33 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         for (auto &n : sf->notes) if (n.name == "verify_only") return true;
         return false;
     };
-    for (auto sp : ast.fnspecs)
-        if (sp->live && sp->body && !is_verify_only(sp->sf)) livespecs.push_back(sp);
+    unordered_set<FnSpec *> live_seen;
+    bool any_vo = false;
+    for (auto sp : ast.fnspecs) {
+        if (!sp->live || !sp->body) continue;
+        if (is_verify_only(sp->sf)) { any_vo = true; continue; }
+        if (live_seen.insert(sp).second) livespecs.push_back(sp);
+    }
+    // Keep any `@verify_only` spec transitively called from runtime code (including global
+    // initializers & `format` hooks), while stripping uncalled proof-only harnesses (0 B emitted!).
+    if (any_vo) {
+        auto add_sp = [&](FnSpec *cal) {
+            if (cal && cal->live && cal->body && live_seen.insert(cal).second)
+                livespecs.push_back(cal);
+        };
+        auto scan_vo = [&](auto &&self, Node *n) -> void {
+            if (!n) return;
+            if (auto c = Is<Call>(n)) {
+                add_sp(c->spec);
+                for (auto d : c->dispatch) add_sp(d);
+                for (auto &fs : c->fmtspecs) add_sp(fs.second);
+            }
+            RunChildren(n, [&](Node *ch) { self(self, ch); });
+        };
+        ast.ForEachRootTree([&](Node *n) { scan_vo(scan_vo, n); });
+        for (size_t li = 0; li < livespecs.size(); li++)
+            scan_vo(scan_vo, livespecs[li]->body);
+    }
     // Names: suffix whenever the goose name maps to more than one live
     // spec (overloads or multiple specializations).
     map<string_view, int> namecount;

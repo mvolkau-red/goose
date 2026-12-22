@@ -1450,6 +1450,388 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
     return rc;
 }
 
+struct ComptimeModHeader {
+    string ns;
+    vector<string> root_syms;    // `fn/struct/enum/const/let/var/type ::<sym>` or `<other_ns>::<sym>`
+    vector<string> direct_imps;  // direct `import` leaf names (for umbrella re-export retention)
+};
+
+// Shared lexical helpers for `ScopeComptimeImports`: skips whitespace, `//`, nested `/* */`.
+inline void CtSkipWsComment(string_view s, size_t &i) {
+    size_t n = s.size();
+    while (i < n) {
+        if (isspace((unsigned char)s[i])) { i++; continue; }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+            i += 2; while (i < n && s[i] != '\n') i++; continue;
+        }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2; int d = 1;
+            while (i + 1 < n && d > 0) {
+                if (s[i] == '/' && s[i + 1] == '*') { d++; i += 2; }
+                else if (s[i] == '*' && s[i + 1] == '/') { d--; i += 2; }
+                else i++;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+// Skips `"""..."""` raw strings (no backslash escapes), `'...'`, and `"..."` (optionally scanning
+// `${...}` interpolation holes for identifiers via `on_hole`).
+inline void CtSkipString(string_view s, size_t &i,
+                         const function<void(string_view)> &on_hole = nullptr) {
+    size_t n = s.size();
+    if (i + 2 < n && s[i] == '"' && s[i + 1] == '"' && s[i + 2] == '"') {
+        i += 3;
+        while (i + 2 < n && !(s[i] == '"' && s[i + 1] == '"' && s[i + 2] == '"')) i++;
+        i = (i + 2 < n) ? i + 3 : n;
+        return;
+    }
+    char q = s[i++];
+    while (i < n && s[i] != q) {
+        if (s[i] == '\\' && i + 1 < n) { i += 2; continue; }
+        if (q == '"' && i + 1 < n && s[i] == '$' && s[i + 1] == '{') {
+            i += 2;
+            size_t hst = i;
+            int depth = 1;
+            while (i < n && depth > 0) {
+                if (s[i] == '"' || s[i] == '\'') { CtSkipString(s, i, nullptr); continue; }
+                if (s[i] == '/' && i + 1 < n && (s[i + 1] == '/' || s[i + 1] == '*')) {
+                    CtSkipWsComment(s, i);
+                    continue;
+                }
+                if (s[i] == '{') depth++;
+                else if (s[i] == '}') { if (--depth == 0) break; }
+                i++;
+            }
+            if (on_hole) on_hole(s.substr(hst, i - hst));
+            if (i < n && s[i] == '}') i++;
+            continue;
+        }
+        i++;
+    }
+    if (i < n) i++;
+}
+
+inline ComptimeModHeader ParseComptimeModHeader(string_view src) {
+    ComptimeModHeader mh;
+    size_t i = 0, n = src.size();
+    auto read_id = [&]() -> string_view {
+        size_t st = i;
+        while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
+        return src.substr(st, i - st);
+    };
+    int paren = 0;
+    while (i < n) {
+        CtSkipWsComment(src, i);
+        if (i >= n) break;
+        if (src[i] == '"' || src[i] == '\'') { CtSkipString(src, i); continue; }
+        if (src[i] == '(' || src[i] == '[') { paren++; i++; continue; }
+        if (src[i] == ')' || src[i] == ']') { if (paren > 0) paren--; i++; continue; }
+        if (isalpha((unsigned char)src[i]) || src[i] == '_') {
+            string_view kw = read_id();
+            if (paren != 0) continue;
+            if (kw == "namespace" && mh.ns.empty()) {
+                CtSkipWsComment(src, i);
+                string_view nm = read_id();
+                CtSkipWsComment(src, i);
+                if (!nm.empty() && i < n && src[i] == ';') mh.ns.assign(nm);
+            } else if (kw == "import") {
+                // Collect direct imported module leaf names (handles `import a, b.c;` and `from`).
+                while (i < n) {
+                    CtSkipWsComment(src, i);
+                    if (i < n && src[i] == '.') i++;
+                    string_view leaf;
+                    while (i < n) {
+                        string_view seg = read_id();
+                        if (!seg.empty()) leaf = seg;
+                        if (i < n && src[i] == '.') { i++; continue; }
+                        break;
+                    }
+                    if (!leaf.empty() && leaf != "std" && leaf != "comptime")
+                        mh.direct_imps.emplace_back(leaf);
+                    CtSkipWsComment(src, i);
+                    if (i < n && src[i] == ',') { i++; continue; }
+                    while (i < n && src[i] != ';' && src[i] != '\n') {
+                        if (src[i] == '"' || src[i] == '\'') CtSkipString(src, i);
+                        else i++;
+                    }
+                    if (i < n && src[i] == ';') i++;
+                    break;
+                }
+            } else if (kw == "fn" || kw == "struct" || kw == "enum" ||
+                       kw == "const" || kw == "let" || kw == "var" || kw == "type") {
+                CtSkipWsComment(src, i);
+                if (i + 1 < n && src[i] == ':' && src[i + 1] == ':') {
+                    i += 2;
+                    CtSkipWsComment(src, i);
+                    string_view sym = read_id();
+                    if (!sym.empty()) mh.root_syms.emplace_back(sym);
+                } else {
+                    string_view first = read_id();
+                    CtSkipWsComment(src, i);
+                    if (!first.empty() && i + 1 < n && src[i] == ':' && src[i + 1] == ':') {
+                        i += 2;
+                        CtSkipWsComment(src, i);
+                        string_view sym = read_id();
+                        CtSkipWsComment(src, i);
+                        bool is_val_decl = (kw == "const" || kw == "let" || kw == "var" || kw == "type");
+                        // Exclude `-> const ns::Type&` return types: only record cross-ns `const/let/var/type` when followed by `:` or `=`.
+                        if (!sym.empty() && (!is_val_decl || (i < n && (src[i] == '=' || src[i] == ':'))))
+                            mh.root_syms.emplace_back(first);
+                    }
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+    return mh;
+}
+
+// Scopes `#run` / `#check #run` imports to modules transitively needed by `call` + `declared`
+// (`CP-155`): drops unrelated namespaced host imports (such as `tcp`, `tls_crypto`, `s3`) so
+// mixed-network files can run `#insert #run law::emit_proofs()` without pulling native packages
+// into TinyCC or invalidating CAS keys on unrelated runtime edits.
+inline string ScopeComptimeImports(const string &all_imports, const string &call,
+                                   const string &declared, const string &dir,
+                                   const string &origin,
+                                   const vector<string> &stdlibdirs, const string &exedir,
+                                   const Ast *outer,
+                                   unordered_map<string, ComptimeModHeader> *hdr_cache = nullptr) {
+    if (all_imports.empty()) return all_imports;
+    unordered_set<string> used_idents;
+    function<void(string_view)> collect_idents = [&](string_view s) {
+        size_t i = 0, n = s.size();
+        while (i < n) {
+            CtSkipWsComment(s, i);
+            if (i >= n) break;
+            if (s[i] == '"' || s[i] == '\'') { CtSkipString(s, i, collect_idents); continue; }
+            if (isalpha((unsigned char)s[i]) || s[i] == '_') {
+                size_t st = i;
+                while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+                used_idents.emplace(s.substr(st, i - st));
+                continue;
+            }
+            i++;
+        }
+    };
+    collect_idents(call);
+    collect_idents(declared);
+    if (outer) {
+        for (auto &al : outer->nsaliases) {
+            if (used_idents.count(string(al.name))) used_idents.emplace(al.target);
+        }
+    }
+
+    const string norm_origin = origin.empty() ? string() : ForwardSlashes(AbsolutePath(origin));
+
+    auto locate_mod_file = [&](string_view mod_spec, string_view from_src, string_view leaf,
+                               bool &is_std) -> string {
+        is_std = false;
+        string rel(mod_spec);
+        bool is_rel = !rel.empty() && rel[0] == '.';
+        if (is_rel) rel.erase(0, 1);
+        for (char &c : rel) if (c == '.') c = '/';
+        if (!from_src.empty()) {
+            filesystem::path fp(from_src);
+            string base = fp.is_absolute() ? fp.generic_string() : cat(dir, from_src);
+            if (!base.empty() && base.back() != '/' && base.back() != '\\') base += '/';
+            for (auto &cand : { cat(base, rel, ".goose"), cat(base, leaf, ".goose"),
+                                cat(base, "src/", leaf, ".goose") }) {
+                if (FileExists(cand)) return cand;
+            }
+            return {};
+        }
+        {
+            string cand = cat(dir, rel, ".goose");
+            if (FileExists(cand) &&
+                (is_rel || norm_origin.empty() || ForwardSlashes(AbsolutePath(cand)) != norm_origin))
+                return cand;
+        }
+        if (!is_rel) {
+            for (auto &sd : stdlibdirs) {
+                string cand = cat(sd, "/", rel, ".goose");
+                if (FileExists(cand)) { is_std = true; return cand; }
+            }
+            if (!exedir.empty()) {
+                string cand = cat(exedir, "stdlib/", rel, ".goose");
+                if (FileExists(cand)) { is_std = true; return cand; }
+            }
+            auto slash = rel.find('/');
+            string first = slash == string::npos ? rel : rel.substr(0, slash);
+            string rest = slash == string::npos ? rel : rel.substr(slash + 1);
+            if (auto *be = BlessedLookup(first)) {
+                if (auto *bi = BuiltinLookup(be->package)) {
+                    string cand = cat(BuiltinSrcDir(*bi, exedir), rest, ".goose");
+                    if (FileExists(cand)) return cand;
+                }
+                string bsrc = be->source;
+                if (bsrc.rfind("./", 0) == 0) bsrc.erase(0, 2);
+                vector<string> roots;
+                for (auto &sd : stdlibdirs) {
+                    auto p = filesystem::path(sd).lexically_normal();
+                    if (p.filename().empty()) p = p.parent_path();
+                    roots.push_back(p.parent_path().generic_string());
+                }
+                if (!exedir.empty()) {
+                    roots.push_back(exedir);
+                    roots.push_back(cat(exedir, "../"));
+                }
+                roots.push_back("");
+                for (auto &rt : roots) {
+                    string base = rt.empty() ? bsrc : cat(rt, rt.back() == '/' ? "" : "/", bsrc);
+                    string cand = cat(base, "/", rest, ".goose");
+                    if (FileExists(cand)) return cand;
+                }
+            }
+        }
+        return {};
+    };
+
+    auto get_header = [&](const string &fpath, bool is_std, ComptimeModHeader &out_mh) -> bool {
+        if (hdr_cache) {
+            if (auto it = hdr_cache->find(fpath); it != hdr_cache->end()) {
+                out_mh = it->second;
+                return true;
+            }
+        }
+        string src_buf;
+        string_view src_sv;
+        if (is_std) {
+            if (auto ce = StdlibFileCache::Instance().Get(AbsolutePath(fpath))) src_sv = *ce->bytes;
+        }
+        if (src_sv.empty()) {
+            if (!LoadFile(fpath, src_buf)) return false;
+            src_sv = src_buf;
+        }
+        out_mh = ParseComptimeModHeader(src_sv);
+        if (hdr_cache) hdr_cache->emplace(fpath, out_mh);
+        return true;
+    };
+
+    struct ParsedImp {
+        string_view line;
+        string_view body;
+        string_view from_src;
+        string_view first;
+        string_view leaf;
+        bool is_import = false;
+        bool keep = false;
+        bool parsed_hdr = false;
+        ComptimeModHeader hdr;
+    };
+    vector<ParsedImp> imps;
+    size_t pos = 0;
+    while (pos < all_imports.size()) {
+        auto nl = all_imports.find('\n', pos);
+        if (nl == string::npos) nl = all_imports.size();
+        string_view line(all_imports.data() + pos, nl - pos);
+        pos = nl < all_imports.size() ? nl + 1 : nl;
+        string_view t = line;
+        while (!t.empty() && (t.front() == ' ' || t.front() == '\t' || t.front() == '\r')) t.remove_prefix(1);
+        while (!t.empty() && (t.back() == ' ' || t.back() == '\t' || t.back() == '\r')) t.remove_suffix(1);
+        if (t.empty()) continue;
+        ParsedImp pi;
+        pi.line = line;
+        if (t.rfind("import ", 0) != 0) {
+            pi.keep = true;
+            imps.push_back(std::move(pi));
+            continue;
+        }
+        pi.is_import = true;
+        auto semi = t.find(';');
+        auto body = semi == string_view::npos ? t.substr(7) : t.substr(7, semi - 7);
+        if (auto fr = body.find(" from "); fr != string_view::npos) {
+            auto rhs = body.substr(fr + 6);
+            body = body.substr(0, fr);
+            auto q1 = rhs.find('"');
+            auto q2 = q1 != string_view::npos ? rhs.find('"', q1 + 1) : string_view::npos;
+            if (q1 != string_view::npos && q2 != string_view::npos) pi.from_src = rhs.substr(q1 + 1, q2 - q1 - 1);
+        }
+        while (!body.empty() && isspace((unsigned char)body.front())) body.remove_prefix(1);
+        while (!body.empty() && isspace((unsigned char)body.back())) body.remove_suffix(1);
+        pi.body = body;
+        auto first_dot = body.find('.');
+        pi.first = first_dot == string_view::npos ? body : body.substr(0, first_dot);
+        auto last_dot = body.rfind('.');
+        pi.leaf = last_dot == string_view::npos ? body : body.substr(last_dot + 1);
+        if (pi.leaf.empty() || pi.leaf == "std" || pi.leaf == "comptime" ||
+            used_idents.count(string(pi.leaf))) {
+            pi.keep = true;
+        }
+        imps.push_back(std::move(pi));
+    }
+
+    // Pass 1: inspect unkept imports for unnamespaced modules, matching namespace, or exact root `::` exports.
+    unordered_set<string> kept_leaves;
+    for (auto &pi : imps) {
+        if (pi.keep) {
+            if (!pi.leaf.empty()) kept_leaves.emplace(pi.leaf);
+            continue;
+        }
+        bool is_std = false;
+        string fpath = locate_mod_file(pi.body, pi.from_src, pi.leaf, is_std);
+        if (fpath.empty()) {
+            // Remote blessed package (e.g. physics/gfx/audio/ui) not referenced by call -> drop cleanly!
+            auto *be = BlessedLookup(string(pi.first));
+            if (be && be->ref != "local" && !used_idents.count(be->package) && !used_idents.count(string(pi.first)))
+                continue;
+            pi.keep = true;
+            if (!pi.leaf.empty()) kept_leaves.emplace(pi.leaf);
+            continue;
+        }
+        if (!get_header(fpath, is_std, pi.hdr)) {
+            pi.keep = true;
+            if (!pi.leaf.empty()) kept_leaves.emplace(pi.leaf);
+            continue;
+        }
+        pi.parsed_hdr = true;
+        bool need = pi.hdr.ns.empty() || used_idents.count(pi.hdr.ns);
+        if (!need) {
+            for (auto &sym : pi.hdr.root_syms) {
+                if (used_idents.count(sym)) { need = true; break; }
+            }
+        }
+        if (need) {
+            pi.keep = true;
+            kept_leaves.emplace(pi.leaf);
+            if (!pi.hdr.ns.empty()) kept_leaves.emplace(pi.hdr.ns);
+        }
+    }
+
+    // Pass 2: retain umbrella re-export modules (e.g. `import gfork_cluster;` supplying `gfork_vsr`)
+    // when a direct sub-import matches `used_idents` and is not already satisfied by another kept import,
+    // plus any `import <pkg> from ...;` whose `<pkg>` is needed by a kept `<pkg>.<sub>` sibling import!
+    for (auto &pi : imps) {
+        if (pi.keep || !pi.parsed_hdr) continue;
+        for (auto &sub : pi.hdr.direct_imps) {
+            if (used_idents.count(sub) && !kept_leaves.count(sub)) {
+                pi.keep = true;
+                kept_leaves.emplace(pi.leaf);
+                break;
+            }
+        }
+    }
+    unordered_set<string> kept_pkg_roots;
+    for (auto &pi : imps) {
+        if (pi.keep && pi.is_import && pi.body.find('.') != string_view::npos && !pi.first.empty())
+            kept_pkg_roots.emplace(pi.first);
+    }
+    for (auto &pi : imps) {
+        if (!pi.keep && pi.is_import && !pi.from_src.empty() && kept_pkg_roots.count(string(pi.first)))
+            pi.keep = true;
+    }
+
+    string out;
+    out.reserve(all_imports.size());
+    for (auto &pi : imps) {
+        if (pi.keep) Append(out, pi.line, "\n");
+    }
+    return out;
+}
+
 // The text the #run `rq` emits, called by the parser with the file's name for it in
 // `name`, which a dump may change. Throws a CompileError with what went wrong.
 string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &env) {
@@ -1462,8 +1844,12 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
             if (p.size() >= d.size() && p.compare(0, d.size(), d) == 0) return true;
         return false;
     };
+    const string scoped_imports = rq.internal
+        ? rq.imports
+        : ScopeComptimeImports(rq.imports, rq.call, inp.declared, dir, rq.origin,
+                               env.stdlibdirs, DirOf(env.exe), env.outer);
     // A value's program hands its bytes over (B_CT_BAKE) where the text's emits its text.
-    auto vtext = cat(rq.imports, "\n", inp.declared, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
+    auto vtext = cat(scoped_imports, "\n", inp.declared, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
                      rq.value ? ")" : "", ";\n}\n");
     auto &tgt = env.outer->target;
     auto fail = [&](const string &what) {
@@ -1727,16 +2113,22 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
 void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env) {
     if (items.empty()) return;
     vector<ComptimeInputs> resolved(items.size());
+    vector<string> scoped_imps(items.size());
     vector<string> cache_entries(items.size());
+    unordered_map<string, ComptimeModHeader> hdr_cache;
     map<string, vector<size_t>> all_groups;
     for (size_t i = 0; i < items.size(); i++) {
         auto &it = items[i];
         auto dir = DirOf(it.rq.origin);
         auto vpath = cat(dir, PathStem(it.rq.file), "#run", it.rq.nth, ".goose");
         resolved[i] = ResolveComptimeInputs(it.rq, vpath, !it.rq.auto_pure);
+        scoped_imps[i] = it.rq.internal
+            ? it.rq.imports
+            : ScopeComptimeImports(it.rq.imports, it.rq.call, resolved[i].declared,
+                                   dir, it.rq.origin, env.stdlibdirs, DirOf(env.exe), env.outer, &hdr_cache);
         string dirs_key;
         for (auto &ad : resolved[i].alloweddirs) Append(dirs_key, ad, '\x1e');
-        auto gkey = cat(dir, "\x1f", it.rq.imports, "\x1f", resolved[i].declared, "\x1f",
+        auto gkey = cat(dir, "\x1f", scoped_imps[i], "\x1f", resolved[i].declared, "\x1f",
                         dirs_key, "\x1f", it.rq.auto_pure ? "1" : "0");
         all_groups[gkey].push_back(i);
     }
@@ -1746,7 +2138,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         auto &first = items[all_grp[0]];
         auto dir = DirOf(first.rq.origin);
         auto probe_path = cat(dir, PathStem(first.rq.file), "#probe", first.rq.nth, ".goose");
-        auto probe_text = cat(first.rq.imports, "\n", resolved[all_grp[0]].declared, "fn main() {}\n");
+        auto probe_text = cat(scoped_imps[all_grp[0]], "\n", resolved[all_grp[0]].declared, "fn main() {}\n");
         string probe_lex_hex;
         bool probe_lex_ok = HashComptimeSourceGraph(probe_text, probe_path, dir, env.stdlibdirs, DirOf(env.exe), probe_lex_hex);
         unique_ptr<Ast> probep;
@@ -1793,7 +2185,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         vector<size_t> grp;
         for (auto idx : all_grp) {
             auto &it = items[idx];
-            auto vtext_i = cat(it.rq.imports, "\n", resolved[idx].declared,
+            auto vtext_i = cat(scoped_imps[idx], "\n", resolved[idx].declared,
                                "fn main() {\n    __ct_bake(", it.rq.call, ");\n}\n");
             Blake3 b3;
             b3.Update(base_meta);
@@ -1874,7 +2266,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         auto t0 = chrono::steady_clock::now();
         auto &g0 = items[grp[0]];
         auto vpath = cat(dir, PathStem(g0.rq.file), "#batch", g0.rq.nth, ".goose");
-        string vtext = cat(g0.rq.imports, "\n", resolved[grp[0]].declared, "fn main() {\n");
+        string vtext = cat(scoped_imps[grp[0]], "\n", resolved[grp[0]].declared, "fn main() {\n");
         for (auto idx : grp) Append(vtext, "    __ct_bake(", items[idx].rq.call, ");\n");
         vtext += "}\n";
         Ast sub;
@@ -3402,9 +3794,11 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
         bool from_cache = false;
         bool is_pure = false;
         string check_out;
+        string scoped_imports;
         vector<string> reads;
     };
     vector<CheckItem> items(ast.check_requests.size());
+    unordered_map<string, ComptimeModHeader> hdr_cache;
     map<string, vector<size_t>> jit_miss_groups;
 
     for (size_t rqi = 0; rqi < ast.check_requests.size(); rqi++) {
@@ -3415,7 +3809,11 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
         it.dir = DirOf(rq.origin);
         it.vpath = cat(it.dir, PathStem(rq.file), "#check", rq.nth, ".goose");
         it.inp = ResolveComptimeInputs(rq, it.vpath, false);
-        it.vtext = cat(rq.imports, "\n", it.inp.declared, "fn main() {\n    ", rq.call, ";\n}\n");
+        it.scoped_imports = rq.internal
+            ? rq.imports
+            : ScopeComptimeImports(rq.imports, rq.call, it.inp.declared,
+                                   it.dir, rq.origin, env.stdlibdirs, DirOf(env.exe), &ast, &hdr_cache);
+        it.vtext = cat(it.scoped_imports, "\n", it.inp.declared, "fn main() {\n    ", rq.call, ";\n}\n");
         it.want_native = env.native_opt;
         it.req_limit = env.limit;
         it.req_mem_mb = env.mem_mb;
@@ -3475,7 +3873,7 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
                    it.req_limit == env.limit && it.req_mem_mb == env.mem_mb) {
             string dirs_k;
             for (auto &ad : it.inp.alloweddirs) Append(dirs_k, ad, '\x1e');
-            string gkey = cat(it.dir, "\x1f", rq.imports, "\x1f", it.inp.declared, "\x1f", dirs_k);
+            string gkey = cat(it.dir, "\x1f", it.scoped_imports, "\x1f", it.inp.declared, "\x1f", dirs_k);
             jit_miss_groups[gkey].push_back(rqi);
         }
     }
@@ -3486,7 +3884,7 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
         auto &it0 = items[grp[0]];
         auto &rq0 = ast.check_requests[grp[0]];
         string bvpath = cat(it0.dir, PathStem(rq0.file), "#checkbatch", rq0.nth, ".goose");
-        string bvtext = cat("import comptime;\n", rq0.imports, "\n", it0.inp.declared, "fn main() {\n");
+        string bvtext = cat("import comptime;\n", it0.scoped_imports, "\n", it0.inp.declared, "fn main() {\n");
         for (auto idx : grp) {
             Append(bvtext, "    emit(\"\\n__GS_CHK_SEP__", idx, "\\n\");\n    ",
                    ast.check_requests[idx].call, ";\n");

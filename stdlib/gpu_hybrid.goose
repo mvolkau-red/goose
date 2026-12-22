@@ -2217,40 +2217,49 @@ fn k_active_pair_reduce_u32(lt: const u32[:], lv: const u32[:],
     }
 }
 
-fn cpu_active_pair_reduce_wave(lt: const u32[:], lv: const u32[:],
-                               rt: const u32[:], rv: const u32[:],
-                               out_t: u32[>..]&, out_v: u32[>..]&) {
-    let n = lt.len
-    out_t.clear(); out_t.resize(n, 0)
-    out_v.clear(); out_v.resize(n, 0)
-    for i in 0..n {
-        let pk = ilp::net_step_pair_packed(((lt[i] as u64) << 32) | lv[i], ((rt[i] as u64) << 32) | rv[i])
-        out_t[i] = (pk >> 32) as! u32
-        out_v[i] = (pk & 0xFFFFFFFF) as! u32
-    }
-}
-
-// Dispatches an active-pair wave onto live CUDA/Vulkan GPU (bit-identical to `ilp::active_pair_reduce_wave_1t`),
-// falling back transparently to `ilp::net_step_pair_packed` on `CpuEmu`, `n > MAX_DIRECT_GRID_ELEMS`, or alloc failure.
+// Dispatches a single active-pair wave onto live CUDA/Vulkan GPU (bit-identical to `ilp::active_pair_reduce_wave_1t`).
 fn gpu_active_pair_reduce_wave(ctx: const gpu::DeviceContext&,
                                lt: const u32[:], lv: const u32[:],
                                rt: const u32[:], rv: const u32[:],
                                out_t: u32[>..]&, out_v: u32[>..]&) -> bool {
+    return gpu_active_pair_reduce_multi_wave(ctx, lt, lv, rt, rv, 1, out_t, out_v)
+}
+
+// Step 46-0 (`CP-157`): Resident multi-wave GPU Active-Pair Arena runner — uploads once, batches up to
+// 32 waves per `ComputePass` in VRAM using ping-pong `(lt, lv) <-> (ot, ov)` buffers (0 per-wave PCIe copies!),
+// and reads back once at the end. Transparently falls back to CPU multi-wave loop on `CpuEmu`/alloc failure.
+fn gpu_active_pair_reduce_multi_wave(ctx: const gpu::DeviceContext&,
+                                     lt: const u32[:], lv: const u32[:],
+                                     rt: const u32[:], rv: const u32[:],
+                                     n_waves: i64,
+                                     out_t: u32[>..]&, out_v: u32[>..]&) -> bool {
     let n = lt.len
-    if n < 0 || lv.len != n || rt.len != n || rv.len != n { return false }
+    if n < 0 || n_waves <= 0 || lv.len != n || rt.len != n || rv.len != n { return false }
     if n == 0 {
         out_t.clear(); out_v.clear()
         return true
     }
+    fn run_cpu_waves() {
+        out_t.clear(); out_t.resize(n, 0)
+        out_v.clear(); out_v.resize(n, 0)
+        for i in 0..n { out_t[i] = lt[i]; out_v[i] = lv[i] }
+        for _w in 0..n_waves {
+            for i in 0..n {
+                let pk = ilp::net_step_pair_packed(((out_t[i] as u64) << 32) | out_v[i], ((rt[i] as u64) << 32) | rv[i])
+                out_t[i] = (pk >> 32) as! u32
+                out_v[i] = (pk & 0xFFFFFFFF) as! u32
+            }
+        }
+    }
     if gpu::backend(ctx) == gpu::Backend.CpuEmu || n > MAX_DIRECT_GRID_ELEMS {
-        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+        run_cpu_waves()
         return true
     }
     let bdl = gpu_bundle(k_active_pair_reduce_u32)
     let k, kok = gpu::load_bundle(ctx, bdl, "k_active_pair_reduce_u32")
     if !kok {
         gpu::unload(k)
-        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+        run_cpu_waves()
         return true
     }
     let d_lt, o1 = gpu::alloc_shared<u32>(ctx, n)
@@ -2263,7 +2272,7 @@ fn gpu_active_pair_reduce_wave(ctx: const gpu::DeviceContext&,
         gpu::free<u32>(d_lt); gpu::free<u32>(d_lv); gpu::free<u32>(d_rt)
         gpu::free<u32>(d_rv); gpu::free<u32>(d_ot); gpu::free<u32>(d_ov)
         gpu::unload(k)
-        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+        run_cpu_waves()
         return true
     }
     let u1 = gpu::upload_async<u32>(ctx, d_lt, lt)
@@ -2276,25 +2285,50 @@ fn gpu_active_pair_reduce_wave(ctx: const gpu::DeviceContext&,
     let d_rv2, _ = gpu::await_upload<u32>(u4)
     let nu = n as! u32
     let blks = gpu::grid_1d(nu, 256)
-    var pass = gpu::begin_compute(ctx)
-    let args: u64[12] = [
-        gpu::buf_ptr<u32>(d_lt2), gpu::arg_u32(nu),
-        gpu::buf_ptr<u32>(d_lv2), gpu::arg_u32(nu),
-        gpu::buf_ptr<u32>(d_rt2), gpu::arg_u32(nu),
-        gpu::buf_ptr<u32>(d_rv2), gpu::arg_u32(nu),
-        gpu::buf_ptr<u32>(d_ot),  gpu::arg_u32(nu),
-        gpu::buf_ptr<u32>(d_ov),  gpu::arg_u32(nu),
-    ]
-    gpu::dispatch(pass, k, blks, 1, 1, 256, 1, 1, 0, args[..])
-    let pc = gpu::submit_compute(pass)
-    let st, _ = gpu::try_await_compute(pc, 1500)
-    if st != gpu::DeviceStatus.Ok {
-        cpu_active_pair_reduce_wave(lt, lv, rt, rv, out_t, out_v)
+    let ptr_a_t = gpu::buf_ptr<u32>(d_lt2)
+    let ptr_a_v = gpu::buf_ptr<u32>(d_lv2)
+    let ptr_b_t = gpu::buf_ptr<u32>(d_ot)
+    let ptr_b_v = gpu::buf_ptr<u32>(d_ov)
+    let ptr_r_t = gpu::buf_ptr<u32>(d_rt2)
+    let ptr_r_v = gpu::buf_ptr<u32>(d_rv2)
+    var ok_gpu = true
+    var w: i64 = 0
+    while w < n_waves {
+        let batch_end = min(n_waves, w + 32)
+        var pass = gpu::begin_compute(ctx)
+        while w < batch_end {
+            let even = (w & 1) == 0
+            let in_t = if even { ptr_a_t } else { ptr_b_t }
+            let in_v = if even { ptr_a_v } else { ptr_b_v }
+            let out_tp = if even { ptr_b_t } else { ptr_a_t }
+            let out_vp = if even { ptr_b_v } else { ptr_a_v }
+            let args: u64[12] = [
+                in_t, gpu::arg_u32(nu),
+                in_v, gpu::arg_u32(nu),
+                ptr_r_t, gpu::arg_u32(nu),
+                ptr_r_v, gpu::arg_u32(nu),
+                out_tp, gpu::arg_u32(nu),
+                out_vp, gpu::arg_u32(nu),
+            ]
+            gpu::dispatch(pass, k, blks, 1, 1, 256, 1, 1, 0, args[..])
+            w += 1
+        }
+        let pc = gpu::submit_compute(pass)
+        let st, _ = gpu::try_await_compute(pc, 1500)
+        if st != gpu::DeviceStatus.Ok { ok_gpu = false; break }
+    }
+    if !ok_gpu {
+        run_cpu_waves()
     } else {
         out_t.clear(); out_t.resize(n, 0)
         out_v.clear(); out_v.resize(n, 0)
-        gpu::readback_u32s(ctx, d_ot, out_t[..])
-        gpu::readback_u32s(ctx, d_ov, out_v[..])
+        if (n_waves & 1) == 1 {
+            gpu::readback_u32s(ctx, d_ot, out_t[..])
+            gpu::readback_u32s(ctx, d_ov, out_v[..])
+        } else {
+            gpu::readback_u32s(ctx, d_lt2, out_t[..])
+            gpu::readback_u32s(ctx, d_lv2, out_v[..])
+        }
     }
     gpu::free<u32>(d_lt2); gpu::free<u32>(d_lv2); gpu::free<u32>(d_rt2)
     gpu::free<u32>(d_rv2); gpu::free<u32>(d_ot); gpu::free<u32>(d_ov)

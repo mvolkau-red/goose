@@ -311,6 +311,7 @@ root struct VsrReplica {
     durable_prepare:        bool                = false, // Stage 41B: persist view/ops to TX_TABLE_ID + fdatasync BEFORE PrepareOk!
     is_witness:             bool                = false, // Stage 41B: `2+2+1` Stretch VSR witness (quorum voter, never primary, skips KV apply)
     witness_mask:           u64                 = 0,     // Bitmask of witness replica IDs in `2+2+1` cluster
+    defer_apply:            bool                = false, // Step 46-0 (`CP-156`): defer commit apply so caller drives `apply_committed_with` via single `applied_no` watermark!
 }
 
 fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
@@ -1289,7 +1290,12 @@ fn complete_primary_start_view<D>(r: VsrReplica&, core: gfork_core::GforkCore&, 
     let target_c = min(r.dvc_max_commit, r.state.op_no);
     if target_c > r.state.commit_no {
         let _ = vsr_state_advance_commit(r.state, target_c);
-        if !apply_committed(r, core, dev, mlog, s) { return; }
+        if !r.defer_apply {
+            if !apply_committed(r, core, dev, mlog, s) { return; }
+        } else if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) {
+            safe_halt(r);
+            return;
+        }
     } else if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) {
         safe_halt(r);
         return;
@@ -1319,37 +1325,18 @@ fn complete_primary_start_view<D>(r: VsrReplica&, core: gfork_core::GforkCore&, 
     }
 }
 
-// Single authoritative post-sync finalizer (fixes P0-1, P0-2, and P0-3):
-//   - Reconciles diverged uncommitted suffix and missing ops from `src`;
+// Shared post-sync finalizer for both in-memory `finish_sync_from_peer` and live TCP `OP_VSR_SYNC_REQ` catch-up:
+//   - Persists newly synced ops `(match_op .. op_no]` when `dst.durable_prepare`
 //   - If `dst` is a new primary finishing `DoViewChange`, advances `commit_no` to `dvc_max_commit`
-//     and broadcasts post-sync `StartView`;
-//   - Otherwise (backup synced from `StartView`/`Prepare`), advances `commit_no` to `pending_sync_commit`,
-//     applies committed ops, and sends `PrepareOk(op_no)` if any uncommitted ops exist (VSR §4.2 step 5)!
-fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
-                            core: gfork_core::GforkCore&, dev: D&,
-                            mlog: merkle_log::MerkleLog&, net: VsrNet&, s: sim::Sim&,
-                            tr: trace_ir::TraceLog&, mono_now: time::MonoNs) {
+//     and broadcasts post-sync `StartView`
+//   - Otherwise (backup synced from `StartView`/`Prepare`/`Commit`), transitions to `.Normal`, persists `_vsr/meta`,
+//     advances `commit_no` to `min(max(dst.pending_sync_commit, peer_commit_no), dst.state.op_no)`,
+//     applies committed ops (unless `defer_apply`), and sends `PrepareOk(op_no)` if any uncommitted ops exist (VSR §4.2 step 5)!
+fn finalize_sync_from_peer<D>(dst: VsrReplica&, match_op: u64, peer_commit_no: u64,
+                              core: gfork_core::GforkCore&, dev: D&,
+                              mlog: merkle_log::MerkleLog&, net: VsrNet&, s: sim::Sim&,
+                              tr: trace_ir::TraceLog&, mono_now: time::MonoNs) {
     if dst.state.halted { return; }
-    let match_op = vsr_match_prefix(dst, src);
-    // Durable pre-rollback barrier: ONLY when a genuinely diverged uncommitted suffix exists (`op_no > match_op`),
-    // lower `_vsr/meta.op_no` to `match_op` BEFORE overwriting any `_vsr/op/<n>` slot so a mid-sync crash
-    // never erases non-diverged `PrepareOk`'d ops and never exposes a hybrid log!
-    if dst.durable_prepare && dst.state.op_no > match_op {
-        if src.state.op_no < dst.state.commit_no ||
-           (match_op < src.state.op_no && match_op < src.log_base_op) {
-            dst.dvc_pending_start_view = false;
-            return;
-        }
-        if !vsr_rollback_to(dst, match_op) {
-            dst.dvc_pending_start_view = false;
-            return;
-        }
-        if !vsr_persist_meta(dst, core, dev, s) { safe_halt(dst); return; }
-    }
-    if !sync_log_from_peer(dst, src) {
-        dst.dvc_pending_start_view = false;
-        return;
-    }
     let is_new_primary = dst.dvc_pending_start_view &&
                          primary_of_cluster(dst.state.view, dst.n_replicas, dst.witness_mask) == dst.id;
     // Persist ONLY newly synced ops `(match_op .. op_no]` first (without advancing `_vsr/meta` prematurely!),
@@ -1372,10 +1359,11 @@ fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
     dst.role = ReplicaRole.Normal;
     dst.last_normal_view = dst.state.view;
     if dst.durable_prepare && !vsr_persist_meta(dst, core, dev, s) { safe_halt(dst); return; }
-    let target_c = min(dst.pending_sync_commit, dst.state.op_no);
+    let want_c = if peer_commit_no > dst.pending_sync_commit { peer_commit_no } else { dst.pending_sync_commit };
+    let target_c = min(want_c, dst.state.op_no);
     dst.pending_sync_commit = 0;
     if target_c > dst.state.commit_no {
-        if vsr_state_advance_commit(dst.state, target_c) {
+        if vsr_state_advance_commit(dst.state, target_c) && !dst.defer_apply {
             let _ = apply_committed(dst, core, dev, mlog, s);
         }
     }
@@ -1402,6 +1390,36 @@ fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
             }, "", "");
         }
     }
+}
+
+// Single authoritative post-sync finalizer (fixes P0-1, P0-2, and P0-3):
+// reconciles diverged uncommitted suffix and missing ops from `src`, then delegates to `finalize_sync_from_peer`.
+fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
+                            core: gfork_core::GforkCore&, dev: D&,
+                            mlog: merkle_log::MerkleLog&, net: VsrNet&, s: sim::Sim&,
+                            tr: trace_ir::TraceLog&, mono_now: time::MonoNs) {
+    if dst.state.halted { return; }
+    let match_op = vsr_match_prefix(dst, src);
+    // Durable pre-rollback barrier: ONLY when a genuinely diverged uncommitted suffix exists (`op_no > match_op`),
+    // lower `_vsr/meta.op_no` to `match_op` BEFORE overwriting any `_vsr/op/<n>` slot so a mid-sync crash
+    // never erases non-diverged `PrepareOk`'d ops and never exposes a hybrid log!
+    if dst.durable_prepare && dst.state.op_no > match_op {
+        if src.state.op_no < dst.state.commit_no ||
+           (match_op < src.state.op_no && match_op < src.log_base_op) {
+            dst.dvc_pending_start_view = false;
+            return;
+        }
+        if !vsr_rollback_to(dst, match_op) {
+            dst.dvc_pending_start_view = false;
+            return;
+        }
+        if !vsr_persist_meta(dst, core, dev, s) { safe_halt(dst); return; }
+    }
+    if !sync_log_from_peer(dst, src) {
+        dst.dvc_pending_start_view = false;
+        return;
+    }
+    finalize_sync_from_peer(dst, match_op, 0, core, dev, mlog, net, s, tr, mono_now);
 }
 
 // Stage 32D 2-arg `match r.role, msg.kind` handler — 1:1 isomorphic to `@spec` `gfork_vsr`!
@@ -1459,7 +1477,7 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                     need_sync_from = msg.from_id;
                 }
                 if need_sync_from < 0 && msg.commit_no > r.state.commit_no && msg.commit_no <= r.state.op_no {
-                    if vsr_state_advance_commit(r.state, msg.commit_no) {
+                    if vsr_state_advance_commit(r.state, msg.commit_no) && !r.defer_apply {
                         let _ = apply_committed(r, core, dev, mlog, s);
                     }
                 }
@@ -1485,7 +1503,7 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                 if next_c > r.state.commit_no {
                     if vsr_state_advance_commit(r.state, next_c) {
                         r.last_normal_view = r.state.view;
-                        let _ = apply_committed(r, core, dev, mlog, s);
+                        if !r.defer_apply { let _ = apply_committed(r, core, dev, mlog, s); }
                         if tr.enabled {
                             trace_ir::record(tr, mono_now.ns as! u64, next_c, r.state.view, 0,
                                              trace_ir::EventKind.Commit, str("n", r.id), "cluster", "vsr_commit");
@@ -1512,7 +1530,7 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                     r.pending_sync_commit = msg.commit_no;
                     need_sync_from = msg.from_id;
                 } else if msg.commit_no > r.state.commit_no {
-                    if vsr_state_advance_commit(r.state, msg.commit_no) {
+                    if vsr_state_advance_commit(r.state, msg.commit_no) && !r.defer_apply {
                         let _ = apply_committed(r, core, dev, mlog, s);
                     }
                 }
@@ -1606,7 +1624,7 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                     r.last_normal_view = msg.view;
                     if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return -1; }
                     if msg.commit_no > r.state.commit_no && msg.commit_no <= r.state.op_no {
-                        if vsr_state_advance_commit(r.state, msg.commit_no) {
+                        if vsr_state_advance_commit(r.state, msg.commit_no) && !r.defer_apply {
                             let _ = apply_committed(r, core, dev, mlog, s);
                         }
                     }

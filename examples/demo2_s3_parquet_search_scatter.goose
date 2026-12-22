@@ -3,7 +3,7 @@
 //   - Multi-partition S3 Parquet lakehouse with row-group min/max zone-map skipping (`<15%` S3 bytes scanned!)
 //   - Stateless `S3Lease` partition claiming across independent workers (0 idle cluster cost!)
 //   - Cross-shard `gfork_search::rrf_fuse` hybrid dense+lexical merge -> zero-copy `arrow_ipc::write_stream` + Flight-lite H2
-import std, time, storage_sim, gfork_columns, parquet, arrow_ipc, gfork_search, shard_router, web_rt;
+import std, time, csr, storage_sim, gfork_columns, parquet, arrow_ipc, gfork_search, shard_router, web_rt;
 import lakehouse_relays from "../packages/gfork_bridge";
 
 fn main() {
@@ -33,8 +33,8 @@ fn main() {
 
     // 2. Stateless workers claim partitions via `S3Lease`, read ONLY the Parquet footer suffix (`obj_get_suffix`),
     //    prune 7/8 partitions via min/max zone maps, and download ONLY the 1 matching partition (<15% bytes scanned)!
-    var pbuf: u8[>..] = []; var poffs: i64[>..] = []; var plens: i64[>..] = [];
-    assert(gfork_relays::delta_list_active_files(s3, "lake/docs", pbuf, poffs, plens) == 8 && poffs.len == 8);
+    var pout = csr::CsrBytes {};
+    assert(gfork_relays::delta_list_active_files(s3, "lake/docs", pout) == 8 && csr::csr_len(pout) == 8);
     var claimed: i64[>..] = []; var leases: shard_router::S3Lease[>..] = [];
     assert(shard_router::s3_scatter_claim_partitions(s3, "scatter/q42", 8, 501, 60, t0, 8, claimed, leases) == 8);
 
@@ -44,7 +44,7 @@ fn main() {
     var matched_scores: u32[>..] = [];
     for idx in claimed {
         var key_buf: u8[>..] = [];
-        format(key_buf, "lake/docs/", pbuf[poffs[idx]..poffs[idx] + plens[idx]]);
+        format(key_buf, "lake/docs/", csr::csr_get(pout, idx));
         let key = key_buf[..];
         // Footer-only suffix read (no full-file download!) for zone-map pruning!
         var tail_pq: u8[>..] = [];

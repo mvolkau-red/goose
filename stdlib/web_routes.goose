@@ -2,7 +2,7 @@
 // (`#!web::static_text`, `#web::get`, `#web::post`, `#web::sse`, zero-coupling 2-param `VerifiedViewer`).
 namespace web;
 
-import std, comptime, app;
+import std, comptime, app, csr;
 
 struct Route {
     method:      const u8[:] = "GET",
@@ -347,9 +347,7 @@ fn emit_router() {
     }
 
     // Group distinct exact paths (and check duplicate exact & `:param` `(method, pfx, sfx)` routes upfront).
-    var ex_pool: u8[>..] = [];
-    var ex_off:  i64[>..] = [];
-    var ex_len:  i64[>..] = [];
+    var ex_paths = csr::CsrBytes {};
     var ex_seen: bool[>..] = [];
     ex_seen.resize(rspecs.len, false);
     var n_param: i64 = 0;
@@ -374,9 +372,7 @@ fn emit_router() {
         }
         if ex_seen[i] { continue; }
         let p = r.path[..];
-        ex_off.push(ex_pool.len);
-        ex_len.push(p.len);
-        ex_pool.append(p);
+        let _ = csr::csr_push(ex_paths, p);
         var has_star = false;
         var seen_meths: u8[>..] = [];
         for r2, j in rspecs {
@@ -401,22 +397,20 @@ fn emit_router() {
     var use_ex_ptrhash = false;
     var ex_nb: i64 = 0;
     var ex_m:  i64 = 0;
-    if ex_off.len > 24 {
+    let ex_count = csr::csr_len(ex_paths);
+    if ex_count > 24 {
         var ehashes: u64[>..] = [];
-        for idx in 0..ex_off.len {
-            ehashes.push(ptr_fnv1a(ex_pool[ex_off[idx]..ex_off[idx] + ex_len[idx]]));
+        for idx in 0..ex_count {
+            ehashes.push(ptr_fnv1a(csr::csr_get(ex_paths, idx)));
         }
         var epilots: u8[>..] = [];
         var eslots:  i64[>..] = [];
         if ptrhash_solve(ehashes[..], ex_nb, ex_m, epilots, eslots) {
             use_ex_ptrhash = true;
-            var ekoffs: u32[>..] = [];
-            for idx in 0..ex_off.len { ekoffs.push(ex_off[idx] as! u32); }
-            ekoffs.push(ex_pool.len as! u32);
             ptrhash_emit_u8_const(consts, "__WEB_EX_PILOTS", epilots[..]);
             ptrhash_emit_i16_const(consts, "__WEB_EX_SLOT", eslots[..]);
-            ptrhash_emit_u8_const(consts, "__WEB_EX_KDATA", ex_pool[..]);
-            emit_const_u32_array(consts, "__WEB_EX_KOFFS", ekoffs[..]);
+            ptrhash_emit_u8_const(consts, "__WEB_EX_KDATA", ex_paths.data[..]);
+            emit_const_u32_array(consts, "__WEB_EX_KOFFS", ex_paths.offs[..]);
         }
     }
 
@@ -424,11 +418,8 @@ fn emit_router() {
     var use_pr_ptrhash = false;
     var pr_nb: i64 = 0;
     var pr_m:  i64 = 0;
-    var pr_pool:  u8[>..] = [];
-    var pr_moff:  i64[>..] = [];
-    var pr_mlen:  i64[>..] = [];
-    var pr_poff:  i64[>..] = [];
-    var pr_plen:  i64[>..] = [];
+    var pr_meths = csr::CsrBytes {};
+    var pr_pfxs  = csr::CsrBytes {};
     var pr_slc:   i64[>..] = [];
     var pr_depths: i64[>..] = [];
     var pr_has_star = false;
@@ -449,8 +440,8 @@ fn emit_router() {
             var ddup = false;
             for d in pr_depths { if d == slc { ddup = true; break; } }
             if !ddup { pr_depths.push(slc); }
-            pr_moff.push(pr_pool.len); pr_mlen.push(r.method.len); pr_pool.append(r.method[..]);
-            pr_poff.push(pr_pool.len); pr_plen.push(pfx.len);      pr_pool.append(pfx);
+            let _ = csr::csr_push(pr_meths, r.method[..]);
+            let _ = csr::csr_push(pr_pfxs, pfx);
             pr_slc.push(slc);
             phashes.push(ptr_fnv1a2(r.method[..], pfx));
             for r2, j in rspecs {
@@ -458,7 +449,7 @@ fn emit_router() {
                 if r2.method[..] == r.method[..] && r2.path[0..r2.colon] == pfx { pr_seen[j] = true; }
             }
         }
-        if depths_ok && pr_moff.len > 0 {
+        if depths_ok && csr::csr_len(pr_meths) > 0 {
             var ppilots: u8[>..] = [];
             var pslots:  i64[>..] = [];
             if ptrhash_solve(phashes[..], pr_nb, pr_m, ppilots, pslots) {
@@ -478,15 +469,15 @@ fn emit_router() {
     let fb = "web_rt::dispatch_builtin_fallback(ctx, port, path);";
     var dcode: u8[>..] = [];
 
-    if ex_off.len > 0 {
+    if ex_count > 0 {
         if use_ex_ptrhash {
             format(dcode, "    let __eh = web::ptr_fnv1a(path);\n");
             format(dcode, "    let __ep = __WEB_EX_PILOTS[(__eh & ", ex_nb - 1, ") as i64];\n");
             format(dcode, "    let __es = __WEB_EX_SLOT[web::ptr_slot(__eh, __ep, ", ex_m - 1, ")] as i64;\n");
             dcode.append("    if __es >= 0 && path == __WEB_EX_KDATA[__WEB_EX_KOFFS[__es] as i64..__WEB_EX_KOFFS[__es + 1] as i64] {\n");
             dcode.append("        match __es {\n");
-            for idx in 0..ex_off.len {
-                let p = ex_pool[ex_off[idx]..ex_off[idx] + ex_len[idx]];
+            for idx in 0..ex_count {
+                let p = csr::csr_get(ex_paths, idx);
                 format(dcode, "            ", idx, " => {\n                match meth {\n");
                 var star_body: u8[>..] = [];
                 var has_star = false;
@@ -505,8 +496,8 @@ fn emit_router() {
         } else {
             // Tier 1 (N <= 24): compiler SWAR `gs_pm_le64` `match path` (0.0% Dragrace delta, 0 hash tax!).
             dcode.append("    match path {\n");
-            for idx in 0..ex_off.len {
-                let p = ex_pool[ex_off[idx]..ex_off[idx] + ex_len[idx]];
+            for idx in 0..ex_count {
+                let p = csr::csr_get(ex_paths, idx);
                 dcode.append("        \"");
                 append_pat_lit(dcode, p);
                 dcode.append("\" => {\n            match meth {\n");
@@ -546,10 +537,10 @@ fn emit_router() {
                     format(dcode, "              let __pp = __WEB_PR_PILOTS[(__ph & ", pr_nb - 1, ") as i64];\n");
                     format(dcode, "              let __ps = __WEB_PR_SLOT[web::ptr_slot(__ph, __pp, ", pr_m - 1, ")];\n");
                     dcode.append("              match __ps {\n");
-                    for idx in 0..pr_moff.len {
+                    for idx in 0..csr::csr_len(pr_meths) {
                         if pr_slc[idx] != d { continue; }
-                        let rmeth = pr_pool[pr_moff[idx]..pr_moff[idx] + pr_mlen[idx]];
-                        let pfx   = pr_pool[pr_poff[idx]..pr_poff[idx] + pr_plen[idx]];
+                        let rmeth = csr::csr_get(pr_meths, idx);
+                        let pfx   = csr::csr_get(pr_pfxs, idx);
                         if ti == 0 && rmeth == "*" { continue; }
                         if ti == 1 && rmeth != "*" { continue; }
                         format(dcode, "                  ", idx, " => { if __pfx == \"");

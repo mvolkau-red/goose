@@ -35,7 +35,7 @@ root struct CheckOpts {
     timeout_ms: i64       = 0,
     format:     u8[>..]   = "text",
     tlc_bin:    u8[>..]   = "",
-    adaptive:   bool      = false,
+    adaptive:   bool      = true,
     budget_ms:  i64       = 2000,
     overrides:  u8[][>..] = [],
     libs:       u8[][>..] = [],

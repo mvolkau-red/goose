@@ -3782,10 +3782,18 @@ struct TypeCheck {
             });
         }
         // Thread entry points compile as separate programs (§11.2); check any
-        // that no spawn reached.
+        // that no spawn reached (skip unspawned stdlib/package workers so
+        // importing e.g. `s3` or `fs_par` never drags unused native parts or
+        // emits false-positive unsent-mailbox warnings).
         for (size_t i = 0; i < ast.functions.size(); i++) {
             auto sf = ast.functions[i];
-            if (sf->isthread) CheckRoot([&] { EnsureThreadSpec(sf, sf->line); });
+            if (!sf->isthread) continue;
+            auto fi = sf->line.fileidx;
+            if (sf->specs.empty() &&
+                (skip_unreached || ast.StdlibFile(fi) ||
+                 (fi >= 0 && fi < (int)ast.filepkg.size() && ast.filepkg[fi] > 0)))
+                continue;
+            CheckRoot([&] { EnsureThreadSpec(sf, sf->line); });
         }
         // NOTE: in this compilation model, code no call reaches would never be
         // typechecked at all. That is right for generic functions (they need a

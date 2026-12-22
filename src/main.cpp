@@ -1352,7 +1352,7 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --verdict             Emit a machine-auditable verification verdict (contracts,
                         algebraic laws, BCE bounds, surviving_traps, escapes)
                         and exit 0 on PASS or 1 on FAIL.
-  --unslop              Run read-only zero-FP proven_lossless slop scan (U1-U5)
+  --unslop              Run read-only zero-FP proven_lossless slop scan (U1-U11)
                         and print findings (exit 0 advisory; --fail-on-proven exits 1).
   --fail-on-proven      Exit 1 when --unslop / query unslop finds >= 1 proven finding.
   --format=F            Output format for --verdict/--unslop (text|json|sarif) or
@@ -1563,7 +1563,7 @@ Subcommands:
   effects <file> [Fn|*] [--require pure,noalloc,noblock,nopanic,nosuspend,...]
       Reports transitive Axiom A3 effects and blame chains per matching function.
   unslop <file> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven]
-      Pre-optimizer zero-FP slop scan (`U1-U5`, `U2-Discard`, optional `advisory`) in ~50-300 ms.
+      Pre-optimizer zero-FP slop scan (`U1-U11`, `U2-Discard`, optional `advisory`) in ~50-300 ms.
   cache [file]
       Inspects unified BLAKE3-256 CAS totals and per-file/per-function badge hit status.
 
