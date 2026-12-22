@@ -1,6 +1,6 @@
 # Gfork Living Correction, Empirical Feedback & Double-Pass Distillation Plan
 
-> **Last Pass-2 Distillation**: `2026-12-22` (**Phase 45 `Stage 45A` (`3dfc8766`) + `Stage 45B` ✅ DONE** — `CP-030` live multi-node VSR/`gfork_node` + async `goose_ior_connect`/kTLS + `--tls-*`, `CP-031` `HttpConnPool` + `s3::get_ranges_par`, `CP-145` complete `0x474B` wire [`OP_STREAM_CLAIM/ACK/NACK`, 8-family `OP_CRDT_SYNC`, `OP_SCATTER_OP`, `WIRE_FLAG_EXT`/`MORE`] + `web_rt` `traceparent` + 64-way `tcp.c` lock striping, `CP-146` `ClusterClient` + `S3Lease` atomic CAS fencing + Flight-lite/Connect/Webhook/OpenAPI 3.1 + 5 cluster recipes, `CP-148` 4 dogfood demos, & 0-Avro Hive/Delta/NATS/MQTT/Pandaproxy/Yjs relays [`6/6` mutants killed]! Next up: **Mandatory Phase-45-Close Gate** → **[Phases 46–49+](future_plan_phases46_plus.md)**!)  
+> **Last Pass-2 Distillation**: `2026-12-22` (**Phase 45 ✅ 100% COMPLETE** — `45A` `3dfc8766` + `45B` `8e1de5a1` + Phase-45-Close COMPLETE! `docs/design/future_plan_phases37_plus.md` Phases 37–45 are 100% DONE; `Recently Pruned` cleared at Phase-Close; only Phases 46–49+ items remain in the Active Queue → **[Phases 46–49+](future_plan_phases46_plus.md)**!)  
 > **Steady-State Cap**: **`<= 120` lines soft / `<= 200` lines hard** (`0` code blocks, `1` row per item; prune `INTEGRATED(<stage>)` once `<stage>` commits `✅ DONE` and clear `Recently Pruned` at Phase-Close!)  
 > **Buckets**: `C0` Soundness/Live Wall/Broken Precondition · `C1` Trivial Perf (`<=50`L, `>=2×`) · `C2` Cross-Phase Synergy/Dedup · `C3` Doc/Research Drift  
 > **Lifecycle**: `CAPTURED` -> `PASS2_DISTILLED` -> `INTEGRATED(<stage>)` | `FIXED_IN_DOC(<sha>)` | `DEFERRED(<trigger>)` | `KILLED(<reason>)`
@@ -27,6 +27,4 @@
 
 | ID | Bucket | Final State | Resolution Ref |
 | :--- | :---: | :--- | :--- |
-| `Phase 44 (Step 44-0 + 44A..44D)` | `C0/C1/C2` | `DONE(38b53e2a..37fa3ed1)` | Shipped & closed at Phase-44-Close (`28/28` mutants killed; Win11+WSL2 re-benchmarked; PR #1 updated). |
-| `CP-014c`, `CP-142b`, `CP-152b` (`45A`) | `C0/C1/C2` | `DONE(3dfc8766)` | Generation-stamped dirty-worklist `egraph::rebuild_proved`, `ProofForest` (`proof_reroot`/`explain`/`verify_proof`), `saturate_step_par`, `ilp::ActivePairArena`+GPU, `Exp 3` (`6/6` Z3, `6/6` mutants killed). |
-| `CP-030`, `CP-031`, `CP-145`, `CP-146`, `CP-148` (`45B`) | `C0/C1/C2` | `DONE(45B)` | Live multi-node VSR/`gfork_node`+`io_ring.c` connect/kTLS+`tcp.c` 64-way striping, `HttpConnPool`+`s3::get_ranges_par`, complete `0x474B`+`web_rt`, `ClusterClient`+`S3Lease`, 0-Avro Hive/Delta/NATS/MQTT/Pandaproxy/Yjs, 5 recipes + 4 demos (`6/6` mutants killed). |
+| *(cleared at Phase-45-Close)* | — | — | All Phase 37–45 rows resolved & archived in `future_plan_phases37_plus.md` (`3dfc8766..8e1de5a1`). |

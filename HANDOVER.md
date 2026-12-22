@@ -1,6 +1,6 @@
 # Gfork — Agent Handover & Current State
 
-**Gfork** is the official name of this Goose fork (`https://github.com/mvolkau-red/goose`, branch `fork`, [PR #1](https://github.com/mvolkau-red/goose/pull/1)), tracking upstream [aardappel/goose](https://github.com/aardappel/goose) `master` (synced through `8ee2abb8`). **Phases 0–44 are ✅ 100% COMPLETE** on `fork`; next up is **Phase 45** (`45A` Active-Pair 20/80 + Parallel Proof-Producing E-Graph → `45B` Live Distributed Scale-Out Closure, 0-Avro 2% Bridges & 4 Dogfood Demos) → **[Phases 46–49+](docs/design/future_plan_phases46_plus.md)**.
+**Gfork** is the official name of this Goose fork (`https://github.com/mvolkau-red/goose`, branch `fork`, [PR #1](https://github.com/mvolkau-red/goose/pull/1)), tracking upstream [aardappel/goose](https://github.com/aardappel/goose) `master` (synced through `8ee2abb8`). **Phases 0 & 11–45 are ✅ 100% COMPLETE** on `fork` (`docs/design/future_plan_phases37_plus.md` is 100% complete!); next active roadmap is **[`docs/design/future_plan_phases46_plus.md`](docs/design/future_plan_phases46_plus.md)** (`Phase 46` Prod Record-and-Replay & Mixed-Version Upgrade Proofs → `Phase 47` Hosted `--shared` Dylib Safety & Polyglot SDKs → `Phase 48` `.note.gfork.cert` & DRR → `Phase 49` Agent Memory & `fff` Codebase Search).
 
 > **START HERE — Mandatory Protocol for the Next Agent Session (Phases 37–40+):**
 > 1. **Load Skills First (`/gfork` + `/ponytails`)**: Read and follow **[`.agents/skills/gfork/SKILL.md`](.agents/skills/gfork/SKILL.md)** and **[`.agents/skills/ponytails/SKILL.md`](.agents/skills/ponytails/SKILL.md)** before any planning, coding, or reviewing.
@@ -18,10 +18,10 @@
 
 ---
 
-## 1. Roadmap Status — Active Next Horizon (Phase 45 → Phases 46–49+)
+## 1. Roadmap Status — Completed Phases 0–45 & Next Horizon (Phases 46–49+)
 
-### Active Next Roadmap: [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md)
-- **Phases 37–44 — ✅ 100% COMPLETE**:
+### Completed Roadmap: [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md) — **Phases 37–45 ✅ 100% COMPLETE**
+- **Phases 37–45 — ✅ 100% COMPLETE**:
   - **Phase 37 (✅ DONE)**: Zero-Trust Auth (`packages/tls_crypto/`, `stdlib/{secret,oidc,http_client,s3,pgwire}.goose`, `packages/gfork_cluster/{s3_dr,gfork_stream}.goose`, Hardened WASM W0–W2, Keycloak 26 + MinIO CI, `tools/evidence_bundle.goose`).
   - **Phase 38 (✅ DONE)**: 5-Axiom Verification Closure (`--spec-audit`, `--verdict --claims`, `@law`, `@scenario`, `#doc"""..."""`, `tools/doc_serve.goose`).
   - **Phase 39 (✅ DONE)**: Opt-In Verified Domain Engines (`packages/gfork_search/`, `packages/gfork_ledger/`, `packages/gfork_opt/`, `Track 39B-F*`/`39B-AC`).
@@ -45,7 +45,10 @@
     - **44B (`a90a1412`)**: Strict 1-cone `packages/gfork_ml/` (`f16->f32` 65,536-input `#check #run`, SafeTensors/GGUF `8 KiB` RSS on 2 GiB bad GGUF, `ir_egraph` ML op fusion, `--comptime-pure` `gfork_ml::bake`, 4-slot `ModelSlotRing` **`27.5–29.0 ns` acquire / `0.93–1.09 ns` rollback**), `gfork_prism` `k==2` IMDP + 1-pass Tarski OVI cert checker, `CP-153` TLA+ polish & `CP-154a` `gpu::open_best()` + 32-bit Vulkan/CUDA `run_exact_bfs_u32` (`8/8` mutants).
     - **44C (`77012adf`)**: `examples/verified_claim_sm.goose` (`verdict: PASS`, `16/16` Z3, bit-identical `spec_lock`, Ed25519 `--model-mmr`) + real-game `p3_real_pipeline.goose` (**`2.37 ms` 720p / `4.71 ms` 1080p Win11**, **`3.82/11.34 ms` WSL2**, `0.099–0.105%` bleed, `0 MiB dGPU VRAM`, `0` malloc, `496.4 KiB` `docs/assets/p3_wall_ads_demo.webp`, `6/6` mutants).
     - **44D (`37fa3ed1`)**: `CP-032` Z3 `ctz`/`clz` `<64`-bit BV64, `CP-150` `?` generalization (`-> bool`, `N>=3`) + 5 `@` notes + lossless `U11` `goose fix` + Stage-1 reflection `tools/sympathy.goose`, `CP-213` `gfork.asm_mca.v1` JSON, `CP-151` TCC inline asm/`GS_RESTRICT`/6 bulk AVX2 `GS_API` kernels/Linux `--fast` `-O3` RT, `CP-152` `blake3` (**`68.0 ns`** 64 B, **`4.00 GB/s`** 64 KiB, **`3.85 GB/s`** 1 MiB Win11) + `ggrep`/`gfd`/`gawk`/`gjq`, `CP-126` offline proof-carrying `tools/tune.goose` (**`1.37–1.58×`**), PMU/DSB `BranchEntropyPolicy`, `CP-147a`/`154b` CUDA P2P/Vulkan async transfer/optional `VK_KHR_shader_atomic_int64` + compressed 4-bit GPU SMEM (**`4.72×` Win11 / `5.59×` WSL2**) & N-GPU `WorkDeque` (`7/7` mutants).
-- **Next Up (Sequential)**: **Phase 45** (`45A` Active-Pair 20/80 + Parallel Proof-Producing E-Graph → `45B` Live Distributed Scale-Out Closure, 0-Avro 2% Bridges & 4 Dogfood Demos) → **[Phases 46–49+](docs/design/future_plan_phases46_plus.md)**.
+  - **Phase 45 (✅ 100% COMPLETE, `45A` `3dfc8766` + `45B` `8e1de5a1`, `0` C++ compiler LOC, `0` new `stdlib/` files, `0` Avro, `docs/agents.md` `101/110`, `0.0%` Dragrace tax [`301,944 req/s` H1], `12/12` mutants killed)**:
+    - **45A (`3dfc8766`)**: Flat SoA `ilp::ActivePairArena` (**`141` Win11 / `189 Mpairs/s` WSL2** 1T, bit-exact 1T == 12T `par` == live GTX 1050 Ti GPU), `CP-014c` generation-stamped dirty-worklist `egraph::rebuild_proved` + `flatten_parents`, deterministic 2-phase `egraph::saturate_step_par`, `CP-142b` opt-in `ProofForest`/`explain()`/`verify_proof()` (`0.0%` tax when `PROVE=false`) + `6/6` Z3 `@law::equiv`/`@law::commutative` proofs, `CP-152b` `Exp 3` 60-kernel EggMind+ProofForest poisoned-weights mutant (`0` miscompilations, `6/6` mutants).
+    - **45B (`8e1de5a1`)**: Live multi-node VSR `gfork_node` (`kv_applied_op` backup parity, batched `propose_batch_durable`, `--tls-*`, `WIRE_FLAG_LZ4`, `need_sync`) + `io_ring.c` async `goose_ior_connect`/kTLS + `tcp.c` 64-way cache-aligned lock striping, `HttpConnPool` keep-alive (**`80.58×` Win11 / `1.73×` WSL2**, `199/200` hits) + `s3::get_ranges_par`, complete `0x474B` (`OP_STREAM_CLAIM/ACK/NACK`, 8-family `OP_CRDT_SYNC` **`384–813 ns/op`**, `OP_SCATTER_OP`, `WIRE_FLAG_EXT`/`MORE`) + `web_rt` `traceparent`, `ClusterClient` (Jump/Rendezvous + `S3Lease` atomic CAS fencing + hedged RYW + `scatter_fold<M>`) + Flight-lite H2 Arrow + Connect-JSON + Webhook ACL + comptime OpenAPI 3.1 + 5 `examples/cluster_recipes/`, 0-Avro Hive/Delta + stateless NATS (`5.29–5.96 µs`)/MQTT (`3.41–7.16 µs`)/Pandaproxy/Yjs relays, & 4 distributed demos (`examples/demo1..4*.goose`, `6/6` mutants).
+- **Next Up (Sequential)**: **[`docs/design/future_plan_phases46_plus.md`](docs/design/future_plan_phases46_plus.md)** (`Phase 46` → `Phase 47` → `Phase 48` → `Phase 49`).
 - **Explicitly Pruned Traps**: See `docs/design/future_plan_phases37_plus.md` ("Explicitly Pruned Fundamental Traps") — never re-introduce IaC exporters, `#system`/`#choreo` DSLs, `pgwire` server/SQL parser, C++ row polymorphism, C++ compiler AD, or standalone LLM clones.
 
 ### Completed Roadmaps (Phases 0–36 — ✅ 100% COMPLETE)
@@ -126,6 +129,6 @@
 
 ## 5. Carry-Over & Parked Ledger
 
-All Phases 0–43 items are **100% DONE** (`HEAD c74ae111`).
-- **Active next work**: **`Step 44-0`**, **Phase 44** (`44A`–`44D`), and **Phase 45** (`45A`–`45B`) in [`docs/design/future_plan_phases37_plus.md`](docs/design/future_plan_phases37_plus.md), followed by [`docs/design/future_plan_phases46_plus.md`](docs/design/future_plan_phases46_plus.md).
+All Phases 0–45 items are **100% DONE** (`future_plan_phases37_plus.md` 100% complete!).
+- **Active next work**: **[`docs/design/future_plan_phases46_plus.md`](docs/design/future_plan_phases46_plus.md)** (`Phase 46` Prod Record-and-Replay & Mixed-Version Upgrade Proofs → `Phase 47` Hosted `--shared` Dylib Safety + Universal `goose bindgen` + Polyglot SDKs → `Phase 48` `.note.gfork.cert` + DRR → `Phase 49` Agent Memory + `fff` Codebase Search).
 - **Still consciously parked (trigger-gated)**: 16 B `NodeIdx` SoA AST + MIR → TPDE direct native backend, `freeze(pool)` / `local` views / linear coro `cancel(f)`, bounded `#syntax` DSL islands, and secondary web polish (Brotli/Zstd streaming, ACME HTTP-01, `goose dev` Tier 3 live `AppState` migration).
