@@ -1474,7 +1474,8 @@ fn zstd_ensure_win_space(d: ZstdDec&, need_block: i64) {
         return;
     }
     var new_sz = d.win.len * 2;
-    if new_sz < 262144 + 64 { new_sz = 262144 + 64; }
+    let init_floor = if d.fcs >= 0 { min(d.fcs, 262144) + 64 } else { 262144 + 64 };
+    if new_sz < init_floor { new_sz = init_floor; }
     if new_sz > cap_target { new_sz = cap_target; }
     if new_sz < keep + slack { new_sz = keep + slack; }
     if d.op + slack > new_sz {

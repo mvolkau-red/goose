@@ -167,12 +167,13 @@ if not os.path.exists(marker):
     with open(marker, "w") as f:
         f.write("ok\n")
 
-# ---- 2. Measurement helper (exact wait4 ru_maxrss via tiny C launcher so Python's RSS never leaks!) ----
-probe_bin = os.path.join(bin_dir, "_bench_probe")
+# ---- 2. Measurement helper (exact wait4 ru_maxrss + fair drained pipe() stdout, NEVER /dev/null!) ----
+probe_bin = os.path.join(bin_dir, "_bench_probe_pipe_v3")
 if not os.path.exists(probe_bin):
-    probe_c = os.path.join(bin_dir, "_bench_probe.c")
+    probe_c = os.path.join(bin_dir, "_bench_probe_pipe_v3.c")
     with open(probe_c, "w") as f:
         f.write(r'''
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -182,18 +183,35 @@ if not os.path.exists(probe_bin):
 #include <time.h>
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    int pfd[2];
+    if (pipe(pfd) != 0) return 3;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    pid_t pid = vfork();
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 4;
+    }
     if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        close(pfd[1]);
         int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+        if (dn >= 0) { dup2(dn, 2); close(dn); }
         execvp(argv[1], argv + 1);
         _exit(127);
     }
+    close(pfd[1]);
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(pfd[0], buf, sizeof(buf))) > 0 || (n < 0 && errno == EINTR)) {}
+    close(pfd[0]);
     int st = 0;
-    struct rusage ru;
-    wait4(pid, &st, 0, &ru);
+    struct rusage ru = {0};
+    while (wait4(pid, &st, 0, &ru) < 0) {
+        if (errno != EINTR) return 5;
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
@@ -326,6 +344,15 @@ if os.path.isdir(zst_multi):
         ],
         sort_lines=True,
     )
+report_section(
+    "1F. ggrep 0-match full scan (64 MB / 640 files, verifies 0 early-exit)",
+    "ggrep", [ggrep, "--no-ignore", "-n", "NEVER_MATCHES_ZZZ_999", grep_dir],
+    [
+        ("rg",    [which("rg"), "--no-ignore", "--color=never", "-n", "NEVER_MATCHES_ZZZ_999", grep_dir]),
+        ("ugrep", [which("ugrep"), "-r", "-n", "--color=never", "NEVER_MATCHES_ZZZ_999", grep_dir]),
+    ],
+    sort_lines=True,
+)
 def norm_paths(b):
     # Strip trailing slashes & leading ./ for parity across fd / bfs / gfd
     return b"\n".join(sorted(line.rstrip(b"/") for line in b.splitlines() if line))
