@@ -17,9 +17,9 @@ import render_gpu;
 import p3_ml;
 import percept;
 
-// Compile-time Axiom A3 effect proofs on both Futamura-baked P3 neural networks!
-#assert !effects<p3_ml::P3SurfDet_infer>().has(Alloc) && !effects<p3_ml::P3SurfDet_infer>().has(Blocking);
-#assert !effects<p3_ml::P3OccMlp_infer>().has(Alloc)  && !effects<p3_ml::P3OccMlp_infer>().has(Blocking);
+// Compile-time Axiom A3 effect proofs on both AVX2 `f32x8` Futamura-baked P3 neural networks!
+#assert !effects<p3_ml::P3SurfDet_infer_f32>().has(Alloc) && !effects<p3_ml::P3SurfDet_infer_f32>().has(Blocking);
+#assert !effects<p3_ml::P3OccMlp_infer_f32>().has(Alloc)  && !effects<p3_ml::P3OccMlp_infer_f32>().has(Blocking);
 
 fn open_verify_gpu() -> linear gpu::DeviceContext, bool {
     let vk, ok_vk = gpu::open_backend(0, gpu::Backend.Vulkan);

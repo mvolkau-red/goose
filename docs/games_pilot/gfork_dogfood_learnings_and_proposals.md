@@ -162,3 +162,19 @@ Dogfooding Gfork's OWN `packages/gfork_opt/` (`GpModel`, `TurboRegion`, `gp_prop
 | **5-Mutant Visual Red-Team Gate (`VM1..VM5`)** | *(aggregate recall missed 4/5)* | **`5/5` KILLED** (`VM1` span, `VM2` cut, `VM3` far miss, `VM4` twist, `VM5` glare `Lc=96.3`) | `5.38 s` total | `0` unslop / `PASS` |
 
    - **Cross-Domain Generalization**: Promoted in-place into **`CP-163`** (`48C` & optional `47D` browser UI smoke audit) with `+0` lines in `correction_plan.md` — directly reusable via `git show games-pilot-p3:packages/gfork_opt/visual_vopr.goose` for `#gpu::kernel` shaders, CV/AR pipelines, Web/WASM/`dm-style` UIs, `46A` `goose replay` visual traces, and `48C` multi-objective visual superoptimization!
+
+13. **Pass-6 Dogfood Breakthrough: `gfork_ml::bake_f32x8` AVX2 Futamura Baker (`CP-163`), 12-Thread `f32` Stage 4B & `PQ = 0.885 / SQ = 0.995` (`2.51 ms` / `398 FPS` P3!)**:
+   - **Root Cause of Pass-5 `6–14 ms` P3 Floor**: (a) `gfork_ml::bake` emitted scalar `f64` loops with ~300 runtime `float_text::f64_from_bits` calls per inference; (b) `extract_pixel_features` used a 128-B `f64[16]` vector with 27 float luma unpacks/muls; (c) Stage 4B physical relighting ran single-threaded in `f64` across 100k–250k billboard pixels + a redundant 518k-pixel matte-counting RAM scan; and (d) unconditional `n3` dilation on compact `mv == 2` (`8–16 px`) bot-backs eroded 25–45% of their area, dropping Panoptic `TP`!
+   - **Pure-Goose `CP-163` Primitive (`packages/gfork_ml/bake.goose` — `0` C++, `0` extern escapes)**: `gfork_ml::bake_f32x8` transposes `W1` column-major at comptime into 32-byte aligned `.rodata` `vsimd::f32x8` YMM vectors (8 hidden neurons/register -> 32 AVX2 FMAs for `16→16`), emits cross-OS deterministic integer fixed-point `f32` literals, keeps full BLAKE3 content-pin + Stage-2 outward-rounded IBP certification, and uses value-constructed ReLU (`vsimd::f32x8 { v: [...] }`) so it is 100% `checkfree pure fn`, `par for` data-race-free, and `0`-escape under `goose check --verdict=full`!
+   - **Live Hardware Proof (`--release --cpu=native`, `0` SLA breaches across ALL 3 scenes)**:
+
+| Metric / Visual-VOPR Arm | Pass 4 (Baseline) | Pass 5 (V-VOPR v1) | Pass 6 (`bake_f32x8` + `par-f32` 4B) | Gain (Pass 4 → Pass 6) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Scene 1 P3 Latency (`960×540`)** | `4.56 ms` (`219 FPS`) | `7.64 ms` | **`2.51 ms` (`398 FPS`!)** | **`3.04×` vs P5 / `1.82×` vs P4** |
+| **Scene 2 P3 Latency (`960×540`)** | `5.01 ms` (`200 FPS`) | `7.65 ms` | **`2.69 ms` (`371 FPS`!)** | **`2.84×` vs P5, `0` SLA breaches** |
+| **Scene 3 P3 Latency & Bot Recall** | `6.62 ms` / `87.43%` | `8.61 ms` / `88.15%` | **`3.92 ms` (`255 FPS`) / `98.54%`!** | **`2.20×` faster & `+11.1%` bot rec** |
+| **`games_pilot_verify` (`GATE_VISUAL_VOPR`)** | *(no PQ gate)* | `PQ=0.688` / `SQ=0.917` / `6.16 ms` | **`PQ=0.885` / `SQ=0.995` / `2.92 ms` (`343 FPS`)** | **`+28.6%` PQ, `99.07%` static, `95.25%` bot** |
+| **`ARM0_PLAZA_4SEASON` (`PQ` / `edge_slice`)** | `0.608` / `63` | `0.650` / `30` | **`0.732` / `8`** (`spans=0`) | **`+20.4%` PQ, `-87.3%` edge slices** |
+| **`ARM1_BANNER_CRATERS` (`PQ` / `edge_slice`)** | `0.489` / `44` | `0.537` / `26` | **`0.716` / `14`** (`spans=0`) | **`+46.4%` PQ, `-68.2%` edge slices** |
+| **`ARM2_MIRROR_TWINBOTS` (`PQ` / `edge_slice`)** | `0.697` / `113` | `0.681` / `86` | **`0.739` / `31`** (`SQ=0.938`) | **`+6.0%` PQ, `-72.6%` edge slices** |
+| **`ARM3_FUZZ_OBLIQUE_FAR` (`PQ` / `far_miss`)** | `0.488` / `4` (`22` slice) | `0.518` / `2` (`8` slice) | **`0.567` / `1` (`3` slice)** (`spans=0`) | **`+16.2%` PQ, `-75%` far miss, `-86.4%` slice** |

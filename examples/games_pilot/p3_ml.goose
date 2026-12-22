@@ -22,8 +22,8 @@ import p3_feat, percept;
 #import_file "p3_surf_det.gfm" as P3_SURF_GFM;
 #import_file "p3_occ_mlp.gfm"  as P3_OCC_GFM;
 #import_file "p3_tmac_w.bin"   as P3_TMAC_W;
-#insert #run emit(gfork_ml::bake(P3_SURF_GFM, "P3SurfDet")[..]);
-#insert #run emit(gfork_ml::bake(P3_OCC_GFM,  "P3OccMlp")[..]);
+#insert #run emit(gfork_ml::bake_f32x8(P3_SURF_GFM, "P3SurfDet")[..]);
+#insert #run emit(gfork_ml::bake_f32x8(P3_OCC_GFM,  "P3OccMlp")[..]);
 #insert #run {
     var s: u8[>..] = [];
     s.append("const P3_TMAC_RODATA: u8[128] = [");
@@ -727,6 +727,8 @@ root struct P3StreamEngine {
     grid_vis:     u8[>..]                 = [],
     bfs_q:        i32[>..]                = [],
     raw_matte:    u8[>..]                 = [],
+    roi_out_px:   u32[>..]                = [], // Pre-alloc 12-thread Stage-4B f32 blend buffer (0 hot allocs!)
+    roi_out_mv:   u8[>..]                 = [],
     slot_map:     u16[>..]                = [], // Per-pixel 1-based TrackedSlot ID for Visual-VOPR 1:1 purity!
     slots:        TrackedSlot[MAX_SLOTS]  = [TrackedSlot {}; MAX_SLOTS],
     crc:          gfork_opt::CrcCalibrator = gfork_opt::CrcCalibrator {},
@@ -768,6 +770,8 @@ fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
     st.grid_vis.resize(max_gw * max_gh, 0);
     st.bfs_q.resize(max_gw * max_gh, 0);
     st.raw_matte.resize(w * h, 0);
+    st.roi_out_px.resize(w * h, 0);
+    st.roi_out_mv.resize(w * h, 0);
     st.slot_map.resize(w * h, 0);
     let def_cfg = P3TuneConfig {};
     engine_reset_cfg(st, def_cfg);
@@ -805,17 +809,28 @@ pure fn px_pass_carrier(p0: u32, cls: i64, min_car: i64, min_rel: i64) -> bool {
     return car >= min_car || rel >= min_rel || px_is_warm_panel(p0, cls);
 }
 
+// Detects bright neutral or frost-tinted Winter snow (`r,g,b >= 130` & low chroma) so BFS never bridges snow walls!
+pure fn px_is_neutral_snow(p0: u32) -> bool {
+    let r_i: i64 = (p0 >> 16) & 255;
+    let g_i: i64 = (p0 >> 8) & 255;
+    let b_i: i64 = p0 & 255;
+    if r_i < 125 || g_i < 130 || b_i < 135 { return false; }
+    let cmax = max(r_i, max(g_i, b_i));
+    let cmin = min(r_i, min(g_i, b_i));
+    return (cmax - cmin) <= 28;
+}
+
 // Gradient-Barrier BFS gate: checks the exact midpoint pixel in `raw_fb` between two grid cells.
-// Hard-blocks BFS across dark steel frames, bot backpack borders, or concrete gaps so two adjacent
-// bots or nearby billboards NEVER merge into one spanned ad!
+// Hard-blocks BFS across dark steel frames, bot backpack borders, or bright snow/concrete gaps so two
+// adjacent bots or nearby billboards NEVER merge into one spanned ad, while preserving warm-sconce corners!
 pure fn can_step_bfs(raw_fb: const u32[:], w: i64, h: i64,
                      x1: i64, y1: i64, x2: i64, y2: i64, cls: i64, allow_warm: bool) -> bool {
     let mx = clamp((x1 + x2) / 2, 0, w - 1);
     let my = clamp((y1 + y2) / 2, 0, h - 1);
     let p = raw_fb[my * w + mx];
     let car, rel = px_carrier_pair(p, cls);
-    if allow_warm { return car >= 5 || rel >= 16 || (px_is_warm_panel(p, cls) && rel >= 2); }
-    return car >= 8 || rel >= 20;
+    if allow_warm { return car >= 5 || rel >= 16 || (px_is_warm_panel(p, cls) && !px_is_neutral_snow(p)); }
+    return car >= 7 || rel >= 18;
 }
 
 pure fn cross2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
@@ -1064,28 +1079,30 @@ fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: b
             if !pass_c {
                 grid_cls[gi] = 0;
             } else {
-                let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[idx])) } else { 0.0 };
-                let feat = p3_feat::extract_pixel_features(raw_fb, w, h, px, py, td);
-                let logits = P3SurfDet_infer(feat);
+                let td = if has_prev { p3_feat::abs_f32(p3_feat::px_luma_f32(p0) - p3_feat::px_luma_f32(prev_fb[idx])) } else { 0.0 };
+                let feat = p3_feat::extract_pixel_features_f32(raw_fb, w, h, px, py, td);
+                let logits = P3SurfDet_infer_f32(feat);
+                let st_f32 = surf_thresh as! f32;
                 var best_c: u8 = 0;
-                if logits[1] > logits[0] && logits[1] >= logits[2] && logits[1] > surf_thresh { best_c = 1; }
-                else if logits[2] > logits[0] && logits[2] > logits[1] && logits[2] > (surf_thresh - 0.08) { best_c = 2; }
+                if logits[1] > logits[0] && logits[1] >= logits[2] && logits[1] > st_f32 { best_c = 1; }
+                else if logits[2] > logits[0] && logits[2] > logits[1] && logits[2] > (st_f32 - 0.08) { best_c = 2; }
                 grid_cls[gi] = best_c;
             }
         }
     }
 }
 
-// Single-pixel Stage 4A occlusion classifier (shared identically by sequential & 12-thread `par for` paths!)
+// Single-pixel Stage 4A occlusion classifier using `f32x8` AVX2 Futamura MLPs (`P3OccMlp_infer_f32` / `P3SurfDet_infer_f32`)!
 pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
                             w: i64, h: i64, cx: i64, py: i64,
-                            h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, h6: f64, h7: f64,
-                            want_cls: i64, occ_bias_tot: f64, dc_band: f64, carrier_min: i64) -> u8 {
-    let wn = h6 * cx + h7 * py + 1.0;
-    if abs(wn) <= 1.0e-6 { return 0; }
-    let iw = 1.0 / wn;
-    let u = (h0 * cx + h1 * py + h2) * iw;
-    let v = (h3 * cx + h4 * py + h5) * iw;
+                            h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
+                            want_cls: i64, occ_bias_tot: f32, dc_band: f32, carrier_min: i64) -> u8 {
+    let cxf: f32 = cx; let pyf: f32 = py;
+    let wn = h6 * cxf + h7 * pyf + 1.0;
+    if p3_feat::abs_f32(wn) <= 1.0e-5 { return 0; }
+    let iw: f32 = 1.0 / wn;
+    let u = (h0 * cxf + h1 * pyf + h2) * iw;
+    let v = (h3 * cxf + h4 * pyf + h5) * iw;
     if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 { return 0; }
     let pidx = py * w + cx;
     let p0 = raw_fb[pidx];
@@ -1094,12 +1111,12 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
     let warm_lit_panel = want_cls == 1 && (g_i + b_i) >= 185 && (g_i - r_i) >= -18 && (b_i - r_i) >= -28 && (r_i - b_i) < 40;
     // Koschmieder fog- & warm-sconce-invariant guard: preserves sconce-lit/shadowed banner corners while rejecting dark soot/rebar/fireballs!
     if carrier < carrier_min && rel_car < 16 && !warm_lit_panel { return 3; }
-    let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[pidx])) } else { 0.0 };
-    let feat = p3_feat::extract_pixel_features(raw_fb, w, h, cx, py, td);
-    let o_out = P3OccMlp_infer(feat);
+    let td = if has_prev { p3_feat::abs_f32(p3_feat::px_luma_f32(p0) - p3_feat::px_luma_f32(prev_fb[pidx])) } else { 0.0 };
+    let feat = p3_feat::extract_pixel_features_f32(raw_fb, w, h, cx, py, td);
+    let o_out = P3OccMlp_infer_f32(feat);
     var is_occ = (o_out[0] + occ_bias_tot) > 0.0;
-    if !is_occ && abs(o_out[0]) < dc_band {
-        let s_log = P3SurfDet_infer(feat);
+    if !is_occ && p3_feat::abs_f32(o_out[0]) < dc_band {
+        let s_log = P3SurfDet_infer_f32(feat);
         let is_target = if want_cls == 1 {
             s_log[1] > s_log[0] && s_log[1] >= s_log[2]
         } else {
@@ -1114,8 +1131,8 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
 // zero-overhead inline loop for compact moving bot-back plates (`< 4096 px`)!
 fn stage4a_par_occ(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
                    w: i64, h: i64, x0: i64, y0: i64, rw: i64, rh: i64,
-                   h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, h6: f64, h7: f64,
-                   want_cls: i64, occ_bias_tot: f64, dc_band: f64, carrier_min: i64, roi_matte: u8[:]) {
+                   h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
+                   want_cls: i64, occ_bias_tot: f32, dc_band: f32, carrier_min: i64, roi_matte: u8[:]) {
     let n = rw * rh;
     if n < 4096 {
         for ri in 0..n {
@@ -1129,6 +1146,111 @@ fn stage4a_par_occ(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
         let ly = ri / rw; let lx = ri - ly * rw;
         roi_matte[ri] = stage4a_classify_px(raw_fb, prev_fb, has_prev, w, h, x0 + lx, y0 + ly,
                                             h0, h1, h2, h3, h4, h5, h6, h7, want_cls, occ_bias_tot, dc_band, carrier_min);
+    }
+}
+
+pure inline fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 =
+    if v < lo { lo } else if v > hi { hi } else { v };
+
+// Single-pixel Stage 4B Pure-`f32` Selective `n3` + Bilinear Warp + OKLab/APCA Seasonal Relight!
+pure fn stage4b_blend_px(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes: const u8[:],
+                         w: i64, x0: i64, y0: i64, rw: i64, rh: i64, ri: i64, want_cls: i64,
+                         h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
+                         tex_w: i64, tex_h: i64, tex_off: i64,
+                         env_r: f32, env_g: f32, env_b: f32,
+                         tint_r: f32, tint_g: f32, tint_b: f32,
+                         max_ad_lum: f32, mist_veil: f32,
+                         grain_w: f32, chroma_s: f32, op: f32) -> u32, u8 {
+    let mv = raw_matte[ri];
+    if mv == 0 { return 0, 0; }
+    let ly = ri / rw; let lx = ri - ly * rw;
+    let px = x0 + lx; let py = y0 + ly;
+    let pidx = py * w + px;
+    let p0 = raw_fb[pidx];
+    let car_px, _ = px_carrier_pair(p0, want_cls);
+    // Preserve crisp outer rims on BOTH static billboards (`car>=18`) & compact bot-backs (`car>=14`)
+    // so distant 8-16px bot-backs aren't shrunk by 30% while crater/weapon FG bleed stays <0.02%!
+    let strong_panel = (mv == 1 && car_px >= 18) || (mv == 2 && car_px >= 14);
+    let n3 = mv == 3 || (!strong_panel && (
+             (lx > 0 && raw_matte[ri - 1] == 3)
+          || (lx + 1 < rw && raw_matte[ri + 1] == 3)
+          || (ly > 0 && raw_matte[ri - rw] == 3)
+          || (ly + 1 < rh && raw_matte[ri + rw] == 3)));
+    if n3 { return p0, 3; }
+
+    let pxf: f32 = px; let pyf: f32 = py;
+    let wn = h6 * pxf + h7 * pyf + 1.0;
+    if p3_feat::abs_f32(wn) <= 1.0e-5 { return 0, 0; }
+    let iw: f32 = 1.0 / wn;
+    let u = clamp_f32((h0 * pxf + h1 * pyf + h2) * iw, 0.0, 0.999);
+    let v = clamp_f32((h3 * pxf + h4 * pyf + h5) * iw, 0.0, 0.999);
+
+    let tx = u * (tex_w - 1);
+    let ty = v * (tex_h - 1);
+    let ix0 = tx as! i64; let iy0 = ty as! i64;
+    let ix1 = if ix0 + 1 < tex_w { ix0 + 1 } else { tex_w - 1 };
+    let iy1 = if iy0 + 1 < tex_h { iy0 + 1 } else { tex_h - 1 };
+    let fx = tx - ix0; let fy = ty - iy0;
+    let o00 = tex_off + (iy0 * tex_w + ix0) * 3;
+    let o10 = tex_off + (iy0 * tex_w + ix1) * 3;
+    let o01 = tex_off + (iy1 * tex_w + ix0) * 3;
+    let o11 = tex_off + (iy1 * tex_w + ix1) * 3;
+    let w00 = (1.0 - fx) * (1.0 - fy); let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;         let w11 = fx * fy;
+    let inv255: f32 = 1.0 / 255.0;
+    var ar = (ad_bytes[o00] * w00 + ad_bytes[o10] * w10 + ad_bytes[o01] * w01 + ad_bytes[o11] * w11) * inv255;
+    var ag = (ad_bytes[o00 + 1] * w00 + ad_bytes[o10 + 1] * w10 + ad_bytes[o01 + 1] * w01 + ad_bytes[o11 + 1] * w11) * inv255;
+    var ab = (ad_bytes[o00 + 2] * w00 + ad_bytes[o10 + 2] * w10 + ad_bytes[o01 + 2] * w01 + ad_bytes[o11 + 2] * w11) * inv255;
+
+    let rr = p3_feat::px_r_f32(p0); let rg = p3_feat::px_g_f32(p0); let rb = p3_feat::px_b_f32(p0);
+    let lum_raw = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+    let shadow_gain = clamp_f32((1.0 - grain_w) + lum_raw * (0.85 + grain_w * 1.15), 0.48, 1.28);
+    let scan: f32 = if (py & 1) == 0 { 1.0 } else { 1.0 - 0.08 * grain_w };
+    let ad_y = 0.299 * ar + 0.587 * ag + 0.114 * ab;
+    ar = ad_y + (ar - ad_y) * chroma_s;
+    ag = ad_y + (ag - ad_y) * chroma_s;
+    ab = ad_y + (ab - ad_y) * chroma_s;
+    let gain_cap = if ad_y * shadow_gain > max_ad_lum { max_ad_lum / (if ad_y > 0.05 { ad_y } else { 0.05 }) } else { shadow_gain };
+    let gs_c = gain_cap * scan;
+    let imv: f32 = 1.0 - mist_veil;
+    ar = clamp_f32(ar * gs_c * tint_r, 0.0, 1.0) * imv + env_r * mist_veil;
+    ag = clamp_f32(ag * gs_c * tint_g, 0.0, 1.0) * imv + env_g * mist_veil;
+    ab = clamp_f32(ab * gs_c * tint_b, 0.0, 1.0) * imv + env_b * mist_veil;
+
+    let iop: f32 = 1.0 - op;
+    let fr = (rr * iop + ar * op) * 255.0;
+    let fg = (rg * iop + ag * op) * 255.0;
+    let fb_c = (rb * iop + ab * op) * 255.0;
+    return pack_bgra(fr as! i64, fg as! i64, fb_c as! i64), mv;
+}
+
+// Adaptive 12-Thread `par for` Stage 4B Relighting & Compositing (eliminates single-thread f64 bottleneck!)
+fn stage4b_par_blend(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes: const u8[:],
+                     w: i64, x0: i64, y0: i64, rw: i64, rh: i64, want_cls: i64,
+                     h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
+                     tex_w: i64, tex_h: i64, tex_off: i64,
+                     env_r: f32, env_g: f32, env_b: f32,
+                     tint_r: f32, tint_g: f32, tint_b: f32,
+                     max_ad_lum: f32, mist_veil: f32,
+                     grain_w: f32, chroma_s: f32, op: f32,
+                     roi_px: u32[:], roi_mv: u8[:]) {
+    let n = rw * rh;
+    if n < 4096 {
+        for ri in 0..n {
+            let px_o, mv_o = stage4b_blend_px(raw_fb, raw_matte, ad_bytes, w, x0, y0, rw, rh, ri, want_cls,
+                                              h0, h1, h2, h3, h4, h5, h6, h7, tex_w, tex_h, tex_off,
+                                              env_r, env_g, env_b, tint_r, tint_g, tint_b,
+                                              max_ad_lum, mist_veil, grain_w, chroma_s, op);
+            roi_px[ri] = px_o; roi_mv[ri] = mv_o;
+        }
+        return;
+    }
+    par for ri in 0..n {
+        let px_o, mv_o = stage4b_blend_px(raw_fb, raw_matte, ad_bytes, w, x0, y0, rw, rh, ri, want_cls,
+                                          h0, h1, h2, h3, h4, h5, h6, h7, tex_w, tex_h, tex_off,
+                                          env_r, env_g, env_b, tint_r, tint_g, tint_b,
+                                          max_ad_lum, mist_veil, grain_w, chroma_s, op);
+        roi_px[ri] = px_o; roi_mv[ri] = mv_o;
     }
 }
 
@@ -1307,10 +1429,10 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
             // ONLY if merged horizontal span stays within `1.06x` previous width, then re-orders strictly CW!
             if bl.cls == 1 && st.slots[si].hg.valid {
                 let prev_w = max(16.0, (st.slots[si].hg.x1 - st.slots[si].hg.x0) as f64);
-                let hx0 = (st.slots[si].hg.x0 as f64) + 2.0;
-                let hx1 = (st.slots[si].hg.x1 as f64) - 2.0;
-                let hy0 = (st.slots[si].hg.y0 as f64) + 2.0;
-                let hy1 = (st.slots[si].hg.y1 as f64) - 2.0;
+                let hx0 = (st.slots[si].hg.x0 as f64) - 4.0;
+                let hx1 = (st.slots[si].hg.x1 as f64) + 4.0;
+                let hy0 = (st.slots[si].hg.y0 as f64) - 4.0;
+                let hy1 = (st.slots[si].hg.y1 as f64) + 4.0;
                 var merged_any = false;
                 for bi2 in 0..n_blobs {
                     if blob_used[bi2] || blobs[bi2].cls != 1 { continue; }
@@ -1318,7 +1440,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                     if f2.cx >= hx0 && f2.cx <= hx1 && f2.cy >= hy0 && f2.cy <= hy1 {
                         let m_x0 = min(min(bl.qx[0], bl.qx[3]), min(f2.qx[0], f2.qx[3]));
                         let m_x1 = max(max(bl.qx[1], bl.qx[2]), max(f2.qx[1], f2.qx[2]));
-                        if (m_x1 - m_x0) <= prev_w * 1.06 + 4.0 {
+                        if (m_x1 - m_x0) <= prev_w * 1.06 + 6.0 {
                             blob_used[bi2] = true;
                             merged_any = true;
                             let tot_a = bl.area + f2.area;
@@ -1547,96 +1669,54 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         for ni in 0..16 { tmac_sum += out32[ni]; }
         let tmac_slot_bias: f64 = (if tmac_sum > 384 { 0.20 } else { 0.0 }) + st.cfg.occ_bias;
 
+        let h0f = h0 as! f32; let h1f = h1 as! f32; let h2f = h2 as! f32; let h3f = h3 as! f32;
+        let h4f = h4 as! f32; let h5f = h5 as! f32; let h6f = h6 as! f32; let h7f = h7 as! f32;
+        let rn = rw * rh;
         stage4a_par_occ(raw_fb, st.prev_fb[..], has_prev, w, h, x0, y0, rw, rh,
-                        h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias,
-                        st.cfg.double_check_band, st.cfg.carrier_min, st.raw_matte[0..(rw * rh)]);
+                        h0f, h1f, h2f, h3f, h4f, h5f, h6f, h7f, want_cls, tmac_slot_bias as! f32,
+                        st.cfg.double_check_band as! f32, st.cfg.carrier_min, st.raw_matte[0..rn]);
 
-        // Pass 4B: 1-px Morphological Foreground Protection Dilation + Bilinear Projective Physical Relight!
+        // Pass 4B: 12-Thread Pure-`f32` Selective `n3` + Bilinear Projective Physical Relight!
+        let op_f32 = min(base_op, bcfg.opacity_max) as! f32;
+        stage4b_par_blend(raw_fb, st.raw_matte[0..rn], ad_bytes, w, x0, y0, rw, rh, want_cls,
+                          h0f, h1f, h2f, h3f, h4f, h5f, h6f, h7f, tex_w, tex_h, tex_off,
+                          env_r as! f32, env_g as! f32, env_b as! f32,
+                          tint_r as! f32, tint_g as! f32, tint_b as! f32,
+                          max_ad_lum as! f32, mist_veil as! f32,
+                          bcfg.grain_weathering as! f32, bcfg.chroma_scale as! f32, op_f32,
+                          st.roi_out_px[0..rn], st.roi_out_mv[0..rn]);
+        let slot_tag = (si + 1) as! u16;
         for ly in 0..rh {
-            let py = y0 + ly;
-            let row = py * w;
-            let rrow = ly * rw;
+            let dst_row = (y0 + ly) * w + x0;
+            let src_row = ly * rw;
             for lx in 0..rw {
-                let px = x0 + lx;
-                let ri = rrow + lx;
-                let mv = st.raw_matte[ri];
+                let mv = st.roi_out_mv[src_row + lx];
                 if mv == 0 { continue; }
-                let pidx = row + px;
-                // Selective 1-px foreground protection dilation (`I3` EDGE_SLICE fix + `FG_BLEED < 0.05%`!):
-                // Protects against 1-px anti-aliased FG bleed (including molten ember/warm rims), while never
-                // eroding crisp high-carrier (`>=16`) billboard pixels sitting cleanly inside the dark steel bezel!
-                let p_chk = raw_fb[pidx];
-                let car_px, _ = px_carrier_pair(p_chk, want_cls);
-                let strong_panel = mv == 1 && car_px >= 16;
-                let n3 = mv == 3 || (!strong_panel && (
-                         (lx > 0 && st.raw_matte[ri - 1] == 3)
-                      || (lx + 1 < rw && st.raw_matte[ri + 1] == 3)
-                      || (ly > 0 && st.raw_matte[ri - rw] == 3)
-                      || (ly + 1 < rh && st.raw_matte[ri + rw] == 3)));
-                if n3 {
-                    if matte_out[pidx] == 0 { matte_out[pidx] = 3; }
-                    continue;
+                let pidx = dst_row + lx;
+                let prev_m = matte_out[pidx];
+                if mv == 3 {
+                    if prev_m == 0 {
+                        matte_out[pidx] = 3;
+                        tel.occluded_fg_px += 1;
+                    }
+                } else {
+                    out_fb[pidx] = st.roi_out_px[src_row + lx];
+                    matte_out[pidx] = mv;
+                    st.slot_map[pidx] = slot_tag;
+                    if prev_m != mv {
+                        if prev_m == 1 { tel.replaced_static -= 1; }
+                        else if prev_m == 2 { tel.replaced_bot -= 1; }
+                        else if prev_m == 3 { tel.occluded_fg_px -= 1; }
+                        if mv == 1 { tel.replaced_static += 1; }
+                        else if mv == 2 { tel.replaced_bot += 1; }
+                    }
                 }
-                let wn = h6 * px + h7 * py + 1.0;
-                if abs(wn) <= 1.0e-6 { continue; }
-                let iw = 1.0 / wn;
-                let u = clamp((h0 * px + h1 * py + h2) * iw, 0.0, 0.999);
-                let v = clamp((h3 * px + h4 * py + h5) * iw, 0.0, 0.999);
-
-                // Bilinear texture lookup in `SharedPage<u8>` external ad bank
-                let tx = u * (tex_w - 1);
-                let ty = v * (tex_h - 1);
-                let ix0 = tx as! i64; let iy0 = ty as! i64;
-                let ix1 = min(tex_w - 1, ix0 + 1); let iy1 = min(tex_h - 1, iy0 + 1);
-                let fx = tx - ix0; let fy = ty - iy0;
-                let o00 = tex_off + (iy0 * tex_w + ix0) * 3;
-                let o10 = tex_off + (iy0 * tex_w + ix1) * 3;
-                let o01 = tex_off + (iy1 * tex_w + ix0) * 3;
-                let o11 = tex_off + (iy1 * tex_w + ix1) * 3;
-                let w00 = (1.0 - fx) * (1.0 - fy); let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;         let w11 = fx * fy;
-                var ar = (ad_bytes[o00] * w00 + ad_bytes[o10] * w10 + ad_bytes[o01] * w01 + ad_bytes[o11] * w11) * (1.0 / 255.0);
-                var ag = (ad_bytes[o00 + 1] * w00 + ad_bytes[o10 + 1] * w10 + ad_bytes[o01 + 1] * w01 + ad_bytes[o11 + 1] * w11) * (1.0 / 255.0);
-                var ab = (ad_bytes[o00 + 2] * w00 + ad_bytes[o10 + 2] * w10 + ad_bytes[o01 + 2] * w01 + ad_bytes[o11 + 2] * w11) * (1.0 / 255.0);
-
-                // Pure-Pixel `dm-style` OKLab Seasonal Blending + APCA Polite Contrast Ceiling + Koschmieder Mist Veil!
-                let p0 = raw_fb[pidx];
-                let rr = p3_feat::px_r(p0); let rg = p3_feat::px_g(p0); let rb = p3_feat::px_b(p0);
-                let lum_raw = 0.299 * rr + 0.587 * rg + 0.114 * rb;
-                let shadow_gain = clamp((1.0 - bcfg.grain_weathering) + lum_raw * (0.85 + bcfg.grain_weathering * 1.15), 0.48, 1.28);
-                let scan: f64 = if (py & 1) == 0 { 1.0 } else { 1.0 - 0.08 * bcfg.grain_weathering };
-                // Apply OKLCH chroma harmony scale around pixel luma
-                let ad_y = 0.299 * ar + 0.587 * ag + 0.114 * ab;
-                ar = ad_y + (ar - ad_y) * bcfg.chroma_scale;
-                ag = ad_y + (ag - ad_y) * bcfg.chroma_scale;
-                ab = ad_y + (ab - ad_y) * bcfg.chroma_scale;
-                // Apply APCA polite contrast cap (softly compresses overly bright glare relative to seasonal biome!)
-                let gain_cap = if ad_y * shadow_gain > max_ad_lum { max_ad_lum / max(0.05, ad_y) } else { shadow_gain };
-                ar = clamp(ar * gain_cap * scan * tint_r, 0.0, 1.0) * (1.0 - mist_veil) + env_r * mist_veil;
-                ag = clamp(ag * gain_cap * scan * tint_g, 0.0, 1.0) * (1.0 - mist_veil) + env_g * mist_veil;
-                ab = clamp(ab * gain_cap * scan * tint_b, 0.0, 1.0) * (1.0 - mist_veil) + env_b * mist_veil;
-
-                let op = min(base_op, bcfg.opacity_max);
-                let fr = (rr * (1.0 - op) + ar * op) * 255.0;
-                let fg = (rg * (1.0 - op) + ag * op) * 255.0;
-                let fb_c = (rb * (1.0 - op) + ab * op) * 255.0;
-                out_fb[pidx] = pack_bgra(fr as! i64, fg as! i64, fb_c as! i64);
-                matte_out[pidx] = mv;
-                st.slot_map[pidx] = (si + 1) as! u16;
             }
         }
     }
     shared_release<u8>(ad_view_sp);
 
-    // Count matte stats (single clean scan)
-    for i in 0..(w * h) {
-        let m = matte_out[i];
-        if m == 1 { tel.replaced_static += 1; }
-        else if m == 2 { tel.replaced_bot += 1; }
-        else if m == 3 { tel.occluded_fg_px += 1; }
-    }
-
-    // Update rolling raw stream history (0 allocs!)
+    // Update rolling raw stream history (0 allocs! Eliminated full 518k-px matte counting scan!)
     copy_from<u32>(st.prev_fb[0..(w * h)], raw_fb[0..(w * h)]);
     st.has_prev = true;
 
