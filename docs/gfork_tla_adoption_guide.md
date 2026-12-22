@@ -17,7 +17,7 @@
 | **Unbounded Z3 Safety Proofs (`tla2goose --prove` + `goose --tla-prove`)** | ✅ **Ready** *(decidable subset)* | Run on safety specs (Int/Bool/Arrays/Sets/Records); cleanly falls back to BFS on unsupported syntax. |
 | **External Service Log Trace Validation (`--trace prod.jsonl`)** | ✅ **Ready** | Validate Go/Rust/Java/C++/Python JSONL logs against unmodified `.tla` specs today. |
 | **PlusCal Auto-Translation (`--algorithm` / `--fair algorithm`)** | ✅ **Ready** | Translates untranslated P- and C-syntax PlusCal automatically on load (or uses existing `BEGIN TRANSLATION`). |
-| **Zero-Ceremony PR Audit, Shrink & Query (`goose tla audit\|shrink\|eval\|step\|blame\|reach\|sweep`)** | ✅ **Ready** | Adopt on every PR: Fast Tier `<1 s` behavioral audit, `--deep` parallel subprocess mutation, `--base` git-archive PR diff, `--faults`/`--unfair` (0 temp `.cfg`s), `--trace` Reality Check, and minimal `shrink`. |
+| **Zero-Ceremony 98/2 Onboarding, Review, Audit & Query (`goose tla init\|review\|audit\|shrink\|eval\|step\|blame\|reach\|sweep`)** | ✅ **Ready** | Run **`goose tla init`** once (`.gfork/store.v1`, 10-line CI, 48-line cross-agent skill, opt pre-push hook) and **`goose tla review`** on every PR/push (0-flag fail-closed multi-`.cfg` BFS + Z3 + diff-scoped 8-op CAS mutants + hygiene + `--finalize` HEAD-pointer & patch verify). |
 | **Liveness (`WF_v`/`SF_v` `v' # v` up to 64), Core `CommunityModules`, `TLA_LIBRARY`, `LOCAL` & `.cfg` Overrides** | ✅ **Ready** | Shipped in Stage 36B; keep optional nightly `goose tla diff-tlc` parity gate against `tla2tools.jar` for specs using BigInt or extended `CommunityModules`. |
 | **GPU BFS directly from `.tla` (`tla2goose --lift-gpu` & `tla-auto --gpu=auto`)** | ✅ **Ready** *(CUDA + Portable Vulkan iGPU/dGPU, shipped `44B`/`44D`)* | Auto-emits `#gpu::kernel(256)` + `gpu_bundle` + `gpu::open_best()` (`94.9 Mstates/s` CUDA `<= 63`-bit, portable `<= 31`-bit Vulkan SPIR-V `run_exact_bfs_u32` on Intel/AMD/NVIDIA + optional `VK_KHR_shader_atomic_int64` `32..63`-bit + N-GPU `WorkDeque` + `tla-auto --gpu=auto` BLAKE3 CAS & CPU fallback). |
 
@@ -149,8 +149,21 @@ WORKDIR /workspace
 
 ---
 
-## 3. Copy-Pasteable `Makefile` (Local Dev + CI)
+## 3. Day-0 1-Command Onboarding (`goose tla init` + `goose tla review`) & Optional `Makefile`
 
+**Recommended (Stage 47B `CP-168a` — replaces the 190-line Makefile below for 98% of teams):**
+```bash
+# 1. One-time bootstrap (.gfork/store.v1 BLAKE3 CAS, 10-line CI workflow, 48-line cross-agent skill, optional pre-push hook):
+goose tla init --ci auto --skill auto --hook pre-push
+
+# 2. Daily pre-push & CI gate (0-flag fail-closed default: <50 ms warm CAS / 0.5–2.5 s edited hunk):
+goose tla review
+# For AI-assisted Tier-C prose review (<=4 KB semantic_packet -> --finalize HEAD pointer & scratch patch gate):
+goose tla review --format=agent
+goose tla review --finalize findings.json --verify-patch fix.diff --format=review-md
+```
+
+**Optional Legacy/Custom `Makefile` (when vendoring source via `third_party/gfork` + Java TLC parity):**
 Assumes your existing corpus lives in `specs/*.tla` with paired `specs/*.cfg` (and optional shared modules in `specs/lib/`). Works with Option A (`third_party/gfork`) locally and Option C (`GFORK_DIR=/opt/gfork GFORK_BIN_DIR=/opt/gfork/bin`) in CI.
 
 ```makefile

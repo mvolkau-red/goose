@@ -163,24 +163,47 @@ fn mk_set(mark: i64) -> i64 {
 }
 
 // The function of the key, value pairs in tmp[mark..]; keys are distinct.
+// Stage 47B (`CP-165`): insertion sort for `n <= 32`, Shell sort (Ciura gaps) for `n > 32`, bulk `words.resize`.
 fn mk_fun(mark: i64) -> i64 {
     let n = (tmp.len - mark) / 2;
-    for i in 1..n {
-        let k = tmp[mark + 2 * i];
-        let v = tmp[mark + 2 * i + 1];
-        var j = i - 1;
-        while j >= 0 && tmp[mark + 2 * j] > k {
-            tmp[mark + 2 * j + 2] = tmp[mark + 2 * j];
-            tmp[mark + 2 * j + 3] = tmp[mark + 2 * j + 1];
-            j -= 1;
+    if n <= 32 {
+        for i in 1..n {
+            let k = tmp[mark + 2 * i];
+            let v = tmp[mark + 2 * i + 1];
+            var j = i - 1;
+            while j >= 0 && tmp[mark + 2 * j] > k {
+                tmp[mark + 2 * j + 2] = tmp[mark + 2 * j];
+                tmp[mark + 2 * j + 3] = tmp[mark + 2 * j + 1];
+                j -= 1;
+            }
+            tmp[mark + 2 * j + 2] = k;
+            tmp[mark + 2 * j + 3] = v;
         }
-        tmp[mark + 2 * j + 2] = k;
-        tmp[mark + 2 * j + 3] = v;
+    } else {
+        var gap: i64 = 1;
+        while gap < n / 3 { gap = gap * 3 + 1; }
+        while gap >= 1 {
+            for i in gap..n {
+                let k = tmp[mark + 2 * i];
+                let v = tmp[mark + 2 * i + 1];
+                var j = i;
+                while j >= gap && tmp[mark + 2 * (j - gap)] > k {
+                    tmp[mark + 2 * j] = tmp[mark + 2 * (j - gap)];
+                    tmp[mark + 2 * j + 1] = tmp[mark + 2 * (j - gap) + 1];
+                    j -= gap;
+                }
+                tmp[mark + 2 * j] = k;
+                tmp[mark + 2 * j + 1] = v;
+            }
+            gap = gap / 3;
+        }
     }
     let off = words.len;
-    for i in mark..tmp.len { words.push(tmp[i] as! u32); }
+    let cnt = tmp.len - mark;
+    words.resize(off + cnt, 0);
+    for i in 0..cnt { words[off + i] = tmp[mark + i] as! u32; }
     tmp.resize(mark);
-    return intern(V_FUN, off, words.len - off);
+    return intern(V_FUN, off, cnt);
 }
 
 // Stage 44A (`CP-124`): Branchless `select()` binary search in `set_pos` & `fun_at` (kills mispredict storms!).
@@ -311,25 +334,28 @@ recursive fn fmt(v: i64) {
 // ---- helpers the generated code calls (the interpreter has its own inline versions)
 
 // f with the value at key replaced, or -1 when f is not a function or key is not in its domain.
+// Stage 47B (`CP-165`): branchless `select()` binary search + single `words.resize` copy.
 fn fun_with(f: i64, key: i64, val: i64) -> i64 {
     if vk(f) != V_FUN { return -1; }
-    let n = vlen(f) / 2;
+    let n = vlen(f) >> 1;
+    if n == 0 { return -1; }
     let foff = vh[f].off;
     var lo: i64 = 0;
     var hi = n;
-    var p: i64 = -1;
     while lo < hi {
-        let m = (lo + hi) / 2;
-        let k = words[foff + 2 * m] as i64;
-        if k == key { p = m; break; }
-        if k < key { lo = m + 1; } else { hi = m; }
+        let m = (lo + hi) >> 1;
+        let lt = words[foff + 2 * m] < key;
+        lo = select(lt, m + 1, lo);
+        hi = select(lt, hi, m);
     }
-    if p < 0 { return -1; }
-    if words[foff + 2 * p + 1] == val { return f; }
+    if lo >= n || words[foff + 2 * lo] != key { return -1; }
+    if words[foff + 2 * lo + 1] == val { return f; }
     let off = words.len;
-    for j in 0..2 * n { words.push(words[foff + j]); }
-    words[off + 2 * p + 1] = val as! u32;
-    return intern(V_FUN, off, 2 * n);
+    let wlen = 2 * n;
+    words.resize(off + wlen, 0);
+    for j in 0..wlen { words[off + j] = words[foff + j]; }
+    words[off + 2 * lo + 1] = val as! u32;
+    return intern(V_FUN, off, wlen);
 }
 
 // a \o b for strings.

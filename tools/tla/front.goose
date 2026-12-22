@@ -469,16 +469,67 @@ fn lex(from: i64) {
 // Identifier text is interned to a small integer, the name id.
 struct Name { a: i64, b: i64 }
 var names: Name[>..] = [];
+// Stage 47B (`CP-165`): O(1) open-addressed name interning table (`0` = empty, `idx + 1` = occupied).
+var names_ht_slots: i64[>..] = [];
+var names_ht_hash:  u64[>..] = [];
+
+pure fn name_fnv1a(s: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for c in s { h ^= c; h *= 0x100000001b3; }
+    return h;
+}
+
+fn names_ht_rehash(new_cap: i64) {
+    names_ht_slots.clear();
+    names_ht_hash.clear();
+    names_ht_slots.resize(new_cap, 0);
+    names_ht_hash.resize(new_cap, 0);
+    let mask = (new_cap - 1) as! u64;
+    for i in 0..names.len {
+        let h = name_fnv1a(src[names[i].a..names[i].b]);
+        var pos = (h & mask) as! i64;
+        while names_ht_slots[pos] != 0 { pos = (((pos + 1) as! u64) & mask) as! i64; }
+        names_ht_slots[pos] = i + 1;
+        names_ht_hash[pos] = h;
+    }
+}
 
 fn name_of(s: const u8[:]) -> i64 {
-    for nm, i in names { if src[nm.a..nm.b] == s { return i; } }
+    if names_ht_slots.len == 0 {
+        for nm, i in names { if src[nm.a..nm.b] == s { return i; } }
+        return -1;
+    }
+    let h = name_fnv1a(s);
+    let mask = (names_ht_slots.len - 1) as! u64;
+    var pos = (h & mask) as! i64;
+    while names_ht_slots[pos] != 0 {
+        let idx = names_ht_slots[pos] - 1;
+        if names_ht_hash[pos] == h && src[names[idx].a..names[idx].b] == s { return idx; }
+        pos = (((pos + 1) as! u64) & mask) as! i64;
+    }
     return -1;
 }
 fn name_id(a: i64, b: i64) -> i64 {
     let s = src[a..b];
-    for nm, i in names { if src[nm.a..nm.b] == s { return i; } }
+    let need = (names.len + 1) * 2;
+    if names_ht_slots.len < need {
+        var cap: i64 = if names_ht_slots.len > 0 { names_ht_slots.len } else { 128 };
+        while cap < need { cap *= 2; }
+        names_ht_rehash(cap);
+    }
+    let h = name_fnv1a(s);
+    let mask = (names_ht_slots.len - 1) as! u64;
+    var pos = (h & mask) as! i64;
+    while names_ht_slots[pos] != 0 {
+        let idx = names_ht_slots[pos] - 1;
+        if names_ht_hash[pos] == h && src[names[idx].a..names[idx].b] == s { return idx; }
+        pos = (((pos + 1) as! u64) & mask) as! i64;
+    }
     names.push(Name { a: a, b: b });
-    return names.len - 1;
+    let idx = names.len - 1;
+    names_ht_slots[pos] = idx + 1;
+    names_ht_hash[pos] = h;
+    return idx;
 }
 fn name_text(id: i64) -> const u8[:] { src[names[id].a..names[id].b] }
 
@@ -1520,27 +1571,37 @@ fn parse_module() {
             fence = -1;
             continue;
         }
-        if t.k == T_ID && s == "RECURSIVE" {
-            // RECURSIVE Op(_, _): a definition may call itself, which needs no declaration here
+        var is_local = false;
+        if t.k == T_ID && s == "LOCAL" {
+            is_local = true;
+            pos += 1;
+            t = toks[pos];
+            if t.k != T_ID { fail(t.line, "LOCAL must precede an operator definition, RECURSIVE, or INSTANCE"); }
+        }
+        let s2 = src[t.a..t.b];
+        if t.k == T_ID && s2 == "RECURSIVE" {
+            // RECURSIVE Op(_, _) / RECURSIVE F(_(_), _) / LOCAL RECURSIVE Op(_):
+            // balanced-paren scan; exact direct & mutual cycles are marked by `mark_recursive_defs()`.
             pos += 1;
             fence = 0;
             loop {
                 ident();
-                if kind() == T_LP { while kind() != T_RP && kind() != T_EOF { pos += 1; } expect(T_RP, ")"); }
+                if kind() == T_LP {
+                    var pdep: i64 = 1;
+                    pos += 1;
+                    while pdep > 0 && kind() != T_EOF {
+                        if kind() == T_LP { pdep += 1; }
+                        else if kind() == T_RP { pdep -= 1; }
+                        pos += 1;
+                    }
+                    if pdep != 0 { fail(t.line, "unclosed '(' in RECURSIVE declaration"); }
+                }
                 if kind() != T_COMMA { break; }
                 pos += 1;
             }
             fence = -1;
             continue;
         }
-        var is_local = false;
-        if t.k == T_ID && s == "LOCAL" {
-            is_local = true;
-            pos += 1;
-            t = toks[pos];
-            if t.k != T_ID { fail(t.line, "LOCAL must precede an operator definition or INSTANCE"); }
-        }
-        let s2 = src[t.a..t.b];
         if !is_local && t.k == T_ID && (s2 == "THEOREM" || s2 == "LEMMA" || s2 == "PROPOSITION" || s2 == "COROLLARY") {
             // a theorem and its proof are for the prover, not the checker: skipped up to the next
             // token in column 0 (the next unit of the module), as TLC does not check them either
@@ -2455,12 +2516,197 @@ recursive fn mark_live(n: i64) {
     if k == N_SUBST { mark_live(nd.a); }
 }
 
+// Stage 47B (`CP-165`): Post-resolution Tarjan SCC pass over `defs[]` (`N_DEF`/`N_APPLY`).
+// Marks `defs[d].is_rec = true` on EVERY direct, mutual, `INSTANCE`, or `LET` cycle,
+// and computes a converged multi-pass fixpoint for `read_mask`/`prime_mask` on recursive defs!
+var scc_adj_head: i64[>..] = [];
+var scc_adj_to:   i64[>..] = [];
+var scc_adj_next: i64[>..] = [];
+var scc_seen_nd:  i64[>..] = [];
+var scc_cur_def:  i64      = -1;
+
+recursive fn scc_collect_edges(n: i64) {
+    if n < 0 || n >= nodes.len { return; }
+    if scc_seen_nd[n] == scc_cur_def { return; }
+    scc_seen_nd[n] = scc_cur_def;
+    let nd = nodes[n];
+    let k = nd.k;
+    if (k == N_DEF || k == N_APPLY) && nd.a >= 0 && nd.a < defs.len {
+        let eidx = scc_adj_to.len;
+        scc_adj_to.push(nd.a);
+        scc_adj_next.push(scc_adj_head[scc_cur_def]);
+        scc_adj_head[scc_cur_def] = eidx;
+    }
+    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    if !raw_kids {
+        for i in 0..nd.n { scc_collect_edges(kid(n, i)); }
+    }
+    if a_ref(n) { scc_collect_edges(nd.a); }
+    if b_ref(k) { scc_collect_edges(nd.b); }
+    if k == N_IF { scc_collect_edges(nd.c); }
+    if k == N_SUBST { scc_collect_edges(nd.a); }
+}
+
+var tj_idx:     i64[>..] = [];
+var tj_low:     i64[>..] = [];
+var tj_onstk:   u8[>..]  = [];
+var tj_stk:     i64[>..] = [];
+var tj_next:    i64      = 0;
+
+var tj_comp: i64[>..] = [];
+recursive fn tarjan_visit_rec(v: i64) {
+    tj_idx[v] = tj_next;
+    tj_low[v] = tj_next;
+    tj_next += 1;
+    tj_stk.push(v);
+    tj_onstk[v] = 1;
+    var e = scc_adj_head[v];
+    while e >= 0 {
+        let w = scc_adj_to[e];
+        if w == v { defs[v].is_rec = true; }
+        if tj_idx[w] < 0 {
+            tarjan_visit_rec(w);
+            if tj_low[w] < tj_low[v] { tj_low[v] = tj_low[w]; }
+        } else if tj_onstk[w] != 0 {
+            if tj_idx[w] < tj_low[v] { tj_low[v] = tj_idx[w]; }
+        }
+        e = scc_adj_next[e];
+    }
+    if tj_low[v] == tj_idx[v] {
+        tj_comp.clear();
+        loop {
+            let w = tj_stk.pop();
+            tj_onstk[w] = 0;
+            tj_comp.push(w);
+            if w == v { break; }
+        }
+        if tj_comp.len > 1 {
+            for m in tj_comp { defs[m].is_rec = true; }
+        }
+    }
+}
+
+fn mark_recursive_defs() {
+    let nd = defs.len;
+    if nd == 0 { return; }
+    scc_adj_head.clear();
+    scc_adj_head.resize(nd, -1);
+    scc_adj_to.clear();
+    scc_adj_next.clear();
+    scc_seen_nd.clear();
+    scc_seen_nd.resize(nodes.len, -1);
+    for d in 0..nd {
+        if defs[d].has_ho || defs[d].body < 0 { continue; }
+        scc_cur_def = d;
+        scc_collect_edges(defs[d].body);
+    }
+    tj_idx.clear(); tj_idx.resize(nd, -1);
+    tj_low.clear(); tj_low.resize(nd, 0);
+    tj_onstk.clear(); tj_onstk.resize(nd, 0);
+    tj_stk.clear();
+    tj_next = 0;
+    for d in 0..nd {
+        if tj_idx[d] < 0 { tarjan_visit_rec(d); }
+    }
+    // Release temporary SCC scratch tables.
+    scc_adj_head.clear(); scc_adj_to.clear(); scc_adj_next.clear(); scc_seen_nd.clear();
+    tj_idx.clear(); tj_low.clear(); tj_onstk.clear(); tj_stk.clear(); tj_comp.clear();
+}
+
+// SCC fixpoint for `read_mask`/`prime_mask` on recursive defs (sound POR & guard classification on mutual recursion!).
+fn stabilize_rec_masks() {
+    var rec_defs: i64[>..] = [];
+    for d in 0..defs.len { if defs[d].is_rec && !defs[d].has_ho && defs[d].body >= 0 { rec_defs.push(d); } }
+    if rec_defs.len == 0 { return; }
+    // Seed initial masks on recursive def bodies, then iterate monotonically to exact fixed point.
+    for d in rec_defs {
+        let _ = read_mask(defs[d].body);
+        let _ = prime_mask(defs[d].body);
+    }
+    let max_iters = if defs.len + 1 > 256 { defs.len + 1 } else { 256 };
+    for _ in 0..max_iters {
+        var changed = false;
+        for d in rec_defs {
+            let b = defs[d].body;
+            let old_r = read_mask(b);
+            let old_p = prime_mask(b);
+            let rslot = nodes[b].rm;
+            let pslot = nodes[b].pm;
+            let nr = recompute_node_rm(b);
+            let np = recompute_node_pm(b);
+            let ur = vm_or(old_r, nr);
+            let up = vm_or(old_p, np);
+            if !vm_eq(ur, old_r) { rmasks[rslot] = ur; changed = true; }
+            if !vm_eq(up, old_p) { pmasks[pslot] = up; changed = true; }
+        }
+        if !changed { break; }
+    }
+    // Snapshot converged recursive-body masks, clear all stale intermediate/call-site `.rm`/`.pm` slots,
+    // and re-seed ONLY the converged recursive bodies so every `N_DEF`/`N_PRIME`/wrapper computes exact masks on demand!
+    var saved_r: VMask[>..] = [];
+    var saved_p: VMask[>..] = [];
+    for d in rec_defs {
+        saved_r.push(read_mask(defs[d].body));
+        saved_p.push(prime_mask(defs[d].body));
+    }
+    rmasks.clear();
+    pmasks.clear();
+    for idx in first_resolved..nodes.len {
+        nodes[idx].rm = -1;
+        nodes[idx].pm = -1;
+    }
+    for i in 0..rec_defs.len {
+        let b = defs[rec_defs[i]].body;
+        nodes[b].rm = rmasks.len;
+        rmasks.push(saved_r[i]);
+        nodes[b].pm = pmasks.len;
+        pmasks.push(saved_p[i]);
+    }
+}
+
+recursive fn recompute_node_rm(n: i64) -> VMask {
+    if n < 0 { return vm_zero(); }
+    let k = nodes[n].k;
+    if k == N_VAR { var m = vm_zero(); vm_set(m, nodes[n].a); return m; }
+    if k == N_DEF { return read_mask(defs[nodes[n].a].body); }
+    var m = vm_zero();
+    if k == N_APPLY { m = read_mask(defs[nodes[n].a].body); }
+    if k == N_SUBST { return recompute_node_rm(nodes[n].a); }
+    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
+    if !raw_kids { for i in 0..nodes[n].n { m = vm_or(m, recompute_node_rm(kid(n, i))); } }
+    if a_ref(n) { m = vm_or(m, recompute_node_rm(nodes[n].a)); }
+    if b_ref(k) { m = vm_or(m, recompute_node_rm(nodes[n].b)); }
+    if k == N_IF { m = vm_or(m, recompute_node_rm(nodes[n].c)); }
+    if nodes[n].rm >= 0 { rmasks[nodes[n].rm] = vm_or(rmasks[nodes[n].rm], m); }
+    return m;
+}
+
+recursive fn recompute_node_pm(n: i64) -> VMask {
+    if n < 0 { return vm_zero(); }
+    let k = nodes[n].k;
+    if k == N_PRIME || k == N_UNCHANGED { return recompute_node_rm(nodes[n].a); }
+    if k == N_VAR || k == N_ENABLED { return vm_zero(); }
+    if k == N_DEF { return prime_mask(defs[nodes[n].a].body); }
+    var m = vm_zero();
+    if k == N_APPLY { m = prime_mask(defs[nodes[n].a].body); }
+    if k == N_SUBST { return recompute_node_pm(nodes[n].a); }
+    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
+    if !raw_kids { for i in 0..nodes[n].n { m = vm_or(m, recompute_node_pm(kid(n, i))); } }
+    if a_ref(n) { m = vm_or(m, recompute_node_pm(nodes[n].a)); }
+    if b_ref(k) { m = vm_or(m, recompute_node_pm(nodes[n].b)); }
+    if k == N_IF { m = vm_or(m, recompute_node_pm(nodes[n].c)); }
+    if nodes[n].pm >= 0 { pmasks[nodes[n].pm] = vm_or(pmasks[nodes[n].pm], m); }
+    return m;
+}
+
 fn mark_constants() {
+    mark_recursive_defs();
     for n in first_resolved..nodes.len { nodes[n].isk = -1; }
     for d in 0..defs.len { if !defs[d].has_ho { mark_live(defs[d].body); } }
     for a in assumes { mark_live(a); }
     for n in first_resolved..nodes.len { if nodes[n].isk < 0 { nodes[n].isk = 0; } }
     scope.clear();
+    stabilize_rec_masks();
 }
 
 // The variables a node reads, and those it reads primed (cached 256-bit VMask side-tables).
@@ -2583,12 +2829,13 @@ recursive fn flatten_spec(n: i64) {
     spec_leaves.push(n);
 }
 // Does the formula n state something temporal at its top (so a definition is looked through, and Init is not)?
-recursive fn has_temporal_top(n: i64) -> bool {
+recursive fn has_temporal_top(n: i64, depth: i64 = 0) -> bool {
+    if n < 0 || depth > 64 { return false; }
     let k = nodes[n].k;
     if k == N_TEMPORAL || k == N_BOXACT || k == N_LEADSTO { return true; }
-    if k == N_DEF { return has_temporal_top(defs[nodes[n].a].body); }
-    if k == N_FORALL { return has_temporal_top(nodes[n].a); }
-    if k == N_AND { for i in 0..nodes[n].n { if has_temporal_top(kid(n, i)) { return true; } } }
+    if k == N_DEF { return has_temporal_top(defs[nodes[n].a].body, depth + 1); }
+    if k == N_FORALL { return has_temporal_top(nodes[n].a, depth + 1); }
+    if k == N_AND { for i in 0..nodes[n].n { if has_temporal_top(kid(n, i), depth + 1) { return true; } } }
     return false;
 }
 

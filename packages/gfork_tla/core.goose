@@ -254,28 +254,231 @@ fn resolve_target(spec_arg: const u8[:], cfg_arg: const u8[:] = "") -> Target {
     return Target { spec: spec_out[..], cfg: cfg_out[..], err: "" };
 }
 
-// Directory mode (`goose tla audit specs/`): returns every `<stem>.tla` + `<stem>.cfg` pair in `dir`.
-fn resolve_dir_targets(dir: const u8[:], out: Target[>..]&) {
-    out.clear();
-    var raw: u8[>..] = [];
-    if !list_dir(dir, raw) { return; }
-    var p: i64 = 0;
-    while p < raw.len {
-        let s = p;
-        while p < raw.len && raw[p] != '\n' { p += 1; }
-        let nm = raw[s..p];
-        if p < raw.len && raw[p] == '\n' { p += 1; }
-        if ends_with(nm, ".cfg") {
-            let stem = nm[..nm.len - 4];
-            var tla_p: u8[>..] = [];
-            var cfg_p: u8[>..] = [];
-            fs::join(tla_p, dir, str(stem, ".tla"));
-            fs::join(cfg_p, dir, nm);
-            if file_exists(tla_p) {
-                out.push(Target { spec: tla_p[..], cfg: cfg_p[..], err: "" });
+fn should_skip_scan_dir(nm: const u8[:]) -> bool {
+    return nm.len == 0 || nm == "." || nm == ".." || nm == ".git" || nm == ".gfork"
+        || nm == ".cache" || nm == ".work" || nm == "node_modules" || nm == "third_party"
+        || nm == "comptime-generated" || starts_with(nm, "build");
+}
+
+fn is_tla_ident_ch(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Parse `EXTENDS` and `INSTANCE` module names from a `.tla` source file (skips `\*` and `(* ... *)` comments).
+fn parse_tla_deps(tla_path: const u8[:], out_mods: csr::CsrBytes&) {
+    csr::csr_clear(out_mods);
+    var src: u8[>..] = [];
+    if !read_file(tla_path, src) { return; }
+    var i: i64 = 0;
+    let n = src.len;
+    var blk_depth: i64 = 0;
+    var in_extends = false;
+    while i < n {
+        if blk_depth > 0 {
+            if i + 1 < n && src[i] == '(' && src[i + 1] == '*' { blk_depth += 1; i += 2; continue; }
+            if i + 1 < n && src[i] == '*' && src[i + 1] == ')' { blk_depth -= 1; i += 2; continue; }
+            i += 1;
+            continue;
+        }
+        if i + 1 < n && src[i] == '(' && src[i + 1] == '*' { blk_depth = 1; i += 2; continue; }
+        if i + 1 < n && src[i] == '\\' && src[i + 1] == '*' {
+            while i < n && src[i] != '\n' { i += 1; }
+            continue;
+        }
+        if src[i] == '"' {
+            i += 1;
+            while i < n && src[i] != '"' {
+                if src[i] == '\\' && i + 1 < n { i += 2; } else { i += 1; }
+            }
+            if i < n { i += 1; }
+            continue;
+        }
+        if is_tla_ident_ch(src[i]) {
+            let s = i;
+            while i < n && is_tla_ident_ch(src[i]) { i += 1; }
+            let tok = src[s..i];
+            if tok == "EXTENDS" {
+                in_extends = true;
+                continue;
+            }
+            if tok == "INSTANCE" {
+                in_extends = false;
+                while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
+                let ms = i;
+                while i < n && is_tla_ident_ch(src[i]) { i += 1; }
+                if i > ms {
+                    let mod_nm = src[ms..i];
+                    if csr::csr_find(out_mods, mod_nm) < 0 { let _ = csr::csr_push(out_mods, mod_nm); }
+                }
+                continue;
+            }
+            if in_extends {
+                if tok == "VARIABLES" || tok == "VARIABLE" || tok == "CONSTANTS" || tok == "CONSTANT"
+                    || tok == "LOCAL" || tok == "ASSUME" || tok == "THEOREM" || tok == "RECURSIVE" {
+                    in_extends = false;
+                } else {
+                    if csr::csr_find(out_mods, tok) < 0 { let _ = csr::csr_push(out_mods, tok); }
+                    while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
+                    if i < n && src[i] == ',' { i += 1; } else { in_extends = false; }
+                }
+                continue;
+            }
+            continue;
+        }
+        if src[i] == '\n' && in_extends {
+            // Allow line wrap after comma, otherwise stop EXTENDS list on non-ident token.
+        } else if src[i] != ' ' && src[i] != '\t' && src[i] != '\r' && src[i] != ',' {
+            in_extends = false;
+        }
+        i += 1;
+    }
+}
+
+// Resolve a `.cfg` file inside `dir` to its owning `.tla` spec (supports multi-`.cfg` layouts!).
+fn resolve_spec_for_cfg(dir: const u8[:], cfg_nm: const u8[:], dir_tlas: const csr::CsrBytes&, out_spec: u8[>..]&) -> bool {
+    out_spec.clear();
+    if !ends_with(cfg_nm, ".cfg") { return false; }
+    let stem = cfg_nm[..cfg_nm.len - 4];
+    var cfg_full: u8[>..] = [];
+    fs::join(cfg_full, dir, cfg_nm);
+
+    // 1. Exact `<stem>.tla` sibling
+    let exact_nm = str(stem, ".tla");
+    if csr::csr_find(dir_tlas, exact_nm) >= 0 {
+        fs::join(out_spec, dir, exact_nm);
+        return true;
+    }
+
+    // 2. Explicit `\* @spec Foo.tla` directive inside `.cfg`
+    var cfg_src: u8[>..] = [];
+    if read_file(cfg_full, cfg_src) {
+        let tag = "@spec ";
+        let at = find(cfg_src, tag);
+        if at >= 0 {
+            var p = at + tag.len;
+            while p < cfg_src.len && (cfg_src[p] == ' ' || cfg_src[p] == '\t') { p += 1; }
+            let e0 = p;
+            while p < cfg_src.len && cfg_src[p] != '\n' && cfg_src[p] != '\r' && cfg_src[p] != ' ' && cfg_src[p] != '\t' { p += 1; }
+            if p > e0 {
+                let raw_nm = cfg_src[e0..p];
+                let nm_tla: u8[>..] = if ends_with(raw_nm, ".tla") { raw_nm[..] } else { str(raw_nm, ".tla") };
+                var cand: u8[>..] = [];
+                fs::join(cand, dir, nm_tla);
+                if file_exists(cand) { out_spec.append(cand); return true; }
             }
         }
     }
+
+    // 3. Longest `<Prefix>.tla` where `<stem>` begins with `<Prefix>_`, `<Prefix>-`, or `<Prefix>.`
+    var best_idx: i64 = -1;
+    var best_len: i64 = 0;
+    let nt = csr::csr_len(dir_tlas);
+    for ti in 0..nt {
+        let tnm = csr::csr_get(dir_tlas, ti);
+        if !ends_with(tnm, ".tla") { continue; }
+        let tstem = tnm[..tnm.len - 4];
+        if stem.len > tstem.len && starts_with(stem, tstem) {
+            let sep = stem[tstem.len];
+            if (sep == '_' || sep == '-' || sep == '.') && tstem.len > best_len {
+                best_len = tstem.len;
+                best_idx = ti;
+            }
+        }
+    }
+    if best_idx >= 0 {
+        fs::join(out_spec, dir, csr::csr_get(dir_tlas, best_idx));
+        return true;
+    }
+
+    // 4. Single `.tla` file in `dir` paired with multiple `.cfg` profiles (e.g. `small.cfg`, `full.cfg`)
+    if nt == 1 {
+        fs::join(out_spec, dir, csr::csr_get(dir_tlas, 0));
+        return true;
+    }
+    return false;
+}
+
+fn lex_gt(a: const u8[:], b: const u8[:]) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] > b[i]; }
+    }
+    return a.len > b.len;
+}
+
+// Recursive multi-`.cfg` discovery (iterative BFS over `root_dir`, skipping VCS/build/cache dirs).
+fn discover_all_targets(root_dir: const u8[:], out: Target[>..]&) {
+    out.clear();
+    if root_dir.len == 0 || !is_dir(root_dir) { return; }
+    var queue = csr::CsrBytes {};
+    var specs_buf = csr::CsrBytes {};
+    var cfgs_buf = csr::CsrBytes {};
+    let _ = csr::csr_push(queue, root_dir);
+    var qi: i64 = 0;
+    while qi < csr::csr_len(queue) {
+        let cur_dir = csr::csr_get(queue, qi);
+        qi += 1;
+        var raw: u8[>..] = [];
+        if !list_dir(cur_dir, raw) { continue; }
+        var tlas = csr::CsrBytes {};
+        var cfgs = csr::CsrBytes {};
+        var subdirs = csr::CsrBytes {};
+        var p: i64 = 0;
+        while p < raw.len {
+            let s = p;
+            while p < raw.len && raw[p] != '\n' { p += 1; }
+            let nm = raw[s..p];
+            if p < raw.len && raw[p] == '\n' { p += 1; }
+            if nm.len == 0 { continue; }
+            var full: u8[>..] = [];
+            fs::join(full, cur_dir, nm);
+            if is_dir(full) {
+                if !should_skip_scan_dir(nm) { let _ = csr::csr_push(subdirs, full); }
+            } else if ends_with(nm, ".tla") {
+                let _ = csr::csr_push(tlas, nm);
+            } else if ends_with(nm, ".cfg") {
+                let _ = csr::csr_push(cfgs, nm);
+            }
+        }
+        for ci in 0..csr::csr_len(cfgs) {
+            let cnm = csr::csr_get(cfgs, ci);
+            var spec_p: u8[>..] = [];
+            if resolve_spec_for_cfg(cur_dir, cnm, tlas, spec_p) {
+                var cfg_p: u8[>..] = [];
+                fs::join(cfg_p, cur_dir, cnm);
+                let _ = csr::csr_push(specs_buf, spec_p);
+                let _ = csr::csr_push(cfgs_buf, cfg_p);
+            }
+        }
+        for si in 0..csr::csr_len(subdirs) {
+            let _ = csr::csr_push(queue, csr::csr_get(subdirs, si));
+        }
+    }
+    // Deterministic lexicographic sort by `(cfg, spec)` via index permutation.
+    let nt = csr::csr_len(cfgs_buf);
+    var order: i64[>..] = [];
+    for i in 0..nt { order.push(i); }
+    for i in 1..nt {
+        let cur = order[i];
+        var j = i - 1;
+        while j >= 0 {
+            let cj = csr::csr_get(cfgs_buf, order[j]);
+            let cc = csr::csr_get(cfgs_buf, cur);
+            let gt = lex_gt(cj, cc) || (cj == cc && lex_gt(csr::csr_get(specs_buf, order[j]), csr::csr_get(specs_buf, cur)));
+            if !gt { break; }
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = cur;
+    }
+    for idx in order {
+        out.push(Target { spec: csr::csr_get(specs_buf, idx), cfg: csr::csr_get(cfgs_buf, idx), err: "" });
+    }
+}
+
+// Directory mode (`goose tla audit specs/`): recursive multi-`.cfg` discovery.
+fn resolve_dir_targets(dir: const u8[:], out: Target[>..]&) {
+    discover_all_targets(dir, out);
 }
 
 // Strip leading `CONSTANT`/`CONSTANTS` + whitespace from a `.cfg` assignment line.
@@ -524,8 +727,9 @@ fn lift_spec(spec: const u8[:], cfg: const u8[:], out_path: const u8[:] = "",
     return norm_rc(rc), out[..];
 }
 
-fn prove_spec(spec: const u8[:], cfg: const u8[:], k: i64 = 4, bmc: i64 = 16, rlimit: i64 = 2000000,
-              format: const u8[:] = "text", tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+fn prove_spec_libs(spec: const u8[:], cfg: const u8[:], k: i64, bmc: i64, rlimit: i64,
+                   format: const u8[:], tlc_bin: const u8[:], timeout_ms: i64,
+                   libs: const (const u8[:])[:]) -> i64, u8[] {
     let t = resolve_target(spec, cfg);
     if t.err.len > 0 { return 2, copy(t.err); }
     let tools = discover_tools(tlc_bin);
@@ -534,6 +738,7 @@ fn prove_spec(spec: const u8[:], cfg: const u8[:], k: i64 = 4, bmc: i64 = 16, rl
     var err1: u8[>..] = [];
     var av1: (const u8[:])[>..] = [tools.tla2goose, "--prove", t.spec];
     if t.cfg.len > 0 { av1.push(t.cfg); }
+    for lb in libs { if lb.len > 0 { av1.push(lb); } }
     let rc1 = proc::run_args(av1, smt, err1, "", "", timeout_ms);
     if rc1 == -2 { return 124, "timeout exceeded"; }
     if rc1 != 0 || smt.len == 0 {
@@ -557,6 +762,12 @@ fn prove_spec(spec: const u8[:], cfg: const u8[:], k: i64 = 4, bmc: i64 = 16, rl
     if rc2 == -2 { return 124, "timeout exceeded"; }
     if out2.len == 0 && err2.len > 0 { return norm_rc(rc2), err2[..]; }
     return norm_rc(rc2), out2[..];
+}
+
+fn prove_spec(spec: const u8[:], cfg: const u8[:], k: i64 = 4, bmc: i64 = 16, rlimit: i64 = 2000000,
+              format: const u8[:] = "text", tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+    let no_libs: (const u8[:])[>..] = [];
+    return prove_spec_libs(spec, cfg, k, bmc, rlimit, format, tlc_bin, timeout_ms, no_libs[..]);
 }
 
 // Side-by-side Java TLC (`tla2tools.jar`) vs Gfork exact distinct-state parity checker.

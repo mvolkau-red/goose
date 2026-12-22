@@ -10,6 +10,7 @@
 #platform script;
 import blake3;
 import cas;
+import json;
 
 fn is_ident_byte(c: u8) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
@@ -329,21 +330,40 @@ fn split_leaf_invariants(
     }
 }
 
-fn hash_file_stat(h: blake3::Hasher&, path: const u8[:]) {
-    let st, ok = stat(path);
-    if !ok {
-        blake3::update(h, str("BIN:", path, "\0"));
-        return;
+// Stage 47B (`CP-165` + `CP-166`): Resolve bare tool names on PATH & hash by pure content BLAKE3 via `cas::StatMemo`.
+fn resolve_tool_on_path(bin: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if path_exists(bin) { out.append(bin); return; }
+    var path_env: u8[>..] = [];
+    if !env("PATH", path_env) || path_env.len == 0 { out.append(bin); return; }
+    let sep: u8 = if TARGET_OS == "windows" { ';' } else { ':' };
+    var p: i64 = 0;
+    while p < path_env.len {
+        var e = p;
+        while e < path_env.len && path_env[e] != sep { e += 1; }
+        if e > p {
+            var cand: u8[>..] = [];
+            fs::join(cand, path_env[p..e], bin);
+            if path_exists(cand[..]) { out.append(cand[..]); return; }
+            if TARGET_OS == "windows" && !(bin.len >= 4 && bin[bin.len - 4..] == ".exe") {
+                cand.append(".exe");
+                if path_exists(cand[..]) { out.append(cand[..]); return; }
+            }
+        }
+        p = e + 1;
     }
-    blake3::update(h, str(path, ":", st.size, ":", st.mtime_ns, "\0"));
+    out.append(bin);
 }
 
-fn hash_file_contents(h: blake3::Hasher&, path: const u8[:]) {
-    var buf: u8[>..] = [];
-    if !read_file(path, buf) { return; }
-    blake3::update(h, str("FILE:", path, ":", buf.len, "\0"));
-    blake3::update(h, buf);
-    blake3::update(h, "\0");
+fn hash_file_content_memo(h: blake3::Hasher&, memo: cas::StatMemo&, tag: const u8[:], path: const u8[:], cas_root: const u8[:]) {
+    var resolved: u8[>..] = [];
+    resolve_tool_on_path(path, resolved);
+    var hex: u8[>..] = [];
+    if cas::hash_file_memo(memo, resolved[..], hex, cas_root) {
+        blake3::update(h, str(tag, ":", hex[..], "\0"));
+        return;
+    }
+    blake3::update(h, str(tag, ":MISSING:", path, "\0"));
 }
 
 fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
@@ -354,52 +374,158 @@ fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
     return a.len < b.len;
 }
 
-fn hash_tla_dir_sorted(h: blake3::Hasher&, dir: const u8[:], skip_file: const u8[:], sibling_out: u8[>..]&) {
-    if dir.len == 0 { return; }
-    var dir_ents: u8[>..] = [];
-    if !list_dir(dir, dir_ents) { return; }
-    var starts: i64[>..] = [];
-    var ends: i64[>..] = [];
-    var di: i64 = 0;
-    while di < dir_ents.len {
-        var de = di;
-        while de < dir_ents.len && dir_ents[de] != '\n' { de += 1; }
-        let ent = dir_ents[di..de];
-        if ent.len > 4 && ent[ent.len - 4..] == ".tla" {
-            starts.push(di);
-            ends.push(de);
+pure fn is_std_tla_mod(nm: const u8[:]) -> bool {
+    return nm == "Naturals" || nm == "Integers" || nm == "Reals" || nm == "Sequences" ||
+           nm == "FiniteSets" || nm == "TLC" || nm == "Bags" || nm == "Json" ||
+           nm == "Randomization" || nm == "SequencesExt" || nm == "FiniteSetsExt" ||
+           nm == "Functions" || nm == "Relation" || nm == "Graphs";
+}
+
+// Extracts module names referenced by `EXTENDS M1, M2` or `[LOCAL] INSTANCE M` from comment-stripped TLA+ text.
+fn extract_tla_refs(norm: const u8[:], out_buf: u8[>..]&, out_s: i64[>..]&, out_e: i64[>..]&) {
+    var i: i64 = 0;
+    while i < norm.len {
+        if norm[i] == '"' {
+            i += 1;
+            while i < norm.len && norm[i] != '"' {
+                if norm[i] == '\\' && i + 1 < norm.len { i += 2; continue; }
+                i += 1;
+            }
+            if i < norm.len { i += 1; }
+            continue;
         }
-        di = de + 1;
-    }
-    // Simple deterministic insertion sort over directory entries.
-    var i: i64 = 1;
-    while i < starts.len {
-        var j = i;
-        while j > 0 && bytes_lt(dir_ents[starts[j]..ends[j]], dir_ents[starts[j - 1]..ends[j - 1]]) {
-            let ts = starts[j];
-            starts[j] = starts[j - 1];
-            starts[j - 1] = ts;
-            let te = ends[j];
-            ends[j] = ends[j - 1];
-            ends[j - 1] = te;
-            j -= 1;
+        if is_ident_byte(norm[i]) {
+            let s = i;
+            while i < norm.len && is_ident_byte(norm[i]) { i += 1; }
+            let tok = norm[s..i];
+            if tok == "EXTENDS" {
+                var p = i;
+                loop {
+                    while p < norm.len && (norm[p] == ' ' || norm[p] == '\t' || norm[p] == '\n') { p += 1; }
+                    if p >= norm.len || !is_ident_byte(norm[p]) { break; }
+                    let ms = p;
+                    while p < norm.len && is_ident_byte(norm[p]) { p += 1; }
+                    let mn = norm[ms..p];
+                    if !is_std_tla_mod(mn) {
+                        out_s.push(out_buf.len);
+                        out_buf.append(mn);
+                        out_e.push(out_buf.len);
+                    }
+                    while p < norm.len && (norm[p] == ' ' || norm[p] == '\t' || norm[p] == '\n') { p += 1; }
+                    if p < norm.len && norm[p] == ',' { p += 1; continue; }
+                    break;
+                }
+                i = p;
+                continue;
+            }
+            if tok == "INSTANCE" {
+                var p = i;
+                while p < norm.len && (norm[p] == ' ' || norm[p] == '\t' || norm[p] == '\n') { p += 1; }
+                if p < norm.len && is_ident_byte(norm[p]) {
+                    let ms = p;
+                    while p < norm.len && is_ident_byte(norm[p]) { p += 1; }
+                    let mn = norm[ms..p];
+                    if !is_std_tla_mod(mn) {
+                        out_s.push(out_buf.len);
+                        out_buf.append(mn);
+                        out_e.push(out_buf.len);
+                    }
+                }
+                i = p;
+                continue;
+            }
+            continue;
         }
         i += 1;
     }
+}
+
+fn find_tla_mod_file(mod_name: const u8[:], spec_dir: const u8[:], search_dirs: const u8[:], out_path: u8[>..]&) -> bool {
+    out_path.clear();
+    let fname = str(mod_name, ".tla");
+    if spec_dir.len > 0 {
+        fs::join(out_path, spec_dir, fname[..]);
+        if path_exists(out_path[..]) { return true; }
+    }
+    var p: i64 = 0;
+    while p < search_dirs.len {
+        var e = p;
+        while e < search_dirs.len && search_dirs[e] != '\n' { e += 1; }
+        if e > p {
+            out_path.clear();
+            fs::join(out_path, search_dirs[p..e], fname[..]);
+            if path_exists(out_path[..]) { return true; }
+        }
+        p = e + 1;
+    }
+    out_path.clear();
+    return false;
+}
+
+// Stage 47B (`CP-165` + `CP-166`): BFS-only transitive EXTENDS/INSTANCE closure over `spec_dir -> --lib -> TLA_LIBRARY`,
+// sorted by logical module name (10-200x faster on corporate dirs, immune to unrelated sibling files & path poisoning!).
+fn hash_tla_closure(h: blake3::Hasher&, root_norm: const u8[:], spec_dir: const u8[:],
+                    search_dirs: const u8[:], sibling_out: u8[>..]&) {
+    var names_buf: u8[>..] = [];
+    var names_s: i64[>..] = [];
+    var names_e: i64[>..] = [];
+    var body_buf: u8[>..] = [];
+    var body_s: i64[>..] = [];
+    var body_e: i64[>..] = [];
+
+    var q_buf: u8[>..] = [];
+    var q_s: i64[>..] = [];
+    var q_e: i64[>..] = [];
+    extract_tla_refs(root_norm, q_buf, q_s, q_e);
+
+    var qi: i64 = 0;
+    var fpath: u8[>..] = [];
     var raw_buf: u8[>..] = [];
     var norm_buf: u8[>..] = [];
-    for k in 0..starts.len {
-        let ent = dir_ents[starts[k]..ends[k]];
-        if skip_file.len > 0 && ent == skip_file { continue; }
-        var ep: u8[>..] = [];
-        fs::join(ep, dir, ent);
+    while qi < q_s.len && names_s.len < 512 {
+        let mn = q_buf[q_s[qi]..q_e[qi]];
+        qi += 1;
+        var seen = false;
+        for si in 0..names_s.len {
+            if names_buf[names_s[si]..names_e[si]] == mn { seen = true; break; }
+        }
+        if seen { continue; }
+        if !find_tla_mod_file(mn, spec_dir, search_dirs, fpath) { continue; }
         raw_buf.clear();
-        if !read_file(ep, raw_buf) { continue; }
+        if !read_file(fpath[..], raw_buf) { continue; }
         normalize_tla_source(raw_buf[..], norm_buf);
-        blake3::update(h, str("TLA:", ent, ":", norm_buf.len, "\0"));
-        blake3::update(h, norm_buf);
+        names_s.push(names_buf.len);
+        names_buf.append(mn);
+        names_e.push(names_buf.len);
+        body_s.push(body_buf.len);
+        body_buf.append(norm_buf[..]);
+        body_e.push(body_buf.len);
+        extract_tla_refs(norm_buf[..], q_buf, q_s, q_e);
+    }
+
+    // Sort discovered modules by logical module name so CAS keys are 100% deterministic & path-independent.
+    var ord: i64[>..] = [];
+    for k in 0..names_s.len { ord.push(k); }
+    var ii: i64 = 1;
+    while ii < ord.len {
+        var jj = ii;
+        while jj > 0 && bytes_lt(names_buf[names_s[ord[jj]]..names_e[ord[jj]]],
+                                 names_buf[names_s[ord[jj - 1]]..names_e[ord[jj - 1]]]) {
+            let tmp_i = ord[jj];
+            ord[jj] = ord[jj - 1];
+            ord[jj - 1] = tmp_i;
+            jj -= 1;
+        }
+        ii += 1;
+    }
+    for k in 0..ord.len {
+        let idx = ord[k];
+        let mn = names_buf[names_s[idx]..names_e[idx]];
+        let nb = body_buf[body_s[idx]..body_e[idx]];
+        blake3::update(h, str("MOD:", mn, ":", nb.len, "\0"));
+        blake3::update(h, nb);
         blake3::update(h, "\0");
-        sibling_out.append(norm_buf);
+        sibling_out.append(nb);
         sibling_out.push('\n');
     }
 }
@@ -690,19 +816,34 @@ fn run_main(av: u8[:][:]) -> i64 {
     else if sl == 0 { spec_dir.append("/"); spec_base.append(spec_path[1..]); }
     else { spec_dir.append("."); spec_base.append(spec_path); }
 
+    var cas_root: u8[>..] = [];
+    cas::discover_base_dir(spec_path, cas_root);
+    var stat_memo = cas::StatMemo {};
+    defer cas::stat_memo_flush(stat_memo);
+
+    // Combine explicit `--lib` dirs + `TLA_LIBRARY` env dirs for BFS EXTENDS/INSTANCE closure!
+    var search_dirs: u8[>..] = [];
+    search_dirs.append(lib_dirs[..]);
+    if search_dirs.len > 0 && search_dirs[search_dirs.len - 1] != '\n' { search_dirs.push('\n'); }
+    var tla_lib_env: u8[>..] = [];
+    if env("TLA_LIBRARY", tla_lib_env) && tla_lib_env.len > 0 {
+        let lsep: u8 = if TARGET_OS == "windows" { ';' } else { ':' };
+        var lp: i64 = 0;
+        while lp < tla_lib_env.len {
+            var le = lp;
+            while le < tla_lib_env.len && tla_lib_env[le] != lsep { le += 1; }
+            if le > lp {
+                search_dirs.append(tla_lib_env[lp..le]);
+                search_dirs.push('\n');
+            }
+            lp = le + 1;
+        }
+    }
+
     var h_sib = blake3::Hasher { .. };
     blake3::init(h_sib);
     var sibling_tla: u8[>..] = [];
-    hash_tla_dir_sorted(h_sib, spec_dir, spec_base, sibling_tla);
-    var hlp: i64 = 0;
-    while hlp < lib_dirs.len {
-        var hle = hlp;
-        while hle < lib_dirs.len && lib_dirs[hle] != '\n' { hle += 1; }
-        if hle > hlp && lib_dirs[hlp..hle] != spec_dir {
-            hash_tla_dir_sorted(h_sib, lib_dirs[hlp..hle], "", sibling_tla);
-        }
-        hlp = hle + 1;
-    }
+    hash_tla_closure(h_sib, norm_spec[..], spec_dir[..], search_dirs[..], sibling_tla);
     var sib_dig: u8[32] = [0; 32];
     blake3::finalize(h_sib, sib_dig);
     var sib_hex: u8[>..] = [];
@@ -714,30 +855,29 @@ fn run_main(av: u8[:][:]) -> i64 {
     var inv_body_e: i64[>..] = [];
     split_leaf_invariants(norm_spec[..], graph_cfg[..], sibling_tla[..], inv_buf[..], inv_s[..], inv_e[..], graph_spec, inv_body_buf, inv_body_s, inv_body_e);
 
-    // Build `tla_graph1` key over comment-stripped (Init, Next, Consts, non-leaf defs, libs, runtime, tools, int32).
+    // Build `tla_graph2` key over comment-stripped (Init, Next, Consts, non-leaf defs, BFS closure, runtime, tools, int32).
+    // Uses pure content BLAKE3 via `cas::StatMemo` (immune to path/`mtime_ns`/PATH-only `"BIN:goose"` poisoning!).
     var h_env = blake3::Hasher { .. };
     blake3::init(h_env);
     blake3::update(h_env, graph_cfg);
-    blake3::update(h_env, "\0SIB\0");
+    blake3::update(h_env, "\0SIB2\0");
     blake3::update(h_env, sib_hex);
-    blake3::update(h_env, "\0LIB\0");
-    blake3::update(h_env, lib_dirs);
     if int32_mode { blake3::update(h_env, "\0INT32"); }
-    hash_file_stat(h_env, tlc_bin);
-    hash_file_stat(h_env, t2g_bin);
-    hash_file_stat(h_env, goose_bin);
-    hash_file_contents(h_env, src_v);
-    hash_file_contents(h_env, src_e);
-    hash_file_contents(h_env, src_l);
+    hash_file_content_memo(h_env, stat_memo, "TLC", tlc_bin, cas_root[..]);
+    hash_file_content_memo(h_env, stat_memo, "T2G", t2g_bin, cas_root[..]);
+    hash_file_content_memo(h_env, stat_memo, "GOOSE", goose_bin, cas_root[..]);
+    hash_file_content_memo(h_env, stat_memo, "RTV", src_v, cas_root[..]);
+    hash_file_content_memo(h_env, stat_memo, "RTE", src_e, cas_root[..]);
+    hash_file_content_memo(h_env, stat_memo, "RTL", src_l, cas_root[..]);
     var env_dig: u8[32] = [0; 32];
     blake3::finalize(h_env, env_dig);
     var env_hex: u8[>..] = [];
     blake3::to_hex(env_dig, env_hex);
 
     var graph_key: u8[>..] = [];
-    cas::key_hex2("tla_graph1", graph_spec[..], env_hex[..], graph_key);
+    cas::key_hex2("tla_graph2", graph_spec[..], env_hex[..], graph_key);
 
-    // Stage 42A Split `tla_graph1` / `tla_inv1` PASS CAS!
+    // Stage 42A + 47B (`CP-165`/`CP-166`) Split `tla_graph2`/`tla_inv1` PASS CAS + `tla_verdict1` PASS/FAIL `gfork.receipt.v1`!
     // Soundness: NEVER cache `--trace`, `--emit-test`, `--override`, `--unfair`, or `--max-states`.
     let can_cache_pass = trace_path.len == 0 && emit_test_s.len == 0 && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0;
     var flags_sig: u8[>..] = [];
@@ -746,10 +886,51 @@ fn run_main(av: u8[:][:]) -> i64 {
     if exact_mode { push_arg(flags_sig, "--exact"); }
     if por_mode { push_arg(flags_sig, "--por"); }
     if check_coverage { push_arg(flags_sig, "--check-coverage"); } else if coverage_mode { push_arg(flags_sig, "--coverage"); }
+    if !use_spacer { push_arg(flags_sig, "--no-spacer"); }
     if format_s.len > 0 {
         push_arg(flags_sig, "--format");
         push_arg(flags_sig, format_s);
         if format_s == "json" || format_s == "sarif" { push_arg(flags_sig, spec_path); }
+    }
+
+    var verdict_key: u8[>..] = [];
+    if can_cache_pass {
+        var vmat: u8[>..] = [];
+        vmat.append(norm_spec[..]);
+        vmat.push(0);
+        vmat.append(norm_cfg[..]);
+        cas::key_hex3("tla_verdict1", vmat[..], env_hex[..], flags_sig[..], verdict_key);
+        var vrec: u8[>..] = [];
+        if cas::get_receipt(verdict_key[..], vrec, cas_root[..]) {
+            var jr = json::reader(vrec[..]);
+            var scratch: u8[>..] = [];
+            var got_schema = false;
+            var got_key = false;
+            var got_rc = false;
+            var cached_rc: i64 = 0;
+            var cached_out: u8[>..] = [];
+            json::each_member(jr) { k =>
+                if k == "schema" {
+                    scratch.clear();
+                    if json::read_string(jr, scratch) == "gfork.receipt.v1" { got_schema = true; }
+                } else if k == "key" {
+                    scratch.clear();
+                    if json::read_string(jr, scratch) == verdict_key[..] { got_key = true; }
+                } else if k == "payload" {
+                    json::each_member(jr) { pk =>
+                        if pk == "rc" { cached_rc = json::read_int(jr); got_rc = true; }
+                        else if pk == "out" { cached_out.clear(); let _ = json::read_string(jr, cached_out); }
+                        else { json::skip(jr); }
+                    };
+                } else {
+                    json::skip(jr);
+                }
+            };
+            if json::finish(jr) && got_schema && got_key && got_rc && (cached_rc == 0 || cached_rc == 12) {
+                if cached_out.len > 0 { write_stdout(cached_out[..]); }
+                return cached_rc;
+            }
+        }
     }
 
     var skip_inv_mask: i64 = 0;
@@ -760,7 +941,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     if can_cache_pass {
         cas::key_hex3("tla_inv1", graph_key[..], "__GRAPH_BASE__", flags_sig[..], base_key);
         var cached_base: u8[>..] = [];
-        let base_hit = cas::get(base_key[..], "ok", cached_base);
+        let base_hit = cas::get(base_key[..], "ok", cached_base, cas_root[..]);
         var all_invs_hit = true;
         var tmp_ik: u8[>..] = [];
         var tmp_val: u8[>..] = [];
@@ -776,7 +957,7 @@ fn run_main(av: u8[:][:]) -> i64 {
             inv_keys_buf.append(tmp_ik);
             inv_keys_e.push(inv_keys_buf.len);
             tmp_val.clear();
-            if cas::get(tmp_ik[..], "ok", tmp_val) {
+            if cas::get(tmp_ik[..], "ok", tmp_val, cas_root[..]) {
                 if ii < 63 { skip_inv_mask = skip_inv_mask | (1 << ii); }
             } else {
                 all_invs_hit = false;
@@ -788,11 +969,21 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
     }
 
+    fn publish_tla_verdict(rc_val: i64, out_bytes: const u8[:]) {
+        if !can_cache_pass || (rc_val != 0 && rc_val != 12) { return; }
+        var pay: u8[>..] = [];
+        format(pay, "{\"rc\":", rc_val, ",\"out\":");
+        json_escape_into(pay, out_bytes);
+        pay.push('}');
+        let _ = cas::put_receipt(verdict_key[..], "tla-auto", rc_val == 0, pay[..], cas_root[..]);
+    }
+
     fn publish_tla_inv_pass(out_bytes: const u8[:]) {
         if !can_cache_pass { return; }
-        let _ = cas::put(base_key[..], "ok", out_bytes);
+        publish_tla_verdict(0, out_bytes);
+        let _ = cas::put(base_key[..], "ok", out_bytes, cas_root[..]);
         for ii in 0..inv_keys_s.len {
-            let _ = cas::put(inv_keys_buf[inv_keys_s[ii]..inv_keys_e[ii]], "ok", "PASS");
+            let _ = cas::put(inv_keys_buf[inv_keys_s[ii]..inv_keys_e[ii]], "ok", "PASS", cas_root[..]);
         }
     }
 
@@ -810,7 +1001,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         var mask_v: i64 = 0; var okm = false;
         var safe_v: i64 = 0; var oks = false;
         var scode: i64 = -1;
-        if cas::get(prove_key[..], "prove", cached_p) {
+        if cas::get(prove_key[..], "prove", cached_p, cas_root[..]) {
             nprops, okp = parse_u64_after(cached_p[..], "props=");
             dlock, okd  = parse_u64_after(cached_p[..], "deadlock=");
             mask_v, okm = parse_u64_after(cached_p[..], "mask=");
@@ -831,10 +1022,8 @@ fn run_main(av: u8[:][:]) -> i64 {
             if ccode == 0 && cout.len > 0 {
                 nprops, okp = parse_u64_after(cout, "props=");
                 dlock, okd = parse_u64_after(cout, "deadlock=");
-                var cdir: u8[>..] = [];
-                cas::base_dir(cdir);
                 var tmp_dir: u8[>..] = [];
-                fs::join(tmp_dir, cdir, "tmp");
+                fs::join(tmp_dir, cas_root[..], "tmp");
                 let _ = fs::make_dirs(tmp_dir);
                 var prove_path: u8[>..] = [];
                 fs::join(prove_path, tmp_dir, str("prove_", pid(), ".smt2"));
@@ -852,15 +1041,16 @@ fn run_main(av: u8[:][:]) -> i64 {
                     mask_v, okm = parse_u64_after(sout, "mask=");
                     safe_v, oks = parse_u64_after(sout, "safe=");
                     have_p = true;
-                    if scode >= 0 && okp && okd && okm && oks {
+                    if scode >= 0 && scode <= 125 && okp && okd && okm && oks {
                         var pval: u8[>..] = [];
                         format(pval, "props=", nprops, " deadlock=", dlock, " mask=", mask_v,
                                " safe=", safe_v, " rc=", scode, "\n");
-                        let _ = cas::put(prove_key[..], "prove", pval[..]);
+                        let _ = cas::put(prove_key[..], "prove", pval[..], cas_root[..]);
                     }
                 }
-            } else if ccode > 0 {
-                let _ = cas::put(prove_key[..], "prove", "props=1 deadlock=1 mask=0 safe=0 rc=1\n");
+            } else if ccode > 0 && ccode <= 125 {
+                // Only cache clean unsupported exits (never crashes/signals/timeouts!).
+                let _ = cas::put(prove_key[..], "prove", "props=1 deadlock=1 mask=0 safe=0 rc=1\n", cas_root[..]);
             }
         }
         if have_p {
@@ -889,10 +1079,37 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
     }
 
-    // Phase 1: Try interpreted `tlc` within budget unless `--compile` is forced (or run directly
-    // when `--override`/`--unfair`/`--max-states`/`--emit-test` are active).
+    // Pre-compute Tier-2 CAS binary path so warm compiled checkers run IMMEDIATELY before burning the 2000ms `tlc` budget!
+    var h_bin = blake3::Hasher { .. };
+    blake3::init(h_bin);
+    blake3::update(h_bin, "cas.v2\0tla_bin\0");
+    blake3::update(h_bin, norm_spec);
+    blake3::update(h_bin, "\0CFG\0");
+    blake3::update(h_bin, norm_cfg);
+    blake3::update(h_bin, "\0ENV\0");
+    blake3::update(h_bin, env_hex);
+    blake3::update(h_bin, str("\0SKIP\0", skip_inv_mask));
+    var digest: u8[32] = [0; 32];
+    blake3::finalize(h_bin, digest);
+    var hash_hex: u8[>..] = [];
+    blake3::to_hex(digest, hash_hex);
+    var shard_dir: u8[>..] = [];
+    fs::join(shard_dir, cas_root[..], hash_hex[..2]);
+    var bin_path: u8[>..] = [];
+    var tmp_path: u8[>..] = [];
+    let pid_v = pid();
+    #if TARGET_OS == "windows" {
+        fs::join(bin_path, shard_dir, str(hash_hex, ".tla.exe"));
+        fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp.exe"));
+    } else {
+        fs::join(bin_path, shard_dir, str(hash_hex, ".tla"));
+        fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp"));
+    }
+    let warm_bin_exists = path_exists(bin_path[..]);
+
+    // Phase 1: Try interpreted `tlc` within budget unless `--compile` is forced OR a warm Tier-2 binary already exists!
     let force_interp = overrides_s.len > 0 || unfair_mode || max_states_s.len > 0 || emit_test_s.len > 0;
-    if force_interp || (!force_compile && budget_ms > 0) {
+    if force_interp || (!force_compile && !warm_bin_exists && budget_ms > 0) {
         var cmd: u8[>..] = [];
         push_arg(cmd, tlc_bin);
         push_checker_flags(cmd);
@@ -910,6 +1127,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         if code != -2 {
             if code == 0 { publish_tla_inv_pass(out[..]); }
+            else if code == 12 { publish_tla_verdict(12, out[..]); }
             if out.len > 0 { write_stdout(out); }
             if err.len > 0 { write_stderr(err); }
             return code;
@@ -1012,9 +1230,11 @@ fn run_main(av: u8[:][:]) -> i64 {
                     var rpl_err: u8[>..] = [];
                     let rpl_rc = exec_raw(rpl_cmd, "", "", 10000, rpl_out, rpl_err);
                     if rpl_rc == 12 && rpl_out.len > 0 {
+                        publish_tla_verdict(12, rpl_out[..]);
                         write_stdout(rpl_out);
                         if rpl_err.len > 0 { write_stderr(rpl_err); }
                     } else {
+                        publish_tla_verdict(12, grout[..]);
                         if grout.len > 0 { write_stdout(grout); }
                         if grerr.len > 0 { write_stderr(grerr); }
                     }
@@ -1027,40 +1247,31 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
     }
 
-    // Phase 2: Hash comment-stripped spec + cfg + sibling .tla modules + runtime + compiler versions via BLAKE3-256 into $GOOSE_HOME/cas/<aa>/<blake3>
-    var h = blake3::Hasher { .. };
-    blake3::init(h);
-    blake3::update(h, "cas.v2\0tla_bin\0");
-    blake3::update(h, norm_spec);
-    blake3::update(h, "\0CFG\0");
-    blake3::update(h, norm_cfg);
-    blake3::update(h, "\0ENV\0");
-    blake3::update(h, env_hex);
-    blake3::update(h, str("\0SKIP\0", skip_inv_mask));
-
-    var digest: u8[32] = [0; 32];
-    blake3::finalize(h, digest);
-    var hash_hex: u8[>..] = [];
-    blake3::to_hex(digest, hash_hex);
-
-    var cas_root: u8[>..] = [];
-    cas::base_dir(cas_root);
-    var shard_dir: u8[>..] = [];
-    fs::join(shard_dir, cas_root, hash_hex[..2]);
+    // Phase 2: Build Tier-2 compiled checker into `cas_root/<aa>/<hash_hex>.tla[.exe]` if not already warm.
     if !fs::make_dirs(shard_dir) {
         eprint("error: cannot create CAS dir ", shard_dir);
         return 2;
     }
 
-    var bin_path: u8[>..] = [];
-    var tmp_path: u8[>..] = [];
-    let pid_v = pid();
-    #if TARGET_OS == "windows" {
-        fs::join(bin_path, shard_dir, str(hash_hex, ".tla.exe"));
-        fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp.exe"));
-    } else {
-        fs::join(bin_path, shard_dir, str(hash_hex, ".tla"));
-        fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp"));
+    fn run_tlc_fallback(reason: const u8[:]) -> i64 {
+        if format_s.len == 0 || format_s == "text" {
+            eprint("[tla-auto] ", reason, "; falling back to interpreted tlc...");
+        }
+        var fcmd: u8[>..] = [];
+        push_arg(fcmd, tlc_bin);
+        push_checker_flags(fcmd);
+        push_tlc_extra_flags(fcmd);
+        push_arg(fcmd, spec_path);
+        push_arg(fcmd, cfg_path);
+        push_lib_args(fcmd);
+        var fout: u8[>..] = [];
+        var ferr: u8[>..] = [];
+        let frc = exec_raw(fcmd, "", "", 0, fout, ferr);
+        if fout.len > 0 { write_stdout(fout); }
+        if ferr.len > 0 { write_stderr(ferr); }
+        if frc == 0 { publish_tla_inv_pass(fout[..]); }
+        else if frc == 12 { publish_tla_verdict(12, fout[..]); }
+        return if frc == -1 { 2 } else { frc };
     }
 
     if !path_exists(bin_path) {
@@ -1099,25 +1310,11 @@ fn run_main(av: u8[:][:]) -> i64 {
         var gerr: u8[>..] = [];
         let gcode = exec_raw(gcmd, "", "", 0, gout, gerr);
         if gcode == -1 { eprint("error: failed to execute ", t2g_bin); return 2; }
-        if gcode == 4 {
-            // Tier-2 unsupported construct / shape escape: cleanly fall back to interpreted Tier-1 `tlc` with no timeout!
-            if format_s.len == 0 || format_s == "text" {
-                eprint("[tla-auto] Tier-2 compiler unsupported construct (exit 4); falling back to interpreted tlc...");
-            }
-            var fcmd: u8[>..] = [];
-            push_arg(fcmd, tlc_bin);
-            push_checker_flags(fcmd);
-            push_tlc_extra_flags(fcmd);
-            push_arg(fcmd, spec_path);
-            push_arg(fcmd, cfg_path);
-            push_lib_args(fcmd);
-            var fout: u8[>..] = [];
-            var ferr: u8[>..] = [];
-            let frc = exec_raw(fcmd, "", "", 0, fout, ferr);
-            if fout.len > 0 { write_stdout(fout); }
-            if ferr.len > 0 { write_stderr(ferr); }
-            if frc == 0 { publish_tla_inv_pass(fout[..]); }
-            return if frc == -1 { 2 } else { frc };
+        if gcode == 4 || gcode < 0 || gcode > 125 {
+            // Tier-2 unsupported construct / shape escape / compiler crash: cleanly fall back to interpreted Tier-1 `tlc`!
+            let why: u8[>..] = if gcode == 4 { "Tier-2 compiler unsupported construct (exit 4)" }
+                               else { str("Tier-2 compiler abnormal exit (", gcode, ")") };
+            return run_tlc_fallback(why);
         }
         if gcode != 0 {
             if gout.len > 0 { write_stdout(gout); }
@@ -1151,7 +1348,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         if format_s.len == 0 || format_s == "text" { eprint("[tla-auto] cache hit: ", bin_path); }
     }
 
-    // Phase 3: Run the compiled checker
+    // Phase 3: Run the compiled checker (cleanly fall back to `tlc` on Tier-2 runtime `rcode == 4` shape escape!).
     var rcmd: u8[>..] = [];
     push_arg(rcmd, bin_path);
     push_checker_flags(rcmd);
@@ -1159,8 +1356,13 @@ fn run_main(av: u8[:][:]) -> i64 {
     var rerr: u8[>..] = [];
     let rcode = exec_raw(rcmd, "", "", 0, rout, rerr);
     if rcode == -1 { eprint("error: failed to execute ", bin_path); return 2; }
+    if rcode == 4 {
+        return run_tlc_fallback("Tier-2 compiled checker runtime shape escape (exit 4)");
+    }
     if rcode == 0 {
         publish_tla_inv_pass(rout[..]);
+    } else if rcode == 12 {
+        publish_tla_verdict(12, rout[..]);
     }
     if rout.len > 0 { write_stdout(rout); }
     if rerr.len > 0 { write_stderr(rerr); }

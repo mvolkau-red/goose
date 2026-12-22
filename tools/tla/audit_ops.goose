@@ -463,35 +463,104 @@ fn is_bool_root_kind(k: i64) -> bool {
         || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ;
 }
 
-recursive fn collect_implications_and_foralls_rec(n: i64, out_nodes: i64[>..]&, out_is_imp: bool[>..]&) {
+// Stage 47B (`CP-168a`): Quantified Vacuity — synthesize existential witness `\E Gamma : Pi /\ A`
+// wrapping enclosing `N_FORALL` binders around conjunction of accumulated premises!
+fn wrap_existential_witness(q_foralls: const i64[:], prems: const i64[:], ln: i64) -> i64 {
+    if prems.len == 0 { return -1; }
+    var body: i64 = prems[0];
+    if prems.len > 1 {
+        let mark = pstk.len;
+        for pn in prems { pstk.push(pn); }
+        body = node_kids(N_AND, 0, mark, ln);
+    }
+    var qi = q_foralls.len - 1;
+    while qi >= 0 {
+        let fn_id = q_foralls[qi];
+        let nb = nodes[fn_id].n;
+        if nb > 0 {
+            let mark = pstk.len;
+            for bi in 0..nb { pstk.push(kid(fn_id, bi)); }
+            body = node_kids(N_EXISTS, body, mark, ln);
+        }
+        qi -= 1;
+    }
+    return body;
+}
+
+recursive fn collect_implications_and_foralls_rec(n: i64, q_foralls: i64[>..]&, prems: i64[>..]&,
+                                                  out_nodes: i64[>..]&, out_is_imp: bool[>..]&,
+                                                  out_witness: i64[>..]&, out_quant: bool[>..]&) {
     if n < 0 { return; }
     let nd = nodes[n];
     if nd.k == N_DEF && defs[nd.a].np == 0 {
-        if walk_visit_def(nd.a) { collect_implications_and_foralls_rec(defs[nd.a].body, out_nodes, out_is_imp); }
+        if walk_visit_def(nd.a) {
+            collect_implications_and_foralls_rec(defs[nd.a].body, q_foralls, prems, out_nodes, out_is_imp, out_witness, out_quant);
+        }
         return;
     }
     if nd.k == N_IMPLIES {
         // Mandatory `"Bad => FALSE"` idiom filter: skip `P => FALSE` (which means `~P`).
         let rhs_false = nodes[nd.b].k == N_CONSTV && nodes[nd.b].a == v_false;
         if !rhs_false {
+            prems.push(nd.a);
+            let w = wrap_existential_witness(q_foralls[..], prems[..], nd.line);
             out_nodes.push(n);
             out_is_imp.push(true);
+            out_witness.push(w);
+            out_quant.push(q_foralls.len > 0);
+            collect_implications_and_foralls_rec(nd.b, q_foralls, prems, out_nodes, out_is_imp, out_witness, out_quant);
+            let _ = prems.pop();
         }
         return;
     }
     if nd.k == N_FORALL {
+        if q_foralls.len == 0 && prems.len == 0 {
+            out_nodes.push(n);
+            out_is_imp.push(false);
+            out_witness.push(-1);
+            out_quant.push(false);
+        }
+        q_foralls.push(n);
+        collect_implications_and_foralls_rec(nd.a, q_foralls, prems, out_nodes, out_is_imp, out_witness, out_quant);
+        let _ = q_foralls.pop();
+        return;
+    }
+    if nd.k == N_IF {
+        // Boolean invariant `IF cond THEN a ELSE b`: check both `cond` and `~cond` reachability & recurse!
+        prems.push(nd.a);
+        let wt = wrap_existential_witness(q_foralls[..], prems[..], nd.line);
         out_nodes.push(n);
-        out_is_imp.push(false);
+        out_is_imp.push(true);
+        out_witness.push(wt);
+        out_quant.push(q_foralls.len > 0);
+        collect_implications_and_foralls_rec(nd.b, q_foralls, prems, out_nodes, out_is_imp, out_witness, out_quant);
+        let _ = prems.pop();
+        if nd.c >= 0 {
+            let neg_c = node(N_NOT, nd.a, 0, nd.line);
+            prems.push(neg_c);
+            let we = wrap_existential_witness(q_foralls[..], prems[..], nd.line);
+            out_nodes.push(n);
+            out_is_imp.push(true);
+            out_witness.push(we);
+            out_quant.push(q_foralls.len > 0);
+            collect_implications_and_foralls_rec(nd.c, q_foralls, prems, out_nodes, out_is_imp, out_witness, out_quant);
+            let _ = prems.pop();
+        }
         return;
     }
     if nd.k == N_AND {
-        for i in 0..nd.n { collect_implications_and_foralls_rec(kid(n, i), out_nodes, out_is_imp); }
+        for i in 0..nd.n {
+            collect_implications_and_foralls_rec(kid(n, i), q_foralls, prems, out_nodes, out_is_imp, out_witness, out_quant);
+        }
     }
 }
 
-fn collect_implications_and_foralls(n: i64, out_nodes: i64[>..]&, out_is_imp: bool[>..]&) {
+fn collect_implications_and_foralls(n: i64, out_nodes: i64[>..]&, out_is_imp: bool[>..]&,
+                                    out_witness: i64[>..]&, out_quant: bool[>..]&) {
     walk_reset();
-    collect_implications_and_foralls_rec(n, out_nodes, out_is_imp);
+    var q_foralls: i64[>..] = [];
+    var prems: i64[>..] = [];
+    collect_implications_and_foralls_rec(n, q_foralls, prems, out_nodes, out_is_imp, out_witness, out_quant);
 }
 
 fn run_fast_audit_json() {
@@ -617,13 +686,15 @@ fn run_fast_audit_json() {
         }
     }
 
-    // 5. Single-BFS vacuity check on `N_IMPLIES` & multi-binder `N_FORALL` inside invariants.
+    // 5. Single-BFS vacuity check on `N_IMPLIES`, `N_IF`, & quantified `\A ... : P => Q` inside invariants.
     var vac_nodes: i64[>..] = [];
     var vac_is_imp: bool[>..] = [];
+    var vac_witness: i64[>..] = [];
+    var vac_quant: bool[>..] = [];
     var vac_inv_idx: i64[>..] = [];
     for ii in 0..invariants.len {
         let before = vac_nodes.len;
-        collect_implications_and_foralls(defs[invariants[ii]].body, vac_nodes, vac_is_imp);
+        collect_implications_and_foralls(defs[invariants[ii]].body, vac_nodes, vac_is_imp, vac_witness, vac_quant);
         for _ in before..vac_nodes.len { vac_inv_idx.push(ii); }
     }
     var vac_hits: i64[>..] = [];
@@ -637,10 +708,12 @@ fn run_fast_audit_json() {
             for vi in 0..vac_nodes.len {
                 if vac_hits[vi] > 0 { continue; }
                 let vn = vac_nodes[vi];
-                if vac_is_imp[vi] {
+                if vac_witness[vi] >= 0 {
+                    if eval_bool(vac_witness[vi], -1) { vac_hits[vi] += 1; }
+                } else if vac_is_imp[vi] {
                     if eval_bool(nodes[vn].a, -1) { vac_hits[vi] += 1; }
                 } else {
-                    // N_FORALL: non-vacuous iff ALL binder domains are non-empty.
+                    // Top-level N_FORALL: non-vacuous iff ALL binder domains are non-empty.
                     var all_nonempty = nodes[vn].n > 0;
                     for bi in 0..nodes[vn].n {
                         let b = kid(vn, bi);
@@ -864,12 +937,17 @@ fn run_fast_audit_json() {
     for vi in 0..vac_nodes.len {
         if vac_hits[vi] == 0 {
             let vn = vac_nodes[vi];
-            let cfg_disabled = vac_is_imp[vi] && nodes[nodes[vn].a].isk == 1;
+            let cfg_disabled = !vac_quant[vi] && vac_is_imp[vi]
+                && (nodes[vn].k == N_IMPLIES || nodes[vn].k == N_IF) && nodes[nodes[vn].a].isk == 1;
             if vc > 0 { j.push(','); }
             vc += 1;
             j.append("{\"invariant\":");
             json_escape_into(j, name_text(defs[invariants[vac_inv_idx[vi]]].name));
-            format(j, ",\"kind\":\"", if vac_is_imp[vi] { "implies" } else { "forall" },
+            let vkind: const u8[:] = if nodes[vn].k == N_IF { "if_branch" }
+                                     else if vac_quant[vi] { "quantified_implies" }
+                                     else if vac_is_imp[vi] { "implies" }
+                                     else { "forall" };
+            format(j, ",\"kind\":\"", vkind,
                    "\",\"line\":", nodes[vn].line & 1048575,
                    ",\"severity\":\"", if cfg_disabled { "info" } else { "warn" }, "\"}");
         }
@@ -1061,106 +1139,170 @@ fn run_init_core_json() {
     print(j);
 }
 
-// ---- AST Mutation Engine (`--list-mutants` & `--mutant-id <k>`) ----
-// Safe, semantically meaningful AST mutations:
+// ---- AST Mutation Engine (`--list-mutants`, `--list-mutants-all`, & `--mutant-id <k>`) ----
+// Stage 47B (`CP-168a`): Oracle-vs-Model Separation + Complete 8-Op Rule x Op Mutation Grid:
 //   0 = UpdateToUnchanged (`x' = e` -> `x' = x`)
-//   1 = FlipCmp (`<`/`<=`/`>`/`>=`/`=`/`#` on unprimed guard comparisons)
-//   2 = InvertNot (`~P` -> `P`)
-//   3 = UnchangedHavoc (`UNCHANGED x` or `UNCHANGED <<x, y>>` -> `x' \in ObservedDomain(x)` for `2 <= |D| <= 16`)
-struct MutantSite { node_id: i64, kind: i64, line: i64, act_id: i64, sub_idx: i64 = -1 }
+//   1 = NegateRel (`<`/`<=`/`>`/`>=`/`=`/`#` on unprimed comparisons -> relational negation)
+//   2 = NegateLit (`~P` -> `P`, or `TRUE` <-> `FALSE`)
+//   3 = UnchangedHavoc (`UNCHANGED x` or tuple element -> `x' \in ObservedDomain(x)` over exact reachable BFS)
+//   4 = DropConjunct (`A /\ B /\ ...` -> replace unprimed guard conjunct `sub_idx` with `TRUE`)
+//   5 = ConstTrue / ConstFalse (`sub_idx=1` -> `TRUE`, `sub_idx=0` -> `FALSE` on guards / `IF` conditions)
+//   6 = ShiftBound (`<` <-> `<=`, `>` <-> `>=`, or `e + 1` / `e - 1` shift)
+//   7 = DropIfBranch (`IF c THEN a ELSE b` -> `a` [`sub_idx=0`] or `b` [`sub_idx=1`])
+//   8 = DropSetOp (`A \cup B` / `A \cap B` / `A \ B` -> `A` [`sub_idx=0`] or `B` [`sub_idx=1`])
+struct MutantSite { node_id: i64, kind: i64, line: i64, act_id: i64, sub_idx: i64 = -1, op_def: i64 = -1 }
 
-// Mark defs referenced by invariants/properties so mutations NEVER corrupt shared specification predicates!
-recursive fn mark_protected_defs(n: i64, prot: bool[>..]&) {
-    if n < 0 { return; }
-    let nd = nodes[n];
-    if nd.k == N_SUBST { mark_protected_defs(nd.a, prot); return; }
-    if nd.k == N_DEF || nd.k == N_APPLY {
-        let d = nd.a;
-        if d >= 0 && d < prot.len && !prot[d] {
-            prot[d] = true;
-            mark_protected_defs(defs[d].body, prot);
-        }
-        if nd.k == N_APPLY { for i in 0..nd.n { mark_protected_defs(kid(n, i), prot); } }
-        return;
-    }
-    if !has_raw_kids(n) { for i in 0..nd.n { mark_protected_defs(kid(n, i), prot); } }
-    if a_ref(n) { mark_protected_defs(nd.a, prot); }
-    if b_ref(nd.k) && nd.b >= 0 { mark_protected_defs(nd.b, prot); }
-    if nd.k == N_IF && nd.c >= 0 { mark_protected_defs(nd.c, prot); }
+fn is_unprimed_guard_node(n: i64) -> bool {
+    if n < 0 { return false; }
+    var wm = vm_zero();
+    collect_vars_written(n, wm);
+    return vm_is_empty(wm);
 }
 
-recursive fn scan_mutants_in(n: i64, act_id: i64, out: MutantSite[>..]&, seen_defs: i64[>..]&, prot: const bool[:]) {
-    if n < 0 || out.len >= 128 { return; }
+recursive fn scan_mutants_in(n: i64, act_id: i64, cur_op_def: i64, max_cap: i64,
+                             out: MutantSite[>..]&, seen_defs: i64[>..]&, oracle_root: const bool[:]) {
+    if n < 0 || out.len >= max_cap { return; }
     let nd = nodes[n];
-    if nd.k == N_SUBST { scan_mutants_in(nd.a, act_id, out, seen_defs, prot); return; }
+    if nd.k == N_SUBST { scan_mutants_in(nd.a, act_id, cur_op_def, max_cap, out, seen_defs, oracle_root); return; }
     if nd.k == N_DEF || nd.k == N_APPLY {
         if nd.k == N_APPLY {
-            for i in 0..nd.n { scan_mutants_in(kid(n, i), act_id, out, seen_defs, prot); }
+            for i in 0..nd.n { scan_mutants_in(kid(n, i), act_id, cur_op_def, max_cap, out, seen_defs, oracle_root); }
         }
         let d = nd.a;
-        if d < 0 || d >= prot.len || prot[d] { return; }
+        // Stage 47B (`CP-168a`): Only protect oracle roots (`invariants[]`/`props[]`/`sometimes_defs[]`),
+        // NEVER shield model helpers / derived result operators (e.g. `AtRisk`, `TestUnknown`)!
+        if d < 0 || d >= oracle_root.len || oracle_root[d] { return; }
         for sd in seen_defs { if sd == d { return; } }
         seen_defs.push(d);
-        scan_mutants_in(defs[d].body, act_id, out, seen_defs, prot);
+        scan_mutants_in(defs[d].body, act_id, d, max_cap, out, seen_defs, oracle_root);
         return;
     }
+    let ln = nd.line & 1048575;
+    let in_init_root = act_id < 0 && cur_op_def < 0;
+    let is_init_bind = in_init_root && (nd.k == N_EQ || nd.k == N_IN) && nodes[nd.a].k == N_VAR;
     if nd.k == N_EQ && nodes[nd.a].k == N_PRIME {
         var t = nodes[nd.a].a;
         while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
         if t >= 0 && nodes[t].k == N_VAR && !(nodes[nd.b].k == N_VAR && nodes[nd.b].a == nodes[t].a) {
-            out.push(MutantSite { node_id: n, kind: 0, line: nd.line & 1048575, act_id: act_id });
+            out.push(MutantSite { node_id: n, kind: 0, line: ln, act_id: act_id, op_def: cur_op_def });
         }
+        // Also scan RHS expression of `x' = expr` so derived calls like `flagged' = AtRisk(bal + 1)` are mutated!
+        scan_mutants_in(nd.b, act_id, cur_op_def, max_cap, out, seen_defs, oracle_root);
+        return;
+    }
+    if is_init_bind {
+        // Never mutate Init variable bindings into unassigned-variable runtime errors; scan RHS expression instead!
+        scan_mutants_in(nd.b, act_id, cur_op_def, max_cap, out, seen_defs, oracle_root);
         return;
     }
     if (nd.k == N_LT || nd.k == N_LE || nd.k == N_GT || nd.k == N_GE || nd.k == N_EQ || nd.k == N_NEQ)
         && nodes[nd.a].k != N_PRIME && nodes[nd.b].k != N_PRIME {
-        out.push(MutantSite { node_id: n, kind: 1, line: nd.line & 1048575, act_id: act_id });
+        out.push(MutantSite { node_id: n, kind: 1, line: ln, act_id: act_id, op_def: cur_op_def });
+        if out.len < max_cap && (nd.k == N_LT || nd.k == N_LE || nd.k == N_GT || nd.k == N_GE) {
+            out.push(MutantSite { node_id: n, kind: 6, line: ln, act_id: act_id, sub_idx: 0, op_def: cur_op_def });
+        }
+        if out.len < max_cap {
+            out.push(MutantSite { node_id: n, kind: 5, line: ln, act_id: act_id, sub_idx: 1, op_def: cur_op_def });
+        }
+        if out.len < max_cap {
+            out.push(MutantSite { node_id: n, kind: 5, line: ln, act_id: act_id, sub_idx: 0, op_def: cur_op_def });
+        }
     }
     if nd.k == N_NOT {
-        out.push(MutantSite { node_id: n, kind: 2, line: nd.line & 1048575, act_id: act_id });
+        out.push(MutantSite { node_id: n, kind: 2, line: ln, act_id: act_id, sub_idx: 0, op_def: cur_op_def });
+    }
+    if nd.k == N_CONSTV && (nd.a == v_true || nd.a == v_false) {
+        out.push(MutantSite { node_id: n, kind: 2, line: ln, act_id: act_id, sub_idx: 1, op_def: cur_op_def });
+    }
+    if nd.k == N_AND && nd.n >= 2 {
+        for ci in 0..nd.n {
+            if out.len >= max_cap { break; }
+            let cn = kid(n, ci);
+            let cn_init_bind = in_init_root && (nodes[cn].k == N_EQ || nodes[cn].k == N_IN) && nodes[nodes[cn].a].k == N_VAR;
+            if !cn_init_bind && is_unprimed_guard_node(cn) {
+                out.push(MutantSite { node_id: n, kind: 4, line: nodes[cn].line & 1048575, act_id: act_id, sub_idx: ci, op_def: cur_op_def });
+            }
+        }
+    }
+    if nd.k == N_IF {
+        if out.len < max_cap { out.push(MutantSite { node_id: n, kind: 7, line: ln, act_id: act_id, sub_idx: 0, op_def: cur_op_def }); }
+        if out.len < max_cap && nd.c >= 0 { out.push(MutantSite { node_id: n, kind: 7, line: ln, act_id: act_id, sub_idx: 1, op_def: cur_op_def }); }
+    }
+    if nd.k == N_CUP || nd.k == N_CAP || nd.k == N_SETMINUS {
+        if out.len < max_cap { out.push(MutantSite { node_id: n, kind: 8, line: ln, act_id: act_id, sub_idx: 0, op_def: cur_op_def }); }
+        if out.len < max_cap && nd.k != N_SETMINUS { out.push(MutantSite { node_id: n, kind: 8, line: ln, act_id: act_id, sub_idx: 1, op_def: cur_op_def }); }
     }
     if nd.k == N_UNCHANGED {
         var t = nd.a;
         while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
         if t >= 0 && nodes[t].k == N_VAR {
-            out.push(MutantSite { node_id: n, kind: 3, line: nd.line & 1048575, act_id: act_id, sub_idx: -1 });
+            out.push(MutantSite { node_id: n, kind: 3, line: ln, act_id: act_id, sub_idx: -1, op_def: cur_op_def });
         } else if t >= 0 && nodes[t].k == N_TUPLE {
             for ki in 0..nodes[t].n {
-                if out.len >= 128 { break; }
+                if out.len >= max_cap { break; }
                 var ek = kid(t, ki);
                 while ek >= 0 && nodes[ek].k == N_SUBST { ek = nodes[ek].a; }
                 if ek >= 0 && nodes[ek].k == N_VAR {
-                    out.push(MutantSite { node_id: n, kind: 3, line: nd.line & 1048575, act_id: act_id, sub_idx: ki });
+                    out.push(MutantSite { node_id: n, kind: 3, line: ln, act_id: act_id, sub_idx: ki, op_def: cur_op_def });
                 }
             }
         }
     }
     if !has_raw_kids(n) {
-        for i in 0..nd.n { scan_mutants_in(kid(n, i), act_id, out, seen_defs, prot); }
+        for i in 0..nd.n { scan_mutants_in(kid(n, i), act_id, cur_op_def, max_cap, out, seen_defs, oracle_root); }
     }
-    if a_ref(n) { scan_mutants_in(nd.a, act_id, out, seen_defs, prot); }
-    if b_ref(nd.k) && nd.b >= 0 { scan_mutants_in(nd.b, act_id, out, seen_defs, prot); }
-    if nd.k == N_IF && nd.c >= 0 { scan_mutants_in(nd.c, act_id, out, seen_defs, prot); }
+    if a_ref(n) { scan_mutants_in(nd.a, act_id, cur_op_def, max_cap, out, seen_defs, oracle_root); }
+    if b_ref(nd.k) && nd.b >= 0 { scan_mutants_in(nd.b, act_id, cur_op_def, max_cap, out, seen_defs, oracle_root); }
+    if nd.k == N_IF && nd.c >= 0 { scan_mutants_in(nd.c, act_id, cur_op_def, max_cap, out, seen_defs, oracle_root); }
 }
 
-fn collect_all_mutants(out: MutantSite[>..]&) {
+fn collect_all_mutants(out: MutantSite[>..]&, max_cap: i64 = 128) {
     out.clear();
-    var prot: bool[>..] = [];
-    prot.resize(defs.len, false);
-    for d in invariants { if d >= 0 && d < prot.len { prot[d] = true; mark_protected_defs(defs[d].body, prot); } }
-    for d in props { if d >= 0 && d < prot.len { prot[d] = true; mark_protected_defs(defs[d].body, prot); } }
-    for d in sometimes_defs { if d >= 0 && d < prot.len { prot[d] = true; mark_protected_defs(defs[d].body, prot); } }
+    var oracle_root: bool[>..] = [];
+    oracle_root.resize(defs.len, false);
+    for d in invariants { if d >= 0 && d < oracle_root.len { oracle_root[d] = true; } }
+    for d in props { if d >= 0 && d < oracle_root.len { oracle_root[d] = true; } }
+    for d in sometimes_defs { if d >= 0 && d < oracle_root.len { oracle_root[d] = true; } }
+    for d in constraints { if d >= 0 && d < oracle_root.len { oracle_root[d] = true; } }
     var seen_defs: i64[>..] = [];
     for a in 0..act_nodes.len {
-        scan_mutants_in(act_nodes[a], a, out, seen_defs, prot);
+        scan_mutants_in(act_nodes[a], a, -1, max_cap, out, seen_defs, oracle_root);
+    }
+    if init_n >= 0 && out.len < max_cap {
+        scan_mutants_in(init_n, -1, -1, max_cap, out, seen_defs, oracle_root);
+    }
+    // Also scan root-module derived/result model operators not yet visited via `Next`/`Init`!
+    if root_inst >= 0 && out.len < max_cap {
+        let e0 = insts[root_inst].e0;
+        let e1 = e0 + insts[root_inst].ne;
+        for j in e0..e1 {
+            if out.len >= max_cap { break; }
+            let x = imap[j];
+            if !x.own || x.def < 0 { continue; }
+            let d = x.def;
+            if d >= oracle_root.len || oracle_root[d] || d == spec_def { continue; }
+            let nm = name_text(defs[d].name);
+            if nm == "Init" || nm == "Next" || nm == "Spec" || nm == "vars" { continue; }
+            var already = false;
+            for sd in seen_defs { if sd == d { already = true; break; } }
+            if already { continue; }
+            seen_defs.push(d);
+            scan_mutants_in(defs[d].body, -1, d, max_cap, out, seen_defs, oracle_root);
+        }
     }
 }
 
-fn mutant_kind_name(k: i64) -> const u8[:] {
+fn mutant_kind_name(k: i64, sub_idx: i64 = -1) -> const u8[:] {
     if k == 0 { return "UpdateToUnchanged"; }
-    if k == 1 { return "FlipCmp"; }
-    if k == 2 { return "InvertNot"; }
-    return "UnchangedHavoc";
+    if k == 1 { return "NegateRel"; }
+    if k == 2 { return "NegateLit"; }
+    if k == 3 { return "UnchangedHavoc"; }
+    if k == 4 { return "DropConjunct"; }
+    if k == 5 { return if sub_idx == 1 { "ConstTrue" } else { "ConstFalse" }; }
+    if k == 6 { return "ShiftBound"; }
+    if k == 7 { return "DropIfBranch"; }
+    if k == 8 { return "DropSetOp"; }
+    return "Unknown";
 }
 
 fn collect_observed_domain(target_v: i64, out_vals: i64[>..]&) {
@@ -1219,27 +1361,32 @@ fn collect_observed_domain(target_v: i64, out_vals: i64[>..]&) {
 
 fn apply_mutant_site(m: MutantSite) {
     let n = m.node_id;
+    let ln = nodes[n].line;
     if m.kind == 0 {
         var t = nodes[nodes[n].a].a;
         while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
         nodes[n].b = t;
     } else if m.kind == 1 {
+        // NegateRel: true relational negation (`<` <-> `>=`, `<=` <-> `>`, `=` <-> `#`)
         let k = nodes[n].k;
         nodes[n].k = match k {
-            N_LT => N_LE,
-            N_LE => N_LT,
-            N_GT => N_GE,
-            N_GE => N_GT,
+            N_LT => N_GE,
+            N_GE => N_LT,
+            N_LE => N_GT,
+            N_GT => N_LE,
             N_EQ => N_NEQ,
             _ => N_EQ,
         };
     } else if m.kind == 2 {
-        let inner = nodes[n].a;
-        nodes[n] = nodes[inner];
+        if m.sub_idx == 1 && nodes[n].k == N_CONSTV {
+            nodes[n].a = if nodes[n].a == v_true { v_false } else { v_true };
+        } else {
+            let inner = nodes[n].a;
+            nodes[n] = nodes[inner];
+        }
     } else if m.kind == 3 {
         var t = nodes[n].a;
         while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
-        let ln = nodes[n].line;
         if m.sub_idx < 0 {
             let vv = nodes[t].a;
             var dom: i64[>..] = [];
@@ -1284,12 +1431,42 @@ fn apply_mutant_site(m: MutantSite) {
                 for j in 0..tn {
                     if j != m.sub_idx { conj.push(node(N_UNCHANGED, kid(t, j), 0, ln)); }
                 }
-                let amark = tmp.len;
-                for cnd in conj { tmp.push(cnd); }
+                let amark = pstk.len;
+                for cnd in conj { pstk.push(cnd); }
                 let and_nd = node_kids(N_AND, 0, amark, ln);
                 nodes[n] = nodes[and_nd];
             }
         }
+    } else if m.kind == 4 {
+        // DropConjunct: replace conjunct `m.sub_idx` in `N_AND` with `TRUE`.
+        let ci = m.sub_idx;
+        if ci >= 0 && ci < nodes[n].n {
+            kids[nodes[n].kid + ci] = node(N_CONSTV, v_true, 0, ln);
+        }
+    } else if m.kind == 5 {
+        // ConstTrue (`sub_idx == 1`) / ConstFalse (`sub_idx == 0`)
+        nodes[n].k = N_CONSTV;
+        nodes[n].a = if m.sub_idx == 1 { v_true } else { v_false };
+        nodes[n].b = 0;
+        nodes[n].c = 0;
+        nodes[n].n = 0;
+    } else if m.kind == 6 {
+        // ShiftBound: `<` <-> `<=`, `>` <-> `>=` (off-by-one boundary shift!)
+        let k = nodes[n].k;
+        nodes[n].k = match k {
+            N_LT => N_LE,
+            N_LE => N_LT,
+            N_GT => N_GE,
+            _ => N_GT,
+        };
+    } else if m.kind == 7 {
+        // DropIfBranch: `IF c THEN a ELSE b` -> `a` (`sub_idx == 0`) or `b` (`sub_idx == 1`)
+        let target_n = if m.sub_idx == 0 { nodes[n].b } else { nodes[n].c };
+        if target_n >= 0 { nodes[n] = nodes[target_n]; }
+    } else if m.kind == 8 {
+        // DropSetOp: `A \cup B` / `A \cap B` / `A \ B` -> `A` (`sub_idx == 0`) or `B` (`sub_idx == 1`)
+        let target_n = if m.sub_idx == 0 { nodes[n].a } else { nodes[n].b };
+        if target_n >= 0 { nodes[n] = nodes[target_n]; }
     }
     // Re-mark constant & variable masks cleanly so no stale ancestor `cache`/`rm`/`pm` survives!
     for idx in first_resolved..nodes.len {
@@ -1304,16 +1481,20 @@ fn apply_mutant_site(m: MutantSite) {
     mark_constants();
 }
 
-fn run_list_mutants_json() {
+fn run_list_mutants_json(max_cap: i64 = 128) {
     var ms: MutantSite[>..] = [];
-    collect_all_mutants(ms);
+    collect_all_mutants(ms, max_cap);
     var j: u8[>..] = [];
     format(j, "{\"count\":", ms.len, ",\"mutants\":[");
     for i in 0..ms.len {
         if i > 0 { j.push(','); }
-        format(j, "{\"id\":", i, ",\"kind\":\"", mutant_kind_name(ms[i].kind),
+        let act_nm: const u8[:] = if ms[i].act_id >= 0 { hook_action_name(ms[i].act_id) } else { "Init" };
+        let op_nm: const u8[:] = if ms[i].op_def >= 0 { name_text(defs[ms[i].op_def].name) } else { act_nm };
+        format(j, "{\"id\":", i, ",\"kind\":\"", mutant_kind_name(ms[i].kind, ms[i].sub_idx),
                "\",\"line\":", ms[i].line, ",\"action\":");
-        json_escape_into(j, hook_action_name(ms[i].act_id));
+        json_escape_into(j, act_nm);
+        j.append(",\"op\":");
+        json_escape_into(j, op_nm);
         j.push('}');
     }
     j.append("]}");

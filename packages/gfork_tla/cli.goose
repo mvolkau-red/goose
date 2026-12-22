@@ -9,6 +9,8 @@ fn print_help() {
     print("usage: goose tla <verb> [options] [Spec[.tla]|dir] [Spec.cfg]");
     print("");
     print("Verbs:");
+    print("  init      Bootstrap .gfork/store.v1, 10-line CI, minimal 48-line skill & optional pre-push hook");
+    print("  review    0-flag fail-closed 98/2 review (multi-.cfg, Z3, diff-scoped 8-op CAS mutants, hygiene, --finalize)");
     print("  audit     Fast Tier (<1s) static + single-BFS audit (--deep, --faults, --unfair, --trace, --base, --fail-on, --format)");
     print("  shrink    Minimal counterexample trace shrinker (--cfg for config shrink, --core for Init==empty core)");
     print("  check     Model check a spec or directory (--adaptive, --exact, --workers auto, --override K=V, --unfair, --max-states)");
@@ -84,6 +86,70 @@ fn main() {
     var fmt = default_format();
     var tlc_bin: u8[>..] = [];
     var timeout_ms: i64 = 0;
+
+    if verb == "init" {
+        var opts = gfork_tla::InitOpts {};
+        if fmt == "json" { set_str(opts.format, "json"); }
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--ci" && i + 1 < av.len { set_str(opts.ci_mode, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--ci=") { set_str(opts.ci_mode, a[5..]); i += 1; continue; }
+            if a == "--skill" && i + 1 < av.len { set_str(opts.skill_mode, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--skill=") { set_str(opts.skill_mode, a[8..]); i += 1; continue; }
+            if a == "--hook" && i + 1 < av.len { set_str(opts.hook_mode, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--hook=") { set_str(opts.hook_mode, a[7..]); i += 1; continue; }
+            if a == "--force" { opts.force = true; i += 1; continue; }
+            if a == "--format" && i + 1 < av.len { set_str(opts.format, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--format=") { set_str(opts.format, a[9..]); i += 1; continue; }
+            if a == "--json" { set_str(opts.format, "json"); i += 1; continue; }
+            reject_unknown_flag(verb, a);
+            set_str(opts.root_dir, a);
+            i += 1;
+        }
+        var out_msg: u8[>..] = [];
+        let rc = gfork_tla::run_init(opts, out_msg);
+        print(out_msg);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "review" {
+        var opts = gfork_tla::ReviewOpts {};
+        set_str(opts.format, fmt);
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--base" && i + 1 < av.len { set_str(opts.base_ref, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--base=") { set_str(opts.base_ref, a[7..]); i += 1; continue; }
+            if a == "--format" && i + 1 < av.len { set_str(opts.format, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--format=") { set_str(opts.format, a[9..]); i += 1; continue; }
+            if a == "--finalize" && i + 1 < av.len { set_str(opts.finalize_path, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--finalize=") { set_str(opts.finalize_path, a[11..]); i += 1; continue; }
+            if a == "--verify-patch" && i + 1 < av.len { set_str(opts.verify_patch, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--verify-patch=") { set_str(opts.verify_patch, a[15..]); i += 1; continue; }
+            if a == "--full" { opts.full = true; i += 1; continue; }
+            if a == "--no-cache" { opts.no_cache = true; i += 1; continue; }
+            if a == "--max-states" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-states takes positive int"); exit(2); } opts.max_states = v; i += 2; continue; }
+            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } opts.timeout_ms = v * 1000; i += 2; continue; }
+            if a == "--tlc" && i + 1 < av.len { set_str(opts.tlc_bin, av[i + 1]); i += 2; continue; }
+            if a == "--lib" && i + 1 < av.len { opts.libs.push(av[i + 1][..]); i += 2; continue; }
+            reject_unknown_flag(verb, a);
+            if file_exists(a) || is_dir(a) {
+                opts.targets.push(a[..]);
+            } else if opts.base_ref.len == 0 {
+                set_str(opts.base_ref, a);
+            } else {
+                opts.targets.push(a[..]);
+            }
+            i += 1;
+        }
+        var rep = gfork_tla::ReviewReport {};
+        let ok = gfork_tla::run_review(opts, rep);
+        print(rep.summary_out);
+        if !ok { exit(1); }
+        return;
+    }
 
     if verb == "audit" || verb == "mutate" {
         var opts = gfork_tla::AuditOpts { deep: verb == "mutate" };

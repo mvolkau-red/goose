@@ -289,14 +289,32 @@ fn var_of(n: i64) -> i64 {
     return -1;
 }
 
-// The shape a set expression asks for.
-recursive fn shape_of_set(s: i64) -> i64 {
-    var t = s;
-    loop {
+// Stage 47B (`CP-165`): Cycle-safe `N_DEF` dereference + `MAX_INLINE_DEPTH` guard across all compiler walkers.
+const MAX_INLINE_DEPTH: i64 = 48;
+var inline_depth: i64 = 0;
+
+fn deref_def_subst(n: i64) -> i64 {
+    var t = n;
+    for _ in 0..64 {
         if nodes[t].k == N_SUBST { t = nodes[t].a; }
-        else if nodes[t].k == N_DEF { t = defs[nodes[t].a].body; }
+        else if nodes[t].k == N_DEF && !defs[nodes[t].a].is_rec { t = defs[nodes[t].a].body; }
         else { break; }
     }
+    return t;
+}
+
+fn deref_def_only(n: i64) -> i64 {
+    var t = n;
+    for _ in 0..64 {
+        if nodes[t].k == N_DEF && !defs[nodes[t].a].is_rec { t = defs[nodes[t].a].body; }
+        else { break; }
+    }
+    return t;
+}
+
+// The shape a set expression asks for.
+recursive fn shape_of_set(s: i64) -> i64 {
+    let t = deref_def_subst(s);
     if nodes[t].k == N_FUNCSET && is_static(nodes[t].a, -1) {
         let d = fold(nodes[t].a, -1);
         if vk(d) == V_SET && vlen(d) > 0 && vlen(d) <= 16 {
@@ -312,7 +330,11 @@ recursive fn shape_of_set(s: i64) -> i64 {
 recursive fn scan_types(n: i64) {
     let k = nodes[n].k;
     if k == N_AND { for i in 0..nodes[n].n { scan_types(kid(n, i)); } return; }
-    if k == N_DEF { scan_types(defs[nodes[n].a].body); return; }
+    if k == N_DEF {
+        if defs[nodes[n].a].is_rec { return; }
+        scan_types(defs[nodes[n].a].body);
+        return;
+    }
     if k == N_IN || k == N_SUBEQ {
         let v = var_of(nodes[n].a);
         if v < 0 || vset[v] { return; }
@@ -439,17 +461,12 @@ fn g_resume() { let m = gstack_marks.pop(); g.clear(); g.append(gstack[m..gstack
 
 fn outline_ok(n: i64) -> bool {
     if g_ehit >= 0 || initmode { return false; }
+    if nodes[n].k == N_DEF && defs[nodes[n].a].is_rec { return false; }
     let body = if nodes[n].k == N_SUBST { nodes[n].a } else { defs[nodes[n].a].body };
     // an expression that reads nxt (primed, or with ' inside) is only kept in a property, on a complete step:
     // nxt_ver moves only at emit
     if (primed || vm_any(prime_mask(body))) && (!g_in_prop || !vm_eq(g_assigned, g_all)) { return false; }
-    var t = body;
-    loop {
-        let k = nodes[t].k;
-        if k == N_SUBST { t = nodes[t].a; }
-        else if k == N_DEF { t = defs[nodes[t].a].body; }
-        else { break; }
-    }
+    let t = deref_def_subst(body);
     let k = nodes[t].k;
     return k != N_VAR && k != N_PRIME && k != N_INDEX && k != N_DOTF && k != N_BOUND && k != N_EXCEPT;
 }
@@ -597,12 +614,7 @@ recursive fn goutline(n: i64) -> i64, i64 {
 // The N_FUNC a closed expression stands for (through substitutions and definitions), over a
 // known domain with one binder; -1 if it is none.
 fn closed_func(n: i64) -> i64 {
-    var t = n;
-    loop {
-        if nodes[t].k == N_SUBST { t = nodes[t].a; }
-        else if nodes[t].k == N_DEF { t = defs[nodes[t].a].body; }
-        else { break; }
-    }
+    let t = deref_def_subst(n);
     if nodes[t].k != N_FUNC || nodes[t].n != 1 { return -1; }
     if nodes[kid(t, 0)].c != 0 { return -1; }
     if !is_static(nodes[kid(t, 0)].b, -1) { return -1; }
@@ -665,7 +677,16 @@ recursive fn gxl(n: i64, env: i64) -> i64, i64 {
             }
         }
         if k == N_SUBST { return gxl(nodes[n].a, -1); }
-        if k == N_DEF { return gxl(defs[nodes[n].a].body, -1); }
+        if k == N_DEF {
+            if defs[nodes[n].a].is_rec || inline_depth >= MAX_INLINE_DEPTH {
+                fail_unsupported(nodes[n].line, "compiler: 0-arg recursive operator or inline depth exceeded");
+                return K_CONST, v_false;
+            }
+            inline_depth += 1;
+            let rk, rx = gxl(defs[nodes[n].a].body, -1);
+            inline_depth -= 1;
+            return rk, rx;
+        }
         if k == N_INDEX || k == N_DOTF {
             let bk, bx = gxl(nodes[n].a, env);
             if bk == K_LOC && shapes[locs[bx].shape].kind == SH_ARR {
@@ -739,19 +760,31 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
     }
     if k == N_SUBST { return gx(nd.a, -1); }
     if k == N_DEF {
-        if defs[nd.a].is_rec { fail_unsupported(nd.line, "compiler: 0-arg recursive operator not supported"); return K_CONST, v_false; }
-        return gx(defs[nd.a].body, -1);
+        if defs[nd.a].is_rec || inline_depth >= MAX_INLINE_DEPTH {
+            fail_unsupported(nd.line, "compiler: 0-arg recursive operator or inline depth exceeded");
+            return K_CONST, v_false;
+        }
+        inline_depth += 1;
+        let rk, rx = gx(defs[nd.a].body, -1);
+        inline_depth -= 1;
+        return rk, rx;
     }
     if k == N_APPLY {
         if apply_ok(n) { return goutline_apply(n, env); }
         let d = defs[nd.a];
+        if d.is_rec || inline_depth >= MAX_INLINE_DEPTH {
+            fail_unsupported(nd.line, "compiler: recursive operator or inline depth exceeded");
+            return K_CONST, v_false;
+        }
         let mark = ftmp.len;
         for i in 0..d.np { let ak, ax = gx(kid(n, i), env); ftmp.push(ak); ftmp.push(ax); }
         let save = cenv.len;
         var e: i64 = -1;
         for i in 0..d.np { e = cpush(params[d.p0 + i], ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1], e); }
         ftmp.resize(mark);
+        inline_depth += 1;
         let rk, rx = gx(d.body, e);
+        inline_depth -= 1;
         cenv.resize(save);
         return rk, rx;
     }
@@ -1227,13 +1260,8 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
 // The location li (an array of the shape of the domain of the function set s) is in s: each part
 // is in the range. (-1, 0) when s is no function set over that domain.
 recursive fn gmember_loc(li: i64, s0: i64, env: i64, at: i64) -> i64, i64 {
-    var s = s0;
-    var e = env;
-    loop {
-        if nodes[s].k == N_SUBST { s = nodes[s].a; e = -1; }
-        else if nodes[s].k == N_DEF { s = defs[nodes[s].a].body; e = -1; }
-        else { break; }
-    }
+    let s = deref_def_subst(s0);
+    let e = if s != s0 { -1 } else { env };
     let l = locs[li];
     let sh = shapes[l.shape];
     if nodes[s].k != N_FUNCSET || !is_static(nodes[s].a, e) || fold(nodes[s].a, e) != sh.dom { return -1, 0; }
@@ -1409,10 +1437,10 @@ recursive fn gcmp_into(v: i64, rhs: i64, env: i64, r: i64) {
 recursive fn is_maskish(n: i64) -> bool {
     if tier < 2 { return false; }
     var t = n;
-    loop {
+    for _ in 0..64 {
         let k = nodes[t].k;
         if k == N_SUBST { t = nodes[t].a; }
-        else if k == N_DEF { t = defs[nodes[t].a].body; }
+        else if k == N_DEF && !defs[nodes[t].a].is_rec { t = defs[nodes[t].a].body; }
         else if k == N_PRIME { t = nodes[t].a; }
         else { break; }
     }
@@ -2081,7 +2109,16 @@ recursive fn gmember(xk: i64, xx: i64, s: i64, env: i64, at: i64) -> i64, i64 {
         g.append("}\n");
         return K_BOOL, r;
     }
-    if k == N_DEF { return gmember(xk, xx, defs[nodes[s].a].body, -1, at); }
+    if k == N_DEF {
+        if defs[nodes[s].a].is_rec || inline_depth >= MAX_INLINE_DEPTH {
+            fail_unsupported(nodes[s].line, "compiler: recursive set membership operator not supported");
+            return K_CONST, v_false;
+        }
+        inline_depth += 1;
+        let rk, rx = gmember(xk, xx, defs[nodes[s].a].body, -1, at);
+        inline_depth -= 1;
+        return rk, rx;
+    }
     if k == N_SETMINUS || k == N_CUP || k == N_CAP {
         let r = tmpn();
         // a \ b: x in a and not in b; a u b: in a or in b; a n b: in a and in b
@@ -2764,18 +2801,49 @@ recursive fn ga(n: i64, env: i64) {
         g.append("}\n");
         return;
     }
-    if k == N_DEF { ga(defs[nd.a].body, -1); return; }
+    if k == N_DEF {
+        let d = defs[nd.a];
+        if d.is_rec {
+            fail_unsupported(nd.line, "compiler: 0-arg recursive action operator not supported");
+            return;
+        }
+        if inline_depth >= MAX_INLINE_DEPTH {
+            fail_unsupported(nd.line, "compiler: action inline depth exceeded");
+            return;
+        }
+        inline_depth += 1;
+        ga(d.body, -1);
+        inline_depth -= 1;
+        return;
+    }
     if k == N_APPLY {
         let d = defs[nd.a];
-        let mark = ftmp.len;
-        for i in 0..d.np { let ak, ax = gx(kid(n, i), env); ftmp.push(ak); ftmp.push(ax); }
-        let save = cenv.len;
-        var e: i64 = -1;
-        for i in 0..d.np { e = cpush(params[d.p0 + i], ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1], e); }
-        ftmp.resize(mark);
-        ga(d.body, e);
-        cenv.resize(save);
-        return;
+        if d.is_rec {
+            // Stage 47B (`CP-165`): Pure recursive state guards (e.g. `RECURSIVE Joined(a, b)`) fall through to
+            // value-mode `gx(n, env)` -> `goutline_apply()` (`recursive fn ap<f>`) instead of infinite action inlining!
+            let pure_guard = !vm_any(prime_mask(n)) && (!initmode || !vm_any(vm_and(vm_andnot(read_mask(n), g_assigned), g_all)));
+            if !pure_guard {
+                fail_unsupported(nd.line, "compiler: recursive action operator with primed updates not supported");
+                return;
+            }
+            // Fall through to line 2871 (`gx(n, env)` guard evaluation)!
+        } else {
+            if inline_depth >= MAX_INLINE_DEPTH {
+                fail_unsupported(nd.line, "compiler: action inline depth exceeded");
+                return;
+            }
+            let mark = ftmp.len;
+            for i in 0..d.np { let ak, ax = gx(kid(n, i), env); ftmp.push(ak); ftmp.push(ax); }
+            let save = cenv.len;
+            var e: i64 = -1;
+            for i in 0..d.np { e = cpush(params[d.p0 + i], ftmp[mark + 2 * i], ftmp[mark + 2 * i + 1], e); }
+            ftmp.resize(mark);
+            inline_depth += 1;
+            ga(d.body, e);
+            inline_depth -= 1;
+            cenv.resize(save);
+            return;
+        }
     }
     if k == N_EQ {
         let v = assign_target(nd.a);
@@ -3013,8 +3081,7 @@ let LEAVES_MAX = 512;
 
 // Does conjunct n (of an action) pick nothing: a guard, x' = e with e unprimed, or UNCHANGED?
 recursive fn choice_free(n: i64) -> bool {
-    var d = n;
-    while nodes[d].k == N_DEF { d = defs[nodes[d].a].body; }
+    let d = deref_def_only(n);
     if !vm_any(prime_mask(d)) { return true; }
     let k = nodes[d].k;
     if k == N_UNCHANGED { return true; }
@@ -3046,7 +3113,8 @@ recursive fn top_leaves(base: i64, len: i64) {
         for i in 0..len / 2 {
             var d = lstk[base + 2 * i];
             var env = lstk[base + 2 * i + 1];
-            while nodes[d].k == N_DEF { d = defs[nodes[d].a].body; env = -1; }
+            let d2 = deref_def_only(d);
+            if d2 != d { d = d2; env = -1; }
             let k = nodes[d].k;
             if k == N_AND {
                 let mark = lstk.len;
@@ -3232,7 +3300,13 @@ recursive fn cexpr(n: i64) {
         fail(nd.line, "--contracts: unsupported constant value");
     }
     if k == N_VAR { if cexpr_next { cbuf.append("next_"); } cbuf.append(name_text(var_names[nd.a])); return; }
-    if k == N_DEF { cexpr(defs[nd.a].body); return; }
+    if k == N_DEF {
+        if defs[nd.a].is_rec || inline_depth >= MAX_INLINE_DEPTH { fail(nd.line, "--contracts: recursive operator not supported"); }
+        inline_depth += 1;
+        cexpr(defs[nd.a].body);
+        inline_depth -= 1;
+        return;
+    }
     if k == N_NOT { cbuf.append("!("); cexpr(nd.a); cbuf.push(')'); return; }
     if k == N_AND {
         cbuf.push('(');
@@ -3264,7 +3338,11 @@ recursive fn cexpr(n: i64) {
 // Collects action disjuncts of `Next` (or Init) into `out`.
 recursive fn collect_disjuncts(n: i64, out: i64[>..]&) {
     let k = nodes[n].k;
-    if k == N_DEF { collect_disjuncts(defs[nodes[n].a].body, out); return; }
+    if k == N_DEF {
+        if defs[nodes[n].a].is_rec { out.push(n); return; }
+        collect_disjuncts(defs[nodes[n].a].body, out);
+        return;
+    }
     if k == N_OR {
         for i in 0..nodes[n].n { collect_disjuncts(kid(n, i), out); }
         return;
@@ -3276,7 +3354,11 @@ recursive fn collect_disjuncts(n: i64, out: i64[>..]&) {
 // primed variable assignments (`next_expr[v]`, or -2 for UNCHANGED, -1 if unassigned).
 recursive fn split_action(n: i64, guards: i64[>..]&, next_expr: i64[>..]&) {
     let k = nodes[n].k;
-    if k == N_DEF { split_action(defs[nodes[n].a].body, guards, next_expr); return; }
+    if k == N_DEF {
+        if defs[nodes[n].a].is_rec { fail(nodes[n].line, "--contracts: recursive operator in action"); }
+        split_action(defs[nodes[n].a].body, guards, next_expr);
+        return;
+    }
     if k == N_AND {
         for i in 0..nodes[n].n { split_action(kid(n, i), guards, next_expr); }
         return;
@@ -3637,7 +3719,10 @@ recursive fn uses_prime_var(n: i64, v: i64) -> bool {
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_PRIME && nodes[nd.a].k == N_VAR && nodes[nd.a].a == v { return true; }
-    if k == N_DEF { return uses_prime_var(defs[nd.a].body, v); }
+    if k == N_DEF {
+        if defs[nd.a].is_rec { return false; }
+        return uses_prime_var(defs[nd.a].body, v);
+    }
     if k == N_AND || k == N_OR || k == N_SETENUM || k == N_REC || k == N_EXCEPT {
         for i in 0..nd.n { if uses_prime_var(kid(n, i), v) { return true; } }
         if k == N_EXCEPT { return uses_prime_var(nd.a, v); }
@@ -3890,7 +3975,13 @@ recursive fn sexpr(n: i64) {
         smt_primed = save;
         return;
     }
-    if k == N_DEF { sexpr(defs[nd.a].body); return; }
+    if k == N_DEF {
+        if defs[nd.a].is_rec || inline_depth >= MAX_INLINE_DEPTH { fail(nd.line, "--prove/--chc: recursive operator not supported"); }
+        inline_depth += 1;
+        sexpr(defs[nd.a].body);
+        inline_depth -= 1;
+        return;
+    }
     if k == N_DOTF {
         // Record field read: r.field or r'.field
         var rv: i64 = -1;
@@ -5706,6 +5797,7 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
     }
     if nd.k == N_APPLY {
         let d = defs[nd.a];
+        if d.is_rec || inline_depth >= MAX_INLINE_DEPTH { fail(nd.line, "--lift: recursive operator not supported"); }
         let np = nd.n;
         let base_id = lift_tmp();
         l_tmp += np;
@@ -5720,7 +5812,9 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
             let nm = str("_ap", base_id + i);
             call_env = lift_push_env(call_env, nm[..], 0);
         }
+        inline_depth += 1;
         lift_emit_expr(out, d.body, call_env);
+        inline_depth -= 1;
         out.append(" } })");
         return;
     }
@@ -6386,6 +6480,7 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
     }
     if nd.k == N_APPLY {
         let d = defs[nd.a];
+        if d.is_rec || inline_depth >= MAX_INLINE_DEPTH { fail(nd.line, "--lift: recursive operator in action not supported"); }
         let np = nd.n;
         let base_id = lift_tmp();
         l_tmp += np;
@@ -6404,7 +6499,9 @@ recursive fn lift_emit_act_seq(out: u8[>..]&, base: i64, end: i64, act_id: i64, 
         l_seq.push(d.body); l_seq_env.push(call_env);
         for j in base + 1..end { l_seq.push(l_seq[j]); l_seq_env.push(l_seq_env[j]); }
         let ne = l_seq.len;
+        inline_depth += 1;
         lift_emit_act_seq(out, nb, ne, act_id, is_init);
+        inline_depth -= 1;
         l_seq.resize(nb, 0);
         l_seq_env.resize(nb, -1);
         out.append("}\n");
