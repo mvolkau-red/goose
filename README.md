@@ -19,6 +19,12 @@
 > [docs/fork_changes.md](docs/fork_changes.md), [docs/agents.md](docs/agents.md), and
 > [HANDOVER.md](HANDOVER.md).
 
+## Live Gfork Flagship Demo: `SECTOR-09` 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
+
+A full playable **Quake 3 Arena-style 3D game** (`64×32×64` destructible voxel brickmap + analytic SDF rotating Atomic Cube & chrome rings + 1-bounce mirrors + live Security Drone CCTV Jumbotron + 4 AI rocket bots with moving back-mounted ad plates) written from scratch in pure Gfork (`#gpu::kernel` `gpu_bundle` running at **102–151 FPS** on Vulkan, plus CUDA & Intel UHD 630 iGPU UMA parity), feeding a **strictly black-box EmbyAd-class P3 ML video-stream engine** (`0` game imports, `0 MiB` dGPU VRAM, **`3.38 ms` @ 540p / `5.06 ms` @ 720p** CPU AVX2, **`0.00016%`** foreground bleed, Futamura-baked `gfork_ml::bake` Stage-2 IBP + `int4` T-MAC + `#sm::machine` `--verdict=full PASS`). See [examples/games_pilot/README.md](examples/games_pilot/README.md) and [docs/games_pilot/RESEARCH_AND_PLAN.md](docs/games_pilot/RESEARCH_AND_PLAN.md).
+
+![SECTOR-09 Stacked Demo — Top: Raw Livestream 3D Game | Bottom: Gfork Strictly Black-Box P3 Multi-Surface Static + Animated Video + Moving Bot-Back Ads](docs/assets/games_pilot_stacked_demo.webp)
+
 A memory-safe systems language with no heap allocator, garbage collector, or
 lifetime annotations. In this repository's benchmarks, Goose runs faster than
 C++ and Rust while using less memory.

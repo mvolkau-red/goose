@@ -1,0 +1,1129 @@
+// SECTOR-09: Strictly BLACK-BOX EmbyAd-Class P3 Livestream Ad Translator (`examples/games_pilot/p3_ml.goose`)
+// ARCHITECTURAL FIREWALL: This module NEVER imports `world`, `gsim`, or `render_gpu`!
+// `p3_translate_stream_frame` accepts ONLY raw livestream pixels (`raw_fb: const u32[:]`) — ZERO game hooks,
+// ZERO camera matrices, ZERO 3D quads, ZERO bot coordinates, ZERO depth/G-buffer!
+//
+// Core Gfork Stack:
+//   - Zero-annotation Futamura `gfork_ml::bake` (`P3SurfDet_infer` 16->16->3, `P3OccMlp_infer` 16->16->2,
+//     Stage-2 Outward-Rounded IBP + BLAKE3 content-pin + `checkfree` + `#assert !Alloc && !Blocking`)
+//   - Trained 4-bit T-MAC SIMD 32-px tile screener (`vsimd::tmac_shift_lut4_i8` + `vsimd::tmac_gemv32_i8`)
+//   - `#sm::machine struct AdSlotMachine` + Z3-proved `sealed struct VerifiedAdSlot` (0 B harness in `--release`)
+//   - Immutable `linear SharedPage<u8>` external consumer ad bank (static + 16-frame animated video + moving bot-back ads)
+//   - `AtomicSnap<Homog8>`, `OneEuro`, `gfork_opt::CrcCalibrator`, `gfork_opt::DtAciGuard`, `ilp::CreditWindow`
+//   - Pure-pixel physical relighting (local shadow ratio + border temp + dark-channel Blade Runner mist veil!)
+namespace p3_ml;
+
+import std, math, time, vsimd, ilp, comptime, app;
+import gfork_ml from "../../packages/gfork_ml";
+import gfork_opt from "../../packages/gfork_opt";
+import gfork_sm from "../../packages/gfork_sm";
+import p3_feat;
+
+#import_file "p3_surf_det.gfm" as P3_SURF_GFM;
+#import_file "p3_occ_mlp.gfm"  as P3_OCC_GFM;
+#import_file "p3_tmac_w.bin"   as P3_TMAC_W;
+#insert #run emit(gfork_ml::bake(P3_SURF_GFM, "P3SurfDet")[..]);
+#insert #run emit(gfork_ml::bake(P3_OCC_GFM,  "P3OccMlp")[..]);
+#insert #run {
+    var s: u8[>..] = [];
+    s.append("const P3_TMAC_RODATA: u8[128] = [");
+    for i in 0..128 {
+        if i > 0 { s.append(","); }
+        let b: i64 = P3_TMAC_W[i];
+        s.append(str(b)[..]);
+    }
+    s.append("];\n");
+    emit(s[..]);
+};
+#insert #run app::wire([sm::p("../../packages/gfork_sm")], "run", "fused");
+
+const AD_W: i64 = 256;
+const AD_H: i64 = 128;
+const BOT_AD_W: i64 = 128;
+const BOT_AD_H: i64 = 96;
+const VIDEO_FRAMES: i64 = 16;
+const BOT_FRAMES: i64 = 8;
+const MAX_SLOTS: i64 = 8;
+const STRIDE: i64 = 4; // 240x135 coarse grid @ 540p, 320x180 @ 720p
+
+// ============================================================================
+// 1. Z3-Proved `sealed struct VerifiedAdSlot` + `#sm::machine struct AdSlotMachine`
+//    Safety laws statically proved across EVERY state transition:
+//      1. `opacity_milli` always stays within `[0, 1000]`.
+//      2. Idle (0) & Cooldown (4) slots ALWAYS have `opacity_milli == 0`.
+//      3. When `bleed_alarm` (CRC/DtACI risk breach) is active, `opacity_milli <= 250`!
+// ============================================================================
+enum AdSlotPhase {
+    Idle,
+    Acquiring,
+    Locked,
+    Occluded,
+    Cooldown,
+}
+
+#sm::machine
+struct AdSlotMachine {
+    #pk id:        i64         = 0,
+    phase:         AdSlotPhase = AdSlotPhase.Idle,
+    phase_code:    i64         = 0,
+    opacity_milli: i64         = 0,
+    bleed_alarm:   bool        = false,
+    lock_frames:   i64         = 0,
+}
+
+sealed struct VerifiedAdSlot
+    invariant self.opacity_milli >= 0 && self.opacity_milli <= 1000
+           && (self.phase_code != 0 || self.opacity_milli == 0)
+           && (self.phase_code != 4 || self.opacity_milli == 0)
+           && (!self.bleed_alarm || self.opacity_milli <= 250)
+{
+    phase_code:    i64  = 0,
+    opacity_milli: i64  = 0,
+    bleed_alarm:   bool = false,
+}
+
+pure fn phase_from_code(c: i64) -> AdSlotPhase {
+    if c == 1 { return AdSlotPhase.Acquiring; }
+    if c == 2 { return AdSlotPhase.Locked; }
+    if c == 3 { return AdSlotPhase.Occluded; }
+    if c == 4 { return AdSlotPhase.Cooldown; }
+    return AdSlotPhase.Idle;
+}
+
+pure fn clamp_milli(v: i64) -> i64
+    ensures result >= 0 && result <= 1000
+{
+    if v < 0 { return 0; }
+    if v > 1000 { return 1000; }
+    return v;
+}
+
+// Pure Z3-proved transition kernel constructing `VerifiedAdSlot` unconditionally!
+pure fn ad_slot_kernel(cur: VerifiedAdSlot, detected: bool, high_occ: bool, bleed_alarm: bool) -> VerifiedAdSlot {
+    if !detected {
+        if cur.phase_code == 2 || cur.phase_code == 3 {
+            return VerifiedAdSlot { phase_code: 4, opacity_milli: 0, bleed_alarm: bleed_alarm };
+        }
+        return VerifiedAdSlot { phase_code: 0, opacity_milli: 0, bleed_alarm: bleed_alarm };
+    }
+    if bleed_alarm {
+        if cur.opacity_milli == 0 {
+            return VerifiedAdSlot { phase_code: 3, opacity_milli: 0, bleed_alarm: true };
+        }
+        let safe_op = if cur.opacity_milli > 250 { 250 } else { cur.opacity_milli };
+        let next_op = clamp_milli(if safe_op > 180 { safe_op - 40 } else { 180 });
+        let capped = if next_op > 250 { 250 } else { next_op };
+        return VerifiedAdSlot { phase_code: 3, opacity_milli: capped, bleed_alarm: true };
+    }
+    if high_occ {
+        let next_op = clamp_milli(if cur.opacity_milli > 550 { cur.opacity_milli - 80 } else { 550 });
+        return VerifiedAdSlot { phase_code: 3, opacity_milli: next_op, bleed_alarm: false };
+    }
+    if cur.phase_code == 0 || cur.phase_code == 4 {
+        return VerifiedAdSlot { phase_code: 1, opacity_milli: 480, bleed_alarm: false };
+    }
+    let ramped = clamp_milli(cur.opacity_milli + 220);
+    let final_op = if ramped > 940 { 940 } else { ramped };
+    return VerifiedAdSlot { phase_code: 2, opacity_milli: final_op, bleed_alarm: false };
+}
+
+struct AdSlotCmd {
+    detected:    bool = false,
+    high_occ:    bool = false,
+    bleed_alarm: bool = false,
+}
+
+struct AdSlotOut {
+    next_phase:    AdSlotPhase = AdSlotPhase.Idle,
+    next_code:     i64         = 0,
+    opacity_milli: i64         = 0,
+    bleed_alarm:   bool        = false,
+    accepted:      bool        = true,
+}
+
+pure fn decide(s: const AdSlotMachine&, cmd: AdSlotCmd) -> AdSlotOut {
+    let op = clamp_milli(s.opacity_milli);
+    let safe_op = if s.phase_code == 0 || s.phase_code == 4 { 0 }
+                  else if s.bleed_alarm && op > 250 { 250 }
+                  else { op };
+    let cur_v = VerifiedAdSlot { phase_code: s.phase_code, opacity_milli: safe_op, bleed_alarm: s.bleed_alarm };
+    let nxt_v = ad_slot_kernel(cur_v, cmd.detected, cmd.high_occ, cmd.bleed_alarm);
+    return AdSlotOut {
+        next_phase: phase_from_code(nxt_v.phase_code),
+        next_code: nxt_v.phase_code,
+        opacity_milli: nxt_v.opacity_milli,
+        bleed_alarm: nxt_v.bleed_alarm,
+        accepted: true,
+    };
+}
+
+pure fn evolve(s: AdSlotMachine, out: AdSlotOut) -> AdSlotMachine {
+    if !out.accepted { return s; }
+    return AdSlotMachine {
+        id: s.id,
+        phase: out.next_phase,
+        phase_code: out.next_code,
+        opacity_milli: out.opacity_milli,
+        bleed_alarm: out.bleed_alarm,
+        lock_frames: if out.next_code == 2 { s.lock_frames + 1 } else { 0 },
+    };
+}
+
+pure fn step_ad_slot_machine(s: AdSlotMachine, detected: bool, high_occ: bool, bleed_alarm: bool) -> AdSlotMachine {
+    let out = decide(s, AdSlotCmd { detected: detected, high_occ: high_occ, bleed_alarm: bleed_alarm });
+    return evolve(s, out);
+}
+
+#if !BUILD_RELEASE {
+    pure fn ad_slot_invariant_ok(s: const AdSlotMachine&) -> bool {
+        return s.opacity_milli >= 0 && s.opacity_milli <= 1000
+            && (s.phase_code != 0 || s.opacity_milli == 0)
+            && (s.phase_code != 4 || s.opacity_milli == 0)
+            && (!s.bleed_alarm || s.opacity_milli <= 250);
+    }
+
+    pure fn ad_slot_harness_step(s: const AdSlotMachine&, ci: i64, accept: bool) -> sm::HarnessStep<AdSlotMachine> {
+        if ci < 0 {
+            let ok = ad_slot_invariant_ok(s);
+            return sm::HarnessStep<AdSlotMachine> { next: s, status: if ok { sm::HARNESS_OK } else { sm::HARNESS_VIOLATION } };
+        }
+        let det = (ci & 1) == 0;
+        let occ = (ci & 2) != 0;
+        let alm = (ci & 4) != 0 || !accept;
+        let nxt = step_ad_slot_machine(s, det, occ, alm);
+        if !ad_slot_invariant_ok(nxt) {
+            return sm::HarnessStep<AdSlotMachine> { next: nxt, status: sm::HARNESS_VIOLATION };
+        }
+        return sm::HarnessStep<AdSlotMachine> { next: nxt, status: sm::HARNESS_OK };
+    }
+}
+
+// ============================================================================
+// 2. Compact 5x7 Pixel Font + Procedural Arbitrary External Consumer Ad Bank
+//    Packed once into immutable `linear SharedPage<u8>` (0 allocs per frame!):
+//      - Static Ad 0 (`256x128`): "GFORK // Z3 GPU" (cyan/gold Blade Runner billboard)
+//      - Static Ad 1 (`256x128`): "ATOMIC GFORK // #SM" (Soviet-brass crimson/gold poster)
+//      - Video Ad (`16 x 256x128`): Animated waveform + cycling Gfork superpower headlines!
+//      - Bot-Back Ad (`8 x 128x96`): Animated holographic armor-plate sponsor badges!
+// ============================================================================
+pure inline fn clamp_u8(v: i64) -> u8 {
+    if v <= 0 { return 0; }
+    if v >= 255 { return 255; }
+    return v as! u8;
+}
+
+pure inline fn pack_bgra(r: i64, g: i64, b: i64) -> u32 {
+    let cr: u32 = clamp_u8(r);
+    let cg: u32 = clamp_u8(g);
+    let cb: u32 = clamp_u8(b);
+    return 0xFF000000 | (cr << 16) | (cg << 8) | cb;
+}
+
+// 5x7 uppercase/digit/symbol font bitmask (5 cols x 7 rows -> 35 bits packed in u64)
+pure fn glyph_bits(ch: u8) -> u64 {
+    if ch == 'A' { return 0x0E11111F111111; }
+    if ch == 'B' { return 0x1E11111E11111E; }
+    if ch == 'C' { return 0x0E11101010110E; }
+    if ch == 'D' { return 0x1C12111111121C; }
+    if ch == 'E' { return 0x1F10101E10101F; }
+    if ch == 'F' { return 0x1F10101E101010; }
+    if ch == 'G' { return 0x0E11101711110F; }
+    if ch == 'H' { return 0x1111111F111111; }
+    if ch == 'I' { return 0x0E04040404040E; }
+    if ch == 'J' { return 0x0702020212120C; }
+    if ch == 'K' { return 0x11121418141211; }
+    if ch == 'L' { return 0x1010101010101F; }
+    if ch == 'M' { return 0x111B1515111111; }
+    if ch == 'N' { return 0x11191513111111; }
+    if ch == 'O' { return 0x0E11111111110E; }
+    if ch == 'P' { return 0x1E11111E101010; }
+    if ch == 'Q' { return 0x0E11111115120D; }
+    if ch == 'R' { return 0x1E11111E141211; }
+    if ch == 'S' { return 0x0F10100E01011E; }
+    if ch == 'T' { return 0x1F040404040404; }
+    if ch == 'U' { return 0x1111111111110E; }
+    if ch == 'V' { return 0x11111111110A04; }
+    if ch == 'W' { return 0x11111115151B11; }
+    if ch == 'X' { return 0x11110A040A1111; }
+    if ch == 'Y' { return 0x11110A04040404; }
+    if ch == 'Z' { return 0x1F01020408101F; }
+    if ch == '0' { return 0x0E11131519110E; }
+    if ch == '1' { return 0x040C040404040E; }
+    if ch == '2' { return 0x0E11010204081F; }
+    if ch == '3' { return 0x1E01010E01011E; }
+    if ch == '4' { return 0x02060A121F0202; }
+    if ch == '5' { return 0x1F101E0101110E; }
+    if ch == '6' { return 0x0E101E1111110E; }
+    if ch == '7' { return 0x1F010204080808; }
+    if ch == '8' { return 0x0E11110E11110E; }
+    if ch == '9' { return 0x0E11110F01021C; }
+    if ch == '#' { return 0x0A0A1F0A1F0A0A; }
+    if ch == '/' { return 0x01020204080810; }
+    if ch == '-' { return 0x0000001F000000; }
+    if ch == '+' { return 0x0004041F040400; }
+    if ch == '.' { return 0x00000000000C0C; }
+    if ch == '%' { return 0x191A0204080B13; }
+    if ch == '|' { return 0x04040404040404; }
+    if ch == ':' { return 0x000C0C000C0C00; }
+    if ch == '!' { return 0x04040404040004; }
+    return 0;
+}
+
+fn draw_text_rgb_buf(buf: u8[:], off: i64, w: i64, h: i64, x0: i64, y0: i64, sc: i64,
+                     txt: const u8[:], cr: u8, cg: u8, cb: u8) {
+    var cx = x0;
+    for ci in 0..txt.len {
+        let bits = glyph_bits(txt[ci]);
+        if bits != 0 {
+            for row in 0..7 {
+                let rbits = (bits >> (((6 - row) * 8) as! u64)) & 31;
+                for col in 0..5 {
+                    if ((rbits >> ((4 - col) as! u64)) & 1) != 0 {
+                        for sy in 0..sc {
+                            let py = y0 + row * sc + sy;
+                            if py < 0 || py >= h { continue; }
+                            for sx in 0..sc {
+                                let px = cx + col * sc + sx;
+                                if px < 0 || px >= w { continue; }
+                                let p = off + (py * w + px) * 3;
+                                buf[p] = cr; buf[p + 1] = cg; buf[p + 2] = cb;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * sc;
+    }
+}
+
+fn draw_text_bgra(fb: u32[:], w: i64, h: i64, x0: i64, y0: i64, sc: i64,
+                  txt: const u8[:], col_bgra: u32) {
+    var cx = x0;
+    for ci in 0..txt.len {
+        let bits = glyph_bits(txt[ci]);
+        if bits != 0 {
+            for row in 0..7 {
+                let rbits = (bits >> (((6 - row) * 8) as! u64)) & 31;
+                for col in 0..5 {
+                    if ((rbits >> ((4 - col) as! u64)) & 1) != 0 {
+                        for sy in 0..sc {
+                            let py = y0 + row * sc + sy;
+                            if py < 0 || py >= h { continue; }
+                            for sx in 0..sc {
+                                let px = cx + col * sc + sx;
+                                if px < 0 || px >= w { continue; }
+                                fb[py * w + px] = col_bgra;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * sc;
+    }
+}
+
+fn fill_static_ad(buf: u8[:], off: i64, style: i64) {
+    for y in 0..AD_H {
+        for x in 0..AD_W {
+            let p = off + (y * AD_W + x) * 3;
+            let border = x < 5 || x >= AD_W - 5 || y < 5 || y >= AD_H - 5;
+            let inner = x < 9 || x >= AD_W - 9 || y < 9 || y >= AD_H - 9;
+            let diag = ((x + y) & 31) < 3;
+            if style == 0 {
+                // Blade Runner Electric Cyan & Gold Tech Billboard ("GFORK // Z3 GPU")
+                var r: i64 = 10 + (y * 18) / AD_H;
+                var g: i64 = 24 + (x * 26) / AD_W;
+                var b: i64 = 48 + (y * 36) / AD_H;
+                if diag { r += 10; g += 22; b += 28; }
+                if border { r = 255; g = 188; b = 32; }
+                else if inner { r = 20; g = 235; b = 245; }
+                buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
+            } else {
+                // Atomic Heart 2 Soviet-Brass Crimson & Amber Poster ("ATOMIC GFORK")
+                var r: i64 = 68 + (x * 42) / AD_W;
+                var g: i64 = 18 + (y * 20) / AD_H;
+                var b: i64 = 14 + (y * 12) / AD_H;
+                if diag { r += 26; g += 14; b += 6; }
+                if border { r = 255; g = 205; b = 60; }
+                else if inner { r = 240; g = 88; b = 28; }
+                buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
+            }
+        }
+    }
+    if style == 0 {
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 22, 4, "GFORK Z3", 255, 215, 65);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 62, 2, "PTX + SPIRV GPU", 75, 250, 245);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 88, 2, "130 FPS 0-MALLOC", 240, 245, 255);
+    } else {
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 4, "ATOMIC", 255, 215, 75);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 62, 3, "GFORK #SM", 255, 245, 230);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 94, 2, "TLA+ VERIFIED", 255, 175, 55);
+    }
+}
+
+fn fill_video_ad_frame(buf: u8[:], off: i64, vf: i64) {
+    let phase = (vf as f64) * (6.28318 / VIDEO_FRAMES);
+    let sweep_x = (vf * AD_W) / VIDEO_FRAMES;
+    for y in 0..AD_H {
+        let yf = (y as f64) / AD_H;
+        for x in 0..AD_W {
+            let xf = (x as f64) / AD_W;
+            let p = off + (y * AD_W + x) * 3;
+            let border = x < 5 || x >= AD_W - 5 || y < 5 || y >= AD_H - 5;
+            let wv = sin(xf * 12.0 + phase) * 0.25 + 0.5;
+            let on_wave = abs(yf - wv) < 0.045;
+            let on_sweep = abs(x - sweep_x) < 6;
+            var r: i64 = 16 + ((sin(xf * 4.0 + phase) * 0.5 + 0.5) * 45.0) as! i64;
+            var g: i64 = 18 + ((cos(yf * 5.0 - phase) * 0.5 + 0.5) * 38.0) as! i64;
+            var b: i64 = 48 + ((sin((xf + yf) * 4.0 + phase) * 0.5 + 0.5) * 70.0) as! i64;
+            if on_wave { r = 255; g = 185; b = 40; }
+            if on_sweep { r += 30; g += 85; b += 95; }
+            if border { r = 255; g = 70; b = 155; }
+            // Animated bottom progress bar
+            if y >= AD_H - 15 && y <= AD_H - 9 && x >= 12 && x <= 12 + ((vf + 1) * (AD_W - 24)) / VIDEO_FRAMES {
+                r = 60; g = 250; b = 220;
+            }
+            buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
+        }
+    }
+    let seg = vf / 4;
+    if seg == 0 {
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "FUTAMURA #RUN", 255, 235, 85);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0-MALLOC ML BAKE", 85, 255, 245);
+    } else if seg == 1 {
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 22, 3, "T-MAC INT4", 85, 255, 245);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "BLACK-BOX STREAM", 255, 195, 75);
+    } else if seg == 2 {
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "#SM TLA+ OK", 255, 145, 225);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0 B RELEASE COST", 110, 255, 185);
+    } else {
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "GFORK ENGINE", 255, 215, 65);
+        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "DUAL-GPU + AVX2", 95, 245, 255);
+    }
+    draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 90, 2, "LIVE VIDEO AD", 255, 95, 165);
+}
+
+fn fill_bot_ad_frame(buf: u8[:], off: i64, bf: i64) {
+    let pulse: i64 = if (bf & 1) == 0 { 255 } else { 195 };
+    for y in 0..BOT_AD_H {
+        for x in 0..BOT_AD_W {
+            let p = off + (y * BOT_AD_W + x) * 3;
+            let border = x < 5 || x >= BOT_AD_W - 5 || y < 5 || y >= BOT_AD_H - 5;
+            var r: i64 = 24 + (y * 28) / BOT_AD_H;
+            var g: i64 = 16 + (x * 16) / BOT_AD_W;
+            var b: i64 = 12;
+            if border { r = pulse; g = 185; b = 30; }
+            buf[p] = clamp_u8(r); buf[p + 1] = clamp_u8(g); buf[p + 2] = clamp_u8(b);
+        }
+    }
+    let idx = bf / 2;
+    if idx == 0 {
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "GFORK", 255, 225, 65);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 56, 2, "Z3 OK", 85, 255, 235);
+    } else if idx == 1 {
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "0-ALC", 85, 255, 235);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "AVX2+", 255, 215, 75);
+    } else if idx == 2 {
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 20, 3, "T-MAC", 255, 195, 55);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "INT4!", 255, 125, 205);
+    } else {
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 20, 3, "#RUN!", 110, 255, 175);
+        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 56, 2, "GFORK", 255, 225, 65);
+    }
+}
+
+const AD_STATIC_BYTES: i64 = AD_W * AD_H * 3;
+const AD_BOT_BYTES:    i64 = BOT_AD_W * BOT_AD_H * 3;
+const AD_BANK_BYTES:   i64 = AD_STATIC_BYTES * (2 + VIDEO_FRAMES) + AD_BOT_BYTES * BOT_FRAMES;
+
+fn build_ad_bank_shared() -> linear SharedPage<u8>, bool {
+    return build_shared<u8>(AD_BANK_BYTES) { pb =>
+        let dst = page_slice_mut<u8>(pb);
+        fill_static_ad(dst, 0, 0);
+        fill_static_ad(dst, AD_STATIC_BYTES, 1);
+        for vf in 0..VIDEO_FRAMES {
+            fill_video_ad_frame(dst, AD_STATIC_BYTES * (2 + vf), vf);
+        }
+        let bot_base = AD_STATIC_BYTES * (2 + VIDEO_FRAMES);
+        for bf in 0..BOT_FRAMES {
+            fill_bot_ad_frame(dst, bot_base + bf * AD_BOT_BYTES, bf);
+        }
+        true
+    };
+}
+
+// ============================================================================
+// 3. 8-DOF DLT Perspective Homography (`AtomicSnap<Homog8>`) + `OneEuro` Filter
+// ============================================================================
+struct Homog8 {
+    h:     f64[8] = [0.0; 8],
+    x0:    i64    = 0,
+    y0:    i64    = 0,
+    x1:    i64    = 0,
+    y1:    i64    = 0,
+    valid: bool   = false,
+}
+
+struct OneEuro {
+    x_hat:  f64  = 0.0,
+    dx_hat: f64  = 0.0,
+    init:   bool = false,
+}
+
+fn one_euro_step(f: OneEuro&, raw: f64, responsive: bool) -> f64 {
+    if !f.init {
+        f.x_hat = raw; f.dx_hat = 0.0; f.init = true;
+        return raw;
+    }
+    let dx = (raw - f.x_hat) * 30.0;
+    f.dx_hat = f.dx_hat + 0.18 * (dx - f.dx_hat);
+    let base_cut: f64 = if responsive { 4.5 } else { 1.6 };
+    let cut = base_cut + 0.04 * abs(f.dx_hat);
+    let a = cut / (cut + 4.77);
+    f.x_hat = f.x_hat + a * (raw - f.x_hat);
+    return f.x_hat;
+}
+
+fn solve_homog_inv(qx: const f64[4]&, qy: const f64[4]&, out: Homog8&) -> bool {
+    for k in 0..4 {
+        if !gfork_ml::f64_is_finite(qx[k]) || !gfork_ml::f64_is_finite(qy[k]) { return false; }
+    }
+    let su: f64[4] = [0.0, 1.0, 1.0, 0.0];
+    let sv: f64[4] = [0.0, 0.0, 1.0, 1.0];
+    var a: f64[72] = [0.0; 72];
+    for k in 0..4 {
+        let x = qx[k]; let y = qy[k]; let u = su[k]; let v = sv[k];
+        let r0 = (k * 2) * 9;
+        a[r0 + 0] = x; a[r0 + 1] = y; a[r0 + 2] = 1.0;
+        a[r0 + 6] = -u * x; a[r0 + 7] = -u * y; a[r0 + 8] = u;
+        let r1 = (k * 2 + 1) * 9;
+        a[r1 + 3] = x; a[r1 + 4] = y; a[r1 + 5] = 1.0;
+        a[r1 + 6] = -v * x; a[r1 + 7] = -v * y; a[r1 + 8] = v;
+    }
+    for col in 0..8 {
+        var piv = col;
+        var best = abs(a[col * 9 + col]);
+        for r in (col + 1)..8 {
+            let av = abs(a[r * 9 + col]);
+            if av > best { best = av; piv = r; }
+        }
+        if !(best >= 1.0e-12) { return false; }
+        if piv != col {
+            for j in col..9 {
+                let tmp = a[col * 9 + j];
+                a[col * 9 + j] = a[piv * 9 + j];
+                a[piv * 9 + j] = tmp;
+            }
+        }
+        let diag = a[col * 9 + col];
+        for j in col..9 { a[col * 9 + j] /= diag; }
+        for r in 0..8 {
+            if r == col { continue; }
+            let f = a[r * 9 + col];
+            if f == 0.0 { continue; }
+            for j in col..9 { a[r * 9 + j] -= f * a[col * 9 + j]; }
+        }
+    }
+    var mn_x = qx[0]; var mx_x = qx[0];
+    var mn_y = qy[0]; var mx_y = qy[0];
+    for k in 1..4 {
+        if qx[k] < mn_x { mn_x = qx[k]; }
+        if qx[k] > mx_x { mx_x = qx[k]; }
+        if qy[k] < mn_y { mn_y = qy[k]; }
+        if qy[k] > mx_y { mx_y = qy[k]; }
+    }
+    for i in 0..8 {
+        let v = a[i * 9 + 8];
+        if !gfork_ml::f64_is_finite(v) { return false; }
+        out.h[i] = v;
+    }
+    out.x0 = (mn_x as! i64) - 2;
+    out.y0 = (mn_y as! i64) - 2;
+    out.x1 = (mx_x as! i64) + 3;
+    out.y1 = (mx_y as! i64) + 3;
+    out.valid = true;
+    return true;
+}
+
+// ============================================================================
+// 4. Black-Box P3 Engine State (0 Heap Allocs in Hot Frame Loop!)
+// ============================================================================
+struct TrackedSlot {
+    active:   bool          = false,
+    cls:      i64           = 0, // 1=static billboard, 2=moving bot-back
+    ad_kind:  i64           = 0, // 0=static0, 1=video, 2=static1, 3=bot_ad
+    cx:       f64           = 0.0,
+    cy:       f64           = 0.0,
+    area:     i64           = 0,
+    missed:   i64           = 0,
+    oe_x:     OneEuro[4]    = [OneEuro {}; 4],
+    oe_y:     OneEuro[4]    = [OneEuro {}; 4],
+    hg:       Homog8        = Homog8 {},
+    sm:       AdSlotMachine = AdSlotMachine {},
+}
+
+struct DetBlob {
+    cls:  i64    = 0,
+    area: i64    = 0,
+    cx:   f64    = 0.0,
+    cy:   f64    = 0.0,
+    qx:   f64[4] = [0.0; 4],
+    qy:   f64[4] = [0.0; 4],
+}
+
+struct P3FrameTelemetry {
+    pipe_ms:         f64  = 0.0,
+    static_slots:    i64  = 0,
+    bot_slots:       i64  = 0,
+    replaced_static: i64  = 0,
+    replaced_bot:    i64  = 0,
+    occluded_fg_px:  i64  = 0,
+    crc_risk_hi:     f64  = 0.0,
+    sla_breach:      bool = false,
+}
+
+root struct P3StreamEngine {
+    w:            i64                     = 0,
+    h:            i64                     = 0,
+    gw:           i64                     = 0,
+    gh:           i64                     = 0,
+    campaign:     i64                     = 0,
+    target_ms:    f64                     = 8.5,
+    prev_fb:      u32[>..]                = [],
+    has_prev:     bool                    = false,
+    grid_cls:     u8[>..]                 = [],
+    grid_vis:     u8[>..]                 = [],
+    bfs_q:        i32[>..]                = [],
+    raw_matte:    u8[>..]                 = [],
+    slots:        TrackedSlot[MAX_SLOTS]  = [TrackedSlot {}; MAX_SLOTS],
+    crc:          gfork_opt::CrcCalibrator = gfork_opt::CrcCalibrator {},
+    dtaci:        gfork_opt::DtAciGuard   = gfork_opt::DtAciGuard {},
+    cw:           ilp::CreditWindow       = ilp::credit_new(2),
+    rope:         ilp::DbrRope            = ilp::DbrRope {},
+    snap_primary: AtomicSnap<Homog8>      = atomic_snap_init<Homog8>(Homog8 {}),
+    total_frames: i64                     = 0,
+    total_breach: i64                     = 0,
+}
+
+fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
+    st.w = w; st.h = h;
+    st.gw = (w + STRIDE - 1) / STRIDE;
+    st.gh = (h + STRIDE - 1) / STRIDE;
+    st.target_ms = if w >= 1280 { 11.0 } else { 8.5 };
+    st.prev_fb.resize(w * h, 0);
+    st.has_prev = false;
+    st.grid_cls.resize(st.gw * st.gh, 0);
+    st.grid_vis.resize(st.gw * st.gh, 0);
+    st.bfs_q.resize(st.gw * st.gh, 0);
+    st.raw_matte.resize(w * h, 0);
+    for i in 0..MAX_SLOTS {
+        st.slots[i] = TrackedSlot { sm: AdSlotMachine { id: i + 1, .. }, .. };
+    }
+    let grid: f64[8] = [0.90, 0.94, 0.96, 0.97, 0.98, 0.985, 0.99, 0.995];
+    gfork_opt::crc_init(st.crc, 0.05, 1.0, grid[..]);
+    st.dtaci = gfork_opt::DtAciGuard {};
+    st.cw = ilp::credit_new(2);
+    st.rope = ilp::dbr_new();
+    st.snap_primary = atomic_snap_init<Homog8>(Homog8 {});
+    st.total_frames = 0;
+    st.total_breach = 0;
+}
+
+// ============================================================================
+// 5. STRICTLY BLACK-BOX LIVE VIDEO STREAM ENTRY POINT (`0` Game Imports!)
+//    Takes ONLY raw livestream `raw_fb: const u32[:]` (as received from OBS/Twitch/Kick),
+//    discovers static billboards + moving bot-back holo-plates, tracks 8-DOF homographies,
+//    computes 2-stage T-MAC int4 + Futamura MLP occlusion matte, physically relights &
+//    composites arbitrary static + 16-frame animated video + bot-back consumer ads!
+// ============================================================================
+// 12-Thread Data-Race-Free `par for` Stage 1 Blind Surface Discovery (`P3SurfDet_infer` Futamura MLP!)
+// Separate parameter roots (`const u32[:]` vs `u8[:]`) prove zero aliasing statically!
+fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
+                        w: i64, h: i64, gw: i64, gh: i64, grid_cls: u8[:]) {
+    par for gi in 0..(gw * gh) {
+        let gy = gi / gw;
+        let gx = gi - gy * gw;
+        let py = gy * STRIDE + 2;
+        let px = gx * STRIDE + 2;
+        if py >= h || px >= w {
+            grid_cls[gi] = 0;
+        } else {
+            let idx = py * w + px;
+            let p0 = raw_fb[idx];
+            let r_i: i64 = (p0 >> 16) & 255;
+            let g_i: i64 = (p0 >> 8) & 255;
+            let b_i: i64 = p0 & 255;
+            let cyan_c = (g_i + b_i) - 2 * r_i;
+            let mag_c  = (r_i + b_i) - 2 * g_i;
+            if cyan_c < 22 && mag_c < 22 {
+                grid_cls[gi] = 0;
+            } else {
+                let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[idx])) } else { 0.0 };
+                let feat = p3_feat::extract_pixel_features(raw_fb, w, h, px, py, td);
+                let logits = P3SurfDet_infer(feat);
+                var best_c: u8 = 0;
+                if logits[1] > logits[0] && logits[1] >= logits[2] && logits[1] > 0.35 { best_c = 1; }
+                else if logits[2] > logits[0] && logits[2] > logits[1] && logits[2] > 0.35 { best_c = 2; }
+                grid_cls[gi] = best_c;
+            }
+        }
+    }
+}
+
+// Single-pixel Stage 4A occlusion classifier (shared identically by sequential & 12-thread `par for` paths!)
+pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
+                            w: i64, h: i64, cx: i64, py: i64,
+                            h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, h6: f64, h7: f64,
+                            want_cls: i64, tmac_slot_bias: f64) -> u8 {
+    let wn = h6 * cx + h7 * py + 1.0;
+    if abs(wn) <= 1.0e-6 { return 0; }
+    let iw = 1.0 / wn;
+    let u = (h0 * cx + h1 * py + h2) * iw;
+    let v = (h3 * cx + h4 * py + h5) * iw;
+    if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 { return 0; }
+    let pidx = py * w + cx;
+    let p0 = raw_fb[pidx];
+    let r_i: i64 = (p0 >> 16) & 255; let g_i: i64 = (p0 >> 8) & 255; let b_i: i64 = p0 & 255;
+    let carrier = if want_cls == 1 { (g_i + b_i) - 2 * r_i } else { (r_i + b_i) - 2 * g_i };
+    if carrier < 14 { return 3; }
+    let td = if has_prev { abs(p3_feat::px_luma(p0) - p3_feat::px_luma(prev_fb[pidx])) } else { 0.0 };
+    let feat = p3_feat::extract_pixel_features(raw_fb, w, h, cx, py, td);
+    let o_out = P3OccMlp_infer(feat);
+    var is_occ = (o_out[0] + tmac_slot_bias) > 0.0;
+    if !is_occ && abs(o_out[0]) < 1.8 {
+        let s_log = P3SurfDet_infer(feat);
+        let is_target = if want_cls == 1 {
+            s_log[1] > s_log[0] && s_log[1] >= s_log[2]
+        } else {
+            s_log[2] > s_log[0] && s_log[2] > s_log[1]
+        };
+        if !is_target { is_occ = true; }
+    }
+    return if is_occ { 3 } else { want_cls as! u8 };
+}
+
+// Adaptive Stage 4A ROI Occlusion: 12-Thread `par for` for large billboards (`>= 4096 px`),
+// zero-overhead inline loop for compact moving bot-back plates (`< 4096 px`)!
+fn stage4a_par_occ(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
+                   w: i64, h: i64, x0: i64, y0: i64, rw: i64, rh: i64,
+                   h0: f64, h1: f64, h2: f64, h3: f64, h4: f64, h5: f64, h6: f64, h7: f64,
+                   want_cls: i64, tmac_slot_bias: f64, roi_matte: u8[:]) {
+    let n = rw * rh;
+    if n < 4096 {
+        for ri in 0..n {
+            let ly = ri / rw; let lx = ri - ly * rw;
+            roi_matte[ri] = stage4a_classify_px(raw_fb, prev_fb, has_prev, w, h, x0 + lx, y0 + ly,
+                                                h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias);
+        }
+        return;
+    }
+    par for ri in 0..n {
+        let ly = ri / rw; let lx = ri - ly * rw;
+        roi_matte[ri] = stage4a_classify_px(raw_fb, prev_fb, has_prev, w, h, x0 + lx, y0 + ly,
+                                            h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias);
+    }
+}
+
+fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
+                             ad_bank: const SharedPage<u8>&,
+                             st: P3StreamEngine&,
+                             out_fb: u32[:], matte_out: u8[:]) -> P3FrameTelemetry {
+    let t0 = clock();
+    var tel = P3FrameTelemetry {};
+    if w <= 0 || h <= 0 || w != st.w || h != st.h { return tel; }
+    if raw_fb.len < w * h || out_fb.len < w * h || matte_out.len < w * h { return tel; }
+
+    let cw_dec = ilp::credit_decide(st.cw, ilp::OverflowPolicy.CoalesceConflate, st.rope, "p3_stream", true, fi as! u64);
+
+    // Copy raw video stream to output + zero matte (0 allocs!)
+    copy_from<u32>(out_fb[0..(w * h)], raw_fb[0..(w * h)]);
+    for i in 0..(w * h) { matte_out[i] = 0; }
+
+    let gw = st.gw; let gh = st.gh;
+    let has_prev = st.has_prev;
+
+    // ---- STAGE 1: 12-Thread Data-Race-Free `par for` Coarse `4x4` Blind Surface Discovery ----
+    stage1_discover_grid(raw_fb, st.prev_fb[..], has_prev, w, h, gw, gh, st.grid_cls[..]);
+
+    // ---- STAGE 2: 0-Alloc Connected-Component Flood + Exact 4-Corner Perspective Quad Fitting ----
+    for i in 0..(gw * gh) { st.grid_vis[i] = 0; }
+    var blobs: DetBlob[MAX_SLOTS] = [DetBlob {}; MAX_SLOTS];
+    var n_blobs: i64 = 0;
+
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let start = gy * gw + gx;
+            let cls = st.grid_cls[start];
+            if cls == 0 || st.grid_vis[start] != 0 { continue; }
+            var qh: i64 = 0; var qt: i64 = 0;
+            st.bfs_q[qt] = start as! i32; qt += 1;
+            st.grid_vis[start] = 1;
+
+            var area: i64 = 0;
+            var sx: f64 = 0.0; var sy: f64 = 0.0;
+            var mn_sum: i64 = 1000000; var tl_x: i64 = gx; var tl_y: i64 = gy;
+            var mx_dif: i64 = -1000000; var tr_x: i64 = gx; var tr_y: i64 = gy;
+            var mx_sum: i64 = -1000000; var br_x: i64 = gx; var br_y: i64 = gy;
+            var mn_dif: i64 = 1000000; var bl_x: i64 = gx; var bl_y: i64 = gy;
+
+            while qh < qt {
+                let cur = st.bfs_q[qh] as i64; qh += 1;
+                let cy = cur / gw; let cx = cur - cy * gw;
+                area += 1;
+                sx += cx * STRIDE + 2;
+                sy += cy * STRIDE + 2;
+                let sm = cx + cy; let df = cx - cy;
+                if sm < mn_sum { mn_sum = sm; tl_x = cx; tl_y = cy; }
+                if df > mx_dif { mx_dif = df; tr_x = cx; tr_y = cy; }
+                if sm > mx_sum { mx_sum = sm; br_x = cx; br_y = cy; }
+                if df < mn_dif { mn_dif = df; bl_x = cx; bl_y = cy; }
+
+                // 4-neighbor flood (plus 2-cell bridge for static billboards crossed by thin scanlines/rain!)
+                let step_max: i64 = if cls == 1 { 2 } else { 1 };
+                for s in 1..(step_max + 1) {
+                    if cx + s < gw { let ni = cy * gw + (cx + s); if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls { st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1; } }
+                    if cx - s >= 0 { let ni = cy * gw + (cx - s); if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls { st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1; } }
+                    if cy + s < gh { let ni = (cy + s) * gw + cx; if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls { st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1; } }
+                    if cy - s >= 0 { let ni = (cy - s) * gw + cx; if st.grid_vis[ni] == 0 && st.grid_cls[ni] == cls { st.grid_vis[ni] = 1; st.bfs_q[qt] = ni as! i32; qt += 1; } }
+                }
+            }
+            let min_cells: i64 = if cls == 1 { 14 } else { 2 };
+            if area < min_cells { continue; }
+            let qpad: f64 = if cls == 2 { 3.0 } else { 2.0 };
+            let bl = DetBlob {
+                cls: cls, area: area, cx: sx / area, cy: sy / area,
+                qx: [tl_x * STRIDE - qpad, tr_x * STRIDE + STRIDE + qpad, br_x * STRIDE + STRIDE + qpad, bl_x * STRIDE - qpad],
+                qy: [tl_y * STRIDE - qpad, tr_y * STRIDE - qpad, br_y * STRIDE + STRIDE + qpad, bl_y * STRIDE + STRIDE + qpad],
+            };
+            // Keep top MAX_SLOTS blobs by area (replace smallest if full)
+            if n_blobs < MAX_SLOTS {
+                blobs[n_blobs] = bl; n_blobs += 1;
+            } else {
+                var min_i: i64 = 0;
+                for k in 1..MAX_SLOTS { if blobs[k].area < blobs[min_i].area { min_i = k; } }
+                if bl.area > blobs[min_i].area { blobs[min_i] = bl; }
+            }
+        }
+    }
+
+    // ---- STAGE 3: Temporal Slot Association + `OneEuro` + 8-DOF DLT `Homog8` + `#sm::machine` ----
+    var blob_used: bool[MAX_SLOTS] = [false; MAX_SLOTS];
+    let risk_hi = gfork_opt::crc_certified_risk_hi(st.crc);
+    let bleed_alarm = st.total_frames >= 10 && risk_hi > 0.12;
+
+    for si in 0..MAX_SLOTS {
+        if !st.slots[si].active { continue; }
+        var best_bi: i64 = -1;
+        var best_d2: f64 = 96.0 * 96.0;
+        for bi in 0..n_blobs {
+            if blob_used[bi] || blobs[bi].cls != st.slots[si].cls { continue; }
+            let dx = blobs[bi].cx - st.slots[si].cx;
+            let dy = blobs[bi].cy - st.slots[si].cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 { best_d2 = d2; best_bi = bi; }
+        }
+        if best_bi >= 0 {
+            blob_used[best_bi] = true;
+            let bl = blobs[best_bi];
+            let area_drop = st.slots[si].area > 0 && bl.area * 2 < st.slots[si].area;
+            st.slots[si].cx = bl.cx; st.slots[si].cy = bl.cy; st.slots[si].area = bl.area; st.slots[si].missed = 0;
+            var sm_x: f64[4] = [0.0; 4]; var sm_y: f64[4] = [0.0; 4];
+            let resp = bl.cls == 2; // Moving bot-back ads use fast responsive tracking!
+            for k in 0..4 {
+                sm_x[k] = one_euro_step(st.slots[si].oe_x[k], bl.qx[k], resp);
+                sm_y[k] = one_euro_step(st.slots[si].oe_y[k], bl.qy[k], resp);
+            }
+            var hg = Homog8 {};
+            if solve_homog_inv(sm_x, sm_y, hg) { st.slots[si].hg = hg; }
+            st.slots[si].sm = step_ad_slot_machine(st.slots[si].sm, true, area_drop, bleed_alarm);
+        } else {
+            st.slots[si].missed += 1;
+            st.slots[si].sm = step_ad_slot_machine(st.slots[si].sm, false, false, bleed_alarm);
+            if st.slots[si].missed > 2 { st.slots[si].active = false; }
+        }
+    }
+
+    // Spawn new tracked slots for unmatched blobs
+    var static_rank: i64 = 0;
+    for bi in 0..n_blobs {
+        if blob_used[bi] { continue; }
+        for si in 0..MAX_SLOTS {
+            if !st.slots[si].active {
+                let bl = blobs[bi];
+                st.slots[si] = TrackedSlot {
+                    active: true, cls: bl.cls,
+                    ad_kind: if bl.cls == 2 { 3 } else { (static_rank + st.campaign) % 3 },
+                    cx: bl.cx, cy: bl.cy, area: bl.area,
+                    sm: AdSlotMachine { id: si + 1, .. }, ..
+                };
+                if bl.cls == 1 { static_rank += 1; }
+                for k in 0..4 {
+                    let _ = one_euro_step(st.slots[si].oe_x[k], bl.qx[k], bl.cls == 2);
+                    let _ = one_euro_step(st.slots[si].oe_y[k], bl.qy[k], bl.cls == 2);
+                }
+                var hg = Homog8 {};
+                if solve_homog_inv(bl.qx, bl.qy, hg) { st.slots[si].hg = hg; }
+                st.slots[si].sm = step_ad_slot_machine(st.slots[si].sm, true, false, bleed_alarm);
+                break;
+            }
+        }
+    }
+
+    // Assign creative roles cleanly across visible static slots (largest = Video or Hero Static, left/right distinct!)
+    var s_idx: i64 = 0;
+    for si in 0..MAX_SLOTS {
+        if !st.slots[si].active || !st.slots[si].hg.valid { continue; }
+        if st.slots[si].cls == 1 {
+            // Leftmost/upper-left NW board gets the live 16-frame animated Video Ad, center/North gets Hero Static, right gets Atomic!
+            let k_auto: i64 = if st.slots[si].cx < (w * 0.42) { 1 } else if st.slots[si].cx > (w * 0.68) { 2 } else { 0 };
+            st.slots[si].ad_kind = (k_auto + st.campaign) % 3;
+            if s_idx == 0 { let _ = atomic_snap_publish<Homog8>(st.snap_primary, st.slots[si].hg); }
+            s_idx += 1;
+            tel.static_slots += 1;
+        } else {
+            st.slots[si].ad_kind = 3;
+            tel.bot_slots += 1;
+        }
+    }
+
+    // ---- STAGE 4: 2-Stage Trained T-MAC `int4` + Futamura `P3OccMlp` Occlusion + Physical Relighting ----
+    let ad_view_sp = shared_clone<u8>(ad_bank);
+    let ad_bytes = shared_view<u8>(ad_view_sp);
+    let vf = (fi / 2) % VIDEO_FRAMES;
+    let bf_base = (fi / 3) % BOT_FRAMES;
+
+    for si in 0..MAX_SLOTS {
+        let sl = st.slots[si];
+        if !sl.active || !sl.hg.valid || sl.sm.opacity_milli <= 0 { continue; }
+        let x0 = max(1, sl.hg.x0);
+        let x1 = min(w - 1, sl.hg.x1);
+        let y0 = max(1, sl.hg.y0);
+        let y1 = min(h - 1, sl.hg.y1);
+        if x1 <= x0 + 2 || y1 <= y0 + 2 { continue; }
+
+        // Measure pure-pixel border color temperature & ambient luminance (for physical relighting!)
+        var amb_r: f64 = 0.0; var amb_g: f64 = 0.0; var amb_b: f64 = 0.0; var amb_n: i64 = 0;
+        let yt = max(0, y0 - 3); let yb = min(h - 1, y1 + 2);
+        var bx = x0;
+        while bx < x1 {
+            let pt = raw_fb[yt * w + bx]; let pb = raw_fb[yb * w + bx];
+            amb_r += p3_feat::px_r(pt) + p3_feat::px_r(pb);
+            amb_g += p3_feat::px_g(pt) + p3_feat::px_g(pb);
+            amb_b += p3_feat::px_b(pt) + p3_feat::px_b(pb);
+            amb_n += 2;
+            bx += 6;
+        }
+        let inv_amb = if amb_n > 0 { 1.0 / amb_n } else { 1.0 };
+        let env_r = amb_r * inv_amb; let env_g = amb_g * inv_amb; let env_b = amb_b * inv_amb;
+        // Dark-channel mist veil estimate (Blade Runner wet-noir atmospheric depth!)
+        let mist_veil = clamp(min(env_r, min(env_g, env_b)) * 0.55, 0.02, 0.22);
+
+        let h0 = sl.hg.h[0]; let h1 = sl.hg.h[1]; let h2 = sl.hg.h[2];
+        let h3 = sl.hg.h[3]; let h4 = sl.hg.h[4]; let h5 = sl.hg.h[5];
+        let h6 = sl.hg.h[6]; let h7 = sl.hg.h[7];
+        let base_op = (sl.sm.opacity_milli as f64) * 0.001;
+        let want_cls = sl.cls;
+
+        // Pick creative buffer slice inside immutable `SharedPage<u8>`
+        let is_bot = sl.ad_kind == 3;
+        let tex_w: i64 = if is_bot { BOT_AD_W } else { AD_W };
+        let tex_h: i64 = if is_bot { BOT_AD_H } else { AD_H };
+        let tex_off: i64 = if is_bot {
+            AD_STATIC_BYTES * (2 + VIDEO_FRAMES) + ((bf_base + si) % BOT_FRAMES) * AD_BOT_BYTES
+        } else if sl.ad_kind == 1 {
+            AD_STATIC_BYTES * (2 + vf)
+        } else if sl.ad_kind == 2 {
+            AD_STATIC_BYTES
+        } else {
+            0
+        };
+
+        // Pass 4A: Trained 16-Feature T-MAC `int4` SIMD Slot Screener + Adaptive 12-Thread `par for` `P3OccMlp_infer`!
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        let tmac_w_sl = P3_TMAC_RODATA[..];
+        var lut_i8: i8[128] = [0; 128];
+        var lut32: u8[256]  = [0; 256];
+        var out32: i32[32]  = [0; 32];
+        // Sample ROI center's actual 16-D raw-pixel feature vector -> quantize all 16 features into 8 T-MAC nibble groups!
+        let mid_x = (x0 + x1) / 2;
+        let mid_y = (y0 + y1) / 2;
+        let mid_td = if has_prev { abs(p3_feat::px_luma(raw_fb[mid_y * w + mid_x]) - p3_feat::px_luma(st.prev_fb[mid_y * w + mid_x])) } else { 0.0 };
+        let roi_feat = p3_feat::extract_pixel_features(raw_fb, w, h, mid_x, mid_y, mid_td);
+        for g in 0..8 {
+            let goff = g * 16;
+            let f0 = clamp((roi_feat[(g * 4 + 0) & 15] * 6.0) as! i64, -6, 6);
+            let f1 = clamp((roi_feat[(g * 4 + 1) & 15] * 6.0) as! i64, -6, 6);
+            let f2 = clamp((roi_feat[(g * 4 + 2) & 15] * 6.0) as! i64, -6, 6);
+            let f3 = clamp((roi_feat[(g * 4 + 3) & 15] * 6.0) as! i64, -6, 6);
+            for li in 0..16 {
+                let b0: i64 = if (li & 1) != 0 { 1 } else { -1 };
+                let b1: i64 = if (li & 2) != 0 { 1 } else { -1 };
+                let b2: i64 = if (li & 4) != 0 { 1 } else { -1 };
+                let b3: i64 = if (li & 8) != 0 { 1 } else { -1 };
+                lut_i8[goff + li] = clamp(b0 * f0 + b1 * f1 + b2 * f2 + b3 * f3, -24, 24) as! i8;
+            }
+        }
+        let bias_c, ok_l = vsimd::tmac_shift_lut4_i8(lut_i8[..], 4, lut32[..]);
+        assert(ok_l);
+        vsimd::tmac_gemv32_i8(lut32[..], tmac_w_sl, 4, bias_c, out32[..]);
+        // Coherent ROI-wide mean vote across all 16 trained hidden neurons (zero stripe bias!)
+        var tmac_sum: i64 = 0;
+        for ni in 0..16 { tmac_sum += out32[ni]; }
+        let tmac_slot_bias: f64 = if tmac_sum > 384 { 0.20 } else { 0.0 };
+
+        stage4a_par_occ(raw_fb, st.prev_fb[..], has_prev, w, h, x0, y0, rw, rh,
+                        h0, h1, h2, h3, h4, h5, h6, h7, want_cls, tmac_slot_bias, st.raw_matte[0..(rw * rh)]);
+
+        // Pass 4B: 1-px Morphological Foreground Protection Dilation + Bilinear Projective Physical Relight!
+        for ly in 0..rh {
+            let py = y0 + ly;
+            let row = py * w;
+            let rrow = ly * rw;
+            for lx in 0..rw {
+                let px = x0 + lx;
+                let ri = rrow + lx;
+                let mv = st.raw_matte[ri];
+                if mv == 0 { continue; }
+                let pidx = row + px;
+                // Dilate foreground protection (3) by 1 px so weapon/crosshair/bot/ring edges NEVER get halo bleed!
+                let n3 = mv == 3
+                      || (lx > 0 && st.raw_matte[ri - 1] == 3)
+                      || (lx + 1 < rw && st.raw_matte[ri + 1] == 3)
+                      || (ly > 0 && st.raw_matte[ri - rw] == 3)
+                      || (ly + 1 < rh && st.raw_matte[ri + rw] == 3);
+                if n3 {
+                    if matte_out[pidx] == 0 { matte_out[pidx] = 3; }
+                    continue;
+                }
+                let wn = h6 * px + h7 * py + 1.0;
+                if abs(wn) <= 1.0e-6 { continue; }
+                let iw = 1.0 / wn;
+                let u = clamp((h0 * px + h1 * py + h2) * iw, 0.0, 0.999);
+                let v = clamp((h3 * px + h4 * py + h5) * iw, 0.0, 0.999);
+
+                // Bilinear texture lookup in `SharedPage<u8>` external ad bank
+                let tx = u * (tex_w - 1);
+                let ty = v * (tex_h - 1);
+                let ix0 = tx as! i64; let iy0 = ty as! i64;
+                let ix1 = min(tex_w - 1, ix0 + 1); let iy1 = min(tex_h - 1, iy0 + 1);
+                let fx = tx - ix0; let fy = ty - iy0;
+                let o00 = tex_off + (iy0 * tex_w + ix0) * 3;
+                let o10 = tex_off + (iy0 * tex_w + ix1) * 3;
+                let o01 = tex_off + (iy1 * tex_w + ix0) * 3;
+                let o11 = tex_off + (iy1 * tex_w + ix1) * 3;
+                let w00 = (1.0 - fx) * (1.0 - fy); let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;         let w11 = fx * fy;
+                var ar = (ad_bytes[o00] * w00 + ad_bytes[o10] * w10 + ad_bytes[o01] * w01 + ad_bytes[o11] * w11) * (1.0 / 255.0);
+                var ag = (ad_bytes[o00 + 1] * w00 + ad_bytes[o10 + 1] * w10 + ad_bytes[o01 + 1] * w01 + ad_bytes[o11 + 1] * w11) * (1.0 / 255.0);
+                var ab = (ad_bytes[o00 + 2] * w00 + ad_bytes[o10 + 2] * w10 + ad_bytes[o01 + 2] * w01 + ad_bytes[o11 + 2] * w11) * (1.0 / 255.0);
+
+                // Pure-Pixel Physical Relighting: local shadow/glow modulation + Blade Runner mist veil + subtle scanline!
+                let p0 = raw_fb[pidx];
+                let rr = p3_feat::px_r(p0); let rg = p3_feat::px_g(p0); let rb = p3_feat::px_b(p0);
+                let lum_raw = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+                let shadow_gain = clamp(0.62 + lum_raw * 1.10, 0.52, 1.32);
+                let scan: f64 = if (py & 1) == 0 { 1.0 } else { 0.93 };
+                // Warm explosion / core tint + wet-mist atmosphere
+                let warm_boost = clamp((env_r - env_b) * 0.28, -0.06, 0.22);
+                ar = ar * shadow_gain * scan * (1.0 + warm_boost) * (1.0 - mist_veil) + env_r * mist_veil;
+                ag = ag * shadow_gain * scan * (1.0 - mist_veil) + env_g * mist_veil;
+                ab = ab * shadow_gain * scan * (1.0 - warm_boost * 0.5) * (1.0 - mist_veil) + env_b * mist_veil;
+
+                let op = base_op;
+                let fr = (rr * (1.0 - op) + ar * op) * 255.0;
+                let fg = (rg * (1.0 - op) + ag * op) * 255.0;
+                let fb_c = (rb * (1.0 - op) + ab * op) * 255.0;
+                out_fb[pidx] = pack_bgra(fr as! i64, fg as! i64, fb_c as! i64);
+                matte_out[pidx] = mv;
+            }
+        }
+    }
+    shared_release<u8>(ad_view_sp);
+
+    // Count matte stats (single clean scan)
+    for i in 0..(w * h) {
+        let m = matte_out[i];
+        if m == 1 { tel.replaced_static += 1; }
+        else if m == 2 { tel.replaced_bot += 1; }
+        else if m == 3 { tel.occluded_fg_px += 1; }
+    }
+
+    // Update rolling raw stream history (0 allocs!)
+    copy_from<u32>(st.prev_fb[0..(w * h)], raw_fb[0..(w * h)]);
+    st.has_prev = true;
+
+    // Reference-free CRC + DtACI live latency guard
+    let tot_roi = tel.replaced_static + tel.replaced_bot + tel.occluded_fg_px;
+    let occ_ratio = if tot_roi > 0 { (tel.occluded_fg_px as f64) / tot_roi } else { 0.0 };
+    let clean_proxy = clamp(1.0 - occ_ratio * 0.05, 0.0, 1.0);
+    let _ = gfork_opt::crc_observe_step(st.crc, clean_proxy, if occ_ratio > 0.65 { 1.0 } else { 0.0 });
+    tel.crc_risk_hi = gfork_opt::crc_certified_risk_hi(st.crc);
+    tel.pipe_ms = (clock() - t0) * 1000.0;
+    tel.sla_breach = gfork_opt::dtaci_observe(st.dtaci, tel.pipe_ms, st.target_ms);
+    if tel.sla_breach { st.total_breach += 1; }
+    st.total_frames += 1;
+    if cw_dec == ilp::PushDecision.Admitted {
+        ilp::credit_release_rope(st.cw, st.rope, 1);
+    }
+    return tel;
+}
+
+// ============================================================================
+// 6. High-Res Stacked Video Compositor (Raw Stream ON TOP, Black-Box P3 BELOW!)
+//    + Mini Live Occlusion Matte Inset + Crisp Telemetry HUD Bar!
+// ============================================================================
+fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const u8[:],
+                         w: i64, h: i64, fi: i64, gpu_ms: f64, tel: const P3FrameTelemetry&,
+                         stacked_out: u32[:]) {
+    let sh = h * 2 + 4; // 4-px bright electric cyan separator bar between Top & Bottom!
+    if stacked_out.len < w * sh { return; }
+    copy_from<u32>(stacked_out[0..(w * h)], raw_fb[0..(w * h)]);
+    for y in h..(h + 4) {
+        let row = y * w;
+        for x in 0..w { stacked_out[row + x] = 0xFF20F0E8; }
+    }
+    copy_from<u32>(stacked_out[((h + 4) * w)..(sh * w)], p3_fb[0..(w * h)]);
+
+    // Dark translucent telemetry banners at top of Panel 1 (Raw) and top of Panel 2 (Black-Box P3)
+    for py in 0..24 {
+        let r1 = py * w;
+        let r2 = (h + 4 + py) * w;
+        for px in 0..w {
+            let p1 = stacked_out[r1 + px];
+            let p2 = stacked_out[r2 + px];
+            stacked_out[r1 + px] = pack_bgra(((p1 >> 16) & 255) >> 2, ((p1 >> 8) & 255) >> 2, (p1 & 255) >> 2);
+            stacked_out[r2 + px] = pack_bgra(((p2 >> 16) & 255) >> 2, ((p2 >> 8) & 255) >> 2, ((p2 & 255) >> 2) + 14);
+        }
+    }
+    let gms10 = max(0, (gpu_ms * 10.0) as! i64);
+    let pms10 = max(0, (tel.pipe_ms * 10.0) as! i64);
+    let top_hdr = str("RAW STREAM | SECTOR-09 Q3 ARENA | F", fi, " | GPU ", gms10 / 10, ".", gms10 % 10, "MS | BOTS + CCTV + MIRRORS");
+    let bot_hdr = str("GFORK BLACK-BOX P3 | ", pms10 / 10, ".", pms10 % 10, "MS CPU | ",
+                      tel.static_slots, " STATIC + ", tel.bot_slots, " BOT ADS | VIDEO | 0MB DGPU");
+    draw_text_bgra(stacked_out, w, sh, 10, 6, 2, top_hdr[..], 0xFFF2F6FF);
+    draw_text_bgra(stacked_out, w, sh, 10, h + 10, 2, bot_hdr[..], 0xFF45FFF0);
+
+    // Crisp bottom-left Occlusion & Surface Matte Inset on Panel 2 (`160x90`, cyan=static, gold=bot-back, green=FG protected!)
+    let iw: i64 = 160; let ih: i64 = 90;
+    let ix0: i64 = 12; let iy0: i64 = sh - ih - 12;
+    for iy in 0..ih {
+        let sy = (iy * h) / ih;
+        for ix in 0..iw {
+            let sx = (ix * w) / iw;
+            let dst_i = (iy0 + iy) * w + (ix0 + ix);
+            if ix < 2 || iy < 2 || ix >= iw - 2 || iy >= ih - 2 {
+                stacked_out[dst_i] = 0xFFFFC838;
+            } else {
+                let mv = matte[sy * w + sx];
+                if mv == 1 { stacked_out[dst_i] = 0xFF30E8FF; }      // Static billboard replaced
+                else if mv == 2 { stacked_out[dst_i] = 0xFFFF65E0; } // Moving bot-back ad replaced!
+                else if mv == 3 { stacked_out[dst_i] = 0xFF45FF78; } // Foreground occluder protected!
+                else { stacked_out[dst_i] = 0xFF121A2C; }
+            }
+        }
+    }
+    draw_text_bgra(stacked_out, w, sh, ix0 + 6, iy0 + 6, 1, "BLIND ML MATTE", 0xFFFFF0A0);
+}
