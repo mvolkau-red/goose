@@ -21,20 +21,9 @@ import p3_feat, percept;
 
 #import_file "p3_surf_det.gfm" as P3_SURF_GFM;
 #import_file "p3_occ_mlp.gfm"  as P3_OCC_GFM;
-#import_file "p3_tmac_w.bin"   as P3_TMAC_W;
+#import_file "p3_tmac_w.bin"   as P3_TMAC_W; // Direct runtime .rodata via 47B-1 CP-162 (0 #insert #run boilerplate!)
 #insert #run emit(gfork_ml::bake_f32x8(P3_SURF_GFM, "P3SurfDet")[..]);
 #insert #run emit(gfork_ml::bake_f32x8(P3_OCC_GFM,  "P3OccMlp")[..]);
-#insert #run {
-    var s: u8[>..] = [];
-    s.append("const P3_TMAC_RODATA: u8[128] = [");
-    for i in 0..128 {
-        if i > 0 { s.append(","); }
-        let b: i64 = P3_TMAC_W[i];
-        s.append(str(b)[..]);
-    }
-    s.append("];\n");
-    emit(s[..]);
-};
 #insert #run app::wire([sm::p("../../packages/gfork_sm")], "run", "fused");
 
 const AD_W: i64 = 256;
@@ -1638,7 +1627,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         // Pass 4A: Trained 16-Feature T-MAC `int4` SIMD Slot Screener + Adaptive 12-Thread `par for` `P3OccMlp_infer`!
         let rw = x1 - x0;
         let rh = y1 - y0;
-        let tmac_w_sl = P3_TMAC_RODATA[..];
+        let tmac_w_sl = P3_TMAC_W[..];
         var lut_i8: i8[128] = [0; 128];
         var lut32: u8[256]  = [0; 256];
         var out32: i32[32]  = [0; 32];

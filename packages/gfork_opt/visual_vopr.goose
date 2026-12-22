@@ -118,28 +118,28 @@ pure fn visual_defect_name(code: i64) -> const u8[:] {
 
 pure fn visual_fix_guidance(code: i64) -> const u8[:] {
     if code == VDEF_INST_UNDER {
-        return "Check lighting/fog pre-screen parity between Stage-1 discovery and Stage-2 BFS; relax occ_bias or inspect oblique hull corners.";
+        return "Align lighting/fog pre-screen parity between coarse discovery and region growth; inspect oblique boundary corners or occlusion bias.";
     }
     if code == VDEF_SPAN_MERGE {
-        return "Tighten gradient-barrier BFS midpoint check; enforce vertical-valley twin splitter; replace loose AABB merge with point-in-quad check.";
+        return "Tighten gradient-barrier region-growth midpoint check; enforce valley splitter on adjacent targets; replace loose AABB merge with tight hull check.";
     }
     if code == VDEF_FRAG_SPLIT {
-        return "Align BFS bridge predicate with Stage-1 acceptance (e.g., warm-light/fog parity) and anchor split crater fragments inside tracked quad hull.";
+        return "Align region-growth bridge predicate with discovery acceptance (warm-light/fog parity) and anchor split fragments strictly inside tracked hull.";
     }
     if code == VDEF_EDGE_SLICE {
-        return "Check convex-hull winding sign (+y down -> cross2d>=0 pop), extend sub-pixel edge snap, and exempt outer quad rim from FG n3 dilation.";
+        return "Verify convex-hull winding (+y down -> cross2d>=0 pop), extend sub-pixel edge snap, and avoid indiscriminate FG dilation on crisp interior rims.";
     }
     if code == VDEF_QUAD_TWIST {
-        return "Re-run polar-angle CW ordering + temporal corner matching against prev_q after every merge/snap; reject edge push if cross2d flips sign.";
+        return "Re-run polar-angle CW ordering + temporal corner matching against prev_q after every merge/snap; reject edge push if cross2d or det(J) flips sign.";
     }
     if code == VDEF_FAR_MISS {
-        return "Lower distant min_cells, increase MAX_SLOTS, align fog-invariant relative chromaticity pre-screen, and check mirror/far training labels.";
+        return "Lower distant min-area cutoff, raise slot capacity, align fog-invariant relative chromaticity pre-screen, and verify small/reflected ground-truth labels.";
     }
     if code == VDEF_FG_BLEED {
-        return "Verify 0-frame lockstep (check async lag), tighten FG occlusion penalty / Hard-Negative Mining on bleeding class, keep 1-px FG dilation.";
+        return "Verify 0-frame lockstep (eliminate async lag), strengthen foreground exclusion/HNM on bleeding class, and preserve 1-px FG dilation on ambiguous borders.";
     }
     if code == VDEF_PERCEPT {
-        return "Adjust external ad_blend.cfg (apca_contrast_cap/oklab_temp_match), boost TF2 Fresnel rim for CVD>=0.085, or damp high-freq bg noise.";
+        return "Clamp worst-slot exterior-ring APCA contrast within polite ceiling, boost figure-ground rim separation for Machado CVD>=0.085, or damp bg clutter.";
     }
     return "All visual, topological, geometric, and perceptual invariants passed.";
 }
@@ -502,4 +502,116 @@ fn audit_visual_frame(rgba: const u32[:], gt_inst: const u16[:], pred_slot: cons
     }
     rep.rho = rho;
     return rho;
+}
+
+// ============================================================================
+// 4. Compact <= 4 KiB Agentic Verification Packet (`gfork.visual_vopr.v1`, mirrors `gfork.review.v1`)
+//    Zero-token-waste structured findings + culprit bbox + deterministic fix guidance!
+// ============================================================================
+fn vis_append_f2(out: u8[>..]&, v: f64) {
+    let neg = v < 0.0;
+    let av = if neg { -v } else { v };
+    let sc = (av * 100.0 + 0.5) as! i64;
+    if neg && sc > 0 { out.push('-'); }
+    out.append(str(sc / 100, ".", (sc / 10) % 10, sc % 10)[..]);
+}
+
+fn format_agent_packet(rep: const VisualReport&) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.append("{\"schema\":\"gfork.visual_vopr.v1\",\"ok\":");
+    out.append(if rep.rho > 0.0 { "true" } else { "false" });
+    out.append(",\"rho\":"); vis_append_f2(out, rep.rho);
+    out.append(",\"pq\":"); vis_append_f2(out, rep.pq);
+    out.append(",\"sq\":"); vis_append_f2(out, rep.sq);
+    out.append(",\"rq\":"); vis_append_f2(out, rep.rq);
+    out.append(",\"fg_bleed\":"); vis_append_f2(out, rep.fg_bleed_pct);
+    out.append(",\"ad_ext_apca\":"); vis_append_f2(out, rep.ad_ext_apca);
+    out.append(",\"findings\":[");
+    var omitted: i64 = 0;
+    for i in 0..rep.n_findings {
+        if out.len > 3600 { omitted += 1; continue; }
+        if i > 0 { out.push(','); }
+        let f = rep.findings[i];
+        out.append("{\"code\":"); out.append(str(f.code)[..]);
+        out.append(",\"name\":\""); out.append(visual_defect_name(f.code));
+        out.append("\",\"inst\":"); out.append(str(f.inst_id)[..]);
+        out.append(",\"slot\":"); out.append(str(f.slot_id)[..]);
+        out.append(",\"seed\":"); out.append(str(f.seed)[..]);
+        out.append(",\"frame\":"); out.append(str(f.frame)[..]);
+        out.append(",\"meas\":"); vis_append_f2(out, f.measured);
+        out.append(",\"bound\":"); vis_append_f2(out, f.bound);
+        out.append(",\"bbox\":[");
+        out.append(str(f.bbox[0], ",", f.bbox[1], ",", f.bbox[2], ",", f.bbox[3])[..]);
+        out.append("],\"guidance\":\""); out.append(visual_fix_guidance(f.code));
+        out.append("\"}");
+    }
+    out.append("],\"omitted\":"); out.append(str(omitted)[..]);
+    out.append("}\n");
+    return out;
+}
+
+// ============================================================================
+// 5. Pure-CPU 5-Mutant Visual Oracle Self-Test (< 2 ms, 0 GPU, CP-218 & WASM-Ready!)
+//    Proves `visual_vopr` catches ALL 5 defect families on a synthetic 64x64 scene
+//    (clean pass + VM1 span merge + VM2 edge slice + VM3 far miss + VM4 bowtie twist + VM5 glare).
+// ============================================================================
+fn visual_vopr_self_test() -> bool {
+    let w: i64 = 64; let h: i64 = 64; let n = w * h;
+    var rgba: u32[>..] = []; rgba.resize(n, 0xFF181C20);
+    var gt:   u16[>..] = []; gt.resize(n, 0);
+    var pred: u16[>..] = []; pred.resize(n, 0);
+    var fg:   u8[>..]  = []; fg.resize(n, 0);
+    // Two clean 16x16 instances (`inst=1` at [8..24, 12..28], `inst=2` at [36..52, 12..28]) w/ polite mid-gray fill
+    for y in 12..28 {
+        for x in 8..24  { let i = y * w + x; gt[i] = 1; pred[i] = 1; rgba[i] = 0xFF566068; }
+        for x in 36..52 { let i = y * w + x; gt[i] = 2; pred[i] = 2; rgba[i] = 0xFF566068; }
+    }
+    let th = VisualThresholds {};
+    var rep = VisualReport {};
+
+    // 0. Clean frame must pass with `PQ == 1.0` & `rho > 0.0`
+    let _ = audit_visual_frame(rgba[..], gt[..], pred[..], fg[..], w, h, 1, 0, th, rep);
+    if !(rep.rho > 0.0 && rep.pq >= 0.99 && rep.n_findings == 0) { return false; }
+
+    // VM1: Spanning Merge (1 slot spans both instances -> must emit VDEF_SPAN_MERGE)
+    var m_pred: u16[>..] = []; m_pred.resize(n, 0);
+    for i in 0..n { m_pred[i] = if gt[i] > 0 { 1 } else { 0 }; }
+    let _ = audit_visual_frame(rgba[..], gt[..], m_pred[..], fg[..], w, h, 2, 1, th, rep);
+    var k1 = false; for i in 0..rep.n_findings { if rep.findings[i].code == VDEF_SPAN_MERGE { k1 = true; } }
+    if !k1 { return false; }
+
+    // VM2: Slice / Cut (chop bottom half of inst 1 -> must emit VDEF_INST_UNDER or VDEF_EDGE_SLICE)
+    for i in 0..n { m_pred[i] = pred[i]; }
+    for y in 20..28 { for x in 8..24 { m_pred[y * w + x] = 0; } }
+    let _ = audit_visual_frame(rgba[..], gt[..], m_pred[..], fg[..], w, h, 3, 2, th, rep);
+    var k2 = false;
+    for i in 0..rep.n_findings {
+        if rep.findings[i].code == VDEF_INST_UNDER || rep.findings[i].code == VDEF_EDGE_SLICE { k2 = true; }
+    }
+    if !k2 { return false; }
+
+    // VM3: Distant/Instance Miss (erase inst 2 -> must emit VDEF_FAR_MISS)
+    for i in 0..n { m_pred[i] = if gt[i] == 2 { 0 } else { pred[i] }; }
+    let _ = audit_visual_frame(rgba[..], gt[..], m_pred[..], fg[..], w, h, 4, 3, th, rep);
+    var k3 = false; for i in 0..rep.n_findings { if rep.findings[i].code == VDEF_FAR_MISS { k3 = true; } }
+    if !k3 { return false; }
+
+    // VM4: Twisted Bowtie Quad (swap bottom corners -> must emit VDEF_QUAD_TWIST)
+    let bqx: f64[4] = [8.0, 24.0, 8.0, 24.0];
+    let bqy: f64[4] = [12.0, 12.0, 28.0, 28.0];
+    let idh: f64[8] = [0.06, 0.0, -0.5, 0.0, 0.06, -0.7, 0.0, 0.0];
+    rep = VisualReport {};
+    let _ = audit_quad_geometry(1, 5, 4, bqx, bqy, idh, rep);
+    var k4 = false; for i in 0..rep.n_findings { if rep.findings[i].code == VDEF_QUAD_TWIST { k4 = true; } }
+    if !k4 { return false; }
+
+    // VM5: Glare Sticker (blinding #FFFFFF on #181C20 wall -> must emit VDEF_PERCEPT)
+    var m_rgba: u32[>..] = []; m_rgba.resize(n, 0);
+    for i in 0..n { m_rgba[i] = if gt[i] == 1 { 0xFFFFFFFF } else { rgba[i] }; }
+    let _ = audit_visual_frame(m_rgba[..], gt[..], pred[..], fg[..], w, h, 6, 5, th, rep);
+    var k5 = false; for i in 0..rep.n_findings { if rep.findings[i].code == VDEF_PERCEPT { k5 = true; } }
+    if !k5 { return false; }
+
+    let pkt = format_agent_packet(rep);
+    return pkt.len > 32 && pkt.len <= 4096;
 }

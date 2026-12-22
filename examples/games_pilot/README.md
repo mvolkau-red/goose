@@ -1,7 +1,7 @@
 # `SECTOR-09: THE CUBE ATRIUM` — Playable 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
 
-> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, aligned to `fork @ ff4076af`, PR #2 → `fork`) — Pass 6 AVX2 `gfork_ml::bake_f32x8` (`398 FPS` P3!) + General Visual-VOPR (`PQ=0.885` / `SQ=0.995`) + 4-Season Atomic Heart Cube Edition**  
-> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle GPU SFU (`GI-01/GI-08`) · AVX2 `bake_f32x8` (`2.51 ms` / `398 FPS` P3!) · Pure-Goose MF-MOBO (`+501.7%` HV) · General Visual-VOPR (`5/5` Visual Mutants!) · External `ad_blend.cfg`**
+> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, synced cleanly to `fork @ a3db7679` [Phases 46–47 complete, `0` C++ / `0` C core diff!], PR #2 → `fork`) — Pass 7 Re-Sync (`47A` `rsqrt` SFU + `47B-1` `#import_file` + `47B-2` TLA+ `41 ms` Proof + AVX2 `bake_f32x8` @ `437 FPS` P3 + Core-Ready `visual_vopr`)**  
+> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0` core compiler diff · `0 MiB` dGPU VRAM stolen by P3 ML · 1-Cycle `47A` GPU SFU (`3.01 ms` / `332 FPS` kernel!) · AVX2 `bake_f32x8` (`2.29–2.64 ms` / `379–437 FPS` P3!) · `41 ms` Exact TLA+ Proof · Core-Ready Visual-VOPR (`PQ=0.885` / `SQ=0.995` / `self_test=true`)**
 
 All three stacked demos showcase **4 distinct Atomic Heart Cube seasonal micro-climates** (**Freezing Snowy Winter** × **Hot Steamy Summer** × **Moisty Gloomy Autumn** × **Fresh Sparkling Sunny Spring**), Valve TF2 Fresnel bot rims, critically damped camera strafe-roll & inertial weapon sway, our **Pass-6 AVX2 `bake_f32x8` + 12-Thread `f32` Stage-4B Projective Ad Engine**, and Gfork's general-purpose **`packages/gfork_opt/visual_vopr.goose`**: **`2.51–3.92 ms` P3 CPU (`255–398 FPS`, `0` SLA breaches!)**, **`99.07%` static recall**, **`86.55–98.54%` moving bot-back recall**, **`0.0–0.011%` FG bleed**, **`GATE_VISUAL_VOPR` Panoptic `PQ = 0.885` (`SQ = 0.995`, `0` spans, `0` twists)**, **`5/5` Visual Red-Team Mutants killed**, and **`0`-frame lockstep**!
 
@@ -96,15 +96,18 @@ goose build --release -o p3_mobo.exe (Resolve-Path examples/games_pilot/p3_mobo.
 goose build --release -o p3_trainer.exe (Resolve-Path examples/games_pilot/trainer.goose)
 .\p3_trainer.exe
 
-# 8. Run the General Visual-VOPR Bug Hunter & 5-Mutant Visual Red-Team Gate (`packages/gfork_opt/visual_vopr.goose`, ~5.4 s!)
-goose build -O2 -o visual_vopr_pilot.exe (Resolve-Path examples/games_pilot/visual_vopr_pilot.goose)
+# 8. Run the General Visual-VOPR Bug Hunter & 5-Mutant Visual Red-Team Gate (`packages/gfork_opt/visual_vopr.goose`, ~4.4 s!)
+goose build --release --cpu=native -o visual_vopr_pilot.exe (Resolve-Path examples/games_pilot/visual_vopr_pilot.goose)
 .\visual_vopr_pilot.exe
 
-# 9. Run the full 5-Axiom + Q3 Physics + Black-Box P3 + `GATE_VISUAL_VOPR` Verification Suite
+# 9. Verify the Multi-Slot Lockstep & Anti-Spanning TLA+ Spec (`47B-2` TLA+ Engine, ~41 ms!)
+goose tla check examples/games_pilot/sector09_p3_pipeline.tla
+
+# 10. Run the full 5-Axiom + Q3 Physics + Black-Box P3 + `GATE_VISUAL_VOPR` Verification Suite
 goose check --unslop --fail-on-proven (Resolve-Path packages/gfork_opt/visual_vopr.goose)
 goose check --unslop --fail-on-proven (Resolve-Path examples/games_pilot/main.goose)
 goose check --verdict=full (Resolve-Path examples/games_pilot/p3_ml.goose)
-goose build --release -o games_pilot_verify.exe (Resolve-Path examples/games_pilot/games_pilot_verify.goose)
+goose build --release --cpu=native -o games_pilot_verify.exe (Resolve-Path examples/games_pilot/games_pilot_verify.goose)
 .\games_pilot_verify.exe
 ```
 

@@ -17,15 +17,16 @@ const SCENE_F_LEN: i64 = 256; // 1 KiB uniform SSBO (0..197 core + 198..247 HUD 
 const CCTV_W:      i64 = 240;
 const CCTV_H:      i64 = 135;
 
-// ---- 1-Cycle Hardware GPU SFU Math Wrappers (PTX 6.0 SFU & Vulkan SPIR-V 1.3 GLSL.std.450 via GI-01/GI-08 fix!) ----
-pure fn f_abs(x: f32) -> f32 = select(x < 0.0, -x, x);
-pure fn f_min(a: f32, b: f32) -> f32 = select(a < b, a, b);
-pure fn f_max(a: f32, b: f32) -> f32 = select(a > b, a, b);
-pure fn f_clamp(x: f32, lo: f32, hi: f32) -> f32 = f_min(hi, f_max(lo, x));
-@z3::opaque pure fn f_sqrt(x: f32) -> f32 = sqrt(f_max(0.0, x));
+// ---- 1-Cycle Hardware GPU SFU Math Wrappers (47A CP-161 PTX 6.0 SFU & Vulkan SPIR-V 1.3 GLSL.std.450!) ----
+@z3::opaque pure fn f_abs(x: f32) -> f32 = abs(x);
+@z3::opaque pure fn f_min(a: f32, b: f32) -> f32 = min(a, b);
+@z3::opaque pure fn f_max(a: f32, b: f32) -> f32 = max(a, b);
+@z3::opaque pure fn f_clamp(x: f32, lo: f32, hi: f32) -> f32 = clamp(x, lo, hi);
+@z3::opaque pure fn f_sqrt(x: f32) -> f32 = sqrt(max(0.0, x));
+@z3::opaque pure fn f_rsqrt(x: f32) -> f32 = rsqrt(max(1.0e-10, x));
 @z3::opaque pure fn f_floor(x: f32) -> f32 = floor(x);
-@z3::opaque pure fn f_fract(x: f32) -> f32 = x - floor(x);
-@z3::opaque pure fn f_exp_neg(x: f32) -> f32 = exp(-f_max(0.0, x));
+@z3::opaque pure fn f_fract(x: f32) -> f32 = fract(x);
+@z3::opaque pure fn f_exp_neg(x: f32) -> f32 = exp(-max(0.0, x));
 @z3::opaque pure fn f_sin(x: f32) -> f32 = sin(x);
 @z3::opaque pure fn f_cos(x: f32) -> f32 = cos(x);
 
@@ -205,7 +206,7 @@ fn k_render_arena(w: u32, h: u32,
     var rdx = fwd_x + rgt_x * ndc_x + up_x * ndc_y;
     var rdy = fwd_y + rgt_y * ndc_x + up_y * ndc_y;
     var rdz = fwd_z + rgt_z * ndc_x + up_z * ndc_y;
-    let irlen = 1.0 / f_max(1.0e-5, f_sqrt(rdx * rdx + rdy * rdy + rdz * rdz));
+    let irlen = f_rsqrt(rdx * rdx + rdy * rdy + rdz * rdz);
     rdx *= irlen; rdy *= irlen; rdz *= irlen;
 
     var acc_r: f32 = 0.0; var acc_g: f32 = 0.0; var acc_b: f32 = 0.0;
@@ -308,7 +309,7 @@ fn k_render_arena(w: u32, h: u32,
                         let gx = sdf_atomic_cube(px + e, py, pz, c_ang, r_ang) - sdf_atomic_cube(px - e, py, pz, c_ang, r_ang);
                         let gy = sdf_atomic_cube(px, py + e, pz, c_ang, r_ang) - sdf_atomic_cube(px, py - e, pz, c_ang, r_ang);
                         let gz = sdf_atomic_cube(px, py, pz + e, c_ang, r_ang) - sdf_atomic_cube(px, py, pz - e, c_ang, r_ang);
-                        let gl = 1.0 / f_max(1.0e-5, f_sqrt(gx * gx + gy * gy + gz * gz));
+                        let gl = f_rsqrt(gx * gx + gy * gy + gz * gz);
                         hit_nx = gx * gl; hit_ny = gy * gl; hit_nz = gz * gl;
                         let r_ctr = f_sqrt((px - 32.0) * (px - 32.0) + (py - 16.5) * (py - 16.5) + (pz - 32.0) * (pz - 32.0));
                         hit_mat = if r_ctr < 2.85 { 20 } else if r_ctr > 5.8 { 22 } else { 21 };
@@ -435,7 +436,7 @@ fn k_render_arena(w: u32, h: u32,
                                         best_t = tc; hit_kind = 4; hit_id = bi as! u32;
                                         hit_mat = if hy > 0.34 && hy < 0.44 { 42 } else { 40 }; // brass knee ring
                                         let nx = rox + rdx * tc - lx_c; let nz = roz + rdz * tc - lz_c;
-                                        let nl = 1.0 / f_max(1.0e-4, f_sqrt(nx * nx + nz * nz));
+                                        let nl = f_rsqrt(nx * nx + nz * nz);
                                         hit_nx = nx * nl; hit_ny = 0.05; hit_nz = nz * nl;
                                     }
                                 }
@@ -452,7 +453,7 @@ fn k_render_arena(w: u32, h: u32,
                                 if hy >= 0.72 && hy <= 1.44 {
                                     best_t = tc; hit_kind = 4; hit_id = bi as! u32;
                                     let nx = rox + rdx * tc - bx; let nz = roz + rdz * tc - bz;
-                                    let nl = 1.0 / f_max(1.0e-4, f_sqrt(nx * nx + nz * nz));
+                                    let nl = f_rsqrt(nx * nx + nz * nz);
                                     hit_nx = nx * nl; hit_ny = 0.1; hit_nz = nz * nl;
                                     let front_dot = hit_nx * bfx + hit_nz * bfz;
                                     hit_mat = if front_dot > 0.65 && hy > 1.08 && hy < 1.22 { 43 } else { 40 }; // amber chest slit
@@ -465,14 +466,14 @@ fn k_render_arena(w: u32, h: u32,
                     if t_pl < best_t {
                         best_t = t_pl; hit_kind = 4; hit_id = bi as! u32; hit_mat = 42;
                         let nx = rox + rdx * t_pl - (bx - brx * 0.36); let ny = roy + rdy * t_pl - (by + 1.30); let nz = roz + rdz * t_pl - (bz - brz * 0.36);
-                        let nl = 1.0 / f_max(1.0e-4, f_sqrt(nx * nx + ny * ny + nz * nz));
+                        let nl = f_rsqrt(nx * nx + ny * ny + nz * nz);
                         hit_nx = nx * nl; hit_ny = ny * nl; hit_nz = nz * nl;
                     }
                     let t_pr = hit_sphere_t(rox, roy, roz, rdx, rdy, rdz, bx + brx * 0.36, by + 1.30, bz + brz * 0.36, 0.040);
                     if t_pr < best_t {
                         best_t = t_pr; hit_kind = 4; hit_id = bi as! u32; hit_mat = 42;
                         let nx = rox + rdx * t_pr - (bx + brx * 0.36); let ny = roy + rdy * t_pr - (by + 1.30); let nz = roz + rdz * t_pr - (bz + brz * 0.36);
-                        let nl = 1.0 / f_max(1.0e-4, f_sqrt(nx * nx + ny * ny + nz * nz));
+                        let nl = f_rsqrt(nx * nx + ny * ny + nz * nz);
                         hit_nx = nx * nl; hit_ny = ny * nl; hit_nz = nz * nl;
                     }
                     // Right shoulder rocket pod muzzle sphere
@@ -489,7 +490,7 @@ fn k_render_arena(w: u32, h: u32,
                     if t_hd < best_t {
                         best_t = t_hd; hit_kind = 4; hit_id = bi as! u32;
                         let nx = rox + rdx * t_hd - hcx; let ny = roy + rdy * t_hd - hcy; let nz = roz + rdz * t_hd - hcz;
-                        let nl = 1.0 / f_max(1.0e-4, f_sqrt(nx * nx + ny * ny + nz * nz));
+                        let nl = f_rsqrt(nx * nx + ny * ny + nz * nz);
                         hit_nx = nx * nl; hit_ny = ny * nl; hit_nz = nz * nl;
                         let vdot = hit_nx * bfx + hit_nz * bfz;
                         hit_mat = if vdot > 0.58 && hit_ny > -0.18 && hit_ny < 0.22 { 43 } else { 41 };
@@ -575,7 +576,7 @@ fn k_render_arena(w: u32, h: u32,
         // Central molten furnace light + 4 warm sodium gallery sconces + desaturated steel-blue skylight!
         let clx = 32.0 - hx; let cly = 16.5 - hy; let clz = 32.0 - hz;
         let cd2 = clx * clx + cly * cly + clz * clz;
-        let icd = 1.0 / f_max(1.0, f_sqrt(cd2));
+        let icd = f_rsqrt(f_max(1.0, cd2));
         let core_ndotl = f_max(0.0, (hit_nx * clx + hit_ny * cly + hit_nz * clz) * icd);
         let core_att = 185.0 / (cd2 + 38.0) * shadow;
         let sky_ndotl = f_max(0.0, hit_ny) * 0.45 + 0.20;
@@ -587,7 +588,7 @@ fn k_render_arena(w: u32, h: u32,
             let sz: f32 = if si < 2 { 18.0 } else { 46.0 };
             let slx = sx - hx; let sly = 9.5 - hy; let slz = sz - hz;
             let sd2 = slx * slx + sly * sly + slz * slz;
-            let isd = 1.0 / f_max(0.5, f_sqrt(sd2));
+            let isd = f_rsqrt(f_max(0.25, sd2));
             let snd = f_max(0.0, (hit_nx * slx + hit_ny * sly + hit_nz * slz) * isd);
             sc_lit += snd * (34.0 / (sd2 + 8.0));
         }

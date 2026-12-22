@@ -295,13 +295,17 @@ fn verify_live_blackbox_p3() {
           "% fg_bleed=", bleed, "% avg_p3_ms=", avg_ms);
     print("GATE_PERCEPT_POLISH hud_apca=", aud.hud_apca_lc, " ad_apca=", aud.ad_apca_lc,
           " bg_clutter=", aud.bg_clutter, " cfg_loaded=", cfg_loaded, " pass=", aud.pass_all);
+    let v_self = gfork_opt::visual_vopr_self_test();
+    let v_pkt = gfork_opt::format_agent_packet(vrep);
     print("GATE_VISUAL_VOPR pq=", vrep.pq, " sq=", vrep.sq, " rq=", vrep.rq,
-          " spans=", v_spans, " twists=", v_twists, " ad_ext_apca=", vrep.ad_ext_apca);
+          " spans=", v_spans, " twists=", v_twists, " ad_ext_apca=", vrep.ad_ext_apca,
+          " self_test=", v_self, " pkt_bytes=", v_pkt.len);
     assert(s_rec >= 85.0);
     assert(b_rec >= 45.0);
     assert(bleed < 0.05); // Real engine achieves ~0.0001%; catches even small crosshair/bot-edge occlusion failures!
     assert(avg_ms < 12.0);
     assert(aud.pass_all);
+    assert(v_self && v_pkt.len > 32 && v_pkt.len <= 4096);
     assert(vrep.pq >= 0.65 && vrep.sq >= 0.80 && v_spans == 0 && v_twists == 0);
 }
 
