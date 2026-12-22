@@ -19,7 +19,7 @@
 #include <string.h>
 
 #ifndef GS_GROW_CHECK
-#if defined(__wasm__) || defined(__wasi__)
+#if defined(__wasm__) || defined(__wasi__) || defined(GS_HOSTED_LIB)
 #define GS_GROW_CHECK 1
 #else
 #define GS_GROW_CHECK 0

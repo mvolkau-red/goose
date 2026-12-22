@@ -127,8 +127,8 @@ struct Builder {
     }
 
     string NativeProfileSuffix() const {
-        if (!opts.HasCustomProfile()) return "";
-        return cat("-", ProfileTag(false));
+        if (!opts.HasCustomProfile() && !opts.shared && !opts.staticlib) return "";
+        return cat("-", ProfileTag(true));
     }
 
     // The compile flags of both styles: optimization, or debug information
@@ -195,8 +195,13 @@ struct Builder {
                 }
             }
         }
-        if ((opts.shared || opts.staticlib) && tc.style != "msvc" && TargetOs() != "windows" && !IsWasm())
-            f.push_back("-fPIC");
+        if (opts.shared || opts.staticlib) {
+            f.push_back(tc.style == "msvc" ? "/DGS_HOSTED_LIB=1" : "-DGS_HOSTED_LIB=1");
+            if (tc.style != "msvc" && !IsWasm()) {
+                if (TargetOs() != "windows") f.push_back("-fPIC");
+                if (opts.shared && tc.name != "tcc") f.push_back("-fvisibility=hidden");
+            }
+        }
         if (IsWasm()) {
             f.push_back("-ffunction-sections");
             f.push_back("-fdata-sections");
@@ -511,14 +516,19 @@ struct Builder {
         bool emit_rmk = !src.empty() && opts.opt_remarks;
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
+        auto norm_slashes = [](string s) {
+            for (char &ch : s) if (ch == '\\') ch = '/';
+            return s;
+        };
         auto append_objects = [&] {
             if (objects.size() > 32 && !opts.dryrun) {
-                auto rsp = cat(builddir, "/objs.rsp");
+                auto rsp = norm_slashes(cat(builddir, "/objs.rsp"));
                 string list;
                 for (auto &o : objects) {
+                    auto of = norm_slashes(o);
                     list.push_back('"');
-                    for (char ch : o) {
-                        if (tc.style != "msvc" && (ch == '\\' || ch == '"')) list.push_back('\\');
+                    for (char ch : of) {
+                        if (ch == '"') list.push_back('\\');
                         list.push_back(ch);
                     }
                     list.append("\"\n");

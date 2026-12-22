@@ -188,7 +188,9 @@ inline bool IsGpuCall(const Call *c, const char *leaf) {
 }
 
 inline bool IsMathCall(const Call *c, const char *leaf) {
-    return c && c->spec && c->spec->sf && c->spec->sf->ns == "math" && c->spec->sf->name == leaf;
+    return c && c->spec && c->spec->sf &&
+           (c->spec->sf->ns == "math" || c->spec->sf->ns == "std" || c->spec->sf->ns.empty()) &&
+           c->spec->sf->name == leaf;
 }
 
 // Stage 36C: Post-Opt dead-column pruning — collect referenced column indices per SoA slice param.
@@ -1327,6 +1329,93 @@ struct PtxEmitter {
                 Emit(cat(fast_math ? "sqrt.approx.f32 " : "sqrt.rn.f32 ", d, ", ", v.reg, ";"));
                 return { d, RK_F32 };
             }
+            if (IsMathCall(c, "rsqrt") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto d = AllocF();
+                Emit(cat("rsqrt.approx.f32 ", d, ", ", v.reg, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "sin") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto d = AllocF();
+                Emit(cat("sin.approx.f32 ", d, ", ", v.reg, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "cos") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto d = AllocF();
+                Emit(cat("cos.approx.f32 ", d, ", ", v.reg, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "exp2") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto d = AllocF();
+                Emit(cat("ex2.approx.f32 ", d, ", ", v.reg, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "log2") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto d = AllocF();
+                Emit(cat("lg2.approx.f32 ", d, ", ", v.reg, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "exp") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto t = AllocF();
+                auto d = AllocF();
+                Emit(cat("mul.f32 ", t, ", ", v.reg, ", 0f3FB8AA3B;")); // x * log2(e)
+                Emit(cat("ex2.approx.f32 ", d, ", ", t, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "floor") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto d = AllocF();
+                Emit(cat("cvt.rmi.f32.f32 ", d, ", ", v.reg, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "ceil") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto d = AllocF();
+                Emit(cat("cvt.rpi.f32.f32 ", d, ", ", v.reg, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "fract") && c->args.size() == 1) {
+                auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
+                auto fl = AllocF(), d = AllocF();
+                Emit(cat("cvt.rmi.f32.f32 ", fl, ", ", v.reg, ";"));
+                Emit(cat("sub.f32 ", d, ", ", v.reg, ", ", fl, ";"));
+                return { d, RK_F32 };
+            }
+            if (IsMathCall(c, "abs") && c->args.size() == 1) {
+                RegKind rk = KindOf(c->exprtype);
+                auto v = ToReg(EmitExpr(c->args[0]), rk);
+                if (rk == RK_F32 || rk == RK_S32 || rk == RK_S64) {
+                    auto d = AllocFor(rk);
+                    Emit(cat("abs.", rk == RK_F32 ? "f32" : IntTy(rk), " ", d, ", ", v.reg, ";"));
+                    return { d, rk };
+                }
+                return v;
+            }
+            if ((IsMathCall(c, "min") || IsMathCall(c, "max")) && c->args.size() == 2) {
+                RegKind rk = KindOf(c->exprtype);
+                auto a = ToReg(EmitExpr(c->args[0]), rk);
+                auto b = ToReg(EmitExpr(c->args[1]), rk);
+                auto d = AllocFor(rk);
+                const char *ty = rk == RK_F32 ? "f32" : IntTy(rk);
+                Emit(cat(IsMathCall(c, "min") ? "min." : "max.", ty, " ", d, ", ", a.reg, ", ", b.reg, ";"));
+                return { d, rk };
+            }
+            if (IsMathCall(c, "clamp") && c->args.size() == 3) {
+                RegKind rk = KindOf(c->exprtype);
+                auto x = ToReg(EmitExpr(c->args[0]), rk);
+                auto lo = ToReg(EmitExpr(c->args[1]), rk);
+                auto hi = ToReg(EmitExpr(c->args[2]), rk);
+                auto t = AllocFor(rk), d = AllocFor(rk);
+                const char *ty = rk == RK_F32 ? "f32" : IntTy(rk);
+                Emit(cat("max.", ty, " ", t, ", ", x.reg, ", ", lo.reg, ";"));
+                Emit(cat("min.", ty, " ", d, ", ", t, ", ", hi.reg, ";"));
+                return { d, rk };
+            }
             if (IsMathCall(c, "mul_add") && c->args.size() == 3) {
                 auto a = ToReg(EmitExpr(c->args[0]), RK_F32);
                 auto b = ToReg(EmitExpr(c->args[1]), RK_F32);
@@ -2217,6 +2306,34 @@ struct GlslEmitter {
             return cat("(", op, Expr(u->child), ")");
         }
         if (auto b = Is<Binary>(n)) {
+            if ((b->op == T_ANDAND || b->op == T_OROR) && !in_cond_rhs) {
+                // GI-10: Lower short-circuit `&&`/`||` with RHS InlineBlock/IfExpr/MatchExpr via temp `bool`
+                // so RHS pure-helper statements stay strictly inside the short-circuit guard.
+                bool rhs_needs_sc = false;
+                function<void(Node *)> scan_sc = [&](Node *x) {
+                    if (!x || rhs_needs_sc) return;
+                    if (Is<InlineBlock>(x) || Is<IfExpr>(x) || Is<MatchExpr>(x) || Is<EarlyBlock>(x)) { rhs_needs_sc = true; return; }
+                    RunChildren(x, scan_sc);
+                };
+                scan_sc(b->right);
+                if (rhs_needs_sc) {
+                    auto ls = Expr(b->left);
+                    auto tmp = cat("_sc_", ntmp++);
+                    IndentTo(stmt_pre); Append(stmt_pre, "bool ", tmp, " = (", ls, ");\n");
+                    IndentTo(stmt_pre); Append(stmt_pre, b->op == T_ANDAND ? "if (" : "if (!", tmp, ") {\n");
+                    ind++;
+                    string saved_pre = std::move(stmt_pre);
+                    stmt_pre.clear();
+                    auto rs = Expr(b->right);
+                    string rhs_pre = std::move(stmt_pre);
+                    stmt_pre = std::move(saved_pre);
+                    stmt_pre += rhs_pre;
+                    IndentTo(stmt_pre); Append(stmt_pre, tmp, " = (", rs, ");\n");
+                    ind--;
+                    IndentTo(stmt_pre); stmt_pre += "}\n";
+                    return tmp;
+                }
+            }
             auto ls = Expr(b->left);
             bool prev_cr = in_cond_rhs;
             if (b->op == T_ANDAND || b->op == T_OROR) in_cond_rhs = true;
@@ -2393,6 +2510,41 @@ struct GlslEmitter {
                 return tmp;
             }
             if (IsMathCall(c, "sqrt") && c->args.size() == 1) return cat("sqrt(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "rsqrt") && c->args.size() == 1) return cat("inversesqrt(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "sin") && c->args.size() == 1) return cat("sin(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "cos") && c->args.size() == 1) return cat("cos(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "exp") && c->args.size() == 1) return cat("exp(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "exp2") && c->args.size() == 1) return cat("exp2(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "log2") && c->args.size() == 1) return cat("log2(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "floor") && c->args.size() == 1) return cat("floor(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "ceil") && c->args.size() == 1) return cat("ceil(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "fract") && c->args.size() == 1) return cat("fract(", Expr(c->args[0]), ")");
+            if (IsMathCall(c, "abs") && c->args.size() == 1) {
+                if (GlslTy(c->exprtype) == "uint") return Expr(c->args[0]);
+                return cat("abs(", Expr(c->args[0]), ")");
+            }
+            if (IsMathCall(c, "min") && c->args.size() == 2) {
+                auto rt = GlslTy(c->exprtype);
+                auto a = Expr(c->args[0]), b = Expr(c->args[1]);
+                if (ExprTy(c->args[0]) != rt) a = cat(rt, "(", a, ")");
+                if (ExprTy(c->args[1]) != rt) b = cat(rt, "(", b, ")");
+                return cat("min(", a, ", ", b, ")");
+            }
+            if (IsMathCall(c, "max") && c->args.size() == 2) {
+                auto rt = GlslTy(c->exprtype);
+                auto a = Expr(c->args[0]), b = Expr(c->args[1]);
+                if (ExprTy(c->args[0]) != rt) a = cat(rt, "(", a, ")");
+                if (ExprTy(c->args[1]) != rt) b = cat(rt, "(", b, ")");
+                return cat("max(", a, ", ", b, ")");
+            }
+            if (IsMathCall(c, "clamp") && c->args.size() == 3) {
+                auto rt = GlslTy(c->exprtype);
+                auto x = Expr(c->args[0]), lo = Expr(c->args[1]), hi = Expr(c->args[2]);
+                if (ExprTy(c->args[0]) != rt) x = cat(rt, "(", x, ")");
+                if (ExprTy(c->args[1]) != rt) lo = cat(rt, "(", lo, ")");
+                if (ExprTy(c->args[2]) != rt) hi = cat(rt, "(", hi, ")");
+                return cat("clamp(", x, ", ", lo, ", ", hi, ")");
+            }
             if (IsMathCall(c, "mul_add") && c->args.size() == 3)
                 return cat("fma(", Expr(c->args[0]), ", ", Expr(c->args[1]), ", ", Expr(c->args[2]), ")");
             if (c->builtin == B_LEN && c->args.size() == 1) {

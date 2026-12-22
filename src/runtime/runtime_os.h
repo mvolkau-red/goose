@@ -1205,8 +1205,32 @@ static wchar_t *gs_win_build_env(sl_u8 env_nul) {
 extern char **environ;
 static char **gs_posix_build_envp(sl_u8 env_nul, char **owned_buf_out);
 #endif
-GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
-                          gs_rref out_stdout, gs_rref out_stderr) {
+#ifdef _WIN32
+typedef struct {
+    HANDLE         in_w;
+    const uint8_t *data;
+    int64_t        len;
+    volatile LONG  stop;
+} gs_win_stdin_arg;
+
+static DWORD WINAPI gs_win_stdin_feeder(LPVOID p) {
+    gs_win_stdin_arg *a = (gs_win_stdin_arg *)p;
+    int64_t off = 0;
+    while (off < a->len && InterlockedCompareExchange(&a->stop, 0, 0) == 0) {
+        int64_t rem = a->len - off;
+        DWORD chunk = rem > 65536 ? 65536u : (DWORD)rem;
+        DWORD wrn = 0;
+        if (!WriteFile(a->in_w, a->data + off, chunk, &wrn, NULL) || wrn == 0) break;
+        off += (int64_t)wrn;
+    }
+    CloseHandle(a->in_w);
+    return 0;
+}
+#endif
+
+static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 stdin_buf,
+                               int has_stdin, int64_t timeout_ms,
+                               gs_rref out_stdout, gs_rref out_stderr) {
     if (argv_nul.len <= 0) return -1;
 #ifdef _WIN32
     wchar_t *cmd = NULL;
@@ -1225,20 +1249,23 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         cwdp = wcwd;
     }
     SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
-    HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
-    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0)) {
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0) ||
+        (has_stdin && !CreatePipe(&in_r, &in_w, &sa, 0))) {
+        if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w);
         if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w);
         if (err_r) CloseHandle(err_r); if (err_w) CloseHandle(err_w);
         free(cmd);
         return -1;
     }
+    if (in_w) SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si;
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput = has_stdin ? in_r : GetStdHandle(STD_INPUT_HANDLE);
     si.hStdOutput = out_w;
     si.hStdError = err_w;
     PROCESS_INFORMATION pi;
@@ -1249,9 +1276,11 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
                              envblk, cwdp, &si, &pi);
     free(envblk);
     free(cmd);
+    if (in_r) CloseHandle(in_r);
     CloseHandle(out_w);
     CloseHandle(err_w);
     if (!ok) {
+        if (in_w) CloseHandle(in_w);
         CloseHandle(out_r);
         CloseHandle(err_r);
         return -1;
@@ -1259,6 +1288,22 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     CloseHandle(pi.hThread);
     uint64_t deadline = timeout_ms > 0 ? gs_win_tick64() + (uint64_t)timeout_ms : 0;
     int timed_out = 0;
+    HANDLE hFeed = NULL;
+    gs_win_stdin_arg feed_arg;
+    if (in_w) {
+        if (stdin_buf.len > 0 && stdin_buf.data) {
+            feed_arg.in_w = in_w;
+            feed_arg.data = stdin_buf.data;
+            feed_arg.len = stdin_buf.len;
+            feed_arg.stop = 0;
+            hFeed = CreateThread(NULL, 0, gs_win_stdin_feeder, &feed_arg, 0, NULL);
+            if (!hFeed) { CloseHandle(in_w); }
+            in_w = NULL;
+        } else {
+            CloseHandle(in_w);
+            in_w = NULL;
+        }
+    }
     uint8_t buf[8192];
     for (;;) {
         int any = 0;
@@ -1283,6 +1328,16 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
             timed_out = 1;
             break;
         }
+    }
+    if (hFeed) {
+        InterlockedExchange(&feed_arg.stop, 1);
+        typedef BOOL (WINAPI *gs_csi_fn)(HANDLE);
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        gs_csi_fn f_csi = k32 ? (gs_csi_fn)(void *)GetProcAddress(k32, "CancelSynchronousIo") : NULL;
+        while (WaitForSingleObject(hFeed, 50) != WAIT_OBJECT_0) {
+            if (f_csi) f_csi(hFeed);
+        }
+        CloseHandle(hFeed);
     }
     /* Final drain after process exits; on timeout use non-blocking PeekNamedPipe so
        an inherited grandchild handle cannot block ReadFile indefinitely. */
@@ -1311,7 +1366,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     CloseHandle(pi.hProcess);
     return timed_out ? -2 : (int64_t)code;
 #elif defined(__wasi__) || defined(__wasm__)
-    (void)argv_nul; (void)cwd; (void)env_nul; (void)timeout_ms;
+    (void)argv_nul; (void)cwd; (void)env_nul; (void)stdin_buf; (void)has_stdin; (void)timeout_ms;
     (void)out_stdout; (void)out_stderr;
     return -1;
 #else
@@ -1342,7 +1397,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         }
         has_cwd = 1;
     }
-    int outp[2], errp[2];
+    int inp[2] = { -1, -1 }, outp[2], errp[2];
     if (pipe(outp) != 0) {
         for (size_t i = 0; i < argc; i++) free(argv[i]);
         free(argv);
@@ -1354,18 +1409,30 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         free(argv);
         return -1;
     }
-    fcntl(outp[0], F_SETFD, FD_CLOEXEC); fcntl(outp[1], F_SETFD, FD_CLOEXEC);
-    fcntl(errp[0], F_SETFD, FD_CLOEXEC); fcntl(errp[1], F_SETFD, FD_CLOEXEC);
-    char *ebuf = NULL;
-    char **envp = gs_posix_build_envp(env_nul, &ebuf);
-    if (env_nul.len > 0 && !envp) {
+    if (has_stdin && pipe(inp) != 0) {
         close(outp[0]); close(outp[1]); close(errp[0]); close(errp[1]);
         for (size_t i = 0; i < argc; i++) free(argv[i]);
         free(argv);
         return -1;
     }
+    if (has_stdin) { fcntl(inp[0], F_SETFD, FD_CLOEXEC); fcntl(inp[1], F_SETFD, FD_CLOEXEC); }
+    fcntl(outp[0], F_SETFD, FD_CLOEXEC); fcntl(outp[1], F_SETFD, FD_CLOEXEC);
+    fcntl(errp[0], F_SETFD, FD_CLOEXEC); fcntl(errp[1], F_SETFD, FD_CLOEXEC);
+    char *ebuf = NULL;
+    char **envp = gs_posix_build_envp(env_nul, &ebuf);
+    if (env_nul.len > 0 && !envp) {
+        if (has_stdin) { close(inp[0]); close(inp[1]); }
+        close(outp[0]); close(outp[1]); close(errp[0]); close(errp[1]);
+        for (size_t i = 0; i < argc; i++) free(argv[i]);
+        free(argv);
+        return -1;
+    }
+#ifndef GS_HOSTED_LIB
+    if (has_stdin) signal(SIGPIPE, SIG_IGN);
+#endif
     pid_t pid = fork();
     if (pid < 0) {
+        if (has_stdin) { close(inp[0]); close(inp[1]); }
         close(outp[0]); close(outp[1]); close(errp[0]); close(errp[1]);
         free(envp); free(ebuf);
         for (size_t i = 0; i < argc; i++) free(argv[i]);
@@ -1374,6 +1441,12 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     }
     if (pid == 0) {
         signal(SIGPIPE, SIG_DFL);
+        if (has_stdin) {
+            if (inp[0] != STDIN_FILENO) { if (dup2(inp[0], STDIN_FILENO) < 0) _exit(127); }
+            else fcntl(STDIN_FILENO, F_SETFD, 0);
+            if (inp[0] > 2) close(inp[0]);
+            if (inp[1] > 2) close(inp[1]);
+        }
         int out_fd = outp[1], err_fd = errp[1];
         if (err_fd == STDOUT_FILENO) { err_fd = dup(err_fd); if (err_fd < 0) _exit(127); }
         if (out_fd != STDOUT_FILENO) { if (dup2(out_fd, STDOUT_FILENO) < 0) _exit(127); }
@@ -1392,10 +1465,22 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     }
     free(envp);
     free(ebuf);
+    if (has_stdin) close(inp[0]);
     close(outp[1]);
     close(errp[1]);
     for (size_t i = 0; i < argc; i++) free(argv[i]);
     free(argv);
+    int open_in = 0;
+    int64_t in_off = 0;
+    if (has_stdin) {
+        if (stdin_buf.len > 0 && stdin_buf.data) {
+            fcntl(inp[1], F_SETFL, fcntl(inp[1], F_GETFL) | O_NONBLOCK);
+            open_in = 1;
+        } else {
+            close(inp[1]);
+            inp[1] = -1;
+        }
+    }
     fcntl(outp[0], F_SETFL, fcntl(outp[0], F_GETFL) | O_NONBLOCK);
     fcntl(errp[0], F_SETFL, fcntl(errp[0], F_GETFL) | O_NONBLOCK);
     struct timespec ts0;
@@ -1403,11 +1488,12 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     int64_t start_ms = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000;
     int open_out = 1, open_err = 1, timed_out = 0;
     uint8_t buf[8192];
-    while (open_out || open_err) {
-        struct pollfd pfds[2];
-        int nf = 0, oi = -1, ei = -1;
-        if (open_out) { oi = nf; pfds[nf].fd = outp[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
-        if (open_err) { ei = nf; pfds[nf].fd = errp[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
+    while (open_out || open_err || open_in) {
+        struct pollfd pfds[3];
+        int nf = 0, ii = -1, oi = -1, ei = -1;
+        if (open_in)  { ii = nf; pfds[nf].fd = inp[1];  pfds[nf].events = POLLOUT; pfds[nf].revents = 0; nf++; }
+        if (open_out) { oi = nf; pfds[nf].fd = outp[0]; pfds[nf].events = POLLIN;  pfds[nf].revents = 0; nf++; }
+        if (open_err) { ei = nf; pfds[nf].fd = errp[0]; pfds[nf].events = POLLIN;  pfds[nf].revents = 0; nf++; }
         int wait_ms = 50;
         if (timeout_ms > 0) {
             struct timespec now;
@@ -1419,6 +1505,19 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
         }
         int pr = poll(pfds, (nfds_t)nf, wait_ms);
         if (pr < 0 && errno == EINTR) continue;
+        if (ii >= 0) {
+            if (pfds[ii].revents & (POLLERR | POLLHUP)) {
+                close(inp[1]); inp[1] = -1; open_in = 0;
+            } else if (pfds[ii].revents & POLLOUT) {
+                ssize_t w = write(inp[1], stdin_buf.data + in_off, (size_t)(stdin_buf.len - in_off));
+                if (w > 0) {
+                    in_off += (int64_t)w;
+                    if (in_off >= stdin_buf.len) { close(inp[1]); inp[1] = -1; open_in = 0; }
+                } else if (w == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    close(inp[1]); inp[1] = -1; open_in = 0;
+                }
+            }
+        }
         if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t r = read(outp[0], buf, sizeof buf);
             if (r > 0) gs_bld_append(out_stdout, buf, (int64_t)r);
@@ -1430,6 +1529,7 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
             else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) open_err = 0;
         }
     }
+    if (inp[1] >= 0) { close(inp[1]); inp[1] = -1; }
     if (timed_out) kill(pid, SIGKILL);
     close(outp[0]);
     close(errp[0]);
@@ -1440,6 +1540,17 @@ GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t time
     if (WIFSIGNALED(status)) return 128 + (int64_t)WTERMSIG(status);
     return -1;
 #endif
+}
+
+GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
+                          gs_rref out_stdout, gs_rref out_stderr) {
+    sl_u8 empty = { NULL, 0 };
+    return gs_os_exec_core(argv_nul, cwd, env_nul, empty, 0, timeout_ms, out_stdout, out_stderr);
+}
+
+GS_API int64_t gs_os_exec_stdin(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 stdin_buf,
+                                int64_t timeout_ms, gs_rref out_stdout, gs_rref out_stderr) {
+    return gs_os_exec_core(argv_nul, cwd, env_nul, stdin_buf, 1, timeout_ms, out_stdout, out_stderr);
 }
 
 /* ---- Phase 22B OS primitives: stat, pid, is_tty, signal, linear File, mmap_ro, linear Child ---- */
@@ -1713,17 +1824,21 @@ typedef struct gs_child {
     HANDLE proc;
     HANDLE in_w;
     HANDLE out_r;
+    HANDLE err_r;
+    HANDLE job;
 #else
     pid_t pid;
     int in_w;
     int out_r;
+    int err_r;
+    uint8_t pgid_ok;
 #endif
     uint8_t rbuf[4096];
     size_t rpos;
     size_t rlen;
 } gs_child;
 
-GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul) {
+GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, uint8_t capture_stderr) {
     if (argv_nul.len <= 0) return 0;
     gs_child *ch = (gs_child *)calloc(1, sizeof(gs_child));
     if (!ch) return 0;
@@ -1744,48 +1859,80 @@ GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul) {
         cwdp = wcwd;
     }
     SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
-    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
-    if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0)) {
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0) ||
+        (capture_stderr && !CreatePipe(&err_r, &err_w, &sa, 0))) {
         if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w);
         if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r); if (err_w) CloseHandle(err_w);
         free(cmd); free(ch);
         return 0;
     }
     SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    if (err_r) SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si;
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdError = capture_stderr ? err_w : GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
     wchar_t *envblk = gs_win_build_env(env_nul);
-    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
-                             envblk ? CREATE_UNICODE_ENVIRONMENT : 0,
-                             envblk, cwdp, &si, &pi);
+    HANDLE job = NULL;
+#ifndef __TINYC__
+    job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+#endif
+    DWORD cflags = (envblk ? CREATE_UNICODE_ENVIRONMENT : 0) | (job ? CREATE_SUSPENDED : 0);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, cflags, envblk, cwdp, &si, &pi);
     free(envblk);
     free(cmd);
     CloseHandle(in_r);
     CloseHandle(out_w);
+    if (err_w) CloseHandle(err_w);
     if (!ok) {
+        if (job) CloseHandle(job);
         CloseHandle(in_w);
         CloseHandle(out_r);
+        if (err_r) CloseHandle(err_r);
         free(ch);
         return 0;
     }
+#ifndef __TINYC__
+    if (job) {
+        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+        ResumeThread(pi.hThread);
+    }
+#endif
     CloseHandle(pi.hThread);
     ch->proc = pi.hProcess;
     ch->in_w = in_w;
     ch->out_r = out_r;
+    ch->err_r = err_r;
+    ch->job = job;
     return (int64_t)(uintptr_t)ch;
 #elif defined(__wasi__) || defined(__wasm__)
-    (void)cwd; (void)env_nul;
+    (void)cwd; (void)env_nul; (void)capture_stderr;
     free(ch);
     return 0;
 #else
+    ch->in_w = -1;
+    ch->out_r = -1;
+    ch->err_r = -1;
     signal(SIGPIPE, SIG_IGN);
     char *abuf = (char *)malloc((size_t)argv_nul.len + 1);
     if (!abuf) { free(ch); return 0; }
@@ -1809,19 +1956,28 @@ GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul) {
     char *ebuf = NULL;
     char **envp = gs_posix_build_envp(env_nul, &ebuf);
     if (env_nul.len > 0 && !envp) { free(argv); free(abuf); free(ch); return 0; }
-    int pin[2], pout[2];
+    int pin[2], pout[2], perr[2] = { -1, -1 };
     if (pipe(pin) != 0) { free(envp); free(ebuf); free(argv); free(abuf); free(ch); return 0; }
     if (pipe(pout) != 0) {
         close(pin[0]); close(pin[1]);
         free(envp); free(ebuf); free(argv); free(abuf); free(ch); return 0;
     }
+    if (capture_stderr && pipe(perr) != 0) {
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+        free(envp); free(ebuf); free(argv); free(abuf); free(ch); return 0;
+    }
     fcntl(pin[0], F_SETFD, FD_CLOEXEC);  fcntl(pin[1], F_SETFD, FD_CLOEXEC);
     fcntl(pout[0], F_SETFD, FD_CLOEXEC); fcntl(pout[1], F_SETFD, FD_CLOEXEC);
+    if (capture_stderr) {
+        fcntl(perr[0], F_SETFD, FD_CLOEXEC);
+        fcntl(perr[1], F_SETFD, FD_CLOEXEC);
+    }
     char cwd_c[GS_OS_PATH_MAX];
     int has_cwd = 0;
     if (cwd.len > 0) {
         if (gs_os_native(cwd, cwd_c) < 0) {
             close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+            if (capture_stderr) { close(perr[0]); close(perr[1]); }
             free(envp); free(ebuf); free(argv); free(abuf); free(ch); return 0;
         }
         has_cwd = 1;
@@ -1829,37 +1985,58 @@ GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul) {
     pid_t pid = fork();
     if (pid < 0) {
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+        if (capture_stderr) { close(perr[0]); close(perr[1]); }
         free(envp); free(ebuf); free(argv); free(abuf); free(ch); return 0;
     }
     if (pid == 0) {
         signal(SIGPIPE, SIG_DFL);
-        int in_fd = pin[0], out_fd = pout[1];
+        (void)setpgid(0, 0);
+        int in_fd = pin[0], out_fd = pout[1], err_fd = perr[1];
         if (out_fd == 0) { out_fd = dup(out_fd); if (out_fd < 0) _exit(127); }
+        if (capture_stderr && (err_fd == 0 || err_fd == 1)) {
+            err_fd = fcntl(err_fd, F_DUPFD, 3);
+            if (err_fd < 0) _exit(127);
+        }
         if (in_fd != 0) { if (dup2(in_fd, 0) < 0) _exit(127); }
         else fcntl(0, F_SETFD, 0);
         if (out_fd != 1) { if (dup2(out_fd, 1) < 0) _exit(127); }
         else fcntl(1, F_SETFD, 0);
-        if (pin[0] > 1) close(pin[0]);
-        if (pin[1] > 1) close(pin[1]);
-        if (pout[0] > 1) close(pout[0]);
-        if (pout[1] > 1) close(pout[1]);
-        if (out_fd > 1 && out_fd != pout[1]) close(out_fd);
+        if (capture_stderr) {
+            if (err_fd != 2) { if (dup2(err_fd, 2) < 0) _exit(127); }
+            else fcntl(2, F_SETFD, 0);
+        }
+        if (pin[0] > 2) close(pin[0]);
+        if (pin[1] > 2) close(pin[1]);
+        if (pout[0] > 2) close(pout[0]);
+        if (pout[1] > 2) close(pout[1]);
+        if (perr[0] > 2) close(perr[0]);
+        if (perr[1] > 2) close(perr[1]);
+        if (out_fd > 2 && out_fd != pout[1]) close(out_fd);
+        if (capture_stderr && err_fd > 2 && err_fd != perr[1]) close(err_fd);
         if (has_cwd && chdir(cwd_c) != 0) _exit(127);
         if (envp) environ = envp;
         execvp(argv[0], argv);
         _exit(127);
     }
+    (void)setpgid(pid, pid);
     free(envp);
     free(ebuf);
     free(argv);
     free(abuf);
     close(pin[0]);
     close(pout[1]);
+    if (capture_stderr) close(perr[1]);
     ch->pid = pid;
     ch->in_w = pin[1];
     ch->out_r = pout[0];
+    ch->err_r = capture_stderr ? perr[0] : -1;
+    ch->pgid_ok = 1;
     return (int64_t)(uintptr_t)ch;
 #endif
+}
+
+GS_API int64_t gs_os_spawn(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul) {
+    return gs_os_spawn_ex(argv_nul, cwd, env_nul, 0);
 }
 
 GS_API int64_t gs_os_child_write(int64_t h, sl_u8 data) {
@@ -1935,27 +2112,166 @@ GS_API uint8_t gs_os_child_read_line(int64_t h, gs_rref out) {
     return got_any ? 1 : 0;
 }
 
-static int64_t gs_os_child_finish(int64_t h, int do_kill) {
+/* Timeout-safe child line reader (`CP-158`): returns 1 on line/final partial, 0 on EOF, -1 on timeout. */
+/* Streaming line read with timeout (`CP-158`): returns 1 on line/EOF-with-data, 0 on clean EOF,
+   -1 on timeout. Any partial bytes received before timeout remain appended to `out` so callers
+   can resume reading or inspect partial output. */
+GS_API int64_t gs_os_child_read_line_timeout(int64_t h, gs_rref out, int64_t timeout_ms) {
+    if (!h) return 0;
+    if (timeout_ms <= 0) return (int64_t)gs_os_child_read_line(h, out);
+    if (timeout_ms > INT64_MAX / 2000000LL) timeout_ms = INT64_MAX / 2000000LL;
+    gs_child *ch = (gs_child *)(uintptr_t)h;
+    int64_t start = out.hdr->len;
+    int got_any = 0;
+    int64_t deadline = gs_os_clock_ns() + timeout_ms * 1000000LL;
+    for (;;) {
+        if (ch->rpos < ch->rlen) {
+            got_any = 1;
+            const uint8_t *cur = ch->rbuf + ch->rpos;
+            size_t avail = ch->rlen - ch->rpos;
+            const uint8_t *nl = (const uint8_t *)memchr(cur, '\n', avail);
+            if (nl) {
+                size_t take = (size_t)(nl - cur);
+                if (take > 0) gs_bld_append(out, cur, (int64_t)take);
+                ch->rpos += take + 1;
+                if (out.hdr->len > start && out.hdr->base[out.hdr->len - 1] == '\r') {
+                    out.hdr->len--;
+                    out.stk->top--;
+                }
+                return 1;
+            }
+            gs_bld_append(out, cur, (int64_t)avail);
+            ch->rpos = ch->rlen = 0;
+        }
+        int64_t rem_ns = deadline - gs_os_clock_ns();
+        if (rem_ns <= 0) return -1;
+#ifdef _WIN32
+        if (!ch->out_r) break;
+        DWORD avail_b = 0;
+        if (!PeekNamedPipe(ch->out_r, NULL, 0, NULL, &avail_b, NULL)) {
+            break; /* ERROR_BROKEN_PIPE => EOF */
+        }
+        if (avail_b == 0) {
+            DWORD slp = (rem_ns >= 1000000LL) ? 1u : 0u;
+            Sleep(slp);
+            continue;
+        }
+        DWORD want = avail_b < (DWORD)sizeof(ch->rbuf) ? avail_b : (DWORD)sizeof(ch->rbuf);
+        DWORD n = 0;
+        if (!ReadFile(ch->out_r, ch->rbuf, want, &n, NULL) || n == 0) break;
+        ch->rpos = 0;
+        ch->rlen = (size_t)n;
+#elif defined(__wasi__) || defined(__wasm__)
+        break;
+#else
+        if (ch->out_r < 0) break;
+        int64_t rem_ms64 = (rem_ns + 999999LL) / 1000000LL;
+        if (rem_ms64 < 1) rem_ms64 = 1;
+        if (rem_ms64 > INT_MAX) rem_ms64 = INT_MAX;
+        int rem_ms = (int)rem_ms64;
+        struct pollfd pfd;
+        pfd.fd = ch->out_r;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr == 0) return -1;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        ssize_t n;
+        do {
+            n = read(ch->out_r, ch->rbuf, sizeof(ch->rbuf));
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) break;
+        ch->rpos = 0;
+        ch->rlen = (size_t)n;
+#endif
+    }
+    return got_any ? 1 : 0;
+}
+
+/* Drains any available/remaining captured stderr bytes into `out` (returns bytes read, or -1 if uncaptured). */
+GS_API int64_t gs_os_child_read_stderr(int64_t h, gs_rref out) {
+    if (!h) return -1;
+    gs_child *ch = (gs_child *)(uintptr_t)h;
+    int64_t total = 0;
+    uint8_t buf[4096];
+#ifdef _WIN32
+    if (!ch->err_r) return -1;
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(ch->err_r, NULL, 0, NULL, &avail, NULL)) break;
+        if (avail == 0) {
+            if (WaitForSingleObject(ch->proc, 0) == WAIT_TIMEOUT) break;
+            /* Process exited: check once more in case data flushed right before exit. */
+            if (!PeekNamedPipe(ch->err_r, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
+        }
+        DWORD want = avail < (DWORD)sizeof(buf) ? avail : (DWORD)sizeof(buf);
+        DWORD n = 0;
+        if (!ReadFile(ch->err_r, buf, want, &n, NULL) || n == 0) break;
+        gs_bld_append(out, buf, (int64_t)n);
+        total += (int64_t)n;
+    }
+    return total;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)ch; (void)out; (void)buf;
+    return -1;
+#else
+    if (ch->err_r < 0) return -1;
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = ch->err_r;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 0);
+        if (pr <= 0) break;
+        ssize_t n;
+        do {
+            n = read(ch->err_r, buf, sizeof(buf));
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) break;
+        gs_bld_append(out, buf, (int64_t)n);
+        total += (int64_t)n;
+    }
+    return total;
+#endif
+}
+
+static int64_t gs_os_child_finish(int64_t h, int do_kill, int kill_tree) {
     if (!h) return -1;
     gs_child *ch = (gs_child *)(uintptr_t)h;
 #ifdef _WIN32
     if (ch->in_w) CloseHandle(ch->in_w);
     if (ch->out_r) CloseHandle(ch->out_r);
-    if (do_kill) TerminateProcess(ch->proc, 1);
+    if (ch->err_r) CloseHandle(ch->err_r);
+    if (do_kill) {
+#ifndef __TINYC__
+        if (kill_tree && ch->job) TerminateJobObject(ch->job, 1);
+#else
+        (void)kill_tree;
+#endif
+        TerminateProcess(ch->proc, 1);
+    }
     WaitForSingleObject(ch->proc, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(ch->proc, &code);
     CloseHandle(ch->proc);
+    if (ch->job) CloseHandle(ch->job);
     free(ch);
     return (int64_t)code;
 #elif defined(__wasi__) || defined(__wasm__)
-    (void)do_kill;
+    (void)do_kill; (void)kill_tree;
     free(ch);
     return -1;
 #else
     if (ch->in_w >= 0) close(ch->in_w);
     if (ch->out_r >= 0) close(ch->out_r);
-    if (do_kill) kill(ch->pid, SIGKILL);
+    if (ch->err_r >= 0) close(ch->err_r);
+    if (do_kill) {
+        if (kill_tree && ch->pgid_ok && ch->pid > 1) kill(-ch->pid, SIGKILL);
+        kill(ch->pid, SIGKILL);
+    }
     int status = 0;
     while (waitpid(ch->pid, &status, 0) < 0 && errno == EINTR) {}
     free(ch);
@@ -1965,8 +2281,89 @@ static int64_t gs_os_child_finish(int64_t h, int do_kill) {
 #endif
 }
 
-GS_API int64_t gs_os_child_wait(int64_t h) { return gs_os_child_finish(h, 0); }
-GS_API int64_t gs_os_child_kill(int64_t h) { return gs_os_child_finish(h, 1); }
+GS_API int64_t gs_os_child_wait(int64_t h) { return gs_os_child_finish(h, 0, 0); }
+GS_API int64_t gs_os_child_kill(int64_t h) { return gs_os_child_finish(h, 1, 0); }
+GS_API int64_t gs_os_child_kill_tree(int64_t h) { return gs_os_child_finish(h, 1, 1); }
+
+/* Cross-OS Win32 process peak RSS (KiB) & CPU ticks (10ms) parity (`CP-158`). */
+GS_API int64_t gs_os_proc_peak_rss_kib(int64_t target_pid) {
+    if (target_pid <= 0) return 0;
+#ifdef _WIN32
+    typedef struct {
+        DWORD  cb;
+        DWORD  PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    } gs_win_pmc;
+    typedef BOOL (WINAPI *gs_gpmi_fn)(HANDLE, gs_win_pmc *, DWORD);
+    static void * volatile fn_p = NULL;
+    static volatile LONG resolved = 0;
+    if (InterlockedCompareExchange(&resolved, 0, 0) == 0) {
+        void *p = NULL;
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) p = (void *)GetProcAddress(k32, "K32GetProcessMemoryInfo");
+        if (!p) {
+            HMODULE psapi = LoadLibraryW(L"psapi.dll");
+            if (psapi) p = (void *)GetProcAddress(psapi, "GetProcessMemoryInfo");
+        }
+        InterlockedExchangePointer(&fn_p, p);
+        InterlockedExchange(&resolved, 1);
+    }
+    gs_gpmi_fn fn = (gs_gpmi_fn)InterlockedCompareExchangePointer(&fn_p, NULL, NULL);
+    if (!fn) return 0;
+    int self = ((DWORD)target_pid == GetCurrentProcessId());
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
+    HANDLE hp = self ? GetCurrentProcess()
+                     : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)target_pid);
+    if (!hp) return 0;
+    gs_win_pmc pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = (DWORD)sizeof(pmc);
+    int64_t kib = 0;
+    if (fn(hp, &pmc, (DWORD)sizeof(pmc))) kib = (int64_t)(pmc.PeakWorkingSetSize / 1024u);
+    if (!self) CloseHandle(hp);
+    return kib;
+#elif defined(__APPLE__)
+    if ((pid_t)target_pid == getpid()) {
+        struct rusage ru;
+        if (getrusage(RUSAGE_SELF, &ru) == 0) return (int64_t)(ru.ru_maxrss / 1024);
+    }
+    return 0;
+#else
+    return -1; /* Linux uses /proc/<pid>/status in stdlib/prof.goose */
+#endif
+}
+
+GS_API uint8_t gs_os_proc_cpu_ticks(int64_t target_pid, int64_t *utime_out, int64_t *stime_out) {
+    if (utime_out) *utime_out = 0;
+    if (stime_out) *stime_out = 0;
+    if (target_pid <= 0) return 0;
+#ifdef _WIN32
+    int self = ((DWORD)target_pid == GetCurrentProcessId());
+    HANDLE hp = self ? GetCurrentProcess()
+                     : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)target_pid);
+    if (!hp) return 0;
+    FILETIME ft_c, ft_e, ft_k, ft_u;
+    BOOL ok = GetProcessTimes(hp, &ft_c, &ft_e, &ft_k, &ft_u);
+    if (!self) CloseHandle(hp);
+    if (!ok) return 0;
+    uint64_t k100 = ((uint64_t)ft_k.dwHighDateTime << 32) | (uint64_t)ft_k.dwLowDateTime;
+    uint64_t u100 = ((uint64_t)ft_u.dwHighDateTime << 32) | (uint64_t)ft_u.dwLowDateTime;
+    if (utime_out) *utime_out = (int64_t)(u100 / 100000ULL); /* 10ms ticks matching Linux CLK_TCK=100 */
+    if (stime_out) *stime_out = (int64_t)(k100 / 100000ULL);
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 GS_API void gs_os_write_stdout(sl_u8 s) {
     if (s.len > 0) fwrite(s.data, 1, (size_t)s.len, stdout);
@@ -4283,6 +4680,41 @@ static size_t gs_huge_cached_pg(void) {
 }
 #endif
 
+GS_API int64_t gs_os_numa_node(void) {
+#if defined(__linux__) && !defined(__TINYC__) && defined(SYS_getcpu)
+    unsigned cpu = 0, node = 0;
+    if (syscall(SYS_getcpu, &cpu, &node, NULL) == 0) return (int64_t)node;
+    return 0;
+#elif defined(_WIN32) && !defined(__TINYC__)
+    typedef struct { WORD Group; BYTE Number; BYTE Reserved; } gs_win_pn;
+    typedef VOID (WINAPI *gs_gcpn_fn)(gs_win_pn *);
+    typedef BOOL (WINAPI *gs_gnpn_fn)(gs_win_pn *, USHORT *);
+    static void * volatile f_cpu_p = NULL;
+    static void * volatile f_node_p = NULL;
+    static volatile LONG inited = 0;
+    if (InterlockedCompareExchange(&inited, 0, 0) == 0) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) {
+            InterlockedExchangePointer(&f_cpu_p, (void *)GetProcAddress(k32, "GetCurrentProcessorNumberEx"));
+            InterlockedExchangePointer(&f_node_p, (void *)GetProcAddress(k32, "GetNumaProcessorNodeEx"));
+        }
+        InterlockedExchange(&inited, 1);
+    }
+    gs_gcpn_fn f_cpu = (gs_gcpn_fn)InterlockedCompareExchangePointer(&f_cpu_p, NULL, NULL);
+    gs_gnpn_fn f_node = (gs_gnpn_fn)InterlockedCompareExchangePointer(&f_node_p, NULL, NULL);
+    if (f_cpu && f_node) {
+        gs_win_pn pn;
+        USHORT node = 0;
+        memset(&pn, 0, sizeof(pn));
+        f_cpu(&pn);
+        if (f_node(&pn, &node)) return (int64_t)node;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
 GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
     if (bytes <= 0 || bytes > ((int64_t)1 << 40)) return 0;
     if (bytes < GS_HUGE_SLAB_THRESHOLD) {
@@ -4329,6 +4761,42 @@ GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
     size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
     void *p = calloc(1, sz);
     return (uint64_t)(uintptr_t)p;
+#endif
+}
+
+GS_API uint64_t gs_os_alloc_huge_numa(int64_t bytes, int64_t node) {
+    if (bytes <= 0 || bytes > ((int64_t)1 << 40)) return 0;
+    if (node < 0 || bytes < GS_HUGE_SLAB_THRESHOLD) return gs_os_alloc_huge(bytes);
+#if defined(__linux__) && !defined(__TINYC__) && defined(SYS_mbind)
+    uint64_t ptr = gs_os_alloc_huge(bytes);
+    if (!ptr) return 0;
+    if ((uint64_t)node < (uint64_t)(sizeof(unsigned long) * 8u)) {
+        size_t pg = gs_huge_cached_pg();
+        size_t sz = ((size_t)bytes + (pg - 1u)) & ~(pg - 1u);
+        unsigned long mask = 1UL << (unsigned)node;
+        /* MPOL_PREFERRED = 1; best-effort NUMA locality hint (zero failure on single-node/container). */
+        (void)syscall(SYS_mbind, (void *)(uintptr_t)ptr, sz, 1, &mask, (unsigned long)(node + 2), 0UL);
+    }
+    return ptr;
+#elif defined(_WIN32) && !defined(__TINYC__)
+    typedef LPVOID (WINAPI *gs_va_numa_fn)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD, DWORD);
+    static void * volatile f_numa_p = NULL;
+    static volatile LONG inited = 0;
+    if (InterlockedCompareExchange(&inited, 0, 0) == 0) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) InterlockedExchangePointer(&f_numa_p, (void *)GetProcAddress(k32, "VirtualAllocExNuma"));
+        InterlockedExchange(&inited, 1);
+    }
+    gs_va_numa_fn f_numa = (gs_va_numa_fn)InterlockedCompareExchangePointer(&f_numa_p, NULL, NULL);
+    if (f_numa && node <= 0xFFFF) {
+        if ((uint64_t)bytes > (uint64_t)(SIZE_MAX - 4095u)) return 0;
+        size_t sz = ((size_t)bytes + 4095u) & ~(size_t)4095u;
+        void *p = f_numa(GetCurrentProcess(), NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, (DWORD)node);
+        if (p) return (uint64_t)(uintptr_t)p;
+    }
+    return gs_os_alloc_huge(bytes);
+#else
+    return gs_os_alloc_huge(bytes);
 #endif
 }
 

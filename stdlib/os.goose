@@ -104,11 +104,17 @@ extern fn mmap_close_raw(base: u64, len: i64) = "gs_os_mmap_close";
 extern fn mmap_read_raw(base: u64, size: i64, off: i64, max: i64, out: u8[>..]&) -> i64 = "gs_os_mmap_read";
 
 extern fn spawn_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:]) -> i64 = "gs_os_spawn";
+extern fn spawn_ex_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], capture_stderr: bool) -> i64 = "gs_os_spawn_ex";
 extern fn child_write_raw(h: i64, data: const u8[:]) -> i64 = "gs_os_child_write";
 extern fn child_close_stdin_raw(h: i64) = "gs_os_child_close_stdin";
 extern fn child_read_line_raw(h: i64, out: u8[>..]&) -> bool = "gs_os_child_read_line";
+extern fn child_read_line_timeout_raw(h: i64, out: u8[>..]&, timeout_ms: i64) -> i64 = "gs_os_child_read_line_timeout";
+extern fn child_read_stderr_raw(h: i64, out: u8[>..]&) -> i64 = "gs_os_child_read_stderr";
 extern fn child_wait_raw(h: i64) -> i64 = "gs_os_child_wait";
 extern fn child_kill_raw(h: i64) -> i64 = "gs_os_child_kill";
+extern fn child_kill_tree_raw(h: i64) -> i64 = "gs_os_child_kill_tree";
+extern fn proc_peak_rss_kib_raw(target_pid: i64) -> i64 = "gs_os_proc_peak_rss_kib";
+extern fn proc_cpu_ticks_raw(target_pid: i64, utime_out: i64&, stime_out: i64&) -> bool = "gs_os_proc_cpu_ticks";
 
 struct File {
     sealed handle: i64,
@@ -142,7 +148,9 @@ trusted fn munmap(m: linear Mmap) { mmap_close_raw(m.base, m.size); }
 
 // Mechanical Sympathy Tier A-Tooling (Stage 34B): core pinning and THP/huge-page buffers.
 extern fn pin_thread(core_id: i64) -> bool = "gs_os_pin_thread";
+extern fn numa_node() -> i64 = "gs_os_numa_node";
 extern fn alloc_huge_raw(bytes: i64) -> u64 = "gs_os_alloc_huge";
+extern fn alloc_huge_numa_raw(bytes: i64, node: i64) -> u64 = "gs_os_alloc_huge_numa";
 extern fn free_huge_raw(ptr: u64, bytes: i64) = "gs_os_free_huge";
 extern fn huge_write_raw(ptr: u64, cap: i64, off: i64, src: const u8[:]) -> bool = "gs_os_huge_write";
 extern fn huge_read_raw(ptr: u64, cap: i64, off: i64, dst: u8[:]) -> bool = "gs_os_huge_read";
@@ -154,6 +162,10 @@ struct HugeBuf {
 // On failure (`ok == false`), still pass the returned `linear HugeBuf` to `free_huge` (safe no-op).
 trusted fn alloc_huge(bytes: i64) -> linear HugeBuf, bool {
     let b = alloc_huge_raw(bytes);
+    return HugeBuf { base: b, size: if b != 0 { bytes } else { 0 } }, b != 0;
+}
+trusted fn alloc_huge_numa(bytes: i64, node: i64) -> linear HugeBuf, bool {
+    let b = alloc_huge_numa_raw(bytes, node);
     return HugeBuf { base: b, size: if b != 0 { bytes } else { 0 } }, b != 0;
 }
 trusted fn huge_len(h: const HugeBuf&) -> i64 { h.size }
@@ -425,6 +437,9 @@ trusted fn shared_read_bytes<T>(s: const SharedPage<T>&, byte_off: i64, dst: u8[
 // optional timeout_ms (> 0). Appends stdout/stderr; returns exit code (>= 0), -1 spawn error, -2 timeout.
 extern fn exec_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:],
                    timeout_ms: i64, out_stdout: u8[>..]&, out_stderr: u8[>..]&) -> i64 = "gs_os_exec";
+extern fn exec_stdin_raw(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:],
+                         stdin_buf: const u8[:], timeout_ms: i64,
+                         out_stdout: u8[>..]&, out_stderr: u8[>..]&) -> i64 = "gs_os_exec_stdin";
 
 // Standard streams.
 extern fn read_line(out: u8[>..]&) -> bool = "gs_os_read_line";  // one line of stdin, no newline; false at end

@@ -66,8 +66,10 @@ fn is_finite(x: f32) -> bool { x - x == 0.0 }
 // x - floor(x), as GLSL's fract: in [0, 1) for a negative x as well
 // (fract(-0.25) is 0.75), though a tiny negative x rounds up to 1.0. NaN
 // for an infinity or a NaN.
-fn fract(x: f64) -> f64 { x - floor(x) }
-fn fract(x: f32) -> f32 { x - floor(x) }
+pure fn fract(x: f64) -> f64 { x - floor(x) }
+pure fn fract(x: f32) -> f32 { x - floor(x) }
+pure fn rsqrt(x: f64) -> f64 { 1.0 / sqrt(x) }
+pure fn rsqrt(x: f32) -> f32 { 1.0 / sqrt(x) }
 
 // The fraction of the way from a to b that v is, the inverse of std's lerp:
 // 0 at a, 1 at b, and past them outside [a, b]. Not clamped; NaN or an

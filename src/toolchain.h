@@ -25,6 +25,12 @@ inline string GooseHome() {
         #endif
         home = cat(profile && *profile ? profile : ".", "/.goose");
     }
+    std::error_code ec;
+    auto p = filesystem::path(home);
+    if (p.is_relative()) {
+        auto abs = filesystem::absolute(p, ec);
+        if (!ec) home = abs.lexically_normal().string();
+    }
     for (auto &c : home) if (c == '\\') c = '/';
     while (home.size() > 1 && home.back() == '/') home.pop_back();
     return home;

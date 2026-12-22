@@ -163,8 +163,70 @@ struct ParCheck {
     // that a pool thread may not. Memoized per specialization; a cycle is judged
     // as it is entered, so the answer for its other members is the one found.
     unordered_map<FnSpec *, string> effects;
+    unordered_map<FnSpec *, vector<int>> param_writes; // GI-13: param indices written via slice/ref
     set<FnSpec *> entered;
     bool cycle_hit = false;
+
+    // True only when a type holds no internal references/slices anywhere (flat value storage).
+    static bool PureLocalValue(TypeExpr *t) {
+        if (!t || !Fixed(t) || HoldsRefs(t)) return false;
+        if (t->kind == TY_ARRAY) return PureLocalValue(t->arr->sub);
+        return true;
+    }
+
+    // Peel only pure value projections (never across ref/slice fields or ref-holding containers).
+    static Node *PeelLocalBase(Node *n) {
+        while (n) {
+            if (auto ix = Is<Index>(n)) {
+                if (!ix->obj || !PureLocalValue(ix->obj->exprtype)) return nullptr;
+                n = ix->obj;
+                continue;
+            }
+            if (auto d = Is<Dot>(n)) {
+                if (!d->obj || !PureLocalValue(d->obj->exprtype)) return nullptr;
+                n = d->obj;
+                continue;
+            }
+            if (auto sl = Is<SliceExpr>(n)) {
+                if (!sl->obj || !sl->obj->exprtype || sl->obj->exprtype->kind != TY_ARRAY ||
+                    !PureLocalValue(sl->obj->exprtype))
+                    return nullptr;
+                n = sl->obj;
+                continue;
+            }
+            break;
+        }
+        return (n && PureLocalValue(n->exprtype)) ? n : nullptr;
+    }
+
+    static Node *PeelParamBase(Node *n) {
+        while (n) {
+            if (auto ix = Is<Index>(n)) { n = ix->obj; continue; }
+            if (auto d = Is<Dot>(n)) { n = d->obj; continue; }
+            if (auto sl = Is<SliceExpr>(n)) { n = sl->obj; continue; }
+            break;
+        }
+        return n;
+    }
+
+    int ParamIndexOf(FnSpec *fn, Node *lv) {
+        Node *base = PeelParamBase(lv);
+        auto id = Is<Ident>(base);
+        if (!id || !id->vdef || !fn) return -1;
+        for (size_t i = 0; i < fn->params.size(); i++) {
+            if (fn->params[i] == id->vdef) {
+                auto pt = id->vdef->type;
+                if (pt && (pt->kind == TY_SLICE || pt->kind == TY_REF)) return (int)i;
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    void AddParamWrite(FnSpec *fn, int pi) {
+        auto &pw = param_writes[fn];
+        if (find(pw.begin(), pw.end(), pi) == pw.end()) pw.push_back(pi);
+    }
 
     string Effect(FnSpec *fn) {
         auto it = effects.find(fn);
@@ -173,6 +235,7 @@ struct ParCheck {
         auto prev_cycle = cycle_hit;
         cycle_hit = false;
         entered.insert(fn);
+        param_writes[fn].clear();
         string r;
         if (fn->sf->isextern) {
             if (!fn->sf->ispure) r = cat("it calls the C function ", fn->sf->name, ", which is not declared pure");
@@ -186,17 +249,28 @@ struct ParCheck {
         entered.erase(fn);
         bool tainted = cycle_hit;
         cycle_hit = prev_cycle || tainted;
+        if (tainted) {
+            // Conservatively mark every slice/ref param of a recursive cycle member as written
+            // so swapped recursive args (e.g. f(b, a)) can never silently write a shared slice.
+            for (size_t i = 0; i < fn->params.size(); i++) {
+                auto pt = fn->params[i] ? fn->params[i]->type : nullptr;
+                if (pt && (pt->kind == TY_SLICE || pt->kind == TY_REF)) AddParamWrite(fn, (int)i);
+            }
+        }
         if (!r.empty() || !tainted) effects[fn] = r;
         return r;
     }
 
     // One node of the body of fn, where fn is a function the par body calls
-    // (not the par body itself): stores only to fn's own locals, calls only
-    // what has no effect.
+    // (not the par body itself): stores only to fn's own locals or slice/ref
+    // parameters (which the par caller must bind to iteration-local storage, GI-13).
     void Scan(FnSpec *fn, Node *n, string &r, const function<void(Node *)> &walk) {
         auto store = [&](Node *lv, Line at) {
             auto p = Classify(fn, lv, false);
-            if (p.kind != LOCAL) r = cat("line ", at.line, " stores to a place that is not its own");
+            if (p.kind == LOCAL) return;
+            int pi = ParamIndexOf(fn, lv);
+            if (pi >= 0) { AddParamWrite(fn, pi); return; }
+            r = cat("line ", at.line, " stores to a place that is not its own");
         };
         if (auto a = Is<Assign>(n)) {
             if (a->op == T_DOTASSIGN) r = cat("line ", n->line.line, " rebinds a reference");
@@ -211,14 +285,16 @@ struct ParCheck {
                     r = cat("line ", n->line.line, " makes a growable local");
         }
         if (auto c = Is<Call>(n)) {
-            auto e = CallEffect(c);
+            auto e = CallEffectIn(fn, c, false);
             if (!e.empty()) r = e;
         }
         if (r.empty()) RunChildren(n, walk);
     }
 
     // The effect of a call node: empty where a pool thread may make it.
-    string CallEffect(Call *c) {
+    string CallEffect(Call *c) { return CallEffectIn(sp, c, true); }
+
+    string CallEffectIn(FnSpec *caller, Call *c, bool in_loop) {
         if (c->builtin >= 0) {
             switch (c->builtin) {
                 case B_ASSERT: case B_ABORT: case B_LEN: case B_CAP: case B_DEFAULT: case B_TUPLE_CTOR: case B_COPY:
@@ -231,14 +307,37 @@ struct ParCheck {
                                ", which has effects of its own");
             }
         }
+        auto check_callee = [&](FnSpec *callee) -> string {
+            if (callee->sf->ispar) return "it starts a par for inside a par for";
+            auto e = Effect(callee);
+            if (!e.empty()) return cat("it calls ", callee->sf->name, ", but ", e);
+            auto pwi = param_writes.find(callee);
+            if (pwi != param_writes.end()) {
+                for (int pi : pwi->second) {
+                    if (pi < 0 || (size_t)pi >= c->args.size())
+                        return cat("it calls ", callee->sf->name, ", which writes through a missing parameter");
+                    Node *arg_base = PeelLocalBase(c->args[pi]);
+                    if (arg_base) {
+                        auto p = Classify(caller, arg_base, in_loop);
+                        if (p.kind == LOCAL) continue;
+                    }
+                    if (!in_loop) {
+                        int cpi = ParamIndexOf(caller, c->args[pi]);
+                        if (cpi >= 0) { AddParamWrite(caller, cpi); continue; }
+                    }
+                    return cat("it calls ", callee->sf->name,
+                               ", which writes through a parameter that is not iteration-local");
+                }
+            }
+            return "";
+        };
         if (c->spec) {
-            if (c->spec->sf->ispar) return "it starts a par for inside a par for";
-            auto e = Effect(c->spec);
-            if (!e.empty()) return cat("it calls ", c->spec->sf->name, ", but ", e);
+            auto e = check_callee(c->spec);
+            if (!e.empty()) return e;
         }
         for (auto s : c->dispatch) {
-            auto e = Effect(s);
-            if (!e.empty()) return cat("it calls ", s->sf->name, ", but ", e);
+            auto e = check_callee(s);
+            if (!e.empty()) return e;
         }
         if (!c->spec && c->dispatch.empty() && !c->fvbody)
             return "it calls a function it cannot see";
@@ -456,6 +555,14 @@ struct ParCheck {
 
     static bool IsGpuAtomicIntrinsic(const Call *c) {
         return c && c->spec && Ast::IsGpuAtomic(c->spec->sf);
+    }
+
+    static bool IsGpuMath(const SFunction *sf) {
+        if (!sf || (sf->ns != "math" && sf->ns != "std" && !sf->ns.empty())) return false;
+        const auto &nm = sf->name;
+        return nm == "sqrt" || nm == "rsqrt" || nm == "mul_add" || nm == "sin" || nm == "cos" ||
+               nm == "exp" || nm == "exp2" || nm == "log2" || nm == "floor" || nm == "ceil" ||
+               nm == "fract" || nm == "abs" || nm == "min" || nm == "max" || nm == "clamp";
     }
 
     static bool IsGpuScalar(const TypeExpr *t) {
@@ -752,7 +859,7 @@ struct ParCheck {
                         Error(cl->line, cat("#gpu::kernel helper `", h->sf->qname, "` cannot call GPU intrinsic `", cl->spec->sf->qname, "` (pass coordinates as parameters)"));
                         return;
                     }
-                    if (cl->spec->sf->ns == "math") { /* allowed intrinsic */ }
+                    if (IsGpuMath(cl->spec->sf)) { /* allowed hardware GPU SFU intrinsic (GI-01/GI-08) */ }
                     else if (cl->spec->sf->isextern) {
                         Error(cl->line, cat("#gpu::kernel helper `", h->sf->qname, "` cannot call extern `", cl->spec->sf->qname, "`"));
                         return;
@@ -831,7 +938,7 @@ struct ParCheck {
                     Error(n->line, cat("#gpu::kernel `", fn->sf->qname, "` cannot be recursive"));
                     return;
                 }
-                if (c->spec->sf->ns == "gpu" || c->spec->sf->ns == "math") {
+                if (c->spec->sf->ns == "gpu" || IsGpuMath(c->spec->sf)) {
                     if (IsGpuIntrinsic(c, "workgroup_barrier")) uses_barrier = true;
                     if (IsGpuIntrinsic(c, "tid_x") || IsGpuIntrinsic(c, "tid_y") ||
                         IsGpuIntrinsic(c, "bid_x") || IsGpuIntrinsic(c, "bid_y") ||

@@ -34,6 +34,9 @@ static int64_t gs_os_threads(void) { return 1; }
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#ifndef __TINYC__
+#include <sys/eventfd.h>
+#endif
 #endif
 /* The CPUs the process may run on, which taskset or a cgroup cpuset can make
    fewer than the machine has. Linux asks the system call itself: glibc
@@ -194,6 +197,21 @@ static inline uint32_t gs_at_load32_sc(const volatile uint32_t *p) { return __at
 static inline void gs_at_store32(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline void gs_at_store32_sc(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 static inline uint32_t gs_at_fadd32u_sc(volatile uint32_t *p, uint32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST); }
+static inline uint64_t gs_at_load64u(const volatile uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void gs_at_store64u(volatile uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline int gs_at_cas64u(volatile uint64_t *p, uint64_t *exp, uint64_t des) {
+    return __atomic_compare_exchange_n(p, exp, des, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline uint64_t gs_at_fadd64u(volatile uint64_t *p, uint64_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+static inline int64_t gs_at_load64_sc(const volatile int64_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static inline int64_t gs_at_fadd64_sc(volatile int64_t *p, int64_t d) { return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST); }
+static inline int gs_at_cas64s(volatile int64_t *p, int64_t *exp, int64_t des) {
+    return __atomic_compare_exchange_n(p, exp, des, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline void *gs_at_xchg_ptr(void * volatile *p, void *v) { return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL); }
+static inline void *gs_at_load_ptr(void * const volatile *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void gs_at_store_ptr(void * volatile *p, void *v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline void gs_at_fence_sc(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 #elif defined(_MSC_VER) && !defined(__TINYC__)
 #define GS_PAR_ATOMIC 1
 static inline int64_t gs_at_load64(const volatile int64_t *p) {
@@ -244,6 +262,33 @@ static inline void gs_at_store32_sc(volatile uint32_t *p, uint32_t v) { Interloc
 static inline uint32_t gs_at_fadd32u_sc(volatile uint32_t *p, uint32_t d) {
     return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)d);
 }
+static inline uint64_t gs_at_load64u(const volatile uint64_t *p) { return (uint64_t)gs_at_load64((const volatile int64_t *)p); }
+static inline void gs_at_store64u(volatile uint64_t *p, uint64_t v) { InterlockedExchange64((volatile LONG64 *)p, (LONG64)v); }
+static inline int gs_at_cas64u(volatile uint64_t *p, uint64_t *exp, uint64_t des) {
+    uint64_t e = *exp;
+    uint64_t prev = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, (LONG64)des, (LONG64)e);
+    if (prev == e) return 1;
+    *exp = prev;
+    return 0;
+}
+static inline uint64_t gs_at_fadd64u(volatile uint64_t *p, uint64_t d) { return (uint64_t)InterlockedExchangeAdd64((volatile LONG64 *)p, (LONG64)d); }
+static inline int64_t gs_at_load64_sc(const volatile int64_t *p) { return InterlockedOr64((volatile LONG64 *)p, 0); }
+static inline int64_t gs_at_fadd64_sc(volatile int64_t *p, int64_t d) { return InterlockedExchangeAdd64((volatile LONG64 *)p, d); }
+static inline int gs_at_cas64s(volatile int64_t *p, int64_t *exp, int64_t des) {
+    int64_t e = *exp;
+    int64_t prev = InterlockedCompareExchange64((volatile LONG64 *)p, des, e);
+    if (prev == e) return 1;
+    *exp = prev;
+    return 0;
+}
+static inline void *gs_at_xchg_ptr(void * volatile *p, void *v) { return InterlockedExchangePointer(p, v); }
+#ifdef _WIN64
+static inline void *gs_at_load_ptr(void * const volatile *p) { return (void *)(uintptr_t)gs_at_load64((const volatile int64_t *)(const void *)p); }
+#else
+static inline void *gs_at_load_ptr(void * const volatile *p) { return (void *)(uintptr_t)gs_at_load32((const volatile uint32_t *)(const void *)p); }
+#endif
+static inline void gs_at_store_ptr(void * volatile *p, void *v) { InterlockedExchangePointer(p, v); }
+static inline void gs_at_fence_sc(void) { MemoryBarrier(); }
 #else
 #define GS_PAR_ATOMIC 0
 #endif
@@ -266,27 +311,59 @@ typedef struct gs_thread {
     void (*entry)(uint8_t *args);
     uint8_t *args;
     int contained;
+    int mbox_inline;        /* 1 when mbox points into never-freed gs_mbox_slots[] (`CP-139`) */
     struct gs_mbox *mbox;   /* this worker's mailbox, made by gs_thread_start */
     struct gs_thread *hnext;   /* the chain of its id's bucket in gs_thash */
 } gs_thread;
 
-/* Mailboxes (docs/design/addressed_queues.md). The registry is a hash table
-   of the active workers by id (gs_thash, chained through hnext), from
-   gs_thread_start to the worker's exit, under gs_threads_mutex, which every
-   delivery holds, so a mailbox a sender found cannot be freed under it. It
-   allocates nothing: ids are never reused, so an array by id would only grow.
-   Shortcut: one registry lock for all senders; upgrade to a reader-writer
-   lock if senders contend. */
-typedef struct gs_mbox {
+/* Mailboxes (docs/design/addressed_queues.md & docs/design/addressed_queues_mpsc.tla).
+   Under GS_PAR_ATOMIC (`CP-139`), active workers claim a never-freed 128B-padded slot
+   in `gs_mbox_slots[GS_THASH]` guarded by `pin_state` (bit 63 = OPEN, bits 0..62 =
+   active sender pins) and receive via a lock-free Vyukov MPSC queue + consumer-private
+   tag demux + 2-phase Dekker wakeup, eliminating `gs_threads_mutex` serialization on
+   `gs_mput`. Hash-bucket collisions (`id % GS_THASH`) fall back to heap mailboxes. */
+#define GS_MBOX_OPEN ((uint64_t)1u << 63)
+#define GS_MBOX_TAG_BUCKETS 16
+typedef struct {
+    const void *tag;
     gs_qnode *head, *tail;
-    int64_t count;
-    gs_mutex mutex;
-    gs_cond cond;
-    int wake_r, wake_w;   /* the doorbell pipe of mail_fd(), -1 until asked for */
-    char pad_line[16];    /* pad Win64 48B struct to 64B cache line (`CP-136`) */
-} gs_mbox;
+} gs_mbox_tagq;
+
+typedef GS_ALIGN_PRE(64) struct gs_mbox {
+    #if GS_PAR_ATOMIC
+        /* Producer-hot cache line (64B-aligned to prevent false sharing across slots). */
+        volatile uint64_t pin_state;
+        volatile uint64_t owner_tag;  /* 0 = closed/free, 1 = main (-1), id + 2 = worker id */
+        gs_qnode * volatile tail;     /* Vyukov MPSC atomic tail */
+        volatile int64_t count;       /* exact bounded count (CAS < limit on push, dec on take) */
+        volatile uint32_t sleeping;   /* 2-phase Dekker consumer sleep flag */
+        volatile int32_t wake_active; /* 1 once mail_fd() created a wake fd */
+        char pad_prod[24];
+        /* Consumer-private cache line. */
+        gs_qnode stub;
+        gs_qnode *head;
+        gs_mbox_tagq priv_tags[GS_MBOX_TAG_BUCKETS];
+        int priv_ntags;
+        gs_qnode *priv_head, *priv_tail;
+        int sync_inited;
+        int wake_r, wake_w;           /* eventfd (wake_r == wake_w on Linux) or pipe */
+        gs_mutex mutex;
+        gs_cond cond;
+    #else
+        gs_qnode *head, *tail;
+        int64_t count;
+        gs_mutex mutex;
+        gs_cond cond;
+        int wake_r, wake_w;
+        char pad_line[16];
+    #endif
+} GS_ALIGN_POST(64) gs_mbox;
 #define GS_THASH 4096
 static gs_thread *gs_thash[GS_THASH];
+#if GS_PAR_ATOMIC
+static gs_mbox gs_mbox_slots[GS_THASH];
+static volatile int64_t gs_mbox_overflow_cnt;
+#endif
 static gs_mbox gs_main_mbox_v;
 static int gs_main_mbox_ready;
 static GS_TLS gs_mbox *gs_mine;
@@ -297,6 +374,10 @@ static gs_mutex gs_threads_mutex = GS_MUTEX_INIT;
 static gs_cond gs_threads_done = GS_COND_INIT;
 static gs_mbox *gs_mbox_new(void);
 static void gs_mbox_free(gs_mbox *m);
+#if GS_PAR_ATOMIC
+static void gs_mbox_open_slot(gs_mbox *m, int64_t owner_id);
+static void gs_mbox_close_inline(gs_mbox *m);
+#endif
 
 /* The contained workers that aborted, from which thread_wait answers: a bit
    for each one's id, and the messages of their aborts (gs_fail) that no
@@ -372,17 +453,27 @@ static void *gs_thread_main(void *p)
     gs_release_regions();
 
     /* Publish completion only after all Goose storage has been released.
-       No waiter retains a pointer to this record. The detached native thread
-       releases its own final OS stack/TLS state on returning below. */
+       No waiter retains a pointer to this record. Close inline mailbox first
+       (pin-safe, never takes gs_threads_mutex) so no sender races with teardown. */
+    #if GS_PAR_ATOMIC
+        if (t->mbox_inline) gs_mbox_close_inline(t->mbox);
+    #endif
     gs_mutex_lock(&gs_threads_mutex);
     gs_thread **slot = &gs_threads;
     while (*slot != t) slot = &(*slot)->next;
     *slot = t->next;
     if (aborted) gs_aborted_add(t->id, contain.msg, contain.len);
     gs_mbox *mbox = t->mbox;
+    int is_inline = t->mbox_inline;
     for (gs_thread **h = &gs_thash[t->id % GS_THASH]; *h; h = &(*h)->hnext)   /* no sender can reach it from here on */
         if (*h == t) { *h = t->hnext; break; }
-    gs_mbox_free(mbox);   /* before the completion is published, like the rest of its storage */
+    if (!is_inline) {
+        #if GS_PAR_ATOMIC
+            gs_at_fadd64_sc(&gs_mbox_overflow_cnt, -1);
+            gs_mbox_close_inline(mbox);
+        #endif
+        gs_mbox_free(mbox);   /* before the completion is published, like the rest of its storage */
+    }
     free(t);
     gs_cond_broadcast(&gs_threads_done);
     gs_mutex_unlock(&gs_threads_mutex);
@@ -426,7 +517,27 @@ GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *),
     t->id = id;
     t->next = gs_threads;
     gs_threads = t;
-    t->mbox = gs_mbox_new();
+    #if GS_PAR_ATOMIC
+        /* Ensure main's lock-free mailbox is open before any worker can send to -1. */
+        if (!gs_main_mbox_ready) {
+            gs_mbox_open_slot(&gs_main_mbox_v, -1);
+            gs_main_mbox_ready = 1;
+        }
+        gs_mbox *islot = &gs_mbox_slots[(uint64_t)id % GS_THASH];
+        if (gs_at_load64u(&islot->owner_tag) == 0 && gs_at_load64u(&islot->pin_state) == 0) {
+            gs_mbox_open_slot(islot, id);
+            t->mbox = islot;
+            t->mbox_inline = 1;
+        } else {
+            t->mbox = gs_mbox_new();
+            gs_mbox_open_slot(t->mbox, id);
+            t->mbox_inline = 0;
+            gs_at_fadd64_sc(&gs_mbox_overflow_cnt, 1);
+        }
+    #else
+        t->mbox = gs_mbox_new();
+        t->mbox_inline = 0;
+    #endif
     t->hnext = gs_thash[id % GS_THASH];
     gs_thash[id % GS_THASH] = t;
     int failed;
@@ -454,8 +565,14 @@ GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *),
         gs_threads = t->next;
         --gs_numthreads;
         gs_thash[id % GS_THASH] = t->hnext;
+        int is_inline = t->mbox_inline;
+        gs_mbox *mb = t->mbox;
+        #if GS_PAR_ATOMIC
+            if (!is_inline) gs_at_fadd64_sc(&gs_mbox_overflow_cnt, -1);
+            else gs_mbox_close_inline(mb);
+        #endif
         gs_mutex_unlock(&gs_threads_mutex);
-        gs_mbox_free(t->mbox);
+        if (!is_inline) gs_mbox_free(mb);
         free(t->args);
         free(t);
         gs_panic("cannot create thread");
@@ -626,6 +743,8 @@ GS_API gs_qnode *gs_qwait(gs_queue *q, int64_t ms) {
 
 GS_API gs_qnode *gs_qpoll(gs_queue *q) { return gs_qwait(q, 0); }
 
+GS_API void gs_qnode_free(gs_qnode *n) { free(n); }
+
 GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line) {
     if (n <= 0) gs_abort(GS_E_QBOUND, file, line);
     struct gs_qstate *s = *q;
@@ -652,15 +771,11 @@ GS_API void gs_qfree(gs_queue *q) {
 }
 
 /* ---------------------------------------------------------------------------
-   Mailboxes (docs/design/addressed_queues.md): one list per worker, and one
-   for main, of messages of any type; a get takes the oldest message of its
-   type. Shortcut: one list for all types, so a get scans past the messages
-   of other types; upgrade to a list per type if a mailbox gets many. */
+   Mailboxes (docs/design/addressed_queues.md & addressed_queues_mpsc.tla):
+   Lock-free Vyukov MPSC + pin-safe inline slot table (`CP-139`) under
+   GS_PAR_ATOMIC == 1, with TinyCC mutex fallback under GS_PAR_ATOMIC == 0. */
 
-static void gs_mbox_init(gs_mbox *m) {
-    m->head = m->tail = NULL;
-    m->count = 0;
-    m->wake_r = m->wake_w = -1;
+static void gs_mbox_init_sync(gs_mbox *m) {
     gs_mutex_init(&m->mutex);
     #if defined(_WIN32) || defined(__APPLE__)
         gs_cond_init(&m->cond);
@@ -673,36 +788,258 @@ static void gs_mbox_init(gs_mbox *m) {
     #endif
 }
 
+static void gs_mbox_init(gs_mbox *m) {
+    #if GS_PAR_ATOMIC
+        memset(m, 0, sizeof(*m));
+        m->wake_r = m->wake_w = -1;
+        gs_mbox_init_sync(m);
+        m->sync_inited = 1;
+    #else
+        m->head = m->tail = NULL;
+        m->count = 0;
+        m->wake_r = m->wake_w = -1;
+        gs_mbox_init_sync(m);
+    #endif
+}
+
 static gs_mbox *gs_mbox_new(void) {
-    gs_mbox *m = (gs_mbox *)malloc(sizeof(gs_mbox));
-    if (!m) gs_panic("out of memory making a mailbox");
+    void *raw = malloc(sizeof(gs_mbox) + 64 + sizeof(void *));
+    if (!raw) gs_panic("out of memory making a mailbox");
+    uintptr_t p = ((uintptr_t)raw + sizeof(void *) + 63u) & ~(uintptr_t)63u;
+    ((void **)p)[-1] = raw;
+    gs_mbox *m = (gs_mbox *)p;
     gs_mbox_init(m);
     return m;
 }
 
-/* Frees the messages and the doorbell, not the mailbox itself (main's is static). */
-static void gs_mbox_release(gs_mbox *m) {
-    while (m->head) {
-        gs_qnode *n = m->head;
-        m->head = n->next;
+#if GS_PAR_ATOMIC
+static void gs_mbox_open_slot(gs_mbox *m, int64_t owner_id) {
+    if (!m->sync_inited) {
+        gs_mbox_init_sync(m);
+        m->sync_inited = 1;
+    }
+    m->stub.next = NULL;
+    m->stub.size = 0;
+    m->stub.tag = NULL;
+    m->head = &m->stub;
+    m->tail = &m->stub;
+    m->priv_ntags = 0;
+    m->priv_head = m->priv_tail = NULL;
+    m->count = 0;
+    m->sleeping = 0;
+    m->wake_r = m->wake_w = -1;
+    m->wake_active = 0;
+    gs_at_store64u(&m->owner_tag, (uint64_t)(owner_id + 2));
+    gs_at_store64u(&m->pin_state, GS_MBOX_OPEN);
+}
+
+static void gs_mbox_drain_nodes(gs_mbox *m) {
+    for (int i = 0; i < m->priv_ntags; i++) {
+        gs_qnode *p = m->priv_tags[i].head;
+        while (p) {
+            gs_qnode *nxt = p->next;
+            free(p);
+            p = nxt;
+        }
+        m->priv_tags[i].tag = NULL;
+        m->priv_tags[i].head = m->priv_tags[i].tail = NULL;
+    }
+    m->priv_ntags = 0;
+    while (m->priv_head) {
+        gs_qnode *n = m->priv_head;
+        m->priv_head = n->next;
         free(n);
     }
+    m->priv_tail = NULL;
+    gs_qnode *cur = m->head;
+    while (cur) {
+        gs_qnode *nxt = cur->next;
+        if (cur != &m->stub) free(cur);
+        cur = nxt;
+    }
+    m->head = &m->stub;
+    m->tail = &m->stub;
+    m->stub.next = NULL;
+    m->count = 0;
+    m->sleeping = 0;
     #ifndef _WIN32
-        if (m->wake_r >= 0) { close(m->wake_r); close(m->wake_w); }
-        pthread_mutex_destroy(&m->mutex);
-        pthread_cond_destroy(&m->cond);
+        if (m->wake_r >= 0) {
+            int rfd = m->wake_r, wfd = m->wake_w;
+            close(rfd);
+            if (wfd >= 0 && wfd != rfd) close(wfd);
+        }
+    #endif
+    m->wake_r = m->wake_w = -1;
+    m->wake_active = 0;
+}
+
+static void gs_mbox_close_inline(gs_mbox *m) {
+    uint64_t st = gs_at_load64u(&m->pin_state);
+    while (st & GS_MBOX_OPEN) {
+        if (gs_at_cas64u(&m->pin_state, &st, st & ~GS_MBOX_OPEN)) break;
+    }
+    while ((gs_at_load64u(&m->pin_state) & ~GS_MBOX_OPEN) != 0) gs_cpu_pause();
+    gs_mbox_drain_nodes(m);
+    gs_at_store64u(&m->owner_tag, 0);
+}
+
+static int gs_mbox_try_pin(gs_mbox *m, uint64_t want_tag) {
+    uint64_t st = gs_at_load64u(&m->pin_state);
+    for (;;) {
+        if (!(st & GS_MBOX_OPEN)) return 0;
+        if (gs_at_cas64u(&m->pin_state, &st, st + 1)) break;
+    }
+    if (gs_at_load64u(&m->owner_tag) == want_tag) return 1;
+    gs_at_fadd64u(&m->pin_state, (uint64_t)-1);
+    return -1;
+}
+
+static inline void gs_mbox_unpin(gs_mbox *m) {
+    gs_at_fadd64u(&m->pin_state, (uint64_t)-1);
+}
+
+static void gs_mbox_ring_wake(gs_mbox *m) {
+    #ifndef _WIN32
+        if (gs_at_load32s(&m->wake_active)) {
+            int wfd = m->wake_w;
+            if (wfd >= 0) {
+                #if defined(__linux__) && !defined(__TINYC__)
+                    uint64_t one = 1;
+                    ssize_t w = write(wfd, &one, sizeof(one));
+                    (void)w;
+                #else
+                    char b = 1;
+                    ssize_t w = write(wfd, &b, 1);
+                    (void)w;
+                #endif
+            }
+        }
+    #else
+        (void)m;
+    #endif
+}
+
+static void gs_mbox_drain_wake(gs_mbox *m) {
+    #ifndef _WIN32
+        if (gs_at_load32s(&m->wake_active) && m->wake_r >= 0) {
+            #if defined(__linux__) && !defined(__TINYC__)
+                uint64_t val = 0;
+                ssize_t r = read(m->wake_r, &val, sizeof(val));
+                (void)r;
+                /* Re-arm if a concurrent producer incremented count while we drained. */
+                if (gs_at_load64_sc(&m->count) > 0) {
+                    uint64_t one = 1;
+                    ssize_t w = write(m->wake_w, &one, sizeof(one));
+                    (void)w;
+                }
+            #else
+                char b[16];
+                while (read(m->wake_r, b, sizeof b) > 0) {}
+                if (gs_at_load64_sc(&m->count) > 0) {
+                    char one = 1;
+                    ssize_t w = write(m->wake_w, &one, 1);
+                    (void)w;
+                }
+            #endif
+        }
+    #else
+        (void)m;
+    #endif
+}
+
+/* Lock-free Vyukov MPSC push into an already-pinned mailbox. */
+static int gs_mbox_deliver_pinned(gs_mbox *m, gs_qnode *n, int64_t limit) {
+    int64_t c = gs_at_load64(&m->count);
+    for (;;) {
+        if (c >= limit) return 0;
+        if (gs_at_cas64s(&m->count, &c, c + 1)) break;
+    }
+    n->next = NULL;
+    gs_qnode *prev = (gs_qnode *)gs_at_xchg_ptr((void * volatile *)&m->tail, n);
+    gs_at_store_ptr((void * volatile *)&prev->next, n);
+    gs_at_fence_sc();
+    if (gs_at_load32_sc(&m->sleeping)) {
+        gs_mutex_lock(&m->mutex);
+        gs_cond_signal(&m->cond);
+        gs_mutex_unlock(&m->mutex);
+    }
+    gs_mbox_ring_wake(m);
+    return 1;
+}
+
+static gs_qnode *gs_mbox_vyukov_pop(gs_mbox *m) {
+    gs_qnode *head = m->head;
+    gs_qnode *next = (gs_qnode *)gs_at_load_ptr((void * const volatile *)&head->next);
+    if (head == &m->stub) {
+        if (!next) return NULL;
+        m->head = next;
+        head = next;
+        next = (gs_qnode *)gs_at_load_ptr((void * const volatile *)&head->next);
+    }
+    if (next) {
+        m->head = next;
+        head->next = NULL;
+        return head;
+    }
+    gs_qnode *tail = (gs_qnode *)gs_at_load_ptr((void * const volatile *)&m->tail);
+    if (head != tail) {
+        /* Producer preempted between XCHG(tail, n) and prev->next = n. */
+        while (!(next = (gs_qnode *)gs_at_load_ptr((void * const volatile *)&head->next)))
+            gs_cpu_pause();
+        m->head = next;
+        head->next = NULL;
+        return head;
+    }
+    /* Re-push stub to safely detach the single remaining element. */
+    m->stub.next = NULL;
+    gs_qnode *prev = (gs_qnode *)gs_at_xchg_ptr((void * volatile *)&m->tail, &m->stub);
+    gs_at_store_ptr((void * volatile *)&prev->next, &m->stub);
+    while (!(next = (gs_qnode *)gs_at_load_ptr((void * const volatile *)&head->next)))
+        gs_cpu_pause();
+    m->head = next;
+    head->next = NULL;
+    return head;
+}
+#endif
+
+/* Frees the messages and the doorbell, not the mailbox itself (main's is static). */
+static void gs_mbox_release(gs_mbox *m) {
+    #if GS_PAR_ATOMIC
+        gs_mbox_close_inline(m);
+        #ifndef _WIN32
+            if (m->sync_inited) {
+                pthread_mutex_destroy(&m->mutex);
+                pthread_cond_destroy(&m->cond);
+                m->sync_inited = 0;
+            }
+        #endif
+    #else
+        while (m->head) {
+            gs_qnode *n = m->head;
+            m->head = n->next;
+            free(n);
+        }
+        #ifndef _WIN32
+            if (m->wake_r >= 0) { close(m->wake_r); close(m->wake_w); }
+            pthread_mutex_destroy(&m->mutex);
+            pthread_cond_destroy(&m->cond);
+        #endif
     #endif
 }
 
 static void gs_mbox_free(gs_mbox *m) {
     gs_mbox_release(m);
-    free(m);
+    free(((void **)m)[-1]);
 }
 
 /* Main's mailbox, made on first use. Under gs_threads_mutex. */
 static gs_mbox *gs_main_mbox(void) {
     if (!gs_main_mbox_ready) {
-        gs_mbox_init(&gs_main_mbox_v);
+        #if GS_PAR_ATOMIC
+            gs_mbox_open_slot(&gs_main_mbox_v, -1);
+        #else
+            gs_mbox_init(&gs_main_mbox_v);
+        #endif
         gs_main_mbox_ready = 1;
     }
     return &gs_main_mbox_v;
@@ -730,6 +1067,7 @@ static int64_t gs_qlimit_of(gs_queue *q) {
     #endif
 }
 
+#if !GS_PAR_ATOMIC
 /* Links n, which the mailbox then owns, unless it holds `limit` messages.
    The doorbell rings when a message makes the mailbox non-empty. */
 static int gs_mbox_deliver(gs_mbox *m, gs_qnode *n, int64_t limit) {
@@ -753,10 +1091,12 @@ static int gs_mbox_deliver(gs_mbox *m, gs_qnode *n, int64_t limit) {
     gs_cond_signal(&m->cond);
     return 1;
 }
+#endif
 
 static gs_qnode *gs_mbox_node(gs_queue *q, const void *data, int64_t size) {
     gs_qnode *n = (gs_qnode *)malloc(sizeof(gs_qnode) + (size_t)size);
     if (!n) gs_panic("out of memory in mput");
+    n->next = NULL;
     n->size = size;
     n->tag = q;
     memcpy(n + 1, data, (size_t)size);
@@ -765,19 +1105,70 @@ static gs_qnode *gs_mbox_node(gs_queue *q, const void *data, int64_t size) {
 
 GS_API uint8_t gs_mput(int64_t worker, gs_queue *q, const void *data, int64_t size) {
     int64_t limit = gs_qlimit_of(q);
-    gs_qnode *n = gs_mbox_node(q, data, size);
-    gs_mutex_lock(&gs_threads_mutex);
-    gs_mbox *m = NULL;
-    if (worker == -1) {
-        m = gs_main_mbox();
-    } else if (worker >= 0) {
-        for (gs_thread *t = gs_thash[worker % GS_THASH]; t; t = t->hnext)
-            if (t->id == worker) { m = t->mbox; break; }
-    }
-    int ok = m && gs_mbox_deliver(m, n, limit);
-    gs_mutex_unlock(&gs_threads_mutex);
-    if (!ok) free(n);
-    return (uint8_t)ok;
+    #if GS_PAR_ATOMIC
+        if (worker == -1) {
+            if (gs_mbox_try_pin(&gs_main_mbox_v, 1) == 1) {
+                gs_qnode *n = gs_mbox_node(q, data, size);
+                int ok = gs_mbox_deliver_pinned(&gs_main_mbox_v, n, limit);
+                gs_mbox_unpin(&gs_main_mbox_v);
+                if (!ok) free(n);
+                return (uint8_t)ok;
+            }
+            /* Lazy main-mailbox init (main hasn't spawned or called mget yet). */
+            gs_mutex_lock(&gs_threads_mutex);
+            gs_mbox *mm = gs_main_mbox();
+            int pinned = gs_mbox_try_pin(mm, 1);
+            gs_mutex_unlock(&gs_threads_mutex);
+            if (pinned != 1) return 0;
+            gs_qnode *n = gs_mbox_node(q, data, size);
+            int ok = gs_mbox_deliver_pinned(mm, n, limit);
+            gs_mbox_unpin(mm);
+            if (!ok) free(n);
+            return (uint8_t)ok;
+        }
+        if (worker < 0) return 0;
+        uint64_t want_tag = (uint64_t)(worker + 2);
+        gs_mbox *slot = &gs_mbox_slots[(uint64_t)worker % GS_THASH];
+        int pr = gs_mbox_try_pin(slot, want_tag);
+        if (pr == 1) {
+            gs_qnode *n = gs_mbox_node(q, data, size);
+            int ok = gs_mbox_deliver_pinned(slot, n, limit);
+            gs_mbox_unpin(slot);
+            if (!ok) free(n);
+            return (uint8_t)ok;
+        }
+        if (pr == 0 && gs_at_load64_sc(&gs_mbox_overflow_cnt) == 0) return 0;
+        /* Collision fallback: locate worker in gs_thash under gs_threads_mutex. */
+        gs_qnode *n = gs_mbox_node(q, data, size);
+        int ok = 0;
+        gs_mutex_lock(&gs_threads_mutex);
+        for (gs_thread *t = gs_thash[(uint64_t)worker % GS_THASH]; t; t = t->hnext) {
+            if (t->id == worker) {
+                if (gs_mbox_try_pin(t->mbox, want_tag) == 1) {
+                    ok = gs_mbox_deliver_pinned(t->mbox, n, limit);
+                    gs_mbox_unpin(t->mbox);
+                }
+                break;
+            }
+        }
+        gs_mutex_unlock(&gs_threads_mutex);
+        if (!ok) free(n);
+        return (uint8_t)ok;
+    #else
+        gs_qnode *n = gs_mbox_node(q, data, size);
+        gs_mutex_lock(&gs_threads_mutex);
+        gs_mbox *m = NULL;
+        if (worker == -1) {
+            m = gs_main_mbox();
+        } else if (worker >= 0) {
+            for (gs_thread *t = gs_thash[worker % GS_THASH]; t; t = t->hnext)
+                if (t->id == worker) { m = t->mbox; break; }
+        }
+        int ok = m && gs_mbox_deliver(m, n, limit);
+        gs_mutex_unlock(&gs_threads_mutex);
+        if (!ok) free(n);
+        return (uint8_t)ok;
+    #endif
 }
 
 GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size) {
@@ -785,52 +1176,167 @@ GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size) {
     gs_mutex_lock(&gs_threads_mutex);
     for (gs_thread *t = gs_threads; t; t = t->next) {
         if (t->id == gs_current_thread_id) continue;
-        gs_qnode *n = gs_mbox_node(q, data, size);
-        if (gs_mbox_deliver(t->mbox, n, limit)) got++; else free(n);
+        #if GS_PAR_ATOMIC
+            if (gs_mbox_try_pin(t->mbox, (uint64_t)(t->id + 2)) == 1) {
+                gs_qnode *n = gs_mbox_node(q, data, size);
+                if (gs_mbox_deliver_pinned(t->mbox, n, limit)) got++; else free(n);
+                gs_mbox_unpin(t->mbox);
+            }
+        #else
+            gs_qnode *n = gs_mbox_node(q, data, size);
+            if (gs_mbox_deliver(t->mbox, n, limit)) got++; else free(n);
+        #endif
     }
     gs_mutex_unlock(&gs_threads_mutex);
     return got;
 }
 
-/* Unlinks the oldest message of the type, under the mailbox lock; the
-   doorbell is drained when that leaves the mailbox empty. */
+/* Unlinks the oldest message of the type; drains the doorbell when empty. */
 static gs_qnode *gs_mbox_take(gs_mbox *m, gs_queue *q) {
-    gs_qnode *prev = NULL, *n = m->head;
-    while (n && n->tag != (const void *)q) {
-        prev = n;
-        n = n->next;
-    }
-    if (!n) return NULL;
-    if (prev) prev->next = n->next; else m->head = n->next;
-    if (m->tail == n) m->tail = prev;
-    if (--m->count == 0) {
-        #ifndef _WIN32
-            char b[16];
-            if (m->wake_r >= 0) while (read(m->wake_r, b, sizeof b) > 0) {}
-        #endif
-    }
-    return n;
+    #if GS_PAR_ATOMIC
+        /* 1. O(1) lookup in consumer-private per-tag FIFO buckets. */
+        for (int i = 0; i < m->priv_ntags; i++) {
+            if (m->priv_tags[i].tag == (const void *)q) {
+                gs_qnode *cur = m->priv_tags[i].head;
+                if (cur) {
+                    m->priv_tags[i].head = cur->next;
+                    if (!m->priv_tags[i].head) m->priv_tags[i].tail = NULL;
+                    cur->next = NULL;
+                    if (gs_at_fadd64_sc(&m->count, -1) == 1) gs_mbox_drain_wake(m);
+                    return cur;
+                }
+                break;
+            }
+        }
+        /* 1b. Overflow list fallback (only when >16 distinct tags active in one mailbox). */
+        if (GS_UNLIKELY(m->priv_head != NULL)) {
+            gs_qnode *prev = NULL, *cur = m->priv_head;
+            while (cur) {
+                if (cur->tag == (const void *)q) {
+                    if (prev) prev->next = cur->next; else m->priv_head = cur->next;
+                    if (m->priv_tail == cur) m->priv_tail = prev;
+                    cur->next = NULL;
+                    if (gs_at_fadd64_sc(&m->count, -1) == 1) gs_mbox_drain_wake(m);
+                    return cur;
+                }
+                prev = cur;
+                cur = cur->next;
+            }
+        }
+        /* 2. Drain lock-free Vyukov MPSC queue until tag matches or empty. */
+        gs_qnode *n;
+        while ((n = gs_mbox_vyukov_pop(m)) != NULL) {
+            if (n->tag == (const void *)q) {
+                if (gs_at_fadd64_sc(&m->count, -1) == 1) gs_mbox_drain_wake(m);
+                return n;
+            }
+            n->next = NULL;
+            int placed = 0;
+            for (int i = 0; i < m->priv_ntags; i++) {
+                if (m->priv_tags[i].tag == n->tag) {
+                    if (m->priv_tags[i].tail) m->priv_tags[i].tail->next = n;
+                    else m->priv_tags[i].head = n;
+                    m->priv_tags[i].tail = n;
+                    placed = 1;
+                    break;
+                }
+            }
+            if (!placed && m->priv_ntags < GS_MBOX_TAG_BUCKETS) {
+                int idx = m->priv_ntags++;
+                m->priv_tags[idx].tag = n->tag;
+                m->priv_tags[idx].head = n;
+                m->priv_tags[idx].tail = n;
+                placed = 1;
+            }
+            if (!placed) {
+                if (m->priv_tail) m->priv_tail->next = n; else m->priv_head = n;
+                m->priv_tail = n;
+            }
+        }
+        return NULL;
+    #else
+        gs_qnode *prev = NULL, *n = m->head;
+        while (n && n->tag != (const void *)q) {
+            prev = n;
+            n = n->next;
+        }
+        if (!n) return NULL;
+        if (prev) prev->next = n->next; else m->head = n->next;
+        if (m->tail == n) m->tail = prev;
+        if (--m->count == 0) {
+            #ifndef _WIN32
+                char b[16];
+                if (m->wake_r >= 0) while (read(m->wake_r, b, sizeof b) > 0) {}
+            #endif
+        }
+        return n;
+    #endif
 }
 
 GS_API gs_qnode *gs_mget(gs_queue *q) {
     gs_mbox *m = gs_my_mbox();
     gs_qnode *n;
-    gs_mutex_lock(&m->mutex);
-    while (!(n = gs_mbox_take(m, q))) gs_cond_wait(&m->cond, &m->mutex);
-    gs_mutex_unlock(&m->mutex);
-    return n;
+    #if GS_PAR_ATOMIC
+        if ((n = gs_mbox_take(m, q)) != NULL) return n;
+        for (int sp = 0; sp < 64; sp++) {
+            gs_cpu_pause();
+            if ((n = gs_mbox_take(m, q)) != NULL) return n;
+        }
+        gs_mutex_lock(&m->mutex);
+        for (;;) {
+            gs_at_store32_sc(&m->sleeping, 1);
+            gs_at_fence_sc();
+            if ((n = gs_mbox_take(m, q)) != NULL) {
+                gs_at_store32_sc(&m->sleeping, 0);
+                gs_mutex_unlock(&m->mutex);
+                return n;
+            }
+            gs_cond_wait(&m->cond, &m->mutex);
+            gs_at_store32_sc(&m->sleeping, 0);
+            if ((n = gs_mbox_take(m, q)) != NULL) {
+                gs_mutex_unlock(&m->mutex);
+                return n;
+            }
+        }
+    #else
+        gs_mutex_lock(&m->mutex);
+        while (!(n = gs_mbox_take(m, q))) gs_cond_wait(&m->cond, &m->mutex);
+        gs_mutex_unlock(&m->mutex);
+        return n;
+    #endif
 }
 
 GS_API gs_qnode *gs_mwait(gs_queue *q, int64_t ms) {
     gs_mbox *m = gs_my_mbox();
-    if (ms > INT64_MAX / 2000000) ms = INT64_MAX / 2000000;
-    int64_t deadline = ms > 0 ? gs_qclock_ns() + ms * 1000000 : 0;
     gs_qnode *n;
-    gs_mutex_lock(&m->mutex);
-    while (!(n = gs_mbox_take(m, q)) && ms > 0 &&
-           gs_cond_wait_until(&m->cond, &m->mutex, deadline)) {}
-    gs_mutex_unlock(&m->mutex);
-    return n;
+    #if GS_PAR_ATOMIC
+        if ((n = gs_mbox_take(m, q)) != NULL) return n;
+        if (ms <= 0) return NULL;
+        if (ms > INT64_MAX / 2000000) ms = INT64_MAX / 2000000;
+        int64_t deadline = gs_qclock_ns() + ms * 1000000;
+        gs_mutex_lock(&m->mutex);
+        for (;;) {
+            gs_at_store32_sc(&m->sleeping, 1);
+            gs_at_fence_sc();
+            if ((n = gs_mbox_take(m, q)) != NULL) {
+                gs_at_store32_sc(&m->sleeping, 0);
+                break;
+            }
+            int more = gs_cond_wait_until(&m->cond, &m->mutex, deadline);
+            gs_at_store32_sc(&m->sleeping, 0);
+            if ((n = gs_mbox_take(m, q)) != NULL || !more) break;
+        }
+        gs_mutex_unlock(&m->mutex);
+        return n;
+    #else
+        if (ms > INT64_MAX / 2000000) ms = INT64_MAX / 2000000;
+        int64_t deadline = ms > 0 ? gs_qclock_ns() + ms * 1000000 : 0;
+        gs_mutex_lock(&m->mutex);
+        while (!(n = gs_mbox_take(m, q)) && ms > 0 &&
+               gs_cond_wait_until(&m->cond, &m->mutex, deadline)) {}
+        gs_mutex_unlock(&m->mutex);
+        return n;
+    #endif
 }
 
 GS_API gs_qnode *gs_mpoll(gs_queue *q) { return gs_mwait(q, 0); }
@@ -845,16 +1351,37 @@ GS_API int64_t gs_mail_fd(void) {
         gs_mbox *m = gs_my_mbox();
         gs_mutex_lock(&m->mutex);
         if (m->wake_r < 0) {
-            int fd[2];
-            if (pipe(fd) == 0) {
-                for (int i = 0; i < 2; i++) {
-                    fcntl(fd[i], F_SETFD, FD_CLOEXEC);
-                    fcntl(fd[i], F_SETFL, fcntl(fd[i], F_GETFL) | O_NONBLOCK);
+            #if defined(__linux__) && GS_PAR_ATOMIC && !defined(__TINYC__)
+                int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                if (efd >= 0) {
+                    m->wake_r = efd;
+                    m->wake_w = efd;
+                    gs_at_store32s(&m->wake_active, 1);
+                    gs_at_fence_sc();
+                    if (gs_at_load64_sc(&m->count) > 0) {
+                        uint64_t one = 1;
+                        ssize_t w = write(efd, &one, sizeof(one));
+                        (void)w;
+                    }
                 }
-                m->wake_r = fd[0];
-                m->wake_w = fd[1];
-                if (m->count) { char b = 1; ssize_t w = write(fd[1], &b, 1); (void)w; }
-            }
+            #else
+                int fd[2];
+                if (pipe(fd) == 0) {
+                    for (int i = 0; i < 2; i++) {
+                        fcntl(fd[i], F_SETFD, FD_CLOEXEC);
+                        fcntl(fd[i], F_SETFL, fcntl(fd[i], F_GETFL) | O_NONBLOCK);
+                    }
+                    m->wake_r = fd[0];
+                    m->wake_w = fd[1];
+                    #if GS_PAR_ATOMIC
+                        gs_at_store32s(&m->wake_active, 1);
+                        gs_at_fence_sc();
+                        if (gs_at_load64_sc(&m->count) > 0) { char b = 1; ssize_t w = write(fd[1], &b, 1); (void)w; }
+                    #else
+                        if (m->count) { char b = 1; ssize_t w = write(fd[1], &b, 1); (void)w; }
+                    #endif
+                }
+            #endif
         }
         int64_t r = m->wake_r;
         gs_mutex_unlock(&m->mutex);
@@ -916,6 +1443,14 @@ static struct {
     void (*fn_c)(void *, int64_t, int64_t, int64_t);
     void *env;
     int64_t lo, hi, grain, chunks;
+    #ifdef GS_HOSTED_LIB
+    volatile int32_t stop;     /* H4: clean par-pool teardown on hosted dylib unload */
+    #ifdef _WIN32
+    HANDLE handles[1024];
+    #else
+    pthread_t handles[1024];
+    #endif
+    #endif
 } gs_par = { GS_MUTEX_INIT, GS_COND_INIT, GS_COND_INIT, -1, 0, 0 };
 static GS_TLS int gs_par_in;           /* this thread is running chunks of a loop */
 
@@ -1023,6 +1558,9 @@ static void *gs_par_thread(void *p)
                 #endif
             }
             seen = g;
+            #ifdef GS_HOSTED_LIB
+                if (gs_at_load32s(&gs_par.stop)) return 0;
+            #endif
             gs_par_work();
             #ifdef __linux__
                 if (__atomic_fetch_add(&gs_par.active, -1, __ATOMIC_SEQ_CST) == 1) {
@@ -1052,6 +1590,9 @@ static void *gs_par_thread(void *p)
             while (gs_par.gen == seen) gs_cond_wait(&gs_par.wake, &gs_par.mu);
             seen = gs_par.gen;
             gs_mutex_unlock(&gs_par.mu);
+            #ifdef GS_HOSTED_LIB
+                if (gs_par.stop) return 0;
+            #endif
             gs_par_work();
             gs_mutex_lock(&gs_par.mu);
             if (--gs_par.active == 0) gs_cond_signal(&gs_par.done);
@@ -1089,24 +1630,102 @@ static void gs_par_start(void) {
             HANDLE handle = CreateThread(NULL, GS_THREAD_STACK, gs_par_thread, NULL,
                                           STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
             failed = handle == NULL;
-            if (handle) CloseHandle(handle);
+            #ifdef GS_HOSTED_LIB
+                if (handle) gs_par.handles[gs_par.n] = handle;
+            #else
+                if (handle) CloseHandle(handle);
+            #endif
         #else
             pthread_t handle;
             pthread_attr_t attr;
             failed = pthread_attr_init(&attr);
             if (!failed) {
                 size_t size = 0;
-                failed = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                #ifndef GS_HOSTED_LIB
+                    failed = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                #endif
                 if (!failed && !pthread_attr_getstacksize(&attr, &size) && size < GS_THREAD_STACK)
                     failed = pthread_attr_setstacksize(&attr, GS_THREAD_STACK);
                 if (!failed) failed = pthread_create(&handle, &attr, gs_par_thread, NULL);
                 pthread_attr_destroy(&attr);
             }
+            #ifdef GS_HOSTED_LIB
+                if (!failed) gs_par.handles[gs_par.n] = handle;
+            #endif
         #endif
         if (failed) break;   /* The loops run on the threads there are. */
         gs_par.n++;
     }
 }
+
+#ifdef GS_HOSTED_LIB
+/* H4: Drain and join par-for pool threads cleanly on goose_exit() / dlclose. */
+static void gs_par_stop(void) {
+    gs_mutex_lock(&gs_par.mu);
+    if (gs_par.n <= 0) {
+        gs_par.n = -1;
+        #if GS_PAR_ATOMIC
+            gs_at_store32s(&gs_par.inited, 0);
+        #else
+            gs_par.inited = 0;
+        #endif
+        gs_mutex_unlock(&gs_par.mu);
+        return;
+    }
+    int64_t n = gs_par.n;
+    #if GS_PAR_ATOMIC
+        gs_at_store32s(&gs_par.stop, 1);
+        uint32_t next_gen = gs_par.gen + 1;
+        #ifdef __linux__
+            __atomic_store_n(&gs_par.gen, next_gen, __ATOMIC_SEQ_CST);
+            syscall(SYS_futex, (uint32_t *)&gs_par.gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        #elif defined(_WIN32)
+            if (gs_win_wait_addr) {
+                gs_at_store32_sc(&gs_par.gen, next_gen);
+                gs_win_wake_all((PVOID)&gs_par.gen);
+            } else {
+                gs_at_store32(&gs_par.gen, next_gen);
+                gs_cond_broadcast(&gs_par.wake);
+            }
+        #else
+            gs_at_store32(&gs_par.gen, next_gen);
+            gs_cond_broadcast(&gs_par.wake);
+        #endif
+    #else
+        gs_par.stop = 1;
+        gs_par.gen++;
+        gs_cond_broadcast(&gs_par.wake);
+    #endif
+    gs_mutex_unlock(&gs_par.mu);
+    for (int64_t i = 0; i < n; i++) {
+        #ifdef _WIN32
+            WaitForSingleObject(gs_par.handles[i], INFINITE);
+            CloseHandle(gs_par.handles[i]);
+            gs_par.handles[i] = NULL;
+        #else
+            pthread_join(gs_par.handles[i], NULL);
+        #endif
+    }
+    gs_mutex_lock(&gs_par.mu);
+    gs_par.n = -1;
+    #if GS_PAR_ATOMIC
+        gs_at_store32_sc(&gs_par.gen, 0);
+        gs_at_store32s(&gs_par.waiters, 0);
+        gs_at_store32s(&gs_par.active, 0);
+        gs_at_store32s(&gs_par.caller_wait, 0);
+        gs_at_store32s(&gs_par.stop, 0);
+        gs_at_store32s(&gs_par.inited, 0);
+    #else
+        gs_par.gen = 0;
+        gs_par.waiters = 0;
+        gs_par.active = 0;
+        gs_par.caller_wait = 0;
+        gs_par.stop = 0;
+        gs_par.inited = 0;
+    #endif
+    gs_mutex_unlock(&gs_par.mu);
+}
+#endif
 
 static void gs_par_ensure_init(void) {
     #if GS_PAR_ATOMIC
@@ -1296,8 +1915,23 @@ GS_API void gs_rt_stop(void) {
         gs_mbox_release(&gs_main_mbox_v);
         gs_main_mbox_ready = 0;
     }
+    #if GS_PAR_ATOMIC
+        for (int i = 0; i < GS_THASH; i++) {
+            if (gs_mbox_slots[i].sync_inited) {
+                gs_mbox_close_inline(&gs_mbox_slots[i]);
+                #ifndef _WIN32
+                    pthread_cond_destroy(&gs_mbox_slots[i].cond);
+                    pthread_mutex_destroy(&gs_mbox_slots[i].mutex);
+                #endif
+                gs_mbox_slots[i].sync_inited = 0;
+            }
+        }
+    #endif
     gs_mine = NULL;
     gs_mutex_unlock(&gs_threads_mutex);
+    #ifdef GS_HOSTED_LIB
+        gs_par_stop();
+    #endif
 #endif
     gs_rt_release();
 }

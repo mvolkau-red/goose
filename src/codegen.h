@@ -194,6 +194,7 @@ struct CodeGen {
     // thunks the pool calls its chunks through (EmitParCall) wait for the function
     // being emitted to end, where they sit between functions.
     bool usespar = false;
+    unordered_set<FnSpec *> par_reachable; // GI-15: par-for chunks & helpers keep >128B fixed locals on C stack
     string parthunks;
     int nparthunks = 0;
     void EmitParCall(Call *c, FnSpec *sp, const vector<string> &args, string &retout,
@@ -202,6 +203,10 @@ struct CodeGen {
     void EmitReduceStep(ReduceOp op, TypeExpr *t, const string &acc, const string &val);
     bool library = false;
     bool sharedlibrary = false;
+    bool flat_c_abi = false;
+    string symbol_prefix;
+    const unordered_set<FnSpec *> *checkfree_exports = nullptr;
+    int64_t mainstacks_count = 0;
     bool multitu = false;
     // Measurement only, and unsound: emit the whole `return ... from`
     // machinery but none of the post-call discriminant checks, so a program
@@ -952,7 +957,9 @@ struct CodeGen {
     // cycle would cost a stack per activation (NoStackAcrossCycleCall).
     // Nor in a coroutine's resume function, where a yield keeps no stack.
     bool LargeFixedOnStack(TypeExpr *t) {
-        return IsLargeFixed(t) && !(curspec && (curspec->incycle || curspec->sf->coro));
+        return IsLargeFixed(t) &&
+               !(curspec && (curspec->incycle || curspec->sf->coro || curspec->sf->ispar ||
+                             par_reachable.count(curspec)));
     }
 
     // ------------------------------------------------------------------
@@ -2484,7 +2491,9 @@ struct CodeGen {
     // and bails back to serial on any global table miss for 100% byte-identical C.
     CodeGen(const CodeGen &m, WorkerTag)
         : ast(m.ast), is_worker(true), usedexterns(m.usedexterns), usesthreads(m.usesthreads),
-          usespar(m.usespar), library(m.library), sharedlibrary(m.sharedlibrary), multitu(m.multitu),
+          usespar(m.usespar), par_reachable(m.par_reachable), library(m.library), sharedlibrary(m.sharedlibrary),
+          flat_c_abi(m.flat_c_abi), symbol_prefix(m.symbol_prefix),
+          checkfree_exports(m.checkfree_exports), mainstacks_count(m.mainstacks_count), multitu(m.multitu),
           norfcheck(m.norfcheck), noelide(m.noelide), splitbuild(m.splitbuild), linedirs(m.linedirs),
           filerefs(m.filerefs), fileidx_refs(m.fileidx_refs), locrefs(m.locrefs),
           traprefs(m.traprefs),
@@ -2662,8 +2671,12 @@ struct CodeGen {
     CodeGen(Ast &_ast, string_view runtime_ext_text,
             bool _norfcheck = false, bool _library = false, bool _sharedlibrary = false,
             int64_t _maxstacks = 0, bool _noelide = false, bool _linedirs = false,
-            bool _multitu = false, bool _slim_ext = false, bool _splitbuild = false)
+            bool _multitu = false, bool _slim_ext = false, bool _splitbuild = false,
+            bool _flat_c_abi = false, const string &_symbol_prefix = "",
+            const unordered_set<FnSpec *> *_checkfree_exports = nullptr)
         : ast(_ast), slim_ext(_slim_ext), library(_library), sharedlibrary(_sharedlibrary),
+          flat_c_abi(_flat_c_abi), symbol_prefix(_symbol_prefix),
+          checkfree_exports(_checkfree_exports),
           multitu(_multitu), norfcheck(_norfcheck), noelide(_noelide), splitbuild(_splitbuild),
           linedirs(_linedirs), maxstacks(_maxstacks) {
         auto t_cg0 = chrono::steady_clock::now();
@@ -2674,6 +2687,29 @@ struct CodeGen {
         auto t_cs = chrono::steady_clock::now();
         for (auto sp : livespecs)
             for (auto fv : sinfo[sp].freevars) capturedvars.insert(fv);
+        // GI-15: Collect every specialization reachable from a `par for` chunk so fixed
+        // arrays > NATIVE_VALUE_LIMIT stay on pool-thread C stacks (pool threads have no data stacks).
+        {
+            vector<FnSpec *> wl;
+            for (auto sp : livespecs) {
+                if (sp->sf->ispar && par_reachable.insert(sp).second) wl.push_back(sp);
+            }
+            while (!wl.empty()) {
+                auto p = wl.back();
+                wl.pop_back();
+                if (!p->body) continue;
+                function<void(Node *)> walk = [&](Node *n) {
+                    if (!n) return;
+                    if (auto c = Is<Call>(n)) {
+                        if (c->spec && par_reachable.insert(c->spec).second) wl.push_back(c->spec);
+                        for (auto d : c->dispatch)
+                            if (d && par_reachable.insert(d).second) wl.push_back(d);
+                    }
+                    RunChildren(n, walk);
+                };
+                walk(p->body);
+            }
+        }
         FindKnownRootParams();
         FindSplitRootParams();
         auto t_fr = chrono::steady_clock::now();

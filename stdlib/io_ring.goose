@@ -116,6 +116,8 @@ fn set_tx_cap(h: i64, max_bytes: i64) -> bool =
     http_io::ior_set_tx_cap(h, max_bytes);
 fn tx_pending(h: i64, slot: i64, gen: i64) -> i64 =
     http_io::ior_tx_pending(h, slot, gen);
+fn tx_sp_queued(h: i64) -> i64 = http_io::ior_tx_sp_stats(h, 0);
+fn tx_sp_fallbacks(h: i64) -> i64 = http_io::ior_tx_sp_stats(h, 1);
 fn active_slots(h: i64) -> i64 = http_io::ior_active_slots(h);
 
 // Non-atomic per-ring telemetry counters (owned strictly by the single polling worker: 0 atomics).

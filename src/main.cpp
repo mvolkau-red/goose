@@ -4070,6 +4070,8 @@ int Main(int argc, char **argv) {
     auto stacks = false;
     auto stats = false;
     auto forcejit = false, standalone = false, shared = false, staticlib = false;
+    auto flat_c_abi = false;
+    string symbol_prefix;
     auto fastbuild = false, noshards = false, releasebuild = false, checkedbuild = false, optremarks = false;
     string optremarks_flt;
     string profilename;
@@ -4375,6 +4377,9 @@ int Main(int argc, char **argv) {
         else if (arg == "--standalone") standalone = true;
         else if (arg == "--shared") shared = true;
         else if (arg == "--static-lib") staticlib = true;
+        else if (arg == "--flat-c-abi") flat_c_abi = true;
+        else if (arg == "--symbol-prefix" && i + 1 < argc) symbol_prefix = argv[++i];
+        else if (arg.rfind("--symbol-prefix=", 0) == 0) symbol_prefix = arg.substr(16);
         else if (arg == "--fast") fastbuild = true;
         else if (arg == "--release") releasebuild = true;
         else if (arg == "--opt-remarks") optremarks = true;
@@ -5037,6 +5042,16 @@ int Main(int argc, char **argv) {
             noshards = true;
         }
         if (shared || staticlib) standalone = true;
+        if (!symbol_prefix.empty()) {
+            bool ok_pfx = isalpha((unsigned char)symbol_prefix[0]) || symbol_prefix[0] == '_';
+            for (unsigned char c : symbol_prefix)
+                if (!(isalnum(c) || c == '_')) ok_pfx = false;
+            if (!ok_pfx) {
+                fprintf(stderr, "invalid --symbol-prefix '%s' (must match [A-Za-z_][A-Za-z0-9_]*)\n",
+                        symbol_prefix.c_str());
+                return 1;
+            }
+        }
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
@@ -5932,9 +5947,19 @@ int Main(int argc, char **argv) {
                          && !splitoption
                          && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
         bool slim_ext = jit && includes.empty() && outfile.empty() && !useshards;
+        if (library && purity) purity->RefreshTrapEffects();
+        unordered_set<FnSpec *> checkfree_exports;
+        if (library && purity) {
+            for (auto sf : ast.functions) {
+                if (!sf->isexport || sf->specs.size() != 1) continue;
+                auto sp = sf->specs[0];
+                if ((purity->EffectsOf(sp) & EF_ABORT) == 0) checkfree_exports.insert(sp);
+            }
+        }
         cgp = make_unique<CodeGen>(ast, runtime_ext_text, norfcheck, library, shared,
                                    stackcfg.maxstacks, noelide, debuginfo, useshards, slim_ext,
-                                   splitn > 1);
+                                   splitn > 1, flat_c_abi, symbol_prefix,
+                                   checkfree_exports.empty() ? nullptr : &checkfree_exports);
         auto &cg = *cgp;
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT

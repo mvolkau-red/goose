@@ -20,6 +20,7 @@ root struct NodeConfig {
     data:             u8[>..]    = [],
     dir:              u8[>..]    = [],
     shards:           i64        = 1,
+    workers:          i64        = 1,
     durability:       u8[>..]    = [],
     ordered:          bool       = true,
     max_memory_bytes: i64        = 0,
@@ -71,6 +72,7 @@ fn parse_node_args(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, av: u8[:][:]) {
         if a == "--data" && i + 1 < av.len { cfg.data.clear(); cfg.data.append(av[i + 1]); i += 2; continue; }
         if a == "--dir" && i + 1 < av.len { cfg.dir.clear(); cfg.dir.append(av[i + 1]); i += 2; continue; }
         if a == "--shards" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.shards = v; } i += 2; continue; }
+        if a == "--workers" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 1 && v <= 64 { cfg.workers = v; } i += 2; continue; }
         if a == "--durability" && i + 1 < av.len { cfg.durability.clear(); cfg.durability.append(av[i + 1]); i += 2; continue; }
         if a == "--ordered" { cfg.ordered = true; i += 1; continue; }
         if a == "--unordered" { cfg.ordered = false; i += 1; continue; }
@@ -1220,10 +1222,25 @@ fn main() {
     req(ring > 0, "gfork_node: io_ring::ring_new failed");
     defer io_ring::ring_free(ring);
     let _ = io_ring::set_tx_cap(ring, gfork_wire::MAX_RX_BUF);
-    let lfd = io_ring::listen(ring, cfg.host[..], cfg.port, false);
+    let multi_workers = cfg.workers > 1 && !vsr_enabled && !use_disk && tls_ctx_h == 0;
+    let lfd = io_ring::listen(ring, cfg.host[..], cfg.port, multi_workers);
     let bound_port = io_ring::local_port(ring);
     req(lfd >= 0 && bound_port > 0, "gfork_node: io_ring::listen failed");
-    print("READY port=", bound_port, " lsn=", kv.global_lsn, " node=", cfg.node_id, " peers=", cfg.peer_ports.len, "\n");
+
+    // CP-147b: Share-nothing SO_REUSEPORT multi-worker mode (pinned per core, local NUMA node).
+    var worker_ids: i64[>..] = [];
+    if multi_workers {
+        let _ = pin_thread(0);
+        for wi in 1..cfg.workers {
+            let wid = thread_spawn(share_nothing_worker, wi, bound_port, cfg.host[..], cfg.auth_token[..],
+                                   cfg.shards, cfg.ordered, cfg.max_conns, cfg.max_active_conns,
+                                   cfg.idle_timeout_ms, cfg.max_memory_bytes);
+            worker_ids.push(wid);
+        }
+    }
+    print("READY port=", bound_port, " lsn=", kv.global_lsn, " node=", cfg.node_id,
+          " peers=", cfg.peer_ports.len, " workers=", if multi_workers { cfg.workers } else { 1 },
+          " numa=", numa_node(), "\n");
     flush_stdout();
 
     if use_disk {
@@ -1232,4 +1249,55 @@ fn main() {
     } else {
         serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, vsr_enabled, tls_ctx_h);
     }
+    for wid in worker_ids { thread_wait(wid); }
+}
+
+thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[], shards: i64, ordered: bool,
+                               max_conns: i64, max_active_conns: i64, idle_timeout_ms: i64, max_memory_bytes: i64) {
+    let _ = pin_thread(wid);
+    var cfg = NodeConfig {
+        port:             port,
+        shards:           shards,
+        workers:          2,
+        ordered:          ordered,
+        max_conns:        max_conns,
+        max_active_conns: max_active_conns,
+        idle_timeout_ms:  idle_timeout_ms,
+        max_memory_bytes: max_memory_bytes,
+        node_id:          wid,
+    };
+    cfg.host.append(host[..]);
+    cfg.auth_token.append(auth_token[..]);
+    cfg.durability.append("volatile");
+    var peer_hosts = csr::CsrBytes {};
+    let kcfg = gfork_kv::KvConfig {
+        n_shards:         shards,
+        durability:       gfork_kv::Durability.Volatile,
+        ordered:          ordered,
+        tamper_evident:   false,
+        wal_zone_bytes:   DEFAULT_WAL_BYTES,
+        disk_cap_bytes:   DEFAULT_DISK_BYTES,
+        max_memory_bytes: max_memory_bytes,
+    };
+    var s = sim::Sim {};
+    sim::init_seed(s, (1 + wid) as! u64, 10000);
+    var kv = gfork_kv::GforkKV {};
+    var core = gfork_core::GforkCore {};
+    var sdev = storage_sim::SimBlockDev {};
+    storage_sim::sim_dev_init(sdev, 65536);
+    if !gfork_kv::kv_open_sim(kv, core, sdev, s, kcfg) { return; }
+    var rep = gfork_vsr::VsrReplica {};
+    var mlog = merkle_log::MerkleLog {};
+    var vnet = gfork_vsr::VsrNet {};
+    gfork_vsr::net_init(vnet, 3);
+    var tr = trace_ir::TraceLog { enabled: false };
+    var lr = learner::WalLearner {};
+    learner::learner_init(lr, wid);
+    let rx_bufs = if TARGET_OS == "windows" { 512 } else { 256 };
+    let ring = io_ring::ring_new(NODE_MAX_SLOTS, rx_bufs, 8192);
+    if ring <= 0 { return; }
+    defer io_ring::ring_free(ring);
+    let _ = io_ring::set_tx_cap(ring, gfork_wire::MAX_RX_BUF);
+    if io_ring::listen(ring, cfg.host[..], port, true) < 0 { return; }
+    serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, false, 0);
 }

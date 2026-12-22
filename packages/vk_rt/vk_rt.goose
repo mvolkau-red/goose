@@ -39,6 +39,12 @@ extern fn download_f32(ctx: u64, buf: u64, dst: f32[:]) -> i32 = "goose_vk_downl
 extern fn download_u32(ctx: u64, buf: u64, dst: u32[:]) -> i32 = "goose_vk_download_u32";
 extern fn download_i32(ctx: u64, buf: u64, dst: i32[:]) -> i32 = "goose_vk_download_i32";
 extern fn download_u64(ctx: u64, buf: u64, dst: u64[:]) -> i32 = "goose_vk_download_u64";
+extern fn dtoh_async(ctx: u64, buf: u64, nbytes: i64) -> u64 = "goose_vk_dtoh_async";
+extern fn dtoh_await_image(req: u64, out: u8[>..]&) -> i32 = "goose_vk_dtoh_await_image";
+extern fn dtoh_await_f32(req: u64, dst: f32[:]) -> i32 = "goose_vk_dtoh_await_f32";
+extern fn dtoh_await_u32(req: u64, dst: u32[:]) -> i32 = "goose_vk_dtoh_await_u32";
+extern fn dtoh_await_i32(req: u64, dst: i32[:]) -> i32 = "goose_vk_dtoh_await_i32";
+extern fn dtoh_await_u64(req: u64, dst: u64[:]) -> i32 = "goose_vk_dtoh_await_u64";
 extern fn host_invalidate(buf: u64) -> i32 = "goose_vk_host_invalidate";
 extern fn host_flush(buf: u64) -> i32 = "goose_vk_host_flush";
 
