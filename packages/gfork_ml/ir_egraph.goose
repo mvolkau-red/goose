@@ -7,7 +7,7 @@
 //   - `MatMul(x, Dequant(qw))`       -> `ML_FUSED_QMATMUL(x, qw)`
 namespace gfork_ml;
 
-import egraph;
+import egraph, csr;
 
 // Custom ML opcodes (`>= 32`, arity 2 in `egraph::arity`; unary ops use `egraph::OP_PROJECT` + `imm` tag!).
 const ML_TAG_RELU:     i64 = 101;
@@ -57,77 +57,97 @@ pure fn ml_op_cost(en: egraph::ENode) -> i64 {
 // Returns `(best_root_node, best_cost, fusions_applied)`.
 fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -> egraph::ENode, i64, i64 {
     var fusions: i64 = 0;
+    var cls_csr = csr::CsrSlice<u32> {};
     for _ in 0..max_rounds {
         let nn = g.nodes.len;
+        if nn <= 0 { break; }
+        egraph::flatten_parents(g);
+        egraph::build_class_csr(g, nn, cls_csr);
         var added_any = false;
         for i in 0..nn {
             let en = g.nodes[i];
             let cls = egraph::find(g, g.node_cls[i]);
-            // Rule 1: `Add(MatMul(x, w), b)` -> `FusedMatMulBias(MatMul(x, w), b)`
+            // Rule 1: `Add(MatMul(x, w), b)` -> `FusedMatMulBias(MatMul(x, w), b)` (O(1) CSR class lookup!)
             if en.op == ML_OP_ADD {
                 let ca = egraph::find(g, en.a);
-                for j in 0..nn {
-                    if egraph::find(g, g.node_cls[j]) == ca && g.nodes[j].op == ML_OP_MATMUL {
-                        let fused = egraph::add(g, egraph::ENode {
-                            op: ML_OP_FUSED_MATMUL_BIAS, a: ca, b: egraph::find(g, en.b), imm: g.nodes[j].imm,
-                        });
-                        if egraph::find(g, fused) != cls {
-                            let _ = egraph::merge(g, cls, fused);
-                            fusions += 1;
-                            added_any = true;
+                let ca_i = ca as i64;
+                if ca_i >= 0 && ca_i < csr::slice_len(cls_csr) {
+                    for j_u in csr::slice_get(cls_csr, ca_i) {
+                        let j = j_u as i64;
+                        if g.nodes[j].op == ML_OP_MATMUL {
+                            let fused = egraph::add(g, egraph::ENode {
+                                op: ML_OP_FUSED_MATMUL_BIAS, a: ca, b: egraph::find(g, en.b), imm: g.nodes[j].imm,
+                            });
+                            if egraph::find(g, fused) != cls {
+                                let _ = egraph::merge(g, cls, fused);
+                                fusions += 1;
+                                added_any = true;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
-            // Rule 2: `Relu(FusedMatMulBias(mm, b))` -> `FusedMatMulBiasRelu(mm, b)`
+            // Rule 2: `Relu(FusedMatMulBias(mm, b))` -> `FusedMatMulBiasRelu(mm, b)` (O(1) CSR lookup!)
             if en.op == egraph::OP_PROJECT && en.imm == ML_TAG_RELU {
                 let ca = egraph::find(g, en.a);
-                for j in 0..nn {
-                    if egraph::find(g, g.node_cls[j]) == ca && g.nodes[j].op == ML_OP_FUSED_MATMUL_BIAS {
-                        let fused = egraph::add(g, egraph::ENode {
-                            op: ML_OP_FUSED_MM_BIAS_RELU, a: g.nodes[j].a, b: g.nodes[j].b, imm: g.nodes[j].imm,
-                        });
-                        if egraph::find(g, fused) != cls {
-                            let _ = egraph::merge(g, cls, fused);
-                            fusions += 1;
-                            added_any = true;
+                let ca_i = ca as i64;
+                if ca_i >= 0 && ca_i < csr::slice_len(cls_csr) {
+                    for j_u in csr::slice_get(cls_csr, ca_i) {
+                        let j = j_u as i64;
+                        if g.nodes[j].op == ML_OP_FUSED_MATMUL_BIAS {
+                            let fused = egraph::add(g, egraph::ENode {
+                                op: ML_OP_FUSED_MM_BIAS_RELU, a: g.nodes[j].a, b: g.nodes[j].b, imm: g.nodes[j].imm,
+                            });
+                            if egraph::find(g, fused) != cls {
+                                let _ = egraph::merge(g, cls, fused);
+                                fusions += 1;
+                                added_any = true;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
-            // Rule 3: `QuantQ8(RMSNorm(x))` -> `FusedRMSNormQ8(x)`
+            // Rule 3: `QuantQ8(RMSNorm(x))` -> `FusedRMSNormQ8(x)` (O(1) CSR lookup!)
             if en.op == egraph::OP_PROJECT && en.imm == ML_TAG_QUANT_Q8 {
                 let ca = egraph::find(g, en.a);
-                for j in 0..nn {
-                    if egraph::find(g, g.node_cls[j]) == ca && g.nodes[j].op == egraph::OP_PROJECT && g.nodes[j].imm == ML_TAG_RMSNORM {
-                        let fused = egraph::add(g, egraph::ENode {
-                            op: egraph::OP_PROJECT, a: g.nodes[j].a, b: 0, imm: ML_TAG_FUSED_RMS_Q8,
-                        });
-                        if egraph::find(g, fused) != cls {
-                            let _ = egraph::merge(g, cls, fused);
-                            fusions += 1;
-                            added_any = true;
+                let ca_i = ca as i64;
+                if ca_i >= 0 && ca_i < csr::slice_len(cls_csr) {
+                    for j_u in csr::slice_get(cls_csr, ca_i) {
+                        let j = j_u as i64;
+                        if g.nodes[j].op == egraph::OP_PROJECT && g.nodes[j].imm == ML_TAG_RMSNORM {
+                            let fused = egraph::add(g, egraph::ENode {
+                                op: egraph::OP_PROJECT, a: g.nodes[j].a, b: 0, imm: ML_TAG_FUSED_RMS_Q8,
+                            });
+                            if egraph::find(g, fused) != cls {
+                                let _ = egraph::merge(g, cls, fused);
+                                fusions += 1;
+                                added_any = true;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
-            // Rule 4: `MatMul(x, Dequant(qw))` -> `FusedQMatMul(x, qw)`
+            // Rule 4: `MatMul(x, Dequant(qw))` -> `FusedQMatMul(x, qw)` (O(1) CSR lookup!)
             if en.op == ML_OP_MATMUL {
                 let cb = egraph::find(g, en.b);
-                for j in 0..nn {
-                    if egraph::find(g, g.node_cls[j]) == cb && g.nodes[j].op == egraph::OP_PROJECT && g.nodes[j].imm == ML_TAG_DEQUANT {
-                        let fused = egraph::add(g, egraph::ENode {
-                            op: ML_OP_FUSED_QMATMUL, a: egraph::find(g, en.a), b: g.nodes[j].a, imm: en.imm,
-                        });
-                        if egraph::find(g, fused) != cls {
-                            let _ = egraph::merge(g, cls, fused);
-                            fusions += 1;
-                            added_any = true;
+                let cb_i = cb as i64;
+                if cb_i >= 0 && cb_i < csr::slice_len(cls_csr) {
+                    for j_u in csr::slice_get(cls_csr, cb_i) {
+                        let j = j_u as i64;
+                        if g.nodes[j].op == egraph::OP_PROJECT && g.nodes[j].imm == ML_TAG_DEQUANT {
+                            let fused = egraph::add(g, egraph::ENode {
+                                op: ML_OP_FUSED_QMATMUL, a: egraph::find(g, en.a), b: g.nodes[j].a, imm: en.imm,
+                            });
+                            if egraph::find(g, fused) != cls {
+                                let _ = egraph::merge(g, cls, fused);
+                                fusions += 1;
+                                added_any = true;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }

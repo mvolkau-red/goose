@@ -48,6 +48,17 @@ pure fn arity(op: u8) -> i64 {
     return 2;
 }
 
+// Stage 48C (`CP-159`): Extensible arity lookup for custom domain IRs (JS/SQL/ML/index opcodes >= 23).
+// When `custom_arities.len > op`, returns `custom_arities[op]`; otherwise falls back to built-in `arity(op)`.
+pure fn arity_with(op: u8, custom_arities: const u8[:]) -> i64 {
+    let idx = op as i64;
+    if idx < custom_arities.len {
+        let a = custom_arities[idx] as i64;
+        if a <= 2 { return a; }
+    }
+    return arity(op);
+}
+
 struct CostModel {
     mul_cost:         i64 = 3,
     filter_cost:      i64 = 5,
@@ -130,8 +141,9 @@ fn find(g: EGraph&, id: u32) -> u32 {
 
 fn canonicalize(g: EGraph&, n: ENode) -> ENode {
     let ar = arity(n.op);
-    let ca = if ar >= 1 { find(g, n.a) } else { 0 as u32 };
-    let cb = if ar >= 2 { find(g, n.b) } else { 0 as u32 };
+    let np = g.parent.len;
+    let ca = if ar >= 1 && n.a < np { find(g, n.a) } else { 0 as u32 };
+    let cb = if ar >= 2 && n.b < np { find(g, n.b) } else { 0 as u32 };
     return ENode { op: n.op, a: ca, b: cb, imm: n.imm };
 }
 
@@ -1233,4 +1245,74 @@ fn saturate_step_par_proved<const PROVE: bool>(g: EGraph&, sc: BackoffScheduler&
 fn saturate_step_par(g: EGraph&, sc: BackoffScheduler&, rule_order: const u8[:] = []) -> i64 {
     var dummy_pf = ProofForest {};
     return saturate_step_par_proved<false>(g, sc, dummy_pf, rule_order);
+}
+
+fn match_nodes_par_with<MatchFn>(n_init: i64,
+                                 nodes: const ENode[:], node_cls: const u32[:],
+                                 parent: const u32[:], csr_offs: const u32[:], csr_data: const u32[:],
+                                 batches: NodeMatchBatch[:]) {
+    #if TARGET_OS != "wasi" {
+        if n_init >= 1024 {
+            par for i in 0..n_init {
+                batches[i] = MatchFn(i, nodes, node_cls, parent, csr_offs, csr_data);
+            }
+        } else {
+            for i in 0..n_init {
+                batches[i] = MatchFn(i, nodes, node_cls, parent, csr_offs, csr_data);
+            }
+        }
+    } else {
+        for i in 0..n_init {
+            batches[i] = MatchFn(i, nodes, node_cls, parent, csr_offs, csr_data);
+        }
+    }
+}
+
+// Stage 48C (`CP-159`): Generic 2-phase parallel saturation wave for custom IRs (ML/JS/SQL/index rewrites):
+//   - Phase 1: Flattens `g.parent` and builds O(N) `cls_csr` once; invokes trailing block `MatchFn(i, nodes, node_cls, parent, csr_offs, csr_data)`
+//     across `0..n_init` (using `par for` when `n_init >= 1024` on non-WASI) emitting fixed-size `NodeMatchBatch` records.
+//   - Phase 2: Canonical ordered commit in `(i, act)` order honoring `BackoffScheduler` & configurable `max_nodes`,
+//     followed by congruence `rebuild(g)`.
+fn saturate_par_with<MatchFn>(g: EGraph&, sc: BackoffScheduler&,
+                              max_nodes: i64 = 16384) -> i64 {
+    flatten_parents(g);
+    sched_begin_iter(sc);
+    let cap = if max_nodes > 0 { max_nodes } else { 16384 };
+    let n_init = g.nodes.len;
+    if n_init == 0 || n_init > cap {
+        rebuild(g);
+        return 0;
+    }
+    var cls_csr = csr::CsrSlice<u32> {};
+    build_class_csr(g, n_init, cls_csr);
+    var batches: NodeMatchBatch[>..] = [];
+    batches.resize(n_init, NodeMatchBatch {});
+    match_nodes_par_with(n_init, g.nodes[..], g.node_cls[..], g.parent[..], cls_csr.offs[..], cls_csr.data[..], batches[..]) { i, nodes, ncls, par, offs, data =>
+        MatchFn(i, nodes, ncls, par, offs, data)
+    };
+    var merges: i64 = 0;
+    for i in 0..n_init {
+        if g.nodes.len > cap { break; }
+        let mb = batches[i];
+        let acts: ParRewrite[6] = [mb.a0, mb.a1, mb.a2, mb.a3, mb.a4, mb.a5];
+        for act in acts {
+            if act.kind == 0 { continue; }
+            let rf = act.rule_fam as i64;
+            if rf < NUM_RULE_FAMILIES && !sched_allowed(sc, rf) { continue; }
+            var rhs: u32 = act.a;
+            if act.kind == ACT_ADD_CONST {
+                rhs = add_const(g, act.imm);
+            } else if act.kind == ACT_ADD_NODE {
+                rhs = add(g, ENode { op: act.op, a: act.a, b: act.b, imm: act.imm });
+            } else if act.kind == ACT_SHL_CONST {
+                rhs = add_bin(g, OP_SHL, act.a, add_const(g, act.imm));
+            }
+            if merge(g, act.lhs_cls, rhs) {
+                merges += 1;
+                if rf < NUM_RULE_FAMILIES { sched_record_hit(sc, rf); }
+            }
+        }
+    }
+    rebuild(g);
+    return merges;
 }

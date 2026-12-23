@@ -19,14 +19,23 @@ pure inline fn f16_to_f32(h: u16) -> f32 { return gfork_ml_dtype::f16_to_f32(h);
 pure inline fn bf16_to_f32_bits(h: u16) -> u32 { return gfork_ml_dtype::bf16_to_f32_bits(h); }
 pure inline fn bf16_to_f32(h: u16) -> f32 { return gfork_ml_dtype::bf16_to_f32(h); }
 pure inline fn f16_to_f32_oracle_ok(h: u16) -> bool { return gfork_ml_dtype::f16_to_f32_oracle_ok(h); }
+pure inline fn fp8_e4m3fn_to_f32_bits(b: u8) -> u32 { return gfork_ml_dtype::fp8_e4m3fn_to_f32_bits(b); }
+pure inline fn fp8_e4m3fn_to_f32(b: u8) -> f32 { return gfork_ml_dtype::fp8_e4m3fn_to_f32(b); }
+pure inline fn fp8_e4m3fn_lut_f32(b: u8) -> f32 { return gfork_ml_dtype::fp8_e4m3fn_lut_f32(b); }
+pure inline fn fp8_e4m3fn_encode(x: f32) -> u8 { return gfork_ml_dtype::fp8_e4m3fn_encode(x); }
+pure inline fn fp8_e4m3fn_oracle_ok(b: u8) -> bool { return gfork_ml_dtype::fp8_e4m3fn_oracle_ok(b); }
+pure inline fn fp8_e4m3fn_prove_all_256() -> bool { return gfork_ml_dtype::fp8_e4m3fn_prove_all_256(); }
 
-const DTYPE_F32:  u8 = 0;
-const DTYPE_F16:  u8 = 1;
-const DTYPE_BF16: u8 = 2;
-const DTYPE_I8:   u8 = 3;
-const DTYPE_U8:   u8 = 4;
-const DTYPE_Q4_0: u8 = 5;
-const DTYPE_F64:  u8 = 6;
+const DTYPE_F32:        u8 = 0;
+const DTYPE_F16:        u8 = 1;
+const DTYPE_BF16:       u8 = 2;
+const DTYPE_I8:         u8 = 3;
+const DTYPE_U8:         u8 = 4;
+const DTYPE_Q4_0:       u8 = 5;
+const DTYPE_F64:        u8 = 6;
+const DTYPE_FP8_E4M3FN: u8 = 7;
+const DTYPE_Q8_0:       u8 = 8;
+const DTYPE_INT4_TMAC:  u8 = 9;
 
 const MAX_HEADER_BYTES: u64 = 104857600; // 100 MiB hard DoS cap
 const MAX_TENSORS:      i64 = 65536;
@@ -70,9 +79,10 @@ pure inline fn dtype_elem_bytes(dt: u8) -> u64 {
         DTYPE_F16  => 2,
         DTYPE_BF16 => 2,
         DTYPE_I8   => 1,
-        DTYPE_U8   => 1,
-        DTYPE_F64  => 8,
-        _          => 0,
+        DTYPE_U8         => 1,
+        DTYPE_F64        => 8,
+        DTYPE_FP8_E4M3FN => 1,
+        _                => 0,
     };
 }
 
@@ -808,7 +818,7 @@ fn gfm_encode_mlp(in_d: i64, hid_d: i64, out_d: i64, act: u8,
                   w2: const f64[:], b2: const f64[:],
                   out: u8[>..]&) -> bool {
     out.clear();
-    if in_d <= 0 || in_d > 64 || hid_d <= 0 || hid_d > 64 || out_d <= 0 || out_d > 16 || act > ACT_TANH {
+    if in_d <= 0 || in_d > 128 || hid_d <= 0 || hid_d > 256 || out_d <= 0 || out_d > 32 || act > ACT_TANH {
         return false;
     }
     if w1.len != hid_d * in_d || b1.len != hid_d || w2.len != out_d * hid_d || b2.len != out_d {
@@ -854,8 +864,8 @@ fn gfm_decode_mlp(raw: const u8[:], m: GfmMlp&) -> bool {
     let hid_d: i64 = gfm_read_u32le(raw, 12);
     let out_d: i64 = gfm_read_u32le(raw, 16);
     let act_u = gfm_read_u32le(raw, 20);
-    if magic != GFM_MAGIC || ver != 1 || act_u > 2 { return false; }
-    if in_d <= 0 || in_d > 64 || hid_d <= 0 || hid_d > 64 || out_d <= 0 || out_d > 16 { return false; }
+    if magic != GFM_MAGIC || (ver != 1 && ver != 2) || act_u > 2 { return false; }
+    if in_d <= 0 || in_d > 128 || hid_d <= 0 || hid_d > 256 || out_d <= 0 || out_d > 32 { return false; }
     let n_f64 = hid_d * in_d + hid_d + out_d * hid_d + out_d;
     let body_len = 24 + n_f64 * 8;
     if raw.len != body_len + 32 { return false; }

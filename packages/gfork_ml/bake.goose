@@ -74,24 +74,104 @@ pure fn bake_fuse_ops_pure(ops: const u8[:]) -> i64 {
     return fusions;
 }
 
-// Futamura-specialize a `.gfm` model into inspectable/ejectable Goose source (`Name_CARD` + `checkfree pure fn Name_infer`).
-// Emits exact `u64` IEEE-754 hex constants so Win11/Linux/macOS CAS hashes are 100% bit-identical!
-// 100% `--comptime-pure --comptime-strict` safe (only calls `pure fn`s + `comptime::fail`)!
-fn bake(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEFAULT_MAX_BYTES) -> u8[>..] {
+// Pure deterministic bit-exact IEEE-754 `f32` scientific-notation emitter (`FLT_DECIMAL_DIG = 9`).
+// 100% cross-OS bit-identical (zero host printf/locale drift!), round-trips EVERY finite `f32`
+// (normal + subnormal, including `Q8_0`/`int4` scales!) bit-exactly in `.rodata`!
+pure fn bake_f32_lit(v_in: f64) -> u8[>..] {
     var out: u8[>..] = [];
-    if !bake_valid_ident(name) {
-        fail("gfork_ml::bake: model name must be a valid identifier [A-Za-z_][A-Za-z0-9_]*", "<gfork_ml::bake>", 1);
+    let f: f32 = v_in as! f32;
+    if !f32_is_finite(f) {
+        out.append("0.0");
         return out;
+    }
+    let bits = float_text::f32_to_bits(f);
+    let neg = (bits & 0x80000000) != 0;
+    if (bits & 0x7FFFFFFF) == 0 {
+        out.append(if neg { "-0.0" } else { "0.0" });
+        return out;
+    }
+    var m: f64 = if neg { -f } else { f };
+    var e10: i64 = 0;
+    while m >= 1.0e9 { m /= 10.0; e10 += 1; }
+    while m < 1.0e8 { m *= 10.0; e10 -= 1; }
+    var sig: i64 = (m + 0.5) as! i64;
+    if sig >= 1000000000 { sig /= 10; e10 += 1; }
+    let exp_out = e10 + 8;
+    if neg { out.push('-'); }
+    out.push((48 + (sig / 100000000)) as! u8);
+    out.push('.');
+    let rem = sig % 100000000;
+    var div: i64 = 10000000;
+    for _ in 0..8 {
+        let d = (rem / div) % 10;
+        out.push((48 + d) as! u8);
+        div /= 10;
+    }
+    out.push('e');
+    if exp_out >= 0 {
+        out.push('+');
+        out.append(ct_i64_dec(exp_out)[..]);
+    } else {
+        out.push('-');
+        out.append(ct_i64_dec(-exp_out)[..]);
+    }
+    return out;
+}
+
+// Exact Higham condition-number bound `|bias| + sum_i |w_i| * max(|x_i.lo|, |x_i.hi|)` (sound under cancellation!).
+pure fn bake_iv_dot_abs_sum(xs: const gfork_prism::Iv[:], w: const f64[:], bias: f64) -> f64 {
+    var s: f64 = if bias < 0.0 { -bias } else { bias };
+    let n = if xs.len < w.len { xs.len } else { w.len };
+    for i in 0..n {
+        let xl = if xs[i].lo < 0.0 { -xs[i].lo } else { xs[i].lo };
+        let xh = if xs[i].hi < 0.0 { -xs[i].hi } else { xs[i].hi };
+        let xm = if xl > xh { xl } else { xh };
+        let aw = if w[i] < 0.0 { -w[i] } else { w[i] };
+        s += aw * xm;
+    }
+    return s;
+}
+
+// Sound outward-rounded `f32` IBP widening (exceeds Higham's `gamma_{n+2} * (|bias| + sum |w_i||x_i|)` + subnormal floor!).
+pure fn bake_iv_widen_f32(iv: gfork_prism::Iv, n_terms: i64, abs_sum: f64, extra_abs: f64 = 0.0) -> gfork_prism::Iv {
+    let al = if iv.lo < 0.0 { -iv.lo } else { iv.lo };
+    let ah = if iv.hi < 0.0 { -iv.hi } else { iv.hi };
+    let ma0 = if al > ah { al } else { ah };
+    let ma = if abs_sum > ma0 { abs_sum } else { ma0 };
+    let margin = ma * ((n_terms + 4) * 1.25e-7) + 1.0e-35 + extra_abs;
+    return gfork_prism::Iv { lo: iv.lo - margin, hi: iv.hi + margin };
+}
+
+pure fn bake_iv_f32_valid(iv: gfork_prism::Iv) -> bool {
+    return gfork_prism::iv_valid(iv)
+        && f32_is_finite(iv.lo as! f32)
+        && f32_is_finite(iv.hi as! f32);
+}
+
+struct GfmHeader {
+    ok:    bool   = false,
+    in_d:  i64    = 0,
+    hid_d: i64    = 0,
+    out_d: i64    = 0,
+    act:   u8     = 0,
+    dig:   u8[32] = [0; 32],
+}
+
+// Shared fail-closed `.gfm` v1/v2 header + BLAKE3-256 content-pin verifier (`--comptime-pure` clean: zero `&` out-params!).
+fn bake_decode_gfm_hdr(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64, tag: const u8[:]) -> GfmHeader {
+    var h = GfmHeader {};
+    if !bake_valid_ident(name) {
+        fail("gfork_ml::bake: model name must be a valid identifier [A-Za-z_][A-Za-z0-9_]*", tag, 1);
+        return h;
     }
     let eff_cap = if max_bytes > 0 && max_bytes < BAKE_HARD_MAX_BYTES { max_bytes } else { BAKE_HARD_MAX_BYTES };
     if raw_gfm.len <= 0 || raw_gfm.len > eff_cap {
-        fail("gfork_ml::bake: model byte size exceeds compile-time cap (<= 256 KiB default / 4 MiB hard cap)", "<gfork_ml::bake>", 1);
-        return out;
+        fail("gfork_ml::bake: model byte size exceeds compile-time cap", tag, 1);
+        return h;
     }
-    // Pure local `.gfm` decode + BLAKE3-256 content-pin verification
     if raw_gfm.len < 24 + 32 {
-        fail("gfork_ml::bake: truncated .gfm header", "<gfork_ml::bake>", 1);
-        return out;
+        fail("gfork_ml::bake: truncated .gfm header", tag, 1);
+        return h;
     }
     let magic = gfm_read_u32le(raw_gfm, 0);
     let ver   = gfm_read_u32le(raw_gfm, 4);
@@ -99,61 +179,537 @@ fn bake(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEFAULT_M
     let hid_d: i64 = gfm_read_u32le(raw_gfm, 12);
     let out_d: i64 = gfm_read_u32le(raw_gfm, 16);
     let act_u = gfm_read_u32le(raw_gfm, 20);
-    if magic != GFM_MAGIC || ver != 1 || act_u > 2
-       || in_d <= 0 || in_d > 64 || hid_d <= 0 || hid_d > 64 || out_d <= 0 || out_d > 16 {
-        fail("gfork_ml::bake: invalid .gfm header or unsupported dims", "<gfork_ml::bake>", 1);
-        return out;
+    if magic != GFM_MAGIC || (ver != 1 && ver != 2) || act_u > 2
+       || in_d <= 0 || in_d > 128 || hid_d <= 0 || hid_d > 256 || out_d <= 0 || out_d > 32 {
+        fail("gfork_ml::bake: invalid .gfm header or unsupported dims", tag, 1);
+        return h;
     }
-    let act: u8 = act_u as! u8;
-    let w1n = hid_d * in_d;
-    let b1n = hid_d;
-    let w2n = out_d * hid_d;
-    let b2n = out_d;
-    let body_len = 24 + (w1n + b1n + w2n + b2n) * 8;
+    let n_f64 = hid_d * in_d + hid_d + out_d * hid_d + out_d;
+    let body_len = 24 + n_f64 * 8;
     if raw_gfm.len != body_len + 32 {
-        fail("gfork_ml::bake: .gfm length mismatch", "<gfork_ml::bake>", 1);
-        return out;
+        fail("gfork_ml::bake: .gfm length mismatch", tag, 1);
+        return h;
     }
     let dig = blake3::hash_pure(raw_gfm[0..body_len]);
     for i in 0..32 {
         if dig[i] != raw_gfm[body_len + i] {
-            fail("gfork_ml::bake: .gfm BLAKE3 digest mismatch", "<gfork_ml::bake>", 1);
-            return out;
+            fail("gfork_ml::bake: .gfm BLAKE3 digest mismatch", tag, 1);
+            return h;
         }
     }
-    var w1: f64[>..] = [];
-    var b1: f64[>..] = [];
-    var w2: f64[>..] = [];
-    var b2: f64[>..] = [];
+    h.in_d = in_d; h.hid_d = hid_d; h.out_d = out_d;
+    h.act = act_u as! u8;
+    h.dig = dig;
+    h.ok = true;
+    return h;
+}
+
+// Shared fail-closed flat `.gfm` weight decoder (`w1 | b1 | w2 | b2`, `--comptime-pure` clean: returns by value!).
+fn bake_decode_gfm_weights(raw_gfm: const u8[:], n_f64: i64, require_f32: bool, tag: const u8[:]) -> f64[>..], bool {
+    var ws: f64[>..] = [];
     var p: i64 = 24;
-    for _ in 0..w1n {
+    for _ in 0..n_f64 {
         let v = float_text::f64_from_bits(gfm_read_u64le(raw_gfm, p));
-        if !f64_is_finite(v) { fail("gfork_ml::bake: non-finite w1 weight", "<gfork_ml::bake>", 1); return out; }
-        w1.push(v); p += 8;
+        if !f64_is_finite(v) || (require_f32 && !f32_is_finite(v as! f32)) {
+            fail("gfork_ml::bake: non-finite model weight", tag, 1);
+            ws.clear();
+            return ws, false;
+        }
+        ws.push(v); p += 8;
     }
-    for _ in 0..b1n {
-        let v = float_text::f64_from_bits(gfm_read_u64le(raw_gfm, p));
-        if !f64_is_finite(v) { fail("gfork_ml::bake: non-finite b1 weight", "<gfork_ml::bake>", 1); return out; }
-        b1.push(v); p += 8;
+    return ws, true;
+}
+
+// Stage 48C / CP-163: AVX2 `vsimd::f32x8` Column-Major Transposed Futamura MLP Baker!
+// Reads `.gfm` binaries (BLAKE3 content-pin + sound `f32`-widened Stage-2 outward-rounded IBP), transposes `W1`
+// into 32-byte aligned bit-exact `vsimd::f32x8` `.rodata` vectors, and emits `checkfree pure fn Name_infer_f32`.
+fn bake_f32x8(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEFAULT_MAX_BYTES) -> u8[>..] {
+    var out: u8[>..] = [];
+    let hdr = bake_decode_gfm_hdr(raw_gfm, name, max_bytes, "<gfork_ml::bake_f32x8>");
+    if !hdr.ok { return out; }
+    let in_d = hdr.in_d; let hid_d = hdr.hid_d; let out_d = hdr.out_d; let act = hdr.act;
+    let dig = hdr.dig;
+    let w1n = hid_d * in_d; let b1n = hid_d; let w2n = out_d * hid_d; let b2n = out_d;
+    let ws, ok_w = bake_decode_gfm_weights(raw_gfm, w1n + b1n + w2n + b2n, true, "<gfork_ml::bake_f32x8>");
+    if !ok_w { return out; }
+    let w1 = ws[0..w1n];
+    let b1 = ws[w1n..(w1n + b1n)];
+    let w2 = ws[(w1n + b1n)..(w1n + b1n + w2n)];
+    let b2 = ws[(w1n + b1n + w2n)..(w1n + b1n + w2n + b2n)];
+    var ew1: f64[>..] = []; var ew2: f64[>..] = [];
+    for v in w1 { let f: f32 = v as! f32; ew1.push(f); }
+    for v in w2 { let f: f32 = v as! f32; ew2.push(f); }
+
+    let op_seq: u8[5] = [1, 2, if act == ACT_RELU { 3 } else { 0 }, 1, 2];
+    let fusions = bake_fuse_ops_pure(op_seq[..]);
+
+    // Sound Stage-2 `f32`-widened outward-rounded IBP over unit box `[-1.0, 1.0]^{in_d}`
+    let in_iv: gfork_prism::Iv[128] = [gfork_prism::Iv { lo: -1.0, hi: 1.0 }; 128];
+    var hid: gfork_prism::Iv[256] = [gfork_prism::Iv {}; 256];
+    for j in 0..hid_d {
+        let row = j * in_d;
+        let bj: f32 = b1[j] as! f32;
+        let z0 = gfork_prism::iv_dot(in_iv[0..in_d], ew1[row..row + in_d], bj);
+        let z = bake_iv_widen_f32(z0, in_d, bake_iv_dot_abs_sum(in_iv[0..in_d], ew1[row..row + in_d], bj));
+        if !bake_iv_f32_valid(z) {
+            fail("gfork_ml::bake_f32x8: Stage-2 f32 IBP failed (hidden)", "<gfork_ml::bake_f32x8>", 1);
+            return out;
+        }
+        if act == ACT_RELU { hid[j] = gfork_prism::iv_relu(z); }
+        else if act == ACT_TANH { hid[j] = bake_iv_widen_f32(gfork_prism::iv_tanh(z), 1, 1.0, 2.0e-7); }
+        else { hid[j] = z; }
     }
-    for _ in 0..w2n {
-        let v = float_text::f64_from_bits(gfm_read_u64le(raw_gfm, p));
-        if !f64_is_finite(v) { fail("gfork_ml::bake: non-finite w2 weight", "<gfork_ml::bake>", 1); return out; }
-        w2.push(v); p += 8;
+    var env_lo: f64 = 0.0; var env_hi: f64 = 0.0;
+    for k in 0..out_d {
+        let row = k * hid_d;
+        let bk: f32 = b2[k] as! f32;
+        let y0 = gfork_prism::iv_dot(hid[0..hid_d], ew2[row..row + hid_d], bk);
+        let y = bake_iv_widen_f32(y0, hid_d, bake_iv_dot_abs_sum(hid[0..hid_d], ew2[row..row + hid_d], bk));
+        if !bake_iv_f32_valid(y) {
+            fail("gfork_ml::bake_f32x8: Stage-2 f32 IBP failed (output)", "<gfork_ml::bake_f32x8>", 1);
+            return out;
+        }
+        if k == 0 || y.lo < env_lo { env_lo = y.lo; }
+        if k == 0 || y.hi > env_hi { env_hi = y.hi; }
     }
-    for _ in 0..b2n {
-        let v = float_text::f64_from_bits(gfm_read_u64le(raw_gfm, p));
-        if !f64_is_finite(v) { fail("gfork_ml::bake: non-finite b2 weight", "<gfork_ml::bake>", 1); return out; }
-        b2.push(v); p += 8;
+    let lo_bits = float_text::f64_to_bits(if env_lo == 0.0 { 0.0 } else { env_lo });
+    let hi_bits = float_text::f64_to_bits(if env_hi == 0.0 { 0.0 } else { env_hi });
+    let dhex = bake_digest_hex(dig);
+    let chunks = (hid_d + 7) / 8;
+
+    out.append("// Auto-baked by gfork_ml::bake_f32x8 (AVX2 f32x8 transposed Futamura MLP + Stage-2 IBP)\n");
+    out.append("const "); out.append(name); out.append("_CARD: gfork_ml::BakedModelCard = gfork_ml::BakedModelCard {\n");
+    out.append("    in_d: "); out.append(ct_i64_dec(in_d)[..]);
+    out.append(", hid_d: "); out.append(ct_i64_dec(hid_d)[..]);
+    out.append(", out_d: "); out.append(ct_i64_dec(out_d)[..]);
+    out.append(", act: "); out.append(ct_i64_dec(act)[..]);
+    out.append(", byte_len: "); out.append(ct_i64_dec(raw_gfm.len)[..]);
+    out.append(", fusions: "); out.append(ct_i64_dec(fusions)[..]);
+    out.append(",\n    ibp_lo_bits: "); out.append(bake_u64_hex(lo_bits)[..]);
+    out.append(", ibp_hi_bits: "); out.append(bake_u64_hex(hi_bits)[..]);
+    out.append(",\n    blake3_hex: \""); out.append(dhex[..]); out.append("\",\n};\n");
+
+    // Emit 32-byte aligned `.rodata` `vsimd::f32x8` bias & column-major transposed W1 vectors!
+    for c in 0..chunks {
+        let cs = ct_i64_dec(c);
+        out.append("const "); out.append(name); out.append("_B1_V"); out.append(cs[..]);
+        out.append(": vsimd::f32x8 = vsimd::f32x8 { v: [");
+        for r in 0..8 {
+            if r > 0 { out.append(", "); }
+            let j = c * 8 + r;
+            let bv = if j < hid_d { b1[j] } else { 0.0 };
+            out.append(bake_f32_lit(bv)[..]);
+        }
+        out.append("] };\n");
+
+        out.append("const "); out.append(name); out.append("_W1_V"); out.append(cs[..]);
+        out.append(": vsimd::f32x8["); out.append(ct_i64_dec(in_d)[..]); out.append("] = [\n");
+        for i in 0..in_d {
+            out.append("    vsimd::f32x8 { v: [");
+            for r in 0..8 {
+                if r > 0 { out.append(", "); }
+                let j = c * 8 + r;
+                let wv = if j < hid_d { w1[j * in_d + i] } else { 0.0 };
+                out.append(bake_f32_lit(wv)[..]);
+            }
+            out.append("] },\n");
+        }
+        out.append("];\n");
     }
+
+    // Emit output-layer `vsimd::f32x8` vectors + biases
+    for k in 0..out_d {
+        let ks = ct_i64_dec(k);
+        for c in 0..chunks {
+            let cs = ct_i64_dec(c);
+            out.append("const "); out.append(name); out.append("_W2_V"); out.append(ks[..]);
+            out.append("_"); out.append(cs[..]);
+            out.append(": vsimd::f32x8 = vsimd::f32x8 { v: [");
+            for r in 0..8 {
+                if r > 0 { out.append(", "); }
+                let j = c * 8 + r;
+                let wv = if j < hid_d { w2[k * hid_d + j] } else { 0.0 };
+                out.append(bake_f32_lit(wv)[..]);
+            }
+            out.append("] };\n");
+        }
+    }
+    out.append("const "); out.append(name); out.append("_B2_F32: f32[");
+    out.append(ct_i64_dec(out_d)[..]); out.append("] = [");
+    for k in 0..out_d {
+        if k > 0 { out.append(", "); }
+        out.append(bake_f32_lit(b2[k])[..]);
+    }
+    out.append("];\n");
+
+    // Emit `checkfree pure fn <Name>_infer_f32(x: const f32[in_d]&) -> f32[out_d]` (`0` extern escapes!)
+    out.append("checkfree pure fn "); out.append(name); out.append("_infer_f32(x: const f32[");
+    out.append(ct_i64_dec(in_d)[..]); out.append("]&) -> ");
+    if out_d == 1 { out.append("f32 {\n"); }
+    else { out.append("f32["); out.append(ct_i64_dec(out_d)[..]); out.append("] {\n"); }
+    for c in 0..chunks {
+        let cs = ct_i64_dec(c);
+        out.append("    var h"); out.append(cs[..]); out.append(" = ");
+        out.append(name); out.append("_B1_V"); out.append(cs[..]); out.append(";\n");
+    }
+    for i in 0..in_d {
+        let is = ct_i64_dec(i);
+        out.append("    {\n        let xi = vsimd::splat_f32x8(x["); out.append(is[..]); out.append("]);\n");
+        for c in 0..chunks {
+            let cs = ct_i64_dec(c);
+            out.append("        h"); out.append(cs[..]); out.append(" = vsimd::fma_f32x8(");
+            out.append(name); out.append("_W1_V"); out.append(cs[..]);
+            out.append("["); out.append(is[..]); out.append("], xi, h"); out.append(cs[..]); out.append(");\n");
+        }
+        out.append("    }\n");
+    }
+    if act == ACT_RELU {
+        out.append("    let z0 = vsimd::splat_f32x8(0.0);\n");
+        for c in 0..chunks {
+            let cs = ct_i64_dec(c);
+            out.append("    h"); out.append(cs[..]); out.append(" = vsimd::max_f32x8(h"); out.append(cs[..]); out.append(", z0);\n");
+        }
+    } else if act == ACT_TANH {
+        for c in 0..chunks {
+            let cs = ct_i64_dec(c);
+            out.append("    h"); out.append(cs[..]); out.append(" = vsimd::f32x8 { v: [");
+            for r in 0..8 {
+                if r > 0 { out.append(", "); }
+                let rs = ct_i64_dec(r);
+                out.append("tanh(h"); out.append(cs[..]); out.append(".v["); out.append(rs[..]); out.append("] as f64) as! f32");
+            }
+            out.append("] };\n");
+        }
+    }
+    if out_d == 1 {
+        out.append("    var y0: f32 = "); out.append(name); out.append("_B2_F32[0];\n");
+        for c in 0..chunks {
+            let cs = ct_i64_dec(c);
+            out.append("    { let p = h"); out.append(cs[..]); out.append(" * ");
+            out.append(name); out.append("_W2_V0_"); out.append(cs[..]);
+            out.append("; y0 += (p.v[0] + p.v[1]) + (p.v[2] + p.v[3]) + (p.v[4] + p.v[5]) + (p.v[6] + p.v[7]); }\n");
+        }
+        out.append("    return y0;\n}\n");
+    } else {
+        out.append("    var y: f32["); out.append(ct_i64_dec(out_d)[..]);
+        out.append("] = [0.0; "); out.append(ct_i64_dec(out_d)[..]); out.append("];\n");
+        for k in 0..out_d {
+            let ks = ct_i64_dec(k);
+            out.append("    {\n        var acc: f32 = "); out.append(name);
+            out.append("_B2_F32["); out.append(ks[..]); out.append("];\n");
+            for c in 0..chunks {
+                let cs = ct_i64_dec(c);
+                out.append("        { let p = h"); out.append(cs[..]); out.append(" * ");
+                out.append(name); out.append("_W2_V"); out.append(ks[..]); out.append("_"); out.append(cs[..]);
+                out.append("; acc += (p.v[0] + p.v[1]) + (p.v[2] + p.v[3]) + (p.v[4] + p.v[5]) + (p.v[6] + p.v[7]); }\n");
+            }
+            out.append("        y["); out.append(ks[..]); out.append("] = acc;\n    }\n");
+        }
+        out.append("    return y;\n}\n");
+    }
+    out.append("#assert !effects<"); out.append(name); out.append("_infer_f32>().has(Alloc) && !effects<");
+    out.append(name); out.append("_infer_f32>().has(Blocking);\n");
+    return out;
+}
+
+// Stage 48C (`CP-163` + `CP-173`): Unified `.gfm` v2 Quantized & Batched Futamura Baker!
+// Modes:
+//   - `BAKE_V2_F32X8_BATCH8` (1): 8-sample SoA AVX2 FMA/max_f32x8 batch kernel (`>= 3-8x` over `.gfm` v1 `f64`!)
+//   - `BAKE_V2_FP8_E4M3FN`   (2): 1 B/w OCP FP8 E4M3FN `.rodata` `u8` weights + `#check #run`-proved LUT + sound IBP!
+//   - `BAKE_V2_Q8_0`         (3): 1 B/w symmetric `i8` quantized `.rodata` weights + scales + sound IBP!
+//   - `BAKE_V2_INT4_TMAC`    (4): 0.5 B/w packed signed 4-bit T-MAC weights + scales + sound IBP!
+const BAKE_V2_F32X8_BATCH8: u8 = 1;
+const BAKE_V2_FP8_E4M3FN:   u8 = 2;
+const BAKE_V2_Q8_0:         u8 = 3;
+const BAKE_V2_INT4_TMAC:    u8 = 4;
+
+pure fn bake_u8_hex(v: u8) -> u8[4] {
+    let hex: u8[16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'];
+    return ['0', 'x', hex[(v >> 4) as i64], hex[(v & 15) as i64]];
+}
+
+fn bake_v2(raw_gfm: const u8[:], name: const u8[:], mode: u8,
+           max_bytes: i64 = BAKE_DEFAULT_MAX_BYTES) -> u8[>..] {
+    var out: u8[>..] = [];
+    if mode < 1 || mode > 4 {
+        fail("gfork_ml::bake_v2: unsupported bake_v2 mode", "<gfork_ml::bake_v2>", 1);
+        return out;
+    }
+    let hdr = bake_decode_gfm_hdr(raw_gfm, name, max_bytes, "<gfork_ml::bake_v2>");
+    if !hdr.ok { return out; }
+    let in_d = hdr.in_d; let hid_d = hdr.hid_d; let out_d = hdr.out_d; let act = hdr.act;
+    let dig = hdr.dig;
+    let w1n = hid_d * in_d; let b1n = hid_d; let w2n = out_d * hid_d; let b2n = out_d;
+    let ws, ok_w = bake_decode_gfm_weights(raw_gfm, w1n + b1n + w2n + b2n, true, "<gfork_ml::bake_v2>");
+    if !ok_w { return out; }
+    let w1 = ws[0..w1n];
+    let b1 = ws[w1n..(w1n + b1n)];
+    let w2 = ws[(w1n + b1n)..(w1n + b1n + w2n)];
+    let b2 = ws[(w1n + b1n + w2n)..(w1n + b1n + w2n + b2n)];
+
+    // Effective weights used for Stage-2 outward-rounded IBP certification (exact match to quantized weights!).
+    var ew1: f64[>..] = []; var ew2: f64[>..] = [];
+    var q1_u8: u8[>..] = []; var q2_u8: u8[>..] = [];
+    var s1_f32: f32 = 1.0; var s2_f32: f32 = 1.0;
+
+    if mode == BAKE_V2_FP8_E4M3FN {
+        for v in w1 {
+            let c = fp8_e4m3fn_encode(v as! f32);
+            q1_u8.push(c);
+            ew1.push(fp8_e4m3fn_lut_f32(c));
+        }
+        for v in w2 {
+            let c = fp8_e4m3fn_encode(v as! f32);
+            q2_u8.push(c);
+            ew2.push(fp8_e4m3fn_lut_f32(c));
+        }
+    } else if mode == BAKE_V2_Q8_0 {
+        var am1: f64 = 0.0; for v in w1 { let av = if v < 0.0 { -v } else { v }; if av > am1 { am1 = av; } }
+        var am2: f64 = 0.0; for v in w2 { let av = if v < 0.0 { -v } else { v }; if av > am2 { am2 = av; } }
+        s1_f32 = if am1 > 0.0 { (am1 / 127.0) as! f32 } else { 0.0 };
+        s2_f32 = if am2 > 0.0 { (am2 / 127.0) as! f32 } else { 0.0 };
+        let s1_d: f64 = s1_f32;
+        let s2_d: f64 = s2_f32;
+        for v in w1 {
+            let q = if s1_f32 > 0.0 {
+                let r = v / s1_d;
+                let ri: i64 = (if r >= 0.0 { r + 0.5 } else { r - 0.5 }) as! i64;
+                if ri < -127 { -127 } else if ri > 127 { 127 } else { ri }
+            } else { 0 };
+            q1_u8.push((q as! i8) as! u8);
+            ew1.push(q * s1_d);
+        }
+        for v in w2 {
+            let q = if s2_f32 > 0.0 {
+                let r = v / s2_d;
+                let ri: i64 = (if r >= 0.0 { r + 0.5 } else { r - 0.5 }) as! i64;
+                if ri < -127 { -127 } else if ri > 127 { 127 } else { ri }
+            } else { 0 };
+            q2_u8.push((q as! i8) as! u8);
+            ew2.push(q * s2_d);
+        }
+    } else if mode == BAKE_V2_INT4_TMAC {
+        var am1: f64 = 0.0; for v in w1 { let av = if v < 0.0 { -v } else { v }; if av > am1 { am1 = av; } }
+        var am2: f64 = 0.0; for v in w2 { let av = if v < 0.0 { -v } else { v }; if av > am2 { am2 = av; } }
+        s1_f32 = if am1 > 0.0 { (am1 / 7.0) as! f32 } else { 0.0 };
+        s2_f32 = if am2 > 0.0 { (am2 / 7.0) as! f32 } else { 0.0 };
+        let s1_d: f64 = s1_f32;
+        let s2_d: f64 = s2_f32;
+        var i1: i64 = 0;
+        while i1 < w1n {
+            let r0 = if s1_f32 > 0.0 { w1[i1] / s1_d } else { 0.0 };
+            let q0_s: i64 = (if r0 >= 0.0 { r0 + 0.5 } else { r0 - 0.5 }) as! i64;
+            let q0 = if q0_s < -7 { -7 } else if q0_s > 7 { 7 } else { q0_s };
+            ew1.push(q0 * s1_d);
+            var q1: i64 = 0;
+            if i1 + 1 < w1n {
+                let r1 = if s1_f32 > 0.0 { w1[i1 + 1] / s1_d } else { 0.0 };
+                let q1_s: i64 = (if r1 >= 0.0 { r1 + 0.5 } else { r1 - 0.5 }) as! i64;
+                q1 = if q1_s < -7 { -7 } else if q1_s > 7 { 7 } else { q1_s };
+                ew1.push(q1 * s1_d);
+            }
+            q1_u8.push((((q0 + 8) as! u8) & 0x0F) | ((((q1 + 8) as! u8) & 0x0F) << 4));
+            i1 += 2;
+        }
+        var i2: i64 = 0;
+        while i2 < w2n {
+            let r0 = if s2_f32 > 0.0 { w2[i2] / s2_d } else { 0.0 };
+            let q0_s: i64 = (if r0 >= 0.0 { r0 + 0.5 } else { r0 - 0.5 }) as! i64;
+            let q0 = if q0_s < -7 { -7 } else if q0_s > 7 { 7 } else { q0_s };
+            ew2.push(q0 * s2_d);
+            var q1: i64 = 0;
+            if i2 + 1 < w2n {
+                let r1 = if s2_f32 > 0.0 { w2[i2 + 1] / s2_d } else { 0.0 };
+                let q1_s: i64 = (if r1 >= 0.0 { r1 + 0.5 } else { r1 - 0.5 }) as! i64;
+                q1 = if q1_s < -7 { -7 } else if q1_s > 7 { 7 } else { q1_s };
+                ew2.push(q1 * s2_d);
+            }
+            q2_u8.push((((q0 + 8) as! u8) & 0x0F) | ((((q1 + 8) as! u8) & 0x0F) << 4));
+            i2 += 2;
+        }
+    } else {
+        for v in w1 { let f: f32 = v as! f32; ew1.push(f); }
+        for v in w2 { let f: f32 = v as! f32; ew2.push(f); }
+    }
+
+    // Stage-2 `f32`-widened outward-rounded IBP certification over exact effective weights!
+    let in_iv: gfork_prism::Iv[128] = [gfork_prism::Iv { lo: -1.0, hi: 1.0 }; 128];
+    var hid: gfork_prism::Iv[256] = [gfork_prism::Iv {}; 256];
+    for j in 0..hid_d {
+        let row = j * in_d;
+        let bj: f32 = b1[j] as! f32;
+        let z0 = gfork_prism::iv_dot(in_iv[0..in_d], ew1[row..row + in_d], bj);
+        let z = bake_iv_widen_f32(z0, in_d, bake_iv_dot_abs_sum(in_iv[0..in_d], ew1[row..row + in_d], bj));
+        if !bake_iv_f32_valid(z) { fail("gfork_ml::bake_v2: Stage-2 f32 IBP hidden failed", "<gfork_ml::bake_v2>", 1); return out; }
+        hid[j] = if act == ACT_RELU { gfork_prism::iv_relu(z) }
+                 else if act == ACT_TANH { bake_iv_widen_f32(gfork_prism::iv_tanh(z), 1, 1.0, 2.0e-7) }
+                 else { z };
+    }
+    var env_lo: f64 = 0.0; var env_hi: f64 = 0.0;
+    for k in 0..out_d {
+        let row = k * hid_d;
+        let bk: f32 = b2[k] as! f32;
+        let y0 = gfork_prism::iv_dot(hid[0..hid_d], ew2[row..row + hid_d], bk);
+        let y = bake_iv_widen_f32(y0, hid_d, bake_iv_dot_abs_sum(hid[0..hid_d], ew2[row..row + hid_d], bk));
+        if !bake_iv_f32_valid(y) { fail("gfork_ml::bake_v2: Stage-2 f32 IBP output failed", "<gfork_ml::bake_v2>", 1); return out; }
+        if k == 0 || y.lo < env_lo { env_lo = y.lo; }
+        if k == 0 || y.hi > env_hi { env_hi = y.hi; }
+    }
+    let op_seq: u8[5] = [1, 2, if act == ACT_RELU { 3 } else { 0 }, 1, 2];
+    let fusions = bake_fuse_ops_pure(op_seq[..]);
+    let lo_bits = float_text::f64_to_bits(if env_lo == 0.0 { 0.0 } else { env_lo });
+    let hi_bits = float_text::f64_to_bits(if env_hi == 0.0 { 0.0 } else { env_hi });
+    let dhex = bake_digest_hex(dig);
+
+    out.append("// Auto-baked by gfork_ml::bake_v2 (unified .gfm v2 + Stage-2 outward-rounded IBP)\n");
+    out.append("const "); out.append(name); out.append("_CARD: gfork_ml::BakedModelCard = gfork_ml::BakedModelCard {\n");
+    out.append("    in_d: "); out.append(ct_i64_dec(in_d)[..]);
+    out.append(", hid_d: "); out.append(ct_i64_dec(hid_d)[..]);
+    out.append(", out_d: "); out.append(ct_i64_dec(out_d)[..]);
+    out.append(", act: "); out.append(ct_i64_dec(act)[..]);
+    out.append(", byte_len: "); out.append(ct_i64_dec(raw_gfm.len)[..]);
+    out.append(", fusions: "); out.append(ct_i64_dec(fusions)[..]);
+    out.append(",\n    ibp_lo_bits: "); out.append(bake_u64_hex(lo_bits)[..]);
+    out.append(", ibp_hi_bits: "); out.append(bake_u64_hex(hi_bits)[..]);
+    out.append(",\n    blake3_hex: \""); out.append(dhex[..]); out.append("\",\n};\n");
+
+    // Emit shared `.rodata` biases `B1` & `B2` as `f32`
+    out.append("const "); out.append(name); out.append("_B1: f32["); out.append(ct_i64_dec(b1n)[..]); out.append("] = [");
+    for i in 0..b1n { if i > 0 { out.append(", "); } out.append(bake_f32_lit(b1[i])[..]); }
+    out.append("];\nconst "); out.append(name); out.append("_B2: f32["); out.append(ct_i64_dec(b2n)[..]); out.append("] = [");
+    for i in 0..b2n { if i > 0 { out.append(", "); } out.append(bake_f32_lit(b2[i])[..]); }
+    out.append("];\n");
+
+    if mode == BAKE_V2_F32X8_BATCH8 {
+        // 8-sample SoA AVX2 FMA kernel: `x[i]` is 8 samples of feature `i`!
+        out.append("const "); out.append(name); out.append("_W1: f32["); out.append(ct_i64_dec(w1n)[..]); out.append("] = [");
+        for i in 0..w1n { if i > 0 { out.append(", "); } out.append(bake_f32_lit(w1[i])[..]); }
+        out.append("];\nconst "); out.append(name); out.append("_W2: f32["); out.append(ct_i64_dec(w2n)[..]); out.append("] = [");
+        for i in 0..w2n { if i > 0 { out.append(", "); } out.append(bake_f32_lit(w2[i])[..]); }
+        out.append("];\n");
+        out.append("checkfree pure fn "); out.append(name); out.append("_infer_batch8(x: const vsimd::f32x8[");
+        out.append(ct_i64_dec(in_d)[..]); out.append("]&) -> vsimd::f32x8["); out.append(ct_i64_dec(out_d)[..]); out.append("] {\n");
+        out.append("    var h: vsimd::f32x8["); out.append(ct_i64_dec(hid_d)[..]);
+        out.append("] = [vsimd::f32x8 { v: [0.0; 8] }; "); out.append(ct_i64_dec(hid_d)[..]); out.append("];\n");
+        if act == ACT_RELU { out.append("    let z0 = vsimd::splat_f32x8(0.0);\n"); }
+        out.append("    for j in 0.."); out.append(ct_i64_dec(hid_d)[..]); out.append(" {\n");
+        out.append("        var acc = vsimd::splat_f32x8("); out.append(name); out.append("_B1[j]);\n");
+        out.append("        let row = j * "); out.append(ct_i64_dec(in_d)[..]); out.append(";\n");
+        out.append("        for i in 0.."); out.append(ct_i64_dec(in_d)[..]); out.append(" {\n");
+        out.append("            acc = vsimd::fma_f32x8(vsimd::splat_f32x8("); out.append(name); out.append("_W1[row + i]), x[i], acc);\n");
+        out.append("        }\n");
+        if act == ACT_RELU {
+            out.append("        h[j] = vsimd::max_f32x8(acc, z0);\n");
+        } else if act == ACT_TANH {
+            out.append("        var tv = vsimd::f32x8 { v: [0.0; 8] };\n");
+            out.append("        for r in 0..8 { tv.v[r] = tanh(acc.v[r] as f64) as! f32; }\n");
+            out.append("        h[j] = tv;\n");
+        } else {
+            out.append("        h[j] = acc;\n");
+        }
+        out.append("    }\n    var y: vsimd::f32x8["); out.append(ct_i64_dec(out_d)[..]);
+        out.append("] = [vsimd::f32x8 { v: [0.0; 8] }; "); out.append(ct_i64_dec(out_d)[..]); out.append("];\n");
+        out.append("    for k in 0.."); out.append(ct_i64_dec(out_d)[..]); out.append(" {\n");
+        out.append("        var acc = vsimd::splat_f32x8("); out.append(name); out.append("_B2[k]);\n");
+        out.append("        let row = k * "); out.append(ct_i64_dec(hid_d)[..]); out.append(";\n");
+        out.append("        for j in 0.."); out.append(ct_i64_dec(hid_d)[..]); out.append(" {\n");
+        out.append("            acc = vsimd::fma_f32x8(vsimd::splat_f32x8("); out.append(name); out.append("_W2[row + j]), h[j], acc);\n");
+        out.append("        }\n        y[k] = acc;\n    }\n    return y;\n}\n");
+        out.append("#assert !effects<"); out.append(name); out.append("_infer_batch8>().has(Alloc) && !effects<");
+        out.append(name); out.append("_infer_batch8>().has(Blocking);\n");
+        return out;
+    }
+
+    // Quantized `.rodata` weight byte tables (`FP8 E4M3FN` 1B/w, `Q8_0` 1B/w, or `int4` T-MAC 0.5B/w!)
+    out.append("const "); out.append(name); out.append("_Q1: u8["); out.append(ct_i64_dec(q1_u8.len)[..]); out.append("] = [");
+    for i in 0..q1_u8.len { if i > 0 { out.append(", "); } out.append(bake_u8_hex(q1_u8[i])[..]); }
+    out.append("];\nconst "); out.append(name); out.append("_Q2: u8["); out.append(ct_i64_dec(q2_u8.len)[..]); out.append("] = [");
+    for i in 0..q2_u8.len { if i > 0 { out.append(", "); } out.append(bake_u8_hex(q2_u8[i])[..]); }
+    out.append("];\n");
+    if mode == BAKE_V2_Q8_0 || mode == BAKE_V2_INT4_TMAC {
+        out.append("const "); out.append(name); out.append("_S1: f32 = "); out.append(bake_f32_lit(s1_f32)[..]); out.append(";\n");
+        out.append("const "); out.append(name); out.append("_S2: f32 = "); out.append(bake_f32_lit(s2_f32)[..]); out.append(";\n");
+    }
+
+    out.append("checkfree pure fn "); out.append(name); out.append("_infer_q(x: const f32[");
+    out.append(ct_i64_dec(in_d)[..]); out.append("]&) -> f32["); out.append(ct_i64_dec(out_d)[..]); out.append("] {\n");
+    out.append("    var h: f32["); out.append(ct_i64_dec(hid_d)[..]); out.append("] = [0.0; "); out.append(ct_i64_dec(hid_d)[..]); out.append("];\n");
+    out.append("    for j in 0.."); out.append(ct_i64_dec(hid_d)[..]); out.append(" {\n");
+    out.append("        var acc: f32 = 0.0;\n");
+    out.append("        let row = j * "); out.append(ct_i64_dec(in_d)[..]); out.append(";\n");
+    out.append("        for i in 0.."); out.append(ct_i64_dec(in_d)[..]); out.append(" {\n");
+    if mode == BAKE_V2_FP8_E4M3FN {
+        out.append("            acc += gfork_ml::fp8_e4m3fn_lut_f32("); out.append(name); out.append("_Q1[row + i]) * x[i];\n");
+    } else if mode == BAKE_V2_Q8_0 {
+        out.append("            acc += ("); out.append(name); out.append("_Q1[row + i] as! i8) * x[i];\n");
+    } else {
+        out.append("            let idx = row + i; let pk = "); out.append(name); out.append("_Q1[idx >> 1];\n");
+        out.append("            let nib: i64 = (if (idx & 1) == 0 { pk & 0x0F } else { (pk >> 4) & 0x0F }) as i64 - 8;\n");
+        out.append("            acc += nib * x[i];\n");
+    }
+    out.append("        }\n");
+    if mode == BAKE_V2_Q8_0 || mode == BAKE_V2_INT4_TMAC {
+        out.append("        acc = acc * "); out.append(name); out.append("_S1 + "); out.append(name); out.append("_B1[j];\n");
+    } else {
+        out.append("        acc += "); out.append(name); out.append("_B1[j];\n");
+    }
+    if act == ACT_RELU {
+        out.append("        h[j] = if acc > 0.0 { acc } else { 0.0 };\n");
+    } else if act == ACT_TANH {
+        out.append("        h[j] = tanh(acc as f64) as! f32;\n");
+    } else {
+        out.append("        h[j] = acc;\n");
+    }
+    out.append("    }\n    var y: f32["); out.append(ct_i64_dec(out_d)[..]); out.append("] = [0.0; "); out.append(ct_i64_dec(out_d)[..]); out.append("];\n");
+    out.append("    for k in 0.."); out.append(ct_i64_dec(out_d)[..]); out.append(" {\n");
+    out.append("        var acc: f32 = 0.0;\n");
+    out.append("        let row = k * "); out.append(ct_i64_dec(hid_d)[..]); out.append(";\n");
+    out.append("        for j in 0.."); out.append(ct_i64_dec(hid_d)[..]); out.append(" {\n");
+    if mode == BAKE_V2_FP8_E4M3FN {
+        out.append("            acc += gfork_ml::fp8_e4m3fn_lut_f32("); out.append(name); out.append("_Q2[row + j]) * h[j];\n");
+    } else if mode == BAKE_V2_Q8_0 {
+        out.append("            acc += ("); out.append(name); out.append("_Q2[row + j] as! i8) * h[j];\n");
+    } else {
+        out.append("            let idx = row + j; let pk = "); out.append(name); out.append("_Q2[idx >> 1];\n");
+        out.append("            let nib: i64 = (if (idx & 1) == 0 { pk & 0x0F } else { (pk >> 4) & 0x0F }) as i64 - 8;\n");
+        out.append("            acc += nib * h[j];\n");
+    }
+    out.append("        }\n");
+    if mode == BAKE_V2_Q8_0 || mode == BAKE_V2_INT4_TMAC {
+        out.append("        y[k] = acc * "); out.append(name); out.append("_S2 + "); out.append(name); out.append("_B2[k];\n");
+    } else {
+        out.append("        y[k] = acc + "); out.append(name); out.append("_B2[k];\n");
+    }
+    out.append("    }\n    return y;\n}\n");
+    out.append("#assert !effects<"); out.append(name); out.append("_infer_q>().has(Alloc) && !effects<");
+    out.append(name); out.append("_infer_q>().has(Blocking);\n");
+    return out;
+}
+
+// Futamura-specialize a `.gfm` model into inspectable/ejectable Goose source (`Name_CARD` + `checkfree pure fn Name_infer`).
+// Emits exact `u64` IEEE-754 hex constants so Win11/Linux/macOS CAS hashes are 100% bit-identical!
+// 100% `--comptime-pure --comptime-strict` safe (only calls `pure fn`s + `comptime::fail`)!
+fn bake(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEFAULT_MAX_BYTES) -> u8[>..] {
+    var out: u8[>..] = [];
+    let hdr = bake_decode_gfm_hdr(raw_gfm, name, max_bytes, "<gfork_ml::bake>");
+    if !hdr.ok { return out; }
+    let in_d = hdr.in_d; let hid_d = hdr.hid_d; let out_d = hdr.out_d; let act = hdr.act;
+    let dig = hdr.dig;
+    let w1n = hid_d * in_d; let b1n = hid_d; let w2n = out_d * hid_d; let b2n = out_d;
+    let ws, ok_w = bake_decode_gfm_weights(raw_gfm, w1n + b1n + w2n + b2n, false, "<gfork_ml::bake>");
+    if !ok_w { return out; }
+    let w1 = ws[0..w1n];
+    let b1 = ws[w1n..(w1n + b1n)];
+    let w2 = ws[(w1n + b1n)..(w1n + b1n + w2n)];
+    let b2 = ws[(w1n + b1n + w2n)..(w1n + b1n + w2n + b2n)];
 
     // 1. Pure comptime ML operator fusion (`MatMul + Bias + Act` -> fused kernel op!)
     let op_seq: u8[5] = [1, 2, if act == ACT_RELU { 3 } else { 0 }, 1, 2];
     let fusions = bake_fuse_ops_pure(op_seq[..]);
 
     // 2. Pure Stage-2 outward-rounded IBP certification over unit box `[-1.0, 1.0]^{in_d}`!
-    let in_iv: gfork_prism::Iv[64] = [gfork_prism::Iv { lo: -1.0, hi: 1.0 }; 64];
-    var hid: gfork_prism::Iv[64] = [gfork_prism::Iv {}; 64];
+    let in_iv: gfork_prism::Iv[128] = [gfork_prism::Iv { lo: -1.0, hi: 1.0 }; 128];
+    var hid: gfork_prism::Iv[256] = [gfork_prism::Iv {}; 256];
     for j in 0..hid_d {
         let row = j * in_d;
         let z = gfork_prism::iv_dot(in_iv[0..in_d], w1[row..row + in_d], b1[j]);

@@ -53,11 +53,12 @@ pure fn vec_to_cost_model(v: const f64[:], base: const egraph::CostModel&) -> eg
 
 // Evaluates one e-node's cost inside e-class `k`, mirroring `egraph::extract_best_with`'s `has_scan[cb]`
 // replacement and masking self-loops (`ca == k`) AND unsolvable child classes (`c_cur >= 1e8`) to `1e18`!
-fn eval_enode_cost(g: egraph::EGraph&, en: egraph::ENode, k: i64,
-                   op_costs: const f64[:], has_scan: const u8[:], c_cur: const f64[:]) -> f64 {
+fn eval_enode_cost_dyn(g: egraph::EGraph&, en: egraph::ENode, k: i64,
+                       op_costs: const f64[:], custom_arities: const u8[:],
+                       has_scan: const u8[:], c_cur: const f64[:]) -> f64 {
     let op_i = en.op as i64;
-    var e = if op_i >= 0 && op_i < NUM_EGRAPH_OPS { op_costs[op_i] } else { 1.0 };
-    let ar = egraph::arity(en.op);
+    var e = if op_i >= 0 && op_i < op_costs.len { op_costs[op_i] } else { 1.0 };
+    let ar = egraph::arity_with(en.op, custom_arities);
     if ar >= 1 {
         let ca = egraph::find(g, en.a) as i64;
         if ca == k || c_cur[ca] >= 1.0e8 { return 1.0e18; }
@@ -76,34 +77,32 @@ fn eval_enode_cost(g: egraph::EGraph&, en: egraph::ENode, k: i64,
     return e;
 }
 
-// Exact analytical `SmoothE` softmin cost + implicit-differentiation gradient over `egraph::EGraph`:
-//   - Mirrors `egraph::extract_best_with`'s `has_scan[rb]` replacement for `OP_INDEX_PROBE`/`OP_ZONE_SKIP`!
-//   - Fails closed (`converged = false`, zero grad) on non-finite/negative `op_costs`, invalid `beta`,
-//     OOB/empty `root_cls`, or divergent cyclic e-graphs.
-fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
-                     beta: f64 = 1.0, iters: i64 = 32) -> SmoothEGrad {
-    var res = SmoothEGrad {};
+// Stage 48C (`CP-159`): Uncapped-opcode analytical `SmoothE` softmin cost + implicit-differentiation gradient
+// over arbitrary custom IRs (`op_costs.len` up to 256 opcodes, custom arities!).
+// Returns `(soft_cost, converged)` and fills `d_op_out[0..min(op_costs.len, d_op_out.len)]`.
+fn smoothe_eval_grad_dyn(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
+                         custom_arities: const u8[:], d_op_out: f64[:],
+                         beta: f64 = 1.0, iters: i64 = 32) -> f64, bool {
+    for i in 0..d_op_out.len { d_op_out[i] = 0.0; }
     let nc = g.parent.len;
     let nn = g.nodes.len;
-    if nc <= 0 || nn <= 0 || g.node_cls.len < nn || op_costs.len < NUM_EGRAPH_OPS || iters <= 0 {
-        return res;
+    let n_ops = op_costs.len;
+    if nc <= 0 || nn <= 0 || g.node_cls.len < nn || n_ops <= 0 || n_ops > 256 || iters <= 0 {
+        return 0.0, false;
     }
-    if !is_finite_f64(beta) || beta <= 0.0 || beta > 1.0e6 { return res; }
-    for op in 0..NUM_EGRAPH_OPS {
-        if !is_finite_f64(op_costs[op]) || op_costs[op] < 0.0 { return res; }
+    if !is_finite_f64(beta) || beta <= 0.0 || beta > 1.0e6 { return 0.0, false; }
+    for op in 0..n_ops {
+        if !is_finite_f64(op_costs[op]) || op_costs[op] < 0.0 { return 0.0, false; }
     }
-    // Bounds-check `root_cls` BEFORE calling `egraph::find`!
     let root_cls_i64: i64 = root_cls;
-    if root_cls_i64 < 0 || root_cls_i64 >= nc { return res; }
+    if root_cls_i64 < 0 || root_cls_i64 >= nc { return 0.0, false; }
     let root: i64 = egraph::find(g, root_cls);
-    if root < 0 || root >= nc { return res; }
+    if root < 0 || root >= nc { return 0.0, false; }
 
-    // Pass `nn` (`g.nodes.len`), NEVER `nc` (`g.parent.len`), to `build_class_csr`!
     var class_csr = csr::CsrSlice<u32> {};
     egraph::build_class_csr(g, nn, class_csr);
-    if csr::slice_get(class_csr, root).len <= 0 { return res; }
+    if csr::slice_get(class_csr, root).len <= 0 { return 0.0, false; }
 
-    // Mirror `egraph::extract_best_with`: mark e-classes that contain an `OP_SCAN` node.
     var has_scan: u8[>..] = [];
     has_scan.resize(nc, 0);
     for i in 0..nn {
@@ -130,7 +129,7 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
             var min_e: f64 = 1.0e30;
             for ni_u in row {
                 let ni = ni_u as i64;
-                let e = eval_enode_cost(g, g.nodes[ni], k, op_costs, has_scan[..], c_cur[..]);
+                let e = eval_enode_cost_dyn(g, g.nodes[ni], k, op_costs, custom_arities, has_scan[..], c_cur[..]);
                 if !is_finite_f64(e) { any_bad = true; break; }
                 enode_cost[ni] = e;
                 if e < min_e { min_e = e; }
@@ -152,14 +151,13 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
             if d > max_diff { max_diff = d; }
             c_nxt[k] = soft_k;
         }
-        if any_bad { return res; }
+        if any_bad { return 0.0, false; }
         for k in 0..nc { c_cur[k] = c_nxt[k]; }
         if max_diff < 1.0e-11 { fwd_converged = true; break; }
     }
-    if !fwd_converged || !is_finite_f64(c_cur[root]) || c_cur[root] >= 1.0e8 { return res; }
-    res.soft_cost = c_cur[root];
+    if !fwd_converged || !is_finite_f64(c_cur[root]) || c_cur[root] >= 1.0e8 { return 0.0, false; }
+    let soft_cost = c_cur[root];
 
-    // Precompute converged per-node softmax weights `w[ni]` inside each class `k` (1 eval per node via `enode_cost`).
     var node_w: f64[>..] = [];
     node_w.resize(nn, 0.0);
     for k in 0..nc {
@@ -168,7 +166,7 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
         var min_e: f64 = 1.0e30;
         for ni_u in row {
             let ni = ni_u as i64;
-            let e = eval_enode_cost(g, g.nodes[ni], k, op_costs, has_scan[..], c_cur[..]);
+            let e = eval_enode_cost_dyn(g, g.nodes[ni], k, op_costs, custom_arities, has_scan[..], c_cur[..]);
             enode_cost[ni] = e;
             if e < min_e { min_e = e; }
         }
@@ -187,13 +185,10 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
         }
         if sum_w > 0.0 {
             let inv = 1.0 / sum_w;
-            for ni_u in row {
-                node_w[ni_u as i64] *= inv;
-            }
+            for ni_u in row { node_w[ni_u as i64] *= inv; }
         }
     }
 
-    // Exact reverse Neumann adjoint propagation: `r_tot = sum_{t=0}^{iters-1} (J^T)^t e_root`.
     var r_cur: f64[>..] = [];
     var r_nxt: f64[>..] = [];
     var r_tot: f64[>..] = [];
@@ -216,7 +211,7 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
                 let w = node_w[ni];
                 if w == 0.0 { continue; }
                 let en = g.nodes[ni];
-                let ar = egraph::arity(en.op);
+                let ar = egraph::arity_with(en.op, custom_arities);
                 if ar >= 1 {
                     let ca = egraph::find(g, en.a) as i64;
                     if ca != k { r_nxt[ca] += rk * w; }
@@ -233,27 +228,41 @@ fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
         }
         for k in 0..nc {
             let v = r_nxt[k];
-            if !is_finite_f64(v) || abs(v) > 1.0e12 { return res; }
+            if !is_finite_f64(v) || abs(v) > 1.0e12 { return 0.0, false; }
             r_cur[k] = v;
             let a = abs(v);
             if a > r_norm { r_norm = a; }
         }
         if r_norm < 1.0e-13 { rev_converged = true; break; }
     }
-    if !rev_converged { return res; }
+    if !rev_converged { return 0.0, false; }
 
+    let out_lim = if n_ops < d_op_out.len { n_ops } else { d_op_out.len };
     for k in 0..nc {
         let rk = r_tot[k];
         if rk == 0.0 { continue; }
         for ni_u in csr::slice_get(class_csr, k) {
             let ni = ni_u as i64;
             let op_i = g.nodes[ni].op as i64;
-            if op_i >= 0 && op_i < NUM_EGRAPH_OPS {
-                res.d_op[op_i] = safe_finite(res.d_op[op_i] + rk * node_w[ni], 0.0);
+            if op_i >= 0 && op_i < out_lim {
+                d_op_out[op_i] = safe_finite(d_op_out[op_i] + rk * node_w[ni], 0.0);
             }
         }
     }
-    res.converged = true;
+    return soft_cost, true;
+}
+
+// Exact analytical `SmoothE` softmin cost + implicit-differentiation gradient over built-in 23-op `egraph::EGraph`.
+fn smoothe_eval_grad(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[:],
+                     beta: f64 = 1.0, iters: i64 = 32) -> SmoothEGrad {
+    var res = SmoothEGrad {};
+    if op_costs.len < NUM_EGRAPH_OPS { return res; }
+    let empty_ar: u8[0] = [];
+    let sc, ok = smoothe_eval_grad_dyn(g, root_cls, op_costs[0..NUM_EGRAPH_OPS], empty_ar[..], res.d_op[..], beta, iters);
+    if ok {
+        res.soft_cost = sc;
+        res.converged = true;
+    }
     return res;
 }
 
