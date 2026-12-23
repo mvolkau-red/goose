@@ -189,10 +189,10 @@ extern fn vring_cap_raw(h: u64) -> i64 = "gs_os_vring_cap";
 extern fn vring_mirrored_raw(h: u64) -> bool = "gs_os_vring_mirrored";
 extern fn vring_write_raw(h: u64, off: i64, src: const u8[:]) -> bool = "gs_os_vring_write";
 extern fn vring_read_raw(h: u64, off: i64, dst: u8[:]) -> bool = "gs_os_vring_read";
-extern fn vring_span_raw(h: u64) -> u8[:] = "gs_os_vring_span";
 
 struct VirtualRing {
     sealed handle:   u64,
+    sealed base:     u64,
     sealed cap:      i64,
     sealed mirrored: bool,
 }
@@ -201,12 +201,21 @@ struct VirtualRing {
 trusted fn vring_create(min_bytes: i64) -> linear VirtualRing, bool {
     let h = vring_create_raw(min_bytes);
     if h == 0 {
-        return VirtualRing { handle: 0, cap: 0, mirrored: false }, false;
+        return VirtualRing { handle: 0, base: 0, cap: 0, mirrored: false }, false;
     }
-    return VirtualRing {
+    var vr = VirtualRing {
         handle: h,
+        base: 0,
         cap: vring_cap_raw(h),
         mirrored: vring_mirrored_raw(h),
+    };
+    let hdr = __raw_slice(vr, h, 8);
+    let bptr: u64 = if TARGET_ARCH == "wasm32" { load_le32(hdr, 0) } else { load_le64(hdr, 0) };
+    return VirtualRing {
+        handle: h,
+        base: bptr,
+        cap: vr.cap,
+        mirrored: vr.mirrored,
     }, true;
 }
 trusted fn vring_cap(r: const VirtualRing&) -> i64 { r.cap }
@@ -220,10 +229,14 @@ trusted fn vring_read(r: const VirtualRing&, off: i64, dst: u8[:]) -> bool {
     return vring_read_raw(r.handle, off, dst);
 }
 // Returns the contiguous `2 * cap` mirrored byte span when `r.mirrored` (else `cap` bytes);
-// valid strictly while `r` is alive (never store beyond `vring_free(r)`).
-trusted fn vring_span(r: const VirtualRing&) -> u8[:] {
-    if r.handle == 0 { return []; }
-    return vring_span_raw(r.handle);
+// borrow-tied to `r` via `__raw_slice_mut` / `__raw_slice` (Axiom A1: cannot outlive `vring_free(r)`!).
+trusted fn vring_span(r: VirtualRing&) -> u8[:] {
+    let n = if r.base == 0 { 0 } else if r.mirrored { r.cap * 2 } else { r.cap };
+    return __raw_slice_mut(r, r.base, n);
+}
+trusted fn vring_span_const(r: const VirtualRing&) -> const u8[:] {
+    let n = if r.base == 0 { 0 } else if r.mirrored { r.cap * 2 } else { r.cap };
+    return __raw_slice(r, r.base, n);
 }
 trusted fn vring_free(r: linear VirtualRing) { vring_free_raw(r.handle); }
 

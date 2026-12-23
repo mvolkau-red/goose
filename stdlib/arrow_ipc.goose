@@ -409,6 +409,7 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
                     for r in 0..nrows {
                         if gfork_columns::chunk_is_valid(tbl, c, r) {
                             let sv = gfork_columns::str_get(tbl, c, r);
+                            assert(data.len <= 0x7FFFFFFF - sv.len);
                             data.append(sv);
                         }
                         binary::write_i32le(offs, data.len as! i32);
@@ -1076,10 +1077,12 @@ fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:],
         let ctbl, cok = fb_deref(fb, cmp_f);
         if !cok { return false; }
         let cf, cfok = fb_field_pos(fb, ctbl, 0);
-        if !cfok { return false; }
-        // FlatBuffers default for `CompressionType` is `0` (`LZ4_FRAME`) when omitted!
+        let mf, mfok = fb_field_pos(fb, ctbl, 1);
+        if !cfok || !mfok { return false; }
+        // FlatBuffers default for `CompressionType` is `0` (`LZ4_FRAME`) and `BodyCompressionMethod` is `0` (`BUFFER`).
         let c: i8 = if cf != 0 { fb[cf] as! i8 } else { COMP_LZ4_FRAME };
-        if c != COMP_LZ4_FRAME && c != COMP_ZSTD { return false; }
+        let m: u8 = if mf != 0 { fb[mf] } else { 0 };
+        if (c != COMP_LZ4_FRAME && c != COMP_ZSTD) || m != 0 { return false; }
         codec = c;
     }
     let bvec, bvok = fb_deref(fb, buf_f);

@@ -44,6 +44,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #ifdef __has_include
 #if __has_include(<linux/tls.h>)
@@ -2618,6 +2619,42 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
         close(fd);
         return 0;
     }
+    /* Auto-raise soft RLIMIT_NOFILE up to min(rlim_max, max_slots + 1024) so stock Linux
+       ulimit -Sn=1024 does not trigger -EMFILE in IORING_REGISTER_FILES and silently
+       downgrade io_uring to epoll! Clamp local `max_slots` (deferring `r->max_slots` update
+       until `ior_u_init` succeeds so epoll fallback keeps original slot capacity!). */
+    int32_t clamped_slots = 0;
+    {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            rlim_t want = (rlim_t)max_slots + 1024u;
+            if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want &&
+                (rl.rlim_max == RLIM_INFINITY || rl.rlim_cur < rl.rlim_max)) {
+                rlim_t target = (rl.rlim_max == RLIM_INFINITY || want <= rl.rlim_max) ? want : rl.rlim_max;
+                struct rlimit nrl;
+                nrl.rlim_cur = target;
+                nrl.rlim_max = rl.rlim_max;
+                if (setrlimit(RLIMIT_NOFILE, &nrl) == 0) rl.rlim_cur = target;
+            }
+            if (rl.rlim_cur != RLIM_INFINITY && (rlim_t)max_slots >= rl.rlim_cur) {
+                if (rl.rlim_cur <= 16u) {
+                    munmap(sqes, sqes_sz);
+                    if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+                    munmap(sq_ptr, sring_sz);
+                    close(fd);
+                    return 0;
+                }
+                int32_t clamped = (rl.rlim_cur > 64u) ? (int32_t)(rl.rlim_cur - 64u) : (int32_t)(rl.rlim_cur - 1u);
+                if (clamped < 16) clamped = (int32_t)(rl.rlim_cur - 1u);
+                if (clamped < max_slots) {
+                    fprintf(stderr, "io_ring: RLIMIT_NOFILE soft=%llu caps IORING_REGISTER_FILES %d->%d (raise ulimit -n)\n",
+                            (unsigned long long)rl.rlim_cur, max_slots, clamped);
+                    max_slots = clamped;
+                    clamped_slots = clamped;
+                }
+            }
+        }
+    }
     int *ftab = (int *)malloc((size_t)max_slots * sizeof(int));
     if (!ftab) {
         munmap(sqes, sqes_sz);
@@ -2677,6 +2714,11 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
         return 0;
     }
     u->ring_fd = fd;
+    if (clamped_slots > 0 && clamped_slots < r->max_slots) {
+        r->max_slots = clamped_slots;
+        for (int32_t i = 0; i < clamped_slots; i++) r->slot_free[i] = clamped_slots - 1 - i;
+        r->slot_free_top = clamped_slots;
+    }
     u->enter_fd = fd;
     u->enter_flags = 0;
     u->ring_fd_reg = 0;

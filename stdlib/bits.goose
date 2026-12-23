@@ -240,7 +240,7 @@ pure fn bf_choose_params(n: i64) -> u32, u32, u32, i64 {
     else if n >= 256 { sl = 64; }
     let sl_i = sl as i64;
     var cap = if n >= 65536 { (n * 114) / 100 + 2 * sl_i }
-              else if n >= 4096 { (n * 116) / 100 + 2 * sl_i }
+              else if n >= 1024 { (n * 118) / 100 + 2 * sl_i }
               else { (n * 130) / 100 + 3 * sl_i };
     let rem = cap % sl_i;
     if rem != 0 { cap += sl_i - rem; }

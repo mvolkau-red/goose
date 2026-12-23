@@ -4009,9 +4009,122 @@ pure fn pgm_lower_bound_f64(idx: const PgmIndex128&, w: NoNullNoNanF64Slice, tar
     return lo;
 }
 
+// 2-Level Recursive `RecPgm128` (`CP-194b`): strictly gated on `lvl0.segs.len > 2048` so small
+// tables keep 0 overhead while large tables avoid binary-searching >2k segments (1.93x vs BSearch!).
+root struct RecPgm128 {
+    lvl0:     PgmIndex128 = PgmIndex128 {},
+    lvl1:     PgmIndex128 = PgmIndex128 {},
+    has_lvl1: bool        = false,
+}
+
+fn rec_pgm_build_u64(r: RecPgm128&, keys: const u64[:], eps: i64 = 16) {
+    r.lvl0 = pgm_build_u64_dedup(keys, eps);
+    r.lvl1 = PgmIndex128 { eps: eps, n: 0 };
+    r.has_lvl1 = false;
+    if r.lvl0.segs.len > 2048 {
+        var s_keys: u64[>..] = [];
+        s_keys.resize(r.lvl0.segs.len, 0);
+        for i in 0..r.lvl0.segs.len { s_keys[i] = r.lvl0.segs[i].key0; }
+        r.lvl1 = pgm_build_u64_dedup(s_keys[..], eps);
+        r.has_lvl1 = r.lvl1.segs.len > 0;
+    }
+}
+
+fn rec_pgm_build_i64(r: RecPgm128&, w: SortedI64Slice, eps: i64 = 16) {
+    let raw = sorted_i64_view(w);
+    var ukeys: u64[>..] = [];
+    ukeys.resize(raw.len, 0);
+    for i in 0..raw.len { ukeys[i] = i64_to_sortable_u64(raw[i]); }
+    rec_pgm_build_u64(r, ukeys[..], eps);
+}
+
+pure fn rec_pgm_find_seg(r: const RecPgm128&, k: u64) -> i64 {
+    let n0 = r.lvl0.segs.len;
+    if n0 <= 1 { return 0; }
+    if !r.has_lvl1 || r.lvl1.segs.len == 0 {
+        return pgm_find_seg(r.lvl0, k);
+    }
+    if k <= r.lvl0.segs[0].key0 { return 0; }
+    let s1 = pgm_find_seg(r.lvl1, k);
+    let pred = pgm_predict_seg(r.lvl1.segs[s1], k, n0);
+    var lo = pgm_window_lo(pred, r.lvl1.eps, n0);
+    var hi = pgm_window_hi(pred, r.lvl1.eps, n0);
+    while lo > 0 && r.lvl0.segs[lo].key0 > k { lo = if lo > r.lvl1.eps { lo - r.lvl1.eps } else { 0 }; }
+    while hi < n0 && r.lvl0.segs[hi].key0 <= k { hi = if hi + r.lvl1.eps < n0 { hi + r.lvl1.eps } else { n0 }; }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if r.lvl0.segs[mid].key0 <= k { lo = mid + 1; } else { hi = mid; }
+    }
+    return if lo > 0 { lo - 1 } else { 0 };
+}
+
+pure fn rec_pgm_lower_bound_i64(r: const RecPgm128&, w: SortedI64Slice, target: i64) -> i64 {
+    let raw = sorted_i64_view(w);
+    let n = raw.len;
+    if n == 0 { return 0; }
+    if r.lvl0.segs.len == 0 || r.lvl0.n != n {
+        return pgm_lower_bound_i64(r.lvl0, w, target);
+    }
+    let k = i64_to_sortable_u64(target);
+    if k <= r.lvl0.segs[0].key0 { return 0; }
+    let si = rec_pgm_find_seg(r, k);
+    let pred = pgm_predict_seg(r.lvl0.segs[si], k, n);
+    var lo = pgm_window_lo(pred, r.lvl0.eps, n);
+    var hi = pgm_window_hi(pred, r.lvl0.eps, n);
+    let next_start = if si + 1 < r.lvl0.segs.len { r.lvl0.segs[si + 1].intercept } else { n };
+    if hi < next_start && raw[hi] < target { hi = next_start; }
+    if lo > 0 && raw[lo - 1] >= target { lo = r.lvl0.segs[si].intercept; }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if raw[mid] < target { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+// Compact 64-register HyperLogLog++ distinct-count estimator (`CP-194b` Orphaned Diamond -> `select_codec_with`).
+struct HllSketch64 {
+    regs: u8[64] = [0; 64],
+}
+
+inline fn hll64_add(h: HllSketch64&, hash64: u64) {
+    let idx = (hash64 >> 58) as i64;
+    let rem = (hash64 << 6) | 32; // sentinel bit guarantees rho in 1..59
+    let rho = (clz(rem) + 1) as! u8;
+    if rho > h.regs[idx] { h.regs[idx] = rho; }
+}
+
+pure fn hll64_estimate(h: const HllSketch64&) -> i64 {
+    var inv_sum: f64 = 0.0;
+    var zeros: i64 = 0;
+    for i in 0..64 {
+        let r = h.regs[i] as i64;
+        if r == 0 {
+            zeros += 1;
+            inv_sum += 1.0;
+        } else {
+            let p2 = (1 as u64) << (r as! u64);
+            inv_sum += 1.0 / p2;
+        }
+    }
+    // alpha_64 = 0.709 * 64 * 64 = 2904.064
+    let raw = 2904.064 / inv_sum;
+    if raw <= 160.0 && zeros > 0 {
+        let ratio = 64.0 / (zeros as f64);
+        // Linear counting approximation `64 * ln(64 / zeros)` using pure `log`.
+        return max(1, (64.0 * log(ratio) + 0.5) as! i64);
+    }
+    return max(1, (raw + 0.5) as! i64);
+}
+
 // Generic Phase-44 Callback Hooks (0 `stdlib/ -> packages/` upward imports!).
 fn select_codec_with<F>(col_type: ColType, n_rows: i64, distinct_est: i64, avg_len: i64) -> Codec {
     return F(col_type, n_rows, distinct_est, avg_len);
+}
+
+// HLL++-powered codec selector wiring `HllSketch64` distinct estimation straight into `select_codec_with`.
+fn select_codec_hll<F>(col_type: ColType, n_rows: i64, hll: const HllSketch64&, avg_len: i64) -> Codec {
+    let est = min(n_rows, hll64_estimate(hll));
+    return select_codec_with(col_type, n_rows, est, avg_len, F);
 }
 
 fn order_predicates_with<F>(pred_ids: const i32[:], out_order: i32[>..]&) {

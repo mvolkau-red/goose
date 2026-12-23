@@ -853,7 +853,7 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     var seeds: StructuralSeed[>..] = [];
     res.seeds_found = parse_structural_seeds_json(u_out[..], fn_name, seeds);
     var chosen: i64[>..] = [];
-    let _, _ = statewalk_dp_select(seeds[..], cfg.reg_budget, chosen);
+    let est_gain, _ = statewalk_dp_select(seeds[..], cfg.reg_budget, chosen);
     res.seeds_selected = chosen.len;
 
     // 3. Query Tier-B Pattern-RAG (`tenant=1`, zero-neural `<0.25 ms`) with target's §8.2 shields enforced!
@@ -896,6 +896,10 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     if res.verdict_pass && !res.savi_rejected {
         res.accepted = true;
         build_unified_diff(file, base_src[..], cand_src, res.diff_out);
+        if chosen.len > 0 || hits.len > 0 {
+            format(res.diff_out, "# evolve_meta: seeds_selected=", chosen.len,
+                   " est_gain_ns=", est_gain, " rag_hits=", hits.len, "\n");
+        }
         var ckey: u8[>..] = [];
         cas::key_hex2("evolve.v1", res.spec_lock_hex[..], dig_hex[..], ckey);
         let _ = cas::put(ckey[..], "diff", res.diff_out[..]);

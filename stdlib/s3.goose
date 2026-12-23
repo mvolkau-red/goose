@@ -68,6 +68,9 @@ root struct S3Client {
 
 fn client_close(c: S3Client&) {
     http_client::pool_close(c.pool);
+    if c.access_key.len > 0 { secure_zero(c.access_key[..]); c.access_key.clear(); }
+    if c.secret_key.len > 0 { secure_zero(c.secret_key[..]); c.secret_key.clear(); }
+    if c.session_token.len > 0 { secure_zero(c.session_token[..]); c.session_token.clear(); }
 }
 
 fn client_init(c: S3Client&, cfg: S3Config) {

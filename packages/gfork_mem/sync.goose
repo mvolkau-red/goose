@@ -150,6 +150,7 @@ fn hub_commit_multi_agent<D>(st: MemStore&, core: gfork_core::GforkCore&, dev: D
         let nid, ok = mem_put_node(st, tenant_id, TrustTier.SessionDraft, 0,
                                    titles[i], payloads[i], payloads[i], 0, 0, now_ms, false);
         if !ok {
+            gfork_core::init_workers(core);
             for prev_n in out_nids { st.chunk_live[prev_n] = 0; }
             out_nids.clear();
             return shared_empty<u8>(), 0, false;
@@ -159,6 +160,7 @@ fn hub_commit_multi_agent<D>(st: MemStore&, core: gfork_core::GforkCore&, dev: D
         store_le64(kbuf[..], 0, nid);
         let l1 = mem_node_l1(st, nid);
         if !gfork_core::enqueue_put(core, agent_ids[i], MEM_TBL_NODES, kbuf[..], l1) {
+            gfork_core::init_workers(core);
             for prev_n in out_nids { st.chunk_live[prev_n] = 0; }
             out_nids.clear();
             return shared_empty<u8>(), 0, false;
@@ -169,6 +171,7 @@ fn hub_commit_multi_agent<D>(st: MemStore&, core: gfork_core::GforkCore&, dev: D
     }
     let cr = gfork_core::commit_batch(core, dev, s);
     if !cr.ok {
+        gfork_core::init_workers(core);
         for prev_n in out_nids { st.chunk_live[prev_n] = 0; }
         out_nids.clear();
         return shared_empty<u8>(), 0, false;
@@ -188,36 +191,37 @@ fn gfmem_export(st: const MemStore&, auth_key32: const u8[32]&, out: u8[>..]&) -
     binary::write_u16le(out, GFMEM_VERSION);
     binary::write_u16le(out, 0);
     binary::write_u64le(out, st.cur_lsn);
-    let root = gfork_columns::rg_mmr_root(st.mmr);
-    out.append(root[..]);
-
     var live_cnt: u32 = 0;
-    for i in 0..st.spans.len {
-        if st.chunk_live[i] != 0 && (st.spans[i].flags & MEM_FLAG_STALE_AST) == 0 {
-            live_cnt += 1;
-        }
-    }
-    binary::write_u32le(out, live_cnt);
-
+    var bundle_mmr = gfork_columns::RgCompactMmr {};
+    gfork_columns::rg_mmr_init(bundle_mmr);
     var sc0: u8[>..] = [];
     var sc1: u8[>..] = [];
+    var rec_buf: u8[>..] = [];
     for i in 0..st.spans.len {
         if st.chunk_live[i] == 0 || (st.spans[i].flags & MEM_FLAG_STALE_AST) != 0 { continue; }
+        live_cnt += 1;
         let sp = st.spans[i];
         let pv = st.provs[i];
         // Belt-and-suspenders scrub on export: guarantees 0 raw secret/PII bytes in `.gfmem`!
         let _ = mem_scrub_text(mem_node_l0(st, i), sc0);
         let _ = mem_scrub_text(mem_node_l1(st, i), sc1);
-        out.push(sp.trust);
-        out.push(sp.flags & (~MEM_FLAG_FSST_COMP));
-        binary::write_u32le(out, pv.tenant_id);
-        binary::write_u64le(out, pv.ast_hash);
-        binary::write_u64le(out, pv.hlc);
-        binary::write_u32le(out, sc0.len as! u32);
-        out.append(sc0[..]);
-        binary::write_u32le(out, sc1.len as! u32);
-        out.append(sc1[..]);
+        var ndig: u8[32] = [0; 32];
+        blake3::hash_into(sc1[..], ndig);
+        let _ = gfork_columns::rg_mmr_append(bundle_mmr, ndig);
+        rec_buf.push(sp.trust);
+        rec_buf.push(sp.flags & (~MEM_FLAG_FSST_COMP));
+        binary::write_u32le(rec_buf, pv.tenant_id);
+        binary::write_u64le(rec_buf, pv.ast_hash);
+        binary::write_u64le(rec_buf, pv.hlc);
+        binary::write_u32le(rec_buf, sc0.len as! u32);
+        rec_buf.append(sc0[..]);
+        binary::write_u32le(rec_buf, sc1.len as! u32);
+        rec_buf.append(sc1[..]);
     }
+    let root = gfork_columns::rg_mmr_root(bundle_mmr);
+    out.append(root[..]);
+    binary::write_u32le(out, live_cnt);
+    out.append(rec_buf[..]);
     let tag = blake3::keyed_hash(auth_key32, out[..]);
     out.append(tag[..]);
     return true;
@@ -239,7 +243,9 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
     let tla_flags: u8 = MEM_FLAG_TLA_IND | MEM_FLAG_TLA_BUG | MEM_FLAG_TLA_TYPE;
     let priv_flags: u8 = MEM_FLAG_ESSENTIAL | MEM_FLAG_PINNED | tla_flags;
 
-    // Pass 1 (Atomic Validation): verify ALL record bounds, exact EOF, HLC drift & TrustTier BEFORE mutating `st`!
+    // Pass 1 (Atomic Validation): verify ALL record bounds, exact EOF, `mmr_root`, HLC drift & TrustTier BEFORE mutating `st`!
+    var vmmr = gfork_columns::RgCompactMmr {};
+    gfork_columns::rg_mmr_init(vmmr);
     var vpos: i64 = 52;
     for _ in 0..n_nodes {
         if vpos + 30 > body_len { return 0, false; }
@@ -253,6 +259,9 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
         let l1_len = binary::u32le(bundle, vpos) as i64;
         vpos += 4;
         if l1_len < 0 || l1_len > body_len - vpos { return 0, false; }
+        var ndig: u8[32] = [0; 32];
+        blake3::hash_into(bundle[vpos..vpos + l1_len], ndig);
+        let _ = gfork_columns::rg_mmr_append(vmmr, ndig);
         vpos += l1_len;
         if hlc != 0 && !gfork_crdt::hlc_within_drift(hlc, now_ms, 5000) { return 0, false; }
         let tier = trust_from_u8(trust_b);
@@ -260,6 +269,8 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
         if tier != TrustTier.VerifierProved && (flags_b & tla_flags) != 0 { return 0, false; }
     }
     if vpos != body_len { return 0, false; }
+    let got_root = gfork_columns::rg_mmr_root(vmmr);
+    if !crypto::ct_eq(got_root[..], bundle[16..48]) { return 0, false; }
 
     // Pass 2 (Commit): all records validated -> admit cleanly into `st`.
     var pos: i64 = 52;

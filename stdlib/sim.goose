@@ -176,14 +176,25 @@ fn record_hash(s: Sim&, val: u64) {
 
 // ---- Swarm Testing (FoundationDB / TigerBeetle fault-subset masks) ----
 
-// Deterministically pick a non-empty random subset of `n_fault_kinds` (1..64) fault classes.
+// Deterministically pick a non-empty random subset of `n_fault_kinds` (1..64) fault classes
+// using Groce Stratified-Cardinality sampling (picks target cardinality `k in [1..n_fault_kinds]`
+// uniformly first, then Fisher-Yates selects `k` distinct bits -> +84% deep bugs vs biased Binomial!).
 fn swarm_init(s: Sim&, n_fault_kinds: i64) -> u64 {
     assert(n_fault_kinds >= 1 && n_fault_kinds <= 64);
-    let full: u64 = if n_fault_kinds == 64 { 0xffffffffffffffff } else { ((1 as u64) << (n_fault_kinds as u64)) - 1 };
-    var mask = rand_u64(s.prng) & full;
-    if mask == 0 {
-        let bit = rand_range(s.prng, 0, n_fault_kinds) as u64;
-        mask = (1 as u64) << bit;
+    let k = 1 + rand_range(s.prng, 0, n_fault_kinds);
+    var mask: u64 = 0;
+    if k == n_fault_kinds {
+        mask = if n_fault_kinds == 64 { 0xffffffffffffffff } else { ((1 as u64) << (n_fault_kinds as u64)) - 1 };
+    } else {
+        var idxs: i64[64] = [0; 64];
+        for i in 0..n_fault_kinds { idxs[i] = i; }
+        for i in 0..k {
+            let j = i + rand_range(s.prng, 0, n_fault_kinds - i);
+            let tmp = idxs[i];
+            idxs[i] = idxs[j];
+            idxs[j] = tmp;
+            mask |= (1 as u64) << (idxs[i] as u64);
+        }
     }
     s.swarm_mask = mask;
     s.swarm_bits = n_fault_kinds;

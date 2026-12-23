@@ -1394,12 +1394,112 @@ fn ledger_open<F>(path: const u8[:],
     return true;
 }
 
+const CKPT_XIDS_MAGIC: u32 = 0x53444958; // "XIDS" optional completed-transfer dedup tail
+
+fn encode_completed_xfr_tail(eng: const LedgerEngine&, max_extra: i64, out: u8[>..]&) -> bool {
+    var done_idxs: i64[>..] = [];
+    for i in 0..eng.transfers.len {
+        if i < eng.xfr_states.len && eng.xfr_states[i] != XFR_ST_PENDING {
+            done_idxs.push(i);
+        }
+    }
+    if done_idxs.len == 0 && eng.cold_xfr_descs.len == 0 { return true; }
+    var descs: bits::BinaryFuseDesc[>..] = [];
+    for d in eng.cold_xfr_descs { descs.push(d); }
+    var fp: u16[>..] = [];
+    for f in eng.cold_xfr_fp { fp.push(f); }
+    let direct_bytes = 16 + done_idxs.len * 129 + descs.len * 36 + fp.len * 2;
+    if direct_bytes > max_extra && done_idxs.len > 0 {
+        var khs: u64[>..] = [];
+        for di in done_idxs { khs.push(hash_u128(eng.transfers[di].id)); }
+        if bits::bf16_append_slab(khs[..], descs, fp) {
+            done_idxs.clear();
+        }
+    }
+    let need = 16 + done_idxs.len * 129 + descs.len * 36 + fp.len * 2;
+    if need > max_extra { return false; }
+    binary::write_u32le(out, CKPT_XIDS_MAGIC);
+    binary::write_u32le(out, done_idxs.len as! u32);
+    binary::write_u32le(out, descs.len as! u32);
+    binary::write_u32le(out, fp.len as! u32);
+    var tbuf: u8[128] = [0; 128];
+    for di in done_idxs {
+        encode_transfer_128(eng.transfers[di], tbuf[..], 0);
+        out.append(tbuf[..]);
+        out.push(eng.xfr_states[di]);
+    }
+    for d in descs {
+        binary::write_u64le(out, d.seed);
+        binary::write_u32le(out, d.seg_len);
+        binary::write_u32le(out, d.seg_len_mask);
+        binary::write_u32le(out, d.seg_cnt_len);
+        binary::write_u64le(out, d.fp_off as! u64);
+        binary::write_u64le(out, d.fp_len as! u64);
+    }
+    for f in fp {
+        binary::write_u16le(out, f);
+    }
+    return true;
+}
+
+fn decode_completed_xfr_tail(eng: LedgerEngine&, tail: const u8[:]) -> bool {
+    if tail.len == 0 { return true; }
+    if tail.len < 16 || binary::u32le(tail, 0) != CKPT_XIDS_MAGIC { return false; }
+    let n_done = binary::u32le(tail, 4) as i64;
+    let n_descs = binary::u32le(tail, 8) as i64;
+    let n_fp = binary::u32le(tail, 12) as i64;
+    if n_done < 0 || n_descs < 0 || n_fp < 0 || n_done > eng.max_transfers { return false; }
+    let expect = 16 + n_done * 129 + n_descs * 36 + n_fp * 2;
+    if expect != tail.len { return false; }
+    var pos: i64 = 16;
+    for _ in 0..n_done {
+        let xf = decode_transfer_128(tail, pos);
+        let st = tail[pos + 128];
+        pos += 129;
+        let ex, sl = xfr_lookup(eng, xf.id);
+        if ex >= 0 { continue; }
+        if sl < 0 || eng.transfers.len >= eng.max_transfers { return false; }
+        let idx = eng.transfers.len as! i32;
+        eng.transfers.push(xf);
+        eng.xfr_states.push(st);
+        eng.xfr_ht[sl as i64] = idx + 1;
+        eng.xfr_h2[sl as i64] = ledger_h2(hash_u128(xf.id));
+    }
+    for _ in 0..n_descs {
+        let d = bits::BinaryFuseDesc {
+            seed:         binary::u64le(tail, pos),
+            seg_len:      binary::u32le(tail, pos + 8),
+            seg_len_mask: binary::u32le(tail, pos + 12),
+            seg_cnt_len:  binary::u32le(tail, pos + 16),
+            fp_off:       binary::u64le(tail, pos + 20) as! i64,
+            fp_len:       binary::u64le(tail, pos + 28) as! i64,
+        };
+        if d.fp_off < 0 || d.fp_len < 0 || d.fp_off > n_fp || d.fp_len > n_fp - d.fp_off { return false; }
+        if d.fp_len > 0 && (d.seg_len == 0 || (d.seg_len & (d.seg_len - 1)) != 0 ||
+                            d.seg_len_mask != d.seg_len - 1 || d.seg_cnt_len == 0) {
+            return false;
+        }
+        eng.cold_xfr_descs.push(d);
+        pos += 36;
+    }
+    for _ in 0..n_fp {
+        eng.cold_xfr_fp.push(binary::u16le(tail, pos));
+        pos += 2;
+    }
+    return true;
+}
+
 fn replay_one_batch_val(eng: LedgerEngine&, val: const u8[:],
                         accts_buf: Account[>..]&, xfrs_buf: Transfer[>..]&,
                         errs: BatchResult[>..]&) -> bool {
     if val.len < BATCH_WIRE_HDR { return false; }
     let tag = val[0];
     if tag == BATCH_TAG_CKPT { return apply_ledger_checkpoint(eng, val); }
+    if tag == BATCH_TAG_CKPT_PART {
+        if val.len < CKPT_PART_HDR { return false; }
+        let want_crc = binary::u32le(val, 49);
+        return crc32c(val[CKPT_PART_HDR..], crc32c(val[0..49], 0)) == want_crc;
+    }
     let cnt = binary::u32le(val, 1) as i64;
     let bts = binary::u64le(val, 5);
     if cnt < 0 || cnt > MAX_LEDGER_BATCH || BATCH_WIRE_HDR + cnt * 128 != val.len { return false; }
@@ -1430,8 +1530,9 @@ fn checkpoint_ledger_wal<D>(eng: const LedgerEngine&, core: gfork_core::GforkCor
     }
     let n_a = eng.accounts.len;
     let n_p = pend_idxs.len;
+    let max_frame = gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 32;
     let total_bytes = CKPT_WIRE_HDR + n_a * 128 + n_p * 136;
-    if total_bytes > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 32 {
+    if total_bytes > max_frame {
         return 0, false;
     }
     var buf: u8[>..] = [];
@@ -1459,6 +1560,7 @@ fn checkpoint_ledger_wal<D>(eng: const LedgerEngine&, core: gfork_core::GforkCor
         binary::put_u64le(buf[..], pos, exp_ts);
         pos += 8;
     }
+    if !encode_completed_xfr_tail(eng, max_frame - buf.len, buf) { return 0, false; }
     let body_crc = crc32c(buf[CKPT_WIRE_HDR..], crc32c(buf[0..33], 0));
     binary::put_u32le(buf[..], 33, body_crc);
 
@@ -1483,7 +1585,8 @@ fn apply_ledger_checkpoint(eng: LedgerEngine&, val: const u8[:]) -> bool {
     let n_p = binary::u32le(val, 29) as i64;
     let want_crc = binary::u32le(val, 33);
     if n_a < 0 || n_p < 0 || n_a > eng.max_accounts || n_p > eng.max_transfers { return false; }
-    if CKPT_WIRE_HDR + n_a * 128 + n_p * 136 != val.len { return false; }
+    let base_len = CKPT_WIRE_HDR + n_a * 128 + n_p * 136;
+    if val.len < base_len { return false; }
     let got_crc = crc32c(val[CKPT_WIRE_HDR..], crc32c(val[0..33], 0));
     if got_crc != want_crc { return false; }
     ledger_init(eng, eng.max_accounts, eng.max_transfers);
@@ -1515,15 +1618,16 @@ fn apply_ledger_checkpoint(eng: LedgerEngine&, val: const u8[:]) -> bool {
             heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
         }
     }
+    if val.len > base_len && !decode_completed_xfr_tail(eng, val[base_len..]) { return false; }
     eng.last_ts = last_ts;
     eng.batches_ok = saved_batches;
     return audit_global_conservation(eng);
 }
 
 // Deterministically replays durable `LEDGER_TABLE_ID` batch & checkpoint frames across Cold (`O_DIRECT` + BLAKE3)
-// -> Warm -> Hot in strict monotonic LSN order, jumping directly from the latest verified checkpoint if present!
-fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
-                           dev: D&, s: sim::Sim&) -> bool {
+// -> Warm -> Hot in strict monotonic LSN order, jumping directly from the latest verified single or multi-part checkpoint!
+fn replay_from_core_dev_single<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
+                                  dev: D&, s: sim::Sim&) -> bool {
     ledger_init(eng, eng.max_accounts, eng.max_transfers);
     var accts_buf: Account[>..] = [];
     var xfrs_buf:  Transfer[>..] = [];
@@ -1603,6 +1707,11 @@ fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore
         }
     }
     return audit_global_conservation(eng);
+}
+
+fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
+                           dev: D&, s: sim::Sim&) -> bool {
+    return replay_multi_ckpt_from_core_dev(eng, core, dev, s);
 }
 
 // Stage 41B S3 DR Replay: hydrates encrypted/verified `LEDGER_TABLE_ID` Cold chunks directly from
@@ -1957,6 +2066,10 @@ fn checkpoint_ledger_wal_multi<D>(eng: const LedgerEngine&, core: gfork_core::Gf
             binary::put_u64le(buf[..], pos, exp_ts);
             pos += 8;
         }
+        if pi == total_parts - 1 {
+            let max_frame = gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 48;
+            if !encode_completed_xfr_tail(eng, max_frame - buf.len, buf) { return 0, 0, false; }
+        }
         let crc = crc32c(buf[CKPT_PART_HDR..], crc32c(buf[0..49], 0));
         binary::put_u32le(buf[..], 49, crc);
         let ck = str("lb/ckpt/", ckpt_id, "/", pi);
@@ -2065,7 +2178,7 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
             best_batches = binary::u64le(fv0, 33);
         }
     }
-    if best_id == 0 { return replay_from_core_dev(eng, core, dev, s); }
+    if best_id == 0 { return replay_from_core_dev_single(eng, core, dev, s); }
     ledger_init(eng, eng.max_accounts, eng.max_transfers);
     for want_p in 0..best_nparts {
         for j in 0..p_ids.len {
@@ -2073,7 +2186,8 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
                 let fv = p_slab[p_offs[j]..p_offs[j] + p_lens[j]];
                 let na = binary::u32le(fv, 41) as i64;
                 let np = binary::u32le(fv, 45) as i64;
-                if CKPT_PART_HDR + na * 128 + np * 136 != fv.len { return false; }
+                let base_part_len = CKPT_PART_HDR + na * 128 + np * 136;
+                if fv.len < base_part_len { return false; }
                 var pos = CKPT_PART_HDR;
                 for _ in 0..na {
                     let a = decode_account_128(fv, pos);
@@ -2101,6 +2215,9 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
                     if exp_ts > 0 {
                         heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
                     }
+                }
+                if fv.len > base_part_len && !decode_completed_xfr_tail(eng, fv[base_part_len..]) {
+                    return false;
                 }
                 break;
             }

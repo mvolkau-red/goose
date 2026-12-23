@@ -338,6 +338,7 @@ root struct ContractSnapshot {
     name_index:            dictionary<u64, i64>  = dictionary<u64, i64> {},
     has_version_fence:     bool                  = false,
     has_fence_require_all: bool                  = false,
+    saw_fence_disable:     bool                  = false,
     fence_ver_dynamic:     bool                  = false,
     max_fence_ver:         u32                   = 0,
     bad_migrate_ver:       bool                  = false,
@@ -630,13 +631,16 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                         }
                     }
                 } else if tok == "fence_require_all" {
-                    // Require explicit `fence_require_all = true` assignment (never `false` or `: bool` field decl!).
+                    // Require explicit `fence_require_all = true` assignment (never `false`, `==`, or field decl)
+                    // AND fail-closed if any explicit `fence_require_all = false` disables quorum enforcement!
                     let q = skip_ws_comments(src, i);
                     if q < src.len && src[q] == '=' && (q + 1 >= src.len || src[q + 1] != '=') {
                         var vp = skip_ws_comments(src, q + 1);
                         let vs = vp;
                         while vp < src.len && is_ident_ch(src[vp]) { vp += 1; }
-                        if src[vs..vp] == "true" { snap.has_fence_require_all = true; }
+                        let vtok = src[vs..vp];
+                        if vtok == "true" { snap.has_fence_require_all = true; }
+                        else if vtok == "false" { snap.saw_fence_disable = true; snap.has_fence_require_all = false; }
                     }
                 }
             }
@@ -691,7 +695,7 @@ struct StaticDiffResult {
 fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&, reason_out: u8[>..]&) -> StaticDiffResult {
     reason_out.clear();
     var r = StaticDiffResult {};
-    r.has_fence_require_all = new_c.has_fence_require_all;
+    r.has_fence_require_all = new_c.has_fence_require_all && !new_c.saw_fence_disable;
     if new_c.bad_migrate_ver {
         r.has_breaking_wire = true;
         reason_out.append("invalid_migrate_ver");

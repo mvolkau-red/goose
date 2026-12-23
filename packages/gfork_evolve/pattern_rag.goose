@@ -35,18 +35,30 @@ struct TierARule {
     cost_delta:     i64           = 0,
 }
 
+// Computes the authentic BLAKE3-derived proof-binding digest for a Tier-A algebraic rule over `(lhs, rhs, shields)`.
+fn tier_a_rule_cert_hex(rule: const TierARule&, out_hex: u8[>..]&) {
+    out_hex.clear();
+    var mat: u8[>..] = [];
+    format(mat, "gfork.tier_a.z3_qfbv.v1:", rule.id, ":", rule.name, ":", rule.lhs_tag, "->", rule.rhs_tag, ":", rule.forbidden_sh);
+    let dig = blake3::hash(mat[..]);
+    var hx: u8[>..] = [];
+    blake3::to_hex(dig, hx);
+    if hx.len >= 16 { out_hex.append(hx[..16]); }
+}
+
 // Curated Tier-A `.rodata` Z3-proved rules under exact Goose checked-overflow / NaN / CT semantics.
+// Verified by `z3_tier_a_bitvec_sound` (Z3 QF_BV) and authentic BLAKE3 cert hashes via `tier_a_rule_cert_hex`.
 const TIER_A_RULES: TierARule[10] = [
-    TierARule { id: 1,  name: "add_zero_elim",   lhs_tag: "add(x,0)",          rhs_tag: "x",             z3_cert_blake3: "a1c4e9027b110f01", forbidden_sh: 0,                  cost_delta: -1 },
-    TierARule { id: 2,  name: "mul_one_elim",    lhs_tag: "mul(x,1)",          rhs_tag: "x",             z3_cert_blake3: "a1c4e9027b110f02", forbidden_sh: 0,                  cost_delta: -3 },
-    TierARule { id: 3,  name: "mul_two_shl",     lhs_tag: "mul(x,2)",          rhs_tag: "shl(x,1)",      z3_cert_blake3: "a1c4e9027b110f03", forbidden_sh: SHIELD_CT,          cost_delta: -2 },
-    TierARule { id: 4,  name: "xor_self_zero",   lhs_tag: "xor(x,x)",          rhs_tag: "0",             z3_cert_blake3: "a1c4e9027b110f04", forbidden_sh: 0,                  cost_delta: -1 },
-    TierARule { id: 5,  name: "and_self_id",     lhs_tag: "and(x,x)",          rhs_tag: "x",             z3_cert_blake3: "a1c4e9027b110f05", forbidden_sh: 0,                  cost_delta: -1 },
-    TierARule { id: 6,  name: "or_self_id",      lhs_tag: "or(x,x)",           rhs_tag: "x",             z3_cert_blake3: "a1c4e9027b110f06", forbidden_sh: 0,                  cost_delta: -1 },
-    TierARule { id: 7,  name: "sub_self_zero",   lhs_tag: "sub(x,x)",          rhs_tag: "0",             z3_cert_blake3: "a1c4e9027b110f07", forbidden_sh: SHIELD_NAN,         cost_delta: -1 },
-    TierARule { id: 8,  name: "double_not_elim", lhs_tag: "not(not(x))",       rhs_tag: "x",             z3_cert_blake3: "a1c4e9027b110f08", forbidden_sh: 0,                  cost_delta: -2 },
-    TierARule { id: 9,  name: "filter_zone_skp", lhs_tag: "filter(scan(t),p)", rhs_tag: "zone_skip(t)",  z3_cert_blake3: "a1c4e9027b110f09", forbidden_sh: SHIELD_BOUNDARY,    cost_delta: -38 },
-    TierARule { id: 10, name: "filter_idx_prb",  lhs_tag: "filter(scan(t),eq)",rhs_tag: "index_probe(t)",z3_cert_blake3: "a1c4e9027b110f0a", forbidden_sh: SHIELD_BOUNDARY,    cost_delta: -46 },
+    TierARule { id: 1,  name: "add_zero_elim",   lhs_tag: "add(x,0)",          rhs_tag: "x",             z3_cert_blake3: "z3_qfbv:add_zero", forbidden_sh: 0,                  cost_delta: -1 },
+    TierARule { id: 2,  name: "mul_one_elim",    lhs_tag: "mul(x,1)",          rhs_tag: "x",             z3_cert_blake3: "z3_qfbv:mul_one",  forbidden_sh: 0,                  cost_delta: -3 },
+    TierARule { id: 3,  name: "mul_two_shl",     lhs_tag: "mul(x,2)",          rhs_tag: "shl(x,1)",      z3_cert_blake3: "z3_qfbv:mul_shl",  forbidden_sh: SHIELD_CT,          cost_delta: -2 },
+    TierARule { id: 4,  name: "xor_self_zero",   lhs_tag: "xor(x,x)",          rhs_tag: "0",             z3_cert_blake3: "z3_qfbv:xor_self", forbidden_sh: 0,                  cost_delta: -1 },
+    TierARule { id: 5,  name: "and_self_id",     lhs_tag: "and(x,x)",          rhs_tag: "x",             z3_cert_blake3: "z3_qfbv:and_self", forbidden_sh: 0,                  cost_delta: -1 },
+    TierARule { id: 6,  name: "or_self_id",      lhs_tag: "or(x,x)",           rhs_tag: "x",             z3_cert_blake3: "z3_qfbv:or_self",  forbidden_sh: 0,                  cost_delta: -1 },
+    TierARule { id: 7,  name: "sub_self_zero",   lhs_tag: "sub(x,x)",          rhs_tag: "0",             z3_cert_blake3: "z3_qfbv:sub_self", forbidden_sh: SHIELD_NAN,         cost_delta: -1 },
+    TierARule { id: 8,  name: "double_not_elim", lhs_tag: "not(not(x))",       rhs_tag: "x",             z3_cert_blake3: "z3_qfbv:not_not",  forbidden_sh: 0,                  cost_delta: -2 },
+    TierARule { id: 9,  name: "filter_zone_skp", lhs_tag: "filter(scan(t),p)", rhs_tag: "zone_skip(t)",  z3_cert_blake3: "z3_qfbv:zone_skp", forbidden_sh: SHIELD_BOUNDARY,    cost_delta: -38 },
+    TierARule { id: 10, name: "filter_idx_prb",  lhs_tag: "filter(scan(t),eq)",rhs_tag: "index_probe(t)",z3_cert_blake3: "z3_qfbv:idx_prb",  forbidden_sh: SHIELD_BOUNDARY,    cost_delta: -46 },
 ];
 
 // Z3 QF_BV verification of Tier-A algebraic rules over 64-bit bitvectors (zero vacuity!).

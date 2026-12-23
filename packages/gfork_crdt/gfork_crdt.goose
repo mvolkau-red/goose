@@ -11,7 +11,7 @@ namespace gfork_crdt;
 import std, os, binary, blake3, vsimd, comptime;
 
 const MAX_REPLICAS:     i64 = 64;
-const MAX_CLOUD_DOTS:   i64 = 64;
+const MAX_CLOUD_DOTS:   i64 = 512;
 const MAX_HLC_DRIFT_MS: u64 = 5000;
 const MAX_HLC_MS:       u64 = 0xFFFFFFFFFFFF; // 48-bit physical ms
 const U64_MAX:          u64 = 0xFFFFFFFFFFFFFFFF;
@@ -92,8 +92,8 @@ struct Dot {
 }
 
 struct DotContext {
-    vv:           u64[64] = [0; 64],
-    cloud:        Dot[64] = [Dot {}; 64],
+    vv:           u64[64]  = [0; 64],
+    cloud:        Dot[512] = [Dot {}; 512],
     cloud_len:    i64 = 0,
     epoch:        u32 = 0,
     max_replicas: u16 = 64,
@@ -465,6 +465,63 @@ fn dk_diff<V>(local: const DotKernel<V>&, remote_ctx: const DotContext&, delta_o
         if ctx_dots > (local.entries.len as! u64) { any_change = true; }
     }
     if !any_change { return false; }
+    // Minimal delta fast path: ship ONLY unseen live entries + removed dots (preventing full-state O(N) storms!)
+    // Falls back to full-state `local` only if minimal delta dots overflow `MAX_CLOUD_DOTS`.
+    var min_ctx = DotContext { epoch: local.ctx.epoch, max_replicas: local.ctx.max_replicas };
+    var min_entries: DotEntry<V>[>..] = [];
+    var min_ok = true;
+    var total_vv: u64 = 0;
+    for r in 0..lim {
+        if local.ctx.vv[r] > 4096 - total_vv { min_ok = false; break; }
+        total_vv += local.ctx.vv[r];
+    }
+    if min_ok && total_vv <= 4096 {
+        // 1. Add all live entries unseen by `remote_ctx`
+        for e in local.entries {
+            if !ctx_contains(remote_ctx, e.replica, e.seq) {
+                if !ctx_add_dot(min_ctx, e.replica, e.seq) { min_ok = false; break; }
+                min_entries.push(e);
+            }
+        }
+        // 2. Add any removed dots (`d in local.ctx \ dots(local.entries)`) so remote deletes them without shipping live duplicates!
+        if min_ok {
+            for r in 0..lim {
+                let lim_s = local.ctx.vv[r];
+                var s_i: u64 = 1;
+                while s_i <= lim_s {
+                    var is_live = false;
+                    for e in local.entries {
+                        if (e.replica as i64) == r && e.seq == s_i { is_live = true; break; }
+                    }
+                    if !is_live {
+                        if !ctx_add_dot(min_ctx, r as! u16, s_i) { min_ok = false; break; }
+                    }
+                    s_i += 1;
+                }
+                if !min_ok { break; }
+            }
+        }
+        if min_ok {
+            let l_cl = if local.ctx.cloud_len > 0 && local.ctx.cloud_len <= MAX_CLOUD_DOTS { local.ctx.cloud_len } else { 0 };
+            for i in 0..l_cl {
+                let d = local.ctx.cloud[i];
+                var is_live = false;
+                for e in local.entries {
+                    if e.replica == d.replica && e.seq == d.seq { is_live = true; break; }
+                }
+                if !is_live {
+                    if !ctx_add_dot(min_ctx, d.replica, d.seq) { min_ok = false; break; }
+                }
+            }
+        }
+    } else {
+        min_ok = false;
+    }
+    if min_ok {
+        delta_out.ctx = min_ctx;
+        for e in min_entries { delta_out.entries.push(e); }
+        return true;
+    }
     delta_out.ctx = local.ctx;
     for e in local.entries { delta_out.entries.push(e); }
     return true;

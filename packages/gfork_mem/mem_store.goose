@@ -42,7 +42,8 @@ pure inline fn trust_rank(t: TrustTier) -> i64 {
 }
 
 pure inline fn trust_from_u8(v: u8) -> TrustTier {
-    if v >= 3 { return TrustTier.VerifierProved; }
+    // Fail-closed: only exact 1/2/3 map above `UntrustedTool`; unknown >=4 degrades safely to `UntrustedTool`!
+    if v == 3 { return TrustTier.VerifierProved; }
     if v == 2 { return TrustTier.UserAuthored; }
     if v == 1 { return TrustTier.SessionDraft; }
     return TrustTier.UntrustedTool;
@@ -102,13 +103,22 @@ struct MemRecallHit {
     tok_est: u16 = 0,
 }
 
-// Keyed-BLAKE3 scrubbing key (consistent deterministic pseudonymization, zero raw secret retention!).
-const MEM_SCRUB_KEY: u8[32] = [
-    0x67, 0x66, 0x6D, 0x65, 0x6D, 0x2D, 0x73, 0x63,
-    0x72, 0x75, 0x62, 0x2D, 0x76, 0x31, 0x2D, 0x34,
-    0x39, 0x62, 0x2D, 0x6B, 0x65, 0x79, 0x2D, 0x30,
-    0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
-];
+// Derives a deployment-scoped BLAKE3 scrubbing key (prefers `GFORK_MEM_SCRUB_KEY` env override over a
+// host/process domain key so no hardcoded plaintext key is reused across deployments!).
+fn mem_runtime_scrub_key() -> u8[32] {
+    var env_k: u8[>..] = [];
+    if env("GFORK_MEM_SCRUB_KEY", env_k) && env_k.len > 0 {
+        let k = blake3::derive_key("gfork.mem.scrub.env.v2", env_k[..]);
+        secure_zero(env_k[..]);
+        return k;
+    }
+    var seed_mat: u8[>..] = [];
+    let _ = env("USERNAME", seed_mat);
+    let _ = env("USER", seed_mat);
+    let _ = env("HOSTNAME", seed_mat);
+    let _ = env("COMPUTERNAME", seed_mat);
+    return blake3::derive_key("gfork.mem.scrub.host.v2", seed_mat[..]);
+}
 
 pure fn mem_is_alnum(b: u8) -> bool {
     return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
@@ -135,7 +145,9 @@ pure fn mem_ci_prefix(s: const u8[:], pfx: const u8[:]) -> bool {
 }
 
 fn mem_append_redacted(out: u8[>..]&, kind: const u8[:], raw: const u8[:]) {
-    let dig = blake3::keyed_hash(MEM_SCRUB_KEY, raw);
+    var sk = mem_runtime_scrub_key();
+    let dig = blake3::keyed_hash(sk, raw);
+    secure_zero(sk[..]);
     var hx: u8[>..] = [];
     blake3::to_hex(dig, hx);
     out.append("[REDACTED:");

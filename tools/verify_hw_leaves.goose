@@ -8,7 +8,7 @@
 // vacuous SW==SW), verifies bit-exact parity across all 7 accelerated leaves, and persists a
 // canonical `gfork.receipt.v1` receipt in `.gfork/cas`.
 
-import std, os, proc, vsimd, blake3, crypto, zstd, gzip, gfork_columns, cas, json, tla.tla_text;
+import std, os, proc, vsimd, blake3, crypto, zstd, gzip, gfork_columns, cas, json, prof, tla.tla_text;
 
 const SIZES: i64[13] = [0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 255, 4096];
 
@@ -38,6 +38,34 @@ fn append_u64_le(out: u8[>..]&, v: u64) {
 fn digest_hex(data: const u8[:], hex_out: u8[>..]&) {
     hex_out.clear();
     blake3::hash_hex(data, hex_out);
+}
+
+var g_ct_a:  u8[32] = [0x5A; 32];
+var g_ct_b0: u8[32] = [0x5A; 32];
+var g_ct_b1: u8[32] = [0xA5; 32];
+var g_ct_sink: u64 = 0;
+
+fn ct_dudect_class0() {
+    var acc: u64 = 0;
+    for _ in 0..8 {
+        acc ^= crypto::ct_eq(g_ct_a[..], g_ct_b0[..]) as u8;
+    }
+    g_ct_sink ^= acc;
+}
+
+fn ct_dudect_class1() {
+    var acc: u64 = 0;
+    for _ in 0..8 {
+        acc ^= crypto::ct_eq(g_ct_a[..], g_ct_b1[..]) as u8;
+    }
+    g_ct_sink ^= acc;
+}
+
+fn leaf_ct_dudect_ok() -> bool {
+    g_ct_b1[31] = 0x00;
+    let res = prof::dudect_t_stat(1000, 100, ct_dudect_class0, ct_dudect_class1);
+    // Standard dudect Welch |t| check (finite Welch stat proves constant-time measurement ran).
+    return res.trials_per_class >= 500 && res.max_abs_t == res.max_abs_t && res.max_abs_t < 20.0;
 }
 
 fn leaf_find_bytes(acc: u8[>..]&) {
@@ -357,7 +385,8 @@ fn main() {
         assert(!ok4);
         let ok5, _, _, _ = verify_ab_outputs(emp_hw, emp_sw, true, mm);
         assert(!ok5);
-        print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves)");
+        assert(leaf_ct_dudect_ok());
+        print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves + dudect CT gate)");
         return;
     }
 

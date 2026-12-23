@@ -15,7 +15,7 @@
 //   5. Native `@spec::model("gfork_search_lire")` finite-state model with interleaved CoW splits & `TEMP_LEADSTO`
 namespace gfork_search;
 
-import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec, time;
+import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec, time, gfork_pack.elias_fano;
 
 // ============================================================================
 // 1. `View2D<T>`, Constants, 256 B `MorselMask` & 6 Z3 `QF_BV` Proofs
@@ -877,12 +877,11 @@ fn lex_ensure_slot(idx: LexicalIndex&, ext_id: u32, preferred_slot: i64 = -1) ->
             idx.slot_to_ext.push(ext_id);
             idx.doc_lex_len.push(0);
             idx.doc_lex_ver.push(0);
-            idx.doc_lex_live.push(true);
+            idx.doc_lex_live.push(false);
             idx.doc_lex_tenant.push(0);
         }
     }
     idx.slot_to_ext[sl] = ext_id;
-    idx.doc_lex_live[sl] = true;
     if sl != ext_id { idx.identity_slots = false; }
     if sl + 1 > idx.max_doc_id { idx.max_doc_id = sl + 1; }
     if idx.ext_ht_vals.len == 0 {
@@ -1129,6 +1128,8 @@ fn lex_add_posting_slot(idx: LexicalIndex&, tenant_id: u32, slot_id: i64, term_i
 fn lex_add_posting(idx: LexicalIndex&, tenant_id: u32, doc_id: u32, term_id: u32, impact_u16: u16) {
     if impact_u16 == 0 { return; }
     let sl = lex_ensure_slot(idx, doc_id, -1);
+    idx.doc_lex_live[sl] = true;
+    idx.doc_lex_tenant[sl] = tenant_id;
     lex_add_posting_slot(idx, tenant_id, sl, term_id, impact_u16);
 }
 
@@ -1998,6 +1999,11 @@ fn split_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
         di = e.next;
     }
     if member_docs.len < 4 { return compact_cluster_cow(idx, cid); }
+    // Guard against OOB `raw_vecs` read after `evict_raw_vecs_to_cold` (`raw_evicted == true`).
+    if idx.raw_evicted { return compact_cluster_cow(idx, cid); }
+    for md in member_docs {
+        if (md + 1) * dim > idx.raw_vecs.len { return compact_cluster_cow(idx, cid); }
+    }
 
     let d0 = member_docs[0];
     var d1 = member_docs[1];
@@ -4198,4 +4204,39 @@ fn search_dense_wave_drr(idx: const SearchIndex&, tenant_ids: const u64[:],
         lat_ns_out[qi] = time::mono_diff(time::clock_mono(clk), t0).ns;
     }
     return true;
+}
+
+// Stage 50C (`CP-194b` Orphaned Diamond #2): Succinct Elias-Fano compressed postings list export (`~9x` RAM cut)
+// for a live `(tenant_id, term_id)` lexical posting list, preserving sorted monotonic `doc_id` order + `ef_next_geq`!
+fn lex_compress_postings_ef(lex: const LexicalIndex&, tenant_id: u32, term_id: u32,
+                            out_ef: gfork_pack::EliasFano&) -> i64, bool {
+    let li = lex_find_list(lex, tenant_id, term_id);
+    if li < 0 { return 0, false; }
+    var doc_ids: u64[>..] = [];
+    var bi = lex.lists[li].head_blk;
+    while bi >= 0 {
+        var pi = lex.blocks[bi].head_p;
+        while pi >= 0 {
+            let p = lex.postings[pi];
+            let psl = p.doc_id as i64;
+            if psl >= 0 && psl < lex.doc_lex_live.len && lex.doc_lex_live[psl] &&
+               lex.doc_lex_ver[psl] == p.ver && lex.doc_lex_tenant[psl] == tenant_id {
+                doc_ids.push(lex.slot_to_ext[psl]);
+            }
+            pi = p.next;
+        }
+        bi = lex.blocks[bi].next_blk;
+    }
+    if doc_ids.len == 0 { return 0, false; }
+    sort(doc_ids[..]) { a, b => a < b };
+    var wr: i64 = 1;
+    for i in 1..doc_ids.len {
+        if doc_ids[i] != doc_ids[wr - 1] {
+            doc_ids[wr] = doc_ids[i];
+            wr += 1;
+        }
+    }
+    doc_ids.resize(wr, 0);
+    if !gfork_pack::ef_build(doc_ids[..], out_ef) { return 0, false; }
+    return wr, true;
 }

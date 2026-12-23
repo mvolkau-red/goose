@@ -1,8 +1,48 @@
-// Minimal Native C (clang -O2) WSAPoll + SQLite WAL reference server for apples-to-apples Fourneau comparison.
+// Minimal Native C (clang -O2) poll/WSAPoll + SQLite WAL reference server for apples-to-apples Fourneau comparison.
 // Build (Windows): clang -O2 -I packages/sqlite bench/fourneau/ref_c.c packages/sqlite/sqlite3.c -lws2_32 -o build_win/fourneau_ref_c.exe
+// Build (Linux):   clang -O2 -I packages/sqlite bench/fourneau/ref_c.c packages/sqlite/sqlite3.c -lpthread -ldl -o build/fourneau_ref_c
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+typedef WSAPOLLFD pollfd_t;
+#define POLL_FN WSAPoll
+#define SOCK_ERR() WSAGetLastError()
+#define SOCK_WOULDBLOCK(e) ((e) == WSAEWOULDBLOCK)
+#define SOCK_CLOSE(fd) closesocket(fd)
+#define STRNCASEEQ(a, b, n) (_strnicmp((a), (b), (n)) == 0)
+static void sock_set_nonblock(SOCKET fd) { u_long nb = 1; ioctlsocket(fd, FIONBIO, &nb); }
+static void rm_file(const char *p) { DeleteFileA(p); }
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <unistd.h>
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+typedef struct pollfd pollfd_t;
+#define POLL_FN poll
+#define SOCK_ERR() (errno)
+#define SOCK_WOULDBLOCK(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
+#define SOCK_CLOSE(fd) close(fd)
+#define STRNCASEEQ(a, b, n) (strncasecmp((a), (b), (n)) == 0)
+#ifndef POLLRDNORM
+#define POLLRDNORM POLLIN
+#endif
+#ifndef MAX_PATH
+#define MAX_PATH 512
+#endif
+static void sock_set_nonblock(SOCKET fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+static void rm_file(const char *p) { unlink(p); }
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +69,7 @@ typedef struct {
 } Conn;
 
 static Conn conns[MAX_CONNS];
-static WSAPOLLFD pfds[MAX_CONNS + 1];
+static pollfd_t pfds[MAX_CONNS + 1];
 static char wbuf[WBUF_CAP];
 static char scratch[SCRATCH_CAP];
 static CatalogItem g_catalog[96];
@@ -95,9 +135,9 @@ static int send_all(SOCKET fd, const char *buf, int len) {
     int off = 0;
     int spins = 0;
     while (off < len) {
-        int n = send(fd, buf + off, len - off, 0);
+        int n = (int)send(fd, buf + off, (size_t)(len - off), 0);
         if (n > 0) { off += n; spins = 0; continue; }
-        if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        if (SOCK_WOULDBLOCK(SOCK_ERR())) {
             if (++spins > 100000) return 0;
             continue;
         }
@@ -124,7 +164,7 @@ static int find_header_end(const char *b, int n) {
 
 static int parse_cl(const char *b, int hlen) {
     for (int i = 0; i + 15 < hlen; i++) {
-        if (_strnicmp(b + i, "Content-Length:", 15) == 0) {
+        if (STRNCASEEQ(b + i, "Content-Length:", 15)) {
             char *end = NULL;
             long long v = strtoll(b + i + 15, &end, 10);
             if (end == b + i + 15 || v < 0 || v > 67108864) return -1;
@@ -135,16 +175,16 @@ static int parse_cl(const char *b, int hlen) {
 }
 
 static void close_slot(Conn *c) {
-    closesocket(c->fd);
+    SOCK_CLOSE(c->fd);
     c->fd = INVALID_SOCKET;
     c->rlen = 0;
 }
 
 static void cleanup_db_files(const char *dbp) {
     char side[MAX_PATH + 8];
-    DeleteFileA(dbp);
-    snprintf(side, sizeof(side), "%s-wal", dbp); DeleteFileA(side);
-    snprintf(side, sizeof(side), "%s-shm", dbp); DeleteFileA(side);
+    rm_file(dbp);
+    snprintf(side, sizeof(side), "%s-wal", dbp); rm_file(side);
+    snprintf(side, sizeof(side), "%s-shm", dbp); rm_file(side);
 }
 
 int main(int argc, char **argv) {
@@ -156,9 +196,14 @@ int main(int argc, char **argv) {
     }
 
     init_catalog();
-    char tmp[MAX_PATH], dbp[MAX_PATH];
+    char dbp[MAX_PATH];
+#ifdef _WIN32
+    char tmp[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
     snprintf(dbp, MAX_PATH, "%sfourneau_ref_c_%lu.sqlite", tmp, (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(dbp, MAX_PATH, "/tmp/fourneau_ref_c_%lu.sqlite", (unsigned long)getpid());
+#endif
     cleanup_db_files(dbp);
 
     sqlite3_open(dbp, &g_db);
@@ -174,8 +219,12 @@ int main(int argc, char **argv) {
     sqlite3_prepare_v2(g_db, "SELECT id, slug, title FROM articles ORDER BY id DESC LIMIT 20", -1, &g_list_stmt, NULL);
     sqlite3_prepare_v2(g_db, "INSERT INTO articles(slug, title, body) VALUES (?1, ?2, ?3)", -1, &g_ins_stmt, NULL);
 
+#ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#else
+    signal(SIGPIPE, SIG_IGN);
+#endif
     SOCKET lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     int opt = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
@@ -186,11 +235,16 @@ int main(int argc, char **argv) {
     addr.sin_port = htons((unsigned short)req_port);
     bind(lfd, (struct sockaddr*)&addr, sizeof(addr));
     listen(lfd, 512);
-    u_long nb = 1;
-    ioctlsocket(lfd, FIONBIO, &nb);
+    sock_set_nonblock(lfd);
+#ifdef _WIN32
     int alen = sizeof(addr);
+    const char *be = "c-clang-wsapoll";
+#else
+    socklen_t alen = sizeof(addr);
+    const char *be = "c-clang-poll";
+#endif
     getsockname(lfd, (struct sockaddr*)&addr, &alen);
-    printf("READY %d backend=c-clang-wsapoll\n", ntohs(addr.sin_port));
+    printf("READY %d backend=%s\n", ntohs(addr.sin_port), be);
     fflush(stdout);
 
     for (int i = 0; i < MAX_CONNS; i++) { conns[i].fd = INVALID_SOCKET; conns[i].rlen = 0; }
@@ -210,7 +264,7 @@ int main(int argc, char **argv) {
                 nfds++;
             }
         }
-        int r = WSAPoll(pfds, nfds, 100);
+        int r = POLL_FN(pfds, (unsigned)nfds, 100);
         if (r <= 0) continue;
         if (pfds[0].revents & POLLRDNORM) {
             for (;;) {
@@ -218,12 +272,12 @@ int main(int argc, char **argv) {
                 if (cfd == INVALID_SOCKET) break;
                 int nd = 1;
                 setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
-                ioctlsocket(cfd, FIONBIO, &nb);
+                sock_set_nonblock(cfd);
                 int placed = 0;
                 for (int i = 0; i < MAX_CONNS; i++) {
                     if (conns[i].fd == INVALID_SOCKET) { conns[i].fd = cfd; conns[i].rlen = 0; placed = 1; break; }
                 }
-                if (!placed) closesocket(cfd);
+                if (!placed) SOCK_CLOSE(cfd);
             }
         }
         for (int pi = 1; pi < nfds; pi++) {
@@ -233,9 +287,9 @@ int main(int argc, char **argv) {
             if ((pfds[pi].revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfds[pi].revents & POLLRDNORM)) {
                 close_slot(c); continue;
             }
-            int nr = recv(c->fd, c->rbuf + c->rlen, RBUF_CAP - c->rlen, 0);
+            int nr = (int)recv(c->fd, c->rbuf + c->rlen, (size_t)(RBUF_CAP - c->rlen), 0);
             if (nr <= 0) {
-                if (nr == 0 || WSAGetLastError() != WSAEWOULDBLOCK) close_slot(c);
+                if (nr == 0 || !SOCK_WOULDBLOCK(SOCK_ERR())) close_slot(c);
                 continue;
             }
             c->rlen += nr;
@@ -328,11 +382,13 @@ int main(int argc, char **argv) {
             }
         }
     }
-    closesocket(lfd);
+    SOCK_CLOSE(lfd);
     sqlite3_finalize(g_list_stmt);
     sqlite3_finalize(g_ins_stmt);
     sqlite3_close(g_db);
     cleanup_db_files(dbp);
+#ifdef _WIN32
     WSACleanup();
+#endif
     return 0;
 }

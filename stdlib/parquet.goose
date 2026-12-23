@@ -412,16 +412,20 @@ fn encode_chunk_stats(cm: const gfork_columns::ChunkMeta&, m: WrittenColMeta&) {
         },
         .F32 => {
             var lo_b = binary::bits_of_f32(sortable_u32_to_f32(cm.zone.min_u64 as! u32));
-            if lo_b == 0 { lo_b = 0x80000000; } // Parquet spec: float min 0.0 -> -0.0
+            var hi_b = binary::bits_of_f32(sortable_u32_to_f32(cm.zone.max_u64 as! u32));
+            if lo_b == 0 { lo_b = 0x80000000; } // PARQUET-1222: min +0.0 -> -0.0
+            if hi_b == 0x80000000 { hi_b = 0; } // PARQUET-1222: max -0.0 -> +0.0
             binary::put_u32le(m.min_bytes[..], 0, lo_b);
-            binary::put_u32le(m.max_bytes[..], 0, binary::bits_of_f32(sortable_u32_to_f32(cm.zone.max_u64 as! u32)));
+            binary::put_u32le(m.max_bytes[..], 0, hi_b);
             m.minmax_len = 4;
         },
         .F64 => {
             var lo_b = binary::bits_of_f64(sortable_u64_to_f64(cm.zone.min_u64));
-            if lo_b == 0 { lo_b = 0x8000000000000000; } // Parquet spec: float min 0.0 -> -0.0
+            var hi_b = binary::bits_of_f64(sortable_u64_to_f64(cm.zone.max_u64));
+            if lo_b == 0 { lo_b = 0x8000000000000000; } // PARQUET-1222: min +0.0 -> -0.0
+            if hi_b == 0x8000000000000000 { hi_b = 0; } // PARQUET-1222: max -0.0 -> +0.0
             binary::put_u64le(m.min_bytes[..], 0, lo_b);
-            binary::put_u64le(m.max_bytes[..], 0, binary::bits_of_f64(sortable_u64_to_f64(cm.zone.max_u64)));
+            binary::put_u64le(m.max_bytes[..], 0, hi_b);
             m.minmax_len = 8;
         },
         _ => {},

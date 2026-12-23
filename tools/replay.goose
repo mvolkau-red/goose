@@ -588,7 +588,19 @@ fn scrub_payload(key: const u8[:], val: const u8[:], salt: const u8[:],
                     }
                     break;
                 }
-                if c == ';' || c == '&' || c == ',' || c == '\n' || c == ' ' || c == '\t' { break; }
+                if c == ';' || c == '&' || c == ',' || c == '\n' { break; }
+                // Split on spaces ONLY when the next token starts a new `key=val` pair (so multi-word PII values stay intact!).
+                if c == ' ' || c == '\t' {
+                    if !saw_eq { break; }
+                    var pk = sep + 1;
+                    while pk < val.len && (val[pk] == ' ' || val[pk] == '\t') { pk += 1; }
+                    var scan = pk;
+                    while scan < val.len && val[scan] != '=' && val[scan] != ';' && val[scan] != '&' &&
+                          val[scan] != ',' && val[scan] != '\n' && val[scan] != ' ' && val[scan] != '\t' {
+                        scan += 1;
+                    }
+                    if scan > pk && scan < val.len && val[scan] == '=' { break; }
+                }
             }
             sep += 1;
         }
@@ -1150,8 +1162,12 @@ fn main() {
             print("goose replay: specify --wal <file> or (--s3-endpoint + --bucket + --branch)\n");
             exit(2);
         }
-        if ak.len == 0 { ak.append("AK"); }
-        if sk.len == 0 { sk.append("SK"); }
+        if ak.len == 0 { let _ = env("AWS_ACCESS_KEY_ID", ak); }
+        if sk.len == 0 { let _ = env("AWS_SECRET_ACCESS_KEY", sk); }
+        if ak.len == 0 || sk.len == 0 {
+            print("goose replay: missing S3 credentials (pass --access-key/--secret-key or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)\n");
+            exit(2);
+        }
         var aead = s3_dr::AeadCfg { tenant_id: cfg.tenant_id, epoch: cfg.epoch, .. };
         if aead_hex.len > 0 {
             if !hex_decode_32(aead_hex[..], aead.key32) {

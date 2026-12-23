@@ -56,6 +56,13 @@ root struct DirectIoRing {
     ev_gens:      i64[>..] = [],
     ev_aux:       i64[>..] = [],
     ev_lens:      i64[>..] = [],
+    // Stash for out-of-order CQEs received while waiting for a specific `(kind, tag)`.
+    stash_kinds:  i64[>..] = [],
+    stash_slots:  i64[>..] = [],
+    stash_lens:   i64[>..] = [],
+    stash_doffs:  i64[>..] = [],
+    stash_dlens:  i64[>..] = [],
+    stash_data:   u8[>..]  = [],
 }
 
 pure fn round_up_sector(n: i64) -> i64 {
@@ -99,6 +106,12 @@ fn direct_open(d: DirectIoRing&, path: const u8[:], direct: bool = true,
     d.batch_cap = if slab_ok { slab_bufs } else { 4 };
     d.direct = direct;
     d.next_tag = 1;
+    d.stash_kinds.clear();
+    d.stash_slots.clear();
+    d.stash_lens.clear();
+    d.stash_doffs.clear();
+    d.stash_dlens.clear();
+    d.stash_data.clear();
     return true;
 }
 
@@ -111,34 +124,100 @@ fn direct_aligned(d: const DirectIoRing&, offset: i64, len: i64) -> bool {
 }
 
 fn direct_wait_tag(d: DirectIoRing&, want_kind: i64, want_tag: i64, out_buf: u8[>..]&, is_read: bool) -> IoResult {
+    // 1. Check stashed out-of-order CQEs first so concurrent tags are NEVER dropped!
+    for si in 0..d.stash_kinds.len {
+        if d.stash_kinds[si] == want_kind && d.stash_slots[si] == want_tag {
+            let res = d.stash_lens[si];
+            let doff = d.stash_doffs[si];
+            let dlen = d.stash_dlens[si];
+            if is_read && res > 0 && dlen > 0 && doff >= 0 && doff + dlen <= d.stash_data.len {
+                out_buf.append(d.stash_data[doff..doff + dlen]);
+            }
+            let last = d.stash_kinds.len - 1;
+            if si < last {
+                d.stash_kinds[si] = d.stash_kinds[last];
+                d.stash_slots[si] = d.stash_slots[last];
+                d.stash_lens[si] = d.stash_lens[last];
+                d.stash_doffs[si] = d.stash_doffs[last];
+                d.stash_dlens[si] = d.stash_dlens[last];
+            }
+            d.stash_kinds.pop();
+            d.stash_slots.pop();
+            d.stash_lens.pop();
+            d.stash_doffs.pop();
+            d.stash_dlens.pop();
+            if d.stash_kinds.len == 0 {
+                d.stash_data.clear();
+            } else if d.stash_data.len > 1048576 {
+                // Compact live stashed payloads so sustained out-of-order pipelining stays bounded!
+                var new_data: u8[>..] = [];
+                for k in 0..d.stash_kinds.len {
+                    let ko = d.stash_doffs[k];
+                    let kl = d.stash_dlens[k];
+                    d.stash_doffs[k] = new_data.len;
+                    if kl > 0 && ko >= 0 && ko + kl <= d.stash_data.len {
+                        new_data.append(d.stash_data[ko..ko + kl]);
+                    }
+                }
+                d.stash_data.clear();
+                d.stash_data.append(new_data[..]);
+            }
+            if is_read {
+                if res > 0 { return IoResult { status: IoStatus.Ok, bytes: dlen }; }
+                if res == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
+                return IoResult { status: IoStatus.Eio, bytes: res };
+            }
+            if res < 0 { return IoResult { status: IoStatus.Eio, bytes: res }; }
+            return IoResult { status: IoStatus.Ok, bytes: res };
+        }
+    }
     for _ in 0..1024 {
         let n = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
         if n < 0 { break; }
         if n == 0 { continue; }
+        var matched = false;
+        var matched_res = IoResult { status: IoStatus.Eio, bytes: -1 };
         for i in 0..n {
             let k = d.ev_kinds[i];
             let tg = d.ev_slots[i];
             let bid = d.ev_aux[i];
             let res = d.ev_lens[i];
-            if k == want_kind && tg == want_tag {
+            if !matched && k == want_kind && tg == want_tag {
+                matched = true;
                 if is_read {
                     if res > 0 && bid >= 0 {
                         let lease = io_ring::acquire_rx(d.ring_h, tg, bid, res);
                         let got = io_ring::consume_into(lease, out_buf);
-                        return IoResult { status: IoStatus.Ok, bytes: got };
+                        matched_res = IoResult { status: IoStatus.Ok, bytes: got };
+                    } else if res == 0 {
+                        matched_res = IoResult { status: IoStatus.Ok, bytes: 0 };
+                    } else {
+                        matched_res = IoResult { status: IoStatus.Eio, bytes: res };
                     }
-                    if res == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
-                    return IoResult { status: IoStatus.Eio, bytes: res };
+                } else {
+                    if res < 0 { matched_res = IoResult { status: IoStatus.Eio, bytes: res }; }
+                    else { matched_res = IoResult { status: IoStatus.Ok, bytes: res }; }
                 }
-                if res < 0 { return IoResult { status: IoStatus.Eio, bytes: res }; }
-                return IoResult { status: IoStatus.Ok, bytes: res };
+                continue;
             }
-            // Release any unexpected read buffer so we never leak ring buffers.
+            // Stash non-matching CQE (copying read payload out before releasing ring buffer) instead of dropping!
+            var doff: i64 = d.stash_data.len;
+            var dlen: i64 = 0;
             if k == io_ring::EV_FILE_READ && bid >= 0 {
                 let lease = io_ring::acquire_rx(d.ring_h, tg, bid, res);
-                io_ring::release(lease);
+                if res > 0 {
+                    dlen = io_ring::consume_into(lease, d.stash_data);
+                } else {
+                    io_ring::release(lease);
+                }
             }
+            d.stash_kinds.push(k);
+            d.stash_slots.push(tg);
+            d.stash_lens.push(res);
+            d.stash_doffs.push(doff);
+            d.stash_dlens.push(dlen);
         }
+        if matched { return matched_res; }
     }
     return IoResult { status: IoStatus.Eio, bytes: -1 };
 }
@@ -593,6 +672,8 @@ struct FaultConfig {
     jitter_ms:                 i64  = 0,     // Deterministic uniform [0..jitter_ms] per-I/O jitter
     qd_slope_ms:               i64  = 0,     // Additional ms per queued/in-flight I/O above QD=1
     fsync_extra_ms:            i64  = 0,     // Extra barrier latency on fsync / dir_fsync
+    fsync_eio_ppm:             i64  = 0,     // fsyncgate EIO injection rate (0 by default)
+    drop_fdatasync_meta_ppm:   i64  = 0,     // Simulate fdatasync omitting metadata/size flush when datasync==true
     tail_p99_ppm:              i64  = 0,     // Tail-latency spike probability (ppm)
     tail_mult:                 i64  = 10,    // Tail-latency multiplier when `tail_p99_ppm` triggers
     bw_mb_s:                   i64  = 0,     // Stage 41D: calibrated NVMe/SSD throughput (MB/s; 0 = legacy fixed clock)
@@ -636,6 +717,7 @@ root struct SimBlockDev {
     stat_reads:       i64               = 0,
     stat_writes:      i64               = 0,
     stat_fsyncs:      i64               = 0,
+    stat_fsync_eios:  i64               = 0,
     stat_crashes:     i64               = 0,
     stat_torn:        i64               = 0,
     stat_reordered:   i64               = 0,
@@ -934,18 +1016,38 @@ fn sim_dev_vanish(dev: SimBlockDev&) {
 }
 
 fn sim_dev_fsync(dev: SimBlockDev&, s: sim::Sim&, datasync: bool = true) -> IoResult {
-    let _ = datasync;
     if !dev.open { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
     dev.stat_fsyncs += 1;
     sim_dev_advance_clock(dev, s, true);
-    if dev.recording {
-        dev.log_ops.push(BoundaryOp { kind: LOG_FSYNC, offset: 0, len: 0, data_off: 0 });
+    if dev.cfg.fsync_eio_ppm > 0 && sim_roll(s, dev.cfg.fsync_eio_ppm) {
+        // fsyncgate (POSIX/Linux): failed fsync returns EIO and does NOT guarantee pending writes are durable!
+        dev.stat_fsync_eios += 1;
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
-    for pw in dev.pending {
+    if dev.recording {
+        dev.log_ops.push(BoundaryOp { kind: LOG_FSYNC, offset: if datasync { 1 } else { 0 }, len: 0, data_off: 0 });
+    }
+    // When `datasync == true` and `drop_fdatasync_meta_ppm` fires, simulate Linux/XFS fdatasync
+    // leaving the last size-extending pending write unpersisted on crash until full `fsync`!
+    let skip_last = datasync && dev.pending.len > 0 && dev.cfg.drop_fdatasync_meta_ppm > 0 &&
+                    sim_roll(s, dev.cfg.drop_fdatasync_meta_ppm);
+    let n_commit = if skip_last { dev.pending.len - 1 } else { dev.pending.len };
+    for i in 0..n_commit {
+        let pw = dev.pending[i];
         sim_dev_commit_range(dev, pw, 0, pw.len / SECTOR_SIZE);
     }
-    dev.pending.clear();
-    dev.pending_data.clear();
+    if skip_last {
+        let kept = dev.pending[dev.pending.len - 1];
+        var kept_bytes: u8[>..] = [];
+        kept_bytes.append(dev.pending_data[kept.data_off..kept.data_off + kept.len]);
+        dev.pending.clear();
+        dev.pending_data.clear();
+        dev.pending_data.append(kept_bytes[..]);
+        dev.pending.push(PendingWrite { offset: kept.offset, len: kept.len, data_off: 0, seq: kept.seq });
+    } else {
+        dev.pending.clear();
+        dev.pending_data.clear();
+    }
     return IoResult { status: IoStatus.Ok, bytes: 0 };
 }
 

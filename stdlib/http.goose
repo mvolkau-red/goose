@@ -1180,8 +1180,13 @@ pure fn h2_req_traceparent(r: const H2Req&) -> const u8[:] {
     return r.buf[r.traceparent_off..r.traceparent_off + r.traceparent_len];
 }
 
+const HPACK_MAX_HEADERS: i64 = 128;
+const HPACK_MAX_BUF:     i64 = 65536;
+
 // Single-pass HPACK decoder extracting required `:method` & `:path` (split into path + query),
-// `accept-encoding`, and `authorization`.
+// `accept-encoding`, and `authorization`. Enforces RFC 7541 §4.2 (no mid-block dyn-table resize),
+// RFC 9113 §8.3 (pseudo-headers first, no duplicate `:method`/`:path`/`:scheme`/`:authority`,
+// lowercase-only header names), and DoS bounds (`HPACK_MAX_HEADERS`, `HPACK_MAX_BUF`).
 fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.buf.clear();
     r.method_off = 0; r.method_len = 0;
@@ -1190,35 +1195,76 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.auth_off = 0;   r.auth_len = 0;
     r.traceparent_off = 0; r.traceparent_len = 0;
     r.accept_enc = ENC_NONE;
+    if blk.len > HPACK_MAX_BUF { return false; }
     var pos: i64 = 0;
+    var n_hdrs: i64 = 0;
+    var saw_header = false;
+    var saw_regular = false;
+    var seen_method = false;
+    var seen_path = false;
+    var seen_scheme = false;
+    var seen_authority = false;
     while pos < blk.len {
         let no, nl, vo, vl, st = hpack_decode_field(t, blk, pos, r.buf);
         if st < 0 { return false; }
-        if st == 0 { continue; }
+        if r.buf.len > HPACK_MAX_BUF { return false; }
+        if st == 0 {
+            // RFC 7541 §4.2: Dynamic Table Size Update MUST occur only at the beginning of the header block.
+            if saw_header { return false; }
+            continue;
+        }
+        saw_header = true;
+        n_hdrs += 1;
+        if n_hdrs > HPACK_MAX_HEADERS || nl <= 0 { return false; }
         let nm = r.buf[no..no + nl];
-        if nl == 5 && nm == ":path" {
-            let pv = r.buf[vo..vo + vl];
-            let qrel = find_byte(pv, '?');
-            if qrel >= 0 {
-                r.path_off = vo; r.path_len = qrel;
-                r.query_off = vo + qrel + 1; r.query_len = vl - (qrel + 1);
+        // RFC 9113 §8.2.1: uppercase ASCII letters in HTTP/2 field names are malformed!
+        for k in 0..nl {
+            let ch = nm[k];
+            if ch >= 'A' && ch <= 'Z' { return false; }
+        }
+        if nm[0] == ':' {
+            // RFC 9113 §8.3: all pseudo-headers MUST precede regular header fields.
+            if saw_regular { return false; }
+            if nl == 5 && nm == ":path" {
+                if seen_path || vl <= 0 { return false; }
+                seen_path = true;
+                let pv = r.buf[vo..vo + vl];
+                let qrel = find_byte(pv, '?');
+                if qrel >= 0 {
+                    r.path_off = vo; r.path_len = qrel;
+                    r.query_off = vo + qrel + 1; r.query_len = vl - (qrel + 1);
+                } else {
+                    r.path_off = vo; r.path_len = vl;
+                    r.query_off = 0; r.query_len = 0;
+                }
+            } else if nl == 7 && nm == ":method" {
+                if seen_method || vl <= 0 { return false; }
+                seen_method = true;
+                r.method_off = vo; r.method_len = vl;
+            } else if nl == 7 && nm == ":scheme" {
+                if seen_scheme || vl <= 0 { return false; }
+                seen_scheme = true;
+            } else if nl == 10 && nm == ":authority" {
+                if seen_authority { return false; }
+                seen_authority = true;
             } else {
-                r.path_off = vo; r.path_len = vl;
-                r.query_off = 0; r.query_len = 0;
+                // Unknown request pseudo-header (RFC 9113 §8.3.1).
+                return false;
             }
-        } else if nl == 7 && nm == ":method" {
-            r.method_off = vo; r.method_len = vl;
-        } else if nl == 11 && eq_ignore_ascii_case(nm, "traceparent") {
-            r.traceparent_off = vo; r.traceparent_len = vl;
-        } else if nl == 13 && eq_ignore_ascii_case(nm, "authorization") {
-            r.auth_off = vo; r.auth_len = vl;
-        } else if nl == 15 && eq_ignore_ascii_case(nm, "accept-encoding") {
-            let av = r.buf[vo..vo + vl];
-            let enc = negotiate_encoding(av);
-            if enc > r.accept_enc { r.accept_enc = enc; }
+        } else {
+            saw_regular = true;
+            if nl == 11 && nm == "traceparent" {
+                r.traceparent_off = vo; r.traceparent_len = vl;
+            } else if nl == 13 && nm == "authorization" {
+                r.auth_off = vo; r.auth_len = vl;
+            } else if nl == 15 && nm == "accept-encoding" {
+                let av = r.buf[vo..vo + vl];
+                let enc = negotiate_encoding(av);
+                if enc > r.accept_enc { r.accept_enc = enc; }
+            }
         }
     }
-    return r.method_len > 0 && r.path_len > 0;
+    return seen_method && seen_path && r.method_len > 0 && r.path_len > 0;
 }
 
 // Encodes a minimal HTTP/2 request header block (`:method`, `:path`, `:scheme http`).
