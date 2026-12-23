@@ -121,6 +121,11 @@ fn emit_rust_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&, o
         let any_slice_param = abi_model::has_any_slice_param(m, fi);
         let fast_pure = ex.is_nonblocking_pure && ex.is_checkfree && !any_slice_param && !has_slice_ret;
 
+        var has_dist = false;
+        for pm in m.params { if pm.fn_idx == fi && pm.is_distinct { has_dist = true; } }
+        if has_dist {
+            out.append("    /// `distinct` slice aliasing is statically enforced by Rust `&mut [T]` / `&[T]`.\n");
+        }
         format(out, "    pub fn ", fnm, "(&self");
         for pm in m.params {
             if pm.fn_idx != fi { continue; }
@@ -153,6 +158,21 @@ fn emit_rust_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&, o
             out.append(if ok { rt } else if abi_model::has_struct(m, pool, rty) { rty } else { "usize" });
         }
         out.append(", String> {\n");
+        for pa in 0..m.params.len {
+            let pma = m.params[pa];
+            if pma.fn_idx != fi || !pma.is_const_slice { continue; }
+            for pb in pa + 1..m.params.len {
+                let pmb = m.params[pb];
+                if pmb.fn_idx != fi || !pmb.is_const_slice { continue; }
+                if !pma.is_distinct && !pmb.is_distinct { continue; }
+                let na = abi_model::sget(pool, pma.name_idx);
+                let nb = abi_model::sget(pool, pmb.name_idx);
+                format(out, "        if !", na, ".is_empty() && !", nb, ".is_empty() {\n",
+                            "            let _pa = ", na, ".as_ptr() as usize; let _pb = ", nb, ".as_ptr() as usize;\n",
+                            "            if _pa < _pb + core::mem::size_of_val(", nb, ") && _pb < _pa + core::mem::size_of_val(", na, ") {\n",
+                            "                return Err(\"distinct slice overlap: ", na, " and ", nb, "\".to_string());\n            }\n        }\n");
+            }
+        }
         if !fast_pure { format(out, "        unsafe { sys::", pfx, "goose_clear_error(); }\n"); }
         if has_slice_ret { out.append("        let mut out_len: i64 = 0;\n"); }
         format(out, "        let res = unsafe { sys::", cnm, "(");

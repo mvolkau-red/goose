@@ -676,20 +676,89 @@ fn dump_graph(spec: const u8[:], cfg: const u8[:], fmt: const u8[:] = "dot",
 }
 
 fn trace_validate_opts(spec: const u8[:], cfg: const u8[:], trace_path: const u8[:],
-                       max_stutter: i64, format: const u8[:],
+                       max_stutter: i64, fmt: const u8[:],
                        tlc_bin: const u8[:], timeout_ms: i64,
-                       libs: const (u8[])[:], int32: bool) -> i64, u8[] {
+                       libs: const (u8[])[:], int32: bool,
+                       trace_coverage: bool = false, no_cache: bool = false) -> i64, u8[] {
     let t = resolve_target(spec, cfg);
     if t.err.len > 0 { return 2, copy(t.err); }
     let tools = discover_tools(tlc_bin);
     // Stage 50A-1 (`B7`): route trace validation through CAS-cached Tier-2 `tla-auto` when available (fallback to `tlc`).
-    let use_auto = tools.tla_auto.len > 0 && tlc_bin.len == 0;
+    let use_auto = tools.tla_auto.len > 0 && tlc_bin.len == 0 && !trace_coverage;
     let bin: const u8[:] = if use_auto { tools.tla_auto } else { tools.tlc };
     if bin.len == 0 { return 2, "tlc binary not found"; }
+    // Stage 50A-2: `tla_trace1` content-addressed CAS (`<2 ms` warm; NEVER uses small-cfg `tla_sts1` as negative oracle!).
+    // Hashes spec, cfg (fail-closed if unreadable), trace, sibling/lib `.tla` closure, AND `bin` identity (size+mtime)!
+    var cas_path: u8[>..] = [];
+    var spec_raw: u8[>..] = [];
+    var cfg_raw: u8[>..] = [];
+    var tr_raw: u8[>..] = [];
+    let cfg_ok = t.cfg.len == 0 || read_file(t.cfg, cfg_raw);
+    let can_cache = !no_cache && cfg_ok && read_file(t.spec, spec_raw) && read_file(trace_path, tr_raw);
+    if can_cache {
+        var kbuf: u8[>..] = [];
+        let binfo, _ = stat(bin);
+        format(kbuf, "tla_trace1:v2|", max_stutter, "|", if trace_coverage { 1 } else { 0 }, "|",
+               if int32 { 1 } else { 0 }, "|", fmt, "|", binfo.size, "|", binfo.mtime_ns, "|",
+               spec_raw.len, "|", cfg_raw.len, "|", tr_raw.len, "\n");
+        kbuf.append(spec_raw[..]); kbuf.push(0);
+        kbuf.append(cfg_raw[..]);  kbuf.push(0);
+        kbuf.append(tr_raw[..]);   kbuf.push(0);
+        // Hash any sibling/lib `.tla` modules (order-independent XOR+sum accumulator so `list_dir` order never causes CAS misses!).
+        let sdir0 = fs::dir(t.spec);
+        let sdir: const u8[:] = if sdir0.len > 0 { sdir0 } else { "." };
+        var scan_dirs: u8[][>..] = [];
+        { var sd0: u8[>..] = []; sd0.append(sdir); scan_dirs.push(sd0[..]); }
+        for lb in libs { if lb.len > 0 { var sd1: u8[>..] = []; sd1.append(lb[..]); scan_dirs.push(sd1[..]); } }
+        var extra_raw: u8[>..] = [];
+        var ents_buf: u8[>..] = [];
+        var dep_xor: u64 = 0;
+        var dep_sum: u64 = 0;
+        var dep_cnt: i64 = 0;
+        for d in scan_dirs {
+            ents_buf.clear();
+            if list_dir(d[..], ents_buf) {
+                var ep: i64 = 0;
+                while ep < ents_buf.len {
+                    let nl = find_byte(ents_buf[ep..], '\n');
+                    let ee = if nl < 0 { ents_buf.len } else { ep + nl };
+                    let e = trim_crlf(ents_buf[ep..ee]);
+                    ep = if nl < 0 { ents_buf.len } else { ee + 1 };
+                    if ends_with(e, ".tla") {
+                        var fp: u8[>..] = [];
+                        fs::join(fp, d[..], e);
+                        if fp[..] == t.spec { continue; }
+                        extra_raw.clear();
+                        if read_file(fp[..], extra_raw) {
+                            let dg = blake3::hash(extra_raw[..]);
+                            let h0: u64 = dg[0] | ((dg[1] as u64) << 8) | ((dg[2] as u64) << 16) | ((dg[3] as u64) << 24)
+                                        | ((dg[4] as u64) << 32) | ((dg[5] as u64) << 40) | ((dg[6] as u64) << 48) | ((dg[7] as u64) << 56);
+                            dep_xor ^= h0;
+                            dep_sum = dep_sum + h0;
+                            dep_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        format(kbuf, "deps:", dep_cnt, ":", dep_xor, ":", dep_sum);
+        var kh: u8[>..] = [];
+        cas::key_hex("tla_trace1", kbuf[..], kh);
+        var hit: u8[>..] = [];
+        if cas::get(kh[..], "res", hit) && hit.len >= 2 {
+            let nl = find_byte(hit[..], '\n');
+            if nl > 0 {
+                let c_rc, ok_rc = parse_int(hit[..nl]);
+                if ok_rc { var res_h: u8[>..] = []; res_h.append(hit[nl + 1..]); return c_rc, res_h[..]; }
+            }
+        }
+        cas_path.append(kh[..]);
+    }
     let st_s = str(max_stutter);
-    let fmt_s = str("--format=", format);
+    let fmt_s = str("--format=", fmt);
     var av: (const u8[:])[>..] = [bin, "--trace", trace_path, "--trace-max-stutter", st_s];
-    if format.len > 0 && format != "text" { av.push(fmt_s); }
+    if trace_coverage { av.push("--trace-coverage"); }
+    if fmt.len > 0 && fmt != "text" { av.push(fmt_s); }
     if int32 { av.push("--int32"); }
     for lb in libs {
         if lb.len > 0 { av.push("--lib"); av.push(lb[..]); }
@@ -700,15 +769,24 @@ fn trace_validate_opts(spec: const u8[:], cfg: const u8[:], trace_path: const u8
     var err: u8[>..] = [];
     let rc = proc::run_args(av, out, err, "", "", timeout_ms);
     if rc == -2 { return 124, "timeout exceeded"; }
-    if out.len == 0 && err.len > 0 { return norm_rc(rc), err[..]; }
-    return norm_rc(rc), out[..];
+    let nrc = norm_rc(rc);
+    let payload: const u8[:] = if out.len == 0 && err.len > 0 { err[..] } else { out[..] };
+    if can_cache && cas_path.len > 0 && (nrc == 0 || nrc == 1) {
+        var enc: u8[>..] = [];
+        format(enc, nrc, "\n", payload);
+        let _ = cas::put(cas_path[..], "res", enc[..]);
+    }
+    var res_p: u8[>..] = [];
+    res_p.append(payload);
+    return nrc, res_p[..];
 }
 
 fn trace_validate(spec: const u8[:], cfg: const u8[:], trace_path: const u8[:],
                   max_stutter: i64 = 2, format: const u8[:] = "text",
-                  tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+                  tlc_bin: const u8[:] = "", timeout_ms: i64 = 0,
+                  trace_coverage: bool = false) -> i64, u8[] {
     let no_libs: u8[][>..] = [];
-    return trace_validate_opts(spec, cfg, trace_path, max_stutter, format, tlc_bin, timeout_ms, no_libs[..], false);
+    return trace_validate_opts(spec, cfg, trace_path, max_stutter, format, tlc_bin, timeout_ms, no_libs[..], false, trace_coverage, false);
 }
 
 fn lift_spec(spec: const u8[:], cfg: const u8[:], out_path: const u8[:] = "",
@@ -771,6 +849,138 @@ fn prove_spec(spec: const u8[:], cfg: const u8[:], k: i64 = 4, bmc: i64 = 16, rl
               format: const u8[:] = "text", tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
     let no_libs: (const u8[:])[>..] = [];
     return prove_spec_libs(spec, cfg, k, bmc, rlimit, format, tlc_bin, timeout_ms, no_libs[..]);
+}
+
+// Stage 50A-2 (`CP-175b`): 3-stage `infer-types` (Pass 1+2 HM+Row+Domain -> Pass 3 Z3 1-induction `PROVED_INDUCTIVE` vs `REACHABLE_IN_CFG`).
+fn infer_types_spec(spec: const u8[:], cfg: const u8[:], emit_typeok: bool = false,
+                    emit_apalache: bool = false, fmt: const u8[:] = "json",
+                    tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+    let t = resolve_target(spec, cfg);
+    if t.err.len > 0 { return 2, copy(t.err); }
+    let tools = discover_tools(tlc_bin);
+    if tools.tlc.len == 0 { return 2, "tlc binary not found"; }
+    var tok_out: u8[>..] = [];
+    var tok_err: u8[>..] = [];
+    var av1: (const u8[:])[>..] = [tools.tlc, "--emit-typeok", t.spec];
+    if t.cfg.len > 0 { av1.push(t.cfg); }
+    let rc1 = proc::run_args(av1, tok_out, tok_err, "", "", timeout_ms);
+    if rc1 != 0 { return norm_rc(rc1), if tok_err.len > 0 { tok_err[..] } else { tok_out[..] }; }
+
+    // Pass 3: check Z3 1-induction (`k=1`) of inferred `TypeOK_Inferred`!
+    var status: u8[>..] = [];
+    status.append("INFERRED_STATIC");
+    var raw_spec: u8[>..] = [];
+    if read_file(t.spec, raw_spec) && raw_spec.len > 0 && tok_out.len > 0 {
+        // Scan for the LAST module-closing `====` line (not an earlier comment containing `====`).
+        var eq4: i64 = -1;
+        var sp: i64 = 0;
+        while sp < raw_spec.len {
+            let nl = find_byte(raw_spec[sp..], '\n');
+            let se = if nl < 0 { raw_spec.len } else { sp + nl };
+            let sln = trim(raw_spec[sp..se]);
+            if starts_with(sln, "====") { eq4 = sp; }
+            sp = if nl < 0 { raw_spec.len } else { se + 1 };
+        }
+        if eq4 > 0 {
+            var td: u8[>..] = [];
+            let _ = temp_dir(td);
+            let stamp = clock_ns();
+            var p_tla: u8[>..] = [];
+            var p_cfg: u8[>..] = [];
+            fs::join(p_tla, td, str("gfork_typeok_", pid(), "_", stamp, ".tla"));
+            fs::join(p_cfg, td, str("gfork_typeok_", pid(), "_", stamp, ".cfg"));
+            defer { let _ = delete_file(p_tla); let _ = delete_file(p_cfg); }
+            var mod_buf: u8[>..] = [];
+            mod_buf.append(raw_spec[..eq4]);
+            mod_buf.append("\nTypeOK_Inferred ==\n");
+            let nl1 = find_byte(tok_out, '\n');
+            if nl1 >= 0 && nl1 + 1 < tok_out.len { mod_buf.append(tok_out[nl1 + 1..]); }
+            mod_buf.append("\n");
+            mod_buf.append(raw_spec[eq4..]);
+            var cfg_buf: u8[>..] = [];
+            if t.cfg.len > 0 { let _ = read_file(t.cfg, cfg_buf); }
+            if cfg_buf.len == 0 { cfg_buf.append("INIT Init\nNEXT Next\n"); }
+            // Strip INVARIANT/PROPERTY/PROPERTIES sections including multi-line continuation entries.
+            var clean_cfg: u8[>..] = [];
+            var cp: i64 = 0;
+            var skipping_oracle = false;
+            while cp < cfg_buf.len {
+                let nl = find_byte(cfg_buf[cp..], '\n');
+                let ce = if nl < 0 { cfg_buf.len } else { cp + nl };
+                let ln = trim(trim_crlf(cfg_buf[cp..ce]));
+                cp = if ce < cfg_buf.len { ce + 1 } else { ce };
+                if ln.len == 0 || starts_with(ln, "\\*") { continue; }
+                if starts_with(ln, "INVARIANT") || starts_with(ln, "PROPERTY") || starts_with(ln, "PROPERTIES") {
+                    skipping_oracle = true; continue;
+                }
+                if starts_with(ln, "SPECIFICATION") || starts_with(ln, "INIT") || starts_with(ln, "NEXT")
+                    || starts_with(ln, "CONSTANT") || starts_with(ln, "CONSTRAINT") || starts_with(ln, "ACTION_CONSTRAINT")
+                    || starts_with(ln, "CHECK_DEADLOCK") || starts_with(ln, "SYMMETRY") || starts_with(ln, "VIEW") || starts_with(ln, "ALIAS") {
+                    skipping_oracle = false;
+                }
+                if skipping_oracle { continue; }
+                clean_cfg.append(ln); clean_cfg.push('\n');
+            }
+            clean_cfg.append("INVARIANT TypeOK_Inferred\n");
+            if write_file(p_tla, mod_buf) && write_file(p_cfg, clean_cfg) {
+                let prc, pout = prove_spec(p_tla, p_cfg, 1, 0, 1000000, "json", tlc_bin, if timeout_ms > 0 { timeout_ms } else { 15000 });
+                var z3_pass = false;
+                if prc == 0 && pout.len > 0 && pout[0] == '{' {
+                    var pr = json::reader(pout[..]);
+                    var psb: u8[>..] = [];
+                    var verd_ok = false;
+                    var unb_ok = false;
+                    json::each_member(pr) { pk =>
+                        if pk == "verdict" { psb.clear(); verd_ok = json::read_string(pr, psb) == "PASS"; }
+                        else if pk == "z3_unbounded" { unb_ok = json::read_bool(pr); }
+                        else { json::skip(pr); }
+                    };
+                    z3_pass = verd_ok && unb_ok;
+                }
+                if z3_pass {
+                    status.clear(); status.append("PROVED_INDUCTIVE");
+                } else {
+                    var b_out: u8[>..] = [];
+                    var b_err: u8[>..] = [];
+                    var bav: (const u8[:])[>..] = [tools.tlc, "--exact", "--max-states", "50000", "--format=json", p_tla, p_cfg];
+                    let brc = proc::run_args(bav, b_out, b_err, "", "", if timeout_ms > 0 { timeout_ms } else { 10000 });
+                    if brc == 0 { status.clear(); status.append("REACHABLE_IN_CFG"); }
+                }
+            }
+        }
+    }
+
+    if emit_typeok {
+        var res: u8[>..] = [];
+        format(res, "\\* Status: ", status, "\n", tok_out);
+        return 0, res[..];
+    }
+    if emit_apalache {
+        var aout: u8[>..] = [];
+        var aerr: u8[>..] = [];
+        var av2: (const u8[:])[>..] = [tools.tlc, "--emit-apalache-types", t.spec];
+        if t.cfg.len > 0 { av2.push(t.cfg); }
+        let rc2 = proc::run_args(av2, aout, aerr, "", "", timeout_ms);
+        if rc2 != 0 { return norm_rc(rc2), if aerr.len > 0 { aerr[..] } else { aout[..] }; }
+        var res: u8[>..] = [];
+        format(res, "\\* Status: ", status, "\n", aout);
+        return 0, res[..];
+    }
+    var jout: u8[>..] = [];
+    var jerr: u8[>..] = [];
+    var av3: (const u8[:])[>..] = [tools.tlc, "--infer-types", t.spec];
+    if t.cfg.len > 0 { av3.push(t.cfg); }
+    let rc3 = proc::run_args(av3, jout, jerr, "", "", timeout_ms);
+    if rc3 != 0 { return norm_rc(rc3), if jerr.len > 0 { jerr[..] } else { jout[..] }; }
+    let idx = find(jout, "INFERRED_STATIC");
+    if idx >= 0 {
+        var patched: u8[>..] = [];
+        patched.append(jout[..idx]);
+        patched.append(status);
+        patched.append(jout[idx + 15..]);
+        return 0, patched[..];
+    }
+    return 0, jout[..];
 }
 
 // Side-by-side Java TLC (`tla2tools.jar`) vs Gfork exact distinct-state parity checker.

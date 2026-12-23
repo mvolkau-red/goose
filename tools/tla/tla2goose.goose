@@ -20,6 +20,7 @@ import os;
 import vals;
 import front;
 import interp;
+import types;
 import comptime;
 
 fn fail_unsupported(ln: i64, msg: const u8[:]) {
@@ -3531,6 +3532,7 @@ let SMT_BOOL = 1;
 let SMT_ARR_INT = 2;    // (Array Int Int)
 let SMT_ARR_BOOL = 3;   // (Array Int Bool) — also used for Set(Int)
 let SMT_REC = 4;        // flattened record: fields stored in smt_rec_f*
+let SMT_REAL = 5;       // Real (Z3 QF_LRA)
 
 struct SmtRecField { v: i64, fname: i64, sort: i64 }
 var smt_var_sort: i64[>..] = [];
@@ -3561,6 +3563,7 @@ fn smt_sort_text(sk: i64) -> const u8[:] {
         1 => "Bool",
         2 => "(Array Int Int)",
         3 => "(Array Int Bool)",
+        5 => "Real",
         _ => "Int",
     };
 }
@@ -3590,99 +3593,19 @@ fn smt_fun_is_rec(val: i64) -> bool {
     return true;
 }
 
-recursive fn smt_guess_expr_sort(n: i64, depth: i64) -> i64 {
-    if depth <= 0 || n < 0 { return SMT_INT; }
-    let nd = nodes[n];
-    let k = nd.k;
-    if k == N_DEF { return smt_guess_expr_sort(defs[nd.a].body, depth - 1); }
-    if k == N_CONSTV {
-        let cvk = vk(nd.a);
-        if cvk == V_BOOL { return SMT_BOOL; }
-        if cvk == V_SET { return SMT_ARR_BOOL; }
-        if cvk == V_FUN {
-            if smt_fun_is_rec(nd.a) { return SMT_REC; }
-            if vlen(nd.a) >= 2 && vk(velem(nd.a, 1)) == V_BOOL { return SMT_ARR_BOOL; }
-            return SMT_ARR_INT;
-        }
-        return SMT_INT;
-    }
-    if k == N_VAR && nd.a >= 0 && nd.a < smt_var_sort.len { return smt_var_sort[nd.a]; }
-    if k == N_NUM { return SMT_INT; }
-    if k == N_NOT || k == N_AND || k == N_OR || k == N_IMPLIES || k == N_EQUIV || k == N_EQ || k == N_NEQ
-        || k == N_LT || k == N_LE || k == N_GT || k == N_GE || k == N_IN || k == N_NOTIN
-        || k == N_SUBEQ || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ {
-        return SMT_BOOL;
-    }
-    if k == N_SETENUM || k == N_CUP || k == N_CAP || k == N_SETMINUS { return SMT_ARR_BOOL; }
-    if k == N_TUPLE {
-        if nd.n > 0 && smt_guess_expr_sort(kid(n, 0), depth - 1) == SMT_BOOL { return SMT_ARR_BOOL; }
-        return SMT_ARR_INT;
-    }
-    if k == N_FUNC {
-        let bs = smt_guess_expr_sort(nd.a, depth - 1);
-        return if bs == SMT_BOOL { SMT_ARR_BOOL } else { SMT_ARR_INT };
-    }
-    if k == N_REC { return SMT_REC; }
-    if k == N_IF { return smt_guess_expr_sort(nd.b, depth - 1); }
+// Stage 50A-2 (`CP-175b`): delegate to unified `tools/tla/types.goose` (`infer_module_types`), deleting duplicate walkers!
+fn smt_ty_to_sort(k: i64, ek: i64, vk0: i64) -> i64 {
+    if k == TY_BOOL { return SMT_BOOL; }
+    if k == TY_REAL { return SMT_REAL; }
+    if k == TY_SET { return SMT_ARR_BOOL; }
+    if k == TY_REC { return SMT_REC; }
+    if k == TY_FUN || k == TY_SEQ { return if vk0 == TY_BOOL || ek == TY_BOOL { SMT_ARR_BOOL } else { SMT_ARR_INT }; }
     return SMT_INT;
 }
 
-recursive fn smt_infer_walk(n: i64, depth: i64) {
-    if depth <= 0 || n < 0 { return; }
-    let nd = nodes[n];
-    let k = nd.k;
-    if k == N_DEF { smt_infer_walk(defs[nd.a].body, depth - 1); return; }
-    if k == N_AND || k == N_OR {
-        for i in 0..nd.n { smt_infer_walk(kid(n, i), depth - 1); }
-        return;
-    }
-    if k == N_EXISTS { smt_infer_walk(nd.a, depth - 1); return; }
-    if k == N_IF { smt_infer_walk(nd.a, depth - 1); smt_infer_walk(nd.b, depth - 1); smt_infer_walk(nd.c, depth - 1); return; }
-    if k == N_EQ {
-        var v: i64 = -1;
-        if nodes[nd.a].k == N_VAR { v = nodes[nd.a].a; }
-        else if nodes[nd.a].k == N_PRIME && nodes[nodes[nd.a].a].k == N_VAR { v = nodes[nodes[nd.a].a].a; }
-        if v >= 0 {
-            let rhs = nd.b;
-            if nodes[rhs].k == N_REC {
-                smt_var_sort[v] = SMT_REC;
-                for fi in 0..nodes[rhs].n {
-                    let f = kid(rhs, fi);
-                    let fnm = nodes[f].a;
-                    let fs = smt_guess_expr_sort(nodes[f].b, 8);
-                    smt_rec_add_field(v, fnm, fs);
-                }
-            } else if nodes[rhs].k == N_CONSTV && smt_fun_is_rec(nodes[rhs].a) {
-                smt_var_sort[v] = SMT_REC;
-                let fv = nodes[rhs].a;
-                for fi in 0..vlen(fv) / 2 {
-                    let fnm = velem(fv, 2 * fi);
-                    let fval = velem(fv, 2 * fi + 1);
-                    let fs = if vk(fval) == V_BOOL { SMT_BOOL } else { SMT_INT };
-                    smt_rec_add_field(v, fnm, fs);
-                }
-            } else if smt_var_sort[v] == SMT_INT {
-                let gs = smt_guess_expr_sort(rhs, 8);
-                if gs != SMT_INT { smt_var_sort[v] = gs; }
-            }
-        }
-    }
-    if k == N_IN {
-        if nodes[nd.a].k == N_VAR {
-            let v = nodes[nd.a].a;
-            if nodes[nd.b].k == N_SETENUM && nodes[nd.b].n > 0 && smt_guess_expr_sort(kid(nd.b, 0), 4) == SMT_BOOL {
-                smt_var_sort[v] = SMT_BOOL;
-            }
-        }
-        if nodes[nd.b].k == N_VAR {
-            let v = nodes[nd.b].a;
-            if smt_var_sort[v] == SMT_INT { smt_var_sort[v] = SMT_ARR_BOOL; }
-        }
-    }
-    if k == N_INDEX && nodes[nd.a].k == N_VAR {
-        let v = nodes[nd.a].a;
-        if smt_var_sort[v] == SMT_INT { smt_var_sort[v] = SMT_ARR_INT; }
-    }
+fn smt_guess_expr_sort(n: i64, depth: i64) -> i64 {
+    let k, ek, vk0 = ty_infer_expr(n, depth);
+    return smt_ty_to_sort(k, ek, vk0);
 }
 
 fn smt_init_types() {
@@ -3695,27 +3618,20 @@ fn smt_init_types() {
     smt_bsym_len.clear();
     smt_bsym_buf.clear();
     smt_qctr = 0;
+    infer_module_types();
     for v in 0..nv {
-        var sk: i64 = SMT_INT;
-        for ti in 0..var_type_names.len {
-            if var_type_names[ti] == var_names[v] {
-                let ty = var_type_buf[var_type_off[ti]..var_type_off[ti] + var_type_len[ti]];
-                if ty == "bool" || ty == "Bool" { sk = SMT_BOOL; }
-                else if ty == "i64" || ty == "i32" || ty == "int" || ty == "Int" { sk = SMT_INT; }
-                else if ty == "[Int -> Int]" || ty == "Array(Int,Int)" || ty == "Array(Int, Int)" { sk = SMT_ARR_INT; }
-                else if ty == "[Int -> Bool]" || ty == "Set(Int)" || ty == "Array(Int,Bool)" || ty == "Array(Int, Bool)" { sk = SMT_ARR_BOOL; }
-                else { fail(0, str("--prove/--chc: unsupported @type annotation: ", ty)); }
-            }
+        let tv = ty_vars[v];
+        smt_var_sort.push(smt_ty_to_sort(tv.kind, tv.elem_k, tv.val_k));
+    }
+    for f in ty_fields {
+        if f.var_idx >= 0 && f.var_idx < nv && smt_var_sort[f.var_idx] == SMT_REC {
+            smt_rec_add_field(f.var_idx, f.fname, smt_ty_to_sort(f.kind, f.elem_k, TY_UNK));
         }
-        smt_var_sort.push(sk);
     }
     // Check @history ever/since ghost booleans
     for h in history_specs {
         if h.kind == HIST_EVER || h.kind == HIST_SINCE { smt_var_sort[h.ghost_var] = SMT_BOOL; }
     }
-    smt_infer_walk(init_n, 32);
-    smt_infer_walk(next_n, 32);
-    for d in invariants { smt_infer_walk(defs[d].body, 16); }
     // Second pass so `@history prev` ghosts inherit inferred non-Int sort & record fields from their source var
     for h in history_specs {
         if h.kind == HIST_PREV {
@@ -3735,6 +3651,32 @@ fn smt_init_types() {
             }
         }
     }
+}
+
+recursive fn smt_expr_is_real(n: i64, depth: i64) -> bool {
+    if n < 0 || depth <= 0 { return false; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_VAR && nd.a >= 0 && nd.a < smt_var_sort.len { return smt_var_sort[nd.a] == SMT_REAL; }
+    if k == N_PRIME { return smt_expr_is_real(nd.a, depth - 1); }
+    if k == N_DEF && !defs[nd.a].is_rec { return smt_expr_is_real(defs[nd.a].body, depth - 1); }
+    if k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV {
+        return smt_expr_is_real(nd.a, depth - 1) || smt_expr_is_real(nd.b, depth - 1);
+    }
+    if k == N_IF { return smt_expr_is_real(nd.b, depth - 1) || smt_expr_is_real(nd.c, depth - 1); }
+    return false;
+}
+
+fn sexpr_as_real(n: i64) {
+    if smt_expr_is_real(n, 12) { sexpr(n); return; }
+    if (nodes[n].k == N_NUM || nodes[n].k == N_CONSTV) && vk(nodes[n].a) == V_INT {
+        let iv = vh[nodes[n].a].off;
+        if iv == TLA_I64_MIN { cbuf.append("(- 9223372036854775808.0)"); }
+        else if iv < 0 { format(cbuf, "(- ", -iv, ".0)"); }
+        else { format(cbuf, iv, ".0"); }
+        return;
+    }
+    cbuf.append("(to_real "); sexpr(n); cbuf.push(')');
 }
 
 recursive fn uses_prime_var(n: i64, v: i64) -> bool {
@@ -4182,8 +4124,22 @@ recursive fn sexpr(n: i64) {
     }
     if k == N_IMPLIES { cbuf.append("(=> "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')'); return; }
     if k == N_EQUIV { cbuf.append("(= "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')'); return; }
-    if k == N_IF { cbuf.append("(ite "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(' '); sexpr(nd.c); cbuf.push(')'); return; }
-    if k == N_NEQ { cbuf.append("(not (= "); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.append("))"); return; }
+    if k == N_IF {
+        let is_r = smt_expr_is_real(nd.b, 12) || smt_expr_is_real(nd.c, 12);
+        cbuf.append("(ite "); sexpr(nd.a); cbuf.push(' ');
+        if is_r { sexpr_as_real(nd.b); cbuf.push(' '); sexpr_as_real(nd.c); }
+        else { sexpr(nd.b); cbuf.push(' '); sexpr(nd.c); }
+        cbuf.push(')');
+        return;
+    }
+    if k == N_NEQ {
+        let is_r = smt_expr_is_real(nd.a, 12) || smt_expr_is_real(nd.b, 12);
+        cbuf.append("(not (= ");
+        if is_r { sexpr_as_real(nd.a); cbuf.push(' '); sexpr_as_real(nd.b); }
+        else { sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); }
+        cbuf.append("))");
+        return;
+    }
     if k == N_IN || k == N_NOTIN {
         let rk = nodes[nd.b].k;
         if k == N_NOTIN { cbuf.append("(not "); }
@@ -4194,6 +4150,8 @@ recursive fn sexpr(n: i64) {
             cbuf.append("(>= "); sexpr(nd.a); cbuf.append(" 0)");
         } else if rk == N_INTSET {
             cbuf.append("(or (>= "); sexpr(nd.a); cbuf.append(" 0) (< "); sexpr(nd.a); cbuf.append(" 0))");
+        } else if rk == N_REALSET {
+            cbuf.append("true");
         } else if rk == N_SETENUM {
             let en = nodes[nd.b].n;
             if en == 0 { cbuf.append("false"); }
@@ -4259,6 +4217,7 @@ recursive fn sexpr(n: i64) {
     }
     if k == N_EQ || k == N_LT || k == N_LE || k == N_GT || k == N_GE
         || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
+        let is_real = smt_expr_is_real(nd.a, 12) || smt_expr_is_real(nd.b, 12);
         if k == N_DIV || k == N_MOD {
             let bk = nodes[nd.b].k;
             let pos_const = (bk == N_NUM && vh[nodes[nd.b].a].off > 0) ||
@@ -4266,12 +4225,18 @@ recursive fn sexpr(n: i64) {
             if !pos_const {
                 fail(nd.line, "--prove/--chc: div/mod requires a positive constant divisor");
             }
+            if is_real && k == N_MOD { fail(nd.line, "--prove/--chc: mod unsupported on Real"); }
         }
         let op = match k {
             N_EQ => "=", N_LT => "<", N_LE => "<=", N_GT => ">", N_GE => ">=",
-            N_PLUS => "+", N_MINUS => "-", N_STAR => "*", N_DIV => "div", _ => "mod",
+            N_PLUS => "+", N_MINUS => "-", N_STAR => "*",
+            N_DIV => if is_real { "/" } else { "div" },
+            _ => "mod",
         };
-        cbuf.push('('); cbuf.append(op); cbuf.push(' '); sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); cbuf.push(')');
+        cbuf.push('('); cbuf.append(op); cbuf.push(' ');
+        if is_real { sexpr_as_real(nd.a); cbuf.push(' '); sexpr_as_real(nd.b); }
+        else { sexpr(nd.a); cbuf.push(' '); sexpr(nd.b); }
+        cbuf.push(')');
         return;
     }
     fail(nd.line, "--prove/--chc: unsupported TLA+ expression");
@@ -4279,7 +4244,9 @@ recursive fn sexpr(n: i64) {
 
 fn smt_emit_var_eq_rhs(v: i64, rhs: i64) {
     if smt_var_sort[v] != SMT_REC {
-        cbuf.append(" (= "); smt_var_ref(v, true); cbuf.push(' '); sexpr(rhs); cbuf.push(')');
+        cbuf.append(" (= "); smt_var_ref(v, true); cbuf.push(' ');
+        if smt_var_sort[v] == SMT_REAL { sexpr_as_real(rhs); } else { sexpr(rhs); }
+        cbuf.push(')');
         return;
     }
     // Flattened record assignment: r' = [a |-> ..., b |-> ...] or r' = [r EXCEPT !.a = ...]

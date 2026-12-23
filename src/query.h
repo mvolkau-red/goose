@@ -871,6 +871,7 @@ int RunQueryTables(const Ast &ast, const Purity &purity, const string &table_csv
         { "effects",        DT_EFFECT,       7 }, { "fn_locs",        DT_FN_LOC,       5 },
         { "body_nodes",     DT_BODY_NODE,    5 }, { "layouts",        DT_LAYOUT,       5 },
         { "field_layouts",  DT_FIELD_LAYOUT, 7 }, { "field_accesses", DT_FIELD_ACCESS, 7 },
+        { "claims",         DT_CLAIM,        7 },
     };
     uint64_t todo = 0;
     string csv = has_table_opt ? table_csv : "fns,effects,call_edges";
@@ -991,9 +992,10 @@ int RunQueryTables(const Ast &ast, const Purity &purity, const string &table_csv
                 fprintf(out, ",\"kind\":%lld,\"name\":%s,\"type\":%s}\n",
                         (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str(), JsonQ(rd_str(b, w + 3)).c_str());
             } else if (sp.dt == DT_PARAM) {
-                fprintf(out, ",\"fn_idx\":%lld,\"name\":%s,\"type\":%s,\"is_var\":%lld}\n",
+                int64_t pf = rd_i64(b, w + 5);
+                fprintf(out, ",\"fn_idx\":%lld,\"name\":%s,\"type\":%s,\"is_var\":%lld,\"is_distinct\":%lld}\n",
                         (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str(),
-                        JsonQ(rd_str(b, w + 3)).c_str(), (long long)rd_i64(b, w + 5));
+                        JsonQ(rd_str(b, w + 3)).c_str(), (long long)(pf & 1), (long long)((pf >> 1) & 1));
             } else if (sp.dt == DT_RET) {
                 fprintf(out, ",\"fn_idx\":%lld,\"type\":%s}\n", (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str());
             } else if (sp.dt == DT_CLAUSE) {
@@ -1031,6 +1033,11 @@ int RunQueryTables(const Ast &ast, const Purity &purity, const string &table_csv
                 fprintf(out, ",\"owner\":%s,\"field\":%s,\"offset\":%lld,\"size\":%lld,\"align\":%lld}\n",
                         JsonQ(rd_str(b, w)).c_str(), JsonQ(rd_str(b, w + 2)).c_str(),
                         (long long)rd_i64(b, w + 4), (long long)rd_i64(b, w + 5), (long long)rd_i64(b, w + 6));
+            } else if (sp.dt == DT_CLAIM) {
+                fprintf(out, ",\"fn\":%s,\"abort_mask\":%lld,\"kept_check_cnt\":%lld,\"would_hold\":%lld,\"distinct_mask\":%lld,\"simd_lowered\":%lld}\n",
+                        JsonQ(rd_str(b, w)).c_str(), (long long)rd_i64(b, w + 2),
+                        (long long)rd_i64(b, w + 3), (long long)rd_i64(b, w + 4),
+                        (long long)rd_i64(b, w + 5), (long long)rd_i64(b, w + 6));
             }
         }
     }

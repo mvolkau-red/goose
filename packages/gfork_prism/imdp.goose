@@ -63,14 +63,119 @@ fn sort_choice_indices(m: const MdpGraph&, e0: i64, k: i64,
     }
 }
 
+// Stage 50A-2 (`CP-186c` + `CP-191`): Pure stack-only `k <= 32` IMDP Bellman evaluator (`0` heap scratch,
+// 100% `par simd for`-eligible with native `codegen_spmd.h` `gs_f64_to_bits` outward-rounding lowering!).
+pure fn imdp_choice_eval_stack32(c_off: const i64[:], e_dst: const u32[:],
+                                 e_prob_lo: const f64[:], e_prob_hi: const f64[:],
+                                 is_exact: bool, c: i64, vals: const f64[:],
+                                 want_max_nature: bool, round_up: bool) -> f64 {
+    let e0 = c_off[c];
+    let e1 = c_off[c + 1];
+    let k = e1 - e0;
+    if k <= 0 { return if round_up { 1.0 } else { 0.0 }; }
+    if k == 1 { return clamp01(vals[e_dst[e0]]); }
+    if k == 2 {
+        let v0 = vals[e_dst[e0]];
+        let v1 = vals[e_dst[e0 + 1]];
+        if v0 == v1 { return clamp01(v0); }
+        let pick0 = if want_max_nature { v0 >= v1 } else { v0 <= v1 };
+        let ea = if pick0 { e0 } else { e0 + 1 };
+        let eb = if pick0 { e0 + 1 } else { e0 };
+        let va = if pick0 { v0 } else { v1 };
+        let vb = if pick0 { v1 } else { v0 };
+        let p_a_hi = min(1.0, min(e_prob_hi[ea], max(0.0, sub_up(1.0, e_prob_lo[eb]))));
+        let p_a_lo = max(0.0, min(e_prob_hi[ea], max(0.0, sub_dn(1.0, e_prob_lo[eb]))));
+        if want_max_nature {
+            let dv_up = max(0.0, sub_up(va, vb));
+            let dv_dn = max(0.0, sub_dn(va, vb));
+            return clamp01(if round_up { add_up(vb, mul_up(p_a_hi, dv_up)) }
+                           else { add_dn(vb, mul_dn(p_a_lo, dv_dn)) });
+        } else {
+            let dv_up = max(0.0, sub_up(vb, va));
+            let dv_dn = max(0.0, sub_dn(vb, va));
+            return clamp01(if round_up { sub_up(vb, mul_dn(p_a_lo, dv_dn)) }
+                           else { sub_dn(vb, mul_up(p_a_hi, dv_up)) });
+        }
+    }
+    var all_eq = is_exact;
+    if !all_eq {
+        all_eq = true;
+        for e in e0..e1 {
+            if e_prob_lo[e] != e_prob_hi[e] { all_eq = false; break; }
+        }
+    }
+    if all_eq {
+        var acc: f64 = 0.0;
+        if round_up {
+            for e in e0..e1 { acc = add_up(acc, mul_up(e_prob_hi[e], vals[e_dst[e]])); }
+        } else {
+            for e in e0..e1 { acc = add_dn(acc, mul_dn(e_prob_lo[e], vals[e_dst[e]])); }
+        }
+        return clamp01(acc);
+    }
+    var order: i64[32] = [0; 32];
+    let lim = if k <= 32 { k } else { 32 };
+    for i in 0..lim { order[i] = i; }
+    for i in 1..lim {
+        let key = order[i];
+        let kv = vals[e_dst[e0 + key]];
+        var j = i - 1;
+        while j >= 0 {
+            let jv = vals[e_dst[e0 + order[j]]];
+            if !(if want_max_nature { jv < kv } else { jv > kv }) { break; }
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = key;
+    }
+    let over_slack = (want_max_nature && round_up) || (!want_max_nature && !round_up);
+    var sum_lo: f64 = 0.0;
+    if over_slack {
+        for i in 0..lim { sum_lo = add_dn(sum_lo, e_prob_lo[e0 + i]); }
+    } else {
+        for i in 0..lim { sum_lo = add_up(sum_lo, e_prob_lo[e0 + i]); }
+    }
+    var rem: f64 = if over_slack { max(0.0, sub_up(1.0, sum_lo)) } else { max(0.0, sub_dn(1.0, sum_lo)) };
+    var acc: f64 = 0.0;
+    var alloc: f64 = 0.0;
+    for pos in 0..lim {
+        let e = e0 + order[pos];
+        let lo_e = e_prob_lo[e];
+        let hi_e = e_prob_hi[e];
+        let cap_e = if over_slack { max(0.0, sub_up(hi_e, lo_e)) } else { max(0.0, sub_dn(hi_e, lo_e)) };
+        let take = if rem < cap_e { rem } else { cap_e };
+        if over_slack { rem = max(0.0, sub_up(rem, take)); } else { rem = max(0.0, sub_dn(rem, take)); }
+        let v_e = vals[e_dst[e]];
+        if round_up {
+            let p_up = max(0.0, add_up(lo_e, take));
+            acc = add_up(acc, mul_up(p_up, v_e));
+            if !want_max_nature { alloc = add_dn(alloc, max(0.0, add_dn(lo_e, take))); }
+        } else {
+            let p_dn = max(0.0, add_dn(lo_e, take));
+            acc = add_dn(acc, mul_dn(p_dn, v_e));
+            if !want_max_nature { alloc = add_up(alloc, max(0.0, add_up(lo_e, take))); }
+        }
+    }
+    if !want_max_nature {
+        let v_worst = vals[e_dst[e0 + order[lim - 1]]];
+        if round_up && alloc < 1.0 { acc = add_up(acc, mul_up(sub_up(1.0, alloc), v_worst)); }
+        else if !round_up && alloc > 1.0 { acc = sub_dn(acc, mul_up(sub_up(alloc, 1.0), v_worst)); }
+    }
+    return clamp01(acc);
+}
+
 // Certified Bellman evaluation of choice `c` over successor vector `vals` in [0, 1]:
 //   - `want_max_nature`: false -> min_p E_p[vals]; true -> max_p E_p[vals]
 //   - `round_up`: false -> provable LOWER bound on exact optimum; true -> provable UPPER bound
 fn imdp_choice_eval(m: const MdpGraph&, c: i64, vals: const f64[:],
                     want_max_nature: bool, round_up: bool, scratch: i64[>..]&) -> f64 {
+    let k = m.c_off[c + 1] - m.c_off[c];
+    if k <= 32 {
+        return imdp_choice_eval_stack32(m.c_off[..], m.e_dst[..], m.e_prob_lo[..], m.e_prob_hi[..],
+                                        m.is_exact, c, vals, want_max_nature, round_up);
+    }
     let e0 = m.c_off[c];
     let e1 = m.c_off[c + 1];
-    let k = e1 - e0;
     if k <= 0 { return if round_up { 1.0 } else { 0.0 }; }
     if k == 1 {
         return clamp01(vals[m.e_dst[e0]]);

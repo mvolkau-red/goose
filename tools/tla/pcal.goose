@@ -1658,25 +1658,27 @@ fn pcal_translate(text: const u8[:]) -> i64 {
     for i in 0..22 { if i > 0 { out.push(','); } format(out, a_v2[i]); }
     out.append("];\n");
 
-    let b_keys: (const u8[:])[54] = [
+    let b_keys: (const u8[:])[62] = [
         "Seq", "Cardinality", "ToString", "Len", "Append", "Head", "Tail", "SubSeq", "SelectSeq", "IsFiniteSet",
         "Permutations", "SortSeq", "Print", "PrintT", "Assert", "RandomElement", "IsABag", "BagToSet", "SetToBag", "BagIn",
         "CopiesIn", "BagCardinality", "BagUnion", "SubBag", "Max", "Min", "Sum", "FoldSet", "Front", "Last",
         "Cons", "Reverse", "Range", "ToSet", "RemoveAt", "InsertAt", "FoldLeft", "FoldRight", "Restrict", "IsInjective",
         "TLCNoOp", "BagAdd", "BagRemove", "BagRemoveAll", "SumBag", "Ksubsets", "Quantify", "ReduceSet", "Snoc", "IsPrefix",
         "IsSuffix", "Remove", "ReplaceAt", "SetToSeq",
+        "Gen", "Guess", "Expand", "ConstCardinality", "Skolem", "ApaFoldSet", "ApaFoldSeqLeft", "SetAsFun",
     ];
-    let b_v2: i64[54] = [
+    let b_v2: i64[62] = [
         1, 1, 1, 1, 2, 1, 1, 3, 2, 1,
         1, 2, 2, 1, 2, 1, 1, 1, 1, 2,
         2, 1, 1, 1, 1, 1, 1, 3, 1, 1,
         2, 1, 1, 1, 2, 3, 3, 3, 2, 1,
         1, 2, 2, 2, 1, 2, 2, 3, 2, 2,
         2, 2, 3, 1,
+        1, 1, 1, 1, 1, 3, 3, 1,
     ];
     assert(emit_static_dispatch(out, "bi_op_idx", b_keys[..]));
-    out.append("const BI_OP_V2: u8[54] = [");
-    for i in 0..54 { if i > 0 { out.push(','); } format(out, b_v2[i]); }
+    out.append("const BI_OP_V2: u8[62] = [");
+    for i in 0..62 { if i > 0 { out.push(','); } format(out, b_v2[i]); }
     out.append("];\n");
 
     // Stage 50A-1: `#run`-baked O(1) `BIN_PREC` & `BIN_NODE` LUTs (with fixed `T_MINUS:10 < T_PERCENT:12`!).

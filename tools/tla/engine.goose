@@ -55,6 +55,7 @@ var pf_edge_src: u32[>..] = [];
 var pf_edge_dst: u32[>..] = [];
 var sometimes_post_fault_hit: u64 = 0;
 var trace_mode = false;
+var trace_coverage_mode = false;
 var trace_collect: i64[>..] = [];      // collected successor slot rows during trace v2
 var trace_collect_act: i64[>..] = [];  // action id for each collected successor
 var trace_max_stutter: i64 = 1;        // max hidden/stutter transitions allowed between JSONL observations
@@ -2608,6 +2609,8 @@ fn validate_trace_v2(trace_path: const u8[:]) {
     trace_mode = true;
     let nuv = hook_user_nvars();
     let na = hook_nactions();
+    var act_hits: i64[>..] = [];
+    act_hits.resize(if na > 0 { na } else { 1 }, 0);
     var obs: i64[>..] = [];
     obs.resize(nuv, -1);
     var cands: i64[>..] = [];
@@ -2715,6 +2718,10 @@ fn validate_trace_v2(trace_path: const u8[:]) {
                             if bad_inv >= 0 {
                                 trace_fail(str("trace violation at step ", step, ": invariant ", hook_rule_name(1, bad_inv), " failed"));
                             }
+                            if trace_collect_act.len > si {
+                                let aid = trace_collect_act[si];
+                                if aid >= 0 && aid < act_hits.len { act_hits[aid] += 1; }
+                            }
                             trace_push_unique(next_cands, next_cands_h, row);
                         } else if d + 1 < max_d && failing_invariant() < 0 {
                             trace_push_unique(next_front, next_front_h, row);
@@ -2810,6 +2817,16 @@ fn validate_trace_v2(trace_path: const u8[:]) {
     final_depth = step;
     if output_format == 0 {
         print("trace ok: ", step, " states validated (", nstates, " consistent end state(s))");
+        if trace_coverage_mode && na > 0 {
+            var fired: i64 = 0;
+            var cov_s: u8[>..] = [];
+            for a in 0..na {
+                if act_hits[a] > 0 { fired += 1; }
+                if a > 0 { cov_s.append(", "); }
+                format(cov_s, hook_action_name(a), "=", act_hits[a]);
+            }
+            print("trace_coverage: ", fired, "/", na, " actions fired (", cov_s, ")");
+        }
     } else if !suppress_pass_verdict {
         emit_verdict_and_exit(true, "", "", 0);
     }

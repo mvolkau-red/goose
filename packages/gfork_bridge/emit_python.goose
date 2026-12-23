@@ -277,6 +277,23 @@ fn emit_python_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&,
             let esz: i64 = if esz0 > 0 { esz0 } else { 1 };
             format(out, "        _", pn, "_ptr, _", pn, "_len, _", pn, "_keep = self._slice_ptr(", pn, ", ", esz, ", ", if pm.is_mut_slice { "True" } else { "False" }, ")\n");
         }
+        for pa in 0..m.params.len {
+            let pma = m.params[pa];
+            if pma.fn_idx != fi || (!pma.is_const_slice && !pma.is_mut_slice) { continue; }
+            for pb in pa + 1..m.params.len {
+                let pmb = m.params[pb];
+                if pmb.fn_idx != fi || (!pmb.is_const_slice && !pmb.is_mut_slice) { continue; }
+                if !pma.is_distinct && !pmb.is_distinct { continue; }
+                let na = abi_model::sget(pool, pma.name_idx);
+                let nb = abi_model::sget(pool, pmb.name_idx);
+                let ea0 = abi_model::scalar_size(abi_model::sget(pool, pma.elem_type_idx));
+                let eb0 = abi_model::scalar_size(abi_model::sget(pool, pmb.elem_type_idx));
+                let ea: i64 = if ea0 > 0 { ea0 } else { 1 };
+                let eb: i64 = if eb0 > 0 { eb0 } else { 1 };
+                format(out, "        if _", na, "_len > 0 and _", nb, "_len > 0 and _", na, "_ptr < _", nb, "_ptr + _", nb, "_len * ", eb, " and _", nb, "_ptr < _", na, "_ptr + _", na, "_len * ", ea, ":\n",
+                            "            raise ValueError(\"distinct slice overlap: ", na, " and ", nb, "\")\n");
+            }
+        }
         if has_slice_ret { out.append("        _out_len = ctypes.c_int64(0)\n"); }
         format(out, "        _res = self._fn_", fnm, "(");
         var need_c = false;

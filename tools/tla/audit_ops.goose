@@ -8,6 +8,7 @@ import front;
 import interp;
 import engine;
 import live;
+import types;
 
 // Parse and resolve an arbitrary TLA+ expression in `root_inst` (rejects trailing tokens).
 fn parse_expr_in_root(expr_s: const u8[:]) -> i64 {
@@ -2341,4 +2342,494 @@ fn run_skeleton_json() {
     }
     j.append("]}");
     print(j);
+}
+
+// ---------------------------------------------------------------- Stage 50A-2 (`CP-180b`): Persistent `<0.2 ms/step` Session Engine
+// Shared stdio JSONL protocol backing `repl`, `dap` (O(1) `stepBack`), `studio` (SSE/AnimView/Next-Witness/Ego-Graph/Hist),
+// `lsp` (symbols/hover/diagnostics), and `gen-tests` (100% BFS action-cover).
+fn sess_emit_state_obj(out: u8[>..]&, st: const i64[:]) {
+    out.push('{');
+    for v in 0..nv {
+        if v > 0 { out.push(','); }
+        json_escape_into(out, hook_var_name(v));
+        out.push(':');
+        emit_val_json_rt(out, st[v]);
+    }
+    out.push('}');
+}
+
+fn sess_collect_next_for_cur(disabled_out: i64[>..]&) {
+    trace_collect.clear();
+    trace_collect_act.clear();
+    disabled_out.clear();
+    trace_mode = true;
+    initmode = false;
+    cur_action_id = -1;
+    let na = hook_nactions();
+    if na > 0 {
+        for a in 0..na {
+            let before = trace_collect_act.len;
+            cur_action_id = a;
+            for v in 0..nv { nxt[v] = -1; }
+            run_action_step(a);
+            if trace_collect_act.len == before { disabled_out.push(a); }
+        }
+    } else {
+        for v in 0..nv { nxt[v] = -1; }
+        hook_next();
+    }
+    trace_mode = false;
+}
+
+fn sess_ensure_bfs_graph(bfs_ready: bool&) {
+    if bfs_ready { return; }
+    bfs_ready = true;
+    live_force_graph = true;
+    live_record_actions = true;
+    exact_mode = true;
+    por_mode = false;
+    suppress_pass_verdict = true;
+    output_format = 1;
+    let save_capture = batch_capture_exit;
+    batch_capture_exit = true;
+    batch_exit_code = -1;
+    if max_states_limit <= 0 { max_states_limit = 50000; }
+    search(0);
+    live_build();
+    batch_capture_exit = save_capture;
+    suppress_pass_verdict = false;
+}
+
+fn sess_find_state_idx(st: const i64[:]) -> i64 {
+    if nstates <= 0 || nv <= 0 { return -1; }
+    var urow: u32[>..] = [];
+    for s in 0..nstates {
+        urow.clear();
+        unpack_into(s, 1, urow);
+        var eq = true;
+        for v in 0..nv { if urow[v] != st[v] { eq = false; break; } }
+        if eq { return s; }
+    }
+    return -1;
+}
+
+fn sess_trace_to_state(target: i64, out_nodes: i64[>..]&, out_acts: i64[>..]&) {
+    out_nodes.clear();
+    out_acts.clear();
+    let n = s_fp.len;
+    if target < 0 || target >= n { return; }
+    var par: i64[>..] = []; par.resize(n, -2);
+    var pact: i64[>..] = []; pact.resize(n, -1);
+    var q: i64[>..] = [];
+    for s in 0..n_init { par[s] = -1; q.push(s); }
+    var h: i64 = 0;
+    while h < q.len && par[target] == -2 {
+        let u = q[h]; h += 1;
+        for e in g_off[u]..g_off[u + 1] {
+            let w = g_dst[e] as i64;
+            if par[w] == -2 {
+                par[w] = u;
+                pact[w] = if e < e_act.len { e_act[e] } else { -1 };
+                q.push(w);
+            }
+        }
+    }
+    if par[target] == -2 { return; }
+    var rev_s: i64[>..] = [];
+    var rev_a: i64[>..] = [];
+    var x = target;
+    while x >= 0 {
+        rev_s.push(x);
+        rev_a.push(pact[x]);
+        x = par[x];
+    }
+    var i = rev_s.len - 1;
+    while i >= 0 { out_nodes.push(rev_s[i]); out_acts.push(rev_a[i]); i -= 1; }
+}
+
+fn run_session_stdio() {
+    var hist_states: i64[>..] = [];
+    var hist_acts: i64[>..] = [];
+    var cursor: i64 = -1;
+    var bfs_ready = false;
+    var line: u8[>..] = [];
+    var out: u8[>..] = [];
+    var sb: u8[>..] = [];
+    var disabled_acts: i64[>..] = [];
+
+    fn load_init_into_hist(h_st: i64[>..]&, h_ac: i64[>..]&, cur_p: i64&, out_j: u8[>..]&) {
+        trace_collect.clear();
+        trace_collect_act.clear();
+        trace_mode = true;
+        initmode = true;
+        for v in 0..nv { cur[v] = -1; nxt[v] = -1; }
+        hook_init();
+        trace_mode = false;
+        initmode = false;
+        let ni = if nv > 0 { trace_collect.len / nv } else { 0 };
+        h_st.clear();
+        h_ac.clear();
+        cur_p = -1;
+        if ni > 0 {
+            for v in 0..nv { cur[v] = trace_collect[v]; h_st.push(trace_collect[v]); }
+            h_ac.push(-1);
+            cur_p = 0;
+            cur_ver += 1;
+        }
+        format(out_j, "{\"ok\":true,\"cursor\":", cur_p, ",\"init_count\":", ni, ",\"vars\":[");
+        for v in 0..nv { if v > 0 { out_j.push(','); } json_escape_into(out_j, hook_var_name(v)); }
+        out_j.append("],\"actions\":[");
+        let na = hook_nactions();
+        for a in 0..na { if a > 0 { out_j.push(','); } json_escape_into(out_j, hook_action_name(a)); }
+        out_j.append("],\"state\":");
+        if cur_p >= 0 { sess_emit_state_obj(out_j, h_st[0..nv]); } else { out_j.append("null"); }
+        out_j.append(",\"init_states\":[");
+        let show_n = if ni > 32 { 32 } else { ni };
+        for si in 0..show_n {
+            if si > 0 { out_j.push(','); }
+            sess_emit_state_obj(out_j, trace_collect[si * nv..(si + 1) * nv]);
+        }
+        out_j.append("]}\n");
+    }
+
+    loop {
+        line.clear();
+        if !read_line(line) { break; }
+        let trimmed = trim(line[..]);
+        if trimmed.len == 0 { continue; }
+        out.clear();
+        var cmd: u8[>..] = [];
+        var expr_s: u8[>..] = [];
+        var inv_s: u8[>..] = [];
+        var state_s: u8[>..] = [];
+        var idx_arg: i64 = -1;
+        var skip_arg: i64 = 0;
+        var radius_arg: i64 = 2;
+        if trimmed[0] == '{' {
+            var r = json::reader(trimmed);
+            json::each_member(r) { k =>
+                if k == "cmd" { sb.clear(); cmd.append(json::read_string(r, sb)); }
+                else if k == "expr" || k == "pred" { sb.clear(); expr_s.append(json::read_string(r, sb)); }
+                else if k == "inv" { sb.clear(); inv_s.append(json::read_string(r, sb)); }
+                else if k == "state" { sb.clear(); state_s.append(json::read_string(r, sb)); }
+                else if k == "idx" || k == "cursor" { idx_arg = json::read_int(r); }
+                else if k == "skip" { skip_arg = json::read_int(r); }
+                else if k == "radius" { radius_arg = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else {
+            cmd.append(trimmed);
+        }
+
+        if cmd == "quit" || cmd == "exit" {
+            write_stdout("{\"ok\":true,\"bye\":true}\n");
+            break;
+        } else if cmd == "init" {
+            load_init_into_hist(hist_states, hist_acts, cursor, out);
+            write_stdout(out[..]);
+        } else if cmd == "back" {
+            if cursor > 0 {
+                cursor -= 1;
+                for v in 0..nv { cur[v] = hist_states[cursor * nv + v]; }
+                cur_ver += 1;
+                format(out, "{\"ok\":true,\"cursor\":", cursor, ",\"history_len\":", hist_acts.len, ",\"state\":");
+                sess_emit_state_obj(out, hist_states[cursor * nv..(cursor + 1) * nv]);
+                out.append("}\n");
+            } else {
+                format(out, "{\"ok\":false,\"error\":\"at initial state\",\"cursor\":", cursor, "}\n");
+            }
+            write_stdout(out[..]);
+        } else if cmd == "goto" {
+            if idx_arg >= 0 && idx_arg < hist_acts.len {
+                cursor = idx_arg;
+                for v in 0..nv { cur[v] = hist_states[cursor * nv + v]; }
+                cur_ver += 1;
+                format(out, "{\"ok\":true,\"cursor\":", cursor, ",\"history_len\":", hist_acts.len, ",\"state\":");
+                sess_emit_state_obj(out, hist_states[cursor * nv..(cursor + 1) * nv]);
+                out.append("}\n");
+            } else {
+                out.append("{\"ok\":false,\"error\":\"cursor out of range\"}\n");
+            }
+            write_stdout(out[..]);
+        } else if cmd == "step" {
+            if state_s.len > 0 {
+                if !load_state_json_into_cur(state_s[..]) {
+                    write_stdout("{\"ok\":false,\"error\":\"invalid state JSON\"}\n");
+                    continue;
+                }
+            } else if cursor < 0 {
+                var tmp_init: u8[>..] = [];
+                load_init_into_hist(hist_states, hist_acts, cursor, tmp_init);
+            } else {
+                for v in 0..nv { cur[v] = hist_states[cursor * nv + v]; }
+                cur_ver += 1;
+            }
+            sess_collect_next_for_cur(disabled_acts);
+            let nsucc = if nv > 0 { trace_collect.len / nv } else { 0 };
+            if idx_arg >= 0 && idx_arg < nsucc {
+                let keep_n = cursor + 1;
+                hist_acts.resize(keep_n);
+                hist_states.resize(keep_n * nv);
+                for v in 0..nv {
+                    let nv_id = trace_collect[idx_arg * nv + v];
+                    hist_states.push(nv_id);
+                    cur[v] = nv_id;
+                }
+                hist_acts.push(trace_collect_act[idx_arg]);
+                cursor = keep_n;
+                cur_ver += 1;
+                sess_collect_next_for_cur(disabled_acts);
+            }
+            let nsucc2 = if nv > 0 { trace_collect.len / nv } else { 0 };
+            format(out, "{\"ok\":true,\"cursor\":", cursor, ",\"history_len\":", hist_acts.len, ",\"state\":");
+            if cursor >= 0 { sess_emit_state_obj(out, hist_states[cursor * nv..(cursor + 1) * nv]); } else { out.append("null"); }
+            out.append(",\"next\":[");
+            for si in 0..nsucc2 {
+                if si > 0 { out.push(','); }
+                let aid = trace_collect_act[si];
+                format(out, "{\"idx\":", si, ",\"action\":");
+                json_escape_into(out, if aid >= 0 { hook_action_name(aid) } else { "Next" });
+                out.append(",\"state\":");
+                sess_emit_state_obj(out, trace_collect[si * nv..(si + 1) * nv]);
+                out.push('}');
+            }
+            out.append("],\"disabled\":[");
+            for di in 0..disabled_acts.len {
+                if di > 0 { out.push(','); }
+                json_escape_into(out, hook_action_name(disabled_acts[di]));
+            }
+            out.append("]}\n");
+            write_stdout(out[..]);
+        } else if cmd == "eval" {
+            if expr_s.len == 0 { write_stdout("{\"ok\":false,\"error\":\"empty expr\"}\n"); continue; }
+            if cursor >= 0 { for v in 0..nv { cur[v] = hist_states[cursor * nv + v]; } cur_ver += 1; }
+            let nd = parse_expr_in_root(expr_s[..]);
+            if nd < 0 { write_stdout("{\"ok\":false,\"error\":\"parse failed\"}\n"); continue; }
+            let v = eval(nd, -1);
+            out.append("{\"ok\":true,\"value\":");
+            emit_val_json_rt(out, v);
+            out.append("}\n");
+            write_stdout(out[..]);
+        } else if cmd == "blame" {
+            if cursor >= 0 { for v in 0..nv { cur[v] = hist_states[cursor * nv + v]; } cur_ver += 1; }
+            let d = if inv_s.len > 0 && name_of(inv_s[..]) >= 0 { def_in(root_inst, name_of(inv_s[..])) } else { -1 };
+            if d < 0 {
+                out.append("{\"ok\":false,\"error\":\"unknown invariant\"}\n");
+            } else {
+                var conjs: i64[>..] = [];
+                collect_and_conjuncts(defs[d].body, conjs);
+                var failing: i64 = 0;
+                out.append("{\"ok\":true,\"inv\":"); json_escape_into(out, inv_s[..]); out.append(",\"conjuncts\":[");
+                for ci in 0..conjs.len {
+                    if ci > 0 { out.push(','); }
+                    let ok_c = eval_bool(conjs[ci], -1);
+                    if !ok_c { failing += 1; }
+                    format(out, "{\"idx\":", ci, ",\"line\":", nodes[conjs[ci]].line & 1048575, ",\"holds\":", if ok_c { "true" } else { "false" }, "}");
+                }
+                format(out, "],\"failing\":", failing, "}\n");
+            }
+            write_stdout(out[..]);
+        } else if cmd == "witness" {
+            sess_ensure_bfs_graph(bfs_ready);
+            let nd = if expr_s.len > 0 { parse_expr_in_root(expr_s[..]) } else { -1 };
+            var matches: i64[>..] = [];
+            var urow: u32[>..] = [];
+            for s in 0..nstates {
+                urow.clear(); unpack_into(s, 1, urow);
+                for v in 0..nv { cur[v] = urow[v]; }
+                cur_ver += 1;
+                if nd < 0 || eval_bool(nd, -1) { matches.push(s); }
+            }
+            if matches.len == 0 {
+                out.append("{\"ok\":true,\"found\":false,\"total_matches\":0,\"trace\":[]}\n");
+            } else {
+                let pick_i = if skip_arg >= 0 { skip_arg % matches.len } else { 0 };
+                let target_s = matches[pick_i];
+                var t_nodes: i64[>..] = [];
+                var t_acts: i64[>..] = [];
+                sess_trace_to_state(target_s, t_nodes, t_acts);
+                format(out, "{\"ok\":true,\"found\":true,\"witness_idx\":", pick_i, ",\"total_matches\":", matches.len, ",\"trace\":[");
+                var st_v: i64[>..] = []; st_v.resize(nv, 0);
+                for ti in 0..t_nodes.len {
+                    if ti > 0 { out.push(','); }
+                    urow.clear(); unpack_into(t_nodes[ti], 1, urow);
+                    for v in 0..nv { st_v[v] = urow[v]; }
+                    out.append("{\"action\":");
+                    json_escape_into(out, if t_acts[ti] >= 0 { hook_action_name(t_acts[ti]) } else { "Init" });
+                    out.append(",\"state\":");
+                    sess_emit_state_obj(out, st_v[..]);
+                    out.push('}');
+                }
+                out.append("]}\n");
+            }
+            write_stdout(out[..]);
+        } else if cmd == "graph" {
+            sess_ensure_bfs_graph(bfs_ready);
+            let rad = if radius_arg >= 1 && radius_arg <= 4 { radius_arg } else { 2 };
+            let center = if cursor >= 0 { sess_find_state_idx(hist_states[cursor * nv..(cursor + 1) * nv]) } else { 0 };
+            let c0 = if center >= 0 { center } else { 0 };
+            let n = s_fp.len;
+            var dist: i64[>..] = []; dist.resize(n, -1);
+            var ego: i64[>..] = [];
+            if n > 0 { dist[c0] = 0; ego.push(c0); }
+            var eh: i64 = 0;
+            while eh < ego.len && ego.len < 64 {
+                let u = ego[eh]; eh += 1;
+                if dist[u] >= rad { continue; }
+                for e in g_off[u]..g_off[u + 1] {
+                    let w = g_dst[e] as i64;
+                    if dist[w] < 0 && ego.len < 64 { dist[w] = dist[u] + 1; ego.push(w); }
+                }
+            }
+            let na = hook_nactions();
+            var act_cnt: i64[>..] = []; act_cnt.resize(if na > 0 { na } else { 1 }, 0);
+            var max_deg: i64 = 0;
+            for s in 0..n {
+                let deg = g_off[s + 1] - g_off[s];
+                if deg > max_deg { max_deg = deg; }
+                for e in g_off[s]..g_off[s + 1] {
+                    let ai = if e < e_act.len && e_act[e] >= 0 && e_act[e] < act_cnt.len { e_act[e] } else { 0 };
+                    act_cnt[ai] += 1;
+                }
+            }
+            format(out, "{\"ok\":true,\"states_total\":", n, ",\"edges_total\":", g_dst.len, ",\"max_branch\":", max_deg, ",\"center\":", c0, ",\"action_counts\":[");
+            for ai in 0..act_cnt.len {
+                if ai > 0 { out.push(','); }
+                out.append("{\"action\":");
+                json_escape_into(out, if na > 0 { hook_action_name(ai) } else { "Next" });
+                format(out, ",\"edges\":", act_cnt[ai], "}");
+            }
+            out.append("],\"nodes\":[");
+            var urow: u32[>..] = [];
+            var st_v: i64[>..] = []; st_v.resize(nv, 0);
+            for ei in 0..ego.len {
+                if ei > 0 { out.push(','); }
+                let s = ego[ei];
+                urow.clear(); unpack_into(s, 1, urow);
+                for v in 0..nv { st_v[v] = urow[v]; }
+                format(out, "{\"id\":", s, ",\"dist\":", dist[s], ",\"state\":");
+                sess_emit_state_obj(out, st_v[..]);
+                out.push('}');
+            }
+            out.append("],\"edges\":[");
+            var first_e = true;
+            for ei in 0..ego.len {
+                let u = ego[ei];
+                for e in g_off[u]..g_off[u + 1] {
+                    let w = g_dst[e] as i64;
+                    if dist[w] >= 0 {
+                        if !first_e { out.push(','); }
+                        first_e = false;
+                        let ai = if e < e_act.len { e_act[e] } else { -1 };
+                        format(out, "{\"src\":", u, ",\"dst\":", w, ",\"action\":");
+                        json_escape_into(out, if ai >= 0 { hook_action_name(ai) } else { "Next" });
+                        out.push('}');
+                    }
+                }
+            }
+            out.append("]}\n");
+            write_stdout(out[..]);
+        } else if cmd == "hist" {
+            if expr_s.len == 0 { write_stdout("{\"ok\":false,\"error\":\"empty hist expr\"}\n"); continue; }
+            sess_ensure_bfs_graph(bfs_ready);
+            let nd = parse_expr_in_root(expr_s[..]);
+            if nd < 0 { write_stdout("{\"ok\":false,\"error\":\"parse failed\"}\n"); continue; }
+            var vals_u: i64[>..] = [];
+            var cnts: i64[>..] = [];
+            var urow: u32[>..] = [];
+            for s in 0..nstates {
+                urow.clear(); unpack_into(s, 1, urow);
+                for v in 0..nv { cur[v] = urow[v]; }
+                cur_ver += 1;
+                let rv = eval(nd, -1);
+                var fi: i64 = -1;
+                for i in 0..vals_u.len { if vals_u[i] == rv { fi = i; break; } }
+                if fi >= 0 { cnts[fi] += 1; } else { vals_u.push(rv); cnts.push(1); }
+            }
+            format(out, "{\"ok\":true,\"states\":", nstates, ",\"bins\":[");
+            for i in 0..vals_u.len {
+                if i > 0 { out.push(','); }
+                out.append("{\"value\":");
+                emit_val_json_rt(out, vals_u[i]);
+                format(out, ",\"count\":", cnts[i], "}");
+            }
+            out.append("]}\n");
+            write_stdout(out[..]);
+        } else if cmd == "cover" {
+            sess_ensure_bfs_graph(bfs_ready);
+            let na = hook_nactions();
+            let n = s_fp.len;
+            var covered: bool[>..] = []; covered.resize(if na > 0 { na } else { 1 }, false);
+            var urow: u32[>..] = [];
+            var st_v: i64[>..] = []; st_v.resize(nv, 0);
+            format(out, "{\"ok\":true,\"total_actions\":", na, ",\"vars\":[");
+            for v in 0..nv { if v > 0 { out.push(','); } json_escape_into(out, hook_var_name(v)); }
+            out.append("],\"traces\":[");
+            var emitted_tr: i64 = 0;
+            for ai in 0..covered.len {
+                var found_u: i64 = -1;
+                var found_w: i64 = -1;
+                for s in 0..n {
+                    for e in g_off[s]..g_off[s + 1] {
+                        let ea = if e < e_act.len { e_act[e] } else { 0 };
+                        if ea == ai { found_u = s; found_w = g_dst[e]; break; }
+                    }
+                    if found_u >= 0 { break; }
+                }
+                if found_u < 0 { continue; }
+                covered[ai] = true;
+                var t_nodes: i64[>..] = [];
+                var t_acts: i64[>..] = [];
+                sess_trace_to_state(found_u, t_nodes, t_acts);
+                t_nodes.push(found_w);
+                t_acts.push(ai);
+                if emitted_tr > 0 { out.push(','); }
+                emitted_tr += 1;
+                out.append("{\"target_action\":");
+                json_escape_into(out, if na > 0 { hook_action_name(ai) } else { "Next" });
+                out.append(",\"steps\":[");
+                for ti in 0..t_nodes.len {
+                    if ti > 0 { out.push(','); }
+                    urow.clear(); unpack_into(t_nodes[ti], 1, urow);
+                    for v in 0..nv { st_v[v] = urow[v]; }
+                    out.append("{\"action\":");
+                    json_escape_into(out, if t_acts[ti] >= 0 { hook_action_name(t_acts[ti]) } else { "Init" });
+                    out.append(",\"state\":");
+                    sess_emit_state_obj(out, st_v[..]);
+                    out.push('}');
+                }
+                out.append("]}");
+            }
+            format(out, "],\"covered_actions\":", emitted_tr, "}\n");
+            write_stdout(out[..]);
+        } else if cmd == "symbols" {
+            infer_module_types();
+            out.append("{\"ok\":true,\"vars\":[");
+            for v in 0..nv {
+                if v > 0 { out.push(','); }
+                var sn: u8[>..] = [];
+                ty_kind_snowcat_name(ty_vars[v].kind, ty_vars[v].elem_k, ty_vars[v].val_k, sn);
+                var dom: u8[>..] = [];
+                ty_kind_tla_domain(ty_vars[v], dom);
+                out.append("{\"name\":"); json_escape_into(out, name_text(var_names[v]));
+                out.append(",\"type\":"); json_escape_into(out, sn[..]);
+                out.append(",\"domain\":"); json_escape_into(out, dom[..]);
+                out.push('}');
+            }
+            out.append("],\"defs\":[");
+            var first_d = true;
+            for d in 0..defs.len {
+                if defs[d].ins != root_inst || defs[d].body < 0 { continue; }
+                if !first_d { out.push(','); }
+                first_d = false;
+                out.append("{\"name\":"); json_escape_into(out, name_text(defs[d].name));
+                format(out, ",\"arity\":", defs[d].np, ",\"line\":", nodes[defs[d].body].line & 1048575, "}");
+            }
+            out.append("]}\n");
+            write_stdout(out[..]);
+        } else {
+            out.append("{\"ok\":false,\"error\":\"unknown session cmd\"}\n");
+            write_stdout(out[..]);
+        }
+    }
 }

@@ -29,6 +29,7 @@ struct AbiParam {
     elem_type_idx:  i64  = -1,
     is_const_slice: bool = false,
     is_mut_slice:   bool = false,
+    is_distinct:    bool = false,
 }
 
 struct AbiRet {
@@ -142,6 +143,7 @@ fn parse_abi_v1(raw: const u8[:], m: AbiModel&, pool: csr::CsrBytes&) -> bool {
                                 else if pk == "elem_type" { sb.clear(); pm.elem_type_idx = spush(pool, json::read_string(r, sb)); }
                                 else if pk == "is_const_slice" { pm.is_const_slice = json::read_bool(r); }
                                 else if pk == "is_mut_slice" { pm.is_mut_slice = json::read_bool(r); }
+                                else if pk == "is_distinct" { pm.is_distinct = json::read_bool(r); }
                                 else { json::skip(r); }
                             };
                             m.params.push(pm);

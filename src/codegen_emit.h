@@ -1749,7 +1749,7 @@ GOOSE_IMPL void CodeGen::GenParFork(ForLoop *x) {
         pl.declared = true;
         pl.env = Unique(cat("gs_par_env_", bi.cname));
         pl.thunk = Unique(cat("gs_par_thunk_", bi.cname));
-        string members = "    int64_t gs_base;\n    void *gs_gl;\n", call = "lo, hi, e->gs_base";
+        string members = "    int64_t gs_base;\n    void *gs_par_gl;\n", call = "lo, hi, e->gs_base";
         string params = "int64_t gs_lo, int64_t gs_hi, int64_t gs_base";
         if (blocked) {
             Append(members, "    uint64_t gs_n;\n    int64_t gs_nb;\n");
@@ -1791,12 +1791,12 @@ GOOSE_IMPL void CodeGen::GenParFork(ForLoop *x) {
         // workers, and main's one instance otherwise).
         Append(code, FnLinkage(), "void ", pl.thunk, "(int64_t lo, int64_t hi, int64_t chunk, void *p) {\n"
                      "    struct ", pl.env, " *e = (struct ", pl.env, " *)p;\n"
-                     "    (void)chunk;\n    gs_gl = e->gs_gl;\n    ", bi.cname, "(", call, ");\n}\n\n");
+                     "    (void)chunk;\n    gs_gl = e->gs_par_gl;\n    ", bi.cname, "(", call, ");\n}\n\n");
     }
     auto env = T();
     L("struct ", pl.env, " ", env, ";");
     L(env, ".gs_base = ", lo, ";");
-    L(env, ".gs_gl = gs_gl;");
+    L(env, ".gs_par_gl = gs_gl;");
     if (!range) L(env, ".gs_seq = ", seq, ";");
     if (blocked) {
         L(env, ".gs_n = ", len, ";");

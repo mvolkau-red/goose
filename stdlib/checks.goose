@@ -810,7 +810,7 @@ fn verify_shadow_externs() {
                 sig_ok = false;
                 break;
             }
-            if params[fp[k]].isvar != 0 || params[rp[k]].isvar != 0 ||
+            if (params[fp[k]].isvar & 1) != 0 || (params[rp[k]].isvar & 1) != 0 ||
                is_mutable_shadow_param_ty(fty) || is_mutable_shadow_param_ty(rty) {
                 check_error(ffile, fline, str("@verify::shadow on `", owner, "`: mutable/linear parameter ", k, " (`", fty, "`) is not supported"));
                 sig_ok = false;
@@ -1481,7 +1481,7 @@ fn secret_zero_check() {
             if p.fn_ != i { continue; }
             let pt = decl_str(pool, p.ty);
             if starts_with(pt, "const ") { continue; }
-            let is_mut_param = p.isvar != 0 || ends_with(pt, "&") || ends_with(pt, "[:]") || find(pt, "&<") >= 0;
+            let is_mut_param = (p.isvar & 1) != 0 || ends_with(pt, "&") || ends_with(pt, "[:]") || find(pt, "&<") >= 0;
             if !is_mut_param { continue; }
             for ti in 0..secret_names.len {
                 if !is_secret_ty[ti] { continue; }
@@ -2371,5 +2371,107 @@ fn forbid_stdlib_to_packages(exempt_csv: const u8[:] = "") {
         import_cone("stdlib", "stdlib");
     } else {
         import_cone("stdlib", str("stdlib,", exempt_csv));
+    }
+}
+
+// 22. Stage 50A-2 (`CP-192a` E4): Polyglot FFI `distinct` Export Audit.
+//     Verifies that every `export fn` taking >= 2 slice parameters where at least one is writable (`T[:]`)
+//     marks its writable slice parameters `distinct` (or explicitly opts in with `@allow_alias`).
+fn export_distinct_audit() {
+    let pool   = decl_pool();
+    let fns    = decl_fns();
+    let locs   = decl_fn_locs();
+    let params = decl_params();
+    let notes  = decl_notes();
+
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        let fname = decl_str(pool, fns[i].name);
+        var exempt = false;
+        for nt in notes {
+            if decl_str(pool, nt.owner) == fname && decl_str(pool, nt.name) == "allow_alias" {
+                exempt = true; break;
+            }
+        }
+        if exempt { continue; }
+        var n_slices: i64 = 0;
+        var n_mut_non_dist: i64 = 0;
+        for p in params {
+            if p.fn_ != i { continue; }
+            let pt = trim(decl_str(pool, p.ty));
+            if ends_with(pt, "[:]") {
+                n_slices += 1;
+                let is_c = starts_with(pt, "const ");
+                if !is_c && (p.isvar & PARAM_IS_DISTINCT) == 0 {
+                    n_mut_non_dist += 1;
+                }
+            }
+        }
+        if n_slices >= 2 && n_mut_non_dist > 0 {
+            let ffile = decl_str(pool, locs[i].file);
+            let fline = locs[i].line;
+            check_error(ffile, fline,
+                        str("checks::export_distinct_audit: export fn `", fname,
+                            "` takes ", n_slices, " slice params with ", n_mut_non_dist,
+                            " writable non-distinct slice(s); mark writable slices `distinct` (or `@allow_alias`)"));
+        }
+    }
+}
+
+// 23. Stage 50A-2 (`CP-192a` E5): Reactive Merkle-Anchored Claim Ratchet over `DT_CLAIM`.
+//     Computes deterministic BLAKE3 digest of all non-stdlib `DeclClaimRow`s and optionally
+//     fails closed if `kept_check_cnt` exceeds `max_kept_checks` or `abort_mask` regresses on `checkfree` fns.
+fn claim_ledger_digest(out_hex: u8[>..]&) {
+    let pool   = decl_pool();
+    let claims = decl_claims();
+    let fns    = decl_fns();
+    let locs   = decl_fn_locs();
+    var buf: u8[>..] = [];
+    buf.append("gfork.claim_ledger.v1\n");
+    for i in 0..claims.len {
+        let nm = decl_str(pool, claims[i].fn_name);
+        if starts_with(nm, "__gs") { continue; }
+        if i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        if i < fns.len && i >= locs.len && is_non_program_path(decl_str(pool, fns[i].file)) { continue; }
+        format(buf, nm, "|", claims[i].abort_mask, "|", claims[i].kept_check_cnt, "|",
+               claims[i].would_hold, "|", claims[i].distinct_mask, "|", claims[i].simd_lowered, "\n");
+    }
+    let dig = blake3::hash(buf[..]);
+    out_hex.clear();
+    let hex_ch = "0123456789abcdef";
+    for b in dig {
+        out_hex.push(hex_ch[((b >> 4) & 15) as! i64]);
+        out_hex.push(hex_ch[(b & 15) as! i64]);
+    }
+}
+
+fn claim_ratchet(max_kept_checks: i64 = -1, require_simd_count: i64 = 0) {
+    let pool   = decl_pool();
+    let claims = decl_claims();
+    let fns    = decl_fns();
+    let locs   = decl_fn_locs();
+    var tot_kept: i64 = 0;
+    var tot_simd: i64 = 0;
+    for i in 0..claims.len {
+        let nm = decl_str(pool, claims[i].fn_name);
+        if starts_with(nm, "__gs") { continue; }
+        if i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        tot_kept += claims[i].kept_check_cnt;
+        tot_simd += claims[i].simd_lowered;
+        if i < fns.len && (fns[i].flags & DECL_CHECKFREE) != 0 && (claims[i].abort_mask & EF_ABORT) != 0 {
+            let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+            let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ff, fl, str("checks::claim_ratchet: checkfree fn `", nm, "` regressed with EF_ABORT"));
+        }
+    }
+    if max_kept_checks >= 0 && tot_kept > max_kept_checks {
+        check_error("<claim_ratchet>", 1,
+                    str("checks::claim_ratchet: total kept_check_cnt=", tot_kept,
+                        " exceeds budget max_kept_checks=", max_kept_checks));
+    }
+    if require_simd_count > 0 && tot_simd < require_simd_count {
+        check_error("<claim_ratchet>", 1,
+                    str("checks::claim_ratchet: total simd_lowered=", tot_simd,
+                        " below required=", require_simd_count));
     }
 }

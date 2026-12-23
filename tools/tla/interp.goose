@@ -19,6 +19,7 @@ struct ILtlNode { k: i64, a: i64, b: i64 }   // k: 0=TRUE,1=FALSE,2=AP,3=NAP,4=A
 struct ILtlProp { root: i64, has_next: bool, label_off: i64, label_len: i64 }
 struct ICtlProp { kind: i64, p_ap: i64, q_ap: i64, label_off: i64, label_len: i64 }
 struct IProbProp { bound_steps: i64, targ_ap: i64, op: i64, threshold: f64, label_off: i64, label_len: i64 }
+struct ICondProp { init_ap: i64, bad_bit_idx: i64, label_off: i64, label_len: i64 }
 var lps: LProp[>..] = [];
 var lfs: LFair[>..] = [];
 var ap_preds: APred[>..] = [];
@@ -26,6 +27,7 @@ var il_nodes: ILtlNode[>..] = [];
 var il_props: ILtlProp[>..] = [];
 var ic_props: ICtlProp[>..] = [];
 var ip_props: IProbProp[>..] = [];
+var icond_props: ICondProp[>..] = [];
 var il_labels: u8[>..] = [];
 
 // ---------------------------------------------------------------- evaluation
@@ -73,7 +75,7 @@ recursive fn eval_bool(n: i64, env: i64) -> bool { bool_of(eval(n, env), nodes[n
 // Is the set expression one that cannot be built (Nat, Int, STRING, Seq(S), a record set or SUBSET over one)?
 recursive fn infinite_set(s: i64) -> bool {
     let k = nodes[s].k;
-    if k == N_NAT || k == N_INTSET || k == N_STRSET || k == N_SEQSET { return true; }
+    if k == N_NAT || k == N_INTSET || k == N_REALSET || k == N_STRSET || k == N_SEQSET { return true; }
     if k == N_DEF { return infinite_set(defs[nodes[s].a].body); }
     if k == N_SUBSET { return infinite_set(nodes[s].a); }
     if k == N_RECSET { for i in 0..nodes[s].n { if infinite_set(nodes[kid(s, i)].b) { return true; } } }
@@ -83,7 +85,7 @@ recursive fn infinite_set(s: i64) -> bool {
 // Strictly infinite sets (never empty or singleton, unlike `Seq({})` or `[a : {}, b : Nat]`).
 recursive fn strictly_infinite_set(s: i64) -> bool {
     let k = nodes[s].k;
-    if k == N_NAT || k == N_INTSET || k == N_STRSET { return true; }
+    if k == N_NAT || k == N_INTSET || k == N_REALSET || k == N_STRSET { return true; }
     if k == N_DEF { return strictly_infinite_set(defs[nodes[s].a].body); }
     if k == N_SUBSET { return strictly_infinite_set(nodes[s].a); }
     return false;
@@ -356,7 +358,8 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 let x = eval(arg, env);
                 return mk_bool(vk(x) == V_SET);
             }
-            if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT || nd.a == B_REDUCESET || nd.a == B_QUANTIFY {
+            if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT || nd.a == B_REDUCESET || nd.a == B_QUANTIFY
+                || nd.a == B_APAFOLDSET || nd.a == B_APAFOLDSEQL {
                 if nd.a == B_QUANTIFY {
                     let setv = eval(kid(n, 0), env);
                     if vk(setv) != V_SET { fail(ln, "Quantify first argument must be a set"); }
@@ -414,6 +417,13 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     for j in 0..vlen(setv) { acc = apply2(op, okind, velem(setv, j), acc, env, ln); }
                     return acc;
                 }
+                if nd.a == B_APAFOLDSET {
+                    var acc = eval(kid(n, 1), env);
+                    let setv = eval(kid(n, 2), env);
+                    if vk(setv) != V_SET { fail(ln, "ApaFoldSet third argument must be a set"); }
+                    for j in 0..vlen(setv) { acc = apply2(op, okind, acc, velem(setv, j), env, ln); }
+                    return acc;
+                }
                 if nd.a == B_REDUCESET {
                     let setv = eval(kid(n, 1), env);
                     var acc = eval(kid(n, 2), env);
@@ -421,7 +431,7 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     for j in 0..vlen(setv) { acc = apply2(op, okind, velem(setv, j), acc, env, ln); }
                     return acc;
                 }
-                if nd.a == B_FOLDLEFT {
+                if nd.a == B_FOLDLEFT || nd.a == B_APAFOLDSEQL {
                     var acc = eval(kid(n, 1), env);
                     let seqv = eval(kid(n, 2), env);
                     if vk(seqv) != V_FUN { fail(ln, "FoldLeft third argument must be a sequence"); }
@@ -753,6 +763,26 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 if r < 0 { fail(ln, "SetToSeq of a non-set"); }
                 return r;
             }
+            if nd.a == B_APAEXPAND || nd.a == B_APACONSTCARD || nd.a == B_APASKOLEM { return x; }
+            if nd.a == B_APAGEN { return mk_int(0); }
+            if nd.a == B_APAGUESS {
+                if vk(x) != V_SET || vlen(x) == 0 { fail(ln, "Guess of empty or non-set"); }
+                return velem(x, 0);
+            }
+            if nd.a == B_APASETASFUN {
+                if vk(x) != V_SET { fail(ln, "SetAsFun of a non-set"); }
+                let mark = tmp.len;
+                for j in 0..vlen(x) {
+                    let pr = velem(x, j);
+                    if vk(pr) != V_FUN || vlen(pr) != 4 { fail(ln, "SetAsFun requires a set of pairs <<k, v>>"); }
+                    let kv = fun_at(pr, mk_int(1));
+                    let vv = fun_at(pr, mk_int(2));
+                    if kv < 0 || vv < 0 { fail(ln, "SetAsFun pair missing index 1 or 2"); }
+                    tmp.push(kv);
+                    tmp.push(vv);
+                }
+                return mk_fun(mark);
+            }
             if vk(x) == V_STR { return mk_int(vlen(x)); }
             if vk(x) != V_FUN { fail(ln, "Len of a non-sequence"); }
             return mk_int(vlen(x) / 2);
@@ -1073,6 +1103,7 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
         N_SEQSET => { fail(ln, "Seq(S) is infinite"); },
         N_NAT => { fail(ln, "Nat is infinite"); },
         N_INTSET => { fail(ln, "Int is infinite"); },
+        N_REALSET => { fail(ln, "Real is infinite (use tla2goose --prove for Z3 QF_LRA)"); },
         N_STRSET => { fail(ln, "STRING is infinite"); },
         N_ENABLED => { return mk_bool(enabled_hook(nd.a, env)); },
         N_UNCHANGED => { return mk_bool(unchanged_holds(unchanged_info(n), env)); },
@@ -1211,13 +1242,32 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
         }
         fail(ln, "unsupported temporal formula in the specification: only WF_v(A), SF_v(A) and <>[][~A]_v");
     }
-    // a conjunct of a refinement property (Abs!Spec): [][A]_v is a step property, and a formula
-    // without temporal operators is asked of the initial states
+    // a conjunct of a refinement property (Abs!Spec): [][A]_v is a step property, <><<A>>_v is action-eventually (M7),
+    // InitCond => [][A]_v is a conditional step property (M8), and a formula without temporal ops is checked at Init.
     if k == N_BOXACT {
+        if nodes[n].c == 1 {
+            // M7: `<><<A>>_v` — violated iff a fair behavior avoids all `<<A>>_v` steps (`A /\ v' # v`).
+            let fi = lfs.len;
+            lfs.push(LFair { kind: 3, an: nodes[n].a, env: env, sub_node: nodes[n].b, sub_u: unchanged_info(n) });
+            lps.push(LProp { kind: 3, pn: fi, qn: -1, env: env, def: d });
+            return;
+        }
         // TLC names such a failure by its place: line, col (not tracked: 1) to line, col of module M
         let ls = ln & 1048575;
         defs.push(Def { name: synth_name(str("line ", ls, ", col 1 to line ", ls, ", col 1 of module ", module_of_line(ln))), p0: 0, np: 0, body: n });
         props.push(defs.len - 1);
+        return;
+    }
+    if k == N_IMPLIES && !has_temporal(nodes[n].a) && nodes[nodes[n].b].k == N_BOXACT && nodes[nodes[n].b].c == 0 {
+        // M8: `InitCond => [][A]_v` — gate step property strictly on initial states satisfying `InitCond`!
+        let bx = nodes[n].b;
+        let init_ap = ap_add(nodes[n].a, env);
+        let fi = lfs.len;
+        lfs.push(LFair { kind: 4, an: nodes[bx].a, env: env, sub_node: nodes[bx].b, sub_u: unchanged_info(bx) });
+        let loff = il_labels.len;
+        let dnm = name_text(defs[d].name);
+        il_labels.append(dnm);
+        icond_props.push(ICondProp { init_ap: init_ap, bad_bit_idx: fi, label_off: loff, label_len: dnm.len });
         return;
     }
     if !has_temporal(n) {
@@ -1418,6 +1468,7 @@ fn load_temporal() {
     il_props.clear();
     ic_props.clear();
     ip_props.clear();
+    icond_props.clear();
     il_labels.clear();
     if spec_def >= 0 { expand_temporal(defs[spec_def].body, -1, 0, -1); }
     for d in tprops { expand_temporal(defs[d].body, -1, 1, d); }

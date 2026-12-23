@@ -1013,6 +1013,7 @@ fn main() {
     var target_path: u8[>..] = [];
     var out_scen: u8[>..] = [];
     var out_mmd: u8[>..] = [];
+    var out_trace: u8[>..] = [];
     var salt: u8[>..] = [];
     var inv_arg: u8[>..] = [];
     var signer_key_path: u8[>..] = [];
@@ -1058,6 +1059,7 @@ fn main() {
         if a == "--target" { target_path.clear(); target_path.append(v); i += 2; continue; }
         if a == "--out-scenario" { out_scen.clear(); out_scen.append(v); i += 2; continue; }
         if a == "--out-mermaid" { out_mmd.clear(); out_mmd.append(v); i += 2; continue; }
+        if a == "--out-trace" { out_trace.clear(); out_trace.append(v); i += 2; continue; }
         if a == "--salt" { salt.clear(); salt.append(v); i += 2; continue; }
         if a == "--inv-arg" { inv_arg.clear(); inv_arg.append(v); i += 2; continue; }
         if a == "--signer-key" { signer_key_path.clear(); signer_key_path.append(v); i += 2; continue; }
@@ -1264,6 +1266,33 @@ fn main() {
     if out_mmd.len > 0 && !write_file(out_mmd[..], mmd[..]) {
         print("goose replay: failed to write --out-mermaid\n");
         exit(2);
+    }
+
+    if out_trace.len > 0 {
+        var tr_buf: u8[>..] = [];
+        let tr_ops = if reproduced { min_ops[..] } else { ops[..] };
+        var step_i: i64 = 0;
+        for oi in 0..tr_ops.len {
+            let op = tr_ops[oi];
+            var jw = json::Writer { out: tr_buf, indent: 0 };
+            json::write_object(jw) {
+                json::write_key(jw, "step"); json::write_int(jw, step_i);
+                json::write_key(jw, "lsn");  json::write_int(jw, op.lsn as! i64);
+                json::write_key(jw, "ts");   json::write_int(jw, op.ts as! i64);
+                json::write_key(jw, "key");  json::write_string(jw, csr::csr_get(skeys, op.key_idx));
+                json::write_key(jw, "val");  json::write_string(jw, csr::csr_get(svals, op.val_idx));
+            };
+            tr_buf.push('\n');
+            step_i += 1;
+        }
+        if !audit_zero_leaks(tr_buf[..], seen_raw) {
+            print("goose replay: FAIL-CLOSED raw PII/secret leak detected in --out-trace output!\n");
+            exit(3);
+        }
+        if !write_file(out_trace[..], tr_buf[..]) {
+            print("goose replay: failed to write --out-trace\n");
+            exit(2);
+        }
     }
 
     if out_scen.len > 0 {

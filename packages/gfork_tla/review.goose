@@ -28,6 +28,7 @@ root struct ReviewOpts {
     verify_patch:  u8[>..]   = "",
     full:          bool      = false,
     no_cache:      bool      = false,
+    trace_path:    u8[>..]   = "",
     max_states:    i64       = 50000,
     timeout_ms:    i64       = 30000,
     tlc_bin:       u8[>..]   = "",
@@ -1882,6 +1883,21 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
                         }
                     }
                 }
+            }
+        }
+
+        // 4e. Stage 50A-2 (`46A` Trace Validation via `tla_trace1` CAS — `<50 ms` cold / `<2 ms` warm, never negative-oracled by small `.cfg` `tla_sts1`!)
+        if opts.trace_path.len > 0 {
+            let no_libs_tr: u8[][>..] = [];
+            let tr_rc, tr_out = trace_validate_opts(t_spec_norm, t_cfg_norm, opts.trace_path, 2, "json", opts.tlc_bin, opts.timeout_ms, no_libs_tr[..], false, true, opts.no_cache);
+            if tr_rc == 0 {
+                push_finding(rep, "VERIFIED", "TRACE_PARITY", t_spec_norm, 1, rep.head_sha7,
+                             str("Production/replay trace matched spec (", base_name(opts.trace_path), ")"),
+                             str("tla_trace1 CAS verified trace parity + coverage for ", base_name(t_spec_norm)));
+            } else {
+                push_finding(rep, "BLOCKER", "TRACE_PARITY", t_spec_norm, 1, rep.head_sha7,
+                             str("Production/replay trace violated spec (", base_name(opts.trace_path), ", rc=", tr_rc, ")"),
+                             if tr_out.len > 0 { tr_out[..if tr_out.len > 300 { 300 } else { tr_out.len }] } else { "trace validation failed" });
             }
         }
     }

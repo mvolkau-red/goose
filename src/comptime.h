@@ -65,7 +65,7 @@ void PrintComptimeTraceSummary(const ComptimeStats &st) {
 enum DeclTable { DT_POOL, DT_STRUCT, DT_FIELD, DT_ENUM, DT_VARIANT, DT_ALIAS, DT_GLOBAL, DT_FN,
                  DT_PARAM, DT_RET, DT_CLAUSE, DT_NOTE,
                  DT_CALL_EDGE, DT_EFFECT, DT_FN_LOC, DT_BODY_NODE,
-                 DT_LAYOUT, DT_FIELD_LAYOUT, DT_NOTE_VAL, DT_NOTE_FIELD, DT_FIELD_ACCESS, DT_COUNT };
+                 DT_LAYOUT, DT_FIELD_LAYOUT, DT_NOTE_VAL, DT_NOTE_FIELD, DT_FIELD_ACCESS, DT_CLAIM, DT_COUNT };
 
 struct ComptimeDecl {
     struct SvHash {
@@ -110,7 +110,7 @@ struct ComptimeRun {
     bool usedecls = false;
     bool used_full_decls = false;
     uint64_t tables_used_mask = 0;
-    uint64_t pool_hint_mask = ~1ULL & ~(1ULL << DT_FIELD_ACCESS);
+    uint64_t pool_hint_mask = ~1ULL & ~((1ULL << DT_FIELD_ACCESS) | (1ULL << DT_CLAIM));
     bool expired = false;
     bool mem_exceeded = false;
     bool failedat = false;       // comptime.fail: the error is at a place of the generator's input.
@@ -270,7 +270,7 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
     constexpr uint64_t kStage2Mask =
         (1ULL << DT_CALL_EDGE) | (1ULL << DT_EFFECT) | (1ULL << DT_FN_LOC) |
         (1ULL << DT_BODY_NODE) | (1ULL << DT_LAYOUT) | (1ULL << DT_FIELD_LAYOUT) |
-        (1ULL << DT_FIELD_ACCESS);
+        (1ULL << DT_FIELD_ACCESS) | (1ULL << DT_CLAIM);
     constexpr uint64_t kTopDeclMask =
         (1ULL << DT_STRUCT) | (1ULL << DT_FIELD) | (1ULL << DT_ENUM) | (1ULL << DT_VARIANT) |
         (1ULL << DT_ALIAS) | (1ULL << DT_GLOBAL) | (1ULL << DT_FN) | (1ULL << DT_PARAM) |
@@ -279,6 +279,8 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
     uint64_t avail = kStage1Mask | (purity ? kStage2Mask : 0ULL);
     if ((want_mask & (1ULL << DT_FIELD_ACCESS)) && !(out.dt_built_mask & (1ULL << DT_FIELD)))
         want_mask |= (1ULL << DT_FIELD);
+    if ((want_mask & (1ULL << DT_CLAIM)) && !(out.dt_built_mask & (1ULL << DT_FN)))
+        want_mask |= (1ULL << DT_FN);
     uint64_t todo = (want_mask & avail) & ~out.dt_built_mask;
     bool build_text = want_text && !out.text_built;
     if (todo == 0 && !build_text) return;
@@ -363,7 +365,8 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                                 Append(params, p.isvar ? "var " : "", p.name, p.type ? ": " : "", ty);
                             }
                             if (want_param) {
-                                out.I(DT_PARAM, nfns); out.S(DT_PARAM, p.name); out.S(DT_PARAM, ty); out.I(DT_PARAM, p.isvar);
+                                int64_t pflags = (p.isvar ? 1 : 0) | (p.isdistinct ? 2 : 0);
+                                out.I(DT_PARAM, nfns); out.S(DT_PARAM, p.name); out.S(DT_PARAM, ty); out.I(DT_PARAM, pflags);
                             }
                         }
                     }
@@ -849,6 +852,46 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                 }
             }
         }
+        if (need(DT_CLAIM)) {
+            // Stage 50A-2 (`CP-192a` E5): Per-function reactive claim ledger (`DT_CLAIM`).
+            // Row schema `"SIIIII"` (7 i64 words): fn_name, abort_mask, kept_check_cnt,
+            // would_hold, distinct_mask, simd_lowered.
+            for (const SFunction *sf : fn_list) {
+                if (!sf) continue;
+                int64_t abort_mask = purity ? (int64_t)purity->EffectsOfFn(sf) : 0;
+                uint64_t distinct_mask = 0;
+                for (size_t pi = 0; pi < sf->params.size() && pi < 64; pi++)
+                    if (sf->params[pi].isdistinct) distinct_mask |= (1ULL << pi);
+                int64_t kept_checks = 0;
+                int64_t simd_loops = sf->issimd ? 1 : 0;
+                int64_t n_specs = 0;
+                for (auto sp : sf->specs) {
+                    if (!sp || !sp->body) continue;
+                    n_specs++;
+                    function<void(Node *)> cwalk = [&](Node *nd) {
+                        if (!nd) return;
+                        if (auto ix = Is<Index>(nd)) { if (!ix->nobc) kept_checks++; }
+                        else if (auto se = Is<SliceExpr>(nd)) { if (!se->nobc) kept_checks++; }
+                        else if (auto bi = Is<Binary>(nd)) {
+                            if (!bi->nochk && (bi->op == T_DIV || bi->op == T_MOD || bi->op == T_SHL || bi->op == T_SHR))
+                                kept_checks++;
+                        } else if (auto fl = Is<ForLoop>(nd)) {
+                            if (fl->par & PF_SIMD) simd_loops++;
+                        }
+                        RunChildren(nd, cwalk);
+                    };
+                    cwalk(sp->body);
+                }
+                bool no_abort = (abort_mask & (int64_t)EF_ABORT) == 0;
+                int64_t would_hold = (no_abort && (sf->checkfree || (n_specs > 0 && kept_checks == 0))) ? 1 : 0;
+                out.S(DT_CLAIM, sf->qname);
+                out.I(DT_CLAIM, abort_mask);
+                out.I(DT_CLAIM, kept_checks);
+                out.I(DT_CLAIM, would_hold);
+                out.I(DT_CLAIM, (int64_t)distinct_mask);
+                out.I(DT_CLAIM, simd_loops);
+            }
+        }
     }
     out.dt_built_mask |= todo;
     if (build_text) out.text_built = true;
@@ -898,6 +941,7 @@ inline string HashDeclTableSemantic(const ComptimeDecl &dt, uint64_t mask) {
         "SSSIISII", // DT_NOTE_VAL
         "ISIIS",    // DT_NOTE_FIELD
         "ISSII",    // DT_FIELD_ACCESS
+        "SIIIII",   // DT_CLAIM
     };
     auto rd64 = [](const string &buf, size_t off) -> uint64_t {
         uint64_t v = 0;
@@ -1269,7 +1313,8 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
             if (!exact) break;
         }
         if (mask & (1ULL << DT_FIELD_ACCESS)) mask |= (1ULL << DT_FIELD);
-        run.pool_hint_mask = exact ? mask : (~1ULL & ~(1ULL << DT_FIELD_ACCESS));
+        if (mask & (1ULL << DT_CLAIM)) mask |= (1ULL << DT_FN);
+        run.pool_hint_mask = exact ? mask : (~1ULL & ~((1ULL << DT_FIELD_ACCESS) | (1ULL << DT_CLAIM)));
     }
     RunOptimizer(sub, 0);
     // Comptime `#run` always executes on the host TinyCC JIT: enforce host arch and pointer width
@@ -1350,6 +1395,7 @@ inline int RunComptimeJit(Ast &sub, ComptimeRun &run, const string &vpath, const
         // `DT_FIELD`'s interned pool spans with 0 bytes appended, keeping `DT_FIELD_ACCESS` 0 ms when unused!).
         if (which == DT_POOL) EnsureDeclTables(*r.outer, tbl, r.purity, r.pool_hint_mask, false);
         else if (which == DT_FIELD_ACCESS) EnsureDeclTables(*r.outer, tbl, r.purity, (1ULL << DT_FIELD) | (1ULL << DT_FIELD_ACCESS), false);
+        else if (which == DT_CLAIM) EnsureDeclTables(*r.outer, tbl, r.purity, (1ULL << DT_FN) | (1ULL << DT_CLAIM), false);
         else EnsureDeclTables(*r.outer, tbl, r.purity, (1ULL << which), false);
         r.usedecls = true;
         if (which > 0) r.tables_used_mask |= (1ULL << which);

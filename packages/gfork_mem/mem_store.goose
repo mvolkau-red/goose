@@ -906,3 +906,76 @@ fn mem_nap_fast(st: MemStore&, keep_head: i64 = 2, keep_tail: i64 = 2) -> i64 {
     let _ = mem_train_fsst(st);
     return pruned;
 }
+
+// ---- Stage 50A-2 (`CP-192a` E5): DBSP Incremental Reactive Claim Ledger (`DT_CLAIM`) ----
+// O(delta) claim ratchet anchored to `ast_hash` with BLAKE3 digest for `.note.gfork.cert`.
+struct ClaimRecord {
+    fn_hash:        u64 = 0,
+    abort_mask:     i64 = 0,
+    kept_check_cnt: i64 = 0,
+    would_hold:     i64 = 0,
+    distinct_mask:  i64 = 0,
+    simd_lowered:   i64 = 0,
+}
+
+root struct ClaimLedger {
+    ast_hash:       u64              = 0,
+    records:        ClaimRecord[>..] = [],
+    tot_kept:       i64              = 0,
+    tot_would_hold: i64              = 0,
+    tot_simd:       i64              = 0,
+    regressions:    i64              = 0,
+}
+
+fn claim_ledger_fnv1a64(s: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in s { h = (h ^ b) * 1099511628211; }
+    return h;
+}
+
+fn claim_ledger_apply_delta(lg: ClaimLedger&, fn_name: const u8[:], abort_mask: i64,
+                            kept_check_cnt: i64, would_hold: i64, distinct_mask: i64,
+                            simd_lowered: i64) -> bool {
+    let fh = claim_ledger_fnv1a64(fn_name);
+    for i in 0..lg.records.len {
+        if lg.records[i].fn_hash == fh {
+            let prev = lg.records[i];
+            let regressed = (kept_check_cnt > prev.kept_check_cnt)
+                         || (prev.would_hold > 0 && would_hold == 0)
+                         || ((prev.abort_mask & 256) == 0 && (abort_mask & 256) != 0);
+            lg.tot_kept += (kept_check_cnt - prev.kept_check_cnt);
+            lg.tot_would_hold += (would_hold - prev.would_hold);
+            lg.tot_simd += (simd_lowered - prev.simd_lowered);
+            lg.records[i] = ClaimRecord {
+                fn_hash: fh, abort_mask: abort_mask, kept_check_cnt: kept_check_cnt,
+                would_hold: would_hold, distinct_mask: distinct_mask, simd_lowered: simd_lowered,
+            };
+            if regressed { lg.regressions += 1; return false; }
+            return true;
+        }
+    }
+    lg.records.push(ClaimRecord {
+        fn_hash: fh, abort_mask: abort_mask, kept_check_cnt: kept_check_cnt,
+        would_hold: would_hold, distinct_mask: distinct_mask, simd_lowered: simd_lowered,
+    });
+    lg.tot_kept += kept_check_cnt;
+    lg.tot_would_hold += would_hold;
+    lg.tot_simd += simd_lowered;
+    return true;
+}
+
+fn claim_ledger_digest_b3(lg: const ClaimLedger&, out_hex: u8[>..]&) {
+    var buf: u8[>..] = [];
+    format(buf, "gfork.claim_ledger.v1:", lg.ast_hash, ":", lg.records.len, "\n");
+    for r in lg.records {
+        format(buf, r.fn_hash, "|", r.abort_mask, "|", r.kept_check_cnt, "|",
+               r.would_hold, "|", r.distinct_mask, "|", r.simd_lowered, "\n");
+    }
+    let dig = blake3::hash(buf[..]);
+    out_hex.clear();
+    let hex_ch = "0123456789abcdef";
+    for b in dig {
+        out_hex.push(hex_ch[((b >> 4) & 15) as! i64]);
+        out_hex.push(hex_ch[(b & 15) as! i64]);
+    }
+}

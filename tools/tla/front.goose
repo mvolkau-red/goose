@@ -113,7 +113,7 @@ fn ascii_kind(i: i64) -> i64, i64 {
         if idx >= 0 { return ASC_OP_V1[idx], ASC_OP_V2[idx]; }
     }
     let k = match c {
-        '~' => T_NOT, '=' => T_EQ, '<' => T_LT, '>' => T_GT, '-' => T_MINUS,
+        '~' => T_NOT, '=' => T_EQ, '<' => T_LT, '>' => T_GT, '-' => T_MINUS, '/' => T_DIV,
         '.' => T_DOT, ':' => T_COLON, '(' => T_LP, '[' => T_LB, '@' => T_AT,
         _ => -1,
     };
@@ -139,6 +139,10 @@ var var_type_names: i64[>..] = [];
 var var_type_buf: u8[>..] = [];
 var var_type_off: i64[>..] = [];
 var var_type_len: i64[>..] = [];
+var type_alias_names: i64[>..] = [];
+var type_alias_buf: u8[>..] = [];
+var type_alias_off: i64[>..] = [];
+var type_alias_len: i64[>..] = [];
 var sometimes_names: i64[>..] = [];
 
 let CTL_EF = 0;
@@ -331,6 +335,27 @@ fn record_var_type(cs: i64, ce: i64, ln: i64) {
         prob_specs.push(ProbSpec { bound_steps: steps, targ_name: name_id(t0, t1), targ_def: -1, op: op, threshold: bv });
         return;
     }
+    if starts_with(src[p..ce], "@typeAlias:") {
+        p += 11;
+        p = skip_ws_span(p, ce);
+        let aa = p;
+        while p < ce && is_id_char(src[p]) { p += 1; }
+        let ab = p;
+        if aa == ab { return; }
+        p = skip_ws_span(p, ce);
+        if p >= ce || src[p] != '=' { return; }
+        p += 1;
+        p = skip_ws_span(p, ce);
+        var te = ce;
+        while te > p && (src[te - 1] == ' ' || src[te - 1] == '\t' || src[te - 1] == '\r' || src[te - 1] == ';') { te -= 1; }
+        if p >= te { return; }
+        type_alias_names.push(name_id(aa, ab));
+        let off = type_alias_buf.len;
+        type_alias_buf.append(src[p..te]);
+        type_alias_off.push(off);
+        type_alias_len.push(te - p);
+        return;
+    }
     if !starts_with(src[p..ce], "@type:") { return; }
     p += 6;
     p = skip_ws_span(p, ce);
@@ -343,13 +368,22 @@ fn record_var_type(cs: i64, ce: i64, ln: i64) {
     p += 1;
     p = skip_ws_span(p, ce);
     var te = ce;
-    while te > p && (src[te - 1] == ' ' || src[te - 1] == '\t' || src[te - 1] == '\r') { te -= 1; }
+    while te > p && (src[te - 1] == ' ' || src[te - 1] == '\t' || src[te - 1] == '\r' || src[te - 1] == ';') { te -= 1; }
     if p >= te { return; }
     var_type_names.push(name_id(va, vb));
     let off = var_type_buf.len;
     var_type_buf.append(src[p..te]);
     var_type_off.push(off);
     var_type_len.push(te - p);
+}
+
+fn type_alias_for(nm: const u8[:]) -> const u8[:] {
+    for i in 0..type_alias_names.len {
+        if name_text(type_alias_names[i]) == nm {
+            return type_alias_buf[type_alias_off[i]..type_alias_off[i] + type_alias_len[i]];
+        }
+    }
+    return "";
 }
 
 fn var_type_for(nm: i64) -> const u8[:] {
@@ -470,7 +504,7 @@ fn lex(from: i64, is_tla: bool = false) {
             }
             continue;
         }
-        if c == '_' && toks.len > 0 && toks[toks.len - 1].k == T_RB {
+        if c == '_' && toks.len > 0 && (toks[toks.len - 1].k == T_RB || toks[toks.len - 1].k == T_RA) {
             emit_tok(T_SUB, line, tcol, i, i + 1);
             i += 1;
             col += 1;
@@ -669,6 +703,8 @@ let N_INTSET = 80;    // Int: every integer, infinite
 let N_PSUBSET = 81;   // A \subset B
 let N_PSUPSET = 82;   // A \supset B
 let N_SUPSETEQ = 83;  // A \supseteq B
+let N_TC = 84;        // A^+ (transitive closure of action A; Helwer M10)
+let N_REALSET = 85;   // Real: infinite set of real numbers (Z3 QF_LRA)
 
 let AT_NAME = -2;    // the name @ is bound to inside EXCEPT
 
@@ -727,6 +763,15 @@ let B_ISSUFFIX = 50;
 let B_REMOVE = 51;
 let B_REPLACEAT = 52;
 let B_SETTOS = 53;
+// Stage 50A-2: 7+ Apalache.tla / `quint compile --target tlc` operators.
+let B_APAGEN = 54;
+let B_APAGUESS = 55;
+let B_APAEXPAND = 56;
+let B_APACONSTCARD = 57;
+let B_APASKOLEM = 58;
+let B_APAFOLDSET = 59;
+let B_APAFOLDSEQL = 60;
+let B_APASETASFUN = 61;
 
 // Stage 50A-1: 32-byte Hot-AoS `Node` (2 nodes / 64 B cache line, 0 split-loads) + cold `node_rm`/`node_pm`!
 struct Node { k: u8, isk: i8 = 0, n: i16 = 0, a: i32 = 0, b: i32 = 0, c: i32 = 0, kid: i32 = 0, line: u32 = 0, cache: i32 = -1, rsv: u32 = 0 }
@@ -761,7 +806,7 @@ fn a_ref(n: i64) -> bool {
     if k == N_ARM || k == N_TEMPORAL { return nodes[n].a >= 0; }
     return k == N_PRIME || k == N_NOT || (k >= N_IMPLIES && k <= N_CIRC) || k == N_EQUIV || k == N_MOD || k == N_IF
         || k == N_SETMAP || k == N_SETFILTER || k == N_EXISTS || k == N_FORALL || k == N_FUNC || k == N_FUNCSET
-        || k == N_DOTF || k == N_INDEX || k == N_EXCEPT || k == N_UNCHANGED || k == N_ENABLED || k == N_BOXACT
+        || k == N_DOTF || k == N_INDEX || k == N_EXCEPT || k == N_UNCHANGED || k == N_ENABLED || k == N_BOXACT || k == N_TC
         || k == N_CHOOSE || k == N_UNION || k == N_DOMAIN || k == N_SEQSET || k == N_LEADSTO || k == N_SUBSET || k == N_LET
         || k == N_COLONGT || k == N_ATAT || k == N_LAMBDA
         || k == N_DIV || k == N_POW || k == N_BAGADD || k == N_BAGSUB || k == N_SQSUBEQ
@@ -1224,6 +1269,19 @@ recursive fn parse_prefix() -> i64 {
     }
     if k == T_DIAMOND {
         pos += 1;
+        if kind() == T_LA {
+            let save_pos = pos;
+            pos += 1;
+            let a = parse_expr(0);
+            if kind() == T_RA && toks[pos + 1].k == T_SUB {
+                pos += 2;
+                let sub = parse_postfix(parse_primary());
+                let n = node(N_BOXACT, a, sub, ln);
+                nodes[n].c = 1; // <><<A>>_v (M7)
+                return n;
+            }
+            pos = save_pos;
+        }
         let dm = node(N_TEMPORAL, parse_expr(4), 0, ln);
         nodes[dm].c = 2;   // ◇
         return dm;
@@ -1351,6 +1409,11 @@ recursive fn parse_postfix(e0: i64) -> i64 {
         let k = kind();
         let ln = line();
         if k == T_PRIME { pos += 1; e = node(N_PRIME, e, 0, ln); continue; }
+        if k == T_POW && toks[pos + 1].k == T_PLUS {
+            pos += 2;
+            e = node(N_TC, e, 0, ln);
+            continue;
+        }
         if k == T_LB {
             pos += 1;
             let first = parse_expr(0);
@@ -1551,6 +1614,14 @@ recursive fn parse_primary() -> i64 {
             expect(T_RB, "]");
             return node_kids(N_EXCEPT, e, mark, ln);
         }
+        if kind() == T_RB && toks[pos + 1].k == T_SUB {
+            pos += 2;
+            let sub = parse_postfix(parse_primary());
+            let mark = pstk.len;
+            pstk.push(e);
+            pstk.push(node(N_UNCHANGED, sub, 0, ln));
+            return node_kids(N_OR, 0, mark, ln);
+        }
         fail(ln, "unsupported [ form");
     }
     if k == T_AT { pos += 1; return node(N_AT, 0, 0, ln); }
@@ -1567,6 +1638,7 @@ recursive fn parse_primary() -> i64 {
         }
         if s == "Nat" { return node(N_NAT, 0, 0, ln); }
         if s == "Int" { return node(N_INTSET, 0, 0, ln); }
+        if s == "Real" { return node(N_REALSET, 0, 0, ln); }
         if s == "STRING" { return node(N_STRSET, 0, 0, ln); }
         if s == "EmptyBag" { return node(N_CONSTV, mk_fun(tmp.len), 0, ln); }
         // shortcut: a model value of a cfg is the string of its name (TLC prints it without quotes), until one is wanted that prints
@@ -2410,7 +2482,7 @@ recursive fn resolve(n: i64) {
                     let od = def_in(ins, nodes[op].a);
                     if od >= 0 { nodes[op].k = N_DEF; nodes[op].a = od as! i32; }
                 }
-                if (b == B_FOLDSET || b == B_FOLDLEFT || b == B_FOLDRIGHT || b == B_REDUCESET) && nodes[kid(n, 0)].k == N_NAME {
+                if (b == B_FOLDSET || b == B_FOLDLEFT || b == B_FOLDRIGHT || b == B_REDUCESET || b == B_APAFOLDSET || b == B_APAFOLDSEQL) && nodes[kid(n, 0)].k == N_NAME {
                     let op = kid(n, 0);
                     let od = def_in(ins, nodes[op].a);
                     if od >= 0 { nodes[op].k = N_DEF; nodes[op].a = od as! i32; }
@@ -2557,7 +2629,7 @@ recursive fn statefree(d: i64) -> bool {
 // body's parameters); otherwise they make the node non-constant.
 recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
     let k: i64 = nodes[n].k;
-    if k == N_NUM || k == N_CONSTV || k == N_NAT || k == N_INTSET || k == N_STRSET { return true; }
+    if k == N_NUM || k == N_CONSTV || k == N_NAT || k == N_INTSET || k == N_REALSET || k == N_STRSET { return true; }
     if !params_ok && n >= first_resolved {
         let ik = nodes[n].isk;
         if ik == 1 { return true; }
@@ -2566,7 +2638,7 @@ recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
         }
     }
     if k == N_VAR || k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED || k == N_AT || k == N_TEMPORAL
-        || k == N_NAME || k == N_BOXACT || k == N_INSTREF { return false; }
+        || k == N_NAME || k == N_BOXACT || k == N_TC || k == N_INSTREF { return false; }
     if k == N_BUILTIN {
         let ba = nodes[n].a;
         if ba == B_PRINT || ba == B_PRINTT || ba == B_ASSERT || ba == B_RANDOMELEM { return false; }
@@ -3022,7 +3094,7 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             if w == "INSTANCE" && toks[j].k == T_ID { r = toks[j]; } else if !in_ext { continue; }
             let m = src[r.a..r.b];
             if m == "Naturals" || m == "Integers" || m == "FiniteSets" || m == "Sequences" || m == "TLC" || m == "Bags"
-                || m == "BagsExt" || m == "SequencesExt" || m == "FiniteSetsExt" || m == "Functions" || m == "TLCExt" || m == "Reals" { continue; }
+                || m == "BagsExt" || m == "SequencesExt" || m == "FiniteSetsExt" || m == "Functions" || m == "TLCExt" || m == "Reals" || m == "Apalache" { continue; }
             let mid = name_id(r.a, r.b);
             var seen = false;
             for x in wanted { if x == mid { seen = true; } }
@@ -3252,7 +3324,7 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             else if mode == 13 { alias_def = def_named(s); }
             else if mode == 3 {
                 let d = def_named(s);
-                if nodes[defs[d].body].k == N_BOXACT { props.push(d); }
+                if nodes[defs[d].body].k == N_BOXACT && nodes[defs[d].body].c == 0 { props.push(d); }
                 else { tprops.push(d); }
             }
             i += 1;
@@ -3269,7 +3341,7 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
         var box_n: i64 = -1;
         init_n = -1;
         for l in spec_leaves {
-            if nodes[l].k == N_BOXACT { box_n = l; }
+            if nodes[l].k == N_BOXACT && nodes[l].c == 0 { box_n = l; }
             else if init_n < 0 { init_n = l; }
             else { fail(nodes[l].line, "Spec must be Init /\\ [][Next]_vars /\\ WF_vars(A) ..."); }
         }

@@ -3,6 +3,7 @@
 import std;
 import os;
 import fs;
+import gfork_prism;
 import gfork_tla;
 
 fn print_help() {
@@ -21,7 +22,14 @@ fn print_help() {
     print("  blame     Report failing top-level conjuncts of an invariant (--inv Name --state JSON)");
     print("  reach     Find shortest witness trace reaching a predicate (--to Expr)");
     print("  sweep     Parameter matrix sweep (--matrix K=v1,v2,...)");
-    print("  trace     Validate JSONL service trace (--trace log.jsonl) or history (--check-history elle|linearize log.jsonl)");
+    print("  trace     Validate JSONL service trace (--trace log.jsonl [--trace-coverage]) or history (--check-history)");
+    print("  imdp      Certified outward-rounded IMDP reachability from @prob_range / @prob_conformal TLA+ spec");
+    print("  infer-types Unified 3-stage HM+Row+Z3 TypeOK / Apalache Snowcat type inference (--emit-typeok, --emit-apalache-types)");
+    print("  repl      Persistent <1 ms/step interactive TLA+ explorer (init/step/back/eval/blame/witness/graph/hist)");
+    print("  dap       In-process stdio Debug Adapter Protocol server (<0.2 ms step + O(1) stepBack)");
+    print("  studio    Zero-dep dm-style hypermedia/SSE workbench (Trace/Swimlanes/AnimView/Profiler/Hist/Ego-Graph/Next-Witness)");
+    print("  lsp       Pure-Goose TLA+ Language Server (diagnostics, Snowcat hover, go-to-definition, completion)");
+    print("  gen-tests 7-language MBT generator (--lang goose|rust|csharp|python|go|java|ts, 100% BFS action-cover)");
     print("  diff-tlc  Side-by-side exact distinct-state parity vs Java TLC (TLA2TOOLS_JAR / --jar)");
     print("  graph     Export state graph (--format=dot|mermaid)");
     print("  lift      Lift eligible safety spec to native Goose @spec::model (-o out.goose)");
@@ -147,6 +155,8 @@ fn main() {
             if starts_with(a, "--verify-patch=") { set_str(opts.verify_patch, a[15..]); i += 1; continue; }
             if a == "--full" { opts.full = true; i += 1; continue; }
             if a == "--no-cache" { opts.no_cache = true; i += 1; continue; }
+            if a == "--trace" && i + 1 < av.len { set_str(opts.trace_path, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--trace=") { set_str(opts.trace_path, a[8..]); i += 1; continue; }
             if a == "--max-states" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-states takes positive int"); exit(2); } opts.max_states = v; i += 2; continue; }
             if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } opts.timeout_ms = v * 1000; i += 2; continue; }
             if a == "--tlc" && i + 1 < av.len { set_str(opts.tlc_bin, av[i + 1]); i += 2; continue; }
@@ -501,6 +511,7 @@ fn main() {
         var check_hist: u8[>..] = [];
         var trace_p: u8[>..] = [];
         var max_stutter: i64 = 2;
+        var trace_cov = false;
         var pos: (const u8[:])[>..] = [];
         var i: i64 = 2;
         while i < av.len {
@@ -508,6 +519,7 @@ fn main() {
             if a == "--check-history" && i + 1 < av.len { set_str(check_hist, av[i + 1]); i += 2; continue; }
             if starts_with(a, "--check-history=") { set_str(check_hist, a[16..]); i += 1; continue; }
             if a == "--trace" && i + 1 < av.len { set_str(trace_p, av[i + 1]); i += 2; continue; }
+            if a == "--trace-coverage" { trace_cov = true; i += 1; continue; }
             if a == "--trace-max-stutter" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--trace-max-stutter takes a count"); exit(2); } max_stutter = v; i += 2; continue; }
             if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, true) { continue; }
             reject_unknown_flag(verb, a);
@@ -524,8 +536,167 @@ fn main() {
         }
         if pos.len == 0 || trace_p.len == 0 { eprint("usage: goose tla trace <Spec> [Cfg] --trace <log.jsonl>"); exit(2); }
         let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
-        let rc, out = gfork_tla::trace_validate(pos[0], cfg_arg, trace_p, max_stutter, fmt, tlc_bin, timeout_ms);
+        let rc, out = gfork_tla::trace_validate(pos[0], cfg_arg, trace_p, max_stutter, fmt, tlc_bin, timeout_ms, trace_cov);
         print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "imdp" {
+        var tgt: u8[>..] = [];
+        var thr: f64 = 0.0;
+        var cmp = gfork_prism::PrismCmp.CmpNone;
+        var mode = gfork_prism::PrismMode.PmaxOpt;
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--target" && i + 1 < av.len { set_str(tgt, av[i + 1]); i += 2; continue; }
+            if a == "--threshold" && i + 1 < av.len { let v, ok = parse_flt(av[i + 1]); if !ok { eprint("--threshold takes float"); exit(2); } thr = v; i += 2; continue; }
+            if a == "--cmp" && i + 1 < av.len {
+                let cv = av[i + 1];
+                if cv == ">=" || cv == "ge" { cmp = .CmpGe; }
+                else if cv == ">" || cv == "gt" { cmp = .CmpGt; }
+                else if cv == "<=" || cv == "le" { cmp = .CmpLe; }
+                else if cv == "<" || cv == "lt" { cmp = .CmpLt; }
+                else { eprint("goose tla imdp: unknown --cmp '", cv, "' (expected >=, >, <=, <)"); exit(2); }
+                i += 2; continue;
+            }
+            if a == "--mode" && i + 1 < av.len {
+                let mv = av[i + 1];
+                if mv == "pmin-pess" { mode = .PminPess; }
+                else if mv == "pmin-opt" { mode = .PminOpt; }
+                else if mv == "pmax-pess" { mode = .PmaxPess; }
+                else if mv == "pmax-opt" { mode = .PmaxOpt; }
+                else { eprint("goose tla imdp: unknown --mode '", mv, "' (expected pmin-pess|pmin-opt|pmax-pess|pmax-opt)"); exit(2); }
+                i += 2; continue;
+            }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, true) { continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 || tgt.len == 0 { eprint("usage: goose tla imdp <Spec> [Cfg] --target <substr> [--mode pmin-pess|pmax-opt] [--cmp >=|<=] [--threshold P]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::tla_imdp_check(pos[0], cfg_arg, tgt[..], mode, thr, cmp, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "infer-types" {
+        var emit_tok = false;
+        var emit_apa = false;
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--emit-typeok" { emit_tok = true; i += 1; continue; }
+            if a == "--emit-apalache-types" { emit_apa = true; i += 1; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, true) { continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla infer-types <Spec> [Cfg] [--emit-typeok] [--emit-apalache-types] [--format=json]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::infer_types_spec(pos[0], cfg_arg, emit_tok, emit_apa, fmt, tlc_bin, timeout_ms);
+        print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "repl" {
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla repl <Spec> [Cfg]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc = gfork_tla::run_repl(pos[0], cfg_arg, tlc_bin);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "dap" {
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        let sp: const u8[:] = if pos.len >= 1 { pos[0] } else { "" };
+        let cf: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc = gfork_tla::run_dap(sp, cf, tlc_bin);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "studio" {
+        var port: i64 = 7474;
+        var hist_expr: u8[>..] = [];
+        var dump_html = false;
+        var max_reqs: i64 = 0;
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--port" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--port takes non-negative int"); exit(2); } port = v; i += 2; continue; }
+            if a == "--hist-expr" && i + 1 < av.len { set_str(hist_expr, av[i + 1]); i += 2; continue; }
+            if a == "--dump-html" { dump_html = true; i += 1; continue; }
+            if a == "--max-requests" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--max-requests takes non-negative int"); exit(2); } max_reqs = v; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla studio <Spec> [Cfg] [--port 7474] [--hist-expr E] [--dump-html]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc = gfork_tla::run_studio(pos[0], cfg_arg, port, hist_expr[..], dump_html, max_reqs, tlc_bin);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "lsp" {
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
+            reject_unknown_flag(verb, a);
+            i += 1;
+        }
+        let rc = gfork_tla::run_lsp(tlc_bin);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "gen-tests" {
+        var lang: u8[>..] = []; lang.append("goose");
+        var out_p: u8[>..] = [];
+        var pos: (const u8[:])[>..] = [];
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--lang" && i + 1 < av.len { set_str(lang, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--lang=") { set_str(lang, a[7..]); i += 1; continue; }
+            if (a == "-o" || a == "--out") && i + 1 < av.len { set_str(out_p, av[i + 1]); i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
+            reject_unknown_flag(verb, a);
+            pos.push(a);
+            i += 1;
+        }
+        if pos.len == 0 { eprint("usage: goose tla gen-tests <Spec> [Cfg] [--lang goose|rust|csharp|python|go|java|ts] [-o out]"); exit(2); }
+        let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        let rc, out = gfork_tla::generate_mbt_tests(pos[0], cfg_arg, lang[..], out_p[..], tlc_bin);
+        if out_p.len == 0 || rc != 0 { print(out); }
         if rc != 0 { exit(rc); }
         return;
     }

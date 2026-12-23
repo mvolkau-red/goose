@@ -113,7 +113,9 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
     if k == N_SUBST { pp_expr(nd.a, out, parent_prec); return; }
     if k == N_NAT { out.append("Nat"); return; }
     if k == N_INTSET { out.append("Int"); return; }
+    if k == N_REALSET { out.append("Real"); return; }
     if k == N_STRSET { out.append("STRING"); return; }
+    if k == N_TC { out.push('('); pp_expr(nd.a, out, 20); out.append(")^+"); return; }
     if k == N_AT { out.push('@'); return; }
     if k == N_PRIME { out.push('('); pp_expr(nd.a, out, 20); out.append(")'"); return; }
     if k == N_NOT { out.append("(~("); pp_expr(nd.a, out, 0); out.append("))"); return; }
@@ -317,6 +319,13 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
         return;
     }
     if k == N_BOXACT {
+        if nd.c == 1 {
+            out.append("<><<");
+            pp_expr(nd.a, out, 0);
+            out.append(">>_");
+            pp_expr(nd.b, out, 20);
+            return;
+        }
         out.append("[][");
         pp_expr(nd.a, out, 0);
         out.append("]_");
