@@ -21,6 +21,27 @@ const EFF_PII:       u32 = 1 << 10;
 const EFF_UNSAFE:    u32 = 1 << 11;
 const EFF_NONDET:    u32 = 1 << 12;
 
+// CP-204 (C0 fix): Explicitly map canonical `src/ast.h` `EffectBit` (`EF_*`) bits onto
+// `code_index.goose` `EFF_*` bits so `EF_ALLOC (1<<0)` NEVER collides into `EFF_PURE (1<<0)`!
+pure fn map_compiler_ef_to_eff(packed: i64) -> u32 {
+    let raw = (packed & 0x1FFF) as! u32;
+    let is_pure = ((packed >> 31) & 1) != 0;
+    var out: u32 = 0;
+    if (raw & (1 << 0)) != 0 { out |= EFF_ALLOC; }     // EF_ALLOC
+    if (raw & (1 << 1)) != 0 { out |= EFF_BLOCKING; }  // EF_BLOCKING
+    if (raw & (1 << 2)) != 0 { out |= EFF_NONDET; }    // EF_OS_TIME
+    if (raw & (1 << 3)) != 0 { out |= EFF_IO; }        // EF_FS
+    if (raw & (1 << 4)) != 0 { out |= EFF_IO; }        // EF_NET
+    if (raw & (1 << 5)) != 0 { out |= EFF_ATOMIC; }    // EF_THREAD
+    if (raw & (1 << 6)) != 0 { out |= EFF_FFI; }       // EF_EXTERN
+    if (raw & (1 << 7)) != 0 { out |= EFF_UNSAFE; }    // EF_TRUSTED
+    if (raw & (1 << 8)) != 0 { out |= EFF_PANIC; }     // EF_ABORT
+    if (raw & (1 << 9)) != 0 { out |= EFF_UNSAFE; }    // EF_AS_NARROW
+    if (raw & (1 << 11)) != 0 { out |= EFF_BLOCKING; } // EF_SUSPEND
+    if is_pure && raw == 0 { out |= EFF_PURE; }        // EF_PURE_SENTINEL (only when truly effect-free!)
+    return out;
+}
+
 const MAX_INDEX_FILE_BYTES: i64 = 1048576; // 1 MiB source cap per file for in-RAM index
 
 struct FuzzyHit {
@@ -708,9 +729,7 @@ fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool
                 let nlen = fn_names_len[fi];
                 if nlen <= 0 { continue; }
                 let fname = pool[noff..noff + nlen];
-                let eff_mask = (packed & 0x1FFF) as! u32;
-                let is_pure = ((packed >> 31) & 1) != 0;
-                let full_eff = eff_mask | (if is_pure { EFF_PURE } else { 0 });
+                let full_eff = map_compiler_ef_to_eff(packed);
                 for sid in 0..idx.sym_file.len {
                     let sfid = idx.sym_file[sid];
                     if sfid < 0 || sfid >= idx.alive.len || idx.alive[sfid] == 0 { continue; }

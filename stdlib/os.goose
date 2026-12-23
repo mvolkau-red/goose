@@ -373,9 +373,17 @@ trusted fn shared_qget<T>() -> linear SharedPage<T> {
     return SharedPage<T> { handle: raw.handle, ptr: raw.ptr, count: raw.count };
 }
 
-// Pony `tag`-inspired typed actor handle (`CP-135`): user code cannot forge `id` or send wrong `M`!
+// Pony `tag`-inspired typed actor handle (`CP-135` + `CP-204` spawn typing + linear `ReplyRef<R>`):
+// User code cannot forge `id`, send wrong `M`, or forget to reply on any path!
 sealed struct WorkerRef<M> {
     id: i64,
+}
+sealed struct WorkerInbox<M> {
+    _tag: u8 = 0,
+}
+// Standalone linear reply capability (NEVER embedded inside `enum`/`struct`/`mput` per `typecheck_types.h`!).
+sealed struct ReplyRef<R> {
+    dst_tid: i64,
 }
 fn worker_from_tid<M>(tid: i64) -> WorkerRef<M> { return WorkerRef<M> { id: tid }; }
 fn worker_ref_id<M>(w: WorkerRef<M>) -> i64 { w.id }
@@ -384,6 +392,47 @@ fn worker_send<M>(dst: WorkerRef<M>, msg: M) -> bool {
 }
 fn worker_wait<M>(w: WorkerRef<M>) {
     thread_wait(w.id);
+}
+fn worker_inbox_recv<M>(inb: const WorkerInbox<M>&) -> M {
+    let _ = inb._tag;
+    return mget<M>();
+}
+fn worker_inbox_poll<M>(inb: const WorkerInbox<M>&) -> M, bool {
+    let _ = inb._tag;
+    return mpoll<M>();
+}
+// Closes the unchecked `worker_from_tid<M>` seam: binds `M` directly via `WorkerInbox<M>`!
+// Call as `spawn_worker<MsgType>(my_thread_fn)` or `spawn_worker_arg<MsgType>(arg, my_thread_fn)`!
+fn spawn_worker<M, F: fn(WorkerInbox<M>)>() -> WorkerRef<M> {
+    return WorkerRef<M> { id: thread_spawn(F, WorkerInbox<M> {}) };
+}
+fn spawn_worker_arg<M, A, F: fn(WorkerInbox<M>, A)>(arg: A) -> WorkerRef<M> {
+    return WorkerRef<M> { id: thread_spawn(F, WorkerInbox<M> {}, arg) };
+}
+// Standalone tuple request/reply (`let req, reply = worker_recv_req<Req, R>(inb)`):
+// `linear ReplyRef<R>` guarantees compile-time reply on every branch without embedding linear values in `mput`!
+struct ReqEnvelope<Req> {
+    caller_tid: i64,
+    payload:    Req,
+}
+fn worker_call<Req, R>(dst: WorkerRef<ReqEnvelope<Req>>, req: Req) -> R, bool {
+    if !mput(dst.id, ReqEnvelope<Req> { caller_tid: worker_id(), payload: req }) {
+        var z: R = R {};
+        return z, false;
+    }
+    return mget<R>(), true;
+}
+trusted fn worker_recv_req<Req, R>(inb: const WorkerInbox<ReqEnvelope<Req>>&) -> Req, linear ReplyRef<R> {
+    let _ = inb._tag;
+    let env = mget<ReqEnvelope<Req>>();
+    return env.payload, ReplyRef<R> { dst_tid: env.caller_tid };
+}
+trusted fn worker_reply<R>(r: linear ReplyRef<R>, val: R) -> bool {
+    let tid = r.dst_tid;
+    let _ .= r;
+    // Note: in Goose, `tid == -1` is the main thread's mailbox (`mput(-1, val)`).
+    if tid < -1 { return false; }
+    return mput(tid, val);
 }
 }
 

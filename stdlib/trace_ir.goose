@@ -56,23 +56,74 @@ struct TraceEvent {
 }
 
 root struct TraceLog {
-    enabled:  bool            = true,
-    events:   TraceEvent[>..] = [],
-    pool:     u8[>..]         = [],
+    enabled:      bool            = true,
+    events:       TraceEvent[>..] = [],
+    pool:         u8[>..]         = [],
     // Deduplicated span-interning table (open-addressed hash index into `pool`).
-    str_off:  i64[>..]        = [],
-    str_len:  i64[>..]        = [],
-    str_hash: u64[>..]        = [],
-    buckets:  i64[>..]        = [],
+    str_off:      i64[>..]        = [],
+    str_len:      i64[>..]        = [],
+    str_hash:     u64[>..]        = [],
+    buckets:      i64[>..]        = [],
+    // CP-204 (`V5a`): Portable flat circular flight-recorder ring (0 allocs on record, native + wasm32!).
+    ring_cap:     i64             = 0,
+    ring_head:    i64             = 0,
+    ring_count:   i64             = 0,
+    ring_dropped: u64             = 0,
 }
 
 fn clear(log: TraceLog&) {
-    log.events.clear();
+    if log.ring_cap > 0 {
+        log.ring_head = 0;
+        log.ring_count = 0;
+        log.ring_dropped = 0;
+    } else {
+        log.events.clear();
+    }
     log.pool.clear();
     log.str_off.clear();
     log.str_len.clear();
     log.str_hash.clear();
     log.buckets.clear();
+}
+
+// Pre-allocates a bounded flat circular flight-recorder ring (`0` heap allocs on subsequent `record` calls!).
+fn init_flight_ring(log: TraceLog&, cap: i64 = 4096) {
+    let c = if cap < 16 { 16 } else if cap > 1048576 { 1048576 } else { cap };
+    log.events.clear();
+    log.events.resize(c, TraceEvent {});
+    log.ring_cap = c;
+    log.ring_head = 0;
+    log.ring_count = 0;
+    log.ring_dropped = 0;
+    log.enabled = true;
+}
+
+pure fn event_count(log: const TraceLog&) -> i64 {
+    return if log.ring_cap > 0 && log.events.len >= log.ring_cap { log.ring_count } else { log.events.len };
+}
+
+pure fn event_at(log: const TraceLog&, logical_idx: i64) -> TraceEvent {
+    if log.ring_cap > 0 && log.events.len >= log.ring_cap {
+        let oldest = if log.ring_count < log.ring_cap { 0 } else { log.ring_head };
+        let phys = (oldest + logical_idx) % log.ring_cap;
+        return log.events[phys];
+    }
+    return log.events[logical_idx];
+}
+
+fn push_trace_event(log: TraceLog&, ev: TraceEvent) {
+    if log.ring_cap > 0 && log.events.len >= log.ring_cap {
+        log.events[log.ring_head] = ev;
+        log.ring_head += 1;
+        if log.ring_head >= log.ring_cap { log.ring_head = 0; }
+        if log.ring_count < log.ring_cap {
+            log.ring_count += 1;
+        } else {
+            log.ring_dropped += 1;
+        }
+    } else {
+        log.events.push(ev);
+    }
 }
 
 pure fn span_hash64(s: const u8[:]) -> u64 {
@@ -150,7 +201,7 @@ fn record(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: u64,
     let ao, al = intern_log_span(log, actor);
     let po, pl = intern_log_span(log, peer);
     let lo, ll = intern_log_span(log, label);
-    log.events.push(TraceEvent {
+    push_trace_event(log, TraceEvent {
         ts: ts,
         lsn: lsn,
         trace_id: trace_id,
@@ -189,7 +240,7 @@ inline fn record_loc(log: TraceLog&, ts: u64, lsn: u64, trace_id: u64, span_id: 
         ln = loc.line;
         uo, ul = intern_log_span(log, loc.func);
     }
-    log.events.push(TraceEvent {
+    push_trace_event(log, TraceEvent {
         ts: ts, lsn: lsn, trace_id: trace_id, trace_id_hi: trace_id_hi,
         span_id: span_id, parent_span_id: parent_span_id, cause_lsn: cause_lsn,
         kind: kind, actor_off: ao, actor_len: al, peer_off: po, peer_len: pl,
@@ -203,9 +254,11 @@ pure fn span_str(pool: const u8[:], off: i64, len: i64) -> const u8[:] {
     return pool[off..off + len];
 }
 
-// Emits one RFC 8259 JSON object per event (JSONL) with fused formatting (~2x fewer builder calls).
+// Emits one RFC 8259 JSON object per event (JSONL) in chronological order (flat ring & unbounded!).
 fn emit_jsonl(log: const TraceLog&, out: u8[>..]&) {
-    for ev in log.events {
+    let n = event_count(log);
+    for ei in 0..n {
+        let ev = event_at(log, ei);
         format(out, "{\"ts\":", ev.ts, ",\"lsn\":", ev.lsn, ",\"trace_id\":", ev.trace_id,
                ",\"span_id\":", ev.span_id, ",\"parent_span_id\":", ev.parent_span_id,
                ",\"cause_lsn\":", ev.cause_lsn, ",\"kind\":");
@@ -235,9 +288,10 @@ fn emit_jsonl(log: const TraceLog&, out: u8[>..]&) {
 // microsecond timestamp `ts`, `ph:"i"` instant event, and causal `args`.
 fn emit_chrome_trace(log: const TraceLog&, out: u8[>..]&, pid_label: const u8[:] = "CPU") {
     out.append("{\"traceEvents\":[");
-    for i in 0..log.events.len {
+    let n = event_count(log);
+    for i in 0..n {
         if i > 0 { out.push(','); }
-        let ev = log.events[i];
+        let ev = event_at(log, i);
         let actor = span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer  = span_str(log.pool, ev.peer_off, ev.peer_len);
         let label = span_str(log.pool, ev.label_off, ev.label_len);
@@ -299,7 +353,9 @@ fn append_mermaid_text(out: u8[>..]&, s: const u8[:]) {
 // Emits a Mermaid `sequenceDiagram` showing actor-to-peer messages and state transitions.
 fn emit_mermaid_seq(log: const TraceLog&, out: u8[>..]&) {
     out.append("sequenceDiagram\n");
-    for ev in log.events {
+    let n_seq = event_count(log);
+    for si in 0..n_seq {
+        let ev = event_at(log, si);
         let actor = span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = span_str(log.pool, ev.peer_off, ev.peer_len);
         let label = span_str(log.pool, ev.label_off, ev.label_len);
@@ -339,8 +395,9 @@ fn emit_mermaid_seq(log: const TraceLog&, out: u8[>..]&) {
 // Emits a Mermaid `flowchart LR` summarizing actor interactions and fault/crash nodes.
 fn emit_mermaid_flow(log: const TraceLog&, out: u8[>..]&) {
     out.append("flowchart LR\n");
-    for i in 0..log.events.len {
-        let ev = log.events[i];
+    let n_fl = event_count(log);
+    for i in 0..n_fl {
+        let ev = event_at(log, i);
         let actor = span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = span_str(log.pool, ev.peer_off, ev.peer_len);
         let label = span_str(log.pool, ev.label_off, ev.label_len);
@@ -389,7 +446,9 @@ fn inspect_html(log: const TraceLog&, title: const u8[:], out: u8[>..]&) {
     out.append("<section class=\"gfork-trace\"><h3>");
     html::escape(out, title);
     out.append("</h3><table><thead><tr><th>ts</th><th>lsn</th><th>kind</th><th>actor</th><th>peer</th><th>label</th></tr></thead><tbody>");
-    for ev in log.events {
+    let n_seq = event_count(log);
+    for si in 0..n_seq {
+        let ev = event_at(log, si);
         out.append("<tr><td>");
         format(out, ev.ts);
         out.append("</td><td>");
@@ -434,8 +493,9 @@ fn emit_otlp_json(log: const TraceLog&, service_name: const u8[:], out: u8[>..]&
     out.append("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
     json::format_string(out, service_name);
     out.append("}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"gfork.trace_ir\"},\"spans\":[");
-    for i in 0..log.events.len {
-        let ev = log.events[i];
+    let n_fl = event_count(log);
+    for i in 0..n_fl {
+        let ev = event_at(log, i);
         if i > 0 { out.push(','); }
         let tid_hi = ev.trace_id_hi;
         let tid_lo = if tid_hi == 0 && ev.trace_id == 0 { 1 as u64 } else { ev.trace_id };
@@ -476,4 +536,47 @@ fn emit_otlp_json(log: const TraceLog&, service_name: const u8[:], out: u8[>..]&
         out.append("]}");
     }
     out.append("]}]}]}");
+}
+
+fn append_folded_sanitized(out: u8[>..]&, s: const u8[:]) {
+    for b in s {
+        if b == ';' || b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            out.push('_');
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+// CP-204 (`V5a`): Brendan Gregg folded FlameGraph exporter (`actor;kind;label <dur_ns|1>\n`)
+// in chronological ring order, suitable for `flamegraph.pl` / `inferno` / `speedscope`!
+fn emit_flamegraph_folded(log: const TraceLog&, out: u8[>..]&) {
+    let n = event_count(log);
+    for i in 0..n {
+        let ev = event_at(log, i);
+        let act = span_str(log.pool, ev.actor_off, ev.actor_len);
+        let lbl = span_str(log.pool, ev.label_off, ev.label_len);
+        let peer = span_str(log.pool, ev.peer_off, ev.peer_len);
+        if act.len > 0 { append_folded_sanitized(out, act); } else { out.append("main"); }
+        out.push(';');
+        out.append(kind_name(ev.kind));
+        if peer.len > 0 { out.push(';'); append_folded_sanitized(out, peer); }
+        if lbl.len > 0 { out.push(';'); append_folded_sanitized(out, lbl); }
+        let weight: u64 = if ev.dur_ns > 0 { ev.dur_ns } else { 1 };
+        format(out, " ", weight, "\n");
+    }
+}
+
+// CP-204 Self-Diagnosing Flight-Ring Immune Loop helper:
+// When observed `p999_ns` breaches `budget_p999_ns`, snapshots folded stacks from the flight ring
+// and formats a canonical `perf_lesson1:-:` tombstone body for `gfork_mem` (`mem_record_perf_tombstone`)!
+fn flight_check_spike_immune(log: const TraceLog&, workload_tag: const u8[:],
+                             p999_ns: i64, budget_p999_ns: i64,
+                             folded_out: u8[>..]&, tombstone_title_out: u8[>..]&) -> bool {
+    folded_out.clear();
+    tombstone_title_out.clear();
+    if budget_p999_ns <= 0 || p999_ns <= budget_p999_ns { return false; }
+    emit_flamegraph_folded(log, folded_out);
+    format(tombstone_title_out, "perf_lesson1:-:", workload_tag, ":p999_spike");
+    return true;
 }

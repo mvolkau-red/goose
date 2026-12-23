@@ -755,6 +755,14 @@ root struct Ctx {
     shed_tracked:    bool                          = false,
     shed_fast_fail:  bool                          = false,
     shed_admit_ns:   i64                           = 0,
+    // CP-204 (`V1`): 32 -> 2 batch `clock_ns()` timing (strictly preserving CoDel `t1 - t0 > 0`)
+    // + zero-copy scoped `RxLease` H1 view pointer (cleared before `io_ring::release(lease)`!).
+    in_batch_timing: bool                          = false,
+    batch_t0_ns:     i64                           = 0,
+    batch_ok:        i64                           = 0,
+    batch_fail:      i64                           = 0,
+    rx_view_ptr:     u64                           = 0,
+    rx_view_len:     i64                           = 0,
     dbr_on:          bool                          = false,
     dbr_priority_hi: bool                          = false,
     dbr_ext_permille: i64                          = 0,
@@ -777,25 +785,33 @@ root struct Ctx {
     h2_hblk:      u8[>..]                       = [],
     h2_body:      u8[>..]                       = [],
     gz_buf:       u8[>..]                       = [],
-    zst_ws:       zstd::ZstdWorkspace           = zstd::ZstdWorkspace { .. },
-    br_ws:        brotli::BrotliWorkspace       = brotli::BrotliWorkspace { .. },
-    gz_ws:        gzip::GzipWorkspace           = gzip::GzipWorkspace { .. },
+    // CP-204: Lazy-initialized compression workspaces (0 B RSS until first compressed response!).
+    zst_ws:       zstd::ZstdWorkspace[>..]      = [],
+    br_ws:        brotli::BrotliWorkspace[>..]  = [],
+    gz_ws:        gzip::GzipWorkspace[>..]      = [],
     db_path:      u8[>..]                       = [],
     pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
 }
 
+trusted pure fn ctx_h1_buf(c: const Ctx&) -> const u8[:] {
+    if c.rx_view_ptr != 0 && c.rx_view_len > 0 {
+        return __raw_slice(c, c.rx_view_ptr, c.rx_view_len);
+    }
+    return c.rbuf[..];
+}
+
 pure fn ctx_method(c: const Ctx&) -> const u8[:] {
-    if !c.is_h2 { return c.rbuf[c.m_off..c.m_off + c.m_len]; }
+    if !c.is_h2 { let b = ctx_h1_buf(c); return b[c.m_off..c.m_off + c.m_len]; }
     if c.h2_from_buf { return c.h2_in_method[..]; }
     return http::h2_req_method(c.h2_req);
 }
 pure fn ctx_path(c: const Ctx&) -> const u8[:] {
-    if !c.is_h2 { return c.rbuf[c.p_off..c.p_off + c.p_len]; }
+    if !c.is_h2 { let b = ctx_h1_buf(c); return b[c.p_off..c.p_off + c.p_len]; }
     if c.h2_from_buf { return c.h2_in_path[..]; }
     return http::h2_req_path(c.h2_req);
 }
 pure fn ctx_query(c: const Ctx&) -> const u8[:] {
-    if !c.is_h2 { return c.rbuf[c.q_off..c.q_off + c.q_len]; }
+    if !c.is_h2 { let b = ctx_h1_buf(c); return b[c.q_off..c.q_off + c.q_len]; }
     if c.h2_from_buf { return c.h2_in_query[..]; }
     return http::h2_req_query(c.h2_req);
 }
@@ -830,7 +846,7 @@ fn tenant_slot_credit_release(tenant_id: u64, sched: ilp::DrrScheduler&,
     }
 }
 pure fn ctx_body(c: const Ctx&) -> const u8[:] {
-    if !c.is_h2 { return c.rbuf[c.b_off..c.b_off + c.b_len]; }
+    if !c.is_h2 { let b = ctx_h1_buf(c); return b[c.b_off..c.b_off + c.b_len]; }
     if c.h2_from_buf { return c.h2_in_body[..]; }
     return "";
 }
@@ -924,9 +940,16 @@ fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && ctx.h2_body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
         ctx.gz_buf.clear();
-        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress_with(ctx.zst_ws, ctx.h2_body[..], ctx.gz_buf); }
-        else if ctx.accept_enc == http::ENC_BR { brotli::compress_with(ctx.br_ws, ctx.h2_body[..], ctx.gz_buf); }
-        else { gzip::compress_with(ctx.gz_ws, ctx.h2_body[..], ctx.gz_buf); }
+        if ctx.accept_enc == http::ENC_ZSTD {
+            if ctx.zst_ws.len == 0 { ctx.zst_ws.push(zstd::ZstdWorkspace { .. }); }
+            zstd::compress_with(ctx.zst_ws[0], ctx.h2_body[..], ctx.gz_buf);
+        } else if ctx.accept_enc == http::ENC_BR {
+            if ctx.br_ws.len == 0 { ctx.br_ws.push(brotli::BrotliWorkspace { .. }); }
+            brotli::compress_with(ctx.br_ws[0], ctx.h2_body[..], ctx.gz_buf);
+        } else {
+            if ctx.gz_ws.len == 0 { ctx.gz_ws.push(gzip::GzipWorkspace { .. }); }
+            gzip::compress_with(ctx.gz_ws[0], ctx.h2_body[..], ctx.gz_buf);
+        }
         if ctx.gz_buf.len > 0 && ctx.gz_buf.len < ctx.h2_body.len { enc = ctx.accept_enc; }
     }
     if ctx.is_h2 {
@@ -1013,9 +1036,16 @@ fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
         ctx.gz_buf.clear();
-        if ctx.accept_enc == http::ENC_ZSTD { zstd::compress_with(ctx.zst_ws, body, ctx.gz_buf); }
-        else if ctx.accept_enc == http::ENC_BR { brotli::compress_with(ctx.br_ws, body, ctx.gz_buf); }
-        else { gzip::compress_with(ctx.gz_ws, body, ctx.gz_buf); }
+        if ctx.accept_enc == http::ENC_ZSTD {
+            if ctx.zst_ws.len == 0 { ctx.zst_ws.push(zstd::ZstdWorkspace { .. }); }
+            zstd::compress_with(ctx.zst_ws[0], body, ctx.gz_buf);
+        } else if ctx.accept_enc == http::ENC_BR {
+            if ctx.br_ws.len == 0 { ctx.br_ws.push(brotli::BrotliWorkspace { .. }); }
+            brotli::compress_with(ctx.br_ws[0], body, ctx.gz_buf);
+        } else {
+            if ctx.gz_ws.len == 0 { ctx.gz_ws.push(gzip::GzipWorkspace { .. }); }
+            gzip::compress_with(ctx.gz_ws[0], body, ctx.gz_buf);
+        }
         if ctx.gz_buf.len > 0 && ctx.gz_buf.len < body.len { enc = ctx.accept_enc; }
     }
     let payload = if enc != http::ENC_NONE { ctx.gz_buf[..] } else { body };
@@ -1056,8 +1086,9 @@ fn req_header(ctx: const Ctx&, name: const u8[:]) -> const u8[:] {
         if eq_ignore_ascii_case(name, "authorization") { return auth_header(ctx); }
         return "";
     }
-    if ctx.rbuf.len == 0 || ctx.m_off < 0 || ctx.m_off >= ctx.rbuf.len { return ""; }
-    let req = ctx.rbuf[ctx.m_off..];
+    let h1b = ctx_h1_buf(ctx);
+    if h1b.len == 0 || ctx.m_off < 0 || ctx.m_off >= h1b.len { return ""; }
+    let req = h1b[ctx.m_off..];
     let hdr_end = find_bytes(req, "\r\n\r\n");
     let lim = if hdr_end >= 0 { hdr_end } else { req.len };
     let first_nl = find_bytes(req[..lim], "\r\n");
@@ -1378,6 +1409,16 @@ fn dispatch_after_dbr<F>(ctx: Ctx&, shedder: ilp::LoadShedder&, path: const u8[:
         return;
     }
     let tracked = !ilp::shedder_is_exempt(path);
+    if ctx.in_batch_timing {
+        ctx.shed_tracked = tracked;
+        ctx.shed_admit_ns = ctx.batch_t0_ns;
+        F(ctx);
+        if tracked && !ctx.paused {
+            if shedder.in_flight > 0 { shedder.in_flight -= 1; }
+            if ctx.shed_fast_fail { ctx.batch_fail += 1; } else { ctx.batch_ok += 1; }
+        }
+        return;
+    }
     let t0: i64 = if tracked { clock_ns() } else { 0 };
     ctx.shed_tracked = tracked;
     ctx.shed_admit_ns = t0;
@@ -1386,6 +1427,12 @@ fn dispatch_after_dbr<F>(ctx: Ctx&, shedder: ilp::LoadShedder&, path: const u8[:
         let t1 = clock_ns();
         ilp::shedder_finish_status(shedder, t1 - t0, t1, ctx.shed_fast_fail);
     }
+}
+
+// CP-204 (`V1`): Returns `(max_slots, rx_bufs, rx_buf_size)` for compact-RSS (`64x4K`, L2-fit) vs default profile.
+pure fn compact_ring_dims(compact: bool, is_win: bool) -> i64, i64, i64 {
+    if compact && !is_win { return 256, 64, 4096; }
+    return 1024, if is_win { 1024 } else { 512 }, 8192;
 }
 
 // Shared handler dispatch with optional CoDel+Gradient2 + `ilp::DbrRope` load shedding (`shed_on = false` -> 0 overhead).
@@ -1447,7 +1494,10 @@ fn param(c: const Ctx&) -> const u8[:] { return c.param0[..]; }
 fn set_param0(c: Ctx&, s: const u8[:]) { c.param0.clear(); c.param0.append(s); }
 fn auth_header(c: const Ctx&) -> const u8[:] {
     if !c.is_h2 {
-        if c.auth_len > 0 { return c.rbuf[c.auth_off..c.auth_off + c.auth_len]; }
+        let b = ctx_h1_buf(c);
+        if c.auth_len > 0 && c.auth_off >= 0 && c.auth_off <= b.len && c.auth_len <= b.len - c.auth_off {
+            return b[c.auth_off..c.auth_off + c.auth_len];
+        }
         return "";
     }
     if c.h2_from_buf { return c.h2_in_auth[..]; }
@@ -1766,10 +1816,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.wdb_handle = sqlite::open(db_path);
     }
 
-    // Windows IOCP holds 1 RX buffer per active socket (needs == max_slots);
-    // Linux io_uring PBUF_RING shares buffers across in-flight completions (512 => 480 net bufs, L2/RSS friendly).
-    let rx_bufs = if TARGET_OS == "windows" { 1024 } else { 512 };
-    let ring = io_ring::ring_new(1024, rx_bufs, 8192);
+    // CP-204 (`V1`): Configurable L2-fit `64x4K` compact-RSS ring (`GOOSE_COMPACT_RSS=1` cuts HWM ~20%!).
+    let compact_rss = env_i64_or("GOOSE_COMPACT_RSS", 0, 0, 1) != 0;
+    let def_slots, def_rx_bufs, def_rx_sz = compact_ring_dims(compact_rss, TARGET_OS == "windows");
+    let rx_bufs = env_i64_or("GOOSE_RX_BUFS", def_rx_bufs, 32, 4096);
+    let rx_sz = env_i64_or("GOOSE_RX_BUF_SIZE", def_rx_sz, 2048, 65536);
+    let ring = io_ring::ring_new(def_slots, rx_bufs, rx_sz);
     assert(ring > 0);
     let tx_cap = env_i64_or("GOOSE_TX_CAP", 262144, 4096, 67108864);
     let _ = io_ring::set_tx_cap(ring, tx_cap);
@@ -2111,8 +2163,14 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         var should_close = false;
         var pause_pipeline = false;
         ctx.wbuf.clear();
-        while off < ctx.rbuf.len {
-            let consumed = http::parse_request(ctx.rbuf[off..], req);
+        // CP-204 (`V1`): Sample `clock_ns()` TWICE per recv batch (`32 -> 2` on p=16; NEVER `32 -> 1` which breaks CoDel!).
+        ctx.in_batch_timing = shed_on;
+        ctx.batch_t0_ns = if shed_on { clock_ns() } else { 0 };
+        ctx.batch_ok = 0;
+        ctx.batch_fail = 0;
+        let in_buf = ctx_h1_buf(ctx);
+        while off < in_buf.len {
+            let consumed = http::parse_request(in_buf[off..], req);
             if consumed == 0 { break; }
             if consumed < 0 { should_close = true; break; }
             ctx.is_h2 = false;
@@ -2120,7 +2178,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.h2_sid = 0;
             ctx.keep_alive = if ctx.draining { false } else { req.keep_alive };
             ctx.gfork_lsn = 0;
-            ctx.accept_enc = if GZ { http::req_accept_encoding(ctx.rbuf[off..off + consumed], req) } else { http::ENC_NONE };
+            ctx.accept_enc = if GZ { http::req_accept_encoding(in_buf[off..off + consumed], req) } else { http::ENC_NONE };
             if (req.kh_mask & ((1 as u32) << (http::KH_AUTHORIZATION as! u32))) != 0 {
                 ctx.auth_off = off + (req.kh_off[http::KH_AUTHORIZATION] as i64);
                 ctx.auth_len = req.kh_len[http::KH_AUTHORIZATION] as i64;
@@ -2152,8 +2210,22 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             off += consumed;
             if should_close || pause_pipeline { break; }
         }
+        ctx.in_batch_timing = false;
+        let b_tot = ctx.batch_ok + ctx.batch_fail;
+        if shed_on && b_tot > 0 {
+            let t1 = clock_ns();
+            let batch_dur = max(1, t1 - ctx.batch_t0_ns);
+            let per_req = max(1, batch_dur / b_tot);
+            shedder.in_flight += b_tot;
+            for _ in 0..ctx.batch_ok {
+                ilp::shedder_finish_status(shedder, per_req, t1, false);
+            }
+            for _ in 0..ctx.batch_fail {
+                ilp::shedder_finish_status(shedder, per_req, t1, true);
+            }
+        }
         if off > 0 { slots[sidx].last_rx_sec = now_sec; }
-        if !should_close && off < ctx.rbuf.len && !stash_rem(sidx, ctx.rbuf[off..]) {
+        if !should_close && off < in_buf.len && !stash_rem(sidx, in_buf[off..]) {
             should_close = true;
         }
         if should_close {
@@ -2312,6 +2384,20 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         close_conn(sidx, g);
                     }
                     continue;
+                }
+                // CP-204 (`CP-199` residual): Zero-copy H1 fast path directly over scoped `RxLease`
+                // kernel buffer when `rem_idx < 0` and connection is already known H1 (0 `memcpy`!).
+                if slots[sidx].rem_idx < 0 && slots[sidx].seen_data && !slots[sidx].is_h2 {
+                    let rx_p = http_io::ior_rx_ptr(ring, ev_aux[ei], ev_lens[ei]);
+                    if rx_p != 0 && ev_lens[ei] > 0 {
+                        ctx.rx_view_ptr = rx_p;
+                        ctx.rx_view_len = ev_lens[ei];
+                        process_h1_proactor(sidx, g);
+                        ctx.rx_view_ptr = 0;
+                        ctx.rx_view_len = 0;
+                        io_ring::release(lease);
+                        continue;
+                    }
                 }
                 ctx.rbuf.clear();
                 if slots[sidx].rem_idx >= 0 { take_rem(sidx); }

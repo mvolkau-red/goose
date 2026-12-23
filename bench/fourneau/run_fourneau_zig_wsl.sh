@@ -108,6 +108,9 @@ bench_server() {
   rss0="$(rss_mib "$PID_SERVER")"
 
   run_oha "Plaintext H1 (256c)"        -c 256 "http://127.0.0.1:$port/plaintext"
+  if [[ "${P16_BENCH:-0}" == "1" ]]; then
+    run_oha "Plaintext H1 P16 (32c)"   -c 32 --burst-delay 0s "http://127.0.0.1:$port/plaintext"
+  fi
   if [[ -n "${OPEN_QPS:-}" ]]; then
     run_oha "Plaintext OPEN ($OPEN_QPS qps)" -c 64 -q "$OPEN_QPS" --latency-correction "http://127.0.0.1:$port/plaintext"
   fi
