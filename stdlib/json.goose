@@ -404,17 +404,9 @@ simd fn scan_structural_simd(text: const u8[:], out: u32[>..]&) {
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_bs)) as u64) << 32);
         let qt = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_qt))
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_qt)) as u64) << 32);
-        var escaped: u64 = prev_escaped;
-        if bs != 0 {
-            let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
-            escaped = em;
-            prev_escaped = next_e;
-        } else {
-            prev_escaped = 0;
-        }
-        let unescaped_qt = qt & ~escaped;
-        let in_str = vsimd::clmul64(unescaped_qt, 0xFFFFFFFFFFFFFFFF) ^ prev_in_str;
-        prev_in_str = ((in_str as! i64) >> 63) as! u64;
+        let in_str, _, next_e, next_in = vsimd::quote_escape_mask64(bs, qt, prev_escaped, prev_in_str);
+        prev_escaped = next_e;
+        prev_in_str = next_in;
         let s0 = vsimd::pshufb_u8x32(lo_lut, v0 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v0));
         let s1 = vsimd::pshufb_u8x32(lo_lut, v1 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v1));
         let st_raw = (~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(s0, v_zero)))

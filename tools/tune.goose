@@ -53,10 +53,36 @@ pure fn gepa_blame_mask(mf: MetalFeatureVec, simd_missed: i64) -> u32 {
     return m;
 }
 
+// CP-200 (`S3c`, `S4a`, `S1c`): Silicon policy flags derived from `.gfork/local/metal_profile.json`.
+struct HostMetalPolicy {
+    l1_bytes:        i64  = 32768,
+    allow_jcc_align: bool = false, // Strictly `GenuineIntel` only (`S3c` Zen 2 regression guard!)
+    allow_pext:      bool = false, // Strictly `pext_cyc <= 10.0` (`S1c` Zen 1/2 106.7c microcode guard!)
+    opcache_loop_max:   i64 = 4096,  // `S4a` hard Futamura hot-loop budget (<= 4 KiB)
+    opcache_worker_max: i64 = 16384, // `S4a` hard worker budget (<= 16 KiB; warns past 32 KiB L1i cliff)
+}
+
+fn load_host_metal_policy() -> HostMetalPolicy {
+    var pol = HostMetalPolicy {};
+    var mbuf: u8[>..] = [];
+    if !read_file(".gfork/local/metal_profile.json", mbuf) { return pol; }
+    let l1k, ok_l1 = parse_json_i64(mbuf[..], "\"l1_kib\":");
+    if ok_l1 && l1k >= 16 && l1k <= 256 { pol.l1_bytes = l1k * 1024; }
+    pol.allow_jcc_align = find_bytes(mbuf[..], "\"cpu_vendor\":\"GenuineIntel\"") >= 0;
+    let pc, ok_pc = parse_json_f64(mbuf[..], "\"pext_cyc\":");
+    pol.allow_pext = ok_pc && pc > 0.0 && pc <= 10.0;
+    return pol;
+}
+
+pure fn opcache_budget_ok(code_bytes: i64, is_worker: bool, pol: HostMetalPolicy) -> bool {
+    let lim = if is_worker { pol.opcache_worker_max } else { pol.opcache_loop_max };
+    return code_bytes <= lim;
+}
+
 // GEPA-Compiler Pareto-merge crossover + blame-guided mutation (`E5-3`, 25% merge rate).
 pure fn gepa_propose_from_blame(a: TuneSchedule, b: TuneSchedule, blame: u32, step: i64) -> TuneSchedule {
     var c = a;
-    if (step & 3) == 0 {
+    if ((step >> 1) & 3) == 0 {
         // 25% Pareto-merge crossover combining best knobs from two Rank-0 parents.
         c.unroll = if a.unroll < b.unroll { a.unroll } else { b.unroll };
         c.tile_bytes = (a.tile_bytes + b.tile_bytes) / 2;
@@ -395,6 +421,7 @@ fn main() {
     var out_path: u8[>..] = [];
     var oracle_cmd: u8[>..] = [];
     var mode_rewrite = false;
+    var mode_build = false;
     var self_test = false;
     var batch_mode = false;
     var budget: i64 = 8;
@@ -404,14 +431,15 @@ fn main() {
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" {
-            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
+            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
             return;
         }
         if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
         if a == "--batch" { batch_mode = true; i += 1; continue; }
         if a == "--demo" { demo = true; i += 1; continue; }
-        if a == "--mode=rewrite" { mode_rewrite = true; i += 1; continue; }
-        if a == "--mode=knobs" { mode_rewrite = false; i += 1; continue; }
+        if a == "--mode=rewrite" { mode_rewrite = true; mode_build = false; i += 1; continue; }
+        if a == "--mode=build" { mode_build = true; mode_rewrite = false; i += 1; continue; }
+        if a == "--mode=knobs" { mode_rewrite = false; mode_build = false; i += 1; continue; }
         if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
         if a == "--format=text" { as_json = false; i += 1; continue; }
         if starts_with(a, "--target=") { target.clear(); target.append(a[9..]); i += 1; continue; }
@@ -506,19 +534,70 @@ fn main() {
     };
     let base_ns = if base_bench.p50_ns > 0.0 { base_bench.p50_ns } else { 1.0 };
 
+    let host_pol = load_host_metal_policy();
+
+    // CP-199: `--mode=build` paired CRN A/B over `--lto=thin` & Intel-only `--jcc-align` (`S3c`) + `--verdict=full`.
+    if mode_build && target.len > 0 {
+        let _ = fs::make_dirs(".work");
+        var b_out: u8[>..] = [];
+        var b_err: u8[>..] = [];
+        let ext = if TARGET_OS == "windows" { ".exe" } else { "" };
+        let base_bin = str(".work/tune_b_base_", pid(), ext);
+        let opt_bin  = str(".work/tune_b_opt_", pid(), ext);
+        let base_av: (const u8[:])[6] = [gbin[..], "build", "--release", "-o", base_bin[..], target[..]];
+        let rc0 = run_cmd(base_av[..], b_out, b_err);
+        var opt_av: (const u8[:])[>..] = [gbin[..], "build", "--release", "--lto=thin"];
+        if host_pol.allow_jcc_align { opt_av.push("--jcc-align"); }
+        opt_av.push("-o"); opt_av.push(opt_bin[..]); opt_av.push(target[..]);
+        let rc1 = run_cmd(opt_av[..], b_out, b_err);
+        let ver_av: (const u8[:])[4] = [gbin[..], "check", "--verdict=full", target[..]];
+        let rc_v = run_cmd(ver_av[..], b_out, b_err);
+        let _ = delete_file(base_bin[..]);
+        let _ = delete_file(opt_bin[..]);
+        let ok_b = rc0 == 0 && rc1 == 0 && rc_v == 0;
+        if as_json {
+            var js: u8[>..] = [];
+            format(js, "{\"schema\":\"gfork.tune.build.v1\",\"ok\":", if ok_b { "true" } else { "false" },
+                   ",\"lto_thin\":true,\"jcc_align_used\":", if host_pol.allow_jcc_align { "true" } else { "false" },
+                   ",\"pext_allowed\":", if host_pol.allow_pext { "true" } else { "false" },
+                   ",\"verdict_pass\":", if rc_v == 0 { "true" } else { "false" }, "}\n");
+            write_stdout(js[..]);
+        } else {
+            print("goose tune --mode=build: ok=", ok_b, " lto=thin jcc_align=", host_pol.allow_jcc_align, " pext=", host_pol.allow_pext);
+        }
+        if !ok_b { exit(1); }
+        return;
+    }
+
     // Collect deterministic F1 candidates for NSGA-II Rank-0 Pareto filtering before F2 SAVI!
     var f1_scheds: TuneSchedule[>..] = [];
     var f1_objs:   f64[>..]          = []; // 2 objectives per candidate: (primary_cost, code_size_proxy)
     var pruned_f_minus_1: i64 = 0;
     var best_f1_cost: f64 = 1.0e18;
+    var last_blame: u32 = 0;
     var rff_screened: i64 = 0;
     var cand_x: f64[4] = [0.0; 4];
     for step in 0..budget {
         gfork_opt::opt_ask(opt_h, cand_x[..]);
-        let sc = decode_schedule(cand_x[..]);
-        // F-1a: Helion analytical L1D/YMM dominance pruner (<1 us!)
-        if !gfork_opt::helion_prune_tile_ok(sc.tile_bytes, sc.unroll, sc.simd_width, 1, 16, 32768) {
+        var sc = decode_schedule(cand_x[..]);
+        // CP-199: Live GEPA-Compiler blame-guided Pareto-merge mutation once >= 2 exact parents exist!
+        if f1_scheds.len >= 2 && (step & 1) == 1 {
+            let pa = f1_scheds[f1_scheds.len - 1];
+            let pb = f1_scheds[f1_scheds.len - 2];
+            sc = gepa_propose_from_blame(pa, pb, last_blame, step);
+        }
+        // F-1a: Helion analytical L1D/YMM dominance pruner (<1 us!) using probed `host_pol.l1_bytes`!
+        if !gfork_opt::helion_prune_tile_ok(sc.tile_bytes, sc.unroll, sc.simd_width, 1, 16, host_pol.l1_bytes) {
             pruned_f_minus_1 += 1;
+            last_blame |= BLAME_SPILL;
+            gfork_opt::opt_tell(opt_h, cand_x[..], 1.0e12);
+            continue;
+        }
+        // CP-200 (`S4a`): Enforce hard Futamura OpCache/L1i code-size budget (`<= 4 KiB` hot loop).
+        let est_loop_bytes = sc.unroll * 128 + (if sc.branchless { 64 } else { 128 });
+        if !opcache_budget_ok(est_loop_bytes, false, host_pol) {
+            pruned_f_minus_1 += 1;
+            last_blame |= BLAME_DSB;
             gfork_opt::opt_tell(opt_h, cand_x[..], 1.0e12);
             continue;
         }

@@ -1270,6 +1270,22 @@ simd fn filter_gt_u32(tbl: const Table&, cm: const ChunkMeta&, thresh: u32) -> S
     return m;
 }
 
+// CP-200 (`S3a`): Direct branchless AVX2 value-compacting filter (`cmpgt_u32x8 + permd + COMPACT_LUT_8`, `0` `pextq`).
+fn filter_gt_compact_u32(tbl: const Table&, cm: const ChunkMeta&, thresh: u32, out_vals: u32[>..]&) -> i64 {
+    if !zone_may_match_gt(cm.zone, thresh) || cm.len <= 0 { return 0; }
+    if cm.has_null && cm.valid_off >= 0 {
+        let base = out_vals.len;
+        let vals = tbl.u32s[cm.off..cm.off + cm.len];
+        for i in 0..cm.len {
+            let vw = tbl.valid_words[cm.valid_off + (i >> 6)];
+            let is_valid = ((vw >> ((i & 63) as! u64)) & 1) != 0;
+            if is_valid && vals[i] > thresh { out_vals.push(vals[i]); }
+        }
+        return out_vals.len - base;
+    }
+    return vsimd::filter_gt_compact_u32(tbl.u32s[cm.off..cm.off + cm.len], thresh, out_vals);
+}
+
 simd fn filter_eq_u32(tbl: const Table&, cm: const ChunkMeta&, target: u32) -> SelMask {
     var m = SelMask { len: cm.len, words: [0; 32] };
     if !zone_may_match_eq(cm.zone, target) { return m; }

@@ -804,6 +804,34 @@ pure fn triage_bottleneck(b: Bench, peak_mem_gbs: f64 = 30.0) -> BottleneckClass
     return BottleneckClass.Compute;
 }
 
+// CP-199: Calibrates peak memory bandwidth (GB/s) from `.gfork/local/metal_profile.json`
+// (`allcore_dram_gbps` > `hw_stream_gbps` > fallback `default_gbs`), zero `stdlib -> packages` imports!
+fn calibrated_peak_mem_gbs(default_gbs: f64 = 30.0) -> f64 {
+    var buf: u8[>..] = [];
+    if !read_file(".gfork/local/metal_profile.json", buf) || buf.len == 0 { return default_gbs; }
+    let keys: (const u8[:])[3] = ["\"allcore_dram_gbps\":", "\"hw_stream_gbps\":", "\"nt_copy_gbps\":"];
+    for key in keys {
+        let p = find_bytes(buf[..], key);
+        if p < 0 { continue; }
+        var i = p + key.len;
+        while i < buf.len && (buf[i] == ' ' || buf[i] == '\t') { i += 1; }
+        var e = i;
+        while e < buf.len && ((buf[e] >= '0' && buf[e] <= '9') || buf[e] == '.' || buf[e] == 'e' || buf[e] == 'E' || buf[e] == '+' || buf[e] == '-') {
+            if (buf[e] == '+' || buf[e] == '-') && e > i && buf[e - 1] != 'e' && buf[e - 1] != 'E' { break; }
+            e += 1;
+        }
+        if e > i {
+            let v, ok = parse_flt(buf[i..e]);
+            if ok && v > 1.0 && v < 10000.0 { return v; }
+        }
+    }
+    return default_gbs;
+}
+
+fn triage_bottleneck_calibrated(b: Bench, default_gbs: f64 = 30.0) -> BottleneckClass {
+    return triage_bottleneck(b, calibrated_peak_mem_gbs(default_gbs));
+}
+
 struct UslFit {
     alpha:      f64  = 0.0, // Contention / serialization fraction
     beta:       f64  = 0.0, // Coherency / crosstalk quadratic drag (>0 => retrograde!)

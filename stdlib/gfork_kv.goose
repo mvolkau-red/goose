@@ -365,6 +365,9 @@ fn kv_find_slot(kv: const GforkKV&, key: const u8[:], h: u64) -> i64 {
     let vemp = vsimd::splat_u8x16(SWISS_EMPTY);
     var pos = (h as! i64) & mask;
     var probed: i64 = 0;
+    let h_lo = h as! u32;
+    let klen = key.len;
+    let hot_n = kv.hot_meta.len;
     while probed < cap {
         let g = vsimd::load_u8x16(kv.tab_ctrl[..], pos);
         var m = vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vh2)) as u64;
@@ -373,8 +376,21 @@ fn kv_find_slot(kv: const GforkKV&, key: const u8[:], h: u64) -> i64 {
             m &= m - 1;
             let sl = (pos + bit) & mask;
             let ei = kv.tab_ent[sl];
-            if ei >= 0 && kv.ents[ei].hash == h && entry_key(kv, ei) == key {
-                return sl;
+            if ei >= 0 {
+                // CP-200 (`S5c`): 24 B `KvHotMeta` filter-first probe (avoids touching 104 B `KvEntry` on misses!).
+                if ei < hot_n {
+                    let hm = kv.hot_meta[ei];
+                    if (hm.flags & HOT_FL_BIG) == 0 {
+                        if hm.hash_lo == h_lo && hm.key_len == klen {
+                            let ko: i64 = hm.key_off;
+                            if kv.arena[ko..ko + klen] == key { return sl; }
+                        }
+                        continue;
+                    }
+                }
+                if kv.ents[ei].hash == h && entry_key(kv, ei) == key {
+                    return sl;
+                }
             }
         }
         if vsimd::movemask_u8x16(vsimd::cmpeq_u8x16(g, vemp)) != 0 {
@@ -1632,7 +1648,7 @@ fn kv_mget_indices(kv: const GforkKV&, keys_buf: const u8[:], key_offs: const i6
     let tab_ent = kv.tab_ent[..];
     let arena = kv.arena[..];
     let vemp = vsimd::splat_u8x16(SWISS_EMPTY);
-    ilp::interleave_coros<KvMgetCoro>(n, 8) { qi, is_init, c, keep =>
+    ilp::interleave_coros<KvMgetCoro>(n, 16) { qi, is_init, c, keep =>
         if is_init {
             let k = keys_buf[key_offs[qi]..key_offs[qi] + key_lens[qi]];
             let h = kv_hash64(k);

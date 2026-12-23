@@ -2314,7 +2314,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     continue;
                 }
                 ctx.rbuf.clear();
-                take_rem(sidx);
+                if slots[sidx].rem_idx >= 0 { take_rem(sidx); }
                 let _ = io_ring::consume_into(lease, ctx.rbuf);
                 if !slots[sidx].seen_data && ctx.rbuf.len >= 4 {
                     slots[sidx].seen_data = true;

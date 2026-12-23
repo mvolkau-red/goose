@@ -317,6 +317,7 @@ fn main() {
     let av = args();
     var target: u8[>..] = [];
     var prof_path: u8[>..] = [];
+    var profile_cmd: u8[>..] = [];
     var asm_fns_cli: (const u8[:])[>..] = [];
     var as_json = false;
     var use_asm = false;
@@ -328,7 +329,7 @@ fn main() {
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" {
-            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|--json] [--profile=<jsonl>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
+            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
             return;
         }
         if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
@@ -337,6 +338,7 @@ fn main() {
         if a == "--verify-gates" { verify_gates = true; i += 1; continue; }
         if a == "--fail-on-vec-missed" { verify_gates = true; fail_vec = true; i += 1; continue; }
         if starts_with(a, "--asm-fn=") { use_asm = true; asm_fns_cli.push(a[9..]); i += 1; continue; }
+        if starts_with(a, "--profile-cmd=") { profile_cmd.clear(); profile_cmd.append(a[14..]); i += 1; continue; }
         if starts_with(a, "--profile=") { prof_path.clear(); prof_path.append(a[10..]); i += 1; continue; }
         if a == "--profile" {
             if i + 1 >= av.len { eprint("sympathy: --profile requires a file path"); exit(2); }
@@ -438,12 +440,90 @@ fn main() {
 
     var n_hot_warns: i64 = 0;
     var n_split64_warns: i64 = 0;
+    for s in structs {
+        if s.is_hot && s.alloc_bytes > max_hot { n_hot_warns += 1; }
+        if s.is_hot && s.split64_hits > 0 { n_split64_warns += s.split64_hits; }
+    }
     var n_dsb_warns: i64 = 0;
     var n_jcc_cliffs: i64 = 0;
+    var max_stack_ratio: f64 = 0.0;
+    var max_dep_pct: f64 = 0.0;
+    var max_code_bytes: i64 = 0;
     for ar in asm_results {
         if !ar.dsb_safe { n_dsb_warns += 1; }
         n_jcc_cliffs += ar.jcc_32b_cliffs;
+        if ar.stack_ratio > max_stack_ratio { max_stack_ratio = ar.stack_ratio; }
+        if ar.dep_cycles_pct > max_dep_pct { max_dep_pct = ar.dep_cycles_pct; }
+        if ar.code_bytes > max_code_bytes { max_code_bytes = ar.code_bytes; }
     }
+
+    // CP-199: Optional `--profile-cmd` empirical runtime probe + universal W1..W10 waste classifier (`gfork.utilization.v1`).
+    var prof_wall_ms: f64 = 0.0;
+    var prof_rc: i64 = 0;
+    var prof_ran = false;
+    var prof_ipc: f64 = 0.0;
+    var prof_brmiss_pct: f64 = 0.0;
+    if profile_cmd.len > 0 {
+        var cmd_parts: (const u8[:])[>..] = [];
+        each_split(profile_cmd[..], ' ') { tok =>
+            if tok.len > 0 { cmd_parts.push(tok); }
+        };
+        if cmd_parts.len > 0 {
+            var pout: u8[>..] = [];
+            var perr: u8[>..] = [];
+            var t0 = clock();
+            if TARGET_OS == "linux" {
+                var pav: (const u8[:])[>..] = ["perf", "stat", "-x,", "-e", "cycles,instructions,branch-misses,branches"];
+                for cp in cmd_parts { pav.push(cp); }
+                prof_rc = run_cmd(pav[..], pout, perr);
+                let perf_missing = prof_rc == 127 || prof_rc < 0 ||
+                                   find_bytes(perr[..], "perf_event_paranoid") >= 0 ||
+                                   find_bytes(perr[..], "not found") >= 0;
+                if perf_missing {
+                    // Fallback directly to command only when `perf` itself is unavailable or denied.
+                    t0 = clock();
+                    prof_rc = run_cmd(cmd_parts[..], pout, perr);
+                } else {
+                    var cyc_v: f64 = 0.0;
+                    var ins_v: f64 = 0.0;
+                    var br_v: f64 = 0.0;
+                    var brm_v: f64 = 0.0;
+                    each_split(perr[..], '\n') { pln =>
+                        let c1 = find_byte(pln, ',');
+                        if c1 > 0 {
+                            let val, okv = parse_flt(pln[..c1]);
+                            if okv {
+                                if find_bytes(pln, ",cycles") >= 0 { cyc_v = val; }
+                                else if find_bytes(pln, ",instructions") >= 0 { ins_v = val; }
+                                else if find_bytes(pln, ",branch-misses") >= 0 { brm_v = val; }
+                                else if find_bytes(pln, ",branches") >= 0 { br_v = val; }
+                            }
+                        }
+                    };
+                    if cyc_v > 0.0 && ins_v > 0.0 { prof_ipc = ins_v / cyc_v; }
+                    if br_v > 0.0 && brm_v >= 0.0 { prof_brmiss_pct = (brm_v * 100.0) / br_v; }
+                }
+            } else {
+                prof_rc = run_cmd(cmd_parts[..], pout, perr);
+            }
+            prof_wall_ms = (clock() - t0) * 1000.0;
+            prof_ran = true;
+        }
+    }
+
+    // Classify W1..W10 universal waste bitmask (bit0=W1..bit9=W10).
+    let nofile_v, ok_nf = parse_json_i64(metal_buf[..], "\"rlimit_nofile\":");
+    var waste_mask: u32 = 0;
+    if n_dsb_warns > 0 || max_code_bytes > 16384 || n_jcc_cliffs > 0 { waste_mask |= 1; }      // W1 Frontend/DSB/iTLB
+    if prof_brmiss_pct > 2.0 { waste_mask |= 2; }                                               // W2 Bad Speculation
+    if max_dep_pct > 45.0 { waste_mask |= 4; }                                                  // W3 Dep-Chain ILP
+    if simd_not_lowered > 0 { waste_mask |= 8; }                                                // W4 Scalar-in-Hot-Loop SIMD
+    if !gates_ok { waste_mask |= 16; }                                                          // W5 Kept-Trap/BCE
+    if stlb_cliff_cyc > 20.0 { waste_mask |= 32; }                                              // W6 dTLB/STLB & LLC
+    if n_split64_warns > 0 || stlf_hits > 0 { waste_mask |= 64; }                               // W7 DRAM/Layout/STLF
+    if max_stack_ratio > 0.15 { waste_mask |= 128; }                                            // W8 Alloc/Page-Fault/Spill
+    if ok_nf && nofile_v > 0 && nofile_v <= 1024 { waste_mask |= 256; }                         // W9 Syscall/Nofile/SQLite
+    if prof_ran && prof_ipc > 0.0 && prof_ipc < 0.7 { waste_mask |= 512; }                      // W10 Idle vCPU / Low-IPC stall
 
     var out: u8[>..] = [];
     if as_json {
@@ -455,8 +535,6 @@ fn main() {
         for si in 0..structs.len {
             let s = structs[si];
             let warn = s.is_hot && s.alloc_bytes > max_hot;
-            if warn { n_hot_warns += 1; }
-            if s.is_hot && s.split64_hits > 0 { n_split64_warns += s.split64_hits; }
             if si > 0 { out.push(','); }
             out.append("{\"name\":");
             json::format_string(out, names[s.name_off..s.name_off + s.name_len]);
@@ -531,6 +609,11 @@ fn main() {
                ",\"simd_lowered\":", simd_lowered,
                ",\"simd_not_lowered\":", simd_not_lowered,
                ",\"simd_lane_calls\":", simd_lane_calls,
+               ",\"utilization_schema\":\"gfork.utilization.v1\"",
+               ",\"waste_mask\":", waste_mask,
+               ",\"profile_cmd_ran\":", if prof_ran { "true" } else { "false" },
+               ",\"profile_wall_ms\":", prof_wall_ms,
+               ",\"profile_ipc\":", prof_ipc,
                ",\"asm_gates_ok\":", if gates_ok { "true" } else { "false" });
         if verify_gates && gates_json_valid {
             out.append(",\"asm_gates\":");
@@ -541,8 +624,6 @@ fn main() {
         format(out, "sympathy audit: ", target[..], " (slab_reflection=", refl_ok, " structs=", structs.len, ")\n");
         for s in structs {
             let warn = s.is_hot && s.alloc_bytes > max_hot;
-            if warn { n_hot_warns += 1; }
-            if s.is_hot && s.split64_hits > 0 { n_split64_warns += s.split64_hits; }
             format(out, "  ", if s.is_hot && s.split64_hits > 0 { "[WARN 64B SPLIT-LOAD] " } else if warn { "[WARN >64B HOT] " } else { "[OK] " },
                    names[s.name_off..s.name_off + s.name_len], ": allocated_bytes=", s.alloc_bytes,
                    " pad=", s.pad_bytes, " split64=", s.split64_hits, " fields=", s.n_fields, "\n");

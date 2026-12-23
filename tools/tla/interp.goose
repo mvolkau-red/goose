@@ -34,16 +34,27 @@ var il_labels: u8[>..] = [];
 const MAX_EVAL_DEPTH: i64 = 1024;
 var eval_depth: i64 = 0;
 
-struct EnvE { name: i64, val: i64, up: i64 }
+struct EnvE { name: i64, val: i64, up: i64, run: i64 = 0 }
 var envs: EnvE[>..<] = [];
 
+// CP-199: Flat-frame O(1) lexical env indexing (`run` tracks contiguous stack suffix depth).
 fn bind(name: i64, val: i64, up: i64) -> i64 {
-    envs.push(EnvE { name: name, val: val, up: up });
-    return envs.len - 1;
+    let idx = envs.len;
+    let r = if up == idx - 1 && up >= 0 { envs[up].run + 1 } else { 0 };
+    envs.push(EnvE { name: name, val: val, up: up, run: r });
+    return idx;
 }
 fn lookup(hops: i64, env: i64) -> i64 {
-    var e = env;
-    for i in 0..hops { e = envs[e].up; }
+    let r0 = envs[env].run;
+    if hops <= r0 { return envs[env - hops].val; }
+    var e = envs[env - r0].up;
+    var rem = hops - r0 - 1;
+    while rem > 0 {
+        let r = envs[e].run;
+        if rem <= r { return envs[e - rem].val; }
+        e = envs[e - r].up;
+        rem -= r + 1;
+    }
     return envs[e].val;
 }
 

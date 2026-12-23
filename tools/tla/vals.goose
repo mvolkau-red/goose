@@ -2,6 +2,7 @@
 // every value is hash-consed into one table and is a u32 id, plus search state & runtime helpers.
 import std;
 import comptime;
+import vsimd;
 
 // The state the engine searches and the code that expands it reads and writes: nv slots, each a number.
 var nv: i64 = 0;
@@ -49,9 +50,9 @@ var words: u32[>..<] = [];
 var sbytes: u8[>..<] = [];
 // Hash-tagged open addressing: `(h & 0xFFFFFFFF00000000) | (id + 1)`, 0 = empty (eliminates `vh` cache misses on collisions!).
 var vtab: u64[>..<] = [];
-const SMALL_INT_MIN: i64 = -64;
-const SMALL_INT_LEN: i64 = 1088; // [-64..1023] O(1) LUT
-var small_int_lut: i64[1088] = [-1; 1088];
+const SMALL_INT_MIN: i64 = -1024;
+const SMALL_INT_LEN: i64 = 66560; // CP-199: [-1024..65535] O(1) small-int LUT
+var small_int_lut: i64[66560] = [-1; 66560];
 var tmp: i64[>..<] = [];       // scratch for building payloads (balanced use)
 
 fn vk(v: i64) -> i64 { vh[v].k }
@@ -206,13 +207,21 @@ fn mk_fun(mark: i64) -> i64 {
     return intern(V_FUN, off, cnt);
 }
 
-// Stage 44A (`CP-124`) + 48A (`CP-167`): Branchless `select()` binary search with Z3/BCE contracts.
+// Stage 44A (`CP-124`) + 48A (`CP-167`) + 50C (`CP-200` S5a1):
+// `n <= 8` AVX2 `cmpeq_u32x8 + movemask + ctz` (`6.18x`!), else branchless `select()` binary search.
 fn set_pos(s: i64, x: i64) -> i64
     ensures result >= -1
 {
     let n = vlen(s);
     if n == 0 { return -1; }
     let off = vh[s].off;
+    if n <= 8 && off + 8 <= words.len && x >= 0 && x <= 4294967295 {
+        let v = vsimd::load_u32x8(words[..], off);
+        let vx = vsimd::splat_u32x8(x as! u32);
+        let valid_mask: u32 = ((1 as u32) << (n as! u32)) - 1;
+        let m = vsimd::movemask_u32x8(vsimd::cmpeq_u32x8(v, vx)) & valid_mask;
+        return if m != 0 { ctz(m as u64) } else { -1 };
+    }
     var lo: i64 = 0;
     var hi = n;
     while lo < hi {

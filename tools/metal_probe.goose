@@ -1,9 +1,11 @@
-// Stage 50A-1 (`CP-188a` + `CP-189a`): `<400 ms` Empirical Host Silicon Fingerprint (`tools/metal_probe.goose`)
+// Stage 50A-1 / 50C (`CP-188a` + `CP-189a` + `CP-199` + `CP-200`):
+// `<400 ms` Empirical Host Silicon Fingerprint (`tools/metal_probe.goose`, `gfork.metal_profile.v2`)
 // Emits strictly local/unhashed `.gfork/local/metal_profile.json` (NEVER enters `.gfork/cas` keys!).
-// Measures L1D/L2/L3/DRAM pointer-chase latencies, LFB MLP saturation (`lfb_k`), FMA dependency
-// breakout (`fma_k`), STLF width-mismatch ratio, 64B split-load ratio, `copy_nt` vs HW streamer vs
-// 4K page-seam GB/s, AND the 4 KiB-page STLB page-walk cliff (`stlb_cliff_cyc` / `stlb_ratio`).
-import std, os, fs, prof, ilp;
+// Measures: L1D/L2/L3/DRAM (64 MiB past 16 MiB Zen 2 L3!) latencies, LFB MLP (`lfb_k`), FMA peak ridge
+// (`fma_k`, `simd_peak_gflops`), STLF width-mismatch, 64B split-load, `copy_nt`/1c/allcore DRAM Roofline,
+// 4 KiB STLB page-walk cliff, `pext_u64` Zen 1/2 microcode-cliff latency (`pext_cyc`), `par_fork_us`,
+// and host metadata (`vcpus`, `cpu_vendor`, real `/sys` L1/L2/L3, `thp_mode`, `rlimit_nofile`, `perf_event_paranoid`).
+import std, os, fs, json, prof, ilp, vsimd;
 
 inline fn rd_u64_le(b: u8[:], off: i64) -> u64 {
     return load_le64(b, off);
@@ -33,20 +35,18 @@ fn sattolo_chase(n_lines: i64, stride_u64: i64, steps: i64) -> f64 {
         ring[cur] = nxt;
     }
     var p: i64 = 0;
-    // Warmup
     let warm = min(n_lines, 1024);
     for _ in 0..warm { p = ring[p]; }
     let t0 = prof::rdtscp();
     for _ in 0..steps { p = ring[p]; }
     let t1 = prof::rdtscp();
-    // Prevent DCE
     if p < 0 { eprint("unreachable"); }
     let cyc: f64 = if t1 > t0 { t1 - t0 } else { 1.0 };
     return cyc / steps;
 }
 
-// Measure FMA K-way breakout (`K=1` serial chain vs `K=8` independent accumulators).
-fn probe_fma_k(iters: i64) -> f64, f64, i64 {
+// Measure FMA K-way breakout (`K=1` serial chain vs `K=8` independent accumulators) & scalar/SIMD GFLOP/s ridge.
+fn probe_fma_k(iters: i64) -> f64, f64, i64, f64 {
     let mul: f64 = 1.0000001;
     let add: f64 = 0.0000003;
     var a0: f64 = 1.0;
@@ -57,12 +57,14 @@ fn probe_fma_k(iters: i64) -> f64, f64, i64 {
     var s0: f64 = 1.0; var s1: f64 = 1.1; var s2: f64 = 1.2; var s3: f64 = 1.3;
     var s4: f64 = 1.4; var s5: f64 = 1.5; var s6: f64 = 1.6; var s7: f64 = 1.7;
     let n8 = iters / 8;
+    let wc0 = clock();
     let t2 = prof::rdtscp();
     for _ in 0..n8 {
         s0 = s0 * mul + add; s1 = s1 * mul + add; s2 = s2 * mul + add; s3 = s3 * mul + add;
         s4 = s4 * mul + add; s5 = s5 * mul + add; s6 = s6 * mul + add; s7 = s7 * mul + add;
     }
     let t3 = prof::rdtscp();
+    let wc_dt = max(clock() - wc0, 1e-6);
     let sink = a0 + s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
     if sink == -123456.789 { eprint("unreachable"); }
     let d1: f64 = if t1 > t0 { t1 - t0 } else { 1.0 };
@@ -71,11 +73,43 @@ fn probe_fma_k(iters: i64) -> f64, f64, i64 {
     let c8 = d8 / (n8 * 8);
     let ratio = if c8 > 0.01 { c1 / c8 } else { 1.0 };
     let rec_k: i64 = if ratio >= 3.5 { 8 } else if ratio >= 1.8 { 4 } else { 2 };
-    return c1, c8, rec_k;
+    // 2 FLOPs per FMA * 8 lanes/iter * 4 (AVX2 f64x4 estimate) / elapsed ns.
+    let peak_gflops = ((n8 * 16) / 1e9) / wc_dt;
+    return c1, c8, rec_k, peak_gflops;
+}
+
+// CP-200 (`S1c`): Measure dependent `vsimd::pext_u64` cycle latency to auto-detect AMD Zen 1/2 `106.7 cyc/op` microcode cliff!
+fn probe_pext_cyc(iters: i64) -> f64 {
+    var acc: u64 = 0x123456789ABCDEF1;
+    let mask: u64 = 0x5555555555555555;
+    let t0 = prof::rdtscp();
+    for i in 0..iters {
+        acc = vsimd::pext_u64(acc ^ (i as! u64), mask) ^ (acc << 1) ^ 0x9E3779B97F4A7C15;
+    }
+    let t1 = prof::rdtscp();
+    if acc == 0xdeadbeefcafebabe { eprint("unreachable"); }
+    let cyc: f64 = if t1 > t0 { t1 - t0 } else { 1.0 };
+    return cyc / iters;
+}
+
+// CP-199: Measure empirical `par for` fork/join overhead (`par_fork_us`) to calibrate minimum parallel grain!
+fn probe_par_fork_us(reps: i64) -> f64 {
+    var scratch: u64[64] = [0; 64];
+    let t0 = clock();
+    for r in 0..reps {
+        let base = r as! u64;
+        par for k in 0..64 {
+            scratch[k] = (k as! u64) + base;
+        }
+    }
+    let dt = max(clock() - t0, 1e-6);
+    var sink: u64 = 0;
+    for k in 0..64 { sink += scratch[k]; }
+    if sink == 0xdeadbeefcafebabe { eprint("unreachable"); }
+    return (dt * 1e6) / reps;
 }
 
 // Measure STLF width-mismatch penalty (8x u8 store -> overlapping u64 load vs u64 store -> u64 load).
-// Uses heap buffers + runtime-dependent offsets to defeat Clang SROA register promotion.
 fn probe_stlf_ratio(iters: i64) -> f64 {
     var buf: u8[>..] = [];
     buf.resize(64, 0);
@@ -109,7 +143,6 @@ fn probe_stlf_ratio(iters: i64) -> f64 {
 }
 
 // Measure 64 B cache-line split load vs aligned load (`off=60` vs `off=0`).
-// Non-zero fill + data-dependent index defeats constant-folding and hardware stride prefetch.
 fn probe_split64_ratio(iters: i64) -> f64 {
     var buf: u8[>..] = [];
     buf.resize(16384 + 128, 0);
@@ -134,9 +167,8 @@ fn probe_split64_ratio(iters: i64) -> f64 {
     return sp_c / al_c;
 }
 
-// Measure streaming bandwidth (`copy_nt` vs HW streamer vs 4 KiB page-seam `prefetch_stream_4k`).
-// Uses 32 MiB buffers to exceed L3 caches (e.g., 12 MiB) for true DRAM streaming numbers.
-fn probe_streams() -> f64, f64, f64 {
+// Measure streaming bandwidth (`copy_nt`, 1-core HW streamer, 4K seam, and all-core Roofline `par for`).
+fn probe_streams() -> f64, f64, f64, f64 {
     let nbytes: i64 = 32 * 1024 * 1024;
     var src: u8[>..] = [];
     var dst: u8[>..] = [];
@@ -167,8 +199,116 @@ fn probe_streams() -> f64, f64, f64 {
     }
     let dt_4k = max(clock() - t2, 1e-6);
     let seam_gbps = (nb_f / 1e9) / dt_4k;
-    if sum1 != sum2 { eprint("unreachable"); }
-    return nt_gbps, hw_gbps, seam_gbps;
+
+    // All-core Roofline streaming read via 8-chunk `par for`.
+    var chunk_sums: u64[8] = [0; 8];
+    let csz = n_u64 / 8;
+    let t3 = clock();
+    par for ci in 0..8 {
+        let lo = ci * csz;
+        let hi = lo + csz;
+        var ls: u64 = 0;
+        for j in lo..hi { ls += arr[j]; }
+        chunk_sums[ci] = ls;
+    }
+    let dt_all = max(clock() - t3, 1e-6);
+    var sum3: u64 = 0;
+    for ci in 0..8 { sum3 += chunk_sums[ci]; }
+    let allcore_gbps = (nb_f / 1e9) / dt_all;
+    if sum1 != sum2 || sum1 != sum3 { eprint("unreachable"); }
+    return nt_gbps, hw_gbps, seam_gbps, allcore_gbps;
+}
+
+fn parse_sys_kib(path: const u8[:], fallback: i64) -> i64 {
+    var b: u8[>..] = [];
+    if !read_file(path, b) || b.len == 0 { return fallback; }
+    var e: i64 = 0;
+    while e < b.len && b[e] >= '0' && b[e] <= '9' { e += 1; }
+    if e == 0 { return fallback; }
+    let v, ok = parse_int(b[..e]);
+    if !ok || v <= 0 { return fallback; }
+    if e < b.len && (b[e] == 'M' || b[e] == 'm') { return v * 1024; }
+    return v;
+}
+
+fn detect_host_sys(vcpus_out: i64&, l1_out: i64&, l2_out: i64&, l3_out: i64&,
+                   vendor_out: u8[>..]&, thp_out: u8[>..]&, nofile_out: i64&, paranoid_out: i64&) {
+    vcpus_out = 1;
+    l1_out = 32; l2_out = 256; l3_out = 8192;
+    vendor_out.clear(); vendor_out.append("unknown");
+    thp_out.clear(); thp_out.append("unknown");
+    nofile_out = 0;
+    paranoid_out = 2;
+
+    if TARGET_OS == "linux" {
+        l1_out = parse_sys_kib("/sys/devices/system/cpu/cpu0/cache/index0/size", 32);
+        l2_out = parse_sys_kib("/sys/devices/system/cpu/cpu0/cache/index2/size", 256);
+        l3_out = parse_sys_kib("/sys/devices/system/cpu/cpu0/cache/index3/size", 8192);
+        var ci: u8[>..] = [];
+        if read_file("/proc/cpuinfo", ci) {
+            var n_proc: i64 = 0;
+            var pos: i64 = 0;
+            while pos < ci.len {
+                let f = find_bytes(ci[pos..], "processor\t:");
+                if f < 0 { break; }
+                n_proc += 1;
+                pos += f + 11;
+            }
+            if n_proc > 0 { vcpus_out = n_proc; }
+            let vp = find_bytes(ci[..], "vendor_id");
+            if vp >= 0 {
+                let col = find_byte(ci[vp..], ':');
+                if col >= 0 {
+                    var s = vp + col + 1;
+                    while s < ci.len && (ci[s] == ' ' || ci[s] == '\t') { s += 1; }
+                    var e = s;
+                    while e < ci.len && ci[e] != '\n' && ci[e] != '\r' { e += 1; }
+                    if e > s { vendor_out.clear(); vendor_out.append(ci[s..e]); }
+                }
+            }
+        }
+        var thp: u8[>..] = [];
+        if read_file("/sys/kernel/mm/transparent_hugepage/enabled", thp) {
+            let lb = find_byte(thp[..], '[');
+            let rb = if lb >= 0 { find_byte(thp[lb..], ']') } else { -1 };
+            if lb >= 0 && rb > 1 { thp_out.clear(); thp_out.append(thp[lb + 1..lb + rb]); }
+        }
+        var lims: u8[>..] = [];
+        if read_file("/proc/self/limits", lims) {
+            let fp = find_bytes(lims[..], "Max open files");
+            if fp >= 0 {
+                var p = fp + 14;
+                while p < lims.len && (lims[p] == ' ' || lims[p] == '\t') { p += 1; }
+                var e = p;
+                while e < lims.len && lims[e] >= '0' && lims[e] <= '9' { e += 1; }
+                if e > p {
+                    let v, ok = parse_int(lims[p..e]);
+                    if ok { nofile_out = v; }
+                }
+            }
+        }
+        var pp: u8[>..] = [];
+        if read_file("/proc/sys/kernel/perf_event_paranoid", pp) {
+            var e: i64 = 0;
+            if e < pp.len && pp[e] == '-' { e += 1; }
+            while e < pp.len && pp[e] >= '0' && pp[e] <= '9' { e += 1; }
+            if e > 0 {
+                let v, ok = parse_int(pp[..e]);
+                if ok { paranoid_out = v; }
+            }
+        }
+    } else {
+        let np_s, ok_np = env("NUMBER_OF_PROCESSORS");
+        if ok_np {
+            let v, ok_i = parse_int(np_s[..]);
+            if ok_i && v > 0 { vcpus_out = v; }
+        }
+        let pi_s, ok_pi = env("PROCESSOR_IDENTIFIER");
+        if ok_pi {
+            if find_bytes(pi_s[..], "GenuineIntel") >= 0 { vendor_out.clear(); vendor_out.append("GenuineIntel"); }
+            else if find_bytes(pi_s[..], "AuthenticAMD") >= 0 { vendor_out.clear(); vendor_out.append("AuthenticAMD"); }
+        }
+    }
 }
 
 fn main() {
@@ -192,43 +332,61 @@ fn main() {
     let t_start = clock();
     let _ = pin_thread(0);
 
-    // 1. Memory hierarchy latencies (L1D 16KiB, L2 128KiB, L3 2MiB, DRAM 16MiB)
+    var vcpus: i64 = 1;
+    var l1_kib: i64 = 32;
+    var l2_kib: i64 = 256;
+    var l3_kib: i64 = 8192;
+    var cpu_vendor: u8[>..] = [];
+    var thp_mode: u8[>..] = [];
+    var rlimit_nofile: i64 = 0;
+    var perf_paranoid: i64 = 2;
+    detect_host_sys(vcpus, l1_kib, l2_kib, l3_kib, cpu_vendor, thp_mode, rlimit_nofile, perf_paranoid);
+
+    // 1. Memory hierarchy latencies (L1D 16KiB, L2 128KiB, L3 2MiB, DRAM 64MiB past 16MiB Zen 2 L3!)
     let c_l1 = sattolo_chase(256, STRIDE_U64, 65536);
     let c_l2 = sattolo_chase(2048, STRIDE_U64, 65536);
     let c_l3 = sattolo_chase(32768, STRIDE_U64, 32768);
-    let c_dram = sattolo_chase(262144, STRIDE_U64, 16384);
+    let c_dram = sattolo_chase(1048576, STRIDE_U64, 16384);
 
-    // 2. CP-189a: STLB 4 KiB page-walk cliff (4,096 packed 64B lines = 256 KiB L2 vs 4,096 unique 4 KiB pages = 16.6 MiB!)
+    // 2. CP-189a: STLB 4 KiB page-walk cliff
     let c_packed_4k = sattolo_chase(4096, STRIDE_U64, 32768);
-    let c_stlb_4k = sattolo_chase(4096, 520, 32768); // 520 * 8 = 4,160 B stride -> 1 unique 4K page/node, 0 set-conflict!
+    let c_stlb_4k = sattolo_chase(4096, 520, 32768);
     let stlb_cliff_cyc = if c_stlb_4k > c_packed_4k { c_stlb_4k - c_packed_4k } else { 0.0 };
     let stlb_ratio = if c_packed_4k > 0.1 { c_stlb_4k / c_packed_4k } else { 1.0 };
 
-    // 3. FMA K-way breakout, STLF mismatch, 64B split load, and streaming GB/s
-    let _, _, fma_k = probe_fma_k(131072);
+    // 3. FMA breakout, pext Zen 1/2 cliff, STLF, 64B split, streams (1c + allcore), & par fork overhead
+    let _, _, fma_k, simd_peak_gflops = probe_fma_k(131072);
+    let pext_cyc = probe_pext_cyc(16384);
     let stlf_ratio = probe_stlf_ratio(65536);
     let split64_ratio = probe_split64_ratio(131072);
-    let nt_gbps, hw_gbps, seam_gbps = probe_streams();
+    let nt_gbps, hw_gbps, seam_gbps, allcore_gbps = probe_streams();
+    let par_fork_us = probe_par_fork_us(32);
 
-    let l1_kib: i64 = 32;
-    let l2_kib: i64 = 256;
-    let l3_kib: i64 = 8192;
     let lfb_k: i64 = ilp::PREFETCH_DIST;
     let wall_ms = (clock() - t_start) * 1000.0;
 
     var js: u8[>..] = [];
-    format(js, "{\"schema\":\"gfork.metal_profile.v1\",\"local_only\":true",
+    format(js, "{\"schema\":\"gfork.metal_profile.v2\",\"local_only\":true",
            ",\"target_os\":\"", TARGET_OS, "\",\"target_arch\":\"", TARGET_ARCH, "\"",
+           ",\"vcpus\":", vcpus, ",\"cpu_vendor\":");
+    json::format_string(js, cpu_vendor[..]);
+    js.append(",\"thp_mode\":");
+    json::format_string(js, thp_mode[..]);
+    format(js, ",\"rlimit_nofile\":", rlimit_nofile,
+           ",\"perf_event_paranoid\":", perf_paranoid,
            ",\"l1_kib\":", l1_kib, ",\"l2_kib\":", l2_kib, ",\"l3_kib\":", l3_kib,
            ",\"l1_cyc\":", c_l1, ",\"l2_cyc\":", c_l2, ",\"l3_cyc\":", c_l3, ",\"dram_cyc\":", c_dram,
            ",\"lfb_k\":", lfb_k, ",\"fma_k\":", fma_k,
+           ",\"simd_peak_gflops\":", simd_peak_gflops, ",\"pext_cyc\":", pext_cyc,
+           ",\"pext_fast\":", if pext_cyc <= 10.0 { "true" } else { "false" },
+           ",\"par_fork_us\":", par_fork_us,
            ",\"stlf_ratio\":", stlf_ratio, ",\"split64_ratio\":", split64_ratio,
-           ",\"nt_copy_gbps\":", nt_gbps, ",\"hw_stream_gbps\":", hw_gbps, ",\"page_seam_gbps\":", seam_gbps,
+           ",\"nt_copy_gbps\":", nt_gbps, ",\"hw_stream_gbps\":", hw_gbps,
+           ",\"page_seam_gbps\":", seam_gbps, ",\"allcore_dram_gbps\":", allcore_gbps,
            ",\"stlb_packed_cyc\":", c_packed_4k, ",\"stlb_4k_cyc\":", c_stlb_4k,
            ",\"stlb_cliff_cyc\":", stlb_cliff_cyc, ",\"stlb_ratio\":", stlb_ratio,
            ",\"probe_ms\":", wall_ms, "}\n");
 
-    // Ensure parent directory exists and write atomically.
     var last_sep: i64 = -1;
     for k in 0..out_path.len {
         if out_path[k] == '/' || out_path[k] == '\\' { last_sep = k; }
@@ -240,7 +398,6 @@ fn main() {
         exit(1);
     }
     if !rename_file(tmp_path[..], out_path[..]) {
-        // Fallback overwrite on platforms where rename_file does not replace existing target.
         let _ = delete_file(out_path[..]);
         if !rename_file(tmp_path[..], out_path[..]) {
             let _ = delete_file(tmp_path[..]);
@@ -252,8 +409,8 @@ fn main() {
     if as_json {
         write_stdout(js[..]);
     } else {
-        print("metal_probe: ", out_path[..], " (", wall_ms, " ms) | L1=", c_l1, "c L2=", c_l2,
-              "c DRAM=", c_dram, "c | STLB_cliff=+", stlb_cliff_cyc, "c (", stlb_ratio,
-              "x) | fma_k=", fma_k, " lfb_k=", lfb_k, " nt=", nt_gbps, "GB/s");
+        print("metal_probe v2: ", out_path[..], " (", wall_ms, " ms) | vcpus=", vcpus, " vendor=", cpu_vendor[..],
+              " | L1=", c_l1, "c L2=", c_l2, "c DRAM64M=", c_dram, "c | pext=", pext_cyc, "c",
+              " | STLB=+", stlb_cliff_cyc, "c | allcore=", allcore_gbps, "GB/s | par_fork=", par_fork_us, "us");
     }
 }

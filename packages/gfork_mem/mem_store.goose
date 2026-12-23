@@ -21,8 +21,9 @@ const MEM_FLAG_STALE_AST: u8 = 1 << 1; // semantic `ast_hash` edit invalidated t
 const MEM_FLAG_FSST_COMP: u8 = 1 << 2; // L1/L2 payload compressed with `FsstTable`
 const MEM_FLAG_PINNED:    u8 = 1 << 3; // pinned by `nap` (head/tail/essential)
 const MEM_FLAG_TLA_IND:   u8 = 1 << 4; // `CP-179` proved `tla_ind1` inductive sub-lemma
-const MEM_FLAG_TLA_BUG:   u8 = 1 << 5; // `CP-179` `tla_bug1` pre-BFS replay trace
-const MEM_FLAG_TLA_TYPE:  u8 = 1 << 6; // `CP-179` inferred `TypeOK`
+const MEM_FLAG_TLA_BUG:     u8 = 1 << 5; // `CP-179` `tla_bug1` pre-BFS replay trace
+const MEM_FLAG_TLA_TYPE:    u8 = 1 << 6; // `CP-179` inferred `TypeOK`
+const MEM_FLAG_PERF_LESSON: u8 = 1 << 7; // `CP-199` 3-Bar Anti-Overfit universal `perf_lesson1` rule
 
 // Monotonic OWASP ASI06 Trust Hierarchy (`UntrustedTool` can NEVER auto-promote to `wake`/`Essential`!).
 enum TrustTier {
@@ -684,6 +685,71 @@ fn mem_lookup_tla_learning(st: const MemStore&, caller_tenant: u32, kind_flag: u
         }
     }
     return out_ids.len;
+}
+
+// `CP-199` 3-Bar Anti-Overfit Generalization Gate for universal `perf_lesson1` rules (`MEM_FLAG_PERF_LESSON`).
+// A discovered optimization stays local (`SessionDraft`) and can ONLY promote to `TrustTier.VerifierProved`
+// universal `perf_lesson1` memory when ALL 3 mechanical bars pass:
+//   Bar 1: Structural-only predicate (`W1..W10` / `metal_profile` / AST/MCA — ZERO file/symbol path overfitting!)
+//   Bar 2: >=2 disjoint workload families (`cosine_sim256(vec_a, vec_b) < 0.70`), `SaviTest W >= 20.0` each,
+//          and `canary_max_reg_pct <= 3.0` (`0` canary regression!)
+//   Bar 3: `verify_claims` determinism (`fp_contract_off == true`, non-empty `core_blake3`, `0` wall-ms in CAS key).
+struct PerfLessonEvidence {
+    predicate_ok:       bool     = false,
+    savi_wealth_a:      f64      = 0.0,
+    savi_wealth_b:      f64      = 0.0,
+    canary_max_reg_pct: f64      = 100.0,
+    fp_contract_off:    bool     = false,
+    has_wall_ms_in_key: bool     = true,
+    has_core_blake3:    bool     = false,
+    vec_a:              f32[256] = [0.0; 256],
+    vec_b:              f32[256] = [0.0; 256],
+}
+
+pure fn perf_lesson_predicate_is_structural(pred: const u8[:]) -> bool {
+    if pred.len == 0 || pred.len > 512 { return false; }
+    if find_bytes(pred, ".goose") >= 0 || find_bytes(pred, "src/") >= 0 ||
+       find_bytes(pred, "tools/") >= 0 || find_bytes(pred, "packages/") >= 0 ||
+       find_bytes(pred, "stdlib/") >= 0 || find_bytes(pred, "test/") >= 0 ||
+       find_bytes(pred, "bench/") >= 0 || find_bytes(pred, "\\") >= 0 {
+        return false;
+    }
+    return true;
+}
+
+pure fn vec256_norm_sq_finite_pos(v: const f32[256]&) -> bool {
+    var s: f64 = 0.0;
+    for i in 0..256 {
+        let x: f64 = v[i];
+        if !is_finite(x) { return false; }
+        s += x * x;
+    }
+    return is_finite(s) && s > 1.0e-12;
+}
+
+fn mem_promote_perf_lesson(st: MemStore&, tenant_id: u32, predicate: const u8[:],
+                           rule_payload: const u8[:], ev: const PerfLessonEvidence&,
+                           ast_hash: u64, now_ms: u64) -> u32, bool {
+    let bar1 = ev.predicate_ok && perf_lesson_predicate_is_structural(predicate);
+    let vecs_ok = vec256_norm_sq_finite_pos(ev.vec_a) && vec256_norm_sq_finite_pos(ev.vec_b);
+    let sim_ab = if vecs_ok { code_features::cosine_sim256(ev.vec_a, ev.vec_b) } else { 1.0 };
+    let fin_ok = is_finite(sim_ab) && is_finite(ev.savi_wealth_a) &&
+                 is_finite(ev.savi_wealth_b) && is_finite(ev.canary_max_reg_pct);
+    let bar2 = vecs_ok && fin_ok && sim_ab < 0.70 && ev.savi_wealth_a >= 20.0 &&
+               ev.savi_wealth_b >= 20.0 && ev.canary_max_reg_pct >= 0.0 && ev.canary_max_reg_pct <= 3.0;
+    let bar3 = ev.fp_contract_off && !ev.has_wall_ms_in_key && ev.has_core_blake3;
+    if !bar1 || !bar2 || !bar3 {
+        st.rejected_trust += 1;
+        return 0, false;
+    }
+    var title: u8[>..] = [];
+    format(title, "perf_lesson1:", predicate);
+    let nid, ok = mem_put_node(st, tenant_id, TrustTier.VerifierProved,
+                               MEM_FLAG_PERF_LESSON | MEM_FLAG_ESSENTIAL,
+                               title[..], rule_payload, rule_payload,
+                               ast_hash, 0, now_ms, false);
+    if ok { blake3::hash_into(rule_payload, st.provs[nid].receipt_hash); }
+    return nid, ok;
 }
 
 // ---- Isolated Per-Agent Mutable Scratchpad (`kv_open_mem` + TTL + `AtomicSnap` rollback) ----
