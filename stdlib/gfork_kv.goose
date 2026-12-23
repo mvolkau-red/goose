@@ -221,8 +221,10 @@ root struct GforkKV {
     evictions:       i64                   = 0,
     ttl_heap_exp:    i64[>..]              = [],
     ttl_heap_ent:    i64[>..]              = [],
-    async_ops:       KvBatchOp[>..]           = [],
-    async_buf:       u8[>..]                  = [],
+    async_ops:               KvBatchOp[>..]           = [],
+    async_buf:               u8[>..]                  = [],
+    async_last_flush_ns:     i64                      = 0,       // CP-203: bounded flush timer for `AsyncWal`
+    async_flush_interval_ns: i64                      = 5000000, // 5 ms max durability window for `AsyncWal`
     cold_fuse_descs: bits::BinaryFuseDesc[>..] = [],
     cold_fuse_fp:    u8[>..]                  = [],
     cold_fuse_skips: i64                      = 0,
@@ -1076,6 +1078,24 @@ fn kv_flush_async_wal<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s:
     }
     kv.async_ops.clear();
     kv.async_buf.clear();
+    if kv.now_wall_ns > 0 { kv.async_last_flush_ns = kv.now_wall_ns; }
+    return true;
+}
+
+// CP-203: Bounded timer tick for `Durability.AsyncWal` — guarantees queued ops flush within
+// `async_flush_interval_ns` (default 5 ms) even under low write traffic!
+fn kv_tick_async_wal<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, now_ns: i64) -> bool {
+    if kv.cfg.durability != Durability.AsyncWal || kv.async_ops.len == 0 { return true; }
+    if kv.async_flush_interval_ns <= 0 { return kv_flush_async_wal(kv, core, dev, s); }
+    if kv.async_last_flush_ns == 0 {
+        kv.async_last_flush_ns = now_ns;
+        return true;
+    }
+    if now_ns - kv.async_last_flush_ns >= kv.async_flush_interval_ns {
+        let ok = kv_flush_async_wal(kv, core, dev, s);
+        if ok { kv.async_last_flush_ns = now_ns; }
+        return ok;
+    }
     return true;
 }
 
@@ -1214,9 +1234,13 @@ fn kv_put<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
         if key.len > 65535 || fbytes > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR {
             return 0, false;
         }
-        if kv.async_ops.len >= 32 {
+        let timer_due = kv.async_ops.len > 0 && kv.now_wall_ns > 0 &&
+                        kv.async_last_flush_ns > 0 && kv.async_flush_interval_ns > 0 &&
+                        (kv.now_wall_ns - kv.async_last_flush_ns) >= kv.async_flush_interval_ns;
+        if kv.async_ops.len >= 32 || timer_due {
             if !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
         }
+        if kv.async_ops.len == 0 && kv.now_wall_ns > 0 { kv.async_last_flush_ns = kv.now_wall_ns; }
         kv.global_lsn += 1;
         lsn = kv.global_lsn;
         let ako = kv.async_buf.len; kv.async_buf.append(key);
@@ -1367,9 +1391,13 @@ fn kv_del<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, 
         lsn = kv.global_lsn;
     } else if kv.cfg.durability == Durability.AsyncWal {
         if key.len > 65535 { return 0, false; }
-        if kv.async_ops.len >= 32 {
+        let timer_due = kv.async_ops.len > 0 && kv.now_wall_ns > 0 &&
+                        kv.async_last_flush_ns > 0 && kv.async_flush_interval_ns > 0 &&
+                        (kv.now_wall_ns - kv.async_last_flush_ns) >= kv.async_flush_interval_ns;
+        if kv.async_ops.len >= 32 || timer_due {
             if !kv_flush_async_wal(kv, core, dev, s) { return 0, false; }
         }
+        if kv.async_ops.len == 0 && kv.now_wall_ns > 0 { kv.async_last_flush_ns = kv.now_wall_ns; }
         kv.global_lsn += 1;
         lsn = kv.global_lsn;
         let ako = kv.async_buf.len; kv.async_buf.append(key);

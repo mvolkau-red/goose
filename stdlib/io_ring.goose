@@ -217,7 +217,17 @@ trusted fn submit_send_shared_close<T>(h: i64, slot: i64, gen: i64, sp: const Sh
 fn submit_close(h: i64, slot: i64, gen: i64) { http_io::ior_submit_close(h, slot, gen); }
 fn file_open(path: const u8[:], direct: bool = true, create: bool = true) -> i64 =
     http_io::ior_file_open(path, direct, create);
+// CP-203: Honest open returning `(fd, actual_direct)` so callers never assume `O_DIRECT` on buffered fallback!
+fn file_open_ex(path: const u8[:], direct: bool = true, create: bool = true) -> i64, bool {
+    let raw = http_io::ior_file_open_ex(path, direct, create);
+    if raw < 0 { return -1, false; }
+    let fd = raw & 0xFFFFFFFF;
+    let is_direct = (((raw as! u64) >> 48) & 1) != 0;
+    return fd, is_direct;
+}
 fn file_close(fd: i64) { http_io::ior_file_close(fd); }
+fn submit_now(h: i64) -> bool = http_io::ior_submit_now(h);
+fn register_file_fd(h: i64, fd: i64) -> bool = http_io::ior_register_file_fd(h, fd);
 fn dir_fsync(dir_path: const u8[:]) -> bool = http_io::ior_dir_fsync(dir_path);
 fn submit_file_read(h: i64, fd: i64, offset: i64, len: i64, tag: i64) -> bool =
     http_io::ior_submit_file_read(h, fd, offset, len, tag);

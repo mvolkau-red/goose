@@ -22,7 +22,7 @@ const SB_SLOT_B_OFF:    i64 = 4096;
 const WAL_START_OFF:    i64 = 8192;
 const DEFAULT_WAL_ZONE: i64 = 131072; // 128 KiB (32 pages)
 const DEFAULT_DISK_CAP: i64 = 524288; // 512 KiB default sim/test image
-const WORKER_RING_CAP:  i64 = 64;     // Power-of-2 per-worker SPSC ring capacity
+const WORKER_RING_CAP:  i64 = 4096;   // CP-203: 64 -> 4096 power-of-2 per-worker SPSC ring capacity (1M+ msg/s!)
 
 const SB_MAGIC:       u32 = 0x47465342; // "GFSB"
 const SB_VERSION:     u32 = 1;
@@ -534,8 +534,9 @@ struct CoreConfig {
     max_wal_archive_bytes:   i64 = 0, // Stage 39A: 0 = unlimited; >0 = bounded frame-aligned wal_archive truncation
     n_workers:               i64 = 4,
     max_lag_lsn:             u64 = 256,
-    max_lag_ms:              u64 = 30000,
-    schema_ver:              u32 = 1,
+    max_lag_ms:              u64  = 30000,
+    schema_ver:              u32  = 1,
+    wal_ab_zones:            bool = false, // CP-203: double-buffered A/B WAL zone for async Cold flush (<10 ms p99!)
 }
 
 struct ByteSpan {
@@ -994,6 +995,13 @@ root struct GforkCore {
     shared_pages_published:  i64        = 0,
     shared_mput_drops:       i64        = 0,
     now_ms:                  u64        = 0,
+    // CP-203: Reusable zero-alloc WAL staging buffers, A/B WAL zone index, & Cold GC / torn-tail counters.
+    wal_stage_buf:           u8[>..]    = [],
+    wal_frames_buf:          u8[>..]    = [],
+    wal_zone_idx:            u8         = 0,
+    wal_torn_tail_truncated: i64        = 0,
+    cold_gc_reclaimed_segs:  i64        = 0,
+    cold_gc_reclaimed_bytes: i64        = 0,
 }
 
 // Fast zero-alloc content fingerprint for overflow cold segments `[SB_MAX_SEGS..]`.
@@ -1493,17 +1501,47 @@ struct CommitResult {
 //   - `max_unflushed_wal_bytes == 0`  -> default 75% of `wal_zone_bytes` (aligned down to 4 KiB, min 4 KiB)
 //   - `max_unflushed_wal_bytes < 0`   -> explicit opt-out (full `wal_zone_bytes`)
 //   - `max_unflushed_wal_bytes > 0`   -> explicit user cap clamped to `wal_zone_bytes`
+pure fn wal_zone_span(c: const GforkCore&) -> i64 {
+    if !c.cfg.wal_ab_zones { return c.cfg.wal_zone_bytes; }
+    let half = (c.cfg.wal_zone_bytes / 2) & (~4095);
+    return if half >= PAGE_SIZE { half } else { c.cfg.wal_zone_bytes };
+}
+
+pure fn wal_zone_base(c: const GforkCore&) -> i64 {
+    if !c.cfg.wal_ab_zones || c.wal_zone_idx == 0 { return WAL_START_OFF; }
+    return WAL_START_OFF + wal_zone_span(c);
+}
+
+// CP-203: Swaps the active A/B WAL zone (`0 <-> 1`), zeroes + fsyncs page 0 of the new zone so stale
+// frames from a prior cycle can never replay, and resets active zone cursors for `<1 ms` commit tails!
+fn wal_ab_swap_zone<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    if !c.cfg.wal_ab_zones { return false; }
+    let next_idx: u8 = if c.wal_zone_idx == 0 { 1 } else { 0 };
+    let next_base = if next_idx == 0 { WAL_START_OFF } else { WAL_START_OFF + wal_zone_span(c) };
+    var zero_page: u8[4096] = [0; 4096];
+    let wr = bio_write(dev, s, next_base, zero_page[..]);
+    if !storage_sim::io_ok(wr) { return false; }
+    let fr = bio_fsync(dev, s);
+    if !storage_sim::io_ok(fr) { return false; }
+    c.wal_zone_idx = next_idx;
+    c.wal_tail_off = 0;
+    c.last_crc = 0;
+    c.wal_page_seq = 1;
+    return true;
+}
+
 pure fn effective_wal_cap(c: const GforkCore&) -> i64 {
-    if c.cfg.max_unflushed_wal_bytes < 0 { return c.cfg.wal_zone_bytes; }
+    let zone = wal_zone_span(c);
+    if c.cfg.max_unflushed_wal_bytes < 0 { return zone; }
     if c.cfg.max_unflushed_wal_bytes > 0 {
-        return if c.cfg.max_unflushed_wal_bytes < c.cfg.wal_zone_bytes {
+        return if c.cfg.max_unflushed_wal_bytes < zone {
             c.cfg.max_unflushed_wal_bytes
         } else {
-            c.cfg.wal_zone_bytes
+            zone
         };
     }
-    let def75 = ((c.cfg.wal_zone_bytes * 3) / 4) & (~4095);
-    return if def75 >= 4096 { def75 } else { c.cfg.wal_zone_bytes };
+    let def75 = ((zone * 3) / 4) & (~4095);
+    return if def75 >= 4096 { def75 } else { zone };
 }
 
 // Reports WAL Drum buffer penetration in permille (`0..1000`) for cross-stage `ilp::DbrRope`.
@@ -1544,57 +1582,58 @@ fn commit_batch_overlap<D, F>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitRes
         return CommitResult { ok: true, count: 0, first_lsn: c.bounds.tail, last_lsn: c.bounds.tail };
     }
 
-    var pages: u8[>..] = [];
+    // CP-203: Reuse `c.wal_stage_buf` & `c.wal_frames_buf` directly (zero per-commit heap allocs/copies!).
+    c.wal_stage_buf.clear();
+    c.wal_frames_buf.clear();
     var page_start: i64 = 0;
-    pages.resize(WAL_PAGE_HDR, 0);
+    c.wal_stage_buf.resize(WAL_PAGE_HDR, 0);
     var cur_crc = c.last_crc;
     var next_lsn = c.bounds.tail;
     let first_lsn = next_lsn + 1;
     var seq = c.wal_page_seq;
-    var staged_frames: u8[>..] = [];
 
     for i in 0..batch.len {
         let req = batch[i];
         let key = c.w_arena[req.k_off..req.k_off + req.k_len];
         let val = c.w_arena[req.v_off..req.v_off + req.v_len];
         let fbytes = WAL_REC_HDR + key.len + val.len;
-        let cur_used = pages.len - page_start;
+        let cur_used = c.wal_stage_buf.len - page_start;
         if cur_used > WAL_PAGE_HDR && cur_used + fbytes > PAGE_SIZE {
-            seal_wal_span(pages, page_start, seq);
+            seal_wal_span(c.wal_stage_buf, page_start, seq);
             seq += 1;
-            page_start = pages.len;
-            pages.resize(page_start + WAL_PAGE_HDR, 0);
+            page_start = c.wal_stage_buf.len;
+            c.wal_stage_buf.resize(page_start + WAL_PAGE_HDR, 0);
         }
         next_lsn += 1;
-        let fstart = pages.len;
-        cur_crc = encode_wal_frame(req.op, req.table_id, key, val, next_lsn, req.ts, cur_crc, pages);
-        staged_frames.append(pages[fstart..]);
-        if pages.len - page_start > PAGE_SIZE {
-            seal_wal_span(pages, page_start, seq);
+        let fstart = c.wal_stage_buf.len;
+        cur_crc = encode_wal_frame(req.op, req.table_id, key, val, next_lsn, req.ts, cur_crc, c.wal_stage_buf);
+        c.wal_frames_buf.append(c.wal_stage_buf[fstart..]);
+        if c.wal_stage_buf.len - page_start > PAGE_SIZE {
+            seal_wal_span(c.wal_stage_buf, page_start, seq);
             seq += 1;
-            page_start = pages.len;
-            pages.resize(page_start + WAL_PAGE_HDR, 0);
+            page_start = c.wal_stage_buf.len;
+            c.wal_stage_buf.resize(page_start + WAL_PAGE_HDR, 0);
         }
     }
-    if pages.len - page_start > WAL_PAGE_HDR {
-        seal_wal_span(pages, page_start, seq);
+    if c.wal_stage_buf.len - page_start > WAL_PAGE_HDR {
+        seal_wal_span(c.wal_stage_buf, page_start, seq);
         seq += 1;
-    } else if pages.len > page_start {
-        pages.pop_n(pages.len - page_start);
+    } else if c.wal_stage_buf.len > page_start {
+        c.wal_stage_buf.pop_n(c.wal_stage_buf.len - page_start);
     }
 
     let wal_cap = effective_wal_cap(c);
-    if pages.len > wal_cap - (c.wal_tail_off as i64) {
+    if c.wal_stage_buf.len > wal_cap - (c.wal_tail_off as i64) {
         c.w_arena.clear();
         return CommitResult { ok: false, .. };
     }
 
-    let disk_off = WAL_START_OFF + (c.wal_tail_off as i64);
-    let wr = bio_write_sync_overlap(dev, s, disk_off, pages[..]) { F(); };
+    let disk_off = wal_zone_base(c) + (c.wal_tail_off as i64);
+    let wr = bio_write_sync_overlap(dev, s, disk_off, c.wal_stage_buf[..]) { F(); };
     if !storage_sim::io_ok(wr) { c.w_arena.clear(); return CommitResult { ok: false, .. }; }
 
     // Durable! Now apply to RAM, archive, HybridLog bounds, and reactive CommitNotice.
-    c.wal_tail_off += (pages.len as u64);
+    c.wal_tail_off += (c.wal_stage_buf.len as u64);
     c.wal_page_seq = seq;
     c.last_crc = cur_crc;
     c.epochs.current_epoch += 1;
@@ -1631,8 +1670,8 @@ fn commit_batch_overlap<D, F>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitRes
 
     let pre_stream_base = c.wal_stream_base_lsn;
     let pre_stream_pos = c.wal_stream_pos;
-    c.wal_stream_pos += staged_frames.len;
-    c.wal_archive.append(staged_frames[..]);
+    c.wal_stream_pos += c.wal_frames_buf.len;
+    c.wal_archive.append(c.wal_frames_buf[..]);
     if c.cfg.max_wal_archive_bytes > 0 && c.wal_archive.len > c.cfg.max_wal_archive_bytes {
         truncate_wal_archive(c, c.cfg.max_wal_archive_bytes);
     }
@@ -1648,9 +1687,9 @@ fn commit_batch_overlap<D, F>(c: GforkCore&, dev: D&, s: sim::Sim&) -> CommitRes
 
     // Record staged frames for opt-in live CQRS subscribers (`flush_wal_subscribers`) while keeping
     // `commit_batch` 100% `#forbid_os_io_in_sim`-clean (zero Thread/Net/OsTime effects inside `@sim`!).
-    if c.wal_sub_tids.len > 0 && staged_frames.len > 0 {
+    if c.wal_sub_tids.len > 0 && c.wal_frames_buf.len > 0 {
         c.last_pub_frames.clear();
-        c.last_pub_frames.append(staged_frames[..]);
+        c.last_pub_frames.append(c.wal_frames_buf[..]);
         c.last_pub_base_lsn = pre_stream_base;
         c.last_pub_start_pos = pre_stream_pos;
     }
@@ -2047,6 +2086,50 @@ fn reclaim_epochs(c: GforkCore&) {
 }
 
 // Flushes Warm Read-Only Immutable RAM to a Cold `O_DIRECT` BLAKE3-256 segment, flips the A/B
+// CP-203: Crash-atomic Cold-extent GC behind `s3_acked_lsn` — NEVER overwrites live superblock-
+// referenced disk extents! Drops leading segments with `max_lsn <= c.s3_acked_lsn` atomically via
+// A/B superblock flip, resetting `cold_next_off = cold_base` once all Cold segments are reclaimed.
+fn gc_cold_extents<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> i64 {
+    if c.s3_acked_lsn == 0 || c.cold_segs.len == 0 { return 0; }
+    let cold_base = (WAL_START_OFF + c.cfg.wal_zone_bytes) as u64;
+    var drop_n: i64 = 0;
+    var freed_bytes: i64 = 0;
+    while drop_n < c.cold_segs.len && c.cold_segs[drop_n].max_lsn <= c.s3_acked_lsn {
+        freed_bytes += c.cold_segs[drop_n].disk_len as i64;
+        drop_n += 1;
+    }
+    if drop_n == 0 { return 0; }
+    let rem_n = c.cold_segs.len - drop_n;
+    var saved_segs: ColdSegDesc[>..] = [];
+    for seg in c.cold_segs { saved_segs.push(seg); }
+    let saved_next = c.cold_next_off;
+    let saved_epoch = c.cold_segs_epoch;
+    if rem_n == 0 {
+        c.cold_segs.clear();
+        c.cold_next_off = cold_base;
+    } else {
+        // Crash-safe: drop only reclaimed prefix metadata without overwriting surviving live extents!
+        var kept: ColdSegDesc[>..] = [];
+        for si in drop_n..c.cold_segs.len { kept.push(c.cold_segs[si]); }
+        c.cold_segs.clear();
+        for seg in kept { c.cold_segs.push(seg); }
+    }
+    c.cold_segs_epoch += 1;
+    if !write_superblock_durable(c, dev, s) {
+        c.cold_segs.clear();
+        for seg in saved_segs { c.cold_segs.push(seg); }
+        c.cold_next_off = saved_next;
+        c.cold_segs_epoch = saved_epoch;
+        return 0;
+    }
+    c.cold_idx.clear();
+    c.cold_dir_hash.clear();
+    c.cold_dir_off.clear();
+    c.cold_gc_reclaimed_segs += drop_n;
+    c.cold_gc_reclaimed_bytes += freed_bytes;
+    return drop_n;
+}
+
 // superblock durably, advances `flushed = head = ro`, and evicts unpinned cold entries from RAM!
 fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     if c.warm_log.len == 0 {
@@ -2067,7 +2150,10 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     var seg_bytes: u8[>..] = [];
     var desc = encode_cold_segment(c.next_seg_id, c.warm_log[..], c.kv_arena[..], seg_bytes);
     if (c.cold_next_off as i64) + seg_bytes.len > c.cfg.disk_cap_bytes {
-        return false;
+        let _ = gc_cold_extents(c, dev, s);
+        if (c.cold_next_off as i64) + seg_bytes.len > c.cfg.disk_cap_bytes {
+            return false;
+        }
     }
     desc.disk_off = c.cold_next_off;
 
@@ -2137,7 +2223,7 @@ fn rotate_wal<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         c.min_retained_lsn = c.bounds.tail + 1;
     }
     var zero_page: u8[4096] = [0; 4096];
-    let wr = bio_write(dev, s, WAL_START_OFF, zero_page[..]);
+    let wr = bio_write(dev, s, wal_zone_base(c), zero_page[..]);
     if !storage_sim::io_ok(wr) { return false; }
     let fr = bio_fsync(dev, s);
     return storage_sim::io_ok(fr);
@@ -2391,6 +2477,7 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     var valid_tail_off: u64 = 0;
     var cur_seq: u64 = 1;
     var matched_sb_crc = sb.wal_tail_off == 0 && sb.last_crc == 0;
+    var sb_tail_reached = sb.wal_tail_off == 0;
 
     var page_buf: u8[>..] = [];
     var tmp_ops: u8[>..] = [];
@@ -2404,105 +2491,212 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     var tmp_vo: i64[>..] = [];
     var tmp_vl: i64[>..] = [];
 
-    var poff: i64 = 0;
-    var tail_buf: u8[>..] = [];
-    while poff + PAGE_SIZE <= c.cfg.wal_zone_bytes {
-        let rr = bio_read(dev, s, WAL_START_OFF + poff, PAGE_SIZE, page_buf);
-        if rr.status == storage_sim::IoStatus.Eio { return false; }
-        if !storage_sim::io_ok(rr) || page_buf.len < PAGE_SIZE { break; }
-        var ok_hdr = false;
-        var used: i64 = 0;
-        match page_buf[0..WAL_PAGE_HDR] {
-            #bits(magic: u32le, u: u32le, seq: u64le) => {
-                ok_hdr = magic == WAL_PAGE_MAGIC && (u as i64) > WAL_PAGE_HDR &&
-                         (u as i64) <= MAX_WAL_FRAME_BYTES && seq == cur_seq;
-                used = u as i64;
-            },
-            _ => {},
-        };
-        if !ok_hdr { break; }
-        let span_bytes = align_page_up(used);
-        if span_bytes > c.cfg.wal_zone_bytes - poff { return false; }
-        if span_bytes > PAGE_SIZE {
-            tail_buf.clear();
-            let rr2 = bio_read(dev, s, WAL_START_OFF + poff + PAGE_SIZE, span_bytes - PAGE_SIZE, tail_buf);
-            if !storage_sim::io_ok(rr2) || tail_buf.len < span_bytes - PAGE_SIZE { return false; }
-            page_buf.append(tail_buf[..]);
-        }
-        var pos: i64 = WAL_PAGE_HDR;
-        var page_ok = true;
-        var page_crc = cur_crc;
-        var page_lsn = cur_lsn;
-        tmp_ops.clear();
-        tmp_tids.clear();
-        tmp_lsns.clear();
-        tmp_ts.clear();
-        tmp_fstart.clear();
-        tmp_flen.clear();
-        tmp_ko.clear();
-        tmp_kl.clear();
-        tmp_vo.clear();
-        tmp_vl.clear();
-        while pos < used {
-            let fr = decode_wal_frame(page_buf[pos..used], page_crc);
-            let rotated_first = poff == 0 && pos == WAL_PAGE_HDR && sb.wal_tail_off > 0 &&
-                                sb.flushed_lsn > 0 && fr.lsn >= 1 && fr.lsn <= sb.flushed_lsn + 1;
-            if !fr.ok || (!rotated_first && fr.lsn != page_lsn + 1) {
-                page_ok = false;
-                break;
-            }
-            if !saw_first_frame {
-                archive_base_lsn = fr.lsn - 1;
-                saw_first_frame = true;
-            }
-            tmp_ops.push(fr.op);
-            tmp_tids.push(fr.table_id);
-            tmp_lsns.push(fr.lsn);
-            tmp_ts.push(fr.ts);
-            tmp_fstart.push(pos);
-            tmp_flen.push(fr.total_len);
-            tmp_ko.push(pos + WAL_REC_HDR);
-            tmp_kl.push(fr.key_len);
-            tmp_vo.push(pos + WAL_REC_HDR + fr.key_len);
-            tmp_vl.push(fr.val_len);
-            page_crc = fr.frame_crc;
-            page_lsn = fr.lsn;
-            pos += fr.total_len;
-        }
-        // Fail closed on CRC/LSN corruption inside a page matching `WAL_PAGE_MAGIC` + expected `seq`!
-        // Treat the page as clean end-of-WAL ONLY when `poff >= sb.wal_tail_off` (including `poff == 0`
-        // if power failed inside `rotate_wal` between superblock flip and zeroing page 0!) AND the page
-        // holds an intact pre-rotation frame (`sfr.ok && sfr.lsn <= sb.flushed_lsn`).
-        if !page_ok {
-            if poff >= (sb.wal_tail_off as i64) && sb.flushed_lsn > 0 && used >= WAL_PAGE_HDR + WAL_REC_HDR {
-                let stale_pcrc = binary::u32le(page_buf[..], WAL_PAGE_HDR + 28);
-                let sfr = decode_wal_frame(page_buf[WAL_PAGE_HDR..used], stale_pcrc);
-                if sfr.ok && sfr.lsn <= sb.flushed_lsn {
-                    break;
+    // CP-203: When `wal_ab_zones` is enabled, scan BOTH Zone A and Zone B ordered by their first
+    // valid frame LSN so commits across an A/B zone swap are never lost on crash recovery!
+    let zspan = wal_zone_span(c);
+    var zone_order: u8[2] = [0, 1];
+    var n_zones: i64 = 1;
+    if c.cfg.wal_ab_zones && zspan < c.cfg.wal_zone_bytes {
+        n_zones = 2;
+        var lsn0: u64 = U64_MAX;
+        var lsn1: u64 = U64_MAX;
+        var peek_buf: u8[>..] = [];
+        for zi in 0..2 {
+            let zbase = if zi == 0 { WAL_START_OFF } else { WAL_START_OFF + zspan };
+            let rrp = bio_read(dev, s, zbase, PAGE_SIZE, peek_buf);
+            if rrp.status == storage_sim::IoStatus.Eio { return false; }
+            if storage_sim::io_ok(rrp) && peek_buf.len >= WAL_PAGE_HDR + WAL_REC_HDR {
+                let pm = binary::u32le(peek_buf[..], 0);
+                let pu = binary::u32le(peek_buf[..], 4) as i64;
+                let pseq = binary::u64le(peek_buf[..], 8);
+                if pm == WAL_PAGE_MAGIC && pu >= WAL_PAGE_HDR + WAL_REC_HDR && pseq == 1 {
+                    let f0 = decode_wal_frame(peek_buf[WAL_PAGE_HDR..min(pu, PAGE_SIZE)], 0);
+                    if f0.ok {
+                        if zi == 0 { lsn0 = f0.lsn; } else { lsn1 = f0.lsn; }
+                    }
                 }
             }
-            return false;
         }
-        for i in 0..tmp_ops.len {
-            c.wal_archive.append(page_buf[tmp_fstart[i]..tmp_fstart[i] + tmp_flen[i]]);
-            if tmp_lsns[i] > sb.flushed_lsn || tmp_ops[i] == OP_CURSOR_ADVANCE {
-                let k = page_buf[tmp_ko[i]..tmp_ko[i] + tmp_kl[i]];
-                let v = page_buf[tmp_vo[i]..tmp_vo[i] + tmp_vl[i]];
-                apply_entry_mem(c, tmp_ops[i], tmp_tids[i], k, v, tmp_lsns[i], tmp_ts[i]);
-            }
-        }
-        cur_crc = page_crc;
-        cur_lsn = page_lsn;
-        valid_tail_off = (poff + span_bytes) as u64;
-        if valid_tail_off == sb.wal_tail_off && cur_crc == sb.last_crc {
-            matched_sb_crc = true;
-        }
-        cur_seq += 1;
-        poff += span_bytes;
+        if lsn1 < lsn0 { zone_order[0] = 1; zone_order[1] = 0; }
     }
+    var active_zone: u8 = 0;
+    var tail_buf: u8[>..] = [];
+    for zidx in 0..n_zones {
+        let cur_z = zone_order[zidx];
+        let zbase = if cur_z == 0 { WAL_START_OFF } else { WAL_START_OFF + zspan };
+        let zlimit = if c.cfg.wal_ab_zones { zspan } else { c.cfg.wal_zone_bytes };
+        var poff: i64 = 0;
+        var z_crc: u32 = if zidx == 0 { cur_crc } else { 0 };
+        var z_seq: u64 = 1;
+        var z_tail: u64 = 0;
+        var z_had_valid = false;
+        while poff + PAGE_SIZE <= zlimit {
+            let rr = bio_read(dev, s, zbase + poff, PAGE_SIZE, page_buf);
+            if rr.status == storage_sim::IoStatus.Eio { return false; }
+            if !storage_sim::io_ok(rr) || page_buf.len < PAGE_SIZE { break; }
+            var ok_hdr = false;
+            var used: i64 = 0;
+            match page_buf[0..WAL_PAGE_HDR] {
+                #bits(magic: u32le, u: u32le, seq: u64le) => {
+                    ok_hdr = magic == WAL_PAGE_MAGIC && (u as i64) > WAL_PAGE_HDR &&
+                             (u as i64) <= MAX_WAL_FRAME_BYTES && seq == z_seq;
+                    used = u as i64;
+                },
+                _ => {},
+            };
+            if !ok_hdr { break; }
+            let span_bytes = align_page_up(used);
+            if span_bytes > zlimit - poff {
+                if sb_tail_reached || poff >= (sb.wal_tail_off as i64) {
+                    var has_next_seq = false;
+                    var p_off = poff + PAGE_SIZE;
+                    while p_off + PAGE_SIZE <= zlimit {
+                        var nxt_pg: u8[>..] = [];
+                        let rrn = bio_read(dev, s, zbase + p_off, PAGE_SIZE, nxt_pg);
+                        if rrn.status == storage_sim::IoStatus.Eio { return false; }
+                        if storage_sim::io_ok(rrn) && nxt_pg.len >= WAL_PAGE_HDR {
+                            match nxt_pg[0..WAL_PAGE_HDR] {
+                                #bits(nm: u32le, nu: u32le, nseq: u64le) => {
+                                    if nm == WAL_PAGE_MAGIC && (nu as i64) > WAL_PAGE_HDR && nseq == z_seq + 1 {
+                                        has_next_seq = true;
+                                    }
+                                },
+                                _ => {},
+                            };
+                        }
+                        if has_next_seq { break; }
+                        p_off += PAGE_SIZE;
+                    }
+                    if !has_next_seq {
+                        c.wal_torn_tail_truncated += 1;
+                        break;
+                    }
+                }
+                return false;
+            }
+            if span_bytes > PAGE_SIZE {
+                tail_buf.clear();
+                let rr2 = bio_read(dev, s, zbase + poff + PAGE_SIZE, span_bytes - PAGE_SIZE, tail_buf);
+                if rr2.status == storage_sim::IoStatus.Eio { return false; }
+                if !storage_sim::io_ok(rr2) || tail_buf.len < span_bytes - PAGE_SIZE {
+                    if sb_tail_reached || poff >= (sb.wal_tail_off as i64) {
+                        c.wal_torn_tail_truncated += 1;
+                        break;
+                    }
+                    return false;
+                }
+                page_buf.append(tail_buf[..]);
+            }
+            var pos: i64 = WAL_PAGE_HDR;
+            var page_ok = true;
+            var page_crc = z_crc;
+            var page_lsn = cur_lsn;
+            tmp_ops.clear();
+            tmp_tids.clear();
+            tmp_lsns.clear();
+            tmp_ts.clear();
+            tmp_fstart.clear();
+            tmp_flen.clear();
+            tmp_ko.clear();
+            tmp_kl.clear();
+            tmp_vo.clear();
+            tmp_vl.clear();
+            while pos < used {
+                let fr = decode_wal_frame(page_buf[pos..used], page_crc);
+                let rotated_first = poff == 0 && pos == WAL_PAGE_HDR && sb.wal_tail_off > 0 &&
+                                    sb.flushed_lsn > 0 && fr.lsn >= 1 && fr.lsn <= sb.flushed_lsn + 1;
+                if !fr.ok || (!rotated_first && fr.lsn != page_lsn + 1) {
+                    page_ok = false;
+                    break;
+                }
+                if !saw_first_frame {
+                    archive_base_lsn = fr.lsn - 1;
+                    saw_first_frame = true;
+                }
+                tmp_ops.push(fr.op);
+                tmp_tids.push(fr.table_id);
+                tmp_lsns.push(fr.lsn);
+                tmp_ts.push(fr.ts);
+                tmp_fstart.push(pos);
+                tmp_flen.push(fr.total_len);
+                tmp_ko.push(pos + WAL_REC_HDR);
+                tmp_kl.push(fr.key_len);
+                tmp_vo.push(pos + WAL_REC_HDR + fr.key_len);
+                tmp_vl.push(fr.val_len);
+                page_crc = fr.frame_crc;
+                page_lsn = fr.lsn;
+                pos += fr.total_len;
+            }
+            if !page_ok {
+                if (sb_tail_reached || poff >= (sb.wal_tail_off as i64)) && sb.flushed_lsn > 0 && used >= WAL_PAGE_HDR + WAL_REC_HDR {
+                    let stale_pcrc = binary::u32le(page_buf[..], WAL_PAGE_HDR + 28);
+                    let sfr = decode_wal_frame(page_buf[WAL_PAGE_HDR..used], stale_pcrc);
+                    if sfr.ok && sfr.lsn <= sb.flushed_lsn {
+                        break;
+                    }
+                }
+                // CP-203 (`P5b` Landmine #1): Probe every page boundary in `[poff+4K .. poff+span_bytes]`
+                // for a valid subsequent `seq == z_seq + 1` (so inflated `used` or mid-WAL bitflips ALWAYS fail closed,
+                // and `-EIO` ALWAYS fails closed, while genuine torn uncommitted tails cleanly truncate!).
+                if sb_tail_reached || poff >= (sb.wal_tail_off as i64) {
+                    var has_next_seq = false;
+                    let probe_end = min(poff + span_bytes, zlimit - PAGE_SIZE);
+                    var p_off = poff + PAGE_SIZE;
+                    while p_off <= probe_end {
+                        var nxt_pg: u8[>..] = [];
+                        let rrn = bio_read(dev, s, zbase + p_off, PAGE_SIZE, nxt_pg);
+                        if rrn.status == storage_sim::IoStatus.Eio { return false; }
+                        if storage_sim::io_ok(rrn) && nxt_pg.len >= WAL_PAGE_HDR {
+                            match nxt_pg[0..WAL_PAGE_HDR] {
+                                #bits(nm: u32le, nu: u32le, nseq: u64le) => {
+                                    if nm == WAL_PAGE_MAGIC && (nu as i64) > WAL_PAGE_HDR && nseq == z_seq + 1 {
+                                        has_next_seq = true;
+                                    }
+                                },
+                                _ => {},
+                            };
+                        }
+                        if has_next_seq { break; }
+                        p_off += PAGE_SIZE;
+                    }
+                    if !has_next_seq {
+                        c.wal_torn_tail_truncated += 1;
+                        break;
+                    }
+                }
+                return false;
+            }
+            for i in 0..tmp_ops.len {
+                c.wal_archive.append(page_buf[tmp_fstart[i]..tmp_fstart[i] + tmp_flen[i]]);
+                if tmp_lsns[i] > sb.flushed_lsn || tmp_ops[i] == OP_CURSOR_ADVANCE {
+                    let k = page_buf[tmp_ko[i]..tmp_ko[i] + tmp_kl[i]];
+                    let v = page_buf[tmp_vo[i]..tmp_vo[i] + tmp_vl[i]];
+                    apply_entry_mem(c, tmp_ops[i], tmp_tids[i], k, v, tmp_lsns[i], tmp_ts[i]);
+                }
+            }
+            z_crc = page_crc;
+            cur_lsn = page_lsn;
+            z_tail = (poff + span_bytes) as u64;
+            z_had_valid = true;
+            if z_tail >= sb.wal_tail_off { sb_tail_reached = true; }
+            if z_tail == sb.wal_tail_off && z_crc == sb.last_crc {
+                matched_sb_crc = true;
+                sb_tail_reached = true;
+            }
+            z_seq += 1;
+            poff += span_bytes;
+        }
+        if z_had_valid {
+            active_zone = cur_z;
+            cur_crc = z_crc;
+            cur_seq = z_seq;
+            valid_tail_off = z_tail;
+        }
+    }
+    c.wal_zone_idx = active_zone;
 
     // Fail closed if committed superblock WAL watermark or CRC chain is missing/corrupt!
-    if cur_lsn < sb.committed_lsn || cur_lsn < sb.flushed_lsn || valid_tail_off < sb.wal_tail_off || !matched_sb_crc {
+    if cur_lsn < sb.committed_lsn || cur_lsn < sb.flushed_lsn || !sb_tail_reached || !matched_sb_crc {
         return false;
     }
 

@@ -463,6 +463,10 @@ fn main() {
     var prof_ran = false;
     var prof_ipc: f64 = 0.0;
     var prof_brmiss_pct: f64 = 0.0;
+    var prof_l1i_mpki: f64 = 0.0;
+    var prof_dtlb_mpki: f64 = 0.0;
+    var prof_ctx_sw: f64 = 0.0;
+    var prof_page_faults: f64 = 0.0;
     if profile_cmd.len > 0 {
         var cmd_parts: (const u8[:])[>..] = [];
         each_split(profile_cmd[..], ' ') { tok =>
@@ -473,9 +477,24 @@ fn main() {
             var perr: u8[>..] = [];
             var t0 = clock();
             if TARGET_OS == "linux" {
-                var pav: (const u8[:])[>..] = ["perf", "stat", "-x,", "-e", "cycles,instructions,branch-misses,branches"];
+                // CP-203: Expand `perf stat` with L1i/dTLB/ctx-sw/page-faults (graceful fallback on KVM!).
+                var pav: (const u8[:])[>..] = [
+                    "perf", "stat", "-x,", "-e",
+                    "cycles,instructions,branch-misses,branches,L1-icache-load-misses,dTLB-load-misses,context-switches,page-faults"
+                ];
                 for cp in cmd_parts { pav.push(cp); }
                 prof_rc = run_cmd(pav[..], pout, perr);
+                let ext_unsup = find_bytes(perr[..], "not supported") >= 0 ||
+                                find_bytes(perr[..], "event syntax error") >= 0 ||
+                                find_bytes(perr[..], "invalid or unsupported event") >= 0 ||
+                                find_bytes(perr[..], "unsupported event") >= 0;
+                if ext_unsup && prof_rc != 0 {
+                    pout.clear(); perr.clear();
+                    var pav4: (const u8[:])[>..] = ["perf", "stat", "-x,", "-e", "cycles,instructions,branch-misses,branches"];
+                    for cp in cmd_parts { pav4.push(cp); }
+                    t0 = clock();
+                    prof_rc = run_cmd(pav4[..], pout, perr);
+                }
                 let perf_missing = prof_rc == 127 || prof_rc < 0 ||
                                    find_bytes(perr[..], "perf_event_paranoid") >= 0 ||
                                    find_bytes(perr[..], "not found") >= 0;
@@ -488,6 +507,8 @@ fn main() {
                     var ins_v: f64 = 0.0;
                     var br_v: f64 = 0.0;
                     var brm_v: f64 = 0.0;
+                    var l1i_v: f64 = 0.0;
+                    var dtlb_v: f64 = 0.0;
                     each_split(perr[..], '\n') { pln =>
                         let c1 = find_byte(pln, ',');
                         if c1 > 0 {
@@ -497,11 +518,17 @@ fn main() {
                                 else if find_bytes(pln, ",instructions") >= 0 { ins_v = val; }
                                 else if find_bytes(pln, ",branch-misses") >= 0 { brm_v = val; }
                                 else if find_bytes(pln, ",branches") >= 0 { br_v = val; }
+                                else if find_bytes(pln, ",L1-icache-load-misses") >= 0 { l1i_v = val; }
+                                else if find_bytes(pln, ",dTLB-load-misses") >= 0 { dtlb_v = val; }
+                                else if find_bytes(pln, ",context-switches") >= 0 { prof_ctx_sw = val; }
+                                else if find_bytes(pln, ",page-faults") >= 0 { prof_page_faults = val; }
                             }
                         }
                     };
                     if cyc_v > 0.0 && ins_v > 0.0 { prof_ipc = ins_v / cyc_v; }
                     if br_v > 0.0 && brm_v >= 0.0 { prof_brmiss_pct = (brm_v * 100.0) / br_v; }
+                    if ins_v > 0.0 && l1i_v > 0.0 { prof_l1i_mpki = (l1i_v * 1000.0) / ins_v; }
+                    if ins_v > 0.0 && dtlb_v > 0.0 { prof_dtlb_mpki = (dtlb_v * 1000.0) / ins_v; }
                 }
             } else {
                 prof_rc = run_cmd(cmd_parts[..], pout, perr);
@@ -514,12 +541,12 @@ fn main() {
     // Classify W1..W10 universal waste bitmask (bit0=W1..bit9=W10).
     let nofile_v, ok_nf = parse_json_i64(metal_buf[..], "\"rlimit_nofile\":");
     var waste_mask: u32 = 0;
-    if n_dsb_warns > 0 || max_code_bytes > 16384 || n_jcc_cliffs > 0 { waste_mask |= 1; }      // W1 Frontend/DSB/iTLB
+    if n_dsb_warns > 0 || max_code_bytes > 16384 || n_jcc_cliffs > 0 || prof_l1i_mpki > 20.0 { waste_mask |= 1; } // W1 Frontend/DSB/L1i
     if prof_brmiss_pct > 2.0 { waste_mask |= 2; }                                               // W2 Bad Speculation
     if max_dep_pct > 45.0 { waste_mask |= 4; }                                                  // W3 Dep-Chain ILP
     if simd_not_lowered > 0 { waste_mask |= 8; }                                                // W4 Scalar-in-Hot-Loop SIMD
     if !gates_ok { waste_mask |= 16; }                                                          // W5 Kept-Trap/BCE
-    if stlb_cliff_cyc > 20.0 { waste_mask |= 32; }                                              // W6 dTLB/STLB & LLC
+    if stlb_cliff_cyc > 20.0 || prof_dtlb_mpki > 10.0 { waste_mask |= 32; }                     // W6 dTLB/STLB & LLC
     if n_split64_warns > 0 || stlf_hits > 0 { waste_mask |= 64; }                               // W7 DRAM/Layout/STLF
     if max_stack_ratio > 0.15 { waste_mask |= 128; }                                            // W8 Alloc/Page-Fault/Spill
     if ok_nf && nofile_v > 0 && nofile_v <= 1024 { waste_mask |= 256; }                         // W9 Syscall/Nofile/SQLite
@@ -614,6 +641,10 @@ fn main() {
                ",\"profile_cmd_ran\":", if prof_ran { "true" } else { "false" },
                ",\"profile_wall_ms\":", prof_wall_ms,
                ",\"profile_ipc\":", prof_ipc,
+               ",\"profile_l1i_mpki\":", prof_l1i_mpki,
+               ",\"profile_dtlb_mpki\":", prof_dtlb_mpki,
+               ",\"profile_ctx_sw\":", prof_ctx_sw,
+               ",\"profile_page_faults\":", prof_page_faults,
                ",\"asm_gates_ok\":", if gates_ok { "true" } else { "false" });
         if verify_gates && gates_json_valid {
             out.append(",\"asm_gates\":");

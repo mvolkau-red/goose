@@ -58,7 +58,10 @@ extern fn ior_submit_file_write(h: i64, fd: i64, offset: i64, data: const u8[:],
 extern fn ior_submit_file_write_sync(h: i64, fd: i64, offset: i64, data: const u8[:], datasync: bool, write_tag: i64, fsync_tag: i64) -> bool = "goose_ior_submit_file_write_sync";
 extern fn ior_submit_file_fsync(h: i64, fd: i64, datasync: bool, tag: i64) -> bool = "goose_ior_submit_file_fsync";
 extern fn ior_file_open(path: const u8[:], direct: bool, create: bool) -> i64 = "goose_ior_file_open";
+extern fn ior_file_open_ex(path: const u8[:], direct: bool, create: bool) -> i64 = "goose_ior_file_open_ex";
 extern fn ior_file_close(fd: i64) = "goose_ior_file_close";
+extern fn ior_submit_now(h: i64) -> bool = "goose_ior_submit_now";
+extern fn ior_register_file_fd(h: i64, fd: i64) -> bool = "goose_ior_register_file_fd";
 extern fn ior_dir_fsync(dir_path: const u8[:]) -> bool = "goose_ior_dir_fsync";
 extern fn ior_submit_timeout(h: i64, timeout_ms: i64, tag: i64) -> bool = "goose_ior_submit_timeout";
 extern fn ior_wake_fd(h: i64) -> i64 = "goose_ior_wake_fd";

@@ -91,6 +91,7 @@ struct LeaseNode {
 
 root struct StreamPartition {
     name:             u8[>..]             = "default",
+    part_hash64:      u64                 = 0, // CP-203: hoisted `blake3::hash(name)` computed once in `partition_init`!
     next_offset:      u64                 = 1,
     first_hot_offset: u64                 = 1,
     next_fence:       u64                 = 1,
@@ -248,6 +249,7 @@ fn partition_init(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 
     if !valid_partition_name(name) { return false; }
     p.name.clear();
     p.name.append(name);
+    p.part_hash64 = stream_part_hash64(name);
     p.next_offset = 1;
     p.first_hot_offset = 1;
     p.next_fence = 1;
@@ -294,13 +296,22 @@ fn stream_part_hash64(name: const u8[:]) -> u64 {
     return if h == 0 { 1 } else { h };
 }
 
-fn stream_wal_key16(part_name: const u8[:], offset: u64, is_status: bool) -> u8[16] {
+fn stream_wal_key16_hashed(part_hash: u64, offset: u64, is_status: bool) -> u8[16] {
     var out: u8[16] = [0; 16];
-    let ph = stream_part_hash64(part_name);
     let off_b = if is_status { offset | STREAM_STATUS_BIT } else { offset & (~STREAM_STATUS_BIT) };
-    binary::put_u64le(out[..], 0, ph);
+    binary::put_u64le(out[..], 0, part_hash);
     binary::put_u64le(out[..], 8, off_b);
     return out;
+}
+
+fn stream_wal_key_bin_hashed(part_hash: u64, offset: u64, is_status: bool, out: u8[>..]&) {
+    let k = stream_wal_key16_hashed(part_hash, offset, is_status);
+    out.clear();
+    out.append(k[..]);
+}
+
+fn stream_wal_key16(part_name: const u8[:], offset: u64, is_status: bool) -> u8[16] {
+    return stream_wal_key16_hashed(stream_part_hash64(part_name), offset, is_status);
 }
 
 fn stream_wal_key_bin(part_name: const u8[:], offset: u64, is_status: bool, out: u8[>..]&) {
@@ -393,7 +404,7 @@ fn persist_partition_meta<D>(p: const StreamPartition&, core: gfork_core::GforkC
     // Persist live producer dedup table so cold-tier sealing & reboot never lose idempotent producer seqs!
     var live_prods: i64[>..] = [];
     for pi in 0..p.producers.len {
-        if p.producers[pi].in_use && p.producers[pi].producer_id != 0 {
+        if p.producers[pi].alive && p.producers[pi].producer_id != 0 {
             live_prods.push(pi);
         }
     }
@@ -405,7 +416,7 @@ fn persist_partition_meta<D>(p: const StreamPartition&, core: gfork_core::GforkC
             let pr = p.producers[live_prods[k]];
             binary::write_u64le(mval, pr.producer_id);
             binary::write_u64le(mval, pr.last_seq);
-            binary::write_u64le(mval, pr.last_offset);
+            binary::write_u64le(mval, pr.last_seen_off);
         }
     }
     let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + mkey.len + mval.len);
@@ -630,7 +641,8 @@ fn produce_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s:
             return 0, false, false;
         }
     }
-    let wkey = stream_wal_key16(p.name[..], off, false);
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
+    let wkey = stream_wal_key16_hashed(ph, off, false);
     var wval: u8[>..] = [];
     encode_stream_wal_val(producer_id, producer_seq, visible_at_wall_ns, MsgStatus.Ready, 0, prio & 3, payload, wval);
     let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 16 + wval.len);
@@ -704,12 +716,13 @@ fn produce_wal_batch<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: 
     }
     if cur_used > gfork_core::WAL_PAGE_HDR { need_bytes += gfork_core::align_page_up(cur_used); }
     if !stream_ensure_wal_space(core, dev, s, need_bytes) { return 0, false; }
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
     for i in 0..n {
         let off = first_off + (i as u64);
         let pseq = if producer_id != 0 { first_seq + (i as u64) } else { 0 as u64 };
         let pr = if i < prios.len { prios[i] & 3 } else { 0 as u8 };
         let pay = pay_buf[pay_offs[i]..pay_offs[i] + pay_lens[i]];
-        stream_wal_key_bin(p.name[..], off, false, wkey);
+        stream_wal_key_bin_hashed(ph, off, false, wkey);
         encode_stream_wal_val(producer_id, pseq, 0, MsgStatus.Ready, 0, pr, pay, wval);
         if !gfork_core::enqueue_put(core, 0, gfork_core::STREAM_TABLE_ID, wkey[..], wval[..], off) {
             gfork_core::init_workers(core);

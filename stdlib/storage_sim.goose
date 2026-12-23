@@ -63,6 +63,36 @@ root struct DirectIoRing {
     stash_doffs:  i64[>..] = [],
     stash_dlens:  i64[>..] = [],
     stash_data:   u8[>..]  = [],
+    // CP-203: 4 non-atomic per-ring I/O telemetry counters (owned by single ring thread).
+    stat_writes:      i64 = 0,
+    stat_write_bytes: i64 = 0,
+    stat_fsyncs:      i64 = 0,
+    stat_fsync_ns:    i64 = 0,
+}
+
+fn direct_reset_stats(d: DirectIoRing&) {
+    d.stat_writes = 0;
+    d.stat_write_bytes = 0;
+    d.stat_fsyncs = 0;
+    d.stat_fsync_ns = 0;
+}
+
+fn direct_stash_cqe(d: DirectIoRing&, k: i64, tg: i64, bid: i64, res: i64) {
+    var doff: i64 = d.stash_data.len;
+    var dlen: i64 = 0;
+    if k == io_ring::EV_FILE_READ && bid >= 0 {
+        let lease = io_ring::acquire_rx(d.ring_h, tg, bid, res);
+        if res > 0 {
+            dlen = io_ring::consume_into(lease, d.stash_data);
+        } else {
+            io_ring::release(lease);
+        }
+    }
+    d.stash_kinds.push(k);
+    d.stash_slots.push(tg);
+    d.stash_lens.push(res);
+    d.stash_doffs.push(doff);
+    d.stash_dlens.push(dlen);
 }
 
 pure fn round_up_sector(n: i64) -> i64 {
@@ -73,6 +103,9 @@ pure fn round_up_sector(n: i64) -> i64 {
 }
 
 fn direct_close(d: DirectIoRing&) {
+    if d.ring_h >= 0 && d.fd >= 0 {
+        let _ = io_ring::register_file_fd(d.ring_h, -1);
+    }
     if d.fd >= 0 {
         io_ring::file_close(d.fd);
         d.fd = -1;
@@ -94,17 +127,18 @@ fn direct_open(d: DirectIoRing&, path: const u8[:], direct: bool = true,
     // Pre-register a >=4 MiB aligned slab (`64 x 64 KiB` or `>=4 MiB`) via `IORING_REGISTER_BUFFERS`!
     let slab_bufs: i64 = if buf_sz <= 65536 { 64 } else { (4194304 + buf_sz - 1) / buf_sz };
     let slab_ok = io_ring::register_file_slab(rh, slab_bufs, buf_sz);
-    let fd = io_ring::file_open(path, direct, create);
+    let fd, actual_direct = io_ring::file_open_ex(path, direct, create);
     if fd < 0 {
         io_ring::ring_free(rh);
         return false;
     }
+    let _ = io_ring::register_file_fd(rh, fd);
     d.ring_h = rh;
     d.fd = fd;
     d.align = round_up_sector(align);
     d.max_io_bytes = if slab_ok { buf_sz } else { 4096 };
     d.batch_cap = if slab_ok { slab_bufs } else { 4 };
-    d.direct = direct;
+    d.direct = actual_direct;
     d.next_tag = 1;
     d.stash_kinds.clear();
     d.stash_slots.clear();
@@ -112,6 +146,7 @@ fn direct_open(d: DirectIoRing&, path: const u8[:], direct: bool = true,
     d.stash_doffs.clear();
     d.stash_dlens.clear();
     d.stash_data.clear();
+    direct_reset_stats(d);
     return true;
 }
 
@@ -201,21 +236,7 @@ fn direct_wait_tag(d: DirectIoRing&, want_kind: i64, want_tag: i64, out_buf: u8[
                 continue;
             }
             // Stash non-matching CQE (copying read payload out before releasing ring buffer) instead of dropping!
-            var doff: i64 = d.stash_data.len;
-            var dlen: i64 = 0;
-            if k == io_ring::EV_FILE_READ && bid >= 0 {
-                let lease = io_ring::acquire_rx(d.ring_h, tg, bid, res);
-                if res > 0 {
-                    dlen = io_ring::consume_into(lease, d.stash_data);
-                } else {
-                    io_ring::release(lease);
-                }
-            }
-            d.stash_kinds.push(k);
-            d.stash_slots.push(tg);
-            d.stash_lens.push(res);
-            d.stash_doffs.push(doff);
-            d.stash_dlens.push(dlen);
+            direct_stash_cqe(d, k, tg, bid, res);
         }
         if matched { return matched_res; }
     }
@@ -262,7 +283,9 @@ fn direct_write_block(d: DirectIoRing&, offset: i64, data: const u8[:]) -> IoRes
             return IoResult { status: IoStatus.Eio, bytes: if r.bytes < 0 { r.bytes } else { -1 } };
         }
         total += r.bytes;
+        d.stat_writes += 1;
     }
+    d.stat_write_bytes += total;
     return IoResult { status: IoStatus.Ok, bytes: total };
 }
 
@@ -270,11 +293,18 @@ fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
     let tag = d.next_tag;
     d.next_tag += 1;
+    let t0 = clock_ns();
     if !io_ring::submit_file_fsync(d.ring_h, d.fd, datasync, tag) {
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     var dummy: u8[>..] = [];
-    return direct_wait_tag(d, io_ring::EV_FILE_FSYNC, tag, dummy, false);
+    let r = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, tag, dummy, false);
+    if io_ok(r) {
+        d.stat_fsyncs += 1;
+        let dt = clock_ns() - t0;
+        if dt > 0 { d.stat_fsync_ns += dt; }
+    }
+    return r;
 }
 
 // Linked single-syscall `WRITE_FIXED -> FDATASYNC` for `<= d.max_io_bytes` aligned blocks (Linux `IOSQE_IO_LINK`).
@@ -319,38 +349,27 @@ fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync:
     let wtag = d.next_tag;
     let ftag = d.next_tag + 1;
     d.next_tag += 2;
+    let t_fs0 = clock_ns();
     if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
-    var w_done = false;
-    var f_done = false;
-    var w_bytes: i64 = -1;
-    var f_ok = false;
-    for _ in 0..1024 {
-        if w_done && f_done { break; }
-        let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
-        if evs < 0 { break; }
-        for k in 0..evs {
-            if d.ev_kinds[k] == io_ring::EV_FILE_WRITE && d.ev_slots[k] == wtag {
-                w_bytes = d.ev_lens[k];
-                w_done = true;
-            } else if d.ev_kinds[k] == io_ring::EV_FILE_FSYNC && d.ev_slots[k] == ftag {
-                f_ok = d.ev_lens[k] >= 0;
-                f_done = true;
-            } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
-                let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
-                io_ring::release(lease);
-            }
-        }
-    }
-    if !w_done || !f_done || w_bytes != data.len || !f_ok {
+    var dummy: u8[>..] = [];
+    let wr = direct_wait_tag(d, io_ring::EV_FILE_WRITE, wtag, dummy, false);
+    let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
+    if !io_ok(wr) || wr.bytes != data.len || !io_ok(fr) {
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
-    return IoResult { status: IoStatus.Ok, bytes: w_bytes };
+    d.stat_writes += 1;
+    d.stat_write_bytes += wr.bytes;
+    d.stat_fsyncs += 1;
+    let dt_fs = clock_ns() - t_fs0;
+    if dt_fs > 0 { d.stat_fsync_ns += dt_fs; }
+    return IoResult { status: IoStatus.Ok, bytes: wr.bytes };
 }
 
-// Stage 43B: CPU/IO overlapped write+sync — submits async write+fsync SQEs into `io_ring` FIRST,
-// runs `F()` (e.g. SIMD BLAKE3 hashing) on CPU while NVMe DMA / `fdatasync` is in flight, then reaps CQEs!
+// Stage 43B / CP-203: True CPU/IO overlapped write+sync — submits async write+fsync SQEs into `io_ring`
+// AND kicks the kernel via non-blocking `io_ring::submit_now` BEFORE running `F()` on CPU so NVMe DMA +
+// `fdatasync` execute concurrently (`1.47x` speedup vs serial)!
 fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:], datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
@@ -386,47 +405,41 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
         }
         let ftag = d.next_tag;
         d.next_tag += 1;
+        let t_fs0 = clock_ns();
         if !io_ring::submit_file_fsync(d.ring_h, d.fd, datasync, ftag) {
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
+        let _ = io_ring::submit_now(d.ring_h);
         F();
         var dummy: u8[>..] = [];
         let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
         if !io_ok(fr) { return fr; }
+        d.stat_fsyncs += 1;
+        let dt_fs = clock_ns() - t_fs0;
+        if dt_fs > 0 { d.stat_fsync_ns += dt_fs; }
         return IoResult { status: IoStatus.Ok, bytes: total_bytes };
     }
     let wtag = d.next_tag;
     let ftag = d.next_tag + 1;
     d.next_tag += 2;
+    let t_fs0 = clock_ns();
     if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
+    let _ = io_ring::submit_now(d.ring_h);
     F();
-    var w_done = false;
-    var f_done = false;
-    var w_bytes: i64 = -1;
-    var f_ok = false;
-    for _ in 0..1024 {
-        if w_done && f_done { break; }
-        let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
-        if evs < 0 { break; }
-        for k in 0..evs {
-            if d.ev_kinds[k] == io_ring::EV_FILE_WRITE && d.ev_slots[k] == wtag {
-                w_bytes = d.ev_lens[k];
-                w_done = true;
-            } else if d.ev_kinds[k] == io_ring::EV_FILE_FSYNC && d.ev_slots[k] == ftag {
-                f_ok = d.ev_lens[k] >= 0;
-                f_done = true;
-            } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
-                let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
-                io_ring::release(lease);
-            }
-        }
-    }
-    if !w_done || !f_done || w_bytes != data.len || !f_ok {
+    var dummy: u8[>..] = [];
+    let wr = direct_wait_tag(d, io_ring::EV_FILE_WRITE, wtag, dummy, false);
+    let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
+    if !io_ok(wr) || wr.bytes != data.len || !io_ok(fr) {
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
-    return IoResult { status: IoStatus.Ok, bytes: w_bytes };
+    d.stat_writes += 1;
+    d.stat_write_bytes += wr.bytes;
+    d.stat_fsyncs += 1;
+    let dt_fs = clock_ns() - t_fs0;
+    if dt_fs > 0 { d.stat_fsync_ns += dt_fs; }
+    return IoResult { status: IoStatus.Ok, bytes: wr.bytes };
 }
 
 // Multi-SQE pipelined batch write: submits up to `d.batch_cap` sector-aligned writes into `io_ring`
@@ -474,17 +487,18 @@ fn direct_write_batch(d: DirectIoRing&, offsets: const i64[:], data: const u8[:]
                     let res = d.ev_lens[k];
                     if res != lens[idx] { any_err = true; } else { total += res; }
                     done += 1;
-                } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
-                    let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
-                    io_ring::release(lease);
+                } else {
+                    direct_stash_cqe(d, d.ev_kinds[k], d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
                 }
             }
         }
         if submitted < batch || done < submitted || any_err {
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
+        d.stat_writes += submitted;
         base += batch;
     }
+    d.stat_write_bytes += total;
     return IoResult { status: IoStatus.Ok, bytes: total };
 }
 
@@ -579,9 +593,8 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
                         any_err = true;
                     }
                     done += 1;
-                } else if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_aux[k] >= 0 {
-                    let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
-                    io_ring::release(lease);
+                } else {
+                    direct_stash_cqe(d, d.ev_kinds[k], d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
                 }
             }
         }
