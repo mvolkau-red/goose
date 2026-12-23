@@ -44,3 +44,4 @@ gfork_bridge   gfork_bridge   ./packages/gfork_bridge       local
 lakehouse_relays gfork_bridge ./packages/gfork_bridge       local
 gfork_pack     gfork_pack     ./packages/gfork_pack         local
 gfork_ml       gfork_ml       ./packages/gfork_ml           local
+gfork_mem      gfork_mem      ./packages/gfork_mem          local

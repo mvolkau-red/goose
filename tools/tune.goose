@@ -13,7 +13,7 @@
 //   - Tier F2 : Alternating paired CRN `SaviTest` ONLY on Rank-0 Pareto finalists +
 //               `goose check --verdict=full --fp-contract=off` + `goose asm --verify-gates` -> BLAKE3 receipt!
 
-import std, math, os, fs, proc, json, blake3, prof, egraph;
+import std, math, os, fs, proc, json, blake3, cas, prof, egraph;
 import gfork_opt from "../packages/gfork_opt";
 import gfork_evolve from "../packages/gfork_evolve";
 import gfork_pack from "../packages/gfork_pack";
@@ -45,18 +45,7 @@ fn run_cmd(av: const (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
     return proc::run_args(av, out, err);
 }
 
-fn find_goose_bin(out: u8[>..]&) {
-    out.clear();
-    let e = env("GOOSE_BIN", out);
-    if e && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-        out.append("goose.exe");
-    } else {
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-        out.append("goose");
-    }
-}
+fn find_goose_bin(out: u8[>..]&) { resolve_goose_bin(out); }
 
 pure fn parse_json_i64(s: const u8[:], key: const u8[:]) -> i64, bool {
     let p = find_bytes(s, key);
@@ -200,8 +189,8 @@ fn check_target_gates(gbin: const u8[:], target: const u8[:], fn_sym: const u8[:
     // Fidelity 2a: `goose check --verdict=full --fp-contract=off` (CP-172 cross-OS FMA determinism!)
     let rc_v = run_cmd([gbin, "check", "--verdict=full", "--fp-contract=off", target], out, err);
     ev.verdict_pass = (rc_v == 0) && (find_bytes(out[..], "verdict: PASS") >= 0 || find_bytes(err[..], "verdict: PASS") >= 0);
-    // Fidelity 2b: `goose asm --verify-gates --format=json` — structural JSON parse verifying `gfork.asm_gates.v1` + `PASS`!
-    let rc_g = run_cmd([gbin, "asm", "--verify-gates", "--format=json", target], out, err);
+    // Fidelity 2b: `goose asm --verify-gates --fail-on-vec-missed --format=json` — enforces vec_missed_zero=true!
+    let rc_g = run_cmd([gbin, "asm", "--verify-gates", "--fail-on-vec-missed", "--format=json", target], out, err);
     let gtrim = gfork_pack::trim_ws(out[..]);
     var g_schema_ok = false;
     var g_verdict_ok = false;
@@ -497,13 +486,53 @@ fn main() {
     // Fail-closed: refuse to emit profile if proof gates failed!
     let all_proved = best.diff_exact && best.dsb_safe && best.verdict_pass && best.gates_pass;
     var receipt: u8[>..] = [];
+    let tgt_name: const u8[:] = if target.len > 0 { target[..] } else { "demo.goose" };
+    let sym_name: const u8[:] = if fn_sym.len > 0 { fn_sym[..] } else { "demo_sched_kernel" };
     let emitted = if all_proved {
-        emit_tune_profile(out_path[..], if target.len > 0 { target[..] } else { "demo" },
-                          if fn_sym.len > 0 { fn_sym[..] } else { "demo_sched_kernel" },
-                          best, egg_sched, receipt)
+        emit_tune_profile(out_path[..], tgt_name, sym_name, best, egg_sched, receipt)
     } else {
         false
     };
+
+    // Stage 49C (`CP-183`): Emit unified `gfork.superopt.v1` hashed proof core -> `.gfork/cas` (split from advisory timing!).
+    var superopt_core_hex: u8[>..] = [];
+    if all_proved && emitted && receipt.len == 64 {
+        var in_hex: u8[>..] = [];
+        var in_ok = false;
+        if target.len > 0 {
+            var tsrc_h: u8[>..] = [];
+            if read_file(target[..], tsrc_h) {
+                let hd = blake3::hash(tsrc_h[..]);
+                blake3::to_hex(hd, in_hex);
+                in_ok = true;
+            }
+        } else {
+            // `--demo` mode: hash deterministic demo dataset bytes (not a filename string!).
+            let hd = blake3::hash(bytes_of(data[..]));
+            blake3::to_hex(hd, in_hex);
+            in_ok = true;
+        }
+        if in_ok {
+            var core_pre: u8[>..] = [];
+            format(core_pre, "gfork.superopt.v1|", tgt_name, "|", in_hex[..], "|", receipt[..],
+                   "|egraph_proof_forest|", receipt[..], "|1|1|0|");
+            let cd = blake3::hash(core_pre[..]);
+            blake3::to_hex(cd, superopt_core_hex);
+            var cas_dir: u8[>..] = [];
+            cas::discover_base_dir(if target.len > 0 { target[..] } else { "." }, cas_dir);
+            var sup_json: u8[>..] = [];
+            format(sup_json, "{\"schema\":\"gfork.superopt.v1\",\"target\":");
+            json::format_string(sup_json, tgt_name);
+            format(sup_json, ",\"input_blake3\":\"", in_hex[..],
+                   "\",\"output_blake3\":\"", receipt[..],
+                   "\",\"equiv_kind\":\"egraph_proof_forest\",\"proof_payload_hash\":\"", receipt[..],
+                   "\",\"core_blake3\":\"", superopt_core_hex[..],
+                   "\",\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
+                   "\"advisory\":{\"savi_wealth\":", best.savi_wealth,
+                   ",\"median_ns\":", best.median_ns, ",\"host_cpu\":\"", TARGET_ARCH, "\"}}");
+            let _ = cas::put_receipt(superopt_core_hex[..], "tune", true, sup_json[..], cas_dir[..]);
+        }
+    }
 
     var out: u8[>..] = [];
     if as_json {
@@ -526,7 +555,8 @@ fn main() {
                ",\"verdict_pass\":", if best.verdict_pass { "true" } else { "false" },
                ",\"gates_pass\":", if best.gates_pass { "true" } else { "false" },
                ",\"diff_exact\":", if best.diff_exact { "true" } else { "false" },
-               ",\"receipt_blake3\":\"", receipt[..], "\"}\n");
+               ",\"superopt_core_blake3\":\"", superopt_core_hex[..],
+               "\",\"receipt_blake3\":\"", receipt[..], "\"}\n");
     } else {
         format(out, "goose tune: mode=", if mode_rewrite { "rewrite" } else { "knobs" },
                " proved=", all_proved, " emitted=", emitted,

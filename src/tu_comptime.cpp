@@ -17,6 +17,10 @@
 #include "packages.h"
 #include "native.h"
 #include "comptime_iface.h"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #ifdef GOOSE_Z3
 #include <z3.h>
 #endif

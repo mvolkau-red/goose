@@ -320,10 +320,10 @@ fn anneal_accept(st: AnnealState&, cur_e: f64, cand_e: f64) -> bool {
     return false;
 }
 
-// Fixed-capacity 1024-entry BLAKE3-hashed Tabu ring (zero heap growth!).
+// Stage 49C (`CP-186a`): O(1) 1-cacheline 32B-bucket TabuSet (256 buckets x 4 u64 = 1024 entries, zero heap!).
 root struct TabuSet {
     hashes: u64[1024] = [0; 1024],
-    head:   i64       = 0,
+    rr:     u8[256]   = [0; 256],
     len:    i64       = 0,
 }
 
@@ -335,17 +335,22 @@ fn tabu_hash_bytes(s: const u8[:]) -> u64 {
 }
 
 pure fn tabu_has_hash(t: const TabuSet&, h: u64) -> bool {
-    let n = min(t.len, 1024);
-    for i in 0..n {
-        if t.hashes[i] == h { return true; }
-    }
-    return false;
+    if h == 0 { return false; }
+    let base = ((h & 255) as i64) * 4;
+    return t.hashes[base] == h || t.hashes[base + 1] == h ||
+           t.hashes[base + 2] == h || t.hashes[base + 3] == h;
 }
 
 fn tabu_put_hash(t: TabuSet&, h: u64) {
-    t.hashes[t.head] = h;
-    t.head = (t.head + 1) & 1023;
-    if t.len < 1024 { t.len += 1; }
+    if h == 0 { return; }
+    let bi = (h & 255) as i64;
+    let base = bi * 4;
+    if t.hashes[base] == h || t.hashes[base + 1] == h ||
+       t.hashes[base + 2] == h || t.hashes[base + 3] == h { return; }
+    let slot = (t.rr[bi] & 3) as i64;
+    if t.hashes[base + slot] == 0 { t.len += 1; }
+    t.hashes[base + slot] = h;
+    t.rr[bi] = (t.rr[bi] + 1) & 3;
 }
 
 fn tabu_has(t: const TabuSet&, key: const u8[:]) -> bool {

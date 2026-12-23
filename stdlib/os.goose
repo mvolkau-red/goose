@@ -503,3 +503,16 @@ extern fn random_seed() -> u64 = "gs_os_random_u64";
 // keys and nonces: getentropy(3), or ProcessPrng on Windows. False if the OS
 // gives none, and then out is not to be used.
 extern fn random_bytes(out: u8[:]) -> bool = "gs_os_random_bytes";
+
+// Stage 49C (`CP-186a`): Unified Goose compiler binary resolver (replaces 10x duplicated `find_goose_bin`).
+fn resolve_goose_bin(out: u8[>..]&) {
+    out.clear();
+    if env("GOOSE_BIN", out) && out.len > 0 { return; }
+    if TARGET_OS == "windows" {
+        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
+        out.append("goose.exe");
+    } else {
+        if file_exists("build/goose") { out.append("build/goose"); return; }
+        out.append("goose");
+    }
+}

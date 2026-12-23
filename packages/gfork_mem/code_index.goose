@@ -2,7 +2,7 @@
 // (`packages/gfork_mem/code_index.goose`, 0 C++, 0 new `stdlib/` files).
 namespace gfork_mem;
 
-import std, math, os, fs, bits, search, blake3, json;
+import std, math, os, fs, bits, binary, search, blake3, json;
 import gfork_search.code_features;
 import sketch;
 
@@ -635,6 +635,94 @@ fn index_ingest_goose_query_json(idx: WorkspaceIndex&, payload: const u8[:]) -> 
         }
     }
     return updated;
+}
+
+// Stage 49C (`CP-184b`): Fail-closed binary `GFTBLv1\0` slab loader (`<0.2 ms`, 0 JSON parse!).
+// Verifies 8B magic + 32B BLAKE3-256 digest over payload + strict slice bounds (`M-T2`).
+fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool {
+    if slab.len < 48 { return 0, false; }
+    if slab[0..8] != "GFTBLv1\0" { return 0, false; }
+    let pay = slab[40..];
+    let dig = blake3::hash(pay);
+    for k in 0..32 {
+        if dig[k] != slab[8 + k] { return 0, false; }
+    }
+    let pool_len = binary::u32le(pay, 0) as i64;
+    if pool_len < 0 || 4 + pool_len + 4 > pay.len { return 0, false; }
+    let pool = pay[4..4 + pool_len];
+    var pos = 4 + pool_len;
+    let ntab = binary::u32le(pay, pos) as i64;
+    pos += 4;
+    if ntab < 0 || ntab > 32 { return 0, false; }
+
+    var fn_names_off: i64[>..] = [];
+    var fn_names_len: i64[>..] = [];
+    var updated: i64 = 0;
+
+    // Pass 1: Bounds-check ALL table frames before mutating `idx` (atomic fail-closed!).
+    var t_ids:  u8[>..]  = [];
+    var t_offs: i64[>..] = [];
+    var t_lens: i64[>..] = [];
+    for _ in 0..ntab {
+        if pos + 5 > pay.len { return 0, false; }
+        let dt = pay[pos];
+        let blen = binary::u32le(pay, pos + 1) as i64;
+        pos += 5;
+        if blen < 0 || blen > pay.len - pos || (blen & 7) != 0 { return 0, false; }
+        t_ids.push(dt);
+        t_offs.push(pos);
+        t_lens.push(blen);
+        pos += blen;
+    }
+    if pos != pay.len { return 0, false; }
+
+    // Pass 2: Extract `DT_FN` (7) function index -> name, then apply `DT_EFFECT` (13) masks onto `idx`.
+    for ti in 0..ntab {
+        if t_ids[ti] == 7 {
+            let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
+            if (b.len % 48) != 0 { return 0, false; }
+            let nrows = b.len / 48; // 6 i64 words per DT_FN row
+            for r in 0..nrows {
+                let noff = binary::u64le(b, r * 48) as! i64;
+                let nlen = binary::u64le(b, r * 48 + 8) as! i64;
+                if noff >= 0 && nlen >= 0 && noff <= pool.len && nlen <= pool.len - noff {
+                    fn_names_off.push(noff);
+                    fn_names_len.push(nlen);
+                } else {
+                    return 0, false;
+                }
+            }
+        }
+    }
+    for ti in 0..ntab {
+        if t_ids[ti] == 13 {
+            let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
+            if (b.len % 56) != 0 { return 0, false; }
+            let nrows = b.len / 56; // 7 i64 words per DT_EFFECT row
+            for r in 0..nrows {
+                let fi = binary::u64le(b, r * 56) as! i64;
+                let kind = binary::u64le(b, r * 56 + 8) as! i64;
+                let packed = binary::u64le(b, r * 56 + 48) as! i64;
+                if kind != 5 || fi < 0 || fi >= fn_names_off.len { continue; }
+                let noff = fn_names_off[fi];
+                let nlen = fn_names_len[fi];
+                if nlen <= 0 { continue; }
+                let fname = pool[noff..noff + nlen];
+                let eff_mask = (packed & 0x1FFF) as! u32;
+                let is_pure = ((packed >> 31) & 1) != 0;
+                let full_eff = eff_mask | (if is_pure { EFF_PURE } else { 0 });
+                for sid in 0..idx.sym_file.len {
+                    let sfid = idx.sym_file[sid];
+                    if sfid < 0 || sfid >= idx.alive.len || idx.alive[sfid] == 0 { continue; }
+                    if index_sym_name(idx, sid) == fname {
+                        idx.sym_effects[sid] |= full_eff;
+                        updated += 1;
+                    }
+                }
+            }
+        }
+    }
+    return updated + fn_names_off.len, true;
 }
 
 // Binary search for a 24-bit trigram in `idx.tri_keys` (gated by `bits::bf8_slab_contains` O(1) negative filter!).

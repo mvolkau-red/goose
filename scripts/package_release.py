@@ -353,6 +353,8 @@ def main():
     ap.add_argument("--z3-lib", default=None, help="explicit path to libz3 shared library to bundle")
     ap.add_argument("--require-z3", action="store_true", help="fail if libz3 shared library cannot be located")
     ap.add_argument("--verify-sums", action="store_true", help="verify generated SHA256SUMS after packaging")
+    ap.add_argument("--profile", choices=("full", "tla"), default="full",
+                    help="release profile: full (default) or tla (headless standalone TLA+ bundle, 0 SDL3/JVM/Node)")
     args = ap.parse_args()
 
     build = Path(args.build).resolve()
@@ -384,26 +386,36 @@ def main():
 
     packages = builtin_packages(build) if (build / "generated" / "builtin_packages.h").exists() else []
     packaged_names = set()
-    for name, srcdir in packages:
-        pkgout = out / "pkg" / name
-        package_sources(name, srcdir, pkgout)
-        rspdir = build / "pkg" / name / args.config
-        if rspdir.is_dir():
-            package_libraries(name, rspdir, build, pkgout)
-        collect_licenses(srcdir / "third_party", out / "licenses" / name)
-        packaged_names.add(name)
-        print(f"package {name}: from {srcdir}")
-    copy_local_blessed_packages(out, packaged_names)
+    tla_only = (args.profile == "tla")
+    if not tla_only:
+        for name, srcdir in packages:
+            pkgout = out / "pkg" / name
+            package_sources(name, srcdir, pkgout)
+            rspdir = build / "pkg" / name / args.config
+            if rspdir.is_dir():
+                package_libraries(name, rspdir, build, pkgout)
+            collect_licenses(srcdir / "third_party", out / "licenses" / name)
+            packaged_names.add(name)
+            print(f"package {name}: from {srcdir}")
+        copy_local_blessed_packages(out, packaged_names)
 
     copy_tracked("stdlib", out)
     copy_tracked("tools/tla", out)
     copy_tracked("packages/gfork_tla", out)
-    # Place any prebuilt TLA+ & standalone agent CLI tool binaries beside `out/goose`.
-    for src_tool, dst_tool in (
+    if tla_only:
+        # `packages/gfork_tla/audit.goose` imports `gfork_opt`; bundle it so source fallback works standalone.
+        copy_tracked("packages/gfork_opt", out)
+    # Place any prebuilt TLA+ (& in full profile, standalone agent CLI) tool binaries beside `out/goose`.
+    tool_pairs = [
         ("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"),
         ("tla_auto", "tla-auto"), ("gfork_tla", "gfork_tla"),
-        ("ggrep", "ggrep"), ("gfd", "gfd"), ("gdu", "gdu"), ("gjq", "gjq"), ("gawk", "gawk"),
-    ):
+    ]
+    if not tla_only:
+        tool_pairs.extend([
+            ("ggrep", "ggrep"), ("gfd", "gfd"), ("gdu", "gdu"),
+            ("gjq", "gjq"), ("gawk", "gawk"), ("gmem", "gmem"),
+        ])
+    for src_tool, dst_tool in tool_pairs:
         dst_path = out / (dst_tool + EXE_SUFFIX)
         if dst_path.exists():
             continue
@@ -411,10 +423,11 @@ def main():
             if cand.is_file():
                 copy_file(cand, dst_path)
                 break
-    copy_tracked("docs", out)
-    copy_tracked("samples", out, skip=SAMPLES_HARNESS)
-    for rel in ("README.md", "LICENSE", "vscode/goose-language.vsix", "vscode/README.md",
-                "vscode/LICENSE"):
+    if not tla_only:
+        copy_tracked("docs", out)
+        copy_tracked("samples", out, skip=SAMPLES_HARNESS)
+    for rel in (("README.md", "LICENSE") if tla_only else
+                ("README.md", "LICENSE", "vscode/goose-language.vsix", "vscode/README.md", "vscode/LICENSE")):
         if (REPO_ROOT / rel).is_file():
             copy_file(REPO_ROOT / rel, out / rel)
     collect_licenses(REPO_ROOT / "third_party", out / "licenses")

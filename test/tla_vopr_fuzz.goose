@@ -10,18 +10,6 @@
 //   [5/5] Clean `MAX_EVAL_DEPTH` termination on deliberately non-terminating recursion (no stack overflow crash!).
 import std, os, fs, proc, sim, cas;
 
-fn resolve_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-    } else {
-        if file_exists("/home/dadhi/goose_wsl_mod/goose") { out.append("/home/dadhi/goose_wsl_mod/goose"); return; }
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-    }
-    out.append("goose");
-}
-
 fn norm_slashes(s: const u8[:], out: u8[>..]&) {
     out.clear();
     for b in s { out.push(if b == '\\' { '/' } else { b }); }

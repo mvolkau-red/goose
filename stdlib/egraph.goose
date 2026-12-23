@@ -250,6 +250,16 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
             wrapped = true;
         }
         g.dirty_classes.clear();
+        var cls_rep: u32[>..] = [];
+        if PROVE {
+            cls_rep.resize(g.parent.len, 0xFFFFFFFF);
+            for ri in 0..g.nodes.len {
+                let rc = find(g, g.node_cls[ri]) as i64;
+                if rc >= 0 && rc < cls_rep.len && cls_rep[rc] == 0xFFFFFFFF {
+                    cls_rep[rc] = ri as! u32;
+                }
+            }
+        }
         let use_worklist = !wrapped && ndirty > 0 && ncls > 0 && (ndirty * 2 < ncls) && g.dirty_mark.len == ncls;
         if use_worklist {
             let cur_gen = g.dirty_gen;
@@ -280,7 +290,8 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
                 if prev != null {
                     let pcls = find(g, prev);
                     if pcls != cls {
-                        let _ = merge_proved<PROVE>(g, pf, pcls, cls, PROOF_RULE_CONGRUENCE);
+                        let ln = if PROVE && pcls < cls_rep.len { cls_rep[pcls] } else { 0xFFFFFFFF };
+                        let _ = merge_proved<PROVE>(g, pf, pcls, cls, PROOF_RULE_CONGRUENCE, ln, i as! u32);
                     }
                     if same_node && pcls == cls {
                         g.nodes[w] = n;
@@ -289,6 +300,7 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
                     }
                 } else {
                     let _ = g.hashcons.insert(n, cls);
+                    if PROVE && cls < cls_rep.len && cls_rep[cls] == 0xFFFFFFFF { cls_rep[cls] = i as! u32; }
                     g.nodes[w] = n;
                     g.node_cls[w] = cls;
                     w += 1;
@@ -308,10 +320,12 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
                 if prev != null {
                     let pcls = find(g, prev);
                     if pcls != cls {
-                        let _ = merge_proved<PROVE>(g, pf, pcls, cls, PROOF_RULE_CONGRUENCE);
+                        let ln = if PROVE && pcls < cls_rep.len { cls_rep[pcls] } else { 0xFFFFFFFF };
+                        let _ = merge_proved<PROVE>(g, pf, pcls, cls, PROOF_RULE_CONGRUENCE, ln, i as! u32);
                     }
                 } else {
                     let _ = g.hashcons.insert(n, cls);
+                    if PROVE && cls < cls_rep.len { cls_rep[cls] = i as! u32; }
                     g.nodes[w] = n;
                     g.node_cls[w] = cls;
                     w += 1;
@@ -695,16 +709,20 @@ const PROOF_RULE_DBSP_RULE:  u16 = 11;
 const PROOF_SOUND_MASK:      u64 = (1 << 12) - 1; // Bitmask of Z3-verified sound rule IDs (0..11)
 
 struct ProofStep {
-    lhs_cls: u32 = 0,
-    rhs_cls: u32 = 0,
-    rule_id: u16 = 0,
+    lhs_cls:  u32 = 0,
+    rhs_cls:  u32 = 0,
+    rule_id:  u16 = 0,
+    lhs_node: u32 = 0xFFFFFFFF,
+    rhs_node: u32 = 0xFFFFFFFF,
 }
 
 root struct ProofForest {
-    enabled:  bool     = false,
-    pf_par:   u32[>..] = [],
-    pf_rule:  u16[>..] = [],
-    n_merges: i64      = 0,
+    enabled:     bool     = false,
+    pf_par:      u32[>..] = [],
+    pf_rule:     u16[>..] = [],
+    pf_lhs_node: u32[>..] = [],
+    pf_rhs_node: u32[>..] = [],
+    n_merges:    i64      = 0,
 }
 
 fn proof_sync_size(pf: ProofForest&, n_cls: i64) {
@@ -712,6 +730,8 @@ fn proof_sync_size(pf: ProofForest&, n_cls: i64) {
         let id = pf.pf_par.len as! u32;
         pf.pf_par.push(id);
         pf.pf_rule.push(0);
+        pf.pf_lhs_node.push(0xFFFFFFFF);
+        pf.pf_rhs_node.push(0xFFFFFFFF);
     }
 }
 
@@ -747,18 +767,26 @@ fn proof_reroot(pf: ProofForest&, x: u32) -> bool {
         let child = path[k - 1];
         let parent = path[k];
         let r = pf.pf_rule[child];
+        let ln = pf.pf_lhs_node[child];
+        let rn = pf.pf_rhs_node[child];
         pf.pf_par[parent] = child;
         pf.pf_rule[parent] = r;
+        // CP-183: Swap congruence witness `(lhs_node, rhs_node)` when reversing edge orientation!
+        pf.pf_lhs_node[parent] = rn;
+        pf.pf_rhs_node[parent] = ln;
         k -= 1;
     }
     pf.pf_par[x] = x;
     pf.pf_rule[x] = 0;
+    pf.pf_lhs_node[x] = 0xFFFFFFFF;
+    pf.pf_rhs_node[x] = 0xFFFFFFFF;
     return true;
 }
 
 // Records a union justification edge `(a == b by rule_id)` directly between endpoints `a` and `b`.
 // Zero-overhead when `PROVE == false` via `<const PROVE: bool>` monomorphization.
-fn merge_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&, a: u32, b: u32, rule_id: u16) -> bool {
+fn merge_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&, a: u32, b: u32, rule_id: u16,
+                                   lhs_node: u32 = 0xFFFFFFFF, rhs_node: u32 = 0xFFFFFFFF) -> bool {
     let ok = merge(g, a, b);
     if PROVE {
         if ok && pf.enabled {
@@ -770,12 +798,16 @@ fn merge_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&, a: u32, b: u32,
                     if proof_reroot(pf, a) {
                         pf.pf_par[a] = b;
                         pf.pf_rule[a] = rule_id;
+                        pf.pf_lhs_node[a] = lhs_node;
+                        pf.pf_rhs_node[a] = rhs_node;
                         pf.n_merges += 1;
                     }
                 } else {
                     if proof_reroot(pf, b) {
                         pf.pf_par[b] = a;
                         pf.pf_rule[b] = rule_id;
+                        pf.pf_lhs_node[b] = rhs_node;
+                        pf.pf_rhs_node[b] = lhs_node;
                         pf.n_merges += 1;
                     }
                 }
@@ -825,17 +857,23 @@ fn explain(pf: const ProofForest&, a: u32, b: u32, steps_out: ProofStep[>..]&) -
         ia -= 1;
         ib -= 1;
     }
-    // Walk up `a -> lca`, then walk down `lca -> b`.
+    // Walk up `a -> lca`, then walk down `lca -> b` (swapping witness nodes on downward reversed edges!).
     for k in 0..ia {
         let u = pa[k];
         let v = pa[k + 1];
-        steps_out.push(ProofStep { lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[u] });
+        steps_out.push(ProofStep {
+            lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[u],
+            lhs_node: pf.pf_lhs_node[u], rhs_node: pf.pf_rhs_node[u],
+        });
     }
     var k = ib;
     while k > 0 {
         let u = pb[k];
         let v = pb[k - 1];
-        steps_out.push(ProofStep { lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[v] });
+        steps_out.push(ProofStep {
+            lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[v],
+            lhs_node: pf.pf_rhs_node[v], rhs_node: pf.pf_lhs_node[v],
+        });
         k -= 1;
     }
     return true;
@@ -1268,19 +1306,17 @@ fn match_nodes_par_with<MatchFn>(n_init: i64,
     }
 }
 
-// Stage 48C (`CP-159`): Generic 2-phase parallel saturation wave for custom IRs (ML/JS/SQL/index rewrites):
-//   - Phase 1: Flattens `g.parent` and builds O(N) `cls_csr` once; invokes trailing block `MatchFn(i, nodes, node_cls, parent, csr_offs, csr_data)`
-//     across `0..n_init` (using `par for` when `n_init >= 1024` on non-WASI) emitting fixed-size `NodeMatchBatch` records.
-//   - Phase 2: Canonical ordered commit in `(i, act)` order honoring `BackoffScheduler` & configurable `max_nodes`,
-//     followed by congruence `rebuild(g)`.
-fn saturate_par_with<MatchFn>(g: EGraph&, sc: BackoffScheduler&,
-                              max_nodes: i64 = 16384) -> i64 {
+// Stage 48C (`CP-159`) + Stage 49C (`CP-183`): Generic 2-phase parallel saturation wave with opt-in `PROVE` ProofForest!
+// `PROVE = false` compiles `ProofForest` completely away (0.0% perf tax on non-proving callers).
+fn saturate_par_with_proved<const PROVE: bool, MatchFn>(g: EGraph&, sc: BackoffScheduler&, pf: ProofForest&,
+                                                        max_nodes: i64 = 16384) -> i64 {
     flatten_parents(g);
+    if PROVE { if pf.enabled { proof_sync_size(pf, g.parent.len); } }
     sched_begin_iter(sc);
     let cap = if max_nodes > 0 { max_nodes } else { 16384 };
     let n_init = g.nodes.len;
     if n_init == 0 || n_init > cap {
-        rebuild(g);
+        rebuild_proved<PROVE>(g, pf);
         return 0;
     }
     var cls_csr = csr::CsrSlice<u32> {};
@@ -1307,12 +1343,20 @@ fn saturate_par_with<MatchFn>(g: EGraph&, sc: BackoffScheduler&,
             } else if act.kind == ACT_SHL_CONST {
                 rhs = add_bin(g, OP_SHL, act.a, add_const(g, act.imm));
             }
-            if merge(g, act.lhs_cls, rhs) {
+            if merge_proved<PROVE>(g, pf, act.lhs_cls, rhs, act.proof_id) {
                 merges += 1;
                 if rf < NUM_RULE_FAMILIES { sched_record_hit(sc, rf); }
             }
         }
     }
-    rebuild(g);
+    rebuild_proved<PROVE>(g, pf);
     return merges;
+}
+
+fn saturate_par_with<MatchFn>(g: EGraph&, sc: BackoffScheduler&,
+                              max_nodes: i64 = 16384) -> i64 {
+    var dummy_pf = ProofForest {};
+    return saturate_par_with_proved<false>(g, sc, dummy_pf, max_nodes) { i, nodes, ncls, par, offs, data =>
+        MatchFn(i, nodes, ncls, par, offs, data)
+    };
 }

@@ -275,18 +275,7 @@ fn verify_ab_outputs(hw_out: const u8[:], sw_out: const u8[:], require_hw: bool,
     return ok, hw_caps, sw_caps, n_leaves;
 }
 
-fn find_goose_bin(out: u8[>..]&) {
-    out.clear();
-    let e = env("GOOSE_BIN", out);
-    if e && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-        out.append("goose.exe");
-    } else {
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-        out.append("goose");
-    }
-}
+fn find_goose_bin(out: u8[>..]&) { resolve_goose_bin(out); }
 
 fn main() {
     let av = args();

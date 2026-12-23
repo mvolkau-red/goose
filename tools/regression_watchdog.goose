@@ -13,6 +13,8 @@ import os;
 import proc;
 import fs;
 import blake3;
+import json;
+import sim;
 import time;
 
 const FUZZER_PATH: const u8[:] = "test/compiler_laws_fuzz.goose";
@@ -38,18 +40,7 @@ fn split_lines(src: const u8[:], starts: i64[>..]&, ends: i64[>..]&) {
     }
 }
 
-fn rebuild_from_mask(src: const u8[:], starts: const i64[:], ends: const i64[:],
-                     keep: const u8[:], out: u8[>..]&) {
-    out.clear();
-    for i in 0..keep.len {
-        if keep[i] != 0 && i < starts.len && i < ends.len {
-            out.append(src[starts[i]..ends[i]]);
-        }
-    }
-}
-
-// Generic `ddmin` line-level delta shrinker: retains the minimal subset of lines for which
-// trailing block `F(candidate)` returns `true`, respecting a hard monotonic wall-clock deadline.
+// Generic `ddmin` line-level delta shrinker delegating to `sim::shrink_ops_ddmin` (`CP-186a`).
 fn delta_shrink<F>(src: const u8[:], out: u8[>..]&, clk: const time::SystemClock&,
                    t0: time::MonoNs, budget_ms: i64) -> i64 {
     var starts: i64[>..] = [];
@@ -61,73 +52,24 @@ fn delta_shrink<F>(src: const u8[:], out: u8[>..]&, clk: const time::SystemClock
         out.append(src);
         return n;
     }
-    var keep: u8[>..] = [];
-    for _ in 0..n { keep.push(1); }
+    var idxs: i64[>..] = [];
+    for i in 0..n { idxs.push(i); }
+    var kept_idxs: i64[>..] = [];
     var cand: u8[>..] = [];
-    var gran: i64 = 2;
-    var active: i64 = n;
     var steps: i64 = 0;
-    while active > 1 && steps < 64 {
-        if budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms {
-            break;
-        }
-        var reduced = false;
-        let chunk = if active / gran > 0 { active / gran } else { 1 };
-        var cidx: i64 = 0;
-        while cidx < active && steps < 64 {
-            if budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms {
-                break;
-            }
-            var trial: u8[>..] = [];
-            trial.append(keep[..]);
-            var seen: i64 = 0;
-            var dropped: i64 = 0;
-            for i in 0..n {
-                if trial[i] != 0 {
-                    if seen >= cidx && seen < cidx + chunk {
-                        trial[i] = 0;
-                        dropped += 1;
-                    }
-                    seen += 1;
-                }
-            }
-            if dropped > 0 && dropped < active {
-                rebuild_from_mask(src, starts[..], ends[..], trial[..], cand);
-                steps += 1;
-                if F(cand[..]) {
-                    keep.clear();
-                    keep.append(trial[..]);
-                    active -= dropped;
-                    reduced = true;
-                    break;
-                }
-            }
-            cidx += chunk;
-        }
-        if reduced {
-            if gran > 2 { gran -= 1; }
+    let _ = sim::shrink_ops_ddmin(idxs[..], kept_idxs) { sub =>
+        if steps >= 64 || (budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms) {
+            true
         } else {
-            if chunk == 1 { break; }
-            gran = if gran * 2 < active { gran * 2 } else { active };
+            cand.clear();
+            for li in sub { cand.append(src[starts[li]..ends[li]]); }
+            steps += 1;
+            !F(cand[..])
         }
-    }
-    rebuild_from_mask(src, starts[..], ends[..], keep[..], out);
-    return active;
-}
-
-fn json_escape(s: const u8[:], out: u8[>..]&) {
-    out.push('"');
-    for i in 0..s.len {
-        let c = s[i];
-        if c == '"' { out.append("\\\""); }
-        else if c == '\\' { out.append("\\\\"); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 { out.push(' '); }
-        else { out.push(c); }
-    }
-    out.push('"');
+    };
+    out.clear();
+    for li in kept_idxs { out.append(src[starts[li]..ends[li]]); }
+    return kept_idxs.len;
 }
 
 // Evaluates a candidate program against ALL 6 soundness oracles by delegating to
@@ -206,13 +148,13 @@ fn record_dedup_report(out_dir: const u8[:], seen_sigs: u8[>..]&, sig_hex: const
 
     var j: u8[>..] = [];
     j.append("{\"blake3\":");
-    json_escape(sig_hex, j);
+    json::format_string(j, sig_hex);
     format(j, ",\"seed\":", seed, ",\"family\":", fam, ",\"replay\":");
-    json_escape(str("goose run tools/regression_watchdog.goose -- --replay ", seed, " --family ", fam), j);
+    json::format_string(j, str("goose run tools/regression_watchdog.goose -- --replay ", seed, " --family ", fam)[..]);
     j.append(",\"reason\":");
-    json_escape(reason, j);
+    json::format_string(j, reason);
     j.append(",\"reproducer\":");
-    json_escape(gpath[..], j);
+    json::format_string(j, gpath[..]);
     j.append("}\n");
     if !write_file(jpath, j) {
         eprint("watchdog: failed to write metadata ", jpath);

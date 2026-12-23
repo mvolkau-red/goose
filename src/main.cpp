@@ -1526,6 +1526,9 @@ auto-resolve `Raft.tla` + sibling `Raft.cfg` (checking `./`, `specs/`, `tla/`,
 `docs/design/`, failing closed if ambiguous).
 
 Verbs:
+  init      Initialize `.gfork/store.v1`, CI workflow, & `.agents/skills/tla-review/SKILL.md`
+  review    98/2 deterministic TLA+ PR/MR review (--base, --format=agent|review-md|md|json,
+            --finalize findings.json [--verify-patch fix.diff])
   audit     Fast Tier (<1s) static + single-BFS audit (--deep, --faults, --unfair,
             --trace, --base [ref|json], --fail-on error|warn|regression,
             --format=text|md|json|sarif)
@@ -2092,11 +2095,12 @@ static bool PrebuiltToolIsFresh(const string &bin, const string &pkg_dir) {
     auto bin_mt = filesystem::last_write_time(filesystem::path(bin), ec);
     if (ec) return false;
     if (!pkg_dir.empty()) {
-        for (const char *src : { "core.goose", "audit.goose", "shrink.goose", "gfork_tla.goose", "cli.goose" }) {
-            string p = cat(pkg_dir, "/", src);
-            if (!FileExists(p)) continue;
-            auto smt = filesystem::last_write_time(filesystem::path(p), ec);
-            if (!ec && smt > bin_mt) return false;
+        for (auto &ent : filesystem::directory_iterator(filesystem::path(pkg_dir), ec)) {
+            if (ec) break;
+            std::error_code e2;
+            if (!ent.is_regular_file(e2) || e2 || ent.path().extension() != ".goose") continue;
+            auto smt = ent.last_write_time(e2);
+            if (!e2 && smt > bin_mt) return false;
         }
     }
     return true;
@@ -4329,7 +4333,8 @@ int Main(int argc, char **argv) {
     bool apply_proven = false;
     uint64_t simseed = 1;
     int64_t simsteps = 1000, sim_explore_n = 0, sim_explore_depth = 8;
-    string query_kind, query_fn, query_sources, query_invalidators, query_require;
+    string query_kind, query_fn, query_sources, query_invalidators, query_require, query_tables;
+    bool has_query_tables = false;
     bool query_assumptions = false;
     string dump_smt_dir;
     double comptimelimit = 0;
@@ -4495,8 +4500,9 @@ int Main(int argc, char **argv) {
         }
         else if (arg.rfind("--format=", 0) == 0 || (arg == "--format" && i + 1 < argc)) {
             verdict_format = arg.rfind("--format=", 0) == 0 ? arg.substr(9) : string(argv[++i]);
-            if (verdict_format != "text" && verdict_format != "json" && verdict_format != "sarif") {
-                fprintf(stderr, "--format takes text, json, or sarif, not %s\n", verdict_format.c_str());
+            if (verdict_format != "text" && verdict_format != "json" && verdict_format != "sarif" &&
+                verdict_format != "jsonl" && verdict_format != "slab") {
+                fprintf(stderr, "--format takes text, json, sarif, jsonl, or slab, not %s\n", verdict_format.c_str());
                 return 1;
             }
             if (verdict_format == "json") json = true;
@@ -4584,6 +4590,14 @@ int Main(int argc, char **argv) {
         } else if (arg == "--require" && i + 1 < argc) {
             if (!query_require.empty()) query_require += ',';
             query_require += argv[++i];
+        } else if (arg.rfind("--table=", 0) == 0) {
+            has_query_tables = true;
+            if (!query_tables.empty()) query_tables += ',';
+            query_tables += arg.substr(8);
+        } else if (arg == "--table" && i + 1 < argc) {
+            has_query_tables = true;
+            if (!query_tables.empty()) query_tables += ',';
+            query_tables += argv[++i];
         }
         else if (arg == "--stacks") stacks = true;
         else if (arg == "--stack-reserve" && i + 1 < argc) {
@@ -4944,6 +4958,11 @@ int Main(int argc, char **argv) {
         // CP-172: default `--fp-contract=off` under certified builds to prevent cross-OS Clang-vs-GCC FMA drift.
         if (fp_contract.empty()) fp_contract = "off";
     }
+    if ((verdict_format == "jsonl" || verdict_format == "slab") &&
+        !(verb == "query" && !files.empty() && files[0] == "tables")) {
+        fprintf(stderr, "--format=%s is only supported for `goose query tables`\n", verdict_format.c_str());
+        return 1;
+    }
     if (audit && !verdict && verdict_format == "sarif") {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
         return 1;
@@ -5303,12 +5322,26 @@ int Main(int argc, char **argv) {
             nocgen = true;
             nobce = true;
             noz3 = true;
+        } else if (!files.empty() && files[0] == "tables" && files.size() == 2) {
+            query_kind = "tables";
+            string qfile = filesystem::path(ResolveGooseStem(files[1])).lexically_normal().generic_string();
+            while (qfile.rfind("./", 0) == 0) qfile.erase(0, 2);
+            files = { qfile };
+            if (verdict_format == "text") verdict_format = "jsonl";
+            if (verdict_format != "jsonl" && verdict_format != "slab") {
+                fprintf(stderr, "goose query tables supports --format=jsonl or slab\n");
+                return 1;
+            }
+            nocgen = true;
+            nobce = true;
+            noz3 = true;
         } else {
             fprintf(stderr,
                     "usage:\n"
                     "  goose query validity <file.goose> <Fn|*> <sources> <invalidators> [--format=text|json]\n"
                     "  goose query effects <file.goose> [Fn|*] [--require ...] [--assumptions] [--format=text|json]\n"
                     "  goose query goals <file.goose> [--format=text|json]\n"
+                    "  goose query tables <file.goose> [--table=<csv|all>] [--format=jsonl|slab]\n"
                     "  goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
                     "  goose query cache [file.goose] [--format=text|json]\n");
             return 1;
@@ -5729,6 +5762,10 @@ int Main(int argc, char **argv) {
         }
         if (verb == "query" && query_kind == "goals") {
             return RunQueryGoals(ast, verdict_format, stdout);
+        }
+        if (verb == "query" && query_kind == "tables") {
+            purity->RefreshTrapEffects();
+            return RunQueryTables(ast, *purity, query_tables, has_query_tables, verdict_format, stdout);
         }
         if (verb == "query" && query_kind == "effects" && nobce && noz3) {
             purity->RefreshTrapEffects();

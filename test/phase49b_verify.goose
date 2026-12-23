@@ -9,17 +9,7 @@ import std, os, fs, proc, blake3, sim, storage_sim, gfork_core, gfork_kv, gfork_
 import gfork_search.code_features;
 import gfork_mem from "../packages/gfork_mem";
 
-fn find_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-        out.append("goose.exe");
-    } else {
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-        out.append("goose");
-    }
-}
+fn find_goose_bin(out: u8[>..]&) { resolve_goose_bin(out); }
 
 struct SafeNote {
     id:    i64 = 0,

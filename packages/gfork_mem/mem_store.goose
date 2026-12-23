@@ -882,9 +882,10 @@ fn mem_nap_fast(st: MemStore&, keep_head: i64 = 2, keep_tail: i64 = 2) -> i64 {
         if st.chunk_live[i] == 0 { continue; }
         let sp = st.spans[i];
         let is_stale = (sp.flags & MEM_FLAG_STALE_AST) != 0 || sp.valid_to_lsn != 0;
-        let is_pinned = i < kh || i >= n - kt ||
-                        (sp.flags & (MEM_FLAG_ESSENTIAL | MEM_FLAG_PINNED)) != 0 ||
-                        sp.trust >= 3;
+        let is_pinned = sp.trust >= 1 &&
+                        (i < kh || i >= n - kt ||
+                         (sp.flags & (MEM_FLAG_ESSENTIAL | MEM_FLAG_PINNED)) != 0 ||
+                         sp.trust >= 3);
         if is_stale {
             if !is_pinned {
                 st.chunk_live[i] = 0;

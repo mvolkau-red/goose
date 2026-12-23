@@ -8,3 +8,4 @@ samples/*.png
 __pycache__
 comptime-generated/
 .fetchcontent-cache
+.gfork/

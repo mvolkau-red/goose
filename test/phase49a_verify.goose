@@ -14,17 +14,7 @@ import gfork_mem from "../packages/gfork_mem";
 #check #run checks::import_cone("packages/gfork_search/code_features.goose", "stdlib/std.goose,stdlib/math.goose,stdlib/csr.goose,stdlib/vsimd.goose");
 #check #run checks::import_cone("packages/gfork_mem/sketch.goose", "stdlib/std.goose");
 
-fn find_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-        out.append("goose.exe");
-    } else {
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-        out.append("goose");
-    }
-}
+fn find_goose_bin(out: u8[>..]&) { resolve_goose_bin(out); }
 
 fn run_cmd(argv: const (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
     out.clear();

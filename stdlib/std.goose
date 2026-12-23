@@ -3384,3 +3384,11 @@ pure fn dbg<T>(x: T, loc: SrcLoc = SrcLoc {}) -> T {
     eprint("[dbg ", loc.file, ":", loc.line, " ", loc.func, "] ", x);
     return x;
 }
+
+// Stage 49C (`CP-186a`): Canonical SplitMix64 64-bit avalanche mixer (replaces duplicated `mix64` helpers).
+pure inline fn mix64(x: u64) -> u64 {
+    var z = x + 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}

@@ -14,7 +14,7 @@
 //   goose run tools/verify_claims.goose -- <manifest.json> [--json]
 //   goose --verdict=claims --format=json foo.goose | goose run tools/verify_claims.goose -- --stdin [--json]
 
-import std, os, json, proc, cas;
+import std, os, json, proc, cas, blake3, egraph;
 
 // Exact signed 128-bit integer `(hi: i64, lo: u64)` representing `hi * 2^64 + lo`.
 struct I128 {
@@ -43,6 +43,19 @@ pure fn i128_lt_zero(a: I128) -> bool {
     return a.hi < 0;
 }
 
+pure fn ends_with_ci(s: const u8[:], suf: const u8[:]) -> bool {
+    if s.len < suf.len { return false; }
+    let off = s.len - suf.len;
+    for i in 0..suf.len {
+        var a = s[off + i];
+        var b = suf[i];
+        if a >= 'A' && a <= 'Z' { a += 32; }
+        if b >= 'A' && b <= 'Z' { b += 32; }
+        if a != b { return false; }
+    }
+    return true;
+}
+
 pure fn is_hex64(s: const u8[:]) -> bool {
     if s.len != 64 { return false; }
     for b in s {
@@ -67,15 +80,16 @@ struct Edge {
 }
 
 struct VerifyStats {
-    bce_claims:    i64 = 0,
-    bce_subproofs: i64 = 0,
-    bce_paths:     i64 = 0,
-    bce_cycles:    i64 = 0,
-    z3_claims:     i64 = 0,
-    egraph_claims: i64 = 0,
-    prism_claims:  i64 = 0,
-    failures:      i64 = 0,
-    has_claims:    bool = false,
+    bce_claims:     i64 = 0,
+    bce_subproofs:  i64 = 0,
+    bce_paths:      i64 = 0,
+    bce_cycles:     i64 = 0,
+    z3_claims:      i64 = 0,
+    egraph_claims:  i64 = 0,
+    prism_claims:   i64 = 0,
+    superopt_claims: i64 = 0,
+    failures:       i64 = 0,
+    has_claims:     bool = false,
 }
 
 fn fail_msg(st: VerifyStats&, errors: u8[>..]&, msg: const u8[:]) {
@@ -335,23 +349,224 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                         bi += 1;
                     };
                 } else if ck == "egraph" {
-                    // Stage 48A: Unified `claims.egraph` ProofForest receipt check.
+                    // Stage 49C (`CP-183`): Close live `claims.egraph` stub by calling canonical
+                    // `egraph::verify_proof` + `PROOF_SOUND_MASK` + congruence witness verification!
                     var ei: i64 = 0;
+                    var flat_steps: egraph::ProofStep[>..] = [];
+                    var flat_max_cls: i64 = -1;
+                    var flat_bad = false;
+                    var saw_chain_obj = false;
+                    var saw_flat_step = false;
                     json::each_element(r) {
-                        var lhs: i64 = -1;
-                        var rhs: i64 = -1;
-                        var rule: i64 = -1;
+                        var has_steps_arr = false;
+                        var src_cls: i64 = -1;
+                        var dst_cls: i64 = -1;
+                        var n_cls: i64 = -1;
+                        var custom_mask: i64 = 0;
+                        var has_custom_mask = false;
+                        var z3_smt_h: u8[>..] = [];
+                        var w_ops: i64[>..] = [];
+                        var w_imms: i64[>..] = [];
+                        var c_steps: egraph::ProofStep[>..] = [];
+                        var c_bad = false;
+                        // Flat-step fields (back-compat when element is `{lhs, rhs, rule}`)
+                        var flhs: i64 = -1;
+                        var frhs: i64 = -1;
+                        var frule: i64 = -1;
+                        var fln: i64 = -1;
+                        var frn: i64 = -1;
                         json::each_member_decoded(r) { ek =>
-                            if ek == "lhs" { lhs = json::read_int(r); }
-                            else if ek == "rhs" { rhs = json::read_int(r); }
-                            else if ek == "rule" { rule = json::read_int(r); }
+                            if ek == "src" { src_cls = json::read_int(r); }
+                            else if ek == "dst" { dst_cls = json::read_int(r); }
+                            else if ek == "n_cls" { n_cls = json::read_int(r); }
+                            else if ek == "sound_mask" { custom_mask = json::read_int(r); has_custom_mask = true; }
+                            else if ek == "z3_smt_hash" { read_str_into(r, z3_smt_h, scratch); }
+                            else if ek == "nodes" {
+                                json::each_element(r) {
+                                    var nop: i64 = -1;
+                                    var nimm: i64 = 0;
+                                    json::each_member_decoded(r) { nk =>
+                                        if nk == "op" { nop = json::read_int(r); }
+                                        else if nk == "imm" { nimm = json::read_int(r); }
+                                        else { json::skip(r); }
+                                    };
+                                    w_ops.push(nop);
+                                    w_imms.push(nimm);
+                                };
+                            } else if ek == "steps" {
+                                has_steps_arr = true;
+                                json::each_element(r) {
+                                    var sl: i64 = -1; var sr: i64 = -1; var srl: i64 = -1;
+                                    var sln: i64 = -1; var srn: i64 = -1;
+                                    var has_sln = false; var has_srn = false;
+                                    json::each_member_decoded(r) { sk =>
+                                        if sk == "lhs" { sl = json::read_int(r); }
+                                        else if sk == "rhs" { sr = json::read_int(r); }
+                                        else if sk == "rule" { srl = json::read_int(r); }
+                                        else if sk == "lhs_node" { sln = json::read_int(r); has_sln = true; }
+                                        else if sk == "rhs_node" { srn = json::read_int(r); has_srn = true; }
+                                        else { json::skip(r); }
+                                    };
+                                    let u32_max: i64 = 4294967295;
+                                    if sl < 0 || sl > u32_max || sr < 0 || sr > u32_max || srl < 0 || srl >= 64 ||
+                                       (has_sln && (sln < 0 || sln > u32_max)) || (has_srn && (srn < 0 || srn > u32_max)) {
+                                        c_bad = true;
+                                    } else {
+                                        c_steps.push(egraph::ProofStep {
+                                            lhs_cls: sl as! u32, rhs_cls: sr as! u32, rule_id: srl as! u16,
+                                            lhs_node: if has_sln { sln as! u32 } else { 0xFFFFFFFF },
+                                            rhs_node: if has_srn { srn as! u32 } else { 0xFFFFFFFF },
+                                        });
+                                    }
+                                };
+                            } else if ek == "lhs" { flhs = json::read_int(r); }
+                            else if ek == "rhs" { frhs = json::read_int(r); }
+                            else if ek == "rule" { frule = json::read_int(r); }
+                            else if ek == "lhs_node" { fln = json::read_int(r); }
+                            else if ek == "rhs_node" { frn = json::read_int(r); }
                             else { json::skip(r); }
                         };
                         st.egraph_claims += 1;
-                        if lhs < 0 || rhs < 0 || rule < 0 {
-                            fail_msg(st, errors, str("egraph[", ei, "]: negative lhs/rhs/rule id"));
+                        let u32_max_c: i64 = 4294967295;
+                        if has_steps_arr {
+                            saw_chain_obj = true;
+                            var mask: u64 = egraph::PROOF_SOUND_MASK;
+                            if has_custom_mask {
+                                if custom_mask < 0 {
+                                    c_bad = true;
+                                } else {
+                                    let cm = custom_mask as! u64;
+                                    if (cm & (~egraph::PROOF_SOUND_MASK)) != 0 {
+                                        if !is_hex64(z3_smt_h[..]) { c_bad = true; }
+                                        else { mask = cm; }
+                                    } else {
+                                        mask = cm;
+                                    }
+                                }
+                            }
+                            if c_bad || src_cls < 0 || src_cls > u32_max_c || dst_cls < 0 || dst_cls > u32_max_c ||
+                               n_cls <= 0 || n_cls > u32_max_c ||
+                               !egraph::verify_proof(src_cls as! u32, dst_cls as! u32, n_cls, c_steps[..], mask) {
+                                fail_msg(st, errors, str("egraph[", ei, "]: ProofForest chain verification failed"));
+                            } else {
+                                // Congruence witness check: `PROOF_RULE_CONGRUENCE` steps MUST match witness `(op, imm)`.
+                                for cs in c_steps {
+                                    if cs.rule_id == egraph::PROOF_RULE_CONGRUENCE {
+                                        let li = cs.lhs_node as i64;
+                                        let ri = cs.rhs_node as i64;
+                                        if li < 0 || li >= w_ops.len || ri < 0 || ri >= w_ops.len ||
+                                           w_ops[li] < 0 || w_ops[li] != w_ops[ri] || w_imms[li] != w_imms[ri] {
+                                            fail_msg(st, errors, str("egraph[", ei, "]: congruence witness op/imm mismatch"));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            saw_flat_step = true;
+                            if flhs < 0 || flhs > u32_max_c || frhs < 0 || frhs > u32_max_c ||
+                               frule < 0 || frule >= 64 || frule == (egraph::PROOF_RULE_CONGRUENCE as i64) ||
+                               fln > u32_max_c || frn > u32_max_c {
+                                flat_bad = true;
+                            } else {
+                                if flhs > flat_max_cls { flat_max_cls = flhs; }
+                                if frhs > flat_max_cls { flat_max_cls = frhs; }
+                                flat_steps.push(egraph::ProofStep {
+                                    lhs_cls: flhs as! u32, rhs_cls: frhs as! u32, rule_id: frule as! u16,
+                                    lhs_node: if fln >= 0 { fln as! u32 } else { 0xFFFFFFFF },
+                                    rhs_node: if frn >= 0 { frn as! u32 } else { 0xFFFFFFFF },
+                                });
+                            }
                         }
                         ei += 1;
+                    };
+                    if saw_flat_step {
+                        if saw_chain_obj || flat_bad || flat_steps.len == 0 ||
+                           !egraph::verify_proof(flat_steps[0].lhs_cls, flat_steps[flat_steps.len - 1].rhs_cls,
+                                                 flat_max_cls + 1, flat_steps[..], egraph::PROOF_SOUND_MASK) {
+                            fail_msg(st, errors, "egraph: flat step chain failed canonical egraph::verify_proof");
+                        }
+                    }
+                } else if ck == "superopt" {
+                    // Stage 49C (`CP-183`): Unified `claims.superopt` (`gfork.superopt.v1`) verification!
+                    var si: i64 = 0;
+                    json::each_element(r) {
+                        var s_schema: u8[>..] = [];
+                        var s_target: u8[>..] = [];
+                        var s_in_h: u8[>..] = [];
+                        var s_out_h: u8[>..] = [];
+                        var s_eq: u8[>..] = [];
+                        var s_pay_h: u8[>..] = [];
+                        var s_core_h: u8[>..] = [];
+                        var s_pol: u8[>..] = [];
+                        var s_seeds: i64 = 0;
+                        var s_suite = false;
+                        var s_api = false;
+                        var g_fp_off = false;
+                        var g_vec_ok = false;
+                        var g_spill: i64 = -1;
+                        var g_hw_k: u8[>..] = [];
+                        var has_gates = false;
+                        var adv_savi: f64 = -1.0;
+                        var claims_speedup = false;
+                        json::each_member_decoded(r) { sk =>
+                            if sk == "schema" { read_str_into(r, s_schema, scratch); }
+                            else if sk == "target" { read_str_into(r, s_target, scratch); }
+                            else if sk == "input_blake3" { read_str_into(r, s_in_h, scratch); }
+                            else if sk == "output_blake3" { read_str_into(r, s_out_h, scratch); }
+                            else if sk == "equiv_kind" { read_str_into(r, s_eq, scratch); }
+                            else if sk == "proof_payload_hash" { read_str_into(r, s_pay_h, scratch); }
+                            else if sk == "core_blake3" { read_str_into(r, s_core_h, scratch); }
+                            else if sk == "anti_golf_policy" { read_str_into(r, s_pol, scratch); }
+                            else if sk == "corpus_seeds" { s_seeds = json::read_int(r); }
+                            else if sk == "full_suite_pass" { s_suite = json::read_bool(r); }
+                            else if sk == "api_contract_audit" { s_api = json::read_bool(r); }
+                            else if sk == "claims_speedup" { claims_speedup = json::read_bool(r); }
+                            else if sk == "gates" {
+                                has_gates = true;
+                                json::each_member_decoded(r) { gk =>
+                                    if gk == "fp_contract_off" { g_fp_off = json::read_bool(r); }
+                                    else if gk == "vec_missed_zero" { g_vec_ok = json::read_bool(r); }
+                                    else if gk == "ptx_local_spill_bytes" { g_spill = json::read_int(r); }
+                                    else if gk == "hw_leaf_parity_key" { read_str_into(r, g_hw_k, scratch); }
+                                    else { json::skip(r); }
+                                };
+                            } else if sk == "advisory" {
+                                json::each_member_decoded(r) { ak =>
+                                    if ak == "savi_wealth" { adv_savi = json::read_number(r); }
+                                    else { json::skip(r); }
+                                };
+                            } else { json::skip(r); }
+                        };
+                        st.superopt_claims += 1;
+                        let eq_ok = (s_eq[..] == "egraph_proof_forest") || (s_eq[..] == "z3_qf_bv") || (s_eq[..] == "diff_fuzz_exact");
+                        let is_native_tgt = ends_with_ci(s_target[..], ".goose") || ends_with_ci(s_target[..], ".ptx") ||
+                                            ends_with_ci(s_target[..], ".spv") || ends_with_ci(s_target[..], ".tla");
+                        let delim_safe = find_byte(s_target[..], '|') < 0 && find_byte(g_hw_k[..], '|') < 0;
+                        let savi_ok = (adv_savi == adv_savi) && ((adv_savi - adv_savi) == 0.0) && adv_savi >= 20.0;
+                        if s_schema[..] != "gfork.superopt.v1" || s_target.len == 0 || !delim_safe ||
+                           !is_hex64(s_in_h[..]) || !is_hex64(s_out_h[..]) || !is_hex64(s_pay_h[..]) || !eq_ok {
+                            fail_msg(st, errors, str("superopt[", si, "]: invalid gfork.superopt.v1 proof core fields"));
+                        } else if s_eq[..] == "diff_fuzz_exact" &&
+                                  (is_native_tgt || s_pol[..] != "external_compact" || s_seeds < 1000 || !s_suite || !s_api) {
+                            fail_msg(st, errors, str("superopt[", si, "]: oracle-downgrade firewall rejected diff_fuzz_exact"));
+                        } else if !has_gates || !g_fp_off || !g_vec_ok || g_spill != 0 {
+                            fail_msg(st, errors, str("superopt[", si, "]: mandatory gate failed (fp_contract_off/vec_missed_zero/ptx_spill=0)"));
+                        } else if (claims_speedup || s_eq[..] == "diff_fuzz_exact") && !savi_ok {
+                            fail_msg(st, errors, str("superopt[", si, "]: claimed speedup missing finite SAVI wealth >= 20.0"));
+                        } else {
+                            // Mandatory canonical hashed proof core digest (`M-S4`: rejects stripped or tampered core_blake3!).
+                            var core_buf: u8[>..] = [];
+                            format(core_buf, "gfork.superopt.v1|", s_target[..], "|", s_in_h[..], "|", s_out_h[..],
+                                   "|", s_eq[..], "|", s_pay_h[..], "|1|1|0|", g_hw_k[..]);
+                            var got_hx: u8[>..] = [];
+                            let got_dig = blake3::hash(core_buf[..]);
+                            blake3::to_hex(got_dig, got_hx);
+                            if !is_hex64(s_core_h[..]) || got_hx[..] != s_core_h[..] {
+                                fail_msg(st, errors, str("superopt[", si, "]: missing or mismatched core_blake3"));
+                            }
+                        }
+                        si += 1;
                     };
                 } else if ck == "prism_ovi" {
                     // Stage 48A: Unified `claims.prism_ovi` outward-rounded Tarski OVI cert check.
@@ -895,7 +1110,7 @@ fn run_self_test(as_json: bool) -> i64 {
 
     // M5: tamper 1 byte of `gfork.receipt.v1` key/digest vs content-derived key
     var ckey: u8[>..] = [];
-    cas::key_hex("claims_ok1", valid_manifest, ckey);
+    cas::key_hex("claims_ok2", valid_manifest, ckey);
     var bad_key = copy(ckey);
     bad_key[0] = if bad_key[0] == 'a' { 'b' } else { 'a' };
     var bad_rec: u8[>..] = [];
@@ -915,10 +1130,120 @@ fn run_self_test(as_json: bool) -> i64 {
         return 1;
     }
 
+    // ---- Stage 49C (`CP-183`) Superopt & ProofForest Mutants `M-S1..M-S5` (`5/5 -> 10/10`) ----
+    let h64_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    let h64_b = "2222222222222222222222222222222222222222222222222222222222222222";
+    let h64_p = "3333333333333333333333333333333333333333333333333333333333333333";
+    var core_ok: u8[>..] = [];
+    format(core_ok, "gfork.superopt.v1|kernel.goose|", h64_a, "|", h64_b, "|egraph_proof_forest|", h64_p, "|1|1|0|");
+    var core_hx: u8[>..] = [];
+    let core_dig = blake3::hash(core_ok[..]);
+    blake3::to_hex(core_dig, core_hx);
+
+    // Valid baseline with structured ProofForest + congruence witness + `claims.superopt` MUST PASS!
+    let valid_s = str(
+        "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",",
+        "\"bounds\":{\"bce_elided\":0,\"index_elided\":0,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"egraph\":[{\"src\":0,\"dst\":2,\"n_cls\":4,\"nodes\":[{\"op\":1,\"imm\":0},{\"op\":1,\"imm\":0}],",
+        "\"steps\":[{\"lhs\":0,\"rhs\":1,\"rule\":0,\"lhs_node\":0,\"rhs_node\":1},{\"lhs\":1,\"rhs\":2,\"rule\":2}]}],",
+        "\"superopt\":[{\"schema\":\"gfork.superopt.v1\",\"target\":\"kernel.goose\",",
+        "\"input_blake3\":\"", h64_a, "\",\"output_blake3\":\"", h64_b, "\",",
+        "\"equiv_kind\":\"egraph_proof_forest\",\"proof_payload_hash\":\"", h64_p, "\",",
+        "\"core_blake3\":\"", core_hx[..], "\",",
+        "\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
+        "\"advisory\":{\"savi_wealth\":25.0}}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(valid_s[..], st, errs) || st.superopt_claims != 1 {
+        eprint("verify_claims --self-test: FAIL (valid CP-183 superopt baseline rejected: ", errs[..], ")");
+        return 1;
+    }
+
+    // M-S1: Forged ProofForest witness (congruence op mismatch `op:1` vs `op:2` & disconnected chain)
+    let ms1 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"egraph\":[{\"src\":0,\"dst\":2,\"n_cls\":4,\"nodes\":[{\"op\":1,\"imm\":0},{\"op\":2,\"imm\":0}],",
+        "\"steps\":[{\"lhs\":0,\"rhs\":1,\"rule\":0,\"lhs_node\":0,\"rhs_node\":1},{\"lhs\":1,\"rhs\":2,\"rule\":2}]}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(ms1[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-S1 congruence op mismatch survived!)");
+        return 1;
+    }
+
+    // M-S2: Oracle Downgrade (native `.goose` kernel claiming `diff_fuzz_exact`, with valid `core_blake3`!)
+    var core_ms2: u8[>..] = [];
+    format(core_ms2, "gfork.superopt.v1|kernel.goose|", h64_a, "|", h64_b, "|diff_fuzz_exact|", h64_p, "|1|1|0|");
+    var hx_ms2: u8[>..] = [];
+    let d_ms2 = blake3::hash(core_ms2[..]);
+    blake3::to_hex(d_ms2, hx_ms2);
+    let ms2 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"superopt\":[{\"schema\":\"gfork.superopt.v1\",\"target\":\"kernel.goose\",",
+        "\"input_blake3\":\"", h64_a, "\",\"output_blake3\":\"", h64_b, "\",",
+        "\"equiv_kind\":\"diff_fuzz_exact\",\"proof_payload_hash\":\"", h64_p, "\",",
+        "\"core_blake3\":\"", hx_ms2[..], "\",",
+        "\"anti_golf_policy\":\"external_compact\",\"corpus_seeds\":2000,\"full_suite_pass\":true,\"api_contract_audit\":true,",
+        "\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
+        "\"advisory\":{\"savi_wealth\":30.0}}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(ms2[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-S2 native oracle downgrade survived!)");
+        return 1;
+    }
+
+    // M-S3: Gate Bypass (`ptx_local_spill_bytes: 16`, with valid `core_blake3`!)
+    let ms3 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"superopt\":[{\"schema\":\"gfork.superopt.v1\",\"target\":\"kernel.goose\",",
+        "\"input_blake3\":\"", h64_a, "\",\"output_blake3\":\"", h64_b, "\",",
+        "\"equiv_kind\":\"egraph_proof_forest\",\"proof_payload_hash\":\"", h64_p, "\",",
+        "\"core_blake3\":\"", core_hx[..], "\",",
+        "\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":16}}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(ms3[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-S3 PTX spill gate bypass survived!)");
+        return 1;
+    }
+
+    // M-S4: Output Tamper (1-byte flip in `output_blake3` vs `core_blake3`)
+    let h64_bad = "222222222222222222222222222222222222222222222222222222222222222f";
+    let ms4 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"superopt\":[{\"schema\":\"gfork.superopt.v1\",\"target\":\"kernel.goose\",",
+        "\"input_blake3\":\"", h64_a, "\",\"output_blake3\":\"", h64_bad, "\",",
+        "\"equiv_kind\":\"egraph_proof_forest\",\"proof_payload_hash\":\"", h64_p, "\",",
+        "\"core_blake3\":\"", core_hx[..], "\",",
+        "\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0}}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(ms4[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-S4 output_blake3 tamper survived!)");
+        return 1;
+    }
+
+    // M-S5: Weak External Fuzz (`external_compact` with `corpus_seeds: 10 < 1000`, with valid `core_blake3`!)
+    var core_ms5: u8[>..] = [];
+    format(core_ms5, "gfork.superopt.v1|dmax.js|", h64_a, "|", h64_b, "|diff_fuzz_exact|", h64_p, "|1|1|0|");
+    var hx_ms5: u8[>..] = [];
+    let d_ms5 = blake3::hash(core_ms5[..]);
+    blake3::to_hex(d_ms5, hx_ms5);
+    let ms5 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"superopt\":[{\"schema\":\"gfork.superopt.v1\",\"target\":\"dmax.js\",",
+        "\"input_blake3\":\"", h64_a, "\",\"output_blake3\":\"", h64_b, "\",",
+        "\"equiv_kind\":\"diff_fuzz_exact\",\"proof_payload_hash\":\"", h64_p, "\",",
+        "\"core_blake3\":\"", hx_ms5[..], "\",",
+        "\"anti_golf_policy\":\"external_compact\",\"corpus_seeds\":10,\"full_suite_pass\":true,\"api_contract_audit\":true,",
+        "\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
+        "\"advisory\":{\"savi_wealth\":5.0}}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(ms5[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-S5 weak external fuzz survived!)");
+        return 1;
+    }
+
     if as_json {
-        print("{\"ok\":true,\"killed\":", killed, ",\"total\":5}");
+        print("{\"ok\":true,\"killed\":", killed, ",\"total\":10}");
     } else {
-        print("verify_claims --self-test: PASS (", killed, "/5 planted faults rejected)");
+        print("verify_claims --self-test: PASS (", killed, "/10 planted faults rejected)");
     }
     return 0;
 }
@@ -1029,7 +1354,7 @@ fn main() {
     var cas_dir: u8[>..] = [];
     cas::discover_base_dir(path[..], cas_dir);
     var ckey: u8[>..] = [];
-    cas::key_hex("claims_ok1", buf[..], ckey);
+    cas::key_hex("claims_ok2", buf[..], ckey);
     var rec: u8[>..] = [];
     var st = VerifyStats {};
     var errors: u8[>..] = [];
@@ -1059,6 +1384,8 @@ fn main() {
                     else if pk == "bce_paths" { st.bce_paths = json::read_int(r); }
                     else if pk == "bce_cycles" { st.bce_cycles = json::read_int(r); }
                     else if pk == "z3_claims" { st.z3_claims = json::read_int(r); }
+                    else if pk == "egraph_claims" { st.egraph_claims = json::read_int(r); }
+                    else if pk == "superopt_claims" { st.superopt_claims = json::read_int(r); }
                     else { json::skip(r); }
                 };
             } else {
@@ -1078,6 +1405,8 @@ fn main() {
                ",\"bce_paths\":", st.bce_paths,
                ",\"bce_cycles\":", st.bce_cycles,
                ",\"z3_claims\":", st.z3_claims,
+               ",\"egraph_claims\":", st.egraph_claims,
+               ",\"superopt_claims\":", st.superopt_claims,
                ",\"failures\":", st.failures, "}");
         let _ = cas::put_receipt(ckey[..], "verify_claims", ok, payload[..], cas_dir[..]);
     }
