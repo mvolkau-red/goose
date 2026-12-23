@@ -6,12 +6,20 @@ import std, math, os, fs, bits, search, blake3, json;
 import gfork_search.code_features;
 import sketch;
 
-// Effect summary bits attached from `goose query effects --format=json` or static qualifiers.
+// Full 13-bit Axiom A3 effect summary bits (`CP-184a`: shared across `WorkspaceIndex` & `ArchInvariantView`).
 const EFF_PURE:      u32 = 1 << 0;
 const EFF_CHECKFREE: u32 = 1 << 1;
 const EFF_SIMD:      u32 = 1 << 2;
 const EFF_ALLOC:     u32 = 1 << 3;
 const EFF_BLOCKING:  u32 = 1 << 4;
+const EFF_IO:        u32 = 1 << 5;
+const EFF_FFI:       u32 = 1 << 6;
+const EFF_PANIC:     u32 = 1 << 7;
+const EFF_ATOMIC:    u32 = 1 << 8;
+const EFF_SECRET:    u32 = 1 << 9;
+const EFF_PII:       u32 = 1 << 10;
+const EFF_UNSAFE:    u32 = 1 << 11;
+const EFF_NONDET:    u32 = 1 << 12;
 
 const MAX_INDEX_FILE_BYTES: i64 = 1048576; // 1 MiB source cap per file for in-RAM index
 

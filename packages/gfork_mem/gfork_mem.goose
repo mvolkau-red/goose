@@ -4,5 +4,8 @@ namespace gfork_mem;
 
 import sketch;
 import code_index;
+import mem_store;
+import ppr_graph;
+import sync;
 
-const PACKAGE_VERSION: const u8[:] = "0.1.0";
+const PACKAGE_VERSION: const u8[:] = "0.2.0";
