@@ -232,6 +232,8 @@ fn main() {
     var asm_fns_cli: (const u8[:])[>..] = [];
     var as_json = false;
     var use_asm = false;
+    var verify_gates = false;
+    var fail_vec = false;
     var dsb_max: i64 = gfork_pack::DEFAULT_DSB_MAX_BYTES;
     var max_hot: i64 = 64;
     var i: i64 = 1;
@@ -240,6 +242,8 @@ fn main() {
         if a == "--format=json" { as_json = true; i += 1; continue; }
         if a == "--format=text" { as_json = false; i += 1; continue; }
         if a == "--asm" { use_asm = true; i += 1; continue; }
+        if a == "--verify-gates" { verify_gates = true; i += 1; continue; }
+        if a == "--fail-on-vec-missed" { verify_gates = true; fail_vec = true; i += 1; continue; }
         if starts_with(a, "--asm-fn=") { use_asm = true; asm_fns_cli.push(a[9..]); i += 1; continue; }
         if starts_with(a, "--profile=") { prof_path.clear(); prof_path.append(a[10..]); i += 1; continue; }
         if a == "--profile" && i + 1 < av.len { prof_path.clear(); prof_path.append(av[i + 1]); i += 2; continue; }
@@ -257,7 +261,7 @@ fn main() {
         i += 1;
     }
     if target.len == 0 {
-        eprint("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json] [--profile=<jsonl>] [--asm]");
+        eprint("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json] [--profile=<jsonl>] [--asm] [--verify-gates] [--fail-on-vec-missed]");
         exit(2);
     }
     var src: u8[>..] = [];
@@ -281,6 +285,35 @@ fn main() {
         if asm_fns_cli.len == 0 {
             for fnm in hot_fns { inspect_asm_mca(gbin[..], target[..], fnm, dsb_max, names, asm_results); }
         }
+    }
+
+    // CP-034 / CP-172: Optional `goose asm --verify-gates [--fail-on-vec-missed]` (PTX `.local` 0 B spill + vec-missed gate).
+    var gates_json: u8[>..] = [];
+    var gates_json_valid = false;
+    var gates_ok = true;
+    if verify_gates {
+        var gerr: u8[>..] = [];
+        var gav: (const u8[:])[>..] = [gbin[..], "asm", "--verify-gates", "--format=json"];
+        if fail_vec { gav.push("--fail-on-vec-missed"); }
+        gav.push(target[..]);
+        let grc = run_cmd(gav[..], gates_json, gerr);
+        let gtrim = gfork_pack::trim_ws(gates_json[..]);
+        var verdict_pass = false;
+        if gtrim.len > 0 && gtrim[0] == '{' {
+            var jr = json::reader(gtrim);
+            var vbuf: u8[>..] = [];
+            json::each_member(jr) { key =>
+                if key == "verdict" {
+                    vbuf.clear();
+                    let v = json::read_string(jr, vbuf);
+                    if v == "PASS" { verdict_pass = true; }
+                } else {
+                    json::skip(jr);
+                }
+            };
+            gates_json_valid = json::finish(jr);
+        }
+        gates_ok = (grc == 0) && gates_json_valid && verdict_pass;
     }
 
     var prof_recs: u8[>..] = [];
@@ -354,7 +387,13 @@ fn main() {
                 }
             };
         }
-        format(out, "],\"hot_warnings\":", n_hot_warns, ",\"dsb_warning_count\":", n_dsb_warns, "}\n");
+        format(out, "],\"hot_warnings\":", n_hot_warns, ",\"dsb_warning_count\":", n_dsb_warns,
+               ",\"asm_gates_ok\":", if gates_ok { "true" } else { "false" });
+        if verify_gates && gates_json_valid {
+            out.append(",\"asm_gates\":");
+            out.append(gfork_pack::trim_ws(gates_json[..]));
+        }
+        out.append("}\n");
     } else {
         format(out, "sympathy audit: ", target[..], " (stage1_reflection=", refl_ok, " structs=", structs.len, ")\n");
         for s in structs {
@@ -372,7 +411,13 @@ fn main() {
                    names[ar.name_off..ar.name_off + ar.name_len],
                    ": code_bytes=", ar.code_bytes, " ipc=", ar.ipc, " rthroughput=", ar.rthroughput, "\n");
         }
-        format(out, "summary: hot_warnings=", n_hot_warns, " dsb_warnings=", n_dsb_warns, "\n");
+        if verify_gates {
+            format(out, "  [ASM GATES] ", if gates_ok { "PASS" } else { "FAIL" },
+                   if fail_vec { " (--fail-on-vec-missed)" } else { "" }, "\n");
+        }
+        format(out, "summary: hot_warnings=", n_hot_warns, " dsb_warnings=", n_dsb_warns,
+               " asm_gates_ok=", gates_ok, "\n");
     }
     write_stdout(out[..]);
+    if verify_gates && !gates_ok { exit(1); }
 }

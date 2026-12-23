@@ -134,6 +134,7 @@ struct Z3RunConfig {
     string audit_json;
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
+    int z3_stats_top = 0;             // CP-172: `--z3-stats --top=N` (0 = show all)
     unsigned z3_quake = 0;
     string spec_lock_expected;
     string dump_smt_dir;        // `CP-141`: --dump-smt=<dir> (empty = disabled, 0 ns)

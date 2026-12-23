@@ -32,6 +32,12 @@
 
 #ifdef GOOSE_Z3
 #include <z3.h>
+#if defined(_MSC_VER)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <atomic>
 #include <filesystem>
 #include <thread>
@@ -338,8 +344,20 @@ struct ContractProver {
         return false;
     }
 
+    static bool EnsureZ3DllLoaded() {
+#if defined(_MSC_VER)
+        static int ok = -1;
+        if (ok < 0) ok = (LoadLibraryA("libz3.dll") != NULL) ? 1 : 0;
+        return ok != 0;
+#else
+        return true;
+#endif
+    }
+
     ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
         : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
+        if (!EnsureZ3DllLoaded())
+            throw CompileError { "Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose, or pass --no-z3)" };
         auto cfg = Z3_mk_config();
         if (!cfg) throw CompileError { "Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose, or pass --no-z3)" };
         c = Z3_mk_context(cfg);   // terms live as long as the context
@@ -7453,11 +7471,18 @@ struct ContractProver {
             std::sort(rows.begin(), rows.end(), [](const FnZ3Stat *a, const FnZ3Stat *b) {
                 return a->max_rl != b->max_rl ? a->max_rl > b->max_rl : a->name < b->name;
             });
+            size_t total_rows = rows.size();
+            if (cfg.z3_stats_top > 0 && rows.size() > (size_t)cfg.z3_stats_top)
+                rows.resize((size_t)cfg.z3_stats_top);
             for (auto fs : rows) {
                 unsigned pct = rlimit > 0 ? (unsigned)((fs->max_rl * 100) / rlimit) : 0;
                 fprintf(cfg.msgs, "z3-stats: %s queries=%d max_rlimit=%llu/%u (%u%%) total_rlimit=%llu%s\n",
                         fs->name.c_str(), fs->queries, (unsigned long long)fs->max_rl, rlimit, pct,
                         (unsigned long long)fs->total_rl, fs->warned ? " [HEADROOM>70%]" : "");
+            }
+            if (cfg.z3_stats_top > 0 && total_rows > rows.size()) {
+                fprintf(cfg.msgs, "z3-stats: showing top %zu of %zu functions (--top=0 for all)\n",
+                        rows.size(), total_rows);
             }
         }
         if (cfg.z3_quake > 0)

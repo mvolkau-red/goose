@@ -352,24 +352,38 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                         ImportError(filename, imp, e.msg);
                     }
                     auto it = declared.find(imp.path);
-                    if (fileidx == 0) {
-                        // The root declares the package, and imports its entry.
-                        if (it != declared.end())
-                            ImportError(filename, imp, cat("the package ", imp.path,
-                                                                " is declared twice"));
-                        string root;
-                        try {
-                            root = PackageRoot(src, imp.path);
-                            checkroot(imp.path, root);
-                        } catch (CompileError &e) {
-                            ImportError(filename, imp, e.msg);
+                    bool is_root_decl = (fileidx == 0);
+                    if (!is_root_decl && ast.runsites.count(fileidx)) {
+                        int orig_fi = fileidx;
+                        for (int hops = 0; hops < 64; hops++) {
+                            auto rit = ast.runsites.find(orig_fi);
+                            if (rit == ast.runsites.end()) break;
+                            orig_fi = rit->second.fileidx;
                         }
-                        ast.packages.push_back(Package { imp.path, root, false });
-                        if (!src.ispath) ast.packages.back().cachekey = GitCacheKey(src);
-                        LoadSidecar(ast.packages.back(), false, ast.target.os);
-                        auto dp = DeclaredPackage { src, (int)ast.packages.size() - 1,
-                                                    imp.line.line };
-                        it = declared.emplace(imp.path, dp).first;
+                        if (orig_fi == 0) is_root_decl = true;
+                    }
+                    if (is_root_decl) {
+                        // The root (or a root `#insert #run`, e.g. `app::wire`) declares the package.
+                        // CP-174 (GI-14b): deduplicate identical canonical package roots instead of failing "declared twice".
+                        if (it != declared.end()) {
+                            if (!SameSource(it->second.source, src))
+                                ImportError(filename, imp, cat("the package ", imp.path,
+                                                                " is declared twice"));
+                        } else {
+                            string root;
+                            try {
+                                root = PackageRoot(src, imp.path);
+                                checkroot(imp.path, root);
+                            } catch (CompileError &e) {
+                                ImportError(filename, imp, e.msg);
+                            }
+                            ast.packages.push_back(Package { imp.path, root, false });
+                            if (!src.ispath) ast.packages.back().cachekey = GitCacheKey(src);
+                            LoadSidecar(ast.packages.back(), false, ast.target.os);
+                            auto dp = DeclaredPackage { src, (int)ast.packages.size() - 1,
+                                                        imp.line.line };
+                            it = declared.emplace(imp.path, dp).first;
+                        }
                     } else {
                         // A requirement: satisfied by the root's declaration, or
                         // by the blessed table where the root declared nothing.
@@ -387,13 +401,13 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                                         ": add\n    import ", imp.path, " from \"",
                                         SourceForRoot(src, rootdir), "\";\nto ", rootpath,
                                         " (packages are declared by the root file only)"));
-                    } else if (fileidx != 0 && !SameSource(it->second.source, src)) {
+                    } else if (!is_root_decl && !SameSource(it->second.source, src)) {
                         ImportError(filename, imp,
                                     cat(ast.packages[pkg].name, " needs the package ", imp.path,
                                         " from ", src.text, ", which ", rootpath, ":",
                                         it->second.line, " declared from a different source, ",
                                         it->second.source.text));
-                    } else if (fileidx != 0 && it->second.source.ref != src.ref) {
+                    } else if (!is_root_decl && it->second.source.ref != src.ref) {
                         ast.Warn(LocOf(imp.line),
                                  cat(ast.packages[pkg].name, " needs the package ", imp.path,
                                      " at ", src.ref, ", which ", rootpath, ":", it->second.line,
@@ -401,7 +415,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     }
                     imppkg = it->second.pkg;
                     // What a package requires links after it (§5.5).
-                    if (fileidx != 0 && pkg != imppkg) {
+                    if (!is_root_decl && pkg != imppkg) {
                         auto &req = ast.packages[pkg].required;
                         if (std::find(req.begin(), req.end(), imppkg) == req.end())
                             req.push_back(imppkg);
@@ -2567,11 +2581,17 @@ static bool InsnIsRuntimeTrap(string_view insn) {
 
 static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     string file, fn_filter, cpu, cc, stdlib, ct_mode, opt_remarks_flt, fmt = "text";
-    bool use_mca = false, opt_remarks = false, verbose = false, verify_gates = false;
+    bool use_mca = false, opt_remarks = false, verbose = false, verify_gates = false, fail_on_vec_missed = false;
     for (int i = firstarg; i < argc; i++) {
         string a = argv[i];
         if (a == "--mca") use_mca = true;
         else if (a == "--verify-gates") verify_gates = true;
+        else if (a == "--fail-on-vec-missed") {
+            verify_gates = true;
+            fail_on_vec_missed = true;
+            opt_remarks = true;
+            if (opt_remarks_flt.empty()) opt_remarks_flt = "vec";
+        }
         else if (a == "--json") fmt = "json";
         else if (a.rfind("--format=", 0) == 0) fmt = a.substr(9);
         else if (a == "--format") {
@@ -2617,7 +2637,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         return 2;
     }
     if (file.empty() || (!verify_gates && fn_filter.empty())) {
-        fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] [--ct=strict|loop] [--verify-gates] [--format=text|json] <file.goose> [Fn]\n");
+        fprintf(stderr, "usage: goose asm [--cpu=native] [--mca] [--opt-remarks] [--ct=strict|loop] [--verify-gates] [--fail-on-vec-missed] [--format=text|json] <file.goose> [Fn]\n");
         return 1;
     }
     file = ResolveGooseStem(file);
@@ -2626,8 +2646,9 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         return 2;
     }
     struct GateTarget {
-        string qname, mangled;
-        bool is_checkfree = false, is_ct = false, is_secret = false;
+        string qname, leaf, mangled, src_base;
+        int start_line = 0, end_line = 0;
+        bool is_checkfree = false, is_ct = false, is_secret = false, is_vec = false, is_gpu = false;
     };
     vector<GateTarget> gate_targets;
     if (verify_gates) {
@@ -2686,21 +2707,41 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             for (auto sf : gast.functions) {
                 if (!sf || sf->isextern || sf->isnested || gast.StdlibFile(sf->line.fileidx)) continue;
                 bool is_cf = sf->checkfree;
-                bool is_ct = false, is_sec = false;
+                bool is_ct = false, is_sec = false, is_hot = false, allow_vm = false;
+                bool is_gpu = Ast::IsGpuKernel(sf);
                 for (auto &nt : sf->notes) {
                     if (nt.name == "constant_time") is_ct = true;
                     if (nt.name == "secret") is_sec = true;
+                    if (nt.name == "hot") is_hot = true;
+                    if (nt.name == "allow_vec_missed") allow_vm = true;
                 }
                 for (auto &pm : sf->params) if (type_has_secret(pm.type)) is_sec = true;
                 for (auto rt : sf->rets) if (type_has_secret(rt)) is_sec = true;
-                if (!is_cf && !is_ct && !is_sec) continue;
+                bool is_vec = fail_on_vec_missed && (sf->issimd || is_hot) && !allow_vm;
+                if (!is_cf && !is_ct && !is_sec && !is_vec && !is_gpu) continue;
                 if (!fn_filter.empty() && sf->name != fn_filter && sf->qname != fn_filter) continue;
                 string mg;
                 for (size_t k = 0; k < sf->qname.size(); k++) {
                     if (sf->qname[k] == ':' && k + 1 < sf->qname.size() && sf->qname[k + 1] == ':') { mg += '_'; k++; }
                     else mg += sf->qname[k];
                 }
-                gate_targets.push_back({ string(sf->qname), mg, is_cf, is_ct, is_sec });
+                string sbase;
+                if (sf->line.fileidx >= 0 && sf->line.fileidx < (int)gast.sources.size()) {
+                    const auto &sp = gast.sources[sf->line.fileidx].first;
+                    auto sl = sp.find_last_of("/\\");
+                    sbase = sl == string::npos ? sp : sp.substr(sl + 1);
+                }
+                int max_ln = sf->line.line;
+                if (sf->body) {
+                    function<void(Node *)> scan_ln = [&](Node *nd) {
+                        if (!nd) return;
+                        if (nd->line.fileidx == sf->line.fileidx && nd->line.line > max_ln) max_ln = nd->line.line;
+                        RunChildren(nd, scan_ln);
+                    };
+                    scan_ln(sf->body);
+                }
+                gate_targets.push_back({ string(sf->qname), string(sf->name), mg, sbase, sf->line.line, max_ln,
+                                         is_cf, is_ct, is_sec, is_vec, is_gpu });
             }
         } catch (CompileError &e) {
             fprintf(stderr, "error: goose asm --verify-gates: parse failed: %s\n", e.msg.c_str());
@@ -2744,9 +2785,9 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     }
     if (verbose) bcmd.push_back("-v");
     bcmd.push_back(file);
-    auto bres = RunProcess(bcmd, "", verbose || opt_remarks);
+    auto bres = RunProcess(bcmd, "", verbose || (opt_remarks && !verify_gates));
     if (!bres.started || bres.code != 0) {
-        if (!verbose && !opt_remarks) fputs(bres.output.c_str(), stderr);
+        if (!verbose && !(opt_remarks && !verify_gates)) fputs(bres.output.c_str(), stderr);
         return bres.code ? bres.code : 1;
     }
     string disasm;
@@ -3142,10 +3183,164 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         return traps;
     };
     if (verify_gates) {
+        // CP-172: Parse compiler vectorization-missed remarks and map C-file line numbers to enclosing Goose functions.
+        struct VecMiss { string file, base, cfn; int line; string text; };
+        vector<VecMiss> vec_misses;
+        if (fail_on_vec_missed && !bres.output.empty()) {
+            // Map C file -> sorted list of (start_line, c_fn_name) for top-level C function definitions.
+            unordered_map<string, vector<pair<int, string>>> cfn_map;
+            auto lookup_cfn = [&](const string &cpath, int lno) -> string {
+                if (cpath.empty() || lno <= 0) return "";
+                auto it = cfn_map.find(cpath);
+                if (it == cfn_map.end()) {
+                    vector<pair<int, string>> fns;
+                    string src;
+                    if (LoadFile(cpath, src)) {
+                        int cur_ln = 1, depth = 0;
+                        for (size_t sp = 0; sp < src.size(); ) {
+                            auto nl = src.find('\n', sp);
+                            if (nl == string::npos) nl = src.size();
+                            string_view line(src.data() + sp, nl - sp);
+                            sp = nl + 1;
+                            if (depth == 0) {
+                                auto ob = line.find('{');
+                                auto cp = ob == string_view::npos ? string_view::npos : line.rfind(')', ob);
+                                size_t op = string_view::npos;
+                                if (cp != string_view::npos) {
+                                    int pdepth = 0;
+                                    for (size_t pk = cp + 1; pk > 0; pk--) {
+                                        char ch = line[pk - 1];
+                                        if (ch == ')') pdepth++;
+                                        else if (ch == '(') {
+                                            pdepth--;
+                                            if (pdepth == 0) { op = pk - 1; break; }
+                                        }
+                                    }
+                                }
+                                if (op != string_view::npos && op > 0) {
+                                    size_t ne = op;
+                                    while (ne > 0 && (line[ne - 1] == ' ' || line[ne - 1] == '\t')) ne--;
+                                    size_t ns = ne;
+                                    while (ns > 0 && (isalnum((unsigned char)line[ns - 1]) || line[ns - 1] == '_')) ns--;
+                                    if (ne > ns) {
+                                        string nm(line.substr(ns, ne - ns));
+                                        if (nm != "if" && nm != "for" && nm != "while" && nm != "switch" && nm != "struct" && nm != "enum")
+                                            fns.emplace_back(cur_ln, std::move(nm));
+                                    }
+                                }
+                            }
+                            for (char ch : line) {
+                                if (ch == '{') depth++;
+                                else if (ch == '}' && depth > 0) depth--;
+                            }
+                            cur_ln++;
+                        }
+                    }
+                    it = cfn_map.emplace(cpath, std::move(fns)).first;
+                }
+                const auto &fns = it->second;
+                string found;
+                for (auto &[sln, nm] : fns) {
+                    if (sln <= lno) found = nm;
+                    else break;
+                }
+                return found;
+            };
+            for (size_t p = 0; p < bres.output.size(); ) {
+                auto nl = bres.output.find('\n', p);
+                if (nl == string::npos) nl = bres.output.size();
+                string ln = bres.output.substr(p, nl - p);
+                p = nl + 1;
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                bool is_miss = (ln.find("loop not vectorized") != string::npos) ||
+                               (ln.find("couldn't vectorize loop") != string::npos) ||
+                               (ln.find("not vectorized:") != string::npos) ||
+                               (ln.find("C5002:") != string::npos);
+                if (!is_miss) continue;
+                // Deduplicate verbose Clang `-Rpass-analysis` lines when `-Rpass-missed` is also emitted.
+                if (ln.find("-Rpass-analysis=") != string::npos) continue;
+                // Parse `<path>:<line>:` (handles Win32 `C:\...` drive prefix) or `<path>(<line>):`.
+                string fpath, base; int lno = 0;
+                for (size_t k = 2; k + 1 < ln.size(); k++) {
+                    if (ln[k] == ':' && isdigit((unsigned char)ln[k + 1])) {
+                        size_t j = k + 1;
+                        while (j < ln.size() && isdigit((unsigned char)ln[j])) j++;
+                        if (j < ln.size() && (ln[j] == ':' || ln[j] == ' ')) {
+                            fpath = ln.substr(0, k);
+                            auto sl = fpath.find_last_of("/\\");
+                            base = sl == string::npos ? fpath : fpath.substr(sl + 1);
+                            lno = atoi(ln.substr(k + 1, j - k - 1).c_str());
+                            break;
+                        }
+                    }
+                }
+                if (lno == 0) {
+                    auto lp = ln.find('(');
+                    auto rp = lp == string::npos ? string::npos : ln.find(')', lp + 1);
+                    if (lp != string::npos && rp != string::npos && rp > lp + 1) {
+                        bool alld = true;
+                        for (size_t j = lp + 1; j < rp; j++) if (!isdigit((unsigned char)ln[j])) { alld = false; break; }
+                        if (alld) {
+                            fpath = ln.substr(0, lp);
+                            auto sl = fpath.find_last_of("/\\");
+                            base = sl == string::npos ? fpath : fpath.substr(sl + 1);
+                            lno = atoi(ln.substr(lp + 1, rp - lp - 1).c_str());
+                        }
+                    }
+                }
+                string cfn = (fpath.size() >= 2 && fpath.compare(fpath.size() - 2, 2, ".c") == 0)
+                                 ? lookup_cfn(fpath, lno) : string();
+                vec_misses.push_back({ fpath, base, cfn, lno, ln });
+            }
+        }
+        // CP-034: Extract embedded PTX blobs from `bin` to verify 0 B `.local` spills per `#gpu::kernel`.
+        string bin_bytes;
+        bool has_gpu_targets = false;
+        for (auto &gt : gate_targets) if (gt.is_gpu) { has_gpu_targets = true; break; }
+        unordered_map<string, size_t> ptx_local_spills;
+        if (has_gpu_targets && LoadFile(bin, bin_bytes)) {
+            const string hdr = ".version 6.0\n";
+            for (size_t pos = 0; (pos = bin_bytes.find(hdr, pos)) != string::npos; pos += hdr.size()) {
+                size_t end = bin_bytes.find('\0', pos);
+                if (end == string::npos) end = bin_bytes.size();
+                if (end > pos + 262144) end = pos + 262144;
+                string_view blob(bin_bytes.data() + pos, end - pos);
+                auto ep = blob.find(".visible .entry ");
+                if (ep == string_view::npos) continue;
+                size_t ns = ep + 16;
+                size_t ne = ns;
+                while (ne < blob.size() && (isalnum((unsigned char)blob[ne]) || blob[ne] == '_')) ne++;
+                if (ne == ns) continue;
+                string kname(blob.substr(ns, ne - ns));
+                size_t spills = 0;
+                for (size_t lp = 0; lp < blob.size(); ) {
+                    auto nl = blob.find('\n', lp);
+                    if (nl == string_view::npos) nl = blob.size();
+                    auto line = blob.substr(lp, nl - lp);
+                    lp = nl + 1;
+                    auto f = line.find_first_not_of(" \t\r");
+                    if (f == string_view::npos) continue;
+                    line.remove_prefix(f);
+                    // Strip optional PTX guard predicate (`@p0` / `@!p1`) before checking `st.local`/`ld.local`.
+                    if (!line.empty() && line[0] == '@') {
+                        auto sp = line.find_first_of(" \t");
+                        if (sp != string_view::npos) {
+                            line.remove_prefix(sp);
+                            auto f2 = line.find_first_not_of(" \t");
+                            if (f2 != string_view::npos) line.remove_prefix(f2);
+                        }
+                    }
+                    if (line.rfind(".local", 0) == 0 || line.rfind("st.local", 0) == 0 || line.rfind("ld.local", 0) == 0)
+                        spills++;
+                }
+                auto it = ptx_local_spills.find(kname);
+                if (it == ptx_local_spills.end() || spills > it->second) ptx_local_spills[kname] = spills;
+            }
+        }
         struct GateRes {
             string qname, status, detail;
-            bool is_cf = false, is_ct = false, is_sec = false;
-            size_t syms = 0, insns = 0, traps = 0, ct_viols = 0;
+            bool is_cf = false, is_ct = false, is_sec = false, is_vec = false, is_gpu = false;
+            size_t syms = 0, insns = 0, traps = 0, ct_viols = 0, vec_misses = 0, ptx_spills = 0;
         };
         vector<GateRes> gres;
         size_t n_checked = 0, n_passed = 0, n_failed = 0;
@@ -3154,6 +3349,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             GateRes gr;
             gr.qname = gt.qname;
             gr.is_cf = gt.is_checkfree; gr.is_ct = gt.is_ct; gr.is_sec = gt.is_secret;
+            gr.is_vec = gt.is_vec; gr.is_gpu = gt.is_gpu;
             vector<string> syms;
             for (auto &[sname, sb] : all_syms) {
                 if (is_goose_exact(sname, gt.qname) || is_goose_exact(sname, gt.mangled))
@@ -3161,7 +3357,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             }
             std::sort(syms.begin(), syms.end());
             gr.syms = syms.size();
-            if (syms.empty()) {
+            bool need_cpu_sym = gt.is_checkfree || gt.is_ct || gt.is_secret;
+            if (need_cpu_sym && syms.empty()) {
                 n_checked++;
                 gr.status = "FAIL";
                 gr.detail = "verified target missing from audit binary (inlined, dead-stripped, or uncalled)";
@@ -3170,15 +3367,42 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 continue;
             }
             n_checked++;
-            gr.traps = count_sym_traps_transitive(syms, gr.insns);
-            if (gt.is_ct || gt.is_secret) {
-                size_t ct_insns = 0, ct_callees = 0;
-                vector<string> ct_viols;
-                run_ct_check(syms, eff_ct, ct_insns, ct_callees, ct_viols);
-                gr.ct_viols = ct_viols.size();
-                if (!ct_viols.empty() && gr.detail.empty()) gr.detail = ct_viols[0];
+            if (need_cpu_sym) {
+                gr.traps = count_sym_traps_transitive(syms, gr.insns);
+                if (gt.is_ct || gt.is_secret) {
+                    size_t ct_insns = 0, ct_callees = 0;
+                    vector<string> ct_viols;
+                    run_ct_check(syms, eff_ct, ct_insns, ct_callees, ct_viols);
+                    gr.ct_viols = ct_viols.size();
+                    if (!ct_viols.empty() && gr.detail.empty()) gr.detail = ct_viols[0];
+                }
             }
-            bool ok = (gr.traps == 0) && (gr.ct_viols == 0);
+            if (gt.is_vec) {
+                for (auto &vm : vec_misses) {
+                    bool by_cfn = !vm.cfn.empty() &&
+                                  (is_goose_exact(vm.cfn, gt.qname) || is_goose_exact(vm.cfn, gt.mangled));
+                    bool by_loc = !vm.base.empty() && vm.base == gt.src_base &&
+                                  vm.line >= gt.start_line && vm.line <= gt.end_line;
+                    bool by_sym = vm.cfn.empty() && vm.base.empty() &&
+                                  (vm.text.find(gt.mangled) != string::npos || vm.text.find(gt.qname) != string::npos);
+                    if (by_cfn || by_loc || by_sym) {
+                        gr.vec_misses++;
+                        if (gr.detail.empty()) gr.detail = vm.text;
+                    }
+                }
+            }
+            if (gt.is_gpu) {
+                for (auto &cand : { gt.mangled, gt.leaf, gt.qname }) {
+                    auto it = ptx_local_spills.find(cand);
+                    if (it != ptx_local_spills.end()) {
+                        gr.ptx_spills = max(gr.ptx_spills, it->second);
+                        break;
+                    }
+                }
+                if (gr.ptx_spills > 0 && gr.detail.empty())
+                    gr.detail = cat("PTX kernel emitted ", gr.ptx_spills, " .local spill op(s) (0 B gate violated)");
+            }
+            bool ok = (gr.traps == 0) && (gr.ct_viols == 0) && (gr.vec_misses == 0) && (gr.ptx_spills == 0);
             if (ok) {
                 gr.status = "PASS";
                 n_passed++;
@@ -3197,18 +3421,23 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             for (size_t gi = 0; gi < gres.size(); gi++) {
                 auto &g = gres[gi];
                 printf("%s{\"fn\":%s,\"checkfree\":%s,\"constant_time\":%s,\"secret\":%s,"
-                       "\"status\":%s,\"syms\":%zu,\"insns\":%zu,\"traps\":%zu,\"ct_violations\":%zu,\"detail\":%s}",
+                       "\"vec_target\":%s,\"gpu_kernel\":%s,"
+                       "\"status\":%s,\"syms\":%zu,\"insns\":%zu,\"traps\":%zu,\"ct_violations\":%zu,"
+                       "\"vec_missed\":%zu,\"ptx_local_spills\":%zu,\"detail\":%s}",
                        gi ? "," : "", JsonQ(g.qname).c_str(),
                        g.is_cf ? "true" : "false", g.is_ct ? "true" : "false", g.is_sec ? "true" : "false",
-                       JsonQ(g.status).c_str(), g.syms, g.insns, g.traps, g.ct_viols, JsonQ(g.detail).c_str());
+                       g.is_vec ? "true" : "false", g.is_gpu ? "true" : "false",
+                       JsonQ(g.status).c_str(), g.syms, g.insns, g.traps, g.ct_viols,
+                       g.vec_misses, g.ptx_spills, JsonQ(g.detail).c_str());
             }
             printf("]}\n");
         } else {
             printf("; [goose asm --verify-gates] %s: %s (checked=%zu passed=%zu failed=%zu)\n",
                    file.c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed);
             for (auto &g : gres) {
-                printf("  [%s] %s (insns=%zu traps=%zu ct_viols=%zu%s%s)\n",
+                printf("  [%s] %s (insns=%zu traps=%zu ct_viols=%zu vec_missed=%zu ptx_spills=%zu%s%s)\n",
                        g.status.c_str(), g.qname.c_str(), g.insns, g.traps, g.ct_viols,
+                       g.vec_misses, g.ptx_spills,
                        g.detail.empty() ? "" : " - ", g.detail.c_str());
             }
         }
@@ -4122,6 +4351,7 @@ int Main(int argc, char **argv) {
     int z3bounds = 0;
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
+    int z3_stats_top = 0;
     unsigned z3_quake = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     string verdict_format = "text";
@@ -4156,7 +4386,7 @@ int Main(int argc, char **argv) {
     }
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
-    string ccrequest, docname, targettriple, cpuarch, ltomode, pgogen, pgouse;
+    string ccrequest, docname, targettriple, cpuarch, ltomode, pgogen, pgouse, fp_contract;
     // The inlining at its highest: what a run or build defaults to
     // (DEFAULTOPTLEVEL, optimize.h). The C compiler optimizes whatever the
     // level, unless --debug (Builder::CFlags).
@@ -4409,6 +4639,23 @@ int Main(int argc, char **argv) {
         } else if (arg == "--z3-bounds") z3bounds = 1;
         else if (arg == "--z3-bounds=hot") z3bounds = 2;
         else if (arg == "--z3-stats") z3_stats = true;
+        else if (arg.rfind("--top=", 0) == 0 || (arg == "--top" && i + 1 < argc)) {
+            const char *val = arg.rfind("--top=", 0) == 0 ? arg.c_str() + 6 : argv[++i];
+            char *end = nullptr; errno = 0;
+            long long v = strtoll(val, &end, 10);
+            if (!end || end == val || *end || errno == ERANGE || v < 0 || v > INT_MAX) {
+                fprintf(stderr, "--top takes a non-negative integer: %s\n", val);
+                return 1;
+            }
+            z3_stats_top = (int)v;
+        }
+        else if (arg.rfind("--fp-contract=", 0) == 0 || (arg == "--fp-contract" && i + 1 < argc)) {
+            fp_contract = arg.rfind("--fp-contract=", 0) == 0 ? arg.substr(14) : string(argv[++i]);
+            if (fp_contract != "off" && fp_contract != "fast") {
+                fprintf(stderr, "--fp-contract takes off or fast, not %s\n", fp_contract.c_str());
+                return 1;
+            }
+        }
         else if ((arg == "--z3-rlimit" || arg == "--z3-quake") && i + 1 < argc) {
             char *end = nullptr; const char *val = argv[++i]; errno = 0;
             long long v = strtoll(val, &end, 10);
@@ -4667,6 +4914,7 @@ int Main(int argc, char **argv) {
     // library, and the C goes to the program's build directory (build.h).
     BuildOptions buildopts;
     buildopts.target = targetspec;
+    buildopts.fp_contract = fp_contract;
     string builddir;
     if (profilename == "fast") fastbuild = true;
     else if (profilename == "release") releasebuild = true;
@@ -4691,7 +4939,11 @@ int Main(int argc, char **argv) {
     // Stage 48A: Single-shot `goose build --verdict=full` compiles & embeds `.note.gfork.cert`
     // directly after full verification passes (eliminating check-vs-build TOCTOU!).
     bool build_with_cert = (verb == "build" && verdict && verdict_mode == "full");
-    if (build_with_cert) nocgen = false;
+    if (build_with_cert) {
+        nocgen = false;
+        // CP-172: default `--fp-contract=off` under certified builds to prevent cross-OS Clang-vs-GCC FMA drift.
+        if (fp_contract.empty()) fp_contract = "off";
+    }
     if (audit && !verdict && verdict_format == "sarif") {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
         return 1;
@@ -5128,7 +5380,7 @@ int Main(int argc, char **argv) {
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
-                                   outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib };
+                                   outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib, fp_contract };
         outname.clear();
     }
     if (splitn > 1 && (standalone || shared || forcejit ||
@@ -5882,7 +6134,7 @@ int Main(int argc, char **argv) {
             auto t_z3 = chrono::steady_clock::now();
             Z3RunConfig zcfg { z3bounds, contractsreport, contractstest, contractsmutate, stats,
                                contracts_require_proved, contracts_off, verdict, verdict_format, msgs,
-                               verdict_mode, audit_json, z3_rlimit, z3_stats, z3_quake, spec_lock_expected,
+                               verdict_mode, audit_json, z3_rlimit, z3_stats, z3_stats_top, z3_quake, spec_lock_expected,
                                dump_smt_dir };
             if (build_with_cert) zcfg.cert_json_out = &build_cert_json;
             if (deliver_full) {

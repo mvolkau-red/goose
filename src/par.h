@@ -117,8 +117,18 @@ struct ParCheck {
                     return p;
                 }
                 if (v && Inside(v) && v->type->kind == TY_ARRAY && Fixed(v->type)) {
+                    if (!Fixed(ix->exprtype)) { p.why = "through a reference or slice in the element"; return p; }
+                    for (auto n : path)
+                        if (!Fixed(n->exprtype)) { p.why = "through a reference or slice in the element"; return p; }
                     p.kind = LOCAL;   // An element of a fixed array the body made.
                     return p;
+                }
+                // CP-174 (GI-13b): peel through field accesses / nested fixed-array indices
+                // to reach loop-local fixed values (e.g. `h0.v[r] = 0.0`, `mat[i][j] = x`, `out[tid].v[r] = 0.0`).
+                if (ix->obj && ix->obj->exprtype && ix->obj->exprtype->kind == TY_ARRAY && Fixed(ix->obj->exprtype)) {
+                    path.push_back(lv);
+                    lv = ix->obj;
+                    continue;
                 }
                 if (v && !Inside(v)) {
                     p.why = cat("the element `", v->name, "[...]` is not at the loop's own index");

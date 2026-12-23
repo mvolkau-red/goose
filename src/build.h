@@ -38,10 +38,11 @@ struct BuildOptions {
     string pgo_use;           // --pgo-use=<path>: PGO profile path/directory
     string pgo_use_hash;      // Content/stat hash of pgo_use so regenerated profiles bust cache
     bool staticlib = false;   // --static-lib: build a self-contained static archive (.a/.lib)
+    string fp_contract;       // CP-172: --fp-contract=off|fast (defaults to "off" under --verdict=full)
     string cert_json;         // Stage 48A: `goose build --verdict=full` `.note.gfork.cert` / `.gfcert` JSON payload
 
     bool HasCustomProfile() const {
-        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty();
+        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty();
     }
 };
 
@@ -123,6 +124,7 @@ struct Builder {
         } else if (IsWasm() && !opts.cpu.empty()) {
             Append(tag, "-cpu_", opts.cpu);
         }
+        if (!opts.fp_contract.empty()) Append(tag, "-fpc_", opts.fp_contract);
         if (include_pic && (opts.shared || opts.staticlib)) tag += "-pic";
         return tag;
     }
@@ -258,6 +260,15 @@ struct Builder {
                 f.push_back(cat(pfx, "-Rpass-analysis=", re));
             } else {
                 f.push_back("/Qvec-report:2");
+            }
+        }
+        if (!opts.fp_contract.empty() && tc.name != "tcc") {
+            if (tc.style == "msvc" && !IsClangCl()) {
+                f.push_back("/fp:precise");
+                if (opts.fp_contract == "fast") f.push_back("/fp:contract");
+            } else {
+                const char *pfx = IsClangCl() ? "/clang:" : "";
+                f.push_back(cat(pfx, "-ffp-contract=", opts.fp_contract));
             }
         }
         for (auto &c : tc.cflags) f.push_back(c);

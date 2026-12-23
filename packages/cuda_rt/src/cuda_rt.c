@@ -184,6 +184,7 @@ typedef struct {
 typedef struct {
     void *ptr;
     CUcontext ctx;
+    size_t cap;
 } DirectStageEntry;
 
 typedef struct {
@@ -260,12 +261,13 @@ static int ctx_unregister_locked(CUcontext ctx) {
     return 1;
 }
 
-static void direct_stage_record_locked(void *ptr, CUcontext ctx) {
+static void direct_stage_record_locked(void *ptr, CUcontext ctx, size_t cap) {
     if (!ptr || !ctx) return;
     for (int i = 0; i < DIRECT_STAGE_MAX; i++) {
         if (!g_direct_stage[i].ptr) {
             g_direct_stage[i].ptr = ptr;
             g_direct_stage[i].ctx = ctx;
+            g_direct_stage[i].cap = cap;
             return;
         }
     }
@@ -277,10 +279,33 @@ static CUcontext direct_stage_take_locked(void *ptr) {
             CUcontext c = g_direct_stage[i].ctx;
             g_direct_stage[i].ptr = NULL;
             g_direct_stage[i].ctx = NULL;
+            g_direct_stage[i].cap = 0;
             return c;
         }
     }
     return NULL;
+}
+
+static int stage_lookup_cap(void *ptr, size_t *cap_out) {
+    if (!ptr || !cap_out) return 0;
+    cu_lock();
+    for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+        if (g_stage_pool[i].ptr == ptr) {
+            int ok = g_stage_pool[i].in_use != 0;
+            if (ok) *cap_out = g_stage_pool[i].cap;
+            cu_unlock();
+            return ok;
+        }
+    }
+    for (int i = 0; i < DIRECT_STAGE_MAX; i++) {
+        if (g_direct_stage[i].ptr == ptr) {
+            *cap_out = g_direct_stage[i].cap;
+            cu_unlock();
+            return 1;
+        }
+    }
+    cu_unlock();
+    return 0;
 }
 
 static int evict_one_idle_locked(CUcontext cur_ctx, void **evicted, CUcontext *evicted_ctx, int *nev) {
@@ -344,7 +369,7 @@ static void *stage_acquire(size_t nbytes) {
         }
         if (cur_ctx) {
             cu_lock();
-            direct_stage_record_locked(direct, cur_ctx);
+            direct_stage_record_locked(direct, cur_ctx, nbytes);
             cu_unlock();
         }
         return direct;
@@ -414,7 +439,7 @@ static void *stage_acquire(size_t nbytes) {
             }
         }
     }
-    if (!stored) direct_stage_record_locked(fresh, cur_ctx);
+    if (!stored) direct_stage_record_locked(fresh, cur_ctx, want);
     cu_unlock();
     return fresh;
 }
@@ -1020,6 +1045,53 @@ uint64_t goose_cuda_dtoh_async_staged(uint64_t dptr, int64_t nbytes, uint64_t st
 void goose_cuda_staging_free(uint64_t stage_h) {
     if (!ensure_cuda_loaded() || !stage_h) return;
     stage_release((void *)(uintptr_t)stage_h);
+}
+
+/* CP-174 (GI-04): Bounds- and liveness-checked read/write/H2D on pinned staging handle (0 intermediate copies). */
+static int32_t staging_read_raw(uint64_t stage_h, int64_t off, void *dst, int64_t nbytes) {
+    if (!ensure_cuda_loaded() || !stage_h || off < 0 || nbytes < 0 || (nbytes > 0 && !dst)) return -1;
+    size_t cap = 0;
+    void *ptr = (void *)(uintptr_t)stage_h;
+    if (!stage_lookup_cap(ptr, &cap)) return -1;
+    if ((uint64_t)off > (uint64_t)cap || (uint64_t)nbytes > (uint64_t)cap - (uint64_t)off) return -1;
+    if (nbytes > 0) memcpy(dst, (const uint8_t *)ptr + (size_t)off, (size_t)nbytes);
+    return 0;
+}
+
+int32_t goose_cuda_staging_read_bytes(uint64_t stage_h, int64_t off, cuda_mut_u8s dst) {
+    return staging_read_raw(stage_h, off, dst.data, dst.len);
+}
+
+int32_t goose_cuda_staging_read_u32(uint64_t stage_h, cuda_mut_u32s dst) {
+    if (dst.len < 0 || (uint64_t)dst.len > (uint64_t)(INT64_MAX / (int64_t)sizeof(uint32_t))) return -1;
+    return staging_read_raw(stage_h, 0, dst.data, dst.len * (int64_t)sizeof(uint32_t));
+}
+
+int32_t goose_cuda_staging_read_f32(uint64_t stage_h, cuda_mut_f32s dst) {
+    if (dst.len < 0 || (uint64_t)dst.len > (uint64_t)(INT64_MAX / (int64_t)sizeof(float))) return -1;
+    return staging_read_raw(stage_h, 0, dst.data, dst.len * (int64_t)sizeof(float));
+}
+
+int32_t goose_cuda_staging_write_bytes(uint64_t stage_h, int64_t off, cuda_bytes src) {
+    if (!ensure_cuda_loaded() || !stage_h || off < 0 || src.len < 0 || (src.len > 0 && !src.data)) return -1;
+    size_t cap = 0;
+    void *ptr = (void *)(uintptr_t)stage_h;
+    if (!stage_lookup_cap(ptr, &cap)) return -1;
+    if ((uint64_t)off > (uint64_t)cap || (uint64_t)src.len > (uint64_t)cap - (uint64_t)off) return -1;
+    if (src.len > 0) memcpy((uint8_t *)ptr + (size_t)off, src.data, (size_t)src.len);
+    return 0;
+}
+
+int32_t goose_cuda_staging_htod_async(uint64_t dptr, uint64_t stage_h, int64_t nbytes, uint64_t stream_h) {
+    if (!ensure_cuda_loaded() || !dptr || !stage_h || nbytes <= 0 ||
+        (uint64_t)nbytes > (uint64_t)SIZE_MAX) return -1;
+    size_t cap = 0;
+    void *ptr = (void *)(uintptr_t)stage_h;
+    if (!stage_lookup_cap(ptr, &cap) || (uint64_t)nbytes > (uint64_t)cap) return -1;
+    CUresult rc = g_cu.cuMemcpyHtoDAsync_v2((CUdeviceptr)dptr, (const void *)ptr,
+                                            (size_t)nbytes, (CUstream)(uintptr_t)stream_h);
+    if (rc != CU_SUCCESS_CODE) set_errf("cuMemcpyHtoDAsync_v2(staged) failed (rc=%d)", rc);
+    return (int32_t)rc;
 }
 
 /* Writes ULEB128(nbytes) + staged bytes into `out` (compatible with `from_bytes<T[>..]>`), then releases staging. */

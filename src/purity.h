@@ -179,7 +179,11 @@ struct Purity {
             cn == "gs_find_any" || cn == "gs_byte_mask64" || cn == "gs_byte_set_pair" ||
             cn == "frexp" || cn == "ldexp" || cn == "gs_f64_digits" || cn == "gs_lut16" ||
             cn == "gs_copy_nt" || cn == "gs_atomic_load_u64" || cn == "gs_atomic_store_u64" ||
-            cn == "gs_store_le32" || cn == "gs_store_le64")
+            cn == "gs_store_le32" || cn == "gs_store_le64" ||
+            cn == "gs_v32_min_f32" || cn == "gs_v32_max_f32" || cn == "gs_v32_fma_f32" ||
+            cn == "gs_v32_min_f64" || cn == "gs_v32_max_f64" || cn == "gs_v32_fma_f64" ||
+            cn == "gs_v32_maddubs_u8_i8" || cn == "gs_v32_madd_i16" ||
+            cn == "gs_v32_add_i16" || cn == "gs_v32_cvtepi8_i16" || cn == "gs_v32_sign_i8")
             return true;
         if (cn.rfind("gs_slice_pool_", 0) == 0 || cn.rfind("gs_ct_", 0) == 0) return true;
         return false;
@@ -187,7 +191,8 @@ struct Purity {
 
     static uint32_t ClassifyExternEffects(const Ast &ast, const SFunction *sf) {
         if (!sf || !sf->isextern) return EF_NONE;
-        if (IsSimSafePureIntrinsic(sf->cname)) return EF_NONE;
+        if (ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() && IsSimSafePureIntrinsic(sf->cname))
+            return EF_NONE;
         // Compiler-owned pure runtime intrinsics in `stdlib/` (`gs_*`) carry no FFI assumption;
         // all user/package `pure extern fn` preserve `EF_EXTERN` (`CP-024a`) while staying `IsPure == true`.
         if (sf->ispure) {
@@ -298,6 +303,9 @@ struct Purity {
     // `rebind`: `r .= x`, which moves the reference variable r and writes nothing through it.
     string StoreWhy(FnSpec *fn, Node *lv, bool rebind = false) {
         for (auto cur = lv; cur; ) {
+            if (auto u = Is<Unary>(cur); u && u->op == T_BITAND) { cur = u->child; continue; }
+            if (!rebind && cur->exprtype && (cur->exprtype->kind == TY_REF || cur->exprtype->kind == TY_SLICE))
+                return "writes through a reference or slice";
             if (auto d = Is<Dot>(cur)) {
                 auto k = d->obj && d->obj->exprtype ? d->obj->exprtype->kind : TY_INT;
                 if (k == TY_REF || k == TY_SLICE) return "writes through a reference or slice";
@@ -310,7 +318,6 @@ struct Purity {
                 cur = ix->obj;
                 continue;
             }
-            if (auto u = Is<Unary>(cur); u && u->op == T_BITAND) { cur = u->child; continue; }
             break;
         }
         auto v = RootOf(lv);
@@ -435,7 +442,22 @@ struct Purity {
             return "";
         }
         auto n = 0;
-        if (c->spec) { edge(c->spec); n++; }
+        if (c->spec) {
+            // CP-174: stdlib pure SIMD out-param intrinsics (`gs_v32_*`) write ONLY to their non-const `&` param;
+            // verify the caller passes a local writable place so wrappers remain provably pure.
+            if (c->spec->sf->isextern && ast.StdlibFile(c->spec->sf->line.fileidx) &&
+                c->spec->sf->dylib.empty() && c->spec->sf->cname.rfind("gs_v32_", 0) == 0 &&
+                IsSimSafePureIntrinsic(c->spec->sf->cname)) {
+                for (size_t ai = 0; ai < c->args.size() && ai < c->spec->params.size(); ai++) {
+                    auto pt = c->spec->params[ai]->type;
+                    if (pt && pt->kind == TY_REF && pt->ref && !pt->cq && !(pt->ref->sub && pt->ref->sub->cq)) {
+                        if (auto s = StoreWhy(fn, c->args[ai]); !s.empty()) return s;
+                    }
+                }
+            }
+            edge(c->spec);
+            n++;
+        }
         for (auto s : c->dispatch) { edge(s); n++; }
         // A call of a function value runs the body checked at the call (handled in Scan).
         if (!n && !c->fvbody) return "calls a function it cannot see";
@@ -512,8 +534,10 @@ struct Purity {
                 auto ct_hook = comptimeok && (cn == "gs_ct_emit" || cn == "gs_ct_decls" ||
                                               cn == "gs_ct_table" || cn == "gs_ct_fail" ||
                                               cn == "gs_ct_progress");
+                auto simd_pure = ast.StdlibFile(sp->sf->line.fileidx) && sp->sf->dylib.empty() &&
+                                 cn.rfind("gs_v32_", 0) == 0 && IsSimSafePureIntrinsic(cn);
                 if (sp->sf->isextern) AddDirectEffect(sp, ClassifyExternEffects(ast, sp->sf), sp->sf->line);
-                if (!sp->sf->isextern || (!sp->sf->ispure && !ct_hook)) {
+                if (!sp->sf->isextern || (!sp->sf->ispure && !ct_hook && !simd_pure)) {
                     impure[sp] = { sp->sf->line, sp->sf->isextern ? cat("is the extern fn ", sp->sf->name,
                                    ", not declared pure") : "has no body", nullptr };
                     AddDirectEffect(sp, EF_IMPURE, sp->sf->line);

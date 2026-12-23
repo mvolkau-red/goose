@@ -66,6 +66,204 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                                          : "` is not abortfree: signed division/modulo divisor not proven non-zero and != -1"));
             }
         };
+        // CP-034: Post-optimization thread-divergence taint & static 32-bank SMEM stride check.
+        map<VarDef *, int64_t> tid_stride;     // VarDef -> linear coefficient of tid_x/gid_x/warp_lane (0 if unknown/uniform)
+        map<VarDef *, int64_t> smem_ebytes;    // SharedTile VarDef -> element size in bytes
+        set<VarDef *> div_vars;                // variables tainted by per-thread identity or divergent control flow
+        auto is_gpu_call_name = [](const Call *c, const char *leaf) {
+            return c && c->spec && c->spec->sf && c->spec->sf->ns == "gpu" && c->spec->sf->name == leaf;
+        };
+        auto is_div_root_call = [&](const Call *c) {
+            return is_gpu_call_name(c, "tid_x") || is_gpu_call_name(c, "tid_y") ||
+                   is_gpu_call_name(c, "gid_x") || is_gpu_call_name(c, "gid_y") ||
+                   is_gpu_call_name(c, "warp_lane") || is_gpu_call_name(c, "warp_ballot") ||
+                   is_gpu_call_name(c, "warp_shfl_xor") || is_gpu_call_name(c, "warp_alloc_u32") ||
+                   (c && c->spec && Ast::IsGpuAtomic(c->spec->sf));
+        };
+        auto checked_add64 = [](int64_t a, int64_t b, bool &ok) -> int64_t {
+            if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) { ok = false; return 0; }
+            return a + b;
+        };
+        auto checked_mul64 = [](int64_t a, int64_t b, bool &ok) -> int64_t {
+            if (a == 0 || b == 0) return 0;
+            if (a == INT64_MIN || b == INT64_MIN) { ok = false; return 0; }
+            uint64_t ua = (uint64_t)(a < 0 ? -a : a);
+            uint64_t ub = (uint64_t)(b < 0 ? -b : b);
+            if (ua > (uint64_t)INT64_MAX / ub) { ok = false; return 0; }
+            int64_t p = (int64_t)(ua * ub);
+            return ((a < 0) != (b < 0)) ? -p : p;
+        };
+        function<int64_t(Node *)> linear_tid_stride = [&](Node *e) -> int64_t {
+            if (!e) return 0;
+            if (auto ca = Is<AsCast>(e)) return linear_tid_stride(ca->child);
+            if (auto id = Is<Ident>(e); id && id->vdef) {
+                auto it = tid_stride.find(id->vdef);
+                return it == tid_stride.end() ? 0 : it->second;
+            }
+            if (auto cl = Is<Call>(e)) {
+                if (is_gpu_call_name(cl, "tid_x") || is_gpu_call_name(cl, "gid_x") || is_gpu_call_name(cl, "warp_lane"))
+                    return 1;
+                return 0;
+            }
+            if (auto b = Is<Binary>(e)) {
+                bool ok = true;
+                if (b->op == T_PLUS) {
+                    int64_t r = checked_add64(linear_tid_stride(b->left), linear_tid_stride(b->right), ok);
+                    return ok ? r : 0;
+                }
+                if (b->op == T_MINUS) {
+                    int64_t rs = linear_tid_stride(b->right);
+                    if (rs == INT64_MIN) return 0;
+                    int64_t r = checked_add64(linear_tid_stride(b->left), -rs, ok);
+                    return ok ? r : 0;
+                }
+                if (b->op == T_MUL) {
+                    int64_t ls = linear_tid_stride(b->left), rs = linear_tid_stride(b->right);
+                    if (ls != 0) {
+                        if (auto il = Is<IntLit>(strip_widen_int_cast(b->right)); il && !il->uns) {
+                            int64_t r = checked_mul64(ls, il->val, ok);
+                            return ok ? r : 0;
+                        }
+                    }
+                    if (rs != 0) {
+                        if (auto il = Is<IntLit>(strip_widen_int_cast(b->left)); il && !il->uns) {
+                            int64_t r = checked_mul64(rs, il->val, ok);
+                            return ok ? r : 0;
+                        }
+                    }
+                }
+                if (b->op == T_SHL) {
+                    int64_t ls = linear_tid_stride(b->left);
+                    if (ls != 0) {
+                        if (auto il = Is<IntLit>(strip_widen_int_cast(b->right)); il && !il->uns && il->val >= 0 && il->val < 30) {
+                            int64_t r = checked_mul64(ls, (int64_t)1 << il->val, ok);
+                            return ok ? r : 0;
+                        }
+                    }
+                }
+            }
+            return 0;
+        };
+        function<bool(Node *)> is_div_expr = [&](Node *e) -> bool {
+            if (!e) return false;
+            if (auto id = Is<Ident>(e)) return id->vdef && div_vars.count(id->vdef) > 0;
+            if (auto cl = Is<Call>(e)) {
+                if (is_div_root_call(cl)) return true;
+                for (auto a : cl->args) if (is_div_expr(a)) return true;
+                return false;
+            }
+            bool d = false;
+            RunChildren(e, [&](Node *ch) { if (!d && is_div_expr(ch)) d = true; });
+            return d;
+        };
+        auto root_vdef = [](Node *lv) -> VarDef * {
+            while (lv) {
+                if (auto id = Is<Ident>(lv)) return id->vdef;
+                if (auto d = Is<Dot>(lv)) { lv = d->obj; continue; }
+                if (auto ix = Is<Index>(lv)) { lv = ix->obj; continue; }
+                break;
+            }
+            return nullptr;
+        };
+        // Collect SharedTile element sizes & propagate linear tid_x stride + explicit/implicit divergence taint to fixpoint.
+        int pre_div_depth = 0;
+        bool taint_changed = true;
+        function<void(Node *)> pre_scan = [&](Node *n) {
+            if (!n) return;
+            if (auto vd = Is<VarDecl>(n)) {
+                for (size_t i = 0; i < vd->defs.size(); i++) {
+                    auto def = vd->defs[i];
+                    TypeExpr *elem = nullptr;
+                    int64_t cnt = 0;
+                    if (Ast::IsSharedTileType(def->type, &elem, &cnt) && elem) {
+                        int64_t eb = (elem->kind == TY_FLT && elem->fltstorage == FS_F64) ? 8 :
+                                     (elem->kind == TY_INT && IntBits(elem->intstorage) == 64) ? 8 :
+                                     (elem->kind == TY_INT && IntBits(elem->intstorage) == 16) ? 2 :
+                                     (elem->kind == TY_INT && IntBits(elem->intstorage) == 8) ? 1 :
+                                     (elem->kind == TY_BOOL) ? 1 : 4;
+                        smem_ebytes[def] = eb;
+                    }
+                    Node *init = i < vd->inits.size() ? vd->inits[i] : nullptr;
+                    if (init) {
+                        if (!def->isvar && pre_div_depth == 0) {
+                            int64_t st = linear_tid_stride(init);
+                            if (st != 0) tid_stride[def] = st;
+                        }
+                        if (pre_div_depth > 0 || is_div_expr(init)) {
+                            if (div_vars.insert(def).second) taint_changed = true;
+                        }
+                    } else if (pre_div_depth > 0) {
+                        if (div_vars.insert(def).second) taint_changed = true;
+                    }
+                }
+            } else if (auto a = Is<Assign>(n)) {
+                if (auto v = root_vdef(a->lval)) {
+                    tid_stride.erase(v);
+                    if (pre_div_depth > 0 || is_div_expr(a->rhs)) {
+                        if (div_vars.insert(v).second) taint_changed = true;
+                    }
+                }
+            } else if (auto inc = Is<IncDec>(n)) {
+                if (auto v = root_vdef(inc->lval)) {
+                    tid_stride.erase(v);
+                    if (pre_div_depth > 0) {
+                        if (div_vars.insert(v).second) taint_changed = true;
+                    }
+                }
+            } else if (auto ie = Is<IfExpr>(n)) {
+                if (ie->lowered) { pre_scan(ie->lowered); return; }
+                pre_scan(ie->cond);
+                bool d = is_div_expr(ie->cond);
+                if (d) pre_div_depth++;
+                pre_scan(ie->thenb);
+                if (ie->elseb) pre_scan(ie->elseb);
+                if (d) pre_div_depth--;
+                return;
+            } else if (auto wl = Is<While>(n)) {
+                pre_scan(wl->cond);
+                bool d = is_div_expr(wl->cond);
+                if (d) pre_div_depth++;
+                pre_scan(wl->body);
+                if (d) pre_div_depth--;
+                return;
+            } else if (auto fl = Is<ForLoop>(n)) {
+                if (fl->iter) pre_scan(fl->iter);
+                bool d = fl->iter && is_div_expr(fl->iter);
+                if (d) pre_div_depth++;
+                pre_scan(fl->body);
+                if (d) pre_div_depth--;
+                return;
+            } else if (auto me = Is<MatchExpr>(n); me && !me->lowered) {
+                pre_scan(me->scrutinee);
+                bool d = is_div_expr(me->scrutinee);
+                if (d) pre_div_depth++;
+                for (auto &arm : me->arms) {
+                    bool dg = arm.guard && is_div_expr(arm.guard);
+                    if (arm.guard) pre_scan(arm.guard);
+                    if (dg) pre_div_depth++;
+                    pre_scan(arm.body);
+                    if (dg) pre_div_depth--;
+                }
+                if (d) pre_div_depth--;
+                return;
+            }
+            RunChildren(n, pre_scan);
+        };
+        for (int pass = 0; pass < 16 && taint_changed; pass++) {
+            taint_changed = false;
+            pre_div_depth = 0;
+            pre_scan(root_sp->body);
+        }
+        int div_depth = 0;
+        int inline_depth = 0;
+        bool div_returned = false;
+        vector<bool> loop_div_exit;
+        set<pair<FnSpec *, bool>> visited_helpers_div;
+        set<pair<int, int>> warned_smem_sites;
+        set<pair<int, int>> reported_div_sites;
+        auto in_divergent_cf = [&]() {
+            return div_depth > 0 || div_returned || (!loop_div_exit.empty() && loop_div_exit.back());
+        };
         function<void(Node *)> walk = [&](Node *n) {
             if (!n) return;
             if (auto ix = Is<Index>(n)) {
@@ -74,6 +272,25 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                     report_fail(ix->line, cat(label, " `", root_sp->sf->qname,
                                               "` is not abortfree: unproven bounds check on index access"));
                 }
+                // Static 32-bank SMEM stride check on SharedTile accesses (`(stride * elem_bytes) % 128 == 0`).
+                Node *obj = ix->obj;
+                if (auto d = Is<Dot>(obj)) obj = d->obj;
+                if (auto id = Is<Ident>(obj); id && id->vdef && smem_ebytes.count(id->vdef)) {
+                    int64_t st = linear_tid_stride(ix->idx);
+                    int64_t eb = smem_ebytes[id->vdef];
+                    bool mul_ok = (st != INT64_MIN);
+                    int64_t abs_st = mul_ok ? (st < 0 ? -st : st) : 0;
+                    int64_t bst = mul_ok ? checked_mul64(abs_st, eb, mul_ok) : 0;
+                    if (mul_ok && bst > 0 && (bst % 128) == 0 &&
+                        warned_smem_sites.insert({ ix->line.fileidx, ix->line.line }).second) {
+                        string wmsg = cat(label, " `", root_sp->sf->qname,
+                                          "`: SharedTile `", id->vdef->name,
+                                          "` indexed with ", bst, "-byte thread stride (32-way SMEM bank conflict; pad stride by +1 element)");
+                        ast.gpu_verdict_items.push_back({ ix->line.fileidx, ix->line.line, ix->line.col,
+                                                          "goose/gpu/smem_bank_conflict", "warning", wmsg });
+                        if (report_errors) ast.Warn(LocOf(ix->line), wmsg);
+                    }
+                }
             } else if (auto sl = Is<SliceExpr>(n)) {
                 if (!sl->nobc) {
                     errs++;
@@ -81,6 +298,18 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                                               "` is not abortfree: unproven slice bounds check"));
                 }
             } else if (auto cl = Is<Call>(n)) {
+                if (is_gpu_call_name(cl, "workgroup_barrier") ||
+                    is_gpu_call_name(cl, "warp_shfl_xor") ||
+                    is_gpu_call_name(cl, "warp_ballot") ||
+                    is_gpu_call_name(cl, "warp_alloc_u32")) {
+                    if (in_divergent_cf() &&
+                        reported_div_sites.insert({ cl->line.fileidx, cl->line.line }).second) {
+                        errs++;
+                        report_fail(cl->line, cat(label, " `", root_sp->sf->qname,
+                                                  "`: divergent ", cl->spec->sf->name,
+                                                  "() inside or after thread-divergent control flow"));
+                    }
+                }
                 if (cl->builtin == B_ABORT || (cl->builtin == B_ASSERT && !cl->nobc)) {
                     errs++;
                     report_fail(cl->line, cat(label, " `", root_sp->sf->qname,
@@ -94,12 +323,14 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                     }
                 } else if (cl->builtin < 0 && cl->spec && cl->spec->body && !cl->spec->sf->isextern &&
                            cl->spec->sf->ns != "gpu" && cl->spec->sf->ns != "math") {
-                    if (visited_helpers.insert(cl->spec).second) {
+                    if (visited_helpers_div.insert({ cl->spec, in_divergent_cf() }).second) {
                         auto saved_nz = std::move(nonzero_vars);
                         auto saved_pos = std::move(pos_vars);
                         nonzero_vars.clear();
                         pos_vars.clear();
+                        inline_depth++;
                         walk(cl->spec->body);
+                        inline_depth--;
                         nonzero_vars = std::move(saved_nz);
                         pos_vars = std::move(saved_pos);
                     }
@@ -112,9 +343,20 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                 if (lt && lt->kind == TY_REF && lt->ref) lt = lt->ref->sub;
                 if (lt && lt->kind == TY_INT && !asg->nochk)
                     check_div_rhs(asg->rhs, lt, asg->line);
+            } else if (auto ib = Is<InlineBlock>(n)) {
+                inline_depth++;
+                walk(ib->body);
+                inline_depth--;
+                return;
+            } else if (auto r = Is<Return>(n)) {
+                bool targets_root = (r->target == root_sp->sf) || (!r->target && inline_depth == 0);
+                if (div_depth > 0 && targets_root) div_returned = true;
+            } else if (Is<Break>(n) || Is<Continue>(n)) {
+                if (div_depth > 0 && !loop_div_exit.empty()) loop_div_exit.back() = true;
             } else if (auto ie = Is<IfExpr>(n)) {
                 if (ie->lowered) { walk(ie->lowered); return; }
                 walk(ie->cond);
+                bool dcond = is_div_expr(ie->cond);
                 VarDef *guarded = nullptr;
                 bool is_gt = false;
                 if (auto b = Is<Binary>(ie->cond); b && (b->op == T_NEQ || b->op == T_GT)) {
@@ -125,12 +367,56 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                             is_gt = (b->op == T_GT);
                         }
                 }
+                if (dcond) div_depth++;
                 bool ins_nz = guarded && nonzero_vars.insert(guarded).second;
                 bool ins_pos = guarded && is_gt && pos_vars.insert(guarded).second;
                 walk(ie->thenb);
                 if (ins_nz) nonzero_vars.erase(guarded);
                 if (ins_pos) pos_vars.erase(guarded);
                 if (ie->elseb) walk(ie->elseb);
+                if (dcond) div_depth--;
+                return;
+            } else if (auto wl = Is<While>(n)) {
+                walk(wl->cond);
+                bool dcond = is_div_expr(wl->cond);
+                if (dcond) div_depth++;
+                bool inh = !loop_div_exit.empty() && loop_div_exit.back();
+                loop_div_exit.push_back(inh);
+                walk(wl->body);
+                if (!inh && loop_div_exit.back()) walk(wl->body);
+                loop_div_exit.pop_back();
+                if (dcond) div_depth--;
+                return;
+            } else if (auto fl = Is<ForLoop>(n)) {
+                if (fl->iter) walk(fl->iter);
+                bool dcond = fl->iter && is_div_expr(fl->iter);
+                if (dcond) div_depth++;
+                bool inh = !loop_div_exit.empty() && loop_div_exit.back();
+                loop_div_exit.push_back(inh);
+                walk(fl->body);
+                if (!inh && loop_div_exit.back()) walk(fl->body);
+                loop_div_exit.pop_back();
+                if (dcond) div_depth--;
+                return;
+            } else if (auto lp = Is<LoopExpr>(n)) {
+                bool inh = !loop_div_exit.empty() && loop_div_exit.back();
+                loop_div_exit.push_back(inh);
+                walk(lp->body);
+                if (!inh && loop_div_exit.back()) walk(lp->body);
+                loop_div_exit.pop_back();
+                return;
+            } else if (auto me = Is<MatchExpr>(n); me && !me->lowered) {
+                walk(me->scrutinee);
+                bool dcond = is_div_expr(me->scrutinee);
+                if (dcond) div_depth++;
+                for (auto &arm : me->arms) {
+                    bool dg = arm.guard && is_div_expr(arm.guard);
+                    if (arm.guard) walk(arm.guard);
+                    if (dg) div_depth++;
+                    walk(arm.body);
+                    if (dg) div_depth--;
+                }
+                if (dcond) div_depth--;
                 return;
             }
             RunChildren(n, walk);
@@ -191,6 +477,20 @@ inline bool IsMathCall(const Call *c, const char *leaf) {
     return c && c->spec && c->spec->sf &&
            (c->spec->sf->ns == "math" || c->spec->sf->ns == "std" || c->spec->sf->ns.empty()) &&
            c->spec->sf->name == leaf;
+}
+
+inline bool IsGpuMathBuiltin(const Call *c) {
+    if (!c || !c->spec || !c->spec->sf) return false;
+    const auto &ns = c->spec->sf->ns;
+    if (ns != "math" && ns != "std" && !ns.empty()) return false;
+    const auto &nm = c->spec->sf->name;
+    size_t na = c->args.size();
+    if (na == 1) return nm == "sqrt" || nm == "rsqrt" || nm == "sin" || nm == "cos" ||
+                        nm == "exp" || nm == "exp2" || nm == "log2" ||
+                        nm == "floor" || nm == "ceil" || nm == "fract" || nm == "abs";
+    if (na == 2) return nm == "min" || nm == "max";
+    if (na == 3) return nm == "clamp" || nm == "mul_add";
+    return false;
 }
 
 // Stage 36C: Post-Opt dead-column pruning — collect referenced column indices per SoA slice param.
@@ -2823,7 +3123,8 @@ struct GlslEmitter {
                 if (!x || bad) return;
                 if (auto c = Is<Call>(x)) {
                     if (c->spec && c->spec->body && !c->spec->sf->isextern &&
-                        c->spec->sf->ns != "gpu" && c->spec->sf->ns != "math") {
+                        c->spec->sf->ns != "gpu" && c->spec->sf->ns != "math" &&
+                        !IsGpuMathBuiltin(c)) {
                         auto hsp = c->spec;
                         if (visiting.count(hsp)) {
                             Fail(c->line, cat("gpu_glsl: recursive helper `", hsp->sf->qname, "` is not supported"));

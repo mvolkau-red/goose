@@ -124,8 +124,43 @@ fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[
             var pkg_dir: u8[>..] = [];
             var has_dir = false;
             if p.import_from.len > 0 {
-                for i in 0..p.import_from.len {
-                    pkg_dir.push(if p.import_from[i] == '\\' { '/' } else { p.import_from[i] });
+                let is_abs = (p.import_from[0] == '/' || p.import_from[0] == '\\') ||
+                             (p.import_from.len >= 3 && p.import_from[1] == ':' &&
+                              (p.import_from[2] == '/' || p.import_from[2] == '\\'));
+                var src_from = p.import_from;
+                var append_src = true;
+                if !is_abs {
+                    var stripped = p.import_from;
+                    while stripped.len >= 2 && stripped[0] == '.' &&
+                          (stripped[1] == '/' || stripped[1] == '\\') {
+                        stripped = stripped[2..];
+                    }
+                    let p0 = str(stripped, "/", p.import_mod, ".goose");
+                    let p1 = str("../", stripped, "/", p.import_mod, ".goose");
+                    let p2 = str("../../", stripped, "/", p.import_mod, ".goose");
+                    var rel_pfx: const u8[:] = "";
+                    var matched = false;
+                    if file_exists(p0[..]) { matched = true; }
+                    else if file_exists(p1[..]) { rel_pfx = "../"; matched = true; }
+                    else if file_exists(p2[..]) { rel_pfx = "../../"; matched = true; }
+                    if matched {
+                        let c = cwd();
+                        for i in 0..c.len {
+                            pkg_dir.push(if c[i] == '\\' { '/' } else { c[i] });
+                        }
+                        if pkg_dir.len > 0 && pkg_dir[pkg_dir.len - 1] != '/' {
+                            pkg_dir.push('/');
+                        }
+                        pkg_dir.append(rel_pfx);
+                        src_from = stripped;
+                    } else if find_pkg_dir_for_plugin(pool[..], fns[..], p, pkg_dir) {
+                        append_src = false;
+                    }
+                }
+                if append_src {
+                    for i in 0..src_from.len {
+                        pkg_dir.push(if src_from[i] == '\\' { '/' } else { src_from[i] });
+                    }
                 }
                 has_dir = true;
             } else if find_pkg_dir_for_plugin(pool[..], fns[..], p, pkg_dir) {

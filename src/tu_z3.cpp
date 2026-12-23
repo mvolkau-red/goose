@@ -137,11 +137,23 @@ static bool Z3ExtractUnsatCore(Z3_context ctx, unsigned rlimit,
 static bool RunSpacerChc(const char *src_or_path, bool is_file, unsigned rlimit,
                          vector<Z3_lbool> &out_res, bool log_unknown) {
     out_res.clear();
+    if (!ContractProver::EnsureZ3DllLoaded()) {
+        fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
+        return false;
+    }
     auto cfg = Z3_mk_config();
+    if (!cfg) {
+        fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
+        return false;
+    }
     unsigned eff_rl = rlimit ? rlimit : 2000000u;
     Z3_set_param_value(cfg, "rlimit", to_string(eff_rl).c_str());
     auto ctx = Z3_mk_context(cfg);
     Z3_del_config(cfg);
+    if (!ctx) {
+        fprintf(stderr, "error: Z3 context creation failed\n");
+        return false;
+    }
     Z3_set_error_handler(ctx, [](Z3_context, Z3_error_code) {});
     auto fp = Z3_mk_fixedpoint(ctx);
     Z3_fixedpoint_inc_ref(ctx, fp);
@@ -301,6 +313,10 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
     if (max_k == 0) max_k = 1;
 
     // Single shared Z3_context for all Stage P1/P2 checks; per-solver deterministic rlimit via Z3_params.
+    if (!ContractProver::EnsureZ3DllLoaded()) {
+        fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
+        return 2;
+    }
     auto cfg = Z3_mk_config();
     if (!cfg) {
         fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");

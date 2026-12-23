@@ -225,6 +225,11 @@ if(GOOSE_Z3_DIR)
     target_include_directories(goose PRIVATE "${GOOSE_Z3_INCLUDE}")
     target_link_libraries(goose PRIVATE "${GOOSE_Z3_LIB}")
     target_compile_definitions(goose PRIVATE GOOSE_Z3=1)
+    if(MSVC)
+        # CP-174 (GI-09): delay-load libz3.dll on MSVC/clang-cl so missing DLL prints diagnostic instead of OS loader abort.
+        target_link_libraries(goose PRIVATE delayimp)
+        target_link_options(goose PRIVATE "/DELAYLOAD:libz3.dll")
+    endif()
 endif()
 
 # `value` as a C string literal in `out`. Paths reach the compiler as such

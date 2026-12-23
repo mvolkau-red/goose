@@ -376,8 +376,8 @@ inline fn rotr_u32x4(a: u32x4, r: i64) -> u32x4 { var o = u32x4 { v: [0; 4] }; s
 inline fn cmplt_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmplt_f32(a, b, o); return o; }
 inline fn cmple_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmple_f32(a, b, o); return o; }
 inline fn cmpeq_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_cmpeq_f32(a, b, o); return o; }
-inline fn min_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_min_f32(a, b, o); return o; }
-inline fn max_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_max_f32(a, b, o); return o; }
+pure inline fn min_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_min_f32(a, b, o); return o; }
+pure inline fn max_f32x8(a: f32x8, b: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_max_f32(a, b, o); return o; }
 inline fn blendv_f32x8(a: f32x8, b: f32x8, mask: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_blendv_f32(a, b, mask, o); return o; }
 inline fn movemask_f32x8(a: f32x8) -> u32 { return simd_raw::v32_movemask_f32(a); }
 
@@ -390,20 +390,20 @@ inline fn movemask_u64x4(a: u64x4) -> u32 { return simd_raw::v32_movemask_u64(a)
 inline fn cmplt_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_cmplt_f64(a, b, o); return o; }
 inline fn cmple_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_cmple_f64(a, b, o); return o; }
 inline fn cmpeq_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_cmpeq_f64(a, b, o); return o; }
-inline fn min_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_min_f64(a, b, o); return o; }
-inline fn max_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_max_f64(a, b, o); return o; }
+pure inline fn min_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_min_f64(a, b, o); return o; }
+pure inline fn max_f64x4(a: f64x4, b: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_max_f64(a, b, o); return o; }
 inline fn blendv_f64x4(a: f64x4, b: f64x4, mask: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_blendv_f64(a, b, mask, o); return o; }
 inline fn movemask_f64x4(a: f64x4) -> u32 { return simd_raw::v32_movemask_f64(a); }
 
 // ---- Track 37C-Perf-3: FMA (fused 1-rounding when HW FMA is active, a*b+c otherwise;
 //      <= 0.5 ULP of |a*b|+|c|, <= 1 ULP on same-sign operands) + 5 bit-exact i16x16/u16x16/i8x32 ops ----
-inline fn fma_f32x8(a: f32x8, b: f32x8, c: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_fma_f32(a, b, c, o); return o; }
-inline fn fma_f64x4(a: f64x4, b: f64x4, c: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_fma_f64(a, b, c, o); return o; }
-inline fn add_i16x16(a: i16x16, b: i16x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_add_i16(a, b, o); return o; }
-inline fn cvtepi8_i16x16(a: u8x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_cvtepi8_i16(a, o); return o; }
-inline fn madd_i16(a: i16x16, b: i16x16) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_madd_i16(a, b, o); return o; }
-inline fn maddubs_u8_i8(a: u8x32, b: u8x32) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_maddubs_u8_i8(a, b, o); return o; }
-inline fn sign_i8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_sign_i8(a, b, o); return o; }
+pure inline fn fma_f32x8(a: f32x8, b: f32x8, c: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_fma_f32(a, b, c, o); return o; }
+pure inline fn fma_f64x4(a: f64x4, b: f64x4, c: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_fma_f64(a, b, c, o); return o; }
+pure inline fn add_i16x16(a: i16x16, b: i16x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_add_i16(a, b, o); return o; }
+pure inline fn cvtepi8_i16x16(a: u8x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_cvtepi8_i16(a, o); return o; }
+pure inline fn madd_i16(a: i16x16, b: i16x16) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_madd_i16(a, b, o); return o; }
+pure inline fn maddubs_u8_i8(a: u8x32, b: u8x32) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_maddubs_u8_i8(a, b, o); return o; }
+pure inline fn sign_i8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_sign_i8(a, b, o); return o; }
 
 // Pure reference implementations (used with `@verify::shadow` and Z3 `QF_BV` equivalence proofs).
 pure fn fma_f32x8_ref(a: f32x8, b: f32x8, c: f32x8) -> f32x8 {

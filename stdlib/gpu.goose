@@ -263,15 +263,16 @@ sealed struct GpuBuf<T> {
 // Linear UMA/portable host-borrow view (fixed-size POD; Axiom A1: consuming `linear GpuBuf<T>`
 // statically prevents concurrent GPU dispatch while the host reads or mutates the buffer).
 sealed struct HostView<T> {
-    ctx:     u64,
-    dptr:    u64,
-    len:     i64,
-    bytes:   i64,
-    shared:  bool,
-    emu_id:  i64,
-    stg_id:  i64, // CpuEmu/Discrete host staging slab id (-1 if direct UMA managed/mapped)
-    dirty:   bool,
-    backend: Backend,
+    ctx:        u64,
+    dptr:       u64,
+    len:        i64,
+    bytes:      i64,
+    shared:     bool,
+    emu_id:     i64,
+    stg_id:     i64, // CpuEmu/Vulkan discrete host staging slab id (-1 if direct UMA or pinned CUDA staging)
+    pinned_stg: u64, // CP-174 (GI-04): pooled CUDA pinned host staging handle (0 if unused)
+    dirty:      bool,
+    backend:    Backend,
 }
 
 // Structural seam tokens: split by direction (`PendingUpload<T>` vs `PendingDownload<T>`)
@@ -778,6 +779,7 @@ trusted fn acquire_host<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -> 
     assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0)
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)
     var stg_id: i64 = -1
+    var pinned_stg: u64 = 0
     if buf.backend == Backend.Vulkan {
         assert(vk_rt::ctx_sync(ctx.ctx) == 0)
         if buf.shared {
@@ -795,23 +797,15 @@ trusted fn acquire_host<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -> 
         assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
         assert(cuda_rt::stream_sync(ctx.stream) == 0)
         if !buf.shared {
-            let sid, _ = emu_alloc_bytes(buf.bytes)
-            assert(sid >= 0)
+            // CP-174 (GI-04): hold pooled pinned host staging directly (0 emu_alloc_bytes, 0 temp u8[>..] copies!).
             let stg = cuda_rt::dtoh_async_staged(buf.dptr, buf.bytes, ctx.stream)
             assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
-            var img: u8[>..] = []
-            cuda_rt::staging_finish_image(stg, buf.bytes, img)
-            var pos: i64 = 0
-            while pos < img.len && (img[pos] & 0x80) != 0 { pos += 1 }
-            pos += 1
-            assert(pos + buf.bytes <= img.len)
-            emu_write_raw(sid, 0, img[pos..pos + buf.bytes])
-            stg_id = sid
+            pinned_stg = stg
         }
     }
     let hv = HostView<T> {
         ctx: buf.ctx, dptr: buf.dptr, len: buf.len, bytes: buf.bytes,
-        shared: buf.shared, emu_id: buf.emu_id, stg_id: stg_id, dirty: false,
+        shared: buf.shared, emu_id: buf.emu_id, stg_id: stg_id, pinned_stg: pinned_stg, dirty: false,
         backend: buf.backend,
     }
     let _ .= buf
@@ -827,6 +821,8 @@ trusted fn host_write<T>(hv: HostView<T>&, src: const T[:]) {
         assert(vk_rt::upload_bytes(hv.ctx, hv.dptr, 0, raw) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
         assert(cuda_rt::managed_write(hv.dptr, 0, raw) == 0)
+    } else if hv.pinned_stg != 0 {
+        assert(cuda_rt::staging_write_bytes(hv.pinned_stg, 0, raw) == 0)
     } else {
         assert(hv.stg_id >= 0)
         emu_write_raw(hv.stg_id, 0, raw)
@@ -842,6 +838,8 @@ trusted fn host_read_u32(hv: const HostView<u32>&, dst: u32[:]) {
         assert(vk_rt::download_u32(hv.ctx, hv.dptr, dst) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
         assert(cuda_rt::managed_read_u32(hv.dptr, dst) == 0)
+    } else if hv.pinned_stg != 0 {
+        assert(cuda_rt::staging_read_u32(hv.pinned_stg, dst) == 0)
     } else {
         emu_read_u32s(hv.stg_id, dst)
     }
@@ -855,6 +853,8 @@ trusted fn host_read_f32(hv: const HostView<f32>&, dst: f32[:]) {
         assert(vk_rt::download_f32(hv.ctx, hv.dptr, dst) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
         assert(cuda_rt::managed_read_f32(hv.dptr, dst) == 0)
+    } else if hv.pinned_stg != 0 {
+        assert(cuda_rt::staging_read_f32(hv.pinned_stg, dst) == 0)
     } else {
         emu_read_f32s(hv.stg_id, dst)
     }
@@ -876,16 +876,16 @@ trusted fn release_to_gpu<T>(ctx: const DeviceContext&, view: linear HostView<T>
             emu_free_id(view.stg_id)
         }
     } else if view.backend == Backend.Cuda && !view.shared {
-        if view.dirty {
-            var tmp: u8[>..] = []
-            tmp.resize(view.bytes, 0)
-            emu_read_raw(view.stg_id, 0, tmp[..])
-            assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
-            let stg = cuda_rt::htod_async_staged(view.dptr, tmp[..], ctx.stream)
-            assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
-            cuda_rt::staging_free(stg)
+        if view.pinned_stg != 0 {
+            if view.dirty {
+                assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+                assert(cuda_rt::staging_htod_async(view.dptr, view.pinned_stg, view.bytes, ctx.stream) == 0)
+                assert(cuda_rt::stream_sync(ctx.stream) == 0)
+            }
+            cuda_rt::staging_free(view.pinned_stg)
+        } else if view.stg_id >= 0 {
+            emu_free_id(view.stg_id)
         }
-        emu_free_id(view.stg_id)
     }
     let buf = GpuBuf<T> {
         ctx: view.ctx, dptr: view.dptr, len: view.len, bytes: view.bytes,

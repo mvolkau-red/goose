@@ -581,6 +581,39 @@ R"GSRT(static inline uint64_t gs_hw_caps_detect(void) {
 #elif defined(__wasm_simd128__)
     caps |= GS_CAP_WASM128;
 #endif
+#if !defined(__wasm__)
+    /* CP-035: One-time GOOSE_NO_HW=all|avx2|avx512|ssse3|sse42|crc32|pclmul|aes|sha|bmi2|fma|neon mask
+       evaluated once inside gs_hw_caps_detect() before caching (0.0% hot-path tax). */
+    {
+        const char *nohw = getenv("GOOSE_NO_HW");
+        if (nohw && *nohw) {
+            uint64_t mask = 0;
+            const char *p = nohw;
+            while (*p) {
+                while (*p == ',' || *p == ' ' || *p == '\t') p++;
+                const char *s = p;
+                while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+                size_t n = (size_t)(p - s);
+                if (n == 3 && memcmp(s, "all", 3) == 0) mask = ~(uint64_t)0;
+                else if (n == 4 && memcmp(s, "avx2", 4) == 0) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+                else if (n == 6 && memcmp(s, "avx512", 6) == 0) mask |= GS_CAP_AVX512;
+                else if (n == 5 && memcmp(s, "ssse3", 5) == 0) mask |= GS_CAP_SSSE3 | GS_CAP_AVX2 | GS_CAP_AVX512;
+                else if (n == 5 && memcmp(s, "sse42", 5) == 0) mask |= GS_CAP_SSE42;
+                else if (n == 5 && memcmp(s, "crc32", 5) == 0) mask |= GS_CAP_SSE42 | GS_CAP_PCLMUL;
+                else if (n == 6 && memcmp(s, "pclmul", 6) == 0) mask |= GS_CAP_PCLMUL;
+                else if (n == 4 && memcmp(s, "bmi2", 4) == 0) mask |= GS_CAP_BMI12 | GS_CAP_LZCNT;
+                else if (n == 3 && memcmp(s, "fma", 3) == 0) mask |= GS_CAP_FMA;
+                else if (n == 4 && memcmp(s, "neon", 4) == 0) mask |= GS_CAP_NEON;
+                else if ((n == 3 && memcmp(s, "aes", 3) == 0) || (n == 3 && memcmp(s, "sha", 3) == 0))
+                    mask |= GS_CAP_PCLMUL | GS_CAP_SSSE3;
+            }
+            /* Enforce x86 ISA dependency closure so caps never disagrees with gs_scan_init(). */
+            if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+            if (mask & GS_CAP_AVX2)  mask |= GS_CAP_AVX512 | GS_CAP_FMA;
+            caps &= ~mask;
+        }
+    }
+#endif
     return caps;
 }
 
