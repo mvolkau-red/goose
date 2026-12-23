@@ -2725,6 +2725,12 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         } else if (a.rfind("--cpu=", 0) == 0) {
             cpu = a.substr(6);
             if (cpu.empty()) { fprintf(stderr, "error: goose asm: --cpu= requires a value\n"); return 2; }
+        } else if (a.rfind("--cc=", 0) == 0) {
+            cc = a.substr(5);
+            if (cc.empty()) { fprintf(stderr, "error: goose asm: --cc= requires a value\n"); return 2; }
+        } else if (a.rfind("--stdlib=", 0) == 0) {
+            stdlib = a.substr(9);
+            if (stdlib.empty()) { fprintf(stderr, "error: goose asm: --stdlib= requires a value\n"); return 2; }
         } else if (a.rfind("--ct=", 0) == 0) {
             ct_mode = a.substr(5);
         } else if (!a.empty() && a[0] == '-') {
@@ -5055,6 +5061,30 @@ int Main(int argc, char **argv) {
                 }
                 stderrcolor = val == "always" ? StderrColor(true) : val == "auto" && StderrColor(false);
             }
+        }
+        else if (arg.rfind("--cc=", 0) == 0) {
+            ccrequest = arg.substr(5);
+            if (ccrequest.empty()) { fprintf(stderr, "option --cc= requires a value\n"); return 2; }
+        }
+        else if (arg.rfind("--stdlib=", 0) == 0) {
+            stdlibdir = arg.substr(9);
+            if (stdlibdir.empty()) { fprintf(stderr, "option --stdlib= requires a value\n"); return 2; }
+        }
+        else if (arg.rfind("--target=", 0) == 0) {
+            targettriple = arg.substr(9);
+            if (targettriple.empty()) { fprintf(stderr, "option --target= requires a value\n"); return 2; }
+        }
+        else if (arg.rfind("--color=", 0) == 0) {
+            string val = arg.substr(8);
+            if (val != "auto" && val != "always" && val != "never") {
+                fprintf(stderr, "--color takes auto, always or never, not %s\n", val.c_str());
+                return 2;
+            }
+            stderrcolor = val == "always" ? StderrColor(true) : val == "auto" && StderrColor(false);
+        }
+        else if (arg.rfind("-o=", 0) == 0) {
+            outname = arg.substr(3);
+            if (outname.empty()) { fprintf(stderr, "option -o= requires a value\n"); return 2; }
         }
         else if (arg == "--depfile") {
             if (!depfile.empty() || i + 1 == argc || !*argv[i + 1] || *argv[i + 1] == '-') {

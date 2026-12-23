@@ -187,6 +187,7 @@ extern fn vring_create_raw(min_bytes: i64) -> u64 = "gs_os_vring_create";
 extern fn vring_free_raw(h: u64) = "gs_os_vring_free";
 extern fn vring_cap_raw(h: u64) -> i64 = "gs_os_vring_cap";
 extern fn vring_mirrored_raw(h: u64) -> bool = "gs_os_vring_mirrored";
+extern fn vring_base_raw(h: u64) -> u64 = "gs_os_vring_base";
 extern fn vring_write_raw(h: u64, off: i64, src: const u8[:]) -> bool = "gs_os_vring_write";
 extern fn vring_read_raw(h: u64, off: i64, dst: u8[:]) -> bool = "gs_os_vring_read";
 
@@ -203,19 +204,11 @@ trusted fn vring_create(min_bytes: i64) -> linear VirtualRing, bool {
     if h == 0 {
         return VirtualRing { handle: 0, base: 0, cap: 0, mirrored: false }, false;
     }
-    var vr = VirtualRing {
-        handle: h,
-        base: 0,
-        cap: vring_cap_raw(h),
-        mirrored: vring_mirrored_raw(h),
-    };
-    let hdr = __raw_slice(vr, h, 8);
-    let bptr: u64 = if TARGET_ARCH == "wasm32" { load_le32(hdr, 0) } else { load_le64(hdr, 0) };
     return VirtualRing {
         handle: h,
-        base: bptr,
-        cap: vr.cap,
-        mirrored: vr.mirrored,
+        base: vring_base_raw(h),
+        cap: vring_cap_raw(h),
+        mirrored: vring_mirrored_raw(h),
     }, true;
 }
 trusted fn vring_cap(r: const VirtualRing&) -> i64 { r.cap }

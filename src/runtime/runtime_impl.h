@@ -823,9 +823,17 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
         gs_panic("cannot protect data stack guard gap");
     }
     /* Most stacks hold a few bytes, which a transparent huge page at the
-       start would commit 2 MB for. */
+       start would commit 2 MB for. Above the first 2 MiB (bottom half),
+       advise THP so large arenas eliminate 4 KiB STLB walks with +0 B tiny RSS. */
     #ifdef MADV_NOHUGEPAGE
         madvise(p, usable < (2u << 20) ? usable : (2u << 20), MADV_NOHUGEPAGE);
+    #endif
+    #ifdef MADV_HUGEPAGE
+        if (usable >= (8u << 20) && !getenv("GOOSE_NO_THP")) {
+            uintptr_t lo = ((uintptr_t)p + (4u << 20) - 1u) & ~(uintptr_t)((2u << 20) - 1u);
+            uintptr_t hi = ((uintptr_t)p + (usable / 2u)) & ~(uintptr_t)((2u << 20) - 1u);
+            if (hi > lo) madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
+        }
     #endif
     return (uint8_t *)p;
 }
@@ -923,7 +931,7 @@ static GS_NORETURN void gs_end_fail(void) {
 #if GS_GROW_CHECK
 /* Open-end in-place tail growth on WebAssembly (`memory.grow` with 0 copying/relocation);
    middle partitions and native torture builds fail closed via `gs_stack_overflow`. */
-GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
 #if defined(__wasm__) || defined(__wasi__)
     size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
     uint64_t mem_end = (uint64_t)cur_pages * 65536ull;
@@ -1010,7 +1018,7 @@ GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need
 }
 #else
 /* Exported for jit_symbols.inc scanner and mixed-TU `-DGS_GROW_CHECK=1` builds. */
-GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
     (void)stk;
     (void)need;
     gs_stack_overflow(top);
@@ -3154,13 +3162,39 @@ static inline int gs_hw_load_inited(void) {
 }
 #endif
 
+static volatile int gs_crc_inited = 0;
+static void gs_crc_ensure_init(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    if (GS_LIKELY(__atomic_load_n(&gs_crc_inited, __ATOMIC_ACQUIRE) == 2)) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&gs_crc_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gs_crc32c_tbl_init();
+        __atomic_store_n(&gs_crc_inited, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&gs_crc_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
+    }
+#elif defined(_MSC_VER) && !defined(__TINYC__)
+    if (GS_LIKELY(_InterlockedOr((volatile long *)&gs_crc_inited, 0) == 2)) return;
+    if (_InterlockedCompareExchange((volatile long *)&gs_crc_inited, 1, 0) == 0) {
+        gs_crc32c_tbl_init();
+        _InterlockedExchange((volatile long *)&gs_crc_inited, 2);
+    } else {
+        while (_InterlockedOr((volatile long *)&gs_crc_inited, 0) != 2) gs_cpu_pause();
+    }
+#else
+    if (!gs_crc_inited) {
+        gs_crc32c_tbl_init();
+        gs_crc_inited = 2;
+    }
+#endif
+}
+
 static void gs_hw_ensure_init(void) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     if (GS_LIKELY(__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) == 2)) return;
     int expected = 0;
     if (__atomic_compare_exchange_n(&gs_hw_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         gs_scan_init();
-        gs_crc32c_tbl_init();
         __atomic_store_n(&gs_hw_inited, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
@@ -3169,7 +3203,6 @@ static void gs_hw_ensure_init(void) {
     if (GS_LIKELY(gs_hw_load_inited() == 2)) return;
     if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
         gs_scan_init();
-        gs_crc32c_tbl_init();
         _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
     } else {
         while (gs_hw_load_inited() != 2) gs_cpu_pause();
@@ -3177,13 +3210,13 @@ static void gs_hw_ensure_init(void) {
 #else
     if (!gs_hw_inited) {
         gs_scan_init();
-        gs_crc32c_tbl_init();
         gs_hw_inited = 2;
     }
 #endif
 }
 
 static uint32_t gs_crc32_sw_tbl(uint32_t tbl[4][256], uint32_t crc, const uint8_t *p, int64_t n) {
+    gs_crc_ensure_init();
     int64_t i = 0;
     while (i + 4 <= n) {
         uint32_t w;

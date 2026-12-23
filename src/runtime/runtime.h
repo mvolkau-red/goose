@@ -2099,7 +2099,7 @@ typedef struct {
 #endif
 } gs_stack;
 
-GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
 #if GS_GROW_CHECK
 #define GS_RESERVE(stk, top, n) \
     do { \

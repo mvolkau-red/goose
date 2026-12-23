@@ -201,11 +201,13 @@ typedef struct {
 } ior_sp_entry;
 
 static void ior_sp_q_clear(ior_sp_entry *q, uint8_t *qh, uint8_t *qn, int32_t *qbytes) {
-    while (*qn > 0) {
-        ior_sp_entry e = q[*qh];
-        *qh = (uint8_t)((*qh + 1u) % IOR_TX_SP_QCAP);
-        (*qn)--;
-        if (e.handle && e.rel) e.rel(e.handle);
+    if (q) {
+        while (*qn > 0) {
+            ior_sp_entry e = q[*qh];
+            *qh = (uint8_t)((*qh + 1u) % IOR_TX_SP_QCAP);
+            (*qn)--;
+            if (e.handle && e.rel) e.rel(e.handle);
+        }
     }
     *qh = 0;
     *qn = 0;
@@ -373,7 +375,7 @@ typedef struct {
     int32_t  tx_off;
     uint64_t tx_sp_handle;
     void   (*tx_sp_rel)(uint64_t);
-    ior_sp_entry tx_sp_q[IOR_TX_SP_QCAP];
+    ior_sp_entry *tx_sp_q;   /* lazily allocated out-of-line: saves ~20+ MiB RSS at 65k slots */
     uint8_t  tx_sp_qh;
     uint8_t  tx_sp_qn;
     int32_t  tx_sp_q_bytes;
@@ -840,6 +842,7 @@ void goose_ior_ring_free(int64_t h) {
     for (int32_t i = 0; i < r->max_slots; i++) {
         ior_win_tx_release(r, &r->slots[i]);
         ior_sp_q_clear(r->slots[i].tx_sp_q, &r->slots[i].tx_sp_qh, &r->slots[i].tx_sp_qn, &r->slots[i].tx_sp_q_bytes);
+        free(r->slots[i].tx_sp_q);
         free(r->slots[i].tx_q);
     }
     if (r->iocp) CloseHandle(r->iocp);
@@ -1188,6 +1191,10 @@ uint8_t goose_ior_submit_send_shared(int64_t h, int64_t slot, int64_t gen,
             ior_win_q_push(r, IOR_EV_CLOSE, slot, g, 0, 0);
             return 0;
         }
+        if (!sl->tx_sp_q) {
+            sl->tx_sp_q = (ior_sp_entry *)malloc(sizeof(ior_sp_entry) * IOR_TX_SP_QCAP);
+            if (!sl->tx_sp_q) goto ior_sp_fallback;
+        }
         uint8_t idx = (uint8_t)((sl->tx_sp_qh + sl->tx_sp_qn) % IOR_TX_SP_QCAP);
         sl->tx_sp_q[idx].handle = sp_handle;
         sl->tx_sp_q[idx].rel = rel_fn;
@@ -1199,6 +1206,7 @@ uint8_t goose_ior_submit_send_shared(int64_t h, int64_t slot, int64_t gen,
         r->st_tx_sp_queued++;
         return 1;
     }
+ior_sp_fallback:
     if (sl->tx_in_flight || len == 0 || !sp_handle || !rel_fn) {
         if (sl->tx_in_flight && len > 0 && sp_handle && rel_fn) r->st_tx_sp_fallbacks++;
         ior_bytes b = { (const uint8_t *)(uintptr_t)ptr, len };
@@ -1871,7 +1879,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                 /* If more data was queued while this send was in flight, release old buf & send queued next! */
                 int32_t sent_bytes = sl->tx_len;
                 ior_win_tx_release(r, sl);
-                if (sl->tx_sp_qn > 0) {
+                if (sl->tx_sp_qn > 0 && sl->tx_sp_q) {
                     ior_sp_entry e = sl->tx_sp_q[sl->tx_sp_qh];
                     sl->tx_sp_qh = (uint8_t)((sl->tx_sp_qh + 1u) % IOR_TX_SP_QCAP);
                     sl->tx_sp_qn--;
@@ -2128,7 +2136,7 @@ typedef struct {
     int32_t  tx_off;
     uint64_t tx_sp_handle;
     void   (*tx_sp_rel)(uint64_t);
-    ior_sp_entry tx_sp_q[IOR_TX_SP_QCAP];
+    ior_sp_entry *tx_sp_q;   /* lazily allocated out-of-line: saves ~20+ MiB RSS at 65k slots */
     uint8_t  tx_sp_qh;
     uint8_t  tx_sp_qn;
     int32_t  tx_sp_q_bytes;
@@ -2197,6 +2205,12 @@ typedef struct {
     int             accept_rearm;
     int             any_recv_rearm;
     int             any_close_rearm;
+    int32_t         recv_rearm_q[1024];
+    int32_t         recv_rearm_n;
+    int             recv_rearm_ovf;
+    int32_t         close_rearm_q[1024];
+    int32_t         close_rearm_n;
+    int             close_rearm_ovf;
     int32_t         connect_slot_base;
     int             alloc_range_set;
 #endif
@@ -2371,6 +2385,18 @@ static int ior_u_arm_recv(ior_ring *r, int32_t slot, uint32_t gen) {
     return 1;
 }
 
+static void ior_push_close_rearm(ior_ring *r, int32_t slot) {
+    r->any_close_rearm = 1;
+    if (r->close_rearm_n < 1024) r->close_rearm_q[r->close_rearm_n++] = slot;
+    else r->close_rearm_ovf = 1;
+}
+
+static void ior_push_recv_rearm(ior_ring *r, int32_t slot) {
+    r->any_recv_rearm = 1;
+    if (r->recv_rearm_n < 1024) r->recv_rearm_q[r->recv_rearm_n++] = slot;
+    else r->recv_rearm_ovf = 1;
+}
+
 static int ior_u_arm_close(ior_ring *r, int32_t slot, uint32_t gen, uint8_t emit_ev) {
     ior_posix_slot *sl = &r->slots[slot];
     if (sl->state == IOR_SLOT_FREE || (sl->state == IOR_SLOT_CLOSING && !sl->close_pending)) return 1;
@@ -2386,7 +2412,7 @@ static int ior_u_arm_close(ior_ring *r, int32_t slot, uint32_t gen, uint8_t emit
         uint32_t t = 0;
         if (!ior_u_reserve_sqes(&r->u, 1u, &t)) {
             sl->close_pending = 1;
-            r->any_close_rearm = 1;
+            ior_push_close_rearm(r, slot);
             return 0;
         }
         struct io_uring_sqe *c_sqe = ior_u_at(&r->u, t);
@@ -2405,7 +2431,7 @@ static int ior_u_arm_close(ior_ring *r, int32_t slot, uint32_t gen, uint8_t emit
     if (!ior_u_reserve_sqes(&r->u, need, &t)) {
         sl->state = IOR_SLOT_CLOSING;
         sl->close_pending = 1;
-        r->any_close_rearm = 1;
+        ior_push_close_rearm(r, slot);
         return 0;
     }
     sl->state = IOR_SLOT_CLOSING;
@@ -2554,9 +2580,14 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
     uint32_t sq_req = max_slots >= 4096 ? 4096u : 2048u;
     int fd = -1;
     uint8_t used_no_sqarray = 0;
+#ifdef IORING_SETUP_SUBMIT_ALL
+    uint32_t submit_all_flag = IORING_SETUP_SUBMIT_ALL;
+#else
+    uint32_t submit_all_flag = 0u;
+#endif
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_CQSIZE) && defined(IORING_SETUP_NO_SQARRAY)
     memset(&p, 0, sizeof(p));
-    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE | IORING_SETUP_NO_SQARRAY;
+    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE | IORING_SETUP_NO_SQARRAY | submit_all_flag;
     p.cq_entries = sq_req * 4u;
     fd = (int)syscall(__NR_io_uring_setup, sq_req, &p);
     if (fd >= 0) used_no_sqarray = 1;
@@ -2564,7 +2595,7 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_CQSIZE)
     if (fd < 0) {
         memset(&p, 0, sizeof(p));
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE;
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE | submit_all_flag;
         p.cq_entries = sq_req * 4u;
         fd = (int)syscall(__NR_io_uring_setup, sq_req, &p);
     }
@@ -2572,7 +2603,14 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
     if (fd < 0) {
         memset(&p, 0, sizeof(p));
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | submit_all_flag;
+        fd = (int)syscall(__NR_io_uring_setup, 1024u, &p);
+    }
+#endif
+#if defined(IORING_SETUP_COOP_TASKRUN)
+    if (fd < 0) {
+        memset(&p, 0, sizeof(p));
+        p.flags = IORING_SETUP_COOP_TASKRUN | submit_all_flag;
         fd = (int)syscall(__NR_io_uring_setup, 1024u, &p);
     }
 #endif
@@ -2907,6 +2945,7 @@ void goose_ior_ring_free(int64_t h) {
         if (r->slots[i].fd >= 0) close(r->slots[i].fd);
         ior_posix_tx_release(r, &r->slots[i]);
         ior_sp_q_clear(r->slots[i].tx_sp_q, &r->slots[i].tx_sp_qh, &r->slots[i].tx_sp_qn, &r->slots[i].tx_sp_q_bytes);
+        free(r->slots[i].tx_sp_q);
         free(r->slots[i].tx_q);
     }
     for (int i = 0; i < IOR_MAX_FILEOPS; i++) {
@@ -3336,6 +3375,10 @@ uint8_t goose_ior_submit_send_shared(int64_t h, int64_t slot, int64_t gen,
             ior_u_arm_close(r, (int32_t)slot, sl->gen, 1);
             return 0;
         }
+        if (!sl->tx_sp_q) {
+            sl->tx_sp_q = (ior_sp_entry *)malloc(sizeof(ior_sp_entry) * IOR_TX_SP_QCAP);
+            if (!sl->tx_sp_q) goto ior_sp_fallback;
+        }
         uint8_t idx = (uint8_t)((sl->tx_sp_qh + sl->tx_sp_qn) % IOR_TX_SP_QCAP);
         sl->tx_sp_q[idx].handle = sp_handle;
         sl->tx_sp_q[idx].rel = rel_fn;
@@ -3347,6 +3390,7 @@ uint8_t goose_ior_submit_send_shared(int64_t h, int64_t slot, int64_t gen,
         r->st_tx_sp_queued++;
         return 1;
     }
+ior_sp_fallback:
     if (r->backend == IOR_BE_URING && !sl->tx_in_flight && len > 0 && sp_handle && rel_fn) {
         if (len > r->tx_q_max) {
             rel_fn(sp_handle);
@@ -3773,19 +3817,51 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
         ior_uring_hw *u = &r->u;
         ior_u_pbuf_flush(u);
         if (r->accept_rearm && !r->accept_armed) ior_u_arm_accept(r);
+        int32_t tmp_rearm[1024];
         if (r->any_close_rearm) {
+            int ovf = r->close_rearm_ovf;
+            int32_t n_cr = r->close_rearm_n;
+            if (!ovf && n_cr > 0) memcpy(tmp_rearm, r->close_rearm_q, (size_t)n_cr * sizeof(int32_t));
             r->any_close_rearm = 0;
-            for (int32_t s = 0; s < r->max_slots; s++) {
-                if (r->slots[s].close_pending == 1 && r->slots[s].state != IOR_SLOT_FREE) {
-                    if (!ior_u_arm_close(r, s, r->slots[s].gen, 0)) r->any_close_rearm = 1;
+            r->close_rearm_ovf = 0;
+            r->close_rearm_n = 0;
+            if (!ovf) {
+                for (int32_t k = 0; k < n_cr; k++) {
+                    int32_t s = tmp_rearm[k];
+                    if (s >= 0 && s < r->max_slots && r->slots[s].close_pending == 1 && r->slots[s].state != IOR_SLOT_FREE) {
+                        if (!ior_u_arm_close(r, s, r->slots[s].gen, 0)) {
+                            for (int32_t j = k + 1; j < n_cr; j++) ior_push_close_rearm(r, tmp_rearm[j]);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (int32_t s = 0; s < r->max_slots; s++) {
+                    if (r->slots[s].close_pending == 1 && r->slots[s].state != IOR_SLOT_FREE) {
+                        if (!ior_u_arm_close(r, s, r->slots[s].gen, 0)) { r->any_close_rearm = 1; r->close_rearm_ovf = 1; }
+                    }
                 }
             }
         }
         if (r->any_recv_rearm) {
+            int ovf = r->recv_rearm_ovf;
+            int32_t n_rr = r->recv_rearm_n;
+            if (!ovf && n_rr > 0) memcpy(tmp_rearm, r->recv_rearm_q, (size_t)n_rr * sizeof(int32_t));
             r->any_recv_rearm = 0;
-            for (int32_t s = 0; s < r->max_slots; s++) {
-                if (r->slots[s].recv_rearm && r->slots[s].state == IOR_SLOT_ACTIVE) {
-                    if (!ior_u_arm_recv(r, s, r->slots[s].gen)) r->any_recv_rearm = 1;
+            r->recv_rearm_ovf = 0;
+            r->recv_rearm_n = 0;
+            if (!ovf) {
+                for (int32_t k = 0; k < n_rr; k++) {
+                    int32_t s = tmp_rearm[k];
+                    if (s >= 0 && s < r->max_slots && r->slots[s].recv_rearm && r->slots[s].state == IOR_SLOT_ACTIVE) {
+                        if (!ior_u_arm_recv(r, s, r->slots[s].gen)) ior_push_recv_rearm(r, s);
+                    }
+                }
+            } else {
+                for (int32_t s = 0; s < r->max_slots; s++) {
+                    if (r->slots[s].recv_rearm && r->slots[s].state == IOR_SLOT_ACTIVE) {
+                        if (!ior_u_arm_recv(r, s, r->slots[s].gen)) { r->any_recv_rearm = 1; r->recv_rearm_ovf = 1; }
+                    }
                 }
             }
         }
@@ -3898,11 +3974,11 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                         r->u.multishot_recv = 0;
                         sl->rx_multishot = 0;
                         sl->recv_rearm = 1;
-                        r->any_recv_rearm = 1;
+                        ior_push_recv_rearm(r, slot);
                     } else if (cqe.res == -ENOBUFS) {
                         r->st_enobufs++;
                         sl->recv_rearm = 1;
-                        r->any_recv_rearm = 1;
+                        ior_push_recv_rearm(r, slot);
                     } else if (cqe.res != -ECANCELED) {
                         ior_u_arm_close(r, slot, sl->gen, 1);
                     }
@@ -3937,7 +4013,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                 /* Full send completed. Release pooled/heap TX slab immediately & flush queued TX if any. */
                 int32_t sent_bytes = sl->tx_len;
                 ior_posix_tx_release(r, sl);
-                if (sl->tx_sp_qn > 0) {
+                if (sl->tx_sp_qn > 0 && sl->tx_sp_q) {
                     ior_sp_entry e = sl->tx_sp_q[sl->tx_sp_qh];
                     sl->tx_sp_qh = (uint8_t)((sl->tx_sp_qh + 1u) % IOR_TX_SP_QCAP);
                     sl->tx_sp_qn--;

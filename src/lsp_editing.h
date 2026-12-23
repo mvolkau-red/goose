@@ -542,6 +542,7 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
     // Whether a diagnostic asked about is a redundant `&`: the action fixing
     // all of them is offered next to its own fix, not next to others'.
     auto redundant = false;
+    (void)redundant;
     if (wants("quickfix") && diags && diags->kind == Json::ARRAY) {
         for (auto &d : diags->arr) {
             auto message = JsonStr(d.Get("message"));

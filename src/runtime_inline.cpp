@@ -2210,7 +2210,7 @@ R"GSRT(typedef struct {
 } gs_stack;
 
 )GSRT"
-R"GSRT(GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+R"GSRT(GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
 #if GS_GROW_CHECK
 #define GS_RESERVE(stk, top, n) \
     do { \
@@ -3941,9 +3941,17 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
         gs_panic("cannot protect data stack guard gap");
     }
     /* Most stacks hold a few bytes, which a transparent huge page at the
-       start would commit 2 MB for. */
+       start would commit 2 MB for. Above the first 2 MiB (bottom half),
+       advise THP so large arenas eliminate 4 KiB STLB walks with +0 B tiny RSS. */
     #ifdef MADV_NOHUGEPAGE
         madvise(p, usable < (2u << 20) ? usable : (2u << 20), MADV_NOHUGEPAGE);
+    #endif
+    #ifdef MADV_HUGEPAGE
+        if (usable >= (8u << 20) && !getenv("GOOSE_NO_THP")) {
+            uintptr_t lo = ((uintptr_t)p + (4u << 20) - 1u) & ~(uintptr_t)((2u << 20) - 1u);
+            uintptr_t hi = ((uintptr_t)p + (usable / 2u)) & ~(uintptr_t)((2u << 20) - 1u);
+            if (hi > lo) madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
+        }
     #endif
     return (uint8_t *)p;
 }
@@ -4050,7 +4058,7 @@ R"GSRT(/* The smallest a region gets before a refusal is fatal. */
 R"GSRT(#if GS_GROW_CHECK
 /* Open-end in-place tail growth on WebAssembly (`memory.grow` with 0 copying/relocation);
    middle partitions and native torture builds fail closed via `gs_stack_overflow`. */
-GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
 #if defined(__wasm__) || defined(__wasi__)
     size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
     uint64_t mem_end = (uint64_t)cur_pages * 65536ull;
@@ -4137,7 +4145,7 @@ GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need
 }
 #else
 /* Exported for jit_symbols.inc scanner and mixed-TU `-DGS_GROW_CHECK=1` builds. */
-GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
     (void)stk;
     (void)need;
     gs_stack_overflow(top);
@@ -6417,13 +6425,40 @@ static inline int gs_hw_load_inited(void) {
 #endif
 
 )GSRT"
+R"GSRT(static volatile int gs_crc_inited = 0;
+static void gs_crc_ensure_init(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    if (GS_LIKELY(__atomic_load_n(&gs_crc_inited, __ATOMIC_ACQUIRE) == 2)) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&gs_crc_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gs_crc32c_tbl_init();
+        __atomic_store_n(&gs_crc_inited, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&gs_crc_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
+    }
+#elif defined(_MSC_VER) && !defined(__TINYC__)
+    if (GS_LIKELY(_InterlockedOr((volatile long *)&gs_crc_inited, 0) == 2)) return;
+    if (_InterlockedCompareExchange((volatile long *)&gs_crc_inited, 1, 0) == 0) {
+        gs_crc32c_tbl_init();
+        _InterlockedExchange((volatile long *)&gs_crc_inited, 2);
+    } else {
+        while (_InterlockedOr((volatile long *)&gs_crc_inited, 0) != 2) gs_cpu_pause();
+    }
+#else
+    if (!gs_crc_inited) {
+        gs_crc32c_tbl_init();
+        gs_crc_inited = 2;
+    }
+#endif
+}
+
+)GSRT"
 R"GSRT(static void gs_hw_ensure_init(void) {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     if (GS_LIKELY(__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) == 2)) return;
     int expected = 0;
     if (__atomic_compare_exchange_n(&gs_hw_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         gs_scan_init();
-        gs_crc32c_tbl_init();
         __atomic_store_n(&gs_hw_inited, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
@@ -6432,7 +6467,6 @@ R"GSRT(static void gs_hw_ensure_init(void) {
     if (GS_LIKELY(gs_hw_load_inited() == 2)) return;
     if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
         gs_scan_init();
-        gs_crc32c_tbl_init();
         _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
     } else {
         while (gs_hw_load_inited() != 2) gs_cpu_pause();
@@ -6440,7 +6474,6 @@ R"GSRT(static void gs_hw_ensure_init(void) {
 #else
     if (!gs_hw_inited) {
         gs_scan_init();
-        gs_crc32c_tbl_init();
         gs_hw_inited = 2;
     }
 #endif
@@ -6448,6 +6481,7 @@ R"GSRT(static void gs_hw_ensure_init(void) {
 
 )GSRT"
 R"GSRT(static uint32_t gs_crc32_sw_tbl(uint32_t tbl[4][256], uint32_t crc, const uint8_t *p, int64_t n) {
+    gs_crc_ensure_init();
     int64_t i = 0;
     while (i + 4 <= n) {
         uint32_t w;
@@ -7132,6 +7166,7 @@ R"GSRT(typedef GS_ALIGN_PRE(64) struct gs_mbox {
 static gs_thread *gs_thash[GS_THASH];
 #if GS_PAR_ATOMIC
 static gs_mbox gs_mbox_slots[GS_THASH];
+static int gs_mbox_slots_hi;
 static volatile int64_t gs_mbox_overflow_cnt;
 #endif
 static gs_mbox gs_main_mbox_v;
@@ -7301,9 +7336,11 @@ R"GSRT(GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *
             gs_mbox_open_slot(&gs_main_mbox_v, -1);
             gs_main_mbox_ready = 1;
         }
-        gs_mbox *islot = &gs_mbox_slots[(uint64_t)id % GS_THASH];
+        int islot_idx = (int)((uint64_t)id % GS_THASH);
+        gs_mbox *islot = &gs_mbox_slots[islot_idx];
         if (gs_at_load64u(&islot->owner_tag) == 0 && gs_at_load64u(&islot->pin_state) == 0) {
             gs_mbox_open_slot(islot, id);
+            if (islot_idx + 1 > gs_mbox_slots_hi) gs_mbox_slots_hi = islot_idx + 1;
             t->mbox = islot;
             t->mbox_inline = 1;
         } else {
@@ -8383,7 +8420,7 @@ R"GSRT(/* The pool's size and spin, from the environment once, and its threads.
    bound loop lost nothing to the idle CPUs. */
 static void gs_pool_start(void) {
     int64_t cpus = gs_hardware_threads();
-    int64_t threads = cpus - 2 - cpus / 16;
+    int64_t threads = (cpus <= 1) ? 0 : (cpus <= 4 ? cpus - 1 : cpus - 2 - cpus / 16);
     const char *env = getenv("GOOSE_THREADS");
     if (env && *env) {
         long long n = atoll(env);
@@ -8518,7 +8555,7 @@ GS_API void gs_rt_stop(void) {
         gs_main_mbox_ready = 0;
     }
     #if GS_PAR_ATOMIC
-        for (int i = 0; i < GS_THASH; i++) {
+        for (int i = 0; i < gs_mbox_slots_hi; i++) {
             if (gs_mbox_slots[i].sync_inited) {
                 gs_mbox_close_inline(&gs_mbox_slots[i]);
                 #ifndef _WIN32
@@ -8528,6 +8565,7 @@ GS_API void gs_rt_stop(void) {
                 gs_mbox_slots[i].sync_inited = 0;
             }
         }
+        gs_mbox_slots_hi = 0;
     #endif
     gs_mine = NULL;
     gs_mutex_unlock(&gs_threads_mutex);
@@ -16150,6 +16188,13 @@ R"GSRT(GS_API sl_u8 gs_os_vring_span(uint64_t h) {
     if (!h) return (sl_u8){ NULL, 0 };
     gs_vring *vr = (gs_vring *)(uintptr_t)h;
     return (sl_u8){ vr->base, vr->mirrored ? (vr->cap * 2) : vr->cap };
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_vring_base(uint64_t h) {
+    if (!h) return 0;
+    gs_vring *vr = (gs_vring *)(uintptr_t)h;
+    return (uint64_t)(uintptr_t)vr->base;
 }
 )GSRT"
     ) },

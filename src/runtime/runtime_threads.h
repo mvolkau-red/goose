@@ -367,6 +367,7 @@ typedef GS_ALIGN_PRE(64) struct gs_mbox {
 static gs_thread *gs_thash[GS_THASH];
 #if GS_PAR_ATOMIC
 static gs_mbox gs_mbox_slots[GS_THASH];
+static int gs_mbox_slots_hi;
 static volatile int64_t gs_mbox_overflow_cnt;
 #endif
 static gs_mbox gs_main_mbox_v;
@@ -528,9 +529,11 @@ GS_API int64_t gs_thread_start(void (*run)(void (*)(uint8_t *), uint8_t *),
             gs_mbox_open_slot(&gs_main_mbox_v, -1);
             gs_main_mbox_ready = 1;
         }
-        gs_mbox *islot = &gs_mbox_slots[(uint64_t)id % GS_THASH];
+        int islot_idx = (int)((uint64_t)id % GS_THASH);
+        gs_mbox *islot = &gs_mbox_slots[islot_idx];
         if (gs_at_load64u(&islot->owner_tag) == 0 && gs_at_load64u(&islot->pin_state) == 0) {
             gs_mbox_open_slot(islot, id);
+            if (islot_idx + 1 > gs_mbox_slots_hi) gs_mbox_slots_hi = islot_idx + 1;
             t->mbox = islot;
             t->mbox_inline = 1;
         } else {
@@ -1552,7 +1555,7 @@ static void *gs_pool_main(void *p)
    bound loop lost nothing to the idle CPUs. */
 static void gs_pool_start(void) {
     int64_t cpus = gs_hardware_threads();
-    int64_t threads = cpus - 2 - cpus / 16;
+    int64_t threads = (cpus <= 1) ? 0 : (cpus <= 4 ? cpus - 1 : cpus - 2 - cpus / 16);
     const char *env = getenv("GOOSE_THREADS");
     if (env && *env) {
         long long n = atoll(env);
@@ -1682,7 +1685,7 @@ GS_API void gs_rt_stop(void) {
         gs_main_mbox_ready = 0;
     }
     #if GS_PAR_ATOMIC
-        for (int i = 0; i < GS_THASH; i++) {
+        for (int i = 0; i < gs_mbox_slots_hi; i++) {
             if (gs_mbox_slots[i].sync_inited) {
                 gs_mbox_close_inline(&gs_mbox_slots[i]);
                 #ifndef _WIN32
@@ -1692,6 +1695,7 @@ GS_API void gs_rt_stop(void) {
                 gs_mbox_slots[i].sync_inited = 0;
             }
         }
+        gs_mbox_slots_hi = 0;
     #endif
     gs_mine = NULL;
     gs_mutex_unlock(&gs_threads_mutex);

@@ -175,6 +175,10 @@ struct Builder {
             if (opts.release && TargetOs() != "wasi" && tc.name != "tcc") {
                 if (IsGcc()) f.push_back("-falign-loops=32");
                 f.push_back("-falign-functions=32");
+                if (TargetOs() == "linux") {
+                    f.push_back("-ffunction-sections");
+                    f.push_back("-fdata-sections");
+                }
             }
             if (!IsWasm()) {
                 if (!opts.cpu.empty()) {
@@ -638,6 +642,10 @@ struct Builder {
             if (TargetOs() == "linux" && opts.fast) {
                 argv.push_back("-Wl,--no-eh-frame-hdr");
                 if (!opts.shared) argv.push_back("-no-pie");
+            }
+            if (TargetOs() == "linux" && opts.release && !opts.debug && tc.name != "tcc") {
+                argv.push_back("-Wl,--gc-sections");
+                if (!opts.cert_json.empty()) argv.push_back("-Wl,-u,gfork_cert_section_data");
             }
             if (IsWasm()) {
                 // Raise C shadow stack to 1 MiB (and place below .data/.bss on toolchains supporting --stack-first).

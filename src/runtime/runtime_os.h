@@ -5255,3 +5255,9 @@ GS_API sl_u8 gs_os_vring_span(uint64_t h) {
     gs_vring *vr = (gs_vring *)(uintptr_t)h;
     return (sl_u8){ vr->base, vr->mirrored ? (vr->cap * 2) : vr->cap };
 }
+
+GS_API uint64_t gs_os_vring_base(uint64_t h) {
+    if (!h) return 0;
+    gs_vring *vr = (gs_vring *)(uintptr_t)h;
+    return (uint64_t)(uintptr_t)vr->base;
+}
