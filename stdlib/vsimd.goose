@@ -873,3 +873,89 @@ ensures result {
     x ^= x << 32;
     return clmul64_ref(w, 0xFFFFFFFFFFFFFFFF) == x;
 }
+
+// ---- Stage 49A (`CP-182`): 64-Byte AVX2/SWAR ASCII Class & 2-Byte Delimiter Scanners ----
+// Strictly bounds-safe (zero page-over-read past `s.len`); shared by `code_features.goose`,
+// `gfork_mem`, and `50A` `tla_text.goose`.
+
+// Returns a 64-bit mask where bit `k` is 1 iff `off + k < s.len` and `s[off + k] == target`.
+inline fn match_byte64_in(s: const u8[:], off: i64, target: u8) -> u64 {
+    if off < 0 || off >= s.len { return 0; }
+    if off + 64 <= s.len {
+        let vt = splat_u8x32(target);
+        let m0 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, off), vt)) as u64;
+        let m1 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, off + 32), vt)) as u64;
+        return m0 | (m1 << 32);
+    }
+    var mask: u64 = 0;
+    let lim = min(64, s.len - off);
+    for k in 0..lim {
+        if s[off + k] == target { mask |= (1 as u64) << (k as! u64); }
+    }
+    return mask;
+}
+
+simd fn match_byte64(s: const u8[:], off: i64, target: u8) -> u64 {
+    return match_byte64_in(s, off, target);
+}
+
+// Classifies up to 64 ASCII bytes at `s[off..off+64]` against a 2x16B replicated nibble-LUT
+// (`lo32`, `hi32` where lanes `16..31` duplicate `0..15` and `mask_bit` selects a class plane `1..255`).
+// Returns a 64-bit mask where bit `k` is 1 iff `off + k < s.len` and `((lo[b&15] & hi[b>>4]) & mask_bit) != 0`.
+inline fn classify_ascii64_in(s: const u8[:], off: i64, lo32: u8x32, hi32: u8x32, mask_bit: u8) -> u64 {
+    if off < 0 || off >= s.len { return 0; }
+    if off + 64 <= s.len {
+        let v0f = splat_u8x32(0x0F);
+        let vmb = splat_u8x32(mask_bit);
+        let vz  = splat_u8x32(0);
+        let a0 = load_u8x32(s, off);
+        let c0 = (pshufb_u8x32(lo32, a0 & v0f) & pshufb_u8x32(hi32, shr4_u8x32(a0))) & vmb;
+        let m0 = (~movemask_u8x32(cmpeq_u8x32(c0, vz))) as u64;
+        let a1 = load_u8x32(s, off + 32);
+        let c1 = (pshufb_u8x32(lo32, a1 & v0f) & pshufb_u8x32(hi32, shr4_u8x32(a1))) & vmb;
+        let m1 = (~movemask_u8x32(cmpeq_u8x32(c1, vz))) as u64;
+        return m0 | (m1 << 32);
+    }
+    var mask: u64 = 0;
+    let lim = min(64, s.len - off);
+    for k in 0..lim {
+        let b = s[off + k];
+        if ((lo32.v[(b & 15) as i64] & hi32.v[(b >> 4) as i64]) & mask_bit) != 0 {
+            mask |= (1 as u64) << (k as! u64);
+        }
+    }
+    return mask;
+}
+
+simd fn classify_ascii64(s: const u8[:], off: i64, lo32: u8x32, hi32: u8x32, mask_bit: u8) -> u64 {
+    return classify_ascii64_in(s, off, lo32, hi32, mask_bit);
+}
+
+// Scans 64 bytes/iter from `start` for the first adjacent 2-byte delimiter `(c0, c1)` (e.g. `*/` or `*)`).
+// Returns the index `p >= start` where `s[p] == c0 && s[p+1] == c1`, or `s.len` if absent.
+simd fn skip_pair64(s: const u8[:], start: i64, c0: u8, c1: u8) -> i64
+    ensures result >= 0 && result <= s.len
+{
+    if start < 0 || start + 1 >= s.len { return s.len; }
+    let v0 = splat_u8x32(c0);
+    let v1 = splat_u8x32(c1);
+    var p = start;
+    // Process 64 bytes per iteration safely (`p + 65 <= s.len` guarantees `p + 1 + 64 <= s.len`!).
+    while p + 65 <= s.len {
+        let a0 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, p), v0)) as u64;
+        let a1 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, p + 32), v0)) as u64;
+        let m0 = a0 | (a1 << 32);
+        if m0 != 0 {
+            let b0 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, p + 1), v1)) as u64;
+            let b1 = movemask_u8x32(cmpeq_u8x32(load_u8x32(s, p + 33), v1)) as u64;
+            let hit = m0 & (b0 | (b1 << 32));
+            if hit != 0 { return p + ctz(hit); }
+        }
+        p += 64;
+    }
+    while p + 1 < s.len {
+        if s[p] == c0 && s[p + 1] == c1 { return p; }
+        p += 1;
+    }
+    return s.len;
+}

@@ -12,6 +12,7 @@ struct JqOpts {
     raw_input:   bool = false, // -R
     exit_status: bool = false, // -e
     join_output: bool = false, // -j
+    schema_mode: bool = false, // --schema (CP-171c: 1-pass streaming schema+cardinality+exemplar)
 }
 
 // ---- Value Arena for General Evaluator ---------------------------------------------------
@@ -2350,6 +2351,7 @@ fn print_help() {
     write_stdout("  -f, --from-file FILE      Read filter from file\n");
     write_stdout("      --arg NAME VALUE      Bind $NAME to string VALUE\n");
     write_stdout("      --argjson NAME JSON   Bind $NAME to parsed JSON value\n");
+    write_stdout("      --schema              1-pass streaming schema + key cardinality + exemplar summary\n");
 }
 
 fn process_general(data: const u8[:], pr: const Prog&, opts: JqOpts, env: const VarEnv&,
@@ -2585,6 +2587,212 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
     return stream_ok;
 }
 
+// ---- Stage 49A (`CP-171c`): 1-Pass Streaming `--schema` Inspector ----
+struct SchemaField {
+    key_off:  i32  = 0,
+    key_len:  i32  = 0,
+    count:    i64  = 0,
+    type_msk: u8   = 0, // bit0=null, bit1=bool, bit2=num, bit3=str, bit4=arr, bit5=obj
+    ex_off:   i32  = 0,
+    ex_len:   i32  = 0,
+    uniq_cnt: i64  = 0,
+    uniq_cap: bool = false,
+}
+
+root struct SchemaAcc {
+    records:   i64 = 0,
+    keys:      u8[>..],
+    exemplars: u8[>..],
+    fields:    SchemaField[>..],
+    // Per-field bounded unique-value hash set (up to 64 hashes/field -> flat `fields.len * 64`).
+    uhashes:   u64[>..],
+    ucnts:     i32[>..],
+}
+
+pure fn schema_fnv(s: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in s { h = (h ^ b) * 1099511628211; }
+    return h;
+}
+
+fn schema_find_or_add(sa: SchemaAcc&, key: const u8[:]) -> i64 {
+    for i in 0..sa.fields.len {
+        let f = sa.fields[i];
+        if f.key_len == key.len && sa.keys[f.key_off..f.key_off + f.key_len] == key { return i; }
+    }
+    if sa.fields.len >= 256 { return -1; }
+    let idx = sa.fields.len;
+    let ko = sa.keys.len as! i32;
+    sa.keys.append(key);
+    sa.fields.push(SchemaField { key_off: ko, key_len: key.len as! i32, .. });
+    for _ in 0..64 { sa.uhashes.push(0); }
+    sa.ucnts.push(0);
+    return idx;
+}
+
+fn schema_record_val(sa: SchemaAcc&, fidx: i64, d: const JDoc&, vid: i32, tmp: u8[>..]&) {
+    if fidx < 0 || fidx >= sa.fields.len { return; }
+    let v = d.vals[vid];
+    sa.fields[fidx].count += 1;
+    var bit: u8 = 1;
+    if v.kind == JV_FALSE || v.kind == JV_TRUE { bit = 2; }
+    else if v.kind == JV_NUM { bit = 4; }
+    else if v.kind == JV_STR { bit = 8; }
+    else if v.kind == JV_ARR { bit = 16; }
+    else if v.kind == JV_OBJ { bit = 32; }
+    sa.fields[fidx].type_msk |= bit;
+
+    tmp.clear();
+    var vh: u64 = 0;
+    if v.kind == JV_STR {
+        let s = jdoc_str_slice(d, vid);
+        // Hash FULL string for exact cardinality, truncate exemplar safely on UTF-8 rune boundary!
+        vh = schema_fnv(s) ^ ((v.kind as u64) << 56);
+        var lim = min(s.len, 48);
+        while lim > 0 && lim < s.len && (s[lim] & 0xC0) == 0x80 { lim -= 1; }
+        tmp.append(s[..lim]);
+    } else if v.kind == JV_NUM {
+        if v.is_int { format(tmp, v.inum); } else { format(tmp, v.num); }
+        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+    } else if v.kind == JV_TRUE {
+        tmp.append("true");
+        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+    } else if v.kind == JV_FALSE {
+        tmp.append("false");
+        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+    } else if v.kind == JV_NULL {
+        tmp.append("null");
+        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+    } else if v.kind == JV_ARR {
+        format(tmp, "[len=", v.len as i64, "]");
+        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+    } else if v.kind == JV_OBJ {
+        format(tmp, "{keys=", v.len as i64, "}");
+        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+    }
+    if sa.fields[fidx].ex_len == 0 && tmp.len > 0 && v.kind != JV_NULL {
+        sa.fields[fidx].ex_off = sa.exemplars.len as! i32;
+        sa.fields[fidx].ex_len = tmp.len as! i32;
+        sa.exemplars.append(tmp[..]);
+    }
+    let base = fidx * 64;
+    let uc = sa.ucnts[fidx] as i64;
+    var found = false;
+    for k in 0..uc {
+        if sa.uhashes[base + k] == vh { found = true; break; }
+    }
+    if !found {
+        if uc < 64 {
+            sa.uhashes[base + uc] = vh;
+            sa.ucnts[fidx] = (uc + 1) as! i32;
+            sa.fields[fidx].uniq_cnt += 1;
+        } else {
+            sa.fields[fidx].uniq_cap = true;
+        }
+    }
+}
+
+recursive fn schema_ingest_val(sa: SchemaAcc&, d: const JDoc&, vid: i32,
+                               pfx: u8[>..]&, depth: i64, tmp: u8[>..]&) {
+    let v = d.vals[vid];
+    if v.kind == JV_OBJ && depth < 3 {
+        let saved = pfx.len;
+        for k in 0..v.len {
+            let kid = d.items[v.off + k * 2];
+            let cvid = d.items[v.off + k * 2 + 1];
+            let ks = jdoc_str_slice(d, kid);
+            pfx.resize(saved, 0);
+            if saved > 0 { pfx.push('.'); }
+            pfx.append(ks);
+            let fidx = schema_find_or_add(sa, pfx[..]);
+            schema_record_val(sa, fidx, d, cvid, tmp);
+            if d.vals[cvid].kind == JV_OBJ && depth + 1 < 3 {
+                schema_ingest_val(sa, d, cvid, pfx, depth + 1, tmp);
+            }
+        }
+        pfx.resize(saved, 0);
+    } else {
+        let fidx = schema_find_or_add(sa, if pfx.len > 0 { pfx[..] } else { "$" });
+        schema_record_val(sa, fidx, d, vid, tmp);
+    }
+}
+
+fn schema_emit_json(sa: const SchemaAcc&, out: u8[>..]&) {
+    out.append("{\"schema\":\"gfork.gjq.schema.v1\",\"records\":");
+    format(out, sa.records);
+    out.append(",\"fields\":[");
+    for i in 0..sa.fields.len {
+        if i > 0 { out.push(','); }
+        let f = sa.fields[i];
+        out.append("{\"path\":");
+        json::format_string(out, sa.keys[f.key_off..f.key_off + f.key_len]);
+        out.append(",\"count\":");
+        format(out, f.count);
+        out.append(",\"types\":[");
+        var tf = false;
+        if (f.type_msk & 1) != 0  { out.append("\"null\""); tf = true; }
+        if (f.type_msk & 2) != 0  { if tf { out.push(','); } out.append("\"bool\""); tf = true; }
+        if (f.type_msk & 4) != 0  { if tf { out.push(','); } out.append("\"num\""); tf = true; }
+        if (f.type_msk & 8) != 0  { if tf { out.push(','); } out.append("\"str\""); tf = true; }
+        if (f.type_msk & 16) != 0 { if tf { out.push(','); } out.append("\"arr\""); tf = true; }
+        if (f.type_msk & 32) != 0 { if tf { out.push(','); } out.append("\"obj\""); }
+        out.append("],\"cardinality\":");
+        format(out, f.uniq_cnt);
+        if f.uniq_cap { out.append(",\"cardinality_capped\":true"); }
+        if f.ex_len > 0 {
+            out.append(",\"exemplar\":");
+            json::format_string(out, sa.exemplars[f.ex_off..f.ex_off + f.ex_len]);
+        }
+        out.push('}');
+    }
+    out.append("]}\n");
+}
+
+fn run_schema_files(files: const (const u8[:])[:]) -> bool {
+    var sa = SchemaAcc { .. };
+    var d = JDoc { .. };
+    var buf: u8[>..] = [];
+    var tmp_s: u8[>..] = [];
+    var vtmp: u8[>..] = [];
+    var pfx:  u8[>..] = [];
+    for f in files {
+        buf.clear();
+        if f == "-" {
+            read_stdin(buf);
+        } else if !read_file(f, buf) {
+            write_stderr(str("gjq: cannot open ", f, "\n")[..]);
+            return false;
+        }
+        let bom: i64 = if buf.len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
+        var pos = skip_ws(buf[..], bom, buf.len);
+        while pos < buf.len {
+            jdoc_clear(d);
+            let vid, np = parse_jval(buf[..], pos, buf.len, d, tmp_s);
+            if vid < 0 {
+                write_stderr("gjq: parse error in --schema\n");
+                return false;
+            }
+            if d.vals[vid].kind == JV_ARR && sa.records == 0 && skip_ws(buf[..], np, buf.len) == buf.len {
+                let arr = d.vals[vid];
+                for ai in 0..arr.len {
+                    sa.records += 1;
+                    pfx.clear();
+                    schema_ingest_val(sa, d, d.items[arr.off + ai], pfx, 0, vtmp);
+                }
+            } else {
+                sa.records += 1;
+                pfx.clear();
+                schema_ingest_val(sa, d, vid, pfx, 0, vtmp);
+            }
+            pos = skip_ws(buf[..], np, buf.len);
+        }
+    }
+    var out: u8[>..] = [];
+    schema_emit_json(sa, out);
+    write_stdout(out[..]);
+    return true;
+}
+
 fn main() {
     let av = args();
     var opts = JqOpts { .. };
@@ -2611,6 +2819,7 @@ fn main() {
             else if a == "--raw-input" { opts.raw_input = true; }
             else if a == "--exit-status" { opts.exit_status = true; }
             else if a == "--join-output" { opts.join_output = true; opts.raw_output = true; }
+            else if a == "--schema" { opts.schema_mode = true; }
             else if a == "--from-file" {
                 if i >= av.len { write_stderr("gjq: --from-file requires a file path\n"); exit(2); }
                 filter_src.clear();
@@ -2674,12 +2883,17 @@ fn main() {
             }
             continue;
         }
-        if !has_filter {
+        if !has_filter && !opts.schema_mode {
             filter_src.append(a);
             has_filter = true;
         } else {
             files.push(a);
         }
+    }
+
+    if opts.schema_mode {
+        if files.len == 0 { files.push("-"); }
+        exit(if run_schema_files(files[..]) { 0 } else { 5 });
     }
 
     if !has_filter { filter_src.append("."); }

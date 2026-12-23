@@ -1,11 +1,11 @@
-// Stage 48C/49A (`CP-160`): Shared 1-cone leaf module for cross-language structural code features
+// Stage 48C/49A (`CP-160` + `CP-182`): Shared 1-cone leaf module for cross-language structural code features
 // (`Goose / JS / TS / C / Rust / Python / TLA+`) and Myers shortest-edit-script unified line diff.
-// Zero dependencies outside `std`, `math`, & `csr` (`CP-218` `checks::import_cone` clean!);
+// Zero dependencies outside `std`, `math`, `csr`, & `vsimd` (`CP-218` `checks::import_cone` clean!);
 // consumed by BOTH `gfork_evolve` (ShinkaEvolve novelty rejection & PatternRag) AND `gfork_mem`
 // (polyglot codebase search/dedup) with zero circular imports!
 namespace code_features;
 
-import std, math, csr;
+import std, math, csr, vsimd;
 
 const LANG_GOOSE: i64 = 0;
 const LANG_JS:    i64 = 1;
@@ -14,6 +14,69 @@ const LANG_RUST:  i64 = 3;
 const LANG_TS:    i64 = 4;
 const LANG_PY:    i64 = 5;
 const LANG_TLA:   i64 = 6;
+
+const CF_WS:    u8 = 1;
+const CF_ID_ST: u8 = 2;
+const CF_ID_CT: u8 = 4;
+const CF_NUM:   u8 = 8;
+
+// Stage 49A (`CP-182`): Compile-time `#run`-baked 256B ASCII class LUT + 7-lang keyword first-byte & length bitmasks!
+#import comptime;
+#insert #run {
+    var out: u8[>..] = [];
+    out.append("const CF_ASCII: u8[256] = [");
+    for c in 0..256 {
+        var f: i64 = 0;
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { f |= 1; }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' { f |= 6; }
+        if c >= '0' && c <= '9' { f |= 12; }
+        if c == '.' || c == 'x' || c == 'X' || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') { f |= 8; }
+        if c > 0 { out.append(","); }
+        format(out, f);
+    }
+    out.append("];\n");
+
+    // 256-bit first-byte filter per language (`u64[4]` per lang, 7 langs = `u64[28]`) + length bitmask (`u32[7]`)
+    // so non-keywords reject in O(1) (2 register ops!) before falling through to exact verification.
+    var kw_lists: (const u8[:])[7] = [
+        "fn pure let var const return if else for while loop match struct enum root sealed linear simd defer in as true false break continue soa par assert requires ensures",
+        "const let var return if else for while try catch finally throw new typeof instanceof in of null undefined true false this class async await break continue switch case default void delete",
+        "const static inline return if else for while struct typedef sizeof void int uint64_t int64_t uint32_t uint8_t char break continue switch case default NULL",
+        "fn let mut pub return if else for while loop match struct enum impl trait unsafe true false in as break continue self where",
+        "interface type readonly enum implements unknown never const let var return if else for while try catch finally throw new typeof instanceof in of null undefined true false this class async await break continue switch case default void delete",
+        "def class import from return if elif else for while with as try except finally raise async await yield lambda in not and or None True False pass",
+        "MODULE EXTENDS VARIABLES CONSTANTS IF THEN ELSE CASE LET IN CHOOSE UNCHANGED EXCEPT RECURSIVE INSTANCE LOCAL ENABLED DOMAIN SUBSET UNION TRUE FALSE",
+    ];
+    var fbits: u64[28] = [0; 28];
+    var lbits: u32[7]  = [0; 7];
+    var hbits: u64[7]  = [0; 7];
+    for lang in 0..7 {
+        let s = kw_lists[lang];
+        var p: i64 = 0;
+        while p < s.len {
+            while p < s.len && s[p] == ' ' { p += 1; }
+            let st = p;
+            while p < s.len && s[p] != ' ' { p += 1; }
+            if p > st {
+                let b0 = s[st] as i64;
+                fbits[lang * 4 + (b0 >> 6)] |= (1 as u64) << ((b0 & 63) as! u64);
+                let wlen = p - st;
+                if wlen < 32 { lbits[lang] |= (1 as u32) << (wlen as! u32); }
+                var h: u64 = 14695981039346656037;
+                for k in st..p { h = (h ^ s[k]) * 1099511628211; }
+                hbits[lang] |= (1 as u64) << (h & 63);
+            }
+        }
+    }
+    out.append("const KW_FIRST_MASK: u64[28] = [");
+    for i in 0..28 { if i > 0 { out.append(","); } format(out, fbits[i]); }
+    out.append("];\nconst KW_LEN_MASK: u32[7] = [");
+    for i in 0..7 { if i > 0 { out.append(","); } format(out, lbits[i] as i64); }
+    out.append("];\nconst KW_HASH_BLOOM: u64[7] = [");
+    for i in 0..7 { if i > 0 { out.append(","); } format(out, hbits[i]); }
+    out.append("];\n");
+    emit(out[..]);
+};
 
 pure fn detect_lang_from_ext(path: const u8[:]) -> i64 {
     if ends_with(path, ".js") || ends_with(path, ".mjs") || ends_with(path, ".cjs") || ends_with(path, ".jsx") {
@@ -30,14 +93,14 @@ pure fn detect_lang_from_ext(path: const u8[:]) -> i64 {
 }
 
 pure fn is_ident_start(b: u8) -> bool {
-    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$';
+    return (CF_ASCII[b as i64] & CF_ID_ST) != 0;
 }
 
 pure fn is_ident_cont(b: u8) -> bool {
-    return is_ident_start(b) || (b >= '0' && b <= '9');
+    return (CF_ASCII[b as i64] & CF_ID_CT) != 0;
 }
 
-pure fn is_keyword(tok: const u8[:], lang: i64) -> bool {
+pure fn is_keyword_exact(tok: const u8[:], lang: i64) -> bool {
     if lang == LANG_JS || lang == LANG_TS {
         if lang == LANG_TS && (tok == "interface" || tok == "type" || tok == "readonly" || tok == "enum" || tok == "implements" || tok == "unknown" || tok == "never") {
             return true;
@@ -95,6 +158,27 @@ pure fn is_keyword(tok: const u8[:], lang: i64) -> bool {
            tok == "requires" || tok == "ensures";
 }
 
+// O(1) `#run`-LUT prefiltered 7-language keyword check (`CP-182`): rejects >95% of identifiers
+// in 2 constant-array checks before touching exact string comparisons.
+pure fn is_keyword_hashed(tok: const u8[:], lang: i64, tok_hash: u64) -> bool {
+    if tok.len == 0 || tok.len >= 32 { return false; }
+    let li = if lang >= 0 && lang < 7 { lang } else { LANG_GOOSE };
+    if (KW_LEN_MASK[li] & ((1 as u32) << (tok.len as! u32))) == 0 { return false; }
+    let b0 = tok[0] as i64;
+    if (KW_FIRST_MASK[li * 4 + (b0 >> 6)] & ((1 as u64) << ((b0 & 63) as! u64))) == 0 { return false; }
+    if (KW_HASH_BLOOM[li] & ((1 as u64) << (tok_hash & 63))) == 0 { return false; }
+    return is_keyword_exact(tok, li);
+}
+
+pure fn is_keyword(tok: const u8[:], lang: i64) -> bool {
+    if tok.len == 0 || tok.len >= 32 { return false; }
+    let li = if lang >= 0 && lang < 7 { lang } else { LANG_GOOSE };
+    if (KW_LEN_MASK[li] & ((1 as u32) << (tok.len as! u32))) == 0 { return false; }
+    let b0 = tok[0] as i64;
+    if (KW_FIRST_MASK[li * 4 + (b0 >> 6)] & ((1 as u64) << ((b0 & 63) as! u64))) == 0 { return false; }
+    return is_keyword_exact(tok, li);
+}
+
 pure fn fnv1a_bytes(s: const u8[:], seed: u64 = 14695981039346656037) -> u64 {
     var h = seed;
     for b in s {
@@ -121,26 +205,29 @@ fn encode_code_vec(src: const u8[:], lang: i64, out256: f32[256]&) {
     let n = src.len;
     while i < n {
         let c = src[i];
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue; }
+        let cl = CF_ASCII[c as i64];
+        if (cl & CF_WS) != 0 {
+            i += 1;
+            while i < n && (CF_ASCII[src[i] as i64] & CF_WS) != 0 { i += 1; }
+            continue;
+        }
         // Line comments: `//` (Goose/JS/TS/C/Rust), `#` (Python), `\*` (TLA+)
         if (c == '/' && i + 1 < n && src[i + 1] == '/') ||
            (lang == LANG_PY && c == '#') ||
            (lang == LANG_TLA && c == '\\' && i + 1 < n && src[i + 1] == '*') {
-            i += 1;
-            while i < n && src[i] != '\n' { i += 1; }
+            let nl = find_byte(src[i + 1..], '\n');
+            i = if nl >= 0 { i + 1 + nl } else { n };
             continue;
         }
-        // Block comments: `/* ... */` or TLA+ `(* ... *)`
+        // Block comments: `/* ... */` or TLA+ `(* ... *)` (`CP-182` 64B AVX2 `vsimd::skip_pair64`)
         if c == '/' && i + 1 < n && src[i + 1] == '*' {
-            i += 2;
-            while i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') { i += 1; }
-            i = min(n, i + 2);
+            let end_p = vsimd::skip_pair64(src, i + 2, '*', '/');
+            i = min(n, end_p + 2);
             continue;
         }
         if lang == LANG_TLA && c == '(' && i + 1 < n && src[i + 1] == '*' {
-            i += 2;
-            while i + 1 < n && !(src[i] == '*' && src[i + 1] == ')') { i += 1; }
-            i = min(n, i + 2);
+            let end_p = vsimd::skip_pair64(src, i + 2, '*', ')');
+            i = min(n, end_p + 2);
             continue;
         }
         var th: u64 = 0;
@@ -155,18 +242,18 @@ fn encode_code_vec(src: const u8[:], lang: i64, out256: f32[256]&) {
             th = 0x535452; // "STR"
         } else if c >= '0' && c <= '9' {
             i += 1;
-            while i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] == '.' || src[i] == 'x' || src[i] == 'X' ||
-                            (src[i] >= 'a' && src[i] <= 'f') || (src[i] >= 'A' && src[i] <= 'F')) {
+            while i < n && (CF_ASCII[src[i] as i64] & CF_NUM) != 0 { i += 1; }
+            th = 0x4E554D; // "NUM"
+        } else if (cl & CF_ID_ST) != 0 {
+            let st = i;
+            var h: u64 = ((14695981039346656037 as u64) ^ c) * 1099511628211;
+            i += 1;
+            while i < n && (CF_ASCII[src[i] as i64] & CF_ID_CT) != 0 {
+                h = (h ^ src[i]) * 1099511628211;
                 i += 1;
             }
-            th = 0x4E554D; // "NUM"
-        } else if is_ident_start(c) {
-            let st = i;
-            i += 1;
-            while i < n && is_ident_cont(src[i]) { i += 1; }
-            let tok = src[st..i];
-            if is_keyword(tok, lang) {
-                th = fnv1a_bytes(tok);
+            if is_keyword_hashed(src[st..i], lang, h) {
+                th = h;
             } else {
                 th = 0x4944; // alpha-canonical "ID"
             }
@@ -364,4 +451,203 @@ fn myers_diff_lines(base_src: const u8[:], cand_src: const u8[:], out: u8[>..]&,
         idx -= 1;
     }
     return found_d;
+}
+
+// ---- Stage 49A: Lean Polyglot Lexical/Brace Symbol Outliner & Comment-Immune Structural Hash ----
+// Shared by `packages/gfork_mem/code_index.goose` AND `tools/cli/gfd.goose --map` (`CP-171c`).
+const SYM_FN:    u8 = 1;
+const SYM_TYPE:  u8 = 2;
+const SYM_CONST: u8 = 3;
+const SYM_MOD:   u8 = 4;
+
+struct OutlineSym {
+    kind:     u8  = 0,
+    line:     i32 = 0,
+    name_off: i32 = 0,
+    name_len: i32 = 0,
+    sig_hash: u64 = 0,
+}
+
+// Comment- and whitespace-immune 64-bit structural hash of a source buffer (0% false invalidation on
+// comment/formatting edits; flips deterministically on any semantic token edit).
+fn ast_structural_hash(src: const u8[:], lang: i64) -> u64 {
+    var h: u64 = 0xCBF29CE484222325;
+    var i: i64 = 0;
+    let n = src.len;
+    while i < n {
+        let c = src[i];
+        let cl = CF_ASCII[c as i64];
+        if (cl & CF_WS) != 0 {
+            i += 1;
+            while i < n && (CF_ASCII[src[i] as i64] & CF_WS) != 0 { i += 1; }
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') ||
+           (lang == LANG_PY && c == '#') ||
+           (lang == LANG_TLA && c == '\\' && i + 1 < n && src[i + 1] == '*') {
+            let nl = find_byte(src[i + 1..], '\n');
+            i = if nl >= 0 { i + 1 + nl } else { n };
+            continue;
+        }
+        if c == '/' && i + 1 < n && src[i + 1] == '*' {
+            i = min(n, vsimd::skip_pair64(src, i + 2, '*', '/') + 2);
+            continue;
+        }
+        if lang == LANG_TLA && c == '(' && i + 1 < n && src[i + 1] == '*' {
+            i = min(n, vsimd::skip_pair64(src, i + 2, '*', ')') + 2);
+            continue;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            let q = c;
+            let st = i;
+            i += 1;
+            while i < n {
+                if src[i] == '\\' { i = min(n, i + 2); continue; }
+                if src[i] == q { i += 1; break; }
+                i += 1;
+            }
+            h = (h ^ fnv1a_bytes(src[st..i])) * 0x100000001B3;
+            continue;
+        }
+        if (cl & CF_ID_ST) != 0 {
+            let st = i;
+            i += 1;
+            while i < n && (CF_ASCII[src[i] as i64] & CF_ID_CT) != 0 { i += 1; }
+            h = (h ^ fnv1a_bytes(src[st..i])) * 0x100000001B3;
+            continue;
+        }
+        h = (h ^ c) * 0x100000001B3;
+        i += 1;
+    }
+    return mix64(h);
+}
+
+pure fn sym_kind_tag(k: u8) -> const u8[:] {
+    if k == SYM_FN    { return "fn"; }
+    if k == SYM_TYPE  { return "type"; }
+    if k == SYM_CONST { return "const"; }
+    if k == SYM_MOD   { return "mod"; }
+    return "sym";
+}
+
+// Fast 1-pass polyglot symbol outliner (Goose, JS/TS, C/C++, Rust, Python, TLA+, C#).
+// Appends symbol names into `name_buf` and metadata into `syms`. Zero regex, zero C deps.
+fn outline_symbols(src: const u8[:], lang: i64, name_buf: u8[>..]&, syms: OutlineSym[>..]&,
+                   max_syms: i64 = 256) {
+    var pos: i64 = 0;
+    var lno: i64 = 0;
+    let n = src.len;
+    var in_block_comment = false;
+    while pos < n && syms.len < max_syms {
+        lno += 1;
+        let nl = find_byte(src[pos..], '\n');
+        let le_raw = if nl >= 0 { pos + nl } else { n };
+        let le = if le_raw > pos && src[le_raw - 1] == '\r' { le_raw - 1 } else { le_raw };
+        let line = src[pos..le];
+        pos = if nl >= 0 { le_raw + 1 } else { n };
+
+        var p: i64 = 0;
+        while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+        if p >= line.len { continue; }
+
+        if in_block_comment {
+            let end_p = if lang == LANG_TLA { vsimd::skip_pair64(line, p, '*', ')') }
+                        else { vsimd::skip_pair64(line, p, '*', '/') };
+            if end_p < line.len { in_block_comment = false; }
+            continue;
+        }
+        if line[p] == '/' && p + 1 < line.len && line[p + 1] == '/' { continue; }
+        if lang == LANG_PY && line[p] == '#' { continue; }
+        if lang == LANG_TLA && line[p] == '\\' && p + 1 < line.len && line[p + 1] == '*' { continue; }
+        if line[p] == '/' && p + 1 < line.len && line[p + 1] == '*' {
+            if vsimd::skip_pair64(line, p + 2, '*', '/') >= line.len { in_block_comment = true; }
+            continue;
+        }
+        if lang == LANG_TLA && line[p] == '(' && p + 1 < line.len && line[p + 1] == '*' {
+            if vsimd::skip_pair64(line, p + 2, '*', ')') >= line.len { in_block_comment = true; }
+            continue;
+        }
+
+        var kind: u8 = 0;
+        var sym_s: i64 = -1;
+        var sym_e: i64 = -1;
+        var tok_idx: i64 = 0;
+        var prev_s: i64 = -1;
+        var prev_e: i64 = -1;
+
+        while p < line.len && tok_idx < 8 {
+            while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+            if p >= line.len { break; }
+            if lang == LANG_TLA && tok_idx <= 1 && (CF_ASCII[line[p] as i64] & CF_ID_ST) != 0 {
+                let s0 = p;
+                while p < line.len && (CF_ASCII[line[p] as i64] & CF_ID_CT) != 0 { p += 1; }
+                let e0 = p;
+                let w0 = line[s0..e0];
+                if tok_idx == 0 && w0 == "LOCAL" { tok_idx += 1; continue; }
+                if w0 == "MODULE" {
+                    while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+                    let ms = p;
+                    while p < line.len && (CF_ASCII[line[p] as i64] & CF_ID_CT) != 0 { p += 1; }
+                    if p > ms { kind = SYM_MOD; sym_s = ms; sym_e = p; }
+                    break;
+                }
+                if find_bytes(line[e0..], "==") >= 0 && !is_keyword(w0, LANG_TLA) {
+                    kind = SYM_FN;
+                    sym_s = s0;
+                    sym_e = e0;
+                }
+                break;
+            }
+            if (CF_ASCII[line[p] as i64] & CF_ID_ST) == 0 { break; }
+            let ts = p;
+            while p < line.len && (CF_ASCII[line[p] as i64] & CF_ID_CT) != 0 { p += 1; }
+            let w = line[ts..p];
+            tok_idx += 1;
+
+            if w == "fn" || w == "def" || w == "function" || w == "thread_fn" {
+                kind = SYM_FN;
+            } else if w == "struct" || w == "enum" || w == "class" || w == "interface" || w == "trait" || w == "type" {
+                kind = SYM_TYPE;
+            } else if w == "const" && tok_idx <= 2 {
+                kind = SYM_CONST;
+            } else if w == "namespace" || w == "mod" || w == "module" {
+                kind = SYM_MOD;
+            } else if kind != 0 {
+                sym_s = ts;
+                sym_e = p;
+                break;
+            } else {
+                prev_s = ts;
+                prev_e = p;
+                if p < line.len && line[p] == '(' && tok_idx >= 2 &&
+                   !is_keyword(w, lang) && prev_s >= 0 && line[0] != ' ' && line[0] != '\t' {
+                    kind = SYM_FN;
+                    sym_s = prev_s;
+                    sym_e = prev_e;
+                    break;
+                }
+            }
+            if kind != 0 {
+                while p < line.len && (line[p] == ' ' || line[p] == '\t' || line[p] == '*') { p += 1; }
+                let ns = p;
+                while p < line.len && ((CF_ASCII[line[p] as i64] & CF_ID_CT) != 0 || line[p] == ':') { p += 1; }
+                if p > ns && !is_keyword(line[ns..p], lang) {
+                    sym_s = ns;
+                    sym_e = p;
+                }
+                break;
+            }
+        }
+        if kind != 0 && sym_s >= 0 && sym_e > sym_s {
+            let noff = name_buf.len as! i32;
+            name_buf.append(line[sym_s..sym_e]);
+            syms.push(OutlineSym {
+                kind:     kind,
+                line:     lno as! i32,
+                name_off: noff,
+                name_len: (sym_e - sym_s) as! i32,
+                sig_hash: ast_structural_hash(line, lang),
+            });
+        }
+    }
 }

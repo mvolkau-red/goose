@@ -12,7 +12,7 @@ import std, math, os, fs, proc, csr, egraph, vsimd, prof, checks, comptime, gfor
 import gfork_search.code_features;
 
 // 1. Machine-enforced import-cone boundaries (`CP-218` + `CP-160` + `CP-163`) & exhaustive 256-entry FP8 E4M3FN proof (`CP-173`)!
-#check #run checks::import_cone("packages/gfork_search/code_features.goose", "stdlib/std.goose,stdlib/math.goose,stdlib/csr.goose");
+#check #run checks::import_cone("packages/gfork_search/code_features.goose", "stdlib/std.goose,stdlib/math.goose,stdlib/csr.goose,stdlib/vsimd.goose");
 #check #run checks::import_cone("packages/gfork_opt/visual_vopr.goose", "stdlib/std.goose,stdlib/math.goose");
 #check #run gfork_ml::fp8_e4m3fn_prove_all_256();
 

@@ -138,28 +138,32 @@ struct ObjEntry {
 }
 
 fn collect_cas_entries(cas_dir: const u8[:], paths_buf: u8[>..]&, entries: ObjEntry[>..]&) -> i64 {
-    var listing: u8[>..] = [];
     if !is_dir(cas_dir) { return 0; }
-    if !fs::walk_dir(cas_dir, listing) { return 0; }
     var total_bytes: i64 = 0;
-    var pos: i64 = 0;
-    while pos < listing.len {
-        var eol = pos;
-        while eol < listing.len && listing[eol] != '\n' { eol += 1; }
-        let p = listing[pos..eol];
-        pos = eol + 1;
-        if p.len == 0 { continue; }
-        var sz: i64 = 0;
-        var mt: i64 = 0;
-        var kind: u8 = 0;
-        if !stat_raw(p, sz, mt, kind) { continue; }
-        let bn = fs::base(p);
-        let is_tmp = (bn.len >= 4 && bn[bn.len - 4..] == ".tmp") || (bn.len > 0 && bn[0] == '.');
-        let off = paths_buf.len;
-        paths_buf.append(p);
-        entries.push(ObjEntry { path_off: off, path_len: p.len, size: sz, mtime_ns: mt, is_tmp: is_tmp });
-        total_bytes += sz;
-    }
+    let base_gi = fs::GitIgnore { .. };
+    let wopts = fs::WalkOpts {
+        respect_gitignore: false,
+        include_hidden:    true,
+        include_dirs:      false,
+        include_files:     true,
+        include_symlinks:  false,
+        ..
+    };
+    let _ = fs::walk_subtree_with(cas_dir, "", 0, base_gi, wopts) { kind, p, _rel, bn, _fd, _d =>
+        if kind == 'f' {
+            var sz: i64 = 0;
+            var mt: i64 = 0;
+            var skind: u8 = 0;
+            if stat_raw(p, sz, mt, skind) {
+                let is_tmp = (bn.len >= 4 && bn[bn.len - 4..] == ".tmp") || (bn.len > 0 && bn[0] == '.');
+                let off = paths_buf.len;
+                paths_buf.append(p);
+                entries.push(ObjEntry { path_off: off, path_len: p.len, size: sz, mtime_ns: mt, is_tmp: is_tmp });
+                total_bytes += sz;
+            }
+        }
+        true
+    };
     return total_bytes;
 }
 

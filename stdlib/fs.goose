@@ -655,7 +655,69 @@ struct WalkOpts {
     include_dirs:      bool = false,
     include_files:     bool = true,
     include_symlinks:  bool = false,
+    strip_dot_prefix:  bool = false,
+    lazy_file_paths:   bool = false, // when true, invokes `OnEntry(kind | 0x80, cur_full, cur_rel, name, ...)` before joining/gitignore on non-dirs
     max_depth:         i64  = -1, // -1 = unlimited
+}
+
+// Open-addressed 128-bit `(dev, ino)` hash set for exact zero-collision hardlink deduplication (`CP-171`).
+root struct InodeSet {
+    devs: u64[>..],
+    inos: u64[>..],
+    used: u8[>..],
+    len:  i64 = 0,
+}
+
+pure fn mix_dev_ino(dev: u64, ino: u64) -> u64 {
+    var h = dev ^ (ino * 0x9E3779B97F4A7C15);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EB;
+    return h ^ (h >> 31);
+}
+
+fn inode_grow(s: InodeSet&) {
+    let old_cap = s.used.len;
+    let new_cap = if old_cap == 0 { 256 } else { old_cap * 2 };
+    var nd: u64[>..] = [];
+    var ni: u64[>..] = [];
+    var nu: u8[>..]  = [];
+    nd.resize(new_cap, 0);
+    ni.resize(new_cap, 0);
+    nu.resize(new_cap, 0);
+    let mask = (new_cap - 1) as! u64;
+    for i in 0..old_cap {
+        if s.used[i] != 0 {
+            var slot = (mix_dev_ino(s.devs[i], s.inos[i]) & mask) as i64;
+            while nu[slot] != 0 { slot = (slot + 1) & (new_cap - 1); }
+            nd[slot] = s.devs[i];
+            ni[slot] = s.inos[i];
+            nu[slot] = 1;
+        }
+    }
+    s.devs = copy(nd);
+    s.inos = copy(ni);
+    s.used = copy(nu);
+}
+
+// Inserts `(dev, ino)`. Returns `true` if first time seen, `false` if duplicate hardlink.
+fn inode_insert(s: InodeSet&, dev: u64, ino: u64) -> bool {
+    if s.used.len == 0 || (s.len + 1) * 10 >= s.used.len * 7 { inode_grow(s); }
+    let cap = s.used.len;
+    let mask = (cap - 1) as! u64;
+    var slot = (mix_dev_ino(dev, ino) & mask) as i64;
+    loop {
+        if s.used[slot] == 0 {
+            s.devs[slot] = dev;
+            s.inos[slot] = ino;
+            s.used[slot] = 1;
+            s.len += 1;
+            return true;
+        }
+        if s.devs[slot] == dev && s.inos[slot] == ino { return false; }
+        slot = (slot + 1) & (cap - 1);
+    }
 }
 
 // Flat compact path arena (zero per-path heap allocations).
@@ -708,10 +770,14 @@ fn next_fast_entry(raw: const u8[:], pos: i64&, opts: WalkOpts) -> u8, i64, i64 
     return 0, 0, 0;
 }
 
-// Fast iterative DFS subtree walk appending `<kind><path>\0` records into `out`.
+// Unified zero-alloc iterative DFS subtree walker (`CP-171`): `openat`-chained fd reuse on Linux,
+// hierarchical `.gitignore` stack, O(depth) path buffer, and monomorphized trailing-block callback:
+//   `OnEntry(kind: u8, full: const u8[:], rel: const u8[:], name: const u8[:], dir_fd: i64, depth: i64) -> bool`
+// For `kind == 'd'`, returning `false` prunes that directory without descending.
+// For `kind != 'd'`, returning `false` cleanly stops the walk early (closing all open directory FDs).
 // Returns `false` only if the initial root `read_dir_fast` call fails.
-fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
-                    base_gi: const GitIgnore&, opts: WalkOpts, out: u8[>..]&) -> bool {
+fn walk_subtree_with<OnEntry>(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
+                              base_gi: const GitIgnore&, opts: WalkOpts) -> bool {
     var gi = GitIgnore { .. };
     if opts.respect_gitignore {
         gi.text.append(base_gi.text[..]);
@@ -742,6 +808,7 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
     var open_fds: i64     = 0;
 
     var first_dir = true;
+    var stop_all = false;
     while stack.len > 0 {
         let task = stack.pop();
         if task.rule_end == -2 {
@@ -751,6 +818,7 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
             }
             continue;
         }
+        if stop_all { continue; }
         if task.rule_end >= 0 {
             gi.rules.resize(task.rule_end, IgnoreRule { .. });
             gi.text.resize(task.full_off, 0);
@@ -815,22 +883,25 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
             if kind == 0 { break; }
             let name = raw[ns..ne];
 
-            child_f.clear();
-            join(child_f, cur_full[..], name);
-            child_r.clear();
-            if cur_rel.len == 0 { child_r.append(name); }
-            else { join(child_r, cur_rel[..], name); }
-
             let is_d = kind == 'd';
-            if opts.respect_gitignore && is_ignored(gi, child_r[..], is_d) { continue; }
+            if !is_d && opts.lazy_file_paths {
+                if !OnEntry((kind | 0x80) as u8, cur_full[..], cur_rel[..], name, cur_fd, next_depth) {
+                    continue;
+                }
+            }
+            if opts.respect_gitignore || !opts.lazy_file_paths || is_d {
+                child_r.clear();
+                if cur_rel.len == 0 { child_r.append(name); }
+                else { join(child_r, cur_rel[..], name); }
+                if opts.respect_gitignore && is_ignored(gi, child_r[..], is_d) { continue; }
+            }
+            child_f.clear();
+            if opts.strip_dot_prefix && cur_full[..] == "." { child_f.append(name); }
+            else { join(child_f, cur_full[..], name); }
 
             if is_d {
-                if opts.include_dirs {
-                    out.push('d');
-                    out.append(child_f[..]);
-                    out.push(0);
-                }
-                if opts.max_depth < 0 || next_depth < opts.max_depth {
+                let descend = OnEntry('d' as u8, child_f[..], child_r[..], name, cur_fd, next_depth);
+                if descend && (opts.max_depth < 0 || next_depth < opts.max_depth) {
                     let cf_off = pbuf.len as! i32;
                     pbuf.append(child_f[..]);
                     let cr_off = pbuf.len as! i32;
@@ -846,17 +917,10 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
                         name_len:  name.len as! i32,
                     });
                 }
-            } else if kind == 'f' {
-                if opts.include_files {
-                    out.push('f');
-                    out.append(child_f[..]);
-                    out.push(0);
-                }
-            } else if kind == 'l' {
-                if opts.include_symlinks {
-                    out.push('l');
-                    out.append(child_f[..]);
-                    out.push(0);
+            } else {
+                if !OnEntry(kind, child_f[..], child_r[..], name, cur_fd, next_depth) {
+                    stop_all = true;
+                    break;
                 }
             }
         }
@@ -872,6 +936,36 @@ fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: 
         }
     }
     return true;
+}
+
+// Fast iterative DFS subtree walk appending `<kind><path>\0` records into `out`.
+// Returns `false` only if the initial root `read_dir_fast` call fails.
+fn walk_subtree_dfs(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
+                    base_gi: const GitIgnore&, opts: WalkOpts, out: u8[>..]&) -> bool {
+    return walk_subtree_with(root_full, root_rel, start_depth, base_gi, opts) { kind, full, _rel, _name, _fd, _d =>
+        if kind == 'd' {
+            if opts.include_dirs {
+                out.push('d');
+                out.append(full);
+                out.push(0);
+            }
+            true
+        } else if kind == 'f' {
+            if opts.include_files {
+                out.push('f');
+                out.append(full);
+                out.push(0);
+            }
+            true
+        } else {
+            if kind == 'l' && opts.include_symlinks {
+                out.push('l');
+                out.append(full);
+                out.push(0);
+            }
+            true
+        }
+    };
 }
 
 fn append_packed_entries(buf: const u8[:], out: PathArena&) {
