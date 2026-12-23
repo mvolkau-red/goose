@@ -74,6 +74,15 @@ fn load_host_metal_policy() -> HostMetalPolicy {
     return pol;
 }
 
+// CP-187b: Tier-F2 Stateful Equivalence Oracle strictly separating `BOUNDED_REFINED(N)` vs `UNBOUNDED_PROVED`.
+enum EquivProofKind { Failed, BoundedRefined, UnboundedProved }
+
+pure fn classify_stateful_equiv_f2(ee_refined: bool, z3_unbounded: bool, bound_n: i64) -> EquivProofKind {
+    if z3_unbounded && ee_refined { return EquivProofKind.UnboundedProved; }
+    if ee_refined && bound_n > 0 { return EquivProofKind.BoundedRefined; }
+    return EquivProofKind.Failed;
+}
+
 pure fn opcache_budget_ok(code_bytes: i64, is_worker: bool, pol: HostMetalPolicy) -> bool {
     let lim = if is_worker { pol.opcache_worker_max } else { pol.opcache_loop_max };
     return code_bytes <= lim;

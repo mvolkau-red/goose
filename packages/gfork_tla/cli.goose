@@ -3,6 +3,7 @@
 import std;
 import os;
 import fs;
+import path;
 import gfork_prism;
 import gfork_tla;
 
@@ -33,7 +34,8 @@ fn print_help() {
     print("  gpu-arena Resident <5ms GPU BFS arena daemon (tla_ptx1/tla_cubin1/run_epoch/TSTS2)");
     print("  diff-tlc  Side-by-side exact distinct-state parity vs Java TLC (TLA2TOOLS_JAR / --jar)");
     print("  graph     Export state graph (--format=dot|mermaid)");
-    print("  lift      Lift eligible safety spec to native Goose @spec::model (-o out.goose)");
+    print("  lift      Lift eligible safety spec to native Goose @spec::model (-o out.goose, --sm for #sm::machine)");
+    print("  --self-test Run 17-gate planted fault verification (M1-M15 + dap + gen-tests)");
 }
 
 fn default_format() -> u8[>..] {
@@ -109,6 +111,13 @@ fn main() {
         return;
     }
     let verb = av[1];
+    if verb == "--self-test" || verb == "--selftest" || verb == "self-test" {
+        var smsg: u8[>..] = [];
+        let ok = gfork_tla::run_tla_17_self_test(smsg);
+        write_stdout(smsg[..]);
+        if !ok { exit(1); }
+        return;
+    }
     var fmt = default_format();
     var tlc_bin: u8[>..] = [];
     var timeout_ms: i64 = 0;
@@ -796,17 +805,65 @@ fn main() {
 
     if verb == "lift" {
         var out_p: u8[>..] = [];
+        var lift_sm = false;
         var pos: (const u8[:])[>..] = [];
         var i: i64 = 2;
         while i < av.len {
             let a = av[i];
+            if a == "--sm" || a == "--lift-sm" { lift_sm = true; i += 1; continue; }
             if (a == "-o" || a == "--out") && i + 1 < av.len { set_str(out_p, av[i + 1]); i += 2; continue; }
             if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
         }
-        if pos.len == 0 { eprint("usage: goose tla lift <Spec> [Cfg] [-o out.goose]"); exit(2); }
+        if pos.len == 0 { eprint("usage: goose tla lift <Spec> [Cfg] [-o out.goose] [--sm]"); exit(2); }
+        if lift_sm {
+            var spec_src: u8[>..] = [];
+            if !read_file(pos[0], spec_src) { eprint("cannot read ", pos[0]); exit(1); }
+            var bstart: i64 = 0;
+            for k in 0..pos[0].len {
+                if pos[0][k] == '/' || pos[0][k] == '\\' { bstart = k + 1; }
+            }
+            let bname = pos[0][bstart..];
+            let stem = if ends_with(bname, ".tla") { bname[..bname.len - 4] } else { bname };
+            var vlist: (const u8[:])[>..] = [];
+            var alist: (const u8[:])[>..] = [];
+            each_split(spec_src[..], '\n') { raw_ln =>
+                var s0: i64 = 0;
+                while s0 < raw_ln.len && (raw_ln[s0] == ' ' || raw_ln[s0] == '\t') { s0 += 1; }
+                let ln = raw_ln[s0..];
+                if starts_with(ln, "VARIABLES ") {
+                    each_split(ln[10..], ',') { tok =>
+                        var a: i64 = 0; var b = tok.len;
+                        while a < b && (tok[a] == ' ' || tok[a] == '\t' || tok[a] == '\r') { a += 1; }
+                        while b > a && (tok[b - 1] == ' ' || tok[b - 1] == '\t' || tok[b - 1] == '\r') { b -= 1; }
+                        let v = tok[a..b];
+                        if v.len > 0 && v != "phase" { vlist.push(v); }
+                    };
+                } else {
+                    let eq = find_bytes(ln, " == ");
+                    if eq > 0 && eq <= 48 && ln[0] >= 'A' && ln[0] <= 'Z' {
+                        let nm = ln[..eq];
+                        if nm != "Init" && nm != "Next" && nm != "Spec" && nm != "TypeOK" && nm != "vars" {
+                            var dup = false;
+                            for ex in alist { if ex == nm { dup = true; break; } }
+                            if !dup && gfork_tla::sm_valid_ident(nm) { alist.push(nm); }
+                        }
+                    }
+                }
+            };
+            if vlist.len == 0 { vlist.push("state"); }
+            if alist.len == 0 { alist.push("Step"); }
+            var sm_code: u8[>..] = [];
+            if !gfork_tla::lift_tla_to_sm(stem, vlist[..], alist[..], sm_code) { eprint("lift --sm failed"); exit(1); }
+            if out_p.len > 0 {
+                if !write_file(out_p[..], sm_code[..]) { eprint("cannot write ", out_p[..]); exit(1); }
+            } else {
+                write_stdout(sm_code[..]);
+            }
+            return;
+        }
         let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
         let rc, out = gfork_tla::lift_spec(pos[0], cfg_arg, out_p, tlc_bin, timeout_ms);
         if out_p.len == 0 || rc != 0 { print(out); }

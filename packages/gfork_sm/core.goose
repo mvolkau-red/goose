@@ -674,6 +674,11 @@ fn emit_machines() {
             let n_cells = ph_vars.len * cmd_vars.len;
             format(out, "const ", s, "_TRANS_STRIDE: i64 = ", cmd_vars.len, ";\n");
             format(out, "const ", s, "_TRANS_DEFAULT: i16[", n_cells, "] = [-1; ", n_cells, "];\n");
+            format(out, "pure inline fn ", s, "_trans_legal(mat: const i16[:], ph: i64, cmd: i64) -> i64 {\n");
+            format(out, "    if ph < 0 || cmd < 0 || cmd >= ", s, "_TRANS_STRIDE { return -1; }\n");
+            format(out, "    let idx = ph * ", s, "_TRANS_STRIDE + cmd;\n");
+            out.append("    if idx >= mat.len { return -1; }\n");
+            out.append("    return mat[idx] as i64;\n}\n");
         }
 
         // `--release`-stripped (`0 B` in release binaries!) `FlowHarness` + real `#sm::machine -> .tla` emitter (`B6`).
