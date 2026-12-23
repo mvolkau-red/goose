@@ -3203,12 +3203,15 @@ recursive fn mark_raw(sh: i64, base: i64) {
     if s.kind == SH_ARR { for i in 0..vlen(s.dom) { mark_raw(s.child, base + i * shapes[s.child].size); } }
 }
 
+var smt_param_mode: bool = false;
+
 fn main() {
     let av = args();
     var a0: i64 = 1;
     var contracts_mode = false;
     var chc_mode = false;
     var prove_mode = false;
+    var prove_param_mode = false;
     var lift_mode = false;
     var lift_gpu_mode = false;
     loop {
@@ -3224,6 +3227,12 @@ fn main() {
         }
         if av.len > a0 && av[a0] == "--prove" {
             prove_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--prove-param" {
+            prove_mode = true;
+            prove_param_mode = true;
             a0 += 1;
             continue;
         }
@@ -3287,7 +3296,7 @@ fn main() {
         }
         break;
     }
-    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--lift|--lift-gpu] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
+    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--prove-param|--lift|--lift-gpu] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
     var libs: u8[>..] = [];
     for i in a0 + 2..av.len { libs.append(av[i]); libs.push('\n'); }
     cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler
@@ -3300,6 +3309,7 @@ fn main() {
         return;
     }
     if prove_mode {
+        smt_param_mode = prove_param_mode;
         tla2goose_emit_prove(av[a0], av[a0 + 1], libs);
         return;
     }
@@ -4428,6 +4438,9 @@ fn tla2goose_emit_prove(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) 
     }
     for i in 0..invariants.len {
         format(cbuf, "; inv ", i, " ", name_text(defs[invariants[i]].name), "\n");
+    }
+    if smt_param_mode {
+        cbuf.append("(declare-sort Node 0)\n");
     }
 
     var params_v: u8[>..] = [];

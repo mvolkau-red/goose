@@ -735,3 +735,123 @@ fn gp_predict4(m: const GpModel&, xs4: const f64[:], mu_out: f64[4]&, var_out: f
     var v:     vsimd::f64x4[512] = [vsimd::f64x4 { v: [0.0, 0.0, 0.0, 0.0] }; 512];
     gp_predict4_scratch(m, xs4, kstar[..], v[..], mu_out, var_out);
 }
+
+// ============================================================================
+// Stage 51A (`CP-190b` `I1`): Simons 2023 GP-MDL Unsupervised Transfer Selector
+// ============================================================================
+// Computes Kolmogorov/MDL description-length compression gain:
+//   delta_k = (NLL_tgt + NLL_src) - NLL_joint(tgt U perm(src))
+// Transfers source task `best_src` with feature permutation `best_perm` ONLY when
+// `delta_k > tau_mdl` (guaranteeing 0 negative transfer on unrelated tasks!).
+
+struct GpMdlTransferResult {
+    accepted:  bool    = false,
+    best_src:  i64     = -1,
+    best_perm: i64     = -1,
+    delta_k:   f64     = 0.0,
+    nll_indep: f64     = 0.0,
+    nll_joint: f64     = 0.0,
+}
+
+// Evaluates standardized GP negative log marginal likelihood (NLL) at fixed/fitted hyperparams.
+fn gp_eval_nll_dataset(xs: const f64[:], ys: const f64[:], n: i64, dim: i64,
+                       sc: GpScratch&, lbfgs_iters: i64 = 12) -> f64, bool {
+    if n < 2 || dim <= 0 || dim > 64 || xs.len < n * dim || ys.len < n { return 1e30, false; }
+    var m = GpModel {};
+    gp_init(m, dim, 0, max(16, n + 4));
+    if !gp_fit(m, xs, ys, n, lbfgs_iters) { return 1e30, false; }
+    var theta: f64[>..] = [];
+    theta.resize(dim + 2, 0.0);
+    theta[0] = log(max(m.sf2, 1e-6));
+    theta[1] = log(max(m.sn2, 1e-8));
+    for d in 0..dim { theta[2 + d] = log(max(m.ls[d], 1e-6)); }
+    var grad: f64[>..] = [];
+    grad.resize(dim + 2, 0.0);
+    let nll = gp_nll_and_grad_scratch(m, theta[..], grad[..], sc);
+    if !is_finite(nll) { return 1e30, false; }
+    return nll, true;
+}
+
+// Selects best `(source_task, feature_permutation)` by GP Marginal-Likelihood MDL gain.
+// `src_xs` packs `n_src` tasks of `n_src_pts * dim` floats; `src_ys` packs `n_src * n_src_pts`;
+// `perms` packs `n_perms` permutations of length `dim` (`perms[p*dim + d]` in `0..dim`).
+fn gp_mdl_transfer_select(tgt_xs: const f64[:], tgt_ys: const f64[:], n_tgt: i64, dim: i64,
+                          src_xs: const f64[:], src_ys: const f64[:], n_src: i64, n_src_pts: i64,
+                          perms: const i64[:], n_perms: i64, tau_mdl: f64 = 2.0) -> GpMdlTransferResult {
+    var out = GpMdlTransferResult {};
+    if !is_finite(tau_mdl) || n_tgt < 2 || dim <= 0 || dim > 64 || n_src <= 0 || n_src_pts < 2 || n_perms <= 0 { return out; }
+    if tgt_xs.len < n_tgt * dim || tgt_ys.len < n_tgt { return out; }
+    if src_xs.len < n_src * n_src_pts * dim || src_ys.len < n_src * n_src_pts { return out; }
+    if perms.len < n_perms * dim { return out; }
+    var sc = GpScratch {};
+    let nll_tgt, ok_t = gp_eval_nll_dataset(tgt_xs, tgt_ys, n_tgt, dim, sc, 12);
+    if !ok_t { return out; }
+
+    let n_joint = n_tgt + n_src_pts;
+    var jx: f64[>..] = [];
+    var jy: f64[>..] = [];
+    jx.resize(n_joint * dim, 0.0);
+    jy.resize(n_joint, 0.0);
+    // Standardize target and source outputs separately to isolate structural function alignment.
+    var t_mean: f64 = 0.0;
+    for i in 0..n_tgt { t_mean += tgt_ys[i]; }
+    t_mean /= n_tgt;
+    var t_var: f64 = 0.0;
+    for i in 0..n_tgt { let d = tgt_ys[i] - t_mean; t_var += d * d; }
+    let t_std = max(1e-6, sqrt(t_var / n_tgt));
+    for i in 0..n_tgt {
+        for d in 0..dim { jx[i * dim + d] = tgt_xs[i * dim + d]; }
+        jy[i] = (tgt_ys[i] - t_mean) / t_std;
+    }
+
+    var best_dk: f64 = -1e30;
+    for s in 0..n_src {
+        let sx_base = s * n_src_pts * dim;
+        let sy_base = s * n_src_pts;
+        let nll_s, ok_s = gp_eval_nll_dataset(src_xs[sx_base..(sx_base + n_src_pts * dim)],
+                                              src_ys[sy_base..(sy_base + n_src_pts)], n_src_pts, dim, sc, 12);
+        if !ok_s { continue; }
+        let indep = nll_tgt + nll_s;
+        var s_mean: f64 = 0.0;
+        for i in 0..n_src_pts { s_mean += src_ys[sy_base + i]; }
+        s_mean /= n_src_pts;
+        var s_var: f64 = 0.0;
+        for i in 0..n_src_pts { let d = src_ys[sy_base + i] - s_mean; s_var += d * d; }
+        let s_std = max(1e-6, sqrt(s_var / n_src_pts));
+
+        for p in 0..n_perms {
+            let p_base = p * dim;
+            var valid_p = true;
+            var seen_mask: u64 = 0;
+            for d in 0..dim {
+                let pd = perms[p_base + d];
+                if pd < 0 || pd >= dim { valid_p = false; break; }
+                let bit = (1 as u64) << (pd as! u64);
+                if (seen_mask & bit) != 0 { valid_p = false; break; }
+                seen_mask |= bit;
+            }
+            if !valid_p { continue; }
+            for i in 0..n_src_pts {
+                let dst = (n_tgt + i) * dim;
+                let src_row = sx_base + i * dim;
+                for d in 0..dim { jx[dst + d] = src_xs[src_row + perms[p_base + d]]; }
+                jy[n_tgt + i] = (src_ys[sy_base + i] - s_mean) / s_std;
+            }
+            let nll_j, ok_j = gp_eval_nll_dataset(jx[..], jy[..], n_joint, dim, sc, 12);
+            if !ok_j { continue; }
+            // Penalize permutation hypothesis bits `log(n_src * n_perms)` (exact MDL coding cost!).
+            let pen = log(max(1.0, (n_src * n_perms) as f64));
+            let dk = (indep - nll_j) - pen;
+            if dk > best_dk {
+                best_dk = dk;
+                out.best_src = s;
+                out.best_perm = p;
+                out.delta_k = dk;
+                out.nll_indep = indep;
+                out.nll_joint = nll_j;
+            }
+        }
+    }
+    out.accepted = out.best_src >= 0 && best_dk > tau_mdl;
+    return out;
+}

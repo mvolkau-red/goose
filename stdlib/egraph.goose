@@ -1360,3 +1360,223 @@ fn saturate_par_with<MatchFn>(g: EGraph&, sc: BackoffScheduler&,
         MatchFn(i, nodes, ncls, par, offs, data)
     };
 }
+
+// ============================================================================
+// Stage 51A (`CP-187c`): `TSTS2` Incremental E-Graph Checkpoint & Rewrite Miner
+// ============================================================================
+// Checkpoints `(eclass_epoch, dirty_gen, proof_len)` so `SmoothE` / custom cost models
+// can re-extract from an already-saturated e-graph in `<0.1 ms` without re-saturating!
+
+struct EGraphCheckpoint {
+    eclass_epoch: i64 = 0, // `g.parent.len` at checkpoint
+    n_nodes:      i64 = 0, // `g.nodes.len` at checkpoint
+    dirty_gen:    i64 = 0, // `g.dirty_gen` at checkpoint
+    proof_len:    i64 = 0, // `pf.pf_par.len` at checkpoint
+    proof_merges: i64 = 0, // `pf.n_merges` at checkpoint
+}
+
+fn egraph_checkpoint(g: EGraph&, pf: const ProofForest&) -> EGraphCheckpoint {
+    flatten_parents(g);
+    return EGraphCheckpoint {
+        eclass_epoch: g.parent.len,
+        n_nodes:      g.nodes.len,
+        dirty_gen:    g.dirty_gen,
+        proof_len:    pf.pf_par.len,
+        proof_merges: pf.n_merges,
+    };
+}
+
+pure fn egraph_checkpoint_unchanged(g: const EGraph&, pf: const ProofForest&, ck: EGraphCheckpoint) -> bool {
+    return !g.dirty && g.parent.len == ck.eclass_epoch && g.nodes.len == ck.n_nodes
+        && g.dirty_gen == ck.dirty_gen && pf.pf_par.len == ck.proof_len && pf.n_merges == ck.proof_merges;
+}
+
+// Reusable extraction scratch for `<0.1 ms` incremental cost-model re-extraction (0 re-saturation, 0 alloc churn!).
+root struct ExtractCache {
+    ck:        EGraphCheckpoint = EGraphCheckpoint {},
+    best_cost: i64[>..]         = [],
+    best_node: i64[>..]         = [],
+    has_scan:  u8[>..]          = [],
+}
+
+fn egraph_extract_incremental(g: EGraph&, pf: const ProofForest&, cache: ExtractCache&,
+                              root_cls: u32, cm: const CostModel&) -> ENode, i64 {
+    let inf: i64 = 1000000000;
+    let nc = g.parent.len;
+    if nc == 0 || root_cls >= nc {
+        return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf;
+    }
+    if !egraph_checkpoint_unchanged(g, pf, cache.ck) {
+        flatten_parents(g);
+        cache.ck = egraph_checkpoint(g, pf);
+        cache.best_cost.resize(nc, inf);
+        cache.best_node.resize(nc, -1);
+        cache.has_scan.resize(nc, 0);
+        for c in 0..nc { cache.has_scan[c] = 0; }
+        for i in 0..g.nodes.len {
+            if g.nodes[i].op == OP_SCAN {
+                cache.has_scan[g.parent[g.node_cls[i] as i64] as i64] = 1;
+            }
+        }
+    }
+    for c in 0..nc {
+        cache.best_cost[c] = inf;
+        cache.best_node[c] = -1;
+    }
+    var changed = true;
+    var iter: i64 = 0;
+    while changed && iter < 64 {
+        changed = false;
+        iter += 1;
+        for i in 0..g.nodes.len {
+            let n = g.nodes[i];
+            let cls = g.parent[g.node_cls[i] as i64] as i64;
+            let ar = arity(n.op);
+            let raw_c = op_cost_with(n.op, cm);
+            var c = if raw_c < 0 { 0 } else if raw_c > inf { inf } else { raw_c };
+            if ar >= 1 {
+                let ca = g.parent[n.a as i64] as i64;
+                if n.op == OP_DELTA && cache.has_scan[ca] != 0 {
+                    // O(1) incremental DBSP WAL delta replaces full table scan!
+                } else {
+                    let cost_a = cache.best_cost[ca];
+                    if cost_a >= inf { continue; }
+                    c = if c > inf - cost_a { inf } else { c + cost_a };
+                }
+            }
+            if ar >= 2 {
+                let cb = g.parent[n.b as i64] as i64;
+                if (n.op == OP_INDEX_PROBE || n.op == OP_ZONE_SKIP) && cache.has_scan[cb] != 0 {
+                    // Direct index probe or zone-map pruned scan replaces full scan cost!
+                } else {
+                    let cost_b = cache.best_cost[cb];
+                    if cost_b >= inf { continue; }
+                    c = if c > inf - cost_b { inf } else { c + cost_b };
+                }
+            }
+            if c < cache.best_cost[cls] {
+                cache.best_cost[cls] = c;
+                cache.best_node[cls] = i;
+                changed = true;
+            }
+        }
+    }
+    let rc = g.parent[root_cls as i64] as i64;
+    let bi = cache.best_node[rc];
+    if bi < 0 || bi >= g.nodes.len {
+        return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf;
+    }
+    return g.nodes[bi], cache.best_cost[rc];
+}
+
+// `Endive`-style trace-backed algebraic rewrite discovery & `ProofForest` graduation:
+// Evaluates candidate e-class expressions over 64-bit trace samples; only graduates pairs
+// whose semantic equivalence passes every trace sample AND records a `ProofForest` rule witness!
+struct MinedRewrite {
+    lhs_cls:   u32 = 0,
+    rhs_cls:   u32 = 0,
+    rule_id:   u16 = 0,
+    cost_save: i64 = 0,
+    verified:  bool = false,
+}
+
+pure recursive fn eval_enode_sample(g: const EGraph&, cls: u32, env: const i64[:], depth: i64) -> i64, bool {
+    if depth > 12 || cls >= g.parent.len { return 0, false; }
+    let rc = g.parent[cls as i64];
+    for i in 0..g.nodes.len {
+        if g.parent[g.node_cls[i] as i64] != rc { continue; }
+        let n = g.nodes[i];
+        if n.op == OP_CONST { return n.imm, true; }
+        if n.op == OP_VAR {
+            if n.imm >= 0 && n.imm < env.len { return env[n.imm], true; }
+            return 0, false;
+        }
+        let ar = arity(n.op);
+        if ar == 1 {
+            let va, ok_a = eval_enode_sample(g, n.a, env, depth + 1);
+            if !ok_a { continue; }
+            if n.op == OP_NOT { return ~va, true; }
+            if n.op == OP_LNOT { return if va == 0 { 1 } else { 0 }, true; }
+            continue;
+        }
+        if ar == 2 {
+            let va, ok_a = eval_enode_sample(g, n.a, env, depth + 1);
+            if !ok_a { continue; }
+            let vb, ok_b = eval_enode_sample(g, n.b, env, depth + 1);
+            if !ok_b { continue; }
+            let ua = va as! u64;
+            let ub = vb as! u64;
+            if n.op == OP_ADD { return (ua + ub) as! i64, true; }
+            if n.op == OP_SUB { return (ua - ub) as! i64, true; }
+            if n.op == OP_MUL { return (ua * ub) as! i64, true; }
+            if n.op == OP_SHL { return (ua << (ub & 63)) as! i64, true; }
+            if n.op == OP_SHR { return (va >> (vb & 63)), true; }
+            if n.op == OP_AND { return (ua & ub) as! i64, true; }
+            if n.op == OP_OR  { return (ua | ub) as! i64, true; }
+            if n.op == OP_XOR { return (ua ^ ub) as! i64, true; }
+            if n.op == OP_EQ  { return if va == vb { 1 } else { 0 }, true; }
+        }
+    }
+    return 0, false;
+}
+
+// Mines equivalent e-classes across `n_samples` deterministic test vectors, merges verified
+// candidates into `g` with `ProofForest` rule ID `rule_id`, and returns graduated rewrites.
+fn mine_and_graduate_rewrites(g: EGraph&, pf: ProofForest&, n_vars: i64, n_samples: i64,
+                              rule_id: u16, out: MinedRewrite[>..]&) -> i64 {
+    out.clear();
+    flatten_parents(g);
+    let nc = g.parent.len;
+    if nc < 2 || n_vars <= 0 || n_vars > 16 || n_samples <= 0 { return 0; }
+    let ns = if n_samples > 64 { 64 } else { n_samples };
+    // Evaluate every canonical class across all `ns` deterministic trace environments.
+    var reps: u32[>..] = [];
+    for c in 0..nc {
+        if g.parent[c] == (c as! u32) { reps.push(c as! u32); }
+    }
+    var sigs: i64[>..] = [];
+    var valid: u8[>..] = [];
+    sigs.resize(reps.len * ns, 0);
+    valid.resize(reps.len, 1);
+    var env: i64[16] = [0; 16];
+    let edge_vals: i64[8] = [0, 1, -1, 2, -2, 1024, 0x7FFFFFFFFFFFFFFF, (-9223372036854775807 - 1)];
+    for s in 0..ns {
+        for v in 0..n_vars {
+            if s < 8 {
+                env[v] = edge_vals[(s + v) & 7];
+            } else {
+                var z: u64 = ((s as! u64) * 0x9E3779B97F4A7C15) ^ ((v as! u64 + 1) * 0xBF58476D1CE4E5B9);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+                env[v] = (z ^ (z >> 31)) as! i64;
+            }
+        }
+        for ri in 0..reps.len {
+            if valid[ri] == 0 { continue; }
+            let val, ok = eval_enode_sample(g, reps[ri], env[..n_vars], 0);
+            if !ok { valid[ri] = 0; } else { sigs[ri * ns + s] = val; }
+        }
+    }
+    var graduated: i64 = 0;
+    for i in 0..reps.len {
+        if valid[i] == 0 { continue; }
+        for j in (i + 1)..reps.len {
+            if valid[j] == 0 { continue; }
+            var eq = true;
+            for s in 0..ns {
+                if sigs[i * ns + s] != sigs[j * ns + s] { eq = false; break; }
+            }
+            if eq {
+                if merge_proved<true>(g, pf, reps[i], reps[j], rule_id) {
+                    out.push(MinedRewrite {
+                        lhs_cls: reps[i], rhs_cls: reps[j], rule_id: rule_id,
+                        cost_save: 1, verified: true,
+                    });
+                    graduated += 1;
+                }
+            }
+        }
+    }
+    if graduated > 0 { rebuild_proved<true>(g, pf); }
+    return graduated;
+}

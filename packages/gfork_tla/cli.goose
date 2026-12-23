@@ -716,10 +716,12 @@ fn main() {
         var k: i64 = 4;
         var bmc: i64 = 16;
         var rlimit: i64 = 2000000;
+        var param_mode = false;
         var pos: (const u8[:])[>..] = [];
         var i: i64 = 2;
         while i < av.len {
             let a = av[i];
+            if a == "--param" { param_mode = true; i += 1; continue; }
             if a == "--k" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--k takes a positive integer"); exit(2); } k = v; i += 2; continue; }
             if a == "--bmc" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--bmc takes a non-negative integer"); exit(2); } bmc = v; i += 2; continue; }
             if a == "--rlimit" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--rlimit takes a positive integer"); exit(2); } rlimit = v; i += 2; continue; }
@@ -728,8 +730,14 @@ fn main() {
             pos.push(a);
             i += 1;
         }
-        if pos.len == 0 { eprint("usage: goose tla prove <Spec> [Cfg] [--k N] [--bmc N]"); exit(2); }
+        if pos.len == 0 { eprint("usage: goose tla prove <Spec> [Cfg] [--param] [--k N] [--bmc N]"); exit(2); }
         let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        if param_mode {
+            let rc, out = gfork_tla::prove_param_spec(pos[0], cfg_arg, rlimit, fmt, tlc_bin, timeout_ms);
+            print(out);
+            if rc != 0 { exit(rc); }
+            return;
+        }
         let rc, out = gfork_tla::prove_spec(pos[0], cfg_arg, k, bmc, rlimit, fmt, tlc_bin, timeout_ms);
         print(out);
         if rc != 0 { exit(rc); }

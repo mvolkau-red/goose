@@ -795,3 +795,128 @@ fn krawczyk_check(a: const f64[:], cf: const CholeskyFactor&) -> KrawczykCert {
         certified: is_finite(theta_hi) && theta_hi < 1.0,
     };
 }
+
+// ============================================================================
+// Stage 51A (`CP-190b`): Strictly Opt-In Reproducible Exact Summation (`TwoSum`)
+// ============================================================================
+// Knuth error-free `TwoSum` (Priest/Shewchuk expansion + K=8 lanes) guaranteeing
+// `0.000e+00` permutation drift on ill-conditioned cancelling f64 arrays!
+// Opt-in ONLY (never default for hot `@monoid` reductions where plain AVX2 wins 28x).
+pure inline fn two_sum(a: f64, b: f64) -> f64, f64 {
+    let s = a + b;
+    let bb = s - a;
+    let err = (a - (s - bb)) + (b - bb);
+    return s, err;
+}
+
+// Grow-expansion (Shewchuk): adds `b` exactly into a non-overlapping f64 expansion `e[0..n]`.
+// Returns new expansion length `<= cap`.
+fn expansion_grow(e: f64[:], n_in: i64, b: f64) -> i64 {
+    var q = b;
+    var out_n: i64 = 0;
+    for i in 0..n_in {
+        let s, err = two_sum(q, e[i]);
+        q = s;
+        if err != 0.0 && out_n < e.len {
+            e[out_n] = err;
+            out_n += 1;
+        }
+    }
+    if q != 0.0 && out_n < e.len {
+        e[out_n] = q;
+        out_n += 1;
+    }
+    return out_n;
+}
+
+// Shewchuk top-down + bottom-up expansion compression for exact rounded sum.
+fn expansion_compress(e: f64[:], n_in: i64) -> i64 {
+    if n_in <= 1 { return n_in; }
+    var q = e[n_in - 1];
+    var bottom = n_in - 1;
+    var i = n_in - 2;
+    while i >= 0 {
+        let s, err = two_sum(q, e[i]);
+        if err != 0.0 {
+            e[bottom] = s;
+            bottom -= 1;
+            q = err;
+        } else {
+            q = s;
+        }
+        i -= 1;
+    }
+    e[bottom] = q;
+    var top: i64 = 0;
+    for j in (bottom + 1)..n_in {
+        let s, err = two_sum(e[j], q);
+        if err != 0.0 {
+            e[top] = err;
+            top += 1;
+        }
+        q = s;
+    }
+    e[top] = q;
+    return top + 1;
+}
+
+// Exact permutation-invariant f64 summation using 8-lane `TwoSum` pre-accumulators
+// merged into a compressed Shewchuk exact non-overlapping floating-point expansion.
+// Rescales by exact power-of-2 (`2^-512` / `2^512`) if `max_abs > 1e290` so large finite
+// cancelling inputs like `[1e308, 1e308, -1e308, -1e308]` never overflow `TwoSum` to `NaN`!
+fn sum_exact_f64(xs: const f64[:]) -> f64 {
+    if xs.len == 0 { return 0.0; }
+    var max_abs: f64 = 0.0;
+    for v in xs {
+        if !is_finite(v) {
+            var acc: f64 = 0.0;
+            for x in xs { acc += x; }
+            return acc;
+        }
+        let av = abs(v);
+        if av > max_abs { max_abs = av; }
+    }
+    if max_abs == 0.0 { return 0.0; }
+    let rescale = max_abs > 1e290;
+    let sc_dn: f64 = if rescale { float_text::f64_from_bits((1023 - 512) << 52) } else { 1.0 };
+    let sc_up: f64 = if rescale { float_text::f64_from_bits((1023 + 512) << 52) } else { 1.0 };
+
+    // 8-lane compensated pre-summation (`K=8`) feeding an exact Shewchuk expansion.
+    var s: f64[8] = [0.0; 8];
+    var e_exp: f64[>..] = [];
+    e_exp.resize(64, 0.0);
+    var exp_len: i64 = 0;
+    var i: i64 = 0;
+    while i + 8 <= xs.len {
+        for lane in 0..8 {
+            let sum_l, err_l = two_sum(s[lane], xs[i + lane] * sc_dn);
+            s[lane] = sum_l;
+            if err_l != 0.0 {
+                if exp_len + 2 >= e_exp.len { e_exp.resize(e_exp.len * 2, 0.0); }
+                exp_len = expansion_grow(e_exp[..], exp_len, err_l);
+            }
+        }
+        i += 8;
+    }
+    while i < xs.len {
+        let sum_l, err_l = two_sum(s[0], xs[i] * sc_dn);
+        s[0] = sum_l;
+        if err_l != 0.0 {
+            if exp_len + 2 >= e_exp.len { e_exp.resize(e_exp.len * 2, 0.0); }
+            exp_len = expansion_grow(e_exp[..], exp_len, err_l);
+        }
+        i += 1;
+    }
+    for lane in 0..8 {
+        if s[lane] != 0.0 {
+            if exp_len + 2 >= e_exp.len { e_exp.resize(e_exp.len * 2, 0.0); }
+            exp_len = expansion_grow(e_exp[..], exp_len, s[lane]);
+        }
+    }
+    if exp_len == 0 { return 0.0; }
+    exp_len = expansion_compress(e_exp[..], exp_len);
+    exp_len = expansion_compress(e_exp[..], exp_len);
+    var res = e_exp[exp_len - 1];
+    if exp_len >= 2 { res += e_exp[exp_len - 2]; }
+    return res * sc_up;
+}

@@ -7,5 +7,6 @@ import code_index;
 import mem_store;
 import ppr_graph;
 import sync;
+import sem_merge;
 
 const PACKAGE_VERSION: const u8[:] = "0.2.0";
