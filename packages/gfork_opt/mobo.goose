@@ -342,6 +342,16 @@ struct ProxyGate {
     hi_vals:   f64[32] = [0.0; 32],
 }
 
+fn proxy_gate_reset(pg: ProxyGate&) {
+    pg.n_pairs = 0;
+    pg.disabled = false;
+    pg.last_rho = 1.0;
+    for k in 0..32 {
+        pg.lo_vals[k] = 0.0;
+        pg.hi_vals[k] = 0.0;
+    }
+}
+
 fn proxy_gate_record(pg: ProxyGate&, f_lo: f64, f_hi: f64) -> bool {
     let slot = pg.n_pairs % 32;
     pg.lo_vals[slot] = f_lo;
@@ -457,6 +467,103 @@ fn cma_ask(es: SepCmaEs&, xs_out: f64[:], zs_out: f64[:]) {
             xs_out[p1 + d] = clamp(es.mean[d] - step, 0.0, 1.0);
         }
     }
+}
+
+// CP-190a `I4`: 0-extra-eval antithetic flatness penalty for `SepCmaEs`.
+// Every antithetic pair `(2k, 2k+1)` already evaluates `m + sigma*D*z` and `m - sigma*D*z`!
+// Penalizing `|y_{2k} - y_{2k+1}|` (jagged cliff asymmetry) escapes sharp reward-hack traps at 0 extra evals!
+fn cma_tell_antithetic_flat(es: SepCmaEs&, xs: const f64[:], zs: const f64[:],
+                            ys: const f64[:], flat_beta: f64 = 0.35) {
+    let lam = es.pop;
+    if lam < 2 || ys.len < lam { return; }
+    let half = lam / 2;
+    var y_adj: f64[>..] = [];
+    y_adj.resize(lam, 0.0);
+    let beta = if is_finite(flat_beta) { clamp(flat_beta, 0.0, 2.0) } else { 0.35 };
+    for k in 0..half {
+        let i0 = 2 * k;
+        let i1 = 2 * k + 1;
+        let y0 = ys[i0];
+        let y1 = ys[i1];
+        if is_finite(y0) && is_finite(y1) {
+            let asym = abs(y0 - y1);
+            let mean_y = 0.5 * (y0 + y1);
+            y_adj[i0] = 0.5 * y0 + 0.5 * mean_y + beta * asym;
+            y_adj[i1] = 0.5 * y1 + 0.5 * mean_y + beta * asym;
+        } else {
+            // Never let a non-finite partner corrupt a valid finite evaluation!
+            y_adj[i0] = y0;
+            y_adj[i1] = y1;
+        }
+    }
+    cma_tell(es, xs, zs, y_adj[..]);
+}
+
+// CP-190a `I4`: Capped `Exp3Hedge` Distributionally Robust Optimization (`p_max = 0.55`).
+// Reweights `K <= 16` evaluation slices adversarially while capping max slice weight at `p_max`
+// (prevents noisy-slice collapse while forcing escape from single-slice reward hacks!).
+struct DroHedge {
+    k:      i64     = 1,
+    eta:    f64     = 0.35,
+    p_max:  f64     = 0.55,
+    weights: f64[16] = [1.0; 16],
+}
+
+pure fn dro_hedge_init(k: i64, p_max: f64 = 0.55, eta: f64 = 0.35) -> DroHedge {
+    let kk = clamp(k, 1, 16);
+    let e_safe = if is_finite(eta) { clamp(eta, 0.01, 2.0) } else { 0.35 };
+    let p_safe = if is_finite(p_max) { clamp(p_max, 1.0 / kk, 1.0) } else { max(0.55, 1.0 / kk) };
+    var d = DroHedge { k: kk, eta: e_safe, p_max: p_safe };
+    let u = 1.0 / kk;
+    for i in 0..kk { d.weights[i] = u; }
+    return d;
+}
+
+// Projects simplex weights so `sum(w) == 1.0` and `0 <= w[i] <= p_max` (capped DRO simplex, converges in <= kk steps!).
+fn dro_project_capped(d: DroHedge&) {
+    let kk = d.k;
+    var s: f64 = 0.0;
+    for i in 0..kk {
+        if !is_finite(d.weights[i]) || d.weights[i] < 1e-12 { d.weights[i] = 1e-12; }
+        s += d.weights[i];
+    }
+    for i in 0..kk { d.weights[i] /= s; }
+    for _ in 0..kk {
+        var excess: f64 = 0.0;
+        var free_sum: f64 = 0.0;
+        for i in 0..kk {
+            if d.weights[i] > d.p_max {
+                excess += d.weights[i] - d.p_max;
+                d.weights[i] = d.p_max;
+            } else if d.weights[i] < d.p_max - 1e-12 {
+                free_sum += d.weights[i];
+            }
+        }
+        if excess <= 1e-12 || free_sum <= 1e-12 { break; }
+        for i in 0..kk {
+            if d.weights[i] < d.p_max - 1e-12 {
+                d.weights[i] += excess * (d.weights[i] / free_sum);
+            }
+        }
+    }
+}
+
+// Updates slice weights toward higher-loss slices (capped at `p_max`) and returns DRO weighted loss.
+fn dro_hedge_step(d: DroHedge&, slice_losses: const f64[:]) -> f64 {
+    let kk = min(d.k, slice_losses.len);
+    var score: f64 = 0.0;
+    var max_l: f64 = 1e-9;
+    for i in 0..kk {
+        let lv = if is_finite(slice_losses[i]) { slice_losses[i] } else { 1.0 };
+        score += d.weights[i] * lv;
+        if abs(lv) > max_l { max_l = abs(lv); }
+    }
+    for i in 0..kk {
+        let lv = if is_finite(slice_losses[i]) { slice_losses[i] } else { 1.0 };
+        d.weights[i] *= exp(clamp(d.eta * (lv / max_l), -5.0, 5.0));
+    }
+    dro_project_capped(d);
+    return score;
 }
 
 // Update Sep-CMA-ES state using centered log-rank shaping weights (minimization).

@@ -53,9 +53,10 @@ pure fn ml_op_cost(en: egraph::ENode) -> i64 {
     };
 }
 
-// Deterministic ML fusion saturation + cost-guided extraction.
+// Deterministic ML fusion saturation + cost-guided extraction + opt-in `CP-183` `ProofForest` witness!
 // Returns `(best_root_node, best_cost, fusions_applied)`.
-fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -> egraph::ENode, i64, i64 {
+fn ml_fuse_and_extract_proved<const PROVE: bool>(g: egraph::EGraph&, pf: egraph::ProofForest&,
+                                                 root_cls: u32, max_rounds: i64 = 4) -> egraph::ENode, i64, i64 {
     var fusions: i64 = 0;
     var cls_csr = csr::CsrSlice<u32> {};
     for _ in 0..max_rounds {
@@ -79,7 +80,7 @@ fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -
                                 op: ML_OP_FUSED_MATMUL_BIAS, a: ca, b: egraph::find(g, en.b), imm: g.nodes[j].imm,
                             });
                             if egraph::find(g, fused) != cls {
-                                let _ = egraph::merge(g, cls, fused);
+                                let _ = egraph::merge_proved<PROVE>(g, pf, cls, fused, 1);
                                 fusions += 1;
                                 added_any = true;
                             }
@@ -100,7 +101,7 @@ fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -
                                 op: ML_OP_FUSED_MM_BIAS_RELU, a: g.nodes[j].a, b: g.nodes[j].b, imm: g.nodes[j].imm,
                             });
                             if egraph::find(g, fused) != cls {
-                                let _ = egraph::merge(g, cls, fused);
+                                let _ = egraph::merge_proved<PROVE>(g, pf, cls, fused, 2);
                                 fusions += 1;
                                 added_any = true;
                             }
@@ -121,7 +122,7 @@ fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -
                                 op: egraph::OP_PROJECT, a: g.nodes[j].a, b: 0, imm: ML_TAG_FUSED_RMS_Q8,
                             });
                             if egraph::find(g, fused) != cls {
-                                let _ = egraph::merge(g, cls, fused);
+                                let _ = egraph::merge_proved<PROVE>(g, pf, cls, fused, 3);
                                 fusions += 1;
                                 added_any = true;
                             }
@@ -142,7 +143,7 @@ fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -
                                 op: ML_OP_FUSED_QMATMUL, a: egraph::find(g, en.a), b: g.nodes[j].a, imm: en.imm,
                             });
                             if egraph::find(g, fused) != cls {
-                                let _ = egraph::merge(g, cls, fused);
+                                let _ = egraph::merge_proved<PROVE>(g, pf, cls, fused, 4);
                                 fusions += 1;
                                 added_any = true;
                             }
@@ -153,7 +154,7 @@ fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -
             }
         }
         if !added_any { break; }
-        egraph::rebuild(g);
+        egraph::rebuild_proved<PROVE>(g, pf);
     }
 
     // Bottom-up fixed-point extraction using `ml_op_cost` (cycle-safe).
@@ -199,4 +200,10 @@ fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -
     }
     let rc = egraph::find(g, root_cls) as i64;
     return best_n[rc], best_c[rc], fusions;
+}
+
+// Zero-proof-overhead default wrapper (`PROVE = false` compiles `ProofForest` completely away).
+fn ml_fuse_and_extract(g: egraph::EGraph&, root_cls: u32, max_rounds: i64 = 4) -> egraph::ENode, i64, i64 {
+    var dummy_pf = egraph::ProofForest {};
+    return ml_fuse_and_extract_proved<false>(g, dummy_pf, root_cls, max_rounds);
 }

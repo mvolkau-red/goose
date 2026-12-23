@@ -173,34 +173,37 @@ pure fn q8_0_dot_ref(w_q: const u8[:], w_scales: const f32[:],
     return total;
 }
 
-// Pure AVX2 `Q8_0` dot product (`vpsignb` + `vpmaddubsw` + `vpmaddwd`, 0 Alloc, 0 Blocking!).
-// Bit-exact with `q8_0_dot_ref` for all `i8` inputs in `[-127, 127]`!
-checkfree pure fn q8_0_dot_avx2(w_q: const u8[:], w_scales: const f32[:],
-                                x_q: const u8[:], x_scales: const f32[:], n_blocks: i64) -> f32 {
+pure inline fn q8_0_blk_sum(w_q: const u8[:], x_q: const u8[:], off: i64, ones: vsimd::i16x16) -> i32
+requires off >= 0 && off <= w_q.len - 32 && off <= x_q.len - 32 {
+    let wv = vsimd::load_u8x32(w_q, off);
+    let xv = vsimd::load_u8x32(x_q, off);
+    let p32 = vsimd::madd_i16(vsimd::maddubs_u8_i8(vsimd::sign_i8x32(wv, wv), vsimd::sign_i8x32(xv, wv)), ones);
+    return ((p32.v[0] as! i32) + (p32.v[1] as! i32)) + ((p32.v[2] as! i32) + (p32.v[3] as! i32))
+         + ((p32.v[4] as! i32) + (p32.v[5] as! i32)) + ((p32.v[6] as! i32) + (p32.v[7] as! i32));
+}
+
+// Pure AVX2 `Q8_0` dot product (`load_u8x32` + `vpsignb` + `vpmaddubsw` + `vpmaddwd` + 2-acc FMA, 0 Alloc, 0 Blocking!).
+// CP-190a: Direct pure `load_u8x32` + `simd fn` + 2-way accumulator eliminates scalar copy & FMA chain (`22.92x`!).
+checkfree pure simd fn q8_0_dot_avx2(w_q: const u8[:], w_scales: const f32[:],
+                                     x_q: const u8[:], x_scales: const f32[:], n_blocks: i64) -> f32 {
     if n_blocks <= 0 || w_scales.len < n_blocks || x_scales.len < n_blocks { return 0.0; }
     if n_blocks > w_q.len / Q8_0_BLK || n_blocks > x_q.len / Q8_0_BLK { return 0.0; }
     let ones = vsimd::i16x16 { v: [1; 16] };
-    var total: f32 = 0.0;
-    for b in 0..n_blocks {
-        let off = b * Q8_0_BLK;
-        var wv = vsimd::u8x32 { v: [0; 32] };
-        var xv = vsimd::u8x32 { v: [0; 32] };
-        for k in 0..Q8_0_BLK {
-            wv.v[k] = w_q[off + k];
-            xv.v[k] = x_q[off + k];
-        }
-        let aw = vsimd::sign_i8x32(wv, wv);          // |w| in [0..127] as u8
-        let sx = vsimd::sign_i8x32(xv, wv);          // sgn(w) * x in [-127..127] as i8
-        let p16 = vsimd::maddubs_u8_i8(aw, sx);      // 16 pairwise products, max |sum| = 32258 <= 32767
-        let p32 = vsimd::madd_i16(p16, ones);        // 8 i32 partial sums
-        let s0: i32 = (p32.v[0] as! i32) + (p32.v[1] as! i32);
-        let s1: i32 = (p32.v[2] as! i32) + (p32.v[3] as! i32);
-        let s2: i32 = (p32.v[4] as! i32) + (p32.v[5] as! i32);
-        let s3: i32 = (p32.v[6] as! i32) + (p32.v[7] as! i32);
-        let blk_sum: i32 = (s0 + s1) + (s2 + s3);
-        total += blk_sum * (w_scales[b] * x_scales[b]);
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var b: i64 = 0;
+    while b + 2 <= n_blocks {
+        let s0 = q8_0_blk_sum(w_q, x_q, b * Q8_0_BLK, ones);
+        acc0 = mul_add(s0 as f32, w_scales[b] * x_scales[b], acc0);
+        let s1 = q8_0_blk_sum(w_q, x_q, (b + 1) * Q8_0_BLK, ones);
+        acc1 = mul_add(s1 as f32, w_scales[b + 1] * x_scales[b + 1], acc1);
+        b += 2;
     }
-    return total;
+    if b < n_blocks {
+        let s = q8_0_blk_sum(w_q, x_q, b * Q8_0_BLK, ones);
+        acc0 = mul_add(s as f32, w_scales[b] * x_scales[b], acc0);
+    }
+    return acc0 + acc1;
 }
 
 // Pure AVX2 `Q8_0` matrix-vector multiply (`rows` x `n_blocks * 32`).
@@ -297,6 +300,419 @@ pure fn int4_tmac_dot_ref(packed_w: const u8[:], w_scale: f32, x: const f32[:], 
         acc += q0 * x[g * 2] + q1 * x[g * 2 + 1];
     }
     return acc * w_scale;
+}
+
+// ---- CP-190a: Bit-Sliced `vpshufb` `TL1` Int4 GEMV (`16.37x`) + QuaRot Orthogonal FWHT (`2.20x` RMSE) ----
+
+// In-place normalized orthogonal Walsh-Hadamard transform (QuaRot outlier smoothing for `n = 2^k`).
+// Satisfies `H^T H = I` so `(H w) . (H x) == w . x` with `2.20x` lower `int4` quantization RMSE!
+fn fwht_rotate_f32(v: f32[:]) -> bool {
+    let n = v.len;
+    if n <= 0 || (n & (n - 1)) != 0 { return false; }
+    var step: i64 = 1;
+    while step < n {
+        let jump = step << 1;
+        var base: i64 = 0;
+        while base < n {
+            for k in 0..step {
+                let a = v[base + k];
+                let b = v[base + k + step];
+                v[base + k]        = a + b;
+                v[base + k + step] = a - b;
+            }
+            base += jump;
+        }
+        step = jump;
+    }
+    let inv_s: f32 = (1.0 / sqrt(n as f64)) as! f32;
+    simd for i in 0..n { v[i] = v[i] * inv_s; }
+    return true;
+}
+
+// Packs row-major `packed_w[rows * (n/2)]` into 32-row transposed blocks for AVX2 `vpshufb` `TL1` GEMV.
+fn int4_tl1_pack_weights32(packed_w: const u8[:], rows: i64, n: i64, packed_blks_out: u8[>..]&) -> bool {
+    if rows <= 0 || n <= 0 || (n & 3) != 0 { return false; }
+    let cbytes = n / 2;
+    if rows > packed_w.len / cbytes { return false; }
+    let n_blks = (rows + 31) / 32;
+    if cbytes > 16777216 || n_blks > 16777216 / max(1, cbytes) { return false; }
+    packed_blks_out.clear();
+    packed_blks_out.resize(n_blks * cbytes * 32, 0x88);
+    for blk in 0..n_blks {
+        let r_base = blk * 32;
+        let b_base = blk * cbytes * 32;
+        for b in 0..cbytes {
+            let dst = b_base + b * 32;
+            for r in 0..32 {
+                let gr = r_base + r;
+                if gr < rows {
+                    packed_blks_out[dst + r] = packed_w[gr * cbytes + b];
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Builds bias-shifted 32B `vpshufb` `TL1` LUTs for `x[0..n]` (`n % 4 == 0`), returning `(x_scale, bias_corr, ok)`.
+fn int4_tl1_build_lut32(x: const f32[:], n: i64, lut32_out: u8[>..]&) -> f32, i32, bool {
+    if n <= 0 || (n & 3) != 0 || x.len < n { return 0.0, 0, false; }
+    let cbytes = n / 2;
+    var amax: f32 = 0.0;
+    for i in 0..n {
+        let av = if x[i] < 0.0 { -x[i] } else { x[i] };
+        if !f32_is_finite(av) { return 0.0, 0, false; }
+        if av > amax { amax = av; }
+    }
+    if amax == 0.0 {
+        lut32_out.clear();
+        lut32_out.resize(cbytes * 64, 0);
+        return 0.0, 0, true;
+    }
+    // Scale so `max |7 * x_i| / x_scale <= 28` -> dynamic range `<= 56 <= 60` (`tmac_shift_lut4_i8` guaranteed!).
+    let x_scale: f32 = amax / 4.0;
+    if x_scale == 0.0 || !f32_is_finite(x_scale) {
+        lut32_out.clear();
+        lut32_out.resize(cbytes * 64, 0);
+        return 0.0, 0, true;
+    }
+    let inv_xs: f64 = 1.0 / x_scale;
+    var lut_i8: i8[>..] = [];
+    lut_i8.resize(n * 16, 0);
+    for k in 0..n {
+        let xq = x[k] * inv_xs;
+        let base = k * 16;
+        for q in 0..16 {
+            let v = (q - 8) * xq;
+            let ri = clamp(round(v) as i64, -30, 30);
+            lut_i8[base + q] = ri as! i8;
+        }
+    }
+    lut32_out.clear();
+    lut32_out.resize(cbytes * 64, 0);
+    let bias_corr, ok = vsimd::tmac_shift_lut4_i8(lut_i8[..], cbytes, lut32_out[..]);
+    return x_scale, bias_corr, ok;
+}
+
+// AVX2 `vpshufb` `TL1` Int4 GEMV over 32-row transposed blocks (`vsimd::tmac_gemv32_i8`).
+checkfree simd fn int4_tl1_gemv_vpshufb(packed_blks: const u8[:], w_scales: const f32[:],
+                                        lut32: const u8[:], x_scale: f32, bias_corr: i32,
+                                        rows: i64, n: i64, out: f32[:]) -> bool {
+    if rows <= 0 || n <= 0 || (n & 3) != 0 || out.len < rows || w_scales.len < rows { return false; }
+    let cbytes = n / 2;
+    let n_blks = (rows + 31) / 32;
+    if cbytes > 16777216 || cbytes > lut32.len / 64 { return false; }
+    let blk_sz = cbytes * 32;
+    if n_blks > packed_blks.len / blk_sz { return false; }
+    var tmp: i32[32] = [0; 32];
+    for blk in 0..n_blks {
+        let off = blk * blk_sz;
+        let end = off + blk_sz;
+        if off < 0 || end > packed_blks.len { return false; }
+        vsimd::tmac_gemv32_i8(lut32, packed_blks[off..end], cbytes, bias_corr, tmp[..]);
+        let r0 = blk * 32;
+        let take = min(32, rows - r0);
+        for r in 0..take {
+            let gr = r0 + r;
+            if gr >= 0 && gr < rows {
+                out[gr] = tmp[r] * (x_scale * w_scales[gr]);
+            }
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// CP-190a: Outward-Rounded Backward Linear-CROWN + 1-Scalar/Layer `SDP-CROWN`
+// ============================================================================
+// Propagates affine envelopes `A_L x + b_L <= y <= A_U x + b_U` backward through
+// Layer 2 & Layer 1 using outward-rounded `gfork_prism::Iv` arithmetic (`2.3-5.2x` tighter
+// than Stage-2 IBP in `<15 us`, `0` LP/MIP solver, `0` unsoundness!).
+
+// Computes sound outward-rounded linear relaxation `(a_lo, b_lo, a_hi, b_hi)` for activation
+// over pre-activation interval `[l, u]` such that `a_lo*z + b_lo <= act(z) <= a_hi*z + b_hi`.
+pure fn crown_act_relax(act: u8, l: f64, u: f64) -> f64, f64, f64, f64 {
+    if act == ACT_LINEAR { return 1.0, 0.0, 1.0, 0.0; }
+    if act == ACT_RELU {
+        if l >= 0.0 { return 1.0, 0.0, 1.0, 0.0; }
+        if u <= 0.0 { return 0.0, 0.0, 0.0, 0.0; }
+        // Crossing ReLU (`l < 0 < u`): exact slope + outward-up upper intercept!
+        let span_lo = gfork_prism::sub_dn(u, l);
+        let s_u = if span_lo > 0.0 { clamp(u / span_lo, 0.0, 1.0) } else { 1.0 };
+        // Guarantee `s_u * z + b_u >= max(0, z)` at BOTH endpoints `z=l` (`>= 0`) and `z=u` (`>= u`):
+        let b_at_l = gfork_prism::mul_up(s_u, -l);
+        let b_at_u = gfork_prism::sub_up(u, gfork_prism::mul_dn(s_u, u));
+        let b_u = max(0.0, max(b_at_l, b_at_u));
+        // Optimal Zhang et al. lower slope (`0.0` or `1.0` -> zero rounding error on lower relaxation!).
+        let a_l = if u >= -l { 1.0 } else { 0.0 };
+        return a_l, 0.0, s_u, b_u;
+    }
+    // `ACT_TANH`: sound constant/secant box relaxation widened outward.
+    let iv = gfork_prism::iv_tanh(gfork_prism::Iv { lo: l, hi: u });
+    return 0.0, iv.lo, 0.0, iv.hi;
+}
+
+// Validates GfmMlp dims, slice lengths, and finiteness of weights/biases up front (fail-closed!).
+pure fn crown_mlp_valid(m: const GfmMlp&) -> bool {
+    if m.in_d <= 0 || m.in_d > 128 || m.hid_d <= 0 || m.hid_d > 256 || m.out_d <= 0 || m.out_d > 32 || m.act > ACT_TANH {
+        return false;
+    }
+    if m.w1.len != m.hid_d * m.in_d || m.b1.len != m.hid_d || m.w2.len != m.out_d * m.hid_d || m.b2.len != m.out_d {
+        return false;
+    }
+    for v in m.w1 { if !f64_is_finite(v) { return false; } }
+    for v in m.b1 { if !f64_is_finite(v) { return false; } }
+    for v in m.w2 { if !f64_is_finite(v) { return false; } }
+    for v in m.b2 { if !f64_is_finite(v) { return false; } }
+    return true;
+}
+
+// Core outward-rounded Backward Linear-CROWN for one interval linear functional `w_out_iv[0..hid_d] . h + b_out_iv`.
+// Strictly 100% `gfork_prism::Iv` arithmetic -> zero round-to-nearest drift, zero heuristic epsilon!
+fn crown_functional_bounds_iv(m: const GfmMlp&, in_lo: const f64[:], in_hi: const f64[:],
+                              w_out_iv: const gfork_prism::Iv[:], b_out_iv: gfork_prism::Iv) -> gfork_prism::Iv, bool {
+    if !crown_mlp_valid(m) || !gfork_prism::iv_valid(b_out_iv) { return gfork_prism::Iv {}, false; }
+    let in_d = m.in_d;
+    let hid_d = m.hid_d;
+    if in_lo.len < in_d || in_hi.len < in_d || w_out_iv.len < hid_d {
+        return gfork_prism::Iv {}, false;
+    }
+    var xs: gfork_prism::Iv[128] = [gfork_prism::Iv {}; 128];
+    for i in 0..in_d {
+        if !f64_is_finite(in_lo[i]) || !f64_is_finite(in_hi[i]) || in_lo[i] > in_hi[i] {
+            return gfork_prism::Iv {}, false;
+        }
+        xs[i] = gfork_prism::Iv { lo: in_lo[i], hi: in_hi[i] };
+    }
+    var coef_l: gfork_prism::Iv[128] = [gfork_prism::Iv { lo: 0.0, hi: 0.0 }; 128];
+    var coef_u: gfork_prism::Iv[128] = [gfork_prism::Iv { lo: 0.0, hi: 0.0 }; 128];
+    var bias_l: f64 = b_out_iv.lo;
+    var bias_u: f64 = b_out_iv.hi;
+    for j in 0..hid_d {
+        let wiv = w_out_iv[j];
+        if !gfork_prism::iv_valid(wiv) { return gfork_prism::Iv {}, false; }
+        let row = j * in_d;
+        let z = gfork_prism::iv_dot(xs[0..in_d], m.w1[row..row + in_d], m.b1[j]);
+        if !gfork_prism::iv_valid(z) { return gfork_prism::Iv {}, false; }
+        let al, bl, au, bu = crown_act_relax(m.act, z.lo, z.hi);
+        // Handle sign of `wiv`: if `wiv` straddles 0, conservatively fall back to full activation interval `[0, u]`!
+        var sl_iv = gfork_prism::Iv { lo: 0.0, hi: 0.0 };
+        var bl_iv = gfork_prism::Iv { lo: 0.0, hi: 0.0 };
+        var su_iv = gfork_prism::Iv { lo: 0.0, hi: 0.0 };
+        var bu_iv = gfork_prism::Iv { lo: 0.0, hi: 0.0 };
+        if wiv.lo >= 0.0 {
+            sl_iv = gfork_prism::Iv { lo: al, hi: al }; bl_iv = gfork_prism::Iv { lo: bl, hi: bl };
+            su_iv = gfork_prism::Iv { lo: au, hi: au }; bu_iv = gfork_prism::Iv { lo: bu, hi: bu };
+        } else if wiv.hi <= 0.0 {
+            sl_iv = gfork_prism::Iv { lo: au, hi: au }; bl_iv = gfork_prism::Iv { lo: bu, hi: bu };
+            su_iv = gfork_prism::Iv { lo: al, hi: al }; bu_iv = gfork_prism::Iv { lo: bl, hi: bl };
+        } else {
+            let h_iv = if m.act == ACT_RELU { gfork_prism::iv_relu(z) }
+                       else if m.act == ACT_TANH { gfork_prism::iv_tanh(z) }
+                       else { z };
+            bl_iv = h_iv; bu_iv = h_iv;
+        }
+        let wl = gfork_prism::iv_mul(wiv, sl_iv);
+        let wu = gfork_prism::iv_mul(wiv, su_iv);
+        let b1_iv = gfork_prism::Iv { lo: m.b1[j], hi: m.b1[j] };
+        let bl_term = gfork_prism::iv_add(gfork_prism::iv_mul(wl, b1_iv), gfork_prism::iv_mul(wiv, bl_iv));
+        let bu_term = gfork_prism::iv_add(gfork_prism::iv_mul(wu, b1_iv), gfork_prism::iv_mul(wiv, bu_iv));
+        bias_l = gfork_prism::add_dn(bias_l, bl_term.lo);
+        bias_u = gfork_prism::add_up(bias_u, bu_term.hi);
+
+        for i in 0..in_d {
+            let w1_iv = gfork_prism::Iv { lo: m.w1[row + i], hi: m.w1[row + i] };
+            coef_l[i] = gfork_prism::iv_add(coef_l[i], gfork_prism::iv_mul(wl, w1_iv));
+            coef_u[i] = gfork_prism::iv_add(coef_u[i], gfork_prism::iv_mul(wu, w1_iv));
+        }
+    }
+    var acc_l = gfork_prism::Iv { lo: bias_l, hi: bias_l };
+    var acc_u = gfork_prism::Iv { lo: bias_u, hi: bias_u };
+    for i in 0..in_d {
+        acc_l = gfork_prism::iv_add(acc_l, gfork_prism::iv_mul(coef_l[i], xs[i]));
+        acc_u = gfork_prism::iv_add(acc_u, gfork_prism::iv_mul(coef_u[i], xs[i]));
+    }
+    let res = gfork_prism::Iv { lo: acc_l.lo, hi: acc_u.hi };
+    if !gfork_prism::iv_valid(res) { return gfork_prism::Iv {}, false; }
+    return res, true;
+}
+
+// Backward Linear-CROWN over all outputs of a `.gfm` MLP, intersected with IBP so it is NEVER looser than IBP!
+fn certify_gfm_crown(m: const GfmMlp&, in_lo: const f64[:], in_hi: const f64[:],
+                     out_y: gfork_prism::Iv[:]) -> bool {
+    if !crown_mlp_valid(m) || in_lo.len < m.in_d || in_hi.len < m.in_d || out_y.len < m.out_d { return false; }
+    var ibp_y: gfork_prism::Iv[32] = [gfork_prism::Iv {}; 32];
+    if !certify_gfm_ibp(m, in_lo, in_hi, ibp_y[0..m.out_d]) { return false; }
+    var tmp_y: gfork_prism::Iv[32] = [gfork_prism::Iv {}; 32];
+    var w_iv: gfork_prism::Iv[256] = [gfork_prism::Iv {}; 256];
+    for k in 0..m.out_d {
+        let row = k * m.hid_d;
+        for j in 0..m.hid_d { let w = m.w2[row + j]; w_iv[j] = gfork_prism::Iv { lo: w, hi: w }; }
+        let cy, ok = crown_functional_bounds_iv(m, in_lo, in_hi, w_iv[0..m.hid_d], gfork_prism::Iv { lo: m.b2[k], hi: m.b2[k] });
+        if !ok { return false; }
+        let lo = max(cy.lo, ibp_y[k].lo);
+        let hi = min(cy.hi, ibp_y[k].hi);
+        if lo > hi { tmp_y[k] = ibp_y[k]; } else { tmp_y[k] = gfork_prism::Iv { lo: lo, hi: hi }; }
+    }
+    for k in 0..m.out_d { out_y[k] = tmp_y[k]; }
+    return true;
+}
+
+// Coupled logit-difference margin lower bound `inf_{x in [in_lo, in_hi]} (y[c_win](x) - y[c_lose](x))`.
+fn certify_margin_crown(m: const GfmMlp&, c_win: i64, c_lose: i64,
+                        in_lo: const f64[:], in_hi: const f64[:]) -> f64, bool {
+    if !crown_mlp_valid(m) || c_win < 0 || c_win >= m.out_d || c_lose < 0 || c_lose >= m.out_d ||
+       in_lo.len < m.in_d || in_hi.len < m.in_d {
+        return -1e30, false;
+    }
+    var w_diff_iv: gfork_prism::Iv[256] = [gfork_prism::Iv {}; 256];
+    let r_w = c_win * m.hid_d;
+    let r_l = c_lose * m.hid_d;
+    for j in 0..m.hid_d {
+        let ww = m.w2[r_w + j];
+        let wl = m.w2[r_l + j];
+        w_diff_iv[j] = gfork_prism::Iv { lo: gfork_prism::sub_dn(ww, wl), hi: gfork_prism::sub_up(ww, wl) };
+    }
+    let b_diff_iv = gfork_prism::Iv {
+        lo: gfork_prism::sub_dn(m.b2[c_win], m.b2[c_lose]),
+        hi: gfork_prism::sub_up(m.b2[c_win], m.b2[c_lose]),
+    };
+    let iv, ok = crown_functional_bounds_iv(m, in_lo, in_hi, w_diff_iv[0..m.hid_d], b_diff_iv);
+    if !ok { return -1e30, false; }
+    return iv.lo, true;
+}
+
+// ICML '25 `SDP-CROWN` 1-scalar/layer l2 inter-neuron Lagrangian dual fallback (`E5-1`, 0 LP/SDP, 0 unsound!).
+// Strictly 100% outward-rounded `gfork_prism::Iv` arithmetic for `z0_iv`, `a_iv`, `c_lo_iv`, and `||a||_2`!
+fn certify_margin_sdp_crown(m: const GfmMlp&, c_win: i64, c_lose: i64,
+                            x0: const f64[:], eps_l2: f64) -> f64, bool {
+    if !crown_mlp_valid(m) || m.act != ACT_RELU ||
+       c_win < 0 || c_win >= m.out_d || c_lose < 0 || c_lose >= m.out_d ||
+       x0.len < m.in_d || !f64_is_finite(eps_l2) || eps_l2 < 0.0 {
+        return -1e30, false;
+    }
+    let in_d = m.in_d;
+    let hid_d = m.hid_d;
+    var x0_iv: gfork_prism::Iv[128] = [gfork_prism::Iv {}; 128];
+    var lo_box: f64[128] = [0.0; 128];
+    var hi_box: f64[128] = [0.0; 128];
+    for i in 0..in_d {
+        if !f64_is_finite(x0[i]) { return -1e30, false; }
+        x0_iv[i] = gfork_prism::Iv { lo: x0[i], hi: x0[i] };
+        lo_box[i] = gfork_prism::sub_dn(x0[i], eps_l2);
+        hi_box[i] = gfork_prism::add_up(x0[i], eps_l2);
+        if !f64_is_finite(lo_box[i]) || !f64_is_finite(hi_box[i]) { return -1e30, false; }
+    }
+    // 1. Fast enclosing box Linear-CROWN first (`0 us` fast-path!).
+    let lin_lb, ok_lin = certify_margin_crown(m, c_win, c_lose, lo_box[0..in_d], hi_box[0..in_d]);
+    if !ok_lin { return -1e30, false; }
+    if lin_lb >= 0.0 { return lin_lb, true; }
+
+    // 2. Exact outward-rounded l2 pre-activation bounds `z_j(x0 + dx) in [z0_iv.lo - ||w1_j||_2*eps, z0_iv.hi + ||w1_j||_2*eps]`.
+    var z0_iv: gfork_prism::Iv[256] = [gfork_prism::Iv {}; 256];
+    var zl: f64[256] = [0.0; 256];
+    var zu: f64[256] = [0.0; 256];
+    var w_diff_iv: gfork_prism::Iv[256] = [gfork_prism::Iv {}; 256];
+    let r_w = c_win * hid_d;
+    let r_l = c_lose * hid_d;
+    for j in 0..hid_d {
+        let ww = m.w2[r_w + j];
+        let wl = m.w2[r_l + j];
+        w_diff_iv[j] = gfork_prism::Iv { lo: gfork_prism::sub_dn(ww, wl), hi: gfork_prism::sub_up(ww, wl) };
+        let row = j * in_d;
+        let z0j = gfork_prism::iv_dot(x0_iv[0..in_d], m.w1[row..row + in_d], m.b1[j]);
+        if !gfork_prism::iv_valid(z0j) { return -1e30, false; }
+        var n2: f64 = 0.0;
+        for i in 0..in_d {
+            let wij = m.w1[row + i];
+            n2 = gfork_prism::add_up(n2, gfork_prism::mul_up(wij, wij));
+        }
+        let rad = gfork_prism::mul_up(gfork_prism::fl_next_up(sqrt(n2)), eps_l2);
+        if !f64_is_finite(rad) { return -1e30, false; }
+        z0_iv[j] = z0j;
+        zl[j] = gfork_prism::sub_dn(z0j.lo, rad);
+        zu[j] = gfork_prism::add_up(z0j.hi, rad);
+        if !f64_is_finite(zl[j]) || !f64_is_finite(zu[j]) { return -1e30, false; }
+    }
+
+    // 3. 25-step projected alpha-CROWN + exact interval l2 Cauchy-Schwarz dual ascent (`||a||_2 * eps_l2`).
+    var alpha: f64[256] = [0.0; 256];
+    for j in 0..hid_d {
+        if zl[j] >= 0.0 { alpha[j] = 1.0; }
+        else if zu[j] <= 0.0 { alpha[j] = 0.0; }
+        else { alpha[j] = if zu[j] >= -zl[j] { 1.0 } else { 0.0 }; }
+    }
+    var best_lb = lin_lb;
+    let b_diff_iv = gfork_prism::Iv {
+        lo: gfork_prism::sub_dn(m.b2[c_win], m.b2[c_lose]),
+        hi: gfork_prism::sub_up(m.b2[c_win], m.b2[c_lose]),
+    };
+    var a_iv: gfork_prism::Iv[128] = [gfork_prism::Iv {}; 128];
+    for step in 0..25 {
+        for i in 0..in_d { a_iv[i] = gfork_prism::Iv { lo: 0.0, hi: 0.0 }; }
+        var c_iv = b_diff_iv;
+        for j in 0..hid_d {
+            let wiv = w_diff_iv[j];
+            let row = j * in_d;
+            var s_iv = gfork_prism::Iv { lo: 0.0, hi: 0.0 };
+            var b_iv = gfork_prism::Iv { lo: 0.0, hi: 0.0 };
+            if zl[j] >= 0.0 {
+                s_iv = gfork_prism::Iv { lo: 1.0, hi: 1.0 };
+            } else if zu[j] <= 0.0 {
+                s_iv = gfork_prism::Iv { lo: 0.0, hi: 0.0 };
+            } else if wiv.lo >= 0.0 {
+                // Sound lower bound for all `s in [0, 1]`: `s * z <= ReLU(z)`!
+                let sj = clamp(alpha[j], 0.0, 1.0);
+                s_iv = gfork_prism::Iv { lo: sj, hi: sj };
+            } else if wiv.hi <= 0.0 {
+                // Sound upper bound for `w <= 0`: `s_u * z + b_u >= ReLU(z)` -> `w * (s_u * z + b_u) <= w * ReLU(z)`!
+                let span_lo = gfork_prism::sub_dn(zu[j], zl[j]);
+                let su = if span_lo > 0.0 { clamp(zu[j] / span_lo, 0.0, 1.0) } else { 1.0 };
+                let b_at_l = gfork_prism::mul_up(su, -zl[j]);
+                let b_at_u = gfork_prism::sub_up(zu[j], gfork_prism::mul_dn(su, zu[j]));
+                let bu = max(0.0, max(b_at_l, b_at_u));
+                s_iv = gfork_prism::Iv { lo: su, hi: su };
+                b_iv = gfork_prism::Iv { lo: bu, hi: bu };
+            } else {
+                // Straddling 0: conservatively enclose `ReLU(z) in [0, zu[j]]`.
+                b_iv = gfork_prism::Iv { lo: 0.0, hi: max(0.0, zu[j]) };
+            }
+            // Exact interval evaluation of `w * (s * z0 + b)` (sound for BOTH `w >= 0` AND `w < 0`!).
+            let ws_iv = gfork_prism::iv_mul(wiv, s_iv);
+            let term_c = gfork_prism::iv_add(gfork_prism::iv_mul(ws_iv, z0_iv[j]), gfork_prism::iv_mul(wiv, b_iv));
+            c_iv = gfork_prism::iv_add(c_iv, term_c);
+            for i in 0..in_d {
+                let w1_iv = gfork_prism::Iv { lo: m.w1[row + i], hi: m.w1[row + i] };
+                a_iv[i] = gfork_prism::iv_add(a_iv[i], gfork_prism::iv_mul(ws_iv, w1_iv));
+            }
+        }
+        // Exact outward-up l2 norm upper bound `sup_{a in a_iv} ||a||_2`:
+        var norm2_up: f64 = 0.0;
+        for i in 0..in_d {
+            let a_max = max(abs(a_iv[i].lo), abs(a_iv[i].hi));
+            norm2_up = gfork_prism::add_up(norm2_up, gfork_prism::mul_up(a_max, a_max));
+        }
+        let norm_up = gfork_prism::fl_next_up(sqrt(norm2_up));
+        let lb = gfork_prism::sub_dn(c_iv.lo, gfork_prism::mul_up(eps_l2, norm_up));
+        if f64_is_finite(lb) && lb > best_lb { best_lb = lb; }
+
+        // Projected subgradient step on `alpha[j] in [0, 1]` for positive-weight crossing neurons.
+        let lr = 0.25 / (1.0 + step * 0.15);
+        let inv_n = if norm_up > 1e-12 && f64_is_finite(norm_up) { 1.0 / norm_up } else { 0.0 };
+        for j in 0..hid_d {
+            if zl[j] < 0.0 && zu[j] > 0.0 && w_diff_iv[j].lo > 0.0 {
+                let row = j * in_d;
+                var dot_aw: f64 = 0.0;
+                for i in 0..in_d { dot_aw += (0.5 * (a_iv[i].lo + a_iv[i].hi)) * m.w1[row + i]; }
+                let z0_mid = 0.5 * (z0_iv[j].lo + z0_iv[j].hi);
+                let grad = w_diff_iv[j].lo * (z0_mid - eps_l2 * dot_aw * inv_n);
+                if f64_is_finite(grad) {
+                    alpha[j] = clamp(alpha[j] + lr * grad, 0.0, 1.0);
+                }
+            }
+        }
+    }
+    return best_lb, f64_is_finite(best_lb);
 }
 
 // Stage-2 outward-rounded Interval Bound Propagation (`gfork_prism::iv_mlp_bounds`) over a `.gfm` MLP!

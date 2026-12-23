@@ -417,6 +417,7 @@ fn main() {
     var check_ledger_path: u8[>..] = [];
     var audit_hygiene = false;
     var fail_on_orphan = false;
+    var batch_mode = false;
     var repo_root: u8[>..] = [];
 
     var i: i64 = 1;
@@ -481,6 +482,9 @@ fn main() {
             check_ledger_path.clear();
             check_ledger_path.append(av[i + 1]);
             i += 2;
+        } else if av[i] == "--batch" {
+            batch_mode = true;
+            i += 1;
         } else if av[i] == "--audit-hygiene" {
             audit_hygiene = true;
             i += 1;
@@ -498,6 +502,33 @@ fn main() {
     }
 
     let g_s: const u8[:] = goose;
+    if batch_mode {
+        // CP-186d: Persistent JSONL stdio worker (`{"file":"...","fn":"..."}` -> 1-line JSON verdict).
+        var line: u8[>..] = [];
+        var resp: u8[>..] = [];
+        while read_line(line) {
+            if line.len == 0 { continue; }
+            var fp: u8[>..] = [];
+            var fnm: u8[>..] = [];
+            var jr = json::reader(line[..]);
+            json::each_member(jr) { k =>
+                if k == "file" { let _ = json::read_string(jr, fp); }
+                else if k == "fn" { let _ = json::read_string(jr, fnm); }
+                else { json::skip(jr); }
+            };
+            let ok_j = json::finish(jr);
+            let safe_args = ok_j && fp.len > 0 && fnm.len > 0 && fp[0] != '-' && fnm[0] != '-';
+            let rc = if safe_args {
+                run_asm_gate(g_s, fp[..], fnm[..], max_traps, max_stack, min_simd)
+            } else { 2 };
+            resp.clear();
+            format(resp, "{\"schema\":\"gfork.watchdog.batch.v1\",\"ok\":", if rc == 0 { "true" } else { "false" },
+                   ",\"rc\":", rc, "}\n");
+            write_stdout(resp[..]);
+            flush_stdout();
+        }
+        return;
+    }
     if audit_hygiene {
         let rr: const u8[:] = if repo_root.len > 0 { repo_root[..] } else { "." };
         exit(run_audit_hygiene(rr, fail_on_orphan));

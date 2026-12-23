@@ -302,3 +302,134 @@ pure fn log_ndtr(x: f64) -> f64 {
     // For x <= -1: log(0.5 * erfc(-x/sqrt(2))) = log(0.5 * erfcx(-x/sqrt(2))) - 0.5 * x^2
     return log(0.5 * erfcx(-x * 0.70710678118654752440)) - 0.5 * x * x;
 }
+
+// ---- Stage 50C (`CP-192c` `E1`): Pure-Scalar 1-ULP Minimax Transcendentals (`f32`) ----
+// Uses C runtime `gs_f32_to_bits`/`gs_f32_from_bits` (`LF_CAST`) + `mul_add` so upstream
+// `simd for` auto-vectorizes across SSE2/AVX2/AVX-512/NEON/WASM128 with 0 cross-OS libm drift!
+pure extern fn math_f32_bits(x: f32) -> u32 = "gs_f32_to_bits";
+pure extern fn math_bits_f32(u: u32) -> f32 = "gs_f32_from_bits";
+pure inline fn fma32(a: f32, b: f32, c: f32) -> f32 { return mul_add(a, b, c); }
+
+// Deterministic <= 1-ULP `expf(x)` via Cody-Waite reduction + degree-6 minimax polynomial.
+pure inline fn fast_exp_f32(x0: f32) -> f32 {
+    if x0 != x0 { return x0; }
+    if x0 <= -103.97208 { return 0.0; }
+    if x0 >= 88.722839 { return 1.0 / 0.0; }
+    let log2e: f32 = 1.4426950408889634;
+    let kf: f32 = floor(fma32(x0, log2e, 0.5));
+    let k: i32 = kf as! i32;
+    // Cody-Waite split of ln(2) = 0.693145751953125 + 1.428606765330187045e-6
+    var r: f32 = fma32(kf, -0.693145751953125, x0);
+    r = fma32(kf, -1.428606765330187045e-6, r);
+    // Degree-6 Horner/FMA minimax polynomial on [-ln(2)/2, ln(2)/2]
+    var p: f32 = 0.00019841270113829523;
+    p = fma32(p, r, 0.001388888922519982);
+    p = fma32(p, r, 0.008333333767950535);
+    p = fma32(p, r, 0.0416666679084301);
+    p = fma32(p, r, 0.1666666716337204);
+    p = fma32(p, r, 0.5);
+    p = fma32(p, r * r, r) + 1.0;
+    // 2-step scale split for both subnormal (`k <= -126`) and near-FLT_MAX (`k >= 128`, e.g. x=88.5 -> k=128).
+    if k <= -126 || k >= 128 {
+        let k1: i32 = k / 2;
+        let k2: i32 = k - k1;
+        let s1 = math_bits_f32(((k1 + 127) as! u32) << 23);
+        let s2 = math_bits_f32(((k2 + 127) as! u32) << 23);
+        return (p * s1) * s2;
+    }
+    let sc = math_bits_f32(((k + 127) as! u32) << 23);
+    return p * sc;
+}
+
+// Deterministic <= 1-ULP `logf(x)` for all positive finite `f32` (normal + subnormal!).
+pure inline fn fast_log_f32(x0: f32) -> f32 {
+    if x0 != x0 || x0 < 0.0 { return 0.0 / 0.0; }
+    if x0 == 0.0 { return -1.0 / 0.0; }
+    if x0 == (1.0 / 0.0) { return x0; }
+    var x = x0;
+    var bits = math_f32_bits(x);
+    var e_bias: i32 = 127;
+    if (bits & 0x7F800000) == 0 {
+        // Normalize positive subnormal via 2^23 scaling before extracting exponent/mantissa.
+        x = x * 8388608.0;
+        bits = math_f32_bits(x);
+        e_bias = 150;
+    }
+    var e: i32 = ((bits >> 23) as! i32) - e_bias;
+    var m: f32 = math_bits_f32((bits & 0x007FFFFF) | 0x3F800000);
+    if m >= 1.4142135623730951 {
+        m = m * 0.5;
+        e += 1;
+    }
+    // t = (m - 1) / (m + 1) in [-0.171573, 0.171573]; ln(m) = 2*t*(1 + t^2/3 + t^4/5 + t^6/7 + t^8/9).
+    let t: f32 = (m - 1.0) / (m + 1.0);
+    let t2: f32 = t * t;
+    var q: f32 = 0.1111111119389534;
+    q = fma32(q, t2, 0.1428571492433548);
+    q = fma32(q, t2, 0.2);
+    q = fma32(q, t2, 0.3333333432674408);
+    let lnm: f32 = fma32(2.0 * t * t2, q, 2.0 * t);
+    let ef: f32 = e;
+    return fma32(ef, 0.693145751953125, fma32(ef, 1.428606765330187045e-6, lnm));
+}
+
+// Shared Cody-Waite quadrant reduction + minimax `sin`/`cos` core on `[-pi/4, pi/4]`.
+pure inline fn fast_sincos_quad_f32(x: f32, want_cos: bool) -> f32 {
+    if (x - x) != 0.0 { return 0.0 / 0.0; }
+    if x > 32768.0 || x < -32768.0 { return if want_cos { cos(x) } else { sin(x) }; }
+    let inv_pio2: f32 = 0.6366197723675814;
+    let qf: f32 = floor(fma32(x, inv_pio2, 0.5));
+    var qi: i32 = qf as! i32;
+    var r: f32 = fma32(qf, -1.570796012878418, x);
+    r = fma32(qf, -3.1391647326017846e-7, r);
+    r = fma32(qf, -5.3903025299577647e-15, r);
+    if want_cos { qi += 1; }
+    let r2: f32 = r * r;
+    // sin(r) = r + r^3 * (-1/6 + r^2*(1/120 + r^2*(-1/5040 + r^2/362880)))
+    var sp: f32 = 2.7557314297e-6;
+    sp = fma32(sp, r2, -1.9841269829589538e-4);
+    sp = fma32(sp, r2, 8.333333767950535e-3);
+    sp = fma32(sp, r2, -0.1666666716337204);
+    let sv: f32 = fma32(r * r2, sp, r);
+    // cos(r) = 1 + r^2 * (-1/2 + r^2*(1/24 + r^2*(-1/720 + r^2/40320)))
+    var cp: f32 = 2.4801587642e-5;
+    cp = fma32(cp, r2, -1.388888922519982e-3);
+    cp = fma32(cp, r2, 4.16666679084301e-2);
+    cp = fma32(cp, r2, -0.5);
+    let cv: f32 = fma32(r2, cp, 1.0);
+    let q = qi & 3;
+    let mag: f32 = if (q & 1) == 0 { sv } else { cv };
+    return if (q & 2) != 0 { -mag } else { mag };
+}
+
+pure inline fn fast_sin_f32(x: f32) -> f32 { return fast_sincos_quad_f32(x, false); }
+pure inline fn fast_cos_f32(x: f32) -> f32 { return fast_sincos_quad_f32(x, true); }
+
+pure inline fn fast_tanh_f32(x: f32) -> f32 {
+    if x != x { return x; }
+    let ax: f32 = if x < 0.0 { -x } else { x };
+    if ax >= 9.0 { return if x < 0.0 { -1.0 } else { 1.0 }; }
+    if ax < 0.05 {
+        let x2 = x * x;
+        return x * fma32(x2, fma32(x2, 0.13333334, -0.33333334), 1.0);
+    }
+    let e2 = fast_exp_f32(-2.0 * ax);
+    let v: f32 = (1.0 - e2) / (1.0 + e2);
+    return if x < 0.0 { -v } else { v };
+}
+
+pure inline fn fast_sigmoid_f32(x: f32) -> f32 {
+    if x != x { return x; }
+    if x >= 18.0 { return 1.0; }
+    if x <= -18.0 { return 0.0; }
+    return 1.0 / (1.0 + fast_exp_f32(-x));
+}
+
+pure inline fn fast_gelu_f32(x: f32) -> f32 {
+    if x != x { return x; }
+    if x <= -10.0 { return 0.0; }
+    if x >= 10.0 { return x; }
+    let k: f32 = 0.7978845608028654;
+    let inner: f32 = k * fma32(0.044715 * x * x, x, x);
+    return 0.5 * x * (1.0 + fast_tanh_f32(inner));
+}

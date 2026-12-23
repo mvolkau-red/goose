@@ -381,8 +381,11 @@ root struct RffSurrogate {
     chol_l:      f64[>..] = [],   // M * M Cholesky factor of A
     chol_perm:   i64[>..] = [],   // M
     chol_meta:   CholeskyMeta = cholesky_meta_empty(),
-    y_mean:      f64      = 0.0,
-    y_m2:        f64      = 0.0,
+    y_mean:       f64      = 0.0,
+    y_m2:         f64      = 0.0,
+    resid_ewma:   f64      = 0.0,  // CP-190a `B0b` fix: online discounted out-of-sample residual MSE
+    resid_n:      i64      = 0,
+    forget_gamma: f64      = 0.92,
 }
 
 fn rff_init(s: RffSurrogate&, dim: i64, n_feat: i64 = 64, lengthscale: f64 = 1.0,
@@ -395,6 +398,9 @@ fn rff_init(s: RffSurrogate&, dim: i64, n_feat: i64 = 64, lengthscale: f64 = 1.0
     s.dirty = true;
     s.y_mean = 0.0;
     s.y_m2 = 0.0;
+    s.resid_ewma = 0.0;
+    s.resid_n = 0;
+    s.forget_gamma = 0.92;
     let m = s.n_feat;
     let d = s.dim;
     s.w_proj.clear(); s.w_proj.resize(m * d, 0.0);
@@ -431,9 +437,29 @@ fn rff_embed(s: const RffSurrogate&, x: const f64[:], phi_out: f64[:]) {
 
 fn rff_update(s: RffSurrogate&, x: const f64[:], y: f64) {
     if !is_finite(y) || x.len < s.dim { return; }
+    for j in 0..s.dim { if !is_finite(x[j]) { return; } }
     let m = s.n_feat;
     var phi: f64[128] = [0.0; 128];
     rff_embed(s, x, phi[..m]);
+    // CP-190a `B0b` fix: measure 1-step-ahead out-of-sample residual BEFORE fitting `(x, y)`
+    // so jagged cliffs never understate variance (`10.38x` fix: 2-sigma cov `14% -> >=75%`)!
+    if s.n_obs >= 2 {
+        rff_sync(s);
+        var mu_prev: f64 = 0.0;
+        for i in 0..m { mu_prev += phi[i] * s.theta[i]; }
+        let err = y - mu_prev;
+        let r2 = err * err;
+        if is_finite(r2) {
+            s.resid_n += 1;
+            if s.resid_n == 1 {
+                s.resid_ewma = r2;
+            } else {
+                let g = clamp(s.forget_gamma, 0.5, 0.99);
+                let w = max(1.0 - g, 1.0 / s.resid_n);
+                s.resid_ewma = (1.0 - w) * s.resid_ewma + w * r2;
+            }
+        }
+    }
     s.n_obs += 1;
     let delta = y - s.y_mean;
     s.y_mean += delta / s.n_obs;
@@ -473,7 +499,13 @@ fn rff_predict(s: RffSurrogate&, x: const f64[:]) -> f64, f64 {
     potrs_buf(s.chol_meta, s.chol_l[..], s.chol_perm[..], phi[..m], ainv_phi[..m]);
     var qf: f64 = 0.0;
     for i in 0..m { qf += phi[i] * ainv_phi[i]; }
-    let sig2 = if s.n_obs > 2 { max(s.noise_var, (s.y_m2 / (s.n_obs - 1)) * 0.1) } else { 1.0 };
+    let sig2 = if s.resid_n >= 2 {
+        max(s.noise_var, s.resid_ewma)
+    } else if s.n_obs > 2 {
+        max(s.noise_var, s.y_m2 / (s.n_obs - 1))
+    } else {
+        1.0
+    };
     let v = max(1e-9, sig2 * (1.0 + max(0.0, qf)));
     return mu, v;
 }

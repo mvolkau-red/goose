@@ -48,6 +48,26 @@ trusted fn model_ctrl_observe(c: gfork_opt::SafetyCtrl<gfork_ml::ModelHandle>&,
     return rc;
 }
 
+// CP-190a: Quality + `ProxyGate` co-gated canary observer (blocks latency-only promotion of jagged garbage models!).
+// Requires finite `cand_qual >= min_qual` (higher is better) AND calibrated `!pg.disabled`;
+// on quality breach or disabled `ProxyGate`, rolls back BOTH `SafetyCtrl` and `ModelSlotRing` via NaN SLA sentinel!
+trusted fn model_ctrl_observe_gated(c: gfork_opt::SafetyCtrl<gfork_ml::ModelHandle>&,
+                                    ring: gfork_ml::ModelSlotRing&,
+                                    pg: const gfork_opt::ProxyGate&,
+                                    cand_lat: f64, base_lat: f64,
+                                    cand_qual: f64, min_qual: f64,
+                                    min_pairs: i64 = 8) -> i64 {
+    if !is_finite(cand_qual) || !is_finite(min_qual) || cand_qual < min_qual || pg.disabled {
+        // Trigger guaranteed SLA rollback on `!is_finite(NaN)` when in `CTRL_CANARY` (returns `0` if `CTRL_STABLE`).
+        let rc_rb = gfork_opt::safety_ctrl_observe<gfork_ml::ModelHandle>(c, 0.0 / 0.0, base_lat, min_pairs);
+        if rc_rb == -1 {
+            if !gfork_ml::ring_rollback_to(ring, c.safe_val) { return -2; }
+        }
+        return rc_rb;
+    }
+    return model_ctrl_observe(c, ring, cand_lat, base_lat, min_pairs);
+}
+
 // ---- `s3_dr::WitnessPin` + `merkle_log::CompactMmr` DICE* Model Attestation ----
 
 fn model_append_mmr(mmr: merkle_log::CompactMmr&, model_digest: const u8[32]&) -> u8[32] {

@@ -902,3 +902,40 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     }
     return true;
 }
+
+// ============================================================================
+// CP-190a (`E5-3`): `GEPA-Compiler` Blame-Tag Mutation & 25% Pareto-Merge Crossover
+// ============================================================================
+
+const GEPA_BLAME_SPILL: u32 = 1;
+const GEPA_BLAME_DSB:   u32 = 2;
+const GEPA_BLAME_JCC:   u32 = 4;
+const GEPA_BLAME_ALIAS: u32 = 8;
+
+// Maps structured compiler blame tags (`SPILL`/`DSB`/`JCC`/`ALIAS`) to prioritized mutation family IDs
+// (`0=reduce_unroll_register_pressure`, `1=shrink_cold_split_dsb`, `2=branchless_select`, `3=add_distinct_chunk`).
+pure fn gepa_blame_to_action(blame_mask: u32, step: i64) -> i64 {
+    if (blame_mask & GEPA_BLAME_ALIAS) != 0 { return 3; }
+    if (blame_mask & GEPA_BLAME_SPILL) != 0 { return 0; }
+    if (blame_mask & GEPA_BLAME_DSB) != 0 { return 1; }
+    if (blame_mask & GEPA_BLAME_JCC) != 0 { return 2; }
+    return step & 3;
+}
+
+// 25% Pareto-merge crossover over two Rank-0 `QdArchive` knob vectors (`out_k`), steered by compiler blame tags!
+fn gepa_pareto_merge_knobs(a: const f64[:], b: const f64[:], blame_mask: u32, step: i64, out_k: f64[:]) {
+    let d = min(a.len, min(b.len, out_k.len));
+    if (step & 3) == 0 {
+        for i in 0..d {
+            let v = 0.5 * (a[i] + b[i]);
+            out_k[i] = if is_finite(v) { clamp(v, 0.0, 1.0) } else { 0.5 };
+        }
+    } else {
+        for i in 0..d {
+            out_k[i] = if is_finite(a[i]) { clamp(a[i], 0.0, 1.0) } else { 0.5 };
+        }
+    }
+    if d >= 1 && (blame_mask & GEPA_BLAME_SPILL) != 0 { out_k[0] = clamp(out_k[0] * 0.5, 0.0, 1.0); }
+    if d >= 2 && (blame_mask & GEPA_BLAME_DSB) != 0   { out_k[1] = clamp(out_k[1] * 0.5, 0.0, 1.0); }
+    if d >= 4 && (blame_mask & GEPA_BLAME_JCC) != 0   { out_k[3] = 1.0; }
+}

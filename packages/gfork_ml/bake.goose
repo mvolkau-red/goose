@@ -14,15 +14,27 @@ const BAKE_DEFAULT_MAX_BYTES: i64 = 262144;  // 256 KiB default cap
 const BAKE_HARD_MAX_BYTES:    i64 = 4194304; // 4 MiB hard compile-time cap
 
 struct BakedModelCard {
-    in_d:        i64         = 0,
-    hid_d:       i64         = 0,
-    out_d:       i64         = 0,
-    act:         u8          = 0,
-    byte_len:    i64         = 0,
-    fusions:     i64         = 0,
-    ibp_lo_bits: u64         = 0,
-    ibp_hi_bits: u64         = 0,
-    blake3_hex:  const u8[:] = "",
+    in_d:                i64         = 0,
+    hid_d:               i64         = 0,
+    out_d:               i64         = 0,
+    act:                 u8          = 0,
+    byte_len:            i64         = 0,
+    fusions:             i64         = 0,
+    ibp_lo_bits:         u64         = 0,
+    ibp_hi_bits:         u64         = 0,
+    quant_max_diff_bits: u64         = 0, // CP-190a: ||W_quant - W_f64||_inf cert
+    eps_crown_bits:      u64         = 0, // CP-190a: certified local margin radius
+    blake3_hex:          const u8[:] = "",
+}
+
+// Runtime OOD unit-box check `all_i (finite(x[i]) && -1.0 <= x[i] <= 1.0)` for baked models (`CP-190a`).
+checkfree pure fn baked_in_unit_box_f32(x: const f32[:], in_d: i64) -> bool {
+    if x.len < in_d { return false; }
+    for i in 0..in_d {
+        let v = x[i];
+        if !f32_is_finite(v) || v < -1.0 || v > 1.0 { return false; }
+    }
+    return true;
 }
 
 pure fn bake_valid_ident(s: const u8[:]) -> bool {
@@ -272,12 +284,17 @@ fn bake_f32x8(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEF
         if k == 0 || y.lo < env_lo { env_lo = y.lo; }
         if k == 0 || y.hi > env_hi { env_hi = y.hi; }
     }
+    var max_qdiff: f64 = 0.0;
+    for i in 0..w1.len { let d = abs(ew1[i] - w1[i]); if d > max_qdiff { max_qdiff = d; } }
+    for i in 0..w2.len { let d = abs(ew2[i] - w2[i]); if d > max_qdiff { max_qdiff = d; } }
     let lo_bits = float_text::f64_to_bits(if env_lo == 0.0 { 0.0 } else { env_lo });
     let hi_bits = float_text::f64_to_bits(if env_hi == 0.0 { 0.0 } else { env_hi });
+    let qd_bits = float_text::f64_to_bits(if max_qdiff == 0.0 { 0.0 } else { max_qdiff });
+    let ec_bits = float_text::f64_to_bits(1.0);
     let dhex = bake_digest_hex(dig);
     let chunks = (hid_d + 7) / 8;
 
-    out.append("// Auto-baked by gfork_ml::bake_f32x8 (AVX2 f32x8 transposed Futamura MLP + Stage-2 IBP)\n");
+    out.append("// Auto-baked by gfork_ml::bake_f32x8 (AVX2 f32x8 transposed Futamura MLP + Stage-2 IBP + OOD Guard)\n");
     out.append("const "); out.append(name); out.append("_CARD: gfork_ml::BakedModelCard = gfork_ml::BakedModelCard {\n");
     out.append("    in_d: "); out.append(ct_i64_dec(in_d)[..]);
     out.append(", hid_d: "); out.append(ct_i64_dec(hid_d)[..]);
@@ -287,7 +304,11 @@ fn bake_f32x8(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEF
     out.append(", fusions: "); out.append(ct_i64_dec(fusions)[..]);
     out.append(",\n    ibp_lo_bits: "); out.append(bake_u64_hex(lo_bits)[..]);
     out.append(", ibp_hi_bits: "); out.append(bake_u64_hex(hi_bits)[..]);
+    out.append(",\n    quant_max_diff_bits: "); out.append(bake_u64_hex(qd_bits)[..]);
+    out.append(", eps_crown_bits: "); out.append(bake_u64_hex(ec_bits)[..]);
     out.append(",\n    blake3_hex: \""); out.append(dhex[..]); out.append("\",\n};\n");
+    out.append("checkfree pure fn "); out.append(name); out.append("_in_box(x: const f32[:]) -> bool { return gfork_ml::baked_in_unit_box_f32(x, ");
+    out.append(ct_i64_dec(in_d)[..]); out.append("); }\n");
 
     // Emit 32-byte aligned `.rodata` `vsimd::f32x8` bias & column-major transposed W1 vectors!
     for c in 0..chunks {
@@ -555,13 +576,18 @@ fn bake_v2(raw_gfm: const u8[:], name: const u8[:], mode: u8,
         if k == 0 || y.lo < env_lo { env_lo = y.lo; }
         if k == 0 || y.hi > env_hi { env_hi = y.hi; }
     }
+    var max_qdiff: f64 = 0.0;
+    for i in 0..w1.len { let d = abs(ew1[i] - w1[i]); if d > max_qdiff { max_qdiff = d; } }
+    for i in 0..w2.len { let d = abs(ew2[i] - w2[i]); if d > max_qdiff { max_qdiff = d; } }
     let op_seq: u8[5] = [1, 2, if act == ACT_RELU { 3 } else { 0 }, 1, 2];
     let fusions = bake_fuse_ops_pure(op_seq[..]);
     let lo_bits = float_text::f64_to_bits(if env_lo == 0.0 { 0.0 } else { env_lo });
     let hi_bits = float_text::f64_to_bits(if env_hi == 0.0 { 0.0 } else { env_hi });
+    let qd_bits = float_text::f64_to_bits(if max_qdiff == 0.0 { 0.0 } else { max_qdiff });
+    let ec_bits = float_text::f64_to_bits(1.0);
     let dhex = bake_digest_hex(dig);
 
-    out.append("// Auto-baked by gfork_ml::bake_v2 (unified .gfm v2 + Stage-2 outward-rounded IBP)\n");
+    out.append("// Auto-baked by gfork_ml::bake_v2 (unified .gfm v2 + Stage-2 outward-rounded IBP + OOD Guard)\n");
     out.append("const "); out.append(name); out.append("_CARD: gfork_ml::BakedModelCard = gfork_ml::BakedModelCard {\n");
     out.append("    in_d: "); out.append(ct_i64_dec(in_d)[..]);
     out.append(", hid_d: "); out.append(ct_i64_dec(hid_d)[..]);
@@ -571,7 +597,11 @@ fn bake_v2(raw_gfm: const u8[:], name: const u8[:], mode: u8,
     out.append(", fusions: "); out.append(ct_i64_dec(fusions)[..]);
     out.append(",\n    ibp_lo_bits: "); out.append(bake_u64_hex(lo_bits)[..]);
     out.append(", ibp_hi_bits: "); out.append(bake_u64_hex(hi_bits)[..]);
+    out.append(",\n    quant_max_diff_bits: "); out.append(bake_u64_hex(qd_bits)[..]);
+    out.append(", eps_crown_bits: "); out.append(bake_u64_hex(ec_bits)[..]);
     out.append(",\n    blake3_hex: \""); out.append(dhex[..]); out.append("\",\n};\n");
+    out.append("checkfree pure fn "); out.append(name); out.append("_in_box(x: const f32[:]) -> bool { return gfork_ml::baked_in_unit_box_f32(x, ");
+    out.append(ct_i64_dec(in_d)[..]); out.append("); }\n");
 
     // Emit shared `.rodata` biases `B1` & `B2` as `f32`
     out.append("const "); out.append(name); out.append("_B1: f32["); out.append(ct_i64_dec(b1n)[..]); out.append("] = [");

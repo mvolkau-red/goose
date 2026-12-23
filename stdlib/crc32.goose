@@ -40,14 +40,48 @@ pure fn crc32c_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
 pure fn crc32c_update(init_crc: u32, data: const u8[:]) -> u32 { crc32c(data, init_crc) }
 pure fn crc32c_checksum(data: const u8[:]) -> u32 { crc32c_update(0, data) }
 
-// RFC 1950 Adler-32 (pass `1` initially).
+// RFC 1950 Adler-32 (pass `1` initially), SIMD-accelerated via 8-lane weighted sums.
 pure fn adler32_update(init: u32, data: const u8[:]) -> u32 {
     var a: u32 = init & 65535;
     var b: u32 = (init >> 16) & 65535;
     var i: i64 = 0;
-    while i < data.len {
-        let chunk = min(data.len - i, 5552);
-        let end = i + chunk;
+    let n = data.len;
+    while i < n {
+        // Max 2776 bytes per chunk (= 347 * 8) keeps weighted sum <= 983M < 2^31 (0 u32 overflow).
+        let rem = n - i;
+        let chunk = if rem > 2776 { 2776 } else { rem };
+        let iters = chunk >> 3;
+        if iters >= 4 {
+            let vbytes = iters << 3;
+            let base = i;
+            var acc_a: u32[8] = [0; 8];
+            var acc_b: u32[8] = [0; 8];
+            simd for lane in 0..8 {
+                var la: u32 = 0;
+                var lb: u32 = 0;
+                var w: u32 = (vbytes - lane) as! u32;
+                var t: i64 = 0;
+                while t < iters {
+                    let x: u32 = data[base + (t << 3) + lane];
+                    la += x;
+                    lb += x * w;
+                    w -= 8;
+                    t += 1;
+                }
+                acc_a[lane] = la;
+                acc_b[lane] = lb;
+            }
+            var sa: u32 = 0;
+            var sb: u32 = 0;
+            for l in 0..8 {
+                sa += acc_a[l];
+                sb += acc_b[l];
+            }
+            b = (b + a * (vbytes as! u32) + sb) % 65521;
+            a = (a + sa) % 65521;
+            i += vbytes;
+        }
+        let end = min(n, i + (chunk - (if iters >= 4 { iters << 3 } else { 0 })));
         while i < end {
             a += data[i];
             b += a;

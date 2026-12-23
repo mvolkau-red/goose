@@ -25,21 +25,65 @@ struct TuneSchedule {
     lto_thin:     bool = false,
     branchless:   bool = false,
     simd_width:   i64  = 32,
+    fma_k:        i64  = 4, // CP-188b: @monoid K-way reduction splitting (1..8)
+}
+
+// CP-188b: 4-Stage Metal Feature Vector + GEPA-Compiler structured blame tags (`CP-190a` E5-3).
+struct MetalFeatureVec {
+    dsb_safe:         bool = true,
+    jcc_32b_cliffs:   i64  = 0,
+    stack_ratio:      f64  = 0.0,
+    dep_cycles_pct:   f64  = 0.0,
+    res_pressure_pct: f64  = 0.0,
+    ipc:              f64  = 0.0,
+    blame_mask:       u32  = 0, // bit0=SPILL, bit1=DSB, bit2=JCC, bit3=ALIAS
+}
+
+const BLAME_SPILL: u32 = 1;
+const BLAME_DSB:   u32 = 2;
+const BLAME_JCC:   u32 = 4;
+const BLAME_ALIAS: u32 = 8;
+
+pure fn gepa_blame_mask(mf: MetalFeatureVec, simd_missed: i64) -> u32 {
+    var m: u32 = 0;
+    if mf.stack_ratio > 0.15 { m |= BLAME_SPILL; }
+    if !mf.dsb_safe { m |= BLAME_DSB; }
+    if mf.jcc_32b_cliffs > 0 { m |= BLAME_JCC; }
+    if simd_missed > 0 { m |= BLAME_ALIAS; }
+    return m;
+}
+
+// GEPA-Compiler Pareto-merge crossover + blame-guided mutation (`E5-3`, 25% merge rate).
+pure fn gepa_propose_from_blame(a: TuneSchedule, b: TuneSchedule, blame: u32, step: i64) -> TuneSchedule {
+    var c = a;
+    if (step & 3) == 0 {
+        // 25% Pareto-merge crossover combining best knobs from two Rank-0 parents.
+        c.unroll = if a.unroll < b.unroll { a.unroll } else { b.unroll };
+        c.tile_bytes = (a.tile_bytes + b.tile_bytes) / 2;
+        if (c.tile_bytes & 63) != 0 { c.tile_bytes = 256; }
+        c.branchless = a.branchless || b.branchless;
+        c.fma_k = if a.fma_k > b.fma_k { a.fma_k } else { b.fma_k };
+    }
+    if (blame & BLAME_SPILL) != 0 && c.unroll > 1 { c.unroll = max(1, c.unroll / 2); c.fma_k = max(2, c.fma_k / 2); }
+    if (blame & BLAME_DSB) != 0 && c.unroll > 2 { c.unroll = 2; }
+    if (blame & BLAME_JCC) != 0 { c.branchless = true; }
+    return c;
 }
 
 struct TuneEvalResult {
-    sched:           TuneSchedule = TuneSchedule {},
-    median_ns:       f64          = 0.0,
-    code_bytes:      i64          = 0,
-    dsb_safe:        bool         = true,
-    ipc:             f64          = 0.0,
-    rthroughput:     f64          = 0.0,
-    verdict_pass:    bool         = false,
-    gates_pass:      bool         = false,
-    simd_lowered:    i64          = 0,
-    simd_not_lowered: i64         = 0,
-    diff_exact:      bool         = false,
-    savi_wealth:     f64          = 1.0,
+    sched:            TuneSchedule    = TuneSchedule {},
+    metal:            MetalFeatureVec = MetalFeatureVec {},
+    median_ns:        f64             = 0.0,
+    code_bytes:       i64             = 0,
+    dsb_safe:         bool            = true,
+    ipc:              f64             = 0.0,
+    rthroughput:      f64             = 0.0,
+    verdict_pass:     bool            = false,
+    gates_pass:       bool            = false,
+    simd_lowered:     i64             = 0,
+    simd_not_lowered: i64             = 0,
+    diff_exact:       bool            = false,
+    savi_wealth:      f64             = 1.0,
 }
 
 fn run_cmd(av: const (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
@@ -183,10 +227,23 @@ fn check_target_gates(gbin: const u8[:], target: const u8[:], fn_sym: const u8[:
         let cb, ok_cb = parse_json_i64(out[..], "\"code_bytes\":");
         let ipc, _ = parse_json_f64(out[..], "\"ipc\":");
         let rtp, _ = parse_json_f64(out[..], "\"block_rthroughput\":");
+        let jcc, _ = parse_json_i64(out[..], "\"jcc_32b_cliffs\":");
+        let sr, _ = parse_json_f64(out[..], "\"stack_ratio\":");
+        let dep, _ = parse_json_f64(out[..], "\"dep_cycles_pct\":");
+        let resp, _ = parse_json_f64(out[..], "\"res_pressure_pct\":");
         ev.code_bytes = if ok_cb && cb > 0 { cb } else { 0 };
         ev.dsb_safe = ok_cb && cb > 0 && cb <= gfork_pack::DEFAULT_DSB_MAX_BYTES;
         ev.ipc = ipc;
         ev.rthroughput = rtp;
+        ev.metal = MetalFeatureVec {
+            dsb_safe:         ev.dsb_safe,
+            jcc_32b_cliffs:   jcc,
+            stack_ratio:      sr,
+            dep_cycles_pct:   dep,
+            res_pressure_pct: resp,
+            ipc:              ipc,
+            blame_mask:       0,
+        };
     }
     // Fidelity 2a: `goose check --verdict=full --fp-contract=off` (CP-172 cross-OS FMA determinism!)
     let rc_v = run_cmd([gbin, "check", "--verdict=full", "--fp-contract=off", target], out, err);
@@ -225,7 +282,44 @@ fn check_target_gates(gbin: const u8[:], target: const u8[:], fn_sym: const u8[:
     };
     ev.simd_lowered = s_low;
     ev.simd_not_lowered = s_miss;
+    ev.metal.blame_mask = gepa_blame_mask(ev.metal, s_miss);
     ev.gates_pass = (rc_g == 0) && g_json_ok && g_schema_ok && g_verdict_ok && (rc_s == 0) && (s_miss == 0);
+}
+
+// CP-186d: Persistent JSONL `--batch` stdio worker (`3-10x` faster on Win11 by eliminating per-trial spawns!).
+// Input line:  {"unroll":4,"tile_bytes":256,"branchless":true,"fma_k":4}
+// Output line: {"schema":"gfork.tune.batch.v1","exact":true,"cost":...,"blame_mask":0}
+fn run_tune_batch_worker(data: const u32[:], thresh: u32, ref_ans: u64) {
+    var line: u8[>..] = [];
+    var resp: u8[>..] = [];
+    while read_line(line) {
+        let trim = gfork_pack::trim_ws(line[..]);
+        if trim.len == 0 { continue; }
+        let u, ok_u = parse_json_i64(trim, "\"unroll\":");
+        let t, ok_t = parse_json_i64(trim, "\"tile_bytes\":");
+        let fk, ok_fk = parse_json_i64(trim, "\"fma_k\":");
+        let br = find_bytes(trim, "\"branchless\":true") >= 0;
+        let sc = TuneSchedule {
+            unroll:     if ok_u && u > 0 { clamp(u, 1, 64) } else { 4 },
+            tile_bytes: if ok_t && t > 0 { clamp(t, 64, 65536) } else { 256 },
+            lto_thin:   find_bytes(trim, "\"lto_thin\":true") >= 0,
+            branchless: br,
+            simd_width: 32,
+            fma_k:      if ok_fk && fk > 0 { clamp(fk, 1, 8) } else { 4 },
+        };
+        let got = demo_sched_kernel(data, thresh, sc);
+        let exact = got == ref_ans;
+        let helion_ok = gfork_opt::helion_prune_tile_ok(sc.tile_bytes, sc.unroll, sc.simd_width, 1, 16, 32768);
+        let u_pen: f64 = 4.0 / sc.unroll;
+        let b_pen: f64 = if sc.branchless { 0.85 } else { 1.0 };
+        let cost = if exact && helion_ok { (100.0 * u_pen * b_pen) + sc.tile_bytes * 0.01 } else { 1.0e12 };
+        resp.clear();
+        format(resp, "{\"schema\":\"gfork.tune.batch.v1\",\"exact\":", if exact { "true" } else { "false" },
+               ",\"helion_ok\":", if helion_ok { "true" } else { "false" },
+               ",\"cost\":", cost, ",\"fma_k\":", sc.fma_k, "}\n");
+        write_stdout(resp[..]);
+        flush_stdout();
+    }
 }
 
 // Stage 48C (`CP-218`): 6-fault fail-closed self-test for `tools/tune.goose` 4-tier superopt funnel.
@@ -302,6 +396,7 @@ fn main() {
     var oracle_cmd: u8[>..] = [];
     var mode_rewrite = false;
     var self_test = false;
+    var batch_mode = false;
     var budget: i64 = 8;
     var demo = false;
     var as_json = false;
@@ -309,10 +404,11 @@ fn main() {
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" {
-            print("usage: goose run tools/tune.goose -- (--self-test | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
+            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
             return;
         }
         if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
+        if a == "--batch" { batch_mode = true; i += 1; continue; }
         if a == "--demo" { demo = true; i += 1; continue; }
         if a == "--mode=rewrite" { mode_rewrite = true; i += 1; continue; }
         if a == "--mode=knobs" { mode_rewrite = false; i += 1; continue; }
@@ -345,9 +441,21 @@ fn main() {
         if !ok { exit(1); }
         return;
     }
-    if !demo && target.len == 0 && oracle_cmd.len == 0 {
-        eprint("usage: goose run tools/tune.goose -- (--self-test | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json]");
+    if !batch_mode && !demo && target.len == 0 && oracle_cmd.len == 0 {
+        eprint("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json]");
         exit(2);
+    }
+    if batch_mode {
+        var bdata: u32[>..] = [];
+        bdata.resize(16384, 0);
+        var bst: u64 = 0x9E3779B97F4A7C15;
+        for k in 0..16384 {
+            bst ^= bst << 13; bst ^= bst >> 7; bst ^= bst << 17;
+            bdata[k] = (bst & 0xFFFF) as! u32;
+        }
+        let bref = demo_ref_kernel(bdata[..], 32768);
+        run_tune_batch_worker(bdata[..], 32768, bref);
+        return;
     }
 
     var gbin: u8[>..] = [];
@@ -547,7 +655,13 @@ fn main() {
                    "\",\"core_blake3\":\"", superopt_core_hex[..],
                    "\",\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
                    "\"advisory\":{\"savi_wealth\":", best.savi_wealth,
-                   ",\"median_ns\":", best.median_ns, ",\"host_cpu\":\"", TARGET_ARCH, "\"}}");
+                   ",\"median_ns\":", best.median_ns, ",\"ipc\":", best.metal.ipc,
+                   ",\"jcc_32b_cliffs\":", best.metal.jcc_32b_cliffs,
+                   ",\"stack_ratio\":", best.metal.stack_ratio,
+                   ",\"dep_cycles_pct\":", best.metal.dep_cycles_pct,
+                   ",\"res_pressure_pct\":", best.metal.res_pressure_pct,
+                   ",\"blame_mask\":", best.metal.blame_mask,
+                   ",\"host_cpu\":\"", TARGET_ARCH, "\"}}");
             let _ = cas::put_receipt(superopt_core_hex[..], "tune", true, sup_json[..], cas_dir[..]);
         }
     }

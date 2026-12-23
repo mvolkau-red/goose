@@ -68,6 +68,123 @@ fn bw_put_aligned_bytes(bw: BitWriter&, out: u8[>..]&, data: const u8[:]) {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Unified 64-bit LSB-first BitReader + Branchless Golomb-Rice Coder
+// ---------------------------------------------------------------------------
+
+struct BitReader {
+    pos:  i64 = 0,
+    bits: u64 = 0,
+    nb:   i64 = 0,
+}
+
+inline fn br_refill_fast(br: BitReader&, src: const u8[:]) {
+    br.bits |= load_le64(src, br.pos) << (br.nb as! u64);
+    let b = (63 - br.nb) >> 3;
+    br.pos += b;
+    br.nb += b << 3;
+}
+
+fn br_fill_slow(br: BitReader&, src: const u8[:], need: i64) -> bool {
+    while br.nb < need {
+        if br.pos >= src.len { return false; }
+        br.bits |= (src[br.pos] as u64) << (br.nb as! u64);
+        br.pos += 1;
+        br.nb += 8;
+    }
+    return true;
+}
+
+inline fn br_mask_top(br: BitReader&) {
+    if br.nb < 64 {
+        br.bits &= ((1 as u64) << (br.nb as! u64)) - 1;
+    }
+}
+
+fn br_take(br: BitReader&, src: const u8[:], n: i64) -> i64, bool {
+    if n == 0 { return 0, true; }
+    if br.nb < n {
+        if !br_fill_slow(br, src, n) { return 0, false; }
+    }
+    let v = (br.bits & (((1 as u64) << (n as! u64)) - 1)) as! i64;
+    br.bits >>= n as! u64;
+    br.nb -= n;
+    return v, true;
+}
+
+inline fn br_peek(br: BitReader&, src: const u8[:], n: i64) -> u64, bool {
+    if n == 0 { return 0, true; }
+    if br.nb < n {
+        if br.pos + 8 <= src.len {
+            br_refill_fast(br, src);
+        } else if !br_fill_slow(br, src, n) {
+            return 0, false;
+        }
+    }
+    return br.bits & (((1 as u64) << (n as! u64)) - 1), true;
+}
+
+inline fn br_drop(br: BitReader&, n: i64) {
+    br.bits >>= n as! u64;
+    br.nb -= n;
+}
+
+// Encodes unsigned `val` with Rice parameter `k` (`0 <= k <= 31`):
+// unary `q = val >> k` zero-bits + `1` stop bit + `k`-bit remainder LSB-first.
+inline fn rice_put(bw: BitWriter&, out: u8[>..]&, val: u64, k: i64) {
+    var q = val >> (k as! u64);
+    while q >= 55 {
+        bw_put(bw, out, 0, 55);
+        q -= 55;
+    }
+    let qi = q as! i64;
+    bw_put(bw, out, (1 as u64) << (qi as! u64), qi + 1);
+    if k > 0 {
+        let rem = val & (((1 as u64) << (k as! u64)) - 1);
+        bw_put(bw, out, rem, k);
+    }
+}
+
+// Decodes one Rice-coded unsigned value with parameter `k` (`0 <= k <= 31`) using `ctz`.
+inline fn rice_take(br: BitReader&, src: const u8[:], k: i64) -> u64, bool {
+    var q: u64 = 0;
+    loop {
+        if br.nb == 0 {
+            if br.pos + 8 <= src.len {
+                br_refill_fast(br, src);
+            } else if !br_fill_slow(br, src, 1) {
+                return 0, false;
+            }
+        }
+        let avail = br.bits;
+        if avail != 0 {
+            let tz = ctz(avail);
+            if tz < br.nb {
+                q += tz as! u64;
+                let skip = tz + 1;
+                if skip >= 64 { br.bits = 0; } else { br.bits >>= skip as! u64; }
+                br.nb -= skip;
+                break;
+            }
+        }
+        q += br.nb as! u64;
+        br.bits = 0;
+        br.nb = 0;
+    }
+    if k == 0 { return q, true; }
+    if br.nb < k {
+        if br.pos + 8 <= src.len {
+            br_refill_fast(br, src);
+        } else if !br_fill_slow(br, src, k) {
+            return 0, false;
+        }
+    }
+    let rem = br.bits & (((1 as u64) << (k as! u64)) - 1);
+    br.bits >>= k as! u64;
+    br.nb -= k;
+    return (q << (k as! u64)) | rem, true;
+}
+
+// ---------------------------------------------------------------------------
 // 2. Overlap-safe 8-byte `wildcopy8` (requires `dst_off + mlen + 8 <= dst.len`)
 // ---------------------------------------------------------------------------
 

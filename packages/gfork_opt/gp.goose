@@ -145,14 +145,38 @@ fn gp_factorize(m: GpModel&, stride_k: i64) -> bool {
     if m.buf.len < m.xs_off + n * m.dim { return false; }
     var kmat: f64[>..] = [];
     kmat.resize(n * st, 0.0);
-    for i in 0..n {
-        let io = i * st;
-        let xi = m.xs_off + i * m.dim;
-        kmat[io + i] = m.sf2 + m.sn2;
-        for j in (i + 1)..n {
-            let v = gp_kernel_eval_inv(m.buf[..], xi, m.buf[..], m.xs_off + j * m.dim, m.dim, m.n_cat, m.sf2, m.mix_a, m.inv_ls[0..m.dim]);
-            kmat[io + j] = v;
-            kmat[j * st + i] = v;
+    // CP-192c E6b: parallelize row assembly for larger GP Gram matrices (`n >= 32`).
+    let dim_c = m.dim;
+    let ncat_c = m.n_cat;
+    let sf2_c = m.sf2;
+    let sn2_c = m.sn2;
+    let mix_c = m.mix_a;
+    let xoff_c = m.xs_off;
+    if n >= 32 {
+        let buf_c: const f64[:] = m.buf[..];
+        let ils_c: const f64[:] = m.inv_ls[0..dim_c];
+        par for i in 0..n {
+            // `kmat.len == n * st`, so `.chunk(i, n)` partitions `kmat` into `n` disjoint rows of stride `st`.
+            let row = kmat.chunk(i, n);
+            let xi = xoff_c + i * dim_c;
+            for j in 0..n {
+                row[j] = if i == j {
+                    sf2_c + sn2_c
+                } else {
+                    gp_kernel_eval_inv(buf_c, xi, buf_c, xoff_c + j * dim_c, dim_c, ncat_c, sf2_c, mix_c, ils_c)
+                };
+            }
+        }
+    } else {
+        for i in 0..n {
+            let io = i * st;
+            let xi = xoff_c + i * dim_c;
+            kmat[io + i] = sf2_c + sn2_c;
+            for j in (i + 1)..n {
+                let v = gp_kernel_eval_inv(m.buf[..], xi, m.buf[..], xoff_c + j * dim_c, dim_c, ncat_c, sf2_c, mix_c, m.inv_ls[0..dim_c]);
+                kmat[io + j] = v;
+                kmat[j * st + i] = v;
+            }
         }
     }
     var perm_tmp: i64[512] = [0; 512];
