@@ -811,17 +811,19 @@ fn main() {
         }
         if av.len > a0 && starts_with(av[a0], "--mode=") {
             let mv = av[a0][7..];
-            if mv == "hunt" { hunt_mode = true; }
-            else if mv == "bfs" { hunt_mode = false; }
-            else { print("unknown --mode value: ", mv, " (expected bfs or hunt)"); exit(2); }
+            if mv == "hunt" { hunt_mode = true; qd_hunt_mode = false; }
+            else if mv == "qd-hunt" { hunt_mode = true; qd_hunt_mode = true; }
+            else if mv == "bfs" { hunt_mode = false; qd_hunt_mode = false; }
+            else { print("unknown --mode value: ", mv, " (expected bfs, hunt, or qd-hunt)"); exit(2); }
             a0 += 1;
             continue;
         }
         if av.len > a0 + 1 && av[a0] == "--mode" {
             let mv = av[a0 + 1];
-            if mv == "hunt" { hunt_mode = true; }
-            else if mv == "bfs" { hunt_mode = false; }
-            else { print("unknown --mode value: ", mv, " (expected bfs or hunt)"); exit(2); }
+            if mv == "hunt" { hunt_mode = true; qd_hunt_mode = false; }
+            else if mv == "qd-hunt" { hunt_mode = true; qd_hunt_mode = true; }
+            else if mv == "bfs" { hunt_mode = false; qd_hunt_mode = false; }
+            else { print("unknown --mode value: ", mv, " (expected bfs, hunt, or qd-hunt)"); exit(2); }
             a0 += 2;
             continue;
         }

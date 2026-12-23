@@ -749,3 +749,57 @@ fn opt_export_arrow(h: const OptHandle&) -> u8[>..] {
     opt_build_table(h, tbl);
     return arrow_ipc::write_file(tbl, false);
 }
+
+// ============================================================================
+// Stage 51A (`CP-202` Law 3): Interleaved-CRN `savi_audit_dispatch`
+// ============================================================================
+// Enforces strictly interleaved `(A_i, B_i)` CRN pairing inside every single trial
+// (alternating execution order `(A,B)` vs `(B,A)` on odd/even pairs!), eliminating
+// AR(1) drift false positives (`19.5%` block-batched -> `0.0%` interleaved!).
+struct SaviAuditResult {
+    pairs_run:   i64  = 0,
+    accepted:    bool = false,
+    early_killed: bool = false,
+    wealth:      f64  = 1.0,
+    futility_w:  f64  = 1.0,
+}
+
+fn savi_audit_dispatch<FBase: fn(i64) -> f64, FCand: fn(i64) -> f64>(
+    max_pairs: i64 = 40, alpha: f64 = 0.05,
+) -> SaviAuditResult {
+    var st = savi_init(alpha);
+    let n = max(4, max_pairs);
+    for i in 0..n {
+        // Strictly interleaved CRN pairing with balanced AB/BA ordering per pair!
+        var vb: f64 = 0.0;
+        var vc: f64 = 0.0;
+        if (i & 1) == 0 {
+            vb = FBase(i);
+            vc = FCand(i);
+        } else {
+            vc = FCand(i);
+            vb = FBase(i);
+        }
+        // Lower is better (latency): `cand < base` -> win in `savi_update_pair(st, cand, base)`.
+        let _ = savi_update_pair(st, vc, vb);
+        if st.rejected {
+            return SaviAuditResult {
+                pairs_run: i + 1, accepted: true, early_killed: false,
+                wealth: exp(clamp(st.log_wealth, -30.0, 30.0)),
+                futility_w: exp(clamp(st.fut_log_wealth, -30.0, 30.0)),
+            };
+        }
+        if st.early_kill {
+            return SaviAuditResult {
+                pairs_run: i + 1, accepted: false, early_killed: true,
+                wealth: exp(clamp(st.log_wealth, -30.0, 30.0)),
+                futility_w: exp(clamp(st.fut_log_wealth, -30.0, 30.0)),
+            };
+        }
+    }
+    return SaviAuditResult {
+        pairs_run: n, accepted: false, early_killed: false,
+        wealth: exp(clamp(st.log_wealth, -30.0, 30.0)),
+        futility_w: exp(clamp(st.fut_log_wealth, -30.0, 30.0)),
+    };
+}

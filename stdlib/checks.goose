@@ -970,7 +970,7 @@ fn collect_secret_types(pool: const u8[:], secret_names: DeclStr[>..]&, is_secre
     }
 }
 
-fn constant_time() {
+fn constant_time(include_pkgs: bool = false) {
     let pool = decl_pool();
     let fns = decl_fns();
     let params = decl_params();
@@ -1024,7 +1024,7 @@ fn constant_time() {
     //    (covers both resolved call edges and generic/unspecialized `BODY_CALL` targets).
     for e in edges {
         if e.caller < 0 || e.caller >= fns.len || e.callee < 0 || e.callee >= fns.len { continue; }
-        if e.caller < locs.len && (locs[e.caller].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !include_pkgs && e.caller < locs.len && (locs[e.caller].flags & FN_LOC_STDLIB) != 0 { continue; }
         if ct_mode[e.caller] == 0 && !touches_secret[e.caller] { continue; }
         let cname = decl_str(pool, fns[e.callee].name);
         if is_non_ct_sort_or_search(cname) {
@@ -1038,7 +1038,7 @@ fn constant_time() {
     //    unspecialized non-CT calls, and side-effectful ops inside user `@constant_time` functions.
     for b in body {
         if b.fn_ < 0 || b.fn_ >= fns.len { continue; }
-        if b.fn_ < locs.len && (locs[b.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !include_pkgs && b.fn_ < locs.len && (locs[b.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
         let ffile = if b.fn_ < locs.len { decl_str(pool, locs[b.fn_].file) } else { decl_str(pool, fns[b.fn_].file) };
         if b.kind == BODY_CALL && (ct_mode[b.fn_] != 0 || touches_secret[b.fn_]) {
             let tgt = decl_str(pool, b.target);
@@ -1073,7 +1073,7 @@ fn constant_time() {
     for ef in effs {
         if ef.kind != EFFECT_MASK { continue; }
         if ef.fn_ < 0 || ef.fn_ >= fns.len { continue; }
-        if ef.fn_ < locs.len && (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !include_pkgs && ef.fn_ < locs.len && (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
         if ct_mode[ef.fn_] == 0 { continue; }
         if (ef.line & bad_mask) != 0 {
             let ffile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, fns[ef.fn_].file) };
@@ -2473,5 +2473,56 @@ fn claim_ratchet(max_kept_checks: i64 = -1, require_simd_count: i64 = 0) {
         check_error("<claim_ratchet>", 1,
                     str("checks::claim_ratchet: total simd_lowered=", tot_simd,
                         " below required=", require_simd_count));
+    }
+}
+
+// `CP-202` Law 1: Reject heap allocations (`EF_ALLOC`) in hot functions matching `file_substr`!
+fn no_alloc_hot(file_substr: const u8[:], include_pkgs: bool = false) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let claims = decl_claims();
+    var is_hot: bool[>..] = [];
+    is_hot.resize(fns.len, false);
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        if nn == "hot" || nn == "hot_loop" {
+            let ow = decl_str(pool, n.owner);
+            for i in 0..fns.len {
+                if decl_str(pool, fns[i].name) == ow { is_hot[i] = true; }
+            }
+        }
+    }
+    for i in 0..claims.len {
+        if i >= fns.len || !is_hot[i] { continue; }
+        if !include_pkgs && i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+        if !path_contains(ff, file_substr) { continue; }
+        if (claims[i].abort_mask & EF_ALLOC) != 0 {
+            let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ff, fl, str("checks::no_alloc_hot: `@hot` fn `", decl_str(pool, fns[i].name),
+                                    "` exhibits EF_ALLOC (hoist scratch or use stack buffer)"));
+        }
+    }
+}
+
+// `CP-202` Law 1: Audits all `checkfree` / `@constant_time` / `#gpu::kernel` functions (including dormant
+// package fns when `include_pkgs == true`) so zero dormant BCE/abort regressions hide uncompiled!
+fn audit_dormant_verified(include_pkgs: bool = false) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let claims = decl_claims();
+    for i in 0..claims.len {
+        if i >= fns.len { continue; }
+        if !include_pkgs && i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        if (fns[i].flags & DECL_CHECKFREE) != 0 && claims[i].kept_check_cnt > 0 {
+            let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+            let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ff, fl, str("checks::audit_dormant_verified: checkfree fn `",
+                                    decl_str(pool, fns[i].name), "` retains kept_check_cnt=",
+                                    claims[i].kept_check_cnt));
+        }
     }
 }

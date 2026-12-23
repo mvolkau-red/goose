@@ -69,6 +69,7 @@ var exact_collisions: i64 = 0;         // count of 32-bit hash-prefix collisions
 var exact_last_idx: i64 = -1;          // state index matched or inserted by exact_probe_or_add
 var exact_last_slot: i64 = -1;         // reserved empty slot when exact_probe_or_add(..., -2) misses (CP-124)
 var hunt_mode = false;                 // Stage 44A opt-in `--mode=hunt` best-first/beam frontier (fail-closed exit 13)
+var qd_hunt_mode = false;              // Stage 51B opt-in `--mode=qd-hunt` QD/Max-PUCT/EFT frontier (fail-closed exit 13)
 var hunt_beam_width: i64 = 256;        // beam width per wave in `--mode=hunt`
 var is_worker = false;                 // true inside persistent level-BFS worker threads
 var por_mode = false;                  // --por: static read/write-set ample-set POR with C3 cycle proviso

@@ -1189,3 +1189,174 @@ pure fn proxy_gate_eval(sim_vals: const f64[:], live_vals: const f64[:],
     let ok = is_finite(rho) && rho >= min_rho && worst_err <= max_rel_err;
     return ok, rho, worst_err;
 }
+
+// ============================================================================
+// Stage 51A (`CP-202` Law 2 & Law 3): Canonical 64B POD `MetalCaps`,
+// Pure Physics Dispatch Laws, & Automated Cliff / Big-O Scaling Auditors
+// ============================================================================
+
+// Single 64-byte POD hardware capability profile (fits 1 cache line, 0 heap allocs!).
+struct MetalCaps {
+    vcpus:       u32 = 2,
+    l1i_kb:      u32 = 32,
+    l1d_kb:      u32 = 32,
+    l2_kb:       u32 = 512,
+    l3_kb:       u32 = 16384,
+    pext_cyc:    f32 = 3.0,    // >10.0 on AMD Zen 1/2 microcoded PEXT cliff!
+    par_fork_us: f32 = 6.0,    // empirical `par for` wakeup cost in microseconds
+    dram_gbps:   f32 = 20.0,   // all-core DRAM streaming bandwidth (GB/s)
+    is_intel:    u8  = 0,
+    has_avx2:    u8  = 1,
+    has_thp:     u8  = 0,
+    _res0:       u8  = 0,
+    _pad1:       u32 = 0,
+    _pad2:       u64 = 0,
+    _pad3:       u64 = 0,
+    _pad4:       u64 = 0,
+}
+
+#assert sizeof<MetalCaps> == 64, "MetalCaps must fit exactly 1 64-byte cache line";
+
+pure fn parse_metal_f64(buf: const u8[:], key: const u8[:]) -> f64, bool {
+    let p = find_bytes(buf, key);
+    if p < 0 { return 0.0, false; }
+    var i = p + key.len;
+    while i < buf.len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == ':') { i += 1; }
+    let s = i;
+    while i < buf.len && ((buf[i] >= '0' && buf[i] <= '9') || buf[i] == '.' || buf[i] == '-' || buf[i] == 'e' || buf[i] == 'E' || buf[i] == '+') {
+        i += 1;
+    }
+    if i <= s { return 0.0, false; }
+    return parse_float(buf[s..i]);
+}
+
+// Loads canonical `.gfork/local/metal_profile.json` once into a 64B POD `MetalCaps` (safe defaults if absent).
+fn metal_caps(profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> MetalCaps {
+    var mc = MetalCaps {};
+    var buf: u8[>..] = [];
+    if !read_file(profile_path, buf) { return mc; }
+    let vc, ok_vc = parse_metal_f64(buf[..], "\"vcpus\":");
+    if ok_vc && is_finite(vc) && vc >= 1.0 && vc <= 1024.0 { mc.vcpus = vc as! u32; }
+    var l1d, ok_l1d = parse_metal_f64(buf[..], "\"l1_kib\":");
+    if !ok_l1d { l1d, ok_l1d = parse_metal_f64(buf[..], "\"l1d_kb\":"); }
+    if ok_l1d && is_finite(l1d) && l1d >= 8.0 && l1d <= 4096.0 { mc.l1d_kb = l1d as! u32; }
+    var l2, ok_l2 = parse_metal_f64(buf[..], "\"l2_kib\":");
+    if !ok_l2 { l2, ok_l2 = parse_metal_f64(buf[..], "\"l2_kb\":"); }
+    if ok_l2 && is_finite(l2) && l2 >= 64.0 && l2 <= 65536.0 { mc.l2_kb = l2 as! u32; }
+    var l3, ok_l3 = parse_metal_f64(buf[..], "\"l3_kib\":");
+    if !ok_l3 { l3, ok_l3 = parse_metal_f64(buf[..], "\"l3_kb\":"); }
+    if ok_l3 && is_finite(l3) && l3 >= 512.0 && l3 <= 4194304.0 { mc.l3_kb = l3 as! u32; }
+    let px, ok_px = parse_metal_f64(buf[..], "\"pext_cyc\":");
+    if ok_px && is_finite(px) && px > 0.0 && px <= 10000.0 { mc.pext_cyc = px as! f32; }
+    let pf, ok_pf = parse_metal_f64(buf[..], "\"par_fork_us\":");
+    if ok_pf && is_finite(pf) && pf > 0.0 && pf <= 100000.0 { mc.par_fork_us = pf as! f32; }
+    let bw, ok_bw = parse_metal_f64(buf[..], "\"allcore_dram_gbps\":");
+    if ok_bw && is_finite(bw) && bw > 0.5 && bw <= 100000.0 { mc.dram_gbps = bw as! f32; }
+    if find_bytes(buf[..], "GenuineIntel") >= 0 { mc.is_intel = 1; }
+    if find_bytes(buf[..], "\"thp_mode\":\"always\"") >= 0 || find_bytes(buf[..], "\"thp_mode\":\"madvise\"") >= 0 {
+        mc.has_thp = 1;
+    }
+    return mc;
+}
+
+// Law 2 Physics Dispatch Primitives (pure, 0 heap allocs, calibrated against Zen 2 `M2`/`M4a`!):
+pure fn should_par(caps: MetalCaps, est_serial_us: f64, actual_bytes: i64, min_bytes: i64 = 1024) -> bool {
+    if caps.vcpus <= 1 || actual_bytes < min_bytes || !is_finite(est_serial_us) { return false; }
+    return est_serial_us >= (caps.par_fork_us as f64) * 2.5;
+}
+
+// Zen 2 `M4a`-calibrated quantization crossover law:
+//   - `Q8_0` beats FP32 once weight footprint `>= L2` (`rows * cols * 4 >= l2_kb * 1024`)
+//   - `int4` E2E (incl. LUT build) beats FP32 once `rows >= 512` (or `>= 256` if `pure` pre-built LUT)
+pure fn quant_beats_fp32(caps: MetalCaps, rows: i64, cols: i64, is_int4: bool, include_lut_build: bool = true) -> bool {
+    if rows <= 0 || cols <= 0 { return false; }
+    let l2_bytes = (caps.l2_kb as i64) * 1024;
+    let exceeds_l2 = if cols > (0x7FFFFFFFFFFFFFFF / 4) / rows { true } else { (rows * cols * 4) >= l2_bytes };
+    if !is_int4 { return exceeds_l2; }
+    if include_lut_build { return rows >= 512 && exceeds_l2; }
+    return rows >= 64;
+}
+
+pure fn opcache_ok(caps: MetalCaps, code_bytes: i64, is_hot_loop: bool = true) -> bool {
+    let lim = if is_hot_loop { 4096 } else { min(16384, (caps.l1i_kb as i64) * 512) };
+    return code_bytes > 0 && code_bytes <= lim;
+}
+
+pure fn amac_coro_width(is_branchy_chase: bool) -> i64 {
+    return if is_branchy_chase { 16 } else { 1 };
+}
+
+// Law 3 Automated Dispatch-Cliff Auditor (`audit_crossover`):
+// Enforces strictly interleaved alternating AB/BA pairs (AR(1) drift immune!) and verifies
+// runtime ratio across a dispatch boundary (`t_hi / t_lo`) stays `<= max_ratio` (default 1.5x)!
+struct CrossoverAudit {
+    t_lo_ns: f64  = 0.0,
+    t_hi_ns: f64  = 0.0,
+    ratio:   f64  = 1.0,
+    passed:  bool = false,
+}
+
+fn audit_crossover<FLo: fn(), FHi: fn()>(iters: i64 = 200, max_ratio: f64 = 1.5) -> CrossoverAudit {
+    if !is_finite(max_ratio) || !(max_ratio > 0.0) { return CrossoverAudit {}; }
+    let n = max(16, iters);
+    for _ in 0..8 { FLo(); FHi(); }
+    var sum_lo: i64 = 0;
+    var sum_hi: i64 = 0;
+    for i in 0..n {
+        if (i & 1) == 0 {
+            let t0 = clock_ns(); FLo(); let t1 = clock_ns();
+            FHi(); let t2 = clock_ns();
+            if t1 > t0 { sum_lo += t1 - t0; }
+            if t2 > t1 { sum_hi += t2 - t1; }
+        } else {
+            let t0 = clock_ns(); FHi(); let t1 = clock_ns();
+            FLo(); let t2 = clock_ns();
+            if t1 > t0 { sum_hi += t1 - t0; }
+            if t2 > t1 { sum_lo += t2 - t1; }
+        }
+    }
+    let lo_ns = max(1.0, (sum_lo as f64) / n);
+    let hi_ns = max(1.0, (sum_hi as f64) / n);
+    let r = hi_ns / lo_ns;
+    return CrossoverAudit {
+        t_lo_ns: lo_ns, t_hi_ns: hi_ns, ratio: r,
+        passed: is_finite(r) && r <= max_ratio,
+    };
+}
+
+// Law 3 Empirical Big-O Scaling Auditor (`audit_scaling`):
+// Interleaved alternating AB/BA pairs measuring empirical exponent `log(t2 / t1) / log(n2 / n1)`.
+struct ScalingAudit {
+    t1_ns:      f64  = 0.0,
+    t2_ns:      f64  = 0.0,
+    emp_exp:    f64  = 0.0,
+    passed:     bool = false,
+}
+
+fn audit_scaling<F1: fn(), F2: fn()>(n1: f64, n2: f64, max_exp: f64, iters: i64 = 32) -> ScalingAudit {
+    if !is_finite(n1) || !is_finite(n2) || !(n2 > n1) || !(n1 > 0.0) || !is_finite(max_exp) { return ScalingAudit {}; }
+    let k = max(4, iters);
+    for _ in 0..4 { F1(); F2(); }
+    var sum1: i64 = 0;
+    var sum2: i64 = 0;
+    for i in 0..k {
+        if (i & 1) == 0 {
+            let t0 = clock_ns(); F1(); let t1 = clock_ns();
+            F2(); let t2 = clock_ns();
+            if t1 > t0 { sum1 += t1 - t0; }
+            if t2 > t1 { sum2 += t2 - t1; }
+        } else {
+            let t0 = clock_ns(); F2(); let t1 = clock_ns();
+            F1(); let t2 = clock_ns();
+            if t1 > t0 { sum2 += t1 - t0; }
+            if t2 > t1 { sum1 += t2 - t1; }
+        }
+    }
+    let d1 = max(1.0, (sum1 as f64) / k);
+    let d2 = max(1.0, (sum2 as f64) / k);
+    let ex = log(d2 / d1) / log(n2 / n1);
+    return ScalingAudit {
+        t1_ns: d1, t2_ns: d2, emp_exp: ex,
+        passed: is_finite(ex) && ex <= max_exp,
+    };
+}

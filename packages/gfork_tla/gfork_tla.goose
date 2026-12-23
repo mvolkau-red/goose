@@ -5,6 +5,6 @@
 //   let ok = gfork_tla::audit("specs/Raft.tla", "specs/Raft.cfg", gfork_tla::AuditOpts { deep: true }, rep);
 namespace gfork_tla;
 
-import core, audit, shrink, init, review, imdp, session, dap, studio, lsp, gen_tests, gpu_arena, refine, endive;
+import core, audit, shrink, init, review, imdp, session, dap, studio, lsp, gen_tests, gpu_arena, refine, endive, qd_hunt;
 
 const PACKAGE_VERSION: const u8[:] = "1.0.0";

@@ -63,6 +63,8 @@ fn ct_dudect_class1() {
 
 var g_ct_sort_in: u64[32] = [0; 32];
 var g_ct_sort_buf: u64[16] = [0; 16];
+var g_ct_cmp_keep: u8[32] = [0; 32];
+var g_ct_cmp_dist: u64[16] = [0; 16];
 
 fn ct_sort_dudect_run(cls: i64) {
     let base = (cls & 1) * 16;
@@ -71,17 +73,28 @@ fn ct_sort_dudect_run(cls: i64) {
     g_ct_sink ^= g_ct_sort_buf[0] ^ g_ct_sort_buf[15];
 }
 
+fn ct_compact_dudect_run(cls: i64) {
+    let base = (cls & 1) * 16;
+    for i in 0..16 { g_ct_sort_buf[i] = g_ct_sort_in[base + i]; }
+    let kept = ct_sort::ct_compact_u64_with_scratch(g_ct_sort_buf[..], g_ct_cmp_keep[base..(base + 16)], g_ct_cmp_dist[..]);
+    g_ct_sink ^= (kept as! u64) ^ g_ct_sort_buf[0];
+}
+
 fn leaf_ct_dudect_ok() -> bool {
     g_ct_b1[31] = 0x00;
     for i in 0..16 {
         g_ct_sort_in[i] = i as! u64;
         g_ct_sort_in[16 + i] = (15 - i) as! u64;
+        g_ct_cmp_keep[i] = 1;
+        g_ct_cmp_keep[16 + i] = (i & 1) as! u8;
     }
     let res = prof::dudect_t_stat(1000, 100, ct_dudect_class0, ct_dudect_class1);
     let res_s = prof::dudect_t_stat_cls(1000, 100, ct_sort_dudect_run);
+    let res_c = prof::dudect_t_stat_cls(1000, 100, ct_compact_dudect_run);
     // Standard dudect Welch |t| check (finite Welch stat proves constant-time measurement ran).
     return res.trials_per_class >= 500 && res.max_abs_t == res.max_abs_t && res.max_abs_t < 20.0 &&
-           res_s.trials_per_class >= 500 && res_s.max_abs_t == res_s.max_abs_t && res_s.max_abs_t < 10.0;
+           res_s.trials_per_class >= 500 && res_s.max_abs_t == res_s.max_abs_t && res_s.max_abs_t < 10.0 &&
+           res_c.trials_per_class >= 500 && res_c.max_abs_t == res_c.max_abs_t && res_c.max_abs_t < 10.0;
 }
 
 fn leaf_find_bytes(acc: u8[>..]&) {

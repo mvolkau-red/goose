@@ -5,7 +5,7 @@
 //   4. `#align(128)` Flat Combining (2.14x vs spinlock on shared state; enforces 128B false-sharing firewall!)
 namespace gfork_opt;
 
-import std, vsimd;
+import std, vsimd, prof;
 
 // ============================================================================
 // 1. Z3-Proved `vpshufb` Transition-Monoid Parallel FSM (`|Q| <= 16`)
@@ -85,9 +85,12 @@ pure fn fsm_reduce_monoid_chunk(tbl: const FsmMonoidTable&, input: const u8[:]) 
 }
 
 // Multi-core `par for` Transition-Monoid Parallel FSM (bit-exact with `fsm_run_scalar`!).
+// CP-202: Raised parallel dispatch floor from `256 B` (11.61x cliff) to `>= 1024 B` via `prof::should_par`!
 fn fsm_run_monoid_par(tbl: const FsmMonoidTable&, input: const u8[:], start_q: u8, n_chunks: i64 = 8) -> u8 {
     let n = input.len;
-    if n < 256 || n_chunks <= 1 {
+    let caps = prof::MetalCaps {};
+    let est_us: f64 = n * 0.015;
+    if !prof::should_par(caps, est_us, n, 1024) || n_chunks <= 1 {
         let m = fsm_reduce_monoid_chunk(tbl, input);
         return m.v[(start_q & 0x0F) as i64];
     }

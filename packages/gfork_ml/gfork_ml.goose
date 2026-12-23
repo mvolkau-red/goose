@@ -10,6 +10,7 @@ import ir_egraph;
 import kernels;
 import bake;
 import slot_ring;
+import continual;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";
 

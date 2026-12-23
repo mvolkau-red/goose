@@ -3,6 +3,6 @@
 // Zero C++ compiler edits, zero stdlib bloat, 100% pure Goose.
 namespace gfork_opt;
 
-import linalg, ad, qmc, gp, mobo, bandit, cascade, safety_ctrl, falsify, superopt_core, visual_vopr, silicon_algebra, cbf;
+import linalg, ad, qmc, gp, mobo, bandit, cascade, safety_ctrl, falsify, superopt_core, visual_vopr, silicon_algebra, cbf, vopr_multiverse;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";

@@ -270,19 +270,24 @@ fn int4_tmac_build_lut(x: const f32[:], n: i64, lut_out: f32[:]) -> bool {
 }
 
 // Multiplication-free inner loop T-MAC `int4` GEMV using precomputed `lut[n * 16]`.
+// CP-202: Explicit BCE bounds proofs so `checkfree` compiles cleanly with 0 kept bounds checks!
 checkfree fn int4_tmac_gemv_lut(packed_w: const u8[:], w_scales: const f32[:],
                                      lut: const f32[:], rows: i64, n: i64, out: f32[:]) -> bool {
-    if rows <= 0 || n <= 0 || (n & 1) != 0 || out.len < rows { return false; }
+    if rows <= 0 || n <= 0 || n > 16777216 || (n & 1) != 0 || out.len < rows { return false; }
     let half = n / 2;
-    if rows > packed_w.len / half || w_scales.len < rows || n > lut.len / 16 { return false; }
+    if half <= 0 || rows > packed_w.len / half || w_scales.len < rows || n > lut.len / 16 { return false; }
     for r in 0..rows {
         let r0 = r * half;
+        if r0 < 0 || r0 + half > packed_w.len { return false; }
         var acc: f32 = 0.0;
         for g in 0..half {
-            let pk = packed_w[r0 + g];
+            let pidx = r0 + g;
+            if pidx < 0 || pidx >= packed_w.len { return false; }
+            let pk = packed_w[pidx];
             let lo = (pk & 0x0F) as i64;
             let hi = ((pk >> 4) & 0x0F) as i64;
-            let b0 = (g * 2) * 16;
+            let b0 = g * 32;
+            if b0 < 0 || b0 + 32 > lut.len { return false; }
             acc += lut[b0 + lo] + lut[b0 + 16 + hi];
         }
         out[r] = acc * w_scales[r];

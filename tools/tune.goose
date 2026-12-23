@@ -513,6 +513,13 @@ fn main() {
     var rff = gfork_opt::RffSurrogate {};
     gfork_opt::rff_init(rff, 4, 32, 0.75, 0.05, 4801);
     var tabu = gfork_opt::TabuSet {};
+    // CP-202 Law 4: Pre-seed `TabuSet` with silicon-falsified `perf_lesson1:-:` tombstones!
+    gfork_opt::tabu_put(tabu, "perf_lesson1:-:zen2:pext");
+    gfork_opt::tabu_put(tabu, "perf_lesson1:-:amd:jcc_align");
+    gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:swar_format");
+    gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:dram_materialized_fastlanes");
+    gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:lockstep_branchy_amac");
+    gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:block_savi_ar1");
     var savi = gfork_opt::savi_init(0.05);
 
     // Optional F-1 rewrite-mode structural feature vector from `--target` source (7-language alpha-invariant)!

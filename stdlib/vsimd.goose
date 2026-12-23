@@ -1052,6 +1052,11 @@ inline fn classify_ascii64_in(s: const u8[:], off: i64, lo32: u8x32, hi32: u8x32
     return mask;
 }
 
+// CP-202 Law 2: Always prefer `COMPACT_LUT_8` + `permd` when `pext_cyc > 10.0` (AMD Zen 1/2 106.7-cyc cliff!).
+pure fn use_compact_lut8(pext_cyc: f64) -> bool {
+    return !is_finite(pext_cyc) || pext_cyc > 10.0;
+}
+
 simd fn classify_ascii64(s: const u8[:], off: i64, lo32: u8x32, hi32: u8x32, mask_bit: u8) -> u64 {
     return classify_ascii64_in(s, off, lo32, hi32, mask_bit);
 }

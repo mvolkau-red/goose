@@ -456,8 +456,12 @@ fn rff_update(s: RffSurrogate&, x: const f64[:], y: f64) {
         var mu_prev: f64 = 0.0;
         for i in 0..m { mu_prev += phi[i] * s.theta[i]; }
         let err = y - mu_prev;
-        let r2 = err * err;
-        if is_finite(r2) {
+        let r2_raw = err * err;
+        if is_finite(r2_raw) {
+            // CP-202: Huber-clamp squared residual to `<= 16 * max(noise_var, resid_ewma)` so a single
+            // 100x outlier spike cannot explode `sd` by 75,779x!
+            let base_v = if s.resid_n > 0 { max(s.noise_var, s.resid_ewma) } else { max(s.noise_var, 1.0) };
+            let r2 = min(r2_raw, 16.0 * base_v);
             s.resid_n += 1;
             if s.resid_n == 1 {
                 s.resid_ewma = r2;

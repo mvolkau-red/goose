@@ -752,6 +752,54 @@ fn mem_promote_perf_lesson(st: MemStore&, tenant_id: u32, predicate: const u8[:]
     return nid, ok;
 }
 
+// `CP-202` Law 4: Falsified Optimization Tombstones (`perf_lesson1:-:<tag>` under `MEM_FLAG_PERF_LESSON`)
+// Persists silicon-falsified techniques so `tune.goose`, `sympathy.goose`, & `gmem wake` never repeat them!
+const DEFAULT_PERF_TOMBSTONES: (const u8[:])[6] = [
+    "zen2:pext",
+    "amd:jcc_align",
+    "any:swar_format",
+    "any:dram_materialized_fastlanes",
+    "any:lockstep_branchy_amac",
+    "any:block_savi_ar1",
+];
+
+fn mem_record_perf_tombstone(st: MemStore&, tenant_id: u32, tag: const u8[:], reason: const u8[:],
+                             now_ms: u64) -> u32, bool {
+    if tag.len == 0 || tag.len > 128 { return 0, false; }
+    var title: u8[>..] = [];
+    format(title, "perf_lesson1:-:", tag);
+    var h: u8[32] = [0; 32];
+    blake3::hash_into(title[..], h);
+    let ast_h = binary::u64le(h[..], 0);
+    return mem_put_node(st, tenant_id, TrustTier.VerifierProved,
+                        MEM_FLAG_PERF_LESSON | MEM_FLAG_ESSENTIAL,
+                        title[..], reason, reason, ast_h, 0, now_ms, false);
+}
+
+fn mem_is_perf_tombstoned(st: const MemStore&, tenant_id: u32, tag: const u8[:]) -> bool {
+    if tag.len == 0 { return false; }
+    for dt in DEFAULT_PERF_TOMBSTONES {
+        if dt == tag { return true; }
+    }
+    var want: u8[>..] = [];
+    format(want, "perf_lesson1:-:", tag);
+    var h: u8[32] = [0; 32];
+    blake3::hash_into(want[..], h);
+    let want_h = binary::u64le(h[..], 0);
+    for i in 0..st.spans.len {
+        let sp = st.spans[i];
+        if st.chunk_live[i] == 0 || st.chunk_tenants[i] != tenant_id { continue; }
+        if (sp.flags & MEM_FLAG_PERF_LESSON) == 0 || sp.trust < 3 { continue; }
+        if st.provs[i].ast_hash != want_h { continue; }
+        let o0 = st.l0_offs[i] as i64;
+        let ln = st.l0_lens[i] as i64;
+        if o0 >= 0 && ln == want.len && o0 + ln <= st.l0_text.len && st.l0_text[o0..(o0 + ln)] == want[..] {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- Isolated Per-Agent Mutable Scratchpad (`kv_open_mem` + TTL + `AtomicSnap` rollback) ----
 root struct MemScratchpad {
     agent_id:    u64 = 0,
