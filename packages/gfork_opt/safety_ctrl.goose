@@ -375,7 +375,7 @@ fn safety_ctrl_effective_workers(c: const SafetyCtrl<RuntimeKnobs>&, hw_threads:
     return hw;
 }
 
-fn safety_ctrl_par_map<T, F>(c: const SafetyCtrl<RuntimeKnobs>&, n: i64, out: T[:]) -> i64 {
+fn safety_ctrl_par_map<T, F>(c: const SafetyCtrl<RuntimeKnobs>&, n: i64, out: distinct T[:]) -> i64 {
     if n <= 0 || out.len <= 0 { return 0; }
     let nw = min(min(n, out.len), safety_ctrl_effective_workers(c, hardware_threads()));
     if nw <= 1 {

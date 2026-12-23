@@ -397,6 +397,7 @@ module.exports = grammar({
     ),
 
     extern_member: $ => seq(
+      optional('pure'),
       'fn',
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),
@@ -421,6 +422,7 @@ module.exports = grammar({
       'recursive',
       'coro',
       seq('deprecated', optional($.string_literal)),
+      'pure',
       seq('export', optional($.string_literal)),
       seq('extern', optional($.string_literal)),
     ),
@@ -442,14 +444,14 @@ module.exports = grammar({
         seq('.', $.destr_struct),
         $.destr_slice,
       ),
-      optional(seq(':', field('type', $._type))),
+      optional(seq(':', optional('distinct'), field('type', $._type))),
       optional(seq('=', field('default', $._expression))),
     ),
 
     // Globals and locals; `.=` binds a reference.
     variable_declaration: $ => seq(
       optional(seq('reusable', optional(seq('[', ']')))),
-      choice('let', 'var', 'const'),
+      choice('let', seq(optional(alias($.identifier, 'reduce')), 'var'), 'const'),
       choice(
         seq(
           field('name', $._qualified_name),
@@ -1268,7 +1270,9 @@ module.exports = grammar({
     ),
 
     for_expression: $ => seq(
-      $._for_kw,
+      optional(alias($.identifier, 'par')),
+      optional('simd'),
+      'for',
       optional('&'),
       $._for_binder,
       optional(seq(':', field('type', $._type_no_index))),

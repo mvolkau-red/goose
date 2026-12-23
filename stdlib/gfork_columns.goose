@@ -2146,7 +2146,7 @@ pure fn hash_i64(k: i64) -> u64 {
 
 fn par_probe_words_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
                        l_ncols: i64, l_col: i64, heads: const i32[:], r_keys: const i64[:],
-                       r_next: const i32[:], mask: u64, nwords: i64, hit_words: u64[:]) {
+                       r_next: const i32[:], mask: u64, nwords: i64, hit_words: distinct u64[:]) {
     par for wid in 0..nwords {
         let rg_i = wid >> 5;
         hit_words[wid] = probe_word64_i64(l_i64s, vwords, l_chunks[rg_i * l_ncols + l_col],
@@ -2265,7 +2265,7 @@ pure fn probe_8rows_amac_i64(l_i64s: const i64[:], vwords: const u64[:], c: cons
 // Stage 43D (`CP-210b`): 8-lane AMAC parallel probe over compact `i32` heads/links (`-50%` RAM)!
 fn par_probe_rows_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
                       l_ncols: i64, l_col: i64, heads: const i32[:], r_keys: const i64[:],
-                      r_next: const i32[:], mask: u64, nblks: i64, hits8: JoinHits8[:]) {
+                      r_next: const i32[:], mask: u64, nblks: i64, hits8: distinct JoinHits8[:]) {
     par for blk in 0..nblks {
         let row0 = blk << 3;
         let rg_i = row0 >> 11;

@@ -1,6 +1,4 @@
-// error: a par for body may call only what has no effect, and it calls print, which has effects of its own
-// The order of the lines would depend on the schedule.
+// error: print prints: the iterations of a par for have no effect but their writes
 fn main() {
-    var xs: i64[>..] = [1, 2, 3, 4];
-    par for i in xs.len { print(xs[i]); }
+    par for i in 4 { print(i); }
 }

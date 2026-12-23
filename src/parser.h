@@ -121,7 +121,7 @@ struct Parser {
     Parser(Ast &_ast, string_view filename, const string &source, int _fileidx,
            const vector<CachedToken> *_ctoks = nullptr,
            const vector<string> *_csvals = nullptr)
-        : ast(_ast), lex(filename, source.c_str(), _fileidx, source.c_str() + source.size(), _ctoks, _csvals),
+        : ast(_ast), lex(filename, source, _fileidx, _ctoks, _csvals),
           fileidx(_fileidx) {}
 
     [[noreturn]] void Error(const string &msg) { lex.Error(msg); }
@@ -171,7 +171,7 @@ struct Parser {
             case T_DEFER: case T_RETURN: case T_BREAK: case T_CONTINUE:
                 return !declaration;
             default:
-                return AtFnModifier();
+                return AtFnModifier() || AtPar() || AtReduce();
         }
     }
 
@@ -600,6 +600,20 @@ struct Parser {
         return body;
     }
 
+    // `distinct` before a parameter's type (§7.1): a keyword only where a
+    // type follows it, as `linear` is.
+    bool AtDistinct() {
+        if (lex.tok != T_IDENT || lex.attr != "distinct") return false;
+        auto next = lex.PeekTok();
+        return next == T_IDENT || next == T_CONST || next == T_COLONCOLON || IsPrimTypeToken(next);
+    }
+
+    // `par` before `for` or `simd for` (§11.3), a statement start.
+    bool AtPar() {
+        return lex.tok == T_IDENT && lex.attr == "par" &&
+               (lex.PeekTok() == T_FOR || lex.PeekTok() == T_SIMD);
+    }
+
     // `checkfree` likewise, before the rest of a declaration's modifiers
     // (`inline` among them, which is a name to the lexer).
     bool AtCheckfree() {
@@ -658,7 +672,7 @@ struct Parser {
     }
 
     bool AtFnModifier() {
-        return AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtPure() || AtCoro();
+        return AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtCoro() || AtPure();
     }
     // Whether the code being parsed is in the body of a `coro fn`, where
     // `yield` begins a yield and is a name nowhere else. A function nested
@@ -686,6 +700,14 @@ struct Parser {
         auto next = lex.PeekTok();
         return next == T_IDENT || next == T_CONST || next == T_COLONCOLON ||
                next == T_LPAREN || IsPrimTypeToken(next);
+    }
+
+    // `reduce` is a keyword only directly before `var` (or before `let` or
+    // `const`, which ParseVarDecl then rejects): a name everywhere else.
+    bool AtReduce() {
+        if (lex.tok != T_IDENT || lex.attr != "reduce") return false;
+        auto next = lex.PeekTok();
+        return next == T_VAR || next == T_LET || next == T_CONST;
     }
 
     void Expect(TType t, const char *context) {
@@ -1114,6 +1136,7 @@ struct Parser {
             return;
         }
         if (AtFnModifier()) goto fndecl;
+        if (AtReduce()) ParseVarDecl(true);   // Rejected there: a global is never a reduction.
         switch (lex.tok) {
             case T_STRUCT: ParseStructDecl(false, false, false, std::move(notes), notedoc); return;
             case T_ENUM:   ParseEnumDecl(std::move(notes), notedoc);   return;
@@ -1230,8 +1253,6 @@ struct Parser {
                     if (!top_block) top_block = New<Block>(line);
                     if (lex.tok == T_DEFER) {
                         top_block->stmts.push_back(ParseDefer());
-                    } else if (lex.tok == T_IDENT && AtParFor()) {
-                        ParseParFor(top_block);
                     } else {
                         ParseExprStatement(top_block, false);
                     }
@@ -2336,8 +2357,12 @@ struct Parser {
             // `extern` of its own, say): past it, or the error repeats.
             if (lex.attr.data() == memberp) NextSkipping();
         }
-        // Unless the skip of a lost member consumed the block's `}`.
-        if (lex.DepthBefore() > depth) Expect(T_RCURLY, "extern block");
+        // The completed members already stand in the namespace. Keep them
+        // through a missing closing brace or a lexer error just past it.
+        if (lex.DepthBefore() > depth)
+            ParseMembers(broken, depth, startp, [&](Ast::DeclMark &) {
+                Expect(T_RCURLY, "extern block");
+            });
     }
 
     FnDecl *ParseFnDecl(bool nested, const ExternPrefix *pre = nullptr,
@@ -2450,6 +2475,12 @@ struct Parser {
             sf->iscoro = true;
             lex.Next();
         }
+        // Contextual: `pure` is accepted before `fn` (both `pure fn` / `pure extern fn` and `extern pure fn`).
+        if (lex.tok == T_IDENT && lex.attr == "pure" && lex.PeekTok() == T_FN) {
+            if (sf->ispure) Error("pure repeated in a function declaration");
+            sf->ispure = true;
+            lex.Next();
+        }
         if (lex.tok == T_THREADFN) {
             if (sf->isinline) Error("thread_fn cannot be inline");
             sf->isthread = true;
@@ -2515,6 +2546,8 @@ struct Parser {
                     } else if (rp->kind == RP_STRUCT && !rp->type_name.empty()) {
                         p.pat = rp;
                         if (IsNext(T_COLON)) {
+                            p.isdistinct = AtDistinct();
+                            if (p.isdistinct) lex.Next();
                             p.type = ParseType();
                         } else {
                             auto nt = NewUnresolvedType(rp->type_name, rp->line);
@@ -2524,6 +2557,8 @@ struct Parser {
                     } else if (rp->kind == RP_NEWTYP) {
                         p.pat = rp;
                         if (IsNext(T_COLON)) {
+                            p.isdistinct = AtDistinct();
+                            if (p.isdistinct) lex.Next();
                             p.type = ParseType();
                         } else {
                             auto nt = NewUnresolvedType(rp->name, rp->line);
@@ -2532,7 +2567,11 @@ struct Parser {
                         }
                     } else {
                         p.pat = rp;
-                        if (IsNext(T_COLON)) p.type = ParseType();
+                        if (IsNext(T_COLON)) {
+                            p.isdistinct = AtDistinct();
+                            if (p.isdistinct) lex.Next();
+                            p.type = ParseType();
+                        }
                     }
                 } else {
                     p.name = ExpectIdent("parameter list");
@@ -2542,6 +2581,8 @@ struct Parser {
                     for (auto &prev : sf->params)
                         if (prev.name == p.name) Error(cat("duplicate parameter name: ", p.name));
                     if (IsNext(T_COLON)) {
+                        p.isdistinct = AtDistinct();
+                        if (p.isdistinct) lex.Next();
                         p.type = ParseType();
                     }
                 }
@@ -2613,7 +2654,8 @@ struct Parser {
             parse_clauses();
             if (sf->isextern && sf->ispure)
                 for (auto &p : sf->params)
-                    if (p.type && p.type->kind == TY_REF)
+                    if (p.type && p.type->kind == TY_REF && !p.type->cq &&
+                        !(p.type->ref && p.type->ref->sub && p.type->ref->sub->cq))
                         Error(cat("a pure extern fn takes no reference parameter: ", p.name,
                                   " could be written by C"));
             if (sf->isextern) {
@@ -2812,13 +2854,21 @@ struct Parser {
                 reusable = RU_SLICES;
             }
         }
+        auto isreduce = AtReduce();
+        if (isreduce) lex.Next();
         bool isvar, isconst = false;
         if (IsNext(T_VAR)) isvar = true;
         else if (IsNext(T_LET)) isvar = false;
         else if (IsNext(T_CONST)) { isvar = false; isconst = true; }
         else { Error("let, var or const expected"); }
+        if (isreduce && !isvar)
+            Error("reduce marks a var, which the iterations of a par for or simd for accumulate "
+                  "(§11.3): a let or const is never written");
+        if (isreduce && isglobal)
+            Error("reduce marks a function's local var (§11.3): a global is never a reduction");
         auto vd = New<VarDecl>(line, isvar);
         vd->isconst = isconst;
+        vd->isreduce = isreduce;
         vd->reusable = reusable;
         vd->isglobal = isglobal;
         vd->doc = doc;
@@ -3236,6 +3286,24 @@ struct Parser {
     Node *ParseExpr() {
         auto line = CurLine();
         if (AtYield()) return ParseYield();
+        // `par for`, `simd for`, `par simd for` (§11.3); `par` is a name
+        // anywhere else.
+        auto par = 0;
+        if (lex.tok == T_IDENT && lex.attr == "par" &&
+            (lex.PeekTok() == T_FOR || lex.PeekTok() == T_SIMD)) {
+            lex.Next();
+            par |= PF_PAR;
+        }
+        if (lex.tok == T_SIMD && (par || lex.PeekTok() == T_FOR)) {
+            lex.Next();
+            par |= PF_SIMD;
+            if (lex.tok != T_FOR) Error("simd before a loop starts a `simd for`: for expected");
+        }
+        if (par) {
+            auto e = ParseFor(par);
+            if (stmt_level) stmt_ended = true;
+            return e;
+        }
         switch (lex.tok) {
             case T_IF: {
                 auto e = ParseIf();
@@ -3283,22 +3351,6 @@ struct Parser {
                 if (stmt_level) stmt_ended = true;
                 return e;
             }
-            case T_SIMD:
-                if (lex.PeekTok() == T_FOR) {
-                    lex.Next();
-                    auto f = (ForLoop *)ParseFor();
-                    f->simd = true;
-                    if (stmt_level) stmt_ended = true;
-                    return f;
-                }
-                return ParseBinary(1);
-            case T_IDENT:
-                if (AtParFor()) {
-                    auto e = ParseParForExpr();
-                    if (stmt_level) stmt_ended = true;
-                    return e;
-                }
-                return ParseBinary(1);
             case T_GUARD:
                 Error("guard is a statement: it guards the rest of the block it is in");
             case T_DEFER:
@@ -3359,35 +3411,7 @@ struct Parser {
         return Finish(New<IfExpr>(line, cond, thenb, elseb));
     }
 
-    bool AtParFor() const {
-        if (lex.tok != T_IDENT || lex.attr != "par") return false;
-        auto t1 = lex.PeekTok();
-        if (t1 == T_FOR) return true;
-        if (t1 != T_SIMD) return false;
-        auto copy = lex;
-        try { copy.Next(); copy.Next(); } catch (CompileError &) { return false; }
-        return copy.tok == T_FOR;
-    }
-
-    ReduceOp ParseReduceClause() {
-        if (lex.tok != T_IDENT || lex.attr != "reduce" || lex.PeekTok() != T_LPAREN)
-            return RED_NONE;
-        lex.Next();
-        Expect(T_LPAREN, "reduce clause");
-        ReduceOp op = RED_NONE;
-        if (IsNext(T_PLUS)) op = RED_ADD;
-        else if (IsNext(T_MUL)) op = RED_MUL;
-        else if (IsNext(T_BITAND)) op = RED_AND;
-        else if (IsNext(T_BITOR)) op = RED_OR;
-        else if (IsNext(T_XOR)) op = RED_XOR;
-        else if (lex.tok == T_IDENT && lex.attr == "min") { lex.Next(); op = RED_MIN; }
-        else if (lex.tok == T_IDENT && lex.attr == "max") { lex.Next(); op = RED_MAX; }
-        else Error("expected reduction operator (+, *, &, |, ^, min, or max) in reduce(...)");
-        Expect(T_RPAREN, "reduce clause");
-        return op;
-    }
-
-    Node *ParseFor(SFunction *chunk = nullptr) {
+    Node *ParseFor(int par = 0) {
         auto line = CurLine();
         lex.Next();
         if (lex.tok == T_BITAND) Role(R_UNARY);
@@ -3425,14 +3449,6 @@ struct Parser {
             iter = ParseExpr();
             if (IsNext(T_DOTDOT)) iter = Finish(New<RangeExpr>(line, iter, ParseExpr()));
         }
-        auto red = ParseReduceClause();
-        // The body of a `par for` is the body of its chunk function.
-        struct FnScope {
-            Parser &p;
-            SFunction *saved;
-            FnScope(Parser &_p, SFunction *sf) : p(_p), saved(_p.curfn) { if (sf) p.curfn = sf; }
-            ~FnScope() { p.curfn = saved; }
-        } fs(*this, chunk);
         auto f = New<ForLoop>(line, loop_byref, var, idxvar, iter, ParseLoopBody("for body"));
         f->pat = fpat;
         if (fpat && f->body) {
@@ -3446,120 +3462,8 @@ struct Parser {
         }
         f->vartype = vartype;
         f->idxtype = idxtype;
-        f->reduce = red;
+        f->par = par;
         return Finish(f);
-    }
-
-    // `par [simd] for i in lo..hi [reduce(op)] { body }`, `par for i in n { body }`
-    // and `par for &x, i in arr { body }` (docs/design/child_threads.md): the
-    // iterations run as chunks on the thread pool. Written out here as a nested
-    // function over one chunk [__lo, __hi) of the range and a call of it, which the
-    // checker, optimizer and code generator treat as any other nested function and
-    // call, but for the call's launch (CodeGen::EmitParCall) and what the body may
-    // touch (ParCheck). `par` is a keyword only before `for` or `simd for`.
-    void BuildParFor(SFunction *&out_sf, Call *&out_call, bool &has_reduce) {
-        auto line = CurLine();
-        lex.Next();  // consume `par`
-        auto issimd = IsNext(T_SIMD);
-        auto sf = new SFunction();
-        ast.functions.push_back(sf);
-        sf->line = line;
-        sf->isnested = true;
-        sf->ispar = true;
-        sf->outer = curfn;
-        sf->checkfree = curfn && curfn->checkfree;
-        sf->name = ast.Intern(cat("__par_", ++npars));
-        sf->ns = curns;
-        sf->qname = ast.QualifiedName(sf->ns, sf->name);
-        auto f = (ForLoop *)ParseFor(sf);
-        auto lo = ast.Intern("__lo"), hi = ast.Intern("__hi");
-        for (auto n : { lo, hi }) {
-            Param p;
-            p.name = n;
-            p.line = line;
-            p.type = ast.inttypes[IS_I64];
-            sf->params.push_back(p);
-        }
-        auto id = [&](string_view n) { return New<Ident>(line, n, curns); };
-        Node *from, *to;
-        Block *body = f->body;
-        ForLoop *inner;
-        if (f->byref) {
-            auto arr = Is<Ident>(f->iter);
-            if (!arr) Error("par for &x walks a named array: `par for &x, i in name { ... }`");
-            if (f->idxtype || f->vartype)
-                Error("par for does not take typed bindings: they are i64, as the range is");
-            from = New<IntLit>(line, 0);
-            to = New<Dot>(line, id(arr->name), "len");
-            // The slice of this chunk, whose elements are the ones this chunk owns; the
-            // index the body names is the element's in the whole array.
-            auto sl = New<SliceExpr>(line, id(arr->name));
-            sl->lo = id(lo);
-            sl->hi = id(hi);
-            auto j = ast.Intern("__j");
-            if (!f->idxvar.empty()) {
-                auto vd = New<VarDecl>(line, false);
-                vd->names.push_back(f->idxvar);
-                vd->ns = curns;
-                vd->inits.push_back(New<Binary>(line, T_PLUS, id(lo), id(j)));
-                body->stmts.insert(body->stmts.begin(), vd);
-            }
-            inner = New<ForLoop>(line, true, f->var, j, sl, body);
-        } else {
-            if (!f->idxvar.empty()) Error("par for takes no index binding: the range is the index");
-            if (auto r = Is<RangeExpr>(f->iter)) {
-                from = r->lo;
-                to = r->hi;
-            } else {
-                from = New<IntLit>(line, 0);
-                to = f->iter;
-            }
-            inner = New<ForLoop>(line, false, f->var, string_view {},
-                                 New<RangeExpr>(line, id(lo), id(hi)), body);
-            inner->vartype = f->vartype;
-        }
-        inner->simd = issimd;
-        inner->reduce = f->reduce;
-        sf->parreduce = f->reduce;
-        auto fb = New<Block>(line);
-        if (f->reduce != RED_NONE) fb->tail = inner;
-        else fb->stmts.push_back(inner);
-        sf->body = Finish(fb);
-        sf->end = PrevEnd();
-        auto call = New<Call>(line, id(sf->name));
-        call->args = { from, to };
-        out_sf = sf;
-        out_call = Finish(call);
-        has_reduce = f->reduce != RED_NONE;
-    }
-
-    void ParseParFor(Block *b) {
-        auto line = CurLine();
-        SFunction *sf = nullptr;
-        Call *call = nullptr;
-        bool has_reduce = false;
-        BuildParFor(sf, call, has_reduce);
-        b->stmts.push_back(Finish(New<FnDecl>(line, sf)));
-        if (has_reduce) {
-            if (lex.tok == T_SEMI) { lex.Next(); b->stmts.push_back(call); }
-            else b->tail = call;
-        } else {
-            b->stmts.push_back(call);
-        }
-    }
-
-    Node *ParseParForExpr() {
-        auto line = CurLine();
-        SFunction *sf = nullptr;
-        Call *call = nullptr;
-        bool has_reduce = false;
-        BuildParFor(sf, call, has_reduce);
-        auto blk = New<Block>(line);
-        blk->stmts.push_back(Finish(New<FnDecl>(line, sf)));
-        if (has_reduce) blk->tail = call;
-        else blk->stmts.push_back(call);
-        blk->end = PrevEnd();
-        return Finish(blk);
     }
 
     Node *ParseMatch() {
@@ -5281,6 +5185,12 @@ struct Parser {
     bool ParseStatement(Block *b) {
         if (AtFnModifier())
             goto nestedfndecl;
+        if (AtReduce()) {
+            auto vd = ParseVarDecl(false);
+            Expect(T_SEMI, "variable declaration");
+            b->stmts.push_back(vd);
+            return true;
+        }
         switch (lex.tok) {
             case T_HASH:
                 if (lex.PeekTok() == T_FOR) {
@@ -5321,11 +5231,8 @@ struct Parser {
                 return true;
             }
             case T_SIMD:
-                // `simd for`: a loop of the body whose iterations are independent (par.h).
-                if (lex.PeekTok() == T_FOR) {
-                    return ParseExprStatement(b, true);
-                }
-                goto nestedfndecl;
+                if (lex.PeekTok() == T_FOR) break;   // A `simd for` loop (§11.3).
+                [[fallthrough]];
             case T_RECURSIVE: case T_FN: case T_THREADFN: case T_EXTERN: case T_EXPORT:
             nestedfndecl:
                 b->stmts.push_back(ParseFnDecl(true));
@@ -5333,13 +5240,6 @@ struct Parser {
             case T_GUARD:
                 ParseGuard(b);
                 return false;
-            case T_IDENT:
-                if (AtParFor()) {
-                    ParseParFor(b);
-                    return b->tail == nullptr;
-                }
-                break;
-
             case T_DEFER:
                 b->stmts.push_back(ParseDefer());
                 return true;

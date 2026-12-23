@@ -40,7 +40,6 @@ void ResetTypeCheckState(Ast &ast) {
     ast.fnspecs.clear();
     ast.exemplarspecs.clear();
     ast.fvenvs.clear();
-    ast.parwrites.clear();
     ast.gpu_reqs.clear();
     ast.proved_monoids.clear();
     ast.proved_assoc.clear();

@@ -368,6 +368,15 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         for (size_t li = 0; li < livespecs.size(); li++)
             scan_vo(scan_vo, livespecs[li]->body);
     }
+    // A by-value sequence binder copies the element even if the body never
+    // names it. For an outlined loop the binder belongs to the chunk.
+    auto copieslarge = [&](ForLoop *fl) {
+        return fl->vdef->copybind && IsLargeFixed(fl->vdef->type);
+    };
+    for (auto &pl : parloops) {
+        if (live_seen.insert(pl.spec).second) livespecs.push_back(pl.spec);
+        sinfo[pl.spec].needssp = copieslarge(pl.loop);
+    }
     // Names: suffix whenever the goose name maps to more than one live
     // spec (overloads or multiple specializations).
     map<string_view, int> namecount;
@@ -378,9 +387,9 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         if (namecount[sp->sf->qname] > 1) Append(base, "_", sp->id);
         si.cname = Unique(base);
         si.hasrf = !sp->needs.empty();
-        // An export's C signature is the host's, and main has no caller.
+        // An export's C signature is the host's, a par body is forked by the pool, and main has no caller.
         si.located = ast.StdlibFile(sp->sf->line.fileidx) && !sp->sf->isexport &&
-                     sp->sf != ast.MainFunction();
+                     !IsParBody(sp) && sp->sf != ast.MainFunction();
         for (size_t i = 0; i < sp->rets.size(); i++)
             if (si.cret < 0 && IsFix(sp->rets[i]) && !PtrAbi(sp->rets[i]) &&
                 !NeedsResultLocation(sp->rets[i]) &&
@@ -481,6 +490,19 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
             if (!n) return;
             note_file(n->line);
             if (n->exprtype) note_type(n->exprtype);
+            // A par for body is a specialization of its own (EmitParBody),
+            // reached by an edge: what it captures, this body passes it.
+            // Its range is this body's.
+            if (auto fl = Is<ForLoop>(n)) {
+                if (fl->parspec) {
+                    pair<FnSpec *, const Call *> e { fl->parspec, nullptr };
+                    if (fl->parspec != sp && sinfo.count(fl->parspec) && seencalls.insert(e).second)
+                        sc.calls.push_back(e);
+                    self(self, fl->iter);
+                    return;
+                }
+                sc.needssp |= copieslarge(fl);
+            }
             if (has_globals) {
                 NodeNamedArrays(n, namedtypes, [&](VarDef *a, bool length) {
                     if (length) sc.globals.insert(a);
@@ -494,12 +516,16 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                     (IsBytesT(v->type) || HoldsFatRef(v->type)))
                     sc.globals.insert(v);
             }
-            auto parcap = sp->sf->ispar && Is<Ident>(n) && ((Ident *)n)->vdef &&
-                          ((Ident *)n)->vdef->ownerspec != sp;
-            if (!parcap && n->exprtype && n->exprtype->kind != TY_VOID &&
-                n->exprtype->kind != TY_FN && n->exprtype->kind != TY_GENERIC &&
-                NeedsStack(n->exprtype))
+            // A par for body may not grow, copy or construct a variable-size
+            // value of the enclosing function's (§11.3): naming one, or a
+            // field of one, only addresses it, through the pointer and stack
+            // it arrives as.
+            if (n->exprtype && n->exprtype->kind != TY_VOID && n->exprtype->kind != TY_FN &&
+                n->exprtype->kind != TY_GENERIC && NeedsStack(n->exprtype) &&
+                !(IsParBody(sp) && (Is<Ident>(n) || Is<Dot>(n))))
                 sc.needssp = true;
+            // A declared variable is held on a data stack (BindLocal) even
+            // when no expression names it.
             if (auto vd = Is<VarDecl>(n)) {
                 for (auto d : vd->defs) {
                     if (d) note_type(d->type);
@@ -612,7 +638,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         auto &sc = scans[i];
         si.freevars = std::move(sc.freevars);
         si.globals = std::move(sc.globals);
-        si.needssp = sc.needssp;
+        si.needssp = si.needssp || sc.needssp;
         si.readsalltops = sc.readsalltops;
         callees[sp] = std::move(sc.calls);
         prewarm_items[i] = { std::move(sc.files), std::move(sc.types), std::move(sc.strs),
@@ -904,7 +930,7 @@ GOOSE_IMPL bool CodeGen::InConsOf(const string &stk) {
 // construction at its top.
 GOOSE_IMPL string CodeGen::Top(const string &stk) {
     if (!markers || (!CacheableStk(stk) && !InConsOf(stk))) return cat(stk, "->top");
-    return cat(TOPMARK, TopIdx(stk), "@@");
+    return cat(TOPMARK, TopIdx(stk), "\037");
 }
 
 // The same, at a point that grows or shrinks the stack -- which is what
@@ -1223,12 +1249,12 @@ GOOSE_IMPL string CodeGen::ExpandTopMarkers1(const string &b, TopCachePlan &plan
             if (m == string_view::npos) { line.append(rest.substr(p)); break; }
             line.append(rest.substr(p, m - p));
             auto ds = m + strlen(TOPMARK);
-            auto e = rest.find("@@", ds);
+            auto e = rest.find('\037', ds);
             assert(e != string_view::npos);
             auto k = atoi(string(rest.substr(ds, e - ds)).c_str());
             if (active[k].empty()) Append(line, toporder[k], "->top");
             else line.append(active[k]);
-            p = e + 2;
+            p = e + 1;
         }
         for (size_t j = 0; j < lenslots.size(); j++) {
             if (lenlocal[j].empty()) continue;
@@ -1451,7 +1477,9 @@ GOOSE_IMPL string CodeGen::VName(const VarDef *vd) {
     auto it = vnames.find(vd);
     if (it != vnames.end()) return it->second;
     auto git = gnames.find(vd);
-    assert(git != gnames.end());
+    if (git == gnames.end())
+        Fail(vd->line, cat("internal: no C name for ", vd->name, " in ",
+                           curspec ? string(curspec->sf->name) : string("the global initializers")));
     return git->second;
 }
 

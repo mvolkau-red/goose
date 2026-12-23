@@ -36,6 +36,8 @@ struct TuneEvalResult {
     rthroughput:     f64          = 0.0,
     verdict_pass:    bool         = false,
     gates_pass:      bool         = false,
+    simd_lowered:    i64          = 0,
+    simd_not_lowered: i64         = 0,
     diff_exact:      bool         = false,
     savi_wealth:     f64          = 1.0,
 }
@@ -211,7 +213,19 @@ fn check_target_gates(gbin: const u8[:], target: const u8[:], fn_sym: const u8[:
         };
         g_json_ok = json::finish(jr);
     }
-    ev.gates_pass = (rc_g == 0) && g_json_ok && g_schema_ok && g_verdict_ok;
+    // Fidelity 2c (Step 50A-Sync): upstream `goose check --simd-report` feeds `vec_missed_zero=true`!
+    var s_out: u8[>..] = [];
+    var s_err: u8[>..] = [];
+    let rc_s = run_cmd([gbin, "check", "--simd-report", target], s_out, s_err);
+    var s_low: i64 = 0;
+    var s_miss: i64 = 0;
+    each_split(s_err[..], '\n') { sln =>
+        if find_bytes(sln, ": simd for: lowered") >= 0 { s_low += 1; }
+        else if find_bytes(sln, ": simd for: not lowered") >= 0 { s_miss += 1; }
+    };
+    ev.simd_lowered = s_low;
+    ev.simd_not_lowered = s_miss;
+    ev.gates_pass = (rc_g == 0) && g_json_ok && g_schema_ok && g_verdict_ok && (rc_s == 0) && (s_miss == 0);
 }
 
 // Stage 48C (`CP-218`): 6-fault fail-closed self-test for `tools/tune.goose` 4-tier superopt funnel.

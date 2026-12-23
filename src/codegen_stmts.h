@@ -90,11 +90,6 @@ GOOSE_IMPL CodeGen::OpenedLoop CodeGen::OpenLoop(Block *bodyb, Node *cond,
     lp.si = (int)cscopes.size() - 1;
     cscopes[lp.si].brklbl = Lbl();
     cscopes[lp.si].cntlbl = Lbl();
-    if (nextredop != RED_NONE) {
-        cscopes[lp.si].redacc = std::exchange(nextredacc, "");
-        cscopes[lp.si].redop = std::exchange(nextredop, RED_NONE);
-        cscopes[lp.si].redtype = std::exchange(nextredtype, nullptr);
-    }
     EnterDst(lp.si, d);
     lp.loopid = MarkLoopBegin();
     return lp;
@@ -401,6 +396,10 @@ GOOSE_IMPL string CodeGen::DivisorKey(Node *n, const VarDef **root, bool *path) 
         if (!isint(vd->type) && (vd->type->kind != TY_STRUCT || !IsFix(vd->type))) return "";
         if (root) *root = vd;
         if (path) *path = false;
+        // A named constant such as ~3 has a different value at each
+        // unsigned width, even where both divisions use a 32-bit magic.
+        if ((vd->constlit || vd->unsized) && isint(id->exprtype))
+            return cat("v", (uintptr_t)vd, " ", IntStorageName(id->exprtype->intstorage));
         return cat("v", (uintptr_t)vd);
     }
     if (auto d = Is<Dot>(n)) {
@@ -491,7 +490,7 @@ GOOSE_IMPL const set<const VarDef *> &CodeGen::RefdLocals() {
         if (auto me = Is<MatchExpr>(n); me && !me->lowered)
             for (auto &arm : me->arms) if (arm.pat.byref) mark(me->scrutinee);
         if (auto c = Is<Call>(n)) {
-            if (!c->fmtspecs.empty()) for (auto a : c->args) all(a);
+            if (!c->fmtspecs.empty()) for (auto a : c->ArgNodes()) all(a);
             for (size_t i = 0; i < c->fvparams.size() && i < c->args.size(); i++) {
                 auto pt = c->fvparams[i]->type;
                 if (pt && (pt->kind == TY_REF || pt->kind == TY_SLICE)) mark(c->args[i]);
@@ -653,6 +652,7 @@ GOOSE_IMPL bool CodeGen::Dupable(Node *n) {
 // them one at a time. The caller has checked that the iteration count is
 // fixed at entry.
 GOOSE_IMPL int CodeGen::BlockSize(ForLoop *f) {
+    if (f->par) return 0;   // One plain for, which the pragma precedes (SimdHead).
     if (!f->stripk && !f->sumred && !f->monoid_fn) return 0;
     if (!DupLocal(f->vdef) || !DupLocal(f->idxdef) || !Dupable(f->body)) return 0;
     if (f->stripk) return f->stripk;
@@ -681,72 +681,10 @@ GOOSE_IMPL string CodeGen::AtLeastLeft(TypeExpr *ct, const string &hi, const str
 
 // One copy of a loop's body, from its statement `first` on, in the C loop the
 // caller opened, ending where a continue in it lands.
-GOOSE_IMPL string CodeGen::ReduceIdentity(ReduceOp op, TypeExpr *t) {
-    auto ct = CT(t);
-    auto st = t->intstorage;
-    switch (op) {
-        case RED_ADD: case RED_OR: case RED_XOR: return cat("(", ct, ")0");
-        case RED_MUL: return cat("(", ct, ")1");
-        case RED_AND: return cat("(", ct, ")~(uint64_t)0");
-        case RED_MIN:
-            switch (st) {
-                case IS_U8:  return "(uint8_t)255";
-                case IS_U16: return "(uint16_t)65535";
-                case IS_U32: return "4294967295U";
-                case IS_U64: return "18446744073709551615ULL";
-                case IS_I8:  return "(int8_t)127";
-                case IS_I16: return "(int16_t)32767";
-                case IS_I32: return "2147483647";
-                default:     return "9223372036854775807LL";
-            }
-        case RED_MAX:
-            switch (st) {
-                case IS_U8: case IS_U16: case IS_U32: case IS_U64: return cat("(", ct, ")0");
-                case IS_I8:  return "(int8_t)(-128)";
-                case IS_I16: return "(int16_t)(-32768)";
-                case IS_I32: return "(-2147483647 - 1)";
-                default:     return "(-9223372036854775807LL - 1)";
-            }
-        default: return "0";
-    }
-}
-
-GOOSE_IMPL void CodeGen::EmitReduceStep(ReduceOp op, TypeExpr *t, const string &acc,
-                                    const string &val) {
-    auto ct = CT(t);
-    auto bits = IntBits(t->intstorage);
-    auto uct = bits == 8 ? "uint8_t" : bits == 16 ? "uint16_t" : bits == 32 ? "uint32_t" : "uint64_t";
-    switch (op) {
-        case RED_ADD: L(acc, " = (", ct, ")((", uct, ")", acc, " + (", uct, ")(", val, "));"); break;
-        case RED_MUL: L(acc, " = (", ct, ")((", uct, ")", acc, " * (", uct, ")(", val, "));"); break;
-        case RED_AND: L(acc, " = (", ct, ")(", acc, " & (", ct, ")(", val, "));"); break;
-        case RED_OR:  L(acc, " = (", ct, ")(", acc, " | (", ct, ")(", val, "));"); break;
-        case RED_XOR: L(acc, " = (", ct, ")(", acc, " ^ (", ct, ")(", val, "));"); break;
-        case RED_MIN: L("{ ", ct, " _rv = (", ct, ")(", val, "); if (_rv < ", acc, ") ", acc, " = _rv; }"); break;
-        case RED_MAX: L("{ ", ct, " _rv = (", ct, ")(", val, "); if (_rv > ", acc, ") ", acc, " = _rv; }"); break;
-        default: break;
-    }
-}
-
 GOOSE_IMPL void CodeGen::GenBodyCopy(Block *bodyb, int si, size_t first) {
     termjump = false;
     for (auto i = first; i < bodyb->stmts.size(); i++) GenStmt(bodyb->stmts[i]);
-    if (bodyb->tail) {
-        if (cscopes[si].redop != RED_NONE) {
-            PushSc(SC_STMT);
-            termjump = false;
-            auto v = GenVal(bodyb->tail);
-            if (!termjump)
-                EmitReduceStep(cscopes[si].redop, cscopes[si].redtype, cscopes[si].redacc, v);
-            if (termjump) {
-                cscopes.back().saves.clear();
-                cscopes.back().defers.clear();
-            }
-            PopSc();
-        } else {
-            GenStmt(bodyb->tail);
-        }
-    }
+    if (bodyb->tail) GenStmt(bodyb->tail);
     if (!termjump) EmitRestores(cscopes[si]);
     if (cscopes[si].usedcnt) L(cscopes[si].cntlbl, ":;");
 }

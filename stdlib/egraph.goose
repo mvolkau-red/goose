@@ -1183,7 +1183,7 @@ pure fn match_node_pure(idx: i64, nodes: const ENode[:], node_cls: const u32[:],
 fn match_nodes_par(n_init: i64,
                    nodes: const ENode[:], node_cls: const u32[:],
                    parent: const u32[:], flags: const u8[:], const_val: const i64[:],
-                   batches: NodeMatchBatch[:]) {
+                   batches: distinct NodeMatchBatch[:]) {
     #if TARGET_OS != "wasi" {
         // Adaptive crossover (`CP-157`): stay 1T below 1,024 e-nodes (avoids thread-pool wakeup tax on small graphs).
         if n_init >= 1024 {
@@ -1288,7 +1288,7 @@ fn saturate_step_par(g: EGraph&, sc: BackoffScheduler&, rule_order: const u8[:] 
 fn match_nodes_par_with<MatchFn>(n_init: i64,
                                  nodes: const ENode[:], node_cls: const u32[:],
                                  parent: const u32[:], csr_offs: const u32[:], csr_data: const u32[:],
-                                 batches: NodeMatchBatch[:]) {
+                                 batches: distinct NodeMatchBatch[:]) {
     #if TARGET_OS != "wasi" {
         if n_init >= 1024 {
             par for i in 0..n_init {

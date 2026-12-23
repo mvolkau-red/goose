@@ -690,10 +690,11 @@ struct AstSemanticHasher {
                 break;
             case NK_ForLoop: {
                 auto x = static_cast<const ForLoop *>(n);
-                h.UpdateByte((x->simd ? 1 : 0) | (x->byref ? 2 : 0) |
+                h.UpdateByte((x->byref ? 2 : 0) |
                              (x->vartype ? 4 : 0) | (!x->idxvar.empty() ? 8 : 0) |
                              (x->idxtype ? 16 : 0));
-                h.UpdateByte((uint8_t)x->reduce);
+                h.UpdateByte((uint8_t)x->par);
+                if (concrete_mode) U64(h, (uint64_t)x->reductions.size());
                 HashNode(h, x->iter, sc, depth + 1, concrete_mode);
                 Scope lsc = sc;
                 if (x->pat) { h.UpdateByte(1); HashRPat(h, x->pat, lsc, depth + 1, concrete_mode); }
@@ -1039,9 +1040,8 @@ struct AstSemanticHasher {
                          (sf->checkfree ? 16ULL : 0) | (sf->issimd ? 32ULL : 0) |
                          (sf->isinline ? 64ULL : 0) | (sf->isrec ? 128ULL : 0) |
                          (sf->iscoro ? 256ULL : 0) | (sf->isthread ? 512ULL : 0) |
-                         (sf->has_rets ? 1024ULL : 0) | (sf->ispar ? 2048ULL : 0);
+                         (sf->has_rets ? 1024ULL : 0);
         U64(h, flags);
-        h.UpdateByte((uint8_t)sf->parreduce);
         if (sf->isextern || sf->isexport) {
             Str(h, sf->cname);
             Str(h, sf->dylib);

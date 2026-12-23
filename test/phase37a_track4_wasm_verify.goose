@@ -130,7 +130,7 @@ fn main() {
         fs::join(th_src, work, "bad_wasm_threads.goose");
         assert(write_file(th_src, str(
             "import std;\n",
-            "fn main() { let s = par for i in 0..8 reduce(+) { i }; print(s); }\n")));
+            "fn main() { var s = 0; par for i in 0..8 { s += i; }; print(s); }\n")));
         var th_c: u8[>..] = [];
         fs::join(th_c, work, "bad_wasm_threads.c");
         var o1: u8[>..] = [];

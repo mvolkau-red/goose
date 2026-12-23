@@ -514,6 +514,11 @@ struct Param {
     bool anon_unit_param = false;   // Bare Case-Fn unit variant param (`fn area(Shape.Dot)`).
     bool pat_byref = false;         // `&Point { x, y }` reference destructuring param.
     vector<Note> notes;             // Stage 36B: param notes (e.g. `#mono offs: const u32[:]`).
+    // `distinct`: the storage the parameter views is handed out by no other
+    // parameter of the same call, which every call site is checked for
+    // (TypeCheck::GetOrCreateSpec); a par for body reads it freely while
+    // writing another (§11.3).
+    bool isdistinct = false;
 };
 
 inline bool IsComptimeReservedNote(string_view name) {
@@ -973,6 +978,15 @@ struct Prov : Roots {
     // byte view loaded out of one never does. One not stored may cover any
     // that its roots lead to (TypeCheck::GrowShrinkTaint).
     bool freshview = false;
+    // A reference or slice loaded out of storage lies on the path here
+    // (TypeCheck::ReadBackLVal): the places reached are wherever it pointed,
+    // none of them a place of the variable the path started at.
+    bool throughload = false;
+    // Inside a par for body (§11.3), that load was of a reference or slice
+    // into storage of the enclosing function's or the program's, which no
+    // iteration owns: not writable, and a read through it is a free use of
+    // its roots (TypeCheck::ParLoaded).
+    bool parloaded = false;
     int reusable = 0;            // Root is a reusable pool (§5.4): its RU_ kind.
     int colidx = -1;             // Stage 36C: SoA column index (>=0) for per-column SliceRestrict disjointness.
     // Where the path to the pointee crossed a reference or slice: the type of
@@ -1113,6 +1127,23 @@ struct Val : Prov {
     // any of several, or anywhere a root only bounds (TypeCheck::HolderSource).
     VarDef *holderfrom = nullptr;
     FnValBind fnv;               // When type is TY_FN.
+    // The variable a path to the value started at, if any: what a write
+    // through the value writes, as the body that names it sees it
+    // (TypeCheck::NoteWrite).
+    VarDef *basevar = nullptr;
+    // Inside a par for body (§11.3): the captured variable the value was
+    // read from, whose places the body may only read, and how writable
+    // it would have been outside the body, which the element at the loop
+    // variable and a chunk at it get back (TypeCheck::ParCapture).
+    VarDef *parcapt = nullptr;
+    bool parwritable = false;
+    // The mention of the captured variable the value was read from by
+    // field steps alone, a free use until something says what of the
+    // variable it reaches (TypeCheck::ParUseRoots, ParLengthRead).
+    Node *paruse = nullptr;
+    // The value lies in that variable's own storage: the variable is no
+    // reference, and no step of the path to the value crossed one.
+    bool parown = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -1508,6 +1539,9 @@ NODE(Call)
     // range_index/free_slice/realloc_slice: the slice is not provably the receiver's,
     // so codegen checks at run time that it lies inside the pool (§5.4).
     bool poolcheck = false;
+    // chunk_at at the index of a marked loop, on a captured array, with
+    // the same partition in every iteration (§11.3).
+    bool ownedchunk = false;
     // pop: the array is provably non-empty here (bce.h); codegen omits the
     // emptiness check.
     bool nobc = false;
@@ -1764,26 +1798,36 @@ NODE(LoopExpr)
     LoopExpr(Line l, Block *_body) : Node(l, NKind), body(_body) {}
 NODE_END
 
-enum ReduceOp : uint8_t {
-    RED_NONE = 0, RED_ADD, RED_MUL, RED_AND, RED_OR, RED_XOR, RED_MIN, RED_MAX
-};
+// The parallel levels a loop asks for (§11.3), by the keywords before its
+// `for`: lanes of the calling thread (`simd`), child threads of the
+// program (`par`), or both.
+enum ParFlags { PF_SIMD = 1, PF_PAR = 2 };
 
-inline const char *ReduceOpName(ReduceOp r) {
-    switch (r) {
-        case RED_ADD: return "+";
-        case RED_MUL: return "*";
-        case RED_AND: return "&";
-        case RED_OR:  return "|";
-        case RED_XOR: return "^";
-        case RED_MIN: return "min";
-        case RED_MAX: return "max";
-        default:      return "";
+// How the iterations of a marked loop accumulate a captured var, a reduction
+// (§11.3): with one compound operator, or as `x = min(x, e)` or `x = max(x,
+// e)` with std's two-argument min and max, the variable first.
+enum ReduceOp { RO_ADD, RO_SUB, RO_MUL, RO_AND, RO_OR, RO_XOR, RO_INC, RO_DEC, RO_MIN, RO_MAX };
+
+inline const char *ReduceOpName(ReduceOp op) {
+    static const char *names[] = { "+=", "-=", "*=", "&=", "|=", "^=", "++", "--", "min", "max" };
+    return names[op];
+}
+
+inline ReduceOp ReduceOpOf(TType op) {
+    switch (op) {
+        case T_MINUSEQ: return RO_SUB;
+        case T_MULEQ:   return RO_MUL;
+        case T_ANDEQ:   return RO_AND;
+        case T_OREQ:    return RO_OR;
+        case T_XOREQ:   return RO_XOR;
+        case T_INC:     return RO_INC;
+        case T_DEC:     return RO_DEC;
+        default:        return RO_ADD;
     }
 }
 
 NODE(ForLoop)
     BCE_WALK
-    ReduceOp reduce = RED_NONE;
     // Set by BCE for array/slice iteration: nothing in the body can change the
     // iterated array's length, so the view may be read once instead of every
     // iteration (§6.5 otherwise requires the re-read, since growing during
@@ -1811,9 +1855,6 @@ NODE(ForLoop)
     bool monoid_rhs_first = false;   // true if acc = combine(term, acc)
     bool monoid_debug_trap = false;  // true if combiner can trap under GS_DEBUG (signed ovf/shift)
     BCE_MARK
-    // `simd for`: the iterations are independent, which ParCheck (par.h) judges and
-    // codegen then tells the C compiler (GS_IVDEP).
-    bool simd = false;
     bool byref;                 // for &x in ...
     string_view var;
     string_view idxvar;         // Optional second binding; empty if absent.
@@ -1830,12 +1871,26 @@ NODE(ForLoop)
     // In a coroutine's body: variables of the loop's own, which a yield in
     // its body keeps in the frame with the binders (R3), where codegen would
     // otherwise keep C temporaries: the counter of a range or count, or the
-    // index into a sequence, and the end of a range or count.
+    // index into a sequence, and the end and iteration index of a range or count.
     VarDef *coroctr = nullptr;
     VarDef *coroend = nullptr;
+    VarDef *coroindex = nullptr;
     // A yield in the body was checked: the loop runs on those variables
     // (ForLoop::CgStmt).
     bool suspends = false;
+    int par = 0;                // ParFlags: `simd for`, `par for`, `par simd for` (§11.3).
+    // Filled by typecheck for a marked loop: the captured locals the body
+    // accumulates, each with its one operation (§11.3). An integer's fork
+    // gives every chunk an accumulator of its own and folds them in chunk
+    // order at the join; a float's (a `reduce var`) is accumulated in a
+    // fixed shape of blocks and lanes (CodeGen::GenParFork, EmitParBody).
+    vector<pair<VarDef *, ReduceOp>> reductions;
+    bool HasFloatReduction() const;
+    bool Outlined() const { return (par & PF_PAR) || HasFloatReduction(); }
+    // Filled by codegen for a `par for`: the specialization its body is
+    // outlined as, a function of a chunk of the range over the captured
+    // variables as free variables (CodeGen::EmitParBody).
+    FnSpec *parspec = nullptr;
     ForLoop(Line l, bool _byref, string_view _var, string_view _idxvar, Node *_iter, Block *_body)
         : Node(l, NKind), byref(_byref), var(_var), idxvar(_idxvar), iter(_iter), body(_body) {}
 NODE_END
@@ -2018,6 +2073,9 @@ NODE(VarDecl)
     BCE_MARK
     bool isvar;                 // var vs let.
     bool isconst = false;       // `const x`: a let whose type is `const` (§4.4).
+    // `reduce var`: a float var that the iterations of a par for or simd for
+    // may accumulate, in a fixed order of their own (§11.3).
+    bool isreduce = false;
     int reusable = 0;           // `reusable` or `reusable[]`: RU_SLOTS or RU_SLICES (§5.4).
     bool isglobal = false;
     bool byref = false;         // `x .= e`: bound by reference, no decay (§3.8).
@@ -2051,6 +2109,7 @@ NODE(Assign)
     // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
     // overflow, so a debug build drops the overflow check (a release build has none).
     bool nochk = false;
+    VarDef *coroold = nullptr;  // The old value a compound assignment keeps across a yield.
     Assign(Line l, TType _op, Node *_lval, Node *_rhs) : Node(l, NKind), op(_op), lval(_lval), rhs(_rhs) {}
 NODE_END
 
@@ -2167,11 +2226,6 @@ struct SFunction {
     // which its callers pass as they do a library function's (CodeGen::CallerLoc).
     bool takesloc = false;
     bool isnested = false;
-    // The chunk function of a `par for` (Parser::ParseParFor): its one call
-    // runs the chunks on the thread pool, and the body is checked for what it
-    // may touch after checking (CodeGen::CheckParBody).
-    bool ispar = false;
-    ReduceOp parreduce = RED_NONE;
     SFunction *outer = nullptr;     // The function a nested one is declared in.
     Block *body = nullptr;
     // The body lost a statement to a parse error, or holds an incomplete
@@ -2373,11 +2427,15 @@ struct VarDef {
     Line line;
     vector<Note> notes;
     bool isvar = false;         // Reassignable (§4.4).
+    bool isreduce = false;      // `reduce var` (§11.3).
     // A by-value `for` or `match` binding: a copy of the element, which a
     // write would silently update instead of the element, so none is
     // allowed (§6.5, §8.1).
     bool copybind = false;
     bool copywritable = false;  // Bound by reference instead, it could be written.
+    // The index of a marked loop (§11.3): what an iteration owns lies at its
+    // value, so nothing in the body writes it, through a reference either.
+    bool parindex = false;
     bool isglobal = false;
     // A global's position in ast.globals' definitions (TypeCheck::NoteNarrowed).
     int globalindex = 0;
@@ -2552,6 +2610,12 @@ struct VarDef {
     bool slotref = false;
 };
 
+inline bool ForLoop::HasFloatReduction() const {
+    for (auto &[r, op] : reductions)
+        if (r->type->kind == TY_FLT) return true;
+    return false;
+}
+
 // Lifetime depth of a root (§9.2): a global's or static data's is 0.
 inline int RootDepth(const VarDef *v) { return v ? v->depth : 0; }
 
@@ -2612,11 +2676,10 @@ struct StructInst {
     vector<Node *> invariants;      // Typechecked `sealed struct invariant` expressions per inst.
 };
 
-// What a frame's tag holds (CoroInst::state's first field): a frame that has
-// not run, one whose body has returned, one whose body is running (stored
-// by a debug build only, to catch a resume from inside it), and from
-// CORO_TAG_YIELD on, the yield the body is suspended at.
-enum { CORO_TAG_NEW = 0, CORO_TAG_DONE = 1, CORO_TAG_RUNNING = 2, CORO_TAG_YIELD = 3 };
+// The frame tag (CoroInst::state's first field) identifies a new frame, a
+// finished frame or the yield it is suspended at. Tag 2 is reserved to
+// keep the numbering of yields in frame images stable.
+enum { CORO_TAG_NEW = 0, CORO_TAG_DONE = 1, CORO_TAG_YIELD = 3 };
 
 // One instance of a coroutine's frame type (docs/design/coroutines.md 4.11).
 // What a frame holds beside its parameters follows from the body, so it is
@@ -2864,6 +2927,7 @@ template<typename K> struct BoundShrink {
     K key;
     TypeExpr *type = nullptr;
     ShrinkBalance balance = SB_UNBALANCED;
+    bool projected = false;   // The field is known even where the owner is not.
 };
 
 // A reference, slice or holder value stored into a container (§9.2): what
@@ -2924,6 +2988,7 @@ struct StoreEvent {
 struct LiveShrink {
     VarDef *shrunk = nullptr;
     bool shrunkexact = true;
+    bool shrunkprojected = false;
     // The type of the array shrunk where `shrunk` only bounds it, leading to
     // it through the references its storage holds; null where it holds it.
     TypeExpr *bound = nullptr;
@@ -3082,6 +3147,19 @@ struct FnRecord {
     vector<BodyEvent> bodyevents;
 };
 
+// What running a body does beside computing (§11.3): the effects a par for
+// body and everything it calls may not have, since an iteration's only
+// effect on the world is its writes to the places it owns.
+enum Effect {
+    E_IO = 1,        // print
+    E_QUEUE = 2,     // qput, qget, qpoll, qlimit
+    E_THREAD = 4,    // thread_spawn, thread_spawn_contained, thread_wait
+    E_EXIT = 8,      // exit
+    E_EXTERN = 16,   // a call of an extern fn not declared pure
+    E_STACK = 32,    // a variable-size local or temporary, which needs a data stack
+    E_MAIN_THREAD = 64, // a native call restricted to the main thread by its package
+};
+
 // One monomorphic specialization of a function: the unit of typechecking and
 // of later codegen. The body is an Ast-owned clone with annotations filled;
 // only a recursive round's previous analysis record is owned here.
@@ -3165,6 +3243,9 @@ struct FnSpec {
     FnRecord record;
     unique_ptr<FnRecord> prev;
     int rounds = 0;
+    // The size of the effect summaries below when the cycle's last round
+    // ended (TypeCheck::ShareCycleEffects).
+    size_t summarysize = 0;
     bool stale = false;
     vector<VarDef *> classroots;
     Line joinedat;                 // The call that joined it to its cycle.
@@ -3174,6 +3255,40 @@ struct FnSpec {
     // a linear value into storage (a replace, a trusted fn's assignment): what
     // a caller knew to be empty may not be after a call (TypeCheck::NoteLinearFill).
     bool fillslinear = false;
+    // The Effect bits of the body and of what it calls, and the variables
+    // outside its own activation (free variables, globals) that it or a
+    // callee writes, each as the root of the place written (TypeCheck::
+    // NoteWrite): what a par for body may not reach through a call
+    // (§11.3). Accumulated while the body is checked, so a call into a
+    // recursive cycle in progress sees the member's effects so far.
+    int effects = 0;
+    set<VarDef *> outerwrites;
+    // The variables outside its own activation that the body or a callee
+    // names at all (TypeCheck::NoteOuterRead), a `const` global that holds
+    // no reference left out: what a par for body reads through a call,
+    // which may be nothing its iterations write.
+    set<VarDef *> outerreads;
+    // The roots outside its own activation that the body or a callee reaches
+    // through a reference or slice loaded out of storage (TypeCheck::
+    // ReadBackLVal): what a par for body reads through a call beside what the
+    // function names. `outerbounds`: those of the outer roots reached or
+    // written only as bounds (RootAlt::exact).
+    set<VarDef *> outerloads;
+    set<VarDef *> outerbounds;
+    // The parameter classes the body or a callee writes into (TypeCheck::
+    // NoteWrite). A write into the class of what an argument holds, or of an
+    // argument handed read-only, went through a reference loaded out of the
+    // argument: storage a par for body's iteration does not own for owning
+    // the argument (TypeCheck::NoteHeldArgs). `classloadwrites`: those
+    // written where the class only bounds the place (RootAlt::exact), which
+    // is through a reference loaded out of its storage.
+    set<VarDef *> classwrites;
+    set<VarDef *> classloadwrites;
+    // The body, or a callee's, holds a call no inliner removes: to a
+    // recursive fn, to a simd fn's dispatch, or one dispatched over an
+    // enum's variants (TypeCheck::NoteOpaque). The body of a simd for is
+    // inlined whole, so it may not reach one (§11.3).
+    bool opaque = false;
     // Calls that reused this spec, with the call path each was checked on: a
     // target recorded later applies to those paths too. The call that created
     // the spec needs no entry, since its path starts every path a target
@@ -3659,11 +3774,7 @@ struct Ast {
     vector<StructInst *> structinsts;
     vector<EnumInst *> enuminsts;
     vector<FnSpec *> fnspecs;
-    // What each par for's chunk function stores to, as the types of the elements it owns
-    // (ParCheck): the code generator cuts chunks at 64-byte multiples of them.
-    unordered_map<FnSpec *, vector<TypeExpr *>> parwrites;
-    // Freevars proven non-aliasing (`ParCheck::Apart`) for each `par for` chunk function (`CP-136`).
-    unordered_map<FnSpec *, unordered_set<const VarDef *>> parrestrict;
+    bool hasoutlinedloops = false;
     vector<FnSpec *> fvenvs;     // FnSpec::isfunval environments, which only the checker reads.
     // The specializations exemplar checks made (FnSpec::exemplar), which
     // only the language server reads.
@@ -3691,13 +3802,29 @@ struct Ast {
     string root_imports_src;                        // Root-file `import ...;` lines for Stage-0 note eval.
     function<void(Ast &)> eval_notes_fn;            // Stage-0 batch note evaluator hook.
 
+    // What bounds-check elimination proves of the 64-bit integer values a
+    // `simd for` body computes, for its lowering to lanes (codegen_spmd.h):
+    // the constant interval of an expression's value, by its node, and of a
+    // variable's value after a write, by the Assign or IncDec that wrote it
+    // or the VarDef that declared it. `assumed` holds intervals that follow
+    // only where each value in `assumes` lies in its own (bit k of `needs`
+    // for assumes[k]), which the loop can test once on entry; a null `expr`
+    // stands for the loop's own counter.
+    struct LaneRange { int64_t lo = 0, hi = 0; uint32_t needs = 0; };
+    struct LaneAssume { Node *expr = nullptr; int64_t lo = 0, hi = 0; };
+    struct LaneFacts {
+        unordered_map<const void *, LaneRange> held, assumed;
+        vector<LaneAssume> assumes;
+    };
+    unordered_map<const ForLoop *, LaneFacts> lanefacts;
+
     // embed_shader's compiled blobs, compiled once by the checker and emitted
     // by codegen: a shader file's by its path as resolved from the file
     // calling it, a shader given as source by that file, stage and source.
     // And embed_file's bytes, by "file\n" and the path, read the same way.
     map<string, string> shaders;
-    // With --depfile, collect file reads outside the import graph, including
-    // the shader compiler's own #includes, as they happen.
+    // Collect inputs outside the import graph for dependency rules and
+    // output collision checks, including the shader compiler's #includes.
     unique_ptr<set<string>> embeddedinputs;
 
     // CP-162 (GI-12): `#import_file "path" as name;` declarations materialized as immutable

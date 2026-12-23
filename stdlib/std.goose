@@ -923,7 +923,7 @@ fn byte_set(bytes: u8[:]) -> ByteSet {
 pure extern fn find_byte(s: const u8[:], b: u8) -> i64 ensures result >= -1 && result < s.len = "gs_find_byte";
 
 // The first i with s[i] in the set, -1 if none.
-extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 ensures result >= -1 && result < s.len = "gs_find_any";
+pure extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 ensures result >= -1 && result < s.len = "gs_find_any";
 
 // Bitmask of the first min(s.len, 64) bytes of s that belong to `set`
 // (bit k set iff s[k] in set; bits at and above s.len are 0).

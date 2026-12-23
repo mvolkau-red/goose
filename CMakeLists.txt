@@ -113,6 +113,7 @@ set(goose_headers
     src/codegen_stacks.h
     src/codegen_merge.h
     src/codegen_coro.h
+    src/codegen_spmd.h
     src/codegen_nodes.h
     src/codegen_debugmap.h
     src/runtime_inline.h
@@ -122,12 +123,14 @@ set(goose_headers
     src/runtime/runtime_threads.h
     src/runtime/runtime_ext.h
     src/runtime/runtime_os.h
+    src/runtime/runtime_lanes.h
     src/runtime/goose.h
     src/gfx.h
 )
 
 set(goose_support_sources
     src/runtime_inline.cpp
+    src/tu_runtime_lanes.cpp
     src/process.cpp
     src/version.cpp
     src/progress.cpp
@@ -293,7 +296,7 @@ file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/jit_symbols.inc" CONTENT "${jit_symbo
 # frames are unwound with their unwind data instead.
 if(NOT MSVC)
     set_source_files_properties(src/jit_runtime.c PROPERTIES
-        COMPILE_OPTIONS -fno-omit-frame-pointer)
+        COMPILE_OPTIONS "-fno-omit-frame-pointer;-Wno-unused-function")
 endif()
 target_include_directories(goose PRIVATE "${CMAKE_BINARY_DIR}")
 set_property(TARGET goose PROPERTY C_STANDARD 11)

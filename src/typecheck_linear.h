@@ -358,6 +358,11 @@ GOOSE_IMPL void TypeCheck::ConsumeLinear(Node *n, bool pointee) {
 GOOSE_IMPL void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
     auto t = d->type;
     if (!t) return;
+    if (IsPendingArray(t) && !blockpos.empty()) {
+        auto &p = blockpos.back();
+        scopes.back().pendingguards.push_back({ decl, d, p.block, p.idx });
+        return;
+    }
     vector<string_view> fields;
     auto whole = t->kind == TY_ARRAY && HoldsLinear(t->arr->sub);
     if (t->kind == TY_STRUCT && t->struc->st->isroot) {
@@ -394,7 +399,9 @@ GOOSE_IMPL void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
     auto line = decl->line;
     auto body = ast.New<Block>(line);
     auto check = [&](string_view field) {
-        Node *place = ast.New<Ident>(line, d->name);
+        auto id = ast.New<Ident>(line, d->name);
+        id->bound = d;
+        Node *place = id;
         if (!field.empty()) place = ast.New<Dot>(line, place, field);
         auto len = ast.New<Dot>(line, place, "len");
         auto cond = ast.New<Binary>(line, T_NEQ, len, ast.New<IntLit>(line, 0));
@@ -543,16 +550,25 @@ GOOSE_IMPL void TypeCheck::LinearAgree(Node *at, const char *construct) {
     }
 }
 
-GOOSE_IMPL void TypeCheck::ClearLinearEmpties() {
-    for (auto v : vars) if (v->linear || v->linearborrow) v->lin.empty = 0;
+GOOSE_IMPL void TypeCheck::ClearLinearEmpties(Node *at) {
+    for (auto v : vars) {
+        if (!v->linear && !v->linearborrow) continue;
+        v->lin.empty = 0;
+        // A struct emptied whole by take() can acquire a value again
+        // through a field, including through a borrow in a callee.
+        if (reachable && v->lin.state == LS_EMPTY && v->type->kind == TY_STRUCT) {
+            v->lin.state = LS_HELD;
+            v->lin.at = at;
+        }
+    }
 }
 
 // Code here, or a callee, may store a linear value into storage: nothing the
 // checker took for empty is known to be any more, and the body's callers
 // learn the same (FnSpec::fillslinear).
-GOOSE_IMPL void TypeCheck::NoteLinearFill(Node *) {
+GOOSE_IMPL void TypeCheck::NoteLinearFill(Node *at) {
     if (auto spec = CurRealFrame().spec) spec->fillslinear = true;
-    ClearLinearEmpties();
+    ClearLinearEmpties(at);
 }
 
 GOOSE_IMPL TypeCheck::LinearSnapshot TypeCheck::SaveLinear() {
@@ -684,6 +700,10 @@ GOOSE_IMPL void TypeCheck::CallMayPropagate(Node *at, FnSpec *spec, string_view 
 GOOSE_IMPL Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
     linearused = true;
     auto lv = CheckLValue(args[0]);
+    // It writes the place: one a marked loop's iteration owns (§11.3).
+    ParCapturedWrite(c, args[0], lv, T_ASSIGN, nullptr);
+    NoteWrite(lv.var && IsPlainRef(lv.var->type) ? RefProvOf(lv.var).AsRoots() : lv.AsRoots(),
+              lv.basevar);
     // Emptied or refilled where a defer body runs (RunDeferKills).
     if (lv.var && IsOptional(lv.var->type)) NoteDeferUnnarrow(lv.var);
     auto t = lv.var ? lv.var->type : lv.type;
@@ -718,17 +738,14 @@ GOOSE_IMPL Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
         base->lin.state = LS_EMPTY;
         base->lin.at = args[0];
         base->lin.empty = LinearLeafMask(base->type);
-    } else if (tracked) {
-        if (deferbodies && Depth(base) <= DeferDepth())
+    } else {
+        if (tracked && deferbodies && Depth(base) <= DeferDepth())
             Error(c, cat("a defer claims a whole linear variable, not a field of one: take ",
                          ExprStr(args[0]), " into a variable of its own, and release that"));
-        if (!base->linear && !lv.writable)
+        if (!lv.writable)
             Error(c, cat("cannot take ", ExprStr(args[0]), " through a non-writable value (const, "
                          "or a read-only instantiation, §9.5): take writes the empty value back"));
-        base->lin.empty |= bits;
-    } else if (!lv.writable) {
-        Error(c, cat("cannot take ", ExprStr(args[0]), " through a non-writable value (const, "
-                     "or a read-only instantiation, §9.5): take writes the empty value back"));
+        if (tracked) base->lin.empty |= bits;
     }
     CheckLinearPlaceBorrows(lv, t, "take", args[0]);
     if (lv.var && IsOptional(lv.var->type)) {
@@ -763,6 +780,10 @@ GOOSE_IMPL Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
 GOOSE_IMPL Val TypeCheck::CheckReplace(Call *c, vector<Node *> &args) {
     linearused = true;
     auto lv = CheckLValue(args[0]);
+    // It writes the place: one a marked loop's iteration owns (§11.3).
+    ParCapturedWrite(c, args[0], lv, T_ASSIGN, nullptr);
+    NoteWrite(lv.var && IsPlainRef(lv.var->type) ? RefProvOf(lv.var).AsRoots() : lv.AsRoots(),
+              lv.basevar);
     // Emptied or refilled where a defer body runs (RunDeferKills).
     if (lv.var && IsOptional(lv.var->type)) NoteDeferUnnarrow(lv.var);
     auto t = lv.var ? lv.var->type : lv.type;
@@ -850,11 +871,6 @@ GOOSE_IMPL Val TypeCheck::CheckReplace(Call *c, vector<Node *> &args) {
         auto keep = tracked ? base->lin.empty & ~bits : 0;
         NoteLinearFill(c);
         if (tracked) base->lin.empty = keep;
-        // A variable emptied whole holds what the field now does.
-        if (reachable && tracked && base->linear && base->lin.state == LS_EMPTY) {
-            base->lin.state = LS_HELD;
-            base->lin.at = c;
-        }
     }
     c->rettypes.push_back(vt);
     return old;

@@ -40,10 +40,11 @@ struct BuildOptions {
     bool staticlib = false;   // --static-lib: build a self-contained static archive (.a/.lib)
     string fp_contract;       // CP-172: --fp-contract=off|fast (defaults to "off" under --verdict=full)
     bool jcc_align = false;   // CP-188a: opt-in --jcc-align (-mbranches-within-32B-boundaries, NEVER default!)
+    int simdmin = 0;          // --simd: the instruction-set level the program's C is built for
     string cert_json;         // Stage 48A: `goose build --verdict=full` `.note.gfork.cert` / `.gfcert` JSON payload
 
     bool HasCustomProfile() const {
-        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align;
+        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align || simdmin != 0;
     }
 };
 
@@ -309,6 +310,27 @@ struct Builder {
         return f;
     }
 
+    // What builds the program's own C for --simd's level, where that is
+    // above the target's: the features the runtime asks a CPU for at that
+    // level (runtime.h, gs_simd_detect), which are also what a version of a
+    // function at that level is compiled with. MSVC has one switch for
+    // them. The runtime object and the packages' native parts stay at the
+    // target's baseline, which links with any level.
+    vector<string> SimdFlags() const {
+        vector<string> f;
+        #if defined(_M_X64) || defined(__x86_64__)
+            if (opts.simdmin < 1) return f;
+            if (tc.name == "msvc") return { opts.simdmin >= 2 ? "/arch:AVX512" : "/arch:AVX2" };
+            vector<const char *> features = { "avx2", "fma", "bmi", "bmi2", "lzcnt", "popcnt" };
+            if (opts.simdmin >= 2)
+                features.insert(features.end(),
+                                { "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl" });
+            // clang-cl takes clang's own options behind /clang:.
+            for (auto x : features) f.push_back(cat(tc.style == "msvc" ? "/clang:-m" : "-m", x));
+        #endif
+        return f;
+    }
+
     // The system libraries a program links beyond the C library, in the cc
     // style: decoupled from host `#ifdef _WIN32` via TargetOs().
     vector<string> SystemLibs() const {
@@ -323,12 +345,13 @@ struct Builder {
     bool Run(const vector<string> &argv, const string &what, const string &logfile,
              bool use_progress = true, bool stream_out = false) const {
         bool show = opts.verbose || stream_out;
+        if (opts.dryrun) {
+            if (!use_progress) ProgressPrint(CommandLineText(argv));
+            else fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+            return true;
+        }
         ProcessResult r;
         if (!use_progress) {
-            if (opts.dryrun) {
-                ProgressPrint(CommandLineText(argv));
-                return true;
-            }
             if (opts.verbose) ProgressPrint(CommandLineText(argv));
             // ProgressStep is a stack, not a collection of independent jobs.
             // Keep one parent step and print each worker's verbose output
@@ -337,8 +360,7 @@ struct Builder {
             if (opts.verbose && !stream_out && !r.output.empty())
                 ProgressPrint(cat(what, ":\n", r.output));
         } else {
-            if (opts.dryrun || opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
-            if (opts.dryrun) return true;
+            if (opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
             fflush(msgs);
             ProgressStep step(what);
             r = RunProcess(argv, "", show);
@@ -562,6 +584,7 @@ struct Builder {
         bool emit_rmk = !src.empty() && opts.opt_remarks;
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
+        if (!src.empty()) for (auto &f : SimdFlags()) argv.push_back(f);
         auto norm_slashes = [](string s) {
             for (char &ch : s) if (ch == '\\') ch = '/';
             return s;
@@ -745,6 +768,10 @@ inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, c
         }
     }
     return exe;
+}
+
+inline string BuildOutput(const string &rootfile, const BuildOptions &opts, const string &output) {
+    return ResolveExePath(rootfile, opts, output);
 }
 
 // Declared in jit.h; compiles a C source string directly into a relocatable
@@ -1277,7 +1304,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                         if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
                         auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
                         auto log = cat(builddir, "/", j.stem, ".log");
-                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {},
+                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, b.SimdFlags(),
                                              "", false)) {
                             filesystem::remove(filesystem::path(tmp), tec);
                             failed = true;
@@ -1329,7 +1356,6 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;
 }
-
 // What `goose build` does once the compiler has written the program's C to
 // `cfiles` in `builddir`: finds the runtime object for the toolchain `tc`,
 // which built the native parts whose response files are `nativersps`
@@ -1636,7 +1662,7 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                 }
                 ok[i] = b.CompileObject(cfiles[i], unitobjects[i],
                                         cat("compiling ", cfiles[i]), cat(unitobjects[i], ".log"),
-                                        {}, "", false);
+                                        b.SimdFlags(), "", false);
             } catch (...) {
                 errors[i] = current_exception();
             }

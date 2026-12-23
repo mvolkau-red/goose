@@ -394,6 +394,9 @@ fn main() {
     var gates_json: u8[>..] = [];
     var gates_json_valid = false;
     var gates_ok = true;
+    var simd_lowered: i64 = 0;
+    var simd_not_lowered: i64 = 0;
+    var simd_lane_calls: i64 = 0;
     if verify_gates {
         var gerr: u8[>..] = [];
         var gav: (const u8[:])[>..] = [gbin[..], "asm", "--verify-gates", "--format=json"];
@@ -413,7 +416,17 @@ fn main() {
             };
             gates_json_valid = json::finish(jr);
         }
-        gates_ok = (grc == 0) && gates_json_valid && verdict_pass;
+        // Step 50A-Sync: parse upstream `goose check --simd-report` externally to feed `--fail-on-vec-missed`.
+        var sout: u8[>..] = [];
+        var serr: u8[>..] = [];
+        let sav: (const u8[:])[4] = [gbin[..], "check", "--simd-report", target[..]];
+        let rc_s = run_cmd(sav[..], sout, serr);
+        each_split(serr[..], '\n') { sln =>
+            if find_bytes(sln, ": simd for: lowered") >= 0 { simd_lowered += 1; }
+            else if find_bytes(sln, ": simd for: not lowered") >= 0 { simd_not_lowered += 1; }
+            else if find_bytes(sln, ": simd for: a call per lane") >= 0 { simd_lane_calls += 1; }
+        };
+        gates_ok = (grc == 0) && gates_json_valid && verdict_pass && (!fail_vec || (rc_s == 0 && simd_not_lowered == 0));
     }
 
     var prof_recs: u8[>..] = [];
@@ -511,6 +524,9 @@ fn main() {
                ",\"jcc_32b_cliffs\":", n_jcc_cliffs,
                ",\"stlb_cliff_cyc\":", stlb_cliff_cyc,
                ",\"dsb_warning_count\":", n_dsb_warns,
+               ",\"simd_lowered\":", simd_lowered,
+               ",\"simd_not_lowered\":", simd_not_lowered,
+               ",\"simd_lane_calls\":", simd_lane_calls,
                ",\"asm_gates_ok\":", if gates_ok { "true" } else { "false" });
         if verify_gates && gates_json_valid {
             out.append(",\"asm_gates\":");
@@ -542,7 +558,9 @@ fn main() {
                    " cyc (prefer os::alloc_huge or u32 slab coalescing on >6 MiB random tables)\n");
         }
         format(out, "summary: hot_warnings=", n_hot_warns, " split64=", n_split64_warns,
-               " stlf=", stlf_hits, " dsb_warnings=", n_dsb_warns, " asm_gates_ok=", gates_ok, "\n");
+               " stlf=", stlf_hits, " dsb_warnings=", n_dsb_warns,
+               " simd_lowered=", simd_lowered, " simd_not_lowered=", simd_not_lowered,
+               " asm_gates_ok=", gates_ok, "\n");
     }
     write_stdout(out[..]);
     if verify_gates && !gates_ok { exit(1); }

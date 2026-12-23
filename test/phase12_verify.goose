@@ -37,10 +37,11 @@ fn test_par_pool(t: test::Suite&) {
     }
     test::check(t, "par_for_disjoint_and_fv_by_val", ok);
 
-    // 2. par for reduce(+)
-    let total = par for i in 0..n reduce(+) {
-        i * scale + bias
-    };
+    // 2. par for reduction (+)
+    var total: i64 = 0;
+    par for i in 0..n {
+        total += i * scale + bias;
+    }
     let expected = (n * (n - 1) / 2) * 3 + n * 7;
     test::eq_i64(t, "par_for_reduce_sum", total, expected);
 
@@ -73,7 +74,8 @@ fn test_par_pool(t: test::Suite&) {
     let t0 = clock();
     var sink: i64 = 0;
     for w in 0..200 {
-        let s = par for i in 0..2048 reduce(+) { i + w };
+        var s: i64 = 0;
+        par for i in 0..2048 { s += i + w; }
         sink += s;
     }
     let dt_ms = (clock() - t0) * 1000.0;

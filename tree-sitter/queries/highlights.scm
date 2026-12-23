@@ -72,6 +72,9 @@
 (field_declaration "sealed" @keyword.modifier)
 (for_expression "simd" @keyword.modifier)
 (extern_block "extern" @keyword.modifier)
+(extern_member "pure" @keyword.modifier)
+(parameter "distinct" @keyword.modifier)
+(for_expression "simd" @keyword.modifier)
 
 ; The queries of a const if condition, keywords there only.
 (const_query name: (identifier) @keyword)
@@ -88,6 +91,7 @@
   "var"
   "const"
   "linear"
+  "reduce"
   "pad"
   "reusable"
   "namespace"
@@ -133,6 +137,7 @@
 
 [
   "while"
+  "par"
   "for"
   "par for"
   "loop"

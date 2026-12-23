@@ -3,7 +3,7 @@
 // makes that one by replacing the words). Prints the passes' wall time in ms and a checksum.
 import os;
 
-fn pass(out: i64[>..]&, xs: i64[>..]&, table: i64[>..]&, mask: i64) {
+fn pass(out: distinct i64[>..]&, xs: i64[>..]&, table: i64[>..]&, mask: i64) {
     par for i in xs.len { out[i] = table[xs[i] & mask] + (xs[i] >> 3); }
 }
 

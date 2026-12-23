@@ -4,7 +4,7 @@
 //   [1] recursive call-cycle & container reference stores (aliasing/provenance)
 //   [2] `linear` + `defer` + `replace` + move + early return ownership
 //   [3] `coro fn` generators + growing arrays + sub-slices + guarded `match`
-//   [4] wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for reduce(+)` + Z3
+//   [4] wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for` reduction + Z3
 //   [5] Stage 38A V2: `vsimd` FMA (`fma_f32x8`) + `i16x16`/`i8x32` widening/dot + WASM `v128` bit-exact parity
 //
 // Runs EVERY generated program through all 9 soundness oracles:
@@ -218,7 +218,7 @@ fn gen_family_coro_grow(seed: u64, out: u8[>..]&) {
     out.append("    print(xs.len, \":\", h1, \":\", h2);\n}\n");
 }
 
-// Family 4: Wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for reduce(+)` + Z3.
+// Family 4: Wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for` reduction + Z3.
 fn gen_family_u64_par(seed: u64, out: u8[>..]&) {
     var r = seed;
     let n = ((rng_next(r) % 32) as! i64) + 16;
@@ -256,7 +256,8 @@ fn gen_family_u64_par(seed: u64, out: u8[>..]&) {
     out.append("        for i in 0..n { psum += arr[i] + k; }\n");
     out.append("        print(psum, \":\", h & 0xFFFFFFFF);\n");
     out.append("    } else {\n");
-    out.append("        let psum = par for i in 0..n reduce(+) { arr[i] + k };\n");
+    out.append("        var psum: i64 = 0;\n");
+    out.append("        par for i in 0..n { psum += arr[i] + k; }\n");
     out.append("        print(psum, \":\", h & 0xFFFFFFFF);\n");
     out.append("    }\n}\n");
 }
