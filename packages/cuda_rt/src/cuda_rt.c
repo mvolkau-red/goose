@@ -86,6 +86,13 @@ typedef CUresult (CUDAAPI *pfn_cuEventSynchronize)(CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventQuery)(CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventElapsedTime)(float *, CUevent, CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventDestroy_v2)(CUevent);
+typedef void *CUlinkState;
+#define CU_JIT_INPUT_PTX 1
+typedef CUresult (CUDAAPI *pfn_cuDriverGetVersion)(int *);
+typedef CUresult (CUDAAPI *pfn_cuLinkCreate_v2)(unsigned int, int *, void **, CUlinkState *);
+typedef CUresult (CUDAAPI *pfn_cuLinkAddData_v2)(CUlinkState, int, void *, size_t, const char *, unsigned int, int *, void **);
+typedef CUresult (CUDAAPI *pfn_cuLinkComplete)(CUlinkState, void **, size_t *);
+typedef CUresult (CUDAAPI *pfn_cuLinkDestroy)(CUlinkState);
 typedef CUresult (CUDAAPI *pfn_cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, int *, void **);
 typedef CUresult (CUDAAPI *pfn_cuModuleUnload)(CUmodule);
 typedef CUresult (CUDAAPI *pfn_cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
@@ -135,6 +142,11 @@ static struct {
     pfn_cuModuleUnload cuModuleUnload;
     pfn_cuModuleGetFunction cuModuleGetFunction;
     pfn_cuLaunchKernel cuLaunchKernel;
+    pfn_cuDriverGetVersion cuDriverGetVersion;
+    pfn_cuLinkCreate_v2 cuLinkCreate_v2;
+    pfn_cuLinkAddData_v2 cuLinkAddData_v2;
+    pfn_cuLinkComplete cuLinkComplete;
+    pfn_cuLinkDestroy cuLinkDestroy;
 } g_cu;
 
 static char g_last_err[2048];
@@ -598,6 +610,12 @@ static int ensure_cuda_loaded(void) {
     g_cu.cuDeviceCanAccessPeer = (pfn_cuDeviceCanAccessPeer)cu_sym(lib, "cuDeviceCanAccessPeer");
     g_cu.cuCtxEnablePeerAccess = (pfn_cuCtxEnablePeerAccess)cu_sym(lib, "cuCtxEnablePeerAccess");
     g_cu.cuMemcpyPeerAsync = (pfn_cuMemcpyPeerAsync)cu_sym(lib, "cuMemcpyPeerAsync");
+    /* Stage 50B: Optional driver version & PTX->CUBIN linker for tla_cubin1 L2 CAS. */
+    g_cu.cuDriverGetVersion = (pfn_cuDriverGetVersion)cu_sym(lib, "cuDriverGetVersion");
+    g_cu.cuLinkCreate_v2 = (pfn_cuLinkCreate_v2)cu_sym(lib, "cuLinkCreate_v2");
+    g_cu.cuLinkAddData_v2 = (pfn_cuLinkAddData_v2)cu_sym(lib, "cuLinkAddData_v2");
+    g_cu.cuLinkComplete = (pfn_cuLinkComplete)cu_sym(lib, "cuLinkComplete");
+    g_cu.cuLinkDestroy = (pfn_cuLinkDestroy)cu_sym(lib, "cuLinkDestroy");
 
     CUresult rc = g_cu.cuInit(0);
     if (rc != CU_SUCCESS_CODE) {
@@ -1177,6 +1195,76 @@ uint64_t goose_cuda_module_load_ptx(cuda_bytes ptx) {
     if (rc != CU_SUCCESS_CODE || !mod) {
         errlog[sizeof(errlog) - 1] = '\0';
         set_errf("cuModuleLoadDataEx failed (rc=%d): %s", rc, errlog);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)mod;
+}
+
+int32_t goose_cuda_driver_version(void) {
+    if (!ensure_cuda_loaded() || !g_cu.cuDriverGetVersion) return 0;
+    int ver = 0;
+    if (g_cu.cuDriverGetVersion(&ver) != CU_SUCCESS_CODE) return 0;
+    return (int32_t)ver;
+}
+
+int64_t goose_cuda_ptx_to_cubin(cuda_bytes ptx, gs_rref out) {
+    if (!ensure_cuda_loaded() || ptx.len <= 0 || ptx.len >= INT64_MAX || !ptx.data) return -1;
+    if (!g_cu.cuLinkCreate_v2 || !g_cu.cuLinkAddData_v2 || !g_cu.cuLinkComplete || !g_cu.cuLinkDestroy) return -1;
+    char *zptx = (char *)malloc((size_t)ptx.len + 1);
+    if (!zptx) return -1;
+    memcpy(zptx, ptx.data, (size_t)ptx.len);
+    zptx[ptx.len] = '\0';
+    char errlog[1536];
+    memset(errlog, 0, sizeof(errlog));
+    int opts[2] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
+    void *vals[2] = { (void *)errlog, (void *)(uintptr_t)(sizeof(errlog) - 1) };
+    CUlinkState ls = NULL;
+    CUresult rc = g_cu.cuLinkCreate_v2(2, opts, vals, &ls);
+    if (rc != CU_SUCCESS_CODE || !ls) {
+        if (ls) g_cu.cuLinkDestroy(ls);
+        free(zptx);
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuLinkCreate_v2 failed (rc=%d): %s", rc, errlog);
+        return -1;
+    }
+    rc = g_cu.cuLinkAddData_v2(ls, CU_JIT_INPUT_PTX, (void *)zptx, (size_t)ptx.len + 1, "gfork.ptx", 0, NULL, NULL);
+    free(zptx);
+    if (rc != CU_SUCCESS_CODE) {
+        g_cu.cuLinkDestroy(ls);
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuLinkAddData_v2 failed (rc=%d): %s", rc, errlog);
+        return -1;
+    }
+    void *cubin = NULL;
+    size_t csz = 0;
+    rc = g_cu.cuLinkComplete(ls, &cubin, &csz);
+    if (rc != CU_SUCCESS_CODE || !cubin || csz == 0 || csz > (size_t)INT64_MAX) {
+        g_cu.cuLinkDestroy(ls);
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuLinkComplete failed (rc=%d): %s", rc, errlog);
+        return -1;
+    }
+    gs_bld_append(out, cubin, (int64_t)csz);
+    g_cu.cuLinkDestroy(ls);
+    return (int64_t)csz;
+}
+
+uint64_t goose_cuda_module_load_cubin(cuda_bytes cubin) {
+    if (!ensure_cuda_loaded() || cubin.len < 64 || !cubin.data) return 0;
+    /* Validate ELF magic before calling cuModuleLoadDataEx (which takes no length and falls back to NUL-terminated PTX). */
+    if (memcmp(cubin.data, "\x7f""ELF", 4) != 0) {
+        set_errf("goose_cuda_module_load_cubin: invalid CUBIN ELF header (len=%lld)", (long long)cubin.len);
+        return 0;
+    }
+    char errlog[1536];
+    memset(errlog, 0, sizeof(errlog));
+    int opts[2] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
+    void *vals[2] = { (void *)errlog, (void *)(uintptr_t)(sizeof(errlog) - 1) };
+    CUmodule mod = NULL;
+    CUresult rc = g_cu.cuModuleLoadDataEx(&mod, cubin.data, 2, opts, vals);
+    if (rc != CU_SUCCESS_CODE || !mod) {
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuModuleLoadDataEx(cubin) failed (rc=%d): %s", rc, errlog);
         return 0;
     }
     return (uint64_t)(uintptr_t)mod;

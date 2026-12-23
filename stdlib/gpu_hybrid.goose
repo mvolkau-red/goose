@@ -15,7 +15,7 @@ import std, os, math, gpu, gfork_columns, sort_simd, prof, ilp;
 // SMEM barriers across coalesced loads. Compiles via `gpu_bundle` to BOTH PTX 6.0 (CUDA) & SPIR-V 1.3 (Vulkan)!
 #gpu::kernel(256)
 fn k_hybrid_filter_sum_u32(vals: const u32[:], thresh: u32,
-                           blk_lo: u32[:], blk_hi: u32[:], blk_cnt: u32[:]) {
+                           blk_lo: distinct u32[:], blk_hi: distinct u32[:], blk_cnt: distinct u32[:]) {
     let i = gpu::gid_x()
     let tid = gpu::tid_x()
     let bid = gpu::bid_x()
@@ -89,7 +89,7 @@ fn k_hybrid_filter_sum_u32(vals: const u32[:], thresh: u32,
 // with exact carry propagation into `out_hi[g]` on BOTH CUDA (PTX) & Vulkan (SPIR-V)!
 #gpu::kernel(256)
 fn k_hybrid_filter_gb8_u32(keys: const u32[:], vals: const u32[:], thresh: u32,
-                           out_lo: u32[:], out_hi: u32[:], out_cnt: u32[:]) {
+                           out_lo: distinct u32[:], out_hi: distinct u32[:], out_cnt: distinct u32[:]) {
     let i = gpu::gid_x()
     let tid = gpu::tid_x()
     var s_lo: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
@@ -167,7 +167,7 @@ fn k_hybrid_filter_gb8_u32(keys: const u32[:], vals: const u32[:], thresh: u32,
 // (PTX `shfl.sync` on CUDA; zero-subgroup-extension workgroup SMEM compaction on Vulkan!).
 #gpu::kernel(256)
 fn k_hybrid_filter_compact_u32(vals: const u32[:], thresh: u32,
-                               out_vals: u32[:], out_cnt: u32[:]) {
+                               out_vals: distinct u32[:], out_cnt: distinct u32[:]) {
     let i = gpu::gid_x()
     var active = false
     var v: u32 = 0
@@ -936,7 +936,7 @@ fn k_hybrid_fma_score_f32(f0: const f32[:], f1: const f32[:], f2: const f32[:],
 // 2. Portable Workgroup `SharedTile<u32, 128>` (512 B = 4096-bit) Dictionary Bitmask Filter (`GforkColumns`).
 #gpu::kernel(256)
 fn k_hybrid_dict_mask_filter_u32(codes: const u32[:], dict_mask: const u32[:],
-                                 dict_count: u32, blk_cnt: u32[:]) {
+                                 dict_count: u32, blk_cnt: distinct u32[:]) {
     let i = gpu::gid_x()
     let tid = gpu::tid_x()
     let bid = gpu::bid_x()
@@ -979,7 +979,7 @@ fn k_hybrid_dict_mask_filter_u32(codes: const u32[:], dict_mask: const u32[:],
 
 // 3. Portable Packed 4x`i8` (`const u32[:]`) Quantized Column Scan (4x VRAM bandwidth win!).
 #gpu::kernel(256)
-fn k_hybrid_quant_scan_u32(packed_q: const u32[:], w_packed: u32, min_dot: i32, blk_cnt: u32[:]) {
+fn k_hybrid_quant_scan_u32(packed_q: const u32[:], w_packed: u32, min_dot: i32, blk_cnt: distinct u32[:]) {
     let i = gpu::gid_x()
     let tid = gpu::tid_x()
     let bid = gpu::bid_x()
@@ -1028,7 +1028,7 @@ fn k_hybrid_quant_scan_u32(packed_q: const u32[:], w_packed: u32, min_dot: i32, 
 #gpu::kernel(256)
 fn k_hybrid_hash_probe_u32(tab_hi: const u32[:], tab_lo: const u32[:], tab_ent: const u32[:],
                            mask: u32, q_hi: const u32[:], q_lo: const u32[:],
-                           out_ent: u32[:]) {
+                           out_ent: distinct u32[:]) {
     let i = gpu::gid_x()
     if i < q_lo.len && i < q_hi.len && i < out_ent.len {
         let target_hi = q_hi[i]
@@ -1089,8 +1089,8 @@ fn load_hash_probe_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel,
 fn k_hybrid_fma_score_topk_f32(f0: const f32[:], f1: const f32[:], f2: const f32[:],
                                tags_u32: const u32[:], want_tag: u32, min_f0: f32,
                                w0: f32, w1: f32, w2: f32, bias: f32, k_blk: u32, nblks: u32,
-                               out_scores: f32[:], out_rows: u32[:],
-                               out_cnt: u32[:], blk_max_sc1: f32[:]) {
+                               out_scores: distinct f32[:], out_rows: distinct u32[:],
+                               out_cnt: distinct u32[:], blk_max_sc1: distinct f32[:]) {
     let tid = gpu::tid_x()
     let bid = gpu::bid_x()
     let n = f0.len as! u32
@@ -1212,8 +1212,8 @@ fn k_hybrid_lut4_topm_f32(codes_u32: const u32[:], f_add: const f32[:], f_rescal
                           pop_cnt: const u32[:], acl_bits: const u32[:], lut_u32: const u32[:],
                           n_vecs: u32, words_per_vec: u32, q_norm_sq: f32, q_sum_rot: f32,
                           vl: f32, delta: f32, m_blk: u32, nblks: u32,
-                          out_scores: f32[:], out_rows: u32[:],
-                          out_cnt: u32[:], blk_max_sc1: f32[:]) {
+                          out_scores: distinct f32[:], out_rows: distinct u32[:],
+                          out_cnt: distinct u32[:], blk_max_sc1: distinct f32[:]) {
     let tid = gpu::tid_x()
     let bid = gpu::bid_x()
     var sm_lut: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
@@ -1970,7 +1970,7 @@ pure fn hybrid_gpu_speedup(st: const HybridState&) -> f64 {
 // and reduces sum/count in `SharedTile<u32, 256>`.
 #gpu::kernel(256)
 fn k_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: u32, bw: u32, thresh: u32,
-                              out_lo: u32[:], out_hi: u32[:], out_cnt: u32[:]) {
+                              out_lo: distinct u32[:], out_hi: distinct u32[:], out_cnt: distinct u32[:]) {
     let i = gpu::gid_x()
     let tid = gpu::tid_x()
     let bid = gpu::bid_x()
@@ -2184,7 +2184,7 @@ fn ngpu_workdeque_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const 
 #gpu::kernel(256)
 fn k_active_pair_reduce_u32(lt: const u32[:], lv: const u32[:],
                             rt: const u32[:], rv: const u32[:],
-                            out_t: u32[:], out_v: u32[:]) {
+                            out_t: distinct u32[:], out_v: distinct u32[:]) {
     let i = gpu::gid_x()
     if i < lt.len && i < lv.len && i < rt.len && i < rv.len && i < out_t.len && i < out_v.len {
         let a = lt[i]

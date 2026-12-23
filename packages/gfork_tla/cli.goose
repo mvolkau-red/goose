@@ -30,6 +30,7 @@ fn print_help() {
     print("  studio    Zero-dep dm-style hypermedia/SSE workbench (Trace/Swimlanes/AnimView/Profiler/Hist/Ego-Graph/Next-Witness)");
     print("  lsp       Pure-Goose TLA+ Language Server (diagnostics, Snowcat hover, go-to-definition, completion)");
     print("  gen-tests 7-language MBT generator (--lang goose|rust|csharp|python|go|java|ts, 100% BFS action-cover)");
+    print("  gpu-arena Resident <5ms GPU BFS arena daemon (tla_ptx1/tla_cubin1/run_epoch/TSTS2)");
     print("  diff-tlc  Side-by-side exact distinct-state parity vs Java TLC (TLA2TOOLS_JAR / --jar)");
     print("  graph     Export state graph (--format=dot|mermaid)");
     print("  lift      Lift eligible safety spec to native Goose @spec::model (-o out.goose)");
@@ -761,6 +762,33 @@ fn main() {
         let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
         let rc, out = gfork_tla::dump_graph(pos[0], cfg_arg, gfmt, tlc_bin, timeout_ms);
         print(out);
+        if rc != 0 { exit(rc); }
+        return;
+    }
+
+    if verb == "gpu-arena" {
+        var cas_root: u8[>..] = [];
+        cas_root.append(".gfork/cas");
+        var bbits: i64 = 16;
+        var fcap: i64 = 65536;
+        var i: i64 = 2;
+        while i < av.len {
+            let a = av[i];
+            if a == "--cas-root" && i + 1 < av.len { set_str(cas_root, av[i + 1]); i += 2; continue; }
+            if a == "--bucket-bits" && i + 1 < av.len {
+                let v, ok = parse_int(av[i + 1]);
+                if !ok || v < 6 || v > 23 { eprint("error: invalid --bucket-bits (expected 6..23): ", av[i + 1]); exit(2); }
+                bbits = v; i += 2; continue;
+            }
+            if a == "--frontier-cap" && i + 1 < av.len {
+                let v, ok = parse_int(av[i + 1]);
+                if !ok || v < 1024 || v > 0x7fffffff { eprint("error: invalid --frontier-cap (expected 1024..2147483647): ", av[i + 1]); exit(2); }
+                fcap = v; i += 2; continue;
+            }
+            reject_unknown_flag(verb, a);
+            i += 1;
+        }
+        let rc = gfork_tla::run_gpu_arena_stdio(cas_root[..], bbits, fcap);
         if rc != 0 { exit(rc); }
         return;
     }

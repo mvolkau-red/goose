@@ -1365,7 +1365,8 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
 #ifndef GS_SPMD
 #define GS_SPMD 1
 #endif
-#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN)
+#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN) || \
+    ((defined(__wasm__) || defined(__wasi__)) && !defined(__wasm_simd128__))
 #undef GS_SPMD
 #define GS_SPMD 0
 #endif

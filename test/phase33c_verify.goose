@@ -76,7 +76,7 @@ pure fn vopr_sim_seed(seed: u64, steps: u32) -> u32 {
 // GPU kernel using shared `vopr_sim_seed` (branchless `match`) + 1-atomic/warp `gpu::warp_alloc_u32`!
 #gpu::kernel(256)
 fn k_vopr_multi_seed(base_seed: u64, num_seeds: u32, steps: u32,
-                     meta: u32[:], fail_seeds: u64[:], fail_steps: u32[:]) {
+                     meta: distinct u32[:], fail_seeds: distinct u64[:], fail_steps: distinct u32[:]) {
     let tid = gpu::gid_x();
     var fail_at: u32 = 0;
     let seed = base_seed + tid;
@@ -96,7 +96,7 @@ fn k_vopr_multi_seed(base_seed: u64, num_seeds: u32, steps: u32,
 
 // Kernel exercising `#bits` byte-header unpack + `gpu::warp_ballot` + 1-byte unit-enum slice ABI!
 #gpu::kernel(256)
-fn k_bits_enum_and_ballot(hdr: const u8[:], ops: const VoprOp[:], out: u32[:]) {
+fn k_bits_enum_and_ballot(hdr: const u8[:], ops: const VoprOp[:], out: distinct u32[:]) {
     let tid = gpu::gid_x();
     let v: u32 = match hdr {
         #bits(ver: u4, flags: u4, tag: u8, payload: u16be, ..) =>

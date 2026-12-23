@@ -876,63 +876,41 @@ struct ParCheck {
             int ad = 0;
             struct AbScope { bool pm_block = false; bool atomic_exit = false; };
             vector<AbScope> ascopes;
-            function<void(Node *)> scan_ret_only = [&](Node *y) {
-                if (!y || found) return;
-                if (Is<Return>(y)) { if (ad > 0) found = true; return; }
-                if (auto ie = Is<IfExpr>(y)) {
-                    if (ie->lowered) { scan_ret_only(ie->lowered); return; }
-                    bool ac = is_atomic_tainted(ie->cond);
-                    if (ac) ad++;
-                    scan_ret_only(ie->thenb);
-                    if (ie->elseb) scan_ret_only(ie->elseb);
-                    if (ac) ad--;
-                    return;
-                }
-                if (auto me = Is<MatchExpr>(y); me && !me->lowered) {
-                    int added = 0;
-                    if (is_atomic_tainted(me->scrutinee)) { ad++; added++; }
-                    for (auto &arm : me->arms) {
-                        if (arm.guard && is_atomic_tainted(arm.guard)) { ad++; added++; }
-                        if (arm.body) scan_ret_only(arm.body);
-                    }
-                    ad -= added;
-                    return;
-                }
-                RunChildren(y, scan_ret_only);
-            };
-            function<void(Node *)> scan = [&](Node *x) {
+            function<void(Node *, bool)> scan = [&](Node *x, bool ret_only) {
                 if (!x || found) return;
-                if (auto eb = Is<EarlyBlock>(x)) {
-                    ascopes.push_back({ eb->pm_block, false });
-                    scan(eb->body);
-                    if (ascopes.back().atomic_exit) ad--;
-                    ascopes.pop_back();
-                    return;
-                }
-                if (Is<While>(x) || Is<ForLoop>(x) || Is<LoopExpr>(x)) {
-                    // Inner loop absorbs its own break/continue, but an atomic-conditioned `return` still exits!
-                    scan_ret_only(x);
-                    return;
-                }
-                if (auto br = Is<Break>(x)) {
-                    if (br->val) scan(br->val);
-                    bool handled = false;
-                    for (int si = (int)ascopes.size() - 1; si >= 0; si--) {
-                        if (br->pm_exit ? !ascopes[si].pm_block : ascopes[si].pm_block) continue;
-                        if (ad > 0 && !ascopes[si].atomic_exit) { ascopes[si].atomic_exit = true; ad++; }
-                        handled = true;
-                        break;
+                if (Is<Return>(x)) { if (ad > 0) found = true; return; }
+                if (!ret_only) {
+                    if (auto eb = Is<EarlyBlock>(x)) {
+                        ascopes.push_back({ eb->pm_block, false });
+                        scan(eb->body, false);
+                        if (ascopes.back().atomic_exit) ad--;
+                        ascopes.pop_back();
+                        return;
                     }
-                    if (!handled && ad > 0) found = true;
-                    return;
+                    if (Is<While>(x) || Is<ForLoop>(x) || Is<LoopExpr>(x)) {
+                        scan(x, true);
+                        return;
+                    }
+                    if (auto br = Is<Break>(x)) {
+                        if (br->val) scan(br->val, false);
+                        bool handled = false;
+                        for (int si = (int)ascopes.size() - 1; si >= 0; si--) {
+                            if (br->pm_exit ? !ascopes[si].pm_block : ascopes[si].pm_block) continue;
+                            if (ad > 0 && !ascopes[si].atomic_exit) { ascopes[si].atomic_exit = true; ad++; }
+                            handled = true;
+                            break;
+                        }
+                        if (!handled && ad > 0) found = true;
+                        return;
+                    }
+                    if (Is<Continue>(x)) { if (ad > 0) found = true; return; }
                 }
-                if (Is<Continue>(x) || Is<Return>(x)) { if (ad > 0) found = true; return; }
                 if (auto ie = Is<IfExpr>(x)) {
-                    if (ie->lowered) { scan(ie->lowered); return; }
+                    if (ie->lowered) { scan(ie->lowered, ret_only); return; }
                     bool ac = is_atomic_tainted(ie->cond);
                     if (ac) ad++;
-                    scan(ie->thenb);
-                    if (ie->elseb) scan(ie->elseb);
+                    scan(ie->thenb, ret_only);
+                    if (ie->elseb) scan(ie->elseb, ret_only);
                     if (ac) ad--;
                     return;
                 }
@@ -941,14 +919,14 @@ struct ParCheck {
                     if (is_atomic_tainted(me->scrutinee)) { ad++; added++; }
                     for (auto &arm : me->arms) {
                         if (arm.guard && is_atomic_tainted(arm.guard)) { ad++; added++; }
-                        if (arm.body) scan(arm.body);
+                        if (arm.body) scan(arm.body, ret_only);
                     }
                     ad -= added;
                     return;
                 }
-                RunChildren(x, scan);
+                RunChildren(x, [&](Node *ch) { scan(ch, ret_only); });
             };
-            scan(root);
+            scan(root, false);
             return found;
         };
         auto check_store_lval = [&](Node *lval, Line ln) {
@@ -1501,10 +1479,35 @@ struct ParCheck {
         walk_cfg(fn->body);
         if (bad) return;
 
-        // 4. Verify no written output buffer (or written SoA column) is read at a non-self index (prevents RAW/WAR races).
+        // 4. Verify no written output buffer (or written SoA column) is read at a non-self index (prevents RAW/WAR races),
+        // and (CP-192b E2) enforce `distinct` (or disjoint element types) when a written GPU slice could alias another slice across threads.
         int r_tid0 = 0;
         set<VarDef *> r_gvars;
         vector<int64_t> r_gconsts;
+        map<VarDef *, bool> param_is_distinct;
+        for (size_t i = 0; i < fn->params.size() && i < fn->sf->params.size(); i++) {
+            param_is_distinct[fn->params[i]] = fn->sf->params[i].isdistinct;
+        }
+        auto slice_elem_may_alias = [](VarDef *a, VarDef *b) -> bool {
+            if (!a || !b || !a->type || !b->type) return true;
+            if (a->type->kind != TY_SLICE || b->type->kind != TY_SLICE || !a->type->sub || !b->type->sub) return false;
+            auto sa = a->type->sub, sb = b->type->sub;
+            // Byte views (`u8[:]`/`i8[:]`) can alias any GPU buffer; aggregates (`struct`/`array`/`enum`) can alias scalar columns.
+            if ((sa->kind == TY_INT && IntBits(sa->intstorage) == 8) ||
+                (sb->kind == TY_INT && IntBits(sb->intstorage) == 8))
+                return true;
+            if (sa->kind != sb->kind) {
+                return sa->kind == TY_STRUCT || sb->kind == TY_STRUCT ||
+                       sa->kind == TY_ARRAY || sb->kind == TY_ARRAY ||
+                       sa->kind == TY_ENUM || sb->kind == TY_ENUM;
+            }
+            if (sa->kind == TY_INT) return sa->intstorage == sb->intstorage;
+            if (sa->kind == TY_FLT) return sa->fltstorage == sb->fltstorage;
+            if (sa->kind == TY_BOOL) return true;
+            if (sa->kind == TY_STRUCT) return sa->struc && sb->struc && sa->struc->st == sb->struc->st;
+            if (sa->kind == TY_ENUM) return sa->enu && sb->enu && sa->enu->en == sb->enu->en;
+            return true;
+        };
         auto check_param_read = [&](VarDef *base, int col, Node *idx, Line ln) {
             if (!base || !param_set.count(base)) return;
             if (atomic_params.count(base)) {
@@ -1513,11 +1516,47 @@ struct ParCheck {
                               "` uses GPU atomics; read it via `gpu::atomic_load_u64` / atomic intrinsics"));
                 return;
             }
+            auto rk = classify_idx(idx);
+            // Cross-parameter GPU buffer alias check against written/atomic slices of the same element type.
+            for (auto ap : atomic_params) {
+                if (ap == base || param_is_distinct[ap] || param_is_distinct[base]) continue;
+                if (slice_elem_may_alias(ap, base)) {
+                    Error(ln, cat("#gpu::kernel `", fn->sf->qname,
+                                  "`: atomic buffer `", ap->name, "` may alias read buffer `", base->name,
+                                  "` (mark one parameter `distinct` to prove disjoint GPU buffers)"));
+                    return;
+                }
+            }
             for (auto &[wk, wkind] : written_param_kind) {
-                if (wk.first != base) continue;
+                if (wk.first != base) {
+                    if (param_is_distinct[wk.first] || param_is_distinct[base]) continue;
+                    if (!slice_elem_may_alias(wk.first, base)) continue;
+                    bool same_col = (wk.second == col) || (wk.second == -1) || (col == -1);
+                    if (!same_col) continue;
+                    // Same element type & neither `distinct`: only safe if read at the thread's own exact write index (e.g. SAXPY y[gid] += x[gid]).
+                    bool same_self = (wkind != IK_ATOMIC_SLOT) && (wkind != IK_NONE) && (rk == wkind) &&
+                                     (wkind != IK_BID_X || r_tid0 > 0);
+                    if (same_self && wkind == IK_GID_2D) {
+                        VarDef *mv = nullptr; int64_t mc = 0;
+                        extract_gid2d_mult(idx, mv, mc);
+                        auto wit = written_gid2d_mult.find(wk);
+                        bool guarded = (mv && r_gvars.count(mv) > 0);
+                        if (!guarded && mc > 0) {
+                            for (auto c : r_gconsts) if (c <= mc) { guarded = true; break; }
+                        }
+                        if (wit == written_gid2d_mult.end() || wit->second != make_pair(mv, mc) || !guarded)
+                            same_self = false;
+                    }
+                    if (!same_self) {
+                        Error(ln, cat("#gpu::kernel `", fn->sf->qname,
+                                      "`: written buffer `", wk.first->name, "` may alias read buffer `", base->name,
+                                      "` across threads (mark one parameter `distinct` to prove disjoint GPU buffers)"));
+                        return;
+                    }
+                    continue;
+                }
                 bool overlaps = (wk.second == col) || (wk.second == -1) || (col == -1);
                 if (!overlaps) continue;
-                auto rk = classify_idx(idx);
                 bool ok_read = (wkind != IK_ATOMIC_SLOT) && (rk == wkind) &&
                                (wkind != IK_BID_X || r_tid0 > 0);
                 if (ok_read && wkind == IK_GID_2D) {
@@ -1598,6 +1637,43 @@ struct ParCheck {
             RunChildren(n, check_reads);
         };
         check_reads(fn->body);
+        if (!bad) {
+            // Also reject potential write-write cross-thread aliasing between two non-distinct slices of the same element type.
+            for (auto it1 = written_param_kind.begin(); it1 != written_param_kind.end() && !bad; ++it1) {
+                for (auto ap : atomic_params) {
+                    if (ap == it1->first.first || param_is_distinct[ap] || param_is_distinct[it1->first.first]) continue;
+                    if (slice_elem_may_alias(ap, it1->first.first)) {
+                        Error(fn->sf->line, cat("#gpu::kernel `", fn->sf->qname,
+                                                "`: written buffer `", it1->first.first->name,
+                                                "` may alias atomic buffer `", ap->name,
+                                                "` (mark one parameter `distinct` to prove disjoint GPU buffers)"));
+                        break;
+                    }
+                }
+                if (bad) break;
+                auto it2 = it1;
+                for (++it2; it2 != written_param_kind.end(); ++it2) {
+                    auto p1 = it1->first.first, p2 = it2->first.first;
+                    if (p1 == p2 || param_is_distinct[p1] || param_is_distinct[p2]) continue;
+                    if (!slice_elem_may_alias(p1, p2)) continue;
+                    bool same_col = (it1->first.second == it2->first.second) || it1->first.second == -1 || it2->first.second == -1;
+                    if (!same_col) continue;
+                    bool gid2d_mismatch = false;
+                    if (it1->second == IK_GID_2D && it2->second == IK_GID_2D) {
+                        auto m1 = written_gid2d_mult.find(it1->first);
+                        auto m2 = written_gid2d_mult.find(it2->first);
+                        if (m1 == written_gid2d_mult.end() || m2 == written_gid2d_mult.end() || m1->second != m2->second)
+                            gid2d_mismatch = true;
+                    }
+                    if (it1->second == IK_ATOMIC_SLOT || it2->second == IK_ATOMIC_SLOT || it1->second != it2->second || gid2d_mismatch) {
+                        Error(fn->sf->line, cat("#gpu::kernel `", fn->sf->qname,
+                                                "`: written buffer `", p1->name, "` may alias written buffer `", p2->name,
+                                                "` across threads (mark one parameter `distinct` to prove disjoint GPU buffers)"));
+                        break;
+                    }
+                }
+            }
+        }
         if (!bad && !uses_barrier && !uses_warp && !uses_wg_geom && total_smem == 0 && atomic_params.empty()) {
             ast.gpu_pure_elem.insert(fn);
         }

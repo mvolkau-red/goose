@@ -89,7 +89,7 @@ import gpu;
 soa struct State3W { w0: u32, w1: u32, w2: u32 }
 
 #gpu::kernel(256)
-fn k_50a1_ptx(states: State3W[:], cur_len: u32, flags: u32[:], out: i32[:]) {
+fn k_50a1_ptx(states: State3W[:], cur_len: u32, flags: distinct u32[:], out: distinct i32[:]) {
     let idx = gpu::gid_x();
     var active = false;
     var acc: i32 = 0;
@@ -111,7 +111,7 @@ fn k_50a1_ptx(states: State3W[:], cur_len: u32, flags: u32[:], out: i32[:]) {
 }
 
 #gpu::kernel(256)
-fn k_50a1_vk(states: State3W[:], cur_len: u32, flags: u32[:], out: i32[:]) {
+fn k_50a1_vk(states: State3W[:], cur_len: u32, flags: distinct u32[:], out: distinct i32[:]) {
     let idx = gpu::gid_x();
     if idx < cur_len && idx < states.len && idx < flags.len && idx < out.len {
         let a = states[idx].w0;

@@ -190,8 +190,8 @@ const BENCH_MAX: u64 = 63; // 64^4 = 16,777,216 exact states
 
 #gpu::kernel(256)
 fn k_bfs_small_ok(cur_front: const u64[:], cur_len: u32,
-                  nxt_front: u64[:], seen: u64[:], table_mask: u32,
-                  meta: u32[:], viol: u64[:]) {
+                  nxt_front: distinct u64[:], seen: distinct u64[:], table_mask: u32,
+                  meta: distinct u32[:], viol: distinct u64[:]) {
     let gid = gpu::gid_x();
     if gid < cur_len && gid < cur_front.len {
         let key = cur_front[gid];
@@ -243,8 +243,8 @@ fn k_bfs_small_ok(cur_front: const u64[:], cur_len: u32,
 
 #gpu::kernel(256)
 fn k_bfs_small_bug(cur_front: const u64[:], cur_len: u32,
-                   nxt_front: u64[:], seen: u64[:], table_mask: u32,
-                   meta: u32[:], viol: u64[:]) {
+                   nxt_front: distinct u64[:], seen: distinct u64[:], table_mask: u32,
+                   meta: distinct u32[:], viol: distinct u64[:]) {
     let gid = gpu::gid_x();
     if gid < cur_len && gid < cur_front.len {
         let key = cur_front[gid];
@@ -293,8 +293,8 @@ fn k_bfs_small_bug(cur_front: const u64[:], cur_len: u32,
 
 #gpu::kernel(256)
 fn k_bfs_bench_16m(cur_front: const u64[:], cur_len: u32,
-                   nxt_front: u64[:], seen: u64[:], table_mask: u32,
-                   meta: u32[:], viol: u64[:]) {
+                   nxt_front: distinct u64[:], seen: distinct u64[:], table_mask: u32,
+                   meta: distinct u32[:], viol: distinct u64[:]) {
     let gid = gpu::gid_x();
     if gid < cur_len && gid < cur_front.len {
         let key = cur_front[gid];

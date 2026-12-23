@@ -611,16 +611,42 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
             return p;
         }
     }
+    size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
+    if (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)) return NULL;
     size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
     if (prev == (size_t)-1) return NULL;
-    if (sizeof(uintptr_t) == 4 && prev + pages >= 65536u) return NULL;
     return (uint8_t *)(prev * 65536u);
 }
 
 static void gs_release_region(const gs_region *r) {
-    if (r->base && gs_wasm_nfree < 128) {
-        gs_wasm_freelist[gs_wasm_nfree].base = r->base;
-        gs_wasm_freelist[gs_wasm_nfree].size = r->size;
+    if (!r->base || r->size == 0) return;
+    uint8_t *base = r->base;
+    size_t size = r->size;
+    /* Coalesce adjacent freed regions so repeated reserve/release never exhausts the 128-slot freelist. */
+    int merged = 1;
+    while (merged) {
+        merged = 0;
+        for (int i = 0; i < gs_wasm_nfree; i++) {
+            uint8_t *fb = gs_wasm_freelist[i].base;
+            size_t fs = gs_wasm_freelist[i].size;
+            if (fb + fs == base) {
+                base = fb;
+                size += fs;
+                gs_wasm_freelist[i] = gs_wasm_freelist[--gs_wasm_nfree];
+                merged = 1;
+                break;
+            }
+            if (base + size == fb) {
+                size += fs;
+                gs_wasm_freelist[i] = gs_wasm_freelist[--gs_wasm_nfree];
+                merged = 1;
+                break;
+            }
+        }
+    }
+    if (gs_wasm_nfree < 128) {
+        gs_wasm_freelist[gs_wasm_nfree].base = base;
+        gs_wasm_freelist[gs_wasm_nfree].size = size;
         gs_wasm_nfree++;
     }
 }
@@ -926,12 +952,17 @@ GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need
         if (extra > max_add) extra = deficit;
         size_t pages = (size_t)((extra + 65535ull) / 65536ull);
         if ((uint64_t)pages * 65536ull > max_add) pages = (size_t)(max_add / 65536ull);
+        if (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)) {
+            pages = cur_pages < 65535u ? (65535u - cur_pages) : 0u;
+        }
         if (pages == 0 || (uint64_t)pages * 65536ull < deficit) gs_stack_overflow(top);
         size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
         if (prev == (size_t)-1) {
             /* Retry with exact minimum pages needed before giving up. */
             pages = (size_t)((deficit + 65535ull) / 65536ull);
-            if ((uint64_t)pages * 65536ull > max_add) gs_stack_overflow(top);
+            if ((uint64_t)pages * 65536ull > max_add ||
+                (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)))
+                gs_stack_overflow(top);
             prev = (size_t)__builtin_wasm_memory_grow(0, pages);
             if (prev == (size_t)-1) gs_stack_overflow(top);
         }
@@ -992,7 +1023,19 @@ GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need
 GS_API void gs_wasm_promote_tail(gs_stack *stack) {
 #if GS_GROW_CHECK && (defined(__wasm__) || defined(__wasi__))
     if (!stack) return;
-    uint64_t mem_end = (uint64_t)(size_t)__builtin_wasm_memory_size(0) * 65536ull;
+    /* CP-193a: Pre-warm dlmalloc below GS(0) before promoting GS(0) to mem_end so libc/stdio/PageBuf
+       allocations reuse dlmalloc's arena instead of advancing mem_end via sbrk and capping GS(0). */
+    static int gs_wasm_heap_warmed = 0;
+    if (!gs_wasm_heap_warmed) {
+        gs_wasm_heap_warmed = 1;
+        void * volatile warm = malloc(262144u);
+        if (warm) {
+            ((volatile uint8_t *)warm)[0] = 0;
+            free((void *)warm);
+        }
+    }
+    size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
+    uint64_t mem_end = (uint64_t)cur_pages * 65536ull;
     if ((uint64_t)(uintptr_t)stack->lim == mem_end) return;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
@@ -1002,8 +1045,9 @@ GS_API void gs_wasm_promote_tail(gs_stack *stack) {
         size_t usable = r->usable;
         size_t pages = (usable + 65535u) / 65536u;
         if (pages == 0) pages = 1;
+        if (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)) return;
         size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
-        if (prev == (size_t)-1 || (sizeof(uintptr_t) == 4 && prev + pages >= 65536u)) return;
+        if (prev == (size_t)-1) return;
         gs_release_region(r);
         uint8_t *p = (uint8_t *)(prev * 65536u);
         size_t bytes = pages * 65536u;
@@ -2114,11 +2158,77 @@ static GS_INLINE int gs_neon_ctz64(uint64_t m) { unsigned long i; _BitScanForwar
 #define GS_BMASK_FIRST(m) (__builtin_ctzll(m) >> 2)
 #endif
 
+#elif !defined(__TINYC__) && defined(__wasm_simd128__)
+#define GS_SCAN_WASM128 1
+#include <wasm_simd128.h>
+#define GS_SSSE3
+
+static void gs_scan_init(void) {}
+
+typedef struct { v128_t a, b, c, flip; } gs_bsm;
+
+static const uint8_t gs_bsm_bits_w[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+
+static GS_INLINE void gs_bsm_init(gs_bsm *m, const gs_byteset *s, int tables) {
+    if (tables) {
+        m->a = wasm_v128_load(s->lo);
+        m->b = wasm_v128_load(s->hi);
+        m->c = wasm_v128_load(gs_bsm_bits_w);
+        m->flip = wasm_i8x16_splat(0);
+    } else {
+        m->a = wasm_i8x16_splat((int8_t)s->bytes[0]);
+        m->b = wasm_i8x16_splat((int8_t)s->bytes[1]);
+        m->c = wasm_i8x16_splat((int8_t)s->bytes[2]);
+        m->flip = wasm_i8x16_splat(s->invert ? -1 : 0);
+    }
+}
+
+static GS_INLINE v128_t gs_bsm_test(const gs_bsm *m, int k, v128_t x) {
+    v128_t r;
+    if (k == 1) {
+        r = wasm_i8x16_eq(x, m->a);
+    } else if (k == 2) {
+        r = wasm_v128_or(wasm_i8x16_eq(x, m->a), wasm_i8x16_eq(x, m->b));
+    } else if (k == 3) {
+        r = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(x, m->a), wasm_i8x16_eq(x, m->b)),
+                         wasm_i8x16_eq(x, m->c));
+    } else {
+        r = wasm_u8x16_le(wasm_i8x16_sub(x, m->a), m->b);
+    }
+    return wasm_v128_xor(r, m->flip);
+}
+
+static GS_INLINE v128_t gs_bsm_tables(const gs_bsm *m, v128_t x) {
+    v128_t low4 = wasm_i8x16_splat((int8_t)0x8f);
+    v128_t hi_idx = wasm_v128_and(wasm_v128_xor(x, wasm_i8x16_splat((int8_t)0x80)), low4);
+    v128_t lo_idx = wasm_v128_and(x, low4);
+    v128_t b_idx = wasm_u8x16_shr(x, 4);
+#ifdef __wasm_relaxed_simd__
+    v128_t lo = wasm_i8x16_relaxed_swizzle(m->a, lo_idx);
+    v128_t hi = wasm_i8x16_relaxed_swizzle(m->b, hi_idx);
+    v128_t bit = wasm_i8x16_relaxed_swizzle(m->c, b_idx);
+#else
+    v128_t lo = wasm_i8x16_swizzle(m->a, lo_idx);
+    v128_t hi = wasm_i8x16_swizzle(m->b, hi_idx);
+    v128_t bit = wasm_i8x16_swizzle(m->c, b_idx);
+#endif
+    return wasm_i8x16_eq(wasm_v128_and(wasm_v128_or(lo, hi), bit), bit);
+}
+
+#define GS_LOAD(q) wasm_v128_load(q)
+#define GS_AND(x, y) wasm_v128_and(x, y)
+
+typedef unsigned gs_bmask;
+#define GS_BMASK(v) ((unsigned)wasm_i8x16_bitmask(v))
+#define GS_BMASK16(v) ((uint32_t)wasm_i8x16_bitmask(v))
+#define GS_BMASK_DROP(m, k) ((m) >> (k))
+#define GS_BMASK_FIRST(m) __builtin_ctz(m)
+
 #else
 static void gs_scan_init(void) {}
 #endif
 
-#if defined(GS_SCAN_SSE2) || defined(GS_SCAN_NEON)
+#if defined(GS_SCAN_SSE2) || defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
 /* The block loop of a search over n >= W positions for the bytes TEST
    finds in a block of W bytes, which LOAD loads and MASK turns into a
    gs_bmask. */
@@ -2347,7 +2457,7 @@ GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) {
 #ifdef GS_SCAN_SSE2
     if (n >= 16 && s->kind != 5) return gs_scan_any_blocks(p, n, s);
     if (n >= 16 && gs_cpu_ssse3) return gs_scan_any_tables(p, n, s);
-#elif defined(GS_SCAN_NEON)
+#elif defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
     if (n >= 16) return s->kind != 5 ? gs_scan_any_blocks(p, n, s) : gs_scan_any_tables(p, n, s);
 #endif
     return gs_scan_any_bytes(p, n, s);
@@ -2374,7 +2484,7 @@ GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set) {
         if (s->kind != 5) return gs_scan_mask64_blocks(p, s);
         if (gs_cpu_ssse3) return gs_scan_mask64_tables(p, s);
     }
-#elif defined(GS_SCAN_NEON)
+#elif defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
     if (n == 64) {
         return s->kind != 5 ? gs_scan_mask64_blocks(p, s) : gs_scan_mask64_tables(p, s);
     }
@@ -2404,7 +2514,7 @@ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t 
 #ifdef GS_SCAN_SSE2
     if (np >= 16 && sa->kind != 5 && sb->kind != 5) return gs_scan_pair_blocks(p, np, sa, d, sb);
     if (np >= 16 && gs_cpu_ssse3) return gs_scan_pair_tables(p, np, sa, d, sb);
-#elif defined(GS_SCAN_NEON)
+#elif defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
     if (np >= 16) {
         if (sa->kind != 5 && sb->kind != 5) return gs_scan_pair_blocks(p, np, sa, d, sb);
         return gs_scan_pair_tables(p, np, sa, d, sb);

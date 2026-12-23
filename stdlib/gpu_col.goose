@@ -26,7 +26,7 @@ fn k_filter_project_u32(n: u32, thresh: f32, metrics: const f32[:], vals: const 
 // Grid stride is derived dynamically from `block_sums.len * 256` (`gx == block_sums.len`).
 #gpu::kernel(256)
 fn k_fused_filter_sum_u32(n: u32, thresh: f32, metrics: const f32[:], vals: const u32[:],
-                          block_sums: u64[:], block_cnts: u32[:]) {
+                          block_sums: distinct u64[:], block_cnts: distinct u32[:]) {
     if block_sums.len == 0 { return; }
     var s_sum: gpu::SharedTile<u64, 256> = gpu::SharedTile<u64, 256> { data: [0; 256] };
     var s_cnt: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] };
@@ -89,10 +89,10 @@ fn k_fused_filter_sum_u32(n: u32, thresh: f32, metrics: const f32[:], vals: cons
 fn k_fused_filter_groupby8_u32(
     n: u32, thresh: f32,
     grps: const u32[:], metrics: const f32[:], vals: const u32[:],
-    out_s0: u64[:], out_s1: u64[:], out_s2: u64[:], out_s3: u64[:],
-    out_s4: u64[:], out_s5: u64[:], out_s6: u64[:], out_s7: u64[:],
-    out_c0: u32[:], out_c1: u32[:], out_c2: u32[:], out_c3: u32[:],
-    out_c4: u32[:], out_c5: u32[:], out_c6: u32[:], out_c7: u32[:]
+    out_s0: distinct u64[:], out_s1: distinct u64[:], out_s2: distinct u64[:], out_s3: distinct u64[:],
+    out_s4: distinct u64[:], out_s5: distinct u64[:], out_s6: distinct u64[:], out_s7: distinct u64[:],
+    out_c0: distinct u32[:], out_c1: distinct u32[:], out_c2: distinct u32[:], out_c3: distinct u32[:],
+    out_c4: distinct u32[:], out_c5: distinct u32[:], out_c6: distinct u32[:], out_c7: distinct u32[:]
 ) {
     if out_s0.len == 0 { return; }
     var s_a: gpu::SharedTile<u64, 256> = gpu::SharedTile<u64, 256> { data: [0; 256] };
@@ -303,7 +303,7 @@ pure fn smem_dfa_match_cpu(dfa: const SmemDfa&, s: const u8[:]) -> bool {
 fn k_smem_dfa_filter(n: u32, accept_mask: u64,
                      cls_tbl: const u32[:], dfa_tbl: const u32[:],
                      str_offs: const u32[:], str_data: const u8[:],
-                     hit_cnt: u32[:], out_hits: u32[:], warp_pop_out: u32[:]) {
+                     hit_cnt: distinct u32[:], out_hits: distinct u32[:], warp_pop_out: distinct u32[:]) {
     if hit_cnt.len == 0 { return; }
     var s_cls: gpu::SharedTile<u32, 256>;
     var s_dfa: gpu::SharedTile<u32, 256>;

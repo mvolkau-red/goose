@@ -42,9 +42,10 @@ struct BuildOptions {
     bool jcc_align = false;   // CP-188a: opt-in --jcc-align (-mbranches-within-32B-boundaries, NEVER default!)
     int simdmin = 0;          // --simd: the instruction-set level the program's C is built for
     string cert_json;         // Stage 48A: `goose build --verdict=full` `.note.gfork.cert` / `.gfcert` JSON payload
+    bool wasm_tail_call = false; // CP-193a: opt-in --tail-call (-mtail-call on wasm32)
 
     bool HasCustomProfile() const {
-        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align || simdmin != 0;
+        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align || simdmin != 0 || wasm_tail_call;
     }
 };
 
@@ -128,6 +129,7 @@ struct Builder {
         }
         if (!opts.fp_contract.empty()) Append(tag, "-fpc_", opts.fp_contract);
         if (opts.jcc_align) tag += "-jcc32";
+        if (opts.wasm_tail_call && IsWasm()) tag += "-tc";
         if (include_pic && (opts.shared || opts.staticlib)) tag += "-pic";
         return tag;
     }
@@ -241,6 +243,7 @@ struct Builder {
             } else if (opts.cpu != "no-simd") {
                 f.push_back("-msimd128");
             }
+            if (opts.wasm_tail_call) f.push_back("-mtail-call");
         }
         if (with_remarks && opts.opt_remarks && tc.name != "tcc") {
             bool want_vec = false, want_slp = false, want_inline = false, want_regalloc = false;

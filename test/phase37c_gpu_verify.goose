@@ -93,7 +93,7 @@ fn k_2d_early_ret_37c(w: u32, h: u32, src: const u32[:], dst: u32[:]) {
 
 // Valid bounded atomic-probe `while` loop (must NOT be falsely rejected as an unbounded LBE spin-wait!).
 #gpu::kernel(256)
-fn k_bounded_probe_37c(locks: u32[:], out: u32[:]) {
+fn k_bounded_probe_37c(locks: u32[:], out: distinct u32[:]) {
     let i = gpu::gid_x()
     if i < locks.len && i < out.len {
         var tries: u32 = 0

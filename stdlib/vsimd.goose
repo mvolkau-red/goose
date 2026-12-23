@@ -651,7 +651,7 @@ extern fn avx2_fastscan32_lut4_acc(lut32: const u8[:], packed: const u8[:], cbyt
 // Hardware AVX2/SSE2/NEON byte occurrence counter (64 bytes/iter via 2x `u8x32` + `popcount`).
 simd fn count_byte(s: const u8[:], target: u8) -> i64
 ensures result >= 0 && result <= s.len {
-    #if !BUILD_RELEASE {
+    #if !BUILD_RELEASE && TARGET_OS != "wasi" {
         if s.len >= 32 {
             let r = avx2_count_byte(s, target);
             if r >= 0 && r <= s.len { return r; }
@@ -723,7 +723,7 @@ inline fn fastscan32_lut4_acc_in(lut32: const u8[:], packed_blk: const u8[:], cb
 }
 
 simd fn fastscan32_lut4_acc(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64, totals_out: u32[:]) {
-    #if !BUILD_RELEASE {
+    #if !BUILD_RELEASE && TARGET_OS != "wasi" {
         assert(cbytes >= 0 && cbytes <= 16777216 && (cbytes & 1) == 0);
         assert(totals_out.len >= 32 && packed_blk.len / 32 >= cbytes && lut32.len / 64 >= cbytes);
         avx2_fastscan32_lut4_acc(lut32, packed_blk, cbytes, totals_out[0]);

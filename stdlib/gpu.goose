@@ -1341,6 +1341,46 @@ trusted fn load_ptx(ctx: const DeviceContext&, ptx: const u8[:], entry: const u8
     return Kernel { ctx: ctx.ctx, mod_h: m, fn_h: f, backend: Backend.Cuda, block_x: bx, block_y: by, block_z: bz, flags: bflags, meta: m0, meta_len: 0 }, true
 }
 
+// Stage 50B: CUDA driver version + SM arch key for `tla_cubin1` L2 SASS CAS (`(ptx_blake3, sm_arch, driver_ver)`).
+fn cuda_driver_sig(ctx: const DeviceContext&, out: u8[>..]&) {
+    out.clear()
+    if ctx.backend != Backend.Cuda {
+        out.append("non_cuda")
+        return
+    }
+    let drv = cuda_rt::driver_version()
+    format(out, "sm_", ctx.sm_major, ctx.sm_minor, "_drv_", drv)
+}
+
+// Links PTX into device-native CUBIN bytes via `cuLinkComplete` for `tla_cubin1` L2 caching.
+fn ptx_to_cubin(ctx: const DeviceContext&, ptx: const u8[:], out: u8[>..]&) -> bool {
+    out.clear()
+    if ctx.backend != Backend.Cuda || ptx.len == 0 { return false }
+    assert(ctx.ctx != 0 && cuda_rt::ctx_bind(ctx.ctx) == 0)
+    return cuda_rt::ptx_to_cubin(ptx, out) > 0
+}
+
+// Loads pre-linked CUBIN directly via `cuModuleLoadDataEx` (0.8-2 ms, skipping PTX JIT).
+trusted fn compile_cubin(ctx: const DeviceContext&, cubin: const u8[:], entry: const u8[:],
+                 bx: u32 = 256, by: u32 = 1, bz: u32 = 1) -> linear Kernel, bool {
+    assert(ctx.ctx != 0 && ctx.stream != 0)
+    let m0: u8[64] = [0; 64]
+    if ctx.backend == Backend.CpuEmu {
+        let ok = cubin.len > 0 && entry.len > 0
+        return Kernel { ctx: ctx.ctx, mod_h: if ok { 1 } else { 0 }, fn_h: if ok { 1 } else { 0 }, backend: Backend.CpuEmu, block_x: bx, block_y: by, block_z: bz, flags: 0, meta: m0, meta_len: 0 }, ok
+    }
+    if ctx.backend != Backend.Cuda || cubin.len == 0 { return empty_kernel(ctx.backend), false }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let m = cuda_rt::module_load_cubin(cubin)
+    if m == 0 { return empty_kernel(Backend.Cuda), false }
+    let f = cuda_rt::module_get_fn(m, entry)
+    if f == 0 {
+        cuda_rt::module_unload(m)
+        return empty_kernel(Backend.Cuda), false
+    }
+    return Kernel { ctx: ctx.ctx, mod_h: m, fn_h: f, backend: Backend.Cuda, block_x: bx, block_y: by, block_z: bz, flags: 0, meta: m0, meta_len: 0 }, true
+}
+
 trusted fn load_spirv(ctx: const DeviceContext&, gshd: const u8[:], meta_tags: const u8[:], bflags: u8 = 0) -> linear Kernel, bool {
     assert(ctx.ctx != 0 && ctx.stream != 0)
     var m0: u8[64] = [0; 64]

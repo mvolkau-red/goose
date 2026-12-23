@@ -7,8 +7,8 @@ import std, sim, time, binary, storage_sim, gfork_core, gfork_stream, gpu, gpu_b
 
 #gpu::kernel(256)
 fn k_demo_ring_bfs_u32(cur: const u32[:], cur_len: u32,
-                       nxt: u32[:], seen: u32[:], table_mask: u32,
-                       meta: u32[:], viol: u32[:]) {
+                       nxt: distinct u32[:], seen: distinct u32[:], table_mask: u32,
+                       meta: distinct u32[:], viol: distinct u32[:]) {
     let i = gpu::gid_x();
     if i >= cur_len || i >= cur.len || seen.len == 0 || meta.len < 4 { return; }
     let st = cur[i] - 1;

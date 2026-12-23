@@ -1406,13 +1406,13 @@ GS_API int64_t gs_worker_id(void) { return gs_current_thread_id; }
 /* The reservation limit only decreases during a program. No lock is held
    while asking the OS for the region itself. */
 static size_t gs_region_limit(size_t cap) {
-    #if GS_NEED_THREADS
+    #if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
         static gs_mutex mutex = GS_MUTEX_INIT;
         gs_mutex_lock(&mutex);
     #endif
     if (cap < gs_region_usable) gs_region_usable = cap;
     size_t usable = gs_region_usable;
-    #if GS_NEED_THREADS
+    #if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
         gs_mutex_unlock(&mutex);
     #endif
     return usable;

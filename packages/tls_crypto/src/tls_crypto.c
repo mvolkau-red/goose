@@ -184,6 +184,8 @@ typedef struct {
     long (*SSL_CTX_ctrl)(void *ctx, int cmd, long larg, void *parg);
     int (*SSL_CTX_set_min_proto_version)(void *ctx, uint16_t version);
     void (*SSL_CTX_set_verify)(void *ctx, int mode, void *cb);
+    int (*SSL_get_verify_mode)(const void *ssl);
+    int (*SSL_CTX_set1_groups_list)(void *ctx, const char *list);
     int (*SSL_CTX_set_default_verify_paths)(void *ctx);
     void *(*SSL_CTX_get_cert_store)(const void *ctx);
     int (*SSL_CTX_use_certificate)(void *ctx, void *x);
@@ -301,7 +303,7 @@ static int tc_key_is_p256(const void *pkey) {
 
 static int tc_key_matches_alg(int32_t alg, const void *pkey) {
     int id = tc_pkey_base_id(pkey);
-    if (alg == TC_ALG_RS256 || alg == TC_ALG_PS256) return id == TC_EVP_PKEY_RSA;
+    if (alg == TC_ALG_RS256 || alg == TC_ALG_PS256) return id == TC_EVP_PKEY_RSA && tc_pkey_bits(pkey) >= 2048;
     if (alg == TC_ALG_ES256) return id == TC_EVP_PKEY_EC && tc_pkey_bits(pkey) == 256 && tc_key_is_p256(pkey);
     if (alg == TC_ALG_ED25519) return id == TC_EVP_PKEY_ED25519;
     return 0;
@@ -464,6 +466,8 @@ static void tc_load_once_impl(void) {
     LOAD_S(SSL_CTX_ctrl);
     LOAD_S_OPT(SSL_CTX_set_min_proto_version);
     LOAD_S(SSL_CTX_set_verify);
+    LOAD_S_OPT(SSL_get_verify_mode);
+    LOAD_S_OPT(SSL_CTX_set1_groups_list);
     LOAD_S(SSL_CTX_set_default_verify_paths);
     LOAD_S(SSL_CTX_get_cert_store);
     LOAD_S(SSL_CTX_use_certificate);
@@ -559,6 +563,8 @@ typedef struct {
     void *ctx;
     uint8_t protos[256];
     unsigned int len;
+    int active_conns;
+    int ctx_freed;
 } tc_alpn_slot_t;
 static tc_alpn_slot_t g_tc_alpn_slots[TC_MAX_ALPN_CTXS];
 
@@ -648,6 +654,7 @@ typedef struct {
     void *ssl;
     void *rbio; /* encrypted bytes from network -> SSL */
     void *wbio; /* encrypted bytes from SSL -> network */
+    int alpn_slot; /* -1 if none, else refcounted slot in g_tc_alpn_slots */
 } tc_conn_t;
 
 uint64_t goose_tls_ctx_new(int32_t is_server, int32_t verify_peer, int32_t min_tls13,
@@ -687,6 +694,20 @@ uint64_t goose_tls_ctx_new(int32_t is_server, int32_t verify_peer, int32_t min_t
                     ? (TC_SSL_VERIFY_PEER | (is_server ? TC_SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0))
                     : TC_SSL_VERIFY_NONE;
     g_tc.SSL_CTX_set_verify(ctx, vmode, NULL);
+    /* CP-195a: RFC 10024 hybrid post-quantum key exchange (`X25519MLKEM768`) with classical fallback. */
+    {
+        const char *pq_groups = "X25519MLKEM768:X25519:P-256";
+        int pq_ok = g_tc.SSL_CTX_set1_groups_list
+                        ? (g_tc.SSL_CTX_set1_groups_list(ctx, pq_groups) == 1)
+                        : (g_tc.SSL_CTX_ctrl(ctx, 92 /* SSL_CTRL_SET_GROUPS_LIST */, 0, (void *)pq_groups) == 1);
+        if (!pq_ok) {
+            tc_clear_ossl_err();
+            const char *cl_groups = "X25519:P-256";
+            if (g_tc.SSL_CTX_set1_groups_list) (void)g_tc.SSL_CTX_set1_groups_list(ctx, cl_groups);
+            else (void)g_tc.SSL_CTX_ctrl(ctx, 92, 0, (void *)cl_groups);
+            tc_clear_ossl_err();
+        }
+    }
 
     if (ca_pem.len > 0) {
         void *bio = tc_bio_from_slice(ca_pem);
@@ -786,8 +807,12 @@ void goose_tls_ctx_free(uint64_t h) {
     tc_pool_lock();
     for (int i = 0; i < TC_MAX_ALPN_CTXS; i++) {
         if (g_tc_alpn_slots[i].ctx == ctx) {
-            g_tc_alpn_slots[i].ctx = NULL;
-            g_tc_alpn_slots[i].len = 0;
+            g_tc_alpn_slots[i].ctx_freed = 1;
+            if (g_tc_alpn_slots[i].active_conns <= 0) {
+                g_tc_alpn_slots[i].ctx = NULL;
+                g_tc_alpn_slots[i].len = 0;
+                g_tc_alpn_slots[i].ctx_freed = 0;
+            }
         }
     }
     tc_pool_unlock();
@@ -832,6 +857,7 @@ int32_t goose_tls_ctx_set_alpn(uint64_t ctx_h, gtc_sl_cu8 protos) {
     }
     g_tc_alpn_slots[slot].ctx = ctx;
     g_tc_alpn_slots[slot].len = (unsigned int)protos.len;
+    g_tc_alpn_slots[slot].ctx_freed = 0;
     memcpy(g_tc_alpn_slots[slot].protos, protos.data, (size_t)protos.len);
     tc_pool_unlock();
     g_tc.SSL_CTX_set_alpn_select_cb(ctx, tc_alpn_select_cb, (void *)(uintptr_t)(slot + 1));
@@ -889,6 +915,12 @@ uint64_t goose_tls_conn_new(uint64_t ctx_h, int32_t is_server, gtc_sl_cu8 sni, g
                     return 0;
                 }
             }
+        } else if (!g_tc.SSL_get_verify_mode ||
+                   (g_tc.SSL_get_verify_mode(ssl) & TC_SSL_VERIFY_PEER) != 0) {
+            /* CP-194a-C: Fail closed on empty SNI/hostname when peer verification is enabled (or unknown). */
+            tc_set_err("tls_conn_new: empty SNI/hostname with verify_peer=1");
+            g_tc.SSL_free(ssl);
+            return 0;
         }
         if (alpn.len > 0) {
             if (!g_tc.SSL_set_alpn_protos ||
@@ -904,13 +936,37 @@ uint64_t goose_tls_conn_new(uint64_t ctx_h, int32_t is_server, gtc_sl_cu8 sni, g
     c->ssl = ssl;
     c->rbio = rbio;
     c->wbio = wbio;
+    c->alpn_slot = -1;
+    if (is_server) {
+        void *ctx = (void *)(uintptr_t)ctx_h;
+        tc_pool_lock();
+        for (int i = 0; i < TC_MAX_ALPN_CTXS; i++) {
+            if (g_tc_alpn_slots[i].ctx == ctx && !g_tc_alpn_slots[i].ctx_freed) {
+                g_tc_alpn_slots[i].active_conns++;
+                c->alpn_slot = i;
+                break;
+            }
+        }
+        tc_pool_unlock();
+    }
     return (uint64_t)(uintptr_t)c;
 }
 
 void goose_tls_conn_free(uint64_t h) {
     if (!h || !g_tc.ok) return;
     tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
+    int slot = c->alpn_slot;
     if (c->ssl) g_tc.SSL_free(c->ssl);
+    if (slot >= 0 && slot < TC_MAX_ALPN_CTXS) {
+        tc_pool_lock();
+        if (g_tc_alpn_slots[slot].active_conns > 0) g_tc_alpn_slots[slot].active_conns--;
+        if (g_tc_alpn_slots[slot].ctx_freed && g_tc_alpn_slots[slot].active_conns == 0) {
+            g_tc_alpn_slots[slot].ctx = NULL;
+            g_tc_alpn_slots[slot].len = 0;
+            g_tc_alpn_slots[slot].ctx_freed = 0;
+        }
+        tc_pool_unlock();
+    }
     free(c);
 }
 
@@ -1202,7 +1258,12 @@ int32_t goose_tls_keygen_pem(int32_t alg, gs_rref priv_pem_out, gs_rref pub_pem_
             tc_append_bytes(pub_pem_out, (const uint8_t *)p2, (int64_t)l2);
         } else ok = 0;
     }
-    if (b1) g_tc.BIO_free(b1);
+    if (b1) {
+        char *p1 = NULL;
+        long l1 = g_tc.BIO_ctrl(b1, TC_BIO_CTRL_INFO, 0, &p1);
+        if (p1 && l1 > 0) tc_secure_zero(p1, (size_t)l1);
+        g_tc.BIO_free(b1);
+    }
     if (b2) g_tc.BIO_free(b2);
     g_tc.EVP_PKEY_free(pkey);
     if (!ok) tc_capture_ossl_err("PEM_write_bio");

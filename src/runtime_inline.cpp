@@ -1455,7 +1455,8 @@ R"GSRT(   The other implementation is x86 intrinsics (runtime_lanes.h, which the
 #ifndef GS_SPMD
 #define GS_SPMD 1
 #endif
-#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN)
+#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN) || \
+    ((defined(__wasm__) || defined(__wasi__)) && !defined(__wasm_simd128__))
 #undef GS_SPMD
 #define GS_SPMD 0
 #endif
@@ -3713,17 +3714,43 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
             return p;
         }
     }
+    size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
+    if (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)) return NULL;
     size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
     if (prev == (size_t)-1) return NULL;
-    if (sizeof(uintptr_t) == 4 && prev + pages >= 65536u) return NULL;
     return (uint8_t *)(prev * 65536u);
 }
 
 )GSRT"
 R"GSRT(static void gs_release_region(const gs_region *r) {
-    if (r->base && gs_wasm_nfree < 128) {
-        gs_wasm_freelist[gs_wasm_nfree].base = r->base;
-        gs_wasm_freelist[gs_wasm_nfree].size = r->size;
+    if (!r->base || r->size == 0) return;
+    uint8_t *base = r->base;
+    size_t size = r->size;
+    /* Coalesce adjacent freed regions so repeated reserve/release never exhausts the 128-slot freelist. */
+    int merged = 1;
+    while (merged) {
+        merged = 0;
+        for (int i = 0; i < gs_wasm_nfree; i++) {
+            uint8_t *fb = gs_wasm_freelist[i].base;
+            size_t fs = gs_wasm_freelist[i].size;
+            if (fb + fs == base) {
+                base = fb;
+                size += fs;
+                gs_wasm_freelist[i] = gs_wasm_freelist[--gs_wasm_nfree];
+                merged = 1;
+                break;
+            }
+            if (base + size == fb) {
+                size += fs;
+                gs_wasm_freelist[i] = gs_wasm_freelist[--gs_wasm_nfree];
+                merged = 1;
+                break;
+            }
+        }
+    }
+    if (gs_wasm_nfree < 128) {
+        gs_wasm_freelist[gs_wasm_nfree].base = base;
+        gs_wasm_freelist[gs_wasm_nfree].size = size;
         gs_wasm_nfree++;
     }
 }
@@ -4052,12 +4079,17 @@ GS_API void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need
         if (extra > max_add) extra = deficit;
         size_t pages = (size_t)((extra + 65535ull) / 65536ull);
         if ((uint64_t)pages * 65536ull > max_add) pages = (size_t)(max_add / 65536ull);
+        if (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)) {
+            pages = cur_pages < 65535u ? (65535u - cur_pages) : 0u;
+        }
         if (pages == 0 || (uint64_t)pages * 65536ull < deficit) gs_stack_overflow(top);
         size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
         if (prev == (size_t)-1) {
             /* Retry with exact minimum pages needed before giving up. */
             pages = (size_t)((deficit + 65535ull) / 65536ull);
-            if ((uint64_t)pages * 65536ull > max_add) gs_stack_overflow(top);
+            if ((uint64_t)pages * 65536ull > max_add ||
+                (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)))
+                gs_stack_overflow(top);
             prev = (size_t)__builtin_wasm_memory_grow(0, pages);
             if (prev == (size_t)-1) gs_stack_overflow(top);
         }
@@ -4119,7 +4151,19 @@ R"GSRT(/* On WASM, if `gs_init_globals` allocated global stacks after `GS(0)` an
 GS_API void gs_wasm_promote_tail(gs_stack *stack) {
 #if GS_GROW_CHECK && (defined(__wasm__) || defined(__wasi__))
     if (!stack) return;
-    uint64_t mem_end = (uint64_t)(size_t)__builtin_wasm_memory_size(0) * 65536ull;
+    /* CP-193a: Pre-warm dlmalloc below GS(0) before promoting GS(0) to mem_end so libc/stdio/PageBuf
+       allocations reuse dlmalloc's arena instead of advancing mem_end via sbrk and capping GS(0). */
+    static int gs_wasm_heap_warmed = 0;
+    if (!gs_wasm_heap_warmed) {
+        gs_wasm_heap_warmed = 1;
+        void * volatile warm = malloc(262144u);
+        if (warm) {
+            ((volatile uint8_t *)warm)[0] = 0;
+            free((void *)warm);
+        }
+    }
+    size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
+    uint64_t mem_end = (uint64_t)cur_pages * 65536ull;
     if ((uint64_t)(uintptr_t)stack->lim == mem_end) return;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
@@ -4129,8 +4173,9 @@ GS_API void gs_wasm_promote_tail(gs_stack *stack) {
         size_t usable = r->usable;
         size_t pages = (usable + 65535u) / 65536u;
         if (pages == 0) pages = 1;
+        if (sizeof(uintptr_t) == 4 && (pages >= 65536u || cur_pages + pages >= 65536u)) return;
         size_t prev = (size_t)__builtin_wasm_memory_grow(0, pages);
-        if (prev == (size_t)-1 || (sizeof(uintptr_t) == 4 && prev + pages >= 65536u)) return;
+        if (prev == (size_t)-1) return;
         gs_release_region(r);
         uint8_t *p = (uint8_t *)(prev * 65536u);
         size_t bytes = pages * 65536u;
@@ -5308,12 +5353,87 @@ static GS_INLINE int gs_neon_ctz64(uint64_t m) { unsigned long i; _BitScanForwar
 #endif
 
 )GSRT"
+R"GSRT(#elif !defined(__TINYC__) && defined(__wasm_simd128__)
+#define GS_SCAN_WASM128 1
+#include <wasm_simd128.h>
+#define GS_SSSE3
+
+)GSRT"
+R"GSRT(static void gs_scan_init(void) {}
+
+)GSRT"
+R"GSRT(typedef struct { v128_t a, b, c, flip; } gs_bsm;
+
+)GSRT"
+R"GSRT(static const uint8_t gs_bsm_bits_w[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+
+)GSRT"
+R"GSRT(static GS_INLINE void gs_bsm_init(gs_bsm *m, const gs_byteset *s, int tables) {
+    if (tables) {
+        m->a = wasm_v128_load(s->lo);
+        m->b = wasm_v128_load(s->hi);
+        m->c = wasm_v128_load(gs_bsm_bits_w);
+        m->flip = wasm_i8x16_splat(0);
+    } else {
+        m->a = wasm_i8x16_splat((int8_t)s->bytes[0]);
+        m->b = wasm_i8x16_splat((int8_t)s->bytes[1]);
+        m->c = wasm_i8x16_splat((int8_t)s->bytes[2]);
+        m->flip = wasm_i8x16_splat(s->invert ? -1 : 0);
+    }
+}
+
+)GSRT"
+R"GSRT(static GS_INLINE v128_t gs_bsm_test(const gs_bsm *m, int k, v128_t x) {
+    v128_t r;
+    if (k == 1) {
+        r = wasm_i8x16_eq(x, m->a);
+    } else if (k == 2) {
+        r = wasm_v128_or(wasm_i8x16_eq(x, m->a), wasm_i8x16_eq(x, m->b));
+    } else if (k == 3) {
+        r = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(x, m->a), wasm_i8x16_eq(x, m->b)),
+                         wasm_i8x16_eq(x, m->c));
+    } else {
+        r = wasm_u8x16_le(wasm_i8x16_sub(x, m->a), m->b);
+    }
+    return wasm_v128_xor(r, m->flip);
+}
+
+)GSRT"
+R"GSRT(static GS_INLINE v128_t gs_bsm_tables(const gs_bsm *m, v128_t x) {
+    v128_t low4 = wasm_i8x16_splat((int8_t)0x8f);
+    v128_t hi_idx = wasm_v128_and(wasm_v128_xor(x, wasm_i8x16_splat((int8_t)0x80)), low4);
+    v128_t lo_idx = wasm_v128_and(x, low4);
+    v128_t b_idx = wasm_u8x16_shr(x, 4);
+#ifdef __wasm_relaxed_simd__
+    v128_t lo = wasm_i8x16_relaxed_swizzle(m->a, lo_idx);
+    v128_t hi = wasm_i8x16_relaxed_swizzle(m->b, hi_idx);
+    v128_t bit = wasm_i8x16_relaxed_swizzle(m->c, b_idx);
+#else
+    v128_t lo = wasm_i8x16_swizzle(m->a, lo_idx);
+    v128_t hi = wasm_i8x16_swizzle(m->b, hi_idx);
+    v128_t bit = wasm_i8x16_swizzle(m->c, b_idx);
+#endif
+    return wasm_i8x16_eq(wasm_v128_and(wasm_v128_or(lo, hi), bit), bit);
+}
+
+)GSRT"
+R"GSRT(#define GS_LOAD(q) wasm_v128_load(q)
+#define GS_AND(x, y) wasm_v128_and(x, y)
+
+)GSRT"
+R"GSRT(typedef unsigned gs_bmask;
+#define GS_BMASK(v) ((unsigned)wasm_i8x16_bitmask(v))
+#define GS_BMASK16(v) ((uint32_t)wasm_i8x16_bitmask(v))
+#define GS_BMASK_DROP(m, k) ((m) >> (k))
+#define GS_BMASK_FIRST(m) __builtin_ctz(m)
+
+)GSRT"
 R"GSRT(#else
 static void gs_scan_init(void) {}
 #endif
 
 )GSRT"
-R"GSRT(#if defined(GS_SCAN_SSE2) || defined(GS_SCAN_NEON)
+R"GSRT(#if defined(GS_SCAN_SSE2) || defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
 /* The block loop of a search over n >= W positions for the bytes TEST
    finds in a block of W bytes, which LOAD loads and MASK turns into a
    gs_bmask. */
@@ -5566,7 +5686,7 @@ R"GSRT(GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) 
 #ifdef GS_SCAN_SSE2
     if (n >= 16 && s->kind != 5) return gs_scan_any_blocks(p, n, s);
     if (n >= 16 && gs_cpu_ssse3) return gs_scan_any_tables(p, n, s);
-#elif defined(GS_SCAN_NEON)
+#elif defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
     if (n >= 16) return s->kind != 5 ? gs_scan_any_blocks(p, n, s) : gs_scan_any_tables(p, n, s);
 #endif
     return gs_scan_any_bytes(p, n, s);
@@ -5594,7 +5714,7 @@ R"GSRT(GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *s
         if (s->kind != 5) return gs_scan_mask64_blocks(p, s);
         if (gs_cpu_ssse3) return gs_scan_mask64_tables(p, s);
     }
-#elif defined(GS_SCAN_NEON)
+#elif defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
     if (n == 64) {
         return s->kind != 5 ? gs_scan_mask64_blocks(p, s) : gs_scan_mask64_tables(p, s);
     }
@@ -5625,7 +5745,7 @@ R"GSRT(GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, i
 #ifdef GS_SCAN_SSE2
     if (np >= 16 && sa->kind != 5 && sb->kind != 5) return gs_scan_pair_blocks(p, np, sa, d, sb);
     if (np >= 16 && gs_cpu_ssse3) return gs_scan_pair_tables(p, np, sa, d, sb);
-#elif defined(GS_SCAN_NEON)
+#elif defined(GS_SCAN_NEON) || defined(GS_SCAN_WASM128)
     if (np >= 16) {
         if (sa->kind != 5 && sb->kind != 5) return gs_scan_pair_blocks(p, np, sa, d, sb);
         return gs_scan_pair_tables(p, np, sa, d, sb);
@@ -8106,13 +8226,13 @@ R"GSRT(GS_API int64_t gs_worker_id(void) { return gs_current_thread_id; }
 R"GSRT(/* The reservation limit only decreases during a program. No lock is held
    while asking the OS for the region itself. */
 static size_t gs_region_limit(size_t cap) {
-    #if GS_NEED_THREADS
+    #if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
         static gs_mutex mutex = GS_MUTEX_INIT;
         gs_mutex_lock(&mutex);
     #endif
     if (cap < gs_region_usable) gs_region_usable = cap;
     size_t usable = gs_region_usable;
-    #if GS_NEED_THREADS
+    #if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
         gs_mutex_unlock(&mutex);
     #endif
     return usable;
@@ -10210,14 +10330,23 @@ static GS_TGT_AVX2 GS_INLINE void gs_v16_rotr_u32_hw(const void *GS_RESTRICT a, 
 R"GSRT(static GS_INLINE void gs_v16_pshufb_hw(const void *tbl, const void *idx, void *out) {
     v128_t vt = wasm_v128_load(tbl);
     v128_t vi = wasm_v128_and(wasm_v128_load(idx), wasm_i8x16_splat((int8_t)0x8F));
+#ifdef __wasm_relaxed_simd__
+    wasm_v128_store(out, wasm_i8x16_relaxed_swizzle(vt, vi));
+#else
     wasm_v128_store(out, wasm_i8x16_swizzle(vt, vi));
+#endif
 }
 static GS_INLINE void gs_v32_pshufb_hw(const void *tbl, const void *idx, void *out) {
     const uint8_t *pt = (const uint8_t *)tbl, *pi = (const uint8_t *)idx;
     uint8_t *po = (uint8_t *)out;
     v128_t m = wasm_i8x16_splat((int8_t)0x8F);
+#ifdef __wasm_relaxed_simd__
+    wasm_v128_store(po, wasm_i8x16_relaxed_swizzle(wasm_v128_load(pt), wasm_v128_and(wasm_v128_load(pi), m)));
+    wasm_v128_store(po + 16, wasm_i8x16_relaxed_swizzle(wasm_v128_load(pt + 16), wasm_v128_and(wasm_v128_load(pi + 16), m)));
+#else
     wasm_v128_store(po, wasm_i8x16_swizzle(wasm_v128_load(pt), wasm_v128_and(wasm_v128_load(pi), m)));
     wasm_v128_store(po + 16, wasm_i8x16_swizzle(wasm_v128_load(pt + 16), wasm_v128_and(wasm_v128_load(pi + 16), m)));
+#endif
 }
 static GS_INLINE void gs_v16_cmpeq_u8_hw(const void *a, const void *b, void *out) {
     wasm_v128_store(out, wasm_i8x16_eq(wasm_v128_load(a), wasm_v128_load(b)));
@@ -10341,22 +10470,27 @@ static GS_INLINE void gs_v32_min_f32_hw(const void *a, const void *b, void *out)
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
     uint8_t *po = (uint8_t *)out;
     wasm_v128_store(po, wasm_f32x4_pmin(wasm_v128_load(pb), wasm_v128_load(pa)));
-    wasm_v128_store(po + 16, wasm_f32x4_pmin(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+)GSRT"
+R"GSRT(    wasm_v128_store(po + 16, wasm_f32x4_pmin(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
 }
 static GS_INLINE void gs_v32_max_f32_hw(const void *a, const void *b, void *out) {
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
     uint8_t *po = (uint8_t *)out;
     wasm_v128_store(po, wasm_f32x4_pmax(wasm_v128_load(pb), wasm_v128_load(pa)));
-)GSRT"
-R"GSRT(    wasm_v128_store(po + 16, wasm_f32x4_pmax(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
+    wasm_v128_store(po + 16, wasm_f32x4_pmax(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16)));
 }
 static GS_INLINE void gs_v32_blendv_32_hw(const void *a, const void *b, const void *mask, void *out) {
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pm = (const uint8_t *)mask;
     uint8_t *po = (uint8_t *)out;
     v128_t m0 = wasm_i32x4_shr(wasm_v128_load(pm), 31);
     v128_t m1 = wasm_i32x4_shr(wasm_v128_load(pm + 16), 31);
+#ifdef __wasm_relaxed_simd__
+    wasm_v128_store(po, wasm_i32x4_relaxed_laneselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
+    wasm_v128_store(po + 16, wasm_i32x4_relaxed_laneselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+#else
     wasm_v128_store(po, wasm_v128_bitselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
     wasm_v128_store(po + 16, wasm_v128_bitselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+#endif
 }
 GS_W2_BIN(gs_v32_cmpeq_u64_hw, wasm_i64x2_eq)
 GS_W2_BIN(gs_v32_cmpgt_i64_hw, wasm_i64x2_gt)
@@ -10406,20 +10540,35 @@ static GS_INLINE void gs_v32_blendv_64_hw(const void *a, const void *b, const vo
     uint8_t *po = (uint8_t *)out;
     v128_t m0 = wasm_i64x2_shr(wasm_v128_load(pm), 63);
     v128_t m1 = wasm_i64x2_shr(wasm_v128_load(pm + 16), 63);
+#ifdef __wasm_relaxed_simd__
+    wasm_v128_store(po, wasm_i64x2_relaxed_laneselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
+    wasm_v128_store(po + 16, wasm_i64x2_relaxed_laneselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+#else
     wasm_v128_store(po, wasm_v128_bitselect(wasm_v128_load(pb), wasm_v128_load(pa), m0));
     wasm_v128_store(po + 16, wasm_v128_bitselect(wasm_v128_load(pb + 16), wasm_v128_load(pa + 16), m1));
+#endif
 }
 static GS_INLINE void gs_v32_fma_f32_hw(const void *a, const void *b, const void *c, void *out) {
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pc = (const uint8_t *)c;
     uint8_t *po = (uint8_t *)out;
+#ifdef __wasm_relaxed_simd__
+    wasm_v128_store(po, wasm_f32x4_relaxed_madd(wasm_v128_load(pa), wasm_v128_load(pb), wasm_v128_load(pc)));
+    wasm_v128_store(po + 16, wasm_f32x4_relaxed_madd(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16), wasm_v128_load(pc + 16)));
+#else
     wasm_v128_store(po, wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load(pa), wasm_v128_load(pb)), wasm_v128_load(pc)));
     wasm_v128_store(po + 16, wasm_f32x4_add(wasm_f32x4_mul(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16)), wasm_v128_load(pc + 16)));
+#endif
 }
 static GS_INLINE void gs_v32_fma_f64_hw(const void *a, const void *b, const void *c, void *out) {
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b, *pc = (const uint8_t *)c;
     uint8_t *po = (uint8_t *)out;
+#ifdef __wasm_relaxed_simd__
+    wasm_v128_store(po, wasm_f64x2_relaxed_madd(wasm_v128_load(pa), wasm_v128_load(pb), wasm_v128_load(pc)));
+    wasm_v128_store(po + 16, wasm_f64x2_relaxed_madd(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16), wasm_v128_load(pc + 16)));
+#else
     wasm_v128_store(po, wasm_f64x2_add(wasm_f64x2_mul(wasm_v128_load(pa), wasm_v128_load(pb)), wasm_v128_load(pc)));
     wasm_v128_store(po + 16, wasm_f64x2_add(wasm_f64x2_mul(wasm_v128_load(pa + 16), wasm_v128_load(pb + 16)), wasm_v128_load(pc + 16)));
+#endif
 }
 GS_W2_BIN(gs_v32_add_u32_hw, wasm_i32x4_add)
 GS_W2_BIN(gs_v32_sub_u32_hw, wasm_i32x4_sub)
@@ -10434,17 +10583,28 @@ static GS_INLINE void gs_v32_cvtepi8_i16_hw(const void *a16, void *out) {
 }
 GS_W2_BIN(gs_v32_madd_i16_hw, wasm_i32x4_dot_i16x8)
 static GS_INLINE v128_t gs_w_maddubs_16(v128_t va, v128_t vb) {
+#ifdef __wasm_relaxed_simd__
+    /* Exact u8*i8 pairwise dot via 2-op i7 split: va = (va & 0x7F) + 2*((va & 0x80)>>1).
+       p0 in [-32512, 32258], p1 in [-16384, 16256]; sat(sat(p0+p1)+p1) == sat(p0+2*p1) for all u8,i8. */
+    v128_t a0 = wasm_v128_and(va, wasm_i8x16_splat(0x7F));
+    v128_t a1 = wasm_u8x16_shr(wasm_v128_and(va, wasm_i8x16_splat((int8_t)0x80)), 1);
+    v128_t p0 = wasm_i16x8_relaxed_dot_i8x16_i7x16(vb, a0);
+    v128_t p1 = wasm_i16x8_relaxed_dot_i8x16_i7x16(vb, a1);
+    return wasm_i16x8_add_sat(wasm_i16x8_add_sat(p0, p1), p1);
+#else
     v128_t a_ev = wasm_u16x8_extend_low_u8x16(wasm_i8x16_shuffle(va, va, 0,2,4,6,8,10,12,14, 0,0,0,0,0,0,0,0));
     v128_t a_od = wasm_u16x8_extend_low_u8x16(wasm_i8x16_shuffle(va, va, 1,3,5,7,9,11,13,15, 0,0,0,0,0,0,0,0));
     v128_t b_ev = wasm_i16x8_extend_low_i8x16(wasm_i8x16_shuffle(vb, vb, 0,2,4,6,8,10,12,14, 0,0,0,0,0,0,0,0));
     v128_t b_od = wasm_i16x8_extend_low_i8x16(wasm_i8x16_shuffle(vb, vb, 1,3,5,7,9,11,13,15, 0,0,0,0,0,0,0,0));
     /* Every individual product is in [-32640, +32385], fitting i16 exactly; add_sat gives exact saturation. */
     return wasm_i16x8_add_sat(wasm_i16x8_mul(a_ev, b_ev), wasm_i16x8_mul(a_od, b_od));
+#endif
 }
 GS_W2_BIN(gs_v32_maddubs_u8_i8_hw, gs_w_maddubs_16)
 static GS_INLINE v128_t gs_w_sign_i8_16(v128_t va, v128_t vb) {
     v128_t z = wasm_i8x16_splat(0);
-    v128_t gt = wasm_i8x16_gt(vb, z);
+)GSRT"
+R"GSRT(    v128_t gt = wasm_i8x16_gt(vb, z);
     v128_t lt = wasm_i8x16_lt(vb, z);
     return wasm_v128_or(wasm_v128_and(va, gt), wasm_v128_and(wasm_i8x16_neg(va), lt));
 }

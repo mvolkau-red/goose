@@ -73,6 +73,9 @@ extern fn staging_finish_u64(stage: u64, nbytes: i64, dst: u64[:]) -> i32 = "goo
 extern fn dtoh_sync_u32(dptr: u64, dst: u32[:], stream: u64) -> i32 = "goose_cuda_dtoh_sync_u32";
 
 extern fn module_load_ptx(ptx: const u8[:]) -> u64 = "goose_cuda_module_load_ptx";
+extern fn driver_version() -> i32 = "goose_cuda_driver_version";
+extern fn ptx_to_cubin(ptx: const u8[:], out: u8[>..]&) -> i64 = "goose_cuda_ptx_to_cubin";
+extern fn module_load_cubin(cubin: const u8[:]) -> u64 = "goose_cuda_module_load_cubin";
 extern fn module_unload(mod_h: u64) = "goose_cuda_module_unload";
 extern fn module_get_fn(mod_h: u64, name: const u8[:]) -> u64 = "goose_cuda_module_get_fn";
 extern fn launch(fn_h: u64,

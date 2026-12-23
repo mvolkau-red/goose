@@ -4527,6 +4527,7 @@ int Main(int argc, char **argv) {
     auto jsondiag = false;
     string ccrequest, docname, targettriple, cpuarch, ltomode, pgogen, pgouse, fp_contract, hw_leaves_receipt;
     bool jcc_align = false;
+    bool wasm_tail_call = false;
     // The inlining at its highest: what a run or build defaults to
     // (DEFAULTOPTLEVEL, optimize.h). The C compiler optimizes whatever the
     // level, unless --debug (Builder::CFlags).
@@ -4816,6 +4817,7 @@ int Main(int argc, char **argv) {
             }
         }
         else if (arg == "--jcc-align") jcc_align = true;
+        else if (arg == "--tail-call") wasm_tail_call = true;
         else if ((arg == "--z3-rlimit" || arg == "--z3-quake") && i + 1 < argc) {
             char *end = nullptr; const char *val = argv[++i]; errno = 0;
             long long v = strtoll(val, &end, 10);
@@ -5127,8 +5129,8 @@ int Main(int argc, char **argv) {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
         return 1;
     }
-    if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || optremarks || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty() || jcc_align)) {
-        fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-*/--opt-remarks/--jcc-align are only supported with `goose build`\n");
+    if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || optremarks || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty() || jcc_align || wasm_tail_call)) {
+        fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-*/--opt-remarks/--jcc-align/--tail-call are only supported with `goose build`\n");
         return 1;
     }
     // Stage 36B: Smart Zero-Ceremony CLI Defaults — resolve bare `.goose` stems & zero-arg workspaces.
@@ -5574,7 +5576,7 @@ int Main(int argc, char **argv) {
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
-                                   outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib, fp_contract, jcc_align, simdmin };
+                                   outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib, fp_contract, jcc_align, simdmin, "", wasm_tail_call };
         outname.clear();
     }
     // --simd reaches the C as runtime.h's two macros, whoever compiles it:

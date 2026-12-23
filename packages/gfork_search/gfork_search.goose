@@ -663,7 +663,7 @@ simd fn fastscan32_1bit_l2(fq: const FastScanQuery&, packed_blk: const u8[:],
 // Compiles cleanly to **PTX (CUDA) + SPIR-V (Vulkan) + WGSL (WebGPU via `gpu_wgsl`) + CpuEmu**!
 #gpu_kernel(256)
 fn k_rabitq1_scan_u32(codes_u32: const u32[:], q_bits_u32: const u32[:],
-                      out_hamming: u32[:], words_per_vec: u32, n_vecs: u32) {
+                      out_hamming: distinct u32[:], words_per_vec: u32, n_vecs: u32) {
     let tid = gpu::gid_x();
     if words_per_vec > 0 && tid < n_vecs && tid < (out_hamming.len as! u32) &&
        tid < ((codes_u32.len as! u32) / words_per_vec) {
