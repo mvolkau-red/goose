@@ -828,22 +828,54 @@ simd fn tmac_gemv32_i8(lut32: const u8[:], packed_blk: const u8[:], cbytes: i64,
     }
 }
 
-// Exact pure scalar reference for a 32-row block (bit-identical to `tmac_gemv32_i8` and safe in `par for`).
-pure fn tmac_gemv32_blk_pure(lut32: const u8[:], packed_blks: const u8[:], blk: i64,
-                             cbytes: i64, bias_corr: i32) -> TmacBlock32 {
-    let blk_off = blk * cbytes * 32;
+// CP-201: Pure AVX2 32-row block T-MAC GEMV (`pure simd fn` using local stack accumulators
+// directly inside `par for`, curing the 21.66x scalar regression at `rows > 256`!).
+pure simd fn tmac_gemv32_blk_pure(lut32: const u8[:], packed_blks: const u8[:], blk: i64,
+                                  cbytes: i64, bias_corr: i32) -> TmacBlock32 {
+    let blk_bytes = cbytes * 32;
+    let blk_off = blk * blk_bytes;
     var tot: u32[32] = [0; 32];
-    for b in 0..cbytes {
-        let pbase = blk_off + b * 32;
-        let llo = b * 64;
-        let lhi = llo + 32;
-        for r in 0..32 {
-            let code = packed_blks[pbase + r];
-            let lo: i64 = code & 15;
-            let hi: i64 = code >> 4;
-            let v_lo: u32 = lut32[llo + lo];
-            let v_hi: u32 = lut32[lhi + hi];
-            tot[r] += v_lo + v_hi;
+    if cbytes > 0 {
+        let mask_lo = splat_u8x32(15);
+        let mask_even = u8x32 { v: [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+                                    1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0] };
+        let mask_odd  = u8x32 { v: [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                                    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1] };
+        var b: i64 = 0;
+        while b < cbytes {
+            var b_end = b + 256;
+            if b_end > cbytes { b_end = cbytes; }
+            var acc_even = splat_i16x16(0);
+            var acc_odd  = splat_i16x16(0);
+            while b + 2 <= b_end {
+                let p0 = blk_off + b * 32;
+                let c0 = load_u8x32(packed_blks, p0);
+                let c1 = load_u8x32(packed_blks, p0 + 32);
+                let lut_base = b * 64;
+                let s0 = pshufb_u8x32(load_u8x32(lut32, lut_base),      c0 & mask_lo);
+                let s1 = pshufb_u8x32(load_u8x32(lut32, lut_base + 32), shr4_u8x32(c0));
+                let s2 = pshufb_u8x32(load_u8x32(lut32, lut_base + 64), c1 & mask_lo);
+                let s3 = pshufb_u8x32(load_u8x32(lut32, lut_base + 96), shr4_u8x32(c1));
+                let acc_u8 = (s0 + s1) + (s2 + s3);
+                acc_even = add_i16x16(acc_even, maddubs_u8_i8(acc_u8, mask_even));
+                acc_odd  = add_i16x16(acc_odd,  maddubs_u8_i8(acc_u8, mask_odd));
+                b += 2;
+            }
+            if b < b_end {
+                let p0 = blk_off + b * 32;
+                let c0 = load_u8x32(packed_blks, p0);
+                let lut_base = b * 64;
+                let s0 = pshufb_u8x32(load_u8x32(lut32, lut_base),      c0 & mask_lo);
+                let s1 = pshufb_u8x32(load_u8x32(lut32, lut_base + 32), shr4_u8x32(c0));
+                let acc_u8 = s0 + s1;
+                acc_even = add_i16x16(acc_even, maddubs_u8_i8(acc_u8, mask_even));
+                acc_odd  = add_i16x16(acc_odd,  maddubs_u8_i8(acc_u8, mask_odd));
+                b += 1;
+            }
+            for k in 0..16 {
+                tot[k * 2]     += acc_even.v[k] as! u32;
+                tot[k * 2 + 1] += acc_odd.v[k] as! u32;
+            }
         }
     }
     var res: i32[32] = [0; 32];

@@ -7,24 +7,30 @@ namespace ct_sort;
 
 import std, secret;
 
-// Track 39B-F*: Branchless borrow-mask conditional swap with ZERO plain `bool` `>` comparisons
-// before the compiler asm barrier (`secret::u64_lt_raw_mask` -> `gs_ct_barrier_u64`).
+// Track 39B-F* + CP-201: Branchless borrow-mask conditional swap with opaque compiler asm
+// barriers (`secret::u64_wrap` -> `gs_ct_barrier_u64`) on inputs, mask, and outputs so LLVM
+// `SelectOptimize` / Clang `--cpu=native` can never fold `(va ^ vb) & m` into a branch or
+// skip conditional stores under `dudect`!
 @constant_time("strict")
 inline fn ct_cswap_gt_u64(a: u64&, b: u64&) {
-    let m = secret::u64_lt_raw_mask(b, a);
-    let diff = (a ^ b) & m;
-    a ^= diff;
-    b ^= diff;
+    let va = secret::u64_expose(secret::u64_wrap(a));
+    let vb = secret::u64_expose(secret::u64_wrap(b));
+    let m = secret::u64_expose(secret::u64_wrap(secret::u64_lt_raw_mask(vb, va)));
+    let diff = secret::u64_expose(secret::u64_wrap((va ^ vb) & m));
+    a = secret::u64_expose(secret::u64_wrap(va ^ diff));
+    b = secret::u64_expose(secret::u64_wrap(vb ^ diff));
 }
 
 @constant_time("strict")
 inline fn ct_cswap_gt_i64(a: i64&, b: i64&) {
-    let ua = (a as! u64) ^ 0x8000000000000000;
-    let ub = (b as! u64) ^ 0x8000000000000000;
-    let m = secret::u64_lt_raw_mask(ub, ua);
-    let diff = ((a as! u64) ^ (b as! u64)) & m;
-    a = ((a as! u64) ^ diff) as! i64;
-    b = ((b as! u64) ^ diff) as! i64;
+    let ra = secret::u64_expose(secret::u64_wrap(a as! u64));
+    let rb = secret::u64_expose(secret::u64_wrap(b as! u64));
+    let ua = ra ^ 0x8000000000000000;
+    let ub = rb ^ 0x8000000000000000;
+    let m = secret::u64_expose(secret::u64_wrap(secret::u64_lt_raw_mask(ub, ua)));
+    let diff = secret::u64_expose(secret::u64_wrap((ra ^ rb) & m));
+    a = secret::u64_expose(secret::u64_wrap(ra ^ diff)) as! i64;
+    b = secret::u64_expose(secret::u64_wrap(rb ^ diff)) as! i64;
 }
 
 @constant_time("strict")

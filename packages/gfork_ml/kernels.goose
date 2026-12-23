@@ -210,13 +210,14 @@ checkfree pure simd fn q8_0_dot_avx2(w_q: const u8[:], w_scales: const f32[:],
 checkfree fn q8_0_gemv_avx2(w_q: const u8[:], w_scales: const f32[:],
                                  x_q: const u8[:], x_scales: const f32[:],
                                  rows: i64, n_blocks: i64, out: f32[:]) -> bool {
-    if rows <= 0 || n_blocks <= 0 || out.len < rows { return false; }
+    if rows <= 0 || n_blocks <= 0 || n_blocks > 67108864 || out.len < rows { return false; }
     if n_blocks > x_q.len / Q8_0_BLK || x_scales.len < n_blocks { return false; }
     let row_b = n_blocks * Q8_0_BLK;
     if rows > w_q.len / row_b || rows > w_scales.len / n_blocks { return false; }
     for r in 0..rows {
         let q0 = r * row_b;
         let s0 = r * n_blocks;
+        if q0 < 0 || q0 + row_b > w_q.len || s0 < 0 || s0 + n_blocks > w_scales.len { return false; }
         out[r] = q8_0_dot_avx2(w_q[q0..(q0 + row_b)], w_scales[s0..(s0 + n_blocks)], x_q, x_scales, n_blocks);
     }
     return true;
@@ -354,10 +355,12 @@ fn int4_tl1_pack_weights32(packed_w: const u8[:], rows: i64, n: i64, packed_blks
     return true;
 }
 
-// Builds bias-shifted 32B `vpshufb` `TL1` LUTs for `x[0..n]` (`n % 4 == 0`), returning `(x_scale, bias_corr, ok)`.
-fn int4_tl1_build_lut32(x: const f32[:], n: i64, lut32_out: u8[>..]&) -> f32, i32, bool {
-    if n <= 0 || (n & 3) != 0 || x.len < n { return 0.0, 0, false; }
+// Zero-alloc caller-scratch builder for 32B `vpshufb` `TL1` LUTs (`n % 4 == 0`).
+// `lut_i8_scratch.len >= n * 16`, `lut32_out.len >= (n / 2) * 64`.
+fn int4_tl1_build_lut32_into(x: const f32[:], n: i64, lut_i8_scratch: i8[:], lut32_out: u8[:]) -> f32, i32, bool {
+    if n <= 0 || n > 16777216 || (n & 3) != 0 || x.len < n { return 0.0, 0, false; }
     let cbytes = n / 2;
+    if lut_i8_scratch.len < n * 16 || lut32_out.len < cbytes * 64 { return 0.0, 0, false; }
     var amax: f32 = 0.0;
     for i in 0..n {
         let av = if x[i] < 0.0 { -x[i] } else { x[i] };
@@ -365,33 +368,100 @@ fn int4_tl1_build_lut32(x: const f32[:], n: i64, lut32_out: u8[>..]&) -> f32, i3
         if av > amax { amax = av; }
     }
     if amax == 0.0 {
-        lut32_out.clear();
-        lut32_out.resize(cbytes * 64, 0);
+        for i in 0..(cbytes * 64) { lut32_out[i] = 0; }
         return 0.0, 0, true;
     }
     // Scale so `max |7 * x_i| / x_scale <= 28` -> dynamic range `<= 56 <= 60` (`tmac_shift_lut4_i8` guaranteed!).
     let x_scale: f32 = amax / 4.0;
     if x_scale == 0.0 || !f32_is_finite(x_scale) {
-        lut32_out.clear();
-        lut32_out.resize(cbytes * 64, 0);
+        for i in 0..(cbytes * 64) { lut32_out[i] = 0; }
         return 0.0, 0, true;
     }
     let inv_xs: f64 = 1.0 / x_scale;
-    var lut_i8: i8[>..] = [];
-    lut_i8.resize(n * 16, 0);
     for k in 0..n {
         let xq = x[k] * inv_xs;
         let base = k * 16;
         for q in 0..16 {
             let v = (q - 8) * xq;
             let ri = clamp(round(v) as i64, -30, 30);
-            lut_i8[base + q] = ri as! i8;
+            lut_i8_scratch[base + q] = ri as! i8;
         }
     }
-    lut32_out.clear();
-    lut32_out.resize(cbytes * 64, 0);
-    let bias_corr, ok = vsimd::tmac_shift_lut4_i8(lut_i8[..], cbytes, lut32_out[..]);
+    let bias_corr, ok = vsimd::tmac_shift_lut4_i8(lut_i8_scratch[..(n * 16)], cbytes, lut32_out[..(cbytes * 64)]);
     return x_scale, bias_corr, ok;
+}
+
+// Builds bias-shifted 32B `vpshufb` `TL1` LUTs for `x[0..n]` (`n % 4 == 0`), returning `(x_scale, bias_corr, ok)`.
+// Reuses existing `lut32_out` capacity and stack scratch for `n <= 256` (zero per-token heap churn!).
+fn int4_tl1_build_lut32(x: const f32[:], n: i64, lut32_out: u8[>..]&) -> f32, i32, bool {
+    if n <= 0 || (n & 3) != 0 || x.len < n { return 0.0, 0, false; }
+    let need = (n / 2) * 64;
+    if lut32_out.len != need { lut32_out.resize(need, 0); }
+    if n <= 256 {
+        var stk: i8[4096] = [0; 4096];
+        return int4_tl1_build_lut32_into(x, n, stk[..(n * 16)], lut32_out[..]);
+    }
+    var lut_i8: i8[>..] = [];
+    lut_i8.resize(n * 16, 0);
+    return int4_tl1_build_lut32_into(x, n, lut_i8[..], lut32_out[..]);
+}
+
+// Per-32-element grouped `TL1` LUT builder (zero-alloc caller-scratch): prevents isolated activation
+// outliers in one 32-element group from crushing quantization precision in all other groups!
+fn int4_tl1_build_lut32_grouped(x: const f32[:], n: i64, x_scales_out: f32[:], bias_out: i32[:],
+                                lut_i8_scratch: i8[:], lut32_out: u8[:]) -> bool {
+    if n <= 0 || n > 16777216 || (n & 31) != 0 || x.len < n { return false; }
+    let ng = n / 32;
+    if ng > 524288 || x_scales_out.len < ng || bias_out.len < ng || lut_i8_scratch.len < 512 || lut32_out.len < ng * 1024 {
+        return false;
+    }
+    for g in 0..ng {
+        let xs, bc, ok = int4_tl1_build_lut32_into(x[(g * 32)..((g + 1) * 32)], 32,
+                                                   lut_i8_scratch[0..512], lut32_out[(g * 1024)..((g + 1) * 1024)]);
+        if !ok { return false; }
+        x_scales_out[g] = xs;
+        bias_out[g] = bc;
+    }
+    return true;
+}
+
+// Per-32-group AVX2 `vpshufb` `TL1` Int4 GEMV (`n % 32 == 0`).
+checkfree simd fn int4_tl1_gemv_vpshufb_grouped(packed_blks: const u8[:], w_scales: const f32[:],
+                                                lut32: const u8[:], x_scales: const f32[:],
+                                                bias_corrs: const i32[:],
+                                                rows: i64, n: i64, out: f32[:]) -> bool {
+    if rows <= 0 || n <= 0 || (n & 31) != 0 || out.len < rows || w_scales.len < rows { return false; }
+    let ng = n / 32;
+    let cbytes = n / 2;
+    let n_blks = (rows + 31) / 32;
+    if x_scales.len < ng || bias_corrs.len < ng || ng > 524288 || lut32.len < ng * 1024 { return false; }
+    let blk_sz = cbytes * 32;
+    if n_blks > packed_blks.len / blk_sz { return false; }
+    var tmp: i32[32] = [0; 32];
+    var acc: f32[32] = [0.0; 32];
+    for blk in 0..n_blks {
+        let off = blk * blk_sz;
+        let r0 = blk * 32;
+        let take = min(32, rows - r0);
+        for r in 0..32 { acc[r] = 0.0; }
+        for g in 0..ng {
+            let p0 = off + g * 512;
+            let p1 = p0 + 512;
+            let l0 = g * 1024;
+            let l1 = l0 + 1024;
+            if p0 < 0 || p1 > packed_blks.len || l0 < 0 || l1 > lut32.len { return false; }
+            vsimd::tmac_gemv32_i8(lut32[l0..l1], packed_blks[p0..p1], 16, bias_corrs[g], tmp[..]);
+            let xs = x_scales[g];
+            for r in 0..take {
+                acc[r] = mul_add(tmp[r] as f32, xs, acc[r]);
+            }
+        }
+        for r in 0..take {
+            let gr = r0 + r;
+            if gr >= 0 && gr < rows { out[gr] = acc[r] * w_scales[gr]; }
+        }
+    }
+    return true;
 }
 
 // AVX2 `vpshufb` `TL1` Int4 GEMV over 32-row transposed blocks (`vsimd::tmac_gemv32_i8`).

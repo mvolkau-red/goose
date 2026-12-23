@@ -645,6 +645,64 @@ fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) ->
     };
 }
 
+// Single-code-path Dudect Welch t-test (`F(cls)` where `cls` is 0 or 1):
+// Eliminates Intel/AMD DSB/JCC-alignment & taken-vs-fallthrough false positives caused by
+// inlining two separate closures `F0`/`F1` at different code addresses!
+fn dudect_t_stat_cls<F: fn(i64)>(n_trials: i64 = 4000, warmup: i64 = 400) -> DudectResult {
+    let _ = pin_thread(0);
+    for _ in 0..warmup { F(0); F(1); }
+    var s0: f64[>..] = [];
+    var s1: f64[>..] = [];
+    var all: f64[>..] = [];
+    var state: u64 = 0x9e3779b97f4a7c15;
+    let total = n_trials * 2;
+    var c0: i64 = 0;
+    var c1: i64 = 0;
+    for _ in 0..total {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let pick1 = if c0 >= n_trials { true }
+                    else if c1 >= n_trials { false }
+                    else { ((state * 0x2545f4914f6cdd1d) >> 63) != 0 };
+        let cls: i64 = if pick1 { 1 } else { 0 };
+        let t0 = rdtscp();
+        F(cls);
+        let t1 = rdtscp();
+        let dt = if t1 >= t0 { (t1 - t0) as f64 } else { 0.0 };
+        all.push(dt);
+        if !pick1 {
+            s0.push(dt);
+            c0 += 1;
+        } else {
+            s1.push(dt);
+            c1 += 1;
+        }
+    }
+    let na = all.len;
+    let i95 = ((na * 95) / 100);
+    let i90 = ((na * 90) / 100);
+    let cap95 = if i95 < na { sort_simd::select_kth(all[..], i95) } else { 0.0 };
+    let cap90 = if i90 < i95 { sort_simd::select_kth(all[..i95], i90) } else { cap95 };
+    let t_raw = dudect_welch_t(s0[..], s1[..], 0.0);
+    let t_p95 = dudect_welch_t(s0[..], s1[..], cap95);
+    let t_p90 = dudect_welch_t(s0[..], s1[..], cap90);
+    let a95 = if t_p95 < 0.0 { -t_p95 } else { t_p95 };
+    let a90 = if t_p90 < 0.0 { -t_p90 } else { t_p90 };
+    let max_t = if a95 > a90 { a95 } else { a90 };
+    let pv = erfc(max_t * 0.70710678118654752440);
+    return DudectResult {
+        trials_per_class: n_trials,
+        t_raw:            t_raw,
+        t_p95:            t_p95,
+        t_p90:            t_p90,
+        max_abs_t:        max_t,
+        p_value:          pv,
+        leaked_warn:      max_t > 4.5,
+        leaked_ci:        max_t > 10.0,
+    };
+}
+
 // ---- Stage 37C-Perf: Adaptive `Bench` Harness (used by `#platform bench;` / `goose bench`) ----
 // Note: `bench_run` is a closed-loop throughput micro-oracle (use open-loop `oha`/`k6` for real p99.9!).
 struct Bench {

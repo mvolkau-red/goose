@@ -128,14 +128,18 @@ struct DtAciCalibrator {
     exp_q:      f64[5] = [0.0; 5],  // per-expert adaptive quantile/threshold estimate
     exp_w:      f64[5] = [0.2; 5],  // normalized expert weights summing to 1.0
     cur_q:      f64    = 0.0,
+    scale_ewma: f64    = 1.0,       // CP-201: running robust scale preventing single Cauchy-spike overshoot
+    mad_ewma:   f64    = 0.5,
 }
 
 pure fn dtaci_cal_init(alpha: f64 = 0.05, init_q: f64 = 1.0) -> DtAciCalibrator {
     let a = if is_finite(alpha) { clamp(alpha, 1e-4, 0.5) } else { 0.05 };
     let q0 = if is_finite(init_q) { clamp(init_q, -1e12, 1e12) } else { 1.0 };
+    let s0 = max(1.0, abs(q0));
     return DtAciCalibrator {
         alpha: a, eta: 1.5, sigma_mix: 0.02, n: 0, breaches: 0,
         exp_q: [q0; 5], exp_w: [0.2; 5], cur_q: q0,
+        scale_ewma: s0, mad_ewma: 0.5 * s0,
     };
 }
 
@@ -179,7 +183,14 @@ fn dtaci_cal_observe(c: DtAciCalibrator&, score: f64) -> bool, f64 {
     }
 
     // 2. Per-expert online quantile-SGD step (`q_{t+1} = q_t + gamma_k * step_scale * (err_k - alpha)`).
-    let scale = min(1e12, max(1.0, abs(s_clamped) + abs(c.cur_q)));
+    // CP-201: Winsorized running scale + MAD EWMA caps single extreme outlier spikes (`49x` fix)
+    // while still adapting smoothly to sustained 5x+ regime shifts!
+    let abs_s = abs(s_clamped);
+    let win_s = min(abs_s, 4.0 * max(1.0, c.scale_ewma));
+    let win_dev = min(abs(s_clamped - c.scale_ewma), 4.0 * max(1.0, c.scale_ewma));
+    c.scale_ewma = 0.92 * c.scale_ewma + 0.08 * max(1.0, win_s);
+    c.mad_ewma   = 0.92 * c.mad_ewma   + 0.08 * win_dev;
+    let scale = clamp(c.scale_ewma + 2.0 * c.mad_ewma + 0.5 * abs(c.cur_q), 1.0, 4.0 * max(1.0, c.scale_ewma));
     var next_q: f64 = 0.0;
     for k in 0..DTACI_K {
         let err_k = if s_clamped > c.exp_q[k] { 1.0 } else { 0.0 };

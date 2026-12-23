@@ -615,12 +615,52 @@ fn chol_vjp(cf: const CholeskyFactor&, l_bar_in: const f64[:], a_bar: f64[:]) {
 }
 
 // Rank-1 orthogonal Givens Cholesky update on flat buffers: L L^T + (P x)(P x)^T -> L' L'^T in O(n^2).
-// Uses scaled hypot + orthogonal Givens (`c = lkk/r`, `s = xk/r`, 0 divisions by `lkk`, condition number 1)
-// staged into a temporary copy so `l_buf` is NEVER partially mutated on invalid/overflowing inputs!
+// Uses scaled hypot + orthogonal Givens (`c = lkk/r`, `s = xk/r`, 0 divisions by `lkk`, condition number 1).
+// Zero-alloc stack fast path for `n <= 128` (pre-validates inputs/bounds before mutating `l_buf`),
+// staged copy fallback for `n > 128` so `l_buf` is NEVER partially mutated on invalid inputs!
 fn cholupdate_buf(meta: CholeskyMeta, l_buf: f64[:], perm_buf: const i64[:], x_in: const f64[:]) -> bool {
     let n = meta.n;
     let st = meta.stride;
     if n <= 0 || st < n || x_in.len < n || l_buf.len < n * st || perm_buf.len < n { return false; }
+    if n <= 128 {
+        var x_stk: f64[128] = [0.0; 128];
+        for i in 0..n {
+            let pi = perm_buf[i];
+            if pi < 0 || pi >= x_in.len { return false; }
+            let v = x_in[pi];
+            if !is_finite(v) || abs(v) > 1e140 { return false; }
+            x_stk[i] = v;
+        }
+        for i in 0..n {
+            let lii = l_buf[i * st + i];
+            if !is_finite(lii) || !(lii > 0.0) || lii > 1e140 { return false; }
+            for j in 0..(i + 1) {
+                let v = l_buf[i * st + j];
+                if !is_finite(v) || abs(v) > 1e140 { return false; }
+            }
+        }
+        for k in 0..n {
+            let lkk = l_buf[k * st + k];
+            let xk = x_stk[k];
+            if xk == 0.0 { continue; }
+            let ax = abs(xk);
+            let m = if lkk > ax { lkk } else { ax };
+            let u = lkk / m;
+            let w = xk / m;
+            let r = m * sqrt(u * u + w * w);
+            if !is_finite(r) || !(r > 0.0) { return false; }
+            let c = lkk / r;
+            let s = xk / r;
+            l_buf[k * st + k] = r;
+            for i in (k + 1)..n {
+                let lik = l_buf[i * st + k];
+                let xi = x_stk[i];
+                l_buf[i * st + k] = c * lik + s * xi;
+                x_stk[i] = c * xi - s * lik;
+            }
+        }
+        return true;
+    }
     var x: f64[>..] = [];
     x.resize(n, 0.0);
     for i in 0..n {

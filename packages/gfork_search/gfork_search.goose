@@ -661,24 +661,27 @@ simd fn fastscan32_1bit_l2(fq: const FastScanQuery&, packed_blk: const u8[:],
 
 // Portable 32-bit GPU compute kernel for VRAM 1-bit RaBitQ Hamming scan (`popcount_u32`):
 // Compiles cleanly to **PTX (CUDA) + SPIR-V (Vulkan) + WGSL (WebGPU via `gpu_wgsl`) + CpuEmu**!
-#gpu_kernel(256)
+#gpu::kernel(256)
 fn k_rabitq1_scan_u32(codes_u32: const u32[:], q_bits_u32: const u32[:],
                       out_hamming: distinct u32[:], words_per_vec: u32, n_vecs: u32) {
     let tid = gpu::gid_x();
-    if words_per_vec > 0 && tid < n_vecs && tid < (out_hamming.len as! u32) &&
-       tid < ((codes_u32.len as! u32) / words_per_vec) {
+    if words_per_vec > 0 && tid < n_vecs && tid < out_hamming.len && words_per_vec <= q_bits_u32.len {
         let base = tid * words_per_vec;
-        var acc: u32 = 0;
-        var w: u32 = 0;
-        while w < words_per_vec && w < (q_bits_u32.len as! u32) {
-            let ci = base + w;
-            if ci < (codes_u32.len as! u32) {
-                let x = codes_u32[ci] ^ q_bits_u32[w];
-                acc += gpu::popcount_u32(x);
+        let end = base + words_per_vec;
+        // Guard against u32 multiply/add wraparound and truncated `codes_u32` (never write silent 0!).
+        if base / words_per_vec == tid && end >= base && end <= codes_u32.len {
+            var acc: u32 = 0;
+            var w: u32 = 0;
+            while w < words_per_vec {
+                let ci = base + w;
+                if ci < codes_u32.len && w < q_bits_u32.len {
+                    let x = codes_u32[ci] ^ q_bits_u32[w];
+                    acc += gpu::popcount_u32(x);
+                }
+                w += 1;
             }
-            w += 1;
+            out_hamming[tid] = acc;
         }
-        out_hamming[tid] = acc;
     }
 }
 

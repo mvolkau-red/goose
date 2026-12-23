@@ -27,11 +27,12 @@ root struct QdArchive {
     b1_lo:       f64      = 0.0,
     b1_hi:       f64      = 1.0,
     // Flat cell table: `n_islands * grid_x * grid_y` entries storing genome_id (`-1` = empty) & fitness (minimize).
-    cell_gid:    i64[>..] = [],
-    cell_fit:    f64[>..] = [],
-    cell_visits: i64[>..] = [],
-    total_adds:  i64      = 0,
-    rng_s:       u64      = 0x48C00001,
+    cell_gid:       i64[>..] = [],
+    cell_fit:       f64[>..] = [],
+    cell_visits:    i64[>..] = [],
+    filled_scratch: i64[>..] = [],
+    total_adds:     i64      = 0,
+    rng_s:          u64      = 0x48C00001,
 }
 
 fn qd_init(q: QdArchive&, genomes: csr::CsrBytes&, n_islands: i64, gx: i64, gy: i64,
@@ -87,15 +88,15 @@ fn qd_sample_parent(q: QdArchive&, island: i64) -> i64 {
     let base = isl * per;
     var best_gid: i64 = -1;
     var best_score: f64 = 1e30;
-    var filled: i64[>..] = [];
+    q.filled_scratch.clear();
     for k in 0..per {
-        if q.cell_gid[base + k] >= 0 { filled.push(base + k); }
+        if q.cell_gid[base + k] >= 0 { q.filled_scratch.push(base + k); }
     }
-    if filled.len == 0 { return -1; }
-    let tries = min(4, filled.len);
+    if q.filled_scratch.len == 0 { return -1; }
+    let tries = min(4, q.filled_scratch.len);
     for _ in 0..tries {
         q.rng_s = gpu_vopr::mix64(q.rng_s + 1);
-        let ci = filled[(q.rng_s % (filled.len as! u64)) as i64];
+        let ci = q.filled_scratch[(q.rng_s % (q.filled_scratch.len as! u64)) as i64];
         let nov_bonus = 1.0 / sqrt(max(1.0, q.cell_visits[ci] as f64));
         let sc = q.cell_fit[ci] - 0.15 * nov_bonus;
         if sc < best_score {
@@ -420,6 +421,13 @@ fn rff_init(s: RffSurrogate&, dim: i64, n_feat: i64 = 64, lengthscale: f64 = 1.0
         let u = ((rng >> 11) as f64) * (1.0 / 9007199254740992.0);
         s.b_phase[i] = 6.2831853071795864769 * u;
         s.prec_a[i * m + i] = s.noise_var;
+        s.chol_l[i * m + i] = sqrt(s.noise_var);
+        s.chol_perm[i] = i;
+    }
+    let meta0, ok_m0 = cholesky_meta_new(m, m, false);
+    if ok_m0 {
+        s.chol_meta = meta0;
+        s.dirty = false;
     }
 }
 
@@ -474,7 +482,14 @@ fn rff_update(s: RffSurrogate&, x: const f64[:], y: f64) {
             if j != i { s.prec_a[j * m + i] += v; }
         }
     }
-    s.dirty = true;
+    // CP-201: O(M^2) rank-1 Givens `cholupdate_buf` + `potrs_buf` eliminates the 5.64x O(M^3) stall!
+    if !s.dirty && s.chol_meta.n == m && !s.chol_meta.pivoted &&
+       cholupdate_buf(s.chol_meta, s.chol_l[..], s.chol_perm[..], phi[..m]) {
+        potrs_buf(s.chol_meta, s.chol_l[..], s.chol_perm[..], s.rhs_b[..], s.theta[..]);
+        s.dirty = false;
+    } else {
+        s.dirty = true;
+    }
 }
 
 fn rff_sync(s: RffSurrogate&) {

@@ -152,19 +152,24 @@ fn gp_factorize(m: GpModel&, stride_k: i64) -> bool {
     let sn2_c = m.sn2;
     let mix_c = m.mix_a;
     let xoff_c = m.xs_off;
-    if n >= 32 {
+    // CP-192c + CP-201: compute ONLY upper triangle in `par for` (and gate at `n >= 96` so
+    // small-N 2-vCPU GP factorizations never pay redundant 2x kernel work or fork cliff!).
+    if n >= 96 {
         let buf_c: const f64[:] = m.buf[..];
         let ils_c: const f64[:] = m.inv_ls[0..dim_c];
         par for i in 0..n {
             // `kmat.len == n * st`, so `.chunk(i, n)` partitions `kmat` into `n` disjoint rows of stride `st`.
             let row = kmat.chunk(i, n);
             let xi = xoff_c + i * dim_c;
-            for j in 0..n {
-                row[j] = if i == j {
-                    sf2_c + sn2_c
-                } else {
-                    gp_kernel_eval_inv(buf_c, xi, buf_c, xoff_c + j * dim_c, dim_c, ncat_c, sf2_c, mix_c, ils_c)
-                };
+            row[i] = sf2_c + sn2_c;
+            for j in (i + 1)..n {
+                row[j] = gp_kernel_eval_inv(buf_c, xi, buf_c, xoff_c + j * dim_c, dim_c, ncat_c, sf2_c, mix_c, ils_c);
+            }
+        }
+        for i in 0..n {
+            let io = i * st;
+            for j in (i + 1)..n {
+                kmat[j * st + i] = kmat[io + j];
             }
         }
     } else {

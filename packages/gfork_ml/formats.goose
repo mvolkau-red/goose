@@ -541,13 +541,22 @@ trusted fn safetensors_open_lazy(path: const u8[:], out: ModelIndex&) -> linear 
 
 // ---- Exploit-Proof Zero-Copy GGUF v2/v3 Loader (`mmap_open_shared_lazy`, `SingleReadSpan<24>`) ----
 
+// Returns `(blk_elems, blk_bytes, dtype, ok)` for GGUF tensor types:
+// 0=F32 (1,4), 1=F16 (1,2), 2=Q4_0 (32,18), 8=Q8_0 (32,34), 24=I8 (1,1), 30=BF16 (1,2).
+pure fn gguf_type_block_layout(gt: u32) -> u64, u64, u8, bool {
+    if gt == 0  { return 1,  4,  DTYPE_F32,  true; }
+    if gt == 1  { return 1,  2,  DTYPE_F16,  true; }
+    if gt == 2  { return 32, 18, DTYPE_Q4_0, true; }
+    if gt == 8  { return 32, 34, DTYPE_Q8_0, true; }
+    if gt == 30 { return 1,  2,  DTYPE_BF16, true; }
+    if gt == 24 { return 1,  1,  DTYPE_I8,   true; }
+    return 0, 0, 0, false;
+}
+
 pure fn gguf_type_elem_bytes(gt: u32) -> u64, u8, bool {
-    // GGUF tensor types: 0=F32, 1=F16, 30=BF16, 24=I8
-    if gt == 0 { return 4, DTYPE_F32, true; }
-    if gt == 1 { return 2, DTYPE_F16, true; }
-    if gt == 30 { return 2, DTYPE_BF16, true; }
-    if gt == 24 { return 1, DTYPE_I8, true; }
-    return 0, 0, false;
+    let be, bb, dt, ok = gguf_type_block_layout(gt);
+    if !ok || be != 1 { return 0, 0, false; }
+    return bb, dt, true;
 }
 
 pure fn gguf_scalar_size(vty: u32) -> i64 {
@@ -731,9 +740,14 @@ fn gguf_parse_bytes(raw: const u8[:], out: ModelIndex&) -> bool {
         let roff, ok_ro, c5 = gguf_read_hash_u64(raw, c4, hasher);
         c = c5;
         if !ok_ro { let _ = binary::close_single_read(c); return fail_index(out, "gguf: truncated offset"); }
-        let eb, dt, ok_dt = gguf_type_elem_bytes(gty);
+        let be, bb, dt, ok_dt = gguf_type_block_layout(gty);
         if !ok_dt { let _ = binary::close_single_read(c); return fail_index(out, "gguf: unsupported tensor dtype"); }
-        let nbytes, ok_nb = checked_mul_u64(nelem, eb);
+        if be > 1 && (ndim == 0 || (tm.shape[0] % be) != 0 || (nelem % be) != 0) {
+            let _ = binary::close_single_read(c);
+            return fail_index(out, "gguf: quantized tensor shape not block-aligned");
+        }
+        let nblks = nelem / be;
+        let nbytes, ok_nb = checked_mul_u64(nblks, bb);
         if !ok_nb { let _ = binary::close_single_read(c); return fail_index(out, "gguf: tensor byte overflow"); }
         tm.dtype = dt;
         tm.data_len = nbytes;
