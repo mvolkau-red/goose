@@ -497,6 +497,22 @@ pure fn helion_prune_tile_ok(tile_bytes: i64, unroll: i64, simd_width: i64 = 32,
     return (unroll * live_vecs_per_iter) <= (max_vec_regs - 2);
 }
 
+// CP-188a: Advisory local `.gfork/local/metal_profile.json` L1D/LFB reader (NEVER enters CAS keys!).
+fn load_local_metal_l1_bytes(default_bytes: i64 = 32768) -> i64 {
+    var buf: u8[>..] = [];
+    if !read_file(".gfork/local/metal_profile.json", buf) { return default_bytes; }
+    let p = find_bytes(buf[..], "\"l1_kib\":");
+    if p < 0 { return default_bytes; }
+    var i = p + 9;
+    while i < buf.len && (buf[i] == ' ' || buf[i] == '\t') { i += 1; }
+    var e = i;
+    while e < buf.len && buf[e] >= '0' && buf[e] <= '9' { e += 1; }
+    if e <= i { return default_bytes; }
+    let kib, ok = parse_int(buf[i..e]);
+    if !ok || kib < 8 || kib > 512 { return default_bytes; }
+    return kib * 1024;
+}
+
 // Cross-run deterministic candidate evaluation memoization over `CP-166` universal `.gfork/cas` (`opt_eval1`).
 fn opt_eval_cas_key(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:], out_hex: u8[>..]&) {
     var payload: u8[>..] = [];

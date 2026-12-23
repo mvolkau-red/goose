@@ -35,24 +35,27 @@ fn main() {
 
     var t = test::begin();
 
-    check_spec_ok(t, tlc, "par_pool.tla verified (0 errors)",
-                  "docs/design/par_pool.tla", "docs/design/par_pool.cfg");
-    check_spec_ok(t, tlc, "tla_bfs_sharded.tla verified (0 errors)",
-                  "docs/design/tla_bfs_sharded.tla", "docs/design/tla_bfs_sharded.cfg");
-    check_spec_ok(t, tlc, "cache_and_lsp.tla verified (+ @sometimes reachability)",
-                  "docs/design/cache_and_lsp.tla", "docs/design/cache_and_lsp.cfg");
-    check_spec_ok(t, tlc, "http2_conn.tla verified (+ @sometimes reachability)",
-                  "docs/design/http2_conn.tla", "docs/design/http2_conn.cfg");
-    check_spec_ok(t, tlc, "sqlite_wal_actor.tla verified (+ @sometimes reachability)",
-                  "docs/design/sqlite_wal_actor.tla", "docs/design/sqlite_wal_actor.cfg");
-    check_spec_ok(t, tlc, "fourneau_conn.tla verified (+ @sometimes ABA drop reachability)",
-                  "docs/design/fourneau_conn.tla", "docs/design/fourneau_conn.cfg");
-    check_spec_ok(t, tlc, "gpu_stream.tla verified (+ @sometimes overlap & ABA drop reachability)",
-                  "docs/design/gpu_stream.tla", "docs/design/gpu_stream.cfg");
-    check_spec_ok(t, tlc, "io_ring.tla verified (+ @sometimes linked SEND->RECV/CLOSE, ECANCELED & ABA)",
-                  "docs/design/io_ring.tla", "docs/design/io_ring.cfg");
-    check_spec_ok(t, tlc, "gpu_hybrid.tla verified (+ @sometimes bypass, overlap, shrink & backoff)",
-                  "docs/design/gpu_hybrid.tla", "docs/design/gpu_hybrid.cfg");
+    // Stage 50A-1 (`CP-181`): Auto-discover ALL `docs/design/*.tla` specs (12/12 incl. `oidc_bff_flow` & `addressed_queues_mpsc`!).
+    var listing: u8[>..] = [];
+    let _ = list_dir("docs/design", listing);
+    var discovered_tla: i64 = 0;
+    each_split(listing[..], '\n') { nm_raw =>
+        let nm = trim(nm_raw);
+        if gfork_tla::ends_with(nm, ".tla") {
+            discovered_tla += 1;
+            let stem = nm[..nm.len - 4];
+            let sp = str("docs/design/", nm);
+            let cp = str("docs/design/", stem, ".cfg");
+            if stem != "addressed_queues" {
+                test::check(t, str(nm, " has paired .cfg"), file_exists(cp), str("missing ", cp));
+                if file_exists(cp) {
+                    check_spec_ok(t, tlc, str(nm, " verified (0 errors)"), sp, cp);
+                }
+            }
+        }
+    };
+    test::check(t, str("auto-discovered >= 12 docs/design/*.tla specs (found ", discovered_tla, ")"),
+                discovered_tla >= 12, str("found=", discovered_tla));
 
     // Stage 36B Track 3: Dogfood `gfork_tla::audit` on `addressed_queues.tla` — replaces 7 hand-rolled
     // temp `.cfg` fault writers + separate unfair `.cfg` check with 0 temp files!

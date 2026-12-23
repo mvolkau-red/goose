@@ -7,6 +7,7 @@ import comptime;
 import os;
 import fs;
 import proc;
+import json;
 
 namespace tla;
 
@@ -26,16 +27,42 @@ fn resolve_tlc_cmd(tlc_bin: u8[>..]&, goose_bin: u8[>..]&) -> bool {
     if env("GOOSE_TLC_BIN", tlc_bin) && tlc_bin.len > 0 && file_exists(tlc_bin[..]) {
         return true;
     }
-    if env("GOOSE_BIN", goose_bin) && goose_bin.len > 0 { return false; }
-    if TARGET_OS == "windows" && file_exists("build_win/goose.exe") {
-        goose_bin.append("build_win/goose.exe");
-        return false;
+    let has_gbin = env("GOOSE_BIN", goose_bin) && goose_bin.len > 0;
+    if !has_gbin {
+        if TARGET_OS == "windows" && file_exists("build_win/goose.exe") {
+            goose_bin.append("build_win/goose.exe");
+        } else if file_exists("build/goose") {
+            goose_bin.append("build/goose");
+        } else {
+            goose_bin.append("goose");
+        }
     }
-    if file_exists("build/goose") {
-        goose_bin.append("build/goose");
-        return false;
+    let tlc_nm = if TARGET_OS == "windows" { "tlc.exe" } else { "tlc" };
+    // Check sibling `tlc(.exe)` next to `GOOSE_BIN` or repo root via `GOOSE_STDLIB`/`GOOSE_HOME`/cwd.
+    let gdir = tla_parent_dir(goose_bin[..]);
+    if gdir.len > 0 {
+        var sib: u8[>..] = [];
+        fs::join(sib, gdir, tlc_nm);
+        if file_exists(sib[..]) { tlc_bin.append(sib[..]); return true; }
     }
-    goose_bin.append("goose");
+    var slib: u8[>..] = [];
+    if env("GOOSE_STDLIB", slib) && slib.len > 0 {
+        let r1 = tla_parent_dir(slib[..]);
+        if r1.len > 0 {
+            var rb: u8[>..] = [];
+            fs::join(rb, r1, if TARGET_OS == "windows" { "build_win/tlc.exe" } else { "build/tlc" });
+            if file_exists(rb[..]) { tlc_bin.append(rb[..]); return true; }
+        }
+    }
+    var ghome: u8[>..] = [];
+    if env("GOOSE_HOME", ghome) && ghome.len > 0 {
+        let r2 = tla_parent_dir(tla_parent_dir(ghome[..]));
+        if r2.len > 0 {
+            var rb2: u8[>..] = [];
+            fs::join(rb2, r2, if TARGET_OS == "windows" { "build_win/tlc.exe" } else { "build/tlc" });
+            if file_exists(rb2[..]) { tlc_bin.append(rb2[..]); return true; }
+        }
+    }
     return false;
 }
 
@@ -45,6 +72,45 @@ pure fn tla_parent_dir(p: const u8[:]) -> const u8[:] {
     while i > 0 && p[i - 1] != '/' && p[i - 1] != '\\' { i -= 1; }
     while i > 0 && (p[i - 1] == '/' || p[i - 1] == '\\') { i -= 1; }
     return p[0..i];
+}
+
+fn resolve_tlc_script(goose_bin: const u8[:], tlc_script: u8[>..]&) {
+    tlc_script.clear();
+    var tla_dir: u8[>..] = [];
+    if env("GOOSE_TLA_DIR", tla_dir) && tla_dir.len > 0 {
+        fs::join(tlc_script, tla_dir[..], "tlc.goose");
+        return;
+    }
+    if file_exists("tools/tla/tlc.goose") {
+        tlc_script.append("tools/tla/tlc.goose");
+        return;
+    }
+    var slib: u8[>..] = [];
+    if env("GOOSE_STDLIB", slib) && slib.len > 0 {
+        let r1 = tla_parent_dir(slib[..]);
+        if r1.len > 0 {
+            var c1: u8[>..] = [];
+            fs::join(c1, r1, "tools/tla/tlc.goose");
+            if file_exists(c1[..]) { tlc_script.append(c1[..]); return; }
+        }
+    }
+    var ghome: u8[>..] = [];
+    if env("GOOSE_HOME", ghome) && ghome.len > 0 {
+        let r2 = tla_parent_dir(tla_parent_dir(ghome[..]));
+        if r2.len > 0 {
+            var c2: u8[>..] = [];
+            fs::join(c2, r2, "tools/tla/tlc.goose");
+            if file_exists(c2[..]) { tlc_script.append(c2[..]); return; }
+        }
+    }
+    let gdir = tla_parent_dir(goose_bin);
+    let rdir = tla_parent_dir(gdir);
+    if rdir.len > 0 {
+        var cand2: u8[>..] = [];
+        fs::join(cand2, rdir, "tools/tla/tlc.goose");
+        if file_exists(cand2[..]) { tlc_script.append(cand2[..]); return; }
+    }
+    tlc_script.append("tools/tla/tlc.goose");
 }
 
 fn check_file(spec_path: const u8[:], cfg_path: const u8[:] = "",
@@ -57,23 +123,7 @@ fn check_file(spec_path: const u8[:], cfg_path: const u8[:] = "",
     if has_tlc {
         av.push(tlc_bin[..]);
     } else {
-        var tla_dir: u8[>..] = [];
-        if env("GOOSE_TLA_DIR", tla_dir) && tla_dir.len > 0 {
-            fs::join(tlc_script, tla_dir[..], "tlc.goose");
-        } else if file_exists("tools/tla/tlc.goose") {
-            tlc_script.append("tools/tla/tlc.goose");
-        } else {
-            let gdir = tla_parent_dir(goose_bin[..]);
-            let rdir = tla_parent_dir(gdir);
-            if rdir.len > 0 {
-                var cand: u8[>..] = [];
-                fs::join(cand, rdir, "tools/tla/tlc.goose");
-                if file_exists(cand[..]) {
-                    tlc_script.append(cand[..]);
-                }
-            }
-            if tlc_script.len == 0 { tlc_script.append("tools/tla/tlc.goose"); }
-        }
+        resolve_tlc_script(goose_bin[..], tlc_script);
         av.push(goose_bin[..]);
         av.push("run");
         av.push("--cache");
@@ -148,187 +198,9 @@ fn check_inline(mod_name: const u8[:], tla_src: const u8[:], cfg_src: const u8[:
     let _ = fs::remove_tree(dir[..]);
 }
 
-// ---- Stage 42A: Reflection / TLA-AST-Only `tla::emit_skeleton` & `@spec::refines` Gate ----
-// Extracts TLA+ phase literals, `Next` action disjuncts, and optional per-action `phase = "..."`
-// guards strictly from TLA+ source (NEVER regex-parsing Goose function bodies!), emitting:
-//   1. `enum <Mod>_Phase` & `enum <Mod>_Action`
-//   2. Fail-closed `pure fn <Mod>_guard(p: <Mod>_Phase, a: <Mod>_Action) -> bool`
-//   3. `<Mod>_TraceMonitor` & `<Mod>_monitor_step`
-//   4. Stage-2 `#check #run tla::check_skeleton_refines(...)` completeness gate verifying
-//      via `decl_fns()`/`decl_notes()` that every TLA+ action has a `@spec::refines("<Mod>::<Act>")`.
-pure fn sk_is_ident(c: u8) -> bool {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-}
-
+// ---- Stage 50A-1 (`CP-181`): Real-AST `tla::emit_skeleton` via `tlc --skeleton-json` (byte scraper deleted!) ----
 pure fn sk_is_ident_start(c: u8) -> bool {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
-}
-
-fn sk_push_uniq(buf: u8[>..]&, s_arr: i64[>..]&, e_arr: i64[>..]&, item: const u8[:]) {
-    if item.len == 0 { return; }
-    for i in 0..s_arr.len {
-        if buf[s_arr[i]..e_arr[i]] == item { return; }
-    }
-    s_arr.push(buf.len);
-    buf.append(item);
-    e_arr.push(buf.len);
-}
-
-fn sk_find_def_body(src: const u8[:], def_name: const u8[:]) -> i64, i64 {
-    var i: i64 = 0;
-    while i < src.len {
-        let ls = i;
-        while i < src.len && src[i] != '\n' { i += 1; }
-        let le = i;
-        if i < src.len { i += 1; }
-        var p = ls;
-        while p < le && (src[p] == ' ' || src[p] == '\t') { p += 1; }
-        if p == ls && p + def_name.len <= le && src[p..p + def_name.len] == def_name {
-            var q = p + def_name.len;
-            if q < le && sk_is_ident(src[q]) { continue; }
-            if q < le && src[q] == '(' {
-                while q < le && src[q] != ')' { q += 1; }
-                if q < le { q += 1; }
-            }
-            while q < le && (src[q] == ' ' || src[q] == '\t') { q += 1; }
-            if q + 1 < le && src[q] == '=' && src[q + 1] == '=' {
-                let body_s = q + 2;
-                var body_e = le;
-                var scan = i;
-                while scan < src.len {
-                    let ns = scan;
-                    while scan < src.len && src[scan] != '\n' { scan += 1; }
-                    let ne = scan;
-                    if scan < src.len { scan += 1; }
-                    var np = ns;
-                    while np < ne && (src[np] == ' ' || src[np] == '\t' || src[np] == '\r') { np += 1; }
-                    if np == ne { continue; }
-                    if ns == np {
-                        if ne - ns >= 4 && (src[ns..ns + 4] == "====" || src[ns..ns + 4] == "----") { break; }
-                        if ne - ns >= 2 && src[ns..ns + 2] == "\\*" { break; }
-                        if sk_is_ident_start(src[ns]) {
-                            var k = ns;
-                            while k < ne && sk_is_ident(src[k]) { k += 1; }
-                            let w = src[ns..k];
-                            if w == "VARIABLE" || w == "VARIABLES" || w == "CONSTANT" || w == "CONSTANTS"
-                                || w == "EXTENDS" || w == "LOCAL" || w == "INSTANCE" || w == "ASSUME"
-                                || w == "THEOREM" || w == "RECURSIVE" { break; }
-                            if k < ne && src[k] == '(' {
-                                while k < ne && src[k] != ')' { k += 1; }
-                                if k < ne { k += 1; }
-                            }
-                            while k < ne && (src[k] == ' ' || src[k] == '\t') { k += 1; }
-                            if k + 1 < ne && src[k] == '=' && src[k + 1] == '=' { break; }
-                        }
-                    }
-                    body_e = ne;
-                }
-                return body_s, body_e;
-            }
-        }
-    }
-    return -1, -1;
-}
-
-fn sk_extract_quoted_set(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, ps: i64[>..]&, pe: i64[>..]&) {
-    var i = s0;
-    while i < e0 {
-        if src[i] == '"' {
-            i += 1;
-            let qs = i;
-            while i < e0 && src[i] != '"' && src[i] != '\n' { i += 1; }
-            if i < e0 && src[i] == '"' && i > qs {
-                let lit = src[qs..i];
-                var ok = sk_is_ident_start(lit[0]);
-                for c in lit { if !sk_is_ident(c) { ok = false; break; } }
-                if ok { sk_push_uniq(buf, ps, pe, lit); }
-            }
-            if i < e0 { i += 1; }
-            continue;
-        }
-        i += 1;
-    }
-}
-
-fn sk_extract_next_actions(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, as_: i64[>..]&, ae: i64[>..]&) {
-    var i = s0;
-    while i < e0 {
-        // Skip whitespace, TLA+ comments (`(* ... *)`, `\*`), `\/` disjunct separators, `(`, `)`.
-        while i < e0 {
-            let c = src[i];
-            if c == '(' && i + 1 < e0 && src[i + 1] == '*' {
-                i += 2;
-                var bd: i64 = 1;
-                while i < e0 && bd > 0 {
-                    if src[i] == '(' && i + 1 < e0 && src[i + 1] == '*' { bd += 1; i += 2; continue; }
-                    if src[i] == '*' && i + 1 < e0 && src[i + 1] == ')' { bd -= 1; i += 2; continue; }
-                    i += 1;
-                }
-                continue;
-            }
-            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == ')' { i += 1; continue; }
-            if c == '\\' && i + 1 < e0 && src[i + 1] == '/' { i += 2; continue; }
-            if c == '\\' && i + 1 < e0 && src[i + 1] == '*' {
-                while i < e0 && src[i] != '\n' { i += 1; }
-                continue;
-            }
-            break;
-        }
-        if i >= e0 { break; }
-        // Optional (possibly nested / parenthesized) existential prefix(es) `(\E x \in S : ...)`
-        var ate_quant = false;
-        while i + 1 < e0 && src[i] == '\\' && src[i + 1] == 'E' {
-            ate_quant = true;
-            while i < e0 && src[i] != ':' { i += 1; }
-            if i < e0 && src[i] == ':' { i += 1; }
-            while i < e0 {
-                let c = src[i];
-                if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue; }
-                if c == '\\' && i + 1 < e0 && src[i + 1] == '/' { i += 2; continue; }
-                break;
-            }
-        }
-        if ate_quant { continue; }
-        if i < e0 && sk_is_ident_start(src[i]) {
-            let is_ = i;
-            while i < e0 && sk_is_ident(src[i]) { i += 1; }
-            let nm = src[is_..i];
-            if nm != "UNCHANGED" && nm != "TRUE" && nm != "FALSE" && nm != "IF" && nm != "THEN" && nm != "ELSE" && nm != "LET" && nm != "IN" {
-                sk_push_uniq(buf, as_, ae, nm);
-            }
-            // Skip balanced call arguments `( ... )` (but NOT TLA+ block comments `(* ... *)`!)
-            while i < e0 && (src[i] == ' ' || src[i] == '\t') { i += 1; }
-            if i < e0 && src[i] == '(' && !(i + 1 < e0 && src[i + 1] == '*') {
-                var depth: i64 = 1;
-                i += 1;
-                while i < e0 && depth > 0 {
-                    if src[i] == '(' { depth += 1; } else if src[i] == ')' { depth -= 1; }
-                    i += 1;
-                }
-            }
-            // Advance to next `\/` (skipping comments!)
-            while i < e0 {
-                if src[i] == '\\' && i + 1 < e0 && src[i + 1] == '*' {
-                    while i < e0 && src[i] != '\n' { i += 1; }
-                    continue;
-                }
-                if src[i] == '(' && i + 1 < e0 && src[i + 1] == '*' {
-                    i += 2;
-                    var bd: i64 = 1;
-                    while i < e0 && bd > 0 {
-                        if src[i] == '(' && i + 1 < e0 && src[i + 1] == '*' { bd += 1; i += 2; continue; }
-                        if src[i] == '*' && i + 1 < e0 && src[i + 1] == ')' { bd -= 1; i += 2; continue; }
-                        i += 1;
-                    }
-                    continue;
-                }
-                if src[i] == '\\' && i + 1 < e0 && src[i + 1] == '/' { break; }
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
 }
 
 fn sk_extract_first_quoted(s: const u8[:]) -> const u8[:] {
@@ -373,238 +245,115 @@ fn check_skeleton_refines(mod_name: const u8[:], actions: const (const u8[:])[:]
     }
 }
 
-fn sk_strip_line_comments(s: const u8[:], out: u8[>..]&) {
-    out.clear();
-    var i: i64 = 0;
-    var in_str = false;
-    var bdep: i64 = 0;
-    while i < s.len {
-        let c = s[i];
-        if bdep > 0 {
-            if c == '(' && i + 1 < s.len && s[i + 1] == '*' { bdep += 1; i += 2; continue; }
-            if c == '*' && i + 1 < s.len && s[i + 1] == ')' { bdep -= 1; i += 2; continue; }
-            if c == '\n' { out.push('\n'); } else { out.push(' '); }
-            i += 1;
-            continue;
-        }
-        if in_str {
-            out.push(c);
-            if c == '\\' && i + 1 < s.len { i += 1; out.push(s[i]); i += 1; continue; }
-            if c == '"' { in_str = false; }
-            i += 1;
-            continue;
-        }
-        if c == '"' { in_str = true; out.push(c); i += 1; continue; }
-        if c == '(' && i + 1 < s.len && s[i + 1] == '*' { bdep += 1; out.push(' '); i += 2; continue; }
-        if c == '\\' && i + 1 < s.len && s[i + 1] == '*' {
-            while i < s.len && s[i] != '\n' { i += 1; }
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-}
-
-// Extracts allowed phases from positive `phase[i] = "P"` / `state[s] = "P"` and `phase \in { "P1", ... }`
-// guards in `abody` (with comments stripped, skipping string literals, primed-assignment RHSs, anchored
-// identifier boundary, optional `[...]` subscript, and rejecting `~`/`¬` negations).
-fn sk_extract_phase_guards(abody_raw: const u8[:], ph_buf: const u8[:], ph_s: const i64[:], ph_e: const i64[:], allowed: bool[>..]&) {
-    var abody: u8[>..] = [];
-    sk_strip_line_comments(abody_raw, abody);
-    allowed.clear();
-    for _ in 0..ph_s.len { allowed.push(false); }
-    var i: i64 = 0;
-    while i < abody.len {
-        if abody[i] == '"' {
-            i += 1;
-            while i < abody.len && abody[i] != '"' {
-                if abody[i] == '\\' && i + 1 < abody.len { i += 2; continue; }
-                i += 1;
-            }
-            if i < abody.len { i += 1; }
-            continue;
-        }
-        // Skip primed-assignment RHS (`ident' = ...` up to next top-level `/\` or newline conjunct) so
-        // expressions like `overlap_seen' = (... state[t] = "COMPUTE")` never pollute phase guards!
-        if sk_is_ident_start(abody[i]) {
-            var j = i;
-            while j < abody.len && sk_is_ident(abody[j]) { j += 1; }
-            if j < abody.len && abody[j] == '\'' {
-                j += 1;
-                while j < abody.len && (abody[j] == ' ' || abody[j] == '\t') { j += 1; }
-                if j < abody.len && abody[j] == '=' && (j + 1 >= abody.len || abody[j + 1] != '=') {
-                    j += 1;
-                    var pdep: i64 = 0;
-                    var bdep: i64 = 0;
-                    var cdep: i64 = 0;
-                    while j < abody.len {
-                        let c = abody[j];
-                        if c == '"' {
-                            j += 1;
-                            while j < abody.len && abody[j] != '"' {
-                                if abody[j] == '\\' && j + 1 < abody.len { j += 2; continue; }
-                                j += 1;
-                            }
-                            if j < abody.len { j += 1; }
-                            continue;
-                        }
-                        if c == '(' { pdep += 1; }
-                        else if c == ')' { if pdep > 0 { pdep -= 1; } else if bdep == 0 && cdep == 0 { break; } }
-                        else if c == '[' { bdep += 1; }
-                        else if c == ']' { if bdep > 0 { bdep -= 1; } else if pdep == 0 && cdep == 0 { break; } }
-                        else if c == '{' { cdep += 1; }
-                        else if c == '}' { if cdep > 0 { cdep -= 1; } else if pdep == 0 && bdep == 0 { break; } }
-                        else if pdep == 0 && bdep == 0 && cdep == 0 && c == '/' && j + 1 < abody.len && abody[j + 1] == '\\' { break; }
-                        else if pdep == 0 && bdep == 0 && cdep == 0 && c == '\\' && j + 1 < abody.len && abody[j + 1] == '/' { break; }
-                        else if pdep == 0 && bdep == 0 && cdep == 0 && c == '\n' { break; }
-                        j += 1;
-                    }
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        // Match anchored `phase` or `state` (not primed, not part of `next_phase`, not negated by `~`/`¬`)
-        var mlen: i64 = 0;
-        if i + 5 <= abody.len && (abody[i..i + 5] == "phase" || abody[i..i + 5] == "state") {
-            let left_ok = i == 0 || !sk_is_ident(abody[i - 1]);
-            let right_ok = i + 5 == abody.len || (!sk_is_ident(abody[i + 5]) && abody[i + 5] != '\'');
-            if left_ok && right_ok { mlen = 5; }
-        }
-        if mlen == 0 { i += 1; continue; }
-        // Check immediate non-ws predecessor is not `~` or UTF-8 `¬` (0xC2 0xAC), even before `(`
-        var lb = i - 1;
-        while lb >= 0 && (abody[lb] == ' ' || abody[lb] == '\t') { lb -= 1; }
-        if lb >= 0 && abody[lb] == '(' {
-            lb -= 1;
-            while lb >= 0 && (abody[lb] == ' ' || abody[lb] == '\t') { lb -= 1; }
-        }
-        if lb >= 0 && (abody[lb] == '~' || (lb >= 1 && abody[lb - 1] == 0xC2 && abody[lb] == 0xAC)) { i += mlen; continue; }
-        var p = i + mlen;
-        while p < abody.len && (abody[p] == ' ' || abody[p] == '\t') { p += 1; }
-        // Support indexed state/phase guards: `state[s] = "HOST"` / `phase[i] \in {"A", "B"}`!
-        if p < abody.len && abody[p] == '[' {
-            var bdep: i64 = 1;
-            p += 1;
-            while p < abody.len && bdep > 0 {
-                if abody[p] == '[' { bdep += 1; } else if abody[p] == ']' { bdep -= 1; }
-                p += 1;
-            }
-            while p < abody.len && (abody[p] == ' ' || abody[p] == '\t') { p += 1; }
-        }
-        if p < abody.len && abody[p] == '=' && (p + 1 >= abody.len || abody[p + 1] != '=') {
-            p += 1;
-            while p < abody.len && (abody[p] == ' ' || abody[p] == '\t') { p += 1; }
-            if p < abody.len && abody[p] == '"' {
-                p += 1;
-                let qs = p;
-                while p < abody.len && abody[p] != '"' && abody[p] != '\n' { p += 1; }
-                if p < abody.len && abody[p] == '"' {
-                    let lit = abody[qs..p];
-                    for pi in 0..ph_s.len {
-                        if ph_buf[ph_s[pi]..ph_e[pi]] == lit { allowed[pi] = true; }
-                    }
-                }
-            }
-        } else if p + 3 <= abody.len && abody[p..p + 3] == "\\in" {
-            p += 3;
-            while p < abody.len && (abody[p] == ' ' || abody[p] == '\t') { p += 1; }
-            if p < abody.len && abody[p] == '{' {
-                p += 1;
-                while p < abody.len && abody[p] != '}' {
-                    if abody[p] == '"' {
-                        p += 1;
-                        let qs = p;
-                        while p < abody.len && abody[p] != '"' && abody[p] != '\n' { p += 1; }
-                        if p < abody.len && abody[p] == '"' {
-                            let lit = abody[qs..p];
-                            for pi in 0..ph_s.len {
-                                if ph_buf[ph_s[pi]..ph_e[pi]] == lit { allowed[pi] = true; }
-                            }
-                        }
-                    }
-                    p += 1;
-                }
-            }
-        }
-        i += mlen;
-    }
-}
-
-// Restricts `TypeOK` phase extraction to the `phase` / `state` conjunct (when present) to avoid non-phase literal pollution.
-fn sk_extract_typeok_phases(src: const u8[:], s0: i64, e0: i64, buf: u8[>..]&, ps: i64[>..]&, pe: i64[>..]&) {
-    var clean: u8[>..] = [];
-    sk_strip_line_comments(src[s0..e0], clean);
-    let body = clean[..];
-    var i: i64 = 0;
-    while i < body.len {
-        if body[i] == '"' {
-            i += 1;
-            while i < body.len && body[i] != '"' {
-                if body[i] == '\\' && i + 1 < body.len { i += 2; continue; }
-                i += 1;
-            }
-            if i < body.len { i += 1; }
-            continue;
-        }
-        if i + 5 <= body.len && (body[i..i + 5] == "phase" || body[i..i + 5] == "state") {
-            let left_ok = i == 0 || !sk_is_ident(body[i - 1]);
-            let right_ok = i + 5 == body.len || !sk_is_ident(body[i + 5]);
-            if left_ok && right_ok {
-                var end_c = i + 5;
-                var cdep: i64 = 0;
-                var bdep: i64 = 0;
-                while end_c < body.len {
-                    if body[end_c] == '{' { cdep += 1; }
-                    else if body[end_c] == '}' && cdep > 0 { cdep -= 1; }
-                    else if body[end_c] == '[' { bdep += 1; }
-                    else if body[end_c] == ']' && bdep > 0 { bdep -= 1; }
-                    else if cdep == 0 && bdep == 0 && body[end_c] == '/' && end_c + 1 < body.len && body[end_c + 1] == '\\' { break; }
-                    else if cdep == 0 && bdep == 0 && body[end_c] == '\n' { break; }
-                    end_c += 1;
-                }
-                sk_extract_quoted_set(body, i + 5, end_c, buf, ps, pe);
-                i = end_c;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if ps.len == 0 { sk_extract_quoted_set(body, 0, body.len, buf, ps, pe); }
-}
-
 // Emits Tier-1 protocol phase/action enums, fail-closed `(Phase, Action)` guard table,
-// `<Mod>_TraceMonitor`, and Stage-2 `@spec::refines("<Mod>::<Act>")` completeness gate.
+// `<Mod>_TraceMonitor`, and Stage-2 `@spec::refines("<Mod>::<Act>")` completeness gate
+// strictly from real parsed TLA+ AST via `tlc --skeleton-json` (0 hand-rolled byte scraping!).
 fn emit_skeleton(tla_src: const u8[:], mod_name: const u8[:]) {
     if !valid_mod_name(mod_name) || !sk_is_ident_start(mod_name[0]) {
         fail(str("tla::emit_skeleton: invalid module name `", mod_name, "`"), "<tla::emit_skeleton>", 1);
         return;
     }
-    var act_buf: u8[>..] = [];
-    var act_s: i64[>..] = [];
-    var act_e: i64[>..] = [];
-    let ns, ne = sk_find_def_body(tla_src, "Next");
-    if ns >= 0 && ne > ns {
-        sk_extract_next_actions(tla_src, ns, ne, act_buf, act_s, act_e);
+    let td, ok_td = temp_dir();
+    if !ok_td {
+        fail("tla::emit_skeleton: cannot locate temp_dir()", "<tla::emit_skeleton>", 1);
+        return;
     }
-    if act_s.len == 0 {
-        fail(str("tla::emit_skeleton: could not extract any Next action disjuncts for `", mod_name, "`"), "<tla::emit_skeleton>", 1);
+    let seq = tla_inline_seq;
+    tla_inline_seq += 1;
+    var dir: u8[>..] = [];
+    fs::join(dir, td[..], str("goose_tlaskel_", pid(), "_", seq, "_", mod_name)[..]);
+    let _ = fs::remove_tree(dir[..]);
+    if !fs::make_dirs(dir[..]) {
+        fail(str("tla::emit_skeleton: cannot create temp dir ", dir[..]), "<tla::emit_skeleton>", 1);
+        return;
+    }
+    var spath: u8[>..] = [];
+    fs::join(spath, dir[..], str(mod_name, ".tla")[..]);
+    if !write_file(spath[..], tla_src) {
+        let _ = fs::remove_tree(dir[..]);
+        fail("tla::emit_skeleton: failed to write temp .tla", "<tla::emit_skeleton>", 1);
+        return;
+    }
+
+    var tlc_bin: u8[>..] = [];
+    var goose_bin: u8[>..] = [];
+    let has_tlc = resolve_tlc_cmd(tlc_bin, goose_bin);
+    var av: (const u8[:])[>..] = [];
+    var tlc_script: u8[>..] = [];
+    if has_tlc {
+        av.push(tlc_bin[..]);
+    } else {
+        resolve_tlc_script(goose_bin[..], tlc_script);
+        av.push(goose_bin[..]);
+        av.push("run");
+        av.push("--cache");
+        av.push(tlc_script[..]);
+        av.push("--");
+    }
+    av.push("--skeleton-json");
+    av.push(spath[..]);
+    let res = proc::run(av[..]);
+    let _ = fs::remove_tree(dir[..]);
+    if res.code != 0 || res.out.len == 0 {
+        fail(str("tla::emit_skeleton: tlc --skeleton-json failed for `", mod_name, "`: ", trim(str(res.out[..], res.err[..])[..])), "<tla::emit_skeleton>", 1);
         return;
     }
 
     var ph_buf: u8[>..] = [];
     var ph_s: i64[>..] = [];
     var ph_e: i64[>..] = [];
-    let ps1, pe1 = sk_find_def_body(tla_src, "Phases");
-    if ps1 >= 0 && pe1 > ps1 { sk_extract_quoted_set(tla_src, ps1, pe1, ph_buf, ph_s, ph_e); }
-    let ps2, pe2 = sk_find_def_body(tla_src, "TypeOK");
-    if ph_s.len == 0 && ps2 >= 0 && pe2 > ps2 { sk_extract_typeok_phases(tla_src, ps2, pe2, ph_buf, ph_s, ph_e); }
-    let ps3, pe3 = sk_find_def_body(tla_src, "Init");
-    if ph_s.len == 0 && ps3 >= 0 && pe3 > ps3 { sk_extract_quoted_set(tla_src, ps3, pe3, ph_buf, ph_s, ph_e); }
+    var act_buf: u8[>..] = [];
+    var act_s: i64[>..] = [];
+    var act_e: i64[>..] = [];
+    var grd_off: i64[>..] = [];
+    var grd_len: i64[>..] = [];
+    var grd_idx: i64[>..] = [];
+
+    var jr = json::reader(res.out[..]);
+    var sb: u8[>..] = [];
+    json::each_member(jr) { k =>
+        if k == "phases" {
+            json::each_element(jr) {
+                sb.clear();
+                let pv = json::read_string(jr, sb);
+                if pv.len > 0 {
+                    ph_s.push(ph_buf.len);
+                    ph_buf.append(pv);
+                    ph_e.push(ph_buf.len);
+                }
+            };
+        } else if k == "actions" {
+            json::each_element(jr) {
+                var anm: u8[>..] = [];
+                let g0 = grd_idx.len;
+                json::each_member(jr) { ak =>
+                    if ak == "name" { sb.clear(); anm.append(json::read_string(jr, sb)); }
+                    else if ak == "guards" {
+                        json::each_element(jr) { grd_idx.push(json::read_int(jr)); };
+                    } else { json::skip(jr); }
+                };
+                if anm.len > 0 {
+                    act_s.push(act_buf.len);
+                    act_buf.append(anm[..]);
+                    act_e.push(act_buf.len);
+                    grd_off.push(g0);
+                    grd_len.push(grd_idx.len - g0);
+                }
+            };
+        } else { json::skip(jr); }
+    };
+    if !json::finish(jr) {
+        fail(str("tla::emit_skeleton: malformed --skeleton-json for `", mod_name, "`: ", json::message(jr)), "<tla::emit_skeleton>", 1);
+        return;
+    }
+    if act_s.len == 0 {
+        fail(str("tla::emit_skeleton: could not extract any Next action disjuncts for `", mod_name, "`"), "<tla::emit_skeleton>", 1);
+        return;
+    }
     if ph_s.len == 0 {
-        sk_push_uniq(ph_buf, ph_s, ph_e, "Init");
-        sk_push_uniq(ph_buf, ph_s, ph_e, "Active");
-        sk_push_uniq(ph_buf, ph_s, ph_e, "Done");
+        ph_s.push(ph_buf.len); ph_buf.append("Init"); ph_e.push(ph_buf.len);
+        ph_s.push(ph_buf.len); ph_buf.append("Active"); ph_e.push(ph_buf.len);
+        ph_s.push(ph_buf.len); ph_buf.append("Done"); ph_e.push(ph_buf.len);
     }
 
     var out: u8[>..] = [];
@@ -623,22 +372,19 @@ fn emit_skeleton(tla_src: const u8[:], mod_name: const u8[:]) {
     }
     out.append(" }\n");
 
-    // Fail-closed `(Phase, Action) -> bool` guard table extracted from anchored `phase`/`state` guards.
     format(out, "pure fn ", mod_name, "_guard(p: ", mod_name, "_Phase, a: ", mod_name, "_Action) -> bool {\n    return match a {\n");
-    var allowed_ph: bool[>..] = [];
     for ai in 0..act_s.len {
         let anm = act_buf[act_s[ai]..act_e[ai]];
-        let as0, ae0 = sk_find_def_body(tla_src, anm);
-        var matched_any = false;
         format(out, "        ", mod_name, "_Action.", anm, " => ");
-        if as0 >= 0 && ae0 > as0 {
-            sk_extract_phase_guards(tla_src[as0..ae0], ph_buf[..], ph_s[..], ph_e[..], allowed_ph);
-            for pi in 0..ph_s.len {
-                if allowed_ph[pi] {
-                    if matched_any { out.append(" || "); }
-                    format(out, "p == ", mod_name, "_Phase.", ph_buf[ph_s[pi]..ph_e[pi]]);
-                    matched_any = true;
-                }
+        let g0 = grd_off[ai];
+        let gn = grd_len[ai];
+        var matched_any = false;
+        for gi in 0..gn {
+            let pi = grd_idx[g0 + gi];
+            if pi >= 0 && pi < ph_s.len {
+                if matched_any { out.append(" || "); }
+                format(out, "p == ", mod_name, "_Phase.", ph_buf[ph_s[pi]..ph_e[pi]]);
+                matched_any = true;
             }
         }
         if !matched_any { out.append("false"); }
@@ -652,7 +398,6 @@ fn emit_skeleton(tla_src: const u8[:], mod_name: const u8[:]) {
     format(out, "    if !m.ok || !", mod_name, "_guard(m.phase, a) { m.ok = false; return false; }\n");
     out.append("    m.phase = next_phase;\n    m.steps += 1;\n    return true;\n}\n");
 
-    // Stage-2 reflection completeness gate: every TLA+ Next action MUST be refined by `@spec::refines("<Mod>::<Act>")`.
     format(out, "#import tla;\n#check #run tla::check_skeleton_refines(\"", mod_name, "\", [");
     for ai in 0..act_s.len {
         if ai > 0 { out.append(", "); }

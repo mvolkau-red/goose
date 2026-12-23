@@ -76,7 +76,7 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
         auto is_div_root_call = [&](const Call *c) {
             return is_gpu_call_name(c, "tid_x") || is_gpu_call_name(c, "tid_y") ||
                    is_gpu_call_name(c, "gid_x") || is_gpu_call_name(c, "gid_y") ||
-                   is_gpu_call_name(c, "warp_lane") || is_gpu_call_name(c, "warp_ballot") ||
+                   is_gpu_call_name(c, "warp_lane") ||
                    is_gpu_call_name(c, "warp_shfl_xor") || is_gpu_call_name(c, "warp_alloc_u32") ||
                    (c && c->spec && Ast::IsGpuAtomic(c->spec->sf));
         };
@@ -144,16 +144,35 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
             }
             return 0;
         };
+        set<VarDef *> wg_div_vars;
         function<bool(Node *)> is_div_expr = [&](Node *e) -> bool {
             if (!e) return false;
             if (auto id = Is<Ident>(e)) return id->vdef && div_vars.count(id->vdef) > 0;
             if (auto cl = Is<Call>(e)) {
+                if (is_gpu_call_name(cl, "warp_ballot") || is_gpu_call_name(cl, "warp_all") ||
+                    is_gpu_call_name(cl, "warp_any"))
+                    return false;
                 if (is_div_root_call(cl)) return true;
                 for (auto a : cl->args) if (is_div_expr(a)) return true;
                 return false;
             }
             bool d = false;
             RunChildren(e, [&](Node *ch) { if (!d && is_div_expr(ch)) d = true; });
+            return d;
+        };
+        function<bool(Node *)> is_wg_div_expr = [&](Node *e) -> bool {
+            if (!e) return false;
+            if (auto id = Is<Ident>(e)) return id->vdef && (div_vars.count(id->vdef) > 0 || wg_div_vars.count(id->vdef) > 0);
+            if (auto cl = Is<Call>(e)) {
+                if (is_gpu_call_name(cl, "warp_ballot") || is_gpu_call_name(cl, "warp_all") ||
+                    is_gpu_call_name(cl, "warp_any") || is_gpu_call_name(cl, "warp_shfl_xor") ||
+                    is_gpu_call_name(cl, "warp_alloc_u32") || is_div_root_call(cl))
+                    return true;
+                for (auto a : cl->args) if (is_wg_div_expr(a)) return true;
+                return false;
+            }
+            bool d = false;
+            RunChildren(e, [&](Node *ch) { if (!d && is_wg_div_expr(ch)) d = true; });
             return d;
         };
         auto root_vdef = [](Node *lv) -> VarDef * {
@@ -165,8 +184,9 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
             }
             return nullptr;
         };
-        // Collect SharedTile element sizes & propagate linear tid_x stride + explicit/implicit divergence taint to fixpoint.
+        // Collect SharedTile element sizes & propagate linear tid_x stride + explicit/implicit thread & workgroup divergence taint to fixpoint.
         int pre_div_depth = 0;
+        int pre_wg_depth = 0;
         bool taint_changed = true;
         function<void(Node *)> pre_scan = [&](Node *n) {
             if (!n) return;
@@ -192,8 +212,12 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                         if (pre_div_depth > 0 || is_div_expr(init)) {
                             if (div_vars.insert(def).second) taint_changed = true;
                         }
-                    } else if (pre_div_depth > 0) {
-                        if (div_vars.insert(def).second) taint_changed = true;
+                        if (pre_wg_depth > 0 || is_wg_div_expr(init)) {
+                            if (wg_div_vars.insert(def).second) taint_changed = true;
+                        }
+                    } else {
+                        if (pre_div_depth > 0 && div_vars.insert(def).second) taint_changed = true;
+                        if (pre_wg_depth > 0 && wg_div_vars.insert(def).second) taint_changed = true;
                     }
                 }
             } else if (auto a = Is<Assign>(n)) {
@@ -202,48 +226,65 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                     if (pre_div_depth > 0 || is_div_expr(a->rhs)) {
                         if (div_vars.insert(v).second) taint_changed = true;
                     }
+                    if (pre_wg_depth > 0 || is_wg_div_expr(a->rhs)) {
+                        if (wg_div_vars.insert(v).second) taint_changed = true;
+                    }
                 }
             } else if (auto inc = Is<IncDec>(n)) {
                 if (auto v = root_vdef(inc->lval)) {
                     tid_stride.erase(v);
-                    if (pre_div_depth > 0) {
-                        if (div_vars.insert(v).second) taint_changed = true;
-                    }
+                    if (pre_div_depth > 0 && div_vars.insert(v).second) taint_changed = true;
+                    if (pre_wg_depth > 0 && wg_div_vars.insert(v).second) taint_changed = true;
                 }
             } else if (auto ie = Is<IfExpr>(n)) {
                 if (ie->lowered) { pre_scan(ie->lowered); return; }
                 pre_scan(ie->cond);
                 bool d = is_div_expr(ie->cond);
+                bool w = !d && is_wg_div_expr(ie->cond);
                 if (d) pre_div_depth++;
+                if (w) pre_wg_depth++;
                 pre_scan(ie->thenb);
                 if (ie->elseb) pre_scan(ie->elseb);
+                if (w) pre_wg_depth--;
                 if (d) pre_div_depth--;
                 return;
             } else if (auto wl = Is<While>(n)) {
                 pre_scan(wl->cond);
                 bool d = is_div_expr(wl->cond);
+                bool w = !d && is_wg_div_expr(wl->cond);
                 if (d) pre_div_depth++;
+                if (w) pre_wg_depth++;
                 pre_scan(wl->body);
+                if (w) pre_wg_depth--;
                 if (d) pre_div_depth--;
                 return;
             } else if (auto fl = Is<ForLoop>(n)) {
                 if (fl->iter) pre_scan(fl->iter);
                 bool d = fl->iter && is_div_expr(fl->iter);
+                bool w = !d && fl->iter && is_wg_div_expr(fl->iter);
                 if (d) pre_div_depth++;
+                if (w) pre_wg_depth++;
                 pre_scan(fl->body);
+                if (w) pre_wg_depth--;
                 if (d) pre_div_depth--;
                 return;
             } else if (auto me = Is<MatchExpr>(n); me && !me->lowered) {
                 pre_scan(me->scrutinee);
                 bool d = is_div_expr(me->scrutinee);
+                bool w = !d && is_wg_div_expr(me->scrutinee);
                 if (d) pre_div_depth++;
+                if (w) pre_wg_depth++;
                 for (auto &arm : me->arms) {
                     bool dg = arm.guard && is_div_expr(arm.guard);
+                    bool wg = !dg && arm.guard && is_wg_div_expr(arm.guard);
                     if (arm.guard) pre_scan(arm.guard);
                     if (dg) pre_div_depth++;
+                    if (wg) pre_wg_depth++;
                     pre_scan(arm.body);
+                    if (wg) pre_wg_depth--;
                     if (dg) pre_div_depth--;
                 }
+                if (w) pre_wg_depth--;
                 if (d) pre_div_depth--;
                 return;
             }
@@ -252,17 +293,24 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
         for (int pass = 0; pass < 16 && taint_changed; pass++) {
             taint_changed = false;
             pre_div_depth = 0;
+            pre_wg_depth = 0;
             pre_scan(root_sp->body);
         }
         int div_depth = 0;
+        int wg_div_depth = 0;
         int inline_depth = 0;
         bool div_returned = false;
+        bool wg_div_returned = false;
         vector<bool> loop_div_exit;
-        set<pair<FnSpec *, bool>> visited_helpers_div;
+        vector<bool> loop_wg_exit;
+        set<pair<FnSpec *, int>> visited_helpers_div;
         set<pair<int, int>> warned_smem_sites;
         set<pair<int, int>> reported_div_sites;
         auto in_divergent_cf = [&]() {
             return div_depth > 0 || div_returned || (!loop_div_exit.empty() && loop_div_exit.back());
+        };
+        auto in_wg_divergent_cf = [&]() {
+            return in_divergent_cf() || wg_div_depth > 0 || wg_div_returned || (!loop_wg_exit.empty() && loop_wg_exit.back());
         };
         function<void(Node *)> walk = [&](Node *n) {
             if (!n) return;
@@ -298,16 +346,19 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                                               "` is not abortfree: unproven slice bounds check"));
                 }
             } else if (auto cl = Is<Call>(n)) {
-                if (is_gpu_call_name(cl, "workgroup_barrier") ||
+                bool is_wg_sync = is_gpu_call_name(cl, "workgroup_barrier") || is_gpu_call_name(cl, "warp_alloc_u32");
+                if (is_wg_sync ||
                     is_gpu_call_name(cl, "warp_shfl_xor") ||
                     is_gpu_call_name(cl, "warp_ballot") ||
-                    is_gpu_call_name(cl, "warp_alloc_u32")) {
-                    if (in_divergent_cf() &&
+                    is_gpu_call_name(cl, "warp_all") ||
+                    is_gpu_call_name(cl, "warp_any")) {
+                    bool div_hit = is_wg_sync ? in_wg_divergent_cf() : in_divergent_cf();
+                    if (div_hit &&
                         reported_div_sites.insert({ cl->line.fileidx, cl->line.line }).second) {
                         errs++;
                         report_fail(cl->line, cat(label, " `", root_sp->sf->qname,
                                                   "`: divergent ", cl->spec->sf->name,
-                                                  "() inside or after thread-divergent control flow"));
+                                                  "() inside or after divergent control flow"));
                     }
                 }
                 if (cl->builtin == B_ABORT || (cl->builtin == B_ASSERT && !cl->nobc)) {
@@ -323,7 +374,8 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                     }
                 } else if (cl->builtin < 0 && cl->spec && cl->spec->body && !cl->spec->sf->isextern &&
                            cl->spec->sf->ns != "gpu" && cl->spec->sf->ns != "math") {
-                    if (visited_helpers_div.insert({ cl->spec, in_divergent_cf() }).second) {
+                    int hmode = (in_divergent_cf() ? 1 : 0) | (in_wg_divergent_cf() ? 2 : 0);
+                    if (visited_helpers_div.insert({ cl->spec, hmode }).second) {
                         auto saved_nz = std::move(nonzero_vars);
                         auto saved_pos = std::move(pos_vars);
                         nonzero_vars.clear();
@@ -351,12 +403,15 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
             } else if (auto r = Is<Return>(n)) {
                 bool targets_root = (r->target == root_sp->sf) || (!r->target && inline_depth == 0);
                 if (div_depth > 0 && targets_root) div_returned = true;
+                if (wg_div_depth > 0 && targets_root) wg_div_returned = true;
             } else if (Is<Break>(n) || Is<Continue>(n)) {
                 if (div_depth > 0 && !loop_div_exit.empty()) loop_div_exit.back() = true;
+                if (wg_div_depth > 0 && !loop_wg_exit.empty()) loop_wg_exit.back() = true;
             } else if (auto ie = Is<IfExpr>(n)) {
                 if (ie->lowered) { walk(ie->lowered); return; }
                 walk(ie->cond);
                 bool dcond = is_div_expr(ie->cond);
+                bool wcond = !dcond && is_wg_div_expr(ie->cond);
                 VarDef *guarded = nullptr;
                 bool is_gt = false;
                 if (auto b = Is<Binary>(ie->cond); b && (b->op == T_NEQ || b->op == T_GT)) {
@@ -368,54 +423,77 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true) {
                         }
                 }
                 if (dcond) div_depth++;
+                if (wcond) wg_div_depth++;
                 bool ins_nz = guarded && nonzero_vars.insert(guarded).second;
                 bool ins_pos = guarded && is_gt && pos_vars.insert(guarded).second;
                 walk(ie->thenb);
                 if (ins_nz) nonzero_vars.erase(guarded);
                 if (ins_pos) pos_vars.erase(guarded);
                 if (ie->elseb) walk(ie->elseb);
+                if (wcond) wg_div_depth--;
                 if (dcond) div_depth--;
                 return;
             } else if (auto wl = Is<While>(n)) {
                 walk(wl->cond);
                 bool dcond = is_div_expr(wl->cond);
+                bool wcond = !dcond && is_wg_div_expr(wl->cond);
                 if (dcond) div_depth++;
+                if (wcond) wg_div_depth++;
                 bool inh = !loop_div_exit.empty() && loop_div_exit.back();
+                bool winh = !loop_wg_exit.empty() && loop_wg_exit.back();
                 loop_div_exit.push_back(inh);
+                loop_wg_exit.push_back(winh);
                 walk(wl->body);
-                if (!inh && loop_div_exit.back()) walk(wl->body);
+                if ((!inh && loop_div_exit.back()) || (!winh && loop_wg_exit.back())) walk(wl->body);
                 loop_div_exit.pop_back();
+                loop_wg_exit.pop_back();
+                if (wcond) wg_div_depth--;
                 if (dcond) div_depth--;
                 return;
             } else if (auto fl = Is<ForLoop>(n)) {
                 if (fl->iter) walk(fl->iter);
                 bool dcond = fl->iter && is_div_expr(fl->iter);
+                bool wcond = !dcond && fl->iter && is_wg_div_expr(fl->iter);
                 if (dcond) div_depth++;
+                if (wcond) wg_div_depth++;
                 bool inh = !loop_div_exit.empty() && loop_div_exit.back();
+                bool winh = !loop_wg_exit.empty() && loop_wg_exit.back();
                 loop_div_exit.push_back(inh);
+                loop_wg_exit.push_back(winh);
                 walk(fl->body);
-                if (!inh && loop_div_exit.back()) walk(fl->body);
+                if ((!inh && loop_div_exit.back()) || (!winh && loop_wg_exit.back())) walk(fl->body);
                 loop_div_exit.pop_back();
+                loop_wg_exit.pop_back();
+                if (wcond) wg_div_depth--;
                 if (dcond) div_depth--;
                 return;
             } else if (auto lp = Is<LoopExpr>(n)) {
                 bool inh = !loop_div_exit.empty() && loop_div_exit.back();
+                bool winh = !loop_wg_exit.empty() && loop_wg_exit.back();
                 loop_div_exit.push_back(inh);
+                loop_wg_exit.push_back(winh);
                 walk(lp->body);
-                if (!inh && loop_div_exit.back()) walk(lp->body);
+                if ((!inh && loop_div_exit.back()) || (!winh && loop_wg_exit.back())) walk(lp->body);
                 loop_div_exit.pop_back();
+                loop_wg_exit.pop_back();
                 return;
             } else if (auto me = Is<MatchExpr>(n); me && !me->lowered) {
                 walk(me->scrutinee);
                 bool dcond = is_div_expr(me->scrutinee);
+                bool wcond = !dcond && is_wg_div_expr(me->scrutinee);
                 if (dcond) div_depth++;
+                if (wcond) wg_div_depth++;
                 for (auto &arm : me->arms) {
                     bool dg = arm.guard && is_div_expr(arm.guard);
+                    bool wg = !dg && arm.guard && is_wg_div_expr(arm.guard);
                     if (arm.guard) walk(arm.guard);
                     if (dg) div_depth++;
+                    if (wg) wg_div_depth++;
                     walk(arm.body);
+                    if (wg) wg_div_depth--;
                     if (dg) div_depth--;
                 }
+                if (wcond) wg_div_depth--;
                 if (dcond) div_depth--;
                 return;
             }
@@ -1316,6 +1394,7 @@ struct PtxEmitter {
                 if (auto sub_m = Is<MatchExpr>(x); sub_m && sub_m->lowered) return false;
                 if (auto c = Is<Call>(x)) {
                     if (IsGpuCall(c, "workgroup_barrier") || IsGpuCall(c, "warp_ballot") ||
+                        IsGpuCall(c, "warp_all") || IsGpuCall(c, "warp_any") ||
                         IsGpuCall(c, "warp_shfl_xor") || IsGpuCall(c, "warp_alloc_u32") ||
                         (c->spec && Ast::IsGpuAtomic(c->spec->sf)))
                         return false;
@@ -1536,6 +1615,22 @@ struct PtxEmitter {
                 Emit(cat("vote.sync.ballot.b32 ", dst, ", ", pv.reg, ", ", wmask, ";"));
                 return { dst, RK_U32 };
             }
+            if (IsGpuCall(c, "warp_all") && c->args.size() == 1) {
+                auto pv = ToReg(EmitExpr(c->args[0]), RK_PRED);
+                string wmask, wclamp;
+                EmitWarpMaskClamp(wmask, wclamp);
+                auto dst = AllocP();
+                Emit(cat("vote.sync.all.pred ", dst, ", ", pv.reg, ", ", wmask, ";"));
+                return { dst, RK_PRED };
+            }
+            if (IsGpuCall(c, "warp_any") && c->args.size() == 1) {
+                auto pv = ToReg(EmitExpr(c->args[0]), RK_PRED);
+                string wmask, wclamp;
+                EmitWarpMaskClamp(wmask, wclamp);
+                auto dst = AllocP();
+                Emit(cat("vote.sync.any.pred ", dst, ", ", pv.reg, ", ", wmask, ";"));
+                return { dst, RK_PRED };
+            }
             if (IsGpuCall(c, "warp_shfl_xor") && c->args.size() == 2) {
                 auto vv = ToReg(EmitExpr(c->args[0]), RK_U32);
                 auto mv = ToReg(EmitExpr(c->args[1]), RK_U32);
@@ -1622,6 +1717,20 @@ struct PtxEmitter {
                 auto dst = AllocRD();
                 Emit(cat("ld.global.cg.u64 ", dst, ", [", addr, "];"));
                 return { dst, RK_U64 };
+            }
+            if (IsGpuCall(c, "atomic_load_u32") && c->args.size() == 2) {
+                auto addr = resolve_atomic_addr(4);
+                auto dst = AllocR();
+                Emit(cat("ld.global.cg.u32 ", dst, ", [", addr, "];"));
+                return { dst, RK_U32 };
+            }
+            if (IsGpuCall(c, "dp4a_s32") && c->args.size() == 3) {
+                auto av = ToReg(EmitExpr(c->args[0]), RK_U32);
+                auto bv = ToReg(EmitExpr(c->args[1]), RK_U32);
+                auto cv = ToReg(EmitExpr(c->args[2]), RK_S32);
+                auto dst = AllocR();
+                Emit(cat("dp4a.s32.s32 ", dst, ", ", av.reg, ", ", bv.reg, ", ", cv.reg, ";"));
+                return { dst, RK_S32 };
             }
             if (IsMathCall(c, "sqrt") && c->args.size() == 1) {
                 auto v = ToReg(EmitExpr(c->args[0]), RK_F32);
@@ -2003,7 +2112,7 @@ struct PtxEmitter {
                     for (size_t fi = 0; fi < si->st->fields.size(); fi++) {
                         if (ucit == used_cols.end() || !ucit->second.count((int)fi)) continue;
                         auto fnm = string(si->st->fields[fi].name);
-                        auto pn = cat("p_", p->name, "_col_", fnm);
+                        auto pn = cat("p_", p->name, "__col_", fnm);
                         add_param(cat(".param .u64 ", pn));
                         auto rd = AllocRD();
                         Emit(cat("ld.param.u64 ", rd, ", [", pn, "];"));
@@ -2012,12 +2121,12 @@ struct PtxEmitter {
                     }
                 } else {
                     sparam.elem = t->sub;
-                    auto pn = cat("p_", p->name, "_ptr");
+                    auto pn = cat("p_", p->name, "__ptr");
                     add_param(cat(".param .u64 ", pn));
                     sparam.ptr_reg = AllocRD();
                     Emit(cat("ld.param.u64 ", sparam.ptr_reg, ", [", pn, "];"));
                 }
-                auto ln = cat("p_", p->name, "_len");
+                auto ln = cat("p_", p->name, "__len");
                 add_param(cat(".param .u32 ", ln));
                 Emit(cat("ld.param.u32 ", sparam.len_reg, ", [", ln, "];"));
                 slices[p] = std::move(sparam);
@@ -2236,6 +2345,7 @@ struct GlslEmitter {
     bool bad = false;
     bool quiet = false;
     bool uses_warp_alloc = false;
+    bool uses_dp4a = false;
     bool uses_emod = false;
     bool in_cond_rhs = false;
     int nsmem = 0;
@@ -2329,8 +2439,10 @@ struct GlslEmitter {
                 IsGpuCall(c, "tid_y") || IsGpuCall(c, "bid_x") || IsGpuCall(c, "bid_y") ||
                 IsGpuCall(c, "bdim_x") || IsGpuCall(c, "bdim_y") || IsGpuCall(c, "popcount_u32") ||
                 IsGpuCall(c, "atomic_add_u32") || IsGpuCall(c, "atomic_or_u32") ||
-                IsGpuCall(c, "atomic_cas_u32") || IsGpuCall(c, "warp_alloc_u32") || c->builtin == B_LEN)
+                IsGpuCall(c, "atomic_cas_u32") || IsGpuCall(c, "atomic_load_u32") ||
+                IsGpuCall(c, "warp_alloc_u32") || c->builtin == B_LEN)
                 return "uint";
+            if (IsGpuCall(c, "dp4a_s32")) return "int";
             if (c->spec && !c->spec->rets.empty()) return GlslTy(c->spec->rets[0]);
         }
         if (auto d = Is<Dot>(n)) {
@@ -2377,7 +2489,7 @@ struct GlslEmitter {
             return true;
         }
         auto sn = ResolveSliceName(id);
-        res = cat(sn.empty() ? GlslId(id->name) : sn, "_len");
+        res = cat(sn.empty() ? GlslId(id->name) : sn, "__len");
         return true;
     }
 
@@ -2781,7 +2893,27 @@ struct GlslEmitter {
                 Append(stmt_pre, "uint ", tmp, " = atomicCompSwap(", buf, "[uint(", idx, ")], uint(", exp, "), uint(", des, "));\n");
                 return tmp;
             }
-            // Workgroup-shared warp_alloc_u32 compaction (0 subgroup extensions; 1 global atomic per workgroup!).
+            if (IsGpuCall(c, "atomic_load_u32") && c->args.size() == 2) {
+                auto bid = Is<Ident>(c->args[0]);
+                auto at = (bid && bid->vdef && bid->vdef->type) ? bid->vdef->type : c->args[0]->exprtype;
+                bool is_ro = at && at->kind == TY_SLICE && (at->cq || (at->sub && at->sub->cq));
+                auto buf = Expr(c->args[0]);
+                auto idx = Expr(c->args[1]);
+                if (is_ro)
+                    return cat("uint(", buf, "[uint(", idx, ")])");
+                if (in_cond_rhs) { Fail(n->line, "gpu_glsl: GPU atomic inside short-circuit RHS is not supported"); return "0u"; }
+                auto tmp = cat("_at_", ntmp++);
+                IndentTo(stmt_pre);
+                Append(stmt_pre, "uint ", tmp, " = atomicOr(", buf, "[uint(", idx, ")], 0u);\n");
+                return tmp;
+            }
+            if (IsGpuCall(c, "dp4a_s32") && c->args.size() == 3) {
+                uses_dp4a = true;
+                auto av = Expr(c->args[0]);
+                auto bv = Expr(c->args[1]);
+                auto cv = Expr(c->args[2]);
+                return cat("_gs_dp4a_s32(uint(", av, "), uint(", bv, "), int(", cv, "))");
+            }
             if (IsGpuCall(c, "warp_alloc_u32") && c->args.size() == 3) {
                 if (in_cond_rhs) { Fail(n->line, "gpu_glsl: warp_alloc_u32 inside short-circuit RHS is not supported"); return "0u"; }
                 uses_warp_alloc = true;
@@ -3199,7 +3331,7 @@ struct GlslEmitter {
         int ro_bind = 0, rw_bind = 0;
         string ubo;
         auto used_cols = CollectGpuUsedCols(fn);
-        var_names.clear(); used_var_names.clear();
+        var_names.clear(); used_var_names.clear(); uses_dp4a = false;
         for (auto p : fn->params) {
             auto pnm = GlslId(p->name);
             var_names[p] = pnm;
@@ -3231,8 +3363,8 @@ struct GlslEmitter {
                            ro ? ro_bind++ : rw_bind++, ") ", ro ? "readonly restrict " : "restrict ",
                            "buffer Buf_", p->name, " { ", GlslTy(t->sub), " ", GlslId(p->name), "[]; };\n");
                 }
-                Append(ubo, "    uint ", GlslId(p->name), "_len;\n");
-                used_var_names.insert(cat(GlslId(p->name), "_len"));
+                Append(ubo, "    uint ", GlslId(p->name), "__len;\n");
+                used_var_names.insert(cat(GlslId(p->name), "__len"));
             } else {
                 if (!IsGlslBufElem(t) && !Ast::IsGpuUnitEnum(t)) {
                     Fail(fn->sf->line, cat("gpu_glsl: uniform param `", p->name, "` must be 32-bit scalar (f32/u32/i32) for std140"));
@@ -3283,6 +3415,7 @@ struct GlslEmitter {
         FlushPre();
         if (bad) return "";
         if (uses_emod) hdr += "int _gs_emod(int a, int b) { int r = a % b; return (r < 0) ? int(uint(r) + ((b < 0) ? (0u - uint(b)) : uint(b))) : r; }\n";
+        if (uses_dp4a) hdr += "int _gs_dp4a_s32(uint a, uint b, int c) { int s0 = (int(a << 24u) >> 24) * (int(b << 24u) >> 24); int s1 = (int(a << 16u) >> 24) * (int(b << 16u) >> 24); int s2 = (int(a << 8u) >> 24) * (int(b << 8u) >> 24); int s3 = (int(a) >> 24) * (int(b) >> 24); return int(uint(c) + uint(s0 + s1 + s2 + s3)); }\n";
         if (uses_warp_alloc) {
             if (glsl_smem_bytes > INT64_MAX - 8) {
                 Fail(fn->sf->line, "gpu_glsl: shared memory usage overflows 32768-byte portable/Metal cap");

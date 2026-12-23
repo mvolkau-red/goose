@@ -62,7 +62,7 @@ recursive fn eval(n: i64, env: i64) -> i64 {
         let c = nodes[n].cache;
         if c >= 0 { return c; }
         let v = eval_raw(n, env);
-        nodes[n].cache = v;
+        nodes[n].cache = v as! i32;
         return v;
     }
     return eval_raw(n, env);
@@ -356,7 +356,34 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                 let x = eval(arg, env);
                 return mk_bool(vk(x) == V_SET);
             }
-            if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT {
+            if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT || nd.a == B_REDUCESET || nd.a == B_QUANTIFY {
+                if nd.a == B_QUANTIFY {
+                    let setv = eval(kid(n, 0), env);
+                    if vk(setv) != V_SET { fail(ln, "Quantify first argument must be a set"); }
+                    let op = kid(n, 1);
+                    let okind = nodes[op].k;
+                    var cnt: i64 = 0;
+                    for j in 0..vlen(setv) {
+                        let el = velem(setv, j);
+                        var sat = false;
+                        if okind == N_LAMBDA {
+                            if nodes[op].n != 1 { fail(ln, "Quantify LAMBDA must take 1 parameter"); }
+                            let e1 = bind(kid(op, 0), el, env);
+                            sat = eval_bool(nodes[op].a, e1);
+                            envs.resize(envs.len - 1);
+                        } else if okind == N_DEF {
+                            let d .= defs[nodes[op].a];
+                            if d.np != 1 { fail(ln, "Quantify predicate must take 1 argument"); }
+                            let e1 = bind(params[d.p0], el, -1);
+                            sat = eval_bool(d.body, e1);
+                            envs.resize(envs.len - 1);
+                        } else {
+                            fail(ln, "Quantify second argument must be a 1-arg predicate or LAMBDA");
+                        }
+                        if sat { cnt += 1; }
+                    }
+                    return mk_int(cnt);
+                }
                 let op = kid(n, 0);
                 let okind = nodes[op].k;
                 fn apply2(op_n: i64, ok_k: i64, va: i64, vb: i64, cur_env: i64, fln: i64) -> i64 {
@@ -384,6 +411,13 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     var acc = eval(kid(n, 1), env);
                     let setv = eval(kid(n, 2), env);
                     if vk(setv) != V_SET { fail(ln, "FoldSet third argument must be a set"); }
+                    for j in 0..vlen(setv) { acc = apply2(op, okind, velem(setv, j), acc, env, ln); }
+                    return acc;
+                }
+                if nd.a == B_REDUCESET {
+                    let setv = eval(kid(n, 1), env);
+                    var acc = eval(kid(n, 2), env);
+                    if vk(setv) != V_SET { fail(ln, "ReduceSet second argument must be a set"); }
                     for j in 0..vlen(setv) { acc = apply2(op, okind, velem(setv, j), acc, env, ln); }
                     return acc;
                 }
@@ -659,6 +693,64 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
             if nd.a == B_ISINJECTIVE {
                 let r = rt_cm_is_injective(x);
                 if r < 0 { fail(ln, "IsInjective of a non-function"); }
+                return r;
+            }
+            if nd.a == B_TLCNOOP { return x; }
+            if nd.a == B_BAGADD {
+                let r = rt_cm_bag_add(x, eval(kid(n, 1), env));
+                if r < 0 { fail(ln, "BagAdd of a non-bag"); }
+                return r;
+            }
+            if nd.a == B_BAGREMOVE {
+                let r = rt_cm_bag_remove(x, eval(kid(n, 1), env), false);
+                if r < 0 { fail(ln, "BagRemove of a non-bag"); }
+                return r;
+            }
+            if nd.a == B_BAGREMOVEALL {
+                let r = rt_cm_bag_remove(x, eval(kid(n, 1), env), true);
+                if r < 0 { fail(ln, "BagRemoveAll of a non-bag"); }
+                return r;
+            }
+            if nd.a == B_SUMBAG {
+                let r = rt_cm_sum_bag(x);
+                if r < 0 { fail(ln, "SumBag requires a bag of integers"); }
+                return r;
+            }
+            if nd.a == B_KSUBSETS {
+                let r = rt_cm_ksubsets(x, eval(kid(n, 1), env));
+                if r == -2 { fail(ln, "Ksubsets set too large (> 24 elements)"); }
+                if r < 0 { fail(ln, "Ksubsets requires (set, int)"); }
+                return r;
+            }
+            if nd.a == B_SNOC {
+                let r = rt_cm_snoc(x, eval(kid(n, 1), env));
+                if r < 0 { fail(ln, "Snoc of a non-sequence"); }
+                return r;
+            }
+            if nd.a == B_ISPREFIX {
+                let r = rt_cm_is_prefix(x, eval(kid(n, 1), env));
+                if r < 0 { fail(ln, "IsPrefix requires two sequences"); }
+                return r;
+            }
+            if nd.a == B_ISSUFFIX {
+                let r = rt_cm_is_suffix(x, eval(kid(n, 1), env));
+                if r < 0 { fail(ln, "IsSuffix requires two sequences"); }
+                return r;
+            }
+            if nd.a == B_REMOVE {
+                let r = rt_cm_remove_val(x, eval(kid(n, 1), env));
+                if r < 0 { fail(ln, "Remove of a non-sequence"); }
+                return r;
+            }
+            if nd.a == B_REPLACEAT {
+                let r = rt_cm_replace_at(x, eval(kid(n, 1), env), eval(kid(n, 2), env));
+                if r == -2 { fail(ln, "ReplaceAt index out of bounds"); }
+                if r < 0 { fail(ln, "ReplaceAt of a non-sequence"); }
+                return r;
+            }
+            if nd.a == B_SETTOS {
+                let r = rt_cm_set_to_seq(x);
+                if r < 0 { fail(ln, "SetToSeq of a non-set"); }
                 return r;
             }
             if vk(x) == V_STR { return mk_int(vlen(x)); }
@@ -1014,7 +1106,7 @@ fn unchanged_info(n: i64) -> i64 {
         unchanged_walk(sub, false);
         let midx = umasks.len;
         umasks.push(umask);
-        nodes[n].cache = ulist.len;
+        nodes[n].cache = ulist.len as! i32;
         ulist.push(midx);
         ulist.push(tmp.len - mark);
         for i in mark..tmp.len { ulist.push(tmp[i]); }

@@ -39,10 +39,11 @@ struct BuildOptions {
     string pgo_use_hash;      // Content/stat hash of pgo_use so regenerated profiles bust cache
     bool staticlib = false;   // --static-lib: build a self-contained static archive (.a/.lib)
     string fp_contract;       // CP-172: --fp-contract=off|fast (defaults to "off" under --verdict=full)
+    bool jcc_align = false;   // CP-188a: opt-in --jcc-align (-mbranches-within-32B-boundaries, NEVER default!)
     string cert_json;         // Stage 48A: `goose build --verdict=full` `.note.gfork.cert` / `.gfcert` JSON payload
 
     bool HasCustomProfile() const {
-        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty();
+        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align;
     }
 };
 
@@ -125,6 +126,7 @@ struct Builder {
             Append(tag, "-cpu_", opts.cpu);
         }
         if (!opts.fp_contract.empty()) Append(tag, "-fpc_", opts.fp_contract);
+        if (opts.jcc_align) tag += "-jcc32";
         if (include_pic && (opts.shared || opts.staticlib)) tag += "-pic";
         return tag;
     }
@@ -185,16 +187,40 @@ struct Builder {
                 if (opts.lto == "thin") f.push_back(IsGcc() ? "-flto=auto" : "-flto=thin");
                 else f.push_back(IsGcc() ? "-flto=auto" : "-flto");
             }
-            if (!opts.pgo_gen.empty()) {
+            if (!opts.pgo_gen.empty() || !opts.pgo_use.empty()) {
                 bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
-                if (is_clang) f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
-                else f.push_back(cat("-fprofile-generate=", opts.pgo_gen));
-            } else if (!opts.pgo_use.empty()) {
-                bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
-                if (is_clang) f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
-                else {
-                    f.push_back(cat("-fprofile-use=", opts.pgo_use));
-                    f.push_back("-fprofile-correction");
+                if (TargetOs() == "windows" && is_clang) {
+                    // CP-189a (R9): WinLibs MinGW-Clang omits libclang_rt.profile.a; diagnose cleanly up front.
+                    bool has_prof_rt = false;
+                    for (const char *rtname : { "libclang_rt.profile-x86_64.a", "libclang_rt.profile.a" }) {
+                        auto pr = CcPrefix();
+                        pr.push_back(cat("-print-file-name=", rtname));
+                        auto r = RunProcess(pr);
+                        string p = r.output;
+                        while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) p.pop_back();
+                        if (r.started && r.code == 0 && !p.empty() && p != rtname && PathExists(p)) {
+                            has_prof_rt = true;
+                            break;
+                        }
+                    }
+                    if (!has_prof_rt) {
+                        throw CompileError { "--pgo-gen/--pgo-use require Linux/WSL2 Clang or GCC (libclang_rt.profile.a is absent on WinLibs MinGW-Clang)" };
+                    }
+                }
+                if (!opts.pgo_gen.empty()) {
+                    if (is_clang) f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
+                    else f.push_back(cat("-fprofile-generate=", opts.pgo_gen));
+                } else {
+                    if (is_clang) {
+                        f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
+                        if (TargetOs() == "linux") {
+                            f.push_back("-mllvm");
+                            f.push_back("-enable-ext-tsp-block-placement");
+                        }
+                    } else {
+                        f.push_back(cat("-fprofile-use=", opts.pgo_use));
+                        f.push_back("-fprofile-correction");
+                    }
                 }
             }
         }
@@ -269,6 +295,14 @@ struct Builder {
             } else {
                 const char *pfx = IsClangCl() ? "/clang:" : "";
                 f.push_back(cat(pfx, "-ffp-contract=", opts.fp_contract));
+            }
+        }
+        if (opts.jcc_align && !opts.debug && !opts.fast && TargetArch() == "x86_64" && tc.name != "tcc") {
+            if (tc.style != "msvc" && IsGcc()) {
+                f.push_back("-Wa,-mbranches-within-32B-boundaries");
+            } else if (tc.style != "msvc" || IsClangCl()) {
+                const char *pfx = IsClangCl() ? "/clang:" : "";
+                f.push_back(cat(pfx, "-mbranches-within-32B-boundaries"));
             }
         }
         for (auto &c : tc.cflags) f.push_back(c);

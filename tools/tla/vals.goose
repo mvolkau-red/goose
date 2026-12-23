@@ -926,6 +926,163 @@ fn rt_cm_is_injective(x: i64) -> i64 {
     return v_true;
 }
 
+// Stage 50A-1 (`B4`): BagsExt, FiniteSetsExt, SequencesExt runtime helpers.
+fn rt_cm_bag_add(b: i64, e: i64) -> i64 {
+    if vk(b) != V_FUN { return -1; }
+    let n = vlen(b) / 2;
+    let mark = tmp.len;
+    var found = false;
+    for i in 0..n {
+        let k = velem(b, i * 2);
+        let c = velem(b, i * 2 + 1);
+        if vk(c) != V_INT || vh[c].off < 1 { tmp.resize(mark); return -1; }
+        tmp.push(k);
+        if k == e { tmp.push(mk_int(vh[c].off + 1)); found = true; } else { tmp.push(c); }
+    }
+    if !found { tmp.push(e); tmp.push(mk_int(1)); }
+    return mk_fun(mark);
+}
+
+fn rt_cm_bag_remove(b: i64, e: i64, remove_all: bool) -> i64 {
+    if vk(b) != V_FUN { return -1; }
+    let n = vlen(b) / 2;
+    let mark = tmp.len;
+    for i in 0..n {
+        let k = velem(b, i * 2);
+        let c = velem(b, i * 2 + 1);
+        if vk(c) != V_INT || vh[c].off < 1 { tmp.resize(mark); return -1; }
+        if k == e {
+            if !remove_all && vh[c].off > 1 {
+                tmp.push(k);
+                tmp.push(mk_int(vh[c].off - 1));
+            }
+        } else {
+            tmp.push(k);
+            tmp.push(c);
+        }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_sum_bag(b: i64) -> i64 {
+    if vk(b) != V_FUN { return -1; }
+    let n = vlen(b) / 2;
+    var acc: i64 = 0;
+    for i in 0..n {
+        let k = velem(b, i * 2);
+        let c = velem(b, i * 2 + 1);
+        if vk(k) != V_INT || vk(c) != V_INT || vh[c].off < 1 { return -1; }
+        acc += vh[k].off * vh[c].off;
+    }
+    return mk_int(acc);
+}
+
+fn rt_cm_ksubsets(s: i64, kv: i64) -> i64 {
+    if vk(s) != V_SET || vk(kv) != V_INT { return -1; }
+    let k = vh[kv].off;
+    let n = vlen(s);
+    if k < 0 || k > n { return mk_set(tmp.len); }
+    if n > 24 { return -2; }
+    let mark = tmp.len;
+    let lim = (1 as i64) << n;
+    for m in 0..lim {
+        var bits: i64 = 0;
+        var x = m;
+        while x != 0 { x = x & (x - 1); bits += 1; }
+        if bits != k { continue; }
+        let sm = tmp.len;
+        for i in 0..n {
+            if ((m >> i) & 1) != 0 { tmp.push(velem(s, i)); }
+        }
+        tmp.push(mk_set(sm));
+    }
+    return mk_set(mark);
+}
+
+fn rt_cm_snoc(s: i64, e: i64) -> i64 {
+    if vk(s) != V_FUN { return -1; }
+    let n = vlen(s) / 2;
+    let mark = tmp.len;
+    for i in 0..n {
+        tmp.push(velem(s, i * 2));
+        tmp.push(velem(s, i * 2 + 1));
+    }
+    tmp.push(mk_int(n + 1));
+    tmp.push(e);
+    return mk_fun(mark);
+}
+
+fn rt_cm_is_prefix(a: i64, b: i64) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let na = vlen(a) / 2;
+    let nb = vlen(b) / 2;
+    if na > nb { return v_false; }
+    for i in 0..na {
+        let va = fun_at(a, mk_int(i + 1));
+        let vb = fun_at(b, mk_int(i + 1));
+        if va < 0 || vb < 0 || va != vb { return v_false; }
+    }
+    return v_true;
+}
+
+fn rt_cm_is_suffix(a: i64, b: i64) -> i64 {
+    if vk(a) != V_FUN || vk(b) != V_FUN { return -1; }
+    let na = vlen(a) / 2;
+    let nb = vlen(b) / 2;
+    if na > nb { return v_false; }
+    let off = nb - na;
+    for i in 0..na {
+        let va = fun_at(a, mk_int(i + 1));
+        let vb = fun_at(b, mk_int(off + i + 1));
+        if va < 0 || vb < 0 || va != vb { return v_false; }
+    }
+    return v_true;
+}
+
+fn rt_cm_remove_val(s: i64, e: i64) -> i64 {
+    if vk(s) != V_FUN { return -1; }
+    let n = vlen(s) / 2;
+    let mark = tmp.len;
+    var out_i: i64 = 1;
+    for i in 0..n {
+        let el = fun_at(s, mk_int(i + 1));
+        if el < 0 { tmp.resize(mark); return -1; }
+        if el != e {
+            tmp.push(mk_int(out_i));
+            tmp.push(el);
+            out_i += 1;
+        }
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_replace_at(s: i64, idx_v: i64, val: i64) -> i64 {
+    if vk(s) != V_FUN || vk(idx_v) != V_INT { return -1; }
+    let n = vlen(s) / 2;
+    let idx = vh[idx_v].off;
+    if idx < 1 || idx > n { return -2; }
+    let mark = tmp.len;
+    for i in 0..n {
+        let k = mk_int(i + 1);
+        let el = fun_at(s, k);
+        if el < 0 { tmp.resize(mark); return -1; }
+        tmp.push(k);
+        tmp.push(if i + 1 == idx { val } else { el });
+    }
+    return mk_fun(mark);
+}
+
+fn rt_cm_set_to_seq(s: i64) -> i64 {
+    if vk(s) != V_SET { return -1; }
+    let n = vlen(s);
+    let mark = tmp.len;
+    for i in 0..n {
+        tmp.push(mk_int(i + 1));
+        tmp.push(velem(s, i));
+    }
+    return mk_fun(mark);
+}
+
 fn rt_colongt(k: i64, v: i64) -> i64 {
     let mark = tmp.len;
     tmp.push(k);

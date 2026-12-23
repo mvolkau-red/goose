@@ -2585,10 +2585,11 @@ static bool InsnIsRuntimeTrap(string_view insn) {
 
 static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     string file, fn_filter, cpu, cc, stdlib, ct_mode, opt_remarks_flt, fmt = "text";
-    bool use_mca = false, opt_remarks = false, verbose = false, verify_gates = false, fail_on_vec_missed = false;
+    bool use_mca = false, opt_remarks = false, verbose = false, verify_gates = false, fail_on_vec_missed = false, jcc_align = false;
     for (int i = firstarg; i < argc; i++) {
         string a = argv[i];
         if (a == "--mca") use_mca = true;
+        else if (a == "--jcc-align") jcc_align = true;
         else if (a == "--verify-gates") verify_gates = true;
         else if (a == "--fail-on-vec-missed") {
             verify_gates = true;
@@ -2780,6 +2781,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     #endif
     vector<string> bcmd = { exe, "build", "--release", "--no-shards", "-o", bin };
     if (verify_gates) { bcmd.push_back("-D"); bcmd.push_back("GS_KEEP_VERIFIED_SYMS=1"); }
+    if (jcc_align) bcmd.push_back("--jcc-align");
     if (!cpu.empty()) bcmd.push_back(cat("--cpu=", cpu));
     if (!cc.empty()) { bcmd.push_back("--cc"); bcmd.push_back(cc); }
     if (!stdlib.empty()) { bcmd.push_back("--stdlib"); bcmd.push_back(stdlib); }
@@ -3456,6 +3458,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     for (auto &m : matches) if (m.exact) { any_exact = true; break; }
     bool json_out = (fmt == "json");
     size_t total_insns = 0, simd_ops = 0, cmov_ops = 0, stack_ops = 0, trap_calls = 0;
+    size_t branch_ops = 0, jcc_32b_cliffs = 0;
     uint64_t code_bytes = 0;
     vector<string> matched_syms;
     string mca_body, mca_scoped;
@@ -3499,12 +3502,16 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         uint64_t first_addr = 0, last_addr = 0;
         bool has_addr = false;
         if (!json_out) printf("; ==== %s (%s) ====\n", m.sym.c_str(), disasm.c_str());
+        struct DecInsn { uint64_t addr; bool has_a; string insn; };
+        vector<DecInsn> dins;
+        dins.reserve(m.lines.size());
         for (auto &l : m.lines) {
             if (!json_out) printf("%s\n", l.c_str());
             auto colon = l.find(':');
             if (colon == string::npos) continue;
             uint64_t addr = 0;
-            if (parse_hex_addr(l, colon, addr)) {
+            bool ha = parse_hex_addr(l, colon, addr);
+            if (ha) {
                 if (!has_addr) { first_addr = addr; has_addr = true; }
                 last_addr = addr;
             }
@@ -3513,6 +3520,10 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             if (first == string::npos) continue;
             auto insn = rest.substr(first);
             if (insn.empty() || insn[0] == ';' || insn[0] == '.') continue;
+            dins.push_back({ addr, ha, std::move(insn) });
+        }
+        for (size_t di = 0; di < dins.size(); di++) {
+            const auto &insn = dins[di].insn;
             total_insns++;
             if (insn.find("xmm") != string::npos || insn.find("ymm") != string::npos ||
                 insn.find("zmm") != string::npos || insn.find("crc32") != string::npos ||
@@ -3523,6 +3534,36 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 (!is_x86 && insn.find("[sp") != string::npos)) stack_ops++;
             if (InsnIsRuntimeTrap(insn))
                 trap_calls++;
+            // CP-188a: 32-byte JCC boundary cliff scanner (Intel JCC erratum / DSB line split).
+            if (is_x86) {
+                string_view iv = insn;
+                string_view mn;
+                for (;;) {
+                    auto sp = iv.find_first_of(" \t");
+                    auto tok = sp == string_view::npos ? iv : iv.substr(0, sp);
+                    if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
+                        tok == "notrack" || tok == "cs" || tok == "ds" || tok == "data16" || tok == "lock") {
+                        if (sp == string_view::npos) { mn = {}; break; }
+                        iv.remove_prefix(sp);
+                        auto n2 = iv.find_first_not_of(" \t");
+                        if (n2 == string_view::npos) { mn = {}; break; }
+                        iv.remove_prefix(n2);
+                        continue;
+                    }
+                    mn = tok;
+                    break;
+                }
+                if (!mn.empty() && (mn[0] == 'j' || mn[0] == 'J')) {
+                    branch_ops++;
+                    if (dins[di].has_a) {
+                        uint64_t a0 = dins[di].addr;
+                        uint64_t a1 = (di + 1 < dins.size() && dins[di + 1].has_a && dins[di + 1].addr > a0 &&
+                                       dins[di + 1].addr - a0 <= 16) ? dins[di + 1].addr : (a0 + 2);
+                        if (((a0 >> 5) != ((a1 - 1) >> 5)) || ((a1 & 31u) == 0))
+                            jcc_32b_cliffs++;
+                    }
+                }
+            }
             auto clean = insn;
             if (insn.find("<gs_mca_begin") != string::npos || insn.find("<_gs_mca_begin") != string::npos) {
                 mca_in_region = true; mca_has_region = true; continue;
@@ -3560,6 +3601,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     }
     bool mca_available = false, mca_ok = false;
     double mca_ipc = 0.0, mca_rthroughput = 0.0, mca_uops_per_cycle = 0.0;
+    double mca_dep_pct = 0.0, mca_res_pct = 0.0;
     int mca_total_cycles = 0, mca_total_uops = 0;
     string mca_err;
     auto parse_mca_num = [](string_view s, string_view key, double &val) -> bool {
@@ -3586,7 +3628,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 auto sfile = cat(work, "/mca.s");
                 WriteFileMakingDirs(sfile, is_x86 ? cat(".intel_syntax noprefix\n.text\n# LLVM-MCA-BEGIN\n", use_body, "# LLVM-MCA-END\n")
                                                   : cat(".text\n// LLVM-MCA-BEGIN\n", use_body, "// LLVM-MCA-END\n"));
-                vector<string> mcmd = { "llvm-mca" };
+                vector<string> mcmd = { "llvm-mca", "--bottleneck-analysis" };
                 if (json_out) mcmd.push_back("--json");
                 if (!cpu.empty()) mcmd.push_back(cat("-mcpu=", cpu));
                 mcmd.push_back(sfile);
@@ -3602,12 +3644,18 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                         size_t jb = mres.output.find('{');
                         if (jb != string::npos) {
                             string_view msv(mres.output.data() + jb, mres.output.size() - jb);
-                            double dv = 0.0;
+                            double dv = 0.0, dep_cyc = 0.0, res_cyc = 0.0;
                             if (parse_mca_num(msv, "\"IPC\"", dv)) mca_ipc = dv;
                             if (parse_mca_num(msv, "\"BlockRThroughput\"", dv)) mca_rthroughput = dv;
                             if (parse_mca_num(msv, "\"uOpsPerCycle\"", dv)) mca_uops_per_cycle = dv;
                             if (parse_mca_num(msv, "\"TotalCycles\"", dv)) mca_total_cycles = (int)dv;
                             if (parse_mca_num(msv, "\"TotaluOps\"", dv)) mca_total_uops = (int)dv;
+                            if (parse_mca_num(msv, "\"DataDependencyCycles\"", dv)) dep_cyc = dv;
+                            if (parse_mca_num(msv, "\"ResourcePressureCycles\"", dv)) res_cyc = dv;
+                            if (mca_total_cycles > 0) {
+                                mca_dep_pct = (100.0 * dep_cyc) / (double)mca_total_cycles;
+                                mca_res_pct = (100.0 * res_cyc) / (double)mca_total_cycles;
+                            }
                         }
                     }
                 }
@@ -3615,19 +3663,29 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         }
     }
     if (json_out) {
-        // CP-213: Structured `gfork.asm_mca.v1` JSON output for `tools/tune.goose` & `tools/sympathy.goose`.
+        double stack_ratio = total_insns > 0 ? ((double)stack_ops / (double)total_insns) : 0.0;
+        const char *bstage = "balanced";
+        if (code_bytes > 4096 || (jcc_32b_cliffs > 0 && branch_ops > 0 && jcc_32b_cliffs * 10 >= branch_ops))
+            bstage = "frontend";
+        else if (mca_ok && mca_dep_pct > mca_res_pct * 1.25 && mca_dep_pct >= 15.0)
+            bstage = "dep_chain";
+        else if (mca_ok && mca_res_pct >= 25.0)
+            bstage = "port_pressure";
+        // CP-213 / CP-188a: Structured `gfork.asm_mca.v1` JSON output for `tools/tune.goose` & `tools/sympathy.goose`.
         printf("{\"schema\":\"gfork.asm_mca.v1\",\"file\":%s,\"cpu\":%s,\"disasm\":%s,\"symbols\":[",
                JsonQ(file).c_str(), JsonQ(cpu.empty() ? "native" : cpu).c_str(), JsonQ(disasm).c_str());
         for (size_t i = 0; i < matched_syms.size(); i++)
             printf("%s%s", i ? "," : "", JsonQ(matched_syms[i]).c_str());
-        printf("],\"insns\":%zu,\"code_bytes\":%llu,\"dsb_safe\":%s,\"simd\":%zu,\"cmov\":%zu,\"stack_mem\":%zu,\"traps\":%zu,"
+        printf("],\"insns\":%zu,\"code_bytes\":%llu,\"dsb_safe\":%s,\"simd\":%zu,\"cmov\":%zu,\"stack_mem\":%zu,\"stack_ratio\":%.4f,\"branch_ops\":%zu,\"jcc_32b_cliffs\":%zu,\"traps\":%zu,"
                "\"mca_requested\":%s,\"mca_available\":%s,\"mca_ok\":%s,\"mca_scoped\":%s,"
-               "\"ipc\":%.4f,\"block_rthroughput\":%.4f,\"uops_per_cycle\":%.4f,\"total_cycles\":%d,\"total_uops\":%d",
+               "\"ipc\":%.4f,\"block_rthroughput\":%.4f,\"uops_per_cycle\":%.4f,\"total_cycles\":%d,\"total_uops\":%d,"
+               "\"dep_cycles_pct\":%.2f,\"res_pressure_pct\":%.2f,\"bottleneck_stage\":%s",
                total_insns, (unsigned long long)code_bytes, code_bytes <= 4096 ? "true" : "false",
-               simd_ops, cmov_ops, stack_ops, trap_calls,
+               simd_ops, cmov_ops, stack_ops, stack_ratio, branch_ops, jcc_32b_cliffs, trap_calls,
                use_mca ? "true" : "false", mca_available ? "true" : "false", mca_ok ? "true" : "false",
                (mca_has_region && !mca_scoped.empty()) ? "true" : "false",
-               mca_ipc, mca_rthroughput, mca_uops_per_cycle, mca_total_cycles, mca_total_uops);
+               mca_ipc, mca_rthroughput, mca_uops_per_cycle, mca_total_cycles, mca_total_uops,
+               mca_dep_pct, mca_res_pct, JsonQ(bstage).c_str());
         if (!mca_err.empty()) printf(",\"mca_error\":%s", JsonQ(mca_err).c_str());
         if (!ct_mode.empty())
             printf(",\"ct_mode\":%s,\"ct_pass\":%s,\"ct_violations\":%zu",
@@ -4391,7 +4449,8 @@ int Main(int argc, char **argv) {
     }
     auto debuginfo = false;   // -g: --debug, and the C built for stepping the Goose source.
     auto jsondiag = false;
-    string ccrequest, docname, targettriple, cpuarch, ltomode, pgogen, pgouse, fp_contract;
+    string ccrequest, docname, targettriple, cpuarch, ltomode, pgogen, pgouse, fp_contract, hw_leaves_receipt;
+    bool jcc_align = false;
     // The inlining at its highest: what a run or build defaults to
     // (DEFAULTOPTLEVEL, optimize.h). The C compiler optimizes whatever the
     // level, unless --debug (Builder::CFlags).
@@ -4670,6 +4729,17 @@ int Main(int argc, char **argv) {
                 return 1;
             }
         }
+        else if (arg.rfind("--hw-leaves-receipt=", 0) == 0 || (arg == "--hw-leaves-receipt" && i + 1 < argc)) {
+            hw_leaves_receipt = arg.rfind("--hw-leaves-receipt=", 0) == 0 ? arg.substr(20) : string(argv[++i]);
+            bool hok = hw_leaves_receipt.size() == 64;
+            for (char ch : hw_leaves_receipt)
+                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) hok = false;
+            if (!hok) {
+                fprintf(stderr, "--hw-leaves-receipt requires a 64-char lowercase hex BLAKE3 digest\n");
+                return 1;
+            }
+        }
+        else if (arg == "--jcc-align") jcc_align = true;
         else if ((arg == "--z3-rlimit" || arg == "--z3-quake") && i + 1 < argc) {
             char *end = nullptr; const char *val = argv[++i]; errno = 0;
             long long v = strtoll(val, &end, 10);
@@ -4967,8 +5037,8 @@ int Main(int argc, char **argv) {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
         return 1;
     }
-    if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || optremarks || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty())) {
-        fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-*/--opt-remarks are only supported with `goose build`\n");
+    if (verb != "build" && (!profilename.empty() || releasebuild || checkedbuild || optremarks || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty() || jcc_align)) {
+        fprintf(stderr, "--release/--profile/--cpu/--lto/--pgo-*/--opt-remarks/--jcc-align are only supported with `goose build`\n");
         return 1;
     }
     // Stage 36B: Smart Zero-Ceremony CLI Defaults — resolve bare `.goose` stems & zero-arg workspaces.
@@ -5413,7 +5483,7 @@ int Main(int argc, char **argv) {
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
-                                   outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib, fp_contract };
+                                   outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib, fp_contract, jcc_align };
         outname.clear();
     }
     if (splitn > 1 && (standalone || shared || forcejit ||
@@ -6174,6 +6244,8 @@ int Main(int argc, char **argv) {
                                verdict_mode, audit_json, z3_rlimit, z3_stats, z3_stats_top, z3_quake, spec_lock_expected,
                                dump_smt_dir };
             if (build_with_cert) zcfg.cert_json_out = &build_cert_json;
+            zcfg.fp_contract = fp_contract;
+            zcfg.hw_leaves_receipt_blake3 = hw_leaves_receipt;
             if (deliver_full) {
                 zcfg.unslop_proven = urep.proven;
                 for (auto &uf : urep.findings) {

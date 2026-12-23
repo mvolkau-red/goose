@@ -15,7 +15,7 @@
 #import checks;
 #check #run checks::must_use();
 import std, os;
-import vals, front, interp, engine, live, audit_ops;
+import vals, front, interp, engine, live, audit_ops, pp_tla;
 
 // ---------------------------------------------------------------- actions
 // Successors from a continuation stack (TLC's getNextStates with pending conjuncts).
@@ -517,7 +517,8 @@ fn main() {
     v_false = intern(V_BOOL, 0, 0);
     v_true = intern(V_BOOL, 1, 0);
     v_empty = mk_set(tmp.len);
-    if av.len == 2 && av[1] == "--selftest" { selftest(); return; }
+    if av.len == 2 && av[1] == "--selftest" { selftest(); run_parser_selftest(); return; }
+    if av.len == 2 && av[1] == "--parser-selftest" { run_parser_selftest(); return; }
     // --ast Name: also print the resolved node tree of definition Name
     var a0: i64 = 1;
     var ast_arg: i64 = -1;
@@ -540,8 +541,11 @@ fn main() {
     var list_mutants_mode = false;
     var list_mutants_all_mode = false;
     var mutant_id: i64 = -1;
+    var mutant_batch_csv: u8[>..] = [];
     var load_sts_path: u8[>..] = [];
     var probe_mutant_id: i64 = -1;
+    var probe_mutant_batch_csv: u8[>..] = [];
+    var skeleton_json_mode = false;
     var partial_retain_var: u8[>..] = [];
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
@@ -565,6 +569,19 @@ fn main() {
         if av.len > a0 && av[a0] == "--init-core" { init_core_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--list-mutants" { list_mutants_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--list-mutants-all" { list_mutants_all_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--skeleton-json" { skeleton_json_mode = true; a0 += 1; continue; }
+        if av.len > a0 + 1 && av[a0] == "--mutant-batch" {
+            mutant_batch_csv.clear();
+            mutant_batch_csv.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--probe-mutant-batch" {
+            probe_mutant_batch_csv.clear();
+            probe_mutant_batch_csv.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
         if av.len > a0 + 1 && av[a0] == "--mutant-id" {
             let mid, ok = parse_int(av[a0 + 1]);
             if !ok || mid < 0 { print("--mutant-id takes a non-negative integer"); exit(2); }
@@ -775,6 +792,31 @@ fn main() {
     }
     if init_core_mode {
         run_init_core_json();
+        return;
+    }
+    if skeleton_json_mode {
+        run_skeleton_json();
+        return;
+    }
+    if mutant_batch_csv.len > 0 {
+        run_mutant_batch_inproc(mutant_batch_csv[..]);
+        return;
+    }
+    if probe_mutant_batch_csv.len > 0 {
+        por_mode = false;
+        if load_sts_path.len > 0 {
+            if !load_sts_snapshot(load_sts_path[..]) {
+                eprint("error: failed to load tla_sts1 snapshot: ", load_sts_path);
+                exit(2);
+            }
+        } else {
+            suppress_pass_verdict = true;
+            output_format = 1;
+            exact_mode = true;
+            search(0);
+            suppress_pass_verdict = false;
+        }
+        run_probe_mutant_batch_on_sts(probe_mutant_batch_csv[..]);
         return;
     }
     if probe_mutant_id >= 0 {

@@ -67,11 +67,29 @@ fn atomic_or_u32(buf: u32[:], idx: u32, val: u32) -> u32 {
     return old
 }
 fn atomic_load_u64(buf: const u64[:], idx: u32) -> u64 = buf[idx]
+fn atomic_load_u32(buf: const u32[:], idx: u32) -> u32 = buf[idx]
 
-// Warp-level collective & bit intrinsics (PTX 6.0 `vote.sync.ballot.b32`, `shfl.sync.bfly.b32`,
+// CP-185: Portable 4x8-bit signed packed dot-product accumulate (`dp4a.s32.s32` on PTX sm_61+,
+// portable GLSL/SPIR-V/WGSL/HLSL/MSL lowering via `_gs_dp4a_s32`, exact wrapping CPU fallback).
+pure fn dp4a_s32(a: u32, b: u32, c: i32) -> i32 {
+    let a0 = (a & 0xff) as! u8 as! i8 as! i32;
+    let a1 = ((a >> 8) & 0xff) as! u8 as! i8 as! i32;
+    let a2 = ((a >> 16) & 0xff) as! u8 as! i8 as! i32;
+    let a3 = ((a >> 24) & 0xff) as! u8 as! i8 as! i32;
+    let b0 = (b & 0xff) as! u8 as! i8 as! i32;
+    let b1 = ((b >> 8) & 0xff) as! u8 as! i8 as! i32;
+    let b2 = ((b >> 16) & 0xff) as! u8 as! i8 as! i32;
+    let b3 = ((b >> 24) & 0xff) as! u8 as! i8 as! i32;
+    let dot = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+    return ((c as! u32) + (dot as! u32)) as! i32;
+}
+
+// Warp-level collective & bit intrinsics (PTX 6.0 `vote.sync.{ballot,all,any}`, `shfl.sync.bfly.b32`,
 // `popc.b32`, `%laneid`, and 1-atomic/warp compacted slot allocation `warp_alloc_u32`;
 // CPU single-lane fallbacks for twin verification).
 pure fn warp_ballot(pred: bool) -> u32 = if pred { 1 } else { 0 }
+pure fn warp_all(pred: bool) -> bool = pred
+pure fn warp_any(pred: bool) -> bool = pred
 pure fn warp_lane() -> u32 = 0
 pure fn warp_shfl_xor(val: u32, lane_mask: u32) -> u32 = val
 pure fn popcount_u32(x: u32) -> u32 = popcount(x) as! u32
@@ -770,6 +788,42 @@ trusted fn readback_raw_u64s(ctx: const DeviceContext&, r: const RawBuf&, dst: u
     let stg = cuda_rt::dtoh_async_staged(r.dptr, nb, ctx.stream)
     assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
     assert(cuda_rt::staging_finish_u64(stg, nb, dst) == 0)
+}
+
+trusted fn upload_raw_u64s(ctx: const DeviceContext&, r: const RawBuf&, src: const u64[:]) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && r.dptr != 0 && src.len * 8 <= r.bytes)
+    assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
+    if src.len == 0 { return }
+    if r.backend == Backend.CpuEmu {
+        emu_write_raw(r.emu_id, 0, bytes_of(src))
+        return
+    }
+    if r.backend == Backend.Vulkan {
+        assert(vk_rt::upload_bytes(ctx.ctx, r.dptr, 0, bytes_of(src)) == 0)
+        return
+    }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let stg = cuda_rt::htod_async_staged(r.dptr, bytes_of(src), ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    cuda_rt::staging_free(stg)
+}
+
+trusted fn write_raw_u64_at(ctx: const DeviceContext&, r: const RawBuf&, idx: i64, val: u64) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && r.dptr != 0 && idx >= 0 && (idx + 1) * 8 <= r.bytes)
+    assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
+    if r.backend == Backend.CpuEmu {
+        emu_write_u64_at(r.emu_id, idx, val)
+        return
+    }
+    let one: u64[1] = [val]
+    if r.backend == Backend.Vulkan {
+        assert(vk_rt::upload_bytes(ctx.ctx, r.dptr, idx * 8, bytes_of(one[..])) == 0)
+        return
+    }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let stg = cuda_rt::htod_async_staged(r.dptr + ((idx * 8) as u64), bytes_of(one[..]), ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    cuda_rt::staging_free(stg)
 }
 
 // Axiom A1 UMA linear host borrow: consumes `linear GpuBuf<T>` so no GPU kernel can

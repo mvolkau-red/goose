@@ -85,10 +85,11 @@ struct VerifyStats {
     bce_paths:      i64 = 0,
     bce_cycles:     i64 = 0,
     z3_claims:      i64 = 0,
-    egraph_claims:  i64 = 0,
-    prism_claims:   i64 = 0,
+    egraph_claims:   i64 = 0,
+    prism_claims:    i64 = 0,
     superopt_claims: i64 = 0,
-    failures:       i64 = 0,
+    gpu_claims:      i64 = 0,
+    failures:        i64 = 0,
     has_claims:     bool = false,
 }
 
@@ -588,6 +589,49 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                             fail_msg(st, errors, str("prism_ovi[", pi, "]: invalid outward-rounded OVI certificate bounds"));
                         }
                         pi += 1;
+                    };
+                } else if ck == "gpu" {
+                    // CP-185: Cross-ABI GPU layout + CP-034 + CP-172 + CP-035 `claims.gpu` verifier.
+                    var gi: i64 = 0;
+                    json::each_element(r) {
+                        var g_kernel: u8[>..] = [];
+                        var g_abi_hash: u8[>..] = [];
+                        var g_fpc: u8[>..] = [];
+                        var g_hw_rcpt: u8[>..] = [];
+                        var g_spills: i64 = -1;
+                        var g_div_ok = false;
+                        var g_smem_ok = false;
+                        var has_spills = false;
+                        json::each_member_decoded(r) { gk =>
+                            if gk == "kernel" { read_str_into(r, g_kernel, scratch); }
+                            else if gk == "abi_layout_hash" { read_str_into(r, g_abi_hash, scratch); }
+                            else if gk == "fp_contract" { read_str_into(r, g_fpc, scratch); }
+                            else if gk == "hw_leaves_receipt_blake3" { read_str_into(r, g_hw_rcpt, scratch); }
+                            else if gk == "ptx_local_spill_bytes" { g_spills = json::read_int(r); has_spills = true; }
+                            else if gk == "divergence_clean" { g_div_ok = json::read_bool(r); }
+                            else if gk == "smem_banks_clean" { g_smem_ok = json::read_bool(r); }
+                            else { json::skip(r); }
+                        };
+                        st.gpu_claims += 1;
+                        if g_kernel.len == 0 {
+                            fail_msg(st, errors, str("gpu[", gi, "]: missing kernel name"));
+                        }
+                        if !has_spills || g_spills != 0 {
+                            fail_msg(st, errors, str("gpu[", gi, "]: ptx_local_spill_bytes must be 0"));
+                        }
+                        if !g_div_ok || !g_smem_ok {
+                            fail_msg(st, errors, str("gpu[", gi, "]: CP-034 divergence_clean/smem_banks_clean must be true"));
+                        }
+                        if g_fpc[..] != "off" {
+                            fail_msg(st, errors, str("gpu[", gi, "]: fp_contract must be `off` (got `", g_fpc[..], "`)"));
+                        }
+                        if !is_hex64(g_hw_rcpt[..]) {
+                            fail_msg(st, errors, str("gpu[", gi, "]: hw_leaves_receipt_blake3 must be 64-hex BLAKE3"));
+                        }
+                        if !is_hex64(g_abi_hash[..]) {
+                            fail_msg(st, errors, str("gpu[", gi, "]: abi_layout_hash must be 64-hex BLAKE3"));
+                        }
+                        gi += 1;
                     };
                 } else {
                     json::skip(r);
@@ -1110,7 +1154,7 @@ fn run_self_test(as_json: bool) -> i64 {
 
     // M5: tamper 1 byte of `gfork.receipt.v1` key/digest vs content-derived key
     var ckey: u8[>..] = [];
-    cas::key_hex("claims_ok2", valid_manifest, ckey);
+    cas::key_hex("claims_ok3", valid_manifest, ckey);
     var bad_key = copy(ckey);
     bad_key[0] = if bad_key[0] == 'a' { 'b' } else { 'a' };
     var bad_rec: u8[>..] = [];
@@ -1240,10 +1284,44 @@ fn run_self_test(as_json: bool) -> i64 {
         return 1;
     }
 
+    // M-G4a (CP-185): GPU claim with non-zero PTX `.local` spill (8 B) MUST FAIL CLOSED.
+    let mg4a = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"gpu\":[{\"kernel\":\"bfs_step\",\"abi_layout_hash\":\"", h64_a, "\",",
+        "\"fp_contract\":\"off\",\"hw_leaves_receipt_blake3\":\"", h64_b, "\",",
+        "\"ptx_local_spill_bytes\":8,\"divergence_clean\":true,\"smem_banks_clean\":true}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mg4a[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-G4a GPU ptx_local_spill_bytes=8 survived!)");
+        return 1;
+    }
+
+    // M-G4b (CP-185): GPU claim with `fp_contract: "fast"` MUST FAIL CLOSED (while valid `gpu` passes).
+    let mg4_ok = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"gpu\":[{\"kernel\":\"bfs_step\",\"abi_layout_hash\":\"", h64_a, "\",",
+        "\"fp_contract\":\"off\",\"hw_leaves_receipt_blake3\":\"", h64_b, "\",",
+        "\"ptx_local_spill_bytes\":0,\"divergence_clean\":true,\"smem_banks_clean\":true}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mg4_ok[..], st, errs) {
+        eprint("verify_claims --self-test: FAIL (valid claims.gpu rejected: ", errs[..], ")");
+        return 1;
+    }
+    let mg4b = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"gpu\":[{\"kernel\":\"bfs_step\",\"abi_layout_hash\":\"", h64_a, "\",",
+        "\"fp_contract\":\"fast\",\"hw_leaves_receipt_blake3\":\"", h64_b, "\",",
+        "\"ptx_local_spill_bytes\":0,\"divergence_clean\":true,\"smem_banks_clean\":true}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mg4b[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-G4b GPU fp_contract=fast survived!)");
+        return 1;
+    }
+
     if as_json {
-        print("{\"ok\":true,\"killed\":", killed, ",\"total\":10}");
+        print("{\"ok\":true,\"killed\":", killed, ",\"total\":12}");
     } else {
-        print("verify_claims --self-test: PASS (", killed, "/10 planted faults rejected)");
+        print("verify_claims --self-test: PASS (", killed, "/12 planted faults rejected)");
     }
     return 0;
 }
@@ -1354,7 +1432,7 @@ fn main() {
     var cas_dir: u8[>..] = [];
     cas::discover_base_dir(path[..], cas_dir);
     var ckey: u8[>..] = [];
-    cas::key_hex("claims_ok2", buf[..], ckey);
+    cas::key_hex("claims_ok3", buf[..], ckey);
     var rec: u8[>..] = [];
     var st = VerifyStats {};
     var errors: u8[>..] = [];
@@ -1386,6 +1464,7 @@ fn main() {
                     else if pk == "z3_claims" { st.z3_claims = json::read_int(r); }
                     else if pk == "egraph_claims" { st.egraph_claims = json::read_int(r); }
                     else if pk == "superopt_claims" { st.superopt_claims = json::read_int(r); }
+                    else if pk == "gpu_claims" { st.gpu_claims = json::read_int(r); }
                     else { json::skip(r); }
                 };
             } else {
@@ -1407,6 +1486,7 @@ fn main() {
                ",\"z3_claims\":", st.z3_claims,
                ",\"egraph_claims\":", st.egraph_claims,
                ",\"superopt_claims\":", st.superopt_claims,
+               ",\"gpu_claims\":", st.gpu_claims,
                ",\"failures\":", st.failures, "}");
         let _ = cas::put_receipt(ckey[..], "verify_claims", ok, payload[..], cas_dir[..]);
     }

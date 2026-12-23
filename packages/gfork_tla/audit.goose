@@ -32,6 +32,15 @@ root struct AuditOpts {
     int32:       bool      = false,
 }
 
+// Per-item static-lint diagnostics (`B5`: surfaces `{action, var, line}` for `must_assign`/`must_prime`).
+struct LintDiag {
+    line:     i64    = 0,
+    act_len:  i64    = 0,
+    act_buf:  u8[96] = [0; 96],
+    var_len:  i64    = 0,
+    var_buf:  u8[64] = [0; 64],
+}
+
 // Per-survivor mutant diagnostics (`CP-153`: emitted in text, MD, JSON & SARIF with real line numbers).
 struct SurvivorInfo {
     id:         i64    = -1,
@@ -68,6 +77,8 @@ root struct AuditReport {
     sole_blockers:         i64     = 0,
     must_assign:           i64     = 0,
     must_prime:            i64     = 0,
+    must_assign_items:     LintDiag[>..] = [],
+    must_prime_items:      LintDiag[>..] = [],
     vacuous_fairness:      i64     = 0,
     const_vars:            i64     = 0,
     coi_bloat_vars:        i64     = 0,
@@ -132,8 +143,52 @@ fn run_mutant_batch(tlc: const u8[:], spec: const u8[:], cfg: const u8[:],
     var invalid: i64 = 0;
     var budget: i64 = 0;
     var surv_ids: i64[>..] = [];
+    if ids.len == 0 {
+        return MutantRes { killed: 0, survived: 0, invalid: 0, budget: 0, survived_ids: [] };
+    }
     let ms_s = str(max_states);
-    for mid in ids {
+    var done: bool[>..] = [];
+    done.resize(ids.len, false);
+
+    // Stage 50A-1: Single in-process `--mutant-batch` spawn per worker (kills 99/100 Win32 spawns -> 4-8x E2E!).
+    var csv: u8[>..] = [];
+    for ii in 0..ids.len {
+        if ii > 0 { csv.push(','); }
+        format(csv, ids[ii]);
+    }
+    var bav: (const u8[:])[>..] = [tlc, "--exact", "--mutant-batch", csv[..]];
+    if int32_m { bav.push("--int32"); }
+    for lb in libs { bav.push("--lib"); bav.push(lb); }
+    if max_states > 0 { bav.push("--max-states"); bav.push(ms_s); }
+    bav.push(spec);
+    if cfg.len > 0 { bav.push(cfg); }
+    var bout: u8[>..] = [];
+    var berr: u8[>..] = [];
+    let batch_tmo = if timeout_ms > 0 { min(timeout_ms * max(2, ids.len), 300000) } else { 0 };
+    let _ = proc::run_args(bav, bout, berr, "", "", batch_tmo);
+    if bout.len > 0 {
+        var bids: i64[>..] = [];
+        var brcs: i64[>..] = [];
+        parse_mutant_batch_jsonl(bout[..], bids, brcs);
+        for bi in 0..bids.len {
+            let mid = bids[bi];
+            let mrc = brcs[bi];
+            for ii in 0..ids.len {
+                if ids[ii] == mid && !done[ii] {
+                    done[ii] = true;
+                    if mrc == 12 { killed += 1; }
+                    else if mrc == 2 { invalid += 1; }
+                    else if mrc == 0 { survived += 1; surv_ids.push(mid); }
+                    else { budget += 1; }
+                    break;
+                }
+            }
+        }
+    }
+    // Fail-closed per-mutant fallback for any IDs not emitted (e.g. if a runtime eval error exited mid-batch).
+    for ii in 0..ids.len {
+        if done[ii] { continue; }
+        let mid = ids[ii];
         let mid_s = str(mid);
         var av: (const u8[:])[>..] = [tlc, "--exact", "--mutant-id", mid_s, "--format=json"];
         if int32_m { av.push("--int32"); }
@@ -147,7 +202,7 @@ fn run_mutant_batch(tlc: const u8[:], spec: const u8[:], cfg: const u8[:],
         if rc == 12 { killed += 1; }
         else if rc == 2 { invalid += 1; }
         else if rc == 0 { survived += 1; surv_ids.push(mid); }
-        else { budget += 1; } // 13 (budget exceeded) or -2 (timeout)
+        else { budget += 1; }
     }
     return MutantRes { killed: killed, survived: survived, invalid: invalid, budget: budget, survived_ids: surv_ids[..] };
 }
@@ -196,9 +251,29 @@ fn parse_fast_audit_json(raw: const u8[:], rep: AuditReport&) -> bool {
         } else if key == "sole_blockers" {
             json::each_element(r) { json::skip(r); rep.sole_blockers += 1; };
         } else if key == "must_assign" {
-            json::each_element(r) { json::skip(r); rep.must_assign += 1; };
+            json::each_element(r) {
+                var ld = LintDiag { .. };
+                json::each_member(r) { fk =>
+                    if fk == "action" { sbuf.clear(); ld.act_len = surv_copy(ld.act_buf[..], json::read_string(r, sbuf)); }
+                    else if fk == "var" { sbuf.clear(); ld.var_len = surv_copy(ld.var_buf[..], json::read_string(r, sbuf)); }
+                    else if fk == "line" { ld.line = json::read_int(r); }
+                    else { json::skip(r); }
+                };
+                rep.must_assign_items.push(ld);
+                rep.must_assign += 1;
+            };
         } else if key == "must_prime" {
-            json::each_element(r) { json::skip(r); rep.must_prime += 1; };
+            json::each_element(r) {
+                var ld = LintDiag { .. };
+                json::each_member(r) { fk =>
+                    if fk == "action" { sbuf.clear(); ld.act_len = surv_copy(ld.act_buf[..], json::read_string(r, sbuf)); }
+                    else if fk == "var" { sbuf.clear(); ld.var_len = surv_copy(ld.var_buf[..], json::read_string(r, sbuf)); }
+                    else if fk == "line" { ld.line = json::read_int(r); }
+                    else { json::skip(r); }
+                };
+                rep.must_prime_items.push(ld);
+                rep.must_prime += 1;
+            };
         } else if key == "vacuous_fairness" {
             json::each_element(r) { json::skip(r); rep.vacuous_fairness += 1; };
         } else if key == "const_vars" {
@@ -448,6 +523,14 @@ fn format_audit_outputs(rep: AuditReport&) {
            ", must_assign=", rep.must_assign,
            ", must_prime=", rep.must_prime,
            ", vacuous_fairness=", rep.vacuous_fairness, "\n");
+    for ld in rep.must_assign_items {
+        format(txt, "    must_assign: action `", ld.act_buf[..ld.act_len], "` may leave `",
+               ld.var_buf[..ld.var_len], "` unassigned (fix: UNCHANGED ", ld.var_buf[..ld.var_len], ")\n");
+    }
+    for ld in rep.must_prime_items {
+        format(txt, "    must_prime: action `", ld.act_buf[..ld.act_len], "` compares unprimed `",
+               ld.var_buf[..ld.var_len], "` at line ", ld.line, "\n");
+    }
     format(txt, "  hygiene: const_vars=", rep.const_vars,
            ", coi_bloat=", rep.coi_bloat_vars,
            ", unlisted_preds=", rep.unlisted_preds,
@@ -506,6 +589,16 @@ fn format_audit_outputs(rep: AuditReport&) {
            if rep.dead_actions == 0 && rep.unreached_sometimes == 0 { "OK" } else { "check guards/witnesses" }, " |\n");
     format(md, "| Vacuous Clauses | `", rep.vacuous_warn, "` warn (`", rep.vacuous_info, "` info) | `P => Q` / `\\A` |\n");
     format(md, "| Static Lint (`Assign`/`Prime`/`Fair`) | `", rep.must_assign, "` / `", rep.must_prime, "` / `", rep.vacuous_fairness, "` | static AST |\n");
+    let show_ma = if rep.must_assign_items.len > 4 { 4 } else { rep.must_assign_items.len };
+    for mi in 0..show_ma {
+        let ld = rep.must_assign_items[mi];
+        format(md, "| `must_assign` | `", ld.act_buf[..ld.act_len], "` | unassigned `", ld.var_buf[..ld.var_len], "` |\n");
+    }
+    let show_mp = if rep.must_prime_items.len > 4 { 4 } else { rep.must_prime_items.len };
+    for mi in 0..show_mp {
+        let ld = rep.must_prime_items[mi];
+        format(md, "| `must_prime` | `", ld.act_buf[..ld.act_len], "` | unprimed `", ld.var_buf[..ld.var_len], "` L", ld.line, " |\n");
+    }
     format(md, "| Var Hygiene (`Const`/`COI`/`Unlisted`) | `", rep.const_vars, "` / `", rep.coi_bloat_vars, "` / `", rep.unlisted_preds, "` | hints: `", rep.symmetry_hints, "` sym |\n");
     if rep.faults_checked > 0 {
         format(md, "| Seeded Faults | `", rep.faults_killed, "/", rep.faults_checked, "` killed | uncaught: `", rep.faults_uncaught, "` |\n");
@@ -623,7 +716,19 @@ fn format_audit_outputs(rep: AuditReport&) {
     if rep.z3_tautologies > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/z3-tautology", "warning", str(rep.z3_tautologies, " Z3-proved tautology invariant(s)")); }
     if rep.z3_subsumed > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/z3-subsumed", "warning", str(rep.z3_subsumed, " Z3-proved subsumed invariant(s)")); }
     if rep.z3_init_unsat > 0 { push_sarif(res_items, first_r, spec_lbl, "tla/audit/z3-init-unsat", "error", "Init is Z3-unsatisfiable (empty initial state set)"); }
-    if rep.must_assign + rep.must_prime + rep.vacuous_fairness > 0 {
+    if rep.must_assign_items.len > 0 || rep.must_prime_items.len > 0 {
+        for ld in rep.must_assign_items {
+            push_sarif_at(res_items, first_r, spec_lbl, "tla/audit/must-assign", "warning",
+                          str("action `", ld.act_buf[..ld.act_len], "` may leave `", ld.var_buf[..ld.var_len], "` unassigned"),
+                          ld.line);
+        }
+        for ld in rep.must_prime_items {
+            push_sarif_at(res_items, first_r, spec_lbl, "tla/audit/must-prime", "warning",
+                          str("action `", ld.act_buf[..ld.act_len], "` writes unprimed `", ld.var_buf[..ld.var_len], "`"),
+                          ld.line);
+        }
+    }
+    if rep.vacuous_fairness > 0 || (rep.must_assign + rep.must_prime > 0 && rep.must_assign_items.len + rep.must_prime_items.len == 0) {
         push_sarif(res_items, first_r, spec_lbl, "tla/audit/static-lint", "warning",
                    str("static lint: must_assign=", rep.must_assign, " must_prime=", rep.must_prime, " vacuous_fairness=", rep.vacuous_fairness));
     }

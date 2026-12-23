@@ -46,6 +46,23 @@ fn reject_unknown_flag(verb: const u8[:], a: const u8[:]) {
     }
 }
 
+// Stage 50A-1 (`CP-181`): shared option parser eliminating duplicate `--format`/`--timeout`/`--tlc`/`--lib`/`--max-states` blocks!
+fn parse_common_flag(av: u8[:][:], i: i64&, fmt: u8[>..]&, tlc_bin: u8[>..]&, timeout_ms: i64&,
+                     allow_fmt: bool = true) -> bool {
+    let a = av[i];
+    if allow_fmt && a == "--format" && i + 1 < av.len { set_str(fmt, av[i + 1]); i += 2; return true; }
+    if allow_fmt && starts_with(a, "--format=") { set_str(fmt, a[9..]); i += 1; return true; }
+    if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; return true; }
+    if a == "--timeout" && i + 1 < av.len {
+        let v, ok = parse_int(av[i + 1]);
+        if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); }
+        timeout_ms = v * 1000;
+        i += 2;
+        return true;
+    }
+    return false;
+}
+
 fn emit_audit(rep: const gfork_tla::AuditReport&, fmt: const u8[:]) {
     if fmt == "md" { print(rep.summary_md); }
     else if fmt == "json" { print(rep.summary_json); }
@@ -259,8 +276,7 @@ fn main() {
             if a == "--cfg" { do_cfg = true; i += 1; continue; }
             if a == "--core" { do_core = true; i += 1; continue; }
             if a == "--seed" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok { eprint("--seed takes an integer"); exit(2); } sim_seed = v; i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -386,8 +402,7 @@ fn main() {
             if a == "--expr" && i + 1 < av.len { set_str(expr, av[i + 1]); i += 2; continue; }
             if a == "--state" && i + 1 < av.len { set_str(state_j, av[i + 1]); i += 2; continue; }
             if a == "--stdin-jsonl" { stdin_jl = true; i += 1; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -407,8 +422,7 @@ fn main() {
         while i < av.len {
             let a = av[i];
             if a == "--state" && i + 1 < av.len { set_str(state_j, av[i + 1]); i += 2; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -430,8 +444,7 @@ fn main() {
             let a = av[i];
             if a == "--inv" && i + 1 < av.len { set_str(inv, av[i + 1]); i += 2; continue; }
             if a == "--state" && i + 1 < av.len { set_str(state_j, av[i + 1]); i += 2; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -451,8 +464,7 @@ fn main() {
         while i < av.len {
             let a = av[i];
             if (a == "--to" || a == "--pred") && i + 1 < av.len { set_str(pred, av[i + 1]); i += 2; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -472,8 +484,7 @@ fn main() {
         while i < av.len {
             let a = av[i];
             if a == "--matrix" && i + 1 < av.len { mats.push(av[i + 1]); i += 2; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -498,10 +509,7 @@ fn main() {
             if starts_with(a, "--check-history=") { set_str(check_hist, a[16..]); i += 1; continue; }
             if a == "--trace" && i + 1 < av.len { set_str(trace_p, av[i + 1]); i += 2; continue; }
             if a == "--trace-max-stutter" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--trace-max-stutter takes a count"); exit(2); } max_stutter = v; i += 2; continue; }
-            if a == "--format" && i + 1 < av.len { set_str(fmt, av[i + 1]); i += 2; continue; }
-            if starts_with(a, "--format=") { set_str(fmt, a[9..]); i += 1; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, true) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -533,10 +541,7 @@ fn main() {
             if a == "--k" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--k takes a positive integer"); exit(2); } k = v; i += 2; continue; }
             if a == "--bmc" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--bmc takes a non-negative integer"); exit(2); } bmc = v; i += 2; continue; }
             if a == "--rlimit" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--rlimit takes a positive integer"); exit(2); } rlimit = v; i += 2; continue; }
-            if a == "--format" && i + 1 < av.len { set_str(fmt, av[i + 1]); i += 2; continue; }
-            if starts_with(a, "--format=") { set_str(fmt, a[9..]); i += 1; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, true) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -556,8 +561,7 @@ fn main() {
         while i < av.len {
             let a = av[i];
             if a == "--jar" && i + 1 < av.len { set_str(jar, av[i + 1]); i += 2; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -577,10 +581,7 @@ fn main() {
         var i: i64 = 2;
         while i < av.len {
             let a = av[i];
-            if a == "--format" && i + 1 < av.len { set_str(gfmt, av[i + 1]); i += 2; continue; }
-            if starts_with(a, "--format=") { set_str(gfmt, a[9..]); i += 1; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, gfmt, tlc_bin, timeout_ms, true) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;
@@ -600,8 +601,7 @@ fn main() {
         while i < av.len {
             let a = av[i];
             if (a == "-o" || a == "--out") && i + 1 < av.len { set_str(out_p, av[i + 1]); i += 2; continue; }
-            if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; continue; }
-            if a == "--timeout" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--timeout takes positive seconds"); exit(2); } timeout_ms = v * 1000; i += 2; continue; }
+            if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             pos.push(a);
             i += 1;

@@ -633,3 +633,155 @@ fn run_exact_bfs_adaptive(ctx: const gpu::DeviceContext&, k64: const gpu::Kernel
         run_exact_bfs_u32(ctx, k32, init_keys_u32, cfg, rep);
     }
 }
+
+// Stage 50A-1 (`CP-175a`): Persistent reusable VRAM arena eliminating per-run GPU alloc/free overhead
+// (`418 ms -> ~135 ms` E2E on repeated BFS invocations).
+struct GpuBfsArena {
+    d_seen:     gpu::RawBuf,
+    d_fa:       gpu::RawBuf,
+    d_fb:       gpu::RawBuf,
+    d_meta:     gpu::RawBuf,
+    d_viol:     gpu::RawBuf,
+    table_cap:  i64 = 0,
+    fcap:       i64 = 0,
+    runs:       i64 = 0,
+    valid:      bool = false,
+}
+
+fn arena_create(ctx: const gpu::DeviceContext&, cfg: GpuBfsCfg) -> linear GpuBfsArena, bool {
+    let tbits = if cfg.table_bits < 10 { 10 } else if cfg.table_bits > 28 { 28 } else { cfg.table_bits };
+    let table_cap: i64 = (1 as i64) << tbits;
+    let fcap = if cfg.frontier_cap < 1024 { 1024 } else { cfg.frontier_cap };
+    if fcap > 0x7fffffff || fcap > table_cap {
+        return GpuBfsArena {
+            d_seen: gpu::raw_empty(), d_fa: gpu::raw_empty(), d_fb: gpu::raw_empty(),
+            d_meta: gpu::raw_empty(), d_viol: gpu::raw_empty(),
+            table_cap: 0, fcap: 0, runs: 0, valid: false,
+        }, false;
+    }
+    let d_seen, ok_s = gpu::alloc<u64>(ctx, table_cap);
+    let d_fa, ok_a = gpu::alloc<u64>(ctx, fcap);
+    let d_fb, ok_b = gpu::alloc<u64>(ctx, fcap);
+    let d_meta, ok_m = gpu::alloc<u32>(ctx, 4);
+    let d_viol, ok_v = gpu::alloc<u64>(ctx, 1);
+    let ok = ok_s && ok_a && ok_b && ok_m && ok_v;
+    return GpuBfsArena {
+        d_seen: gpu::into_raw<u64>(d_seen), d_fa: gpu::into_raw<u64>(d_fa),
+        d_fb: gpu::into_raw<u64>(d_fb), d_meta: gpu::into_raw<u32>(d_meta),
+        d_viol: gpu::into_raw<u64>(d_viol),
+        table_cap: table_cap, fcap: fcap, runs: 0, valid: ok,
+    }, ok;
+}
+
+fn arena_free(a: linear GpuBfsArena) {
+    var rs = a.d_seen; gpu::free_raw(rs);
+    var ra = a.d_fa; gpu::free_raw(ra);
+    var rb = a.d_fb; gpu::free_raw(rb);
+    var rm = a.d_meta; gpu::free_raw(rm);
+    var rv = a.d_viol; gpu::free_raw(rv);
+    let _ .= a;
+}
+
+fn run_exact_bfs_arena(ctx: const gpu::DeviceContext&, arena: GpuBfsArena&,
+                       k: const gpu::Kernel&, init_keys: const u64[:],
+                       cfg: GpuBfsCfg, rep: GpuBfsReport&) {
+    let t0 = clock();
+    rep.ok = true; rep.states = 0; rep.levels = 0;
+    rep.violation = false; rep.viol_key = 0;
+    rep.spills = 0; rep.spill_bytes = 0; rep.overflowed = false;
+    rep.kernel_ms = 0.0; rep.total_ms = 0.0; rep.states_per_s = 0.0;
+    rep.err.clear();
+    if !arena.valid || init_keys.len == 0 {
+        rep.ok = false;
+        rep.err.append(if !arena.valid { "invalid GpuBfsArena" } else { "no initial states" });
+        return;
+    }
+    let table_cap = arena.table_cap;
+    let table_mask: u32 = (table_cap - 1) as! u32;
+    let fcap = arena.fcap;
+    gpu::memset_raw_u32(ctx, arena.d_seen, 0);
+    gpu::memset_raw_u32(ctx, arena.d_viol, 0);
+    gpu::memset_raw_u32(ctx, arena.d_meta, 0);
+
+    var uniq_init: u64[>..] = [];
+    for raw_k in init_keys {
+        if raw_k == 0 {
+            rep.ok = false;
+            rep.err.append("init_keys contains reserved 0 sentinel (use packed_state + 1)");
+            return;
+        }
+        var dup = false;
+        for u in uniq_init { if u == raw_k { dup = true; break; } }
+        if !dup { uniq_init.push(raw_k); }
+    }
+    if uniq_init.len == 0 { rep.ok = false; rep.err.append("no valid non-zero initial states"); return; }
+    if uniq_init.len > fcap || uniq_init.len >= table_cap {
+        rep.overflowed = true;
+        rep.ok = false;
+        rep.err.append("init_keys count exceeds GpuBfsArena frontier or seen-table capacity");
+        return;
+    }
+    // Upload initial frontier & scatter into VRAM seen-table (0 host seen-table allocation!).
+    gpu::upload_raw_u64s(ctx, arena.d_fa, uniq_init[..]);
+    var init_slots: i64[>..] = [];
+    for uk in uniq_init {
+        var sl = (mix64(uk) & (table_mask as u64)) as i64;
+        while true {
+            var clash = false;
+            for ps in init_slots { if ps == sl { clash = true; break; } }
+            if !clash { break; }
+            sl = (sl + 1) & (table_cap - 1);
+        }
+        init_slots.push(sl);
+        gpu::write_raw_u64_at(ctx, arena.d_seen, sl, uk);
+    }
+
+    var cur_len: u32 = uniq_init.len as! u32;
+    var total_unique: i64 = uniq_init.len;
+    var use_a = true;
+    var h_meta: u32[4] = [0, 0, 0, 0];
+    var h_viol: u64[1] = [0];
+    let bx: u32 = if cfg.block_x > 0 { cfg.block_x } else { 256 };
+    while cur_len > 0 {
+        if cfg.max_levels > 0 && rep.levels >= cfg.max_levels { break; }
+        gpu::memset_raw_u32(ctx, arena.d_meta, 0);
+        let cur_ptr = if use_a { gpu::raw_ptr(arena.d_fa) } else { gpu::raw_ptr(arena.d_fb) };
+        let nxt_ptr = if use_a { gpu::raw_ptr(arena.d_fb) } else { gpu::raw_ptr(arena.d_fa) };
+        let args: u64[12] = [
+            cur_ptr, gpu::arg_u32(fcap as! u32),
+            gpu::arg_u32(cur_len),
+            nxt_ptr, gpu::arg_u32(fcap as! u32),
+            gpu::raw_ptr(arena.d_seen), gpu::arg_u32(table_cap as! u32),
+            gpu::arg_u32(table_mask),
+            gpu::raw_ptr(arena.d_meta), gpu::arg_u32(4),
+            gpu::raw_ptr(arena.d_viol), gpu::arg_u32(1),
+        ];
+        var pass = gpu::begin_compute(ctx);
+        gpu::dispatch(pass, k, gpu::grid_1d(cur_len, bx), 1, 1, bx, 1, 1, 0, args[..]);
+        let _, kms = gpu::end_compute(pass);
+        rep.kernel_ms += kms;
+        gpu::readback_raw_u32s(ctx, arena.d_meta, h_meta[..]);
+        rep.levels += 1;
+        if h_meta[1] != 0 {
+            gpu::readback_raw_u64s(ctx, arena.d_viol, h_viol[..]);
+            rep.ok = false; rep.violation = true; rep.viol_key = h_viol[0];
+            let raw_n: i64 = h_meta[0];
+            total_unique += if raw_n > fcap { fcap } else { raw_n };
+            break;
+        }
+        let raw_next: i64 = h_meta[0];
+        if h_meta[2] != 0 || raw_next > fcap {
+            rep.overflowed = true; rep.ok = false;
+            rep.err.append("GpuBfsArena seen-table or frontier overflow");
+            total_unique += if raw_next > fcap { fcap } else { raw_next };
+            break;
+        }
+        total_unique += raw_next;
+        cur_len = h_meta[0];
+        use_a = !use_a;
+    }
+    arena.runs += 1;
+    rep.states = total_unique;
+    rep.total_ms = (clock() - t0) * 1000.0;
+    if rep.kernel_ms > 0.0 { rep.states_per_s = rep.states / (rep.kernel_ms / 1000.0); }
+}

@@ -3760,7 +3760,8 @@ struct Ast {
         if (!sf || sf->ns != "gpu") return false;
         return sf->name == "atomic_cas_u64" || sf->name == "atomic_cas_u32" ||
                sf->name == "atomic_add_u32" || sf->name == "atomic_or_u32" ||
-               sf->name == "atomic_load_u64" || sf->name == "warp_alloc_u32";
+               sf->name == "atomic_load_u64" || sf->name == "atomic_load_u32" ||
+               sf->name == "warp_alloc_u32";
     }
 
     static bool IsGpuUnitEnum(const TypeExpr *t) {

@@ -85,6 +85,79 @@ var tool_name_buf: u8[>..] = [];
 var spec_label_buf: u8[>..] = [];
 var final_depth: i64 = 0;
 var final_dead_actions: i64 = 0;
+// Stage 50A-1: in-process `--mutant-batch` exit capture (avoids `17 ms` Win32 subprocess spawns!).
+var batch_capture_exit = false;
+var batch_exit_code: i64 = -1;
+
+fn reset_search_state() {
+    sts.clear();
+    parent.clear();
+    sdepth.clear();
+    stab.clear();
+    stab_n = 0;
+    wseen.clear();
+    wseen_n = 0;
+    wseen_all = true;
+    wout.clear();
+    ubuf.clear();
+    staged.clear();
+    stage_words.clear();
+    xlat.clear();
+    nstates = 0;
+    n_init = 0;
+    generated = 0;
+    wgen = 0;
+    nsucc = 0;
+    ord = 0;
+    exact_collisions = 0;
+    por_reduced_states = 0;
+    vio_kind = 0;
+    vio_parent = 0;
+    vio_ord = 0;
+    vio_rule = 0;
+    vio_state.clear();
+    best_kind = 0;
+    best_parent = 0;
+    best_ord = 0;
+    best_rule = 0;
+    best_state.clear();
+    sometimes_hit = 0;
+    sometimes_post_fault_hit = 0;
+    state_post_fault.clear();
+    pf_edge_src.clear();
+    pf_edge_dst.clear();
+    e_src.clear();
+    e_dst.clear();
+    e_bits.clear();
+    e_weight.clear();
+    e_act.clear();
+    s_fp.clear();
+    s_bits.clear();
+    s_ap_bits.clear();
+    g_off.clear();
+    g_dst.clear();
+    g_enab.clear();
+    rg_off.clear();
+    rg_dst.clear();
+    verdict_trace_json.clear();
+    verdict_status_override.clear();
+    verdict_line = 0;
+    cur_ver += 1;
+    nxt_ver += 1;
+    chk_ver += 1;
+    eb_cnt = 0;
+    eb_slots.clear();
+    eb_packed.clear();
+    eb_sav.clear();
+    exact_last_idx = -1;
+    exact_last_slot = -1;
+    cur_index = -1;
+    cur_action_id = -1;
+    final_depth = 0;
+    final_dead_actions = 0;
+    trace_cand_cap_hits = 0;
+    batch_exit_code = -1;
+}
 
 // The states found, packed: slot v takes slot_bits[v] bits (32 when none is given), a state is row_words
 // words, state i is sts[i*row_words ..]; also the BFS queue. A generated program says how many bits a
@@ -847,7 +920,42 @@ fn shard_route(ow: i64, fp: u64, d: i64, par: u32) {
 }
 
 recursive fn emit() {
-    if !trust_assigned { for v in 0..nv { if nxt[v] < 0 { fail(0, str("successor leaves ", hook_var_name(v), " unassigned")); } } }
+    if !trust_assigned {
+        // Stage 50A-1 (`B5`): collect ALL unassigned variables and emit copy-paste `UNCHANGED <<...>>` + action name!
+        var first_un: i64 = -1;
+        for v in 0..nv { if nxt[v] < 0 { first_un = v; break; } }
+        if first_un >= 0 {
+            var umsg: u8[>..] = [];
+            umsg.append("successor");
+            if !initmode && cur_action_id >= 0 && cur_action_id < hook_nactions() {
+                format(umsg, " in action `", hook_action_name(cur_action_id), "`");
+            }
+            umsg.append(" leaves unassigned: ");
+            var n_un: i64 = 0;
+            for v in first_un..nv {
+                if nxt[v] < 0 {
+                    if n_un > 0 { umsg.append(", "); }
+                    umsg.append(hook_var_name(v));
+                    n_un += 1;
+                }
+            }
+            if n_un == 1 {
+                format(umsg, " (fix: UNCHANGED ", hook_var_name(first_un), ")");
+            } else {
+                umsg.append(" (fix: UNCHANGED <<");
+                var k: i64 = 0;
+                for v in first_un..nv {
+                    if nxt[v] < 0 {
+                        if k > 0 { umsg.append(", "); }
+                        umsg.append(hook_var_name(v));
+                        k += 1;
+                    }
+                }
+                umsg.append(">>)");
+            }
+            fail(0, umsg);
+        }
+    }
     nxt_ver += 1;
     if !hook_constraint() { return; }
     if !initmode && !hook_action_constraint() { return; }
@@ -1477,6 +1585,10 @@ fn append_state_json_obj(out: u8[>..]&, step_no: i64, row: i64[:]) {
 }
 
 fn emit_verdict_and_exit(pass: bool, rule: const u8[:], msg: const u8[:], code: i64) {
+    if batch_capture_exit {
+        if batch_exit_code < 0 { batch_exit_code = code; }
+        return;
+    }
     let v_str = if verdict_status_override.len > 0 { verdict_status_override[..] }
                 else if pass { "PASS" } else { "FAIL" };
     let vline = if verdict_line > 0 { verdict_line } else { 1 };
@@ -2164,6 +2276,7 @@ fn search(workers_asked: i64) {
     generated += wgen;
     offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
     report_violation();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     drain(wout, 0, 9223372036854775807);
     wout.clear();
     t_init = clock();
@@ -2184,6 +2297,7 @@ fn search(workers_asked: i64) {
         depth += 1;
         run_level(from, to, workers);
         report_violation();
+        if batch_capture_exit && batch_exit_code >= 0 { return; }
         if max_states_limit > 0 && nstates >= max_states_limit {
             final_depth = depth;
             stop_workers();
@@ -2191,6 +2305,7 @@ fn search(workers_asked: i64) {
                 print("State budget exceeded: ", nstates, " >= ", max_states_limit);
             }
             emit_verdict_and_exit(false, "tla/budget/exceeded", str("State budget exceeded: ", nstates, " >= ", max_states_limit), 13);
+            if batch_capture_exit && batch_exit_code >= 0 { return; }
         }
         from = to;
         if nstates > 1000000 && output_format == 0 {
@@ -2200,8 +2315,9 @@ fn search(workers_asked: i64) {
     }
     final_depth = depth;
     stop_workers();
-    if rec_graph { live_check(); }
+    if rec_graph { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
     check_post_search();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     if save_sts_path.len > 0 && nstates > 0 {
         let _ = save_sts_snapshot(save_sts_path[..]);
     }
@@ -2289,6 +2405,7 @@ fn search_hunt() {
     generated += wgen;
     offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
     report_violation();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     drain(wout, 0, 9223372036854775807);
     wout.clear();
     t_init = clock();
@@ -2375,8 +2492,9 @@ fn search_hunt() {
         if output_format == 0 { print(msg); }
         emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
     }
-    if rec_graph { live_check(); }
+    if rec_graph { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
     check_post_search();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     t_end = clock();
     if output_format == 0 {
         print("Model checking completed (hunt exhausted full graph). No error has been found.");
@@ -2421,7 +2539,7 @@ recursive fn jread_val(r: json::Reader&, scratch: u8[>..]&) -> i64 {
                 let smark = tmp.len;
                 json::each_element(r) { tmp.push(jread_val(r, scratch)); };
                 special = mk_set(smark);
-            } else if count == 0 && key == "$fun" {
+            } else if count == 0 && (key == "$fun" || key == "$fn") {
                 let fmark = tmp.len;
                 json::each_element(r) {
                     var ki: i64 = -1;
@@ -2680,6 +2798,13 @@ fn validate_trace_v2(trace_path: const u8[:]) {
     }
     trace_mode = false;
     if step == 0 { trace_fail(str("trace error: empty trace file ", trace_path)); }
+    // Stage 50A-1 (`B3`): fail CLOSED when candidate-set cap (4096) truncated state tracking!
+    if trace_cand_cap_hits > 0 {
+        let imsg = str("trace INCONCLUSIVE: candidate set truncated ", trace_cand_cap_hits,
+                       " time(s) at 4096-state cap in ", trace_path);
+        if output_format == 0 { print(imsg); }
+        emit_verdict_and_exit(false, "tla/trace/inconclusive", imsg, 3);
+    }
     generated = step;
     nstates = cands_h.len;
     final_depth = step;

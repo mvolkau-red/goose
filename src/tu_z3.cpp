@@ -924,4 +924,12 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
 #endif
 }
 
+bool Z3EnsureDllLoaded() {
+#ifdef GOOSE_Z3
+    return ContractProver::EnsureZ3DllLoaded();
+#else
+    return false;
+#endif
+}
+
 }  // namespace goose

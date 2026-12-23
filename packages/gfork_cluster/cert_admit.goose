@@ -48,21 +48,28 @@ root struct CertInfo {
     laws_proved:             i64 = 0,
     bce_elided:              i64 = 0,
     surviving_traps:         i64 = 0,
+    gpu_kernels_proved:      i64 = 0,
+    gpu_kernels_total:       i64 = 0,
+    fp_contract:             u8[>..],
+    hw_leaves_receipt:       u8[>..],
 }
 
 root struct CertAdmitPolicy {
-    trusted_pub_pem:      u8[>..], // pinned cluster Ed25519 public key PEM (required unless allow_unsigned)
-    expected_spec_lock:   u8[>..], // optional 64-hex pinned hardened_spec_lock_blake3
-    expected_cas_root:    u8[>..], // optional 64-hex pinned Tier-2 CAS receipt Merkle root
-    expected_model_mmr:   u8[>..], // optional 64-hex pinned model MMR digest for ModelSlotRing hot-swap
-    allowed_extern_csv:   u8[>..], // comma-separated allowlist of assumed_extern_fns
-    allowed_trusted_csv:  u8[>..], // comma-separated allowlist of trusted_fns
-    allowed_comptime_csv: u8[>..], // comma-separated allowlist of comptime_tcb_fns
-    allowed_partial_csv:  u8[>..], // comma-separated allowlist of partial_recursive_fns
-    require_signature:    bool = true,
-    require_claims_rcpt:  bool = false,
-    require_cas_root:     bool = false,
-    require_asm_verify:   bool = false,
+    trusted_pub_pem:         u8[>..], // pinned cluster Ed25519 public key PEM (required unless allow_unsigned)
+    expected_spec_lock:      u8[>..], // optional 64-hex pinned hardened_spec_lock_blake3
+    expected_cas_root:       u8[>..], // optional 64-hex pinned Tier-2 CAS receipt Merkle root
+    expected_model_mmr:      u8[>..], // optional 64-hex pinned model MMR digest for ModelSlotRing hot-swap
+    expected_hw_leaves_rcpt: u8[>..], // CP-185: optional 64-hex pinned CP-035 verify_hw_leaves receipt digest
+    allowed_extern_csv:      u8[>..], // comma-separated allowlist of assumed_extern_fns
+    allowed_trusted_csv:     u8[>..], // comma-separated allowlist of trusted_fns
+    allowed_comptime_csv:    u8[>..], // comma-separated allowlist of comptime_tcb_fns
+    allowed_partial_csv:     u8[>..], // comma-separated allowlist of partial_recursive_fns
+    require_signature:       bool = true,
+    require_claims_rcpt:     bool = false,
+    require_cas_root:        bool = false,
+    require_asm_verify:      bool = false,
+    require_fp_contract_off: bool = false,
+    require_hw_leaves_rcpt:  bool = false,
 }
 
 fn cert_hex_encode(src: const u8[:], out: u8[>..]&) {
@@ -222,6 +229,8 @@ fn cert_reset_info(ci: CertInfo&) {
     ci.comptime_tcb_csv.clear(); ci.partial_recursive_csv.clear();
     ci.contracts_proved = 0; ci.contracts_total = 0;
     ci.laws_proved = 0; ci.bce_elided = 0; ci.surviving_traps = 0;
+    ci.gpu_kernels_proved = 0; ci.gpu_kernels_total = 0;
+    ci.fp_contract.clear(); ci.hw_leaves_receipt.clear();
 }
 
 fn read_json_str_into(r: json::Reader&, out: u8[>..]&, scratch: u8[>..]&) {
@@ -276,6 +285,10 @@ fn parse_cert_json(raw: const u8[:], ci: CertInfo&) -> bool {
         else if k == "laws_proved" { ci.laws_proved = json::read_int(r); }
         else if k == "bce_elided" { ci.bce_elided = json::read_int(r); }
         else if k == "surviving_traps" { ci.surviving_traps = json::read_int(r); }
+        else if k == "gpu_kernels_proved" { ci.gpu_kernels_proved = json::read_int(r); }
+        else if k == "gpu_kernels_total" { ci.gpu_kernels_total = json::read_int(r); }
+        else if k == "fp_contract" { read_json_str_into(r, ci.fp_contract, scratch); }
+        else if k == "hw_leaves_receipt_blake3" { read_json_str_into(r, ci.hw_leaves_receipt, scratch); }
         else { json::skip(r); }
     };
     return json::finish(r) && csv_ok && ci.schema[..] == "gfork.cert.v1";
@@ -302,6 +315,11 @@ fn derive_cert_dice_cdi(ci: const CertInfo&, out_hex: u8[>..]&) {
     cdi_feed(chain, "cas", ci.cas_merkle_root[..]);
     cdi_feed(chain, "asm", ci.asm_verify_blake3[..]);
     cdi_feed(chain, "mmr", ci.model_mmr_blake3[..]);
+    if ci.fp_contract.len > 0 || ci.hw_leaves_receipt.len > 0 || ci.gpu_kernels_total != 0 || ci.gpu_kernels_proved != 0 {
+        cdi_feed(chain, "fpc", ci.fp_contract[..]);
+        cdi_feed(chain, "hwl", ci.hw_leaves_receipt[..]);
+        format(chain, "gpu:", ci.gpu_kernels_proved, "/", ci.gpu_kernels_total, "\n");
+    }
     format(chain, "cp:", ci.contracts_proved, "/", ci.contracts_total,
            "/l:", ci.laws_proved, "/b:", ci.bce_elided, "/t:", ci.surviving_traps);
     let d = blake3::hash(chain[..]);
@@ -449,7 +467,17 @@ fn format_cert_json(ci: const CertInfo&, out_json: u8[>..]&) {
            ",\"laws_proved\":", ci.laws_proved,
            ",\"bce_elided\":", ci.bce_elided,
            ",\"surviving_traps\":", ci.surviving_traps,
-           ",\"assumed_extern_fns\":");
+           ",\"gpu_kernels_proved\":", ci.gpu_kernels_proved,
+           ",\"gpu_kernels_total\":", ci.gpu_kernels_total);
+    if ci.fp_contract.len > 0 {
+        out_json.append(",\"fp_contract\":");
+        json::format_string(out_json, ci.fp_contract[..]);
+    }
+    if ci.hw_leaves_receipt.len > 0 {
+        out_json.append(",\"hw_leaves_receipt_blake3\":");
+        json::format_string(out_json, ci.hw_leaves_receipt[..]);
+    }
+    out_json.append(",\"assumed_extern_fns\":");
     append_csv_json_array(out_json, ci.assumed_extern_csv[..]);
     out_json.append(",\"trusted_fns\":");
     append_csv_json_array(out_json, ci.trusted_fns_csv[..]);
@@ -613,6 +641,27 @@ fn verify_binary_cert(bin: const u8[:], pol: const CertAdmitPolicy&, ci: CertInf
     }
     if pol.expected_model_mmr.len > 0 && ci.model_mmr_blake3[..] != pol.expected_model_mmr[..] {
         err_out.append("model_mmr_blake3 mismatch for ModelSlotRing admission");
+        return false;
+    }
+    // 2b. CP-185: GPU kernel proof completeness, 0-ULP `--fp-contract=off`, & CP-035 HW-leaf receipt binding.
+    if ci.gpu_kernels_total < 0 || ci.gpu_kernels_proved < 0 || ci.gpu_kernels_proved > ci.gpu_kernels_total {
+        err_out.append("invalid GPU kernel proof counts in certified binary");
+        return false;
+    }
+    if ci.gpu_kernels_total > 0 && ci.gpu_kernels_proved < ci.gpu_kernels_total {
+        err_out.append("unproved GPU kernels in certified binary");
+        return false;
+    }
+    if pol.require_fp_contract_off && ci.fp_contract[..] != "off" {
+        err_out.append("certificate requires fp_contract == off (0-ULP determinism)");
+        return false;
+    }
+    if pol.require_hw_leaves_rcpt && (!cert_is_hex64(ci.hw_leaves_receipt[..]) || ci.hw_leaves_receipt[..] == CERT_ZERO_HEX64) {
+        err_out.append("missing required CP-035 hw_leaves_receipt_blake3");
+        return false;
+    }
+    if pol.expected_hw_leaves_rcpt.len > 0 && ci.hw_leaves_receipt[..] != pol.expected_hw_leaves_rcpt[..] {
+        err_out.append("hw_leaves_receipt_blake3 mismatch against pinned cluster receipt");
         return false;
     }
     // 3. Enforce named TCB allowlists (any unapproved extern / trusted / comptime_tcb / partial-recursive fn rejects!).
@@ -779,6 +828,10 @@ fn self_test_cert_admit(err_out: u8[>..]&) -> bool {
     ci.cas_merkle_root.append(rcpt_hex[..]);
     ci.asm_verify_blake3.append(CERT_ZERO_HEX64);
     ci.model_mmr_blake3.append(CERT_ZERO_HEX64);
+    ci.gpu_kernels_proved = 1;
+    ci.gpu_kernels_total = 1;
+    ci.fp_contract.append("off");
+    ci.hw_leaves_receipt.append(rcpt_hex[..]);
     derive_cert_dice_cdi(ci, ci.dice_cdi_blake3);
     var sign_in: u8[>..] = [];
     format(sign_in, "gfork.cert.v1\n", ci.dice_cdi_blake3[..]);
@@ -799,6 +852,9 @@ fn self_test_cert_admit(err_out: u8[>..]&) -> bool {
     pol.trusted_pub_pem.append(pub[..]);
     pol.expected_spec_lock.append(sl_hex[..]);
     pol.expected_cas_root.append(rcpt_hex[..]);
+    pol.expected_hw_leaves_rcpt.append(rcpt_hex[..]);
+    pol.require_fp_contract_off = true;
+    pol.require_hw_leaves_rcpt = true;
 
     var out_ci = CertInfo { .. };
     var cerr: u8[>..] = [];
@@ -889,6 +945,71 @@ fn self_test_cert_admit(err_out: u8[>..]&) -> bool {
     build_synthetic_elf64_cert_bin(text_b, j5[..], m5);
     if verify_binary_cert(m5[..], pol, out_ci, cerr) {
         err_out.append("self_test_cert_admit: M5 (DICE CDI tamper) was NOT rejected");
+        return false;
+    }
+
+    // Mutant 6 (CP-185): downgrade `fp_contract` from "off" to "fast" & re-sign
+    ci.fp_contract.clear(); ci.fp_contract.append("fast");
+    derive_cert_dice_cdi(ci, ci.dice_cdi_blake3);
+    sign_in.clear(); format(sign_in, "gfork.cert.v1\n", ci.dice_cdi_blake3[..]);
+    sig_raw.clear();
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv[..], sign_in[..], sig_raw) {
+        err_out.append("self_test_cert_admit: M6 sign failed");
+        return false;
+    }
+    ci.sig_b64.clear(); base64::encode(ci.sig_b64, sig_raw[..]);
+    var j6: u8[>..] = []; format_cert_json(ci, j6);
+    ci.fp_contract.clear(); ci.fp_contract.append("off");
+    ci.dice_cdi_blake3.clear(); ci.dice_cdi_blake3.append(orig_cdi[..]);
+    ci.sig_b64.clear(); ci.sig_b64.append(orig_sig[..]);
+    var m6: u8[>..] = []; build_synthetic_elf64_cert_bin(text_b, j6[..], m6);
+    if verify_binary_cert(m6[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M6 (fp_contract=fast downgrade) was NOT rejected");
+        return false;
+    }
+
+    // Mutant 7 (CP-185): tamper 1 hex char in `hw_leaves_receipt_blake3` & re-sign
+    let orig_hw0 = ci.hw_leaves_receipt[0];
+    ci.hw_leaves_receipt[0] = if orig_hw0 == 'a' { 'b' } else { 'a' };
+    derive_cert_dice_cdi(ci, ci.dice_cdi_blake3);
+    sign_in.clear(); format(sign_in, "gfork.cert.v1\n", ci.dice_cdi_blake3[..]);
+    sig_raw.clear();
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv[..], sign_in[..], sig_raw) {
+        err_out.append("self_test_cert_admit: M7 sign failed");
+        return false;
+    }
+    ci.sig_b64.clear(); base64::encode(ci.sig_b64, sig_raw[..]);
+    var j7: u8[>..] = []; format_cert_json(ci, j7);
+    ci.hw_leaves_receipt[0] = orig_hw0;
+    ci.dice_cdi_blake3.clear(); ci.dice_cdi_blake3.append(orig_cdi[..]);
+    ci.sig_b64.clear(); ci.sig_b64.append(orig_sig[..]);
+    var m7: u8[>..] = []; build_synthetic_elf64_cert_bin(text_b, j7[..], m7);
+    if verify_binary_cert(m7[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M7 (hw_leaves_receipt mismatch) was NOT rejected");
+        return false;
+    }
+
+    // Mutant 8 (CP-185): negative `gpu_kernels_total`/`gpu_kernels_proved` signed & sealed must be rejected
+    let orig_gt = ci.gpu_kernels_total;
+    let orig_gp = ci.gpu_kernels_proved;
+    ci.gpu_kernels_total = -1;
+    ci.gpu_kernels_proved = -1;
+    derive_cert_dice_cdi(ci, ci.dice_cdi_blake3);
+    sign_in.clear(); format(sign_in, "gfork.cert.v1\n", ci.dice_cdi_blake3[..]);
+    sig_raw.clear();
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv[..], sign_in[..], sig_raw) {
+        err_out.append("self_test_cert_admit: M8 sign failed");
+        return false;
+    }
+    ci.sig_b64.clear(); base64::encode(ci.sig_b64, sig_raw[..]);
+    var j8: u8[>..] = []; format_cert_json(ci, j8);
+    ci.gpu_kernels_total = orig_gt;
+    ci.gpu_kernels_proved = orig_gp;
+    ci.dice_cdi_blake3.clear(); ci.dice_cdi_blake3.append(orig_cdi[..]);
+    ci.sig_b64.clear(); ci.sig_b64.append(orig_sig[..]);
+    var m8: u8[>..] = []; build_synthetic_elf64_cert_bin(text_b, j8[..], m8);
+    if verify_binary_cert(m8[..], pol, out_ci, cerr) {
+        err_out.append("self_test_cert_admit: M8 (negative GPU kernel counts) was NOT rejected");
         return false;
     }
     return true;

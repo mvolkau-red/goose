@@ -11,181 +11,16 @@
 import blake3;
 import cas;
 import json;
+import csr;
+import tla_text;
 import auto_plan_sm;
 
-fn is_ident_byte(c: u8) -> bool {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-}
-
-// Comment-stripped TLA+/.cfg normalizer preserving indentation, string literals,
-// and semantic `\* @...` annotation comments (`@type:`, `@sometimes`, `@ctl`, `@ltl`,
-// `@deadline`, `@history`, `@weight`, `@prob`).
-fn normalize_tla_source(src: const u8[:], out: u8[>..]&) {
-    out.clear();
-    var line: u8[>..] = [];
-    var block_depth: i64 = 0;
-    var i: i64 = 0;
-    while i < src.len {
-        line.clear();
-        var in_str = false;
-        while i < src.len && src[i] != '\n' {
-            let c = src[i];
-            if c == '\r' { i += 1; continue; }
-            if block_depth > 0 {
-                if c == '(' && i + 1 < src.len && src[i + 1] == '*' {
-                    block_depth += 1;
-                    line.push(' ');
-                    line.push(' ');
-                    i += 2;
-                    continue;
-                }
-                if c == '*' && i + 1 < src.len && src[i + 1] == ')' {
-                    block_depth -= 1;
-                    line.push(' ');
-                    line.push(' ');
-                    i += 2;
-                    continue;
-                }
-                line.push(' ');
-                i += 1;
-                continue;
-            }
-            if in_str {
-                line.push(c);
-                if c == '\\' && i + 1 < src.len && src[i + 1] != '\n' {
-                    i += 1;
-                    if src[i] != '\r' { line.push(src[i]); }
-                    i += 1;
-                    continue;
-                }
-                if c == '"' { in_str = false; }
-                i += 1;
-                continue;
-            }
-            if c == '"' {
-                in_str = true;
-                line.push(c);
-                i += 1;
-                continue;
-            }
-            if c == '(' && i + 1 < src.len && src[i + 1] == '*' {
-                // Preserve PlusCal `(* --algorithm ... *)` / `(* --fair ... *)` blocks verbatim!
-                var scan = i + 2;
-                var bdep: i64 = 1;
-                while scan < src.len && bdep > 0 {
-                    if src[scan] == '(' && scan + 1 < src.len && src[scan + 1] == '*' { bdep += 1; scan += 2; continue; }
-                    if src[scan] == '*' && scan + 1 < src.len && src[scan + 1] == ')' { bdep -= 1; scan += 2; continue; }
-                    scan += 1;
-                }
-                let blk = src[i..scan];
-                if find_bytes(blk, "--algorithm") >= 0 || find_bytes(blk, "--fair") >= 0 {
-                    // Flush current line prefix + verbatim PlusCal block preserving line structure.
-                    while i < scan {
-                        if src[i] == '\r' { i += 1; continue; }
-                        if src[i] == '\n' {
-                            var le0 = line.len;
-                            while le0 > 0 && (line[le0 - 1] == ' ' || line[le0 - 1] == '\t') { le0 -= 1; }
-                            if le0 > 0 { out.append(line[..le0]); out.push('\n'); }
-                            line.clear();
-                            i += 1;
-                            continue;
-                        }
-                        line.push(src[i]);
-                        i += 1;
-                    }
-                    continue;
-                }
-                block_depth += 1;
-                line.push(' ');
-                line.push(' ');
-                i += 2;
-                continue;
-            }
-            if c == '\\' && i + 1 < src.len && src[i + 1] == '*' {
-                var k = i + 2;
-                while k < src.len && (src[k] == ' ' || src[k] == '\t') { k += 1; }
-                if k < src.len && src[k] == '@' {
-                    // Semantic annotation comment: preserve until end of line.
-                    while i < src.len && src[i] != '\n' {
-                        if src[i] != '\r' { line.push(src[i]); }
-                        i += 1;
-                    }
-                    break;
-                }
-                // Ordinary line comment: skip to end of line.
-                while i < src.len && src[i] != '\n' { i += 1; }
-                break;
-            }
-            line.push(c);
-            i += 1;
-        }
-        if i < src.len && src[i] == '\n' { i += 1; }
-        // Trim trailing whitespace on this line; drop blank lines.
-        var le = line.len;
-        while le > 0 && (line[le - 1] == ' ' || line[le - 1] == '\t') { le -= 1; }
-        if le > 0 {
-            out.append(line[..le]);
-            out.push('\n');
-        }
-    }
-}
-
-fn is_cfg_keyword(tok: const u8[:]) -> bool {
-    return tok == "SPECIFICATION" || tok == "INIT" || tok == "NEXT"
-        || tok == "CONSTANT" || tok == "CONSTANTS"
-        || tok == "INVARIANT" || tok == "INVARIANTS"
-        || tok == "PROPERTY" || tok == "PROPERTIES"
-        || tok == "CONSTRAINT" || tok == "CONSTRAINTS"
-        || tok == "ACTION_CONSTRAINT" || tok == "ACTION_CONSTRAINTS"
-        || tok == "SYMMETRY" || tok == "VIEW" || tok == "CHECK_DEADLOCK"
-        || tok == "ALIAS" || tok == "POSTCONDITION" || tok == "TERMINAL"
-        || tok == "OVERRIDE" || tok == "CHECK_COVERAGE";
-}
-
-// Split normalized `.cfg` into non-invariant graph directives (`graph_cfg_out`)
-// and ordered `.cfg` invariant names (`inv_buf`, `inv_s`, `inv_e`).
+// Stage 50A-1 (`CP-182`): delegates comment-stripping, EXTENDS walking, & `.cfg` parsing to `vsimd` `tla_text.goose`!
+fn is_ident_byte(c: u8) -> bool { return tla_text::is_ident(c); }
+fn normalize_tla_source(src: const u8[:], out: u8[>..]&) { tla_text::normalize_tla(src, out, true); }
+fn is_cfg_keyword(tok: const u8[:]) -> bool { return tla_text::is_cfg_keyword(tok); }
 fn split_cfg_invariants(norm_cfg: const u8[:], graph_cfg_out: u8[>..]&, inv_buf: u8[>..]&, inv_s: i64[>..]&, inv_e: i64[>..]&) {
-    graph_cfg_out.clear();
-    inv_buf.clear();
-    inv_s.clear();
-    inv_e.clear();
-    var in_inv = false;
-    var i: i64 = 0;
-    while i < norm_cfg.len {
-        while i < norm_cfg.len && (norm_cfg[i] == ' ' || norm_cfg[i] == '\t' || norm_cfg[i] == '\n' || norm_cfg[i] == '\r') {
-            i += 1;
-        }
-        if i >= norm_cfg.len { break; }
-        let ts = i;
-        if norm_cfg[i] == '"' {
-            i += 1;
-            while i < norm_cfg.len && norm_cfg[i] != '"' {
-                if norm_cfg[i] == '\\' && i + 1 < norm_cfg.len { i += 2; continue; }
-                i += 1;
-            }
-            if i < norm_cfg.len { i += 1; }
-        } else {
-            while i < norm_cfg.len && norm_cfg[i] != ' ' && norm_cfg[i] != '\t' && norm_cfg[i] != '\n' && norm_cfg[i] != '\r' {
-                i += 1;
-            }
-        }
-        let tok = norm_cfg[ts..i];
-        if tok == "INVARIANT" || tok == "INVARIANTS" {
-            in_inv = true;
-            continue;
-        }
-        if is_cfg_keyword(tok) {
-            in_inv = false;
-        }
-        if in_inv {
-            inv_s.push(inv_buf.len);
-            inv_buf.append(tok);
-            inv_e.push(inv_buf.len);
-        } else {
-            if graph_cfg_out.len > 0 { graph_cfg_out.push(' '); }
-            graph_cfg_out.append(tok);
-        }
-    }
+    tla_text::split_cfg_invariants(norm_cfg, graph_cfg_out, inv_buf, inv_s, inv_e);
 }
 
 fn has_ident_token(hay: const u8[:], needle: const u8[:]) -> bool {
@@ -375,69 +210,14 @@ fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
     return a.len < b.len;
 }
 
-pure fn is_std_tla_mod(nm: const u8[:]) -> bool {
-    return nm == "Naturals" || nm == "Integers" || nm == "Reals" || nm == "Sequences" ||
-           nm == "FiniteSets" || nm == "TLC" || nm == "Bags" || nm == "Json" ||
-           nm == "Randomization" || nm == "SequencesExt" || nm == "FiniteSetsExt" ||
-           nm == "Functions" || nm == "Relation" || nm == "Graphs";
-}
-
-// Extracts module names referenced by `EXTENDS M1, M2` or `[LOCAL] INSTANCE M` from comment-stripped TLA+ text.
 fn extract_tla_refs(norm: const u8[:], out_buf: u8[>..]&, out_s: i64[>..]&, out_e: i64[>..]&) {
-    var i: i64 = 0;
-    while i < norm.len {
-        if norm[i] == '"' {
-            i += 1;
-            while i < norm.len && norm[i] != '"' {
-                if norm[i] == '\\' && i + 1 < norm.len { i += 2; continue; }
-                i += 1;
-            }
-            if i < norm.len { i += 1; }
-            continue;
-        }
-        if is_ident_byte(norm[i]) {
-            let s = i;
-            while i < norm.len && is_ident_byte(norm[i]) { i += 1; }
-            let tok = norm[s..i];
-            if tok == "EXTENDS" {
-                var p = i;
-                loop {
-                    while p < norm.len && (norm[p] == ' ' || norm[p] == '\t' || norm[p] == '\n') { p += 1; }
-                    if p >= norm.len || !is_ident_byte(norm[p]) { break; }
-                    let ms = p;
-                    while p < norm.len && is_ident_byte(norm[p]) { p += 1; }
-                    let mn = norm[ms..p];
-                    if !is_std_tla_mod(mn) {
-                        out_s.push(out_buf.len);
-                        out_buf.append(mn);
-                        out_e.push(out_buf.len);
-                    }
-                    while p < norm.len && (norm[p] == ' ' || norm[p] == '\t' || norm[p] == '\n') { p += 1; }
-                    if p < norm.len && norm[p] == ',' { p += 1; continue; }
-                    break;
-                }
-                i = p;
-                continue;
-            }
-            if tok == "INSTANCE" {
-                var p = i;
-                while p < norm.len && (norm[p] == ' ' || norm[p] == '\t' || norm[p] == '\n') { p += 1; }
-                if p < norm.len && is_ident_byte(norm[p]) {
-                    let ms = p;
-                    while p < norm.len && is_ident_byte(norm[p]) { p += 1; }
-                    let mn = norm[ms..p];
-                    if !is_std_tla_mod(mn) {
-                        out_s.push(out_buf.len);
-                        out_buf.append(mn);
-                        out_e.push(out_buf.len);
-                    }
-                }
-                i = p;
-                continue;
-            }
-            continue;
-        }
-        i += 1;
+    var mods = csr::CsrBytes {};
+    tla_text::extract_deps_norm(norm, true, mods);
+    for mi in 0..csr::csr_len(mods) {
+        let mn = csr::csr_get(mods, mi);
+        out_s.push(out_buf.len);
+        out_buf.append(mn);
+        out_e.push(out_buf.len);
     }
 }
 
@@ -827,14 +607,9 @@ fn run_main(av: u8[:][:]) -> i64 {
     var sib_hex: u8[>..] = [];
     blake3::to_hex(sib_dig, sib_hex);
 
-    var graph_spec: u8[>..] = [];
-    var inv_body_buf: u8[>..] = [];
-    var inv_body_s: i64[>..] = [];
-    var inv_body_e: i64[>..] = [];
-    split_leaf_invariants(norm_spec[..], graph_cfg[..], sibling_tla[..], inv_buf[..], inv_s[..], inv_e[..], graph_spec, inv_body_buf, inv_body_s, inv_body_e);
-
-    // Build `tla_graph2` key over comment-stripped (Init, Next, Consts, non-leaf defs, BFS closure, runtime, tools, int32).
-    // Uses pure content BLAKE3 via `cas::StatMemo` (immune to path/`mtime_ns`/PATH-only `"BIN:goose"` poisoning!).
+    // Build `tla_graph2` / `tla_verdict1` environment hash via `cas::StatMemo`
+    // (immune to path/`mtime_ns`/PATH-only `"BIN:goose"` poisoning!).
+    // Stage 50A-1 (`B1`): defer `split_leaf_invariants` + `graph_key` until AFTER `tla_verdict1` miss (`<1-2 ms` warm CAS!).
     var h_env = blake3::Hasher { .. };
     blake3::init(h_env);
     blake3::update(h_env, graph_cfg);
@@ -851,9 +626,6 @@ fn run_main(av: u8[:][:]) -> i64 {
     blake3::finalize(h_env, env_dig);
     var env_hex: u8[>..] = [];
     blake3::to_hex(env_dig, env_hex);
-
-    var graph_key: u8[>..] = [];
-    cas::key_hex2("tla_graph2", graph_spec[..], env_hex[..], graph_key);
 
     // Stage 42A + 47B (`CP-165`/`CP-166`) Split `tla_graph2`/`tla_inv1` PASS CAS + `tla_verdict1` PASS/FAIL `gfork.receipt.v1`!
     // Soundness: NEVER cache `--trace`, `--emit-test`, `--override`, `--unfair`, or `--max-states`.
@@ -927,6 +699,16 @@ fn run_main(av: u8[:][:]) -> i64 {
             }
         }
         plan = evolve(plan, AutoPlanCmd.VerdictMiss);
+    }
+
+    var graph_spec: u8[>..] = [];
+    var inv_body_buf: u8[>..] = [];
+    var inv_body_s: i64[>..] = [];
+    var inv_body_e: i64[>..] = [];
+    var graph_key: u8[>..] = [];
+    if can_cache_pass {
+        split_leaf_invariants(norm_spec[..], graph_cfg[..], sibling_tla[..], inv_buf[..], inv_s[..], inv_e[..], graph_spec, inv_body_buf, inv_body_s, inv_body_e);
+        cas::key_hex2("tla_graph2", graph_spec[..], env_hex[..], graph_key);
     }
 
     var skip_inv_mask: i64 = 0;
@@ -1217,10 +999,9 @@ fn run_main(av: u8[:][:]) -> i64 {
         var ghex: u8[>..] = [];
         blake3::to_hex(gdig, ghex);
 
-        var gcas_root: u8[>..] = [];
-        cas::base_dir(gcas_root);
+        // Stage 50A-1 (`B1`): reuse configured `cas_root` (honors `--cas-dir` / `GOOSE_CAS_DIR`!).
         var gshard: u8[>..] = [];
-        fs::join(gshard, gcas_root, ghex[..2]);
+        fs::join(gshard, cas_root, ghex[..2]);
         let gpid = pid();
         if fs::make_dirs(gshard) {
             var gbin: u8[>..] = [];
@@ -1235,7 +1016,7 @@ fn run_main(av: u8[:][:]) -> i64 {
             var gpu_ready = path_exists(gbin);
             if !gpu_ready {
                 var gwdir: u8[>..] = [];
-                fs::join(gwdir, gcas_root, str("tmp/tla_gpu_", ghex[..12], "_", gpid));
+                fs::join(gwdir, cas_root, str("tmp/tla_gpu_", ghex[..12], "_", gpid));
                 if fs::make_dirs(gwdir) {
                     var ggen: u8[>..] = [];
                     fs::join(ggen, gwdir, str("tla_gpu_", ghex[..16], ".goose"));

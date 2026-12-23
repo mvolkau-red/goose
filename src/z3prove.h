@@ -7992,13 +7992,19 @@ struct ContractProver {
                     dst.push_back(']');
                 };
                 string cjson;
+                const char *fpc_s = cfg.fp_contract.empty() ? "default" : cfg.fp_contract.c_str();
                 Append(cjson, "{\"schema\":\"gfork.cert.v1\",\"verdict\":\"PASS\",\"mode\":\"", mode_s,
                        "\",\"text_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"",
                        ",\"spec_lock_blake3\":\"", spec_lock_hex,
                        "\",\"hardened_spec_lock_blake3\":\"", hardened_spec_lock_hex,
                        "\",\"contracts_proved\":", proven, ",\"contracts_total\":", total,
                        ",\"laws_proved\":", lawproven, ",\"bce_elided\":", b_bce_elided,
-                       ",\"surviving_traps\":", trap_total);
+                       ",\"surviving_traps\":", trap_total,
+                       ",\"gpu_kernels_proved\":", ast.gpu_kernels_proved,
+                       ",\"gpu_kernels_total\":", ast.gpu_kernels_total,
+                       ",\"fp_contract\":\"", fpc_s, "\"");
+                if (!cfg.hw_leaves_receipt_blake3.empty())
+                    Append(cjson, ",\"hw_leaves_receipt_blake3\":\"", cfg.hw_leaves_receipt_blake3, "\"");
                 append_jarr(cjson, "assumed_extern_fns", assumed_extern_fns);
                 append_jarr(cjson, "trusted_fns", trusted_fns);
                 append_jarr(cjson, "comptime_tcb_fns", comptime_tcb_fns);

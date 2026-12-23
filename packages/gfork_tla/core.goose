@@ -682,10 +682,13 @@ fn trace_validate_opts(spec: const u8[:], cfg: const u8[:], trace_path: const u8
     let t = resolve_target(spec, cfg);
     if t.err.len > 0 { return 2, copy(t.err); }
     let tools = discover_tools(tlc_bin);
-    if tools.tlc.len == 0 { return 2, "tlc binary not found"; }
+    // Stage 50A-1 (`B7`): route trace validation through CAS-cached Tier-2 `tla-auto` when available (fallback to `tlc`).
+    let use_auto = tools.tla_auto.len > 0 && tlc_bin.len == 0;
+    let bin: const u8[:] = if use_auto { tools.tla_auto } else { tools.tlc };
+    if bin.len == 0 { return 2, "tlc binary not found"; }
     let st_s = str(max_stutter);
     let fmt_s = str("--format=", format);
-    var av: (const u8[:])[>..] = [tools.tlc, "--trace", trace_path, "--trace-max-stutter", st_s];
+    var av: (const u8[:])[>..] = [bin, "--trace", trace_path, "--trace-max-stutter", st_s];
     if format.len > 0 && format != "text" { av.push(fmt_s); }
     if int32 { av.push("--int32"); }
     for lb in libs {
@@ -1067,4 +1070,32 @@ fn check_history_jsonl(trace_path: const u8[:], mode: const u8[:]) -> i64, u8[] 
     json_esc_into(j, rep.detail);
     j.push('}');
     return if rep.ok { 0 } else { 12 }, j[..];
+}
+
+// Shared validated `--mutant-batch` JSONL parser (checks `json::finish` on every line before accepting!).
+fn parse_mutant_batch_jsonl(buf: const u8[:], out_ids: i64[>..]&, out_rcs: i64[>..]&) {
+    out_ids.clear();
+    out_rcs.clear();
+    var pos: i64 = 0;
+    while pos < buf.len {
+        let ls = pos;
+        while pos < buf.len && buf[pos] != '\n' { pos += 1; }
+        var le = pos;
+        if pos < buf.len { pos += 1; }
+        while le > ls && (buf[le - 1] == '\r' || buf[le - 1] == ' ') { le -= 1; }
+        if le > ls && buf[ls] == '{' {
+            var r = json::reader(buf[ls..le]);
+            var mid: i64 = -1;
+            var mrc: i64 = -1;
+            json::each_member(r) { k =>
+                if k == "id" { mid = json::read_int(r); }
+                else if k == "rc" { mrc = json::read_int(r); }
+                else { json::skip(r); }
+            };
+            if json::finish(r) && mid >= 0 && mrc >= 0 {
+                out_ids.push(mid);
+                out_rcs.push(mrc);
+            }
+        }
+    }
 }

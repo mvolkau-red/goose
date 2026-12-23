@@ -1401,7 +1401,7 @@ fn collect_observed_domain(target_v: i64, out_vals: i64[>..]&) {
     cur_ver += 1;
 }
 
-fn apply_mutant_site(m: MutantSite) {
+fn apply_mutant_site_checked(m: MutantSite, exit_on_skip: bool = true) -> bool {
     let n = m.node_id;
     let ln = nodes[n].line;
     if m.kind == 0 {
@@ -1411,17 +1411,17 @@ fn apply_mutant_site(m: MutantSite) {
     } else if m.kind == 1 {
         // NegateRel: true relational negation (`<` <-> `>=`, `<=` <-> `>`, `=` <-> `#`)
         let k = nodes[n].k;
-        nodes[n].k = match k {
+        nodes[n].k = (match k {
             N_LT => N_GE,
             N_GE => N_LT,
             N_LE => N_GT,
             N_GT => N_LE,
             N_EQ => N_NEQ,
             _ => N_EQ,
-        };
+        }) as! u8;
     } else if m.kind == 2 {
         if m.sub_idx == 1 && nodes[n].k == N_CONSTV {
-            nodes[n].a = if nodes[n].a == v_true { v_false } else { v_true };
+            nodes[n].a = (if nodes[n].a == v_true { v_false } else { v_true }) as! i32;
         } else {
             let inner = nodes[n].a;
             nodes[n] = nodes[inner];
@@ -1434,8 +1434,11 @@ fn apply_mutant_site(m: MutantSite) {
             var dom: i64[>..] = [];
             collect_observed_domain(vv, dom);
             if dom.len < 2 || dom.len > 16 {
-                eprint("mutant skipped: UnchangedHavoc domain size ", dom.len, " outside [2..16]");
-                exit(2);
+                if exit_on_skip {
+                    eprint("mutant skipped: UnchangedHavoc domain size ", dom.len, " outside [2..16]");
+                    exit(2);
+                }
+                return false;
             }
             let mark = tmp.len;
             for val in dom { tmp.push(val); }
@@ -1443,8 +1446,8 @@ fn apply_mutant_site(m: MutantSite) {
             let dom_nd = node(N_CONSTV, set_v, 0, ln);
             let prime_nd = node(N_PRIME, t, 0, ln);
             nodes[n].k = N_IN;
-            nodes[n].a = prime_nd;
-            nodes[n].b = dom_nd;
+            nodes[n].a = prime_nd as! i32;
+            nodes[n].b = dom_nd as! i32;
             nodes[n].c = 0;
             nodes[n].n = 0;
         } else {
@@ -1455,8 +1458,11 @@ fn apply_mutant_site(m: MutantSite) {
             var dom: i64[>..] = [];
             collect_observed_domain(vv, dom);
             if dom.len < 2 || dom.len > 16 {
-                eprint("mutant skipped: UnchangedHavoc domain size ", dom.len, " outside [2..16]");
-                exit(2);
+                if exit_on_skip {
+                    eprint("mutant skipped: UnchangedHavoc domain size ", dom.len, " outside [2..16]");
+                    exit(2);
+                }
+                return false;
             }
             let mark = tmp.len;
             for val in dom { tmp.push(val); }
@@ -1488,19 +1494,19 @@ fn apply_mutant_site(m: MutantSite) {
     } else if m.kind == 5 {
         // ConstTrue (`sub_idx == 1`) / ConstFalse (`sub_idx == 0`)
         nodes[n].k = N_CONSTV;
-        nodes[n].a = if m.sub_idx == 1 { v_true } else { v_false };
+        nodes[n].a = (if m.sub_idx == 1 { v_true } else { v_false }) as! i32;
         nodes[n].b = 0;
         nodes[n].c = 0;
         nodes[n].n = 0;
     } else if m.kind == 6 {
         // ShiftBound: `<` <-> `<=`, `>` <-> `>=` (off-by-one boundary shift!)
         let k = nodes[n].k;
-        nodes[n].k = match k {
+        nodes[n].k = (match k {
             N_LT => N_LE,
             N_LE => N_LT,
             N_GT => N_GE,
             _ => N_GT,
-        };
+        }) as! u8;
     } else if m.kind == 7 {
         // DropIfBranch: `IF c THEN a ELSE b` -> `a` (`sub_idx == 0`) or `b` (`sub_idx == 1`)
         let target_n = if m.sub_idx == 0 { nodes[n].b } else { nodes[n].c };
@@ -1533,21 +1539,24 @@ fn apply_mutant_site(m: MutantSite) {
             if dom.len < 16 { dom.push(mk_int(max_i + 1)); }
         }
         if dom.len < 2 {
-            eprint("mutant skipped: PartialActionRetain domain size ", dom.len, " < 2");
-            exit(2);
+            if exit_on_skip {
+                eprint("mutant skipped: PartialActionRetain domain size ", dom.len, " < 2");
+                exit(2);
+            }
+            return false;
         }
         let mark = tmp.len;
         for val in dom { tmp.push(val); }
         let set_v = mk_set(mark);
         let dom_nd = node(N_CONSTV, set_v, 0, ln);
         nodes[n].k = N_IN;
-        nodes[n].b = dom_nd;
+        nodes[n].b = dom_nd as! i32;
         nodes[n].c = 0;
         nodes[n].n = 0;
     } else if m.kind == 10 {
         // SwapSameTypeVar (`CP-168b`): Swap state variable reference `v1` with same-kind `m.sub_idx` (`v2`).
         if nodes[n].k == N_VAR && m.sub_idx >= 0 && m.sub_idx < nv {
-            nodes[n].a = m.sub_idx;
+            nodes[n].a = m.sub_idx as! i32;
         }
     }
     // Re-mark constant & variable masks cleanly so no stale ancestor `cache`/`rm`/`pm` survives!
@@ -1555,12 +1564,17 @@ fn apply_mutant_site(m: MutantSite) {
         if nodes[idx].k != N_UNCHANGED && nodes[idx].k != N_BOXACT && nodes[idx].k != N_TEMPORAL {
             nodes[idx].cache = -1;
         }
-        nodes[idx].rm = -1;
-        nodes[idx].pm = -1;
+        if idx < node_rm.len { node_rm[idx] = -1; }
+        if idx < node_pm.len { node_pm[idx] = -1; }
     }
     rmasks.clear();
     pmasks.clear();
     mark_constants();
+    return true;
+}
+
+fn apply_mutant_site(m: MutantSite) {
+    let _ = apply_mutant_site_checked(m, true);
 }
 
 // ---- Stage 48A (`CP-168b`): `PartialActionRetain` Synthesizer for `U(I_k)` Unique-Var Guarded Redundancy ----
@@ -1847,10 +1861,14 @@ fn emit_probe_json(verdict: const u8[:], scope: const u8[:], mid: i64, kind_s: c
     print(j);
 }
 
-fn run_probe_mutant_on_sts(mid: i64) {
+fn run_probe_mutant_on_sts(mid: i64, in_batch: bool = false) {
     var ms: MutantSite[>..] = [];
     collect_all_mutants(ms, 2048);
     if mid < 0 || mid >= ms.len {
+        if in_batch {
+            emit_probe_json("INAPPLICABLE", "unknown", mid, "out_of_range", 0, -1, "mutant_id_out_of_range");
+            return;
+        }
         eprint("error: --probe-mutant out of range (", mid, " >= ", ms.len, ")");
         exit(2);
     }
@@ -1892,7 +1910,10 @@ fn run_probe_mutant_on_sts(mid: i64) {
             }
             base += cnt;
         }
-        apply_mutant_site(m);
+        if !apply_mutant_site_checked(m, !in_batch) {
+            emit_probe_json("INAPPLICABLE", "action", mid, kname, 0, -1, "mutant_not_applicable");
+            return;
+        }
         if m.op_def >= 0 {
             let mh_i1, mh_i2, mh_ic = eval_init_sig(fps_buf, row_buf);
             if mh_ic != oh_init_cnt || mh_i1 != oh_init1 || mh_i2 != oh_init2 {
@@ -1924,7 +1945,10 @@ fn run_probe_mutant_on_sts(mid: i64) {
     // Case B: `Init` mutant (`m.act_id < 0 && m.op_def < 0`) — `Init_orig == Init_mut` set equality!
     if m.op_def < 0 {
         let oh1, oh2, ocnt = eval_init_sig(fps_buf, row_buf);
-        apply_mutant_site(m);
+        if !apply_mutant_site_checked(m, !in_batch) {
+            emit_probe_json("INAPPLICABLE", "init", mid, kname, 0, -1, "mutant_not_applicable");
+            return;
+        }
         let mh1, mh2, mcnt = eval_init_sig(fps_buf, row_buf);
         if mcnt != ocnt || mh1 != oh1 || mh2 != oh2 {
             emit_probe_json("PROBE_VIOLATED", "init", mid, kname, 1, 0);
@@ -1992,7 +2016,10 @@ fn run_probe_mutant_on_sts(mid: i64) {
         }
         base += cnt;
     }
-    apply_mutant_site(m);
+    if !apply_mutant_site_checked(m, !in_batch) {
+        emit_probe_json("INAPPLICABLE", "pure_helper", mid, kname, 0, -1, "mutant_not_applicable");
+        return;
+    }
     base = 0;
     while base < nstates {
         let cnt = min(256, nstates - base);
@@ -2029,6 +2056,288 @@ fn run_list_mutants_json(max_cap: i64 = 128) {
         j.append(",\"op\":");
         json_escape_into(j, op_nm);
         j.push('}');
+    }
+    j.append("]}");
+    print(j);
+}
+
+// ---- Stage 50A-1 (`CP-181`/`CP-182`): In-process `--mutant-batch` & `--probe-mutant-batch` ----
+fn parse_id_csv(csv: const u8[:], out: i64[>..]&) {
+    out.clear();
+    var i: i64 = 0;
+    while i < csv.len {
+        while i < csv.len && (csv[i] == ',' || csv[i] == ' ' || csv[i] == '\t') { i += 1; }
+        let s = i;
+        while i < csv.len && csv[i] >= '0' && csv[i] <= '9' { i += 1; }
+        if i > s {
+            let v, ok = parse_int(csv[s..i]);
+            if ok && v >= 0 { out.push(v); }
+        } else if i < csv.len {
+            i += 1;
+        }
+    }
+}
+
+fn run_mutant_batch_inproc(ids_csv: const u8[:]) {
+    var ids: i64[>..] = [];
+    parse_id_csv(ids_csv, ids);
+    var ms: MutantSite[>..] = [];
+    collect_all_mutants(ms, 2048);
+
+    // Snapshot resolved AST & kids ONCE for O(1) in-memory restoration across the batch!
+    let snap_nodes_len = nodes.len;
+    let snap_kids_len = kids.len;
+    var orig_nodes: Node[>..] = [];
+    for idx in first_resolved..snap_nodes_len { orig_nodes.push(nodes[idx]); }
+    var orig_kids: i64[>..] = [];
+    for idx in 0..snap_kids_len { orig_kids.push(kids[idx]); }
+
+    por_mode = false;
+    output_format = 1;
+    suppress_pass_verdict = true;
+    batch_capture_exit = true;
+
+    for mid in ids {
+        if mid < 0 || mid >= ms.len {
+            print("{\"id\":", mid, ",\"rc\":2}");
+            continue;
+        }
+        // Restore pristine AST snapshot
+        nodes.resize(snap_nodes_len);
+        for k in 0..orig_nodes.len { nodes[first_resolved + k] = orig_nodes[k]; }
+        kids.resize(snap_kids_len);
+        for k in 0..orig_kids.len { kids[k] = orig_kids[k]; }
+        if node_rm.len > 0 { for k in 0..node_rm.len { node_rm[k] = -1; } }
+        if node_pm.len > 0 { for k in 0..node_pm.len { node_pm[k] = -1; } }
+        rmasks.clear();
+        pmasks.clear();
+        reset_search_state();
+
+        if !apply_mutant_site_checked(ms[mid], false) {
+            print("{\"id\":", mid, ",\"rc\":2}");
+            continue;
+        }
+        search(0);
+        let rc: i64 = if batch_exit_code >= 0 { batch_exit_code } else { 0 };
+        print("{\"id\":", mid, ",\"rc\":", rc, "}");
+    }
+    batch_capture_exit = false;
+}
+
+fn run_probe_mutant_batch_on_sts(ids_csv: const u8[:]) {
+    var ids: i64[>..] = [];
+    parse_id_csv(ids_csv, ids);
+    var ms: MutantSite[>..] = [];
+    collect_all_mutants(ms, 2048);
+    let snap_nodes_len = nodes.len;
+    let snap_kids_len = kids.len;
+    var orig_nodes: Node[>..] = [];
+    for idx in first_resolved..snap_nodes_len { orig_nodes.push(nodes[idx]); }
+    var orig_kids: i64[>..] = [];
+    for idx in 0..snap_kids_len { orig_kids.push(kids[idx]); }
+
+    for mid in ids {
+        nodes.resize(snap_nodes_len);
+        for k in 0..orig_nodes.len { nodes[first_resolved + k] = orig_nodes[k]; }
+        kids.resize(snap_kids_len);
+        for k in 0..orig_kids.len { kids[k] = orig_kids[k]; }
+        if node_rm.len > 0 { for k in 0..node_rm.len { node_rm[k] = -1; } }
+        if node_pm.len > 0 { for k in 0..node_pm.len { node_pm[k] = -1; } }
+        rmasks.clear();
+        pmasks.clear();
+        run_probe_mutant_on_sts(mid, true);
+    }
+}
+
+// ---- Stage 50A-1 (`CP-181`): Real-AST `--skeleton-json` superseding `stdlib/tla.goose` byte scraper! ----
+fn sk_ident_ok(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    let c0 = s[0];
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') { return false; }
+    for c in s {
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false; }
+    }
+    return true;
+}
+
+fn sk_push_u(buf: u8[>..]&, s_arr: i64[>..]&, e_arr: i64[>..]&, item: const u8[:]) {
+    if !sk_ident_ok(item) { return; }
+    for i in 0..s_arr.len {
+        if buf[s_arr[i]..e_arr[i]] == item { return; }
+    }
+    s_arr.push(buf.len);
+    buf.append(item);
+    e_arr.push(buf.len);
+}
+
+recursive fn sk_collect_str_lits(n: i64, buf: u8[>..]&, ps: i64[>..]&, pe: i64[>..]& , depth: i64 = 0) {
+    if n < 0 || depth > 48 { return; }
+    let nd = nodes[n];
+    let k: i64 = nd.k;
+    if k == N_CONSTV && vk(nd.a) == V_STR {
+        sk_push_u(buf, ps, pe, sbytes[vh[nd.a].off..vh[nd.a].off + vh[nd.a].len]);
+        return;
+    }
+    if k == N_DEF { sk_collect_str_lits(defs[nd.a].body, buf, ps, pe, depth + 1); return; }
+    if k == N_SUBST { sk_collect_str_lits(nd.a, buf, ps, pe, depth + 1); return; }
+    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    if !raw_kids { for i in 0..nd.n { sk_collect_str_lits(kid(n, i), buf, ps, pe, depth + 1); } }
+    if a_ref(n) { sk_collect_str_lits(nd.a, buf, ps, pe, depth + 1); }
+    if b_ref(k) { sk_collect_str_lits(nd.b, buf, ps, pe, depth + 1); }
+    if k == N_IF { sk_collect_str_lits(nd.c, buf, ps, pe, depth + 1); }
+}
+
+fn sk_is_phase_var_node(n: i64) -> bool {
+    if n < 0 { return false; }
+    var t = n;
+    while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
+    if t < 0 { return false; }
+    if nodes[t].k == N_VAR {
+        let nm = name_text(var_names[nodes[t].a]);
+        return nm == "phase" || nm == "state";
+    }
+    if nodes[t].k == N_NAME {
+        let nm = name_text(nodes[t].a);
+        return nm == "phase" || nm == "state";
+    }
+    return false;
+}
+
+recursive fn sk_collect_typeok_phases(n: i64, buf: u8[>..]&, ps: i64[>..]&, pe: i64[>..]& , depth: i64 = 0) {
+    if n < 0 || depth > 32 { return; }
+    let nd = nodes[n];
+    if nd.k == N_AND {
+        for i in 0..nd.n { sk_collect_typeok_phases(kid(n, i), buf, ps, pe, depth + 1); }
+        return;
+    }
+    if (nd.k == N_IN || nd.k == N_EQ) && sk_is_phase_var_node(nd.a) {
+        sk_collect_str_lits(nd.b, buf, ps, pe, depth + 1);
+    }
+}
+
+recursive fn sk_collect_phase_guards(n: i64, ph_buf: const u8[:], ph_s: const i64[:], ph_e: const i64[:], allowed: bool[>..]&, depth: i64 = 0) {
+    if n < 0 || depth > 32 { return; }
+    let nd = nodes[n];
+    if nd.k == N_DEF { sk_collect_phase_guards(defs[nd.a].body, ph_buf, ph_s, ph_e, allowed, depth + 1); return; }
+    if nd.k == N_SUBST { sk_collect_phase_guards(nd.a, ph_buf, ph_s, ph_e, allowed, depth + 1); return; }
+    if nd.k == N_EXISTS { sk_collect_phase_guards(nd.a, ph_buf, ph_s, ph_e, allowed, depth + 1); return; }
+    if nd.k == N_AND {
+        for i in 0..nd.n { sk_collect_phase_guards(kid(n, i), ph_buf, ph_s, ph_e, allowed, depth + 1); }
+        return;
+    }
+    if nd.k == N_OR {
+        for i in 0..nd.n { sk_collect_phase_guards(kid(n, i), ph_buf, ph_s, ph_e, allowed, depth + 1); }
+        return;
+    }
+    if (nd.k == N_EQ || nd.k == N_IN) && sk_is_phase_var_node(nd.a) {
+        var tmp_b: u8[>..] = [];
+        var tmp_s: i64[>..] = [];
+        var tmp_e: i64[>..] = [];
+        sk_collect_str_lits(nd.b, tmp_b, tmp_s, tmp_e, 0);
+        for ti in 0..tmp_s.len {
+            let lit = tmp_b[tmp_s[ti]..tmp_e[ti]];
+            for pi in 0..ph_s.len {
+                if ph_buf[ph_s[pi]..ph_e[pi]] == lit { allowed[pi] = true; }
+            }
+        }
+    }
+}
+
+recursive fn sk_collect_next_actions(n: i64, act_buf: u8[>..]&, act_s: i64[>..]&, act_e: i64[>..]&, act_nodes: i64[>..]&, depth: i64 = 0) {
+    if n < 0 || depth > 24 { return; }
+    let nd = nodes[n];
+    if nd.k == N_OR {
+        for i in 0..nd.n { sk_collect_next_actions(kid(n, i), act_buf, act_s, act_e, act_nodes, depth + 1); }
+        return;
+    }
+    if nd.k == N_EXISTS {
+        sk_collect_next_actions(nd.a, act_buf, act_s, act_e, act_nodes, depth + 1);
+        return;
+    }
+    if nd.k == N_DEF || nd.k == N_APPLY {
+        let nm = name_text(defs[nd.a].name);
+        if sk_ident_ok(nm) {
+            var dup = false;
+            for i in 0..act_s.len { if act_buf[act_s[i]..act_e[i]] == nm { dup = true; break; } }
+            if !dup {
+                act_s.push(act_buf.len);
+                act_buf.append(nm);
+                act_e.push(act_buf.len);
+                act_nodes.push(defs[nd.a].body);
+            }
+        }
+        return;
+    }
+    if nd.k == N_NAME {
+        let nm = name_text(nd.a);
+        if sk_ident_ok(nm) {
+            var dup = false;
+            for i in 0..act_s.len { if act_buf[act_s[i]..act_e[i]] == nm { dup = true; break; } }
+            if !dup {
+                act_s.push(act_buf.len);
+                act_buf.append(nm);
+                act_e.push(act_buf.len);
+                act_nodes.push(-1);
+            }
+        }
+    }
+}
+
+fn run_skeleton_json() {
+    var act_buf: u8[>..] = [];
+    var act_s: i64[>..] = [];
+    var act_e: i64[>..] = [];
+    var act_nodes: i64[>..] = [];
+    let d_next = if name_of("Next") >= 0 { def_in(root_inst, name_of("Next")) } else { -1 };
+    if d_next >= 0 {
+        sk_collect_next_actions(defs[d_next].body, act_buf, act_s, act_e, act_nodes);
+    }
+
+    var ph_buf: u8[>..] = [];
+    var ph_s: i64[>..] = [];
+    var ph_e: i64[>..] = [];
+    let d_ph = if name_of("Phases") >= 0 { def_in(root_inst, name_of("Phases")) } else { -1 };
+    if d_ph >= 0 { sk_collect_str_lits(defs[d_ph].body, ph_buf, ph_s, ph_e); }
+    let d_ty = if name_of("TypeOK") >= 0 { def_in(root_inst, name_of("TypeOK")) } else { -1 };
+    if ph_s.len == 0 && d_ty >= 0 {
+        sk_collect_typeok_phases(defs[d_ty].body, ph_buf, ph_s, ph_e);
+        if ph_s.len == 0 { sk_collect_str_lits(defs[d_ty].body, ph_buf, ph_s, ph_e); }
+    }
+    let d_in = if name_of("Init") >= 0 { def_in(root_inst, name_of("Init")) } else { -1 };
+    if ph_s.len == 0 && d_in >= 0 { sk_collect_str_lits(defs[d_in].body, ph_buf, ph_s, ph_e); }
+    if ph_s.len == 0 {
+        sk_push_u(ph_buf, ph_s, ph_e, "Init");
+        sk_push_u(ph_buf, ph_s, ph_e, "Active");
+        sk_push_u(ph_buf, ph_s, ph_e, "Done");
+    }
+
+    var j: u8[>..] = [];
+    j.append("{\"phases\":[");
+    for pi in 0..ph_s.len {
+        if pi > 0 { j.push(','); }
+        json_escape_into(j, ph_buf[ph_s[pi]..ph_e[pi]]);
+    }
+    j.append("],\"actions\":[");
+    var allowed: bool[>..] = [];
+    for ai in 0..act_s.len {
+        if ai > 0 { j.push(','); }
+        j.append("{\"name\":");
+        json_escape_into(j, act_buf[act_s[ai]..act_e[ai]]);
+        j.append(",\"guards\":[");
+        allowed.clear();
+        allowed.resize(ph_s.len, false);
+        if act_nodes[ai] >= 0 {
+            sk_collect_phase_guards(act_nodes[ai], ph_buf[..], ph_s[..], ph_e[..], allowed);
+        }
+        var first_g = true;
+        for pi in 0..ph_s.len {
+            if allowed[pi] {
+                if !first_g { j.push(','); }
+                first_g = false;
+                format(j, pi);
+            }
+        }
+        j.append("]}");
     }
     j.append("]}");
     print(j);

@@ -320,7 +320,7 @@ pure extern fn load_detail::match_byte16(s: const u8[:], i: i64, b: u8) -> u32 =
 pure extern fn load_detail::match_high_bit16(s: const u8[:], i: i64) -> u32 = "gs_match_high_bit16";
 pure extern fn bits_detail::crc32c_hw(init_crc: u32, data: const u8[:]) -> u32 = "gs_crc32c_hw";
 pure extern fn bits_detail::crc32_ieee_hw(init_crc: u32, data: const u8[:]) -> u32 = "gs_crc32_ieee_hw";
-extern fn mem_detail::copy_nt(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
+pure extern fn mem_detail::copy_nt(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
 extern fn atomic_detail::load_u64(p: const u64&) -> u64 = "gs_atomic_load_u64";
 extern fn atomic_detail::store_u64(p: u64&, v: u64) = "gs_atomic_store_u64";
 extern fn atomic_detail::cas_u64(p: u64&, expected: u64, desired: u64) -> u64 = "gs_atomic_cas_u64";
@@ -337,7 +337,7 @@ pure fn crc32_ieee(data: const u8[:], init_crc: u32 = 0) -> u32 {
 
 // Non-temporal streaming copy (bypasses L1/L2 cache on >=128 B non-overlapping spans;
 // safe memmove fallback on small or overlapping spans).
-fn mem::copy_nt(dst: u8[:], src: const u8[:]) {
+pure fn mem::copy_nt(dst: u8[:], src: const u8[:]) {
     assert(dst.len == src.len);
     if dst.len > 0 { mem_detail::copy_nt(dst, src); }
 }

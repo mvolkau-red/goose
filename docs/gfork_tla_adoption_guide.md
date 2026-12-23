@@ -183,7 +183,7 @@ goose tla review --finalize findings.json --verify-patch fix.diff --format=revie
 | Set (`{1, 2}`) | `{"$set": [1, 2]}` | Order-independent; elements recursively encoded. |
 | Tuple / Sequence (`<<a, b>>`) | `[a, b]` | Plain JSON array (1-indexed in TLA+). |
 | Record (`[k |-> v]`) | `{"k": v}` | Plain JSON object (keys not starting with `$`). |
-| Function (`[n1 |-> 1, n2 |-> 2]`) | `{"$fn": [[{"$mval":"n1"}, 1], [{"$mval":"n2"}, 2]]}` | Array of `[key, val]` pairs (use plain object for string-domain records). |
+| Function (`[n1 |-> 1, n2 |-> 2]`) | `{"$fun": [[{"$mval":"n1"}, 1], [{"$mval":"n2"}, 2]]}` (alias `"$fn"`) | Array of `[key, val]` pairs (use plain object for string-domain records). |
 | Action hint / Partial state | `{"_action": "Vote", "term": 2}` | Omitted vars wildcard-match up to `4,096` candidates (`cand_cap_hits` warns on cap). |
 
 * **Known `.cfg` & Module Gotchas**:

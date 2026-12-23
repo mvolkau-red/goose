@@ -1783,7 +1783,11 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         && nd.a != B_FRONT && nd.a != B_LAST && nd.a != B_CONS
         && nd.a != B_REVERSE && nd.a != B_RANGE && nd.a != B_TOSET
         && nd.a != B_REMOVEAT && nd.a != B_INSERTAT && nd.a != B_RESTRICT
-        && nd.a != B_ISINJECTIVE {
+        && nd.a != B_ISINJECTIVE
+        && nd.a != B_TLCNOOP && nd.a != B_BAGADD && nd.a != B_BAGREMOVE
+        && nd.a != B_BAGREMOVEALL && nd.a != B_SUMBAG && nd.a != B_KSUBSETS
+        && nd.a != B_SNOC && nd.a != B_ISPREFIX && nd.a != B_ISSUFFIX
+        && nd.a != B_REMOVE && nd.a != B_REPLACEAT && nd.a != B_SETTOS {
         fail_unsupported(nd.line, "compiler: unsupported builtin (run with interpreted `tlc` instead)");
         return K_CONST, v_false;
     }
@@ -1812,11 +1816,14 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
-    if nd.a == B_FRONT || nd.a == B_LAST || nd.a == B_REVERSE || nd.a == B_RANGE || nd.a == B_TOSET || nd.a == B_ISINJECTIVE {
+    if nd.a == B_TLCNOOP { return xk, xx; }
+    if nd.a == B_FRONT || nd.a == B_LAST || nd.a == B_REVERSE || nd.a == B_RANGE || nd.a == B_TOSET || nd.a == B_ISINJECTIVE || nd.a == B_SUMBAG || nd.a == B_SETTOS {
         let fn_nm = if nd.a == B_FRONT { "rt_cm_front(" }
                     else if nd.a == B_LAST { "rt_cm_last(" }
                     else if nd.a == B_REVERSE { "rt_cm_reverse(" }
                     else if nd.a == B_ISINJECTIVE { "rt_cm_is_injective(" }
+                    else if nd.a == B_SUMBAG { "rt_cm_sum_bag(" }
+                    else if nd.a == B_SETTOS { "rt_cm_set_to_seq(" }
                     else { "rt_cm_range(" };
         let t = begin_id();
         g.append(fn_nm); wref(xk, xx); g.append(")");
@@ -1826,25 +1833,41 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         g.append("}\n");
         return K_ID, t;
     }
-    if nd.a == B_CONS || nd.a == B_RESTRICT || nd.a == B_REMOVEAT {
+    if nd.a == B_CONS || nd.a == B_RESTRICT || nd.a == B_REMOVEAT || nd.a == B_BAGADD || nd.a == B_BAGREMOVE || nd.a == B_BAGREMOVEALL || nd.a == B_KSUBSETS || nd.a == B_SNOC || nd.a == B_ISPREFIX || nd.a == B_ISSUFFIX || nd.a == B_REMOVE {
         let yk, yx = gx(kid(n, 1), env);
         let t = begin_id();
-        g.append(if nd.a == B_CONS { "rt_cm_cons(" } else if nd.a == B_RESTRICT { "rt_cm_restrict(" } else { "rt_cm_remove_at(" });
-        wref(xk, xx); g.append(", "); wref(yk, yx); g.append(")");
+        if nd.a == B_BAGREMOVE || nd.a == B_BAGREMOVEALL {
+            g.append("rt_cm_bag_remove(");
+            wref(xk, xx); g.append(", "); wref(yk, yx);
+            g.append(if nd.a == B_BAGREMOVEALL { ", true)" } else { ", false)" });
+        } else {
+            let fn2 = if nd.a == B_CONS { "rt_cm_cons(" }
+                      else if nd.a == B_RESTRICT { "rt_cm_restrict(" }
+                      else if nd.a == B_REMOVEAT { "rt_cm_remove_at(" }
+                      else if nd.a == B_BAGADD { "rt_cm_bag_add(" }
+                      else if nd.a == B_KSUBSETS { "rt_cm_ksubsets(" }
+                      else if nd.a == B_SNOC { "rt_cm_snoc(" }
+                      else if nd.a == B_ISPREFIX { "rt_cm_is_prefix(" }
+                      else if nd.a == B_ISSUFFIX { "rt_cm_is_suffix(" }
+                      else { "rt_cm_remove_val(" };
+            g.append(fn2);
+            wref(xk, xx); g.append(", "); wref(yk, yx); g.append(")");
+        }
         end_stmt();
         format(g, "if t", t, " < 0 { ");
-        wfail(n, if nd.a == B_CONS { "Cons second argument must be a sequence" } else if nd.a == B_RESTRICT { "Restrict requires a function and a set" } else { "RemoveAt requires a sequence and valid index" });
+        wfail(n, "CommunityModules builtin argument error");
         g.append("}\n");
         return K_ID, t;
     }
-    if nd.a == B_INSERTAT {
+    if nd.a == B_INSERTAT || nd.a == B_REPLACEAT {
         let ik, ix = gx(kid(n, 1), env);
         let vk2, vx2 = gx(kid(n, 2), env);
         let t = begin_id();
-        g.append("rt_cm_insert_at("); wref(xk, xx); g.append(", "); wref(ik, ix); g.append(", "); wref(vk2, vx2); g.append(")");
+        g.append(if nd.a == B_INSERTAT { "rt_cm_insert_at(" } else { "rt_cm_replace_at(" });
+        wref(xk, xx); g.append(", "); wref(ik, ix); g.append(", "); wref(vk2, vx2); g.append(")");
         end_stmt();
         format(g, "if t", t, " < 0 { ");
-        wfail(n, "InsertAt requires a sequence and valid index");
+        wfail(n, "InsertAt/ReplaceAt requires a sequence and valid index");
         g.append("}\n");
         return K_ID, t;
     }
@@ -3143,7 +3166,7 @@ recursive fn top_leaves(base: i64, len: i64) {
                     if vk(sv) == V_SET && vlen(sv) <= unroll {
                         for j in 0..vlen(sv) {
                             let e = cpush(nodes[b].a, K_CONST, velem(sv, j), env);
-                            var body = nodes[d].a;
+                            var body: i64 = nodes[d].a;
                             if nodes[d].n > 1 {
                                 // the other binders, in the environment of this one (their sets may name it)
                                 let pm = pstk.len;
@@ -3252,7 +3275,7 @@ fn main() {
         }
         break;
     }
-    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--lift] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
+    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--lift|--lift-gpu] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
     var libs: u8[>..] = [];
     for i in a0 + 2..av.len { libs.append(av[i]); libs.push('\n'); }
     cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler

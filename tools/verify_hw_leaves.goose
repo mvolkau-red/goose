@@ -8,7 +8,7 @@
 // vacuous SW==SW), verifies bit-exact parity across all 7 accelerated leaves, and persists a
 // canonical `gfork.receipt.v1` receipt in `.gfork/cas`.
 
-import std, os, proc, vsimd, blake3, crypto, zstd, gzip, gfork_columns, cas, json;
+import std, os, proc, vsimd, blake3, crypto, zstd, gzip, gfork_columns, cas, json, tla.tla_text;
 
 const SIZES: i64[13] = [0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 255, 4096];
 
@@ -188,6 +188,26 @@ fn leaf_columns(acc: u8[>..]&) {
     acc.append(bytes_of(sv[..]));
 }
 
+fn leaf_tla_lex(acc: u8[>..]&) {
+    acc.clear();
+    let sample = "---- MODULE HwLeaf ----\n(* outer (* nested *) comment *)\n\\* @sometimes Reach\nEXTENDS Naturals, Foo\nInit == x = \"a\\\"b\\\\c\" /\\ y = 10 - 7 % 3 \\* trailing\n====\n";
+    var padded: u8[>..] = [];
+    var norm: u8[>..] = [];
+    // Verify bit-exact parity across ALL 0..32 byte alignment shifts + PCLMULQDQ 64B quote/escape mask!
+    for shift in 0..33 {
+        padded.clear();
+        for _ in 0..shift { padded.push(' '); }
+        padded.append(sample);
+        tla_text::normalize_tla(padded[..], norm, true);
+        let h = blake3::hash(norm[..]);
+        acc.append(h[..]);
+        if padded.len >= shift + 64 {
+            let qm, uq, ne, ni = vsimd::scan_quote_escape64(padded[..], shift, '"', 0, 0);
+            append_u64_le(acc, qm ^ uq ^ ne ^ ni);
+        }
+    }
+}
+
 fn run_child() {
     let caps = vsimd::caps();
     var out: u8[>..] = [];
@@ -201,6 +221,7 @@ fn run_child() {
     leaf_gzip(acc);       digest_hex(acc[..], hex); format(out, "LEAF gzip ", hex[..], "\n");
     leaf_vsimd(acc);      digest_hex(acc[..], hex); format(out, "LEAF vsimd ", hex[..], "\n");
     leaf_columns(acc);    digest_hex(acc[..], hex); format(out, "LEAF columns ", hex[..], "\n");
+    leaf_tla_lex(acc);    digest_hex(acc[..], hex); format(out, "LEAF tla_lex ", hex[..], "\n");
     write_stdout(out[..]);
 }
 
@@ -216,8 +237,8 @@ pure fn parse_child_caps(s: const u8[:]) -> u64, bool {
     return v as! u64, true;
 }
 
-const REQUIRED_LEAVES: (const u8[:])[7] = [
-    "find_bytes", "crc", "crypto", "zstd", "gzip", "vsimd", "columns"
+const REQUIRED_LEAVES: (const u8[:])[8] = [
+    "find_bytes", "crc", "crypto", "zstd", "gzip", "vsimd", "columns", "tla_lex"
 ];
 
 fn extract_leaf_digest(text: const u8[:], lname: const u8[:], out_dig: u8[>..]&) -> i64 {
@@ -312,19 +333,22 @@ fn main() {
         return;
     }
     if self_test {
-        let good_hw = "CAPS=63\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\n";
-        let good_sw = "CAPS=0\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\n";
-        let bad_sw  = "CAPS=0\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd XXX\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\n";
-        let vac_hw  = "CAPS=0\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\n";
-        let bad_cap = "CAPS=32\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\n";
-        let dup_hw  = "CAPS=63\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\n";
-        let emp_hw  = "CAPS=63\nLEAF find_bytes \nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\n";
-        let emp_sw  = "CAPS=0\nLEAF find_bytes \nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\n";
+        let good_hw = "CAPS=63\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex 111\n";
+        let good_sw = "CAPS=0\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex 111\n";
+        let bad_sw  = "CAPS=0\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd XXX\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex 111\n";
+        let bad_lex = "CAPS=0\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex BAD\n";
+        let vac_hw  = "CAPS=0\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex 111\n";
+        let bad_cap = "CAPS=32\nLEAF find_bytes aaa\nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex 111\n";
+        let dup_hw  = "CAPS=63\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\nLEAF crc bbb\n";
+        let emp_hw  = "CAPS=63\nLEAF find_bytes \nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex 111\n";
+        let emp_sw  = "CAPS=0\nLEAF find_bytes \nLEAF crc bbb\nLEAF crypto ccc\nLEAF zstd ddd\nLEAF gzip eee\nLEAF vsimd fff\nLEAF columns 000\nLEAF tla_lex 111\n";
         var mm: u8[>..] = [];
         let ok0, _, _, nl0 = verify_ab_outputs(good_hw, good_sw, true, mm);
-        assert(ok0 && nl0 == 7);
+        assert(ok0 && nl0 == 8);
         let ok1, _, _, _ = verify_ab_outputs(good_hw, bad_sw, true, mm);
         assert(!ok1);
+        let ok1b, _, _, _ = verify_ab_outputs(good_hw, bad_lex, true, mm);
+        assert(!ok1b);
         let ok2, _, _, _ = verify_ab_outputs(vac_hw, good_sw, true, mm);
         assert(!ok2);
         let ok3, _, _, _ = verify_ab_outputs(good_hw, bad_cap, true, mm);
@@ -333,7 +357,7 @@ fn main() {
         assert(!ok4);
         let ok5, _, _, _ = verify_ab_outputs(emp_hw, emp_sw, true, mm);
         assert(!ok5);
-        print("verify_hw_leaves --self-test: PASS (5/5 planted faults rejected)");
+        print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves)");
         return;
     }
 

@@ -346,6 +346,193 @@ fn assert_layout(struct_name: const u8[:], max_size: i64, want_align: i64 = 0) {
     check_error("<checks>", 1, str("struct `", struct_name, "` not found in decl_layouts()"));
 }
 
+// 10b. CP-185: Pure-Goose Cross-ABI GPU Struct Layout Prover (`cuda`, `std430`, `std140`, `wgsl`,
+//      `hlsl_cbuffer`, `metal`) against Goose's `#pragma pack(1)` layout (`0` C++).
+//      Joins `decl_field_layouts()` + `decl_fields()` + `decl_layouts()`, detects misaligned fields,
+//      `std140`/`hlsl_cbuffer` 16B array strides & 16B register straddles, and `metal` `float3` 16B mismatch!
+fn gpu_abi_round_up(x: i64, a: i64) -> i64 {
+    if a <= 1 { return x; }
+    return ((x + a - 1) / a) * a;
+}
+
+// Parses fixed-array type `T[N]` -> `(base_type, count)` or `(ty, 0)` if scalar/struct.
+fn gpu_abi_split_array(ty: const u8[:]) -> const u8[:], i64 {
+    if ty.len < 4 || ty[ty.len - 1] != ']' { return ty, 0; }
+    var lb: i64 = -1;
+    var depth: i64 = 0;
+    var i = ty.len - 1;
+    while i >= 0 {
+        if ty[i] == ']' { depth += 1; }
+        else if ty[i] == '[' {
+            depth -= 1;
+            if depth == 0 { lb = i; break; }
+        }
+        i -= 1;
+    }
+    if lb <= 0 || lb + 1 >= ty.len - 1 { return ty, 0; }
+    let cnt, ok = parse_int(ty[lb + 1..ty.len - 1]);
+    if !ok || cnt <= 0 { return ty, 0; }
+    return ty[..lb], cnt;
+}
+
+fn gpu_abi_scalar_size_align(ty: const u8[:]) -> i64, i64 {
+    if ty == "u8" || ty == "i8" || ty == "bool" { return 1, 1; }
+    if ty == "u16" || ty == "i16" { return 2, 2; }
+    if ty == "u32" || ty == "i32" || ty == "f32" { return 4, 4; }
+    if ty == "u64" || ty == "i64" || ty == "f64" { return 8, 8; }
+    return -1, -1;
+}
+
+fn gpu_abi_field_metrics(ty: const u8[:], abi: const u8[:], goose_sz: i64) -> i64, i64, i64, bool {
+    // Returns `(abi_size, abi_align, elem_stride, is_vec_or_arr_16_trap)`.
+    let ssz, sal = gpu_abi_scalar_size_align(ty);
+    if ssz > 0 { return ssz, sal, ssz, false; }
+    // Recognize canonical vector names (`vec2`/`float2`, `vec3`/`float3`, `vec4`/`float4`)
+    // AND fixed arrays `[N]T` / `T[N]`.
+    if ty == "vec2" || ty == "float2" || ty == "uvec2" || ty == "ivec2" {
+        return 8, 8, 8, false;
+    }
+    if ty == "vec3" || ty == "float3" || ty == "uvec3" || ty == "ivec3" {
+        if abi == "cuda" { return 12, 4, 12, false; }
+        if abi == "metal" { return 16, 16, 16, true; }
+        return 12, 16, 16, true;
+    }
+    if ty == "vec4" || ty == "float4" || ty == "uvec4" || ty == "ivec4" {
+        return 16, 16, 16, false;
+    }
+    let elem, cnt = gpu_abi_split_array(ty);
+    if cnt > 0 {
+        let esz, eal = gpu_abi_scalar_size_align(elem);
+        if esz > 0 {
+            if abi == "std140" || abi == "hlsl_cbuffer" {
+                // UBO / cbuffer arrays round element stride up to 16 bytes!
+                let st = gpu_abi_round_up(esz, 16);
+                let tot = if abi == "hlsl_cbuffer" { (cnt - 1) * st + esz } else { cnt * st };
+                return tot, 16, st, cnt > 1 && st != esz;
+            }
+            if (abi == "std430" || abi == "wgsl" || abi == "metal") && cnt == 3 && esz == 4 {
+                // 3-lane float3/vec3 array (`f32[3]`) vs packed 12 B host: warn on metal/vec3 alignment!
+                if abi == "metal" { return 16, 16, 4, true; }
+            }
+            return cnt * esz, eal, esz, false;
+        }
+    }
+    // Nested struct: align by max(16, ...) under std140/hlsl_cbuffer, else max(4, natural).
+    let base_al = if abi == "std140" || abi == "hlsl_cbuffer" { 16 } else { 4 };
+    let sz = if goose_sz > 0 { gpu_abi_round_up(goose_sz, base_al) } else { base_al };
+    return sz, base_al, sz, false;
+}
+
+fn gpu_abi_layout(struct_name: const u8[:], abis_csv: const u8[:] = "cuda,std430,std140,wgsl,hlsl_cbuffer,metal") -> u8[>..] {
+    let pool = decl_pool();
+    let layouts = decl_layouts();
+    let flayouts = decl_field_layouts();
+    let fields = decl_fields();
+
+    var found = false;
+    var host_size: i64 = 0;
+    var host_align: i64 = 1;
+    for l in layouts {
+        if decl_str(pool, l.owner) == struct_name {
+            found = true;
+            host_size = l.size;
+            host_align = l.align;
+            break;
+        }
+    }
+    if !found {
+        check_error("<checks>", 1, str("checks::gpu_abi_layout: struct `", struct_name, "` not found"));
+        return [];
+    }
+
+    // Collect non-pad fields in offset order and join with `decl_fields()` type strings.
+    var f_offs: i64[>..] = [];
+    var f_szs: i64[>..] = [];
+    var f_names_off: i64[>..] = [];
+    var f_names_len: i64[>..] = [];
+    var f_tys_off: i64[>..] = [];
+    var f_tys_len: i64[>..] = [];
+    var sbuf: u8[>..] = [];
+    for fl in flayouts {
+        if decl_str(pool, fl.owner) != struct_name { continue; }
+        let fname = decl_str(pool, fl.name);
+        var ftype: const u8[:] = pool[0..0];
+        for df in fields {
+            if decl_str(pool, df.owner) == struct_name && decl_str(pool, df.name) == fname {
+                ftype = decl_str(pool, df.ty);
+                break;
+            }
+        }
+        f_offs.push(fl.byte_offset);
+        f_szs.push(fl.size);
+        f_names_off.push(sbuf.len); f_names_len.push(fname.len); sbuf.append(fname);
+        f_tys_off.push(sbuf.len); f_tys_len.push(ftype.len); sbuf.append(ftype);
+    }
+
+    var canon: u8[>..] = [];
+    format(canon, "gfork.gpu_abi.v1|", struct_name, "|", host_size, "|", host_align);
+
+    var p: i64 = 0;
+    var checked_abis: i64 = 0;
+    while p < abis_csv.len {
+        let c = find_byte(abis_csv[p..], ',');
+        let end = if c >= 0 { p + c } else { abis_csv.len };
+        let abi = trim(abis_csv[p..end]);
+        p = if c >= 0 { end + 1 } else { abis_csv.len };
+        if abi.len == 0 { continue; }
+        checked_abis += 1;
+        if abi != "cuda" && abi != "std430" && abi != "std140" &&
+           abi != "wgsl" && abi != "hlsl_cbuffer" && abi != "metal" {
+            check_error("<checks>", 1, str("checks::gpu_abi_layout: unknown ABI `", abi, "`"));
+            continue;
+        }
+        var cur: i64 = 0;
+        var max_al: i64 = if abi == "std140" || abi == "hlsl_cbuffer" { 16 } else { 1 };
+        for fi in 0..f_offs.len {
+            let fnm = sbuf[f_names_off[fi]..f_names_off[fi] + f_names_len[fi]];
+            let fty = sbuf[f_tys_off[fi]..f_tys_off[fi] + f_tys_len[fi]];
+            let g_off = f_offs[fi];
+            let g_sz = f_szs[fi];
+            let asz, aal, astride, trap16 = gpu_abi_field_metrics(fty, abi, g_sz);
+            if aal > max_al { max_al = aal; }
+            var abi_off = gpu_abi_round_up(cur, aal);
+            // HLSL cbuffer 16-byte register straddle rule: if a field does not fit in the
+            // remaining bytes of the current 16B register (and is <= 16B or array/vec), it
+            // advances to the next 16B boundary!
+            var straddled = false;
+            if abi == "hlsl_cbuffer" {
+                let rem16 = 16 - (cur % 16);
+                if rem16 < 16 && asz > rem16 {
+                    abi_off = gpu_abi_round_up(cur, 16);
+                    straddled = true;
+                }
+            }
+            if abi_off != g_off {
+                let why_str = if straddled { " (straddles 16B register; add explicit pad or #align)" }
+                              else { " (add explicit pad or #align)" };
+                check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`, ", abi, "): field `",
+                            fnm, "` (", fty, ") host offset ", g_off, " != ", abi, " offset ", abi_off, why_str));
+            }
+            if asz != g_sz || trap16 {
+                check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`, ", abi, "): field `",
+                            fnm, "` (", fty, ") host size ", g_sz, " != ", abi, " size ", asz,
+                            " (stride=", astride, ")"));
+            }
+            cur = abi_off + asz;
+            format(canon, "|", abi, ":", fnm, "@", abi_off, "+", asz);
+        }
+        let abi_total = gpu_abi_round_up(cur, max_al);
+        if abi_total != host_size {
+            check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`, ", abi,
+                        "): struct host size ", host_size, " != ", abi, " padded size ", abi_total));
+        }
+    }
+    if checked_abis == 0 {
+        check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`): empty ABI list"));
+    }
+    return canon;
+}
+
 // Shared O(V + E) flat CSR adjacency builder over `decl_call_edges`.
 fn build_call_csr(nf: i64, edges: const CallEdgeRow[:], head: i64[>..]&, adj: i64[>..]&) {
     var deg: i64[>..] = [];
