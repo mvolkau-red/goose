@@ -633,3 +633,34 @@ fn append_hex_u64(out: u8[>..]&, v: u64) {
         out[base + i] = HEX_LOWER[((v >> shift) & 15) as i64];
     }
 }
+
+// Canonical hex decoder (accepts lower/upper ASCII hex; even length; appends decoded bytes to `out`).
+fn decode_hex(hex: const u8[:], out: u8[>..]&) -> bool {
+    if (hex.len & 1) != 0 { return false; }
+    let base = out.len;
+    let n = hex.len / 2;
+    out.resize(base + n, 0);
+    for i in 0..n {
+        let hi = ascii::hex_value(hex[i * 2]);
+        let lo = ascii::hex_value(hex[i * 2 + 1]);
+        if hi < 0 || lo < 0 {
+            out.resize(base, 0);
+            return false;
+        }
+        out[base + i] = ((hi << 4) | lo) as! u8;
+    }
+    return true;
+}
+
+// Parses 1..16 hex digits (optional `0x`/`0X` prefix) into `u64`.
+pure fn parse_hex_u64(hex: const u8[:]) -> u64, bool {
+    let s = if hex.len >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X') { hex[2..] } else { hex };
+    if s.len == 0 || s.len > 16 { return 0, false; }
+    var acc: u64 = 0;
+    for c in s {
+        let v = ascii::hex_value(c);
+        if v < 0 { return 0, false; }
+        acc = (acc << 4) | (v as! u64);
+    }
+    return acc, true;
+}

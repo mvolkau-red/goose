@@ -670,6 +670,7 @@ fn main() {
         var i: i64 = 2;
         while i < av.len {
             let a = av[i];
+            if a == "--stdio" { i += 1; continue; }
             if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
             reject_unknown_flag(verb, a);
             i += 1;

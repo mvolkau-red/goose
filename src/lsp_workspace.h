@@ -393,8 +393,14 @@ struct Workspace {
         SourceProvider sources = [&](const string &path) -> const string * {
             auto key = PathKey(path);
             searched.insert(key);
-            auto it = open.find(key);
-            return it == open.end() ? nullptr : &it->second.text;
+            if (auto it = open.find(key); it != open.end()) return &it->second.text;
+            for (auto &sd : stdlibdirs) {
+                auto sk = PathKey(sd);
+                if (!sk.empty() && key.rfind(sk, 0) == 0 &&
+                    (key.size() == sk.size() || key[sk.size()] == '/' || key[sk.size()] == '\\'))
+                    return nullptr; // Let ParseProgram use zero-copy pre-lexed StdlibFileCache!
+            }
+            return TextOf(path);
         };
         auto complete = false;   // Every import was found, and every file parsed.
         try {

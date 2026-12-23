@@ -1518,6 +1518,7 @@ R"(usage: goose <command> file.goose [options]
 Commands:
   run        Compile a program and run it in this process, which goose
              file.goose does too.
+  init       Scaffold a new Goose project (`main.goose`, `test/main_test.goose`, `build.goose`).
   build      Build an executable or shared library with a C compiler.
   bench      Build (`--release --cpu=native`, CAS-cached) and run benchmarks.
   do         Run a project task defined in `build.goose` (`goose do <task>`).
@@ -1529,10 +1530,12 @@ Commands:
   sim        Run a deterministic simulation (`stdlib/sim.goose`) and optional
              TLA+ trace verification.
   tla        Run TLA+ verification, PR audit, trace/config shrinking, mutation,
-             query, and trace-validation workflows (`packages/gfork_tla/`).
-  query      Run read-only compiler queries (`validity`, `effects`, `unslop`, `cache`, `--format=text|json|sarif`).
+             query, studio/DAP/LSP, and trace-validation workflows (`packages/gfork_tla/`).
+  store      Manage universal BLAKE3 content-addressed CAS (`.gfork/store.v1`).
+  bindgen    Generate typed polyglot FFI bindings across 12 languages from `--shared` exports.
+  query      Run read-only compiler queries (`validity`, `effects`, `unslop`, `tables`, `cache`).
   fix        Apply proven lossless fixes (default) or run a Stage 1 `--codemod` script.
-  explain    Print offline explanation and before/after examples for diagnostic codes (`G0001`..`G0025`).
+  explain    Print offline explanation and before/after examples for diagnostic codes (`G0001`..`G0027`).
   fetch      Fetch the packages a program declares.
   format     Rewrite Goose files in the standard layout.
   toolchain  Report the C compiler, cmake and git found, and GOOSE_HOME.
@@ -1618,6 +1621,14 @@ Verbs:
   diff-tlc  Exact distinct-state parity vs Java TLC (TLA2TOOLS_JAR / --jar)
   graph     Export state graph (--format=dot|mermaid)
   lift      Lift eligible safety spec to native Goose @spec::model (-o out.goose)
+  imdp      Interval-MDP certified probability bounds over TLA+ `@prob_range` specs
+  infer-types  Infer HM+Row/Snowcat `@type:` & `TypeOK` domains (--emit-typeok, --emit-apalache-types)
+  repl      Interactive persistent TLA+ state explorer (<1 ms/step)
+  dap       Debug Adapter Protocol server over stdio (O(1) `stepBack`)
+  studio    Zero-dep local HTML/SSE interactive trace & swimlane explorer
+  lsp       TLA+ Language Server Protocol server (--stdio)
+  gen-tests Generate 7-language model-based tests from BFS action cover
+  gpu-arena Resident GPU VRAM epoch-reset arena daemon (--bucket-bits, --frontier-cap)
 
 Common options:
   --deep                Enable parallel native subprocess AST mutation testing (audit).
@@ -1628,14 +1639,34 @@ Common options:
   --fail-on MODE        Audit exit gate: error, warn, or regression.
   --timeout SEC         Per-invocation timeout in seconds.
 )";
+    if (topic == "init") return
+R"(usage: goose init [dir] [--name NAME] [--force]
+
+Scaffolds a minimal Goose project (`main.goose`, `test/main_test.goose`,
+`build.goose`) in `dir` (default `.`) without overwriting existing files unless
+`--force` is given.
+)";
+    if (topic == "store") return
+R"(usage: goose store <init|put|get|ls|gc|status|verify> [options]
+
+Manages the project's universal BLAKE3-256 content-addressed store (`.gfork/store.v1`).
+Run `goose store --help` or `goose store <verb> --help` for verb-specific flags.
+)";
+    if (topic == "bindgen") return
+R"(usage: goose bindgen <file.goose> --lang <c|cpp|rust|zig|csharp|python|ts|go|java|swift|kotlin|dart|all> [-o dir]
+
+Generates memory-safe, `distinct`-checked polyglot FFI bindings from `export fn`
+signatures using Stage 1 reflection tables (`tools/bindgen.goose`).
+)";
     if (topic == "explain") return
-R"(usage: goose explain [CODE|--list] [--format=text|json]
+R"(usage: goose explain [CODE|--list] [--format=text|json] [--json]
 
 Prints offline documentation, cause, and before/after fix examples for a Goose
-diagnostic code (e.g. G0001..G0025), or lists all known diagnostic codes.
+diagnostic code (e.g. G0001..G0027 or short form G1..G27), or lists all codes.
 
 Options:
   --list, -l           List every diagnostic code and its fix class (`proven`/`compiles`).
+  --json               Shorthand for `--format=json`.
   --format=text|json   Output format (default text, or GOOSE_FORMAT env).
 )";
     if (topic == "test") return cat(
@@ -2135,7 +2166,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #endif
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "build", "asm", "bench", "check", "doc", "test", "do", "dev", "sim", "tla", "store", "bindgen", "query", "fix", "explain", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "init", "build", "asm", "bench", "check", "doc", "test", "do", "dev", "sim", "tla", "store", "bindgen", "query", "fix", "explain", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // Stage 36B: Smart Zero-Ceremony CLI Defaults helpers (fail-closed on ambiguity).
@@ -2420,7 +2451,7 @@ static vector<string> HelpOptions(const string &topic) {
         for (size_t p = 0; p < head.size();) {
             auto comma = head.find(", ", p);
             auto spelling = head.substr(p, comma == string_view::npos ? string_view::npos : comma - p);
-            auto word = string(spelling.substr(0, spelling.find(' ')));
+            auto word = string(spelling.substr(0, spelling.find_first_of(" =[")));
             if (word != "--" && word.size() > 1 && find(opts.begin(), opts.end(), word) == opts.end())
                 opts.push_back(word);
             if (comma == string_view::npos) break;
@@ -2576,7 +2607,8 @@ static string CompletionScript(const string &shell) {
                   "            if ($verb) { $files } else { ", list(verbs), " + $files }\n"
                   "        }\n"
                   "    $candidates | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n"
-                  "        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n"
+                  "        $t = if ($_ -match '\\s') { \"'$_'\" } else { $_ }\n"
+                  "        [System.Management.Automation.CompletionResult]::new($t, $_, 'ParameterValue', $_)\n"
                   "    }\n"
                   "}\n");
     }
@@ -3795,9 +3827,29 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
         else if (a.size() > 0 && a[0] != '-' && file.empty()) { file = ResolveGooseStem(a); }
         else { fwd.push_back(a); }
     }
+    if (file.empty()) {
+        std::error_code bec;
+        vector<string> bfiles;
+        for (const char *bdir : { "bench", "benches" }) {
+            if (!filesystem::is_directory(bdir, bec) || bec) continue;
+            for (auto &ent : filesystem::directory_iterator(bdir, bec)) {
+                std::error_code fec;
+                if (ent.is_regular_file(fec) && !fec && ent.path().extension() == ".goose")
+                    bfiles.push_back(ent.path().generic_string());
+            }
+        }
+        sort(bfiles.begin(), bfiles.end());
+        if (bfiles.size() == 1) {
+            file = bfiles[0];
+        } else if (FileExists("build.goose")) {
+            vector<string> dcmd = { exe, "do", "bench" };
+            for (auto &f : fwd) dcmd.push_back(f);
+            return RunPassthrough(dcmd);
+        }
+    }
     if (file.empty() || !FileExists(file)) {
         fprintf(stderr, "usage: goose bench <file.goose> [--filter NAME] [--changed-only] [--alloc] [--deterministic] [--gpu] [--mca] [--save-baseline F] [--baseline F] [--max-regress PCT]\n");
-        return 1;
+        return 2;
     }
     if (use_mca) {
         if (filter.empty()) {
@@ -3954,8 +4006,14 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
     }
     vector<string> rcmd;
     if (use_callgrind) {
+        string vg = FindOnPath("valgrind");
+        if (vg.empty()) {
+            fprintf(stderr, "error: goose bench --callgrind requires `valgrind` on PATH\n");
+            if (!tmpdir.empty()) filesystem::remove_all(filesystem::path(tmpdir), ec);
+            return 2;
+        }
         string cg_out = cat(PathStem(file), ".callgrind.out");
-        rcmd = { "valgrind", "--tool=callgrind", "--cache-sim=yes", cat("--callgrind-out-file=", cg_out), bin };
+        rcmd = { vg, "--tool=callgrind", "--cache-sim=yes", cat("--callgrind-out-file=", cg_out), bin };
         fprintf(stderr, "note: writing callgrind profile to %s\n", cg_out.c_str());
     } else {
         rcmd = { bin };
@@ -4371,6 +4429,7 @@ int Main(int argc, char **argv) {
         return 0;
     }
     auto exe = ExePath(argv[0]);
+    if (!getenv("GOOSE_BIN") || !*getenv("GOOSE_BIN")) SetEnvVar("GOOSE_BIN", exe);
     // The verb forms, `goose run|build|check|doc|fetch|format|toolchain|version|help ...`.
     // A first argument that is none of them is read as an option or a file,
     // as it always was, so `goose foo.goose` is `goose run foo.goose`.
@@ -4441,6 +4500,7 @@ int Main(int argc, char **argv) {
         printf("goose %s (runtime %s)\n", CompilerVersion(), RuntimeVersion().c_str());
         return 0;
     }
+    if (verb == "init") return RunGooseTool(exe, "tools/init.goose", "init", argc, argv, firstarg);
     if (verb == "dev") return RunDev(exe, argc, argv, firstarg);
     if (verb == "asm") return RunAsm(exe, argc, argv, firstarg);
     if (verb == "bench") return RunBench(exe, argc, argv, firstarg);
@@ -4974,20 +5034,36 @@ int Main(int argc, char **argv) {
             if (sv.empty() || !ep || *ep || v < -1 || v > INT_MAX) { fprintf(stderr, "--opt-limit takes an integer >= -1\n"); return 1; }
             opt_limit = (int)v;
         }
-        else if (arg == "-o" && i + 1 < argc) outname = argv[++i];
-        else if (arg == "--header" && i + 1 < argc) headername = argv[++i];
+        else if (arg == "-o" || arg == "--header" || arg == "--include" || arg == "--stdlib" ||
+                 arg == "--cc" || arg == "--target" || arg == "--color" || arg == "-D") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "option %s requires a value\n", arg.c_str());
+                return 2;
+            }
+            string val = argv[++i];
+            if (arg == "-o") outname = val;
+            else if (arg == "--header") headername = val;
+            else if (arg == "--include") includenames.push_back(val);
+            else if (arg == "--stdlib") stdlibdir = val;
+            else if (arg == "--cc") ccrequest = val;
+            else if (arg == "--target") targettriple = val;
+            else if (arg == "-D") cdefines.push_back(val);
+            else if (arg == "--color") {
+                if (val != "auto" && val != "always" && val != "never") {
+                    fprintf(stderr, "--color takes auto, always or never, not %s\n", val.c_str());
+                    return 2;
+                }
+                stderrcolor = val == "always" ? StderrColor(true) : val == "auto" && StderrColor(false);
+            }
+        }
         else if (arg == "--depfile") {
             if (!depfile.empty() || i + 1 == argc || !*argv[i + 1] || *argv[i + 1] == '-') {
                 fprintf(stderr, "--depfile takes one output path, once\n");
-                return 1;
+                return 2;
             }
             depfile = argv[++i];
         }
-        else if (arg == "--include" && i + 1 < argc) includenames.push_back(argv[++i]);
-        else if (arg == "--stdlib" && i + 1 < argc) stdlibdir = argv[++i];
-        else if (arg == "--cc" && i + 1 < argc) ccrequest = argv[++i];
-        else if (arg == "--target" && i + 1 < argc) targettriple = argv[++i];
-        else if (arg == "--json") json = true;
+        else if (arg == "--json") { json = true; verdict_format = "json"; }
         else if (arg == "--refresh") refresh = true;
         else if (arg == "--debug" || arg == "-g" || arg == "--debug-info") {
             if (arg != "--debug") debuginfo = true;
@@ -4995,25 +5071,29 @@ int Main(int argc, char **argv) {
         }
         else if (arg == "-v") verbose = true;
         else if (arg == "--stats") stats = true;
-        else if (arg == "--color" && i + 1 < argc) {
-            string when = argv[++i];
-            if (when != "auto" && when != "always" && when != "never") {
-                fprintf(stderr, "--color takes auto, always or never, not %s\n", when.c_str());
-                return 1;
-            }
-            stderrcolor = when == "always" ? StderrColor(true) : when == "auto" && StderrColor(false);
-        }
         else if (arg == "--dry-run") dryrun = true;
         else if (arg == "--update") package_update = true;
         else if (arg == "--offline") package_nofetch = true;
         else if (arg == "--dump-docs") dumpdocs = true;
         // A -D lands in the generated C itself rather than on some backend's
         // command line, so a JIT run and a compiled one see the same source.
-        else if (arg == "-D" && i + 1 < argc) cdefines.push_back(argv[++i]);
         else if (arg.rfind("-D", 0) == 0 && arg.size() > 2) cdefines.push_back(arg.substr(2));
         else if (!arg.empty() && arg[0] == '-') {
-            fprintf(stderr, "unknown option: %s (goose --help lists them)\n", arg.c_str());
-            return 1;
+            string near;
+            int best = 3;
+            bool exact_known = false;
+            for (auto &opt : HelpOptions(verb.empty() ? "run" : verb)) {
+                int d = EditDistance(arg, opt);
+                if (d == 0) { exact_known = true; break; }
+                if (d > 0 && d < best) { best = d; near = opt; }
+            }
+            if (exact_known) {
+                fprintf(stderr, "option %s requires a value\n", arg.c_str());
+                return 2;
+            }
+            fprintf(stderr, "unknown option: %s%s (goose --help lists them)\n", arg.c_str(),
+                    near.empty() ? "" : cat(": did you mean ", near, "?").c_str());
+            return 2;
         }
         else files.push_back(arg);
     }
@@ -5138,6 +5218,7 @@ int Main(int argc, char **argv) {
         for (auto &f : files) f = ResolveGooseStem(f);
     }
     auto run_tests_parallel = [&](const vector<string> &tfiles) -> int {
+        auto t_start = chrono::steady_clock::now();
         unsigned hw = thread::hardware_concurrency();
         size_t nworkers = min<size_t>(tfiles.size(), min<size_t>(hw ? (size_t)hw : 1u, 8u));
         vector<ProcessResult> results(tfiles.size());
@@ -5156,7 +5237,12 @@ int Main(int argc, char **argv) {
                     if (debuginfo) tcmd.push_back("-g");
                     if (noscriptcache) tcmd.push_back("--no-cache");
                     if (stats) tcmd.push_back("--stats");
-                    if (contracts_require_proved) tcmd.push_back("--contracts-require-proved");
+                    if (contracts_require_proved) tcmd.push_back("--contracts=prove");
+                    if (contracts_off) tcmd.push_back("--contracts=off");
+                    if (z3_rlimit != 2000000) { tcmd.push_back("--z3-rlimit"); tcmd.push_back(cat(z3_rlimit)); }
+                    if (z3_quake > 0) { tcmd.push_back("--z3-quake"); tcmd.push_back(cat(z3_quake)); }
+                    if (package_nofetch) tcmd.push_back("--offline");
+                    if (allow_todo) tcmd.push_back("--allow-todo");
                     if (z3bounds == 1) tcmd.push_back("--z3-bounds");
                     else if (z3bounds == 2) tcmd.push_back("--z3-bounds=hot");
                     if (optlevel >= 0) tcmd.push_back(cat("-O", optlevel));
@@ -5187,6 +5273,7 @@ int Main(int argc, char **argv) {
             });
         }
         for (auto &th : pool) th.join();
+        double wall_s = chrono::duration<double>(chrono::steady_clock::now() - t_start).count();
         int failed = 0;
         for (size_t i = 0; i < tfiles.size(); i++) {
             if (!results[i].output.empty()) {
@@ -5197,6 +5284,9 @@ int Main(int argc, char **argv) {
             }
             if (!results[i].started || results[i].code != 0) failed++;
         }
+        int passed = (int)tfiles.size() - failed;
+        fprintf(failed ? stderr : stdout, "goose test: %d passed, %d failed (%zu files, %.2fs)\n",
+                passed, failed, tfiles.size(), wall_s);
         fflush(stdout);
         fflush(stderr);
         return failed ? 1 : 0;

@@ -337,8 +337,15 @@ fn write_array<F>(w: Writer&) { json_detail::write_container(w, false, F); }
 fn write_null(w: Writer&) { json_detail::begin_value(w); w.out.append("null"); }
 fn write_bool(w: Writer&, b: bool) { json_detail::begin_value(w); format_bool(w.out, b); }
 fn write_int(w: Writer&, v: i64) { json_detail::begin_value(w); format_int(w.out, v); }
+fn write_u64(w: Writer&, v: u64) { json_detail::begin_value(w); format_uint(w.out, v); }
 fn write_number(w: Writer&, v: f64) { json_detail::begin_value(w); format_number(w.out, v); }
 fn write_string(w: Writer&, s: const u8[:]) { json_detail::begin_value(w); format_string(w.out, s); }
+fn write_raw(w: Writer&, raw_json: const u8[:]) { json_detail::begin_value(w); w.out.append(raw_json); }
+fn write_field(w: Writer&, key: const u8[:], v: const u8[:]) { write_key(w, key); write_string(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: i64) { write_key(w, key); write_int(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: u64) { write_key(w, key); write_u64(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: f64) { write_key(w, key); write_number(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: bool) { write_key(w, key); write_bool(w, v); }
 
 // --- scanning -------------------------------------------------------------------
 

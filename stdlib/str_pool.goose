@@ -19,6 +19,8 @@ root struct StrPool {
 pure fn sp_h2(h: u64) -> u8 { (h >> 57) as! u8 }
 pure fn sp_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
 pure fn len(p: const StrPool&) -> i64 { p.spans.len }
+pure fn is_empty(p: const StrPool&) -> bool { p.spans.len == 0 }
+fn contains(p: const StrPool&, s: const u8[:]) -> bool { find(p, s) >= 0 }
 
 pure fn get(p: const StrPool&, id: i64) -> const u8[:] {
     let o = p.spans.off[id] as i64;
@@ -111,5 +113,21 @@ fn intern(p: StrPool&, s: const u8[:]) -> i64 {
         }
         step += 1;
         g = (g + step) & gmask;
+    }
+}
+
+fn clear(p: StrPool&) {
+    for i in 0..p.meta.len { p.meta.tag[i] = SP_EMPTY; }
+    p.spans.clear();
+    p.bytes.clear();
+    p.growth_left = if p.meta.len > 0 { sp_max_load(p.meta.len) } else { 0 };
+}
+
+fn reserve(p: StrPool&, n: i64) {
+    if n <= 0 { return; }
+    if n > 0x0fffffffffffffff { abort("str_pool::reserve: size overflow"); }
+    let need = max(next_pow2((n * 8 + 6) / 7), 16);
+    if need > p.meta.len || p.spans.len + p.growth_left < n {
+        sp_rehash(p, max(need, p.meta.len));
     }
 }

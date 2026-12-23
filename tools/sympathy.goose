@@ -327,7 +327,11 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--format=json" { as_json = true; i += 1; continue; }
+        if a == "--help" || a == "-h" {
+            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|--json] [--profile=<jsonl>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
+            return;
+        }
+        if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
         if a == "--format=text" { as_json = false; i += 1; continue; }
         if a == "--asm" { use_asm = true; i += 1; continue; }
         if a == "--verify-gates" { verify_gates = true; i += 1; continue; }

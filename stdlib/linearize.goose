@@ -29,7 +29,7 @@ struct OpEvent<Op, Res> {
     indeterminate: bool = false,
 }
 
-root struct History<Op, Res> {
+struct History<Op, Res> {
     events: OpEvent<Op, Res>[>..] = [],
 }
 

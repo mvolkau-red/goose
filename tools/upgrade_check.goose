@@ -1267,18 +1267,6 @@ fn emit_upgrade_mermaid(bfs: const sm::MixedVerBfsResult&, replicas: i64, out: u
     trace_ir::emit_mermaid_seq(tlog, out);
 }
 
-fn resolve_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-    } else {
-        if file_exists("/home/dadhi/goose_wsl_mod/goose") { out.append("/home/dadhi/goose_wsl_mod/goose"); return; }
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-    }
-    out.append("goose");
-}
-
 // Conservative check: returns false if `fpath` may depend on external local modules or `#import_file` assets
 // not captured by hashing `fpath` alone (fail-closed soundness for `upg_mig1` CAS!).
 fn is_self_contained_z3_file(fpath: const u8[:]) -> bool {
@@ -1627,19 +1615,19 @@ fn main() {
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" { print_usage(); return; }
-        if a == "--selftest" { cfg.selftest = true; i += 1; continue; }
+        if a == "--selftest" || a == "--self-test" { cfg.selftest = true; i += 1; continue; }
         if a == "--verify-z3" { cfg.verify_z3 = true; i += 1; continue; }
-        if a == "--format=json" { cfg.format_json = true; i += 1; continue; }
+        if a == "--json" || a == "--format=json" { cfg.format_json = true; i += 1; continue; }
         if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
-            print("goose upgrade-check: unknown or incomplete flag: ", a, "\n");
+            eprint("goose upgrade-check: unknown or incomplete flag: ", a);
             exit(2);
         }
         let v = av[i + 1];
         if a == "--format" {
             if v == "json" { cfg.format_json = true; }
             else if v == "text" { cfg.format_json = false; }
-            else { print("goose upgrade-check: invalid --format: ", v, "\n"); exit(2); }
+            else { eprint("goose upgrade-check: invalid --format: ", v); exit(2); }
             i += 2; continue;
         }
         if a == "--from" { from_ref.clear(); from_ref.append(v); i += 2; continue; }
@@ -1651,15 +1639,15 @@ fn main() {
         if a == "--out-mermaid" { out_mmd.clear(); out_mmd.append(v); i += 2; continue; }
         if a == "--replicas" {
             let n, ok = parse_int(v);
-            if !ok || (n != 3 && n != 5) { print("goose upgrade-check: --replicas must be 3 or 5\n"); exit(2); }
+            if !ok || (n != 3 && n != 5) { eprint("goose upgrade-check: --replicas must be 3 or 5"); exit(2); }
             cfg.replicas = n; i += 2; continue;
         }
         if a == "--seeds" {
             let n, ok = parse_int(v);
-            if !ok || n < 1 || n > 200 { print("goose upgrade-check: --seeds must be 1..200\n"); exit(2); }
+            if !ok || n < 1 || n > 200 { eprint("goose upgrade-check: --seeds must be 1..200"); exit(2); }
             cfg.seeds = n; i += 2; continue;
         }
-        print("goose upgrade-check: unknown flag: ", a, "\n");
+        eprint("goose upgrade-check: unknown flag: ", a);
         exit(2);
     }
 

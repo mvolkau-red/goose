@@ -973,6 +973,11 @@ fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..
     return true;
 }
 
+fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&) -> bool {
+    var etag_ig: u8[>..] = [];
+    return ::obj_get(c, key, out, etag_ig);
+}
+
 fn ::obj_get_range(c: s3::S3Client&, key: const u8[:], off: i64, len: i64, out: u8[>..]&) -> bool {
     out.clear();
     if off < 0 || len <= 0 || off > 0x7FFFFFFFFFFFFFFF - len { return false; }

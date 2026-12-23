@@ -22,7 +22,7 @@ fn sd_h2(h: u64) -> u8 { (h >> 57) as! u8 }
 fn sd_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
 
 // Returns the meta slot holding `key`, or -1 if absent.
-fn sd_find_slot<V>(d: string_dictionary<V>&, key: const u8[:], h: u64) -> i64 {
+fn sd_find_slot<V>(d: const string_dictionary<V>&, key: const u8[:], h: u64) -> i64 {
     if d.entries.len == 0 || d.meta.len == 0 { return -1; }
     let h2 = sd_h2(h);
     let gmask = (d.meta.len >> 4) - 1;
@@ -71,7 +71,7 @@ fn sd_find_insert<V>(d: string_dictionary<V>&, key: const u8[:], h: u64) -> i64 
     }
 }
 
-fn sd_probe<V>(d: string_dictionary<V>&, key: const u8[:]) -> i64 {
+fn sd_probe<V>(d: const string_dictionary<V>&, key: const u8[:]) -> i64 {
     let slot = sd_find_slot(d, key, hash(key));
     if slot < 0 { return -1; }
     return d.meta.idx[slot] as i64;
@@ -123,15 +123,16 @@ fn sd_add<V>(d: string_dictionary<V>&, slot: i64, h: u64, key: const u8[:], val:
     d.bytes.append(key);
 }
 
-fn len<V>(d: string_dictionary<V>&) -> i64 { d.entries.len }
+pure fn len<V>(d: const string_dictionary<V>&) -> i64 { d.entries.len }
+pure fn is_empty<V>(d: const string_dictionary<V>&) -> bool { d.entries.len == 0 }
 
-fn get<V>(d: string_dictionary<V>&, key: const u8[:]) -> V? {
+fn get<V>(d: const string_dictionary<V>&, key: const u8[:]) -> V? {
     let e = sd_probe(d, key);
     if e < 0 { return null; }
     return d.entries[e].val;
 }
 
-fn contains<V>(d: string_dictionary<V>&, key: const u8[:]) -> bool { sd_probe(d, key) >= 0 }
+fn contains<V>(d: const string_dictionary<V>&, key: const u8[:]) -> bool { sd_probe(d, key) >= 0 }
 
 fn insert<V>(d: string_dictionary<V>&, key: const u8[:], val: V) -> bool {
     sd_room(d);
@@ -152,6 +153,22 @@ fn get_or_insert<V>(d: string_dictionary<V>&, key: const u8[:], v0: V) -> V& {
     let slot = sd_find_insert(d, key, h);
     if (d.meta.tag[slot] & 128) != 0 { sd_add(d, slot, h, key, v0); }
     return d.entries[d.meta.idx[slot] as i64].val;
+}
+
+fn with_entry<V, F>(d: string_dictionary<V>&, key: const u8[:], v0: V) {
+    sd_room(d);
+    let h = hash(key);
+    let slot = sd_find_insert(d, key, h);
+    let inserted = (d.meta.tag[slot] & 128) != 0;
+    if inserted { sd_add(d, slot, h, key, v0); }
+    F(&d.entries[d.meta.idx[slot] as i64].val, inserted);
+}
+
+fn with_existing<V, F>(d: string_dictionary<V>&, key: const u8[:]) -> bool {
+    let e = sd_probe(d, key);
+    if e < 0 { return false; }
+    F(&d.entries[e].val);
+    return true;
 }
 
 fn update<V, F>(d: string_dictionary<V>&, key: const u8[:], v0: V) {

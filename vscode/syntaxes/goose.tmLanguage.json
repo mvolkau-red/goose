@@ -108,7 +108,7 @@
     ] },
     "strings": { "patterns": [
       { "name": "string.quoted.triple.goose", "begin": "\"\"\"", "end": "\"\"\"" },
-      { "name": "string.quoted.double.goose", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#escapes" }] },
+      { "name": "string.quoted.double.goose", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#escapes" }, { "include": "#tagged-interpolation" }] },
       { "name": "string.quoted.single.goose", "begin": "'", "end": "'|$", "patterns": [{ "include": "#escapes" }] }
     ] },
     "escapes": { "patterns": [

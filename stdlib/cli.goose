@@ -25,6 +25,27 @@ fn set_field(dst: i32&, val: const u8[:]) -> bool {
     return true;
 }
 
+fn set_field(dst: u64&, val: const u8[:]) -> bool {
+    let v, ok = parse_uint(val);
+    if !ok { return false; }
+    dst = v;
+    return true;
+}
+
+fn set_field(dst: u32&, val: const u8[:]) -> bool {
+    let v, ok = parse_uint(val);
+    if !ok || v > 4294967295 { return false; }
+    dst = v as! u32;
+    return true;
+}
+
+fn set_field(dst: f64&, val: const u8[:]) -> bool {
+    let v, ok = parse_flt(val);
+    if !ok { return false; }
+    dst = v;
+    return true;
+}
+
 fn set_field(dst: u8[>..]&, val: const u8[:]) -> bool {
     dst.clear();
     dst.append(val);
@@ -136,6 +157,7 @@ fn parse_into<T>(cfg: T&, args: (const u8[:])[:]) -> u8[>..] {
     var i:   i64     = 0;
     while i < args.len {
         let a = args[i];
+        if a == "--" { break; }
         // Stage 32D zero-alloc `StrPat` flag dispatch (no scratch `u8[>..]` copies!).
         var res = FlagRes.Miss;
         var is_flag = false;

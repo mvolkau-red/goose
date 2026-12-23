@@ -81,7 +81,7 @@ soa struct ReqHeader {
     val_len:  u16,
 }
 
-root struct Req {
+struct Req {
     method_off:  i64            = 0, method_len: i64 = 0,
     target_off:  i64            = 0, target_len: i64 = 0,
     path_off:    i64            = 0, path_len: i64 = 0,

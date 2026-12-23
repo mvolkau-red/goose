@@ -310,6 +310,8 @@ struct SimClock {
 pure fn system_clock() -> SystemClock { SystemClock { _tag: 0 } }
 fn clock_mono(c: const SystemClock&) -> MonoNs { MonoNs { ns: clock_ns() } }
 fn clock_wall(c: const SystemClock&) -> WallSec { WallSec { sec: div_euclid(time_ns(), NS_PER_SEC) } }
+fn mono_now() -> MonoNs { MonoNs { ns: clock_ns() } }
+fn wall_now() -> WallSec { WallSec { sec: div_euclid(time_ns(), NS_PER_SEC) } }
 
 pure fn sim_clock_init(mono_ns: i64 = 0, wall_sec: i64 = 1700000000) -> SimClock {
     SimClock { mono_ns: mono_ns, wall_sec: wall_sec, wall_rem_ms: 0, wall_skew_sec: 0 }

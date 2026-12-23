@@ -16,6 +16,8 @@ root struct set<K> {
 pure fn set_h2(h: u64) -> u8 { (h >> 57) as! u8 }
 pure fn set_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
 pure fn len<K>(s: const set<K>&) -> i64 { s.keys.len }
+pure fn is_empty<K>(s: const set<K>&) -> bool { s.keys.len == 0 }
+fn add<K>(s: set<K>&, key: K) -> bool { insert(s, key) }
 
 fn set_rehash<K>(s: set<K>&, cap: i64) {
     s.meta.clear();

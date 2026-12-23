@@ -992,11 +992,11 @@ fn run_selftest() -> bool {
 }
 
 fn print_usage() {
-    print("Usage: goose run tools/replay.goose -- [--selftest] [--branch <src>] [--replay-branch <dst> --signer-key <64B>]\n",
+    print("Usage: goose run tools/replay.goose -- [--selftest|--self-test] [--branch <src>] [--replay-branch <dst> --signer-key <64B>]\n",
           "  [--signer-pub <32B>] [--aead-key-hex <64hex> --tenant-id <N> --epoch <N>] [--lsn <start..end>]\n",
-          "  [--s3-endpoint <url> --bucket <bkt> [--allow-local] [--access-key AK] [--secret-key SK]] [--wal <file>]\n",
-          "  [--target <app.goose>] [--out-scenario <file.goose>] [--out-mermaid <file.mmd>]\n",
-          "  [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json]\n");
+          "  [--s3-endpoint <url> --bucket <bkt> [--region <r>] [--salt <s|GFORK_REPLAY_SALT>] [--allow-local] [--access-key AK] [--secret-key SK]]\n",
+          "  [--wal <file>] [--target <app.goose>] [--out-scenario <file.goose>] [--out-mermaid <file.mmd>] [--out-trace <file.jsonl>]\n",
+          "  [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json|--json]\n");
 }
 
 fn main() {
@@ -1033,19 +1033,19 @@ fn main() {
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" { print_usage(); return; }
-        if a == "--selftest" { cfg.selftest = true; i += 1; continue; }
+        if a == "--selftest" || a == "--self-test" { cfg.selftest = true; i += 1; continue; }
         if a == "--allow-local" { cfg.allow_local = true; i += 1; continue; }
-        if a == "--format=json" { cfg.format_json = true; i += 1; continue; }
+        if a == "--json" || a == "--format=json" { cfg.format_json = true; i += 1; continue; }
         if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
-            print("goose replay: unknown or incomplete flag: ", a, "\n");
+            eprint("goose replay: unknown or incomplete flag: ", a);
             exit(2);
         }
         let v = av[i + 1];
         if a == "--format" {
             if v == "json" { cfg.format_json = true; }
             else if v == "text" { cfg.format_json = false; }
-            else { print("goose replay: invalid --format: ", v, "\n"); exit(2); }
+            else { eprint("goose replay: invalid --format: ", v); exit(2); }
             i += 2; continue;
         }
         if a == "--branch" { branch.clear(); branch.append(v); i += 2; continue; }

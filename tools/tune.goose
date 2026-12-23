@@ -308,11 +308,15 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--self-test" { self_test = true; i += 1; continue; }
+        if a == "--help" || a == "-h" {
+            print("usage: goose run tools/tune.goose -- (--self-test | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
+            return;
+        }
+        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
         if a == "--demo" { demo = true; i += 1; continue; }
         if a == "--mode=rewrite" { mode_rewrite = true; i += 1; continue; }
         if a == "--mode=knobs" { mode_rewrite = false; i += 1; continue; }
-        if a == "--format=json" { as_json = true; i += 1; continue; }
+        if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
         if a == "--format=text" { as_json = false; i += 1; continue; }
         if starts_with(a, "--target=") { target.clear(); target.append(a[9..]); i += 1; continue; }
         if starts_with(a, "--fn=") { fn_sym.clear(); fn_sym.append(a[5..]); i += 1; continue; }

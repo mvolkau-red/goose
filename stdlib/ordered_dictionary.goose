@@ -32,7 +32,7 @@ fn od_h2(h: u64) -> u8 { (h >> 57) as! u8 }
 fn od_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
 
 // Returns the meta slot holding the entry with hash `h` whose key `F` accepts, or -1.
-fn od_find_slot<K, V, F>(d: ordered_dictionary<K, V>&, h: u64) -> i64 {
+fn od_find_slot<K, V, F>(d: const ordered_dictionary<K, V>&, h: u64) -> i64 {
     if d.entries.len == 0 || d.meta.len == 0 { return -1; }
     let h2 = od_h2(h);
     let gmask = (d.meta.len >> 4) - 1;
@@ -77,7 +77,7 @@ fn od_find_insert<K, V, F>(d: ordered_dictionary<K, V>&, h: u64) -> i64 {
     }
 }
 
-fn od_probe<K, V>(d: ordered_dictionary<K, V>&, key: K) -> i64 {
+fn od_probe<K, V>(d: const ordered_dictionary<K, V>&, key: K) -> i64 {
     let slot = od_find_slot(d, key.hash()) { k => k == key };
     if slot < 0 { return -1; }
     return d.meta.idx[slot] as i64;
@@ -127,15 +127,16 @@ fn od_add<K, V>(d: ordered_dictionary<K, V>&, slot: i64, h: u64, key: K, val: V)
     d.entries.push(od_entry<K, V> { key, val });
 }
 
-fn len<K, V>(d: ordered_dictionary<K, V>&) -> i64 { d.entries.len }
+pure fn len<K, V>(d: const ordered_dictionary<K, V>&) -> i64 { d.entries.len }
+pure fn is_empty<K, V>(d: const ordered_dictionary<K, V>&) -> bool { d.entries.len == 0 }
 
-fn get<K, V>(d: ordered_dictionary<K, V>&, key: K) -> V? {
+fn get<K, V>(d: const ordered_dictionary<K, V>&, key: K) -> V? {
     let e = od_probe(d, key);
     if e < 0 { return null; }
     return d.entries[e].val;
 }
 
-fn contains<K, V>(d: ordered_dictionary<K, V>&, key: K) -> bool { od_probe(d, key) >= 0 }
+fn contains<K, V>(d: const ordered_dictionary<K, V>&, key: K) -> bool { od_probe(d, key) >= 0 }
 
 fn insert<K, V>(d: ordered_dictionary<K, V>&, key: K, val: V) -> bool {
     od_room(d);

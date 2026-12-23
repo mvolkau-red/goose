@@ -84,6 +84,12 @@ fn abs(out: u8[>..]&, path: const u8[:]) -> bool {
     return true;
 }
 
+fn abs(path: const u8[:]) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = abs(out, path);
+    return out, ok;
+}
+
 // Creates a directory and any missing parent directories.
 fn make_dirs(path: const u8[:]) -> bool {
     if path.len == 0 { return false; }
@@ -124,6 +130,12 @@ fn make_temp_dir(prefix: const u8[:], out: u8[>..]&) -> bool {
         }
     }
     return false;
+}
+
+fn make_temp_dir(prefix: const u8[:]) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = make_temp_dir(prefix, out);
+    return out, ok;
 }
 
 fn copy_file(src: const u8[:], dst: const u8[:]) -> bool {
@@ -232,6 +244,12 @@ fn walk_dir(root: const u8[:], out: u8[>..]&) -> bool {
     return true;
 }
 
+fn walk_dir(root: const u8[:]) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = walk_dir(root, out);
+    return out, ok;
+}
+
 // Simple wildcard matcher supporting `*` and `?` on bytes.
 pure fn glob_match(pat: const u8[:], text: const u8[:]) -> bool {
     var pi:     i64 = 0;
@@ -269,6 +287,12 @@ fn glob(root: const u8[:], pattern: const u8[:], out: u8[>..]&) -> bool {
         }
     };
     return true;
+}
+
+fn glob(root: const u8[:], pattern: const u8[:]) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = glob(root, pattern, out);
+    return out, ok;
 }
 
 // Yields every file path under `root` whose basename matches `pattern`.

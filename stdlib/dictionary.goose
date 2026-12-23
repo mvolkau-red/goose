@@ -48,6 +48,8 @@ struct empty {}
 
 fn dict_h2(h: u64) -> u8 { (h >> 57) as! u8 }
 fn dict_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
+pure fn len<K, V>(d: const dictionary<K, V>&) -> i64 { d.count }
+pure fn is_empty<K, V>(d: const dictionary<K, V>&) -> bool { d.count == 0 }
 
 // The slot holding `key`, or -1 if absent.
 fn dict_probe<K, V>(d: const dictionary<K, V>&, key: K) -> i64 {

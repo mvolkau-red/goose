@@ -1696,6 +1696,11 @@ fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out:
     return true;
 }
 
+fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&) -> bool {
+    var etag_ig: u8[>..] = [];
+    return ::obj_get(st, key, out, etag_ig);
+}
+
 fn ::obj_get_range(st: storage_sim::SimS3&, key: const u8[:], off: i64, len: i64, out: u8[>..]&) -> bool {
     out.clear();
     st.gets += 1;

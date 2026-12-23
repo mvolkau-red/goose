@@ -4,11 +4,11 @@ namespace ring_buffer;
 
 import std;
 
-root struct Ring<T> {
-    data: T[>..<] = [],
+struct Ring<T> {
     mask: i64     = 0,
     head: i64     = 0,
     tail: i64     = 0,
+    data: T[>..<] = [],
 }
 
 fn init<T>(r: Ring<T>&, min_cap: i64, fill: T) {

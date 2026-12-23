@@ -17,8 +17,8 @@ struct ExplainEntry {
 inline span<const ExplainEntry> DiagnosticCatalog() {
     static const ExplainEntry kCatalog[] = {
         { "G0001", "Missing semicolon", "proven",
-          "Statements and declarations in Goose terminate with ';'.",
-          "let x = 1\nreturn x;", "let x = 1;\nreturn x;", "docs/agents.md" },
+          "Statements on the same line must be separated by ';'.",
+          "let x = 1 let y = 2;", "let x = 1; let y = 2;", "docs/agents.md" },
         { "G0002", "Unused variable or binding", "proven",
           "A local binding or parameter is never read; prefix with '_' to acknowledge.",
           "let tmp = compute();", "let _tmp = compute();", "docs/agents.md" },
@@ -61,7 +61,7 @@ inline span<const ExplainEntry> DiagnosticCatalog() {
         { "G0014", "Contract (`requires`/`ensures`/`invariant`) not proved", "compiles",
           "Z3 found a counterexample or could not discharge a contract clause.",
           "fn inc(x: i64) -> i64 ensures result > x { return x; }",
-          "fn inc(x: i64) -> i64 requires x < i64.max ensures result > x { return x + 1; }",
+          "fn inc(x: i64) -> i64 requires x < 9223372036854775807 ensures result > x { return x + 1; }",
           "docs/gfork_verification_and_formal.md" },
         { "G0015", "GPU kernel is not `abortfree` or race-free", "compiles",
           "`#gpu::kernel` functions must have zero unproven bounds/div traps and zero data races.",
@@ -100,9 +100,16 @@ inline span<const ExplainEntry> DiagnosticCatalog() {
           "fn f(b: bool) -> i64 { if b { return 1; } }",
           "fn f(b: bool) -> i64 { if b { return 1; } return 0; }", "docs/agents.md" },
         { "G0025", "Parallel loop (`par for`) race or aliasing error", "compiles",
-          "`par for` iterations may not mutate shared state without disjoint indexing or reduction.",
-          "par for i in 0..n { total += a[i]; }",
-          "par for i in 0..n reduce(+: total) { total += a[i]; }", "docs/gfork_mechanical_sympathy.md" },
+          "`par for` iterations may not mutate shared state without disjoint indexing or `reduce var`.",
+          "var total = 0; par for i in 0..n { total += a[i]; }",
+          "reduce var total = 0; par for i in 0..n { total += a[i]; }", "docs/gfork_mechanical_sympathy.md" },
+        { "G0026", "Redundant `as` cast", "proven",
+          "The expression already implicitly converts to the target type without `as`.",
+          "let y: u64 = (x as u64); // x is u32", "let y: u64 = x;", "docs/goose_spec.md §6.2" },
+        { "G0027", "Secret taint or `--release` `todo()` hole", "compiles",
+          "`#secret` values cannot flow to formatting/I/O/branches, and `todo()` holes are forbidden in release builds.",
+          "print(secret_key);", "use constant-time comparison or fill the `todo()` hole before release",
+          "docs/gfork_verification_and_formal.md" },
     };
     return { kCatalog, sizeof(kCatalog) / sizeof(kCatalog[0]) };
 }
@@ -257,7 +264,7 @@ inline void Ast::Classify(Diagnostic &d) const {
         d.code = "G0016";
     } else if (has("unknown type")) {
         d.code = "G0017";
-    } else if (has("type mismatch") || has("cannot pass") || has("expected type")) {
+    } else if (has("type mismatch") || has("cannot pass") || has("expected type") || has("expected a value of type ")) {
         d.code = "G0018";
     } else if (has("escapes") || has("outlives") || has("dangling")) {
         d.code = "G0019";
@@ -274,6 +281,24 @@ inline void Ast::Classify(Diagnostic &d) const {
         d.code = "G0024";
     } else if (has("par for")) {
         d.code = "G0025";
+    } else if (d.warning && (has("redundant `as ") || has("redundant `as! "))) {
+        d.code = "G0026";
+        auto sv = src_for(d.where.fileidx);
+        if (!sv.empty() && d.where.line > 0 && d.where.col > 0 &&
+            d.where.endline == d.where.line && d.where.endcol > d.where.col) {
+            size_t off = DiagLineColToOffset(sv, d.where.line, d.where.col);
+            size_t lend = sv.find('\n', off);
+            if (lend == string_view::npos) lend = sv.size();
+            auto seg = sv.substr(off, lend - off);
+            if (seg.rfind("as ", 0) == 0 || seg.rfind("as! ", 0) == 0) {
+                int sc = d.where.col;
+                if (off > 0 && sv[off - 1] == ' ') sc--;
+                DiagLoc loc { d.where.fileidx, d.where.line, sc, d.where.endline, d.where.endcol };
+                d.fixes.push_back({ "proven", "remove redundant `as` cast", loc, "" });
+            }
+        }
+    } else if (has("#secret") || has("secret value") || has("todo()")) {
+        d.code = "G0027";
     }
 }
 
@@ -307,6 +332,7 @@ inline int RunExplain(const vector<string> &args, string_view fmt, FILE *out) {
     for (size_t i = 0; i < args.size(); i++) {
         auto &a = args[i];
         if (a == "--list" || a == "-l") list_all = true;
+        else if (a == "--json") fmt_s = "json";
         else if (a.rfind("--format=", 0) == 0) {
             fmt_s = a.substr(9);
             if (fmt_s != "text" && fmt_s != "json") {
@@ -355,6 +381,26 @@ inline int RunExplain(const vector<string> &args, string_view fmt, FILE *out) {
     }
     string upper = code;
     for (auto &ch : upper) if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    if (upper.size() >= 2 && upper.size() < 5 && upper[0] == 'G') {
+        bool all_d = true;
+        for (size_t j = 1; j < upper.size(); j++) if (!isdigit((unsigned char)upper[j])) all_d = false;
+        if (all_d) {
+            char buf[16];
+            snprintf(buf, sizeof buf, "G%04d", atoi(upper.c_str() + 1));
+            upper = buf;
+        }
+    }
+    auto print_indented = [&](const char *label, const char *snip) {
+        fprintf(out, "%s:\n", label);
+        const char *p = snip;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            if (!nl) { fprintf(out, "  %s\n", p); break; }
+            fprintf(out, "  %.*s\n", (int)(nl - p), p);
+            p = nl + 1;
+        }
+        fputc('\n', out);
+    };
     for (auto &e : cat_list) {
         if (upper == e.code) {
             if (fmt_s == "json") {
@@ -370,9 +416,9 @@ inline int RunExplain(const vector<string> &args, string_view fmt, FILE *out) {
                 fputs(js.c_str(), out);
             } else {
                 fprintf(out, "%s: %s [fix class: %s]\n\n", e.code, e.title, e.fix_class);
-                fprintf(out, "Cause:\n  %s\n\n", e.cause);
-                fprintf(out, "Before:\n  %s\n\n", e.bad_snippet);
-                fprintf(out, "After:\n  %s\n\n", e.good_snippet);
+                print_indented("Cause", e.cause);
+                print_indented("Before", e.bad_snippet);
+                print_indented("After", e.good_snippet);
                 fprintf(out, "Reference: %s\n", e.doc_ref);
             }
             return 0;

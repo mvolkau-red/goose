@@ -144,7 +144,6 @@ inline string FnHeader(const SFunction *sf) {
     if (sf->issimd) s += "simd ";
     if (sf->isrec) s += "recursive ";
     if (sf->iscoro) s += "coro ";
-    if (sf->ispure) s += "pure ";
     s += sf->isthread ? "thread_fn " : "fn ";
     Append(s, sf->qname, GenericsText(sf->generics), "(");
     for (size_t i = 0; i < sf->params.size(); i++) {
@@ -726,9 +725,23 @@ inline string NotChecked(const Analysis &an, const Node *n) {
                             : "Not checked: no instantiation reaches this code.";
 }
 
-// A function: its header, its documentation and its specializations.
-inline HoverText FnHover(const SFunction *sf) {
-    return { FnHeader(sf), DocText(sf->doc), SpecsText(sf, 4) };
+// A function: its header, its documentation, contracts/effects, and its specializations.
+inline HoverText FnHover(const SFunction *sf, const Analysis *an = nullptr) {
+    string doc = DocText(sf->doc);
+    string meta;
+    if (an) {
+        uint32_t emask = 0;
+        if (auto eit = an->fn_effects.find(sf); eit != an->fn_effects.end()) emask = eit->second;
+        if (emask == 0 && an->impure_fns.count(sf)) emask = EF_IMPURE;
+        bool is_pure = sf->ispure || (emask == 0 && !an->impure_fns.count(sf));
+        Append(meta, "Effects: `", FormatEffectMask(emask, is_pure), "`");
+    }
+    if (!sf->requires_.empty() || !sf->ensures_.empty()) {
+        for (auto r : sf->requires_) { string rs; r->Dump(rs, 0); Append(meta, meta.empty() ? "" : "\n", "`requires ", rs, "`"); }
+        for (auto e : sf->ensures_) { string es; e->Dump(es, 0); Append(meta, meta.empty() ? "" : "\n", "`ensures ", es, "`"); }
+    }
+    if (!meta.empty()) Append(doc, doc.empty() ? "" : "\n\n", meta);
+    return { FnHeader(sf), std::move(doc), SpecsText(sf, 4) };
 }
 
 // The functions a name could call where no check resolved it: every
@@ -810,7 +823,7 @@ inline HoverText TodoHoleHover(const Located &loc, const Occurrence &occ, const 
     string ctx_doc;
     auto enclosing = FunctionsAround(an, *loc.fi, occ.start);
     if (!enclosing.empty()) {
-        auto esf = enclosing.back();
+        auto esf = enclosing.front();
         for (auto &p : esf->params) {
             bool lin = p.type && p.type->lq;
             Append(ctx_doc, "- `", lin ? "linear " : "", p.name, " : ",
@@ -987,11 +1000,19 @@ inline HoverText HoverOf(const Located &loc, const Occurrence &occ) {
     auto &an = *loc.an;
     switch (occ.kind) {
         case Occurrence::FN:
-            h = FnHover(occ.sf);
+            h = FnHover(occ.sf, &an);
             break;
         case Occurrence::STRUCT:
             h.header = DeclDetail(occ.st);
             h.doc = DocText(occ.st->doc);
+            if (!occ.st->invariants.empty()) {
+                string invs;
+                for (auto inv : occ.st->invariants) {
+                    string is; inv->Dump(is, 0);
+                    Append(invs, invs.empty() ? "" : "\n", "`invariant ", is, "`");
+                }
+                Append(h.doc, h.doc.empty() ? "" : "\n\n", invs);
+            }
             break;
         case Occurrence::ENUM:
             h.header = DeclDetail(occ.en);

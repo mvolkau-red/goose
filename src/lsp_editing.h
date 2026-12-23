@@ -638,6 +638,24 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
                     }
                 }
             }
+            // Expose proven `Diagnostic::fixes` (G0001..G0004, G0026) from `diagnostics.h` as LSP quickfixes.
+            bool offered_diag_fix = false;
+            for (auto &ad : an.diags) {
+                if (ad.where.fileidx != loc.fi->fileidx || ad.fixes.empty()) continue;
+                auto aoff = t.OffsetOf(ad.where.line, max(ad.where.col, 1));
+                if (aoff < 0 || (size_t)aoff != start) continue;
+                if (message.substr(0, ad.message.size()) != ad.message) continue;
+                for (auto &fx : ad.fixes) {
+                    if (fx.kind != "proven" || fx.where.fileidx != loc.fi->fileidx) continue;
+                    auto fs = t.OffsetOf(fx.where.line, max(fx.where.col, 1));
+                    auto fe = t.OffsetOf(fx.where.endline > 0 ? fx.where.endline : fx.where.line,
+                                         max(fx.where.endcol > 0 ? fx.where.endcol : fx.where.col, 1));
+                    if (fs < 0 || fe < fs) continue;
+                    string title = ad.code.empty() ? fx.description : cat("[", ad.code, "] ", fx.description);
+                    action(title, "quickfix", &d, !offered_diag_fix, { { (size_t)fs, (size_t)fe, fx.replacement } });
+                    offered_diag_fix = true;
+                }
+            }
             declarationfix(d, message, start);
             auto u = UnknownNameIn(message);
             if (u.kind == UnknownName::NONE) continue;
@@ -656,17 +674,37 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
         }
     }
     auto asked = only && only->kind == Json::ARRAY;
-    if (wants("source.fixAll.goose") && (asked || redundant)) {
-        vector<tuple<size_t, size_t, string>> edits;
-        set<size_t> seen;
+    if (wants("source.fixAll.goose")) {
+        vector<tuple<size_t, size_t, string>> raw_edits;
         for (auto &d : an.diags) {
-            if (!d.warning || d.where.fileidx != loc.fi->fileidx || !IsRedundantRef(d.message)) continue;
-            auto off = t.OffsetOf(d.where.line, max(d.where.col, 1));
-            if (off < 0) continue;
-            auto amp = RedundantAmpersandAt(text, (size_t)off);
-            if (amp != string_view::npos && seen.insert(amp).second) edits.push_back({ amp, amp + 1, "" });
+            if (d.where.fileidx != loc.fi->fileidx) continue;
+            if (d.warning && IsRedundantRef(d.message)) {
+                auto off = t.OffsetOf(d.where.line, max(d.where.col, 1));
+                if (off < 0) continue;
+                auto amp = RedundantAmpersandAt(text, (size_t)off);
+                if (amp != string_view::npos) raw_edits.push_back({ amp, amp + 1, "" });
+                continue;
+            }
+            for (auto &fx : d.fixes) {
+                if (fx.kind != "proven" || fx.where.fileidx != loc.fi->fileidx) continue;
+                auto fs = t.OffsetOf(fx.where.line, max(fx.where.col, 1));
+                auto fe = t.OffsetOf(fx.where.endline > 0 ? fx.where.endline : fx.where.line,
+                                     max(fx.where.endcol > 0 ? fx.where.endcol : fx.where.col, 1));
+                if (fs >= 0 && fe >= fs) raw_edits.push_back({ (size_t)fs, (size_t)fe, fx.replacement });
+            }
         }
-        if (edits.size() > (asked ? 0u : 1u)) action("Remove every redundant `&`", "source.fixAll.goose", nullptr, false, edits);
+        sort(raw_edits.begin(), raw_edits.end(), [](const auto &a, const auto &b) {
+            if (get<0>(a) != get<0>(b)) return get<0>(a) < get<0>(b);
+            return get<1>(a) < get<1>(b);
+        });
+        vector<tuple<size_t, size_t, string>> edits;
+        size_t prev_end = 0;
+        for (auto &ed : raw_edits) {
+            if (!edits.empty() && get<0>(ed) < prev_end) continue;
+            prev_end = get<1>(ed);
+            edits.push_back(std::move(ed));
+        }
+        if (edits.size() > (asked ? 0u : 1u)) action("Apply all proven Goose fixes", "source.fixAll.goose", nullptr, false, edits);
     }
     j.EndArray();
     return true;

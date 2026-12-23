@@ -500,6 +500,19 @@ extern fn flush_stdout() = "gs_os_flush_stdout";
 extern fn arg_count() -> i64 = "gs_os_arg_count";
 extern fn arg(i: i64, out: u8[>..]&) = "gs_os_arg";            // appends argument i (0 = the program)
 extern fn env(name: const u8[:], out: u8[>..]&) -> bool = "gs_os_getenv";
+fn env(name: const u8[:]) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = env(name, out);
+    return out, ok;
+}
+// Returns env var `name` or `fallback` if unset or empty.
+fn env_or(name: const u8[:], fallback: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    if env(name, out) && out.len > 0 { return out; }
+    out.clear();
+    out.append(fallback);
+    return out;
+}
 
 // Application resources: the entry source's directory in JIT, the executable's
 // directory in AOT (Contents/Resources/ in a macOS .app). Absolute UTF-8 with

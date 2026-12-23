@@ -9,3 +9,4 @@ __pycache__
 comptime-generated/
 .fetchcontent-cache
 .gfork/
+.work/

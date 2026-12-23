@@ -1895,3 +1895,20 @@ fn request_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
     let ctx = cancel_with_timeout(now_mono(), opts.timeout_ms);
     request_ctx_pooled(method, url, hdrs, body, opts, ctx, cache, pool, resp);
 }
+
+// Convenience one-liners for common GET/POST requests (populates `resp` with default RequestOpts).
+fn get(url: const u8[:], resp: Response&, opts: RequestOpts = RequestOpts {}) -> bool {
+    var hdrs: Header[>..] = [];
+    var cache = DnsCache {};
+    request("GET", url, hdrs[..], "", opts, cache, resp);
+    return resp.ok;
+}
+fn post(url: const u8[:], body: const u8[:], resp: Response&,
+        content_type: const u8[:] = "application/json",
+        opts: RequestOpts = RequestOpts {}) -> bool {
+    var hdrs: Header[>..] = [];
+    if content_type.len > 0 { hdrs.push(Header { name: "Content-Type", value: content_type }); }
+    var cache = DnsCache {};
+    request("POST", url, hdrs[..], body, opts, cache, resp);
+    return resp.ok;
+}

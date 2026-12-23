@@ -694,7 +694,19 @@ fn ping_uds(sock_path: const u8[:]) -> i64 {
 fn main() {
     let av = args();
     if av.len < 2 || av[1] == "--help" || av[1] == "-h" {
-        print("Usage: gmem <init|wake|find|zoom|note|link|nap|sync|verify|serve|ping> [args...]");
+        print("Usage: gmem <verb> [args...] [--dir <root>] [--format=text|json|--json]\n\n",
+              "Verbs:\n",
+              "  init    Initialize `.gfork/mem/` workspace index & verified memory store\n",
+              "  wake    Pack high-value context notes & hot files within `--budget <tok>`\n",
+              "  find    Fuzzy file + grep + memory search (`--mode=all|files|grep|mem --top <k>`)\n",
+              "  zoom    Inspect a memory node or file at `--level=0|1|2|3`\n",
+              "  note    Record a verified note (`--tier=draft|user|untrusted --essential --ast-file <f>`)\n",
+              "  link    Add a typed graph edge (`--kind=call|field|import|rel`)\n",
+              "  nap     Compact old session notes (`--mode=fast --keep-head <n> --keep-tail <n>`)\n",
+              "  sync    Branch/merge/export/import memory stores (`fork|merge|conflicts|export|import`)\n",
+              "  verify  Verify AST/claim integrity (`--file <f.goose>`)\n",
+              "  serve   Run MCP (`--mcp`) or zero-spawn UDS (`--uds <sock>`) server\n",
+              "  ping    Health-check a running `--uds <sock>` server");
         return;
     }
     let verb = av[1];
