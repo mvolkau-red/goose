@@ -61,8 +61,8 @@
 | Explain error code or apply proven auto-fixes | `goose explain <CODE>` / `goose fix file.goose` |
 | Init, review, audit, shrink, or check TLA+ specs | `goose tla init` · `goose tla review [--format=agent\|--finalize]` · `goose tla audit Spec [--deep --base]` · `goose tla check\|shrink Spec` |
 | Deterministic VOPR / schedule search / replay | `goose sim file.goose --seed 1 --check-coverage --verify-determinism` / `--explore-schedules 64 --explore-depth 6` / `--replay-schedule '1,1,0'` |
-| Static compiler queries (`validity`/`effects`/`goals`/`unslop`/`cache`) | `goose query validity file.goose Fn src inv` · `goose query effects file.goose Fn --require noalloc,noblock,nopanic` · `goose query goals\|unslop\|cache` |
-| Build & install pure-Goose CLI suite (`ggrep`/`gfd`/`gdu`/`gjq`/`gawk`) | `goose do cli-tools` (installs into `$GOOSE_HOME/bin/`) |
+| Static compiler queries (`validity`/`effects`/`goals`/`unslop`/`tables`/`cache`) | `goose query validity file.goose Fn src inv` · `goose query effects file.goose Fn --require noalloc,noblock,nopanic` · `goose query goals\|unslop\|tables\|cache` |
+| Build & install pure-Goose CLI suite (`gmem`/`ggrep`/`gfd`/`gdu`/`gjq`/`gawk`) | `goose do cli-tools` (installs into `$GOOSE_HOME/bin/`) |
 | Canonical formatting gate | `goose format --verify file.goose` |
 
 ---

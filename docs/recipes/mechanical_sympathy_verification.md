@@ -10,8 +10,8 @@
 Run the two zero-config probes first so every optimization targets a *measured* hardware bottleneck:
 
 ```bash
-goose run tools/metal_probe.goose -- --out .gfork/metal_profile.json   # Calibrate L1/L2/L3, STLB, DSB, roofline
-goose run tools/sympathy.goose -- <file.goose> [--fn=<sym>]             # X-Ray spills, 32B JCC cliffs, STLF, --simd-report
+goose run tools/metal_probe.goose -- --out .gfork/local/metal_profile.json  # Calibrate L1/L2/L3, STLB, DSB, pext, roofline (v2)
+goose run tools/sympathy.goose -- <file.goose> [--fn=<sym>] [--profile-cmd=...] # X-Ray spills, 32B JCC cliffs, STLF, --simd-report, W1..W10
 ```
 
 | Stage | Microarchitecture Bottleneck | Exact Signal (`sympathy` / `llvm-mca`) | Proven Gfork Remedy |
@@ -49,4 +49,5 @@ goose run tools/regression_watchdog.goose -- --batch --max-traps 0 --max-stack 6
 - **Always benchmark `--release`** (never TinyCC JIT `goose run`), with `--fp-contract=off` for cross-OS FMA determinism.
 - **Check roofline headroom first**: Never run superopt campaigns on DDR4-bandwidth-saturated kernels (`GforkColumns`/`blake3`) expecting ALU wins.
 - **No manual `select()` sweeps** on simple `if` accumulators (Clang 23 auto-if-converts) and **no flat IMV** on independent gathers (OoO ROB already hides LFB latency).
+- **Open-loop & flight-ring diagnostics (`51C–51D`)**: Measure real tail latency (`p50..p99.99/max` + Gil Tene CO backfill) via `prof::HdrHist` + `OpenLoopPacer` + `io_amp_report()` (`stdlib/prof.goose`), and capture zero-alloc lock-free span rings + folded FlameGraphs via `trace_ir` (`stdlib/trace_ir.goose`).
 - **Mandatory proof before shipping**: `goose check --verdict=full --fp-contract=off` + `goose asm --verify-gates --fail-on-vec-missed` + `GOOSE_NO_HW=all` scalar parity (`0` diff).

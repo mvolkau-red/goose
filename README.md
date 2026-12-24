@@ -7,13 +7,16 @@
 # The Goose Programming Language
 
 > **Gfork** — the official fork of [aardappel/goose](https://github.com/aardappel/goose),
-> tracking upstream `master` on branch `fork`. It adds Z3 contracts, Spacer CHC & `--verdict=full`,
-> unified BLAKE3 CAS, compile-time execution (`#run`, `#platform`, `app::wire`, `#!expr` notes),
+> tracking upstream `master` (`6a4acbf2`, `0` commits behind) on branch `fork` (**Phases 0 & 11–51 Complete**, `f5503d0e`).
+> It adds Z3 contracts, Spacer CHC, `QF_LRA`, `.note.gfork.cert` & `--verdict=full`, unified BLAKE3 CAS,
+> compile-time execution (`#run`, `#platform`, `app::wire`, `#!expr` notes, 22 reflection tables),
 > 3-cone `#sm::machine`, `#record`/`#policy`/`#migrate`/`#view`/`#query`, `@spec::*`/`@law::*`/`#doc`,
-> resident incremental `goose dev`, verified CUDA/Vulkan GPU compute (`#gpu::kernel`), completion
-> `io_ring` (`io_uring`/IOCP), an internalized TLA+ model checker (`goose tla`), verified storage/CRDT/VSR/search/ledger/opt/PRISM
-> packages, and a SIMD/SWAR standard library: see [docs/benchmarks.md](docs/benchmarks.md),
-> [docs/gfork_capability_matrix.md](docs/gfork_capability_matrix.md),
+> resident incremental `goose dev`, verified CUDA/Vulkan/WGSL GPU compute (`#gpu::kernel` + GPU BFS v2),
+> completion `io_ring` (`io_uring`/IOCP), `gfork-tla-v1.0` (`goose tla` 24 verbs + `Endive`/`QD-Hunt`/WASM),
+> hosted `--shared` + `goose bindgen` (6 polyglot SDKs, Arrow C Data, Browser `OpfsBlockDev`, Polyglot Formal Oracle),
+> the 6-binary agent CLI & verified memory suite (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk`),
+> verified storage/CRDT/VSR/S3-CAS/search/ledger/opt/PRISM/ML/superopt packages, and a SIMD/SWAR/FastLanes/ML-KEM standard library:
+> see [docs/benchmarks.md](docs/benchmarks.md), [docs/gfork_capability_matrix.md](docs/gfork_capability_matrix.md),
 > [docs/gfork_verification_and_formal.md](docs/gfork_verification_and_formal.md),
 > [docs/gfork_tla_adoption_guide.md](docs/gfork_tla_adoption_guide.md),
 > [docs/fork_changes.md](docs/fork_changes.md), [docs/agents.md](docs/agents.md), and
@@ -611,12 +614,13 @@ has the configuration for Neovim, Helix and Emacs.
   order, from a language tour and JSON parser to a threaded Mandelbrot, a
   pool-based file tree, a GPU spinning cube, a 3D physics stress test, and a
   Nuklear to-do app.
-* [Standard library](docs/stdlib.md): forty+ modules, all written in readable
+* [Standard library](docs/stdlib.md): 97 modules (112 incl. `platform/` & `specs/`), all written in readable
   Goose under `stdlib/`. They include core collections (`dictionary`, `ordered_dictionary`,
-  `string_dictionary`, `slot_pool`, `slice_pool`, `bits`), `time`, SWAR/formats (`swar`, `json`, `csv`,
-  `dust`, `base64`, `regex`), web/crypto (`http`, `html`, `sse`, `crypto`, `io_ring`),
-  verification (`tla`, `sim`, `linearize`, `elle`, `egraph`, `cap`, `checks`, `test`, `gpu`),
-  and native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`, `cuda_rt`, `vk_rt`).
+  `string_dictionary`, `slot_pool`, `slice_pool`, `bits`, `csr`), `time`, SIMD/SWAR/formats (`swar`, `vsimd`, `sort_simd`, `json`, `csv`,
+  `dust`, `base64`, `regex`, `blake3`, `zstd`, `gzip`, `brotli`, `lz4`), web/crypto/storage (`http`, `html`, `sse`, `crypto`, `io_ring`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_columns`, `parquet`, `arrow_ipc`),
+  verification (`tla`, `spec`, `law`, `sim`, `linearize`, `elle`, `egraph`, `cap`, `checks`, `test`, `gpu`, `gpu_bfs`),
+  native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`, `tls_crypto`, `cuda_rt`, `vk_rt`),
+  and 15 pure-Goose `gfork_*` domain packages (`gfork_tla`, `gfork_cluster`, `gfork_bridge`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_ml`, `gfork_mem`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, `gfork_pack`).
 * [The command line](docs/command_line.md): every command and option of
   `goose`, from running and building to writing the C yourself, the
   formatter and the language server.

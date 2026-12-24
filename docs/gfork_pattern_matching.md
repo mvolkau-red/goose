@@ -1,6 +1,6 @@
 # Gfork Pattern Matching, Destructuring & Case-Function Dispatch Coverage
 
-> **Status**: Authoritative living tracker through **Phase 45 ✅ 100% COMPLETE** (`HEAD 5bd8bb7e`, `0` commits behind upstream `aardappel/goose` `origin/master` as of `2026-12-22`; includes `Step 44-0` `G0020` LSP `"Add missing match arm(s)"` quick-fix and `44D` generalized `?` on `-> bool` & `N>=3`).
+> **Status**: Authoritative living tracker through **Phase 51 ✅ 100% COMPLETE** (`HEAD f5503d0e`, `0` commits behind upstream `aardappel/goose` `origin/master` `6a4acbf2` as of `2026-12-24`; includes `Step 44-0` `G0020` LSP `"Add missing match arm(s)"` quick-fix and `44D` generalized `?` on `-> bool` & `N>=3`).
 > **Standing Maintenance Rule**: Whenever any phase adds, optimizes, or changes pattern matching, destructuring, Case Functions, `#extract`, or `#match_expansion`, this document **must** be updated in the same commit.
 > **Companion Guides**: [Syntax & DX](gfork_syntax_and_dx.md) · [CLI Flags](gfork_cli_flags.md) · [Comptime](gfork_comptime.md) · [Verification & Formal](gfork_verification_and_formal.md) · [Master Benchmarks](benchmarks.md) · [Unified Pattern Matching Research](design/research_unified_zero_overhead_pattern_matching.md)
 

@@ -1,7 +1,7 @@
 # Gfork Recipe: Verified Program & Data-Structure Superoptimization (with Stratified Reflexivity)
 
-> **Status**: Living Engineering Recipe & Experimental Blueprint (`2026-12-22`, line-verified @ `HEAD c532ee9f`) · **Zero-Bloat Invariants**: `0` new `stdlib/` files, `0` new keywords, `+0` lines in [`docs/agents.md`](../agents.md) (`101/110`), `0.0%` Dragrace tax, `0%` soundness trust in ML/search weights.  
-> **Companion Foundations *(cross-linked — not repeated here)***: [Frontier ML & Outer-Loop RLVR](../design/research_frontier_ml_probabilistic_rlvr_and_llm_outer_loop.md) · [Anti-Slop & Law-2 Verified Compression](../design/research_anti_slop_language_and_verified_compression.md) · [Beyond-LLVM Superopt](../design/research_non_llvm_and_beyond_llvm_superopt.md) · [Gfork BO / MF-MOBO / AD](../design/research_gfork_bo_mf_mobo_ad_and_synergies.md) · [Verified ML Economy & 5-Gate Ratchet](../design/research_verified_ml_economy_futamura_and_formal_synergies.md) · [Perf Singularity & Codecs](../design/research_perf_singularity_futamura_codecs_fusion_and_pruning.md) · [DX Singularity](../design/research_dx_singularity_and_jai_odin_roc.md) · [BEDD Recipes & Stack Fusion](../design/research_bedd_recipes_quadrant_and_stack_fusion.md) · [Phases 46–49+ Roadmap](../design/future_plan_phases46_plus.md) · [Correction Ledger](../design/correction_plan.md)
+> **Status**: Living Engineering Recipe & Experimental Blueprint (`2026-12-24`, line-verified @ `HEAD f5503d0e` — **Phases 48–51 Shipped**) · **Zero-Bloat Invariants**: `0` new `stdlib/` files, `0` new keywords, `+0` lines in [`docs/agents.md`](../agents.md) (`101/110`), `0.0%` Dragrace tax, `0%` soundness trust in ML/search weights.  
+> **Companion Foundations *(cross-linked — not repeated here)***: [**Stage 48C Synergy Handoff**](../design/stage48c_synergy_handoff.md) · [Frontier ML & Outer-Loop RLVR](../design/research_frontier_ml_probabilistic_rlvr_and_llm_outer_loop.md) · [Anti-Slop & Law-2 Verified Compression](../design/research_anti_slop_language_and_verified_compression.md) · [Beyond-LLVM Superopt](../design/research_non_llvm_and_beyond_llvm_superopt.md) · [Gfork BO / MF-MOBO / AD](../design/research_gfork_bo_mf_mobo_ad_and_synergies.md) · [Verified ML Economy & 5-Gate Ratchet](../design/research_verified_ml_economy_futamura_and_formal_synergies.md) · [Perf Singularity & Codecs](../design/research_perf_singularity_futamura_codecs_fusion_and_pruning.md) · [DX Singularity](../design/research_dx_singularity_and_jai_odin_roc.md) · [BEDD Recipes & Stack Fusion](../design/research_bedd_recipes_quadrant_and_stack_fusion.md) · [Phases 46–49+ Roadmap](../design/future_plan_phases46_plus.md) · [Correction Ledger](../design/correction_plan.md)
 
 ---
 
@@ -40,8 +40,8 @@ Modern 2023–2026 systems close that 2018 gap for **compact, testable libraries
 | :--- | :--- | :--- |
 | **HTTP/Web GCC DSB & L1i** | `stdlib/http.goose:121` (`5,822 B`, `dsb_safe:false` on GCC vs `3,139 B` Clang) & `web_rt.goose:1722` (`34.4 KiB × 4` > 32 KiB L1i; [ADR](../design/adr_gcc_vs_clang_http_dragrace.md)) | **`+22–28%`** GCC H1 Dragrace + multi-route Clang L1i |
 | **Pure-Goose CLI Hotpaths** | `tools/cli/gjq.goose:2094` (scalar scan vs `4.88 GB/s` `json::scan_structural`), `gawk.goose:2968` (32 B boxed `AwkVal`), `ggrep.goose:261` (regex literal prefilter) | **`2×–6×`** throughput |
-| **`packages/gfork_prism/`** | `solver.goose:385` (`28.6–32.4 ms`), `imdp.goose:69` (`116–120 ms`, `0` `vsimd` / `0` `par for`) | **`3×–8×`** w/ exact `[lo, hi]` interval certs |
-| **`packages/gfork_ml/` + `P3`** | `.gfm` v1 `f64` `<=64` cap (`bake.goose`), `ir_egraph.goose:60-137` `O(N²)` scan, `P3` (`CP-163`: `+501.7%` 2D HV proved!) | **`1.5×–2×+`** CPU latency (`<1.5 ms` P3 floor) |
+| **`packages/gfork_prism/`** | `solver.goose`, `imdp.goose` *(upgraded to `par simd for` in `50A-2` `b170092d`!)* | **`3×–8×`** achieved on multi-core; further gains via algorithmic pruning |
+| **`packages/gfork_ml/` + `P3`** | `.gfm` v2 (`f32x8`/`FP8`/`Q8_0`/`int4`, `48C`), `O(N)` `ir_egraph` (`48C`), `Q8_0` `22.9×` / `TL1` `16.4×` & CROWN (`50C`), non-forgetting CROWN continual `.gfm` v2 (`51B`) | **Shipped (`48C–51B`)**; remaining headroom in workload-specific quantization/architecture |
 | **Pure-Goose Codecs** | `stdlib/{parquet,zstd,brotli}.goose` (`323–514 MB/s`) | **`1.5×–3×`** ratio × speed Pareto front |
 | **`packages/gfork_opt/` Itself** | `gp.goose:7,24` (`GP_MAX_N=512, D<=64`, `0.95–1.46 ms` Cholesky) → `RffSurrogate` (`<20 µs`, $N\ge 100k, D\ge 256$) | **`50×`** surrogate scaling (Layer-2 self-hosting!) |
 | **Workload-Specific PGO & External Targets** | `46A` `goose replay` traces (`#record` layout, `GforkColumns` sort keys, `GforkSearch` `nprobe`) & external compact libs (`dadhi/dmax` `dmax.js`, Rust/C/SQL) | Workload- & domain-dependent multi-objective Pareto gains |
@@ -50,27 +50,27 @@ Modern 2023–2026 systems close that 2018 gap for **compact, testable libraries
 
 ## 3. The 4-Stage Verified Superoptimization Loop & Singular DX
 
-Status tags mark **`[LIVE]`** primitives usable today vs. **`[47A]` / `[48C]` / `[49A]`** roadmap upgrades (see [`correction_plan.md`](../design/correction_plan.md) `CP-158..163`):
+All 4 stages are **`[LIVE]`** as of Phases `47–51` (`02ed0d2e..f5503d0e`, incl. `48C` `CP-159/160/163`, `50C` `CP-188/190/199`, & `51B` `CP-202` 4-Law RSI):
 
 ```mermaid
 flowchart TD
-    D["1. Diagnose [LIVE+46A]: tools/sympathy.goose + goose asm --mca + prof::triage_bottleneck + 46A goose replay CoW trace"]
-    S["2. Search [LIVE+48C]: QdArchive<G> (csr::CsrBytes) + Island/NSGA-II/3D-HV + Exp3/DLinUcb/BwK + RffSurrogate + egraph::saturate_par_with + SmoothE/E-Stitch + STOKE MCMC + LLM EoH Diffs"]
-    G0["3a. Fidelity-0 Fast Filter [LIVE+48C]: CAS blake3 lookup + CP-160 novelty reject + ProxyGate (Spearman >= 0.6) entropy/--mca filter"]
-    G1["3b. Fidelity-1 Paired Bench [LIVE+47A]: Persistent proc::Child (+read_line_timeout/kill_tree) + Win/Linux prof RSS + SaviTest CRN early-kill"]
-    G2["3c. Fidelity-2 Frozen Layer-0 Oracle [LIVE+48A/C]: 5-Gate RatchetVerdict (--verdict=full --spec-lock OR immutable diff-fuzzer + AntiGolfPolicy + .note.gfork.cert)"]
-    F["4. Freeze & Remember [LIVE+48C+49B]: tune_profile_<arch>.goose / Myers git diff / UnslopPack + 49B gfork_mem VerifierProved (ast_hash-anchored)"]
+    D["1. Diagnose [LIVE]: tools/metal_probe.goose + tools/sympathy.goose (--profile-cmd W1..W10) + goose asm --mca + 46A goose replay CoW trace"]
+    S["2. Search [LIVE]: QdArchive<G> (csr::CsrBytes) + Island/NSGA-II/3D-HV + Exp3/DLinUcb/BwK + RffSurrogate (O(M^2) cholupdate + Huber clamp) + egraph::saturate_par_with_proved + SmoothE/E-Stitch + GEPA blame-merge"]
+    G0["3a. Fidelity-0 Fast Filter [LIVE]: CAS blake3 lookup + O(1) 32B TabuSet + ProxyGate (Spearman >= 0.6) + Helion tile pruner + MetalCaps"]
+    G1["3b. Fidelity-1 Paired Bench [LIVE]: Persistent tune --batch / proc::Child (+read_line_timeout/kill_tree) + Win/Linux prof RSS + Dual-Futility SaviTest CRN + savi_audit_dispatch"]
+    G2["3c. Fidelity-2 Frozen Layer-0 Oracle [LIVE]: 5-Gate RatchetVerdict (--verdict=full --spec-lock OR immutable diff-fuzzer + AntiGolfPolicy + .note.gfork.cert + claims.superopt)"]
+    F["4. Freeze & Remember [LIVE]: tune_profile_<arch>.goose / Myers git diff / UnslopPack + gfork_mem VerifierProved + MEM_FLAG_PERF_LESSON 3-Bar Anti-Overfit Gate"]
     D --> S --> G0 --> G1 --> G2 --> F
     G2 -->|"Verified Pareto promotion + diagnostic gaps -> correction_plan.md"| S
 ```
 
-### Singular DX Fusion (`[48C]` `CP-159` — Eliminating 3 Overlapping Half-Wired Tools)
-Today `tools/tune.goose` (hardcoded `demo_sched_kernel` at `:273-295`), `packages/gfork_evolve/driver.goose` (dead `budget=6`, whole-file `-all/+all` diff, duplicated `SaviTest` at `:721-742`), and `unslop_pack::eval_unslop_ratchet` overlap. **`48C`** fuses them into **ONE** pit-of-success architecture (net-negative on duplicated glue):
-1. **ONE library engine (`packages/gfork_evolve/driver.goose`):** Generic `evolve_loop<Oracle, Mutator>` driven by `gfork_opt` + `ProxyGate` + ONE canonical `eval_ratchet(...) -> RatchetVerdict`, with **`AntiGolfPolicy`** (`StrictGoose` default vs. `ExternalCompact` for minified JS/WASM targets keeping export/contract invariants).
+### Singular DX Fusion (`✅ SHIPPED 48C..51B`, `CP-159` + `CP-199` + `CP-202`)
+`tools/tune.goose`, `packages/gfork_evolve/driver.goose`, and `unslop_pack::eval_unslop_ratchet` are unified into **ONE** pit-of-success architecture:
+1. **ONE library engine (`packages/gfork_evolve/driver.goose`):** Generic `evolve_loop<Oracle, Mutator>` driven by `gfork_opt` (`QdArchive`, `RffSurrogate` `O(M²)` `cholupdate` + Huber-clamped residual EWMA, `GEPA` blame-tags + 25% Pareto-merge) + `ProxyGate` + ONE canonical `eval_ratchet(...) -> RatchetVerdict`, with **`AntiGolfPolicy`** (`StrictGoose` default vs. `ExternalCompact`).
 2. **ONE offline CLI (`tools/tune.goose`):**
-   - `--mode=knobs`: real target compile/run over `const` knobs + `--lto=thin`/`--cc`, emitting checked-in `tune_profile_<arch>.goose` + BLAKE3 receipt (`0 ms` normal build tax).
-   - `--mode=rewrite`: drives `evolve_loop` against either `goose check --verdict=full --spec-lock` (Goose targets) or `--oracle-cmd="..."` (external JS/C/Rust/SQL targets via `47A` timeout-safe `proc::Child`), emitting real **Myers unified diffs** (`packages/gfork_search/code_features.goose`, `CP-160`), `RatchetVerdict` JSON, and optional `UnslopPack` graduation.
-3. **Clean orthogonal roles:** `tools/sympathy.goose` stays the read-only Diagnostic front-end (`--from-sympathy=<json>` → `tools/tune.goose`), and `gfork_opt::RuntimeAutotuner` (`SafetyCtrl<T>` + `AtomicSnap<T>`) stays the online `<3 ns` runtime canary controller.
+   - `--mode=knobs` / `--mode=build` / `--batch`: real target compile/run over `const` knobs + `--lto=thin`/`--cc` + `HostMetalPolicy` (Intel-only `--jcc-align`, OpCache/L1i budgets, Zen 2 `pext` blacklist) + persistent JSONL `--batch` worker (`3–10×` faster Win32 campaigns), emitting checked-in `tune_profile_<arch>.goose` + `claims.superopt` BLAKE3 receipt (`0 ms` normal build tax).
+   - `--mode=rewrite`: drives `evolve_loop` against `goose check --verdict=full --spec-lock` (Goose targets) or `--oracle-cmd="..."` (external targets via timeout-safe `proc::Child`), emitting Myers unified diffs (`packages/gfork_search/code_features.goose`), `RatchetVerdict` JSON, and optional `UnslopPack` graduation.
+3. **4-Law RSI & Orthogonal Roles (`51B`, `CP-202`):** `tools/sympathy.goose` stays the read-only Diagnostic front-end (`W1..W10` `gfork.utilization.v1`), `prof::MetalCaps` (`should_par`/`quant_beats_fp32`/`opcache_ok`) + `safety_ctrl::savi_audit_dispatch` (`0.0%` AR(1) FPR) govern dispatch crossovers, `gfork_mem` `MEM_FLAG_PERF_LESSON` enforces the 3-Bar Anti-Overfit Generalization Gate (`cosine_sim256 < 0.70`, `SaviTest W>=20`, `0` canary regression), and `gfork_opt::RuntimeAutotuner` (`SafetyCtrl<T>` + `AtomicSnap<T>`) stays the online `<3 ns` runtime canary controller. *(Remaining `CP-202r` cleanup: deleting 4 legacy `metal_profile.json` parsers and wiring live `perf_lesson1:-:` queries into `sympathy`/`gmem wake`/`tune`.)*
 
 ---
 
@@ -87,7 +87,7 @@ Prototyping `CP-159`/`CP-160` end-to-end in pure Goose (`QdArchive<G>` over `csr
    - Decoupling search to **100% noise-free deterministic objectives** (exact `br11` × `gz9` × deterministic V8 heap allocs `±0.2%`) + **alternating paired CRN `SaviTest`** ($\alpha = 0.01, n = 24$) on the Pareto frontier jumped exact **3D Pareto HV by `+411.3%`** (`8/68` NSGA-II Rank-0 points, `26` `QdArchive` niches).
 3. **Minifier pipeline discovery (`oxc -> terser(passes: 7) -> oxc`):**
    - Pre-folding with `oxc-minify` before Terser (`passes: 7`) and finishing with `oxc-minify` strictly shrank **all 9 dist artifacts** (`min` + `gz9` + `br11`) across `dmax`, `dm-style` (`-88 B` br11), and `dm-tools` (`-79 B` br11) simultaneously — **`-295 B` total Brotli-11** across the 3 bundles.
-4. **Verified multi-objective Pareto win on latest `dadhi/dmax` (`e6d26cb`, 100% green across ALL suites + Chrome 159):**
+4. **Verified multi-objective Pareto win on latest [`dadhi/dmax` PR #212](https://github.com/dadhi/dmax/pull/212) (`e6d26cb` -> `f621a5e`, 100% green across ALL suites + Chrome 159 — promoted to `examples/dmax_superopt/` in `Stage 48C` as a living real-world check!):**
    - **`dmax.js`**: `1,933 -> 1,929 L` (**`-4 L`**), raw `119,835 -> 119,004 B` (**`-831 B`**), minified `57,946 -> 57,167 B` (**`-779 B`**), gzip-9 `23,842 -> 23,745 B` (**`-97 B`**), Brotli-11 **`21,602 -> 21,474 B` (`-128 B`, `-0.59%`)**.
    - **V8 Heap (`SaviTest` $\alpha=0.01$, 24 CRN pairs)**: **`-49.84%`** heap allocations (`38.35 MB -> 19.23 MB`, **`24/24` wins, $W = 16,834.1$, certified** via fixed-6-arg `tryFastFn`), plus `500 -> 0` `_subs` bucket leak eliminated on ephemeral unmount!
    - **Real Headless Chrome (`Chrome/159.0.8154.108`, `bench-browser.js`)**: `cold-boot-1000` **`112.40 -> 91.70 ms` (`-18.4%`, ScriptDuration `-15.3%`)**, `signals-fanout-200` **`3.40 -> 2.90 ms` (`-14.7%`)**, `full-morph-large` **`17.80 -> 16.60 ms` (`-6.7%`)**.
@@ -134,12 +134,13 @@ Before committing *any* persistent Layer-1 meta-learned priors, execute this sin
 
 ---
 
-## 6. Roadmap Traceability (`Phases 46–49+`)
+## 6. Shipped Roadmap Traceability (`Phases 46–51 ✅ Complete`)
 
-| Stage | Tracked ID | Concrete Role in This Recipe |
+| Stage | Tracked ID | Concrete Role in This Recipe (Status) |
 | :--- | :---: | :--- |
-| **`Stage 46A`** | — | Zero-tax prod `goose replay` generates `<5 ms` scrubbed CoW traces feeding `48C` Advisory PGO. |
-| **`Stage 47A`** | **`CP-158`** | `proc::Child::read_line_timeout` + stderr pipe + `kill_tree` (ProcessGroup/JobObject) + `stdin+timeout` fix + Win32 `prof` RSS/CPU parity (1 single `runtime_os.h` pass). |
-| **`Stage 48A`** | — | Single-shot `.note.gfork.cert` cryptographically pins Layer-0 TCB (`BLAKE3(.text)` + `hardened_spec_lock` + named TCB allowlist). |
-| **`Stage 48C`** | **`CP-159` + `CP-163`** | Active `QdArchive<G>` (`csr::CsrBytes`) + Island/NSGA-II/3D-HV + `AnnealState`/`TabuSet` + standalone `RffSurrogate` + generic `egraph::saturate_par_with` + **Singular DX Fusion** (`tools/tune.goose --mode=knobs\|rewrite` + `evolve_loop<Oracle, Mutator>` + `eval_ratchet` + `AntiGolfPolicy`) + `.gfm` v2/MF-MOBO/`percept.goose` + **Layer-2 Self-Hosting** + **Ablation-Gated Layer-1 Transfer Experiment (§5.3)**. |
-| **`Stage 49A/B/C`** | **`CP-160`** | Shared leaf `packages/gfork_search/code_features.goose` (`Goose/JS/TS/C/Rust` α-invariant `D=256` tokenizer + Myers diff, zero circular deps) + `gfork_mem` `TrustTier.VerifierProved` `ast_hash`-anchored persistence of passing `RatchetVerdict`s and `ProxyGate` inversion warnings (`<1 µs` `STALE_AST` auto-invalidation). |
+| **`Stage 46A` ✅** | — | Zero-tax prod `goose replay` (`7ba89cc0`) generates `<5 ms` scrubbed CoW traces feeding Advisory PGO. |
+| **`Stage 47A` ✅** | **`CP-158`** | `proc::Child::read_line_timeout` + stderr pipe + `kill_tree` + Win32 `prof` RSS/CPU parity (`02ed0d2e`). |
+| **`Stage 48A` ✅** | — | Single-shot `.note.gfork.cert` (`74e645a1`) cryptographically pins Layer-0 TCB (`BLAKE3(.text)` + `hardened_spec_lock`). |
+| **`Stage 48C` ✅** | **`CP-159/160/163/173`** | Landed `superopt_core`, `QdArchive<G>`, `RffSurrogate`, 7-lang `code_features.goose`, **`examples/dmax_superopt/`** (`--offline-check` + `diff_fuzz.mjs`), `egraph::saturate_par_with` ($O(N)$ `ir_egraph`), 4-tier `tools/tune.goose`, `.gfm` v2 (`f32x8`/`FP8`/`Q8_0`/`int4`), `visual_vopr.goose`, & Layer-1 Blind-OOD `SaviTest` (`52cdf5d3..f4727b6e`). |
+| **`Stage 49A–C` ✅** | **`CP-160/183/186a`** | `gfork_mem` `TrustTier.VerifierProved` `ast_hash`-anchored persistence, `claims.superopt` (`verify_claims` 10/10), & O(1) 32B `TabuSet` (`c83eaf9e..5a43da4f`). |
+| **`Stage 50C–51B` ✅** | **`CP-188..190,199..202`** | `tune --batch`/`--mode=build`/`HostMetalPolicy`/GEPA blame-merge, `RffSurrogate` `O(M²)` `cholupdate` + Huber clamp, Dual-Futility `SaviTest`, `MEM_FLAG_PERF_LESSON` 3-Bar Anti-Overfit Gate, 4-Law RSI (`MetalCaps` + `savi_audit_dispatch`), & non-forgetting CROWN continual `.gfm` v2 (`315102a1..d496c849`). |

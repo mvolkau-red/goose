@@ -1,20 +1,26 @@
-# Gfork Agent CLI Suite (`ggrep`, `gfd`, `gdu`, `gjq`, `gawk`)
+# Gfork Agent CLI & Verified Memory Suite (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk`)
 
-Gfork ships five standalone, zero-C-dependency pure-Goose CLI binaries (`tools/cli/*.goose`, **`~1.64 MiB` total stripped** vs. `21.6 MiB` for `rg + fd + dua + jaq + goawk`), bundled automatically in release archives (`scripts/package_release.py`) for drop-in use on both Goose and polyglot (`.ts`/`.py`/`.cs`/`.rs`/`.go`) repositories.
+Gfork ships **six** standalone, zero-C-dependency pure-Goose CLI binaries (`tools/cli/*.goose`, built in one command via `goose do cli-tools` and bundled in release archives by `scripts/package_release.py`) for drop-in use on both Goose and polyglot (`.ts`/`.py`/`.cs`/`.rs`/`.go`) repositories: **5 core scan/triage binaries (`~1.64–1.77 MiB` total stripped** vs. `21.6 MiB` for `rg + fd + dua + jaq + goawk`) plus **`gmem`**, a verified OWASP-ASI06 anti-poisoned agent memory, `fff`-class workspace index, MCP server, `0x474B` `AF_UNIX` UDS daemon, and `--shared --symbol-prefix=gmem_` C-ABI library.
 
 ## Quick Reference
 
-| Binary | Role | Key Agent-Economy Flags | Highlighted Performance (Fair Drained-`pipe()` WSL2) |
+| Binary | Role | Key Agent-Economy Flags | Highlighted Performance (Fair Drained-`pipe()` WSL2 & Phase 49C) |
 | :--- | :--- | :--- | :--- |
-| **`ggrep`** | Parallel AVX2 literal/regex + `.zst`/`.gz`/`.lz4` search | `-A`/`-B`/`-C N`, `--max-columns N`, `--max-total N`, `--max-bytes N`, `-z`, `-g GLOB`, `-l`, `-c`, `-F`, `-n` | `2.17×` `rg -z` / `2.20×` `ugrep -z` on `.gz` (`4.6 MiB` RSS); `1.32×` `ugrep -z` on `.zst` |
-| **`gfd`** | Parallel `d_type` + `.gitignore` file finder | `-E`/`--exclude GLOB`, `--max-results N`, `-e EXT`, `-t f\|d\|l`, `-d N` | `1.30×` `fd` / `4.20×` `bfs` (`7.7 ms`) |
-| **`gdu`** | Parallel `getdents64`/`fstatat` + 128-bit inode disk usage | `--top N` (implies `--sort`), `-h`, `-d N`, `-s`, `-a`, `-c` | `4.46×` GNU `du` (`2.2 MiB` RSS) |
-| **`gjq`** | Zero-DOM `FastPlan` + streaming 4 MiB chunked JSON/NDJSON | `-c`, `-r`, `-e`, `-s`, `-n`, `--arg`, streaming stdin (`-`) | `22–30×` `jaq` / `10–13×` `jq` / `30–60×` `gojq` |
-| **`gawk`** | Bytecode VM + auto-parallel `@monoid` CSV/text processor | `-F SEP`, `-v k=v`, `-f prog` | `8.2–14.7×` GNU `gawk` / `2.4–5.5×` `mawk` (`23 MiB` RSS) |
+| **`gmem`** | Verified Merkle-Zoom agent memory, `fff`-class code index, MCP & `0x474B` UDS daemon | `init`, `wake`, `remember`, `recall`, `search`, `sync`, `audit`, `serve` (`--uds`, `--mcp`) | WAL write **`7.0–15.1 µs`** (`3.1–6.6×` SQLite FTS5); SIMD recall **`21.8–40.3 µs`**; UDS RTT **`93.2 µs`** (`19.2×` WSL2 spawn); CSR PPR **`9.2–44 µs`** (`0%` hijack, 12/12 ASI06 blocked) |
+| **`ggrep`** | Parallel AVX2 literal/regex + `.zst`/`.gz`/`.lz4` search | `-A`/`-B`/`-C N`, `--max-columns N`, `--max-total N`, `--max-bytes N`, `--matrix`, `--cas-spill`, `--scrub`, `-z`, `-g GLOB`, `-l`, `-c`, `-F`, `-n` | `2.18×` `rg -z` / `2.52×` `ugrep -z` on `.gz` (`4.67 MiB` RSS); `1.03×` `rg -z` / `1.14×` `ugrep -z` on `.zst`; `--matrix` `13.4×` & `--cas-spill` `210.1×` token cuts at `100%` recall |
+| **`gfd`** | Parallel `d_type` + `.gitignore` file finder | `--map`, `-E`/`--exclude GLOB`, `--max-results N`, `-e EXT`, `-t f\|d\|l`, `-d N` | `1.10×` `fd` / `3.66×` `bfs` (`9.00 ms`, `2.50×` less RAM) |
+| **`gdu`** | Parallel `getdents64`/`fstatat` + 128-bit inode disk usage | `--top N` (implies `--sort`), `-h`, `-d N`, `-s`, `-a`, `-c` | `4.30×` GNU `du` / `2.60×` `dua` / `2.12×` `dust` (`2.18 MiB` RSS, `90 KiB` ELF) |
+| **`gjq`** | Zero-DOM `FastPlan` + streaming 4 MiB chunked JSON/NDJSON | `--schema`, `-c`, `-r`, `-e`, `-s`, `-n`, `--arg`, streaming stdin (`-`) | `23.6–30.2×` `jaq` / `11.0–12.2×` `jq` / `31.0–60.7×` `gojq`; `--schema` `39.7×` token cut |
+| **`gawk`** | Bytecode VM + auto-parallel `@monoid` CSV/text processor | `-F SEP`, `-v k=v`, `-f prog` | `9.5–16.3×` GNU `gawk` / `2.5–6.1×` `mawk` (`23 MiB` RSS, `0-diff`) |
 
 ## Building Standalone Binaries
 
 ```bash
+# Build & stage all 6 binaries via build.goose:
+goose do cli-tools
+
+# Or build individually:
+goose build --release -o gmem  tools/cli/gmem.goose
 goose build --release -o ggrep tools/cli/ggrep.goose
 goose build --release -o gfd   tools/cli/gfd.goose
 goose build --release -o gdu   tools/cli/gdu.goose
@@ -58,4 +64,4 @@ gawk -F, 'NR>1 { tot[$2] += $3 } END { for (k in tot) print k, tot[k] }' sales.c
 
 ## Agent Skill Integration
 
-For AI coding agents (Antigravity, Codex, Cursor), load [`.agents/skills/gfork-cli/SKILL.md`](../.agents/skills/gfork-cli/SKILL.md) (45 lines, ~30-token idle frontmatter tax) to enforce the 3-tier funnel automatically.
+For AI coding agents (Antigravity, Codex, Cursor), load [`.agents/skills/gfork-cli/SKILL.md`](../.agents/skills/gfork-cli/SKILL.md) (47 lines, ~30-token idle frontmatter tax) to enforce the 3-tier funnel and `gmem` routing automatically.
