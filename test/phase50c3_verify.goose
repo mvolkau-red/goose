@@ -16,7 +16,7 @@ import std, os, sim, time, binary, blake3, crypto, http, parquet, gfork_core, gf
 import elle, linearize, storage_sim, merkle_log, trace_ir;
 import gfork_ledger, gfork_search, gfork_crdt, gfork_pack.elias_fano;
 import gfork_cluster.s3_dr, gfork_cluster.gfork_wire, gfork_cluster.gfork_stream, gfork_cluster.gfork_vsr;
-import gfork_cluster.riblt, gfork_cluster.ml_kem768, gfork_cluster.s3_log, gfork_cluster.fs_oracle, gfork_cluster.dual_vopr;
+import gfork_pack.riblt, gfork_cluster.ml_kem768, gfork_cluster.s3_log, gfork_cluster.fs_oracle, gfork_cluster.dual_vopr;
 import gfork_pack.free_join, gfork_mem.mem_store, gfork_mem.sync;
 
 // ---- Porcupine helper model (key-partitioned register) ----

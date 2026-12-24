@@ -403,8 +403,9 @@ def main():
     copy_tracked("tools/tla", out)
     copy_tracked("packages/gfork_tla", out)
     if tla_only:
-        # `packages/gfork_tla/audit.goose` imports `gfork_opt`; bundle it so source fallback works standalone.
+        # `packages/gfork_tla` imports `gfork_opt` & Cone-Foundation `gfork_pack` (`pac`/`riblt`/`tar_util`); bundle both.
         copy_tracked("packages/gfork_opt", out)
+        copy_tracked("packages/gfork_pack", out)
     # Place any prebuilt TLA+ (& in full profile, standalone agent CLI) tool binaries beside `out/goose`.
     tool_pairs = [
         ("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"),

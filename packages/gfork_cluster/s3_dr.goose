@@ -24,7 +24,7 @@ import merkle_log;
 import secret;
 import tls_crypto;
 import string_dictionary;
-import riblt;
+import gfork_pack.riblt;
 
 namespace s3_dr;
 

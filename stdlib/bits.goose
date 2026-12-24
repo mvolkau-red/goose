@@ -749,3 +749,120 @@ inline fn each_set<E, F>(s: BitSet<E>)
         w &= w - 1;
     }
 }
+
+// ---- Stage 52A-0 (`CP-206`): Stack-Resident 2,048-Bit SIMD Currency (`Mask2048`, 264 B POD) ----
+// Single canonical 2,048-bit mask unifying `gfork_columns::SelMask` and `gfork_search::MorselMask`
+// (0 heap allocs, 100% cache-line aligned POD, exact tail-bit hygiene!).
+const MASK2048_BITS:  i64 = 2048;
+const MASK2048_WORDS: i64 = 32;
+
+struct Mask2048 {
+    len:   i64     = 0,
+    words: u64[32] = [0; 32],
+}
+#assert sizeof<Mask2048> == 264;
+
+pure inline fn mask2048_empty(n: i64) -> Mask2048 {
+    assert(n >= 0 && n <= MASK2048_BITS);
+    return Mask2048 { len: n, words: [0; 32] };
+}
+
+pure inline fn mask2048_all(n: i64) -> Mask2048 {
+    assert(n >= 0 && n <= MASK2048_BITS);
+    var m = Mask2048 { len: n, words: [0; 32] };
+    let full = n >> 6;
+    for w in 0..full { m.words[w] = ~0 as u64; }
+    let rem = n & 63;
+    if rem > 0 { m.words[full] = ((1 as u64) << (rem as! u64)) - 1; }
+    return m;
+}
+
+inline fn mask2048_set(m: Mask2048&, idx: i64) {
+    if idx < 0 || idx >= m.len { return; }
+    m.words[idx >> 6] |= (1 as u64) << ((idx & 63) as! u64);
+}
+
+inline fn mask2048_clear(m: Mask2048&, idx: i64) {
+    if idx < 0 || idx >= m.len { return; }
+    m.words[idx >> 6] &= ~((1 as u64) << ((idx & 63) as! u64));
+}
+
+pure inline fn mask2048_get(m: const Mask2048&, idx: i64) -> bool {
+    if idx < 0 || idx >= m.len { return false; }
+    return ((m.words[idx >> 6] >> ((idx & 63) as! u64)) & 1) != 0;
+}
+
+pure inline fn mask2048_tail_mask(n: i64) -> u64 {
+    let rem = n & 63;
+    return if rem > 0 { ((1 as u64) << (rem as! u64)) - 1 } else { ~0 as u64 };
+}
+
+// Tail-hygienic word read: guarantees bits `>= m.len` always read as 0 even if `m.words` was mutated directly.
+pure inline fn mask2048_word(m: const Mask2048&, w: i64) -> u64 {
+    assert(m.len >= 0 && m.len <= MASK2048_BITS);
+    let nw = (m.len + 63) >> 6;
+    if w < 0 || w >= nw { return 0; }
+    return if w == nw - 1 { m.words[w] & mask2048_tail_mask(m.len) } else { m.words[w] };
+}
+
+inline fn mask2048_tail_clamp(m: Mask2048&) {
+    assert(m.len >= 0 && m.len <= MASK2048_BITS);
+    let nw = (m.len + 63) >> 6;
+    if nw > 0 { m.words[nw - 1] &= mask2048_tail_mask(m.len); }
+    for w in nw..MASK2048_WORDS { m.words[w] = 0; }
+}
+
+pure inline fn mask2048_and(a: const Mask2048&, b: const Mask2048&) -> Mask2048 {
+    let n = if a.len < b.len { a.len } else { b.len };
+    var out = Mask2048 { len: n, words: [0; 32] };
+    let nw = (n + 63) >> 6;
+    for w in 0..nw { out.words[w] = mask2048_word(a, w) & mask2048_word(b, w); }
+    return out;
+}
+
+pure inline fn mask2048_or(a: const Mask2048&, b: const Mask2048&) -> Mask2048 {
+    let n = if a.len > b.len { a.len } else { b.len };
+    var out = Mask2048 { len: n, words: [0; 32] };
+    let nw = (n + 63) >> 6;
+    for w in 0..nw { out.words[w] = mask2048_word(a, w) | mask2048_word(b, w); }
+    return out;
+}
+
+pure inline fn mask2048_xor(a: const Mask2048&, b: const Mask2048&) -> Mask2048 {
+    let n = if a.len > b.len { a.len } else { b.len };
+    var out = Mask2048 { len: n, words: [0; 32] };
+    let nw = (n + 63) >> 6;
+    for w in 0..nw { out.words[w] = mask2048_word(a, w) ^ mask2048_word(b, w); }
+    return out;
+}
+
+pure inline fn mask2048_andnot(a: const Mask2048&, b: const Mask2048&) -> Mask2048 {
+    let n = a.len;
+    var out = Mask2048 { len: n, words: [0; 32] };
+    let nw = (n + 63) >> 6;
+    for w in 0..nw { out.words[w] = mask2048_word(a, w) & ~mask2048_word(b, w); }
+    return out;
+}
+
+pure inline fn mask2048_count(m: const Mask2048&) -> i64 {
+    let nw = (m.len + 63) >> 6;
+    var c: i64 = 0;
+    for w in 0..nw { c += popcount(mask2048_word(m, w)); }
+    return c;
+}
+
+pure inline fn mask2048_any(m: const Mask2048&) -> bool {
+    let nw = (m.len + 63) >> 6;
+    for w in 0..nw {
+        if mask2048_word(m, w) != 0 { return true; }
+    }
+    return false;
+}
+
+pure inline fn mask2048_is_subset(a: const Mask2048&, b: const Mask2048&) -> bool {
+    let an = (a.len + 63) >> 6;
+    for w in 0..an {
+        if (mask2048_word(a, w) & ~mask2048_word(b, w)) != 0 { return false; }
+    }
+    return true;
+}

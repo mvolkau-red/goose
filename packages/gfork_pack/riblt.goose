@@ -1,4 +1,5 @@
-// Stage 50C (`CP-195b`): `UniSync` Rateless Invertible Bloom Lookup Tables (`RIBLT`, SIGCOMM '24)
+// Stage 50C (`CP-195b`) + Stage 52A-0 (`CP-206`): `UniSync` Rateless Invertible Bloom Lookup Tables (`RIBLT`, SIGCOMM '24)
+// Relocated from `packages/gfork_cluster/riblt.goose` -> `packages/gfork_pack/riblt.goose` (curing 1-cone violation!).
 // Exact 1-RTT $O(d)$-wire set reconciliation for `s3_dr`, `gfork_vsr`, `gfork_crdt`, and `gfork_mem/sync`.
 // Zero C++, zero heap churn in hot peel loop, deterministic bit-exact mapping across OSes.
 namespace riblt;
@@ -41,7 +42,6 @@ pure inline fn mapper_init(key: u64) -> SymMapper {
 inline fn mapper_next_index(m: SymMapper&) -> i64 {
     let cur = m.last_idx;
     m.prng = m.prng * 0xDA942042E4DD58B5 + 1;
-    // Map upper 53 bits to uniform `u in (0, 1]` avoiding 0.
     let u_bits = (m.prng >> 11) | 1;
     let u = (u_bits as f64) / 9007199254740992.0; // 2^53
     let r = (1.0 / sqrt(u)) - 1.0;
@@ -139,7 +139,6 @@ fn decode_diff(local_syms: const CodedSymbol[:], remote_syms: const CodedSymbol[
         qh += 1;
         let c = cells[ci];
         if !cell_is_pure(c) { continue; }
-        // Bound total peeled symbols so crafted cyclic `remote_syms` can NEVER loop forever or OOM!
         if only_local.len + only_remote.len >= n {
             only_local.clear();
             only_remote.clear();
@@ -147,7 +146,7 @@ fn decode_diff(local_syms: const CodedSymbol[:], remote_syms: const CodedSymbol[
         }
         let key = c.key_sum;
         let hash = c.hash_sum;
-        let dir = c.count; // +1 => only_local, -1 => only_remote
+        let dir = c.count;
         if dir == 1 { only_local.push(key); } else { only_remote.push(key); }
         var m = mapper_init(key);
         var idx = mapper_next_index(m);

@@ -1,10 +1,10 @@
-// Stage 43E MEVE Core: `packages/gfork_pack/`
-//   - Z3-Invariant `BitPackedSoA` (`bitpacked_soa.goose`)
-//   - `#mono` Elias-Fano Succinct Monotonic Offsets (`elias_fano.goose`)
-//   - Pure-Goose `DT_FIELD_ACCESS` `SplitSoA` + Stage-2 Sympathy Audit (`split_soa.goose`)
-// Zero C++ edits, zero new `stdlib/` files, 100% pure Goose.
+// Stage 43E + Stage 52A-0 (`CP-206`): Cone-Foundation Package `packages/gfork_pack/`
+//   - Canonical `PAC` (Persistent Adaptive Container: 1 set <-> 1 exact BLAKE3 digest) (`pac.goose`)
+//   - `UniSync` Rateless IBLT (`riblt.goose`) & POSIX `ustar`/PAX/GNU-LongName Tar (`tar_util.goose`)
+//   - Z3-Invariant `BitPackedSoA`, `#mono` Elias-Fano, `SplitSoA`, `BranchPolicy`, `FastLanes`
+// Zero C++ edits, zero new `stdlib/` files, 0 storage coupling, 100% pure Goose.
 namespace gfork_pack;
 
-import bitpacked_soa, elias_fano, split_soa, branch_policy, fastlanes;
+import bitpacked_soa, elias_fano, split_soa, branch_policy, fastlanes, pac, riblt, tar_util;
 
-const PACKAGE_VERSION: const u8[:] = "0.2.0";
+const PACKAGE_VERSION: const u8[:] = "0.3.0";

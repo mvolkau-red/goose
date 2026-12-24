@@ -7,7 +7,7 @@ import std, os, blake3;
 import gfork_tla;
 import gfork_sm;
 import gfork_prism;
-import tar_util from "../tools";
+import gfork_pack.tar_util;
 
 fn test_1_tla_17_self_test() -> bool {
     var msg: u8[>..] = [];
