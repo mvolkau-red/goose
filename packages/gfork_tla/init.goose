@@ -188,10 +188,17 @@ fn run_init(opts: const InitOpts&, out_msg: u8[>..]&) -> i64 {
 
     var marker: u8[>..] = [];
     fs::join(marker, store_dir, "store.v1");
-    let _ = init_write_if_needed(marker, "{\"schema\":\"gfork.store.v1\",\"hash\":\"blake3-256\",\"layout\":\"cas.v2\"}\n", false, created);
     var gi: u8[>..] = [];
     fs::join(gi, store_dir, ".gitignore");
-    let _ = init_write_if_needed(gi, "*\n", false, created);
+    var ga: u8[>..] = [];
+    fs::join(ga, store_dir, ".gitattributes");
+    let had_gi = file_exists(gi);
+    let had_ga = file_exists(ga);
+    var sid: u8[>..] = [];
+    let sv_created, _ = cas::ensure_gfork_store(store_dir, true, sid);
+    if sv_created { let _ = csr::csr_push(created, marker); }
+    if !had_gi && file_exists(gi) { let _ = csr::csr_push(created, gi); }
+    if !had_ga && file_exists(ga) { let _ = csr::csr_push(created, ga); }
 
     // 2. Discover nested multi-`.cfg` targets & `lib` dirs.
     var targets: Target[>..] = [];
@@ -235,7 +242,7 @@ fn run_init(opts: const InitOpts&, out_msg: u8[>..]&) -> i64 {
         rel_to_root(root, t.cfg, rc);
         json_esc_into(cfg_json, rc);
     }
-    cfg_json.append("],\n  \"forbidden_paths\": [\".gfork/\", \"states/\", \"metadir/\", \".cache/\"],\n  \"trace_doc\": \"\",\n  \"fault_manifest_globs\": [],\n  \"state_files\": [],\n  \"generated_hashes\": []\n}\n");
+    cfg_json.append("],\n  \"forbidden_paths\": [\".gfork/cas/\", \".gfork/local/\", \".gfork/tmp/\", \".gfork/mem/\", \".gfork/episodes/\", \"states/\", \"metadir/\", \".cache/\"],\n  \"trace_doc\": \"\",\n  \"fault_manifest_globs\": [],\n  \"state_files\": [],\n  \"generated_hashes\": []\n}\n");
     var tla_json_p: u8[>..] = [];
     fs::join(tla_json_p, store_dir, "tla.json");
     let _ = init_write_if_needed(tla_json_p, cfg_json, opts.force, created);

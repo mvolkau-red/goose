@@ -1,7 +1,7 @@
-// Stage 49C: Unified 8-Verb Agent Memory & Verified Codebase Search CLI / MCP / `0x474B` UDS Daemon (`tools/cli/gmem.goose`)
+// Stage 49C + Step 52-0 (`CP-210a`): Unified 9-Verb Agent Memory, Verified SDLC Ledger & Search CLI / MCP / UDS
 //
-// 8-Verb Singular DX (~290-tok LLM schema):
-//   gmem wake   [--dir <root>] [--query <q>] [--budget <tok>] [--tenant <id>] [--format=text|json]
+// 9-Verb Singular DX (~340-tok LLM schema):
+//   gmem wake   [--dir <root>] [--query <q>] [--budget <tok>] [--role=researcher|implementor|verifier] [--next] [--tenant <id>] [--format=text|json]
 //   gmem find   <query> [--dir <root>] [--top <k>] [--mode=all|files|grep|mem] [--format=text|json]
 //   gmem zoom   <node_id> [--level=0|1|2|3] [--dir <root>] [--tenant <id>]
 //   gmem note   <title> <summary> [--raw <t>] [--tier=draft|user|untrusted] [--essential] [--ast-file <f>] [--dir <root>] [--tenant <id>]
@@ -9,6 +9,7 @@
 //   gmem nap    [--mode=fast] [--keep-head <n>] [--keep-tail <n>] [--dir <root>]
 //   gmem sync   <fork|merge|conflicts|export|import> [arg] [--dir <root>]
 //   gmem verify [--dir <root>] [--file <f.goose>] [--format=text|json]
+//   gmem sdlc   <status|add|claim|submit|verify|merge|friction|resolve|flush|conflicts|charter|fold|plan> [...]
 // Plus setup & zero-spawn servers:
 //   gmem init   [--dir <root>]
 //   gmem serve  --mcp [--dir <root>]
@@ -20,16 +21,13 @@ import gfork_mem;
 import sidecar;
 import tcp;
 
-// Workspace-local default key for `.gfmem` persistence (derived deterministically from store root).
+// Portable store key derived from `.gfork/store.v1` `"store_id"` (identical across Win11/WSL2/Hetzner/worktrees!).
 fn derive_store_key(root_dir: const u8[:]) -> u8[32] {
-    var seed: u8[>..] = [];
-    format(seed, "gmem-local-v1|", root_dir);
-    return blake3::hash(seed[..]);
+    return gfork_mem::derive_portable_store_key(root_dir);
 }
 
 fn now_ms_u64() -> u64 {
-    let t = time_ns() / 1000000;
-    return if t > 0 { t as! u64 } else { 1700000000000 };
+    return gfork_mem::sdlc_now_ms();
 }
 
 fn mem_bundle_path(root_dir: const u8[:], out: u8[>..]&) {
@@ -55,22 +53,17 @@ fn load_store(root_dir: const u8[:], st: gfork_mem::MemStore&) -> bool {
 }
 
 fn save_store(root_dir: const u8[:], st: const gfork_mem::MemStore&) -> bool {
+    var sid: u8[>..] = [];
+    if !gfork_mem::ensure_store_v1(root_dir, sid) { return false; }
     var mem_dir: u8[>..] = [];
     fs::join(mem_dir, root_dir, ".gfork/mem");
     let _ = fs::make_dirs(mem_dir[..]);
     var p: u8[>..] = [];
     mem_bundle_path(root_dir, p);
-    var tmp_p: u8[>..] = [];
-    format(tmp_p, p[..], ".tmp.", pid());
     var raw: u8[>..] = [];
     let key = derive_store_key(root_dir);
     if !gfork_mem::gfmem_export(st, key, raw) { return false; }
-    if !write_file(tmp_p[..], raw[..]) { return false; }
-    if !rename_file(tmp_p[..], p[..]) {
-        let _ = delete_file(tmp_p[..]);
-        return false;
-    }
-    return true;
+    return write_file_atomic(p[..], raw[..]);
 }
 
 pure fn is_safe_branch_name(s: const u8[:]) -> bool {
@@ -95,11 +88,8 @@ fn cmd_init(root_dir: const u8[:], as_json: bool) -> i64 {
     fs::join(cdir, gdir[..], "cas");
     let _ = fs::make_dirs(mdir[..]);
     let _ = fs::make_dirs(cdir[..]);
-    var sv: u8[>..] = [];
-    fs::join(sv, gdir[..], "store.v1");
-    if !file_exists(sv[..]) {
-        let _ = write_file(sv[..], "{\"schema\":\"gfork.store.v1\",\"cas\":\"cas.v2\",\"mem\":\"mem/store.gfmem\"}\n");
-    }
+    var sid: u8[>..] = [];
+    let _ = gfork_mem::ensure_store_v1(root_dir, sid);
     var st = gfork_mem::MemStore { .. };
     gfork_mem::mem_store_init(st, root_dir);
     var bp: u8[>..] = [];
@@ -124,12 +114,29 @@ fn cmd_init(root_dir: const u8[:], as_json: bool) -> i64 {
 }
 
 fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: u32,
-            as_json: bool, out_s: u8[>..]&) -> i64 {
+            role: const u8[:], want_next: bool, as_json: bool, out_s: u8[>..]&) -> i64 {
     var st = gfork_mem::MemStore { .. };
     if !load_store(root_dir, st) {
         eprint("gmem wake: corrupt or tampered .gfork/mem/store.gfmem (fail-closed)");
         return 1;
     }
+    var sdlc_st = gfork_mem::SdlcState {};
+    if !gfork_mem::sdlc_load_state(root_dir, sdlc_st) {
+        eprint("gmem wake: corrupt or tampered .gfork/sdlc.jsonl (fail-closed)");
+        return 1;
+    }
+    let has_sdlc = sdlc_st.events_total > 0;
+    var charter_txt: u8[>..] = [];
+    var charter_tok: i64 = 0;
+    var agents_hx: u8[>..] = [];
+    let _ = gfork_mem::sdlc_agents_prose_hash(root_dir, agents_hx);
+    if role.len > 0 && has_sdlc {
+        charter_tok = gfork_mem::sdlc_format_charter_slice(sdlc_st, role, agents_hx[..], charter_txt);
+    }
+    let next_i = if has_sdlc && (want_next || role == "implementor") {
+        gfork_mem::sdlc_pick_next_contracted(sdlc_st)
+    } else { -1 };
+
     var nids: u32[>..] = [];
     var scores: f64[>..] = [];
     if query.len > 0 {
@@ -147,13 +154,59 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
             scores.push(boost + sp.trust * 0.5);
         }
     }
+    let mem_budget = max(budget_tok - charter_tok, 0);
     var packed: gfork_mem::ZoomPick[>..] = [];
-    let used_tok = gfork_mem::pack_zoom_budget(st, tenant, nids[..], scores[..], budget_tok,
+    let used_tok = gfork_mem::pack_zoom_budget(st, tenant, nids[..], scores[..], mem_budget,
                                                gfork_mem::TrustTier.SessionDraft, packed);
     out_s.clear();
     if as_json {
         format(out_s, "{\"ok\":true,\"verb\":\"wake\",\"nodes\":", packed.len,
-               ",\"used_tok\":", used_tok, ",\"budget_tok\":", budget_tok, ",\"items\":[");
+               ",\"used_tok\":", used_tok + charter_tok, ",\"budget_tok\":", budget_tok,
+               ",\"charter_tok\":", charter_tok);
+        if role.len > 0 {
+            out_s.append(",\"role\":"); json::format_string(out_s, role);
+        }
+        if charter_txt.len > 0 {
+            out_s.append(",\"charter\":"); json::format_string(out_s, charter_txt[..]);
+            format(out_s, ",\"charter_rev\":", sdlc_st.active_charter.rev);
+        }
+        if agents_hx.len > 0 {
+            out_s.append(",\"agents_hash\":"); json::format_string(out_s, agents_hx[..]);
+        }
+        if next_i >= 0 {
+            let ne = sdlc_st.entities[next_i];
+            out_s.append(",\"next_ticket\":{\"id\":"); json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, ne.id));
+            out_s.append(",\"stage\":"); json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, ne.stage));
+            out_s.append(",\"cone\":"); json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, ne.cone));
+            out_s.append(",\"status\":"); json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, ne.status));
+            out_s.append(",\"title\":"); json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, ne.title));
+            out_s.append(",\"summary\":"); json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, ne.summary));
+            out_s.push('}');
+        }
+        if role.len > 0 && has_sdlc {
+            out_s.append(",\"kills\":[");
+            var kc: i64 = 0;
+            for e in sdlc_st.entities {
+                if kc >= 8 { break; }
+                if gfork_mem::sdlc_str(sdlc_st, e.kind) == "KILL" || gfork_mem::sdlc_str(sdlc_st, e.status) == "KILLED" {
+                    if kc > 0 { out_s.push(','); }
+                    json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, e.id));
+                    kc += 1;
+                }
+            }
+            out_s.append("],\"lessons\":[");
+            var lc: i64 = 0;
+            for e in sdlc_st.entities {
+                if lc >= 6 { break; }
+                if gfork_mem::sdlc_str(sdlc_st, e.kind) == "LESSON" {
+                    if lc > 0 { out_s.push(','); }
+                    json::format_string(out_s, gfork_mem::sdlc_str(sdlc_st, e.title));
+                    lc += 1;
+                }
+            }
+            out_s.push(']');
+        }
+        out_s.append(",\"items\":[");
         for i in 0..packed.len {
             if i > 0 { out_s.push(','); }
             let it = packed[i];
@@ -167,7 +220,44 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
         }
         out_s.append("]}\n");
     } else {
-        format(out_s, "gmem wake: ", packed.len, " item(s), ", used_tok, "/", budget_tok, " tok\n");
+        format(out_s, "gmem wake: ", packed.len, " item(s), ", used_tok + charter_tok, "/", budget_tok, " tok");
+        if role.len > 0 { format(out_s, " [role=", role, ", charter_tok=", charter_tok, "]"); }
+        out_s.push('\n');
+        if charter_txt.len > 0 { out_s.append(charter_txt[..]); }
+        if next_i >= 0 {
+            let ne = sdlc_st.entities[next_i];
+            format(out_s, "NEXT TICKET: [", gfork_mem::sdlc_str(sdlc_st, ne.id), "] (",
+                   gfork_mem::sdlc_str(sdlc_st, ne.stage), ", cone=", gfork_mem::sdlc_str(sdlc_st, ne.cone),
+                   ", status=", gfork_mem::sdlc_str(sdlc_st, ne.status), ") ", gfork_mem::sdlc_str(sdlc_st, ne.title), "\n");
+            let nsum = gfork_mem::sdlc_str(sdlc_st, ne.summary);
+            if nsum.len > 0 { format(out_s, "  scope: ", nsum, "\n"); }
+        }
+        if (role == "researcher" || role == "implementor") && has_sdlc {
+            var tk: i64 = 0;
+            for e in sdlc_st.entities {
+                if tk >= 6 { break; }
+                if gfork_mem::sdlc_str(sdlc_st, e.kind) == "KILL" || gfork_mem::sdlc_str(sdlc_st, e.status) == "KILLED" {
+                    format(out_s, "  [KILL] ", gfork_mem::sdlc_str(sdlc_st, e.id), ": ", gfork_mem::sdlc_str(sdlc_st, e.title), "\n");
+                    tk += 1;
+                }
+            }
+            var tl: i64 = 0;
+            for e in sdlc_st.entities {
+                if tl >= 4 { break; }
+                if gfork_mem::sdlc_str(sdlc_st, e.kind) == "LESSON" {
+                    format(out_s, "  [LESSON] ", gfork_mem::sdlc_str(sdlc_st, e.title), ": ", gfork_mem::sdlc_str(sdlc_st, e.summary), "\n");
+                    tl += 1;
+                }
+            }
+        }
+        if role == "verifier" && has_sdlc {
+            for e in sdlc_st.entities {
+                if gfork_mem::sdlc_str(sdlc_st, e.kind) == "REQ" && gfork_mem::sdlc_str(sdlc_st, e.status) == "IMPL_SUBMITTED" {
+                    format(out_s, "  [AWAITING-VERIFY] ", gfork_mem::sdlc_str(sdlc_st, e.id), " (impl=",
+                           gfork_mem::sdlc_str(sdlc_st, e.impl_actor), "): ", gfork_mem::sdlc_str(sdlc_st, e.title), "\n");
+                }
+            }
+        }
         for it in packed {
             format(out_s, "  #", it.node_id, " [L", it.zoom_level, ", ", it.tok_est, "t] ",
                    gfork_mem::mem_node_l0(st, it.node_id), ": ",
@@ -383,10 +473,13 @@ fn cmd_sync(root_dir: const u8[:], sub: const u8[:], arg: const u8[:], as_json: 
     }
     if sub == "fork" {
         if !is_safe_branch_name(arg) { eprint("gmem sync fork: invalid branch name (expected [A-Za-z0-9._-])"); return 2; }
+        var mdir: u8[>..] = [];
+        fs::join(mdir, root_dir, ".gfork/mem");
+        let _ = fs::make_dirs(mdir[..]);
         var fp: u8[>..] = [];
         format(fp, root_dir, "/.gfork/mem/branch_", arg, ".gfmem");
         var raw: u8[>..] = [];
-        if !gfork_mem::gfmem_export(st, key, raw) || !write_file(fp[..], raw[..]) { return 1; }
+        if !gfork_mem::gfmem_export(st, key, raw) || !write_file_atomic(fp[..], raw[..]) { return 1; }
         if as_json { format(out_s, "{\"ok\":true,\"verb\":\"sync\",\"sub\":\"fork\",\"branch\":"); json::format_string(out_s, arg); out_s.append("}\n"); }
         else { format(out_s, "gmem sync fork: snapshot -> ", fp[..], "\n"); }
         return 0;
@@ -396,9 +489,14 @@ fn cmd_sync(root_dir: const u8[:], sub: const u8[:], arg: const u8[:], as_json: 
         var r2 = gfork_mem::MemSyncReplica { .. };
         gfork_mem::sync_replica_init(r1, 1);
         for i in 0..st.spans.len {
-            if st.chunk_live[i] != 0 { gfork_mem::sync_put_claim(r1, i as! u64, st.provs[i].blake3_hash); }
+            let sp = st.spans[i];
+            if st.chunk_live[i] == 0 || (sp.flags & gfork_mem::MEM_FLAG_STALE_AST) != 0 ||
+               sp.valid_to_lsn != 0 || sp.trust == 0 { continue; }
+            var ek_s: u8[>..] = [];
+            format(ek_s, st.provs[i].tenant_id, "|", gfork_mem::mem_node_l0(st, i as! u32));
+            gfork_mem::sync_put_claim(r1, gfork_mem::claim_ledger_fnv1a64(ek_s[..]), st.provs[i].blake3_hash);
         }
-        let _ = gfork_mem::sync_replica_fork(r1, 2, 1, r2);
+        gfork_mem::sync_replica_init(r2, 2, 1);
         var imported_merge: i64 = 0;
         if arg.len > 0 {
             var fp: u8[>..] = [];
@@ -421,12 +519,36 @@ fn cmd_sync(root_dir: const u8[:], sub: const u8[:], arg: const u8[:], as_json: 
                 return 1;
             }
             for i in 0..bst.spans.len {
-                if bst.chunk_live[i] != 0 { gfork_mem::sync_put_claim(r2, i as! u64, bst.provs[i].blake3_hash); }
+                let sp = bst.spans[i];
+                if bst.chunk_live[i] == 0 || (sp.flags & gfork_mem::MEM_FLAG_STALE_AST) != 0 ||
+                   sp.valid_to_lsn != 0 || sp.trust == 0 { continue; }
+                var ek_s: u8[>..] = [];
+                format(ek_s, bst.provs[i].tenant_id, "|", gfork_mem::mem_node_l0(bst, i as! u32));
+                gfork_mem::sync_put_claim(r2, gfork_mem::claim_ledger_fnv1a64(ek_s[..]), bst.provs[i].blake3_hash);
             }
             if sub == "merge" {
-                let n_m, ok_m = gfork_mem::gfmem_import(braw[..], key, st, now_ms_u64());
-                if !ok_m || !save_store(root_dir, st) { return 1; }
-                imported_merge = n_m;
+                let now_m = now_ms_u64();
+                for i in 0..bst.spans.len {
+                    let bsp = bst.spans[i];
+                    if bst.chunk_live[i] == 0 || (bsp.flags & gfork_mem::MEM_FLAG_STALE_AST) != 0 { continue; }
+                    let bpv = bst.provs[i];
+                    var dup = false;
+                    for j in 0..st.spans.len {
+                        if st.chunk_live[j] != 0 && st.provs[j].tenant_id == bpv.tenant_id &&
+                           st.provs[j].blake3_hash[..] == bpv.blake3_hash[..] {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if dup { continue; }
+                    let l0 = gfork_mem::mem_node_l0(bst, i as! u32);
+                    let l1 = gfork_mem::mem_node_l1(bst, i as! u32);
+                    let _, ok_p = gfork_mem::mem_put_node(st, bpv.tenant_id, gfork_mem::trust_from_u8(bsp.trust),
+                                                          bsp.flags, l0, l1, l1, bpv.ast_hash, bpv.hlc, now_m, false);
+                    if !ok_p { return 1; }
+                    imported_merge += 1;
+                }
+                if imported_merge > 0 && !save_store(root_dir, st) { return 1; }
             }
         }
         gfork_mem::sync_merge(r1, r2);
@@ -477,8 +599,528 @@ fn cmd_verify(root_dir: const u8[:], target_file: const u8[:], as_json: bool, ou
     return if ok_all { 0 } else { 1 };
 }
 
-// Stdio MCP JSON-RPC 2.0 server (`gmem serve --mcp`) exposing the 8-verb ~290-tok tool schema!
-const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and FSST train\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}}]}";
+// ---- 9th Multiplexed Verb: `gmem sdlc` (status|add|claim|submit|verify|merge|friction|resolve|flush|conflicts|charter|fold|plan) ----
+
+fn parse_weights_csv(csv: const u8[:], out: gfork_mem::CharterWeights&) -> bool {
+    var vals: f32[5] = [0.0; 5];
+    var cnt: i64 = 0;
+    var ok_all = true;
+    each_split(csv, ',') { tok_raw =>
+        let t = trim(tok_raw);
+        if t.len == 0 || cnt >= 5 { ok_all = false; }
+        else {
+            var r = json::reader(t);
+            let fv = json::read_number(r);
+            if !json::finish(r) { ok_all = false; }
+            else { vals[cnt] = fv as f32; cnt += 1; }
+        }
+    };
+    if !ok_all || cnt != 5 { return false; }
+    out = gfork_mem::CharterWeights {
+        w_simplicity: vals[0], w_perf_enabler: vals[1], w_safety: vals[2],
+        w_gen_reuse: vals[3], w_dx: vals[4],
+    };
+    return gfork_mem::charter_weights_valid(out);
+}
+
+fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bool, out_s: u8[>..]&) -> i64 {
+    out_s.clear();
+    var root_buf: u8[>..] = [];
+    root_buf.append(root_dir_in);
+    var as_json = as_json_in;
+    if av.len == 0 {
+        var st = gfork_mem::SdlcState {};
+        if !gfork_mem::sdlc_load_state(root_buf[..], st) { eprint("gmem sdlc: corrupt .gfork/sdlc.jsonl"); return 1; }
+        gfork_mem::sdlc_format_status(st, as_json, out_s);
+        return 0;
+    }
+    let sub = av[0];
+    // Parse shared `gmem sdlc` options (including `--dir` safely so option values never hijack `--dir`!).
+    var s_kind: u8[>..] = []; s_kind.append("REQ");
+    var s_id: u8[>..] = [];
+    var s_status: u8[>..] = [];
+    var s_stage: u8[>..] = [];
+    var s_cone: u8[>..] = [];
+    var s_title: u8[>..] = [];
+    var s_summary: u8[>..] = [];
+    var s_deps: u8[>..] = [];
+    var s_edge: u8[>..] = [];
+    var s_actor: u8[>..] = [];
+    var s_by: u8[>..] = [];
+    var s_prev: u8[>..] = [];
+    var s_teach: u8[>..] = [];
+    var s_accept: u8[>..] = [];
+    var s_skip: u8[>..] = [];
+    var s_kill: u8[>..] = [];
+    var s_weights: u8[>..] = [];
+    var s_out_plan: u8[>..] = [];
+    var s_mutants: i64 = 0;
+    var s_max_wip: i64 = -1;
+    var s_max_vq: i64 = -1;
+    var s_pass = false;
+    var s_reject = false;
+    var pos: (const u8[:])[>..] = [];
+    var i: i64 = 1;
+    while i < av.len {
+        let a = av[i];
+        if a == "--json" || a == "--format=json" { as_json = true; }
+        else if a == "--format=text" { as_json = false; }
+        else if a == "--pass" { s_pass = true; }
+        else if a == "--reject" { s_reject = true; }
+        else if a == "--dir" && i + 1 < av.len { root_buf.clear(); root_buf.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--dir=") { root_buf.clear(); root_buf.append(a[6..]); }
+        else if a == "--kind" && i + 1 < av.len { s_kind.clear(); s_kind.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--kind=") { s_kind.clear(); s_kind.append(a[7..]); }
+        else if a == "--id" && i + 1 < av.len { s_id.clear(); s_id.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--id=") { s_id.clear(); s_id.append(a[5..]); }
+        else if a == "--status" && i + 1 < av.len { s_status.clear(); s_status.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--status=") { s_status.clear(); s_status.append(a[9..]); }
+        else if a == "--stage" && i + 1 < av.len { s_stage.clear(); s_stage.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--stage=") { s_stage.clear(); s_stage.append(a[8..]); }
+        else if a == "--cone" && i + 1 < av.len { s_cone.clear(); s_cone.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--cone=") { s_cone.clear(); s_cone.append(a[7..]); }
+        else if a == "--title" && i + 1 < av.len { s_title.clear(); s_title.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--title=") { s_title.clear(); s_title.append(a[8..]); }
+        else if a == "--summary" && i + 1 < av.len { s_summary.clear(); s_summary.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--summary=") { s_summary.clear(); s_summary.append(a[10..]); }
+        else if a == "--deps" && i + 1 < av.len { s_deps.clear(); s_deps.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--deps=") { s_deps.clear(); s_deps.append(a[7..]); }
+        else if a == "--edge" && i + 1 < av.len { s_edge.clear(); s_edge.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--edge=") { s_edge.clear(); s_edge.append(a[7..]); }
+        else if a == "--actor" && i + 1 < av.len { s_actor.clear(); s_actor.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--actor=") { s_actor.clear(); s_actor.append(a[8..]); }
+        else if a == "--by" && i + 1 < av.len { s_by.clear(); s_by.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--by=") { s_by.clear(); s_by.append(a[5..]); }
+        else if a == "--prev" && i + 1 < av.len { s_prev.clear(); s_prev.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--prev=") { s_prev.clear(); s_prev.append(a[7..]); }
+        else if a == "--teach" && i + 1 < av.len { s_teach.clear(); s_teach.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--teach=") { s_teach.clear(); s_teach.append(a[8..]); }
+        else if a == "--accept" && i + 1 < av.len { s_accept.clear(); s_accept.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--accept=") { s_accept.clear(); s_accept.append(a[9..]); }
+        else if a == "--skip" && i + 1 < av.len { s_skip.clear(); s_skip.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--skip=") { s_skip.clear(); s_skip.append(a[7..]); }
+        else if a == "--kill" && i + 1 < av.len { s_kill.clear(); s_kill.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--kill=") { s_kill.clear(); s_kill.append(a[7..]); }
+        else if a == "--weights" && i + 1 < av.len { s_weights.clear(); s_weights.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--weights=") { s_weights.clear(); s_weights.append(a[10..]); }
+        else if a == "--out" && i + 1 < av.len { s_out_plan.clear(); s_out_plan.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--out=") { s_out_plan.clear(); s_out_plan.append(a[6..]); }
+        else if a == "--mutants" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 0 { eprint("gmem sdlc: invalid --mutants"); return 2; }
+            s_mutants = v; i += 1;
+        } else if starts_with(a, "--mutants=") {
+            let v, ok = parse_int(a[10..]);
+            if !ok || v < 0 { eprint("gmem sdlc: invalid --mutants"); return 2; }
+            s_mutants = v;
+        } else if a == "--max-wip" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 1 { eprint("gmem sdlc: invalid --max-wip"); return 2; }
+            s_max_wip = v; i += 1;
+        } else if starts_with(a, "--max-wip=") {
+            let v, ok = parse_int(a[10..]);
+            if !ok || v < 1 { eprint("gmem sdlc: invalid --max-wip"); return 2; }
+            s_max_wip = v;
+        } else if a == "--max-verify-queue" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 1 { eprint("gmem sdlc: invalid --max-verify-queue"); return 2; }
+            s_max_vq = v; i += 1;
+        } else if starts_with(a, "--max-verify-queue=") {
+            let v, ok = parse_int(a[19..]);
+            if !ok || v < 1 { eprint("gmem sdlc: invalid --max-verify-queue"); return 2; }
+            s_max_vq = v;
+        } else if a.len > 0 && a[0] == '-' {
+            eprint("gmem sdlc: unknown option: ", a);
+            return 2;
+        } else {
+            pos.push(a);
+        }
+        i += 1;
+    }
+    let root_dir: const u8[:] = root_buf[..];
+
+    if sub == "status" {
+        var st = gfork_mem::SdlcState {};
+        if !gfork_mem::sdlc_load_state(root_dir, st) { eprint("gmem sdlc status: corrupt ledger"); return 1; }
+        gfork_mem::sdlc_format_status(st, as_json, out_s);
+        return 0;
+    }
+    if sub == "flush" {
+        let nf, ok = gfork_mem::sdlc_flush_inbox(root_dir);
+        if !ok { eprint("gmem sdlc flush: failed"); return 1; }
+        if as_json { format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"flush\",\"flushed\":", nf, "}\n"); }
+        else { format(out_s, "gmem sdlc flush: flushed ", nf, " inbox event(s)\n"); }
+        return 0;
+    }
+    if sub == "conflicts" {
+        var st = gfork_mem::SdlcState {};
+        if !gfork_mem::sdlc_load_state(root_dir, st) { return 1; }
+        if as_json {
+            format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"conflicts\",\"count\":", st.conflict_count, ",\"items\":[");
+            var first = true;
+            for e in st.entities {
+                if e.n_heads <= 1 { continue; }
+                if !first { out_s.push(','); }
+                first = false;
+                out_s.append("{\"id\":"); json::format_string(out_s, gfork_mem::sdlc_str(st, e.id));
+                format(out_s, ",\"siblings\":", e.n_heads, ",\"notes\":");
+                json::format_string(out_s, gfork_mem::sdlc_str(st, e.sibling_notes));
+                out_s.push('}');
+            }
+            out_s.append("]}\n");
+        } else {
+            format(out_s, "gmem sdlc conflicts: ", st.conflict_count, "\n");
+            for e in st.entities {
+                if e.n_heads > 1 {
+                    format(out_s, "  [CONFLICT] ", gfork_mem::sdlc_str(st, e.id), " (", e.n_heads, " siblings)\n");
+                }
+            }
+        }
+        return 0;
+    }
+    if sub == "add" || sub == "emit" {
+        if s_id.len == 0 && pos.len > 0 { s_id.append(pos[0]); }
+        if s_title.len == 0 && pos.len > 1 { s_title.append(pos[1]); }
+        if s_id.len == 0 { eprint("gmem sdlc add: missing --id <id>"); return 2; }
+        // Prevent bypassing lifecycle/charter gates via raw `add`!
+        let k = s_kind[..];
+        if k != "REQ" && k != "SPEC" && k != "KILL" && k != "LESSON" && k != "FRICTION" {
+            eprint("gmem sdlc add: kind must be REQ|SPEC|KILL|LESSON|FRICTION (use charter/claim/verify/merge for transitions)");
+            return 1;
+        }
+        let eff_st: const u8[:] = if s_status.len > 0 { s_status[..] } else if k == "KILL" { "KILLED" } else { "PROPOSED" };
+        if eff_st != "PROPOSED" && eff_st != "EXPERIMENT" && eff_st != "DRAFT" &&
+           eff_st != "CONTRACTED" && eff_st != "KILLED" {
+            eprint("gmem sdlc add: privileged status '", eff_st, "' requires claim/submit/verify/merge");
+            return 1;
+        }
+        var ev = gfork_mem::SdlcEvent { rev: 1 };
+        ev.kind.append(k);
+        ev.id.append(s_id[..]);
+        ev.status.append(eff_st);
+        ev.stage.append(s_stage[..]);
+        ev.cone.append(s_cone[..]);
+        let is_human = s_by[..] == "human";
+        ev.actor.append(if s_actor.len > 0 { s_actor[..] } else if is_human { "human" } else { "agent" });
+        ev.tier.append(if is_human { "user" } else { "draft" });
+        ev.prev.append(s_prev[..]);
+        ev.title.append(if s_title.len > 0 { s_title[..] } else { s_id[..] });
+        ev.summary.append(s_summary[..]);
+        ev.deps.append(s_deps[..]);
+        ev.edge.append(s_edge[..]);
+        ev.teach.append(s_teach[..]);
+        var eh: u8[>..] = [];
+        if !gfork_mem::sdlc_emit_inbox(root_dir, ev, eh) {
+            eprint("gmem sdlc add: rejected (check kind/status/edge/UserAuthored barrier)");
+            return 1;
+        }
+        if as_json {
+            format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"add\",\"id\":");
+            json::format_string(out_s, ev.id[..]);
+            format(out_s, ",\"ev_hash\":\"", eh[..], "\"}\n");
+        } else {
+            format(out_s, "gmem sdlc add: queued ", ev.kind[..], " ", ev.id[..], " (", eh[..12], ")\n");
+        }
+        return 0;
+    }
+    if sub == "claim" || sub == "submit" || sub == "verify" || sub == "merge" || sub == "friction" || sub == "resolve" {
+        if s_id.len == 0 && pos.len > 0 { s_id.append(pos[0]); }
+        if s_id.len == 0 { eprint("gmem sdlc ", sub, ": missing <id>"); return 2; }
+        var st = gfork_mem::SdlcState {};
+        if !gfork_mem::sdlc_load_state(root_dir, st) { eprint("gmem sdlc ", sub, ": corrupt ledger"); return 1; }
+        let idx = gfork_mem::sdlc_find_entity(st, s_id[..]);
+        if sub != "friction" && idx < 0 { eprint("gmem sdlc ", sub, ": unknown id ", s_id[..]); return 1; }
+        if sub != "friction" && sub != "resolve" && st.entities[idx].n_heads > 1 {
+            eprint("gmem sdlc ", sub, ": unresolved MVReg conflict on ", s_id[..], " (run `gmem sdlc resolve` first)");
+            return 1;
+        }
+        var ev = gfork_mem::SdlcEvent { rev: if idx >= 0 { st.entities[idx].rev + 1 } else { 1 } };
+        let act_s: const u8[:] = if s_actor.len > 0 { s_actor[..] } else if s_by.len > 0 { s_by[..] } else { "agent" };
+        ev.actor.append(act_s);
+        ev.tier.append(if s_by[..] == "human" { "user" } else { "draft" });
+        ev.id.append(s_id[..]);
+        if idx >= 0 { ev.prev.append(gfork_mem::sdlc_str(st, st.entities[idx].head_hashes)); }
+        if sub == "claim" {
+            let e = st.entities[idx];
+            let es = gfork_mem::sdlc_str(st, e.status);
+            if es != "CONTRACTED" && es != "REJECTED" {
+                eprint("gmem sdlc claim: ticket ", s_id[..], " is ", es, " (expected CONTRACTED|REJECTED)");
+                return 1;
+            }
+            if st.wip_claimed >= st.active_charter.max_wip {
+                eprint("gmem sdlc claim: TOC WIP rope cap hit (claimed=", st.wip_claimed, "/", st.active_charter.max_wip, ")");
+                return 1;
+            }
+            let econe = gfork_mem::sdlc_str(st, e.cone);
+            let eid = gfork_mem::sdlc_str(st, e.id);
+            if econe.len > 0 {
+                for oe in st.entities {
+                    let oest = gfork_mem::sdlc_str(st, oe.status);
+                    if gfork_mem::sdlc_str(st, oe.id) != eid &&
+                       (oest == "CLAIMED" || oest == "IMPL_SUBMITTED" || oest == "VERIFIED") {
+                        if gfork_mem::sdlc_str(st, oe.cone) == econe {
+                            eprint("gmem sdlc claim: cone collision on '", econe, "' with ", gfork_mem::sdlc_str(st, oe.id));
+                            return 1;
+                        }
+                    }
+                }
+            }
+            ev.kind.append("IMPL");
+            ev.status.append("CLAIMED");
+        } else if sub == "submit" {
+            let e = st.entities[idx];
+            if gfork_mem::sdlc_str(st, e.status) != "CLAIMED" { eprint("gmem sdlc submit: ticket must be CLAIMED"); return 1; }
+            if st.wip_verify_queue >= st.active_charter.max_vq {
+                eprint("gmem sdlc submit: TOC verify-queue rope cap hit (", st.wip_verify_queue, "/", st.active_charter.max_vq, ")");
+                return 1;
+            }
+            ev.kind.append("IMPL");
+            ev.status.append("IMPL_SUBMITTED");
+            ev.spec_hash.append(gfork_mem::sdlc_str(st, e.spec_hash));
+        } else if sub == "verify" {
+            let e = st.entities[idx];
+            if gfork_mem::sdlc_str(st, e.status) != "IMPL_SUBMITTED" { eprint("gmem sdlc verify: ticket must be IMPL_SUBMITTED"); return 1; }
+            if (s_pass && s_reject) || (!s_pass && !s_reject) {
+                eprint("gmem sdlc verify: pass exactly one of --pass or --reject");
+                return 2;
+            }
+            let ia = gfork_mem::sdlc_str(st, e.impl_actor);
+            if s_pass && (ia.len == 0 || act_s == ia || s_mutants > 0) {
+                eprint("gmem sdlc verify: fail-closed (verifier!=impl, impl_actor non-empty, mutants==0 required)");
+                return 1;
+            }
+            ev.kind.append("VERIFY");
+            ev.status.append(if s_pass { "VERIFIED" } else { "REJECTED" });
+            ev.tier.clear(); ev.tier.append("verifier");
+            ev.spec_hash.append(gfork_mem::sdlc_str(st, e.spec_hash));
+            ev.mutants = s_mutants;
+            ev.summary.append(s_summary[..]);
+        } else if sub == "merge" {
+            let e = st.entities[idx];
+            let va = gfork_mem::sdlc_str(st, e.verify_actor);
+            let ia = gfork_mem::sdlc_str(st, e.impl_actor);
+            let sh = gfork_mem::sdlc_str(st, e.spec_hash);
+            let vh = gfork_mem::sdlc_str(st, e.verify_hash);
+            if gfork_mem::sdlc_str(st, e.status) != "VERIFIED" || !e.verify_ok || e.mutants != 0 ||
+               va.len == 0 || va == ia || (sh.len > 0 && vh != sh) {
+                eprint("gmem sdlc merge: fail-closed (requires fresh independent VERIFIED pass with 0 mutants)");
+                return 1;
+            }
+            ev.kind.append("REQ");
+            ev.status.append("MERGED");
+            ev.spec_hash.append(sh);
+        } else if sub == "friction" {
+            ev.kind.append("FRICTION");
+            ev.id.clear(); format(ev.id, "friction:", s_id[..], ":", gfork_mem::sdlc_now_ms() & 0xFFFF);
+            ev.status.append("PROPOSED");
+            ev.deps.append(s_id[..]);
+            ev.edge.append("BLOCKS");
+            ev.title.append(if s_title.len > 0 { s_title[..] } else { "Implementor friction" });
+            ev.summary.append(if s_summary.len > 0 { s_summary[..] } else if pos.len > 1 { pos[1] } else { "Blocker logged" });
+            ev.prev.clear();
+        } else { // resolve
+            let rkind = gfork_mem::sdlc_str(st, st.entities[idx].kind);
+            ev.kind.append(rkind);
+            ev.status.append(gfork_mem::sdlc_str(st, st.entities[idx].status));
+            ev.prev.clear(); ev.prev.append("*");
+            ev.summary.append(if s_summary.len > 0 { s_summary[..] } else if pos.len > 1 { pos[1] } else { gfork_mem::sdlc_str(st, st.entities[idx].summary) });
+            if rkind == "CHARTER" {
+                ev.has_weights = true;
+                ev.weights = st.active_charter.weights;
+                if s_weights.len > 0 && !parse_weights_csv(s_weights[..], ev.weights) {
+                    eprint("gmem sdlc resolve: invalid --weights (expected 5 floats summing to 1.0 with w_safety >= 0.20)");
+                    return 1;
+                }
+                ev.max_wip = if s_max_wip > 0 { s_max_wip } else { st.active_charter.max_wip };
+                ev.max_vq = if s_max_vq > 0 { s_max_vq } else { st.active_charter.max_vq };
+                ev.auto_cont = st.active_charter.auto_cont;
+                ev.phase_sync = st.active_charter.phase_sync;
+                ev.title.append(if s_title.len > 0 { s_title[..] } else { gfork_mem::sdlc_str(st, st.active_charter.title) });
+            }
+        }
+        var eh: u8[>..] = [];
+        if !gfork_mem::sdlc_emit_inbox(root_dir, ev, eh) { return 1; }
+        if !gfork_mem::sdlc_load_state(root_dir, st) { return 1; }
+        let nidx = gfork_mem::sdlc_find_entity(st, s_id[..]);
+        if sub == "verify" || sub == "merge" {
+            let _ = gfork_mem::sdlc_append_episode(root_dir, sub, s_id[..],
+                if nidx >= 0 { gfork_mem::sdlc_str(st, st.entities[nidx].stage) } else { "" },
+                ev.status[..], 0, s_teach[..], st.active_charter.rev, st.mmr_root);
+        }
+        if as_json {
+            format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"", sub, "\",\"id\":");
+            json::format_string(out_s, ev.id[..]);
+            format(out_s, ",\"status\":\"", ev.status[..], "\",\"ev_hash\":\"", eh[..], "\"}\n");
+        } else {
+            format(out_s, "gmem sdlc ", sub, ": ", ev.id[..], " -> ", ev.status[..], "\n");
+        }
+        return 0;
+    }
+    if sub == "charter" {
+        let csub: const u8[:] = if pos.len > 0 { pos[0] } else { "show" };
+        var st = gfork_mem::SdlcState {};
+        if !gfork_mem::sdlc_load_state(root_dir, st) { return 1; }
+        if csub == "show" {
+            let cr = st.active_charter;
+            var ahx: u8[>..] = [];
+            let _ = gfork_mem::sdlc_agents_prose_hash(root_dir, ahx);
+            if as_json {
+                format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"charter\",\"rev\":", cr.rev,
+                       ",\"max_wip\":", cr.max_wip, ",\"max_verify_queue\":", cr.max_vq,
+                       ",\"auto_continue\":", if cr.auto_cont { "true" } else { "false" },
+                       ",\"weights\":[", cr.weights.w_simplicity, ",", cr.weights.w_perf_enabler, ",",
+                       cr.weights.w_safety, ",", cr.weights.w_gen_reuse, ",", cr.weights.w_dx, "],\"agents_hash\":");
+                json::format_string(out_s, ahx[..]);
+                out_s.append(",\"summary\":"); json::format_string(out_s, gfork_mem::sdlc_str(st, cr.summary));
+                out_s.append("}\n");
+            } else {
+                format(out_s, "CHARTER rev=", cr.rev, " wip=", cr.max_wip, "/", cr.max_vq,
+                       " auto_continue=", cr.auto_cont, " agents_hash=", ahx[..], "\n  ",
+                       gfork_mem::sdlc_str(st, cr.summary), "\n");
+            }
+            return 0;
+        }
+        if csub == "history" {
+            if as_json {
+                out_s.append("{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"charter_history\",\"revs\":[");
+                for k in 0..st.charter_revs.len {
+                    if k > 0 { out_s.push(','); }
+                    let r = st.charter_revs[k];
+                    format(out_s, "{\"rev\":", r.rev, ",\"actor\":");
+                    json::format_string(out_s, gfork_mem::sdlc_str(st, r.actor));
+                    out_s.append(",\"summary\":"); json::format_string(out_s, gfork_mem::sdlc_str(st, r.summary));
+                    out_s.push('}');
+                }
+                out_s.append("]}\n");
+            } else {
+                for r in st.charter_revs {
+                    format(out_s, "  rev ", r.rev, " (", gfork_mem::sdlc_str(st, r.actor), "): ",
+                           gfork_mem::sdlc_str(st, r.summary), "\n");
+                }
+            }
+            return 0;
+        }
+        if csub == "set" || csub == "amend" || csub == "rollback" {
+            // OWASP ASI06 UserAuthored write barrier!
+            if s_by[..] != "human" {
+                eprint("gmem sdlc charter ", csub, ": REJECTED by OWASP ASI06 UserAuthored barrier (pass --by human)");
+                return 1;
+            }
+            var ev = gfork_mem::SdlcEvent {
+                rev: st.active_charter.rev + 1,
+                weights: st.active_charter.weights,
+                has_weights: true,
+                max_wip: if s_max_wip > 0 { s_max_wip } else { st.active_charter.max_wip },
+                max_vq: if s_max_vq > 0 { s_max_vq } else { st.active_charter.max_vq },
+                auto_cont: st.active_charter.auto_cont,
+                phase_sync: st.active_charter.phase_sync,
+            };
+            ev.kind.append("CHARTER");
+            ev.id.append("charter:main");
+            ev.status.append("CONTRACTED");
+            ev.actor.append(if s_actor.len > 0 { s_actor[..] } else { "human" });
+            ev.tier.append("user");
+            ev.prev.append(gfork_mem::sdlc_str(st, st.active_charter.ev_hash));
+            ev.title.append("Gfork Project Charter");
+            if csub == "rollback" {
+                if pos.len < 2 { eprint("gmem sdlc charter rollback --by human <rev>"); return 2; }
+                let target_r, ok_r = parse_int(pos[1]);
+                if !ok_r || target_r < 1 { eprint("invalid rev"); return 2; }
+                var found_r: i64 = -1;
+                for k in 0..st.charter_revs.len { if st.charter_revs[k].rev == target_r { found_r = k; break; } }
+                if found_r < 0 { eprint("charter rev not found: ", target_r); return 1; }
+                let src_r = st.charter_revs[found_r];
+                ev.summary.append(gfork_mem::sdlc_str(st, src_r.summary));
+                ev.weights = src_r.weights;
+                ev.max_wip = src_r.max_wip;
+                ev.max_vq = src_r.max_vq;
+            } else {
+                if s_weights.len > 0 && !parse_weights_csv(s_weights[..], ev.weights) {
+                    eprint("gmem sdlc charter: invalid --weights (expected 5 floats in [0,1] with w_safety >= 0.20)");
+                    return 1;
+                }
+                let txt: const u8[:] = if s_summary.len > 0 { s_summary[..] } else if pos.len > 1 { pos[1] } else { "" };
+                let cur_sum = gfork_mem::sdlc_str(st, st.active_charter.summary);
+                if csub == "amend" && cur_sum.len > 0 && txt.len > 0 {
+                    format(ev.summary, cur_sum, " | ", txt);
+                } else if txt.len > 0 {
+                    ev.summary.append(txt);
+                } else {
+                    ev.summary.append(cur_sum);
+                }
+            }
+            ev.teach.append(s_teach[..]);
+            var eh: u8[>..] = [];
+            if !gfork_mem::sdlc_emit_inbox(root_dir, ev, eh) {
+                eprint("gmem sdlc charter: rejected by barrier");
+                return 1;
+            }
+            if !gfork_mem::sdlc_load_state(root_dir, st) {
+                eprint("gmem sdlc charter: reload failed");
+                return 1;
+            }
+            let _ = gfork_mem::sdlc_append_episode(root_dir, "charter", "charter:main", "charter",
+                                                   csub, 3, s_teach[..], st.active_charter.rev, st.mmr_root);
+            if as_json { format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"charter\",\"rev\":", st.active_charter.rev, "}\n"); }
+            else { format(out_s, "gmem sdlc charter ", csub, ": rev=", st.active_charter.rev, "\n"); }
+            return 0;
+        }
+        eprint("gmem sdlc charter: expected show|set|amend|history|rollback");
+        return 2;
+    }
+    if sub == "fold" {
+        var fres = gfork_mem::FoldResult {};
+        let is_human = s_by[..] == "human";
+        let ok = gfork_mem::sdlc_fold(root_dir, s_accept[..], s_skip[..], s_kill[..], s_teach[..],
+                                      s_actor[..], is_human, s_out_plan[..], fres);
+        if as_json {
+            format(out_s, "{\"ok\":", if ok { "true" } else { "false" },
+                   ",\"verb\":\"sdlc\",\"sub\":\"fold\",\"accepted\":", fres.accepted,
+                   ",\"skipped\":", fres.skipped, ",\"killed\":", fres.killed,
+                   ",\"deduped\":", fres.deduped, ",\"revival_err\":", fres.revival_err,
+                   ",\"plan_ok\":", if fres.plan_ok { "true" } else { "false" },
+                   ",\"episode_ok\":", if fres.episode_ok { "true" } else { "false" }, ",\"msg\":");
+            json::format_string(out_s, fres.msg[..]);
+            out_s.append("}\n");
+        } else {
+            format(out_s, "gmem sdlc fold: ", if ok { "PASS" } else { "FAIL" },
+                   " accepted=", fres.accepted, " skipped=", fres.skipped, " killed=", fres.killed,
+                   " deduped=", fres.deduped, " plan_ok=", fres.plan_ok, " ", fres.msg[..], "\n");
+        }
+        return if ok { 0 } else { 1 };
+    }
+    if sub == "plan" {
+        let psub: const u8[:] = if pos.len > 0 { pos[0] } else { "check" };
+        var st = gfork_mem::SdlcState {};
+        if !gfork_mem::sdlc_load_state(root_dir, st) { return 1; }
+        if psub == "render" {
+            let ok = gfork_mem::sdlc_plan_render(root_dir, st, s_out_plan[..]);
+            if as_json { format(out_s, "{\"ok\":", if ok { "true" } else { "false" }, ",\"verb\":\"sdlc\",\"sub\":\"plan_render\"}\n"); }
+            else { format(out_s, "gmem sdlc plan render: ", if ok { "OK" } else { "FAIL" }, "\n"); }
+            return if ok { 0 } else { 1 };
+        }
+        if psub == "check" {
+            var perr: u8[>..] = [];
+            let ok = gfork_mem::sdlc_plan_check(root_dir, st, s_out_plan[..], perr);
+            if as_json {
+                format(out_s, "{\"ok\":", if ok { "true" } else { "false" },
+                       ",\"verb\":\"sdlc\",\"sub\":\"plan_check\",\"err\":");
+                json::format_string(out_s, perr[..]);
+                out_s.append("}\n");
+            } else {
+                format(out_s, "gmem sdlc plan check: ", if ok { "PASS (0 drift, 0 mojibake)" } else { perr[..] }, "\n");
+            }
+            return if ok { 0 } else { 1 };
+        }
+        eprint("gmem sdlc plan: expected render|check");
+        return 2;
+    }
+    eprint("gmem sdlc: unknown subcommand: ", sub);
+    return 2;
+}
+
+// Stdio MCP JSON-RPC 2.0 server (`gmem serve --mcp`) exposing the 9-verb ~340-tok tool schema (NO 10th verb!).
+const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack with optional role-sliced CHARTER\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and FSST train\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}},{\"name\":\"sdlc\",\"description\":\"Multiplexed SDLC ledger (status|add|claim|submit|verify|merge|charter|fold|plan)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}}]}";
 
 fn serve_mcp(root_dir: const u8[:]) -> i64 {
     var raw_line: u8[>..] = [];
@@ -503,6 +1145,8 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
         var a_kind: u8[>..] = [];
         a_kind.append("rel");
         var a_file: u8[>..] = [];
+        var a_role: u8[>..] = [];
+        var a_next = false;
         var a_id: i64 = 0;
         var a_lvl: i64 = 1;
         var a_bud: i64 = 256;
@@ -534,6 +1178,8 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
                             else if ak == "arg" { sc.clear(); a_arg.clear(); a_arg.append(json::read_string(jr, sc)); }
                             else if ak == "kind" { sc.clear(); a_kind.clear(); a_kind.append(json::read_string(jr, sc)); }
                             else if ak == "file" { sc.clear(); a_file.clear(); a_file.append(json::read_string(jr, sc)); }
+                            else if ak == "role" { sc.clear(); a_role.clear(); a_role.append(json::read_string(jr, sc)); }
+                            else if ak == "next" { a_next = json::read_bool(jr); }
                             else if ak == "id" { a_id = json::read_int(jr); }
                             else if ak == "level" { a_lvl = json::read_int(jr); }
                             else if ak == "budget" { a_bud = json::read_int(jr); }
@@ -554,13 +1200,13 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
         else { format(id_tok, id_num); }
         if method[..] == "initialize" {
             format(out_line, "{\"jsonrpc\":\"2.0\",\"id\":", id_tok[..],
-                   ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"gmem\",\"version\":\"0.2.0\"},\"capabilities\":{\"tools\":{}}}}\n");
+                   ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"gmem\",\"version\":\"0.3.0\"},\"capabilities\":{\"tools\":{}}}}\n");
         } else if method[..] == "tools/list" {
             format(out_line, "{\"jsonrpc\":\"2.0\",\"id\":", id_tok[..], ",\"result\":", MCP_TOOLS_SCHEMA, "}\n");
         } else if method[..] == "tools/call" {
             var body: u8[>..] = [];
             var rc: i64 = 0;
-            if tool_name[..] == "wake" { rc = cmd_wake(root_dir, a_query[..], a_bud, 1, true, body); }
+            if tool_name[..] == "wake" { rc = cmd_wake(root_dir, a_query[..], a_bud, 1, a_role[..], a_next, true, body); }
             else if tool_name[..] == "find" { rc = cmd_find(root_dir, a_query[..], a_top, "all", 1, true, body); }
             else if tool_name[..] == "zoom" {
                 if a_lvl < 0 || a_lvl > 3 { rc = 2; body.append("{\"ok\":false,\"error\":\"invalid level 0..3\"}"); }
@@ -577,6 +1223,12 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
             } else if tool_name[..] == "nap" { rc = cmd_nap(root_dir, 2, 2, true, body); }
             else if tool_name[..] == "sync" { rc = cmd_sync(root_dir, a_sub[..], a_arg[..], true, body); }
             else if tool_name[..] == "verify" { rc = cmd_verify(root_dir, a_file[..], true, body); }
+            else if tool_name[..] == "sdlc" {
+                var sav: (const u8[:])[>..] = [];
+                if a_sub.len > 0 { sav.push(a_sub[..]); }
+                if a_arg.len > 0 { sav.push(a_arg[..]); }
+                rc = cmd_sdlc(root_dir, sav[..], true, body);
+            }
             else { rc = 1; body.append("{\"ok\":false,\"error\":\"unknown tool\"}"); }
             format(out_line, "{\"jsonrpc\":\"2.0\",\"id\":", id_tok[..], ",\"result\":{\"isError\":",
                    if rc != 0 { "true" } else { "false" }, ",\"content\":[{\"type\":\"text\",\"text\":");
@@ -705,6 +1357,7 @@ fn main() {
               "  nap     Compact old session notes (`--mode=fast --keep-head <n> --keep-tail <n>`)\n",
               "  sync    Branch/merge/export/import memory stores (`fork|merge|conflicts|export|import`)\n",
               "  verify  Verify AST/claim integrity (`--file <f.goose>`)\n",
+              "  sdlc    Zero-loss SDLC ledger (`status|add|claim|submit|verify|merge|charter|fold|plan`)\n",
               "  serve   Run MCP (`--mcp`) or zero-spawn UDS (`--uds <sock>`) server\n",
               "  ping    Health-check a running `--uds <sock>` server");
         return;
@@ -712,7 +1365,18 @@ fn main() {
     let verb = av[1];
     var root_dir: u8[>..] = [];
     root_dir.append(".");
+    if verb == "sdlc" {
+        var sd_args: (const u8[:])[>..] = [];
+        for k in 2..av.len { sd_args.push(av[k]); }
+        var out_sd: u8[>..] = [];
+        let rc_sd = cmd_sdlc(root_dir[..], sd_args[..], false, out_sd);
+        if out_sd.len > 0 { write_stdout(out_sd[..]); }
+        if rc_sd != 0 { exit(rc_sd); }
+        return;
+    }
     var query: u8[>..] = [];
+    var role_s: u8[>..] = [];
+    var want_next = false;
     var raw_in: u8[>..] = [];
     var tier_s: u8[>..] = [];
     tier_s.append("user");
@@ -741,6 +1405,9 @@ fn main() {
         if a == "--json" || a == "--format=json" { as_json = true; }
         else if a == "--format=text" { as_json = false; }
         else if a == "--essential" { essential = true; }
+        else if a == "--next" { want_next = true; }
+        else if a == "--role" && i + 1 < av.len { role_s.clear(); role_s.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--role=") { role_s.clear(); role_s.append(a[7..]); }
         else if a == "--mcp" { serve_mcp_flag = true; }
         else if a == "--dir" && i + 1 < av.len { root_dir.clear(); root_dir.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--dir=") { root_dir.clear(); root_dir.append(a[6..]); }
@@ -809,7 +1476,7 @@ fn main() {
         rc = cmd_init(root_dir[..], as_json);
     } else if verb == "wake" {
         let q: const u8[:] = if query.len > 0 { query[..] } else if pos_args.len > 0 { pos_args[0] } else { "" };
-        rc = cmd_wake(root_dir[..], q, budget_tok, tenant as! u32, as_json, out_s);
+        rc = cmd_wake(root_dir[..], q, budget_tok, tenant as! u32, role_s[..], want_next, as_json, out_s);
         if out_s.len > 0 { write_stdout(out_s[..]); }
     } else if verb == "find" {
         let q: const u8[:] = if pos_args.len > 0 { pos_args[0] } else { query[..] };

@@ -351,7 +351,7 @@ fn main() {
     assert(file_exists(str(ext_repo[..], "/.gfork/store.v1")[..]));
     var gi_txt: u8[>..] = [];
     assert(read_file(str(ext_repo[..], "/.gfork/.gitignore")[..], gi_txt));
-    assert(gi_txt[..] == "*\n");
+    assert(starts_with(gi_txt[..], "*\n") && find(gi_txt[..], "!store.v1") >= 0 && find(gi_txt[..], "!sdlc.jsonl") >= 0);
 
     // Verify upward discovery from nested file path inside `ext_repo`!
     let nested_file = str(ext_sub[..], "/check_me.goose");

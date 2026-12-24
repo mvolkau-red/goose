@@ -91,23 +91,11 @@ fn cmd_init(av: u8[:][:], start: i64) -> i64 {
         return 1;
     }
 
-    var marker: u8[>..] = [];
-    fs::join(marker, store_dir[..], "store.v1");
-    let created = !file_exists(marker[..]);
-    if created {
-        let manifest = "{\"schema\":\"gfork.store.v1\",\"version\":1,\"hash\":\"blake3-256\",\"layout\":\"cas.v2\"}\n";
-        if !write_file(marker[..], manifest) {
-            eprint("goose store init: failed to write ", marker[..]);
-            return 1;
-        }
-    }
-
-    if !is_global {
-        var gi: u8[>..] = [];
-        fs::join(gi, store_dir[..], ".gitignore");
-        if !file_exists(gi[..]) {
-            let _ = write_file(gi[..], "*\n");
-        }
+    var sid: u8[>..] = [];
+    let created, ok_sv = cas::ensure_gfork_store(store_dir[..], !is_global, sid);
+    if !ok_sv {
+        eprint("goose store init: failed to write store.v1 under ", store_dir[..]);
+        return 1;
     }
 
     if as_json {

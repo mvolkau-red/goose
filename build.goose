@@ -95,8 +95,9 @@ if step_name == "cli-tools" {
         "tools/cli/gawk.goose",
         "tools/cli/gmem.goose",
     ];
-    let shared_deps: (const u8[:])[12] = [
+    let shared_deps: (const u8[:])[13] = [
         "stdlib/os.goose",
+        "stdlib/cas.goose",
         "stdlib/regex.goose",
         "stdlib/zstd.goose",
         "stdlib/gzip.goose",
@@ -108,6 +109,17 @@ if step_name == "cli-tools" {
         "stdlib/search.goose",
         "stdlib/swar.goose",
         "stdlib/math.goose",
+    ];
+
+    let gmem_deps: (const u8[:])[8] = [
+        "packages/gfork_mem/gfork_mem.goose",
+        "packages/gfork_mem/mem_store.goose",
+        "packages/gfork_mem/sync.goose",
+        "packages/gfork_mem/code_index.goose",
+        "packages/gfork_mem/ppr_graph.goose",
+        "packages/gfork_mem/sketch.goose",
+        "packages/gfork_mem/sem_merge.goose",
+        "packages/gfork_mem/sdlc.goose",
     ];
 
     var cli_dag = build::Dag {};
@@ -128,6 +140,9 @@ if step_name == "cli-tools" {
         let tid = build::add_target(cli_dag, str("cli:", names[ti])[..], sig[..]);
         build::add_input(cli_dag, tid, srcs[ti]);
         for dep in shared_deps { build::add_input(cli_dag, tid, dep); }
+        if names[ti] == "gmem" {
+            for gdep in gmem_deps { build::add_input(cli_dag, tid, gdep); }
+        }
         build::add_output(cli_dag, tid, out_p);
         tgts.push(tid);
     }

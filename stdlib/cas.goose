@@ -126,6 +126,75 @@ fn store_root_from_cas(cas_base: const u8[:], out: u8[>..]&) -> bool {
     return false;
 }
 
+const GFORK_GITIGNORE_DEFAULT: const u8[:] =
+    "*\n!.gitignore\n!.gitattributes\n!store.v1\n!sdlc.jsonl\n!tla.json\n";
+const GFORK_GITATTRIBUTES_DEFAULT: const u8[:] =
+    "sdlc.jsonl text eol=lf merge=union\n";
+
+// Extract strict hex `"store_id"` from `<store_dir>/store.v1` (zero extra imports!).
+fn read_store_id_from_dir(store_dir: const u8[:], out_id: u8[>..]&) -> bool {
+    out_id.clear();
+    var sv: u8[>..] = [];
+    fs::join(sv, store_dir, "store.v1");
+    var raw: u8[>..] = [];
+    if !read_file(sv[..], raw) || raw.len < 16 { return false; }
+    let kp = find(raw[..], "\"store_id\"");
+    if kp < 0 { return false; }
+    var p = kp + 10;
+    while p < raw.len && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n') { p += 1; }
+    if p >= raw.len || raw[p] != ':' { return false; }
+    p += 1;
+    while p < raw.len && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n') { p += 1; }
+    if p >= raw.len || raw[p] != '"' { return false; }
+    p += 1;
+    let start = p;
+    while p < raw.len && raw[p] != '"' {
+        let c = raw[p];
+        let is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if !is_hex { return false; }
+        p += 1;
+    }
+    if p >= raw.len || p <= start || (p - start) < 16 || (p - start) > 64 { return false; }
+    out_id.append(raw[start..p]);
+    return true;
+}
+
+// Single canonical bootstrapper for `<store_dir>/{store.v1,.gitignore,.gitattributes}` (used by store, tla init, gmem).
+// Returns `(created_or_upgraded, ok)`.
+fn ensure_gfork_store(store_dir: const u8[:], write_git_files: bool, out_id: u8[>..]&) -> bool, bool {
+    out_id.clear();
+    if !fs::make_dirs(store_dir) { return false, false; }
+    if write_git_files {
+        var gi: u8[>..] = [];
+        fs::join(gi, store_dir, ".gitignore");
+        if !file_exists(gi[..]) { let _ = write_file_atomic(gi[..], GFORK_GITIGNORE_DEFAULT); }
+        var ga: u8[>..] = [];
+        fs::join(ga, store_dir, ".gitattributes");
+        if !file_exists(ga[..]) { let _ = write_file_atomic(ga[..], GFORK_GITATTRIBUTES_DEFAULT); }
+    }
+    if read_store_id_from_dir(store_dir, out_id) { return false, true; }
+    var rnd: u8[16] = [0; 16];
+    var dig: u8[32] = [0; 32];
+    if random_bytes(rnd[..]) {
+        blake3::hash_into(rnd[..], dig);
+    } else {
+        var fb: u8[>..] = [];
+        format(fb, time_ns(), "|", clock_ns(), "|", pid(), "|", store_dir);
+        blake3::hash_into(fb[..], dig);
+    }
+    var hx: u8[>..] = [];
+    blake3::to_hex(dig, hx);
+    if hx.len < 32 { return false, false; }
+    out_id.append(hx[..32]);
+    var sv: u8[>..] = [];
+    fs::join(sv, store_dir, "store.v1");
+    var body: u8[>..] = [];
+    format(body, "{\"schema\":\"gfork.store.v1\",\"version\":1,\"hash\":\"blake3-256\",\"layout\":\"cas.v2\",\"mem\":\"mem/store.gfmem\",\"store_id\":\"",
+           out_id[..], "\"}\n");
+    if !write_file_atomic(sv[..], body[..]) { return false, false; }
+    return true, true;
+}
+
 fn feed_len_prefixed(h: blake3::Hasher&, s: const u8[:]) {
     var le: u8[8] = [0; 8];
     store_le64(le[..], 0, s.len as! u64);

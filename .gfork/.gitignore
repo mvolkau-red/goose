@@ -1,0 +1,6 @@
+*
+!.gitignore
+!.gitattributes
+!store.v1
+!sdlc.jsonl
+!tla.json

@@ -466,7 +466,10 @@ fn matches_forbidden_path(f: const u8[:], pat: const u8[:]) -> bool {
 fn run_hygiene_checks(rep: ReviewReport&, changed_files: const csr::CsrBytes&,
                       all_targets: const Target[:], forbidden_extra: const csr::CsrBytes&,
                       sha7: const u8[:], scope_all: bool, cwd_p: const u8[:] = "") {
-    let default_forbid: (const u8[:])[] = [".gfork/", "states/", "metadir/", ".cache/", ".tla_bin"];
+    let default_forbid: (const u8[:])[] = [
+        ".gfork/cas/", ".gfork/local/", ".gfork/tmp/", ".gfork/mem/", ".gfork/episodes/",
+        "states/", "metadir/", ".cache/", ".tla_bin",
+    ];
 
     // 1 & 2. CRLF + Forbidden committed caches across changed files (plus tracked git files for forbidden)
     var tracked_raw: u8[>..] = [];

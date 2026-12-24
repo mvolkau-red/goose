@@ -8,5 +8,6 @@ import mem_store;
 import ppr_graph;
 import sync;
 import sem_merge;
+import sdlc;
 
-const PACKAGE_VERSION: const u8[:] = "0.2.0";
+const PACKAGE_VERSION: const u8[:] = "0.3.0";

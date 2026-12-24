@@ -6,7 +6,7 @@ Gfork ships **six** standalone, zero-C-dependency pure-Goose CLI binaries (`tool
 
 | Binary | Role | Key Agent-Economy Flags | Highlighted Performance (Fair Drained-`pipe()` WSL2 & Phase 49C) |
 | :--- | :--- | :--- | :--- |
-| **`gmem`** | Verified Merkle-Zoom agent memory, `fff`-class code index, MCP & `0x474B` UDS daemon | `init`, `wake`, `remember`, `recall`, `search`, `sync`, `audit`, `serve` (`--uds`, `--mcp`) | WAL write **`7.0–15.1 µs`** (`3.1–6.6×` SQLite FTS5); SIMD recall **`21.8–40.3 µs`**; UDS RTT **`93.2 µs`** (`19.2×` WSL2 spawn); CSR PPR **`9.2–44 µs`** (`0%` hijack, 12/12 ASI06 blocked) |
+| **`gmem`** | Verified Merkle-Zoom agent memory, zero-loss SDLC ledger, `fff`-class code index, MCP & `0x474B` UDS daemon | `init`, `wake`, `find`, `zoom`, `note`, `link`, `nap`, `sync`, `verify`, `sdlc`, `serve` (`--uds`, `--mcp`) | WAL write **`7.0–15.1 µs`** (`3.1–6.6×` SQLite FTS5); SIMD recall **`21.8–40.3 µs`**; UDS RTT **`93.2 µs`** (`19.2×` WSL2 spawn); CSR PPR **`9.2–44 µs`** (`0%` hijack, 12/12 ASI06 blocked) |
 | **`ggrep`** | Parallel AVX2 literal/regex + `.zst`/`.gz`/`.lz4` search | `-A`/`-B`/`-C N`, `--max-columns N`, `--max-total N`, `--max-bytes N`, `--matrix`, `--cas-spill`, `--scrub`, `-z`, `-g GLOB`, `-l`, `-c`, `-F`, `-n` | `2.18×` `rg -z` / `2.52×` `ugrep -z` on `.gz` (`4.67 MiB` RSS); `1.03×` `rg -z` / `1.14×` `ugrep -z` on `.zst`; `--matrix` `13.4×` & `--cas-spill` `210.1×` token cuts at `100%` recall |
 | **`gfd`** | Parallel `d_type` + `.gitignore` file finder | `--map`, `-E`/`--exclude GLOB`, `--max-results N`, `-e EXT`, `-t f\|d\|l`, `-d N` | `1.10×` `fd` / `3.66×` `bfs` (`9.00 ms`, `2.50×` less RAM) |
 | **`gdu`** | Parallel `getdents64`/`fstatat` + 128-bit inode disk usage | `--top N` (implies `--sort`), `-h`, `-d N`, `-s`, `-a`, `-c` | `4.30×` GNU `du` / `2.60×` `dua` / `2.12×` `dust` (`2.18 MiB` RSS, `90 KiB` ELF) |
@@ -64,4 +64,4 @@ gawk -F, 'NR>1 { tot[$2] += $3 } END { for (k in tot) print k, tot[k] }' sales.c
 
 ## Agent Skill Integration
 
-For AI coding agents (Antigravity, Codex, Cursor), load [`.agents/skills/gfork-cli/SKILL.md`](../.agents/skills/gfork-cli/SKILL.md) (47 lines, ~30-token idle frontmatter tax) to enforce the 3-tier funnel and `gmem` routing automatically.
+For AI coding agents (Antigravity, Codex, Cursor), load [`.agents/skills/gfork-cli/SKILL.md`](../.agents/skills/gfork-cli/SKILL.md) (85 lines, portable Agent Toolkit) to enforce `gmem` wake/SDLC, the 3-tier CLI funnel, and 98/2 `goose` queries automatically.

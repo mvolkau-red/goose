@@ -4,7 +4,7 @@
 // Enables ~13 ns/call zero-spawn embedding from C#, Python, TypeScript, Go, Rust, and Neovim!
 // Threading contract: single-threaded / externally-synchronized host access to the handle-free
 // in-process store (`g_store`); loads `.gfork/mem/store.gfmem` when present in `gmem_open(root)`.
-import std, os, fs, blake3;
+import os, fs;
 import gfork_mem;
 
 var g_store: gfork_mem::MemStore = gfork_mem::MemStore { .. };
@@ -27,11 +27,8 @@ export fn gmem_open(root: const u8[:]) -> i64 {
         if file_exists(bp[..]) {
             var raw: u8[>..] = [];
             if !read_file(bp[..], raw) { return 0; }
-            var seed: u8[>..] = [];
-            format(seed, "gmem-local-v1|", root);
-            let key = blake3::hash(seed[..]);
-            let t = time_ns() / 1000000;
-            let now_ms: u64 = if t > 0 { t as! u64 } else { 1700000000000 };
+            let key = gfork_mem::derive_portable_store_key(root);
+            let now_ms = gfork_mem::sdlc_now_ms();
             let _, ok = gfork_mem::gfmem_import(raw[..], key, g_store, now_ms);
             if !ok { return 0; }
         }

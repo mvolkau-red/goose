@@ -1,0 +1,1390 @@
+// Step 52-0 (`CP-210a`): Zero-Loss Append-Only SDLC Ledger, Atomic Inbox, MVReg Sibling Conflicts,
+// Editable `UserAuthored` CHARTER + `CharterWeights` + TOC Drum-Buffer-Rope, 7-Step Auto-Fold,
+// Deterministic UTF-8 LF Plan Render/Check, Role-Sliced `wake`, & Passive Raw Episode Capture.
+// (`packages/gfork_mem/sdlc.goose`, 0 C/C++, 0 new `stdlib/` files, +0 `docs/agents.md`).
+namespace gfork_mem;
+
+import std, os, fs, cas, json, blake3, binary, csr, dictionary, gfork_columns;
+import mem_store;
+
+// 8-byte POD string span into a flat `pool: u8[>..]` (zero nested heap allocations!).
+struct StrSpan {
+    off: i32 = 0,
+    len: i32 = 0,
+}
+
+fn span_put(pool: u8[>..]&, s: const u8[:]) -> StrSpan {
+    if s.len == 0 { return StrSpan { off: 0, len: 0 }; }
+    let o = pool.len as! i32;
+    pool.append(s);
+    return StrSpan { off: o, len: s.len as! i32 };
+}
+
+pure inline fn span_get(pool: const u8[:], sp: StrSpan) -> const u8[:] {
+    if sp.len <= 0 { return ""; }
+    let s: i64 = sp.off;
+    let e: i64 = s + sp.len;
+    if s < 0 || e > pool.len { return ""; }
+    return pool[s..e];
+}
+
+pure fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
+    let n = min(a.len, b.len);
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len < b.len;
+}
+
+// 20-byte POD `CharterWeights` (`w_safety >= 0.20` hard floor, sum ~= 1.0, NaN-proof!).
+struct CharterWeights {
+    w_simplicity:   f32 = 0.25,
+    w_perf_enabler: f32 = 0.25,
+    w_safety:       f32 = 0.25,
+    w_gen_reuse:    f32 = 0.15,
+    w_dx:           f32 = 0.10,
+}
+
+pure fn charter_weights_valid(w: CharterWeights) -> bool {
+    // Negated comparisons fail closed on NaN/Inf!
+    if !(w.w_simplicity >= 0.0 && w.w_simplicity <= 1.0) { return false; }
+    if !(w.w_perf_enabler >= 0.0 && w.w_perf_enabler <= 1.0) { return false; }
+    if !(w.w_safety >= 0.20 && w.w_safety <= 1.0) { return false; }
+    if !(w.w_gen_reuse >= 0.0 && w.w_gen_reuse <= 1.0) { return false; }
+    if !(w.w_dx >= 0.0 && w.w_dx <= 1.0) { return false; }
+    let sum: f64 = (w.w_simplicity as f64) + w.w_perf_enabler + w.w_safety + w.w_gen_reuse + w.w_dx;
+    if !(sum >= 0.99 && sum <= 1.01) { return false; }
+    return true;
+}
+
+// ---- Portable `.gfork/store.v1` `store_id` & Key Derivation (delegates to canonical `cas::ensure_gfork_store`) ----
+
+fn read_store_id(root_dir: const u8[:], out: u8[>..]&) -> bool {
+    var gdir: u8[>..] = [];
+    fs::join(gdir, root_dir, ".gfork");
+    return cas::read_store_id_from_dir(gdir[..], out);
+}
+
+fn ensure_store_v1(root_dir: const u8[:], out_id: u8[>..]&) -> bool {
+    var gdir: u8[>..] = [];
+    fs::join(gdir, root_dir, ".gfork");
+    let _, ok = cas::ensure_gfork_store(gdir[..], true, out_id);
+    return ok;
+}
+
+// Portable store key: keyed strictly on `.gfork/store.v1` `"store_id"` so `--dir .`, `--dir <abs>`,
+// WSL2 `/mnt/...`, and git worktrees all derive the EXACT same 32-byte key!
+fn derive_portable_store_key(root_dir: const u8[:]) -> u8[32] {
+    var sid: u8[>..] = [];
+    if read_store_id(root_dir, sid) {
+        var seed: u8[>..] = [];
+        format(seed, "gmem-store-v1|", sid[..]);
+        return blake3::hash(seed[..]);
+    }
+    var abs_p: u8[>..] = [];
+    if !fs::abs(abs_p, root_dir) { abs_p.append(root_dir); }
+    for i in 0..abs_p.len { if abs_p[i] == '\\' { abs_p[i] = '/'; } }
+    while abs_p.len > 1 && abs_p[abs_p.len - 1] == '/' { let _ = abs_p.pop(); }
+    var seed: u8[>..] = [];
+    format(seed, "gmem-local-v1|", abs_p[..]);
+    return blake3::hash(seed[..]);
+}
+
+// ---- SDLC Event, Entity, Edge & State Definitions ----
+
+pure fn is_valid_sdlc_kind(k: const u8[:]) -> bool {
+    return k == "REQ" || k == "SPEC" || k == "KILL" || k == "IMPL" ||
+           k == "VERIFY" || k == "FRICTION" || k == "LESSON" || k == "CHARTER";
+}
+
+pure fn is_valid_sdlc_status(s: const u8[:]) -> bool {
+    return s == "PROPOSED" || s == "EXPERIMENT" || s == "DRAFT" || s == "CONTRACTED" ||
+           s == "CLAIMED" || s == "IMPL_SUBMITTED" || s == "VERIFIED" || s == "MERGED" ||
+           s == "REJECTED" || s == "KILLED";
+}
+
+pure fn is_valid_sdlc_edge(e: const u8[:]) -> bool {
+    return e.len == 0 || e == "DEPENDS_ON" || e == "IMPLEMENTS" || e == "VERIFIES" ||
+           e == "BLOCKS" || e == "SUPERSEDES" || e == "LEARNED_FROM";
+}
+
+pure fn is_valid_sdlc_tier(t: const u8[:]) -> bool {
+    // OWASP ASI06: UntrustedTool ("untrusted") and unknown tiers are NEVER admitted into SDLC state!
+    return t == "user" || t == "draft" || t == "verifier";
+}
+
+fn sdlc_now_ms() -> u64 {
+    let t = time_ns() / 1000000;
+    return if t > 0 { t as! u64 } else { 1766611200000 };
+}
+
+fn sanitize_fname_tok(s: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let lim = min(s.len, 24);
+    for i in 0..lim {
+        let c = s[i];
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-';
+        out.push(if ok { c } else { '_' });
+    }
+    if out.len == 0 { out.append("agent"); }
+}
+
+fn append_u64_zpad16(out: u8[>..]&, v: u64) {
+    var tmp: u8[>..] = [];
+    format(tmp, v);
+    var zpad = 16 - tmp.len;
+    while zpad > 0 { out.push('0'); zpad -= 1; }
+    out.append(tmp[..]);
+}
+
+// Calendar YYYYMM from Unix epoch milliseconds (Howard Hinnant civil-from-days, 0 C deps).
+fn yyyymm_from_ms(ts_ms: u64, out: u8[>..]&) {
+    out.clear();
+    let days = (ts_ms / 86400000) as i64;
+    let z = days + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp + (if mp < 10 { 3 } else { -9 });
+    let y = y0 + (if m <= 2 { 1 } else { 0 });
+    format(out, y);
+    if m < 10 { out.push('0'); }
+    format(out, m);
+}
+
+root struct SdlcEvent {
+    v:           i64            = 1,
+    kind:        u8[>..]        = [],
+    id:          u8[>..]        = [],
+    rev:         i64            = 1,
+    status:      u8[>..]        = [],
+    stage:       u8[>..]        = [],
+    cone:        u8[>..]        = [],
+    actor:       u8[>..]        = [],
+    tier:        u8[>..]        = [], // "user" | "draft" | "verifier"
+    hlc:         u64            = 0,
+    prev:        u8[>..]        = [],
+    title:       u8[>..]        = [],
+    summary:     u8[>..]        = [],
+    deps:        u8[>..]        = [],
+    edge:        u8[>..]        = [],
+    spec_hash:   u8[>..]        = [],
+    mutants:     i64            = 0,
+    teach:       u8[>..]        = [],
+    weights:     CharterWeights = CharterWeights {},
+    has_weights: bool           = false,
+    max_wip:     i64            = 2,
+    max_vq:      i64            = 2,
+    auto_cont:   bool           = true,
+    phase_sync:  bool           = true,
+    ev_hash:     u8[>..]        = [],
+}
+
+fn sdlc_reset_event(ev: SdlcEvent&) {
+    ev.v = 1; ev.rev = 1; ev.hlc = 0; ev.mutants = 0;
+    ev.weights = CharterWeights {}; ev.has_weights = false;
+    ev.max_wip = 2; ev.max_vq = 2; ev.auto_cont = true; ev.phase_sync = true;
+    ev.kind.clear(); ev.id.clear(); ev.status.clear(); ev.stage.clear();
+    ev.cone.clear(); ev.actor.clear(); ev.tier.clear(); ev.prev.clear();
+    ev.title.clear(); ev.summary.clear(); ev.deps.clear(); ev.edge.clear();
+    ev.spec_hash.clear(); ev.teach.clear(); ev.ev_hash.clear();
+}
+
+pure fn clamp_weight_milli(x: f32) -> i64 {
+    if !(x >= 0.0 && x <= 1.0) { return -1; }
+    return ((x as f64) * 1000.0 + 0.5) as! i64;
+}
+
+fn feed_i64_le(h: blake3::Hasher&, v: i64) {
+    var b: u8[8] = [0; 8];
+    store_le64(b[..], 0, v as! u64);
+    blake3::update(h, b[..]);
+}
+
+// Domain-separated, length-prefixed BLAKE3-256 event hash (0 delimiter-collision surface!).
+fn sdlc_compute_ev_hash(ev: const SdlcEvent&, out_hex: u8[>..]&) {
+    var h = blake3::Hasher { .. };
+    blake3::init(h);
+    blake3::update(h, "gfork.sdlc.ev.v1");
+    feed_i64_le(h, ev.v);
+    cas::feed_len_prefixed(h, ev.kind[..]);
+    cas::feed_len_prefixed(h, ev.id[..]);
+    feed_i64_le(h, ev.rev);
+    cas::feed_len_prefixed(h, ev.status[..]);
+    cas::feed_len_prefixed(h, ev.stage[..]);
+    cas::feed_len_prefixed(h, ev.cone[..]);
+    cas::feed_len_prefixed(h, ev.actor[..]);
+    cas::feed_len_prefixed(h, ev.tier[..]);
+    feed_i64_le(h, ev.hlc as! i64);
+    cas::feed_len_prefixed(h, ev.prev[..]);
+    cas::feed_len_prefixed(h, ev.title[..]);
+    cas::feed_len_prefixed(h, ev.summary[..]);
+    cas::feed_len_prefixed(h, ev.deps[..]);
+    cas::feed_len_prefixed(h, ev.edge[..]);
+    cas::feed_len_prefixed(h, ev.spec_hash[..]);
+    feed_i64_le(h, ev.mutants);
+    cas::feed_len_prefixed(h, ev.teach[..]);
+    let inc_charter = ev.has_weights || ev.kind[..] == "CHARTER";
+    feed_i64_le(h, if inc_charter { 1 } else { 0 });
+    if inc_charter {
+        feed_i64_le(h, clamp_weight_milli(ev.weights.w_simplicity));
+        feed_i64_le(h, clamp_weight_milli(ev.weights.w_perf_enabler));
+        feed_i64_le(h, clamp_weight_milli(ev.weights.w_safety));
+        feed_i64_le(h, clamp_weight_milli(ev.weights.w_gen_reuse));
+        feed_i64_le(h, clamp_weight_milli(ev.weights.w_dx));
+        feed_i64_le(h, ev.max_wip);
+        feed_i64_le(h, ev.max_vq);
+        feed_i64_le(h, if ev.auto_cont { 1 } else { 0 });
+        feed_i64_le(h, if ev.phase_sync { 1 } else { 0 });
+    }
+    cas::finish_hex(h, out_hex);
+}
+
+fn sdlc_serialize_event(ev: const SdlcEvent&, out: u8[>..]&) {
+    var eh: u8[>..] = [];
+    if ev.ev_hash.len == 64 { eh.append(ev.ev_hash[..]); }
+    else { sdlc_compute_ev_hash(ev, eh); }
+    out.append("{\"v\":"); format(out, ev.v);
+    out.append(",\"kind\":"); json::format_string(out, ev.kind[..]);
+    out.append(",\"id\":"); json::format_string(out, ev.id[..]);
+    out.append(",\"rev\":"); format(out, ev.rev);
+    out.append(",\"status\":"); json::format_string(out, ev.status[..]);
+    if ev.stage.len > 0 { out.append(",\"stage\":"); json::format_string(out, ev.stage[..]); }
+    if ev.cone.len > 0 { out.append(",\"cone\":"); json::format_string(out, ev.cone[..]); }
+    out.append(",\"actor\":"); json::format_string(out, ev.actor[..]);
+    out.append(",\"tier\":"); json::format_string(out, ev.tier[..]);
+    out.append(",\"hlc\":"); format(out, ev.hlc);
+    if ev.prev.len > 0 { out.append(",\"prev\":"); json::format_string(out, ev.prev[..]); }
+    if ev.title.len > 0 { out.append(",\"title\":"); json::format_string(out, ev.title[..]); }
+    if ev.summary.len > 0 { out.append(",\"summary\":"); json::format_string(out, ev.summary[..]); }
+    if ev.deps.len > 0 { out.append(",\"deps\":"); json::format_string(out, ev.deps[..]); }
+    if ev.edge.len > 0 { out.append(",\"edge\":"); json::format_string(out, ev.edge[..]); }
+    if ev.spec_hash.len > 0 { out.append(",\"spec_hash\":"); json::format_string(out, ev.spec_hash[..]); }
+    if ev.mutants != 0 { out.append(",\"mutants\":"); format(out, ev.mutants); }
+    if ev.teach.len > 0 { out.append(",\"teach\":"); json::format_string(out, ev.teach[..]); }
+    if ev.has_weights || ev.kind[..] == "CHARTER" {
+        format(out, ",\"weights\":[", ev.weights.w_simplicity, ",", ev.weights.w_perf_enabler, ",",
+               ev.weights.w_safety, ",", ev.weights.w_gen_reuse, ",", ev.weights.w_dx, "]");
+        format(out, ",\"wip\":[", ev.max_wip, ",", ev.max_vq, "]");
+        out.append(",\"auto_continue\":"); out.append(if ev.auto_cont { "true" } else { "false" });
+        out.append(",\"phase_close_sync\":"); out.append(if ev.phase_sync { "true" } else { "false" });
+    }
+    out.append(",\"ev_hash\":"); json::format_string(out, eh[..]);
+    out.append("}\n");
+}
+
+// Fail-closed JSONL event parser: REQUIRES exact 64-hex `ev_hash` match & valid array lengths!
+fn sdlc_parse_event(line: const u8[:], ev: SdlcEvent&) -> bool {
+    let tr = trim(line);
+    if tr.len < 2 || tr[0] != '{' { return false; }
+    sdlc_reset_event(ev);
+    var r = json::reader(tr);
+    var sc: u8[>..] = [];
+    var wi: i64 = 0;
+    var wpi: i64 = 0;
+    var has_wip = false;
+    var bad_arr = false;
+    json::each_member(r) { k =>
+        if k == "v" { ev.v = json::read_int(r); }
+        else if k == "kind" { sc.clear(); ev.kind.clear(); ev.kind.append(json::read_string(r, sc)); }
+        else if k == "id" { sc.clear(); ev.id.clear(); ev.id.append(json::read_string(r, sc)); }
+        else if k == "rev" { ev.rev = json::read_int(r); }
+        else if k == "status" { sc.clear(); ev.status.clear(); ev.status.append(json::read_string(r, sc)); }
+        else if k == "stage" { sc.clear(); ev.stage.clear(); ev.stage.append(json::read_string(r, sc)); }
+        else if k == "cone" { sc.clear(); ev.cone.clear(); ev.cone.append(json::read_string(r, sc)); }
+        else if k == "actor" { sc.clear(); ev.actor.clear(); ev.actor.append(json::read_string(r, sc)); }
+        else if k == "tier" { sc.clear(); ev.tier.clear(); ev.tier.append(json::read_string(r, sc)); }
+        else if k == "hlc" { let hv = json::read_int(r); ev.hlc = if hv > 0 { hv as! u64 } else { 0 }; }
+        else if k == "prev" { sc.clear(); ev.prev.clear(); ev.prev.append(json::read_string(r, sc)); }
+        else if k == "title" { sc.clear(); ev.title.clear(); ev.title.append(json::read_string(r, sc)); }
+        else if k == "summary" { sc.clear(); ev.summary.clear(); ev.summary.append(json::read_string(r, sc)); }
+        else if k == "deps" { sc.clear(); ev.deps.clear(); ev.deps.append(json::read_string(r, sc)); }
+        else if k == "edge" { sc.clear(); ev.edge.clear(); ev.edge.append(json::read_string(r, sc)); }
+        else if k == "spec_hash" { sc.clear(); ev.spec_hash.clear(); ev.spec_hash.append(json::read_string(r, sc)); }
+        else if k == "mutants" { ev.mutants = json::read_int(r); }
+        else if k == "teach" { sc.clear(); ev.teach.clear(); ev.teach.append(json::read_string(r, sc)); }
+        else if k == "ev_hash" { sc.clear(); ev.ev_hash.clear(); ev.ev_hash.append(json::read_string(r, sc)); }
+        else if k == "auto_continue" { ev.auto_cont = json::read_bool(r); }
+        else if k == "phase_close_sync" { ev.phase_sync = json::read_bool(r); }
+        else if k == "weights" {
+            ev.has_weights = true;
+            wi = 0;
+            json::each_element(r) {
+                let fv = json::read_number(r) as f32;
+                if wi == 0 { ev.weights.w_simplicity = fv; }
+                else if wi == 1 { ev.weights.w_perf_enabler = fv; }
+                else if wi == 2 { ev.weights.w_safety = fv; }
+                else if wi == 3 { ev.weights.w_gen_reuse = fv; }
+                else if wi == 4 { ev.weights.w_dx = fv; }
+                wi += 1;
+            };
+            if wi != 5 { bad_arr = true; }
+        } else if k == "wip" {
+            has_wip = true;
+            wpi = 0;
+            json::each_element(r) {
+                let iv = json::read_int(r);
+                if wpi == 0 { ev.max_wip = iv; }
+                else if wpi == 1 { ev.max_vq = iv; }
+                wpi += 1;
+            };
+            if wpi != 2 { bad_arr = true; }
+        } else {
+            json::skip(r);
+        }
+    };
+    if !json::finish(r) || bad_arr { return false; }
+    if has_wip && (ev.max_wip < 1 || ev.max_vq < 1) { return false; }
+    if ev.id.len == 0 || !is_valid_sdlc_kind(ev.kind[..]) { return false; }
+    if ev.status.len > 0 && !is_valid_sdlc_status(ev.status[..]) { return false; }
+    if !is_valid_sdlc_edge(ev.edge[..]) { return false; }
+    // Mandatory cryptographic ev_hash verification (no omission or truncation allowed!).
+    if ev.ev_hash.len != 64 { return false; }
+    var expect: u8[>..] = [];
+    sdlc_compute_ev_hash(ev, expect);
+    return expect[..] == ev.ev_hash[..];
+}
+
+// Full OWASP ASI06 admission barrier: validates schema, trust tier, CHARTER UserAuthored, weights & TOC caps!
+pure fn sdlc_event_admitted(ev: const SdlcEvent&) -> bool {
+    if ev.id.len == 0 || !is_valid_sdlc_kind(ev.kind[..]) { return false; }
+    if ev.status.len > 0 && !is_valid_sdlc_status(ev.status[..]) { return false; }
+    if !is_valid_sdlc_edge(ev.edge[..]) { return false; }
+    if !is_valid_sdlc_tier(ev.tier[..]) { return false; }
+    if ev.kind[..] == "CHARTER" {
+        if ev.tier[..] != "user" { return false; }
+        if !charter_weights_valid(ev.weights) { return false; }
+        if ev.max_wip < 1 || ev.max_vq < 1 { return false; }
+    } else if ev.has_weights && !charter_weights_valid(ev.weights) {
+        return false;
+    }
+    return true;
+}
+
+// ---- Materialized POD Entity, Edge & Ledger State (Flat String Pool!) ----
+
+struct SdlcEntity {
+    id:            StrSpan = StrSpan {},
+    kind:          StrSpan = StrSpan {},
+    status:        StrSpan = StrSpan {},
+    stage:         StrSpan = StrSpan {},
+    cone:          StrSpan = StrSpan {},
+    title:         StrSpan = StrSpan {},
+    summary:       StrSpan = StrSpan {},
+    deps:          StrSpan = StrSpan {},
+    spec_hash:     StrSpan = StrSpan {},
+    impl_actor:    StrSpan = StrSpan {},
+    verify_actor:  StrSpan = StrSpan {},
+    verify_hash:   StrSpan = StrSpan {},
+    verify_ok:     bool    = false,
+    mutants:       i64     = 0,
+    rework:        i64     = 0,
+    rev:           i64     = 0,
+    hlc:           u64     = 0,
+    teach:         StrSpan = StrSpan {},
+    head_hashes:   StrSpan = StrSpan {}, // newline-separated active MVReg head hashes
+    sibling_notes: StrSpan = StrSpan {}, // newline-separated concurrent sibling summaries
+    n_heads:       i64     = 0,
+}
+
+struct SdlcEdgeRec {
+    src:  StrSpan = StrSpan {},
+    dst:  StrSpan = StrSpan {},
+    kind: StrSpan = StrSpan {},
+}
+
+struct SdlcCharterRev {
+    rev:        i64            = 0,
+    ev_hash:    StrSpan        = StrSpan {},
+    actor:      StrSpan        = StrSpan {},
+    hlc:        u64            = 0,
+    title:      StrSpan        = StrSpan {},
+    summary:    StrSpan        = StrSpan {},
+    weights:    CharterWeights = CharterWeights {},
+    max_wip:    i64            = 2,
+    max_vq:     i64            = 2,
+    auto_cont:  bool           = true,
+    phase_sync: bool           = true,
+}
+
+root struct SdlcState {
+    pool:              u8[>..]                     = [],
+    events_total:      i64                         = 0,
+    mmr:               gfork_columns::RgCompactMmr = gfork_columns::RgCompactMmr {},
+    mmr_root:          u8[32]                      = [0; 32],
+    entities:          SdlcEntity[>..]             = [],
+    edges:             SdlcEdgeRec[>..]            = [],
+    charter_revs:      SdlcCharterRev[>..]         = [],
+    active_charter:    SdlcCharterRev              = SdlcCharterRev {},
+    // 3 O(delta) DBSP incremental counters:
+    unverified_done:   i64                         = 0,
+    killed_revival:    i64                         = 0,
+    open_c0_friction:  i64                         = 0,
+    // Live TOC Drum-Buffer-Rope & MVReg counts:
+    wip_claimed:       i64                         = 0,
+    wip_verify_queue:  i64                         = 0,
+    conflict_count:    i64                         = 0,
+}
+
+pure inline fn sdlc_str(st: const SdlcState&, sp: StrSpan) -> const u8[:] {
+    return span_get(st.pool[..], sp);
+}
+
+fn sdlc_reset_state(st: SdlcState&) {
+    st.pool.clear();
+    st.events_total = 0;
+    gfork_columns::rg_mmr_init(st.mmr);
+    st.mmr_root = [0; 32];
+    st.entities.clear();
+    st.edges.clear();
+    st.charter_revs.clear();
+    st.active_charter = SdlcCharterRev {};
+    st.unverified_done = 0;
+    st.killed_revival = 0;
+    st.open_c0_friction = 0;
+    st.wip_claimed = 0;
+    st.wip_verify_queue = 0;
+    st.conflict_count = 0;
+}
+
+fn sdlc_find_entity(st: const SdlcState&, id: const u8[:]) -> i64 {
+    for i in 0..st.entities.len {
+        if sdlc_str(st, st.entities[i].id) == id { return i; }
+    }
+    return -1;
+}
+
+pure fn entity_is_unverified_done(pool: const u8[:], e: const SdlcEntity&) -> bool {
+    if span_get(pool, e.kind) != "REQ" || span_get(pool, e.status) != "MERGED" { return false; }
+    if !e.verify_ok || e.mutants != 0 { return true; }
+    let va = span_get(pool, e.verify_actor);
+    if va.len == 0 || va == span_get(pool, e.impl_actor) { return true; }
+    let sh = span_get(pool, e.spec_hash);
+    if sh.len > 0 && span_get(pool, e.verify_hash) != sh { return true; }
+    return false;
+}
+
+pure fn entity_is_open_friction(pool: const u8[:], e: const SdlcEntity&) -> bool {
+    if span_get(pool, e.kind) != "FRICTION" { return false; }
+    let s = span_get(pool, e.status);
+    return s != "MERGED" && s != "KILLED";
+}
+
+// Incremental O(delta) state fold for ONE validated event (strict MVReg head preservation!).
+fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
+    var eh: u8[>..] = [];
+    if ev.ev_hash.len == 64 { eh.append(ev.ev_hash[..]); }
+    else { sdlc_compute_ev_hash(ev, eh); }
+    var dig: u8[32] = [0; 32];
+    blake3::hash_into(eh[..], dig);
+    let _ = gfork_columns::rg_mmr_append(st.mmr, dig);
+    st.mmr_root = gfork_columns::rg_mmr_root(st.mmr);
+    st.events_total += 1;
+
+    if ev.deps.len > 0 {
+        let ek: const u8[:] = if ev.edge.len > 0 { ev.edge[..] } else { "DEPENDS_ON" };
+        let sp_src = span_put(st.pool, ev.id[..]);
+        let sp_ek = span_put(st.pool, ek);
+        each_split(ev.deps[..], ',') { d_raw =>
+            let d = trim(d_raw);
+            if d.len > 0 {
+                st.edges.push(SdlcEdgeRec { src: sp_src, dst: span_put(st.pool, d), kind: sp_ek });
+            }
+        };
+    }
+
+    let idx = sdlc_find_entity(st, ev.id[..]);
+    if idx < 0 {
+        let init_st: const u8[:] = if ev.kind[..] == "KILL" { "KILLED" }
+                                   else if ev.status.len > 0 { ev.status[..] }
+                                   else { "DRAFT" };
+        let sh_s: const u8[:] = if ev.spec_hash.len > 0 { ev.spec_hash[..] }
+                                else if ev.kind[..] == "KILL" { "" }
+                                else { eh[..16] };
+        let ent = SdlcEntity {
+            id:          span_put(st.pool, ev.id[..]),
+            kind:        span_put(st.pool, ev.kind[..]),
+            status:      span_put(st.pool, init_st),
+            stage:       span_put(st.pool, ev.stage[..]),
+            cone:        span_put(st.pool, ev.cone[..]),
+            title:       span_put(st.pool, ev.title[..]),
+            summary:     span_put(st.pool, ev.summary[..]),
+            deps:        span_put(st.pool, ev.deps[..]),
+            spec_hash:   span_put(st.pool, sh_s),
+            rev:         ev.rev,
+            hlc:         ev.hlc,
+            teach:       span_put(st.pool, ev.teach[..]),
+            head_hashes: span_put(st.pool, eh[..]),
+            n_heads:     1,
+        };
+        if entity_is_open_friction(st.pool[..], ent) { st.open_c0_friction += 1; }
+        if init_st == "CLAIMED" { st.wip_claimed += 1; }
+        if init_st == "IMPL_SUBMITTED" { st.wip_verify_queue += 1; }
+        if entity_is_unverified_done(st.pool[..], ent) { st.unverified_done += 1; }
+        st.entities.push(ent);
+        if ev.kind[..] == "CHARTER" {
+            let cr = SdlcCharterRev {
+                rev:        if ev.rev > 0 { ev.rev } else { 1 },
+                ev_hash:    span_put(st.pool, eh[..]),
+                actor:      span_put(st.pool, ev.actor[..]),
+                hlc:        ev.hlc,
+                title:      span_put(st.pool, ev.title[..]),
+                summary:    span_put(st.pool, ev.summary[..]),
+                weights:    ev.weights,
+                max_wip:    ev.max_wip,
+                max_vq:     ev.max_vq,
+                auto_cont:  ev.auto_cont,
+                phase_sync: ev.phase_sync,
+            };
+            st.charter_revs.push(cr);
+            st.active_charter = cr;
+        }
+        return;
+    }
+
+    // O(delta) subtract old contributions before updating entity `idx`.
+    let was_unv = entity_is_unverified_done(st.pool[..], st.entities[idx]);
+    let was_fric = entity_is_open_friction(st.pool[..], st.entities[idx]);
+    let old_st = sdlc_str(st, st.entities[idx].status);
+    let was_claimed = old_st == "CLAIMED";
+    let was_vq = old_st == "IMPL_SUBMITTED";
+    let was_conf = st.entities[idx].n_heads > 1;
+    let was_killed = old_st == "KILLED";
+
+    // True multi-head MVReg causal tracking:
+    //   - `ev.prev == "*"` explicitly resolves all siblings -> single head `{eh}`.
+    //   - Otherwise keep EVERY unseen existing head `h != ev.prev && h != eh`, then add `eh`!
+    //   - Non-resolve lifecycle events (`IMPL`/`VERIFY`) never silently clear an existing conflict!
+    let cur_heads = sdlc_str(st, st.entities[idx].head_hashes);
+    var new_heads: u8[>..] = [];
+    var new_n_heads: i64 = 0;
+    if ev.prev[..] == "*" {
+        new_heads.append(eh[..]);
+        new_n_heads = 1;
+        st.entities[idx].sibling_notes = StrSpan {};
+    } else if ev.kind[..] == "REQ" || ev.kind[..] == "SPEC" || ev.kind[..] == "CHARTER" {
+        each_split(cur_heads, '\n') { h =>
+            if h.len > 0 && h != ev.prev[..] && h != eh[..] {
+                if new_heads.len > 0 { new_heads.push('\n'); }
+                new_heads.append(h);
+                new_n_heads += 1;
+            }
+        };
+        if new_heads.len > 0 { new_heads.push('\n'); }
+        new_heads.append(eh[..]);
+        new_n_heads += 1;
+        if new_n_heads > 1 {
+            var sn: u8[>..] = [];
+            let old_sn = sdlc_str(st, st.entities[idx].sibling_notes);
+            if old_sn.len > 0 {
+                sn.append(old_sn);
+            } else {
+                let old_sum = sdlc_str(st, st.entities[idx].summary);
+                if old_sum.len > 0 { sn.append(old_sum); }
+            }
+            if ev.summary.len > 0 {
+                if sn.len > 0 { sn.push('\n'); }
+                sn.append(ev.summary[..]);
+            }
+            st.entities[idx].sibling_notes = span_put(st.pool, sn[..]);
+        } else {
+            st.entities[idx].sibling_notes = StrSpan {};
+        }
+    } else {
+        // Lifecycle event (`IMPL`/`VERIFY`/`KILL`): preserve existing conflict if `was_conf`, else advance head!
+        if was_conf {
+            new_heads.append(cur_heads);
+            new_n_heads = st.entities[idx].n_heads;
+        } else {
+            new_heads.append(eh[..]);
+            new_n_heads = 1;
+        }
+    }
+    st.entities[idx].head_hashes = span_put(st.pool, new_heads[..]);
+    st.entities[idx].n_heads = new_n_heads;
+
+    if was_killed && ev.status.len > 0 && ev.status[..] != "KILLED" && ev.kind[..] != "KILL" {
+        st.killed_revival += 1;
+    }
+
+    // Only mutate canonical fields when NOT conflicted (preserves both siblings safely until resolved!).
+    if new_n_heads <= 1 {
+        if ev.kind[..] == "CHARTER" {
+            let cr = SdlcCharterRev {
+                rev:        if ev.rev > 0 { ev.rev } else { st.charter_revs.len + 1 },
+                ev_hash:    span_put(st.pool, eh[..]),
+                actor:      span_put(st.pool, ev.actor[..]),
+                hlc:        ev.hlc,
+                title:      span_put(st.pool, ev.title[..]),
+                summary:    span_put(st.pool, ev.summary[..]),
+                weights:    if ev.has_weights { ev.weights } else { st.active_charter.weights },
+                max_wip:    ev.max_wip,
+                max_vq:     ev.max_vq,
+                auto_cont:  ev.auto_cont,
+                phase_sync: ev.phase_sync,
+            };
+            st.charter_revs.push(cr);
+            st.active_charter = cr;
+        }
+        if ev.kind[..] == "IMPL" {
+            st.entities[idx].impl_actor = span_put(st.pool, ev.actor[..]);
+            if ev.status.len > 0 { st.entities[idx].status = span_put(st.pool, ev.status[..]); }
+        } else if ev.kind[..] == "VERIFY" {
+            st.entities[idx].verify_actor = span_put(st.pool, ev.actor[..]);
+            st.entities[idx].verify_hash = span_put(st.pool, ev.spec_hash[..]);
+            st.entities[idx].mutants = ev.mutants;
+            if ev.status[..] == "VERIFIED" {
+                st.entities[idx].verify_ok = true;
+                st.entities[idx].status = span_put(st.pool, "VERIFIED");
+            } else if ev.status[..] == "REJECTED" {
+                st.entities[idx].verify_ok = false;
+                st.entities[idx].rework += 1;
+                st.entities[idx].status = span_put(st.pool, "REJECTED");
+            }
+        } else if ev.kind[..] == "KILL" {
+            st.entities[idx].status = span_put(st.pool, "KILLED");
+            if ev.spec_hash.len == 0 { st.entities[idx].spec_hash = StrSpan {}; }
+        } else {
+            if ev.status.len > 0 { st.entities[idx].status = span_put(st.pool, ev.status[..]); }
+            if ev.spec_hash.len > 0 { st.entities[idx].spec_hash = span_put(st.pool, ev.spec_hash[..]); }
+        }
+        if ev.stage.len > 0 { st.entities[idx].stage = span_put(st.pool, ev.stage[..]); }
+        if ev.cone.len > 0 { st.entities[idx].cone = span_put(st.pool, ev.cone[..]); }
+        if ev.title.len > 0 { st.entities[idx].title = span_put(st.pool, ev.title[..]); }
+        if ev.summary.len > 0 { st.entities[idx].summary = span_put(st.pool, ev.summary[..]); }
+        if ev.deps.len > 0 { st.entities[idx].deps = span_put(st.pool, ev.deps[..]); }
+        if ev.teach.len > 0 { st.entities[idx].teach = span_put(st.pool, ev.teach[..]); }
+    }
+    if ev.rev > st.entities[idx].rev { st.entities[idx].rev = ev.rev; }
+    if ev.hlc > st.entities[idx].hlc { st.entities[idx].hlc = ev.hlc; }
+
+    // O(delta) add updated contributions.
+    let now_unv = entity_is_unverified_done(st.pool[..], st.entities[idx]);
+    let now_fric = entity_is_open_friction(st.pool[..], st.entities[idx]);
+    let new_st = sdlc_str(st, st.entities[idx].status);
+    let now_claimed = new_st == "CLAIMED";
+    let now_vq = new_st == "IMPL_SUBMITTED";
+    let now_conf = st.entities[idx].n_heads > 1;
+    if !was_unv && now_unv { st.unverified_done += 1; }
+    else if was_unv && !now_unv { st.unverified_done -= 1; }
+    if !was_fric && now_fric { st.open_c0_friction += 1; }
+    else if was_fric && !now_fric { st.open_c0_friction -= 1; }
+    if !was_claimed && now_claimed { st.wip_claimed += 1; }
+    else if was_claimed && !now_claimed { st.wip_claimed -= 1; }
+    if !was_vq && now_vq { st.wip_verify_queue += 1; }
+    else if was_vq && !now_vq { st.wip_verify_queue -= 1; }
+    if !was_conf && now_conf { st.conflict_count += 1; }
+    else if was_conf && !now_conf { st.conflict_count -= 1; }
+}
+
+// ---- Atomic Inbox Write, O_APPEND Flush & O(N) Dictionary-Deduped Replay ----
+
+var g_sdlc_seq: i64 = 0;
+
+fn sdlc_emit_inbox(root_dir: const u8[:], ev_in: const SdlcEvent&, out_hash: u8[>..]&) -> bool {
+    out_hash.clear();
+    var ev = SdlcEvent {
+        v: ev_in.v, rev: ev_in.rev,
+        hlc: if ev_in.hlc > 0 { ev_in.hlc } else { sdlc_now_ms() },
+        mutants: ev_in.mutants, weights: ev_in.weights,
+        has_weights: ev_in.has_weights || ev_in.kind[..] == "CHARTER",
+        max_wip: ev_in.max_wip, max_vq: ev_in.max_vq,
+        auto_cont: ev_in.auto_cont, phase_sync: ev_in.phase_sync,
+    };
+    ev.kind.append(ev_in.kind[..]);
+    ev.id.append(ev_in.id[..]);
+    ev.status.append(ev_in.status[..]);
+    ev.stage.append(ev_in.stage[..]);
+    ev.cone.append(ev_in.cone[..]);
+    ev.actor.append(if ev_in.actor.len > 0 { ev_in.actor[..] } else { "agent" });
+    ev.tier.append(if ev_in.tier.len > 0 { ev_in.tier[..] } else { "draft" });
+    ev.prev.append(ev_in.prev[..]);
+    ev.title.append(ev_in.title[..]);
+    ev.summary.append(ev_in.summary[..]);
+    ev.deps.append(ev_in.deps[..]);
+    ev.edge.append(ev_in.edge[..]);
+    ev.spec_hash.append(ev_in.spec_hash[..]);
+    ev.teach.append(ev_in.teach[..]);
+    if !sdlc_event_admitted(ev) { return false; }
+    sdlc_compute_ev_hash(ev, ev.ev_hash);
+    out_hash.append(ev.ev_hash[..]);
+
+    var inbox_dir: u8[>..] = [];
+    fs::join(inbox_dir, root_dir, ".gfork/mem/inbox");
+    if !fs::make_dirs(inbox_dir[..]) { return false; }
+
+    var act_tok: u8[>..] = [];
+    sanitize_fname_tok(ev.actor[..], act_tok);
+    g_sdlc_seq += 1;
+    var fname: u8[>..] = [];
+    fname.append(inbox_dir[..]);
+    fname.push('/');
+    append_u64_zpad16(fname, ev.hlc);
+    format(fname, "_", act_tok[..], "_", pid(), "_", g_sdlc_seq, ".ev.jsonl");
+    var line: u8[>..] = [];
+    sdlc_serialize_event(ev, line);
+    return write_file_atomic(fname[..], line[..]);
+}
+
+// Fail-closed, race-free O_APPEND inbox flusher (O(N) dict dedup, never re-signs invalid files!).
+fn sdlc_flush_inbox(root_dir: const u8[:]) -> i64, bool {
+    var inbox_dir: u8[>..] = [];
+    fs::join(inbox_dir, root_dir, ".gfork/mem/inbox");
+    if !is_dir(inbox_dir[..]) { return 0, true; }
+
+    var listing: u8[>..] = [];
+    if !list_dir(inbox_dir[..], listing) { return 0, true; }
+
+    var files = csr::CsrBytes {};
+    each_split(listing[..], '\n') { nm_raw =>
+        let nm = trim(nm_raw);
+        if ends_with(nm, ".ev.jsonl") && find(nm, ".tmp.") < 0 {
+            let _ = csr::csr_push(files, nm);
+        }
+    };
+    let nfiles = csr::csr_len(files);
+    if nfiles == 0 { return 0, true; }
+
+    var ord: i64[>..] = [];
+    for i in 0..nfiles { ord.push(i); }
+    sort(ord[..]) { a, b => bytes_lt(csr::csr_get(files, a), csr::csr_get(files, b)) };
+
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    var cur_log: u8[>..] = [];
+    let _ = read_file(log_p[..], cur_log);
+
+    var seen = dictionary<u64, u8> {};
+    var pev = SdlcEvent {};
+    each_split(cur_log[..], '\n') { ln =>
+        if sdlc_parse_event(ln, pev) {
+            let hk = claim_ledger_fnv1a64(pev.ev_hash[..]);
+            let _ = insert(seen, hk, 1);
+        }
+    };
+
+    var delta: u8[>..] = [];
+    var flushed: i64 = 0;
+    var bad_inbox = false;
+    var to_del = csr::CsrBytes {};
+    var fbuf: u8[>..] = [];
+    var ev = SdlcEvent {};
+    for oi in 0..ord.len {
+        var fp: u8[>..] = [];
+        fs::join(fp, inbox_dir[..], csr::csr_get(files, ord[oi]));
+        fbuf.clear();
+        if !read_file(fp[..], fbuf) { bad_inbox = true; continue; }
+        var file_ok = true;
+        each_split(fbuf[..], '\n') { ln =>
+            let tr = trim(ln);
+            if tr.len > 0 {
+                if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
+                    file_ok = false;
+                } else {
+                    let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
+                    if insert(seen, hk, 1) {
+                        sdlc_serialize_event(ev, delta);
+                        flushed += 1;
+                    }
+                }
+            }
+        };
+        if file_ok { let _ = csr::csr_push(to_del, fp[..]); }
+        else { bad_inbox = true; }
+    }
+
+    if delta.len > 0 {
+        var gdir: u8[>..] = [];
+        fs::join(gdir, root_dir, ".gfork");
+        let _ = fs::make_dirs(gdir[..]);
+        // Race-free O_APPEND: concurrent flushers never clobber each other's events!
+        if !append_file(log_p[..], delta[..]) { return 0, false; }
+    }
+    for di in 0..csr::csr_len(to_del) { let _ = delete_file(csr::csr_get(to_del, di)); }
+    return flushed, !bad_inbox;
+}
+
+fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&) -> bool {
+    sdlc_reset_state(st);
+    let _, ok_f = sdlc_flush_inbox(root_dir);
+    if !ok_f { return false; }
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    if !file_exists(log_p[..]) { return true; }
+    var raw: u8[>..] = [];
+    if !read_file(log_p[..], raw) { return false; }
+    var seen = dictionary<u64, u8> {};
+    var ok_all = true;
+    var ev = SdlcEvent {};
+    each_split(raw[..], '\n') { ln =>
+        let tr = trim(ln);
+        if tr.len > 0 {
+            if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
+                ok_all = false;
+            } else {
+                let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
+                if insert(seen, hk, 1) {
+                    sdlc_apply_event(st, ev);
+                }
+            }
+        }
+    };
+    return ok_all;
+}
+
+// ---- Passive Raw Episode Capture (`.gfork/episodes/ep_YYYYMM.jsonl`, O_APPEND, 0 ML, 0.0% tax) ----
+
+fn sdlc_append_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[:],
+                       stage: const u8[:], verdict: const u8[:], steer_tier: i64,
+                       teach: const u8[:], charter_rev: i64, mmr_root: const u8[32]&) -> bool {
+    var ep_dir: u8[>..] = [];
+    fs::join(ep_dir, root_dir, ".gfork/episodes");
+    if !fs::make_dirs(ep_dir[..]) { return false; }
+    let ts = sdlc_now_ms();
+    var ym: u8[>..] = [];
+    yyyymm_from_ms(ts, ym);
+    var ep_p: u8[>..] = [];
+    format(ep_p, ep_dir[..], "/ep_", ym[..], ".jsonl");
+    var mmr_hx: u8[>..] = [];
+    blake3::to_hex(mmr_root, mmr_hx);
+    var t_tag: u8[>..] = [];
+    var t_why: u8[>..] = [];
+    let colon = find_byte(teach, ':');
+    if colon > 0 {
+        t_tag.append(trim(teach[..colon]));
+        t_why.append(trim(teach[colon + 1..]));
+    } else if teach.len > 0 {
+        t_tag.append("general");
+        t_why.append(trim(teach));
+    }
+    var line: u8[>..] = [];
+    format(line, "{\"v\":1,\"ts_ms\":", ts, ",\"op\":");
+    json::format_string(line, op);
+    line.append(",\"req_id\":"); json::format_string(line, req_id);
+    line.append(",\"stage\":"); json::format_string(line, stage);
+    line.append(",\"verdict\":"); json::format_string(line, verdict);
+    format(line, ",\"steer_tier\":", steer_tier, ",\"charter_rev\":", charter_rev);
+    if t_tag.len > 0 {
+        line.append(",\"teach_tag\":"); json::format_string(line, t_tag[..]);
+        line.append(",\"teach_why\":"); json::format_string(line, t_why[..]);
+    }
+    line.append(",\"mmr\":"); json::format_string(line, mmr_hx[..16]);
+    line.append("}\n");
+    return append_file(ep_p[..], line[..]);
+}
+
+// ---- AGENTS.md User-Prose Hash Sync & Role-Sliced CHARTER Injection (<= 195 tokens) ----
+
+fn sdlc_agents_prose_hash(root_dir: const u8[:], out_hex: u8[>..]&) -> bool {
+    out_hex.clear();
+    var ap: u8[>..] = [];
+    fs::join(ap, root_dir, "AGENTS.md");
+    var raw: u8[>..] = [];
+    if !read_file(ap[..], raw) || raw.len == 0 { return false; }
+    let mark = find(raw[..], "<!-- gfork:agentic:start");
+    let prose = if mark >= 0 { trim(raw[..mark]) } else { trim(raw[..]) };
+    let dig = blake3::hash(prose);
+    var hx: u8[>..] = [];
+    blake3::to_hex(dig, hx);
+    if hx.len >= 16 { out_hex.append(hx[..16]); }
+    return true;
+}
+
+pure fn utf8_floor_cut(s: const u8[:], max_b: i64) -> i64 {
+    if s.len <= max_b { return s.len; }
+    var n = max_b;
+    while n > 0 && (s[n] & 0xC0) == 0x80 { n -= 1; }
+    return n;
+}
+
+// Emits role-sliced CHARTER strictly bounded to `<= 195` tokens (`<= 780` bytes, UTF-8 safe)!
+fn sdlc_format_charter_slice(st: const SdlcState&, role: const u8[:], agents_hx: const u8[:],
+                             out: u8[>..]&) -> i64 {
+    out.clear();
+    let cr = st.active_charter;
+    var tmp: u8[>..] = [];
+    format(tmp, "CHARTER rev=", cr.rev, " wip=", cr.max_wip, "/", cr.max_vq,
+           " w=[", (cr.weights.w_simplicity * 100.0 + 0.5) as! i64, ",",
+           (cr.weights.w_perf_enabler * 100.0 + 0.5) as! i64, ",",
+           (cr.weights.w_safety * 100.0 + 0.5) as! i64, ",",
+           (cr.weights.w_gen_reuse * 100.0 + 0.5) as! i64, ",",
+           (cr.weights.w_dx * 100.0 + 0.5) as! i64, "]");
+    if agents_hx.len > 0 { format(tmp, " agents=", agents_hx); }
+    tmp.push('\n');
+    let csum = sdlc_str(st, cr.summary);
+    if csum.len > 0 {
+        let cap = utf8_floor_cut(csum, 300);
+        format(tmp, "  ethos: ", csum[..cap], "\n");
+    } else {
+        tmp.append("  ethos: synergy, perf-as-enabler (never benchmark-maxxing), 0 keywords, 0 new stdlib, 95/5 one-way, verified by default.\n");
+    }
+    if role == "researcher" {
+        tmp.append("  role[researcher]: 3-Spectre Trio (Beyond Explorer; Mechanic; Pragmatic Architect) + Judge-Call + docs/design/*.md; NEVER touch locked cones; emit numbered Decision Card; fold via 7-step Auto-Fold.\n");
+    } else if role == "verifier" {
+        tmp.append("  role[verifier]: independent (verifier!=impl), fresh spec_hash/charter_hash, 0 mutants, 0 unwired islands, Layer-0 frozen, emit GEPA blame bits on reject.\n");
+    } else {
+        tmp.append("  role[implementor]: claim disjoint cone, log FRICTION on real-metal blocks, run 3-round /ponytails + Semantic Compression + Generalization + 5-10 mutants (0 survivors), then `gmem wake --role=implementor --next`.\n");
+    }
+    let max_b: i64 = 780;
+    if tmp.len > max_b {
+        let cut = utf8_floor_cut(tmp[..], max_b - 4);
+        out.append(tmp[..cut]);
+        out.append("...\n");
+    } else {
+        out.append(tmp[..]);
+    }
+    return (out.len + 3) / 4;
+}
+
+// ---- Priority Scoring, Topological Realignment & 7-Step Deterministic Auto-Fold ----
+
+fn sdlc_priority_score(st: const SdlcState&, e: const SdlcEntity&, w: CharterWeights) -> f64 {
+    let eid = sdlc_str(st, e.id);
+    let estg = sdlc_str(st, e.stage);
+    let etit = sdlc_str(st, e.title);
+    let esum = sdlc_str(st, e.summary);
+    var sc: f64 = 10.0;
+    if starts_with(eid, "52-0") || starts_with(estg, "52-0") { sc += 90.0; }
+    else if starts_with(eid, "52A-0") { sc += 85.0; }
+    else if starts_with(eid, "52A-1") { sc += 82.0; }
+    else if starts_with(eid, "52A-2") { sc += 80.0; }
+    else if starts_with(eid, "52A-3") { sc += 78.0; }
+    else if starts_with(estg, "52A") { sc += 75.0; }
+    else if starts_with(estg, "52B") { sc += 65.0; }
+    else if starts_with(estg, "53A") { sc += 55.0; }
+    else if starts_with(estg, "53B") { sc += 45.0; }
+    else if starts_with(estg, "53C") { sc += 35.0; }
+    else if starts_with(estg, "54") { sc += 5.0; }
+
+    if find(etit, "Soundness") >= 0 || find(etit, "Fortress") >= 0 || find(esum, "C0") >= 0 {
+        sc += (w.w_safety as f64) * 20.0;
+    }
+    if find(etit, "PAC") >= 0 || find(etit, "Perf") >= 0 || find(esum, "enabler") >= 0 {
+        sc += (w.w_perf_enabler as f64) * 18.0;
+    }
+    if find(etit, "Diet") >= 0 || find(esum, "dedup") >= 0 {
+        sc += (w.w_simplicity as f64) * 15.0;
+    }
+    if find(etit, "DX") >= 0 || find(esum, "DX") >= 0 {
+        sc += (w.w_dx as f64) * 12.0;
+    }
+    return sc;
+}
+
+fn sdlc_deps_satisfied(st: const SdlcState&, deps_csv: const u8[:]) -> bool {
+    if deps_csv.len == 0 { return true; }
+    var ok = true;
+    each_split(deps_csv, ',') { d_raw =>
+        let d = trim(d_raw);
+        if d.len > 0 {
+            let di = sdlc_find_entity(st, d);
+            if di >= 0 && sdlc_str(st, st.entities[di].status) != "MERGED" { ok = false; }
+        }
+    };
+    return ok;
+}
+
+fn sdlc_pick_next_contracted(st: const SdlcState&) -> i64 {
+    var best_i: i64 = -1;
+    var best_sc: f64 = -1.0e9;
+    for i in 0..st.entities.len {
+        let e = st.entities[i];
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es != "CONTRACTED" && es != "REJECTED" { continue; }
+        if e.n_heads > 1 { continue; }
+        if !sdlc_deps_satisfied(st, sdlc_str(st, e.deps)) { continue; }
+        let sc = sdlc_priority_score(st, e, st.active_charter.weights);
+        if sc > best_sc {
+            best_sc = sc;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+// ---- Strict RFC 3629 UTF-8 + Mojibake + LF Validator & Plan Render/Check ----
+
+fn utf8_lf_clean(raw: const u8[:], err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    var i: i64 = 0;
+    while i < raw.len {
+        let b = raw[i];
+        if b == 0 { err_out.append("NUL byte detected"); return false; }
+        if b == '\r' { err_out.append("CRLF detected"); return false; }
+        if b < 0x80 { i += 1; continue; }
+        if b >= 0xC2 && b <= 0xDF {
+            if i + 1 >= raw.len || (raw[i + 1] & 0xC0) != 0x80 {
+                err_out.append("invalid 2-byte UTF-8"); return false;
+            }
+            // CP1251 mojibake (`вЂ` = D0 B2 D0 82, `вњ` = D0 B2 D1 9A)
+            if i + 3 < raw.len && b == 0xD0 && raw[i + 1] == 0xB2 &&
+               ((raw[i + 2] == 0xD0 && raw[i + 3] == 0x82) || (raw[i + 2] == 0xD1 && raw[i + 3] == 0x9A)) {
+                err_out.append("CP1251 mojibake detected"); return false;
+            }
+            // Win1252 mojibake (`â€` = C3 A2 E2 82 AC)
+            if i + 4 < raw.len && b == 0xC3 && raw[i + 1] == 0xA2 &&
+               raw[i + 2] == 0xE2 && raw[i + 3] == 0x82 && raw[i + 4] == 0xAC {
+                err_out.append("Win1252 mojibake detected"); return false;
+            }
+            i += 2;
+        } else if b >= 0xE0 && b <= 0xEF {
+            if i + 2 >= raw.len || (raw[i + 1] & 0xC0) != 0x80 || (raw[i + 2] & 0xC0) != 0x80 {
+                err_out.append("invalid 3-byte UTF-8"); return false;
+            }
+            let b1 = raw[i + 1];
+            let b2 = raw[i + 2];
+            if b == 0xE0 && b1 < 0xA0 { err_out.append("overlong 3-byte UTF-8"); return false; }
+            if b == 0xED && b1 >= 0xA0 { err_out.append("UTF-16 surrogate in UTF-8"); return false; }
+            if b == 0xEF && b1 == 0xBF && b2 == 0xBD { err_out.append("U+FFFD replacement char detected"); return false; }
+            i += 3;
+        } else if b >= 0xF0 && b <= 0xF4 {
+            if i + 3 >= raw.len || (raw[i + 1] & 0xC0) != 0x80 ||
+               (raw[i + 2] & 0xC0) != 0x80 || (raw[i + 3] & 0xC0) != 0x80 {
+                err_out.append("invalid 4-byte UTF-8"); return false;
+            }
+            let b1 = raw[i + 1];
+            if b == 0xF0 && b1 < 0x90 { err_out.append("overlong 4-byte UTF-8"); return false; }
+            if b == 0xF4 && b1 > 0x8F { err_out.append("codepoint > U+10FFFF"); return false; }
+            i += 4;
+        } else {
+            err_out.append("invalid UTF-8 lead byte"); return false;
+        }
+    }
+    return true;
+}
+
+fn sdlc_plan_render_str(st: const SdlcState&, out: u8[>..]&) {
+    out.clear();
+    var mmr_hx: u8[>..] = [];
+    blake3::to_hex(st.mmr_root, mmr_hx);
+    format(out, "# Gfork SDLC Plan View (Generated UTF-8 LF)\n\n",
+           "> **Ledger**: `.gfork/sdlc.jsonl` · **Events**: `", st.events_total,
+           "` · **MMR**: `", mmr_hx[..16], "` · **Charter Rev**: `", st.active_charter.rev,
+           "` · **TOC WIP**: `", st.wip_claimed, "/", st.active_charter.max_wip,
+           "` · **Verify Queue**: `", st.wip_verify_queue, "/", st.active_charter.max_vq,
+           "` · **Conflicts**: `", st.conflict_count, "`\n\n");
+    out.append("| ID | Stage | Status | Cone | Deps | Title |\n");
+    out.append("| :--- | :---: | :---: | :--- | :--- | :--- |\n");
+
+    var req_idx: i64[>..] = [];
+    for i in 0..st.entities.len {
+        if sdlc_str(st, st.entities[i].kind) == "REQ" { req_idx.push(i); }
+    }
+    sort(req_idx[..]) { a, b =>
+        let sa = sdlc_priority_score(st, st.entities[a], st.active_charter.weights);
+        let sb = sdlc_priority_score(st, st.entities[b], st.active_charter.weights);
+        if sa != sb { sa > sb } else { bytes_lt(sdlc_str(st, st.entities[a].id), sdlc_str(st, st.entities[b].id)) }
+    };
+    for ri in req_idx {
+        let e = st.entities[ri];
+        format(out, "| `", sdlc_str(st, e.id), "` | `", sdlc_str(st, e.stage), "` | `",
+               sdlc_str(st, e.status), "` | `", sdlc_str(st, e.cone), "` | `",
+               sdlc_str(st, e.deps), "` | ", sdlc_str(st, e.title), " |\n");
+    }
+    out.append("\n## Active Tombstones (`KILL`)\n");
+    for e in st.entities {
+        if sdlc_str(st, e.kind) == "KILL" || sdlc_str(st, e.status) == "KILLED" {
+            let tch = sdlc_str(st, e.teach);
+            format(out, "- `", sdlc_str(st, e.id), "`: ", sdlc_str(st, e.title));
+            if tch.len > 0 { format(out, " [teach: ", tch, "]"); }
+            out.push('\n');
+        }
+    }
+    format(out, "\n<!-- gfork:sdlc:mmr=", mmr_hx[..16], " events=", st.events_total, " -->\n");
+}
+
+fn sdlc_plan_render(root_dir: const u8[:], st: const SdlcState&, out_file: const u8[:]) -> bool {
+    var rendered: u8[>..] = [];
+    sdlc_plan_render_str(st, rendered);
+    var dst: u8[>..] = [];
+    if out_file.len > 0 {
+        dst.append(out_file);
+    } else {
+        fs::join(dst, root_dir, ".gfork/local/sdlc_plan_view.md");
+        var ldir: u8[>..] = [];
+        fs::join(ldir, root_dir, ".gfork/local");
+        let _ = fs::make_dirs(ldir[..]);
+    }
+    return write_file_atomic(dst[..], rendered[..]);
+}
+
+fn sdlc_plan_check(root_dir: const u8[:], st: const SdlcState&, plan_file: const u8[:],
+                   err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    if st.unverified_done > 0 { format(err_out, "unverified_done=", st.unverified_done); return false; }
+    if st.killed_revival > 0 { format(err_out, "killed_revival=", st.killed_revival); return false; }
+    if st.conflict_count > 0 { format(err_out, "unresolved MVReg conflicts=", st.conflict_count); return false; }
+    var files_to_check = csr::CsrBytes {};
+    if plan_file.len > 0 {
+        let _ = csr::csr_push(files_to_check, plan_file);
+    } else {
+        var fp: u8[>..] = []; fs::join(fp, root_dir, "docs/design/future_plan_phases52_plus.md");
+        if file_exists(fp[..]) { let _ = csr::csr_push(files_to_check, fp[..]); }
+        var cp: u8[>..] = []; fs::join(cp, root_dir, "docs/design/correction_plan.md");
+        if file_exists(cp[..]) { let _ = csr::csr_push(files_to_check, cp[..]); }
+        var vp: u8[>..] = []; fs::join(vp, root_dir, ".gfork/local/sdlc_plan_view.md");
+        if file_exists(vp[..]) { let _ = csr::csr_push(files_to_check, vp[..]); }
+    }
+    var raw: u8[>..] = [];
+    var uerr: u8[>..] = [];
+    for fi in 0..csr::csr_len(files_to_check) {
+        let f = csr::csr_get(files_to_check, fi);
+        raw.clear();
+        if !read_file(f, raw) { format(err_out, "cannot read ", f); return false; }
+        if !utf8_lf_clean(raw[..], uerr) {
+            format(err_out, f, ": ", uerr[..]);
+            return false;
+        }
+        if ends_with(f, "correction_plan.md") {
+            var lines: i64 = 0;
+            for b in raw { if b == '\n' { lines += 1; } }
+            if raw.len > 0 && raw[raw.len - 1] != '\n' { lines += 1; }
+            if lines > 200 {
+                format(err_out, f, ": exceeds 200-line hard cap (", lines, ")");
+                return false;
+            }
+        }
+        let mpos = find(raw[..], "<!-- gfork:sdlc:mmr=");
+        if mpos >= 0 {
+            var mmr_hx: u8[>..] = [];
+            blake3::to_hex(st.mmr_root, mmr_hx);
+            var expect_tag: u8[>..] = [];
+            format(expect_tag, "<!-- gfork:sdlc:mmr=", mmr_hx[..16], " ");
+            if find(raw[mpos..], expect_tag[..]) != 0 {
+                format(err_out, f, ": MMR drift vs .gfork/sdlc.jsonl (re-run plan render)");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// ---- 7-Step Deterministic Auto-Fold (`gmem sdlc fold`) ----
+
+root struct FoldResult {
+    accepted:     i64     = 0,
+    skipped:      i64     = 0,
+    killed:       i64     = 0,
+    deduped:      i64     = 0,
+    revival_err:  i64     = 0,
+    gen_warnings: i64     = 0,
+    plan_ok:      bool    = false,
+    episode_ok:   bool    = false,
+    msg:          u8[>..] = [],
+}
+
+fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[:],
+             kill_csv: const u8[:], teach: const u8[:], actor: const u8[:],
+             is_human: bool, out_plan: const u8[:], res: FoldResult&) -> bool {
+    res.accepted = 0; res.skipped = 0; res.killed = 0; res.deduped = 0;
+    res.revival_err = 0; res.gen_warnings = 0; res.plan_ok = false; res.episode_ok = false;
+    res.msg.clear();
+    var st = SdlcState {};
+    if !sdlc_load_state(root_dir, st) {
+        res.msg.append("failed to load .gfork/sdlc.jsonl");
+        return false;
+    }
+    let tier_s: const u8[:] = if is_human { "user" } else { "draft" };
+    let act_s: const u8[:] = if actor.len > 0 { actor } else if is_human { "human" } else { "agent" };
+    var eh: u8[>..] = [];
+    var ev = SdlcEvent {};
+    var lev = SdlcEvent {};
+
+    // Step 1: `DraftSkip` skipped proposals (apply immediately to in-memory `st` so same-call `--accept` cannot race!).
+    each_split(skip_csv, ',') { id_raw =>
+        let id = trim(id_raw);
+        if id.len > 0 {
+            let idx = sdlc_find_entity(st, id);
+            sdlc_reset_event(ev);
+            ev.kind.append("KILL");
+            ev.id.append(id);
+            ev.status.append("KILLED");
+            ev.actor.append(act_s);
+            ev.tier.append(tier_s);
+            ev.title.append(if idx >= 0 { sdlc_str(st, st.entities[idx].title) } else { id });
+            ev.summary.append("DraftSkip via gmem sdlc fold");
+            ev.teach.append(teach);
+            if idx >= 0 { ev.prev.append(sdlc_str(st, st.entities[idx].head_hashes)); }
+            if sdlc_emit_inbox(root_dir, ev, eh) {
+                ev.ev_hash.clear(); ev.ev_hash.append(eh[..]);
+                sdlc_apply_event(st, ev);
+                res.skipped += 1;
+            }
+        }
+    };
+
+    // Step 2: Bury structural kills + auto-tombstone `LESSON` `perf_lesson1:-:<id>`.
+    each_split(kill_csv, ',') { id_raw =>
+        let id = trim(id_raw);
+        if id.len > 0 {
+            let idx = sdlc_find_entity(st, id);
+            sdlc_reset_event(ev);
+            ev.kind.append("KILL");
+            ev.id.append(id);
+            ev.status.append("KILLED");
+            ev.actor.append(act_s);
+            ev.tier.append(tier_s);
+            ev.title.append(if idx >= 0 { sdlc_str(st, st.entities[idx].title) } else { id });
+            ev.summary.append("Killed via gmem sdlc fold");
+            ev.teach.append(teach);
+            if idx >= 0 { ev.prev.append(sdlc_str(st, st.entities[idx].head_hashes)); }
+            if sdlc_emit_inbox(root_dir, ev, eh) {
+                ev.ev_hash.clear(); ev.ev_hash.append(eh[..]);
+                sdlc_apply_event(st, ev);
+                res.killed += 1;
+            }
+
+            sdlc_reset_event(lev);
+            lev.kind.append("LESSON");
+            format(lev.id, "perf_lesson1:-:", id);
+            lev.status.append("CONTRACTED");
+            lev.actor.append(act_s);
+            lev.tier.append(tier_s);
+            lev.deps.append(id);
+            lev.edge.append("LEARNED_FROM");
+            format(lev.title, "Tombstone: ", id);
+            lev.summary.append(if teach.len > 0 { teach } else { "Structural kill tombstone" });
+            lev.teach.append(teach);
+            if sdlc_emit_inbox(root_dir, lev, eh) {
+                lev.ev_hash.clear(); lev.ev_hash.append(eh[..]);
+                sdlc_apply_event(st, lev);
+            }
+        }
+    };
+
+    // Step 3-6: Dedup against HEAD/in-flight/tombstones, block conflicts, promote to CONTRACTED.
+    each_split(accept_csv, ',') { id_raw =>
+        let id = trim(id_raw);
+        if id.len > 0 {
+            let idx = sdlc_find_entity(st, id);
+            var skip_accept = false;
+            if idx >= 0 {
+                let cur_s = sdlc_str(st, st.entities[idx].status);
+                if st.entities[idx].n_heads > 1 {
+                    res.revival_err += 1;
+                    format(res.msg, "unresolved MVReg conflict on ", id, "; ");
+                    skip_accept = true;
+                } else if cur_s == "KILLED" {
+                    res.revival_err += 1;
+                    format(res.msg, "blocked killed_revival on ", id, "; ");
+                    skip_accept = true;
+                } else if cur_s == "MERGED" || cur_s == "CONTRACTED" || cur_s == "CLAIMED" ||
+                          cur_s == "IMPL_SUBMITTED" || cur_s == "VERIFIED" {
+                    res.deduped += 1;
+                    skip_accept = true;
+                } else if st.entities[idx].cone.len == 0 {
+                    res.gen_warnings += 1;
+                }
+            }
+            if !skip_accept {
+                sdlc_reset_event(ev);
+                ev.rev = if idx >= 0 { st.entities[idx].rev + 1 } else { 1 };
+                ev.kind.append("REQ");
+                ev.id.append(id);
+                ev.status.append("CONTRACTED");
+                ev.actor.append(act_s);
+                ev.tier.append(tier_s);
+                if idx >= 0 {
+                    ev.stage.append(sdlc_str(st, st.entities[idx].stage));
+                    ev.cone.append(sdlc_str(st, st.entities[idx].cone));
+                    ev.title.append(sdlc_str(st, st.entities[idx].title));
+                    ev.summary.append(sdlc_str(st, st.entities[idx].summary));
+                    ev.deps.append(sdlc_str(st, st.entities[idx].deps));
+                    ev.prev.append(sdlc_str(st, st.entities[idx].head_hashes));
+                } else {
+                    ev.title.append(id);
+                }
+                ev.teach.append(teach);
+                var sh: u8[>..] = [];
+                sdlc_compute_ev_hash(ev, sh);
+                if sh.len >= 16 { ev.spec_hash.append(sh[..16]); }
+                if sdlc_emit_inbox(root_dir, ev, eh) {
+                    ev.ev_hash.clear(); ev.ev_hash.append(eh[..]);
+                    sdlc_apply_event(st, ev);
+                    res.accepted += 1;
+                }
+            }
+        }
+    };
+
+    // Step 7: Flush, reload, deterministic UTF-8 LF plan render, Pass-2 plan check, passive episode!
+    if !sdlc_load_state(root_dir, st) {
+        res.msg.append("reload failed after fold");
+        return false;
+    }
+    let rok = sdlc_plan_render(root_dir, st, out_plan);
+    var perr: u8[>..] = [];
+    res.plan_ok = rok && sdlc_plan_check(root_dir, st, out_plan, perr);
+    if !res.plan_ok && perr.len > 0 { res.msg.append(perr[..]); }
+    let steer: i64 = if is_human || teach.len > 0 { 3 } else { 0 };
+    res.episode_ok = sdlc_append_episode(root_dir, "fold",
+        if accept_csv.len > 0 { accept_csv } else if skip_csv.len > 0 { skip_csv } else { kill_csv },
+        "fold", if res.revival_err == 0 && res.plan_ok { "PASS" } else { "FAIL" },
+        steer, teach, st.active_charter.rev, st.mmr_root);
+    return res.revival_err == 0 && res.plan_ok;
+}
+
+// ---- Compact 15-Line Status Board (`gmem sdlc status`) ----
+
+fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
+    out.clear();
+    var n_done: i64 = 0;
+    var n_prog: i64 = 0;
+    var n_plan: i64 = 0;
+    var n_kill: i64 = 0;
+    var n_less: i64 = 0;
+    for e in st.entities {
+        let ek = sdlc_str(st, e.kind);
+        if ek == "LESSON" { n_less += 1; continue; }
+        if ek == "CHARTER" || ek == "FRICTION" { continue; }
+        let s = sdlc_str(st, e.status);
+        if s == "MERGED" { n_done += 1; }
+        else if s == "CLAIMED" || s == "IMPL_SUBMITTED" || s == "VERIFIED" { n_prog += 1; }
+        else if s == "KILLED" { n_kill += 1; }
+        else { n_plan += 1; }
+    }
+    let next_i = sdlc_pick_next_contracted(st);
+    var mmr_hx: u8[>..] = [];
+    blake3::to_hex(st.mmr_root, mmr_hx);
+    if as_json {
+        format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"status\",\"events\":", st.events_total,
+               ",\"mmr\":\"", mmr_hx[..16], "\",\"charter_rev\":", st.active_charter.rev,
+               ",\"done\":", n_done, ",\"in_progress\":", n_prog, ",\"planned\":", n_plan,
+               ",\"friction\":", st.open_c0_friction, ",\"killed\":", n_kill,
+               ",\"lessons\":", n_less, ",\"conflicts\":", st.conflict_count,
+               ",\"unverified_done\":", st.unverified_done, ",\"killed_revival\":", st.killed_revival,
+               ",\"wip_claimed\":", st.wip_claimed, ",\"max_wip\":", st.active_charter.max_wip,
+               ",\"wip_verify\":", st.wip_verify_queue, ",\"max_verify\":", st.active_charter.max_vq,
+               ",\"next\":");
+        if next_i >= 0 { json::format_string(out, sdlc_str(st, st.entities[next_i].id)); }
+        else { out.append("null"); }
+        out.append("}\n");
+        return;
+    }
+    format(out, "gmem sdlc status (rev=", st.active_charter.rev, " mmr=", mmr_hx[..12],
+           " events=", st.events_total, ")\n");
+    format(out, "  DONE=", n_done, "  IN_PROG=", n_prog, "  PLANNED=", n_plan,
+           "  FRICTION=", st.open_c0_friction, "  KILLED=", n_kill, "  LESSONS=", n_less, "\n");
+    format(out, "  TOC WIP: claimed=", st.wip_claimed, "/", st.active_charter.max_wip,
+           " verify=", st.wip_verify_queue, "/", st.active_charter.max_vq,
+           "  conflicts=", st.conflict_count, "  unverified_done=", st.unverified_done, "\n");
+    if next_i >= 0 {
+        let ne = st.entities[next_i];
+        format(out, "  NEXT: [", sdlc_str(st, ne.id), "] (", sdlc_str(st, ne.stage),
+               ", cone=", sdlc_str(st, ne.cone), ") ", sdlc_str(st, ne.title), "\n");
+    }
+    var shown: i64 = 0;
+    for e in st.entities {
+        if shown >= 10 { break; }
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es == "MERGED" || es == "KILLED" { continue; }
+        format(out, "  - ", sdlc_str(st, e.id), " [", es, "] ", sdlc_str(st, e.title), "\n");
+        shown += 1;
+    }
+}

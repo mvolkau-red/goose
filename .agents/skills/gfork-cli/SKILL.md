@@ -1,23 +1,56 @@
 ---
 name: gfork-cli
-description: Token-economical workspace search, verified agent memory, log/JSON/CSV triage, and disk analysis using Gfork's pure-Goose CLIs (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk`). Route stateful navigation & memory to `gmem` and bulk files/logs/JSON/CSV to the 5 CLIs.
+description: Portable Gfork Agent Toolkit — zero-overwrite `gmem` memory & SDLC ledger (`wake`, `sdlc`, `charter`, `fold`), token-economical bulk discovery via the 5 pure-Goose CLIs (`ggrep`, `gfd`, `gdu`, `gjq`, `gawk`), and 98/2 compiler-proved `goose` checks.
 ---
 
-# Gfork Agent CLI & Memory Workflow (`gmem` + 5 CLIs)
+# Gfork Portable Agent Toolkit (`gmem` + 5 CLIs + 98/2 `goose`)
 
-**Local Staged Binaries** (prefer over `Select-String`/`Get-ChildItem`/`grep`/`find`; fallback to `PATH`):
-- **Win11**: `build_win/{gmem,ggrep,gfd,gdu,gjq,gawk}.exe`
-- **WSL2**: `/home/dadhi/goose_wsl_mod/{gmem,ggrep,gfd,gdu,gjq,gawk}`
+Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PATH` or local build dir) instead of unbounded `Select-String`/`Get-ChildItem`/`grep`/`find`. Keep output bounded, lossless, and token-cheap; prefer plain compact output over `--json` unless downstream code parses JSON.
 
-Keep search output bounded, lossless, and cheap in LLM tokens. Prefer plain compact output over `--json` unless downstream code parses NDJSON.
+## 1. Session Wake, Verified Memory & SDLC Ledger (`gmem`)
 
-## Stateful Navigation & Verified Memory (`gmem`)
+- **Wake (first command in any session or after `/compact`)**:
+  ```bash
+  gmem wake --role=implementor --next   # auto-injects CHARTER (<=195 tok) + next top-priority ticket
+  gmem wake --role=researcher           # loads CHARTER + 3-Spectre Trio + active KILL tombstones
+  gmem wake --role=verifier             # loads CHARTER + independent verification queue
+  ```
+- **Memory & Search**:
+  - `gmem init` — initialize portable `.gfork/store.v1` (`store_id`) + `.gfork/mem/store.gfmem`.
+  - `gmem find '<query>' --top 8 [--mode=all|files|grep|mem]` — fuzzy file + multi-grep + memory recall.
+  - `gmem zoom <id> --level=0|1|2|3` — Merkle-Zoom progressive read.
+  - `gmem note <title> <summary> [--tier=user|draft|untrusted] [--essential] [--ast-file <f>]` — OWASP ASI06 scrubbed write.
+  - `gmem link <src> <dst> [--kind=call|field|import|rel]` — PPR-firewalled edge.
+  - `gmem nap` · `gmem sync <fork|merge|conflicts|export|import>` · `gmem verify [--file <f.goose>]`.
+- **Zero-Loss SDLC Ledger (`gmem sdlc`, atomic `.gfork/mem/inbox/` -> `.gfork/sdlc.jsonl`)**:
+  ```bash
+  gmem sdlc status                                          # 15-line live board + TOC WIP + next ticket
+  gmem sdlc add --kind=REQ --id <id> --stage <s> --cone <c> --title "<t>" --summary "<desc>"
+  gmem sdlc claim <id> --actor <me>                         # enforces TOC WIP rope + disjoint cones
+  gmem sdlc submit <id> --actor <me>                        # enforces verify-queue TOC rope
+  gmem sdlc verify <id> --pass|--reject --actor <verifier> --mutants 0
+  gmem sdlc merge <id>                                      # requires independent VERIFIED + 0 mutants
+  gmem sdlc friction <id> "<blocker>"                       # non-blocking feedback to Researcher
+  gmem sdlc conflicts                                       # list MVReg sibling conflicts (never LWW!)
+  gmem sdlc resolve <id> --summary "<merged>"
+  ```
+- **Editable Project `CHARTER` (`UserAuthored` `--by human` barrier, `w_safety >= 0.20`)**:
+  ```bash
+  gmem sdlc charter show
+  gmem sdlc charter amend --by human "<override>" [--weights 0.25,0.25,0.25,0.15,0.10]
+  gmem sdlc charter history
+  gmem sdlc charter rollback --by human <rev>
+  ```
+- **7-Step Deterministic Auto-Fold & Plan Verification**:
+  ```bash
+  gmem sdlc fold --accept id1,id2 --skip id3 --kill id4 --by human --teach "<tag>:<why>"
+  gmem sdlc plan render [--out <file>]
+  gmem sdlc plan check                                      # enforces 0 drift, 0 CRLF, 0 mojibake
+  ```
+- **Zero-Spawn Servers (9-verb MCP / `0x474B` UDS)**:
+  - `gmem serve --mcp` (stdio JSON-RPC 2.0) or `gmem serve --uds <sock>` + `gmem ping --uds <sock>`.
 
-- **Init / Wake / Recall**: `gmem init`, `gmem wake --budget 512`, `gmem find '<query>' --top 8`, `gmem zoom <id> --level=2`.
-- **Persist / Compact / Sync**: `gmem note <title> <summary> [--ast-file <f>]`, `gmem link <src> <dst>`, `gmem nap`, `gmem sync <fork|merge|conflicts|export|import>`, `gmem verify`.
-- **Zero-spawn servers**: `gmem serve --mcp` (stdio JSON-RPC) or `gmem serve --uds <sock>` (`0x474B` persistent daemon).
-
-## 3-Tier Bulk Discovery Funnel (5 CLIs — Never Dump Unbounded Output)
+## 2. 3-Tier Bulk Discovery Funnel (5 CLIs — Never Dump Unbounded Output)
 
 1. **Orient first (`gfd` / `gdu`)**:
    ```bash
@@ -34,14 +67,19 @@ Keep search output bounded, lossless, and cheap in LLM tokens. Prefer plain comp
    ```bash
    ggrep -n -C 2 --max-columns 160 --max-total 40 --max-bytes 12000 --cas-spill --scrub 'pattern' .
    ```
-   - Always pass `--max-columns 160` on web/polyglot repos; use `--cas-spill` for lossless `.gfork/cas` zoom handles instead of lossy truncation.
+   - Always pass `--max-columns 160` on polyglot repos; use `--cas-spill` for lossless `.gfork/cas` handles.
 
-## High-Volume Logs, Archives, NDJSON & CSV
+## 3. High-Volume Logs, Archives, NDJSON & CSV
 
 - **Compressed logs (`.zst`/`.gz`/`.lz4`, zero forks)**: `ggrep -z -F '"status":500' --max-total 50 logs/*.zst | gjq -c '{ts,svc,err}'`
 - **Streaming NDJSON / schema (`gjq`)**: `gjq --schema < events.ndjson` or `gjq -c 'select(.level=="error") | {ts,msg}' < events.ndjson`
 - **CSV / tabular aggregation (`gawk` `@monoid`)**: `gawk -F, 'NR>1 { sum[$2] += $4 } END { for (k in sum) print k, sum[k] }' metrics.csv`
 
-## Goose Monorepo Rule (98/2)
+## 4. 98/2 Compiler-Proved Queries (`goose`)
 
-- Do **not** grep compiler-proved semantics: use `goose query tables <file> --table=fns,effects,call_edges`, `goose query effects|validity`, `goose check --unslop`, or `goose tla review --format=agent` directly, then `read_file` exact line ranges.
+- Never grep compiler-proved semantics when `goose` computes them deterministically:
+  - `goose query tables <file> --table=fns,effects,call_edges --format=jsonl|slab`
+  - `goose query effects <file>` · `goose query validity <file> <fn|*> <src> <inv>`
+  - `goose check --unslop --fail-on-proven --format=json <file>`
+  - `goose run tools/conformance_scan.goose -- <dir_or_file> --sim-mirage` (0-caller dead / test-only islands / stubs / `SimBlockDev` mirages)
+  - `goose tla review --format=agent` (see `tla-review` skill)
