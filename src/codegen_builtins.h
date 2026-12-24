@@ -5,7 +5,8 @@
 
 namespace goose {
 
-inline string CodeGen::QueueFor(TypeExpr *t) {
+GOOSE_IMPL string CodeGen::QueueFor(TypeExpr *t) {
+    BailIfWorker();
     usesthreads = true;
     auto m = Mangle(t);
     auto it = queues.find(m);
@@ -21,7 +22,7 @@ inline string CodeGen::QueueFor(TypeExpr *t) {
 // into a temporary, anything else to the addresses it names. A stack whose
 // top this body caches is named by a binding nothing rebinds, so it keeps
 // that name.
-inline CodeGen::Loc CodeGen::RecvLoc(Node *n) {
+GOOSE_IMPL CodeGen::Loc CodeGen::RecvLoc(Node *n) {
     auto lv = GenLoc(n);
     if (lv.t->kind == TY_REF) {
         auto orig = lv;
@@ -41,25 +42,35 @@ inline CodeGen::Loc CodeGen::RecvLoc(Node *n) {
 }
 
 // The C type a length-field write casts to, per receiver representation.
-inline string CodeGen::LenCast(const Loc &lv) {
+GOOSE_IMPL string CodeGen::LenCast(const Loc &lv) {
     auto ak = lv.t->arr->akind;
     if (ak == A_LIMITED) return lv.val ? IntCT(LenStore(lv.t->arr)) : "uint32_t";
     if (ak == A_VAR) return IntCT(LenStore(lv.t->arr));
     return "int64_t";
 }
 
-inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
+GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
     auto an = c->ArgNodes();
     auto ln = c->line;
     switch ((BuiltinKind)c->builtin) {
-        case B_PRINT: {
+        case B_PUSH: case B_APPEND: case B_POP: case B_POP_N: case B_RESIZE: case B_CLEAR: {
+            auto rt = an[0]->exprtype;
+            if (rt && rt->kind == TY_REF) rt = rt->ref->sub;
+            if (rt && IsColsArr(rt)) return EmitColsOp(c, an, ln);
+            break;
+        }
+        default: break;
+    }
+    switch ((BuiltinKind)c->builtin) {
+        case B_PRINT:
+        case B_EPRINT: {
             // The whole line, newline included, is rendered before any of
             // it is written, so an argument that prints on its own (a call)
             // cannot interleave with it, and it goes out as one write (§3.7).
             auto b = TempBuilder();
             for (auto a : an) EmitFormatInto(b, a, ln, c);
             RenderLit(b, "\n");
-            L("gs_out_bytes(", b.hdr, ".base, ", b.hdr, ".len);");
+            L(c->builtin == B_EPRINT ? "gs_err_bytes(" : "gs_out_bytes(", b.hdr, ".base, ", b.hdr, ".len);");
             return {};
         }
         case B_STR: return EmitStr(c, an, d0, ln);
@@ -69,15 +80,16 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return {};
         }
         case B_ASSERT: {
+            if (c->nobc) return {};
             if (BranchChain(an[0])) {
                 auto ok = Lbl();
                 GenBranch(an[0], true, ok);
-                L("gs_abort(GS_E_ASSERT, ", LocArgs(ln), ");");
+                L(AbortCall("GS_E_ASSERT", ln), ";");
                 L(ok, ":;");
                 return {};
             }
             auto x = GenTruth(an[0]);
-            L("if (!(", x, ")) gs_abort(GS_E_ASSERT, ", LocArgs(ln), ");");
+            L("if (GS_UNLIKELY(!(", x, "))) ", AbortCall("GS_E_ASSERT", ln), ";");
             return {};
         }
         case B_ABORT: {
@@ -88,10 +100,86 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         case B_EXIT:
             L("gs_exit(", GenX(an[0]), ");");
             return {};
+        case B_PREFETCH_READ:
+        case B_PREFETCH_WRITE: {
+            auto lv = GenLoc(an[0]);
+            if (lv.t && IsPlainRef(lv.t)) DerefLoc(lv);
+            auto fn = c->builtin == B_PREFETCH_READ ? "GS_PREFETCH_READ" : "GS_PREFETCH_WRITE";
+            int loc = c->prefetch_loc;
+            if (!lv.colbase.empty()) {
+                L(fn, "(", lv.colbase, ", ", loc, ");");
+            } else if (!lv.val) {
+                L(fn, "(", lv.s, ", ", loc, ");");
+            } else if (!lv.s.empty() && (!lv.t || !ZeroField(lv.t))) {
+                L(fn, "(&(", lv.s, "), ", loc, ");");
+            }
+            return {};
+        }
+        case B_LIKELY:
+        case B_UNLIKELY: {
+            auto x = GenXD(an[0], ast.booltype);
+            auto macro = c->builtin == B_LIKELY ? "GS_LIKELY" : "GS_UNLIKELY";
+            return { cat("((uint8_t)", macro, "(", x, "))") };
+        }
+        case B_CPU_PAUSE:
+            L("gs_cpu_pause();");
+            return {};
+        case B_CT_MASK: {
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            return { cat("gs_ct_mask(", cond, ")") };
+        }
+        case B_CT_SELECT: {
+            auto rt = c->rettypes[0];
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            auto va = T(), vb = T(), tv = T();
+            FixedLocal(rt, va);
+            GenAny(an[1], FreshLv(va, rt));
+            FixedLocal(rt, vb);
+            GenAny(an[2], FreshLv(vb, rt));
+            FixedLocal(rt, tv);
+            L(tv, " = (", CT(rt, false), ")gs_ct_select_u64(", cond, ", (uint64_t)", va, ", (uint64_t)", vb, ");");
+            return { tv };
+        }
+        case B_CT_CSWAP: {
+            auto rt = an[1]->exprtype;
+            if (rt && rt->kind == TY_REF) rt = rt->ref->sub;
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            auto pa = LinearPlace(an[1], rt);
+            auto pb = LinearPlace(an[2], rt);
+            auto va = T(), vb = T(), m = T(), x = T();
+            L("uint64_t ", va, " = (uint64_t)(", pa, ");");
+            L("uint64_t ", vb, " = (uint64_t)(", pb, ");");
+            L("uint64_t ", m, " = gs_ct_mask(", cond, ");");
+            L("uint64_t ", x, " = (", va, " ^ ", vb, ") & ", m, ";");
+            L(pa, " = (", CT(rt, false), ")(", va, " ^ ", x, ");");
+            L(pb, " = (", CT(rt, false), ")(", vb, " ^ ", x, ");");
+            return {};
+        }
+        case B_SECURE_ZERO: {
+            auto dst = ArrayView(RecvLoc(an[0]));
+            L("gs_secure_zero((void *)(", dst.elems, "), ", dst.len, ");");
+            return {};
+        }
+        case B_SELECT: {
+            auto rt = c->rettypes[0];
+            auto cond = Snapshot(ast.booltype, cat("((uint8_t)(!!(", GenTruth(an[0]), ")))"));
+            auto va = T(), vb = T(), tv = T();
+            FixedLocal(rt, va);
+            GenAny(an[1], FreshLv(va, rt));
+            FixedLocal(rt, vb);
+            GenAny(an[2], FreshLv(vb, rt));
+            FixedLocal(rt, tv);
+            if (rt->kind == TY_INT || rt->kind == TY_BOOL)
+                L(tv, " = GS_SELECT_SCALAR(", CT(rt, false), ", ", cond, ", ", va, ", ", vb, ");");
+            else
+                L(tv, " = GS_UNPREDICTABLE(", cond, ") ? ", va, " : ", vb, ";");
+            return { tv };
+        }
         case B_COPY: {
             if (c->exprtype->kind != TY_SLICE)
                 return { LoadLoc(GenLoc(an[0]), c->exprtype, ln) };
             // A slice destination views the copy's temporary, not its source.
+            BailIfWorker();
             auto slice = c->exprtype;
             c->exprtype = c->rettypes[0];
             auto lv = GenLoc(c);
@@ -113,6 +201,20 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         }
         case B_TO_BYTES: return EmitToBytes(an, d0, ln);
         case B_BYTES_OF: return EmitBytesOf(c, an, ln);
+        case B_RAW_SLICE:
+        case B_RAW_SLICE_MUT: {
+            if (an[0]->exprtype && IsPlainRef(an[0]->exprtype)) (void)GenX(an[0]);
+            else (void)GenLoc(an[0]);
+            auto pv = GenPure(an[1]);
+            auto lv = GenPure(an[2]);
+            auto p = T(), n = T(), s = T();
+            L("uint64_t ", p, " = (uint64_t)(", pv, ");");
+            L("int64_t ", n, " = (int64_t)(", lv, ");");
+            L(CT(c->rettypes[0]), " ", s, " = (", p, " && ", n, " > 0) ? (", CT(c->rettypes[0]),
+              "){ (uint8_t *)(uintptr_t)", p, ", ", n, " } : (", CT(c->rettypes[0]), "){ NULL, 0 };");
+            return { s };
+        }
+        case B_REQUIRE_STATIC: (void)GenX(an[0]); return {};
         case B_FROM_BYTES: return EmitFromBytes(c, an, d0, ln);
         case B_DEFAULT: {
             auto t = c->rettypes[0];
@@ -133,18 +235,30 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
         }
         case B_HARDWARE_THREADS: return { "gs_hardware_threads()" };
         case B_FILE: {
-            // The last path segment, not the path FileRef stores for aborts.
-            // A log line must not embed the directory the compiler loaded.
-            // StrRaw keeps one static per distinct name.
-            string path = c->line.fileidx >= 0 && c->line.fileidx < (int)ast.sources.size()
-                              ? ast.sources[c->line.fileidx].first : "?";
+            // The last path segment (honoring `//#line` via `PlaceOf`), not the full directory path.
+            string path(ast.PlaceOf(c->line.fileidx, c->line.line).first);
             auto slash = path.find_last_of("/\\");
             auto name = slash == string::npos ? path : path.substr(slash + 1);
             auto t = T();
             L(CT(c->rettypes[0]), " ", t, " = { ", StrRaw(name), ", ", name.size(), " };");
             return { t };
         }
-        case B_LINE: return { cat((int64_t)c->line.line) };
+        case B_LINE: {
+            int pline = ast.PlaceOf(c->line.fileidx, c->line.line).second;
+            return { cat((int64_t)pline) };
+        }
+        case B_FUNC: {
+            string name = c->srcfunc.empty() ? string("<global>") : string(c->srcfunc);
+            auto t = T();
+            L(CT(c->rettypes[0]), " ", t, " = { ", StrRaw(name), ", ", name.size(), " };");
+            return { t };
+        }
+        case B_GPU_PTX:
+        case B_GPU_GLSL:
+        case B_GPU_SPIRV:
+        case B_GPU_WGSL:
+        case B_GPU_REDUCE_PTX:
+        case B_GPU_BUNDLE:
         case B_EMBED_SHADER:
         case B_EMBED_FILE: {
             auto &blob = *c->shaderblob;
@@ -152,7 +266,81 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L(CT(c->rettypes[0]), " ", t, " = { ", BlobRaw(blob), ", ", blob.size(), " };");
             return { t };
         }
+        case B_CT_BAKE: {
+            // The value's bytes go to the compiler as the text of an `emit` does: the element
+            // region of an array or slice, else the value itself in a local (typecheck).
+            EmitLeCheck(ln);
+            auto nt = an[0]->exprtype;
+            auto rt = nt->kind == TY_REF ? nt->ref->sub : nt;
+            string src, sz;
+            if (rt->kind == TY_ARRAY || rt->kind == TY_SLICE) {
+                PayloadOf(an[0], src, sz);
+            } else {
+                auto tv = T();
+                FixedLocal(rt, tv, GenX(an[0]));
+                src = cat("(const uint8_t *)&", tv);
+                sz = cat("sizeof(", tv, ")");
+            }
+            auto s = T();
+            L("sl_u8 ", s, " = { (uint8_t *)", src, ", ", sz, " };");
+            L("gs_ct_emit(", s, ");");
+            return {};
+        }
+        case B_BAKED: {
+            // The static bytes of a `#run`'s value: a view of them for an array, else a copy
+            // into a value of the type (the layout is the type's, as an image's is).
+            auto &blob = *c->shaderblob;
+            auto t = c->rettypes[0];
+            auto tv = T();
+            auto tn = [](TypeExpr *x) { string s; x->Dump(s); return s; };
+            function<bool(TypeExpr *)> has_ptr_like = [&](TypeExpr *x) -> bool {
+                if (!x) return false;
+                if (x->kind == TY_SLICE) return true;
+                if (x->kind == TY_REF) return x->ref->lenstorage < 0;
+                if (x->kind == TY_ARRAY) return has_ptr_like(x->arr->sub);
+                if (x->kind == TY_STRUCT) {
+                    auto si = SI(x);
+                    for (auto ft : si->ftypes) if (has_ptr_like(ft)) return true;
+                    return false;
+                }
+                if (x->kind == TY_ENUM) {
+                    auto ei = EIOf(x);
+                    for (auto &vf : ei->vftypes)
+                        for (auto ft : vf) if (has_ptr_like(ft)) return true;
+                    return false;
+                }
+                if (x->kind == TY_VARIANT) {
+                    auto ei = EIVar(x);
+                    auto vi = ei->en->VariantIndex(x->var->variant);
+                    for (auto ft : ei->vftypes[vi]) if (has_ptr_like(ft)) return true;
+                    return false;
+                }
+                return false;
+            };
+            if (ast.target.ptr_bits != (int)(sizeof(void *) * 8)) {
+                auto check_t = t->kind == TY_SLICE ? t->sub : t;
+                if (has_ptr_like(check_t))
+                    Fail(ln, cat("cannot bake `#run` value of type ", tn(t),
+                                 " containing pointers/slices across ", (int)(sizeof(void *) * 8),
+                                 "-bit host and ", ast.target.ptr_bits, "-bit target"));
+            }
+            if (t->kind == TY_SLICE) {
+                auto es = FixedSize(t->sub);
+                if (es ? blob.size() % es : blob.size())
+                    Fail(ln, cat("the #run's value is ", (int64_t)blob.size(), " bytes: not a whole number of ",
+                                 tn(t->sub), " elements"));
+                L(CT(t), " ", tv, " = { (void *)", BlobRaw(blob), ", ", es ? (int64_t)blob.size() / es : 0, " };");
+            } else {
+                if ((int64_t)blob.size() != FixedSize(t))
+                    Fail(ln, cat("the #run's value is ", (int64_t)blob.size(), " bytes, not the ",
+                                 FixedSize(t), " of a ", tn(t)));
+                FixedLocal(t, tv);
+                L("GS_MEMCPY(&", tv, ", ", BlobRaw(blob), ", ", (int64_t)blob.size(), ");");
+            }
+            return { tv };
+        }
         case B_THREAD_WAIT: {
+            if (!usesthreads) BailIfWorker();
             usesthreads = true;
             // Emitted here, not returned as text: a discarded result would
             // drop the wait.
@@ -183,26 +371,33 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return { t };
         }
         case B_THREAD_SPAWN: case B_THREAD_SPAWN_CONTAINED: return EmitThreadSpawn(c, an);
-        case B_QPUT: {
-            auto t = an[0]->exprtype;
+        case B_QPUT: case B_MPUT: case B_MPUT_ALL: {
+            // mput(worker, v) and mput_all(v) put in mailboxes, the worker
+            // evaluated first (docs/design/addressed_queues.md).
+            auto vi = c->builtin == B_MPUT ? 1 : 0;
+            auto t = an[vi]->exprtype;
             auto q = QueueFor(t);
+            auto put = c->builtin == B_QPUT ? cat("gs_qput(&", q, ", ")
+                     : c->builtin == B_MPUT ? cat("gs_mput(", GenX(an[0]), ", &", q, ", ")
+                                            : cat("gs_mput_all(&", q, ", ");
+            auto rt = c->builtin == B_MPUT_ALL ? "int64_t " : "uint8_t ";
             // Emitted here, not returned as text: a discarded result would
             // drop the put.
             auto ok = T();
             if (IsResz(t)) {
-                auto src = GenLoc(an[0]);
+                auto src = GenLoc(an[vi]);
                 if (src.t->kind == TY_REF) DerefLoc(src);
                 string stk;
                 auto base = BytesTemp(stk);
                 EmitRzImage(src, t, stk, ln);
-                L("uint8_t ", ok, " = gs_qput(&", q, ", ", base, ", ", Top(stk), " - ", base, ");");
+                L(rt, ok, " = ", put, base, ", ", Top(stk), " - ", base, ");");
             } else if (IsBytesT(t)) {
-                auto p = GenPtr(an[0]);
-                L("uint8_t ", ok, " = gs_qput(&", q, ", ", p, ", ", SizeX(t, p), ");");
+                auto p = GenPtr(an[vi]);
+                L(rt, ok, " = ", put, p, ", ", SizeX(t, p), ");");
             } else {
                 auto tv = T();
-                FixedLocal(t, tv, GenX(an[0]));
-                L("uint8_t ", ok, " = gs_qput(&", q, ", &", tv, ", ", FixedSize(t), ");");
+                FixedLocal(t, tv, GenX(an[vi]));
+                L(rt, ok, " = ", put, "&", tv, ", ", FixedSize(t), ");");
             }
             return { ok };
         }
@@ -212,15 +407,17 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L("gs_qlimit(&", q, ", ", n, ", ", LocArgs(ln), ");");
             return {};
         }
-        case B_QGET: case B_QPOLL: {
+        case B_QGET: case B_QPOLL: case B_MGET: case B_MPOLL: {
             auto t = c->rettypes[0];
             auto q = QueueFor(t);
             auto nn = T();
-            // qpoll<T>() and qget<T>(ms) say whether a value came.
+            // qpoll<T>() and qget<T>(ms) say whether a value came; mget and
+            // mpoll are the same on the caller's mailbox.
             auto poll = c->rettypes.size() > 1;
-            if (c->builtin == B_QPOLL) L("gs_qnode *", nn, " = gs_qpoll(&", q, ");");
-            else if (poll) L("gs_qnode *", nn, " = gs_qwait(&", q, ", ", GenX(an[0]), ");");
-            else L("gs_qnode *", nn, " = gs_qget(&", q, ");");
+            auto mail = c->builtin == B_MGET || c->builtin == B_MPOLL ? "gs_m" : "gs_q";
+            if (c->builtin == B_QPOLL || c->builtin == B_MPOLL) L("gs_qnode *", nn, " = ", mail, "poll(&", q, ");");
+            else if (poll) L("gs_qnode *", nn, " = ", mail, "wait(&", q, ", ", GenX(an[0]), ");");
+            else L("gs_qnode *", nn, " = ", mail, "get(&", q, ");");
             string got;
             if (poll) {
                 got = T();
@@ -241,7 +438,11 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                     lenlv = RzLenLv(t, hv);
                 }
                 auto fo = IsFrameObj(t);
+                TypeExpr *ca = IsColsArr(t) ? t : (fo && IsColsArr(FoTailArr(t))) ? FoTailArr(t) : nullptr;
                 auto cnt = fo ? cat(FoTailHdr(t, lenlv), ".len") : lenlv;
+                auto hdr = fo ? FoTailHdr(t, lenlv)
+                              : (lenlv.size() >= 4 && lenlv.compare(lenlv.size() - 4, 4, ".len") == 0
+                                     ? lenlv.substr(0, lenlv.size() - 4) : string());
                 auto image = cat("(uint8_t *)(", nn, " + 1) + 8");
                 auto n = cat("(", nn, "->size - 8)");
                 if (fo) {
@@ -249,8 +450,20 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                     // leaves it), with the tail header at the top, where
                     // the elements land.
                     L("GS_MEMZERO(&", lenlv, ", sizeof(", lenlv, "));");
-                    L(FoTailHdr(t, lenlv), ".base = ", Top(stk), ";");
+                    if (ca) {
+                        if (poll) EmitColsPlace(ca, hdr, Top(stk), true);
+                    } else {
+                        AlignStk(stk, ReszElemAlign(t));
+                        L(hdr, ".base = ", Top(stk), ";");
+                    }
                 } else if (poll) {
+                    if (ca) {
+                        if (!hdr.empty()) EmitColsPlace(ca, hdr, Top(stk), true);
+                        else {
+                            auto &ci = Cols(ca->arr->sub);
+                            L("(void)gs_cols_place(", Top(stk), ", ", ci.fld.size(), ", ", ci.szname, ", 1);");
+                        }
+                    }
                     L(lenlv, " = 0;");
                 }
                 L(poll ? cat("if (", nn, ") {") : string("{"));
@@ -261,10 +474,16 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                     image = cat(image, " + ", pre);
                     n = cat("(", nn, "->size - 8 - ", pre, ")");
                 }
-                L(cnt, " = *(gs_i64 *)(", nn, " + 1);");
-                L("GS_MEMCPY(", Top(stk), ", ", image, ", (size_t)", n, ");");
-                Bump(stk, n);
-                L("free(", nn, ");");
+                if (ca) {
+                    EmitColsUnpack(body, string(ind * 4, ' '), ca, hdr, cnt, Top(stk), image,
+                                   cat("*(gs_i64 *)(", nn, " + 1)"));
+                } else {
+                    L(cnt, " = *(gs_i64 *)(", nn, " + 1);");
+                    Reserve(stk, n);
+                    L("GS_MEMCPY(", Top(stk), ", ", image, ", (size_t)", n, ");");
+                    Bump(stk, n);
+                }
+                L("gs_qnode_free(", nn, ");");
                 ind--;
                 L("}");
                 return poll ? vector<string> { hv, got } : vector<string> { hv };
@@ -282,14 +501,16 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 if (poll) L("if (", nn, ") {");
                 else L("{");
                 ind++;
+                Reserve(stk, cat(nn, "->size"));
                 L("GS_MEMCPY(", Top(stk), ", ", nn, " + 1, (size_t)", nn, "->size);");
                 Bump(stk, cat(nn, "->size"));
-                L("free(", nn, ");");
+                L("gs_qnode_free(", nn, ");");
                 ind--;
                 if (poll) {
                     // A missed poll still yields a valid (zero) value.
                     L("} else {");
                     ind++;
+                    Reserve(stk, cat(MinBytes(t, true)));
                     L("GS_MEMZERO(", Top(stk), ", ", MinBytes(t, true), ");");
                     Bump(stk, cat(MinBytes(t, true)));
                     ind--;
@@ -303,14 +524,14 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 // A value of no bytes (§3.4): the node holds none to fill the
                 // object C gives it.
                 L("GS_MEMZERO(&", tv, ", sizeof(", tv, "));");
-                L("free(", nn, ");");
+                L("gs_qnode_free(", nn, ");");
             } else if (poll) {
                 L("GS_MEMZERO(&", tv, ", sizeof(", tv, "));");
                 L("if (", nn, ") { GS_MEMCPY(&", tv, ", ", nn, " + 1, sizeof(", tv,
-                  ")); free(", nn, "); }");
+                  ")); gs_qnode_free(", nn, "); }");
             } else {
                 L("GS_MEMCPY(&", tv, ", ", nn, " + 1, sizeof(", tv, "));");
-                L("free(", nn, ");");
+                L("gs_qnode_free(", nn, ");");
             }
             return poll ? vector<string> { tv, got } : vector<string> { tv };
         }
@@ -411,7 +632,7 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 NoteLen(lv.stk, v.lenlv, lv.lenroot);
                 // On empty, the stack top would drop below the elements.
                 if (!c->nobc)
-                    L("if (", v.len, " <= 0) gs_abort(GS_E_POP, ", LocArgs(ln), ");");
+                    L("if (", v.len, " <= 0) ", AbortCall("GS_E_POP", ln), ";");
                 L(v.lenlv, "--;");
                 // The array tops its stack: the element region ends at top.
                 L(TopW(lv.stk), " -= ", esz, ";");
@@ -420,7 +641,7 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 auto nl = T();
                 L("int64_t ", nl, " = ", v.len, " - 1;");
                 // On empty, the stored length would wrap.
-                if (!c->nobc) L("if (", nl, " < 0) gs_abort(GS_E_POP, ", LocArgs(ln), ");");
+                if (!c->nobc) L("if (", nl, " < 0) ", AbortCall("GS_E_POP", ln), ";");
                 L(v.lenlv, " = (", LenCast(lv), ")", nl, ";");
                 at = cat("(", ElemAddr(v, nl), ")");
             }
@@ -445,8 +666,8 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L("int64_t ", ol, " = ", v.len, ";");
             // One unsigned compare rejects both a count past the length and
             // a negative one, which wraps to above any length.
-            L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") gs_abort(GS_E_POPN, ",
-              LocArgs(ln), ");");
+            if (!c->nobc)
+                L("if ((uint64_t)(", nn, ") > (uint64_t)", ol, ") ", AbortCall("GS_E_POPN", ln), ";");
             L(v.lenlv, " = (", LenCast(lv), ")(", ol, " - (int64_t)(", nn, "));");
             if (ak == A_GROWSHRINK || ak == A_GROW)
                 L(TopW(lv.stk), " -= (int64_t)(", nn, ") * ", FixedSize(v.elem), ";");
@@ -474,7 +695,7 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // A negative target length shrinks past empty: the same
             // corruption as a pop on an empty array. An unsigned `n` above
             // INT64_MAX casts negative and is rejected here as well.
-            L("if (", nn, " < 0) gs_abort(GS_E_RESIZENEG, ", LocArgs(ln), ");");
+            L("if ((int64_t)(", nn, ") < 0) ", AbortCall("GS_E_RESIZENEG", ln), ";");
             L("if (", nn, " < ", ol, ") {");
             ind++;
             L(v.lenlv, " = (", LenCast(lv), ")", nn, ";");
@@ -484,17 +705,17 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             L("} else if (", nn, " > ", ol, ") {");
             ind++;
             if (fv.empty()) {
-                L("gs_abort(GS_E_RESIZEFILL, ", LocArgs(ln), ");");
+                L(AbortCall("GS_E_RESIZEFILL", ln), ";");
             } else {
                 if (ak == A_LIMITED)
-                    L("if (", nn, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-                      LocArgs(ln), ");");
+                    L("if (", nn, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
                 // The new slots of a resizable are filled through a cursor of
                 // their own, so no element store can be taken to change the
                 // stack's top (a byte store may alias it in C), and the top
                 // is written once, after the fill.
                 string cur;
                 if (ak != A_LIMITED && !(relref && elem->ref->lenstorage == IS_VARINT)) {
+                    ReserveMul(lv.stk, cat("(", nn, " - ", ol, ")"), esz);
                     cur = T();
                     L("uint8_t *", cur, " = ", Top(lv.stk), ";");
                 }
@@ -563,7 +784,8 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // (including its unsigned comparison for negative/large indices).
             auto x = GenPure(an[1]);
             auto i = T();
-            L("int64_t ", i, " = GS_IDX(", x, ", ", lv.lenlv, ", ", LocArgs(ln), ");");
+            L("int64_t ", i, " = GS_IDX_AT(", x, ", ", lv.lenlv, ", ", CallerLoc(ln), ");");
+            Reserve(lv.flstk, "8");
             L("*(gs_i64 *)", Top(lv.flstk), " = ", i, ";");
             L(TopW(lv.flstk), " += 8;");
             L(lv.fl, ".len++;");
@@ -609,7 +831,7 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
 
 // Check every value-bearing byte against the first one. A nested repeat
 // contributes the same bytes no matter how many times it is repeated.
-inline bool CodeGen::CheckFillBytes(Node *n, TypeExpr *t, int &byte) {
+GOOSE_IMPL bool CodeGen::CheckFillBytes(Node *n, TypeExpr *t, int &byte) {
     if (!n || !t || !IsFix(t)) return false;
     auto put = [&](uint64_t v, int64_t size) {
         for (int64_t i = 0; i < size; i++, v >>= 8) {
@@ -681,7 +903,7 @@ inline bool CodeGen::CheckFillBytes(Node *n, TypeExpr *t, int &byte) {
 
 // Whether every value-bearing byte a fill of literal n stores into slots of
 // type t is the same byte, which a memset can then write.
-inline bool CodeGen::UniformFillByte(Node *n, TypeExpr *t, int &byte) {
+GOOSE_IMPL bool CodeGen::UniformFillByte(Node *n, TypeExpr *t, int &byte) {
     byte = -1;
     return CheckFillBytes(n, t, byte) && byte >= 0;
 }
@@ -698,7 +920,7 @@ inline bool CodeGen::UniformFillByte(Node *n, TypeExpr *t, int &byte) {
 // at the slot instead and give nothing here; the checker keeps the array
 // from growing while such a value is under construction (§1.3,
 // BuiltInPlace).
-inline string CodeGen::ElemValue(Node *n, TypeExpr *elem) {
+GOOSE_IMPL string CodeGen::ElemValue(Node *n, TypeExpr *elem) {
     if (IsRelRef(elem)) {
         auto ev = T();
         L("uint8_t *", ev, " = (uint8_t *)(", GenX(n), ");");
@@ -713,7 +935,7 @@ inline string CodeGen::ElemValue(Node *n, TypeExpr *elem) {
 
 // Writes the fixed-size element `n`, given what ElemValue made of it, into
 // the claimed slot the typed pointer `e` names.
-inline void CodeGen::StoreElemAt(Node *n, TypeExpr *elem, const string &e, const string &ev,
+GOOSE_IMPL void CodeGen::StoreElemAt(Node *n, TypeExpr *elem, const string &e, const string &ev,
                                  Line ln) {
     // A relative-reference element stores the offset from its own slot,
     // not the pointer (§3.9).
@@ -723,7 +945,7 @@ inline void CodeGen::StoreElemAt(Node *n, TypeExpr *elem, const string &e, const
     else StoreWhole(e, elem, ev);
 }
 
-inline vector<string> CodeGen::EmitPush(vector<Node *> &an, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitPush(vector<Node *> &an, Line ln) {
     auto lv = RecvLoc(an[0]);
     auto v = ArrayView(lv);
     auto elem = v.elem;
@@ -733,7 +955,7 @@ inline vector<string> CodeGen::EmitPush(vector<Node *> &an, Line ln) {
     if (ak == A_LIMITED) {
         auto nl = T();
         L("int64_t ", nl, " = ", v.len, ";");
-        L("if (", nl, " >= ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ", LocArgs(ln), ");");
+        L("if (", nl, " >= ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
         auto e = T();
         L(CT(elem), " *", e, " = (", CT(elem), " *)(", ElemAddr(v, nl), ");");
         StoreElemAt(an[1], elem, e, ev, ln);
@@ -775,13 +997,13 @@ inline vector<string> CodeGen::EmitPush(vector<Node *> &an, Line ln) {
 // loads from (CallVal0). An element that is itself a reference gives the one
 // it holds instead, loaded if relative, as `&` of it does: there are no
 // references to references (§3.8).
-inline string CodeGen::NewElemResult(const string &e, TypeExpr *elem, const Loc &lv, Line ln) {
+GOOSE_IMPL string CodeGen::NewElemResult(const string &e, TypeExpr *elem, const Loc &lv, Line ln) {
     if (elem->kind != TY_REF) return e;
     if (elem->ref->lenstorage >= 0) return LoadLoc(BytesLoc(e, elem, lv), elem, ln);
     return Snapshot(elem, cat("*", e));
 }
 
-inline void CodeGen::EmitAppend(vector<Node *> &an, Line ln) {
+GOOSE_IMPL void CodeGen::EmitAppend(vector<Node *> &an, Line ln) {
     auto lv = RecvLoc(an[0]);
     auto v = ArrayView(lv);
     auto elem = v.elem;
@@ -841,9 +1063,11 @@ inline void CodeGen::EmitAppend(vector<Node *> &an, Line ln) {
         if (ak == A_LIMITED) {
             ol = T();
             L("int64_t ", ol, " = ", v.len, ";");
-            L("if (", ol, " + ", count, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-              LocArgs(ln), ");");
+            L("if (", ol, " + ", count, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
             at = ElemAddr(v, ol);
+        } else {
+            ReserveMul(lv.stk, cat(count), FixedSize(elem));
+            at = Top(lv.stk);
         }
         // The run is a fixed array of the literal's type laid over the slots.
         auto rt = CT(src->exprtype);
@@ -864,8 +1088,7 @@ inline void CodeGen::EmitAppend(vector<Node *> &an, Line ln) {
     if (ak == A_LIMITED) {
         auto ol = T();
         L("int64_t ", ol, " = ", v.len, ";");
-        L("if (", ol, " + ", nn, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-          LocArgs(ln), ");");
+        L("if (", ol, " + ", nn, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
         L(CopyFn(), "(", ElemAddr(v, ol), ", ", se.elems, ", (size_t)(", nn, " * ",
           FixedSize(elem), "));");
         L(v.lenlv, " = (", LenCast(lv), ")(", ol, " + ", nn, ");");
@@ -876,7 +1099,7 @@ inline void CodeGen::EmitAppend(vector<Node *> &an, Line ln) {
     L(v.lenlv, " += ", nn, ";");
 }
 
-inline vector<string> CodeGen::EmitAlloc(Call *c, vector<Node *> &an, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitAlloc(Call *c, vector<Node *> &an, Line ln) {
     auto lv = RecvLoc(an[0]);
     assert(!lv.fl.empty() && !lv.stk.empty());
     auto v = ArrayView(lv);
@@ -902,6 +1125,7 @@ inline vector<string> CodeGen::EmitAlloc(Call *c, vector<Node *> &an, Line ln) {
     ind--;
     L("} else {");
     ind++;
+    Reserve(lv.stk, cat(esz));
     L(iv, " = ", lv.lenlv, ";");
     ind--;
     L("}");
@@ -920,7 +1144,7 @@ inline vector<string> CodeGen::EmitAlloc(Call *c, vector<Node *> &an, Line ln) {
 
 // A slice pool (§5.4): the element region grows like any grow-only array's,
 // and the runtime's gs_spans_* keep the freelist of (index, count) spans.
-inline vector<string> CodeGen::EmitSlicePool(Call *c, vector<Node *> &an, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitSlicePool(Call *c, vector<Node *> &an, Line ln) {
     auto lv = RecvLoc(an[0]);
     assert(!lv.fl.empty() && !lv.stk.empty());
     auto v = ArrayView(lv);
@@ -946,7 +1170,7 @@ inline vector<string> CodeGen::EmitSlicePool(Call *c, vector<Node *> &an, Line l
         L("uint64_t ", off, " = (uint64_t)((uintptr_t)", sv, ".data - (uintptr_t)", v.elems, ");");
         L("if (", off, " % ", esz, " || ", off, " / ", esz, " >= (uint64_t)", lv.lenlv,
           " || (uint64_t)", sv, ".len > (uint64_t)", lv.lenlv, " - ", off, " / ", esz,
-          ") gs_abort(GS_E_POOLSLICE, ", LocArgs(ln), ");");
+          ") ", AbortCall("GS_E_POOLSLICE", ln), ";");
         L(i, " = (int64_t)(", off, " / ", esz, ");");
         ind--;
         L("}");
@@ -985,23 +1209,29 @@ inline vector<string> CodeGen::EmitSlicePool(Call *c, vector<Node *> &an, Line l
         L("if (", ol, " == 0) {");
         ind++;
         L(i, " = ", PlaceRun(lv, n), ";");
+        EmitSliceExtend(lv, cat(i, " + ", n), esz);
         ind--;
         L("} else if (", i, " + ", ol, " != ", lv.lenlv, ") {");
         ind++;
         auto ni = T();
         L("int64_t ", ni, " = gs_spans_regrow(", SpanArgs(lv), ", ", lv.lenlv, ", ", i, ", ", ol,
           ", ", n, ");");
+        EmitSliceExtend(lv, cat(ni, " + ", n), esz);
         L("if (", ni, " != ", i, ") memmove(", ElemAddr(v, ni), ", ", ElemAddr(v, i),
           ", (size_t)(", ol, " * ", esz, "));");
         L(i, " = ", ni, ";");
         ind--;
-        L("}");
+        L("} else {");
+        ind++;
         EmitSliceExtend(lv, cat(i, " + ", n), esz);
+        ind--;
+        L("}");
         EmitDefaultElems(v, cat(i, " + ", ol), cat(n, " - ", ol), c->defaultinit);
         ind--;
         L("}");
     }
     auto r = T();
+    BailIfWorker();
     auto sct = CT(ast.SliceOf(elem, ln)), ect = CT(elem);
     L(sct, " ", r, " = { (", ect, " *)(", ElemAddr(v, i), "), ", n, " };");
     return { r };
@@ -1010,46 +1240,51 @@ inline vector<string> CodeGen::EmitSlicePool(Call *c, vector<Node *> &an, Line l
 // Where a slice pool places a run of n elements: past the end of the array
 // while the freelist is empty, as it stays in a pool nothing is freed from,
 // and otherwise where the runtime finds room.
-inline string CodeGen::PlaceRun(const Loc &lv, const string &n) {
+GOOSE_IMPL string CodeGen::PlaceRun(const Loc &lv, const string &n) {
     return cat("(", lv.fl, ".len ? gs_spans_alloc(", SpanArgs(lv), ", ", lv.lenlv, ", ", n,
                ") : ", lv.lenlv, ")");
 }
 
 // The freelist as the gs_spans_* helpers take it: its base, its node count
 // and its stack's top, which they move.
-inline string CodeGen::SpanArgs(const Loc &lv) {
-    return cat(lv.fl, ".base, &", lv.fl, ".len, &(", TopW(lv.flstk), ")");
+GOOSE_IMPL string CodeGen::SpanArgs(const Loc &lv) {
+    return cat(lv.fl, ".base, &", lv.fl, ".len, &(", TopW(lv.flstk), "), ", lv.flstk);
 }
 
 // A slice pool's length argument, evaluated once. A negative length, or one
 // no data stack could hold, aborts before anything changes.
-inline string CodeGen::SliceLen(Node *n, TypeExpr *elem, Line ln, const char *error,
+GOOSE_IMPL string CodeGen::SliceLen(Node *n, TypeExpr *elem, Line ln, const char *error,
                                 Node *msg) {
     auto nv = T();
     L("int64_t ", nv, " = (int64_t)(", GenX(n), ");");
     auto esz = FixedSize(elem);
-    if (esz)
+    if (esz) {
+        L("#if GS_GROW_CHECK");
+        L("if (", nv, " < 0 || (uint64_t)", nv, " > (((uint64_t)SIZE_MAX < (1ull << 48) ? (uint64_t)SIZE_MAX : (1ull << 48)) / ", esz, ")) ", FailCall(error, msg, ln), ";");
+        L("#else");
         L("if ((uint64_t)", nv, " > GS_STACK_RESERVE / ", esz, ") ", FailCall(error, msg, ln), ";");
-    else
+        L("#endif");
+    } else
         L("if (", nv, " < 0) ", FailCall(error, msg, ln), ";");
     return nv;
 }
 
 // The call a failed check makes: the runtime's message for `error`, or the
 // string literal a range_index or check_length was given in its place.
-inline string CodeGen::FailCall(const char *error, Node *msg, Line ln) {
+GOOSE_IMPL string CodeGen::FailCall(const char *error, Node *msg, Line ln) {
     if (auto s = msg ? Is<StrLit>(msg) : nullptr)
         return cat("gs_abort_msg(", StrRaw(s->val), ", ", s->val.size(), ", ",
                    LocArgs(ln), ")");
-    return cat("gs_abort(", error, ", ", LocArgs(ln), ")");
+    return AbortCall(error, ln);
 }
 
 // Grows a slice pool's element region to `end` elements where it is shorter.
-inline void CodeGen::EmitSliceExtend(const Loc &lv, const string &end, int64_t esz) {
+GOOSE_IMPL void CodeGen::EmitSliceExtend(const Loc &lv, const string &end, int64_t esz) {
     auto ext = T();
     L("int64_t ", ext, " = ", end, " - ", lv.lenlv, ";");
     L("if (", ext, " > 0) {");
     ind++;
+    ReserveMul(lv.stk, ext, esz);
     L(lv.lenlv, " += ", ext, ";");
     Bump(lv.stk, cat(ext, " * ", esz));
     ind--;
@@ -1060,7 +1295,7 @@ inline void CodeGen::EmitSliceExtend(const Loc &lv, const string &end, int64_t e
 // work: filling a whole slice, and appending from an array's length to an end.
 // Field defaults, relative references and arbitrary expressions keep their
 // ordinary evaluation order and construction code.
-inline bool CodeGen::BulkDefaultLoop(ForLoop *loop) {
+GOOSE_IMPL bool CodeGen::BulkDefaultLoop(ForLoop *loop) {
     if (loop->idxdef || loop->vdef->captured || loop->vdef->type->kind != TY_INT ||
         loop->vdef->type->intstorage != IS_I64) return false;
     auto loopbody = loop->body;
@@ -1106,9 +1341,12 @@ inline bool CodeGen::BulkDefaultLoop(ForLoop *loop) {
         L("int64_t ", limit, " = ", GenX(end), ";");
         L("if (", limit, " > ", first, ") {");
         ind++;
-        // The loop would have run into the guard gap; report it the same way.
+        // Check stack capacity before zero-filling (also guards `GS_GROW_CHECK` targets).
+        ReserveMul(lv.stk, cat("(", limit, " - ", first, ")"), esz);
+        L("#if !GS_GROW_CHECK");
         L("if ((uint64_t)", limit, " > GS_STACK_RESERVE / ", esz, ") gs_stack_overflow(",
           Top(lv.stk), ");");
+        L("#endif");
         L("GS_MEMZERO(", Top(lv.stk), ", (size_t)((", limit, " - ", first, ") * ", esz, "));");
         Bump(lv.stk, cat("(", limit, " - ", first, ") * ", esz));
         L(view.lenlv, " = ", limit, ";");
@@ -1122,7 +1360,7 @@ inline bool CodeGen::BulkDefaultLoop(ForLoop *loop) {
 
 // Default values (§4.2) for `count` elements of an array view from index
 // `first`: one clear where the default is all zero bytes, else each built.
-inline void CodeGen::EmitDefaultElems(const ArrView &v, const string &first,
+GOOSE_IMPL void CodeGen::EmitDefaultElems(const ArrView &v, const string &first,
                                       const string &count, Node *init) {
     auto esz = FixedSize(v.elem);
     if (!HasFieldDefaults(v.elem)) {
@@ -1146,15 +1384,24 @@ inline void CodeGen::EmitDefaultElems(const ArrView &v, const string &first,
 // The image of a resizable at the top of `stk`: a frame object's fixed
 // fields are the bytes before its innermost tail header, any other shape's
 // the static prefix EmitRzCopy walks.
-inline void CodeGen::EmitRzImage(Loc src, TypeExpr *t, const string &stk, Line ln) {
+GOOSE_IMPL void CodeGen::EmitRzImage(Loc src, TypeExpr *t, const string &stk, Line ln) {
     if (IsFrameObj(t)) {
         if (!src.val) src = FoView(src);
         auto th = FoTailHdr(t, src.s);
         EmitValStore(stk, ast.inttypes[IS_I64], cat(th, ".len"));
         auto pre = FoPrefixSize(t);
+        Reserve(stk, pre);
         L("GS_MEMCPY(", Top(stk), ", &", src.s, ", ", pre, ");");
         Bump(stk, pre);
-        EmitCopyElems(stk, FoTailArr(t)->arr->sub, cat(th, ".base"), cat(th, ".len"));
+        auto ta = FoTailArr(t);
+        if (IsColsArr(ta)) EmitColsPack(ta, cat(th, ".base"), cat(th, ".len"), stk);
+        else EmitCopyElems(stk, ta->arr->sub, cat(th, ".base"), cat(th, ".len"));
+        return;
+    }
+    if (IsColsArr(t)) {
+        auto v = ArrayView(src);
+        EmitValStore(stk, ast.inttypes[IS_I64], v.len);
+        EmitColsPack(t, cat("(uint8_t *)(", v.elems, ")"), v.len, stk);
         return;
     }
     auto cntp = T();
@@ -1169,7 +1416,7 @@ inline void CodeGen::EmitRzImage(Loc src, TypeExpr *t, const string &stk, Line l
 // The globals a thread program can name (CheckThreadGlobals admits flat
 // ones only), in declaration order: read-only static data, spelled out or
 // shared, is not among them, since every instance reads it in place.
-inline vector<VarDef *> &CodeGen::ThreadGlobals(FnSpec *entry) {
+GOOSE_IMPL vector<VarDef *> &CodeGen::ThreadGlobals(FnSpec *entry) {
     auto it = threadglobals.find(entry);
     if (it != threadglobals.end()) return it->second;
     set<FnSpec *> seen;
@@ -1203,7 +1450,8 @@ inline vector<VarDef *> &CodeGen::ThreadGlobals(FnSpec *entry) {
 // constructed contiguously, then the worker program's globals as copies of
 // this instance's, each as [int64 size][image] (§11.2); the thunk unpacks
 // them into the worker's fresh instance.
-inline vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
+GOOSE_IMPL vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
+    BailIfWorker();
     usesthreads = true;
     auto sp = c->spec;
     auto thunk = EnsureThreadThunk(sp);
@@ -1217,9 +1465,17 @@ inline vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
         }
         // Resizable values have an out-of-line header. Transfer a flat
         // image with its count, never a pointer into the spawning instance.
+        Reserve(stk, "8");
         auto szp = T();
         L("gs_i64 *", szp, " = (gs_i64 *)", Top(stk), ";");
         Bump(stk, "8");
+        if (IsColsArr(pt) || (IsFrameObj(pt) && IsColsArr(FoTailArr(pt)))) {
+            auto src = GenLoc(an[1 + i]);
+            if (src.t->kind == TY_REF) DerefLoc(src);
+            EmitRzImage(src, pt, stk, c->line);
+            L("*", szp, " = ", Top(stk), " - (uint8_t *)(", szp, " + 1);");
+            continue;
+        }
         auto cntp = T();
         L("gs_i64 *", cntp, " = (gs_i64 *)", Top(stk), ";");
         EmitValStore(stk, ast.inttypes[IS_I64], "0");
@@ -1227,6 +1483,7 @@ inline vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
             // Reserve the packed prefix, construct directly into the
             // packet, then save only the header's count and fixed fields.
             auto pre = FoPrefixSize(pt), pp = T(), h = T();
+            Reserve(stk, pre);
             L("uint8_t *", pp, " = ", Top(stk), ";");
             Bump(stk, pre);
             L(CT(pt), " ", h, ";");
@@ -1239,6 +1496,7 @@ inline vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
         L("*", szp, " = ", Top(stk), " - (uint8_t *)(", szp, " + 1);");
     }
     for (auto d : ThreadGlobals(sp)) {
+        Reserve(stk, "8");
         auto szp = T();
         L("gs_i64 *", szp, " = (gs_i64 *)", Top(stk), ";");
         Bump(stk, "8");
@@ -1250,6 +1508,7 @@ inline vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
                 auto &p = gpools[d];
                 auto flsz = FlEntrySize(d);
                 EmitValStore(stk, ast.inttypes[IS_I64], cat(p.first, ".len"));
+                ReserveMul(stk, cat(p.first, ".len"), flsz);
                 L("GS_MEMCPY(", Top(stk), ", ", p.first, ".base, (size_t)(", p.first,
                   ".len * ", flsz, "));");
                 Bump(stk, cat(p.first, ".len * ", flsz));
@@ -1257,9 +1516,11 @@ inline vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
         } else if (IsBytesT(d->type)) {
             auto n = T();
             L("int64_t ", n, " = ", SizeX(d->type, lv.s), ";");
+            Reserve(stk, n);
             L("GS_MEMCPY(", Top(stk), ", ", lv.s, ", (size_t)", n, ");");
             Bump(stk, n);
         } else {
+            Reserve(stk, cat(FixedSize(d->type)));
             L("GS_MEMCPY(", Top(stk), ", &", lv.s, ", ", FixedSize(d->type), ");");
             Bump(stk, cat(FixedSize(d->type)));
         }
@@ -1274,7 +1535,7 @@ inline vector<string> CodeGen::EmitThreadSpawn(Call *c, vector<Node *> &an) {
 
 // The worker's entry thunk, by name; its body follows once every thread
 // program's stack count is known (EmitThreadThunk, from EmitProgramInit).
-inline string CodeGen::EnsureThreadThunk(FnSpec *sp) {
+GOOSE_IMPL string CodeGen::EnsureThreadThunk(FnSpec *sp) {
     auto it = thunks.find(sp);
     if (it != thunks.end()) return it->second;
     auto name = Unique(cat("gs_tmain_", Sanitize(sp->sf->ns, sp->sf->name)));
@@ -1288,7 +1549,7 @@ inline string CodeGen::EnsureThreadThunk(FnSpec *sp) {
 // the globals filled from the spawn image, and runs the body. The runtime
 // frees the instance (gs_thread_release), and releases its stacks with the
 // thread's others.
-inline void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
+GOOSE_IMPL void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
     auto name = thunks[sp];
     auto &ki = sinfo[sp];
     string b;
@@ -1309,11 +1570,20 @@ inline void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
             auto hdr = IsFrameObj(pt) ? FoTailHdr(pt, a) : a;
             if (IsFrameObj(pt))
                 Append(b, "        GS_MEMCPY(&", a, ", p + 8, ", pre, ");\n");
-            Append(b, "        ", hdr, ".base = ", stk, ".top;\n",
-                   "        ", hdr, ".len = *(gs_i64 *)p;\n",
-                   "        GS_MEMCPY(", stk, ".top, p + 8 + ", pre,
-                   ", (size_t)(sz - 8 - ", pre, "));\n",
-                   "        ", stk, ".top += sz - 8 - ", pre, "; p += sz;\n    }\n");
+            TypeExpr *ca = IsColsArr(pt) ? pt : (IsFrameObj(pt) && IsColsArr(FoTailArr(pt))) ? FoTailArr(pt) : nullptr;
+            if (ca) {
+                EmitColsUnpack(b, "        ", ca, hdr, cat(hdr, ".len"), cat(stk, ".top"),
+                               cat("p + 8 + ", pre), "*(gs_i64 *)p");
+                Append(b, "        p += sz;\n    }\n");
+            } else {
+                AppendAlignTop(b, cat("&", stk), cat(stk, ".top"), ReszElemAlign(pt));
+                Append(b, "        GS_RESERVE(&", stk, ", ", stk, ".top, sz - 8 - ", pre, ");\n",
+                       "        ", hdr, ".base = ", stk, ".top;\n",
+                       "        ", hdr, ".len = *(gs_i64 *)p;\n",
+                       "        GS_MEMCPY(", stk, ".top, p + 8 + ", pre,
+                       ", (size_t)(sz - 8 - ", pre, "));\n",
+                       "        ", stk, ".top += sz - 8 - ", pre, "; p += sz;\n    }\n");
+            }
             args.push_back(a);
             args.push_back(cat("&", stk));
         } else if (IsBytesT(pt)) {
@@ -1323,15 +1593,26 @@ inline void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
             args.push_back(cat("a", i));
         } else if (PtrAbi(pt)) {
             // The spawn packet belongs exclusively to this worker, so its
-            // fixed argument bytes are already the callee's private copy.
-            Append(b, "    ", CT(pt), " *a", i, " = (", CT(pt), " *)p; p += ",
-                   FixedSize(pt), ";\n");
-            args.push_back(cat("a", i));
+            // fixed argument bytes are already the callee's private copy;
+            // explicit #align(N) types copy into an aligned local first.
+            if (ExplicitTypeAlign(pt) > 1) {
+                Append(b, "    ", CT(pt), " a", i, "; GS_MEMCPY(&a", i, ", p, ",
+                       FixedSize(pt), "); p += ", FixedSize(pt), ";\n");
+                args.push_back(cat("&a", i));
+            } else {
+                Append(b, "    ", CT(pt), " *a", i, " = (", CT(pt), " *)p; p += ",
+                       FixedSize(pt), ";\n");
+                args.push_back(cat("a", i));
+            }
         } else if (!FixedSize(pt)) {
             // A value of no bytes (§3.4): the image holds none to fill the
             // object C gives it.
             Append(b, "    ", CT(pt), " a", i, " = {0};\n");
             args.push_back(cat("a", i));
+        } else if (ExplicitTypeAlign(pt) > 1) {
+            Append(b, "    ", CT(pt), " a", i, "; GS_MEMCPY(&a", i, ", p, ",
+                   FixedSize(pt), "); p += ", FixedSize(pt), ";\n");
+            PushArg(args, pt, IsPoolParam(sp, i), cat("a", i));
         } else {
             Append(b, "    ", CT(pt), " a", i, " = *(", CT(pt), " *)p; p += ",
                    FixedSize(pt), ";\n");
@@ -1342,7 +1623,7 @@ inline void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
     if (ki.needssp) args.push_back("0");
     // A worker has no caller: its function's failures report its declaration.
     if (ki.located) args.push_back(CallerLoc(sp->sf->line));
-    Append(b, "    gs_gl = gs_aligned_calloc(sizeof(gs_globals_t));\n"
+    Append(b, "    gs_gl = gs_aligned_calloc_n(sizeof(gs_globals_t), GS_ALIGNOF(gs_globals_t));\n"
               "    if (!gs_gl) gs_panic(\"out of memory copying globals\");\n");
     for (auto d : ThreadGlobals(sp)) {
         auto gn = gnames[d];
@@ -1354,32 +1635,54 @@ inline void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
             if (IsFrameObj(d->type)) {
                 auto th = FoTailHdr(d->type, gn);
                 auto pre = FoPrefixSize(d->type);
-                Append(b, "        GS_MEMCPY(&", gn, ", img + 8, ", pre, ");\n",
-                       "        ", th, ".base = ", stk, "->top;\n",
-                       "        ", th, ".len = *(gs_i64 *)img;\n",
-                       "        GS_MEMCPY(", stk, "->top, img + 8 + ", pre, ", (size_t)(sz - 8 - ",
-                       pre, "));\n",
-                       "        ", stk, "->top += sz - 8 - ", pre, ";\n");
-            } else if (d->reusable) {
-                // [count][elements][freelist count][entries]: fixed-size
-                // elements, so the element bytes are the count's.
-                auto &p = gpools[d];
-                auto esz = FixedSize(d->type->arr->sub);
-                auto flsz = FlEntrySize(d);
-                regions++;
-                Append(b, "        int64_t cnt = *(gs_i64 *)img, ebytes = cnt * ", esz, ";\n",
-                       "        ", gn, ".base = ", stk, "->top;\n",
-                       "        ", gn, ".len = cnt;\n",
-                       "        GS_MEMCPY(", stk, "->top, img + 8, (size_t)ebytes);\n",
-                       "        ", stk, "->top += ebytes;\n",
-                       "        gs_stack_init(", p.second, ");\n",
-                       "        ", p.first, ".base = ", p.second, "->top;\n",
-                       "        ", p.first, ".len = *(gs_i64 *)(img + 8 + ebytes);\n",
-                       "        GS_MEMCPY(", p.second, "->top, img + 16 + ebytes, (size_t)(",
-                       p.first, ".len * ", flsz, "));\n",
-                       "        ", p.second, "->top += ", p.first, ".len * ", flsz, ";\n");
+                Append(b, "        GS_MEMCPY(&", gn, ", img + 8, ", pre, ");\n");
+                if (IsColsArr(FoTailArr(d->type))) {
+                    EmitColsUnpack(b, "        ", FoTailArr(d->type), th, cat(th, ".len"),
+                                   cat(stk, "->top"), cat("img + 8 + ", pre), "*(gs_i64 *)img");
+                } else {
+                    AppendAlignTop(b, stk, cat(stk, "->top"), ReszElemAlign(d->type));
+                    Append(b, "        GS_RESERVE(", stk, ", ", stk, "->top, sz - 8 - ", pre, ");\n",
+                           "        ", th, ".base = ", stk, "->top;\n",
+                           "        ", th, ".len = *(gs_i64 *)img;\n",
+                           "        GS_MEMCPY(", stk, "->top, img + 8 + ", pre, ", (size_t)(sz - 8 - ",
+                           pre, "));\n",
+                           "        ", stk, "->top += sz - 8 - ", pre, ";\n");
+                }
+            } else if (IsColsArr(d->type) || d->reusable) {
+                int64_t esz = 0;
+                if (IsColsArr(d->type)) {
+                    EmitColsUnpack(b, "        ", d->type, gn, cat(gn, ".len"), cat(stk, "->top"),
+                                   "img + 8", "*(gs_i64 *)img");
+                    for (auto s : Cols(d->type->arr->sub).sz) esz += s;
+                } else {
+                    // [count][elements][freelist count][entries]: fixed-size
+                    // elements, so the element bytes are the count's.
+                    esz = FixedSize(d->type->arr->sub);
+                    AppendAlignTop(b, stk, cat(stk, "->top"), ReszElemAlign(d->type));
+                    Append(b, "        ", gn, ".base = ", stk, "->top;\n",
+                           "        ", gn, ".len = *(gs_i64 *)img;\n",
+                           "        GS_RESERVE_MUL(", stk, ", ", stk, "->top, ", gn, ".len, ", esz, ");\n",
+                           "        GS_MEMCPY(", stk, "->top, img + 8, (size_t)(", gn, ".len * ",
+                           esz, "));\n",
+                           "        ", stk, "->top += ", gn, ".len * ", esz, ";\n");
+                }
+                if (d->reusable) {
+                    auto &p = gpools[d];
+                    auto flsz = FlEntrySize(d);
+                    regions++;
+                    Append(b, "        int64_t ebytes = ", gn, ".len * ", esz, ";\n",
+                           "        gs_stack_init(", p.second, ");\n",
+                           "        ", p.first, ".base = ", p.second, "->top;\n",
+                           "        ", p.first, ".len = *(gs_i64 *)(img + 8 + ebytes);\n",
+                           "        GS_RESERVE_MUL(", p.second, ", ", p.second, "->top, ", p.first, ".len, ", flsz, ");\n",
+                           "        GS_MEMCPY(", p.second, "->top, img + 16 + ebytes, (size_t)(",
+                           p.first, ".len * ", flsz, "));\n",
+                           "        ", p.second, "->top += ", p.first, ".len * ", flsz, ";\n");
+                }
             } else {
-                Append(b, "        ", gn, ".base = ", stk, "->top;\n",
+                AppendAlignTop(b, stk, cat(stk, "->top"), ReszElemAlign(d->type));
+                Append(b, "        GS_RESERVE(", stk, ", ", stk, "->top, sz - 8);\n",
+                       "        ", gn, ".base = ", stk, "->top;\n",
                        "        ", gn, ".len = *(gs_i64 *)img;\n",
                        "        GS_MEMCPY(", stk, "->top, img + 8, (size_t)(sz - 8));\n",
                        "        ", stk, "->top += sz - 8;\n");
@@ -1388,6 +1691,7 @@ inline void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
             auto stk = gstks[d];
             regions++;
             Append(b, "        gs_stack_init(", stk, ");\n",
+                   "        GS_RESERVE(", stk, ", ", stk, "->top, sz);\n",
                    "        ", gn, " = ", stk, "->top;\n",
                    "        GS_MEMCPY(", stk, "->top, img, (size_t)sz);\n",
                    "        ", stk, "->top += sz;\n");
@@ -1410,15 +1714,15 @@ inline void CodeGen::EmitThreadThunk(FnSpec *sp, int64_t stacks) {
 // An image is little-endian by definition (§7 of the design), which every
 // target this compiles for is; the test folds away, and exists so that a
 // big-endian host fails loudly rather than writing bytes only it can read.
-inline void CodeGen::EmitLeCheck(Line ln) {
+GOOSE_IMPL void CodeGen::EmitLeCheck(Line ln) {
     EmitCoreTypes();
-    L("if (!gs_is_le()) gs_abort(GS_E_ENDIAN, ", LocArgs(ln), ");");
+    L("if (!gs_is_le()) ", AbortCall("GS_E_ENDIAN", ln), ";");
 }
 
 // The element region of a to_bytes/bytes_of receiver: a byte pointer, and
 // the byte count -- which for variable elements is a walk, since an element
 // count says nothing about the span.
-inline void CodeGen::PayloadOf(Node *n, string &src, string &sz) {
+GOOSE_IMPL void CodeGen::PayloadOf(Node *n, string &src, string &sz) {
     auto nt = n->exprtype;
     auto rt = nt->kind == TY_REF ? nt->ref->sub : nt;
     auto elem = rt->kind == TY_SLICE ? rt->sub : rt->arr->sub;
@@ -1450,17 +1754,17 @@ inline void CodeGen::PayloadOf(Node *n, string &src, string &sz) {
 // `n` bytes at `src` appended to a growable u8 array, in the two shapes
 // format appends text to: a resizable writes at its stack top, a limited
 // array copies under a capacity check.
-inline void CodeGen::AppendBytes(const Loc &lv, const string &src, const string &n, Line ln) {
+GOOSE_IMPL void CodeGen::AppendBytes(const Loc &lv, const string &src, const string &n, Line ln) {
     auto v = ArrayView(lv);
     if (lv.t->arr->akind == A_LIMITED) {
         auto ol = T();
         L("int64_t ", ol, " = ", v.len, ";");
-        L("if (", ol, " + ", n, " > ", LimitedCap(lv), ") gs_abort(GS_E_CAPACITY, ",
-          LocArgs(ln), ");");
+        L("if (", ol, " + ", n, " > ", LimitedCap(lv), ") ", AbortCall("GS_E_CAPACITY", ln), ";");
         L(CopyFn(), "(", ElemAddr(v, ol), ", ", src, ", (size_t)", n, ");");
         L(v.lenlv, " = (", LenCast(lv), ")(", ol, " + ", n, ");");
         return;
     }
+    Reserve(lv.stk, n);
     L(CopyFn(), "(", Top(lv.stk), ", ", src, ", (size_t)", n, ");");
     Bump(lv.stk, n);
     L(v.lenlv, " += ", n, ";");
@@ -1470,7 +1774,7 @@ inline void CodeGen::AppendBytes(const Loc &lv, const string &src, const string 
 // shapes §7.3 admits: the caller's header, a value slot that takes a length
 // prefix in front of the elements, or a fresh temporary when the result has
 // no destination of its own. `elems` is where the elements start.
-inline CodeGen::RzDest CodeGen::OpenRzDest(TypeExpr *t, Dst d0, Line ln, const char *what) {
+GOOSE_IMPL CodeGen::RzDest CodeGen::OpenRzDest(TypeExpr *t, Dst d0, Line ln, const char *what) {
     EmitCoreTypes();
     RzDest rd;
     auto resz = IsResz(t);
@@ -1492,6 +1796,7 @@ inline CodeGen::RzDest CodeGen::OpenRzDest(TypeExpr *t, Dst d0, Line ln, const c
                   : resz ? nullptr : t;
         if (!at) Fail(ln, cat(what, "() needs a resizable or variable-array destination"));
         rd.ls = LenStore(at->arr);
+        Reserve(rd.stk, cat(PrefixBytes(rd.ls)));
         rd.pref = T();
         L("uint8_t *", rd.pref, " = ", Top(rd.stk), ";");
         Bump(rd.stk, cat(PrefixBytes(rd.ls)));
@@ -1501,7 +1806,7 @@ inline CodeGen::RzDest CodeGen::OpenRzDest(TypeExpr *t, Dst d0, Line ln, const c
     return rd;
 }
 
-inline void CodeGen::CloseRzDest(RzDest &rd, const string &count) {
+GOOSE_IMPL void CodeGen::CloseRzDest(RzDest &rd, const string &count) {
     if (!rd.pref.empty()) EmitPrefixPatch(rd.pref, rd.ls, rd.stk, count, rd.elems);
     else L(rd.lenlv, " = ", count, ";");
 }
@@ -1509,7 +1814,7 @@ inline void CodeGen::CloseRzDest(RzDest &rd, const string &count) {
 // bytes_of(a): the element region as a u8[:], no copy. The view is never
 // writable at the language level (§9.5), so the const the payload pointer
 // carries is dropped here rather than expressed in the slice type.
-inline vector<string> CodeGen::EmitBytesOf(Call *c, vector<Node *> &an, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitBytesOf(Call *c, vector<Node *> &an, Line ln) {
     EmitLeCheck(ln);
     string src, sz;
     PayloadOf(an[0], src, sz);
@@ -1522,7 +1827,7 @@ inline vector<string> CodeGen::EmitBytesOf(Call *c, vector<Node *> &an, Line ln)
 // as a fresh u8[>..], or appended to a builder the caller owns so that its
 // own header can go in front. Copying rather than viewing keeps the image
 // independent of the array's later growth.
-inline vector<string> CodeGen::EmitToBytes(vector<Node *> &an, Dst d0, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitToBytes(vector<Node *> &an, Dst d0, Line ln) {
     EmitLeCheck(ln);
     string src, sz;
     PayloadOf(an[0], src, sz);
@@ -1536,8 +1841,10 @@ inline vector<string> CodeGen::EmitToBytes(vector<Node *> &an, Dst d0, Line ln) 
         return {};
     }
     auto rd = OpenRzDest(GrowU8(), d0, ln, "to_bytes");
+    Reserve(rd.stk, pn);
     L("GS_MEMCPY(", Top(rd.stk), ", ", pfx, ", (size_t)", pn, ");");
     Bump(rd.stk, pn);
+    Reserve(rd.stk, sz);
     L(CopyFn(), "(", Top(rd.stk), ", ", src, ", (size_t)", sz, ");");
     Bump(rd.stk, sz);
     auto tot = T();
@@ -1549,7 +1856,7 @@ inline vector<string> CodeGen::EmitToBytes(vector<Node *> &an, Dst d0, Line ln) 
 // from_bytes<T[...]>(bytes): the framing prefix, then the verifier over the
 // payload, then a copy of it into the result's element region. A rejected
 // image leaves the array empty, and the bool says which happened.
-inline vector<string> CodeGen::EmitFromBytes(Call *c, vector<Node *> &an, Dst d0, Line ln) {
+GOOSE_IMPL vector<string> CodeGen::EmitFromBytes(Call *c, vector<Node *> &an, Dst d0, Line ln) {
     EmitLeCheck(ln);
     auto t = c->rettypes[0];
     auto elem = t->arr->sub;
@@ -1583,6 +1890,7 @@ inline vector<string> CodeGen::EmitFromBytes(Call *c, vector<Node *> &an, Dst d0
         auto bn = T();
         L("int64_t ", bn, " = (", pn, " + 7) / 8;");
         L("if (", bn, " > GS_BM_MAX) { ", bn, " = 0; ", ok, " = 0; }");
+        Reserve(bstk, bn);
         L("GS_MEMZERO(", bm, ", (size_t)", bn, ");");
         Bump(bstk, bn);
     }
@@ -1598,6 +1906,7 @@ inline vector<string> CodeGen::EmitFromBytes(Call *c, vector<Node *> &an, Dst d0
     auto rd = OpenRzDest(t, d0, ln, "from_bytes");
     L("if (", ok, ") {");
     ind++;
+    Reserve(rd.stk, pn);
     L("GS_MEMCPY(", Top(rd.stk), ", ", pay, ", (size_t)", pn, ");");
     Bump(rd.stk, pn);
     ind--;

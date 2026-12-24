@@ -13,6 +13,5 @@ import not.there;
 import imported.helper;
 import faraway from "./no/such/dir";
 fn main() {
-    let x = twice(2)
-    print(x);
+    let x = twice(2) print(x);
 }

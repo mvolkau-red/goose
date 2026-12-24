@@ -69,7 +69,7 @@ test('every compiler keyword is recognized without treating from as reserved', a
 
 test('all builtin calls and namespace declarations highlight', async () => {
     const builtins = fs.readFileSync(path.resolve(__dirname, '../../src/builtins.h'), 'utf8');
-    const names = [...builtins.matchAll(/F\(B_\w+,\s*"(\w+)"/g)].map(match => match[1]).filter(name => !['len', 'cap'].includes(name));
+    const names = [...builtins.matchAll(/F\(B_\w+,\s*"(\w+)"/g)].map(match => match[1]).filter(name => !['len', 'cap'].includes(name) && !name.startsWith('__'));
     for (const name of names) {
         const [line] = await tokenize(`${name}()`);
         assert.ok(has(line, name, 'support.function'), name);
@@ -141,4 +141,34 @@ test('Goose fenced code blocks in Markdown are highlighted and other fences are 
     assert.ok(has(lines[12], 'tilde', 'entity.name.function'));
     assert.ok(!lines[14].some(token => token.scopes.includes('source.goose')));
 
+});
+
+test('Phase 34-42 Gfork notes, directives, modifiers, and #doc tagged strings highlight', async () => {
+    const lines = await tokenize([
+        '#sm::machine',
+        '#record #policy(read = "owner", write = "owner")',
+        '#migrate(from = "V1", to = "V2")',
+        '#view(table = "T", op = "sum", field = "x")',
+        '#query(tables = "T")',
+        '#!web::static_text("/health", "ok")',
+        '@spec::model("M") @law::idempotent @spec::scenario("failover") @!spec::invariant("ok")',
+        'pure checkfree fn f(x: linear sealed) { #for i in 0..2 {} }',
+        'let d = #doc"""See ${@ref(f)}""";'
+    ].join('\n'));
+    assert.ok(has(lines[0], '#sm::machine', 'storage.type.annotation'));
+    assert.ok(has(lines[1], '#record', 'storage.type.annotation'));
+    assert.ok(has(lines[1], '#policy', 'storage.type.annotation'));
+    assert.ok(has(lines[2], '#migrate', 'storage.type.annotation'));
+    assert.ok(has(lines[3], '#view', 'storage.type.annotation'));
+    assert.ok(has(lines[4], '#query', 'storage.type.annotation'));
+    assert.ok(has(lines[5], '#!web::static_text', 'storage.type.annotation'));
+    assert.ok(has(lines[6], '@spec::model', 'storage.type.annotation'));
+    assert.ok(has(lines[6], '@law::idempotent', 'storage.type.annotation'));
+    assert.ok(has(lines[6], '@spec::scenario', 'storage.type.annotation'));
+    assert.ok(has(lines[6], '@!spec::invariant', 'storage.type.annotation'));
+    for (const mod of ['pure', 'checkfree', 'linear', 'sealed']) {
+        assert.ok(has(lines[7], mod, 'storage.modifier'), mod);
+    }
+    assert.ok(has(lines[7], '#for', 'keyword.control.directive'));
+    assert.ok(has(lines[8], 'doc', 'entity.name.tag'));
 });

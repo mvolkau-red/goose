@@ -24,6 +24,20 @@ struct ProcessResult {
 ProcessResult RunProcess(const vector<string> &argv, const string &cwd = "", bool echo = false,
                          bool progress = true);
 
+// Runs argv inheriting this process's stdin/stdout/stderr and returns its exit code (-1 on launch failure).
+int RunPassthrough(const vector<string> &argv);
+
+// Runs argv inheriting stdio with optional wall-clock (`limit_sec > 0`) and RSS (`mem_mb > 0`) caps.
+// If `peak_rss_mb` is non-null, writes the child process's peak RSS in MiB (0 if unavailable).
+int RunPassthroughBounded(const vector<string> &argv, double limit_sec, int64_t mem_mb,
+                          bool &timed_out, bool &mem_exceeded, int64_t *peak_rss_mb = nullptr);
+
+// Spawns argv inheriting stdin/stdout/stderr without waiting; returns a non-zero child handle or 0 on failure.
+intptr_t SpawnPassthrough(const vector<string> &argv);
+
+// Terminates and reaps a child started by SpawnPassthrough (no-op if handle == 0).
+void StopChild(intptr_t child);
+
 // A file eligible for program lookup, including execute permission on Unix.
 bool IsProgramFile(const string &path);
 
@@ -34,9 +48,10 @@ bool IsProgramFile(const string &path);
 // exists.
 string FindOnPath(const string &name, const char *path = nullptr);
 
-// Sets a variable in this process's environment, where getenv and every
+// Sets or unsets a variable in this process's environment, where getenv and every
 // process started from here see it.
 void SetEnvVar(const string &name, const string &value);
+void UnsetEnvVar(const string &name);
 
 // An exclusive cross-process lock on a persistent file. The OS releases it
 // when this object (or the process) exits; children do not inherit it. The
@@ -64,5 +79,10 @@ string MacSdkPath();
 // argv as one line a shell would read back as argv, for printing a command
 // (-v, --dry-run): arguments with spaces or shell characters are quoted.
 string CommandLineText(const vector<string> &argv);
+
+// Peak and current resident set size of this process, and host physical RAM, in bytes (0 if unavailable).
+size_t ProcessPeakRssBytes();
+size_t ProcessCurrentRssBytes();
+size_t HostTotalRamBytes();
 
 }  // namespace goose

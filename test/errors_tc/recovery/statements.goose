@@ -1,9 +1,9 @@
 // error: expression expected, found ';'
 // error: ';' expected after expression, found '1'
-// error: expected ';' in variable declaration, found '}'
+// error: expected ';' in variable declaration, found 'total'
 // error: expected ')' in call arguments, found 'a'
 // error: expression expected, found 'let'
-// error: expected ';' in assignment statement, found '}'
+// error: expected ';' in assignment statement, found 'c'
 // error: expected identifier in variable declaration, found '='
 // The parser reports the error a statement raises, loses the statement,
 // and goes on at the next one, in the same block or after its `}`
@@ -25,7 +25,7 @@ fn h(n: i64) -> i64 {
     var total = 0;
     for i in 0..n {
         if i > 2 {
-            let w = i
+            let w = i total += w;
         }
         total += i;
     }
@@ -37,7 +37,7 @@ fn k(a: i64[:]) -> i64 {
     print(a[1],
     let b = 5;
     var c = 1;
-    c = b
+    c = b c
 }
 
 fn cast(a: i64) -> i64 {

@@ -51,9 +51,11 @@ struct NativeBuild {
 inline string NativeBuildDir(const Ast &ast, int pkg, const string &rootfile, const Builder &b) {
     auto &p = ast.packages[pkg];
     if (pkg == 0)
-        return cat(ProgramBuildDir(rootfile), "/native/", b.tc.id, b.opts.debug ? "-debug" : "");
-    if (!p.cachekey.empty()) return cat(GooseHome(), "/build/pkg/", p.cachekey, "/", b.tc.id);
-    return cat(GooseHome(), "/build/pkg/local/", Hex8(p.root), "/", b.tc.id);
+        return cat(ProgramBuildDir(rootfile), "/native/", b.tc.id,
+                   b.opts.debug ? "-debug" : (b.opts.fast ? "-fast" : b.NativeProfileSuffix()));
+    auto suf = b.NativeProfileSuffix();
+    if (!p.cachekey.empty()) return cat(GooseHome(), "/build/pkg/", p.cachekey, "/", b.tc.id, suf);
+    return cat(GooseHome(), "/build/pkg/local/", Hex8(p.root), "/", b.tc.id, suf);
 }
 
 // The C symbols a file's extern fns name: `extern fn f(...) = "sym"` (or the
@@ -191,11 +193,7 @@ inline string SymbolTableSource(const string &pkgname, const vector<string> &nam
 // the values an extern fn passes that it cannot spell itself, a builder's
 // gs_rref (spec §7.10). Every native part's C finds it in the part's build
 // directory, under include/.
-inline string GooseHeader() {
-    for (auto &rf : runtime_files)
-        if (string_view(rf.name) == "goose.h") return string(rf.text);
-    return {};
-}
+inline string GooseHeader() { return string(RuntimeFileText("goose.h")); }
 
 inline string NativeIncludeDir(const NativeBuild &out) { return cat(out.dir, "/include"); }
 
@@ -530,6 +528,8 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
     // sources follow --debug, built apart.
     auto opts = program.opts;
     opts.debug = opts.debug && pkg == 0 && p.cmake_target.empty();
+    if (pkg > 0) opts.fast = false;
+    if (wantjit) { opts.lto.clear(); opts.pgo_gen.clear(); opts.pgo_use.clear(); }
     Builder b { program.tc, opts, program.msgs };
     auto dir = NativeBuildDir(ast, pkg, rootfile, b);
     out.dir = dir;
@@ -574,7 +574,7 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
     vector<string> listed;
     string listedhash, aotstamp, jitstamp;
     auto stamps = [&](const string &depshash) {
-        auto made = cat(b.tc.id, "\n", inputshash, "\n", depshash, "\n",
+        auto made = cat(b.tc.id, "\n", b.ProfileTag(true), "\n", inputshash, "\n", depshash, "\n",
                         Hex8(sidecartext), "\n", Hex8(externtext), "\n", Hex8(GooseHeader()), "\n");
         aotstamp = cat(made, "aot\n");
         jitstamp = cat(made, "jit\n");
@@ -699,7 +699,9 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
             throw CompileError { cat("cannot write ", symsrc) };
         // Warnings off: a C library's function declared `void f(void)` here
         // is what the compiler knows as a builtin with another shape.
+        // Disable LTO on the generated symbol table so linkers never strip stubs (#510).
         vector<string> symflags = { msvc ? "/w" : "-w" };
+        if (!msvc) symflags.push_back("-fno-lto");
         #ifndef _WIN32
             if (!msvc) symflags.push_back("-fPIC");
         #endif

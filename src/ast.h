@@ -43,6 +43,76 @@ struct Line {
 // Where a diagnostic at a place, or over a node's extent, is.
 inline DiagLoc LocOf(Line l) { return { l.fileidx, l.line, l.col, 0, 0 }; }
 
+// Transitive effect bits (Axiom A3: effects<F>()). `Pure` is represented by `EF_PURE_SENTINEL`
+// in queries and corresponds to `Purity::IsPure(sp)` (zero observable side-effects / I/O / mutation).
+enum EffectBit : uint32_t {
+    EF_NONE      = 0u,
+    EF_ALLOC     = 1u << 0,   // heap/region growth (push/append/resize/format/str/alloc_*/to_bytes)
+    EF_BLOCKING  = 1u << 1,   // blocking wait/sleep/exec/sync-I/O/sqlite/blocking-net
+    EF_OS_TIME   = 1u << 2,   // wall/mono clock, OS RNG/entropy, env, pid, PMU
+    EF_FS        = 1u << 3,   // filesystem / file / dir / mmap / sqlite / io_ring file ops
+    EF_NET       = 1u << 4,   // tcp / udp / http / tls / socket / io_ring net ops
+    EF_THREAD    = 1u << 5,   // thread fn, thread_spawn/wait, queues, mailboxes, hardware_threads
+    EF_EXTERN    = 1u << 6,   // non-pure extern fn (excluding pure/math/atomic/comptime intrinsics)
+    EF_TRUSTED   = 1u << 7,   // trusted fn
+    EF_ABORT     = 1u << 8,   // surviving trap (bounds, div/mod, overflow, assert, abort)
+    EF_AS_NARROW = 1u << 9,   // explicit `as!` unchecked narrowing cast
+    EF_IMPURE    = 1u << 10,  // state mutation (ref/slice/global write, var global read, print/exit)
+    EF_SUSPEND   = 1u << 11,  // coroutine suspend (`coro fn`, `yield`, `resume`)
+    EF_DEBUG     = 1u << 12,  // debug trace (`dbg<T>`) allowed in POC, forbidden in Deliver/--release
+    EF_PURE_SENTINEL = 1u << 31,
+};
+
+inline constexpr int EF_BIT_COUNT = 13;
+
+inline uint32_t ParseEffectBit(string_view s) {
+    auto eq_ci = [](string_view a, string_view b) -> bool {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++) {
+            char ca = a[i], cb = b[i];
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    if (eq_ci(s, "Pure")) return EF_PURE_SENTINEL;
+    if (eq_ci(s, "Alloc")) return EF_ALLOC;
+    if (eq_ci(s, "Blocking") || eq_ci(s, "Block")) return EF_BLOCKING;
+    if (eq_ci(s, "OsTime") || eq_ci(s, "os_time")) return EF_OS_TIME;
+    if (eq_ci(s, "Fs")) return EF_FS;
+    if (eq_ci(s, "Net")) return EF_NET;
+    if (eq_ci(s, "Thread")) return EF_THREAD;
+    if (eq_ci(s, "Extern")) return EF_EXTERN;
+    if (eq_ci(s, "Trusted")) return EF_TRUSTED;
+    if (eq_ci(s, "Abort") || eq_ci(s, "Panic")) return EF_ABORT;
+    if (eq_ci(s, "AsNarrow") || eq_ci(s, "as_narrow") || eq_ci(s, "Narrow")) return EF_AS_NARROW;
+    if (eq_ci(s, "Impure")) return EF_IMPURE;
+    if (eq_ci(s, "Suspend")) return EF_SUSPEND;
+    if (eq_ci(s, "Debug")) return EF_DEBUG;
+    return 0u;
+}
+
+inline const char *EffectBitName(int bit_idx) {
+    static const char *const kNames[EF_BIT_COUNT] = {
+        "Alloc", "Blocking", "OsTime", "Fs", "Net", "Thread",
+        "Extern", "Trusted", "Abort", "AsNarrow", "Impure", "Suspend", "Debug"
+    };
+    return (bit_idx >= 0 && bit_idx < EF_BIT_COUNT) ? kNames[bit_idx] : "Unknown";
+}
+
+inline string FormatEffectMask(uint32_t mask, bool is_pure) {
+    string out;
+    if (is_pure) out = "Pure";
+    for (int i = 0; i < EF_BIT_COUNT; i++) {
+        if ((mask & (1u << i)) == 0) continue;
+        if (!out.empty()) out += ",";
+        out += EffectBitName(i);
+    }
+    if (out.empty()) out = "None";
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Type expressions. During parsing, a type name cannot generally be looked up
 // yet (top-level declarations are order-independent), so names parse as
@@ -67,6 +137,7 @@ enum TypeKind {
     TY_REF,         // T& / T&<w> / T&<w in pool> (relative offset) / optional T?.
     TY_VARIANT,     // T.Name — variant type of an ADT.
     TY_VOID,        // Typecheck-created: the "type" of statements and valueless blocks.
+    TY_CONSTVAL,    // Compile-time constant value argument (`fn f<const N: i64>`).
 };
 
 // No value occupies more bytes, and no array has more elements (§10.4).
@@ -256,6 +327,7 @@ struct TypeName : TypeDetail {       // TY_UNRESOLVED and TY_GENERIC
                                      // namespace of the declaration it was written in
                                      // (docs/design/namespaces.md).
     vector<TypeExpr *> args;         // Args on a TY_GENERIC are an error (typecheck).
+    bool barevariant = false;        // Parsed from `.Variant { ... }`: resolve strictly as enum variant.
     bool varmode = false;            // T.. as written; resolution moves it to TypeEnum.
     bool integerparam = false;       // This lexical generic names a value, not a type.
     // A TY_GENERIC an exemplar binds a type parameter to (TypeCheck::
@@ -312,6 +384,11 @@ struct TypeIndex : TypeDetail {
     bool upto = false;
 };
 
+struct TypeConstVal : TypeDetail {
+    Node *val = nullptr;         // Evaluated literal (IntLit, BoolLit, StrLit).
+    TypeExpr *valtype = nullptr; // Declared const parameter type (optional until bound).
+};
+
 struct TypeExpr {
     TypeKind kind;
     Line line;
@@ -344,6 +421,7 @@ struct TypeExpr {
         TypeArray *arr;              //   TY_ARRAY
         TypeRef *ref;                //   TY_REF
         TypeVariant *var;            //   TY_VARIANT
+        TypeConstVal *cval;          //   TY_CONSTVAL
     };                               // (TY_BOOL uses none.)
 
     TypeExpr(TypeKind _kind, Line _line) : kind(_kind), line(_line) { named = nullptr; }
@@ -399,9 +477,31 @@ inline bool IsPrimTypeToken(TType t) { return t >= T_TBOOL && t <= T_TF64; }
 struct GenericParam {
     string_view name;
     Line line;
-    TypeExpr *bound = nullptr;  // Optional ": fn(...)" style documentation bound.
+    TypeExpr *bound = nullptr;  // Optional ": fn(...)" bound, or type of `const N: T` param.
+    bool isconst = false;       // `const N: T` compile-time value parameter.
     bool integer = false;       // An inferred `i64 N`, rather than a type parameter.
 };
+
+// Strict 2-kind metadata sigil discipline (Phase 31A):
+//   `#` / `#!` = Compile-time execution, codegen & reflection metadata.
+//   `@` / `@!` = Formal methods, specifications, proofs & verification ONLY.
+enum NoteKind : uint8_t {
+    NK_COMPTIME = 0,
+    NK_VERIFY   = 1,
+};
+
+// Lightweight declaration/field/standalone metadata: `#name`/`@name`, `#!expr`/`@!expr`.
+struct Note {
+    string_view name;
+    string args;
+    string expr_src;
+    string_view ns;
+    Line line;
+    bool standalone = false;
+    NoteKind kind = NK_VERIFY;
+};
+
+struct RPat;
 
 struct Param {
     string_view name;
@@ -409,12 +509,93 @@ struct Param {
     TypeExpr *type = nullptr;   // Null = untyped, i.e. generic.
     Node *defaultval = nullptr; // What a call leaving the argument out passes (§7.1).
     bool isvar = false;
+    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring pattern in param header.
+    bool pat_inferred_type = false; // Type was auto-inferred from `pat` (e.g. `Point { x, y }`).
+    bool anon_unit_param = false;   // Bare Case-Fn unit variant param (`fn area(Shape.Dot)`).
+    bool pat_byref = false;         // `&Point { x, y }` reference destructuring param.
+    vector<Note> notes;             // Stage 36B: param notes (e.g. `#mono offs: const u32[:]`).
     // `distinct`: the storage the parameter views is handed out by no other
     // parameter of the same call, which every call site is checked for
     // (TypeCheck::GetOrCreateSpec); a par for body reads it freely while
     // writing another (§11.3).
     bool isdistinct = false;
 };
+
+inline bool IsComptimeReservedNote(string_view name) {
+    if (name.size() >= 2 && name[0] == ':' && name[1] == ':') name.remove_prefix(2);
+    return name == "hot" || name == "cold" || name == "inline" || name == "const_check" ||
+           name == "gpu::kernel" || name == "gpu_kernel" || name == "comptime" || name == "budget" ||
+           name == "align" || name == "mono";
+}
+
+inline bool IsVerifyReservedNote(string_view name) {
+    if (name.size() >= 2 && name[0] == ':' && name[1] == ':') name.remove_prefix(2);
+    if (name == "monoid" || name == "associative" || name == "commutative" ||
+        name == "must_use" || name == "expect" || name == "sometimes" ||
+        name == "todo" || name == "debug_trace" || name == "constant_time" ||
+        name == "boundary" || name == "anti_slop_exempt")
+        return true;
+    if (name.size() >= 6 && name.substr(0, 6) == "spec::") return true;
+    if (name.size() >= 6 && name.substr(0, 6) == "vopr::") return true;
+    return false;
+}
+
+enum NoteValKind : int64_t {
+    NT_STRUCT = 0,
+    NT_I64    = 1,
+    NT_F64    = 2,
+    NT_BOOL   = 3,
+    NT_STR    = 4,
+    NT_OTHER  = 5,
+};
+
+struct EvalNote {
+    string owner;
+    string name;
+    string type_name;
+    int64_t kind = NT_OTHER;
+    int64_t ival = 0;
+    string sval;
+    int64_t field_off = 0;
+    int64_t field_len = 0;
+    Line line;
+};
+
+struct EvalNoteField {
+    int64_t note_idx = 0;
+    string name;
+    int64_t kind = NT_OTHER;
+    int64_t ival = 0;
+    string sval;
+};
+
+inline bool HasNote(const vector<Note> &notes, string_view name) {
+    for (auto &n : notes) if (n.name == name) return true;
+    return false;
+}
+
+struct FnHintFlags {
+    bool hot = false;
+    bool cold = false;
+    bool inl = false;
+    bool noinl = false;
+};
+
+inline FnHintFlags ParseFnHintNotes(const vector<Note> &notes) {
+    FnHintFlags f;
+    for (auto &n : notes) {
+        if (n.name == "hot") f.hot = true;
+        else if (n.name == "cold") { f.cold = true; f.noinl = true; }
+        else if (n.name == "inline") {
+            string_view arg(n.args);
+            while (!arg.empty() && (arg.front() == ' ' || arg.front() == '\t')) arg.remove_prefix(1);
+            while (!arg.empty() && (arg.back() == ' ' || arg.back() == '\t')) arg.remove_suffix(1);
+            if (arg == "never") f.noinl = true;
+            else if (arg.empty() || arg == "always") f.inl = true;
+        }
+    }
+    return f;
+}
 
 struct Field {
     string_view name;
@@ -423,8 +604,12 @@ struct Field {
     TypeExpr *type = nullptr;
     Node *defaultval = nullptr;
     bool isconst = false;       // "let" field: const after construction.
+    // Written only by code in the declaring file and by `trusted fn`s, read
+    // by all (TypeCheck::MayWriteFields, docs/design/ownership.md).
+    bool sealed = false;
     bool ispad = false;         // pad n / bare pad (padsize -1 = align next field).
     int64_t padsize = -1;
+    vector<Note> notes;
     // A field no program names (its name is none a program can write): a
     // literal takes no initializer for it and leaves it zero. The state of
     // a coroutine's frame (SStruct::coro).
@@ -441,12 +626,74 @@ struct FieldInit {
 
 enum PatKind { P_WILDCARD, P_LIST };
 
+// Stage 32D: Unified recursive pattern AST (one grammar, one CheckPat/LowerPat engine).
+enum RPatKind : uint8_t {
+    RP_WILD = 0,  // `_`
+    RP_BIND,      // `x` or `&x` (disambiguated against enum variant / const global in TypeCheck)
+    RP_INT,       // integer literal / negated / const / range `lo..hi` / `lo..=hi`
+    RP_BOOL,      // `true` / `false`
+    RP_STR,       // `"..."` (exact or interpolated `${pat: ext}` / `{name}`)
+    RP_VARIANT,   // `E.V`, `.V`, `.V(sub)`, `E.V { f: p, .. }`, `V &x`
+    RP_STRUCT,    // `Point { x, y: p, .. }` or `.{ a, b }` (`type_name` empty for anon record)
+    RP_NEWTYP,    // `Name(sub0, ...)` — newtype unwrap, enum variant, or `#extract` fn call
+    RP_SLICE,     // `[p0, p1]` or `[p0, p1, ..rest]` or `[..head, last]`
+    RP_BITS,      // `#bits(f: u8, len: u16be, body: bytes(len), ..rest)`
+    RP_OR,        // `p0 | p1`
+    RP_TUPLE,     // `p0, p1` (multi-scrutinee)
+};
+
+struct RPatField {
+    string_view name;
+    RPat *pat = nullptr;
+    Line line;
+};
+
+struct RPatBitField {
+    string_view name;        // binding name or `_`
+    string_view spec;        // `u8`, `u16be`, `u16le`, `u32be`, `u32le`, `u64be`, `u64le`, `u1..u7`, `bytes`
+    Node *len_expr = nullptr; // length expression for `bytes(len_expr)`
+    RPat *sub = nullptr;     // optional `is SubPat` or `== const` check
+    Line line;
+    bool is_rest = false;    // `..rest`
+};
+
+struct RPatStrHole {
+    RPat *sub = nullptr;       // parsed inner pattern (identifier or nested struct/slice/range)
+    Node *ext = nullptr;       // optional extractor expression (e.g. `parse_date`, `split('/')`)
+    string_view builtin_type;  // optional builtin type name (`i64`, `u16`, `bool`, etc.)
+    RPat *range_pat = nullptr; // optional range constraint (`1..=65535`)
+    Line line;
+};
+
+struct RPat {
+    Line line;
+    RPatKind kind = RP_WILD;
+    bool byref = false;       // `&x`
+    bool has_rest = false;    // `..` in struct/slice/bits
+    bool inclusive = false;   // `lo..=hi`
+    bool bool_val = false;    // `true` / `false`
+    bool explicit_dot = false; // `.V` vs `E.V`
+    string_view name;         // binder / variant / rest name / newtype or extractor name
+    string_view type_name;    // struct / enum qualifier name (empty for `.{}` / `.V`)
+    string_view ns;           // namespace where pattern was written
+    Node *lo = nullptr;       // RP_INT bound or RP_STR `StrLit*`
+    Node *hi = nullptr;       // RP_INT range upper bound
+    TypeExpr *variantowner = nullptr;
+    vector<RPat *> subs;      // children (RP_VARIANT payload, RP_NEWTYP args, RP_SLICE elems, RP_OR, RP_TUPLE)
+    int rest_pos = -1;        // RP_SLICE: index of `..rest` (-1 = exact length)
+    vector<RPatField> fields; // RP_STRUCT
+    vector<RPatBitField> bitfields; // RP_BITS
+    vector<RPatStrHole> strholes;   // RP_STR recursive `${pat: ext}` holes
+    vector<string> strlits;         // RP_STR literal segments (k+1 for k holes)
+};
+
 // One item of a pattern list: a value, or a half-open range when hi is set.
 // Its bounds are literals and unchecked Idents, either one maybe negated. A
 // bare name is a variant in an ADT's match and a constant in an integer's.
 struct PatItem {
     Node *lo = nullptr;
     Node *hi = nullptr;
+    bool inclusive = false;     // `lo..=hi` inclusive integer range.
     // A variants<E> binding's variant: E, which the match must be over (a
     // variant of another ADT with the same name is not this one).
     TypeExpr *variantowner = nullptr;
@@ -457,6 +704,7 @@ struct Pattern {
     vector<PatItem> items;      // P_LIST: any one of them matches.
     string_view binder;         // A lone variant's optional payload binding.
     bool byref = false;         // `Variant &b`: bind the payload by reference (§8.1).
+    RPat *rpat = nullptr;       // Stage 32D: non-null for rich/nested/multi-scrutinee/struct/slice/bits/extract patterns.
 };
 
 // The first and last value an integer arm's value or range matches.
@@ -464,8 +712,39 @@ struct ArmRange {
     int64_t lo = 0, hi = 0;
 };
 
+// Stage 32D: One capture slot inside a fast-path `StrPat` (`{x}`, `${x}`, `${_}`, `${id: i64}`, `${p: 1..=65535}`).
+struct StrCap {
+    string_view name;           // empty when `is_wild`
+    bool is_wild = false;       // `${_}`
+    uint8_t kind = 0;           // 0 = const u8[:], 1 = signed int, 2 = unsigned int, 3 = bool
+    int int_storage = 0;        // IntStorage when kind == 1 or 2
+    bool has_range = false;
+    int64_t rlo = 0, rhi = 0;
+};
+
+void DumpPattern(string &s, const Pattern &pat, int ind);
+
+static inline bool RPatHasByRef(const RPat *p) {
+    if (!p) return false;
+    if (p->byref) return true;
+    for (auto s : p->subs) if (RPatHasByRef(s)) return true;
+    for (auto &f : p->fields) if (RPatHasByRef(f.pat)) return true;
+    for (auto &bf : p->bitfields) if (RPatHasByRef(bf.sub)) return true;
+    for (auto &h : p->strholes) if (RPatHasByRef(h.sub)) return true;
+    return false;
+}
+
+// One string match pattern: k+1 literal segments and k zero-copy/typed captures
+// (k == 0 for an exact literal match).
+struct StrPat {
+    vector<string> lits;
+    vector<string_view> capnames;
+    vector<StrCap> caps;        // aligned 1:1 with `capnames` (Stage 32D)
+};
+
 struct MatchArm {
     Pattern pat;
+    Node *guard = nullptr;          // Optional `if cond` guard on the arm.
     Node *body = nullptr;
     // A `const for` in the arm list: its arms are fragments, flattened into
     // the list before the match is checked (TypeCheck::ExpandArms). Such an
@@ -476,6 +755,8 @@ struct MatchArm {
     vector<SVariant *> variants;    // ADT arms: one per listed variant.
     VarDef *binder = nullptr;       // A lone variant's payload binding, if any.
     vector<ArmRange> ranges;        // Integer arms: one per listed value or range.
+    vector<StrPat> strpats;         // Byte-slice arms: literal or `{cap}` patterns.
+    vector<VarDef *> captures;      // Byte-slice `{cap}` bindings (const u8[:]).
 };
 
 // A function value bound to a generic parameter at some call (typecheck):
@@ -707,6 +988,7 @@ struct Prov : Roots {
     // its roots (TypeCheck::ParLoaded).
     bool parloaded = false;
     int reusable = 0;            // Root is a reusable pool (§5.4): its RU_ kind.
+    int colidx = -1;             // Stage 36C: SoA column index (>=0) for per-column SliceRestrict disjointness.
     // Where the path to the pointee crossed a reference or slice: the type of
     // the last one's pointee, which the fields and elements stepped into
     // after it lie in by value, as storage the root owns or bounds. Whatever
@@ -878,6 +1160,8 @@ enum NodeKind : uint8_t {
     NK_Ident,
     NK_ArrayLit,
     NK_StructLit,
+    NK_StructUpdate,
+    NK_IsExpr,
     NK_Unary,
     NK_Binary,
     NK_Dot,
@@ -890,6 +1174,7 @@ enum NodeKind : uint8_t {
     NK_RangeExpr,
     NK_Block,
     NK_IfExpr,
+    NK_TryExpr,
     NK_MatchExpr,
     NK_EarlyBlock,
     NK_While,
@@ -899,6 +1184,7 @@ enum NodeKind : uint8_t {
     NK_ConstIf,
     NK_ConstQuery,
     NK_ConstAssert,
+    NK_StrInterp,
     NK_Return,
     NK_Break,
     NK_Continue,
@@ -913,6 +1199,19 @@ enum NodeKind : uint8_t {
     NK_StructDecl,
     NK_EnumDecl,
     NK_AliasDecl,
+};
+
+// Zero-allocation non-owning function reference for Node::Children traversal (Phase 27A.2).
+struct NodeVisitor {
+    void *ctx;
+    void (*fn)(void *, Node *);
+    template<typename F, typename = std::enable_if_t<!std::is_same_v<std::decay_t<F>, NodeVisitor>>>
+    NodeVisitor(F &&f)
+        : ctx(const_cast<void *>(static_cast<const void *>(&f))),
+          fn([](void *c, Node *n) {
+              (*static_cast<std::remove_reference_t<F> *>(c))(n);
+          }) {}
+    void operator()(Node *n) const { fn(ctx, n); }
 };
 
 struct Node {
@@ -945,7 +1244,7 @@ struct Node {
     const Node *Origin() const { return origin ? origin : this; }
     // Calls f on every direct child; generic tree walks build on this
     // (implementations in clone.h alongside Clone).
-    virtual void Children(const function<void(Node *)> &f) const = 0;
+    virtual void Children(NodeVisitor f) const = 0;
     // The typecheck pass for this node as a value expression; statements are
     // dispatched separately by TypeCheck::CheckStmt. Implementations live
     // together in typecheck_nodes.h.
@@ -1008,7 +1307,7 @@ template<typename T> T *Is(Node *n) {
     static constexpr NodeKind NKind = NK_##name; \
     void Dump(string &s, int ind) const override; \
     Node *Clone1(Ast &ast) const override; \
-    void Children(const function<void(Node *)> &f) const override; \
+    void Children(NodeVisitor f) const override; \
     Val Check(TypeCheck &tc, TypeExpr *expected) override; \
     Node *Cp1(Inliner &inl) const override; \
     Node *Opt(Optimizer &opt) override; \
@@ -1047,6 +1346,27 @@ NODE(StrLit)
         : Node(l, NKind), val(std::move(_val)), multiline(_multiline) {}
 NODE_END
 
+inline bool ConstValEq(const TypeExpr *a, const TypeExpr *b) {
+    if (!a || !b || a->kind != TY_CONSTVAL || b->kind != TY_CONSTVAL) return false;
+    auto na = a->cval ? a->cval->val : nullptr;
+    auto nb = b->cval ? b->cval->val : nullptr;
+    if (na == nb) return true;
+    if (!na || !nb) return false;
+    if (auto ia = Is<IntLit>(na)) {
+        auto ib = Is<IntLit>(nb);
+        return ib && ia->val == ib->val && ia->uns == ib->uns;
+    }
+    if (auto ba = Is<BoolLit>(na)) {
+        auto bb = Is<BoolLit>(nb);
+        return bb && ba->val == bb->val;
+    }
+    if (auto sa = Is<StrLit>(na)) {
+        auto sb = Is<StrLit>(nb);
+        return sb && sa->val == sb->val;
+    }
+    return false;
+}
+
 NODE(Ident)
     string_view expansionerror;
     // A direct array extent in a declaration: claimed by the innermost
@@ -1071,6 +1391,9 @@ NODE(Ident)
     // In a node the checker made: the variable it names, whatever a lookup
     // of the name would find (a local of the same name declared since).
     VarDef *bound = nullptr;
+    // Resolved compile-time constant (`TARGET_*`, `BUILD_DEBUG`, or `const` generic param).
+    Node *constresolved = nullptr;
+    bool barevariant = false;       // Parsed from `.Variant`: resolve strictly as expected enum variant.
     Ident(Line l, string_view _name, string_view _ns = {}) : Node(l, NKind), name(_name), ns(_ns) {}
 NODE_END
 
@@ -1095,8 +1418,8 @@ NODE(StructLit)
     StructInst *sinst = nullptr;    // Struct literals.
     EnumInst *einst = nullptr;      // Variant literals.
     SVariant *variant = nullptr;    //   "
-    vector<int> fieldindices;       // Per init, the target field index.
-    vector<int> sourcefieldindices; // Supplied fields before CheckInits sorts; retained on rechecks.
+    LazyVec<int> fieldindices;       // Per init, the target field index.
+    LazyVec<int> sourcefieldindices; // Supplied fields before CheckInits sorts; retained on rechecks.
     StructLit(Line l, TypeExpr *_type) : Node(l, NKind), type(_type) {}
     // The initializer of field `fieldidx` once the literal is checked
     // (TypeCheck::CheckInits): the one written, the field's declared
@@ -1122,10 +1445,11 @@ NODE_END
 
 NODE(Binary)
     BCE_WALK
+    BCE_MARK
     TType op;
     Node *left, *right;
     // Filled by typecheck for && and ||: optionals the right operand un-narrows.
-    vector<VarDef *> rightkills;
+    LazyVec<VarDef *> rightkills;
     // Filled by BCE for && and || (BCE::ProbeRight): 1 where every bounds
     // check in the right operand holds whatever the left operand gives, -1
     // where one may not, 0 where the pass did not look. Codegen evaluates a
@@ -1138,6 +1462,9 @@ NODE(Binary)
     // is provably nonnegative and a divisor provably positive, so codegen
     // computes it unsigned, with no zero or overflow check to make.
     bool nonneg = false;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     Binary(Line l, TType _op, Node *_l, Node *_r) : Node(l, NKind), op(_op), left(_l), right(_r) {}
 NODE_END
 
@@ -1155,6 +1482,9 @@ NODE(Dot)
     // payload-less variant constant (obj names the enum type).
     int fieldidx = -1;
     int member = -1;                // BuiltinKind, builtins.h.
+    // A column of an array of a `soa struct` (IsColsArr): the field's index
+    // in the struct. The Dot is then the column's slice, a value, not a path.
+    int colidx = -1;
     SVariant *variantconst = nullptr;
     EnumInst *einst = nullptr;
     // A `.` with no name after it, which the parser reported and kept, with
@@ -1166,14 +1496,14 @@ NODE(Dot)
     // A field, which lies in its object's storage: a path, as codegen
     // addresses it (CodeGen::GenLoc). A property or a variant constant is a
     // value computed on the spot (Dot::CgX).
-    bool IsField() const { return !variantconst && member < 0; }
+    bool IsField() const { return !variantconst && member < 0 && colidx < 0; }
 NODE_END
 
 NODE(Call)
     BCE_WALK
     BCE_MARK
     Node *callee;               // Ident, or Dot for UFCS; resolution is later.
-    vector<TypeExpr *> tyargs;  // Explicit <T> list, normally empty (inferred).
+    LazyVec<TypeExpr *> tyargs; // Explicit <T> list, normally empty (inferred).
     vector<Node *> args;
     FunVal *trailing = nullptr; // Trailing-block function value, if any.
     // A default<T>() the checker made (TypeCheck::DefaultCall), for a type
@@ -1182,22 +1512,24 @@ NODE(Call)
     bool implicit = false;
     // Filled by typecheck: exactly one resolution among these.
     FnSpec *spec = nullptr;             // A direct call to one specialization.
-    vector<FnSpec *> dispatch;          // Case-function tag dispatch, per variant.
-    int dispatcharg = -1;               //   which argument dispatches.
+    LazyVec<FnSpec *> dispatch;         // Case-function tag dispatch, per variant (or Cartesian product).
+    int dispatcharg = -1;               //   first dispatched argument (or -1).
+    vector<int> dispatchargs;           //   Stage 32D: all dispatched arg positions (1 or 2+ for multi-arg Case Fns).
     int builtin = -1;                   // BuiltinKind, builtins.h (members included).
+    int prefetch_loc = 3;               // prefetch_read/write locality hint (0=NTA..3=T0).
     Block *fvbody = nullptr;            // Call of a function value: checked body instance.
     Node *defaultinit = nullptr;        // Per-use default construction, visible to every pass.
-    vector<VarDef *> fvparams;          //   its parameter bindings.
+    LazyVec<VarDef *> fvparams;         //   its parameter bindings.
     vector<TypeExpr *> rettypes;        // All return values (exprtype is rettypes[0] or void).
     // A call to a nested function that the optimizer copied out of the body
     // declaring it (Inliner): the variables the callee reaches as free
     // variables (§7.5) that the copy replaced, each with the copy the call
     // passes in its place.
-    vector<pair<VarDef *, VarDef *>> fvremap;
+    LazyVec<pair<VarDef *, VarDef *>> fvremap;
     // print/str/format: the user `format` overloads rendering the types that
     // occur in the arguments, by type (§3.7).
-    vector<pair<TypeExpr *, FnSpec *>> fmtspecs;
-    vector<Call *> fmtcontexts; // One immutable hook set per rendered argument.
+    LazyVec<pair<TypeExpr *, FnSpec *>> fmtspecs;
+    LazyVec<Call *> fmtcontexts; // One immutable hook set per rendered argument.
     // Typecheck: the defaults of the trailing parameters the call leaves out
     // (§7.1), `ndefaults` fresh clones in args from args[firstdefault] on,
     // where the arguments would be. A diagnostic prints the call without
@@ -1213,6 +1545,9 @@ NODE(Call)
     // pop: the array is provably non-empty here (bce.h); codegen omits the
     // emptiness check.
     bool nobc = false;
+    // Lowered from a `requires`/`ensures`/`invariant` contract check (`abort(...)`).
+    bool from_contract = false;
+    string_view srcfunc;        // `src_func()`: enclosing function qname (or caller's in default).
     TypeExpr *qtype = nullptr;  // qlimit<T>: T, which names the queue (§11.2).
     const string *shaderblob = nullptr;  // embed_shader's compiled blob or embed_file's bytes, in Ast::shaders.
     // A call of a coroutine from a coroutine's body (coroutines.md 4.4), as
@@ -1261,7 +1596,12 @@ NODE(Call)
         args[i] = n;
     }
     void SetArgNodes(const vector<Node *> &an) {
-        for (size_t i = 0; i < an.size(); i++) SetArgNode(i, an[i]);
+        if (Is<Dot>(callee)) {
+            if (!an.empty()) static_cast<Dot *>(callee)->obj = an[0];
+            args.assign(an.size() > 1 ? an.begin() + 1 : an.end(), an.end());
+        } else {
+            args = an;
+        }
     }
     // Whether args[i] is one of those defaults.
     bool IsDefaultArg(size_t i) const {
@@ -1300,6 +1640,8 @@ NODE(AsCast)
     // the array as indexing it would, in every build; nobc is that check
     // proven redundant (bce.h).
     bool nobc = false;
+    // Stage 36B: narrowing integer range check proven redundant by Z3 (z3prove.h).
+    bool nochk = false;
     // Filled by typecheck: the concrete type the cast converts to. exprtype
     // can be wider: it is the slot the result lands in (an i8 cast stored
     // into an i64), and the cast still wraps and checks at its own type.
@@ -1331,6 +1673,7 @@ NODE(Block)
     vector<Node *> stmts;
     Node *tail = nullptr;
     bool expansionboundary = false;
+    bool must_diverge = false;
     // Where the parser lost a statement to an error it reported (-1 for
     // none): the statements before it are what the block had up to the
     // error, those from it on what parsed after. The checker checks the
@@ -1338,6 +1681,8 @@ NODE(Block)
     int brokenat = -1;
     Block(Line l) : Node(l, NKind) {}
 NODE_END
+
+struct MatchExpr;
 
 NODE(IfExpr)
     BCE_WALK
@@ -1352,15 +1697,65 @@ NODE(IfExpr)
     // in one of their own (IfExpr::CgAny), and the optimizer counts no C
     // block for the then-block (Optimizer::Around).
     bool flat = false;
+    // A check the parser lowered from a `requires` (1) or `ensures` (2) clause (z3prove.h).
+    int8_t contract = 0;
+    bool nobc = false;            // BCE proved `contract == 1` (`requires`) redundant in release codegen.
+    MatchExpr *lowered = nullptr; // Lowered `if e is Pat(v)` match (Phase 27C P3.3).
     IfExpr(Line l, Node *_cond, Block *_thenb, Node *_elseb)
         : Node(l, NKind), cond(_cond), thenb(_thenb), elseb(_elseb) {}
+NODE_END
+
+enum TryKind {
+    TRY_PROP,      // e?
+    TRY_COALESCE,  // e ?? dflt
+    TRY_MAP,       // e ? X (variant / expr / exit code / exit(y) / abort(msg))
+    TRY_BLOCK,     // e ? { err => expr }
+    TRY_RETURN,    // e ? return [vals...]
+    TRY_BREAK,     // e ? break
+    TRY_CONTINUE,  // e ? continue
+};
+
+NODE(TryExpr)                   // `e?`, `e ?? dflt`, `e ? X`, `e ? { e => ... }`, `e ? return/break/continue`
+    BCE_WALK
+    Node *expr;
+    Node *dflt = nullptr;
+    TryKind kind = TRY_PROP;
+    string_view ns;             // Namespace at parse site (for default<T> / ensures).
+    Block *lowered = nullptr;   // Filled by typecheck: Block implementing the try/coalesce.
+    TryExpr(Line l, Node *_expr, Node *_dflt = nullptr, TryKind _kind = TRY_PROP)
+        : Node(l, NKind), expr(_expr), dflt(_dflt), kind(_kind) {}
+NODE_END
+
+NODE(StructUpdate)              // `T { f: v, ..base }` or `.{ f: v, ..base }`
+    BCE_WALK
+    TypeExpr *type;
+    vector<FieldInit> inits;
+    Node *base;
+    string_view ns;
+    Block *lowered = nullptr;   // Filled by typecheck: Block implementing the update.
+    StructUpdate(Line l, TypeExpr *_type, Node *_base)
+        : Node(l, NKind), type(_type), base(_base) {}
+NODE_END
+
+NODE(IsExpr)                    // `expr is Pat` (Phase 27C P3.3)
+    BCE_WALK
+    Node *expr;
+    Pattern pat;
+    string_view ns;
+    MatchExpr *lowered = nullptr;
+    IsExpr(Line l, Node *_expr, Pattern _pat, string_view _ns)
+        : Node(l, NKind), expr(_expr), pat(std::move(_pat)), ns(_ns) {}
 NODE_END
 
 NODE(MatchExpr)
     BCE_WALK
     BCE_MARK
     Node *scrutinee;
+    vector<Node *> extra_scrutinees; // Stage 32D: multi-scrutinee `match a, b, ...`
     vector<MatchArm> arms;
+    Node *lowered = nullptr;         // Stage 32D: lowered AST for rich/nested/multi-scrutinee/bits/extract match
+    string_view expansion_name;      // Stage 32D: `#match_expansion` target (`match #name(x) { ... }`)
+    vector<Node *> expansion_args;
     MatchExpr(Line l, Node *_scrutinee) : Node(l, NKind), scrutinee(_scrutinee) {}
 NODE_END
 
@@ -1368,6 +1763,7 @@ NODE(EarlyBlock)                // "block { }": breakable early-out construct.
     BCE_WALK
     Block *body;
     vector<Break *> breaks;     // Filled by typecheck: the breaks giving it a value.
+    bool pm_block = false;      // Stage 32D: internal pattern-match lowering block (user `break` skips past).
     EarlyBlock(Line l, Block *_body) : Node(l, NKind), body(_body) {}
 NODE_END
 
@@ -1455,10 +1851,14 @@ NODE(ForLoop)
     int stripk = 0;
     vector<Binary *> lanemods;
     bool sumred = false;
+    FnSpec *monoid_fn = nullptr;     // Stage 35A: Z3-proved @monoid / @associative 4x CPU ILP loop
+    bool monoid_rhs_first = false;   // true if acc = combine(term, acc)
+    bool monoid_debug_trap = false;  // true if combiner can trap under GS_DEBUG (signed ovf/shift)
     BCE_MARK
     bool byref;                 // for &x in ...
     string_view var;
     string_view idxvar;         // Optional second binding; empty if absent.
+    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring pattern (`for Point { x, y } in pts`).
     // The integer types written for a range's or count's binder and for an
     // array's index binder (`for i: i32 in a..b`, `for x, i: u8 in arr`).
     TypeExpr *vartype = nullptr, *idxtype = nullptr;
@@ -1510,21 +1910,44 @@ NODE(ConstFor)
     ConstFor(Line l) : Node(l, NKind) {}
 NODE_END
 
-// A compile-time query, valid in the condition of a `const if` or a
-// `const assert` only (const_for.md §11.3): `has_default<A>` of a fields<T>
-// accessor binding, `same<T1, T2>` of two types, or `holds_linear<T>` of one.
-enum QueryKind { Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR };
+// A compile-time query (`const if`, `const assert`, and value queries like `sizeof<T>`).
+enum QueryKind {
+    Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR, Q_HOLDS_NOTE,
+    Q_HAS_NOTE, Q_NOTE_ARG,
+    Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF, Q_TYPENAME,
+    Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY,
+    Q_EFFECTS_HAS, Q_EFFECTS_MASK, Q_EFFECTS_SUBSET
+};
 
 NODE(ConstQuery)
     QueryKind query;
-    string_view name;               // has_default: the accessor binding, as written.
-    vector<TypeExpr *> types;       // same: the two types. holds_linear: the one.
+    string_view name;               // has_default / has_note / note_arg / offsetof / effects: target name.
+    string arg;                     // has_note / note_arg / effects: note or effect name literal.
+    string_view fn_ns;              // effects<ns::f>(): namespace of target function.
+    vector<TypeExpr *> types;       // Type operands.
     // Filled by cloning under an expansion, as a Dot's accessor is: the
     // field the binding stands for, in its owning struct or variant type.
     TypeExpr *owner = nullptr;
     string_view field;
+    // Resolved literal when used as a value expression (`sizeof<T>`, `note_arg<...>`, etc.).
+    Node *resolved = nullptr;
+    // Stage 36B: resolved function/specialization/closure target for deferred `effects<F>()` queries.
+    bool explicit_ns = false;
+    SFunction *resolved_sf = nullptr;
+    FnSpec *resolved_spec = nullptr;
+    const Node *resolved_fv_body = nullptr;
     ConstQuery(Line l, QueryKind _query, string_view _name)
         : Node(l, NKind), query(_query), name(_name) {}
+NODE_END
+
+NODE(StrInterp)                 // `"text ${expr} text"`: lazy interpolation value
+    BCE_WALK
+    vector<string> segs;        // segs.size() == holes.size() + 1
+    vector<Node *> holes;
+    string_view ns;
+    Node *lowered = nullptr;    // Filled by typecheck: str(...) or __GsStrInterpN { ... } or Block.
+    StrInterp(Line l, vector<string> _segs, vector<Node *> _holes, string_view _ns)
+        : Node(l, NKind), segs(std::move(_segs)), holes(std::move(_holes)), ns(_ns) {}
 NODE_END
 
 // One branch of a `const if`: its condition, null for the final else, and
@@ -1572,6 +1995,7 @@ NODE_END
 NODE(Break)
     BCE_WALK
     Node *val;
+    bool pm_exit = false;       // Stage 32D: exits enclosing synthetic `EarlyBlock::pm_block`.
     Break(Line l, Node *_val) : Node(l, NKind), val(_val) {}
 NODE_END
 
@@ -1658,7 +2082,11 @@ NODE(VarDecl)
     bool inline_arg = false;    // Synthesized call argument: caller-scope storage.
     string_view ns;             // A global's namespace ("" = global; docs/design/namespaces.md).
     string_view doc;            // The comment lines above it (Lexer::doc).
+    LazyVec<Note> notes;
     vector<string_view> names;  // let a, b = f();
+    RPat *pat = nullptr;        // Stage 32D: irrefutable destructuring (`let Point { x, y } = p`).
+    vector<Node *> lowered_stmts; // Stage 32D: lowered destructuring VarDecls (checked/emitted in-scope).
+    bool synthetic_header = false; // Stage 32D: synthesized from for/fn/closure header (skipped by Dump).
     // The results of `a, b = f();`, which the assignments after it in its
     // block take (Parser::ParseMultiAssign).
     bool results = false;
@@ -1678,6 +2106,9 @@ NODE(Assign)
     TType op;                   // T_ASSIGN, T_PLUSEQ, ...
     Node *lval, *rhs;
     bool pointee = false;       // Typecheck: lval is a reference and this writes its pointee.
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     VarDef *coroold = nullptr;  // The old value a compound assignment keeps across a yield.
     Assign(Line l, TType _op, Node *_lval, Node *_rhs) : Node(l, NKind), op(_op), lval(_lval), rhs(_rhs) {}
 NODE_END
@@ -1687,6 +2118,9 @@ NODE(IncDec)
     BCE_MARK
     TType op;                   // T_INC / T_DEC.
     Node *lval;
+    // Filled by the Z3 prover (z3prove.h) for a signed `+`, `-` or `*`: no operands the path allows
+    // overflow, so a debug build drops the overflow check (a release build has none).
+    bool nochk = false;
     IncDec(Line l, TType _op, Node *_lval) : Node(l, NKind), op(_op), lval(_lval) {}
 NODE_END
 
@@ -1719,10 +2153,16 @@ struct SFunction {
     Line line;
     Line end;                   // One past the declaration's last byte (its `}` or `;`).
     string_view doc;            // The comment lines above it (Lexer::doc).
+    vector<Note> notes;
     vector<GenericParam> generics;
     vector<Param> params;
     vector<TypeExpr *> rets;    // Empty + !has_rets = inferred/none.
     bool has_rets = false;
+    // `requires P` / `ensures Q` after the signature (docs/design/contracts_smt_comptime.md):
+    // the clauses as written. The parser also lowers them into the body as checks.
+    vector<Node *> requires_, ensures_;
+    vector<string_view> requires_src, ensures_src;  // their source text, for the checks' messages
+    vector<Node *> olds;        // each `old(e)` in an ensures: e, snapshotted at entry as `__old<k>`
     bool isrec = false;         // Declared with `recursive`.
     bool isinline = false;      // Declared with `inline`: inlined whatever its size (§7.13).
     bool issimd = false;        // Declared with `simd`: one version per instruction set (§7.12).
@@ -1735,6 +2175,12 @@ struct SFunction {
     // Declared with `checkfree`, or nested in such a function: a bounds
     // check left in any copy of the body is an error (bce.h).
     bool checkfree = false;
+    bool shadow_tested = false; // Stage 34C: marked by `@verify::shadow` (`shadow_tested`, never `proved`)
+    string shadow_ref;
+    // Declared with `pure`: purity.h rejects the program if the body writes outside its own
+    // locals, reads a mutable global, does I/O or calls what is not pure. On an extern fn it is
+    // the declaration's word (a C function with no effect and no reference parameter).
+    bool ispure = false;
     // Declared with `trusted`: where an obligation begins or ends without a
     // check (docs/design/ownership.md). Its `linear` parameters need no
     // consumer, a plain value meets a `linear` destination in it, and it may
@@ -1750,6 +2196,9 @@ struct SFunction {
     // takes the frame by reference and the resume value, and whose body
     // this function's is.
     bool iscoro = false;
+    bool body_borrowed = false;    // Phase 29B: spec #1 borrowed parsed `body` directly without Clone().
+    bool single_ref_safe = false;  // Phase 29B: at most 1 non-const-for reference in AST (cannot re-specialize).
+    bool is_top = false;            // Synthesized `__top()` from root-file top-level statements.
     TypeExpr *yieldtype = nullptr;
     TypeExpr *resumetype = nullptr;
     SStruct *frame = nullptr;
@@ -1763,10 +2212,6 @@ struct SFunction {
     // `frame#` and, where the coroutine has a resume type, `resumed#`.
     SFunction *coro = nullptr;
     bool isextern = false;      // A C function behind a Goose signature (§7.10); no body.
-    // An extern declared `pure`: the declarer's word that the C function
-    // has no effect but its result (§7.10), which lets a par for body
-    // call it (§11.3).
-    bool ispure = false;
     bool isexport = false;      // A Goose function exposed through a C ABI wrapper.
     string cname;               // Its C symbol (the Goose name unless spelled out).
     // The shared library an extern block binds it from by that symbol as
@@ -1794,6 +2239,7 @@ struct SFunction {
     // against (TypeCheck::ResolveCall).
     bool brokensig = false;
     vector<FnSpec *> specs;     // Specializations (typecheck), owned by Ast.
+    vector<ConstAssert *> const_requires; // Signature-level `const requires cond, "msg"`.
 
     // Checked once per distinct argument types (§7.7): a function with type
     // parameters or an untyped parameter.
@@ -1812,6 +2258,12 @@ struct SStruct {
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
     bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
+    bool issoa = false;    // `soa struct`: arrays of it store each field as a column (docs/design/soa_structs.md).
+    bool issealed = false; // `sealed struct`: constructed and mutated only in its declaring file or `trusted fn`.
+    bool rawviewed = false; // True when any `trusted fn` has created a `__raw_slice` view tied to this struct.
+    bool istuple = false;  // Newtype/positional struct `struct Kr(i64)` (Phase 27C P3.2).
+    bool isanon = false;   // Anonymous structural record `struct { ... }` / `.{ ... }` (Phase 27C P1).
+    vector<Note> notes;
     // The frame of a `coro fn` (SFunction::frame): the coroutine. Its last
     // field, `coro#`, holds the coroutine's own state, of a type each
     // instance of the frame has for itself (CoroInst::state).
@@ -1821,6 +2273,8 @@ struct SStruct {
     CoroInst *stateof = nullptr;
     vector<GenericParam> generics;
     vector<Field> fields;
+    vector<ConstAssert *> const_requires; // Signature-level `const requires cond, "msg"`.
+    vector<Node *> invariants;            // `sealed struct ... invariant P` (Phase 29A).
     vector<StructInst *> insts;  // Instantiations (typecheck), owned by Ast.
     // The declaration lost a field to a parse error (Parser::ParseMembers):
     // its fields are those parsed before the error, and a name it lacks is
@@ -1838,6 +2292,7 @@ struct SVariant {
     string_view name;
     Line line;                  // Of the name.
     string_view doc;            // As SFunction::doc.
+    vector<Note> notes;         // Stage 38B: variant-level `#note`/`@note` annotations.
     vector<Field> fields;
     bool has_payload = false;   // Distinguishes "Point" from "Point {}".
 };
@@ -1849,6 +2304,7 @@ struct SEnum {
     Line line;
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
+    vector<Note> notes;
     vector<GenericParam> generics;
     vector<SVariant> variants;  // Stable once parsing completes; pointed at by TY_VARIANT.
     vector<EnumInst *> insts;   // Instantiations (typecheck), owned by Ast.
@@ -1894,6 +2350,7 @@ struct SAlias {
     Line line;
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
+    vector<Note> notes;
     TypeExpr *type = nullptr;
 };
 
@@ -1968,6 +2425,7 @@ struct VarDef {
     string_view name;
     TypeExpr *type = nullptr;   // Concrete (post-substitution) declared type.
     Line line;
+    vector<Note> notes;
     bool isvar = false;         // Reassignable (§4.4).
     bool isreduce = false;      // `reduce var` (§11.3).
     // A by-value `for` or `match` binding: a copy of the element, which a
@@ -2113,6 +2571,8 @@ struct VarDef {
     // `lin.empty` says which of the fields the code here has seen emptied.
     bool linearborrow = false;
     bool captured = false;         // Accessed from a nested fn / function value.
+    bool assigned_after = false;   // Assigned after declaration (deferred-init `let`).
+    bool addrtaken = false;        // Address taken (`&x` or bound by ref); cannot pass by value as fv.
     // A local of a coroutine that lives across a yield (R3): the field of
     // the frame's state it is kept in, which is where codegen has it live;
     // or one of the coroutine's parameters, which is the frame's field of
@@ -2212,6 +2672,8 @@ struct StructInst {
     // waits for the frames' layouts, which their bodies' checks give
     // (TypeCheck::IsFlat, FinishFrames).
     bool hasframe = false;
+    VarDef *inv_self = nullptr;     // Implicit `self: const S&` bound for `invariants` (Phase 29A).
+    vector<Node *> invariants;      // Typechecked `sealed struct invariant` expressions per inst.
 };
 
 // The frame tag (CoroInst::state's first field) identifies a new frame, a
@@ -2350,6 +2812,7 @@ template<typename F> void NamedArraysIn(TypeExpr *t, set<TypeExpr *> &seen, F f)
 // its depth stands, and the provenance bits.
 struct RootArg {
     int cls = 0;
+    int colidx = -1;             // Stage 36C: SoA column index (>=0) when exact non-byteview column slice.
     int ownerparam = -1;
     int ownerfield = -1;
     bool writable = true;
@@ -2441,8 +2904,8 @@ struct RootArg {
     // whose classes differ only here still passes the arrays they describe.
     int depthkey = 0;
     bool operator==(const RootArg &o) const {
-        return cls == o.cls && ownerparam == o.ownerparam && ownerfield == o.ownerfield &&
-               writable == o.writable && reusable == o.reusable &&
+        return cls == o.cls && colidx == o.colidx && ownerparam == o.ownerparam &&
+               ownerfield == o.ownerfield && writable == o.writable && reusable == o.reusable &&
                growshrink == o.growshrink && gsvia == o.gsvia && slotread == o.slotread &&
                byteview == o.byteview && pool == o.pool && heldexact == o.heldexact &&
                unknown == o.unknown;
@@ -2745,6 +3208,9 @@ struct FnSpec {
     vector<pair<string_view, FnValBind>> fnvals;  // Generic name -> bound function value.
     vector<pair<string_view, TypeExpr *>> bindings;  // Generic name -> concrete type.
     Block *body = nullptr;         // Cloned, annotated copy of sf->body.
+    vector<Node *> ext_requires;   // Typechecked requires clauses of an extern fn.
+    vector<Node *> ext_ensures;    // Typechecked ensures clauses of an extern fn.
+    VarDef *ext_result = nullptr;  // Synthetic `result` VarDef for ext_ensures.
     vector<VarDef *> params;
     vector<TypeExpr *> rets;       // TY_VOID-free: empty = no return values.
     bool retsknown = false;
@@ -2901,6 +3367,49 @@ inline string_view GlobalLeaf(string_view name) {
     return name.substr(0, 2) == "::" ? name.substr(2) : name;
 }
 
+// Canonical TypeExpr* intern keys & FlatHash overloads (Phase 27A.1).
+struct TypeQualKey {
+    uintptr_t payload = 0;
+    TypeIndex *ix = nullptr;
+    SAlias *aliasuse = nullptr;
+    uint32_t kind_quals = 0; // ((kind + 1) << 2) | (cq << 1) | lq; 0 = empty slot.
+    bool operator==(const TypeQualKey &o) const {
+        return payload == o.payload && ix == o.ix && aliasuse == o.aliasuse &&
+               kind_quals == o.kind_quals;
+    }
+    bool operator!=(const TypeQualKey &o) const { return !(*this == o); }
+};
+struct TypeRefKey {
+    TypeExpr *sub = nullptr;
+    uint8_t opt = 0;
+    bool operator==(const TypeRefKey &o) const { return sub == o.sub && opt == o.opt; }
+    bool operator!=(const TypeRefKey &o) const { return !(*this == o); }
+};
+struct TypeArrKey {
+    TypeExpr *sub = nullptr;
+    int64_t size = -1;
+    uint8_t akind = 0;
+    bool operator==(const TypeArrKey &o) const {
+        return sub == o.sub && size == o.size && akind == o.akind;
+    }
+    bool operator!=(const TypeArrKey &o) const { return !(*this == o); }
+};
+inline uint64_t FlatHash(const TypeQualKey &k) {
+    uint64_t h = (uint64_t)k.payload * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)k.kind_quals * 0xBF58476D1CE4E5B9ull;
+    h ^= (uint64_t)(uintptr_t)k.ix * 0x94D049BB133111EBull;
+    h ^= (uint64_t)(uintptr_t)k.aliasuse * 0xC2B2AE3D27D4EB4Full;
+    return h ^ (h >> 31);
+}
+inline uint64_t FlatHash(const TypeRefKey &k) {
+    return FlatHash(k.sub) ^ ((uint64_t)k.opt * 0xBF58476D1CE4E5B9ull);
+}
+inline uint64_t FlatHash(const TypeArrKey &k) {
+    uint64_t h = FlatHash(k.sub) ^ ((uint64_t)k.size * 0x94D049BB133111EBull)
+               ^ ((uint64_t)k.akind * 0xBF58476D1CE4E5B9ull);
+    return h ^ (h >> 31);
+}
+
 // ---------------------------------------------------------------------------
 // Ast: owner of everything produced by parsing.
 
@@ -2957,7 +3466,89 @@ struct Ast {
     FieldInit CloneFieldInit(const FieldInit &fi);
     // Source buffers stay alive here; all string_views point into them. The
     // contents are heap-boxed so vector growth never moves an SSO buffer.
-    vector<pair<string, unique_ptr<string>>> sources;   // (filename, contents).
+    // A deque, so that a file spliced in while another is parsed does not move
+    // the name the parser of that one holds.
+    deque<pair<string, shared_ptr<const string>>> sources;   // (filename, contents).
+    deque<RPat> rpats;                                 // Stage 32D: arena for recursive `RPat` nodes.
+    RPat *NewRPat(Line l, RPatKind k) {
+        rpats.emplace_back();
+        auto &r = rpats.back();
+        r.line = l;
+        r.kind = k;
+        return &r;
+    }
+    RPat *CloneRPat(const RPat *p);
+
+    // `#insert #run` (docs/design/contracts_smt_comptime.md 2): the driver sets
+    // `comptime` to run a request and give back the text the run emitted, which the
+    // parser splices in as a file of its own. Unset, as in the formatter and the
+    // language server, the directive is read and skipped.
+    struct ComptimeRequest {
+        string file;       // The including file's path.
+        string origin;     // The file of the program it came from, where relative paths start:
+                           // `file`, or for a text a #run emitted, the file that #run is in.
+        Line line;         // Of the `#insert`.
+        string imports;    // The `import` lines the file has above the directive.
+        string call;       // The expression after `#run`, as written.
+        int nth = 0;       // This is the nth directive of the file, from 1.
+        // `#run f(args)` as a value rather than `#insert #run`: the hook gives back the value's
+        // bytes, and `type` is the type it had, as the program that made it spells it.
+        bool value = false;
+        bool auto_pure = false; // Automatic `const X = pure_fn(...)` baking (silently falls back if impure/unbakeable).
+        bool internal = false;  // Internal compiler comptime run (skip comptime-generated/ dump & header).
+        string type;
+        vector<pair<string, string>> files;   // `#import_file`s above it: (name, path as written).
+        vector<string> dirs;                  // `#import_dir`s above it: directory paths as written.
+        vector<Note> notes;                   // Attached `#comptime(...)` / `#budget(...)` notes on `#check #run`.
+    };
+    struct BatchBakeItem {
+        ComptimeRequest rq;
+        string bytes;
+        bool ok = false;
+    };
+    // `name` is how the text's file is called in diagnostics; the hook may change it.
+    function<string(ComptimeRequest &, string &name)> comptime;
+    bool comptime_stale_ok = false;          // True in LSP editor mode when stale `#insert` fallback is active.
+    // Batched single-JIT execution for multiple `#run` value directives in one file.
+    function<void(vector<BatchBakeItem> &)> comptime_batch;
+    vector<ComptimeRequest> check_requests;  // Stage 2 `#check #run` directives (run post-Purity).
+    struct DeferredInsert {
+        ComptimeRequest rq;
+        int pkg = 0;
+        string_view filens;
+        unordered_map<string_view, string_view> nsaliases;
+        int phase = 0; // 0 = produce, 1 = assemble (2-phase Stage 1.5 ordering)
+    };
+    vector<DeferredInsert> whole_program_inserts; // Stage 1.5 `#insert(whole_program[, produce|assemble]) #run`
+    struct ComptimeTcbEntry {
+        string kind; // "insert" | "run" | "check"
+        string call;
+        string file;
+        int line = 0;
+        bool native = false;
+        bool pure = false;
+        bool cached = false;
+        vector<string> reads;
+    };
+    vector<ComptimeTcbEntry> comptime_tcb;
+    unordered_map<int, int> snippet_origin; // Synthetic Stage-3 snippet fileidx -> originating macro fileidx
+    int wrap_uid = 0;                       // Monotonic ID for `InstrumentFnBody` (prevents double-WRAP_FN collisions)
+    vector<ConstAssert *> top_const_asserts; // File-scope `#assert cond [, "msg"];` checks.
+    // A `#run` value's bytes, in `shaders` under "bake", a newline and its number (B_BAKED), and the
+    // type of the value the program of a `#run` gave (B_CT_BAKE), which the driver reads.
+    int nbakes = 0;
+    TypeExpr *baketype = nullptr;
+    vector<TypeExpr *> baketypes;
+    // Set for the program a `#run` runs: every loop and function entry counts ticks
+    // (GS_CT_TICK); when ctsteps > 0, aborts deterministically after ctsteps ticks.
+    bool cttick = false;
+    int64_t ctsteps = 0;
+    int64_t ctstackdepth = 4096; // Call-depth infinite-recursion guard (0 = unlimited).
+    map<int, Line> runsites;   // A spliced file's index in `sources` -> its `#insert`.
+    // A spliced file's `//#line N "file"` directives: from generated line `gen` on, the
+    // text is line `line` of `file`, until the next.
+    struct LineMapEntry { int gen; int line; string file; };
+    map<int, vector<LineMapEntry>> linemaps;
 
     // Where a warning, or an error the compile went on past, goes: stderr,
     // as its text, or the sink the driver sets to collect it as data
@@ -2979,6 +3570,9 @@ struct Ast {
     // Set by the language server: the checker gives each generic function
     // nothing instantiated an exemplar check (TypeCheck::CheckExemplars).
     bool exemplars = false;
+    bool keep_parsed_bodies = false; // Phase 29B: preserve parsed bodies when ResetTypeCheckState or resident dev needs them.
+    // --contracts-prop (propgen.h): a failed contract check calls __contract_fail, not abort.
+    bool propmode = false;
 
     // Every `import` as a file wrote it, with the file it resolved to: what
     // a go to definition on the import line opens.
@@ -2999,17 +3593,88 @@ struct Ast {
         return name;
     }
 
+    // Reads the `//#line N "file"` lines of a spliced file: the line after one is line N of
+    // `file`. Anything else after `//#line ` is not a directive and is left a comment.
+    void ReadLineMap(int fileidx) {
+        string_view text = *sources[fileidx].second;
+        auto n = 0;
+        for (size_t pos = 0; pos < text.size(); n++) {
+            auto eol = text.find('\n', pos);
+            if (eol == string_view::npos) eol = text.size();
+            auto ln = text.substr(pos, eol - pos);
+            pos = eol + 1;
+            auto at = ln.find_first_not_of(" \t");
+            if (at == string_view::npos || ln.substr(at, 8) != "//#line ") continue;
+            auto rest = ln.substr(at + 8);
+            auto digits = rest.find_first_not_of("0123456789");
+            if (digits == 0 || digits == string_view::npos || digits > 9) continue;
+            auto q = rest.find('"', digits);
+            auto close = q == string_view::npos ? q : rest.find('"', q + 1);
+            if (close == string_view::npos || rest.substr(digits, q - digits).find_first_not_of(" \t") != string_view::npos)
+                continue;
+            linemaps[fileidx].push_back({ n + 2, atoi(string(rest.substr(0, digits)).c_str()),
+                                          string(rest.substr(q + 1, close - q - 1)) });
+        }
+    }
+
+    // Where line `line` of file `fileidx` is, as a person reads it: the file and line
+    // a `//#line N "file"` in the text a `#run` emitted gives it (ParseProgram), else the
+    // file's own.
+    pair<string_view, int> PlaceOf(int fileidx, int line) const {
+        if (auto m = linemaps.find(fileidx); m != linemaps.end()) {
+            auto best = m->second.end();
+            for (auto e = m->second.begin(); e != m->second.end() && e->gen <= line; ++e) best = e;
+            if (best != m->second.end() && !best->file.empty()) return { best->file, best->line + line - best->gen };
+        }
+        return { sources[fileidx].first, line };
+    }
+
+    int OriginFileOf(int fileidx) const {
+        auto it = snippet_origin.find(fileidx);
+        return it != snippet_origin.end() ? it->second : fileidx;
+    }
+
+    // The text of a diagnostic in text a `#run` emitted: its place as `//#line` maps it, and
+    // the full chain of `#run` expansion sites. Done once.
+    string RunSiteFix(const Diagnostic &d, string text) const {
+        auto site = runsites.find(d.where.fileidx);
+        if (site == runsites.end() || text.find("\n  in the text emitted by the #run at ") != string::npos)
+            return text;
+        auto &gen = sources[d.where.fileidx].first;
+        auto [file, line] = PlaceOf(d.where.fileidx, d.where.line);
+        string note;
+        int cur = d.where.fileidx;
+        for (size_t hops = 0; hops < sources.size(); hops++) {
+            auto it = runsites.find(cur);
+            if (it == runsites.end()) break;
+            auto next = it->second.fileidx;
+            if (next < 0 || next >= (int)sources.size()) break;
+            Append(note, "\n  in the text emitted by the #run at ", sources[next].first, ":", it->second.line);
+            if (hops == 0 && file != string_view(gen)) {
+                auto head = cat(gen, ":", d.where.line, ":");
+                if (text.compare(0, head.size(), head) == 0) text.replace(0, head.size(), cat(file, ":", line, ":"));
+                Append(note, " (line ", d.where.line, " of ", gen, ")");
+            }
+            if (next == cur) break;
+            cur = next;
+        }
+        return text + note;
+    }
+
     // The text the terminal shows for d (RenderDiagnostic), with the source
     // line it is on and a caret under its range.
     string DiagnosticText(const Diagnostic &d) const {
         auto known = d.where.fileidx >= 0 && d.where.fileidx < (int)sources.size();
-        return RenderDiagnostic(d, known ? sources[d.where.fileidx].first : string(),
-                                known ? string_view(*sources[d.where.fileidx].second)
-                                      : string_view());
+        return RunSiteFix(d, RenderDiagnostic(d, known ? sources[d.where.fileidx].first : string(),
+                                              known ? string_view(*sources[d.where.fileidx].second)
+                                                    : string_view()));
     }
+
+    void Classify(Diagnostic &d) const;
 
     void Warn(Diagnostic d) {
         d.warning = true;
+        Classify(d);
         d.text = DiagnosticText(d);
         Emit(d);
     }
@@ -3018,7 +3683,9 @@ struct Ast {
     // as text or through the sink, and kept in `errors`.
     void Report(Diagnostic d) {
         d.warning = false;
+        Classify(d);
         if (d.text.empty()) d.text = DiagnosticText(d);
+        else d.text = RunSiteFix(d, d.text);
         errors.push_back(d);
         Emit(d);
     }
@@ -3055,6 +3722,37 @@ struct Ast {
         return !p.cachekey.empty() || p.builtin >= 0;
     }
 
+    // Parallel per-file parsing keeps sub-ASTs alive here so their arenas and interned
+    // strings outlive main Ast destructors (destroyed after ~Ast() body finishes).
+    vector<unique_ptr<Ast>> parsed_subs;
+
+    // 64 KiB slab bump arena for Ast nodes, TypeExprs, and TypeDetails.
+    // Declared before ownership vectors so ~Ast() runs destructors before slabs free.
+    struct BumpArena {
+        vector<uint8_t *> slabs;
+        uint8_t *cur = nullptr;
+        uint8_t *end = nullptr;
+        BumpArena() = default;
+        BumpArena(const BumpArena &) = delete;
+        BumpArena &operator=(const BumpArena &) = delete;
+        ~BumpArena() {
+            for (auto *m : slabs) ::operator delete(m);
+        }
+        void *Alloc(size_t sz, size_t align) {
+            uintptr_t p = ((uintptr_t)cur + (align - 1)) & ~(uintptr_t)(align - 1);
+            if (!cur || p + sz > (uintptr_t)end) {
+                size_t cap = max<size_t>(65536, sz + align);
+                auto *m = (uint8_t *)::operator new(cap);
+                slabs.push_back(m);
+                cur = m;
+                end = m + cap;
+                p = ((uintptr_t)cur + (align - 1)) & ~(uintptr_t)(align - 1);
+            }
+            cur = (uint8_t *)(p + sz);
+            return (void *)p;
+        }
+    } arena;
+
     vector<Node *> allnodes;
     vector<TypeExpr *> alltypes;
     vector<TypeDetail *> typedetails;
@@ -3084,6 +3782,25 @@ struct Ast {
 
     vector<Node *> topdecls;                        // In source/import order.
     vector<VarDecl *> globals;                      // Initialization order.
+    unordered_set<string_view> top_locals;          // Names of root-file top-level `let`/`var` locals.
+    bool has_platform = false;                      // Root file declared `#platform ...;` (defers `fn main`).
+    struct PlatformSpec {
+        string name;            // e.g. "script", "test", "build", "web"
+        string import_path;     // e.g. "platform/script"
+        string params_src;      // e.g. "script::Params { }"
+        string imports_src;     // imports visible at `#platform` (for deferred `entry`/`check`)
+        Line line;
+        bool active = false;
+    };
+    PlatformSpec platform;
+    string platform_mode;                           // "", "test", "sim" (selects entry / entry_test / entry_sim)
+    function<bool(string_view, string_view)> platform_has_hook; // (platform_name, hook_name) -> exists
+    vector<Note> standalone_notes;                  // Top-level `@!expr` module notes (Phase 27C P2).
+    vector<EvalNote> eval_notes;                    // Stage-0 evaluated typed/structural notes.
+    vector<EvalNoteField> eval_note_fields;         // Flattened fields of evaluated struct notes.
+    string eval_notes_sig;                          // Memo signature for EvaluateComptimeNotes.
+    string root_imports_src;                        // Root-file `import ...;` lines for Stage-0 note eval.
+    function<void(Ast &)> eval_notes_fn;            // Stage-0 batch note evaluator hook.
 
     // What bounds-check elimination proves of the 64-bit integer values a
     // `simd for` body computes, for its lowering to lanes (codegen_spmd.h):
@@ -3110,6 +3827,143 @@ struct Ast {
     // output collision checks, including the shader compiler's #includes.
     unique_ptr<set<string>> embeddedinputs;
 
+    // CP-162 (GI-12): `#import_file "path" as name;` declarations materialized as immutable
+    // runtime `.rodata` `const u8[:]` globals before resolution (zero `#insert #run` boilerplate).
+    struct ImportFileDecl {
+        Line line;
+        string name;
+        string path;
+        string filens;
+    };
+    vector<ImportFileDecl> import_files;
+
+    // Phase 28B/28C: verified GPU kernel emission requests, Z3-proved @monoid
+    // combiners, and `--verdict` GPU proof summary.
+    struct GpuEmitReq {
+        enum Kind { PTX, GLSL, SPIRV, WGSL, REDUCE_PTX, BUNDLE } kind = PTX;
+        FnSpec *spec = nullptr;
+        string key;         // Pointer-stable key in `shaders`.
+        int block_x = 256, block_y = 1, block_z = 1;
+        int64_t smem_max = 32768;
+        bool fast_math = false;
+        bool is_reduce = false;
+        Line call_line;
+    };
+    struct GpuVerdictItem {
+        int file = 0, line = 0, col = 0;
+        string rule, level, msg;
+    };
+    vector<GpuEmitReq> gpu_reqs;
+    map<FnSpec *, pair<int64_t, bool>> proved_monoids;  // (identity, z3_proved_commutative)
+    set<FnSpec *> gpu_pure_elem;  // Track 37C-GPU: pure elementwise kernels (no barrier/warp/SMEM/atomics)
+    set<FnSpec *> proved_assoc;                         // Z3-proved @associative (non-monoid or monoid)
+    int gpu_kernels_total = 0, gpu_kernels_proved = 0, gpu_kernels_failed = 0;
+    bool gpu_verified = false;
+    vector<GpuVerdictItem> gpu_verdict_items;
+    map<int, map<int, string>> spec_badges;  // fileidx -> line -> inline `@spec` LSP inlay badge
+    unordered_map<const SFunction *, string> pre_opt_fn_hashes;  // Pre-Opt semantic hashes for CAS badges
+    // Stage 36B: deferred `#requires`/`#assert`/`const assert` containing `effects<F>()`,
+    // evaluated post-Purity (non-Abort bits) and post-BCE+Z3 (Abort bit).
+    struct DeferredEffectAssert {
+        ConstAssert *ca = nullptr;
+        FnSpec *caller_spec = nullptr;
+        bool has_abort = false;
+    };
+    vector<DeferredEffectAssert> deferred_effect_asserts;
+
+    void SnapshotPreOptFnHashes(bool force = false);
+    void SaveSpecBadges() const;
+
+    static bool IsGpuKernel(const SFunction *sf) {
+        if (!sf) return false;
+        for (auto &n : sf->notes)
+            if (n.name == "gpu_kernel" || n.name == "gpu::kernel" ||
+                (n.ns == "gpu" && n.name == "kernel"))
+                return true;
+        return false;
+    }
+
+    static bool IsGpuAtomic(const SFunction *sf) {
+        if (!sf || sf->ns != "gpu") return false;
+        return sf->name == "atomic_cas_u64" || sf->name == "atomic_cas_u32" ||
+               sf->name == "atomic_add_u32" || sf->name == "atomic_or_u32" ||
+               sf->name == "atomic_load_u64" || sf->name == "atomic_load_u32" ||
+               sf->name == "warp_alloc_u32";
+    }
+
+    static bool IsGpuUnitEnum(const TypeExpr *t) {
+        if (!t || t->kind != TY_ENUM || !t->enu || !t->enu->en || t->enu->varmode ||
+            t->enu->en->variants.empty()) return false;
+        for (auto &v : t->enu->en->variants)
+            if (v.has_payload || !v.fields.empty()) return false;
+        return true;
+    }
+
+    static int GpuUnitEnumBytes(const TypeExpr *t) {
+        return (t && t->kind == TY_ENUM && t->enu && t->enu->en &&
+                t->enu->en->variants.size() > 256) ? 2 : 1;
+    }
+
+    static bool IsSharedTileType(const TypeExpr *t, TypeExpr **elem_out = nullptr, int64_t *n_out = nullptr) {
+        if (!t || t->kind != TY_STRUCT || !t->struc || !t->struc->st ||
+            t->struc->st->name != "SharedTile" || t->struc->st->ns != "gpu" || !t->struc->inst)
+            return false;
+        auto si = t->struc->inst;
+        if (si->ftypes.size() != 1 || !si->ftypes[0] || si->ftypes[0]->kind != TY_ARRAY ||
+            !si->ftypes[0]->arr || si->ftypes[0]->arr->akind != A_FIXED || si->ftypes[0]->arr->size < 0)
+            return false;
+        if (elem_out) *elem_out = si->ftypes[0]->arr->sub;
+        if (n_out) *n_out = si->ftypes[0]->arr->size;
+        return true;
+    }
+
+    void GpuKernelConfig(const SFunction *sf, int &bx, int &by, int &bz,
+                         int64_t &smem_max, bool &fast_math) const {
+        bx = 256; by = 1; bz = 1; smem_max = 32768; fast_math = false;
+        if (!sf) return;
+        // First check Stage-0 evaluated Phase 27C typed note fields (`@gpu::kernel(.{ ... })`).
+        for (auto &en : eval_notes) {
+            if (en.owner != sf->qname) continue;
+            if (en.type_name.find("KernelCfg") == string::npos &&
+                en.name.find("kernel") == string::npos)
+                continue;
+            for (int64_t i = 0; i < en.field_len; i++) {
+                int64_t idx = en.field_off + i;
+                if (idx < 0 || idx >= (int64_t)eval_note_fields.size()) break;
+                auto &f = eval_note_fields[idx];
+                if (f.name == "block_x") bx = (int)f.ival;
+                else if (f.name == "block_y") by = (int)f.ival;
+                else if (f.name == "block_z") bz = (int)f.ival;
+                else if (f.name == "smem_max") smem_max = f.ival;
+                else if (f.name == "fast_math") fast_math = f.ival != 0;
+            }
+            return;
+        }
+        // Fallback: parse positional integer args on `@gpu::kernel(256)` / `@gpu_kernel(16, 16)`.
+        for (auto &n : sf->notes) {
+            if (n.name != "gpu_kernel" && n.name != "gpu::kernel" &&
+                !(n.ns == "gpu" && n.name == "kernel"))
+                continue;
+            if (n.args.empty()) break;
+            vector<int> vals;
+            const char *p = n.args.c_str();
+            while (*p) {
+                while (*p && (*p == ' ' || *p == '\t' || *p == '(' || *p == ')' || *p == ',')) p++;
+                if (!*p) break;
+                if (*p == '-' || *p == '+' || isdigit((unsigned char)*p)) {
+                    char *end = nullptr;
+                    long v = strtol(p, &end, 10);
+                    if (end > p) { vals.push_back((int)v); p = end; continue; }
+                }
+                while (*p && *p != ',' && *p != ')') p++;
+            }
+            if (vals.size() >= 1) bx = vals[0];
+            if (vals.size() >= 2) by = vals[1];
+            if (vals.size() >= 3) bz = vals[2];
+            break;
+        }
+    }
+
     // Every checked tree that runs outside a function body: the global
     // initializers. `f` gets the slot, so a pass that rewrites trees can
     // put its result back.
@@ -3122,11 +3976,169 @@ struct Ast {
     map<string_view, Namespace> namespaces;
     deque<string> interned;
 
+    // Canonical TypeExpr* intern tables (Phase 27A.1).
+    flat_map<TypeQualKey, TypeExpr *> qual_intern;
+    flat_map<TypeExpr *, TypeExpr *> slice_intern;
+    flat_map<TypeRefKey, TypeExpr *> ref_intern;
+    flat_map<TypeArrKey, TypeExpr *> arr_intern;
+    // Canonical anonymous structural records keyed by exact ordered `(name:type;...)` (Phase 27C P1).
+    unordered_map<string, SStruct *> anon_structs;
+    size_t next_anon_id = 0;
+
+    static void AppendCanonicalTypeKey(string &key, const TypeExpr *t) {
+        if (!t) { key += "?"; return; }
+        if (t->lq) key += "L!";
+        if (t->cq) key += "C!";
+        switch (t->kind) {
+            case TY_VOID: key += "V"; break;
+            case TY_BOOL: key += "B"; break;
+            case TY_INT:
+                Append(key, "I", (int)t->intstorage);
+                if (t->ix) Append(key, "@", t->ix->upto ? "u" : "i", t->ix->ns, "::", t->ix->name, "#", (uintptr_t)t->ix->arr);
+                break;
+            case TY_FLT: Append(key, "F", (int)t->fltstorage); break;
+            case TY_SLICE: key += "S("; AppendCanonicalTypeKey(key, t->sub); key += ")"; break;
+            case TY_REF:
+                Append(key, "R", t->ref->optional ? "?" : "", t->ref->lenstorage, "@", t->ref->poolns, "::", t->ref->poolname, "#", (uintptr_t)t->ref->pool, "(");
+                AppendCanonicalTypeKey(key, t->ref->sub);
+                key += ")";
+                break;
+            case TY_ARRAY:
+                Append(key, "A", (int)t->arr->akind, ":");
+                if (t->arr->size >= 0) Append(key, t->arr->size);
+                else if (auto il = Is<IntLit>(t->arr->sizeexpr)) Append(key, il->val);
+                else if (t->arr->sizeexpr) { key += "#"; t->arr->sizeexpr->Dump(key, 0); }
+                else key += "-1";
+                Append(key, ":", (int)t->arr->lenstorage, "(");
+                AppendCanonicalTypeKey(key, t->arr->sub);
+                key += ")";
+                break;
+            case TY_STRUCT:
+                if (t->struc->st->isanon) {
+                    key += "{";
+                    for (size_t i = 0; i < t->struc->st->fields.size(); i++) {
+                        if (i) key += ";";
+                        Append(key, t->struc->st->fields[i].name, ":");
+                        AppendCanonicalTypeKey(key, t->struc->st->fields[i].type);
+                    }
+                    key += "}";
+                } else {
+                    Append(key, "ST#", (uintptr_t)t->struc->st, "<");
+                    for (size_t i = 0; i < t->struc->args.size(); i++) {
+                        if (i) key += ",";
+                        AppendCanonicalTypeKey(key, t->struc->args[i]);
+                    }
+                    key += ">";
+                }
+                break;
+            case TY_ENUM:
+                Append(key, "EN#", (uintptr_t)t->enu->en, t->enu->varmode ? ".." : "", "<");
+                for (size_t i = 0; i < t->enu->args.size(); i++) {
+                    if (i) key += ",";
+                    AppendCanonicalTypeKey(key, t->enu->args[i]);
+                }
+                key += ">";
+                break;
+            case TY_VARIANT:
+                key += "VA("; AppendCanonicalTypeKey(key, t->var->adt); Append(key, ".", t->var->name, ")");
+                break;
+            case TY_FN:
+                Append(key, "FN", t->fn->has_sig ? "1(" : "0(");
+                for (size_t i = 0; i < t->fn->args.size(); i++) { if (i) key += ","; AppendCanonicalTypeKey(key, t->fn->args[i]); }
+                key += "->";
+                for (size_t i = 0; i < t->fn->rets.size(); i++) { if (i) key += ","; AppendCanonicalTypeKey(key, t->fn->rets[i]); }
+                key += ")";
+                break;
+            case TY_GENERIC:
+                if (t->named->opaque) Append(key, "OG#", (uintptr_t)t->named);
+                else Append(key, "G:", t->named->name, t->named->varmode ? ".." : "");
+                break;
+            default:
+                t->Dump(key);
+                break;
+        }
+    }
+
+    SStruct *InternAnonStruct(const vector<pair<string_view, TypeExpr *>> &fields, Line line) {
+        string key;
+        for (size_t i = 0; i < fields.size(); i++) {
+            if (i) key += ';';
+            key += fields[i].first;
+            key += ':';
+            AppendCanonicalTypeKey(key, fields[i].second);
+        }
+        if (auto it = anon_structs.find(key); it != anon_structs.end()) return it->second;
+        auto st = new SStruct();
+        st->isanon = true;
+        st->name = Intern(cat("__anon_", next_anon_id++));
+        st->qname = st->name;
+        st->line = line;
+        for (auto &[fn, ft] : fields) {
+            Field f;
+            f.name = fn;
+            f.type = ft;
+            f.line = line;
+            st->fields.push_back(std::move(f));
+        }
+        structs.push_back(st);
+        anon_structs[key] = st;
+        return st;
+    }
+
+    static TypeQualKey QualKeyOf(const TypeExpr *t, bool cq, bool lq) {
+        uintptr_t p = 0;
+        switch (t->kind) {
+            case TY_INT: p = (uintptr_t)t->intstorage; break;
+            case TY_FLT: p = (uintptr_t)t->fltstorage; break;
+            case TY_BOOL: case TY_VOID: p = 0; break;
+            case TY_UNRESOLVED: case TY_GENERIC: p = (uintptr_t)t->named; break;
+            case TY_SLICE: p = (uintptr_t)t->sub; break;
+            case TY_STRUCT: p = (uintptr_t)t->struc; break;
+            case TY_ENUM: p = (uintptr_t)t->enu; break;
+            case TY_FN: p = (uintptr_t)t->fn; break;
+            case TY_ARRAY: p = (uintptr_t)t->arr; break;
+            case TY_REF: p = (uintptr_t)t->ref; break;
+            case TY_VARIANT: p = (uintptr_t)t->var; break;
+            case TY_CONSTVAL: p = (uintptr_t)t->cval; break;
+            case TY_CONSTARG: p = (uintptr_t)(uint64_t)t->constarg; break;
+        }
+        return { p, t->ix, t->aliasuse,
+                 (((uint32_t)t->kind + 1u) << 2) | ((uint32_t)cq << 1) | (uint32_t)lq };
+    }
+    static constexpr size_t kBaseQuals = (IS_VARINT + 1) + (FS_F64 + 1) + 2;
+    static bool CanInternQual(const TypeExpr *t) {
+        // Unresolved types are rewritten in place by ResolveTypeNames; pending empty arrays
+        // (`var a = []`) mutate arr->sub in CompletePending; never intern either.
+        if (t->kind == TY_UNRESOLVED) return false;
+        if (t->kind == TY_ARRAY && t->arr && t->arr->sub && t->arr->sub->kind == TY_VOID) return false;
+        return true;
+    }
+
     // Shared instances of the primitive types.
     TypeExpr *inttypes[IS_VARINT + 1];
     TypeExpr *flttypes[FS_F64 + 1];
     TypeExpr *booltype;
     TypeExpr *voidtype;
+
+    void RegisterBaseQuals() {
+        for (int s = IS_I8; s <= IS_VARINT; s++)
+            qual_intern[QualKeyOf(inttypes[s], false, false)] = inttypes[s];
+        for (int s = FS_F32; s <= FS_F64; s++)
+            qual_intern[QualKeyOf(flttypes[s], false, false)] = flttypes[s];
+        qual_intern[QualKeyOf(booltype, false, false)] = booltype;
+        qual_intern[QualKeyOf(voidtype, false, false)] = voidtype;
+    }
+
+    struct ParallelSubTag {};
+    Ast(ParallelSubTag, const Ast &parent) {
+        target = parent.target;
+        propmode = parent.propmode;
+        for (int s = IS_I8; s <= IS_VARINT; s++) inttypes[s] = parent.inttypes[s];
+        for (int s = FS_F32; s <= FS_F64; s++) flttypes[s] = parent.flttypes[s];
+        booltype = parent.booltype;
+        voidtype = parent.voidtype;
+        RegisterBaseQuals();
+    }
 
     Ast() {
         for (int s = IS_I8; s <= IS_VARINT; s++) {
@@ -3139,12 +4151,13 @@ struct Ast {
         }
         booltype = NewType(TY_BOOL, Line {});
         voidtype = NewType(TY_VOID, Line {});
+        RegisterBaseQuals();
     }
 
     ~Ast() {
-        for (auto n : allnodes) delete n;
-        for (auto t : alltypes) delete t;
-        for (auto d : typedetails) delete d;
+        static_assert(std::is_trivially_destructible_v<TypeExpr>, "TypeExpr must stay POD for arena");
+        for (auto n : allnodes) n->~Node();
+        for (auto d : typedetails) d->~TypeDetail();
         for (auto f : functions) delete f;
         for (auto s : structs) delete s;
         for (auto s : unknowntypes) delete s;
@@ -3161,7 +4174,7 @@ struct Ast {
     }
 
     TypeExpr *NewType(TypeKind kind, Line line) {
-        auto t = new TypeExpr(kind, line);
+        auto t = new (arena.Alloc(sizeof(TypeExpr), alignof(TypeExpr))) TypeExpr(kind, line);
         alltypes.push_back(t);
         return t;
     }
@@ -3184,11 +4197,19 @@ struct Ast {
     // leaves the namespace too; the other declarations register at their
     // end, which a dropped one never reached. The nodes stay owned here.
     void DropSince(const DeclMark &m) {
-        for (auto i = m.types; i < alltypes.size(); i++) delete alltypes[i];
+        bool dropped_types = m.types < alltypes.size();
         alltypes.resize(m.types);
         for (auto i = m.functions; i < functions.size(); i++) delete functions[i];
         functions.resize(m.functions);
-        for (auto i = m.structs; i < structs.size(); i++) delete structs[i];
+        unordered_set<SStruct *> dropped_anon;
+        for (auto i = m.structs; i < structs.size(); i++) {
+            if (structs[i]->isanon) dropped_anon.insert(structs[i]);
+            delete structs[i];
+        }
+        if (!dropped_anon.empty()) {
+            for (auto it = anon_structs.begin(); it != anon_structs.end(); )
+                it = dropped_anon.count(it->second) ? anon_structs.erase(it) : next(it);
+        }
         structs.resize(m.structs);
         for (auto i = m.enums; i < enums.size(); i++) delete enums[i];
         enums.resize(m.enums);
@@ -3202,16 +4223,43 @@ struct Ast {
         }
         globals.resize(m.globals);
         topdecls.resize(m.topdecls);
+        if (dropped_types && (slice_intern.size() || ref_intern.size() || arr_intern.size() ||
+                              qual_intern.size() > kBaseQuals)) {
+            qual_intern.clear();
+            slice_intern.clear();
+            ref_intern.clear();
+            arr_intern.clear();
+            RegisterBaseQuals();
+        }
     }
 
-    // The same type with its contents read-only (§9.5): a fresh node, since
-    // a primitive type's node is shared.
-    TypeExpr *ConstOf(TypeExpr *t) {
-        if (t->cq) return t;
+    // Canonical qualified copy of t with (cq, lq). Interned so repeated qualifier
+    // flips yield the exact same TypeExpr* pointer (O(1) TypeEq/TEq fast path).
+    TypeExpr *WithQuals(TypeExpr *t, bool cq, bool lq) {
+        if (t->cq == cq && t->lq == lq) return t;
+        if (!CanInternQual(t)) {
+            auto n = NewType(t->kind, t->line);
+            *n = *t;
+            n->cq = cq;
+            n->lq = lq;
+            return n;
+        }
+        auto k = QualKeyOf(t, cq, lq);
+        if (auto p = qual_intern.find(k)) return *p;
+        // Also remember the source t so flipping back hits the same canonical pointer.
+        auto k0 = QualKeyOf(t, t->cq, t->lq);
+        if (!qual_intern.find(k0)) qual_intern[k0] = t;
         auto n = NewType(t->kind, t->line);
         *n = *t;
-        n->cq = true;
+        n->cq = cq;
+        n->lq = lq;
+        qual_intern[k] = n;
         return n;
+    }
+
+    // The same type with its contents read-only (§9.5).
+    TypeExpr *ConstOf(TypeExpr *t) {
+        return t->cq ? t : WithQuals(t, true, t->lq);
     }
 
     // The same type without its linear qualifiers: what a load of a const value
@@ -3221,31 +4269,20 @@ struct Ast {
     // qualifiers, which are about its own pointee.
     TypeExpr *PlainOf(TypeExpr *t) {
         if ((!t->cq && !t->lq) || t->kind == TY_REF || t->kind == TY_SLICE) return t;
-        auto n = NewType(t->kind, t->line);
-        *n = *t;
-        n->cq = n->lq = false;
-        return n;
+        return WithQuals(t, false, false);
     }
 
     // The same type carrying an obligation (`linear T`), and the same type
     // without one: what a borrow of a `linear` value reads it as.
     TypeExpr *LinearOf(TypeExpr *t) {
-        if (t->lq) return t;
-        auto n = NewType(t->kind, t->line);
-        *n = *t;
-        n->lq = true;
-        return n;
+        return t->lq ? t : WithQuals(t, t->cq, true);
     }
     TypeExpr *BorrowedOf(TypeExpr *t) {
-        if (!t->lq) return t;
-        auto n = NewType(t->kind, t->line);
-        *n = *t;
-        n->lq = false;
-        return n;
+        return !t->lq ? t : WithQuals(t, t->cq, false);
     }
 
     template<typename T> T *NewDetail() {
-        auto d = new T();
+        auto d = new (arena.Alloc(sizeof(T), alignof(T))) T();
         typedetails.push_back(d);
         return d;
     }
@@ -3266,17 +4303,33 @@ struct Ast {
         return t;
     }
 
-    // The type constructors every pass builds types with. Each gives a
-    // fresh node at `line`: a type's identity is structural
-    // (TypeCheck::TypeEq), and the line is the construction's own.
+    // Canonical type constructors: intern composite shapes so identical types
+    // share one TypeExpr* pointer. Callers must never mutate returned nodes.
     TypeExpr *SliceOf(TypeExpr *elem, Line line) {
+        if (elem) {
+            if (auto p = slice_intern.find(elem)) return *p;
+        }
         auto t = NewType(TY_SLICE, line);
         t->sub = elem;
+        if (elem) {
+            slice_intern[elem] = t;
+            qual_intern[QualKeyOf(t, false, false)] = t;
+        }
         return t;
     }
-    // A plain or optional reference; a relative one sets its width and
-    // pool on the detail afterwards.
+    // A plain or optional reference.
     TypeExpr *RefTo(TypeExpr *sub, Line line, bool optional = false) {
+        if (sub) {
+            TypeRefKey k { sub, (uint8_t)optional };
+            if (auto p = ref_intern.find(k)) return *p;
+            auto t = NewType(TY_REF, line);
+            t->ref = NewDetail<TypeRef>();
+            t->ref->sub = sub;
+            t->ref->optional = optional;
+            ref_intern[k] = t;
+            qual_intern[QualKeyOf(t, false, false)] = t;
+            return t;
+        }
         auto t = NewType(TY_REF, line);
         t->ref = NewDetail<TypeRef>();
         t->ref->sub = sub;
@@ -3285,8 +4338,20 @@ struct Ast {
     }
     // An array of `kind` over `elem`; `size` is a fixed array's length or
     // a limited one's capacity where the maker knows it (-1: not yet, or
-    // none, for `[..]`).
+    // none, for `[..]`). Pending arrays (`elem->kind == TY_VOID`) stay fresh.
     TypeExpr *ArrayOf(TypeExpr *elem, ArrayKind kind, Line line, int64_t size = -1) {
+        if (elem && elem->kind != TY_VOID) {
+            TypeArrKey k { elem, size, (uint8_t)kind };
+            if (auto p = arr_intern.find(k)) return *p;
+            auto t = NewType(TY_ARRAY, line);
+            t->arr = NewDetail<TypeArray>();
+            t->arr->sub = elem;
+            t->arr->akind = kind;
+            t->arr->size = size;
+            arr_intern[k] = t;
+            qual_intern[QualKeyOf(t, false, false)] = t;
+            return t;
+        }
         auto t = NewType(TY_ARRAY, line);
         t->arr = NewDetail<TypeArray>();
         t->arr->sub = elem;
@@ -3330,7 +4395,7 @@ struct Ast {
     }
 
     template<typename T, typename... Args> T *New(Args &&...args) {
-        auto n = new T(std::forward<Args>(args)...);
+        auto n = new (arena.Alloc(sizeof(T), alignof(T))) T(std::forward<Args>(args)...);
         allnodes.push_back(n);
         return n;
     }
@@ -3468,6 +4533,41 @@ struct Ast {
         for (auto &[name, n] : namespaces)
             if (n.functionmap.count("main")) return true;
         return false;
+    }
+
+    // Target & host platform configuration for `TARGET_*`, `HOST_*`, `BUILD_DEBUG`, and `--target`.
+    struct TargetConfig {
+        string os =
+            #ifdef _WIN32
+                "windows"
+            #elif defined(__APPLE__)
+                "macos"
+            #else
+                "linux"
+            #endif
+            ;
+        string arch =
+            #if defined(__aarch64__) || defined(_M_ARM64)
+                "aarch64"
+            #else
+                "x86_64"
+            #endif
+            ;
+        int ptr_bits = (int)(sizeof(void *) * 8);
+        string host_os = os;
+        string host_arch = arch;
+        bool debug = false;
+        bool release = false;
+        string mode = "run"; // BUILD_MODE: "run" | "build" | "test" | "sim" | "check"
+    } target;
+
+    TypeExpr *NewConstValType(Node *val, TypeExpr *valtype, Line l) {
+        auto t = NewType(TY_CONSTVAL, l);
+        auto d = NewDetail<TypeConstVal>();
+        d->val = val;
+        d->valtype = valtype;
+        t->cval = d;
+        return t;
     }
 
     void Dump(string &s) const;  // In dump.h.

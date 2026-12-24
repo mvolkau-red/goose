@@ -1,0 +1,34 @@
+# Gfork (Goose Fork) — Documentation Index for AI Agents & Tools
+
+> Gfork tracks upstream `aardappel/goose` (`master`) on branch `fork`.
+> Zero new reserved keywords; strict 4-sigil split (`#` comptime/codegen, `@` formal verification ONLY, `$` templates/strings, `const` immutability).
+
+## Start Here (90% Everyday Reference)
+- [docs/agents.md](agents.md): Concise guide to writing Goose/Gfork from Rust/Go/Zig priors, ownership/root-struct rules, 90/10 CLI cheat sheet, and common pitfalls.
+- [docs/gfork_syntax_and_dx.md](gfork_syntax_and_dx.md): Exact Gfork-vs-Goose syntax delta (`0` new keywords, 4-sigil split), 95/5 One-Way canonical rules, and live DX Gap Matrix.
+- [docs/gfork_cli_flags.md](gfork_cli_flags.md): Authoritative CLI verbs, build profiles (`--fast`, `--profile checked`, `--release`), `--verdict`, `--audit --format=json`, `--comptime-trace`, TLA+ tools, and `GOOSE_*` env vars.
+- [docs/gfork_cli_suite.md](gfork_cli_suite.md): Standalone pure-Goose agent CLI & memory suite (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk`) with verified OWASP-ASI06 agent memory/MCP/UDS daemon and token-bounded search/schema/streaming flags.
+- [docs/gfork_comptime.md](gfork_comptime.md): Strict `#`/`@`/`$`/`const` sigils, 21 `QueryKind` ops (`effects<F>()`), `#run`/`#insert #run`/`#check #run`, `#comptime(native)`, `#budget(...)`, 22 flat SoA reflection tables (incl. `DT_CLAIM`), `#extract`/`#bits`/`#match_expansion`, and `#html`/`#template`.
+- [docs/gfork_pattern_matching.md](gfork_pattern_matching.md): Unified recursive `RPat` pattern matching, O(1) `StrPat` prefix-trie + `gs_pm_le64`, multi-scrutinee `match`, 6-site irrefutable destructuring, multi-arg Case Functions, `#extract`, `#bits`, and `#match_expansion`.
+- [docs/benchmarks.md](benchmarks.md): Master Gfork performance ledger through Phase 51 (`f5503d0e`) across HTTP/Fourneau, compiler/CAS, Storage/KV/Columns, GPU/BFS v2, SIMD/Codecs/FastLanes, CLI/Memory suite, TLA+/Endive/QD-Hunt, Polyglot/OPFS, & F1 Fusion.
+- [docs/gfork_verification_and_formal.md](gfork_verification_and_formal.md): `linear`/`sealed struct invariant`, Z3 SMT/k-induction/Spacer/`QF_LRA`, `--verdict=full`, `.note.gfork.cert`, native `@spec`, `gfork-tla-v1.0` (`tools/tla/` + `packages/gfork_tla/` + `Endive`/`QD-Hunt`), VOPR 2.0, `elle`/`linearize`, `SimPosixFs`, CROWN, & verified GPU compute.
+- [docs/gfork_tla_adoption_guide.md](gfork_tla_adoption_guide.md): `gfork-tla-v1.0` adoption, 24 `goose tla` verbs, `init`/`review`/`dap`/`studio`/`lsp`/`gen-tests`/`infer-types`, & live by-tier TLA+ capability matrix.
+- [docs/gfork_gpu.md](gfork_gpu.md): Zero-SDK CUDA PTX 6.0 / Vulkan SPIR-V 1.3 / WGSL `#gpu::kernel`, `gpu_abi_layout`, `dp4a_s32`, GPU BFS v2 (`Quotient32BTable`/`GpuTreeDb2L`), & `gpu_hybrid`.
+- [docs/gfork_polyglot_interop.md](gfork_polyglot_interop.md): Hosted `--shared --flat-c-abi`, `goose bindgen` (6 SDKs + Arrow C Data), `AF_UNIX`, Browser `OpfsBlockDev`, & Polyglot Formal Oracle (`formal_oracle.goose`).
+- [docs/gfork_mechanical_sympathy.md](gfork_mechanical_sympathy.md): Microarchitecture, SPMD `simd for`, `vsimd`, `metal_probe` v2, `sympathy` `W1..W10`, `VirtualRing`, `FastLanes`, & Potato utilization floors.
+
+## Core Language & Architecture
+- [docs/reference.md](reference.md): Upstream + Gfork language & builtin reference.
+- [docs/goose_spec.md](goose_spec.md): Formal Goose language specification.
+- [docs/fork_changes.md](fork_changes.md): Chronological summary of all Gfork additions through Phase 51 (`f5503d0e`).
+- [HANDOVER.md](../HANDOVER.md): Current machine paths, verified benchmark baselines, and roadmap status.
+
+## Design Blueprints, Recipes & Benchmarks
+- [docs/gfork_capability_matrix.md](gfork_capability_matrix.md): Live 12/12 Production Domain Core, 10-Rival TLA+ Matrix (§1.5) & 7/7 2% Bridge Matrix.
+- [docs/recipes/mechanical_sympathy_verification.md](recipes/mechanical_sympathy_verification.md) & [docs/recipes/verified_program_superopt.md](recipes/verified_program_superopt.md): Mechanical sympathy 4-stage silicon funnel & verified superoptimization / 4-Law RSI recipes.
+- [docs/design/future_plan_phases52_plus.md](design/future_plan_phases52_plus.md) & [docs/design/correction_plan.md](design/correction_plan.md): Single active forward roadmap (`52A` Robustness-First TLA+ Fortress+`PAC` → `52B` Storage → `53A–53C` → `54+`) & living correction plan (archived completed roadmaps: [Phases 37–45](design/future_plan_phases37_plus.md), [Phases 46–51](design/future_plan_phases46_plus.md)).
+- [docs/design/research_beyond_spock_native_specs_and_unbounded_comptime.md](design/research_beyond_spock_native_specs_and_unbounded_comptime.md): Native `@spec`, `#`/`@`/`$` sigils, unbounded comptime & GPU Exact BFS design.
+- [docs/design/research_mk_lang_synergies.md](design/research_mk_lang_synergies.md): 90/10 CLI pruning & agent-DX audit.
+- [docs/design/research_gforkdb_verified_storage_and_jepsen_at_home.md](design/research_gforkdb_verified_storage_and_jepsen_at_home.md): VOPR, Jepsen-at-Home, `GforkCore`/`KV`/`Records`/`Columns`.
+- [bench/fourneau/README.md](../bench/fourneau/README.md): HTTP/1.1 + H2 + Conduit dragrace benchmarks.
+- [bench/gpu/README.md](../bench/gpu/README.md): Live GTX 1050 Ti verified GPU compute & 94.9 Mstates/s Exact BFS benchmarks.

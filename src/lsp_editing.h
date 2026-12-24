@@ -307,7 +307,7 @@ inline set<string> NamesLike(const Located &loc, const UnknownName &u, size_t of
                     for (auto &v : en->variants) add(v.name);
             break;
         case UnknownName::TYPE:
-            for (auto st : ast.structs) if (!st->unknown) add(st->qname);
+            for (auto st : ast.structs) if (!st->unknown && !st->isanon) add(st->qname);
             for (auto en : ast.enums) add(en->qname);
             for (auto al : ast.aliases) add(al->qname);
             for (auto p : { "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool" }) add(p);
@@ -326,7 +326,7 @@ inline set<string> NamesLike(const Located &loc, const UnknownName &u, size_t of
         case UnknownName::MEMBER:
             // Any function (a call through UFCS) or builtin, member or not.
             for (auto sf : ast.functions) add(sf->qname);
-            for (auto &b : builtindefs) add(b.name);
+            for (auto &b : builtindefs) if (!(b.flags & BF_INTERNAL)) add(b.name);
             break;
         default: {
             // A value or a function: the names in scope where it is, as
@@ -406,19 +406,25 @@ inline DeclarationEdit EditOfFix(const Analysis &an, const Diagnostic::Fix &fix)
     auto decl = file.At(at.start);
     auto vd = decl ? Is<VarDecl>(decl->node) : nullptr;
     if (!vd || vd->isvar || vd->isconst || vd->names.empty()) return {};
-    auto start = file.text.OffsetOf(vd->line.line, vd->line.col);
-    auto end = an.OffsetOfView(at.fileidx, vd->names[0]);
-    if (start < 0 || end < start) return {};
-    // The declaration may start with reusable[] and comments can contain "let".
-    string_view text = file.text.text;
-    for (auto i = (size_t)start; i + 3 <= (size_t)end;) {
-        if (text.substr(i, 3) == "let") {
-            at.start = i;
-            return { at, 3, "var", "Change `let` to `var`" };
+    auto off = an.OffsetOfView(at.fileidx, vd->names[0]);
+    if (off < 0) return {};
+    // Only blanks and comments lie between the `let` and the first name.
+    // Scan lexically from the declaration's line up to `off` so identifiers starting
+    // with "let" (e.g. `let letter = 1;`) or comments containing "let" are never matched.
+    int64_t line_off = vd->line.line > 0 ? file.text.OffsetOf(vd->line.line, 1) : 0;
+    size_t scan_start = (line_off >= 0 && line_off <= off) ? (size_t)line_off : 0;
+    size_t let_pos = string_view::npos;
+    try {
+        string slice(file.text.text.data() + scan_start, (size_t)off - scan_start);
+        Lexer lx("", slice);
+        while (lx.tok != T_EOF) {
+            if (lx.tok == T_LET) let_pos = scan_start + (size_t)(lx.attr.data() - slice.c_str());
+            lx.Next();
         }
-        i = max(i + 1, SkipCommentOrLiteral(text, i));
-    }
-    return {};
+    } catch (CompileError &) {}
+    if (let_pos == string_view::npos) return {};
+    at.start = let_pos;
+    return { at, 3, "var", "Change `let` to `var`" };
 }
 
 // One text edit, as the protocol has it.
@@ -536,6 +542,7 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
     // Whether a diagnostic asked about is a redundant `&`: the action fixing
     // all of them is offered next to its own fix, not next to others'.
     auto redundant = false;
+    (void)redundant;
     if (wants("quickfix") && diags && diags->kind == Json::ARRAY) {
         for (auto &d : diags->arr) {
             auto message = JsonStr(d.Get("message"));
@@ -549,6 +556,106 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
                     redundant = true;
                 }
                 continue;
+            }
+            // `CP-144` (Agda/Idris 2 `C-c C-c` case-split): G0020 missing match arm(s) quick-fix.
+            {
+                auto code = JsonStr(d.Get("code"));
+                const string_view pfx_var = "match does not cover variant ";
+                const string_view pfx_wild = "match requires a _ arm";
+                bool is_var = message.find(pfx_var) != string_view::npos;
+                bool is_wild = message.find(pfx_wild) != string_view::npos;
+                if (code == "G0020" || is_var || is_wild) {
+                    // Locate the closing `}` of the `match ... { ... }` starting at/near `start`.
+                    size_t brace_open = text.find('{', start);
+                    if (brace_open != string_view::npos) {
+                        int depth = 0;
+                        bool in_str = false, in_chr = false, in_lc = false, in_bc = false;
+                        size_t close_pos = string_view::npos;
+                        for (size_t k = brace_open; k < text.size(); k++) {
+                            char ch = text[k];
+                            char nx = (k + 1 < text.size()) ? text[k + 1] : 0;
+                            if (in_lc) { if (ch == '\n') in_lc = false; continue; }
+                            if (in_bc) { if (ch == '*' && nx == '/') { in_bc = false; k++; } continue; }
+                            if (in_str) {
+                                if (ch == '\\' && k + 1 < text.size()) k++;
+                                else if (ch == '"') in_str = false;
+                                continue;
+                            }
+                            if (in_chr) {
+                                if (ch == '\\' && k + 1 < text.size()) k++;
+                                else if (ch == '\'') in_chr = false;
+                                continue;
+                            }
+                            if (ch == '/' && nx == '/') { in_lc = true; k++; continue; }
+                            if (ch == '/' && nx == '*') { in_bc = true; k++; continue; }
+                            if (ch == '"') { in_str = true; continue; }
+                            if (ch == '\'') { in_chr = true; continue; }
+                            if (ch == '{') depth++;
+                            else if (ch == '}') {
+                                if (--depth == 0) { close_pos = k; break; }
+                            }
+                        }
+                        if (close_pos != string_view::npos) {
+                            // Compute indentation of the match line.
+                            size_t ls = start;
+                            while (ls > 0 && text[ls - 1] != '\n') ls--;
+                            string ind_s;
+                            for (size_t k = ls; k < text.size() && (text[k] == ' ' || text[k] == '\t'); k++)
+                                ind_s.push_back(text[k]);
+                            string arm_text;
+                            if (is_var) {
+                                vector<string> missing_arms;
+                                set<string> seen_arms;
+                                auto extract_pat = [&](string_view msg) {
+                                    auto p = msg.find(pfx_var);
+                                    if (p == string_view::npos) return;
+                                    auto vn = msg.substr(p + pfx_var.size());
+                                    auto sp = vn.find_first_of(" \r\n,;:");
+                                    if (sp != string_view::npos) vn = vn.substr(0, sp);
+                                    auto dot = vn.rfind('.');
+                                    string pat = dot != string_view::npos ? string(vn.substr(dot)) : cat(".", vn);
+                                    if (!pat.empty() && seen_arms.insert(pat).second) missing_arms.push_back(std::move(pat));
+                                };
+                                extract_pat(message);
+                                for (auto &ad : an.diags) {
+                                    if (ad.where.fileidx != loc.fi->fileidx) continue;
+                                    auto aoff = t.OffsetOf(ad.where.line, max(ad.where.col, 1));
+                                    if (aoff >= 0 && (size_t)aoff == start) extract_pat(ad.message);
+                                }
+                                for (auto &pat : missing_arms)
+                                    Append(arm_text, ind_s, "    ", pat, " => todo(),\n");
+                                arm_text += ind_s;
+                            } else {
+                                arm_text = cat(ind_s, "    _ => todo(),\n", ind_s);
+                            }
+                            // Check whether we need a leading newline before the inserted arm.
+                            size_t ins = close_pos;
+                            while (ins > brace_open + 1 && (text[ins - 1] == ' ' || text[ins - 1] == '\t')) ins--;
+                            string prefix = (ins > brace_open + 1 && text[ins - 1] != '\n') ? "\n" : "";
+                            action("Add missing match arm(s)", "quickfix", &d, true,
+                                   { { ins, close_pos, cat(prefix, arm_text) } });
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Expose proven `Diagnostic::fixes` (G0001..G0004, G0026) from `diagnostics.h` as LSP quickfixes.
+            bool offered_diag_fix = false;
+            for (auto &ad : an.diags) {
+                if (ad.where.fileidx != loc.fi->fileidx || ad.fixes.empty()) continue;
+                auto aoff = t.OffsetOf(ad.where.line, max(ad.where.col, 1));
+                if (aoff < 0 || (size_t)aoff != start) continue;
+                if (message.substr(0, ad.message.size()) != ad.message) continue;
+                for (auto &fx : ad.fixes) {
+                    if (fx.kind != "proven" || fx.where.fileidx != loc.fi->fileidx) continue;
+                    auto fs = t.OffsetOf(fx.where.line, max(fx.where.col, 1));
+                    auto fe = t.OffsetOf(fx.where.endline > 0 ? fx.where.endline : fx.where.line,
+                                         max(fx.where.endcol > 0 ? fx.where.endcol : fx.where.col, 1));
+                    if (fs < 0 || fe < fs) continue;
+                    string title = ad.code.empty() ? fx.description : cat("[", ad.code, "] ", fx.description);
+                    action(title, "quickfix", &d, !offered_diag_fix, { { (size_t)fs, (size_t)fe, fx.replacement } });
+                    offered_diag_fix = true;
+                }
             }
             declarationfix(d, message, start);
             auto u = UnknownNameIn(message);
@@ -568,17 +675,37 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
         }
     }
     auto asked = only && only->kind == Json::ARRAY;
-    if (wants("source.fixAll.goose") && (asked || redundant)) {
-        vector<tuple<size_t, size_t, string>> edits;
-        set<size_t> seen;
+    if (wants("source.fixAll.goose")) {
+        vector<tuple<size_t, size_t, string>> raw_edits;
         for (auto &d : an.diags) {
-            if (!d.warning || d.where.fileidx != loc.fi->fileidx || !IsRedundantRef(d.message)) continue;
-            auto off = t.OffsetOf(d.where.line, max(d.where.col, 1));
-            if (off < 0) continue;
-            auto amp = RedundantAmpersandAt(text, (size_t)off);
-            if (amp != string_view::npos && seen.insert(amp).second) edits.push_back({ amp, amp + 1, "" });
+            if (d.where.fileidx != loc.fi->fileidx) continue;
+            if (d.warning && IsRedundantRef(d.message)) {
+                auto off = t.OffsetOf(d.where.line, max(d.where.col, 1));
+                if (off < 0) continue;
+                auto amp = RedundantAmpersandAt(text, (size_t)off);
+                if (amp != string_view::npos) raw_edits.push_back({ amp, amp + 1, "" });
+                continue;
+            }
+            for (auto &fx : d.fixes) {
+                if (fx.kind != "proven" || fx.where.fileidx != loc.fi->fileidx) continue;
+                auto fs = t.OffsetOf(fx.where.line, max(fx.where.col, 1));
+                auto fe = t.OffsetOf(fx.where.endline > 0 ? fx.where.endline : fx.where.line,
+                                     max(fx.where.endcol > 0 ? fx.where.endcol : fx.where.col, 1));
+                if (fs >= 0 && fe >= fs) raw_edits.push_back({ (size_t)fs, (size_t)fe, fx.replacement });
+            }
         }
-        if (edits.size() > (asked ? 0u : 1u)) action("Remove every redundant `&`", "source.fixAll.goose", nullptr, false, edits);
+        sort(raw_edits.begin(), raw_edits.end(), [](const auto &a, const auto &b) {
+            if (get<0>(a) != get<0>(b)) return get<0>(a) < get<0>(b);
+            return get<1>(a) < get<1>(b);
+        });
+        vector<tuple<size_t, size_t, string>> edits;
+        size_t prev_end = 0;
+        for (auto &ed : raw_edits) {
+            if (!edits.empty() && get<0>(ed) < prev_end) continue;
+            prev_end = get<1>(ed);
+            edits.push_back(std::move(ed));
+        }
+        if (edits.size() > (asked ? 0u : 1u)) action("Apply all proven Goose fixes", "source.fixAll.goose", nullptr, false, edits);
     }
     j.EndArray();
     return true;

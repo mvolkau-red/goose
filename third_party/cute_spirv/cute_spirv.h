@@ -643,6 +643,7 @@ enum
 	GLSLstd450FMix          = 46,
 	GLSLstd450Step          = 48,
 	GLSLstd450SmoothStep    = 49,
+	GLSLstd450Fma           = 50,
 	GLSLstd450Length        = 66,
 	GLSLstd450Distance      = 67,
 	GLSLstd450Cross         = 68,
@@ -675,6 +676,7 @@ enum
 	CSpvDecorationArrayStride   = 6,
 	CSpvDecorationMatrixStride  = 7,
 	CSpvDecorationFlat          = 14,
+	CSpvDecorationRestrict      = 19,
 	CSpvDecorationNonWritable   = 24,
 	CSpvDecorationNonReadable   = 25,
 	CSpvDecorationLocation      = 30,
@@ -2585,6 +2587,7 @@ typedef struct cspv_keywords
 	const char* kw_buffer;
 	const char* kw_readonly;
 	const char* kw_writeonly;
+	const char* kw_restrict;
 	const char* kw_std140;
 	const char* kw_std430;
 	const char* kw_local_size_x;
@@ -2646,6 +2649,7 @@ static void cspv_init_keywords(void)
 	g_cspv_kw.kw_buffer = sintern("buffer");
 	g_cspv_kw.kw_readonly = sintern("readonly");
 	g_cspv_kw.kw_writeonly = sintern("writeonly");
+	g_cspv_kw.kw_restrict = sintern("restrict");
 	g_cspv_kw.kw_std140 = sintern("std140");
 	g_cspv_kw.kw_std430 = sintern("std430");
 	g_cspv_kw.kw_local_size_x = sintern("local_size_x");
@@ -4155,6 +4159,7 @@ static void cspv_init_intrins(void)
 	cspv_add_intrin("mix", CSPV_INTRIN_EXT, GLSLstd450FMix, 3);
 	cspv_add_intrin("step", CSPV_INTRIN_EXT, GLSLstd450Step, 2);
 	cspv_add_intrin("smoothstep", CSPV_INTRIN_EXT, GLSLstd450SmoothStep, 3);
+	cspv_add_intrin("fma", CSPV_INTRIN_EXT, GLSLstd450Fma, 3);
 	cspv_add_intrin("mod", CSPV_INTRIN_EXT, -1, 2); // Handled specially: core OpFMod.
 	cspv_add_intrin("normalize", CSPV_INTRIN_EXT, GLSLstd450Normalize, 1);
 	cspv_add_intrin("cross", CSPV_INTRIN_EXT, GLSLstd450Cross, 2);
@@ -5859,7 +5864,7 @@ static void cspv_gen_global_inout(cspv_ctx* ctx, cspv_layout* layout, bool is_in
 
 // Shared generator for uniform (std140, Uniform storage) and buffer (std430,
 // StorageBuffer storage) blocks. Buffer blocks may end with a runtime array member.
-static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const char* block_name, bool is_buffer, bool readonly, int line)
+static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const char* block_name, bool is_buffer, bool readonly, bool is_restrict, int line)
 {
 	if (layout->set < 0 || layout->binding < 0) {
 		cspv_errorf(ctx, line, "%s block '%s' requires layout(set = N, binding = M)", is_buffer ? "buffer" : "uniform", block_name);
@@ -6016,6 +6021,9 @@ static void cspv_gen_uniform_block(cspv_ctx* ctx, cspv_layout* layout, const cha
 	cspv_emit3(&ctx->globals, CSpvOpVariable, ptr_id, var, (uint32_t)storage);
 	cspv_emit3(&ctx->decos, CSpvOpDecorate, var, CSpvDecorationDescriptorSet, (uint32_t)layout->set);
 	cspv_emit3(&ctx->decos, CSpvOpDecorate, var, CSpvDecorationBinding, (uint32_t)layout->binding);
+	if (is_buffer && is_restrict) {
+		cspv_emit2(&ctx->decos, CSpvOpDecorate, var, CSpvDecorationRestrict);
+	}
 
 	if (instance_name) {
 		// Named instance: register one symbol whose type is a struct view of the
@@ -6447,6 +6455,7 @@ static void cspv_gen_top_level(cspv_ctx* ctx)
 		bool is_input = false;
 		bool readonly = false;
 		bool writeonly = false;
+		bool is_restrict = false;
 		for (;;) {
 			if (cspv_accept_ident(ctx, g_cspv_kw.kw_layout)) {
 				layout = cspv_parse_layout(ctx);
@@ -6457,6 +6466,8 @@ static void cspv_gen_top_level(cspv_ctx* ctx)
 				readonly = true;
 			} else if (cspv_accept_ident(ctx, g_cspv_kw.kw_writeonly)) {
 				writeonly = true;
+			} else if (cspv_accept_ident(ctx, g_cspv_kw.kw_restrict)) {
+				is_restrict = true;
 			} else if (cspv_accept_ident(ctx, g_cspv_kw.kw_in)) {
 				is_io = true;
 				is_input = true;
@@ -6487,7 +6498,7 @@ static void cspv_gen_top_level(cspv_ctx* ctx)
 
 		if (cspv_accept_ident(ctx, g_cspv_kw.kw_buffer)) {
 			const char* block_name = cspv_expect_any_ident(ctx);
-			cspv_gen_uniform_block(ctx, &layout, block_name, true, readonly, line);
+			cspv_gen_uniform_block(ctx, &layout, block_name, true, readonly, is_restrict, line);
 			continue;
 		}
 
@@ -6505,7 +6516,7 @@ static void cspv_gen_top_level(cspv_ctx* ctx)
 				cspv_gen_uniform_opaque(ctx, &layout, type, name, readonly, writeonly, line);
 			} else {
 				const char* block_name = cspv_expect_any_ident(ctx);
-				cspv_gen_uniform_block(ctx, &layout, block_name, false, false, line);
+				cspv_gen_uniform_block(ctx, &layout, block_name, false, false, false, line);
 			}
 			continue;
 		}

@@ -1,0 +1,1526 @@
+// Reusable back-to-back A/B benchmark & profiling harness (`stdlib/prof.goose`).
+// Measures wall latency percentiles (min/p50/p95/p99/mean), cross-OS
+// (Linux `/proc/<pid>/stat` & Win32 `GetProcessTimes`/`GetProcessMemoryInfo`)
+// user/kernel CPU ticks and peak RSS, exact win/loss factors (`x` and `%`), and
+// automatic regression alerts (`>3%` default threshold).
+import std, os, math, json, sort_simd;
+
+namespace prof;
+
+struct CpuTicks {
+    utime: i64  = 0,
+    stime: i64  = 0,
+    ok:    bool = false,
+}
+
+struct Stats {
+    count:        i64 = 0,
+    min_val:      f64 = 0.0,
+    p50_val:      f64 = 0.0,
+    p95_val:      f64 = 0.0,
+    p99_val:      f64 = 0.0,
+    max_val:      f64 = 0.0,
+    mean:         f64 = 0.0,
+    stddev:       f64 = 0.0,
+    trimmed_mean: f64 = 0.0,
+}
+
+struct Delta {
+    base:             f64  = 0.0,
+    cand:             f64  = 0.0,
+    factor:           f64  = 1.0, // >1.0 always means candidate is BETTER than baseline
+    pct:              f64  = 0.0, // >0.0 always means candidate is BETTER than baseline
+    regressed:        bool = false,
+    higher_is_better: bool = true,
+}
+
+// Reads process user/kernel CPU ticks (10 ms units): `/proc/<pid>/stat` on Linux, `GetProcessTimes` on Win32 (`CP-158`).
+fn proc_cpu_ticks(target_pid: i64) -> CpuTicks {
+    if target_pid <= 0 { return CpuTicks {}; }
+    if TARGET_OS != "linux" {
+        var ut: i64 = 0;
+        var st: i64 = 0;
+        let ok = proc_cpu_ticks_raw(target_pid, ut, st);
+        return CpuTicks { utime: ut, stime: st, ok: ok };
+    }
+    let text, ok = read_file(str("/proc/", target_pid, "/stat")[..]);
+    if !ok || text.len == 0 { return CpuTicks {}; }
+    var rp: i64 = text.len - 1;
+    while rp >= 0 && text[rp] != ')' { rp -= 1; }
+    if rp < 0 || rp + 2 >= text.len { return CpuTicks {}; }
+    // After ") ", field 3 is state, field 14 (utime) is index 11, field 15 (stime) is index 12.
+    var pos = rp + 2;
+    var field: i64 = 0;
+    var ut:    i64 = 0;
+    var st:    i64 = 0;
+    var got_u = false;
+    var got_s = false;
+    while pos < text.len && field <= 12 {
+        while pos < text.len && text[pos] == ' ' { pos += 1; }
+        let start = pos;
+        while pos < text.len && text[pos] != ' ' && text[pos] != '\n' { pos += 1; }
+        if field == 11 {
+            let v, vok = parse_int(text[start..pos]);
+            if vok { ut = v; got_u = true; }
+        } else if field == 12 {
+            let v, vok = parse_int(text[start..pos]);
+            if vok { st = v; got_s = true; }
+        }
+        field += 1;
+    }
+    return CpuTicks { utime: ut, stime: st, ok: got_u && got_s };
+}
+
+// Reads peak RSS in KiB: `/proc/<pid>/status` VmHWM on Linux, `GetProcessMemoryInfo` on Win32 (`CP-158`).
+fn proc_peak_rss_kib(target_pid: i64) -> i64 {
+    if target_pid <= 0 { return 0; }
+    if TARGET_OS != "linux" {
+        let kib = proc_peak_rss_kib_raw(target_pid);
+        return if kib > 0 { kib } else { 0 };
+    }
+    let text, ok = read_file(str("/proc/", target_pid, "/status")[..]);
+    if !ok { return 0; }
+    var rss: i64 = 0;
+    each_line(text) { line =>
+        if line.len > 6 && line[..6] == "VmHWM:" {
+            var p: i64 = 6;
+            while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+            let s = p;
+            while p < line.len && line[p] >= '0' && line[p] <= '9' { p += 1; }
+            let v, vok = parse_int(line[s..p]);
+            if vok { rss = v; }
+        }
+    };
+    return rss;
+}
+
+fn summarize(samples: const f64[:]) -> Stats {
+    if samples.len == 0 { return Stats {}; }
+    var tmp: f64[>..] = [];
+    var sum: f64      = 0.0;
+    var lo:  f64      = samples[0];
+    var hi:  f64      = samples[0];
+    for x in samples {
+        tmp.push(x);
+        sum += x;
+        if x < lo { lo = x; }
+        if x > hi { hi = x; }
+    }
+    let n = tmp.len;
+    let i50 = ((n * 50 + 99) / 100) - 1;
+    let i95 = ((n * 95 + 99) / 100) - 1;
+    let i99 = ((n * 99 + 99) / 100) - 1;
+    var p50: f64 = lo;
+    var p95: f64 = lo;
+    var p99: f64 = lo;
+    if sum != sum {
+        // NaN (or +Inf/-Inf) present: O(N) IEEE-754 totalOrder radix sort avoids NaN pivot hazards.
+        radix_sort_f64(tmp[..]);
+        lo = tmp[0];
+        p50 = tmp[i50];
+        p95 = tmp[i95];
+        p99 = tmp[i99];
+        hi = tmp[n - 1];
+    } else if n <= 64 {
+        sort(tmp[..]);
+        lo = tmp[0];
+        p50 = tmp[i50];
+        p95 = tmp[i95];
+        p99 = tmp[i99];
+        hi = tmp[n - 1];
+    } else {
+        // O(N) Introselect on shrinking prefixes (no full O(N log N) sort).
+        p99 = sort_simd::select_kth(tmp[..], i99);
+        p95 = if i95 == i99 { p99 } else { sort_simd::select_kth(tmp[..i99], i95) };
+        p50 = if i50 == i95 { p95 } else { sort_simd::select_kth(tmp[..i95], i50) };
+    }
+    let mean = sum / n;
+    var var_sum: f64 = 0.0;
+    for x in samples {
+        let d = x - mean;
+        var_sum += d * d;
+    }
+    let sd = if n > 1 { sqrt(var_sum / (n - 1)) } else { 0.0 };
+    var tmean = mean;
+    if n >= 5 && !(sum != sum) {
+        let trim = n / 10;
+        let lo_i = if trim > 0 { trim } else { 1 };
+        let hi_i = n - lo_i;
+        if hi_i > lo_i {
+            if n > 64 {
+                // O(N) Introselect partitioning (keeps summarize strictly O(N), zero O(N log N) sort!).
+                let _ = sort_simd::select_kth(tmp[..i95], hi_i);
+                let _ = sort_simd::select_kth(tmp[..hi_i], lo_i);
+            }
+            var tsum: f64 = 0.0;
+            for ti in lo_i..hi_i { tsum += tmp[ti]; }
+            tmean = tsum / (hi_i - lo_i);
+        }
+    }
+    return Stats {
+        count:        n,
+        min_val:      lo,
+        p50_val:      p50,
+        p95_val:      p95,
+        p99_val:      p99,
+        max_val:      hi,
+        mean:         mean,
+        stddev:       sd,
+        trimmed_mean: tmean,
+    };
+}
+
+// Measures `iters` runs of `F` after `warmup` unmeasured iterations, returning Stats in milliseconds.
+fn bench_ms<F>(warmup: i64, iters: i64) -> Stats {
+    for _ in 0..warmup { F(); }
+    var xs: f64[>..] = [];
+    for _ in 0..iters {
+        let t0 = clock();
+        F();
+        let t1 = clock();
+        xs.push((t1 - t0) * 1000.0);
+    }
+    return summarize(xs[..]);
+}
+
+// Compares `cand` against `base`. `factor > 1.0` and `pct > 0.0` always indicate improvement.
+// Flags `regressed = true` when candidate is worse than baseline by more than `reg_pct` (default 3%).
+pure fn compare(base: f64, cand: f64, higher_is_better: bool = true, reg_pct: f64 = 3.0) -> Delta {
+    // Reject NaN and ±inf in either value as a regression so broken measurements never pass CI silently
+    // or trap on float-to-int conversion in `format_delta`.
+    if base - base != 0.0 || cand - cand != 0.0 {
+        return Delta { base, cand, factor: 0.0, pct: -100.0, regressed: true, higher_is_better };
+    }
+    if base <= 0.0 {
+        return Delta { base, cand, factor: 1.0, pct: 0.0, regressed: cand < 0.0, higher_is_better };
+    }
+    if cand <= 0.0 {
+        let reg = higher_is_better || cand < 0.0;
+        let pct = if reg { -100.0 } else { 0.0 };
+        return Delta { base, cand, factor: 0.0, pct, regressed: reg, higher_is_better };
+    }
+    let factor = if higher_is_better { cand / base } else { base / cand };
+    let pct = (factor - 1.0) * 100.0;
+    let regressed = pct < -reg_pct;
+    return Delta { base, cand, factor, pct, regressed, higher_is_better };
+}
+
+fn format_delta(out: u8[>..]&, d: const Delta&) {
+    let f = if d.factor < 0.0 { 0.0 } else { d.factor };
+    let f100 = (f * 100.0 + 0.5) as i64;
+    let fi = f100 / 100;
+    let ff = f100 % 100;
+    let p_abs = if d.pct < 0.0 { -d.pct } else { d.pct };
+    let p10 = (p_abs * 10.0 + 0.5) as i64;
+    let pi = p10 / 10;
+    let pf = p10 % 10;
+    let sign = if d.pct < 0.0 && p10 > 0 { "-" } else { "+" };
+    format(out, fi, ".", if ff < 10 { "0" } else { "" }, ff, "x (", sign, pi, ".", pf, "%)");
+    if d.regressed { out.append(" REGRESSION"); }
+}
+
+fn format_row(out: u8[>..]&, name: const u8[:], unit: const u8[:], d: const Delta&) {
+    format(out, "| ", name, " | ", d.base, " ", unit, " | ", d.cand, " ", unit, " | ");
+    format_delta(out, d);
+    out.append(" |\n");
+}
+
+// ---- JSON Baseline Save / Compare (`--save-baseline` / `--baseline` / `--max-regress`) ----
+struct Metric {
+    name:             const u8[:],
+    unit:             const u8[:],
+    value:            f64,
+    higher_is_better: bool = true,
+}
+
+// Saves benchmark metrics as an RFC 8259 JSON baseline file for automated CI regression checks.
+fn save_baseline(path: const u8[:], metrics: const Metric[:]) -> bool {
+    var out: u8[>..] = [];
+    out.append("{\"metrics\":[\n");
+    for i in 0..metrics.len {
+        out.append("  ");
+        json::encode(out, metrics[i]);
+        if i + 1 < metrics.len { out.push(','); }
+        out.push('\n');
+    }
+    out.append("]}\n");
+    return write_file(path, out[..]);
+}
+
+// Looks up `name` in an RFC 8259 JSON baseline (`{"metrics":[{"name":...,"value":...}, ...]}`).
+// Returns `(value, found)`; strictly scoped per metric object so missing values never bleed.
+fn baseline_lookup(json_text: const u8[:], name: const u8[:]) -> f64, bool {
+    var r = json::reader(json_text);
+    var res = 0.0;
+    var found = false;
+    var scratch: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "metrics" && !found {
+            json::each_element(r) {
+                var matched = false;
+                var have_val = false;
+                var val = 0.0;
+                json::each_member(r) { mk =>
+                    if mk == "name" {
+                        scratch.clear();
+                        let s = json::read_string(r, scratch);
+                        if r.error.len == 0 && s == name { matched = true; }
+                    } else if mk == "value" {
+                        if json::peek(r) == 'n' {
+                            json::skip(r);
+                        } else {
+                            let v = json::read_number(r);
+                            if r.error.len == 0 {
+                                val = v;
+                                have_val = true;
+                            }
+                        }
+                    } else {
+                        json::skip(r);
+                    }
+                };
+                if matched && have_val && !found {
+                    res = val;
+                    found = true;
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    if !json::finish(r) { return 0.0, false; }
+    return res, found;
+}
+
+// Compares `metrics` against saved JSON baseline `path` with `max_regress_pct` (e.g. `5.0` = 5%).
+// Appends a Markdown table to `report` and returns `true` iff file loaded and 0 metrics regressed.
+fn check_baseline(path: const u8[:], metrics: const Metric[:], max_regress_pct: f64,
+                  report: u8[>..]&) -> bool {
+    let text, ok_r = read_file(path);
+    if !ok_r {
+        format(report, "baseline error: cannot read `", path, "`\n");
+        return false;
+    }
+    report.append("| Metric | Baseline | Candidate | Delta |\n|---|---:|---:|---:|\n");
+    var all_ok = true;
+    var matched: i64 = 0;
+    for m in metrics {
+        let bv, found = baseline_lookup(text[..], m.name);
+        if !found { continue; }
+        matched += 1;
+        let d = compare(bv, m.value, m.higher_is_better, max_regress_pct);
+        format_row(report, m.name, m.unit, d);
+        if d.regressed { all_ok = false; }
+    }
+    if matched == 0 {
+        format(report, "baseline error: no matching metrics found in `", path, "`\n");
+        return false;
+    }
+    return all_ok;
+}
+
+// ---- Muratori-style Hardware Repetition Tester & PMU Counters (Stage 34B / 37C-Perf) ----
+extern fn rdtscp() -> u64 = "gs_rdtscp";
+extern fn pmu_begin_raw() -> i64 = "gs_pmu_begin";
+extern fn pmu_end_raw(handle: i64, out64: u8[:]) = "gs_pmu_end";
+extern fn pmu_group_open_raw() -> i64 = "gs_pmu_group_open";
+extern fn pmu_group_begin_raw(handle: i64) = "gs_pmu_group_begin";
+extern fn pmu_group_end_raw(handle: i64, out64: u8[:]) = "gs_pmu_group_end";
+extern fn pmu_group_close_raw(handle: i64) = "gs_pmu_group_close";
+pure extern fn black_box_u64_raw(x: u64) -> u64 = "gs_black_box_u64";
+pure extern fn black_box_f64_raw(x: f64) -> f64 = "gs_black_box_f64";
+pure extern fn clobber_memory() = "gs_clobber_memory";
+pure extern fn mca_begin() = "gs_mca_begin";
+pure extern fn mca_end() = "gs_mca_end";
+extern fn alloc_prof_reset() = "gs_alloc_prof_reset";
+extern fn alloc_prof_bytes() -> i64 = "gs_alloc_prof_bytes_get";
+extern fn alloc_prof_ops() -> i64 = "gs_alloc_prof_ops_get";
+
+// Generic optimization barrier (`prof::black_box<T>`): prevents LLVM/GCC from constant-folding
+// or dead-code-eliminating benchmark inputs/outputs without manual `sink ^= ...` boilerplate!
+fn black_box<T>(x: T) -> T {
+    #if is_int<T> {
+        return black_box_u64_raw(x as! u64) as! T;
+    } else #if same<T, bool> {
+        return black_box_u64_raw(if x { 1 } else { 0 }) != 0;
+    } else #if same<T, f64> {
+        return black_box_f64_raw(x);
+    } else #if same<T, f32> {
+        return black_box_f64_raw(x as f64) as f32;
+    } else {
+        clobber_memory();
+        return x;
+    }
+}
+
+// Linear sealed PMU handle & reusable `PERF_FORMAT_GROUP` handle (0 calloc / 0 per-iter FD churn!).
+struct PmuHandle {
+    sealed raw: i64,
+}
+
+struct PmuGroup {
+    sealed raw: i64,
+}
+
+struct PmuSample {
+    elapsed_ns:    i64  = 0,
+    cycles:        i64  = 0,
+    instructions:  i64  = 0,
+    branch_misses: i64  = 0,
+    cache_misses:  i64  = 0,
+    minor_faults:  i64  = 0,
+    major_faults:  i64  = 0,
+    hw_pmu_ok:     bool = false,
+}
+
+fn decode_pmu_sample(raw: const u8[64]&) -> PmuSample {
+    return PmuSample {
+        elapsed_ns:    load_le64(raw[..], 0) as! i64,
+        cycles:        load_le64(raw[..], 8) as! i64,
+        instructions:  load_le64(raw[..], 16) as! i64,
+        branch_misses: load_le64(raw[..], 24) as! i64,
+        cache_misses:  load_le64(raw[..], 32) as! i64,
+        minor_faults:  load_le64(raw[..], 40) as! i64,
+        major_faults:  load_le64(raw[..], 48) as! i64,
+        hw_pmu_ok:     load_le64(raw[..], 56) != 0,
+    };
+}
+
+trusted fn pmu_group_open() -> linear PmuGroup {
+    return PmuGroup { raw: pmu_group_open_raw() };
+}
+
+trusted fn pmu_group_begin(g: const PmuGroup&) {
+    pmu_group_begin_raw(g.raw);
+}
+
+trusted fn pmu_group_end(g: const PmuGroup&) -> PmuSample {
+    var raw: u8[64] = [0; 64];
+    pmu_group_end_raw(g.raw, raw[..]);
+    return decode_pmu_sample(raw);
+}
+
+trusted fn pmu_group_close(g: linear PmuGroup) {
+    if g.raw != 0 { pmu_group_close_raw(g.raw); }
+}
+
+trusted fn pmu_begin() -> linear PmuHandle {
+    return PmuHandle { raw: pmu_begin_raw() };
+}
+
+trusted fn pmu_end(h: linear PmuHandle) -> PmuSample {
+    var raw: u8[64] = [0; 64];
+    pmu_end_raw(h.raw, raw[..]);
+    return decode_pmu_sample(raw);
+}
+
+struct RepResult {
+    iters:            i64  = 0,
+    bytes_per_iter:   i64  = 0,
+    min_ns:           i64  = 0,
+    min_cycles:       i64  = 0,
+    cycles_per_byte:  f64  = 0.0,
+    gb_per_sec:       f64  = 0.0,
+    ipc:              f64  = 0.0,
+    br_miss_per_ki:   f64  = 0.0,
+    llc_miss_per_ki:  f64  = 0.0,
+    minor_faults:     i64  = 0,
+    major_faults:     i64  = 0,
+    hw_pmu_ok:        bool = false,
+}
+
+pure fn sample_is_better(s: const PmuSample&, best: const PmuSample&) -> bool {
+    // Prefer serialized RDTSCP/HW cycles when both are positive (avoids coarse-timer 0 ns traps).
+    if s.cycles > 0 && best.cycles > 0 {
+        if s.cycles != best.cycles { return s.cycles < best.cycles; }
+        return s.elapsed_ns > 0 && (best.elapsed_ns == 0 || s.elapsed_ns < best.elapsed_ns);
+    }
+    if s.cycles > 0 && best.cycles <= 0 { return true; }
+    if best.cycles > 0 { return false; }
+    if s.elapsed_ns > 0 && (best.elapsed_ns <= 0 || s.elapsed_ns < best.elapsed_ns) { return true; }
+    return false;
+}
+
+// Runs `F()` repeatedly until at least `min_iters` iterations complete and no new minimum
+// is observed within `max_ms` milliseconds (or `max_iters` is reached), recording the
+// best-run wall time, serialized RDTSCP cycles, GB/s, cycles/byte, page faults, and
+// (on bare-metal Linux with perf_event_open) IPC, branch-misses/Kinst, and LLC misses/Kinst.
+fn repeat_test<F>(bytes_per_iter: i64, min_iters: i64 = 16, max_ms: i64 = 500, max_iters: i64 = 2000) -> RepResult {
+    var best = PmuSample {};
+    var have = false;
+    var iters: i64 = 0;
+    let clamped_ms = clamp(max_ms, 0, 3600000);
+    let deadline_ns = clamped_ms * 1000000;
+    let grp = pmu_group_open();
+    defer pmu_group_close(grp);
+    var last_improve = clock_ns();
+    while iters < max_iters {
+        pmu_group_begin(grp);
+        F();
+        let s = pmu_group_end(grp);
+        iters += 1;
+        if !have || sample_is_better(s, best) {
+            best = s;
+            have = true;
+            last_improve = clock_ns();
+        }
+        if iters >= min_iters && (clock_ns() - last_improve) >= deadline_ns { break; }
+    }
+    var r = RepResult {
+        iters:          iters,
+        bytes_per_iter: bytes_per_iter,
+        min_ns:         best.elapsed_ns,
+        min_cycles:     best.cycles,
+        minor_faults:   best.minor_faults,
+        major_faults:   best.major_faults,
+        hw_pmu_ok:      best.hw_pmu_ok,
+    };
+    if bytes_per_iter > 0 {
+        if best.cycles > 0 { r.cycles_per_byte = (best.cycles as f64) / (bytes_per_iter as f64); }
+        if best.elapsed_ns > 0 { r.gb_per_sec = (bytes_per_iter as f64) / (best.elapsed_ns as f64); }
+    }
+    if best.hw_pmu_ok && best.cycles > 0 && best.instructions > 0 {
+        r.ipc = (best.instructions as f64) / (best.cycles as f64);
+        let kinst = (best.instructions as f64) / 1000.0;
+        r.br_miss_per_ki = (best.branch_misses as f64) / kinst;
+        r.llc_miss_per_ki = (best.cache_misses as f64) / kinst;
+    }
+    return r;
+}
+
+fn format_rep(out: u8[>..]&, label: const u8[:], r: const RepResult&) {
+    format(out, label, ": min=", r.min_ns, "ns cyc=", r.min_cycles, " iters=", r.iters);
+    if r.bytes_per_iter > 0 {
+        format(out, " gb/s=", r.gb_per_sec, " cyc/B=", r.cycles_per_byte);
+    }
+    if r.hw_pmu_ok {
+        format(out, " ipc=", r.ipc, " brmiss/Ki=", r.br_miss_per_ki, " llcmiss/Ki=", r.llc_miss_per_ki);
+    }
+    format(out, " flt=", r.minor_faults, "/", r.major_faults, "\n");
+}
+
+fn match_cli_opt(av: const (const u8[:])[:], i: i64&, flag: const u8[:], out: u8[>..]&) -> bool {
+    let a = av[i];
+    if a == flag && i + 1 < av.len {
+        out.clear();
+        out.append(av[i + 1]);
+        i += 2;
+        return true;
+    }
+    if a.len > flag.len + 1 && a[..flag.len] == flag && a[flag.len] == '=' {
+        out.clear();
+        out.append(a[flag.len + 1..]);
+        i += 1;
+        return true;
+    }
+    return false;
+}
+
+// Parses standard `--baseline <file>`, `--save-baseline <file>`, and `--max-regress <pct>[%]` CLI args
+// into caller-owned buffers `base_out`, `save_out`, and `max_regress`.
+fn parse_baseline_args(av: const (const u8[:])[:], base_out: u8[>..]&, save_out: u8[>..]&,
+                       max_regress: f64&, default_regress_pct: f64 = 5.0) {
+    base_out.clear();
+    save_out.clear();
+    max_regress = default_regress_pct;
+    var tmp: u8[>..] = [];
+    var i:   i64     = 1;
+    while i < av.len {
+        if match_cli_opt(av, i, "--baseline", base_out) { continue; }
+        if match_cli_opt(av, i, "--save-baseline", save_out) { continue; }
+        if match_cli_opt(av, i, "--max-regress", tmp) {
+            var raw = tmp[..];
+            if raw.len > 0 && raw[raw.len - 1] == '%' { raw = raw[..raw.len - 1]; }
+            let v, vok = parse_flt(raw);
+            if vok && v >= 0.0 && v - v == 0.0 { max_regress = v; }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+// ---- Stage 37A: Silicon Constant-Time Timing-Leak Gate (`prof::dudect_t_stat`) ----
+// Canonical Reparaz et al. `dudect` cropped interleaved Welch t-test:
+// randomly interleaves class-0 (`F0`) vs class-1 (`F1`) trials 1-by-1 using `rdtscp()`,
+// discards warmup, computes Welch |t| at raw, p95-cropped, and p90-cropped upper tails
+// (defeating Hyper-V/WSL2 VM-exit spikes), plus two-sided normal-tail p-value via `erfc`.
+struct DudectResult {
+    trials_per_class: i64  = 0,
+    t_raw:            f64  = 0.0,
+    t_p95:            f64  = 0.0,
+    t_p90:            f64  = 0.0,
+    max_abs_t:        f64  = 0.0,
+    p_value:          f64  = 1.0,
+    leaked_warn:      bool = false, // |t| > 4.5
+    leaked_ci:        bool = false, // |t| > 10.0 (hard CI fail)
+}
+
+pure fn dudect_welch_t(s0: const f64[:], s1: const f64[:], cap: f64) -> f64 {
+    var n0: i64 = 0; var m0: f64 = 0.0; var m2_0: f64 = 0.0;
+    for x in s0 {
+        if cap > 0.0 && x > cap { continue; }
+        n0 += 1;
+        let d = x - m0;
+        m0 += d / n0;
+        m2_0 += d * (x - m0);
+    }
+    var n1: i64 = 0; var m1: f64 = 0.0; var m2_1: f64 = 0.0;
+    for x in s1 {
+        if cap > 0.0 && x > cap { continue; }
+        n1 += 1;
+        let d = x - m1;
+        m1 += d / n1;
+        m2_1 += d * (x - m1);
+    }
+    if n0 < 10 || n1 < 10 { return 0.0; }
+    let v0 = m2_0 / (n0 - 1);
+    let v1 = m2_1 / (n1 - 1);
+    let denom = sqrt(v0 / n0 + v1 / n1);
+    let diff = m0 - m1;
+    if denom <= 1e-12 {
+        if diff > 1e-12 { return 1e9; }
+        if diff < -1e-12 { return -1e9; }
+        return 0.0;
+    }
+    return diff / denom;
+}
+
+fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) -> DudectResult {
+    let _ = pin_thread(0);
+    for _ in 0..warmup { F0(); F1(); }
+    var s0: f64[>..] = [];
+    var s1: f64[>..] = [];
+    var all: f64[>..] = [];
+    var state: u64 = 0x9e3779b97f4a7c15;
+    let total = n_trials * 2;
+    var c0: i64 = 0;
+    var c1: i64 = 0;
+    for _ in 0..total {
+        // Xorshift64* unbiased class coin (MSB bit 63) with exact quota completion.
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let pick1 = if c0 >= n_trials { true }
+                    else if c1 >= n_trials { false }
+                    else { ((state * 0x2545f4914f6cdd1d) >> 63) != 0 };
+        if !pick1 {
+            let t0 = rdtscp();
+            F0();
+            let t1 = rdtscp();
+            let dt = if t1 >= t0 { (t1 - t0) as f64 } else { 0.0 };
+            s0.push(dt);
+            all.push(dt);
+            c0 += 1;
+        } else {
+            let t0 = rdtscp();
+            F1();
+            let t1 = rdtscp();
+            let dt = if t1 >= t0 { (t1 - t0) as f64 } else { 0.0 };
+            s1.push(dt);
+            all.push(dt);
+            c1 += 1;
+        }
+    }
+    let na = all.len;
+    let i95 = ((na * 95) / 100);
+    let i90 = ((na * 90) / 100);
+    let cap95 = if i95 < na { sort_simd::select_kth(all[..], i95) } else { 0.0 };
+    let cap90 = if i90 < i95 { sort_simd::select_kth(all[..i95], i90) } else { cap95 };
+    let t_raw = dudect_welch_t(s0[..], s1[..], 0.0);
+    let t_p95 = dudect_welch_t(s0[..], s1[..], cap95);
+    let t_p90 = dudect_welch_t(s0[..], s1[..], cap90);
+    let a95 = if t_p95 < 0.0 { -t_p95 } else { t_p95 };
+    let a90 = if t_p90 < 0.0 { -t_p90 } else { t_p90 };
+    let max_t = if a95 > a90 { a95 } else { a90 };
+    let pv = erfc(max_t * 0.70710678118654752440);
+    return DudectResult {
+        trials_per_class: n_trials,
+        t_raw:            t_raw,
+        t_p95:            t_p95,
+        t_p90:            t_p90,
+        max_abs_t:        max_t,
+        p_value:          pv,
+        leaked_warn:      max_t > 4.5,
+        leaked_ci:        max_t > 10.0,
+    };
+}
+
+// Single-code-path Dudect Welch t-test (`F(cls)` where `cls` is 0 or 1):
+// Eliminates Intel/AMD DSB/JCC-alignment & taken-vs-fallthrough false positives caused by
+// inlining two separate closures `F0`/`F1` at different code addresses!
+fn dudect_t_stat_cls<F: fn(i64)>(n_trials: i64 = 4000, warmup: i64 = 400) -> DudectResult {
+    let _ = pin_thread(0);
+    for _ in 0..warmup { F(0); F(1); }
+    var s0: f64[>..] = [];
+    var s1: f64[>..] = [];
+    var all: f64[>..] = [];
+    var state: u64 = 0x9e3779b97f4a7c15;
+    let total = n_trials * 2;
+    var c0: i64 = 0;
+    var c1: i64 = 0;
+    for _ in 0..total {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let pick1 = if c0 >= n_trials { true }
+                    else if c1 >= n_trials { false }
+                    else { ((state * 0x2545f4914f6cdd1d) >> 63) != 0 };
+        let cls: i64 = if pick1 { 1 } else { 0 };
+        let t0 = rdtscp();
+        F(cls);
+        let t1 = rdtscp();
+        let dt = if t1 >= t0 { (t1 - t0) as f64 } else { 0.0 };
+        all.push(dt);
+        if !pick1 {
+            s0.push(dt);
+            c0 += 1;
+        } else {
+            s1.push(dt);
+            c1 += 1;
+        }
+    }
+    let na = all.len;
+    let i95 = ((na * 95) / 100);
+    let i90 = ((na * 90) / 100);
+    let cap95 = if i95 < na { sort_simd::select_kth(all[..], i95) } else { 0.0 };
+    let cap90 = if i90 < i95 { sort_simd::select_kth(all[..i95], i90) } else { cap95 };
+    let t_raw = dudect_welch_t(s0[..], s1[..], 0.0);
+    let t_p95 = dudect_welch_t(s0[..], s1[..], cap95);
+    let t_p90 = dudect_welch_t(s0[..], s1[..], cap90);
+    let a95 = if t_p95 < 0.0 { -t_p95 } else { t_p95 };
+    let a90 = if t_p90 < 0.0 { -t_p90 } else { t_p90 };
+    let max_t = if a95 > a90 { a95 } else { a90 };
+    let pv = erfc(max_t * 0.70710678118654752440);
+    return DudectResult {
+        trials_per_class: n_trials,
+        t_raw:            t_raw,
+        t_p95:            t_p95,
+        t_p90:            t_p90,
+        max_abs_t:        max_t,
+        p_value:          pv,
+        leaked_warn:      max_t > 4.5,
+        leaked_ci:        max_t > 10.0,
+    };
+}
+
+// ---- Stage 37C-Perf: Adaptive `Bench` Harness (used by `#platform bench;` / `goose bench`) ----
+// Note: `bench_run` is a closed-loop throughput micro-oracle (use open-loop `oha`/`k6` for real p99.9!).
+struct Bench {
+    bytes:              i64  = 0,
+    min_ns:             f64  = 0.0,
+    p50_ns:             f64  = 0.0,
+    p99_ns:             f64  = 0.0,
+    gb_per_sec:         f64  = 0.0,
+    ipc:                f64  = 0.0,
+    cycles_per_byte:    f64  = 0.0,
+    cycles_per_op:      f64  = 0.0,
+    insns_per_op:       f64  = 0.0,
+    br_miss_per_ki:     f64  = 0.0,
+    llc_miss_per_ki:    f64  = 0.0,
+    minor_faults:       i64  = 0,
+    major_faults:       i64  = 0,
+    io_bytes_per_op:    f64  = 0.0,
+    io_syscalls_per_op: f64  = 0.0,
+    bump_bytes_per_op:  f64  = 0.0,
+    alloc_ops_per_op:   f64  = 0.0,
+    peak_bytes:         i64  = 0,
+    hw_pmu_ok:          bool = false,
+    batch_size:         i64  = 1,
+    epochs:             i64  = 0,
+    gpu_ms:             f64  = 0.0,
+    host_overhead_us:   f64  = 0.0,
+    pennycook_phi:      f64  = 0.0,
+}
+
+// Runs `F()` with adaptive batching targeting >= 100 us per timed epoch (eliminating timer
+// quantization), reusable `PmuGroup` (0 calloc / 0 FD churn), and opt-in `-DGS_ALLOC_PROF=1` tracking.
+fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
+    // 1. Warmup + calibrate batch size so one epoch takes >= 100 us.
+    F();
+    var batch: i64 = 1;
+    while batch < 1048576 {
+        let t0 = clock_ns();
+        for _ in 0..batch { F(); }
+        let dt = clock_ns() - t0;
+        if dt >= 100000 { break; }
+        batch *= 4;
+    }
+    b.batch_size = batch;
+
+    // 2. Measure bump allocations & OS I/O over one clean batch (0 alloc overhead unless `-DGS_ALLOC_PROF=1`).
+    // Calibrate `proc_io_stats()` self-overhead once so Linux `/proc/self/io` reads never trigger false `IO_OFFCPU`!
+    let c0 = proc_io_stats();
+    let c1 = proc_io_stats();
+    let io_self = proc_io_delta(c0, c1);
+    let io0 = proc_io_stats();
+    alloc_prof_reset();
+    for _ in 0..batch { F(); }
+    let tot_b = alloc_prof_bytes();
+    let tot_ops = alloc_prof_ops();
+    let io1 = proc_io_stats();
+    let iod_raw = proc_io_delta(io0, io1);
+    let iod = if io_self.ok { proc_io_delta(io_self, iod_raw) } else { iod_raw };
+    b.bump_bytes_per_op = (tot_b as f64) / (batch as f64);
+    b.alloc_ops_per_op  = (tot_ops as f64) / (batch as f64);
+    b.peak_bytes        = tot_b;
+    if iod.ok && (iod.syscr > 0 || iod.syscw > 0) {
+        b.io_bytes_per_op    = ((iod.rchar + iod.wchar) as f64) / (batch as f64);
+        b.io_syscalls_per_op = ((iod.syscr + iod.syscw) as f64) / (batch as f64);
+    }
+
+    // 3. Collect timed epochs with a single reusable `PmuGroup` (0 per-epoch heap allocations so
+    //    `@bench_zero_alloc` passes Axiom A3 `#assert !effects<F>().has(Alloc)`!).
+    let grp = pmu_group_open();
+    defer pmu_group_close(grp);
+    var ns_samples: f64[128] = [0.0; 128];
+    var best = PmuSample {};
+    var have = false;
+    let deadline = clock_ns() + clamp(max_ms, 10, 60000) * 1000000;
+    var ep: i64 = 0;
+    while ep < 128 {
+        pmu_group_begin(grp);
+        for _ in 0..batch { F(); }
+        let s = pmu_group_end(grp);
+        let ns_op = (s.elapsed_ns as f64) / (batch as f64);
+        ns_samples[ep] = ns_op;
+        if !have || sample_is_better(s, best) { best = s; have = true; }
+        ep += 1;
+        if ep >= min_epochs && clock_ns() >= deadline { break; }
+    }
+    if ep > 0 {
+        // In-place insertion sort (ep <= 128): 0 heap allocations so `@bench_zero_alloc` passes Axiom A3!
+        for i in 1..ep {
+            let v = ns_samples[i];
+            var j = i;
+            while j > 0 && ns_samples[j - 1] > v {
+                ns_samples[j] = ns_samples[j - 1];
+                j -= 1;
+            }
+            ns_samples[j] = v;
+        }
+        b.min_ns = ns_samples[0];
+        b.p50_ns = ns_samples[ep >> 1];
+        b.p99_ns = ns_samples[((ep - 1) * 99) / 100];
+    }
+    b.epochs = ep;
+    b.hw_pmu_ok = best.hw_pmu_ok;
+    b.minor_faults = best.minor_faults;
+    b.major_faults = best.major_faults;
+    if best.cycles > 0 { b.cycles_per_op = (best.cycles as f64) / (batch as f64); }
+    if b.bytes > 0 {
+        let total_b = (b.bytes as f64) * (batch as f64);
+        if best.elapsed_ns > 0 { b.gb_per_sec = total_b / (best.elapsed_ns as f64); }
+        if best.cycles > 0 { b.cycles_per_byte = (best.cycles as f64) / total_b; }
+    }
+    if best.hw_pmu_ok && best.instructions > 0 {
+        b.insns_per_op = (best.instructions as f64) / (batch as f64);
+        if best.cycles > 0 { b.ipc = (best.instructions as f64) / (best.cycles as f64); }
+        let kinst = (best.instructions as f64) / 1000.0;
+        b.br_miss_per_ki = (best.branch_misses as f64) / kinst;
+        b.llc_miss_per_ki = (best.cache_misses as f64) / kinst;
+    }
+}
+
+// ---- Track 37C-Perf-3B: 7-Class Roofline/PMU/IO/GPU Triage & Gunther USL Fit ----
+enum BottleneckClass { Compute, MemBw, LlcLat, Branch, Alloc, IoOffCpu, GpuOvh }
+
+pure fn bottleneck_name(c: BottleneckClass) -> const u8[:] {
+    return match c {
+        .Compute  => "COMPUTE",
+        .MemBw    => "MEM_BW",
+        .LlcLat   => "LLC_LAT",
+        .Branch   => "BRANCH",
+        .Alloc    => "ALLOC",
+        .IoOffCpu => "IO_OFFCPU",
+        .GpuOvh   => "GPU_OVH",
+    };
+}
+
+// Classifies a `Bench` measurement into one of 7 physical constraints for ToC / Roofline triage.
+pure fn triage_bottleneck(b: Bench, peak_mem_gbs: f64 = 30.0) -> BottleneckClass {
+    if b.gpu_ms > 0.0 && b.host_overhead_us > b.gpu_ms * 250.0 {
+        return BottleneckClass.GpuOvh;
+    }
+    if b.major_faults > 0 || b.io_syscalls_per_op >= 0.5 || b.io_bytes_per_op >= 512.0 {
+        return BottleneckClass.IoOffCpu;
+    }
+    if b.alloc_ops_per_op >= 1.0 || b.bump_bytes_per_op >= 256.0 {
+        return BottleneckClass.Alloc;
+    }
+    if b.hw_pmu_ok && b.br_miss_per_ki >= 5.0 {
+        return BottleneckClass.Branch;
+    }
+    if b.hw_pmu_ok && b.llc_miss_per_ki >= 5.0 {
+        return BottleneckClass.LlcLat;
+    }
+    if b.bytes > 0 && peak_mem_gbs > 0.0 && b.gb_per_sec >= peak_mem_gbs * 0.65 {
+        return BottleneckClass.MemBw;
+    }
+    if b.hw_pmu_ok && b.ipc > 0.0 && b.ipc < 0.8 && b.bytes > 0 {
+        return BottleneckClass.LlcLat;
+    }
+    return BottleneckClass.Compute;
+}
+
+// CP-199: Calibrates peak memory bandwidth (GB/s) from `.gfork/local/metal_profile.json`
+// (`allcore_dram_gbps` > `hw_stream_gbps` > fallback `default_gbs`), zero `stdlib -> packages` imports!
+fn calibrated_peak_mem_gbs(default_gbs: f64 = 30.0) -> f64 {
+    var buf: u8[>..] = [];
+    if !read_file(".gfork/local/metal_profile.json", buf) || buf.len == 0 { return default_gbs; }
+    let keys: (const u8[:])[3] = ["\"allcore_dram_gbps\":", "\"hw_stream_gbps\":", "\"nt_copy_gbps\":"];
+    for key in keys {
+        let p = find_bytes(buf[..], key);
+        if p < 0 { continue; }
+        var i = p + key.len;
+        while i < buf.len && (buf[i] == ' ' || buf[i] == '\t') { i += 1; }
+        var e = i;
+        while e < buf.len && ((buf[e] >= '0' && buf[e] <= '9') || buf[e] == '.' || buf[e] == 'e' || buf[e] == 'E' || buf[e] == '+' || buf[e] == '-') {
+            if (buf[e] == '+' || buf[e] == '-') && e > i && buf[e - 1] != 'e' && buf[e - 1] != 'E' { break; }
+            e += 1;
+        }
+        if e > i {
+            let v, ok = parse_flt(buf[i..e]);
+            if ok && v > 1.0 && v < 10000.0 { return v; }
+        }
+    }
+    return default_gbs;
+}
+
+fn triage_bottleneck_calibrated(b: Bench, default_gbs: f64 = 30.0) -> BottleneckClass {
+    return triage_bottleneck(b, calibrated_peak_mem_gbs(default_gbs));
+}
+
+struct UslFit {
+    alpha:      f64  = 0.0, // Contention / serialization fraction
+    beta:       f64  = 0.0, // Coherency / crosstalk quadratic drag (>0 => retrograde!)
+    t1:         f64  = 0.0, // Fitted 1-worker throughput
+    n_peak:     f64  = 0.0, // Predicted peak concurrency `sqrt((1 - alpha) / beta)` when beta > 0
+    r2:         f64  = 0.0, // Coefficient of determination on throughput T(N)
+    retrograde: bool = false,
+    ok:         bool = false,
+}
+
+// Fits Gunther's Universal Scalability Law `T(N) = T1 * N / (1 + alpha*(N-1) + beta*N*(N-1))`
+// via exact 3x3 scaled normal-equation least squares on `Y(N) = N / T(N) = c0 + c1*(N-1) + c2*N*(N-1)`.
+// Requires >= 3 distinct finite positive concurrency points `(N_i, T_i)` with finite `T_i > 0`.
+pure fn usl_fit(ns: const f64[:], ts: const f64[:]) -> UslFit {
+    let m = ns.len;
+    if m < 3 || ts.len != m { return UslFit {}; }
+    var d0: f64 = 0.0; var d1: f64 = 0.0; var d2: f64 = 0.0;
+    var ndist: i64 = 0;
+    var max_n: f64 = 0.0;
+    for i in 0..m {
+        let n = ns[i];
+        let t = ts[i];
+        if !(n > 0.0 && n - n == 0.0) || !(t > 0.0 && t - t == 0.0) { return UslFit {}; }
+        if n > max_n { max_n = n; }
+        if ndist == 0 { d0 = n; ndist = 1; }
+        else if ndist == 1 && n != d0 { d1 = n; ndist = 2; }
+        else if ndist == 2 && n != d0 && n != d1 { d2 = n; ndist = 3; }
+    }
+    let _ = d2;
+    if ndist < 3 || !(max_n > 0.0) { return UslFit {}; }
+    let inv_s = 1.0 / max_n;
+    let inv_s2 = inv_s * inv_s;
+    var aug: f64[12] = [0.0; 12];
+    for i in 0..m {
+        let n = ns[i];
+        let t = ts[i];
+        let x1: f64 = (n - 1.0) * inv_s;
+        let x2: f64 = n * (n - 1.0) * inv_s2;
+        let y:  f64 = n / t;
+        let xs: f64[3] = [1.0, x1, x2];
+        for r in 0..3 {
+            aug[r * 4 + 3] += xs[r] * y;
+            for c in 0..3 { aug[r * 4 + c] += xs[r] * xs[c]; }
+        }
+    }
+    var max_diag: f64 = 0.0;
+    for d in 0..3 {
+        let v = abs(aug[d * 4 + d]);
+        if !(v - v == 0.0) { return UslFit {}; }
+        if v > max_diag { max_diag = v; }
+    }
+    let tol = max(1e-18, max_diag * 1e-12);
+    // Gaussian elimination with partial pivoting on scaled 3x3 normal equations.
+    for col in 0..3 {
+        var piv = col;
+        var best = abs(aug[col * 4 + col]);
+        for r in (col + 1)..3 {
+            let v = abs(aug[r * 4 + col]);
+            if v > best { best = v; piv = r; }
+        }
+        if !(best > tol && best - best == 0.0) { return UslFit {}; }
+        if piv != col {
+            for c in col..4 {
+                let tmp = aug[col * 4 + c];
+                aug[col * 4 + c] = aug[piv * 4 + c];
+                aug[piv * 4 + c] = tmp;
+            }
+        }
+        let diag = aug[col * 4 + col];
+        for r in (col + 1)..3 {
+            let fac = aug[r * 4 + col] / diag;
+            for c in col..4 { aug[r * 4 + c] -= fac * aug[col * 4 + c]; }
+        }
+    }
+    var coef: f64[3] = [0.0; 3];
+    var row: i64 = 2;
+    while row >= 0 {
+        var rhs = aug[row * 4 + 3];
+        for c in (row + 1)..3 { rhs -= aug[row * 4 + c] * coef[c]; }
+        coef[row] = rhs / aug[row * 4 + row];
+        row -= 1;
+    }
+    let c0 = coef[0];
+    let c1 = coef[1] * inv_s;
+    let c2 = coef[2] * inv_s2;
+    if !(c0 > 0.0 && c0 - c0 == 0.0) { return UslFit {}; }
+    let t1 = 1.0 / c0;
+    let alpha = c1 / c0;
+    let beta = c2 / c0;
+    if !(t1 > 0.0 && t1 - t1 == 0.0 && alpha - alpha == 0.0 && beta - beta == 0.0) { return UslFit {}; }
+    let retrograde = beta > 1e-6;
+    let n_peak = if retrograde && (1.0 - alpha) > 0.0 {
+        sqrt((1.0 - alpha) / beta)
+    } else {
+        0.0
+    };
+    var mean_t: f64 = 0.0;
+    for i in 0..m { mean_t += ts[i]; }
+    mean_t /= m;
+    var ss_res: f64 = 0.0;
+    var ss_tot: f64 = 0.0;
+    for i in 0..m {
+        let n = ns[i];
+        let denom = 1.0 + alpha * (n - 1.0) + beta * n * (n - 1.0);
+        let pred = if denom > 1e-12 { (t1 * n) / denom } else { 0.0 };
+        let dr = ts[i] - pred;
+        let dt = ts[i] - mean_t;
+        ss_res += dr * dr;
+        ss_tot += dt * dt;
+    }
+    let r2 = if ss_tot > 1e-18 { 1.0 - (ss_res / ss_tot) } else { 1.0 };
+    if !(r2 - r2 == 0.0) { return UslFit {}; }
+    return UslFit {
+        alpha:      alpha,
+        beta:       beta,
+        t1:         t1,
+        n_peak:     n_peak,
+        r2:         r2,
+        retrograde: retrograde,
+        ok:         true,
+    };
+}
+
+// ---- Stage 37C-Perf-2 Wave 1: Process I/O Accounting (`/proc/self/io` / Win32 `GetProcessIoCounters`) ----
+extern fn prof_detail::os_proc_io(out48: u8[:]) -> bool = "gs_os_proc_io";
+
+struct ProcIoStats {
+    rchar:       i64  = 0,
+    wchar:       i64  = 0,
+    syscr:       i64  = 0,
+    syscw:       i64  = 0,
+    read_bytes:  i64  = 0,
+    write_bytes: i64  = 0,
+    ok:          bool = false,
+}
+
+fn proc_io_stats() -> ProcIoStats {
+    var raw: u8[48] = [0; 48];
+    if !prof_detail::os_proc_io(raw[..]) { return ProcIoStats {}; }
+    return ProcIoStats {
+        rchar:       load_le64(raw[..], 0) as! i64,
+        wchar:       load_le64(raw[..], 8) as! i64,
+        syscr:       load_le64(raw[..], 16) as! i64,
+        syscw:       load_le64(raw[..], 24) as! i64,
+        read_bytes:  load_le64(raw[..], 32) as! i64,
+        write_bytes: load_le64(raw[..], 40) as! i64,
+        ok:          true,
+    };
+}
+
+pure fn proc_io_delta(a: const ProcIoStats&, b: const ProcIoStats&) -> ProcIoStats {
+    if !a.ok || !b.ok { return ProcIoStats {}; }
+    return ProcIoStats {
+        rchar:       if b.rchar >= a.rchar { b.rchar - a.rchar } else { 0 },
+        wchar:       if b.wchar >= a.wchar { b.wchar - a.wchar } else { 0 },
+        syscr:       if b.syscr >= a.syscr { b.syscr - a.syscr } else { 0 },
+        syscw:       if b.syscw >= a.syscw { b.syscw - a.syscw } else { 0 },
+        read_bytes:  if b.read_bytes >= a.read_bytes { b.read_bytes - a.read_bytes } else { 0 },
+        write_bytes: if b.write_bytes >= a.write_bytes { b.write_bytes - a.write_bytes } else { 0 },
+        ok:          true,
+    };
+}
+
+fn format_proc_io(out: u8[>..]&, label: const u8[:], s: const ProcIoStats&) {
+    if !s.ok { format(out, label, ": proc_io=unavailable\n"); return; }
+    format(out, label, ": rchar=", s.rchar, " wchar=", s.wchar,
+           " syscr=", s.syscr, " syscw=", s.syscw,
+           " read_B=", s.read_bytes, " write_B=", s.write_bytes, "\n");
+}
+
+// ---- Stage 38B F1: Canonical `ProfileRecord` JSONL Schema (`gfork.profile.v1`) ----
+// Unified machine-readable telemetry record shared across `goose bench`, `stdlib/prof.goose`,
+// `stdlib/spec.goose` budgets, and Phase 39 `GforkOpt` / `GforkLedger`.
+struct ProfileRecord {
+    name:              const u8[:] = "",
+    min_ns:            f64         = 0.0,
+    p50_ns:            f64         = 0.0,
+    p99_ns:            f64         = 0.0,
+    gb_per_sec:        f64         = 0.0,
+    ipc:               f64         = 0.0,
+    br_miss_per_ki:    f64         = 0.0,
+    hw_pmu_ok:         bool        = false,
+    cycles_per_op:     f64         = 0.0,
+    alloc_ops_per_op:  f64         = 0.0,
+    bump_bytes_per_op: f64         = 0.0,
+    gpu_ms:            f64         = 0.0,
+    host_overhead_us:  f64         = 0.0,
+    epochs:            i64         = 0,
+    batch_size:        i64         = 1,
+    bottleneck:        const u8[:] = "COMPUTE",
+}
+
+pure fn profile_record_from_bench(name: const u8[:], b: Bench, peak_mem_gbs: f64 = 30.0) -> ProfileRecord {
+    return ProfileRecord {
+        name:              name,
+        min_ns:            b.min_ns,
+        p50_ns:            b.p50_ns,
+        p99_ns:            b.p99_ns,
+        gb_per_sec:        b.gb_per_sec,
+        ipc:               b.ipc,
+        br_miss_per_ki:    b.br_miss_per_ki,
+        hw_pmu_ok:         b.hw_pmu_ok,
+        cycles_per_op:     b.cycles_per_op,
+        alloc_ops_per_op:  b.alloc_ops_per_op,
+        bump_bytes_per_op: b.bump_bytes_per_op,
+        gpu_ms:            b.gpu_ms,
+        host_overhead_us:  b.host_overhead_us,
+        epochs:            b.epochs,
+        batch_size:        b.batch_size,
+        bottleneck:        bottleneck_name(triage_bottleneck(b, peak_mem_gbs)),
+    };
+}
+
+fn format_json_f64(out: u8[>..]&, x: f64) {
+    if x - x != 0.0 { out.append("null"); }
+    else { format(out, x); }
+}
+
+fn emit_profile_record_jsonl(out: u8[>..]&, r: const ProfileRecord&) {
+    out.append("{\"schema\":\"gfork.profile.v1\",\"name\":");
+    json::format_string(out, r.name);
+    out.append(",\"min_ns\":"); format_json_f64(out, r.min_ns);
+    out.append(",\"p50_ns\":"); format_json_f64(out, r.p50_ns);
+    out.append(",\"p99_ns\":"); format_json_f64(out, r.p99_ns);
+    out.append(",\"gb_per_sec\":"); format_json_f64(out, r.gb_per_sec);
+    out.append(",\"ipc\":"); format_json_f64(out, r.ipc);
+    out.append(",\"br_miss_per_ki\":"); format_json_f64(out, r.br_miss_per_ki);
+    out.append(if r.hw_pmu_ok { ",\"hw_pmu_ok\":true" } else { ",\"hw_pmu_ok\":false" });
+    out.append(",\"cycles_per_op\":"); format_json_f64(out, r.cycles_per_op);
+    out.append(",\"alloc_ops_per_op\":"); format_json_f64(out, r.alloc_ops_per_op);
+    out.append(",\"bump_bytes_per_op\":"); format_json_f64(out, r.bump_bytes_per_op);
+    out.append(",\"gpu_ms\":"); format_json_f64(out, r.gpu_ms);
+    out.append(",\"host_overhead_us\":"); format_json_f64(out, r.host_overhead_us);
+    format(out, ",\"epochs\":", r.epochs, ",\"batch_size\":", r.batch_size, ",\"bottleneck\":");
+    json::format_string(out, r.bottleneck);
+    out.append("}\n");
+}
+
+// ---- Phase 43B (`CP-015`): Pure Zero-Alloc Spearman Rank Correlation & `ProxyGate` Calibration ----
+// Shared by `stdlib/gpu_hybrid.goose` AND `packages/gfork_opt/` with 0 `stdlib/ -> packages/` imports!
+
+pure fn spearman_rho(a: const f64[:], b: const f64[:]) -> f64 {
+    let n = min(a.len, b.len);
+    if n < 2 { return 0.0; }
+    for i in 0..n {
+        if !is_finite(a[i]) || !is_finite(b[i]) { return 0.0; }
+    }
+    let mean = 0.5 * (n - 1);
+    var num = 0.0;
+    var da = 0.0;
+    var db = 0.0;
+    for i in 0..n {
+        var lt_a = 0.0;
+        var eq_a = 0.0;
+        var lt_b = 0.0;
+        var eq_b = 0.0;
+        let ai = a[i];
+        let bi = b[i];
+        for j in 0..n {
+            if a[j] < ai { lt_a += 1.0; } else if a[j] == ai { eq_a += 1.0; }
+            if b[j] < bi { lt_b += 1.0; } else if b[j] == bi { eq_b += 1.0; }
+        }
+        let xa = (lt_a + 0.5 * (eq_a - 1.0)) - mean;
+        let xb = (lt_b + 0.5 * (eq_b - 1.0)) - mean;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }
+    if !(da > 0.0) || !(db > 0.0) { return 0.0; }
+    return clamp(num / sqrt(da * db), -1.0, 1.0);
+}
+
+// Permutation-invariant sim-vs-live fidelity gate: certifies BOTH rank correlation
+// (`Spearman rho >= min_rho`, default 0.6) AND magnitude error (`|sim/live - 1| <= max_rel_err`, default 0.25).
+pure fn proxy_gate_eval(sim_vals: const f64[:], live_vals: const f64[:],
+                        min_rho: f64 = 0.6, max_rel_err: f64 = 0.25,
+                        min_pairs: i64 = 6) -> bool, f64, f64 {
+    let n = sim_vals.len;
+    let min_req = max(min_pairs, 2);
+    if n < min_req || n != live_vals.len || !is_finite(max_rel_err) || max_rel_err < 0.0 ||
+       !is_finite(min_rho) {
+        return false, 0.0, 1e30;
+    }
+    var worst_err = 0.0;
+    for i in 0..n {
+        let sv = sim_vals[i];
+        let lv = live_vals[i];
+        if !is_finite(sv) || !is_finite(lv) || sv <= 0.0 || lv <= 0.0 {
+            return false, 0.0, 1e30;
+        }
+        let ratio = sv / lv;
+        if !is_finite(ratio) { return false, 0.0, 1e30; }
+        let rel = abs(ratio - 1.0);
+        if rel > worst_err { worst_err = rel; }
+    }
+    let rho = spearman_rho(sim_vals, live_vals);
+    let ok = is_finite(rho) && rho >= min_rho && worst_err <= max_rel_err;
+    return ok, rho, worst_err;
+}
+
+// ============================================================================
+// Stage 51A (`CP-202` Law 2 & Law 3): Canonical 64B POD `MetalCaps`,
+// Pure Physics Dispatch Laws, & Automated Cliff / Big-O Scaling Auditors
+// ============================================================================
+
+// Single 64-byte POD hardware capability profile (fits 1 cache line, 0 heap allocs!).
+struct MetalCaps {
+    vcpus:       u32 = 2,
+    l1i_kb:      u32 = 32,
+    l1d_kb:      u32 = 32,
+    l2_kb:       u32 = 512,
+    l3_kb:       u32 = 16384,
+    pext_cyc:    f32 = 3.0,    // >10.0 on AMD Zen 1/2 microcoded PEXT cliff!
+    par_fork_us: f32 = 6.0,    // empirical `par for` wakeup cost in microseconds
+    dram_gbps:   f32 = 20.0,   // all-core DRAM streaming bandwidth (GB/s)
+    is_intel:    u8  = 0,
+    has_avx2:    u8  = 1,
+    has_thp:     u8  = 0,
+    _res0:       u8  = 0,
+    _pad1:       u32 = 0,
+    _pad2:       u64 = 0,
+    _pad3:       u64 = 0,
+    _pad4:       u64 = 0,
+}
+
+#assert sizeof<MetalCaps> == 64, "MetalCaps must fit exactly 1 64-byte cache line";
+
+pure fn parse_metal_f64(buf: const u8[:], key: const u8[:]) -> f64, bool {
+    let p = find_bytes(buf, key);
+    if p < 0 { return 0.0, false; }
+    var i = p + key.len;
+    while i < buf.len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == ':') { i += 1; }
+    let s = i;
+    while i < buf.len && ((buf[i] >= '0' && buf[i] <= '9') || buf[i] == '.' || buf[i] == '-' || buf[i] == 'e' || buf[i] == 'E' || buf[i] == '+') {
+        i += 1;
+    }
+    if i <= s { return 0.0, false; }
+    return parse_float(buf[s..i]);
+}
+
+// Loads canonical `.gfork/local/metal_profile.json` once into a 64B POD `MetalCaps` (safe defaults if absent).
+fn metal_caps(profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> MetalCaps {
+    var mc = MetalCaps {};
+    var buf: u8[>..] = [];
+    if !read_file(profile_path, buf) { return mc; }
+    let vc, ok_vc = parse_metal_f64(buf[..], "\"vcpus\":");
+    if ok_vc && is_finite(vc) && vc >= 1.0 && vc <= 1024.0 { mc.vcpus = vc as! u32; }
+    var l1d, ok_l1d = parse_metal_f64(buf[..], "\"l1_kib\":");
+    if !ok_l1d { l1d, ok_l1d = parse_metal_f64(buf[..], "\"l1d_kb\":"); }
+    if ok_l1d && is_finite(l1d) && l1d >= 8.0 && l1d <= 4096.0 { mc.l1d_kb = l1d as! u32; }
+    var l2, ok_l2 = parse_metal_f64(buf[..], "\"l2_kib\":");
+    if !ok_l2 { l2, ok_l2 = parse_metal_f64(buf[..], "\"l2_kb\":"); }
+    if ok_l2 && is_finite(l2) && l2 >= 64.0 && l2 <= 65536.0 { mc.l2_kb = l2 as! u32; }
+    var l3, ok_l3 = parse_metal_f64(buf[..], "\"l3_kib\":");
+    if !ok_l3 { l3, ok_l3 = parse_metal_f64(buf[..], "\"l3_kb\":"); }
+    if ok_l3 && is_finite(l3) && l3 >= 512.0 && l3 <= 4194304.0 { mc.l3_kb = l3 as! u32; }
+    let px, ok_px = parse_metal_f64(buf[..], "\"pext_cyc\":");
+    if ok_px && is_finite(px) && px > 0.0 && px <= 10000.0 { mc.pext_cyc = px as! f32; }
+    let pf, ok_pf = parse_metal_f64(buf[..], "\"par_fork_us\":");
+    if ok_pf && is_finite(pf) && pf > 0.0 && pf <= 100000.0 { mc.par_fork_us = pf as! f32; }
+    let bw, ok_bw = parse_metal_f64(buf[..], "\"allcore_dram_gbps\":");
+    if ok_bw && is_finite(bw) && bw > 0.5 && bw <= 100000.0 { mc.dram_gbps = bw as! f32; }
+    if find_bytes(buf[..], "GenuineIntel") >= 0 { mc.is_intel = 1; }
+    if find_bytes(buf[..], "\"thp_mode\":\"always\"") >= 0 || find_bytes(buf[..], "\"thp_mode\":\"madvise\"") >= 0 {
+        mc.has_thp = 1;
+    }
+    return mc;
+}
+
+// Law 2 Physics Dispatch Primitives (pure, 0 heap allocs, calibrated against Zen 2 `M2`/`M4a`!):
+pure fn should_par(caps: MetalCaps, est_serial_us: f64, actual_bytes: i64, min_bytes: i64 = 1024) -> bool {
+    if caps.vcpus <= 1 || actual_bytes < min_bytes || !is_finite(est_serial_us) { return false; }
+    return est_serial_us >= (caps.par_fork_us as f64) * 2.5;
+}
+
+// Zen 2 `M4a`-calibrated quantization crossover law:
+//   - `Q8_0` beats FP32 once weight footprint `>= L2` (`rows * cols * 4 >= l2_kb * 1024`)
+//   - `int4` E2E (incl. LUT build) beats FP32 once `rows >= 512` (or `>= 256` if `pure` pre-built LUT)
+pure fn quant_beats_fp32(caps: MetalCaps, rows: i64, cols: i64, is_int4: bool, include_lut_build: bool = true) -> bool {
+    if rows <= 0 || cols <= 0 { return false; }
+    let l2_bytes = (caps.l2_kb as i64) * 1024;
+    let exceeds_l2 = if cols > (0x7FFFFFFFFFFFFFFF / 4) / rows { true } else { (rows * cols * 4) >= l2_bytes };
+    if !is_int4 { return exceeds_l2; }
+    if include_lut_build { return rows >= 512 && exceeds_l2; }
+    return rows >= 64;
+}
+
+pure fn opcache_ok(caps: MetalCaps, code_bytes: i64, is_hot_loop: bool = true) -> bool {
+    let lim = if is_hot_loop { 4096 } else { min(16384, (caps.l1i_kb as i64) * 512) };
+    return code_bytes > 0 && code_bytes <= lim;
+}
+
+pure fn amac_coro_width(is_branchy_chase: bool) -> i64 {
+    return if is_branchy_chase { 16 } else { 1 };
+}
+
+// Law 3 Automated Dispatch-Cliff Auditor (`audit_crossover`):
+// Enforces strictly interleaved alternating AB/BA pairs (AR(1) drift immune!) and verifies
+// runtime ratio across a dispatch boundary (`t_hi / t_lo`) stays `<= max_ratio` (default 1.5x)!
+struct CrossoverAudit {
+    t_lo_ns: f64  = 0.0,
+    t_hi_ns: f64  = 0.0,
+    ratio:   f64  = 1.0,
+    passed:  bool = false,
+}
+
+fn audit_crossover<FLo: fn(), FHi: fn()>(iters: i64 = 200, max_ratio: f64 = 1.5) -> CrossoverAudit {
+    if !is_finite(max_ratio) || !(max_ratio > 0.0) { return CrossoverAudit {}; }
+    let n = max(16, iters);
+    for _ in 0..8 { FLo(); FHi(); }
+    var sum_lo: i64 = 0;
+    var sum_hi: i64 = 0;
+    for i in 0..n {
+        if (i & 1) == 0 {
+            let t0 = clock_ns(); FLo(); let t1 = clock_ns();
+            FHi(); let t2 = clock_ns();
+            if t1 > t0 { sum_lo += t1 - t0; }
+            if t2 > t1 { sum_hi += t2 - t1; }
+        } else {
+            let t0 = clock_ns(); FHi(); let t1 = clock_ns();
+            FLo(); let t2 = clock_ns();
+            if t1 > t0 { sum_hi += t1 - t0; }
+            if t2 > t1 { sum_lo += t2 - t1; }
+        }
+    }
+    let lo_ns = max(1.0, (sum_lo as f64) / n);
+    let hi_ns = max(1.0, (sum_hi as f64) / n);
+    let r = hi_ns / lo_ns;
+    return CrossoverAudit {
+        t_lo_ns: lo_ns, t_hi_ns: hi_ns, ratio: r,
+        passed: is_finite(r) && r <= max_ratio,
+    };
+}
+
+// Law 3 Empirical Big-O Scaling Auditor (`audit_scaling`):
+// Interleaved alternating AB/BA pairs measuring empirical exponent `log(t2 / t1) / log(n2 / n1)`.
+struct ScalingAudit {
+    t1_ns:      f64  = 0.0,
+    t2_ns:      f64  = 0.0,
+    emp_exp:    f64  = 0.0,
+    passed:     bool = false,
+}
+
+fn audit_scaling<F1: fn(), F2: fn()>(n1: f64, n2: f64, max_exp: f64, iters: i64 = 32) -> ScalingAudit {
+    if !is_finite(n1) || !is_finite(n2) || !(n2 > n1) || !(n1 > 0.0) || !is_finite(max_exp) { return ScalingAudit {}; }
+    let k = max(4, iters);
+    for _ in 0..4 { F1(); F2(); }
+    var sum1: i64 = 0;
+    var sum2: i64 = 0;
+    for i in 0..k {
+        if (i & 1) == 0 {
+            let t0 = clock_ns(); F1(); let t1 = clock_ns();
+            F2(); let t2 = clock_ns();
+            if t1 > t0 { sum1 += t1 - t0; }
+            if t2 > t1 { sum2 += t2 - t1; }
+        } else {
+            let t0 = clock_ns(); F2(); let t1 = clock_ns();
+            F1(); let t2 = clock_ns();
+            if t1 > t0 { sum2 += t1 - t0; }
+            if t2 > t1 { sum1 += t2 - t1; }
+        }
+    }
+    let d1 = max(1.0, (sum1 as f64) / k);
+    let d2 = max(1.0, (sum2 as f64) / k);
+    let ex = log(d2 / d1) / log(n2 / n1);
+    return ScalingAudit {
+        t1_ns: d1, t2_ns: d2, emp_exp: ex,
+        passed: is_finite(ex) && ex <= max_exp,
+    };
+}
+
+// ============================================================================
+// CP-203: Natural Open-Loop & Storage Instrumentation (`HdrHist`, `OpenLoopPacer`,
+// `proc_sched_stats`, & `io_amp_report` — 0 allocs, <= 8 KiB!)
+// ============================================================================
+
+const HDR_SUB_BITS:    i64 = 6;   // 64 sub-buckets per power-of-2 octave (<= 1.56% resolution!)
+const HDR_SUB_COUNT:   i64 = 64;
+const HDR_OCTAVES:     i64 = 31;  // Covers 0 ns .. 2^37 ns (~137 seconds!)
+const HDR_NUM_BUCKETS: i64 = 1984; // 31 * 64 = 1984 -> 7,936 B counts + 32 B meta = 7,968 B <= 8 KiB!
+
+struct HdrHist {
+    counts: u32[1984] = [0; 1984],
+    total:  u64       = 0,
+    min_ns: i64       = 9223372036854775807,
+    max_ns: i64       = 0,
+    _pad:   i64       = 0,
+}
+#assert sizeof<HdrHist> <= 8192;
+
+pure fn hdr_bucket_idx(val_ns: i64) -> i64 {
+    if val_ns <= 0 { return 0; }
+    if val_ns < HDR_SUB_COUNT { return val_ns; }
+    let u = val_ns as! u64;
+    let msb = 63 - clz(u);
+    let shift = msb - HDR_SUB_BITS;
+    let oct = shift + 1;
+    if oct >= HDR_OCTAVES { return HDR_NUM_BUCKETS - 1; }
+    let sub = ((u >> (shift as! u64)) as i64) & (HDR_SUB_COUNT - 1);
+    return oct * HDR_SUB_COUNT + sub;
+}
+
+pure fn hdr_bucket_val(idx: i64) -> i64 {
+    if idx <= 0 { return 0; }
+    if idx < HDR_SUB_COUNT { return idx; }
+    let ci = if idx >= HDR_NUM_BUCKETS { HDR_NUM_BUCKETS - 1 } else { idx };
+    let oct = ci / HDR_SUB_COUNT;
+    let sub = ci - oct * HDR_SUB_COUNT;
+    let shift = oct - 1;
+    return (((HDR_SUB_COUNT + sub) as u64) << (shift as! u64)) as! i64;
+}
+
+fn hdr_reset(h: HdrHist&) {
+    for i in 0..HDR_NUM_BUCKETS { h.counts[i] = 0; }
+    h.total = 0;
+    h.min_ns = 9223372036854775807;
+    h.max_ns = 0;
+}
+
+fn hdr_record(h: HdrHist&, val_ns: i64) {
+    let v = if val_ns < 0 { 0 } else { val_ns };
+    let bi = hdr_bucket_idx(v);
+    if h.counts[bi] < 4294967295 { h.counts[bi] += 1; }
+    h.total += 1;
+    if v < h.min_ns { h.min_ns = v; }
+    if v > h.max_ns { h.max_ns = v; }
+}
+
+// Gil Tene Coordinated-Omission (CO) corrected recorder: whenever a stall exceeds `expected_interval_ns`,
+// backfills the omitted synthetic samples `val - interval, val - 2*interval, ...` so pauses cannot hide!
+fn hdr_record_co(h: HdrHist&, val_ns: i64, expected_interval_ns: i64) {
+    let v = if val_ns < 0 { 0 } else { val_ns };
+    hdr_record(h, v);
+    if expected_interval_ns > 0 && v > expected_interval_ns {
+        var missing = v - expected_interval_ns;
+        var steps: i64 = 0;
+        while missing >= expected_interval_ns && steps < 1000000 {
+            hdr_record(h, missing);
+            missing -= expected_interval_ns;
+            steps += 1;
+        }
+    }
+}
+
+pure fn hdr_percentile(h: const HdrHist&, p: f64) -> i64 {
+    if h.total == 0 || !is_finite(p) { return 0; }
+    let pc = clamp(p, 0.0, 100.0);
+    let target_f = (pc / 100.0) * h.total;
+    let target = max(1, ceil(target_f) as! u64);
+    var acc: u64 = 0;
+    for i in 0..HDR_NUM_BUCKETS {
+        let c = h.counts[i] as u64;
+        if c == 0 { continue; }
+        acc += c;
+        if acc >= target {
+            let v = hdr_bucket_val(i);
+            return if v > h.max_ns { h.max_ns } else { v };
+        }
+    }
+    return h.max_ns;
+}
+
+pure fn hdr_p50(h: const HdrHist&) -> i64 = hdr_percentile(h, 50.0);
+pure fn hdr_p95(h: const HdrHist&) -> i64 = hdr_percentile(h, 95.0);
+pure fn hdr_p99(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.0);
+pure fn hdr_p999(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.9);
+pure fn hdr_p9999(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.99);
+
+// Open-loop arrival-schedule pacer (`expected_ns = start_ns + seq * interval_ns`),
+// decoupling intended arrival times from server stalls so tail latency is measured honestly!
+struct OpenLoopPacer {
+    start_ns:    i64 = 0,
+    interval_ns: i64 = 1000,
+    seq:         i64 = 0,
+}
+
+fn pacer_init(target_tps: f64, now_ns: i64 = 0) -> OpenLoopPacer {
+    let t0 = if now_ns > 0 { now_ns } else { clock_ns() };
+    let iv = if is_finite(target_tps) && target_tps > 0.0 {
+        let iv_f = min(3600000000000.0, 1000000000.0 / target_tps);
+        max(1, iv_f as! i64)
+    } else {
+        1000
+    };
+    return OpenLoopPacer { start_ns: t0, interval_ns: iv, seq: 0 };
+}
+
+fn pacer_next_expected_ns(p: OpenLoopPacer&) -> i64 {
+    let exp = p.start_ns + p.seq * p.interval_ns;
+    p.seq += 1;
+    return exp;
+}
+
+// Reads `/proc/self/status` context-switch counters on Linux (graceful zeros on non-Linux).
+struct ProcSchedStats {
+    vol_csw:   i64  = 0,
+    invol_csw: i64  = 0,
+    ok:        bool = false,
+}
+
+fn parse_proc_status_i64(buf: const u8[:], key: const u8[:]) -> i64, bool {
+    let pos = find_bytes(buf, key);
+    if pos < 0 { return 0, false; }
+    var i = pos + key.len;
+    while i < buf.len && (buf[i] == ' ' || buf[i] == '\t') { i += 1; }
+    let s = i;
+    while i < buf.len && buf[i] >= '0' && buf[i] <= '9' { i += 1; }
+    if i <= s { return 0, false; }
+    return parse_int(buf[s..i]);
+}
+
+fn proc_sched_stats() -> ProcSchedStats {
+    if TARGET_OS != "linux" { return ProcSchedStats {}; }
+    var buf: u8[>..] = [];
+    if !read_file("/proc/self/status", buf) { return ProcSchedStats {}; }
+    let v, okv = parse_proc_status_i64(buf[..], "voluntary_ctxt_switches:");
+    let iv, okiv = parse_proc_status_i64(buf[..], "nonvoluntary_ctxt_switches:");
+    return ProcSchedStats { vol_csw: v, invol_csw: iv, ok: okv || okiv };
+}
+
+// Storage & io_uring amplification report (`write_amp`, `bytes/fsync`, `sqes/syscall`).
+struct IoAmpReport {
+    write_amp:        f64 = 0.0,
+    bytes_per_fsync:  f64 = 0.0,
+    sqes_per_syscall: f64 = 0.0,
+}
+
+pure fn io_amp_report(logical_bytes: i64, write_bytes: i64, fsyncs: i64,
+                      sqes: i64 = 0, syscalls: i64 = 0) -> IoAmpReport {
+    let wa = if logical_bytes > 0 { (write_bytes as f64) / logical_bytes } else { 0.0 };
+    let bpf = if fsyncs > 0 { (write_bytes as f64) / fsyncs } else { 0.0 };
+    let sps = if syscalls > 0 { (sqes as f64) / syscalls } else { 0.0 };
+    return IoAmpReport { write_amp: wa, bytes_per_fsync: bpf, sqes_per_syscall: sps };
+}

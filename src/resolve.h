@@ -19,8 +19,8 @@
 
 namespace goose {
 
-inline void ResolveTypeNames(Ast &ast) {
-    BindExpansionNames(ast);
+GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
+    if (start_type == 0) BindExpansionNames(ast);
     // Once per name as written, however many nodes share its detail (a
     // `const` copy, an alias's uses): `detail` is that detail. Reported in
     // the order of the source at the end, rather than of the steps below.
@@ -67,7 +67,8 @@ inline void ResolveTypeNames(Ast &ast) {
     // Classify every parsed name that is not an alias use. A name's detail
     // may be shared with a `const` copy of its node (Ast::ConstOf), which is
     // classified on its own, so the arguments are copied out of it.
-    for (auto t : ast.alltypes) {
+    for (size_t ti = start_type; ti < ast.alltypes.size(); ti++) {
+        auto t = ast.alltypes[ti];
         if (t->kind == TY_GENERIC && t->named->integerparam && !t->named->expansionbinding) {
             auto nm = t->named;
             ErrorAt(t, nm, cat("integer generic parameter ", nm->name, " is a value, not a type"), nm->name);
@@ -76,6 +77,7 @@ inline void ResolveTypeNames(Ast &ast) {
         }
         if (t->kind != TY_UNRESOLVED) continue;
         auto nm = t->named;
+        if (nm->barevariant) continue; // `.Variant { ... }` resolves strictly as expected-enum variant.
         if (auto s = ast.LookupStruct(nm->name, nm->ns)) {
             if (nm->varmode)
                 ErrorAt(t, nm, cat("struct ", nm->name,
@@ -93,7 +95,7 @@ inline void ResolveTypeNames(Ast &ast) {
             t->kind = TY_ENUM;
             t->enu = d;
         } else if (!ast.LookupAlias(nm->name, nm->ns)) {
-            if (SplitName(nm->name, nm->ns).qualified) {
+            if (SplitName(nm->name, nm->ns).qualified && !ast.LookupGlobal(nm->name, nm->ns)) {
                 ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->written.empty() ? nm->name : nm->written);
                 MakeUnknown(t, nm, nm->name);
             } else {
@@ -130,15 +132,28 @@ inline void ResolveTypeNames(Ast &ast) {
                 case TY_REF: unknownin(t->ref->sub, generics); break;
                 case TY_SLICE: unknownin(t->sub, generics); break;
                 case TY_VARIANT: unknownin(t->var->adt, generics); break;
-                case TY_STRUCT: each(t->struc->args); break;
-                case TY_ENUM: each(t->enu->args); break;
+                case TY_STRUCT: {
+                    auto &gs = t->struc->st->generics;
+                    for (size_t i = 0; i < t->struc->args.size(); i++)
+                        if (i >= gs.size() || !gs[i].isconst) unknownin(t->struc->args[i], generics);
+                    if (t->struc->st->isanon)
+                        for (auto &f : t->struc->st->fields) unknownin(f.type, generics);
+                    break;
+                }
+                case TY_ENUM: {
+                    auto &gs = t->enu->en->generics;
+                    for (size_t i = 0; i < t->enu->args.size(); i++)
+                        if (i >= gs.size() || !gs[i].isconst) unknownin(t->enu->args[i], generics);
+                    break;
+                }
                 case TY_UNRESOLVED: each(t->named->args); break;
                 case TY_FN: each(t->fn->args); each(t->fn->rets); break;
                 default: break;
             }
         };
     for (auto st : ast.structs)
-        for (auto &f : st->fields) unknownin(f.type, &st->generics);
+        if (!st->isanon)
+            for (auto &f : st->fields) unknownin(f.type, &st->generics);
     for (auto en : ast.enums)
         for (auto &v : en->variants)
             for (auto &f : v.fields) unknownin(f.type, &en->generics);
@@ -177,19 +192,24 @@ inline void ResolveTypeNames(Ast &ast) {
             case TY_REF: checkaliases(t->ref->sub); break;
             case TY_SLICE: checkaliases(t->sub); break;
             case TY_VARIANT: checkaliases(t->var->adt); break;
-            case TY_STRUCT: each(t->struc->args); break;
+            case TY_STRUCT:
+                each(t->struc->args);
+                if (t->struc->st->isanon)
+                    for (auto &f : t->struc->st->fields) if (f.type) checkaliases(f.type);
+                break;
             case TY_ENUM: each(t->enu->args); break;
             case TY_FN: each(t->fn->args); each(t->fn->rets); break;
             default: break;
         }
     };
-    for (auto a : ast.aliases) checkaliases(a->type);
+    if (start_type == 0) for (auto a : ast.aliases) checkaliases(a->type);
 
     // Substitute alias uses: the use-site node becomes a copy of the target
     // type (sharing its detail), keeping its own source line for diagnostics.
     // A `..` on the use gets a fresh detail with the flag set instead. Either
     // way the node is marked as an alias use (TypeExpr::aliasuse).
     auto substitute = [&](TypeExpr *t) {
+        if (t->kind != TY_UNRESOLVED || t->named->barevariant) return;
         auto use = t->named;
         // The use names the alias, whatever else it says wrongly.
         if (!use->args.empty())
@@ -233,10 +253,14 @@ inline void ResolveTypeNames(Ast &ast) {
     // reaches its fully resolved target in one step, even for forward names.
     for (auto t : targets) substitute(t);
     for (auto a : ast.aliases) if (a->type->kind == TY_UNRESOLVED) substitute(a->type);
-    for (auto t : ast.alltypes) if (t->kind == TY_UNRESOLVED) substitute(t);
+    for (size_t ti = start_type; ti < ast.alltypes.size(); ti++) {
+        auto t = ast.alltypes[ti];
+        if (t->kind == TY_UNRESOLVED) substitute(t);
+    }
 
     // Variant lookup runs last, when every ADT name is resolved.
-    for (auto t : ast.alltypes) {
+    for (size_t ti = start_type; ti < ast.alltypes.size(); ti++) {
+        auto t = ast.alltypes[ti];
         if (t->kind != TY_VARIANT) continue;
         auto adt = t->var->adt;
         if (adt->kind == TY_STRUCT && adt->struc->st->unknown) {

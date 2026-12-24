@@ -6,6 +6,22 @@
 
 # The Goose Programming Language
 
+> **Gfork** — the official fork of [aardappel/goose](https://github.com/aardappel/goose),
+> tracking upstream `master` (`6a4acbf2`, `0` commits behind) on branch `fork` (**Phases 0 & 11–51 Complete**, `f5503d0e`).
+> It adds Z3 contracts, Spacer CHC, `QF_LRA`, `.note.gfork.cert` & `--verdict=full`, unified BLAKE3 CAS,
+> compile-time execution (`#run`, `#platform`, `app::wire`, `#!expr` notes, 22 reflection tables),
+> 3-cone `#sm::machine`, `#record`/`#policy`/`#migrate`/`#view`/`#query`, `@spec::*`/`@law::*`/`#doc`,
+> resident incremental `goose dev`, verified CUDA/Vulkan/WGSL GPU compute (`#gpu::kernel` + GPU BFS v2),
+> completion `io_ring` (`io_uring`/IOCP), `gfork-tla-v1.0` (`goose tla` 24 verbs + `Endive`/`QD-Hunt`/WASM),
+> hosted `--shared` + `goose bindgen` (6 polyglot SDKs, Arrow C Data, Browser `OpfsBlockDev`, Polyglot Formal Oracle),
+> the 6-binary agent CLI & verified memory suite (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk`),
+> verified storage/CRDT/VSR/S3-CAS/search/ledger/opt/PRISM/ML/superopt packages, and a SIMD/SWAR/FastLanes/ML-KEM standard library:
+> see [docs/benchmarks.md](docs/benchmarks.md), [docs/gfork_capability_matrix.md](docs/gfork_capability_matrix.md),
+> [docs/gfork_verification_and_formal.md](docs/gfork_verification_and_formal.md),
+> [docs/gfork_tla_adoption_guide.md](docs/gfork_tla_adoption_guide.md),
+> [docs/fork_changes.md](docs/fork_changes.md), [docs/agents.md](docs/agents.md), and
+> [HANDOVER.md](HANDOVER.md).
+
 A memory-safe systems language with no heap allocator, garbage collector, or
 lifetime annotations. In this repository's benchmarks, Goose runs faster than
 C++ and Rust while using less memory.
@@ -537,8 +553,8 @@ build/goose samples/01_tour.goose
 Or build an executable, which is written beside the source. The compiler
 finds a C compiler on the machine (`goose toolchain` shows which one) and
 links the generated C with the runtime and any native modules the program
-uses, including graphics. Programs that use threads must be built this way,
-since TinyCC cannot place thread-local storage.
+uses, including graphics. `goose run` runs single-threaded and threaded programs
+in-process via TinyCC (use `goose build -O2` for optimized binaries and benchmarks).
 
 ```bash
 build/goose build samples/01_tour.goose && samples/01_tour
@@ -598,15 +614,13 @@ has the configuration for Neovim, Helix and Emacs.
   order, from a language tour and JSON parser to a threaded Mandelbrot, a
   pool-based file tree, a GPU spinning cube, a 3D physics stress test, and a
   Nuklear to-do app.
-* [Standard library](docs/stdlib.md): twenty-one modules, all written in readable
-  Goose under `stdlib/`. They include `gfx` for graphics on SDL3's GPU API ([how
-  it is built](https://github.com/aardappel/goose_gfx/blob/main/docs/gfx.md))
-  and `physics` for rigid body physics on Box3D ([how it is
-  built](https://github.com/aardappel/goose_physics/blob/main/docs/physics.md)).
-  The `ui` module provides fonts, [text rendering and game
-  HUDs](docs/stdlib.md#text-rendering-and-game-huds). It also provides windows
-  and widgets on Nuklear, drawn through gfx ([how it is
-  built](https://github.com/aardappel/goose_gfx/blob/main/docs/ui.md)).
+* [Standard library](docs/stdlib.md): 97 modules (112 incl. `platform/` & `specs/`), all written in readable
+  Goose under `stdlib/`. They include core collections (`dictionary`, `ordered_dictionary`,
+  `string_dictionary`, `slot_pool`, `slice_pool`, `bits`, `csr`), `time`, SIMD/SWAR/formats (`swar`, `vsimd`, `sort_simd`, `json`, `csv`,
+  `dust`, `base64`, `regex`, `blake3`, `zstd`, `gzip`, `brotli`, `lz4`), web/crypto/storage (`http`, `html`, `sse`, `crypto`, `io_ring`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_columns`, `parquet`, `arrow_ipc`),
+  verification (`tla`, `spec`, `law`, `sim`, `linearize`, `elle`, `egraph`, `cap`, `checks`, `test`, `gpu`, `gpu_bfs`),
+  native packages (`gfx` on SDL3 GPU, `physics` on Box3D, `ui` on Nuklear, `audio`, `sqlite`, `tcp`, `http_io`, `tls_crypto`, `cuda_rt`, `vk_rt`),
+  and 15 pure-Goose `gfork_*` domain packages (`gfork_tla`, `gfork_cluster`, `gfork_bridge`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_ml`, `gfork_mem`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, `gfork_pack`).
 * [The command line](docs/command_line.md): every command and option of
   `goose`, from running and building to writing the C yourself, the
   formatter and the language server.

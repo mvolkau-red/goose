@@ -1,0 +1,3 @@
+// Stage 47B: Zero-Copy Apache Arrow C Data native release callback (`packages/gfork_bridge`).
+c_sources = ["src/arrow_c.c"];
+exclude = ["roc_host"];

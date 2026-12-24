@@ -1,0 +1,6 @@
+<p>Hello ${literal}</p>
+<div>&lt;bob&gt;&amp;&quot;alice&quot; (42) <b>VIP</b></div>
+true false
+3
+0.0.0.0:9090:true
+OK

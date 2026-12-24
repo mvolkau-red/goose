@@ -66,8 +66,19 @@
    aliases keep the underlying C types and their calling conventions. */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_ALIGN1 __attribute__((aligned(1)))
+#define GS_ALIGN_PRE(n)
+#define GS_ALIGN_POST(n) __attribute__((aligned(n)))
+#define GS_ASSUME_ALIGNED(p, n) __builtin_assume_aligned((p), (n))
+#elif defined(_MSC_VER)
+#define GS_ALIGN1
+#define GS_ALIGN_PRE(n) __declspec(align(n))
+#define GS_ALIGN_POST(n)
+#define GS_ASSUME_ALIGNED(p, n) (p)
 #else
 #define GS_ALIGN1
+#define GS_ALIGN_PRE(n)
+#define GS_ALIGN_POST(n)
+#define GS_ASSUME_ALIGNED(p, n) (p)
 #endif
 typedef int16_t gs_i16 GS_ALIGN1;
 typedef int32_t gs_i32 GS_ALIGN1;
@@ -128,11 +139,30 @@ typedef double gs_f64 GS_ALIGN1;
 #ifndef GS_MAX_STACKS
 #define GS_MAX_STACKS 1024
 #endif
+#ifndef GS_GROW_CHECK
+#if defined(__wasm__) || defined(__wasi__) || defined(GS_HOSTED_LIB)
+#define GS_GROW_CHECK 1
+#else
+#define GS_GROW_CHECK 0
+#endif
+#endif
 #ifndef GS_STACK_RESERVE
+#if defined(__wasm64__)
+#define GS_STACK_RESERVE (4ull << 20)     /* Initial partition per stack on wasm64. */
+#elif defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_RESERVE (256ull << 10)   /* Compact 256 KiB partition on wasm32 (tail grows in-place!). */
+#elif defined(GS_HOSTED_LIB)
+#define GS_STACK_RESERVE (16ull << 20)    /* H4: Compact 16 MiB VA per stack for 64+ foreign ThreadPool threads. */
+#else
 #define GS_STACK_RESERVE (2048ull << 20)  /* Address space reserved per stack. */
 #endif
+#endif
 #ifndef GS_STACK_GAP
+#if defined(__wasi__) || defined(__wasm__) || defined(GS_HOSTED_LIB)
+#define GS_STACK_GAP 0ull
+#else
 #define GS_STACK_GAP (1ull << 20)   /* Unmapped tail so runaway growth aborts. */
+#endif
 #endif
 /* The address space the program means to spend on data stack regions over
    every thread program at once, which is what caps hardware_threads()
@@ -140,7 +170,11 @@ typedef double gs_f64 GS_ALIGN1;
    worker's. Not enforced at reservation; what the platform refuses is
    retried smaller (gs_reserve_region). */
 #ifndef GS_STACK_BUDGET
+#if defined(__wasi__) || defined(__wasm__)
+#define GS_STACK_BUDGET (1024ull << 20)
+#else
 #define GS_STACK_BUDGET (32ull << 40)
+#endif
 #endif
 #ifndef GS_STACK_STATS
 #define GS_STACK_STATS 0    /* 1: each thread program reports its stack use as it ends. */
@@ -155,12 +189,58 @@ typedef double gs_f64 GS_ALIGN1;
 #error "GS_STACK_RESERVE exceeds the 2^48 limit (goose_spec.md 10.4)"
 #endif
 
-#ifdef _MSC_VER
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define GS_NORETURN __attribute__((noreturn, cold, noinline))
+#if defined(GS_KEEP_VERIFIED_SYMS) && GS_KEEP_VERIFIED_SYMS
+#define GS_NOINLINE __attribute__((noinline, used))
+#else
+#define GS_NOINLINE __attribute__((noinline))
+#endif
+#define GS_HOT __attribute__((hot))
+#define GS_COLD __attribute__((cold))
+#define GS_LIKELY(x) __builtin_expect(!!(x), 1)
+#define GS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_unpredictable)
+#define GS_UNPREDICTABLE(x) __builtin_unpredictable(!!(x))
+#endif
+#endif
+#ifndef GS_UNPREDICTABLE
+#define GS_UNPREDICTABLE(x) (!!(x))
+#endif
+#elif defined(_MSC_VER)
 #define GS_NORETURN __declspec(noreturn)
 #define GS_NOINLINE __declspec(noinline)
+#define GS_HOT
+#define GS_COLD
+#define GS_LIKELY(x) (!!(x))
+#define GS_UNLIKELY(x) (!!(x))
+#define GS_UNPREDICTABLE(x) (!!(x))
 #else
 #define GS_NORETURN __attribute__((noreturn))
 #define GS_NOINLINE __attribute__((noinline))
+#define GS_HOT
+#define GS_COLD
+#define GS_LIKELY(x) (!!(x))
+#define GS_UNLIKELY(x) (!!(x))
+#define GS_UNPREDICTABLE(x) (!!(x))
+#endif
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__) && defined(__x86_64__)
+static inline uint64_t gs_select_cmov_u64(uint8_t cond, uint64_t a, uint64_t b) {
+    uint64_t out = b;
+    __asm__("testb %1, %1\n\tcmovneq %2, %0" : "+r"(out) : "r"(cond), "rm"(a) : "cc");
+    return out;
+}
+#define GS_SELECT_SCALAR(T, c, a, b) ((T)gs_select_cmov_u64((uint8_t)(!!(c)), (uint64_t)(a), (uint64_t)(b)))
+#elif defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__) && defined(__aarch64__)
+static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b) {
+    uint64_t out;
+    __asm__("cmp %w1, #0\n\tcsel %0, %2, %3, ne" : "=r"(out) : "r"(cond), "r"(a), "r"(b) : "cc");
+    return out;
+}
+#define GS_SELECT_SCALAR(T, c, a, b) ((T)gs_select_cmov_u64((uint32_t)(!!(c)), (uint64_t)(a), (uint64_t)(b)))
+#else
+#define GS_SELECT_SCALAR(T, c, a, b) (GS_UNPREDICTABLE(c) ? (a) : (b))
 #endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
@@ -172,7 +252,7 @@ typedef double gs_f64 GS_ALIGN1;
 #define GS_INLINE inline
 #endif
 
-#if GS_NEED_THREADS || GS_PAR
+#if (GS_NEED_THREADS || GS_PAR) && !defined(__wasi__) && !defined(__wasm__)
 #ifdef _MSC_VER
 #define GS_TLS __declspec(thread)
 #else
@@ -237,8 +317,15 @@ typedef struct {
     int line;
 } gs_loc;
 
+typedef struct {
+    const char *file;
+    int line;
+    int err;
+} gs_trap;
+
 GS_API GS_NORETURN void gs_panic(const char *msg);
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line);
+GS_API GS_NORETURN void gs_abort_loc(const gs_trap *t);
 /* The program's own abort(msg) (§9.3): the message is Goose bytes, not a C
    string, so it goes out with an explicit length. */
 GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,
@@ -247,7 +334,14 @@ GS_API GS_NORETURN void gs_exit(int64_t code);
 /* Growth from the data stack whose top is `at` that no region could hold,
    reported as the fault handler reports an overrun into the guard gap. */
 GS_API GS_NORETURN void gs_stack_overflow(const void *at);
+/* Where the columns of an array of an soa struct go (runtime_impl.h). */
+GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int write);
+/* The arrays a trim_memory below this call may find live (runtime_impl.h). */
+GS_API int gs_cols_mark(void);
+GS_API void gs_cols_note(const void *h);
+GS_API void gs_cols_release(int mark);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
+GS_API GS_NORETURN void gs_idxfail_at(int64_t i, int64_t n, const gs_loc *at);
 /* chunk(k, n) and chunk_at(bounds, k) (§3.3): the k-th run's bounds, lo
    and one past its end. chunk cuts len into n runs whose lengths differ by
    at most one, the longer ones first; chunk_at takes the k-th pair of a
@@ -279,8 +373,11 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
    one the C compiler knows does not return, also where gs_idxfail is in the
    runtime object. */
 #define GS_IDX(i, n, f, l) \
-    ((uint64_t)(i) < (uint64_t)(n) ? (i) \
-                                   : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+    (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
+                                              : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+#define GS_IDX_AT(i, n, at) \
+    (GS_LIKELY((uint64_t)(i) < (uint64_t)(n)) ? (i) \
+                                              : (gs_idxfail_at((int64_t)(i), (n), (at)), (int64_t)0))
 
 /* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
    in debug builds, an optimizer hint in release. */
@@ -292,6 +389,19 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 #define GS_UNREACHABLE(f, l) __builtin_unreachable()
 #else
 #define GS_UNREACHABLE(f, l) ((void)0)
+#endif
+
+/* The compiler's word on a loop (CodeGen::IterationsIndependent): no iteration
+   reads what another stores, so the C compiler need not check for it. Put on
+   the line before the `for`. */
+#if defined(__clang__)
+#define GS_IVDEP _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(_MSC_VER)
+#define GS_IVDEP __pragma(loop(ivdep))
+#elif defined(__GNUC__) && !defined(__TINYC__)
+#define GS_IVDEP _Pragma("GCC ivdep")
+#else
+#define GS_IVDEP
 #endif
 
 /* A coroutine's resume jumps into the middle of its function, where every C
@@ -359,6 +469,13 @@ typedef double gs_vf64_8 __attribute__((vector_size(64), aligned(1), may_alias))
 typedef float gs_vf32_4 __attribute__((vector_size(16), aligned(1), may_alias));
 typedef float gs_vf32_8 __attribute__((vector_size(32), aligned(1), may_alias));
 typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias));
+typedef uint8_t gs_vu8_16 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef uint8_t gs_vu8_32 __attribute__((vector_size(32), aligned(1), may_alias));
+typedef uint16_t gs_vu16_16 __attribute__((vector_size(32), aligned(1), may_alias));
+typedef uint32_t gs_vu32_4 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef uint32_t gs_vu32_8 __attribute__((vector_size(32), aligned(1), may_alias));
+typedef uint64_t gs_vu64_2 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias));
 #define GS_VLD(V, p) (*(const V *)(const void *)(p))
 #define GS_VST(V, p, x) ((void)(*(V *)(void *)(p) = (x)))
 #else
@@ -366,7 +483,7 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_VEC 0
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__)
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
 #define GS_SIMD_BASE 2
 #elif defined(__AVX2__)
@@ -381,8 +498,7 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_SIMD_BASE 0
 #endif
 
-#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && \
-    !defined(__TINYC__)
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__)
 #ifndef GS_SIMD
 #define GS_SIMD 2
 #endif
@@ -400,7 +516,6 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #undef GS_SIMD
 #define GS_SIMD 0
 #endif
-
 /* Whether level lv is built above the baseline, and whether a function has
    a version at it (EmitSimdVersions), given whether it is a simd fn
    (declared) and whether it holds a simd for the compiler lowered to lanes
@@ -430,62 +545,189 @@ typedef float gs_vf32_16 __attribute__((vector_size(64), aligned(1), may_alias))
 #define GS_SIMD_LOOP
 #endif
 
-#if GS_SIMD >= 1
-#define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt")))
-#define GS_SIMD_TARGET2 \
-    __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt")))
+/* Track 39B-F*: Unified single-source-of-truth CPU/ISA capability bitmask.
+   Collapses duplicate CPUID probes across runtime.h, runtime_impl.h, and runtime_os.h,
+   and exposes `vsimd::caps()` to Goose code (e.g. `blake3.goose` AVX2 gating). */
+#define GS_CAP_SSSE3    (1ull << 0)
+#define GS_CAP_SSE42    (1ull << 1)
+#define GS_CAP_PCLMUL   (1ull << 2)
+#define GS_CAP_POPCNT   (1ull << 3)
+#define GS_CAP_FMA      (1ull << 4)
+#define GS_CAP_AVX2     (1ull << 5)
+#define GS_CAP_BMI12    (1ull << 6)
+#define GS_CAP_LZCNT    (1ull << 7)
+#define GS_CAP_AVX512   (1ull << 8)
+#define GS_CAP_RDTSCP   (1ull << 9)
+#define GS_CAP_NEON     (1ull << 10)
+#define GS_CAP_WASM128  (1ull << 11)
+
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
+#include <intrin.h>
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
+static inline uint64_t gs_hw_caps_detect(void) {
+    uint64_t caps = 0;
+#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+    uint32_t r[4] = {0, 0, 0, 0};
 #if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
-static inline void gs_cpuid(uint32_t leaf, uint32_t r[4]) {
-    int v[4];
-    __cpuidex(v, (int)leaf, 0);
-    r[0] = (uint32_t)v[0], r[1] = (uint32_t)v[1], r[2] = (uint32_t)v[2], r[3] = (uint32_t)v[3];
-}
-static inline uint32_t gs_xcr0(void) { return (uint32_t)_xgetbv(0); }
+    int ri[4];
+    __cpuid(ri, 0);
+    uint32_t max_leaf = (uint32_t)ri[0];
+    if (max_leaf >= 1) {
+        __cpuid(ri, 1);
+        r[2] = (uint32_t)ri[2];
+    }
 #else
-static inline void gs_cpuid(uint32_t leaf, uint32_t r[4]) {
-    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0), "c"(0));
+    uint32_t max_leaf = r[0];
+    if (max_leaf >= 1)
+        __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(1), "c"(0));
+    else
+        r[2] = 0;
+#endif
+    if (r[2] & (1u << 9))  caps |= GS_CAP_SSSE3;
+    if (r[2] & (1u << 20)) caps |= GS_CAP_SSE42;
+    if (r[2] & (1u << 1))  caps |= GS_CAP_PCLMUL;
+    if (r[2] & (1u << 23)) caps |= GS_CAP_POPCNT;
+    if (max_leaf >= 7 && ((r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        uint32_t xcr0 = (uint32_t)_xgetbv(0);
+#else
+        uint32_t xcr0 = 0, xhi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(xhi) : "c"(0));
+        (void)xhi;
+#endif
+        if ((xcr0 & 0x6u) == 0x6u) {
+            if (r[2] & (1u << 12)) caps |= GS_CAP_FMA;
+            uint32_t b7 = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+            __cpuidex(ri, 7, 0);
+            b7 = (uint32_t)ri[1];
+#else
+            __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(7), "c"(0));
+            b7 = r[1];
+#endif
+            if (b7 & (1u << 5)) caps |= GS_CAP_AVX2;
+            if ((b7 & ((1u << 3) | (1u << 8))) == ((1u << 3) | (1u << 8))) caps |= GS_CAP_BMI12;
+            if ((xcr0 & 0xe0u) == 0xe0u &&
+                (b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) ==
+                    (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
+                caps |= GS_CAP_AVX512;
+        }
+    }
+    uint32_t ext_max = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    __cpuid(ri, (int)0x80000000u);
+    ext_max = (uint32_t)ri[0];
+    if (ext_max >= 0x80000001u) {
+        __cpuid(ri, (int)0x80000001u);
+        if ((uint32_t)ri[2] & (1u << 5))  caps |= GS_CAP_LZCNT;
+        if ((uint32_t)ri[3] & (1u << 27)) caps |= GS_CAP_RDTSCP;
+    }
+#else
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0x80000000u), "c"(0));
+    ext_max = r[0];
+    if (ext_max >= 0x80000001u) {
+        __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0x80000001u), "c"(0));
+        if (r[2] & (1u << 5))  caps |= GS_CAP_LZCNT;
+        if (r[3] & (1u << 27)) caps |= GS_CAP_RDTSCP;
+    }
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+    caps |= GS_CAP_NEON;
+#elif defined(__wasm_simd128__)
+    caps |= GS_CAP_WASM128;
+#endif
+#if !defined(__wasm__)
+    /* CP-035: One-time GOOSE_NO_HW=all|avx2|avx512|ssse3|sse42|crc32|pclmul|aes|sha|bmi2|fma|neon mask
+       evaluated once inside gs_hw_caps_detect() before caching (0.0% hot-path tax). */
+    {
+        const char *nohw = getenv("GOOSE_NO_HW");
+        if (nohw && *nohw) {
+            uint64_t mask = 0;
+            const char *p = nohw;
+            while (*p) {
+                while (*p == ',' || *p == ' ' || *p == '\t') p++;
+                const char *s = p;
+                while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+                size_t n = (size_t)(p - s);
+                if (n == 3 && memcmp(s, "all", 3) == 0) mask = ~(uint64_t)0;
+                else if (n == 4 && memcmp(s, "avx2", 4) == 0) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+                else if (n == 6 && memcmp(s, "avx512", 6) == 0) mask |= GS_CAP_AVX512;
+                else if (n == 5 && memcmp(s, "ssse3", 5) == 0) mask |= GS_CAP_SSSE3 | GS_CAP_AVX2 | GS_CAP_AVX512;
+                else if (n == 5 && memcmp(s, "sse42", 5) == 0) mask |= GS_CAP_SSE42;
+                else if (n == 5 && memcmp(s, "crc32", 5) == 0) mask |= GS_CAP_SSE42 | GS_CAP_PCLMUL;
+                else if (n == 6 && memcmp(s, "pclmul", 6) == 0) mask |= GS_CAP_PCLMUL;
+                else if (n == 4 && memcmp(s, "bmi2", 4) == 0) mask |= GS_CAP_BMI12 | GS_CAP_LZCNT;
+                else if (n == 3 && memcmp(s, "fma", 3) == 0) mask |= GS_CAP_FMA;
+                else if (n == 4 && memcmp(s, "neon", 4) == 0) mask |= GS_CAP_NEON;
+                else if ((n == 3 && memcmp(s, "aes", 3) == 0) || (n == 3 && memcmp(s, "sha", 3) == 0))
+                    mask |= GS_CAP_PCLMUL | GS_CAP_SSSE3;
+            }
+            /* Enforce x86 ISA dependency closure so caps never disagrees with gs_scan_init(). */
+            if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+            if (mask & GS_CAP_AVX2)  mask |= GS_CAP_AVX512 | GS_CAP_FMA;
+            caps &= ~mask;
+        }
+    }
+#endif
+    return caps;
 }
-static inline uint32_t gs_xcr0(void) {
-    uint32_t lo, hi;
-    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    (void)hi;
-    return lo;
+
+#if defined(__TINYC__)
+GS_API uint64_t gs_hw_caps_rt(void);
+static inline uint64_t gs_hw_caps(void) {
+    static uint64_t cached = 0;
+    uint64_t v = cached;
+    if (!v) {
+        v = gs_hw_caps_rt() | (1ull << 63);
+        cached = v;
+    }
+    return v & ~(1ull << 63);
 }
+#else
+static inline uint64_t gs_hw_caps(void) {
+    static uint64_t cached = 0;
+#if (defined(__GNUC__) || defined(__clang__))
+    uint64_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!v) {
+        v = gs_hw_caps_detect() | (1ull << 63);
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    uint64_t v = (uint64_t)__iso_volatile_load64((const volatile __int64 *)&cached);
+    if (!v) {
+        v = gs_hw_caps_detect() | (1ull << 63);
+        _InterlockedExchange64((volatile long long *)&cached, (long long)v);
+    }
+#else
+    uint64_t v = cached;
+    if (!v) {
+        v = gs_hw_caps_detect() | (1ull << 63);
+        cached = v;
+    }
+#endif
+    return v & ~(1ull << 63);
+}
+#endif
+
+#if GS_SIMD >= 1
+#define GS_SIMD_TARGET1 __attribute__((target("avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
+#define GS_SIMD_TARGET2 \
+    __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma,bmi,bmi2,lzcnt,popcnt,sse4.2,pclmul")))
 #endif
 
 /* The highest level both the CPU and the operating system support (the OS
-   has to save the wider registers: XGETBV's XCR0). */
+   has to save the wider registers: XGETBV's XCR0). Kept outside `#if GS_SIMD >= 1`
+   so MSVC `runtime_lanes.h` and `GS_SIMD_BASE >= 1` (`--simd`) can always call it. */
 static inline int gs_simd_detect(void) {
-    uint32_t r[4], b7, xcr0;
-    gs_cpuid(0, r);
-    if (r[0] < 7) return 0;
-    gs_cpuid(1, r);
-    /* OSXSAVE, AVX, POPCNT, FMA. */
-    if ((r[2] & (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12)) !=
-        (1u << 27 | 1u << 28 | 1u << 23 | 1u << 12))
-        return 0;
-    xcr0 = gs_xcr0();
-    if ((xcr0 & 0x6) != 0x6) return 0;                  /* XMM and YMM state. */
-    gs_cpuid(7, r);
-    b7 = r[1];
-    if ((b7 & (1u << 5 | 1u << 3 | 1u << 8)) != (1u << 5 | 1u << 3 | 1u << 8))
-        return 0;                                       /* AVX2, BMI1, BMI2. */
-    gs_cpuid(0x80000000u, r);
-    if (r[0] < 0x80000001u) return 0;
-    gs_cpuid(0x80000001u, r);
-    if (!(r[2] & (1u << 5))) return 0;                  /* LZCNT. */
-    if ((xcr0 & 0xe0) != 0xe0) return 1;                /* Opmask and ZMM state. */
-    /* AVX512F, DQ, CD, BW, VL. */
-    if ((b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) !=
-        (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
-        return 1;
-    return 2;
+    uint64_t caps = gs_hw_caps();
+    uint64_t need1 = GS_CAP_AVX2 | GS_CAP_BMI12 | GS_CAP_LZCNT |
+                     GS_CAP_POPCNT | GS_CAP_FMA | GS_CAP_SSE42 | GS_CAP_PCLMUL;
+    if ((caps & need1) != need1) return 0;
+    if (caps & GS_CAP_AVX512) return 2;
+    return 1;
 }
-#endif
 
 /* The level a function's versions are chosen by: the CPU's, capped at
    GS_SIMD, detected at the first call and kept. Every thread computes the
@@ -690,13 +932,13 @@ static int gs_memeq(const void *a, const void *b, size_t n) {
    narrow signed division, which also checks that the quotient fits (-128 /
    -1 in i8), is a function. */
 #define GS_DIVU(T, a, b, f, l) \
-    ((T)(b) ? (T)((T)(a) / (T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((T)(a) / (T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODU(T, a, b, f, l) \
-    ((T)(b) ? (T)((T)(a) % (T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((T)(a) % (T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_DIVS(T, a, b, f, l) \
-    ((T)(b) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
+    (GS_LIKELY((T)(b) != 0) ? (T)((int64_t)(T)(a) / (int64_t)(T)(b)) : (gs_divfail((f), (l)), (T)0))
 #define GS_MODS(T, t, a, b, f, l) \
-    ((T)(b) == 0 ? (gs_divfail((f), (l)), (T)0) \
+    (GS_UNLIKELY((T)(b) == 0) ? (gs_divfail((f), (l)), (T)0) \
      : (T)(((t) = (int64_t)(T)(a) % (int64_t)(T)(b)) < 0 \
                ? (t) + ((T)(b) < 0 ? -(int64_t)(T)(b) : (int64_t)(T)(b)) : (t)))
 
@@ -712,14 +954,14 @@ static int gs_memeq(const void *a, const void *b, size_t n) {
 #define gs_mod_i16(t, a, b, f, l) GS_MODS(int16_t, t, a, b, f, l)
 #define gs_mod_i32(t, a, b, f, l) GS_MODS(int32_t, t, a, b, f, l)
 #define gs_div_i64(a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(a) == INT64_MIN && (int64_t)(b) == -1 ? (gs_divovf((f), (l)), (int64_t)0) \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(a) == INT64_MIN && (int64_t)(b) == -1) ? (gs_divovf((f), (l)), (int64_t)0) \
      : (int64_t)(a) / (int64_t)(b))
 /* i64.min % -1 would trap, and is exactly 0 as every x % -1 is; |b| is
    unsigned, so a divisor of i64.min (unrepresentable negated) works. */
 #define gs_mod_i64(t, a, b, f, l) \
-    ((int64_t)(b) == 0 ? (gs_divfail((f), (l)), (int64_t)0) \
-     : (int64_t)(b) == -1 ? (int64_t)0 \
+    (GS_UNLIKELY((int64_t)(b) == 0) ? (gs_divfail((f), (l)), (int64_t)0) \
+     : GS_UNLIKELY((int64_t)(b) == -1) ? (int64_t)0 \
      : ((t) = (int64_t)(a) % (int64_t)(b)) < 0 \
          ? (int64_t)((uint64_t)(t) + ((int64_t)(b) < 0 ? 0u - (uint64_t)(int64_t)(b) \
                                                        : (uint64_t)(int64_t)(b))) \
@@ -1019,7 +1261,12 @@ static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
    range take the wrap, out of line. */
 static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     if (!(d > -INFINITY && d < INFINITY)) return 0;
+#if defined(__TINYC__) && defined(_WIN32)
+    double td = d >= 0.0 ? floor(d) : ceil(d);
+    d = fmod(td, 18446744073709551616.0);
+#else
     d = fmod(trunc(d), 18446744073709551616.0);
+#endif
     if (d < 0) d += 18446744073709551616.0;
     return (int64_t)(uint64_t)d;
 }
@@ -1118,7 +1365,8 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
 #ifndef GS_SPMD
 #define GS_SPMD 1
 #endif
-#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN)
+#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN) || \
+    ((defined(__wasm__) || defined(__wasi__)) && !defined(__wasm_simd128__))
 #undef GS_SPMD
 #define GS_SPMD 0
 #endif
@@ -1846,7 +2094,44 @@ static GS_NOINLINE GS_NORETURN void gs_vidxfail(int64_t b, int64_t w, int64_t n,
 
 typedef struct {
     uint8_t *top;
+#if GS_GROW_CHECK
+    uint8_t *lim;
+#endif
 } gs_stack;
+
+GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#if GS_GROW_CHECK
+#define GS_RESERVE(stk, top, n) \
+    do { \
+        uint64_t gs_n_ = (uint64_t)(n); \
+        uintptr_t gs_t_ = (uintptr_t)(top); \
+        uintptr_t gs_l_ = (uintptr_t)(stk)->lim; \
+        if (GS_UNLIKELY(gs_t_ > gs_l_ || gs_n_ > (uint64_t)(gs_l_ - gs_t_))) \
+            gs_grow_or_overflow((stk), (top), gs_n_); \
+    } while (0)
+#define GS_RESERVE_MUL(stk, top, cnt, esz) \
+    do { \
+        uint64_t gs_c_ = (uint64_t)(cnt); \
+        uint64_t gs_e_ = (uint64_t)(esz); \
+        uintptr_t gs_t_ = (uintptr_t)(top); \
+        uintptr_t gs_l_ = (uintptr_t)(stk)->lim; \
+        if (GS_UNLIKELY(gs_t_ > gs_l_ || (gs_e_ != 0 && gs_c_ > (uint64_t)(gs_l_ - gs_t_) / gs_e_))) { \
+            if (gs_e_ != 0 && gs_c_ > UINT64_MAX / gs_e_) gs_stack_overflow((top)); \
+            gs_grow_or_overflow((stk), (top), gs_c_ * gs_e_); \
+        } \
+    } while (0)
+#define GS_COLS_CHECK(base, ncols, new_len) \
+    do { \
+        int64_t gs_cap_ = 0; \
+        memcpy(&gs_cap_, (const uint8_t *)(base) - 8 * (int64_t)(ncols), 8); \
+        if (GS_UNLIKELY((int64_t)(new_len) > gs_cap_ || (int64_t)(new_len) < 0)) \
+            gs_stack_overflow((base)); \
+    } while (0)
+#else
+#define GS_RESERVE(stk, top, n)             ((void)0)
+#define GS_RESERVE_MUL(stk, top, cnt, esz)  ((void)0)
+#define GS_COLS_CHECK(base, ncols, new_len) ((void)0)
+#endif
 
 /* The program defines what goose.h gives C compiled on its own (gs_stack
    here, gs_rhdr, gs_rref and gs_bld_append after the generated types), so
@@ -1870,6 +2155,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
                         int abort_on_fail);
 /* A fresh region, registered to the calling thread program. */
 GS_API uint8_t *gs_reserve_region(gs_stack *stack);
+GS_API void gs_wasm_promote_tail(gs_stack *stack);
 /* The calling thread program's stack use, on stderr (GS_STACK_STATS):
    `stacks` is how many of its indexed data stacks exist. */
 GS_API void gs_stack_stats(int64_t stacks);
@@ -1881,6 +2167,19 @@ GS_API void gs_release_regions(void);
    what handled faults before the runtime started does again. A thread
    program still running is a runtime error. */
 GS_API void gs_rt_stop(void);
+#ifdef GS_HOSTED_LIB
+/* H1/H3: Hosted dylib panic-to-TLS error bridge, thread-safe init lock, and thread-exit auto-detach.
+   GS_HOSTED_API expands to GS_API without matching `^GS_API ` in jit_symbols.inc scraping. */
+#define GS_HOSTED_API GS_API
+GS_HOSTED_API const char *gs_last_error_get(int64_t *out_len);
+GS_HOSTED_API void gs_last_error_clear(void);
+GS_HOSTED_API void gs_last_error_set(const void *msg, int64_t len);
+GS_HOSTED_API void gs_hosted_init_lock(void);
+GS_HOSTED_API void gs_hosted_init_unlock(void);
+GS_HOSTED_API void gs_hosted_reg_detach(void (*fn)(void));
+GS_HOSTED_API void gs_hosted_mark_thread(void);
+GS_HOSTED_API void gs_hosted_unmark_thread(void);
+#endif
 
 /* ---------------------------------------------------------------------------
    Dynamic externs (§7.10): the shared libraries the program's extern blocks
@@ -1957,6 +2256,7 @@ GS_API int64_t gs_par_chunks(int64_t lo, int64_t hi);
 typedef struct gs_qnode {
     struct gs_qnode *next;
     int64_t size;
+    const void *tag;   /* a mailbox message's type: the address of its type's gs_queue; NULL in a queue */
     /* Value bytes follow the header. */
 } gs_qnode;
 
@@ -1968,22 +2268,74 @@ GS_API uint8_t gs_qput(gs_queue *q, const void *data, int64_t size);
 GS_API gs_qnode *gs_qget(gs_queue *q);
 GS_API gs_qnode *gs_qwait(gs_queue *q, int64_t ms);
 GS_API gs_qnode *gs_qpoll(gs_queue *q);
+GS_API void gs_qnode_free(gs_qnode *n);
 GS_API void gs_qlimit(gs_queue *q, int64_t n, const char *file, int line);
 /* Frees a queue and the messages left in it, once no thread program can
    use it (goose_exit); gs_qinit makes it again. */
 GS_API void gs_qfree(gs_queue *q);
+
+/* Mailboxes (docs/design/addressed_queues.md): a queue of each worker, and of
+   main (worker -1), that holds messages of any type. `q` is the type's queue
+   variable, used for its address as the message's type and for its limit. A
+   get returns what gs_qget, gs_qwait and gs_qpoll do, from the caller's own
+   mailbox. gs_mput is 0, queueing nothing, when the worker is not running or
+   the mailbox holds the type's limit; gs_mput_all is the number of running
+   workers but the caller that got a copy. */
+GS_API uint8_t gs_mput(int64_t worker, gs_queue *q, const void *data, int64_t size);
+GS_API int64_t gs_mput_all(gs_queue *q, const void *data, int64_t size);
+GS_API gs_qnode *gs_mget(gs_queue *q);
+GS_API gs_qnode *gs_mwait(gs_queue *q, int64_t ms);
+GS_API gs_qnode *gs_mpoll(gs_queue *q);
+/* The caller's worker id, -1 in main; and a descriptor that is readable while
+   the caller's mailbox is not empty (-1 where there is none). */
+GS_API int64_t gs_worker_id(void);
+GS_API int64_t gs_mail_fd(void);
+
+/* Host-side TLS slot for backends without native ELF/COFF TLS sections
+   (TinyCC JIT and TinyCC object files linking the separate runtime). */
+typedef struct {
+    gs_stack *stks;
+    int64_t nstks;
+    void *gl;
+    int32_t rf;
+    int entry_state;
+    int is_attached;
+    int64_t ct_depth;
+    uint64_t alloc_prof_bytes;
+    uint64_t alloc_prof_ops;
+} gs_prog_tls;
+
+GS_API gs_prog_tls *gs_tls_state(void);
+GS_API void gs_thread_attach_rt(int64_t regions);
+GS_API void gs_thread_detach_rt(void);
 
 #ifndef GS_RUNTIME_OBJECT
 
 /* A split native build defines the program state in its owner C file; other
    units declare the same thread-local variables. */
 #ifndef GS_PROGRAM_SHARED
+#if defined(GS_MULTI_TU)
+#ifdef GS_MAIN_TU
+#define GS_PROGRAM_SHARED
+#else
+#define GS_PROGRAM_SHARED extern
+#endif
+#else
 #define GS_PROGRAM_SHARED static
+#endif
 #endif
 
 /* The current thread program's stack block: every stack the compiler
    counted for it, reserved as the program starts (gs_stack_block).
    gs_sp-relative indices resolve through it. */
+#if defined(__TINYC__) && GS_NEED_THREADS && defined(GS_SEPARATE_RUNTIME)
+#define gs_stks        (gs_tls_state()->stks)
+#define gs_nstks       (gs_tls_state()->nstks)
+#define gs_gl          (gs_tls_state()->gl)
+#define gs_rf          (gs_tls_state()->rf)
+#define gs_entry_state (gs_tls_state()->entry_state)
+#define gs_is_attached (gs_tls_state()->is_attached)
+#else
 GS_PROGRAM_SHARED GS_TLS gs_stack *gs_stks;
 GS_PROGRAM_SHARED GS_TLS int64_t gs_nstks;
 /* The current program instance's globals (goose_spec.md 11.1), a struct the
@@ -1992,6 +2344,7 @@ GS_PROGRAM_SHARED GS_TLS int64_t gs_nstks;
    at spawn like the arguments (11.2). No global is shared between program
    instances; the only C statics a program shares are read-only ones. */
 GS_PROGRAM_SHARED GS_TLS void *gs_gl;
+#endif
 
 /* The aligned allocators the chunks come from. Windows: the CRT's
    _aligned_malloc, whose base _aligned_free takes back -- msvcrt exports
@@ -2022,11 +2375,17 @@ static void *gs_bionic_aligned_alloc(size_t align, size_t size) {
 #define aligned_alloc gs_bionic_aligned_alloc
 #endif
 
-static void *gs_aligned_calloc(size_t n) {
+#if defined(_MSC_VER)
+#define GS_ALIGNOF(T) __alignof(T)
+#else
+#define GS_ALIGNOF(T) __alignof__(T)
+#endif
+
+static GS_INLINE void *gs_aligned_calloc_n(size_t n, size_t align) {
   /* On Mac cache line is 128-byte size. On x86 64 bytes is the
    * line size, but Intel's spatial prefetcher fetches pairs of lines, so
-   * 128‑byte alignment is the safe default for hot per‑thread data. */
-  size_t line = 128;
+   * 128-byte alignment is the safe default for hot per-thread data. */
+  size_t line = align > 128 ? align : 128;
   /* Whole lines: aligned_alloc's C11 contract wants a size multiple of
      the alignment, and whole lines keep the chunk's last line its own
      whatever the allocator packs beside it. */
@@ -2040,6 +2399,10 @@ static void *gs_aligned_calloc(size_t n) {
     if (!raw) { return NULL; }
     memset(raw, 0, size);
     return raw;
+}
+
+static GS_INLINE void *gs_aligned_calloc(size_t n) {
+    return gs_aligned_calloc_n(n, 128);
 }
 
 static void gs_aligned_free(void *p) {
@@ -2061,7 +2424,13 @@ static void gs_stack_init(gs_stack *s) {
 static void gs_stack_block(int64_t n) {
     gs_stks = (gs_stack *)gs_aligned_calloc((size_t)(n > 0 ? n : 1) * sizeof(gs_stack));
     if (!gs_stks) gs_panic("out of memory allocating stack block");
+#if GS_GROW_CHECK && (defined(__wasm__) || defined(__wasi__))
+    /* Place primary stack GS(0) last in linear memory so it sits at mem_end
+       and grows seamlessly in-place via `memory.grow` with zero copying. */
+    for (int64_t i = n - 1; i >= 0; i--) gs_stack_init(&gs_stks[i]);
+#else
     for (int64_t i = 0; i < n; i++) gs_stack_init(&gs_stks[i]);
+#endif
     gs_nstks = n;
 }
 
@@ -2082,7 +2451,7 @@ static void gs_rt_stats(void) {
 #endif
 }
 
-#if GS_NEED_THREADS
+#if GS_NEED_THREADS && !defined(__wasi__) && !defined(__wasm__)
 /* A worker's thread program: its entry thunk opens the stack block, whose
    count the compiler knows, and allocates the globals instance. */
 static void gs_thread_run(void (*entry)(uint8_t *), uint8_t *args) {
@@ -2120,16 +2489,17 @@ static int64_t gs_thread_spawn(void (*entry)(uint8_t *), const void *args, int64
 
 /* Where a run of cnt elements goes in a pool of len elements, taken off the
    freelist: for alloc_slice, and for a slice realloc_slice moves. */
-GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                              int64_t cnt);
+GS_API int64_t gs_spans_alloc(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                              int64_t len, int64_t cnt);
 /* realloc_slice growing the non-empty slice [idx, idx + ol), which does not
    end the array, to cnt elements: where it starts now. The caller copies
    the elements where that moved. */
-GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t len,
-                               int64_t idx, int64_t ol, int64_t cnt);
+GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                               int64_t len, int64_t idx, int64_t ol, int64_t cnt);
 /* free_slice, and what realloc_slice lets go of: [idx, idx + cnt) back on
    the freelist. */
-GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, int64_t idx, int64_t cnt);
+GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *stk,
+                          int64_t idx, int64_t cnt);
 
 /* ---------------------------------------------------------------------------
    varint (§3.6): ULEB128; struct/payload/offset values additionally zigzag. */
@@ -2264,6 +2634,7 @@ GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n);
 
 /* print(...) (§3.7): the whole line, rendered first, in one write. */
 GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
+GS_API void gs_err_bytes(const uint8_t *p, int64_t len);
 
 /* Byte search behind std's find_any and find_pair (runtime_impl.h): the
    first i < n with p[i] in the set, or with p[i] in a and p[i + d] in b
@@ -2271,3 +2642,230 @@ GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
 GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
                             const void *b);
+GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
+
+#if defined(_MSC_VER) && !defined(__TINYC__)
+#include <intrin.h>
+#endif
+
+/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C,
+   4-way PCLMULQDQ IEEE 802.3 CRC32, and non-temporal streaming memory copy (runtime_impl.h). */
+GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
+GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
+GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
+
+/* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0).
+   CP-189a: Lower prefetch_write to architectural x86 PREFETCHW (0F 0D /1, NOP on pre-PRFCHW CPUs)
+   so RMW loops hide RFO latency (2.00x over unprefetched, 1.19x over PREFETCHT0) regardless of -march. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define GS_PREFETCH_READ(p, loc)  __builtin_prefetch((p), 0, (loc))
+#if defined(__x86_64__) || defined(__i386__)
+static GS_INLINE void gs_prefetch_write_x86(const void *p) {
+    __asm__ __volatile__("prefetchw %0" :: "m"(*(const char *)(p)));
+}
+#define GS_PREFETCH_WRITE(p, loc) ((void)(loc), gs_prefetch_write_x86((const void *)(p)))
+#else
+#define GS_PREFETCH_WRITE(p, loc) __builtin_prefetch((p), 1, (loc))
+#endif
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#define GS_PREFETCH_READ(p, loc)  _mm_prefetch((const char *)(p), (loc) == 0 ? _MM_HINT_NTA : ((loc) == 1 ? _MM_HINT_T2 : ((loc) == 2 ? _MM_HINT_T1 : _MM_HINT_T0)))
+#define GS_PREFETCH_WRITE(p, loc) ((void)(loc), _m_prefetchw((volatile void *)(p)))
+#else
+#define GS_PREFETCH_READ(p, loc)  ((void)(p), (void)(loc))
+#define GS_PREFETCH_WRITE(p, loc) ((void)(p), (void)(loc))
+#endif
+
+/* CPU spin-wait hint behind cpu_pause(): avoids memory-order pipeline nukes. */
+static GS_INLINE void gs_cpu_pause(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_ia32_pause();
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    (void)0;
+#endif
+}
+
+/* Stage 37A: Compiler-owned constant-time value barrier & oblivious primitives
+   (zero user #asm). Prevents LLVM/GCC/MSVC/TCC from re-introducing secret-dependent
+   branches across ct_mask / ct_select / ct_cswap, and guarantees secure_zero is
+   never elided by dead-store elimination. */
+static GS_INLINE uint64_t gs_ct_barrier_u64(uint64_t x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __asm__ __volatile__("" : "+r"(x));
+    return x;
+#else
+    volatile uint64_t v = x;
+    return v;
+#endif
+}
+static GS_INLINE uint64_t gs_ct_mask(uint8_t cond) {
+    return (uint64_t)0 - gs_ct_barrier_u64((uint64_t)(cond != 0));
+}
+static GS_INLINE uint64_t gs_ct_select_u64(uint8_t cond, uint64_t a, uint64_t b) {
+    uint64_t m = gs_ct_mask(cond);
+    return ((a ^ b) & m) ^ b;
+}
+static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
+    if (!ptr || len <= 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (int64_t i = 0; i < len; i++) p[i] = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#endif
+}
+static GS_INLINE void gs_ct_zero_u64(uint64_t *p) {
+    if (!p) return;
+    *(volatile uint64_t *)p = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __asm__ __volatile__("" : : "r"(p) : "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#endif
+}
+
+/* Stage 37C-Perf: Optimization barriers, LLVM-MCA loop markers, and opt-in
+   `-DGS_ALLOC_PROF=1` bump-allocator profiler (0 instructions in release!). */
+static GS_INLINE uint64_t gs_black_box_u64(uint64_t x) {
+    return gs_ct_barrier_u64(x);
+}
+static GS_INLINE double gs_black_box_f64(double x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__SSE2__))
+    __asm__ __volatile__("" : "+x"(x));
+    return x;
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__aarch64__)
+    __asm__ __volatile__("" : "+w"(x));
+    return x;
+#else
+    volatile double v = x;
+    return v;
+#endif
+}
+static GS_INLINE void gs_clobber_memory(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" ::: "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+#define GS_NOINLINE_UNUSED GS_NOINLINE __attribute__((unused))
+#else
+#define GS_NOINLINE_UNUSED GS_NOINLINE
+#endif
+static GS_NOINLINE_UNUSED void gs_mca_begin(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" : : "i"(1) : "memory");
+#endif
+}
+static GS_NOINLINE_UNUSED void gs_mca_end(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__wasm__) && !defined(__wasi__)
+    __asm__ __volatile__("" : : "i"(2) : "memory");
+#endif
+}
+
+#if defined(GS_ALLOC_PROF) && GS_ALLOC_PROF
+#if defined(__TINYC__) && GS_NEED_THREADS && defined(GS_SEPARATE_RUNTIME)
+#define gs_alloc_prof_bytes (gs_tls_state()->alloc_prof_bytes)
+#define gs_alloc_prof_ops   (gs_tls_state()->alloc_prof_ops)
+#else
+GS_PROGRAM_SHARED GS_TLS uint64_t gs_alloc_prof_bytes;
+GS_PROGRAM_SHARED GS_TLS uint64_t gs_alloc_prof_ops;
+#endif
+static GS_INLINE void gs_alloc_prof_bump(int64_t n) {
+    if (n > 0) {
+        gs_alloc_prof_bytes += (uint64_t)n;
+        gs_alloc_prof_ops += 1;
+    }
+}
+static GS_INLINE void gs_alloc_prof_reset(void) {
+    gs_alloc_prof_bytes = 0;
+    gs_alloc_prof_ops = 0;
+}
+static GS_INLINE int64_t gs_alloc_prof_bytes_get(void) { return (int64_t)gs_alloc_prof_bytes; }
+static GS_INLINE int64_t gs_alloc_prof_ops_get(void)   { return (int64_t)gs_alloc_prof_ops; }
+#define GS_BUMP(top, n) do { int64_t _gs_bn = (int64_t)(n); (top) += _gs_bn; gs_alloc_prof_bump(_gs_bn); } while (0)
+#else
+static GS_INLINE void gs_alloc_prof_reset(void) {}
+static GS_INLINE int64_t gs_alloc_prof_bytes_get(void) { return 0; }
+static GS_INLINE int64_t gs_alloc_prof_ops_get(void)   { return 0; }
+#define GS_BUMP(top, n) ((top) += (n))
+#endif
+
+/* Stage 32D zero-overhead pattern matching helpers: strict-aliasing-safe unaligned
+   little-endian word loads (folds to 1 instruction on x86-64/ARM64/TinyCC) and
+   overflow-checked decimal integer parsers for typed StrPat captures (`${id: i64}`). */
+static inline uint64_t gs_pm_le64(const uint8_t *p) {
+#if defined(__TINYC__) && (defined(__x86_64__) || defined(__aarch64__))
+    return *(const uint64_t *)p;
+#else
+    uint64_t v;
+    memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+#endif
+}
+static inline uint32_t gs_pm_le32(const uint8_t *p) {
+#if defined(__TINYC__) && (defined(__x86_64__) || defined(__aarch64__))
+    return *(const uint32_t *)p;
+#else
+    uint32_t v;
+    memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+#endif
+}
+static inline uint16_t gs_pm_le16(const uint8_t *p) {
+#if defined(__TINYC__) && (defined(__x86_64__) || defined(__aarch64__))
+    return *(const uint16_t *)p;
+#else
+    uint16_t v;
+    memcpy(&v, p, 2);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = (uint16_t)((v >> 8) | (v << 8));
+#endif
+    return v;
+#endif
+}
+static inline uint8_t gs_pm_parse_i64(const uint8_t *p, int64_t n, int64_t lo, int64_t hi, int64_t *out) {
+    if (n <= 0) return 0;
+    int64_t i = 0;
+    uint8_t neg = 0;
+    if (p[0] == '-') { neg = 1; i = 1; if (i >= n) return 0; }
+    uint64_t acc = 0;
+    uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ull) : (uint64_t)INT64_MAX;
+    for (; i < n; i++) {
+        uint8_t c = p[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (lim - d) / 10ull) return 0;
+        acc = acc * 10ull + d;
+    }
+    int64_t v = neg ? (acc == ((uint64_t)INT64_MAX + 1ull) ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
+    if (v < lo || v > hi) return 0;
+    *out = v;
+    return 1;
+}
+static inline uint8_t gs_pm_parse_u64(const uint8_t *p, int64_t n, uint64_t hi, uint64_t *out) {
+    if (n <= 0) return 0;
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t d = (uint64_t)(c - '0');
+        if (d > hi || acc > (hi - d) / 10ull) return 0;
+        acc = acc * 10ull + d;
+    }
+    *out = acc;
+    return 1;
+}

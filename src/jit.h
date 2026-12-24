@@ -118,8 +118,62 @@ inline int JitFrame(void *, void *, const char *file, int line, const char *func
 // packages, or loaded from the libraries built for the others. `debug` adds
 // line tables for the C's #line directives and the backtrace JitFrame prints
 // on a crash or an abort.
+// Fail-closed link-time `--comptime-pure` symbol allowlist:
+// Only permits core runtime stack/panic/alloc/mem/fmt/scan/crc/utf8/math and comptime
+// hooks (`gs_ct_*`). Explicitly omits `gs_os_*`, `gs_dl_bind`, `gs_stack_stats`,
+// `gs_trim_memory`, `gs_slice_pool_trim`, threads/queues/mailboxes, PMU, and stdout/stderr.
+// Unknown / future symbols default to `false` (fail-closed).
+inline bool IsJitSymbolAllowedInPure(const char *name) {
+    if (!name) return false;
+    static const unordered_set<string_view> kAllow = {
+        // Core runtime & panic/trap handlers
+        "gs_panic", "gs_abort", "gs_abort_loc", "gs_abort_msg", "gs_exit", "gs_stack_overflow",
+        "gs_cols_place", "gs_cols_mark", "gs_cols_note", "gs_cols_release",
+        "gs_idxfail", "gs_idxfail_at", "gs_divfail", "gs_divovf", "gs_ovf", "gs_ovf_neg",
+        "gs_asfail_i", "gs_asfail_u", "gs_asfail_f",
+        "gs_raise_main_stack", "gs_rt_start", "gs_reserve_region",
+        "gs_release_regions", "gs_rt_stop", "gs_tls_state",
+        "gs_spans_alloc", "gs_spans_regrow", "gs_spans_free",
+        "gs_slice_pool_place", "gs_slice_pool_free", "gs_slice_pool_regrow",
+        // Pure formatting, byte scanning, CRC, UTF-8
+        "gs_fmt_i64", "gs_fmt_u64", "gs_fmt_f64", "gs_fmt_f32", "gs_fmt_bool", "gs_fmt_quoted",
+        "gs_f64_digits", "gs_scan_any", "gs_scan_pair", "gs_scan_mask64",
+        "gs_crc32c_bytes", "gs_crc32_ieee_bytes", "gs_copy_nt_bytes",
+        "gs_jit_match_byte16", "gs_jit_match_high_bit16", "gs_html_escape_scan",
+        "gs_http_find_crlf", "gs_lut16", "gs_nibble_find16", "gs_valid_utf8",
+        "gs_hw_caps_rt", "gs_avx2_count_byte", "gs_avx2_scan_delim_nl_64",
+        "gs_avx2_json_scan_structural", "gs_avx2_teddy_find",
+        "gs_avx2_fastscan32_lut4_acc", "gs_avx2_blake3_hash8",
+        // Comptime compiler hooks
+        "gs_ct_emit", "gs_ct_decls", "gs_ct_table", "gs_ct_check",
+        "gs_ct_depth_fail", "gs_ct_progress", "gs_ct_fail",
+        // Pure libc memory/alloc/exit
+        "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen",
+        "malloc", "calloc", "realloc", "free", "posix_memalign", "aligned_alloc",
+        "_aligned_malloc", "_aligned_free", "abs", "exit",
+        // Pure libm (double + float)
+        "sqrt", "sqrtf", "sin", "sinf", "cos", "cosf", "tan", "tanf",
+        "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+        "exp", "expf", "log", "logf", "log2", "log2f", "log10", "log10f",
+        "pow", "powf", "floor", "floorf", "ceil", "ceilf", "round", "roundf",
+        "trunc", "truncf", "fabs", "fabsf", "fmod", "fmodf", "cbrt", "cbrtf",
+        "hypot", "hypotf", "exp2", "exp2f", "expm1", "expm1f", "log1p", "log1pf",
+        "sinh", "sinhf", "cosh", "coshf", "tanh", "tanhf", "copysign", "copysignf",
+        "ldexp", "ldexpf", "frexp", "frexpf", "acosh", "acoshf", "asinh", "asinhf",
+        "atanh", "atanhf", "erf", "erff", "erfc", "erfcf", "tgamma", "tgammaf",
+        "lgamma", "lgammaf", "logb", "logbf", "rint", "rintf", "nearbyint", "nearbyintf",
+        "fmin", "fminf", "fmax", "fmaxf", "fdim", "fdimf", "nextafter", "nextafterf",
+        "remainder", "remainderf", "fma", "fmaf", "scalbn", "scalbnf",
+        "scalbln", "scalblnf", "ilogb", "ilogbf", "lrint", "lrintf",
+        "llrint", "llrintf", "lround", "lroundf", "llround", "llroundf",
+        "modf", "modff", "remquo", "remquof", "nan", "nanf",
+    };
+    return kAllow.count(string_view(name)) > 0;
+}
+
 inline TCCState *CompileJit(const string &csrc, const string &libpath,
-                            const vector<pair<string, const void *>> &symbols, bool debug) {
+                            const vector<pair<string, const void *>> &symbols, bool debug,
+                            bool pure_only = false) {
     string diags;
     auto s = tcc_new();
     if (!s) throw CompileError { "libtcc: out of memory" };
@@ -149,14 +203,178 @@ inline TCCState *CompileJit(const string &csrc, const string &libpath,
     #else
         auto support = cat(libpath, "/libtcc1.a");
     #endif
-    for (auto p = goose_jit_symbols(); p->name; ++p)
+    unordered_set<string_view> overridden;
+    if (!pure_only) {
+        for (auto &[name, _] : symbols) overridden.insert(name);
+    }
+    for (auto p = goose_jit_symbols(); p->name; ++p) {
+        if (pure_only && !IsJitSymbolAllowedInPure(p->name)) continue;
+        if (!pure_only && overridden.count(p->name)) continue;
         tcc_add_symbol(s, p->name, p->address);
-    for (auto &[name, addr] : symbols) tcc_add_symbol(s, name.c_str(), addr);
+    }
+    if (!pure_only) {
+        for (auto &[name, addr] : symbols) tcc_add_symbol(s, name.c_str(), addr);
+    }
     if (tcc_compile_string(s, csrc.c_str()) < 0) fail("compiling the generated C failed");
     if (tcc_add_file(s, support.c_str()) < 0) fail("loading compiler support failed");
     if (tcc_relocate(s) < 0) fail("relocating the generated C failed");
     tcc_set_error_func(s, nullptr, nullptr);   // diags goes out of scope.
     return s;
+}
+
+// Compiles `csrc` directly to an object file (`objpath`) in-process via
+// vendored TinyCC (`goose build --fast`). Returns true on success.
+inline bool CompileJitObject(const string &csrc, const string &libpath, const string &objpath,
+                             bool debug, const string &incdir, string &err,
+                             bool use_goose_inc = true) {
+    string diags;
+    auto s = tcc_new();
+    if (!s) { err = "libtcc: out of memory"; return false; }
+    tcc_set_error_func(s, &diags, JitDiag);
+    tcc_set_lib_path(s, libpath.c_str());
+    tcc_set_options(s, "-nostdinc -nostdlib -Wl,-nostdlib");
+    if (debug) tcc_set_options(s, "-g1dwarf");
+    if (use_goose_inc) tcc_add_sysinclude_path(s, cat(libpath, "/goose/include").c_str());
+    tcc_add_sysinclude_path(s, cat(libpath, "/include").c_str());
+    #ifdef _WIN32
+        tcc_add_sysinclude_path(s, cat(libpath, "/include/winapi").c_str());
+    #endif
+    if (!incdir.empty()) tcc_add_include_path(s, incdir.c_str());
+    auto ok = tcc_set_output_type(s, TCC_OUTPUT_OBJ) == 0 &&
+              tcc_compile_string(s, csrc.c_str()) == 0 &&
+              tcc_output_file(s, objpath.c_str()) == 0;
+    tcc_delete(s);
+    if (!ok) err = diags.empty() ? "libtcc: object compile failed" : diags;
+    return ok;
+}
+
+// Compiles `csrc` and links `extra_objs` directly into a native Linux ELF or
+// Windows PE32+ executable in-process via vendored TinyCC (`TCC_OUTPUT_EXE`),
+// avoiding an external linker fork. Returns false on any link incompatibility
+// so the caller can fall back cleanly to the system toolchain.
+inline bool CompileJitExecutable(const string &csrc, const vector<string> &extra_objs,
+                                 const string &libpath, const string &exepath,
+                                 bool debug, const string &incdir, string &err) {
+    #if !defined(__linux__) && !defined(_WIN32)
+        (void)csrc; (void)extra_objs; (void)libpath; (void)exepath; (void)debug; (void)incdir;
+        err = "TCC_OUTPUT_EXE is only supported on Linux ELF and Windows PE hosts";
+        return false;
+    #elif defined(_WIN32)
+        string diags;
+        auto s = tcc_new();
+        if (!s) { err = "libtcc: out of memory"; return false; }
+        tcc_set_error_func(s, &diags, JitDiag);
+        tcc_set_lib_path(s, libpath.c_str());
+        tcc_set_options(s, "-nostdinc -Wl,-dynamicbase,-high-entropy-va,-nxcompat,-tsaware,-Ttext=0x140000000,-stack=67108864");
+        if (debug) tcc_set_options(s, "-g1dwarf");
+        tcc_add_sysinclude_path(s, cat(libpath, "/goose/include").c_str());
+        tcc_add_sysinclude_path(s, cat(libpath, "/include").c_str());
+        tcc_add_sysinclude_path(s, cat(libpath, "/include/winapi").c_str());
+        if (!incdir.empty()) tcc_add_include_path(s, incdir.c_str());
+        tcc_add_library_path(s, cat(libpath, "/lib").c_str());
+        bool ok = tcc_set_output_type(s, TCC_OUTPUT_EXE) == 0;
+        if (ok && !csrc.empty()) ok = tcc_compile_string(s, csrc.c_str()) == 0;
+        if (ok) {
+            for (auto &obj : extra_objs) {
+                if (tcc_add_file(s, obj.c_str()) != 0) { ok = false; break; }
+            }
+        }
+        if (ok) ok = tcc_add_library(s, "ws2_32") == 0 &&
+                     tcc_add_library(s, "user32") == 0 &&
+                     tcc_add_library(s, "gdi32") == 0;
+        auto tmp = cat(exepath, ".tcc.", RandomHex16(), ".tmp.exe");
+        if (ok) ok = tcc_output_file(s, tmp.c_str()) == 0;
+        tcc_delete(s);
+        if (ok) {
+            if (RenamePath(tmp, exepath)) {
+                std::error_code remec;
+                filesystem::remove(filesystem::path(tmp), remec);
+                ok = false;
+                if (diags.empty()) diags = "libtcc: failed to publish executable";
+            }
+        } else {
+            std::error_code remec;
+            filesystem::remove(filesystem::path(tmp), remec);
+        }
+        if (!ok) err = diags.empty() ? "libtcc: Windows PE link failed" : diags;
+        return ok;
+    #else
+        static const char *crt_dirs[] = {
+            #if defined(__x86_64__)
+                "/usr/lib/x86_64-linux-gnu",
+            #elif defined(__aarch64__)
+                "/usr/lib/aarch64-linux-gnu",
+            #endif
+            "/usr/lib64",
+            "/usr/lib",
+        };
+        auto file_exists = [](const string &p) {
+            std::error_code ec;
+            return filesystem::exists(filesystem::path(p), ec);
+        };
+        string crtdir;
+        for (auto d : crt_dirs) {
+            if (file_exists(cat(d, "/crt1.o")) &&
+                file_exists(cat(d, "/crti.o")) &&
+                file_exists(cat(d, "/crtn.o"))) {
+                crtdir = d;
+                break;
+            }
+        }
+        if (crtdir.empty()) { err = "libtcc: cannot locate Linux CRT objects"; return false; }
+        string diags;
+        auto s = tcc_new();
+        if (!s) { err = "libtcc: out of memory"; return false; }
+        tcc_set_error_func(s, &diags, JitDiag);
+        tcc_set_lib_path(s, libpath.c_str());
+        tcc_set_options(s, "-nostdinc -nostdlib");
+        if (debug) tcc_set_options(s, "-g1dwarf");
+        tcc_add_sysinclude_path(s, cat(libpath, "/goose/include").c_str());
+        tcc_add_sysinclude_path(s, cat(libpath, "/include").c_str());
+        if (!incdir.empty()) tcc_add_include_path(s, incdir.c_str());
+        tcc_add_library_path(s, crtdir.c_str());
+        tcc_add_library_path(s, "/usr/lib");
+        tcc_add_library_path(s, "/lib");
+        auto support = cat(libpath, "/libtcc1.a");
+        bool ok = tcc_set_output_type(s, TCC_OUTPUT_EXE) == 0 &&
+                  tcc_add_file(s, cat(crtdir, "/crt1.o").c_str()) == 0 &&
+                  tcc_add_file(s, cat(crtdir, "/crti.o").c_str()) == 0;
+        if (ok && !csrc.empty()) ok = tcc_compile_string(s, csrc.c_str()) == 0;
+        if (ok) {
+            for (auto &obj : extra_objs) {
+                if (tcc_add_file(s, obj.c_str()) != 0) { ok = false; break; }
+            }
+        }
+        if (ok && file_exists(support)) ok = tcc_add_file(s, support.c_str()) == 0;
+        // GCC-compiled runtime.o may reference libgcc helpers (e.g. __popcountdi2).
+        if (ok) {
+            auto lgccs = cat(crtdir, "/libgcc_s.so.1");
+            if (!file_exists(lgccs) && crtdir.rfind("/usr/", 0) == 0)
+                lgccs = cat("/lib/", crtdir.substr(5), "/libgcc_s.so.1");
+            if (file_exists(lgccs)) ok = tcc_add_file(s, lgccs.c_str()) == 0;
+        }
+        if (ok) ok = tcc_add_library(s, "m") == 0 &&
+                     tcc_add_library(s, "pthread") == 0 &&
+                     tcc_add_library(s, "dl") == 0 &&
+                     tcc_add_library(s, "c") == 0 &&
+                     tcc_add_file(s, cat(crtdir, "/crtn.o").c_str()) == 0;
+        auto tmp = cat(exepath, ".tcc.", RandomHex16(), ".tmp");
+        if (ok) ok = tcc_output_file(s, tmp.c_str()) == 0;
+        tcc_delete(s);
+        if (ok) {
+            if (RenamePath(tmp, exepath)) {
+                std::error_code remec;
+                filesystem::remove(filesystem::path(tmp), remec);
+                ok = false;
+                if (diags.empty()) diags = "libtcc: failed to publish executable";
+            }
+        } else {
+            std::error_code remec;
+            filesystem::remove(filesystem::path(tmp), remec);
+        }
+        if (!ok) err = diags.empty() ? "libtcc: executable link failed" : diags;
+        return ok;
+    #endif
 }
 
 // Calls the main of a program CompileJit compiled, returning what it returned
@@ -186,9 +404,10 @@ inline int RunJit(TCCState *s, const string &progname, const vector<string> &pro
     argv.push_back(nullptr);
     // Defined only under -g (CompileJit), for an abort's backtrace.
     auto walk = tcc_get_symbol(s, "_tcc_backtrace");
+    int workers_alive = 0;
     auto code = goose_jit_run(entry, cleanup, (int)argv.size() - 1, argv.data(),
-                              resource_dir.c_str(), walk);
-    tcc_delete(s);
+                              resource_dir.c_str(), walk, &workers_alive);
+    if (!workers_alive) tcc_delete(s);
     return code;
 }
 

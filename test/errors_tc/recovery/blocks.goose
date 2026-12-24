@@ -1,4 +1,4 @@
-// error: expected ';' in variable declaration, found '}'
+// error: expected ';' in variable declaration, found 'n'
 // error: expression expected, found ';'
 // error: expected '}' in struct literal, found ';'
 // error: expression expected, found 'end of file'
@@ -9,7 +9,7 @@ struct P { x: i64, y: i64 }
 fn f(c: bool) -> i64 {
     var n = 0;
     if c {
-        let x = 1
+        let x = 1 n += 1;
     } else {
         n = ;
     }

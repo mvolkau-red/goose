@@ -1,8 +1,12 @@
 ﻿build
 build-*
+build_*
 bench/gen
 samples/*.ppm
 samples/*.pgm
 samples/*.png
 __pycache__
+comptime-generated/
 .fetchcontent-cache
+.gfork/
+.work/

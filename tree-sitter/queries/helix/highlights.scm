@@ -69,6 +69,9 @@
 
 (function_modifier) @keyword.storage.modifier
 "root" @keyword.storage.modifier
+"soa" @keyword.storage.modifier
+(field_declaration "sealed" @keyword.storage.modifier)
+(for_expression "simd" @keyword.storage.modifier)
 (extern_block "extern" @keyword.storage.modifier)
 (extern_member "pure" @keyword.storage.modifier)
 (parameter "distinct" @keyword.storage.modifier)
@@ -100,12 +103,21 @@
   "types"
   "in"
   "upto"
+  "requires"
+  "ensures"
+  "invariant"
+  "insert"
+  "run"
 ] @keyword
+
+; `#run`, `#insert #run`, `#import`: the compile-time programs' directives.
+"#" @keyword.directive
 
 "as" @keyword.operator
 
 [
   "import"
+  "import_file"
   "from"
 ] @keyword.control.import
 
@@ -128,6 +140,7 @@
   "while"
   "par"
   "for"
+  "par for"
   "loop"
   "break"
   (continue_expression)
@@ -153,7 +166,7 @@
   "++" "--"
   "->" "=>"
   ".."
-  "?"
+  "?" "??"
 ] @operator
 
 [

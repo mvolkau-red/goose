@@ -1,0 +1,412 @@
+// --audit: every `extern fn` and `trusted fn` the program reaches, by source
+// file, on the checked trees before the optimizer inlines anything (the walk
+// is the optimizer's Reach, which runs on the trees as they are then). Any
+// module may declare an extern, so this is the list of where a program leaves
+// the checked language: C behind a signature, or an ownership obligation met
+// without a check (docs/design/ownership.md).
+
+#pragma once
+#include "json.h"
+
+namespace goose {
+
+inline void AuditCollect(Ast &ast, set<SFunction *> &found, set<FnSpec *> *reached_specs = nullptr) {
+    set<FnSpec *> seen;
+    function<void(Node *)> walk;
+    function<void(FnSpec *)> reach = [&](FnSpec *sp) {
+        if (!sp || !seen.insert(sp).second) return;
+        if (reached_specs) reached_specs->insert(sp);
+        if (sp->sf->isextern || sp->sf->trusted) found.insert(sp->sf);
+        if (sp->body) walk(sp->body);
+    };
+    walk = [&](Node *n) {
+        if (!n) return;
+        if (auto c = Is<Call>(n)) {
+            reach(c->spec);
+            for (auto &fs : c->fmtspecs) reach(fs.second);
+            for (auto d : c->dispatch) reach(d);
+        }
+        if (auto ib = Is<InlineBlock>(n)) reach(ib->spec);
+        RunChildren(n, walk);
+    };
+    auto mainsf = ast.MainFunction();
+    if (mainsf && !mainsf->specs.empty()) reach(mainsf->specs[0]);
+    for (auto sf : ast.functions)
+        if ((sf->isthread || sf->isexport) && !sf->specs.empty()) reach(sf->specs[0]);
+    ast.ForEachRootTree([&](Node *n) { walk(n); });
+}
+
+inline string AuditReportJson(Ast &ast) {
+    set<SFunction *> found;
+    AuditCollect(ast, found);
+
+    map<string, vector<SFunction *>> bymodule;
+    auto externs = 0, trusteds = 0;
+    for (auto sf : found) {
+        (sf->isextern ? externs : trusteds)++;
+        bymodule[ast.sources[sf->line.fileidx].first].push_back(sf);
+    }
+    string jout;
+    Append(jout, "{\"extern_count\":", externs, ",\"trusted_count\":", trusteds, ",\"files\":[");
+    bool first_file = true;
+    for (auto &[file, fns] : bymodule) {
+        std::sort(fns.begin(), fns.end(), [](SFunction *a, SFunction *b) { return a->line.line < b->line.line; });
+        auto fileidx = fns[0]->line.fileidx;
+        const char *scope = ast.StdlibFile(fileidx) ? "stdlib" : ast.FetchedOrBuiltinFile(fileidx) ? "package" : "program";
+        Append(jout, first_file ? "" : ",", "{\"file\":", JsonQ(file), ",\"scope\":\"", scope, "\",\"entries\":[");
+        first_file = false;
+        for (size_t i = 0; i < fns.size(); i++) {
+            auto sf = fns[i];
+            Append(jout, i ? "," : "", "{\"kind\":\"", sf->isextern ? "extern" : "trusted",
+                   "\",\"line\":", sf->line.line, ",\"name\":", JsonQ(sf->qname));
+            if (sf->isextern) {
+                Append(jout, ",\"cname\":", JsonQ(sf->cname));
+                if (!sf->dylib.empty()) Append(jout, ",\"dylib\":", JsonQ(sf->dylib));
+            }
+            jout += '}';
+        }
+        jout += "]}";
+    }
+    // Only list native packages actually reached by the program (matching NativePackagesUsed).
+    set<int> used_pkgs;
+    if (!ast.packages.empty() && ast.packages[0].HasNative()) used_pkgs.insert(0);
+    for (auto sf : found) {
+        if (!sf->isextern || !sf->dylib.empty()) continue;
+        if (sf->line.fileidx < 0 || sf->line.fileidx >= (int)ast.filepkg.size()) continue;
+        auto pidx = ast.filepkg[sf->line.fileidx];
+        if (pidx >= 0 && pidx < (int)ast.packages.size() && ast.packages[pidx].HasNative())
+            used_pkgs.insert(pidx);
+    }
+    vector<int> q(used_pkgs.begin(), used_pkgs.end());
+    for (size_t qi = 0; qi < q.size(); qi++) {
+        for (auto req : ast.packages[q[qi]].required) {
+            if (req >= 0 && req < (int)ast.packages.size() && ast.packages[req].HasNative() &&
+                used_pkgs.insert(req).second)
+                q.push_back(req);
+        }
+    }
+    auto rel_norm = [](const string &root, const string &p) {
+        std::error_code ec;
+        auto abs_r = filesystem::absolute(filesystem::path(root.empty() ? "." : root), ec);
+        string r = ec ? root : abs_r.lexically_normal().generic_string();
+        string s = p;
+        for (auto &c : r) if (c == '\\') c = '/';
+        for (auto &c : s) if (c == '\\') c = '/';
+        while (!r.empty() && r.back() == '/') r.pop_back();
+        if (!r.empty() && s.size() > r.size() + 1 && s.compare(0, r.size(), r) == 0 && s[r.size()] == '/')
+            return s.substr(r.size() + 1);
+        return s;
+    };
+    auto hash_file_list = [&](const string &root, const vector<string> &paths, string &hash_in,
+                              vector<string> *out_rel) {
+        vector<pair<string, string>> items;
+        items.reserve(paths.size());
+        for (auto &p : paths) items.push_back({ rel_norm(root, p), p });
+        std::sort(items.begin(), items.end());
+        for (auto &[rel, full] : items) {
+            if (out_rel) out_rel->push_back(rel);
+            Append(hash_in, rel, "\n");
+            string body;
+            if (LoadFile(full, body)) {
+                for (char c : body) if (c != '\r') hash_in += c;
+                hash_in += '\n';
+            }
+        }
+    };
+    jout += "],\"native_packages\":[";
+    bool first_pkg = true;
+    for (int pidx : used_pkgs) {
+        auto &pkg = ast.packages[pidx];
+        vector<string> rel_cs, rel_ch;
+        string hash_in = cat(pkg.name, "\n", pkg.cmake_target, "\n");
+        hash_file_list(pkg.root, pkg.csources, hash_in, &rel_cs);
+        hash_file_list(pkg.root, pkg.cheaders, hash_in, &rel_ch);
+        Append(jout, first_pkg ? "" : ",", "{\"name\":", JsonQ(pkg.name), ",\"root\":", JsonQ(pkg.root),
+               ",\"cache_key\":", JsonQ(pkg.cachekey), ",\"cmake_target\":", JsonQ(pkg.cmake_target),
+               ",\"c_hash\":\"", Blake3::HashHex(hash_in), "\",\"c_sources\":[");
+        first_pkg = false;
+        for (size_t i = 0; i < rel_cs.size(); i++)
+            Append(jout, i ? "," : "", JsonQ(rel_cs[i]));
+        jout += "],\"c_headers\":[";
+        for (size_t i = 0; i < rel_ch.size(); i++)
+            Append(jout, i ? "," : "", JsonQ(rel_ch[i]));
+        jout += "]}";
+    }
+    jout += "],\"comptime_tcb\":[";
+    for (size_t i = 0; i < ast.comptime_tcb.size(); i++) {
+        auto &ct = ast.comptime_tcb[i];
+        Append(jout, i ? "," : "", "{\"kind\":", JsonQ(ct.kind), ",\"call\":", JsonQ(ct.call),
+               ",\"file\":", JsonQ(ct.file), ",\"line\":", ct.line,
+               ",\"native\":", ct.native ? "true" : "false",
+               ",\"pure\":", ct.pure ? "true" : "false",
+               ",\"cached\":", ct.cached ? "true" : "false", ",\"reads\":[");
+        for (size_t ri = 0; ri < ct.reads.size(); ri++)
+            Append(jout, ri ? "," : "", JsonQ(ct.reads[ri]));
+        jout += "]}";
+    }
+    auto audit_hash = cas::KeyHex("audit", jout);
+    Append(jout, "],\"audit_hash\":\"", audit_hash, "\"}");
+    cas::Put(audit_hash, cat(jout, "\n"), "audit");
+    return jout;
+}
+
+inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
+    if (format == "json") {
+        auto jout = AuditReportJson(ast);
+        jout += '\n';
+        fwrite(jout.data(), 1, jout.size(), out);
+        return;
+    }
+    set<SFunction *> found;
+    AuditCollect(ast, found);
+
+    map<string, vector<SFunction *>> bymodule;
+    auto externs = 0, trusteds = 0;
+    for (auto sf : found) {
+        (sf->isextern ? externs : trusteds)++;
+        bymodule[ast.sources[sf->line.fileidx].first].push_back(sf);
+    }
+    fprintf(out, "audit: %d extern fn, %d trusted fn reached, in %d file(s)\n", externs, trusteds,
+            (int)bymodule.size());
+    for (auto &[file, fns] : bymodule) {
+        std::sort(fns.begin(), fns.end(), [](SFunction *a, SFunction *b) { return a->line.line < b->line.line; });
+        auto fileidx = fns[0]->line.fileidx;
+        fprintf(out, "%s (%s)\n", file.c_str(),
+                ast.StdlibFile(fileidx) ? "stdlib" : ast.FetchedOrBuiltinFile(fileidx) ? "package" : "program");
+        for (auto sf : fns) {
+            if (sf->isextern) {
+                fprintf(out, "  %d: extern fn %s = \"%s\"", sf->line.line, string(sf->qname).c_str(), sf->cname.c_str());
+                if (!sf->dylib.empty()) fprintf(out, " from \"%s\"", sf->dylib.c_str());
+            } else fprintf(out, "  %d: trusted fn %s", sf->line.line, string(sf->qname).c_str());
+            fputc('\n', out);
+        }
+    }
+    if (!ast.comptime_tcb.empty()) {
+        fprintf(out, "comptime TCB: %d directive(s)\n", (int)ast.comptime_tcb.size());
+        for (auto &ct : ast.comptime_tcb) {
+            fprintf(out, "  %s:%d: [%s%s%s%s] %s",
+                    ct.file.c_str(), ct.line, ct.kind.c_str(),
+                    ct.native ? " native" : "", ct.pure ? " pure" : " impure",
+                    ct.cached ? " cached" : "", ct.call.c_str());
+            if (!ct.reads.empty()) fprintf(out, " (reads %d file(s))", (int)ct.reads.size());
+            fputc('\n', out);
+        }
+    }
+}
+
+// --audit-policy <file>: enforces which modules may reach `extern fn`, `trusted fn`,
+// or transitive Axiom A3 effects (`allow-effect` / `deny-effect`).
+// Policy file lines:
+//   allow-extern  <stdlib|package|path-substring>
+//   allow-trusted <stdlib|package|path-substring>
+//   deny-extern   <stdlib|package|path-substring>
+//   deny-trusted  <stdlib|package|path-substring>
+//   allow-effect  <EffectName> <stdlib|package|*|path-substring>
+//   deny-effect   <EffectName> <stdlib|package|*|path-substring>
+inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *purity = nullptr,
+                             const AuditSnapshot *snap = nullptr) {
+    auto report_err = [&](string msg) {
+        Diagnostic d;
+        d.message = d.text = std::move(msg);
+        ast.Report(d);
+    };
+    string text;
+    if (!LoadFile(policy_path, text)) {
+        report_err(cat("error: --audit-policy: cannot read policy file ", policy_path));
+        return;
+    }
+    struct Rule { bool is_ext; bool is_allow; string pat; };
+    struct EffRule { uint32_t bit; string eff_name; bool is_allow; string pat; };
+    vector<Rule> rules;
+    vector<EffRule> eff_rules;
+    bool deny_ct_impure = false;
+    bool deny_ct_native = false;
+    vector<string> allow_ct_dirs;
+    auto canon_path = [](const string &p) -> string {
+        std::error_code ec;
+        auto abs = filesystem::absolute(filesystem::path(p), ec);
+        if (ec) return filesystem::path(p).lexically_normal().generic_string();
+        auto wc = filesystem::weakly_canonical(abs, ec);
+        return (ec ? abs.lexically_normal() : wc).generic_string();
+    };
+    auto trim = [](string s) {
+        auto a = s.find_first_not_of(" \t\r\n");
+        if (a == string::npos) return string();
+        return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+    };
+    int lineno = 0;
+    for (size_t pos = 0; pos < text.size(); ) {
+        lineno++;
+        auto nl = text.find('\n', pos);
+        if (nl == string::npos) nl = text.size();
+        auto line = trim(text.substr(pos, nl - pos));
+        pos = nl + 1;
+        if (line.empty() || line[0] == '#') continue;
+        if (line == "deny-comptime-impure") { deny_ct_impure = true; continue; }
+        if (line == "deny-comptime-native") { deny_ct_native = true; continue; }
+        auto sp = line.find_first_of(" \t");
+        if (sp == string::npos) {
+            report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                           ": malformed rule (expected '<verb> <pattern>'): ", line));
+            continue;
+        }
+        auto verb = line.substr(0, sp);
+        auto rest = trim(line.substr(sp + 1));
+        if (rest.empty()) {
+            report_err(cat("audit-policy: ", policy_path, ":", lineno, ": missing pattern after ", verb));
+            continue;
+        }
+        if (verb == "allow-extern") rules.push_back({ true, true, rest });
+        else if (verb == "allow-trusted") rules.push_back({ false, true, rest });
+        else if (verb == "deny-extern") rules.push_back({ true, false, rest });
+        else if (verb == "deny-trusted") rules.push_back({ false, false, rest });
+        else if (verb == "allow-effect" || verb == "deny-effect") {
+            auto sp2 = rest.find_first_of(" \t");
+            if (sp2 == string::npos) {
+                report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                               ": expected '", verb, " <EffectName> <pattern>'"));
+                continue;
+            }
+            auto ename = rest.substr(0, sp2);
+            auto pat = trim(rest.substr(sp2 + 1));
+            uint32_t bit = ParseEffectBit(ename);
+            if (!bit || bit == EF_PURE_SENTINEL || pat.empty()) {
+                report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                               ": invalid effect name or pattern '", rest, "'"));
+                continue;
+            }
+            eff_rules.push_back({ bit, ename, verb == "allow-effect", pat });
+        }
+        else if (verb == "allow-comptime-dir") {
+            if (rest == "*") allow_ct_dirs.push_back("*");
+            else {
+                auto pfx = canon_path(rest);
+                if (!pfx.empty() && pfx.back() != '/') pfx += '/';
+                allow_ct_dirs.push_back(std::move(pfx));
+            }
+        }
+        else report_err(cat("audit-policy: ", policy_path, ":", lineno, ": unknown directive '", verb, "'"));
+    }
+    auto match_pat = [&](int fileidx, const string &norm, const string &p) -> bool {
+        if (p == "*") return true;
+        if (p == "stdlib" && ast.StdlibFile(fileidx)) return true;
+        if (p == "package" && ast.FetchedOrBuiltinFile(fileidx)) return true;
+        return norm.find(p) != string::npos;
+    };
+    set<SFunction *> found_local;
+    set<FnSpec *> reached_local;
+    if (!snap) AuditCollect(ast, found_local, &reached_local);
+    const auto &found = snap ? snap->found : found_local;
+    const auto &reached_specs = snap ? snap->reached_specs : reached_local;
+    for (auto sf : found) {
+        auto fidx = sf->line.fileidx;
+        const auto &file = ast.sources[fidx].first;
+        auto norm = file;
+        for (auto &c : norm) if (c == '\\') c = '/';
+        bool has_allow = false, decided = false, ok = true;
+        for (auto &r : rules) {
+            if (r.is_ext != sf->isextern) continue;
+            if (r.is_allow) has_allow = true;
+            if (!decided && match_pat(fidx, norm, r.pat)) {
+                ok = r.is_allow;
+                decided = true;
+            }
+        }
+        if (!decided && has_allow) ok = false;
+        if (!ok) {
+            Diagnostic d;
+            d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
+            d.message = cat("--audit-policy: ", sf->isextern ? "extern fn " : "trusted fn ",
+                            sf->qname, " in ", file, " is disallowed by ", policy_path);
+            d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
+            ast.Report(d);
+        }
+    }
+    if (!eff_rules.empty() && purity) {
+        // Collect unique effect bits referenced by rules.
+        vector<uint32_t> bits;
+        for (auto &er : eff_rules)
+            if (find(bits.begin(), bits.end(), er.bit) == bits.end()) bits.push_back(er.bit);
+        set<pair<SFunction *, uint32_t>> reported;
+        for (auto sp : reached_specs) {
+            if (!sp || sp->isfunval || !sp->sf) continue;
+            auto sf = sp->sf;
+            int fidx = sf->line.fileidx;
+            if (fidx < 0 || fidx >= (int)ast.sources.size()) continue;
+            uint32_t mask = purity->EffectsOf(sp);
+            const auto &file = ast.sources[fidx].first;
+            auto norm = file;
+            for (auto &c : norm) if (c == '\\') c = '/';
+            for (uint32_t bit : bits) {
+                if ((mask & bit) == 0) continue;
+                bool has_allow = false, decided = false, ok = true;
+                string ename;
+                for (auto &er : eff_rules) {
+                    if (er.bit != bit) continue;
+                    if (ename.empty()) ename = er.eff_name;
+                    if (er.is_allow) has_allow = true;
+                    if (!decided && match_pat(fidx, norm, er.pat)) {
+                        ok = er.is_allow;
+                        decided = true;
+                    }
+                }
+                if (!decided && has_allow) ok = false;
+                if (!ok && reported.insert({ sf, bit }).second) {
+                    Diagnostic d;
+                    d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
+                    auto blame = purity->DescribeEffect(sp, bit);
+                    d.message = cat("--audit-policy: fn ", sf->qname, " in ", file,
+                                    " has disallowed transitive effect ", ename,
+                                    blame.empty() ? "" : cat(" (", blame, ")"));
+                    d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
+                    ast.Report(d);
+                }
+            }
+        }
+    }
+    if (deny_ct_impure || deny_ct_native || !allow_ct_dirs.empty()) {
+        auto report_ct = [&](const Ast::ComptimeTcbEntry &ct, string msg) {
+            int fidx = -1;
+            for (size_t i = 0; i < ast.sources.size(); i++) {
+                if (ast.sources[i].first == ct.file) { fidx = (int)i; break; }
+            }
+            if (fidx >= 0 && ast.sources[fidx].second) {
+                Diagnostic d;
+                d.where = { fidx, ct.line, 1, ct.line, 1 };
+                d.message = std::move(msg);
+                d.text = RenderDiagnostic(d, ast.sources[fidx].first, *ast.sources[fidx].second);
+                ast.Report(d);
+            } else {
+                report_err(std::move(msg));
+            }
+        };
+        for (auto &ct : ast.comptime_tcb) {
+            if (deny_ct_impure && !ct.pure) {
+                report_ct(ct, cat("--audit-policy: impure comptime #", ct.kind, " (", ct.call, ") in ",
+                                  ct.file, ":", ct.line, " is disallowed by ", policy_path));
+            }
+            if (deny_ct_native && ct.native) {
+                report_ct(ct, cat("--audit-policy: native comptime #", ct.kind, " (", ct.call, ") in ",
+                                  ct.file, ":", ct.line, " is disallowed by ", policy_path));
+            }
+            if (!allow_ct_dirs.empty()) {
+                for (auto &rd : ct.reads) {
+                    auto crd = canon_path(rd);
+                    bool ok_dir = false;
+                    for (auto &pfx : allow_ct_dirs) {
+                        if (pfx == "*" || (crd.size() >= pfx.size() && crd.compare(0, pfx.size(), pfx) == 0)) {
+                            ok_dir = true;
+                            break;
+                        }
+                    }
+                    if (!ok_dir) {
+                        report_ct(ct, cat("--audit-policy: comptime #", ct.kind, " (", ct.call, ") read ",
+                                          crd, " outside allow-comptime-dir in ", policy_path));
+                    }
+                }
+            }
+        }
+    }
+}
+
+}  // namespace goose

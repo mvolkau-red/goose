@@ -1,0 +1,177 @@
+trees: 0 failed of 1500, few bytes, tags seen
+damaged: many still parse, many errors, unstable: 0
+{
+  name Ada
+  role engineer
+  age 36
+}
+{"name":"Ada","role":"engineer","age":36}
+{
+  name Ada
+  age 36
+  tags [a 1 2.5 true null "" it's 007 007 NaN]
+  link {#link #_ada}
+  who ?x
+  utc {#utc 1000}
+  deep {
+    #shape {
+      r 3
+      a [1 2]
+    }
+  }
+  e {}
+  a []
+}
+{"name":"Ada","age":36,"tags":["a",1,2.5,true,null,"","it's","007","007","NaN"],"link":{"#link":"#_ada"},"who":"?x","utc":{"#utc":1000},"deep":{"#shape":{"r":3,"a":[1,2]}},"e":{},"a":[]}
+[
+  1
+  [2 3]
+  {
+    a {b c}
+  }
+  [
+    {x 1}
+    {x 2}
+  ]
+]
+[1,[2,3],{"a":{"b":"c"}},[{"x":1},{"x":2}]]
+{
+  a 1
+  b 2
+}
+{"a":1,"b":2}
+dust: members are one per line or all on one at byte 7
+dust: members are one per line or all on one at byte 7
+dust: members are one per line or all on one at byte 6
+dust: members are one per line or all on one at byte 6
+{
+  a 1
+  b 2
+}
+{"a":1,"b":2}
+"a\nb"
+"a\nb"
+dust: unexpected end of input at byte 24
+dust: unexpected end of input at byte 24
+dust: trailing input at byte 3
+dust: trailing input at byte 3
+dust: unclosed container at byte 4
+dust: unclosed container at byte 4
+dust: expected a value at byte 2
+dust: expected a value at byte 2
+dust: expected a value at byte 6
+dust: expected a value at byte 6
+dust: expected a key at byte 1
+dust: expected a key at byte 1
+dust: expected a value at byte 0
+dust: expected a value at byte 0
+dust: bad string at byte 3
+dust: bad string at byte 3
+dust: bad string at byte 4
+dust: bad string at byte 4
+dust: unexpected end of input at byte 0
+dust: unexpected end of input at byte 0
+-
+"-"
+{
+  "" 1
+  "a b" 2
+  "//c" 3
+  "x\u0000y" 4
+}
+{"":1,"a b":2,"//c":3,"x\u0000y":4}
+true true false true false
+typed roundtrips failed: 0 of 400 tables, 1017 cells
+strings failed: 0 of 1500
+{#circ {r 3}} #dot {#rect {w 2 h 0.5}}
+{n 1 name "a b\"c"}
+{version 3 users {owner 7 list [{id 1 age 30 score 1.5} {id 2 age 41 score 2.0}]}}
+{
+  version 3
+  users {
+    owner 7
+    list [
+      {
+        id 1
+        age 30
+        score 1.5
+      }
+      {
+        id 2
+        age 41
+        score 2.0
+      }
+    ]
+  }
+}
+dust: .users.list[3].age: expected i64 at byte 104
+dust: .users.list[1].age: expected i64 at byte 56
+dust: .users.list[0].score: expected f64 at byte 41
+dust: .version: out of range for i32 at byte 54
+dust: .users.owner: expected i64 at byte 14
+dust: .users: expected a map at byte 7
+dust: .users.list: expected an array at byte 13
+dust: .: expected a map at byte 0
+dust: .: expected a map at byte 0
+dust: .: expected a map at byte 0
+dust: .: unclosed map at byte 26
+dust: .: trailing input at byte 28
+dust: .: members are one per line or all on one at byte 18
+ok 1 0 2
+dust: .: members are one per line or all on one at byte 19
+dust: .users.list[1]: expected a map at byte 43
+ok 1 1 1
+dust: .users.list[0]: bad string at byte 28
+dust: .users: unknown key zzz at byte 19
+ok 3 0 2
+dust: .users: expected a value at byte 22
+dust: .users: expected a value at byte 24
+dust: .users: expected a value at byte 26
+dust: .users: expected a key at byte 21
+dust: .users: bad string at byte 20
+dust: .users: expected a value at byte 20
+dust: .: members are one per line or all on one at byte 41
+ok 1 0 5
+ok
+dust: .s: a variant with fields is an object at byte 8
+dust: .s: unknown variant at byte 10
+dust: .s: expected a tag at byte 3
+ok
+dust: .s: unknown variant at byte 11
+ok
+ok
+dust: .s.dot: expected a map at byte 9
+dust: .s: expected } at byte 16
+dust: .s: expected a tag at byte 4
+dust: .s: expected a tag at byte 3
+ok
+dust: .: unclosed map at byte 22
+ok
+dust: .a: out of range for i8 at byte 3
+dust: .a: out of range for i8 at byte 3
+dust: .e: out of range for u8 at byte 3
+dust: .f: out of range for u16 at byte 3
+dust: .g: out of range for u32 at byte 3
+dust: .c: out of range for i32 at byte 3
+dust: .h: out of range for u64 at byte 3
+fits
+dust: .a: expected i8 at byte 3
+dust: .a: expected i8 at byte 3
+dust: .ok: expected bool at byte 4
+dust: .ok: expected bool at byte 4
+dust: .x: out of range for f32 at byte 3
+fits
+dust: .x: expected f32 at byte 3
+ok [Ada]
+ok [Ada Lovelace]
+ok [aé
+]
+dust: .name: expected text at byte 6
+dust: .name: expected text at byte 6
+dust: .name: expected text at byte 6
+ok [12]
+dust: .name: expected text at byte 6
+ok [?x]
+ok [#_ada]
+ok []
+damaged texts: many still read, many errors, unstable: 0

@@ -22,7 +22,7 @@
 namespace goose {
 
 // The tag of the frame being run, as a C lvalue.
-inline string CodeGen::CoroTagLv() {
+GOOSE_IMPL string CodeGen::CoroTagLv() {
     auto lv = VarLoc(curspec->params[0]);
     DerefLoc(lv);
     auto si = SI(lv.t);
@@ -34,7 +34,7 @@ inline string CodeGen::CoroTagLv() {
 // a yield may hold one, nor a defer to run at its exit: the checker rejects
 // every shape that would (TypeCheck::CheckSuspension), and one here is a
 // gap in it, never a program's to work around.
-inline void CodeGen::NoStackAcrossYield(Line ln) {
+GOOSE_IMPL void CodeGen::NoStackAcrossYield(Line ln) {
     for (auto &s : cscopes)
         if (!s.saves.empty() || !s.defers.empty())
             Fail(ln, cat("internal: coro fn ", curspec->sf->name, " holds a data stack or a "
@@ -44,20 +44,19 @@ inline void CodeGen::NoStackAcrossYield(Line ln) {
 // Where a resume function's body begins, past the parameters' loads: the
 // switch that continues it where it was suspended, written once the yields
 // are all known (EmitSpec).
-inline void CodeGen::MarkCoroEntry() {
+GOOSE_IMPL void CodeGen::MarkCoroEntry() {
     corotag = CoroTagLv();
     L(COROMARK);
 }
 
-inline string CodeGen::CoroEntry(FnSpec *sp) {
+GOOSE_IMPL string CodeGen::CoroEntry(FnSpec *sp) {
     string s;
-    auto loc = LocArgs(sp->sf->line);
     Append(s, "    switch (", corotag, ") {\n");
     Append(s, "        case ", (int)CORO_TAG_NEW, ": break;\n");
     for (size_t i = 0; i < corolabels.size(); i++)
         Append(s, "        case ", (int)CORO_TAG_YIELD + (int)i, ": goto ", corolabels[i], ";\n");
-    Append(s, "        case ", (int)CORO_TAG_DONE, ": gs_abort(GS_E_CORODONE, ", loc, ");\n");
-    Append(s, "        default: gs_abort(GS_E_COROSTATE, ", loc, ");\n    }\n");
+    Append(s, "        case ", (int)CORO_TAG_DONE, ": ", AbortCall("GS_E_CORODONE", sp->sf->line), ";\n");
+    Append(s, "        default: ", AbortCall("GS_E_COROSTATE", sp->sf->line), ";\n    }\n");
     // Re-entry is ruled out by the recursion check. Leave the stored state
     // intact so a copy made during this activation can itself be resumed.
     return s;
@@ -67,7 +66,7 @@ inline string CodeGen::CoroEntry(FnSpec *sp) {
 // across it into the frame, the tag, and the return; then the label a
 // resume jumps to, and the same locals out of the frame again. Returns the
 // C expression of the yield's value, the resume value, or "" for none.
-inline string CodeGen::GenYield(Yield *y) {
+GOOSE_IMPL string CodeGen::GenYield(Yield *y) {
     auto sp = curspec;
     if (!sp || !sp->sf->coro) Fail(y->line, "internal: yield outside a resume function");
     auto &si = *curinfo;
@@ -106,7 +105,7 @@ inline string CodeGen::GenYield(Yield *y) {
     for (auto v : y->accepts)
         Append(other, other.empty() ? "" : " && ", rx, ".tag != ",
                TagConst(ei, ei->en->VariantIndex(v)));
-    L("if (", other, ") gs_abort(GS_E_COROANSWER, ", LocArgs(y->line), ");");
+    L("if (", other, ") ", AbortCall("GS_E_COROANSWER", y->line), ";");
     if (y->accepts.size() != 1) return rx;
     // One variant: the value is its payload.
     auto v = y->accepts[0];
@@ -119,7 +118,7 @@ inline string CodeGen::GenYield(Yield *y) {
 // A coroutine's `return`: the results and the `var` parameters into the
 // frame, the tag that says it is finished, and the yield type's zero value
 // and false to the resume.
-inline void CodeGen::GenCoroFinish(Return *r) {
+GOOSE_IMPL void CodeGen::GenCoroFinish(Return *r) {
     auto sp = curspec;
     auto &si = *curinfo;
     for (auto s : r->stores) GenStmt(s);
@@ -139,7 +138,7 @@ inline void CodeGen::GenCoroFinish(Return *r) {
 // A `for` whose body yields (ForLoop::suspends) keeps its counters in the
 // frame with the binders. Each iteration finds the sequence again through
 // the path the loop names.
-inline void CodeGen::GenCoroFor(ForLoop *fl) {
+GOOSE_IMPL void CodeGen::GenCoroFor(ForLoop *fl) {
     auto d = Dst {};
     auto vdef = fl->vdef, idxdef = fl->idxdef;
     auto iv = LocalName(vdef);

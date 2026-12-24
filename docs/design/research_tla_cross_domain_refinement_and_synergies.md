@@ -1,0 +1,50 @@
+# Cross-Domain TLA+ Refinement, Macro/Micro Fusion, Whole-Repo Simplification & Synergy Playbook
+
+> **Date**: 2026-12-23 · **Live Repo Baseline**: `HEAD c83eaf9e` (`Phase 48 ✅ DONE`, `Phase 49A ✅ DONE`, `49B` active) · **Tracked in**: [`correction_plan.md`](correction_plan.md) (`CP-186`, `CP-187`), [`future_plan_phases46_plus.md`](future_plan_phases46_plus.md) (`49C`, `50A-1/50A-2`, `50B`, `50C`, `51A–51B`), & [`docs/gfork_capability_matrix.md`](../gfork_capability_matrix.md) (§1.5, §2).
+
+## 1. Live Repo Blind Spots & Bottlenecks Discovered
+1. **CI Gap (`.github/workflows/ci.yml:163`)**: Stops at `phase45b_verify.goose` — Phases `46A–49A` (13+ verify suites incl. `tla_vopr_fuzz.goose` & `superopt_core_verify.goose`) are not wired on GitHub Actions yet.
+2. **Isolated Specs (0 Cross-Layer Refinements)**: All 12 `docs/design/*.tla` and 14+ `@spec::model` specs are single-layer islands (`addressed_queues_mpsc.tla` is unwired and does not refine `addressed_queues.tla`; `oidc_bff_flow.tla` has no `.cfg` and is grep-only).
+3. **High-ROI Non-TLA+ Bottlenecks Verified in Code**:
+   - `tools/tune.goose:176-226`: spawns **3 separate `goose.exe`** processes per candidate (`~50 ms` Win32 spawn + 3× re-parse, directly throttling `examples/dmax_superopt/` & PR #2 `p3_mobo`!); `tools/regression_watchdog.goose:145` spawns per `ddmin` probe.
+   - `packages/gfork_opt/superopt_core.goose:324-349`: `TabuSet` runs an $O(1024)$ linear scan.
+   - `src/unslop_structural.h:1689`: builds/destroys a fresh `Z3_context` per `FnSpec` instead of reusing 1 context with `push`/`pop`.
+   - `packages/gfork_prism/{solver:385,imdp:69}.goose` (**25+ callers** across `48B` SLA certs & `50A-2` Certified TLA+ IMDP): single-threaded Bellman sweeps (`0` `par for` → `~45G` gives `3–8×`).
+   - `stdlib/gpu_bfs.goose:16,215,263-276`: flat `22.78 B/st` probing + `282 ms` alloc/memset per run.
+
+## 2. Hillel Wayne's 4-Layer Refinement Tower & Macro/Micro Fusion Laws
+- **L1 (Step/Data)**: `[Next_C]_{v_C} => [Next_A]_{\bar{v}_A}` + Verdi 1-step Z3 `@spec::refines` (`stdlib/spec.goose:761-803`) + `50A-2` `types.goose` + `50C` `--lift-sm`.
+- **L2 (Hiding)**: `Impl => \EE h : Abs(v_obs, h)` (`50C` bitset subset + $\tau_v^*$ + antichain, **strictly safety-only; fail-closed on liveness `M3`**) + `50B` `100 Mst/s` GPU BFS / `TSTS2`.
+- **L3 (Composition)**: Lamport §10.7 `E -+-> M` (+1-step non-reactivating safety latch + temporal `E => M`, `M4–M6`) + `50A` Machine-Closed Fairness Linter (`M11`).
+- **L4 (Runtime/Scenario)**: `46A` `tools/replay.goose --out-trace` → `50A` `goose tla trace` Tier-2 CAS (`B3` fail-closed `cand_cap_hits == 0`) + `@spec::scenario`.
+- **Four Hard Fusion Soundness Laws**:
+  1. *Macro-step collapse (`A; B → AB`)* breaks 1-step `[Next_abs]_v` unless `s_mid` is hidden via `\EE` OR proved via Lipton mover commutation (`-+->`).
+  2. *Retroactive linearization* (`io_ring` `-ECANCELED`, `mpsc` `ProdReserveFull`) requires `\EE` staging-state hiding.
+  3. *Liveness safety boundary*: Pair safety-only `\EE` with `WF`-MC linting (`M11`) + `-+->` latch (`M4–M6`); disable `TSTS2` Monotone Delta-BFS when `live_checks > 0`.
+  4. *Prod-trace oracle boundary*: NEVER use small-`.cfg` `tla_sts1` as a negative oracle for `46A` production traces.
+
+## 3. Target Refinement Proofs (Compiler Meta-Invariants + Industry Matrix + PR #2 `SECTOR-09` & `dmax`)
+- **Hard Firewall (Never Replace With TLA+)**: Compiler static passes (`bce.h`, `z3prove.h`, `par.h`, `purity.h`, `secret_taint.h`, `typecheck_linear.h`), syntactic `unslop.h` `U1–U11`, embedded `@spec` (`stdlib/specs/*.goose`), implementation-level VOPR (`storage_sim`, `elle`, `linearize`, `verify_hw_leaves`, `visual_vopr`, `diff_fuzz.mjs`), and continuous numeric ML/IMDP arithmetic (TLA+ models only the discrete protocol shell).
+- **Compiler Meta-Refinements (Cross-Pass Invariants Only)**:
+  1. Upgrade `docs/design/cache_and_lsp.tla` to cover full **3-Tier CAS + `StdlibFileCache` (`mtime,size`) + `ResidentDevSession` (Axiom A3 effect mask drift vs `iface_hash`) + `PrebuiltToolIsFresh`** (`CompileImpl ⊑_EE PureCompile`).
+  2. Author `hosted_dylib_epoch.tla` (`47A` `dlclose` drain + `setjmp` `pin_state` unwind) & `par_gpu_uniformity.tla` (`ParCheck` `warp_ballot`, 16-pass `gpu_emit.h:252` taint fixpoint cap, `p_<slice>__len` mangling injectivity).
+- **3 Micro-Fusion Refinements**:
+  1. **Lock-Free Vyukov MPSC** (`50C`): Wire `addressed_queues_mpsc.tla` (`287`L) into CI & prove `addressed_queues_mpsc ⊑_EE addressed_queues` (`ProdVyukovXchg` linearization point; hidden `in_flight_unlinked`; composed via `-+->` with `io_ring` `47A` TX ring + `48B` DRR).
+  2. **GPU BFS v2 + E-Graph Superopt** (`50B`): Z3 `QF_BV` + `CP-183` `ProofForest` + `\EE` + 4-way differential (`tlc == --lift == --lift-gpu == Z3`, killing `M14–M15`).
+  3. **`gfork_sm` Batched/CALM Commits** (`50C`): Prove `commit_step_batch` / `commit_step_calm` refine flat `#sm::machine` under crash recovery **iff** Axiom A3 `SM_FORBIDDEN_EFFECTS` holds.
+- **4 Macro-Fusion Refinements (Composing Existing Specs + PR #2 `SECTOR-09` Ad-Embed & `dmax` SSE)**:
+  1. **Ledger + VSR + `46B` + `48A`**: `gfork_ledger` + `gfork_vsr` + `mixed_version_fence.tla` + `cert_admission_quorum.tla` → *Atomic Linearizable Double-Entry Ledger* + `46A` `demo1` WAL trace replay.
+  2. **Storage + Hybrid Search Fusion**: `gfork_hybrid_log` + `gfork_search_lire` + `SegmentedColdTier` → *Atomic Versioned Hybrid Search Store* (`-+->` monotone LSN + `\EE` hiding CoW split/cold flush + `46A` trace replay).
+  3. **OIDC Auth + Reactive `dmax` SSE + Transport**: Promote `oidc_bff_flow.tla` (with real `.cfg`) → `gfork_watch`/`push_credit_dbr` → `fourneau_conn`/`io_ring` via `-+->` + `WF`-MC (`bcl_received ~> sse_killed <= 1 tick`, `0` fd-ABA leaks).
+  4. **PR #2 `SECTOR-09` Real-Time GPU + P3 Ad-Embed Pipeline** (`games-pilot-p3` `examples/games_pilot/sector09_p3_pipeline.tla`, `1,450` states in `41 ms`): Refine `LAG=1` async `download_async` + `AtomicSnap<Homog8>` seqlock + `AdSlotMachine` (`@mutex AntiSpanExclusive`) against lockstep ad-embed safety via `\EE`, pair with Certified `gfork_prism` IMDP `[p_lo, p_hi]` bleed-SLA liveness (`Visual-VOPR` / DtACI `bleed_alarm`), and lift to unbounded `SLOTS`/`INSTS` via `51A` `Endive` (`<5 s`), preserving `visual_vopr.goose` (`std,math`-only, `<15 KiB` `wasm32`, `gfork.visual_vopr.v1` packet) & `bake_f32x8_batch8`!
+
+## 4. Whole-Repo Deletion Ledger (`~2,800–3,250` Net Goose LOC) & Generalized Speed Playbook
+- **Additional `~660–800G` Dedup Missed by `CP-181`**: `10× find_goose_bin` (incl. hardcoded `/home/dadhi/...` in `test/tla_vopr_fuzz.goose:13`) → ONE `os::resolve_goose_bin` (`−140..−170G`); `7× json_escape` → `json::format_string` (`−95..−110G`); `9× mix64` → `std::mix64` (`−55..−70G`); duplicate `ddmin` in `regression_watchdog.goose:53-116` → `sim::shrink_ops_ddmin` (`−65G`); duplicate 3n/5n VOPR in `upgrade_check.goose:825-1250` → parameterized 1 loop (`−160..−200G`); ad-hoc JSON scrapers + orphan `tools/slop_corpus.goose` (`−145G`). Stacked with `CP-181`/`182`/`184b` = **`~2,800–3,250G` + `−25` C++ + `4→1` binary**.
+- **Rule-of-3 Primitive Boundary (`0` New `stdlib/` Files, `+0` `docs/agents.md`)**: Upgrade `stdlib/gpu_bfs.goose` **in-place** (`GpuEpochArena` + `Quotient32BTable` + `GpuTreeDb2L`; NO generic `GpuFrontier<K,V>` on 1 caller!); standardize the 20-line JSONL `--batch` stdio convention across `gfork_tla`, `tune` (accelerating `dmax_superopt` & `p3_mobo` `3–10×`!), and `regression_watchdog`; ship ONE `<= 110`-line **`docs/recipes/mechanical_sympathy_verification.md`** (5 empirically validated laws + Falsified Traps box).
+
+## 5. High-ROI Synergies (`superopt`, `gfork_ml`/Continual Learning, `unslop`, `gfork_sm`) & Killed Tarpits
+- **Stateful Superopt (`tune` Tier-F2)**: `<5 ms` `\EE` + `TSTS2` + `CP-183` `saturate_par_with_proved` (`claims.superopt` strictly distinguishes `BOUNDED_REFINED(N)` vs `UNBOUNDED_PROVED`); `51A` adds `TSTS2` incremental e-graph & `Endive` rewrite discovery into `UnslopPack`.
+- **Non-Forgetting Continual Learning (`49B`/`51B`)**: Persist ONLY deterministic `VerifierProved` symbolic receipts (`tla_ind1`, `tla_bug1`, `UnslopPack`, `opt_eval1`) in `gfork_mem` (`0` mutable floats/wall-ms in CAS). Train compact **strictly outer-loop** `.gfm` v2 models (`Endive` predicate order, `QD-Hunt` islands, `EggMind` v2 rule order — NEVER inside inner BFS!) from `100 Mst/s` GPU TLA+ + `FuzzTLA` corpora, admitted to `ModelSlotRing` (`slot_ring.goose:142`) strictly via Stage-2 IBP + `GpuBfsArena` `tla_bug1`/`tla_ind1` replay + `SaviTest` + `ProxyGate` ($\rho \ge 0.6$) + `~2.7 ns` wait-free rollback.
+- **Semantic Anti-Slop (`unslop` Tier-3 `U12–U15`, `0` Hot-Upstream C++)**: `U12` DeadTransition/ZombiePhase (`TSTS2` `level_act_mask[]`), `U13` PhantomState (bidirectional `\EE` bisimulation), `U14` LivelockSlop (Tarjan SCC + `WF`-MC), `U15` ProdColdBranch (`46A` overlay). Guard: `U12`/`U13` emit `proven_lossless` ONLY on untruncated finite domains or unbounded Z3/`Endive` proof (else `advisory_bounded(cfg)`); `U15` strictly advisory + `#boundary`/`@fault_handler` shielded.
+- **Refinement-Certified `gfork_sm`**: Fix `core.goose:681` (`B6`) + `--lift-sm`; populate dead `*_TRANS_DEFAULT` (`core.goose:676`, `<1 ns` L1D legality + dead-strip); GPU `FlowHarness` (`50M+` states); real `V_n || V_{n+1}` replacing toy 128-state `verify_mixed_version_bfs` (`:705-812`); `.note.gfork.cert` binding; solve the **Neuro-Symbolic Liveness Paradox** by pairing universal-adversary `Decision<T>` `{Accept, Abstain}` `\EE` safety with Certified `gfork_prism` IMDP `[p_lo, p_hi]` quantitative liveness!
+- **Killed / Demand-Gated**: Split over-stuffed `50A` (~4,630 touched LOC) into **`50A-1`** (~net `0G`) & **`50A-2`**; **KILL** generic `GpuFrontier<K,V>` (1 caller), neural inference inside inner BFS, TLA+ on numeric ML weights, and Meta-Verification IR; **strictly demand-gate** `51B` CPU Saturation MDD (`500G`), ByMC (`350G`), and GPU `egraph` saturation behind a real failing workload.

@@ -15,7 +15,7 @@ namespace goose {
 // written where the value has to end up, and the `return` only completes
 // the receiving metadata. Applies where the local's raw elements are
 // exactly the ones the destination wants; returns the bound local, or null.
-inline const VarDef *CodeGen::OpenIbNrvo(InlineBlock *ib, const Dst &d) {
+GOOSE_IMPL const VarDef *CodeGen::OpenIbNrvo(InlineBlock *ib, const Dst &d) {
     if (d.k != DK_STACK || !ib->spec || ib->spec->rets.size() != 1) return nullptr;
     auto vd = NamedResult(ib->body, ib->sf, 1, 0);
     if (!vd || !IsBytesT(vd->type) || nrvo.count(vd)) return nullptr;
@@ -67,7 +67,7 @@ inline const VarDef *CodeGen::OpenIbNrvo(InlineBlock *ib, const Dst &d) {
 // parameter, an alias, and a captured reference that cannot be rebound hold
 // the same value as long as d is live; a resizable variable's header and
 // stack never move, nor do a root owner's descriptor slots.
-inline const VarDef *CodeGen::AliasTarget(VarDef *d, Node *init, Node *&path) {
+GOOSE_IMPL const VarDef *CodeGen::AliasTarget(VarDef *d, Node *init, Node *&path) {
     path = nullptr;
     auto cache_ref = [&](TypeExpr *t) {
         return IsFatRef(t) || (t->kind == TY_REF && IsRoot(t->ref->sub));
@@ -132,7 +132,7 @@ inline const VarDef *CodeGen::AliasTarget(VarDef *d, Node *init, Node *&path) {
 // handed on -- to a call, which syncs whatever it is handed a stack in, into
 // a value, which is passed to calls the same way or read back out of a field
 // (where it counts again), or to an alias, which stands for what it names.
-inline bool CodeGen::HandedRef(Node *n) {
+GOOSE_IMPL bool CodeGen::HandedRef(Node *n) {
     auto un = Is<Unary>(n);
     return un && un->op == T_BITAND && Is<Ident>(FieldChainRoot(un->child, false));
 }
@@ -142,7 +142,7 @@ inline bool CodeGen::HandedRef(Node *n) {
 // constant, or goes through a reference not held in a variable: a reference
 // field can be rebound, and leads to another stack anyway. With `typed`, an
 // object without a type gives null too.
-inline Node *CodeGen::FieldChainRoot(Node *n, bool typed) {
+GOOSE_IMPL Node *CodeGen::FieldChainRoot(Node *n, bool typed) {
     while (auto d = Is<Dot>(n)) {
         if (!d->IsField() || (typed && !d->obj->exprtype)) return nullptr;
         n = d->obj;
@@ -153,7 +153,7 @@ inline Node *CodeGen::FieldChainRoot(Node *n, bool typed) {
 
 // Every binding of the body that AliasTarget accepts, in source order, so
 // that an alias of an alias resolves to the first one's target.
-inline void CodeGen::FindRefAliases(FnSpec *sp) {
+GOOSE_IMPL void CodeGen::FindRefAliases(FnSpec *sp) {
     for (auto p : sp->params)
         if (auto it = knownrootparams.find(p); it != knownrootparams.end()) refalias[p] = it->second;
     auto bind = [&](VarDef *d, Node *init) {
@@ -203,9 +203,9 @@ inline void CodeGen::FindRefAliases(FnSpec *sp) {
 // Own stacks never meet another class: a caller's expressions cannot name
 // them. Of the rest, no two classes that could share a stack are cached
 // together.
-inline void CodeGen::PlanTopClasses(FnSpec *sp) {
+GOOSE_IMPL void CodeGen::PlanTopClasses(FnSpec *sp) {
     topown = topglob = topcap = topdst = reftops = false;
-    auto &fvs = sinfo[sp].freevars;
+    auto &fvs = SInfo(sp).freevars;
     auto isparam = [&](const VarDef *v) {
         return std::find(sp->params.begin(), sp->params.end(), v) != sp->params.end();
     };
@@ -288,7 +288,7 @@ inline void CodeGen::PlanTopClasses(FnSpec *sp) {
 //    return channel: neither this function's own nor the one a return here
 //    to a function further out constructs into (`farreturn`), a stack this
 //    body cannot place (§7.9).
-inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
+GOOSE_IMPL bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     auto rootref = [&](TypeExpr *t) { return t->kind == TY_REF && IsRoot(t->ref->sub); };
     auto hasroots = false, hasfat = false;
     for (auto pt : sp->argtypes) {
@@ -298,7 +298,7 @@ inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     // A separately passed component can alias its owner parameter. Keep the
     // shared top in that case; no runtime non-aliasing promise is introduced.
     if (hasroots && hasfat) return false;
-    for (auto fv : sinfo[sp].freevars)
+    for (auto fv : SInfo(sp).freevars)
         if (fv->type && (IsRoot(fv->type) ||
             (fv->type->kind == TY_REF && IsRoot(fv->type->ref->sub)))) return false;
     set<const VarDef *> fatparams, classes;
@@ -323,7 +323,7 @@ inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     for (auto pt : sp->argtypes) if (IsResz(pt)) return false;
     for (auto rt : sp->rets) if (IsBytesT(rt)) return false;
     if (fromids.count(sp) || farreturn) return false;
-    for (auto fv : sinfo[sp].freevars)
+    for (auto fv : SInfo(sp).freevars)
         if (fv->reusable || (fv->type && (IsResz(fv->type) || IsFatRef(fv->type))))
             return false;
     auto ok = true;
@@ -377,7 +377,7 @@ inline bool CodeGen::RefTopsOk(FnSpec *sp, bool farreturn) {
     return ok;
 }
 
-inline void CodeGen::ResetFnState() {
+GOOSE_IMPL void CodeGen::ResetFnState() {
     toporder.clear();
     lenslots.clear();
     growth.clear();
@@ -402,6 +402,7 @@ inline void CodeGen::ResetFnState() {
     cursors.clear();
     poolbases.clear();
     fvptr.clear();
+    erasedvars.clear();
     fnused.clear();
     fnnextsuffix.clear();
     nrvo.clear();
@@ -415,15 +416,25 @@ inline void CodeGen::ResetFnState() {
     stkmax = 0;
     ind = 1;
     termjump = false;
+    hoisted_grow_stks.clear();
+    locnow = false;
+    divmagic.clear();
+    colsnext = false;
+    propagating = false;
+    exitvalstk.clear();
+    ibfixed.clear();
+    substs.clear();
+    loophint.clear();
     fnsimd = SL_NONE;
 }
 
 // The element-run twin of a spec (C.3): same body compiled to emit raw
 // elements at the destination plus a count, instead of a [len][elems]
 // value. Returns its C name, or "" when the spec cannot have one.
-inline string CodeGen::EnsureEr(FnSpec *sp) {
+GOOSE_IMPL string CodeGen::EnsureEr(FnSpec *sp) {
     auto it = ernames.find(sp);
     if (it != ernames.end()) return it->second;
+    BailIfWorker();
     auto rt = sp->rets.size() == 1 ? sp->rets[0] : nullptr;
     auto ok = rt && rt->kind == TY_ARRAY && rt->arr->akind == A_VAR && sp->body &&
               !fromids.count(sp);
@@ -446,7 +457,7 @@ inline string CodeGen::EnsureEr(FnSpec *sp) {
 
 // The members of C type ct in order, where a brace initializer of the
 // generated code gives them all; none for any other type.
-inline vector<string> CodeGen::BraceFields(const string &ct) {
+GOOSE_IMPL vector<string> CodeGen::BraceFields(const string &ct) {
     if (ct == "gs_rref") return { "hdr", "stk" };
     if (ct == "gs_rhdr") return { "base", "len" };
     if (slicects.count(ct)) return { "data", "len" };
@@ -455,11 +466,11 @@ inline vector<string> CodeGen::BraceFields(const string &ct) {
 
 // The top-level elements of a brace initializer "{ a, b }", split at the
 // commas outside parentheses, brackets, braces and literals.
-inline vector<string> CodeGen::SplitBraceInit(const string &init) {
+GOOSE_IMPL vector<string> CodeGen::SplitBraceInit(string_view init) {
     vector<string> parts;
-    auto trim = [](string s) {
+    auto trim = [](string_view s) {
         auto b = s.find_first_not_of(' '), e = s.find_last_not_of(' ');
-        return b == string::npos ? string() : s.substr(b, e - b + 1);
+        return b == string_view::npos ? string() : string(s.substr(b, e - b + 1));
     };
     if (init.size() < 2 || init.front() != '{' || init.back() != '}') return parts;
     auto body = init.substr(1, init.size() - 2);
@@ -497,23 +508,31 @@ inline vector<string> CodeGen::SplitBraceInit(const string &init) {
 // a loop body, passed to an inlined callee, is exactly that shape. A local
 // declared at function scope is handled correctly, and every name is
 // unique within its function (Unique2), which is what makes the move safe.
-inline string CodeGen::HoistAggregateDecls(string &b) {
-    static const unordered_set<string> keep = {
+GOOSE_IMPL string CodeGen::HoistAggregateDecls(string &b) {
+    static const unordered_set<string_view> keep = {
         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
         "uint64_t", "float", "double", "int", "char", "size_t", "void", "return", "goto",
         "break", "continue", "else", "do", "case", "default", "static", "const", "extern",
         "volatile", "register", "unsigned", "signed", "long", "short", "struct", "union",
         "enum", "typedef", "if", "for", "while", "switch",
     };
-    static const unordered_set<string> scalars = {
+    static const unordered_set<string_view> scalars = {
         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
         "uint64_t", "float", "double", "int", "char", "size_t", "void",
     };
     auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
     string decls, out;
-    out.reserve(b.size());
+    bool modified = false;
     size_t pos = 0;
+    auto ensure_out = [&](size_t line_start) {
+        if (!modified) {
+            modified = true;
+            out.reserve(b.size());
+            out.append(b.data(), line_start);
+        }
+    };
     while (pos < b.size()) {
+        size_t line_start = pos;
         auto nl = b.find('\n', pos);
         if (nl == string::npos) nl = b.size();
         string_view line(b.data() + pos, nl - pos);
@@ -521,19 +540,18 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
         size_t i = 0;
         while (i < line.size() && line[i] == ' ') i++;
         auto indent = i;
-        // So is a loop counter declared in a for: the loop's body would be
-        // a block of its own.
         if (linedirs && line.substr(i, 5) == "for (") {
             auto ts = i + 5, j = ts;
             while (j < line.size() && isid(line[j])) j++;
-            string type(line.substr(ts, j - ts));
+            string_view type = line.substr(ts, j - ts);
             if (!type.empty() && (!keep.count(type) || scalars.count(type)) && j < line.size() &&
                 line[j] == ' ') {
                 auto ns = ++j;
                 while (j < line.size() && isid(line[j])) j++;
-                string name(line.substr(ns, j - ns));
+                string_view name = line.substr(ns, j - ns);
                 if (!name.empty() && !isdigit((unsigned char)name[0]) &&
                     line.substr(j, 3) == " = ") {
+                    ensure_out(line_start);
                     Append(decls, "    ", type, " ", name, ";\n");
                     out.append(line.substr(0, ts));
                     out.append(line.substr(ns));
@@ -544,37 +562,37 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
         }
         auto ts = i;
         while (i < line.size() && isid(line[i])) i++;
-        string type(line.substr(ts, i - ts));
+        string_view type = line.substr(ts, i - ts);
         bool hoist = false;
-        string name, init;
-        // Under -g scalars and pointers move too: a C block that
-        // declares a variable is a lexical block in the debug information,
-        // and a debugger puts a breakpoint location in each block a line's
-        // code passes through, so one Goose line would stop several times.
-        string stars;
+        string_view name, init, stars;
         auto scalar = linedirs && scalars.count(type);
         if (!type.empty() && !isdigit((unsigned char)type[0]) && (!keep.count(type) || scalar) &&
             i < line.size() && line[i] == ' ') {
             i++;
+            auto ss = i;
             if (linedirs)
-                while (i < line.size() && line[i] == '*') stars += '*', i++;
+                while (i < line.size() && line[i] == '*') i++;
+            stars = line.substr(ss, i - ss);
             auto ns = i;
             while (i < line.size() && isid(line[i])) i++;
-            name = string(line.substr(ns, i - ns));
+            name = line.substr(ns, i - ns);
             if (!name.empty() && !isdigit((unsigned char)name[0])) {
                 auto rest = line.substr(i);
                 if (rest == ";") hoist = true;
                 else if (rest.size() > 4 && rest.substr(0, 3) == " = " && rest.back() == ';') {
-                    init = string(rest.substr(3, rest.size() - 4));
+                    init = rest.substr(3, rest.size() - 4);
                     hoist = true;
                 }
             }
         }
         if (!hoist) {
-            out.append(line);
-            out += '\n';
+            if (modified) {
+                out.append(line);
+                out += '\n';
+            }
             continue;
         }
+        ensure_out(line_start);
         Append(decls, "    ", type, " ", stars, name, ";\n");
         if (!init.empty()) {
             out.append(indent, ' ');
@@ -582,13 +600,7 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
                 Append(out, name, " = ", init, ";\n");
                 continue;
             }
-            // A brace initializer of a slice or core reference type gives
-            // every member, and becomes their assignments: TinyCC compiles
-            // a compound literal into a memset call that zeroes it, its
-            // stores, and a copy. The members' values never read the
-            // variable, whose declaration they initialized. Any other one
-            // becomes a compound literal (C99).
-            auto fs = BraceFields(type);
+            auto fs = BraceFields(string(type));
             auto vals = fs.empty() ? vector<string>() : SplitBraceInit(init);
             if (fs.empty() || vals.size() != fs.size()) {
                 Append(out, name, " = (", type, ")", init, ";\n");
@@ -599,7 +611,7 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
             out += '\n';
         }
     }
-    b = out;
+    if (modified) b = std::move(out);
     return decls;
 }
 
@@ -612,12 +624,12 @@ inline string CodeGen::HoistAggregateDecls(string &b) {
 // whether the function is a simd fn and whether a loop of its was lowered
 // to lanes), then the baseline under the function's own name, which starts
 // by calling the highest version the CPU supports. Callers, prototypes and
-// function values see one function. Every version computes what the
-// baseline does: the C is the same text, its integer semantics are spelled
-// out, and runtime.h keeps the C compiler from fusing a multiply and an add
-// into one rounding in any of them, which the wider instruction sets would
+// function values see one function. Every version computes what the baseline
+// does: the C is the same text, its integer semantics are spelled out, and
+// runtime.h keeps the C compiler from fusing a multiply and an add into one
+// rounding in any of them, which the wider instruction sets would
 // otherwise let it do.
-inline void CodeGen::EmitSimdVersions(bool declared, bool lowered, const string &linkage,
+GOOSE_IMPL void CodeGen::EmitSimdVersions(bool declared, bool lowered, const string &linkage,
                                       const string &ret, const string &name, const string &params,
                                       const string &fnbody, vector<string> *names) {
     auto test = [&](int lv) {
@@ -649,10 +661,19 @@ inline void CodeGen::EmitSimdVersions(bool declared, bool lowered, const string 
         // version's registers: 256 bits at level 1, 512 at level 2.
         Append(code, "#if ", test(lv), "\n#undef GS_VBITS\n#define GS_VBITS ",
                lv == 1 ? 256 : 512,
-               "\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE fused\nGS_SIMD_TARGET", lv,
+               "\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE fused"
+               "\n#undef GS_SIMD_AVX2_MODE\n#define GS_SIMD_AVX2_MODE GS_SIMD_HW_MODE"
+               "\n#undef GS_SIMD_FMA_MODE\n#define GS_SIMD_FMA_MODE GS_SIMD_HW_MODE"
+               "\n#undef GS_SIMD_PCLMUL_MODE\n#define GS_SIMD_PCLMUL_MODE GS_SIMD_HW_MODE"
+               "\n#undef GS_SIMD_BMI2_MODE\n#define GS_SIMD_BMI2_MODE GS_SIMD_HW_MODE"
+               "\nGS_SIMD_TARGET", lv,
                " static ", ret, " ", versions[lv], "(", params, ") {\n", fnbody,
-               "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE\n#undef GS_VBITS\n"
-               "#define GS_VBITS GS_VBITS_BASE\n#endif\n");
+               "}\n#undef GS_MUL_ADD_MODE\n#define GS_MUL_ADD_MODE GS_MUL_ADD_BASE"
+               "\n#undef GS_SIMD_AVX2_MODE\n#define GS_SIMD_AVX2_MODE GS_SIMD_AVX2_BASE"
+               "\n#undef GS_SIMD_FMA_MODE\n#define GS_SIMD_FMA_MODE GS_SIMD_FMA_BASE"
+               "\n#undef GS_SIMD_PCLMUL_MODE\n#define GS_SIMD_PCLMUL_MODE GS_SIMD_PCLMUL_BASE"
+               "\n#undef GS_SIMD_BMI2_MODE\n#define GS_SIMD_BMI2_MODE GS_SIMD_BMI2_BASE"
+               "\n#undef GS_VBITS\n#define GS_VBITS GS_VBITS_BASE\n#endif\n");
     }
     // A level without a version, the program's own among them, falls out of
     // the switch into the baseline.
@@ -668,9 +689,10 @@ inline void CodeGen::EmitSimdVersions(bool declared, bool lowered, const string 
     Append(code, "    default: break;\n    }\n#endif\n", fnbody, "}\n\n");
 }
 
-inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
+GOOSE_IMPL void CodeGen::EmitSpec(FnSpec *sp, bool er) {
+    auto thunk_begin = code.size();
     curspec = sp;
-    curinfo = &sinfo[sp];
+    curinfo = &SInfo(sp);
     emiter = er;
     ResetFnState();
     spexpr = curinfo->needssp ? "gs_sp" : "0";
@@ -731,6 +753,22 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
             fdstsaves.push_back(cat("gs_fdst_", tid, "_", i, " = ", sav, ";"));
         }
     }
+    if (ast.cttick) {
+        L("GS_CT_TICK();");
+        if (ast.ctstackdepth > 0 && !sp->sf->coro) {
+            bool can_call = false;
+            function<void(Node *)> scan_calls = [&](Node *x) {
+                if (!x || can_call) return;
+                if (auto cl = Is<Call>(x); cl && cl->builtin < 0) { can_call = true; return; }
+                RunChildren(x, scan_calls);
+            };
+            scan_calls(sp->body);
+            if (can_call) {
+                L("GS_CT_ENTER();");
+                fdstsaves.push_back("GS_CT_LEAVE();");
+            }
+        }
+    }
     // A coroutine's parameters are read out of the frame before the switch
     // that continues the body, by every resume.
     auto entered = !sp->sf->coro;
@@ -774,9 +812,16 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     // The element-run twin is the same body: the larger count of the two.
     stackown[sp] = std::max(stackown[sp], stkmax);
     // The regions and the markers resolve now that every stack this body
-    // grows, and where it grows it, is known.
-    auto plan = PlanTopCaches();
-    auto bodyout = ExpandTopMarkers(body, plan);
+    // grows, and where it grows it, is known. Fast-path functions with no
+    // stack-top markers to avoid redundant full-body scans/copies.
+    TopCachePlan plan;
+    string bodyout;
+    if (toporder.empty() && lenslots.empty() && body.find("\037gs") == string::npos) {
+        bodyout = std::move(body);
+    } else {
+        plan = PlanTopCaches();
+        bodyout = ExpandTopMarkers(body, plan);
+    }
     assert(bodyout.find("\037gs") == string::npos);
     auto decls = HoistAggregateDecls(bodyout);
     if (sp->sf->coro) {
@@ -806,12 +851,13 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
     // takes its own along.
     auto ret = SigRet(sp);
     if (linedirs) MapFunction(sp, name);
-    SpecText st { sp, er, code.size(), 0, { name } };
+    SpecText st { sp, er, thunk_begin, code.size(), 0, { name } };
     LineDir(code, sp->sf->line);
-    if (sp->sf->issimd || fnsimd)
-        EmitSimdVersions(sp->sf->issimd, fnsimd == SL_LANES, FnLinkage(), ret, name, params, fnbody,
-                         &st.names);
-    else Append(code, FnLinkage(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
+    if (sp->sf->issimd || fnsimd) {
+        BailIfWorker();
+        EmitSimdVersions(sp->sf->issimd, fnsimd == SL_LANES, cat(FnLinkage(), FnAttrs(sp)), ret,
+                         name, params, fnbody, &st.names);
+    } else Append(code, FnLinkage(), FnAttrs(sp), ret, " ", name, "(", params, ") {\n", fnbody,
                 "}\n\n");
     if (linedirs) Append(code, LINE_RESET, "\n");
     st.end = code.size();
@@ -832,7 +878,7 @@ inline void CodeGen::EmitSpec(FnSpec *sp, bool er) {
 // relative references -- leaving the value to gs_init_globals. A global
 // that is static data itself stands for its initializer, spelled out
 // again, since a C initializer cannot read another object.
-inline bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out, int64_t budget) {
+GOOSE_IMPL bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out, int64_t budget) {
     if (!n || !t || !IsFix(t) || HasRelRef(t)) return false;
     if (auto id = Is<Ident>(n)) {
         auto it = id->vdef ? gstatic.find(id->vdef) : gstatic.end();
@@ -879,6 +925,7 @@ inline bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out, int64_t budg
                 if (si->st->fields[fi].ispad) continue;   // Pads zero-fill.
                 string fx;
                 if (!StaticInitX(sl->InitFor((int)fi), si->ftypes[fi], fx, budget)) return false;
+                if (ZeroField(si->ftypes[fi])) continue;   // No member to initialize.
                 Append(s, any ? ", " : "", ".", Sanitize(si->st->fields[fi].name),
                        " = ", fx);
                 any = true;
@@ -918,7 +965,7 @@ inline bool CodeGen::StaticInitX(Node *n, TypeExpr *t, string &out, int64_t budg
     }
 }
 
-inline void CodeGen::EmitGlobalDecls() {
+GOOSE_IMPL void CodeGen::EmitGlobalDecls() {
     for (auto g : ast.globals) {
         for (size_t di = 0; di < g->defs.size(); di++) {
             auto d = g->defs[di];
@@ -996,7 +1043,7 @@ inline void CodeGen::EmitGlobalDecls() {
     }
 }
 
-inline void CodeGen::InitGlobalValue(VarDef *d, Node *init) {
+GOOSE_IMPL void CodeGen::InitGlobalValue(VarDef *d, Node *init) {
     if (IsRoot(d->type)) {
         auto sl = Is<StructLit>(init);
         assert(sl && sl->sinst->st->isroot);
@@ -1027,7 +1074,7 @@ inline void CodeGen::InitGlobalValue(VarDef *d, Node *init) {
     }
 }
 
-inline void CodeGen::EmitGlobalInit() {
+GOOSE_IMPL void CodeGen::EmitGlobalInit() {
     curspec = nullptr;
     curinfo = nullptr;
     ResetFnState();
@@ -1039,7 +1086,16 @@ inline void CodeGen::EmitGlobalInit() {
         for (size_t i = 0; i < g->defs.size(); i++) {
             auto d = g->defs[i];
             if (gstatic.count(d)) continue;   // Initialized at its declaration.
-            InitGlobalValue(d, g->inits[i]);
+            if (gshared.count(d)) {
+                L("if (init_shared) {");
+                PushSc(SC_STMT);
+                InitGlobalValue(d, g->inits[i]);
+                if (termjump) cscopes.back().saves.clear();
+                PopSc();
+                L("}");
+            } else {
+                InitGlobalValue(d, g->inits[i]);
+            }
         }
         if (termjump) cscopes.back().saves.clear();
         PopSc();
@@ -1049,7 +1105,7 @@ inline void CodeGen::EmitGlobalInit() {
     cscopes.clear();
     stackown[nullptr] = std::max(stackown[nullptr], stkmax);
     auto decls = HoistAggregateDecls(body);
-    Append(code, "static void gs_init_globals(void) {\n");
+    Append(code, "static void gs_init_globals(int init_shared) {\n    (void)init_shared;\n");
     code += decls;
     code += body;
     code += "}\n\n";
@@ -1061,28 +1117,29 @@ inline void CodeGen::EmitGlobalInit() {
 
 // x, a pure expression, as a value of index or bound type t: checked below
 // (at most, for a bound) the length of the array t names (§3.11).
-inline string CodeGen::IndexTypeCheck(const string &x, TypeExpr *t, Line ln) {
+GOOSE_IMPL string CodeGen::IndexTypeCheck(const string &x, TypeExpr *t, Line ln) {
     auto n = GlobalLenLv(t->ix->arr);
-    if (!t->ix->upto) return cat("GS_IDX(", x, ", ", n, ", ", LocArgs(ln), ")");
-    return cat("((uint64_t)(", x, ") <= (uint64_t)(", n, ") ? (", x, ") : (gs_idxfail((int64_t)(",
-               x, "), (", n, "), ", LocArgs(ln), "), (int64_t)0))");
+    if (!t->ix->upto) return cat("GS_IDX_AT(", x, ", ", n, ", ", CallerLoc(ln), ")");
+    return cat("(GS_LIKELY((uint64_t)(", x, ") <= (uint64_t)(", n, ")) ? (", x, ") : (gs_idxfail_at((int64_t)(",
+               x, "), (", n, "), ", CallerLoc(ln), "), (int64_t)0))");
 }
 
 // A resizable global's receiving lvalue: its header's count, or the
 // whole frame object. For a fixed-size global array (index types), its
 // compile-time length constant.
-inline string CodeGen::GlobalLenLv(VarDef *d) {
+GOOSE_IMPL string CodeGen::GlobalLenLv(VarDef *d) {
     if (d->type && IsArrayKind(d->type, A_FIXED)) return IntStr(ArrSize(d->type->arr));
     return RzLenLv(d->type, gnames[d]);
 }
 
-inline void CodeGen::InitGlobalStack(VarDef *d) {
+GOOSE_IMPL void CodeGen::InitGlobalStack(VarDef *d) {
     auto stk = gstks[d];
     globalregions++;
     L("gs_stack_init(", stk, ");");
     if (IsResz(d->type) && IsFrameObj(d->type)) {
         // The tail header is set when the value is constructed.
     } else if (IsResz(d->type)) {
+        AlignStk(stk, ReszElemAlign(d->type));
         L(gnames[d], ".base = ", Top(stk), ";");
         L(gnames[d], ".len = 0;");
     } else {
@@ -1097,19 +1154,27 @@ inline void CodeGen::InitGlobalStack(VarDef *d) {
     }
 }
 
-inline void CodeGen::EmitProgramInit() {
-    Append(data, DataLinkage(), "int gs_program_initialized;\n");
+static string HostExportAttr(bool sharedlibrary, const string &sym) {
+    if (!sharedlibrary) return "";
+    return cat("#ifdef _WIN32\n__declspec(dllexport)\n#elif defined(__wasm__)\n__attribute__((export_name(\"", sym,
+               "\")))\n#elif defined(__GNUC__) || defined(__clang__)\n__attribute__((visibility(\"default\")))\n#endif\n");
+}
+
+GOOSE_IMPL void CodeGen::EmitProgramInit() {
+    Append(data, DataLinkage(), "volatile int gs_program_initialized;\n");
     // What an export's wrapper admits a call on (§7.11): 0 on a thread other
     // than the one the program started on, 1 there while no Goose code runs,
     // 2 while Goose code runs on the thread. Only 1 does: the export enters
     // at gs_sp 0, over stacks whose tops running Goose code may hold in
     // locals, and on a worker's block it may not even have its stacks.
-    Append(data, DataLinkage(), "GS_TLS int gs_entry_state;\n");
+    Append(data, "#ifndef gs_entry_state\n", DataLinkage(), "GS_TLS int gs_entry_state;\n#endif\n");
+    if (library) Append(data, "#ifndef gs_is_attached\n", DataLinkage(), "GS_TLS int gs_is_attached;\n#endif\n");
     // Every function is emitted by now, so the counts are final: the main
     // program's stacks, and the most regions it and any one worker hold.
     // The worker thunks follow, each opening its program's block.
     BoundStacks();
     auto mainstacks = ProgramStacks(MainRoots(), true);
+    mainstacks_count = mainstacks;
     auto mainsf = ast.MainFunction();
     CheckStackLimit("the main program", mainstacks, mainsf ? mainsf->line : Line {});
     int64_t workerregions = 0;
@@ -1138,8 +1203,10 @@ inline void CodeGen::EmitProgramInit() {
     for (auto &[m, q] : queues) qnames.push_back(q);
     sort(qnames.begin(), qnames.end());
     for (auto &q : qnames) Append(code, "    gs_qinit(&", q, ");\n");
-    Append(code, "    gs_entry_state = 2;\n    gs_gl = &gs_globals_main;\n    gs_init_globals();\n");
-    Append(code, "    gs_program_initialized = 1;\n}\n\n");
+    Append(code, "    gs_entry_state = 2;\n    gs_gl = &gs_globals_main;\n    gs_init_globals(1);\n");
+    if (IsWasmTarget() && mainstacks > 0)
+        Append(code, "    gs_wasm_promote_tail(GS(0));\n");
+    Append(code, "#ifndef GS_HOSTED_LIB\n    gs_program_initialized = 1;\n#endif\n}\n\n");
     // A C host starts the program here: its globals, then fn main() if there
     // is one, which may call the exports and can hold the host's own setup.
     // It ends the program with goose_exit, which gives back what the start
@@ -1147,55 +1214,170 @@ inline void CodeGen::EmitProgramInit() {
     // faults), so that goose_init can start a program in the process again:
     // this one, or another build of it that a host reloads.
     if (library) {
-        auto hostexport = sharedlibrary
-            ? "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n" : "";
-        Append(code, hostexport, "void goose_init(int argc, char **argv) {\n"
+        auto Sym = [&](const string &s) { return symbol_prefix.empty() ? s : cat(symbol_prefix, s); };
+        auto s_init = Sym("goose_init");
+        auto s_attach = Sym("goose_thread_attach");
+        auto s_detach = Sym("goose_thread_detach");
+        auto s_exit = Sym("goose_exit");
+        auto s_lerr = Sym("goose_last_error");
+        auto s_cerr = Sym("goose_clear_error");
+        Append(code, HostExportAttr(sharedlibrary, s_detach), "void ", s_detach, "(void);\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_init), "void ", s_init, "(int argc, char **argv) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_lock();\n"
+                     "    if (!gs_program_initialized) {\n"
+                     "        gs_program_init(argc, argv);\n"
+                     "        gs_hosted_reg_detach(", s_detach, ");\n",
+                     MainCall(),
+                     "        gs_entry_state = 1;\n"
+                     "        gs_program_initialized = 1;\n"
+                     "    }\n"
+                     "    gs_hosted_init_unlock();\n"
+                     "#else\n"
                      "    if (gs_program_initialized) return;\n"
-                     "    GS_SIMD_REQUIRE();\n    gs_program_init(argc, argv);\n",
-                     MainCall(), "    gs_entry_state = 1;\n}\n\n");
-        Append(code, hostexport, "void goose_exit(void) {\n"
-                     "    if (!gs_program_initialized) return;\n"
+                     "    GS_SIMD_REQUIRE();\n"
+                     "    gs_program_init(argc, argv);\n",
+                     MainCall(),
+                     "    gs_entry_state = 1;\n"
+                     "#endif\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_attach), "void ", s_attach, "(void) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_lock();\n"
+                     "    if (!gs_program_initialized) {\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "        gs_panic(\"goose_init must be called before goose_thread_attach\");\n"
+                     "    }\n"
+                     "    if (gs_entry_state != 0) { gs_hosted_init_unlock(); return; }\n"
+                     "#else\n"
+                     "    if (!gs_program_initialized)\n"
+                     "        gs_panic(\"goose_init must be called before goose_thread_attach\");\n"
+                     "    if (gs_entry_state != 0) return;\n"
+                     "#endif\n"
+                     "    gs_thread_attach_rt(", mainstacks + globalregions, ");\n"
+                     "    gs_stack_block(", mainstacks, ");\n"
+                     "    gs_gl = gs_aligned_calloc_n(sizeof(gs_globals_t), GS_ALIGNOF(gs_globals_t));\n"
+                     "    if (!gs_gl) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
+                     "        gs_panic(\"out of memory allocating thread globals\");\n"
+                     "    }\n"
+                     "    gs_is_attached = 1;\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_mark_thread();\n"
+                     "    gs_hosted_init_unlock();\n"
+                     "#endif\n"
+                     "    gs_entry_state = 2;\n"
+                     "    gs_init_globals(0);\n"
+                     "    gs_entry_state = 1;\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_detach), "void ", s_detach, "(void) {\n"
+                     "    if (!gs_is_attached) return;\n"
+                     "    if (gs_entry_state == 2)\n"
+                     "        gs_panic(\"goose_thread_detach cannot be called re-entrantly from inside Goose code\");\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_unmark_thread();\n"
+                     "#endif\n"
+                     "    gs_entry_state = 0;\n"
+                     "    gs_is_attached = 0;\n"
+                     "    gs_aligned_free(gs_gl);\n"
+                     "    gs_gl = NULL;\n"
+                     "    gs_aligned_free(gs_stks);\n"
+                     "    gs_stks = NULL;\n"
+                     "    gs_nstks = 0;\n"
+                     "    gs_thread_detach_rt();\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_lerr), "const char *", s_lerr, "(gs_i64 *out_len) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    int64_t n = 0;\n"
+                     "    const char *p = gs_last_error_get(&n);\n"
+                     "    if (out_len) *out_len = (gs_i64)n;\n"
+                     "    return p;\n"
+                     "#else\n"
+                     "    if (out_len) *out_len = 0;\n"
+                     "    return NULL;\n"
+                     "#endif\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_cerr), "void ", s_cerr, "(void) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_last_error_clear();\n"
+                     "#endif\n}\n\n");
+        Append(code, HostExportAttr(sharedlibrary, s_exit), "void ", s_exit, "(void) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_lock();\n"
+                     "#endif\n"
+                     "    if (!gs_program_initialized) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
+                     "        return;\n"
+                     "    }\n"
+                     "    if (gs_is_attached) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
+                     "        gs_panic(\"goose_exit must be called on goose_init's thread, not an attached foreign thread\");\n"
+                     "    }\n"
+                     "    if (gs_entry_state != 1) {\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "        gs_hosted_init_unlock();\n"
+                     "#endif\n"
+                     "        gs_panic(\"goose_exit must be called on goose_init's thread while no Goose code is running\");\n"
+                     "    }\n"
                      "    gs_entry_state = 0;\n"
                      "    gs_rt_stop();\n"
                      "    gs_aligned_free(gs_stks);\n"
                      "    gs_stks = NULL;\n"
                      "    gs_nstks = 0;\n");
         for (auto &q : qnames) Append(code, "    gs_qfree(&", q, ");\n");
-        Append(code, "    gs_program_initialized = 0;\n}\n\n");
+        Append(code, "    gs_program_initialized = 0;\n"
+                     "#ifdef GS_HOSTED_LIB\n"
+                     "    gs_hosted_init_unlock();\n"
+                     "#endif\n}\n\n");
     }
 }
 
 // The statement that runs fn main(), or nothing for a library without one.
-inline string CodeGen::MainCall() {
+GOOSE_IMPL string CodeGen::MainCall() {
     auto mainsf = ast.MainFunction();
     if (!mainsf || mainsf->specs.empty() || !sinfo.count(mainsf->specs[0])) return "";
     auto &mi = sinfo[mainsf->specs[0]];
     return cat("    ", mi.cname, "(", mi.needssp ? "0" : "", ");\n");
 }
 
-inline void CodeGen::EmitExports() {
-    auto hostexport = sharedlibrary
-        ? "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n" : "";
+GOOSE_IMPL void CodeGen::EmitExports() {
     auto refusal = false;
     for (auto sf : ast.functions) {
         if (!sf->isexport) continue;
+        bool vo = false;
+        for (auto &n : sf->notes) if (n.name == "verify_only") { vo = true; break; }
+        if (vo) continue;
         if (sf->specs.size() != 1 || !sinfo.count(sf->specs[0]))
             Fail(sf->line, cat("export fn ", sf->name, " has no emitted specialization"));
         auto sp = sf->specs[0];
         auto &si = sinfo[sp];
+        auto Sym = [&](const string &s) { return symbol_prefix.empty() ? s : cat(symbol_prefix, s); };
+        auto esym = Sym(sf->cname);
         auto returnslice = !sp->rets.empty() && sp->rets[0]->kind == TY_SLICE;
-        string params, args;
+        string params, args, flat_prelude;
         vector<string> argv;
         for (size_t i = 0; i < sp->argtypes.size(); i++) {
             auto arg = Unique(cat("gs_export_arg", i));
             if (sf->params[i].isdistinct)
                 Append(exportprotos, "/* distinct: no other argument may reach storage reachable from ",
                        arg, ", even indirectly. */\n");
-            Append(params, params.empty() ? "" : ", ", CT(sp->argtypes[i]), " ", arg);
+            auto at = sp->argtypes[i];
+            if (flat_c_abi && at->kind == TY_SLICE) {
+                auto elem = IsBytesT(at->sub) ? string("uint8_t") : CT(at->sub);
+                auto cqual = (at->cq || (at->sub && at->sub->cq)) ? "const " : "";
+                Append(params, params.empty() ? "" : ", ", cqual, elem, " *", arg, "_ptr, gs_i64 ", arg, "_len");
+                Append(flat_prelude, "    if (", arg, "_len < 0) gs_panic(\"negative slice length\");\n",
+                       "    if (", arg, "_len > 0 && !", arg, "_ptr) gs_panic(\"null slice pointer with positive length\");\n",
+                       "    ", CT(at), " ", arg, " = { (", elem, " *)", arg, "_ptr, ", arg, "_len };\n");
+            } else {
+                Append(params, params.empty() ? "" : ", ", CT(at), " ", arg);
+            }
             // The host passes by C value; a parameter the callee takes by
             // pointer gets the wrapper's own copy (PtrAbi).
-            if (PtrAbi(sp->argtypes[i])) argv.push_back(cat("&", arg));
-            else PushArg(argv, sp->argtypes[i], IsPoolParam(sp, i), arg);
+            if (PtrAbi(at)) argv.push_back(cat("&", arg));
+            else PushArg(argv, at, IsPoolParam(sp, i), arg);
         }
         // A result the callee writes through an out-pointer lands in a local
         // the wrapper returns by C value.
@@ -1210,43 +1392,93 @@ inline void CodeGen::EmitExports() {
         if (si.needssp) args += "0";
         auto ret = sp->rets.empty() ? string("void")
                    : returnslice ? string("const uint8_t *") : CT(sp->rets[0]);
-        Append(exportprotos, ret, " ", sf->cname, "(", params, ");\n");
+        Append(exportprotos, ret, " ", esym, "(", params, ");\n");
         if (!refusal) {
             refusal = true;
             Append(code, "static GS_NORETURN void gs_export_refused(const char *reentered) {\n"
                          "    if (!gs_program_initialized)\n"
                          "        gs_panic(\"goose_init must be called before exported functions\");\n"
                          "    if (!gs_entry_state)\n"
-                         "        gs_panic(\"exported functions must be called on the thread the "
-                         "program started on (goose_init's)\");\n"
+                         "        gs_panic(\"exported functions must be called on goose_init's thread "
+                         "or after goose_thread_attach()\");\n"
                          "    gs_panic(reentered);\n"
                          "}\n\n");
         }
-        Append(code, hostexport, ret, " ", sf->cname, "(", params, ") {\n"
-                     "    if (gs_entry_state != 1)\n"
+        bool is_checkfree = checkfree_exports && checkfree_exports->count(sp) > 0 && !si.needssp && flat_prelude.empty() && !returnslice;
+        auto fn_export = HostExportAttr(sharedlibrary, esym);
+        auto zero_ret = [&]() -> string {
+            if (returnslice) return cat("if (", outlen, ") *", outlen, " = 0; return NULL;");
+            if (sp->rets.empty()) return "return;";
+            return cat("{ ", ret, " gs_zero_ret; memset(&gs_zero_ret, 0, sizeof(gs_zero_ret)); return gs_zero_ret; }");
+        };
+        Append(code, fn_export, ret, " ", esym, "(", params, ") {\n");
+        if (library) {
+            Append(code, "#ifdef GS_HOSTED_LIB\n"
+                         "    if (GS_UNLIKELY(gs_entry_state == 0 && gs_program_initialized)) ", Sym("goose_thread_attach"), "();\n"
+                         "#endif\n");
+        }
+        Append(code, "    if (gs_entry_state != 1)\n"
                      "        gs_export_refused(\"export fn ", sf->name, " was called by C that "
                      "Goose code called, before it returned; only a C host may call an export, "
                      "between its calls into Goose\");\n"
                      "    gs_entry_state = 2;\n");
+        if (is_checkfree) {
+            Append(code, "    /* Axiom A3 checkfree: GS_HOSTED_LIB setjmp elided (0 ns overhead). */\n"
+                         "#ifdef GS_HOSTED_LIB\n"
+                         "    gs_last_error_clear();\n"
+                         "#endif\n");
+        } else if (library) {
+            int64_t ntops = mainstacks_count > 0 ? mainstacks_count : 1;
+            Append(code, "#if defined(GS_HOSTED_LIB) && !defined(__wasi__) && !defined(__wasm__)\n"
+                         "    uint8_t *gs_saved_tops[", ntops, "];\n"
+                         "    int64_t gs_saved_nstks = gs_nstks < ", ntops, " ? gs_nstks : ", ntops, ";\n"
+                         "    for (int64_t gs_si = 0; gs_si < gs_saved_nstks; gs_si++) gs_saved_tops[gs_si] = gs_stks[gs_si].top;\n"
+                         "    gs_contained *gs_outer_c = gs_contain;\n"
+                         "    int64_t gs_saved_ct = gs_tls_state()->ct_depth;\n"
+                         "    int gs_saved_cn = gs_cols_mark();\n"
+                         "    gs_contained gs_ec = { 0 };\n"
+                         "    gs_last_error_clear();\n"
+                         "    if (gs_setjmp(gs_ec.jump)) {\n"
+                         "        gs_contain = gs_outer_c;\n"
+                         "        gs_tls_state()->ct_depth = gs_saved_ct;\n"
+                         "        gs_cols_release(gs_saved_cn);\n"
+                         "        for (int64_t gs_si = 0; gs_si < gs_saved_nstks; gs_si++) gs_stks[gs_si].top = gs_saved_tops[gs_si];\n"
+                         "        gs_last_error_set(gs_ec.msg, gs_ec.len);\n"
+                         "        free(gs_ec.msg);\n"
+                         "        gs_entry_state = 1;\n"
+                         "        ", zero_ret(), "\n"
+                         "    }\n"
+                         "    gs_contain = &gs_ec;\n"
+                         "#endif\n");
+        }
+        Append(code, flat_prelude);
+        auto restore_contain = (!is_checkfree && library)
+            ? string("#if defined(GS_HOSTED_LIB) && !defined(__wasi__) && !defined(__wasm__)\n"
+                     "    gs_contain = gs_outer_c;\n"
+                     "    gs_tls_state()->ct_depth = gs_saved_ct;\n"
+                     "    gs_cols_release(gs_saved_cn);\n"
+                     "#endif\n")
+            : string();
         if (returnslice) {
             auto value = Unique("gs_export_result");
             Append(code, "    if (!", outlen,
                    ") gs_panic(\"exported slice length pointer is null\");\n");
             Append(code, "    ", CT(sp->rets[0]), " ", value, " = ", si.cname, "(", args,
-                   ");\n"
+                   ");\n", restore_contain,
                    "    gs_entry_state = 1;\n"
                    "    *", outlen, " = ", value, ".len;\n"
                    "    return (const uint8_t *)", value, ".data;\n");
         } else if (sp->rets.empty()) {
-            Append(code, "    ", si.cname, "(", args, ");\n    gs_entry_state = 1;\n");
+            Append(code, "    ", si.cname, "(", args, ");\n", restore_contain, "    gs_entry_state = 1;\n");
         } else if (!outres.empty()) {
             Append(code, "    ", CT(sp->rets[0]), " ", outres, ";\n",
-                   "    ", si.cname, "(", args, ");\n",
+                   "    ", si.cname, "(", args, ");\n", restore_contain,
                    "    gs_entry_state = 1;\n"
                    "    return ", outres, ";\n");
         } else {
             auto value = Unique("gs_export_result");
             Append(code, "    ", CT(sp->rets[0]), " ", value, " = ", si.cname, "(", args, ");\n",
+                   restore_contain,
                    "    gs_entry_state = 1;\n"
                    "    return ", value, ";\n");
         }
@@ -1254,14 +1486,21 @@ inline void CodeGen::EmitExports() {
     }
 }
 
-inline string CodeGen::ExportHeader() {
+GOOSE_IMPL string CodeGen::ExportHeader() {
     // The scalar aliases as the runtime defines them (runtime.h), which the
     // exported signatures and the type definitions spell their scalars by;
     // a host's unit that has them already may repeat them.
-    string header = "#pragma once\n#include <stdint.h>\n"
+    string header = "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"
+                    "#ifndef GS_EXPORT_CORE_TYPES\n#define GS_EXPORT_CORE_TYPES 1\n"
                     "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n"
                     "#define GS_ALIGN1 __attribute__((aligned(1)))\n"
-                    "#else\n#define GS_ALIGN1\n#endif\n"
+                    "#define GS_ALIGN_PRE(n)\n"
+                    "#define GS_ALIGN_POST(n) __attribute__((aligned(n)))\n"
+                    "#elif defined(_MSC_VER)\n"
+                    "#define GS_ALIGN1\n"
+                    "#define GS_ALIGN_PRE(n) __declspec(align(n))\n"
+                    "#define GS_ALIGN_POST(n)\n"
+                    "#else\n#define GS_ALIGN1\n#define GS_ALIGN_PRE(n)\n#define GS_ALIGN_POST(n)\n#endif\n"
                     "typedef int16_t gs_i16 GS_ALIGN1;\n"
                     "typedef int32_t gs_i32 GS_ALIGN1;\n"
                     "typedef int64_t gs_i64 GS_ALIGN1;\n"
@@ -1271,18 +1510,24 @@ inline string CodeGen::ExportHeader() {
                     "typedef float gs_f32 GS_ALIGN1;\n"
                     "typedef double gs_f64 GS_ALIGN1;\n"
                     "typedef struct gs_stack gs_stack;\n"
+                    "#endif\n"
                     "#pragma pack(push, 1)\n";
     header += tdecls;
     header += "#pragma pack(pop)\n\n";
+    auto Sym = [&](const string &s) { return symbol_prefix.empty() ? s : cat(symbol_prefix, s); };
     header += "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
-              "void goose_init(int argc, char **argv);\n"
-              "void goose_exit(void);\n";
+              "void " + Sym("goose_init") + "(int argc, char **argv);\n"
+              "void " + Sym("goose_thread_attach") + "(void);\n"
+              "void " + Sym("goose_thread_detach") + "(void);\n"
+              "const char *" + Sym("goose_last_error") + "(gs_i64 *out_len);\n"
+              "void " + Sym("goose_clear_error") + "(void);\n"
+              "void " + Sym("goose_exit") + "(void);\n";
     header += exportprotos;
     header += "#ifdef __cplusplus\n}\n#endif\n";
     return header;
 }
 
-inline void CodeGen::EmitMain() {
+GOOSE_IMPL void CodeGen::EmitMain() {
     // The raise is the runtime's, before gs_program_init records the stack
     // bounds. On Linux the generated main is what a built executable runs;
     // a JIT run of this same main does it again, after goose's own main.
@@ -1312,7 +1557,7 @@ inline void CodeGen::EmitMain() {
 // count and the same for `simd for` as for `par for`. Multiple updates in
 // one iteration accumulate in a lane before reaching the initial value.
 
-inline void CodeGen::FindParLoops(FnSpec *owner, Node *n) {
+GOOSE_IMPL void CodeGen::FindParLoops(FnSpec *owner, Node *n) {
     if (!n) return;
     if (auto fl = Is<ForLoop>(n); fl && fl->Outlined() && !fl->parspec) {
         ParLoop pl;
@@ -1383,7 +1628,7 @@ static vector<pair<string, string>> SplitParams(const string &params) {
 // may itself abort. Read only captured variables and struct fields, never
 // a reference narrowed by a guard in the body. The partition check may
 // then run even if a branch skips the call. The index check stays there.
-inline CodeGen::ChunkScope::ChunkScope(CodeGen &_cg, ForLoop *x, const string &lo, const string &hi,
+GOOSE_IMPL CodeGen::ChunkScope::ChunkScope(CodeGen &_cg, ForLoop *x, const string &lo, const string &hi,
                                        const function<bool(Node *)> &uniform) : cg(_cg) {
     if (!x->par) return;
     auto index = x->iterkind == IK_ARRAY || x->iterkind == IK_SLICE ? x->idxdef : x->vdef;
@@ -1437,10 +1682,13 @@ inline CodeGen::ChunkScope::ChunkScope(CodeGen &_cg, ForLoop *x, const string &l
     }
 }
 
-inline void CodeGen::GenParFork(ForLoop *x) {
+GOOSE_IMPL void CodeGen::GenParFork(ForLoop *x) {
     auto it = parloopof.find(x);
     if (it == parloopof.end())
-        Fail(x->line, cat("a ", TypeCheck::ParName(x), " outside a function body is not supported"));
+        Fail(x->line, cat("a ",
+                          (x->par == (PF_PAR | PF_SIMD) ? "par simd for"
+                           : (x->par & PF_PAR) ? "par for" : "simd for"),
+                          " outside a function body is not supported"));
     auto &pl = parloops[it->second];
     auto bs = pl.spec;
     auto &bi = sinfo[bs];
@@ -1501,7 +1749,7 @@ inline void CodeGen::GenParFork(ForLoop *x) {
         pl.declared = true;
         pl.env = Unique(cat("gs_par_env_", bi.cname));
         pl.thunk = Unique(cat("gs_par_thunk_", bi.cname));
-        string members = "    int64_t gs_base;\n    void *gs_gl;\n", call = "lo, hi, e->gs_base";
+        string members = "    int64_t gs_base;\n    void *gs_par_gl;\n", call = "lo, hi, e->gs_base";
         string params = "int64_t gs_lo, int64_t gs_hi, int64_t gs_base";
         if (blocked) {
             Append(members, "    uint64_t gs_n;\n    int64_t gs_nb;\n");
@@ -1543,12 +1791,12 @@ inline void CodeGen::GenParFork(ForLoop *x) {
         // workers, and main's one instance otherwise).
         Append(code, FnLinkage(), "void ", pl.thunk, "(int64_t lo, int64_t hi, int64_t chunk, void *p) {\n"
                      "    struct ", pl.env, " *e = (struct ", pl.env, " *)p;\n"
-                     "    (void)chunk;\n    gs_gl = e->gs_gl;\n    ", bi.cname, "(", call, ");\n}\n\n");
+                     "    (void)chunk;\n    gs_gl = e->gs_par_gl;\n    ", bi.cname, "(", call, ");\n}\n\n");
     }
     auto env = T();
     L("struct ", pl.env, " ", env, ";");
     L(env, ".gs_base = ", lo, ";");
-    L(env, ".gs_gl = gs_gl;");
+    L(env, ".gs_par_gl = gs_gl;");
     if (!range) L(env, ".gs_seq = ", seq, ";");
     if (blocked) {
         L(env, ".gs_n = ", len, ";");
@@ -1558,7 +1806,7 @@ inline void CodeGen::GenParFork(ForLoop *x) {
     // Even a read-only capture has an observable address: a slice the body
     // stores in an output element can outlive the chunk's call frame.
     for (auto fv : bi.freevars)
-        if (!FloatReduction(x, fv)) EmitFvArg(fv, args);
+        if (!FloatReduction(x, fv)) EmitFvArg(bs, fv, fv, args);
     if (args.size() != frees.size())
         Fail(x->line, "internal: a par for's environment and its body's parameters disagree");
     for (size_t i = 0; i < args.size(); i++) L(env, ".", frees[i].second, " = ", args[i], ";");
@@ -1620,12 +1868,12 @@ inline void CodeGen::GenParFork(ForLoop *x) {
 }
 
 // The position of a free variable in the body's list: its C parameter is fv<i>.
-inline int CodeGen::FreeVarIndex(const SpecInfo &si, const VarDef *v) {
+GOOSE_IMPL int CodeGen::FreeVarIndex(const SpecInfo &si, const VarDef *v) {
     for (size_t i = 0; i < si.freevars.size(); i++) if (si.freevars[i] == v) return (int)i;
     return -1;
 }
 
-inline void CodeGen::EmitParBody(ParLoop &pl) {
+GOOSE_IMPL void CodeGen::EmitParBody(ParLoop &pl) {
     auto x = pl.loop;
     auto sp = pl.spec;
     curspec = sp;
@@ -1810,11 +2058,14 @@ inline void CodeGen::EmitParBody(ParLoop &pl) {
     if (!termjump) Epilogue("");
     cscopes.clear();
     if (stkmax > 0)
-        Fail(x->line, cat("internal: the body of this ", TypeCheck::ParName(x), " uses a data stack"));
+        Fail(x->line, cat("internal: the body of this ",
+                          (x->par == (PF_PAR | PF_SIMD) ? "par simd for"
+                           : (x->par & PF_PAR) ? "par for" : "simd for"),
+                          " uses a data stack"));
     stackown[sp] = 0;
     auto plan = PlanTopCaches();
     auto bodyout = ExpandTopMarkers(body, plan);
-    assert(bodyout.find("@@gs") == string::npos);
+    assert(bodyout.find("\037gs") == string::npos);
     auto decls = HoistAggregateDecls(bodyout);
     string fnbody = paramcopies + decls;
     for (auto &p : poolbases)

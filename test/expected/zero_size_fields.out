@@ -1,0 +1,15 @@
+18
+8
+8
+1
+11 22 E {  }
+true true
+true Pair { 11, E {  }, 22 }
+3 Twice { E {  }, E {  } }
+Pair { 3, E {  }, 4 } false true
+dot E {  }
+line 3
+empty
+4
+5
+true 2 true

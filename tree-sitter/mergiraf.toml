@@ -1,0 +1,54 @@
+# Stage 38C: Tree-Sitter Structured 3-Way Merge Config for Goose (`tree-sitter/mergiraf.toml`)
+#
+# Soundness-first CST merge rules over `tree-sitter/grammar.js`:
+#   - Only strictly order-independent `import_declaration` groups are marked commutative in
+#     `source_file` (top-level `@audit`/`#policy` `note` nodes are siblings in `grammar.js`,
+#     `variable_declaration` has init-order dependencies, `field_declaration` has `#pragma pack(1)`
+#     wire layout & positional-literal order, `enum_variant` has discriminant ordinals, and
+#     `match_arm` is evaluated strictly top-to-bottom!).
+#   - All declarations use `[[signatures]]` (including parameter-disambiguated overloads on
+#     `function_declaration`) so structured 3-way merges match by symbol identity rather than
+#     fragile line adjacency without ever silently reordering ABI- or control-flow-sensitive nodes.
+#
+# Opt-in Git setup (local repo `.git/info/attributes` or `.gitattributes`):
+#   *.goose merge=mergiraf
+#
+# Reference: docs/design/research_blood_language.md §7.4-7.5 Layer 3
+
+[language]
+name = "goose"
+extensions = ["goose"]
+grammar = "tree-sitter/grammar.js"
+
+# Top-level imports are strictly commutative and order-independent.
+[[commutative_parents]]
+type = "source_file"
+children_groups = [
+  ["import_declaration"],
+]
+
+# Signature-keyed declarations so merges match by symbol identity rather than line offset.
+# `function_declaration` includes `parameters` to disambiguate Goose function overloads.
+[[signatures]]
+node_type = "function_declaration"
+key_fields = ["name", "parameters"]
+
+[[signatures]]
+node_type = "struct_declaration"
+key_fields = ["name"]
+
+[[signatures]]
+node_type = "enum_declaration"
+key_fields = ["name"]
+
+[[signatures]]
+node_type = "type_alias_declaration"
+key_fields = ["name"]
+
+[[signatures]]
+node_type = "field_declaration"
+key_fields = ["name"]
+
+[[signatures]]
+node_type = "enum_variant"
+key_fields = ["name"]
