@@ -211,6 +211,7 @@ fn col_type_to_parquet(t: gfork_columns::ColType) -> i32, i32, i32 {
         .F32    => { return PT_FLOAT, CONV_NONE, 0; },
         .F64    => { return PT_DOUBLE, CONV_NONE, 0; },
         .Str    => { return PT_BYTE_ARRAY, CONV_UTF8, 0; },
+        .Jsonb  => { return PT_BYTE_ARRAY, CONV_NONE, 0; },
         .Dec128 => { return PT_FLBA, CONV_NONE, 16; },
     }
     return PT_INT64, CONV_NONE, 0;
@@ -614,7 +615,7 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
                             }
                         }
                     },
-                    .Str => {
+                    .Str, .Jsonb => {
                         for r in 0..nrows {
                             if gfork_columns::chunk_is_valid(tbl, c, r) {
                                 let sv = gfork_columns::str_get(tbl, c, r);
@@ -1592,7 +1593,7 @@ fn morsel_reset(st: MorselStage&, ct: gfork_columns::ColType) {
         .F32    => { st.f32s.clear(); },
         .F64    => { st.f64s.clear(); },
         .Dec128 => { st.decs.clear(); },
-        .Str    => { st.str_offs.clear(); st.str_offs.push(0); st.str_data.clear(); },
+        .Str, .Jsonb => { st.str_offs.clear(); st.str_offs.push(0); st.str_data.clear(); },
     }
 }
 
@@ -1607,7 +1608,7 @@ fn morsel_flush(st: MorselStage&, ct: gfork_columns::ColType, tbl: gfork_columns
         .F32    => { gfork_columns::append_f32_chunk(tbl, st.f32s[..], st.vmask[..], st.has_null); },
         .F64    => { gfork_columns::append_f64_chunk(tbl, st.f64s[..], st.vmask[..], st.has_null); },
         .Dec128 => { gfork_columns::append_dec128_chunk(tbl, st.decs[..], st.vmask[..], st.has_null); },
-        .Str    => {
+        .Str, .Jsonb => {
             var arr: const u8[:][>..] = [];
             for r in 0..st.len {
                 let s = st.str_offs[r] as i64;
@@ -1848,7 +1849,7 @@ fn decode_col_chunk_morsels(chunk_bytes: const u8[:], cm: const ReadColChunkMeta
                         }
                         st.decs.push(v);
                     },
-                    .Str => {
+                    .Str, .Jsonb => {
                         if valid {
                             let c = codes[ni] as i64;
                             if c + 1 >= d_str_offs.len { return false; }
@@ -1974,7 +1975,7 @@ fn decode_col_chunk_morsels(chunk_bytes: const u8[:], cm: const ReadColChunkMeta
                         if st.len == gfork_columns::RG_ROWS { morsel_flush(st, ct, tbl, chunk_base, ncols, out_ci, morsel_i); }
                     }
                 },
-                .Str => {
+                .Str, .Jsonb => {
                     for r in 0..page_nvals {
                         let valid = !has_defs || defs[r] != 0;
                         if valid {

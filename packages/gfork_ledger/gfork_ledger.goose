@@ -1075,9 +1075,9 @@ fn create_transfers_batch(eng: LedgerEngine&, xfrs: const Transfer[:], batch_ts:
             if i + pf2_d < n {
                 let pf2 = i + pf2_d;
                 let de = eng.acct_ht[(hash_u128(xfrs[pf2].debit_account_id) & ht_mask) as! i64];
-                if de > 0 && (de - 1) < eng.acct_hot.len { prefetch_read(eng.acct_hot[(de - 1) as i64], 3); }
+                if de > 0 && (de - 1) < eng.acct_hot.len { prefetch_write(eng.acct_hot[(de - 1) as i64], 3); }
                 let ce = eng.acct_ht[(hash_u128(xfrs[pf2].credit_account_id) & ht_mask) as! i64];
-                if ce > 0 && (ce - 1) < eng.acct_hot.len { prefetch_read(eng.acct_hot[(ce - 1) as i64], 3); }
+                if ce > 0 && (ce - 1) < eng.acct_hot.len { prefetch_write(eng.acct_hot[(ce - 1) as i64], 3); }
             }
         }
         let is_linked = (xfrs[i].flags & XFR_FLAG_LINKED) != 0;
@@ -1374,6 +1374,29 @@ fn commit_transfers_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev
     if tamper_evident {
         if merkle_log::append_leaf_digest(mlog, dig, lsn) < 0 { return lsn, n_ok, false; }
     }
+    return lsn, n_ok, true;
+}
+
+// Stage 52B (`CP-205`, `X6`/`C1`): Fixed-RAM (`1,736 B`) Cone-0 `blake3::CompactMmr` tamper-evident transfer committer
+// (supersedes `96 B/write`-leaking `MerkleLog` -> 11,060x RAM cut with bit-identical RFC 6962 roots!).
+fn commit_transfers_compact_mmr<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                   mmr: blake3::CompactMmr&, xfrs: const Transfer[:], batch_ts: u64,
+                                   errs_out: BatchResult[>..]&) -> u64, i64, bool {
+    if xfrs.len == 0 { errs_out.clear(); return core.bounds.tail, 0, true; }
+    let eff_ts = if batch_ts > eng.last_ts { batch_ts } else { eng.last_ts + 1 };
+    encode_xfr_batch(xfrs, eff_ts, eng.wal_buf);
+    var kbuf: u8[32] = [0; 32];
+    let klen = format_batch_key(116, eng.batches_ok + 1, kbuf);
+    let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + klen + eng.wal_buf.len);
+    if !ledger_ensure_wal_space(core, dev, s, need) { return 0, 0, false; }
+    var dig: u8[32] = [0; 32];
+    let lsn, ok = gfork_core::put_overlap(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts) {
+        dig = blake3::hash(eng.wal_buf[..]);
+    };
+    if !ok { return 0, 0, false; }
+    let n_ok = create_transfers_batch(eng, xfrs, eff_ts, errs_out);
+    eng.cold_fp_cleared.clear();
+    let _ = blake3::mmr_append(mmr, dig);
     return lsn, n_ok, true;
 }
 

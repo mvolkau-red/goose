@@ -9,7 +9,7 @@
 //       and Z3-verified `#migrate(from = V1, to = V2, ver = N)`!
 namespace gfork_records;
 
-import std, math, binary, comptime, app, sim, gfork_core, gfork_kv, vsimd, dictionary, ilp, sort_simd;
+import std, math, binary, bits, comptime, app, sim, gfork_core, gfork_kv, vsimd, dictionary, ilp, sort_simd;
 
 const I32_MAX: i64 = 2147483647;
 const MAX_IDX_CAP: i64 = 1073741824; // 1 << 30
@@ -652,7 +652,9 @@ pure inline fn hash_pair(a: i64, b: i64) -> u64 {
 }
 
 // Single `soa struct` packs five 128 B-aligned contiguous columns so `JunctionStore` embeds freely
-// inside any `root struct`: `count` & `fast_bits` stay L1-hot while `ov_*` handle `from_id > 64`.
+// inside any `root struct` and supports whole-struct reset (`G_FAVS = JunctionStore { .. }`):
+// `count` & `fast_bits` stay L1-hot for `from_id <= 64`, `ov_*` handles `from_id > 64`, and
+// `junc_to_mask2048`/`junc_intersect_mask2048` bridge directly into Cone-0 `bits::Mask2048`.
 soa struct JuncSlot {
     count:     u32,
     fast_bits: u64,
@@ -689,7 +691,15 @@ fn junc_grow(j: JunctionStore&, min_cap: i64) {
             ns[slot].ov_state = JUNC_LIVE;
         }
     }
-    j.slots = copy(ns);
+    j.slots.clear();
+    j.slots.resize(cap, JuncSlot { count: 0, fast_bits: 0, ov_from: 0, ov_to: 0, ov_state: JUNC_EMPTY });
+    for i in 0..cap {
+        j.slots[i].count = ns[i].count;
+        j.slots[i].fast_bits = ns[i].fast_bits;
+        j.slots[i].ov_from = ns[i].ov_from;
+        j.slots[i].ov_to = ns[i].ov_to;
+        j.slots[i].ov_state = ns[i].ov_state;
+    }
     j.ov_used = j.ov_count;
 }
 
@@ -776,6 +786,29 @@ fn junc_del(j: JunctionStore&, from_id: i64, to_id: i64) -> bool {
         }
         slot = (slot + 1) & mask;
     }
+}
+
+// Stage 52B (`CP-205`): Materializes `from_id in 1..=2048` for `to_id` into Cone-0 `bits::Mask2048`.
+fn junc_to_mask2048(j: const JunctionStore&, to_id: i64) -> bits::Mask2048 {
+    var m = bits::mask2048_empty(bits::MASK2048_BITS);
+    if to_id < 0 || to_id >= j.slots.len { return m; }
+    m.words[0] = j.slots[to_id].fast_bits;
+    if j.ov_count > 0 {
+        for i in 0..j.slots.len {
+            if j.slots[i].ov_state == JUNC_LIVE && j.slots[i].ov_to == to_id {
+                let fid = j.slots[i].ov_from;
+                if fid > 64 && fid <= bits::MASK2048_BITS {
+                    bits::mask2048_set(m, fid - 1);
+                }
+            }
+        }
+    }
+    return m;
+}
+
+fn junc_intersect_mask2048(j: const JunctionStore&, to_id: i64, filter: const bits::Mask2048&) -> bits::Mask2048 {
+    let jm = junc_to_mask2048(j, to_id);
+    return bits::mask2048_and(jm, filter);
 }
 
 // ============================================================================

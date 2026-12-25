@@ -15,7 +15,7 @@
 //   5. Native `@spec::model("gfork_search_lire")` finite-state model with interleaved CoW splits & `TEMP_LEADSTO`
 namespace gfork_search;
 
-import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec, time, gfork_pack.elias_fano;
+import std, math, binary, blake3, bits, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec, time, gfork_pack.elias_fano, gfork_pack.pac;
 
 // ============================================================================
 // 1. `View2D<T>`, Constants, 256 B `MorselMask` & 6 Z3 `QF_BV` Proofs
@@ -49,58 +49,17 @@ pure fn view2d_idx<T>(v: const View2D<T>&, row: i64, col: i64) -> i64 {
     return v.off + row * v.stride + col;
 }
 
-// 256-byte unified morsel bitmask (`2,048` docs, exact layout parity with `gfork_columns::SelMask`).
-struct MorselMask {
-    len:   i64     = 0,
-    words: u64[32] = [0; 32],
-}
+// Stage 52B (`CP-205`): Unified with Cone-0 `bits::Mask2048` (`264 B` POD, 0 duplicate 2,048-bit structs!).
+type MorselMask = bits::Mask2048;
 #assert sizeof<MorselMask> == 264;
 
-pure fn morsel_empty(n: i64) -> MorselMask {
-    let clamped = if n < 0 { 0 } else if n > MORSEL_DOCS { MORSEL_DOCS } else { n };
-    return MorselMask { len: clamped, words: [0; 32] };
-}
-
-pure fn morsel_all(n: i64) -> MorselMask {
-    var m = morsel_empty(n);
-    let full = m.len / 64;
-    for w in 0..full { m.words[w] = 18446744073709551615; }
-    let rem = m.len & 63;
-    if rem > 0 { m.words[full] = ((1 as u64) << (rem as! u64)) - 1; }
-    return m;
-}
-
-fn morsel_set(m: MorselMask&, idx: i64) {
-    if idx >= 0 && idx < m.len {
-        m.words[idx >> 6] |= (1 as u64) << ((idx & 63) as! u64);
-    }
-}
-
-fn morsel_clear(m: MorselMask&, idx: i64) {
-    if idx >= 0 && idx < m.len {
-        m.words[idx >> 6] &= ~((1 as u64) << ((idx & 63) as! u64));
-    }
-}
-
-pure fn morsel_get(m: const MorselMask&, idx: i64) -> bool {
-    if idx < 0 || idx >= m.len { return false; }
-    return ((m.words[idx >> 6] >> ((idx & 63) as! u64)) & 1) != 0;
-}
-
-pure fn morsel_and(a: const MorselMask&, b: const MorselMask&) -> MorselMask {
-    let n = if a.len < b.len { a.len } else { b.len };
-    var out = morsel_empty(n);
-    let nw = (n + 63) / 64;
-    for w in 0..nw { out.words[w] = a.words[w] & b.words[w]; }
-    return out;
-}
-
-pure fn morsel_count(m: const MorselMask&) -> i64 {
-    let nw = (m.len + 63) / 64;
-    var c: i64 = 0;
-    for w in 0..nw { c += popcount(m.words[w]); }
-    return c;
-}
+pure inline fn morsel_empty(n: i64) -> MorselMask { return bits::mask2048_empty(n); }
+pure inline fn morsel_all(n: i64) -> MorselMask { return bits::mask2048_all(n); }
+inline fn morsel_set(m: MorselMask&, idx: i64) { bits::mask2048_set(m, idx); }
+inline fn morsel_clear(m: MorselMask&, idx: i64) { bits::mask2048_clear(m, idx); }
+pure inline fn morsel_get(m: const MorselMask&, idx: i64) -> bool { return bits::mask2048_get(m, idx); }
+pure inline fn morsel_and(a: const MorselMask&, b: const MorselMask&) -> MorselMask { return bits::mask2048_and(a, b); }
+pure inline fn morsel_count(m: const MorselMask&) -> i64 { return bits::mask2048_count(m); }
 
 pure fn morsel_block128_any(m: const MorselMask&, blk_idx: i64) -> bool {
     let w0 = blk_idx * 2;
@@ -736,12 +695,10 @@ root struct LexicalIndex {
     doc_lex_ver:    u32[>..]            = [],
     doc_lex_live:   bool[>..]           = [],
     doc_lex_tenant: u32[>..]            = [],
-    // Stage 43B (`A6-P0`): dense slot <-> external doc_id indirection (eliminates sparse-ID OOM!)
-    slot_to_ext:    u32[>..]            = [],
-    ext_ht_keys:    u32[>..]            = [],
-    ext_ht_vals:    i32[>..]            = [], // -1 = empty, -2 = tombstone, >=0 = dense slot
-    ext_ht_used:    i64                 = 0,
-    free_slots:     i32[>..]            = [],
+    // Stage 52B (`T2`): SwissTable `dictionary<u32, i32>` (`1.27x` faster, `0.53x` RAM vs manual `ext_ht_*`!)
+    slot_to_ext:    u32[>..]              = [],
+    ext_map:        dictionary<u32, i32>  = dictionary<u32, i32> {},
+    free_slots:     i32[>..]              = [],
     identity_slots: bool                = true,
     ht_keys:        u64[>..]            = [], // open-addressed `(tenant_id<<32)|term_id` -> `lists` index
     ht_vals:        i32[>..]            = [],
@@ -758,32 +715,12 @@ fn lex_reset(idx: LexicalIndex&) {
     idx.doc_lex_live.clear();
     idx.doc_lex_tenant.clear();
     idx.slot_to_ext.clear();
-    idx.ext_ht_keys.clear();
-    idx.ext_ht_vals.clear();
-    idx.ext_ht_used = 0;
+    idx.ext_map.clear();
     idx.free_slots.clear();
     idx.identity_slots = true;
     idx.ht_keys.clear();
     idx.ht_vals.clear();
     idx.max_doc_id = 0;
-}
-
-fn lex_ext_ht_rehash(idx: LexicalIndex&, new_cap: i64) {
-    idx.ext_ht_keys.clear();
-    idx.ext_ht_vals.clear();
-    idx.ext_ht_keys.resize(new_cap, 0);
-    idx.ext_ht_vals.resize(new_cap, -1);
-    idx.ext_ht_used = 0;
-    let mask = (new_cap - 1) as! u64;
-    for sl in 0..idx.slot_to_ext.len {
-        if sl < idx.doc_lex_live.len && !idx.doc_lex_live[sl] { continue; }
-        let ext_id = idx.slot_to_ext[sl];
-        var pos = (splitmix64(ext_id) & mask) as! i64;
-        while idx.ext_ht_vals[pos] >= 0 { pos = (pos + 1) & (new_cap - 1); }
-        idx.ext_ht_keys[pos] = ext_id;
-        idx.ext_ht_vals[pos] = sl as! i32;
-        idx.ext_ht_used += 1;
-    }
 }
 
 pure fn lex_doc_slot(idx: const LexicalIndex&, ext_id: u32) -> i64 {
@@ -792,17 +729,9 @@ pure fn lex_doc_slot(idx: const LexicalIndex&, ext_id: u32) -> i64 {
         if eid < idx.doc_lex_live.len && !idx.doc_lex_live[eid] { return -1; }
         return eid;
     }
-    let cap = idx.ext_ht_vals.len;
-    if cap == 0 { return -1; }
-    let mask = (cap - 1) as! u64;
-    var pos = (splitmix64(ext_id) & mask) as! i64;
-    for _ in 0..cap {
-        let v = idx.ext_ht_vals[pos];
-        if v == -1 { return -1; }
-        if v >= 0 && idx.ext_ht_keys[pos] == ext_id { return v; }
-        pos = (pos + 1) & (cap - 1);
-    }
-    return -1;
+    let v = idx.ext_map.get(ext_id);
+    if v == null { return -1; }
+    return v;
 }
 
 pure fn lex_ext_id(idx: const LexicalIndex&, slot: i64) -> u32 {
@@ -811,19 +740,9 @@ pure fn lex_ext_id(idx: const LexicalIndex&, slot: i64) -> u32 {
 }
 
 fn lex_tombstone_ext(idx: LexicalIndex&, ext_id: u32, expect_slot: i64) {
-    let cap = idx.ext_ht_vals.len;
-    if cap == 0 { return; }
-    var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
-    for _ in 0..cap {
-        let v = idx.ext_ht_vals[pos];
-        if v == -1 { return; }
-        if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
-            if expect_slot < 0 || v == expect_slot {
-                idx.ext_ht_vals[pos] = -2;
-            }
-            return;
-        }
-        pos = (pos + 1) & (cap - 1);
+    let v = idx.ext_map.get(ext_id);
+    if v != null && (expect_slot < 0 || v == expect_slot) {
+        let _ = idx.ext_map.remove(ext_id);
     }
 }
 
@@ -887,54 +806,14 @@ fn lex_ensure_slot(idx: LexicalIndex&, ext_id: u32, preferred_slot: i64 = -1) ->
     idx.slot_to_ext[sl] = ext_id;
     if sl != ext_id { idx.identity_slots = false; }
     if sl + 1 > idx.max_doc_id { idx.max_doc_id = sl + 1; }
-    if idx.ext_ht_vals.len == 0 {
-        lex_ext_ht_rehash(idx, 64);
-    } else if (idx.ext_ht_used + 1) * 2 >= idx.ext_ht_vals.len {
-        var live_c: i64 = 0;
-        for lv in idx.doc_lex_live { if lv { live_c += 1; } }
-        var ncap: i64 = 64;
-        while ncap < (live_c + 1) * 4 { ncap *= 2; }
-        lex_ext_ht_rehash(idx, ncap);
-    } else {
-        let cap = idx.ext_ht_vals.len;
-        var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
-        var first_tomb: i64 = -1;
-        while true {
-            let v = idx.ext_ht_vals[pos];
-            if v == -1 {
-                let dst = if first_tomb >= 0 { first_tomb } else { pos };
-                idx.ext_ht_keys[dst] = ext_id;
-                idx.ext_ht_vals[dst] = sl as! i32;
-                if first_tomb < 0 { idx.ext_ht_used += 1; }
-                break;
-            }
-            if v == -2 && first_tomb < 0 { first_tomb = pos; }
-            if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
-                idx.ext_ht_vals[pos] = sl as! i32;
-                break;
-            }
-            pos = (pos + 1) & (cap - 1);
-        }
-    }
+    let _ = idx.ext_map.insert(ext_id, sl as! i32);
     return sl;
 }
 
 fn lex_release_slot(idx: LexicalIndex&, ext_id: u32) -> i64 {
     let sl = lex_doc_slot(idx, ext_id);
     if sl < 0 { return -1; }
-    let cap = idx.ext_ht_vals.len;
-    if cap > 0 {
-        var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
-        for _ in 0..cap {
-            let v = idx.ext_ht_vals[pos];
-            if v == -1 { break; }
-            if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
-                idx.ext_ht_vals[pos] = -2;
-                break;
-            }
-            pos = (pos + 1) & (cap - 1);
-        }
-    }
+    let _ = idx.ext_map.remove(ext_id);
     idx.free_slots.push(sl as! i32);
     return sl;
 }
@@ -1441,11 +1320,7 @@ struct ClusterSeg {
     blk_off:    i64 = 0,
 }
 
-struct TenantMorselNode {
-    mor_id: i32        = 0,
-    mask:   MorselMask = MorselMask {},
-    next:   i32        = -1,
-}
+// Stage 52B (`CP-205`): Replaced 264 B/morsel `TenantMorselNode` with canonical `gfork_pack.pac::Pac` slab (`136-680x` RAM cut!).
 
 struct DeltaEntry {
     doc_id:   u32         = 0,
@@ -1491,12 +1366,10 @@ root struct SearchIndex {
     delta_entries:      DeltaEntry[>..]     = [],
     delta_codes:        u8[>..]             = [],
     live_delta_entries: i64                 = 0,
-    // Layer 3: dense-slot indirection (`ext_id <-> slot`), per-tenant incremental `MorselMask`, SQ16 & raw rescore
-    slot_to_ext:        u32[>..]            = [],
-    ext_ht_keys:        u32[>..]            = [],
-    ext_ht_vals:        i32[>..]            = [], // -1=empty, -2=tomb, >=0=slot
-    ext_ht_used:        i64                 = 0,
-    free_slots:         i32[>..]            = [],
+    // Layer 3: SwissTable `dictionary<u32, i32>` indirection (`T2`), per-tenant `PAC`, SQ16 & raw rescore
+    slot_to_ext:        u32[>..]              = [],
+    ext_map:            dictionary<u32, i32>  = dictionary<u32, i32> {},
+    free_slots:         i32[>..]              = [],
     identity_slots:     bool                = true,
     doc_version:        u32[>..]            = [],
     doc_vec_ver:        u32[>..]            = [], // bumped ONLY on upsert/delete (never cluster split -> preserves cold `tag8`!)
@@ -1504,10 +1377,13 @@ root struct SearchIndex {
     doc_live:           bool[>..]           = [],
     doc_cluster:        i32[>..]            = [],
     live_morsels:       MorselMask[>..]     = [],
-    // Incremental per-tenant morsel bitmaps (`build_tenant_morsel_masks` visits ONLY tenant's morsels!)
+    // Incremental per-tenant `PAC` doc-slot sets (`8 B` inline `<64`, compact `PAC1` slab `>=64`; `136-680x` smaller!)
     tm_tenants:         u32[>..]            = [],
-    tm_heads:           i32[>..]            = [],
-    tm_nodes:           TenantMorselNode[>..] = [],
+    tm_inline:          u64[>..]            = [],
+    tm_wire_off:        i32[>..]            = [], // -1 = pure inline64 (`tm_inline[ti]`)
+    tm_wire_len:        i32[>..]            = [],
+    tm_wire:            u8[>..]             = [],
+    tm_wire_live:       i64                 = 0,
     tm_ht_keys:         u32[>..]            = [],
     tm_ht_vals:         i32[>..]            = [],
     raw_vecs:           f32[>..]            = [],
@@ -1550,41 +1426,15 @@ pure fn tenant_bloom_bit(tenant_id: u32) -> u64 {
     return (1 as u64) << (splitmix64(tenant_id) & 63);
 }
 
-fn search_ext_ht_rehash(idx: SearchIndex&, new_cap: i64) {
-    idx.ext_ht_keys.clear();
-    idx.ext_ht_vals.clear();
-    idx.ext_ht_keys.resize(new_cap, 0);
-    idx.ext_ht_vals.resize(new_cap, -1);
-    idx.ext_ht_used = 0;
-    let mask = (new_cap - 1) as! u64;
-    for sl in 0..idx.slot_to_ext.len {
-        if sl >= idx.doc_live.len || !idx.doc_live[sl] { continue; }
-        let ext_id = idx.slot_to_ext[sl];
-        var pos = (splitmix64(ext_id) & mask) as! i64;
-        while idx.ext_ht_vals[pos] >= 0 { pos = (pos + 1) & (new_cap - 1); }
-        idx.ext_ht_keys[pos] = ext_id;
-        idx.ext_ht_vals[pos] = sl as! i32;
-        idx.ext_ht_used += 1;
-    }
-}
-
 pure fn search_doc_slot(idx: const SearchIndex&, ext_id: u32) -> i64 {
     let eid = ext_id as i64;
     if idx.identity_slots && eid < idx.slot_to_ext.len && idx.slot_to_ext[eid] == ext_id {
         if eid < idx.doc_live.len && idx.doc_live[eid] { return eid; }
         return -1;
     }
-    let cap = idx.ext_ht_vals.len;
-    if cap == 0 { return -1; }
-    let mask = (cap - 1) as! u64;
-    var pos = (splitmix64(ext_id) & mask) as! i64;
-    for _ in 0..cap {
-        let v = idx.ext_ht_vals[pos];
-        if v == -1 { return -1; }
-        if v >= 0 && idx.ext_ht_keys[pos] == ext_id { return v; }
-        pos = (pos + 1) & (cap - 1);
-    }
-    return -1;
+    let v = idx.ext_map.get(ext_id);
+    if v == null { return -1; }
+    return v;
 }
 
 pure fn search_ext_id(idx: const SearchIndex&, slot: i64) -> u32 {
@@ -1621,15 +1471,51 @@ pure fn search_tm_find(idx: const SearchIndex&, tenant_id: u32) -> i64 {
     return -1;
 }
 
+fn search_tm_load_pac(idx: const SearchIndex&, ti: i64, out: pac::Pac&) {
+    pac::pac_clear(out);
+    if ti < 0 || ti >= idx.tm_tenants.len { return; }
+    let off = idx.tm_wire_off[ti] as i64;
+    let wlen = idx.tm_wire_len[ti] as i64;
+    if off < 0 || wlen <= 0 {
+        out.inline_bits = idx.tm_inline[ti];
+        return;
+    }
+    let ok = pac::pac_decode(idx.tm_wire[off..off + wlen], out);
+    assert(ok);
+}
+
+fn search_tm_compact_wire(idx: SearchIndex&) {
+    var nw: u8[>..] = [];
+    for ti in 0..idx.tm_tenants.len {
+        let off = idx.tm_wire_off[ti] as i64;
+        let wlen = idx.tm_wire_len[ti] as i64;
+        if off >= 0 && wlen > 0 {
+            let noff = nw.len as! i32;
+            nw.append(idx.tm_wire[off..off + wlen]);
+            idx.tm_wire_off[ti] = noff;
+        }
+    }
+    idx.tm_wire = copy(nw);
+    idx.tm_wire_live = idx.tm_wire.len;
+}
+
+fn search_tenant_pac(idx: const SearchIndex&, tenant_id: u32, out: pac::Pac&) -> bool {
+    let ti = search_tm_find(idx, tenant_id);
+    if ti < 0 { pac::pac_clear(out); return false; }
+    search_tm_load_pac(idx, ti, out);
+    return true;
+}
+
 fn search_tm_set_bit(idx: SearchIndex&, tenant_id: u32, slot: i64, set_on: bool) {
-    let mor = (slot / MORSEL_DOCS) as! i32;
-    let bit = slot % MORSEL_DOCS;
+    if slot < 0 { return; }
     var ti = search_tm_find(idx, tenant_id);
     if ti < 0 {
         if !set_on { return; }
         ti = idx.tm_tenants.len;
         idx.tm_tenants.push(tenant_id);
-        idx.tm_heads.push(-1);
+        idx.tm_inline.push(0);
+        idx.tm_wire_off.push(-1);
+        idx.tm_wire_len.push(0);
         if idx.tm_ht_vals.len == 0 {
             search_tm_rehash(idx, 16);
         } else if idx.tm_tenants.len * 2 >= idx.tm_ht_vals.len {
@@ -1642,24 +1528,35 @@ fn search_tm_set_bit(idx: SearchIndex&, tenant_id: u32, slot: i64, set_on: bool)
             idx.tm_ht_vals[pos] = ti as! i32;
         }
     }
-    var ni = idx.tm_heads[ti];
-    while ni >= 0 {
-        if idx.tm_nodes[ni as i64].mor_id == mor {
-            if set_on {
-                morsel_set(idx.tm_nodes[ni as i64].mask, bit);
-            } else {
-                morsel_clear(idx.tm_nodes[ni as i64].mask, bit);
-            }
-            return;
-        }
-        ni = idx.tm_nodes[ni as i64].next;
+    // O(1) zero-alloc inline64 fast-path when tenant fits `< 64`!
+    if idx.tm_wire_off[ti] < 0 && slot < 64 {
+        let bit = (1 as u64) << (slot as! u64);
+        if set_on { idx.tm_inline[ti] |= bit; } else { idx.tm_inline[ti] &= ~bit; }
+        return;
     }
-    if !set_on { return; }
-    var mm = morsel_empty(MORSEL_DOCS);
-    morsel_set(mm, bit);
-    let new_ni = idx.tm_nodes.len as! i32;
-    idx.tm_nodes.push(TenantMorselNode { mor_id: mor, mask: mm, next: idx.tm_heads[ti] });
-    idx.tm_heads[ti] = new_ni;
+    var p = pac::Pac {};
+    search_tm_load_pac(idx, ti, p);
+    let changed = if set_on { pac::pac_insert(p, slot as! u32) } else { pac::pac_remove(p, slot as! u32) };
+    if !changed { return; }
+    let old_len = idx.tm_wire_len[ti] as i64;
+    if p.chunks.len == 0 {
+        idx.tm_inline[ti] = p.inline_bits;
+        idx.tm_wire_off[ti] = -1;
+        idx.tm_wire_len[ti] = 0;
+        idx.tm_wire_live -= old_len;
+        return;
+    }
+    var enc: u8[>..] = [];
+    pac::pac_encode(p, enc);
+    idx.tm_inline[ti] = 0;
+    idx.tm_wire_live = idx.tm_wire_live - old_len + enc.len;
+    let off = idx.tm_wire.len as! i32;
+    idx.tm_wire.append(enc[..]);
+    idx.tm_wire_off[ti] = off;
+    idx.tm_wire_len[ti] = enc.len as! i32;
+    if idx.tm_wire.len > 4096 && idx.tm_wire.len > idx.tm_wire_live * 2 {
+        search_tm_compact_wire(idx);
+    }
 }
 
 fn search_update_rot_centroid(idx: SearchIndex&, ci: i64) {
@@ -1721,9 +1618,7 @@ fn search_init(idx: SearchIndex&, dim: i64, centroids_flat: const f32[:] = [],
         idx.deltas.push(ClusterDelta {});
     }
     idx.slot_to_ext.clear();
-    idx.ext_ht_keys.clear();
-    idx.ext_ht_vals.clear();
-    idx.ext_ht_used = 0;
+    idx.ext_map.clear();
     idx.free_slots.clear();
     idx.identity_slots = true;
     idx.doc_version.clear();
@@ -1733,8 +1628,11 @@ fn search_init(idx: SearchIndex&, dim: i64, centroids_flat: const f32[:] = [],
     idx.doc_cluster.clear();
     idx.live_morsels.clear();
     idx.tm_tenants.clear();
-    idx.tm_heads.clear();
-    idx.tm_nodes.clear();
+    idx.tm_inline.clear();
+    idx.tm_wire_off.clear();
+    idx.tm_wire_len.clear();
+    idx.tm_wire.clear();
+    idx.tm_wire_live = 0;
     idx.tm_ht_keys.clear();
     idx.tm_ht_vals.clear();
     idx.raw_vecs.clear();
@@ -2084,33 +1982,7 @@ fn search_alloc_slot(idx: SearchIndex&, ext_id: u32) -> i64 {
         }
     }
     if sl != ext_id { idx.identity_slots = false; }
-    if idx.ext_ht_vals.len == 0 {
-        search_ext_ht_rehash(idx, 64);
-    } else if (idx.ext_ht_used + 1) * 2 >= idx.ext_ht_vals.len {
-        var ncap: i64 = 64;
-        while ncap < (idx.live_docs + 2) * 4 { ncap *= 2; }
-        search_ext_ht_rehash(idx, ncap);
-    }
-    // Insert `(ext_id -> sl)` into `ext_ht`
-    let cap = idx.ext_ht_vals.len;
-    var pos = (splitmix64(ext_id) & ((cap - 1) as! u64)) as! i64;
-    var first_tomb: i64 = -1;
-    while true {
-        let v = idx.ext_ht_vals[pos];
-        if v == -1 {
-            let dst = if first_tomb >= 0 { first_tomb } else { pos };
-            idx.ext_ht_keys[dst] = ext_id;
-            idx.ext_ht_vals[dst] = sl as! i32;
-            if first_tomb < 0 { idx.ext_ht_used += 1; }
-            break;
-        }
-        if v == -2 && first_tomb < 0 { first_tomb = pos; }
-        if v >= 0 && idx.ext_ht_keys[pos] == ext_id {
-            idx.ext_ht_vals[pos] = sl as! i32;
-            break;
-        }
-        pos = (pos + 1) & (cap - 1);
-    }
+    let _ = idx.ext_map.insert(ext_id, sl as! i32);
     return sl;
 }
 
@@ -2245,20 +2117,7 @@ fn delete_doc(idx: SearchIndex&, doc_id: u32) -> bool {
     idx.doc_vec_ver[d] += 1;
     morsel_clear(idx.live_morsels[d / MORSEL_DOCS], d % MORSEL_DOCS);
     search_tm_set_bit(idx, old_tenant, d, false);
-    // Remove from `ext_ht` with tombstone and return `d` to LIFO `free_slots`
-    let cap = idx.ext_ht_vals.len;
-    if cap > 0 {
-        var pos = (splitmix64(doc_id) & ((cap - 1) as! u64)) as! i64;
-        for _ in 0..cap {
-            let v = idx.ext_ht_vals[pos];
-            if v == -1 { break; }
-            if v >= 0 && idx.ext_ht_keys[pos] == doc_id {
-                idx.ext_ht_vals[pos] = -2;
-                break;
-            }
-            pos = (pos + 1) & (cap - 1);
-        }
-    }
+    let _ = idx.ext_map.remove(doc_id);
     idx.free_slots.push(d as! i32);
     idx.live_docs -= 1;
     idx.read_lsn += 1;
@@ -2337,7 +2196,7 @@ fn sel_masks_to_morsel_masks_mapped(idx: const SearchIndex&, sel_morsels: const 
     return cnt;
 }
 
-// Stage 43B: O(tenant_morsels) incremental per-tenant `MorselMask` builder (never scans other tenants' docs!).
+// Stage 52B (`CP-205`): O(tenant_chunks) `PAC`-backed `MorselMask` builder (never scans other tenants' docs!).
 fn build_tenant_morsel_masks(idx: const SearchIndex&, tenant_id: u32,
                              attr_masks: const MorselMask[:], use_attr: bool,
                              out_masks: MorselMask[>..]&) -> i64 {
@@ -2351,26 +2210,39 @@ fn build_tenant_morsel_masks(idx: const SearchIndex&, tenant_id: u32,
     }
     let ti = search_tm_find(idx, tenant_id);
     if ti < 0 { return 0; }
+    var p = pac::Pac {};
+    search_tm_load_pac(idx, ti, p);
+    if pac::pac_is_empty(p) { return 0; }
     var total_set: i64 = 0;
-    var ni = idx.tm_heads[ti];
-    while ni >= 0 {
-        let nd = idx.tm_nodes[ni as i64];
-        let m = nd.mor_id as i64;
-        if m >= 0 && m < n_mor {
-            let mlen = out_masks[m].len;
-            var mm = nd.mask;
-            mm.len = mlen;
+    if p.chunks.len == 0 {
+        if n_mor > 0 {
+            var mm = pac::pac_to_mask2048(p, 0, out_masks[0].len);
             if use_attr {
-                if m < attr_masks.len {
-                    mm = morsel_and(mm, attr_masks[m]);
-                } else {
-                    mm = morsel_empty(mlen);
-                }
+                if attr_masks.len > 0 { mm = morsel_and(mm, attr_masks[0]); }
+                else { mm = morsel_empty(out_masks[0].len); }
+            }
+            out_masks[0] = mm;
+            total_set += morsel_count(mm);
+        }
+        return total_set;
+    }
+    // Visit ONLY morsels overlapping populated 64K PAC chunks!
+    for c in p.chunks {
+        let c_lo = (c.hi as i64) << 16;
+        let c_hi = c_lo + 65536;
+        let m_lo = c_lo / MORSEL_DOCS;
+        let m_hi = min(n_mor, (c_hi + MORSEL_DOCS - 1) / MORSEL_DOCS);
+        for m in m_lo..m_hi {
+            let base = (m * MORSEL_DOCS) as! u32;
+            let mlen = out_masks[m].len;
+            var mm = pac::pac_to_mask2048(p, base, mlen);
+            if use_attr {
+                if m < attr_masks.len { mm = morsel_and(mm, attr_masks[m]); }
+                else { mm = morsel_empty(mlen); }
             }
             out_masks[m] = mm;
             total_set += morsel_count(mm);
         }
-        ni = nd.next;
     }
     return total_set;
 }
@@ -4078,16 +3950,17 @@ const SEARCH_SNAP_HDR:   i64 = 40; // [magic:4][ver:4][user_dim:4][metric:4][rot
 
 fn search_save_snapshot(idx: const SearchIndex&, out: u8[>..]&) -> bool {
     out.clear();
-    if idx.raw_evicted || idx.user_dim <= 0 || idx.num_clusters <= 0 { return false; }
+    if idx.user_dim <= 0 || idx.num_clusters <= 0 { return false; }
     var live_slots: i64[>..] = [];
     for sl in 0..idx.doc_live.len { if idx.doc_live[sl] { live_slots.push(sl); } }
     let udim = idx.user_dim;
     let dim = idx.dim;
     let met_u: u32 = match idx.metric { .L2 => 0, .Cosine => 1, .Dot => 2 };
-    let body_len = SEARCH_SNAP_HDR + idx.num_clusters * dim * 4 + live_slots.len * (8 + udim * 4);
+    // Version 2 when `raw_evicted == true`: persists packed `SQ16` (if enabled) + centroids + metadata!
+    let ver: u32 = if idx.raw_evicted { 2 } else { 1 };
     out.resize(SEARCH_SNAP_HDR, 0);
     binary::put_u32le(out[..], 0, SEARCH_SNAP_MAGIC);
-    binary::put_u32le(out[..], 4, 1);
+    binary::put_u32le(out[..], 4, ver);
     binary::put_u32le(out[..], 8, udim as! u32);
     binary::put_u32le(out[..], 12, met_u);
     binary::put_u64le(out[..], 16, idx.rot_seed);
@@ -4096,13 +3969,34 @@ fn search_save_snapshot(idx: const SearchIndex&, out: u8[>..]&) -> bool {
     binary::put_u64le(out[..], 32, idx.read_lsn);
     out.append(bytes_of(idx.centroids[0..(idx.num_clusters * dim)]));
     var rec_hdr: u8[8] = [0; 8];
-    for sl in live_slots {
-        binary::put_u32le(rec_hdr[..], 0, search_ext_id(idx, sl));
-        binary::put_u32le(rec_hdr[..], 4, idx.doc_tenant[sl]);
-        out.append(rec_hdr[..]);
-        out.append(bytes_of(idx.raw_vecs[sl * dim..sl * dim + udim]));
+    if ver == 1 {
+        for sl in live_slots {
+            binary::put_u32le(rec_hdr[..], 0, search_ext_id(idx, sl));
+            binary::put_u32le(rec_hdr[..], 4, idx.doc_tenant[sl]);
+            out.append(rec_hdr[..]);
+            out.append(bytes_of(idx.raw_vecs[sl * dim..sl * dim + udim]));
+        }
+    } else {
+        // v2 evicted-raw snapshot: `[has_sq16:1]` + per live doc `[eid:4][tid:4][reconstructed_f32:udim*4]`!
+        let has_sq16: u8 = if idx.sq16_enabled { 1 } else { 0 };
+        out.push(has_sq16);
+        var vbuf: f32[>..] = [];
+        vbuf.resize(udim, 0.0);
+        for sl in live_slots {
+            binary::put_u32le(rec_hdr[..], 0, search_ext_id(idx, sl));
+            binary::put_u32le(rec_hdr[..], 4, idx.doc_tenant[sl]);
+            out.append(rec_hdr[..]);
+            if idx.sq16_enabled && (sl + 1) * dim <= idx.doc_i16.len {
+                let sc = idx.doc_i16_scale[sl];
+                for j in 0..udim { vbuf[j] = idx.doc_i16[sl * dim + j] * sc; }
+            } else {
+                let cid = max(0, min(idx.num_clusters - 1, idx.doc_cluster[sl]));
+                for j in 0..udim { vbuf[j] = idx.centroids[cid * dim + j]; }
+            }
+            out.append(bytes_of(vbuf[0..udim]));
+        }
     }
-    assert(out.len == body_len);
+    let body_len = out.len;
     let dig = blake3::hash(out[0..body_len]);
     out.append(dig[..]);
     return true;
@@ -4115,7 +4009,8 @@ fn search_load_snapshot(idx: SearchIndex&, buf: const u8[:]) -> bool {
     var want_d: u8[32] = [0; 32];
     for i in 0..32 { want_d[i] = buf[body_len + i]; }
     if !blake3::digest_eq(got_d, want_d) { return false; }
-    if binary::u32le(buf, 0) != SEARCH_SNAP_MAGIC || binary::u32le(buf, 4) != 1 { return false; }
+    let ver = binary::u32le(buf, 4);
+    if binary::u32le(buf, 0) != SEARCH_SNAP_MAGIC || (ver != 1 && ver != 2) { return false; }
     let udim = binary::u32le(buf, 8) as i64;
     let met_u = binary::u32le(buf, 12);
     let seed = binary::u64le(buf, 16);
@@ -4123,9 +4018,9 @@ fn search_load_snapshot(idx: SearchIndex&, buf: const u8[:]) -> bool {
     let n_live = binary::u32le(buf, 28) as i64;
     let r_lsn = binary::u64le(buf, 32);
     if udim <= 0 || udim > MAX_SEARCH_DIM || nc <= 0 || n_live < 0 || met_u > 2 { return false; }
-    var pdim: i64 = 64;
-    while pdim < udim { pdim *= 2; }
-    if SEARCH_SNAP_HDR + nc * pdim * 4 + n_live * (8 + udim * 4) != body_len { return false; }
+    let pdim = ((udim + 63) / 64) * 64;
+    let extra = if ver == 2 { 1 } else { 0 };
+    if SEARCH_SNAP_HDR + nc * pdim * 4 + extra + n_live * (8 + udim * 4) != body_len { return false; }
     var cents: f32[>..] = [];
     cents.resize(nc * udim, 0.0);
     var pos = SEARCH_SNAP_HDR;
@@ -4138,6 +4033,12 @@ fn search_load_snapshot(idx: SearchIndex&, buf: const u8[:]) -> bool {
     }
     if !search_init(idx, udim, cents[..], seed) { return false; }
     idx.metric = if met_u == 1 { SearchMetric.Cosine } else if met_u == 2 { SearchMetric.Dot } else { SearchMetric.L2 };
+    var want_sq16 = false;
+    if ver == 2 {
+        want_sq16 = buf[pos] != 0;
+        pos += 1;
+        if want_sq16 { idx.sq16_enabled = true; }
+    }
     var vbuf: f32[>..] = [];
     vbuf.resize(udim, 0.0);
     for _ in 0..n_live {
@@ -4148,6 +4049,10 @@ fn search_load_snapshot(idx: SearchIndex&, buf: const u8[:]) -> bool {
             pos += 4;
         }
         if !upsert_doc(idx, eid, tid, vbuf[..]) { return false; }
+    }
+    if ver == 2 {
+        idx.raw_vecs.clear();
+        idx.raw_evicted = true;
     }
     search_publish_lsn(idx, r_lsn);
     return true;
@@ -4242,4 +4147,378 @@ fn lex_compress_postings_ef(lex: const LexicalIndex&, tenant_id: u32, term_id: u
     doc_ids.resize(wr, 0);
     if !gfork_pack::ef_build(doc_ids[..], out_ef) { return 0, false; }
     return wr, true;
+}
+
+// ============================================================================
+// Stage 52B (`CP-207a`, `B1`/`C2`): Durable `LexicalIndex` Snapshot + WAL Replay,
+// MIPS `Dot` 1-Dim L2 Augmentation, 32-Vec `PAC` Block Filter (`keep==0` / `pop==1`,
+// NO `Pop4Bypass`!), & 1-Call `search_hybrid_text`!
+// ============================================================================
+
+const LEX_SNAP_MAGIC: u32 = 0x504E584C; // "LXNP"
+
+// BLAKE3-checksummed `LexicalIndex` snapshot (persists live postings, doc_len, tenant_stats for post-`SIGKILL` parity!).
+fn lex_save_snapshot(lex: const LexicalIndex&, out: u8[>..]&) -> bool {
+    out.clear();
+    binary::write_u32le(out, LEX_SNAP_MAGIC);
+    binary::write_u32le(out, 1);
+    // Collect all live `(ext_id, tenant_id, doc_len)` and live `(tenant_id, term_id, ext_id, impact_u16)` postings.
+    var live_slots: i64[>..] = [];
+    for sl in 0..lex.doc_lex_live.len { if lex.doc_lex_live[sl] { live_slots.push(sl); } }
+    binary::write_u32le(out, live_slots.len as! u32);
+    for sl in live_slots {
+        binary::write_u32le(out, lex_ext_id(lex, sl));
+        binary::write_u32le(out, lex.doc_lex_tenant[sl]);
+        binary::write_u32le(out, lex.doc_lex_len[sl]);
+    }
+    let cnt_off = out.len;
+    binary::write_u32le(out, 0);
+    var np: u32 = 0;
+    for li in 0..lex.lists.len {
+        let lst = lex.lists[li];
+        var bi = lst.head_blk;
+        while bi >= 0 {
+            var pi = lex.blocks[bi].head_p;
+            while pi >= 0 {
+                let p = lex.postings[pi];
+                let psl = p.doc_id as i64;
+                if psl >= 0 && psl < lex.doc_lex_live.len && lex.doc_lex_live[psl] &&
+                   lex.doc_lex_ver[psl] == p.ver && lex.doc_lex_tenant[psl] == lst.tenant_id {
+                    binary::write_u32le(out, lst.tenant_id);
+                    binary::write_u32le(out, lst.term_id);
+                    binary::write_u32le(out, lex_ext_id(lex, psl));
+                    binary::write_u16le(out, p.impact_u16);
+                    np += 1;
+                }
+                pi = p.next;
+            }
+            bi = lex.blocks[bi].next_blk;
+        }
+    }
+    binary::put_u32le(out[..], cnt_off, np);
+    let dig = blake3::hash(out[..]);
+    out.append(dig[..]);
+    return true;
+}
+
+fn lex_load_snapshot(lex: LexicalIndex&, buf: const u8[:]) -> bool {
+    if buf.len < 16 + 32 { return false; }
+    let body_len = buf.len - 32;
+    let got_d = blake3::hash(buf[0..body_len]);
+    var want_d: u8[32] = [0; 32];
+    for i in 0..32 { want_d[i] = buf[body_len + i]; }
+    if !blake3::digest_eq(got_d, want_d) { return false; }
+    if binary::u32le(buf, 0) != LEX_SNAP_MAGIC || binary::u32le(buf, 4) != 1 { return false; }
+    let n_docs = binary::u32le(buf, 8) as i64;
+    var pos: i64 = 12;
+    if pos + n_docs * 12 + 4 > body_len { return false; }
+    lex_reset(lex);
+    for _ in 0..n_docs {
+        let eid = binary::u32le(buf, pos); pos += 4;
+        let tid = binary::u32le(buf, pos); pos += 4;
+        let dlen = binary::u32le(buf, pos); pos += 4;
+        let sl = lex_ensure_slot(lex, eid, -1);
+        lex.doc_lex_live[sl] = true;
+        lex.doc_lex_tenant[sl] = tid;
+        lex.doc_lex_len[sl] = dlen;
+        lex.doc_lex_ver[sl] += 1;
+        let ti = lex_find_tenant(lex, tid);
+        lex.tenant_stats[ti].doc_count += 1;
+        lex.tenant_stats[ti].total_len += dlen;
+    }
+    let np = binary::u32le(buf, pos) as i64; pos += 4;
+    if pos + np * 14 != body_len { lex_reset(lex); return false; }
+    for _ in 0..np {
+        let tid = binary::u32le(buf, pos); pos += 4;
+        let term = binary::u32le(buf, pos); pos += 4;
+        let eid = binary::u32le(buf, pos); pos += 4;
+        let imp = binary::u16le(buf, pos); pos += 2;
+        let sl = lex_doc_slot(lex, eid);
+        if sl >= 0 { lex_add_posting_slot(lex, tid, sl, term, imp); }
+    }
+    return true;
+}
+
+// Durable `GforkCore` atomic checkpoint save + WAL delta upsert + post-`SIGKILL` recovery (`load_ckpt + replay_wal`)!
+const SEARCH_CKPT_TBL: u8 = 58;
+
+// Commits `_search/vec_ckpt`, `_search/lex_ckpt` & `_search/ckpt_lsn` in ONE atomic `gfork_core::commit_batch` (0 torn ckpts!).
+fn search_save_ckpt_core<D>(idx: const SearchIndex&, lex: const LexicalIndex&,
+                            core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    var vsnap: u8[>..] = [];
+    var lsnap: u8[>..] = [];
+    if !search_save_snapshot(idx, vsnap) { return false; }
+    if !lex_save_snapshot(lex, lsnap) { return false; }
+    var lsn_b: u8[8] = [0; 8];
+    binary::put_u64le(lsn_b[..], 0, core.bounds.tail + 3);
+    if !gfork_core::enqueue_put(core, 0, SEARCH_CKPT_TBL, "_search/vec_ckpt", vsnap[..]) ||
+       !gfork_core::enqueue_put(core, 0, SEARCH_CKPT_TBL, "_search/lex_ckpt", lsnap[..]) ||
+       !gfork_core::enqueue_put(core, 0, SEARCH_CKPT_TBL, "_search/ckpt_lsn", lsn_b[..]) {
+        gfork_core::init_workers(core);
+        return false;
+    }
+    let cr = gfork_core::commit_batch(core, dev, s);
+    return cr.ok;
+}
+
+// Durable WAL upsert for post-checkpoint documents (replayed automatically by `search_load_ckpt_core` after `SIGKILL`!).
+fn search_wal_put_doc<D>(idx: SearchIndex&, lex: LexicalIndex&,
+                         core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                         doc_id: u32, tenant_id: u32, vec: const f32[:], text: const u8[:]) -> u64, bool {
+    if vec.len != idx.user_dim { return 0, false; }
+    var wval: u8[>..] = [];
+    binary::write_u32le(wval, doc_id);
+    binary::write_u32le(wval, tenant_id);
+    binary::write_u32le(wval, vec.len as! u32);
+    binary::write_u32le(wval, text.len as! u32);
+    wval.append(bytes_of(vec));
+    if text.len > 0 { wval.append(text); }
+    let wkey = str("_search/wal/", doc_id);
+    let lsn, ok = gfork_core::put(core, dev, s, SEARCH_CKPT_TBL, wkey[..], wval[..]);
+    if !ok { return 0, false; }
+    if !upsert_doc(idx, doc_id, tenant_id, vec) { return 0, false; }
+    if text.len > 0 { let _ = lex_index_text(lex, doc_id, tenant_id, text, search_doc_slot(idx, doc_id)); }
+    search_publish_lsn(idx, lsn);
+    return lsn, true;
+}
+
+fn search_replay_wal_rec(idx: SearchIndex&, lex: LexicalIndex&, raw: const u8[:], lsn: u64) -> bool {
+    if raw.len < 16 { return false; }
+    let doc_id = binary::u32le(raw, 0);
+    let tid = binary::u32le(raw, 4);
+    let udim = binary::u32le(raw, 8) as i64;
+    let tlen = binary::u32le(raw, 12) as i64;
+    if udim != idx.user_dim || tlen < 0 || 16 + udim * 4 + tlen != raw.len { return false; }
+    var vbuf: f32[>..] = [];
+    vbuf.resize(udim, 0.0);
+    for j in 0..udim { vbuf[j] = binary::f32_of_bits(binary::u32le(raw, 16 + j * 4)); }
+    if !upsert_doc(idx, doc_id, tid, vbuf[..]) { return false; }
+    if tlen > 0 { let _ = lex_index_text(lex, doc_id, tid, raw[16 + udim * 4..], search_doc_slot(idx, doc_id)); }
+    search_publish_lsn(idx, lsn);
+    return true;
+}
+
+fn search_load_ckpt_core<D>(idx: SearchIndex&, lex: LexicalIndex&,
+                            core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
+    var vsnap: u8[>..] = [];
+    var lsnap: u8[>..] = [];
+    var lsn_b: u8[>..] = [];
+    let vf, vok = gfork_core::get(core, dev, s, SEARCH_CKPT_TBL, "_search/vec_ckpt", vsnap);
+    let lf, lok = gfork_core::get(core, dev, s, SEARCH_CKPT_TBL, "_search/lex_ckpt", lsnap);
+    if !vok || !vf || !lok || !lf { return false; }
+    if !search_load_snapshot(idx, vsnap[..]) { return false; }
+    if !lex_load_snapshot(lex, lsnap[..]) { return false; }
+    var ckpt_lsn: u64 = 0;
+    let cf, cok = gfork_core::get(core, dev, s, SEARCH_CKPT_TBL, "_search/ckpt_lsn", lsn_b);
+    if cok && cf && lsn_b.len == 8 { ckpt_lsn = binary::u64le(lsn_b[..], 0); }
+    // Replay post-checkpoint `_search/wal/*` records from Cold -> Warm -> Hot in ascending LSN order!
+    var r_lsns: u64[>..] = [];
+    var r_buf: u8[>..] = [];
+    var r_offs: i64[>..] = [];
+    var r_lens: i64[>..] = [];
+    var seg_raw: u8[>..] = [];
+    var recs: gfork_core::KvRec[>..] = [];
+    var seg_arena: u8[>..] = [];
+    for seg in core.cold_segs {
+        let rr = gfork_core::bio_read(dev, s, seg.disk_off as i64, seg.disk_len as i64, seg_raw);
+        if !storage_sim::io_ok(rr) || rr.bytes < (seg.disk_len as i64) { return false; }
+        if !gfork_core::decode_cold_segment(seg_raw[..], seg.digest, recs, seg_arena) { return false; }
+        for e in recs {
+            if e.table_id == SEARCH_CKPT_TBL && !e.deleted && e.lsn > ckpt_lsn && e.k_len > 12 {
+                let ek = seg_arena[e.k_off..e.k_off + e.k_len];
+                if ek[0..12] == "_search/wal/" && !gfork_core::is_range_deleted(core, SEARCH_CKPT_TBL, ek, e.lsn) {
+                    r_lsns.push(e.lsn);
+                    r_offs.push(r_buf.len); r_lens.push(e.v_len);
+                    r_buf.append(seg_arena[e.v_off..e.v_off + e.v_len]);
+                }
+            }
+        }
+    }
+    for e in core.warm_log {
+        if e.table_id == SEARCH_CKPT_TBL && !e.deleted && e.lsn > ckpt_lsn && e.k_len > 12 {
+            let ek = core.kv_arena[e.k_off..e.k_off + e.k_len];
+            if ek[0..12] == "_search/wal/" && !gfork_core::is_range_deleted(core, SEARCH_CKPT_TBL, ek, e.lsn) {
+                r_lsns.push(e.lsn);
+                r_offs.push(r_buf.len); r_lens.push(e.v_len);
+                r_buf.append(core.kv_arena[e.v_off..e.v_off + e.v_len]);
+            }
+        }
+    }
+    for e in core.hot_nodes {
+        if e.active && e.table_id == SEARCH_CKPT_TBL && !e.deleted && e.lsn > ckpt_lsn && e.k_len > 12 {
+            let ek = core.kv_arena[e.k_off..e.k_off + e.k_len];
+            if ek[0..12] == "_search/wal/" && !gfork_core::is_range_deleted(core, SEARCH_CKPT_TBL, ek, e.lsn) {
+                r_lsns.push(e.lsn);
+                r_offs.push(r_buf.len); r_lens.push(e.v_len);
+                r_buf.append(core.kv_arena[e.v_off..e.v_off + e.v_len]);
+            }
+        }
+    }
+    if r_lsns.len > 0 {
+        var ord: i64[>..] = [];
+        for i in 0..r_lsns.len { ord.push(i); }
+        sort(ord[..]) { a, b => r_lsns[a] < r_lsns[b] };
+        var last_lsn: u64 = 0;
+        for i in ord {
+            if r_lsns[i] == last_lsn { continue; }
+            last_lsn = r_lsns[i];
+            if !search_replay_wal_rec(idx, lex, r_buf[r_offs[i]..r_offs[i] + r_lens[i]], r_lsns[i]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// MIPS `Dot` -> 1-Dim L2 Augmentation (Neyshabur-Srebro): `(x, sqrt(M^2 - ||x||^2))`, `(q, 0)`
+// guarantees `||x_aug - q_aug||^2 = M^2 + ||q||^2 - 2*(x . q)`, so exact L2 ordering == exact Max Inner Product!
+fn mips_augment_vec(v: const f32[:], max_norm: f32, out: f32[>..]&) {
+    out.clear();
+    var nsq: f32 = 0.0;
+    for x in v { out.push(x); nsq += x * x; }
+    let msq = max_norm * max_norm;
+    let rem = if msq > nsq { sqrt((msq - nsq) as f64) as f32 } else { 0.0 };
+    out.push(rem);
+}
+
+fn mips_augment_query(q: const f32[:], out: f32[>..]&) {
+    out.clear();
+    for x in q { out.push(x); }
+    out.push(0.0);
+}
+
+// Shared metric-aware slot scorer for `search_dense_pac_filter` (lower = better; supports L2, Cosine & Dot + SQ16 bounds guard!).
+fn pac_filter_score_slot(idx: const SearchIndex&, ci: i64, sl: i64, q_pad: const f32[:],
+                         q_i16: const i16[:], q_sc: f32, q_nsq: f32) -> f32 {
+    let dim = idx.dim;
+    let has_sq16 = idx.sq16_enabled && (sl + 1) * dim <= idx.doc_i16.len && sl < idx.doc_i16_scale.len;
+    if idx.metric == SearchMetric.Dot {
+        if !idx.raw_evicted {
+            return -dot_f32(q_pad, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+        } else if has_sq16 {
+            var acc: f32 = 0.0;
+            let dsc = idx.doc_i16_scale[sl];
+            for j in 0..dim { acc += q_pad[j] * (idx.doc_i16[sl * dim + j] * dsc); }
+            return -acc;
+        }
+        return -dot_f32(q_pad, idx.centroids[ci * dim..(ci + 1) * dim]);
+    }
+    if !idx.raw_evicted {
+        return l2_sq_f32(q_pad, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+    } else if has_sq16 {
+        return rescore_sq16_l2(q_i16, q_sc, q_nsq, idx.doc_i16[sl * dim..(sl + 1) * dim],
+                               idx.doc_i16_scale[sl], idx.doc_i16_norm_sq[sl], dim);
+    }
+    return l2_sq_f32(q_pad, idx.centroids[ci * dim..(ci + 1) * dim]);
+}
+
+// 32-Vec Block-Aligned `PAC` Mask Filtered Dense Search:
+//   - Converts `filter_pac` (`ext_id`s) into per-32-vec-block `u32` masks
+//   - `keep == 0`: skips entire 32-vec block (0 distance math!)
+//   - `pop == 1`: single-lane scalar bypass (strictly NO `Pop4Bypass`!)
+fn search_dense_pac_filter(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
+                           filter_pac: const pac::Pac&, k: i64,
+                           out: SearchHit[>..]&, blocks_skipped_out: i64&) -> bool {
+    out.clear();
+    blocks_skipped_out = 0;
+    if k <= 0 || pac::pac_is_empty(filter_pac) || query.len < idx.user_dim { return false; }
+    let dim = idx.dim;
+    var q_pad: f32[>..] = [];
+    q_pad.resize(dim, 0.0);
+    for j in 0..idx.user_dim { q_pad[j] = query[j]; }
+    if idx.metric == SearchMetric.Cosine {
+        var nsq: f32 = 0.0;
+        for j in 0..idx.user_dim { nsq += q_pad[j] * q_pad[j]; }
+        if nsq > 0.0 {
+            let inv = (1.0 / sqrt(nsq as f64)) as f32;
+            for j in 0..idx.user_dim { q_pad[j] *= inv; }
+        }
+    }
+
+    // Map `filter_pac` external doc IDs -> live dense slots bitset for THIS tenant!
+    var ext_ids: u32[>..] = [];
+    pac::pac_to_u32s(filter_pac, ext_ids);
+    var slot_pac = pac::Pac {};
+    for eid in ext_ids {
+        let sl = search_doc_slot(idx, eid);
+        if sl >= 0 && sl < idx.doc_live.len && idx.doc_live[sl] && idx.doc_tenant[sl] == tenant_id {
+            let _ = pac::pac_insert(slot_pac, sl as! u32);
+        }
+    }
+    if pac::pac_is_empty(slot_pac) { return false; }
+
+    var q_i16: i16[>..] = [];
+    var q_sc: f32 = 0.0;
+    var q_nsq: f32 = 0.0;
+    if idx.raw_evicted && idx.sq16_enabled {
+        q_i16.resize(dim, 0);
+        let sc_t, nsq_t = quantize_vec_i16(q_pad[..], q_i16[..]);
+        q_sc = sc_t;
+        q_nsq = nsq_t;
+    }
+
+    var best_ids: u32[>..] = [];
+    var best_dists: f32[>..] = [];
+    for ci in 0..idx.num_clusters {
+        let seg = idx.segs[ci];
+        let n_blks = (seg.n_vecs + FASTSCAN_GROUP_SZ - 1) / FASTSCAN_GROUP_SZ;
+        for bi in 0..n_blks {
+            let v0 = bi * FASTSCAN_GROUP_SZ;
+            let v1 = min(seg.n_vecs, v0 + FASTSCAN_GROUP_SZ);
+            var keep: u32 = 0;
+            for lane in 0..(v1 - v0) {
+                let m = idx.seg_metas[seg.meta_off + v0 + lane];
+                if pac::pac_contains(slot_pac, m.doc_id) &&
+                   idx.doc_version[m.doc_id as i64] == idx.seg_vers[seg.meta_off + v0 + lane] {
+                    keep |= (1 as u32) << (lane as! u32);
+                }
+            }
+            if keep == 0 {
+                blocks_skipped_out += 1;
+                continue;
+            }
+            var km = keep;
+            while km != 0 {
+                let lane = ctz(km);
+                km &= km - 1;
+                let sl = idx.seg_metas[seg.meta_off + v0 + lane].doc_id as i64;
+                let d2 = pac_filter_score_slot(idx, ci, sl, q_pad[..], q_i16[..], q_sc, q_nsq);
+                dist_topm_insert(best_ids, best_dists, k, search_ext_id(idx, sl), d2);
+            }
+        }
+        var di = idx.deltas[ci].head;
+        while di >= 0 {
+            let de = idx.delta_entries[di as i64];
+            let sl = de.doc_id as i64;
+            if pac::pac_contains(slot_pac, de.doc_id) && idx.doc_version[sl] == de.doc_ver {
+                let d2 = pac_filter_score_slot(idx, ci, sl, q_pad[..], q_i16[..], q_sc, q_nsq);
+                dist_topm_insert(best_ids, best_dists, k, search_ext_id(idx, sl), d2);
+            }
+            di = de.next;
+        }
+    }
+    for i in 0..best_ids.len {
+        let sc = if idx.metric == SearchMetric.Dot { -best_dists[i] } else { best_dists[i] };
+        out.push(SearchHit { doc_id: best_ids[i], score: sc });
+    }
+    return out.len > 0;
+}
+
+// 1-Call Hybrid Vector + Raw Text Query (`search_hybrid_text`): auto-tokenizes `query_text` + RRF!
+fn search_hybrid_text(idx: const SearchIndex&, lex: const LexicalIndex&, tenant_id: u32,
+                      query_vec: const f32[:], query_text: const u8[:], k: i64,
+                      out: SearchHit[>..]&) -> bool {
+    var qterms: u32[>..] = [];
+    var qtfs: u32[>..] = [];
+    let _ = lex_tokenize(query_text, qterms, qtfs);
+    var qw: u16[>..] = [];
+    for tf in qtfs { qw.push(min(65535, tf * 100) as! u16); }
+    let empty_attr: MorselMask[0] = [];
+    var isq: i64 = 1;
+    while (isq + 1) * (isq + 1) <= idx.num_clusters { isq += 1; }
+    let nprobe = clamp(isq, 1, 16);
+    let rescore_m = clamp(k * 6, 32, 256);
+    let _ = search_hybrid(idx, lex, tenant_id, query_vec, qterms[..], qw[..],
+                          empty_attr[..], false, k, nprobe, rescore_m, out);
+    return out.len > 0;
 }

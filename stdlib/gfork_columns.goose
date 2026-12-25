@@ -16,6 +16,7 @@ import regex;
 import blake3;
 import ilp;
 import time;
+import json;
 
 namespace gfork_columns;
 
@@ -28,8 +29,8 @@ const DICT_MAX_CAP: i64 = 4096;
 const DICT_MAX_PROBE: i64 = 16;
 const DICT_SLOTS: i64 = 8192; // 2x DICT_MAX_CAP => <=50% load factor
 
-enum ColType { I32, I64, U32, U64, F32, F64, Bool, Str, Dec128 }
-enum Codec { Plain, ForBitpack, Rle, Dict, RawVarlen, Zstd, Fsst, Alp }
+enum ColType { I32, I64, U32, U64, F32, F64, Bool, Str, Dec128, Jsonb }
+enum Codec { Plain, ForBitpack, Rle, Dict, RawVarlen, Zstd, Fsst, Alp, Dod64, Alprd, FastLanesBool, FastLanesDict }
 
 // ---- NaN-safe totalOrder & SQL -0.0 == +0.0 Canonicalization ----
 pure fn i32_to_sortable_u64(x: i32) -> u64 {
@@ -368,7 +369,6 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
     var i: i64 = 0;
     if bw == 1 {
         while i + 64 <= count {
-            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
             let w = load_le64(src, pos);
             pos += 8;
             for k in 0..64 { dst[i + k] = ((w >> (k as! u64)) & 1) as! u32; }
@@ -376,7 +376,6 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
         }
     } else if bw == 2 {
         while i + 32 <= count {
-            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
             let w = load_le64(src, pos);
             pos += 8;
             for k in 0..32 { dst[i + k] = ((w >> ((k * 2) as! u64)) & 3) as! u32; }
@@ -385,7 +384,6 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
     } else if bw == 4 {
         // Zero-`pext` nibble unpack (avoids 18-cycle AMD Zen PEXT microcode stall).
         while i + 16 <= count {
-            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
             let w = load_le64(src, pos);
             pos += 8;
             for k in 0..16 { dst[i + k] = ((w >> ((k * 4) as! u64)) & 0xF) as! u32; }
@@ -393,7 +391,6 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
         }
     } else if bw == 8 {
         while i + 8 <= count {
-            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
             let w = load_le64(src, pos);
             pos += 8;
             for k in 0..8 { dst[i + k] = ((w >> ((k * 8) as! u64)) & 0xFF) as! u32; }
@@ -401,7 +398,6 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
         }
     } else if bw == 16 {
         while i + 4 <= count {
-            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
             let w = load_le64(src, pos);
             pos += 8;
             for k in 0..4 { dst[i + k] = ((w >> ((k * 16) as! u64)) & 0xFFFF) as! u32; }
@@ -409,7 +405,6 @@ simd fn bitunpack_u32(src: const u8[:], pos: i64&, count: i64, bw: i64, dst: u32
         }
     } else if bw == 32 {
         while i + 2 <= count {
-            if pos + 64 < end_pos { prefetch_read(src[pos + 64], 0); }
             let w = load_le64(src, pos);
             pos += 8;
             dst[i]     = (w & 0xFFFFFFFF) as! u32;
@@ -683,6 +678,32 @@ struct ChunkMeta {
     zone:       ZoneMap = ZoneMap {},
 }
 
+// Stage 52B (`CP-207a`, `T5b`): Sparse per-RG `ShredColEntry` (`8.6x` RAM cut, lazy `present_words` vs `null_words`,
+// cross-RG `i64 -> f64 -> JSONB` type-drift fallback — NEVER mutates rectangular `Table.schema`!).
+const SHRED_I64:   u8 = 1;
+const SHRED_F64:   u8 = 2;
+const SHRED_STR:   u8 = 3;
+const SHRED_BOOL:  u8 = 4;
+const SHRED_JSONB: u8 = 5;
+
+const SHRED_STATE_MISSING: u8 = 0;
+const SHRED_STATE_NULL:    u8 = 1;
+const SHRED_STATE_VALUE:   u8 = 2;
+
+struct ShredColEntry {
+    rg_id:       i32     = 0,
+    col_id:      i32     = 0,
+    path_off:    i32     = 0,
+    path_len:    i32     = 0,
+    kind:        u8      = SHRED_JSONB,
+    data_off:    i64     = 0,
+    str_base:    i64     = 0,
+    data_len:    i32     = 0,
+    present_off: i32     = -1, // -1 iff 100% of rows in RG have this path present (0 B!)
+    null_off:    i32     = -1, // -1 iff 0 rows in RG have explicit JSON `null` (0 B!)
+    zone:        ZoneMap = ZoneMap {},
+}
+
 root struct Table {
     schema:      ColSpec[>..]   = [],
     name_pool:   u8[>..]        = [],
@@ -712,6 +733,14 @@ root struct Table {
     alp_data:        u8[>..]                   = [],
     rg_digests:      u8[32][>..]               = [],
     rg_mmr:          RgCompactMmr              = RgCompactMmr {},
+    // Stage 52B (`CP-207a`, `T5b`): Sparse per-RG `ShredColDir` (NEVER mutates rectangular `Table.schema`!)
+    shred_dirs:      ShredColEntry[>..]        = [],
+    shred_paths:     u8[>..]                   = [],
+    shred_present:   u64[>..]                  = [], // lazy 32-word present bitmap (`0`=missing, `1`=present)
+    shred_nulls:     u64[>..]                  = [], // lazy 32-word null bitmap (`1`=explicit JSON null)
+    // Stage 52B (`CP-207a`): Packed Bool/Dict FastLanes & TS (`Dod64`/`ALPrd`/`Ribbon8`/`PEF128`) slabs
+    packed_bits:     u64[>..]                  = [],
+    ts_slab:         u8[>..]                   = [],
 }
 
 fn table_reset(tbl: Table&) {
@@ -728,6 +757,12 @@ fn table_reset(tbl: Table&) {
     tbl.alp_data.clear();
     tbl.rg_digests.clear();
     rg_mmr_init(tbl.rg_mmr);
+    tbl.shred_dirs.clear();
+    tbl.shred_paths.clear();
+    tbl.shred_present.clear();
+    tbl.shred_nulls.clear();
+    tbl.packed_bits.clear();
+    tbl.ts_slab.clear();
     tbl.i32s.clear();
     tbl.i64s.clear();
     tbl.u32s.clear();
@@ -2245,7 +2280,7 @@ pure fn probe_word64_i64(l_i64s: const i64[:], vwords: const u64[:], c: const Ch
     for i in r0..r1 {
         if i + 8 < r1 {
             let pslot = (hash_i64(l_i64s[c.off + i + 8]) & mask) as! i64;
-            prefetch_read(heads[pslot], 0);
+            prefetch_read(heads[pslot], 3);
         }
         if !valid_at(vwords, c.valid_off, i) { continue; }
         let k = l_i64s[c.off + i];
@@ -2306,15 +2341,15 @@ pure fn probe_8rows_amac_i64(l_i64s: const i64[:], vwords: const u64[:], c: cons
     let s5 = if v5 { (hash_i64(k5) & mask) as! i64 } else { 0 };
     let s6 = if v6 { (hash_i64(k6) & mask) as! i64 } else { 0 };
     let s7 = if v7 { (hash_i64(k7) & mask) as! i64 } else { 0 };
-    // Hop 1: 8-way parallel prefetch of `heads[s0..s7]`
-    if v0 { prefetch_read(heads[s0], 0); }
-    if v1 { prefetch_read(heads[s1], 0); }
-    if v2 { prefetch_read(heads[s2], 0); }
-    if v3 { prefetch_read(heads[s3], 0); }
-    if v4 { prefetch_read(heads[s4], 0); }
-    if v5 { prefetch_read(heads[s5], 0); }
-    if v6 { prefetch_read(heads[s6], 0); }
-    if v7 { prefetch_read(heads[s7], 0); }
+    // Hop 1: 8-way parallel temporal prefetch (`PREFETCHT0` per `52B-NT1` — never evict hot HT buckets!)
+    if v0 { prefetch_read(heads[s0], 3); }
+    if v1 { prefetch_read(heads[s1], 3); }
+    if v2 { prefetch_read(heads[s2], 3); }
+    if v3 { prefetch_read(heads[s3], 3); }
+    if v4 { prefetch_read(heads[s4], 3); }
+    if v5 { prefetch_read(heads[s5], 3); }
+    if v6 { prefetch_read(heads[s6], 3); }
+    if v7 { prefetch_read(heads[s7], 3); }
     let d0: i32 = if v0 { heads[s0] } else { -1 };
     let d1: i32 = if v1 { heads[s1] } else { -1 };
     let d2: i32 = if v2 { heads[s2] } else { -1 };
@@ -2323,15 +2358,15 @@ pure fn probe_8rows_amac_i64(l_i64s: const i64[:], vwords: const u64[:], c: cons
     let d5: i32 = if v5 { heads[s5] } else { -1 };
     let d6: i32 = if v6 { heads[s6] } else { -1 };
     let d7: i32 = if v7 { heads[s7] } else { -1 };
-    // Hop 2: 8-way parallel prefetch of `r_keys[d0..d7]`
-    if d0 >= 0 { prefetch_read(r_keys[d0], 0); }
-    if d1 >= 0 { prefetch_read(r_keys[d1], 0); }
-    if d2 >= 0 { prefetch_read(r_keys[d2], 0); }
-    if d3 >= 0 { prefetch_read(r_keys[d3], 0); }
-    if d4 >= 0 { prefetch_read(r_keys[d4], 0); }
-    if d5 >= 0 { prefetch_read(r_keys[d5], 0); }
-    if d6 >= 0 { prefetch_read(r_keys[d6], 0); }
-    if d7 >= 0 { prefetch_read(r_keys[d7], 0); }
+    // Hop 2: 8-way parallel temporal prefetch of `r_keys[d0..d7]`
+    if d0 >= 0 { prefetch_read(r_keys[d0], 3); }
+    if d1 >= 0 { prefetch_read(r_keys[d1], 3); }
+    if d2 >= 0 { prefetch_read(r_keys[d2], 3); }
+    if d3 >= 0 { prefetch_read(r_keys[d3], 3); }
+    if d4 >= 0 { prefetch_read(r_keys[d4], 3); }
+    if d5 >= 0 { prefetch_read(r_keys[d5], 3); }
+    if d6 >= 0 { prefetch_read(r_keys[d6], 3); }
+    if d7 >= 0 { prefetch_read(r_keys[d7], 3); }
     return JoinHits8 {
         h0: if d0 >= 0 { probe_chain_i32(k0, d0, r_keys, r_next) } else { -1 },
         h1: if d1 >= 0 { probe_chain_i32(k1, d1, r_keys, r_next) } else { -1 },
@@ -3183,7 +3218,7 @@ fn hash_join_i64_kind(left_tbl: const Table&, left_col: i64,
             if r + 8 < lc.len {
                 let pk = left_tbl.i64s[lc.off + r + 8];
                 let psl = (gc_mix64(pk as! u64) & r_mask) as! i64;
-                prefetch_read(head[psl], 0);
+                prefetch_read(head[psl], 3);
             }
             let lr = l_global + r;
             var matched = false;
@@ -4232,57 +4267,13 @@ fn order_predicates_with<F>(pred_ids: const i32[:], out_order: i32[>..]&) {
 }
 
 // ---- 4. Per-RG `rg_digest: u8[32]` + Inline RFC 6962 `RgCompactMmr` (Bit-Exact w/ `merkle_log::CompactMmr`) ----
-const RG_MMR_MAX_PEAKS: i64 = 54;
+// Stage 52B (`CP-205`): Unified with Cone-0 `blake3::CompactMmr` (`1,736 B` fixed RAM, 0 duplicate MMR structs!).
+type RgCompactMmr = blake3::CompactMmr;
 
-struct RgCompactMmr {
-    peaks:      u8[32][54] = [[0; 32]; 54],
-    leaf_count: u64        = 0,
-}
-
-fn rg_mmr_init(m: RgCompactMmr&) {
-    let z: u8[32] = [0; 32];
-    for i in 0..RG_MMR_MAX_PEAKS { m.peaks[i] = z; }
-    m.leaf_count = 0;
-}
-
-fn rg_mmr_leaf_hash(raw_digest: const u8[32]&) -> u8[32] {
-    var buf: u8[33] = [0; 33];
-    buf[0] = 0x00;
-    for i in 0..32 { buf[1 + i] = raw_digest[i]; }
-    return blake3::hash(buf[..]);
-}
-
-fn rg_mmr_append(m: RgCompactMmr&, raw_digest: const u8[32]&) -> u64 {
-    let idx = m.leaf_count;
-    var h = rg_mmr_leaf_hash(raw_digest);
-    var lvl: i64 = 0;
-    var c = idx;
-    while (c & 1) == 1 && lvl + 1 < RG_MMR_MAX_PEAKS {
-        h = blake3::hash_pair(m.peaks[lvl], h);
-        c >>= 1;
-        lvl += 1;
-    }
-    m.peaks[lvl] = h;
-    m.leaf_count = idx + 1;
-    return idx;
-}
-
-fn rg_mmr_root(m: const RgCompactMmr&) -> u8[32] {
-    if m.leaf_count == 0 { return blake3::hash(""); }
-    var have = false;
-    var acc: u8[32] = [0; 32];
-    var bits = m.leaf_count;
-    var lvl: i64 = 0;
-    while bits != 0 && lvl < RG_MMR_MAX_PEAKS {
-        if (bits & 1) != 0 {
-            if !have { acc = m.peaks[lvl]; have = true; }
-            else { acc = blake3::hash_pair(m.peaks[lvl], acc); }
-        }
-        bits >>= 1;
-        lvl += 1;
-    }
-    return acc;
-}
+inline fn rg_mmr_init(m: blake3::CompactMmr&) { blake3::mmr_init(m); }
+inline fn rg_mmr_leaf_hash(raw_digest: const u8[32]&) -> u8[32] { return blake3::mmr_leaf_hash(raw_digest); }
+inline fn rg_mmr_append(m: blake3::CompactMmr&, raw_digest: const u8[32]&) -> u64 { return blake3::mmr_append(m, raw_digest); }
+inline fn rg_mmr_root(m: const blake3::CompactMmr&) -> u8[32] { return blake3::mmr_root(m); }
 
 pure fn col_type_tag(ct: ColType) -> u64 {
     return match ct {
@@ -4446,4 +4437,717 @@ fn par_filter_sum_f64_wave_drr(tbl: const Table&, tenant_ids: const u64[:],
         lat_ns_out[qi] = time::mono_diff(time::clock_mono(clk), t0).ns;
     }
     return true;
+}
+
+// ============================================================================
+// Stage 52B (`CP-207a`, `T5b`, `B1`/`B5`): `ColType.Jsonb` Dynamic Shredding
+// (`ShredColDir`), Packed `FastLanes` Bool/Dict, `Dod64`, `ALPrd f64`,
+// `TsTagIndex` (Mask2048/PAC), `RecPgm128` `ts_asof_at`, `Ribbon8` & `PEF128`!
+// ============================================================================
+
+// ---- 1. `ColType.Jsonb` + Sparse Per-RG `ShredColDir` (Zero `Table.schema` Mutation!) ----
+
+fn shred_find_entry(tbl: const Table&, rg_id: i64, col_id: i64, path: const u8[:]) -> i64 {
+    for i in 0..tbl.shred_dirs.len {
+        let e = tbl.shred_dirs[i];
+        if e.rg_id == rg_id && e.col_id == col_id && e.path_len == path.len {
+            let po = e.path_off as i64;
+            if tbl.shred_paths[po..po + path.len] == path { return i; }
+        }
+    }
+    return -1;
+}
+
+// Distinguishes `MISSING (0)` vs explicit JSON `NULL (1)` vs typed `VALUE (2)` via lazy bitmaps!
+pure fn shred_row_state(tbl: const Table&, e: const ShredColEntry&, row: i64) -> u8 {
+    if row < 0 || row >= e.data_len { return SHRED_STATE_MISSING; }
+    if e.present_off >= 0 {
+        if !valid_at(tbl.shred_present[..], e.present_off, row) { return SHRED_STATE_MISSING; }
+    }
+    if e.null_off >= 0 {
+        if valid_at(tbl.shred_nulls[..], e.null_off, row) { return SHRED_STATE_NULL; }
+    }
+    return SHRED_STATE_VALUE;
+}
+
+// Appends a `ColType.Jsonb` chunk and dynamically shreds `shred_paths` into THIS RG's `ShredColDir`
+// (auto-selecting `I64` -> `F64` -> `Str` -> `Bool` -> `JSONB` fallback without touching `tbl.schema`!).
+fn append_jsonb_chunk(tbl: Table&, rg_id: i64, col_id: i64, docs: const u8[:][:],
+                      shred_paths: const u8[:][:]) {
+    let n = docs.len;
+    assert(n >= 0 && n <= RG_ROWS);
+    var cm = init_chunk_meta(tbl, ColType.Jsonb, n, [], false);
+    cm.codec = Codec.RawVarlen;
+    cm.off = tbl.str_offs.len;
+    cm.str_base = tbl.str_data.len;
+    var rel: u32 = 0;
+    tbl.str_offs.push(0);
+    for i in 0..n {
+        tbl.str_data.append(docs[i]);
+        rel += docs[i].len as! u32;
+        tbl.str_offs.push(rel);
+        cm.zone.non_null_count += 1;
+    }
+    tbl.chunks.push(cm);
+
+    let nw = (n + 63) >> 6;
+    for path in shred_paths {
+        var pres: u64[32] = [0; 32];
+        var nulls: u64[32] = [0; 32];
+        var n_pres: i64 = 0;
+        var n_null: i64 = 0;
+        var seen_i64 = false;
+        var seen_f64 = false;
+        var seen_str = false;
+        var seen_bool = false;
+        var seen_other = false;
+        for r in 0..n {
+            let v, ok = json::jsonb_get_path(docs[r], path);
+            if !ok { continue; }
+            pres[r >> 6] |= (1 as u64) << ((r & 63) as! u64);
+            n_pres += 1;
+            let tag = json::jsonb_val_tag(v);
+            if tag == json::JSONB_NULL {
+                nulls[r >> 6] |= (1 as u64) << ((r & 63) as! u64);
+                n_null += 1;
+            } else if tag == json::JSONB_I64 { seen_i64 = true; }
+            else if tag == json::JSONB_F64 { seen_f64 = true; }
+            else if tag == json::JSONB_STR { seen_str = true; }
+            else if tag == json::JSONB_TRUE || tag == json::JSONB_FALSE { seen_bool = true; }
+            else { seen_other = true; }
+        }
+        if n_pres == 0 { continue; } // 100% sparse: allocate ZERO entries for paths absent in this RG!
+
+        var kind: u8 = SHRED_JSONB;
+        if !seen_other {
+            if seen_i64 && !seen_f64 && !seen_str && !seen_bool { kind = SHRED_I64; }
+            else if (seen_i64 || seen_f64) && !seen_str && !seen_bool { kind = SHRED_F64; }
+            else if seen_str && !seen_i64 && !seen_f64 && !seen_bool { kind = SHRED_STR; }
+            else if seen_bool && !seen_i64 && !seen_f64 && !seen_str { kind = SHRED_BOOL; }
+        }
+        let poff = tbl.shred_paths.len as! i32;
+        tbl.shred_paths.append(path);
+        var pres_off: i32 = -1;
+        if n_pres < n {
+            pres_off = tbl.shred_present.len as! i32;
+            for w in 0..nw { tbl.shred_present.push(pres[w]); }
+        }
+        var null_off: i32 = -1;
+        if n_null > 0 {
+            null_off = tbl.shred_nulls.len as! i32;
+            for w in 0..nw { tbl.shred_nulls.push(nulls[w]); }
+        }
+        var zm = ZoneMap {};
+        var doff: i64 = 0;
+        var sbase_entry: i64 = 0;
+        if kind == SHRED_I64 {
+            doff = tbl.i64s.len;
+            for r in 0..n {
+                let v, ok = json::jsonb_get_path(docs[r], path);
+                var iv: i64 = 0; var iok = false;
+                if ok { iv, iok = json::jsonb_val_i64(v); }
+                tbl.i64s.push(iv);
+                if iok { zone_update(zm, i64_to_sortable_u64(iv)); } else { zm.null_count += 1; }
+            }
+        } else if kind == SHRED_F64 {
+            doff = tbl.f64s.len;
+            for r in 0..n {
+                let v, ok = json::jsonb_get_path(docs[r], path);
+                var fv: f64 = 0.0; var fok = false;
+                if ok { fv, fok = json::jsonb_val_f64(v); }
+                tbl.f64s.push(fv);
+                if fok { zone_update(zm, f64_to_zone_u64(fv)); } else { zm.null_count += 1; }
+            }
+        } else if kind == SHRED_BOOL {
+            doff = tbl.bools.len;
+            for r in 0..n {
+                let v, ok = json::jsonb_get_path(docs[r], path);
+                var bv = false; var bok = false;
+                if ok { bv, bok = json::jsonb_val_bool(v); }
+                tbl.bools.push(if bv { 1 } else { 0 });
+                if bok { zone_update(zm, if bv { 1 } else { 0 }); } else { zm.null_count += 1; }
+            }
+        } else if kind == SHRED_STR {
+            doff = tbl.str_offs.len;
+            sbase_entry = tbl.str_data.len;
+            var srel: u32 = 0;
+            tbl.str_offs.push(0);
+            for r in 0..n {
+                let v, ok = json::jsonb_get_path(docs[r], path);
+                if ok {
+                    let sv, sok = json::jsonb_val_str(v);
+                    if sok { tbl.str_data.append(sv); srel += sv.len as! u32; zm.non_null_count += 1; }
+                    else { zm.null_count += 1; }
+                } else {
+                    zm.null_count += 1;
+                }
+                tbl.str_offs.push(srel);
+            }
+        } else {
+            zm.non_null_count = n_pres - n_null;
+            zm.null_count = n_null;
+        }
+        tbl.shred_dirs.push(ShredColEntry {
+            rg_id:       rg_id as! i32,
+            col_id:      col_id as! i32,
+            path_off:    poff,
+            path_len:    path.len as! i32,
+            kind:        kind,
+            data_off:    doff,
+            str_base:    sbase_entry,
+            data_len:    n as! i32,
+            present_off: pres_off,
+            null_off:    null_off,
+            zone:        zm,
+        });
+    }
+}
+
+// Cross-RG `i64 -> f64 -> JSONB` type-drift numeric filter over shredded `ColType.Jsonb`!
+fn shred_filter_f64_gt(tbl: const Table&, col_id: i64, path: const u8[:], thresh: f64,
+                       out_rows: i64[>..]&) -> i64 {
+    out_rows.clear();
+    var gbase: i64 = 0;
+    for rg in 0..tbl.rg_rows.len {
+        let nr = tbl.rg_rows[rg];
+        let si = shred_find_entry(tbl, rg, col_id, path);
+        if si >= 0 {
+            let e = tbl.shred_dirs[si];
+            if e.kind == SHRED_I64 {
+                let max_iv = (e.zone.max_u64 ^ 0x8000000000000000) as! i64;
+                if e.zone.non_null_count > 0 && max_iv > thresh {
+                    for r in 0..nr {
+                        if shred_row_state(tbl, e, r) == SHRED_STATE_VALUE && tbl.i64s[e.data_off + r] > thresh {
+                            out_rows.push(gbase + r);
+                        }
+                    }
+                }
+            } else if e.kind == SHRED_F64 {
+                if zone_may_match_gt(e.zone, f64_to_zone_u64(thresh)) {
+                    for r in 0..nr {
+                        if shred_row_state(tbl, e, r) == SHRED_STATE_VALUE && tbl.f64s[e.data_off + r] > thresh {
+                            out_rows.push(gbase + r);
+                        }
+                    }
+                }
+            } else if e.kind == SHRED_JSONB {
+                // Mixed-type RG fallback: inspect raw JSONB per present non-null row!
+                let cm = chunk_at(tbl, rg, col_id);
+                for r in 0..nr {
+                    if shred_row_state(tbl, e, r) != SHRED_STATE_VALUE { continue; }
+                    let doc = str_get(tbl, cm, r);
+                    let v, ok = json::jsonb_get_path(doc, path);
+                    if !ok { continue; }
+                    let fv, fok = json::jsonb_val_f64(v);
+                    if fok && fv > thresh { out_rows.push(gbase + r); }
+                }
+            }
+        }
+        gbase += nr;
+    }
+    return out_rows.len;
+}
+
+// ---- 2. Packed `Bool` (`8x` RAM cut) & `FastLanes` Dict (`4-8x` RAM cut) Wired Live ----
+
+fn append_bool_packed_chunk(tbl: Table&, vals: const u8[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    let n = vals.len;
+    assert(n >= 0 && n <= RG_ROWS);
+    var cm = init_chunk_meta(tbl, ColType.Bool, n, valid_mask, has_null);
+    cm.codec = Codec.FastLanesBool;
+    cm.off = tbl.packed_bits.len;
+    let nw = (n + 63) >> 6;
+    tbl.packed_bits.resize(cm.off + nw, 0);
+    for i in 0..n {
+        let b: u64 = if vals[i] != 0 { 1 } else { 0 };
+        if b != 0 { tbl.packed_bits[cm.off + (i >> 6)] |= (1 as u64) << ((i & 63) as! u64); }
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, b); } else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn filter_bool_packed_eq(tbl: const Table&, cm: const ChunkMeta&, target: bool) -> SelMask {
+    var m = SelMask { len: cm.len, words: [0; 32] };
+    let nw = (cm.len + 63) >> 6;
+    for w in 0..nw {
+        let bits_w = tbl.packed_bits[cm.off + w];
+        m.words[w] = if target { bits_w } else { ~bits_w };
+    }
+    let rem = cm.len & 63;
+    if rem > 0 { m.words[nw - 1] &= ((1 as u64) << (rem as! u64)) - 1; }
+    sel_mask_valid(m, tbl, cm);
+    return m;
+}
+
+// Packs `<= 256`-entry Dict codes as `u8` (`4x` tighter than `u32`!) wired live to `col_fl_unpack_filter_sum_u8_par`!
+fn append_dict_fastlanes_u8_chunk(tbl: Table&, codes_u8: const u8[:], d_offs: const u32[:], d_data: const u8[:]) {
+    var cm = init_chunk_meta(tbl, ColType.Str, codes_u8.len, [], false);
+    cm.codec = Codec.FastLanesDict;
+    cm.off = tbl.ts_slab.len;
+    tbl.ts_slab.append(codes_u8);
+    cm.dict_off = tbl.dict_offs.len;
+    cm.dict_count = d_offs.len - 1;
+    cm.str_base = tbl.dict_data.len;
+    tbl.dict_offs.append(d_offs);
+    tbl.dict_data.append(d_data);
+    for b in codes_u8 { zone_update(cm.zone, b); }
+    tbl.chunks.push(cm);
+}
+
+// Live FastLanes Dict filter+sum wiring `col_fl_unpack_filter_sum_u8_par` (`1751`) + `filter_gt_compact_u32` (`1274`)!
+fn filter_dict_fastlanes_gt_sum(tbl: const Table&, cm: const ChunkMeta&, thresh: u32,
+                                out_vals: u32[>..]&) -> u64, i64 {
+    if cm.codec == Codec.FastLanesDict {
+        let sum, cnt = col_fl_unpack_filter_sum_u8_par(tbl.ts_slab[cm.off..cm.off + cm.len], cm.len, thresh);
+        for i in 0..cm.len {
+            let v = tbl.ts_slab[cm.off + i] as u32;
+            if v > thresh { out_vals.push(v); }
+        }
+        return sum, cnt;
+    }
+    let k = filter_gt_compact_u32(tbl, cm, thresh, out_vals);
+    var sum: u64 = 0;
+    for i in (out_vals.len - k)..out_vals.len { sum += out_vals[i]; }
+    return sum, k;
+}
+
+// ---- 3. Time-Series `Dod64` (`8x`), `ALPrd f64`, `TsTagIndex`, `RecPgm128` `ts_asof_at`, `Ribbon8` & `PEF128` ----
+
+pure inline fn zigzag_enc_i64(v: i64) -> u64 { return ((v << 1) ^ (v >> 63)) as! u64; }
+pure inline fn zigzag_dec_i64(u: u64) -> i64 { return ((u >> 1) as! i64) ^ -((u & 1) as! i64); }
+
+fn write_uleb64(out: u8[>..]&, v_in: u64) {
+    var v = v_in;
+    loop {
+        let b = (v & 0x7F) as! u8;
+        v >>= 7;
+        if v == 0 { out.push(b); break; }
+        out.push(b | 0x80);
+    }
+}
+
+fn read_uleb64(src: const u8[:], pos: i64&) -> u64, bool {
+    var res: u64 = 0;
+    var sh: u64 = 0;
+    while pos < src.len && sh < 64 {
+        let b = src[pos];
+        pos += 1;
+        if sh == 63 && b > 1 { return 0, false; }
+        res |= ((b & 0x7F) as u64) << sh;
+        if (b & 0x80) == 0 { return res, true; }
+        sh += 7;
+    }
+    return 0, false;
+}
+
+// `Dod64`: Gorilla-style Delta-of-Delta 64-bit timestamp codec (constant cadence -> 1 byte/sample = `8x`!).
+fn dod64_encode(ts: const i64[:], out: u8[>..]&) {
+    out.clear();
+    binary::write_u32le(out, ts.len as! u32);
+    if ts.len == 0 { return; }
+    binary::write_u64le(out, ts[0] as! u64);
+    if ts.len == 1 { return; }
+    let d0 = ts[1] - ts[0];
+    write_uleb64(out, zigzag_enc_i64(d0));
+    var prev_d = d0;
+    for i in 2..ts.len {
+        let d = ts[i] - ts[i - 1];
+        let dod = d - prev_d;
+        write_uleb64(out, zigzag_enc_i64(dod));
+        prev_d = d;
+    }
+}
+
+fn dod64_decode(raw: const u8[:], out: i64[>..]&) -> bool {
+    out.clear();
+    if raw.len < 4 { return false; }
+    let n = binary::u32le(raw, 0) as i64;
+    if n == 0 { return raw.len == 4; }
+    if raw.len < 12 { return false; }
+    let t0 = binary::u64le(raw, 4) as! i64;
+    out.push(t0);
+    if n == 1 { return raw.len == 12; }
+    var pos: i64 = 12;
+    let u0, ok0 = read_uleb64(raw, pos);
+    if !ok0 { out.clear(); return false; }
+    var prev_d = zigzag_dec_i64(u0);
+    var cur = t0 + prev_d;
+    out.push(cur);
+    for _ in 2..n {
+        let ui, oki = read_uleb64(raw, pos);
+        if !oki { out.clear(); return false; }
+        prev_d += zigzag_dec_i64(ui);
+        cur += prev_d;
+        out.push(cur);
+    }
+    return pos == raw.len;
+}
+
+// `ALPrd` (Adaptive Lossless Floating-Point Front-Bits Dictionary for high-precision `f64`, 100% bit-exact!).
+fn alprd_encode_f64(vals: const f64[:], out: u8[>..]&) {
+    out.clear();
+    binary::write_u32le(out, vals.len as! u32);
+    var dict: u16[>..] = [];
+    var idx_buf: u8[>..] = [];
+    var exc_pos: u32[>..] = [];
+    var exc_hi:  u16[>..] = [];
+    var lo_buf:  u8[>..] = [];
+    for i in 0..vals.len {
+        let bits_u = binary::bits_of_f64(vals[i]);
+        let hi16 = (bits_u >> 48) as! u16;
+        let lo48 = bits_u & 0x0000FFFFFFFFFFFF;
+        var found: i64 = -1;
+        for di in 0..dict.len {
+            if dict[di] == hi16 { found = di; break; }
+        }
+        if found < 0 && dict.len < 255 {
+            found = dict.len;
+            dict.push(hi16);
+        }
+        if found >= 0 {
+            idx_buf.push(found as! u8);
+        } else {
+            idx_buf.push(255);
+            exc_pos.push(i as! u32);
+            exc_hi.push(hi16);
+        }
+        // Pack 48-bit residual in 6 LE bytes.
+        lo_buf.push((lo48 & 0xFF) as! u8);
+        lo_buf.push(((lo48 >> 8) & 0xFF) as! u8);
+        lo_buf.push(((lo48 >> 16) & 0xFF) as! u8);
+        lo_buf.push(((lo48 >> 24) & 0xFF) as! u8);
+        lo_buf.push(((lo48 >> 32) & 0xFF) as! u8);
+        lo_buf.push(((lo48 >> 40) & 0xFF) as! u8);
+    }
+    out.push(dict.len as! u8);
+    for d in dict { binary::write_u16le(out, d); }
+    binary::write_u32le(out, exc_pos.len as! u32);
+    for i in 0..exc_pos.len {
+        binary::write_u32le(out, exc_pos[i]);
+        binary::write_u16le(out, exc_hi[i]);
+    }
+    out.append(idx_buf[..]);
+    out.append(lo_buf[..]);
+}
+
+fn alprd_decode_f64(raw: const u8[:], out: f64[>..]&) -> bool {
+    out.clear();
+    if raw.len < 9 { return false; }
+    let n = binary::u32le(raw, 0) as i64;
+    let nd = raw[4] as i64;
+    var pos: i64 = 5;
+    if pos + nd * 2 + 4 > raw.len { return false; }
+    var dict: u16[>..] = [];
+    for _ in 0..nd {
+        dict.push(binary::u16le(raw, pos));
+        pos += 2;
+    }
+    let nexc = binary::u32le(raw, pos) as i64;
+    pos += 4;
+    if pos + nexc * 6 + n + n * 6 != raw.len { return false; }
+    var exc_p: u32[>..] = [];
+    var exc_h: u16[>..] = [];
+    for _ in 0..nexc {
+        exc_p.push(binary::u32le(raw, pos));
+        exc_h.push(binary::u16le(raw, pos + 4));
+        pos += 6;
+    }
+    let idx_off = pos;
+    let lo_off = pos + n;
+    var ei: i64 = 0;
+    for i in 0..n {
+        let code = raw[idx_off + i] as i64;
+        var hi16: u16 = 0;
+        if code == 255 {
+            if ei >= nexc || exc_p[ei] != i { out.clear(); return false; }
+            hi16 = exc_h[ei];
+            ei += 1;
+        } else {
+            if code >= nd { out.clear(); return false; }
+            hi16 = dict[code];
+        }
+        let b0 = lo_off + i * 6;
+        let lo48: u64 = raw[b0]
+                      | ((raw[b0 + 1] as u64) << 8)
+                      | ((raw[b0 + 2] as u64) << 16)
+                      | ((raw[b0 + 3] as u64) << 24)
+                      | ((raw[b0 + 4] as u64) << 32)
+                      | ((raw[b0 + 5] as u64) << 40);
+        let full = ((hi16 as u64) << 48) | lo48;
+        out.push(binary::f64_of_bits(full));
+    }
+    if ei != nexc { out.clear(); return false; }
+    return true;
+}
+
+// Exact `ASOF` lookup over existing 128-bit `RecPgm128` (0 duplicate PGM code!):
+// returns largest index `i` with `ts[i] <= target_ts`, or `-1` if `target_ts < ts[0]`.
+pure fn ts_asof_at(pgm: const RecPgm128&, w: SortedI64Slice, target_ts: i64) -> i64 {
+    let raw = sorted_i64_view(w);
+    if raw.len == 0 || target_ts < raw[0] { return -1; }
+    if target_ts == 9223372036854775807 { return raw.len - 1; }
+    let ub = rec_pgm_lower_bound_i64(pgm, w, target_ts + 1);
+    return ub - 1;
+}
+
+// Tag Inverted Index (`TsTagIndex` — O(1) hashed bucket posting chains + sorted `u32` postings for `PAC`!).
+struct TsTagEntry {
+    key_off: i32 = 0,
+    key_len: i32 = 0,
+    row_id:  u32 = 0,
+    next:    i32 = -1,
+}
+
+root struct TsTagIndex {
+    tag_slab: u8[>..]               = [],
+    entries:  TsTagEntry[>..]       = [],
+    buckets:  dictionary<u64, i32>  = dictionary<u64, i32> {},
+}
+
+fn ts_tag_add(ti: TsTagIndex&, tag_kv: const u8[:], row_id: u32) {
+    let h = dict_hash_bytes(tag_kv);
+    let prev_opt = ::get(ti.buckets, h);
+    let prev_idx: i32 = if prev_opt != null { prev_opt } else { -1 };
+    let off = ti.tag_slab.len as! i32;
+    ti.tag_slab.append(tag_kv);
+    let idx = ti.entries.len as! i32;
+    ti.entries.push(TsTagEntry { key_off: off, key_len: tag_kv.len as! i32, row_id: row_id, next: prev_idx });
+    let _ = ti.buckets.insert(h, idx);
+}
+
+fn ts_tag_postings(ti: const TsTagIndex&, tag_kv: const u8[:], out: u32[>..]&) {
+    out.clear();
+    let h = dict_hash_bytes(tag_kv);
+    let head_opt = ::get(ti.buckets, h);
+    if head_opt == null { return; }
+    var cur: i32 = head_opt;
+    while cur >= 0 {
+        let e = ti.entries[cur as i64];
+        if e.key_len == tag_kv.len &&
+           ti.tag_slab[(e.key_off as i64)..e.key_off + tag_kv.len] == tag_kv {
+            out.push(e.row_id);
+        }
+        cur = e.next;
+    }
+    if out.len > 1 {
+        sort(out[..]) { a, b => a < b };
+        var w: i64 = 1;
+        for i in 1..out.len {
+            if out[i] != out[w - 1] { out[w] = out[i]; w += 1; }
+        }
+        out.resize(w, 0);
+    }
+}
+
+fn ts_tag_query_and(ti: const TsTagIndex&, tags: const u8[:][:], out: u32[>..]&) {
+    out.clear();
+    if tags.len == 0 { return; }
+    ts_tag_postings(ti, tags[0], out);
+    var next: u32[>..] = [];
+    var tmp:  u32[>..] = [];
+    for k in 1..tags.len {
+        if out.len == 0 { return; }
+        ts_tag_postings(ti, tags[k], next);
+        tmp.clear();
+        var ia: i64 = 0; var ib: i64 = 0;
+        while ia < out.len && ib < next.len {
+            if out[ia] == next[ib] { tmp.push(out[ia]); ia += 1; ib += 1; }
+            else if out[ia] < next[ib] { ia += 1; }
+            else { ib += 1; }
+        }
+        out.clear();
+        out.append(tmp[..]);
+    }
+}
+
+// `Ribbon8` 8-bit Banded Linear Filter (64-bit GF(2) band Gaussian elimination; ~1.12 B/key, `0` false negatives!).
+root struct Ribbon8 {
+    n_slots: i64     = 0,
+    seed:    u64     = 0x524942424F4E3801,
+    sol:     u8[>..] = [],
+}
+
+pure inline fn ribbon_row(seed: u64, key: u64, n_starts: i64) -> i64, u64, u8 {
+    let h1 = gc_mix64(key ^ seed);
+    let h2 = gc_mix64(h1 ^ 0x9E3779B97F4A7C15);
+    let start = ((h1 >> 32) as! i64) % n_starts;
+    let coeff = (h2 | 1); // bit 0 always 1 so pivot is guaranteed non-zero!
+    let fp = ((h1 & 0xFF) as! u8);
+    return start, coeff, fp;
+}
+
+fn ribbon8_build(rf: Ribbon8&, keys: const u64[:], seed: u64 = 0x524942424F4E3801) -> bool {
+    rf.sol.clear();
+    rf.seed = seed;
+    if keys.len == 0 { rf.n_slots = 0; return true; }
+    let m = max(64, (keys.len * 115) / 100 + 64);
+    let n_starts = m - 63;
+    var row_c: u64[>..] = [];
+    var row_r: u8[>..]  = [];
+    for attempt in 0..8 {
+        let cur_seed = seed + ((attempt as u64) * 0x9E3779B97F4A7C15);
+        row_c.clear(); row_c.resize(m, 0);
+        row_r.clear(); row_r.resize(m, 0);
+        var conflict = false;
+        for k in keys {
+            var st, c, r = ribbon_row(cur_seed, k, n_starts);
+            loop {
+                if c == 0 {
+                    if r != 0 { conflict = true; }
+                    break;
+                }
+                let tz = ctz(c);
+                let p = st + tz;
+                c >>= (tz as! u64);
+                st = p;
+                if row_c[p] == 0 {
+                    row_c[p] = c;
+                    row_r[p] = r;
+                    break;
+                }
+                c ^= row_c[p];
+                r ^= row_r[p];
+            }
+            if conflict { break; }
+        }
+        if !conflict {
+            rf.seed = cur_seed;
+            rf.n_slots = m;
+            rf.sol.resize(m, 0);
+            var i = m - 1;
+            while i >= 0 {
+                let c = row_c[i];
+                if c != 0 {
+                    var acc = row_r[i];
+                    var cm = c >> 1;
+                    var j = i + 1;
+                    while cm != 0 && j < m {
+                        if (cm & 1) != 0 { acc ^= rf.sol[j]; }
+                        cm >>= 1;
+                        j += 1;
+                    }
+                    rf.sol[i] = acc;
+                }
+                i -= 1;
+            }
+            return true;
+        }
+    }
+    rf.n_slots = 0;
+    return false;
+}
+
+pure fn ribbon8_contains(rf: const Ribbon8&, key: u64) -> bool {
+    if rf.n_slots < 64 { return false; }
+    let n_starts = rf.n_slots - 63;
+    let st, c, fp = ribbon_row(rf.seed, key, n_starts);
+    var acc: u8 = 0;
+    var cm = c;
+    var j = st;
+    while cm != 0 {
+        if (cm & 1) != 0 { acc ^= rf.sol[j]; }
+        cm >>= 1;
+        j += 1;
+    }
+    return acc == fp;
+}
+
+// `PEF128` (Partitioned Elias-Fano 128-element sorted `u32` blocks with O(1) upper-bound block skip!).
+fn pef128_encode(vals: const u32[:], out: u8[>..]&) {
+    out.clear();
+    binary::write_u32le(out, vals.len as! u32);
+    if vals.len == 0 { return; }
+    let nb = (vals.len + 127) / 128;
+    binary::write_u32le(out, nb as! u32);
+    // Block directory: `[last_val:u32][block_off:u32][base_val:u32][bw:u8]` (13 B/block).
+    let dir_off = out.len;
+    out.resize(dir_off + nb * 13, 0);
+    for b in 0..nb {
+        let s = b * 128;
+        let e = min(vals.len, s + 128);
+        let base_v = vals[s];
+        let last_v = vals[e - 1];
+        let span = last_v - base_v;
+        let bw = bit_width_u64(span);
+        let boff = out.len as! u32;
+        let ep = dir_off + b * 13;
+        binary::put_u32le(out[..], ep + 0, last_v);
+        binary::put_u32le(out[..], ep + 4, boff);
+        binary::put_u32le(out[..], ep + 8, base_v);
+        out[ep + 12] = bw as! u8;
+        if bw > 0 {
+            var bit_buf: u64 = 0;
+            var bit_cnt: i64 = 0;
+            for i in s..e {
+                let d = (vals[i] - base_v) as u64;
+                bit_buf |= d << (bit_cnt as! u64);
+                bit_cnt += bw;
+                while bit_cnt >= 8 {
+                    out.push((bit_buf & 0xFF) as! u8);
+                    bit_buf >>= 8;
+                    bit_cnt -= 8;
+                }
+            }
+            if bit_cnt > 0 { out.push((bit_buf & 0xFF) as! u8); }
+        }
+    }
+}
+
+fn pef128_decode_block(raw: const u8[:], b: i64, out: u32[>..]&) -> bool {
+    out.clear();
+    if raw.len < 8 { return false; }
+    let n = binary::u32le(raw, 0) as i64;
+    let nb = binary::u32le(raw, 4) as i64;
+    if n < 0 || nb <= 0 || b < 0 || b >= nb || 8 + nb * 13 > raw.len { return false; }
+    let s = b * 128;
+    if s >= n { return false; }
+    let cnt = min(128, n - s);
+    let ep = 8 + b * 13;
+    let boff = binary::u32le(raw, ep + 4) as i64;
+    let base_v = binary::u32le(raw, ep + 8);
+    let bw = raw[ep + 12] as i64;
+    if bw < 0 || bw > 32 || boff < 8 + nb * 13 || boff > raw.len { return false; }
+    if bw == 0 {
+        for _ in 0..cnt { out.push(base_v); }
+        return true;
+    }
+    let mask: u64 = if bw == 32 { 0xFFFFFFFF } else { ((1 as u64) << (bw as! u64)) - 1 };
+    var pos = boff;
+    var bit_buf: u64 = 0;
+    var bit_cnt: i64 = 0;
+    for _ in 0..cnt {
+        while bit_cnt < bw && pos < raw.len {
+            bit_buf |= (raw[pos] as u64) << (bit_cnt as! u64);
+            bit_cnt += 8;
+            pos += 1;
+        }
+        if bit_cnt < bw { out.clear(); return false; }
+        let d = (bit_buf & mask) as! u32;
+        bit_buf >>= (bw as! u64);
+        bit_cnt -= bw;
+        out.push(base_v + d);
+    }
+    return true;
+}
+
+// O(log(N/128)) `next_geq` skipping straight to the matching 128-element PEF block!
+fn pef128_next_geq(raw: const u8[:], target: u32) -> u32, bool {
+    if raw.len < 8 { return 0, false; }
+    let n = binary::u32le(raw, 0) as i64;
+    if n == 0 { return 0, false; }
+    let nb = binary::u32le(raw, 4) as i64;
+    if nb <= 0 || 8 + nb * 13 > raw.len { return 0, false; }
+    var lo: i64 = 0;
+    var hi: i64 = nb - 1;
+    if binary::u32le(raw, 8 + hi * 13) < target { return 0, false; }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if binary::u32le(raw, 8 + mid * 13) >= target { hi = mid; } else { lo = mid + 1; }
+    }
+    var blk: u32[>..] = [];
+    if !pef128_decode_block(raw, lo, blk) { return 0, false; }
+    for v in blk {
+        if v >= target { return v, true; }
+    }
+    return 0, false;
 }

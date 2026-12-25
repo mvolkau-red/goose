@@ -8,7 +8,7 @@
 //   - Compile-time transitive `#check #run gfork_crdt::forbid_crdt_on_strong_invariants()` safety gate
 namespace gfork_crdt;
 
-import std, os, binary, blake3, vsimd, comptime;
+import std, os, binary, blake3, vsimd, comptime, gfork_pack.pac, gfork_pack.riblt;
 
 const MAX_REPLICAS:     i64 = 64;
 const MAX_CLOUD_DOTS:   i64 = 512;
@@ -723,6 +723,82 @@ pure fn awset_contains<K>(s: const AWSet<K>&, key: K) -> bool {
         if e.val == key { return true; }
     }
     return false;
+}
+
+// Stage 52B (`CP-205`, `CP-195r`): Dotted Roaring/`PAC` `AWSet<u32>` + `RIBLT` Set Reconciliation!
+// Maintains exact causal `DotKernel<u32>` semantics (zero sequential-delete resurrection, strict Add-Wins!)
+// synchronized with canonical `PAC1` wire bytes (exact BLAKE3 digest + O(d) `riblt` reconciliation!).
+root struct PacAwSet {
+    dk:        DotKernel<u32> = DotKernel<u32> {},
+    live_wire: u8[>..]        = [],
+}
+
+fn pac_awset_sync_wire(s: PacAwSet&) {
+    var ids: u32[>..] = [];
+    for e in s.dk.entries { ids.push(e.val); }
+    if ids.len > 1 {
+        sort(ids[..]) { a, b => a < b };
+        var w: i64 = 1;
+        for i in 1..ids.len {
+            if ids[i] != ids[w - 1] { ids[w] = ids[i]; w += 1; }
+        }
+        ids.resize(w, 0);
+    }
+    var p = pac::Pac {};
+    pac::pac_from_sorted(ids[..], p);
+    pac::pac_encode(p, s.live_wire);
+}
+
+fn pac_awset_add(s: PacAwSet&, replica: u16, id: u32) -> bool {
+    let d, ok = ctx_next_dot(s.dk.ctx, replica);
+    if !ok { return false; }
+    var i: i64 = 0;
+    while i < s.dk.entries.len {
+        if s.dk.entries[i].val == id {
+            let last = s.dk.entries.len - 1;
+            if i < last { s.dk.entries[i] = s.dk.entries[last]; }
+            s.dk.entries.pop();
+        } else {
+            i += 1;
+        }
+    }
+    s.dk.entries.push(DotEntry<u32> { replica: d.replica, seq: d.seq, val: id });
+    let _ = pac::pac_wire_apply(s.live_wire, pac::PAC_DELTA_ADD, id);
+    return true;
+}
+
+fn pac_awset_remove(s: PacAwSet&, id: u32) {
+    var i: i64 = 0;
+    while i < s.dk.entries.len {
+        if s.dk.entries[i].val == id {
+            let last = s.dk.entries.len - 1;
+            if i < last { s.dk.entries[i] = s.dk.entries[last]; }
+            s.dk.entries.pop();
+        } else {
+            i += 1;
+        }
+    }
+    let _ = pac::pac_wire_apply(s.live_wire, pac::PAC_DELTA_DEL, id);
+}
+
+fn pac_awset_contains(s: const PacAwSet&, id: u32) -> bool {
+    return pac::pac_wire_contains(s.live_wire[..], id);
+}
+
+// Exact causal Add-Wins join via `dk_join`, keeping `live_wire` canonical `PAC1`!
+fn pac_awset_join(dst: PacAwSet&, src: const PacAwSet&) -> bool {
+    if !dk_join(dst.dk, src.dk) { return false; }
+    pac_awset_sync_wire(dst);
+    return true;
+}
+
+// Encodes all live `u32` IDs into `n_syms` `gfork_pack.riblt::CodedSymbol`s for O(d) 1-RTT set reconciliation!
+fn pac_awset_to_riblt(s: const PacAwSet&, n_syms: i64, out_syms: riblt::CodedSymbol[>..]&) {
+    var ids: u32[>..] = [];
+    let _ = pac::pac_wire_to_u32s(s.live_wire[..], ids);
+    var keys64: u64[>..] = [];
+    for id in ids { keys64.push(id); }
+    riblt::encode_prefix(keys64[..], n_syms, out_syms);
 }
 
 pure fn awset_len<K>(s: const AWSet<K>&) -> i64 {

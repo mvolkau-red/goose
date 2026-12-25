@@ -1652,3 +1652,48 @@ fn check_views() {
         ct_badge_sym(owner, str("@dbsp(", op_s, " on ", tbl, ", watched=", watched, ", reads=", dt_reads, ")")[..]);
     }
 }
+
+// Stage 52B (`CP-205`): 1-Bit MVCC Row Visibility & `XOR`-Abelian Unique-PK DBSP Delta-Bitsets!
+// Replaces per-row hash-table probes during `_rebuild` (`:1127`) with O(1) bit checks (`(vis[r>>6] >> (r&63)) & 1`)
+// and represents unique-PK insert/delete sets as an exact Abelian group under XOR (`S' = S ^ delta`, `0` alloc!).
+root struct XorDeltaBitset {
+    words: u64[>..] = [],
+}
+
+fn xor_bs_ensure(bs: XorDeltaBitset&, bit_idx: i64) {
+    if bit_idx < 0 { return; }
+    let w = bit_idx >> 6;
+    if w >= bs.words.len { bs.words.resize(w + 1, 0); }
+}
+
+fn xor_bs_toggle(bs: XorDeltaBitset&, bit_idx: i64) {
+    if bit_idx < 0 { return; }
+    xor_bs_ensure(bs, bit_idx);
+    bs.words[bit_idx >> 6] ^= (1 as u64) << ((bit_idx & 63) as! u64);
+}
+
+fn xor_bs_set(bs: XorDeltaBitset&, bit_idx: i64, live: bool) {
+    if bit_idx < 0 { return; }
+    xor_bs_ensure(bs, bit_idx);
+    let mask = (1 as u64) << ((bit_idx & 63) as! u64);
+    if live { bs.words[bit_idx >> 6] |= mask; } else { bs.words[bit_idx >> 6] &= ~mask; }
+}
+
+pure fn xor_bs_test(bs: const XorDeltaBitset&, bit_idx: i64) -> bool {
+    if bit_idx < 0 { return false; }
+    let w = bit_idx >> 6;
+    if w >= bs.words.len { return false; }
+    return ((bs.words[w] >> ((bit_idx & 63) as! u64)) & 1) != 0;
+}
+
+// Abelian group composition: `dst ^= delta` (associative, commutative, self-inverse!).
+fn xor_bs_apply_delta(dst: XorDeltaBitset&, delta: const XorDeltaBitset&) {
+    if delta.words.len > dst.words.len { dst.words.resize(delta.words.len, 0); }
+    for i in 0..delta.words.len { dst.words[i] ^= delta.words[i]; }
+}
+
+pure fn xor_bs_count(bs: const XorDeltaBitset&) -> i64 {
+    var acc: i64 = 0;
+    for w in bs.words { acc += popcount(w); }
+    return acc;
+}

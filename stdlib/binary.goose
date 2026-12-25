@@ -4,6 +4,17 @@
 namespace binary;
 import std;
 
+// Lexicographic unsigned byte-slice comparison (shared across `gfork_core`, `gfork_kv`, `json`, `merkle_log`).
+pure fn bytes_cmp(a: const u8[:], b: const u8[:]) -> i64 {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; }
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
 // Negative offsets/sizes wrap above every valid slice length. Check the
 // offset before subtracting, so even extreme inputs cannot wrap the range.
 fn range_ok(data: const u8[:], at: i64, size: i64) -> bool {
@@ -31,6 +42,7 @@ inline fn put_u16le(dst: u8[:], off: i64, v: u16) {
 }
 inline fn put_u32le(dst: u8[:], off: i64, v: u32) { store_le32(dst, off, v); }
 inline fn put_u64le(dst: u8[:], off: i64, v: u64) { store_le64(dst, off, v); }
+inline fn put_u64be(dst: u8[:], off: i64, v: u64) { store_le64(dst, off, byte_swap(v)); }
 
 // Floats keep their bits exactly, NaN payloads included.
 pure extern fn f32_of_bits(bits: u32) -> f32 = "gs_f32_from_bits";

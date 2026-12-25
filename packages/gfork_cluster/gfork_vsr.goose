@@ -2087,8 +2087,39 @@ fn compact_cold_deterministic<D>(core: gfork_core::GforkCore&, dev: D&,
             if nk != fk { break; }
             j += 1;
         }
+        // Stage 52B (`CP-205`): Fold `OP_DELTA` chains (`is_delta == true`) cleanly onto the base during Cold compaction!
+        var base_idx: i64 = -1;
+        var k = j - 1;
+        while k >= i {
+            if !comp_recs[k].is_delta { base_idx = k; break; }
+            k -= 1;
+        }
         let latest = comp_recs[j - 1];
-        if !latest.deleted { kept.push(latest); }
+        if !latest.is_delta {
+            if !latest.deleted { kept.push(latest); }
+        } else {
+            var cur_val: u8[>..] = [];
+            if base_idx >= 0 && !comp_recs[base_idx].deleted {
+                let br = comp_recs[base_idx];
+                cur_val.append(all_arena[br.v_off..br.v_off + br.v_len]);
+            }
+            let d_start = if base_idx >= 0 { base_idx + 1 } else { i };
+            for di in d_start..j {
+                let dr = comp_recs[di];
+                var nxt_val: u8[>..] = [];
+                gfork_core::apply_delta_chain(cur_val[..], all_arena[dr.v_off..dr.v_off + dr.v_len], nxt_val);
+                cur_val.clear();
+                cur_val.append(nxt_val[..]);
+            }
+            let vo = all_arena.len;
+            all_arena.append(cur_val[..]);
+            var folded_rec = latest;
+            folded_rec.is_delta = false;
+            folded_rec.deleted = false;
+            folded_rec.v_off = vo;
+            folded_rec.v_len = cur_val.len;
+            kept.push(folded_rec);
+        }
         i = j;
     }
     for ar in append_recs { kept.push(ar); }

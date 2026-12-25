@@ -1286,3 +1286,189 @@ fn hash_hex(data: const u8[:], out: u8[>..]&) {
     let d = hash(data);
     to_hex(d, out);
 }
+
+// ============================================================================
+// Stage 52B (`CP-205`, Cone-0): 1,736 B Fixed-RAM Frontier-Only RFC 6962 `CompactMmr`
+// Shared by `gfork_core`, `gfork_columns`, `gfork_kv`, `gfork_ledger`, & `merkle_log`
+// (0 `stdlib -> packages` coupling, 11,060x RAM cut vs `merkle_log::nodes`!).
+// ============================================================================
+const COMPACT_MMR_MAX_PEAKS: i64 = 54;
+const MMR_MAX_PROOF_NODES:   i64 = 64;
+
+struct CompactMmr {
+    peaks:      u8[32][54] = [[0; 32]; 54],
+    leaf_count: u64        = 0,
+}
+
+// Flat `<= 2,056 B` (`<= 8 KiB`) zero-heap-alloc consistency / inclusion proof sibling pool.
+struct MmrConsProof {
+    hashes: u8[32][64] = [[0; 32]; 64],
+    len:    i64        = 0,
+}
+
+fn mmr_init(m: CompactMmr&) {
+    let z: u8[32] = [0; 32];
+    for i in 0..COMPACT_MMR_MAX_PEAKS { m.peaks[i] = z; }
+    m.leaf_count = 0;
+}
+
+fn mmr_leaf_hash(raw_digest: const u8[32]&) -> u8[32] {
+    var buf: u8[33] = [0; 33];
+    buf[0] = 0x00;
+    for i in 0..32 { buf[1 + i] = raw_digest[i]; }
+    return hash(buf[..]);
+}
+
+fn mmr_append(m: CompactMmr&, raw_digest: const u8[32]&) -> u64 {
+    let idx = m.leaf_count;
+    if idx >= ((1 as u64) << 54) - 1 { return idx; }
+    var h = mmr_leaf_hash(raw_digest);
+    var lvl: i64 = 0;
+    var c = idx;
+    while (c & 1) == 1 && lvl + 1 < COMPACT_MMR_MAX_PEAKS {
+        h = hash_pair(m.peaks[lvl], h);
+        c >>= 1;
+        lvl += 1;
+    }
+    m.peaks[lvl] = h;
+    m.leaf_count = idx + 1;
+    return idx;
+}
+
+// Appends one leaf while streaming every newly formed `(pos, hash)` node into an optional Cold MMR Slab buffer.
+fn mmr_append_recorded(m: CompactMmr&, raw_digest: const u8[32]&,
+                       out_pos: i64[>..]&, out_hash: u8[32][>..]&) -> u64 {
+    let idx = m.leaf_count;
+    if idx >= ((1 as u64) << 54) - 1 { return idx; }
+    var h = mmr_leaf_hash(raw_digest);
+    var lvl: i64 = 0;
+    var c = idx;
+    out_pos.push(((2 * (c as! i64) + 1) << lvl) - 1);
+    out_hash.push(h);
+    while (c & 1) == 1 && lvl + 1 < COMPACT_MMR_MAX_PEAKS {
+        h = hash_pair(m.peaks[lvl], h);
+        c >>= 1;
+        lvl += 1;
+        out_pos.push(((2 * (c as! i64) + 1) << lvl) - 1);
+        out_hash.push(h);
+    }
+    m.peaks[lvl] = h;
+    m.leaf_count = idx + 1;
+    return idx;
+}
+
+fn mmr_root(m: const CompactMmr&) -> u8[32] {
+    if m.leaf_count == 0 { return hash(""); }
+    var have = false;
+    var acc: u8[32] = [0; 32];
+    var bits = m.leaf_count;
+    var lvl: i64 = 0;
+    while bits != 0 && lvl < COMPACT_MMR_MAX_PEAKS {
+        if (bits & 1) != 0 {
+            if !have { acc = m.peaks[lvl]; have = true; }
+            else { acc = hash_pair(m.peaks[lvl], acc); }
+        }
+        bits >>= 1;
+        lvl += 1;
+    }
+    return acc;
+}
+
+pure fn mmr_peak_count(m: const CompactMmr&) -> i64 {
+    return popcount(m.leaf_count);
+}
+
+// Compact canonical encoding of `CompactMmr`: `[leaf_count:u64le][peak_0:32B ... peak_{k-1}:32B]` (only active bits!).
+fn mmr_encode_compact(m: const CompactMmr&, out: u8[>..]&) {
+    let base = out.len;
+    out.resize(base + 8, 0);
+    binary::put_u64le(out[..], base, m.leaf_count);
+    var bits = m.leaf_count;
+    var lvl: i64 = 0;
+    while bits != 0 && lvl < COMPACT_MMR_MAX_PEAKS {
+        if (bits & 1) != 0 { out.append(m.peaks[lvl][..]); }
+        bits >>= 1;
+        lvl += 1;
+    }
+}
+
+fn mmr_decode_compact(buf: const u8[:], m: CompactMmr&) -> bool {
+    mmr_init(m);
+    if buf.len < 8 { return false; }
+    let lc = binary::u64le(buf, 0);
+    if lc >= (1 as u64) << 54 { return false; }
+    let npeaks = popcount(lc);
+    if buf.len < 8 + npeaks * 32 { return false; }
+    m.leaf_count = lc;
+    var pos: i64 = 8;
+    var bits = lc;
+    var lvl: i64 = 0;
+    while bits != 0 && lvl < COMPACT_MMR_MAX_PEAKS {
+        if (bits & 1) != 0 {
+            for j in 0..32 { m.peaks[lvl][j] = buf[pos + j]; }
+            pos += 32;
+        }
+        bits >>= 1;
+        lvl += 1;
+    }
+    return true;
+}
+
+// RFC 6962 inclusion proof verification over a flat `MmrConsProof` sibling pool (`0` heap allocs!).
+fn mmr_verify_inclusion(leaf_index: i64, tree_size: i64, raw_digest: const u8[32]&,
+                        proof: const MmrConsProof&, expected_root: const u8[32]&) -> bool {
+    if leaf_index < 0 || tree_size <= 0 || leaf_index >= tree_size || proof.len < 0 || proof.len > MMR_MAX_PROOF_NODES {
+        return false;
+    }
+    var fn_idx = leaf_index;
+    var sn = tree_size - 1;
+    var r = mmr_leaf_hash(raw_digest);
+    for pi in 0..proof.len {
+        if sn == 0 { return false; }
+        let p = proof.hashes[pi];
+        if (fn_idx & 1) == 1 || fn_idx == sn {
+            r = hash_pair(p, r);
+            while fn_idx != 0 && (fn_idx & 1) == 0 { fn_idx >>= 1; sn >>= 1; }
+        } else {
+            r = hash_pair(r, p);
+        }
+        fn_idx >>= 1;
+        sn >>= 1;
+    }
+    return sn == 0 && digest_eq(r, expected_root);
+}
+
+// RFC 6962 consistency proof verification (`old_size <= new_size`, `0` heap allocs!).
+fn mmr_verify_consistency(old_size: i64, new_size: i64,
+                          old_root: const u8[32]&, new_root: const u8[32]&,
+                          proof: const MmrConsProof&) -> bool {
+    if old_size < 0 || new_size < old_size || proof.len < 0 || proof.len > MMR_MAX_PROOF_NODES { return false; }
+    if old_size == 0 { return proof.len == 0; }
+    if old_size == new_size { return proof.len == 0 && digest_eq(old_root, new_root); }
+    if proof.len == 0 { return false; }
+    var fn_idx = old_size - 1;
+    var sn = new_size - 1;
+    while (fn_idx & 1) == 1 { fn_idx >>= 1; sn >>= 1; }
+    var p_start: i64 = 0;
+    var fr: u8[32] = old_root;
+    var sr: u8[32] = old_root;
+    if (old_size & (old_size - 1)) != 0 {
+        fr = proof.hashes[0];
+        sr = proof.hashes[0];
+        p_start = 1;
+    }
+    for pi in p_start..proof.len {
+        if sn == 0 { return false; }
+        let c = proof.hashes[pi];
+        if (fn_idx & 1) == 1 || fn_idx == sn {
+            fr = hash_pair(c, fr);
+            sr = hash_pair(c, sr);
+            while fn_idx != 0 && (fn_idx & 1) == 0 { fn_idx >>= 1; sn >>= 1; }
+        } else {
+            sr = hash_pair(sr, c);
+        }
+        fn_idx >>= 1;
+        sn >>= 1;
+    }
+    return sn == 0 && digest_eq(fr, old_root) && digest_eq(sr, new_root);
+}

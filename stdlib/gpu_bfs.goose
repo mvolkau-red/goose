@@ -10,7 +10,7 @@
 // `gpu::atomic_add_u32`, `gpu::atomic_or_u32`).
 namespace gpu_bfs;
 
-import std, fs, os, gpu, gfork_ckpt;
+import std, fs, os, gpu, bits, gfork_ckpt;
 
 struct GpuBfsCfg {
     table_bits:    i64           = 22,     // 2^22 = 4,194,304 exact u64 slots (32 MiB VRAM)
@@ -1183,6 +1183,38 @@ fn tsts2_plan(prev: const Tsts2Snapshot&, new_hashes: const u64[:], has_liveness
         return Tsts2Plan.FullBfs, 0, removed_mask;
     }
     return Tsts2Plan.PrefixResume, diverge_lvl, removed_mask;
+}
+
+// Stage 52B (`CP-205`): Lifts the 64-action cap in `tsts2_plan` to 2,048 actions using Cone-0 `bits::Mask2048`!
+fn tsts2_plan_2048(prev: const Tsts2Snapshot&, new_hashes: const u64[:],
+                   has_liveness: bool, new_init_hash: u64 = 0) -> Tsts2Plan, i64, bits::Mask2048 {
+    let empty_m = bits::mask2048_empty(2048);
+    if prev.states.len == 0 || prev.level_off.len < 2 || prev.init_hash != new_init_hash {
+        return Tsts2Plan.FullBfs, 0, empty_m;
+    }
+    let old_n = prev.action_hashes.len;
+    let new_n = new_hashes.len;
+    if old_n > 2048 || new_n > 2048 { return Tsts2Plan.FullBfs, 0, empty_m; }
+    var changed = bits::mask2048_empty(max(old_n, new_n));
+    let min_n = if old_n < new_n { old_n } else { new_n };
+    for j in 0..min_n {
+        if prev.action_hashes[j] != new_hashes[j] { bits::mask2048_set(changed, j); }
+    }
+    let any_changed = bits::mask2048_count(changed) > 0;
+    if !any_changed && old_n == new_n {
+        return Tsts2Plan.InvRescanOnly, prev.level_off.len - 1, empty_m;
+    }
+    if has_liveness || any_changed {
+        return Tsts2Plan.FullBfs, 0, changed;
+    }
+    if new_n > old_n {
+        var added = bits::mask2048_empty(new_n);
+        for j in old_n..new_n { bits::mask2048_set(added, j); }
+        return Tsts2Plan.MonotoneDelta, prev.level_off.len - 1, added;
+    }
+    var removed = bits::mask2048_empty(old_n);
+    for j in new_n..old_n { bits::mask2048_set(removed, j); }
+    return Tsts2Plan.PrefixResume, 0, removed;
 }
 
 // GPU-resident invariant-only rescan over `arena.d_all_seen[0..n_states]` (`<2 ms` for 12M states!).

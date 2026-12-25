@@ -242,7 +242,7 @@ fn fb_build_schema_specs(b: FbBuilder&, names: const (const u8[:])[:],
                 fb_put_u16(b, PREC_DOUBLE as! u16); let s0 = b.rev.len;
                 type_off = fb_end_table(b, ts, [s0]);
             },
-            .Str => {
+            .Str, .Jsonb => {
                 type_enum = ARROW_UTF8;
                 let ts = b.rev.len;
                 type_off = fb_end_table(b, ts, []);
@@ -402,7 +402,7 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
                 .Dec128 => {
                     bufs.push(push_body_buf(body, bytes_of(tbl.decs[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
-                .Str => {
+                .Str, .Jsonb => {
                     offs.clear();
                     data.clear();
                     binary::write_i32le(offs, 0);

@@ -196,12 +196,14 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
                         obj_id: const u8[:], idem_id: const u8[:],
                         new_state: const u8[:], outbox: const FlowOutboxBatch&,
                         state_prefix: const u8[:] = FLOW_STATE_PREFIX,
-                        skip_idem: bool = false) -> u64, u64, bool, bool {
+                        skip_idem: bool = false,
+                        extra_tid: u8 = 0, extra_key: const u8[:] = "", extra_val: const u8[:] = "") -> u64, u64, bool, bool {
     let n_ob = outbox.pay_offs.len;
     let idem_frames: i64 = if skip_idem { 0 } else { 1 };
+    let extra_frames: i64 = if extra_key.len > 0 { 1 } else { 0 };
     if obj_id.len == 0 || (!skip_idem && idem_id.len == 0) { return 0, 0, false, false; }
     if n_ob > 0 && !part.wal_backed && part.msgs.len > 0 { return 0, 0, false, false; }
-    if 1 + idem_frames + n_ob > gfork_core::WORKER_RING_CAP { return 0, 0, false, false; }
+    if 1 + idem_frames + n_ob + extra_frames > gfork_core::WORKER_RING_CAP { return 0, 0, false, false; }
 
     var idem_k: u8[>..] = [];
     if !skip_idem {
@@ -265,12 +267,23 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
         }
         cur_used += f_ob;
     }
+    if extra_key.len > 0 {
+        let f_ex = gfork_core::WAL_REC_HDR + extra_key.len + extra_val.len;
+        if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + f_ex > gfork_core::PAGE_SIZE {
+            wal_need += gfork_core::align_page_up(cur_used);
+            cur_used = gfork_core::WAL_PAGE_HDR;
+        }
+        cur_used += f_ex;
+    }
     if cur_used > gfork_core::WAL_PAGE_HDR { wal_need += gfork_core::align_page_up(cur_used); }
     if !gfork_kv::kv_ensure_wal_space(kv, core, dev, s, wal_need) { return 0, 0, false, false; }
 
     var enq_ok = gfork_core::enqueue_put(core, 0, st_tid, st_k[..], new_state, cts);
     if enq_ok && !skip_idem {
         enq_ok = gfork_core::enqueue_put(core, 0, id_tid, idem_k[..], "1", cts);
+    }
+    if enq_ok && extra_key.len > 0 {
+        enq_ok = gfork_core::enqueue_put(core, 0, extra_tid, extra_key, extra_val, cts);
     }
     for i in 0..n_ob {
         if !enq_ok { break; }
@@ -302,6 +315,7 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
         for i in 0..n_ob {
             let off = first_off + (i as u64);
             let pr = outbox.prios[i] & 3;
+            part.hot_bytes += outbox.pay_lens[i];
             part.msgs.push(gfork_stream::StreamMsg {
                 offset: off, producer_id: 0, producer_seq: 0,
                 visible_at_wall_ns: outbox.vis_ns[i], status: gfork_stream::MsgStatus.Ready,
@@ -312,6 +326,20 @@ fn commit_step_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, de
         }
     }
     return cr.last_lsn, first_off, true, true;
+}
+
+// Stage 52B (`CP-205`): Fuses an extra durable ledger batch frame (`ledger_table_id`, `ledger_key`, `ledger_val`)
+// into the SAME single-WAL `gfork_core::commit_batch` fsync as `(state, _idem, N x stream outbox)`!
+// Validates `idem_id` & combined `wal_need` strictly BEFORE enqueuing any ledger frame!
+fn commit_step_batch_with_ledger<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                    part: gfork_stream::StreamPartition&,
+                                    obj_id: const u8[:], idem_id: const u8[:],
+                                    new_state: const u8[:], outbox: const FlowOutboxBatch&,
+                                    ledger_tid: u8, ledger_key: const u8[:], ledger_val: const u8[:],
+                                    state_prefix: const u8[:] = FLOW_STATE_PREFIX,
+                                    skip_idem: bool = false) -> u64, u64, bool, bool {
+    return commit_step_batch(kv, core, dev, s, part, obj_id, idem_id, new_state, outbox,
+                             state_prefix, skip_idem, ledger_tid, ledger_key, ledger_val);
 }
 
 // Single-frame convenience wrapper around `commit_step_batch` (0 `_flow_outbox/` double-write!).
@@ -847,6 +875,51 @@ struct StepPrunePlan {
 //   Concern #8 (CALM Theorem): Elide VSR round-trip consensus (`-1 RTT`) ONLY when `n_fx == 0`, full monotone
 //           join-semilattice (`idem && comm && assoc && infl`), AND `!has_non_monotone_guard` (no `sealed invariant` /
 //           financial / inventory / auth-revocation non-monotone guard)!
+// Stage 52B (`CP-205`): Sealed `VerifiedStepMeta` closing the `flow:802 <-> Z3 I-Confluence` seam!
+// Unsealed raw booleans claiming algebraic laws (`idem`/`comm`/`assoc`/`infl`) or CALM consensus elision
+// are REJECTED unless backed by a non-zero Z3 proof digest sealed via `seal_verified_step_meta`!
+sealed struct VerifiedStepMeta {
+    meta:             StepMeta = StepMeta {},
+    z3_proof_digest:  u8[32]   = [0; 32],
+    z3_verified:      bool     = false,
+}
+
+pure fn digest_is_nonzero(d: const u8[32]&) -> bool {
+    var acc: u8 = 0;
+    for b in d { acc |= b; }
+    return acc != 0;
+}
+
+// Seals a `StepMeta` into `VerifiedStepMeta`: fails closed (`ok = false`, clearing unproved law flags!)
+// if ANY algebraic/CALM law flag is claimed without a valid non-zero Z3 proof digest!
+fn seal_verified_step_meta(raw: StepMeta, z3_proof_digest: const u8[32]&) -> VerifiedStepMeta, bool {
+    let claims_law = raw.has_idem_law || raw.has_comm_law || raw.has_assoc_law ||
+                     raw.has_infl_law || !raw.has_non_monotone_guard;
+    let has_proof = digest_is_nonzero(z3_proof_digest);
+    if claims_law && !has_proof {
+        var safe = raw;
+        safe.has_idem_law = false;
+        safe.has_comm_law = false;
+        safe.has_assoc_law = false;
+        safe.has_infl_law = false;
+        safe.has_non_monotone_guard = true;
+        return VerifiedStepMeta { meta: safe, z3_proof_digest: [0; 32], z3_verified: false }, false;
+    }
+    return VerifiedStepMeta { meta: raw, z3_proof_digest: z3_proof_digest, z3_verified: has_proof }, true;
+}
+
+pure fn compute_verified_prune_plan(v: const VerifiedStepMeta&) -> StepPrunePlan {
+    var m = v.meta;
+    if !v.z3_verified {
+        m.has_idem_law = false;
+        m.has_comm_law = false;
+        m.has_assoc_law = false;
+        m.has_infl_law = false;
+        m.has_non_monotone_guard = true;
+    }
+    return compute_prune_plan(m);
+}
+
 pure fn compute_prune_plan(m: StepMeta) -> StepPrunePlan {
     let read_only = m.n_ev == 0 && m.n_fx == 0;
     let semilattice = m.has_idem_law && m.has_comm_law && m.has_assoc_law;

@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, os, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime;
+import std, os, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac;
 
 namespace gfork_wire;
 
@@ -29,9 +29,9 @@ const MAX_TTL_SEC:      i64 = 315360000;    // 10-year cap prevents `sec * 1000`
 const MAX_TTL_MS:       i64 = 315360000000;
 const PUBSUB_MAX_PER_SLOT: i64 = 256;
 
-// Internal KV subspace isolation: bytes `0x01..0x06` are reserved for Hash/ZSet/Stream/CRDT metadata.
+// Internal KV subspace isolation: bytes `0x01..0x07` are reserved for Hash/ZSet/Stream/CRDT/PAC-Bitset metadata.
 pure fn wire_is_reserved_key(k: const u8[:]) -> bool {
-    return k.len > 0 && k[0] >= 0x01 && k[0] <= 0x06;
+    return k.len > 0 && k[0] >= 0x01 && k[0] <= 0x07;
 }
 
 const OP_PING:          u8 = 1;
@@ -60,6 +60,11 @@ const OP_STREAM_ACK:     u8 = 23; // Stage 45B (`CP-145`): Fence-checked ack del
 const OP_STREAM_NACK:    u8 = 24; // Stage 45B (`CP-145`): Fence-checked nack with backoff visibility (`key=part`, `val=[seq:8][fence:8][vis_ms:8]`)
 const OP_CRDT_SYNC:      u8 = 25; // Stage 45B (`CP-145`): All-8-family `gfork_crdt` delta-group (`0x5243`) + `0x03` CALM anti-entropy sync
 const OP_SCATTER_OP:     u8 = 26; // Stage 45B (`CP-145`): Local shard prefix fold (`val=[agg_op:1][max_n:4]`: 0=COUNT, 1=SUM_I64, 2=SCAN)
+// Opcodes 27..36 reserved for Stage 53B `OP_IMMU_*` (27..34), `OP_SCAN_RANGE` (35), `OP_RANGE_DEL` (36).
+const OP_BIT_SET:        u8 = 37; // Stage 52B (`CP-205`): PAC/Roaring bit set (`key=bkey`, `val=[bit:u32le][on:u8]`)
+const OP_BIT_GET:        u8 = 38; // Stage 52B (`CP-205`): PAC/Roaring bit get (`key=bkey`, `val=[bit:u32le]`) -> 1B (0|1)
+const OP_BIT_COUNT:      u8 = 39; // Stage 52B (`CP-205`): PAC/Roaring cardinality (`key=bkey`) -> u64le
+const OP_BIT_OP:         u8 = 40; // Stage 52B (`CP-205`): PAC/Roaring set algebra (`key=dst`, `val=[op:u8 (0=OR,1=AND,2=XOR,3=ANDNOT)][k1_len:u32le][k1][k2]`) -> u64le card
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
@@ -1011,6 +1016,96 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                 binary::put_u64le(r16[..], 0, cnt);
                 binary::put_u64le(r16[..], 8, sum_v);
                 encode_resp(ST_OK, req_id, kv.global_lsn, r16[..], tx);
+            }
+        } else if op == OP_BIT_SET {
+            if key.len == 0 || val.len != 5 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_BIT_REQ", tx);
+                continue;
+            }
+            let bit_id = binary::u32le(val, 0);
+            let dop = if val[4] != 0 { pac::PAC_DELTA_ADD } else { pac::PAC_DELTA_DEL };
+            var bkey: u8[>..] = []; bkey.push(0x07); bkey.append(key);
+            sc.val_tmp.clear();
+            let bf, biok = gfork_kv::kv_get(kv, core, dev, s, bkey[..], sc.val_tmp);
+            if !biok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var chk_p = pac::Pac {};
+            if bf && !pac::pac_decode(sc.val_tmp[..], chk_p) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx);
+                continue;
+            }
+            let prev: u8 = if bf && pac::pac_contains(chk_p, bit_id) { 1 } else { 0 };
+            let changed = pac::pac_wire_apply(sc.val_tmp, dop, bit_id);
+            var blsn = kv.global_lsn;
+            var bok = true;
+            if changed || !bf {
+                blsn, bok = gfork_kv::kv_put(kv, core, dev, s, bkey[..], sc.val_tmp[..]);
+            }
+            if bok {
+                let r1: u8[1] = [prev];
+                encode_resp(ST_OK, req_id, blsn, r1[..], tx);
+            } else {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
+            }
+        } else if op == OP_BIT_GET || op == OP_BIT_COUNT {
+            if key.len == 0 || (op == OP_BIT_GET && val.len != 4) || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_BIT_REQ", tx);
+                continue;
+            }
+            var bkey: u8[>..] = []; bkey.push(0x07); bkey.append(key);
+            sc.val_tmp.clear();
+            let bf, biok = gfork_kv::kv_get(kv, core, dev, s, bkey[..], sc.val_tmp);
+            if !biok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var chk_p = pac::Pac {};
+            if bf && !pac::pac_decode(sc.val_tmp[..], chk_p) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx);
+                continue;
+            }
+            if op == OP_BIT_GET {
+                let bit_v: u8 = if bf && pac::pac_contains(chk_p, binary::u32le(val, 0)) { 1 } else { 0 };
+                let r1: u8[1] = [bit_v];
+                encode_resp(ST_OK, req_id, kv.global_lsn, r1[..], tx);
+            } else {
+                var r8: u8[8] = [0; 8];
+                binary::put_u64le(r8[..], 0, if bf { pac::pac_card(chk_p) as! u64 } else { 0 });
+                encode_resp(ST_OK, req_id, kv.global_lsn, r8[..], tx);
+            }
+        } else if op == OP_BIT_OP {
+            if key.len == 0 || val.len < 5 || val[0] > 3 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_BIT_REQ", tx);
+                continue;
+            }
+            let bop = val[0] as i64;
+            let k1_len = binary::u32le(val, 1) as i64;
+            if k1_len <= 0 || 5 + k1_len >= val.len {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_BIT_REQ", tx);
+                continue;
+            }
+            let k1 = val[5..5 + k1_len];
+            let k2 = val[5 + k1_len..val.len];
+            if wire_is_reserved_key(k1) || wire_is_reserved_key(k2) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_BIT_REQ", tx);
+                continue;
+            }
+            var bk1: u8[>..] = []; bk1.push(0x07); bk1.append(k1);
+            var bk2: u8[>..] = []; bk2.push(0x07); bk2.append(k2);
+            var bkd: u8[>..] = []; bkd.push(0x07); bkd.append(key);
+            var w1: u8[>..] = [];
+            var w2: u8[>..] = [];
+            let f1, iok1 = gfork_kv::kv_get(kv, core, dev, s, bk1[..], w1);
+            let f2, iok2 = gfork_kv::kv_get(kv, core, dev, s, bk2[..], w2);
+            if !iok1 || !iok2 { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var enc: u8[>..] = [];
+            if !pac::pac_wire_binop(if f1 { w1[..] } else { "" }, if f2 { w2[..] } else { "" }, bop, enc) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx);
+                continue;
+            }
+            let blsn, bok = gfork_kv::kv_put(kv, core, dev, s, bkd[..], enc[..]);
+            if bok {
+                var r8: u8[8] = [0; 8];
+                binary::put_u64le(r8[..], 0, pac::pac_wire_card(enc[..]) as! u64);
+                encode_resp(ST_OK, req_id, blsn, r8[..], tx);
+            } else {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
             }
         } else if op == OP_WAL_TAIL {
             // key = (from_lsn: u64le, from_pos: u64le, base_lsn: u64le) [24 bytes]

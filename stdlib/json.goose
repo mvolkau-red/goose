@@ -5,6 +5,7 @@
 namespace json;
 
 import std;
+import binary;
 import swar;
 import search;
 import vsimd;
@@ -527,10 +528,7 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
             break;
         }
         prev_in_str = ((in_str as! i64) >> 63) as! u64;
-        let b0 = vsimd::pshufb_u8x32(lo_lut, v0 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v0));
-        let b1 = vsimd::pshufb_u8x32(lo_lut, v1 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v1));
-        var br = ((~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(b0, v_zero)))
-               | (((~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(b1, v_zero))) as u64) << 32)) & ~in_str;
+        var br = vsimd::structural_mask64_avx2(text, off, lo_lut, hi_lut) & ~in_str;
         while br != 0 {
             let bit = ctz(br);
             let st = skip_step_delim(text[off + bit], depth, brace_bits, deep_stack);
@@ -2018,3 +2016,751 @@ fn ::end_array(f: json::Out&) { f.out.push(']'); }
 fn ::write_unit(f: json::Out&, tag: u8[:]) { json::format_string(f.out, tag); }
 fn ::begin_tagged(f: json::Out&, tag: u8[:]) { f.out.push('{'); json::format_key(f.out, tag); }
 fn ::end_tagged(f: json::Out&) { f.out.push('}'); }
+
+// ============================================================================
+// Stage 52B (`CP-207a`, `X2`): Compact Binary JSONB (`"JNB1"`) — O(log K) Zero-Copy
+// Path Lookup, `3/500` Projection, RFC 7396/6902 Patching & Keyset Cursors!
+// ============================================================================
+
+const JSONB_MAGIC: u32 = 0x31424E4A; // "JNB1"
+const JSONB_NULL:  u8  = 0;
+const JSONB_FALSE: u8  = 1;
+const JSONB_TRUE:  u8  = 2;
+const JSONB_I64:   u8  = 3;
+const JSONB_F64:   u8  = 4;
+const JSONB_STR:   u8  = 5;
+const JSONB_ARR:   u8  = 6;
+const JSONB_OBJ:   u8  = 7;
+
+const JSONB_PATCH_ADD:     u8 = 1;
+const JSONB_PATCH_REPLACE: u8 = 2;
+const JSONB_PATCH_REMOVE:  u8 = 3;
+
+const JSONB_MAX_DEPTH:     i64 = 64;
+const JSONB_OBJ_ENT_BYTES: i64 = 14; // [hash:u32][koff:u32][klen:u16][voff:u32]
+
+pure inline fn jsonb_key_hash32(k: const u8[:]) -> u32 {
+    var h: u32 = 2166136261;
+    for b in k {
+        h ^= b;
+        h *= 16777619;
+    }
+    return h;
+}
+
+struct JsonbObjKv {
+    k_hash: u32 = 0,
+    k_off:  i64 = 0,
+    k_len:  i64 = 0,
+    v_off:  i64 = 0,
+    v_len:  i64 = 0,
+}
+
+// Reusable flat scratch arena for zero-alloc recursive JSONB encode/merge/patch (Goose §7.8 compliant!).
+root struct JsonbWork {
+    k_slab:  u8[>..]         = [],
+    v_slab:  u8[>..]         = [],
+    out_tmp: u8[>..]         = [],
+    items:   JsonbObjKv[>..] = [],
+    offs:    i64[>..]        = [],
+    ktmp:    u8[>..]         = [],
+}
+
+// Emits a sorted-directory JSONB Object value from flat key/value slabs (`last-key-wins` on duplicate keys!).
+fn jsonb_emit_object(k_slab: const u8[:], v_slab: const u8[:], items: JsonbObjKv[:], out: u8[>..]&) -> bool {
+    // Sort by `(k_hash, key_bytes)` with stable last-occurrence preference via index tie-break.
+    var order: i64[>..] = [];
+    for i in 0..items.len { order.push(i); }
+    var gap = order.len >> 1;
+    while gap > 0 {
+        for i in gap..order.len {
+            let cur = order[i];
+            let ci = items[cur];
+            let ck = k_slab[ci.k_off..ci.k_off + ci.k_len];
+            var j = i;
+            while j >= gap {
+                let pv = order[j - gap];
+                let pi = items[pv];
+                var gt = false;
+                if pi.k_hash > ci.k_hash {
+                    gt = true;
+                } else if pi.k_hash == ci.k_hash {
+                    let cmp = binary::bytes_cmp(k_slab[pi.k_off..pi.k_off + pi.k_len], ck);
+                    if cmp > 0 || (cmp == 0 && pv > cur) { gt = true; }
+                }
+                if gt { order[j] = pv; j -= gap; } else { break; }
+            }
+            order[j] = cur;
+        }
+        gap >>= 1;
+    }
+    // Deduplicate equal keys (keeping the last occurrence in input order).
+    var dedup: i64[>..] = [];
+    for idx in order {
+        let it = items[idx];
+        if dedup.len > 0 {
+            let prev = items[dedup[dedup.len - 1]];
+            if prev.k_hash == it.k_hash &&
+               k_slab[prev.k_off..prev.k_off + prev.k_len] == k_slab[it.k_off..it.k_off + it.k_len] {
+                dedup[dedup.len - 1] = idx;
+                continue;
+            }
+        }
+        if it.k_len > 65535 { return false; }
+        dedup.push(idx);
+    }
+    let cnt = dedup.len;
+    let base = out.len;
+    let dir_bytes = cnt * JSONB_OBJ_ENT_BYTES;
+    let hdr_bytes = 9 + dir_bytes; // [tag:1][total:4][count:4][dir]
+    out.resize(base + hdr_bytes, 0);
+    out[base] = JSONB_OBJ;
+    binary::put_u32le(out[..], base + 5, cnt as! u32);
+    for di in 0..cnt {
+        let it = items[dedup[di]];
+        let k_rel = (out.len - base) as! u32;
+        if it.k_len > 0 { out.append(k_slab[it.k_off..it.k_off + it.k_len]); }
+        let v_rel = (out.len - base) as! u32;
+        if it.v_len > 0 { out.append(v_slab[it.v_off..it.v_off + it.v_len]); }
+        let epos = base + 9 + di * JSONB_OBJ_ENT_BYTES;
+        binary::put_u32le(out[..], epos + 0, it.k_hash);
+        binary::put_u32le(out[..], epos + 4, k_rel);
+        binary::put_u16le(out[..], epos + 8, it.k_len as! u16);
+        binary::put_u32le(out[..], epos + 10, v_rel);
+    }
+    binary::put_u32le(out[..], base + 1, (out.len - base) as! u32);
+    return true;
+}
+
+fn jsonb_parse_num_val(r: Reader&, out: u8[>..]&) -> bool {
+    let start = r.pos;
+    var is_float = false;
+    var p = start;
+    if p < r.text.len && r.text[p] == '-' { p += 1; }
+    while p < r.text.len {
+        let ch = r.text[p];
+        if ch == '.' || ch == 'e' || ch == 'E' { is_float = true; break; }
+        if ch < '0' || ch > '9' { break; }
+        p += 1;
+    }
+    if !is_float {
+        let saved = r.pos;
+        let iv = read_int(r);
+        if r.error.len == 0 {
+            out.push(JSONB_I64);
+            binary::write_u64le(out, iv as! u64);
+            return true;
+        }
+        // Fallback to f64 for huge integers outside i64 range.
+        r.pos = saved;
+        r.error = "";
+    }
+    let fv = read_number(r);
+    if r.error.len > 0 { return false; }
+    out.push(JSONB_F64);
+    binary::write_u64le(out, binary::bits_of_f64(fv));
+    return true;
+}
+
+recursive fn jsonb_encode_val(r: Reader&, depth: i64, wk: JsonbWork&) -> bool {
+    if depth > JSONB_MAX_DEPTH || r.error.len > 0 { return false; }
+    let c = peek(r);
+    if c == 'n' {
+        word(r, "null");
+        if r.error.len > 0 { return false; }
+        wk.v_slab.push(JSONB_NULL);
+        return true;
+    }
+    if c == 't' {
+        word(r, "true");
+        if r.error.len > 0 { return false; }
+        wk.v_slab.push(JSONB_TRUE);
+        return true;
+    }
+    if c == 'f' {
+        word(r, "false");
+        if r.error.len > 0 { return false; }
+        wk.v_slab.push(JSONB_FALSE);
+        return true;
+    }
+    if c == '"' {
+        wk.ktmp.clear();
+        let s = read_string(r, wk.ktmp);
+        if r.error.len > 0 { return false; }
+        let bytes = if wk.ktmp.len > 0 { wk.ktmp[..] } else { s };
+        wk.v_slab.push(JSONB_STR);
+        binary::write_u32le(wk.v_slab, bytes.len as! u32);
+        if bytes.len > 0 { wk.v_slab.append(bytes); }
+        return true;
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return jsonb_parse_num_val(r, wk.v_slab);
+    }
+    if c == '[' {
+        r.pos += 1;
+        let v0 = wk.v_slab.len;
+        let o0 = wk.offs.len;
+        var ok = true;
+        if peek(r) != ']' {
+            loop {
+                wk.offs.push(wk.v_slab.len - v0);
+                if !jsonb_encode_val(r, depth + 1, wk) { ok = false; break; }
+                let d = peek(r);
+                if d == ',' { r.pos += 1; continue; }
+                if d == ']' { break; }
+                ok = false; break;
+            }
+        }
+        if !ok || peek(r) != ']' {
+            wk.v_slab.resize(v0, 0);
+            wk.offs.resize(o0, 0);
+            fail(r, "bad jsonb array");
+            return false;
+        }
+        r.pos += 1;
+        let n_el = wk.offs.len - o0;
+        wk.out_tmp.clear();
+        let hdr = 9 + n_el * 4;
+        wk.out_tmp.resize(hdr, 0);
+        wk.out_tmp[0] = JSONB_ARR;
+        binary::put_u32le(wk.out_tmp[..], 5, n_el as! u32);
+        for i in 0..n_el {
+            binary::put_u32le(wk.out_tmp[..], 9 + i * 4, (hdr + wk.offs[o0 + i]) as! u32);
+        }
+        if wk.v_slab.len > v0 { wk.out_tmp.append(wk.v_slab[v0..]); }
+        binary::put_u32le(wk.out_tmp[..], 1, wk.out_tmp.len as! u32);
+        wk.v_slab.resize(v0, 0);
+        wk.offs.resize(o0, 0);
+        wk.v_slab.append(wk.out_tmp[..]);
+        return true;
+    }
+    if c == '{' {
+        r.pos += 1;
+        let k0 = wk.k_slab.len;
+        let v0 = wk.v_slab.len;
+        let i0 = wk.items.len;
+        var ok = true;
+        if peek(r) != '}' {
+            loop {
+                if peek(r) != '"' { ok = false; break; }
+                wk.ktmp.clear();
+                let ks = read_string(r, wk.ktmp);
+                if r.error.len > 0 { ok = false; break; }
+                let kb = if wk.ktmp.len > 0 { wk.ktmp[..] } else { ks };
+                if peek(r) != ':' { ok = false; break; }
+                r.pos += 1;
+                let ko = wk.k_slab.len;
+                let klen = kb.len;
+                let kh = jsonb_key_hash32(kb);
+                if klen > 0 { wk.k_slab.append(kb); }
+                let vo = wk.v_slab.len;
+                if !jsonb_encode_val(r, depth + 1, wk) { ok = false; break; }
+                wk.items.push(JsonbObjKv {
+                    k_hash: kh,
+                    k_off:  ko,
+                    k_len:  klen,
+                    v_off:  vo,
+                    v_len:  wk.v_slab.len - vo,
+                });
+                let d = peek(r);
+                if d == ',' { r.pos += 1; continue; }
+                if d == '}' { break; }
+                ok = false; break;
+            }
+        }
+        if !ok || peek(r) != '}' {
+            wk.k_slab.resize(k0, 0);
+            wk.v_slab.resize(v0, 0);
+            wk.items.resize(i0, JsonbObjKv {});
+            fail(r, "bad jsonb object");
+            return false;
+        }
+        r.pos += 1;
+        wk.out_tmp.clear();
+        let res = jsonb_emit_object(wk.k_slab[..], wk.v_slab[..], wk.items[i0..], wk.out_tmp);
+        wk.k_slab.resize(k0, 0);
+        wk.v_slab.resize(v0, 0);
+        wk.items.resize(i0, JsonbObjKv {});
+        if !res { return false; }
+        wk.v_slab.append(wk.out_tmp[..]);
+        return true;
+    }
+    fail(r, "unexpected token in jsonb_encode");
+    return false;
+}
+
+// Encodes any RFC 8259 JSON text into compact binary JSONB (`"JNB1"` header + sorted object dirs).
+fn jsonb_encode(text: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    binary::write_u32le(out, JSONB_MAGIC);
+    var r = reader(text);
+    var wk = JsonbWork {};
+    if !jsonb_encode_val(r, 0, wk) || !finish(r) {
+        out.clear();
+        return false;
+    }
+    out.append(wk.v_slab[..]);
+    return true;
+}
+
+// Computes exact byte span of a JSONB value starting at `v[0]`, returning `-1` if malformed/truncated.
+pure fn jsonb_val_span(v: const u8[:]) -> i64 {
+    if v.len < 1 { return -1; }
+    let tag = v[0];
+    if tag <= JSONB_TRUE { return 1; }
+    if tag == JSONB_I64 || tag == JSONB_F64 { return if v.len >= 9 { 9 } else { -1 }; }
+    if tag == JSONB_STR {
+        if v.len < 5 { return -1; }
+        let slen = binary::u32le(v, 1) as i64;
+        if slen < 0 || 5 + slen > v.len { return -1; }
+        return 5 + slen;
+    }
+    if tag == JSONB_ARR || tag == JSONB_OBJ {
+        if v.len < 9 { return -1; }
+        let tot = binary::u32le(v, 1) as i64;
+        if tot < 9 || tot > v.len { return -1; }
+        return tot;
+    }
+    return -1;
+}
+
+pure fn jsonb_root_val(doc: const u8[:]) -> const u8[:], bool {
+    if doc.len < 5 || binary::u32le(doc, 0) != JSONB_MAGIC { return "", false; }
+    let v = doc[4..];
+    let sp = jsonb_val_span(v);
+    if sp != v.len { return "", false; }
+    return v, true;
+}
+
+// O(log K) zero-copy lookup of key `key` inside a JSONB Object value slice!
+pure fn jsonb_obj_get(obj_v: const u8[:], key: const u8[:]) -> const u8[:], bool {
+    if obj_v.len < 9 || obj_v[0] != JSONB_OBJ { return "", false; }
+    let tot = binary::u32le(obj_v, 1) as i64;
+    let cnt = binary::u32le(obj_v, 5) as i64;
+    if tot != obj_v.len || cnt < 0 || 9 + cnt * JSONB_OBJ_ENT_BYTES > tot { return "", false; }
+    let kh = jsonb_key_hash32(key);
+    var lo: i64 = 0;
+    var hi: i64 = cnt - 1;
+    while lo <= hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let epos = 9 + mid * JSONB_OBJ_ENT_BYTES;
+        let mh = binary::u32le(obj_v, epos);
+        var cmp: i64 = 0;
+        if mh < kh { cmp = -1; }
+        else if mh > kh { cmp = 1; }
+        else {
+            let ko = binary::u32le(obj_v, epos + 4) as i64;
+            let kl = binary::u16le(obj_v, epos + 8) as i64;
+            if ko < 9 + cnt * JSONB_OBJ_ENT_BYTES || ko + kl > tot { return "", false; }
+            cmp = binary::bytes_cmp(obj_v[ko..ko + kl], key);
+        }
+        if cmp == 0 {
+            let vo = binary::u32le(obj_v, epos + 10) as i64;
+            if vo < 9 + cnt * JSONB_OBJ_ENT_BYTES || vo >= tot { return "", false; }
+            let sp = jsonb_val_span(obj_v[vo..tot]);
+            if sp < 0 || vo + sp > tot { return "", false; }
+            return obj_v[vo..vo + sp], true;
+        }
+        if cmp < 0 { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return "", false;
+}
+
+pure fn jsonb_arr_get(arr_v: const u8[:], idx: i64) -> const u8[:], bool {
+    if arr_v.len < 9 || arr_v[0] != JSONB_ARR || idx < 0 { return "", false; }
+    let tot = binary::u32le(arr_v, 1) as i64;
+    let cnt = binary::u32le(arr_v, 5) as i64;
+    if tot != arr_v.len || idx >= cnt || 9 + cnt * 4 > tot { return "", false; }
+    let eo = binary::u32le(arr_v, 9 + idx * 4) as i64;
+    if eo < 9 + cnt * 4 || eo >= tot { return "", false; }
+    let sp = jsonb_val_span(arr_v[eo..tot]);
+    if sp < 0 || eo + sp > tot { return "", false; }
+    return arr_v[eo..eo + sp], true;
+}
+
+pure fn jsonb_parse_idx(seg: const u8[:]) -> i64, bool {
+    if seg.len == 0 || seg.len > 9 { return 0, false; }
+    var v: i64 = 0;
+    for b in seg {
+        if b < '0' || b > '9' { return 0, false; }
+        v = v * 10 + (b - '0');
+    }
+    return v, true;
+}
+
+// O(depth * log K) zero-copy path read (`"a.b.c"`, `"$.a.b"`, or `"/a/b/0"`): skips all sibling keys!
+fn jsonb_get_path(doc: const u8[:], path: const u8[:]) -> const u8[:], bool {
+    var cur, ok = jsonb_root_val(doc);
+    if !ok { return "", false; }
+    var p = path;
+    if p.len >= 2 && p[0] == '$' && (p[1] == '.' || p[1] == '/') { p = p[2..]; }
+    else if p.len >= 1 && (p[0] == '$' || p[0] == '/' || p[0] == '.') { p = p[1..]; }
+    if p.len == 0 { return cur, true; }
+    var pos: i64 = 0;
+    while pos < p.len {
+        var en = pos;
+        while en < p.len && p[en] != '.' && p[en] != '/' { en += 1; }
+        let seg = p[pos..en];
+        if seg.len == 0 { return "", false; }
+        if cur[0] == JSONB_OBJ {
+            let nxt, fok = jsonb_obj_get(cur, seg);
+            if !fok { return "", false; }
+            cur = nxt;
+        } else if cur[0] == JSONB_ARR {
+            let idx, iok = jsonb_parse_idx(seg);
+            if !iok { return "", false; }
+            let nxt, fok = jsonb_arr_get(cur, idx);
+            if !fok { return "", false; }
+            cur = nxt;
+        } else {
+            return "", false;
+        }
+        pos = if en < p.len { en + 1 } else { p.len };
+    }
+    return cur, true;
+}
+
+pure inline fn jsonb_val_tag(v: const u8[:]) -> u8 { return if v.len > 0 { v[0] } else { 255 }; }
+pure inline fn jsonb_val_is_null(v: const u8[:]) -> bool { return v.len == 1 && v[0] == JSONB_NULL; }
+
+pure fn jsonb_val_i64(v: const u8[:]) -> i64, bool {
+    if v.len == 9 && v[0] == JSONB_I64 { return binary::u64le(v, 1) as! i64, true; }
+    return 0, false;
+}
+
+pure fn jsonb_val_f64(v: const u8[:]) -> f64, bool {
+    if v.len == 9 && v[0] == JSONB_F64 { return binary::f64_of_bits(binary::u64le(v, 1)), true; }
+    if v.len == 9 && v[0] == JSONB_I64 { return binary::u64le(v, 1) as! i64, true; }
+    return 0.0, false;
+}
+
+pure fn jsonb_val_bool(v: const u8[:]) -> bool, bool {
+    if v.len == 1 && v[0] == JSONB_TRUE { return true, true; }
+    if v.len == 1 && v[0] == JSONB_FALSE { return false, true; }
+    return false, false;
+}
+
+pure fn jsonb_val_str(v: const u8[:]) -> const u8[:], bool {
+    if v.len < 5 || v[0] != JSONB_STR { return "", false; }
+    let sl = binary::u32le(v, 1) as i64;
+    if 5 + sl != v.len { return "", false; }
+    return v[5..5 + sl], true;
+}
+
+// `3/500` projection: extracts ONLY the requested paths into a compact `"JNB1"` object in `O(P log K)`!
+fn jsonb_project_paths(doc: const u8[:], paths: const u8[:][:], out: u8[>..]&) -> bool {
+    out.clear();
+    let _, rok = jsonb_root_val(doc);
+    if !rok { return false; }
+    var k_slab: u8[>..] = [];
+    var v_slab: u8[>..] = [];
+    var items:  JsonbObjKv[>..] = [];
+    for p in paths {
+        let v, fok = jsonb_get_path(doc, p);
+        if !fok { continue; }
+        let ko = k_slab.len;
+        k_slab.append(p);
+        let vo = v_slab.len;
+        v_slab.append(v);
+        items.push(JsonbObjKv { k_hash: jsonb_key_hash32(p), k_off: ko, k_len: p.len, v_off: vo, v_len: v.len });
+    }
+    binary::write_u32le(out, JSONB_MAGIC);
+    return jsonb_emit_object(k_slab[..], v_slab[..], items[..], out);
+}
+
+recursive fn jsonb_decode_val(v: const u8[:], depth: i64, out: u8[>..]&) -> bool {
+    if depth > JSONB_MAX_DEPTH || v.len < 1 { return false; }
+    let tag = v[0];
+    if tag == JSONB_NULL { out.append("null"); return true; }
+    if tag == JSONB_FALSE { out.append("false"); return true; }
+    if tag == JSONB_TRUE { out.append("true"); return true; }
+    if tag == JSONB_I64 {
+        if v.len != 9 { return false; }
+        format_int(out, binary::u64le(v, 1) as! i64);
+        return true;
+    }
+    if tag == JSONB_F64 {
+        if v.len != 9 { return false; }
+        format_number(out, binary::f64_of_bits(binary::u64le(v, 1)));
+        return true;
+    }
+    if tag == JSONB_STR {
+        let s, ok = jsonb_val_str(v);
+        if !ok { return false; }
+        format_string(out, s);
+        return true;
+    }
+    if tag == JSONB_ARR {
+        if v.len < 9 { return false; }
+        let cnt = binary::u32le(v, 5) as i64;
+        out.push('[');
+        for i in 0..cnt {
+            if i > 0 { out.push(','); }
+            let ev, ok = jsonb_arr_get(v, i);
+            if !ok || !jsonb_decode_val(ev, depth + 1, out) { return false; }
+        }
+        out.push(']');
+        return true;
+    }
+    if tag == JSONB_OBJ {
+        if v.len < 9 { return false; }
+        let tot = binary::u32le(v, 1) as i64;
+        let cnt = binary::u32le(v, 5) as i64;
+        if tot != v.len || 9 + cnt * JSONB_OBJ_ENT_BYTES > tot { return false; }
+        out.push('{');
+        for i in 0..cnt {
+            if i > 0 { out.push(','); }
+            let epos = 9 + i * JSONB_OBJ_ENT_BYTES;
+            let ko = binary::u32le(v, epos + 4) as i64;
+            let kl = binary::u16le(v, epos + 8) as i64;
+            let vo = binary::u32le(v, epos + 10) as i64;
+            if ko + kl > tot || vo >= tot { return false; }
+            let sp = jsonb_val_span(v[vo..tot]);
+            if sp < 0 || vo + sp > tot { return false; }
+            format_key(out, v[ko..ko + kl]);
+            if !jsonb_decode_val(v[vo..vo + sp], depth + 1, out) { return false; }
+        }
+        out.push('}');
+        return true;
+    }
+    return false;
+}
+
+fn jsonb_decode(doc: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let v, ok = jsonb_root_val(doc);
+    if !ok { return false; }
+    if !jsonb_decode_val(v, 0, out) { out.clear(); return false; }
+    return true;
+}
+
+// RFC 7396 recursive Merge Patch on JSONB value slices (`null` deletes key; objects merge; scalars replace!).
+recursive fn jsonb_merge_val(base_v: const u8[:], patch_v: const u8[:], depth: i64, wk: JsonbWork&) -> bool {
+    if depth > JSONB_MAX_DEPTH { return false; }
+    if patch_v.len < 1 || patch_v[0] != JSONB_OBJ {
+        wk.v_slab.append(patch_v);
+        return true;
+    }
+    let k0 = wk.k_slab.len;
+    let v0 = wk.v_slab.len;
+    let i0 = wk.items.len;
+    if base_v.len >= 9 && base_v[0] == JSONB_OBJ {
+        let btot = binary::u32le(base_v, 1) as i64;
+        let bcnt = binary::u32le(base_v, 5) as i64;
+        let bdir_end = 9 + bcnt * JSONB_OBJ_ENT_BYTES;
+        if btot != base_v.len || bdir_end > btot { return false; }
+        for i in 0..bcnt {
+            let ep = 9 + i * JSONB_OBJ_ENT_BYTES;
+            let ko = binary::u32le(base_v, ep + 4) as i64;
+            let kl = binary::u16le(base_v, ep + 8) as i64;
+            let vo = binary::u32le(base_v, ep + 10) as i64;
+            if ko < bdir_end || ko + kl > btot || vo < bdir_end || vo >= btot {
+                wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+            }
+            let bk = base_v[ko..ko + kl];
+            let pv, in_patch = jsonb_obj_get(patch_v, bk);
+            if in_patch {
+                if pv[0] == JSONB_NULL { continue; }
+                let sp = jsonb_val_span(base_v[vo..btot]);
+                if sp < 0 { wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false; }
+                let nko = wk.k_slab.len; wk.k_slab.append(bk);
+                let nvo = wk.v_slab.len;
+                if !jsonb_merge_val(base_v[vo..vo + sp], pv, depth + 1, wk) {
+                    wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+                }
+                wk.items.push(JsonbObjKv { k_hash: jsonb_key_hash32(bk), k_off: nko, k_len: kl, v_off: nvo, v_len: wk.v_slab.len - nvo });
+            } else {
+                let sp = jsonb_val_span(base_v[vo..btot]);
+                if sp < 0 { wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false; }
+                let nko = wk.k_slab.len; wk.k_slab.append(bk);
+                let nvo = wk.v_slab.len; wk.v_slab.append(base_v[vo..vo + sp]);
+                wk.items.push(JsonbObjKv { k_hash: jsonb_key_hash32(bk), k_off: nko, k_len: kl, v_off: nvo, v_len: sp });
+            }
+        }
+    }
+    let ptot = binary::u32le(patch_v, 1) as i64;
+    let pcnt = binary::u32le(patch_v, 5) as i64;
+    let pdir_end = 9 + pcnt * JSONB_OBJ_ENT_BYTES;
+    if ptot != patch_v.len || pdir_end > ptot {
+        wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+    }
+    for i in 0..pcnt {
+        let ep = 9 + i * JSONB_OBJ_ENT_BYTES;
+        let ko = binary::u32le(patch_v, ep + 4) as i64;
+        let kl = binary::u16le(patch_v, ep + 8) as i64;
+        let vo = binary::u32le(patch_v, ep + 10) as i64;
+        if ko < pdir_end || ko + kl > ptot || vo < pdir_end || vo >= ptot {
+            wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+        }
+        let pk = patch_v[ko..ko + kl];
+        if base_v.len >= 9 && base_v[0] == JSONB_OBJ {
+            let _, in_base = jsonb_obj_get(base_v, pk);
+            if in_base { continue; }
+        }
+        let sp = jsonb_val_span(patch_v[vo..ptot]);
+        if sp < 0 { wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false; }
+        let pv = patch_v[vo..vo + sp];
+        if pv[0] == JSONB_NULL { continue; }
+        let nko = wk.k_slab.len; wk.k_slab.append(pk);
+        let nvo = wk.v_slab.len;
+        if pv[0] == JSONB_OBJ {
+            let empty_v: u8[1] = [JSONB_NULL];
+            if !jsonb_merge_val(empty_v[..], pv, depth + 1, wk) {
+                wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+            }
+        } else {
+            wk.v_slab.append(pv);
+        }
+        wk.items.push(JsonbObjKv { k_hash: jsonb_key_hash32(pk), k_off: nko, k_len: kl, v_off: nvo, v_len: wk.v_slab.len - nvo });
+    }
+    wk.out_tmp.clear();
+    let res = jsonb_emit_object(wk.k_slab[..], wk.v_slab[..], wk.items[i0..], wk.out_tmp);
+    wk.k_slab.resize(k0, 0);
+    wk.v_slab.resize(v0, 0);
+    wk.items.resize(i0, JsonbObjKv {});
+    if !res { return false; }
+    wk.v_slab.append(wk.out_tmp[..]);
+    return true;
+}
+
+fn jsonb_merge_patch(base_doc: const u8[:], patch_doc: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let bv, bok = jsonb_root_val(base_doc);
+    let pv, pok = jsonb_root_val(patch_doc);
+    if !bok || !pok { return false; }
+    binary::write_u32le(out, JSONB_MAGIC);
+    var wk = JsonbWork {};
+    if !jsonb_merge_val(bv, pv, 0, wk) { out.clear(); return false; }
+    out.append(wk.v_slab[..]);
+    return true;
+}
+
+// RFC 6902 single-path mutation (`op = JSONB_PATCH_ADD | JSONB_PATCH_REPLACE | JSONB_PATCH_REMOVE`).
+recursive fn jsonb_patch_obj_path(cur_v: const u8[:], path: const u8[:], op: u8, new_v: const u8[:],
+                                  depth: i64, wk: JsonbWork&) -> bool {
+    if depth > JSONB_MAX_DEPTH || cur_v.len < 9 || cur_v[0] != JSONB_OBJ { return false; }
+    var sep: i64 = 0;
+    while sep < path.len && path[sep] != '.' && path[sep] != '/' { sep += 1; }
+    let seg = path[0..sep];
+    let has_rest = sep < path.len;
+    let rest = if has_rest { path[sep + 1..] } else { "" };
+    if seg.len == 0 { return false; }
+
+    let tot = binary::u32le(cur_v, 1) as i64;
+    let cnt = binary::u32le(cur_v, 5) as i64;
+    let dir_end = 9 + cnt * JSONB_OBJ_ENT_BYTES;
+    if tot != cur_v.len || dir_end > tot { return false; }
+    let k0 = wk.k_slab.len;
+    let v0 = wk.v_slab.len;
+    let i0 = wk.items.len;
+    var found = false;
+    for i in 0..cnt {
+        let ep = 9 + i * JSONB_OBJ_ENT_BYTES;
+        let ko = binary::u32le(cur_v, ep + 4) as i64;
+        let kl = binary::u16le(cur_v, ep + 8) as i64;
+        let vo = binary::u32le(cur_v, ep + 10) as i64;
+        if ko < dir_end || ko + kl > tot || vo < dir_end || vo >= tot {
+            wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+        }
+        let sp = jsonb_val_span(cur_v[vo..tot]);
+        if sp < 0 { wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false; }
+        let k = cur_v[ko..ko + kl];
+        let v = cur_v[vo..vo + sp];
+        if k == seg {
+            found = true;
+            if has_rest {
+                let nko = wk.k_slab.len; wk.k_slab.append(k);
+                let nvo = wk.v_slab.len;
+                if !jsonb_patch_obj_path(v, rest, op, new_v, depth + 1, wk) {
+                    wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+                }
+                wk.items.push(JsonbObjKv { k_hash: jsonb_key_hash32(k), k_off: nko, k_len: kl, v_off: nvo, v_len: wk.v_slab.len - nvo });
+            } else if op == JSONB_PATCH_REMOVE {
+                continue;
+            } else {
+                let nko = wk.k_slab.len; wk.k_slab.append(k);
+                let nvo = wk.v_slab.len; wk.v_slab.append(new_v);
+                wk.items.push(JsonbObjKv { k_hash: jsonb_key_hash32(k), k_off: nko, k_len: kl, v_off: nvo, v_len: new_v.len });
+            }
+        } else {
+            let nko = wk.k_slab.len; wk.k_slab.append(k);
+            let nvo = wk.v_slab.len; wk.v_slab.append(v);
+            wk.items.push(JsonbObjKv { k_hash: jsonb_key_hash32(k), k_off: nko, k_len: kl, v_off: nvo, v_len: sp });
+        }
+    }
+    if !found {
+        if has_rest || op != JSONB_PATCH_ADD {
+            wk.k_slab.resize(k0, 0); wk.v_slab.resize(v0, 0); wk.items.resize(i0, JsonbObjKv {}); return false;
+        }
+        let nko = wk.k_slab.len; wk.k_slab.append(seg);
+        let nvo = wk.v_slab.len; wk.v_slab.append(new_v);
+        wk.items.push(JsonbObjKv { k_hash: jsonb_key_hash32(seg), k_off: nko, k_len: seg.len, v_off: nvo, v_len: new_v.len });
+    }
+    wk.out_tmp.clear();
+    let res = jsonb_emit_object(wk.k_slab[..], wk.v_slab[..], wk.items[i0..], wk.out_tmp);
+    wk.k_slab.resize(k0, 0);
+    wk.v_slab.resize(v0, 0);
+    wk.items.resize(i0, JsonbObjKv {});
+    if !res { return false; }
+    wk.v_slab.append(wk.out_tmp[..]);
+    return true;
+}
+
+fn jsonb_apply_patch_op(base_doc: const u8[:], op: u8, path: const u8[:], val_doc: const u8[:],
+                        out: u8[>..]&) -> bool {
+    out.clear();
+    let bv, bok = jsonb_root_val(base_doc);
+    if !bok { return false; }
+    var nv: const u8[:] = val_doc[0..0];
+    if op != JSONB_PATCH_REMOVE {
+        let rv, rok = jsonb_root_val(val_doc);
+        if !rok { return false; }
+        nv = rv;
+    }
+    var p = path;
+    if p.len >= 2 && p[0] == '$' && (p[1] == '.' || p[1] == '/') { p = p[2..]; }
+    else if p.len >= 1 && (p[0] == '/' || p[0] == '.') { p = p[1..]; }
+    binary::write_u32le(out, JSONB_MAGIC);
+    var wk = JsonbWork {};
+    if !jsonb_patch_obj_path(bv, p, op, nv, 0, wk) { out.clear(); return false; }
+    out.append(wk.v_slab[..]);
+    return true;
+}
+
+// Keyset cursor encoder: byte-order sortable `(sort_val_jsonb, pk)` for O(log N) zero-OFFSET pagination
+// supporting Null, Bool, I64, IEEE-754 totalOrder F64, and Str!
+fn jsonb_encode_keyset(val_v: const u8[:], pk: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if val_v.len < 1 { return false; }
+    let tag = val_v[0];
+    if tag == JSONB_NULL {
+        out.push(0);
+    } else if tag == JSONB_FALSE {
+        out.push(1);
+    } else if tag == JSONB_TRUE {
+        out.push(2);
+    } else if tag == JSONB_I64 && val_v.len == 9 {
+        out.push(3);
+        let u = (binary::u64le(val_v, 1) as! i64) as! u64 ^ 0x8000000000000000;
+        binary::write_u64be(out, u);
+    } else if tag == JSONB_F64 && val_v.len == 9 {
+        out.push(4);
+        let raw_b = binary::u64le(val_v, 1);
+        let fv = binary::f64_of_bits(raw_b);
+        let cb = if fv == 0.0 { 0 as u64 } else { raw_b };
+        let ord = if (cb >> 63) != 0 { ~cb } else { cb ^ 0x8000000000000000 };
+        binary::write_u64be(out, ord);
+    } else if tag == JSONB_STR {
+        let s, ok = jsonb_val_str(val_v);
+        if !ok { return false; }
+        out.push(5);
+        for b in s {
+            if b == 0 { out.push(0); out.push(0xFF); } else { out.push(b); }
+        }
+        out.push(0); out.push(0);
+    } else {
+        return false;
+    }
+    out.append(pk);
+    return true;
+}

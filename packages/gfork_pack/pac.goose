@@ -842,3 +842,58 @@ fn pac_blake3(p: const Pac&) -> u8[32] {
     pac_encode(p, wire);
     return blake3::hash(wire[..]);
 }
+
+// ---- Wire-Embedded PAC Helpers (Embed Canonical `PAC1` Byte Vectors in Any `root struct`!) ----
+
+fn pac_wire_load(wire: const u8[:], out: Pac&) -> bool {
+    if wire.len == 0 { pac_clear(out); return true; }
+    return pac_decode(wire, out);
+}
+
+fn pac_wire_apply(wire: u8[>..]&, op: u8, x: u32) -> bool {
+    var p = Pac {};
+    if !pac_wire_load(wire[..], p) { return false; }
+    let changed = pac_apply_delta_u32(p, op, x);
+    if changed || wire.len == 0 { pac_encode(p, wire); }
+    return changed;
+}
+
+fn pac_wire_contains(wire: const u8[:], x: u32) -> bool {
+    if wire.len == 0 { return false; }
+    if wire.len == 13 && wire[4] == 0 && binary::u32le(wire, 0) == PAC_MAGIC {
+        if x >= 64 { return false; }
+        return ((binary::u64le(wire, 5) >> x) & 1) != 0;
+    }
+    var p = Pac {};
+    if !pac_decode(wire, p) { return false; }
+    return pac_contains(p, x);
+}
+
+fn pac_wire_card(wire: const u8[:]) -> i64 {
+    if wire.len == 0 { return 0; }
+    if wire.len == 13 && wire[4] == 0 && binary::u32le(wire, 0) == PAC_MAGIC {
+        return popcount(binary::u64le(wire, 5));
+    }
+    var p = Pac {};
+    if !pac_decode(wire, p) { return 0; }
+    return pac_card(p);
+}
+
+fn pac_wire_binop(a: const u8[:], b: const u8[:], op: i64, out: u8[>..]&) -> bool {
+    var pa = Pac {};
+    var pb = Pac {};
+    if !pac_wire_load(a, pa) || !pac_wire_load(b, pb) { return false; }
+    var pr = Pac {};
+    pac_binop(pa, pb, op, pr);
+    pac_encode(pr, out);
+    return true;
+}
+
+fn pac_wire_to_u32s(wire: const u8[:], out: u32[>..]&) -> bool {
+    out.clear();
+    if wire.len == 0 { return true; }
+    var p = Pac {};
+    if !pac_decode(wire, p) { return false; }
+    pac_to_u32s(p, out);
+    return true;
+}

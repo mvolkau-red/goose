@@ -37,9 +37,29 @@ pure fn map_compiler_ef_to_eff(packed: i64) -> u32 {
     if (raw & (1 << 7)) != 0 { out |= EFF_UNSAFE; }    // EF_TRUSTED
     if (raw & (1 << 8)) != 0 { out |= EFF_PANIC; }     // EF_ABORT
     if (raw & (1 << 9)) != 0 { out |= EFF_UNSAFE; }    // EF_AS_NARROW
+    if (raw & (1 << 10)) != 0 { out |= EFF_IO; }       // EF_DEBUG (print/stderr I/O!)
     if (raw & (1 << 11)) != 0 { out |= EFF_BLOCKING; } // EF_SUSPEND
     if is_pure && raw == 0 { out |= EFF_PURE; }        // EF_PURE_SENTINEL (only when truly effect-free!)
     return out;
+}
+
+pure fn path_matches_scope(sym_rel: const u8[:], dt_file: const u8[:]) -> bool {
+    if dt_file.len == 0 { return true; }
+    if sym_rel.len == 0 { return false; }
+    // Match normalized suffix (handles absolute/relative & `\` vs `/` separator differences).
+    var si = sym_rel.len - 1;
+    var di = dt_file.len - 1;
+    var matched: i64 = 0;
+    while si >= 0 && di >= 0 {
+        let sc = if sym_rel[si] == '\\' { '/' } else { sym_rel[si] };
+        let dc = if dt_file[di] == '\\' { '/' } else { dt_file[di] };
+        if sc != dc { return false; }
+        si -= 1; di -= 1; matched += 1;
+    }
+    if matched == 0 { return false; }
+    if si < 0 && di < 0 { return true; }
+    if si < 0 { return dt_file[di] == '/' || dt_file[di] == '\\'; }
+    return sym_rel[si] == '/' || sym_rel[si] == '\\';
 }
 
 const MAX_INDEX_FILE_BYTES: i64 = 1048576; // 1 MiB source cap per file for in-RAM index
@@ -678,6 +698,8 @@ fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool
 
     var fn_names_off: i64[>..] = [];
     var fn_names_len: i64[>..] = [];
+    var fn_files_off: i64[>..] = [];
+    var fn_files_len: i64[>..] = [];
     var updated: i64 = 0;
 
     // Pass 1: Bounds-check ALL table frames before mutating `idx` (atomic fail-closed!).
@@ -702,13 +724,18 @@ fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool
         if t_ids[ti] == 7 {
             let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
             if (b.len % 48) != 0 { return 0, false; }
-            let nrows = b.len / 48; // 6 i64 words per DT_FN row
+            let nrows = b.len / 48; // 6 i64 words per DT_FN row: [qname_off, qname_len, bits, file_off, file_len, line]
             for r in 0..nrows {
                 let noff = binary::u64le(b, r * 48) as! i64;
                 let nlen = binary::u64le(b, r * 48 + 8) as! i64;
-                if noff >= 0 && nlen >= 0 && noff <= pool.len && nlen <= pool.len - noff {
+                let foff = binary::u64le(b, r * 48 + 24) as! i64;
+                let flen = binary::u64le(b, r * 48 + 32) as! i64;
+                if noff >= 0 && nlen >= 0 && noff <= pool.len && nlen <= pool.len - noff &&
+                   foff >= 0 && flen >= 0 && foff <= pool.len && flen <= pool.len - foff {
                     fn_names_off.push(noff);
                     fn_names_len.push(nlen);
+                    fn_files_off.push(foff);
+                    fn_files_len.push(flen);
                 } else {
                     return 0, false;
                 }
@@ -729,11 +756,17 @@ fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool
                 let nlen = fn_names_len[fi];
                 if nlen <= 0 { continue; }
                 let fname = pool[noff..noff + nlen];
+                let foff = fn_files_off[fi];
+                let flen = fn_files_len[fi];
+                let ffile = if flen > 0 { pool[foff..foff + flen] } else { "" };
                 let full_eff = map_compiler_ef_to_eff(packed);
+                let impure_bits = full_eff & (EFF_ALLOC | EFF_BLOCKING | EFF_IO | EFF_FFI | EFF_PANIC | EFF_ATOMIC | EFF_UNSAFE | EFF_NONDET);
                 for sid in 0..idx.sym_file.len {
                     let sfid = idx.sym_file[sid];
                     if sfid < 0 || sfid >= idx.alive.len || idx.alive[sfid] == 0 { continue; }
-                    if index_sym_name(idx, sid) == fname {
+                    if index_sym_name(idx, sid) == fname &&
+                       path_matches_scope(index_rel_path(idx, sfid), ffile) {
+                        if impure_bits != 0 { idx.sym_effects[sid] &= ~EFF_PURE; }
                         idx.sym_effects[sid] |= full_eff;
                         updated += 1;
                     }

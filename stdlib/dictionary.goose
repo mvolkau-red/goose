@@ -46,13 +46,13 @@ struct dictionary<K, V> {
 // The value of a set, `dictionary<K, empty>`: it takes no bytes (9 B/slot for u64).
 struct empty {}
 
-fn dict_h2(h: u64) -> u8 { (h >> 57) as! u8 }
-fn dict_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
+pure fn dict_h2(h: u64) -> u8 { (h >> 57) as! u8 }
+pure fn dict_max_load(cap: i64) -> i64 { cap - (cap >> 3) }
 pure fn len<K, V>(d: const dictionary<K, V>&) -> i64 { d.count }
 pure fn is_empty<K, V>(d: const dictionary<K, V>&) -> bool { d.count == 0 }
 
 // The slot holding `key`, or -1 if absent.
-fn dict_probe<K, V>(d: const dictionary<K, V>&, key: K) -> i64 {
+pure fn dict_probe<K, V>(d: const dictionary<K, V>&, key: K) -> i64 {
     if d.count == 0 { return -1; }
     let h = key.hash();
     let h2 = dict_h2(h);
@@ -176,13 +176,13 @@ fn dict_room<K, V>(d: dictionary<K, V>&) {
 }
 
 // A reference to the value for key, or null.
-fn get<K, V>(d: const dictionary<K, V>&, key: K) -> V? {
+pure fn get<K, V>(d: const dictionary<K, V>&, key: K) -> V? {
     let i = dict_probe(d, key);
     if i < 0 { return null; }
     return d.slots[i].kv.val;
 }
 
-fn contains<K, V>(d: const dictionary<K, V>&, key: K) -> bool { dict_probe(d, key) >= 0 }
+pure fn contains<K, V>(d: const dictionary<K, V>&, key: K) -> bool { dict_probe(d, key) >= 0 }
 
 // Sets key to val; true if the key was new.
 fn insert<K, V>(d: dictionary<K, V>&, key: K, val: V) -> bool {

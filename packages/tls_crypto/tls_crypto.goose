@@ -205,6 +205,24 @@ fn verify_bytes(s: const Ed25519Signer&, payload: const u8[:], sig: const u8[64]
     return ed25519_verify_raw(s.pub[..], payload, sig[..]) == 1;
 }
 
+// Stage 52B (`CP-205`, `C1`): Non-linear public-key-only `Ed25519Verifier` so zero-trust auditors
+// (`ImmuAuditor`) and clients can verify signed checkpoints without ever possessing private key material!
+struct Ed25519Verifier {
+    pub: u8[32] = [0; 32],
+}
+
+pure fn ed25519_verifier_from_pub(pub32: const u8[32]&) -> Ed25519Verifier {
+    return Ed25519Verifier { pub: pub32 };
+}
+
+pure fn ed25519_verifier_of(s: const Ed25519Signer&) -> Ed25519Verifier {
+    return Ed25519Verifier { pub: s.pub };
+}
+
+fn verify_bytes(v: const Ed25519Verifier&, payload: const u8[:], sig: const u8[64]&) -> bool {
+    return ed25519_verify_raw(v.pub[..], payload, sig[..]) == 1;
+}
+
 // ---- Pure-Goose ASN.1 DER SubjectPublicKeyInfo (SPKI) Encoders for JWKs ----
 // 100% ABI-stable across OpenSSL 1.1 / 3.x / BoringSSL / AWS-LC without struct layout FFI.
 
