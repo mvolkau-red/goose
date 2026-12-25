@@ -139,6 +139,7 @@ fn reset_search_state() {
     g_off.clear();
     g_dst.clear();
     g_enab.clear();
+    g_enab_true.clear();
     rg_off.clear();
     rg_dst.clear();
     verdict_trace_json.clear();
@@ -1247,18 +1248,23 @@ var emit_test_path: u8[>..] = [];
 // New values since `from`, encoded: kind, payload length, payload words.
 fn encode_values(from: i64, out: u32[>..]&) {
     for v in from..vh.len {
-        let h = vh[v];
-        out.push(h.k);
-        if h.k == V_BOOL || h.k == V_INT {
+        let k = vk(v);
+        out.push(k as! u32);
+        if k == V_BOOL || k == V_INT {
+            let sv = if k == V_INT { vint(v) } else { voff(v) };
             out.push(2);
-            out.push((h.off & 4294967295) as! u32);
-            out.push(((h.off >> 32) & 4294967295) as! u32);
-        } else if h.k == V_STR || h.k == V_MVAL {
-            out.push(h.len);
-            for j in h.off..h.off + h.len { out.push(sbytes[j]); }
+            out.push((sv & 4294967295) as! u32);
+            out.push(((sv >> 32) & 4294967295) as! u32);
+        } else if k == V_STR || k == V_MVAL {
+            let l = vlen(v);
+            let o = voff(v);
+            out.push(l as! u32);
+            for j in o..o + l { out.push(sbytes[j]); }
         } else {
-            out.push(h.len);
-            for j in h.off..h.off + h.len { out.push(words[j]); }
+            let l = vlen(v);
+            let o = voff(v);
+            out.push(l as! u32);
+            for j in o..o + l { out.push(words[j]); }
         }
     }
 }
@@ -1513,14 +1519,14 @@ var suppress_pass_verdict = false;
 recursive fn emit_val_json_rt(out: u8[>..]&, val_id: i64) {
     let k = vk(val_id);
     if k == V_BOOL { out.append(if val_id == v_true { "true" } else { "false" }); return; }
-    if k == V_INT { format(out, vh[val_id].off); return; }
+    if k == V_INT { format(out, vint(val_id)); return; }
     if k == V_STR {
-        json_escape_into(out, sbytes[vh[val_id].off..vh[val_id].off + vh[val_id].len]);
+        json_escape_into(out, vstr(val_id));
         return;
     }
     if k == V_MVAL {
         out.append("{\"$mval\":");
-        json_escape_into(out, sbytes[vh[val_id].off..vh[val_id].off + vh[val_id].len]);
+        json_escape_into(out, vstr(val_id));
         out.push('}');
         return;
     }
@@ -1558,7 +1564,7 @@ recursive fn emit_val_json_rt(out: u8[>..]&, val_id: i64) {
         for i in 0..np {
             if i > 0 { out.push(','); }
             let dk = velem(val_id, i * 2);
-            json_escape_into(out, sbytes[vh[dk].off..vh[dk].off + vh[dk].len]);
+            json_escape_into(out, vstr(dk));
             out.push(':');
             emit_val_json_rt(out, velem(val_id, i * 2 + 1));
         }
@@ -2319,7 +2325,12 @@ fn search(workers_asked: i64) {
     }
     final_depth = depth;
     stop_workers();
+    if live_defer_check { return; }
     if rec_graph { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
+    finish_search_after_live(depth);
+}
+
+fn finish_search_after_live(depth: i64) {
     check_post_search();
     if batch_capture_exit && batch_exit_code >= 0 { return; }
     if save_sts_path.len > 0 && nstates > 0 {
@@ -2496,7 +2507,7 @@ fn search_hunt() {
         if output_format == 0 { print(msg); }
         emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
     }
-    if rec_graph { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
+    if rec_graph && !live_defer_check { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
     check_post_search();
     if batch_capture_exit && batch_exit_code >= 0 { return; }
     t_end = clock();
@@ -2642,7 +2653,7 @@ fn validate_trace_v2(trace_path: const u8[:]) {
         let av = fun_at(rec, mk_str("_action"));
         if av >= 0 {
             if vk(av) != V_STR { trace_fail(str("trace error at step ", step, ": _action must be a string")); }
-            act_filter_name.append(sbytes[vh[av].off..vh[av].off + vh[av].len]);
+            act_filter_name.append(vstr(av));
             for a in 0..na {
                 if hook_action_name(a) == act_filter_name { act_filter = a; break; }
             }
@@ -2983,10 +2994,12 @@ fn save_sts_snapshot(path: const u8[:]) -> bool {
 
     for v in 0..nv { raw[woff] = bits_of(v) as! u8; woff += 1; }
     for i in 0..vh.len {
-        let e = vh[i];
-        store_le64(raw[..], woff, e.off as! u64); woff += 8;
-        raw[woff] = e.k as! u8; woff += 1;
-        store_le32(raw[..], woff, e.len); woff += 4;
+        let k = vk(i);
+        let so = if k == V_INT { vint(i) } else { voff(i) };
+        let sl = if k == V_BOOL || k == V_INT { 0 } else { vlen(i) };
+        store_le64(raw[..], woff, so as! u64); woff += 8;
+        raw[woff] = k as! u8; woff += 1;
+        store_le32(raw[..], woff, sl as! u32); woff += 4;
     }
     for w in words { store_le32(raw[..], woff, w); woff += 4; }
     if sbytes.len > 0 { raw[woff..woff + sbytes.len].copy_from(sbytes[..]); woff += sbytes.len; }

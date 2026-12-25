@@ -91,7 +91,7 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
     let nd = nodes[n];
     let k: i64 = nd.k;
     if k == N_NUM {
-        let v = vh[nd.a].off;
+        let v = vint(nd.a);
         if v == TLA_I64_MIN { out.append("(-9223372036854775808)"); }
         else if v < 0 { format(out, "(", v, ")"); }
         else { format(out, v); }
@@ -100,9 +100,9 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
     if k == N_CONSTV {
         let vk0 = vk(nd.a);
         if vk0 == V_BOOL { out.append(if nd.a == v_true { "TRUE" } else { "FALSE" }); return; }
-        if vk0 == V_STR { pp_esc_str(sbytes[vh[nd.a].off..vh[nd.a].off + vh[nd.a].len], out); return; }
-        if vk0 == V_MVAL { out.append(sbytes[vh[nd.a].off..vh[nd.a].off + vh[nd.a].len]); return; }
-        if vk0 == V_INT { format(out, vh[nd.a].off); return; }
+        if vk0 == V_STR { pp_esc_str(vstr(nd.a), out); return; }
+        if vk0 == V_MVAL { out.append(vstr(nd.a)); return; }
+        if vk0 == V_INT { format(out, vint(nd.a)); return; }
         out.append("{}");
         return;
     }
@@ -236,7 +236,7 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
         for i in 0..nd.n {
             if i > 0 { out.append(", "); }
             let fd = nodes[kid(n, i)];
-            out.append(sbytes[vh[fd.a].off..vh[fd.a].off + vh[fd.a].len]);
+            out.append(vstr(fd.a));
             out.append(sep);
             pp_expr(fd.b, out, 0);
         }
@@ -246,7 +246,7 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
     if k == N_DOTF {
         pp_expr(nd.a, out, 20);
         out.push('.');
-        out.append(sbytes[vh[nd.b].off..vh[nd.b].off + vh[nd.b].len]);
+        out.append(vstr(nd.b));
         return;
     }
     if k == N_INDEX {

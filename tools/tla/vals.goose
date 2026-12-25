@@ -44,8 +44,14 @@ let V_MVAL = 5;
 // initial states (the Init of a refinement), not an invariant.
 let INIT_PRED: i64 = 1048576;
 
-struct VH { off: i64, h: u64, k: u32, len: u32 }
+// CP-200 (`S5a2`): 8-byte packed `VH` (3x denser L1/L2/L3 cache footprint vs 24 B!).
+//   k_len = (k << 29) | len_or_bigflag; off = inline i32 (V_INT, flag=0) | big_int idx (V_INT, flag=1) | pool offset.
+//   Hash `vh_h` stays in a cold parallel array (only touched during `intern()` collisions/rehash!).
+struct VH { k_len: u32, off: u32 }
+#assert sizeof<VH> == 8;
 var vh: VH[>..] = [];
+var vh_h: u64[>..] = [];
+var v_big_ints: i64[>..] = [];
 var words: u32[>..<] = [];
 var sbytes: u8[>..<] = [];
 // Hash-tagged open addressing: `(h & 0xFFFFFFFF00000000) | (id + 1)`, 0 = empty (eliminates `vh` cache misses on collisions!).
@@ -55,24 +61,32 @@ const SMALL_INT_LEN: i64 = 66560; // CP-199: [-1024..65535] O(1) small-int LUT
 var small_int_lut: i64[66560] = [-1; 66560];
 var tmp: i64[>..<] = [];       // scratch for building payloads (balanced use)
 
-fn vk(v: i64) -> i64 { vh[v].k }
-fn vlen(v: i64) -> i64 { vh[v].len }
-fn velem(v: i64, i: i64) -> i64 { words[vh[v].off + i] }
+inline fn vk(v: i64) -> i64 { return vh[v].k_len >> 29; }
+inline fn vlen(v: i64) -> i64 { return vh[v].k_len & 0x1FFFFFFF; }
+inline fn voff(v: i64) -> i64 { return vh[v].off; }
+inline fn vint(v: i64) -> i64 {
+    let e = vh[v];
+    return if (e.k_len & 0x1FFFFFFF) == 0 { e.off as! i32 } else { v_big_ints[e.off] };
+}
+inline fn velem(v: i64, i: i64) -> i64 { return words[voff(v) + i]; }
+inline fn vstr(v: i64) -> const u8[:] { let o = voff(v); return sbytes[o..o + vlen(v)]; }
 
 fn same_payload(k: i64, off: i64, len: i64, h: u64, w: i64) -> bool {
-    let o = vh[w];
-    if o.k != k || o.len != len || o.h != h { return false; }
-    if k == V_BOOL || k == V_INT { return o.off == off; }
-    if k == V_STR || k == V_MVAL { return sbytes[o.off..o.off + len] == sbytes[off..off + len]; }
-    if len > 16 { return words[o.off..o.off + len] == words[off..off + len]; }
+    if vk(w) != k || vh_h[w] != h { return false; }
+    if k == V_BOOL { return voff(w) == off; }
+    if k == V_INT { return vint(w) == off; }
+    if vlen(w) != len { return false; }
+    let wo = voff(w);
+    if k == V_STR || k == V_MVAL { return sbytes[wo..wo + len] == sbytes[off..off + len]; }
+    if len > 16 { return words[wo..wo + len] == words[off..off + len]; }
     // most payloads are a few words: a loop beats a call to memcmp
-    for i in 0..len { if words[o.off + i] != words[off + i] { return false; } }
+    for i in 0..len { if words[wo + i] != words[off + i] { return false; } }
     return true;
 }
 
 fn vtab_put(id: i64) {
     let mask = vtab.len - 1;
-    let h = vh[id].h;
+    let h = vh_h[id];
     var i = (h & (mask as! u64)) as! i64;
     while vtab[i] != 0 { i = (i + 1) & mask; }
     vtab[i] = (h & 0xFFFFFFFF00000000) | ((id + 1) as! u64);
@@ -101,7 +115,26 @@ fn intern(k: i64, off: i64, len: i64) -> i64 {
         }
         i = (i + 1) & mask;
     }
-    vh.push(VH { off: off, h: h, k: k as! u32, len: len as! u32 });
+    var kl: u32 = ((k as! u32) << 29);
+    var vo: u32 = 0;
+    if k == V_INT {
+        if off >= -2147483648 && off <= 2147483647 {
+            vo = (off as! i32) as! u32;
+        } else {
+            let bi = v_big_ints.len;
+            v_big_ints.push(off);
+            kl |= 1;
+            vo = bi as! u32;
+        }
+    } else if k == V_BOOL {
+        vo = off as! u32;
+    } else {
+        assert(len >= 0 && len <= 0x1FFFFFFF && off >= 0 && off <= 0xFFFFFFFF);
+        kl |= len as! u32;
+        vo = off as! u32;
+    }
+    vh.push(VH { k_len: kl, off: vo });
+    vh_h.push(h);
     let id = vh.len - 1;
     assert(id < 4294967294);
     if k == V_INT && off >= SMALL_INT_MIN && off < SMALL_INT_MIN + SMALL_INT_LEN {
@@ -214,13 +247,13 @@ fn set_pos(s: i64, x: i64) -> i64
 {
     let n = vlen(s);
     if n == 0 { return -1; }
-    let off = vh[s].off;
+    let off = voff(s);
     if n <= 8 && off + 8 <= words.len && x >= 0 && x <= 4294967295 {
         let v = vsimd::load_u32x8(words[..], off);
         let vx = vsimd::splat_u32x8(x as! u32);
         let valid_mask: u32 = ((1 as u32) << (n as! u32)) - 1;
         let m = vsimd::movemask_u32x8(vsimd::cmpeq_u32x8(v, vx)) & valid_mask;
-        return if m != 0 { ctz(m as u64) } else { -1 };
+        return if m != 0 { ctz(m) } else { -1 };
     }
     var lo: i64 = 0;
     var hi = n;
@@ -241,7 +274,7 @@ fn fun_at(f: i64, x: i64) -> i64
 {
     let n = vlen(f) >> 1;
     if n == 0 { return -1; }
-    let off = vh[f].off;
+    let off = voff(f);
     var lo: i64 = 0;
     var hi = n;
     while lo < hi {
@@ -309,8 +342,9 @@ recursive fn struct_hash(v: i64) -> u64 {
     if shash[v] != 0 { return shash[v]; }
     let k = vk(v);
     var h = hash_mix((k as! u64) + 101);
-    if k == V_BOOL || k == V_INT { h = hash_mix(h ^ (vh[v].off as! u64)); }
-    else if k == V_STR || k == V_MVAL { h = hash_mix(h ^ hash(sbytes[vh[v].off..vh[v].off + vh[v].len])); }
+    if k == V_BOOL { h = hash_mix(h ^ (voff(v) as! u64)); }
+    else if k == V_INT { h = hash_mix(h ^ (vint(v) as! u64)); }
+    else if k == V_STR || k == V_MVAL { h = hash_mix(h ^ hash(vstr(v))); }
     else if k == V_SET { var acc: u64 = 0; for i in 0..vlen(v) { acc += hash_mix(struct_hash(velem(v, i))); } h = hash_mix(h ^ acc); }
     else {
         var acc: u64 = 0;
@@ -325,9 +359,9 @@ var outb: u8[>..<] = [];
 recursive fn fmt(v: i64) {
     let k = vk(v);
     if k == V_BOOL { outb.append(if v == v_true { "TRUE" } else { "FALSE" }); return; }
-    if k == V_INT { format(outb, vh[v].off); return; }
-    if k == V_STR { outb.push('"'); outb.append(sbytes[vh[v].off..vh[v].off + vh[v].len]); outb.push('"'); return; }
-    if k == V_MVAL { outb.append(sbytes[vh[v].off..vh[v].off + vh[v].len]); return; }
+    if k == V_INT { format(outb, vint(v)); return; }
+    if k == V_STR { outb.push('"'); outb.append(vstr(v)); outb.push('"'); return; }
+    if k == V_MVAL { outb.append(vstr(v)); return; }
     if k == V_SET {
         outb.push('{');
         for i in 0..vlen(v) { if i > 0 { outb.append(", "); } fmt(velem(v, i)); }
@@ -352,7 +386,7 @@ fn fun_with(f: i64, key: i64, val: i64) -> i64 {
     if vk(f) != V_FUN { return -1; }
     let n = vlen(f) >> 1;
     if n == 0 { return -1; }
-    let foff = vh[f].off;
+    let foff = voff(f);
     var lo: i64 = 0;
     var hi = n;
     while lo < hi {
@@ -374,10 +408,12 @@ fn fun_with(f: i64, key: i64, val: i64) -> i64 {
 // a \o b for strings.
 fn str_cat(a: i64, b: i64) -> i64 {
     let off = sbytes.len;
-    let ao = vh[a].off;
-    for j in ao..ao + vh[a].len { sbytes.push(sbytes[j]); }
-    let bo = vh[b].off;
-    for j in bo..bo + vh[b].len { sbytes.push(sbytes[j]); }
+    let ao = voff(a);
+    let al = vlen(a);
+    for j in ao..ao + al { sbytes.push(sbytes[j]); }
+    let bo = voff(b);
+    let bl = vlen(b);
+    for j in bo..bo + bl { sbytes.push(sbytes[j]); }
     return intern(V_STR, off, sbytes.len - off);
 }
 
@@ -397,7 +433,7 @@ fn to_string(x: i64) -> i64 {
     let s = (x & 255) * 2;
     if tostr_cache[s] == x + 1 { return tostr_cache[s + 1]; }
     let off = sbytes.len;
-    format(sbytes, vh[x].off);
+    format(sbytes, vint(x));
     let r = intern(V_STR, off, sbytes.len - off);
     tostr_cache[s] = x + 1;
     tostr_cache[s + 1] = r;
@@ -478,7 +514,7 @@ fn rt_in_seq(x: i64, s: i64) -> bool {
     let n = vlen(x) / 2;
     for i in 0..n {
         let key = velem(x, 2 * i);
-        if vk(key) != V_INT || vh[key].off < 1 || vh[key].off > n { return false; }
+        if vk(key) != V_INT || vint(key) < 1 || vint(key) > n { return false; }
         if !set_has(s, velem(x, 2 * i + 1)) { return false; }
     }
     return true;
@@ -788,11 +824,11 @@ fn rt_cm_minmax(x: i64, is_max: bool) -> i64 {
     if slen == 0 { return -2; }
     let v0 = velem(x, 0);
     if vk(v0) != V_INT { return -1; }
-    var best = vh[v0].off;
+    var best = vint(v0);
     for j in 1..slen {
         let vj = velem(x, j);
         if vk(vj) != V_INT { return -1; }
-        let v = vh[vj].off;
+        let v = vint(vj);
         if (is_max && v > best) || (!is_max && v < best) { best = v; }
     }
     return mk_int(best);
@@ -805,7 +841,7 @@ fn rt_cm_sum(x: i64, int32: bool) -> i64 {
     for j in 0..slen {
         let vj = velem(x, j);
         if vk(vj) != V_INT { return -1; }
-        let nr, ok = rt_add(acc, vh[vj].off, int32);
+        let nr, ok = rt_add(acc, vint(vj), int32);
         if !ok { return -3; }
         acc = nr;
     }
@@ -874,7 +910,7 @@ fn rt_cm_range(x: i64) -> i64 {
 
 fn rt_cm_remove_at(x: i64, idx_v: i64) -> i64 {
     if vk(x) != V_FUN || vk(idx_v) != V_INT { return -1; }
-    let idx = vh[idx_v].off;
+    let idx = vint(idx_v);
     let nlen = vlen(x) / 2;
     if idx < 1 || idx > nlen { return -2; }
     let mark = tmp.len;
@@ -892,7 +928,7 @@ fn rt_cm_remove_at(x: i64, idx_v: i64) -> i64 {
 
 fn rt_cm_insert_at(x: i64, idx_v: i64, val: i64) -> i64 {
     if vk(x) != V_FUN || vk(idx_v) != V_INT { return -1; }
-    let idx = vh[idx_v].off;
+    let idx = vint(idx_v);
     let nlen = vlen(x) / 2;
     if idx < 1 || idx > nlen + 1 { return -2; }
     let mark = tmp.len;
@@ -944,9 +980,14 @@ fn rt_cm_bag_add(b: i64, e: i64) -> i64 {
     for i in 0..n {
         let k = velem(b, i * 2);
         let c = velem(b, i * 2 + 1);
-        if vk(c) != V_INT || vh[c].off < 1 { tmp.resize(mark); return -1; }
+        if vk(c) != V_INT || vint(c) < 1 { tmp.resize(mark); return -1; }
         tmp.push(k);
-        if k == e { tmp.push(mk_int(vh[c].off + 1)); found = true; } else { tmp.push(c); }
+        if k == e {
+            let nc, ok = rt_add(vint(c), 1, false);
+            if !ok { tmp.resize(mark); return -3; }
+            tmp.push(mk_int(nc));
+            found = true;
+        } else { tmp.push(c); }
     }
     if !found { tmp.push(e); tmp.push(mk_int(1)); }
     return mk_fun(mark);
@@ -959,11 +1000,11 @@ fn rt_cm_bag_remove(b: i64, e: i64, remove_all: bool) -> i64 {
     for i in 0..n {
         let k = velem(b, i * 2);
         let c = velem(b, i * 2 + 1);
-        if vk(c) != V_INT || vh[c].off < 1 { tmp.resize(mark); return -1; }
+        if vk(c) != V_INT || vint(c) < 1 { tmp.resize(mark); return -1; }
         if k == e {
-            if !remove_all && vh[c].off > 1 {
+            if !remove_all && vint(c) > 1 {
                 tmp.push(k);
-                tmp.push(mk_int(vh[c].off - 1));
+                tmp.push(mk_int(vint(c) - 1));
             }
         } else {
             tmp.push(k);
@@ -980,15 +1021,19 @@ fn rt_cm_sum_bag(b: i64) -> i64 {
     for i in 0..n {
         let k = velem(b, i * 2);
         let c = velem(b, i * 2 + 1);
-        if vk(k) != V_INT || vk(c) != V_INT || vh[c].off < 1 { return -1; }
-        acc += vh[k].off * vh[c].off;
+        if vk(k) != V_INT || vk(c) != V_INT || vint(c) < 1 { return -1; }
+        let prod, ok_m = rt_mul(vint(k), vint(c), false);
+        if !ok_m { return -3; }
+        let nacc, ok_a = rt_add(acc, prod, false);
+        if !ok_a { return -3; }
+        acc = nacc;
     }
     return mk_int(acc);
 }
 
 fn rt_cm_ksubsets(s: i64, kv: i64) -> i64 {
     if vk(s) != V_SET || vk(kv) != V_INT { return -1; }
-    let k = vh[kv].off;
+    let k = vint(kv);
     let n = vlen(s);
     if k < 0 || k > n { return mk_set(tmp.len); }
     if n > 24 { return -2; }
@@ -1068,7 +1113,7 @@ fn rt_cm_remove_val(s: i64, e: i64) -> i64 {
 fn rt_cm_replace_at(s: i64, idx_v: i64, val: i64) -> i64 {
     if vk(s) != V_FUN || vk(idx_v) != V_INT { return -1; }
     let n = vlen(s) / 2;
-    let idx = vh[idx_v].off;
+    let idx = vint(idx_v);
     if idx < 1 || idx > n { return -2; }
     let mark = tmp.len;
     for i in 0..n {
@@ -1141,7 +1186,7 @@ fn rt_is_a_bag(x: i64) -> i64 {
     if vk(x) != V_FUN { return v_false; }
     for j in 0..vlen(x) / 2 {
         let v = velem(x, 2 * j + 1);
-        if vk(v) != V_INT || vh[v].off <= 0 { return v_false; }
+        if vk(v) != V_INT || vint(v) <= 0 { return v_false; }
     }
     return v_true;
 }
@@ -1176,7 +1221,9 @@ fn rt_bag_card(x: i64) -> i64 {
     for j in 0..vlen(x) / 2 {
         let v = velem(x, 2 * j + 1);
         if vk(v) != V_INT { return -1; }
-        sum += vh[v].off;
+        let nsum, ok = rt_add(sum, vint(v), false);
+        if !ok { return -3; }
+        sum = nsum;
     }
     return mk_int(sum);
 }
@@ -1195,7 +1242,11 @@ fn rt_bag_op(a: i64, b: i64, is_add: bool) -> i64 {
             let va = velem(a, 2 * i + 1);
             let vb = velem(b, 2 * j + 1);
             if vk(va) != V_INT || vk(vb) != V_INT { tmp.resize(mark); return -1; }
-            let c = if is_add { vh[va].off + vh[vb].off } else { vh[va].off - vh[vb].off };
+            var c: i64 = 0;
+            var ok_c = false;
+            if is_add { c, ok_c = rt_add(vint(va), vint(vb), false); }
+            else { c, ok_c = rt_sub(vint(va), vint(vb), false); }
+            if !ok_c { tmp.resize(mark); return -3; }
             if c > 0 { tmp.push(ka); tmp.push(mk_int(c)); }
             i += 1; j += 1;
         } else if ka < kb {
@@ -1222,7 +1273,7 @@ fn rt_bag_sqsubseteq(a: i64, b: i64) -> i64 {
         if vk(va) != V_INT { return -1; }
         if vb < 0 { return v_false; }
         if vk(vb) != V_INT { return -1; }
-        if vh[va].off > vh[vb].off { return v_false; }
+        if vint(va) > vint(vb) { return v_false; }
     }
     return v_true;
 }
@@ -1238,10 +1289,16 @@ fn rt_bag_union(x: i64) -> i64 {
             let k0 = velem(b, 2 * i);
             let v0 = velem(b, 2 * i + 1);
             if vk(v0) != V_INT { return -1; }
-            let c0 = vh[v0].off;
+            let c0 = vint(v0);
             var found = false;
             for q in 0..ks.len {
-                if ks[q] == k0 { cs[q] += c0; found = true; break; }
+                if ks[q] == k0 {
+                    let nc, ok = rt_add(cs[q], c0, false);
+                    if !ok { return -3; }
+                    cs[q] = nc;
+                    found = true;
+                    break;
+                }
             }
             if !found { ks.push(k0); cs.push(c0); }
         }
@@ -1261,12 +1318,14 @@ fn rt_subbag(x: i64) -> i64 {
     var total: i64 = 1;
     for j in 0..nb {
         let v0 = velem(x, 2 * j + 1);
-        if vk(v0) != V_INT || vh[v0].off < 0 { return -1; }
-        let c0 = vh[v0].off;
+        if vk(v0) != V_INT || vint(v0) < 0 { return -1; }
+        let c0 = vint(v0);
+        if c0 >= 1000000 { return -2; }
         lim.push(c0);
         cnt.push(0);
-        total *= (c0 + 1);
-        if total > 1000000 { return -2; }
+        let mul = c0 + 1;
+        if total > 1000000 / mul { return -2; }
+        total *= mul;
     }
     var out: i64[>..] = [];
     loop {
@@ -1298,7 +1357,7 @@ fn print_alias_val(av: i64) {
             outb.clear();
             fmt(vf);
             if vk(kf) == V_STR {
-                print("/\\ ", sbytes[vh[kf].off..vh[kf].off + vh[kf].len], " = ", outb);
+                print("/\\ ", vstr(kf), " = ", outb);
             } else {
                 var kb: u8[>..] = [];
                 let om = outb.len;

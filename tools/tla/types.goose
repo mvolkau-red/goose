@@ -121,9 +121,11 @@ fn ty_unify_kind(cur_k: i64, new_k: i64) -> i64 {
     if new_k == TY_UNK { return cur_k; }
     if cur_k == TY_UNK { return new_k; }
     if cur_k == new_k { return cur_k; }
+    if cur_k == TY_UNION || new_k == TY_UNION { return TY_UNION; }
     if (cur_k == TY_INT && new_k == TY_REAL) || (cur_k == TY_REAL && new_k == TY_INT) { return TY_REAL; }
     if (cur_k == TY_REC && new_k == TY_FUN) || (cur_k == TY_FUN && new_k == TY_REC) { return TY_REC; }
-    return cur_k;
+    // Josh Vera #89 fix: widen conflicting kinds to TY_UNION instead of silently keeping cur_k!
+    return TY_UNION;
 }
 
 // Pass 1 helper: infer `(kind, elem_k, val_k)` of an AST expression node.
@@ -232,6 +234,40 @@ recursive fn ty_walk_constraints(n: i64, depth: i64) {
         if !defs[nd.a].is_rec { ty_walk_constraints(defs[nd.a].body, depth - 1); }
         return;
     }
+    if k == N_APPLY {
+        let d = defs[nd.a];
+        if !d.is_rec { ty_walk_constraints(d.body, depth - 1); }
+        // Josh Vera #82 fix: mark state vars passed as primed arguments to parameterized operators as widened!
+        for i in 0..nd.n {
+            let kn = kid(n, i);
+            var vi: i64 = -1;
+            if nodes[kn].k == N_VAR { vi = nodes[kn].a; }
+            else if nodes[kn].k == N_PRIME && nodes[nodes[kn].a].k == N_VAR { vi = nodes[nodes[kn].a].a; }
+            if vi >= 0 && vi < ty_vars.len {
+                if nodes[kn].k == N_PRIME || (i < d.np && param_is_primed(d.body, params[d.p0 + i], 16)) {
+                    ty_vars[vi].int_widened = true;
+                }
+            }
+        }
+        return;
+    }
+    if k == N_CASE {
+        for i in 0..nd.n {
+            let arm = nodes[kid(n, i)];
+            ty_walk_constraints(arm.b, depth - 1);
+        }
+        return;
+    }
+    if k == N_LET {
+        for i in 0..nd.n { ty_walk_constraints(nodes[kid(n, i)].b, depth - 1); }
+        ty_walk_constraints(nd.a, depth - 1);
+        return;
+    }
+    if k == N_EXCEPT {
+        ty_walk_constraints(nd.a, depth - 1);
+        for i in 0..nd.n { ty_walk_constraints(nodes[kid(n, i)].b, depth - 1); }
+        return;
+    }
     if k == N_AND || k == N_OR {
         for i in 0..nd.n { ty_walk_constraints(kid(n, i), depth - 1); }
         return;
@@ -260,11 +296,11 @@ recursive fn ty_walk_constraints(n: i64, depth: i64) {
                     ty_vars[vi].val_k = ty_unify_kind(ty_vars[vi].val_k, rv);
                 }
                 if nodes[rhs].k == N_NUM && vk(nodes[rhs].a) == V_INT {
-                    ty_record_int_lit(vi, vh[nodes[rhs].a].off);
+                    ty_record_int_lit(vi, vint(nodes[rhs].a));
                 } else if nodes[rhs].k == N_CONSTV && vk(nodes[rhs].a) == V_INT {
-                    ty_record_int_lit(vi, vh[nodes[rhs].a].off);
-                } else if rk == TY_INT {
-                    // Pass 2 Symbolic Domain Lattice widening: non-literal integer expr widens finite range to Int/Nat!
+                    ty_record_int_lit(vi, vint(nodes[rhs].a));
+                } else if rk == TY_INT || nodes[rhs].k == N_EXCEPT || nodes[rhs].k == N_APPLY || nodes[rhs].k == N_CASE || nodes[rhs].k == N_LET {
+                    // Pass 2 Symbolic Domain Lattice widening: non-literal integer / compound expr widens finite range to Int/Nat!
                     ty_vars[vi].int_widened = true;
                 }
                 if nodes[rhs].k == N_REC {
@@ -354,10 +390,12 @@ recursive fn ty_kind_snowcat_name(k: i64, ek: i64, vk0: i64, out: u8[>..]&) {
         return;
     }
     if k == TY_REC { out.append("[_ : Int]"); return; }
+    if k == TY_UNION { out.append("Any"); return; }
     out.append("Int");
 }
 
 fn ty_kind_tla_domain(v: const InferredVarType&, out: u8[>..]&) {
+    if v.kind == TY_UNION { out.append("Any"); return; }
     if v.kind == TY_BOOL { out.append("BOOLEAN"); return; }
     if v.kind == TY_REAL { out.append("Real"); return; }
     if v.kind == TY_STR { out.append("STRING"); return; }
@@ -390,7 +428,7 @@ fn ty_kind_tla_domain(v: const InferredVarType&, out: u8[>..]&) {
         for f in ty_fields {
             if f.var_idx != v.var_idx { continue; }
             if cnt > 0 { out.append(", "); }
-            let fnm = if vk(f.fname) == V_STR { sbytes[vh[f.fname].off..vh[f.fname].off + vh[f.fname].len] } else { name_text(f.fname) };
+            let fnm = if vk(f.fname) == V_STR { vstr(f.fname) } else { name_text(f.fname) };
             out.append(fnm);
             out.append(": ");
             if f.kind == TY_BOOL { out.append("BOOLEAN"); }
@@ -457,6 +495,12 @@ fn infer_module_types() {
 fn emit_inferred_typeok(out: u8[>..]&) {
     out.append("TypeOK ==\n");
     for v in 0..ty_vars.len {
+        if ty_vars[v].kind == TY_UNION {
+            out.append("    /\\ TRUE \\* ");
+            out.append(name_text(var_names[v]));
+            out.append(" has mixed union type\n");
+            continue;
+        }
         out.append("    /\\ ");
         out.append(name_text(var_names[v]));
         out.append(" \\in ");

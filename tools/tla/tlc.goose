@@ -34,39 +34,13 @@ var tc_collect_mode = false;
 var tc_buf: i64[>..] = [];
 var tc_saved: i64[>..] = [];
 var tc_vis: i64[>..] = [];
+var tc_vis_h: u64[>..] = [];
 var tc_q: i64[>..] = [];
-
-recursive fn act_writes_mask(n: i64, depth: i64 = 16) -> VMask {
-    if n < 0 || depth <= 0 { return vm_zero(); }
-    let nd .= nodes[n];
-    let k = nd.k;
-    if k == N_EQ || k == N_IN {
-        let v = assign_target(nd.a);
-        if v >= 0 { var m = vm_zero(); vm_set(m, v); return m; }
-        return vm_zero();
-    }
-    if k == N_UNCHANGED { return read_mask(nd.a); }
-    if k == N_DEF { return if defs[nd.a].is_rec { vm_zero() } else { act_writes_mask(defs[nd.a].body, depth - 1) }; }
-    if k == N_EXISTS { return act_writes_mask(nd.a, depth - 1); }
-    if k == N_IF { return vm_or(act_writes_mask(nd.b, depth - 1), act_writes_mask(nd.c, depth - 1)); }
-    if k == N_AND || k == N_OR {
-        var m = vm_zero();
-        for i in 0..nd.n { m = vm_or(m, act_writes_mask(kid(n, i), depth - 1)); }
-        return m;
-    }
-    return vm_zero();
-}
-
-fn act_reads_primed_mask(n: i64) -> VMask {
-    let nd .= nodes[n];
-    let k = nd.k;
-    if k == N_EQ || k == N_IN {
-        let v = assign_target(nd.a);
-        if v >= 0 { return prime_mask(nd.b); }
-    }
-    if k == N_UNCHANGED { return vm_zero(); }
-    return prime_mask(n);
-}
+var tc_merged: i64[>..] = [];
+var tc_buck_gen: i64 = 0;
+var tc_buck_stamp: i64[8192] = [0; 8192];
+var tc_buck_head: i32[8192] = [-1; 8192];
+var tc_next_slot: i32[4096] = [-1; 4096];
 
 recursive fn enabled_hook(n: i64, env: i64) -> bool {
     let save_base = kbase;
@@ -102,7 +76,8 @@ recursive fn cont() {
     if vio_kind != 0 { return; }
     if kst.len == kbase {
         if tc_collect_mode {
-            for v in 0..nv { tc_buf.push(if nxt[v] >= 0 { nxt[v] } else { cur[v] }); }
+            // Preserve `-1` for unassigned vars (never silently freeze to `cur[v]` — fixes M10 partial actions & M11!).
+            for v in 0..nv { tc_buf.push(nxt[v]); }
             return;
         }
         if enabled_mode { enabled_hit = true; } else { emit(); }
@@ -118,56 +93,32 @@ recursive fn act(n: i64, env: i64) {
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_AND {
-        let cn = nd.n;
-        if cn > 1 && cn <= 32 {
-            var wm: VMask[32] = [vm_zero(); 32];
-            var rm: VMask[32] = [vm_zero(); 32];
-            var need_kahn = false;
-            var all_w = vm_zero();
-            var i = cn - 1;
-            while i >= 0 {
-                let ci = kid(n, i);
-                wm[i] = act_writes_mask(ci);
-                rm[i] = act_reads_primed_mask(ci);
-                if vm_any(vm_and(rm[i], all_w)) { need_kahn = true; }
-                all_w = vm_or(all_w, wm[i]);
-                i -= 1;
-            }
-            if need_kahn {
-                // M9: Kahn topological sort on primed-var dependencies; pure unprimed guards keep strict source order!
-                var pure_g: bool[32] = [false; 32];
-                for j in 0..cn { pure_g[j] = !vm_any(wm[j]) && !vm_any(rm[j]); }
-                var used: bool[32] = [false; 32];
-                var ord: i64[32] = [0; 32];
-                for step in 0..cn {
-                    var pick: i64 = -1;
-                    for j in 0..cn {
-                        if used[j] { continue; }
-                        var blocked = false;
-                        for p in 0..cn {
-                            if used[p] || p == j { continue; }
-                            if (p < j && pure_g[p]) || vm_any(vm_and(rm[j], wm[p])) {
-                                blocked = true;
-                                break;
-                            }
-                        }
-                        if !blocked { pick = j; break; }
-                    }
-                    if pick < 0 {
-                        for j in 0..cn { if !used[j] { pick = j; break; } }
-                    }
-                    used[pick] = true;
-                    ord[step] = pick;
-                }
-                let mark = kst.len;
+        let mark = kst.len;
+        var first_k: i64 = -1;
+        {
+            var flat_s: i64[32] = [0; 32];
+            var ord_s: i64[32] = [0; 32];
+            var cn: i64 = 0;
+            let kr = kahn_order_and_fast(n, flat_s[..], ord_s[..], cn);
+            if kr == 1 {
                 var oi = cn - 1;
-                while oi >= 1 { kst.push(Cont { n: kid(n, ord[oi]), env: env }); oi -= 1; }
-                act(kid(n, ord[0]), env);
-                kst.resize(mark);
-                return;
+                while oi >= 1 { kst.push(Cont { n: flat_s[ord_s[oi]], env: env }); oi -= 1; }
+                first_k = flat_s[ord_s[0]];
+            } else if kr < 0 {
+                var flat: i64[>..] = [];
+                var ord: i64[>..] = [];
+                if kahn_order_and(n, flat, ord) {
+                    var oi = ord.len - 1;
+                    while oi >= 1 { kst.push(Cont { n: flat[ord[oi]], env: env }); oi -= 1; }
+                    first_k = flat[ord[0]];
+                }
             }
         }
-        let mark = kst.len;
+        if first_k >= 0 {
+            act(first_k, env);
+            kst.resize(mark);
+            return;
+        }
         var i = nd.n - 1;
         while i >= 1 { kst.push(Cont { n: kid(n, i), env: env }); i -= 1; }
         act(kid(n, 0), env);
@@ -175,10 +126,19 @@ recursive fn act(n: i64, env: i64) {
         return;
     }
     if k == N_TC {
-        // M10: `A^+` (1-or-more steps of action A from cur). `[Next]_v^+` includes stuttering `cur -> cur`; `Next^+` does not!
+        // M10: `A^+` (1-or-more steps of action A from cur). Preserves unassigned vars (`-1`) for partial actions!
         if nv <= 0 {
             if enabled_hook(nd.a, env) { cont(); }
             return;
+        }
+        // Fast path for standalone `ENABLED(A^+)` ONLY when no outer conjuncts AND no `nxt[v]` already constrained!
+        if enabled_mode && kst.len == kbase {
+            var any_assigned = false;
+            for v in 0..nv { if nxt[v] >= 0 { any_assigned = true; break; } }
+            if !any_assigned {
+                act(nd.a, env);
+                return;
+            }
         }
         let save_base = kbase;
         let save_en = enabled_mode;
@@ -188,15 +148,25 @@ recursive fn act(n: i64, env: i64) {
         let save_buf = tc_buf.len;
         let sm = tc_saved.len;
         let vm = tc_vis.len;
+        let hm = tc_vis_h.len;
         let qm = tc_q.len;
         for v in 0..nv { tc_saved.push(cur[v]); }
         for v in 0..nv { tc_saved.push(nxt[v]); }
-        for v in 0..nv { tc_q.push(cur[v]); }
+        // Seed queue with "no vars assigned yet" (`-1` across all slots); `cur[v]` resolves `-1` to `tc_saved[sm + v]`.
+        for _ in 0..nv { tc_q.push(-1); }
         var qh = qm;
         var tc_cnt: i64 = 0;
         let max_tc_states: i64 = 4096;
-        while qh < tc_q.len {
-            for v in 0..nv { cur[v] = tc_q[qh + v]; nxt[v] = -1; }
+        var tc_aborted = false;
+        tc_buck_gen += 1;
+        var my_gen = tc_buck_gen;
+        while qh < tc_q.len && !tc_aborted {
+            let q_off = qh;
+            for v in 0..nv {
+                let qv = tc_q[q_off + v];
+                cur[v] = if qv >= 0 { qv } else { tc_saved[sm + v] };
+                nxt[v] = -1;
+            }
             qh += nv;
             cur_ver += 1;
             initmode = false;
@@ -207,22 +177,55 @@ recursive fn act(n: i64, env: i64) {
             let b0 = tc_buf.len;
             act(nd.a, env);
             let b1 = tc_buf.len;
+            if tc_buck_gen != my_gen {
+                // Nested `N_TC` ran inside `act`: rebuild O(1) bucket index from `tc_vis_h[hm..hm+tc_cnt]`.
+                tc_buck_gen += 1;
+                my_gen = tc_buck_gen;
+                for si in 0..tc_cnt {
+                    let bk = (tc_vis_h[hm + si] & 8191) as! i64;
+                    let prev_h: i32 = if tc_buck_stamp[bk] == my_gen { tc_buck_head[bk] } else { -1 };
+                    tc_next_slot[si] = prev_h;
+                    tc_buck_head[bk] = si as! i32;
+                    tc_buck_stamp[bk] = my_gen;
+                }
+            }
+            if tc_merged.len < nv { tc_merged.resize(nv, -1); }
             var bi = b0;
             while bi < b1 {
+                var h: u64 = 0x9e3779b97f4a7c15;
+                for v in 0..nv {
+                    let mv = if tc_buf[bi + v] >= 0 { tc_buf[bi + v] } else { tc_q[q_off + v] };
+                    tc_merged[v] = mv;
+                    h = hash_mix(h ^ ((mv + 2) as! u64));
+                }
+                let bk = (h & 8191) as! i64;
                 var seen = false;
-                var vi = vm;
-                while vi < tc_vis.len {
-                    var eq = true;
-                    for v in 0..nv { if tc_vis[vi + v] != tc_buf[bi + v] { eq = false; break; } }
-                    if eq { seen = true; break; }
-                    vi += nv;
+                var head: i64 = if tc_buck_stamp[bk] == my_gen { tc_buck_head[bk] } else { -1 };
+                while head >= 0 {
+                    if tc_vis_h[hm + head] == h {
+                        let vo = vm + head * nv;
+                        var eq = true;
+                        for v in 0..nv { if tc_vis[vo + v] != tc_merged[v] { eq = false; break; } }
+                        if eq { seen = true; break; }
+                    }
+                    head = tc_next_slot[head];
                 }
                 if !seen {
                     if tc_cnt >= max_tc_states {
-                        fail(nd.line, "A^+ transitive closure exceeded 4096-state cap (fail-closed)");
+                        let msg = "A^+ transitive closure exceeded 4096-state cap (fail-closed)";
+                        if output_format == 0 { print("error: ", msg); }
+                        emit_verdict_and_exit(false, "tla/tc/cap_exceeded", msg, 2);
+                        tc_aborted = true;
+                        break;
                     }
+                    let slot = tc_cnt;
                     tc_cnt += 1;
-                    for v in 0..nv { tc_vis.push(tc_buf[bi + v]); tc_q.push(tc_buf[bi + v]); }
+                    let prev_h: i32 = if tc_buck_stamp[bk] == my_gen { tc_buck_head[bk] } else { -1 };
+                    tc_next_slot[slot] = prev_h;
+                    tc_buck_head[bk] = slot as! i32;
+                    tc_buck_stamp[bk] = my_gen;
+                    tc_vis_h.push(h);
+                    for v in 0..nv { tc_vis.push(tc_merged[v]); tc_q.push(tc_merged[v]); }
                 }
                 bi += nv;
             }
@@ -239,18 +242,26 @@ recursive fn act(n: i64, env: i64) {
         initmode = save_init;
         var vi = vm;
         let vend = tc_vis.len;
-        while vi < vend {
+        while vi < vend && !tc_aborted {
             if enabled_mode && enabled_hit { break; }
             var compat = true;
-            for v in 0..nv { if tc_saved[sm + nv + v] >= 0 && tc_saved[sm + nv + v] != tc_vis[vi + v] { compat = false; break; } }
+            for v in 0..nv {
+                let sv = tc_saved[sm + nv + v];
+                let tv = tc_vis[vi + v];
+                if sv >= 0 && tv >= 0 && sv != tv { compat = false; break; }
+            }
             if compat {
-                for v in 0..nv { nxt[v] = tc_vis[vi + v]; }
+                for v in 0..nv {
+                    let tv = tc_vis[vi + v];
+                    nxt[v] = if tv >= 0 { tv } else { tc_saved[sm + nv + v] };
+                }
                 cont();
             }
             vi += nv;
         }
         for v in 0..nv { nxt[v] = tc_saved[sm + nv + v]; }
         tc_vis.resize(vm);
+        tc_vis_h.resize(hm);
         tc_saved.resize(sm);
         return;
     }
@@ -1086,15 +1097,22 @@ fn main() {
     } else if hunt_mode {
         search_hunt();
     } else {
-        // M11: suppress PASS verdict until orphan `ENABLED(<<A>>_v)` check finishes so `--format=json` emits ONE verdict!
-        let defer_mc_pass = live_check_mc && live_fair > 0;
-        if defer_mc_pass { suppress_pass_verdict = true; }
+        // M11 & `possibly_fair`: defer `live_check()` until exact `g_enab_true` (`ENABLED(<<A>>_v)` over ALL states,
+        // without freezing unconstrained vars and without escapable-orphan false positives!) is computed!
+        var has_fair_ctl = false;
+        for q in live_ctls { if q.kind == CTL_EF_FAIR { has_fair_ctl = true; break; } }
+        let defer_enab_true = (live_check_mc || has_fair_ctl) && (live_wf | live_sf) != 0;
+        if defer_enab_true { live_defer_check = true; }
         search(workers);
-        if defer_mc_pass {
-            suppress_pass_verdict = false;
+        if defer_enab_true {
+            live_defer_check = false;
+            live_build();
             let wf_sf = live_wf | live_sf;
+            g_enab_true.clear();
+            g_enab_true.resize(nstates, 0);
             var urow: u32[>..] = [];
             for s in 0..nstates {
+                var en_s = g_enab[s];
                 urow.clear();
                 unpack_into(s, 1, urow);
                 for v in 0..nv { cur[v] = urow[v]; nxt[v] = -1; }
@@ -1102,8 +1120,7 @@ fn main() {
                 initmode = false;
                 for fi in 0..lfs.len {
                     let bit = (1 as u64) << (fi as! u64);
-                    if (wf_sf & bit) == 0 || (g_enab[s] & bit) != 0 { continue; }
-                    // Check `ENABLED(<<A_fi>>_v)` (NOT bare `A_fi`!) so stuttering steps don't false-positive!
+                    if (wf_sf & bit) == 0 || (en_s & bit) != 0 { continue; }
                     let b0 = tc_buf.len;
                     let save_base = kbase; let save_tc = tc_collect_mode; let save_en = enabled_mode;
                     kbase = kst.len; tc_collect_mode = true; enabled_mode = false;
@@ -1115,26 +1132,46 @@ fn main() {
                     while nv > 0 && bi + nv <= tc_buf.len {
                         for v in 0..nv { nxt[v] = tc_buf[bi + v]; }
                         var vc = false;
-                        if lfs[fi].sub_u >= 0 {
-                            vc = !unchanged_holds(lfs[fi].sub_u, lfs[fi].env);
+                        let su = lfs[fi].sub_u;
+                        if su >= 0 {
+                            let um = umasks[ulist[su]];
+                            var all_sub_assigned = true;
+                            for v in 0..nv {
+                                if !vm_has(um, v) { continue; }
+                                if nxt[v] < 0 { vc = true; all_sub_assigned = false; break; }
+                                if nxt[v] != cur[v] { vc = true; break; }
+                            }
+                            if !vc && all_sub_assigned && ulist[su + 1] > 0 {
+                                // Only check variables actually referenced by non-var subscript expressions!
+                                var expr_vars = vm_zero();
+                                for ej in 0..ulist[su + 1] {
+                                    let ex = ulist[su + 2 + ej];
+                                    let en = if ex < 0 { -ex - 1 } else { ex };
+                                    expr_vars = vm_or(expr_vars, read_mask(en));
+                                }
+                                var any_unassigned = false;
+                                for v in 0..nv { if vm_has(expr_vars, v) && nxt[v] < 0 { any_unassigned = true; break; } }
+                                if any_unassigned { vc = true; }
+                                else { vc = !unchanged_holds(su, lfs[fi].env); }
+                            }
                         } else {
                             let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
-                            for v in 0..unv { if nxt[v] != cur[v] { vc = true; break; } }
+                            for v in 0..unv {
+                                if nxt[v] < 0 || nxt[v] != cur[v] { vc = true; break; }
+                            }
                         }
                         if vc { has_changed_step = true; break; }
                         bi += nv;
                     }
                     tc_buf.resize(b0);
-                    if has_changed_step {
-                        if output_format == 0 {
-                            print("Error: Fairness specification is not machine-closed (<<A_", fi, ">>_v enabled outside Next at state ", s, ").");
-                            print_state(s);
-                        }
-                        emit_verdict_and_exit(false, "tla/fairness/not_machine_closed", "Fairness action enabled outside Next (not machine-closed).", 12);
-                    }
+                    if has_changed_step { en_s |= bit; }
                 }
+                g_enab_true[s] = en_s;
             }
-            if output_format != 0 { emit_verdict_and_exit(true, "tla/ok", "Model checking completed. No error has been found.", 0); }
+            live_check();
+            if !(batch_capture_exit && batch_exit_code >= 0) {
+                finish_search_after_live(final_depth);
+            }
         }
     }
     if output_format == 0 {

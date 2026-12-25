@@ -53,10 +53,12 @@ var live_dst_is_idx = false;     // true under --exact: e_dst holds exact state 
 var g_off: i64[>..] = [];
 var g_dst: u32[>..] = [];
 var g_enab: u64[>..] = [];       // fairness bits of edges leaving a state, or-ed
+var g_enab_true: u64[>..] = [];  // M11/possibly_fair: true ENABLED(<<A>>_v) over ALL states (unconstrained-var safe)
+var live_defer_check: bool = false; // allows tlc.goose to populate g_enab_true before live_check() runs
 var rg_off: i64[>..] = [];
 var rg_dst: u32[>..] = [];
 
-// CTL queries (kinds match front.goose: 0=EF, 1=AF, 2=AGEF, 3=AG, 4=EG, 5=EU, 6=AU)
+// CTL queries (kinds match front.goose: 0=EF, 1=AF, 2=AGEF, 3=AG, 4=EG, 5=EU, 6=AU, 7=EF_fair/possibly_fair)
 struct LiveCtl { kind: i64, p_ap: i64, q_ap: i64, label_off: i64, label_len: i64 }
 var live_ctls: LiveCtl[>..] = [];
 var live_labels: u8[>..] = [];
@@ -130,6 +132,7 @@ fn ap_holds(s: i64, ap: i64) -> bool {
 fn live_build() {
     let n = s_fp.len;
     let m = e_src.len;
+    if g_off.len == n + 1 && g_dst.len == m && n > 0 { return; }
     g_off.clear();
     g_dst.clear();
     g_enab.clear();
@@ -539,6 +542,10 @@ fn live_check_ctl() {
     var qset: bool[>..] = [];
     var res: bool[>..] = [];
     var mid: bool[>..] = [];
+    var has_fair_ctl = false;
+    for q in live_ctls { if q.kind == 7 { has_fair_ctl = true; break; } }
+    var can_fair: bool[>..] = [];
+    if has_fair_ctl { live_compute_can_fair(can_fair); }
     for q in live_ctls {
         p.clear(); p.resize(n, false);
         for s in 0..n { p[s] = ap_holds(s, q.p_ap); }
@@ -552,7 +559,13 @@ fn live_check_ctl() {
         else if q.kind == 3 { ctl_eval_ag(p, res); }
         else if q.kind == 4 { ctl_eval_eg(p, res); }
         else if q.kind == 5 { ctl_eval_eu(p, qset, res); }
-        else { ctl_eval_au(p, qset, res); }
+        else if q.kind == 6 { ctl_eval_au(p, qset, res); }
+        else {
+            // `possibly_fair` (`E_fair F P`): reachable state where `P` holds AND can extend to a fair infinite run!
+            mid.clear(); mid.resize(n, false);
+            for s in 0..n { mid[s] = p[s] && can_fair[s]; }
+            ctl_eval_ef(mid, res);
+        }
         for s0 in 0..n_init {
             if !res[s0] {
                 let lbl = live_label(q.label_off, q.label_len);
@@ -961,7 +974,7 @@ fn live_check_ltl_one(ltl: LiveLtl) {
         var seen_acc: u64 = 0;
         var taken_m: u64 = 0;
         var any_en: u64 = 0;
-        var all_en: u64 = ~live_forbid;
+        var all_en: u64 = live_wf | live_sf;
         for u in mem {
             seen_acc |= b.acc_bits[p_buchi[u]];
             let ms = p_state[u];
@@ -980,7 +993,8 @@ fn live_check_ltl_one(ltl: LiveLtl) {
             for i in 0..live_fair {
                 if !ok || refined { break; }
                 let bit = (1 as u64) << (i as! u64);
-                if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
+                // P0 fix (52A-1): ONLY enforce WF/SF fairness bits! Never treat `live_forbid` or `live_act_ev` (M7/M8) as SF!
+                if ((live_wf | live_sf) & bit) == 0 || (taken_m & bit) != 0 { continue; }
                 if (live_wf & bit) != 0 {
                     if (all_en & bit) != 0 { ok = false; }
                 } else if (any_en & bit) != 0 {
@@ -1240,20 +1254,23 @@ fn live_check_cond_props() {
     }
 }
 
-// M11: Abadi-Lamport Machine-Closed Fairness Linter!
-// Every reachable state must be able to extend to a fair infinite behavior (including stuttering self-loops when
-// WF/SF actions are disabled!). Uses full `Next` graph (`forbid_m = 0`) and full SF SCC refinement!
-fn live_check_machine_closed() {
-    if !live_check_mc || live_fair == 0 { return; }
+// Shared exact fair-extension set: `can_fair[s]` is true iff state `s` can extend to an infinite behavior
+// satisfying all WF/SF fairness AND `<>[]~B` (`live_forbid`) constraints (including stuttering self-loops when
+// no WF/SF action is enabled at `s`, using true `ENABLED(<<A>>_v)` `g_enab_true` when populated!).
+// Powers BOTH M11 (`live_check_machine_closed`) AND `possibly_fair` (`E_fair F P`)!
+fn live_compute_can_fair(can_fair: bool[>..]&) {
     let n = s_fp.len;
-    let wf_sf = live_wf | live_sf;
-    var can_fair: bool[>..] = [];
+    can_fair.clear();
     can_fair.resize(n, false);
+    let wf_sf = live_wf | live_sf;
+    let use_true = g_enab_true.len == n;
     for s in 0..n {
-        // Stuttering self-loop s -> s is a valid fair infinite suffix iff no WF/SF action is enabled at s!
-        if (g_enab[s] & wf_sf) == 0 { can_fair[s] = true; }
+        let en_s = if use_true { g_enab_true[s] } else { g_enab[s] };
+        // Stuttering self-loop s -> s never takes `live_forbid` `<<B>>_v` and satisfies WF/SF iff no WF/SF action is enabled!
+        if (en_s & wf_sf) == 0 { can_fair[s] = true; }
     }
-    // Iterative Tarjan + SF SCC refinement over full `Next` graph (`forbid_m = 0`)!
+    if wf_sf == 0 && live_forbid == 0 { return; }
+    // Iterative Tarjan + SF SCC refinement over the `~live_forbid` edge subgraph (since `<>[]~B` forbids `B` in the cycle!).
     comp_id.resize(n, -1);
     reg.resize(n, 0);
     t_idx.resize(n, 0);
@@ -1266,7 +1283,6 @@ fn live_check_machine_closed() {
     wl_nodes.clear();
     wl_off.clear();
     wl_off.push(0);
-    // Run Tarjan on region 0 ignoring `keep`/`live_forbid` (all reachable Next transitions).
     fn mc_tarjan(r: i64, seeds: i64[:]) {
         t_run += 1;
         var counter: i64 = 0;
@@ -1284,6 +1300,7 @@ fn live_check_machine_closed() {
                 let e = cs_edge[top];
                 if e < g_off[v + 1] {
                     cs_edge[top] = e + 1;
+                    if (e_bits[e] & live_forbid) != 0 { continue; }
                     let w = g_dst[e] as i64;
                     if reg[w] != r { continue; }
                     if t_stamp[w] != t_run {
@@ -1325,9 +1342,11 @@ fn live_check_machine_closed() {
         var any_e: u64 = 0;
         var all_e: u64 = wf_sf;
         for s in mem {
-            any_e |= g_enab[s];
-            all_e &= g_enab[s];
+            let en_s = if use_true { g_enab_true[s] } else { g_enab[s] };
+            any_e |= en_s;
+            all_e &= en_s;
             for ei in g_off[s]..g_off[s + 1] {
+                if (e_bits[ei] & live_forbid) != 0 { continue; }
                 if comp_id[g_dst[ei] as i64] == cid { has_edge = true; taken |= e_bits[ei]; }
             }
         }
@@ -1341,11 +1360,11 @@ fn live_check_machine_closed() {
                 if (live_wf & bit) != 0 {
                     if (all_e & bit) != 0 { ok_f = false; }
                 } else if (any_e & bit) != 0 {
-                    // SF SCC refinement: strip states where SF action `bi` is enabled and re-run Tarjan!
                     let r = next_region; next_region += 1;
                     var rest: i64[>..] = [];
                     for s in mem {
-                        if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
+                        let en_s = if use_true { g_enab_true[s] } else { g_enab[s] };
+                        if (en_s & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
                     }
                     mc_tarjan(r, rest[..]);
                     refined = true;
@@ -1367,6 +1386,15 @@ fn live_check_machine_closed() {
             if !can_fair[u] { can_fair[u] = true; rq.push(u); }
         }
     }
+}
+
+// M11: Abadi-Lamport Machine-Closed Fairness Linter!
+// Every reachable state must be able to extend to a fair infinite behavior (honoring `live_forbid` & true `g_enab_true`).
+fn live_check_machine_closed() {
+    if !live_check_mc || live_fair == 0 { return; }
+    let n = s_fp.len;
+    var can_fair: bool[>..] = [];
+    live_compute_can_fair(can_fair);
     for s in 0..n {
         if !can_fair[s] {
             if output_format == 0 {

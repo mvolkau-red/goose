@@ -1530,7 +1530,7 @@ fn apply_mutant_site_checked(m: MutantSite, exit_on_skip: bool = true) -> bool {
         for val in dom {
             if vk(val) == V_INT {
                 has_int = true;
-                let iv = vh[val].off;
+                let iv = vint(val);
                 if iv < min_i { min_i = iv; }
                 if iv > max_i { max_i = iv; }
             }
@@ -2176,7 +2176,7 @@ recursive fn sk_collect_str_lits(n: i64, buf: u8[>..]&, ps: i64[>..]&, pe: i64[>
     let nd = nodes[n];
     let k: i64 = nd.k;
     if k == N_CONSTV && vk(nd.a) == V_STR {
-        sk_push_u(buf, ps, pe, sbytes[vh[nd.a].off..vh[nd.a].off + vh[nd.a].len]);
+        sk_push_u(buf, ps, pe, vstr(nd.a));
         return;
     }
     if k == N_DEF { sk_collect_str_lits(defs[nd.a].body, buf, ps, pe, depth + 1); return; }

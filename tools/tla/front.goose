@@ -152,6 +152,7 @@ let CTL_AG = 3;
 let CTL_EG = 4;
 let CTL_EU = 5;
 let CTL_AU = 6;
+let CTL_EF_FAIR = 7;
 struct CtlSpec { kind: i64, p_name: i64, q_name: i64, p_def: i64, q_def: i64 }
 var ctl_specs: CtlSpec[>..] = [];
 
@@ -165,6 +166,8 @@ var deadline_specs: DeadlineSpec[>..] = [];
 let HIST_EVER = 0;
 let HIST_PREV = 1;
 let HIST_SINCE = 2;
+let HIST_HISTORICALLY = 3;
+let HIST_PREV_DISTINCT = 4;
 struct HistorySpec { kind: i64, ghost_name: i64, arg1_name: i64, arg2_name: i64, ghost_var: i64 }
 var history_specs: HistorySpec[>..] = [];
 
@@ -234,6 +237,7 @@ fn record_var_type(cs: i64, ce: i64, ln: i64) {
             else if kw == "EG" { CTL_EG }
             else if kw == "EU" { CTL_EU }
             else if kw == "AU" { CTL_AU }
+            else if kw == "possibly_fair" || kw == "EF_fair" { CTL_EF_FAIR }
             else { -1 };
         if kind < 0 { return; }
         let p0, p1 = read_word_span(k1, ce);
@@ -284,7 +288,12 @@ fn record_var_type(cs: i64, ce: i64, ln: i64) {
         if p < ce && src[p] == ':' { p += 1; }
         let k0, k1 = read_word_span(p, ce);
         let kw = src[k0..k1];
-        let kind: i64 = if kw == "ever" { HIST_EVER } else if kw == "prev" { HIST_PREV } else if kw == "since" { HIST_SINCE } else { -1 };
+        let kind: i64 = if kw == "ever" || kw == "once" { HIST_EVER }
+            else if kw == "prev" { HIST_PREV }
+            else if kw == "since" { HIST_SINCE }
+            else if kw == "historically" { HIST_HISTORICALLY }
+            else if kw == "prev_distinct" { HIST_PREV_DISTINCT }
+            else { -1 };
         if kind < 0 { return; }
         let g0, g1 = read_word_span(k1, ce);
         let a0, a1 = read_word_span(g1, ce);
@@ -1644,6 +1653,17 @@ recursive fn parse_primary() -> i64 {
         // shortcut: a model value of a cfg is the string of its name (TLC prints it without quotes), until one is wanted that prints
         if cfg_mode { return node(N_CONSTV, mk_mval(s), 0, ln); }
         let nm = name_id(t.a, t.b);
+        if (s == "WF_" || s == "SF_") && kind() == T_LA {
+            // `WF_<<x, y>>(A)` / `SF_<<x, y>>(A)` tuple-subscript fairness form!
+            let sub = parse_primary();
+            expect(T_LP, "(");
+            let mark = pstk.len;
+            parse_args();
+            let n = node_kids(N_TEMPORAL, sub, mark, ln);
+            nodes[n].b = nm as! i32;
+            nodes[n].c = 3;
+            return n;
+        }
         if toks[pos].k == T_BANG && toks[pos].a == t.b && toks[pos + 1].k == T_ID {
             // I!Op or I!Op(args)
             let op = toks[pos + 1];
@@ -2509,10 +2529,15 @@ recursive fn resolve(n: i64) {
             if sub_s.len == 0 { fail(nodes[n].line, str("missing fairness subscript in ", wn)); }
             let snm = name_id_str(sub_s);
             let sub_n = node(N_NAME, snm, 0, nodes[n].line);
-            resolve(sub_n);
+            resolve_fair_sub(sub_n);
             if nodes[sub_n].k == N_NAME { fail(nodes[n].line, str("unknown fairness subscript ", sub_s)); }
             nodes[n].a = sub_n as! i32;
         }
+        return;
+    }
+    if k == N_TEMPORAL && nodes[n].c == 3 {
+        for i in 0..nodes[n].n { resolve(kid(n, i)); }
+        if nodes[n].a >= 0 { resolve_fair_sub(nodes[n].a); }
         return;
     }
     if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
@@ -2575,6 +2600,28 @@ recursive fn resolve(n: i64) {
     if a_ref(n) { resolve(nodes[n].a); }
     if b_ref(k) { resolve(nodes[n].b); }
     if k == N_IF { resolve(nodes[n].c); }
+}
+
+// Josh Vera #85 fix: resolve fairness subscript (`WF_v`, `WF_<<x,y>>`) against state variables
+// (respecting `INSTANCE ... WITH` substitutions via `resolve_var`) and module defs BEFORE quantifier `scope`,
+// so `\A v \in S : WF_v(Act(v))` never shadows state var `v`!
+recursive fn resolve_fair_sub(sub_n: i64) {
+    let k = nodes[sub_n].k;
+    if k == N_TUPLE {
+        for i in 0..nodes[sub_n].n { resolve_fair_sub(kid(sub_n, i)); }
+        return;
+    }
+    if k == N_NAME {
+        let snm = nodes[sub_n].a;
+        if resolve_var(sub_n, snm) { return; }
+        let sd = def_in(cinst, snm);
+        if sd >= 0 && defs[sd].np == 0 {
+            nodes[sub_n].k = N_DEF;
+            nodes[sub_n].a = sd as! i32;
+            return;
+        }
+    }
+    resolve(sub_n);
 }
 
 // The shared instance of a constant module, after those of the constant modules it extends.
@@ -3424,6 +3471,25 @@ fn augment_ghosts() {
             let gn = node(N_EQ, gvp, vn, 0);
             ghost_next_nodes.push(gn);
             next_n = mk_and2(next_n, gn);
+        } else if h.kind == HIST_HISTORICALLY {
+            let pd = def_in(root_inst, h.arg1_name);
+            if pd < 0 || defs[pd].np != 0 { fail(0, str("@history historically: undefined or parameterized predicate ", name_text(h.arg1_name))); }
+            let pnode = node(N_DEF, pd, 0, 0);
+            let pp = node(N_PRIME, pnode, 0, 0);
+            init_n = mk_and2(init_n, node(N_EQ, gv, pnode, 0));
+            let gn = node(N_EQ, gvp, mk_and2(gv, pp), 0);
+            ghost_next_nodes.push(gn);
+            next_n = mk_and2(next_n, gn);
+        } else if h.kind == HIST_PREV_DISTINCT {
+            var sv: i64 = -1;
+            for v in 0..user_nv { if var_names[v] == h.arg1_name { sv = v; break; } }
+            if sv < 0 { fail(0, str("@history prev_distinct: undefined variable ", name_text(h.arg1_name))); }
+            let vn = node(N_VAR, sv, 0, 0);
+            let vp = node(N_PRIME, vn, 0, 0);
+            init_n = mk_and2(init_n, node(N_EQ, gv, vn, 0));
+            let gn = node(N_EQ, gvp, mk_if3(node(N_NEQ, vp, vn, 0), vn, gv), 0);
+            ghost_next_nodes.push(gn);
+            next_n = mk_and2(next_n, gn);
         } else {
             let pd = def_in(root_inst, h.arg1_name);
             let qd = def_in(root_inst, h.arg2_name);
@@ -3436,6 +3502,15 @@ fn augment_ghosts() {
             let gn = node(N_EQ, gvp, mk_or2(qp, mk_and2(pp, gv)), 0);
             ghost_next_nodes.push(gn);
             next_n = mk_and2(next_n, gn);
+        }
+    }
+    // Non-stuttering user-state change guard (`user_vars' # user_vars`) for stutter-invariant `@deadline`!
+    var user_changed: i64 = -1;
+    if deadline_specs.len > 0 && user_nv > 0 {
+        for v in 0..user_nv {
+            let vn = node(N_VAR, v, 0, 0);
+            let ch = node(N_NEQ, node(N_PRIME, vn, 0, 0), vn, 0);
+            user_changed = if user_changed < 0 { ch } else { mk_or2(user_changed, ch) };
         }
     }
     for i in 0..deadline_specs.len {
@@ -3460,7 +3535,8 @@ fn augment_ghosts() {
         let active_rhs = mk_if3(gp, n0, dec_rhs);
         let idle_rhs = mk_if3(mk_and2(tp, node(N_NOT, gp, 0, 0)), start_val, n0);
         let step_rhs = mk_if3(node(N_GT, gv, n0, 0), active_rhs, idle_rhs);
-        let next_eq = node(N_EQ, gvp, step_rhs, 0);
+        let final_rhs = if user_changed >= 0 { mk_if3(user_changed, step_rhs, gv) } else { step_rhs };
+        let next_eq = node(N_EQ, gvp, final_rhs, 0);
         ghost_next_nodes.push(next_eq);
         next_n = mk_and2(next_n, next_eq);
         let inv_body = node(N_LE, gv, nk, 0);
@@ -3528,6 +3604,49 @@ recursive fn is_pure_var_unchanged(n: i64, depth: i64) -> bool {
     return false;
 }
 
+// Returns true if bound parameter `pnm` appears under `N_PRIME` (or conservatively inside nested apply/enabled) in `n`.
+recursive fn param_is_primed(n: i64, pnm: i64, depth: i64) -> bool {
+    if n < 0 { return false; }
+    if depth <= 0 { return true; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_PRIME { return param_mentioned(nd.a, pnm, depth - 1); }
+    if k == N_ENABLED { return true; }
+    if k == N_DEF { return if defs[nd.a].is_rec { true } else { param_is_primed(defs[nd.a].body, pnm, depth - 1) }; }
+    if k == N_APPLY {
+        let d = defs[nd.a];
+        if d.is_rec { return true; }
+        for i in 0..nd.n {
+            let kn = kid(n, i);
+            if param_is_primed(kn, pnm, depth - 1) { return true; }
+            if param_mentioned(kn, pnm, depth - 1) && i < d.np && param_is_primed(d.body, params[d.p0 + i], depth - 1) { return true; }
+        }
+        return false;
+    }
+    if k != N_LAMBDA && k != N_LETDEF && !(k == N_BINDER && nd.c == 1) {
+        for i in 0..nd.n { if param_is_primed(kid(n, i), pnm, depth - 1) { return true; } }
+    }
+    if a_ref(n) && param_is_primed(nd.a, pnm, depth - 1) { return true; }
+    if b_ref(k) && param_is_primed(nd.b, pnm, depth - 1) { return true; }
+    if k == N_IF && param_is_primed(nd.c, pnm, depth - 1) { return true; }
+    return false;
+}
+
+recursive fn param_mentioned(n: i64, pnm: i64, depth: i64) -> bool {
+    if n < 0 { return false; }
+    if depth <= 0 { return true; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_BOUND && nd.a == pnm { return true; }
+    if k != N_LAMBDA && k != N_LETDEF && !(k == N_BINDER && nd.c == 1) {
+        for i in 0..nd.n { if param_mentioned(kid(n, i), pnm, depth - 1) { return true; } }
+    }
+    if a_ref(n) && param_mentioned(nd.a, pnm, depth - 1) { return true; }
+    if b_ref(k) && param_mentioned(nd.b, pnm, depth - 1) { return true; }
+    if k == N_IF && param_mentioned(nd.c, pnm, depth - 1) { return true; }
+    return false;
+}
+
 // Static read/write masks of an action, excluding pure `UNCHANGED vars` from both read and write sets.
 recursive fn act_rw_walk(n: i64, rmask: VMask&, wmask: VMask&, depth: i64) {
     if depth <= 0 || n < 0 { rmask = vm_all(nv); wmask = vm_all(nv); return; }
@@ -3568,12 +3687,19 @@ recursive fn act_rw_walk(n: i64, rmask: VMask&, wmask: VMask&, depth: i64) {
     }
     if k == N_DEF { act_rw_walk(defs[nd.a].body, rmask, wmask, depth - 1); return; }
     if k == N_APPLY {
+        let d = defs[nd.a];
         for i in 0..nd.n {
             let kn = kid(n, i);
-            rmask = vm_or(rmask, read_mask(kn));
+            let rm_arg = read_mask(kn);
+            rmask = vm_or(rmask, rm_arg);
             wmask = vm_or(wmask, prime_mask(kn));
+            // Josh Vera #83 fix: if parameter `i` is primed inside `d.body` (e.g. `Inc(v) == v' = v + 1` called as `Inc(x)`),
+            // any state variable read in argument `kn` is WRITTEN by this action!
+            if d.is_rec || (i < d.np && param_is_primed(d.body, params[d.p0 + i], 16)) {
+                wmask = vm_or(wmask, rm_arg);
+            }
         }
-        act_rw_walk(defs[nd.a].body, rmask, wmask, depth - 1);
+        act_rw_walk(d.body, rmask, wmask, depth - 1);
         return;
     }
     if k == N_AND || k == N_OR {
@@ -3675,6 +3801,8 @@ fn actions_init() {
         if touched > 1 { vis = vm_or(vis, cm); }
     }
     for d in constraints { vis = vm_or(vis, read_mask(defs[d].body)); }
+    for d in init_preds { vis = vm_or(vis, read_mask(defs[d].body)); }
+    if postcondition_def >= 0 { vis = vm_or(vis, read_mask(defs[postcondition_def].body)); }
     for d in action_constraints { vis = vm_or(vis, vm_or(read_mask(defs[d].body), prime_mask(defs[d].body))); }
     for d in props { vis = vm_or(vis, vm_or(read_mask(defs[d].body), prime_mask(defs[d].body))); }
     for d in tprops { vis = vm_or(vis, read_mask(defs[d].body)); }
@@ -3687,7 +3815,7 @@ fn actions_init() {
         if ps.targ_def >= 0 { vis = vm_or(vis, read_mask(defs[ps.targ_def].body)); }
     }
     if ghost_next_nodes.len > 0 || tprops.len > 0 || ctl_specs.len > 0 || prob_specs.len > 0
-        || ltl_text_specs.len > 0 || view_def >= 0 || symmetry_def >= 0 {
+        || ltl_text_specs.len > 0 || view_def >= 0 || symmetry_def >= 0 || postcondition_def >= 0 {
         vis = vm_all(nv);
     }
     for cid in 0..num_act_comps {
