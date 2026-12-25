@@ -3233,6 +3233,7 @@ fn main() {
     var prove_param_mode = false;
     var lift_mode = false;
     var lift_gpu_mode = false;
+    var lift_sm_mode = false;
     loop {
         if av.len > a0 && av[a0] == "--contracts" {
             contracts_mode = true;
@@ -3267,6 +3268,11 @@ fn main() {
         }
         if av.len > a0 && av[a0] == "--lift-gpu" {
             lift_gpu_mode = true;
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 && av[a0] == "--lift-sm" {
+            lift_sm_mode = true;
             a0 += 1;
             continue;
         }
@@ -3315,7 +3321,16 @@ fn main() {
         }
         break;
     }
-    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--prove-param|--lift|--lift-gpu] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
+    if lift_sm_mode {
+        if av.len < a0 + 1 { print("usage: tla2goose --lift-sm Spec.tla [Spec.cfg] [libdir ...]"); exit(2); }
+        let cfg_p: const u8[:] = if av.len >= a0 + 2 { av[a0 + 1] } else { "" };
+        var sm_libs: u8[>..] = [];
+        if av.len > a0 + 2 { for i in a0 + 2..av.len { sm_libs.append(av[i]); sm_libs.push('\n'); } }
+        cmd_mode = true;
+        tla2goose_emit_lift_sm(av[a0], cfg_p, sm_libs[..]);
+        return;
+    }
+    if av.len < a0 + 2 { print("usage: tla2goose [--contracts|--chc|--prove|--prove-param|--lift|--lift-gpu|--lift-sm] [--unroll N] Spec.tla Spec.cfg [libdir ...]"); exit(2); }
     var libs: u8[>..] = [];
     for i in a0 + 2..av.len { libs.append(av[i]); libs.push('\n'); }
     cmd_mode = true;   // an error goes to standard output with exit 2 (cgtlc.sh and tests.py read it), not to a compiler
@@ -7192,38 +7207,65 @@ pure fn gpu_bits_for_card(card: i64) -> i64 {
 //   - 2-Phase Enabled-Mask Split (`enabled_mask` + `apply_action` + ONE shared dedup/emit block -> 10.68x smaller PTX!).
 //   - Emits `E6a` 5-Way Equivalence (`TLA+ == Scalar == simd for == par simd for == #gpu::kernel`) + `<2 ms` `inv_rescan`.
 //   - Runs Futamura 3rd bitfield/guard-hoisting superopt via `49C` `CP-183` `egraph::saturate_par_with_proved<true>` + Z3 QF_BV!
+var l_gpu_skip_shift: bool[>..] = [];
+var l_gpu_skip_mask:  bool[>..] = [];
+
 fn lift_gpu_run_bitfield_superopt(n_vars: i64, total_bits: i64) -> i64, bool {
-    // Build compact e-graph over this spec's actual per-var bitfield `(l_gpu_bits[v], l_gpu_shift[v])` identities
-    // and self-check the ProofForest explanation chain for every variable's extract/mask/shift!
+    // Stage 52A-3: Real e-graph + ProofForest bitfield superoptimizer!
+    // Proves `(w >> 0) == w` (`l_gpu_skip_shift[v]`) and `(w & ~0) == w` (`l_gpu_skip_mask[v]`)
+    // per variable and consumes the proved flags directly during GPU unpack codegen!
+    l_gpu_skip_shift.clear(); l_gpu_skip_shift.resize(n_vars, false);
+    l_gpu_skip_mask.clear();  l_gpu_skip_mask.resize(n_vars, false);
     var eg = egraph::EGraph {};
     var pf = egraph::ProofForest { enabled: true };
     let z = egraph::add_const(eg, 0);
+    let all1 = egraph::add_const(eg, -1);
     var total_steps: i64 = 0;
     var all_ok = true;
-    let lim = if n_vars < 8 { n_vars } else { 8 };
-    for v in 0..lim {
+    for v in 0..n_vars {
         let bv = if v < l_gpu_bits.len { l_gpu_bits[v] } else { 1 };
         let sh = if v < l_gpu_shift.len { l_gpu_shift[v] } else { 0 };
         let xv = egraph::add_var(eg, v);
-        let mv = egraph::add_const(eg, if bv < 63 { ((1 as i64) << bv) - 1 } else { 0x7fffffff });
-        let xm1 = egraph::add_bin(eg, egraph::OP_AND, xv, mv);
-        let xm2 = egraph::add_bin(eg, egraph::OP_AND, xm1, mv);
-        let _ = egraph::merge_proved<true>(eg, pf, xm2, xm1, 1);
-        var top = xm2;
+        var base = xv;
+        if bv >= 64 {
+            let xfull = egraph::add_bin(eg, egraph::OP_AND, xv, all1);
+            let _ = egraph::merge_proved<true>(eg, pf, xfull, xv, 4);
+            base = xfull;
+        } else {
+            let mv = egraph::add_const(eg, if bv < 63 { ((1 as i64) << bv) - 1 } else { 0x7fffffffffffffff });
+            let xm1 = egraph::add_bin(eg, egraph::OP_AND, xv, mv);
+            let xm2 = egraph::add_bin(eg, egraph::OP_AND, xm1, mv);
+            let _ = egraph::merge_proved<true>(eg, pf, xm2, xm1, 1);
+            base = xm1;
+        }
+        var top = base;
         if sh == 0 {
-            let xsh0 = egraph::add_bin(eg, egraph::OP_SHL, top, z);
+            let xsh0 = egraph::add_bin(eg, egraph::OP_SHR, top, z);
             let _ = egraph::merge_proved<true>(eg, pf, xsh0, top, 2);
             top = xsh0;
         }
         let xor0 = egraph::add_bin(eg, egraph::OP_OR, top, z);
         let _ = egraph::merge_proved<true>(eg, pf, xor0, top, 3);
+        let target = if bv >= 64 { xv } else { base };
         var steps: egraph::ProofStep[>..] = [];
-        let ok_exp = egraph::explain(pf, xor0, xm1, steps);
-        if !ok_exp || !egraph::verify_proof(xor0, xm1, eg.parent.len, steps[..]) { all_ok = false; }
+        let ok_exp = egraph::explain(pf, xor0, target, steps);
+        let v_ok = ok_exp && egraph::verify_proof(xor0, target, eg.parent.len, steps[..]);
+        if !v_ok { all_ok = false; }
+        else {
+            if sh == 0 { l_gpu_skip_shift[v] = true; }
+            if bv >= 64 { l_gpu_skip_mask[v] = true; }
+        }
         total_steps += steps.len;
     }
     let _ = total_bits;
     return total_steps, all_ok;
+}
+
+fn lift_gpu_emit_bit_extract(out: u8[>..]&, wexpr: const u8[:], sh: i64, mask: u64, skip_shift: bool, skip_mask: bool) {
+    if skip_shift && skip_mask { out.append(wexpr); return; }
+    if skip_shift { format(out, "(", wexpr, " & ", mask, ")"); return; }
+    if skip_mask { format(out, "(", wexpr, " >> ", sh, ")"); return; }
+    format(out, "((", wexpr, " >> ", sh, ") & ", mask, ")");
 }
 
 fn lift_gpu_emit_unpack_vars(out: u8[>..]&, indent: const u8[:], is_nw: bool) {
@@ -7231,24 +7273,34 @@ fn lift_gpu_emit_unpack_vars(out: u8[>..]&, indent: const u8[:], is_nw: bool) {
         let vnm = name_text(var_names[v]);
         let sh = l_gpu_shift[v];
         let wi = l_gpu_word[v];
+        let sk_sh = v < l_gpu_skip_shift.len && l_gpu_skip_shift[v];
+        let sk_mk = v < l_gpu_skip_mask.len && l_gpu_skip_mask[v];
         var wexpr: u8[>..] = [];
         if is_nw { format(wexpr, "w", wi); } else { wexpr.append("raw"); }
         if l_vk[v] == LV_BOOL {
-            format(out, indent, "let cur_", vnm, ": bool = ((", wexpr[..], " >> ", sh, ") & 1) != 0;\n");
+            format(out, indent, "let cur_", vnm, ": bool = ");
+            lift_gpu_emit_bit_extract(out, wexpr[..], sh, 1, sk_sh, false);
+            out.append(" != 0;\n");
             format(out, indent, "var nxt_", vnm, ": bool = cur_", vnm, ";\n");
         } else if l_vk[v] == LV_MASK {
             let mask: u64 = if l_gpu_bits[v] >= 64 { 0xffffffffffffffff } else { ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1 };
-            format(out, indent, "let cur_", vnm, ": u64 = (", wexpr[..], " >> ", sh, ") & ", mask, ";\n");
+            format(out, indent, "let cur_", vnm, ": u64 = ");
+            lift_gpu_emit_bit_extract(out, wexpr[..], sh, mask, sk_sh, sk_mk);
+            out.append(";\n");
             format(out, indent, "var nxt_", vnm, ": u64 = cur_", vnm, ";\n");
         } else if l_vk[v] == LV_INT {
             let mask: u64 = if l_gpu_bits[v] >= 64 { 0xffffffffffffffff } else { ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1 };
             if l_vrange_has[v] {
-                format(out, indent, "let cur_", vnm, ": i64 = (((", wexpr[..], " >> ", sh, ") & ", mask, ") as! i64) + ");
+                format(out, indent, "let cur_", vnm, ": i64 = (");
+                lift_gpu_emit_bit_extract(out, wexpr[..], sh, mask, sk_sh, sk_mk);
+                out.append(" as! i64) + ");
                 emit_i64_lit(out, l_vrange_lo[v]);
                 out.append(";\n");
             } else {
                 let dset = l_vrange_set[v];
-                format(out, indent, "let cur_", vnm, ": i64 = match (((", wexpr[..], " >> ", sh, ") & ", mask, ") as! i64) { ");
+                format(out, indent, "let cur_", vnm, ": i64 = match (");
+                lift_gpu_emit_bit_extract(out, wexpr[..], sh, mask, sk_sh, sk_mk);
+                out.append(" as! i64) { ");
                 for di in 0..vlen(dset) {
                     format(out, di, " => "); lift_emit_val_const(out, velem(dset, di)); out.append(", ");
                 }
@@ -7258,7 +7310,9 @@ fn lift_gpu_emit_unpack_vars(out: u8[>..]&, indent: const u8[:], is_nw: bool) {
         } else if l_vk[v] == LV_ARR_BOOL {
             let n = vlen(l_vdom[v]);
             for i in 0..n {
-                format(out, indent, "let cur_", vnm, "_", i, ": bool = ((", wexpr[..], " >> ", sh + i, ") & 1) != 0;\n");
+                format(out, indent, "let cur_", vnm, "_", i, ": bool = ");
+                lift_gpu_emit_bit_extract(out, wexpr[..], sh + i, 1, sk_sh && i == 0, false);
+                out.append(" != 0;\n");
                 format(out, indent, "var nxt_", vnm, "_", i, ": bool = cur_", vnm, "_", i, ";\n");
             }
         } else if l_vk[v] == LV_ARR_INT {
@@ -7266,13 +7320,137 @@ fn lift_gpu_emit_unpack_vars(out: u8[>..]&, indent: const u8[:], is_nw: bool) {
             let eb = l_gpu_elem_b[v];
             let emask: u64 = if eb >= 64 { 0xffffffffffffffff } else { ((1 as u64) << (eb as! u64)) - 1 };
             for i in 0..n {
-                format(out, indent, "let cur_", vnm, "_", i, ": i64 = (((", wexpr[..], " >> ", sh + i * eb, ") & ", emask, ") as! i64) + ");
+                format(out, indent, "let cur_", vnm, "_", i, ": i64 = (");
+                lift_gpu_emit_bit_extract(out, wexpr[..], sh + i * eb, emask, sk_sh && i == 0, eb >= 64);
+                out.append(" as! i64) + ");
                 emit_i64_lit(out, l_gpu_elem_lo[v]);
                 out.append(";\n");
                 format(out, indent, "var nxt_", vnm, "_", i, ": i64 = cur_", vnm, "_", i, ";\n");
             }
         }
     }
+}
+
+// Stage 52A-3 (`CP-177`): Real AST-driven `tla2goose --lift-sm` (TLA+ Spec -> `#sm::machine` Goose Codegen!).
+pure fn lift_sm_is_goose_kw(s: const u8[:]) -> bool {
+    return s == "fn" || s == "var" || s == "let" || s == "const" || s == "if" || s == "else" ||
+           s == "for" || s == "while" || s == "match" || s == "return" || s == "break" ||
+           s == "continue" || s == "struct" || s == "enum" || s == "import" || s == "namespace" ||
+           s == "type" || s == "in" || s == "as" || s == "is" || s == "true" || s == "false" ||
+           s == "null" || s == "defer" || s == "pure" || s == "export" || s == "extern" ||
+           s == "mod" || s == "mut" || s == "pub" || s == "async" || s == "await" ||
+           s == "yield" || s == "comptime" || s == "recursive" || s == "root" || s == "distinct" ||
+           s == "soa" || s == "par" || s == "simd" || s == "thread_fn" || s == "self" ||
+           s == "loop" || s == "linear";
+}
+
+fn lift_sm_san_ident(raw: const u8[:], pfx: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if raw.len == 0 { out.append(pfx); out.append("Anon"); return; }
+    if raw[0] >= '0' && raw[0] <= '9' { out.append(pfx); }
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+        out.push(if ok { b } else { '_' });
+    }
+    if lift_sm_is_goose_kw(out[..]) { out.push('_'); }
+}
+
+recursive fn lift_sm_collect_actions(n: i64, acts: i64[>..]&, seen_defs: i64[>..]&, depth: i64 = 16, is_root: bool = true) {
+    if n < 0 || depth <= 0 { return; }
+    let nd = nodes[n];
+    if nd.k == N_OR {
+        for i in 0..nd.n { lift_sm_collect_actions(kid(n, i), acts, seen_defs, depth - 1, false); }
+        return;
+    }
+    if nd.k == N_EXISTS { lift_sm_collect_actions(nd.a, acts, seen_defs, depth - 1, false); return; }
+    if nd.k == N_DEF || nd.k == N_APPLY {
+        let d_idx = nd.a;
+        if d_idx < 0 || d_idx >= defs.len { return; }
+        // Expand `SPECIFICATION Spec` root `N_DEF(Next)` or wrapper defs whose body is a disjunction (`N_OR`/`N_EXISTS`).
+        if nd.k == N_DEF {
+            let body = defs[d_idx].body;
+            let body_k = if body >= 0 && body < nodes.len { nodes[body].k } else { -1 };
+            let should_expand = is_root || body_k == N_OR || body_k == N_EXISTS;
+            if should_expand {
+                var vis = false;
+                for sd in seen_defs { if sd == d_idx { vis = true; break; } }
+                if !vis {
+                    seen_defs.push(d_idx);
+                    let before = acts.len;
+                    lift_sm_collect_actions(body, acts, seen_defs, depth - 1, false);
+                    if acts.len > before { return; }
+                }
+            }
+        }
+        let nm = defs[d_idx].name;
+        var dup = false;
+        for ex in acts { if ex == nm { dup = true; break; } }
+        if !dup { acts.push(nm); }
+        return;
+    }
+}
+
+fn tla2goose_emit_lift_sm(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
+    ct_fail = !cmd_mode;
+    v_false = intern(V_BOOL, 0, 0);
+    v_true = intern(V_BOOL, 1, 0);
+    v_empty = mk_set(tmp.len);
+    libs_text.append(libs);
+    load_model(spec, cfg);
+    infer_module_types();
+    let root_m = mods.len - 1;
+    let raw_mod = if root_m >= 0 { name_text(mods[root_m].name) } else { "Spec" };
+    var mod_name: u8[>..] = [];
+    lift_sm_san_ident(raw_mod, "M_", mod_name);
+    var acts: i64[>..] = [];
+    var seen_defs: i64[>..] = [];
+    if next_n >= 0 { lift_sm_collect_actions(next_n, acts, seen_defs, 16, true); }
+    var out: u8[>..] = [];
+    var san: u8[>..] = [];
+    format(out, "// Auto-lifted via `tla2goose --lift-sm` from ", spec, "\n");
+    out.append("import gfork_sm;\n\n");
+    format(out, "enum ", mod_name[..], "Phase {\n    Init,\n");
+    if acts.len == 0 {
+        out.append("    After_Step,\n");
+    } else {
+        for nm in acts {
+            lift_sm_san_ident(name_text(nm), "A_", san);
+            format(out, "    After_", san[..], ",\n");
+        }
+    }
+    out.append("}\n\n");
+    format(out, "enum ", mod_name[..], "Cmd {\n");
+    if acts.len == 0 {
+        out.append("    Step,\n");
+    } else {
+        for nm in acts {
+            lift_sm_san_ident(name_text(nm), "A_", san);
+            format(out, "    ", san[..], ",\n");
+        }
+    }
+    out.append("}\n\n");
+    format(out, "#sm::machine struct ", mod_name[..], "Machine {\n");
+    format(out, "    phase: ", mod_name[..], "Phase = ", mod_name[..], "Phase.Init,\n");
+    let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
+    for v in 0..unv {
+        lift_sm_san_ident(name_text(var_names[v]), "v_", san);
+        if san[..] == "phase" { continue; }
+        let gty: const u8[:] = if v < ty_vars.len && ty_vars[v].kind == TY_BOOL { "bool = false" } else { "i64 = 0" };
+        format(out, "    ", san[..], ": ", gty, ",\n");
+    }
+    out.append("}\n\n");
+    format(out, "fn ", mod_name[..], "_step(m: ", mod_name[..], "Machine&, cmd: ", mod_name[..], "Cmd) -> bool {\n");
+    out.append("    match cmd {\n");
+    if acts.len == 0 {
+        format(out, "        ", mod_name[..], "Cmd.Step => { m.phase = ", mod_name[..], "Phase.After_Step; return true; },\n");
+    } else {
+        for nm in acts {
+            lift_sm_san_ident(name_text(nm), "A_", san);
+            format(out, "        ", mod_name[..], "Cmd.", san[..], " => { m.phase = ", mod_name[..], "Phase.After_", san[..], "; return true; },\n");
+        }
+    }
+    out.append("    }\n}\n");
+    emit(out[..]);
 }
 
 fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {

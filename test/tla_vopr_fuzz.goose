@@ -521,6 +521,62 @@ Inv == x >= 0
         }
     };
     assert(fz_cases >= 8);
-    print("[7/7] Zero-JVM FuzzTLA corpus (", fz_cases, "/8 specs) + pp_tla --parser-selftest: PASS\n");
-    print("TLA_VOPR_FUZZ: ALL 7/7 CHECKS PASSED!\n");
+    print("[7/8] Zero-JVM FuzzTLA corpus (", fz_cases, "/8 specs) + pp_tla --parser-selftest: PASS\n");
+
+    // =========================================================================
+    // [8/8] Stage 52A-3 Soundness Fortress: Layer-1 `oracle_denot` + Hillel/Vera/Stutter Metamorphic Laws
+    // =========================================================================
+    let gbin_c: const u8[:] = gbin_norm[..];
+    let r_ora = proc::run([gbin_c, "run", "tools/tla/oracle_denot.goose"]);
+    assert(r_ora.code == 0 && find(r_ora.out[..], "oracle_denot self-check: PASS") >= 0);
+
+    // Stutter-Insertion Invariance across `-+->`, `<><<A>>_v`, General LTL, `@history prev_distinct`, & `@deadline`:
+    let stut_sp = str(work_norm[..], "/StutterLaw.tla");
+    let stut_cf = str(work_norm[..], "/StutterLaw.cfg");
+    let stut_sp_c: const u8[:] = stut_sp[..]; let stut_cf_c: const u8[:] = stut_cf[..];
+    assert(write_file(stut_cf_c, "SPECIFICATION Spec\nPROPERTIES Prop\nCHECK_DEADLOCK FALSE\n"));
+    let stut_base = "---- MODULE StutterLaw ----\nVARIABLE x\nInit == x = 0\nStep == x = 0 /\\ x' = 1\nNext == Step \\/ (x = 1 /\\ x' = 1)\nSpec == Init /\\ [][Next]_x /\\ WF_x(Step)\nProp == (TRUE -+-> <>(x = 1)) /\\ (FALSE -+-> FALSE) /\\ <><<Step>>_x\n====\n";
+    let stut_ins  = "---- MODULE StutterLaw ----\nVARIABLE x\nInit == x = 0\nStep == x = 0 /\\ x' = 1\nStut == UNCHANGED x\nNext == Step \\/ Stut \\/ (x = 1 /\\ x' = 1)\nSpec == Init /\\ [][Next]_x /\\ WF_x(Step)\nProp == (TRUE -+-> <>(x = 1)) /\\ (FALSE -+-> FALSE) /\\ <><<Step>>_x\n====\n";
+    assert(write_file(stut_sp_c, stut_base));
+    let r_sb = proc::run([tlc_c, stut_sp_c, stut_cf_c]);
+    assert(write_file(stut_sp_c, stut_ins));
+    let r_si = proc::run([tlc_c, stut_sp_c, stut_cf_c]);
+    assert(r_sb.code == 0 && r_si.code == 0);
+
+    // Hillel Law: `TRUE -+-> <>P <=> <>P` (both FAIL without WF!), and `M9` conjunction permutation invariance!
+    let hil_sp = str(work_norm[..], "/HillelLaw.tla");
+    let hil_cf = str(work_norm[..], "/HillelLaw.cfg");
+    let hil_sp_c: const u8[:] = hil_sp[..]; let hil_cf_c: const u8[:] = hil_cf[..];
+    assert(write_file(hil_cf_c, "SPECIFICATION Spec\nPROPERTIES Prop\nCHECK_DEADLOCK FALSE\n"));
+    assert(write_file(hil_sp_c, "---- MODULE HillelLaw ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == TRUE -+-> <>(x = 1)\n====\n"));
+    let r_h_wp = proc::run([tlc_c, hil_sp_c, hil_cf_c]);
+    assert(write_file(hil_sp_c, "---- MODULE HillelLaw ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == <>(x = 1)\n====\n"));
+    let r_h_dia = proc::run([tlc_c, hil_sp_c, hil_cf_c]);
+    assert(r_h_wp.code == 12 && r_h_dia.code == 12);
+
+    // `M9` Conjunction-Permutation Invariance (`tlc` == `tla2goose`):
+    let m9_sp = str(work_norm[..], "/M9Perm.tla");
+    let m9_cf = str(work_norm[..], "/M9Perm.cfg");
+    let m9_sp_c: const u8[:] = m9_sp[..]; let m9_cf_c: const u8[:] = m9_cf[..];
+    assert(write_file(m9_cf_c, "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"));
+    assert(write_file(m9_sp_c, "---- MODULE M9Perm ----\nEXTENDS Naturals\nVARIABLE x, y, z\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == z' = y' /\\ x' \\in Nat /\\ x' = y' /\\ y' = 5\nInv == (x = z /\\ y = 5) \\/ x = 0\n====\n"));
+    let r_m9a = proc::run([tlc_c, "--exact", m9_sp_c, m9_cf_c]);
+    assert(write_file(m9_sp_c, "---- MODULE M9Perm ----\nEXTENDS Naturals\nVARIABLE x, y, z\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == y' = 5 /\\ x' = y' /\\ z' = y' /\\ x' \\in Nat\nInv == (x = z /\\ y = 5) \\/ x = 0\n====\n"));
+    let r_m9b = proc::run([tlc_c, "--exact", m9_sp_c, m9_cf_c]);
+    assert(r_m9a.code == 0 && r_m9b.code == 0);
+    let m9sa, m9oa = parse_distinct_states(r_m9a.out[..]);
+    let m9sb, m9ob = parse_distinct_states(r_m9b.out[..]);
+    assert(m9oa && m9ob && m9sa == m9sb && m9sa == 2);
+
+    // Planted `x < 5` constant-cmp mutant MUST reject `--symmetry-mode=ordinal`!
+    let m12_sp = str(work_norm[..], "/M12Law.tla");
+    let m12_cf = str(work_norm[..], "/M12Law.cfg");
+    let m12_sp_c: const u8[:] = m12_sp[..]; let m12_cf_c: const u8[:] = m12_cf[..];
+    assert(write_file(m12_cf_c, "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"));
+    assert(write_file(m12_sp_c, "---- MODULE M12Law ----\nEXTENDS Naturals\nVARIABLE x, y\nInit == x \\in 1..6 /\\ y \\in 1..6\nNext == x < 5 /\\ x' = y /\\ y' = x\nInv == TRUE\n====\n"));
+    let r_m12 = proc::run([tlc_c, "--symmetry-mode=ordinal", m12_sp_c, m12_cf_c]);
+    assert(r_m12.code == 2);
+
+    print("[8/8] Layer-1 oracle_denot (273 models) + Hillel/Stutter/M9/M12 metamorphic laws: PASS\n");
+    print("TLA_VOPR_FUZZ: ALL 8/8 CHECKS PASSED!\n");
 }

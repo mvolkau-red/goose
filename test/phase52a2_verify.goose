@@ -21,12 +21,10 @@ fn main() {
     let dir = ".work/t52a2";
     let _ = make_dir(".work");
     let _ = make_dir(dir);
-    let tlc = if file_exists("/home/dadhi/goose_wsl_mod/tlc") { "/home/dadhi/goose_wsl_mod/tlc" }
-              else if file_exists("build_win/tlc.exe") { "build_win/tlc.exe" }
-              else { "build/tlc" };
-    let t2g = if file_exists("/home/dadhi/goose_wsl_mod/tla2goose") { "/home/dadhi/goose_wsl_mod/tla2goose" }
-              else if file_exists("build_win/tla2goose.exe") { "build_win/tla2goose.exe" }
-              else { "build/tla2goose" };
+    let tools = gfork_tla::discover_tools("");
+    assert(tools.tlc.len > 0 && tools.tla2goose.len > 0);
+    let tlc: const u8[:] = tools.tlc[..];
+    let t2g: const u8[:] = tools.tla2goose[..];
     var goose: u8[>..] = [];
     resolve_goose_bin(goose);
     var passed: i64 = 0;

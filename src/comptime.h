@@ -630,15 +630,15 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                         } else break;
                     }
                 };
-                auto emit_extra_edge = [&](FnSpec *dsp, Line cln) {
-                    if (!want_ce || !dsp || !dsp->sf) return;
-                    auto it = fn_index.find(dsp->sf);
-                    if (it == fn_index.end()) return;
-                    if (!extra_callees.insert(it->second).second) return;
+                auto emit_sf_edge = [&](SFunction *tsf, Line cln) {
+                    if (!want_ce || !tsf) return;
+                    auto it = fn_index.find(tsf);
+                    if (it == fn_index.end() || !extra_callees.insert(it->second).second) return;
                     out.I(DT_CALL_EDGE, fi); out.I(DT_CALL_EDGE, it->second);
                     out.S(DT_CALL_EDGE, file_of(cln)); out.I(DT_CALL_EDGE, cln.line);
                     out.I(DT_CALL_EDGE, 0);
                 };
+                auto emit_extra_edge = [&](FnSpec *dsp, Line cln) { if (dsp) emit_sf_edge(dsp->sf, cln); };
                 for (size_t ri = 0; ri < roots.size(); ri++) {
                     bool primary = (ri == 0);
                     if (!primary && !want_ce && !want_fa) break;
@@ -748,6 +748,8 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                             }
                         } else if (auto ib = Is<InlineBlock>(n)) {
                             emit_extra_edge(ib->spec, ib->line);
+                        } else if (auto id = Is<Ident>(n); id && id->fnref) {
+                            emit_sf_edge(id->fnref, id->line);
                         } else if (primary && want_bn) {
                             if (Is<While>(n) || Is<ForLoop>(n) || Is<LoopExpr>(n)) {
                                 out.I(DT_BODY_NODE, fi); out.I(DT_BODY_NODE, 2);

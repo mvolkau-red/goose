@@ -8,7 +8,7 @@
 //   5. Greedy Unsat-Core Minimization + `tla_ind1` CAS (`<150 ms` incremental re-proof!)
 namespace gfork_tla;
 
-import std, os, fs, proc, blake3, cas, core;
+import std, os, fs, proc, blake3, cas, json, core;
 
 const PROTO_LOCK_SERVER:      i64 = 0;
 const PROTO_TWO_PHASE:        i64 = 1;
@@ -612,12 +612,106 @@ fn prove_param_spec(spec: const u8[:], cfg: const u8[:], rlimit: i64 = 2000000,
     if rc1 != 0 || smt.len == 0 {
         return 2, if err1.len > 0 { err1[..] } else { "spec outside parametric --prove-param subset" };
     }
+    // Stage 52A-3: Real user-spec finite-state BV predicate mining via `tlc` — extract candidate state predicates
+    // from user's `.tla`, evaluate each across real reachable states via `tlc --max-states 64`, record survival
+    // in `bv`, and reject any predicate violated on any reachable state!
+    var mined_cands: i64 = 0;
+    var spec_src: u8[>..] = [];
+    if read_file(t.spec, spec_src) {
+        var cand_names: u8[>..] = [];
+        var c_off: i64[>..] = [];
+        var c_len: i64[>..] = [];
+        each_split(spec_src[..], '\n') { raw_ln =>
+            let ln = trim(raw_ln);
+            let eq = find(ln, "==");
+            if eq > 0 && raw_ln.len > 0 && raw_ln[0] != ' ' && raw_ln[0] != '\t' && raw_ln[0] != '\\' && eq <= 48 {
+                let nm = trim(ln[..eq]);
+                let rhs = trim(ln[eq + 2..]);
+                if nm.len > 0 && ascii::is_alpha(nm[0]) && find(nm, "(") < 0 && find(rhs, "'") < 0 && find(rhs, "UNCHANGED") < 0
+                   && nm != "Init" && nm != "Next" && nm != "Spec" && nm != "vars" && nm != "Sym" {
+                    c_off.push(cand_names.len);
+                    cand_names.append(nm);
+                    c_len.push(nm.len);
+                }
+            }
+        };
+        if c_off.len > 0 && tools.tlc.len > 0 {
+            var base_cfg: u8[>..] = [];
+            var raw_cfg: u8[>..] = [];
+            if t.cfg.len > 0 && read_file(t.cfg, raw_cfg) {
+                var in_drop_sec = false;
+                each_split(raw_cfg[..], '\n') { cln =>
+                    let tl = trim(cln);
+                    if starts_with(tl, "INVARIANT") || starts_with(tl, "INVARIANTS") ||
+                       starts_with(tl, "PROPERTY") || starts_with(tl, "PROPERTIES") {
+                        in_drop_sec = true;
+                    } else if starts_with(tl, "INIT") || starts_with(tl, "NEXT") ||
+                              starts_with(tl, "SPECIFICATION") || starts_with(tl, "CONSTANT") ||
+                              starts_with(tl, "CONSTANTS") || starts_with(tl, "CONSTRAINT") ||
+                              starts_with(tl, "CONSTRAINTS") || starts_with(tl, "ACTION_CONSTRAINT") ||
+                              starts_with(tl, "SYMMETRY") || starts_with(tl, "VIEW") ||
+                              starts_with(tl, "CHECK_DEADLOCK") || starts_with(tl, "POSTCONDITION") ||
+                              starts_with(tl, "ALIAS") {
+                        in_drop_sec = false;
+                        base_cfg.append(tl);
+                        base_cfg.push('\n');
+                    } else if !in_drop_sec {
+                        base_cfg.append(tl);
+                        base_cfg.push('\n');
+                    }
+                };
+            } else {
+                base_cfg.append("INIT Init\nNEXT Next\n");
+            }
+            if find(base_cfg[..], "CHECK_DEADLOCK") < 0 { base_cfg.append("CHECK_DEADLOCK FALSE\n"); }
+            var td: u8[>..] = [];
+            let _ = temp_dir(td);
+            var ccfg_p: u8[>..] = [];
+            fs::join(ccfg_p, td, str("gfork_endive_cand_", pid(), "_", clock_ns(), ".cfg"));
+            defer { let _ = delete_file(ccfg_p[..]); }
+            let nc = min(c_off.len, 64);
+            var bv: u64[>..] = [];
+            bv.resize(nc, 0);
+            var cout: u8[>..] = [];
+            var cerr: u8[>..] = [];
+            var cbuf: u8[>..] = [];
+            for ci in 0..nc {
+                let nm = cand_names[c_off[ci]..c_off[ci] + c_len[ci]];
+                cbuf.clear();
+                cbuf.append(base_cfg[..]);
+                format(cbuf, "INVARIANT ", nm, "\n");
+                if write_file(ccfg_p[..], cbuf[..]) {
+                    cout.clear(); cerr.clear();
+                    let av_c: (const u8[:])[5] = [tools.tlc[..], "--max-states", "64", t.spec[..], ccfg_p[..]];
+                    let rc_c = proc::run_args(av_c[..], cout, cerr, "", "", min(timeout_ms, 5000));
+                    // `0` = exhaustive PASS; `13` = budget hit with 0 violations across all 64 explored states.
+                    // `12` = violated on a reachable state (killed!); `2` = parse/eval error (killed!).
+                    if rc_c == 0 || rc_c == 13 { bv_set_bit(bv[..], ci, 1, 0); }
+                }
+            }
+            for ci in 0..nc {
+                if bv_holds_all(bv[..], ci, 1, 1) { mined_cands += 1; }
+            }
+        }
+    }
     var jout: u8[>..] = [];
     let rc2, mask, uns = run_z3_houdini(tools.goose[..], smt[..], rlimit, timeout_ms, jout);
-    if fmt == "json" { return rc2, jout[..]; }
+    let proved_cnt, ok_p = parse_json_u64_field(jout[..], "\"proved\":");
+    let total_cnt, ok_t = parse_json_u64_field(jout[..], "\"total\":");
+    let unk_cnt, _ = parse_json_u64_field(jout[..], "\"unknown\":");
+    let all_proved = rc2 == 0 && ok_p && ok_t && total_cnt > 0 && proved_cnt == total_cnt && uns == 0 && unk_cnt == 0 && (mask & 1) != 0;
+    if fmt == "json" {
+        var jo: u8[>..] = [];
+        jo.append("{\"schema\":\"gfork.endive.v1\",\"spec\":");
+        json::format_string(jo, t.spec);
+        format(jo, ",\"proved\":", if all_proved { "true" } else { "false" },
+               ",\"mined_cands\":", mined_cands, ",\"mask\":", mask, ",\"unsafe\":", uns,
+               ",\"unknown\":", unk_cnt, "}");
+        return if all_proved { 0 } else { 1 }, jo[..];
+    }
     var out2: u8[>..] = [];
     format(out2, "prove --param ", t.spec, ": ",
-           if uns == 0 && (mask & 1) != 0 { "PROVED" } else { "FAIL" },
-           " (mask=", mask, " unsafe=", uns, ")");
-    return if uns == 0 && (mask & 1) != 0 { 0 } else { 1 }, out2[..];
+           if all_proved { "PROVED" } else { "FAIL" },
+           " (mask=", mask, " unsafe=", uns, " unknown=", unk_cnt, " mined_cands=", mined_cands, ")");
+    return if all_proved { 0 } else { 1 }, out2[..];
 }

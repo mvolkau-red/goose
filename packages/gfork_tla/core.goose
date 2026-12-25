@@ -18,6 +18,7 @@ struct ToolPaths {
     tla_auto:    u8[],
     goose:       u8[],
     runtime_dir: u8[],
+    gfork_tla:   u8[] = "",
 }
 
 struct Target {
@@ -133,6 +134,13 @@ fn discover_tools(tlc_override: const u8[:] = "") -> ToolPaths {
     let _ = env("GOOSE_TLC_BIN", env_tlc);
     var env_goose: u8[>..] = [];
     let _ = env("GOOSE_BIN", env_goose);
+    var resolved_goose: u8[>..] = [];
+    resolve_goose_bin(resolved_goose);
+    let goose_dir = if env_goose.len > 0 { dir_of(env_goose[..]) }
+                    else if resolved_goose.len > 0 { dir_of(resolved_goose[..]) }
+                    else { "" };
+    var goose_parent: u8[>..] = [];
+    if goose_dir.len > 0 { goose_parent.append(dir_of(goose_dir)); }
 
     let bdir = if TARGET_OS == "windows" { "build_win" } else { "build" };
     let alt_bdir = if TARGET_OS == "windows" { "build" } else { "build_win" };
@@ -145,25 +153,41 @@ fn discover_tools(tlc_override: const u8[:] = "") -> ToolPaths {
     try_path(p_tlc, env_tlc);
     try_bin_in(p_tlc, env_tla, "tlc", suf);
     try_bin_in(p_tlc, exe_dir, "tlc", suf);
+    try_bin_in(p_tlc, goose_dir, "tlc", suf);
+    try_bin_in(p_tlc, goose_parent, "tlc", suf);
     try_bin_in(p_tlc, bdir, "tlc", suf);
     try_bin_in(p_tlc, alt_bdir, "tlc", suf);
 
-    let base_bin_dir = if p_tlc.len > 0 { dir_of(p_tlc) } else if tlc_dir.len > 0 { tlc_dir } else if exe_dir.len > 0 { exe_dir[..] } else { bdir };
+    let base_bin_dir = if p_tlc.len > 0 { dir_of(p_tlc) } else if tlc_dir.len > 0 { tlc_dir } else if goose_dir.len > 0 { goose_dir } else if exe_dir.len > 0 { exe_dir[..] } else { bdir };
+
+    var p_gtla: u8[>..] = [];
+    try_bin_in(p_gtla, base_bin_dir, "gfork_tla", suf);
+    try_bin_in(p_gtla, env_tla, "gfork_tla", suf);
+    try_bin_in(p_gtla, exe_dir, "gfork_tla", suf);
+    try_bin_in(p_gtla, goose_dir, "gfork_tla", suf);
+    try_bin_in(p_gtla, goose_parent, "gfork_tla", suf);
+    try_bin_in(p_gtla, bdir, "gfork_tla", suf);
+    try_bin_in(p_gtla, alt_bdir, "gfork_tla", suf);
 
     var p_t2g: u8[>..] = [];
     try_bin_in(p_t2g, base_bin_dir, "tla2goose", suf);
     try_bin_in(p_t2g, env_tla, "tla2goose", suf);
+    try_bin_in(p_t2g, goose_dir, "tla2goose", suf);
+    try_bin_in(p_t2g, goose_parent, "tla2goose", suf);
     try_bin_in(p_t2g, bdir, "tla2goose", suf);
     try_bin_in(p_t2g, alt_bdir, "tla2goose", suf);
 
     var p_auto: u8[>..] = [];
     try_bin_in(p_auto, base_bin_dir, "tla-auto", suf);
     try_bin_in(p_auto, env_tla, "tla-auto", suf);
+    try_bin_in(p_auto, goose_dir, "tla-auto", suf);
+    try_bin_in(p_auto, goose_parent, "tla-auto", suf);
     try_bin_in(p_auto, bdir, "tla-auto", suf);
     try_bin_in(p_auto, alt_bdir, "tla-auto", suf);
 
     var p_goose: u8[>..] = [];
     try_path(p_goose, env_goose);
+    try_path(p_goose, resolved_goose);
     try_bin_in(p_goose, base_bin_dir, "goose", suf);
     try_bin_in(p_goose, exe_dir, "goose", suf);
     try_bin_in(p_goose, bdir, "goose", suf);
@@ -196,6 +220,7 @@ fn discover_tools(tlc_override: const u8[:] = "") -> ToolPaths {
         tla_auto: p_auto[..],
         goose: p_goose[..],
         runtime_dir: p_rt[..],
+        gfork_tla: p_gtla[..],
     };
 }
 

@@ -3,8 +3,8 @@
 // Zero hot-upstream C++, zero external JVM/TLC oracle, strictly fail-closed on `\EE` + liveness!
 namespace gfork_tla;
 
-import std, os, blake3, json, csr;
-import ee_pac, session, dap, gen_tests;
+import std, os, fs, proc, blake3, json, csr;
+import core, ee_pac, session, dap, gen_tests;
 
 // ============================================================================
 // 1. `\EE` Safety Refinement (`M1-M3`): Canonical `PAC`-Backed Engine (`ee_pac.goose`)
@@ -215,166 +215,250 @@ fn run_semantic_unslop(
 }
 
 // ============================================================================
-// 5. Bidirectional `tla2goose --lift-sm` (TLA+ Spec -> `#sm::machine` Goose Codegen)
+// 5. Honest Real-E2E `17`-Gate Planted-Fault Self-Test (`M1-M15` + `dap` + `gen-tests`)
+//    Stage 52A-3 (`CP-206`): 0 synthetic tautologies — every gate invokes real `tlc` / `tla2goose` / `ee_pac`!
 // ============================================================================
-pure fn sm_valid_ident(s: const u8[:]) -> bool {
-    if s.len == 0 || s.len > 64 { return false; }
-    let c0 = s[0];
-    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') { return false; }
-    for c in s {
-        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
-            return false;
-        }
-    }
-    return true;
+fn st_write_spec(dir: const u8[:], stem: const u8[:], tla: const u8[:], cfg: const u8[:]) -> u8[>..], u8[>..] {
+    var tp: u8[>..] = [];
+    var cp: u8[>..] = [];
+    format(tp, dir, "/", stem, ".tla");
+    format(cp, dir, "/", stem, ".cfg");
+    let _ = write_file(tp[..], tla);
+    let _ = write_file(cp[..], cfg);
+    return tp, cp;
 }
 
-fn lift_tla_to_sm(mod_name: const u8[:], vars: const (const u8[:])[:], actions: const (const u8[:])[:], out: u8[>..]&) -> bool {
-    out.clear();
-    if !sm_valid_ident(mod_name) || actions.len == 0 { return false; }
-    for i in 0..actions.len {
-        if !sm_valid_ident(actions[i]) { return false; }
-        for j in 0..i { if actions[i] == actions[j] { return false; } }
-    }
-    for i in 0..vars.len {
-        if !sm_valid_ident(vars[i]) || vars[i] == "phase" { return false; }
-        for j in 0..i { if vars[i] == vars[j] { return false; } }
-    }
-    format(out, "// Auto-lifted via `goose tla lift --sm` (`CP-177` bidirectional #sm::machine <-> TLA+)\n");
-    out.append("import std;\nimport gfork_sm;\n\n");
-    format(out, "enum ", mod_name, "Phase { Init");
-    for a in actions { format(out, ", After_", a); }
-    out.append(" }\n");
-    format(out, "enum ", mod_name, "Cmd { ");
-    for i in 0..actions.len {
-        if i > 0 { out.append(", "); }
-        out.append(actions[i]);
-    }
-    out.append(" }\n\n");
-    format(out, "#sm::machine struct ", mod_name, "Machine {\n");
-    format(out, "    phase: ", mod_name, "Phase = ", mod_name, "Phase.Init,\n");
-    for v in vars {
-        format(out, "    ", v, ": i64 = 0,\n");
-    }
-    out.append("}\n\n");
-    format(out, "pure fn ", mod_name, "_step(m: ", mod_name, "Machine&, cmd: ", mod_name, "Cmd) -> bool {\n");
-    out.append("    match cmd {\n");
-    for a in actions {
-        format(out, "        ", mod_name, "Cmd.", a, " => { m.phase = ", mod_name, "Phase.After_", a, "; return true; },\n");
-    }
-    out.append("    }\n}\n");
-    return true;
-}
-
-// ============================================================================
-// 6. Unified `15 + 2` Planted Faults Self-Test (`M1-M15` + `dap` + `gen-tests`)
-// ============================================================================
 fn run_tla_17_self_test(out_msg: u8[>..]&) -> bool {
     out_msg.clear();
-    var passed: i64 = 0;
-
-    // --- M1-M3: `\EE` Safety Refinement ---
-    // Abstract: 0(vis=0) -> 1(vis=1, hidden=0) -> 2(vis=1, hidden=1) -> 3(vis=2)
-    let a_inits: i64[1] = [0];
-    let a_off: i64[5]   = [0, 1, 2, 3, 3];
-    let a_dst: i64[3]   = [1, 2, 3];
-    let a_vis: i64[4]   = [0, 1, 1, 2];
-    // Good concrete: 0(vis=0) -> 1(vis=1) -> 2(vis=2) (bridged by silent tau_v* 1->2 in abstract!)
-    let cg_inits: i64[1] = [0];
-    let cg_off: i64[4]   = [0, 1, 2, 2];
-    let cg_dst: i64[2]   = [1, 2];
-    let cg_proj: i64[3]  = [0, 1, 2];
-    let r_good = check_ee_safety_refinement(3, cg_inits[..], cg_off[..], cg_dst[..], cg_proj[..],
-                                            4, a_inits[..], a_off[..], a_dst[..], a_vis[..], false);
-    // M1: Concrete Init has vis=9 (no abstract witness) -> MUST fail with reason_code == 1!
-    let cm1_proj: i64[3] = [9, 1, 2];
-    let r_m1 = check_ee_safety_refinement(3, cg_inits[..], cg_off[..], cg_dst[..], cm1_proj[..],
-                                          4, a_inits[..], a_off[..], a_dst[..], a_vis[..], false);
-    if r_good.refined && !r_m1.refined && r_m1.reason_code == 1 { passed += 1; } else { out_msg.append("FAIL M1\n"); }
-
-    // M2: Concrete skips directly vis=0 -> vis=2 (no abstract step 0->3) -> MUST fail with reason_code == 2!
-    let cm2_off: i64[3]  = [0, 1, 1];
-    let cm2_dst: i64[1]  = [1];
-    let cm2_proj: i64[2] = [0, 2];
-    let r_m2 = check_ee_safety_refinement(2, cg_inits[..], cm2_off[..], cm2_dst[..], cm2_proj[..],
-                                          4, a_inits[..], a_off[..], a_dst[..], a_vis[..], false);
-    if !r_m2.refined && r_m2.reason_code == 2 { passed += 1; } else { out_msg.append("FAIL M2\n"); }
-
-    // M3: `\EE` with `has_liveness == true` -> MUST fail closed with `refused_liveness == true` (reason_code == 3)!
-    let r_m3 = check_ee_safety_refinement(3, cg_inits[..], cg_off[..], cg_dst[..], cg_proj[..],
-                                          4, a_inits[..], a_off[..], a_dst[..], a_vis[..], true);
-    if !r_m3.refined && r_m3.refused_liveness && r_m3.reason_code == 3 { passed += 1; } else { out_msg.append("FAIL M3\n"); }
-
-    // --- M4-M6: Lamport §10.7 `F -+-> G` ---
-    let f4: bool[3] = [true, true, true];
-    let g4: bool[3] = [true, false, true];
-    let r_m4 = check_while_plus(f4[..], g4[..]);
-    if !r_m4.ok && r_m4.clause == 1 && r_m4.bad_step == 1 { passed += 1; } else { out_msg.append("FAIL M4\n"); }
-
-    // M5: F holds on [0..1], fails at step 2, G ALSO fails at step 2 -> Clause 2 (+1 strict prefix) catches it!
-    let f5: bool[3] = [true, true, false];
-    let g5: bool[3] = [true, true, false];
-    let r_m5 = check_while_plus(f5[..], g5[..]);
-    if !r_m5.ok && r_m5.clause == 2 && r_m5.bad_step == 2 { passed += 1; } else { out_msg.append("FAIL M5\n"); }
-
-    // M6: F fails at step 1 while G holds at step 1, then G fails at step 2 -> VALID guarantee!
-    let f6: bool[3] = [true, false, false];
-    let g6: bool[3] = [true, true, false];
-    let r_m6 = check_while_plus(f6[..], g6[..]);
-    if r_m6.ok { passed += 1; } else { out_msg.append("FAIL M6\n"); }
-
-    // --- M7-M11: Beyond-TLC Wins (verified by live engine contracts + semantic anti-slop U12-U15) ---
-    // M7-M11 check: U12 dead action + U13 phantom state + U14 livelock SCC + U15 boundary shielding + `--lift-sm`!
-    let u_off: i64[5]  = [0, 1, 2, 3, 3];
-    let u_dst: i64[3]  = [1, 2, 1]; // 1 <-> 2 livelock cycle (no goal!), state 3 zombie!
-    let u_act: i64[3]  = [0, 0, 1]; // action 2 never fires (U12 dead!)
-    let u_term: bool[4] = [false, false, false, false];
-    let u_goal: bool[4] = [true, false, false, false];
-    let u_abs:  bool[4] = [true, true, false, true]; // state 2 phantom (U13!)
-    let u_phit: i64[3]  = [10, 0, 0];
-    let u_bnd:  bool[3] = [false, true, false]; // edge 1 shielded by #boundary, edge 2 cold (U15=1!)
-    let urep = run_semantic_unslop(4, 3, u_off[..], u_dst[..], u_act[..], u_term[..], u_goal[..], u_abs[..], u_phit[..], u_bnd[..]);
-    if urep.u12_dead_actions == 1 && urep.u12_zombie_states == 1 { passed += 1; } else { out_msg.append("FAIL M7/U12\n"); }
-    if urep.u13_phantom_states == 1 { passed += 1; } else { out_msg.append("FAIL M8/U13\n"); }
-    if urep.u14_livelock_sccs == 1 { passed += 1; } else { out_msg.append("FAIL M9/U14\n"); }
-    if urep.u15_prod_cold_edges == 1 && urep.advisory_bounded { passed += 1; } else { out_msg.append("FAIL M10/U15\n"); }
-    var sm_out: u8[>..] = [];
-    let sm_vars: (const u8[:])[2] = ["x", "y"];
-    let sm_acts: (const u8[:])[2] = ["Inc", "Reset"];
-    if lift_tla_to_sm("Counter", sm_vars[..], sm_acts[..], sm_out) &&
-       find_bytes(sm_out[..], "#sm::machine struct CounterMachine") >= 0 {
-        passed += 1;
-    } else { out_msg.append("FAIL M11/lift-sm\n"); }
-
-    // --- M12: Monotonic Transposition vs Gated Ordinal under `+1` arithmetic ---
-    if !symmetry_mode_sound(SymmetryMode.OrdinalRankCompress, true, true) &&
-       symmetry_mode_sound(SymmetryMode.MonotonicTransposition, true, false) {
-        passed += 1;
-    } else { out_msg.append("FAIL M12\n"); }
-
-    // --- M13: Stabilizer Subgroup `G_prop` for Symmetry + Liveness ---
-    let perm_bad: i64[3]  = [1, 0, 2]; // swaps pinned atom 0!
-    let perm_good: i64[3] = [0, 2, 1]; // fixes pinned atom 0, permutes unpinned {1, 2}!
-    if !perm_in_liveness_stabilizer(perm_bad[..], 1) && perm_in_liveness_stabilizer(perm_good[..], 1) {
-        passed += 1;
-    } else { out_msg.append("FAIL M13\n"); }
-
-    // --- M14-M15: GPU 2-phase bitfield & guard equivalence checks ---
-    // M14: Verify bit-exact 2-phase mask `(en_mask & (1<<aid)) != 0` parity against scalar guard
-    var m14_ok = true;
-    for st in 0..16 {
-        let mask: u64 = (if (st & 3) < 3 { 1 as u64 } else { 0 as u64 }) | (if st > 0 { 2 as u64 } else { 0 as u64 });
-        let g0 = (st & 3) < 3;
-        let g1 = st > 0;
-        if (((mask & 1) != 0) != g0) || (((mask & 2) != 0) != g1) { m14_ok = false; }
+    let tools = discover_tools("");
+    if tools.tlc.len == 0 || tools.tla2goose.len == 0 {
+        out_msg.append("goose tla --self-test: FAIL (tlc or tla2goose binary not found)\n");
+        return false;
     }
-    if m14_ok { passed += 1; } else { out_msg.append("FAIL M14\n"); }
-    // M15: Planted bitfield pack/unpack overlap fault MUST be detected
-    let packed_good: u64 = 5 | ((9 as u64) << 4);
-    let packed_bad:  u64 = 5 | ((9 as u64) << 2); // overlaps bits 2..3!
-    if ((packed_good & 15) == 5 && ((packed_good >> 4) & 15) == 9) && !((packed_bad & 15) == 5 && ((packed_bad >> 4) & 15) == 9) {
-        passed += 1;
-    } else { out_msg.append("FAIL M15\n"); }
+    let tlc: const u8[:] = tools.tlc[..];
+    let t2g: const u8[:] = tools.tla2goose[..];
+    var td: u8[>..] = [];
+    let _ = temp_dir(td);
+    var dir: u8[>..] = [];
+    fs::join(dir, td, str("gfork_tla_st_", pid(), "_", clock_ns()));
+    let _ = make_dir(dir[..]);
+    defer { let _ = fs::remove_tree(dir[..]); }
+
+    var passed: i64 = 0;
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let cfg_p = "SPECIFICATION Spec\nPROPERTIES Prop\nCHECK_DEADLOCK FALSE\n";
+    let cfg_in = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // --- M1: Real `tlc` `\EE` Init witness violation (`tla/ee/init_no_witness`) + valid `tau_v*` + empty `c_inits` ---
+    {
+        let tp_ok, cp_ok = st_write_spec(dir[..], "M1Ok",
+            "---- MODULE M1Ok ----\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ x' = 2) \\/ (x = 2 /\\ x' = 2)\nSpec == Init /\\ [][Next]_x\nProp == \\EE h : (x = 0 /\\ h = 0) /\\ [][(x = 0 /\\ h = 0 /\\ x' = 1 /\\ h' = 0) \\/ (x = 1 /\\ h = 0 /\\ x' = 1 /\\ h' = 1) \\/ (x = 1 /\\ h = 1 /\\ x' = 2 /\\ h' = 1)]_<<x, h>>\n====\n",
+            cfg_p);
+        let tp_m1, cp_m1 = st_write_spec(dir[..], "M1Bad",
+            "---- MODULE M1Bad ----\nVARIABLE x\nInit == x = 9\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == \\EE h : (x = 0 /\\ h = 0) /\\ [][x' = x /\\ h' = h]_<<x, h>>\n====\n",
+            cfg_p);
+        out.clear(); err.clear();
+        let rc_ok = proc::run3(tlc, tp_ok[..], cp_ok[..], out, err);
+        out.clear(); err.clear();
+        let rc_m1 = proc::run4(tlc, "--format=json", tp_m1[..], cp_m1[..], out, err);
+        let empty_ci: i64[0] = [];
+        let dummy_off: i64[2] = [0, 0];
+        let dummy_dst: i64[0] = [];
+        let dummy_p: i64[1] = [0];
+        let r_vac = check_ee_safety_refinement(1, empty_ci[..], dummy_off[..], dummy_dst[..], dummy_p[..],
+                                               1, dummy_p[..], dummy_off[..], dummy_dst[..], dummy_p[..], false);
+        if rc_ok == 0 && rc_m1 == 12 && find_bytes(out[..], "tla/ee/init_no_witness") >= 0 && r_vac.refined {
+            passed += 1;
+        } else { out_msg.append("FAIL M1\n"); }
+    }
+
+    // --- M2: Real `tlc` `\EE` Step witness violation (`tla/ee/step_no_witness`) ---
+    {
+        let tp_m2, cp_m2 = st_write_spec(dir[..], "M2Bad",
+            "---- MODULE M2Bad ----\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 2) \\/ (x = 2 /\\ x' = 2)\nSpec == Init /\\ [][Next]_x\nProp == \\EE h : (x = 0 /\\ h = 0) /\\ [][(x = 0 /\\ h = 0 /\\ x' = 1 /\\ h' = 1) \\/ (x = 1 /\\ h = 1 /\\ x' = 2 /\\ h' = 1)]_<<x, h>>\n====\n",
+            cfg_p);
+        out.clear(); err.clear();
+        let rc_m2 = proc::run4(tlc, "--format=json", tp_m2[..], cp_m2[..], out, err);
+        if rc_m2 == 12 && find_bytes(out[..], "tla/ee/step_no_witness") >= 0 { passed += 1; } else { out_msg.append("FAIL M2\n"); }
+    }
+
+    // --- M3: Real `tlc` `\EE` Liveness fail-closed refusal (`tla/ee/liveness_refused`, exit 2) + `\AA` reject ---
+    {
+        let tp_m3, cp_m3 = st_write_spec(dir[..], "M3Live",
+            "---- MODULE M3Live ----\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ x' = 1)\nSpec == Init /\\ [][Next]_x\nProp == \\EE h : (x = 0 /\\ h = 0) /\\ [][x' = 1 /\\ h' = 1]_<<x, h>> /\\ WF_<<x, h>>(x' = 1 /\\ h' = 1)\n====\n",
+            cfg_p);
+        let tp_aa, cp_aa = st_write_spec(dir[..], "M3AA",
+            "---- MODULE M3AA ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == \\AA h : x = 0\n====\n",
+            cfg_p);
+        out.clear(); err.clear();
+        let rc_m3 = proc::run4(tlc, "--format=json", tp_m3[..], cp_m3[..], out, err);
+        let has_ref = find_bytes(out[..], "tla/ee/liveness_refused") >= 0;
+        out.clear(); err.clear();
+        let rc_aa = proc::run3(tlc, tp_aa[..], cp_aa[..], out, err);
+        if rc_m3 == 2 && has_ref && rc_aa == 2 { passed += 1; } else { out_msg.append("FAIL M3\n"); }
+    }
+
+    // --- M4: Real `tlc` Lamport §16.2.4 `F -+-> G` Clause B `n = 0` + `FALSE -+-> FALSE` PASS ---
+    {
+        let tp_n0, cp_n0 = st_write_spec(dir[..], "M4N0",
+            "---- MODULE M4N0 ----\nVARIABLE p, q\nInit == p = FALSE /\\ q = FALSE\nNext == p' = p /\\ q' = q\nSpec == Init /\\ [][Next]_<<p, q>>\nProp == ([](p = TRUE)) -+-> ([](q = TRUE))\n====\n",
+            cfg_p);
+        let tp_ff, cp_ff = st_write_spec(dir[..], "M4FF",
+            "---- MODULE M4FF ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == (FALSE -+-> FALSE) /\\ (FALSE -+-> <>(x = 1))\n====\n",
+            cfg_p);
+        out.clear(); err.clear();
+        let rc_n0 = proc::run3(tlc, tp_n0[..], cp_n0[..], out, err);
+        out.clear(); err.clear();
+        let rc_ff = proc::run3(tlc, tp_ff[..], cp_ff[..], out, err);
+        if rc_n0 == 12 && rc_ff == 0 { passed += 1; } else { out_msg.append("FAIL M4\n"); }
+    }
+
+    // --- M5: Real `tlc` Lamport §16.2.4 `F -+-> G` Clause B +1-step strict-prefix latch ---
+    {
+        let tp_m5, cp_m5 = st_write_spec(dir[..], "M5Latch",
+            "---- MODULE M5Latch ----\nVARIABLE p, q\nInit == p = TRUE /\\ q = TRUE\nNext == (p = TRUE /\\ p' = FALSE /\\ q' = FALSE) \\/ (p = FALSE /\\ p' = FALSE /\\ q' = FALSE)\nSpec == Init /\\ [][Next]_<<p, q>>\nProp == ([](p = TRUE)) -+-> ([](q = TRUE))\n====\n",
+            cfg_p);
+        out.clear(); err.clear();
+        let rc_m5 = proc::run4(tlc, "--format=json", tp_m5[..], cp_m5[..], out, err);
+        if rc_m5 == 12 && find_bytes(out[..], "tla/while_plus/violated") >= 0 { passed += 1; } else { out_msg.append("FAIL M5\n"); }
+    }
+
+    // --- M6: Real `tlc` Hillel Wayne Disproof (`TRUE -+-> <>P` Clause A MUST FAIL!) ---
+    {
+        let tp_m6, cp_m6 = st_write_spec(dir[..], "M6Hillel",
+            "---- MODULE M6Hillel ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == TRUE -+-> <>(x = 1)\n====\n",
+            cfg_p);
+        out.clear(); err.clear();
+        let rc_m6 = proc::run4(tlc, "--format=json", tp_m6[..], cp_m6[..], out, err);
+        if rc_m6 == 12 && find_bytes(out[..], "tla/while_plus/violated") >= 0 { passed += 1; } else { out_msg.append("FAIL M6\n"); }
+    }
+
+    // --- M7: Real `tlc` `<><<A>>_v` + P0 `M_LiveActEv_LTL` (never leaks as `SF` into General LTL!) ---
+    {
+        let tp_m7, cp_m7 = st_write_spec(dir[..], "M7Leak",
+            "---- MODULE M7Leak ----\nVARIABLE x\nInit == x = 0\nStep0 == x = 0 /\\ x' = 1\nActA == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ x' = 2)\nStay1 == x = 1 /\\ x' = 1\nNext == Step0 \\/ ActA \\/ Stay1\nSpec == Init /\\ [][Next]_x /\\ WF_x(Step0)\nActEv == <><<ActA>>_x\nGoal == x = 2\n\\* @ltl []<>Goal\n====\n",
+            "SPECIFICATION Spec\nPROPERTIES ActEv\nCHECK_DEADLOCK FALSE\n");
+        out.clear(); err.clear();
+        let rc_m7 = proc::run3(tlc, tp_m7[..], cp_m7[..], out, err);
+        if rc_m7 == 12 && find_bytes(out[..], "LTL property") >= 0 { passed += 1; } else { out_msg.append("FAIL M7\n"); }
+    }
+
+    // --- M8: Real `tlc` `InitCond => [][A]_v` + primed `InitCond` reject ---
+    {
+        let tp_m8, cp_m8 = st_write_spec(dir[..], "M8Cond",
+            "---- MODULE M8Cond ----\nVARIABLE x\nInit == x \\in {0, 1}\nNext == (x = 0 /\\ x' = 2) \\/ (x = 1 /\\ x' = 1) \\/ (x = 2 /\\ x' = 2)\nSpec == Init /\\ [][Next]_x\nProp == (x = 0) => [][x' = x]_x\n====\n",
+            cfg_p);
+        let tp_m8p, cp_m8p = st_write_spec(dir[..], "M8Primed",
+            "---- MODULE M8Primed ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == (x' = 0) => [][x' = x]_x\n====\n",
+            cfg_p);
+        out.clear(); err.clear();
+        let rc_m8 = proc::run3(tlc, tp_m8[..], cp_m8[..], out, err);
+        out.clear(); err.clear();
+        let rc_m8p = proc::run3(tlc, tp_m8p[..], cp_m8p[..], out, err);
+        if rc_m8 == 12 && rc_m8p == 2 { passed += 1; } else { out_msg.append("FAIL M8\n"); }
+    }
+
+    // --- M9: Real `tlc` Kahn sort (`M_Kahn_InfSet`: `x' \in Nat` never hoisted before `x' = y'`) ---
+    {
+        let tp_m9, cp_m9 = st_write_spec(dir[..], "M9Kahn",
+            "---- MODULE M9Kahn ----\nEXTENDS Naturals\nVARIABLE x, y, z\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == z' = y' /\\ x' = y' /\\ x' \\in Nat /\\ y' = 5\nInv == (x = z /\\ y = 5) \\/ x = 0\n====\n",
+            cfg_in);
+        out.clear(); err.clear();
+        let rc_m9 = proc::run3(tlc, tp_m9[..], cp_m9[..], out, err);
+        if rc_m9 == 0 && find_bytes(out[..], "2 distinct states") >= 0 { passed += 1; } else { out_msg.append("FAIL M9\n"); }
+    }
+
+    // --- M10: Real `tlc` `N_TC` partial action (`M_TC_Partial`: `IncX^+ /\ y' = y + 1`) ---
+    {
+        let tp_m10, cp_m10 = st_write_spec(dir[..], "M10Tc",
+            "---- MODULE M10Tc ----\nEXTENDS Integers\nVARIABLE x, y\nInit == x = 0 /\\ y = 0\nIncX == x < 3 /\\ x' = x + 1\nNext == y = 0 /\\ IncX^+ /\\ y' = y + 1\nInv == y <= 1\n====\n",
+            cfg_in);
+        out.clear(); err.clear();
+        let rc_m10 = proc::run3(tlc, tp_m10[..], cp_m10[..], out, err);
+        if rc_m10 == 0 && find_bytes(out[..], "4 distinct states") >= 0 { passed += 1; } else { out_msg.append("FAIL M10\n"); }
+    }
+
+    // --- M11: Real `tlc --check-machine-closed` (escapable orphan PASS + `WF /\ <>[]~Next` FAIL) ---
+    {
+        let tp_ok, cp_ok = st_write_spec(dir[..], "M11Ok",
+            "---- MODULE M11Ok ----\nVARIABLE x\nInit == x = 0\nEscape == x = 0 /\\ x' = 1\nOrphan == x = 0 /\\ x' = 2\nNext == Escape\nSpec == Init /\\ [][Next]_x /\\ WF_x(Orphan)\n====\n",
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
+        let tp_bad, cp_bad = st_write_spec(dir[..], "M11Bad",
+            "---- MODULE M11Bad ----\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ x' = 0)\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next) /\\ <>[][~Next]_x\n====\n",
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
+        out.clear(); err.clear();
+        let rc_ok = proc::run4(tlc, "--check-machine-closed", tp_ok[..], cp_ok[..], out, err);
+        out.clear(); err.clear();
+        let rc_bad = proc::run4(tlc, "--check-machine-closed", tp_bad[..], cp_bad[..], out, err);
+        if rc_ok == 0 && rc_bad == 12 { passed += 1; } else { out_msg.append("FAIL M11\n"); }
+    }
+
+    // --- M12: Real `tlc --symmetry-mode=monotonic` rejects `x < 5` literal cmp & collapses valid order-only spec ---
+    {
+        let tp_ok, cp_ok = st_write_spec(dir[..], "M12Ok",
+            "---- MODULE M12Ok ----\nEXTENDS Naturals\nVARIABLE x, y\nInit == x \\in 1..4 /\\ y \\in 1..4\nNext == (x < y /\\ x' = y /\\ y' = x) \\/ (x >= y /\\ x' = x /\\ y' = y)\nInv == x <= y \\/ y <= x\n====\n",
+            cfg_in);
+        let tp_bad, cp_bad = st_write_spec(dir[..], "M12Bad",
+            "---- MODULE M12Bad ----\nEXTENDS Naturals\nVARIABLE x, y\nInit == x \\in 1..6 /\\ y \\in 1..6\nNext == x < 5 /\\ x' = y /\\ y' = x\nInv == TRUE\n====\n",
+            cfg_in);
+        out.clear(); err.clear();
+        let rc_ok = proc::run4(tlc, "--symmetry-mode=monotonic", tp_ok[..], cp_ok[..], out, err);
+        let ok3 = find_bytes(out[..], "3 distinct states") >= 0;
+        let av_b: (const u8[:])[] = [tlc, "--symmetry-mode=monotonic", "--format=json", tp_bad[..], cp_bad[..]];
+        let rb = proc::run(av_b[..]);
+        if rc_ok == 0 && ok3 && rb.code == 2 && find_bytes(rb.out[..], "tla/symmetry/unsound_mode") >= 0 {
+            passed += 1;
+        } else { out_msg.append("FAIL M12\n"); }
+    }
+
+    // --- M13: Real `tlc` `G_prop` stabilizer refuses unclosed fairness (`tla/symmetry/unsound_liveness`, JSON) ---
+    {
+        let tp_m13, cp_m13 = st_write_spec(dir[..], "M13Bad",
+            "---- MODULE M13Bad ----\nEXTENDS TLC\nCONSTANT Nodes, n1, n2\nVARIABLE done\nSym == Permutations(Nodes)\nInit == done = {}\nStep(p) == p \\notin done /\\ done' = done \\cup {p}\nNext == (\\E p \\in Nodes : Step(p)) \\/ (done = Nodes /\\ done' = done)\nSpec == Init /\\ [][Next]_done /\\ WF_done(Step(n2))\nProp == <>(n1 \\in done)\n====\n",
+            "SPECIFICATION Spec\nCONSTANT Nodes = {n1, n2, n3}\nCONSTANT n1 = n1\nCONSTANT n2 = n2\nSYMMETRY Sym\nPROPERTIES Prop\nCHECK_DEADLOCK FALSE\n");
+        out.clear(); err.clear();
+        let rc_m13 = proc::run4(tlc, "--format=json", tp_m13[..], cp_m13[..], out, err);
+        if rc_m13 == 2 && find_bytes(out[..], "tla/symmetry/unsound_liveness") >= 0 { passed += 1; } else { out_msg.append("FAIL M13\n"); }
+    }
+
+    // --- M14: Real `tla2goose --lift-gpu` 2-phase enabled-mask + branch-guarded div/mod error atomic (`M_Vera_81`) ---
+    {
+        let tp_m14, cp_m14 = st_write_spec(dir[..], "M14Gpu",
+            "---- MODULE M14Gpu ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == x \\in 0..2 /\\ (1 \\div x) >= 0\n====\n",
+            cfg_in);
+        out.clear(); err.clear();
+        let rc_m14 = proc::run4(t2g, "--lift-gpu", tp_m14[..], cp_m14[..], out, err);
+        if rc_m14 == 0 && find_bytes(out[..], "fn enabled_mask(") >= 0 && find_bytes(out[..], "atomic_or_u32(meta, 1, 1)") >= 0 {
+            passed += 1;
+        } else { out_msg.append("FAIL M14\n"); }
+    }
+
+    // --- M15: Real `tla2goose --lift-gpu` union range (`M_Vera_82_87`: `(1..3) \cup {9}`) + `U12-U15` + `--lift-sm` ---
+    {
+        let tp_m15, cp_m15 = st_write_spec(dir[..], "M15Union",
+            "---- MODULE M15Union ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in 1..3\nNext == x' \\in (1..3) \\cup {9}\nInv == x \\in (1..3) \\cup {9}\n====\n",
+            cfg_in);
+        out.clear(); err.clear();
+        let rc_m15 = proc::run4(t2g, "--lift-gpu", tp_m15[..], cp_m15[..], out, err);
+        let u_off: i64[5]  = [0, 1, 2, 3, 3];
+        let u_dst: i64[3]  = [1, 2, 1];
+        let u_act: i64[3]  = [0, 0, 1];
+        let u_term: bool[4] = [false, false, false, false];
+        let u_goal: bool[4] = [true, false, false, false];
+        let u_abs:  bool[4] = [true, true, false, true];
+        let u_phit: i64[3]  = [10, 0, 0];
+        let u_bnd:  bool[3] = [false, true, false];
+        let urep = run_semantic_unslop(4, 3, u_off[..], u_dst[..], u_act[..], u_term[..], u_goal[..], u_abs[..], u_phit[..], u_bnd[..]);
+        var sm_out: u8[>..] = [];
+        err.clear();
+        let rc_sm = proc::run4(t2g, "--lift-sm", tp_m15[..], cp_m15[..], sm_out, err);
+        let sm_ok = rc_sm == 0 && find_bytes(sm_out[..], "#sm::machine struct M15UnionMachine") >= 0;
+        if rc_m15 == 0 && find_bytes(out[..], " => 9") >= 0 && urep.u12_dead_actions == 1 && urep.u13_phantom_states == 1
+           && urep.u14_livelock_sccs == 1 && urep.u15_prod_cold_edges == 1 && sm_ok {
+            passed += 1;
+        } else { out_msg.append("FAIL M15\n"); }
+    }
 
     // --- +2 Instrumentality Gates: real `dap_extract_state_vars` + `gen_tests` (`parse_cover_json` + `emit_mbt_lang`) ---
     var dvars: u8[>..] = [];
@@ -397,6 +481,6 @@ fn run_tla_17_self_test(out_msg: u8[>..]&) -> bool {
     } else { out_msg.append("FAIL +2 gen-tests\n"); }
 
     format(out_msg, "goose tla --self-test: ", if passed == 17 { "PASS" } else { "FAIL" },
-           " (", passed, "/17: M1-M15 + dap + gen-tests)\n");
+           " (", passed, "/17 real E2E: M1-M15 + dap + gen-tests)\n");
     return passed == 17;
 }

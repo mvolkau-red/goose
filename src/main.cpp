@@ -2192,14 +2192,16 @@ static bool ResolveDefaultEntry(const char *verb_name, string &out) {
     return false;
 }
 
-static bool PrebuiltToolIsFresh(const string &bin, const string &pkg_dir) {
+static bool PrebuiltToolIsFresh(const string &bin, const vector<string> &src_dirs) {
     if (!FileExists(bin)) return false;
     std::error_code ec;
     auto bin_mt = filesystem::last_write_time(filesystem::path(bin), ec);
     if (ec) return false;
-    if (!pkg_dir.empty()) {
-        for (auto &ent : filesystem::directory_iterator(filesystem::path(pkg_dir), ec)) {
-            if (ec) break;
+    for (auto &dir : src_dirs) {
+        if (dir.empty()) continue;
+        std::error_code de;
+        for (auto &ent : filesystem::directory_iterator(filesystem::path(dir), de)) {
+            if (de) break;
             std::error_code e2;
             if (!ent.is_regular_file(e2) || e2 || ent.path().extension() != ".goose") continue;
             auto smt = ent.last_write_time(e2);
@@ -2209,6 +2211,28 @@ static bool PrebuiltToolIsFresh(const string &bin, const string &pkg_dir) {
     return true;
 }
 
+static bool DirExists(const string &p) {
+    std::error_code ec;
+    return filesystem::is_directory(filesystem::path(p), ec) && !ec;
+}
+
+static vector<string> TlaToolSrcDirs(const string &exedir, const string &extra_dir) {
+    vector<string> dirs;
+    if (!extra_dir.empty() && DirExists(extra_dir)) dirs.push_back(extra_dir);
+    for (auto &rel : { "tools/tla", "packages/gfork_pack" }) {
+        if (!exedir.empty()) {
+            string p1 = cat(exedir, rel);
+            string p2 = cat(exedir, "../", rel);
+            string p3 = cat(exedir, "../../", rel);
+            if (DirExists(p1)) dirs.push_back(p1);
+            else if (DirExists(p2)) dirs.push_back(p2);
+            else if (DirExists(p3)) dirs.push_back(p3);
+        }
+        if (DirExists(rel)) dirs.push_back(rel);
+    }
+    return dirs;
+}
+
 static int RunVerifyTlaTrace(const string &exe, const string &simtrace, const string &simtla) {
 #ifdef _WIN32
     const char *suf = ".exe";
@@ -2216,17 +2240,22 @@ static int RunVerifyTlaTrace(const string &exe, const string &simtrace, const st
     const char *suf = "";
 #endif
     auto exedir = DirOf(exe);
+    auto tlc_dirs = TlaToolSrcDirs(exedir, "");
     if (auto env_tlc = getenv("GOOSE_TLC_BIN"); env_tlc && *env_tlc && FileExists(env_tlc))
         return RunPassthrough({ env_tlc, "--trace", simtrace, simtla });
     if (!exedir.empty()) {
-        for (auto &bin : { cat(exedir, "tlc", suf), cat(exedir, "../tlc", suf) }) {
-            if (FileExists(bin)) return RunPassthrough({ bin, "--trace", simtrace, simtla });
+        for (auto &bin : { cat(exedir, "tlc", suf), cat(exedir, "../tlc", suf), cat(exedir, "../../tlc", suf) }) {
+            if (PrebuiltToolIsFresh(bin, tlc_dirs)) return RunPassthrough({ bin, "--trace", simtrace, simtla });
+        }
+        for (auto &bin : { cat(exedir, "gfork_tla", suf), cat(exedir, "../gfork_tla", suf), cat(exedir, "../../gfork_tla", suf) }) {
+            if (PrebuiltToolIsFresh(bin, tlc_dirs)) return RunPassthrough({ bin, "__worker", "--trace", simtrace, simtla });
         }
     }
     vector<string> tlc_srcs;
     if (!exedir.empty()) {
         tlc_srcs.push_back(cat(exedir, "tools/tla/tlc.goose"));
         tlc_srcs.push_back(cat(exedir, "../tools/tla/tlc.goose"));
+        tlc_srcs.push_back(cat(exedir, "../../tools/tla/tlc.goose"));
     }
     tlc_srcs.push_back("tools/tla/tlc.goose");
     for (auto &cand : tlc_srcs) {
@@ -2244,24 +2273,28 @@ static int RunTla(const string &exe, int argc, char **argv, int firstarg) {
 #endif
     auto exedir = DirOf(exe);
     if (!getenv("GOOSE_BIN") || !*getenv("GOOSE_BIN")) SetEnvVar("GOOSE_BIN", exe);
-    if ((!getenv("GOOSE_TLC_BIN") || !*getenv("GOOSE_TLC_BIN")) && !exedir.empty()) {
-        string tlc_sib = cat(exedir, "tlc", suf);
-        if (FileExists(tlc_sib)) SetEnvVar("GOOSE_TLC_BIN", tlc_sib);
-    }
     string cli;
     string pkg_dir;
     vector<string> cli_cands;
     if (!exedir.empty()) {
         cli_cands.push_back(cat(exedir, "packages/gfork_tla/cli.goose"));
         cli_cands.push_back(cat(exedir, "../packages/gfork_tla/cli.goose"));
+        cli_cands.push_back(cat(exedir, "../../packages/gfork_tla/cli.goose"));
     }
     cli_cands.push_back("packages/gfork_tla/cli.goose");
     for (auto &cand : cli_cands) {
         if (FileExists(cand)) { cli = cand; pkg_dir = DirOf(cand); break; }
     }
+    auto fresh_dirs = TlaToolSrcDirs(exedir, pkg_dir);
+    if ((!getenv("GOOSE_TLC_BIN") || !*getenv("GOOSE_TLC_BIN")) && !exedir.empty()) {
+        auto tlc_dirs = TlaToolSrcDirs(exedir, "");
+        for (auto &tlc_sib : { cat(exedir, "tlc", suf), cat(exedir, "../tlc", suf), cat(exedir, "../../tlc", suf) }) {
+            if (PrebuiltToolIsFresh(tlc_sib, tlc_dirs)) { SetEnvVar("GOOSE_TLC_BIN", tlc_sib); break; }
+        }
+    }
     if (!exedir.empty()) {
-        for (auto &bin : { cat(exedir, "gfork_tla", suf), cat(exedir, "../gfork_tla", suf) }) {
-            if (PrebuiltToolIsFresh(bin, pkg_dir)) {
+        for (auto &bin : { cat(exedir, "gfork_tla", suf), cat(exedir, "../gfork_tla", suf), cat(exedir, "../../gfork_tla", suf) }) {
+            if (PrebuiltToolIsFresh(bin, fresh_dirs)) {
                 vector<string> cmd = { bin };
                 for (int i = firstarg; i < argc; i++) cmd.push_back(argv[i]);
                 return RunPassthrough(cmd);

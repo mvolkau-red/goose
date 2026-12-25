@@ -2571,6 +2571,8 @@ fn search_hunt() {
     var max_depth: i64 = 0;
     var beam_pruned = false;
     var next_front: HuntNode[>..] = [];
+    var qd_visits: i64[64] = [0; 64];
+    var ville_e: f64 = 1.0;
     while frontier.len > 0 {
         hunt_sort_nodes(frontier[..]);
         var k_exp = frontier.len;
@@ -2579,6 +2581,7 @@ fn search_hunt() {
             beam_pruned = true;
         }
         next_front.clear();
+        var level_novel: i64 = 0;
         for fi in 0..k_exp {
             let nd = frontier[fi];
             let s_idx: i64 = nd.idx;
@@ -2599,6 +2602,7 @@ fn search_hunt() {
             drain(wout, 0, 9223372036854775807);
             wout.clear();
             let some_bonus: i64 = if sometimes_hit != before_some { 1000 } else { 0 };
+            if some_bonus > 0 { level_novel += 1; }
             for ns in before_n..nstates {
                 crow.clear();
                 unpack_into(ns, 1, crow);
@@ -2611,7 +2615,16 @@ fn search_hunt() {
                     val_sum += cv & 0xFFFF;
                     fp_v = (fp_v ^ (cv as! u64)) * 1099511628211;
                 }
-                let sc = some_bonus + n_depth * 16 + diff_slots * 8 + val_sum;
+                var sc = some_bonus + n_depth * 16 + diff_slots * 8 + val_sum;
+                if qd_hunt_mode {
+                    let cell = ((fp_v ^ ((diff_slots as! u64) << 3)) & 63) as! i64;
+                    let vis = qd_visits[cell];
+                    qd_visits[cell] = vis + 1;
+                    if vis == 0 { level_novel += 1; }
+                    // Max-Child PUCT + QD archive novelty bonus (favors unvisited behavioral cells!)
+                    let novelty: i64 = if vis == 0 { 256 } else { 64 / (1 + vis) };
+                    sc += novelty;
+                }
                 next_front.push(HuntNode {
                     score: sc, fp: fp_v, order: order_seq,
                     idx: ns as! u32, depth: n_depth as! u32,
@@ -2620,19 +2633,42 @@ fn search_hunt() {
             }
             if nstates >= eff_budget {
                 final_depth = max_depth;
-                let msg = str("Hunt mode budget exceeded (INCONCLUSIVE): ", nstates, " >= ", eff_budget);
+                let msg = str(if qd_hunt_mode { "QD-Hunt" } else { "Hunt mode" }, " budget exceeded (INCONCLUSIVE): ", nstates, " >= ", eff_budget);
                 if output_format == 0 { print(msg); }
-                emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
+                emit_verdict_and_exit(false, if qd_hunt_mode { "tla/qd_hunt/exhausted" } else { "tla/budget/exceeded" }, msg, 13);
+                return;
+            }
+        }
+        if qd_hunt_mode {
+            if level_novel > 0 {
+                ville_e = max(1.0, ville_e * 0.5);
+            } else {
+                ville_e *= 1.25;
+                if ville_e >= 20.0 {
+                    final_depth = max_depth;
+                    let msg = str("QD-Hunt Ville frustration stopped (INCONCLUSIVE): e=", ville_e, ", explored=", nstates, " states");
+                    if output_format == 0 { print(msg); }
+                    emit_verdict_and_exit(false, "tla/qd_hunt/frustration_stopped", msg, 13);
+                    return;
+                }
             }
         }
         frontier.clear();
         for x in next_front { frontier.push(x); }
     }
     final_depth = max_depth;
+    if qd_hunt_mode {
+        // Strictly fail-closed (`exit 13`): bounded QD-Hunt NEVER claims an exhaustive safety proof!
+        let msg = str("QD-Hunt exhausted frontier without finding a bug (INCONCLUSIVE): explored=", nstates, " states");
+        if output_format == 0 { print(msg); }
+        emit_verdict_and_exit(false, "tla/qd_hunt/exhausted", msg, 13);
+        return;
+    }
     if beam_pruned {
         let msg = str("Hunt mode beam pruned (INCONCLUSIVE): beam=", beam, ", explored=", nstates, " states");
         if output_format == 0 { print(msg); }
         emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
+        return;
     }
     if rec_graph && !live_defer_check { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
     check_post_search();

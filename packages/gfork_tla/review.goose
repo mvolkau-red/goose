@@ -20,6 +20,7 @@ import blake3;
 import csr;
 import core;
 import audit;
+import gfork_pack.tar_util;
 
 root struct ReviewOpts {
     base_ref:      u8[>..]   = "",
@@ -1112,9 +1113,8 @@ fn run_finalize(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
             var patch_ok = false;
             var patch_err: u8[>..] = [];
             if arc_rc == 0 && file_exists(tar_p) {
-                var tout: u8[>..] = [];
-                var terr: u8[>..] = [];
-                if proc::run_args(["tar", "-xf", tar_p, "-C", scratch], tout, terr, "", "", 15000) == 0 {
+                var tar_raw: u8[>..] = [];
+                if read_file(tar_p[..], tar_raw) && tar_util::tar_extract_to_dir(tar_raw[..], scratch[..]) {
                     let _ = delete_file(tar_p);
                     var aout: u8[>..] = [];
                     var aerr: u8[>..] = [];

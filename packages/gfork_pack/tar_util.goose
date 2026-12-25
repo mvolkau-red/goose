@@ -3,7 +3,7 @@
 // Eliminates shelling out to external `tar -xf` across `gfork_tla`, `upgrade_check`, & `evidence_bundle`.
 namespace tar_util;
 
-import std, binary, csr;
+import std, binary, csr, fs;
 
 const TAR_BLOCK: i64 = 512;
 
@@ -300,4 +300,25 @@ fn tar_append_file(out: u8[>..]&, name: const u8[:], data: const u8[:]) -> bool 
 
 fn tar_finish(out: u8[>..]&) {
     out.resize(out.len + TAR_BLOCK * 2, 0);
+}
+
+// Fail-closed in-process POSIX tar extraction into `dst_dir` (handles `ustar`, `prefix`, PAX `'x'`/`'g'`, GNU `'L'`,
+// rejects tar-slip paths, malformed checksums, and partial writes). Eliminates spawning external `tar -xf`.
+fn tar_extract_to_dir(tar_raw: const u8[:], dst_dir: const u8[:]) -> bool {
+    var ents: TarEntry[>..] = [];
+    var enames = csr::CsrBytes {};
+    if !tar_list_entries_ext(tar_raw, ents, enames) { return false; }
+    for ei in 0..ents.len {
+        let ent = ents[ei];
+        let nm = csr::csr_get(enames, ei);
+        if nm.len == 0 || ent.typeflag == '5' { continue; }
+        if ent.typeflag != 0 && ent.typeflag != '0' { continue; }
+        var dst_p: u8[>..] = [];
+        fs::join(dst_p, dst_dir, nm);
+        var p_len: i64 = dst_p.len;
+        while p_len > 0 && dst_p[p_len - 1] != '/' && dst_p[p_len - 1] != '\\' { p_len -= 1; }
+        if p_len > 1 { let _ = fs::make_dirs(dst_p[..p_len - 1]); }
+        if !write_file(dst_p[..], tar_raw[ent.data_off..ent.data_off + ent.data_len]) { return false; }
+    }
+    return true;
 }
