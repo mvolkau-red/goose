@@ -2230,41 +2230,53 @@ fn emit_policies_and_migrations() {
             format(out, "    return ", sname, "_can_read(row_owner, actor_uid, is_admin);\n}\n");
         }
 
-        // Stage 42B Seam 3: Scalar-projection policy core + zero-coupling `VerifiedViewer` overloads & Z3 proofs.
-        // Never passes 296-byte `VerifiedViewer` (`u8[128]`) into Z3 — proves non-interference over its exact
-        // 5-scalar projection `(row_tenant, sub_len, tenant_id, roles_mask, admin_bit)`!
-        format(out, "pure inline fn ", sname, "_can_read_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, admin_bit: u64) -> bool {\n");
+        // Stage 42B Seam 3 + `53A-SEC-P0`/`53A-SEC-WEB-POL` (`POL-02` + `POL-04`):
+        // Split `ROLE_SUPER_ADMIN` (`1`) vs tenant-scoped `ROLE_ORG_ADMIN` (`32`): `org_admin` MUST STILL
+        // satisfy `row_tenant == tenant_id` (Z3 proves cross-tenant non-interference even with `ROLE_ORG_ADMIN`!).
+        format(out, "pure inline fn ", sname, "_can_read_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, super_admin_bit: u64) -> bool {\n");
         if read_cls == POLICY_ALWAYS_ALLOW {
-            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = admin_bit;\n    return true;\n}\n");
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return true;\n}\n");
         } else if read_cls == POLICY_ALWAYS_DENY {
-            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = admin_bit;\n    return false;\n}\n");
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return false;\n}\n");
         } else {
-            out.append("    return sub_len > 0 && (((roles_mask & admin_bit) != 0) || (tenant_id != 0 && row_tenant == tenant_id));\n}\n");
+            out.append("    return sub_len > 0 && (((roles_mask & super_admin_bit) != 0) || (tenant_id != 0 && row_tenant == tenant_id));\n}\n");
         }
-        format(out, "pure inline fn ", sname, "_can_write_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, admin_bit: u64) -> bool {\n");
+        format(out, "pure inline fn ", sname, "_can_write_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, super_admin_bit: u64) -> bool {\n");
         if write_cls == POLICY_ALWAYS_ALLOW {
-            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = admin_bit;\n    return true;\n}\n");
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return true;\n}\n");
         } else if write_cls == POLICY_ALWAYS_DENY {
-            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = admin_bit;\n    return false;\n}\n");
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return false;\n}\n");
         } else {
-            out.append("    return sub_len > 0 && (((roles_mask & admin_bit) != 0) || (tenant_id != 0 && row_tenant == tenant_id));\n}\n");
+            out.append("    return sub_len > 0 && (((roles_mask & super_admin_bit) != 0) || (tenant_id != 0 && row_tenant == tenant_id));\n}\n");
         }
+        // Acadia-Superset `#policy` v2 (`POL-04`): Role bitmask + `min_acr` + immutable `pk`/`tenant_id`/`owner_id` mass-assignment guard!
+        format(out, "pure inline fn ", sname, "_can_update_immutable(old_pk: u64, new_pk: u64, old_tenant: u64, new_tenant: u64, old_owner: u64, new_owner: u64, roles_mask: u64) -> bool {\n");
+        out.append("    if (roles_mask & 1) != 0 { return true; }\n");
+        out.append("    return old_pk == new_pk && old_tenant == new_tenant && old_owner == new_owner;\n}\n");
+        format(out, "pure fn __z3_policy_", sname, "_immutable_fields(old_pk: u64, new_pk: u64, old_tenant: u64, new_tenant: u64, old_owner: u64, new_owner: u64, roles_mask: u64) -> bool\n");
+        out.append("    requires (roles_mask & 1) == 0 && (old_pk != new_pk || old_tenant != new_tenant || old_owner != new_owner)\n");
+        out.append("    ensures result == false\n{\n");
+        format(out, "    return ", sname, "_can_update_immutable(old_pk, new_pk, old_tenant, new_tenant, old_owner, new_owner, roles_mask);\n}\n");
         if has_verified_viewer {
             format(out, "pure inline fn ", sname, "_can_read(row_tenant: u64, v: const oidc::VerifiedViewer&) -> bool {\n");
-            format(out, "    return ", sname, "_can_read_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), 1);\n}\n");
+            format(out, "    return ", sname, "_can_read_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::ROLE_SUPER_ADMIN);\n}\n");
             format(out, "pure inline fn ", sname, "_can_write(row_tenant: u64, v: const oidc::VerifiedViewer&) -> bool {\n");
-            format(out, "    return ", sname, "_can_write_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), 1);\n}\n");
+            format(out, "    return ", sname, "_can_write_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::ROLE_SUPER_ADMIN);\n}\n");
+            format(out, "pure inline fn ", sname, "_can_read_v2(row_tenant: u64, v: const oidc::VerifiedViewer&, req_roles: u64, min_acr: u8) -> bool {\n");
+            format(out, "    return ", sname, "_can_read(row_tenant, v) && (req_roles == 0 || (oidc::viewer_roles_mask(v) & req_roles) != 0) && oidc::viewer_acr(v) >= min_acr;\n}\n");
+            format(out, "pure inline fn ", sname, "_can_write_v2(row_tenant: u64, v: const oidc::VerifiedViewer&, req_roles: u64, min_acr: u8) -> bool {\n");
+            format(out, "    return ", sname, "_can_write(row_tenant, v) && (req_roles == 0 || (oidc::viewer_roles_mask(v) & req_roles) != 0) && oidc::viewer_acr(v) >= min_acr;\n}\n");
             if write_cls == POLICY_ROW_PRED || write_cls == POLICY_ALWAYS_DENY {
-                format(out, "pure fn __z3_policy_", sname, "_viewer_write_noninterference(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, admin_bit: u64) -> bool\n");
-                out.append("    requires (roles_mask & admin_bit) == 0 && (sub_len <= 0 || tenant_id == 0 || tenant_id != row_tenant)\n");
+                format(out, "pure fn __z3_policy_", sname, "_viewer_write_noninterference(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64) -> bool\n");
+                out.append("    requires (roles_mask & 1) == 0 && (sub_len <= 0 || tenant_id == 0 || tenant_id != row_tenant)\n");
                 out.append("    ensures result == false\n{\n");
-                format(out, "    return ", sname, "_can_write_scalars(row_tenant, sub_len, tenant_id, roles_mask, admin_bit);\n}\n");
+                format(out, "    return ", sname, "_can_write_scalars(row_tenant, sub_len, tenant_id, roles_mask, 1);\n}\n");
             }
             if read_cls == POLICY_ROW_PRED || read_cls == POLICY_ALWAYS_DENY {
-                format(out, "pure fn __z3_policy_", sname, "_viewer_read_noninterference(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, admin_bit: u64) -> bool\n");
-                out.append("    requires (roles_mask & admin_bit) == 0 && (sub_len <= 0 || tenant_id == 0 || tenant_id != row_tenant)\n");
+                format(out, "pure fn __z3_policy_", sname, "_viewer_read_noninterference(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64) -> bool\n");
+                out.append("    requires (roles_mask & 1) == 0 && (sub_len <= 0 || tenant_id == 0 || tenant_id != row_tenant)\n");
                 out.append("    ensures result == false\n{\n");
-                format(out, "    return ", sname, "_can_read_scalars(row_tenant, sub_len, tenant_id, roles_mask, admin_bit);\n}\n");
+                format(out, "    return ", sname, "_can_read_scalars(row_tenant, sub_len, tenant_id, roles_mask, 1);\n}\n");
             }
         }
         emit_line_reset(out);

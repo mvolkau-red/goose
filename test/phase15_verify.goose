@@ -166,12 +166,11 @@ fn test_crypto_and_acme(t: test::Suite&) {
     crypto::etag_for("static asset bytes", et);
     test::check(t, "etag_format", et.len == 18 && et[0] == '"' && et[17] == '"');
 
-    var jws: u8[>..] = [];
-    crypto::acme_jws_envelope("{\"alg\":\"HS256\",\"nonce\":\"abc\",\"url\":\"https://acme/new-order\"}",
-                              "{\"identifiers\":[{\"type\":\"dns\",\"value\":\"example.com\"}]}",
-                              "acct-key", jws);
-    test::check(t, "acme_jws_envelope",
-                test::contains(jws, "\"protected\":\"") && test::contains(jws, "\"payload\":\"") && test::contains(jws, "\"signature\":\""));
+    var phc: u8[>..] = [];
+    let ok_p = crypto::password_hash_pbkdf2("correct-horse-battery", "salt_12345678", 100000, phc);
+    test::check(t, "pbkdf2_phc_roundtrip",
+                ok_p && crypto::password_verify_pbkdf2("correct-horse-battery", phc[..]) &&
+                !crypto::password_verify_pbkdf2("wrong-password", phc[..]));
 }
 
 fn test_dx_lint_and_dev(t: test::Suite&, goose: const u8[:]) {
@@ -183,7 +182,7 @@ fn test_dx_lint_and_dev(t: test::Suite&, goose: const u8[:]) {
     var out: u8[>..] = []; var err: u8[>..] = [];
     let rc1 = proc::run3(goose, "check", bad_h, out, err);
     test::check(t, "stage2_lint_catches_blocking_in_handler",
-                rc1 != 0 && test::contains(err, "must not call blocking"), str("rc=", rc1, " err=", err));
+                rc1 != 0 && test::contains(err, "has transitive Blocking effect"), str("rc=", rc1, " err=", err));
     let _ = delete_file(bad_h);
 
     // 2. `goose dev --once` hot-reload CLI smoke test

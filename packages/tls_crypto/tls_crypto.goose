@@ -56,6 +56,12 @@ extern fn jws_sign_raw(alg: i32, priv_pem: const u8[:], msg: const u8[:],
                        sig_out: u8[>..]&) -> i32 = "goose_tls_jws_sign";
 extern fn jws_verify_raw(alg: i32, pub_key: const u8[:], msg: const u8[:],
                          sig: const u8[:]) -> i32 = "goose_tls_jws_verify";
+extern fn pkey_parse_raw(alg: i32, pub_key: const u8[:]) -> u64 = "goose_tls_pkey_parse";
+extern fn pkey_free_raw(pkey_h: u64) = "goose_tls_pkey_free";
+extern fn jws_verify_cached_raw(alg: i32, pkey_h: u64, msg: const u8[:],
+                                sig: const u8[:]) -> i32 = "goose_tls_jws_verify_cached";
+extern fn kdf_scrypt_raw(pass: const u8[:], salt: const u8[:], n_cost: u64, r_blk: u64,
+                         p_par: u64, out_len: i64, out: u8[>..]&) -> i32 = "goose_tls_kdf_scrypt";
 
 extern fn aead_seal_raw(key32: const u8[:], nonce12: const u8[:], aad: const u8[:],
                         plain: const u8[:], out: u8[>..]&) -> i32 = "goose_tls_aead_seal";
@@ -151,6 +157,29 @@ fn jws_sign(alg: JwsAlg, priv_pem: const u8[:], msg: const u8[:], sig_out: u8[>.
 
 fn jws_verify(alg: JwsAlg, pub_key: const u8[:], msg: const u8[:], sig: const u8[:]) -> bool {
     return jws_verify_raw(alg_id(alg), pub_key, msg, sig) == 1;
+}
+
+// `53A-SEC-CRYPTO`: Linear RAII wrapper for cached `EVP_PKEY*` (0 raw-handle UAF / double-free!).
+sealed struct CachedPkey {
+    handle: u64 = 0,
+}
+
+trusted fn pkey_parse(alg: JwsAlg, pub_key: const u8[:]) -> linear CachedPkey, bool {
+    let h = pkey_parse_raw(alg_id(alg), pub_key);
+    return CachedPkey { handle: h }, h != 0;
+}
+
+trusted fn pkey_free(k: linear CachedPkey) {
+    if k.handle != 0 { pkey_free_raw(k.handle); }
+}
+
+fn jws_verify_cached(alg: JwsAlg, k: const CachedPkey&, msg: const u8[:], sig: const u8[:]) -> bool {
+    return k.handle != 0 && jws_verify_cached_raw(alg_id(alg), k.handle, msg, sig) == 1;
+}
+
+fn kdf_scrypt(pass: const u8[:], salt: const u8[:], n_cost: u64, r_blk: u64,
+              p_par: u64, out_len: i64, out: u8[>..]&) -> bool {
+    return kdf_scrypt_raw(pass, salt, n_cost, r_blk, p_par, out_len, out) == 1;
 }
 
 fn aead_seal(key32: const u8[:], nonce12: const u8[:], aad: const u8[:],

@@ -338,6 +338,32 @@ trusted fn consume_break_glass(cap: linear ApprovalCap, expected_action: u64, no
     return !time::wall_expired(cap.approval.expires, now);
 }
 
+// `53A-SEC-WEB-POL` (POL-06): Break-Glass Dual-Control bound directly to unforgeable `VerifiedViewer`s!
+trusted fn mint_dual_approval_viewers(req_v: const VerifiedViewer&, a_v: const VerifiedViewer&,
+                                      b_v: const VerifiedViewer&, scope_id: u64,
+                                      now: time::WallSec, ttl_sec: i64) -> linear DualApproval, bool {
+    let rs = viewer_sub(req_v);
+    let as_ = viewer_sub(a_v);
+    let bs = viewer_sub(b_v);
+    if rs.len == 0 || as_.len == 0 || bs.len == 0 {
+        return DualApproval { requester: 1, actor_a: 2, actor_b: 3 }, false;
+    }
+    if time::wall_expired(req_v.exp, now) || time::wall_expired(a_v.exp, now) || time::wall_expired(b_v.exp, now) {
+        return DualApproval { requester: 1, actor_a: 2, actor_b: 3 }, false;
+    }
+    if rs == as_ || rs == bs || as_ == bs {
+        return DualApproval { requester: 1, actor_a: 2, actor_b: 3 }, false;
+    }
+    let hr = blake3::hash(rs); let ha = blake3::hash(as_); let hb = blake3::hash(bs);
+    let rid = binary::u64le(hr[..], 0);
+    let aid = binary::u64le(ha[..], 0);
+    let bid = binary::u64le(hb[..], 0);
+    return mint_dual_approval(if rid == 0 { 1 } else { rid },
+                              if aid == 0 { 2 } else { aid },
+                              if bid == 0 { 3 } else { bid },
+                              scope_id, now, ttl_sec);
+}
+
 // ============================================================================
 // 3. Discovery & JWKS JSON Parsers (Strict RFC 8414 + RFC 7517, Zero HMAC)
 // ============================================================================
@@ -520,8 +546,17 @@ fn parse_jwks_json(raw: const u8[:], fetched_at: time::MonoNs, out: JwksSnapshot
                     if json::decode(raw[elem_start..r.pos], kw, true, true) {
                         var entry = JwksKeyEntry {};
                         if jwk_entry_from_wire(kw, entry) {
-                            out.keys[count] = entry;
-                            count += 1;
+                            // `53A-SEC-P0` (AUTH-06): Reject duplicate `kid` in JWKS (fail-closed)!
+                            for j in 0..count {
+                                if out.keys[j].kid_len == entry.kid_len &&
+                                   out.keys[j].kid[..entry.kid_len] == entry.kid[..entry.kid_len] {
+                                    json::fail(r, "duplicate kid in JWKS");
+                                }
+                            }
+                            if r.error.len == 0 {
+                                out.keys[count] = entry;
+                                count += 1;
+                            }
                         }
                     }
                 }
@@ -542,6 +577,9 @@ fn jwks_add_key(snap: JwksSnapshot&, kid: const u8[:], kind: JwksKeyKind, spki_o
         return false;
     }
     let idx = snap.n_keys as i64;
+    for j in 0..idx {
+        if snap.keys[j].kid_len == kid.len && snap.keys[j].kid[..kid.len] == kid { return false; }
+    }
     var e = JwksKeyEntry { kind: kind, active: true, .. };
     for i in 0..kid.len { e.kid[i] = kid[i]; }
     e.kid_len = kid.len as! i32;
@@ -579,12 +617,21 @@ root struct OidcClaims {
     aud_count:             i32           = 0,
 }
 
+// `53A-SEC-P0` (POL-02): Split `ROLE_SUPER_ADMIN` (bit 0) vs tenant-scoped `ROLE_ORG_ADMIN` (bit 5)!
+const ROLE_SUPER_ADMIN: u64 = 1;
+const ROLE_EDITOR:      u64 = 2;
+const ROLE_VIEWER:      u64 = 4;
+const ROLE_AUDITOR:     u64 = 8;
+const ROLE_OPERATOR:    u64 = 16;
+const ROLE_ORG_ADMIN:   u64 = 32;
+
 pure fn role_bit_from_name(role: const u8[:]) -> u64 = match role {
-    "admin" | "org_admin" => 1,
-    "editor" | "writer" => 2,
-    "viewer" | "reader" | "user" => 4,
-    "auditor" => 8,
-    "operator" => 16,
+    "admin" | "super_admin" => ROLE_SUPER_ADMIN,
+    "org_admin" => ROLE_ORG_ADMIN,
+    "editor" | "writer" => ROLE_EDITOR,
+    "viewer" | "reader" | "user" => ROLE_VIEWER,
+    "auditor" => ROLE_AUDITOR,
+    "operator" => ROLE_OPERATOR,
     _ => 0,
 };
 
@@ -940,9 +987,11 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
     if ok && out_claims.has_iat && out_claims.iat.sec > now_wall.sec &&
        (out_claims.iat.sec - now_wall.sec) > skew { ok = false; }
 
-    // RFC 8966 §2.8 + RFC 7515 §4.1.9 Logout Token vs ID/Access Token separation!
+    // RFC 8966 §2.8 + RFC 7515 §4.1.9 + RFC 9068 Logout / Access / ID Token `typ` separation!
     let is_logout_typ = eq_ignore_ascii_case(typ_s[..], "logout+jwt") ||
                         eq_ignore_ascii_case(typ_s[..], "application/logout+jwt");
+    let is_at_typ = eq_ignore_ascii_case(typ_s[..], "at+jwt") ||
+                    eq_ignore_ascii_case(typ_s[..], "application/at+jwt");
     if ok && is_logout_token {
         if !out_claims.is_backchannel_logout || out_claims.has_nonce ||
            out_claims.jti.len == 0 || (out_claims.sid.len == 0 && out_claims.sub.len == 0) {
@@ -950,6 +999,10 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
         }
     } else if ok {
         if out_claims.is_backchannel_logout || is_logout_typ || out_claims.sub.len == 0 {
+            ok = false;
+        }
+        // Reject RFC 9068 access tokens (`typ: at+jwt`) when verifying an OIDC ID token (`expected_nonce` present)!
+        if expected_nonce.len > 0 && is_at_typ {
             ok = false;
         }
     }
@@ -1175,8 +1228,8 @@ fn format_clear_host_sid_cookie(out: u8[>..]&) {
 
 // Strict RFC 6265 `__Host-sid` cookie extractor: rejects duplicate `__Host-sid` cookies (including
 // valueless duplicates) and rejects any non-`[A-Za-z0-9_-]` / out-of-range value!
-fn extract_host_sid(cookie_hdr: const u8[:], out_sid: u8[>..]&) -> bool {
-    out_sid.clear();
+fn extract_named_host_cookie(cookie_hdr: const u8[:], cname: const u8[:], out_val: u8[>..]&) -> bool {
+    out_val.clear();
     var found = false;
     var i: i64 = 0;
     while i < cookie_hdr.len {
@@ -1188,26 +1241,30 @@ fn extract_host_sid(cookie_hdr: const u8[:], out_sid: u8[>..]&) -> bool {
         if eq < 0 {
             var te = pair.len;
             while te > 0 && (pair[te - 1] == ' ' || pair[te - 1] == '\t') { te -= 1; }
-            if pair[..te] == "__Host-sid" { out_sid.clear(); return false; }
+            if pair[..te] == cname { out_val.clear(); return false; }
             continue;
         }
         if eq > 0 {
             var ne = eq;
             while ne > 0 && (pair[ne - 1] == ' ' || pair[ne - 1] == '\t') { ne -= 1; }
-            if pair[..ne] == "__Host-sid" {
-                if found { out_sid.clear(); return false; } // Reject duplicate cookie tossing!
+            if pair[..ne] == cname {
+                if found { out_val.clear(); return false; } // Reject duplicate cookie tossing!
                 var vs = eq + 1;
                 var ve = pair.len;
                 while vs < ve && (pair[vs] == ' ' || pair[vs] == '\t') { vs += 1; }
                 while ve > vs && (pair[ve - 1] == ' ' || pair[ve - 1] == '\t') { ve -= 1; }
                 let val = pair[vs..ve];
-                if !is_safe_sid_token(val) { out_sid.clear(); return false; }
-                out_sid.append(val);
+                if !is_safe_sid_token(val) { out_val.clear(); return false; }
+                out_val.append(val);
                 found = true;
             }
         }
     }
     return found;
+}
+
+fn extract_host_sid(cookie_hdr: const u8[:], out_sid: u8[>..]&) -> bool {
+    return extract_named_host_cookie(cookie_hdr, "__Host-sid", out_sid);
 }
 
 // Always-on Fetch Metadata + Origin CSRF Guard:
@@ -1638,6 +1695,24 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
     k_old_rt.push(':');
     hex_encode_32(dec.rt_hash, k_old_rt);
 
+    // `53A-SEC-P0` (AUTH-03): CAS check on `fam:<id>` immediately before committing to close RT rotation TOCTOU!
+    var fraw_chk: u8[>..] = [];
+    let cf_found, cf_ok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], fraw_chk);
+    if !cf_ok || !cf_found || fraw_chk[..] != fraw[..] {
+        // Concurrent rotation raced us -> atomically revoke entire family!
+        var rev_race: u8[>..] = [];
+        encode_family_rec(new_gen, true, "", rev_race);
+        var rb2 = gfork_kv::KvBatch {};
+        gfork_kv::batch_put(rb2, k_fam[..], rev_race[..]);
+        gfork_kv::batch_del(rb2, k_old_sid[..]);
+        if dec.idp_sid_len > 0 {
+            let kr2 = str("rev_idpsid:", dec.idp_sid[..dec.idp_sid_len]);
+            gfork_kv::batch_put(rb2, kr2[..], "1");
+        }
+        let _, _ = gfork_kv::kv_batch_commit(kv, core, dev, s, rb2);
+        return RefreshStatus.FamilyCompromised;
+    }
+
     var b = gfork_kv::KvBatch {};
     let k_new_sid = str("sid:", new_sid43[..]);
     gfork_kv::batch_put(b, k_new_sid[..], nsrec[..]);
@@ -1783,7 +1858,8 @@ fn api_verify_bearer_cached<D>(api_cache_kv: gfork_kv::GforkKV&, api_core: gfork
                    adapter, allowed_algs, now_wall, clock_skew_sec, claims, false) {
         return VerifiedViewer {}, false;
     }
-    let iat_sec = if claims.has_iat && claims.iat.sec > 0 { claims.iat.sec } else { 0 };
+    // `53A-SEC-P0` (AUTH-02): Clamp `iat_sec` to `now_wall.sec` so positive IdP clock skew cannot bypass BCL!
+    let iat_sec = if claims.has_iat && claims.iat.sec > 0 { min(claims.iat.sec, now_wall.sec) } else { 0 };
     if is_revoked(rev_kv, rev_core, dev, s, claims.sid[..], claims.sub[..], iat_sec) {
         return VerifiedViewer {}, false;
     }
@@ -1856,6 +1932,37 @@ fn gdpr_mint_subject_dek<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
     return ok;
 }
 
+// `53A-SEC-CRYPTO` (CLU-04): KeyRing-wrapped per-subject GDPR DEK (zero plaintext DEK at rest in KV!).
+fn gdpr_mint_subject_dek_wrapped<D>(kr: const secret::KeyRing&, kv: gfork_kv::GforkKV&,
+                                    core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                                    tenant_id: u64, subject_id: const u8[:]) -> bool {
+    if subject_id.len == 0 || subject_id.len > 128 { return false; }
+    let k = str("wdek:", tenant_id, ":", subject_id);
+    if gfork_kv::kv_exists(kv, k[..]) { return false; }
+    var dek: u8[32] = [0; 32];
+    defer secure_zero(dek[..]);
+    if !random_bytes(dek[..]) { return false; }
+    var wrapped: u8[>..] = [];
+    if !secret::envelope_seal(kr, k[..], dek[..], wrapped) { return false; }
+    let _, ok = gfork_kv::kv_put(kv, core, dev, s, k[..], wrapped[..]);
+    return ok;
+}
+
+fn gdpr_unwrap_subject_dek<D>(kr: const secret::KeyRing&, kv: gfork_kv::GforkKV&,
+                              core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                              tenant_id: u64, subject_id: const u8[:], dek_out: u8[32]&) -> bool {
+    let k = str("wdek:", tenant_id, ":", subject_id);
+    var wrapped: u8[>..] = [];
+    let found, ok = gfork_kv::kv_get(kv, core, dev, s, k[..], wrapped);
+    if !ok || !found { return false; }
+    var plain: u8[>..] = [];
+    defer secure_zero(plain[..]);
+    let _, ok_o = secret::envelope_open(kr, k[..], wrapped[..], plain);
+    if !ok_o || plain.len != 32 { return false; }
+    dek_out[..].copy_from(plain[..]);
+    return true;
+}
+
 fn gdpr_seal_pii<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                     tenant_id: u64, subject_id: const u8[:], epoch: u64, lsn: u64, chunk_idx: u32,
                     plain: const u8[:], out_blob: u8[>..]&) -> bool {
@@ -1897,7 +2004,10 @@ fn gdpr_shred_subject<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
                          tenant_id: u64, subject_id: const u8[:]) -> bool {
     if subject_id.len == 0 || subject_id.len > 128 { return false; }
     let k = str("dek:", tenant_id, ":", subject_id);
-    return gfork_kv::kv_shred_del(kv, core, dev, s, k[..]);
+    let kw = str("wdek:", tenant_id, ":", subject_id);
+    let ok1 = gfork_kv::kv_shred_del(kv, core, dev, s, k[..]);
+    let ok2 = gfork_kv::kv_shred_del(kv, core, dev, s, kw[..]);
+    return ok1 || ok2;
 }
 
 // ============================================================================
@@ -2103,6 +2213,7 @@ trusted fn bff_handle_callback<D>(cfg: const BffConfig&, var tx: linear PendingA
     defer {
         secure_zero(tok.access_token[..]);
         secure_zero(tok.refresh_token[..]);
+        secure_zero(tok.id_token[..]);
     }
     if !exchange_code_http(cfg.token_endpoint[..], cfg.client_id[..], cfg.client_secret[..],
                            redir[..], cb_code, verifier[..], opts, dns, tok, cfg.allow_http_loopback) {
@@ -2218,6 +2329,22 @@ fn bff_extract_viewer_sec<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore
 trusted fn bff_handle_login_ns(cfg: const BffConfig&, now_ns: i64,
                                out_reply: BffHttpReply&) -> linear PendingAuthTx, bool {
     return bff_handle_login(cfg, time::mono_from_ns(now_ns), out_reply);
+}
+
+// `53A-SEC-P0` (AUTH-04): Login-CSRF & multi-worker BFF `__Host-oidc-tx` cookie binding helper!
+fn format_host_tx_cookie(tx_token: const u8[:], ttl_sec: i64, out: u8[>..]&) -> bool {
+    if !is_safe_sid_token(tx_token) || ttl_sec <= 0 || ttl_sec > 900 { return false; }
+    out.clear();
+    format(out, "__Host-oidc-tx=", tx_token, "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=", ttl_sec);
+    return true;
+}
+
+fn verify_host_tx_cookie(cookie_hdr: const u8[:], expected_tx: const u8[:]) -> bool {
+    if expected_tx.len < 16 { return false; }
+    var got: u8[>..] = [];
+    defer secure_zero(got[..]);
+    if !extract_named_host_cookie(cookie_hdr, "__Host-oidc-tx", got) { return false; }
+    return crypto::ct_eq(got[..], expected_tx);
 }
 
 fn emit_plugin_wiring() {

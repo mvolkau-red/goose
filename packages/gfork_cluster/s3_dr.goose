@@ -199,9 +199,13 @@ fn open_chunk_aead(cfg: const AeadCfg&, lsn: u64, chunk_idx: u64, plain_digest: 
     build_chunk_aad(cfg.tenant_id, cfg.epoch, lsn, chunk_idx, aad);
     var subkey = derive_chunk_subkey(cfg, aad, plain_digest, compressed);
     let nonce: u8[12] = [0; 12];
-    let ok = tls_crypto::aead_open(subkey[..], nonce[..], aad[..], sealed, plain_out);
+    var raw_pt: u8[>..] = [];
+    let ok = tls_crypto::aead_open(subkey[..], nonce[..], aad[..], sealed, raw_pt);
     secure_zero(subkey[..]);
-    return ok;
+    if !secret::declassify(ok) { return false; }
+    // Restored storage-engine block crosses the DR encryption boundary after AEAD tag auth.
+    plain_out.append(secret::declassify(raw_pt[..]));
+    return true;
 }
 
 // ---- Manifest Canonical Serialization, Signing & Verification ----
@@ -707,9 +711,12 @@ fn download_wal_microbatch<C>(store: C&, aead: const AeadCfg&, branch: const u8[
         build_wal_batch_aad(aead, branch, first_lsn, last_lsn, aad64);
         var subkey = derive_wal_batch_subkey(aead, aad64, plain_dig);
         let nonce: u8[12] = [0; 12];
-        let ok_o = tls_crypto::aead_open(subkey[..], nonce[..], aad64[..], raw[32..], out_frames);
+        var raw_pt: u8[>..] = [];
+        let ok_o = tls_crypto::aead_open(subkey[..], nonce[..], aad64[..], raw[32..], raw_pt);
         secure_zero(subkey[..]);
-        if !ok_o { out_frames.clear(); return false; }
+        if !secret::declassify(ok_o) { return false; }
+        // Restored WAL frames cross the DR encryption boundary after AEAD tag auth; digest check follows.
+        out_frames.append(secret::declassify(raw_pt[..]));
         let got_dig = blake3::hash(out_frames[..]);
         if !blake3::digest_eq(got_dig, plain_dig) {
             out_frames.clear();

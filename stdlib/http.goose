@@ -44,7 +44,14 @@ const KH_AUTHORIZATION:   i64 = 6;
 const KH_IF_NONE_MATCH:   i64 = 7;
 const KH_UPGRADE:         i64 = 8;
 const KH_SEC_WS_KEY:      i64 = 9;
-const KH_COUNT:           i64 = 10;
+const KH_ORIGIN:          i64 = 10;
+const KH_SEC_FETCH_SITE:  i64 = 11;
+const KH_RANGE:           i64 = 12;
+const KH_COUNT:           i64 = 13;
+
+// `53A-SEC-P0` (WEB-02): Hard header count & byte caps preventing header-flood DoS!
+const MAX_HEADERS:        i64 = 128;
+const MAX_HEADER_BYTES:   i64 = 16384;
 
 // O(1) length-switched SWAR word-compare matcher for known HTTP/1.1 headers
 // (uses `| 0x20` ASCII lowercase mask for letter words; 0 per-byte loops on hot headers).
@@ -52,8 +59,12 @@ const KH_COUNT:           i64 = 10;
 pure inline fn match_known_header(name: const u8[:]) -> i64 {
     return match name.len {
         4 => if (load_le32(name, 0) | 0x20202020) == 0x74736f68 { KH_HOST } else { -1 },
+        5 => if (load_le32(name, 0) | 0x20202020) == 0x676e6172 && ((name[4] | 0x20) == 'e') { KH_RANGE } else { -1 },
         6 => if (load_le32(name, 0) | 0x20202020) == 0x6b6f6f63 &&
-                 ((name[4] | 0x20) == 'i') && ((name[5] | 0x20) == 'e') { KH_COOKIE } else { -1 },
+                 ((name[4] | 0x20) == 'i') && ((name[5] | 0x20) == 'e') { KH_COOKIE }
+             else if (load_le32(name, 0) | 0x20202020) == 0x6769726f &&
+                 ((name[4] | 0x20) == 'i') && ((name[5] | 0x20) == 'n') { KH_ORIGIN }
+             else { -1 },
         7 => if (load_le32(name, 0) | 0x20202020) == 0x72677075 &&
                  ((name[4] | 0x20) == 'a') && ((name[5] | 0x20) == 'd') && ((name[6] | 0x20) == 'e') { KH_UPGRADE } else { -1 },
         10 => if (load_le64(name, 0) | 0x2020202020202020) == 0x697463656e6e6f63 &&
@@ -66,7 +77,9 @@ pure inline fn match_known_header(name: const u8[:]) -> i64 {
               else { -1 },
         14 => if (load_le64(name, 0) | 0x0020202020202020) == 0x2d746e65746e6f63 &&
                  (load_le32(name, 8) | 0x20202020) == 0x676e656c &&
-                 ((name[12] | 0x20) == 't') && ((name[13] | 0x20) == 'h') { KH_CONTENT_LENGTH } else { -1 },
+                 ((name[12] | 0x20) == 't') && ((name[13] | 0x20) == 'h') { KH_CONTENT_LENGTH }
+              else if eq_ignore_ascii_case(name, "sec-fetch-site") { KH_SEC_FETCH_SITE }
+              else { -1 },
         15 => if (load_le64(name, 0) | 0x2000202020202020) == 0x652d747065636361 &&
                  (load_le64(name, 7) | 0x2020202020202020) == 0x676e69646f636e65 { KH_ACCEPT_ENCODING } else { -1 },
         17 => if eq_ignore_ascii_case(name, "sec-websocket-key") { KH_SEC_WS_KEY } else { -1 },
@@ -89,8 +102,8 @@ struct Req {
     body_off:    i64            = 0, body_len: i64 = 0,
     content_len: i64            = 0,
     kh_mask:     u32            = 0,
-    kh_off:      u32[10]        = [0; 10],
-    kh_len:      u16[10]        = [0; 10],
+    kh_off:      u32[13]        = [0; 13],
+    kh_len:      u16[13]        = [0; 13],
     keep_alive:  bool           = true,
     hdrs:        ReqHeader[>..] = [],
 }
@@ -121,7 +134,8 @@ fn req_reset(r: Req&) {
 fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     req_reset(r);
     let eol0 = find_crlf_fast(raw);
-    if eol0 < 0 { return 0; }
+    if eol0 < 0 { return if raw.len > MAX_HEADER_BYTES { -1 } else { 0 }; }
+    if eol0 > MAX_HEADER_BYTES { return -1; }
     // Fast 4-byte `load_le32` HTTP method dispatch ("GET ", "POST", "PUT ").
     var sp1: i64 = -1;
     var sp2: i64 = -1;
@@ -172,16 +186,21 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     else { return -1; }
 
     var saw_cl = false;
+    var hdr_count: i64 = 0;
     var pos = eol0 + 2;
     loop {
+        if pos > MAX_HEADER_BYTES { return -1; }
         if pos >= raw.len { return 0; }
         let rel = find_crlf_fast(raw[pos..]);
-        if rel < 0 { return 0; }
+        if rel < 0 { return if raw.len > MAX_HEADER_BYTES { -1 } else { 0 }; }
         if rel == 0 {
             pos += 2;
             break;
         }
+        hdr_count += 1;
+        if hdr_count > MAX_HEADERS { return -1; }
         let line_end = pos + rel;
+        if line_end > MAX_HEADER_BYTES { return -1; }
         // Zero-FFI inline colon/CTL/space scan for standard header names (<= 24 bytes); SIMD fallback beyond.
         // Rejecting `' '` (0x20) inside header names enforces RFC 9112 §5.1 (no whitespace before ':').
         var crel: i64 = -1;
@@ -208,7 +227,14 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         let hval = raw[voff..voff + vlen];
         let kh = match_known_header(hname);
         if kh >= 0 {
-            r.kh_mask |= (1 as u32) << (kh as! u32);
+            let kbit = (1 as u32) << (kh as! u32);
+            // `53A-SEC-P0` (WEB-02): Reject duplicate security-critical headers (kills H1 first-vs-last smuggling!).
+            if (r.kh_mask & kbit) != 0 &&
+               (kh == KH_HOST || kh == KH_AUTHORIZATION || kh == KH_ORIGIN ||
+                kh == KH_SEC_FETCH_SITE || kh == KH_COOKIE) {
+                return -1;
+            }
+            r.kh_mask |= kbit;
             r.kh_off[kh] = voff as! u32;
             r.kh_len[kh] = vlen as! u16;
             if kh == KH_CONTENT_LENGTH {
@@ -1153,17 +1179,24 @@ fn hpack_decode_field(t: HpackTable&, blk: const u8[:], pos: i64&, out_buf: u8[>
     return no, nl, vo, vl, 1;
 }
 
-// Compact single-pass HTTP/2 decoded request (replaces 5 per-worker header offset arrays).
+// Compact single-pass HTTP/2 decoded request (`53A-SEC-P0` WEB-02: unified H1/H2 security header slots!).
 struct H2Req {
-    method_off:        i64     = 0, method_len:        i64 = 0,
-    path_off:          i64     = 0, path_len:          i64 = 0,
-    query_off:         i64     = 0, query_len:         i64 = 0,
-    auth_off:          i64     = 0, auth_len:          i64 = 0,
-    traceparent_off:   i64     = 0, traceparent_len:   i64 = 0,
-    x_gfork_lsn_off:   i64     = 0, x_gfork_lsn_len:   i64 = 0,
-    last_event_id_off: i64     = 0, last_event_id_len: i64 = 0,
-    accept_enc:        u8      = 0,
-    buf:               u8[>..] = [],
+    method_off:         i64     = 0, method_len:         i64 = 0,
+    path_off:           i64     = 0, path_len:           i64 = 0,
+    query_off:          i64     = 0, query_len:          i64 = 0,
+    auth_off:           i64     = 0, auth_len:           i64 = 0,
+    traceparent_off:    i64     = 0, traceparent_len:    i64 = 0,
+    x_gfork_lsn_off:    i64     = 0, x_gfork_lsn_len:    i64 = 0,
+    last_event_id_off:  i64     = 0, last_event_id_len:  i64 = 0,
+    origin_off:         i64     = 0, origin_len:         i64 = 0,
+    sec_fetch_site_off: i64     = 0, sec_fetch_site_len: i64 = 0,
+    host_off:           i64     = 0, host_len:           i64 = 0,
+    if_none_match_off:  i64      = 0, if_none_match_len:  i64 = 0,
+    range_off:          i64      = 0, range_len:          i64 = 0,
+    cookie_len:         i64      = 0,
+    accept_enc:         u8       = 0,
+    cookie_buf:         u8[2048] = [0; 2048],
+    buf:                u8[>..]  = [],
 }
 
 pure fn h2_req_method(r: const H2Req&) -> const u8[:] {
@@ -1187,6 +1220,24 @@ pure fn h2_req_gfork_lsn(r: const H2Req&) -> const u8[:] {
 pure fn h2_req_last_event_id(r: const H2Req&) -> const u8[:] {
     return r.buf[r.last_event_id_off..r.last_event_id_off + r.last_event_id_len];
 }
+pure fn h2_req_cookie(r: const H2Req&) -> const u8[:] {
+    return r.cookie_buf[0..r.cookie_len];
+}
+pure fn h2_req_origin(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.origin_off..r.origin_off + r.origin_len];
+}
+pure fn h2_req_sec_fetch_site(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.sec_fetch_site_off..r.sec_fetch_site_off + r.sec_fetch_site_len];
+}
+pure fn h2_req_host(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.host_off..r.host_off + r.host_len];
+}
+pure fn h2_req_if_none_match(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.if_none_match_off..r.if_none_match_off + r.if_none_match_len];
+}
+pure fn h2_req_range(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.range_off..r.range_off + r.range_len];
+}
 
 const HPACK_MAX_HEADERS: i64 = 128;
 const HPACK_MAX_BUF:     i64 = 65536;
@@ -1197,6 +1248,7 @@ const HPACK_MAX_BUF:     i64 = 65536;
 // lowercase-only header names), and DoS bounds (`HPACK_MAX_HEADERS`, `HPACK_MAX_BUF`).
 fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.buf.clear();
+    r.cookie_len = 0;
     r.method_off = 0; r.method_len = 0;
     r.path_off = 0;   r.path_len = 0;
     r.query_off = 0;  r.query_len = 0;
@@ -1204,6 +1256,11 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.traceparent_off = 0; r.traceparent_len = 0;
     r.x_gfork_lsn_off = 0; r.x_gfork_lsn_len = 0;
     r.last_event_id_off = 0; r.last_event_id_len = 0;
+    r.origin_off = 0; r.origin_len = 0;
+    r.sec_fetch_site_off = 0; r.sec_fetch_site_len = 0;
+    r.host_off = 0; r.host_len = 0;
+    r.if_none_match_off = 0; r.if_none_match_len = 0;
+    r.range_off = 0; r.range_len = 0;
     r.accept_enc = ENC_NONE;
     if blk.len > HPACK_MAX_BUF { return false; }
     var pos: i64 = 0;
@@ -1214,6 +1271,10 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     var seen_path = false;
     var seen_scheme = false;
     var seen_authority = false;
+    var seen_auth = false;
+    var seen_origin = false;
+    var seen_sfs = false;
+    var seen_host_hdr = false;
     while pos < blk.len {
         let no, nl, vo, vl, st = hpack_decode_field(t, blk, pos, r.buf);
         if st < 0 { return false; }
@@ -1257,6 +1318,7 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
             } else if nl == 10 && nm == ":authority" {
                 if seen_authority { return false; }
                 seen_authority = true;
+                r.host_off = vo; r.host_len = vl;
             } else {
                 // Unknown request pseudo-header (RFC 9113 §8.3.1).
                 return false;
@@ -1270,7 +1332,45 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
             } else if nl == 13 && nm == "last-event-id" {
                 r.last_event_id_off = vo; r.last_event_id_len = vl;
             } else if nl == 13 && nm == "authorization" {
+                if seen_auth { return false; }
+                seen_auth = true;
                 r.auth_off = vo; r.auth_len = vl;
+            } else if nl == 6 && nm == "cookie" {
+                // RFC 9113 §8.2.3: join multiple H2 `cookie` fields with `"; "`!
+                let sep_len: i64 = if r.cookie_len > 0 { 2 } else { 0 };
+                if r.cookie_len + sep_len + vl > 2048 { return false; }
+                if sep_len == 2 {
+                    r.cookie_buf[r.cookie_len] = ';';
+                    r.cookie_buf[r.cookie_len + 1] = ' ';
+                    r.cookie_len += 2;
+                }
+                if vl > 0 {
+                    copy_from(r.cookie_buf[r.cookie_len..r.cookie_len + vl], r.buf[vo..vo + vl]);
+                    r.cookie_len += vl;
+                }
+            } else if nl == 6 && nm == "origin" {
+                if seen_origin { return false; }
+                seen_origin = true;
+                r.origin_off = vo; r.origin_len = vl;
+            } else if nl == 14 && nm == "sec-fetch-site" {
+                if seen_sfs { return false; }
+                seen_sfs = true;
+                r.sec_fetch_site_off = vo; r.sec_fetch_site_len = vl;
+            } else if nl == 4 && nm == "host" {
+                // RFC 9113 §8.3.1: reject duplicate `host` or mismatch against `:authority`!
+                if seen_host_hdr { return false; }
+                seen_host_hdr = true;
+                if seen_authority {
+                    if !eq_ignore_ascii_case(r.buf[r.host_off..r.host_off + r.host_len], r.buf[vo..vo + vl]) {
+                        return false;
+                    }
+                } else {
+                    r.host_off = vo; r.host_len = vl;
+                }
+            } else if nl == 13 && nm == "if-none-match" {
+                r.if_none_match_off = vo; r.if_none_match_len = vl;
+            } else if nl == 5 && nm == "range" {
+                r.range_off = vo; r.range_len = vl;
             } else if nl == 15 && nm == "accept-encoding" {
                 let av = r.buf[vo..vo + vl];
                 let enc = negotiate_encoding(av);

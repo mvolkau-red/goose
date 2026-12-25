@@ -9,6 +9,7 @@
 //   W3C `traceparent` injection, & OTLP/HTTP JSON trace exporter.
 import std;
 import time;
+import crypto;
 import secret;
 import log;
 import spec;
@@ -911,6 +912,8 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
 
     // Validate & assemble HTTP/1.1 wire request BEFORE any DNS/network side effects!
     var req: u8[>..] = [];
+    var has_auth_hdr = false;
+    defer { if has_auth_hdr { secure_zero(req[..]); } }
     req.append(method);
     req.push(' ');
     req.append(pu.path[..]);
@@ -939,7 +942,9 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                 }
             },
             6 => {
-                if is_cross_origin_redir && eq_ignore_ascii_case(h.name, "cookie") { skip_hdr = true; }
+                if eq_ignore_ascii_case(h.name, "cookie") {
+                    if is_cross_origin_redir { skip_hdr = true; } else { has_auth_hdr = true; }
+                }
             },
             10 => {
                 if eq_ignore_ascii_case(h.name, "connection") {
@@ -954,7 +959,9 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                 if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") { skip_hdr = true; }
             },
             13 => {
-                if is_cross_origin_redir && eq_ignore_ascii_case(h.name, "authorization") { skip_hdr = true; }
+                if eq_ignore_ascii_case(h.name, "authorization") {
+                    if is_cross_origin_redir { skip_hdr = true; } else { has_auth_hdr = true; }
+                }
             },
             14 => {
                 if eq_ignore_ascii_case(h.name, "content-length") {
@@ -969,7 +976,9 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                 }
             },
             19 => {
-                if is_cross_origin_redir && eq_ignore_ascii_case(h.name, "proxy-authorization") { skip_hdr = true; }
+                if eq_ignore_ascii_case(h.name, "proxy-authorization") {
+                    if is_cross_origin_redir { skip_hdr = true; } else { has_auth_hdr = true; }
+                }
             },
             _ => {},
         };
@@ -1334,6 +1343,13 @@ fn request_ctx(method: const u8[:], url: const u8[:], hdrs: const Header[:], bod
             resp.err.append(nerr[..]);
             return;
         }
+        // `53A-SEC-P0` (WEB-06): NEVER allow public -> local/private redirect even when `allow_local == true`!
+        if is_public_to_local_redirect(cur_url[..], next_url[..], opts.allow_local) {
+            resp.ok = false;
+            resp.err.clear();
+            resp.err.append("blocked public-to-local redirect");
+            return;
+        }
         // Always refuse `https:// -> http://` downgrade redirects (even in `allow_local` mode).
         if cur_pu.is_https && !npu.is_https {
             resp.ok = false;
@@ -1392,7 +1408,7 @@ struct HttpPoolSlot {
     port:             i64          = 0,
     sock:             i64          = -1,
     tls_conn_h:       u64          = 0,
-    ctx_key:          u64          = 0,
+    ctx_key:          u8[32]       = [0; 32],
     last_used:        time::MonoNs = time::MonoNs { ns: 0 },
     host_len:         i32          = 0,
     host_buf:         u8[256]      = [0; 256],
@@ -1402,24 +1418,24 @@ struct HttpConnPool {
     slots:           HttpPoolSlot[16] = [HttpPoolSlot {}; 16],
     idle_timeout_ms: i64              = 60000,
     cached_ctx_h:    u64              = 0,
-    cached_ctx_key:  u64              = 0,
+    cached_ctx_key:  u8[32]           = [0; 32],
     hits:            i64              = 0,
     misses:          i64              = 0,
 }
 
-pure inline fn pool_fnv_bytes(h: u64, b: const u8[:]) -> u64 { return fnv1a_64(b, h); }
-
-pure fn pool_tls_ctx_key(opts: const RequestOpts&) -> u64 {
-    var h: u64 = 14695981039346656037;
-    h = (h ^ (if opts.verify_tls { 1 as u64 } else { 0 as u64 })) * 1099511628211;
-    h = (h ^ (if opts.min_tls13 { 2 as u64 } else { 0 as u64 })) * 1099511628211;
-    h = (h ^ (opts.ca_pem.len as! u64)) * 1099511628211;
-    h = pool_fnv_bytes(h, opts.ca_pem);
-    h = (h ^ (opts.client_cert_pem.len as! u64)) * 1099511628211;
-    h = pool_fnv_bytes(h, opts.client_cert_pem);
-    h = (h ^ (opts.client_key_pem.len as! u64)) * 1099511628211;
-    h = pool_fnv_bytes(h, opts.client_key_pem);
-    return if h == 0 { 1 } else { h };
+// `53A-SEC-P0` (WEB-06): Full cryptographic SHA-256 over TLS verification/CA/mTLS config (no bare 64-bit FNV collision!).
+fn pool_tls_ctx_key(opts: const RequestOpts&) -> u8[32] {
+    var st = crypto::sha256_init();
+    var flags: u8[2] = [if opts.verify_tls { 1 } else { 0 }, if opts.min_tls13 { 1 } else { 0 }];
+    crypto::sha256_update(st, flags[..]);
+    var lb: u8[8] = [0; 8];
+    store_le64(lb[..], 0, opts.ca_pem.len as! u64); crypto::sha256_update(st, lb[..]);
+    crypto::sha256_update(st, opts.ca_pem);
+    store_le64(lb[..], 0, opts.client_cert_pem.len as! u64); crypto::sha256_update(st, lb[..]);
+    crypto::sha256_update(st, opts.client_cert_pem);
+    store_le64(lb[..], 0, opts.client_key_pem.len as! u64); crypto::sha256_update(st, lb[..]);
+    crypto::sha256_update(st, opts.client_key_pem);
+    return crypto::sha256_final(st);
 }
 
 fn pool_slot_close(sl: HttpPoolSlot&) {
@@ -1442,13 +1458,13 @@ fn pool_close(p: HttpConnPool&) {
     if p.cached_ctx_h != 0 {
         tls_crypto::raw_ctx_free(p.cached_ctx_h);
         p.cached_ctx_h = 0;
-        p.cached_ctx_key = 0;
+        p.cached_ctx_key = [0; 32];
     }
 }
 
-fn pool_get_tls_ctx(p: HttpConnPool&, opts: const RequestOpts&) -> u64, u64 {
+fn pool_get_tls_ctx(p: HttpConnPool&, opts: const RequestOpts&) -> u64, u8[32] {
     let key = pool_tls_ctx_key(opts);
-    if p.cached_ctx_h != 0 && p.cached_ctx_key == key {
+    if p.cached_ctx_h != 0 && p.cached_ctx_key[..] == key[..] {
         return p.cached_ctx_h, key;
     }
     // Note: if any idle TLS sockets belong to the old context, close them before freeing old SSL_CTX!
@@ -1458,7 +1474,7 @@ fn pool_get_tls_ctx(p: HttpConnPool&, opts: const RequestOpts&) -> u64, u64 {
         }
         tls_crypto::raw_ctx_free(p.cached_ctx_h);
         p.cached_ctx_h = 0;
-        p.cached_ctx_key = 0;
+        p.cached_ctx_key = [0; 32];
     }
     let h = tls_crypto::raw_ctx_new(0, if opts.verify_tls { 1 } else { 0 }, if opts.min_tls13 { 1 } else { 0 },
                                     opts.ca_pem, opts.client_cert_pem, opts.client_key_pem);
@@ -1470,7 +1486,7 @@ fn pool_get_tls_ctx(p: HttpConnPool&, opts: const RequestOpts&) -> u64, u64 {
 }
 
 fn pool_take(p: HttpConnPool&, host: const u8[:], port: i64, is_https: bool,
-             opts: const RequestOpts&, ctx_key: u64, now: time::MonoNs) -> i64, u64, bool, bool {
+             opts: const RequestOpts&, ctx_key: const u8[32]&, now: time::MonoNs) -> i64, u64, bool, bool {
     if host.len <= 0 || host.len > 256 { return -1, 0, false, false; }
     let eff_ms = if p.idle_timeout_ms > 0 { min(p.idle_timeout_ms, MAX_TIMEOUT_MS) } else { 60000 };
     let ttl_ns = eff_ms * time::NS_PER_MS;
@@ -1483,7 +1499,7 @@ fn pool_take(p: HttpConnPool&, host: const u8[:], port: i64, is_https: bool,
         if p.slots[i].is_https == is_https && p.slots[i].port == port &&
            p.slots[i].verify_tls == opts.verify_tls && p.slots[i].min_tls13 == opts.min_tls13 &&
            (opts.allow_local || p.slots[i].validated_public) &&
-           (!is_https || p.slots[i].ctx_key == ctx_key) &&
+           (!is_https || p.slots[i].ctx_key[..] == ctx_key[..]) &&
            p.slots[i].host_len == host.len &&
            eq_ignore_ascii_case(p.slots[i].host_buf[..p.slots[i].host_len], host) {
             let s = p.slots[i].sock;
@@ -1501,7 +1517,7 @@ fn pool_take(p: HttpConnPool&, host: const u8[:], port: i64, is_https: bool,
 }
 
 fn pool_put(p: HttpConnPool&, host: const u8[:], port: i64, is_https: bool,
-            opts: const RequestOpts&, ctx_key: u64, validated_public: bool,
+            opts: const RequestOpts&, ctx_key: const u8[32]&, validated_public: bool,
             sock: i64, tls_conn_h: u64, now: time::MonoNs) {
     if sock < 0 || host.len <= 0 || host.len > 256 {
         if tls_conn_h != 0 { tls_crypto::raw_conn_free(tls_conn_h); }
@@ -1571,8 +1587,10 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
     let max_body = if opts.max_response_bytes > 0 { min(opts.max_response_bytes, 1073741824) } else { 16777216 };
     let max_wire = max_body + 65536;
 
-    // Build HTTP/1.1 request advertising `Connection: keep-alive`.
+    // Build HTTP/1.1 request advertising `Connection: keep-alive` (zeroized on exit if auth/cookie present!).
     var req: u8[>..] = [];
+    var has_auth_hdr = false;
+    defer { if has_auth_hdr { secure_zero(req[..]); } }
     req.append(method); req.push(' '); req.append(pu.path[..]); req.append(" HTTP/1.1\r\nHost: ");
     if find_byte(pu.host[..], ':') >= 0 { req.push('['); req.append(pu.host[..]); req.push(']'); }
     else { req.append(pu.host[..]); }
@@ -1588,7 +1606,10 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
            eq_ignore_ascii_case(h.name, "content-length") || eq_ignore_ascii_case(h.name, "transfer-encoding") {
             resp.err.append("caller cannot override framing header"); return;
         }
-        if is_cross_origin_redir && (eq_ignore_ascii_case(h.name, "cookie") || eq_ignore_ascii_case(h.name, "authorization") || eq_ignore_ascii_case(h.name, "proxy-authorization")) { continue; }
+        if eq_ignore_ascii_case(h.name, "cookie") || eq_ignore_ascii_case(h.name, "authorization") || eq_ignore_ascii_case(h.name, "proxy-authorization") {
+            if is_cross_origin_redir { continue; }
+            has_auth_hdr = true;
+        }
         if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") { continue; }
         if eq_ignore_ascii_case(h.name, "traceparent") { has_tp = true; }
         req.append(h.name); req.append(": "); req.append(h.value); req.append("\r\n");
@@ -1602,7 +1623,7 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
     req.append("\r\n"); req.append(body);
 
     var ctx_h: u64 = 0;
-    var ctx_key: u64 = 0;
+    var ctx_key: u8[32] = [0; 32];
     if pu.is_https {
         if tls_crypto::available() == 0 { resp.err.append("TLS library unavailable"); return; }
         ctx_h, ctx_key = pool_get_tls_ctx(pool, opts);
@@ -1837,6 +1858,17 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
     }
 }
 
+fn is_public_to_local_redirect(cur_url: const u8[:], next_url: const u8[:], allow_local: bool) -> bool {
+    if !allow_local { return false; }
+    var cur_pub = ParsedUrl {};
+    var next_pub = ParsedUrl {};
+    var dummy_e: u8[>..] = [];
+    let cur_is_pub = parse_url_any(cur_url, false, cur_pub, dummy_e);
+    dummy_e.clear();
+    let next_is_pub = parse_url_any(next_url, false, next_pub, dummy_e);
+    return cur_is_pub && !next_is_pub;
+}
+
 fn request_ctx_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
                       opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
                       pool: HttpConnPool&, resp: Response&) {
@@ -1870,6 +1902,9 @@ fn request_ctx_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[
         var npu = ParsedUrl {}; var nerr: u8[>..] = [];
         if !parse_url_any(next_url[..], opts.allow_local, npu, nerr) {
             resp.ok = false; resp.err.clear(); resp.err.append(nerr[..]); return;
+        }
+        if is_public_to_local_redirect(cur_url[..], next_url[..], opts.allow_local) {
+            resp.ok = false; resp.err.clear(); resp.err.append("blocked public-to-local redirect"); return;
         }
         if cur_pu.is_https && !npu.is_https {
             resp.ok = false; resp.err.clear(); resp.err.append("blocked HTTPS to HTTP downgrade redirect"); return;

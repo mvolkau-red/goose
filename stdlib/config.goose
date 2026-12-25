@@ -14,9 +14,9 @@ namespace config;
 pure fn parse_bool_val(s: const u8[:]) -> bool, bool {
     let t = trim(s);
     match t {
-        "1" | "true" | "TRUE" | "True" | "yes" | "on" => return true, true,
-        "0" | "false" | "FALSE" | "False" | "no" | "off" => return false, true,
-        _ => return false, false,
+        "1" | "true" | "TRUE" | "True" | "yes" | "on" => { return true, true; },
+        "0" | "false" | "FALSE" | "False" | "no" | "off" => { return false, true; },
+        _ => { return false, false; },
     };
 }
 
@@ -98,12 +98,133 @@ pure fn flag_matches_field(flag: const u8[:], field_name: const u8[:]) -> bool {
     return true;
 }
 
+pure fn is_sensitive_field_name(name: const u8[:]) -> bool {
+    var lo: u8[64] = [0; 64];
+    let n = min(name.len, 64);
+    for i in 0..n {
+        let c = name[i];
+        lo[i] = if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+    }
+    let s = lo[..n];
+    return find(s, "secret") >= 0 || find(s, "token") >= 0 || find(s, "pass") >= 0 ||
+           find(s, "key") >= 0 || find(s, "cred") >= 0 || find(s, "cookie") >= 0 ||
+           find(s, "auth") >= 0 || find(s, "pii") >= 0;
+}
+
 // Atomically applies JSON object overrides onto any plain struct `cfg` using canonical
-// `json::decode<T>` (preserving unset defaults, rejecting non-object roots and unknown keys,
-// supporting nested structs, full-range `u64`, escaped keys, and last-wins duplicate keys).
+// `json::decode<T>` (preserving unset defaults, rejecting non-object roots, unknown keys, and duplicate keys).
+// Iterative RFC 8259 duplicate-key scanner across arbitrarily nested objects & arrays (`53A-SEC-P0` SEC-04)!
+// Decodes escaped JSON keys (`\uXXXX` == literal) via `json::read_string` with zero recursion.
+fn json_has_dup_keys(r: json::Reader&) -> bool {
+    var keys_buf: u8[>..] = [];
+    var offs: i64[>..] = [];
+    var lens: i64[>..] = [];
+    var kbuf: u8[>..] = [];
+    var st_obj: bool[64] = [false; 64];
+    var st_first: bool[64] = [true; 64];
+    var st_km: i64[64] = [0; 64];
+    var st_om: i64[64] = [0; 64];
+    var depth: i64 = 0;
+    var dup = false;
+    var expect_val = true;
+    loop {
+        if r.error.len > 0 { return true; }
+        let c = json::peek(r);
+        if expect_val {
+            if c == '{' {
+                if depth >= 64 { json::fail(r, "json nesting too deep"); return true; }
+                r.pos += 1;
+                if json::peek(r) == '}' {
+                    r.pos += 1;
+                    expect_val = false;
+                    if depth == 0 { break; }
+                    continue;
+                }
+                st_obj[depth] = true;
+                st_first[depth] = true;
+                st_km[depth] = keys_buf.len;
+                st_om[depth] = offs.len;
+                depth += 1;
+                expect_val = false;
+                continue;
+            } else if c == '[' {
+                if depth >= 64 { json::fail(r, "json nesting too deep"); return true; }
+                r.pos += 1;
+                if json::peek(r) == ']' {
+                    r.pos += 1;
+                    expect_val = false;
+                    if depth == 0 { break; }
+                    continue;
+                }
+                st_obj[depth] = false;
+                st_first[depth] = true;
+                st_km[depth] = keys_buf.len;
+                st_om[depth] = offs.len;
+                depth += 1;
+                expect_val = false;
+                continue;
+            } else {
+                json::skip(r);
+                expect_val = false;
+                if depth == 0 { break; }
+                continue;
+            }
+        }
+        if depth == 0 { break; }
+        let top = depth - 1;
+        if st_obj[top] {
+            if !st_first[top] {
+                if c == '}' {
+                    r.pos += 1;
+                    keys_buf.resize(st_km[top], 0);
+                    offs.resize(st_om[top], 0);
+                    lens.resize(st_om[top], 0);
+                    depth -= 1;
+                    if depth == 0 { break; }
+                    continue;
+                }
+                if c != ',' { json::fail(r, "expected ',' or '}'"); return true; }
+                r.pos += 1;
+            }
+            st_first[top] = false;
+            kbuf.clear();
+            let k = json::read_string(r, kbuf);
+            if r.error.len > 0 { return true; }
+            let o0 = st_om[top];
+            for i in o0..offs.len {
+                if lens[i] == k.len && keys_buf[offs[i]..offs[i] + lens[i]] == k { dup = true; }
+            }
+            offs.push(keys_buf.len);
+            lens.push(k.len);
+            keys_buf.append(k);
+            if json::peek(r) != ':' { json::fail(r, "expected ':'"); return true; }
+            r.pos += 1;
+            expect_val = true;
+        } else {
+            if !st_first[top] {
+                if c == ']' {
+                    r.pos += 1;
+                    depth -= 1;
+                    if depth == 0 { break; }
+                    continue;
+                }
+                if c != ',' { json::fail(r, "expected ',' or ']'"); return true; }
+                r.pos += 1;
+            }
+            st_first[top] = false;
+            expect_val = true;
+        }
+    }
+    return dup;
+}
+
 fn apply_json<T>(cfg: T&, json_text: const u8[:]) -> bool, u8[>..] #requires is_struct<T> {
     let trimmed = trim(json_text);
     if trimmed.len == 0 { return true, []; }
+    var r_dup = json::reader(trimmed);
+    let has_dup = json_has_dup_keys(r_dup);
+    if !json::finish(r_dup) { return false, str("config: invalid JSON"); }
+    if has_dup { return false, str("config: duplicate JSON key rejected"); }
     var tmp = copy(cfg);
     let ok, err = json::decode<T>(trimmed, tmp, false, false);
     if !ok { return false, err; }
@@ -111,18 +232,38 @@ fn apply_json<T>(cfg: T&, json_text: const u8[:]) -> bool, u8[>..] #requires is_
     return true, [];
 }
 
-// Atomically applies process environment overrides (`PREFIX_FIELD_NAME`) onto `cfg`.
+// Atomically applies process environment overrides (`PREFIX_FIELD_NAME` + mounted `<KEY>_FILE`) onto `cfg`.
+// Redacts sensitive/secret field values in error messages & zeroes temp buffers on EVERY iteration!
 fn apply_env<T>(cfg: T&, prefix: const u8[:]) -> bool, u8[>..] #requires is_struct<T> {
     var tmp = copy(cfg);
     var key: u8[>..] = [];
+    var fkey: u8[>..] = [];
     var val: u8[>..] = [];
+    var fpath: u8[>..] = [];
+    defer { if val.len > 0 { secure_zero(val[..]); } }
     #for <N, F> in fields<T> {
         make_env_key(prefix, N, key);
-        val.clear();
-        if env(key, val) {
-            if !assign_field(tmp.F, val) {
-                return false, str("config: invalid env ", key, "=", val);
+        fkey.clear(); fkey.append(key[..]); fkey.append("_FILE");
+        if val.len > 0 { secure_zero(val[..]); val.clear(); }
+        var got = env(key, val);
+        if !got {
+            fpath.clear();
+            if env(fkey, fpath) && fpath.len > 0 {
+                if !read_file(fpath[..], val) {
+                    return false, str("config: failed to read secret file for ", fkey);
+                }
+                while val.len > 0 && (val[val.len - 1] == '\n' || val[val.len - 1] == '\r') {
+                    let _ = val.pop();
+                }
+                got = true;
             }
+        }
+        if got {
+            if !assign_field(tmp.F, val) {
+                let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { val[..] };
+                return false, str("config: invalid env ", key, "=", shown);
+            }
+            if is_sensitive_field_name(N) && val.len > 0 { secure_zero(val[..]); val.clear(); }
         }
     }
     cfg = copy(tmp);
@@ -139,7 +280,8 @@ fn apply_env_kv<T>(cfg: T&, prefix: const u8[:], kvs: (const u8[:])[:]) -> bool,
             if kv.len > key.len && kv[..key.len] == key[..] && kv[key.len] == '=' {
                 let raw = kv[key.len + 1..];
                 if !assign_field(tmp.F, raw) {
-                    return false, str("config: invalid env ", key, "=", raw);
+                    let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { raw };
+                    return false, str("config: invalid env ", key, "=", shown);
                 }
             }
         }
@@ -170,12 +312,13 @@ fn apply_args<T>(cfg: T&, args: (const u8[:])[:]) -> bool, u8[>..] #requires is_
                 if flag_matches_field(fname, N) {
                     matched = true;
                     if !assign_field(tmp.F, fval) {
-                        return false, str("config: invalid flag --", fname, "=", fval);
+                        let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { fval };
+                        return false, str("config: invalid flag --", fname, "=", shown);
                     }
                 }
             }
             if !matched {
-                return false, str("config: unknown flag ", arg);
+                return false, str("config: unknown flag --", fname, "=<redacted>");
             }
         } else {
             // Check exact field match first (supports bool fields literally named `no_*`).

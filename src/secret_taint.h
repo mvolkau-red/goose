@@ -26,8 +26,42 @@ struct SecretTaintChecker {
 
     static bool IsExplicitDeclassify(const SFunction *sf) {
         if (!sf) return false;
-        return sf->qname == "secret::expose" || sf->qname == "secret::u64_expose" ||
-               sf->qname == "secret::declassify";
+        return sf->qname == "secret::expose" || sf->qname == "secret::buf_expose" ||
+               sf->qname == "secret::u64_expose" || sf->qname == "secret::declassify";
+    }
+
+    // `53A-SEC-TAINT`: Audited externs whose output is ciphertext/MAC/hash/zeroing (NEVER decryption or identity!).
+    static bool IsTaintSanitizingExtern(const SFunction *sf) {
+        if (!sf || !sf->isextern) return false;
+        string_view cn = sf->cname;
+        auto pfx = [&](string_view p) { return cn.size() >= p.size() && cn.substr(0, p.size()) == p; };
+        return pfx("gs_secure_zero") || pfx("gs_zero_nt") ||
+               pfx("gs_blake3_") || pfx("gs_sha256_") ||
+               cn == "goose_tls_aead_seal" || pfx("goose_tls_jws_") ||
+               pfx("goose_tls_ed25519_") || pfx("goose_tls_kdf_");
+    }
+
+    // `53A-SEC-TAINT`: Direct OS/FS/Net/KV I/O sinks that MUST reject raw `#secret` arguments.
+    static bool IsDirectIoSink(const SFunction *sf) {
+        if (!sf) return false;
+        string_view q = sf->qname;
+        return q == "write_file" || q == "write_file_atomic" || q == "write_stdout" ||
+               q == "write_stderr" || q == "append_file" ||
+               q == "file_write_raw" || q == "child_write_raw" ||
+               q == "exec_raw" || q == "exec_stdin_raw" || q == "spawn_raw" || q == "spawn_ex_raw" ||
+               q == "os::write_file" || q == "os::write_file_atomic" ||
+               q == "os::write_stdout" || q == "os::write_stderr" ||
+               q == "os::file_write_raw" || q == "os::child_write_raw" ||
+               q == "os::exec_raw" || q == "os::exec_stdin_raw" ||
+               q == "os::spawn_raw" || q == "os::spawn_ex_raw" ||
+               q == "tcp::send" || q == "tcp::write" || q == "udp::send" ||
+               q == "io_ring::submit_send" || q == "io_ring::submit_send_zero_copy" ||
+               q == "gfork_kv::kv_put" || q == "gfork_kv::batch_put" ||
+               q == "gfork_kv::kv_put_ttl" || q == "gfork_kv::kv_put_mem" || q == "gfork_kv::kv_put_large" ||
+               q == "http_client::get" || q == "http_client::post" ||
+               q == "http_client::put" || q == "http_client::request" ||
+               q == "http_client::request_ctx" || q == "http_client::request_pooled" ||
+               q == "http_client::request_ctx_pooled";
     }
 
     static bool IsStdlibSecretInternal(const Ast &ast, const SFunction *sf) {
@@ -443,6 +477,32 @@ struct SecretTaintChecker {
                         }
                     }
                 }
+                // `53A-SEC-TAINT`: Bodyless `extern fn` conservatively propagates input taint to all return
+                // slots & mutable out-params AND preserves seeded `ret_deps` (`TypeWholeSecret` returns)!
+                if (!c->spec->body) {
+                    auto rit = ret_deps.find(c->spec);
+                    if (rit != ret_deps.end()) {
+                        out.resize(rit->second.size(), 0ULL);
+                        for (size_t ri = 0; ri < rit->second.size(); ri++)
+                            out[ri] = subst_summary(rit->second[ri], ad);
+                    }
+                    if (!IsTaintSanitizingExtern(c->spec->sf)) {
+                        uint64_t any_ad = 0ULL;
+                        for (auto d : ad) any_ad |= d;
+                        if (any_ad) {
+                            if (propagate_args) {
+                                for (size_t i = 0; i < an.size() && i < c->spec->params.size(); i++) {
+                                    if (IsMutableOutParam(c->spec->params[i]))
+                                        mark_lval_dep(an[i], cur_sp, any_ad, changed);
+                                }
+                            }
+                            size_t nret = c->spec->rets.empty() ? 1 : c->spec->rets.size();
+                            if (out.size() < nret) out.resize(nret, 0ULL);
+                            for (size_t ri = 0; ri < nret; ri++) out[ri] |= any_ad;
+                        }
+                    }
+                    return out;
+                }
                 if (propagate_args) {
                     auto oit = out_deps.find(c->spec);
                     if (oit != out_deps.end()) {
@@ -816,6 +876,15 @@ struct SecretTaintChecker {
                         err_once(an[1]->line, "#secret taint violation: secret-dependent array resize length (timing/length side channel)");
                     } else if (c->builtin == B_EXIT && !an.empty() && is_sec(an[0])) {
                         err_once(an[0]->line, "#secret taint violation: secret-dependent process exit status");
+                    }
+                    if (c->spec && c->spec->sf && IsDirectIoSink(c->spec->sf)) {
+                        for (size_t i = 0; i < an.size(); i++) {
+                            if (is_sec(an[i]) || TypeIsSecret(an[i]->exprtype)) {
+                                err_once(an[i]->line,
+                                         cat("#secret taint violation: cannot pass secret-tainted value to direct I/O sink `",
+                                             c->spec->sf->qname, "` (call secret::declassify explicitly to audit)"));
+                            }
+                        }
                     }
                     if (c->builtin == B_PRINT || c->builtin == B_EPRINT || c->builtin == B_FORMAT ||
                         c->builtin == B_STR || c->builtin == B_TO_BYTES) {

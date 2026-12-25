@@ -61,6 +61,174 @@ trusted fn zeroize(var s: linear SecretBytes) {
     secure_zero(s.data[..]);
 }
 
+// ---- `53A-SEC-TAINT` (SEC-03): Growable `#secret` Buffer (unbounded length, inline 64B + heap, zeroize helper!) ----
+#secret
+sealed struct SecretBuf {
+    len:    i64     = 0,
+    is_dyn: bool    = false,
+    inl:    u8[64]  = [0; 64],
+    dyn:    u8[>..] = [],
+}
+
+fn buf_from_bytes(src: const u8[:]) -> SecretBuf {
+    var b = SecretBuf {};
+    b.len = src.len;
+    if src.len <= 64 {
+        if src.len > 0 { b.inl[..src.len].copy_from(src); }
+    } else {
+        b.is_dyn = true;
+        b.dyn.append(src);
+    }
+    return b;
+}
+
+pure fn buf_len(s: const SecretBuf&) -> i64 { return s.len; }
+
+pure fn buf_expose(s: const SecretBuf&) -> const u8[:] {
+    return if s.is_dyn { s.dyn[..s.len] } else { s.inl[..s.len] };
+}
+
+fn buf_zeroize(s: SecretBuf&) {
+    secure_zero(s.inl[..]);
+    if s.dyn.len > 0 { secure_zero(s.dyn[..]); s.dyn.clear(); }
+    s.is_dyn = false;
+    s.len = 0;
+}
+
+// ---- `53A-SEC-CRYPTO` (SEC-06): Unified Multi-`kid` `KeyRing` & `EnvelopeSeal` (Active + 4 Retired Keys) ----
+// Supersedes fragmented single-key AEAD silos (s3_dr, OIDC GDPR DEK wrapping, Cold-segment AEAD, KMS unwrap)!
+// Wire format: `magic "GFE1"(4) || kid(u32 LE) || salt16(16) || nonce12(12) || ct || tag16` (52 B overhead).
+const ENVELOPE_MAGIC: const u8[:] = "GFE1";
+const KEYRING_MAX_KEYS: i64 = 5; // 1 active + up to 4 retired keys for zero-downtime rotation!
+
+struct KeyRingEntry {
+    kid:   u32    = 0,
+    seq:   u64    = 0,
+    valid: bool   = false,
+    #secret key32: u8[32] = [0; 32],
+}
+
+struct KeyRing {
+    active_kid: u32              = 0,
+    next_seq:   u64              = 1,
+    count:      i64              = 0,
+    keys:       KeyRingEntry[5]  = [KeyRingEntry {}; 5],
+}
+
+fn keyring_add(kr: KeyRing&, kid: u32, key32: const u8[:], make_active: bool = true) -> bool {
+    if kid == 0 || key32.len != 32 { return false; }
+    for i in 0..kr.count {
+        if kr.keys[i].valid && kr.keys[i].kid == kid {
+            kr.keys[i].key32[..].copy_from(key32);
+            kr.keys[i].seq = kr.next_seq;
+            kr.next_seq += 1;
+            if make_active { kr.active_kid = kid; }
+            return true;
+        }
+    }
+    var slot = kr.count;
+    if slot >= KEYRING_MAX_KEYS {
+        // Evict genuinely oldest non-active retired key (minimum `seq`)!
+        slot = -1;
+        var min_seq: u64 = 18446744073709551615;
+        for i in 0..KEYRING_MAX_KEYS {
+            if kr.keys[i].kid != kr.active_kid && kr.keys[i].seq < min_seq {
+                min_seq = kr.keys[i].seq;
+                slot = i;
+            }
+        }
+        if slot < 0 { return false; }
+        secure_zero(kr.keys[slot].key32[..]);
+    } else {
+        kr.count += 1;
+    }
+    kr.keys[slot].kid = kid;
+    kr.keys[slot].seq = kr.next_seq;
+    kr.next_seq += 1;
+    kr.keys[slot].valid = true;
+    kr.keys[slot].key32[..].copy_from(key32);
+    if make_active || kr.active_kid == 0 { kr.active_kid = kid; }
+    return true;
+}
+
+fn keyring_zeroize(kr: KeyRing&) {
+    for i in 0..KEYRING_MAX_KEYS {
+        secure_zero(kr.keys[i].key32[..]);
+        kr.keys[i].valid = false;
+        kr.keys[i].kid = 0;
+    }
+    kr.active_kid = 0;
+    kr.count = 0;
+}
+
+fn keyring_find_slot(kr: const KeyRing&, kid: u32) -> i64 {
+    for i in 0..kr.count {
+        if kr.keys[i].valid && kr.keys[i].kid == kid { return i; }
+    }
+    return -1;
+}
+
+fn keyring_derive_subkey(master32: const u8[:], kid: u32, salt16: const u8[:], subkey_out: u8[32]&) -> bool {
+    var info: u8[24] = [0; 24];
+    info[0] = 'g'; info[1] = 'f'; info[2] = 'e'; info[3] = '1';
+    store_le32(info[..], 4, kid);
+    info[8..24].copy_from(salt16);
+    var dk: u8[>..] = [];
+    defer secure_zero(dk[..]);
+    if !crypto::hkdf_sha256(salt16, master32, info[..], 32, dk) || dk.len != 32 { return false; }
+    subkey_out[..].copy_from(dk[..]);
+    return true;
+}
+
+// Seals `plain` + `aad` under `kr.active_kid` with per-object HKDF subkey + random salt16 & nonce12!
+fn envelope_seal(kr: const KeyRing&, aad: const u8[:], plain: const u8[:], out: u8[>..]&) -> bool {
+    let slot = keyring_find_slot(kr, kr.active_kid);
+    if slot < 0 { return false; }
+    var salt16: u8[16] = [0; 16];
+    var nonce12: u8[12] = [0; 12];
+    if !random_bytes(salt16[..]) || !random_bytes(nonce12[..]) { return false; }
+    var subkey: u8[32] = [0; 32];
+    defer secure_zero(subkey[..]);
+    if !keyring_derive_subkey(kr.keys[slot].key32[..], kr.active_kid, salt16[..], subkey) { return false; }
+
+    var hdr: u8[36] = [0; 36];
+    hdr[0] = 'G'; hdr[1] = 'F'; hdr[2] = 'E'; hdr[3] = '1';
+    store_le32(hdr[..], 4, kr.active_kid);
+    hdr[8..24].copy_from(salt16[..]);
+    hdr[24..36].copy_from(nonce12[..]);
+    var full_aad: u8[>..] = [];
+    full_aad.append(hdr[..]);
+    full_aad.append(aad);
+
+    let start = out.len;
+    out.append(hdr[..]);
+    if !crypto::chacha20_poly1305_seal(subkey[..], nonce12[..], full_aad[..], plain, out) {
+        out.resize(start, 0);
+        return false;
+    }
+    return true;
+}
+
+// Opens a `GFE1` envelope using active OR any retired `kid` in `kr` (returns `(used_kid, ok)`).
+fn envelope_open(kr: const KeyRing&, aad: const u8[:], env_bytes: const u8[:], out: u8[>..]&) -> u32, bool {
+    if env_bytes.len < 52 || env_bytes[0..4] != ENVELOPE_MAGIC { return 0, false; }
+    let kid = load_le32(env_bytes, 4) as! u32;
+    let slot = keyring_find_slot(kr, kid);
+    if slot < 0 { return 0, false; }
+    let salt16 = env_bytes[8..24];
+    let nonce12 = env_bytes[24..36];
+    var subkey: u8[32] = [0; 32];
+    defer secure_zero(subkey[..]);
+    if !keyring_derive_subkey(kr.keys[slot].key32[..], kid, salt16, subkey) { return 0, false; }
+    var full_aad: u8[>..] = [];
+    full_aad.append(env_bytes[0..36]);
+    full_aad.append(aad);
+    if !crypto::chacha20_poly1305_open(subkey[..], nonce12, full_aad[..], env_bytes[36..], out) {
+        return 0, false;
+    }
+    return kid, true;
+}
+
 // ---- Track 39B-F*: HACL*-Style Opaque Constant-Time Scalar (`#secret sealed struct SecretU64`) ----
 // One canonical mask-returning opaque scalar backed by compiler-owned `gs_ct_barrier_u64`:
 // - Blocks `lut[secret]` indexing, `secret / d` division, and raw `<`/`>` branches at typecheck.

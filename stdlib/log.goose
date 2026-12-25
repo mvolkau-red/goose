@@ -136,10 +136,10 @@ fn write_header(out: u8[>..]&, lvl: Level, wall: time::WallSec, msg: const u8[:]
 }
 
 // Emits one RFC 8259 JSONL record with typed structured fields nested under `"fields"`
-// (preventing field-name collisions with reserved header keys) and compile-time `#secret` guard.
+// (preventing field-name collisions with reserved header keys) and compile-time `#secret` + `#pii` guards.
 fn emit<T>(out: u8[>..]&, lg: const Logger&, lvl: Level, wall: time::WallSec,
            msg: const u8[:], fields_v: const T&)
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::emit refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::emit refuses structs transitively holding #secret or #pii"
 {
     if level_rank(lvl) < level_rank(lg.min_level) { return; }
     write_header(out, lvl, wall, msg, lg.trace);
@@ -182,7 +182,7 @@ fn write_header_cached(out: u8[>..]&, tc: TsCache&, lvl: Level, wall: time::Wall
 
 fn emit_cached<T>(out: u8[>..]&, tc: TsCache&, lg: const Logger&, lvl: Level, wall: time::WallSec,
                   msg: const u8[:], fields_v: const T&)
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::emit_cached refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::emit_cached refuses structs transitively holding #secret or #pii"
 {
     if level_rank(lvl) < level_rank(lg.min_level) { return; }
     write_header_cached(out, tc, lvl, wall, msg, lg.trace);
@@ -293,14 +293,57 @@ pure fn level_name(lvl: i64) -> const u8[:] = match lvl {
     _ => "ERROR",
 };
 
+// `53A-SEC-P0` (SEC-05): CRLF-safe + raw bearer/cookie/PEM token scrubber for plain stderr logs!
+fn scrub_log_msg(raw: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var i: i64 = 0;
+    while i < raw.len {
+        if i + 7 <= raw.len && eq_ignore_ascii_case(raw[i..i + 7], "bearer ") {
+            out.append("Bearer <redacted>");
+            i += 7;
+            while i < raw.len && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' && raw[i] != ';' && raw[i] != '"' { i += 1; }
+            continue;
+        }
+        if i + 6 <= raw.len && eq_ignore_ascii_case(raw[i..i + 6], "basic ") {
+            out.append("Basic <redacted>");
+            i += 6;
+            while i < raw.len && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' && raw[i] != ';' && raw[i] != '"' { i += 1; }
+            continue;
+        }
+        if i + 11 <= raw.len && raw[i..i + 11] == "-----BEGIN " {
+            out.append("<redacted-pem>");
+            return;
+        }
+        if i + 10 <= raw.len && eq_ignore_ascii_case(raw[i..i + 10], "__host-sid") {
+            out.append("__Host-sid=<redacted>");
+            i += 10;
+            while i < raw.len && raw[i] != ' ' && raw[i] != ';' && raw[i] != '\r' && raw[i] != '\n' && raw[i] != '"' { i += 1; }
+            continue;
+        }
+        if i + 14 <= raw.len && eq_ignore_ascii_case(raw[i..i + 14], "__host-oidc-tx") {
+            out.append("__Host-oidc-tx=<redacted>");
+            i += 14;
+            while i < raw.len && raw[i] != ' ' && raw[i] != ';' && raw[i] != '\r' && raw[i] != '\n' && raw[i] != '"' { i += 1; }
+            continue;
+        }
+        let c = raw[i];
+        if c == '\r' || c == '\n' { out.push(' '); }
+        else if c < 0x20 || c == 0x7F { out.push('?'); }
+        else { out.push(c); }
+        i += 1;
+    }
+}
+
 fn emit(lvl: i64, msg: const u8[:], file: const u8[:] = "", line: i64 = 0) {
     if lvl < min_level { return; }
     var ts: u8[>..] = [];
     time::format_iso8601(ts, time_ns(), true);
+    var safe_msg: u8[>..] = [];
+    scrub_log_msg(msg, safe_msg);
     if file.len > 0 && line > 0 {
-        eprint(ts, " [", level_name(lvl), "] ", file, ":", line, " ", msg);
+        eprint(ts, " [", level_name(lvl), "] ", file, ":", line, " ", safe_msg[..]);
     } else {
-        eprint(ts, " [", level_name(lvl), "] ", msg);
+        eprint(ts, " [", level_name(lvl), "] ", safe_msg[..]);
     }
 }
 

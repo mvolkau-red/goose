@@ -249,8 +249,24 @@ fn dmax_swap(out: u8[>..]&, target: const u8[:], fragment_html: const u8[:], mod
     out.push('\n');
 }
 
+// `53A-SEC-P0` (WEB-04): Reject unsafe redirect schemes (`javascript:`, `data:`, `//evil`, CRLF)!
+pure fn is_safe_redirect_url(url: const u8[:]) -> bool {
+    if url.len == 0 { return false; }
+    for b in url {
+        if b < 0x20 || b == 0x7F { return false; }
+    }
+    if url[0] == '/' {
+        if url.len >= 2 && (url[1] == '/' || url[1] == '\\') { return false; }
+        return true;
+    }
+    if url.len >= 8 && eq_ignore_ascii_case(url[0..8], "https://") { return true; }
+    if url.len >= 7 && eq_ignore_ascii_case(url[0..7], "http://") { return true; }
+    return false;
+}
+
 fn dmax_redirect(out: u8[>..]&, url: const u8[:]) {
-    write_event(out, "dmax-redirect", "", url);
+    let safe_u: const u8[:] = if is_safe_redirect_url(url) { url } else { "/" };
+    write_event(out, "dmax-redirect", "", safe_u);
 }
 
 fn dmax_trigger(out: u8[>..]&, event_name: const u8[:], detail_json: const u8[:]) {
@@ -756,18 +772,22 @@ pure fn shared_active_count(ss: const SharedStream&) -> i64 {
 }
 
 const SHARED_SSE_MAGIC:     u32 = 0x45535347; // "GSSE" tag disambiguating SSE frames from "GWAL" SharedPages
-const SHARED_SSE_HDR_BYTES: i64 = 8;          // `[magic:4][raw_len:4][raw_sse...]`
+const SHARED_SSE_HDR_BYTES: i64 = 24;         // `[magic:4][raw_len:4][tenant_id:8][topic_hash:8][raw_sse...]`
 
 #if TARGET_OS != "wasi" {
-// Cross-worker zero-copy `SharedPage<u8>` fan-out: freezes `"GSSE"`-tagged `raw_sse` ONCE and delivers
-// O(1) refcount clones to every target worker thread mailbox via `shared_mput` (requires `SharedViewProof`!).
+// Cross-worker zero-copy `SharedPage<u8>` fan-out: freezes `"GSSE"`-tagged `raw_sse` ONCE (with optional
+// `(tenant_id, topic_hash)` scope for fail-closed multi-tenant push isolation!) and delivers O(1) refcount
+// clones to every target worker thread mailbox via `shared_mput` (requires `SharedViewProof`!).
 fn shared_broadcast_workers(ss: SharedStream&, proof: SharedViewProof, raw_sse: const u8[:],
-                            worker_tids: const i64[:], lsn: u64 = 0) -> i64 {
+                            worker_tids: const i64[:], lsn: u64 = 0,
+                            tenant_id: u64 = 0, topic_hash: u64 = 0) -> i64 {
     let _ = proof;
     if raw_sse.len == 0 || raw_sse.len > 0x7FFFFFFF || worker_tids.len == 0 { return 0; }
-    var hdr: u8[8] = [0; 8];
+    var hdr: u8[24] = [0; 24];
     store_le32(hdr[..], 0, SHARED_SSE_MAGIC);
     store_le32(hdr[..], 4, raw_sse.len as u32);
+    store_le64(hdr[..], 8, tenant_id);
+    store_le64(hdr[..], 16, topic_hash);
     let sp, ok = build_shared<u8>(SHARED_SSE_HDR_BYTES + raw_sse.len) { pb =>
         page_write_bytes(pb, 0, hdr[..]) && page_write_bytes(pb, SHARED_SSE_HDR_BYTES, raw_sse)
     };
@@ -788,18 +808,30 @@ fn shared_broadcast_workers(ss: SharedStream&, proof: SharedViewProof, raw_sse: 
     return sent;
 }
 
-// Validates and extracts a `"GSSE"`-tagged worker `SharedPage<u8>` frame into `out` (rejects `"GWAL"` cleanly!).
-fn shared_read_worker_frame(page: const SharedPage<u8>&, out: u8[>..]&) -> bool {
+// Validates and extracts a `"GSSE"`-tagged worker `SharedPage<u8>` frame + `(tenant_id, topic_hash)` scope.
+fn shared_read_worker_frame_scoped(page: const SharedPage<u8>&, out: u8[>..]&,
+                                   out_tenant: u64&, out_topic: u64&) -> bool {
     out.clear();
+    out_tenant = 0;
+    out_topic = 0;
     let nb = shared_bytes(page);
     if nb < SHARED_SSE_HDR_BYTES { return false; }
-    var hdr: u8[8] = [0; 8];
+    var hdr: u8[24] = [0; 24];
     if !shared_read_bytes(page, 0, hdr[..]) { return false; }
     let magic = load_le32(hdr[..], 0);
     let plen = load_le32(hdr[..], 4) as i64;
     if magic != SHARED_SSE_MAGIC || plen <= 0 || plen > nb - SHARED_SSE_HDR_BYTES { return false; }
+    out_tenant = load_le64(hdr[..], 8);
+    out_topic = load_le64(hdr[..], 16);
     out.resize(plen, 0);
     return shared_read_bytes(page, SHARED_SSE_HDR_BYTES, out[..]);
+}
+
+// Validates and extracts a `"GSSE"`-tagged worker `SharedPage<u8>` frame into `out` (rejects `"GWAL"` cleanly!).
+fn shared_read_worker_frame(page: const SharedPage<u8>&, out: u8[>..]&) -> bool {
+    var t: u64 = 0;
+    var h: u64 = 0;
+    return shared_read_worker_frame_scoped(page, out, t, h);
 }
 }
 

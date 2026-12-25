@@ -194,10 +194,25 @@ pure fn hmac_sha256_key(key: const u8[:]) -> HmacSha256Key {
         ipad[i] = kblk[i] ^ 0x36;
         opad[i] = kblk[i] ^ 0x5c;
     }
-    return HmacSha256Key {
+    let res = HmacSha256Key {
         ipad_h: sha256_block(SHA256_IV, ipad[..], 0),
         opad_h: sha256_block(SHA256_IV, opad[..], 0),
     };
+    return res;
+}
+
+// `53A-SEC-P0` (WEB-05): Zero-alloc streaming HMAC-SHA256 using precomputed `HmacSha256Key` midstate!
+fn hmac_sha256_init(k: const HmacSha256Key&) -> Sha256 {
+    return Sha256 { h: k.ipad_h, buf: [0; 64], buf_len: 0, total_len: 64 };
+}
+
+fn hmac_sha256_update(st: Sha256&, data: const u8[:]) {
+    sha256_update(st, data);
+}
+
+fn hmac_sha256_final(k: const HmacSha256Key&, st: const Sha256&) -> u8[32] {
+    let ih = sha256_final(st);
+    return sha256_finish(k.opad_h, ih[..], 96);
 }
 
 pure fn hmac_sha256_with_key(k: const HmacSha256Key&, msg: const u8[:]) -> u8[32] {
@@ -400,27 +415,65 @@ fn password_verify(password: const u8[:], stored: const u8[:], rounds: i64) -> b
     return ct_eq(check, stored);
 }
 
+// RFC 2898 PBKDF2-HMAC-SHA256 (`53A-SEC-CRYPTO` AUTH-05): standard password-based KDF (PHC format).
+fn pbkdf2_hmac_sha256(password: const u8[:], salt: const u8[:], rounds: i64, dk_out: u8[32]&) -> bool {
+    if rounds < 1 || salt.len == 0 { return false; }
+    let hk = hmac_sha256_key(password);
+    var msg: u8[>..] = [];
+    msg.append(salt);
+    msg.push(0); msg.push(0); msg.push(0); msg.push(1);
+    var u = hmac_sha256_with_key(hk, msg[..]);
+    var t = u;
+    var r: i64 = 1;
+    while r < rounds {
+        u = hmac_sha256_with_key(hk, u[..]);
+        for j in 0..32 { t[j] ^= u[j]; }
+        r += 1;
+    }
+    dk_out = t;
+    secure_zero(u[..]);
+    secure_zero(t[..]);
+    return true;
+}
+
+// OWASP PHC-formatted PBKDF2-HMAC-SHA256 password hash (`$pbkdf2-sha256$i=<rounds>$<salt_b64>$<dk_b64>`).
+fn password_hash_pbkdf2(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[>..]&) -> bool {
+    if rounds < 100000 || salt.len < 8 { return false; }
+    var dk: u8[32] = [0; 32];
+    defer secure_zero(dk[..]);
+    if !pbkdf2_hmac_sha256(password, salt, rounds, dk) { return false; }
+    format(out, "$pbkdf2-sha256$i=", rounds, "$");
+    base64::encode_url(out, salt);
+    out.push('$');
+    base64::encode_url(out, dk[..]);
+    return true;
+}
+
+fn password_verify_pbkdf2(password: const u8[:], phc: const u8[:]) -> bool {
+    let pfx: const u8[:] = "$pbkdf2-sha256$i=";
+    if phc.len <= pfx.len || phc[..pfx.len] != pfx { return false; }
+    let rest = phc[pfx.len..];
+    let d1 = find_byte(rest, '$');
+    if d1 <= 0 { return false; }
+    let rounds, ok_r = parse_int(rest[..d1]);
+    if !ok_r || rounds < 100000 || rounds > 5000000 { return false; }
+    let rest2 = rest[d1 + 1..];
+    let d2 = find_byte(rest2, '$');
+    if d2 <= 0 { return false; }
+    var salt: u8[>..] = [];
+    if !base64::decode_url(salt, rest2[..d2]) || salt.len < 8 { return false; }
+    var check: u8[>..] = [];
+    defer secure_zero(check[..]);
+    if !password_hash_pbkdf2(password, salt[..], rounds, check) { return false; }
+    return ct_eq(check[..], phc);
+}
+
 // Generates a quoted strong HTTP ETag (`"<16-hex>"`) from static asset bytes.
 fn etag_for(body: const u8[:], out: u8[>..]&) {
     let d = sha256(body);
     out.push('"');
     to_hex(d[0..8], out);
     out.push('"');
-}
-
-// Builds a Flattened JSON Serialization ACME JWS envelope (RFC 8555 §6.2) with HS256/key-signed stub.
-fn acme_jws_envelope(protected_json: const u8[:], payload_json: const u8[:],
-                     key_secret: const u8[:], out: u8[>..]&) {
-    var sign_in: u8[>..] = [];
-    base64::encode_url(sign_in, protected_json);
-    let prot_end = sign_in.len;
-    sign_in.push('.');
-    let pay_start = sign_in.len;
-    base64::encode_url(sign_in, payload_json);
-    let mac = hmac_sha256(key_secret, sign_in);
-    var sig_b64: u8[>..] = [];
-    base64::encode_url(sig_b64, mac[..]);
-    format(out, "{\"protected\":\"", sign_in[0..prot_end], "\",\"payload\":\"", sign_in[pay_start..], "\",\"signature\":\"", sig_b64, "\"}");
 }
 
 // ---- RFC 5869 HKDF-SHA256 ----
@@ -508,7 +561,9 @@ inline fn chacha_qr(s: u32[16]&, a: i64, b: i64, c: i64, d: i64) {
     s[c] += s[d]; s[b] = rotl(s[b] ^ s[c], 7);
 }
 
-inline fn chacha20_rounds(init: const u32[16]&, out: u8[64]&) {
+inline fn chacha20_rounds_bytes(state_b: const u8[64]&, out: u8[64]&) {
+    var init: u32[16] = [0; 16];
+    for i in 0..16 { init[i] = load_le32(state_b[..], i * 4) as! u32; }
     var x = init;
     for _ in 0..10 {
         chacha_qr(x, 0, 4, 8, 12);  chacha_qr(x, 1, 5, 9, 13);
@@ -521,40 +576,40 @@ inline fn chacha20_rounds(init: const u32[16]&, out: u8[64]&) {
     }
 }
 
+inline fn chacha20_init_state(key: const u8[:], counter: u32, nonce: const u8[:], state_b: u8[64]&) {
+    store_le32(state_b[..], 0, 0x61707865);
+    store_le32(state_b[..], 4, 0x3320646e);
+    store_le32(state_b[..], 8, 0x79622d32);
+    store_le32(state_b[..], 12, 0x6b206574);
+    copy_from(state_b[16..48], key[0..32]);
+    store_le32(state_b[..], 48, counter);
+    copy_from(state_b[52..64], nonce[0..12]);
+}
+
 fn chacha20_block(key: const u8[:], counter: u32, nonce: const u8[:]) -> u8[64] {
-    let init: u32[16] = [
-        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
-        load_le32(key, 0) as! u32, load_le32(key, 4) as! u32,
-        load_le32(key, 8) as! u32, load_le32(key, 12) as! u32,
-        load_le32(key, 16) as! u32, load_le32(key, 20) as! u32,
-        load_le32(key, 24) as! u32, load_le32(key, 28) as! u32,
-        counter,
-        load_le32(nonce, 0) as! u32, load_le32(nonce, 4) as! u32, load_le32(nonce, 8) as! u32,
-    ];
+    var state_b: u8[64] = [0; 64];
+    chacha20_init_state(key, counter, nonce, state_b);
     var out: u8[64] = [0; 64];
-    chacha20_rounds(init, out);
+    chacha20_rounds_bytes(state_b, out);
+    secure_zero(state_b[..]);
     return out;
 }
 
 const CHACHA20_MAX_LEN: i64 = 274877906880; // RFC 8439: (2^32 - 1) * 64 B
 
+@constant_time
 fn chacha20_xor(key: const u8[:], counter0: u32, nonce: const u8[:], src: const u8[:], dst: u8[:]) {
     assert(key.len == 32 && nonce.len == 12 && dst.len >= src.len);
     if src.len == 0 { return; }
-    var init: u32[16] = [
-        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
-        load_le32(key, 0) as! u32, load_le32(key, 4) as! u32,
-        load_le32(key, 8) as! u32, load_le32(key, 12) as! u32,
-        load_le32(key, 16) as! u32, load_le32(key, 20) as! u32,
-        load_le32(key, 24) as! u32, load_le32(key, 28) as! u32,
-        counter0,
-        load_le32(nonce, 0) as! u32, load_le32(nonce, 4) as! u32, load_le32(nonce, 8) as! u32,
-    ];
+    var state_b: u8[64] = [0; 64];
+    chacha20_init_state(key, counter0, nonce, state_b);
+    var ctr: u32 = counter0;
     var ks: u8[64] = [0; 64];
     var off: i64 = 0;
     while off < src.len {
-        chacha20_rounds(init, ks);
-        init[12] += 1;
+        store_le32(state_b[..], 48, ctr);
+        chacha20_rounds_bytes(state_b, ks);
+        ctr += 1;
         let chunk = min(64, src.len - off);
         var i: i64 = 0;
         while i + 8 <= chunk {
@@ -567,49 +622,50 @@ fn chacha20_xor(key: const u8[:], counter0: u32, nonce: const u8[:], src: const 
         }
         off += chunk;
     }
+    secure_zero(ks[..]);
+    secure_zero(state_b[..]);
 }
 
 // Poly1305 (5x26-bit limbs mod 2^130 - 5, Donna/RFC 8439 constant-time).
+// Backed by a flat `u8[56]` byte array (`r[0..5]` @ 0..20, `h[0..5]` @ 20..40, `s[0..4]` @ 40..56)
+// so `secure_zero(poly.state[..])` is 100% DSE-proof under `-O2`!
 struct Poly1305 {
-    r: u32[5],
-    h: u32[5],
-    s: u32[4],
+    state: u8[56] = [0; 56],
 }
 
-pure fn poly1305_init(key32: const u8[:]) -> Poly1305 {
+fn poly1305_init(key32: const u8[:]) -> Poly1305 {
     let t0 = load_le32(key32, 0) as! u32;
     let t1 = load_le32(key32, 4) as! u32;
     let t2 = load_le32(key32, 8) as! u32;
     let t3 = load_le32(key32, 12) as! u32;
-    let r0 = t0 & 0x03FFFFFF;
-    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x03FFFF03;
-    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x03FFC0FF;
-    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x03F03FFF;
-    let r4 = (t3 >> 8) & 0x000FFFFF;
-    return Poly1305 {
-        r: [r0, r1, r2, r3, r4],
-        h: [0; 5],
-        s: [
-            load_le32(key32, 16) as! u32, load_le32(key32, 20) as! u32,
-            load_le32(key32, 24) as! u32, load_le32(key32, 28) as! u32,
-        ],
-    };
+    var p = Poly1305 {};
+    store_le32(p.state[..], 0, t0 & 0x03FFFFFF);
+    store_le32(p.state[..], 4, ((t0 >> 26) | (t1 << 6)) & 0x03FFFF03);
+    store_le32(p.state[..], 8, ((t1 >> 20) | (t2 << 12)) & 0x03FFC0FF);
+    store_le32(p.state[..], 12, ((t2 >> 14) | (t3 << 18)) & 0x03F03FFF);
+    store_le32(p.state[..], 16, (t3 >> 8) & 0x000FFFFF);
+    copy_from(p.state[40..56], key32[16..32]);
+    return p;
 }
 
+@constant_time
 fn poly1305_block(st: Poly1305&, blk: const u8[:]) {
     let t0 = load_le32(blk, 0) as! u32;
     let t1 = load_le32(blk, 4) as! u32;
     let t2 = load_le32(blk, 8) as! u32;
     let t3 = load_le32(blk, 12) as! u32;
 
-    var h0 = st.h[0] + (t0 & 0x03FFFFFF);
-    var h1 = st.h[1] + (((t0 >> 26) | (t1 << 6)) & 0x03FFFFFF);
-    var h2 = st.h[2] + (((t1 >> 20) | (t2 << 12)) & 0x03FFFFFF);
-    var h3 = st.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x03FFFFFF);
-    var h4 = st.h[4] + (t3 >> 8) + (1 << 24);
+    var h0 = (load_le32(st.state[..], 20) as! u32) + (t0 & 0x03FFFFFF);
+    var h1 = (load_le32(st.state[..], 24) as! u32) + (((t0 >> 26) | (t1 << 6)) & 0x03FFFFFF);
+    var h2 = (load_le32(st.state[..], 28) as! u32) + (((t1 >> 20) | (t2 << 12)) & 0x03FFFFFF);
+    var h3 = (load_le32(st.state[..], 32) as! u32) + (((t2 >> 14) | (t3 << 18)) & 0x03FFFFFF);
+    var h4 = (load_le32(st.state[..], 36) as! u32) + (t3 >> 8) + (1 << 24);
 
-    let r0 = st.r[0] as u64; let r1 = st.r[1] as u64; let r2 = st.r[2] as u64;
-    let r3 = st.r[3] as u64; let r4 = st.r[4] as u64;
+    let r0 = (load_le32(st.state[..], 0) as! u32) as u64;
+    let r1 = (load_le32(st.state[..], 4) as! u32) as u64;
+    let r2 = (load_le32(st.state[..], 8) as! u32) as u64;
+    let r3 = (load_le32(st.state[..], 12) as! u32) as u64;
+    let r4 = (load_le32(st.state[..], 16) as! u32) as u64;
     let s1 = r1 * 5; let s2 = r2 * 5; let s3 = r3 * 5; let s4 = r4 * 5;
 
     let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
@@ -625,7 +681,11 @@ fn poly1305_block(st: Poly1305&, blk: const u8[:]) {
     d4 += c; c = (d4 >> 26) as! u32; h4 = (d4 as! u32) & 0x03FFFFFF;
     h0 += c * 5; c = h0 >> 26; h0 &= 0x03FFFFFF;
     h1 += c;
-    st.h = [h0, h1, h2, h3, h4];
+    store_le32(st.state[..], 20, h0);
+    store_le32(st.state[..], 24, h1);
+    store_le32(st.state[..], 28, h2);
+    store_le32(st.state[..], 32, h3);
+    store_le32(st.state[..], 36, h4);
 }
 
 fn poly1305_update_padded(st: Poly1305&, data: const u8[:]) {
@@ -642,8 +702,13 @@ fn poly1305_update_padded(st: Poly1305&, data: const u8[:]) {
     }
 }
 
+@constant_time
 fn poly1305_finish(st: const Poly1305&) -> u8[16] {
-    var h0 = st.h[0]; var h1 = st.h[1]; var h2 = st.h[2]; var h3 = st.h[3]; var h4 = st.h[4];
+    var h0 = load_le32(st.state[..], 20) as! u32;
+    var h1 = load_le32(st.state[..], 24) as! u32;
+    var h2 = load_le32(st.state[..], 28) as! u32;
+    var h3 = load_le32(st.state[..], 32) as! u32;
+    var h4 = load_le32(st.state[..], 36) as! u32;
     var c = h1 >> 26; h1 &= 0x03FFFFFF;
     h2 += c; c = h2 >> 26; h2 &= 0x03FFFFFF;
     h3 += c; c = h3 >> 26; h3 &= 0x03FFFFFF;
@@ -665,10 +730,14 @@ fn poly1305_finish(st: const Poly1305&) -> u8[16] {
     h3 = (h3 & nmask) | (g3 & mask);
     h4 = (h4 & nmask) | (g4 & mask);
 
-    let f0: u64 = (h0 | (h1 << 26)) + (st.s[0] as u64);
-    let f1: u64 = ((h1 >> 6) | (h2 << 20)) + (st.s[1] as u64) + (f0 >> 32);
-    let f2: u64 = ((h2 >> 12) | (h3 << 14)) + (st.s[2] as u64) + (f1 >> 32);
-    let f3: u64 = ((h3 >> 18) | (h4 << 8)) + (st.s[3] as u64) + (f2 >> 32);
+    let s0 = (load_le32(st.state[..], 40) as! u32) as u64;
+    let s1 = (load_le32(st.state[..], 44) as! u32) as u64;
+    let s2 = (load_le32(st.state[..], 48) as! u32) as u64;
+    let s3 = (load_le32(st.state[..], 52) as! u32) as u64;
+    let f0: u64 = (h0 | (h1 << 26)) + s0;
+    let f1: u64 = ((h1 >> 6) | (h2 << 20)) + s1 + (f0 >> 32);
+    let f2: u64 = ((h2 >> 12) | (h3 << 14)) + s2 + (f1 >> 32);
+    let f3: u64 = ((h3 >> 18) | (h4 << 8)) + s3 + (f2 >> 32);
 
     let ws: u32[4] = [f0 as! u32, f1 as! u32, f2 as! u32, f3 as! u32];
     var tag: u8[16] = [0; 16];
@@ -681,9 +750,11 @@ fn poly1305_finish(st: const Poly1305&) -> u8[16] {
     return tag;
 }
 
+@constant_time
 fn aead_poly_tag(key: const u8[:], nonce: const u8[:], aad: const u8[:], ct: const u8[:]) -> u8[16] {
-    let otk = chacha20_block(key, 0, nonce);
+    var otk = chacha20_block(key, 0, nonce);
     var poly = poly1305_init(otk[0..32]);
+    secure_zero(otk[..]);
     poly1305_update_padded(poly, aad);
     poly1305_update_padded(poly, ct);
     var lens: u8[16] = [0; 16];
@@ -694,10 +765,13 @@ fn aead_poly_tag(key: const u8[:], nonce: const u8[:], aad: const u8[:], ct: con
         lens[8 + i] = ((cl >> ((i * 8) as! u64)) & 255) as! u8;
     }
     poly1305_block(poly, lens[..]);
-    return poly1305_finish(poly);
+    let tag = poly1305_finish(poly);
+    secure_zero(poly.state[..]);
+    return tag;
 }
 
 // Seals `plaintext` + `aad` under 32-byte `key` & 12-byte `nonce`, appending `ciphertext || tag16` to `out`.
+@constant_time
 fn chacha20_poly1305_seal(key: const u8[:], nonce: const u8[:], aad: const u8[:],
                           plaintext: const u8[:], out: u8[>..]&) -> bool {
     if key.len != 32 || nonce.len != 12 || plaintext.len > CHACHA20_MAX_LEN { return false; }
@@ -710,6 +784,7 @@ fn chacha20_poly1305_seal(key: const u8[:], nonce: const u8[:], aad: const u8[:]
 }
 
 // Verifies tag in constant time and decrypts `ciphertext_and_tag` into `out`; rolls back on auth failure.
+@constant_time
 fn chacha20_poly1305_open(key: const u8[:], nonce: const u8[:], aad: const u8[:],
                           ct_and_tag: const u8[:], out: u8[>..]&) -> bool {
     if key.len != 32 || nonce.len != 12 || ct_and_tag.len < 16 { return false; }

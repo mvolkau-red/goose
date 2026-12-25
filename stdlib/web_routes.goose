@@ -313,8 +313,20 @@ fn emit_router() {
                               " requires `oidc_extract_viewer(ctx: web_rt::Ctx&) -> oidc::VerifiedViewer, bool`"));
                 }
                 // Fixed zero-coupling authenticated pipeline:
-                // DbrRope (when not already checked by `dispatch_with_shedder`) -> oidc_extract_viewer (#cold 401
-                // including fail-closed `viewer_sub(__v).len == 0` guard) -> RYW -> handler.
+                // DbrRope -> Auto-CSRF Fetch-Metadata on mutating routes (opt-out `#csrf_exempt`) ->
+                // oidc_extract_viewer (#cold 401 including fail-closed `viewer_sub(__v).len == 0` guard) -> RYW -> handler.
+                var csrf_exempt = false;
+                for an in notes {
+                    if decl_str(pool, an.owner) == rn.owner &&
+                       (decl_str(pool, an.name) == "csrf_exempt" || decl_str(pool, an.name) == "web::csrf_exempt") {
+                        csrf_exempt = true; break;
+                    }
+                }
+                let is_mut_method = rt.method[..] == "POST" || rt.method[..] == "PUT" ||
+                                    rt.method[..] == "PATCH" || rt.method[..] == "DELETE";
+                if is_mut_method && !csrf_exempt {
+                    bcode.append("if !web_rt::check_mutating_csrf(ctx) { web_rt::send_bytes(ctx, port, ctx.wbuf, 403, \"text/plain\", \"csrf rejected\"); return; } ");
+                }
                 bcode.append("if ctx.dbr_on && !ctx.shed_tracked { ctx.dbr_seq += 1; if !ilp::dbr_admit(ctx.dbr_rope, path, ctx.dbr_priority_hi, ctx.dbr_seq) { http::abort_response(port); web_rt::send_503_retry_after(ctx, ctx.wbuf, 1, \"overloaded\"); return; } } ");
                 format(bcode, "let __v, __vok = ", extract_fn, "(ctx); if !__vok || oidc::viewer_sub(__v).len == 0 { web_rt::send_401_cold(ctx, port); return; } ");
                 if has_ryw_wait {

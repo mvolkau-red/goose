@@ -261,35 +261,42 @@ fn parse_cert_json(raw: const u8[:], ci: CertInfo&) -> bool {
     var r = json::reader(raw);
     var scratch: u8[>..] = [];
     var csv_ok = true;
-    json::each_member(r) { k =>
-        if k == "schema" { read_json_str_into(r, ci.schema, scratch); }
-        else if k == "verdict" { read_json_str_into(r, ci.verdict, scratch); }
-        else if k == "mode" { read_json_str_into(r, ci.mode, scratch); }
-        else if k == "text_blake3" { read_json_str_into(r, ci.text_blake3, scratch); }
-        else if k == "spec_lock_blake3" { read_json_str_into(r, ci.spec_lock_blake3, scratch); }
-        else if k == "hardened_spec_lock_blake3" { read_json_str_into(r, ci.hardened_spec_lock, scratch); }
-        else if k == "claims_receipt_blake3" { read_json_str_into(r, ci.claims_receipt_blake3, scratch); }
-        else if k == "cas_merkle_root" { read_json_str_into(r, ci.cas_merkle_root, scratch); }
-        else if k == "asm_verify_blake3" { read_json_str_into(r, ci.asm_verify_blake3, scratch); }
-        else if k == "model_mmr_blake3" { read_json_str_into(r, ci.model_mmr_blake3, scratch); }
-        else if k == "dice_cdi_blake3" { read_json_str_into(r, ci.dice_cdi_blake3, scratch); }
-        else if k == "sig_alg" { read_json_str_into(r, ci.sig_alg, scratch); }
-        else if k == "sig_b64" { read_json_str_into(r, ci.sig_b64, scratch); }
-        else if k == "pub_key_pem" { read_json_str_into(r, ci.pub_key_pem, scratch); }
-        else if k == "assumed_extern_fns" { if !read_json_str_csv(r, ci.assumed_extern_csv, scratch) { csv_ok = false; } }
-        else if k == "trusted_fns" { if !read_json_str_csv(r, ci.trusted_fns_csv, scratch) { csv_ok = false; } }
-        else if k == "comptime_tcb_fns" { if !read_json_str_csv(r, ci.comptime_tcb_csv, scratch) { csv_ok = false; } }
-        else if k == "partial_recursive_fns" { if !read_json_str_csv(r, ci.partial_recursive_csv, scratch) { csv_ok = false; } }
-        else if k == "contracts_proved" { ci.contracts_proved = json::read_int(r); }
-        else if k == "contracts_total" { ci.contracts_total = json::read_int(r); }
-        else if k == "laws_proved" { ci.laws_proved = json::read_int(r); }
-        else if k == "bce_elided" { ci.bce_elided = json::read_int(r); }
-        else if k == "surviving_traps" { ci.surviving_traps = json::read_int(r); }
-        else if k == "gpu_kernels_proved" { ci.gpu_kernels_proved = json::read_int(r); }
-        else if k == "gpu_kernels_total" { ci.gpu_kernels_total = json::read_int(r); }
-        else if k == "fp_contract" { read_json_str_into(r, ci.fp_contract, scratch); }
-        else if k == "hw_leaves_receipt_blake3" { read_json_str_into(r, ci.hw_leaves_receipt, scratch); }
+    var seen_mask: u64 = 0;
+    // `53A-SEC-P0` (CLU-05): Use `each_member_decoded` + fail-closed duplicate-key rejection!
+    json::each_member_decoded(r) { k =>
+        var bit: u64 = 0;
+        if k == "schema" { bit = 1 << 0; read_json_str_into(r, ci.schema, scratch); }
+        else if k == "verdict" { bit = 1 << 1; read_json_str_into(r, ci.verdict, scratch); }
+        else if k == "mode" { bit = 1 << 2; read_json_str_into(r, ci.mode, scratch); }
+        else if k == "text_blake3" { bit = 1 << 3; read_json_str_into(r, ci.text_blake3, scratch); }
+        else if k == "spec_lock_blake3" { bit = 1 << 4; read_json_str_into(r, ci.spec_lock_blake3, scratch); }
+        else if k == "hardened_spec_lock_blake3" { bit = 1 << 5; read_json_str_into(r, ci.hardened_spec_lock, scratch); }
+        else if k == "claims_receipt_blake3" { bit = 1 << 6; read_json_str_into(r, ci.claims_receipt_blake3, scratch); }
+        else if k == "cas_merkle_root" { bit = 1 << 7; read_json_str_into(r, ci.cas_merkle_root, scratch); }
+        else if k == "asm_verify_blake3" { bit = 1 << 8; read_json_str_into(r, ci.asm_verify_blake3, scratch); }
+        else if k == "model_mmr_blake3" { bit = 1 << 9; read_json_str_into(r, ci.model_mmr_blake3, scratch); }
+        else if k == "dice_cdi_blake3" { bit = 1 << 10; read_json_str_into(r, ci.dice_cdi_blake3, scratch); }
+        else if k == "sig_alg" { bit = 1 << 11; read_json_str_into(r, ci.sig_alg, scratch); }
+        else if k == "sig_b64" { bit = 1 << 12; read_json_str_into(r, ci.sig_b64, scratch); }
+        else if k == "pub_key_pem" { bit = 1 << 13; read_json_str_into(r, ci.pub_key_pem, scratch); }
+        else if k == "assumed_extern_fns" { bit = 1 << 14; if !read_json_str_csv(r, ci.assumed_extern_csv, scratch) { csv_ok = false; } }
+        else if k == "trusted_fns" { bit = 1 << 15; if !read_json_str_csv(r, ci.trusted_fns_csv, scratch) { csv_ok = false; } }
+        else if k == "comptime_tcb_fns" { bit = 1 << 16; if !read_json_str_csv(r, ci.comptime_tcb_csv, scratch) { csv_ok = false; } }
+        else if k == "partial_recursive_fns" { bit = 1 << 17; if !read_json_str_csv(r, ci.partial_recursive_csv, scratch) { csv_ok = false; } }
+        else if k == "contracts_proved" { bit = 1 << 18; ci.contracts_proved = json::read_int(r); }
+        else if k == "contracts_total" { bit = 1 << 19; ci.contracts_total = json::read_int(r); }
+        else if k == "laws_proved" { bit = 1 << 20; ci.laws_proved = json::read_int(r); }
+        else if k == "bce_elided" { bit = 1 << 21; ci.bce_elided = json::read_int(r); }
+        else if k == "surviving_traps" { bit = 1 << 22; ci.surviving_traps = json::read_int(r); }
+        else if k == "gpu_kernels_proved" { bit = 1 << 23; ci.gpu_kernels_proved = json::read_int(r); }
+        else if k == "gpu_kernels_total" { bit = 1 << 24; ci.gpu_kernels_total = json::read_int(r); }
+        else if k == "fp_contract" { bit = 1 << 25; read_json_str_into(r, ci.fp_contract, scratch); }
+        else if k == "hw_leaves_receipt_blake3" { bit = 1 << 26; read_json_str_into(r, ci.hw_leaves_receipt, scratch); }
         else { json::skip(r); }
+        if bit != 0 {
+            if (seen_mask & bit) != 0 { json::fail(r, "duplicate certificate JSON key"); }
+            seen_mask |= bit;
+        }
     };
     return json::finish(r) && csv_ok && ci.schema[..] == "gfork.cert.v1";
 }

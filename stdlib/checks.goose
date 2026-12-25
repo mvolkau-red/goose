@@ -2784,8 +2784,12 @@ fn suite(profile: const u8[:] = "default") {
     if has_hot { no_alloc_hot(""); }
     if profile == "default" {
         // Auto-activated checks above suffice for default profile.
-    } else if profile == "web" || profile == "fullstack" {
+    } else if profile == "web" {
         forbid_blocking_in_handlers("handle_", "web::Route");
+    } else if profile == "fullstack" {
+        forbid_blocking_in_handlers("handle_", "web::Route");
+        sec_hygiene();
+        policy_enforced();
     } else if profile == "gpu" {
         if !has_hot { no_alloc_hot(""); }
     } else if profile == "wasm" {
@@ -2796,5 +2800,130 @@ fn suite(profile: const u8[:] = "default") {
         check_error("<checks::suite>", 1,
                     str("checks::suite: unknown profile `", profile,
                         "` (expected default|web|fullstack|gpu|wasm|stdlib)"));
+    }
+}
+
+// `53A-SEC-TAINT` (LNT-01): Static InfoSec Hygiene Gate (`#check #run checks::sec_hygiene()`).
+// Flags non-stdlib struct fields whose names indicate secret material without `#secret` (opt-out `#non_secret`)!
+pure fn field_name_looks_secret(nm: const u8[:]) -> bool {
+    return nm == "secret" || nm == "password" || nm == "passwd" || nm == "client_secret" ||
+           nm == "secret_key" || nm == "auth_token" || nm == "api_key" || nm == "private_key" ||
+           ends_with(nm, "_secret") || ends_with(nm, "_password") || ends_with(nm, "_privkey");
+}
+
+fn sec_hygiene() {
+    let pool = decl_pool();
+    let fields = decl_fields();
+    let notes = decl_notes();
+    for fl in fields {
+        let ffile = decl_str(pool, fl.file);
+        if path_contains(ffile, "stdlib/") { continue; }
+        let fname = decl_str(pool, fl.name);
+        if !field_name_looks_secret(fname) { continue; }
+        let owner = decl_str(pool, fl.owner);
+        let fq = str(owner, ".", fname);
+        var tagged = false;
+        for n in notes {
+            let no = decl_str(pool, n.owner);
+            let nn = decl_str(pool, n.name);
+            if (no == fq[..] || no == owner) && (nn == "secret" || nn == "non_secret" || nn == "public") {
+                tagged = true;
+                break;
+            }
+        }
+        if !tagged {
+            check_error(ffile, fl.line,
+                        str("checks::sec_hygiene: field `", fq[..],
+                            "` looks like secret material but lacks `#secret` (add `#secret` or `#non_secret`)"));
+        }
+    }
+}
+
+// `53A-SEC-WEB-POL` (POL-04): Unbypassable transitive `#policy` Enforcement Gate on `#web::*` Route Handlers!
+// Rejects any `#web::*` handler that transitively mutates a `#policy`-annotated record (`<Rec>_insert`/`_update`/`_delete`/`_put`)
+// without transitively invoking `<Rec>_can_write` (unless explicitly opted out with `#unchecked_policy`).
+fn policy_enforced() {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+
+    var pol_recs: (const u8[:])[>..] = [];
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        if nn == "policy" || nn == "gfork::policy" {
+            let own = decl_str(pool, n.owner);
+            if own.len > 0 && find_byte(own, '.') < 0 { pol_recs.push(base_name(own)); }
+        }
+    }
+    if pol_recs.len == 0 { return; }
+
+    var is_web_h: bool[>..] = [];
+    var is_exempt: bool[>..] = [];
+    is_web_h.resize(fns.len, false);
+    is_exempt.resize(fns.len, false);
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        let own = decl_str(pool, n.owner);
+        if starts_with(nn, "web::") || nn == "web" || nn == "route" || nn == "route_mut" {
+            for i in 0..fns.len { if decl_str(pool, fns[i].name) == own { is_web_h[i] = true; } }
+        } else if nn == "unchecked_policy" {
+            for i in 0..fns.len { if decl_str(pool, fns[i].name) == own { is_exempt[i] = true; } }
+        }
+    }
+    let nvals = decl_note_values();
+    for nv in nvals {
+        let tn = decl_str(pool, nv.type_name);
+        let own = decl_str(pool, nv.owner);
+        if own.len > 0 && (tn == "web::Route" || base_name(tn) == "Route") {
+            for i in 0..fns.len { if decl_str(pool, fns[i].name) == own { is_web_h[i] = true; } }
+        }
+    }
+    var vis: bool[>..] = [];
+    var q: i64[>..] = [];
+    for fi in 0..fns.len {
+        if !is_web_h[fi] || is_exempt[fi] { continue; }
+        // BFS transitive reachability cone from `#web::*` handler `fi` (cannot bypass via helper function!).
+        vis.clear(); vis.resize(fns.len, false);
+        q.clear();
+        vis[fi] = true;
+        q.push(fi);
+        var qh: i64 = 0;
+        while qh < q.len {
+            let u = q[qh]; qh += 1;
+            for e in edges {
+                if e.caller == u && e.callee >= 0 && e.callee < fns.len && !vis[e.callee] {
+                    vis[e.callee] = true;
+                    q.push(e.callee);
+                }
+            }
+        }
+        let mut_line: i64 = if fi < locs.len { locs[fi].line } else { 1 };
+        let mut_file: const u8[:] = if fi < locs.len { decl_str(pool, locs[fi].file) } else { "<policy>" };
+        for pr in pol_recs {
+            let ins_nm = str(pr, "_insert");
+            let upd_nm = str(pr, "_update");
+            let del_nm = str(pr, "_delete");
+            let put_nm = str(pr, "_put");
+            let chk_nm = str(pr, "_can_write");
+            var calls_mut = false;
+            var calls_chk = false;
+            for v in q {
+                if v == fi { continue; }
+                let cn = base_name(decl_str(pool, fns[v].name));
+                if cn == ins_nm[..] || cn == upd_nm[..] || cn == del_nm[..] || cn == put_nm[..] {
+                    calls_mut = true;
+                } else if starts_with(cn, chk_nm[..]) {
+                    calls_chk = true;
+                }
+            }
+            if calls_mut && !calls_chk {
+                check_error(mut_file, mut_line,
+                            str("checks::policy_enforced: #web handler `", decl_str(pool, fns[fi].name),
+                                "` mutates #policy record `", pr, "` without calling `", chk_nm[..],
+                                "` (call policy gate or annotate `#unchecked_policy`)"));
+            }
+        }
     }
 }

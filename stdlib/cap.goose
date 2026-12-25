@@ -195,3 +195,24 @@ fn net_allowed(n: Net&, host: const u8[:]) -> bool {
     let next = host[n.host_prefix.len];
     return next == '/' || next == ':' || next == '?' || next == '#';
 }
+
+// `53A-SEC-TAINT` (CAP-03): `<32 B` `.rodata` OS Confinement Profile manifest for `54A` Landlock/seccomp activation!
+struct ConfinementProfile {
+    schema_v:     u32 = 1,
+    allowed_caps: u64 = 0,
+    allow_io:     u8  = 0,
+    allow_extern: u8  = 0,
+    allow_thread: u8  = 0,
+    rsv0:         u8  = 0,
+}
+
+pure fn confinement_profile_from_caps(allowed_caps: u64) -> ConfinementProfile {
+    return ConfinementProfile {
+        schema_v:     1,
+        allowed_caps: allowed_caps,
+        allow_io:     if (allowed_caps & CAP_IO) != 0 { 1 } else { 0 },
+        allow_extern: if (allowed_caps & CAP_EXTERN) != 0 { 1 } else { 0 },
+        allow_thread: if (allowed_caps & CAP_THREAD) != 0 { 1 } else { 0 },
+        rsv0:         0,
+    };
+}

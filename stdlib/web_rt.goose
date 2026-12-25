@@ -325,24 +325,36 @@ struct TxBuf {
 
 // Allocated from `h2_data_pool` ONLY for HTTP/2 requests carrying DATA frames (`POST /echo`, `POST /api/...`).
 struct H2StreamReq {
-    sid:               u32       = 0,
-    method_len:        u16       = 0,
-    path_len:          u16       = 0,
-    query_len:         u16       = 0,
-    auth_len:          u16       = 0,
-    traceparent_len:   u16       = 0,
-    x_gfork_lsn_len:   u16       = 0,
-    last_event_id_len: u16       = 0,
-    body_len:          i32       = 0,
-    accept_enc:        u8        = 0,
-    method:            u8[16]    = [0; 16],
-    path:              u8[256]   = [0; 256],
-    query:             u8[1024]  = [0; 1024],
-    auth:              u8[512]   = [0; 512],
-    traceparent:       u8[64]    = [0; 64],
-    x_gfork_lsn:       u8[32]    = [0; 32],
-    last_event_id:     u8[64]    = [0; 64],
-    body:              u8[16384] = [0; 16384],
+    sid:                u32       = 0,
+    method_len:         u16       = 0,
+    path_len:           u16       = 0,
+    query_len:          u16       = 0,
+    auth_len:           u16       = 0,
+    traceparent_len:    u16       = 0,
+    x_gfork_lsn_len:    u16       = 0,
+    last_event_id_len:  u16       = 0,
+    cookie_len:         u16       = 0,
+    origin_len:         u16       = 0,
+    sec_fetch_site_len: u16       = 0,
+    host_len:           u16       = 0,
+    if_none_match_len:  u16       = 0,
+    range_len:          u16       = 0,
+    body_len:           i32       = 0,
+    accept_enc:         u8        = 0,
+    method:             u8[16]    = [0; 16],
+    path:               u8[256]   = [0; 256],
+    query:              u8[1024]  = [0; 1024],
+    auth:               u8[512]   = [0; 512],
+    traceparent:        u8[64]    = [0; 64],
+    x_gfork_lsn:        u8[32]    = [0; 32],
+    last_event_id:      u8[64]    = [0; 64],
+    cookie:             u8[2048]  = [0; 2048],
+    origin:             u8[256]   = [0; 256],
+    sec_fetch_site:     u8[32]    = [0; 32],
+    host:               u8[256]   = [0; 256],
+    if_none_match:      u8[128]   = [0; 128],
+    range:              u8[64]    = [0; 64],
+    body:               u8[16384] = [0; 16384],
 }
 
 struct PendingWrite {
@@ -868,10 +880,24 @@ fn ws_fanout_shared_frame(ring: i64, sidxs: const i64[:], gens: const i64[:],
     return ws_fanout_shared_page(ring, sidxs, gens, sp, credit);
 }
 
-// Stage 43B: Cross-worker zero-copy WebSocket broadcast via `shared_clone` + `shared_mput` (1 allocation for all workers!).
-fn ws_broadcast_workers(worker_tids: const i64[:], opcode: u8, payload: const u8[:]) -> i64 {
+const SHARED_WS_SCOPED_MAGIC: u32 = 0x31535747; // "GWS1": `[magic:4][tenant_id:8][topic_hash:8][ws_frame...]`
+const SHARED_WS_SCOPED_HDR:   i64 = 20;
+
+// Stage 43B / `53A-SEC-P0` (POL-03): Cross-worker zero-copy WebSocket broadcast via `shared_clone` + `shared_mput`
+// (carries 20B `"GWS1"` `(tenant_id, topic_hash)` header whenever scoped so fanout is fail-closed per tenant!).
+fn ws_broadcast_workers(worker_tids: const i64[:], opcode: u8, payload: const u8[:],
+                        tenant_id: u64 = 0, topic_hash: u64 = 0) -> i64 {
     if worker_tids.len <= 0 { return 0; }
-    let sp, ok = ws_freeze_frame(opcode, payload);
+    var frame: u8[>..] = [];
+    if tenant_id != 0 || topic_hash != 0 {
+        var hdr: u8[20] = [0; 20];
+        store_le32(hdr[..], 0, SHARED_WS_SCOPED_MAGIC);
+        store_le64(hdr[..], 4, tenant_id);
+        store_le64(hdr[..], 12, topic_hash);
+        frame.append(hdr[..]);
+    }
+    ws::write_frame(frame, opcode, payload);
+    let sp, ok = sse::shared_freeze_bytes(frame[..]);
     defer shared_release(sp);
     if !ok { return 0; }
     var sent: i64 = 0;
@@ -945,11 +971,17 @@ root struct Ctx {
     h2_in_method: u8[>..]                       = [],
     h2_in_path:   u8[>..]                       = [],
     h2_in_query:  u8[>..]                       = [],
-    h2_in_auth:          u8[>..]                       = [],
-    h2_in_traceparent:   u8[>..]                       = [],
-    h2_in_gfork_lsn:     u8[>..]                       = [],
-    h2_in_last_event_id: u8[>..]                       = [],
-    h2_in_body:          u8[>..]                       = [],
+    h2_in_auth:           u8[>..]                       = [],
+    h2_in_traceparent:    u8[>..]                       = [],
+    h2_in_gfork_lsn:      u8[>..]                       = [],
+    h2_in_last_event_id:  u8[>..]                       = [],
+    h2_in_cookie:         u8[>..]                       = [],
+    h2_in_origin:         u8[>..]                       = [],
+    h2_in_sec_fetch_site: u8[>..]                       = [],
+    h2_in_host:           u8[>..]                       = [],
+    h2_in_if_none_match:  u8[>..]                       = [],
+    h2_in_range:          u8[>..]                       = [],
+    h2_in_body:           u8[>..]                       = [],
     upgrade_mode:        u8                            = CONN_HTTP,
     ws_opcode:           u8                            = 0,
     ws_in_payload:       u8[>..]                       = [],
@@ -968,6 +1000,7 @@ root struct Ctx {
     br_ws:        brotli::BrotliWorkspace[>..]  = [],
     gz_ws:        gzip::GzipWorkspace[>..]      = [],
     db_path:      u8[>..]                       = [],
+    push_scopes:  PushSlotScope[>..]            = [],
     pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
 }
 
@@ -1275,6 +1308,24 @@ fn req_header(ctx: const Ctx&, name: const u8[:]) -> const u8[:] {
             return if ctx.h2_from_buf { ctx.h2_in_last_event_id[..] } else { http::h2_req_last_event_id(ctx.h2_req) };
         }
         if eq_ignore_ascii_case(name, "authorization") { return auth_header(ctx); }
+        if eq_ignore_ascii_case(name, "cookie") {
+            return if ctx.h2_from_buf { ctx.h2_in_cookie[..] } else { http::h2_req_cookie(ctx.h2_req) };
+        }
+        if eq_ignore_ascii_case(name, "origin") {
+            return if ctx.h2_from_buf { ctx.h2_in_origin[..] } else { http::h2_req_origin(ctx.h2_req) };
+        }
+        if eq_ignore_ascii_case(name, "sec-fetch-site") {
+            return if ctx.h2_from_buf { ctx.h2_in_sec_fetch_site[..] } else { http::h2_req_sec_fetch_site(ctx.h2_req) };
+        }
+        if eq_ignore_ascii_case(name, "host") {
+            return if ctx.h2_from_buf { ctx.h2_in_host[..] } else { http::h2_req_host(ctx.h2_req) };
+        }
+        if eq_ignore_ascii_case(name, "if-none-match") {
+            return if ctx.h2_from_buf { ctx.h2_in_if_none_match[..] } else { http::h2_req_if_none_match(ctx.h2_req) };
+        }
+        if eq_ignore_ascii_case(name, "range") {
+            return if ctx.h2_from_buf { ctx.h2_in_range[..] } else { http::h2_req_range(ctx.h2_req) };
+        }
         return "";
     }
     let h1b = ctx_h1_buf(ctx);
@@ -1386,6 +1437,14 @@ fn connect_parse_route(path: const u8[:]) -> const u8[:], const u8[:], bool {
     return svc, meth, true;
 }
 
+pure fn hex_nib_ct(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return 10 + (c - 'a'); }
+    if c >= 'A' && c <= 'F' { return 10 + (c - 'A'); }
+    return -1;
+}
+
+// `53A-SEC-P0` (WEB-05): Zero-alloc streaming HMAC-SHA256 + CT raw 32-byte compare (0 secret-indexed hex LUT!).
 fn webhook_verify_hmac(secret: const u8[:], ts_hdr: const u8[:], sig_hex: const u8[:],
                        body: const u8[:], now_wall_sec: i64, max_skew_sec: i64 = 300) -> bool {
     if secret.len == 0 || ts_hdr.len == 0 || ts_hdr.len > 18 || sig_hex.len != 64 || max_skew_sec < 0 {
@@ -1402,21 +1461,74 @@ fn webhook_verify_hmac(secret: const u8[:], ts_hdr: const u8[:], sig_hex: const 
         (ts as! u64) - (now_wall_sec as! u64)
     };
     if diff > (max_skew_sec as! u64) { return false; }
-    var msg: u8[>..] = [];
-    msg.append(ts_hdr); msg.push('.'); msg.append(body);
-    let mac = crypto::hmac_sha256(secret, msg[..]);
-    let hex = "0123456789abcdef";
-    var want: u8[64] = [0; 64];
-    var got_lc: u8[64] = [0; 64];
+    var sig_raw: u8[32] = [0; 32];
     for i in 0..32 {
-        want[i * 2] = hex[(mac[i] >> 4) as i64];
-        want[i * 2 + 1] = hex[(mac[i] & 15) as i64];
+        let hi = hex_nib_ct(sig_hex[i * 2]);
+        let lo = hex_nib_ct(sig_hex[i * 2 + 1]);
+        if hi < 0 || lo < 0 { return false; }
+        sig_raw[i] = ((hi << 4) | lo) as! u8;
     }
-    for i in 0..64 {
-        let c = sig_hex[i];
-        got_lc[i] = if c >= 'A' && c <= 'F' { c + 32 } else { c };
+    let hk = crypto::hmac_sha256_key(secret);
+    var st = crypto::hmac_sha256_init(hk);
+    crypto::hmac_sha256_update(st, ts_hdr);
+    crypto::hmac_sha256_update(st, ".");
+    crypto::hmac_sha256_update(st, body);
+    let mac = crypto::hmac_sha256_final(hk, st);
+    return crypto::ct_eq(mac[..], sig_raw[..]);
+}
+
+// `53A-SEC-WEB-POL` (WEB-03): 95/5 OWASP Security Headers + Strict CORS Allowlist (`0.0%` Dragrace tax!).
+fn append_owasp_sec_headers(w: u8[>..]&, is_tls: bool = false, csp: const u8[:] = "default-src 'self'") {
+    w.append("\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nCross-Origin-Opener-Policy: same-origin");
+    if is_tls { w.append("\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains"); }
+    if csp.len > 0 && find_byte(csp, '\r') < 0 && find_byte(csp, '\n') < 0 {
+        w.append("\r\nContent-Security-Policy: ");
+        w.append(csp);
     }
-    return crypto::ct_eq(want[..], got_lc[..]);
+}
+
+pure fn cors_origin_allowed(origin: const u8[:], allow_csv: const u8[:]) -> bool {
+    if origin.len == 0 || allow_csv.len == 0 { return false; }
+    if find_byte(origin, '\r') >= 0 || find_byte(origin, '\n') >= 0 { return false; }
+    var p: i64 = 0;
+    while p < allow_csv.len {
+        let c = find_byte(allow_csv[p..], ',');
+        let end = if c >= 0 { p + c } else { allow_csv.len };
+        let tok = trim(allow_csv[p..end]);
+        if tok.len > 0 && tok != "*" && eq_ignore_ascii_case(origin, tok) { return true; }
+        p = if c >= 0 { end + 1 } else { allow_csv.len };
+    }
+    return false;
+}
+
+// `53A-SEC-P0` (POL-03): Per-connection tenant/topic scope for SSE/WS live push isolation!
+struct PushSlotScope {
+    tenant_id:  u64 = 0,
+    topic_hash: u64 = 0,
+    roles_mask: u64 = 0,
+}
+
+pure fn push_fanout_allowed(slot: const PushSlotScope&, frame_tenant: u64, frame_topic: u64) -> bool {
+    // Fail-closed: tenant-scoped frames NEVER leak to other tenants or anonymous slots!
+    if frame_tenant != 0 && slot.tenant_id != frame_tenant { return false; }
+    if frame_topic != 0 && slot.topic_hash != frame_topic { return false; }
+    return true;
+}
+
+const MAX_PUSH_SLOTS_PER_TENANT: i64 = 64;
+
+fn ctx_bind_push_slot(ctx: Ctx&, sidx: i64, tenant_id: u64, topic_hash: u64 = 0, roles_mask: u64 = 0) -> bool {
+    if sidx < 0 || sidx > 65536 { return false; }
+    if tenant_id != 0 {
+        var tcnt: i64 = 0;
+        for i in 0..ctx.push_scopes.len {
+            if i != sidx && ctx.push_scopes[i].tenant_id == tenant_id { tcnt += 1; }
+        }
+        if tcnt >= MAX_PUSH_SLOTS_PER_TENANT { return false; }
+    }
+    if ctx.push_scopes.len <= sidx { ctx.push_scopes.resize(sidx + 1, PushSlotScope {}); }
+    ctx.push_scopes[sidx] = PushSlotScope { tenant_id: tenant_id, topic_hash: topic_hash, roles_mask: roles_mask };
+    return true;
 }
 
 // On-demand HTTP/1.1 & HTTP/2 `X-Gfork-LSN` request header parser for authenticated RYW routes (reuses `req_header`).
@@ -1554,8 +1666,44 @@ fn open_live_sse(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     }
 }
 
-// Stage 53A (`CP-207b`): Promotes current H1 GET request to RFC 6455 `CONN_WS` mode on valid upgrade headers!
-fn ws_upgrade_ctx(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&) -> bool {
+// Stage 53A (`CP-207b` + `53A-SEC-P0` WEB-03): Promotes current H1 GET request to RFC 6455 `CONN_WS` mode
+// on valid upgrade headers AND validates `Origin` (blocking Cross-Site WebSocket Hijacking / CSWSH!).
+fn ws_origin_matches(origin: const u8[:], allowed_origin: const u8[:], host_hdr: const u8[:]) -> bool {
+    if allowed_origin.len > 0 {
+        return origin.len > 0 && cors_origin_allowed(origin, allowed_origin);
+    }
+    if origin.len == 0 { return true; } // Non-browser clients omit Origin unless allowlist is explicitly required
+    if host_hdr.len == 0 { return false; }
+    // Extract host[:port] from `http(s)://<host[:port]>`
+    var p: i64 = 0;
+    if origin.len >= 8 && eq_ignore_ascii_case(origin[0..8], "https://") { p = 8; }
+    else if origin.len >= 7 && eq_ignore_ascii_case(origin[0..7], "http://") { p = 7; }
+    else { return false; }
+    return eq_ignore_ascii_case(origin[p..], host_hdr);
+}
+
+// `53A-SEC-P0` (WEB-03): Auto-CSRF Fetch-Metadata + Origin + non-cookie Bearer guard for mutating routes!
+// Enforces same-origin on browser requests (rejects `cross-site` / `same-site` / mismatched `Origin`),
+// and allows non-browser API requests without Fetch-Metadata/Origin ONLY with explicit `Authorization` and no `Cookie`.
+fn check_mutating_csrf(ctx: const Ctx&) -> bool {
+    let sfs = req_header(ctx, "sec-fetch-site");
+    let orig = req_header(ctx, "origin");
+    let host = req_header(ctx, "host");
+    if sfs.len > 0 {
+        if eq_ignore_ascii_case(sfs, "same-origin") || eq_ignore_ascii_case(sfs, "none") {
+            if orig.len > 0 { return ws_origin_matches(orig, "", host); }
+            return true;
+        }
+        return false; // Rejects "cross-site", "same-site" (subdomain CSRF), and unknown values fail-closed!
+    }
+    if orig.len > 0 {
+        return ws_origin_matches(orig, "", host);
+    }
+    return auth_header(ctx).len > 0 && req_header(ctx, "cookie").len == 0;
+}
+
+fn ws_upgrade_ctx(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
+                  allowed_origin: const u8[:] = "") -> bool {
     if ctx.is_h2 {
         send_bytes(ctx, port, w, 426, "text/plain", "upgrade requires HTTP/1.1");
         return false;
@@ -1563,6 +1711,12 @@ fn ws_upgrade_ctx(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&) -> bo
     let key = req_header(ctx, "sec-websocket-key");
     let up = req_header(ctx, "upgrade");
     let cn = req_header(ctx, "connection");
+    let orig = req_header(ctx, "origin");
+    let host = req_header(ctx, "host");
+    if !ws_origin_matches(orig, allowed_origin, host) {
+        send_bytes(ctx, port, w, 403, "text/plain", "forbidden websocket origin");
+        return false;
+    }
     if ctx_method(ctx) != "GET" || key.len != 24 || !contains_token_ci(up, "websocket") ||
        !contains_token_ci(cn, "upgrade") || !valid_ws_key_b64(key) {
         send_bytes(ctx, port, w, 400, "text/plain", "invalid websocket upgrade");
@@ -1600,17 +1754,19 @@ pure fn parse_http_range(hdr: const u8[:], total_len: i64) -> i64, i64, bool {
     return st, min(en, total_len - 1), true;
 }
 
-// Stage 53A (`CP-207b`): HTTP/1.1 `ETag` `304 Not Modified` + `206 Partial Content` / `416` zero-copy responder!
+// Stage 53A (`CP-207b` + `53A-SEC-P0` WEB-04): HTTP/1.1 `ETag` `304` + `206`/`416` responder (CRLF-safe!).
 fn send_range_or_etag(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                       ctype: const u8[:], etag: const u8[:], data: const u8[:]) {
+    let safe_ctype: const u8[:] = if find_byte(ctype, '\r') < 0 && find_byte(ctype, '\n') < 0 { ctype } else { "application/octet-stream" };
+    let safe_etag: const u8[:] = if find_byte(etag, '\r') < 0 && find_byte(etag, '\n') < 0 { etag } else { "" };
     if ctx.is_h2 {
-        send_bytes(ctx, port, w, 200, ctype, data);
+        send_bytes(ctx, port, w, 200, safe_ctype, data);
         return;
     }
     let inm = req_header(ctx, "if-none-match");
-    if etag.len > 0 && inm.len > 0 && inm == etag {
+    if safe_etag.len > 0 && inm.len > 0 && inm == safe_etag {
         http::abort_response(port);
-        format(w, "HTTP/1.1 304 Not Modified\r\nETag: ", etag, "\r\nContent-Length: 0\r\nConnection: ",
+        format(w, "HTTP/1.1 304 Not Modified\r\nETag: ", safe_etag, "\r\nContent-Length: 0\r\nConnection: ",
                if ctx.keep_alive { "keep-alive" } else { "close" }, "\r\n\r\n");
         return;
     }
@@ -1625,23 +1781,23 @@ fn send_range_or_etag(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
             return;
         }
         let slice = data[st..en + 1];
-        format(w, "HTTP/1.1 206 Partial Content\r\nContent-Type: ", ctype,
+        format(w, "HTTP/1.1 206 Partial Content\r\nContent-Type: ", safe_ctype,
                "\r\nAccept-Ranges: bytes\r\nContent-Range: bytes ", st, "-", en, "/", data.len);
-        if etag.len > 0 { format(w, "\r\nETag: ", etag); }
+        if safe_etag.len > 0 { format(w, "\r\nETag: ", safe_etag); }
         format(w, "\r\nContent-Length: ", slice.len, "\r\nConnection: ",
                if ctx.keep_alive { "keep-alive" } else { "close" }, "\r\n\r\n");
         w.append(slice);
         return;
     }
-    if etag.len > 0 {
+    if safe_etag.len > 0 {
         http::abort_response(port);
-        format(w, "HTTP/1.1 200 OK\r\nContent-Type: ", ctype, "\r\nAccept-Ranges: bytes\r\nETag: ", etag,
+        format(w, "HTTP/1.1 200 OK\r\nContent-Type: ", safe_ctype, "\r\nAccept-Ranges: bytes\r\nETag: ", safe_etag,
                "\r\nContent-Length: ", data.len, "\r\nConnection: ",
                if ctx.keep_alive { "keep-alive" } else { "close" }, "\r\n\r\n");
         w.append(data);
         return;
     }
-    send_bytes(ctx, port, w, 200, ctype, data);
+    send_bytes(ctx, port, w, 200, safe_ctype, data);
 }
 
 // Stage 53A (`CP-207b`): Streaming multipart `/blobs/uploads` accumulator lifting the 256 KiB `TxBuf` cap!
@@ -2261,7 +2417,9 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
             }
             if magic == sse::SHARED_SSE_MAGIC {
                 var raw_ev: u8[>..] = [];
-                let ok_ev = sse::shared_read_worker_frame(sp, raw_ev);
+                var f_ten: u64 = 0;
+                var f_top: u64 = 0;
+                let ok_ev = sse::shared_read_worker_frame_scoped(sp, raw_ev, f_ten, f_top);
                 shared_release(sp);
                 if ok_ev && raw_ev.len > 0 {
                     ctx.wbuf.clear();
@@ -2269,8 +2427,12 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
                     ctx.wbuf.append(raw_ev[..]);
                     http::end_chunk(cp, ctx.wbuf);
                     for si in 0..slots.len {
-                        // Only send H1 chunked frames to HTTP/1.1 `CONN_SSE` sockets (never corrupt H2!).
+                        // Only send H1 chunked frames to HTTP/1.1 `CONN_SSE` sockets (never corrupt H2!)
+                        // AND enforce per-frame `(f_ten, f_top)` tenant/topic isolation (`53A-SEC-P0` POL-03)!
                         if slots[si].fd < 0 || slots[si].conn_mode != CONN_SSE || slots[si].is_h2 { continue; }
+                        let slot_sc = if si < ctx.push_scopes.len { ctx.push_scopes[si] } else { PushSlotScope {} };
+                        if !push_fanout_allowed(slot_sc, f_ten, f_top) { continue; }
+                        if f_ten == 0 && f_top == 0 && (slot_sc.tenant_id != 0 || slot_sc.topic_hash != 0) { continue; }
                         if si < slot_credits.len && ilp::credit_acquire(slot_credits[si], 1) {
                             if !io_ring::submit_send(ring, si, slots[si].gen, ctx.wbuf[..]) {
                                 let _ = ilp::credit_release(slot_credits[si], 1);
@@ -2281,9 +2443,28 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
                 }
                 continue;
             }
-            // Otherwise broadcast frozen RFC 6455 WS SharedPage using PER-SLOT `slot_credits[si]` (0 HoL blocking!).
+            if magic == SHARED_WS_SCOPED_MAGIC && pg.len > SHARED_WS_SCOPED_HDR {
+                let f_ten = binary::u64le(pg, 4);
+                let f_top = binary::u64le(pg, 12);
+                let pay_len = pg.len - SHARED_WS_SCOPED_HDR;
+                for si in 0..slots.len {
+                    if slots[si].fd < 0 || slots[si].conn_mode != CONN_WS { continue; }
+                    let slot_sc = if si < ctx.push_scopes.len { ctx.push_scopes[si] } else { PushSlotScope {} };
+                    if !push_fanout_allowed(slot_sc, f_ten, f_top) { continue; }
+                    if si < slot_credits.len && ilp::credit_acquire(slot_credits[si], 1) {
+                        if !io_ring::submit_send_shared(ring, si, slots[si].gen, sp, SHARED_WS_SCOPED_HDR, pay_len) {
+                            let _ = ilp::credit_release(slot_credits[si], 1);
+                        }
+                    }
+                }
+                shared_release(sp);
+                continue;
+            }
+            // Unscoped frozen RFC 6455 WS SharedPage: fail-closed, deliver ONLY to unscoped `CONN_WS` slots!
             for si in 0..slots.len {
                 if slots[si].fd < 0 || slots[si].conn_mode != CONN_WS { continue; }
+                let slot_sc = if si < ctx.push_scopes.len { ctx.push_scopes[si] } else { PushSlotScope {} };
+                if slot_sc.tenant_id != 0 || slot_sc.topic_hash != 0 { continue; }
                 if si < slot_credits.len {
                     let _ = send_shared_page(ring, si, slots[si].gen, sp, slot_credits[si]);
                 }
@@ -2526,6 +2707,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         slots[sidx].recv_muted = false;
         if sidx < slot_credits.len { slot_credits[sidx] = ilp::credit_new(conn_credit_cap); }
         if sidx < slot_tenants.len { slot_tenants[sidx] = 0; }
+        if sidx < ctx.push_scopes.len { ctx.push_scopes[sidx] = PushSlotScope {}; }
     }
 
     fn maybe_resume_recv(sidx: i64, g: i64) {
@@ -2612,9 +2794,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         return flow_ok;
     }
 
-    fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], tracep: const u8[:],
-                            glsn: const u8[:], leid: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
+    fn dispatch_h2_buffered(sidx: i64, h2r: const H2StreamReq&) -> bool {
         let hi = slots[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
@@ -2624,9 +2804,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             min(h2_pool.items[hi].flow.conn_send_win, h2_pool.items[hi].flow.init_stream_win)
         } else { -1 };
         ctx.h2_fast_sent = 0;
-        ctx.h2_sid = sid;
+        ctx.h2_sid = h2r.sid;
         ctx.keep_alive = true;
-        ctx.accept_enc = accept_enc;
+        ctx.accept_enc = h2r.accept_enc;
         ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
         ctx.conn_fd = sidx;
@@ -2636,14 +2816,21 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.paused = false;
         ctx.upgrade_mode = CONN_HTTP;
         ctx.ws_opcode = 0;
-        ctx.h2_in_method.clear(); ctx.h2_in_method.append(meth);
+        let path = h2r.path[0..h2r.path_len as i64];
+        ctx.h2_in_method.clear(); ctx.h2_in_method.append(h2r.method[0..h2r.method_len as i64]);
         ctx.h2_in_path.clear(); ctx.h2_in_path.append(path);
-        ctx.h2_in_query.clear(); ctx.h2_in_query.append(query);
-        ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(auth);
-        ctx.h2_in_traceparent.clear(); ctx.h2_in_traceparent.append(tracep);
-        ctx.h2_in_gfork_lsn.clear(); ctx.h2_in_gfork_lsn.append(glsn);
-        ctx.h2_in_last_event_id.clear(); ctx.h2_in_last_event_id.append(leid);
-        ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
+        ctx.h2_in_query.clear(); ctx.h2_in_query.append(h2r.query[0..h2r.query_len as i64]);
+        ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(h2r.auth[0..h2r.auth_len as i64]);
+        ctx.h2_in_traceparent.clear(); ctx.h2_in_traceparent.append(h2r.traceparent[0..h2r.traceparent_len as i64]);
+        ctx.h2_in_gfork_lsn.clear(); ctx.h2_in_gfork_lsn.append(h2r.x_gfork_lsn[0..h2r.x_gfork_lsn_len as i64]);
+        ctx.h2_in_last_event_id.clear(); ctx.h2_in_last_event_id.append(h2r.last_event_id[0..h2r.last_event_id_len as i64]);
+        ctx.h2_in_cookie.clear(); ctx.h2_in_cookie.append(h2r.cookie[0..h2r.cookie_len as i64]);
+        ctx.h2_in_origin.clear(); ctx.h2_in_origin.append(h2r.origin[0..h2r.origin_len as i64]);
+        ctx.h2_in_sec_fetch_site.clear(); ctx.h2_in_sec_fetch_site.append(h2r.sec_fetch_site[0..h2r.sec_fetch_site_len as i64]);
+        ctx.h2_in_host.clear(); ctx.h2_in_host.append(h2r.host[0..h2r.host_len as i64]);
+        ctx.h2_in_if_none_match.clear(); ctx.h2_in_if_none_match.append(h2r.if_none_match[0..h2r.if_none_match_len as i64]);
+        ctx.h2_in_range.clear(); ctx.h2_in_range.append(h2r.range[0..h2r.range_len as i64]);
+        ctx.h2_in_body.clear(); ctx.h2_in_body.append(h2r.body[0..h2r.body_len as i64]);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
         if ctx.upgrade_mode != CONN_HTTP { slots[sidx].conn_mode = ctx.upgrade_mode; }
         ctx.h2_flow_on = false;
@@ -2654,7 +2841,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_fast_win = -1;
         var flow_ok = true;
         if ctx.h2_has_body {
-            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
+            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, h2r.sid, ctx.h2_body[..], now_sec);
             ctx.h2_has_body = false;
         }
         if ctx.paused { slots[sidx].in_flight += 1; }
@@ -2715,8 +2902,16 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     let tracep = http::h2_req_traceparent(ctx.h2_req);
                     let glsn = http::h2_req_gfork_lsn(ctx.h2_req);
                     let leid = http::h2_req_last_event_id(ctx.h2_req);
+                    let ck = http::h2_req_cookie(ctx.h2_req);
+                    let orig = http::h2_req_origin(ctx.h2_req);
+                    let sfs = http::h2_req_sec_fetch_site(ctx.h2_req);
+                    let host = http::h2_req_host(ctx.h2_req);
+                    let inm = http::h2_req_if_none_match(ctx.h2_req);
+                    let rng = http::h2_req_range(ctx.h2_req);
                     if slots[sidx].h2_d_idx >= 0 || meth.len > 16 || path.len > 256 || query.len > 1024 ||
-                       auth.len > 512 || tracep.len > 64 || glsn.len > 32 || leid.len > 64 {
+                       auth.len > 512 || tracep.len > 64 || glsn.len > 32 || leid.len > 64 ||
+                       ck.len > 2048 || orig.len > 256 || sfs.len > 32 || host.len > 256 ||
+                       inm.len > 128 || rng.len > 64 {
                         return -1;
                     }
                     let di = bp_alloc(h2d_pool, H2StreamReq { .. });
@@ -2729,6 +2924,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     h2d_pool.items[di].traceparent_len = tracep.len as! u16;
                     h2d_pool.items[di].x_gfork_lsn_len = glsn.len as! u16;
                     h2d_pool.items[di].last_event_id_len = leid.len as! u16;
+                    h2d_pool.items[di].cookie_len = ck.len as! u16;
+                    h2d_pool.items[di].origin_len = orig.len as! u16;
+                    h2d_pool.items[di].sec_fetch_site_len = sfs.len as! u16;
+                    h2d_pool.items[di].host_len = host.len as! u16;
+                    h2d_pool.items[di].if_none_match_len = inm.len as! u16;
+                    h2d_pool.items[di].range_len = rng.len as! u16;
                     h2d_pool.items[di].body_len = 0;
                     h2d_pool.items[di].accept_enc = ctx.h2_req.accept_enc;
                     if meth.len > 0 { copy_from(h2d_pool.items[di].method[0..meth.len], meth); }
@@ -2738,6 +2939,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     if tracep.len > 0 { copy_from(h2d_pool.items[di].traceparent[0..tracep.len], tracep); }
                     if glsn.len > 0 { copy_from(h2d_pool.items[di].x_gfork_lsn[0..glsn.len], glsn); }
                     if leid.len > 0 { copy_from(h2d_pool.items[di].last_event_id[0..leid.len], leid); }
+                    if ck.len > 0 { copy_from(h2d_pool.items[di].cookie[0..ck.len], ck); }
+                    if orig.len > 0 { copy_from(h2d_pool.items[di].origin[0..orig.len], orig); }
+                    if sfs.len > 0 { copy_from(h2d_pool.items[di].sec_fetch_site[0..sfs.len], sfs); }
+                    if host.len > 0 { copy_from(h2d_pool.items[di].host[0..host.len], host); }
+                    if inm.len > 0 { copy_from(h2d_pool.items[di].if_none_match[0..inm.len], inm); }
+                    if rng.len > 0 { copy_from(h2d_pool.items[di].range[0..rng.len], rng); }
                 }
             } else if fh.ftype == http::H2_RST_STREAM && fh.stream_id != 0 {
                 h2_flow_rst_stream(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id);
@@ -2771,24 +2978,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     if dlen > 0 { copy_from(h2d_pool.items[di].body[cur..cur + dlen], payload[d_off..d_end]); }
                     h2d_pool.items[di].body_len = (cur + dlen) as! i32;
                     if end_stream {
-                        let ml = h2d_pool.items[di].method_len as i64;
-                        let pl = h2d_pool.items[di].path_len as i64;
-                        let ql = h2d_pool.items[di].query_len as i64;
-                        let al = h2d_pool.items[di].auth_len as i64;
-                        let tpl = h2d_pool.items[di].traceparent_len as i64;
-                        let gln = h2d_pool.items[di].x_gfork_lsn_len as i64;
-                        let lel = h2d_pool.items[di].last_event_id_len as i64;
-                        let bl = h2d_pool.items[di].body_len as i64;
-                        let aenc = h2d_pool.items[di].accept_enc;
-                        let ok_f = dispatch_h2_buffered(sidx, fh.stream_id,
-                                                        h2d_pool.items[di].method[0..ml],
-                                                        h2d_pool.items[di].path[0..pl],
-                                                        h2d_pool.items[di].query[0..ql],
-                                                        h2d_pool.items[di].auth[0..al],
-                                                        h2d_pool.items[di].traceparent[0..tpl],
-                                                        h2d_pool.items[di].x_gfork_lsn[0..gln],
-                                                        h2d_pool.items[di].last_event_id[0..lel],
-                                                        h2d_pool.items[di].body[0..bl], aenc);
+                        let ok_f = dispatch_h2_buffered(sidx, h2d_pool.items[di]);
                         bp_free(h2d_pool, di);
                         slots[sidx].h2_d_idx = -1;
                         if !ok_f { return -1; }
@@ -3285,6 +3475,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         }
         pool.items[sidx].fd = -1;
         if sidx < slot_tenants.len { slot_tenants[sidx] = 0; }
+        if sidx < ctx.push_scopes.len { ctx.push_scopes[sidx] = PushSlotScope {}; }
         bp_free(pool, sidx);
         http_io::close(lp, fd);
     }
@@ -3436,9 +3627,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         return flow_ok;
     }
 
-    fn dispatch_h2_buffered(sidx: i64, sid: u32, meth: const u8[:], path: const u8[:],
-                            query: const u8[:], auth: const u8[:], tracep: const u8[:],
-                            glsn: const u8[:], leid: const u8[:], body: const u8[:], accept_enc: u8) -> bool {
+    fn dispatch_h2_buffered(sidx: i64, h2r: const H2StreamReq&) -> bool {
         let hi = pool.items[sidx].h2_idx as i64;
         ctx.is_h2 = true;
         ctx.h2_from_buf = true;
@@ -3448,9 +3637,9 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             min(h2_pool.items[hi].flow.conn_send_win, h2_pool.items[hi].flow.init_stream_win)
         } else { -1 };
         ctx.h2_fast_sent = 0;
-        ctx.h2_sid = sid;
+        ctx.h2_sid = h2r.sid;
         ctx.keep_alive = true;
-        ctx.accept_enc = accept_enc;
+        ctx.accept_enc = h2r.accept_enc;
         ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
         ctx.conn_fd = pool.items[sidx].fd;
@@ -3460,14 +3649,21 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.paused = false;
         ctx.upgrade_mode = CONN_HTTP;
         ctx.ws_opcode = 0;
-        ctx.h2_in_method.clear(); ctx.h2_in_method.append(meth);
+        let path = h2r.path[0..h2r.path_len as i64];
+        ctx.h2_in_method.clear(); ctx.h2_in_method.append(h2r.method[0..h2r.method_len as i64]);
         ctx.h2_in_path.clear(); ctx.h2_in_path.append(path);
-        ctx.h2_in_query.clear(); ctx.h2_in_query.append(query);
-        ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(auth);
-        ctx.h2_in_traceparent.clear(); ctx.h2_in_traceparent.append(tracep);
-        ctx.h2_in_gfork_lsn.clear(); ctx.h2_in_gfork_lsn.append(glsn);
-        ctx.h2_in_last_event_id.clear(); ctx.h2_in_last_event_id.append(leid);
-        ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
+        ctx.h2_in_query.clear(); ctx.h2_in_query.append(h2r.query[0..h2r.query_len as i64]);
+        ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(h2r.auth[0..h2r.auth_len as i64]);
+        ctx.h2_in_traceparent.clear(); ctx.h2_in_traceparent.append(h2r.traceparent[0..h2r.traceparent_len as i64]);
+        ctx.h2_in_gfork_lsn.clear(); ctx.h2_in_gfork_lsn.append(h2r.x_gfork_lsn[0..h2r.x_gfork_lsn_len as i64]);
+        ctx.h2_in_last_event_id.clear(); ctx.h2_in_last_event_id.append(h2r.last_event_id[0..h2r.last_event_id_len as i64]);
+        ctx.h2_in_cookie.clear(); ctx.h2_in_cookie.append(h2r.cookie[0..h2r.cookie_len as i64]);
+        ctx.h2_in_origin.clear(); ctx.h2_in_origin.append(h2r.origin[0..h2r.origin_len as i64]);
+        ctx.h2_in_sec_fetch_site.clear(); ctx.h2_in_sec_fetch_site.append(h2r.sec_fetch_site[0..h2r.sec_fetch_site_len as i64]);
+        ctx.h2_in_host.clear(); ctx.h2_in_host.append(h2r.host[0..h2r.host_len as i64]);
+        ctx.h2_in_if_none_match.clear(); ctx.h2_in_if_none_match.append(h2r.if_none_match[0..h2r.if_none_match_len as i64]);
+        ctx.h2_in_range.clear(); ctx.h2_in_range.append(h2r.range[0..h2r.range_len as i64]);
+        ctx.h2_in_body.clear(); ctx.h2_in_body.append(h2r.body[0..h2r.body_len as i64]);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
         if ctx.upgrade_mode != CONN_HTTP { pool.items[sidx].conn_mode = ctx.upgrade_mode; }
         ctx.h2_flow_on = false;
@@ -3478,7 +3674,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         ctx.h2_fast_win = -1;
         var flow_ok = true;
         if ctx.h2_has_body {
-            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, sid, ctx.h2_body[..], now_sec);
+            flow_ok = h2_write_data_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, h2r.sid, ctx.h2_body[..], now_sec);
             ctx.h2_has_body = false;
         }
         if ctx.paused { pool.items[sidx].in_flight += 1; }
@@ -3539,9 +3735,17 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     let tracep = http::h2_req_traceparent(ctx.h2_req);
                     let glsn = http::h2_req_gfork_lsn(ctx.h2_req);
                     let leid = http::h2_req_last_event_id(ctx.h2_req);
+                    let ck = http::h2_req_cookie(ctx.h2_req);
+                    let orig = http::h2_req_origin(ctx.h2_req);
+                    let sfs = http::h2_req_sec_fetch_site(ctx.h2_req);
+                    let host = http::h2_req_host(ctx.h2_req);
+                    let inm = http::h2_req_if_none_match(ctx.h2_req);
+                    let rng = http::h2_req_range(ctx.h2_req);
                     // shortcut: 1 active H2 DATA stream per connection; reject concurrent or oversized headers.
                     if pool.items[sidx].h2_d_idx >= 0 || meth.len > 16 || path.len > 256 || query.len > 1024 ||
-                       auth.len > 512 || tracep.len > 64 || glsn.len > 32 || leid.len > 64 {
+                       auth.len > 512 || tracep.len > 64 || glsn.len > 32 || leid.len > 64 ||
+                       ck.len > 2048 || orig.len > 256 || sfs.len > 32 || host.len > 256 ||
+                       inm.len > 128 || rng.len > 64 {
                         return -1;
                     }
                     let di = bp_alloc(h2d_pool, H2StreamReq { .. });
@@ -3554,6 +3758,12 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     h2d_pool.items[di].traceparent_len = tracep.len as! u16;
                     h2d_pool.items[di].x_gfork_lsn_len = glsn.len as! u16;
                     h2d_pool.items[di].last_event_id_len = leid.len as! u16;
+                    h2d_pool.items[di].cookie_len = ck.len as! u16;
+                    h2d_pool.items[di].origin_len = orig.len as! u16;
+                    h2d_pool.items[di].sec_fetch_site_len = sfs.len as! u16;
+                    h2d_pool.items[di].host_len = host.len as! u16;
+                    h2d_pool.items[di].if_none_match_len = inm.len as! u16;
+                    h2d_pool.items[di].range_len = rng.len as! u16;
                     h2d_pool.items[di].body_len = 0;
                     h2d_pool.items[di].accept_enc = ctx.h2_req.accept_enc;
                     if meth.len > 0 { copy_from(h2d_pool.items[di].method[0..meth.len], meth); }
@@ -3563,6 +3773,12 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     if tracep.len > 0 { copy_from(h2d_pool.items[di].traceparent[0..tracep.len], tracep); }
                     if glsn.len > 0 { copy_from(h2d_pool.items[di].x_gfork_lsn[0..glsn.len], glsn); }
                     if leid.len > 0 { copy_from(h2d_pool.items[di].last_event_id[0..leid.len], leid); }
+                    if ck.len > 0 { copy_from(h2d_pool.items[di].cookie[0..ck.len], ck); }
+                    if orig.len > 0 { copy_from(h2d_pool.items[di].origin[0..orig.len], orig); }
+                    if sfs.len > 0 { copy_from(h2d_pool.items[di].sec_fetch_site[0..sfs.len], sfs); }
+                    if host.len > 0 { copy_from(h2d_pool.items[di].host[0..host.len], host); }
+                    if inm.len > 0 { copy_from(h2d_pool.items[di].if_none_match[0..inm.len], inm); }
+                    if rng.len > 0 { copy_from(h2d_pool.items[di].range[0..rng.len], rng); }
                 }
             } else if fh.ftype == http::H2_RST_STREAM && fh.stream_id != 0 {
                 h2_flow_rst_stream(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id);
@@ -3598,24 +3814,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
                     if dlen > 0 { copy_from(h2d_pool.items[di].body[cur..cur + dlen], payload[d_off..d_end]); }
                     h2d_pool.items[di].body_len = (cur + dlen) as! i32;
                     if end_stream {
-                        let ml = h2d_pool.items[di].method_len as i64;
-                        let pl = h2d_pool.items[di].path_len as i64;
-                        let ql = h2d_pool.items[di].query_len as i64;
-                        let al = h2d_pool.items[di].auth_len as i64;
-                        let tpl = h2d_pool.items[di].traceparent_len as i64;
-                        let gln = h2d_pool.items[di].x_gfork_lsn_len as i64;
-                        let lel = h2d_pool.items[di].last_event_id_len as i64;
-                        let bl = h2d_pool.items[di].body_len as i64;
-                        let aenc = h2d_pool.items[di].accept_enc;
-                        let ok_f = dispatch_h2_buffered(sidx, fh.stream_id,
-                                                        h2d_pool.items[di].method[0..ml],
-                                                        h2d_pool.items[di].path[0..pl],
-                                                        h2d_pool.items[di].query[0..ql],
-                                                        h2d_pool.items[di].auth[0..al],
-                                                        h2d_pool.items[di].traceparent[0..tpl],
-                                                        h2d_pool.items[di].x_gfork_lsn[0..gln],
-                                                        h2d_pool.items[di].last_event_id[0..lel],
-                                                        h2d_pool.items[di].body[0..bl], aenc);
+                        let ok_f = dispatch_h2_buffered(sidx, h2d_pool.items[di]);
                         bp_free(h2d_pool, di);
                         pool.items[sidx].h2_d_idx = -1;
                         if !ok_f { return -1; }

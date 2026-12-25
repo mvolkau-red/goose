@@ -116,7 +116,7 @@ pure fn preset_fullstack() -> Plugin[6] {
             assemble_call: "oidc::emit_plugin_wiring()",
             check_call: "oidc::check_plugin_wiring()", ..
         },
-        Plugin { name: "checks", import_mod: "checks", check_call: "checks::audit_coverage()", .. },
+        Plugin { name: "checks", import_mod: "checks", check_call: "checks::suite(\"fullstack\")", .. },
     ];
 }
 
