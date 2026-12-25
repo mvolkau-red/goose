@@ -138,11 +138,13 @@ fn read_cstring(data: const u8[:], at: i64) -> const u8[:], bool {
 // Bounded 64-bit unsigned LEB128 (1..10 bytes); returns value, bytes consumed, ok.
 // Accepts padded encodings up to 10 bytes; rejects truncation and values > u64.max.
 fn read_uleb128(data: const u8[:], at: i64) -> u64, i64, bool {
-    if !range_ok(data, at, 1) { return 0, 0, false; }
+    if at < 0 || at >= data.len { return 0, 0, false; }
+    let b0 = data[at];
+    if b0 < 0x80 { return b0, 1, true; }
     let tail = data[at..];
-    var value: u64 = 0;
-    var shift = 0;
-    var i = 0;
+    var value: u64 = b0 & 0x7f;
+    var shift = 7;
+    var i = 1;
     while i < tail.len && i < 10 {
         let b = tail[i];
         if shift == 63 && b > 1 { return 0, 0, false; }
@@ -157,11 +159,16 @@ fn read_uleb128(data: const u8[:], at: i64) -> u64, i64, bool {
 // Bounded 64-bit signed LEB128 (1..10 bytes); returns value, bytes consumed, ok.
 // Accepts padded encodings up to 10 bytes; rejects truncation and values outside i64.
 fn read_sleb128(data: const u8[:], at: i64) -> i64, i64, bool {
-    if !range_ok(data, at, 1) { return 0, 0, false; }
+    if at < 0 || at >= data.len { return 0, 0, false; }
+    let b0 = data[at];
+    if b0 < 0x80 {
+        let v = if (b0 & 0x40) != 0 { (b0 as i64) - 128 } else { b0 as i64 };
+        return v, 1, true;
+    }
     let tail = data[at..];
-    var value: u64 = 0;
-    var shift = 0;
-    var i = 0;
+    var value: u64 = b0 & 0x7f;
+    var shift = 7;
+    var i = 1;
     while i < tail.len && i < 10 {
         let b = tail[i];
         i++;

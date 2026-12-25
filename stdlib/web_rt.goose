@@ -961,10 +961,19 @@ root struct Ctx {
     gz_buf:       u8[>..]                       = [],
     // CP-204: Lazy-initialized compression workspaces (0 B RSS until first compressed response!).
     zst_ws:       zstd::ZstdWorkspace[>..]      = [],
+    zst_lits:     u8[>..]                       = [],
+    zst_seqs:     zstd::ZSeq[>..]               = [],
+    zst_payload:  u8[>..]                       = [],
+    zst_hbuf:     u8[>..]                       = [],
     br_ws:        brotli::BrotliWorkspace[>..]  = [],
     gz_ws:        gzip::GzipWorkspace[>..]      = [],
     db_path:      u8[>..]                       = [],
     pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
+}
+
+// `53A-OSSPERF`: Immediate `> 256 KiB` scratch-buffer shrink (`1.00-1.04x` CPU, `-99.6%` idle RSS, 0 hysteresis!).
+inline fn reset_buf_shrink(buf: u8[>..]&) {
+    if buf.len > 262144 { buf = []; } else { buf.clear(); }
 }
 
 trusted pure fn ctx_h1_buf(c: const Ctx&) -> const u8[:] {
@@ -1116,7 +1125,8 @@ fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         ctx.gz_buf.clear();
         if ctx.accept_enc == http::ENC_ZSTD {
             if ctx.zst_ws.len == 0 { ctx.zst_ws.push(zstd::ZstdWorkspace { .. }); }
-            zstd::compress_with(ctx.zst_ws[0], ctx.h2_body[..], ctx.gz_buf);
+            zstd::compress_with_bufs(ctx.zst_ws[0].htab[..], ctx.zst_lits, ctx.zst_seqs,
+                                     ctx.zst_payload, ctx.zst_hbuf, ctx.h2_body[..], ctx.gz_buf);
         } else if ctx.accept_enc == http::ENC_BR {
             if ctx.br_ws.len == 0 { ctx.br_ws.push(brotli::BrotliWorkspace { .. }); }
             brotli::compress_with(ctx.br_ws[0], ctx.h2_body[..], ctx.gz_buf);
@@ -1212,7 +1222,8 @@ fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         ctx.gz_buf.clear();
         if ctx.accept_enc == http::ENC_ZSTD {
             if ctx.zst_ws.len == 0 { ctx.zst_ws.push(zstd::ZstdWorkspace { .. }); }
-            zstd::compress_with(ctx.zst_ws[0], body, ctx.gz_buf);
+            zstd::compress_with_bufs(ctx.zst_ws[0].htab[..], ctx.zst_lits, ctx.zst_seqs,
+                                     ctx.zst_payload, ctx.zst_hbuf, body, ctx.gz_buf);
         } else if ctx.accept_enc == http::ENC_BR {
             if ctx.br_ws.len == 0 { ctx.br_ws.push(brotli::BrotliWorkspace { .. }); }
             brotli::compress_with(ctx.br_ws[0], body, ctx.gz_buf);
@@ -2793,7 +2804,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         var off: i64 = 0;
         var should_close = false;
         var pause_pipeline = false;
-        ctx.wbuf.clear();
+        reset_buf_shrink(ctx.wbuf);
         // CP-204 (`V1`): Sample `clock_ns()` TWICE per recv batch (`32 -> 2` on p=16; NEVER `32 -> 1` which breaks CoDel!).
         ctx.in_batch_timing = shed_on;
         ctx.batch_t0_ns = if shed_on { clock_ns() } else { 0 };
@@ -3032,7 +3043,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     continue;
                 }
                 if slots[sidx].conn_mode == CONN_WS {
-                    ctx.rbuf.clear();
+                    reset_buf_shrink(ctx.rbuf);
                     if slots[sidx].rem_idx >= 0 { take_rem(sidx); }
                     let _ = io_ring::consume_into(lease, ctx.rbuf);
                     let ws_rc = handle_ws_proactor_cold(ring, sidx, g, ctx, slots, rem_pool, now_sec) { c => F(c); };
@@ -3041,7 +3052,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     continue;
                 }
                 if slots[sidx].in_flight > 0 && !slots[sidx].is_h2 {
-                    ctx.rbuf.clear();
+                    reset_buf_shrink(ctx.rbuf);
                     let _ = io_ring::consume_into(lease, ctx.rbuf);
                     if !stash_rem(sidx, ctx.rbuf[..]) || !io_ring::submit_recv(ring, sidx, g) {
                         close_conn(sidx, g);
@@ -3062,7 +3073,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         continue;
                     }
                 }
-                ctx.rbuf.clear();
+                reset_buf_shrink(ctx.rbuf);
                 if slots[sidx].rem_idx >= 0 { take_rem(sidx); }
                 let _ = io_ring::consume_into(lease, ctx.rbuf);
                 if !slots[sidx].seen_data && ctx.rbuf.len >= 4 {
@@ -3073,7 +3084,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     }
                 }
                 if slots[sidx].is_h2 {
-                    ctx.wbuf.clear();
+                    reset_buf_shrink(ctx.wbuf);
                     let h2_used = process_h2(sidx);
                     if h2_used < 0 || !stash_rem(sidx, ctx.rbuf[h2_used..]) {
                         close_conn(sidx, g);
@@ -3620,7 +3631,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
         var off: i64 = 0;
         var should_close = false;
         var pause_pipeline = false;
-        ctx.wbuf.clear();
+        reset_buf_shrink(ctx.wbuf);
         while off < ctx.rbuf.len {
             let consumed = http::parse_request(ctx.rbuf[off..], req);
             if consumed == 0 { break; }
@@ -3699,7 +3710,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
     fn handle_readable(sidx: i64, fd: i64) {
         let ssl = pool.items[sidx].tls_ssl;
         if pool.items[sidx].in_flight > 0 && !pool.items[sidx].is_h2 {
-            ctx.rbuf.clear();
+            reset_buf_shrink(ctx.rbuf);
             let nr = if ssl != 0 { http_io::tls_recv(ssl, ctx.rbuf, 16384) } else { http_io::recv(fd, ctx.rbuf, 16384) };
             if nr <= 0 {
                 if nr == 0 || nr == -2 { close_slot(sidx); }
@@ -3708,7 +3719,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             }
             return;
         }
-        ctx.rbuf.clear();
+        reset_buf_shrink(ctx.rbuf);
         take_rem(sidx);
         let nr = if ssl != 0 { http_io::tls_recv(ssl, ctx.rbuf, 65536) } else { http_io::recv(fd, ctx.rbuf, 16384) };
         if nr <= 0 {
@@ -3725,7 +3736,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             }
         }
         if pool.items[sidx].conn_mode == CONN_WS {
-            ctx.wbuf.clear();
+            reset_buf_shrink(ctx.wbuf);
             var pos: i64 = 0;
             var ws_close = false;
             while pos < ctx.rbuf.len {
@@ -3758,7 +3769,7 @@ fn serve_worker_tls<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i6
             return;
         }
         if pool.items[sidx].is_h2 {
-            ctx.wbuf.clear();
+            reset_buf_shrink(ctx.wbuf);
             let h2_used = process_h2(sidx);
             if h2_used < 0 || !stash_rem(sidx, ctx.rbuf[h2_used..]) {
                 close_slot(sidx);

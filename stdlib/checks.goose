@@ -12,6 +12,7 @@ import comptime;
 import blake3;
 import app;
 import ilp;
+import cap;
 
 namespace checks;
 
@@ -2525,4 +2526,242 @@ fn audit_dormant_verified(include_pkgs: bool = false) {
                                     claims[i].kept_check_cnt));
         }
     }
+}
+
+// 24. `53A-CAP1`: Compile-time CleverLang-grade capability-budget & strict no-abort proofs
+//     over existing `DT_EFFECT` + `cap.goose` + `checkfree` + `DT_CLAIM` (`0` C++, `0` new stdlib).
+//     Returns `>= 0` on unique match, `-1` if not found, `-2` if unqualified name is ambiguous.
+fn cap_find_fn(pool: const u8[:], fns: const DeclFn[:], fn_name: const u8[:]) -> i64 {
+    var fallback: i64 = -1;
+    var fb_count: i64 = 0;
+    for i in 0..fns.len {
+        let nm = decl_str(pool, fns[i].name);
+        if nm == fn_name { return i; }
+        if base_name(nm) == fn_name {
+            fallback = i;
+            fb_count += 1;
+        }
+    }
+    if fb_count > 1 { return -2; }
+    return fallback;
+}
+
+pure fn cap_is_attenuated_cap_fn(nm: const u8[:]) -> bool {
+    return starts_with(nm, "cap::") && nm != "cap::root";
+}
+
+pure fn cap_is_direct_io_name(nm: const u8[:]) -> bool {
+    if nm == "cap::root" { return true; }
+    if starts_with(nm, "cap::") { return false; }
+    return starts_with(nm, "fs::") || starts_with(nm, "tcp::") || starts_with(nm, "io_ring::") ||
+           starts_with(nm, "http::") || starts_with(nm, "http_client::") || starts_with(nm, "http_io::") ||
+           starts_with(nm, "ws::") || starts_with(nm, "tls::") || starts_with(nm, "udp::") ||
+           starts_with(nm, "dns::") || starts_with(nm, "sqlite::") || starts_with(nm, "s3::") ||
+           starts_with(nm, "proc::") || starts_with(nm, "mmap_open") ||
+           nm == "open_raw" || nm == "stat_raw" || nm == "read_dir_fast" ||
+           nm == "read_file" || nm == "write_file" || nm == "write_file_atomic" ||
+           nm == "append_file" || nm == "delete_file" || nm == "rename_file" ||
+           nm == "make_dir" || nm == "delete_dir" || nm == "exec_raw" || nm == "exec_stdin_raw";
+}
+
+// O(V + E) multi-source BFS over `build_call_csr`. When `firewall_cap == true`, attenuated
+// `cap::*` functions (except `cap::root`) are firewalled boundaries (never expanded).
+fn cap_mark_reachable_multi(pool: const u8[:], fns: const DeclFn[:], seeds: const i64[:],
+                            firewall_cap: bool, vis: bool[>..]&) {
+    let nf = fns.len;
+    vis.clear();
+    vis.resize(nf, false);
+    if seeds.len == 0 { return; }
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, decl_call_edges(), head, adj);
+    var q: i64[>..] = [];
+    for s in seeds {
+        if s >= 0 && s < nf && !vis[s] {
+            vis[s] = true;
+            q.push(s);
+        }
+    }
+    var qh: i64 = 0;
+    while qh < q.len {
+        let u = q[qh];
+        qh += 1;
+        for ei in head[u]..head[u + 1] {
+            let v = adj[ei];
+            if v < 0 || v >= nf || vis[v] { continue; }
+            if firewall_cap && cap_is_attenuated_cap_fn(decl_str(pool, fns[v].name)) { continue; }
+            vis[v] = true;
+            q.push(v);
+        }
+    }
+}
+
+fn cap_check_mask_cone(root_label: const u8[:], mask: const bool[:], allowed_caps: u64) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let effs = decl_effects();
+    let claims = decl_claims();
+    let edges = decl_call_edges();
+    // Check `DT_EFFECT` rows for file/line-precise diagnostics on explicit effects.
+    for ef in effs {
+        if ef.fn_ < 0 || ef.fn_ >= mask.len || !mask[ef.fn_] { continue; }
+        var req: u64 = 0;
+        var label: const u8[:] = "";
+        if ef.kind == EFFECT_IMPURE  { req = cap::CAP_IMPURE;  label = "CAP_IMPURE"; }
+        else if ef.kind == EFFECT_EXTERN  { req = cap::CAP_EXTERN;  label = "CAP_EXTERN"; }
+        else if ef.kind == EFFECT_TRUSTED { req = cap::CAP_TRUSTED; label = "CAP_TRUSTED"; }
+        else if ef.kind == EFFECT_THREAD  { req = cap::CAP_THREAD;  label = "CAP_THREAD"; }
+        if req != 0 && (allowed_caps & req) == 0 {
+            check_error(decl_str(pool, ef.file), ef.line,
+                        str("checks::cap_budget(", root_label, "): `", decl_str(pool, fns[ef.fn_].name),
+                            "` uses forbidden ", label, " (", decl_str(pool, ef.detail), ")"));
+        }
+    }
+    // Check complete Axiom A3 bitmasks in `DT_CLAIM` (catches `EF_THREAD` inside regular fns,
+    // `EF_IMPURE`/`EF_EXTERN` masked by `trusted fn`, `EF_ALLOC`, `EF_ABORT`, and extern `EF_FS|EF_NET`!).
+    for i in 0..claims.len {
+        if i >= mask.len || !mask[i] { continue; }
+        let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+        let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+        let nm = decl_str(pool, fns[i].name);
+        let am = claims[i].abort_mask;
+        if (allowed_caps & cap::CAP_ALLOC) == 0 && (am & EF_ALLOC) != 0 {
+            check_error(ff, fl, str("checks::cap_budget(", root_label, "): `", nm, "` exceeds budget (EF_ALLOC)"));
+        }
+        if (allowed_caps & cap::CAP_ABORT) == 0 && (am & EF_ABORT) != 0 {
+            check_error(ff, fl, str("checks::cap_budget(", root_label, "): `", nm, "` exceeds budget (EF_ABORT)"));
+        }
+        if (allowed_caps & cap::CAP_THREAD) == 0 && (am & EF_THREAD) != 0 {
+            check_error(ff, fl, str("checks::cap_budget(", root_label, "): `", nm, "` exceeds budget (EF_THREAD)"));
+        }
+        if (allowed_caps & cap::CAP_TRUSTED) == 0 && (am & EF_TRUSTED) != 0 {
+            check_error(ff, fl, str("checks::cap_budget(", root_label, "): `", nm, "` exceeds budget (EF_TRUSTED)"));
+        }
+        if (allowed_caps & cap::CAP_EXTERN) == 0 && (am & EF_EXTERN) != 0 {
+            check_error(ff, fl, str("checks::cap_budget(", root_label, "): `", nm, "` exceeds budget (EF_EXTERN)"));
+        }
+        if (allowed_caps & cap::CAP_IMPURE) == 0 && (am & EF_IMPURE) != 0 {
+            check_error(ff, fl, str("checks::cap_budget(", root_label, "): `", nm, "` exceeds budget (EF_IMPURE)"));
+        }
+        if (allowed_caps & cap::CAP_IO) == 0 {
+            let is_ext = i < locs.len && (locs[i].flags & FN_LOC_EXTERN) != 0;
+            if nm == "cap::root" || (is_ext && (am & (EF_FS | EF_NET)) != 0) {
+                check_error(ff, fl, str("checks::cap_budget(", root_label, "): `", nm,
+                                        "` performs direct I/O without CAP_IO (use attenuated cap::*)"));
+            }
+        }
+    }
+    if (allowed_caps & cap::CAP_IO) == 0 {
+        for e in edges {
+            if e.caller < 0 || e.caller >= mask.len || !mask[e.caller] { continue; }
+            if e.callee < 0 || e.callee >= fns.len { continue; }
+            let callee_nm = decl_str(pool, fns[e.callee].name);
+            if cap_is_direct_io_name(callee_nm) {
+                check_error(decl_str(pool, e.file), e.line,
+                            str("checks::cap_budget(", root_label, "): `", decl_str(pool, fns[e.caller].name),
+                                "` calls direct I/O `", callee_nm, "` without CAP_IO (use attenuated cap::*)"));
+            }
+        }
+    }
+}
+
+fn cap_check_noabort_cone(root_label: const u8[:], mask: const bool[:], max_kept_checks: i64) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let claims = decl_claims();
+    for i in 0..claims.len {
+        if i >= mask.len || !mask[i] { continue; }
+        let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+        let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+        let nm = decl_str(pool, fns[i].name);
+        if (claims[i].abort_mask & EF_ABORT) != 0 {
+            check_error(ff, fl, str("checks::noabort_strict(", root_label, "): reachable `", nm, "` exhibits EF_ABORT"));
+        }
+        if max_kept_checks >= 0 && claims[i].kept_check_cnt > max_kept_checks {
+            check_error(ff, fl, str("checks::noabort_strict(", root_label, "): reachable `", nm,
+                                    "` retains kept_check_cnt=", claims[i].kept_check_cnt,
+                                    " > ", max_kept_checks));
+        }
+    }
+}
+
+// Enforces that `fn_name` and its entire transitive call cone (firewalled at attenuated `cap::*`)
+// stay within `allowed_caps` (`cap::CAP_*`).
+fn cap_budget(fn_name: const u8[:], allowed_caps: u64) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let idx = cap_find_fn(pool, fns, fn_name);
+    if idx == -2 {
+        check_error("<cap_budget>", 1, str("checks::cap_budget: ambiguous function name `", fn_name, "` (qualify with namespace)"));
+        return;
+    }
+    if idx < 0 {
+        check_error("<cap_budget>", 1, str("checks::cap_budget: unknown function `", fn_name, "`"));
+        return;
+    }
+    let seeds: i64[1] = [idx];
+    var vis: bool[>..] = [];
+    cap_mark_reachable_multi(pool, fns, seeds[..], true, vis);
+    cap_check_mask_cone(fn_name, vis[..], allowed_caps);
+}
+
+// Transitively enforces `cap_budget` across every non-stdlib function whose source path contains `file_substr`.
+fn cap_budget_module(file_substr: const u8[:], allowed_caps: u64) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    var seeds: i64[>..] = [];
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if path_contains(decl_str(pool, locs[i].file), file_substr) { seeds.push(i); }
+    }
+    if seeds.len == 0 {
+        check_error("<cap_budget_module>", 1,
+                    str("checks::cap_budget_module: filter `", file_substr, "` matched 0 functions"));
+        return;
+    }
+    var vis: bool[>..] = [];
+    cap_mark_reachable_multi(pool, fns, seeds[..], true, vis);
+    cap_check_mask_cone(file_substr, vis[..], allowed_caps);
+}
+
+// Enforces CleverLang `@noabort(strict)` parity: `fn_name` and its transitive call cone must have
+// zero `EF_ABORT` effects AND at most `max_kept_checks` (default `0`) runtime bounds/div/ovf checks!
+fn noabort_strict(fn_name: const u8[:], max_kept_checks: i64 = 0) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let idx = cap_find_fn(pool, fns, fn_name);
+    if idx == -2 {
+        check_error("<noabort_strict>", 1, str("checks::noabort_strict: ambiguous function name `", fn_name, "` (qualify with namespace)"));
+        return;
+    }
+    if idx < 0 {
+        check_error("<noabort_strict>", 1, str("checks::noabort_strict: unknown function `", fn_name, "`"));
+        return;
+    }
+    let seeds: i64[1] = [idx];
+    var vis: bool[>..] = [];
+    cap_mark_reachable_multi(pool, fns, seeds[..], false, vis);
+    cap_check_noabort_cone(fn_name, vis[..], max_kept_checks);
+}
+
+fn noabort_strict_module(file_substr: const u8[:], max_kept_checks: i64 = 0) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    var seeds: i64[>..] = [];
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if path_contains(decl_str(pool, locs[i].file), file_substr) { seeds.push(i); }
+    }
+    if seeds.len == 0 {
+        check_error("<noabort_strict_module>", 1,
+                    str("checks::noabort_strict_module: filter `", file_substr, "` matched 0 functions"));
+        return;
+    }
+    var vis: bool[>..] = [];
+    cap_mark_reachable_multi(pool, fns, seeds[..], false, vis);
+    cap_check_noabort_cone(file_substr, vis[..], max_kept_checks);
 }

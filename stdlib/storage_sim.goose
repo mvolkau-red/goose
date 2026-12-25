@@ -1555,6 +1555,7 @@ fn sim_clock_random_jump(clk: SimClock&, s: sim::Sim&, node: i64) {
 // LIST, and truncated or bit-flipped ranged GETs.
 
 const OBJ_OK:  i64 = 0;
+const OBJ_404: i64 = 404;
 const OBJ_412: i64 = 412;
 const OBJ_ERR: i64 = -1;
 
@@ -1607,6 +1608,7 @@ root struct SimS3 {
     inject_ambiguous_next: bool               = false,
     inject_412_next:       bool               = false,
     inject_corrupt_next:   bool               = false,
+    inject_get_err_next:   bool               = false,
     inject_stale_list:     bool               = false,
     entries:               SimS3Entry[>..]    = [],
     arena:                 u8[>..]            = [],
@@ -1632,6 +1634,7 @@ fn sim_s3_init(st: SimS3&, seed: u64 = 1, faults: SimS3Faults = SimS3Faults {},
     st.inject_ambiguous_next = false;
     st.inject_412_next = false;
     st.inject_corrupt_next = false;
+    st.inject_get_err_next = false;
     st.inject_stale_list = false;
     st.entries.clear();
     st.arena.clear();
@@ -1791,14 +1794,18 @@ fn ::obj_put_cas(st: storage_sim::SimS3&, key: const u8[:], expected_etag: const
     return storage_sim::OBJ_OK;
 }
 
-fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+fn ::obj_get_status(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> i64 {
     out.clear();
     etag_out.clear();
     st.gets += 1;
+    if st.inject_get_err_next {
+        st.inject_get_err_next = false;
+        return storage_sim::OBJ_ERR;
+    }
     let idx = storage_sim::sim_s3_find(st, key);
     let sz = if idx >= 0 { st.entries[idx].v_len } else { 0 };
-    if !storage_sim::sim_s3_advance_clock(st, false, sz) { return false; }
-    if idx < 0 { return false; }
+    if !storage_sim::sim_s3_advance_clock(st, false, sz) { return storage_sim::OBJ_ERR; }
+    if idx < 0 { return storage_sim::OBJ_404; }
     let e = st.entries[idx];
     st.bytes_read += e.v_len;
     out.append(st.arena[e.v_off..e.v_off + e.v_len]);
@@ -1808,7 +1815,11 @@ fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out:
         st.corrupt_injected += 1;
         if out.len > 0 { out[out.len / 2] ^= 0x01; }
     }
-    return true;
+    return storage_sim::OBJ_OK;
+}
+
+fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+    return ::obj_get_status(st, key, out, etag_out) == storage_sim::OBJ_OK;
 }
 
 fn ::obj_get(st: storage_sim::SimS3&, key: const u8[:], out: u8[>..]&) -> bool {

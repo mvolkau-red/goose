@@ -449,6 +449,11 @@ root struct SharedStream {
     zstd_dict:          zstd::ZstdDict         = zstd::ZstdDict { .. },
     has_zstd_dict:      bool                   = false,
     zst_ws:             zstd::ZstdWorkspace    = zstd::ZstdWorkspace { .. },
+    zst_lits:           u8[>..]                = [],
+    zst_seqs:           zstd::ZSeq[>..]        = [],
+    zst_payload:        u8[>..]                = [],
+    zst_hbuf:           u8[>..]                = [],
+    zst_win:            u8[>..]                = [],
     br_ws:              brotli::BrotliWorkspace = brotli::BrotliWorkspace { .. },
     gz_ws:              gzip::GzipWorkspace    = gzip::GzipWorkspace { .. },
     dedup_identical:    bool                   = false,
@@ -580,9 +585,12 @@ fn shared_compress_tiers(ss: SharedStream&, raw_sse: const u8[:], lsn: u64) {
     if ss.n_zst > 0 {
         if ss.per_frame_compress {
             if ss.has_zstd_dict {
-                zstd::compress_with_dict_ws(ss.zst_ws, raw_sse, ss.zstd_dict, ss.zst_frame);
+                zstd::compress_with_dict_bufs(ss.zst_ws.htab[..], ss.zst_lits, ss.zst_seqs,
+                                              ss.zst_payload, ss.zst_hbuf, ss.zst_win,
+                                              raw_sse, ss.zstd_dict, ss.zst_frame);
             } else {
-                zstd::compress_with(ss.zst_ws, raw_sse, ss.zst_frame);
+                zstd::compress_with_bufs(ss.zst_ws.htab[..], ss.zst_lits, ss.zst_seqs,
+                                         ss.zst_payload, ss.zst_hbuf, raw_sse, ss.zst_frame);
             }
         } else {
             shared_ensure_tier(ss, http::ENC_ZSTD);

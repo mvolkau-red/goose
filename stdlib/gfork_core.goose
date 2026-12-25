@@ -919,15 +919,19 @@ fn ::obj_put_cas(st: gfork_core::ContentStore&, key: const u8[:], expected_etag:
     return storage_sim::OBJ_OK;
 }
 
-fn ::obj_get(st: gfork_core::ContentStore&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+fn ::obj_get_status(st: gfork_core::ContentStore&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> i64 {
     out.clear();
     etag_out.clear();
     let idx = gfork_core::cs_find_obj(st, key);
-    if idx < 0 { return false; }
+    if idx < 0 { return storage_sim::OBJ_404; }
     let e = st.objs[idx];
     out.append(st.data[e.v_off..e.v_off + e.v_len]);
     gfork_core::cs_fmt_etag(e.ver, etag_out);
-    return true;
+    return storage_sim::OBJ_OK;
+}
+
+fn ::obj_get(st: gfork_core::ContentStore&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+    return ::obj_get_status(st, key, out, etag_out) == storage_sim::OBJ_OK;
 }
 
 fn ::obj_get(st: gfork_core::ContentStore&, key: const u8[:], out: u8[>..]&) -> bool {

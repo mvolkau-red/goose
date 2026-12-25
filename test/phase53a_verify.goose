@@ -8,9 +8,23 @@
 //   3. `CP-209` / `CP-210b` C++ CLI hooks: `goose store --help` delegation, `goose dev --help`,
 //      `goose dev` `--stdlib` + extra-arg rejection, `goose query --help`, `goose help sdlc`.
 
-import std, os, fs, proc, vsimd, json, http, sse, ws, zstd, web_rt, http_client, gfork_query, gfork_core, gfork_kv, gfork_records, gfork_views, parquet, gfork_columns, comptime, blake3, binary, pgwire, prof, sim, storage_sim;
+import std, os, fs, proc, vsimd, json, http, sse, ws, zstd, gzip, compress_core, log, time, trace_ir, cap, web_rt, http_client, gfork_query, gfork_core, gfork_kv, gfork_records, gfork_views, parquet, gfork_columns, comptime, blake3, binary, pgwire, prof, sim, storage_sim;
+#import checks;
 import gfork_pack.riblt;
-import gfork_opt, gfork_cluster.flow, gfork_cluster.gfork_stream;
+import gfork_opt, gfork_cluster.flow, gfork_cluster.gfork_stream, gfork_cluster.s3_log, gfork_mem.code_index, gfork_mem.sem_merge;
+
+// `53A-CAP1`: Compile-time verified pure checkfree leaf + attenuated `cap::fs_read_file` caller!
+pure checkfree fn cap1_pure_leaf(a: i64, b: i64) -> i64 {
+    return (a ^ b) & 0xFFFF;
+}
+
+fn cap1_attenuated_reader(fcap: const cap::Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
+    return cap::fs_read_file(fcap, rel, out);
+}
+
+#check #run checks::cap_budget("cap1_pure_leaf", cap::CAP_NONE);
+#check #run checks::cap_budget("cap1_attenuated_reader", cap::CAP_ALLOC | cap::CAP_IMPURE | cap::CAP_EXTERN | cap::CAP_ABORT);
+#check #run checks::noabort_strict("cap1_pure_leaf");
 
 #record(table_id = 5)
 struct WinGrpRec {
@@ -718,6 +732,355 @@ fn test_6_wave3_web_rt_reactive_and_pack2_doc_graph() {
     pass("6_wave3_web_rt_reactive_and_pack2_doc_graph_5x_sigkill");
 }
 
+struct DelayReq {
+    val:      i64 = 0,
+    delay_ms: i64 = 0,
+    stop:     bool = false,
+}
+struct DelayResp {
+    out: i64 = 0,
+}
+thread_fn delay_worker(inb: WorkerInbox<ReqEnvelope<DelayReq>>) {
+    loop {
+        let req, reply = worker_recv_req<DelayReq, DelayResp>(inb);
+        if req.stop {
+            let _ = worker_reply(reply, DelayResp { out: -1 });
+            break;
+        }
+        if req.delay_ms > 0 { sleep_ms(req.delay_ms); }
+        let _ = worker_reply(reply, DelayResp { out: req.val * 3 });
+    }
+}
+
+struct LogSampleField {
+    req_id: i64 = 0,
+}
+
+fn test_7_wave4a_c0_codec1_cap1_ossperf() {
+    // 7a. C0 #1 (`trace_ir`): bounded flight-ring string pool never OOMs on dynamic strings.
+    var tlog = trace_ir::TraceLog {};
+    trace_ir::init_flight_ring(tlog, 32, 256, 16);
+    for i in 0..40 {
+        let lbl = str("dynamic_span_label_number_", i, "_payload");
+        trace_ir::record(tlog, (i + 1) as! u64, (i + 1) as! u64, 1, (i + 1) as! u64,
+                         trace_ir::EventKind.Call, "actorA", "peerB", lbl[..]);
+    }
+    assert(tlog.pool.len <= 256);
+    assert(tlog.str_off.len <= 16);
+    assert(tlog.pool_truncated > 0);
+    assert(trace_ir::event_count(tlog) == 32);
+    // Also verify `ring_str_cap` triggers independently when strings are short.
+    var tlog2 = trace_ir::TraceLog {};
+    trace_ir::init_flight_ring(tlog2, 32, 4096, 16);
+    for i in 0..30 {
+        let lbl = str("k", i);
+        trace_ir::record(tlog2, (i + 1) as! u64, (i + 1) as! u64, 1, (i + 1) as! u64,
+                         trace_ir::EventKind.Call, "a", "b", lbl[..]);
+    }
+    assert(tlog2.str_off.len == 16 && tlog2.pool_truncated > 0);
+
+    // 7b. C0 #2 (`os`): `worker_call_timeout` + `req_id` correlation discards stale timed-out replies!
+    let dw = spawn_worker<ReqEnvelope<DelayReq>>(delay_worker);
+    let r_to, ok_to = worker_call_timeout<DelayReq, DelayResp>(dw, DelayReq { val: 7, delay_ms: 80, stop: false }, 10);
+    assert(!ok_to && r_to.out == 0);
+    // Sleep until slow reply arrives in our mailbox, then issue a fresh call; stale reply MUST be discarded!
+    sleep_ms(110);
+    let r_ok, ok_ok = worker_call_timeout<DelayReq, DelayResp>(dw, DelayReq { val: 14, delay_ms: 0, stop: false }, 500);
+    assert(ok_ok && r_ok.out == 42);
+    let r_stop, ok_stop = worker_call<DelayReq, DelayResp>(dw, DelayReq { val: 0, delay_ms: 0, stop: true });
+    assert(ok_stop && r_stop.out == -1);
+    worker_wait(dw);
+    // `freeze_shared` clean success & failure paths (zero slab leak!).
+    var pb_ok, p_ok = page_alloc<u8>(64);
+    assert(p_ok);
+    let sp_ok, f_ok = freeze_shared<u8>(pb_ok);
+    assert(f_ok && shared_len(sp_ok) == 64);
+    shared_release(sp_ok);
+    var pb_bad, p_bad = page_alloc<u8>(0);
+    assert(!p_bad);
+    let sp_bad, f_bad = freeze_shared<u8>(pb_bad);
+    assert(!f_bad && shared_len(sp_bad) == 0);
+    shared_release(sp_bad);
+
+    // 7c. C0 #3 (`sem_merge`): `proof_digest` commits to every merged `DeclUnit` & `MergeConflict` (not just counts!).
+    let base_u: gfork_mem::DeclUnit[1] = [gfork_mem::DeclUnit { id: 10, sig_hash: 1, body_hash: 100 }];
+    let ours_a: gfork_mem::DeclUnit[1] = [gfork_mem::DeclUnit { id: 10, sig_hash: 1, body_hash: 200 }];
+    let ours_b: gfork_mem::DeclUnit[1] = [gfork_mem::DeclUnit { id: 10, sig_hash: 1, body_hash: 300 }];
+    var mr_a = gfork_mem::SemMergeResult {};
+    var mr_b = gfork_mem::SemMergeResult {};
+    assert(gfork_mem::sem_merge_3way(base_u[..], ours_a[..], base_u[..], mr_a));
+    assert(gfork_mem::sem_merge_3way(base_u[..], ours_b[..], base_u[..], mr_b));
+    assert(mr_a.merged.len == mr_b.merged.len && mr_a.conflicts.len == mr_b.conflicts.len);
+    assert(mr_a.proof_digest[..] != mr_b.proof_digest[..]);
+
+    // 7d. C0 #4 (`s3_log` + `storage_sim`): 500/I/O error NEVER treated as EOF, and `S3Lease` fences zombie writers!
+    var s3 = storage_sim::SimS3 {};
+    storage_sim::sim_s3_init(s3, 53);
+    var l1 = s3_log::S3Lease {};
+    assert(s3_log::s3log_acquire_lease(s3, "w4a", 1, 1000, 5000, l1));
+    let i1, a1 = s3_log::s3log_append_fenced(s3, "w4a", l1, 1100, 1, 1, "entry1", 1);
+    assert(a1 && i1 == 1);
+    let i2, a2 = s3_log::s3log_append_fenced(s3, "w4a", l1, 1200, 1, 2, "entry2", 2);
+    assert(a2 && i2 == 2);
+    // Zombie writer with expired or superseded lease MUST be fenced out!
+    let _, az_exp = s3_log::s3log_append_fenced(s3, "w4a", l1, 7000, 1, 3, "zombie_exp", 3);
+    assert(!az_exp);
+    var l2 = s3_log::S3Lease {};
+    assert(s3_log::s3log_acquire_lease(s3, "w4a", 2, 7000, 5000, l2));
+    assert(l2.epoch == l1.epoch + 1);
+    let _, az_old = s3_log::s3log_append_fenced(s3, "w4a", l1, 1500, 1, 4, "zombie_old", 3);
+    assert(!az_old);
+    let i3, a3 = s3_log::s3log_append_fenced(s3, "w4a", l2, 7100, 2, 1, "entry3", 3);
+    assert(a3 && i3 == 3);
+    // Clean read hits `OBJ_404` -> returns `(3, true)`.
+    var r_idx: u64[>..] = [];
+    var r_cid: u64[>..] = [];
+    var r_oid: u64[>..] = [];
+    var r_off: i64[>..] = [];
+    var r_len: i64[>..] = [];
+    var r_slb: u8[>..]  = [];
+    let cnt_ok, rok_ok = s3_log::s3log_read_from(s3, "w4a", 1, 16, r_idx, r_cid, r_oid, r_off, r_len, r_slb);
+    assert(rok_ok && cnt_ok == 3);
+    // Transient GET 500/I/O error (`inject_get_err_next`) MUST fail closed `(0, false)`, NOT `(0, true)`!
+    s3.inject_get_err_next = true;
+    let cnt_err, rok_err = s3_log::s3log_read_from(s3, "w4a", 1, 16, r_idx, r_cid, r_oid, r_off, r_len, r_slb);
+    assert(!rok_err && cnt_err == 0);
+
+    // 7e. `53A-CODEC1`: 64B/32B AVX2 UTF-8 validator & Schubfach JSON `f64` roundtrip!
+    var u8_ok: u8[>..] = [];
+    for _ in 0..80 { u8_ok.push('a'); } // 80B ASCII (>64B fast path)
+    assert(valid_utf8(u8_ok[..]));
+    // Cross-32B & cross-64B boundary 3B CJK (E4 B8 AD = U+4E2D) + 4B emoji (F0 9F 9A 80 = U+1F680).
+    var u8_mix: u8[>..] = [];
+    for _ in 0..30 { u8_mix.push('x'); }
+    u8_mix.append([0xE4, 0xB8, 0xAD]); // spans bytes 30, 31, 32!
+    for _ in 0..29 { u8_mix.push('y'); }
+    u8_mix.append([0xF0, 0x9F, 0x9A, 0x80]); // spans bytes 62, 63, 64, 65!
+    for _ in 0..35 { u8_mix.push('z'); }
+    assert(valid_utf8(u8_mix[..]));
+    // Invalid cases across AVX2 64B/32B boundaries:
+    // (1) Stray continuation after 64B ASCII
+    var bad1: u8[>..] = [];
+    for _ in 0..64 { bad1.push('A'); }
+    bad1.push(0x80);
+    for _ in 0..10 { bad1.push('B'); }
+    assert(!valid_utf8(bad1[..]));
+    // (2) Truncated 3B sequence right at byte 63 of a 64B buffer (`prev_inc` check!)
+    var bad2: u8[>..] = [];
+    for _ in 0..63 { bad2.push('A'); }
+    bad2.push(0xE4);
+    assert(!valid_utf8(bad2[..]));
+    // (3) Truncated 2B sequence at byte 31 followed by 64B pure ASCII (`err |= prev_inc` in 64B ASCII fast-path!)
+    var bad3: u8[>..] = [];
+    for _ in 0..31 { bad3.push('A'); }
+    bad3.push(0xC2);
+    for _ in 0..64 { bad3.push('B'); }
+    assert(!valid_utf8(bad3[..]));
+    // (4) UTF-16 surrogate U+D800 (`ED A0 80`) & >U+10FFFF (`F4 90 80 80`) & overlong (`C0 AF`)
+    var bad4: u8[>..] = [];
+    for _ in 0..32 { bad4.push('a'); }
+    bad4.append([0xED, 0xA0, 0x80]);
+    for _ in 0..32 { bad4.push('b'); }
+    assert(!valid_utf8(bad4[..]));
+    var bad5: u8[>..] = [];
+    for _ in 0..32 { bad5.push('a'); }
+    bad5.append([0xF4, 0x90, 0x80, 0x80]);
+    assert(!valid_utf8(bad5[..]));
+    var bad6: u8[>..] = [];
+    for _ in 0..32 { bad6.push('a'); }
+    bad6.append([0xC0, 0xAF]);
+    assert(!valid_utf8(bad6[..]));
+
+    // Schubfach JSON `f64` formatting + roundtrip parity across edge cases & wide exponents:
+    var jbuf: u8[>..] = [];
+    json::format_number(jbuf, 0.0);
+    assert(jbuf[..] == "0.0");
+    jbuf.clear();
+    json::format_number(jbuf, float_text::f64_from_bits(0x8000000000000000)); // -0.0
+    assert(jbuf[..] == "-0.0");
+    jbuf.clear();
+    json::format_number(jbuf, float_text::f64_from_bits(0x7FF8000000000000)); // NaN
+    assert(jbuf[..] == "null");
+    jbuf.clear();
+    json::format_number(jbuf, float_text::f64_from_bits(0x7FF0000000000000)); // +Inf
+    assert(jbuf[..] == "null");
+    let fvals: f64[12] = [
+        0.1, 0.30000000000000004, -42.5, 1.0, 1e-5, 1e-4, 1e15, 1e16,
+        1e-250, 1e250,
+        float_text::f64_from_bits(0x0000000000000001), // min positive subnormal
+        float_text::f64_from_bits(0x7FEFFFFFFFFFFFFF), // DBL_MAX
+    ];
+    for fv in fvals {
+        jbuf.clear();
+        json::format_number(jbuf, fv);
+        let parsed, pok = parse_flt(jbuf[..]);
+        assert(pok && float_text::bits_of(parsed) == float_text::bits_of(fv));
+    }
+
+    // 7f. `53A-CAP1`: negative `goose check` proving `checks::cap_budget` & `checks::noabort_strict` reject violations!
+    assert(cap1_pure_leaf(0x1234, 0x00FF) == 0x12CB);
+    var exe: u8[>..] = [];
+    assert(env("GOOSE_BIN", exe) && exe.len > 0);
+    let exe_s: const u8[:] = exe[..];
+    let _ = fs::make_dirs(".work");
+    let cap_bad_src = ".work/cap1_neg_test.goose";
+    assert(write_file(cap_bad_src, str(
+        "import std, cap;\n",
+        "#import checks;\n",
+        "fn alloc_fn() -> i64 { var v: i64[>..] = []; v.push(1); return v.len; }\n",
+        "#check #run checks::cap_budget(\"alloc_fn\", cap::CAP_NONE);\n",
+        "fn main() { let _ = alloc_fn(); }\n"
+    )));
+    let r_cap = proc::run([exe_s, "check", cap_bad_src]);
+    let _ = delete_file(cap_bad_src);
+    assert(r_cap.code != 0 && find_bytes(r_cap.err[..], "checks::cap_budget") >= 0);
+
+    let noab_bad_src = ".work/noab1_neg_test.goose";
+    assert(write_file(noab_bad_src, str(
+        "import std;\n",
+        "#import checks;\n",
+        "fn trap_fn(a: const i64[:], i: i64) -> i64 { return a[i]; }\n",
+        "#check #run checks::noabort_strict(\"trap_fn\");\n",
+        "fn main() { let x: i64[2] = [1, 2]; let _ = trap_fn(x[..], 0); }\n"
+    )));
+    let r_noab = proc::run([exe_s, "check", noab_bad_src]);
+    let _ = delete_file(noab_bad_src);
+    assert(r_noab.code != 0 && find_bytes(r_noab.err[..], "checks::noabort_strict") >= 0);
+
+    // Negative `cap_budget`: direct `read_file` & `cap::root` rejected without `CAP_IO`, `thread_spawn` rejected without `CAP_THREAD`.
+    let cap_io_src = ".work/cap1_io_neg.goose";
+    assert(write_file(cap_io_src, str(
+        "import std, os, cap;\n",
+        "#import checks;\n",
+        "fn sneak_io(p: const u8[:]) -> bool { var b: u8[>..] = []; return read_file(p, b); }\n",
+        "#check #run checks::cap_budget(\"sneak_io\", cap::CAP_ALLOC | cap::CAP_IMPURE | cap::CAP_EXTERN | cap::CAP_ABORT);\n",
+        "fn main() { let _ = sneak_io(\"x\"); }\n"
+    )));
+    let r_io = proc::run([exe_s, "check", cap_io_src]);
+    let _ = delete_file(cap_io_src);
+    assert(r_io.code != 0 && find_bytes(r_io.err[..], "CAP_IO") >= 0);
+
+    let cap_th_src = ".work/cap1_th_neg.goose";
+    assert(write_file(cap_th_src, str(
+        "import std, os, cap;\n",
+        "#import checks;\n",
+        "thread_fn bg_w() {}\n",
+        "fn sneak_th() { let t = thread_spawn(bg_w); thread_wait(t); }\n",
+        "#check #run checks::cap_budget(\"sneak_th\", cap::CAP_ALLOC | cap::CAP_IMPURE | cap::CAP_EXTERN | cap::CAP_ABORT | cap::CAP_IO);\n",
+        "fn main() { sneak_th(); }\n"
+    )));
+    let r_th = proc::run([exe_s, "check", cap_th_src]);
+    let _ = delete_file(cap_th_src);
+    assert(r_th.code != 0 && find_bytes(r_th.err[..], "EF_THREAD") >= 0);
+
+    // Exercise `cap1_attenuated_reader` so it's live-compiled & verified with `CAP_IO` omitted!
+    var att_out: u8[>..] = [];
+    let att_f = cap::Fs {};
+    assert(!cap1_attenuated_reader(att_f, "missing", att_out));
+
+    // 7g. `53A-OSSPERF`: all 6 dual-silicon verified pure-Goose recipes!
+    // (1a/1b) `zstd` & `gzip` tiny bypass + RLE preservation + `ZstdEncoder` 4-scratch reuse + adaptive 1024 htab:
+    var zenc = zstd::ZstdEncoder { .. };
+    var gws = gzip::GzipWorkspace { .. };
+    var cbuf: u8[>..] = [];
+    var dbuf: u8[>..] = [];
+    let tiny_cases: const u8[:][5] = ["", "a", "abc", "hello123", "aaaaaaaaaaaa"];
+    for tc in tiny_cases {
+        cbuf.clear(); dbuf.clear();
+        zstd::compress_with_enc(zenc, tc, cbuf);
+        assert(zstd::decompress(cbuf[..], dbuf) && dbuf[..] == tc);
+        if tc.len == 12 { assert(cbuf.len < 6 + 3 + 12); } // RLE block MUST still compress `"a"*12`!
+        cbuf.clear(); dbuf.clear();
+        gzip::compress_with(gws, tc, cbuf);
+        assert(gzip::decompress(cbuf[..], dbuf) && dbuf[..] == tc);
+    }
+    var med_in: u8[>..] = [];
+    for _ in 0..40 { med_in.append("{\"ticker\":\"GOOSE\",\"price\":42.5,\"qty\":100}\n"); } // ~1680 B (<=2 KiB -> 1024 htab!)
+    cbuf.clear(); dbuf.clear();
+    zstd::compress_with_enc(zenc, med_in[..], cbuf);
+    assert(cbuf.len < med_in.len / 4 && zstd::decompress(cbuf[..], dbuf) && dbuf[..] == med_in[..]);
+    var big_in: u8[>..] = [];
+    for _ in 0..120 { big_in.append("{\"ticker\":\"GOOSE\",\"price\":42.5,\"qty\":100}\n"); } // >2 KiB -> 4096 htab!
+    cbuf.clear(); dbuf.clear();
+    zstd::compress_with_enc(zenc, big_in[..], cbuf);
+    assert(cbuf.len < big_in.len / 4 && zstd::decompress(cbuf[..], dbuf) && dbuf[..] == big_in[..]);
+
+    // (2) `compress_core::match_len_fast` Hybrid `8B peel -> 32B AVX2` across all lengths:
+    let ml_tests: i64[12] = [0, 1, 5, 7, 8, 9, 31, 32, 39, 40, 71, 130];
+    var msrc: u8[>..] = [];
+    msrc.resize(300, 'M');
+    for expected in ml_tests {
+        msrc[150 + expected] = 'X';
+        let got = compress_core::match_len_fast(msrc[..], 0, 150, 150);
+        assert(got == expected);
+        msrc[150 + expected] = 'M';
+    }
+
+    // (3) `ascii::hex_value` 256B LUT full-byte parity & `log::parse_traceparent` lowercase enforcement:
+    for b in 0..256 {
+        let ch = b as! u8;
+        let want: i64 = if ch >= '0' && ch <= '9' { ch - '0' }
+                        else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10 }
+                        else if ch >= 'a' && ch <= 'f' { ch - 'a' + 10 }
+                        else { -1 };
+        assert(ascii::hex_value(ch) == want);
+    }
+    let tp_good = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let tp_upper = "00-4BF92F3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let _, tp_ok1 = log::parse_traceparent(tp_good);
+    let _, tp_ok2 = log::parse_traceparent(tp_upper);
+    assert(tp_ok1 && !tp_ok2);
+
+    // (4) `binary::read_uleb128` & `read_sleb128` 1B fast path + multi-byte + 10B boundary:
+    var leb: u8[>..] = [];
+    let u_cases: u64[6] = [0, 1, 63, 127, 128, 0xFFFFFFFFFFFFFFFF];
+    for uv in u_cases {
+        leb.clear();
+        binary::write_uleb128(leb, uv);
+        let rv, n_b, ok = binary::read_uleb128(leb[..], 0);
+        assert(ok && rv == uv && n_b == leb.len);
+    }
+    let s_cases: i64[8] = [-64, -1, 0, 1, 63, 64, -65, -9223372036854775807 - 1];
+    for sv in s_cases {
+        leb.clear();
+        binary::write_sleb128(leb, sv);
+        let rv, n_b, ok = binary::read_sleb128(leb[..], 0);
+        assert(ok && rv == sv && n_b == leb.len);
+    }
+
+    // (5) `std::format_int` negative `width<=0` zero-alloc + padded parity:
+    assert(str_int(-42) == "-42");
+    assert(str_int(-42, 10, 6, '0') == "-00042");
+    assert(str_int(-42, 10, 6, ' ') == "   -42");
+    assert(str_int(-9223372036854775807 - 1) == "-9223372036854775808");
+
+    // (6) `web_rt::reset_buf_shrink` (>256 KiB immediate shrink) & `log::TsCache` exact parity:
+    var sh_buf: u8[>..] = [];
+    sh_buf.resize(300000, 'A');
+    web_rt::reset_buf_shrink(sh_buf);
+    assert(sh_buf.len == 0);
+    sh_buf.resize(1024, 'B');
+    web_rt::reset_buf_shrink(sh_buf);
+    assert(sh_buf.len == 0);
+
+    let lg = log::logger_init(log::Level.Info);
+    var tc = log::TsCache {};
+    var l_ref: u8[>..] = [];
+    var l_cch: u8[>..] = [];
+    let w1 = time::WallSec { sec: 1700000000 };
+    let w2 = time::WallSec { sec: 1700000001 };
+    let lf = LogSampleField { req_id: 99 };
+    log::emit_msg(l_ref, lg, log::Level.Info, w1, "hello");
+    log::emit_msg(l_ref, lg, log::Level.Info, w1, "world");
+    log::emit(l_ref, lg, log::Level.Warn, w2, "tick", lf);
+    log::emit_msg_cached(l_cch, tc, lg, log::Level.Info, w1, "hello");
+    log::emit_msg_cached(l_cch, tc, lg, log::Level.Info, w1, "world");
+    log::emit_cached(l_cch, tc, lg, log::Level.Warn, w2, "tick", lf);
+    assert(l_ref[..] == l_cch[..]);
+
+    pass("7_wave4a_c0_codec1_cap1_ossperf");
+}
+
 fn main() {
     print("=== Stage 53A Verification Suite ===");
     test_1_runtime_nt2();
@@ -726,5 +1089,6 @@ fn main() {
     test_4_wave2_stdlib_diet_and_shared_helpers();
     test_5_wave3_zstd_dict_delta_ring_zset_and_views();
     test_6_wave3_web_rt_reactive_and_pack2_doc_graph();
-    print("=== Stage 53A Verify (Wave 1+2+3): 6/6 PASS ===");
+    test_7_wave4a_c0_codec1_cap1_ossperf();
+    print("=== Stage 53A Verify (Wave 1+2+3+4A): 7/7 PASS ===");
 }

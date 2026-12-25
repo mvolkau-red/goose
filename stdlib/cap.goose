@@ -10,6 +10,17 @@ import os;
 
 namespace cap;
 
+// Composable capability budget bits (`53A-CAP1`, bridges into `54A` `capability_io_uring_confinement`).
+const CAP_NONE:    u64 = 0;
+const CAP_ALLOC:   u64 = 1;  // heap allocation (`EF_ALLOC`)
+const CAP_IMPURE:  u64 = 2;  // general impure ops (`EFFECT_IMPURE`)
+const CAP_EXTERN:  u64 = 4;  // FFI / C extern calls (`EFFECT_EXTERN`)
+const CAP_TRUSTED: u64 = 8;  // `trusted fn` blocks (`EFFECT_TRUSTED`)
+const CAP_THREAD:  u64 = 16; // spawning / joining threads (`EFFECT_THREAD`)
+const CAP_ABORT:   u64 = 32; // runtime traps / aborts (`EF_ABORT`)
+const CAP_IO:      u64 = 64; // direct OS/FS/Net calls outside `cap::*`
+const CAP_ALL:     u64 = 127;
+
 sealed struct RootCap {}
 
 struct Fs {

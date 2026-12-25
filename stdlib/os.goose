@@ -384,6 +384,7 @@ sealed struct WorkerInbox<M> {
 // Standalone linear reply capability (NEVER embedded inside `enum`/`struct`/`mput` per `typecheck_types.h`!).
 sealed struct ReplyRef<R> {
     dst_tid: i64,
+    req_id:  u64 = 0,
 }
 fn worker_from_tid<M>(tid: i64) -> WorkerRef<M> { return WorkerRef<M> { id: tid }; }
 fn worker_ref_id<M>(w: WorkerRef<M>) -> i64 { w.id }
@@ -411,28 +412,78 @@ fn spawn_worker_arg<M, A, F: fn(WorkerInbox<M>, A)>(arg: A) -> WorkerRef<M> {
 }
 // Standalone tuple request/reply (`let req, reply = worker_recv_req<Req, R>(inb)`):
 // `linear ReplyRef<R>` guarantees compile-time reply on every branch without embedding linear values in `mput`!
+// Every call carries a monotonic `req_id` so late/stale replies after timeouts are discarded safely.
+var _worker_req_seq: u64 = 0;
+fn next_worker_req_id() -> u64 {
+    _worker_req_seq += 1;
+    let tid_tag = ((worker_id() + 2) as! u64) << 48;
+    let id = tid_tag | (_worker_req_seq & 0xFFFFFFFFFFFF);
+    return if id == 0 { 1 } else { id };
+}
 struct ReqEnvelope<Req> {
     caller_tid: i64,
+    req_id:     u64 = 0,
     payload:    Req,
 }
+struct ReplyEnvelope<R> {
+    req_id:  u64 = 0,
+    payload: R,
+}
 fn worker_call<Req, R>(dst: WorkerRef<ReqEnvelope<Req>>, req: Req) -> R, bool {
-    if !mput(dst.id, ReqEnvelope<Req> { caller_tid: worker_id(), payload: req }) {
+    let rid = next_worker_req_id();
+    if !mput(dst.id, ReqEnvelope<Req> { caller_tid: worker_id(), req_id: rid, payload: req }) {
         var z: R = R {};
         return z, false;
     }
-    return mget<R>(), true;
+    loop {
+        let rep = mget<ReplyEnvelope<R>>();
+        if rep.req_id == rid { return rep.payload, true; }
+    }
+}
+fn worker_call_timeout<Req, R>(dst: WorkerRef<ReqEnvelope<Req>>, req: Req, timeout_ms: i64) -> R, bool {
+    let rid = next_worker_req_id();
+    if !mput(dst.id, ReqEnvelope<Req> { caller_tid: worker_id(), req_id: rid, payload: req }) {
+        var z: R = R {};
+        return z, false;
+    }
+    if timeout_ms <= 0 {
+        loop {
+            let rep, ok = mpoll<ReplyEnvelope<R>>();
+            if !ok { var z: R = R {}; return z, false; }
+            if rep.req_id == rid { return rep.payload, true; }
+        }
+    }
+    let max_ms: i64 = 0x7fffffffffffffff / 2000000;
+    let clamped_ms = if timeout_ms > max_ms { max_ms } else { timeout_ms };
+    let start_ns = clock_ns();
+    let lim_ns = clamped_ms * 1000000;
+    loop {
+        let rem_ns = lim_ns - (clock_ns() - start_ns);
+        if rem_ns <= 0 {
+            var z: R = R {};
+            return z, false;
+        }
+        let rem_ms = (rem_ns + 999999) / 1000000;
+        let rep, ok = mget<ReplyEnvelope<R>>(rem_ms);
+        if !ok {
+            var z: R = R {};
+            return z, false;
+        }
+        if rep.req_id == rid { return rep.payload, true; }
+    }
 }
 trusted fn worker_recv_req<Req, R>(inb: const WorkerInbox<ReqEnvelope<Req>>&) -> Req, linear ReplyRef<R> {
     let _ = inb._tag;
     let env = mget<ReqEnvelope<Req>>();
-    return env.payload, ReplyRef<R> { dst_tid: env.caller_tid };
+    return env.payload, ReplyRef<R> { dst_tid: env.caller_tid, req_id: env.req_id };
 }
 trusted fn worker_reply<R>(r: linear ReplyRef<R>, val: R) -> bool {
     let tid = r.dst_tid;
+    let rid = r.req_id;
     let _ .= r;
     // Note: in Goose, `tid == -1` is the main thread's mailbox (`mput(-1, val)`).
     if tid < -1 { return false; }
-    return mput(tid, val);
+    return mput(tid, ReplyEnvelope<R> { req_id: rid, payload: val });
 }
 }
 
@@ -442,7 +493,11 @@ trusted fn freeze_shared<T>(p: linear PageBuf<T>) -> linear SharedPage<T>, bool 
     let cnt = p.count;
     let total = page_bytes(p);
     let h = shared_page_new_raw(base, total);
-    if h == 0 { return SharedPage<T> { handle: 0, ptr: 0, count: 0 }, false; }
+    if h == 0 {
+        page_free(p);
+        return shared_empty<T>(), false;
+    }
+    let _ .= p;
     return SharedPage<T> { handle: h, ptr: base, count: cnt }, true;
 }
 

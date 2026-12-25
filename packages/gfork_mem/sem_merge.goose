@@ -252,8 +252,15 @@ fn sem_merge_3way(base: const DeclUnit[:], ours: const DeclUnit[:], theirs: cons
     }
 
     var hbuf: u8[>..] = [];
-    format(hbuf, "gfork.sem_merge.v1|ok=", out.ok, "|n=", out.merged.len,
-           "|pf=", out.auto_proof_merges, "|c=", out.conflicts.len);
+    format(hbuf, "gfork.sem_merge.v2|ok=", out.ok, "|st=", out.status, "|n=", out.merged.len,
+           "|pf=", out.auto_proof_merges, "|co=", out.comm_order_resolved, "|c=", out.conflicts.len);
+    for d in out.merged {
+        format(hbuf, "|d:", d.id, ":", d.sig_hash, ":", d.body_hash, ":", d.effects_mask,
+               ":", d.forbid_effects, ":", d.callee_id, ":", d.writes_inv, ":", d.strengthens_inv);
+    }
+    for cf in out.conflicts {
+        format(hbuf, "|x:", cf.kind, ":", cf.decl_a, ":", cf.decl_b, ":", cf.mask_bits);
+    }
     blake3::hash_into(hbuf[..], out.proof_digest);
     return out.ok;
 }

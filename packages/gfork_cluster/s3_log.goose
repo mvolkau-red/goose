@@ -7,7 +7,6 @@ namespace s3_log;
 import std, binary, blake3, storage_sim;
 
 const S3LOG_MAGIC:   u32 = 0x474C3353; // "S3LG"
-const S3LOG_HDR:     i64 = 56;         // 4 magic + 8 idx + 8 client_id + 8 op_id + 4 len + 32? -> 4+8+8+8+4+24 -> exact 64B below
 const S3LOG_REC_HDR: i64 = 64;         // [4B magic][8B idx][8B client_id][8B op_id][4B pay_len][32B blake3(hdr0..32||pay)]
 const S3LEASE_MAGIC: u32 = 0x534C3353; // "S3LS"
 
@@ -110,7 +109,8 @@ fn s3log_append_cas<C>(store: C&, prefix: const u8[:], client_id: u64, op_id: u6
     return 0, false;
 }
 
-// Reads contiguous verified log entries `[from_idx ..)` until the first absent slot.
+// Reads contiguous verified log entries `[from_idx ..)` until the first absent slot (`OBJ_404`).
+// Fails closed `(cnt, false)` on transient 500/503/I/O errors (`OBJ_ERR`) instead of treating errors as EOF!
 fn s3log_read_from<C>(store: C&, prefix: const u8[:], from_idx: u64, max_entries: i64,
                       out_indices: u64[>..]&, out_cids: u64[>..]&, out_oids: u64[>..]&,
                       out_offs: i64[>..]&, out_lens: i64[>..]&, out_slab: u8[>..]&) -> i64, bool {
@@ -125,7 +125,9 @@ fn s3log_read_from<C>(store: C&, prefix: const u8[:], from_idx: u64, max_entries
     while cnt < max_entries {
         s3log_key(prefix, idx, kbuf);
         raw.clear(); etag.clear();
-        if !::obj_get(store, kbuf[..], raw, etag) { break; }
+        let grc = ::obj_get_status(store, kbuf[..], raw, etag);
+        if grc == storage_sim::OBJ_404 { break; }
+        if grc != storage_sim::OBJ_OK { return cnt, false; }
         if !s3log_decode_entry(raw[..], dec) || dec.index != idx { return cnt, false; }
         out_indices.push(dec.index);
         out_cids.push(dec.client_id);
@@ -139,24 +141,39 @@ fn s3log_read_from<C>(store: C&, prefix: const u8[:], from_idx: u64, max_entries
     return cnt, true;
 }
 
-// Single-writer `S3Lease` acquisition via CAS (`obj_put_if_absent` / `obj_put_if_match`) for batched appends!
-fn s3log_acquire_lease<C>(store: C&, prefix: const u8[:], holder_id: u64,
-                          now_ms: i64, ttl_ms: i64, lease_out: S3Lease&) -> bool {
-    if holder_id == 0 || now_ms < 0 || ttl_ms <= 0 || ttl_ms > 0x7fffffffffffffff - now_ms { return false; }
+// Shared helper decoding `<prefix>/lease.bin` (`OBJ_OK`, `OBJ_404`, or `OBJ_ERR`).
+fn s3log_read_lease<C>(store: C&, prefix: const u8[:], out: S3Lease&, etag_out: u8[>..]&) -> i64 {
     var lkey: u8[>..] = [];
     format(lkey, prefix, "/lease.bin");
     var raw: u8[>..] = [];
+    etag_out.clear();
+    let grc = ::obj_get_status(store, lkey[..], raw, etag_out);
+    if grc != storage_sim::OBJ_OK { return grc; }
+    if raw.len != 28 || binary::u32le(raw[..], 0) != S3LEASE_MAGIC { return storage_sim::OBJ_ERR; }
+    out = S3Lease {
+        holder_id:  binary::u64le(raw[..], 4),
+        epoch:      binary::u64le(raw[..], 12),
+        expires_ms: binary::u64le(raw[..], 20) as! i64,
+    };
+    return storage_sim::OBJ_OK;
+}
+
+// Single-writer `S3Lease` acquisition via CAS (`obj_put_if_absent` / `obj_put_cas`) for batched appends!
+fn s3log_acquire_lease<C>(store: C&, prefix: const u8[:], holder_id: u64,
+                          now_ms: i64, ttl_ms: i64, lease_out: S3Lease&) -> bool {
+    if holder_id == 0 || now_ms < 0 || ttl_ms <= 0 || ttl_ms > 0x7fffffffffffffff - now_ms { return false; }
+    var cur = S3Lease {};
     var etag: u8[>..] = [];
+    let grc = s3log_read_lease(store, prefix, cur, etag);
+    if grc != storage_sim::OBJ_OK && grc != storage_sim::OBJ_404 { return false; }
+    let existed = grc == storage_sim::OBJ_OK;
     var next_epoch: u64 = 1;
-    let existed = ::obj_get(store, lkey[..], raw, etag);
     if existed {
-        if raw.len != 28 || binary::u32le(raw[..], 0) != S3LEASE_MAGIC { return false; }
-        let cur_holder = binary::u64le(raw[..], 4);
-        let cur_epoch = binary::u64le(raw[..], 12);
-        let cur_exp = binary::u64le(raw[..], 20) as! i64;
-        if cur_holder != holder_id && now_ms < cur_exp { return false; }
-        next_epoch = cur_epoch + 1;
+        if cur.holder_id != holder_id && now_ms < cur.expires_ms { return false; }
+        next_epoch = cur.epoch + 1;
     }
+    var lkey: u8[>..] = [];
+    format(lkey, prefix, "/lease.bin");
     var nbuf: u8[28] = [0; 28];
     binary::put_u32le(nbuf[..], 0, S3LEASE_MAGIC);
     binary::put_u64le(nbuf[..], 4, holder_id);
@@ -171,4 +188,44 @@ fn s3log_acquire_lease<C>(store: C&, prefix: const u8[:], holder_id: u64,
     if rc != storage_sim::OBJ_OK { return false; }
     lease_out = S3Lease { holder_id: holder_id, epoch: next_epoch, expires_ms: now_ms + ttl_ms };
     return true;
+}
+
+// Verifies that `lease` is still the live authoritative `(holder_id, epoch)` before each slot attempt
+// (including on `OBJ_412` / retry so a superseded writer NEVER blindly advances past a newer epoch!).
+// shortcut: S3 has no cross-key multi-object CAS, so pre-flight lease verification is advisory against
+//           arbitrary OS pauses between the lease check and `obj_put_if_absent`; full epoch-enforced
+//           durability across arbitrary pauses requires embedding `epoch` into the entry wire format.
+fn s3log_append_fenced<C>(store: C&, prefix: const u8[:], lease: const S3Lease&, now_ms: i64,
+                          client_id: u64, op_id: u64, payload: const u8[:], start_idx: u64,
+                          max_steps: i64 = 1024) -> u64, bool {
+    if lease.holder_id == 0 || lease.epoch == 0 || now_ms < 0 || now_ms >= lease.expires_ms { return 0, false; }
+    if client_id == 0 || op_id == 0 || max_steps <= 0 { return 0, false; }
+    var idx = if start_idx == 0 { 1 as u64 } else { start_idx };
+    var kbuf: u8[>..] = [];
+    var enc: u8[>..] = [];
+    var cur_raw: u8[>..] = [];
+    var etag: u8[>..] = [];
+    var dec = S3LogEntry {};
+    var live = S3Lease {};
+    for _ in 0..max_steps {
+        if s3log_read_lease(store, prefix, live, etag) != storage_sim::OBJ_OK { return 0, false; }
+        if live.holder_id != lease.holder_id || live.epoch != lease.epoch || now_ms >= live.expires_ms {
+            return 0, false;
+        }
+        s3log_key(prefix, idx, kbuf);
+        if !s3log_encode_entry(idx, client_id, op_id, payload, enc) { return 0, false; }
+        etag.clear();
+        let rc = ::obj_put_if_absent(store, kbuf[..], enc[..], etag);
+        if rc == storage_sim::OBJ_OK { return idx, true; }
+        cur_raw.clear(); etag.clear();
+        let grc = ::obj_get_status(store, kbuf[..], cur_raw, etag);
+        if grc == storage_sim::OBJ_OK {
+            if !s3log_decode_entry(cur_raw[..], dec) || dec.index != idx { return 0, false; }
+            if dec.client_id == client_id && dec.op_id == op_id { return idx, true; }
+            idx += 1;
+            continue;
+        }
+        if grc != storage_sim::OBJ_404 { return 0, false; }
+    }
+    return 0, false;
 }

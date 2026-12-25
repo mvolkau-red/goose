@@ -14034,11 +14034,87 @@ static GS_SSSE3 uint8_t gs_valid_utf8_ssse3(const uint8_t *p, int64_t n) {
     err = _mm_or_si128(err, prev_inc);
     return _mm_movemask_epi8(_mm_cmpeq_epi8(err, zero)) == 0xFFFF ? 1 : 0;
 }
+static GS_AVX2 uint8_t gs_valid_utf8_avx2(const uint8_t *p, int64_t n) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i b1h = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+        (char)0x80, (char)0x80, (char)0x80, (char)0x80, 0x21, 0x01, 0x15, 0x49));
+    const __m256i b1l = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        (char)0xE7, (char)0xA3, (char)0x83, (char)0x83, (char)0x8B, (char)0xCB, (char)0xCB, (char)0xCB,
+        (char)0xCB, (char)0xCB, (char)0xCB, (char)0xCB, (char)0xCB, (char)0xDB, (char)0xCB, (char)0xCB));
+    const __m256i b2h = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        (char)0xE6, (char)0xAE, (char)0xBA, (char)0xBA, 0x01, 0x01, 0x01, 0x01));
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i mask80 = _mm256_set1_epi8((char)0x80);
+    const __m256i th_e0 = _mm256_set1_epi8((char)0xDF);
+    const __m256i th_f0 = _mm256_set1_epi8((char)0xEF);
+    const __m256i max_end = _mm256_setr_epi8(
+        (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF,
+        (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF,
+        (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF,
+        (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xFF, (char)0xEF, (char)0xDF, (char)0xBF);
+    __m256i prev = zero, err = zero, prev_inc = zero;
+    #define GS_UTF8_AVX2_STEP(cur_) do { \
+        if (_mm256_movemask_epi8((cur_)) == 0) { \
+            err = _mm256_or_si256(err, prev_inc); \
+            prev_inc = zero; \
+        } else { \
+            __m256i p16_ = _mm256_permute2x128_si256(prev, (cur_), 0x21); \
+            __m256i prev1_ = _mm256_alignr_epi8((cur_), p16_, 15); \
+            __m256i prev2_ = _mm256_alignr_epi8((cur_), p16_, 14); \
+            __m256i prev3_ = _mm256_alignr_epi8((cur_), p16_, 13); \
+            __m256i sc_ = _mm256_and_si256( \
+                _mm256_and_si256( \
+                    _mm256_shuffle_epi8(b1h, _mm256_and_si256(_mm256_srli_epi16(prev1_, 4), mask0f)), \
+                    _mm256_shuffle_epi8(b1l, _mm256_and_si256(prev1_, mask0f))), \
+                _mm256_shuffle_epi8(b2h, _mm256_and_si256(_mm256_srli_epi16((cur_), 4), mask0f))); \
+            __m256i is_23_ = _mm256_or_si256(_mm256_subs_epu8(prev2_, th_e0), _mm256_subs_epu8(prev3_, th_f0)); \
+            __m256i must23_ = _mm256_and_si256(_mm256_cmpgt_epi8(is_23_, zero), mask80); \
+            err = _mm256_or_si256(err, _mm256_xor_si256(sc_, must23_)); \
+            prev_inc = _mm256_subs_epu8((cur_), max_end); \
+        } \
+        prev = (cur_); \
+    } while (0)
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + i + 32));
+        if (_mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0) {
+            err = _mm256_or_si256(err, prev_inc);
+            prev_inc = zero;
+            prev = v1;
+        } else {
+            GS_UTF8_AVX2_STEP(v0);
+            GS_UTF8_AVX2_STEP(v1);
+        }
+    }
+    for (; i < n; i += 32) {
+        __m256i cur;
+        if (GS_LIKELY(i + 32 <= n)) {
+            cur = _mm256_loadu_si256((const __m256i *)(p + i));
+        } else {
+            uint8_t tail[32];
+            memset(tail, 0, 32);
+            memcpy(tail, p + i, (size_t)(n - i));
+            cur = _mm256_loadu_si256((const __m256i *)tail);
+        }
+        GS_UTF8_AVX2_STEP(cur);
+    }
+    #undef GS_UTF8_AVX2_STEP
+    err = _mm256_or_si256(err, prev_inc);
+    return _mm256_testz_si256(err, err) ? 1 : 0;
+}
 #endif
 GS_API uint8_t gs_valid_utf8(sl_u8 s) {
     const uint8_t *p = s.data;
     int64_t n = s.len;
 #ifdef GS_SCAN_SSE2
+    if (n >= 32 && gs_cpu_avx2) {
+        uint8_t ok = gs_valid_utf8_avx2(p, n);
+        GS_AVX2_END();
+        return ok;
+    }
     if (n >= 16 && gs_cpu_ssse3) return gs_valid_utf8_ssse3(p, n);
 #elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
     if (n >= 16) {
@@ -14050,7 +14126,8 @@ GS_API uint8_t gs_valid_utf8(sl_u8 s) {
         const uint8x16_t m0f = vdupq_n_u8(0x0F), m80 = vdupq_n_u8(0x80), th_e0 = vdupq_n_u8(0xDF), th_f0 = vdupq_n_u8(0xEF);
         uint8x16_t prev = vdupq_n_u8(0), err = vdupq_n_u8(0), prev_inc = vdupq_n_u8(0);
         for (int64_t i = 0; i < n; i += 16) {
-            uint8x16_t cur;
+)GSRT"
+R"GSRT(            uint8x16_t cur;
             if (GS_LIKELY(i + 16 <= n)) {
                 cur = vld1q_u8(p + i);
             } else {
@@ -16027,10 +16104,7 @@ GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes) {
         return (uint64_t)(uintptr_t)sp;
     }
     gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
-    if (!sp) {
-        gs_os_free_huge(ptr, bytes);
-        return 0;
-    }
+    if (!sp) return 0; // Caller (`os::freeze_shared`) owns freeing `ptr` when `h == 0`.
     sp->ptr = ptr;
     sp->bytes = bytes;
     sp->refs = 1;

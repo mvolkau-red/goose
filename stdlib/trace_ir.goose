@@ -65,10 +65,13 @@ root struct TraceLog {
     str_hash:     u64[>..]        = [],
     buckets:      i64[>..]        = [],
     // CP-204 (`V5a`): Portable flat circular flight-recorder ring (0 allocs on record, native + wasm32!).
-    ring_cap:     i64             = 0,
-    ring_head:    i64             = 0,
-    ring_count:   i64             = 0,
-    ring_dropped: u64             = 0,
+    ring_cap:       i64             = 0,
+    ring_head:      i64             = 0,
+    ring_count:     i64             = 0,
+    ring_dropped:   u64             = 0,
+    ring_pool_cap:  i64             = 0,
+    ring_str_cap:   i64             = 0,
+    pool_truncated: i64             = 0,
 }
 
 fn clear(log: TraceLog&) {
@@ -84,17 +87,27 @@ fn clear(log: TraceLog&) {
     log.str_len.clear();
     log.str_hash.clear();
     log.buckets.clear();
+    log.pool_truncated = 0;
 }
 
-// Pre-allocates a bounded flat circular flight-recorder ring (`0` heap allocs on subsequent `record` calls!).
-fn init_flight_ring(log: TraceLog&, cap: i64 = 4096) {
+// Pre-allocates a bounded flat circular flight-recorder ring (`0` heap allocs on subsequent `record` calls,
+// plus bounded string-pool & intern-entry caps so dynamic spans can never OOM!).
+fn init_flight_ring(log: TraceLog&, cap: i64 = 4096, pool_cap: i64 = 262144, str_cap: i64 = 4096) {
     let c = if cap < 16 { 16 } else if cap > 1048576 { 1048576 } else { cap };
     log.events.clear();
     log.events.resize(c, TraceEvent {});
+    log.pool.clear();
+    log.str_off.clear();
+    log.str_len.clear();
+    log.str_hash.clear();
+    log.buckets.clear();
     log.ring_cap = c;
     log.ring_head = 0;
     log.ring_count = 0;
     log.ring_dropped = 0;
+    log.ring_pool_cap = if pool_cap < 256 { 256 } else { pool_cap };
+    log.ring_str_cap = if str_cap < 16 { 16 } else { str_cap };
+    log.pool_truncated = 0;
     log.enabled = true;
 }
 
@@ -145,6 +158,10 @@ fn intern_log_span(log: TraceLog&, s: const u8[:]) -> i64, i64 {
             }
             slot0 = (slot0 + 1) & (log.buckets.len - 1);
         }
+    }
+    if log.ring_pool_cap > 0 && (log.pool.len + s.len > log.ring_pool_cap || log.str_off.len >= log.ring_str_cap) {
+        log.pool_truncated += 1;
+        return 0, 0;
     }
     if log.buckets.len == 0 || (log.str_off.len + 1) * 2 > log.buckets.len {
         let new_cap = if log.buckets.len == 0 { 64 } else { log.buckets.len * 2 };

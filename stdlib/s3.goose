@@ -17,6 +17,7 @@ import csr;
 namespace s3;
 
 const OBJ_OK:  i64 = storage_sim::OBJ_OK;
+const OBJ_404: i64 = storage_sim::OBJ_404;
 const OBJ_412: i64 = storage_sim::OBJ_412;
 const OBJ_ERR: i64 = storage_sim::OBJ_ERR;
 
@@ -965,15 +966,20 @@ fn ::obj_put_cas(c: s3::S3Client&, key: const u8[:], expected_etag: const u8[:],
     return s3::OBJ_ERR;
 }
 
-fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+fn ::obj_get_status(c: s3::S3Client&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> i64 {
     out.clear();
     etag_out.clear();
     var resp = http_client::Response {};
-    if !s3::s3_exec(c, "GET", key, "", "", "", "", resp) { return false; }
-    if resp.status != 200 { return false; }
+    if !s3::s3_exec(c, "GET", key, "", "", "", "", resp) { return s3::OBJ_ERR; }
+    if resp.status == 404 { return s3::OBJ_404; }
+    if resp.status != 200 { return s3::OBJ_ERR; }
     out.append(resp.body[..]);
     let _ = http_client::get_header(resp.headers[..], "etag", etag_out);
-    return true;
+    return s3::OBJ_OK;
+}
+
+fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..]&) -> bool {
+    return ::obj_get_status(c, key, out, etag_out) == s3::OBJ_OK;
 }
 
 fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&) -> bool {
