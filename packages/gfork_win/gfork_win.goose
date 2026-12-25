@@ -21,6 +21,7 @@ const HK_RESET_ARENA:  i32 = 1 << 4; // R
 const HK_MATTE_INSET:  i32 = 1 << 5; // M
 const HK_SLOWMO:       i32 = 1 << 6; // F1
 const HK_RES_TIER:     i32 = 1 << 7; // F2
+const HK_RECORD:       i32 = 1 << 8; // F5 (Toggle Match Recording)
 
 const MBTN_LEFT:  i32 = 1;
 const MBTN_RIGHT: i32 = 2;
@@ -32,6 +33,7 @@ const NAV_RIGHT:     i32 = 1 << 3;
 const NAV_ENTER:     i32 = 1 << 4;
 const NAV_BACKSPACE: i32 = 1 << 5;
 const NAV_ESC:       i32 = 1 << 6;
+const NAV_SPACE:     i32 = 1 << 7;
 
 extern fn open(title: const u8[:], w: i32, h: i32) -> u64 = "gwin_open";
 extern fn poll(h: u64, out_state: i32[:]) -> i32 = "gwin_poll";

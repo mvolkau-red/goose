@@ -2433,3 +2433,92 @@ fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const
     }
     draw_text_bgra(stacked_out, w, sh, ix0 + 6, iy0 + 6, 1, "BLIND ML MATTE", 0xFFE6BE78);
 }
+
+// ============================================================================
+// Canonical Embed-Hood View Compositor, Post-Hoc G-Buf Accumulator & Visual-VOPR Slot Auditor
+// (Single source of truth shared across `main`, `verify`, `visual_vopr_pilot`, & `p3_mobo`!)
+// ============================================================================
+// Composites Raw vs Black-Box P3 output (`mode`: 0=LIVE, 1=SPLIT, 2=MATTE, 3=OFF) into `disp_fb`.
+fn compose_embed_hood(raw_fb: const u32[:], p3_fb: const u32[:], p3_matte: const u8[:],
+                      w: i64, h: i64, mode: i64, disp_fb: u32[:]) {
+    let n = w * h;
+    if mode == 3 {
+        copy_from<u32>(disp_fb[0..n], raw_fb[0..n]);
+    } else if mode == 2 {
+        for i in 0..n {
+            let m = p3_matte[i];
+            disp_fb[i] = if m == 1 { 0xFF30E8FF } else if m == 2 { 0xFFFF65E0 } else if m == 3 { 0xFF45FF78 } else { p3_fb[i] };
+        }
+    } else if mode == 1 {
+        let mid = w / 2;
+        for y in 0..h {
+            let r = y * w;
+            for x in 0..w {
+                disp_fb[r + x] = if x == mid { 0xFFC8A464 } else if x < mid { raw_fb[r + x] } else { p3_fb[r + x] };
+            }
+        }
+    } else {
+        copy_from<u32>(disp_fb[0..n], p3_fb[0..n]);
+    }
+}
+
+struct P3EvalAccum {
+    gt_static:  i64 = 0,
+    hit_static: i64 = 0,
+    gt_bot:     i64 = 0,
+    hit_bot:    i64 = 0,
+    gt_fg:      i64 = 0,
+    bleed_fg:   i64 = 0,
+}
+
+fn eval_gbuf_frame(gbuf: const u32[:], matte: const u8[:], npix: i64, acc: P3EvalAccum&) {
+    for i in 0..npix {
+        let gb = gbuf[i];
+        let sid = gb & 15;
+        let is_fg = (gb >> 4) & 1;
+        let mv = matte[i];
+        if sid >= 1 && sid <= 4 {
+            acc.gt_static += 1;
+            if mv == 1 { acc.hit_static += 1; }
+        } else if sid >= 6 && sid <= 9 {
+            acc.gt_bot += 1;
+            if mv == 2 { acc.hit_bot += 1; }
+        }
+        if is_fg != 0 {
+            acc.gt_fg += 1;
+            if mv == 1 || mv == 2 { acc.bleed_fg += 1; }
+        }
+    }
+}
+
+// Unified Visual-VOPR slot auditor (0 game imports — takes already-unpacked GT buffers!).
+// `temp_mode`: `<0` = off (independent poses), `0` = all active slots, `1` = static billboards only.
+fn audit_p3_visual_frame(p3_fb: const u32[:], gt_inst: const u16[:], gt_u8: const u8[:],
+                         gt_v8: const u8[:], fg_m: const u8[:], p3_st: const P3StreamEngine&,
+                         vts: gfork_opt::VisualTemporalState&, th: const gfork_opt::VisualThresholds&,
+                         w: i64, h: i64, seed: u64, fi: i64, temp_mode: i64,
+                         rep: gfork_opt::VisualReport&) {
+    let _ = gfork_opt::audit_visual_frame(p3_fb, gt_inst, p3_st.slot_map[..], fg_m, w, h, seed, fi, th, rep);
+    var slot_h: f64[128] = [0.0; 128];
+    var slot_v: u8[16]   = [0; 16];
+    for si in 0..MAX_SLOTS {
+        let stg = si + 1;
+        if p3_st.slots[si].active && p3_st.slots[si].hg.valid && p3_st.slots[si].missed == 0 {
+            if stg < 16 {
+                slot_v[stg] = 1;
+                for hi in 0..8 { slot_h[stg * 8 + hi] = p3_st.slots[si].hg.h[hi]; }
+            }
+            let _ = gfork_opt::audit_quad_geometry_th(stg, seed, fi,
+                                                      p3_st.slots[si].last_qx, p3_st.slots[si].last_qy,
+                                                      p3_st.slots[si].hg.h, th, rep);
+            if temp_mode == 0 || (temp_mode == 1 && p3_st.slots[si].cls == 1) {
+                let _ = gfork_opt::audit_temporal_quad(vts, stg, seed, fi,
+                                                       p3_st.slots[si].last_qx, p3_st.slots[si].last_qy, th, rep);
+            }
+        } else if temp_mode >= 0 && stg < 16 {
+            gfork_opt::reset_temporal_slot(vts, stg);
+        }
+    }
+    let _ = gfork_opt::audit_uv_field_reprojection(gt_inst, gt_u8, gt_v8, p3_st.slot_map[..], fg_m,
+                                                   slot_h[..], slot_v[..], w, h, seed, fi, th, rep);
+}

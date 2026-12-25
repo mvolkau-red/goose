@@ -12,47 +12,6 @@
 import std, time, os, gpu, sim, gfork_opt;
 import world, gsim, render_gpu, p3_ml;
 
-fn render_one(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
-              d_macro: const gpu::GpuBuf<u32>&, d_bricks: const gpu::GpuBuf<u32>&,
-              d_scene: const gpu::GpuBuf<f32>&, d_cctv: const gpu::GpuBuf<u32>&,
-              d_cctv_g: const gpu::GpuBuf<u32>&, d_fb: const gpu::GpuBuf<u32>&,
-              d_gbuf: const gpu::GpuBuf<u32>&,
-              st: const gsim::ArenaSim&, aw: const world::ArenaWorld&,
-              vw: i64, vh: i64,
-              scene_f: f32[:], host_fb: u32[:], host_gbuf: u32[:]) {
-    render_gpu::pack_scene_uniforms(st, aw, true, scene_f);
-    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-    let a1: u64[14] = [
-        gpu::arg_u32(render_gpu::CCTV_W as! u32), gpu::arg_u32(render_gpu::CCTV_H as! u32),
-        gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-        gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-        gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-    ];
-    var p1 = gpu::begin_compute(ctx);
-    gpu::dispatch(p1, kern, ((render_gpu::CCTV_W + 15) / 16) as! u32, ((render_gpu::CCTV_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, a1[..]);
-    let _, _ = gpu::end_compute(p1);
-
-    render_gpu::pack_scene_uniforms(st, aw, false, scene_f);
-    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-    let a2: u64[14] = [
-        gpu::arg_u32(vw as! u32), gpu::arg_u32(vh as! u32),
-        gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-        gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-        gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32((vw * vh) as! u32),
-        gpu::buf_ptr<u32>(d_gbuf), gpu::arg_u32((vw * vh) as! u32),
-    ];
-    var p2 = gpu::begin_compute(ctx);
-    gpu::dispatch(p2, kern, ((vw + 15) / 16) as! u32, ((vh + 15) / 16) as! u32, 1, 16, 16, 1, 0, a2[..]);
-    let _, _ = gpu::end_compute(p2);
-    gpu::readback_u32s(ctx, d_fb, host_fb);
-    gpu::readback_u32s(ctx, d_gbuf, host_gbuf);
-}
-
 fn main() {
     let t0 = clock();
     var vw: i64 = 960;
@@ -61,7 +20,7 @@ fn main() {
     for ai in 1..av.len {
         if av[ai] == "--720p" { vw = 1280; vh = 720; }
     }
-    let ctx, ok_gpu = gpu::open_backend(0, gpu::Backend.Vulkan);
+    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
     assert(ok_gpu);
     defer gpu::close(ctx);
     let bdl = gpu_bundle(render_gpu::k_render_arena);
@@ -118,9 +77,7 @@ fn main() {
         world::build_sector09(aw);
         let sc_id: i32 = if arm < 3 { (arm + 1) as! i32 } else { 1 };
         gsim::sim_init_scene(st, 909 + (arm as! u64) * 37, sc_id);
-        gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-        gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-        aw.dirty_gpu = false;
+        render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
         p3_ml::engine_reset_cfg(p3_st, p3_st.cfg);
 
         var vsim = sim::Sim {};
@@ -152,8 +109,8 @@ fn main() {
                 st.player.yaw = yaw_u;
                 st.player.pitch = (sim::choose(vsim, 40) - 18.0) * 0.01;
                 p3_ml::engine_reset_cfg(p3_st, p3_st.cfg);
-                render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf,
-                           st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
+                let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                        d_fb, d_gbuf, st, aw, vw, vh, false, scene_f[..], host_fb[..], host_gb[..], true);
                 for _w in 0..2 {
                     let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, fi * 3 + _w, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
                 }
@@ -163,41 +120,16 @@ fn main() {
                     let inp = gsim::demo_director_input(st);
                     gsim::sim_step(st, aw, inp);
                 }
-                if aw.dirty_gpu {
-                    gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-                    gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-                    aw.dirty_gpu = false;
-                }
-                render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf,
-                           st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
+                render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
+                let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                        d_fb, d_gbuf, st, aw, vw, vh, false, scene_f[..], host_fb[..], host_gb[..], true);
             }
             let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, p3_fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
             render_gpu::unpack_gbuf(host_gb[..], vw, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
 
             var rep = gfork_opt::VisualReport {};
-            let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], p3_st.slot_map[..], fg_mask[..],
-                                                  vw, vh, (909 + arm) as! u64, fi * stride_f, th, rep);
-            for s in 0..16 { slot_v[s] = 0; }
-            for si in 0..p3_ml::MAX_SLOTS {
-                let s_tag = si + 1;
-                if p3_st.slots[si].active && p3_st.slots[si].hg.valid && p3_st.slots[si].missed == 0 {
-                    if s_tag < 16 {
-                        slot_v[s_tag] = 1;
-                        for hi in 0..8 { slot_h[s_tag * 8 + hi] = p3_st.slots[si].hg.h[hi]; }
-                    }
-                    let _ = gfork_opt::audit_quad_geometry_th(s_tag, (909 + arm) as! u64, fi * stride_f,
-                                                              p3_st.slots[si].last_qx, p3_st.slots[si].last_qy,
-                                                              p3_st.slots[si].hg.h, th, rep);
-                    if arm < 3 {
-                        let _ = gfork_opt::audit_temporal_quad(ts, s_tag, (909 + arm) as! u64, fi,
-                                                               p3_st.slots[si].last_qx, p3_st.slots[si].last_qy, th, rep);
-                    }
-                } else if arm < 3 && s_tag < 16 {
-                    gfork_opt::reset_temporal_slot(ts, s_tag);
-                }
-            }
-            let _ = gfork_opt::audit_uv_field_reprojection(gt_inst[..], gt_u8[..], gt_v8[..], p3_st.slot_map[..], fg_mask[..],
-                                                           slot_h[..], slot_v[..], vw, vh, (909 + arm) as! u64, fi * stride_f, th, rep);
+            p3_ml::audit_p3_visual_frame(p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..], p3_st,
+                                         ts, th, vw, vh, (909 + arm) as! u64, fi * stride_f, if arm < 3 { 0 } else { -1 }, rep);
             pq_sum += rep.pq; sq_sum += rep.sq; rq_sum += rep.rq;
             uv_rms_sum += rep.max_uv_rms;
             if rep.max_uv_rms > uv_rms_max { uv_rms_max = rep.max_uv_rms; }
@@ -251,19 +183,14 @@ fn main() {
     for run_i in 0..2 {
         world::build_sector09(aw);
         gsim::sim_init_scene(st, 909, 3);
-        gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-        gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-        aw.dirty_gpu = false;
+        render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
         p3_ml::engine_reset_cfg(p3_st, p3_st.cfg);
         var h_acc: u64 = 0;
         for fi in 0..12 {
             for _ in 0..4 { let inp = gsim::demo_director_input(st); gsim::sim_step(st, aw, inp); }
-            if aw.dirty_gpu {
-                gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-                gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-                aw.dirty_gpu = false;
-            }
-            render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf, st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
+            render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
+            let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                    d_fb, d_gbuf, st, aw, vw, vh, false, scene_f[..], host_fb[..], host_gb[..], true);
             let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
             render_gpu::unpack_gbuf(host_gb[..], vw, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
             var r_d = gfork_opt::VisualReport {};
@@ -280,7 +207,8 @@ fn main() {
     // Advance Scene-3 to F36 (2 visible touching bots + mirror + billboards) for live mutants!
     for fi in 12..36 {
         for _ in 0..4 { let inp = gsim::demo_director_input(st); gsim::sim_step(st, aw, inp); }
-        render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf, st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
+        let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                d_fb, d_gbuf, st, aw, vw, vh, false, scene_f[..], host_fb[..], host_gb[..], true);
         let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
     }
     render_gpu::unpack_gbuf(host_gb[..], vw, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
