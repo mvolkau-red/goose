@@ -7802,8 +7802,9 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         use_id(sym_ps);
     }
     load_temporal();   // before the invariants and step properties are written: it adds those of a refinement property
-    if symmetry_def >= 0 && (lps.len > 0 || ic_props.len > 0 || il_props.len > 0 || ip_props.len > 0) {
-        eprint("Warning: SYMMETRY reduction is unsound under temporal/CTL/prob properties; results may be incomplete.\n");
+    if iee_props.len > 0 { fail(0, "tla2goose: \\EE safety refinement requires tlc directly"); }
+    if symmetry_def >= 0 && (lps.len > 0 || ic_props.len > 0 || il_props.len > 0 || iwp_props.len > 0 || ip_props.len > 0 || icond_props.len > 0) {
+        fail(0, "tla2goose: SYMMETRY under temporal/CTL/prob properties requires tlc's G_prop stabilizer (fail-closed)");
     }
     layout_vars();
     g_unroll = unroll;
@@ -8257,12 +8258,16 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     format(head, "live_checks = ", lps.len, ";\nlive_words = ", max(1, (2 * lps.len + 63) / 64),
            ";\nlive_fair = ", lfs.len, ";\nlive_naps = ", ap_preds.len, ";\nlive_ap_words = ", (ap_preds.len + 63) / 64,
            ";\nsometimes_count = ", sometimes_defs.len, ";\nsometimes_hit = 0;\n");
-    for c in 0..lps.len { format(head, "live_kind.push(", lps[c].kind, ");\n"); }
+    for c in 0..lps.len {
+        format(head, "live_kind.push(", lps[c].kind, ");\nlive_prop_bit.push(",
+               if lps[c].kind == 3 { (1 as u64) << (lps[c].pn as! u64) } else { 0 as u64 }, ");\n");
+    }
     for i in 0..lfs.len {
         let bit: u64 = (1 as u64) << (i as! u64);
-        format(head, if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" } else { "live_forbid" }, " |= ", bit, ";\n");
+        let target: const u8[:] = if lfs[i].kind == 0 { "live_wf" } else if lfs[i].kind == 1 { "live_sf" }
+                                  else if lfs[i].kind == 2 { "live_forbid" } else { "live_act_ev" };
+        format(head, target, " |= ", bit, ";\n");
     }
-    for nd in il_nodes { format(head, "ltl_nodes.push(LtlNode { k: ", nd.k, ", a: ", nd.a, ", b: ", nd.b, " });\n"); }
     fn append_escaped_str(dst: u8[>..<]&, s: const u8[:]) {
         for ch in s {
             if ch == '\\' || ch == '"' { dst.push('\\'); dst.push(ch); }
@@ -8272,6 +8277,14 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
             else { dst.push(ch); }
         }
     }
+    for cp in icond_props {
+        let lbl = il_labels[cp.label_off..cp.label_off + cp.label_len];
+        let bit: u64 = (1 as u64) << (cp.bad_bit_idx as! u64);
+        head.append("{ let lo, ll = live_add_label(\"");
+        append_escaped_str(head, lbl);
+        format(head, "\"); live_cond_props.push(LiveCondProp { init_ap: ", cp.init_ap, ", bad_bit: ", bit, ", label_off: lo, label_len: ll }); }\n");
+    }
+    for nd in il_nodes { format(head, "ltl_nodes.push(LtlNode { k: ", nd.k, ", a: ", nd.a, ", b: ", nd.b, " });\n"); }
     for c in ic_props {
         let lbl = il_labels[c.label_off..c.label_off + c.label_len];
         head.append("{ let lo, ll = live_add_label(\"");
@@ -8283,6 +8296,12 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         head.append("{ let lo, ll = live_add_label(\"");
         append_escaped_str(head, lbl);
         format(head, "\"); live_ltls.push(LiveLtl { root: ", l.root, ", has_next: ", if l.has_next { "true" } else { "false" }, ", label_off: lo, label_len: ll }); }\n");
+    }
+    for wp in iwp_props {
+        let lbl = il_labels[wp.label_off..wp.label_off + wp.label_len];
+        head.append("{ let lo, ll = live_add_label(\"");
+        append_escaped_str(head, lbl);
+        format(head, "\"); live_while_plus.push(LiveWhilePlus { f_root: ", wp.f_root, ", g_root: ", wp.g_root, ", has_next: ", if wp.has_next { "true" } else { "false" }, ", label_off: lo, label_len: ll }); }\n");
     }
     for pr in ip_props {
         let lbl = il_labels[pr.label_off..pr.label_off + pr.label_len];

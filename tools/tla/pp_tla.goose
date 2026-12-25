@@ -9,6 +9,7 @@ fn pp_binop_str(k: i64) -> const u8[:] {
         N_IMPLIES => "=>",
         N_EQUIV => "<=>",
         N_LEADSTO => "~>",
+        N_WHILE_PLUS => "-+->",
         N_EQ => "=",
         N_NEQ => "#",
         N_IN => "\\in",
@@ -44,7 +45,7 @@ fn pp_binop_str(k: i64) -> const u8[:] {
 fn pp_node_prec(k: i64) -> i64 {
     return match k {
         N_IMPLIES => 1,
-        N_EQUIV, N_LEADSTO => 2,
+        N_EQUIV, N_LEADSTO, N_WHILE_PLUS => 2,
         N_AND, N_OR => 3,
         N_EQ, N_NEQ, N_IN, N_NOTIN, N_SUBEQ, N_PSUBSET, N_PSUPSET, N_SUPSETEQ, N_SQSUBEQ, N_LT, N_GT, N_LE, N_GE => 5,
         N_ATAT => 6,
@@ -108,7 +109,7 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
     }
     if k == N_NAME { out.append(name_text(nd.a)); return; }
     if k == N_BOUND { out.append(name_text(nd.a)); return; }
-    if k == N_VAR { out.append(name_text(var_names[nd.a])); return; }
+    if k == N_VAR { out.append(var_slot_name(nd.a)); return; }
     if k == N_DEF { out.append(name_text(defs[nd.a].name)); return; }
     if k == N_SUBST { pp_expr(nd.a, out, parent_prec); return; }
     if k == N_NAT { out.append("Nat"); return; }
@@ -197,6 +198,18 @@ recursive fn pp_expr(n: i64, out: u8[>..]&, parent_prec: i64 = 0) {
         for i in 0..nd.n {
             if i > 0 { out.append(", "); }
             pp_binder(kid(n, i), out);
+        }
+        out.append(" : ");
+        pp_expr(nd.a, out, 0);
+        out.push(')');
+        return;
+    }
+    if k == N_EE {
+        out.append("(\\EE ");
+        for i in 0..nd.n {
+            if i > 0 { out.append(", "); }
+            let hv = kid(n, i);
+            out.append(if nd.c == 1 { var_slot_name(hv) } else { name_text(hv) });
         }
         out.append(" : ");
         pp_expr(nd.a, out, 0);
@@ -400,7 +413,14 @@ recursive fn ast_struct_hash(n: i64) -> u64 {
         let s = name_text(nd.a);
         for b in s { h = pp_mix(h, b); }
     }
-    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    if k == N_EE {
+        for i in 0..nd.n {
+            let hv = kid(n, i);
+            let s = if nd.c == 1 { var_slot_name(hv) } else { name_text(hv) };
+            for b in s { h = pp_mix(h, b); }
+        }
+    }
+    let raw_kids = node_raw_kids(n);
     h = pp_mix(h, nd.n as! u64);
     if !raw_kids {
         for i in 0..nd.n { h = pp_mix(h, ast_struct_hash(kid(n, i))); }

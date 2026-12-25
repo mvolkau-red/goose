@@ -158,8 +158,7 @@ fn walk_visit_def(d: i64) -> bool {
 }
 
 fn has_raw_kids(n: i64) -> bool {
-    let k = nodes[n].k;
-    return k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
+    return node_raw_kids(n);
 }
 
 recursive fn collect_and_conjuncts_rec(n: i64, out: i64[>..]&) {
@@ -223,8 +222,12 @@ fn clear_non_inv_properties() {
     live_checks = 0;
     live_ctls.clear();
     live_ltls.clear();
+    live_while_plus.clear();
+    live_cond_props.clear();
     live_probs.clear();
     live_record_actions = false;
+    live_force_graph = false;
+    iee_props.clear();
 }
 
 // `goose tla reach` (--reach-pred <expr>)
@@ -2181,8 +2184,7 @@ recursive fn sk_collect_str_lits(n: i64, buf: u8[>..]&, ps: i64[>..]&, pe: i64[>
     }
     if k == N_DEF { sk_collect_str_lits(defs[nd.a].body, buf, ps, pe, depth + 1); return; }
     if k == N_SUBST { sk_collect_str_lits(nd.a, buf, ps, pe, depth + 1); return; }
-    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nd.c == 1);
-    if !raw_kids { for i in 0..nd.n { sk_collect_str_lits(kid(n, i), buf, ps, pe, depth + 1); } }
+    if !node_raw_kids(n) { for i in 0..nd.n { sk_collect_str_lits(kid(n, i), buf, ps, pe, depth + 1); } }
     if a_ref(n) { sk_collect_str_lits(nd.a, buf, ps, pe, depth + 1); }
     if b_ref(k) { sk_collect_str_lits(nd.b, buf, ps, pe, depth + 1); }
     if k == N_IF { sk_collect_str_lits(nd.c, buf, ps, pe, depth + 1); }
@@ -2194,7 +2196,7 @@ fn sk_is_phase_var_node(n: i64) -> bool {
     while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
     if t < 0 { return false; }
     if nodes[t].k == N_VAR {
-        let nm = name_text(var_names[nodes[t].a]);
+        let nm = var_slot_name(nodes[t].a);
         return nm == "phase" || nm == "state";
     }
     if nodes[t].k == N_NAME {

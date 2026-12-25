@@ -16,6 +16,7 @@
 #check #run checks::must_use();
 import std, os;
 import vals, front, interp, engine, live, audit_ops, pp_tla, types;
+import gfork_tla.ee_pac;
 
 // ---------------------------------------------------------------- actions
 // Successors from a continuation stack (TLC's getNextStates with pending conjuncts).
@@ -389,7 +390,7 @@ recursive fn dump(n: i64, depth: i64) {
     outb.clear();
     for i in 0..depth { outb.append("  "); }
     format(outb, "#", n, " ", kind_name(nd.k));
-    if nd.k == N_VAR { format(outb, " ", name_text(var_names[nd.a]), " (slot ", nd.a, ")"); }
+    if nd.k == N_VAR { format(outb, " ", var_slot_name(nd.a), " (slot ", nd.a, ")"); }
     if nd.k == N_BOUND || (nd.k == N_BINDER && nd.c == 0) { format(outb, " ", name_text(nd.a)); }
     if nd.k == N_BINDER && nd.c == 1 { outb.append(" <<...>>"); }
     if nd.k == N_DEF || nd.k == N_APPLY { format(outb, " ", name_text(defs[nd.a].name)); }
@@ -399,7 +400,7 @@ recursive fn dump(n: i64, depth: i64) {
     let k = nd.k;
     if k == N_VAR || k == N_BOUND || k == N_CONSTV || k == N_NUM || k == N_DEF || k == N_AT || k == N_NAT { return; }
     if k == N_BINDER { if nd.b >= 0 { dump(nd.b, depth + 1); } return; }
-    if k == N_UNCHANGED || k == N_PRIME || k == N_NOT || k == N_ENABLED { dump(nd.a, depth + 1); return; }
+    if k == N_UNCHANGED || k == N_PRIME || k == N_NOT || k == N_ENABLED || k == N_EE { dump(nd.a, depth + 1); return; }
     if k == N_AND || k == N_OR || k == N_SETENUM || k == N_TUPLE || k == N_APPLY || k == N_BUILTIN || k == N_REC {
         for i in 0..nd.n { dump(kid(n, i), depth + 1); }
         return;
@@ -432,7 +433,7 @@ fn hook_next_action(a: i64) {
 fn hook_var_name(v: i64) -> const u8[:] { name_text(var_names[v]) }
 fn hook_nvars() -> i64 { nv }
 fn hook_user_nvars() -> i64 { user_nv }
-fn hook_has_view_or_sym() -> bool { return view_def >= 0 || sym_perms.len > 0; }
+fn hook_has_view_or_sym() -> bool { return view_def >= 0 || sym_perms.len > 0 || sym_ordinal_mode; }
 fn hook_nactions() -> i64 { return act_nodes.len; }
 fn hook_action_name(a: i64) -> const u8[:] { return name_text(act_name_ids[a]); }
 fn hook_action_weight(a: i64) -> f64 { return if a >= 0 && a < act_weights.len { act_weights[a] } else { 1.0 }; }
@@ -691,11 +692,556 @@ fn wire_live_tables() {
         let lo, ll = live_add_label(il_labels[l.label_off..l.label_off + l.label_len]);
         live_ltls.push(LiveLtl { root: l.root, has_next: l.has_next, label_off: lo, label_len: ll });
     }
+    live_while_plus.clear();
+    for wp in iwp_props {
+        let lo, ll = live_add_label(il_labels[wp.label_off..wp.label_off + wp.label_len]);
+        live_while_plus.push(LiveWhilePlus { f_root: wp.f_root, g_root: wp.g_root, has_next: wp.has_next, label_off: lo, label_len: ll });
+    }
+    if iee_props.len > 0 { live_force_graph = true; }
     live_probs.clear();
     for pr in ip_props {
         let lo, ll = live_add_label(il_labels[pr.label_off..pr.label_off + pr.label_len]);
         live_probs.push(LiveProb { bound_steps: pr.bound_steps, targ_ap: pr.targ_ap, op: pr.op, threshold: pr.threshold, label_off: lo, label_len: ll });
     }
+}
+
+// ---------------------------------------------------------------- Stage 52A-2: M12, M13 (`G_prop`), & `PAC`-Backed `\EE`
+fn is_size_expr(n: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    return nd.k == N_BUILTIN && (nd.a == B_CARD || nd.a == B_LEN || nd.a == B_BAGCARD);
+}
+
+recursive fn val_has_int(v: i64) -> bool {
+    let k = vk(v);
+    if k == V_INT { return true; }
+    if k == V_SET || k == V_FUN {
+        for i in 0..vlen(v) { if val_has_int(velem(v, i)) { return true; } }
+    }
+    return false;
+}
+
+fn is_int_const_node(n: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    if nd.k == N_NUM { return true; }
+    if nd.isk == 1 && !infinite_set(n) { return val_has_int(eval(n, -1)); }
+    return false;
+}
+
+// `bad_reason`: 0=ok, 1=arithmetic, 2=literal/constant/index comparison, 3=symmetry-breaking builtin
+recursive fn m12_scan_rec(n: i64, in_init: bool, bad_reason: i64&) {
+    if n < 0 || bad_reason != 0 { return; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_CHOOSE || (k == N_BUILTIN && (nd.a == B_TOSTRING || nd.a == B_SORTSEQ || nd.a == B_RANDOMELEM)) {
+        bad_reason = 3;
+        return;
+    }
+    if (k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD || k == N_POW) && nd.isk == 0 {
+        bad_reason = 1;
+        return;
+    }
+    if k == N_LT || k == N_LE || k == N_GT || k == N_GE {
+        let sa = is_size_expr(nd.a);
+        let sb = is_size_expr(nd.b);
+        let ca = is_int_const_node(nd.a);
+        let cb = is_int_const_node(nd.b);
+        // Only exempt pure size-vs-const or size-vs-size comparisons (e.g. `Cardinality(s) < 2`), NOT `x > Cardinality(s)`!
+        if (sa && (cb || sb)) || (sb && (ca || sa)) {
+            if sa { m12_scan_rec(kid(nd.a, 0), in_init, bad_reason); }
+            if sb { m12_scan_rec(kid(nd.b, 0), in_init, bad_reason); }
+            return;
+        }
+        if ca || cb || sa || sb { bad_reason = 2; return; }
+    }
+    if !in_init {
+        if k == N_NUM || k == N_DOTDOT || k == N_NAT || (k == N_CONSTV && val_has_int(nd.a)) {
+            bad_reason = 2;
+            return;
+        }
+        if k == N_EQ || k == N_NEQ {
+            let sa = is_size_expr(nd.a);
+            let sb = is_size_expr(nd.b);
+            let ca = is_int_const_node(nd.a);
+            let cb = is_int_const_node(nd.b);
+            if (sa && (cb || sb)) || (sb && (ca || sa)) {
+                if sa { m12_scan_rec(kid(nd.a, 0), in_init, bad_reason); }
+                if sb { m12_scan_rec(kid(nd.b, 0), in_init, bad_reason); }
+                return;
+            }
+            if ca || cb || sa || sb { bad_reason = 2; return; }
+        }
+        if (k == N_IN || k == N_NOTIN) && (is_int_const_node(nd.a) || is_int_const_node(nd.b)) {
+            bad_reason = 2;
+            return;
+        }
+        if k == N_INDEX && is_int_const_node(nd.b) {
+            bad_reason = 2;
+            return;
+        }
+    }
+    if k == N_SUBST { m12_scan_rec(nd.a, in_init, bad_reason); return; }
+    if k == N_DEF {
+        if !in_init && nd.isk == 1 && !infinite_set(n) && val_has_int(eval(n, -1)) { bad_reason = 2; return; }
+        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, bad_reason); }
+        return;
+    }
+    if k == N_APPLY {
+        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, bad_reason); }
+        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, bad_reason); }
+        return;
+    }
+    if !has_raw_kids(n) {
+        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, bad_reason); }
+    }
+    if a_ref(n) { m12_scan_rec(nd.a, in_init, bad_reason); }
+    if b_ref(k) && nd.b >= 0 { m12_scan_rec(nd.b, in_init, bad_reason); }
+    if k == N_IF && nd.c >= 0 { m12_scan_rec(nd.c, in_init, bad_reason); }
+}
+
+// M12: Static soundness gate for `--symmetry-mode=monotonic|ordinal` (bans arithmetic, literal/constant/index
+// comparisons `x < 5`, `x \in {5}`, `x' \in 1..5`, `<<x>> = <<5>>`, & symmetry-breaking builtins!).
+fn sym_check_m12_static(sym_mode: i64) {
+    if sym_mode == 0 { return; }
+    var bad_reason: i64 = 0;
+    walk_reset(); m12_scan_rec(init_n, true, bad_reason);
+    walk_reset(); m12_scan_rec(next_n, false, bad_reason);
+    for d in invariants { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
+    for d in props { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
+    for d in tprops { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
+    for d in constraints { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
+    for d in action_constraints { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
+    for d in sometimes_defs { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
+    for d in init_preds { walk_reset(); m12_scan_rec(defs[d].body, true, bad_reason); }
+    if postcondition_def >= 0 { walk_reset(); m12_scan_rec(defs[postcondition_def].body, false, bad_reason); }
+    for ap in ap_preds { walk_reset(); m12_scan_rec(ap.node, false, bad_reason); }
+    if bad_reason != 0 {
+        let mname: const u8[:] = if sym_mode == 1 { "monotonic" } else { "ordinal" };
+        let why: const u8[:] = if bad_reason == 1 { "arithmetic operator" }
+                               else if bad_reason == 2 { "literal/constant/index comparison" }
+                               else { "symmetry-breaking operator (CHOOSE/ToString/SortSeq/RandomElement)" };
+        let msg = str("Symmetry mode '", mname, "' refused (M12): spec uses ", why, ".");
+        if output_format == 0 { eprint("Error: ", msg, "\n"); }
+        emit_verdict_and_exit(false, "tla/symmetry/unsound_mode", msg, 2);
+    }
+    sym_ordinal_mode = true;
+}
+
+recursive fn sym_collect_consts_rec(n: i64, env: i64, local_depth: i64, out: i64[>..]&, sym_break: bool&) {
+    if n < 0 { return; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_CHOOSE || (k == N_BUILTIN && (nd.a == B_TOSTRING || nd.a == B_SORTSEQ || nd.a == B_RANDOMELEM)) {
+        sym_break = true;
+    }
+    if k == N_CONSTV || k == N_NUM { out.push(nd.a); return; }
+    if k == N_BOUND {
+        if env >= 0 && nd.b >= local_depth { out.push(lookup(nd.b - local_depth, env)); }
+        return;
+    }
+    if k == N_SUBST { sym_collect_consts_rec(nd.a, -1, 0, out, sym_break); return; }
+    if k == N_DEF {
+        if nd.isk == 1 && !infinite_set(n) { out.push(eval(n, -1)); return; }
+        if walk_visit_def(nd.a) { sym_collect_consts_rec(defs[nd.a].body, -1, 0, out, sym_break); }
+        return;
+    }
+    if k == N_APPLY {
+        for i in 0..nd.n { sym_collect_consts_rec(kid(n, i), env, local_depth, out, sym_break); }
+        if walk_visit_def(nd.a) { sym_collect_consts_rec(defs[nd.a].body, -1, 0, out, sym_break); }
+        return;
+    }
+    if nd.isk == 1 && !infinite_set(n) {
+        out.push(eval(n, -1));
+        return;
+    }
+    if k == N_DOTF {
+        out.push(nd.b);
+        sym_collect_consts_rec(nd.a, env, local_depth, out, sym_break);
+        return;
+    }
+    if k == N_FIELD {
+        out.push(nd.a);
+        sym_collect_consts_rec(nd.b, env, local_depth, out, sym_break);
+        return;
+    }
+    if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
+        var ld = local_depth;
+        for i in 0..nd.n {
+            let b = kid(n, i);
+            sym_collect_consts_rec(nodes[b].b, env, ld, out, sym_break);
+            ld += if nodes[b].c == 1 { 1 + nodes[b].n } else { 1 };
+        }
+        sym_collect_consts_rec(nd.a, env, ld, out, sym_break);
+        return;
+    }
+    if k == N_SETFILTER || k == N_CHOOSE {
+        let b = nd.a;
+        if nodes[b].b >= 0 { sym_collect_consts_rec(nodes[b].b, env, local_depth, out, sym_break); }
+        let ld = local_depth + (if nodes[b].c == 1 { 1 + nodes[b].n } else { 1 });
+        sym_collect_consts_rec(nd.b, env, ld, out, sym_break);
+        return;
+    }
+    if k == N_LAMBDA {
+        sym_collect_consts_rec(nd.a, env, local_depth + nd.n, out, sym_break);
+        return;
+    }
+    if k == N_EXCEPT {
+        sym_collect_consts_rec(nd.a, env, local_depth, out, sym_break);
+        for i in 0..nd.n {
+            let ex = kid(n, i);
+            for j in 0..nodes[ex].n { sym_collect_consts_rec(kid(ex, j), env, local_depth, out, sym_break); }
+            sym_collect_consts_rec(nodes[ex].b, env, local_depth + 1, out, sym_break);
+        }
+        return;
+    }
+    if !has_raw_kids(n) {
+        for i in 0..nd.n { sym_collect_consts_rec(kid(n, i), env, local_depth, out, sym_break); }
+    }
+    if a_ref(n) { sym_collect_consts_rec(nd.a, env, local_depth, out, sym_break); }
+    if b_ref(k) && nd.b >= 0 { sym_collect_consts_rec(nd.b, env, local_depth, out, sym_break); }
+    if k == N_IF && nd.c >= 0 { sym_collect_consts_rec(nd.c, env, local_depth, out, sym_break); }
+}
+
+// M13: Filters `sym_perms` to the exact Emerson-Sistla stabilizer subgroup `G_prop` and fail-closes
+// (in text, JSON, AND SARIF!) whenever fairness actions are not `G_prop`-closed or `\EE` runs under symmetry.
+fn sym_apply_gprop_and_check_fairness() {
+    if !live_need_graph() { return; }
+    if iee_props.len > 0 && (sym_ordinal_mode || sym_perms.len > 0) {
+        let msg = "SYMMETRY / ordinal reduction is refused under \\EE refinement (quotient graph collapses visible steps into stuttering).";
+        if output_format == 0 { eprint("Error: ", msg, "\n"); }
+        emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
+    }
+    if sym_ordinal_mode && (live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_while_plus.len > 0 || live_probs.len > 0 || live_cond_props.len > 0 || live_fair > 0) {
+        let msg = "Symmetry ordinal/monotonic mode is refused under temporal/liveness properties (M13 fail-closed).";
+        if output_format == 0 { eprint("Error: ", msg, "\n"); }
+        emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
+    }
+    if sym_perms.len == 0 { return; }
+    var prop_consts: i64[>..] = [];
+    var prop_break = false;
+    for lp in lps {
+        if lp.pn >= 0 && lp.kind != 3 { walk_reset(); sym_collect_consts_rec(lp.pn, lp.env, 0, prop_consts, prop_break); }
+        if lp.qn >= 0 { walk_reset(); sym_collect_consts_rec(lp.qn, lp.env, 0, prop_consts, prop_break); }
+    }
+    for ap in ap_preds {
+        walk_reset();
+        sym_collect_consts_rec(ap.node, ap.env, 0, prop_consts, prop_break);
+    }
+    // M7/M8 (`lfs.kind >= 3`) belong to checked properties, NOT fairness assumptions — pin them in `G_prop`!
+    for lf in lfs {
+        if lf.kind >= 3 {
+            walk_reset(); sym_collect_consts_rec(lf.an, lf.env, 0, prop_consts, prop_break);
+            if lf.sub_node >= 0 { walk_reset(); sym_collect_consts_rec(lf.sub_node, lf.env, 0, prop_consts, prop_break); }
+        }
+    }
+    let _ = sym_filter_stabilizer(prop_consts[..]);
+    if sym_perms.len == 0 { return; } // Reduced cleanly to exact search (`G_prop = {id}`)!
+    if prop_break {
+        let msg = "SYMMETRY reduction refused (M13): temporal property uses symmetry-breaking operator (CHOOSE/ToString/SortSeq).";
+        if output_format == 0 { eprint("Error: ", msg, "\n"); }
+        emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
+    }
+    var fair_consts: i64[>..] = [];
+    var fair_break = false;
+    for lf in lfs {
+        if lf.kind <= 2 {
+            walk_reset(); sym_collect_consts_rec(lf.an, lf.env, 0, fair_consts, fair_break);
+            if lf.sub_node >= 0 { walk_reset(); sym_collect_consts_rec(lf.sub_node, lf.env, 0, fair_consts, fair_break); }
+        }
+    }
+    if fair_break || !sym_is_closed_for_vals(fair_consts[..]) {
+        let msg = "SYMMETRY reduction refused (M13): fairness actions are not closed under G_prop stabilizer.";
+        if output_format == 0 { eprint("Error: ", msg, "\n"); }
+        emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
+    }
+}
+
+recursive fn ee_unpack_spec(n: i64, abs_inits: i64[>..]&, abs_nexts: i64[>..]&, has_live: bool&, depth: i64 = 32) {
+    if n < 0 || depth <= 0 { has_live = true; return; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_AND {
+        for i in 0..nd.n { ee_unpack_spec(kid(n, i), abs_inits, abs_nexts, has_live, depth - 1); }
+        return;
+    }
+    if k == N_SUBST {
+        ee_unpack_spec(nd.a, abs_inits, abs_nexts, has_live, depth - 1);
+        return;
+    }
+    if k == N_DEF && defs[nd.a].np == 0 {
+        ee_unpack_spec(defs[nd.a].body, abs_inits, abs_nexts, has_live, depth - 1);
+        return;
+    }
+    if k == N_BOXACT && nd.c == 0 {
+        abs_nexts.push(n);
+        return;
+    }
+    if !has_temporal(n) && !vm_any(prime_mask(n)) {
+        abs_inits.push(n);
+        return;
+    }
+    // Any WF/SF/<>/~>/-+->/nested \EE inside `\EE` triggers fail-closed liveness refusal (`reason_code = 3`)!
+    has_live = true;
+}
+
+fn ee_proj_val(row: const i64[:], vars_idx: const i64[:]) -> i64 {
+    if vars_idx.len == 0 { return 0; }
+    if vars_idx.len == 1 { return row[vars_idx[0]]; }
+    let mark = tmp.len;
+    for i in 0..vars_idx.len { tmp.push(mk_int(i + 1)); tmp.push(row[vars_idx[i]]); }
+    return mk_fun(mark);
+}
+
+fn run_ee_props() {
+    if iee_props.len == 0 { return; }
+    live_build();
+    let conc_nv = nv;
+    let c_n = nstates;
+    var c_inits: i64[>..] = [];
+    for s in 0..n_init { c_inits.push(s); }
+    var c_dst: i64[>..] = [];
+    c_dst.resize(g_dst.len, 0);
+    for e in 0..g_dst.len { c_dst[e] = g_dst[e]; }
+
+    var urow: u32[>..] = [];
+    var row_i64: i64[>..] = [];
+    row_i64.resize(conc_nv, -1);
+
+    for ep in iee_props {
+        let lbl = il_labels[ep.label_off..ep.label_off + ep.label_len];
+        var abs_inits: i64[>..] = [];
+        var abs_nexts: i64[>..] = [];
+        var has_live = false;
+        ee_unpack_spec(ep.body, abs_inits, abs_nexts, has_live);
+        if has_live {
+            let msg = str("\\EE property ", lbl, " refused (reason_code=3): liveness/temporal operators inside \\EE are fail-closed.");
+            if output_format == 0 { eprint("Error: ", msg, "\n"); }
+            emit_verdict_and_exit(false, "tla/ee/liveness_refused", msg, 2);
+            return;
+        }
+        if abs_inits.len == 0 {
+            let msg = str("\\EE property ", lbl, " refused: abstract specification requires an Init predicate.");
+            if output_format == 0 { eprint("Error: ", msg, "\n"); }
+            emit_verdict_and_exit(false, "tla/ee/missing_init", msg, 2);
+            return;
+        }
+        if abs_nexts.len != 1 {
+            let msg = str("\\EE property ", lbl, " refused: abstract specification requires exactly one [][Next]_v action conjunct.");
+            if output_format == 0 { eprint("Error: ", msg, "\n"); }
+            emit_verdict_and_exit(false, "tla/ee/unsupported_next", msg, 2);
+            return;
+        }
+        // Visible vars = concrete vars referenced by `ep.body`; abs_vars = vis_vars ++ hid_vars.
+        let used = vm_or(read_mask(ep.body), prime_mask(ep.body));
+        var vis_vars: i64[>..] = [];
+        for v in 0..conc_nv { if vm_has(used, v) { vis_vars.push(v); } }
+        var abs_vars: i64[>..] = [];
+        for v in vis_vars { abs_vars.push(v); }
+        for hi in 0..ep.hn { abs_vars.push(iee_hvars[ep.h0 + hi]); }
+        // Verify `[][NextA]_sub` subscript covers all `abs_vars` (so stuttering never leaves hidden vars unconstrained!).
+        let sub_rm = read_mask(nodes[abs_nexts[0]].b);
+        for v in abs_vars {
+            if !vm_has(sub_rm, v) {
+                let msg = str("\\EE property ", lbl, " refused: [][Next]_sub subscript omits variable ", var_slot_name(v), ".");
+                if output_format == 0 { eprint("Error: ", msg, "\n"); }
+                emit_verdict_and_exit(false, "tla/ee/incomplete_subscript", msg, 2);
+                return;
+            }
+        }
+
+        // Build concrete visible projections `c_proj[0..c_n]`.
+        var c_proj: i64[>..] = [];
+        c_proj.resize(c_n, 0);
+        for s in 0..c_n {
+            urow.clear();
+            unpack_into(s, 1, urow);
+            for v in 0..conc_nv { row_i64[v] = urow[v]; }
+            c_proj[s] = ee_proj_val(row_i64[..], vis_vars[..]);
+        }
+
+        // Abstract BFS over `abs_vars` using `act()` + `tc_collect_mode = true`.
+        let total_nv = conc_nv + ee_hidden_count;
+        nv = total_nv;
+        while cur.len < total_nv { cur.push(-1); nxt.push(-1); }
+
+        var a_tups: i64[>..] = []; // canonical tuple value ID for each abstract state `a_id`
+        var a_vis: i64[>..] = [];
+        var a_inits: i64[>..] = [];
+        var a_off: i64[>..] = [];
+        var a_dst: i64[>..] = [];
+        var a_ht_cap: i64 = 256;
+        var a_ht_k: i64[>..] = []; a_ht_k.resize(a_ht_cap, -1);
+        var a_ht_v: i64[>..] = []; a_ht_v.resize(a_ht_cap, -1);
+
+        fn abs_intern(tup_v: i64, vis_v: i64) -> i64 {
+            if (a_tups.len + 1) * 10 >= a_ht_cap * 7 {
+                a_ht_cap *= 2;
+                a_ht_k.clear(); a_ht_k.resize(a_ht_cap, -1);
+                a_ht_v.clear(); a_ht_v.resize(a_ht_cap, -1);
+                let mask = (a_ht_cap - 1) as! u64;
+                for i in 0..a_tups.len {
+                    var p = (hash_mix(a_tups[i] as! u64) & mask) as! i64;
+                    while a_ht_k[p] >= 0 { p = (((p + 1) as! u64) & mask) as! i64; }
+                    a_ht_k[p] = a_tups[i];
+                    a_ht_v[p] = i;
+                }
+            }
+            let mask = (a_ht_cap - 1) as! u64;
+            var p = (hash_mix(tup_v as! u64) & mask) as! i64;
+            while a_ht_k[p] >= 0 {
+                if a_ht_k[p] == tup_v { return a_ht_v[p]; }
+                p = (((p + 1) as! u64) & mask) as! i64;
+            }
+            let id = a_tups.len;
+            a_ht_k[p] = tup_v;
+            a_ht_v[p] = id;
+            a_tups.push(tup_v);
+            a_vis.push(vis_v);
+            return id;
+        }
+
+        // Collect abstract initial states (Kahn-ordered so `x = h /\ h = 0` works in any order!).
+        {
+            let b0 = tc_buf.len;
+            let save_base = kbase; let save_tc = tc_collect_mode; let save_en = enabled_mode;
+            let save_init = initmode;
+            kbase = kst.len; tc_collect_mode = true; enabled_mode = false; initmode = true;
+            for v in 0..total_nv { cur[v] = -1; nxt[v] = -1; }
+            var ord: i64[>..] = [];
+            let reord = kahn_order_nodes(abs_inits[..], ord);
+            if reord {
+                var ii = ord.len - 1;
+                while ii >= 1 { kst.push(Cont { n: abs_inits[ord[ii]], env: ep.env }); ii -= 1; }
+                act(abs_inits[ord[0]], ep.env);
+            } else {
+                var ii = abs_inits.len - 1;
+                while ii >= 1 { kst.push(Cont { n: abs_inits[ii], env: ep.env }); ii -= 1; }
+                act(abs_inits[0], ep.env);
+            }
+            kst.resize(kbase);
+            tc_collect_mode = save_tc; enabled_mode = save_en; kbase = save_base; initmode = save_init;
+            var bi = b0;
+            while bi + total_nv <= tc_buf.len {
+                var ok_all = true;
+                let mark = tmp.len;
+                for i in 0..abs_vars.len {
+                    let vv = tc_buf[bi + abs_vars[i]];
+                    if vv < 0 { ok_all = false; break; }
+                    tmp.push(mk_int(i + 1));
+                    tmp.push(vv);
+                }
+                if !ok_all {
+                    tmp.resize(mark);
+                    nv = conc_nv;
+                    tc_buf.resize(b0);
+                    let msg = str("\\EE property ", lbl, " abstract Init leaves a variable unassigned.");
+                    if output_format == 0 { eprint("Error: ", msg, "\n"); }
+                    emit_verdict_and_exit(false, "tla/ee/unassigned_init", msg, 2);
+                    return;
+                }
+                let atup = mk_fun(mark);
+                let avis = ee_proj_val(tc_buf[bi..bi + total_nv], vis_vars[..]);
+                let aid = abs_intern(atup, avis);
+                var dup_i = false;
+                for x in a_inits { if x == aid { dup_i = true; break; } }
+                if !dup_i { a_inits.push(aid); }
+                bi += total_nv;
+            }
+            tc_buf.resize(b0);
+        }
+
+        // Abstract BFS over `[][NextA]_sub` transitions (capped at 1,000,000 abstract states).
+        var ah: i64 = 0;
+        while ah < a_tups.len {
+            a_off.push(a_dst.len);
+            let atup = a_tups[ah];
+            for v in 0..total_nv { cur[v] = -1; nxt[v] = -1; }
+            for i in 0..abs_vars.len {
+                cur[abs_vars[i]] = fun_at(atup, mk_int(i + 1));
+            }
+            cur_ver += 1;
+            let b0 = tc_buf.len;
+            let save_base = kbase; let save_tc = tc_collect_mode; let save_en = enabled_mode;
+            let save_init = initmode;
+            kbase = kst.len; tc_collect_mode = true; enabled_mode = false; initmode = false;
+            act(nodes[abs_nexts[0]].a, ep.env);
+            kst.resize(kbase);
+            tc_collect_mode = save_tc; enabled_mode = save_en; kbase = save_base; initmode = save_init;
+            let e_start = a_dst.len;
+            var bi = b0;
+            while bi + total_nv <= tc_buf.len {
+                var ok_all = true;
+                let mark = tmp.len;
+                for i in 0..abs_vars.len {
+                    let vv = tc_buf[bi + abs_vars[i]];
+                    if vv < 0 { ok_all = false; break; }
+                    tmp.push(mk_int(i + 1));
+                    tmp.push(vv);
+                }
+                if !ok_all {
+                    tmp.resize(mark);
+                    nv = conc_nv;
+                    tc_buf.resize(b0);
+                    let msg = str("\\EE property ", lbl, " abstract Next leaves a variable unassigned.");
+                    if output_format == 0 { eprint("Error: ", msg, "\n"); }
+                    emit_verdict_and_exit(false, "tla/ee/unassigned_next", msg, 2);
+                    return;
+                }
+                let atup2 = mk_fun(mark);
+                let avis2 = ee_proj_val(tc_buf[bi..bi + total_nv], vis_vars[..]);
+                let aid2 = abs_intern(atup2, avis2);
+                var dup_e = false;
+                for ei in e_start..a_dst.len { if a_dst[ei] == aid2 { dup_e = true; break; } }
+                if !dup_e { a_dst.push(aid2); }
+                if a_tups.len > 1000000 {
+                    nv = conc_nv;
+                    tc_buf.resize(b0);
+                    emit_verdict_and_exit(false, "tla/ee/state_limit", "\\EE abstract state space exceeded 1,000,000 states.", 2);
+                    return;
+                }
+                bi += total_nv;
+            }
+            tc_buf.resize(b0);
+            ah += 1;
+        }
+        a_off.push(a_dst.len);
+        nv = conc_nv;
+
+        let res = ee_pac::check_ee_safety_refinement(
+            c_n, c_inits[..], g_off[..], c_dst[..], c_proj[..],
+            a_tups.len, a_inits[..], a_off[..], a_dst[..], a_vis[..], false
+        );
+        if !res.refined {
+            let rule: const u8[:] = if res.reason_code == 1 { "tla/ee/init_no_witness" }
+                                    else if res.reason_code == 2 { "tla/ee/step_no_witness" }
+                                    else if res.reason_code == 3 { "tla/ee/liveness_refused" }
+                                    else { "tla/ee/error" };
+            let msg = if res.reason_code == 1 {
+                str("\\EE property ", lbl, " violated: concrete initial state ", res.bad_conc_state, " has no hidden witness.")
+            } else if res.reason_code == 2 {
+                str("\\EE property ", lbl, " violated: concrete step ", res.bad_conc_state, " -> ", res.bad_conc_next, " has no hidden witness.")
+            } else {
+                str("\\EE property ", lbl, " failed (reason_code=", res.reason_code, ").")
+            };
+            if output_format == 0 {
+                print("Error: ", msg);
+                if res.bad_conc_state >= 0 && res.bad_conc_state < c_n { print("State 1:"); print_state(res.bad_conc_state); }
+                if res.bad_conc_next >= 0 && res.bad_conc_next < c_n { print("State 2:"); print_state(res.bad_conc_next); }
+            }
+            emit_verdict_and_exit(false, rule, msg, if res.reason_code <= 2 { 12 } else { 2 });
+            return;
+        }
+    }
+}
+
+fn parse_sym_mode(sm: const u8[:]) -> i64 {
+    if sm == "full" { return 0; }
+    if sm == "monotonic" { return 1; }
+    if sm == "ordinal" { return 2; }
+    print("unknown --symmetry-mode value: ", sm, " (expected full, monotonic, or ordinal)");
+    exit(2);
+    return 0;
 }
 
 fn parse_format_arg(s: const u8[:]) -> i64 {
@@ -746,6 +1292,7 @@ fn main() {
     var emit_typeok_mode = false;
     var emit_apalache_types_mode = false;
     var session_stdio_mode = false;
+    var sym_mode: i64 = 0; // 0=full, 1=monotonic (M12), 2=ordinal (M12)
     var partial_retain_var: u8[>..] = [];
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
@@ -775,6 +1322,16 @@ fn main() {
         if av.len > a0 && av[a0] == "--emit-typeok" { infer_types_mode = true; emit_typeok_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--emit-apalache-types" { infer_types_mode = true; emit_apalache_types_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--check-machine-closed" { live_check_mc = true; a0 += 1; continue; }
+        if av.len > a0 && starts_with(av[a0], "--symmetry-mode=") {
+            sym_mode = parse_sym_mode(av[a0][16..]);
+            a0 += 1;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--symmetry-mode" {
+            sym_mode = parse_sym_mode(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
         if av.len > a0 && av[a0] == "--session-stdio" { session_stdio_mode = true; a0 += 1; continue; }
         if av.len > a0 + 1 && av[a0] == "--mutant-batch" {
             mutant_batch_csv.clear();
@@ -1087,9 +1644,8 @@ fn main() {
         if mutant_id >= ms.len { eprint("error: --mutant-id out of range (", mutant_id, " >= ", ms.len, ")"); exit(2); }
         apply_mutant_site(ms[mutant_id]);
     }
-    if symmetry_def >= 0 && live_need_graph() && output_format == 0 {
-        eprint("Warning: SYMMETRY reduction is unsound under temporal/CTL/prob properties; results may be incomplete.\n");
-    }
+    sym_check_m12_static(sym_mode);
+    sym_apply_gprop_and_check_fairness();
     if ast_arg > 0 { let d = def_named(av[ast_arg]); dump(defs[d].body, 0); }
     t_parse = clock();   // the end of loading; the search takes it from here
     if do_sim {
@@ -1097,78 +1653,84 @@ fn main() {
     } else if hunt_mode {
         search_hunt();
     } else {
-        // M11 & `possibly_fair`: defer `live_check()` until exact `g_enab_true` (`ENABLED(<<A>>_v)` over ALL states,
-        // without freezing unconstrained vars and without escapable-orphan false positives!) is computed!
+        // M11, `possibly_fair`, `-+->`, & `\EE`: defer `live_check()` + `finish_search_after_live` until exact
+        // `g_enab_true` AND `PAC`-backed `\EE` safety refinement complete!
         var has_fair_ctl = false;
         for q in live_ctls { if q.kind == CTL_EF_FAIR { has_fair_ctl = true; break; } }
-        let defer_enab_true = (live_check_mc || has_fair_ctl) && (live_wf | live_sf) != 0;
-        if defer_enab_true { live_defer_check = true; }
+        let defer_enab_true = (live_check_mc || has_fair_ctl || live_while_plus.len > 0) && (live_wf | live_sf) != 0;
+        let defer_post = defer_enab_true || iee_props.len > 0;
+        if defer_post { live_defer_check = true; }
         search(workers);
-        if defer_enab_true {
+        if defer_post {
             live_defer_check = false;
             live_build();
-            let wf_sf = live_wf | live_sf;
-            g_enab_true.clear();
-            g_enab_true.resize(nstates, 0);
-            var urow: u32[>..] = [];
-            for s in 0..nstates {
-                var en_s = g_enab[s];
-                urow.clear();
-                unpack_into(s, 1, urow);
-                for v in 0..nv { cur[v] = urow[v]; nxt[v] = -1; }
-                cur_ver += 1;
-                initmode = false;
-                for fi in 0..lfs.len {
-                    let bit = (1 as u64) << (fi as! u64);
-                    if (wf_sf & bit) == 0 || (en_s & bit) != 0 { continue; }
-                    let b0 = tc_buf.len;
-                    let save_base = kbase; let save_tc = tc_collect_mode; let save_en = enabled_mode;
-                    kbase = kst.len; tc_collect_mode = true; enabled_mode = false;
-                    for v in 0..nv { nxt[v] = -1; }
-                    act(lfs[fi].an, lfs[fi].env);
-                    tc_collect_mode = save_tc; enabled_mode = save_en; kbase = save_base;
-                    var has_changed_step = false;
-                    var bi = b0;
-                    while nv > 0 && bi + nv <= tc_buf.len {
-                        for v in 0..nv { nxt[v] = tc_buf[bi + v]; }
-                        var vc = false;
-                        let su = lfs[fi].sub_u;
-                        if su >= 0 {
-                            let um = umasks[ulist[su]];
-                            var all_sub_assigned = true;
-                            for v in 0..nv {
-                                if !vm_has(um, v) { continue; }
-                                if nxt[v] < 0 { vc = true; all_sub_assigned = false; break; }
-                                if nxt[v] != cur[v] { vc = true; break; }
-                            }
-                            if !vc && all_sub_assigned && ulist[su + 1] > 0 {
-                                // Only check variables actually referenced by non-var subscript expressions!
-                                var expr_vars = vm_zero();
-                                for ej in 0..ulist[su + 1] {
-                                    let ex = ulist[su + 2 + ej];
-                                    let en = if ex < 0 { -ex - 1 } else { ex };
-                                    expr_vars = vm_or(expr_vars, read_mask(en));
+            if defer_enab_true {
+                let wf_sf = live_wf | live_sf;
+                g_enab_true.clear();
+                g_enab_true.resize(nstates, 0);
+                var urow: u32[>..] = [];
+                for s in 0..nstates {
+                    var en_s = g_enab[s];
+                    urow.clear();
+                    unpack_into(s, 1, urow);
+                    for v in 0..nv { cur[v] = urow[v]; nxt[v] = -1; }
+                    cur_ver += 1;
+                    initmode = false;
+                    for fi in 0..lfs.len {
+                        let bit = (1 as u64) << (fi as! u64);
+                        if (wf_sf & bit) == 0 || (en_s & bit) != 0 { continue; }
+                        let b0 = tc_buf.len;
+                        let save_base = kbase; let save_tc = tc_collect_mode; let save_en = enabled_mode;
+                        kbase = kst.len; tc_collect_mode = true; enabled_mode = false;
+                        for v in 0..nv { nxt[v] = -1; }
+                        act(lfs[fi].an, lfs[fi].env);
+                        tc_collect_mode = save_tc; enabled_mode = save_en; kbase = save_base;
+                        var has_changed_step = false;
+                        var bi = b0;
+                        while nv > 0 && bi + nv <= tc_buf.len {
+                            for v in 0..nv { nxt[v] = tc_buf[bi + v]; }
+                            var vc = false;
+                            let su = lfs[fi].sub_u;
+                            if su >= 0 {
+                                let um = umasks[ulist[su]];
+                                var all_sub_assigned = true;
+                                for v in 0..nv {
+                                    if !vm_has(um, v) { continue; }
+                                    if nxt[v] < 0 { vc = true; all_sub_assigned = false; break; }
+                                    if nxt[v] != cur[v] { vc = true; break; }
                                 }
-                                var any_unassigned = false;
-                                for v in 0..nv { if vm_has(expr_vars, v) && nxt[v] < 0 { any_unassigned = true; break; } }
-                                if any_unassigned { vc = true; }
-                                else { vc = !unchanged_holds(su, lfs[fi].env); }
+                                if !vc && all_sub_assigned && ulist[su + 1] > 0 {
+                                    // Only check variables actually referenced by non-var subscript expressions!
+                                    var expr_vars = vm_zero();
+                                    for ej in 0..ulist[su + 1] {
+                                        let ex = ulist[su + 2 + ej];
+                                        let en = if ex < 0 { -ex - 1 } else { ex };
+                                        expr_vars = vm_or(expr_vars, read_mask(en));
+                                    }
+                                    var any_unassigned = false;
+                                    for v in 0..nv { if vm_has(expr_vars, v) && nxt[v] < 0 { any_unassigned = true; break; } }
+                                    if any_unassigned { vc = true; }
+                                    else { vc = !unchanged_holds(su, lfs[fi].env); }
+                                }
+                            } else {
+                                let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
+                                for v in 0..unv {
+                                    if nxt[v] < 0 || nxt[v] != cur[v] { vc = true; break; }
+                                }
                             }
-                        } else {
-                            let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
-                            for v in 0..unv {
-                                if nxt[v] < 0 || nxt[v] != cur[v] { vc = true; break; }
-                            }
+                            if vc { has_changed_step = true; break; }
+                            bi += nv;
                         }
-                        if vc { has_changed_step = true; break; }
-                        bi += nv;
+                        tc_buf.resize(b0);
+                        if has_changed_step { en_s |= bit; }
                     }
-                    tc_buf.resize(b0);
-                    if has_changed_step { en_s |= bit; }
+                    g_enab_true[s] = en_s;
                 }
-                g_enab_true[s] = en_s;
             }
             live_check();
+            if !(batch_capture_exit && batch_exit_code >= 0) {
+                run_ee_props();
+            }
             if !(batch_capture_exit && batch_exit_code >= 0) {
                 finish_search_after_live(final_depth);
             }

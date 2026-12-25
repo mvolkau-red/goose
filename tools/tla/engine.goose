@@ -365,6 +365,8 @@ fn state_hash(s: i64[:]) -> u64 {
 // permutation of the group. Shared by the interpreter and the generated checkers (tier 1, whose
 // state slots are value ids).
 var sym_perms: i64[>..] = [];
+var sym_ordinal_mode: bool = false; // M12: statically verified MonotonicTransposition / OrdinalRankCompress mode
+var ord_ints_scratch: i64[>..] = [];
 
 // perm_val_hash of a set or function value v under permutation pi is at sym_memo[v * (perms + 1) + pi + 1]
 // (0: not yet). Values are hash-consed, so a state shares most of its sub-values with the states before
@@ -432,9 +434,73 @@ recursive fn perm_val_hash(v: i64, pi: i64) -> u64 {
     return res;
 }
 
-// The fingerprint of state st under SYMMETRY, or 0 without one.
+// M12: Recursively collects all `V_INT` values in state value `v` for ordinal rank compression.
+recursive fn ordinal_collect_ints(v: i64, out: i64[>..]&) {
+    let k = vk(v);
+    if k == V_INT { out.push(vint(v)); return; }
+    if k == V_SET || k == V_FUN {
+        for i in 0..vlen(v) { ordinal_collect_ints(velem(v, i), out); }
+    }
+}
+
+recursive fn ordinal_val_hash(v: i64, pi: i64, ints: const i64[:]) -> u64 {
+    let k = vk(v);
+    if k == V_INT {
+        let iv = vint(v);
+        var lo: i64 = 0;
+        var hi: i64 = ints.len - 1;
+        while lo <= hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if ints[mid] == iv {
+                return hash_mix(((V_INT as! u64) + 101) ^ hash_mix((mid as! u64) + 0x517cc1b727220a95)) | 1;
+            }
+            if ints[mid] < iv { lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return struct_hash(v);
+    }
+    if k != V_SET && k != V_FUN {
+        if pi >= 0 {
+            let pv = fun_at(sym_perms[pi], v);
+            if pv >= 0 { return struct_hash(pv); }
+        }
+        return struct_hash(v);
+    }
+    var h = hash_mix((k as! u64) + 101);
+    if k == V_SET {
+        var acc: u64 = 0;
+        for i in 0..vlen(v) { acc += hash_mix(ordinal_val_hash(velem(v, i), pi, ints)); }
+        h = hash_mix(h ^ acc);
+    } else {
+        var acc: u64 = 0;
+        for i in 0..vlen(v) / 2 {
+            acc += hash_mix(ordinal_val_hash(velem(v, 2 * i), pi, ints) * 31 ^ ordinal_val_hash(velem(v, 2 * i + 1), pi, ints));
+        }
+        h = hash_mix(h ^ acc);
+    }
+    return h | 1;
+}
+
+// The fingerprint of state st under SYMMETRY / M12 ordinal rank compression, or 0 without one.
 fn sym_fp(st: i64[:]) -> u64 {
-    if sym_perms.len == 0 { return 0; }
+    if !sym_ordinal_mode && sym_perms.len == 0 { return 0; }
+    if sym_ordinal_mode {
+        ord_ints_scratch.clear();
+        for v in 0..st.len { ordinal_collect_ints(st[v], ord_ints_scratch); }
+        if ord_ints_scratch.len > 1 {
+            sort(ord_ints_scratch[..]) { a, b => a < b };
+            var w: i64 = 1;
+            for i in 1..ord_ints_scratch.len { if ord_ints_scratch[i] != ord_ints_scratch[w - 1] { ord_ints_scratch[w] = ord_ints_scratch[i]; w += 1; } }
+            ord_ints_scratch.resize(w);
+        }
+        var best: u64 = 0;
+        for pi in -1..sym_perms.len {
+            var h: u64 = 17;
+            for v in 0..st.len { h = hash_mix(h ^ ordinal_val_hash(st[v], pi, ord_ints_scratch[..])); }
+            let fp = h | 1;
+            if pi < 0 || fp < best { best = fp; }
+        }
+        return hash_mix(best) | 1;
+    }
     var best: u64 = 0;
     for pi in -1..sym_perms.len {
         var h: u64 = 17;
@@ -445,6 +511,67 @@ fn sym_fp(st: i64[:]) -> u64 {
     // the least of n hashes is skewed small, and the seen set places a fingerprint by its top bits:
     // unmixed, every state of a symmetric model probed from the first slots of the table
     return hash_mix(best) | 1;
+}
+
+// M13: Exact canonical permutation application on hash-consed TLA+ values (`perm_apply_val(p, cv) == cv` iff `p` fixes `cv`!).
+recursive fn perm_apply_val(p: i64, v: i64) -> i64 {
+    let k = vk(v);
+    if k != V_SET && k != V_FUN {
+        let pv = fun_at(p, v);
+        return if pv >= 0 { pv } else { v };
+    }
+    let mark = tmp.len;
+    if k == V_SET {
+        for i in 0..vlen(v) { tmp.push(perm_apply_val(p, velem(v, i))); }
+        return mk_set(mark);
+    }
+    for i in 0..vlen(v) / 2 {
+        tmp.push(perm_apply_val(p, velem(v, 2 * i)));
+        tmp.push(perm_apply_val(p, velem(v, 2 * i + 1)));
+    }
+    return mk_fun(mark);
+}
+
+fn sym_perm_is_identity(p: i64) -> bool {
+    for i in 0..vlen(p) / 2 {
+        if velem(p, 2 * i) != velem(p, 2 * i + 1) { return false; }
+    }
+    return true;
+}
+
+// M13: Filters `sym_perms` to the exact Emerson-Sistla stabilizer subgroup `G_prop` fixing every value in `pinned_vals`
+// (arbitrary domain size, no 64-element cap!). Clears `sym_perms` if only the identity remains.
+fn sym_filter_stabilizer(pinned_vals: const i64[:]) -> i64 {
+    if sym_perms.len == 0 { return 0; }
+    var keep: i64[>..] = [];
+    var has_nontrivial = false;
+    for p in sym_perms {
+        var ok = true;
+        for cv in pinned_vals {
+            if perm_apply_val(p, cv) != cv { ok = false; break; }
+        }
+        if ok {
+            keep.push(p);
+            if !sym_perm_is_identity(p) { has_nontrivial = true; }
+        }
+    }
+    sym_perms.clear();
+    sym_memo.clear();
+    sym_dm_key.clear();
+    sym_dm_val.clear();
+    if has_nontrivial { sym_perms.append(keep[..]); }
+    return sym_perms.len;
+}
+
+// M13: Returns true iff every remaining permutation in `G_prop` (`sym_perms`) fixes every value in `atoms`.
+fn sym_is_closed_for_vals(atoms: const i64[:]) -> bool {
+    if sym_perms.len == 0 { return true; }
+    for p in sym_perms {
+        for cv in atoms {
+            if perm_apply_val(p, cv) != cv { return false; }
+        }
+    }
+    return true;
 }
 
 // Fills sym_perms with the group the permutations in set ps generate, as TLC reduces by it: "" or

@@ -77,6 +77,8 @@ struct LtlNode { k: i64, a: i64, b: i64 }
 var ltl_nodes: LtlNode[>..] = [];
 struct LiveLtl { root: i64, has_next: bool, label_off: i64, label_len: i64 }
 var live_ltls: LiveLtl[>..] = [];
+struct LiveWhilePlus { f_root: i64, g_root: i64, has_next: bool, label_off: i64, label_len: i64 }
+var live_while_plus: LiveWhilePlus[>..] = [];
 
 // DTMC probabilistic queries (op: 0=<, 1=<=, 2=>, 3=>=; bound_steps < 0 for unbounded/steady)
 struct LiveProb { bound_steps: i64, targ_ap: i64, op: i64, threshold: f64, label_off: i64, label_len: i64 }
@@ -86,7 +88,7 @@ var live_force_graph = false;
 
 fn live_need_graph() -> bool {
     return live_force_graph || live_record_actions || live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0
-        || live_probs.len > 0 || live_cond_props.len > 0 || (live_check_mc && live_fair > 0);
+        || live_while_plus.len > 0 || live_probs.len > 0 || live_cond_props.len > 0 || (live_check_mc && live_fair > 0);
 }
 
 fn live_add_label(s: const u8[:]) -> i64, i64 {
@@ -799,7 +801,7 @@ fn buchi_build(neg_root: i64, out: Buchi&) {
     out.acc_bits.clear(); out.acc_bits.append(acc_bits);
 }
 
-fn live_check_ltl_one(ltl: LiveLtl) {
+fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
     let n = s_fp.len;
     let neg = ltl_neg(ltl.root);
     var b = Buchi { .. };
@@ -814,19 +816,9 @@ fn live_check_ltl_one(ltl: LiveLtl) {
     var p_par: i64[>..] = [];
     var qbfs: i64[>..] = [];
 
-    fn state_ok(s: i64, q: i64) -> bool {
-        let sb = s * live_ap_words;
-        let qb = q * b.ap_w;
-        for w in 0..live_ap_words {
-            let bits = s_ap_bits[sb + w];
-            if (bits & b.pos_ap[qb + w]) != b.pos_ap[qb + w] || (bits & b.neg_ap[qb + w]) != 0 { return false; }
-        }
-        return true;
-    }
-
     for s0 in 0..n_init {
         for q0 in 0..b.nb {
-            if !b.init_st[q0] || !state_ok(s0, q0) { continue; }
+            if !b.init_st[q0] || !buchi_state_ok(b, s0, q0) { continue; }
             let k = s0 * b.nb + q0;
             if pair_id[k] < 0 {
                 let pid = p_state.len;
@@ -858,7 +850,7 @@ fn live_check_ltl_one(ltl: LiveLtl) {
             let eb = e_bits[e];
             for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
                 let bq2 = b.tr_dst[bi];
-                if !state_ok(w, bq2) { continue; }
+                if !buchi_state_ok(b, w, bq2) { continue; }
                 let k = w * b.nb + bq2;
                 var v = pair_id[k];
                 if v < 0 {
@@ -877,7 +869,7 @@ fn live_check_ltl_one(ltl: LiveLtl) {
         if !ltl.has_next || deg == 0 {
             for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
                 let bq2 = b.tr_dst[bi];
-                if !state_ok(s, bq2) { continue; }
+                if !buchi_state_ok(b, s, bq2) { continue; }
                 let k = s * b.nb + bq2;
                 var v = pair_id[k];
                 if v < 0 {
@@ -1063,12 +1055,267 @@ fn live_check_ltl_one(ltl: LiveLtl) {
             print("Back to state ", back, ":");
             print(generated, " states generated, ", nstates, " distinct states found.");
         }
-        emit_verdict_and_exit(false, "tla/ltl/violated", str("LTL property ", lbl, " was violated."), 12);
+        emit_verdict_and_exit(false, rule_id, str("LTL property ", lbl, " was violated."), 12);
     }
 }
 
 fn live_check_ltl() {
     for ltl in live_ltls { live_check_ltl_one(ltl); }
+}
+
+// ---------------------------------------------------------------- Lamport §16.2.4 Full 2-Clause `F -+-> G`
+// `sigma |= F -+-> G` iff:
+//   Clause A: `sigma |= F => G` (checked via full GPVW Büchi automaton + WF/SF fairness)
+//   Clause B: `forall n >= 0 : PrefixSat(n, F) => PrefixSat(n + 1, G)` (exact safety-closure +1-step latch
+//             with exact `n = 0` satisfiability — fixes Hillel's `TRUE -+-> <>P` AND `FALSE -+-> FALSE`!)
+fn buchi_state_ok(b: const Buchi&, s: i64, q: i64) -> bool {
+    let sb = s * live_ap_words;
+    let qb = q * b.ap_w;
+    for w in 0..live_ap_words {
+        let bits = s_ap_bits[sb + w];
+        if (bits & b.pos_ap[qb + w]) != b.pos_ap[qb + w] || (bits & b.neg_ap[qb + w]) != 0 { return false; }
+    }
+    return true;
+}
+
+// Marks `alive[q] = true` iff GBA state `q` can reach a non-trivial accepting SCC in `b` (language non-empty).
+fn buchi_compute_alive(b: const Buchi&, alive: bool[>..]&) {
+    let nb = b.nb;
+    alive.clear();
+    alive.resize(nb, false);
+    if nb == 0 { return; }
+    let full_acc: u64 = if b.n_acc == 0 { 0 } else if b.n_acc == 64 { ~0 as u64 } else { ((1 as u64) << (b.n_acc as! u64)) - 1 };
+    var idx: i64[>..] = []; idx.resize(nb, -1);
+    var low: i64[>..] = []; low.resize(nb, 0);
+    var on_s: bool[>..] = []; on_s.resize(nb, false);
+    var cid: i64[>..] = []; cid.resize(nb, -1);
+    var stk: i64[>..] = [];
+    var cn: i64[>..] = [];
+    var ce: i64[>..] = [];
+    var ctr: i64 = 0;
+    var next_cid: i64 = 1;
+    for sd in 0..nb {
+        if idx[sd] >= 0 { continue; }
+        idx[sd] = ctr; low[sd] = ctr; ctr += 1;
+        stk.push(sd); on_s[sd] = true;
+        cn.push(sd); ce.push(b.tr_off[sd]);
+        while cn.len > 0 {
+            let top = cn.len - 1;
+            let v = cn[top];
+            let e = ce[top];
+            if e < b.tr_off[v + 1] {
+                ce[top] = e + 1;
+                let w = b.tr_dst[e];
+                if idx[w] < 0 {
+                    idx[w] = ctr; low[w] = ctr; ctr += 1;
+                    stk.push(w); on_s[w] = true;
+                    cn.push(w); ce.push(b.tr_off[w]);
+                } else if on_s[w] && idx[w] < low[v] { low[v] = idx[w]; }
+            } else {
+                if low[v] == idx[v] {
+                    let my_cid = next_cid; next_cid += 1;
+                    var fr = stk.len - 1;
+                    while stk[fr] != v { fr -= 1; }
+                    for k in fr..stk.len { cid[stk[k]] = my_cid; on_s[stk[k]] = false; }
+                    var has_edge = false;
+                    var seen_acc: u64 = 0;
+                    for k in fr..stk.len {
+                        let u = stk[k];
+                        seen_acc |= b.acc_bits[u];
+                        for ei in b.tr_off[u]..b.tr_off[u + 1] {
+                            if cid[b.tr_dst[ei]] == my_cid { has_edge = true; }
+                        }
+                    }
+                    if has_edge && (seen_acc & full_acc) == full_acc {
+                        for k in fr..stk.len { alive[stk[k]] = true; }
+                    }
+                    stk.resize(fr);
+                }
+                cn.pop(); ce.pop();
+                if cn.len > 0 {
+                    let u = cn[cn.len - 1];
+                    if low[v] < low[u] { low[u] = low[v]; }
+                }
+            }
+        }
+    }
+    // Backward reachability in `b` from all accepting SCCs.
+    var roff: i64[>..] = []; roff.resize(nb + 1, 0);
+    for u in 0..nb {
+        for e in b.tr_off[u]..b.tr_off[u + 1] { roff[b.tr_dst[e] + 1] += 1; }
+    }
+    for u in 0..nb { roff[u + 1] += roff[u]; }
+    var rdst: i64[>..] = []; rdst.resize(roff[nb], 0);
+    var rfill: i64[>..] = [];
+    for u in 0..nb { rfill.push(roff[u]); }
+    for u in 0..nb {
+        for e in b.tr_off[u]..b.tr_off[u + 1] {
+            let w = b.tr_dst[e];
+            rdst[rfill[w]] = u;
+            rfill[w] += 1;
+        }
+    }
+    var rq: i64[>..] = [];
+    for u in 0..nb { if alive[u] { rq.push(u); } }
+    var rh: i64 = 0;
+    while rh < rq.len {
+        let v = rq[rh]; rh += 1;
+        for e in roff[v]..roff[v + 1] {
+            let u = rdst[e];
+            if !alive[u] { alive[u] = true; rq.push(u); }
+        }
+    }
+}
+
+fn buchi_step_mask(b: const Buchi&, alive: const bool[:], cur_mask: u64, s: i64) -> u64 {
+    var out: u64 = 0;
+    var m = cur_mask;
+    while m != 0 {
+        let q = ctz(m);
+        m &= m - 1;
+        for e in b.tr_off[q]..b.tr_off[q + 1] {
+            let q2 = b.tr_dst[e];
+            if alive[q2] && buchi_state_ok(b, s, q2) {
+                out |= (1 as u64) << (q2 as! u64);
+            }
+        }
+    }
+    return out;
+}
+
+fn live_check_while_plus_one(wp: LiveWhilePlus) {
+    // Clause A: `sigma |= F => G` via GPVW Büchi + WF/SF fairness.
+    let impl_root = ltl_mk(LTL_OR, ltl_neg(wp.f_root), wp.g_root);
+    live_check_ltl_one(LiveLtl { root: impl_root, has_next: wp.has_next, label_off: wp.label_off, label_len: wp.label_len }, "tla/while_plus/violated");
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
+
+    // Clause B: `forall n >= 0 : PrefixSat(n, F) => PrefixSat(n + 1, G)` over all fair-extensible prefixes.
+    var b_f = Buchi { .. };
+    var b_g = Buchi { .. };
+    buchi_build(wp.f_root, b_f);
+    buchi_build(wp.g_root, b_g);
+    if b_f.nb > 64 || b_g.nb > 64 {
+        emit_verdict_and_exit(false, "tla/while_plus/automaton_limit", "F -+-> G automaton exceeds 64 states (fail-closed).", 2);
+        return;
+    }
+    var alive_f: bool[>..] = [];
+    var alive_g: bool[>..] = [];
+    buchi_compute_alive(b_f, alive_f);
+    buchi_compute_alive(b_g, alive_g);
+    var f_init_alive = false;
+    for q in 0..b_f.nb {
+        if b_f.init_st[q] && alive_f[q] { f_init_alive = true; break; }
+    }
+    // Exact `n = 0` satisfiability: if `F` is unsatisfiable (`FALSE -+-> FALSE`, `FALSE -+-> G`), Clause B holds vacuously!
+    if !f_init_alive { return; }
+
+    var can_fair: bool[>..] = [];
+    live_compute_can_fair(can_fair);
+
+    // Deduped BFS over reachable `(s, mf, mg)` tuples where `mf != 0`.
+    var q_s: i64[>..] = [];
+    var q_mf: u64[>..] = [];
+    var q_mg: u64[>..] = [];
+    var q_par: i64[>..] = [];
+    var ht_cap: i64 = 256;
+    var ht_idx: i64[>..] = []; ht_idx.resize(ht_cap, -1);
+
+    fn wp_hash(s: i64, mf: u64, mg: u64) -> u64 {
+        var h: u64 = (s as! u64) * 0x9e3779b97f4a7c15;
+        h ^= mf * 0xbf58476d1ce4e5b9;
+        h ^= mg * 0x94d049bb133111eb;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9;
+        h ^= h >> 27;
+        return h;
+    }
+    fn wp_push(s: i64, mf: u64, mg: u64, par: i64) {
+        if (q_s.len + 1) * 10 >= ht_cap * 7 {
+            ht_cap *= 2;
+            ht_idx.clear();
+            ht_idx.resize(ht_cap, -1);
+            let mask = (ht_cap - 1) as! u64;
+            for i in 0..q_s.len {
+                var p = (wp_hash(q_s[i], q_mf[i], q_mg[i]) & mask) as! i64;
+                while ht_idx[p] >= 0 { p = (((p + 1) as! u64) & mask) as! i64; }
+                ht_idx[p] = i;
+            }
+        }
+        let mask = (ht_cap - 1) as! u64;
+        var p = (wp_hash(s, mf, mg) & mask) as! i64;
+        while ht_idx[p] >= 0 {
+            let k = ht_idx[p];
+            if q_s[k] == s && q_mf[k] == mf && q_mg[k] == mg { return; }
+            p = (((p + 1) as! u64) & mask) as! i64;
+        }
+        let id = q_s.len;
+        ht_idx[p] = id;
+        q_s.push(s); q_mf.push(mf); q_mg.push(mg); q_par.push(par);
+    }
+    fn wp_fail(par_idx: i64, bad_s: i64) {
+        let lbl = live_label(wp.label_off, wp.label_len);
+        var rev: i64[>..] = [];
+        rev.push(bad_s);
+        var x = par_idx;
+        while x >= 0 { rev.push(q_s[x]); x = q_par[x]; }
+        if output_format == 0 {
+            print("Error: While-plus property ", lbl, " was violated (Clause B safety-closure +1-step latch).");
+            print("Error: The following finite prefix constitutes a counter-example:");
+            var t: i64 = 0;
+            var ri = rev.len - 1;
+            while ri >= 0 { t += 1; print("State ", t, ":"); print_state(rev[ri]); ri -= 1; }
+            print(generated, " states generated, ", nstates, " distinct states found.");
+        }
+        emit_verdict_and_exit(false, "tla/while_plus/violated", str("While-plus property ", lbl, " was violated (Clause B +1-step latch)."), 12);
+    }
+
+    // Exact `n = 0` check on every fair-extensible initial state `s0`.
+    for s0 in 0..n_init {
+        if !can_fair[s0] { continue; }
+        var mg0: u64 = 0;
+        for q in 0..b_g.nb {
+            if b_g.init_st[q] && alive_g[q] && buchi_state_ok(b_g, s0, q) { mg0 |= (1 as u64) << (q as! u64); }
+        }
+        if mg0 == 0 { wp_fail(-1, s0); return; }
+        var mf0: u64 = 0;
+        for q in 0..b_f.nb {
+            if b_f.init_st[q] && alive_f[q] && buchi_state_ok(b_f, s0, q) { mf0 |= (1 as u64) << (q as! u64); }
+        }
+        if mf0 != 0 { wp_push(s0, mf0, mg0, -1); }
+    }
+
+    var qh: i64 = 0;
+    while qh < q_s.len {
+        let ci = qh;
+        qh += 1;
+        let s = q_s[ci];
+        let mf = q_mf[ci];
+        let mg = q_mg[ci];
+        let deg = g_off[s + 1] - g_off[s];
+        for e in g_off[s]..g_off[s + 1] {
+            let w = g_dst[e] as i64;
+            if !can_fair[w] { continue; }
+            let mg2 = buchi_step_mask(b_g, alive_g[..], mg, w);
+            if mg2 == 0 { wp_fail(ci, w); return; }
+            let mf2 = buchi_step_mask(b_f, alive_f[..], mf, w);
+            if mf2 != 0 { wp_push(w, mf2, mg2, ci); }
+        }
+        if !wp.has_next || deg == 0 {
+            if can_fair[s] {
+                let mg2 = buchi_step_mask(b_g, alive_g[..], mg, s);
+                if mg2 == 0 { wp_fail(ci, s); return; }
+                let mf2 = buchi_step_mask(b_f, alive_f[..], mf, s);
+                if mf2 != 0 { wp_push(s, mf2, mg2, ci); }
+            }
+        }
+    }
+}
+
+fn live_check_while_plus() {
+    for wp in live_while_plus {
+        live_check_while_plus_one(wp);
+        if batch_capture_exit && batch_exit_code >= 0 { return; }
+    }
 }
 
 // ---------------------------------------------------------------- DTMC Probabilistic Checking
@@ -1415,7 +1662,7 @@ fn live_check() {
         assert(((live_wf | live_sf | live_forbid | live_act_ev) & bit) != 0);
     }
     live_build();
-    if live_ctls.len > 0 || live_probs.len > 0 || (live_check_mc && live_fair > 0) { live_build_reverse(); }
+    if live_ctls.len > 0 || live_probs.len > 0 || live_while_plus.len > 0 || (live_check_mc && live_fair > 0) { live_build_reverse(); }
     live_check_cond_props();
     if batch_capture_exit && batch_exit_code >= 0 { return; }
     live_check_machine_closed();
@@ -1500,5 +1747,6 @@ fn live_check() {
     }
     live_check_ctl();
     live_check_ltl();
+    live_check_while_plus();
     live_check_prob();
 }

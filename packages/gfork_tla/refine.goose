@@ -4,196 +4,37 @@
 namespace gfork_tla;
 
 import std, os, blake3, json, csr;
-import session, dap, gen_tests;
+import ee_pac, session, dap, gen_tests;
 
 // ============================================================================
-// 1. `\EE` Safety Refinement (`M1-M3`): Subset Construction + Silent tau_v* Closure + Antichain
+// 1. `\EE` Safety Refinement (`M1-M3`): Canonical `PAC`-Backed Engine (`ee_pac.goose`)
 // ============================================================================
-// Concrete graph `(c_n, c_off, c_dst, c_proj)` refines abstract graph `(a_n, a_off, a_dst, a_vis)`
-// under hidden variables `\EE` iff for every concrete visible behavior there exists a matching
-// abstract state set (closed under silent tau_v* transitions preserving `a_vis`).
-// Strictly fail-closed when `has_liveness == true` (`M3` — no unsound Büchi complementation!).
-
-struct EeRefineResult {
-    refined:          bool = false,
-    refused_liveness: bool = false,
-    pairs_explored:   i64  = 0,
-    bad_conc_state:   i64  = -1,
-    bad_conc_next:    i64  = -1,
-    reason_code:      i64  = 0, // 0=OK, 1=INIT_NO_WITNESS(M1), 2=STEP_NO_WITNESS(M2), 3=LIVENESS_REFUSED(M3)
-}
-
-// Computes silent tau_v* closure over a 64-state abstract bitmask (transitions preserving `a_vis[u] == a_vis[v]`).
-pure fn ee_tau_closure64(mask_in: u64, a_n: i64, a_off: const i64[:], a_dst: const i64[:], a_vis: const i64[:]) -> u64 {
-    var cur = mask_in;
-    var frontier = mask_in;
-    while frontier != 0 {
-        var nxt: u64 = 0;
-        var f = frontier;
-        while f != 0 {
-            let u = ctz(f);
-            f &= f - 1;
-            if u >= a_n { continue; }
-            let vu = a_vis[u];
-            let lo = a_off[u];
-            let hi = a_off[u + 1];
-            for e in lo..hi {
-                let v = a_dst[e];
-                if v >= 0 && v < a_n && v < 64 && a_vis[v] == vu {
-                    let bit = (1 as u64) << (v as! u64);
-                    if (cur & bit) == 0 {
-                        cur |= bit;
-                        nxt |= bit;
-                    }
-                }
-            }
-        }
-        frontier = nxt;
-    }
-    return cur;
-}
-
-// Advances abstract candidate bitset `amask` by 1 visible step matching target `vis_target` (or stuttering when `vis_target == vis_from`),
-// then closes under silent tau_v* transitions.
-pure fn ee_step_image64(amask: u64, vis_from: i64, vis_target: i64, a_n: i64,
-                        a_off: const i64[:], a_dst: const i64[:], a_vis: const i64[:]) -> u64 {
-    var img: u64 = 0;
-    if vis_target == vis_from {
-        // Stuttering step: every current abstract state remains valid!
-        img = amask;
-    }
-    var m = amask;
-    while m != 0 {
-        let u = ctz(m);
-        m &= m - 1;
-        if u >= a_n { continue; }
-        let lo = a_off[u];
-        let hi = a_off[u + 1];
-        for e in lo..hi {
-            let v = a_dst[e];
-            if v >= 0 && v < a_n && v < 64 && a_vis[v] == vis_target {
-                img |= (1 as u64) << (v as! u64);
-            }
-        }
-    }
-    return ee_tau_closure64(img, a_n, a_off, a_dst, a_vis);
-}
-
+// Delegates directly to `ee_pac::check_ee_safety_refinement` (arbitrary `a_n`, `T5a` 35x antichain,
+// empty `c_inits => refined = true`, fail-closed `reason_code = 3` on liveness; 0 code duplication!).
 fn check_ee_safety_refinement(
     c_n: i64, c_inits: const i64[:], c_off: const i64[:], c_dst: const i64[:], c_proj: const i64[:],
     a_n: i64, a_inits: const i64[:], a_off: const i64[:], a_dst: const i64[:], a_vis: const i64[:],
     has_liveness: bool
-) -> EeRefineResult {
-    var res = EeRefineResult {};
-    if has_liveness {
-        res.refined = false;
-        res.refused_liveness = true;
-        res.reason_code = 3;
-        return res;
-    }
-    if c_n <= 0 || a_n <= 0 || a_n > 64 { return res; }
-    if c_off.len < c_n + 1 || c_proj.len < c_n || a_off.len < a_n + 1 || a_vis.len < a_n { return res; }
-    for u in 0..c_n {
-        if c_off[u] < 0 || c_off[u] > c_off[u + 1] || c_off[u + 1] > c_dst.len { return res; }
-    }
-    for u in 0..a_n {
-        if a_off[u] < 0 || a_off[u] > a_off[u + 1] || a_off[u + 1] > a_dst.len { return res; }
-    }
-    // Build initial abstract mask per visible projection.
-    var a_init_mask: u64 = 0;
-    for ai in a_inits {
-        if ai >= 0 && ai < a_n && ai < 64 { a_init_mask |= (1 as u64) << (ai as! u64); }
-    }
-    // Antichain worklist: for each concrete state `c`, store minimal abstract candidate bitsets already explored.
-    var ac_c: i64[>..] = [];
-    var ac_m: u64[>..] = [];
-    var q_c:  i64[>..] = [];
-    var q_m:  u64[>..] = [];
-    var valid_inits: i64 = 0;
-
-    for ci in c_inits {
-        if ci < 0 || ci >= c_n { continue; }
-        valid_inits += 1;
-        let vis = c_proj[ci];
-        var m0: u64 = 0;
-        var am = a_init_mask;
-        while am != 0 {
-            let u = ctz(am);
-            am &= am - 1;
-            if a_vis[u] == vis { m0 |= (1 as u64) << (u as! u64); }
-        }
-        m0 = ee_tau_closure64(m0, a_n, a_off, a_dst, a_vis);
-        if m0 == 0 {
-            res.refined = false;
-            res.bad_conc_state = ci;
-            res.reason_code = 1; // M1: Init state has no hidden witness!
-            return res;
-        }
-        ac_c.push(ci); ac_m.push(m0);
-        q_c.push(ci);  q_m.push(m0);
-    }
-    if valid_inits == 0 {
-        res.refined = false;
-        res.reason_code = 1;
-        return res;
-    }
-
-    var qh: i64 = 0;
-    while qh < q_c.len {
-        let cu = q_c[qh];
-        let mu = q_m[qh];
-        qh += 1;
-        res.pairs_explored += 1;
-        let vis_u = c_proj[cu];
-        let lo = c_off[cu];
-        let hi = c_off[cu + 1];
-        for e in lo..hi {
-            let cv = c_dst[e];
-            if cv < 0 || cv >= c_n { continue; }
-            let vis_v = c_proj[cv];
-            let mv = ee_step_image64(mu, vis_u, vis_v, a_n, a_off, a_dst, a_vis);
-            if mv == 0 {
-                res.refined = false;
-                res.bad_conc_state = cu;
-                res.bad_conc_next = cv;
-                res.reason_code = 2; // M2: Concrete step violates `\EE` safety refinement!
-                return res;
-            }
-            // Antichain subsumption check: skip if existing `old_m` for `cv` satisfies `(old_m & mv) == old_m`.
-            var subsumed = false;
-            for ai in 0..ac_c.len {
-                if ac_c[ai] == cv && (ac_m[ai] & mv) == ac_m[ai] {
-                    subsumed = true;
-                    break;
-                }
-            }
-            if !subsumed {
-                ac_c.push(cv); ac_m.push(mv);
-                q_c.push(cv);  q_m.push(mv);
-            }
-        }
-    }
-    res.refined = true;
-    res.reason_code = 0;
-    return res;
+) -> ee_pac::EeRefineResult {
+    return ee_pac::check_ee_safety_refinement(c_n, c_inits, c_off, c_dst, c_proj, a_n, a_inits, a_off, a_dst, a_vis, has_liveness);
 }
 
 // ============================================================================
-// 2. Lamport §10.7 2-Clause `F -+-> G` (`M4-M6`)
+// 2. Lamport §16.2.4 2-Clause `F -+-> G` Finite-Trace Prefix Helper (`M4-M6`)
 // ============================================================================
-// Formal semantics over a trace `f_holds[0..T]`, `g_holds[0..T]`:
-//   Clause 1 (prefix invariant):  if F held on [0..t]     then G holds at t.
-//   Clause 2 (+1 strict-prefix):  if F held on [0..t-1]   then G STILL holds at t (even if F fails at t!).
+// Full temporal 2-clause `F -+-> G` lives in `tools/tla/live.goose` (`live_check_while_plus_one`).
+// This finite-trace helper honors exact `n = 0` satisfiability (`f_sat_init`: `FALSE -+-> FALSE` => OK!).
 struct WhilePlusResult {
     ok:       bool = true,
     bad_step: i64  = -1,
     clause:   i64  = 0, // 0=OK, 1=CLAUSE1_PREFIX_FAIL(M4), 2=CLAUSE2_PLUS1_FAIL(M5)
 }
 
-pure fn check_while_plus(f_holds: const bool[:], g_holds: const bool[:]) -> WhilePlusResult {
+pure fn check_while_plus(f_holds: const bool[:], g_holds: const bool[:], f_sat_init: bool = true) -> WhilePlusResult {
     if f_holds.len != g_holds.len {
         return WhilePlusResult { ok: false, bad_step: -1, clause: 1 };
     }
+    if !f_sat_init { return WhilePlusResult { ok: true, bad_step: -1, clause: 0 }; }
     let n = f_holds.len;
     var f_all_prev = true;
     for t in 0..n {
@@ -217,21 +58,34 @@ pure fn check_while_plus(f_holds: const bool[:], g_holds: const bool[:]) -> Whil
 enum SymmetryMode {
     None,
     FullPerm,
-    MonotonicTransposition, // tlaplus#854: order-only comparisons `<`/`<=` without `+1` arithmetic
-    OrdinalRankCompress,    // FizzBee-style rank compression: UNSOUND under `+1` arithmetic (`M12`)!
+    MonotonicTransposition, // tlaplus#854: order-only comparisons `x < y` without arithmetic OR literal comparisons (`x < 5`)
+    OrdinalRankCompress,    // FizzBee-style rank compression: UNSOUND under arithmetic OR literal comparisons (`M12`)!
 }
 
-pure fn symmetry_mode_sound(mode: SymmetryMode, uses_order_cmp: bool, uses_arith_plus: bool) -> bool {
+pure fn symmetry_mode_sound(mode: SymmetryMode, uses_order_cmp: bool, uses_arith_plus: bool, uses_const_cmp: bool = false) -> bool {
     return match mode {
         SymmetryMode.None => true,
-        SymmetryMode.FullPerm => !uses_order_cmp && !uses_arith_plus,
-        SymmetryMode.MonotonicTransposition => !uses_arith_plus,
-        SymmetryMode.OrdinalRankCompress => !uses_arith_plus,
+        SymmetryMode.FullPerm => !uses_order_cmp && !uses_arith_plus && !uses_const_cmp,
+        SymmetryMode.MonotonicTransposition => !uses_arith_plus && !uses_const_cmp,
+        SymmetryMode.OrdinalRankCompress => !uses_arith_plus && !uses_const_cmp,
     };
 }
 
-// Computes whether permutation `perm[0..k]` is a valid bijection on `0..k` belonging to
-// the stabilizer subgroup `G_prop` preserving every pinned liveness-proposition atom bit (`M13`).
+// Arbitrary-size (`k >= 1`, no 64-element cap!) bijection check belonging to stabilizer subgroup `G_prop` (`M13`).
+fn perm_in_liveness_stabilizer_bool(perm: const i64[:], pinned: const bool[:]) -> bool {
+    let k = perm.len;
+    if k <= 0 || pinned.len > k { return false; }
+    var seen: bool[>..] = [];
+    seen.resize(k, false);
+    for i in 0..k {
+        let p = perm[i];
+        if p < 0 || p >= k || seen[p] { return false; }
+        seen[p] = true;
+        if i < pinned.len && pinned[i] && p != i { return false; }
+    }
+    return true;
+}
+
 pure fn perm_in_liveness_stabilizer(perm: const i64[:], pinned_mask: u64) -> bool {
     let k = perm.len;
     if k <= 0 || k > 64 { return false; }

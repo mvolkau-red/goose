@@ -78,6 +78,9 @@ let T_SQSUBEQ = 64; // \sqsubseteq
 let T_PSUBSET = 65; // \subset
 let T_PSUPSET = 66; // \supset
 let T_SUPSETEQ = 67; // \supseteq
+let T_WHILE_PLUS = 68; // -+-> (Lamport §16.2.4 while-plus / guarantees)
+let T_EE = 69;      // \EE (temporal existential quantifier / variable hiding)
+let T_AA = 70;      // \AA (temporal universal quantifier — fail-closed diagnostic)
 
 fn is_id_char(c: u8) -> bool { ascii::is_alpha(c) || ascii::is_digit(c) || c == '_' }
 
@@ -104,6 +107,9 @@ fn ascii_kind(i: i64) -> i64, i64 {
         _ => -1,
     };
     if k1 >= 0 { return k1, 1; }
+    if c == '-' && i + 4 <= src.len && src[i + 1] == '+' && src[i + 2] == '-' && src[i + 3] == '>' {
+        return T_WHILE_PLUS, 4;
+    }
     if i + 3 <= src.len {
         let idx = asc_op_idx(src[i..i + 3]);
         if idx >= 0 { return ASC_OP_V1[idx], ASC_OP_V2[idx]; }
@@ -714,6 +720,8 @@ let N_PSUPSET = 82;   // A \supset B
 let N_SUPSETEQ = 83;  // A \supseteq B
 let N_TC = 84;        // A^+ (transitive closure of action A; Helwer M10)
 let N_REALSET = 85;   // Real: infinite set of real numbers (Z3 QF_LRA)
+let N_WHILE_PLUS = 86; // a -+-> b (Lamport §16.2.4 2-clause while-plus)
+let N_EE = 87;        // \EE h1, ... : a (kids = hidden var names before resolve, resolved var slots after; c=1 when resolved)
 
 let AT_NAME = -2;    // the name @ is bound to inside EXCEPT
 
@@ -819,21 +827,33 @@ fn a_ref(n: i64) -> bool {
         || k == N_CHOOSE || k == N_UNION || k == N_DOMAIN || k == N_SEQSET || k == N_LEADSTO || k == N_SUBSET || k == N_LET
         || k == N_COLONGT || k == N_ATAT || k == N_LAMBDA
         || k == N_DIV || k == N_POW || k == N_BAGADD || k == N_BAGSUB || k == N_SQSUBEQ
-        || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ;
+        || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ || k == N_WHILE_PLUS || k == N_EE;
 }
 fn b_ref(k: i64) -> bool {
     (k >= N_IMPLIES && k <= N_CIRC) || k == N_EQUIV || k == N_MOD || k == N_INDEX || k == N_FUNCSET || k == N_IF || k == N_BINDER
         || k == N_FIELD || k == N_EXC || k == N_ARM || k == N_CHOOSE || k == N_SETFILTER || k == N_SUBSTDECL || k == N_BOXACT
-        || k == N_LEADSTO || k == N_LETDEF || k == N_COLONGT || k == N_ATAT
+        || k == N_LEADSTO || k == N_WHILE_PLUS || k == N_LETDEF || k == N_COLONGT || k == N_ATAT
         || k == N_DIV || k == N_POW || k == N_BAGADD || k == N_BAGSUB || k == N_SQSUBEQ
         || k == N_PSUBSET || k == N_PSUPSET || k == N_SUPSETEQ
+}
+
+fn node_raw_kids(n: i64) -> bool {
+    let nd = nodes[n];
+    return nd.k == N_LAMBDA || nd.k == N_LETDEF || nd.k == N_EE || (nd.k == N_BINDER && nd.c == 1);
+}
+
+fn var_slot_name(slot: i64) -> const u8[:] {
+    if slot >= 0 && slot < var_names.len { return name_text(var_names[slot]); }
+    let hi = slot - var_names.len;
+    if hi >= 0 && hi < ee_hidden_names.len { return name_text(ee_hidden_names[hi]); }
+    return "?";
 }
 
 // A fresh copy of a parsed (unresolved) tree: every instance resolves its own copy.
 recursive fn clone(n: i64) -> i64 {
     let nd = nodes[n];
     let mark = pstk.len;
-    let raw_kids = nd.k == N_LAMBDA || nd.k == N_LETDEF || (nd.k == N_BINDER && nd.c == 1);
+    let raw_kids = node_raw_kids(n);
     for i in 0..nd.n { pstk.push(if raw_kids { kid(n, i) } else { clone(kid(n, i)) }); }
     let a = if a_ref(n) { clone(nd.a) } else { nd.a };
     let b = if b_ref(nd.k) && nd.b >= 0 { clone(nd.b) } else { nd.b };
@@ -848,6 +868,10 @@ struct Def { name: i64, p0: i64, np: i64, body: i64, sf: i64 = 0, has_ho: bool =
 var defs: Def[>..] = [];        // resolved definitions, one copy per instance
 var params: i64[>..] = [];
 var var_names: i64[>..] = [];   // the root module's variables: the state
+var ee_var_names: i64[>..] = []; // active \EE hidden variable lexical stack (name ids)
+var ee_var_slots: i64[>..] = []; // active \EE hidden variable lexical stack (var slots >= nv)
+var ee_hidden_names: i64[>..] = []; // all allocated \EE hidden var name ids (slot = var_names.len + idx)
+var ee_hidden_count: i64 = 0;    // total allocated \EE hidden var slots
 var assumes: i64[>..] = [];
 
 // Modules as parsed: definitions, variables, EXTENDS names and ASSUMEs, untouched.
@@ -1152,10 +1176,10 @@ fn ident() -> i64 {
 }
 
 fn binprec(k: i64) -> i64 {
-    return if k >= 0 && k < 68 { BIN_PREC[k] } else { -1 };
+    return if k >= 0 && k < 72 { BIN_PREC[k] } else { -1 };
 }
 fn binnode(k: i64) -> i64 {
-    return if k >= 0 && k < 68 { BIN_NODE[k] } else { N_CIRC };
+    return if k >= 0 && k < 72 { BIN_NODE[k] } else { N_CIRC };
 }
 
 recursive fn parse_expr(minp: i64) -> i64 {
@@ -1261,6 +1285,21 @@ recursive fn parse_prefix() -> i64 {
         expect(T_COLON, ":");
         let body = parse_expr(0);
         return node_kids(if k == T_EXISTS { N_EXISTS } else { N_FORALL }, body, mark, ln);
+    }
+    if k == T_EE {
+        pos += 1;
+        let mark = pstk.len;
+        loop {
+            pstk.push(ident());
+            if kind() != T_COMMA { break; }
+            pos += 1;
+        }
+        expect(T_COLON, ":");
+        let body = parse_expr(0);
+        return node_kids(N_EE, body, mark, ln);
+    }
+    if k == T_AA {
+        fail(ln, "\\AA (temporal universal quantification) is unsupported (fail-closed); use \\EE for safety refinement");
     }
     if k == T_BOX {
         pos += 1;
@@ -1900,6 +1939,11 @@ fn def_in(ins: i64, nm: i64, external: bool = false) -> i64 {
 recursive fn resolve_var(n: i64, nm: i64) -> bool {
     let ins = insts[cinst];
     if cinst == root_inst {
+        var ei = ee_var_names.len - 1;
+        while ei >= 0 {
+            if ee_var_names[ei] == nm { nodes[n].k = N_VAR; nodes[n].a = ee_var_slots[ei] as! i32; return true; }
+            ei -= 1;
+        }
         for v, i in var_names { if v == nm { nodes[n].k = N_VAR; nodes[n].a = i as! i32; return true; } }
         return false;
     }
@@ -1989,11 +2033,11 @@ recursive fn subst_ast(n: i64, s0: i64, sn: i64, mask: u64) -> i64 {
         }
         return node(k, nb, subst_ast(nd.b, s0, sn, m2), nd.line);
     }
-    if k == N_LAMBDA {
+    if k == N_EE || k == N_LAMBDA {
         let mark = pstk.len;
         var m2 = mask;
         for i in 0..nd.n { let p = kid(n, i); pstk.push(p); m2 = sub_clear(m2, s0, sn, p); }
-        return node_kids(N_LAMBDA, subst_ast(nd.a, s0, sn, m2), mark, nd.line);
+        return node_kids(k, subst_ast(nd.a, s0, sn, m2), mark, nd.line);
     }
     if k == N_LET {
         let mark = pstk.len;
@@ -2018,7 +2062,7 @@ recursive fn subst_ast(n: i64, s0: i64, sn: i64, mask: u64) -> i64 {
         return node_kids(N_LET, subst_ast(nd.a, s0, sn, m2), mark, nd.line);
     }
     let mark = pstk.len;
-    let raw_kids = k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    let raw_kids = k == N_LETDEF || k == N_EE || (k == N_BINDER && nd.c == 1);
     for i in 0..nd.n { pstk.push(if raw_kids { kid(n, i) } else { subst_ast(kid(n, i), s0, sn, mask) }); }
     if k == N_APPLY {
         for j in 0..sn {
@@ -2126,7 +2170,7 @@ recursive fn expand_mod_body(n: i64, m: i64, sh0: i64, depth: i64) -> i64 {
         emb_sh.resize(sh_save);
         return n;
     }
-    if k == N_LAMBDA {
+    if k == N_EE || k == N_LAMBDA {
         let sh_save = emb_sh.len;
         for i in 0..nd.n { emb_sh.push(kid(n, i)); }
         nodes[n].a = expand_mod_body(nd.a, m, sh0, depth) as! i32;
@@ -2177,7 +2221,7 @@ recursive fn expand_mod_body(n: i64, m: i64, sh0: i64, depth: i64) -> i64 {
         }
         return node_kids(N_APPLY, nd.a, mark, nd.line);
     }
-    let raw_kids = k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    let raw_kids = k == N_LETDEF || k == N_EE || (k == N_BINDER && nd.c == 1);
     if !raw_kids {
         for i in 0..nd.n { kids[nd.kid + i] = expand_mod_body(kid(n, i), m, sh0, depth); }
     }
@@ -2556,6 +2600,25 @@ recursive fn resolve(n: i64) {
         scope.resize(mark);
         return;
     }
+    if k == N_EE {
+        let emark = ee_var_names.len;
+        let base_v = var_names.len + ee_hidden_count;
+        for i in 0..nodes[n].n {
+            let hnm = kid(n, i);
+            let slot = base_v + i;
+            if slot >= MAX_TLA_VARS { fail(nodes[n].line, "\\EE exceeds 256-variable limit"); }
+            ee_var_names.push(hnm);
+            ee_var_slots.push(slot);
+            ee_hidden_names.push(hnm);
+            kids[nodes[n].kid + i] = slot;
+        }
+        ee_hidden_count += nodes[n].n;
+        nodes[n].c = 1;
+        resolve(nodes[n].a);
+        ee_var_names.resize(emark);
+        ee_var_slots.resize(emark);
+        return;
+    }
     if k == N_LAMBDA {
         let mark = scope.len;
         for j in 0..nodes[n].n { scope.push(kid(n, j)); }
@@ -2685,7 +2748,7 @@ recursive fn konst_walk(n: i64, params_ok: bool) -> bool {
         }
     }
     if k == N_VAR || k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED || k == N_AT || k == N_TEMPORAL
-        || k == N_NAME || k == N_BOXACT || k == N_TC || k == N_INSTREF { return false; }
+        || k == N_NAME || k == N_BOXACT || k == N_TC || k == N_INSTREF || k == N_WHILE_PLUS || k == N_EE { return false; }
     if k == N_BUILTIN {
         let ba = nodes[n].a;
         if ba == B_PRINT || ba == B_PRINTT || ba == B_ASSERT || ba == B_RANDOMELEM { return false; }
@@ -2750,7 +2813,7 @@ recursive fn mark_live(n: i64) {
     nodes[n].isk = -2; // visiting sentinel (prevents re-entry on shared DAG nodes)
     let nd = nodes[n];
     let k: i64 = nd.k;
-    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    let raw_kids = node_raw_kids(n);
     if !raw_kids {
         for i in 0..nd.n { mark_live(kid(n, i)); }
     }
@@ -2789,7 +2852,7 @@ recursive fn scc_collect_edges(n: i64) {
         scc_adj_next.push(scc_adj_head[scc_cur_def]);
         scc_adj_head[scc_cur_def] = eidx;
     }
-    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nd.c == 1);
+    let raw_kids = node_raw_kids(n);
     if !raw_kids {
         for i in 0..nd.n { scc_collect_edges(kid(n, i)); }
     }
@@ -2926,8 +2989,7 @@ recursive fn recompute_node_rm(n: i64) -> VMask {
     var m = vm_zero();
     if k == N_APPLY { m = read_mask(defs[nodes[n].a].body); }
     if k == N_SUBST { return recompute_node_rm(nodes[n].a); }
-    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
-    if !raw_kids { for i in 0..nodes[n].n { m = vm_or(m, recompute_node_rm(kid(n, i))); } }
+    if !node_raw_kids(n) { for i in 0..nodes[n].n { m = vm_or(m, recompute_node_rm(kid(n, i))); } }
     if a_ref(n) { m = vm_or(m, recompute_node_rm(nodes[n].a)); }
     if b_ref(k) { m = vm_or(m, recompute_node_rm(nodes[n].b)); }
     if k == N_IF { m = vm_or(m, recompute_node_rm(nodes[n].c)); }
@@ -2944,8 +3006,7 @@ recursive fn recompute_node_pm(n: i64) -> VMask {
     var m = vm_zero();
     if k == N_APPLY { m = prime_mask(defs[nodes[n].a].body); }
     if k == N_SUBST { return recompute_node_pm(nodes[n].a); }
-    let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
-    if !raw_kids { for i in 0..nodes[n].n { m = vm_or(m, recompute_node_pm(kid(n, i))); } }
+    if !node_raw_kids(n) { for i in 0..nodes[n].n { m = vm_or(m, recompute_node_pm(kid(n, i))); } }
     if a_ref(n) { m = vm_or(m, recompute_node_pm(nodes[n].a)); }
     if b_ref(k) { m = vm_or(m, recompute_node_pm(nodes[n].b)); }
     if k == N_IF { m = vm_or(m, recompute_node_pm(nodes[n].c)); }
@@ -2980,8 +3041,7 @@ recursive fn read_mask(n: i64) -> VMask {
     else if k == N_DEF { m = read_mask(defs[nodes[n].a].body); }
     else {
         if k == N_APPLY { m = read_mask(defs[nodes[n].a].body); }
-        let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
-        if !raw_kids { for i in 0..nodes[n].n { m = vm_or(m, read_mask(kid(n, i))); } }
+        if !node_raw_kids(n) { for i in 0..nodes[n].n { m = vm_or(m, read_mask(kid(n, i))); } }
         if a_ref(n) { m = vm_or(m, read_mask(nodes[n].a)); }
         if b_ref(k) { m = vm_or(m, read_mask(nodes[n].b)); }
         if k == N_IF { m = vm_or(m, read_mask(nodes[n].c)); }
@@ -3004,8 +3064,7 @@ recursive fn prime_mask(n: i64) -> VMask {
     else if k == N_DEF { m = prime_mask(defs[nodes[n].a].body); }
     else {
         if k == N_APPLY { m = prime_mask(defs[nodes[n].a].body); }
-        let raw_kids = k == N_LAMBDA || k == N_LETDEF || (k == N_BINDER && nodes[n].c == 1);
-        if !raw_kids { for i in 0..nodes[n].n { m = vm_or(m, prime_mask(kid(n, i))); } }
+        if !node_raw_kids(n) { for i in 0..nodes[n].n { m = vm_or(m, prime_mask(kid(n, i))); } }
         if a_ref(n) { m = vm_or(m, prime_mask(nodes[n].a)); }
         if b_ref(k) { m = vm_or(m, prime_mask(nodes[n].b)); }
         if k == N_IF { m = vm_or(m, prime_mask(nodes[n].c)); }
@@ -3088,7 +3147,7 @@ recursive fn flatten_spec(n: i64) {
 recursive fn has_temporal_top(n: i64, depth: i64 = 0) -> bool {
     if n < 0 || depth > 64 { return false; }
     let k = nodes[n].k;
-    if k == N_TEMPORAL || k == N_BOXACT || k == N_LEADSTO { return true; }
+    if k == N_TEMPORAL || k == N_BOXACT || k == N_LEADSTO || k == N_WHILE_PLUS || k == N_EE { return true; }
     if k == N_DEF { return has_temporal_top(defs[nodes[n].a].body, depth + 1); }
     if k == N_FORALL { return has_temporal_top(nodes[n].a, depth + 1); }
     if k == N_AND { for i in 0..nodes[n].n { if has_temporal_top(kid(n, i), depth + 1) { return true; } } }
@@ -3326,8 +3385,8 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
     mark_constants();
     t_marked = clock();
     nv = var_names.len;
-    if nv > MAX_TLA_VARS { fail(0, "more than 256 variables"); }
-    for v in 0..nv { cur.push(-1); nxt.push(-1); }
+    if nv + ee_hidden_count > MAX_TLA_VARS { fail(0, "more than 256 variables"); }
+    for v in 0..nv + ee_hidden_count { cur.push(-1); nxt.push(-1); }
 
     for a in assumes { if !eval_bool(a, -1) { fail(nodes[a].line, "ASSUME is false"); } }
     t_assumed = clock();
@@ -3623,7 +3682,7 @@ recursive fn param_is_primed(n: i64, pnm: i64, depth: i64) -> bool {
         }
         return false;
     }
-    if k != N_LAMBDA && k != N_LETDEF && !(k == N_BINDER && nd.c == 1) {
+    if !node_raw_kids(n) {
         for i in 0..nd.n { if param_is_primed(kid(n, i), pnm, depth - 1) { return true; } }
     }
     if a_ref(n) && param_is_primed(nd.a, pnm, depth - 1) { return true; }
@@ -3638,7 +3697,7 @@ recursive fn param_mentioned(n: i64, pnm: i64, depth: i64) -> bool {
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_BOUND && nd.a == pnm { return true; }
-    if k != N_LAMBDA && k != N_LETDEF && !(k == N_BINDER && nd.c == 1) {
+    if !node_raw_kids(n) {
         for i in 0..nd.n { if param_mentioned(kid(n, i), pnm, depth - 1) { return true; } }
     }
     if a_ref(n) && param_mentioned(nd.a, pnm, depth - 1) { return true; }
@@ -3872,7 +3931,7 @@ recursive fn ast_node_hash(n: i64, depth: i64 = 64) -> u64 {
     } else {
         h ^= (nd.b as! u64) * 0x517cc1b727220a95;
     }
-    let raw_kids = nd.k == N_LAMBDA || nd.k == N_LETDEF || (nd.k == N_BINDER && nd.c == 1);
+    let raw_kids = node_raw_kids(n);
     if nd.n > 0 && nd.kid >= 0 && nd.kid + nd.n <= kids.len {
         for j in 0..nd.n {
             let kv = kids[nd.kid + j];

@@ -98,7 +98,8 @@ fn p_lex(alg: const u8[:]) {
         }
         let s = psrc[i..];
         var n: i64 = 1;
-        if starts_with(s, "|->") || starts_with(s, "<=>") || starts_with(s, "(+)") || starts_with(s, "(-)") { n = 3; }
+        if starts_with(s, "-+->") { n = 4; }
+        else if starts_with(s, "|->") || starts_with(s, "<=>") || starts_with(s, "(+)") || starts_with(s, "(-)") { n = 3; }
         else if starts_with(s, ":=") || starts_with(s, "||") || starts_with(s, "==") || starts_with(s, "/\\")
             || starts_with(s, "->") || starts_with(s, "=>") || starts_with(s, "<-") || starts_with(s, "/=")
             || starts_with(s, "<=") || starts_with(s, "=<") || starts_with(s, ">=") || starts_with(s, "<<")
@@ -1681,12 +1682,13 @@ fn pcal_translate(text: const u8[:]) -> i64 {
     for i in 0..62 { if i > 0 { out.push(','); } format(out, b_v2[i]); }
     out.append("];\n");
 
-    // Stage 50A-1: `#run`-baked O(1) `BIN_PREC` & `BIN_NODE` LUTs (with fixed `T_MINUS:10 < T_PERCENT:12`!).
-    var bprec: i64[68] = [-1; 68];
-    var bnode: i64[68] = [30; 68];
+    // Stage 50A-1 + 52A-2: `#run`-baked O(1) `BIN_PREC` & `BIN_NODE` LUTs (with `T_WHILE_PLUS` `-+->`).
+    var bprec: i64[72] = [-1; 72];
+    var bnode: i64[72] = [30; 72];
     bprec[21] = 1; bnode[21] = 13; // T_IMPLIES -> N_IMPLIES
     bprec[53] = 2; bnode[53] = 54; // T_EQUIV -> N_EQUIV
     bprec[57] = 2; bnode[57] = 67; // T_LEADSTO -> N_LEADSTO
+    bprec[68] = 2; bnode[68] = 86; // T_WHILE_PLUS -> N_WHILE_PLUS (-+->)
     bprec[10] = 3; bnode[10] = 10; // T_AND -> N_AND
     bprec[11] = 3; bnode[11] = 11; // T_OR -> N_OR
     bprec[23] = 5; bnode[23] = 14; // T_EQ -> N_EQ
@@ -1718,25 +1720,27 @@ fn pcal_translate(text: const u8[:]) -> i64 {
     bprec[60] = 13; bnode[60] = 75; // T_DIV -> N_DIV
     bprec[29] = 13; bnode[29] = 30; // T_CIRC -> N_CIRC
     bprec[61] = 14; bnode[61] = 76; // T_POW -> N_POW
-    out.append("const BIN_PREC: i8[68] = [");
-    for i in 0..68 { if i > 0 { out.push(','); } format(out, bprec[i]); }
-    out.append("];\nconst BIN_NODE: u8[68] = [");
-    for i in 0..68 { if i > 0 { out.push(','); } format(out, bnode[i]); }
+    out.append("const BIN_PREC: i8[72] = [");
+    for i in 0..72 { if i > 0 { out.push(','); } format(out, bprec[i]); }
+    out.append("];\nconst BIN_NODE: u8[72] = [");
+    for i in 0..72 { if i > 0 { out.push(','); } format(out, bnode[i]); }
     out.append("];\n");
 
-    let bs_keys: (const u8[:])[30] = [
+    let bs_keys: (const u8[:])[32] = [
         "in", "notin", "cup", "union", "cap", "intersect", "subseteq", "subset", "supset", "supseteq",
         "land", "lor", "lnot", "neg", "leq", "le", "geq", "ge", "neq", "equiv",
         "E", "A", "X", "times", "div", "oplus", "ominus", "sqsubseteq", "o", "circ",
+        "EE", "AA",
     ];
-    let bs_v1: i64[30] = [
+    let bs_v1: i64[32] = [
         13, 14, 15, 15, 16, 16, 18, 65, 66, 67,
         10, 11, 12, 12, 32, 32, 33, 33, 22, 53,
         25, 26, 56, 56, 60, 62, 63, 64, 29, 29,
+        69, 70,
     ];
     assert(emit_static_dispatch(out, "bs_op_idx", bs_keys[..]));
-    out.append("const BS_OP_V1: i8[30] = [");
-    for i in 0..30 { if i > 0 { out.push(','); } format(out, bs_v1[i]); }
+    out.append("const BS_OP_V1: i8[32] = [");
+    for i in 0..32 { if i > 0 { out.push(','); } format(out, bs_v1[i]); }
     out.append("];\n");
     emit(out[..]);
 };

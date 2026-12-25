@@ -20,6 +20,8 @@ struct ILtlProp { root: i64, has_next: bool, label_off: i64, label_len: i64 }
 struct ICtlProp { kind: i64, p_ap: i64, q_ap: i64, label_off: i64, label_len: i64 }
 struct IProbProp { bound_steps: i64, targ_ap: i64, op: i64, threshold: f64, label_off: i64, label_len: i64 }
 struct ICondProp { init_ap: i64, bad_bit_idx: i64, label_off: i64, label_len: i64 }
+struct IWhilePlus { f_root: i64, g_root: i64, has_next: bool, label_off: i64, label_len: i64 }
+struct IEeProp { body: i64, h0: i64, hn: i64, env: i64, def: i64, label_off: i64, label_len: i64 }
 var lps: LProp[>..] = [];
 var lfs: LFair[>..] = [];
 var ap_preds: APred[>..] = [];
@@ -28,6 +30,9 @@ var il_props: ILtlProp[>..] = [];
 var ic_props: ICtlProp[>..] = [];
 var ip_props: IProbProp[>..] = [];
 var icond_props: ICondProp[>..] = [];
+var iwp_props: IWhilePlus[>..] = [];
+var iee_props: IEeProp[>..] = [];
+var iee_hvars: i64[>..] = [];
 var il_labels: u8[>..] = [];
 
 // ---------------------------------------------------------------- evaluation
@@ -1267,17 +1272,19 @@ fn act_reads_primed_mask(n: i64) -> VMask {
     let k = nd.k;
     if k == N_EQ {
         let v = assign_target(nd.a);
-        if v >= 0 { return prime_mask(nd.b); }
+        if v >= 0 { return if initmode { read_mask(nd.b) } else { prime_mask(nd.b) }; }
     }
     if k == N_IN {
         let v = assign_target(nd.a);
         if v >= 0 {
-            if infinite_set(nd.b) { return vm_or(prime_mask(nd.a), prime_mask(nd.b)); }
-            return prime_mask(nd.b);
+            if infinite_set(nd.b) {
+                return if initmode { vm_or(read_mask(nd.a), read_mask(nd.b)) } else { vm_or(prime_mask(nd.a), prime_mask(nd.b)) };
+            }
+            return if initmode { read_mask(nd.b) } else { prime_mask(nd.b) };
         }
     }
     if k == N_UNCHANGED { return vm_zero(); }
-    return prime_mask(n);
+    return if initmode { read_mask(n) } else { prime_mask(n) };
 }
 
 // Flattens nested `N_AND` trees into a fixed stack buffer (up to 32 conjuncts, 0 heap allocs!).
@@ -1495,6 +1502,26 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
         icond_props.push(ICondProp { init_ap: init_ap, bad_bit_idx: fi, label_off: loff, label_len: dnm.len });
         return;
     }
+    if k == N_WHILE_PLUS {
+        // Lamport §16.2.4 full 2-clause `F -+-> G`: Clause A (`F => G` via Büchi) + Clause B (`C(F)`/`C(G)` +1 latch w/ exact n=0).
+        let fr = compile_tla_ltl(nodes[n].a, env, ln);
+        let gr = compile_tla_ltl(nodes[n].b, env, ln);
+        let loff = il_labels.len;
+        let dnm = name_text(defs[d].name);
+        il_labels.append(dnm);
+        iwp_props.push(IWhilePlus { f_root: fr, g_root: gr, has_next: il_uses_next(fr) || il_uses_next(gr), label_off: loff, label_len: dnm.len });
+        return;
+    }
+    if k == N_EE {
+        // `PAC`-backed arbitrary-size `\EE` safety refinement (`T5a`, fail-closed on liveness!).
+        let h0 = iee_hvars.len;
+        for i in 0..nodes[n].n { iee_hvars.push(kid(n, i)); }
+        let loff = il_labels.len;
+        let dnm = name_text(defs[d].name);
+        il_labels.append(dnm);
+        iee_props.push(IEeProp { body: nodes[n].a, h0: h0, hn: nodes[n].n, env: env, def: d, label_off: loff, label_len: dnm.len });
+        return;
+    }
     if !has_temporal(n) {
         if env >= 0 { fail(ln, "a state predicate under a forall in a property"); }
         defs.push(Def { name: if k == N_DEF { defs[nodes[n].a].name } else { defs[d].name }, p0: 0, np: 0, body: n });
@@ -1567,11 +1594,72 @@ recursive fn il_uses_next(id: i64) -> bool {
     return false;
 }
 
+// Constant-fold state-free boolean leaves & short-circuiting boolean identities (`FALSE /\ P`, `TRUE \/ P`, `~TRUE/FALSE`)
+// so Lamport §16.2.4 Clause B exact `n = 0` satisfiability never mistakes `(FALSE /\ P)` for a satisfiable opaque AP!
+recursive fn compile_state_const_bool(n: i64, env: i64) -> i64 {
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_CONSTV {
+        if nd.a == v_true { return 1; }
+        if nd.a == v_false { return 0; }
+        return -1;
+    }
+    if nd.isk == 1 {
+        let bv = eval(n, -1);
+        if bv == v_true { return 1; }
+        if bv == v_false { return 0; }
+        return -1;
+    }
+    if k == N_DEF { return if defs[nd.a].is_rec { -1 } else { compile_state_const_bool(defs[nd.a].body, -1) }; }
+    if k == N_SUBST { return compile_state_const_bool(nd.a, -1); }
+    if k == N_NOT {
+        let c = compile_state_const_bool(nd.a, env);
+        return if c == 1 { 0 } else if c == 0 { 1 } else { -1 };
+    }
+    if k == N_AND {
+        var all_t = true;
+        for i in 0..nd.n {
+            let c = compile_state_const_bool(kid(n, i), env);
+            if c == 0 { return 0; }
+            if c != 1 { all_t = false; }
+        }
+        return if all_t { 1 } else { -1 };
+    }
+    if k == N_OR {
+        var all_f = true;
+        for i in 0..nd.n {
+            let c = compile_state_const_bool(kid(n, i), env);
+            if c == 1 { return 1; }
+            if c != 0 { all_f = false; }
+        }
+        return if all_f { 0 } else { -1 };
+    }
+    if k == N_IMPLIES {
+        let ca = compile_state_const_bool(nd.a, env);
+        let cb = compile_state_const_bool(nd.b, env);
+        if ca == 0 || cb == 1 { return 1; }
+        if ca == 1 && cb == 0 { return 0; }
+        return -1;
+    }
+    return -1;
+}
+
 recursive fn compile_tla_ltl(n: i64, env: i64, ln: i64) -> i64 {
-    if !has_temporal(n) { return il_mk(2, ap_add(n, env), 0); }
+    if !has_temporal(n) {
+        if vm_any(prime_mask(n)) {
+            fail(ln, "primed action predicate inside LTL / -+-> is unsupported (wrap action in [][A]_v or <><<A>>_v)");
+        }
+        let cb = compile_state_const_bool(n, env);
+        if cb == 1 { return il_mk(0, 0, 0); }
+        if cb == 0 { return il_mk(1, 0, 0); }
+        return il_mk(2, ap_add(n, env), 0);
+    }
     let nd = nodes[n];
     let k = nd.k;
     if k == N_DEF { return compile_tla_ltl(defs[nd.a].body, -1, ln); }
+    if k == N_SUBST { return compile_tla_ltl(nd.a, -1, ln); }
+    if k == N_WHILE_PLUS { fail(ln, "nested -+-> inside LTL formula is unsupported; place F -+-> G at top level or inside /\\"); }
+    if k == N_EE { fail(ln, "nested \\EE inside LTL formula is unsupported; place \\EE at top level or inside /\\"); }
     if k == N_NOT { return il_neg(compile_tla_ltl(nd.a, env, ln)); }
     if k == N_AND {
         var acc = compile_tla_ltl(kid(n, 0), env, ln);
@@ -1670,7 +1758,7 @@ fn has_temporal(n: i64) -> bool { return has_temporal_d(n, 64); }
 recursive fn has_temporal_d(n: i64, depth: i64) -> bool {
     if depth == 0 { return false; }
     let k = nodes[n].k;
-    if k == N_TEMPORAL || k == N_BOXACT || k == N_LEADSTO { return true; }
+    if k == N_TEMPORAL || k == N_BOXACT || k == N_LEADSTO || k == N_WHILE_PLUS || k == N_EE { return true; }
     if k == N_DEF || k == N_APPLY { return has_temporal_d(defs[nodes[n].a].body, depth - 1); }
     for i in 0..nodes[n].n { if has_temporal_d(kid(n, i), depth) { return true; } }
     if a_ref(n) && has_temporal_d(nodes[n].a, depth) { return true; }
@@ -1694,6 +1782,9 @@ fn load_temporal() {
     ic_props.clear();
     ip_props.clear();
     icond_props.clear();
+    iwp_props.clear();
+    iee_props.clear();
+    iee_hvars.clear();
     il_labels.clear();
     if spec_def >= 0 { expand_temporal(defs[spec_def].body, -1, 0, -1); }
     for d in tprops { expand_temporal(defs[d].body, -1, 1, d); }
@@ -1710,18 +1801,25 @@ fn load_temporal() {
         else { format(il_labels, kw, "(", name_text(cs.p_name), ")"); }
         ic_props.push(ICtlProp { kind: cs.kind, p_ap: pap, q_ap: qap, label_off: loff, label_len: il_labels.len - loff });
     }
-    // Register @ltl formulas
+    // Register @ltl formulas (including top-level `F -+-> G` Lamport §16.2.4 2-clause while-plus!)
     for ls in ltl_text_specs {
         let txt = ltl_text_buf[ls.off..ls.off + ls.len];
         ltl_s.clear();
         ltl_s.append(txt);
         ltl_p = 0;
-        let root = ltl_parse_impl();
-        ltl_ws();
-        if ltl_p != ltl_s.len { fail(0, str("@ltl: trailing tokens: ", ltl_s[ltl_p..])); }
+        let lhs = ltl_parse_impl();
         let loff = il_labels.len;
         il_labels.append(txt);
-        il_props.push(ILtlProp { root: root, has_next: il_uses_next(root), label_off: loff, label_len: txt.len });
+        if ltl_eat("-+->") {
+            let rhs = ltl_parse_impl();
+            ltl_ws();
+            if ltl_p != ltl_s.len { fail(0, str("@ltl: trailing tokens: ", ltl_s[ltl_p..])); }
+            iwp_props.push(IWhilePlus { f_root: lhs, g_root: rhs, has_next: il_uses_next(lhs) || il_uses_next(rhs), label_off: loff, label_len: txt.len });
+        } else {
+            ltl_ws();
+            if ltl_p != ltl_s.len { fail(0, str("@ltl: trailing tokens: ", ltl_s[ltl_p..])); }
+            il_props.push(ILtlProp { root: lhs, has_next: il_uses_next(lhs), label_off: loff, label_len: txt.len });
+        }
     }
     // Register @prob queries
     for ps in prob_specs {
