@@ -19,8 +19,11 @@ import std;
 #align(32) struct f64x4 { v: f64[4] }
 
 // ---- Raw runtime_ext.h / runtime.h bindings (static GS_INLINE, 0 ABI/JIT symbol overhead) ----
+@verify::shadow("vsimd::clmul64_ref")
 pure extern fn clmul64(a: u64, b: u64) -> u64 = "gs_clmul64";
+@verify::shadow("vsimd::pext_u64_ref")
 pure extern fn pext_u64(a: u64, mask: u64) -> u64 = "gs_pext_u64";
+@verify::shadow("vsimd::pdep_u64_ref")
 pure extern fn pdep_u64(a: u64, mask: u64) -> u64 = "gs_pdep_u64";
 pure extern fn caps() -> u64 = "gs_hw_caps";
 extern fn sfence() = "gs_sfence";
@@ -449,12 +452,17 @@ requires off >= 0 && off <= buf.len - 64 {
 
 // ---- Track 37C-Perf-3: FMA (fused 1-rounding when HW FMA is active, a*b+c otherwise;
 //      <= 0.5 ULP of |a*b|+|c|, <= 1 ULP on same-sign operands) + 5 bit-exact i16x16/u16x16/i8x32 ops ----
+@verify::shadow("vsimd::fma_f32x8_ref")
 pure inline fn fma_f32x8(a: f32x8, b: f32x8, c: f32x8) -> f32x8 { var o = f32x8 { v: [0.0; 8] }; simd_raw::v32_fma_f32(a, b, c, o); return o; }
+@verify::shadow("vsimd::fma_f64x4_ref")
 pure inline fn fma_f64x4(a: f64x4, b: f64x4, c: f64x4) -> f64x4 { var o = f64x4 { v: [0.0; 4] }; simd_raw::v32_fma_f64(a, b, c, o); return o; }
 pure inline fn add_i16x16(a: i16x16, b: i16x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_add_i16(a, b, o); return o; }
 pure inline fn cvtepi8_i16x16(a: u8x16) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_cvtepi8_i16(a, o); return o; }
+@verify::shadow("vsimd::madd_i16_ref")
 pure inline fn madd_i16(a: i16x16, b: i16x16) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_madd_i16(a, b, o); return o; }
+@verify::shadow("vsimd::maddubs_u8_i8_ref")
 pure inline fn maddubs_u8_i8(a: u8x32, b: u8x32) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_maddubs_u8_i8(a, b, o); return o; }
+@verify::shadow("vsimd::sign_i8x32_ref")
 pure inline fn sign_i8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_sign_i8(a, b, o); return o; }
 
 // Pure reference implementations (used with `@verify::shadow` and Z3 `QF_BV` equivalence proofs).
@@ -1137,7 +1145,7 @@ inline fn classify_ascii64_in(s: const u8[:], off: i64, lo32: u8x32, hi32: u8x32
 
 // CP-202 Law 2: Always prefer `COMPACT_LUT_8` + `permd` when `pext_cyc > 10.0` (AMD Zen 1/2 106.7-cyc cliff!).
 pure fn use_compact_lut8(pext_cyc: f64) -> bool {
-    return !is_finite(pext_cyc) || pext_cyc > 10.0;
+    return !(pext_cyc == pext_cyc && pext_cyc - pext_cyc == 0.0) || pext_cyc > 10.0;
 }
 
 simd fn classify_ascii64(s: const u8[:], off: i64, lo32: u8x32, hi32: u8x32, mask_bit: u8) -> u64 {

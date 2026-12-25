@@ -17,7 +17,7 @@ import cap;
 namespace checks;
 
 pure fn p() -> app::Plugin {
-    return app::Plugin { name: "checks", import_mod: "checks", check_call: "checks::audit_coverage()" };
+    return app::Plugin { name: "checks", import_mod: "checks", check_call: "checks::suite()" };
 }
 
 pure fn path_contains(hay: const u8[:], needle: const u8[:]) -> bool {
@@ -2764,4 +2764,37 @@ fn noabort_strict_module(file_substr: const u8[:], max_kept_checks: i64 = 0) {
     var vis: bool[>..] = [];
     cap_mark_reachable_multi(pool, fns, seeds[..], false, vis);
     cap_check_noabort_cone(file_substr, vis[..], max_kept_checks);
+}
+
+// `53A-CHECKS-HYGIENE`: Self-activating 95/5 whole-program check suite (`#check #run checks::suite()`).
+// Inspects live `decl_notes` & `profile` ("default"|"web"|"fullstack"|"gpu"|"wasm"|"stdlib") to
+// auto-activate applicable high-ROI checks with zero vacuous noise!
+fn suite(profile: const u8[:] = "default") {
+    must_use();
+    let pool = decl_pool();
+    let notes = decl_notes();
+    var has_shadow = false;
+    var has_hot = false;
+    for n in notes {
+        let nm = decl_str(pool, n.name);
+        if nm == "verify::shadow" || nm == "shadow" { has_shadow = true; }
+        else if nm == "hot" { has_hot = true; }
+    }
+    if has_shadow { verify_shadow_externs(); }
+    if has_hot { no_alloc_hot(""); }
+    if profile == "default" {
+        // Auto-activated checks above suffice for default profile.
+    } else if profile == "web" || profile == "fullstack" {
+        forbid_blocking_in_handlers("handle_", "web::Route");
+    } else if profile == "gpu" {
+        if !has_hot { no_alloc_hot(""); }
+    } else if profile == "wasm" {
+        wasm_safe();
+    } else if profile == "stdlib" {
+        forbid_stdlib_to_packages();
+    } else {
+        check_error("<checks::suite>", 1,
+                    str("checks::suite: unknown profile `", profile,
+                        "` (expected default|web|fullstack|gpu|wasm|stdlib)"));
+    }
 }

@@ -11,7 +11,7 @@
 //   R3: 4-Stage MCA Bottleneck Classifier (`frontend` / `dep_chain` / `port_pressure` / `balanced`, `jcc_32b_cliffs`, `stack_ratio`)
 //   R4: STLB / Page-Density Guidance (`os::alloc_huge` / `u32` slab coalescing when `stlb_cliff_cyc > 20`)
 
-import std, os, proc, json, blake3, binary, comptime, cli;
+import std, os, proc, json, blake3, binary, comptime, cli, cas;
 import gfork_pack from "../packages/gfork_pack";
 
 const DT_STRUCT:       u8 = 1;
@@ -297,23 +297,11 @@ struct OptFallback {
     reason_len: i64 = 0,
 }
 
-// `53A-FUTHARK-TUNE` / `EXP-Z3`: Parses upstream `goose check --simd-report` into sorted `OptFallback`
-// rows + `<20`-token `METAL-SIMD-*` tags (honest lowering ledger — never trusts `DT_CLAIM.simd_lowered` alone!).
-// Returns `(lowered_count, cmd_ok)` so compile failures fail closed instead of reporting `PASS`!
-fn parse_simd_report_fallbacks(gbin: const u8[:], target: const u8[:],
-                               pool: u8[>..]&, out: OptFallback[>..]&) -> i64, bool {
+// Pure parser over captured `goose check --simd-report` text (`53A-VERIF-FLOW-PERF`: single spawn reused!).
+fn parse_simd_report_text(combined: const u8[:], pool: u8[>..]&, out: OptFallback[>..]&) -> i64 {
     out.clear();
-    var r_out: u8[>..] = [];
-    var r_err: u8[>..] = [];
-    let rc = run_cmd([gbin, "check", "--simd-report", target], r_out, r_err);
-    var combined: u8[>..] = [];
-    combined.append(r_err[..]);
-    if r_out.len > 0 {
-        if combined.len > 0 && combined[combined.len - 1] != '\n' { combined.push('\n'); }
-        combined.append(r_out[..]);
-    }
     var lowered_cnt: i64 = 0;
-    each_split(combined[..], '\n') { raw_ln =>
+    each_split(combined, '\n') { raw_ln =>
         let ln = gfork_pack::trim_ws(raw_ln);
         if ln.len > 0 {
             let is_simd_line = find_bytes(ln, "simd") >= 0 || find_bytes(ln, "SIMD") >= 0 || find_bytes(ln, "SPMD") >= 0;
@@ -325,7 +313,6 @@ fn parse_simd_report_fallbacks(gbin: const u8[:], target: const u8[:],
                 if !is_decline {
                     if find_bytes(ln, "lowered") >= 0 || find_bytes(ln, "vector") >= 0 { lowered_cnt += 1; }
                 } else {
-                    // Extract optional `:line:` number from compiler report.
                     var lno: i64 = 0;
                     var ci: i64 = 0;
                     while ci < ln.len {
@@ -350,7 +337,6 @@ fn parse_simd_report_fallbacks(gbin: const u8[:], target: const u8[:],
             }
         }
     };
-    // Deterministic sort by `(line, tag)` for stable JSON ledger diffs.
     for i in 1..out.len {
         let key = out[i];
         var j = i - 1;
@@ -363,6 +349,24 @@ fn parse_simd_report_fallbacks(gbin: const u8[:], target: const u8[:],
         }
         out[j + 1] = key;
     }
+    return lowered_cnt;
+}
+
+// `53A-FUTHARK-TUNE` / `EXP-Z3`: Parses upstream `goose check --simd-report` into sorted `OptFallback`
+// rows + `<20`-token `METAL-SIMD-*` tags (honest lowering ledger — never trusts `DT_CLAIM.simd_lowered` alone!).
+// Returns `(lowered_count, cmd_ok)` so compile failures fail closed instead of reporting `PASS`!
+fn parse_simd_report_fallbacks(gbin: const u8[:], target: const u8[:],
+                               pool: u8[>..]&, out: OptFallback[>..]&) -> i64, bool {
+    var r_out: u8[>..] = [];
+    var r_err: u8[>..] = [];
+    let rc = run_cmd([gbin, "check", "--simd-report", target], r_out, r_err);
+    var combined: u8[>..] = [];
+    combined.append(r_err[..]);
+    if r_out.len > 0 {
+        if combined.len > 0 && combined[combined.len - 1] != '\n' { combined.push('\n'); }
+        combined.append(r_out[..]);
+    }
+    let lowered_cnt = parse_simd_report_text(combined[..], pool, out);
     return lowered_cnt, rc == 0;
 }
 
@@ -421,6 +425,7 @@ fn main() {
     var asm_fns_cli: (const u8[:])[>..] = [];
     var as_json = false;
     var as_oneline = false;
+    var self_test = false;
     var use_asm = false;
     var verify_gates = false;
     var fail_vec = false;
@@ -439,6 +444,7 @@ fn main() {
         if cf == cli::CommonFlag.FormatJson { as_json = true; as_oneline = false; i += 1; continue; }
         if a == "--format=oneline" { as_oneline = true; as_json = false; i += 1; continue; }
         if cf == cli::CommonFlag.FormatText { as_json = false; as_oneline = false; i += 1; continue; }
+        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
         if a == "--asm" { use_asm = true; i += 1; continue; }
         if a == "--verify-gates" { verify_gates = true; i += 1; continue; }
         if a == "--fail-on-vec-missed" { verify_gates = true; fail_vec = true; i += 1; continue; }
@@ -472,6 +478,22 @@ fn main() {
         }
         if target.len == 0 { target.append(a); }
         i += 1;
+    }
+    if self_test {
+        var sp: u8[>..] = [];
+        var sfb: OptFallback[>..] = [];
+        let low_c = parse_simd_report_text("foo.goose:12: simd for: lowered\nfoo.goose:24: simd for: not lowered (reduction)\n", sp, sfb);
+        assert(low_c == 1 && sfb.len == 1 && sfb[0].line == 24);
+        var sadv: (const u8[:])[>..] = [];
+        collect_metal_advisories("let x = permd_u32x8(a, b); var h: i64[256] = [0; 256];", sadv);
+        assert(sadv.len == 2);
+        let st_pay = "{\"schema\":\"gfork.utilization.v1\",\"self_test\":true,\"ok\":true}";
+        var skey: u8[>..] = [];
+        cas::key_hex("sympathy_st1", st_pay, skey);
+        let _ = cas::put_receipt(skey[..], "sympathy", true, st_pay);
+        if as_json { print(st_pay); }
+        else { print("sympathy --self-test: PASS (simd_report parser + METAL-XLANE/STLF advisories ok)"); }
+        return;
     }
     if target.len == 0 {
         eprint("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json] [--profile=<jsonl>] [--asm] [--verify-gates] [--fail-on-vec-missed]");
@@ -515,6 +537,9 @@ fn main() {
     var simd_lowered: i64 = 0;
     var simd_not_lowered: i64 = 0;
     var simd_lane_calls: i64 = 0;
+    var simd_rep_ran = false;
+    var simd_rep_ok = true;
+    var simd_rep_comb: u8[>..] = [];
     if verify_gates {
         var gerr: u8[>..] = [];
         var gav: (const u8[:])[>..] = [gbin[..], "asm", "--verify-gates", "--format=json"];
@@ -534,11 +559,18 @@ fn main() {
             };
             gates_json_valid = json::finish(jr);
         }
-        // Step 50A-Sync: parse upstream `goose check --simd-report` externally to feed `--fail-on-vec-missed`.
+        // Single `--simd-report` spawn (`53A-VERIF-FLOW-PERF`): reused below by `parse_simd_report_text`!
         var sout: u8[>..] = [];
         var serr: u8[>..] = [];
         let sav: (const u8[:])[4] = [gbin[..], "check", "--simd-report", target[..]];
         let rc_s = run_cmd(sav[..], sout, serr);
+        simd_rep_ran = true;
+        simd_rep_ok = (rc_s == 0);
+        simd_rep_comb.append(serr[..]);
+        if sout.len > 0 {
+            if simd_rep_comb.len > 0 && simd_rep_comb[simd_rep_comb.len - 1] != '\n' { simd_rep_comb.push('\n'); }
+            simd_rep_comb.append(sout[..]);
+        }
         each_split(serr[..], '\n') { sln =>
             if find_bytes(sln, ": simd for: lowered") >= 0 { simd_lowered += 1; }
             else if find_bytes(sln, ": simd for: not lowered") >= 0 { simd_not_lowered += 1; }
@@ -668,7 +700,12 @@ fn main() {
     var simd_report_lowered: i64 = 0;
     var simd_report_ok = true;
     if fail_metal_oracle || max_fallbacks >= 0 || as_oneline || as_json {
-        simd_report_lowered, simd_report_ok = parse_simd_report_fallbacks(gbin[..], target[..], names, fallbacks);
+        if simd_rep_ran {
+            simd_report_lowered = parse_simd_report_text(simd_rep_comb[..], names, fallbacks);
+            simd_report_ok = simd_rep_ok;
+        } else {
+            simd_report_lowered, simd_report_ok = parse_simd_report_fallbacks(gbin[..], target[..], names, fallbacks);
+        }
     }
     var advisories: (const u8[:])[>..] = [];
     collect_metal_advisories(src[..], advisories);
@@ -833,5 +870,15 @@ fn main() {
                " asm_gates_ok=", gates_ok, "\n");
     }
     write_stdout(out[..]);
-    if (verify_gates && !gates_ok) || (fail_metal_oracle && metal_oracle_fail) || fallbacks_exceeded { exit(1); }
+    let sym_ok = !((verify_gates && !gates_ok) || (fail_metal_oracle && metal_oracle_fail) || fallbacks_exceeded);
+    var sym_pay: u8[>..] = [];
+    format(sym_pay, "{\"schema\":\"gfork.utilization.v1\",\"target\":");
+    json::format_string(sym_pay, target[..]);
+    format(sym_pay, ",\"ok\":", if sym_ok { "true" } else { "false" },
+           ",\"waste_mask\":", waste_mask, ",\"opt_fallback_count\":", fallbacks.len,
+           ",\"split64_warnings\":", n_split64_warns, ",\"stlf_warnings\":", stlf_hits, "}");
+    var sym_k: u8[>..] = [];
+    cas::key_hex("sympathy1", sym_pay[..], sym_k);
+    let _ = cas::put_receipt(sym_k[..], "sympathy", sym_ok, sym_pay[..]);
+    if !sym_ok { exit(1); }
 }

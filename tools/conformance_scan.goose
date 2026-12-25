@@ -5,7 +5,7 @@
 //   3. Dead stubs (`todo()` call body nodes)
 //   4. `SimBlockDev`-only storage test mirages (tests using SimBlockDev without real disk/OS IO)
 // Zero C/C++, runs directly over `goose query tables --table=fns,call_edges,body_nodes --format=slab`.
-import std, os, fs, proc, binary, blake3, json, csr, dictionary, comptime;
+import std, os, fs, proc, binary, blake3, json, csr, dictionary, comptime, cas;
 
 struct ScanFn {
     name_off:     i32  = 0,
@@ -86,13 +86,21 @@ fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
             if foff < 0 || flen < 0 || foff > pool.len || flen > pool.len - foff { return false; }
             let nm = pool[noff..noff + nlen];
             norm_path(pool[foff..foff + flen], fp);
-            // O(1) lookup keyed on (name, file, line) preserving Goose overloads!
+            // O(1) lookup keyed on `(name, file, line)` with linear-probe fallback on hash collision!
             let kh = fn_key_hash(nm, fp[..], line);
             var gi: i64 = -1;
             let ei = get(fn_map, kh) ?? -1;
             if ei >= 0 && fn_name(str_pool[..], fns[ei]) == nm && fn_file(str_pool[..], fns[ei]) == fp[..] &&
                fns[ei].line == line {
                 gi = ei;
+            } else if ei >= 0 {
+                for si in 0..fns.len {
+                    if fns[si].line == line && fn_name(str_pool[..], fns[si]) == nm &&
+                       fn_file(str_pool[..], fns[si]) == fp[..] {
+                        gi = si;
+                        break;
+                    }
+                }
             }
             if gi < 0 {
                 let no = str_pool.len as! i32; str_pool.append(nm);
@@ -103,7 +111,7 @@ fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
                     file_off: fo, file_len: fp.len as! i32,
                     line: line, flags: flgs,
                 });
-                let _ = insert(fn_map, kh, gi);
+                if ei < 0 { let _ = insert(fn_map, kh, gi); }
             }
             local_to_global.push(gi);
             // Classify caller strictly by its OWN source file path (NOT `root_is_test` on imported packages!).
@@ -186,15 +194,20 @@ fn main() {
     var targets: (const u8[:])[>..] = [];
     var as_json = false;
     var scan_sim = false;
+    var self_test = false;
     var filter_pkg: u8[>..] = [];
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" {
-            print("Usage: conformance_scan [files...] [--filter <substr>] [--sim-mirage] [--json|--format=json]\n");
+            print("Usage: conformance_scan [files...] [--filter <substr>] [--sim-mirage] [--self-test] [--json|--format=json]\n");
             return;
         } else if a == "--json" || a == "--format=json" {
             as_json = true;
+        } else if a == "--format=text" {
+            as_json = false;
+        } else if a == "--self-test" || a == "--selftest" {
+            self_test = true;
         } else if a == "--sim-mirage" {
             scan_sim = true;
         } else if a == "--filter" && i + 1 < av.len {
@@ -210,6 +223,22 @@ fn main() {
     var gbin: u8[>..] = [];
     resolve_goose_bin(gbin);
     let gbin_s: const u8[:] = gbin[..];
+
+    if self_test {
+        var sp: u8[>..] = [];
+        var sfns: ScanFn[>..] = [];
+        var smap = dictionary<u64, i64> {};
+        var ssim = csr::CsrBytes {};
+        assert(!scan_one_file(gbin_s, ".work/__nonexistent_conf_scan_file__.goose", false, ssim, sp, sfns, smap));
+        assert(scan_one_file(gbin_s, "tools/conformance_scan.goose", false, ssim, sp, sfns, smap));
+        assert(sfns.len > 0);
+        if as_json {
+            print("{\"schema\":\"gfork.conformance.v1\",\"self_test\":true,\"ok\":true,\"fns\":", sfns.len, "}");
+        } else {
+            print("conformance_scan --self-test: PASS (fns=", sfns.len, ", fail-closed missing-file ok)");
+        }
+        return;
+    }
 
     var str_pool: u8[>..] = [];
     var fns: ScanFn[>..] = [];
@@ -227,9 +256,13 @@ fn main() {
                     if ends_with(p, ".goose") {
                         if scan_one_file(gbin_s, p, scan_sim, sim_mirages, str_pool, fns, fn_map) {
                             scanned_files += 1;
+                        } else {
+                            failed_explicit += 1;
                         }
                     }
                 };
+            } else {
+                failed_explicit += 1;
             }
         } else if file_exists(tgt) {
             if scan_one_file(gbin_s, tgt, scan_sim, sim_mirages, str_pool, fns, fn_map) {
@@ -264,9 +297,17 @@ fn main() {
 
     let n_sim = csr::csr_len(sim_mirages);
     let ok_all = failed_explicit == 0;
+    var rcpt_pay: u8[>..] = [];
+    format(rcpt_pay, "{\"schema\":\"gfork.conformance.v1\",\"scanned_files\":", scanned_files,
+           ",\"failed_files\":", failed_explicit, ",\"total_fns\":", fns.len,
+           ",\"dead_count\":", dead_idx.len, ",\"test_only_count\":", test_only_idx.len,
+           ",\"stub_count\":", stub_idx.len, ",\"sim_mirage_count\":", n_sim, "}");
+    var rkey: u8[>..] = [];
+    cas::key_hex("conformance_scan1", rcpt_pay[..], rkey);
+    let _ = cas::put_receipt(rkey[..], "conformance_scan", ok_all, rcpt_pay[..]);
     var out: u8[>..] = [];
     if as_json {
-        format(out, "{\"ok\":", if ok_all { "true" } else { "false" },
+        format(out, "{\"schema\":\"gfork.conformance.v1\",\"ok\":", if ok_all { "true" } else { "false" },
                ",\"scanned_files\":", scanned_files,
                ",\"failed_files\":", failed_explicit,
                ",\"total_fns\":", fns.len,

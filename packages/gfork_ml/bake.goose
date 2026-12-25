@@ -944,3 +944,82 @@ fn bake(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEFAULT_M
     out.append(name); out.append("_infer>().has(Blocking);\n");
     return out;
 }
+
+// ---- `CP-210b` Comptime-to-the-Max Inverse Metal Oracle (`0` C++, `0` new keywords, `--comptime-pure` clean!) ----
+
+pure fn metal_json_find_bool(raw: const u8[:], key: const u8[:], dflt: bool) -> bool {
+    let p = find_bytes(raw, key);
+    if p < 0 { return dflt; }
+    var s = p + key.len;
+    while s < raw.len && (raw[s] == ' ' || raw[s] == '\t') { s += 1; }
+    if s + 4 <= raw.len && raw[s..s + 4] == "true" { return true; }
+    if s + 5 <= raw.len && raw[s..s + 5] == "false" { return false; }
+    return dflt;
+}
+
+pure fn metal_json_find_int(raw: const u8[:], key: const u8[:], dflt: i64) -> i64 {
+    let p = find_bytes(raw, key);
+    if p < 0 { return dflt; }
+    var s = p + key.len;
+    while s < raw.len && (raw[s] == ' ' || raw[s] == '\t') { s += 1; }
+    var neg = false;
+    if s < raw.len && raw[s] == '-' { neg = true; s += 1; }
+    var acc: i64 = 0;
+    var digits: i64 = 0;
+    while s < raw.len && raw[s] >= '0' && raw[s] <= '9' {
+        if digits >= 12 { return dflt; }
+        acc = acc * 10 + (raw[s] - '0');
+        digits += 1;
+        s += 1;
+    }
+    if digits == 0 { return dflt; }
+    return if neg { -acc } else { acc };
+}
+
+// Pure byte-slice `#insert #run emit(gfork_ml::emit_metal_plan(RAW_METAL_JSON)[..]);`
+// Materializes `.rodata` silicon constants (`HOST_ALLOW_PEXT`, `HOST_L1_KIB`, `HOST_L2_KIB`, `HOST_NT_THRESH_BYTES`)!
+pure fn emit_metal_plan(raw_json: const u8[:]) -> u8[>..] {
+    let allow_pext = metal_json_find_bool(raw_json, "\"pext_fast\":", false);
+    let l1_kib = metal_json_find_int(raw_json, "\"l1_kib\":", 32);
+    let l2_kib = metal_json_find_int(raw_json, "\"l2_kib\":", 256);
+    let nt_thresh: i64 = 262144; // Law `NT1`: never MOVNT below 256 KiB!
+    var out: u8[>..] = [];
+    out.append("// Auto-emitted by gfork_ml::emit_metal_plan (CP-210b Inverse Metal Oracle)\n");
+    out.append("const HOST_ALLOW_PEXT: bool = ");
+    out.append(if allow_pext { "true" } else { "false" });
+    out.append(";\nconst HOST_L1_KIB: i64 = ");
+    out.append(ct_i64_dec(if l1_kib > 0 { l1_kib } else { 32 })[..]);
+    out.append(";\nconst HOST_L2_KIB: i64 = ");
+    out.append(ct_i64_dec(if l2_kib > 0 { l2_kib } else { 256 })[..]);
+    out.append(";\nconst HOST_NT_THRESH_BYTES: i64 = ");
+    out.append(ct_i64_dec(nt_thresh)[..]);
+    out.append(";\n");
+    return out;
+}
+
+// Emits zero-overhead `<5 ns` `.rodata` static dispatch & tombstone constants for a named kernel!
+pure fn emit_static_dispatch(name: const u8[:], allow_pext: bool, l1_kib: i64 = 32,
+                             nt_thresh_bytes: i64 = 262144) -> u8[>..] {
+    var out: u8[>..] = [];
+    if !bake_valid_ident(name) { return out; }
+    let eff_nt = if nt_thresh_bytes >= 262144 { nt_thresh_bytes } else { 262144 };
+    out.append("// Auto-emitted by gfork_ml::emit_static_dispatch (.rodata tombstones <5ns)\n");
+    out.append("const "); out.append(name); out.append("_ALLOW_PEXT: bool = ");
+    out.append(if allow_pext { "true" } else { "false" }); out.append(";\n");
+    out.append("const "); out.append(name); out.append("_TILE_BYTES: i64 = ");
+    out.append(ct_i64_dec(if l1_kib > 0 { l1_kib * 512 } else { 16384 })[..]); out.append(";\n");
+    out.append("const "); out.append(name); out.append("_NT_MIN_BYTES: i64 = ");
+    out.append(ct_i64_dec(eff_nt)[..]); out.append(";\n");
+    return out;
+}
+
+// Auto-selects `bake_v2` quantization mode from host silicon profile (`raw_metal_json`) & model byte size!
+fn bake_v2_auto(raw_gfm: const u8[:], name: const u8[:], raw_metal_json: const u8[:],
+                max_bytes: i64 = BAKE_DEFAULT_MAX_BYTES) -> u8[>..] {
+    let raw_l1 = metal_json_find_int(raw_metal_json, "\"l1_kib\":", 32);
+    let l1_kib = if raw_l1 < 1 { 32 } else if raw_l1 > 16384 { 16384 } else { raw_l1 };
+    let mode: u8 = if raw_gfm.len <= 8192 { BAKE_V2_F32X8_BATCH8 }
+                   else if raw_gfm.len <= l1_kib * 1024 { BAKE_V2_Q8_0 }
+                   else { BAKE_V2_INT4_TMAC };
+    return bake_v2(raw_gfm, name, mode, max_bytes);
+}

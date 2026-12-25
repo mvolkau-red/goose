@@ -586,7 +586,8 @@ pure fn dudect_welch_t(s0: const f64[:], s1: const f64[:], cap: f64) -> f64 {
 }
 
 fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) -> DudectResult {
-    let _ = pin_thread(0);
+    // Avoid IRQ-heavy core 0 (`53A-VERIF-SOUNDNESS`): prefer core 1 when available!
+    if !pin_thread(1) { let _ = pin_thread(0); }
     for _ in 0..warmup { F0(); F1(); }
     var s0: f64[>..] = [];
     var s1: f64[>..] = [];
@@ -649,7 +650,7 @@ fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) ->
 // Eliminates Intel/AMD DSB/JCC-alignment & taken-vs-fallthrough false positives caused by
 // inlining two separate closures `F0`/`F1` at different code addresses!
 fn dudect_t_stat_cls<F: fn(i64)>(n_trials: i64 = 4000, warmup: i64 = 400) -> DudectResult {
-    let _ = pin_thread(0);
+    if !pin_thread(1) { let _ = pin_thread(0); }
     for _ in 0..warmup { F(0); F(1); }
     var s0: f64[>..] = [];
     var s1: f64[>..] = [];

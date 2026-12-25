@@ -21,6 +21,9 @@ import gfork_mem;
 import sidecar;
 import tcp;
 
+// `53A-ZEDC-HARDEN` #5: version-pinned offline embedded agent guide (`gmem help --agent`)!
+#import_file "../../docs/agents.md" as EMBED_AGENTS_MD;
+
 // Portable store key derived from `.gfork/store.v1` `"store_id"` (identical across Win11/WSL2/Hetzner/worktrees!).
 fn derive_store_key(root_dir: const u8[:]) -> u8[32] {
     return gfork_mem::derive_portable_store_key(root_dir);
@@ -303,6 +306,72 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
     return 0;
 }
 
+// `53A-ZEDC-HARDEN` #5: `<5 ms` cached `WorkspaceIndex` typed signature+effect search (`gmem find --sig <q>`)!
+fn cmd_find_sig(root_dir: const u8[:], query: const u8[:], top_k: i64, as_json: bool, out_s: u8[>..]&) -> i64 {
+    out_s.clear();
+    var idx = gfork_mem::WorkspaceIndex { .. };
+    let _ = gfork_mem::index_sync(idx, root_dir, 4096);
+    var want_eff: u32 = 0;
+    var sym_q: const u8[:] = trim(query);
+    while true {
+        if starts_with(sym_q, "pure ") { want_eff |= gfork_mem::EFF_PURE; sym_q = trim(sym_q[5..]); continue; }
+        if starts_with(sym_q, "checkfree ") { want_eff |= gfork_mem::EFF_CHECKFREE; sym_q = trim(sym_q[10..]); continue; }
+        if starts_with(sym_q, "simd ") { want_eff |= gfork_mem::EFF_SIMD; sym_q = trim(sym_q[5..]); continue; }
+        break;
+    }
+    var hit_sids: i64[>..] = [];
+    for sid in 0..idx.sym_file.len {
+        if hit_sids.len >= top_k { break; }
+        let fid = idx.sym_file[sid];
+        if fid < 0 || fid >= idx.alive.len || idx.alive[fid] == 0 { continue; }
+        if want_eff != 0 && (idx.sym_effects[sid] & want_eff) != want_eff { continue; }
+        let sn = gfork_mem::index_sym_name(idx, sid);
+        if sym_q.len == 0 || find_bytes(sn, sym_q) >= 0 { hit_sids.push(sid); }
+    }
+    if as_json {
+        format(out_s, "{\"ok\":true,\"verb\":\"find\",\"mode\":\"sig\",\"query\":");
+        json::format_string(out_s, query);
+        out_s.append(",\"symbols\":[");
+        for k in 0..hit_sids.len {
+            if k > 0 { out_s.push(','); }
+            let sid = hit_sids[k];
+            let fid = idx.sym_file[sid] as i64;
+            out_s.append("{\"sym\":"); json::format_string(out_s, gfork_mem::index_sym_name(idx, sid));
+            out_s.append(",\"file\":"); json::format_string(out_s, gfork_mem::index_rel_path(idx, fid));
+            format(out_s, ",\"line\":", idx.sym_line[sid], ",\"effects\":", idx.sym_effects[sid], "}");
+        }
+        out_s.append("]}\n");
+    } else {
+        format(out_s, "gmem find --sig '", query, "': ", hit_sids.len, " symbol(s)\n");
+        for sid in hit_sids {
+            let fid = idx.sym_file[sid] as i64;
+            format(out_s, "  ", gfork_mem::index_rel_path(idx, fid), ":", idx.sym_line[sid],
+                   " ", gfork_mem::index_sym_name(idx, sid), " [eff=", idx.sym_effects[sid], "]\n");
+        }
+    }
+    return 0;
+}
+
+// `CP-210b`: `gmem wake --skeleton=<cone>` compact symbol+effect skeleton (`13x` token cut vs raw source!).
+fn append_cone_skeleton(root_dir: const u8[:], cone: const u8[:], out_s: u8[>..]&) {
+    if cone.len == 0 { return; }
+    var idx = gfork_mem::WorkspaceIndex { .. };
+    let _ = gfork_mem::index_sync(idx, root_dir, 2048);
+    format(out_s, "SKELETON [", cone, "]:\n");
+    var emitted: i64 = 0;
+    for sid in 0..idx.sym_file.len {
+        if emitted >= 64 { break; }
+        let fid = idx.sym_file[sid] as i64;
+        if fid < 0 || fid >= idx.alive.len || idx.alive[fid] == 0 { continue; }
+        let rel = gfork_mem::index_rel_path(idx, fid);
+        if find_bytes(rel, cone) < 0 { continue; }
+        format(out_s, "  ", rel, ":", idx.sym_line[sid], " ", gfork_mem::index_sym_name(idx, sid),
+               if (idx.sym_effects[sid] & gfork_mem::EFF_PURE) != 0 { " [pure]" } else { "" },
+               if (idx.sym_effects[sid] & gfork_mem::EFF_SIMD) != 0 { " [simd]" } else { "" }, "\n");
+        emitted += 1;
+    }
+}
+
 fn cmd_find(root_dir: const u8[:], query: const u8[:], top_k: i64, mode: const u8[:],
             tenant: u32, as_json: bool, out_s: u8[>..]&) -> i64 {
     out_s.clear();
@@ -469,17 +538,52 @@ fn cmd_link(root_dir: const u8[:], src_s: const u8[:], dst_s: const u8[:], kind_
     return 0;
 }
 
-fn cmd_nap(root_dir: const u8[:], kh: i64, kt: i64, as_json: bool, out_s: u8[>..]&) -> i64 {
+fn cmd_nap(root_dir: const u8[:], kh: i64, kt: i64, do_compress: bool, as_json: bool, out_s: u8[>..]&) -> i64 {
     var st = gfork_mem::MemStore { .. };
     if !load_store(root_dir, st) { return 1; }
     let pruned = gfork_mem::mem_nap_fast(st, kh, kt);
     if !save_store(root_dir, st) { return 1; }
+    // `CP-210b` `--compress`: `Sketch256` pairwise Hamming clone cluster scan -> bounded `CompressionTicket`s!
+    var c_a: i64[>..] = [];
+    var c_b: i64[>..] = [];
+    var c_d: i64[>..] = [];
+    var idx = gfork_mem::WorkspaceIndex { .. };
+    if do_compress {
+        let _ = gfork_mem::index_sync(idx, root_dir, 512);
+        let nf = min(idx.sizes.len, 256);
+        for i in 0..nf {
+            if idx.alive[i] == 0 || idx.sizes[i] < 128 { continue; }
+            for j in (i + 1)..nf {
+                if idx.alive[j] == 0 || idx.sizes[j] < 128 { continue; }
+                let dist = gfork_mem::sketch256_hamming(idx.sketches[i], idx.sketches[j]);
+                if dist <= 16 && c_a.len < 8 {
+                    c_a.push(i); c_b.push(j); c_d.push(dist);
+                }
+            }
+        }
+    }
     out_s.clear();
     if as_json {
         format(out_s, "{\"ok\":true,\"verb\":\"nap\",\"pruned\":", pruned,
-               ",\"fsst_trained\":", if st.fsst_trained { "true" } else { "false" }, "}\n");
+               ",\"fsst_trained\":", if st.fsst_trained { "true" } else { "false" },
+               ",\"compression_tickets\":[");
+        for k in 0..c_a.len {
+            if k > 0 { out_s.push(','); }
+            out_s.append("{\"a\":"); json::format_string(out_s, gfork_mem::index_rel_path(idx, c_a[k]));
+            out_s.append(",\"b\":"); json::format_string(out_s, gfork_mem::index_rel_path(idx, c_b[k]));
+            format(out_s, ",\"hamming\":", c_d[k], "}");
+        }
+        out_s.append("]}\n");
     } else {
-        format(out_s, "gmem nap: pruned=", pruned, " fsst_trained=", st.fsst_trained, "\n");
+        format(out_s, "gmem nap: pruned=", pruned, " fsst_trained=", st.fsst_trained,
+               if do_compress { " compression_tickets=" } else { "" });
+        if do_compress { format(out_s, c_a.len); }
+        out_s.push('\n');
+        for k in 0..c_a.len {
+            format(out_s, "  [COMPRESS-CANDIDATE hamming=", c_d[k], "] ",
+                   gfork_mem::index_rel_path(idx, c_a[k]), " <-> ",
+                   gfork_mem::index_rel_path(idx, c_b[k]), "\n");
+        }
     }
     return 0;
 }
@@ -690,6 +794,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
     var s_kill: u8[>..] = [];
     var s_weights: u8[>..] = [];
     var s_out_plan: u8[>..] = [];
+    var s_what_if: u8[>..] = [];
     var s_mutants: i64 = 0;
     var s_max_wip: i64 = -1;
     var s_max_vq: i64 = -1;
@@ -741,6 +846,8 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         else if starts_with(a, "--weights=") { s_weights.clear(); s_weights.append(a[10..]); }
         else if a == "--out" && i + 1 < av.len { s_out_plan.clear(); s_out_plan.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--out=") { s_out_plan.clear(); s_out_plan.append(a[6..]); }
+        else if starts_with(a, "--what-if-charter=") { s_what_if.clear(); s_what_if.append(a[18..]); }
+        else if a == "--what-if-charter" && i + 1 < av.len { s_what_if.clear(); s_what_if.append(av[i + 1]); i += 1; }
         else if a == "--mutants" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
             if !ok || v < 0 { eprint("gmem sdlc: invalid --mutants"); return 2; }
@@ -1151,12 +1258,19 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         eprint("gmem sdlc plan: expected render|check");
         return 2;
     }
+    if sub == "leaderboard" {
+        return gfork_mem::sdlc_leaderboard_report(root_dir, s_what_if[..], as_json, out_s);
+    }
+    if sub == "ask" {
+        return gfork_mem::sdlc_ask_cards(root_dir, 2, as_json, out_s);
+    }
     eprint("gmem sdlc: unknown subcommand: ", sub);
     return 2;
 }
 
 // Stdio MCP JSON-RPC 2.0 server (`gmem serve --mcp`) exposing the 9-verb ~340-tok tool schema (NO 10th verb!).
-const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack with optional role-sliced CHARTER\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and FSST train\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}},{\"name\":\"sdlc\",\"description\":\"Multiplexed SDLC ledger (status|add|claim|submit|verify|merge|charter|fold|plan)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}}]}";
+const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack with optional role-sliced CHARTER\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, sig, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node (defaults to draft tier)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and optional clone compression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compress\":{\"type\":\"boolean\"}}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}},{\"name\":\"sdlc\",\"description\":\"Multiplexed SDLC ledger (status|add|claim|submit|verify|merge|charter|fold|plan|leaderboard|ask)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"sub\"]}}]}";
+const MCP_PROMPTS_LIST: const u8[:] = "{\"prompts\":[{\"name\":\"gfork_workflow\",\"description\":\"Wake, inspect next contracted SDLC ticket, verify diffs, and merge cleanly\"},{\"name\":\"tla_review\",\"description\":\"98/2 deterministic goose tla review pre-push & MR verification workflow\"}]}";
 
 fn serve_mcp(root_dir: const u8[:]) -> i64 {
     var raw_line: u8[>..] = [];
@@ -1178,6 +1292,14 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
         var a_summary: u8[>..] = [];
         var a_sub: u8[>..] = [];
         var a_arg: u8[>..] = [];
+        var a_args_pool: u8[>..] = [];
+        var a_args_off: i64[>..] = [];
+        var a_args_len: i64[>..] = [];
+        var a_tier: u8[>..] = [];
+        a_tier.append("draft"); // `CP-211`: default MCP/agent notes to SessionDraft!
+        var a_mode: u8[>..] = [];
+        a_mode.append("all");
+        var a_compress = false;
         var a_kind: u8[>..] = [];
         a_kind.append("rel");
         var a_file: u8[>..] = [];
@@ -1212,6 +1334,18 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
                             else if ak == "summary" { sc.clear(); a_summary.clear(); a_summary.append(json::read_string(jr, sc)); }
                             else if ak == "sub" { sc.clear(); a_sub.clear(); a_sub.append(json::read_string(jr, sc)); }
                             else if ak == "arg" { sc.clear(); a_arg.clear(); a_arg.append(json::read_string(jr, sc)); }
+                            else if ak == "args" {
+                                json::each_element(jr) {
+                                    sc.clear();
+                                    let s = json::read_string(jr, sc);
+                                    a_args_off.push(a_args_pool.len);
+                                    a_args_len.push(s.len);
+                                    a_args_pool.append(s);
+                                };
+                            }
+                            else if ak == "tier" { sc.clear(); a_tier.clear(); a_tier.append(json::read_string(jr, sc)); }
+                            else if ak == "mode" { sc.clear(); a_mode.clear(); a_mode.append(json::read_string(jr, sc)); }
+                            else if ak == "compress" { a_compress = json::read_bool(jr); }
                             else if ak == "kind" { sc.clear(); a_kind.clear(); a_kind.append(json::read_string(jr, sc)); }
                             else if ak == "file" { sc.clear(); a_file.clear(); a_file.append(json::read_string(jr, sc)); }
                             else if ak == "role" { sc.clear(); a_role.clear(); a_role.append(json::read_string(jr, sc)); }
@@ -1236,14 +1370,31 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
         else { format(id_tok, id_num); }
         if method[..] == "initialize" {
             format(out_line, "{\"jsonrpc\":\"2.0\",\"id\":", id_tok[..],
-                   ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"gmem\",\"version\":\"0.3.0\"},\"capabilities\":{\"tools\":{}}}}\n");
+                   ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"gmem\",\"version\":\"0.4.0\"},",
+                   "\"instructions\":\"Call wake(role='implementor',next=true) first; use sdlc for zero-overwrite ledger updates; verify diffs via goose sdlc verify.\",",
+                   "\"capabilities\":{\"tools\":{},\"prompts\":{}}}}\n");
+        } else if method[..] == "prompts/list" {
+            format(out_line, "{\"jsonrpc\":\"2.0\",\"id\":", id_tok[..], ",\"result\":", MCP_PROMPTS_LIST, "}\n");
+        } else if method[..] == "prompts/get" {
+            let ptxt: const u8[:] = if tool_name[..] == "tla_review" {
+                "Run `goose tla review` first, inspect only irreducible Tier-C spec semantics, then finalize with `--finalize`."
+            } else {
+                "Run `gmem wake --role=implementor --next`, implement cleanly, verify with `goose sdlc verify`, and update `.gfork/sdlc.jsonl` via `gmem sdlc`."
+            };
+            format(out_line, "{\"jsonrpc\":\"2.0\",\"id\":", id_tok[..],
+                   ",\"result\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":");
+            json::format_string(out_line, ptxt);
+            out_line.append("}}]}}\n");
         } else if method[..] == "tools/list" {
             format(out_line, "{\"jsonrpc\":\"2.0\",\"id\":", id_tok[..], ",\"result\":", MCP_TOOLS_SCHEMA, "}\n");
         } else if method[..] == "tools/call" {
             var body: u8[>..] = [];
             var rc: i64 = 0;
             if tool_name[..] == "wake" { rc = cmd_wake(root_dir, a_query[..], a_bud, 1, a_role[..], a_next, true, body); }
-            else if tool_name[..] == "find" { rc = cmd_find(root_dir, a_query[..], a_top, "all", 1, true, body); }
+            else if tool_name[..] == "find" {
+                if a_mode[..] == "sig" { rc = cmd_find_sig(root_dir, a_query[..], a_top, true, body); }
+                else { rc = cmd_find(root_dir, a_query[..], a_top, a_mode[..], 1, true, body); }
+            }
             else if tool_name[..] == "zoom" {
                 if a_lvl < 0 || a_lvl > 3 { rc = 2; body.append("{\"ok\":false,\"error\":\"invalid level 0..3\"}"); }
                 else {
@@ -1251,18 +1402,22 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
                     rc = cmd_zoom(root_dir, ids[..], a_lvl as! u8, 1, true, body);
                 }
             } else if tool_name[..] == "note" {
-                rc = cmd_note(root_dir, a_title[..], a_summary[..], "", "user", a_ess, a_file[..], 1, true, body);
+                rc = cmd_note(root_dir, a_title[..], a_summary[..], "", a_tier[..], a_ess, a_file[..], 1, true, body);
             } else if tool_name[..] == "link" {
                 var ss: u8[>..] = []; format(ss, a_src);
                 var ds: u8[>..] = []; format(ds, a_dst);
                 rc = cmd_link(root_dir, ss[..], ds[..], a_kind[..], true, body);
-            } else if tool_name[..] == "nap" { rc = cmd_nap(root_dir, 2, 2, true, body); }
+            } else if tool_name[..] == "nap" { rc = cmd_nap(root_dir, 2, 2, a_compress, true, body); }
             else if tool_name[..] == "sync" { rc = cmd_sync(root_dir, a_sub[..], a_arg[..], true, body); }
             else if tool_name[..] == "verify" { rc = cmd_verify(root_dir, a_file[..], true, body); }
             else if tool_name[..] == "sdlc" {
                 var sav: (const u8[:])[>..] = [];
                 if a_sub.len > 0 { sav.push(a_sub[..]); }
                 if a_arg.len > 0 { sav.push(a_arg[..]); }
+                for ak_i in 0..a_args_off.len {
+                    let s0 = a_args_off[ak_i];
+                    sav.push(a_args_pool[s0..s0 + a_args_len[ak_i]]);
+                }
                 rc = cmd_sdlc(root_dir, sav[..], true, body);
             }
             else { rc = 1; body.append("{\"ok\":false,\"error\":\"unknown tool\"}"); }
@@ -1337,7 +1492,8 @@ fn serve_uds(root_dir: const u8[:], sock_path: const u8[:], max_reqs: i64) -> i6
             if req.op == gfork_sidecar::OP_SNAP_INFO {
                 format(out_b, "PONG nodes=", st.spans.len);
             } else if req.op == gfork_sidecar::OP_PUT {
-                let nid, ok_p = gfork_mem::mem_put_node(st, 1, gfork_mem::TrustTier.UserAuthored,
+                // `CP-211`: UDS `OP_PUT` defaults to `SessionDraft` (never auto-elevating to `UserAuthored`!).
+                let nid, ok_p = gfork_mem::mem_put_node(st, 1, gfork_mem::TrustTier.SessionDraft,
                                                         0, key, val, val, 0, 0, now_ms_u64(), false);
                 if ok_p && save_store(root_dir, st) { format(out_b, nid); }
                 else { status = gfork_sidecar::ST_ERR; }
@@ -1399,6 +1555,14 @@ fn main() {
         return;
     }
     let verb = av[1];
+    if verb == "help" {
+        if av.len >= 3 && av[2] == "--agent" {
+            write_stdout(EMBED_AGENTS_MD);
+            return;
+        }
+        print("Use `gmem --help` or `gmem help --agent` for the offline agent reference.");
+        return;
+    }
     var root_dir: u8[>..] = [];
     root_dir.append(".");
     if verb == "sdlc" {
@@ -1412,10 +1576,13 @@ fn main() {
     }
     var query: u8[>..] = [];
     var role_s: u8[>..] = [];
+    var skeleton_cone: u8[>..] = [];
     var want_next = false;
+    var do_compress = false;
+    var find_sig = false;
     var raw_in: u8[>..] = [];
     var tier_s: u8[>..] = [];
-    tier_s.append("user");
+    tier_s.append("draft"); // `CP-211`: default `gmem note` to SessionDraft!
     var mode: u8[>..] = [];
     mode.append("all");
     var kind_s: u8[>..] = [];
@@ -1441,7 +1608,11 @@ fn main() {
         if a == "--json" || a == "--format=json" { as_json = true; }
         else if a == "--format=text" { as_json = false; }
         else if a == "--essential" { essential = true; }
+        else if a == "--compress" { do_compress = true; }
+        else if a == "--sig" { find_sig = true; }
         else if a == "--next" { want_next = true; }
+        else if a == "--skeleton" && i + 1 < av.len { skeleton_cone.clear(); skeleton_cone.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--skeleton=") { skeleton_cone.clear(); skeleton_cone.append(a[11..]); }
         else if a == "--role" && i + 1 < av.len { role_s.clear(); role_s.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--role=") { role_s.clear(); role_s.append(a[7..]); }
         else if a == "--mcp" { serve_mcp_flag = true; }
@@ -1513,10 +1684,33 @@ fn main() {
     } else if verb == "wake" {
         let q: const u8[:] = if query.len > 0 { query[..] } else if pos_args.len > 0 { pos_args[0] } else { "" };
         rc = cmd_wake(root_dir[..], q, budget_tok, tenant as! u32, role_s[..], want_next, as_json, out_s);
+        if rc == 0 && skeleton_cone.len > 0 {
+            if !as_json {
+                append_cone_skeleton(root_dir[..], skeleton_cone[..], out_s);
+            } else {
+                var sk_txt: u8[>..] = [];
+                append_cone_skeleton(root_dir[..], skeleton_cone[..], sk_txt);
+                // Splice `"skeleton":...` right before final `}` of wake JSON!
+                var end_cb = out_s.len - 1;
+                while end_cb >= 0 && (out_s[end_cb] == '\n' || out_s[end_cb] == '\r' || out_s[end_cb] == ' ') { end_cb -= 1; }
+                if end_cb > 0 && out_s[end_cb] == '}' {
+                    var merged: u8[>..] = [];
+                    merged.append(out_s[..end_cb]);
+                    merged.append(",\"skeleton\":");
+                    json::format_string(merged, sk_txt[..]);
+                    merged.append(out_s[end_cb..]);
+                    out_s.clear(); out_s.append(merged[..]);
+                }
+            }
+        }
         if out_s.len > 0 { write_stdout(out_s[..]); }
     } else if verb == "find" {
         let q: const u8[:] = if pos_args.len > 0 { pos_args[0] } else { query[..] };
-        rc = cmd_find(root_dir[..], q, top_k, mode[..], tenant as! u32, as_json, out_s);
+        if find_sig || mode[..] == "sig" {
+            rc = cmd_find_sig(root_dir[..], q, top_k, as_json, out_s);
+        } else {
+            rc = cmd_find(root_dir[..], q, top_k, mode[..], tenant as! u32, as_json, out_s);
+        }
         if out_s.len > 0 { write_stdout(out_s[..]); }
     } else if verb == "zoom" {
         let id_s: const u8[:] = if pos_args.len > 0 { pos_args[0] } else { "0" };
@@ -1532,7 +1726,7 @@ fn main() {
         rc = cmd_link(root_dir[..], pos_args[0], pos_args[1], kind_s[..], as_json, out_s);
         if out_s.len > 0 { write_stdout(out_s[..]); }
     } else if verb == "nap" {
-        rc = cmd_nap(root_dir[..], kh, kt, as_json, out_s);
+        rc = cmd_nap(root_dir[..], kh, kt, do_compress, as_json, out_s);
         if out_s.len > 0 { write_stdout(out_s[..]); }
     } else if verb == "sync" {
         let sub: const u8[:] = if pos_args.len > 0 { pos_args[0] } else { "conflicts" };

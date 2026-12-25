@@ -17,6 +17,10 @@ import specs.linear_flow_spec;
 import specs.lifetime_cycle_spec;
 import specs.bce_domain_spec;
 import specs.comptime_ratchet_spec;
+import specs.gfork_2pc_spec;
+import specs.gfork_core_spec;
+import specs.gfork_vsr_spec;
+import specs.merkle_log_spec;
 
 fn check_spec_ok(t: test::Suite&, tlc: const u8[:], label: const u8[:], spec_p: const u8[:], cfg_p: const u8[:]) {
     var opts = gfork_tla::CheckOpts { exact: false };
@@ -35,25 +39,27 @@ fn main() {
 
     var t = test::begin();
 
-    // Stage 50A-1 (`CP-181`): Auto-discover ALL `docs/design/*.tla` specs (12/12 incl. `oidc_bff_flow` & `addressed_queues_mpsc`!).
+    // Stage 50A-1 (`CP-181`) + `53A-VERIF-SOUNDNESS`: Auto-discover & deterministically sort ALL `docs/design/*.tla` specs!
     var listing: u8[>..] = [];
     let _ = list_dir("docs/design", listing);
-    var discovered_tla: i64 = 0;
+    var tla_names: (const u8[:])[>..] = [];
     each_split(listing[..], '\n') { nm_raw =>
         let nm = trim(nm_raw);
-        if gfork_tla::ends_with(nm, ".tla") {
-            discovered_tla += 1;
-            let stem = nm[..nm.len - 4];
-            let sp = str("docs/design/", nm);
-            let cp = str("docs/design/", stem, ".cfg");
-            if stem != "addressed_queues" {
-                test::check(t, str(nm, " has paired .cfg"), file_exists(cp), str("missing ", cp));
-                if file_exists(cp) {
-                    check_spec_ok(t, tlc, str(nm, " verified (0 errors)"), sp, cp);
-                }
+        if gfork_tla::ends_with(nm, ".tla") { tla_names.push(nm); }
+    };
+    sort(tla_names[..]) { a, b => compare(a, b) < 0 };
+    let discovered_tla = tla_names.len;
+    for nm in tla_names {
+        let stem = nm[..nm.len - 4];
+        let sp = str("docs/design/", nm);
+        let cp = str("docs/design/", stem, ".cfg");
+        if stem != "addressed_queues" {
+            test::check(t, str(nm, " has paired .cfg"), file_exists(cp), str("missing ", cp));
+            if file_exists(cp) {
+                check_spec_ok(t, tlc, str(nm, " verified (0 errors)"), sp, cp);
             }
         }
-    };
+    }
     test::check(t, str("auto-discovered >= 12 docs/design/*.tla specs (found ", discovered_tla, ")"),
                 discovered_tla >= 12, str("found=", discovered_tla));
 
@@ -128,9 +134,34 @@ fn main() {
                 r_rat.ok && r_rat.states > 10,
                 str("ok=", r_rat.ok, " kind=", r_rat.failed_kind, " name=", r_rat.failed_name, " ", r_rat.detail));
 
+    // `53A-VERIF-SOUNDNESS`: Wire the 4 previously-orphan `stdlib/specs/*.goose` models (`8/8` in CI!)
+    var r_2pc = spec::VerifyReport {};
+    gfork_2pc_spec::verify_2pc_spec(r_2pc);
+    test::check(t, str("@spec gfork_2pc (", r_2pc.states, " states, ", r_2pc.transitions, " trans)"),
+                r_2pc.ok && r_2pc.states > 10,
+                str("ok=", r_2pc.ok, " kind=", r_2pc.failed_kind, " name=", r_2pc.failed_name, " ", r_2pc.detail));
+
+    var r_core = spec::VerifyReport {};
+    gfork_core_spec::verify_push_credit_dbr_spec(r_core);
+    test::check(t, str("@spec gfork_core (", r_core.states, " states, ", r_core.transitions, " trans)"),
+                r_core.ok && r_core.states > 5,
+                str("ok=", r_core.ok, " kind=", r_core.failed_kind, " name=", r_core.failed_name, " ", r_core.detail));
+
+    var r_vsr = spec::VerifyReport {};
+    gfork_vsr_spec::verify_vsr_spec(r_vsr);
+    test::check(t, str("@spec gfork_vsr (", r_vsr.states, " states, ", r_vsr.transitions, " trans)"),
+                r_vsr.ok && r_vsr.states > 10,
+                str("ok=", r_vsr.ok, " kind=", r_vsr.failed_kind, " name=", r_vsr.failed_name, " ", r_vsr.detail));
+
+    var r_merkle = spec::VerifyReport {};
+    merkle_log_spec::verify_merkle_spec(r_merkle);
+    test::check(t, str("@spec merkle_log (", r_merkle.states, " states, ", r_merkle.transitions, " trans)"),
+                r_merkle.ok && r_merkle.states > 10,
+                str("ok=", r_merkle.ok, " kind=", r_merkle.failed_kind, " name=", r_merkle.failed_name, " ", r_merkle.detail));
+
     let spec_ms = (clock_ns() - t_spec0) / 1000000;
-    test::check(t, str("4 compiler @spec models verified (", spec_ms, "ms; target <500ms)"),
-                spec_ms < 5000, str("elapsed=", spec_ms, "ms"));
+    test::check(t, str("8 compiler/stdlib @spec models verified (", spec_ms, "ms)"),
+                spec_ms < 10000, str("elapsed=", spec_ms, "ms"));
 
     let rc = test::finish(t, "tla_ci");
     if rc != 0 { exit(rc); }

@@ -868,7 +868,8 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
         f.file = rel_file(fi); f.fileidx = fi; f.line = line; f.col = col; f.end_line = end_line;
         f.fn = fn; f.sym = sym; f.msg = std::move(msg); f.suggestion = std::move(suggestion);
         f.edit_kind = edit_kind; f.impact = impact; f.safe_edit = false;
-        f.fix_id = MakeFixId(f.rule, f.file, f.line, f.col, salt);
+        f.safety = (string_view(tier) == "proven_lossless") ? RepairSafety::Lossless : RepairSafety::Advisory;
+        f.fix_id = MakeFixId(f.rule, f.file, f.fn, f.sym, salt);
         all.push_back(std::move(f));
     };
 

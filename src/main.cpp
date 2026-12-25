@@ -197,7 +197,14 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     // CP-162 (GI-14): canonicalize entry-file rootdir via weakly_canonical so relative CLI paths
     // (`examples/foo/main.goose`) match transitive `import pkg from "..."` roots identically.
     auto rootdir = sources ? DirOf(rootpath) : PackageDir(DirOf(rootpath));
-    ast.packages.push_back(Package { PathStem(rootpath), rootdir, false });
+    bool is_root_stdlib = false;
+    for (auto &sd : stdlibdirs) {
+        if (!sd.empty() && (rootdir == sd || (!sources && PackageDir(sd) == rootdir))) {
+            is_root_stdlib = true;
+            break;
+        }
+    }
+    ast.packages.push_back(Package { PathStem(rootpath), rootdir, is_root_stdlib });
     LoadSidecar(ast.packages[0], true, ast.target.os);
 
     auto stdlibpkg = [&](const string &dir) {
@@ -2218,18 +2225,33 @@ static bool ResolveDefaultEntry(const char *verb_name, string &out) {
     return false;
 }
 
-static bool PrebuiltToolIsFresh(const string &bin, const vector<string> &src_dirs) {
+static bool PrebuiltToolIsFresh(const string &bin, const vector<string> &src_dirs,
+                                const string &compiler_exe = "") {
     if (!FileExists(bin)) return false;
     std::error_code ec;
     auto bin_mt = filesystem::last_write_time(filesystem::path(bin), ec);
     if (ec) return false;
+    if (!compiler_exe.empty() && FileExists(compiler_exe)) {
+        std::error_code e0;
+        auto exe_mt = filesystem::last_write_time(filesystem::path(compiler_exe), e0);
+        if (!e0 && exe_mt > bin_mt) return false;
+    }
     for (auto &dir : src_dirs) {
         if (dir.empty()) continue;
         std::error_code de;
-        for (auto &ent : filesystem::directory_iterator(filesystem::path(dir), de)) {
+        if (filesystem::is_regular_file(filesystem::path(dir), de) && !de) {
+            auto smt = filesystem::last_write_time(filesystem::path(dir), de);
+            if (!de && smt > bin_mt) return false;
+            continue;
+        }
+        de.clear();
+        for (auto &ent : filesystem::recursive_directory_iterator(
+                 filesystem::path(dir), filesystem::directory_options::skip_permission_denied, de)) {
             if (de) break;
             std::error_code e2;
-            if (!ent.is_regular_file(e2) || e2 || ent.path().extension() != ".goose") continue;
+            if (!ent.is_regular_file(e2) || e2) continue;
+            auto ext = ent.path().extension();
+            if (ext != ".goose" && ext != ".md") continue;
             auto smt = ent.last_write_time(e2);
             if (!e2 && smt > bin_mt) return false;
         }
@@ -2361,6 +2383,35 @@ static int RunGooseTool(const string &exe, const string &tool_rel, const char *v
         }
         fprintf(stderr, "goose %s: %s not found\n", verb_name, tool_rel.c_str());
         return 2;
+    }
+    // `53A-VERIF-FLOW-PERF`: fast-path fresh prebuilt binary strictly anchored to `exedir` (NEVER CWD!).
+    if (!exedir.empty()) {
+        const char *pb_ext =
+#ifdef _WIN32
+            ".exe";
+#else
+            "";
+#endif
+        string pb_rel = cat(".gfork/local/bin/", verb_name, pb_ext);
+        for (const char *up : { "../", "../../" }) {
+            string root = cat(exedir, up);
+            string pb = cat(root, pb_rel);
+            if (!FileExists(pb)) continue;
+            vector<string> fresh_dirs;
+            auto tdir = DirOf(cli);
+            if (!tdir.empty() && DirExists(tdir)) fresh_dirs.push_back(tdir);
+            for (const char *sub : { "stdlib", "packages", ".agents/skills" }) {
+                string sd = cat(root, sub);
+                if (DirExists(sd)) fresh_dirs.push_back(sd);
+            }
+            string agents_doc = cat(root, "docs/agents.md");
+            if (FileExists(agents_doc)) fresh_dirs.push_back(agents_doc);
+            if (PrebuiltToolIsFresh(pb, fresh_dirs, exe)) {
+                vector<string> pcmd = { pb };
+                for (int i = firstarg; i < argc; i++) pcmd.push_back(argv[i]);
+                return RunPassthrough(pcmd);
+            }
+        }
     }
     vector<string> cmd = { exe, "run", "--cache", cli, "--" };
     for (int i = firstarg; i < argc; i++) cmd.push_back(argv[i]);

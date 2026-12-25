@@ -4404,7 +4404,7 @@ inline fn rg_mmr_root(m: const blake3::CompactMmr&) -> u8[32] { return blake3::m
 pure fn col_type_tag(ct: ColType) -> u64 {
     return match ct {
         .I32 => 0, .I64 => 1, .U32 => 2, .U64 => 3, .F32 => 4,
-        .F64 => 5, .Bool => 6, .Str => 7, .Dec128 => 8,
+        .F64 => 5, .Bool => 6, .Str => 7, .Dec128 => 8, .Jsonb => 9,
     };
 }
 
@@ -4412,6 +4412,7 @@ pure fn codec_tag(c: Codec) -> u64 {
     return match c {
         .Plain => 0, .ForBitpack => 1, .Rle => 2, .Dict => 3,
         .RawVarlen => 4, .Zstd => 5, .Fsst => 6, .Alp => 7,
+        .Dod64 => 8, .Alprd => 9, .FastLanesBool => 10, .FastLanesDict => 11,
     };
 }
 
@@ -4830,7 +4831,7 @@ fn filter_dict_fastlanes_gt_sum(tbl: const Table&, cm: const ChunkMeta&, thresh:
             if v > thresh {
                 let start = out_vals.len;
                 out_vals.resize(start + cm.len, v);
-                return (cm.len as! u64) * (v as u64), cm.len;
+                return (cm.len as! u64) * v, cm.len;
             }
             return 0, 0;
         }

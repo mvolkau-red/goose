@@ -192,6 +192,35 @@ fn check_sympathy(max_hot_bytes: i64 = 64, fail_on_warn: bool = false) {
                 eprint("warning: ", sfile, ":", sts[si].line, ": ", msg[..]);
             }
         }
+        // `CP-210b` Comptime Inverse Metal Oracle R1: hard-fail 64B cache-line split-load on `#hot` structs!
+        if is_hot && fail_on_warn {
+            for fl in flayouts {
+                if decl_str(pool[..], fl.owner) != own { continue; }
+                if fl.size > 1 && fl.size <= 64 && ((fl.byte_offset % 64) + fl.size > 64) {
+                    check_error(sfile, sts[si].line,
+                                str("METAL-TOMB R1: #hot field `", own, ".", decl_str(pool[..], fl.name),
+                                    "` crosses 64B cache-line boundary (off=", fl.byte_offset, " size=", fl.size, ")"));
+                }
+            }
+        }
+    }
+}
+
+// `CP-210b` Comptime Inverse Metal Oracle: hard-fails `!allow_pext` (`METAL-TOMB`) when any function calls `pext_u64`!
+fn check_metal_tombstones(allow_pext: bool = false) {
+    if allow_pext { return; }
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let edges = decl_call_edges();
+    for e in edges {
+        if e.callee < 0 || e.callee >= fns.len { continue; }
+        let cn = decl_str(pool[..], fns[e.callee].name);
+        if ct_short_name(cn) == "pext_u64" {
+            let cf = if e.caller >= 0 && e.caller < locs.len { decl_str(pool[..], locs[e.caller].file) } else { "<metal>" };
+            if find_bytes(cf, "stdlib/") >= 0 || find_bytes(cf, "stdlib\\") >= 0 { continue; }
+            check_error(cf, e.line, "METAL-TOMB: pext_u64 forbidden when HOST_ALLOW_PEXT == false (Zen 1/2 106.7-cyc cliff; use COMPACT_LUT_8)");
+        }
     }
 }
 

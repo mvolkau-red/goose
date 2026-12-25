@@ -16,6 +16,7 @@ import blake3;
 import json;
 import sim;
 import time;
+import cas;
 
 const FUZZER_PATH: const u8[:] = "test/compiler_laws_fuzz.goose";
 const WATCHDOG_PATH: const u8[:] = "tools/regression_watchdog.goose";
@@ -418,6 +419,7 @@ fn main() {
     var audit_hygiene = false;
     var fail_on_orphan = false;
     var batch_mode = false;
+    var as_json = false;
     var repo_root: u8[>..] = [];
 
     var i: i64 = 1;
@@ -456,8 +458,14 @@ fn main() {
             out_dir.clear();
             out_dir.append(av[i + 1]);
             i += 2;
-        } else if av[i] == "--selftest" {
+        } else if av[i] == "--selftest" || av[i] == "--self-test" {
             selftest = true;
+            i += 1;
+        } else if av[i] == "--format=json" || av[i] == "--json" {
+            as_json = true;
+            i += 1;
+        } else if av[i] == "--format=text" {
+            as_json = false;
             i += 1;
         } else if av[i] == "--asm-gate" && i + 2 < av.len {
             asm_file.clear(); asm_file.append(av[i + 1]);
@@ -531,7 +539,7 @@ fn main() {
     }
     if audit_hygiene {
         let rr: const u8[:] = if repo_root.len > 0 { repo_root[..] } else { "." };
-        exit(run_audit_hygiene(rr, fail_on_orphan));
+        exit(run_audit_hygiene(rr, fail_on_orphan, as_json));
     }
     if check_ledger_path.len > 0 {
         exit(check_ledger_file(check_ledger_path[..]));
@@ -694,13 +702,16 @@ pure fn has_bounded_filename(hay: const u8[:], name: const u8[:]) -> bool {
     return false;
 }
 
-fn run_audit_hygiene(root: const u8[:], fail_on_orphan: bool) -> i64 {
+fn run_audit_hygiene(root: const u8[:], fail_on_orphan: bool, as_json: bool = false) -> i64 {
     var ci_blob: u8[>..] = [];
     var ptmp: u8[>..] = [];
     fs::join(ptmp, root, ".github/workflows/ci.yml");
     append_file_if_exists(ptmp[..], ci_blob);
     ptmp.clear(); fs::join(ptmp, root, "test/tla_ci.goose");
-    append_file_if_exists(ptmp[..], ci_blob);
+    var tla_ci_src: u8[>..] = [];
+    let _ = read_file(ptmp[..], tla_ci_src);
+    let tla_ci_autodiscovers = find_bytes(tla_ci_src[..], "list_dir(\"docs/design\"") >= 0;
+    if tla_ci_src.len > 0 { ci_blob.append(tla_ci_src[..]); ci_blob.push('\n'); }
 
     // Also include test/*.goose filenames & content references to `.tla` specs.
     var test_dir: u8[>..] = [];
@@ -725,6 +736,7 @@ fn run_audit_hygiene(root: const u8[:], fail_on_orphan: bool) -> i64 {
     }
 
     // 1. Audit unwired `.tla` specs across `docs/design` & `stdlib/specs`.
+    // `53A-VERIF-SOUNDNESS`: Respect `test/tla_ci.goose` dynamic `docs/design/*.tla` discovery when paired `.cfg` exists!
     let tla_dirs: (const u8[:])[2] = ["docs/design", "stdlib/specs"];
     var unwired_tla: i64 = 0;
     var total_tla: i64 = 0;
@@ -740,9 +752,15 @@ fn run_audit_hygiene(root: const u8[:], fail_on_orphan: bool) -> i64 {
             q = if nl >= 0 { q + nl + 1 } else { tlas.len };
             if nm.len < 5 { continue; }
             total_tla += 1;
-            if !has_bounded_filename(tla_refs[..], nm) {
+            var auto_wired = false;
+            if td_rel == "docs/design" && tla_ci_autodiscovers {
+                var cfg_p: u8[>..] = [];
+                fs::join(cfg_p, td_full[..], str(nm[..nm.len - 4], ".cfg")[..]);
+                auto_wired = file_exists(cfg_p[..]);
+            }
+            if !auto_wired && !has_bounded_filename(tla_refs[..], nm) {
                 unwired_tla += 1;
-                print("UNWIRED_TLA ", td_rel, "/", nm);
+                if !as_json { print("UNWIRED_TLA ", td_rel, "/", nm); }
             }
         }
     }
@@ -759,15 +777,25 @@ fn run_audit_hygiene(root: const u8[:], fail_on_orphan: bool) -> i64 {
             total_phase_tests += 1;
             if !has_bounded_filename(ci_blob[..], nm) {
                 orphan_tests += 1;
-                print("ORPHAN_PHASE_TEST test/", nm);
+                if !as_json { print("ORPHAN_PHASE_TEST test/", nm); }
             }
         }
     }
 
-    print("watchdog --audit-hygiene: total_tla=", total_tla, " unwired_tla=", unwired_tla,
-          " total_phase_tests=", total_phase_tests, " orphan_phase_tests=", orphan_tests);
-    if fail_on_orphan && (unwired_tla > 0 || orphan_tests > 0) {
-        return 1;
+    let ok_hyg = !fail_on_orphan || (unwired_tla == 0 && orphan_tests == 0);
+    var pay: u8[>..] = [];
+    format(pay, "{\"schema\":\"gfork.watchdog.hygiene.v1\",\"ok\":", if ok_hyg { "true" } else { "false" },
+           ",\"total_tla\":", total_tla, ",\"unwired_tla\":", unwired_tla,
+           ",\"total_phase_tests\":", total_phase_tests, ",\"orphan_phase_tests\":", orphan_tests, "}");
+    var rkey: u8[>..] = [];
+    cas::key_hex("watchdog_hygiene1", pay[..], rkey);
+    let _ = cas::put_receipt(rkey[..], "regression_watchdog", ok_hyg, pay[..]);
+    if as_json {
+        print(pay[..]);
+    } else {
+        print("watchdog --audit-hygiene: total_tla=", total_tla, " unwired_tla=", unwired_tla,
+              " total_phase_tests=", total_phase_tests, " orphan_phase_tests=", orphan_tests);
     }
+    if !ok_hyg { return 1; }
     return 0;
 }

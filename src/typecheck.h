@@ -122,6 +122,7 @@ struct TypeCheck {
     bool library = false;   // Built for a C host (--header): fn main() is optional.
     bool nomain = false;    // Checking only: a file without fn main() is checked on its own.
     bool skip_unreached = false; // Internal #run/comptime sub-compiles skip unused stdlib checks.
+    bool in_unreached = false;   // Standalone CheckUnreached pass (synthetic params lack static provenance).
 
     // (Val, the checked value of an expression, lives in ast.h: node Check
     // overrides return it.)
@@ -4026,7 +4027,8 @@ struct TypeCheck {
                 bool checked = false;
                 for (auto sp : sf->specs) if (!sp->layoutcheck) { checked = true; break; }
                 if (checked) continue;
-                if (ast.StdlibFile(sf->line.fileidx) || ast.FetchedOrBuiltinFile(sf->line.fileidx)) continue;
+                if ((sf->line.fileidx != 0 && ast.StdlibFile(sf->line.fileidx)) ||
+                    ast.FetchedOrBuiltinFile(sf->line.fileidx)) continue;
                 CheckRoot([&] { CheckUnreached(sf); });
             }
         }
@@ -4402,6 +4404,7 @@ struct TypeCheck {
         auto spec = ast.NewFnSpec();
         spec->sf = sf;
         for (auto &p : sf->params) spec->argtypes.push_back(Subst(p.type));
+        FlagScope ur(in_unreached, true);
         CheckStandalone(spec);
     }
 

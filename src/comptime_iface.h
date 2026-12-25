@@ -78,6 +78,12 @@ struct UnslopConfig {
     string level = "proven";   // "proven", "advisory", "structural", "deep"
 };
 
+enum class RepairSafety : uint8_t {
+    Lossless = 0,
+    BehaviorPreserving = 1,
+    Advisory = 2,
+};
+
 struct UnslopFinding {
     string fix_id;
     string rule;
@@ -96,6 +102,7 @@ struct UnslopFinding {
     string edit_kind;
     int impact = 1;
     bool safe_edit = true;
+    RepairSafety safety = RepairSafety::Lossless;
 };
 
 struct UnslopReport {

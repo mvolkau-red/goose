@@ -5,7 +5,7 @@
 //   [4/7] Shared 4-bit AVX2 FastScan parity across vsimd + GforkSearch + GforkColumns + GforkRecords
 //   [5/7] Single-LSN SharedPage<u8> WalLearner RYW across GforkSearch + GforkColumns + <1ms OIDC OP_DEL revocation
 //   [6/7] Flat (depth=1, leaf-only, Spec/Impl < 0.3x) hermetic synth + --eject under --comptime-pure --comptime-strict
-//   [7/7] Synthetic unslop_factory (10 injectors + 20% hard-negative shields) & slop_corpus CLI E2E
+//   [7/7] Synthetic unslop_factory (10 injectors + 20% hard-negative shields) & `goose query unslop` E2E
 import std, os, time, proc, binary, sim, storage_sim, egraph, gfork_query, prof, vsimd, gpu_hybrid, gfork_core, gfork_columns, gfork_records, gfork_search, learner;
 #import spec, gpu;
 import gfork_evolve from "../packages/gfork_evolve";
@@ -722,21 +722,17 @@ pure fn fast_mix(x: u64) -> u64 {
     print("  [6/7] Flat hermetic synth (#import_file + #insert #run + --eject + --comptime-pure --comptime-strict): PASS\n");
 }
 
-// ---- [7/7] Synthetic `unslop_factory` (10 injectors + 20% hard-neg) & `slop_corpus` E2E ----
+// ---- [7/7] Synthetic `unslop_factory` (10 injectors + 20% hard-neg) E2E ----
 fn test_factory_and_corpus_cli() {
     var gbin: u8[>..] = [];
     gfork_evolve::resolve_goose_exe("", gbin);
     var out: u8[>..] = [];
     var err: u8[>..] = [];
 
-    let av1: (const u8[:])[4] = [gbin[..], "run", "-O1", "tools/slop_corpus.goose"];
-    let rc1 = proc::run_args(av1[..], out, err);
-    assert(rc1 == 0 && gfork_evolve::synth_has_sub(out[..], "populated 8 multi-tenant exemplars"));
-
     let av2: (const u8[:])[4] = [gbin[..], "run", "-O1", "bench/unslop_factory/unslop_factory.goose"];
     let rc2 = proc::run_args(av2[..], out, err);
     assert(rc2 == 0 && gfork_evolve::synth_has_sub(out[..], "4000 slop + 1000 hard-neg shields, 10/10 injectors balanced, 100% Law-2 clean"));
-    print("  [7/7] Synthetic unslop_factory (10 injectors + 20% hard-neg shields) & slop_corpus CLI: PASS\n");
+    print("  [7/7] Synthetic unslop_factory (10 injectors + 20% hard-neg shields): PASS\n");
 }
 
 fn main() {

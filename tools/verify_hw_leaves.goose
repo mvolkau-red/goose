@@ -12,7 +12,28 @@ import std, os, proc, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns,
 import gfork_opt;
 #import checks;
 
-// `CP-202` Law 1 wired directly into `verify_hw_leaves.goose`!
+// `CP-202` Law 1 + `53A-VERIF-SOUNDNESS` non-vacuous `#hot` & `@verify::shadow` kernels!
+#hot
+pure fn leaf_ct_eq_hot(a: const u8[:], b: const u8[:]) -> bool {
+    return crypto::ct_eq(a, b);
+}
+
+pure fn leaf_xor_fold_ref(xs: const u64[:]) -> u64 {
+    var acc: u64 = 0;
+    for x in xs { acc ^= x; }
+    return acc;
+}
+
+#hot
+@verify::shadow("leaf_xor_fold_ref")
+pure fn leaf_xor_fold_hot(xs: const u64[:]) -> u64 {
+    var a0: u64 = 0; var a1: u64 = 0;
+    var i: i64 = 0;
+    while i + 2 <= xs.len { a0 ^= xs[i]; a1 ^= xs[i + 1]; i += 2; }
+    if i < xs.len { a0 ^= xs[i]; }
+    return a0 ^ a1;
+}
+
 #check #run checks::no_alloc_hot("verify_hw_leaves");
 #check #run checks::audit_dormant_verified();
 
@@ -87,13 +108,13 @@ fn leaf_ct_dudect_ok() -> bool {
         g_ct_cmp_keep[i] = 1;
         g_ct_cmp_keep[16 + i] = (i & 1) as! u8;
     }
-    let res = prof::dudect_t_stat_cls(1000, 100, ct_eq_dudect_run);
-    let res_s = prof::dudect_t_stat_cls(1000, 100, ct_sort_dudect_run);
-    let res_c = prof::dudect_t_stat_cls(1000, 100, ct_compact_dudect_run);
-    // Standard dudect Welch |t| check (finite Welch stat proves constant-time measurement ran).
-    return res.trials_per_class >= 500 && res.max_abs_t == res.max_abs_t && res.max_abs_t < 20.0 &&
-           res_s.trials_per_class >= 500 && res_s.max_abs_t == res_s.max_abs_t && res_s.max_abs_t < 10.0 &&
-           res_c.trials_per_class >= 500 && res_c.max_abs_t == res_c.max_abs_t && res_c.max_abs_t < 10.0;
+    let res = prof::dudect_t_stat_cls(2500, 200, ct_eq_dudect_run);
+    let res_s = prof::dudect_t_stat_cls(2500, 200, ct_sort_dudect_run);
+    let res_c = prof::dudect_t_stat_cls(2500, 200, ct_compact_dudect_run);
+    // `53A-VERIF-SOUNDNESS`: Strict dudect Welch |t| < 6.0 threshold (2,500 trials/class on non-core-0)!
+    return res.trials_per_class >= 1000 && res.max_abs_t == res.max_abs_t && res.max_abs_t < 6.0 &&
+           res_s.trials_per_class >= 1000 && res_s.max_abs_t == res_s.max_abs_t && res_s.max_abs_t < 6.0 &&
+           res_c.trials_per_class >= 1000 && res_c.max_abs_t == res_c.max_abs_t && res_c.max_abs_t < 6.0;
 }
 
 fn leaf_find_bytes(acc: u8[>..]&) {
@@ -372,20 +393,39 @@ fn scaling_quad_control(n: i64) -> u64 {
 
 fn crossover_lo_work() { g_ct_sink ^= scaling_linear_work(4096); }
 fn crossover_hi_work() { g_ct_sink ^= scaling_linear_work(4096); }
-fn savi_base_work(n: i64) -> f64 { let _ = n; return 20.0; }
-fn savi_cand_work(n: i64) -> f64 { let _ = n; return 10.0; }
 
-fn run_4law_self_audits() -> bool {
+// Real timed SAVI micro-kernels (`53A-VERIF-SOUNDNESS`: replaces tautological `20 vs 10`!)
+fn savi_base_work(n: i64) -> f64 {
+    let t0 = clock_ns();
+    let v = scaling_linear_work(8192 + (n & 7)) ^ scaling_linear_work(8192 + (n & 7));
+    g_ct_sink ^= prof::black_box(v);
+    return max(1.0, (clock_ns() - t0) as f64);
+}
+fn savi_cand_work(n: i64) -> f64 {
+    let t0 = clock_ns();
+    let v = scaling_linear_work(2048 + (n & 7));
+    g_ct_sink ^= prof::black_box(v);
+    return max(1.0, (clock_ns() - t0) as f64);
+}
+
+fn run_4law_self_audits(hw_pmu_ok_out: bool&) -> bool {
+    hw_pmu_ok_out = false;
+    // Also exercise our `#hot` + `@verify::shadow` kernels so both are live!
+    let xs_s: u64[4] = [1, 2, 3, 4];
+    if leaf_xor_fold_hot(xs_s[..]) != leaf_xor_fold_ref(xs_s[..]) { return false; }
+    if !leaf_ct_eq_hot(g_ct_a[..], g_ct_a[..]) { return false; }
     // Law 2: `prof::audit_crossover` on equal-work leaf (ratio bounded).
     let ca = prof::audit_crossover(32, 3.0, crossover_lo_work, crossover_hi_work);
     if !ca.passed { return false; }
     // Law 3 (`53A-ZEDC-HARDEN` #3): `prof::audit_scaling_pmu` positive O(n) control + MANDATORY failing O(n^2) control!
     let sa_lin = prof::audit_scaling_pmu(10000, 40000, 1.5, 11, 0, scaling_linear_work);
     let sa_quad = prof::audit_scaling_pmu(120, 480, 1.5, 9, -1, scaling_quad_control);
+    hw_pmu_ok_out = sa_lin.used_hw_pmu;
     if !sa_lin.passed || sa_quad.passed { return false; }
-    // Law 4: `gfork_opt::savi_audit_dispatch` confirms candidate beats baseline cleanly.
-    let sd = gfork_opt::savi_audit_dispatch(16, 0.05, savi_base_work, savi_cand_work);
-    if !sd.accepted { return false; }
+    // Law 4: Real timed `gfork_opt::savi_audit_dispatch` + mandatory negative control (swapped base/cand MUST reject)!
+    let sd_ok = gfork_opt::savi_audit_dispatch(24, 0.05, savi_base_work, savi_cand_work);
+    let sd_neg = gfork_opt::savi_audit_dispatch(24, 0.05, savi_cand_work, savi_base_work);
+    if !sd_ok.accepted || sd_neg.accepted { return false; }
     return true;
 }
 
@@ -394,15 +434,17 @@ fn main() {
     var is_child = false;
     var self_test = false;
     var as_json = false;
+    var no_cache = false;
     var self_bin: u8[>..] = [];
     var cas_dir: u8[>..] = [];
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
         if a == "--child" { is_child = true; i += 1; continue; }
-        if a == "--self-test" { self_test = true; i += 1; continue; }
-        if a == "--format=json" { as_json = true; i += 1; continue; }
+        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
+        if a == "--format=json" || a == "--json" { as_json = true; i += 1; continue; }
         if a == "--format=text" { as_json = false; i += 1; continue; }
+        if a == "--no-cache" { no_cache = true; i += 1; continue; }
         if a == "--self-bin" {
             if i + 1 >= av.len { eprint("verify_hw_leaves: --self-bin requires a path"); exit(2); }
             self_bin.clear(); self_bin.append(av[i + 1]); i += 2; continue;
@@ -449,9 +491,57 @@ fn main() {
         let ok5, _, _, _ = verify_ab_outputs(emp_hw, emp_sw, true, mm);
         assert(!ok5);
         assert(leaf_ct_dudect_ok());
-        assert(run_4law_self_audits());
-        print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves + dudect CT + 4-Law PMU scaling gate)");
+        var hw_pmu_ok = false;
+        assert(run_4law_self_audits(hw_pmu_ok));
+        if as_json {
+            print("{\"schema\":\"gfork.hw_leaves.v1\",\"self_test\":true,\"ok\":true,\"hw_pmu_ok\":",
+                  if hw_pmu_ok { "true" } else { "false" }, "}");
+        } else {
+            print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves + dudect CT + 4-Law PMU scaling gate, hw_pmu_ok=",
+                  hw_pmu_ok, ")");
+        }
         return;
+    }
+
+    // `53A-VERIF-FLOW-PERF`: Sound CAS short-circuit keyed on compiler binary + all tested leaf sources + OS/arch + live `vsimd::caps()`!
+    let live_caps = vsimd::caps();
+    var fast_key_in: u8[>..] = [];
+    format(fast_key_in, "hw_leaves.fast.v3|", TARGET_OS, "|", TARGET_ARCH, "|", live_caps);
+    var gbin_k: u8[>..] = [];
+    find_goose_bin(gbin_k);
+    var src_raw: u8[>..] = [];
+    var src_hex: u8[>..] = [];
+    var all_hashed = false;
+    if gbin_k.len > 0 && read_file(gbin_k[..], src_raw) {
+        digest_hex(src_raw[..], src_hex);
+        format(fast_key_in, "|bin:", src_hex[..]);
+        all_hashed = true;
+        let leaf_srcs: (const u8[:])[11] = [
+            "tools/verify_hw_leaves.goose", "stdlib/vsimd.goose", "stdlib/blake3.goose",
+            "stdlib/crypto.goose", "stdlib/ct_sort.goose", "stdlib/zstd.goose",
+            "stdlib/gzip.goose", "stdlib/gfork_columns.goose", "stdlib/prof.goose",
+            "stdlib/search.goose", "tools/tla/tla_text.goose",
+        ];
+        for ls in leaf_srcs {
+            src_raw.clear();
+            if !read_file(ls, src_raw) { all_hashed = false; break; }
+            digest_hex(src_raw[..], src_hex);
+            format(fast_key_in, "|", ls, ":", src_hex[..]);
+        }
+    }
+    var fast_key: u8[>..] = [];
+    digest_hex(fast_key_in[..], fast_key);
+    if !no_cache && self_bin.len == 0 && all_hashed {
+        var cached_rcpt: u8[>..] = [];
+        if cas::get_receipt(fast_key[..], cached_rcpt, cas_dir[..]) && cas::verify_receipt(cached_rcpt[..], true) {
+            if as_json {
+                print("{\"schema\":\"gfork.hw_leaves.v1\",\"ok\":true,\"cache_hit\":true,\"hw_caps\":",
+                      live_caps, ",\"receipt_key\":\"", fast_key[..], "\"}");
+            } else {
+                print("verify_hw_leaves: PASS (CAS hit, hw_caps=", live_caps, " key=", fast_key[..12], ")");
+            }
+            return;
+        }
     }
 
     var tmp_bin: u8[>..] = [];
@@ -491,7 +581,13 @@ fn main() {
     }
     let req_hw = (TARGET_ARCH == "x86_64" || TARGET_ARCH == "aarch64");
     var mm: u8[>..] = [];
-    let ok, hw_caps, sw_caps, n_leaves = verify_ab_outputs(r_hw.out[..], r_sw.out[..], req_hw, mm);
+    var ok, hw_caps, sw_caps, n_leaves = verify_ab_outputs(r_hw.out[..], r_sw.out[..], req_hw, mm);
+    // `53A-VERIF-SOUNDNESS`: Also run `dudect` CT + 4-Law PMU scaling in normal mode (not only --self-test)!
+    var hw_pmu_ok = false;
+    let ct_ok = leaf_ct_dudect_ok();
+    let laws_ok = run_4law_self_audits(hw_pmu_ok);
+    if !ct_ok { ok = false; if mm.len > 0 { mm.append("; "); } mm.append("dudect_ct_failed"); }
+    if !laws_ok { ok = false; if mm.len > 0 { mm.append("; "); } mm.append("4law_pmu_or_savi_failed"); }
 
     var key_in: u8[>..] = [];
     format(key_in, "hw_leaves.v1|", TARGET_OS, "|", TARGET_ARCH, "|", hw_caps, "|");
@@ -501,20 +597,27 @@ fn main() {
 
     var payload: u8[>..] = [];
     format(payload, "{\"hw_caps\":", hw_caps, ",\"sw_caps\":", sw_caps,
-           ",\"leaves\":", n_leaves, ",\"target_os\":");
+           ",\"leaves\":", n_leaves, ",\"ct_ok\":", if ct_ok { "true" } else { "false" },
+           ",\"laws_ok\":", if laws_ok { "true" } else { "false" },
+           ",\"hw_pmu_ok\":", if hw_pmu_ok { "true" } else { "false" }, ",\"target_os\":");
     json::format_string(payload, TARGET_OS);
     payload.append(",\"target_arch\":");
     json::format_string(payload, TARGET_ARCH);
     payload.append(",\"detail\":");
     json::format_string(payload, mm[..]);
     payload.push('}');
-    let saved = cas::put_receipt(rkey[..], "verify_hw_leaves", ok, payload[..], cas_dir[..]);
+    let manifest_hex: const u8[:] = if all_hashed { fast_key[..] } else { "" };
+    let saved = cas::put_receipt(rkey[..], "verify_hw_leaves", ok, payload[..], cas_dir[..], manifest_hex);
+    if ok && all_hashed {
+        let _ = cas::put_receipt(fast_key[..], "verify_hw_leaves", true, payload[..], cas_dir[..], manifest_hex);
+    }
 
     var out: u8[>..] = [];
     if as_json {
         format(out, "{\"schema\":\"gfork.hw_leaves.v1\",\"ok\":", if ok { "true" } else { "false" },
                ",\"hw_caps\":", hw_caps, ",\"sw_caps\":", sw_caps,
-               ",\"leaves\":", n_leaves, ",\"receipt_key\":");
+               ",\"leaves\":", n_leaves, ",\"hw_pmu_ok\":", if hw_pmu_ok { "true" } else { "false" },
+               ",\"receipt_key\":");
         json::format_string(out, rkey[..]);
         format(out, ",\"receipt_cached\":", if saved { "true" } else { "false" },
                ",\"detail\":");
@@ -523,7 +626,7 @@ fn main() {
     } else {
         format(out, "verify_hw_leaves: ", if ok { "PASS" } else { "FAIL" },
                " (leaves=", n_leaves, " hw_caps=", hw_caps, " sw_caps=", sw_caps,
-               " cas=", saved, " key=", rkey[..12],
+               " hw_pmu_ok=", hw_pmu_ok, " cas=", saved, " key=", rkey[..12],
                if mm.len > 0 { " detail=" } else { "" }, mm[..], ")\n");
     }
     write_stdout(out[..]);

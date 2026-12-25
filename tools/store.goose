@@ -202,6 +202,7 @@ fn cmd_status(av: u8[:][:], start: i64) -> i64 {
 
 fn cmd_verify(av: u8[:][:], start: i64) -> i64 {
     var hint: u8[>..] = [];
+    var explicit_cas: u8[>..] = [];
     var fix = false;
     var as_json = false;
     var i = start;
@@ -209,12 +210,15 @@ fn cmd_verify(av: u8[:][:], start: i64) -> i64 {
         let a = av[i];
         if a == "--fix" { fix = true; }
         else if a == "--json" || a == "--format=json" { as_json = true; }
+        else if a == "--dir" && i + 1 < av.len { explicit_cas.clear(); explicit_cas.append(av[i + 1]); i += 2; continue; }
+        else if starts_with(a, "--dir=") { explicit_cas.clear(); explicit_cas.append(a[6..]); }
         else if a == "--help" || a == "-h" { print_usage(); return 0; }
         else if a.len > 0 && a[0] != '-' { hint.clear(); hint.append(a); }
         i += 1;
     }
     var cas_dir: u8[>..] = [];
-    cas::discover_base_dir(hint[..], cas_dir);
+    if explicit_cas.len > 0 { cas_dir.append(explicit_cas[..]); cas::normalize_base(cas_dir); }
+    else { cas::discover_base_dir(hint[..], cas_dir); }
     var paths_buf: u8[>..] = [];
     var entries: ObjEntry[>..] = [];
     let _ = collect_cas_entries(cas_dir[..], paths_buf, entries);
@@ -248,22 +252,8 @@ fn cmd_verify(av: u8[:][:], start: i64) -> i64 {
             if !read_file(p, data) {
                 bad = true;
             } else if bn.len >= 77 && bn[bn.len - 13..] == ".receipt.json" {
-                var r = json::reader(data[..]);
-                var scratch: u8[>..] = [];
-                var got_schema = false;
-                var got_key = false;
-                json::each_member(r) { k =>
-                    if k == "schema" {
-                        scratch.clear();
-                        if json::read_string(r, scratch) == "gfork.receipt.v1" { got_schema = true; }
-                    } else if k == "key" {
-                        scratch.clear();
-                        if json::read_string(r, scratch) == bn[..64] { got_key = true; }
-                    } else {
-                        json::skip(r);
-                    }
-                };
-                if !json::finish(r) || !got_schema || !got_key { bad = true; }
+                // `53A-VERIF-COORDINATOR`: Fail-closed canonical BLAKE3 digest & key match check!
+                if !cas::verify_receipt(data[..], false, bn[..64]) { bad = true; }
             }
         }
         if bad {

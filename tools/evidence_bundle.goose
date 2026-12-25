@@ -101,8 +101,12 @@ fn signing_input(digest_hex: const u8[:], out: u8[>..]&) {
     format(out, EVIDENCE_SCHEMA, "\n", digest_hex);
 }
 
-// Computes the deterministic DICE*-style Compound Device Identifier (CDI) chaining:
-// `H("gfork.dice.cdi.v1" || compiler || target || spec_lock || verdict_manifest || doc_digest || policy || artifact [|| dr_receipt] [|| model_mmr] [|| asm_verify])`.
+fn cdi_feed(chain: u8[>..]&, tag: const u8[:], val: const u8[:]) {
+    format(chain, tag, "=", val.len, ":", val, "\n");
+}
+
+// Computes the deterministic length-prefixed DICE*-style Compound Device Identifier (CDI v2,
+// matching `cert_admit::derive_cert_dice_cdi` length-prefixed framing with zero delimiter ambiguity!).
 fn derive_dice_cdi(compiler_hex: const u8[:], target: const u8[:], spec_lock_hex: const u8[:],
                    vm_hex: const u8[:], doc_hex: const u8[:], policy_name: const u8[:],
                    artifact_hex: const u8[:], out_hex: u8[>..]&,
@@ -110,16 +114,22 @@ fn derive_dice_cdi(compiler_hex: const u8[:], target: const u8[:], spec_lock_hex
                    model_mmr_hex: const u8[:] = ZERO_HEX64,
                    asm_verify_hex: const u8[:] = ZERO_HEX64) {
     var chain: u8[>..] = [];
-    format(chain, "gfork.dice.cdi.v1\n", compiler_hex, "\n", target, "\n",
-           spec_lock_hex, "\n", vm_hex, "\n", doc_hex, "\n", policy_name, "\n", artifact_hex);
+    chain.append("gfork.dice.cdi.v2\n");
+    cdi_feed(chain, "comp", compiler_hex);
+    cdi_feed(chain, "tgt", target);
+    cdi_feed(chain, "sl", spec_lock_hex);
+    cdi_feed(chain, "vm", vm_hex);
+    cdi_feed(chain, "doc", doc_hex);
+    cdi_feed(chain, "pol", policy_name);
+    cdi_feed(chain, "art", artifact_hex);
     if dr_receipt_hex.len > 0 && dr_receipt_hex != ZERO_HEX64 {
-        format(chain, "\ndr:", dr_receipt_hex);
+        cdi_feed(chain, "dr", dr_receipt_hex);
     }
     if model_mmr_hex.len > 0 && model_mmr_hex != ZERO_HEX64 {
-        format(chain, "\nmodel_mmr:", model_mmr_hex);
+        cdi_feed(chain, "model_mmr", model_mmr_hex);
     }
     if asm_verify_hex.len > 0 && asm_verify_hex != ZERO_HEX64 {
-        format(chain, "\nasm_verify:", asm_verify_hex);
+        cdi_feed(chain, "asm_verify", asm_verify_hex);
     }
     let d = blake3::hash(chain[..]);
     hex_encode(d[..], out_hex);
@@ -373,27 +383,13 @@ fn verify_bundle(bundle_json: const u8[:], expected_pub_pem: const u8[:],
         witness_id: 1,
         sig: sig64,
     };
-    var cp_payload: u8[108] = [0; 108];
+    var cp_payload: u8[172] = [0; 172];
     merkle_log::encode_checkpoint_payload(cp, cp_payload);
     if tls_crypto::ed25519_verify_raw(pub32[..], cp_payload[..], sig64[..]) != 1 {
         reset_claims(claims_out);
         return false;
     }
     return true;
-}
-
-fn resolve_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    out.clear();
-    if env("GOOSE_EXE", out) && out.len > 0 { return; }
-    out.clear();
-    #if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-    } else {
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-    }
-    out.append("goose");
 }
 
 // Parses top-level `"verdict"` and `"hardened_spec_lock_blake3"` from `VerdictManifest` JSON strictly (`CP-025`).
@@ -522,27 +518,41 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
         return false;
     }
     var verdict_ok = (rc == 0) && manifest_pass;
-    // `CP-025`: Invoke independent `tools/verify_claims.goose` on `manifest_raw` inside `evidence_bundle`!
-    if verdict_ok && file_exists("tools/verify_claims.goose") {
+    // `53A-VERIF-SOUNDNESS`: Run REAL `goose check --audit --format=json` instead of aliasing `verdict_ok`!
+    var aud_out: u8[>..] = [];
+    var aud_err: u8[>..] = [];
+    let aud_rc = proc::run_args([gbin_s, "check", "--audit", "--format=json", target], aud_out, aud_err);
+    let audit_raw: const u8[:] = if aud_out.len > 0 { aud_out[..] } else { "{}" };
+    let audit_ok = (aud_rc == 0) && aud_out.len > 0;
+    // `CP-025` + `53A-VERIF-SOUNDNESS`: Fail-closed independent `verify_claims` check!
+    if verdict_ok {
         let tmp_m = str(".gs_ev_manifest_", time_ns(), ".json");
         if write_file(tmp_m[..], manifest_raw) {
             var vc_out: u8[>..] = [];
             var vc_err: u8[>..] = [];
-            let vc_rc = proc::run_args([gbin_s, "run", "--fast", "--no-z3", "tools/verify_claims.goose", "--", tmp_m[..], "--json"],
+            var vc_rc: i64 = -1;
+            if file_exists("tools/verify_claims.goose") {
+                vc_rc = proc::run_args([gbin_s, "run", "--cache", "tools/verify_claims.goose", "--", tmp_m[..], "--json"],
                                        vc_out, vc_err);
+            } else {
+                vc_rc = 127;
+                vc_err.append("tools/verify_claims.goose missing (fail-closed)");
+            }
             let _ = delete_file(tmp_m[..]);
             if vc_rc != 0 {
                 verdict_ok = false;
                 write_stderr(str("evidence_bundle: verify_claims failed (exit ", vc_rc, "): ",
                                  if vc_err.len > 0 { vc_err[..] } else { vc_out[..] }, "\n")[..]);
             }
-        } else if require_pass {
-            write_stderr("evidence_bundle: cannot write temp manifest for verify_claims\n");
-            return false;
+        } else {
+            verdict_ok = false;
+            write_stderr("evidence_bundle: cannot write temp manifest for verify_claims (fail-closed)\n");
+            if require_pass { return false; }
         }
     }
-    if require_pass && (!verdict_ok || (policy_path.len > 0 && !policy_ok)) {
-        write_stderr(str("evidence_bundle: --require-pass failed (`--verdict=full` exited ", rc, ")\n")[..]);
+    if require_pass && (!verdict_ok || !audit_ok || (policy_path.len > 0 && !policy_ok)) {
+        write_stderr(str("evidence_bundle: --require-pass failed (verdict_ok=", verdict_ok,
+                         " audit_ok=", audit_ok, " policy_ok=", policy_ok, ")\n")[..]);
         return false;
     }
 
@@ -637,8 +647,8 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     var bundle: u8[>..] = [];
     var cas_key: u8[>..] = [];
     if !build_bundle(target, time_ns() / 1000000000,
-                     verdict_ok, verdict_ok, policy_ok, verdict_ok,
-                     manifest_raw, manifest_raw, spec_lock_hex[..], doc_hex[..], eff_policy,
+                     audit_ok, audit_ok, policy_ok, verdict_ok,
+                     audit_raw, manifest_raw, spec_lock_hex[..], doc_hex[..], eff_policy,
                      ckpt, ed.pub[..], priv_pem[..], pub_pem[..], bundle, cas_key,
                      compiler_hex[..], artifact_hex[..], dr_hex[..], eff_mmr, asm_hex[..]) {
         return false;
@@ -650,6 +660,13 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     if store_cas {
         if !cas::put(env_cas_key[..], "evidence.json", bundle[..]) { return false; }
     }
+    var rcpt_pay: u8[>..] = [];
+    format(rcpt_pay, "{\"schema\":\"gfork.evidence.v2\",\"target\":");
+    json::format_string(rcpt_pay, target);
+    format(rcpt_pay, ",\"verdict_full\":", if verdict_ok { "true" } else { "false" },
+           ",\"audit_ok\":", if audit_ok { "true" } else { "false" },
+           ",\"cas_key\":\"", cas_key[..], "\",\"cas_obj\":\"", env_cas_key[..], "\"}");
+    let _ = cas::put_receipt(cas_key[..], "evidence_bundle", verdict_ok && audit_ok, rcpt_pay[..], "", spec_lock_hex[..]);
     var got_cdi: u8[>..] = [];
     var vmh2: u8[>..] = [];
     hex_encode(d0[..], vmh2);

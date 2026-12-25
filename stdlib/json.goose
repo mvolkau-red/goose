@@ -1526,22 +1526,6 @@ fn decode_val(s: StrictJson&, v: u8[][>..]&) {
     };
 }
 
-// Separate overload required because `u8[>..]` is non-fixed and cannot use `default<E>()`.
-fn decode_val(s: StrictJson&, v: u8[>..][>..]&) {
-    v.clear();
-    var idx: i64 = 0;
-    each_element(s.r) {
-        if s.r.error.len == 0 {
-            strict_push_elem(s, idx);
-            var item: u8[>..] = [];
-            decode_val(s, item);
-            strict_pop(s);
-            if s.r.error.len == 0 { v.push(item); }
-        }
-        idx += 1;
-    };
-}
-
 fn decode_array<E>(s: StrictJson&, v: E[>..]&) {
     v.clear();
     var idx: i64 = 0;

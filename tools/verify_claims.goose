@@ -306,6 +306,8 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
     var has_verdict = false;
     var spec_lock: u8[>..] = [];
     var has_spec_lock = false;
+    var hardened_sl: u8[>..] = [];
+    var has_hardened_sl = false;
     var has_bounds = false;
     var bounds_bce_elided: i64 = -1;
     var bounds_idx_elided: i64 = 0;
@@ -319,6 +321,12 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
         } else if key == "spec_lock_blake3" {
             read_str_into(r, spec_lock, scratch);
             has_spec_lock = true;
+        } else if key == "hardened_spec_lock_blake3" {
+            read_str_into(r, hardened_sl, scratch);
+            has_hardened_sl = true;
+            if !is_hex64(hardened_sl[..]) {
+                fail_msg(st, errors, "invalid 64-hex hardened_spec_lock_blake3");
+            }
         } else if key == "bounds" {
             has_bounds = true;
             json::each_member_decoded(r) { bk =>
@@ -1526,6 +1534,9 @@ fn main() {
               ",\"bce_paths\":", st.bce_paths,
               ",\"bce_cycles\":", st.bce_cycles,
               ",\"z3_claims\":", st.z3_claims,
+              ",\"egraph_claims\":", st.egraph_claims,
+              ",\"superopt_claims\":", st.superopt_claims,
+              ",\"gpu_claims\":", st.gpu_claims,
               ",\"failures\":", st.failures,
               ",\"cache_hit\":", if cache_hit { "true" } else { "false" }, "}");
     } else if ok {

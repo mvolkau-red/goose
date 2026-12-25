@@ -189,6 +189,7 @@ requires off >= 0 && off <= w_q.len - 32 && off <= x_q.len - 32 {
 
 // Pure AVX2 `Q8_0` dot product (`load_u8x32` + `vpsignb` + `vpmaddubsw` + `vpmaddwd` + 2-acc FMA, 0 Alloc, 0 Blocking!).
 // CP-190a: Direct pure `load_u8x32` + `simd fn` + 2-way accumulator eliminates scalar copy & FMA chain (`22.92x`!).
+@verify::shadow("gfork_ml::q8_0_dot_ref")
 checkfree pure simd fn q8_0_dot_avx2(w_q: const u8[:], w_scales: const f32[:],
                                      x_q: const u8[:], x_scales: const f32[:], n_blocks: i64) -> f32 {
     if n_blocks <= 0 || w_scales.len < n_blocks || x_scales.len < n_blocks { return 0.0; }

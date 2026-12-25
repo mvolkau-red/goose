@@ -1346,23 +1346,28 @@ fn main() {
         }
     }
 
+    var rcpt_j: u8[>..] = [];
+    var jw_r = json::Writer { out: rcpt_j, indent: 0 };
+    json::write_object(jw_r) {
+        json::write_key(jw_r, "schema");              json::write_string(jw_r, "gfork.replay.v1");
+        json::write_key(jw_r, "reproduced");          json::write_bool(jw_r, reproduced);
+        json::write_key(jw_r, "ops_in");              json::write_int(jw_r, ops.len);
+        json::write_key(jw_r, "ops_min");             json::write_int(jw_r, min_ops.len);
+        json::write_key(jw_r, "replay_us");           json::write_int(jw_r, replay_us);
+        json::write_key(jw_r, "shrink_us");           json::write_int(jw_r, shrink_us);
+        json::write_key(jw_r, "wal_batches_fetched"); json::write_int(jw_r, pstats.wal_batches_fetched);
+        json::write_key(jw_r, "cold_chunks_fetched"); json::write_int(jw_r, pstats.cold_chunks_fetched);
+        json::write_key(jw_r, "branch_created");      json::write_bool(jw_r, pstats.branch_created);
+        json::write_key(jw_r, "pii_scrubbed");        json::write_int(jw_r, pii_cnt);
+        json::write_key(jw_r, "secrets_redacted");    json::write_int(jw_r, sec_cnt);
+    };
+    var rep_key: u8[>..] = [];
+    cas::key_hex("replay1", rcpt_j[..], rep_key);
+    let _ = cas::put_receipt(rep_key[..], "replay", true, rcpt_j[..]);
+
     if cfg.format_json {
-        var jout: u8[>..] = [];
-        var jw = json::Writer { out: jout, indent: 0 };
-        json::write_object(jw) {
-            json::write_key(jw, "reproduced");          json::write_bool(jw, reproduced);
-            json::write_key(jw, "ops_in");              json::write_int(jw, ops.len);
-            json::write_key(jw, "ops_min");             json::write_int(jw, min_ops.len);
-            json::write_key(jw, "replay_us");           json::write_int(jw, replay_us);
-            json::write_key(jw, "shrink_us");           json::write_int(jw, shrink_us);
-            json::write_key(jw, "wal_batches_fetched"); json::write_int(jw, pstats.wal_batches_fetched);
-            json::write_key(jw, "cold_chunks_fetched"); json::write_int(jw, pstats.cold_chunks_fetched);
-            json::write_key(jw, "branch_created");      json::write_bool(jw, pstats.branch_created);
-            json::write_key(jw, "pii_scrubbed");        json::write_int(jw, pii_cnt);
-            json::write_key(jw, "secrets_redacted");    json::write_int(jw, sec_cnt);
-        };
-        jout.push('\n');
-        print(jout[..]);
+        rcpt_j.push('\n');
+        print(rcpt_j[..]);
     } else {
         print("goose replay: reproduced=", if reproduced { 1 } else { 0 },
               " ops_in=", ops.len, " ops_min=", min_ops.len,

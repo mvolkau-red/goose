@@ -9,5 +9,7 @@ import ppr_graph;
 import sync;
 import sem_merge;
 import sdlc;
+import sdlc_sm;
+import sdlc_meta;
 
 const PACKAGE_VERSION: const u8[:] = "0.3.0";

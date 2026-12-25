@@ -769,8 +769,30 @@ inline bool InDiffRanges(const unordered_map<string, vector<pair<int, int>>> &ra
     return false;
 }
 
-inline string MakeFixId(const string &rule, const string &file, int line, int col, const string &salt) {
-    return cat("us_", Blake3::HashHex(cat(rule, "|", file, "|", line, "|", col, "|", salt)).substr(0, 8));
+// Line-independent `fix_id` (`53A-ZEDC-HARDEN` #4): immune to line-number shifts above the finding!
+inline string MakeFixId(const string &rule, const string &file, const string &fn, const string &sym, const string &salt) {
+    return cat("us_", Blake3::HashHex(cat(rule, "|", file, "|", fn, "|", sym, "|", salt)).substr(0, 8));
+}
+
+inline const char *RepairSafetyName(RepairSafety s) {
+    switch (s) {
+        case RepairSafety::Lossless: return "lossless";
+        case RepairSafety::BehaviorPreserving: return "behavior_preserving";
+        default: return "advisory";
+    }
+}
+
+inline bool IsSentinelReturn(const Call *c, const Purity &purity) {
+    if (!c || c->rettypes.size() != 1 || !c->spec || !c->spec->sf) return false;
+    if (purity.IsPure(c->spec)) return false;
+    auto rt = c->rettypes[0];
+    if (!rt || rt->kind != TY_INT || IsUnsigned(rt->intstorage)) return false;
+    string_view nm = c->spec->sf->name;
+    auto has_pfx = [&](string_view p) { return nm.size() >= p.size() && nm.substr(0, p.size()) == p; };
+    return has_pfx("write_") || has_pfx("read_") || has_pfx("send_") || has_pfx("recv_") ||
+           has_pfx("open_") || has_pfx("close_") || has_pfx("delete_") || has_pfx("rename_") ||
+           has_pfx("mkdir_") || has_pfx("exec_") || has_pfx("stat_") ||
+           (nm.size() >= 4 && nm.substr(nm.size() - 4) == "_raw");
 }
 
 inline bool IsFallibleEnumType(const TypeExpr *t) {
@@ -885,6 +907,7 @@ inline string SerializeUnslopFindings(const vector<UnslopFinding> &all) {
         pu32((uint32_t)f.fileidx); pu32((uint32_t)f.line); pu32((uint32_t)f.col);
         pu32((uint32_t)f.end_line); pu32((uint32_t)f.impact);
         out.push_back(f.safe_edit ? 1 : 0);
+        out.push_back((char)f.safety);
     }
     return out;
 }
@@ -921,6 +944,9 @@ inline bool DeserializeUnslopFindings(const string &buf, vector<UnslopFinding> &
         f.fileidx = (int)u0; f.line = (int)u1; f.col = (int)u2;
         f.end_line = (int)u3; f.impact = (int)u4;
         f.safe_edit = (buf[pos++] != 0);
+        if (pos >= buf.size()) return false;
+        uint8_t sb = (uint8_t)buf[pos++];
+        f.safety = sb <= 2 ? (RepairSafety)sb : RepairSafety::Advisory;
         all.push_back(std::move(f));
     }
     return pos == buf.size();
@@ -998,7 +1024,7 @@ inline void HashCommentStrippedSource(Blake3 &kh, const string &src) {
 
 inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const string &cwd_lo, bool library) {
     Blake3 kh;
-    kh.Update("unslop1\nv4\n");
+    kh.Update("unslop1\nv6\n");
     kh.Update(CompilerVersion()); kh.UpdateByte(0);
     kh.Update(cfg.level); kh.UpdateByte(0);
     kh.Update(cfg.fn_pat); kh.UpdateByte(0);
@@ -1197,7 +1223,10 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
         f.file = rel_file(fi); f.fileidx = fi; f.line = line; f.col = col; f.end_line = end_line;
         f.fn = fn; f.sym = sym; f.msg = std::move(msg); f.suggestion = std::move(suggestion);
         f.edit_kind = edit_kind; f.impact = impact; f.safe_edit = safe_edit;
-        f.fix_id = MakeFixId(f.rule, f.file, f.line, f.col, salt);
+        f.safety = (string_view(tier) == "proven_lossless")
+            ? RepairSafety::Lossless
+            : ((string_view(rule) == "U11" && safe_edit) ? RepairSafety::BehaviorPreserving : RepairSafety::Advisory);
+        f.fix_id = MakeFixId(f.rule, f.file, f.fn, f.sym, salt);
         all.push_back(std::move(f));
     };
     auto add_finding = [&](const char *rule, const char *taxon, const char *proof_kind,
@@ -1227,7 +1256,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
 
         struct U1Agg { int seen = 0, fi = -1, ln = 0, col = 0; bool ok = true, any_r = false; string name; };
         struct U2Agg { int seen = 0, fi = -1, ln = 0, col = 0, end_ln = 0; bool unused = true, pure = true, multi = false; string name; };
-        struct U2DiscAgg { int seen = 0, fi = -1, ln = 0, col = 0, end_ln = 0; bool pure_call = true, fallible = false; string callee; };
+        struct U2DiscAgg { int seen = 0, fi = -1, ln = 0, col = 0, end_ln = 0; bool pure_call = true, fallible = false, sentinel = false; string callee; };
         struct U3Agg { int cnt = 0, fi = -1, ln = 0, col = 0, end_ln = 0; bool safe_edit = true; };
         map<tuple<int, int, int>, U1Agg> u1_map;
         map<tuple<int, int, int, int>, U2Agg> u2_map;
@@ -1262,27 +1291,34 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
                             if (!un) ag.unused = false;
                             if (!pure_in) ag.pure = false;
                         }
-                        if (!vd->isvar && vd->defs.size() == 1 && vd->defs[0] && vd->defs[0]->name == "_" &&
+                        // `53A-ZEDC-HARDEN` #4: cover BOTH single-binding `let _ = f()` AND multi-return
+                        // `let/var v, _ = f()` (111 live repo sites where trailing error/bool status is discarded!).
+                        if (!vd->defs.empty() && vd->defs.back() && vd->defs.back()->name == "_" &&
                             vd->inits.size() == 1) {
                             unordered_set<const TypeExpr *> lseen;
-                            auto d0 = vd->defs[0];
-                            if (!d0->linear && !TypeHoldsLinear(d0->type, lseen)) {
+                            auto d_last = vd->defs.back();
+                            bool single_blank = !vd->isvar && (vd->defs.size() == 1);
+                            if (!d_last->linear && !TypeHoldsLinear(d_last->type, lseen)) {
                                 if (auto cl = Is<Call>(vd->inits[0]); cl && cl->builtin < 0 && cl->spec &&
                                     !cl->fvbody && cl->dispatch.empty()) {
-                                    bool args_pure = !cl->lowered && !cl->trailing &&
+                                    bool args_pure = single_blank && !cl->lowered && !cl->trailing &&
                                                      (!cl->defaultinit || IsPureInitExpr(cl->defaultinit));
-                                    for (auto a : cl->ArgNodes()) if (!IsPureInitExpr(a)) { args_pure = false; break; }
-                                    bool bare = IsBareDiscardAt(ast, fi, vd->line.line, vd->line.col);
+                                    if (args_pure) {
+                                        for (auto a : cl->ArgNodes()) if (!IsPureInitExpr(a)) { args_pure = false; break; }
+                                    }
+                                    bool bare = single_blank && IsBareDiscardAt(ast, fi, vd->line.line, vd->line.col);
                                     bool ok_pure = bare && args_pure &&
                                                    IsTrapFreePureCallee(cl->spec, purity, trap_free_memo);
-                                    bool ok_fallible = want_advisory && !IsTestPath(ast.sources[fi].first, true) &&
-                                                       IsFallibleReturn(cl);
+                                    bool non_test = want_advisory && !IsTestPath(ast.sources[fi].first, true);
+                                    bool ok_fallible = non_test && IsFallibleReturn(cl);
+                                    bool ok_sentinel = non_test && single_blank && !ok_fallible && IsSentinelReturn(cl, purity);
                                     auto &dg = u2d_map[{ fi, vd->line.line, vd->line.col }];
                                     dg.seen++; dg.fi = fi; dg.ln = vd->line.line; dg.col = vd->line.col;
                                     if (vd->end.line > dg.end_ln) dg.end_ln = vd->end.line;
                                     if (dg.callee.empty() && cl->spec->sf) dg.callee = string(cl->spec->sf->qname);
                                     if (!ok_pure) dg.pure_call = false;
                                     if (ok_fallible) dg.fallible = true;
+                                    if (ok_sentinel) dg.sentinel = true;
                                 }
                             }
                         }
@@ -1393,6 +1429,13 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
                               cat("fallible result of '", dg.callee, "(...)' is silently discarded"),
                               "check and handle the returned error/bool status",
                               "handle_err", 2, cat(get_fn_hash(), "|fall|", dg.callee), false);
+            } else if (want_advisory && dg.sentinel) {
+                int eln = dg.end_ln >= dg.ln ? dg.end_ln : dg.ln;
+                add_finding_t("U2-Sentinel", "S4", "advisory", "sentinel_discard", dg.fi, dg.ln, dg.col, eln,
+                              qn, dg.callee,
+                              cat("sentinel error-code return of '", dg.callee, "(...)' is silently discarded"),
+                              "check the returned integer status (< 0) before continuing",
+                              "handle_err", 2, cat(get_fn_hash(), "|sent|", dg.callee), false);
             }
         }
         for (auto &[k, ag] : u3_map) {
@@ -1806,6 +1849,18 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
         }
     }
 
+    // Disambiguate duplicate line-independent `fix_id`s in deterministic source order (occurrence `#k`, still line-shift immune!).
+    sort(all.begin(), all.end(), [](const UnslopFinding &a, const UnslopFinding &b) {
+        return tie(a.file, a.line, a.col, a.rule, a.sym) < tie(b.file, b.line, b.col, b.rule, b.sym);
+    });
+    {
+        unordered_map<string, int> occ;
+        for (auto &f : all) {
+            int k = occ[f.fix_id]++;
+            if (k > 0) f.fix_id = cat("us_", Blake3::HashHex(cat(f.fix_id, "#", k)).substr(0, 8));
+        }
+    }
+
     // NEVER write partial `--diff-base`-filtered findings into the whole-program `unslop1` CAS!
     if (!unslop_cas_key.empty() && !diff_attempted) cas::Put(unslop_cas_key, SerializeUnslopFindings(all), "dat");
     }  // end if (!unslop_cas_hit && !diff_empty_skip)
@@ -1815,6 +1870,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
 }
 
 int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out) {
+    using namespace unslop_detail;
     if (cfg.format == "json") {
         fprintf(out, "{\"schema\":\"gfork.unslop.v1\",\"mode\":%s,\"file\":%s,"
                      "\"total\":%d,\"proven\":%d,\"emitted\":%d,\"truncated\":%s,\"findings\":[",
@@ -1822,11 +1878,12 @@ int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out
                 rep.total, rep.proven, (int)rep.findings.size(), rep.truncated ? "true" : "false");
         for (size_t i = 0; i < rep.findings.size(); i++) {
             auto &f = rep.findings[i];
-            fprintf(out, "%s{\"fix_id\":%s,\"rule\":%s,\"taxon\":%s,\"tier\":%s,\"proof_kind\":%s,"
+            fprintf(out, "%s{\"fix_id\":%s,\"rule\":%s,\"taxon\":%s,\"tier\":%s,\"safety\":%s,\"proof_kind\":%s,"
                          "\"file\":%s,\"line\":%d,\"col\":%d,\"fn\":%s,\"msg\":%s,\"suggestion\":%s,"
                          "\"edit_hint\":{\"kind\":%s,\"line\":%d,\"end_line\":%d}}",
                     i ? "," : "", JsonQ(f.fix_id).c_str(), JsonQ(f.rule).c_str(), JsonQ(f.taxon).c_str(),
-                    JsonQ(f.tier).c_str(), JsonQ(f.proof_kind).c_str(), JsonQ(f.file).c_str(), f.line, f.col,
+                    JsonQ(f.tier).c_str(), JsonQ(RepairSafetyName(f.safety)).c_str(),
+                    JsonQ(f.proof_kind).c_str(), JsonQ(f.file).c_str(), f.line, f.col,
                     JsonQ(f.fn).c_str(), JsonQ(f.msg).c_str(), JsonQ(f.suggestion).c_str(),
                     JsonQ(f.edit_kind).c_str(), f.line, f.end_line);
         }
@@ -1844,9 +1901,9 @@ int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out
                     JsonQ(cat(f.msg, " (", f.suggestion, ")")).c_str(),
                     JsonQ(f.file).c_str(), max(1, f.line), max(1, f.col));
             if (f.end_line > f.line) fprintf(out, ",\"endLine\":%d", f.end_line);
-            fprintf(out, "}}}],\"properties\":{\"fix_id\":%s,\"taxon\":%s,\"tier\":%s,\"proof_kind\":%s,\"fn\":%s}}",
+            fprintf(out, "}}}],\"properties\":{\"fix_id\":%s,\"taxon\":%s,\"tier\":%s,\"safety\":%s,\"proof_kind\":%s,\"fn\":%s}}",
                     JsonQ(f.fix_id).c_str(), JsonQ(f.taxon).c_str(), JsonQ(f.tier).c_str(),
-                    JsonQ(f.proof_kind).c_str(), JsonQ(f.fn).c_str());
+                    JsonQ(RepairSafetyName(f.safety)).c_str(), JsonQ(f.proof_kind).c_str(), JsonQ(f.fn).c_str());
         }
         fprintf(out, "]}]}\n");
     } else {
@@ -1969,7 +2026,7 @@ vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport
     };
     vector<UnslopSpanEdit> out;
     for (auto &f : rep.findings) {
-        if ((f.tier != "proven_lossless" && f.rule != "U11") || !f.safe_edit) continue;
+        if ((uint8_t)f.safety > (uint8_t)RepairSafety::BehaviorPreserving || !f.safe_edit) continue;
         int fi = f.fileidx;
         if (fi < 0 || fi >= (int)ast.sources.size() || !ast.sources[fi].second) continue;
         if (SkipFile(ast, fi)) continue;

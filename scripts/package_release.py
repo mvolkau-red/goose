@@ -406,6 +406,16 @@ def main():
         # `packages/gfork_tla` imports `gfork_opt` & Cone-Foundation `gfork_pack` (`pac`/`riblt`/`tar_util`); bundle both.
         copy_tracked("packages/gfork_opt", out)
         copy_tracked("packages/gfork_pack", out)
+    else:
+        # `CP-210b`: bundle core Goose agentic/SDLC tools + the 2 portable skills into full releases!
+        for rel in (
+            "tools/init.goose", "tools/sdlc_verify.goose", "tools/store.goose", "tools/bindgen.goose",
+            "tools/conformance_scan.goose", "tools/verify_claims.goose", "tools/verify_hw_leaves.goose",
+            "tools/sympathy.goose", "tools/evidence_bundle.goose", "tools/cli/gmem.goose",
+            ".agents/skills/gfork-cli/SKILL.md", ".agents/skills/tla-review/SKILL.md",
+        ):
+            if (REPO_ROOT / rel).is_file():
+                copy_file(REPO_ROOT / rel, out / rel)
     # Place any prebuilt TLA+ (& in full profile, standalone agent CLI) tool binaries beside `out/goose`.
     tool_pairs = [
         ("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"),

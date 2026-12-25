@@ -1174,7 +1174,21 @@ fn run_finalize(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
 
     rep.elapsed_ms = (clock_ns() - t0) / 1000000;
     format_review_outputs(rep, opts.format);
+    emit_review_receipt(rep);
     return rep.ok;
+}
+
+fn emit_review_receipt(rep: const ReviewReport&) {
+    var rpay: u8[>..] = [];
+    format(rpay, "{\"schema\":\"gfork.review.v1\",\"ok\":", if rep.ok { "true" } else { "false" },
+           ",\"verdict\":");
+    json_esc_into(rpay, rep.verdict);
+    rpay.append(",\"head_sha7\":"); json_esc_into(rpay, rep.head_sha7);
+    format(rpay, ",\"targets_checked\":", rep.targets_checked,
+           ",\"mutants_survived\":", rep.mutants_survived, "}");
+    var rkey: u8[>..] = [];
+    cas::key_hex("tla_review_rcpt1", rpay[..], rkey);
+    let _ = cas::put_receipt(rkey[..], "gfork_tla::review", rep.ok, rpay[..]);
 }
 
 // Execute 0-flag fail-closed 98/2 `goose tla review`.
@@ -1916,5 +1930,6 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
     }
     rep.elapsed_ms = (clock_ns() - t0) / 1000000;
     format_review_outputs(rep, opts.format);
+    emit_review_receipt(rep);
     return rep.ok;
 }

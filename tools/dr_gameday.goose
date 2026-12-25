@@ -12,7 +12,7 @@
 //   goose run tools/dr_gameday.goose -- --selftest
 //   goose run tools/dr_gameday.goose -- --out <receipt.json> --pub-out <pub.pem> [--sla-ttfw-ms 5000] [--sla-e2e-ms 60000]
 //   goose run tools/dr_gameday.goose -- --verify <receipt.json> --pub <pub.pem> [--allow-failed]
-import std, os, json, base64, blake3, tls_crypto, gfork_prism, gfork_opt;
+import std, os, json, base64, blake3, cas, tls_crypto, gfork_prism, gfork_opt;
 
 const DR_RECEIPT_SCHEMA: const u8[:] = "gfork.dr_receipt.v2";
 
@@ -375,6 +375,7 @@ fn selftest() -> bool {
 fn main() {
     let av = args();
     var do_selftest = false;
+    var as_json = false;
     var allow_failed = false;
     var out_path: const u8[:] = "";
     var pub_out_path: const u8[:] = "";
@@ -384,8 +385,12 @@ fn main() {
     var sla_e2e_ms: i64 = 60000;
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" {
+        if av[i] == "--selftest" || av[i] == "--self-test" {
             do_selftest = true;
+        } else if av[i] == "--format=json" || av[i] == "--json" {
+            as_json = true;
+        } else if av[i] == "--format=text" {
+            as_json = false;
         } else if av[i] == "--allow-failed" {
             allow_failed = true;
         } else if av[i] == "--out" {
@@ -462,17 +467,32 @@ fn main() {
         if pub_out_path.len > 0 && !write_file(pub_out_path, pub_pem[..]) { exit(1); }
         let all_ok = c10.verdict == CertVerdict.Pass && c100.verdict == CertVerdict.Pass &&
                      c1tb.verdict == CertVerdict.Pass && pg_ok;
-        print("dr_gameday: EMIT 10GB=", verdict_str(c10.verdict), "(ttfw=", c10.ttfw_p9999_ms, "ms,e2e=", c10.e2e_rto_p99_ms,
-              "ms) 100GB=", verdict_str(c100.verdict), "(e2e=", c100.e2e_rto_p99_ms,
-              "ms) 1TB=", verdict_str(c1tb.verdict), "(e2e=", c1tb.e2e_rto_p99_ms, "ms)");
+        var rkey: u8[>..] = [];
+        cas::key_hex("dr_gameday1", claims[..], rkey);
+        let _ = cas::put_receipt(rkey[..], "dr_gameday", all_ok, claims[..]);
+        if as_json {
+            print(claims[..]);
+        } else {
+            print("dr_gameday: EMIT 10GB=", verdict_str(c10.verdict), "(ttfw=", c10.ttfw_p9999_ms, "ms,e2e=", c10.e2e_rto_p99_ms,
+                  "ms) 100GB=", verdict_str(c100.verdict), "(e2e=", c100.e2e_rto_p99_ms,
+                  "ms) 1TB=", verdict_str(c1tb.verdict), "(e2e=", c1tb.e2e_rto_p99_ms, "ms)");
+        }
         if !all_ok { exit(1); }
         return;
     }
 
     if !do_selftest && av.len > 1 {
-        write_stderr("usage: dr_gameday [--selftest | --out <receipt.json> --pub-out <pub.pem> | --verify <receipt.json> --pub <pub.pem> [--allow-failed]]\n");
+        write_stderr("usage: dr_gameday [--self-test|--selftest] [--format=json] [--out <receipt.json> --pub-out <pub.pem> | --verify <receipt.json> --pub <pub.pem> [--allow-failed]]\n");
         exit(2);
     }
     assert(selftest());
-    print("dr_gameday: selftest PASS (10GB/100GB/1TB IMDP PASS, n=50 Inconclusive, tight-SLA Fail, schema+Ed25519 tamper rejected)");
+    let st_pay = "{\"schema\":\"gfork.dr_receipt.v2\",\"self_test\":true,\"ok\":true}";
+    var skey: u8[>..] = [];
+    cas::key_hex("dr_gameday_st1", st_pay, skey);
+    let _ = cas::put_receipt(skey[..], "dr_gameday", true, st_pay);
+    if as_json {
+        print(st_pay);
+    } else {
+        print("dr_gameday: selftest PASS (10GB/100GB/1TB IMDP PASS, n=50 Inconclusive, tight-SLA Fail, schema+Ed25519 tamper rejected)");
+    }
 }

@@ -434,7 +434,10 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
             args[0]->exprtype = sv.type;
             if (!sv.type || sv.type->kind != TY_SLICE || !IsU8(sv.type->sub))
                 Error(args[0], "__require_static requires a `const u8[:]` slice");
-            if (sv.unknown || !sv.Exact() || sv.Root() != nullptr)
+            auto id0 = Is<Ident>(args[0]);
+            bool unreached_param = in_unreached &&
+                ((sv.Root() && sv.Root()->isparam) || (id0 && id0->vdef && id0->vdef->isparam));
+            if (!unreached_param && (sv.unknown || !sv.Exact() || sv.Root() != nullptr))
                 Error(c, "shared_from_static requires static rodata (a string literal, `#embed_file`, or `#run` slice), not stack, heap, or mutable global memory");
             return VoidVal();
         }

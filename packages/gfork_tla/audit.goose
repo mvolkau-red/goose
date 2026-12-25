@@ -10,6 +10,7 @@ import fs;
 import path;
 import proc;
 import json;
+import cas;
 import csr;
 import core;
 import gfork_opt;
@@ -1100,5 +1101,11 @@ fn audit(spec: const u8[:], cfg: const u8[:], opts: const AuditOpts&, rep: Audit
     }
 
     format_audit_outputs(rep);
+    // `53A-VERIF-COORDINATOR`: Emit canonical `gfork.receipt.v1` envelope wrapping `summary_json`!
+    if rep.summary_json.len > 0 {
+        var akey: u8[>..] = [];
+        cas::key_hex("tla_audit_rcpt1", rep.summary_json[..], akey);
+        let _ = cas::put_receipt(akey[..], "gfork_tla::audit", rep.ok, rep.summary_json[..]);
+    }
     return rep.ok;
 }
