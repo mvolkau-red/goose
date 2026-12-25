@@ -1,10 +1,8 @@
 // SECTOR-09: THE CUBE ATRIUM — Playable Win32 + Headless Multi-GPU + Black-Box P3 Livestream Ad Runner
 // (`examples/games_pilot/main.goose`)
 // Controls (Interactive Win32):
-//   WASD / Arrows = Move | Space = Jump (buffered Q3 strafe-jump) | Mouse = Look (click to capture, ESC to release)
-//   Left-Click    = Fire Rocket Launcher (shoot floor + jump = Rocket Jump! Carves destructible pillars/crates!)
-//   T = Toggle Black-Box P3 Ad Translation | Tab = Split Raw vs P3 | C = Cycle Consumer Ad Campaign
-//   V = Toggle Live CCTV Drone POV | M = Toggle Blind ML Matte | R = Reset Arena | F1 = Slow-Mo
+//   WASD = Move | Space = Jump (Q3 strafe-jump) | Mouse = Look | LMB = Fire Rocket Launcher | R = Reload Drum
+//   T = Emulate Stream Ads (ON/OFF) | Tab = Split Raw|P3 | M = ML Matte | C = Cycle Ad Creative | ESC = Menu
 import std, time, os, fs, gpu;
 import gfork_win from "../../packages/gfork_win";
 import world;
@@ -12,6 +10,25 @@ import gsim;
 import render_gpu;
 import p3_ml;
 import percept;
+import ui_futamura;
+
+fn build_spec_from_menu(m: const ui_futamura::MenuState&) -> p3_ml::AdCreativeSpec {
+    var s = p3_ml::AdCreativeSpec {
+        preset: m.ad_preset,
+        custom_h1_len: m.custom_h1_len,
+        custom_h2_len: m.custom_h2_len,
+    };
+    for i in 0..24 { s.custom_h1[i] = m.custom_h1[i]; }
+    for i in 0..28 { s.custom_h2[i] = m.custom_h2[i]; }
+    return s;
+}
+
+fn blend_for_mood(mood: i64) -> p3_ml::AdBlendConfig {
+    if mood == 1 { return p3_ml::blend_profile_preset("subtle"); }
+    if mood == 2 { return p3_ml::blend_profile_preset("clarity"); }
+    if mood == 3 { return p3_ml::blend_profile_preset("vivid"); }
+    return p3_ml::blend_profile_preset("cinema");
+}
 
 // Writes canonical Win32 XRGB8888/BGRA `u32[:]` framebuffer to lossless binary PPM (`P6`).
 fn write_ppm_bgra(path: const u8[:], fb: const u32[:], w: i64, h: i64) -> bool {
@@ -104,6 +121,10 @@ fn main() {
     var blend_prof: u8[>..] = [];
     var blend_cfg_path: u8[>..] = [];
     var rec_dir: u8[>..] = [];
+    var rec_menu_path: u8[>..] = [];
+    var ad_preset_cli: i64 = 0;
+    var custom_h1_cli: u8[>..] = [];
+    var custom_h2_cli: u8[>..] = [];
     var rec_stride: i64 = 1;
     let av = args();
     var ai: i64 = 1;
@@ -133,6 +154,22 @@ fn main() {
         } else if av[ai] == "--blend-cfg" && ai + 1 < av.len {
             blend_cfg_path.clear(); blend_cfg_path.append(av[ai + 1]);
             ai += 1;
+        } else if av[ai] == "--ad-preset" && ai + 1 < av.len {
+            let v, ok = parse_int(av[ai + 1]);
+            if ok && v >= 0 && v <= 5 { ad_preset_cli = v; }
+            ai += 1;
+        } else if av[ai] == "--custom-h1" && ai + 1 < av.len {
+            custom_h1_cli.clear(); custom_h1_cli.append(av[ai + 1]);
+            ad_preset_cli = 5;
+            ai += 1;
+        } else if av[ai] == "--custom-h2" && ai + 1 < av.len {
+            custom_h2_cli.clear(); custom_h2_cli.append(av[ai + 1]);
+            ad_preset_cli = 5;
+            ai += 1;
+        } else if av[ai] == "--record-menu" && ai + 1 < av.len {
+            rec_menu_path.clear(); rec_menu_path.append(av[ai + 1]);
+            headless = true;
+            ai += 1;
         } else if av[ai] == "--stride" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
             if ok && v >= 1 && v <= 16 { rec_stride = v; }
@@ -159,14 +196,27 @@ fn main() {
     assert(kok);
     print("ACTIVE_GPU: backend=", gpu::backend(ctx), " tier=", gpu::memory_tier(ctx), " res=", w, "x", h);
 
-    // Initialize World + 120 Hz Q3 Arena Sim + Strictly Black-Box P3 Livestream Ad Engine!
+    // Initialize World + 120 Hz Q3 Arena Sim + Futamura Menu State + Black-Box P3 Livestream Ad Engine!
     var aw = world::ArenaWorld {};
     world::build_sector09(aw);
     var st = gsim::ArenaSim {};
     gsim::sim_init_scene(st, 909, scene_id);
 
-    let ad_bank, ok_bank = p3_ml::build_ad_bank_shared();
-    defer shared_release<u8>(ad_bank);
+    var menu = ui_futamura::MenuState {};
+    ui_futamura::menu_init_defaults(menu);
+    menu.ad_preset = ad_preset_cli;
+    if !enable_p3 { menu.embed_mode = ui_futamura::EMBED_OFF; }
+    if custom_h1_cli.len > 0 {
+        menu.custom_h1_len = min(custom_h1_cli.len, 16);
+        for i in 0..menu.custom_h1_len { menu.custom_h1[i] = ui_futamura::to_upper_ascii(custom_h1_cli[i]); }
+    }
+    if custom_h2_cli.len > 0 {
+        menu.custom_h2_len = min(custom_h2_cli.len, 22);
+        for i in 0..menu.custom_h2_len { menu.custom_h2[i] = ui_futamura::to_upper_ascii(custom_h2_cli[i]); }
+    }
+
+    let init_spec = build_spec_from_menu(menu);
+    var ad_bank, ok_bank = p3_ml::build_ad_bank_custom(init_spec);
     assert(ok_bank);
     var p3_st = p3_ml::P3StreamEngine {};
     p3_ml::engine_init(p3_st, w, h);
@@ -175,8 +225,12 @@ fn main() {
     } else {
         let _ = p3_ml::load_blend_cfg("examples/games_pilot/ad_blend.cfg", p3_st.blend);
     }
+    let base_blend = p3_st.blend;
     if blend_prof.len > 0 {
         p3_st.blend = p3_ml::blend_profile_preset(blend_prof[..]);
+        if blend_prof[..] == "subtle" { menu.blend_mood = 1; }
+        else if blend_prof[..] == "clarity" { menu.blend_mood = 2; }
+        else if blend_prof[..] == "vivid" { menu.blend_mood = 3; }
     }
 
     // Allocate VRAM buffers ONCE (0 heap/VRAM allocs in frame loop!)
@@ -297,6 +351,12 @@ fn main() {
                 }
                 rec_i += 1;
             }
+            if rec_menu_path.len > 0 && fi == min(12, n_frames - 1) {
+                if enable_p3 { copy_from<u32>(disp_fb[0..(w * h)], p3_fb[0..(w * h)]); }
+                else { copy_from<u32>(disp_fb[0..(w * h)], host_fb[0..(w * h)]); }
+                ui_futamura::render_menu_overlay(disp_fb[..], w, h, menu, st.player.frags, st.player_deaths, st.target_frags, st.match_won);
+                assert(write_ppm_bgra(rec_menu_path[..], disp_fb[..], w, h));
+            }
         }
         let avg_k = total_kms / n_frames;
         let avg_ge = total_gpu_e2e / n_frames;
@@ -320,16 +380,18 @@ fn main() {
                   " biome_chroma=", last_audit.biome_harmony, " pass=", last_audit.pass_all);
         }
     } else {
-        // Interactive Playable Win32 Window Mode (live Q3 Rocket Arena + real-time Black-Box P3!)
-        let wh = gfork_win::open("SECTOR-09: THE CUBE ATRIUM [Gfork Q3 + Black-Box P3] | WASD+Space LMB=Rocket T=P3 Tab=Split C=Ad V=CCTV M=Matte", w as! i32, h as! i32);
+        // Interactive Playable Win32 Window Mode: Futamura Start/Pause Menu + Complete Match Loop + Live Stream Ad Emulation!
+        let wh = gfork_win::open("SECTOR-09: THE CUBE ATRIUM | [T] Emulate Stream Ads  [Tab] Split  [C] Ad  [R] Reload  [ESC] Menu", w as! i32, h as! i32);
         assert(wh != 0);
         defer gfork_win::close(wh);
-        var in_st: i32[8] = [0; 8];
+        gfork_win::set_capture(wh, 0);
+        gsim::sim_init_scene(st, 909, 1);
+
+        var in_st: i32[16] = [0; 16];
+        var ch_buf: i32[64] = [0; 64];
         var pov_cctv = false;
-        var show_p3 = true;
-        var split_mode = false;
-        var show_matte = false;
         var slowmo = false;
+        var pending_reload = false;
         var prev_t = clock();
         var acc_t: f64 = 0.0;
         var fcount: i64 = 0;
@@ -340,43 +402,110 @@ fn main() {
             prev_t = now;
             if dt_frame > 0.05 { dt_frame = 0.05; }
             if slowmo { dt_frame *= 0.35; }
-            acc_t += dt_frame;
 
             let keys = in_st[0];
             let mdx = in_st[1];
             let mdy = in_st[2];
             let mbtns = in_st[3];
             let hk = in_st[4];
-            if (hk & gfork_win::HK_TOGGLE_P3) != 0 { show_p3 = !show_p3; }
-            if (hk & gfork_win::HK_SPLIT_VIEW) != 0 { split_mode = !split_mode; }
-            if (hk & gfork_win::HK_NEXT_AD) != 0 { p3_st.campaign = (p3_st.campaign + 1) % 3; }
-            if (hk & gfork_win::HK_MATTE_INSET) != 0 { show_matte = !show_matte; }
-            if (hk & gfork_win::HK_CCTV_CAM) != 0 { pov_cctv = !pov_cctv; }
-            if (hk & gfork_win::HK_SLOWMO) != 0 { slowmo = !slowmo; }
-            if (hk & gfork_win::HK_RESET_ARENA) != 0 {
-                world::build_sector09(aw);
-                gsim::sim_init(st, 909);
+            let win_w = max(1, in_st[6] as i64);
+            let win_h = max(1, in_st[7] as i64);
+            let mx_fb = clamp((in_st[8] * w) / win_w, 0, w - 1);
+            let my_fb = clamp((in_st[9] * h) / win_h, 0, h - 1);
+            let click_l = (in_st[10] & gfork_win::MBTN_LEFT) != 0;
+            let captured = in_st[11] != 0;
+            let nav = in_st[12];
+            let n_chars = gfork_win::poll_chars(wh, ch_buf[..]) as i64;
+
+            if menu.screen != ui_futamura::SCREEN_PLAY {
+                ui_futamura::menu_handle_input(menu, w, h, mx_fb, my_fb, click_l, nav, ch_buf[..], n_chars);
+                if menu.want_quit { break; }
+                if menu.want_start || menu.want_restart {
+                    world::build_sector09(aw);
+                    aw.dirty_gpu = true;
+                    gsim::sim_init_match(st, 909, menu.difficulty as! i32, menu.bot_count);
+                    p3_ml::engine_init(p3_st, w, h);
+                    p3_st.blend = if menu.blend_mood == 0 { base_blend } else { blend_for_mood(menu.blend_mood) };
+                    menu.screen = ui_futamura::SCREEN_PLAY;
+                    acc_t = 0.0;
+                    pending_reload = false;
+                    gfork_win::set_capture(wh, 1);
+                } else if menu.want_resume {
+                    st.difficulty = menu.difficulty as! i32;
+                    st.active_bots = menu.bot_count;
+                    menu.screen = ui_futamura::SCREEN_PLAY;
+                    acc_t = 0.0;
+                    pending_reload = false;
+                    gfork_win::set_capture(wh, 1);
+                } else if menu.screen == ui_futamura::SCREEN_START {
+                    // Calm live atrium sweep behind Start Menu so Ad Preset / Custom Text updates visibly in real time!
+                    st.player.yaw += (0.14 * dt_frame) as! f32;
+                    st.time_s += dt_frame as! f32;
+                }
+            } else {
+                // Active Match Gameplay
+                if (nav & gfork_win::NAV_ESC) != 0 || !captured {
+                    menu.screen = ui_futamura::SCREEN_PAUSE;
+                    menu.editing_field = 0;
+                    pending_reload = false;
+                    gfork_win::set_capture(wh, 0);
+                } else {
+                    if (hk & gfork_win::HK_TOGGLE_P3) != 0 {
+                        menu.embed_mode = if menu.embed_mode == ui_futamura::EMBED_OFF { ui_futamura::EMBED_LIVE } else { ui_futamura::EMBED_OFF };
+                    }
+                    if (hk & gfork_win::HK_SPLIT_VIEW) != 0 {
+                        menu.embed_mode = if menu.embed_mode == ui_futamura::EMBED_SPLIT { ui_futamura::EMBED_LIVE } else { ui_futamura::EMBED_SPLIT };
+                    }
+                    if (hk & gfork_win::HK_MATTE_INSET) != 0 {
+                        menu.embed_mode = if menu.embed_mode == ui_futamura::EMBED_MATTE { ui_futamura::EMBED_LIVE } else { ui_futamura::EMBED_MATTE };
+                    }
+                    if (hk & gfork_win::HK_NEXT_AD) != 0 {
+                        menu.ad_preset = (menu.ad_preset + 1) % 6;
+                        menu.ad_dirty = true;
+                    }
+                    if (hk & gfork_win::HK_CCTV_CAM) != 0 { pov_cctv = !pov_cctv; }
+                    if (hk & gfork_win::HK_SLOWMO) != 0 { slowmo = !slowmo; }
+                    if (hk & gfork_win::HK_RESET_ARENA) != 0 { pending_reload = true; }
+
+                    acc_t += dt_frame;
+                    var pinp = gsim::PlayerInput {
+                        fwd:     (if (keys & gfork_win::KEY_W) != 0 { 1.0 } else { 0.0 }) - (if (keys & gfork_win::KEY_S) != 0 { 1.0 } else { 0.0 }),
+                        strafe:  (if (keys & gfork_win::KEY_D) != 0 { 1.0 } else { 0.0 }) - (if (keys & gfork_win::KEY_A) != 0 { 1.0 } else { 0.0 }),
+                        yaw_d:   mdx * 0.0026,
+                        pitch_d: -mdy * 0.0026,
+                        jump:    (keys & gfork_win::KEY_JUMP) != 0,
+                        fire:    (mbtns & gfork_win::MBTN_LEFT) != 0,
+                        reload:  pending_reload,
+                    };
+                    var stepped = false;
+                    while acc_t >= gsim::DT {
+                        gsim::sim_step(st, aw, pinp);
+                        pinp.yaw_d = 0.0; pinp.pitch_d = 0.0; pinp.reload = false;
+                        pending_reload = false;
+                        acc_t -= gsim::DT;
+                        stepped = true;
+                    }
+                    if !stepped && (mdx != 0 || mdy != 0) {
+                        st.player.yaw += pinp.yaw_d;
+                        st.player.pitch = gsim::clamp_f32(st.player.pitch + pinp.pitch_d, -1.42, 1.42);
+                    }
+                    if st.match_over {
+                        menu.screen = ui_futamura::SCREEN_END;
+                        gfork_win::set_capture(wh, 0);
+                    }
+                }
             }
 
-            var pinp = gsim::PlayerInput {
-                fwd:     (if (keys & gfork_win::KEY_W) != 0 { 1.0 } else { 0.0 }) - (if (keys & gfork_win::KEY_S) != 0 { 1.0 } else { 0.0 }),
-                strafe:  (if (keys & gfork_win::KEY_D) != 0 { 1.0 } else { 0.0 }) - (if (keys & gfork_win::KEY_A) != 0 { 1.0 } else { 0.0 }),
-                yaw_d:   mdx * 0.0028,
-                pitch_d: -mdy * 0.0028,
-                jump:    (keys & gfork_win::KEY_JUMP) != 0,
-                fire:    (mbtns & gfork_win::MBTN_LEFT) != 0,
-            };
-            var stepped = false;
-            while acc_t >= gsim::DT {
-                gsim::sim_step(st, aw, pinp);
-                pinp.yaw_d = 0.0; pinp.pitch_d = 0.0;
-                acc_t -= gsim::DT;
-                stepped = true;
+            if menu.ad_dirty {
+                shared_release<u8>(ad_bank);
+                let nspec = build_spec_from_menu(menu);
+                let nb, ok_nb = p3_ml::build_ad_bank_custom(nspec);
+                assert(ok_nb);
+                ad_bank = nb;
+                p3_st.blend = if menu.blend_mood == 0 { base_blend } else { blend_for_mood(menu.blend_mood) };
+                menu.ad_dirty = false;
             }
-            if !stepped && (mdx != 0 || mdy != 0) {
-                st.player.yaw += pinp.yaw_d;
-                st.player.pitch = gsim::clamp_f32(st.player.pitch + pinp.pitch_d, -1.42, 1.42);
-            }
+
             if aw.dirty_gpu {
                 gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
                 gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
@@ -386,33 +515,42 @@ fn main() {
                                                        d_fb, d_gbuf, st, aw, w, h, pov_cctv, scene_f[..], host_fb[..], host_gbuf[..], false);
             d_fb = d_fb_n; d_gbuf = d_gbuf_n;
 
-            if show_p3 {
+            if menu.embed_mode != ui_futamura::EMBED_OFF {
                 let _ = p3_ml::p3_translate_stream_frame(host_fb[..], w, h, fcount, ad_bank, p3_st, p3_fb[..], p3_matte[..]);
-                if show_matte {
+                if menu.embed_mode == ui_futamura::EMBED_MATTE {
                     for i in 0..(w * h) {
                         let m = p3_matte[i];
                         disp_fb[i] = if m == 1 { 0xFF30E8FF } else if m == 2 { 0xFFFF65E0 } else if m == 3 { 0xFF45FF78 } else { p3_fb[i] };
                     }
-                    let _ = gfork_win::present_bgra(wh, disp_fb[..], w as! i32, h as! i32);
-                } else if split_mode {
+                } else if menu.embed_mode == ui_futamura::EMBED_SPLIT {
                     let mid = w / 2;
                     for y in 0..h {
                         let r = y * w;
                         for x in 0..w {
-                            disp_fb[r + x] = if x == mid { 0xFF20F0E8 } else if x < mid { host_fb[r + x] } else { p3_fb[r + x] };
+                            disp_fb[r + x] = if x == mid { 0xFFC8A464 } else if x < mid { host_fb[r + x] } else { p3_fb[r + x] };
                         }
                     }
-                    let _ = gfork_win::present_bgra(wh, disp_fb[..], w as! i32, h as! i32);
                 } else {
-                    let _ = gfork_win::present_bgra(wh, p3_fb[..], w as! i32, h as! i32);
+                    copy_from<u32>(disp_fb[0..(w * h)], p3_fb[0..(w * h)]);
                 }
             } else {
-                let _ = gfork_win::present_bgra(wh, host_fb[..], w as! i32, h as! i32);
+                copy_from<u32>(disp_fb[0..(w * h)], host_fb[0..(w * h)]);
             }
+
+            if menu.screen == ui_futamura::SCREEN_PLAY {
+                ui_futamura::render_play_hud_bar(disp_fb[..], w, h, menu, st.player.frags, st.player_deaths,
+                                                 st.target_frags, st.player.hp, st.player.armor, st.player.ammo,
+                                                 st.player.clip, st.player.alive, st.player.respawn_t);
+            } else {
+                ui_futamura::render_menu_overlay(disp_fb[..], w, h, menu, st.player.frags, st.player_deaths,
+                                                 st.target_frags, st.match_won);
+            }
+            let _ = gfork_win::present_bgra(wh, disp_fb[..], w as! i32, h as! i32);
             fcount += 1;
         }
         print("INTERACTIVE_DONE frames=", fcount);
     }
+    shared_release<u8>(ad_bank);
     gpu::free<u32>(d_fb);
     gpu::free<u32>(d_gbuf);
 }
