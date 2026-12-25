@@ -1515,3 +1515,72 @@ fn unpack_gbuf(gbuf: const u32[:], w: i64, gt_inst: u16[:], gt_u8: u8[:], gt_v8:
         }
     }
 }
+
+// ============================================================================
+// Canonical Multi-GPU Open, World Upload & 2-Pass CCTV+Main Dispatch Helpers
+// (Single source of truth shared by `main`, `verify`, `visual_vopr_pilot`, `p3_mobo`, & `trainer`!)
+// ============================================================================
+fn open_arena_gpu(use_igpu: bool, has_igpu: bool, igpu_idx: i64, use_cuda: bool) -> linear gpu::DeviceContext, bool {
+    if use_igpu && has_igpu { return gpu::open_backend(igpu_idx as! i32, gpu::Backend.Vulkan); }
+    if use_cuda { return gpu::open_backend(0, gpu::Backend.Cuda); }
+    let vk, ok_vk = gpu::open_backend(0, gpu::Backend.Vulkan);
+    if ok_vk { return vk, true; }
+    gpu::close(vk);
+    return gpu::open_best();
+}
+
+fn open_vulkan_or_best() -> linear gpu::DeviceContext, bool {
+    return open_arena_gpu(false, false, -1, false);
+}
+
+fn upload_world_if_dirty(ctx: const gpu::DeviceContext&, d_macro: const gpu::GpuBuf<u32>&,
+                         d_bricks: const gpu::GpuBuf<u32>&, aw: world::ArenaWorld&) {
+    if !aw.dirty_gpu { return; }
+    gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
+    gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
+    aw.dirty_gpu = false;
+}
+
+fn dispatch_arena_pair(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
+                       d_macro: const gpu::GpuBuf<u32>&, d_bricks: const gpu::GpuBuf<u32>&,
+                       d_scene: const gpu::GpuBuf<f32>&, d_cctv: const gpu::GpuBuf<u32>&,
+                       d_cctv_g: const gpu::GpuBuf<u32>&,
+                       d_fb: const gpu::GpuBuf<u32>&, d_gbuf: const gpu::GpuBuf<u32>&,
+                       st: const gsim::ArenaSim&, aw: const world::ArenaWorld&,
+                       w: i64, h: i64, pov_cctv: bool,
+                       scene_f: f32[:], host_fb: u32[:], host_gbuf: u32[:],
+                       need_gbuf: bool) -> f32 {
+    pack_scene_uniforms(st, aw, true, scene_f);
+    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+    let a1: u64[14] = [
+        gpu::arg_u32(CCTV_W as! u32), gpu::arg_u32(CCTV_H as! u32),
+        gpu::buf_ptr<u32>(d_macro),  gpu::arg_u32(world::MACRO_N as! u32),
+        gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
+        gpu::buf_ptr<f32>(d_scene),  gpu::arg_u32(SCENE_F_LEN as! u32),
+        gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((CCTV_W * CCTV_H) as! u32),
+        gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((CCTV_W * CCTV_H) as! u32),
+        gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((CCTV_W * CCTV_H) as! u32),
+    ];
+    var p1 = gpu::begin_compute(ctx);
+    gpu::dispatch(p1, k, ((CCTV_W + 15) / 16) as! u32, ((CCTV_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, a1[..]);
+    let _, ms1 = gpu::end_compute(p1);
+
+    pack_scene_uniforms(st, aw, pov_cctv, scene_f);
+    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+    let a2: u64[14] = [
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::buf_ptr<u32>(d_macro),  gpu::arg_u32(world::MACRO_N as! u32),
+        gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
+        gpu::buf_ptr<f32>(d_scene),  gpu::arg_u32(SCENE_F_LEN as! u32),
+        gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((CCTV_W * CCTV_H) as! u32),
+        gpu::buf_ptr<u32>(d_fb),     gpu::arg_u32((w * h) as! u32),
+        gpu::buf_ptr<u32>(d_gbuf),   gpu::arg_u32((w * h) as! u32),
+    ];
+    var p2 = gpu::begin_compute(ctx);
+    gpu::dispatch(p2, k, ((w + 15) / 16) as! u32, ((h + 15) / 16) as! u32, 1, 16, 16, 1, 0, a2[..]);
+    let _, ms2 = gpu::end_compute(p2);
+
+    gpu::readback_u32s(ctx, d_fb, host_fb);
+    if need_gbuf { gpu::readback_u32s(ctx, d_gbuf, host_gbuf); }
+    return ms1 + ms2;
+}

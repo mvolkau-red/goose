@@ -8,24 +8,19 @@
 //      state-space + `FlowHarness` stripped to `0 B` in `--release`), A5 (`--unslop` clean).
 //   3. Strictly Black-Box P3 Livestream Evaluation on real GPU-rendered frames (static + moving bot-back recall,
 //      < 2.0% foreground bleed, DtACI latency guard, T-MAC LUT range safety).
-import std, math, time, gpu, vsimd, gfork_ml, gfork_opt;
+import std, math, time, os, gpu, vsimd, gfork_ml, gfork_opt;
 import world;
 import gsim;
 import render_gpu;
 import p3_ml;
 import percept;
+import ui_layout;
 import ui_futamura;
+import replay;
 
 // Compile-time Axiom A3 effect proofs on both AVX2 `f32x8` Futamura-baked P3 neural networks!
 #assert !effects<p3_ml::P3SurfDet_infer_f32>().has(Alloc) && !effects<p3_ml::P3SurfDet_infer_f32>().has(Blocking);
 #assert !effects<p3_ml::P3OccMlp_infer_f32>().has(Alloc)  && !effects<p3_ml::P3OccMlp_infer_f32>().has(Blocking);
-
-fn open_verify_gpu() -> linear gpu::DeviceContext, bool {
-    let vk, ok_vk = gpu::open_backend(0, gpu::Backend.Vulkan);
-    if ok_vk { return vk, true; }
-    gpu::close(vk);
-    return gpu::open_best();
-}
 
 // 1. Q3 Physics Kill Gates: Crisp Non-Glassy Landing + Rocket Jump + Destruction + 300-Tick Determinism
 fn verify_q3_physics() {
@@ -150,80 +145,13 @@ fn verify_axioms_ml_and_sm() {
     print("GATE_TMAC_AND_DTACI_OK breaches=", breaches);
 }
 
-fn dispatch_verify_gpu(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
-                       d_macro: const gpu::GpuBuf<u32>&, d_bricks: const gpu::GpuBuf<u32>&,
-                       d_scene: const gpu::GpuBuf<f32>&, d_cctv: const gpu::GpuBuf<u32>&,
-                       d_cctv_g: const gpu::GpuBuf<u32>&, d_fb: const gpu::GpuBuf<u32>&,
-                       d_gbuf: const gpu::GpuBuf<u32>&,
-                       st: const gsim::ArenaSim&, aw: const world::ArenaWorld&,
-                       w: i64, h: i64, scene_f: f32[:], host_fb: u32[:], host_gbuf: u32[:]) {
-    render_gpu::pack_scene_uniforms(st, aw, true, scene_f[..]);
-    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-    let a1: u64[14] = [
-        gpu::arg_u32(render_gpu::CCTV_W as! u32), gpu::arg_u32(render_gpu::CCTV_H as! u32),
-        gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-        gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-        gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-    ];
-    var p1 = gpu::begin_compute(ctx);
-    gpu::dispatch(p1, kern, ((render_gpu::CCTV_W + 15) / 16) as! u32, ((render_gpu::CCTV_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, a1[..]);
-    let _, _ = gpu::end_compute(p1);
-
-    render_gpu::pack_scene_uniforms(st, aw, false, scene_f[..]);
-    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-    let a2: u64[14] = [
-        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
-        gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-        gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-        gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32((w * h) as! u32),
-        gpu::buf_ptr<u32>(d_gbuf), gpu::arg_u32((w * h) as! u32),
-    ];
-    var p2 = gpu::begin_compute(ctx);
-    gpu::dispatch(p2, kern, ((w + 15) / 16) as! u32, ((h + 15) / 16) as! u32, 1, 16, 16, 1, 0, a2[..]);
-    let _, _ = gpu::end_compute(p2);
-    gpu::readback_u32s(ctx, d_fb, host_fb[..]);
-    gpu::readback_u32s(ctx, d_gbuf, host_gbuf[..]);
-}
-
 const VW: i64 = 960;
 const VH: i64 = 540;
-
-fn audit_verify_frame(p3_fb: const u32[:], host_gbuf: const u32[:], p3_st: const p3_ml::P3StreamEngine&,
-                      gt_inst: u16[:], gt_u8: u8[:], gt_v8: u8[:], fg_m: u8[:],
-                      slot_h: f64[:], slot_v: u8[:],
-                      vts: gfork_opt::VisualTemporalState&, vth: const gfork_opt::VisualThresholds&,
-                      fi: i64, vrep: gfork_opt::VisualReport&) {
-    render_gpu::unpack_gbuf(host_gbuf, VW, gt_inst, gt_u8, gt_v8, fg_m);
-    let _ = gfork_opt::audit_visual_frame(p3_fb, gt_inst, p3_st.slot_map[..], fg_m, VW, VH, 909, fi, vth, vrep);
-    for s in 0..16 { slot_v[s] = 0; }
-    for si in 0..p3_ml::MAX_SLOTS {
-        let s_tag = si + 1;
-        if p3_st.slots[si].active && p3_st.slots[si].hg.valid && p3_st.slots[si].missed == 0 {
-            if s_tag < 16 {
-                slot_v[s_tag] = 1;
-                for hi in 0..8 { slot_h[s_tag * 8 + hi] = p3_st.slots[si].hg.h[hi]; }
-            }
-            let _ = gfork_opt::audit_quad_geometry_th(s_tag, 909, fi, p3_st.slots[si].last_qx, p3_st.slots[si].last_qy, p3_st.slots[si].hg.h, vth, vrep);
-            if p3_st.slots[si].cls == 1 {
-                let _ = gfork_opt::audit_temporal_quad(vts, s_tag, 909, fi, p3_st.slots[si].last_qx, p3_st.slots[si].last_qy, vth, vrep);
-            }
-        } else if s_tag < 16 {
-            gfork_opt::reset_temporal_slot(vts, s_tag);
-        }
-    }
-    let _ = gfork_opt::audit_uv_field_reprojection(gt_inst, gt_u8, gt_v8, p3_st.slot_map[..], fg_m,
-                                                   slot_h, slot_v, VW, VH, 909, fi, vth, vrep);
-}
 
 // 3. End-to-End Live GPU + Strictly Black-Box P3 Livestream Gate!
 fn verify_live_blackbox_p3() {
     let w: i64 = VW; let h: i64 = VH; let n_frames: i64 = 24;
-    let ctx, ok_gpu = open_verify_gpu();
+    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
     defer gpu::close(ctx);
     assert(ok_gpu);
     let bdl = gpu_bundle(render_gpu::k_render_arena);
@@ -264,13 +192,9 @@ fn verify_live_blackbox_p3() {
     var p3_fb: u32[>..]     = []; p3_fb.resize(w * h, 0);
     var p3_matte: u8[>..]   = []; p3_matte.resize(w * h, 0);
 
-    gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-    gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-    aw.dirty_gpu = false;
+    render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
 
-    var gt_static: i64 = 0; var hit_static: i64 = 0;
-    var gt_bot: i64 = 0;    var hit_bot: i64 = 0;
-    var gt_fg: i64 = 0;     var bleed_fg: i64 = 0;
+    var acc = p3_ml::P3EvalAccum {};
     var sum_ms: f64 = 0.0;
     var vts = gfork_opt::VisualTemporalState {};
     let vth = gfork_opt::VisualThresholds {};
@@ -289,8 +213,6 @@ fn verify_live_blackbox_p3() {
     var gt_u8:   u8[>..]  = []; gt_u8.resize(w * h, 0);
     var gt_v8:   u8[>..]  = []; gt_v8.resize(w * h, 0);
     var fg_m:    u8[>..]  = []; fg_m.resize(w * h, 0);
-    var slot_h:  f64[128] = [0.0; 128];
-    var slot_v:  u8[16]   = [0; 16];
     var last_vrep = gfork_opt::VisualReport {};
     var dig_run1: u64 = 0;
 
@@ -299,30 +221,19 @@ fn verify_live_blackbox_p3() {
             let inp = gsim::demo_director_input(st);
             gsim::sim_step(st, aw, inp);
         }
-        if aw.dirty_gpu {
-            gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-            gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-            aw.dirty_gpu = false;
-        }
-        dispatch_verify_gpu(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf,
-                            st, aw, w, h, scene_f[..], host_fb[..], host_gbuf[..]);
+        render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
+        let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                d_fb, d_gbuf, st, aw, w, h, false, scene_f[..], host_fb[..], host_gbuf[..], true);
 
         // Strictly black-box call!
         let tel = p3_ml::p3_translate_stream_frame(host_fb[..], w, h, fi, ad_bank, p3_st, p3_fb[..], p3_matte[..]);
         sum_ms += tel.pipe_ms;
-        for i in 0..(w * h) {
-            let gb = host_gbuf[i];
-            let sid = gb & 15;
-            let is_fg = (gb >> 4) & 1;
-            let mv = p3_matte[i];
-            if sid >= 1 && sid <= 4 { gt_static += 1; if mv == 1 { hit_static += 1; } }
-            else if sid >= 6 && sid <= 9 { gt_bot += 1; if mv == 2 { hit_bot += 1; } }
-            if is_fg != 0 { gt_fg += 1; if mv == 1 || mv == 2 { bleed_fg += 1; } }
-        }
+        p3_ml::eval_gbuf_frame(host_gbuf[..], p3_matte[..], w * h, acc);
         // Continuous 98/2 Visual-VOPR audit across every frame (Panoptic + UV Reproj/Skew + Temporal Jitter + Rim Bleed + Replay)!
+        render_gpu::unpack_gbuf(host_gbuf[..], w, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..]);
         var vrep = gfork_opt::VisualReport {};
-        audit_verify_frame(p3_fb[..], host_gbuf[..], p3_st, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..],
-                           slot_h[..], slot_v[..], vts, vth, fi, vrep);
+        p3_ml::audit_p3_visual_frame(p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..], p3_st,
+                                     vts, vth, w, h, 909, fi, 1, vrep);
         if fi < 8 { dig_run1 = gfork_opt::visual_replay_digest_frame(dig_run1, p3_fb[..], p3_st.slot_map[..], w, h, vrep); }
         if vrep.max_temp_jitter_px > max_jit_px { max_jit_px = vrep.max_temp_jitter_px; }
         if vrep.max_ang_wobble_deg > max_wob_deg { max_wob_deg = vrep.max_ang_wobble_deg; }
@@ -346,32 +257,27 @@ fn verify_live_blackbox_p3() {
     // Deterministic 8-frame replay check (identical seed + fresh engine + identical audit MUST produce bit-exact digest!)
     world::build_sector09(aw);
     gsim::sim_init(st, 909);
-    gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-    gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-    aw.dirty_gpu = false;
+    render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
     p3_ml::engine_reset_cfg(p3_st, p3_st.cfg);
     var vts2 = gfork_opt::VisualTemporalState {};
     var dig_run2: u64 = 0;
     for fi in 0..8 {
         for _ in 0..4 { let inp = gsim::demo_director_input(st); gsim::sim_step(st, aw, inp); }
-        if aw.dirty_gpu {
-            gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-            gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-            aw.dirty_gpu = false;
-        }
-        dispatch_verify_gpu(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf,
-                            st, aw, w, h, scene_f[..], host_fb[..], host_gbuf[..]);
+        render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
+        let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                d_fb, d_gbuf, st, aw, w, h, false, scene_f[..], host_fb[..], host_gbuf[..], true);
         let _ = p3_ml::p3_translate_stream_frame(host_fb[..], w, h, fi, ad_bank, p3_st, p3_fb[..], p3_matte[..]);
+        render_gpu::unpack_gbuf(host_gbuf[..], w, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..]);
         var r2 = gfork_opt::VisualReport {};
-        audit_verify_frame(p3_fb[..], host_gbuf[..], p3_st, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..],
-                           slot_h[..], slot_v[..], vts2, vth, fi, r2);
+        p3_ml::audit_p3_visual_frame(p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..], p3_st,
+                                     vts2, vth, w, h, 909, fi, 1, r2);
         dig_run2 = gfork_opt::visual_replay_digest_frame(dig_run2, p3_fb[..], p3_st.slot_map[..], w, h, r2);
     }
     let det_ok = gfork_opt::audit_replay_determinism(909, 8, dig_run1, dig_run2, last_vrep) > 0.0;
 
-    let s_rec = (hit_static as f64) * 100.0 / max(1, gt_static);
-    let b_rec = (hit_bot as f64) * 100.0 / max(1, gt_bot);
-    let bleed = (bleed_fg as f64) * 100.0 / max(1, gt_fg);
+    let s_rec = (acc.hit_static as f64) * 100.0 / max(1, acc.gt_static);
+    let b_rec = (acc.hit_bot as f64) * 100.0 / max(1, acc.gt_bot);
+    let bleed = (acc.bleed_fg as f64) * 100.0 / max(1, acc.gt_fg);
     let avg_ms = sum_ms / n_frames;
     let aud = percept::audit_frame_perception(p3_fb[..], host_gbuf[..], p3_matte[..], w, h);
     var cfg_test = p3_ml::AdBlendConfig {};
@@ -423,7 +329,7 @@ fn verify_pass9_match_ui_and_custom_ads() {
     for _ in 0..140 { gsim::sim_step(st, aw, idle); }
     assert(st.player.clip == 4 && st.player.reload_anim == 0.0);
 
-    // Futamura Menu: stationary mouse never blocks keyboard DOWN; typing switches to CUSTOM TEXT; Pause Row 8 right-click quits!
+    // Futamura Menu: stationary mouse never blocks keyboard DOWN; typing switches to CUSTOM TEXT; Pause Row 10 hover/dead-gap/click exact!
     var m = ui_futamura::MenuState {};
     ui_futamura::menu_init_defaults(m);
     let no_ch: i32[1] = [0];
@@ -433,19 +339,69 @@ fn verify_pass9_match_ui_and_custom_ads() {
     assert(m.focus_row == 1);
     ui_futamura::menu_handle_input(m, 960, 540, r0.x + 10, r0.y + 5, false, 0, no_ch[..], 0); // stationary mouse
     assert(m.focus_row == 1);
-    let r6 = ui_futamura::slot_rect_px(7, 960, 540);
-    ui_futamura::menu_handle_input(m, 960, 540, r6.x + 10, r6.y + 5, true, 0, no_ch[..], 0);
+    let r8 = ui_futamura::slot_rect_px(9, 960, 540);
+    ui_futamura::menu_handle_input(m, 960, 540, r8.x + 10, r8.y + 5, true, 0, no_ch[..], 0);
     assert(m.editing_field == 1 && m.ad_preset == 5 && m.ad_dirty);
     let ch_a: i32[1] = ['!'];
     let prev_len = m.custom_h1_len;
-    ui_futamura::menu_handle_input(m, 960, 540, r6.x + 10, r6.y + 5, false, 0, ch_a[..], 1);
+    ui_futamura::menu_handle_input(m, 960, 540, r8.x + 10, r8.y + 5, false, 0, ch_a[..], 1);
     assert(m.custom_h1_len == min(prev_len + 1, 16));
     m.screen = ui_futamura::SCREEN_PAUSE; m.editing_field = 0;
-    let r8 = ui_futamura::slot_rect_px(9, 960, 540);
-    ui_futamura::menu_handle_input(m, 960, 540, r8.x + 12, r8.y + 5, true, 0, no_ch[..], 0);
+    let pb0 = ui_futamura::pause_btn_px(0, 960, 540);
+    let pb1 = ui_futamura::pause_btn_px(1, 960, 540);
+    // Dead-gap click between Restart and Quit must do nothing; hover over Quit must highlight Quit!
+    let gap_x = (pb0.x + pb0.w + pb1.x) / 2;
+    ui_futamura::menu_handle_input(m, 960, 540, gap_x, pb0.y + 5, true, 0, no_ch[..], 0);
+    assert(!m.want_restart && !m.want_quit);
+    ui_futamura::menu_handle_input(m, 960, 540, pb1.x + 12, pb1.y + 5, false, 0, no_ch[..], 0);
+    assert(m.focus_row == 10 && m.pause_quit_sel);
+    ui_futamura::menu_handle_input(m, 960, 540, pb0.x + 12, pb0.y + 5, true, 0, no_ch[..], 0);
     assert(m.want_restart && !m.want_quit);
-    ui_futamura::menu_handle_input(m, 960, 540, r8.x + r8.w / 2 + 20, r8.y + 5, true, 0, no_ch[..], 0);
+    ui_futamura::menu_handle_input(m, 960, 540, pb1.x + 12, pb1.y + 5, true, 0, no_ch[..], 0);
     assert(m.want_quit && !m.want_restart);
+
+    // Zero-trap `ui_layout::split_axis` degenerate bounds check (tiny span & negative gap stay inside + disjoint!)
+    let tiny_p = ui_layout::UiRect { x: 10, y: 20, w: 6, h: 12 };
+    let d_cons: ui_layout::UiConstraint[4] = [ui_layout::UiConstraint { kind: ui_layout::CON_FILL, val: 1 }; 4];
+    var d_out: ui_layout::UiRect[4] = [ui_layout::UiRect {}; 4];
+    assert(ui_layout::split_h(tiny_p, d_cons[..], 10, d_out[..]) == 4);
+    ui_layout::verify_siblings(tiny_p, d_out[..], 4);
+    assert(ui_layout::split_h(tiny_p, d_cons[..], -5, d_out[..]) == 4);
+    ui_layout::verify_siblings(tiny_p, d_out[..], 4);
+
+    // Replay Player Transport Bar: click Ad-Embed Hood ON/OFF toggle + timeline scrubber + speed + play/pause!
+    let rh = ui_futamura::replay_slot_px(3, 960, 540);
+    let rt = ui_futamura::replay_slot_px(1, 960, 540);
+    ui_futamura::replay_handle_input(m, 960, 540, rh.x + 8, rh.y + 4, true, 0);
+    assert(m.embed_mode == ui_futamura::EMBED_OFF);
+    ui_futamura::replay_handle_input(m, 960, 540, rh.x + 8, rh.y + 4, true, 0);
+    assert(m.embed_mode == ui_futamura::EMBED_LIVE);
+    ui_futamura::replay_handle_input(m, 960, 540, rt.x + rt.w / 2, rt.y + 4, true, 0);
+    assert(m.replay_seek_frac >= 0.45 && m.replay_seek_frac <= 0.55);
+
+    // Bit-exact `.s09rec` Replay Recorder -> Save -> Load -> Seek -> BLAKE3 Match Digest Proof!
+    var rec = replay::ReplayLog {};
+    replay::log_begin(rec, 909, 2, 4, true, 1);
+    world::build_sector09(aw);
+    gsim::sim_init_match(st, 909, 2, 4);
+    for t in 0..180 {
+        let raw_i = gsim::PlayerInput {
+            fwd: if t < 90 { 1.0 } else { -0.5 }, strafe: if (t & 16) != 0 { 0.7 } else { -0.7 },
+            yaw_d: 0.0085, pitch_d: if t < 30 { 0.002 } else { -0.001 },
+            jump: t == 12 || t == 80, fire: t == 40 || t == 120, reload: t == 130,
+        };
+        let q_i = replay::log_record_input(rec, raw_i);
+        gsim::sim_step(st, aw, q_i);
+    }
+    let dig_live = gsim::sim_digest(st, aw);
+    assert(replay::save_replay("_verify_tmp.s09rec", rec));
+    var loaded = replay::ReplayLog {};
+    assert(replay::load_replay("_verify_tmp.s09rec", loaded) && loaded.ticks.len == 180);
+    let _ = delete_file("_verify_tmp.s09rec");
+    var aw_r = world::ArenaWorld {}; var st_r = gsim::ArenaSim {};
+    assert(replay::seek_to(loaded, 180, aw_r, st_r) == 180);
+    let dig_rep = gsim::sim_digest(st_r, aw_r);
+    for i in 0..32 { assert(dig_live[i] == dig_rep[i]); }
 
     // Custom Ad Bank with 3-level mipmaps builds cleanly & is non-empty!
     var sp = p3_ml::AdCreativeSpec { preset: 5, custom_h1_len: 4, custom_h2_len: 4, .. };
@@ -454,7 +410,7 @@ fn verify_pass9_match_ui_and_custom_ads() {
     let cb, ok_cb = p3_ml::build_ad_bank_custom(sp);
     assert(ok_cb && shared_len<u8>(cb) == p3_ml::AD_BANK_BYTES);
     shared_release<u8>(cb);
-    print("GATE_PASS9_MATCH_UI_CUSTOM_AD_OK bots=5 clip=4 ui_rows=9 mip_bank_B=", p3_ml::AD_BANK_BYTES);
+    print("GATE_PASS9_MATCH_UI_REPLAY_OK bots=5 clip=4 ui_rows=11 replay_ticks=180 mip_bank_B=", p3_ml::AD_BANK_BYTES);
 }
 
 fn main() {

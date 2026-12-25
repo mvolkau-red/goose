@@ -95,9 +95,7 @@ fn capture_bank(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
     for sc in 1..4 {
         world::build_sector09(aw);
         gsim::sim_init_scene(st, 909, sc as! i32);
-        gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-        gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-        aw.dirty_gpu = false;
+        render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
 
         // Warm up scene slightly so rockets/bots/banner craters are actively in motion
         let total_sim = frames_per_scene * step_stride;
@@ -107,49 +105,10 @@ fn capture_bank(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
                 gsim::sim_step(st, aw, inp);
             }
             if (f % step_stride) != 0 { continue; }
-            if aw.dirty_gpu {
-                gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-                gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-                aw.dirty_gpu = false;
-            }
-            render_gpu::pack_scene_uniforms(st, aw, true, scene_f[..]);
-            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-            let args1: u64[14] = [
-                gpu::arg_u32(render_gpu::CCTV_W as! u32),
-                gpu::arg_u32(render_gpu::CCTV_H as! u32),
-                gpu::buf_ptr<u32>(d_macro),  gpu::arg_u32(world::MACRO_N as! u32),
-                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-                gpu::buf_ptr<f32>(d_scene),  gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-                gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-                gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-                gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-            ];
-            let gx1 = ((render_gpu::CCTV_W + 15) / 16) as! u32;
-            let gy1 = ((render_gpu::CCTV_H + 15) / 16) as! u32;
-            var p1 = gpu::begin_compute(ctx);
-            gpu::dispatch(p1, kern, gx1, gy1, 1, 16, 16, 1, 0, args1[..]);
-            let _, _ = gpu::end_compute(p1);
-
-            render_gpu::pack_scene_uniforms(st, aw, false, scene_f[..]);
-            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-            let args2: u64[14] = [
-                gpu::arg_u32(w as! u32),
-                gpu::arg_u32(h as! u32),
-                gpu::buf_ptr<u32>(d_macro),  gpu::arg_u32(world::MACRO_N as! u32),
-                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-                gpu::buf_ptr<f32>(d_scene),  gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-                gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-                gpu::buf_ptr<u32>(d_fb),     gpu::arg_u32(npix as! u32),
-                gpu::buf_ptr<u32>(d_gbuf),   gpu::arg_u32(npix as! u32),
-            ];
-            let gx2 = ((w + 15) / 16) as! u32;
-            let gy2 = ((h + 15) / 16) as! u32;
-            var p2 = gpu::begin_compute(ctx);
-            gpu::dispatch(p2, kern, gx2, gy2, 1, 16, 16, 1, 0, args2[..]);
-            let _, _ = gpu::end_compute(p2);
-
-            gpu::readback_u32s(ctx, d_fb, host_fb[..]);
-            gpu::readback_u32s(ctx, d_gbuf, host_gb[..]);
+            render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
+            let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                    d_fb, d_gbuf, st, aw, w, h, false,
+                                                    scene_f[..], host_fb[..], host_gb[..], true);
             let off = out_fi * npix;
             copy_from<u32>(bank.fbs[off..(off + npix)], host_fb[..]);
             copy_from<u32>(bank.gbufs[off..(off + npix)], host_gb[..]);
@@ -168,8 +127,6 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
     var gt_u8:   u8[>..]  = []; gt_u8.resize(npix, 0);
     var gt_v8:   u8[>..]  = []; gt_v8.resize(npix, 0);
     var fg_m:    u8[>..]  = []; fg_m.resize(npix, 0);
-    var slot_h:  f64[128] = [0.0; 128];
-    var slot_v:  u8[16]   = [0; 16];
     var vts = gfork_opt::VisualTemporalState {};
     let th = gfork_opt::VisualThresholds {};
 
@@ -177,9 +134,7 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
     var pq_sum: f64 = 0.0; var uv_sum: f64 = 0.0;
     var jit_sum: f64 = 0.0; var wob_sum: f64 = 0.0; var und_sum: f64 = 0.0;
     var eb_sum: f64 = 0.0; var span_tot: i64 = 0; var twist_tot: i64 = 0;
-    var gt_stat: i64 = 0; var hit_stat: i64 = 0;
-    var gt_bot: i64 = 0;  var hit_bot: i64 = 0;
-    var gt_fg: i64 = 0;   var bleed_fg: i64 = 0;
+    var acc = p3_ml::P3EvalAccum {};
 
     for fi in 0..bank.nf {
         if (fi % fpsc) == 0 {
@@ -192,27 +147,8 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
         tot_ms += tel.pipe_ms;
         render_gpu::unpack_gbuf(bank.gbufs[off..(off + npix)], bank.w, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..]);
         var rep = gfork_opt::VisualReport {};
-        let _ = gfork_opt::audit_visual_frame(out_fb, gt_inst[..], p3_st.slot_map[..], fg_m[..],
-                                              bank.w, bank.h, 909, fi % fpsc, th, rep);
-        for s in 0..16 { slot_v[s] = 0; }
-        for si in 0..p3_ml::MAX_SLOTS {
-            let stg = si + 1;
-            if p3_st.slots[si].active && p3_st.slots[si].hg.valid && p3_st.slots[si].missed == 0 {
-                if stg < 16 {
-                    slot_v[stg] = 1;
-                    for hi in 0..8 { slot_h[stg * 8 + hi] = p3_st.slots[si].hg.h[hi]; }
-                }
-                let _ = gfork_opt::audit_quad_geometry_th(stg, 909, fi % fpsc,
-                                                          p3_st.slots[si].last_qx, p3_st.slots[si].last_qy,
-                                                          p3_st.slots[si].hg.h, th, rep);
-                let _ = gfork_opt::audit_temporal_quad(vts, stg, 909, fi % fpsc,
-                                                       p3_st.slots[si].last_qx, p3_st.slots[si].last_qy, th, rep);
-            } else if stg < 16 {
-                gfork_opt::reset_temporal_slot(vts, stg);
-            }
-        }
-        let _ = gfork_opt::audit_uv_field_reprojection(gt_inst[..], gt_u8[..], gt_v8[..], p3_st.slot_map[..], fg_m[..],
-                                                       slot_h[..], slot_v[..], bank.w, bank.h, 909, fi % fpsc, th, rep);
+        p3_ml::audit_p3_visual_frame(out_fb, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..], p3_st,
+                                     vts, th, bank.w, bank.h, 909, fi % fpsc, 0, rep);
         pq_sum += rep.pq; uv_sum += rep.max_uv_rms;
         jit_sum += rep.max_temp_jitter_px; wob_sum += rep.max_ang_wobble_deg;
         und_sum += rep.max_span_undul; eb_sum += rep.fg_edge_bleed_pct;
@@ -220,23 +156,7 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
             if rep.findings[k].code == gfork_opt::VDEF_SPAN_MERGE { span_tot += 1; }
             if rep.findings[k].code == gfork_opt::VDEF_QUAD_TWIST { twist_tot += 1; }
         }
-        for i in 0..npix {
-            let gb = bank.gbufs[off + i];
-            let sid = gb & 15;
-            let is_fg = (gb >> 4) & 1;
-            let mv = matte[i];
-            if sid >= 1 && sid <= 4 {
-                gt_stat += 1;
-                if mv == 1 { hit_stat += 1; }
-            } else if sid >= 6 && sid <= 9 {
-                gt_bot += 1;
-                if mv == 2 { hit_bot += 1; }
-            }
-            if is_fg != 0 {
-                gt_fg += 1;
-                if mv == 1 || mv == 2 { bleed_fg += 1; }
-            }
-        }
+        p3_ml::eval_gbuf_frame(bank.gbufs[off..(off + npix)], matte, npix, acc);
     }
     let nf_f = max(1, bank.nf) as f64;
     let avg_ms  = tot_ms / nf_f;
@@ -246,9 +166,9 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
     let avg_wob = wob_sum / nf_f;
     let avg_und = und_sum / nf_f;
     let avg_eb  = eb_sum / nf_f;
-    let srec = (hit_stat as f64) / max(1, gt_stat);
-    let brec = (hit_bot as f64) / max(1, gt_bot);
-    let bleed = (bleed_fg as f64) / max(1, gt_fg);
+    let srec = (acc.hit_static as f64) / max(1, acc.gt_static);
+    let brec = (acc.hit_bot as f64) / max(1, acc.gt_bot);
+    let bleed = (acc.bleed_fg as f64) / max(1, acc.gt_fg);
 
     // Objective 0: Visual-VOPR Stability + Native Integration Cost (crushes jitter/wobble/undulation/skew/bleed!)
     let j_perc = 1.50 * (1.0 - avg_pq) + 1.80 * avg_uv + 0.08 * avg_jit + 0.025 * avg_wob
@@ -277,7 +197,7 @@ fn print_cfg_row(tag: const u8[:], cfg: const p3_ml::P3TuneConfig&, m: const Eva
 
 fn main() {
     let t_start = clock();
-    let ctx, ok_gpu = gpu::open_backend(0, gpu::Backend.Vulkan);
+    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
     assert(ok_gpu);
     defer gpu::close(ctx);
     let bdl = gpu_bundle(render_gpu::k_render_arena);

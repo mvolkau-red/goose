@@ -48,6 +48,7 @@ static int32_t gwin_vk_to_nav(WPARAM vk) {
         case VK_RETURN: return 1 << 4;
         case VK_BACK:   return 1 << 5;
         case VK_ESCAPE: return 1 << 6;
+        case VK_SPACE:  return 1 << 7;
         default:        return 0;
     }
 }
@@ -76,8 +77,9 @@ static int32_t gwin_vk_to_hotkey(WPARAM vk) {
         case 'V':     return 1 << 3; /* toggle CCTV spectator / player POV */
         case 'R':     return 1 << 4; /* reset arena / rebuild destructible voxels */
         case 'M':     return 1 << 5; /* toggle occlusion matte inset */
-        case VK_F1:   return 1 << 6; /* slow-mo toggle */
+        case VK_F1:   return 1 << 6; /* slow-mo / playback speed toggle */
         case VK_F2:   return 1 << 7; /* resolution / GPU tier toggle */
+        case VK_F5:   return 1 << 8; /* toggle match recording */
         default:      return 0;
     }
 }

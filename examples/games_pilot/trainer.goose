@@ -33,13 +33,6 @@ fn next_rand(st: u64&) -> f64 {
     return ((st >> 33) & 0x7FFFFFFF) / 2147483647.0;
 }
 
-fn open_trainer_gpu() -> linear gpu::DeviceContext, bool {
-    let c0, ok0 = gpu::open_backend(0, gpu::Backend.Vulkan);
-    if ok0 { return c0, true; }
-    gpu::close(c0);
-    return gpu::open_best();
-}
-
 fn forward_surf(x: const f64[16]&, w1: const f64[:], b1: const f64[:],
                 w2: const f64[:], b2: const f64[:], out: f64[3]&) -> i64 {
     var h: f64[HID_D] = [0.0; HID_D];
@@ -256,7 +249,7 @@ fn eval_models(tag: const u8[:], ev: const Sample[:],
 
 fn main() {
     let t_start = clock();
-    let ctx, ok_gpu = open_trainer_gpu();
+    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
     defer gpu::close(ctx);
     assert(ok_gpu);
     let bdl = gpu_bundle(render_gpu::k_render_arena);
@@ -295,51 +288,17 @@ fn main() {
         world::build_sector09(aw);
         var st = gsim::ArenaSim {};
         gsim::sim_init_scene(st, 909, sc as! i32);
-        gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-        gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-        aw.dirty_gpu = false;
+        render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
 
         for fi in 0..FRAMES_PER_SCENE {
             for _ in 0..8 {
                 let inp = gsim::demo_director_input(st);
                 gsim::sim_step(st, aw, inp);
             }
-            if aw.dirty_gpu {
-                gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
-                gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
-                aw.dirty_gpu = false;
-            }
-            render_gpu::pack_scene_uniforms(st, aw, true, scene_f[..]);
-            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-            let a1: u64[14] = [
-                gpu::arg_u32(render_gpu::CCTV_W as! u32), gpu::arg_u32(render_gpu::CCTV_H as! u32),
-                gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-                gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-                gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-                gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-                gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-            ];
-            var p1 = gpu::begin_compute(ctx);
-            gpu::dispatch(p1, kern, ((render_gpu::CCTV_W + 15) / 16) as! u32, ((render_gpu::CCTV_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, a1[..]);
-            let _, _ = gpu::end_compute(p1);
-
-            render_gpu::pack_scene_uniforms(st, aw, false, scene_f[..]);
-            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
-            let a2: u64[14] = [
-                gpu::arg_u32(TRAIN_W as! u32), gpu::arg_u32(TRAIN_H as! u32),
-                gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
-                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
-                gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
-                gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-                gpu::buf_ptr<u32>(d_fb), gpu::arg_u32((TRAIN_W * TRAIN_H) as! u32),
-                gpu::buf_ptr<u32>(d_gbuf), gpu::arg_u32((TRAIN_W * TRAIN_H) as! u32),
-            ];
-            var p2 = gpu::begin_compute(ctx);
-            gpu::dispatch(p2, kern, ((TRAIN_W + 15) / 16) as! u32, ((TRAIN_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, a2[..]);
-            let _, _ = gpu::end_compute(p2);
-            gpu::readback_u32s(ctx, d_fb, host_fb[..]);
-            gpu::readback_u32s(ctx, d_gbuf, host_gbuf[..]);
+            render_gpu::upload_world_if_dirty(ctx, d_macro, d_bricks, aw);
+            let _ = render_gpu::dispatch_arena_pair(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g,
+                                                    d_fb, d_gbuf, st, aw, TRAIN_W, TRAIN_H, false,
+                                                    scene_f[..], host_fb[..], host_gbuf[..], true);
 
             var y: i64 = 6;
             while y < TRAIN_H - 6 {

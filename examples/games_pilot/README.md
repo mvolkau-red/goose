@@ -1,14 +1,29 @@
 # `SECTOR-09: THE CUBE ATRIUM` — Complete Playable 3D Arena Game + Zero-Jitter Black-Box Stream Ad Translator
 
-> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, PR #2 → `fork`) — Pass 9 (Complete Playable Match + Calm Architectural Graphics + Sculpted Rotary Rocket Launcher + CleverLang × Futamura Zero-Trap UI + Broadcast Edge-Normal P3 Tracker + 3-Level Mipmaps + Visual-VOPR MF-MOBO)**  
-> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0` core compiler diff · `0 MiB` dGPU VRAM stolen by P3 ML · `2.7–5.9 ms` P3 CPU (`170–370 FPS`!) · `0.000–0.017%` FG Bleed · `0.95°` verify wobble (`6.8×` wobble reduction) · `12/12` Live Visual-VOPR Mutants Killed · Round-3 `/ponytails` `CONVERGED (0 P0, 0 P1, 0 P2)`**
+> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, PR #2 → `fork`) — Pass 10 (Deterministic `.s09rec` Match Recorder + Interactive Replay Player w/ Live Ad-Embed Hood ON/OFF + 2D Futamura `split_axis` UI + Cross-File Generalization / `0`-Finding `--unslop` Closure)**  
+> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0` core compiler diff · `0` `--unslop` findings across all 5 targets · `0 MiB` dGPU VRAM stolen by P3 ML · `2.5–5.9 ms` P3 CPU (`170–400 FPS`!) · `0.000–0.017%` FG Bleed · `0.95°` verify wobble (`6.8×` wobble reduction) · `12/12` Live Visual-VOPR Mutants Killed · Round-3 `/ponytails` `CONVERGED (0 P0, 0 P1, 0 P2)`**
 
-**What's New in Pass 9:**
+**What's New in Pass 10 (on top of Pass 9's Complete Playable Arena Game):**
+- **Deterministic Match Recorder (`.s09rec`)**: Records live gameplay into a compact, seekable binary input stream (`36 B` LE header + `20 B/tick` quantized `1e-6` inputs = **`2.4 KiB/s`**, `<= 10 min`, 100% bit-exact BLAKE3 parity across live play & replay!). Toggle auto-record in the Start/Pause menu, press **`[F5]`** in-game to start/save, or pass `--record-replay <file.s09rec>`.
+- **Interactive Replay Player w/ Live Ad-Embed Hood (`PLAY RECORDING` / `--play-replay <file.s09rec>`)**: Use `sector09.exe` directly as a replay player with a compile-time Futamura-solved transport bar (**`Space`/click Play/Pause** with EOF auto-rewind, **clickable Timeline Scrubber**, **`Left`/`Right` `-2s/+2s` seek**, **`0.5X / 1.0X / 2.0X` speed**, **`[R]` Restart**, **`[V]` CCTV POV**) AND toggle the **Live Black-Box Stream Ad Embed Hood ON/OFF (`[T]` / clickable `[AD HOOD]` button, `[Tab]` Split, `[M]` Matte, `[C]` Cycle Ad, `[ESC]` Pause Menu to edit Custom Headline/Subline & Blend Mood live over the playing recording!)**!
+- **Generalization, Zero-Unslop & Semantic Compression**:
+  - Generalized `ui_layout.goose` (`import std;` ONLY) into a unified zero-trap 2D `split_axis` engine (`split_v` + `split_h` + `verify_siblings` + `emit_rect_table`) solving the 11-row modal menu, 2-button Pause row, AND 4-widget Replay transport bar once at compile time (`#run`).
+  - Unified cross-entrypoint GPU/render/compositor/evaluation helpers (`render_gpu::open_arena_gpu`, `open_vulkan_or_best`, `upload_world_if_dirty`, `dispatch_arena_pair`; `p3_ml::compose_embed_hood`, `eval_gbuf_frame`, `audit_p3_visual_frame`), removing `~240 LOC` of duplicated boilerplate across `verify`, `visual_vopr_pilot`, `p3_mobo`, and `trainer`.
+  - Deduplicated `packages/gfork_opt/ad.goose` (`rev_const -> rev_var`), achieving **`unslop: 0 finding(s)`** (`--fail-on-proven`) and **`0` warnings** across all 5 pilot binaries!
+
+**Pass 9 Foundation Included:**
 - **Complete End-to-End Playable Single-Level Arena Game**: Full match loop (`10`-frag target, victory/defeat summary, player & bot health/armor/ammo, 6 physical 3D in-world pickups — medkits, armor, ammo crates — death & respawn), selectable **Difficulty (`RECRUIT` / `VETERAN` / `NIGHTMARE`)**, and selectable **AI Opponents (`0–6` bots)**!
-- **Calm, Detailed Architectural Graphics**: 4-tap 3D voxel contact Ambient Occlusion, 3-octave FBM cast-concrete formwork & tie-rod dimples, damp stone slabs with physical Fresnel reflections, recessed dark-steel floor grates (no flashy yellow glow), and calm architectural lighting.
+- **Calm, Detailed Architectural Graphics**: 4-tap 3D voxel contact Ambient Occlusion, 3-octave FBM cast-concrete formwork & tie-rod dimples, damp stone slabs with physical Fresnel reflections, recessed dark-steel floor grates, and calm architectural lighting.
 - **Redesigned Sculpted Rocket Launcher**: Deeply shaded cylindrical matte-titanium barrel, integrated **4-round rotating rotary rocket cylinder** (visible loaded olive/brass warheads vs empty chambers), coated dark optical reflex sight with amber dot, hydraulic recoil damper, 2nd-order spring-damper recoil, barrel heat glow, cordite smoke wisp, and `[R]` tilt-and-load reload animation!
-- **CleverLang × Futamura Zero-Trap Pixel UI (`ui_layout.goose` + `ui_futamura.goose`)**: Declarative `Rect`/`Constraint` layout solved ONCE at compile time (`#insert #run emit(...)`) with compile-time `#assert` bounds & disjointness proofs (`0` runtime layout allocs). Powers the Start Menu, live `[ESC]` Pause Menu, Match-End Overlay, **in-game Stream Ad Emulation toggle (`[T]` / `[Tab]` / `[M]`)**, **6 Ad Presets**, **4 Blend Moods**, and **live editable Custom Headline & Subline text** that updates 3D billboards & bot backs on the fly!
 - **Settled Zero-Jitter Native P3 Ads (Controlled Experiments + Visual-VOPR MF-MOBO)**: Direct 1-px edge-normal sub-pixel bezel tracking with MAP temporal slope prior (`λ=522`), zero-overshoot coupled centroid/shape filter, 3-level precomputed mipmaps with exact homography Jacobian LOD, physical per-pixel illumination transfer, and soft 4-neighbor edge feathering — cutting edge wobble **6.8× (`44.3° → 6.54°` on `ARM0`, `0.95°` on `verify`)** with **+17.3% MF-MOBO HV lift (`Spearman rho = 0.853`)**!
+
+---
+
+## Interactive Replay Player w/ Live Ad-Embed Hood ON/OFF (`PLAY RECORDING` / `--play-replay`)
+
+![Interactive Replay Player: Live Ad-Embed Hood ON vs OFF](../../docs/assets/games_pilot_replay_player.png)
+
+*Exact same recorded `.s09rec` match frame (bit-exact `0`-pixel diff across camera, launcher, bots, and world geometry) played back in `sector09.exe`: **Top** shows `AD HOOD: LIVE [T]` seamlessly embedding billboards and the moving bot's back-plate right over the replay; **Bottom** toggles `AD HOOD: OFF [T]` to reveal the raw carrier surfaces — controlled via the compile-time Futamura-solved 4-widget transport bar (`[|| PAUSE | CLICKABLE TIMELINE | SPD 1.0X | AD HOOD]`)!*
 
 ---
 
@@ -80,16 +95,21 @@
 ## Quickstart (Build, Play, Train, Record & Verify)
 
 ```powershell
-# 1. Build & play the complete single-level game interactively in a zero-DLL Win32 window!
-#    Start/Pause Menu (ESC): Difficulty (RECRUIT/VETERAN/NIGHTMARE), AI Opponents (0-6),
-#    Stream Ad Emulation (LIVE/SPLIT/MATTE/OFF), Blend Mood, Ad Presets & Live Custom Text!
-#    In-Game: WASD+Space=Move/Jump | LMB=Rocket | R=Reload 4-Round Drum | T=Emulate Stream Ads | Tab=Split | M=Matte | C=Cycle Ad | ESC=Menu
+# 1. Build & play the complete single-level game + match recorder + interactive replay player in a zero-DLL Win32 window!
+#    Start/Pause Menu (ESC): Play Recording, Record Match [F5], Difficulty (RECRUIT/VETERAN/NIGHTMARE), AI Opponents (0-6),
+#    Ad Embed Hood (LIVE/SPLIT/MATTE/OFF), Blend Mood, Ad Presets & Live Custom Text!
+#    Live Play: WASD+Space=Move/Jump | LMB=Rocket | R=Reload | F5=Record/Save | T=Ad Hood | Tab=Split | M=Matte | C=Cycle Ad | ESC=Menu
+#    Replay Player: Space/Click=Play/Pause | Click Timeline=Seek | Left/Right=-2s/+2s | S/Click=Speed | R=Restart | T/Click=Ad Hood ON/OFF | Tab=Split | C=Cycle Ad | ESC=Menu
 goose build --release --cpu=native -o sector09.exe (Resolve-Path examples/games_pilot/main.goose)
 .\sector09.exe
 
-# 1B. Headless Custom-Text Live Stream Ad & Menu Capture
+# 1A. Record a deterministic `.s09rec` replay headlessly and play it back interactively with live Ad-Embed Hood controls!
+.\sector09.exe --headless --scene 1 --frames 120 --record-replay my_match.s09rec
+.\sector09.exe --play-replay my_match.s09rec
+
+# 1B. Headless Custom-Text Live Stream Ad, Menu & Replay Player UI Captures
 .\sector09.exe --headless --scene 2 --custom-h1 "MY STREAM LIVE" --custom-h2 "ZERO-JITTER GFORK P3" --frames 20 --record rec_custom
-.\sector09.exe --headless --scene 1 --frames 15 --record-menu menu_preview.ppm
+.\sector09.exe --headless --play-replay my_match.s09rec --frames 48 --record-replay-ui replay_ui.ppm --record-menu menu_preview.ppm
 
 # 2. Headless 3-GPU & 3-Scenery Benchmarks (Vulkan dGPU default, --cuda, --igpu Intel UHD 630 UMA, --720p)
 .\sector09.exe --headless --scene 1 --540p --frames 120
