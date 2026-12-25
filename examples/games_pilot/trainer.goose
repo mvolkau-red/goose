@@ -7,7 +7,7 @@
 //   - Round 2: Fine-tunes both models on `train + 3x mined hard examples`, prints Round 1 vs Round 2 holdout lift,
 //     packs 24-feature `128 B` `int4` T-MAC weights, and writes BLAKE3-signed `.gfm` binaries!
 import std, math, time, fs, gpu;
-import gfork_ml from "../../packages/gfork_ml";
+import gfork_ml;
 import world;
 import gsim;
 import render_gpu;

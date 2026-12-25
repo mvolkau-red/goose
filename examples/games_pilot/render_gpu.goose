@@ -169,7 +169,7 @@ pure fn hit_sphere_t(rox: f32, roy: f32, roz: f32, rdx: f32, rdy: f32, rdz: f32,
 fn k_render_arena(w: u32, h: u32,
                   macro_grid: const u32[:], bricks: const u32[:],
                   scene_f: const f32[:], cctv_in: const u32[:],
-                  fb_out: u32[:], gbuf_out: u32[:]) {
+                  fb_out: distinct u32[:], gbuf_out: distinct u32[:]) {
     let x = gpu::gid_x();
     let y = gpu::gid_y();
     if x >= w || y >= h { return; }
@@ -1225,6 +1225,77 @@ fn probe_gpus(has_cuda_out: bool&, has_vk_igpu_out: bool&, igpu_idx_out: i64&) {
                 igpu_idx_out = d;
                 break;
             }
+        }
+    }
+}
+
+// Unpacks GPU G-buffer into per-instance GT labels (`1..4` static, `6..9` bot backs, `10..15` mirror reflections),
+// quantized surface UVs `(gt_u8, gt_v8)`, and FG occluder mask (`fg_mask`).
+// Splits mirror reflections ONLY when separated horizontally by >110px AND sharing overlapping GT UV ranges
+// (so a foreground pillar/crater splitting a single billboard NEVER creates a false second instance!).
+fn unpack_gbuf(gbuf: const u32[:], w: i64, gt_inst: u16[:], gt_u8: u8[:], gt_v8: u8[:], fg_mask: u8[:]) {
+    if w <= 0 || w > 2048 || gt_inst.len < gbuf.len || gt_u8.len < gbuf.len || gt_v8.len < gbuf.len || fg_mask.len < gbuf.len { return; }
+    var col_seen: u8[10 * 2048] = [0; 20480];
+    for i in 0..gbuf.len {
+        let gb = gbuf[i];
+        let sid = gb & 15;
+        let is_fg = (gb >> 4) & 1;
+        let keep = ((sid >= 1 && sid <= 4) || (sid >= 6 && sid <= 9)) && is_fg == 0;
+        gt_inst[i] = if keep { sid as! u16 } else { 0 };
+        gt_u8[i] = ((gb >> 5) & 255) as! u8;
+        gt_v8[i] = ((gb >> 13) & 255) as! u8;
+        fg_mask[i] = is_fg as! u8;
+        if keep { col_seen[sid * w + (i % w)] = 1; }
+    }
+    var split_x: i64[10] = [10000; 10];
+    var split_id: u16[10] = [0; 10];
+    var next_id: u16 = 10;
+    var any_split = false;
+    for sid in 1..10 {
+        if sid == 5 { continue; }
+        let base = sid * w;
+        var last_x: i64 = -1;
+        for x in 0..w {
+            if col_seen[base + x] != 0 {
+                if last_x >= 0 && (x - last_x) > 110 && split_x[sid] == 10000 && next_id < 16 {
+                    split_x[sid] = (last_x + x) / 2;
+                    split_id[sid] = next_id;
+                    next_id += 1;
+                    any_split = true;
+                }
+                last_x = x;
+            }
+        }
+    }
+    if !any_split { return; }
+    var lu_lo: i64[10] = [255; 10]; var lu_hi: i64[10] = [0; 10];
+    var ru_lo: i64[10] = [255; 10]; var ru_hi: i64[10] = [0; 10];
+    for i in 0..gbuf.len {
+        let g: i64 = gt_inst[i];
+        if g > 0 && g < 10 && split_x[g] < 10000 {
+            let u: i64 = gt_u8[i];
+            if (i % w) < split_x[g] {
+                if u < lu_lo[g] { lu_lo[g] = u; }
+                if u > lu_hi[g] { lu_hi[g] = u; }
+            } else {
+                if u < ru_lo[g] { ru_lo[g] = u; }
+                if u > ru_hi[g] { ru_hi[g] = u; }
+            }
+        }
+    }
+    any_split = false;
+    for sid in 1..10 {
+        if split_x[sid] < 10000 {
+            let ov = min(lu_hi[sid], ru_hi[sid]) - max(lu_lo[sid], ru_lo[sid]);
+            if ov < 38 { split_x[sid] = 10000; }
+            else { any_split = true; }
+        }
+    }
+    if !any_split { return; }
+    for i in 0..gbuf.len {
+        let g: i64 = gt_inst[i];
+        if g > 0 && g < 10 && split_x[g] < 10000 && (i % w) >= split_x[g] {
+            gt_inst[i] = split_id[g];
         }
     }
 }

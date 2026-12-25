@@ -18,7 +18,7 @@
 //      candidates to FULL 960x540 High-Fidelity evaluation; if ProxyGate trips, run direct High-Fidelity BO!
 //   4. Report exact 2D Hypervolume (`pareto_hv_2d`) lift vs Pass-2 baseline and print the winning Perceptual-Knee config!
 import std, time, gpu;
-import gfork_opt from "../../packages/gfork_opt";
+import gfork_opt;
 import world, gsim, render_gpu, p3_ml;
 
 const DIM: i64 = 8;
@@ -157,7 +157,7 @@ fn capture_bank(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
 fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
                     ad_bank: const SharedPage<u8>&,
                     p3_st: p3_ml::P3StreamEngine&,
-                    out_fb: u32[:], matte: u8[:]) -> EvalMetrics {
+                    out_fb: distinct u32[:], matte: u8[:]) -> EvalMetrics {
     let npix = bank.w * bank.h;
     let fpsc = bank.nf / 3;
     var tot_ms: f64 = 0.0;

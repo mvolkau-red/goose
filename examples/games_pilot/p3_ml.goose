@@ -13,10 +13,7 @@
 //   - Pure-pixel physical relighting (local shadow ratio + border temp + dark-channel Blade Runner mist veil!)
 namespace p3_ml;
 
-import std, math, time, fs, vsimd, ilp, comptime, app;
-import gfork_ml from "../../packages/gfork_ml";
-import gfork_opt from "../../packages/gfork_opt";
-import gfork_sm from "../../packages/gfork_sm";
+import std, math, time, fs, vsimd, ilp, comptime, app, gfork_ml, gfork_opt, gfork_sm;
 import p3_feat, percept;
 
 #import_file "p3_surf_det.gfm" as P3_SURF_GFM;
@@ -24,7 +21,7 @@ import p3_feat, percept;
 #import_file "p3_tmac_w.bin"   as P3_TMAC_W; // Direct runtime .rodata via 47B-1 CP-162 (0 #insert #run boilerplate!)
 #insert #run emit(gfork_ml::bake_f32x8(P3_SURF_GFM, "P3SurfDet")[..]);
 #insert #run emit(gfork_ml::bake_f32x8(P3_OCC_GFM,  "P3OccMlp")[..]);
-#insert #run app::wire([sm::p("../../packages/gfork_sm")], "run", "fused");
+#insert #run app::wire([sm::p()], "run", "fused");
 
 const AD_W: i64 = 256;
 const AD_H: i64 = 128;
@@ -465,22 +462,33 @@ struct OneEuro {
     init:   bool = false,
 }
 
-fn one_euro_step_cfg(f: OneEuro&, raw: f64, base_cut: f64, beta: f64) -> f64 {
-    if !f.init {
+// Velocity-predicted adaptive low-pass filter (reuses `OneEuro` state, 0 extra fields!):
+// Tracks smooth camera pans with sub-pixel lag while heavily damping high-frequency corner jitter!
+fn vel_filter_step(f: OneEuro&, raw: f64, alpha_lo: f64, alpha_hi: f64, beta_v: f64) -> f64 {
+    if !gfork_ml::f64_is_finite(raw) { return if f.init { f.x_hat } else { 0.0 }; }
+    if !f.init || !gfork_ml::f64_is_finite(f.x_hat) || !gfork_ml::f64_is_finite(f.dx_hat) {
         f.x_hat = raw; f.dx_hat = 0.0; f.init = true;
         return raw;
     }
-    let dx = (raw - f.x_hat) * 30.0;
-    f.dx_hat = f.dx_hat + 0.18 * (dx - f.dx_hat);
-    let cut = base_cut + beta * abs(f.dx_hat);
-    let a = cut / (cut + 4.77);
-    f.x_hat = f.x_hat + a * (raw - f.x_hat);
-    return f.x_hat;
+    let pred = f.x_hat + f.dx_hat * 0.72;
+    let err = raw - pred;
+    let t = clamp((abs(err) - 1.2) * 0.18, 0.0, 1.0);
+    let a = alpha_lo + (alpha_hi - alpha_lo) * t;
+    let nxt = pred + a * err;
+    let v_step = clamp(nxt - f.x_hat, -24.0, 24.0);
+    f.dx_hat = f.dx_hat * (1.0 - beta_v) + v_step * beta_v;
+    f.x_hat = nxt;
+    return nxt;
 }
 
-fn one_euro_step(f: OneEuro&, raw: f64, responsive: bool) -> f64 {
-    let bc: f64 = if responsive { 4.5 } else { 1.6 };
-    return one_euro_step_cfg(f, raw, bc, 0.04);
+// Continuously maps `(base_cut, beta)` into velocity-filter gains so `p3_mobo` tuning works smoothly:
+// static defaults (`13.80, 0.50`) -> `(0.28, 0.84, 0.33)`, moving bot defaults (`17.90, 0.75`) -> `(0.56, 0.92, 0.40)`.
+fn one_euro_step_cfg(f: OneEuro&, raw: f64, base_cut: f64, beta: f64) -> f64 {
+    let t_cut = clamp((base_cut - 13.80) / 4.10, -0.5, 1.2);
+    let a_lo = clamp(0.28 + 0.28 * t_cut, 0.14, 0.72);
+    let a_hi = clamp(0.84 + 0.08 * t_cut, 0.70, 0.96);
+    let bv   = clamp(0.20 + clamp(beta, 0.0, 1.2) * 0.26, 0.16, 0.55);
+    return vel_filter_step(f, raw, a_lo, a_hi, bv);
 }
 
 fn solve_homog_inv(qx: const f64[4]&, qy: const f64[4]&, out: Homog8&) -> bool {
@@ -536,10 +544,10 @@ fn solve_homog_inv(qx: const f64[4]&, qy: const f64[4]&, out: Homog8&) -> bool {
         if !gfork_ml::f64_is_finite(v) { return false; }
         out.h[i] = v;
     }
-    out.x0 = (mn_x as! i64) - 2;
-    out.y0 = (mn_y as! i64) - 2;
-    out.x1 = (mx_x as! i64) + 3;
-    out.y1 = (mx_y as! i64) + 3;
+    out.x0 = (clamp(mn_x, -1.0e6, 1.0e6) as! i64) - 2;
+    out.y0 = (clamp(mn_y, -1.0e6, 1.0e6) as! i64) - 2;
+    out.x1 = (clamp(mx_x, -1.0e6, 1.0e6) as! i64) + 3;
+    out.y1 = (clamp(mx_y, -1.0e6, 1.0e6) as! i64) + 3;
     out.valid = true;
     return true;
 }
@@ -642,7 +650,7 @@ struct P3TuneConfig {
     grid_stride:       i64 = 3,      // {2, 3, 4} Stage-1 coarse surface scan stride
     surf_thresh:       f64 = 0.10,   // Stage-1 P3SurfDet logit (catches distant fogged & mirror-reflected banners!)
     double_check_band: f64 = 0.56,   // Stage-4A 2nd-MLP refinement uncertainty band
-    occ_bias:          f64 = -0.14,  // Stage-4A P3OccMlp foreground-protection bias
+    occ_bias:          f64 = 0.04,   // Stage-4A P3OccMlp foreground-protection bias (0-bleed crater/crosshair rims!)
     carrier_min:       i64 = 4,      // Stage-4A fast carrier skip cutoff
     stat_cut:          f64 = 13.80,  // OneEuro static billboard min cutoff
     stat_beta:         f64 = 0.50,   // OneEuro static velocity adaptation slope
@@ -715,6 +723,12 @@ root struct P3StreamEngine {
     grid_cls:     u8[>..]                 = [],
     grid_vis:     u8[>..]                 = [],
     bfs_q:        i32[>..]                = [],
+    comp_gx:      i32[>..]                = [], // Pre-alloc BFS + twin-bot split scratch (0 hot allocs!)
+    comp_gy:      i32[>..]                = [],
+    split_lx:     i32[>..]                = [],
+    split_ly:     i32[>..]                = [],
+    split_rx:     i32[>..]                = [],
+    split_ry:     i32[>..]                = [],
     raw_matte:    u8[>..]                 = [],
     roi_out_px:   u32[>..]                = [], // Pre-alloc 12-thread Stage-4B f32 blend buffer (0 hot allocs!)
     roi_out_mv:   u8[>..]                 = [],
@@ -758,6 +772,12 @@ fn engine_init(st: P3StreamEngine&, w: i64, h: i64) {
     st.grid_cls.resize(max_gw * max_gh, 0);
     st.grid_vis.resize(max_gw * max_gh, 0);
     st.bfs_q.resize(max_gw * max_gh, 0);
+    st.comp_gx.resize(max_gw * max_gh, 0); st.comp_gx.clear();
+    st.comp_gy.resize(max_gw * max_gh, 0); st.comp_gy.clear();
+    st.split_lx.resize(max_gw * max_gh, 0); st.split_lx.clear();
+    st.split_ly.resize(max_gw * max_gh, 0); st.split_ly.clear();
+    st.split_rx.resize(max_gw * max_gh, 0); st.split_rx.clear();
+    st.split_ry.resize(max_gw * max_gh, 0); st.split_ry.clear();
     st.raw_matte.resize(w * h, 0);
     st.roi_out_px.resize(w * h, 0);
     st.roi_out_mv.resize(w * h, 0);
@@ -788,7 +808,8 @@ pure fn px_is_warm_panel(p0: u32, cls: i64) -> bool {
     let r_i: i64 = (p0 >> 16) & 255;
     let g_i: i64 = (p0 >> 8) & 255;
     let b_i: i64 = p0 & 255;
-    return (g_i + b_i) >= 185 && (g_i - r_i) >= -18 && (b_i - r_i) >= -28 && (r_i - b_i) < 40;
+    // Preserves warm-sconce-lit pale cyan billboards while rejecting molten orange fireballs/embers (`b < 88` or `r >> g`)!
+    return b_i >= 88 && (g_i + b_i) >= 185 && (g_i - r_i) >= -16 && (b_i - r_i) >= -24 && (r_i - b_i) < 34;
 }
 
 // Unified Stage-1 / Stage-2 BFS / Edge-Snap / Stage-4A carrier parity predicate!
@@ -818,49 +839,18 @@ pure fn can_step_bfs(raw_fb: const u32[:], w: i64, h: i64,
     let my = clamp((y1 + y2) / 2, 0, h - 1);
     let p = raw_fb[my * w + mx];
     let car, rel = px_carrier_pair(p, cls);
-    if allow_warm { return car >= 5 || rel >= 16 || (px_is_warm_panel(p, cls) && !px_is_neutral_snow(p)); }
-    return car >= 7 || rel >= 18;
+    // `allow_warm` (1-cell adjacent step between two already-classified cells) allows warm-sconce pale panels
+    // so lit mirror/plaza billboard corners never fracture; 2-cell bridges stay strict against snow/gaps!
+    if allow_warm { return car >= 5 || rel >= 16 || px_is_warm_panel(p, cls); }
+    return (car >= 7 || rel >= 18) && !px_is_neutral_snow(p);
 }
 
 pure fn cross2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
     return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
 
-// Orders 4 convex quad vertices strictly CW around centroid starting at TL(0), TR(1), BR(2), BL(3).
-// Polar-angle sorting handles arbitrarily steep oblique trapezoids without bowtie twists!
-fn order_quad_cw(qx: f64[4]&, qy: f64[4]&) {
-    let cx = 0.25 * (qx[0] + qx[1] + qx[2] + qx[3]);
-    let cy = 0.25 * (qy[0] + qy[1] + qy[2] + qy[3]);
-    var ang: f64[4] = [0.0; 4];
-    for k in 0..4 { ang[k] = atan2(qy[k] - cy, qx[k] - cx); }
-    // Ascending `atan2(dy, dx)` in image coords (`+y` down) is strictly clockwise: TL(-3pi/4) -> TR(-pi/4) -> BR(+pi/4) -> BL(+3pi/4)!
-    for i in 0..3 {
-        for j in (i + 1)..4 {
-            if ang[j] < ang[i] {
-                let ta = ang[i]; ang[i] = ang[j]; ang[j] = ta;
-                let tx = qx[i]; qx[i] = qx[j]; qx[j] = tx;
-                let ty = qy[i]; qy[i] = qy[j]; qy[j] = ty;
-            }
-        }
-    }
-    // Rotate cyclically so index 0 is the true Top-Left corner (smallest `x + y` among the 4 convex corners)
-    var tl_i: i64 = 0;
-    var tl_v = qx[0] + qy[0];
-    for k in 1..4 {
-        let v = qx[k] + qy[k];
-        if v < tl_v { tl_v = v; tl_i = k; }
-    }
-    if tl_i != 0 {
-        let ox = qx; let oy = qy;
-        for k in 0..4 {
-            let s = (tl_i + k) & 3;
-            qx[k] = ox[s]; qy[k] = oy[s];
-        }
-    }
-}
-
 // Temporal CW cyclic alignment: chooses the CW rotation minimizing L2 corner distance to previous frame
-// so oblique perspective trapezoids NEVER suffer a 90-degree corner permutation when `x+y` ties!
+// so oblique perspective trapezoids NEVER suffer a 90-degree corner permutation!
 fn align_quad_temporal(qx: f64[4]&, qy: f64[4]&, last_qx: const f64[4]&, last_qy: const f64[4]&) {
     var best_r: i64 = 0;
     var best_d2: f64 = 1.0e30;
@@ -883,52 +873,177 @@ fn align_quad_temporal(qx: f64[4]&, qy: f64[4]&, last_qx: const f64[4]&, last_qy
     }
 }
 
-// Sub-pixel edge snap (`stride=1`): marches each of the 4 quad edges outward up to +5 px in `raw_fb`
-// along the edge normal (with full warm-sconce & Koschmieder fog parity!) so the ad hugs the exact
-// metallic frame with zero raw teal/plum fringe (`I3` EDGE_SLICE fix)!
-fn snap_quad_edges(raw_fb: const u32[:], w: i64, h: i64, cls: i64, qx: f64[4]&, qy: f64[4]&) {
-    var cx = 0.25 * (qx[0] + qx[1] + qx[2] + qx[3]);
-    var cy = 0.25 * (qy[0] + qy[1] + qy[2] + qy[3]);
-    for e in 0..4 {
-        let i0 = e;
-        let i1 = (e + 1) & 3;
-        let ex = qx[i1] - qx[i0];
-        let ey = qy[i1] - qy[i0];
-        let elen = sqrt(ex * ex + ey * ey);
-        if elen < 4.0 { continue; }
-        // Outward normal pointing away from quad centroid
-        var nx = ey / elen;
-        var ny = -ex / elen;
-        let mx0 = 0.5 * (qx[i0] + qx[i1]);
-        let my0 = 0.5 * (qy[i0] + qy[i1]);
-        if nx * (mx0 - cx) + ny * (my0 - cy) < 0.0 { nx = -nx; ny = -ny; }
-        var push: f64 = 0.0;
-        for step in 1..6 {
-            var hits: i64 = 0;
-            for t_i in 1..4 {
-                let tf = t_i * 0.25;
-                let sx = clamp((qx[i0] + ex * tf + nx * step) as! i64, 0, w - 1);
-                let sy = clamp((qy[i0] + ey * tf + ny * step) as! i64, 0, h - 1);
-                if px_pass_carrier(raw_fb[sy * w + sx], cls, 6, 17) { hits += 1; }
+// Fits a robust outer supporting line `v = a * u + b` to sorted envelope points `(u[0..n], v[0..n])`:
+//   1. Builds the 1D outer convex hull (`want_min=true`: lower-v envelope; `want_min=false`: upper-v envelope).
+//   2. Evaluates all hull-vertex chords within `|slope| <= slope_cap`, maximizing inlier support & span
+//      while penalizing points outside the supporting half-space (automatically bridges craters & bot notches!).
+//   3. Refits with exact 1-pass OLS over all inliers within `±2.6 px` for smooth sub-pixel continuity!
+fn fit_support_line(u: const f64[:], v: const f64[:], n: i64,
+                    want_min: bool, slope_cap: f64) -> f64, f64, bool {
+    if n < 2 || n > u.len || n > v.len {
+        let fb = if n >= 1 && v.len >= 1 && gfork_ml::f64_is_finite(v[0]) { v[0] } else { 0.0 };
+        return 0.0, fb, false;
+    }
+    var hu: f64[256] = [0.0; 256];
+    var hv: f64[256] = [0.0; 256];
+    var hn: i64 = 0;
+    for i in 0..n {
+        let ui = u[i]; let vi = v[i];
+        if !gfork_ml::f64_is_finite(ui) || !gfork_ml::f64_is_finite(vi) { continue; }
+        if want_min {
+            // Lower-v convex envelope: keep left turns (`cross > 0`), pop `cross <= 0`
+            while hn >= 2 && cross2d(hu[hn - 2], hv[hn - 2], hu[hn - 1], hv[hn - 1], ui, vi) <= 0.0 {
+                hn -= 1;
             }
-            if hits >= 2 { push = step; } else { break; }
+        } else {
+            // Upper-v convex envelope: keep right turns (`cross < 0`), pop `cross >= 0`
+            while hn >= 2 && cross2d(hu[hn - 2], hv[hn - 2], hu[hn - 1], hv[hn - 1], ui, vi) >= 0.0 {
+                hn -= 1;
+            }
         }
-        if push > 0.0 {
-            qx[i0] = clamp(qx[i0] + nx * push, 0.0, (w - 1) * 1.0);
-            qy[i0] = clamp(qy[i0] + ny * push, 0.0, (h - 1) * 1.0);
-            qx[i1] = clamp(qx[i1] + nx * push, 0.0, (w - 1) * 1.0);
-            qy[i1] = clamp(qy[i1] + ny * push, 0.0, (h - 1) * 1.0);
+        if hn < 256 { hu[hn] = ui; hv[hn] = vi; hn += 1; }
+    }
+    if hn < 2 { return 0.0, if hn == 1 { hv[0] } else { 0.0 }, hn == 1; }
+    // Evenly subsample <= 16 hull vertices spanning `[0..hn-1]` (always including endpoints 0 and hn-1!)
+    var su_h: f64[16] = [0.0; 16];
+    var sv_h: f64[16] = [0.0; 16];
+    let h_lim = min(hn, 16);
+    if hn <= 16 {
+        for k in 0..hn { su_h[k] = hu[k]; sv_h[k] = hv[k]; }
+    } else {
+        for k in 0..16 {
+            let idx = (k * (hn - 1)) / 15;
+            su_h[k] = hu[idx]; sv_h[k] = hv[idx];
         }
     }
-    cx = cx; cy = cy;
+    var best_a: f64 = 0.0;
+    var best_b: f64 = 0.0;
+    var best_sc: f64 = -1.0e30;
+    var found = false;
+    let m_step = max(1, n / 64);
+    for i in 0..h_lim {
+        for j in (i + 1)..h_lim {
+            let du = su_h[j] - su_h[i];
+            if du < 2.0 { continue; }
+            let a = (sv_h[j] - sv_h[i]) / du;
+            if !gfork_ml::f64_is_finite(a) || abs(a) > slope_cap { continue; }
+            let b = sv_h[i] - a * su_h[i];
+            if !gfork_ml::f64_is_finite(b) { continue; }
+            var inl: i64 = 0;
+            var out_n: i64 = 0;
+            var u_lo: f64 = 1.0e9;
+            var u_hi: f64 = -1.0e9;
+            var m: i64 = 0;
+            while m < n {
+                let pred = a * u[m] + b;
+                let diff = v[m] - pred;
+                if abs(diff) <= 2.4 {
+                    inl += 1;
+                    if u[m] < u_lo { u_lo = u[m]; }
+                    if u[m] > u_hi { u_hi = u[m]; }
+                } else if (want_min && diff < -2.6) || (!want_min && diff > 2.6) {
+                    out_n += 1;
+                }
+                m += m_step;
+            }
+            let sp = if inl >= 2 { u_hi - u_lo } else { 0.0 };
+            let sc = (inl * m_step) * 3.0 + sp * 0.35 - (out_n * m_step) * 8.0;
+            if sc > best_sc {
+                best_sc = sc; best_a = a; best_b = b; found = true;
+            }
+        }
+    }
+    if !found {
+        var ext_v = v[0];
+        for i in 1..n {
+            if (want_min && v[i] < ext_v) || (!want_min && v[i] > ext_v) { ext_v = v[i]; }
+        }
+        return 0.0, ext_v, gfork_ml::f64_is_finite(ext_v);
+    }
+    // 1-pass OLS refit on ALL inliers within `±2.6 px` for smooth sub-pixel precision!
+    var su: f64 = 0.0; var sv: f64 = 0.0; var suu: f64 = 0.0; var suv: f64 = 0.0; var cnt: i64 = 0;
+    for m in 0..n {
+        let pred = best_a * u[m] + best_b;
+        if abs(v[m] - pred) <= 2.6 {
+            su += u[m]; sv += v[m]; suu += u[m] * u[m]; suv += u[m] * v[m]; cnt += 1;
+        }
+    }
+    if cnt >= 2 {
+        let den = cnt * suu - su * su;
+        if den > 1.0e-3 {
+            let a_ls = (cnt * suv - su * sv) / den;
+            let b_ls = (sv - a_ls * su) / cnt;
+            if gfork_ml::f64_is_finite(a_ls) && gfork_ml::f64_is_finite(b_ls) && abs(a_ls) <= slope_cap {
+                return a_ls, b_ls, true;
+            }
+        }
+    }
+    return best_a, best_b, true;
 }
 
-// BEYOND-STATUS-QUO PROJECTIVE QUAD FITTER (Zero Diagonal Slicing!):
-//   1. Extracts exact row-min / row-max boundary points (already sorted by `y` -> O(H) zero-sort!).
-//   2. Builds exact Andrew's Monotone-Chain Convex Hull (`<= 128` vertices).
-//   3. Applies exact Visvalingam-Whyatt minimum-triangle-area simplification down to the EXACT 4
-//      perspective trapezoid corners (unlike `min(x+y)` diamond extrema which slice oblique banners!).
-//   4. Orders CW (`TL, TR, BR, BL`) and snaps edges sub-pixel onto the metallic frame!
+// Validates strict CW convexity, non-degenerate interior angles (`sin >= min_sin`), positive all-4-corner
+// Jacobian, and bounded perspective pinch (`det_max / det_min <= max_pratio`).
+fn quad_geom_valid(tx: const f64[4]&, ty: const f64[4]&, min_sin: f64, max_pratio: f64) -> bool {
+    for i in 0..4 {
+        let j = (i + 1) & 3;
+        let k = (i + 2) & 3;
+        let ux = tx[j] - tx[i]; let uy = ty[j] - ty[i];
+        let vx = tx[k] - tx[j]; let vy = ty[k] - ty[j];
+        let cr = ux * (ty[k] - ty[i]) - uy * (tx[k] - tx[i]);
+        let lu = sqrt(ux * ux + uy * uy);
+        let lv = sqrt(vx * vx + vy * vy);
+        if !(cr > 1.0) || lu < 2.0 || lv < 2.0 || (cr / (lu * lv)) < min_sin { return false; }
+    }
+    var test_hg = Homog8 {};
+    if !solve_homog_inv(tx, ty, test_hg) { return false; }
+    var d_min = 1.0e30; var d_max = 0.0;
+    for k in 0..4 {
+        let dk = gfork_opt::vis_homog_det_j(test_hg.h, tx[k], ty[k]);
+        if !(dk > 0.0) { return false; }
+        if dk < d_min { d_min = dk; }
+        if dk > d_max { d_max = dk; }
+    }
+    return d_min > 0.0 && (d_max / d_min) <= max_pratio;
+}
+
+// Extends `pri`'s top/bottom perspective lines across `[nx0, nx1]` (top) and `[nx3, nx2]` (bottom),
+// accepting the fused quad ONLY if it satisfies strict CW convexity + non-degenerate homography geometry!
+fn extend_quad_collinear(pri_x: const f64[4]&, pri_y: const f64[4]&,
+                         nx0: f64, nx1: f64, nx2: f64, nx3: f64, h: i64,
+                         out_x: f64[4]&, out_y: f64[4]&) -> bool {
+    let tw = pri_x[1] - pri_x[0];
+    let bw = pri_x[2] - pri_x[3];
+    if tw < 8.0 || bw < 8.0 { return false; }
+    let mt = (pri_y[1] - pri_y[0]) / tw;
+    let mb = (pri_y[2] - pri_y[3]) / bw;
+    let max_y = (h - 1) * 1.0;
+    let ny0 = clamp(pri_y[0] + mt * (nx0 - pri_x[0]), 0.0, max_y);
+    let ny1 = clamp(pri_y[0] + mt * (nx1 - pri_x[0]), 0.0, max_y);
+    let ny2 = clamp(pri_y[3] + mb * (nx2 - pri_x[3]), 0.0, max_y);
+    let ny3 = clamp(pri_y[3] + mb * (nx3 - pri_x[3]), 0.0, max_y);
+    if !(ny3 > ny0 + 6.0 && ny2 > ny1 + 6.0 && nx1 > nx0 + 6.0 && nx2 > nx3 + 6.0) { return false; }
+    let cx: f64[4] = [nx0, nx1, nx2, nx3];
+    let cy: f64[4] = [ny0, ny1, ny2, ny3];
+    if !quad_geom_valid(cx, cy, 0.24, 26.0) { return false; }
+    out_x = cx; out_y = cy;
+    return true;
+}
+
+// Intersects `y = a_h * x + b_h` (top/bottom line) with `x = a_v * y + b_v` (left/right line).
+pure fn intersect_hv_lines(a_h: f64, b_h: f64, a_v: f64, b_v: f64) -> f64, f64, bool {
+    let den = 1.0 - a_h * a_v;
+    if abs(den) < 0.12 { return 0.0, 0.0, false; }
+    let y = (a_h * b_v + b_h) / den;
+    let x = a_v * y + b_v;
+    if !gfork_ml::f64_is_finite(x) || !gfork_ml::f64_is_finite(y) { return 0.0, 0.0, false; }
+    return x, y, true;
+}
+
+// 4-SUPPORTING-LINE PROJECTIVE QUAD FITTER (Zero Triangular Slicing, Zero Integer Edge-Push Oscillation!):
+//   1. Extracts exact 1-px refined 4-side boundary envelopes (`lx, rx` per row; `ty, by` per col) directly in `raw_fb`.
+//   2. Fits the 4 supporting boundary lines (`L_T, L_B, L_L, L_R`) via outer-hull max-inlier RANSAC + OLS refit.
+//   3. Intersects pairwise to obtain canonical `(TL, TR, BR, BL)` — extrapolating corners cleanly behind
+//      occluding bots/craters while eliminating 90-degree `x+y` corner-permutation flips!
 fn fit_convex_quad(comp_gx: const i32[:], comp_gy: const i32[:], cnt: i64,
                    gs: i64, cls: i64, raw_fb: const u32[:], w: i64, h: i64) -> DetBlob {
     var min_gy: i64 = 1000000; var max_gy: i64 = -1000000;
@@ -945,81 +1060,152 @@ fn fit_convex_quad(comp_gx: const i32[:], comp_gy: const i32[:], cnt: i64,
         sx += gx * gs + half_gs;
         sy += gy * gs + half_gs;
     }
-    let span_y = min(256, max(1, max_gy - min_gy + 1));
+    let span_gx = max(1, max_gx - min_gx + 1);
+    let span_gy = max(1, max_gy - min_gy + 1);
+    let lim_x0 = max(0.0, (w - 3) * 1.0);
+    let lim_y0 = max(0.0, (h - 3) * 1.0);
+    let lim_x1 = max(2.0, (w - 1) * 1.0);
+    let lim_y1 = max(2.0, (h - 1) * 1.0);
+    let bx0_raw = clamp((min_gx * gs) as f64, 0.0, lim_x0);
+    let bx1_raw = clamp((max_gx * gs + gs) as f64, bx0_raw + 2.0, lim_x1);
+    let by0_raw = clamp((min_gy * gs) as f64, 0.0, lim_y0);
+    let by1_raw = clamp((max_gy * gs + gs) as f64, by0_raw + 2.0, lim_y1);
+    let cell_scale_sq = (4.0 * 4.0) / ((gs * gs) as f64);
+    let norm_area = max(1, (cnt / cell_scale_sq) as! i64);
+
+    // Compact distant bot-backs / tiny fragments (`< 3` cells in either axis): 1-px refined tight rect
+    if span_gx < 3 || span_gy < 3 {
+        let mid_y = clamp(((by0_raw + by1_raw) * 0.5) as! i64, 0, h - 1);
+        let mid_x = clamp(((bx0_raw + bx1_raw) * 0.5) as! i64, 0, w - 1);
+        var x0 = clamp(min_gx * gs + half_gs, 0, w - 1);
+        var x1 = clamp(max_gx * gs + half_gs, 0, w - 1);
+        var y0 = clamp(min_gy * gs + half_gs, 0, h - 1);
+        var y1 = clamp(max_gy * gs + half_gs, 0, h - 1);
+        let lim = gs + 2;
+        for _ in 0..lim { if x0 > 0 && px_pass_carrier(raw_fb[mid_y * w + (x0 - 1)], cls, 6, 17) { x0 -= 1; } else { break; } }
+        for _ in 0..lim { if x1 + 1 < w && px_pass_carrier(raw_fb[mid_y * w + (x1 + 1)], cls, 6, 17) { x1 += 1; } else { break; } }
+        for _ in 0..lim { if y0 > 0 && px_pass_carrier(raw_fb[(y0 - 1) * w + mid_x], cls, 6, 17) { y0 -= 1; } else { break; } }
+        for _ in 0..lim { if y1 + 1 < h && px_pass_carrier(raw_fb[(y1 + 1) * w + mid_x], cls, 6, 17) { y1 += 1; } else { break; } }
+        let fx0 = clamp(x0 - 0.5, 0.0, lim_x0);
+        let fx1 = clamp(x1 + 1.5, fx0 + 2.0, lim_x1);
+        let fy0 = clamp(y0 - 0.5, 0.0, lim_y0);
+        let fy1 = clamp(y1 + 1.5, fy0 + 2.0, lim_y1);
+        return DetBlob {
+            cls: cls, area: norm_area, cx: sx / max(1, cnt), cy: sy / max(1, cnt),
+            qx: [fx0, fx1, fx1, fx0], qy: [fy0, fy0, fy1, fy1],
+        };
+    }
+
+    // Bucket row & col extrema into <= 256 slots (handles any resolution up to 4K without truncation!)
+    let step_y = max(1, (span_gy + 255) / 256);
+    let step_x = max(1, (span_gx + 255) / 256);
+    let nb_y = min(256, (span_gy + step_y - 1) / step_y);
+    let nb_x = min(256, (span_gx + step_x - 1) / step_x);
     var rmin: i64[256] = [1000000; 256];
     var rmax: i64[256] = [-1000000; 256];
+    var cmin: i64[256] = [1000000; 256];
+    var cmax: i64[256] = [-1000000; 256];
     for i in 0..cnt {
         let gx = comp_gx[i] as i64;
         let gy = comp_gy[i] as i64;
-        let ry = clamp(gy - min_gy, 0, span_y - 1);
-        if gx < rmin[ry] { rmin[ry] = gx; }
-        if gx > rmax[ry] { rmax[ry] = gx; }
+        let by = clamp((gy - min_gy) / step_y, 0, nb_y - 1);
+        let bx = clamp((gx - min_gx) / step_x, 0, nb_x - 1);
+        if gx < rmin[by] { rmin[by] = gx; }
+        if gx > rmax[by] { rmax[by] = gx; }
+        if gy < cmin[bx] { cmin[bx] = gy; }
+        if gy > cmax[bx] { cmax[bx] = gy; }
     }
-    // Build exact Monotone-Chain Convex Hull in image coords (`+y` down -> convex CCW turn has `cross2d < 0`!)
-    // Left chain walks top->bot (rmin), right chain walks bot->top (rmax); pop whenever `cross2d >= 0.0`!
-    var hx: f64[256] = [0.0; 256];
-    var hy: f64[256] = [0.0; 256];
-    var hn: i64 = 0;
-    let qpad: f64 = if cls == 2 { 1.5 } else { 1.5 };
-    for ry in 0..span_y {
-        if rmin[ry] > rmax[ry] { continue; }
-        let px = rmin[ry] * gs - qpad;
-        let py: f64 = if ry == 0 { min_gy * gs - qpad }
-                      else if ry == span_y - 1 { (min_gy + ry) * gs + gs + qpad }
-                      else { (min_gy + ry) * gs + half_gs };
-        while hn >= 2 && cross2d(hx[hn - 2], hy[hn - 2], hx[hn - 1], hy[hn - 1], px, py) >= 0.0 {
-            hn -= 1;
-        }
-        if hn < 254 { hx[hn] = px; hy[hn] = py; hn += 1; }
+
+    // Exact 1-px boundary refinement in `raw_fb` along every sampled row & column!
+    var row_y: f64[256] = [0.0; 256];
+    var lx_px: f64[256] = [0.0; 256];
+    var rx_px: f64[256] = [0.0; 256];
+    var nr: i64 = 0;
+    let march_lim = gs + 3;
+    var ref_x0: f64 = 1.0e9; var ref_x1: f64 = -1.0e9;
+    for by in 0..nb_y {
+        if rmin[by] > rmax[by] { continue; }
+        let py = clamp((min_gy + by * step_y) * gs + half_gs, 0, h - 1);
+        let row = py * w;
+        var xl = clamp(rmin[by] * gs + half_gs, 0, w - 1);
+        var xr = clamp(rmax[by] * gs + half_gs, 0, w - 1);
+        for _ in 0..march_lim { if xl > 0 && px_pass_carrier(raw_fb[row + (xl - 1)], cls, 6, 17) { xl -= 1; } else { break; } }
+        for _ in 0..march_lim { if xr + 1 < w && px_pass_carrier(raw_fb[row + (xr + 1)], cls, 6, 17) { xr += 1; } else { break; } }
+        row_y[nr] = py + 0.5;
+        lx_px[nr] = xl - 0.5;
+        rx_px[nr] = xr + 1.5;
+        if lx_px[nr] < ref_x0 { ref_x0 = lx_px[nr]; }
+        if rx_px[nr] > ref_x1 { ref_x1 = rx_px[nr]; }
+        nr += 1;
     }
-    let left_n = hn;
-    var ryi = span_y - 1;
-    while ryi >= 0 {
-        if rmin[ryi] <= rmax[ryi] {
-            let px = rmax[ryi] * gs + gs + qpad;
-            let py: f64 = if ryi == 0 { min_gy * gs - qpad }
-                          else if ryi == span_y - 1 { (min_gy + ryi) * gs + gs + qpad }
-                          else { (min_gy + ryi) * gs + half_gs };
-            while hn > left_n && cross2d(hx[hn - 2], hy[hn - 2], hx[hn - 1], hy[hn - 1], px, py) >= 0.0 {
-                hn -= 1;
+
+    var col_x: f64[256] = [0.0; 256];
+    var ty_px: f64[256] = [0.0; 256];
+    var by_px: f64[256] = [0.0; 256];
+    var nc: i64 = 0;
+    var ref_y0: f64 = 1.0e9; var ref_y1: f64 = -1.0e9;
+    for bx in 0..nb_x {
+        if cmin[bx] > cmax[bx] { continue; }
+        let px = clamp((min_gx + bx * step_x) * gs + half_gs, 0, w - 1);
+        var yt = clamp(cmin[bx] * gs + half_gs, 0, h - 1);
+        var yb = clamp(cmax[bx] * gs + half_gs, 0, h - 1);
+        for _ in 0..march_lim { if yt > 0 && px_pass_carrier(raw_fb[(yt - 1) * w + px], cls, 6, 17) { yt -= 1; } else { break; } }
+        for _ in 0..march_lim { if yb + 1 < h && px_pass_carrier(raw_fb[(yb + 1) * w + px], cls, 6, 17) { yb += 1; } else { break; } }
+        col_x[nc] = px + 0.5;
+        ty_px[nc] = yt - 0.5;
+        by_px[nc] = yb + 1.5;
+        if ty_px[nc] < ref_y0 { ref_y0 = ty_px[nc]; }
+        if by_px[nc] > ref_y1 { ref_y1 = by_px[nc]; }
+        nc += 1;
+    }
+
+    let fb_x0 = clamp(if ref_x0 < ref_x1 { ref_x0 } else { bx0_raw }, 0.0, lim_x0);
+    let fb_x1 = clamp(if ref_x0 < ref_x1 { ref_x1 } else { bx1_raw }, fb_x0 + 2.0, lim_x1);
+    let fb_y0 = clamp(if ref_y0 < ref_y1 { ref_y0 } else { by0_raw }, 0.0, lim_y0);
+    let fb_y1 = clamp(if ref_y0 < ref_y1 { ref_y1 } else { by1_raw }, fb_y0 + 2.0, lim_y1);
+
+    // Fit all 4 supporting boundary lines (`L_T, L_B, L_L, L_R`) and intersect pairwise!
+    let v_cap: f64 = if cls == 2 { 0.48 } else { 0.42 };
+    let h_cap: f64 = if cls == 2 { 0.85 } else { 1.35 };
+    let at, bt, okt = fit_support_line(col_x[0..nc], ty_px[0..nc], nc, true, h_cap);
+    let ab, bb, okb = fit_support_line(col_x[0..nc], by_px[0..nc], nc, false, h_cap);
+    let al, bl, okl = fit_support_line(row_y[0..nr], lx_px[0..nr], nr, true, v_cap);
+    let ar, br, okr = fit_support_line(row_y[0..nr], rx_px[0..nr], nr, false, v_cap);
+
+    var qx: f64[4] = [fb_x0, fb_x1, fb_x1, fb_x0];
+    var qy: f64[4] = [fb_y0, fb_y0, fb_y1, fb_y1];
+    if okt && okb && okl && okr {
+        let x0, y0, ok0 = intersect_hv_lines(at, bt, al, bl);
+        let x1, y1, ok1 = intersect_hv_lines(at, bt, ar, br);
+        let x2, y2, ok2 = intersect_hv_lines(ab, bb, ar, br);
+        let x3, y3, ok3 = intersect_hv_lines(ab, bb, al, bl);
+        if ok0 && ok1 && ok2 && ok3 {
+            let bw = max(8.0, fb_x1 - fb_x0);
+            let bh = max(8.0, fb_y1 - fb_y0);
+            let pad_x = max(12.0, bw * 0.55);
+            let pad_y = max(12.0, bh * 0.55);
+            let cx_arr: f64[4] = [x0, x1, x2, x3];
+            let cy_arr: f64[4] = [y0, y1, y2, y3];
+            var sane = true;
+            for k in 0..4 {
+                if cx_arr[k] < fb_x0 - pad_x || cx_arr[k] > fb_x1 + pad_x ||
+                   cy_arr[k] < fb_y0 - pad_y || cy_arr[k] > fb_y1 + pad_y {
+                    sane = false;
+                }
             }
-            if hn < 255 { hx[hn] = px; hy[hn] = py; hn += 1; }
+            if sane {
+                var tx: f64[4] = [0.0; 4];
+                var ty: f64[4] = [0.0; 4];
+                for k in 0..4 {
+                    tx[k] = clamp(cx_arr[k], 0.0, (w - 1) * 1.0);
+                    ty[k] = clamp(cy_arr[k], 0.0, (h - 1) * 1.0);
+                }
+                if quad_geom_valid(tx, ty, 0.25, 24.0) {
+                    qx = tx; qy = ty;
+                }
+            }
         }
-        ryi -= 1;
     }
-    // Visvalingam-Whyatt exact convex reduction: drop vertex with smallest triangle area until hn == 4!
-    while hn > 4 {
-        var min_a = 1.0e30;
-        var drop_i: i64 = 0;
-        for i in 0..hn {
-            let p_i = if i == 0 { hn - 1 } else { i - 1 };
-            let n_i = if i + 1 == hn { 0 } else { i + 1 };
-            let area2 = abs(cross2d(hx[p_i], hy[p_i], hx[i], hy[i], hx[n_i], hy[n_i]));
-            if area2 < min_a { min_a = area2; drop_i = i; }
-        }
-        for i in drop_i..(hn - 1) {
-            hx[i] = hx[i + 1];
-            hy[i] = hy[i + 1];
-        }
-        hn -= 1;
-    }
-    var qx: f64[4] = [0.0; 4];
-    var qy: f64[4] = [0.0; 4];
-    if hn == 4 {
-        for k in 0..4 { qx[k] = clamp(hx[k], 0.0, (w - 1) * 1.0); qy[k] = clamp(hy[k], 0.0, (h - 1) * 1.0); }
-    } else {
-        // Fallback for tiny 1..3 cell distant bot-backs: exact tight bounding box
-        let x0 = clamp(min_gx * gs - 2.0, 0.0, (w - 1) * 1.0);
-        let x1 = clamp(max_gx * gs + gs + 2.0, 0.0, (w - 1) * 1.0);
-        let y0 = clamp(min_gy * gs - 2.0, 0.0, (h - 1) * 1.0);
-        let y1 = clamp(max_gy * gs + gs + 2.0, 0.0, (h - 1) * 1.0);
-        qx = [x0, x1, x1, x0];
-        qy = [y0, y0, y1, y1];
-    }
-    order_quad_cw(qx, qy);
-    snap_quad_edges(raw_fb, w, h, cls, qx, qy);
-    let cell_scale_sq = (4.0 * 4.0) / ((gs * gs) as f64);
-    let norm_area = max(1, (cnt / cell_scale_sq) as! i64);
     return DetBlob {
         cls: cls, area: norm_area, cx: sx / max(1, cnt), cy: sy / max(1, cnt),
         qx: qx, qy: qy,
@@ -1039,7 +1225,7 @@ fn push_blob_top(blobs: DetBlob[MAX_SLOTS]&, n_blobs: i64&, bl: const DetBlob&) 
 // 12-Thread Data-Race-Free `par for` Stage 1 Blind Surface Discovery (`P3SurfDet_infer` Futamura MLP!)
 // Uses Koschmieder fog-invariant relative chromaticity pre-screen so distant banners in Winter snow /
 // Summer steam / Autumn mist / Spring haze are ALWAYS discovered!
-fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
+fn stage1_discover_grid(raw_fb: distinct const u32[:], prev_fb: distinct const u32[:], has_prev: bool,
                         w: i64, h: i64, gw: i64, gh: i64, gs: i64, surf_thresh: f64, grid_cls: u8[:]) {
     let half_gs = gs / 2;
     par for gi in 0..(gw * gh) {
@@ -1060,11 +1246,8 @@ fn stage1_discover_grid(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: b
             let lsum = max(24, r_i + g_i + b_i);
             let rel_cyan = (cyan_c * 256) / lsum;
             let rel_mag  = (mag_c * 256) / lsum;
-            // Koschmieder fog- & warm-sconce-invariant pre-screen:
-            // Passes (a) cool-cyan / plum carriers under fog AND (b) warm-sconce-lit pale billboards (`g+b >= 170` w/ cool/neutral tint)
-            // straight to the Futamura-baked `P3SurfDet_infer` MLP instead of dropping sconce-lit banner corners!
-            let warm_lit_panel = (g_i + b_i) >= 185 && (g_i - r_i) >= -16 && (b_i - r_i) >= -24 && (r_i - b_i) < 35;
-            let pass_c = (cyan_c >= 6 && rel_cyan >= 18) || (mag_c >= 6 && rel_mag >= 16) || warm_lit_panel;
+            // Unified Koschmieder fog- & warm-sconce-invariant pre-screen (single source of truth via `px_is_warm_panel`!)
+            let pass_c = (cyan_c >= 6 && rel_cyan >= 18) || (mag_c >= 6 && rel_mag >= 16) || px_is_warm_panel(p0, 1);
             if !pass_c {
                 grid_cls[gi] = 0;
             } else {
@@ -1096,18 +1279,20 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
     let pidx = py * w + cx;
     let p0 = raw_fb[pidx];
     let carrier, rel_car = px_carrier_pair(p0, want_cls);
-    let r_i: i64 = (p0 >> 16) & 255; let g_i: i64 = (p0 >> 8) & 255; let b_i: i64 = p0 & 255;
-    let warm_lit_panel = want_cls == 1 && (g_i + b_i) >= 185 && (g_i - r_i) >= -18 && (b_i - r_i) >= -28 && (r_i - b_i) < 40;
+    let strong_carrier = carrier >= carrier_min || rel_car >= 16;
+    let warm_lit_panel = !strong_carrier && want_cls == 1 && px_is_warm_panel(p0, want_cls);
     // Koschmieder fog- & warm-sconce-invariant guard: preserves sconce-lit/shadowed banner corners while rejecting dark soot/rebar/fireballs!
-    if carrier < carrier_min && rel_car < 16 && !warm_lit_panel { return 3; }
+    if !strong_carrier && !warm_lit_panel { return 3; }
     let td = if has_prev { p3_feat::abs_f32(p3_feat::px_luma_f32(p0) - p3_feat::px_luma_f32(prev_fb[pidx])) } else { 0.0 };
     let feat = p3_feat::extract_pixel_features_f32(raw_fb, w, h, cx, py, td);
     let o_out = P3OccMlp_infer_f32(feat);
     var is_occ = (o_out[0] + occ_bias_tot) > 0.0;
-    if !is_occ && p3_feat::abs_f32(o_out[0]) < dc_band {
+    // Always confirm ambiguous warm-lit pixels (which lacked direct cyan carrier) with P3SurfDet to kill explosion/ember rim bleed!
+    if !is_occ && (warm_lit_panel || p3_feat::abs_f32(o_out[0]) < dc_band) {
         let s_log = P3SurfDet_infer_f32(feat);
+        let margin: f32 = if warm_lit_panel { 0.15 } else { 0.0 };
         let is_target = if want_cls == 1 {
-            s_log[1] > s_log[0] && s_log[1] >= s_log[2]
+            s_log[1] > s_log[0] + margin && s_log[1] >= s_log[2]
         } else {
             s_log[2] > s_log[0] && s_log[2] > s_log[1]
         };
@@ -1118,7 +1303,7 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
 
 // Adaptive Stage 4A ROI Occlusion: 12-Thread `par for` for large billboards (`>= 4096 px`),
 // zero-overhead inline loop for compact moving bot-back plates (`< 4096 px`)!
-fn stage4a_par_occ(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
+fn stage4a_par_occ(raw_fb: distinct const u32[:], prev_fb: distinct const u32[:], has_prev: bool,
                    w: i64, h: i64, x0: i64, y0: i64, rw: i64, rh: i64,
                    h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
                    want_cls: i64, occ_bias_tot: f32, dc_band: f32, carrier_min: i64, roi_matte: u8[:]) {
@@ -1139,7 +1324,7 @@ fn stage4a_par_occ(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
 }
 
 pure inline fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 =
-    if v < lo { lo } else if v > hi { hi } else { v };
+    if !(v > lo) { lo } else if !(v < hi) { hi } else { v };
 
 // Single-pixel Stage 4B Pure-`f32` Selective `n3` + Bilinear Warp + OKLab/APCA Seasonal Relight!
 pure fn stage4b_blend_px(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes: const u8[:],
@@ -1157,9 +1342,9 @@ pure fn stage4b_blend_px(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes:
     let pidx = py * w + px;
     let p0 = raw_fb[pidx];
     let car_px, _ = px_carrier_pair(p0, want_cls);
-    // Preserve crisp outer rims on BOTH static billboards (`car>=18`) & compact bot-backs (`car>=14`)
-    // so distant 8-16px bot-backs aren't shrunk by 30% while crater/weapon FG bleed stays <0.02%!
-    let strong_panel = (mv == 1 && car_px >= 18) || (mv == 2 && car_px >= 14);
+    // Preserve crisp outer rims on BOTH static billboards (`car>=18`) & compact bot-backs (`car>=12`)
+    // while enforcing 4-neighbor FG dilation on ambiguous crater/ember/weapon borders!
+    let strong_panel = (mv == 1 && car_px >= 18) || (mv == 2 && car_px >= 12);
     let n3 = mv == 3 || (!strong_panel && (
              (lx > 0 && raw_matte[ri - 1] == 3)
           || (lx + 1 < rw && raw_matte[ri + 1] == 3)
@@ -1214,7 +1399,7 @@ pure fn stage4b_blend_px(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes:
 }
 
 // Adaptive 12-Thread `par for` Stage 4B Relighting & Compositing (eliminates single-thread f64 bottleneck!)
-fn stage4b_par_blend(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes: const u8[:],
+fn stage4b_par_blend(raw_fb: distinct const u32[:], raw_matte: distinct const u8[:], ad_bytes: distinct const u8[:],
                      w: i64, x0: i64, y0: i64, rw: i64, rh: i64, want_cls: i64,
                      h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
                      tex_w: i64, tex_h: i64, tex_off: i64,
@@ -1249,7 +1434,7 @@ pure fn quad_diag_span(qx: const f64[4]&, qy: const f64[4]&) -> f64 {
     return 0.5 * (d0 + d1);
 }
 
-fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
+fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: i64,
                              ad_bank: const SharedPage<u8>&,
                              st: P3StreamEngine&,
                              out_fb: u32[:], matte_out: u8[:]) -> P3FrameTelemetry {
@@ -1273,14 +1458,12 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
     // ---- STAGE 1: 12-Thread Data-Race-Free `par for` Coarse Blind Surface Discovery ----
     stage1_discover_grid(raw_fb, st.prev_fb[..], has_prev, w, h, gw, gh, gs, st.cfg.surf_thresh, st.grid_cls[..]);
 
-    // ---- STAGE 2: Gradient-Barrier BFS + Twin-Bot Splitter + Exact Convex-Hull 4-Corner Perspective Quad Fitter ----
+    // ---- STAGE 2: Gradient-Barrier BFS + Twin-Bot Splitter + 4-Supporting-Line Projective Quad Fitter ----
     for i in 0..(gw * gh) { st.grid_vis[i] = 0; }
     var blobs: DetBlob[MAX_SLOTS] = [DetBlob {}; MAX_SLOTS];
     var n_blobs: i64 = 0;
     let half_gs = gs / 2;
     let cell_scale_sq = (4.0 * 4.0) / ((gs * gs) as f64);
-    var comp_gx: i32[>..] = [];
-    var comp_gy: i32[>..] = [];
 
     for gy in 0..gh {
         for gx in 0..gw {
@@ -1290,15 +1473,15 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
             var qh: i64 = 0; var qt: i64 = 0;
             st.bfs_q[qt] = start as! i32; qt += 1;
             st.grid_vis[start] = 1;
-            comp_gx.clear(); comp_gy.clear();
+            st.comp_gx.clear(); st.comp_gy.clear();
             var min_gx: i64 = gx; var max_gx: i64 = gx;
             var min_gy: i64 = gy; var max_gy: i64 = gy;
 
             while qh < qt {
                 let cur = st.bfs_q[qh] as i64; qh += 1;
                 let cy = cur / gw; let cx = cur - cy * gw;
-                comp_gx.push(cx as! i32);
-                comp_gy.push(cy as! i32);
+                st.comp_gx.push(cx as! i32);
+                st.comp_gy.push(cy as! i32);
                 if cx < min_gx { min_gx = cx; }
                 if cx > max_gx { max_gx = cx; }
                 if cy < min_gy { min_gy = cy; }
@@ -1341,7 +1524,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                     }
                 }
             }
-            let cnt = comp_gx.len;
+            let cnt = st.comp_gx.len;
             let norm_area = (cnt / cell_scale_sq) as! i64;
             let min_cells: i64 = if cls == 1 { 3 } else { 1 };
             if norm_area < min_cells { continue; }
@@ -1354,7 +1537,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
             if cls == 2 && span_x >= 4 && span_x <= 64 && span_x * 10 > span_y * 14 {
                 var col_h: i64[64] = [0; 64];
                 for i in 0..cnt {
-                    let c = clamp(comp_gx[i] - min_gx, 0, 63);
+                    let c = clamp(st.comp_gx[i] - min_gx, 0, 63);
                     col_h[c] += 1;
                 }
                 let lo_c = max(1, span_x / 4);
@@ -1369,16 +1552,16 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 let min_pk = min(l_pk, r_pk);
                 if min_pk > 0 && (min_ch * 10 <= min_pk * 7 || span_x * 10 >= span_y * 18) {
                     let split_gx = min_gx + best_c;
-                    var lx_a: i32[>..] = []; var ly_a: i32[>..] = [];
-                    var rx_a: i32[>..] = []; var ry_a: i32[>..] = [];
+                    st.split_lx.clear(); st.split_ly.clear();
+                    st.split_rx.clear(); st.split_ry.clear();
                     for i in 0..cnt {
-                        let gx_i = comp_gx[i] as i64;
-                        if gx_i < split_gx { lx_a.push(comp_gx[i]); ly_a.push(comp_gy[i]); }
-                        else if gx_i > split_gx { rx_a.push(comp_gx[i]); ry_a.push(comp_gy[i]); }
+                        let gx_i = st.comp_gx[i] as i64;
+                        if gx_i < split_gx { st.split_lx.push(st.comp_gx[i]); st.split_ly.push(st.comp_gy[i]); }
+                        else if gx_i > split_gx { st.split_rx.push(st.comp_gx[i]); st.split_ry.push(st.comp_gy[i]); }
                     }
-                    if lx_a.len >= 2 && rx_a.len >= 2 {
-                        let bl_l = fit_convex_quad(lx_a[..], ly_a[..], lx_a.len, gs, cls, raw_fb, w, h);
-                        let bl_r = fit_convex_quad(rx_a[..], ry_a[..], rx_a.len, gs, cls, raw_fb, w, h);
+                    if st.split_lx.len >= 2 && st.split_rx.len >= 2 {
+                        let bl_l = fit_convex_quad(st.split_lx[..], st.split_ly[..], st.split_lx.len, gs, cls, raw_fb, w, h);
+                        let bl_r = fit_convex_quad(st.split_rx[..], st.split_ry[..], st.split_rx.len, gs, cls, raw_fb, w, h);
                         push_blob_top(blobs, n_blobs, bl_l);
                         push_blob_top(blobs, n_blobs, bl_r);
                         did_split = true;
@@ -1386,13 +1569,67 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 }
             }
             if !did_split {
-                let bl = fit_convex_quad(comp_gx[..], comp_gy[..], cnt, gs, cls, raw_fb, w, h);
+                let bl = fit_convex_quad(st.comp_gx[..], st.comp_gy[..], cnt, gs, cls, raw_fb, w, h);
                 push_blob_top(blobs, n_blobs, bl);
             }
         }
     }
 
-    // ---- STAGE 3: Temporal Slot Association + Crater-Resilient Multi-Fragment UV Anchor + `OneEuro` + 8-DOF DLT ----
+    // Stage 2B: Collinear Split-Billboard Fragment Fusion (`cls == 1`):
+    // When a moving bot or blast crater splits ONE planar billboard into two horizontally separated blobs,
+    // both fragments share collinear top & bottom perspective lines (`<= 6 px` residual) across a narrow gap.
+    // Merging them BEFORE Stage 3 eliminates `FRAG_SPLIT` and +/-40 px split/merge temporal jitter without
+    // ever spanning distinct angled billboards!
+    for i in 0..n_blobs {
+        if blobs[i].cls != 1 || blobs[i].area <= 0 { continue; }
+        for j in (i + 1)..n_blobs {
+            if blobs[j].cls != 1 || blobs[j].area <= 0 { continue; }
+            // Ensure `li` is the left fragment and `ri` is the right fragment
+            let li = if blobs[i].cx <= blobs[j].cx { i } else { j };
+            let ri = if blobs[i].cx <= blobs[j].cx { j } else { i };
+            let lx1 = max(blobs[li].qx[1], blobs[li].qx[2]);
+            let rx0 = min(blobs[ri].qx[0], blobs[ri].qx[3]);
+            let gap = rx0 - lx1;
+            let lw = max(8.0, lx1 - min(blobs[li].qx[0], blobs[li].qx[3]));
+            let rw_f = max(8.0, max(blobs[ri].qx[1], blobs[ri].qx[2]) - rx0);
+            if gap < -8.0 || gap > 56.0 || gap > max(lw, rw_f) * 0.75 { continue; }
+            // Check vertical overlap + collinear top/bottom perspective line continuity!
+            let ly0 = min(blobs[li].qy[0], blobs[li].qy[1]);
+            let ly1 = max(blobs[li].qy[2], blobs[li].qy[3]);
+            let ry0 = min(blobs[ri].qy[0], blobs[ri].qy[1]);
+            let ry1 = max(blobs[ri].qy[2], blobs[ri].qy[3]);
+            if min(ly1, ry1) - max(ly0, ry0) < 8.0 { continue; }
+            // Extrapolate the wider fragment's top & bottom lines to the narrower fragment's center x!
+            let pri = if lw >= rw_f { li } else { ri };
+            let sec = if lw >= rw_f { ri } else { li };
+            let tw = blobs[pri].qx[1] - blobs[pri].qx[0];
+            let bw = blobs[pri].qx[2] - blobs[pri].qx[3];
+            if tw < 12.0 || bw < 12.0 { continue; }
+            let mt = (blobs[pri].qy[1] - blobs[pri].qy[0]) / tw;
+            let mb = (blobs[pri].qy[2] - blobs[pri].qy[3]) / bw;
+            let sec_cx = 0.5 * (blobs[sec].qx[0] + blobs[sec].qx[1]);
+            let sec_ty = 0.5 * (blobs[sec].qy[0] + blobs[sec].qy[1]);
+            let sec_by = 0.5 * (blobs[sec].qy[2] + blobs[sec].qy[3]);
+            let pred_ty = blobs[pri].qy[0] + mt * (sec_cx - blobs[pri].qx[0]);
+            let pred_by = blobs[pri].qy[3] + mb * (sec_cx - blobs[pri].qx[3]);
+            if abs(sec_ty - pred_ty) <= 7.0 && abs(sec_by - pred_by) <= 7.0 {
+                // Fuse into `blobs[li]` using `extend_quad_collinear` (enforces strict CW + non-degenerate homography!)
+                var fx: f64[4] = [0.0; 4]; var fy: f64[4] = [0.0; 4];
+                if extend_quad_collinear(blobs[pri].qx, blobs[pri].qy,
+                                         blobs[li].qx[0], blobs[ri].qx[1], blobs[ri].qx[2], blobs[li].qx[3], h, fx, fy) {
+                    let tot_a = blobs[li].area + blobs[ri].area;
+                    blobs[li].cx = (blobs[li].cx * blobs[li].area + blobs[ri].cx * blobs[ri].area) / max(1, tot_a);
+                    blobs[li].cy = (blobs[li].cy * blobs[li].area + blobs[ri].cy * blobs[ri].area) / max(1, tot_a);
+                    blobs[li].area = tot_a;
+                    blobs[li].qx = fx; blobs[li].qy = fy;
+                    blobs[ri].area = 0; blobs[ri].cls = 0;
+                    if blobs[i].area <= 0 { break; }
+                }
+            }
+        }
+    }
+
+    // ---- STAGE 3: Temporal Slot Association + Crater-Resilient Multi-Fragment UV Anchor + Velocity Filter + 8-DOF DLT ----
     var blob_used: bool[MAX_SLOTS] = [false; MAX_SLOTS];
     let risk_hi = gfork_opt::crc_certified_risk_hi(st.crc);
     let bleed_alarm = st.total_frames >= 10 && risk_hi > 0.12;
@@ -1402,7 +1639,8 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
     for si in 0..MAX_SLOTS {
         if !st.slots[si].active { continue; }
         var best_bi: i64 = -1;
-        var best_d2: f64 = 96.0 * 96.0;
+        let max_jump = clamp(st.slots[si].last_span * 0.95, 28.0, 88.0);
+        var best_d2: f64 = max_jump * max_jump;
         for bi in 0..n_blobs {
             if blob_used[bi] || blobs[bi].cls != st.slots[si].cls { continue; }
             let dx = blobs[bi].cx - st.slots[si].cx;
@@ -1413,68 +1651,94 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
         if best_bi >= 0 {
             blob_used[best_bi] = true;
             var bl = blobs[best_bi];
-            // Pass-5 Visual-VOPR Guided Crater/Occluder Fragment Merge (CW-Verified, ZERO Cross-Banner Spanning!):
-            // Merges a secondary `cls == 1` crater fragment strictly INSIDE this slot's previous hull
-            // ONLY if merged horizontal span stays within `1.06x` previous width, then re-orders strictly CW!
+            // Pass-5 Visual-VOPR Guided Crater/Occluder Fragment Merge (Collinear Extension, ZERO Cross-Banner Spanning!):
+            // Merges secondary `cls == 1` crater fragments strictly INSIDE this slot's previous hull by extending
+            // the primary fragment's perspective top/bottom lines out to the secondary fragment's outer x-extent!
             if bl.cls == 1 && st.slots[si].hg.valid {
                 let prev_w = max(16.0, (st.slots[si].hg.x1 - st.slots[si].hg.x0) as f64);
-                let hx0 = (st.slots[si].hg.x0 as f64) - 4.0;
-                let hx1 = (st.slots[si].hg.x1 as f64) + 4.0;
-                let hy0 = (st.slots[si].hg.y0 as f64) - 4.0;
-                let hy1 = (st.slots[si].hg.y1 as f64) + 4.0;
-                var merged_any = false;
+                let hx0 = (st.slots[si].hg.x0 as f64) - 6.0;
+                let hx1 = (st.slots[si].hg.x1 as f64) + 6.0;
+                let hy0 = (st.slots[si].hg.y0 as f64) - 6.0;
+                let hy1 = (st.slots[si].hg.y1 as f64) + 6.0;
                 for bi2 in 0..n_blobs {
                     if blob_used[bi2] || blobs[bi2].cls != 1 { continue; }
                     let f2 = blobs[bi2];
                     if f2.cx >= hx0 && f2.cx <= hx1 && f2.cy >= hy0 && f2.cy <= hy1 {
                         let m_x0 = min(min(bl.qx[0], bl.qx[3]), min(f2.qx[0], f2.qx[3]));
                         let m_x1 = max(max(bl.qx[1], bl.qx[2]), max(f2.qx[1], f2.qx[2]));
-                        if (m_x1 - m_x0) <= prev_w * 1.06 + 6.0 {
-                            blob_used[bi2] = true;
-                            merged_any = true;
-                            let tot_a = bl.area + f2.area;
-                            bl.cx = (bl.cx * bl.area + f2.cx * f2.area) / max(1, tot_a);
-                            bl.cy = (bl.cy * bl.area + f2.cy * f2.area) / max(1, tot_a);
-                            bl.area = tot_a;
-                            if (f2.qx[0] + f2.qy[0]) < (bl.qx[0] + bl.qy[0]) { bl.qx[0] = f2.qx[0]; bl.qy[0] = f2.qy[0]; }
-                            if (f2.qx[1] - f2.qy[1]) > (bl.qx[1] - bl.qy[1]) { bl.qx[1] = f2.qx[1]; bl.qy[1] = f2.qy[1]; }
-                            if (f2.qx[2] + f2.qy[2]) > (bl.qx[2] + bl.qy[2]) { bl.qx[2] = f2.qx[2]; bl.qy[2] = f2.qy[2]; }
-                            if (f2.qx[3] - f2.qy[3]) < (bl.qx[3] - bl.qy[3]) { bl.qx[3] = f2.qx[3]; bl.qy[3] = f2.qy[3]; }
+                        if (m_x1 - m_x0) <= prev_w * 1.08 + 6.0 {
+                            let nx0 = if f2.cx < bl.cx { min(bl.qx[0], f2.qx[0]) } else { bl.qx[0] };
+                            let nx3 = if f2.cx < bl.cx { min(bl.qx[3], f2.qx[3]) } else { bl.qx[3] };
+                            let nx1 = if f2.cx < bl.cx { bl.qx[1] } else { max(bl.qx[1], f2.qx[1]) };
+                            let nx2 = if f2.cx < bl.cx { bl.qx[2] } else { max(bl.qx[2], f2.qx[2]) };
+                            var fx: f64[4] = [0.0; 4]; var fy: f64[4] = [0.0; 4];
+                            if extend_quad_collinear(bl.qx, bl.qy, nx0, nx1, nx2, nx3, h, fx, fy) {
+                                blob_used[bi2] = true;
+                                let tot_a = bl.area + f2.area;
+                                bl.cx = (bl.cx * bl.area + f2.cx * f2.area) / max(1, tot_a);
+                                bl.cy = (bl.cy * bl.area + f2.cy * f2.area) / max(1, tot_a);
+                                bl.area = tot_a;
+                                bl.qx = fx; bl.qy = fy;
+                            }
                         }
                     }
                 }
-                if merged_any { order_quad_cw(bl.qx, bl.qy); }
             }
-            // Temporally align quad vertex indices against previous frame (zero 90-degree oblique flips!)
             align_quad_temporal(bl.qx, bl.qy, st.slots[si].last_qx, st.slots[si].last_qy);
-            // Partial-destruction / partial-occlusion corner anchor: if static billboard area dropped sharply
-            // (crater blew away a side or a bot/pillar covered a corner), translate collapsed corners by the
-            // rigid delta of the surviving outer corners so the poster NEVER squashes into a mini-poster!
-            if bl.cls == 1 && st.slots[si].peak_area > 20 &&
-               bl.area < st.slots[si].peak_area * st.cfg.crater_lock {
-                var cdx: f64[4] = [0.0; 4]; var cdy: f64[4] = [0.0; 4]; var cdist: f64[4] = [0.0; 4];
-                for k in 0..4 {
-                    cdx[k] = bl.qx[k] - st.slots[si].last_qx[k];
-                    cdy[k] = bl.qy[k] - st.slots[si].last_qy[k];
-                    cdist[k] = sqrt(cdx[k] * cdx[k] + cdy[k] * cdy[k]);
-                }
-                // Pick the 2 corners with smallest jump (surviving intact outer corners) to estimate camera pan
-                var i0: i64 = 0; var i1: i64 = 1;
-                if cdist[1] < cdist[0] { i0 = 1; i1 = 0; }
-                for k in 2..4 {
-                    if cdist[k] < cdist[i0] { i1 = i0; i0 = k; }
-                    else if cdist[k] < cdist[i1] { i1 = k; }
-                }
-                let pan_x = 0.5 * (cdx[i0] + cdx[i1]);
-                let pan_y = 0.5 * (cdy[i0] + cdy[i1]);
-                if sqrt(pan_x * pan_x + pan_y * pan_y) < 36.0 {
+            // Similarity-transform (translation + uniform perspective loom scale) corner anchor:
+            // Tracks natural forward/backward zooming with ZERO size freeze while clamping single-corner
+            // occlusion collapse or noise spikes cleanly!
+            if st.slots[si].hg.valid {
+                let prev_cx = 0.25 * (st.slots[si].last_qx[0] + st.slots[si].last_qx[1] + st.slots[si].last_qx[2] + st.slots[si].last_qx[3]);
+                let prev_cy = 0.25 * (st.slots[si].last_qy[0] + st.slots[si].last_qy[1] + st.slots[si].last_qy[2] + st.slots[si].last_qy[3]);
+                let raw_cx  = 0.25 * (bl.qx[0] + bl.qx[1] + bl.qx[2] + bl.qx[3]);
+                let raw_cy  = 0.25 * (bl.qy[0] + bl.qy[1] + bl.qy[2] + bl.qy[3]);
+                let area_dropped = bl.cls == 1 && st.slots[si].peak_area > 20 && bl.area < st.slots[si].peak_area * st.cfg.crater_lock;
+                if area_dropped {
+                    // During sharp crater/bot occlusion drop: anchor collapsed corners via 2 most stable outer corners!
+                    var cdx: f64[4] = [0.0; 4]; var cdy: f64[4] = [0.0; 4]; var cdist: f64[4] = [0.0; 4];
                     for k in 0..4 {
-                        let px_pred = st.slots[si].last_qx[k] + pan_x;
-                        let py_pred = st.slots[si].last_qy[k] + pan_y;
-                        let err = sqrt((bl.qx[k] - px_pred) * (bl.qx[k] - px_pred) + (bl.qy[k] - py_pred) * (bl.qy[k] - py_pred));
-                        if err > 10.0 {
-                            bl.qx[k] = clamp(px_pred, 0.0, (w - 1) * 1.0);
-                            bl.qy[k] = clamp(py_pred, 0.0, (h - 1) * 1.0);
+                        cdx[k] = bl.qx[k] - st.slots[si].last_qx[k];
+                        cdy[k] = bl.qy[k] - st.slots[si].last_qy[k];
+                        cdist[k] = sqrt(cdx[k] * cdx[k] + cdy[k] * cdy[k]);
+                    }
+                    var i0: i64 = 0; var i1: i64 = 1;
+                    if cdist[1] < cdist[0] { i0 = 1; i1 = 0; }
+                    for k in 2..4 {
+                        if cdist[k] < cdist[i0] { i1 = i0; i0 = k; }
+                        else if cdist[k] < cdist[i1] { i1 = k; }
+                    }
+                    let pan_x = 0.5 * (cdx[i0] + cdx[i1]);
+                    let pan_y = 0.5 * (cdy[i0] + cdy[i1]);
+                    if sqrt(pan_x * pan_x + pan_y * pan_y) < 36.0 {
+                        for k in 0..4 {
+                            let px_pred = clamp(st.slots[si].last_qx[k] + pan_x, 0.0, (w - 1) * 1.0);
+                            let py_pred = clamp(st.slots[si].last_qy[k] + pan_y, 0.0, (h - 1) * 1.0);
+                            let err = sqrt((bl.qx[k] - px_pred) * (bl.qx[k] - px_pred) + (bl.qy[k] - py_pred) * (bl.qy[k] - py_pred));
+                            if err > 5.0 { bl.qx[k] = px_pred; bl.qy[k] = py_pred; }
+                        }
+                    }
+                } else {
+                    // Normal smooth tracking: allow natural uniform perspective scaling (`0.93..1.07x` static,
+                    // `0.88..1.12x` moving bot) + pan, while clamping asymmetric single-corner jitter spikes!
+                    let cur_sp = quad_diag_span(bl.qx, bl.qy);
+                    let prv_sp = max(8.0, st.slots[si].last_span);
+                    let s_lo: f64 = if bl.cls == 1 { 0.93 } else { 0.88 };
+                    let s_hi: f64 = if bl.cls == 1 { 1.07 } else { 1.12 };
+                    let loom_s = clamp(cur_sp / prv_sp, s_lo, s_hi);
+                    let pan_mag = sqrt((raw_cx - prev_cx) * (raw_cx - prev_cx) + (raw_cy - prev_cy) * (raw_cy - prev_cy));
+                    let max_nr: f64 = if bl.cls == 1 { 2.4 } else { 4.2 };
+                    if pan_mag < 42.0 {
+                        for k in 0..4 {
+                            let px_pred = clamp(raw_cx + (st.slots[si].last_qx[k] - prev_cx) * loom_s, 0.0, (w - 1) * 1.0);
+                            let py_pred = clamp(raw_cy + (st.slots[si].last_qy[k] - prev_cy) * loom_s, 0.0, (h - 1) * 1.0);
+                            let dx_e = bl.qx[k] - px_pred; let dy_e = bl.qy[k] - py_pred;
+                            let err = sqrt(dx_e * dx_e + dy_e * dy_e);
+                            if err > max_nr {
+                                let s_cl = max_nr / err;
+                                bl.qx[k] = clamp(px_pred + dx_e * s_cl, 0.0, (w - 1) * 1.0);
+                                bl.qy[k] = clamp(py_pred + dy_e * s_cl, 0.0, (h - 1) * 1.0);
+                            }
                         }
                     }
                 }
@@ -1492,17 +1756,19 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
                 let ey = sm_y[k] - bl.qy[k];
                 drift_sum += sqrt(ex * ex + ey * ey);
                 drift_cnt += 1;
-                st.slots[si].last_qx[k] = sm_x[k];
-                st.slots[si].last_qy[k] = sm_y[k];
             }
-            let cur_span = quad_diag_span(sm_x, sm_y);
-            if bl.cls == 1 && st.slots[si].last_span > 16.0 {
-                jump_sum += abs(cur_span - st.slots[si].last_span) / st.slots[si].last_span;
-                jump_cnt += 1;
-            }
-            st.slots[si].last_span = cur_span;
             var hg = Homog8 {};
-            if solve_homog_inv(sm_x, sm_y, hg) { st.slots[si].hg = hg; }
+            if quad_geom_valid(sm_x, sm_y, 0.24, 26.0) && solve_homog_inv(sm_x, sm_y, hg) {
+                let cur_span = quad_diag_span(sm_x, sm_y);
+                if bl.cls == 1 && st.slots[si].last_span > 16.0 {
+                    jump_sum += abs(cur_span - st.slots[si].last_span) / st.slots[si].last_span;
+                    jump_cnt += 1;
+                }
+                st.slots[si].last_qx = sm_x;
+                st.slots[si].last_qy = sm_y;
+                st.slots[si].last_span = cur_span;
+                st.slots[si].hg = hg;
+            }
             st.slots[si].sm = step_ad_slot_machine(st.slots[si].sm, true, area_drop, bleed_alarm);
         } else {
             st.slots[si].missed += 1;
@@ -1515,7 +1781,7 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
 
     // Spawn new tracked slots for unmatched blobs (sticky creative assignment based on initial viewport band!)
     for bi in 0..n_blobs {
-        if blob_used[bi] { continue; }
+        if blob_used[bi] || blobs[bi].cls == 0 || blobs[bi].area <= 0 { continue; }
         for si in 0..MAX_SLOTS {
             if !st.slots[si].active {
                 let bl = blobs[bi];
@@ -1732,9 +1998,9 @@ fn p3_translate_stream_frame(raw_fb: const u32[:], w: i64, h: i64, fi: i64,
 fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const u8[:],
                          w: i64, h: i64, fi: i64, gpu_ms: f64, tel: const P3FrameTelemetry&,
                          stacked_out: u32[:]) {
-    let sh = h * 2 + 4; // 4-px bright electric cyan separator bar between Top & Bottom!
+    let sh = h * 2 + 4;
     if stacked_out.len < w * sh { return; }
-    // Moody slate-amber separator bar (zero acid cyan!)
+    // Moody slate-amber 4-px separator bar between Top (Raw) and Bottom (Black-Box P3)!
     copy_from<u32>(stacked_out[0..(w * h)], raw_fb[0..(w * h)]);
     for y in h..(h + 4) {
         let row = y * w;
@@ -1753,12 +2019,15 @@ fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const
             stacked_out[r2 + px] = pack_bgra(((p2 >> 16) & 255) >> 2, ((p2 >> 8) & 255) >> 2, (p2 & 255) >> 2);
         }
     }
-    let gms10 = max(0, (gpu_ms * 10.0) as! i64);
-    let pms10 = max(0, (tel.pipe_ms * 10.0) as! i64);
-    let game_fps = clamp((1000.0 / max(0.5, gpu_ms) + 0.5) as! i64, 1, 999);
-    let p3_fps = clamp((1000.0 / max(0.2, tel.pipe_ms) + 0.5) as! i64, 1, 999);
-    let e2e_fps = clamp((1000.0 / max(0.5, gpu_ms + tel.pipe_ms) + 0.5) as! i64, 1, 999);
-    let drift10 = clamp((tel.uv_drift_px * 10.0 + 0.5) as! i64, 0, 999);
+    let safe_gms = if gfork_ml::f64_is_finite(gpu_ms) { clamp(gpu_ms, 0.0, 9999.0) } else { 0.0 };
+    let safe_pms = if gfork_ml::f64_is_finite(tel.pipe_ms) { clamp(tel.pipe_ms, 0.0, 9999.0) } else { 0.0 };
+    let safe_dr  = if gfork_ml::f64_is_finite(tel.uv_drift_px) { clamp(tel.uv_drift_px, 0.0, 99.9) } else { 0.0 };
+    let gms10 = (safe_gms * 10.0) as! i64;
+    let pms10 = (safe_pms * 10.0) as! i64;
+    let game_fps = clamp((1000.0 / max(0.5, safe_gms) + 0.5) as! i64, 1, 999);
+    let p3_fps = clamp((1000.0 / max(0.2, safe_pms) + 0.5) as! i64, 1, 999);
+    let e2e_fps = clamp((1000.0 / max(0.5, safe_gms + safe_pms) + 0.5) as! i64, 1, 999);
+    let drift10 = clamp((safe_dr * 10.0 + 0.5) as! i64, 0, 999);
     let top_hdr = str("RAW GAME | ", game_fps, " FPS (", gms10 / 10, ".", gms10 % 10, "MS) | F", fi, " | HUD + DESTRUCTION");
     let bot_hdr = str("P3 | ", p3_fps, " FPS (", pms10 / 10, ".", pms10 % 10, "MS) | E2E ", e2e_fps,
                       " FPS | LAG ", tel.sim_lag_frames, "F | DRIFT ", drift10 / 10, ".", drift10 % 10, "PX | 0MB");
