@@ -53,7 +53,12 @@ struct DeclAlias { name: DeclStr, target: DeclStr }
 struct DeclGlobal { kind: i64, name: DeclStr, ty: DeclStr }
 // `flags`: the DECL_* bits.
 struct DeclFn { name: DeclStr, flags: i64, file: DeclStr, line: i64 }
+// `isvar` bitmask: bit 0 (`PARAM_IS_VAR`) = `var`, bit 1 (`PARAM_IS_DISTINCT`) = `distinct` (CP-192a E4).
+const PARAM_IS_VAR:      i64 = 1;
+const PARAM_IS_DISTINCT: i64 = 2;
 struct DeclParam { fn_: i64, name: DeclStr, ty: DeclStr, isvar: i64 }
+pure fn param_is_var(p: const DeclParam&) -> bool = (p.isvar & PARAM_IS_VAR) != 0;
+pure fn param_is_distinct(p: const DeclParam&) -> bool = (p.isvar & PARAM_IS_DISTINCT) != 0;
 struct DeclRet { fn_: i64, ty: DeclStr }
 // `ensures`: 0 for a `requires` clause, 1 for an `ensures` clause, 2 for a struct `invariant` (`fn_` is `-(struct_idx + 1)`).
 const CLAUSE_REQUIRES  = 0;
@@ -218,6 +223,17 @@ struct FieldAccessRow {
 }
 
 fn decl_field_accesses() -> FieldAccessRow[>..] { return decl_rows<FieldAccessRow>(20); }
+
+// Stage 50A-2 (`CP-192a` E5): Per-function reactive claim ledger (`DT_CLAIM`, table 21).
+struct DeclClaimRow {
+    fn_name:        DeclStr,
+    abort_mask:     i64,
+    kept_check_cnt: i64,
+    would_hold:     i64,
+    distinct_mask:  i64,
+    simd_lowered:   i64,
+}
+fn decl_claims() -> DeclClaimRow[>..] { return decl_rows<DeclClaimRow>(21); }
 
 struct NoteEntry<T> {
     owner: const u8[:],

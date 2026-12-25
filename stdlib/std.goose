@@ -320,7 +320,7 @@ pure extern fn load_detail::match_byte16(s: const u8[:], i: i64, b: u8) -> u32 =
 pure extern fn load_detail::match_high_bit16(s: const u8[:], i: i64) -> u32 = "gs_match_high_bit16";
 pure extern fn bits_detail::crc32c_hw(init_crc: u32, data: const u8[:]) -> u32 = "gs_crc32c_hw";
 pure extern fn bits_detail::crc32_ieee_hw(init_crc: u32, data: const u8[:]) -> u32 = "gs_crc32_ieee_hw";
-extern fn mem_detail::copy_nt(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
+pure extern fn mem_detail::copy_nt(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
 extern fn atomic_detail::load_u64(p: const u64&) -> u64 = "gs_atomic_load_u64";
 extern fn atomic_detail::store_u64(p: u64&, v: u64) = "gs_atomic_store_u64";
 extern fn atomic_detail::cas_u64(p: u64&, expected: u64, desired: u64) -> u64 = "gs_atomic_cas_u64";
@@ -337,7 +337,7 @@ pure fn crc32_ieee(data: const u8[:], init_crc: u32 = 0) -> u32 {
 
 // Non-temporal streaming copy (bypasses L1/L2 cache on >=128 B non-overlapping spans;
 // safe memmove fallback on small or overlapping spans).
-fn mem::copy_nt(dst: u8[:], src: const u8[:]) {
+pure fn mem::copy_nt(dst: u8[:], src: const u8[:]) {
     assert(dst.len == src.len);
     if dst.len > 0 { mem_detail::copy_nt(dst, src); }
 }
@@ -923,7 +923,7 @@ fn byte_set(bytes: u8[:]) -> ByteSet {
 pure extern fn find_byte(s: const u8[:], b: u8) -> i64 ensures result >= -1 && result < s.len = "gs_find_byte";
 
 // The first i with s[i] in the set, -1 if none.
-extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 ensures result >= -1 && result < s.len = "gs_find_any";
+pure extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 ensures result >= -1 && result < s.len = "gs_find_any";
 
 // Bitmask of the first min(s.len, 64) bytes of s that belong to `set`
 // (bit k set iff s[k] in set; bits at and above s.len are 0).
@@ -1662,17 +1662,40 @@ fn format_uint<B>(out: B&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' 
     each_rev(digits) { out.push(it); };
 }
 
-// The sign goes in front of any padding: -0042. The magnitude is taken in
-// unsigned arithmetic, which holds i64.min's. A base outside 2..36 is a
-// contract violation.
+// Formats `v` in `base` (`2..36`) with optional width & pad char.
+// For `padc == '0'`, `'-'` precedes zero-padding (`-0042`); for spaces or other pad chars,
+// padding precedes `'-'` (`   -42`).
 fn format_int<B>(out: B&, v: i64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ') {
     if base < 2 || base > 36 { abort("format_int: base out of range"); }
     if v < 0 {
-        out.push('-');
-        format_uint(out, 0 - v as! u64, base, if width > 0 { width - 1 } else { 0 }, padc);
+        let mag = 0 - v as! u64;
+        if padc == '0' {
+            out.push('-');
+            format_uint(out, mag, base, if width > 0 { width - 1 } else { 0 }, padc);
+        } else {
+            var tmp: u8[>..] = [];
+            format_uint(tmp, mag, base, 0, ' ');
+            let need = tmp.len + 1;
+            var padn = if width > need { width - need } else { 0 };
+            while padn > 0 { out.push(padc); padn -= 1; }
+            out.push('-');
+            out.append(tmp[..]);
+        }
     } else {
         format_uint(out, v as u64, base, width, padc);
     }
+}
+
+fn str_int(v: i64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ') -> u8[>..] {
+    var out: u8[>..] = [];
+    format_int(out, v, base, width, padc);
+    return out;
+}
+
+fn str_uint(v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ') -> u8[>..] {
+    var out: u8[>..] = [];
+    format_uint(out, v, base, width, padc);
+    return out;
 }
 
 // ULEB128 (§3.6), the encoding an image's framing prefix uses
@@ -1713,9 +1736,7 @@ fn parse_uleb(s: u8[:]) -> i64, i64 {
     return 0, 0;
 }
 
-// v with a fixed number of decimals, its exact value rounded half up;
-// infinities and NaN in their text form (§3.7).
-fn format_flt<B>(out: B&, v: f64, decimals: i64) {
+fn format_flt_body<B>(out: B&, v: f64, decimals: i64) {
     if v != v || v - v != 0.0 {
         format(out, v);
         return;
@@ -1750,6 +1771,34 @@ fn format_flt<B>(out: B&, v: f64, decimals: i64) {
         }
     }
     format_flt_exact(out, x, d);
+}
+
+// v with a fixed number of decimals, its exact value rounded half up;
+// infinities and NaN in their text form (§3.7). Optional minimum field width & pad char.
+fn format_flt<B>(out: B&, v: f64, decimals: i64, width: i64 = 0, padc: u8 = ' ') {
+    if width <= 0 {
+        format_flt_body(out, v, decimals);
+        return;
+    }
+    var tmp: u8[>..] = [];
+    format_flt_body(tmp, v, decimals);
+    let is_nonfinite = v != v || v - v != 0.0;
+    let eff_pad: u8 = if is_nonfinite && padc == '0' { ' ' } else { padc };
+    var padn = if width > tmp.len { width - tmp.len } else { 0 };
+    if eff_pad == '0' && tmp.len > 0 && tmp[0] == '-' {
+        out.push('-');
+        while padn > 0 { out.push('0'); padn -= 1; }
+        out.append(tmp[1..]);
+    } else {
+        while padn > 0 { out.push(eff_pad); padn -= 1; }
+        out.append(tmp[..]);
+    }
+}
+
+fn str_flt(v: f64, decimals: i64 = 2, width: i64 = 0, padc: u8 = ' ') -> u8[>..] {
+    var out: u8[>..] = [];
+    format_flt(out, v, decimals, width, padc);
+    return out;
 }
 
 // The decimal digits of x, finite and not negative, rounded half up at d
@@ -2188,6 +2237,48 @@ pure fn is_space(c: u8) -> bool {
 pure fn ascii::is_digit(c: u8) -> bool { c - '0' < 10 }
 pure fn ascii::is_alpha(c: u8) -> bool { (c | 32) - 'a' < 26 }
 pure fn ascii::is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
+pure fn ascii::is_upper(c: u8) -> bool { c - 'A' < 26 }
+pure fn ascii::is_lower(c: u8) -> bool { c - 'a' < 26 }
+pure fn ascii::is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+pure fn ascii::to_lower(c: u8) -> u8 { if c - 'A' < 26 { c | 32 } else { c } }
+pure fn ascii::to_upper(c: u8) -> u8 { if c - 'a' < 26 { c & ~32 } else { c } }
+
+pure fn strip_prefix(s: const u8[:], pfx: const u8[:]) -> const u8[:], bool {
+    if s.len >= pfx.len && s[..pfx.len] == pfx { return s[pfx.len..], true; }
+    return s, false;
+}
+pure fn strip_suffix(s: const u8[:], sfx: const u8[:]) -> const u8[:], bool {
+    if s.len >= sfx.len && s[s.len - sfx.len..] == sfx { return s[..s.len - sfx.len], true; }
+    return s, false;
+}
+pure fn contains_bytes(s: const u8[:], sub: const u8[:]) -> bool { find_bytes(s, sub) >= 0 }
+pure fn rsplit_once(s: const u8[:], sep: u8) -> const u8[:], const u8[:], bool {
+    var i = s.len - 1;
+    while i >= 0 {
+        if s[i] == sep { return s[..i], s[i + 1..], true; }
+        i -= 1;
+    }
+    return s, s[..0], false;
+}
+
+pure fn div_ceil(a: i64, b: i64) -> i64 {
+    if b <= 0 { abort("div_ceil: divisor must be positive"); }
+    if a <= 0 { return a / b; }
+    return (a - 1) / b + 1;
+}
+pure fn abs_diff(a: i64, b: i64) -> u64 {
+    return if a >= b { (a as! u64) - (b as! u64) } else { (b as! u64) - (a as! u64) };
+}
+pure fn align_up(n: i64, align: i64) -> i64 {
+    if align <= 0 || (align & (align - 1)) != 0 { abort("align_up: align must be power of two"); }
+    let mask = align - 1;
+    if n > 9223372036854775807 - mask { abort("align_up: overflow"); }
+    return (n + mask) & ~mask;
+}
+pure fn align_down(n: i64, align: i64) -> i64 {
+    if align <= 0 || (align & (align - 1)) != 0 { abort("align_down: align must be power of two"); }
+    return n & ~(align - 1);
+}
 
 // The value of a hexadecimal digit, either case: 0 to 15, -1 for any other
 // byte.
@@ -3383,4 +3474,12 @@ pure fn todo(msg: const u8[:] = "not yet implemented") {
 pure fn dbg<T>(x: T, loc: SrcLoc = SrcLoc {}) -> T {
     eprint("[dbg ", loc.file, ":", loc.line, " ", loc.func, "] ", x);
     return x;
+}
+
+// Stage 49C (`CP-186a`): Canonical SplitMix64 64-bit avalanche mixer (replaces duplicated `mix64` helpers).
+pure inline fn mix64(x: u64) -> u64 {
+    var z = x + 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
 }

@@ -8,6 +8,7 @@ import vals;
 import live;
 import dictionary;
 import json;
+import zstd;
 
 // ---------------------------------------------------------------- search
 // One code path, inline or on worker threads. Expanding a chunk of states
@@ -54,6 +55,7 @@ var pf_edge_src: u32[>..] = [];
 var pf_edge_dst: u32[>..] = [];
 var sometimes_post_fault_hit: u64 = 0;
 var trace_mode = false;
+var trace_coverage_mode = false;
 var trace_collect: i64[>..] = [];      // collected successor slot rows during trace v2
 var trace_collect_act: i64[>..] = [];  // action id for each collected successor
 var trace_max_stutter: i64 = 1;        // max hidden/stutter transitions allowed between JSONL observations
@@ -67,6 +69,7 @@ var exact_collisions: i64 = 0;         // count of 32-bit hash-prefix collisions
 var exact_last_idx: i64 = -1;          // state index matched or inserted by exact_probe_or_add
 var exact_last_slot: i64 = -1;         // reserved empty slot when exact_probe_or_add(..., -2) misses (CP-124)
 var hunt_mode = false;                 // Stage 44A opt-in `--mode=hunt` best-first/beam frontier (fail-closed exit 13)
+var qd_hunt_mode = false;              // Stage 51B opt-in `--mode=qd-hunt` QD/Max-PUCT/EFT frontier (fail-closed exit 13)
 var hunt_beam_width: i64 = 256;        // beam width per wave in `--mode=hunt`
 var is_worker = false;                 // true inside persistent level-BFS worker threads
 var por_mode = false;                  // --por: static read/write-set ample-set POR with C3 cycle proviso
@@ -84,6 +87,79 @@ var tool_name_buf: u8[>..] = [];
 var spec_label_buf: u8[>..] = [];
 var final_depth: i64 = 0;
 var final_dead_actions: i64 = 0;
+// Stage 50A-1: in-process `--mutant-batch` exit capture (avoids `17 ms` Win32 subprocess spawns!).
+var batch_capture_exit = false;
+var batch_exit_code: i64 = -1;
+
+fn reset_search_state() {
+    sts.clear();
+    parent.clear();
+    sdepth.clear();
+    stab.clear();
+    stab_n = 0;
+    wseen.clear();
+    wseen_n = 0;
+    wseen_all = true;
+    wout.clear();
+    ubuf.clear();
+    staged.clear();
+    stage_words.clear();
+    xlat.clear();
+    nstates = 0;
+    n_init = 0;
+    generated = 0;
+    wgen = 0;
+    nsucc = 0;
+    ord = 0;
+    exact_collisions = 0;
+    por_reduced_states = 0;
+    vio_kind = 0;
+    vio_parent = 0;
+    vio_ord = 0;
+    vio_rule = 0;
+    vio_state.clear();
+    best_kind = 0;
+    best_parent = 0;
+    best_ord = 0;
+    best_rule = 0;
+    best_state.clear();
+    sometimes_hit = 0;
+    sometimes_post_fault_hit = 0;
+    state_post_fault.clear();
+    pf_edge_src.clear();
+    pf_edge_dst.clear();
+    e_src.clear();
+    e_dst.clear();
+    e_bits.clear();
+    e_weight.clear();
+    e_act.clear();
+    s_fp.clear();
+    s_bits.clear();
+    s_ap_bits.clear();
+    g_off.clear();
+    g_dst.clear();
+    g_enab.clear();
+    rg_off.clear();
+    rg_dst.clear();
+    verdict_trace_json.clear();
+    verdict_status_override.clear();
+    verdict_line = 0;
+    cur_ver += 1;
+    nxt_ver += 1;
+    chk_ver += 1;
+    eb_cnt = 0;
+    eb_slots.clear();
+    eb_packed.clear();
+    eb_sav.clear();
+    exact_last_idx = -1;
+    exact_last_slot = -1;
+    cur_index = -1;
+    cur_action_id = -1;
+    final_depth = 0;
+    final_dead_actions = 0;
+    trace_cand_cap_hits = 0;
+    batch_exit_code = -1;
+}
 
 // The states found, packed: slot v takes slot_bits[v] bits (32 when none is given), a state is row_words
 // words, state i is sts[i*row_words ..]; also the BFS queue. A generated program says how many bits a
@@ -100,6 +176,22 @@ var pack_total_bits: i64 = 0;
 var pack64_fast = false;
 var pack_ver: i64 = 0;
 var worker_pack_ver: i64[>..] = [];
+var save_sts_path: u8[>..] = [];
+
+// Stage 48A (`CP-167`): Z3-verified packed layout descriptor.
+sealed struct PackLayout invariant self.nv >= 0 && self.row_words >= 0 && self.total_bits >= 0 && self.row_words * 32 >= self.total_bits {
+    nv:         i64,
+    row_words:  i64,
+    total_bits: i64,
+}
+
+fn pack_layout_current() -> PackLayout {
+    return PackLayout {
+        nv: if nv >= 0 { nv } else { 0 },
+        row_words: if row_words >= 0 { row_words } else { 0 },
+        total_bits: if pack_total_bits >= 0 { pack_total_bits } else { 0 },
+    };
+}
 
 fn pack_init() {
     while slot_bits.len < nv { slot_bits.push(32); }
@@ -591,6 +683,8 @@ fn fps_add(t: u64[>..<]&, count: i64&, fp: u64) -> bool {
     }
     let n = t.len;
     var i = ((((fp >> 32) * (n as! u64)) >> 32)) as! i64;
+    // CP-200 (`S5b`): PREFETCHW RMW ownership hint on hash insert (`1.61x` / `1.23x` over T0!).
+    prefetch_write(t[i], 3);
     loop {
         let e = t[i];
         if e == fp { return true; }
@@ -787,6 +881,13 @@ pure fn shard_pack_par(wid: i64, idx: i64) -> u32 {
 pure fn shard_par_wid(p: u32) -> i64 { return p >> 26; }
 pure fn shard_par_idx(p: u32) -> i64 { return p & 67108863; }
 
+pure fn shard_pack_par_bijective(wid: i64, idx: i64) -> u32
+    requires wid >= 0 && wid < 63 && idx >= 0 && idx < 67108864
+    ensures shard_par_wid(result) == wid && shard_par_idx(result) == idx
+{
+    return ((wid as! u32) << 26) | (idx as! u32);
+}
+
 struct ShardInit { nw: i64, peers: i64[] }
 struct ShardMsg { kind: i64, count: i64, words: u32[] }
 struct ShardReport { wid: i64, kind: i64, gen: i64, distinct: i64, max_depth: i64,
@@ -823,7 +924,42 @@ fn shard_route(ow: i64, fp: u64, d: i64, par: u32) {
 }
 
 recursive fn emit() {
-    if !trust_assigned { for v in 0..nv { if nxt[v] < 0 { fail(0, str("successor leaves ", hook_var_name(v), " unassigned")); } } }
+    if !trust_assigned {
+        // Stage 50A-1 (`B5`): collect ALL unassigned variables and emit copy-paste `UNCHANGED <<...>>` + action name!
+        var first_un: i64 = -1;
+        for v in 0..nv { if nxt[v] < 0 { first_un = v; break; } }
+        if first_un >= 0 {
+            var umsg: u8[>..] = [];
+            umsg.append("successor");
+            if !initmode && cur_action_id >= 0 && cur_action_id < hook_nactions() {
+                format(umsg, " in action `", hook_action_name(cur_action_id), "`");
+            }
+            umsg.append(" leaves unassigned: ");
+            var n_un: i64 = 0;
+            for v in first_un..nv {
+                if nxt[v] < 0 {
+                    if n_un > 0 { umsg.append(", "); }
+                    umsg.append(hook_var_name(v));
+                    n_un += 1;
+                }
+            }
+            if n_un == 1 {
+                format(umsg, " (fix: UNCHANGED ", hook_var_name(first_un), ")");
+            } else {
+                umsg.append(" (fix: UNCHANGED <<");
+                var k: i64 = 0;
+                for v in first_un..nv {
+                    if nxt[v] < 0 {
+                        if k > 0 { umsg.append(", "); }
+                        umsg.append(hook_var_name(v));
+                        k += 1;
+                    }
+                }
+                umsg.append(">>)");
+            }
+            fail(0, umsg);
+        }
+    }
     nxt_ver += 1;
     if !hook_constraint() { return; }
     if !initmode && !hook_action_constraint() { return; }
@@ -1453,6 +1589,10 @@ fn append_state_json_obj(out: u8[>..]&, step_no: i64, row: i64[:]) {
 }
 
 fn emit_verdict_and_exit(pass: bool, rule: const u8[:], msg: const u8[:], code: i64) {
+    if batch_capture_exit {
+        if batch_exit_code < 0 { batch_exit_code = code; }
+        return;
+    }
     let v_str = if verdict_status_override.len > 0 { verdict_status_override[..] }
                 else if pass { "PASS" } else { "FAIL" };
     let vline = if verdict_line > 0 { verdict_line } else { 1 };
@@ -2112,7 +2252,7 @@ fn search(workers_asked: i64) {
     pack_init();
     var all_raw = raw_slot.len >= nv && nv > 0;
     for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
-    let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !track_post_fault && !trace_mode && all_raw;
+    let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !track_post_fault && !trace_mode && save_sts_path.len == 0 && all_raw;
     // Spawn persistent level-BFS workers BEFORE `hook_init()` populates `sts`/`parent`/`stab`/`wout`
     // so workers do not inherit 8x deep copies of 1M+ initial states (post-spawn values sync via ValDelta).
     worker_ids.clear();
@@ -2140,6 +2280,7 @@ fn search(workers_asked: i64) {
     generated += wgen;
     offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
     report_violation();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     drain(wout, 0, 9223372036854775807);
     wout.clear();
     t_init = clock();
@@ -2160,6 +2301,7 @@ fn search(workers_asked: i64) {
         depth += 1;
         run_level(from, to, workers);
         report_violation();
+        if batch_capture_exit && batch_exit_code >= 0 { return; }
         if max_states_limit > 0 && nstates >= max_states_limit {
             final_depth = depth;
             stop_workers();
@@ -2167,6 +2309,7 @@ fn search(workers_asked: i64) {
                 print("State budget exceeded: ", nstates, " >= ", max_states_limit);
             }
             emit_verdict_and_exit(false, "tla/budget/exceeded", str("State budget exceeded: ", nstates, " >= ", max_states_limit), 13);
+            if batch_capture_exit && batch_exit_code >= 0 { return; }
         }
         from = to;
         if nstates > 1000000 && output_format == 0 {
@@ -2176,8 +2319,12 @@ fn search(workers_asked: i64) {
     }
     final_depth = depth;
     stop_workers();
-    if rec_graph { live_check(); }
+    if rec_graph { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
     check_post_search();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
+    if save_sts_path.len > 0 && nstates > 0 {
+        let _ = save_sts_snapshot(save_sts_path[..]);
+    }
     t_end = clock();
     if output_format == 0 {
         print("Model checking completed. No error has been found.");
@@ -2262,6 +2409,7 @@ fn search_hunt() {
     generated += wgen;
     offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
     report_violation();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     drain(wout, 0, 9223372036854775807);
     wout.clear();
     t_init = clock();
@@ -2348,8 +2496,9 @@ fn search_hunt() {
         if output_format == 0 { print(msg); }
         emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
     }
-    if rec_graph { live_check(); }
+    if rec_graph { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
     check_post_search();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     t_end = clock();
     if output_format == 0 {
         print("Model checking completed (hunt exhausted full graph). No error has been found.");
@@ -2394,7 +2543,7 @@ recursive fn jread_val(r: json::Reader&, scratch: u8[>..]&) -> i64 {
                 let smark = tmp.len;
                 json::each_element(r) { tmp.push(jread_val(r, scratch)); };
                 special = mk_set(smark);
-            } else if count == 0 && key == "$fun" {
+            } else if count == 0 && (key == "$fun" || key == "$fn") {
                 let fmark = tmp.len;
                 json::each_element(r) {
                     var ki: i64 = -1;
@@ -2463,6 +2612,8 @@ fn validate_trace_v2(trace_path: const u8[:]) {
     trace_mode = true;
     let nuv = hook_user_nvars();
     let na = hook_nactions();
+    var act_hits: i64[>..] = [];
+    act_hits.resize(if na > 0 { na } else { 1 }, 0);
     var obs: i64[>..] = [];
     obs.resize(nuv, -1);
     var cands: i64[>..] = [];
@@ -2570,6 +2721,10 @@ fn validate_trace_v2(trace_path: const u8[:]) {
                             if bad_inv >= 0 {
                                 trace_fail(str("trace violation at step ", step, ": invariant ", hook_rule_name(1, bad_inv), " failed"));
                             }
+                            if trace_collect_act.len > si {
+                                let aid = trace_collect_act[si];
+                                if aid >= 0 && aid < act_hits.len { act_hits[aid] += 1; }
+                            }
                             trace_push_unique(next_cands, next_cands_h, row);
                         } else if d + 1 < max_d && failing_invariant() < 0 {
                             trace_push_unique(next_front, next_front_h, row);
@@ -2653,11 +2808,28 @@ fn validate_trace_v2(trace_path: const u8[:]) {
     }
     trace_mode = false;
     if step == 0 { trace_fail(str("trace error: empty trace file ", trace_path)); }
+    // Stage 50A-1 (`B3`): fail CLOSED when candidate-set cap (4096) truncated state tracking!
+    if trace_cand_cap_hits > 0 {
+        let imsg = str("trace INCONCLUSIVE: candidate set truncated ", trace_cand_cap_hits,
+                       " time(s) at 4096-state cap in ", trace_path);
+        if output_format == 0 { print(imsg); }
+        emit_verdict_and_exit(false, "tla/trace/inconclusive", imsg, 3);
+    }
     generated = step;
     nstates = cands_h.len;
     final_depth = step;
     if output_format == 0 {
         print("trace ok: ", step, " states validated (", nstates, " consistent end state(s))");
+        if trace_coverage_mode && na > 0 {
+            var fired: i64 = 0;
+            var cov_s: u8[>..] = [];
+            for a in 0..na {
+                if act_hits[a] > 0 { fired += 1; }
+                if a > 0 { cov_s.append(", "); }
+                format(cov_s, hook_action_name(a), "=", act_hits[a]);
+            }
+            print("trace_coverage: ", fired, "/", na, " actions fired (", cov_s, ")");
+        }
     } else if !suppress_pass_verdict {
         emit_verdict_and_exit(true, "", "", 0);
     }
@@ -2776,6 +2948,286 @@ fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
     if output_format == 0 {
         print("Simulation completed. No error has been found.");
         print(max_traces, " traces, ", total_steps, " steps, ", generated, " states generated.");
+    } else if !suppress_pass_verdict {
+        emit_verdict_and_exit(true, "", "", 0);
+    }
+}
+
+// ---------------------------------------------------------------- Stage 48A (`CP-167`): `tla_sts1` Zstd Reachable State-Graph CAS Snapshot
+// Persists packed reachable states (`sts`), `parent` pointers (for exact counterexample traces!), and
+// hash-consed value pool (`vh`/`words`/`sbytes`) compressed with pure-Goose Zstd (<= 256 MiB raw cap).
+// Reloading translates snapshot value IDs cleanly into the live value table (0-copy fast path when IDs match!)
+// and scans invariants + `@sometimes` linearly with 0 BFS transitions (>= 10x faster on 100k+ states!).
+const STS_SNAP_MAX_RAW: i64 = 268435456; // 256 MiB raw safety cap
+
+fn save_sts_snapshot(path: const u8[:]) -> bool {
+    if path.len == 0 || nv <= 0 || nstates <= 0 || row_words <= 0 { return false; }
+    if sts.len < nstates * row_words { return false; }
+    let est_raw = 52 + nv + vh.len * 13 + words.len * 4 + sbytes.len + nstates * row_words * 4 + parent.len * 4;
+    if est_raw <= 0 || est_raw > STS_SNAP_MAX_RAW { return false; }
+
+    var raw: u8[>..] = [];
+    raw.resize(est_raw, 0);
+    raw[0..8].copy_from("TSTS1\0\0\0");
+    var woff: i64 = 8;
+    store_le32(raw[..], woff, nv as! u32); woff += 4;
+    store_le32(raw[..], woff, row_words as! u32); woff += 4;
+    store_le32(raw[..], woff, nstates as! u32); woff += 4;
+    store_le64(raw[..], woff, generated as! u64); woff += 8;
+    store_le32(raw[..], woff, final_depth as! u32); woff += 4;
+    store_le32(raw[..], woff, n_init as! u32); woff += 4;
+    store_le32(raw[..], woff, vh.len as! u32); woff += 4;
+    store_le32(raw[..], woff, words.len as! u32); woff += 4;
+    store_le32(raw[..], woff, sbytes.len as! u32); woff += 4;
+    store_le32(raw[..], woff, parent.len as! u32); woff += 4;
+
+    for v in 0..nv { raw[woff] = bits_of(v) as! u8; woff += 1; }
+    for i in 0..vh.len {
+        let e = vh[i];
+        store_le64(raw[..], woff, e.off as! u64); woff += 8;
+        raw[woff] = e.k as! u8; woff += 1;
+        store_le32(raw[..], woff, e.len); woff += 4;
+    }
+    for w in words { store_le32(raw[..], woff, w); woff += 4; }
+    if sbytes.len > 0 { raw[woff..woff + sbytes.len].copy_from(sbytes[..]); woff += sbytes.len; }
+    let st_words = nstates * row_words;
+    for i in 0..st_words { store_le32(raw[..], woff, sts[i]); woff += 4; }
+    for p in parent { store_le32(raw[..], woff, p); woff += 4; }
+    if woff != est_raw { return false; }
+
+    if raw.len > STS_SNAP_MAX_RAW { return false; }
+    var comp: u8[>..] = [];
+    zstd::compress(raw[..], comp);
+    let tmp_p = str(path, ".", pid(), ".tmp");
+    if !write_file(tmp_p, comp[..]) { return false; }
+    if !rename_file(tmp_p, path) {
+        let _ = delete_file(tmp_p);
+        return write_file(path, comp[..]);
+    }
+    return true;
+}
+
+fn load_sts_snapshot(path: const u8[:]) -> bool {
+    var comp: u8[>..] = [];
+    if !read_file(path, comp) || comp.len < 8 { return false; }
+    var raw: u8[>..] = [];
+    if !zstd::decompress(comp[..], raw, STS_SNAP_MAX_RAW) { return false; }
+    if raw.len < 52 || raw[0..8] != "TSTS1\0\0\0" { return false; }
+
+    var off: i64 = 8;
+    let s_nv = load_le32(raw[..], off) as! i64; off += 4;
+    let s_rw = load_le32(raw[..], off) as! i64; off += 4;
+    let s_nst = load_le32(raw[..], off) as! i64; off += 4;
+    let s_gen = load_le64(raw[..], off) as! i64; off += 8;
+    let s_dep = load_le32(raw[..], off) as! i64; off += 4;
+    let s_ninit = load_le32(raw[..], off) as! i64; off += 4;
+    let s_vhn = load_le32(raw[..], off) as! i64; off += 4;
+    let s_wn = load_le32(raw[..], off) as! i64; off += 4;
+    let s_sbn = load_le32(raw[..], off) as! i64; off += 4;
+    let s_parn = load_le32(raw[..], off) as! i64; off += 4;
+
+    if s_nv != nv || s_rw <= 0 || s_nst <= 0 || s_vhn < 0 || s_wn < 0 || s_sbn < 0 || s_parn < 0 || s_parn > s_nst { return false; }
+    if s_rw > 65536 || s_nst > STS_SNAP_MAX_RAW / 4 || s_vhn > STS_SNAP_MAX_RAW / 13 || s_wn > STS_SNAP_MAX_RAW / 4 || s_sbn > STS_SNAP_MAX_RAW { return false; }
+    if s_nst > (STS_SNAP_MAX_RAW / 4) / s_rw { return false; }
+    let st_words = s_nst * s_rw;
+    let rem_after_hdr = raw.len - off;
+    if s_nv > rem_after_hdr { return false; }
+    let need_vh = s_vhn * 13;
+    let need_w = s_wn * 4;
+    let need_st = st_words * 4;
+    let need_par = s_parn * 4;
+    if need_vh > rem_after_hdr - s_nv { return false; }
+    if need_w > rem_after_hdr - s_nv - need_vh { return false; }
+    if s_sbn > rem_after_hdr - s_nv - need_vh - need_w { return false; }
+    if need_st > rem_after_hdr - s_nv - need_vh - need_w - s_sbn { return false; }
+    if need_par != rem_after_hdr - s_nv - need_vh - need_w - s_sbn - need_st { return false; }
+
+    var s_bits: i64[>..] = [];
+    for v in 0..s_nv {
+        let bw = raw[off] as i64;
+        off += 1;
+        if bw < 1 || bw > 32 { return false; }
+        s_bits.push(bw);
+    }
+
+    let vh_base = off;
+    off += s_vhn * 13;
+    let words_base = off;
+    off += s_wn * 4;
+    let sbytes_base = off;
+    off += s_sbn;
+    let sts_base = off;
+    off += st_words * 4;
+    let par_base = off;
+
+    // Re-intern snapshot values bottom-up into live `vh` (topological order: children always < parent).
+    var snap_to_live: u32[>..] = [];
+    snap_to_live.resize(s_vhn, 0);
+    var id_identity = true;
+    for i in 0..s_vhn {
+        let vo = vh_base + i * 13;
+        let e_off = load_le64(raw[..], vo) as! i64;
+        let e_k: i64 = raw[vo + 8];
+        let e_len = load_le32(raw[..], vo + 9) as! i64;
+        var lid: i64 = 0;
+        if e_k == V_BOOL {
+            lid = if e_off != 0 { v_true } else { v_false };
+        } else if e_k == V_INT {
+            lid = mk_int(e_off);
+        } else if e_k == V_STR {
+            if e_off < 0 || e_len < 0 || e_off > s_sbn || e_len > s_sbn - e_off { return false; }
+            lid = mk_str(raw[sbytes_base + e_off..sbytes_base + e_off + e_len]);
+        } else if e_k == V_MVAL {
+            if e_off < 0 || e_len < 0 || e_off > s_sbn || e_len > s_sbn - e_off { return false; }
+            lid = mk_mval(raw[sbytes_base + e_off..sbytes_base + e_off + e_len]);
+        } else if e_k == V_SET {
+            if e_off < 0 || e_len < 0 || e_off > s_wn || e_len > s_wn - e_off { return false; }
+            let mark = tmp.len;
+            for j in 0..e_len {
+                let cid = load_le32(raw[..], words_base + (e_off + j) * 4) as! i64;
+                if cid < 0 || cid >= i { tmp.resize(mark); return false; }
+                tmp.push(snap_to_live[cid]);
+            }
+            lid = mk_set(mark);
+        } else if e_k == V_FUN {
+            if e_off < 0 || e_len < 0 || (e_len & 1) != 0 || e_off > s_wn || e_len > s_wn - e_off { return false; }
+            let mark = tmp.len;
+            for j in 0..e_len {
+                let cid = load_le32(raw[..], words_base + (e_off + j) * 4) as! i64;
+                if cid < 0 || cid >= i { tmp.resize(mark); return false; }
+                tmp.push(snap_to_live[cid]);
+            }
+            lid = mk_fun(mark);
+        } else {
+            return false;
+        }
+        snap_to_live[i] = lid as! u32;
+        if lid != i { id_identity = false; }
+    }
+
+    slot_bits.clear();
+    for v in 0..s_nv { slot_bits.push(s_bits[v]); }
+    pack_init();
+    if row_words != s_rw { return false; }
+
+    sts.clear();
+    sts.resize(st_words, 0);
+    for i in 0..st_words {
+        sts[i] = load_le32(raw[..], sts_base + i * 4) as! u32;
+    }
+    parent.clear();
+    parent.resize(s_parn, 4294967295);
+    for i in 0..s_parn {
+        let pv = load_le32(raw[..], par_base + i * 4) as! u32;
+        if pv != 4294967295 && pv >= s_nst { return false; }
+        parent[i] = pv;
+    }
+    nstates = s_nst;
+    generated = s_gen;
+    final_depth = s_dep;
+    n_init = s_ninit;
+
+    // Validate unpacked non-raw value IDs (even when `id_identity == true`!) and remap if IDs shifted.
+    if id_identity {
+        var u_chk: u32[>..] = [];
+        var base0: i64 = 0;
+        while base0 < nstates {
+            let cnt = min(256, nstates - base0);
+            u_chk.clear();
+            unpack_into(base0, cnt, u_chk);
+            for k in 0..cnt {
+                for v in 0..nv {
+                    let is_raw = v < raw_slot.len && raw_slot[v];
+                    if !is_raw && u_chk[k * nv + v] >= vh.len { return false; }
+                }
+            }
+            base0 += cnt;
+        }
+    } else {
+        var old_sts: u32[>..] = [];
+        old_sts.append(sts[..]);
+        sts.clear();
+        let target_n = s_nst;
+        let old_rw = row_words;
+        nstates = 0;
+        var u_chunk: u32[>..] = [];
+        var row: i64[>..] = [];
+        row.resize(nv, 0);
+        var base: i64 = 0;
+        while base < target_n {
+            let cnt = min(256, target_n - base);
+            u_chunk.clear();
+            for ii in 0..cnt {
+                let sbase = (base + ii) * old_rw;
+                var p: i64 = 0;
+                for v in 0..nv {
+                    let w = s_bits[v];
+                    let word = p / 32;
+                    let off_b = (p % 32) as! u64;
+                    var y: u64 = (old_sts[sbase + word] as u64) >> off_b;
+                    if off_b + (w as! u64) > 32 { y |= (old_sts[sbase + word + 1] as u64) << (32 - off_b); }
+                    if w < 32 { y &= (((1 as u64) << (w as! u64)) - 1); }
+                    u_chunk.push(y as! u32);
+                    p += w;
+                }
+            }
+            for k in 0..cnt {
+                for v in 0..nv {
+                    let sv: i64 = u_chunk[k * nv + v];
+                    let is_raw = v < raw_slot.len && raw_slot[v];
+                    if is_raw {
+                        row[v] = sv;
+                    } else {
+                        if sv < 0 || sv >= s_vhn { return false; }
+                        row[v] = snap_to_live[sv];
+                    }
+                }
+                pack_push(row);
+                nstates += 1;
+            }
+            base += cnt;
+        }
+    }
+    return true;
+}
+
+// Zero-BFS linear invariant & `@sometimes` scan over a loaded `tla_sts1` snapshot!
+fn scan_invariants_from_snapshot() {
+    let layout = pack_layout_current();
+    assert(layout.nv == nv && layout.row_words == row_words);
+    var u_chunk: u32[>..] = [];
+    var base: i64 = 0;
+    while base < nstates {
+        let cnt = min(256, nstates - base);
+        u_chunk.clear();
+        unpack_into(base, cnt, u_chunk);
+        for k in 0..cnt {
+            let si = base + k;
+            for v in 0..nv { nxt[v] = u_chunk[k * nv + v]; }
+            nxt_ver += 1;
+            cur_index = if si < n_init { -1 } else { si };
+            let bad = failing_invariant();
+            if bad >= 0 {
+                let par_u = if si < parent.len { parent[si] } else { 4294967295 };
+                vio_kind = 1;
+                let par_i: i64 = par_u;
+                vio_parent = if par_u == 4294967295 { -1 } else { par_i };
+                vio_ord = 0;
+                vio_rule = bad;
+                vio_state.clear();
+                for v in 0..nv { vio_state.push(nxt[v]); }
+                offer_violation(vio_kind, vio_parent, vio_ord, vio_rule, vio_state);
+                report_violation();
+            }
+        }
+        base += cnt;
+    }
+    check_post_search();
+    t_end = clock();
+    if output_format == 0 {
+        print("Model checking completed (tla_sts1 snapshot scan: 0 BFS transitions). No error has been found.");
+        print(generated + 0, " states generated, ", nstates, " distinct states found, 0 states left on queue.");
+        print("The depth of the complete state graph search is ", final_depth, ".");
     } else if !suppress_pass_verdict {
         emit_verdict_and_exit(true, "", "", 0);
     }

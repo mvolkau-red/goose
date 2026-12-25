@@ -118,3 +118,166 @@ pure fn matern52_val_deriv_ref(r: f64) -> f64 {
 pure fn matern52_deriv_dual(r: f64) -> f64 {
     return dual_matern52_scalar(dual_var(r, 1)).d;
 }
+
+// ============================================================================
+// Stage 51A (`CP-190b`): `checkfree` Static-Tape Reverse-Mode AD (0 Heap Allocs!)
+// ============================================================================
+// Computes all D input gradients in 1 backward pass (`D*` speedup vs `Dual64`),
+// fixed 512-node stack-resident Wengert tape (0 dynamic allocs, fail-closed on overflow).
+
+const REV_MAX_NODES: i64 = 512;
+
+struct RevTape {
+    len:      i64       = 0,
+    overflow: bool      = false,
+    val:      f64[512]  = [0.0; 512],
+    adj:      f64[512]  = [0.0; 512],
+    p0:       i32[512]  = [-1; 512],
+    p1:       i32[512]  = [-1; 512],
+    w0:       f64[512]  = [0.0; 512],
+    w1:       f64[512]  = [0.0; 512],
+}
+
+checkfree fn rev_reset(t: RevTape&) {
+    t.len = 0;
+    t.overflow = false;
+}
+
+checkfree fn rev_push(t: RevTape&, v: f64, p0: i32, w0: f64, p1: i32, w1: f64) -> i32 {
+    if t.len < 0 || t.len >= REV_MAX_NODES || !is_finite(v) || !is_finite(w0) || !is_finite(w1) {
+        t.overflow = true;
+        return -1;
+    }
+    let idx = t.len;
+    t.val[idx] = v;
+    t.adj[idx] = 0.0;
+    t.p0[idx] = p0;
+    t.p1[idx] = p1;
+    t.w0[idx] = w0;
+    t.w1[idx] = w1;
+    t.len = idx + 1;
+    return idx as! i32;
+}
+
+checkfree fn rev_var(t: RevTape&, v: f64) -> i32 { return rev_push(t, v, -1, 0.0, -1, 0.0); }
+checkfree fn rev_const(t: RevTape&, v: f64) -> i32 { return rev_push(t, v, -1, 0.0, -1, 0.0); }
+
+checkfree fn rev_val(t: const RevTape&, id: i32) -> f64 {
+    if id < 0 || id >= t.len || id >= REV_MAX_NODES { return 0.0; }
+    return t.val[id];
+}
+
+checkfree fn rev_grad(t: const RevTape&, id: i32) -> f64 {
+    if id < 0 || id >= t.len || id >= REV_MAX_NODES { return 0.0; }
+    return t.adj[id];
+}
+
+checkfree fn rev_add(t: RevTape&, a: i32, b: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES || b < 0 || b >= t.len || b >= REV_MAX_NODES {
+        t.overflow = true; return -1;
+    }
+    return rev_push(t, t.val[a] + t.val[b], a, 1.0, b, 1.0);
+}
+
+checkfree fn rev_sub(t: RevTape&, a: i32, b: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES || b < 0 || b >= t.len || b >= REV_MAX_NODES {
+        t.overflow = true; return -1;
+    }
+    return rev_push(t, t.val[a] - t.val[b], a, 1.0, b, -1.0);
+}
+
+checkfree fn rev_mul(t: RevTape&, a: i32, b: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES || b < 0 || b >= t.len || b >= REV_MAX_NODES {
+        t.overflow = true; return -1;
+    }
+    let va = t.val[a];
+    let vb = t.val[b];
+    return rev_push(t, va * vb, a, vb, b, va);
+}
+
+checkfree fn rev_div(t: RevTape&, a: i32, b: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES || b < 0 || b >= t.len || b >= REV_MAX_NODES {
+        t.overflow = true; return -1;
+    }
+    let va = t.val[a];
+    let vb = t.val[b];
+    if vb == 0.0 { t.overflow = true; return -1; }
+    let inv_b = 1.0 / vb;
+    let q = va * inv_b;
+    return rev_push(t, q, a, inv_b, b, -q * inv_b);
+}
+
+checkfree fn rev_scale(t: RevTape&, a: i32, c: f64) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES { t.overflow = true; return -1; }
+    return rev_push(t, t.val[a] * c, a, c, -1, 0.0);
+}
+
+checkfree fn rev_sin(t: RevTape&, a: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES { t.overflow = true; return -1; }
+    let va = t.val[a];
+    return rev_push(t, sin(va), a, cos(va), -1, 0.0);
+}
+
+checkfree fn rev_cos(t: RevTape&, a: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES { t.overflow = true; return -1; }
+    let va = t.val[a];
+    return rev_push(t, cos(va), a, -sin(va), -1, 0.0);
+}
+
+checkfree fn rev_exp(t: RevTape&, a: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES { t.overflow = true; return -1; }
+    let e = exp(t.val[a]);
+    return rev_push(t, e, a, e, -1, 0.0);
+}
+
+checkfree fn rev_log(t: RevTape&, a: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES || !(t.val[a] > 0.0) { t.overflow = true; return -1; }
+    return rev_push(t, log(t.val[a]), a, 1.0 / t.val[a], -1, 0.0);
+}
+
+checkfree fn rev_sqrt(t: RevTape&, a: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES || !(t.val[a] >= 0.0) { t.overflow = true; return -1; }
+    let s = sqrt(t.val[a]);
+    let ds = if s > 0.0 { 0.5 / s } else { 0.0 };
+    return rev_push(t, s, a, ds, -1, 0.0);
+}
+
+checkfree fn rev_tanh(t: RevTape&, a: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES { t.overflow = true; return -1; }
+    let th = tanh(t.val[a]);
+    return rev_push(t, th, a, 1.0 - th * th, -1, 0.0);
+}
+
+checkfree fn rev_relu(t: RevTape&, a: i32) -> i32 {
+    if a < 0 || a >= t.len || a >= REV_MAX_NODES { t.overflow = true; return -1; }
+    let va = t.val[a];
+    return rev_push(t, if va > 0.0 { va } else { 0.0 }, a, if va > 0.0 { 1.0 } else { 0.0 }, -1, 0.0);
+}
+
+// Single-pass reverse accumulation computing exact partial derivatives w.r.t. all tape nodes.
+checkfree fn rev_backward(t: RevTape&, out_id: i32) -> bool {
+    let n = t.len;
+    if t.overflow || n <= 0 || n > REV_MAX_NODES || out_id < 0 || out_id >= n || out_id >= REV_MAX_NODES { return false; }
+    for i in 0..n {
+        if i >= 0 && i < REV_MAX_NODES { t.adj[i] = 0.0; }
+    }
+    t.adj[out_id] = 1.0;
+    var idx: i64 = out_id;
+    while idx >= 0 {
+        if idx < REV_MAX_NODES {
+            let g = t.adj[idx];
+            if g != 0.0 {
+                let p0 = t.p0[idx];
+                if p0 >= 0 && p0 < idx && p0 < REV_MAX_NODES {
+                    t.adj[p0] = mul_add(g, t.w0[idx], t.adj[p0]);
+                }
+                let p1 = t.p1[idx];
+                if p1 >= 0 && p1 < idx && p1 < REV_MAX_NODES {
+                    t.adj[p1] = mul_add(g, t.w1[idx], t.adj[p1]);
+                }
+            }
+        }
+        idx -= 1;
+    }
+    return true;
+}

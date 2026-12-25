@@ -29,6 +29,7 @@ s3_dr          gfork_cluster  ./packages/gfork_cluster      local
 gfork_stream   gfork_cluster  ./packages/gfork_cluster      local
 sidecar        gfork_cluster  ./packages/gfork_cluster      local
 flow           gfork_cluster  ./packages/gfork_cluster      local
+cert_admit     gfork_cluster  ./packages/gfork_cluster      local
 gfork_ledger   gfork_ledger   ./packages/gfork_ledger       local
 gfork_search   gfork_search   ./packages/gfork_search       local
 gfork_tla      gfork_tla      ./packages/gfork_tla          local
@@ -43,3 +44,4 @@ gfork_bridge   gfork_bridge   ./packages/gfork_bridge       local
 lakehouse_relays gfork_bridge ./packages/gfork_bridge       local
 gfork_pack     gfork_pack     ./packages/gfork_pack         local
 gfork_ml       gfork_ml       ./packages/gfork_ml           local
+gfork_mem      gfork_mem      ./packages/gfork_mem          local

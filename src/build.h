@@ -38,9 +38,14 @@ struct BuildOptions {
     string pgo_use;           // --pgo-use=<path>: PGO profile path/directory
     string pgo_use_hash;      // Content/stat hash of pgo_use so regenerated profiles bust cache
     bool staticlib = false;   // --static-lib: build a self-contained static archive (.a/.lib)
+    string fp_contract;       // CP-172: --fp-contract=off|fast (defaults to "off" under --verdict=full)
+    bool jcc_align = false;   // CP-188a: opt-in --jcc-align (-mbranches-within-32B-boundaries, NEVER default!)
+    int simdmin = 0;          // --simd: the instruction-set level the program's C is built for
+    string cert_json;         // Stage 48A: `goose build --verdict=full` `.note.gfork.cert` / `.gfcert` JSON payload
+    bool wasm_tail_call = false; // CP-193a: opt-in --tail-call (-mtail-call on wasm32)
 
     bool HasCustomProfile() const {
-        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty();
+        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align || simdmin != 0 || wasm_tail_call;
     }
 };
 
@@ -122,6 +127,9 @@ struct Builder {
         } else if (IsWasm() && !opts.cpu.empty()) {
             Append(tag, "-cpu_", opts.cpu);
         }
+        if (!opts.fp_contract.empty()) Append(tag, "-fpc_", opts.fp_contract);
+        if (opts.jcc_align) tag += "-jcc32";
+        if (opts.wasm_tail_call && IsWasm()) tag += "-tc";
         if (include_pic && (opts.shared || opts.staticlib)) tag += "-pic";
         return tag;
     }
@@ -167,6 +175,10 @@ struct Builder {
             if (opts.release && TargetOs() != "wasi" && tc.name != "tcc") {
                 if (IsGcc()) f.push_back("-falign-loops=32");
                 f.push_back("-falign-functions=32");
+                if (TargetOs() == "linux") {
+                    f.push_back("-ffunction-sections");
+                    f.push_back("-fdata-sections");
+                }
             }
             if (!IsWasm()) {
                 if (!opts.cpu.empty()) {
@@ -182,16 +194,40 @@ struct Builder {
                 if (opts.lto == "thin") f.push_back(IsGcc() ? "-flto=auto" : "-flto=thin");
                 else f.push_back(IsGcc() ? "-flto=auto" : "-flto");
             }
-            if (!opts.pgo_gen.empty()) {
+            if (!opts.pgo_gen.empty() || !opts.pgo_use.empty()) {
                 bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
-                if (is_clang) f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
-                else f.push_back(cat("-fprofile-generate=", opts.pgo_gen));
-            } else if (!opts.pgo_use.empty()) {
-                bool is_clang = tc.name.find("clang") != string::npos || tc.name == "zig";
-                if (is_clang) f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
-                else {
-                    f.push_back(cat("-fprofile-use=", opts.pgo_use));
-                    f.push_back("-fprofile-correction");
+                if (TargetOs() == "windows" && is_clang) {
+                    // CP-189a (R9): WinLibs MinGW-Clang omits libclang_rt.profile.a; diagnose cleanly up front.
+                    bool has_prof_rt = false;
+                    for (const char *rtname : { "libclang_rt.profile-x86_64.a", "libclang_rt.profile.a" }) {
+                        auto pr = CcPrefix();
+                        pr.push_back(cat("-print-file-name=", rtname));
+                        auto r = RunProcess(pr);
+                        string p = r.output;
+                        while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) p.pop_back();
+                        if (r.started && r.code == 0 && !p.empty() && p != rtname && PathExists(p)) {
+                            has_prof_rt = true;
+                            break;
+                        }
+                    }
+                    if (!has_prof_rt) {
+                        throw CompileError { "--pgo-gen/--pgo-use require Linux/WSL2 Clang or GCC (libclang_rt.profile.a is absent on WinLibs MinGW-Clang)" };
+                    }
+                }
+                if (!opts.pgo_gen.empty()) {
+                    if (is_clang) f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
+                    else f.push_back(cat("-fprofile-generate=", opts.pgo_gen));
+                } else {
+                    if (is_clang) {
+                        f.push_back(cat("-fprofile-instr-use=", opts.pgo_use));
+                        if (TargetOs() == "linux") {
+                            f.push_back("-mllvm");
+                            f.push_back("-enable-ext-tsp-block-placement");
+                        }
+                    } else {
+                        f.push_back(cat("-fprofile-use=", opts.pgo_use));
+                        f.push_back("-fprofile-correction");
+                    }
                 }
             }
         }
@@ -211,6 +247,7 @@ struct Builder {
             } else if (opts.cpu != "no-simd") {
                 f.push_back("-msimd128");
             }
+            if (opts.wasm_tail_call) f.push_back("-mtail-call");
         }
         if (with_remarks && opts.opt_remarks && tc.name != "tcc") {
             bool want_vec = false, want_slp = false, want_inline = false, want_regalloc = false;
@@ -259,7 +296,45 @@ struct Builder {
                 f.push_back("/Qvec-report:2");
             }
         }
+        if (!opts.fp_contract.empty() && tc.name != "tcc") {
+            if (tc.style == "msvc" && !IsClangCl()) {
+                f.push_back("/fp:precise");
+                if (opts.fp_contract == "fast") f.push_back("/fp:contract");
+            } else {
+                const char *pfx = IsClangCl() ? "/clang:" : "";
+                f.push_back(cat(pfx, "-ffp-contract=", opts.fp_contract));
+            }
+        }
+        if (opts.jcc_align && !opts.debug && !opts.fast && TargetArch() == "x86_64" && tc.name != "tcc") {
+            if (tc.style != "msvc" && IsGcc()) {
+                f.push_back("-Wa,-mbranches-within-32B-boundaries");
+            } else if (tc.style != "msvc" || IsClangCl()) {
+                const char *pfx = IsClangCl() ? "/clang:" : "";
+                f.push_back(cat(pfx, "-mbranches-within-32B-boundaries"));
+            }
+        }
         for (auto &c : tc.cflags) f.push_back(c);
+        return f;
+    }
+
+    // What builds the program's own C for --simd's level, where that is
+    // above the target's: the features the runtime asks a CPU for at that
+    // level (runtime.h, gs_simd_detect), which are also what a version of a
+    // function at that level is compiled with. MSVC has one switch for
+    // them. The runtime object and the packages' native parts stay at the
+    // target's baseline, which links with any level.
+    vector<string> SimdFlags() const {
+        vector<string> f;
+        #if defined(_M_X64) || defined(__x86_64__)
+            if (opts.simdmin < 1) return f;
+            if (tc.name == "msvc") return { opts.simdmin >= 2 ? "/arch:AVX512" : "/arch:AVX2" };
+            vector<const char *> features = { "avx2", "fma", "bmi", "bmi2", "lzcnt", "popcnt" };
+            if (opts.simdmin >= 2)
+                features.insert(features.end(),
+                                { "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl" });
+            // clang-cl takes clang's own options behind /clang:.
+            for (auto x : features) f.push_back(cat(tc.style == "msvc" ? "/clang:-m" : "-m", x));
+        #endif
         return f;
     }
 
@@ -277,12 +352,13 @@ struct Builder {
     bool Run(const vector<string> &argv, const string &what, const string &logfile,
              bool use_progress = true, bool stream_out = false) const {
         bool show = opts.verbose || stream_out;
+        if (opts.dryrun) {
+            if (!use_progress) ProgressPrint(CommandLineText(argv));
+            else fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+            return true;
+        }
         ProcessResult r;
         if (!use_progress) {
-            if (opts.dryrun) {
-                ProgressPrint(CommandLineText(argv));
-                return true;
-            }
             if (opts.verbose) ProgressPrint(CommandLineText(argv));
             // ProgressStep is a stack, not a collection of independent jobs.
             // Keep one parent step and print each worker's verbose output
@@ -291,8 +367,7 @@ struct Builder {
             if (opts.verbose && !stream_out && !r.output.empty())
                 ProgressPrint(cat(what, ":\n", r.output));
         } else {
-            if (opts.dryrun || opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
-            if (opts.dryrun) return true;
+            if (opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
             fflush(msgs);
             ProgressStep step(what);
             r = RunProcess(argv, "", show);
@@ -516,6 +591,7 @@ struct Builder {
         bool emit_rmk = !src.empty() && opts.opt_remarks;
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
+        if (!src.empty()) for (auto &f : SimdFlags()) argv.push_back(f);
         auto norm_slashes = [](string s) {
             for (char &ch : s) if (ch == '\\') ch = '/';
             return s;
@@ -566,6 +642,10 @@ struct Builder {
             if (TargetOs() == "linux" && opts.fast) {
                 argv.push_back("-Wl,--no-eh-frame-hdr");
                 if (!opts.shared) argv.push_back("-no-pie");
+            }
+            if (TargetOs() == "linux" && opts.release && !opts.debug && tc.name != "tcc") {
+                argv.push_back("-Wl,--gc-sections");
+                if (!opts.cert_json.empty()) argv.push_back("-Wl,-u,gfork_cert_section_data");
             }
             if (IsWasm()) {
                 // Raise C shadow stack to 1 MiB (and place below .data/.bss on toolchains supporting --stack-first).
@@ -699,6 +779,10 @@ inline string ResolveExePath(const string &rootfile, const BuildOptions &opts, c
         }
     }
     return exe;
+}
+
+inline string BuildOutput(const string &rootfile, const BuildOptions &opts, const string &output) {
+    return ResolveExePath(rootfile, opts, output);
 }
 
 // Declared in jit.h; compiles a C source string directly into a relocatable
@@ -1231,7 +1315,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                         if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
                         auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
                         auto log = cat(builddir, "/", j.stem, ".log");
-                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, {},
+                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, b.SimdFlags(),
                                              "", false)) {
                             filesystem::remove(filesystem::path(tmp), tec);
                             failed = true;
@@ -1283,7 +1367,6 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;
 }
-
 // What `goose build` does once the compiler has written the program's C to
 // `cfiles` in `builddir`: finds the runtime object for the toolchain `tc`,
 // which built the native parts whose response files are `nativersps`
@@ -1297,6 +1380,209 @@ struct PrehashedC {
     vector<string> unit_hashes;
     bool mono_self_contained = false;
 };
+
+// Stage 48A: Proof-Carrying Executable `.note.gfork.cert` (ELF) / `.gfcert` (PE) / `__GFORK,__cert` (Mach-O).
+// Emits a fixed 8,192-byte non-executable read-only section (0% .text/runtime tax) and patches
+// `text_blake3` in-place from the final linked binary's `.text` section right after linking (0 TOCTOU).
+inline bool EmitCertNoteSource(const string &cpath, const string &cert_json, bool is_elf) {
+    constexpr size_t kSlotBytes = 8192;
+    constexpr size_t kHdrBytes = 16; // "GFORKCERTv1\0" (12B) + u32 payload_len (4B)
+    if (cert_json.size() > kSlotBytes - kHdrBytes) return false;
+    vector<uint8_t> raw;
+    if (is_elf) {
+        // Standard 20-byte ELF SHT_NOTE header: namesz=8 ("GFORK\0\0\0"), descsz=8192, type=0x47464354 ("GFCT").
+        auto push32 = [&](uint32_t v) {
+            for (int k = 0; k < 4; k++) raw.push_back((uint8_t)((v >> (k * 8)) & 0xFF));
+        };
+        push32(8);
+        push32((uint32_t)kSlotBytes);
+        push32(0x47464354u);
+        const char nm[8] = { 'G', 'F', 'O', 'R', 'K', 0, 0, 0 };
+        raw.insert(raw.end(), nm, nm + 8);
+    }
+    const char magic[12] = { 'G', 'F', 'O', 'R', 'K', 'C', 'E', 'R', 'T', 'v', '1', 0 };
+    raw.insert(raw.end(), magic, magic + 12);
+    uint32_t plen = (uint32_t)cert_json.size();
+    for (int k = 0; k < 4; k++) raw.push_back((uint8_t)((plen >> (k * 8)) & 0xFF));
+    raw.insert(raw.end(), cert_json.begin(), cert_json.end());
+    raw.resize((is_elf ? 20u : 0u) + kSlotBytes, 0);
+    string src;
+    src.reserve(raw.size() * 4 + 512);
+    src += "/* Auto-generated by Gfork Stage 48A (`goose build --verdict=full`). */\n";
+    src += "#if defined(__APPLE__)\n";
+    src += "__attribute__((section(\"__GFORK,__cert\"), aligned(4), used))\n";
+    src += "#elif defined(_WIN32)\n";
+    src += "#if defined(_MSC_VER)\n";
+    src += "#if defined(_M_IX86)\n";
+    src += "#pragma comment(linker, \"/INCLUDE:_gfork_cert_section_data\")\n";
+    src += "#else\n";
+    src += "#pragma comment(linker, \"/INCLUDE:gfork_cert_section_data\")\n";
+    src += "#endif\n";
+    src += "#pragma section(\".gfcert\", read)\n";
+    src += "__declspec(allocate(\".gfcert\"))\n";
+    src += "#else\n";
+    src += "__attribute__((section(\".gfcert\"), aligned(4), used))\n";
+    src += "#endif\n";
+    src += "#else\n";
+    src += "#if defined(__has_attribute)\n";
+    src += "#if __has_attribute(retain)\n";
+    src += "__attribute__((section(\".note.gfork.cert\"), aligned(4), used, retain))\n";
+    src += "#else\n";
+    src += "__attribute__((section(\".note.gfork.cert\"), aligned(4), used))\n";
+    src += "#endif\n";
+    src += "#else\n";
+    src += "__attribute__((section(\".note.gfork.cert\"), aligned(4), used))\n";
+    src += "#endif\n";
+    src += "#endif\n";
+    src += "const unsigned char gfork_cert_section_data[";
+    Append(src, (unsigned long long)raw.size(), "] = {\n");
+    for (size_t i = 0; i < raw.size(); i++) {
+        if ((i & 15) == 0) src += "  ";
+        Append(src, (unsigned)raw[i], ",");
+        if ((i & 15) == 15 || i + 1 == raw.size()) src.push_back('\n');
+    }
+    src += "};\n";
+    FILE *f = fopen(cpath.c_str(), "wb");
+    if (!f) return false;
+    bool ok = fwrite(src.data(), 1, src.size(), f) == src.size();
+    return fclose(f) == 0 && ok;
+}
+
+inline bool PatchBinaryTextBlake3(const string &exe_path, FILE *msgs) {
+    string bin;
+    if (!LoadFile(exe_path, bin) || bin.size() < 64) {
+        fprintf(msgs, "error: .note.gfork.cert: cannot read built binary %s\n", exe_path.c_str());
+        return false;
+    }
+    auto rd16 = [&](size_t o) -> uint16_t {
+        return (uint16_t)((uint8_t)bin[o] | ((uint16_t)(uint8_t)bin[o + 1] << 8));
+    };
+    auto rd32 = [&](size_t o) -> uint32_t {
+        return (uint32_t)(uint8_t)bin[o] | ((uint32_t)(uint8_t)bin[o + 1] << 8) |
+               ((uint32_t)(uint8_t)bin[o + 2] << 16) | ((uint32_t)(uint8_t)bin[o + 3] << 24);
+    };
+    auto rd64 = [&](size_t o) -> uint64_t {
+        return (uint64_t)rd32(o) | ((uint64_t)rd32(o + 4) << 32);
+    };
+    auto in_bounds = [&](uint64_t off, uint64_t sz) -> bool {
+        return off <= bin.size() && sz <= bin.size() - off;
+    };
+    uint64_t text_off = 0, text_sz = 0, cert_off = 0, cert_sz = 0;
+    bool found_text = false, found_cert = false;
+    if (bin[0] == 0x7F && bin[1] == 'E' && bin[2] == 'L' && bin[3] == 'F' && bin[4] == 2 && bin[5] == 1) {
+        // ELF64 little-endian
+        uint64_t shoff = rd64(40);
+        uint16_t shent = rd16(58), shnum = rd16(60), shstr = rd16(62);
+        if (shent >= 64 && shstr < shnum && in_bounds(shoff, (uint64_t)shnum * shent)) {
+            uint64_t str_hdr = shoff + (uint64_t)shstr * shent;
+            uint64_t str_off = rd64((size_t)str_hdr + 24), str_sz = rd64((size_t)str_hdr + 32);
+            if (in_bounds(str_off, str_sz)) {
+                for (uint16_t i = 0; i < shnum; i++) {
+                    size_t h = (size_t)(shoff + (uint64_t)i * shent);
+                    if (rd32(h + 4) == 8u) continue; // SHT_NOBITS occupies 0 file bytes
+                    uint32_t noff = rd32(h);
+                    if (noff >= str_sz) continue;
+                    const char *nm = bin.data() + str_off + noff;
+                    size_t maxn = (size_t)(str_sz - noff);
+                    size_t nlen = 0;
+                    while (nlen < maxn && nm[nlen] != 0) nlen++;
+                    string sname(nm, nlen);
+                    uint64_t soff = rd64(h + 24), ssz = rd64(h + 32);
+                    if (!in_bounds(soff, ssz)) continue;
+                    if (sname == ".text") {
+                        if (found_text) return false;
+                        text_off = soff; text_sz = ssz; found_text = true;
+                    } else if (sname == ".note.gfork.cert") {
+                        if (found_cert) return false;
+                        cert_off = soff; cert_sz = ssz; found_cert = true;
+                    }
+                }
+            }
+        }
+    } else if (bin[0] == 'M' && bin[1] == 'Z') {
+        // PE/COFF (Win64)
+        uint32_t pe = rd32(60);
+        if (in_bounds(pe, 24) && bin[pe] == 'P' && bin[pe + 1] == 'E' && bin[pe + 2] == 0 && bin[pe + 3] == 0) {
+            uint16_t nsec = rd16(pe + 6), optsz = rd16(pe + 20);
+            uint64_t sec0 = (uint64_t)pe + 24 + optsz;
+            if (in_bounds(sec0, (uint64_t)nsec * 40)) {
+                for (uint16_t i = 0; i < nsec; i++) {
+                    size_t h = (size_t)(sec0 + (uint64_t)i * 40);
+                    size_t nlen = 0;
+                    while (nlen < 8 && bin[h + nlen] != 0) nlen++;
+                    string sname(bin.data() + h, nlen);
+                    uint32_t rsz = rd32(h + 16), roff = rd32(h + 20);
+                    if (!in_bounds(roff, rsz)) continue;
+                    if (sname == ".text") {
+                        if (found_text) return false;
+                        text_off = roff; text_sz = rsz; found_text = true;
+                    } else if (sname == ".gfcert") {
+                        if (found_cert) return false;
+                        cert_off = roff; cert_sz = rsz; found_cert = true;
+                    }
+                }
+            }
+        }
+    } else if (rd32(0) == 0xFEEDFACFu) {
+        // Mach-O 64 LE
+        uint32_t ncmds = rd32(16);
+        uint64_t pos = 32;
+        for (uint32_t ci = 0; ci < ncmds && in_bounds(pos, 8); ci++) {
+            uint32_t cmd = rd32((size_t)pos), csz = rd32((size_t)pos + 4);
+            if (csz < 8 || !in_bounds(pos, csz)) break;
+            if (cmd == 0x19u && csz >= 72) {
+                uint32_t nsect = rd32((size_t)pos + 64);
+                uint64_t spos = pos + 72;
+                for (uint32_t si = 0; si < nsect && spos + 80 <= pos + csz; si++, spos += 80) {
+                    string sn(bin.data() + spos, strnlen(bin.data() + spos, 16));
+                    string gn(bin.data() + spos + 16, strnlen(bin.data() + spos + 16, 16));
+                    uint64_t ssz = rd64((size_t)spos + 40);
+                    uint32_t soff = rd32((size_t)spos + 48);
+                    if (!in_bounds(soff, ssz)) continue;
+                    if (gn == "__TEXT" && sn == "__text") {
+                        if (found_text) return false;
+                        text_off = soff; text_sz = ssz; found_text = true;
+                    } else if (gn == "__GFORK" && sn == "__cert") {
+                        if (found_cert) return false;
+                        cert_off = soff; cert_sz = ssz; found_cert = true;
+                    }
+                }
+            }
+            pos += csz;
+        }
+    }
+    if (!found_text || !found_cert || text_sz == 0 || cert_sz < 64) {
+        fprintf(msgs, "error: .note.gfork.cert: missing .text (%d) or cert section (%d) in %s\n",
+                (int)found_text, (int)found_cert, exe_path.c_str());
+        return false;
+    }
+    string text_hex = Blake3::HashHex(string_view(bin.data() + text_off, (size_t)text_sz));
+    const string needle = "\"text_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    string_view cert_sv(bin.data() + cert_off, (size_t)cert_sz);
+    size_t mpos = cert_sv.find(string_view("GFORKCERTv1\0", 12));
+    size_t tpos = (mpos != string_view::npos) ? cert_sv.find(needle, mpos) : string_view::npos;
+    if (tpos == string_view::npos || !in_bounds(cert_off + tpos + 15, 64)) {
+        fprintf(msgs, "error: .note.gfork.cert: placeholder not found inside cert section of %s\n", exe_path.c_str());
+        return false;
+    }
+    uint64_t patch_off = cert_off + tpos + 15;
+    FILE *f = fopen(exe_path.c_str(), "r+b");
+    bool sought = false;
+    if (f) {
+#ifdef _WIN32
+        sought = (_fseeki64(f, (int64_t)patch_off, SEEK_SET) == 0);
+#else
+        sought = (fseeko(f, (off_t)patch_off, SEEK_SET) == 0);
+#endif
+    }
+    bool wrote = sought && fwrite(text_hex.data(), 1, 64, f) == 64;
+    bool closed = f ? (fclose(f) == 0) : false;
+    if (!wrote || !closed) {
+        fprintf(msgs, "error: .note.gfork.cert: failed to write patched binary %s\n", exe_path.c_str());
+        return false;
+    }
+    return true;
+}
 
 inline int BuildExecutable(const string &rootfile, const string &cfile,
                            const vector<string> &cfiles, const string &builddir,
@@ -1387,7 +1673,7 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                 }
                 ok[i] = b.CompileObject(cfiles[i], unitobjects[i],
                                         cat("compiling ", cfiles[i]), cat(unitobjects[i], ".log"),
-                                        {}, "", false);
+                                        b.SimdFlags(), "", false);
             } catch (...) {
                 errors[i] = current_exception();
             }
@@ -1445,10 +1731,25 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
             }
         }
     }
+    if (!opts.cert_json.empty() && !opts.dryrun && !opts.staticlib) {
+        auto cert_c = cat(builddir, "/gfork_cert_note.c");
+        auto cert_o = cat(builddir, "/gfork_cert_note.", oext);
+        bool is_elf = (opts.target.os != "windows" && opts.target.os != "macos");
+        if (!EmitCertNoteSource(cert_c, opts.cert_json, is_elf)) {
+            fprintf(msgs, "error: .note.gfork.cert payload exceeds 8,176 B capacity or write failed\n");
+            return 1;
+        }
+        if (!b.CompileObject(cert_c, cert_o, "compiling .note.gfork.cert", cat(builddir, "/cert_note.log"),
+                             {}, "", false)) return 1;
+        objects.push_back(cert_o);
+    }
     bool ok = opts.staticlib
         ? b.ArchiveStatic(link_cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))
         : b.Link(link_cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"));
     if (!ok) return 1;
+    if (!opts.cert_json.empty() && !opts.dryrun && !opts.staticlib) {
+        if (!PatchBinaryTextBlake3(exe, msgs)) return 1;
+    }
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;
 }

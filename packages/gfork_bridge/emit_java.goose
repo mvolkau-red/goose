@@ -223,6 +223,28 @@ fn emit_java_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&, o
                 format(out, "            MemorySegment ", pn, "Seg = (", pn, " == null || ", pn, ".length == 0) ? MemorySegment.NULL : tmp.allocateFrom(ValueLayout.JAVA_BYTE, ", pn, ");\n");
             }
         }
+        for pa in 0..m.params.len {
+            let pma = m.params[pa];
+            if pma.fn_idx != fi || (!pma.is_const_slice && !pma.is_mut_slice) { continue; }
+            for pb in pa + 1..m.params.len {
+                let pmb = m.params[pb];
+                if pmb.fn_idx != fi || (!pmb.is_const_slice && !pmb.is_mut_slice) { continue; }
+                if !pma.is_distinct && !pmb.is_distinct { continue; }
+                let na = abi_model::sget(pool, pma.name_idx);
+                let nb = abi_model::sget(pool, pmb.name_idx);
+                let eta = abi_model::sget(pool, pma.elem_type_idx);
+                let etb = abi_model::sget(pool, pmb.elem_type_idx);
+                if (eta == "u8" || eta == "i8") && (etb == "u8" || etb == "i8") {
+                    format(out, "            if (", na, " != null && ", na, " == ", nb, " && ", na, ".length > 0) throw new IllegalArgumentException(\"distinct slice overlap: ", na, " and ", nb, "\");\n");
+                } else if eta != "u8" && eta != "i8" && etb != "u8" && etb != "i8" {
+                    let ea0 = abi_model::scalar_size(eta);
+                    let eb0 = abi_model::scalar_size(etb);
+                    let ea: i64 = if ea0 > 0 { ea0 } else { 1 };
+                    let eb: i64 = if eb0 > 0 { eb0 } else { 1 };
+                    format(out, "            if (", na, "Len > 0 && ", nb, "Len > 0 && ", na, ".address() < ", nb, ".address() + ", nb, "Len * ", eb, "L && ", nb, ".address() < ", na, ".address() + ", na, "Len * ", ea, "L) throw new IllegalArgumentException(\"distinct slice overlap: ", na, " and ", nb, "\");\n");
+                }
+            }
+        }
         if has_slice_ret {
             out.append("            MemorySegment outLenBuf = tmp.allocate(ValueLayout.JAVA_LONG);\n");
             format(out, "            MemorySegment resPtr = (MemorySegment) mh", pnm, ".invokeExact(");

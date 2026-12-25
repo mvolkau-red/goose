@@ -32,6 +32,12 @@
 
 #ifdef GOOSE_Z3
 #include <z3.h>
+#if defined(_MSC_VER)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <atomic>
 #include <filesystem>
 #include <thread>
@@ -112,20 +118,48 @@ struct ContractProver {
         return v && !v->isparam && !v->isglobal && v->ownerspec == cur && !v->captured &&
                v->type && !ContainsRefOrSlice(v->type);
     }
-    // Conservative root-class disjointness using FnSpec::roots / views (exact concrete non-component non-var roots only).
+    // Conservative root-class disjointness using FnSpec::roots / views, `distinct` params (CP-192a E3),
+    // and non-byte-view typed storage disjointness (matching upstream TypeCheck::ApartByType).
+    static TypeExpr *FlatPointeeOf(TypeExpr *t) {
+        if (!t) return nullptr;
+        if (t->kind == TY_SLICE && t->sub && !ContainsRefOrSlice(t->sub)) return t->sub;
+        if (t->kind == TY_REF && t->ref && t->ref->sub && !ContainsRefOrSlice(t->ref->sub)) return t->ref->sub;
+        return nullptr;
+    }
+    static bool IsByteElem(TypeExpr *t) {
+        return t && t->kind == TY_INT && (t->intstorage == IS_U8 || t->intstorage == IS_I8);
+    }
+    static bool IsNonByteScalar(TypeExpr *t) {
+        if (!t) return false;
+        if (t->kind == TY_INT) return !IsByteElem(t);
+        return t->kind == TY_FLT || t->kind == TY_BOOL;
+    }
+    static bool ApartByFlatType(TypeExpr *ta, TypeExpr *tb) {
+        auto ea = FlatPointeeOf(ta), eb = FlatPointeeOf(tb);
+        if (!IsNonByteScalar(ea) || !IsNonByteScalar(eb)) return false;
+        if (ea->kind != eb->kind) return true;
+        if (ea->kind == TY_INT) return ea->intstorage != eb->intstorage;
+        if (ea->kind == TY_FLT) return ea->fltstorage != eb->fltstorage;
+        return false;
+    }
     bool MayAlias(VarDef *a, VarDef *b) const {
         if (!a || !b) return true;
         if (a == b) return true;
         if (IsOwnedLocal(a) && (IsOwnedLocal(b) || (b->isparam && !b->isvar) || b->isglobal)) return false;
         if (IsOwnedLocal(b) && ((a->isparam && !a->isvar) || a->isglobal)) return false;
         if (cur && cur->sf && !cur->sf->isexport) {
-            auto flat_rs = [](TypeExpr *t) {
-                return t && ((t->kind == TY_SLICE && t->sub && !ContainsRefOrSlice(t->sub)) ||
-                             (t->kind == TY_REF && t->ref && t->ref->sub && !ContainsRefOrSlice(t->ref->sub)));
-            };
             auto ia = ParamIndex(cur, a), ib = ParamIndex(cur, b);
+            // CP-192a E3: trust declared `distinct` strictly between two non-rebound parameters (§7.1).
             if (ia >= 0 && ib >= 0 && !a->isvar && !b->isvar &&
-                flat_rs(a->type) && flat_rs(b->type) &&
+                (((size_t)ia < cur->sf->params.size() && cur->sf->params[(size_t)ia].isdistinct) ||
+                 ((size_t)ib < cur->sf->params.size() && cur->sf->params[(size_t)ib].isdistinct)))
+                return false;
+            // CP-192a E3: typed storage disjointness for non-byte-view flat slices/refs (subobject-safe).
+            if (!a->ref.byteview && !b->ref.byteview && !a->contentbyteview && !b->contentbyteview &&
+                ApartByFlatType(a->type, b->type))
+                return false;
+            if (ia >= 0 && ib >= 0 && !a->isvar && !b->isvar &&
+                FlatPointeeOf(a->type) && FlatPointeeOf(b->type) &&
                 ia < (int)cur->roots.size() && ib < (int)cur->roots.size()) {
                 auto &ra = cur->roots[ia], &rb = cur->roots[ib];
                 if (ra.exact && rb.exact && ra.concrete && rb.concrete &&
@@ -167,6 +201,14 @@ struct ContractProver {
     Purity *pure = nullptr;
     map<FnSpec *, Z3_func_decl> ufs;
     map<VarDef *, Z3_ast> const_globals;
+    // CP-192a E3: quantifier-free value hulls for `const` global integer ArrayLits (`lo <= LUT[k] <= hi`).
+    struct ConstTableHull {
+        bool is_uns = false;
+        int64_t lo = 0, hi = 0;
+        uint64_t ulo = 0, uhi = 0;
+        int64_t len = 0;
+    };
+    map<VarDef *, ConstTableHull> const_global_tables;
 
     string cache_dir;
     string z3_ver;
@@ -338,8 +380,20 @@ struct ContractProver {
         return false;
     }
 
+    static bool EnsureZ3DllLoaded() {
+#if defined(_MSC_VER)
+        static int ok = -1;
+        if (ok < 0) ok = (LoadLibraryA("libz3.dll") != NULL) ? 1 : 0;
+        return ok != 0;
+#else
+        return true;
+#endif
+    }
+
     ContractProver(Ast &_ast, unsigned _rlimit, bool _report, FILE *_out)
         : ast(_ast), rlimit(_rlimit), report(_report), out(_out) {
+        if (!EnsureZ3DllLoaded())
+            throw CompileError { "Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose, or pass --no-z3)" };
         auto cfg = Z3_mk_config();
         if (!cfg) throw CompileError { "Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose, or pass --no-z3)" };
         c = Z3_mk_context(cfg);   // terms live as long as the context
@@ -355,6 +409,33 @@ struct ContractProver {
             if (!g || !g->isconst || g->defs.size() != 1 || g->inits.size() != 1) continue;
             auto vd = g->defs[0];
             if (!vd) continue;
+            if (auto al = Is<ArrayLit>(g->inits[0]); al && !al->capexpr &&
+                vd->type && vd->type->kind == TY_ARRAY && vd->type->arr && vd->type->arr->sub &&
+                IsIntT(vd->type->arr->sub)) {
+                auto es = vd->type->arr->sub->intstorage;
+                bool uns = IsUnsigned(es);
+                ConstTableHull h;
+                h.is_uns = uns;
+                bool ok = !al->elems.empty();
+                for (size_t ei = 0; ei < al->elems.size() && ok; ei++) {
+                    auto il = Is<IntLit>(al->elems[ei]);
+                    if (!il) { ok = false; break; }
+                    if (uns) {
+                        uint64_t uv = il->val;
+                        if (ei == 0 || uv < h.ulo) h.ulo = uv;
+                        if (ei == 0 || uv > h.uhi) h.uhi = uv;
+                    } else {
+                        int64_t sv = (int64_t)il->val;
+                        if (ei == 0 || sv < h.lo) h.lo = sv;
+                        if (ei == 0 || sv > h.hi) h.hi = sv;
+                    }
+                }
+                if (ok) {
+                    h.len = vd->type->arr->size > 0 ? vd->type->arr->size : (int64_t)al->elems.size();
+                    const_global_tables[vd] = h;
+                }
+                continue;
+            }
             auto srt = SortOf(vd->type);
             if (!srt) continue;
             if (auto il = Is<IntLit>(g->inits[0]))
@@ -1069,10 +1150,13 @@ struct ContractProver {
         for (auto j : ef.params) forget(RootVar(s.an[j]));
         for (auto j : ef.intparams) forget(RootVar(s.an[j]));
         // Non-pure extern/callee may mutate elements through non-const slice/holder args.
+        // CP-192a E3: trust FnSpec::classwrites for non-recursive non-extern non-opaque Goose callees
+        // so parameters whose class root (and view class, if any) is never written avoid spurious array havocing.
         if (sp && sp->sf && !sp->sf->ispure) {
             for (size_t j = 0; j < s.an.size() && j < sp->argtypes.size(); j++) {
                 auto pt = sp->argtypes[j];
                 if (!pt || pt->cq) continue;
+                if (ParamUnwrittenByClass(sp, j)) continue;
                 auto rv = RootVar(s.an[j]);
                 bool mut_slice = pt->kind == TY_SLICE && (!pt->sub || !pt->sub->cq);
                 if (mut_slice) {
@@ -1099,6 +1183,27 @@ struct ContractProver {
                 }
             }
         }
+    }
+
+    static bool ParamUnwrittenByClass(FnSpec *sp, size_t j) {
+        if (!sp || !sp->sf || sp->sf->isextern || !sp->body || sp->opaque || sp->sf->isrec ||
+            sp->incycle || (sp->effects & E_EXTERN))
+            return false;
+        if (j >= sp->roots.size() || !sp->roots[j].exact || sp->roots[j].cls <= 0 ||
+            (size_t)sp->roots[j].cls >= sp->classroots.size())
+            return false;
+        if (j < sp->views.size() && sp->views[j].cls > 0) return false;
+        VarDef *cr = sp->classroots[(size_t)sp->roots[j].cls];
+        if (!cr) return false;
+        auto hits = [&](const set<VarDef *> &ws) {
+            for (auto w : ws) {
+                auto r = w;
+                while (r && r->componentowner) r = r->componentowner;
+                if (r == cr) return true;
+            }
+            return false;
+        };
+        return !hits(sp->classwrites) && !hits(sp->classloadwrites);
     }
 
     static int ParamIndex(FnSpec *sp, VarDef *v) {
@@ -2302,9 +2407,12 @@ struct ContractProver {
 
             if (!fn_hasher) fn_hasher = make_unique<ast_hash::AstSemanticHasher>(ast);
             Blake3 kh;
-            kh.Update("z3fn9\n");
+            kh.Update("z3fn10\n");
             kh.Update(z3_ver); kh.UpdateByte(0);
-            kh.Update(cat(rlimit, "|", bounds_mode, "|", sp->sf->isexport ? 1 : 0, "|",
+            uint64_t dist_bits = 0;
+            for (size_t pi = 0; pi < sp->sf->params.size() && pi < 64; pi++)
+                if (sp->sf->params[pi].isdistinct) dist_bits |= (1ULL << pi);
+            kh.Update(cat(rlimit, "|", bounds_mode, "|", sp->sf->isexport ? 1 : 0, "|", dist_bits, "|",
                           (assume_entry_req || cf_req_ok) ? 1 : 0, "|", FnHasPostContract(sp) ? 1 : 0, "|",
                           IsZ3Opaque(sp) ? 1 : 0, "|", Z3FuelOf(sp), "|", Z3DecreasesArg(sp), "|",
                           collect_claims ? 1 : 0, "|", spec_audit ? 1 : 0, "|",
@@ -2345,6 +2453,11 @@ struct ContractProver {
                 if (auto id = Is<Ident>(x); id && id->vdef && id->vdef->isglobal) {
                     if (auto cg_it = const_globals.find(id->vdef); cg_it != const_globals.end()) {
                         kh.Update(cat("G", ni, ":", Z3_ast_to_string(c, cg_it->second), ";"));
+                    } else if (auto ct_it = const_global_tables.find(id->vdef); ct_it != const_global_tables.end()) {
+                        auto &h = ct_it->second;
+                        kh.Update(cat("T", ni, ":", h.is_uns ? 1 : 0, ":",
+                                      h.is_uns ? (int64_t)h.ulo : h.lo, ":",
+                                      h.is_uns ? (int64_t)h.uhi : h.hi, ":", h.len, ";"));
                     }
                 }
                 if (auto cl = Is<Call>(x); cl && cl->builtin < 0 && cl->spec) {
@@ -2373,6 +2486,10 @@ struct ContractProver {
                             for (auto &vn : ivnames) kh.Update(cat("w", vn.size(), ":", vn));
                         }
                     }
+                    uint64_t unw_bits = 0;
+                    for (size_t pi = 0; pi < csp->argtypes.size() && pi < 64; pi++)
+                        if (ParamUnwrittenByClass(csp, pi)) unw_bits |= (1ULL << pi);
+                    kh.Update(cat("U", unw_bits));
                     kh.UpdateByte(';');
                 }
                 if (auto ib = Is<InlineBlock>(x); ib && ib->spec) {
@@ -2384,7 +2501,7 @@ struct ContractProver {
                 }
             }
             can_cache_out = true;
-            key_out = cas::KeyHex("z3fn9", kh.Hex());
+            key_out = cas::KeyHex("z3fn10", kh.Hex());
             string cached;
             if (cas::Get(key_out, cached, "z3fn")) {
                 auto nl1 = cached.find('\n');
@@ -4243,6 +4360,21 @@ struct ContractProver {
                             sel = Z3_mk_select(c, FieldArrayOf(Target(sid->vdef), d->fieldidx, es), idx64);
                     if (sel) {
                         if (IsIndexT(et)) AssumeIndexBound(sel, et);
+                        // CP-192a E3: quantifier-free `lo <= LUT[k] <= hi` for `const` global integer ArrayLits.
+                        if (!snapping && !in_vacuous) {
+                            if (auto id = Is<Ident>(ix->obj); id && id->vdef && IsBv(sel)) {
+                                if (auto ct_it = const_global_tables.find(Target(id->vdef)); ct_it != const_global_tables.end()) {
+                                    auto &h = ct_it->second;
+                                    if (h.is_uns) {
+                                        st.pc.push_back(Z3_mk_bvuge(c, sel, Z3_mk_unsigned_int64(c, h.ulo, es)));
+                                        st.pc.push_back(Z3_mk_bvule(c, sel, Z3_mk_unsigned_int64(c, h.uhi, es)));
+                                    } else {
+                                        st.pc.push_back(Z3_mk_bvsge(c, sel, Z3_mk_int64(c, h.lo, es)));
+                                        st.pc.push_back(Z3_mk_bvsle(c, sel, Z3_mk_int64(c, h.hi, es)));
+                                    }
+                                }
+                            }
+                        }
                         if (et != n->exprtype && IsIntT(et) && IsIntT(n->exprtype) && IsBv(sel)) {
                             unsigned w0 = Width(sel), w1 = (unsigned)IntBits(n->exprtype->intstorage);
                             if (w1 > w0)
@@ -7453,11 +7585,18 @@ struct ContractProver {
             std::sort(rows.begin(), rows.end(), [](const FnZ3Stat *a, const FnZ3Stat *b) {
                 return a->max_rl != b->max_rl ? a->max_rl > b->max_rl : a->name < b->name;
             });
+            size_t total_rows = rows.size();
+            if (cfg.z3_stats_top > 0 && rows.size() > (size_t)cfg.z3_stats_top)
+                rows.resize((size_t)cfg.z3_stats_top);
             for (auto fs : rows) {
                 unsigned pct = rlimit > 0 ? (unsigned)((fs->max_rl * 100) / rlimit) : 0;
                 fprintf(cfg.msgs, "z3-stats: %s queries=%d max_rlimit=%llu/%u (%u%%) total_rlimit=%llu%s\n",
                         fs->name.c_str(), fs->queries, (unsigned long long)fs->max_rl, rlimit, pct,
                         (unsigned long long)fs->total_rl, fs->warned ? " [HEADROOM>70%]" : "");
+            }
+            if (cfg.z3_stats_top > 0 && total_rows > rows.size()) {
+                fprintf(cfg.msgs, "z3-stats: showing top %zu of %zu functions (--top=0 for all)\n",
+                        rows.size(), total_rows);
             }
         }
         if (cfg.z3_quake > 0)
@@ -7946,6 +8085,47 @@ struct ContractProver {
             int b_st = bce_sum ? bce_sum->sltotal : slicetotal;
             int b_bce_elided = bce_sum ? (bce_sum->idxelided + bce_sum->slelided + bce_sum->popelided + bce_sum->assertelided) : 0;
             const char *mode_s = cfg.verdict_mode.empty() ? "default" : cfg.verdict_mode.c_str();
+            for (auto &ct : ast.comptime_tcb) comptime_tcb_fns.push_back(ct.call);
+            auto norm_str_arr = [](vector<string> &v) {
+                std::sort(v.begin(), v.end());
+                v.erase(std::unique(v.begin(), v.end()), v.end());
+            };
+            norm_str_arr(assumed_extern_fns);
+            norm_str_arr(trusted_fns);
+            norm_str_arr(comptime_tcb_fns);
+            norm_str_arr(partial_recursive_fns);
+            // Stage 48A: Build canonical `gfork.cert.v1` JSON for single-shot `goose build --verdict=full`
+            // `.note.gfork.cert` / `.gfcert` embedding (64-zero `text_blake3` patched in-place post-link).
+            if (cfg.cert_json_out && pass) {
+                auto append_jarr = [](string &dst, const char *k, const vector<string> &v) {
+                    Append(dst, ",\"", k, "\":[");
+                    for (size_t idx = 0; idx < v.size(); idx++) {
+                        if (idx) dst.push_back(',');
+                        dst += JsonQ(v[idx]);
+                    }
+                    dst.push_back(']');
+                };
+                string cjson;
+                const char *fpc_s = cfg.fp_contract.empty() ? "default" : cfg.fp_contract.c_str();
+                Append(cjson, "{\"schema\":\"gfork.cert.v1\",\"verdict\":\"PASS\",\"mode\":\"", mode_s,
+                       "\",\"text_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"",
+                       ",\"spec_lock_blake3\":\"", spec_lock_hex,
+                       "\",\"hardened_spec_lock_blake3\":\"", hardened_spec_lock_hex,
+                       "\",\"contracts_proved\":", proven, ",\"contracts_total\":", total,
+                       ",\"laws_proved\":", lawproven, ",\"bce_elided\":", b_bce_elided,
+                       ",\"surviving_traps\":", trap_total,
+                       ",\"gpu_kernels_proved\":", ast.gpu_kernels_proved,
+                       ",\"gpu_kernels_total\":", ast.gpu_kernels_total,
+                       ",\"fp_contract\":\"", fpc_s, "\"");
+                if (!cfg.hw_leaves_receipt_blake3.empty())
+                    Append(cjson, ",\"hw_leaves_receipt_blake3\":\"", cfg.hw_leaves_receipt_blake3, "\"");
+                append_jarr(cjson, "assumed_extern_fns", assumed_extern_fns);
+                append_jarr(cjson, "trusted_fns", trusted_fns);
+                append_jarr(cjson, "comptime_tcb_fns", comptime_tcb_fns);
+                append_jarr(cjson, "partial_recursive_fns", partial_recursive_fns);
+                cjson.push_back('}');
+                *cfg.cert_json_out = std::move(cjson);
+            }
             if (cfg.verdict_format == "json") {
                 fprintf(cfg.msgs,
                         "{\"verdict\":\"%s\",\"mode\":\"%s\",\"spec_lock_blake3\":\"%s\",\"hardened_spec_lock_blake3\":\"%s\","
@@ -7987,10 +8167,7 @@ struct ContractProver {
                             JsonQ(file).c_str(), max(1, sf->line.line));
                 }
                 fprintf(cfg.msgs, "],");
-                for (auto &ct : ast.comptime_tcb) comptime_tcb_fns.push_back(ct.call);
-                auto emit_str_arr = [&](const char *k, vector<string> &v) {
-                    std::sort(v.begin(), v.end());
-                    v.erase(std::unique(v.begin(), v.end()), v.end());
+                auto emit_str_arr = [&](const char *k, const vector<string> &v) {
                     fprintf(cfg.msgs, "\"%s\":[", k);
                     for (size_t idx = 0; idx < v.size(); idx++)
                         fprintf(cfg.msgs, "%s%s", idx ? "," : "", JsonQ(v[idx]).c_str());

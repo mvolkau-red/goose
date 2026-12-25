@@ -93,10 +93,10 @@ fn t2_par_for_and_crc32c(gbin: const u8[:], tmp_dir: const u8[:]) -> bool {
     let cpath = str(tmp_dir, "/t2_par.c");
     let src = str(
         "import std;\n",
-        "fn saxpy_par(dst: u64[:], src: const u64[:], scale: u64) -> u64 {\n",
+        "fn saxpy_par(dst: distinct u64[:], src: const u64[:], scale: u64) -> u64 {\n",
         "    let n = if dst.len < src.len { dst.len } else { src.len };\n",
         "    par for i in 0..n { dst[i] = src[i] * scale + (i as! u64); }\n",
-        "    return par for i in 0..n reduce(+) { dst[i] };\n",
+        "    var s: u64 = 0; par for i in 0..n { s += dst[i]; }; return s;\n",
         "}\n",
         "fn main() {\n",
         "    var a: u64[>..] = []; var b: u64[>..] = [];\n",
@@ -113,7 +113,7 @@ fn t2_par_for_and_crc32c(gbin: const u8[:], tmp_dir: const u8[:]) -> bool {
     let ccode, ok_c = read_file(cpath[..]);
     assert(ok_c);
     assert(contains(ccode[..], "__restrict"));
-    assert(contains(ccode[..], "GS_PAR_MAX_CHUNKS"));
+    assert(contains(ccode[..], "GS_PAR_MAXCHUNKS"));
     let rc_r = run_cmd([gbin, "run", "--fast", "--no-z3", fpath[..]], out, err);
     if rc_r != 0 { print("t2 run err: ", err[..], out[..]); }
     assert(rc_r == 0);

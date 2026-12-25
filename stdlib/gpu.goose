@@ -67,11 +67,29 @@ fn atomic_or_u32(buf: u32[:], idx: u32, val: u32) -> u32 {
     return old
 }
 fn atomic_load_u64(buf: const u64[:], idx: u32) -> u64 = buf[idx]
+fn atomic_load_u32(buf: const u32[:], idx: u32) -> u32 = buf[idx]
 
-// Warp-level collective & bit intrinsics (PTX 6.0 `vote.sync.ballot.b32`, `shfl.sync.bfly.b32`,
+// CP-185: Portable 4x8-bit signed packed dot-product accumulate (`dp4a.s32.s32` on PTX sm_61+,
+// portable GLSL/SPIR-V/WGSL/HLSL/MSL lowering via `_gs_dp4a_s32`, exact wrapping CPU fallback).
+pure fn dp4a_s32(a: u32, b: u32, c: i32) -> i32 {
+    let a0 = (a & 0xff) as! u8 as! i8 as! i32;
+    let a1 = ((a >> 8) & 0xff) as! u8 as! i8 as! i32;
+    let a2 = ((a >> 16) & 0xff) as! u8 as! i8 as! i32;
+    let a3 = ((a >> 24) & 0xff) as! u8 as! i8 as! i32;
+    let b0 = (b & 0xff) as! u8 as! i8 as! i32;
+    let b1 = ((b >> 8) & 0xff) as! u8 as! i8 as! i32;
+    let b2 = ((b >> 16) & 0xff) as! u8 as! i8 as! i32;
+    let b3 = ((b >> 24) & 0xff) as! u8 as! i8 as! i32;
+    let dot = a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+    return ((c as! u32) + (dot as! u32)) as! i32;
+}
+
+// Warp-level collective & bit intrinsics (PTX 6.0 `vote.sync.{ballot,all,any}`, `shfl.sync.bfly.b32`,
 // `popc.b32`, `%laneid`, and 1-atomic/warp compacted slot allocation `warp_alloc_u32`;
 // CPU single-lane fallbacks for twin verification).
 pure fn warp_ballot(pred: bool) -> u32 = if pred { 1 } else { 0 }
+pure fn warp_all(pred: bool) -> bool = pred
+pure fn warp_any(pred: bool) -> bool = pred
 pure fn warp_lane() -> u32 = 0
 pure fn warp_shfl_xor(val: u32, lane_mask: u32) -> u32 = val
 pure fn popcount_u32(x: u32) -> u32 = popcount(x) as! u32
@@ -263,15 +281,16 @@ sealed struct GpuBuf<T> {
 // Linear UMA/portable host-borrow view (fixed-size POD; Axiom A1: consuming `linear GpuBuf<T>`
 // statically prevents concurrent GPU dispatch while the host reads or mutates the buffer).
 sealed struct HostView<T> {
-    ctx:     u64,
-    dptr:    u64,
-    len:     i64,
-    bytes:   i64,
-    shared:  bool,
-    emu_id:  i64,
-    stg_id:  i64, // CpuEmu/Discrete host staging slab id (-1 if direct UMA managed/mapped)
-    dirty:   bool,
-    backend: Backend,
+    ctx:        u64,
+    dptr:       u64,
+    len:        i64,
+    bytes:      i64,
+    shared:     bool,
+    emu_id:     i64,
+    stg_id:     i64, // CpuEmu/Vulkan discrete host staging slab id (-1 if direct UMA or pinned CUDA staging)
+    pinned_stg: u64, // CP-174 (GI-04): pooled CUDA pinned host staging handle (0 if unused)
+    dirty:      bool,
+    backend:    Backend,
 }
 
 // Structural seam tokens: split by direction (`PendingUpload<T>` vs `PendingDownload<T>`)
@@ -771,6 +790,42 @@ trusted fn readback_raw_u64s(ctx: const DeviceContext&, r: const RawBuf&, dst: u
     assert(cuda_rt::staging_finish_u64(stg, nb, dst) == 0)
 }
 
+trusted fn upload_raw_u64s(ctx: const DeviceContext&, r: const RawBuf&, src: const u64[:]) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && r.dptr != 0 && src.len * 8 <= r.bytes)
+    assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
+    if src.len == 0 { return }
+    if r.backend == Backend.CpuEmu {
+        emu_write_raw(r.emu_id, 0, bytes_of(src))
+        return
+    }
+    if r.backend == Backend.Vulkan {
+        assert(vk_rt::upload_bytes(ctx.ctx, r.dptr, 0, bytes_of(src)) == 0)
+        return
+    }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let stg = cuda_rt::htod_async_staged(r.dptr, bytes_of(src), ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    cuda_rt::staging_free(stg)
+}
+
+trusted fn write_raw_u64_at(ctx: const DeviceContext&, r: const RawBuf&, idx: i64, val: u64) {
+    assert(ctx.ctx != 0 && ctx.stream != 0 && r.dptr != 0 && idx >= 0 && (idx + 1) * 8 <= r.bytes)
+    assert(ctx.backend == r.backend && ctx.ctx == r.ctx)
+    if r.backend == Backend.CpuEmu {
+        emu_write_u64_at(r.emu_id, idx, val)
+        return
+    }
+    let one: u64[1] = [val]
+    if r.backend == Backend.Vulkan {
+        assert(vk_rt::upload_bytes(ctx.ctx, r.dptr, idx * 8, bytes_of(one[..])) == 0)
+        return
+    }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let stg = cuda_rt::htod_async_staged(r.dptr + ((idx * 8) as u64), bytes_of(one[..]), ctx.stream)
+    assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
+    cuda_rt::staging_free(stg)
+}
+
 // Axiom A1 UMA linear host borrow: consumes `linear GpuBuf<T>` so no GPU kernel can
 // run on the buffer while the host reads or mutates the view.
 // On `UnifiedCoherent`/`UnifiedZeroCopy` and `Backend.CpuEmu`, zero DMA staging copies occur.
@@ -778,6 +833,7 @@ trusted fn acquire_host<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -> 
     assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0)
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)
     var stg_id: i64 = -1
+    var pinned_stg: u64 = 0
     if buf.backend == Backend.Vulkan {
         assert(vk_rt::ctx_sync(ctx.ctx) == 0)
         if buf.shared {
@@ -795,23 +851,15 @@ trusted fn acquire_host<T>(ctx: const DeviceContext&, buf: linear GpuBuf<T>) -> 
         assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
         assert(cuda_rt::stream_sync(ctx.stream) == 0)
         if !buf.shared {
-            let sid, _ = emu_alloc_bytes(buf.bytes)
-            assert(sid >= 0)
+            // CP-174 (GI-04): hold pooled pinned host staging directly (0 emu_alloc_bytes, 0 temp u8[>..] copies!).
             let stg = cuda_rt::dtoh_async_staged(buf.dptr, buf.bytes, ctx.stream)
             assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
-            var img: u8[>..] = []
-            cuda_rt::staging_finish_image(stg, buf.bytes, img)
-            var pos: i64 = 0
-            while pos < img.len && (img[pos] & 0x80) != 0 { pos += 1 }
-            pos += 1
-            assert(pos + buf.bytes <= img.len)
-            emu_write_raw(sid, 0, img[pos..pos + buf.bytes])
-            stg_id = sid
+            pinned_stg = stg
         }
     }
     let hv = HostView<T> {
         ctx: buf.ctx, dptr: buf.dptr, len: buf.len, bytes: buf.bytes,
-        shared: buf.shared, emu_id: buf.emu_id, stg_id: stg_id, dirty: false,
+        shared: buf.shared, emu_id: buf.emu_id, stg_id: stg_id, pinned_stg: pinned_stg, dirty: false,
         backend: buf.backend,
     }
     let _ .= buf
@@ -827,6 +875,8 @@ trusted fn host_write<T>(hv: HostView<T>&, src: const T[:]) {
         assert(vk_rt::upload_bytes(hv.ctx, hv.dptr, 0, raw) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
         assert(cuda_rt::managed_write(hv.dptr, 0, raw) == 0)
+    } else if hv.pinned_stg != 0 {
+        assert(cuda_rt::staging_write_bytes(hv.pinned_stg, 0, raw) == 0)
     } else {
         assert(hv.stg_id >= 0)
         emu_write_raw(hv.stg_id, 0, raw)
@@ -842,6 +892,8 @@ trusted fn host_read_u32(hv: const HostView<u32>&, dst: u32[:]) {
         assert(vk_rt::download_u32(hv.ctx, hv.dptr, dst) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
         assert(cuda_rt::managed_read_u32(hv.dptr, dst) == 0)
+    } else if hv.pinned_stg != 0 {
+        assert(cuda_rt::staging_read_u32(hv.pinned_stg, dst) == 0)
     } else {
         emu_read_u32s(hv.stg_id, dst)
     }
@@ -855,6 +907,8 @@ trusted fn host_read_f32(hv: const HostView<f32>&, dst: f32[:]) {
         assert(vk_rt::download_f32(hv.ctx, hv.dptr, dst) == 0)
     } else if hv.backend == Backend.Cuda && hv.shared {
         assert(cuda_rt::managed_read_f32(hv.dptr, dst) == 0)
+    } else if hv.pinned_stg != 0 {
+        assert(cuda_rt::staging_read_f32(hv.pinned_stg, dst) == 0)
     } else {
         emu_read_f32s(hv.stg_id, dst)
     }
@@ -876,16 +930,16 @@ trusted fn release_to_gpu<T>(ctx: const DeviceContext&, view: linear HostView<T>
             emu_free_id(view.stg_id)
         }
     } else if view.backend == Backend.Cuda && !view.shared {
-        if view.dirty {
-            var tmp: u8[>..] = []
-            tmp.resize(view.bytes, 0)
-            emu_read_raw(view.stg_id, 0, tmp[..])
-            assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
-            let stg = cuda_rt::htod_async_staged(view.dptr, tmp[..], ctx.stream)
-            assert(stg != 0 && cuda_rt::stream_sync(ctx.stream) == 0)
-            cuda_rt::staging_free(stg)
+        if view.pinned_stg != 0 {
+            if view.dirty {
+                assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+                assert(cuda_rt::staging_htod_async(view.dptr, view.pinned_stg, view.bytes, ctx.stream) == 0)
+                assert(cuda_rt::stream_sync(ctx.stream) == 0)
+            }
+            cuda_rt::staging_free(view.pinned_stg)
+        } else if view.stg_id >= 0 {
+            emu_free_id(view.stg_id)
         }
-        emu_free_id(view.stg_id)
     }
     let buf = GpuBuf<T> {
         ctx: view.ctx, dptr: view.dptr, len: view.len, bytes: view.bytes,
@@ -1285,6 +1339,46 @@ trusted fn load_ptx(ctx: const DeviceContext&, ptx: const u8[:], entry: const u8
         return empty_kernel(Backend.Cuda), false
     }
     return Kernel { ctx: ctx.ctx, mod_h: m, fn_h: f, backend: Backend.Cuda, block_x: bx, block_y: by, block_z: bz, flags: bflags, meta: m0, meta_len: 0 }, true
+}
+
+// Stage 50B: CUDA driver version + SM arch key for `tla_cubin1` L2 SASS CAS (`(ptx_blake3, sm_arch, driver_ver)`).
+fn cuda_driver_sig(ctx: const DeviceContext&, out: u8[>..]&) {
+    out.clear()
+    if ctx.backend != Backend.Cuda {
+        out.append("non_cuda")
+        return
+    }
+    let drv = cuda_rt::driver_version()
+    format(out, "sm_", ctx.sm_major, ctx.sm_minor, "_drv_", drv)
+}
+
+// Links PTX into device-native CUBIN bytes via `cuLinkComplete` for `tla_cubin1` L2 caching.
+fn ptx_to_cubin(ctx: const DeviceContext&, ptx: const u8[:], out: u8[>..]&) -> bool {
+    out.clear()
+    if ctx.backend != Backend.Cuda || ptx.len == 0 { return false }
+    assert(ctx.ctx != 0 && cuda_rt::ctx_bind(ctx.ctx) == 0)
+    return cuda_rt::ptx_to_cubin(ptx, out) > 0
+}
+
+// Loads pre-linked CUBIN directly via `cuModuleLoadDataEx` (0.8-2 ms, skipping PTX JIT).
+trusted fn compile_cubin(ctx: const DeviceContext&, cubin: const u8[:], entry: const u8[:],
+                 bx: u32 = 256, by: u32 = 1, bz: u32 = 1) -> linear Kernel, bool {
+    assert(ctx.ctx != 0 && ctx.stream != 0)
+    let m0: u8[64] = [0; 64]
+    if ctx.backend == Backend.CpuEmu {
+        let ok = cubin.len > 0 && entry.len > 0
+        return Kernel { ctx: ctx.ctx, mod_h: if ok { 1 } else { 0 }, fn_h: if ok { 1 } else { 0 }, backend: Backend.CpuEmu, block_x: bx, block_y: by, block_z: bz, flags: 0, meta: m0, meta_len: 0 }, ok
+    }
+    if ctx.backend != Backend.Cuda || cubin.len == 0 { return empty_kernel(ctx.backend), false }
+    assert(cuda_rt::ctx_bind(ctx.ctx) == 0)
+    let m = cuda_rt::module_load_cubin(cubin)
+    if m == 0 { return empty_kernel(Backend.Cuda), false }
+    let f = cuda_rt::module_get_fn(m, entry)
+    if f == 0 {
+        cuda_rt::module_unload(m)
+        return empty_kernel(Backend.Cuda), false
+    }
+    return Kernel { ctx: ctx.ctx, mod_h: m, fn_h: f, backend: Backend.Cuda, block_x: bx, block_y: by, block_z: bz, flags: 0, meta: m0, meta_len: 0 }, true
 }
 
 trusted fn load_spirv(ctx: const DeviceContext&, gshd: const u8[:], meta_tags: const u8[:], bflags: u8 = 0) -> linear Kernel, bool {

@@ -9,7 +9,7 @@
 //   goose run tools/evidence_bundle.goose -- --selftest
 //   goose run tools/evidence_bundle.goose -- --emit <target.goose> --out <bundle.json> --pub-out <pub.pem> [--doc-digest <doc.blake3>] [--asm-verify] [--goose <bin>] [--cas-store] [--require-pass]
 //   goose run tools/evidence_bundle.goose -- --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned) [--allow-failed]
-import std, os, proc, json, base64, blake3, tls_crypto, merkle_log, cas, doc;
+import std, os, proc, json, base64, blake3, tls_crypto, merkle_log, cas, doc, gfork_cluster;
 
 fn hex_to_bytes(h: const u8[:], dst: u8[:]) -> bool {
     if h.len != dst.len * 2 { return false; }
@@ -901,6 +901,16 @@ fn main() {
     var dr_receipt_path: const u8[:] = "";
     var model_mmr_hex: const u8[:] = "";
     var goose_override: const u8[:] = "";
+    var seal_cert_bin: const u8[:] = "";
+    var verify_cert_bin: const u8[:] = "";
+    var claims_rcpt_hex: const u8[:] = "";
+    var cas_root_hex: const u8[:] = "";
+    var asm_verify_hex: const u8[:] = "";
+    var allow_ext_csv: const u8[:] = "";
+    var allow_tr_csv: const u8[:] = "";
+    var allow_ct_csv: const u8[:] = "";
+    var allow_pr_csv: const u8[:] = "";
+    var expect_sl_hex: const u8[:] = "";
     var allow_unpinned = false;
     var allow_failed = false;
     var store_cas = false;
@@ -909,7 +919,7 @@ fn main() {
     var do_selftest = false;
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" {
+        if av[i] == "--selftest" || av[i] == "--self-test" {
             do_selftest = true;
         } else if av[i] == "--asm-verify" {
             asm_verify = true;
@@ -1012,11 +1022,75 @@ fn main() {
             }
             goose_override = av[i + 1];
             i += 1;
+        } else if av[i] == "--seal-cert" && i + 1 < av.len {
+            seal_cert_bin = av[i + 1]; i += 1;
+        } else if av[i] == "--verify-cert" && i + 1 < av.len {
+            verify_cert_bin = av[i + 1]; i += 1;
+        } else if av[i] == "--claims-receipt" && i + 1 < av.len {
+            claims_rcpt_hex = av[i + 1]; i += 1;
+        } else if av[i] == "--cas-root" && i + 1 < av.len {
+            cas_root_hex = av[i + 1]; i += 1;
+        } else if av[i] == "--asm-verify-hex" && i + 1 < av.len {
+            asm_verify_hex = av[i + 1]; i += 1;
+        } else if av[i] == "--allow-extern" && i + 1 < av.len {
+            allow_ext_csv = av[i + 1]; i += 1;
+        } else if av[i] == "--allow-trusted" && i + 1 < av.len {
+            allow_tr_csv = av[i + 1]; i += 1;
+        } else if av[i] == "--allow-comptime" && i + 1 < av.len {
+            allow_ct_csv = av[i + 1]; i += 1;
+        } else if av[i] == "--allow-partial" && i + 1 < av.len {
+            allow_pr_csv = av[i + 1]; i += 1;
+        } else if av[i] == "--expect-spec-lock" && i + 1 < av.len {
+            expect_sl_hex = av[i + 1]; i += 1;
         } else {
             write_stderr(str("evidence_bundle: unknown option `", av[i], "`\n")[..]);
             exit(2);
         }
         i += 1;
+    }
+    if seal_cert_bin.len > 0 {
+        if sign_key_path.len == 0 || sign_pub_path.len == 0 {
+            write_stderr("evidence_bundle: --seal-cert requires --sign-key <priv.pem> and --sign-pub <pub.pem>\n");
+            exit(2);
+        }
+        let priv, ok1 = read_file(sign_key_path);
+        let pub, ok2 = read_file(sign_pub_path);
+        if !ok1 || !ok2 { write_stderr("evidence_bundle: cannot read signing key/pub PEM\n"); exit(1); }
+        var cerr: u8[>..] = [];
+        if !cert_admit::seal_binary_cert(seal_cert_bin, priv[..], pub[..], claims_rcpt_hex,
+                                         cas_root_hex, asm_verify_hex, model_mmr_hex, cerr) {
+            write_stderr(str("evidence_bundle --seal-cert: FAIL (", cerr[..], ")\n")[..]);
+            exit(1);
+        }
+        print("evidence_bundle --seal-cert: PASS bin=", seal_cert_bin);
+        return;
+    }
+    if verify_cert_bin.len > 0 {
+        if pub_path.len == 0 {
+            write_stderr("evidence_bundle: --verify-cert requires --pub <pub.pem>\n");
+            exit(2);
+        }
+        let bin_b, ok_b = read_file(verify_cert_bin);
+        let pub_b, ok_p = read_file(pub_path);
+        if !ok_b || !ok_p { write_stderr("evidence_bundle: cannot read binary or pub key PEM\n"); exit(1); }
+        var pol = cert_admit::CertAdmitPolicy { .. };
+        pol.trusted_pub_pem.append(pub_b[..]);
+        pol.allowed_extern_csv.append(allow_ext_csv);
+        pol.allowed_trusted_csv.append(allow_tr_csv);
+        pol.allowed_comptime_csv.append(allow_ct_csv);
+        pol.allowed_partial_csv.append(allow_pr_csv);
+        pol.expected_spec_lock.append(expect_sl_hex);
+        pol.expected_cas_root.append(cas_root_hex);
+        pol.expected_model_mmr.append(model_mmr_hex);
+        var ci = cert_admit::CertInfo { .. };
+        var cerr: u8[>..] = [];
+        if !cert_admit::verify_binary_cert(bin_b[..], pol, ci, cerr) {
+            write_stderr(str("evidence_bundle --verify-cert: FAIL (", cerr[..], ")\n")[..]);
+            exit(1);
+        }
+        print("evidence_bundle --verify-cert: PASS text=", ci.text_blake3[..],
+              " spec_lock=", ci.hardened_spec_lock[..], " dice_cdi=", ci.dice_cdi_blake3[..]);
+        return;
     }
     if emit_target.len > 0 {
         if !emit_for_target(emit_target, out_path, pub_out_path, doc_digest_path,
@@ -1070,5 +1144,10 @@ fn main() {
         exit(2);
     }
     assert(selftest());
-    print("evidence_bundle: selftest PASS");
+    var cerr_st: u8[>..] = [];
+    if !cert_admit::self_test_cert_admit(cerr_st) {
+        write_stderr(str("evidence_bundle --self-test: FAIL (", cerr_st[..], ")\n")[..]);
+        exit(1);
+    }
+    print("evidence_bundle: --self-test PASS (bundle + 5/5 planted-fault .note.gfork.cert rejections)");
 }

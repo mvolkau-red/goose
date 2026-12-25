@@ -137,6 +137,17 @@ trusted fn ring_acquire(r: ModelSlotRing&) -> linear SharedPage<u8>, ModelHandle
     return shared_empty<u8>(), ModelHandle {}, false;
 }
 
+// Stage 48A: Fail-closed certified ModelSlotRing hot-swap gate (caller passes `cert_admit::model_slot_admit_swap` verdict).
+// Preserves `packages/gfork_ml/`'s strict 1-cone imports while rejecting unverified hot-swaps and releasing `page` cleanly.
+trusted fn ring_publish_certified(r: ModelSlotRing&, page: linear SharedPage<u8>,
+                                  digest: const u8[32]&, cert_admitted: bool) -> ModelHandle, bool {
+    if !cert_admitted {
+        shared_release<u8>(page);
+        return ModelHandle {}, false;
+    }
+    return ring_publish(r, page, digest);
+}
+
 // O(1) instant wait-free rollback to a previously published `ModelHandle` still resident in the 4-slot ring!
 trusted fn ring_rollback_to(r: ModelSlotRing&, target: ModelHandle) -> bool {
     if !target.valid || target.slot >= 4 { return false; }

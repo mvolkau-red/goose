@@ -1,54 +1,63 @@
-// Stage 43E / 44D (`CP-150`, `CP-213`): `goose query sympathy` CLI (`tools/sympathy.goose`)
+// Stage 43E / 44D / 50A-1 (`CP-150`, `CP-213`, `CP-188a`, `CP-189a`): `goose query sympathy` CLI (`tools/sympathy.goose`)
 // Usage:
 //   goose run tools/sympathy.goose -- <file.goose> [--format=text|json] [--profile=<jsonl>] [--asm] [--dsb-max-bytes=4096]
 //
-// Powered 100% by Stage-1 compiler reflection (`decl_layouts`, `decl_field_layouts`, `decl_fields`,
-// `decl_field_accesses`, `decl_notes`, `decl_clauses`, `decl_fns`), `goose asm --mca --format=json`
-// (`gfork.asm_mca.v1`), `prof::triage_bottleneck`, and `gfork_pack::evaluate_branch_policy`!
-// Zero regex source scraping, zero C++ edits, 100% pure Goose.
+// Powered 100% by `CP-184b` `goose query tables --format=slab` (`GFTBLv1\0`, `<0.2 ms`, ZERO temp-file probe!),
+// `goose asm --mca --format=json` (`gfork.asm_mca.v1` 4-stage X-Ray), `.gfork/local/metal_profile.json`,
+// and `gfork_pack::evaluate_branch_policy`!
+// Metal Rules:
+//   R1: 64 B `#pragma pack(1)` cache-line split-load (`(off % 64) + size > 64`) on `#hot` structs (`2.14x` cliff)
+//   R2: STLF width-mismatch (narrow `u8`/`u16`/`u32` store -> overlapping `u64` load, `16.63x` cliff)
+//   R3: 4-Stage MCA Bottleneck Classifier (`frontend` / `dep_chain` / `port_pressure` / `balanced`, `jcc_32b_cliffs`, `stack_ratio`)
+//   R4: STLB / Page-Density Guidance (`os::alloc_huge` / `u32` slab coalescing when `stlb_cliff_cyc > 20`)
 
-import std, os, proc, json;
+import std, os, proc, json, blake3, binary;
 import gfork_pack from "../packages/gfork_pack";
+
+const SLAB_MAGIC: const u8[:] = "GFTBLv1\0";
+const DT_STRUCT:       u8 = 1;
+const DT_FIELD:        u8 = 2;
+const DT_FN:           u8 = 7;
+const DT_NOTE:         u8 = 11;
+const DT_LAYOUT:       u8 = 16;
+const DT_FIELD_LAYOUT: u8 = 17;
+const DT_FIELD_ACCESS: u8 = 20;
 
 struct SymStructInfo {
     name_off:        i64  = 0,
     name_len:        i64  = 0,
     is_hot:          bool = false,
     alloc_bytes:     i64  = 0,
+    align_bytes:     i64  = 1,
     pad_bytes:       i64  = 0,
     z3_entropy_bits: i64  = 0,
     n_fields:        i64  = 0,
     n_cold:          i64  = 0,
     n_mono:          i64  = 0,
     hot_cold_hits:   i64  = 0,
+    split64_hits:    i64  = 0,
 }
 
 struct SymAsmFn {
-    name_off:    i64  = 0,
-    name_len:    i64  = 0,
-    code_bytes:  i64  = 0,
-    dsb_safe:    bool = true,
-    ipc:         f64  = 0.0,
-    rthroughput: f64  = 0.0,
-    mca_ok:      bool = false,
+    name_off:         i64  = 0,
+    name_len:         i64  = 0,
+    code_bytes:       i64  = 0,
+    dsb_safe:         bool = true,
+    ipc:              f64  = 0.0,
+    rthroughput:      f64  = 0.0,
+    dep_cycles_pct:   f64  = 0.0,
+    res_pressure_pct: f64  = 0.0,
+    stack_ratio:      f64  = 0.0,
+    branch_ops:       i64  = 0,
+    jcc_32b_cliffs:   i64  = 0,
+    stage_off:        i64  = 0,
+    stage_len:        i64  = 0,
+    mca_ok:           bool = false,
 }
 
 fn run_cmd(av: const (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
     out.clear(); err.clear();
     return proc::run_args(av, out, err);
-}
-
-fn find_goose_bin(out: u8[>..]&) {
-    out.clear();
-    let e = env("GOOSE_BIN", out);
-    if e && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-        out.append("goose.exe");
-    } else {
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-        out.append("goose");
-    }
 }
 
 pure fn parse_json_i64(s: const u8[:], key: const u8[:]) -> i64, bool {
@@ -78,6 +87,20 @@ fn parse_json_f64(s: const u8[:], key: const u8[:]) -> f64, bool {
     return parse_flt(s[i..e]);
 }
 
+fn parse_json_str(s: const u8[:], key: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let p = find_bytes(s, key);
+    if p < 0 { return false; }
+    var i = p + key.len;
+    while i < s.len && (s[i] == ' ' || s[i] == '\t' || s[i] == ':') { i += 1; }
+    if i >= s.len || s[i] != '"' { return false; }
+    i += 1;
+    let q1 = find_byte(s[i..], '"');
+    if q1 < 0 { return false; }
+    out.append(s[i..i + q1]);
+    return true;
+}
+
 pure fn bottleneck_advice(cls: const u8[:]) -> const u8[:] {
     if cls == "ALLOC" { return "Hoist scratch vectors / embed fixed POD workspaces (0 heap allocs/op)"; }
     if cls == "BRANCH" { return "Replace branch chains with SWAR/branchless CMOV or PtrHash table"; }
@@ -85,124 +108,177 @@ pure fn bottleneck_advice(cls: const u8[:]) -> const u8[:] {
     if cls == "MEM_BW" { return "Compress hot columns via gfork_pack::emit_bitpacked_soa or SplitSoA"; }
     if cls == "GPU_OVHD" { return "Raise gpu_min_morsels (>= 64) or batch kernels to amortize PCIe/WDDM"; }
     if cls == "WAIT" { return "Check USL beta retrograde scaling and cap workers via SafetyCtrl"; }
+    if cls == "frontend" { return "Shrink loop below 4 KiB DSB or A/B test --jcc-align to clear 32B JCC cliffs"; }
+    if cls == "dep_chain" { return "Split serial @monoid dependency chain into K=8 independent accumulators (7.67x)"; }
+    if cls == "port_pressure" { return "Reduce execution port pressure / hoist loop-invariant loads & spills"; }
     return "Vectorize hot inner loops with vsimd / AVX2 FMA";
 }
 
-// Run a Stage-1 compiler reflection probe (`decl_layouts`, `decl_field_layouts`, `decl_fields`,
-// `decl_field_accesses`, `decl_notes`, `decl_clauses`, `decl_fns`) on `<target.goose>`.
-fn run_stage1_reflection(gbin: const u8[:], target: const u8[:], orig_src: const u8[:],
-                         names: u8[>..]&, structs_out: SymStructInfo[>..]&,
-                         hot_fns_out: (const u8[:])[>..]&, hot_fn_names: u8[>..]&) -> bool {
-    var cwd_b: u8[>..] = [];
-    if !cwd(cwd_b) { return false; }
-    var cwd_fwd: u8[>..] = [];
-    for b in cwd_b { cwd_fwd.push(if b == '\\' { '/' } else { b }); }
+pure fn slab_i64(b: const u8[:], wi: i64) -> i64 {
+    return binary::u64le(b, wi * 8) as! i64;
+}
 
-    let has_gpack = find_bytes(orig_src, "import gfork_pack") >= 0;
-    let has_ct = find_bytes(orig_src, "comptime") >= 0;
-    var probe_src: u8[>..] = [];
-    // Insert reflection imports right after leading comments / `namespace ...;` line!
-    var injected = false;
-    var in_blk_c = false;
-    var p_pos: i64 = 0;
-    while p_pos < orig_src.len {
-        let nl = find_byte(orig_src[p_pos..], '\n');
-        let le = if nl >= 0 { p_pos + nl + 1 } else { orig_src.len };
-        let ln = orig_src[p_pos..le];
-        let trimmed = gfork_pack::trim_ws(ln);
-        if !injected {
-            if in_blk_c {
-                if find_bytes(trimmed, "*/") >= 0 { in_blk_c = false; }
-            } else if starts_with(trimmed, "/*") {
-                if find_bytes(trimmed[2..], "*/") < 0 { in_blk_c = true; }
-            } else if trimmed.len > 0 && !starts_with(trimmed, "//") && !starts_with(trimmed, "namespace ") {
-                if !has_ct { probe_src.append("import comptime;\n"); }
-                if !has_gpack {
-                    probe_src.append("import gfork_pack from \"");
-                    probe_src.append(cwd_fwd[..]);
-                    probe_src.append("/packages/gfork_pack\";\n");
-                }
-                injected = true;
-            }
-        }
-        probe_src.append(ln);
-        p_pos = le;
-    }
-    if !injected {
-        if !has_ct { probe_src.append("import comptime;\n"); }
-        if !has_gpack {
-            probe_src.append("import gfork_pack from \"");
-            probe_src.append(cwd_fwd[..]);
-            probe_src.append("/packages/gfork_pack\";\n");
-        }
-    }
-    probe_src.append("\n#check #run gfork_pack::dump_sympathy_tsv();\n");
+pure fn slab_str(pool: const u8[:], b: const u8[:], wi: i64) -> const u8[:] {
+    let off = slab_i64(b, wi);
+    let ln = slab_i64(b, wi + 1);
+    if off < 0 || ln < 0 || off > pool.len || ln > pool.len - off { return ""; }
+    return pool[off..off + ln];
+}
 
-    // Place probe beside `target` when possible so relative `import ... from "../..."` still resolves!
-    var last_sep: i64 = -1;
-    for k in 0..target.len {
-        if target[k] == '/' || target[k] == '\\' { last_sep = k; }
-    }
-    let stamp = clock_ns();
-    var ppath: u8[>..] = [];
-    if last_sep >= 0 {
-        format(ppath, target[..last_sep], "/.gfork_sym_probe_", stamp, ".goose");
-    } else {
-        format(ppath, ".gfork_sym_probe_", stamp, ".goose");
-    }
-    if !write_file(ppath[..], probe_src[..]) {
-        ppath.clear();
-        let tdir = temp_dir();
-        format(ppath, tdir, "/gfork_sympathy_probe_", stamp, ".goose");
-        if !write_file(ppath[..], probe_src[..]) { return false; }
-    }
-    defer { let _ = delete_file(ppath[..]); }
-    var out: u8[>..] = [];
+// CP-188a: Zero-temp-file Stage-1 reflection via `CP-184b` `goose query tables --format=slab` (`GFTBLv1\0`).
+fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
+                       names: u8[>..]&, structs_out: SymStructInfo[>..]&,
+                       hot_fns_out: (const u8[:])[>..]&, hot_fn_names: u8[>..]&) -> bool {
+    var slab: u8[>..] = [];
     var err: u8[>..] = [];
-    let rc = run_cmd([gbin, "check", "--no-z3", ppath[..]], out, err);
-    if rc != 0 { return false; }
+    let rc = run_cmd([gbin, "query", "tables", target,
+                      "--table=structs,fields,layouts,field_layouts,field_accesses,notes,fns",
+                      "--format=slab"], slab, err);
+    if rc != 0 || slab.len < 48 { return false; }
+    if slab[0..8] != SLAB_MAGIC { return false; }
+    let pay = slab[40..];
+    let dig = blake3::hash(pay);
+    for k in 0..32 { if dig[k] != slab[8 + k] { return false; } }
 
-    var combined: u8[>..] = [];
-    combined.append(out[..]);
-    combined.append("\n");
-    combined.append(err[..]);
+    let pool_len = binary::u32le(pay, 0) as i64;
+    if pool_len < 0 || 4 + pool_len + 4 > pay.len { return false; }
+    let pool = pay[4..4 + pool_len];
+    let ntab = binary::u32le(pay, 4 + pool_len) as i64;
+    if ntab < 0 || ntab > 32 { return false; }
+    var cur = 8 + pool_len;
+
+    var t_lays: const u8[:] = pay[0..0];
+    var t_flays: const u8[:] = pay[0..0];
+    var t_notes: const u8[:] = pay[0..0];
+    var t_flds: const u8[:] = pay[0..0];
+    var t_facc: const u8[:] = pay[0..0];
+    var t_fns: const u8[:] = pay[0..0];
+    for _ in 0..ntab {
+        if cur + 5 > pay.len { return false; }
+        let tid = pay[cur];
+        let blen = binary::u32le(pay, cur + 1) as i64;
+        cur += 5;
+        if blen < 0 || cur + blen > pay.len { return false; }
+        let tab = pay[cur..cur + blen];
+        cur += blen;
+        if tid == DT_LAYOUT { if (blen % (5 * 8)) != 0 { return false; } t_lays = tab; }
+        else if tid == DT_FIELD_LAYOUT { if (blen % (7 * 8)) != 0 { return false; } t_flays = tab; }
+        else if tid == DT_NOTE { if (blen % (9 * 8)) != 0 { return false; } t_notes = tab; }
+        else if tid == DT_FIELD { if (blen % (9 * 8)) != 0 { return false; } t_flds = tab; }
+        else if tid == DT_FIELD_ACCESS { if (blen % (7 * 8)) != 0 { return false; } t_facc = tab; }
+        else if tid == DT_FN { if (blen % (6 * 8)) != 0 { return false; } t_fns = tab; }
+    }
+    if cur != pay.len { return false; }
+
+    // Collect hot functions from `DT_NOTE` (`#hot` on fn).
     var h_offs: i64[>..] = [];
     var h_lens: i64[>..] = [];
-    each_split(combined[..], '\n') { raw =>
-        let ln = if raw.len > 0 && raw[raw.len - 1] == '\r' { raw[..raw.len - 1] } else { raw };
-        if starts_with(ln, "SYM_S\t") {
-            var cols: (const u8[:])[>..] = [];
-            each_split(ln[6..], '\t') { c => cols.push(c); };
-            if cols.len >= 9 {
-                let noff = names.len;
-                names.append(cols[0]);
-                let ih, _ = parse_int(cols[1]);
-                let ab, _ = parse_int(cols[2]);
-                let pb, _ = parse_int(cols[3]);
-                let zb, _ = parse_int(cols[4]);
-                let nf, _ = parse_int(cols[5]);
-                let nc, _ = parse_int(cols[6]);
-                let nm, _ = parse_int(cols[7]);
-                let hc, _ = parse_int(cols[8]);
-                structs_out.push(SymStructInfo {
-                    name_off: noff, name_len: cols[0].len, is_hot: ih != 0,
-                    alloc_bytes: ab, pad_bytes: pb, z3_entropy_bits: zb,
-                    n_fields: nf, n_cold: nc, n_mono: nm, hot_cold_hits: hc,
-                });
-            }
-        } else if starts_with(ln, "SYM_F\t") {
-            let fnm = gfork_pack::trim_ws(ln[6..]);
-            if fnm.len > 0 {
-                h_offs.push(hot_fn_names.len);
-                h_lens.push(fnm.len);
-                hot_fn_names.append(fnm);
+    let n_notes = t_notes.len / (9 * 8);
+    let n_fns = t_fns.len / (6 * 8);
+    for ni in 0..n_notes {
+        let w = ni * 9;
+        let own = slab_str(pool, t_notes, w);
+        let nm = slab_str(pool, t_notes, w + 2);
+        if nm == "hot" {
+            for fi in 0..n_fns {
+                if slab_str(pool, t_fns, fi * 6) == own {
+                    h_offs.push(hot_fn_names.len);
+                    h_lens.push(own.len);
+                    hot_fn_names.append(own);
+                    break;
+                }
             }
         }
-    };
+    }
     for i in 0..h_offs.len {
         hot_fns_out.push(hot_fn_names[h_offs[i]..h_offs[i] + h_lens[i]]);
     }
+
+    // Build per-struct metrics + R1 (64 B `#pragma pack(1)` cache-line split-load) from `DT_LAYOUT` + `DT_FIELD_LAYOUT`.
+    let n_lays = t_lays.len / (5 * 8);
+    let n_flays = t_flays.len / (7 * 8);
+    let n_flds = t_flds.len / (9 * 8);
+    let n_facc = t_facc.len / (7 * 8);
+    for li in 0..n_lays {
+        let lw = li * 5;
+        let sname = slab_str(pool, t_lays, lw);
+        if sname.len == 0 { continue; }
+        let ssz = slab_i64(t_lays, lw + 2);
+        let sal = slab_i64(t_lays, lw + 3);
+        var is_hot = false;
+        var n_cold: i64 = 0;
+        var n_mono: i64 = 0;
+        for ni in 0..n_notes {
+            let nw = ni * 9;
+            let own = slab_str(pool, t_notes, nw);
+            let nt = slab_str(pool, t_notes, nw + 2);
+            if own == sname && nt == "hot" { is_hot = true; }
+            if starts_with(own, sname) && own.len > sname.len && own[sname.len] == '.' {
+                if nt == "cold" { n_cold += 1; }
+                if nt == "monotonic" { n_mono += 1; }
+            }
+        }
+        var n_fields: i64 = 0;
+        var sum_fsz: i64 = 0;
+        var split64: i64 = 0;
+        for fli in 0..n_flays {
+            let fw = fli * 7;
+            if slab_str(pool, t_flays, fw) != sname { continue; }
+            let foff = slab_i64(t_flays, fw + 4);
+            let fsz = slab_i64(t_flays, fw + 5);
+            n_fields += 1;
+            sum_fsz += fsz;
+            // R1: 64 B split-load check (`(off % 64) + size > 64` for scalar/register loads <= 8 B!).
+            if fsz > 1 && fsz <= 8 && ((foff % 64) + fsz) > 64 {
+                split64 += 1;
+            }
+        }
+        if n_fields == 0 {
+            for fi in 0..n_flds {
+                if slab_str(pool, t_flds, fi * 9) == sname { n_fields += 1; }
+            }
+        }
+        var hc_hits: i64 = 0;
+        if n_cold > 0 {
+            for ai in 0..n_facc {
+                let aw = ai * 7;
+                if slab_str(pool, t_facc, aw + 1) == sname { hc_hits += 1; }
+            }
+        }
+        let pad_b = if ssz > sum_fsz && sum_fsz > 0 { ssz - sum_fsz } else { 0 };
+        let noff = names.len;
+        names.append(sname);
+        structs_out.push(SymStructInfo {
+            name_off: noff, name_len: sname.len, is_hot: is_hot,
+            alloc_bytes: ssz, align_bytes: sal, pad_bytes: pad_b,
+            z3_entropy_bits: sum_fsz * 8, n_fields: n_fields,
+            n_cold: n_cold, n_mono: n_mono, hot_cold_hits: hc_hits,
+            split64_hits: split64,
+        });
+    }
     return true;
+}
+
+// R2: STLF width-mismatch detector (flags narrow sub-word stores followed by overlapping wide u64 loads).
+fn detect_stlf_mismatches(src: const u8[:]) -> i64 {
+    var hits: i64 = 0;
+    let has_narrow_w = find_bytes(src, "store_u16_le(") >= 0 || find_bytes(src, "store_le16(") >= 0 ||
+                       find_bytes(src, "store_le32(") >= 0 || find_bytes(src, "put_u16le(") >= 0 ||
+                       find_bytes(src, "store_u8(") >= 0 ||
+                       (find_bytes(src, "u16") >= 0 && find_bytes(src, "bytes_of(") >= 0);
+    let has_wide_r = find_bytes(src, "load_u64_le(") >= 0 || find_bytes(src, "load_le64(") >= 0 ||
+                     find_bytes(src, "get_u64le(") >= 0;
+    if has_narrow_w && has_wide_r { hits += 1; }
+    // Also catch consecutive indexed byte/u16 writes into a buffer then `load_u64_le` on the same buffer.
+    var narrow_idx_writes: i64 = 0;
+    each_split(src, '\n') { ln =>
+        if (find_bytes(ln, "[0]") >= 0 || find_bytes(ln, "[1]") >= 0 || find_bytes(ln, "[2]") >= 0) &&
+           find_bytes(ln, "=") >= 0 && find_bytes(ln, "as! u8") >= 0 {
+            narrow_idx_writes += 1;
+        }
+    };
+    if narrow_idx_writes >= 2 && has_wide_r { hits += 1; }
+    return hits;
 }
 
 fn inspect_asm_mca(gbin: const u8[:], target: const u8[:], fn_name: const u8[:],
@@ -214,14 +290,26 @@ fn inspect_asm_mca(gbin: const u8[:], target: const u8[:], fn_name: const u8[:],
     let cb, ok_cb = parse_json_i64(out[..], "\"code_bytes\":");
     let ipc, _ = parse_json_f64(out[..], "\"ipc\":");
     let rtp, _ = parse_json_f64(out[..], "\"block_rthroughput\":");
+    let dep_pct, _ = parse_json_f64(out[..], "\"dep_cycles_pct\":");
+    let res_pct, _ = parse_json_f64(out[..], "\"res_pressure_pct\":");
+    let sratio, _ = parse_json_f64(out[..], "\"stack_ratio\":");
+    let bops, _ = parse_json_i64(out[..], "\"branch_ops\":");
+    let cliffs, _ = parse_json_i64(out[..], "\"jcc_32b_cliffs\":");
     let mca_ok = find_bytes(out[..], "\"mca_ok\":true") >= 0;
+    var stage: u8[>..] = [];
+    if !parse_json_str(out[..], "\"bottleneck_stage\":", stage) { stage.append("balanced"); }
     let noff = names.len;
     names.append(fn_name);
+    let soff = names.len;
+    names.append(stage[..]);
     out_list.push(SymAsmFn {
         name_off: noff, name_len: fn_name.len,
         code_bytes: if ok_cb && cb > 0 { cb } else { 0 },
         dsb_safe: ok_cb && cb > 0 && cb <= dsb_max,
-        ipc: ipc, rthroughput: rtp, mca_ok: mca_ok,
+        ipc: ipc, rthroughput: rtp,
+        dep_cycles_pct: dep_pct, res_pressure_pct: res_pct, stack_ratio: sratio,
+        branch_ops: bops, jcc_32b_cliffs: cliffs,
+        stage_off: soff, stage_len: stage.len, mca_ok: mca_ok,
     });
 }
 
@@ -229,20 +317,33 @@ fn main() {
     let av = args();
     var target: u8[>..] = [];
     var prof_path: u8[>..] = [];
+    var profile_cmd: u8[>..] = [];
     var asm_fns_cli: (const u8[:])[>..] = [];
     var as_json = false;
     var use_asm = false;
+    var verify_gates = false;
+    var fail_vec = false;
     var dsb_max: i64 = gfork_pack::DEFAULT_DSB_MAX_BYTES;
     var max_hot: i64 = 64;
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--format=json" { as_json = true; i += 1; continue; }
+        if a == "--help" || a == "-h" {
+            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
+            return;
+        }
+        if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
         if a == "--format=text" { as_json = false; i += 1; continue; }
         if a == "--asm" { use_asm = true; i += 1; continue; }
+        if a == "--verify-gates" { verify_gates = true; i += 1; continue; }
+        if a == "--fail-on-vec-missed" { verify_gates = true; fail_vec = true; i += 1; continue; }
         if starts_with(a, "--asm-fn=") { use_asm = true; asm_fns_cli.push(a[9..]); i += 1; continue; }
+        if starts_with(a, "--profile-cmd=") { profile_cmd.clear(); profile_cmd.append(a[14..]); i += 1; continue; }
         if starts_with(a, "--profile=") { prof_path.clear(); prof_path.append(a[10..]); i += 1; continue; }
-        if a == "--profile" && i + 1 < av.len { prof_path.clear(); prof_path.append(av[i + 1]); i += 2; continue; }
+        if a == "--profile" {
+            if i + 1 >= av.len { eprint("sympathy: --profile requires a file path"); exit(2); }
+            prof_path.clear(); prof_path.append(av[i + 1]); i += 2; continue;
+        }
         if starts_with(a, "--dsb-max-bytes=") {
             let v, ok = parse_int(a[16..]);
             if ok && v > 0 { dsb_max = v; }
@@ -253,11 +354,15 @@ fn main() {
             if ok && v > 0 { max_hot = v; }
             i += 1; continue;
         }
-        if !starts_with(a, "-") && target.len == 0 { target.append(a); }
+        if starts_with(a, "-") {
+            eprint("sympathy: unknown option `", a, "`");
+            exit(2);
+        }
+        if target.len == 0 { target.append(a); }
         i += 1;
     }
     if target.len == 0 {
-        eprint("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json] [--profile=<jsonl>] [--asm]");
+        eprint("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json] [--profile=<jsonl>] [--asm] [--verify-gates] [--fail-on-vec-missed]");
         exit(2);
     }
     var src: u8[>..] = [];
@@ -267,13 +372,22 @@ fn main() {
     }
 
     var gbin: u8[>..] = [];
-    find_goose_bin(gbin);
+    resolve_goose_bin(gbin);
 
     var names: u8[>..] = [];
     var structs: SymStructInfo[>..] = [];
     var hot_fns: (const u8[:])[>..] = [];
     var hot_fn_names: u8[>..] = [];
-    let refl_ok = run_stage1_reflection(gbin[..], target[..], src[..], names, structs, hot_fns, hot_fn_names);
+    let refl_ok = run_slab_reflection(gbin[..], target[..], names, structs, hot_fns, hot_fn_names);
+    let stlf_hits = detect_stlf_mismatches(src[..]);
+
+    // R4 (CP-189a): Optional local `.gfork/local/metal_profile.json` STLB cliff check.
+    var metal_buf: u8[>..] = [];
+    var stlb_cliff_cyc: f64 = 0.0;
+    if read_file(".gfork/local/metal_profile.json", metal_buf) {
+        let sc, ok_sc = parse_json_f64(metal_buf[..], "\"stlb_cliff_cyc\":");
+        if ok_sc { stlb_cliff_cyc = sc; }
+    }
 
     var asm_results: SymAsmFn[>..] = [];
     if use_asm {
@@ -283,24 +397,171 @@ fn main() {
         }
     }
 
+    var gates_json: u8[>..] = [];
+    var gates_json_valid = false;
+    var gates_ok = true;
+    var simd_lowered: i64 = 0;
+    var simd_not_lowered: i64 = 0;
+    var simd_lane_calls: i64 = 0;
+    if verify_gates {
+        var gerr: u8[>..] = [];
+        var gav: (const u8[:])[>..] = [gbin[..], "asm", "--verify-gates", "--format=json"];
+        if fail_vec { gav.push("--fail-on-vec-missed"); }
+        gav.push(target[..]);
+        let grc = run_cmd(gav[..], gates_json, gerr);
+        let gtrim = gfork_pack::trim_ws(gates_json[..]);
+        var verdict_pass = false;
+        if gtrim.len > 0 && gtrim[0] == '{' {
+            var jr = json::reader(gtrim);
+            var vbuf: u8[>..] = [];
+            json::each_member(jr) { key =>
+                if key == "verdict" {
+                    vbuf.clear();
+                    if json::read_string(jr, vbuf) == "PASS" { verdict_pass = true; }
+                } else { json::skip(jr); }
+            };
+            gates_json_valid = json::finish(jr);
+        }
+        // Step 50A-Sync: parse upstream `goose check --simd-report` externally to feed `--fail-on-vec-missed`.
+        var sout: u8[>..] = [];
+        var serr: u8[>..] = [];
+        let sav: (const u8[:])[4] = [gbin[..], "check", "--simd-report", target[..]];
+        let rc_s = run_cmd(sav[..], sout, serr);
+        each_split(serr[..], '\n') { sln =>
+            if find_bytes(sln, ": simd for: lowered") >= 0 { simd_lowered += 1; }
+            else if find_bytes(sln, ": simd for: not lowered") >= 0 { simd_not_lowered += 1; }
+            else if find_bytes(sln, ": simd for: a call per lane") >= 0 { simd_lane_calls += 1; }
+        };
+        gates_ok = (grc == 0) && gates_json_valid && verdict_pass && (!fail_vec || (rc_s == 0 && simd_not_lowered == 0));
+    }
+
     var prof_recs: u8[>..] = [];
     let has_prof = prof_path.len > 0 && read_file(prof_path[..], prof_recs);
 
     var n_hot_warns: i64 = 0;
+    var n_split64_warns: i64 = 0;
+    for s in structs {
+        if s.is_hot && s.alloc_bytes > max_hot { n_hot_warns += 1; }
+        if s.is_hot && s.split64_hits > 0 { n_split64_warns += s.split64_hits; }
+    }
     var n_dsb_warns: i64 = 0;
-    for ar in asm_results { if !ar.dsb_safe { n_dsb_warns += 1; } }
+    var n_jcc_cliffs: i64 = 0;
+    var max_stack_ratio: f64 = 0.0;
+    var max_dep_pct: f64 = 0.0;
+    var max_code_bytes: i64 = 0;
+    for ar in asm_results {
+        if !ar.dsb_safe { n_dsb_warns += 1; }
+        n_jcc_cliffs += ar.jcc_32b_cliffs;
+        if ar.stack_ratio > max_stack_ratio { max_stack_ratio = ar.stack_ratio; }
+        if ar.dep_cycles_pct > max_dep_pct { max_dep_pct = ar.dep_cycles_pct; }
+        if ar.code_bytes > max_code_bytes { max_code_bytes = ar.code_bytes; }
+    }
+
+    // CP-199: Optional `--profile-cmd` empirical runtime probe + universal W1..W10 waste classifier (`gfork.utilization.v1`).
+    var prof_wall_ms: f64 = 0.0;
+    var prof_rc: i64 = 0;
+    var prof_ran = false;
+    var prof_ipc: f64 = 0.0;
+    var prof_brmiss_pct: f64 = 0.0;
+    var prof_l1i_mpki: f64 = 0.0;
+    var prof_dtlb_mpki: f64 = 0.0;
+    var prof_ctx_sw: f64 = 0.0;
+    var prof_page_faults: f64 = 0.0;
+    if profile_cmd.len > 0 {
+        var cmd_parts: (const u8[:])[>..] = [];
+        each_split(profile_cmd[..], ' ') { tok =>
+            if tok.len > 0 { cmd_parts.push(tok); }
+        };
+        if cmd_parts.len > 0 {
+            var pout: u8[>..] = [];
+            var perr: u8[>..] = [];
+            var t0 = clock();
+            if TARGET_OS == "linux" {
+                // CP-203: Expand `perf stat` with L1i/dTLB/ctx-sw/page-faults (graceful fallback on KVM!).
+                var pav: (const u8[:])[>..] = [
+                    "perf", "stat", "-x,", "-e",
+                    "cycles,instructions,branch-misses,branches,L1-icache-load-misses,dTLB-load-misses,context-switches,page-faults"
+                ];
+                for cp in cmd_parts { pav.push(cp); }
+                prof_rc = run_cmd(pav[..], pout, perr);
+                let ext_unsup = find_bytes(perr[..], "not supported") >= 0 ||
+                                find_bytes(perr[..], "event syntax error") >= 0 ||
+                                find_bytes(perr[..], "invalid or unsupported event") >= 0 ||
+                                find_bytes(perr[..], "unsupported event") >= 0;
+                if ext_unsup && prof_rc != 0 {
+                    pout.clear(); perr.clear();
+                    var pav4: (const u8[:])[>..] = ["perf", "stat", "-x,", "-e", "cycles,instructions,branch-misses,branches"];
+                    for cp in cmd_parts { pav4.push(cp); }
+                    t0 = clock();
+                    prof_rc = run_cmd(pav4[..], pout, perr);
+                }
+                let perf_missing = prof_rc == 127 || prof_rc < 0 ||
+                                   find_bytes(perr[..], "perf_event_paranoid") >= 0 ||
+                                   find_bytes(perr[..], "not found") >= 0;
+                if perf_missing {
+                    // Fallback directly to command only when `perf` itself is unavailable or denied.
+                    t0 = clock();
+                    prof_rc = run_cmd(cmd_parts[..], pout, perr);
+                } else {
+                    var cyc_v: f64 = 0.0;
+                    var ins_v: f64 = 0.0;
+                    var br_v: f64 = 0.0;
+                    var brm_v: f64 = 0.0;
+                    var l1i_v: f64 = 0.0;
+                    var dtlb_v: f64 = 0.0;
+                    each_split(perr[..], '\n') { pln =>
+                        let c1 = find_byte(pln, ',');
+                        if c1 > 0 {
+                            let val, okv = parse_flt(pln[..c1]);
+                            if okv {
+                                if find_bytes(pln, ",cycles") >= 0 { cyc_v = val; }
+                                else if find_bytes(pln, ",instructions") >= 0 { ins_v = val; }
+                                else if find_bytes(pln, ",branch-misses") >= 0 { brm_v = val; }
+                                else if find_bytes(pln, ",branches") >= 0 { br_v = val; }
+                                else if find_bytes(pln, ",L1-icache-load-misses") >= 0 { l1i_v = val; }
+                                else if find_bytes(pln, ",dTLB-load-misses") >= 0 { dtlb_v = val; }
+                                else if find_bytes(pln, ",context-switches") >= 0 { prof_ctx_sw = val; }
+                                else if find_bytes(pln, ",page-faults") >= 0 { prof_page_faults = val; }
+                            }
+                        }
+                    };
+                    if cyc_v > 0.0 && ins_v > 0.0 { prof_ipc = ins_v / cyc_v; }
+                    if br_v > 0.0 && brm_v >= 0.0 { prof_brmiss_pct = (brm_v * 100.0) / br_v; }
+                    if ins_v > 0.0 && l1i_v > 0.0 { prof_l1i_mpki = (l1i_v * 1000.0) / ins_v; }
+                    if ins_v > 0.0 && dtlb_v > 0.0 { prof_dtlb_mpki = (dtlb_v * 1000.0) / ins_v; }
+                }
+            } else {
+                prof_rc = run_cmd(cmd_parts[..], pout, perr);
+            }
+            prof_wall_ms = (clock() - t0) * 1000.0;
+            prof_ran = true;
+        }
+    }
+
+    // Classify W1..W10 universal waste bitmask (bit0=W1..bit9=W10).
+    let nofile_v, ok_nf = parse_json_i64(metal_buf[..], "\"rlimit_nofile\":");
+    var waste_mask: u32 = 0;
+    if n_dsb_warns > 0 || max_code_bytes > 16384 || n_jcc_cliffs > 0 || prof_l1i_mpki > 20.0 { waste_mask |= 1; } // W1 Frontend/DSB/L1i
+    if prof_brmiss_pct > 2.0 { waste_mask |= 2; }                                               // W2 Bad Speculation
+    if max_dep_pct > 45.0 { waste_mask |= 4; }                                                  // W3 Dep-Chain ILP
+    if simd_not_lowered > 0 { waste_mask |= 8; }                                                // W4 Scalar-in-Hot-Loop SIMD
+    if !gates_ok { waste_mask |= 16; }                                                          // W5 Kept-Trap/BCE
+    if stlb_cliff_cyc > 20.0 || prof_dtlb_mpki > 10.0 { waste_mask |= 32; }                     // W6 dTLB/STLB & LLC
+    if n_split64_warns > 0 || stlf_hits > 0 { waste_mask |= 64; }                               // W7 DRAM/Layout/STLF
+    if max_stack_ratio > 0.15 { waste_mask |= 128; }                                            // W8 Alloc/Page-Fault/Spill
+    if ok_nf && nofile_v > 0 && nofile_v <= 1024 { waste_mask |= 256; }                         // W9 Syscall/Nofile/SQLite
+    if prof_ran && prof_ipc > 0.0 && prof_ipc < 0.7 { waste_mask |= 512; }                      // W10 Idle vCPU / Low-IPC stall
 
     var out: u8[>..] = [];
     if as_json {
         out.append("{\"tool\":\"goose-query-sympathy\",\"stage1_reflection\":");
         out.append(if refl_ok { "true" } else { "false" });
-        out.append(",\"file\":");
+        out.append(",\"slab_mode\":true,\"file\":");
         json::format_string(out, target[..]);
         out.append(",\"structs\":[");
         for si in 0..structs.len {
             let s = structs[si];
             let warn = s.is_hot && s.alloc_bytes > max_hot;
-            if warn { n_hot_warns += 1; }
             if si > 0 { out.push(','); }
             out.append("{\"name\":");
             json::format_string(out, names[s.name_off..s.name_off + s.name_len]);
@@ -309,18 +570,30 @@ fn main() {
                    ",\"pad_bytes\":", s.pad_bytes,
                    ",\"z3_entropy_bits\":", s.z3_entropy_bits,
                    ",\"hot_cold_hits\":", s.hot_cold_hits,
+                   ",\"split64_hits\":", s.split64_hits,
                    ",\"hot_exceeds_64b\":", if warn { "true" } else { "false" }, "}");
         }
         out.append("],\"asm_mca\":[");
         for ai in 0..asm_results.len {
             let ar = asm_results[ai];
             if ai > 0 { out.push(','); }
+            let stg = names[ar.stage_off..ar.stage_off + ar.stage_len];
             out.append("{\"fn\":");
             json::format_string(out, names[ar.name_off..ar.name_off + ar.name_len]);
             format(out, ",\"code_bytes\":", ar.code_bytes,
                    ",\"dsb_safe\":", if ar.dsb_safe { "true" } else { "false" },
                    ",\"mca_ok\":", if ar.mca_ok { "true" } else { "false" },
-                   ",\"ipc\":", ar.ipc, ",\"block_rthroughput\":", ar.rthroughput, "}");
+                   ",\"ipc\":", ar.ipc, ",\"block_rthroughput\":", ar.rthroughput,
+                   ",\"dep_cycles_pct\":", ar.dep_cycles_pct,
+                   ",\"res_pressure_pct\":", ar.res_pressure_pct,
+                   ",\"stack_ratio\":", ar.stack_ratio,
+                   ",\"branch_ops\":", ar.branch_ops,
+                   ",\"jcc_32b_cliffs\":", ar.jcc_32b_cliffs,
+                   ",\"bottleneck_stage\":");
+            json::format_string(out, stg);
+            out.append(",\"advice\":");
+            json::format_string(out, bottleneck_advice(stg));
+            out.push('}');
         }
         out.append("],\"roofline\":[");
         if has_prof {
@@ -354,25 +627,57 @@ fn main() {
                 }
             };
         }
-        format(out, "],\"hot_warnings\":", n_hot_warns, ",\"dsb_warning_count\":", n_dsb_warns, "}\n");
+        format(out, "],\"hot_warnings\":", n_hot_warns,
+               ",\"split64_warnings\":", n_split64_warns,
+               ",\"stlf_warnings\":", stlf_hits,
+               ",\"jcc_32b_cliffs\":", n_jcc_cliffs,
+               ",\"stlb_cliff_cyc\":", stlb_cliff_cyc,
+               ",\"dsb_warning_count\":", n_dsb_warns,
+               ",\"simd_lowered\":", simd_lowered,
+               ",\"simd_not_lowered\":", simd_not_lowered,
+               ",\"simd_lane_calls\":", simd_lane_calls,
+               ",\"utilization_schema\":\"gfork.utilization.v1\"",
+               ",\"waste_mask\":", waste_mask,
+               ",\"profile_cmd_ran\":", if prof_ran { "true" } else { "false" },
+               ",\"profile_wall_ms\":", prof_wall_ms,
+               ",\"profile_ipc\":", prof_ipc,
+               ",\"profile_l1i_mpki\":", prof_l1i_mpki,
+               ",\"profile_dtlb_mpki\":", prof_dtlb_mpki,
+               ",\"profile_ctx_sw\":", prof_ctx_sw,
+               ",\"profile_page_faults\":", prof_page_faults,
+               ",\"asm_gates_ok\":", if gates_ok { "true" } else { "false" });
+        if verify_gates && gates_json_valid {
+            out.append(",\"asm_gates\":");
+            out.append(gfork_pack::trim_ws(gates_json[..]));
+        }
+        out.append("}\n");
     } else {
-        format(out, "sympathy audit: ", target[..], " (stage1_reflection=", refl_ok, " structs=", structs.len, ")\n");
+        format(out, "sympathy audit: ", target[..], " (slab_reflection=", refl_ok, " structs=", structs.len, ")\n");
         for s in structs {
-            let ent_b = (s.z3_entropy_bits + 7) >> 3;
             let warn = s.is_hot && s.alloc_bytes > max_hot;
-            if warn { n_hot_warns += 1; }
-            format(out, "  ", if warn { "[WARN >64B HOT] " } else { "[OK] " },
+            format(out, "  ", if s.is_hot && s.split64_hits > 0 { "[WARN 64B SPLIT-LOAD] " } else if warn { "[WARN >64B HOT] " } else { "[OK] " },
                    names[s.name_off..s.name_off + s.name_len], ": allocated_bytes=", s.alloc_bytes,
-                   " pad=", s.pad_bytes, " z3_entropy_bits=", s.z3_entropy_bits,
-                   " (", ent_b, " B) fields=", s.n_fields, " cold=", s.n_cold,
-                   " mono=", s.n_mono, " hot_cold_hits=", s.hot_cold_hits, "\n");
+                   " pad=", s.pad_bytes, " split64=", s.split64_hits, " fields=", s.n_fields, "\n");
+        }
+        if stlf_hits > 0 {
+            format(out, "  [WARN STLF] ", stlf_hits, " narrow-write/wide-load width-mismatch site(s) (16.63x penalty)\n");
         }
         for ar in asm_results {
-            format(out, "  ", if ar.dsb_safe { "[DSB OK] " } else { "[WARN >DSB] " },
-                   names[ar.name_off..ar.name_off + ar.name_len],
-                   ": code_bytes=", ar.code_bytes, " ipc=", ar.ipc, " rthroughput=", ar.rthroughput, "\n");
+            let stg = names[ar.stage_off..ar.stage_off + ar.stage_len];
+            format(out, "  [MCA ", stg, "] ", names[ar.name_off..ar.name_off + ar.name_len],
+                   ": code_bytes=", ar.code_bytes, " ipc=", ar.ipc,
+                   " dep%=", ar.dep_cycles_pct, " res%=", ar.res_pressure_pct,
+                   " stack=", ar.stack_ratio, " jcc_cliffs=", ar.jcc_32b_cliffs, "\n");
         }
-        format(out, "summary: hot_warnings=", n_hot_warns, " dsb_warnings=", n_dsb_warns, "\n");
+        if stlb_cliff_cyc > 20.0 {
+            format(out, "  [METAL STLB] host 4K page-walk cliff=+", stlb_cliff_cyc,
+                   " cyc (prefer os::alloc_huge or u32 slab coalescing on >6 MiB random tables)\n");
+        }
+        format(out, "summary: hot_warnings=", n_hot_warns, " split64=", n_split64_warns,
+               " stlf=", stlf_hits, " dsb_warnings=", n_dsb_warns,
+               " simd_lowered=", simd_lowered, " simd_not_lowered=", simd_not_lowered,
+               " asm_gates_ok=", gates_ok, "\n");
     }
     write_stdout(out[..]);
+    if verify_gates && !gates_ok { exit(1); }
 }

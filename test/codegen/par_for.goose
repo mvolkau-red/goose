@@ -7,7 +7,7 @@ struct P { x: f32, y: f32, n: i32 }
 
 fn helper(i: i64) -> i64 { if i % 3 == 0 { i * 2 } else { i + 1 } }
 
-fn saxpy(y: f32[>..]&, x: f32[>..]&, a: f32) {
+fn saxpy(y: distinct f32[>..]&, x: f32[>..]&, a: f32) {
     par for &v, i in y { v = a * x[i] + v; }
 }
 
@@ -15,11 +15,11 @@ fn saxpy_seq(y: f32[>..]&, x: f32[>..]&, a: f32) {
     for i in y.len { y[i] = a * x[i] + y[i]; }
 }
 
-fn table(out: i64[>..]&, xs: i64[>..]&) {
+fn table(out: distinct i64[>..]&, xs: i64[>..]&) {
     par for i in xs.len { out[i] = xs[i] * xs[i] + helper(i); }
 }
 
-fn stencil(dst: i64[>..]&, src: i64[>..]&) {
+fn stencil(dst: distinct i64[>..]&, src: i64[>..]&) {
     par for i in 1..src.len - 1 { dst[i] = (src[i - 1] + src[i] + src[i + 1]) / 3; }
 }
 
@@ -40,7 +40,7 @@ fn skip_odd(out: i64[>..]&) {
     }
 }
 
-fn slices(dst: i64[:], src: const i64[:]) {
+fn slices(dst: distinct i64[:], src: const i64[:]) {
     par for i in dst.len { dst[i] = src[i] + 1; }
 }
 

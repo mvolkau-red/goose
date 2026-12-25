@@ -138,7 +138,7 @@ jobs:
           echo "docs/agents.md: $lines / 110 lines"
           test "$lines" -le 110
 
-      - name: Test fork verification suites (Phases 11-45, TLA+, Z3, DR GameDay)
+      - name: Test fork verification suites (Phases 11-49, TLA+, Z3, DR GameDay)
         if: runner.os == 'Linux'
         run: |
           for s in test/step6_features.goose test/step7_features.goose test/step8_features.goose test/step9_features.goose test/step10_features.goose test/phase29a_verify.goose test/phase29b_verify.goose; do
@@ -160,9 +160,14 @@ jobs:
           ./build/tla_ci ./build/tlc
           ./build/tla_examples_verify ./build/tlc
           export GOOSE_BIN="$PWD/build/goose"
-          for v in test/dr_gameday_sim.goose test/phase38c_verify.goose test/track40b_structural_verify.goose test/phase42a_tla_verify.goose test/phase42b_dx_verify.goose test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose test/phase43a_verify.goose test/phase43b_verify.goose test/phase43c_verify.goose test/phase43d_verify.goose test/phase43e_verify.goose test/phase44a_verify.goose test/phase44b_verify.goose test/phase44c_verify.goose test/phase44d_verify.goose test/phase45a_verify.goose test/phase45b_verify.goose examples/verified_claim_sm.goose examples/demo1_vsr_fintech_ledger.goose examples/demo2_s3_parquet_search_scatter.goose examples/demo3_calm_3region_hybrid.goose examples/demo4_hetero_cpu_gpu_job_farm.goose; do
+          for v in test/dr_gameday_sim.goose test/phase38c_verify.goose test/track40b_structural_verify.goose test/phase42a_tla_verify.goose test/phase42b_dx_verify.goose test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose test/phase43a_verify.goose test/phase43b_verify.goose test/phase43c_verify.goose test/phase43d_verify.goose test/phase43e_verify.goose test/phase44a_verify.goose test/phase44b_verify.goose test/phase44c_verify.goose test/phase44d_verify.goose test/phase45a_verify.goose test/phase45b_verify.goose test/step46_0_verify.goose test/phase46a_verify.goose test/phase46b_verify.goose test/phase47a_verify.goose test/phase47b1_verify.goose test/phase47b2_verify.goose test/phase47c_verify.goose test/phase47d_verify.goose test/phase48a_verify.goose test/phase48b_verify.goose test/phase48c0_verify.goose test/phase48c_verify.goose test/superopt_core_verify.goose test/tla_vopr_fuzz.goose examples/verified_claim_sm.goose examples/demo1_vsr_fintech_ledger.goose examples/demo2_s3_parquet_search_scatter.goose examples/demo3_calm_3region_hybrid.goose examples/demo4_hetero_cpu_gpu_job_farm.goose; do
             build/goose run "$v"
           done
+          for p49 in test/phase49a_verify.goose test/phase49b_verify.goose test/phase49c_verify.goose; do
+            build/goose build --release "$p49" -o build/p49_bin && ./build/p49_bin
+          done
+          build/goose run tools/verify_claims.goose -- --self-test
+          build/goose run tools/tune.goose -- --self-test
           build/goose check examples/live_auction.goose --unslop --fail-on-proven
           build/goose check bench/fourneau/conduit_dx.goose --unslop --fail-on-proven
 

@@ -86,13 +86,14 @@ if step_name == "cli-tools" {
                                 else if use_v3 { "release-x86-64-v3-lto-thin" }
                                 else { "release-lto-thin" };
     let cli_manifest: const u8[:]      = ".work/goose_cli_tools.manifest";
-    let names:        (const u8[:])[5] = ["ggrep", "gfd", "gdu", "gjq", "gawk"];
-    let srcs: (const u8[:])[5] = [
+    let names:        (const u8[:])[6] = ["ggrep", "gfd", "gdu", "gjq", "gawk", "gmem"];
+    let srcs: (const u8[:])[6] = [
         "tools/cli/ggrep.goose",
         "tools/cli/gfd.goose",
         "tools/cli/gdu.goose",
         "tools/cli/gjq.goose",
         "tools/cli/gawk.goose",
+        "tools/cli/gmem.goose",
     ];
     let shared_deps: (const u8[:])[12] = [
         "stdlib/os.goose",
@@ -114,7 +115,7 @@ if step_name == "cli-tools" {
     var outs:     u8[>..]  = [];
     var out_offs: i64[>..] = [];
     var out_lens: i64[>..] = [];
-    for ti in 0..5 {
+    for ti in 0..6 {
         let oo = outs.len;
         outs.append(bin_out_dir[..]);
         outs.push('/');
@@ -146,7 +147,7 @@ if step_name == "cli-tools" {
             continue;
         }
         var ti: i64 = 0;
-        for k in 0..5 { if tgts[k] == t { ti = k; break; } }
+        for k in 0..tgts.len { if tgts[k] == t { ti = k; break; } }
         let gb_s:  const u8[:] = goose_bin[..];
         let out_s: const u8[:] = outs[out_offs[ti]..out_offs[ti] + out_lens[ti]];
         print("building ${names[ti]} -> ${out_s} (${mode_tag})...");

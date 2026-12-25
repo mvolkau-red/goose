@@ -10,18 +10,6 @@
 //   [5/5] Clean `MAX_EVAL_DEPTH` termination on deliberately non-terminating recursion (no stack overflow crash!).
 import std, os, fs, proc, sim, cas;
 
-fn resolve_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-    } else {
-        if file_exists("/home/dadhi/goose_wsl_mod/goose") { out.append("/home/dadhi/goose_wsl_mod/goose"); return; }
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-    }
-    out.append("goose");
-}
-
 fn norm_slashes(s: const u8[:], out: u8[>..]&) {
     out.clear();
     for b in s { out.push(if b == '\\' { '/' } else { b }); }
@@ -427,6 +415,112 @@ Inv == x >= 0
     let r_inf = proc::run(av_inf[..]);
     assert(r_inf.code != 0 && r_inf.code <= 125
            && (find(r_inf.out[..], "recursion depth exceeded") >= 0 || find(r_inf.err[..], "recursion depth exceeded") >= 0));
-    print("[5/5] MAX_EVAL_DEPTH clean error on infinite recursion (no stack overflow): PASS\n");
-    print("TLA_VOPR_FUZZ: ALL 5/5 CHECKS PASSED!\n");
+    print("[5/7] MAX_EVAL_DEPTH clean error on infinite recursion (no stack overflow): PASS\n");
+
+    // =========================================================================
+    // [6/7] Stage 50A-1: 10-Law Metamorphic + 7-Way Differential (`-w 4`/`--por`/`--prove`)
+    // =========================================================================
+    // Base spec + 10 semantics-preserving metamorphic transforms must ALL produce identical distinct state count!
+    let base_m = "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == x < 2 /\\ x' = x + 1 /\\ y' = y\nB == y < 2 /\\ y' = y + 1 /\\ x' = x\nNext == A \\/ B\nInv == (x <= 2) /\\ (y <= 2)\n====\n";
+    let meta_laws: (const u8[:])[10] = [
+        // L1: Nested block comment injection
+        "---- MODULE Meta10 ----\n(* c1 (* c2 *) *) EXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == x < 2 /\\ x' = x + 1 /\\ y' = y\nB == y < 2 /\\ y' = y + 1 /\\ x' = x\nNext == A \\/ B\nInv == (x <= 2) /\\ (y <= 2)\n====\n",
+        // L2: Header prose before ---- MODULE
+        "Header prose ignored before module!\n---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == x < 2 /\\ x' = x + 1 /\\ y' = y\nB == y < 2 /\\ y' = y + 1 /\\ x' = x\nNext == A \\/ B\nInv == (x <= 2) /\\ (y <= 2)\n====\n",
+        // L3: /\ commutativity
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == y = 0 /\\ x = 0\nA == x < 2 /\\ y' = y /\\ x' = x + 1\nB == y < 2 /\\ x' = x /\\ y' = y + 1\nNext == A \\/ B\nInv == (y <= 2) /\\ (x <= 2)\n====\n",
+        // L4: \/ commutativity
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == x < 2 /\\ x' = x + 1 /\\ y' = y\nB == y < 2 /\\ y' = y + 1 /\\ x' = x\nNext == B \\/ A\nInv == (x <= 2) /\\ (y <= 2)\n====\n",
+        // L5: Arithmetic identity (+0, *1, precedence 10 - 7 % 3 = 9 -> 9 - 8 = 1)
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = (0 * 1) /\\ y = 0\nA == x < 2 /\\ x' = x + (10 - 7 % 3 - 8) /\\ y' = y + 0\nB == y < 2 /\\ y' = y + 1 /\\ x' = x\nNext == A \\/ B\nInv == (x <= 2) /\\ (y <= 2)\n====\n",
+        // L6: Double negation ~~P <=> P
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == ~~(x < 2) /\\ x' = x + 1 /\\ y' = y\nB == y < 2 /\\ y' = y + 1 /\\ x' = x\nNext == A \\/ B\nInv == ~~((x <= 2) /\\ (y <= 2))\n====\n",
+        // L7: Implication tautology rewriting (P => Q <=> ~P \/ Q)
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == x < 2 /\\ x' = x + 1 /\\ y' = y\nB == y < 2 /\\ y' = y + 1 /\\ x' = x\nNext == A \\/ B\nInv == ((x >= 0) => (x <= 2)) /\\ (~(y >= 0) \\/ (y <= 2))\n====\n",
+        // L8: UNCHANGED v <=> v' = v
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == x < 2 /\\ x' = x + 1 /\\ UNCHANGED y\nB == y < 2 /\\ y' = y + 1 /\\ UNCHANGED x\nNext == A \\/ B\nInv == (x <= 2) /\\ (y <= 2)\n====\n",
+        // L9: LET-binding extraction
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == LET nx == x + 1 IN x < 2 /\\ x' = nx /\\ y' = y\nB == LET ny == y + 1 IN y < 2 /\\ y' = ny /\\ x' = x\nNext == A \\/ B\nInv == (x <= 2) /\\ (y <= 2)\n====\n",
+        // L10: IF-THEN-ELSE guard lifting
+        "---- MODULE Meta10 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == IF x < 2 THEN x' = x + 1 /\\ y' = y ELSE FALSE\nB == IF y < 2 THEN y' = y + 1 /\\ x' = x ELSE FALSE\nNext == A \\/ B\nInv == (x <= 2) /\\ (y <= 2)\n====\n",
+    ];
+    let tlc_c: const u8[:] = tlc_bin[..];
+    let t2g_c: const u8[:] = t2g_bin[..];
+    let m_spec = str(work_norm[..], "/Meta10.tla");
+    let m_cfg = str(work_norm[..], "/Meta10.cfg");
+    assert(write_file(m_spec[..], base_m));
+    assert(write_file(m_cfg[..], "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"));
+    let r_base = proc::run([tlc_c, "--exact", m_spec[..], m_cfg[..]]);
+    assert(r_base.code == 0);
+    let base_st, base_ok = parse_distinct_states(r_base.out[..]);
+    assert(base_ok && base_st == 9);
+    // 7-way check: `tlc --exact`, `tlc -w 4`, `tlc --por`, `tla2goose --tier 1/2`, `tla-auto`, `tla2goose --prove`!
+    let r_w4 = proc::run([tlc_c, "--exact", "-w", "4", m_spec[..], m_cfg[..]]);
+    assert(r_w4.code == 0);
+    let st_w4, ok_w4 = parse_distinct_states(r_w4.out[..]);
+    assert(ok_w4 && st_w4 == base_st);
+    let r_por = proc::run([tlc_c, "--exact", "--por", m_spec[..], m_cfg[..]]);
+    assert(r_por.code == 0);
+    let r_prv = proc::run([t2g_c, "--prove", m_spec[..], m_cfg[..]]);
+    assert(r_prv.code == 0 && find(r_prv.out[..], "(define-fun __init") >= 0 && find(r_prv.out[..], "(define-fun __inv_0") >= 0);
+    run_4way_diff("Meta10", gbin_norm[..], tlc_bin[..], t2g_bin[..], auto_bin[..],
+                  work_norm[..], m_spec[..], m_cfg[..], "", 0, false);
+    for li in 0..10 {
+        assert(write_file(m_spec[..], meta_laws[li]));
+        let rl = proc::run([tlc_c, "--exact", m_spec[..], m_cfg[..]]);
+        assert(rl.code == 0);
+        let stl, okl = parse_distinct_states(rl.out[..]);
+        assert(okl && stl == base_st);
+    }
+    print("[6/7] 10-law metamorphic equivalence + 7-way internal differential (-w 4/--por/--prove): PASS\n");
+
+    // =========================================================================
+    // [7/7] Zero-JVM `test/corpus/fuzztla/manifest.tsv` Hardening Corpus + `--parser-selftest`
+    // =========================================================================
+    let r_ps = proc::run([tlc_c, "--parser-selftest"]);
+    assert(r_ps.code == 0 && find(r_ps.out[..], "parser-selftest: PASS") >= 0);
+    var man_raw: u8[>..] = [];
+    assert(read_file("test/corpus/fuzztla/manifest.tsv", man_raw));
+    var fz_cases: i64 = 0;
+    each_split(man_raw[..], '\n') { raw_ln =>
+        let ln = trim(raw_ln);
+        if ln.len > 0 && !starts_with(ln, "name\t") {
+            let t1 = find_byte(ln, '\t');
+            if t1 > 0 {
+                let cname = ln[..t1];
+                let rest1 = ln[t1 + 1..];
+                let t2 = find_byte(rest1, '\t');
+                if t2 > 0 {
+                    let exp_rc, ok_rc = parse_int(rest1[..t2]);
+                    let rest2 = rest1[t2 + 1..];
+                    let t3 = find_byte(rest2, '\t');
+                    let exp_st_s = if t3 > 0 { rest2[..t3] } else { rest2 };
+                    let exp_st, ok_st = parse_int(exp_st_s);
+                    assert(ok_rc && ok_st);
+                    let sp = str("test/corpus/fuzztla/", cname, ".tla");
+                    let cp = str("test/corpus/fuzztla/", cname, ".cfg");
+                    let rf = proc::run([tlc_c, "--exact", sp[..], cp[..]]);
+                    if rf.code != exp_rc {
+                        eprint("FAIL FuzzTLA [", cname, "] expected rc=", exp_rc, " got=", rf.code, "\nout=", rf.out[..], "\nerr=", rf.err[..]);
+                        assert(false);
+                    }
+                    if exp_rc == 0 && exp_st > 0 {
+                        let gst, gok = parse_distinct_states(rf.out[..]);
+                        if !gok || gst != exp_st {
+                            eprint("FAIL FuzzTLA [", cname, "] expected distinct=", exp_st, " got=", gst, "\nout=", rf.out[..]);
+                            assert(false);
+                        }
+                    }
+                    if cname == "unassigned_fail" {
+                        // Verify B5 lists ALL missing variables (`b, c`) + copy-paste `UNCHANGED <<b, c>>`!
+                        assert(find(rf.out[..], "UNCHANGED <<b, c>>") >= 0 || find(rf.err[..], "UNCHANGED <<b, c>>") >= 0);
+                    }
+                    fz_cases += 1;
+                }
+            }
+        }
+    };
+    assert(fz_cases >= 8);
+    print("[7/7] Zero-JVM FuzzTLA corpus (", fz_cases, "/8 specs) + pp_tla --parser-selftest: PASS\n");
+    print("TLA_VOPR_FUZZ: ALL 7/7 CHECKS PASSED!\n");
 }

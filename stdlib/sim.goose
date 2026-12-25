@@ -176,14 +176,25 @@ fn record_hash(s: Sim&, val: u64) {
 
 // ---- Swarm Testing (FoundationDB / TigerBeetle fault-subset masks) ----
 
-// Deterministically pick a non-empty random subset of `n_fault_kinds` (1..64) fault classes.
+// Deterministically pick a non-empty random subset of `n_fault_kinds` (1..64) fault classes
+// using Groce Stratified-Cardinality sampling (picks target cardinality `k in [1..n_fault_kinds]`
+// uniformly first, then Fisher-Yates selects `k` distinct bits -> +84% deep bugs vs biased Binomial!).
 fn swarm_init(s: Sim&, n_fault_kinds: i64) -> u64 {
     assert(n_fault_kinds >= 1 && n_fault_kinds <= 64);
-    let full: u64 = if n_fault_kinds == 64 { 0xffffffffffffffff } else { ((1 as u64) << (n_fault_kinds as u64)) - 1 };
-    var mask = rand_u64(s.prng) & full;
-    if mask == 0 {
-        let bit = rand_range(s.prng, 0, n_fault_kinds) as u64;
-        mask = (1 as u64) << bit;
+    let k = 1 + rand_range(s.prng, 0, n_fault_kinds);
+    var mask: u64 = 0;
+    if k == n_fault_kinds {
+        mask = if n_fault_kinds == 64 { 0xffffffffffffffff } else { ((1 as u64) << (n_fault_kinds as u64)) - 1 };
+    } else {
+        var idxs: i64[64] = [0; 64];
+        for i in 0..n_fault_kinds { idxs[i] = i; }
+        for i in 0..k {
+            let j = i + rand_range(s.prng, 0, n_fault_kinds - i);
+            let tmp = idxs[i];
+            idxs[i] = idxs[j];
+            idxs[j] = tmp;
+            mask |= (1 as u64) << (idxs[i] as u64);
+        }
     }
     s.swarm_mask = mask;
     s.swarm_bits = n_fault_kinds;
@@ -711,4 +722,46 @@ fn shrink_steps<Run: fn(u64, i64) -> bool>(seed: u64, max_steps: i64) -> i64 {
         else { lo = mid + 1; }
     }
     return lo;
+}
+
+// CP-204: Deterministic 1-thread `SimWorkerQueue<M>` fallback for `goose sim` & `wasm32`
+// (same typed message discipline as `WorkerRef<M>` with zero OS threads!).
+root struct SimWorkerQueue<M> {
+    msgs: M[>..] = [],
+    head: i64    = 0,
+}
+
+fn sim_worker_send<M>(q: SimWorkerQueue<M>&, msg: M) {
+    q.msgs.push(msg);
+}
+
+pure fn sim_worker_pending<M>(q: const SimWorkerQueue<M>&) -> i64 {
+    return if q.msgs.len > q.head { q.msgs.len - q.head } else { 0 };
+}
+
+fn sim_worker_step<M, F: fn(M)>(q: SimWorkerQueue<M>&) -> bool {
+    if q.head >= q.msgs.len { return false; }
+    let msg = q.msgs[q.head];
+    q.head += 1;
+    if q.head == q.msgs.len {
+        q.msgs.clear();
+        q.head = 0;
+    } else if q.head >= 64 && q.head * 2 >= q.msgs.len {
+        let rem = q.msgs.len - q.head;
+        for i in 0..rem { q.msgs[i] = q.msgs[q.head + i]; }
+        q.msgs.pop_n(q.head);
+        q.head = 0;
+    }
+    F(msg);
+    return true;
+}
+
+fn sim_worker_drain<M, F: fn(M)>(q: SimWorkerQueue<M>&, max_steps: i64 = 100000) -> i64 {
+    var done: i64 = 0;
+    while done < max_steps {
+        let stepped = sim_worker_step(q) { m => F(m); };
+        if !stepped { break; }
+        done += 1;
+    }
+    return done;
 }

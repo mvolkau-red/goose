@@ -1,4 +1,4 @@
-/* Vendored SQLite3 C bridge with per-connection prepared statement cache & WAL tuning. */
+/* Vendored SQLite3 C bridge with per-connection prepared statement cache, per-stmt i64 bind dedup & WAL tuning. */
 #include "goose.h"
 #include "sqlite3.h"
 #include <limits.h>
@@ -18,20 +18,31 @@ typedef struct { const uint8_t *data; int64_t len; } sql_bytes;
 #define SQL_REG_SLOTS  64
 
 typedef struct {
+    sqlite3_stmt *stmt;
+    uint8_t bind_mask;
+    int64_t bind_vals[8];
+} sql_stmt_wrap;
+
+typedef struct {
     uint64_t hash;
     char *sql;
     int64_t sqllen;
-    sqlite3_stmt *stmt;
+    sql_stmt_wrap wrap;
 } sql_cached_stmt;
 
 typedef struct {
     sqlite3 *db;
     sql_cached_stmt cache[SQL_STMT_CACHE];
-    sqlite3_stmt *reg[SQL_REG_SLOTS];
+    sql_stmt_wrap reg[SQL_REG_SLOTS];
     int cache_used;
     int cache_next;
     int last_hit;
 } sql_conn;
+
+static inline sqlite3_stmt *sql_raw(int64_t h) {
+    sql_stmt_wrap *w = (sql_stmt_wrap *)(uintptr_t)h;
+    return w ? w->stmt : NULL;
+}
 
 static uint64_t sql_fnv1a(const uint8_t *p, int64_t n) {
     uint64_t h = 14695981039346656037ULL;
@@ -87,11 +98,11 @@ void goose_sql_close(int64_t h) {
     sql_conn *c = (sql_conn *)(uintptr_t)h;
     if (!c) return;
     for (int i = 0; i < c->cache_used; i++) {
-        if (c->cache[i].stmt) sqlite3_finalize(c->cache[i].stmt);
+        if (c->cache[i].wrap.stmt) sqlite3_finalize(c->cache[i].wrap.stmt);
         free(c->cache[i].sql);
     }
     for (int i = 0; i < SQL_REG_SLOTS; i++) {
-        if (c->reg[i]) sqlite3_finalize(c->reg[i]);
+        if (c->reg[i].stmt) sqlite3_finalize(c->reg[i].stmt);
     }
     sqlite3_close_v2(c->db);
     free(c);
@@ -110,10 +121,8 @@ uint8_t goose_sql_exec(int64_t h, sql_bytes sql) {
 
 static int64_t sql_reuse_stmt(sql_conn *c, int idx) {
     c->last_hit = idx;
-    sqlite3_stmt *st = c->cache[idx].stmt;
-    sqlite3_reset(st);
-    sqlite3_clear_bindings(st);
-    return (int64_t)(uintptr_t)st;
+    sqlite3_reset(c->cache[idx].wrap.stmt);
+    return (int64_t)(uintptr_t)&c->cache[idx].wrap;
 }
 
 int64_t goose_sql_prepare(int64_t h, sql_bytes sql) {
@@ -121,7 +130,7 @@ int64_t goose_sql_prepare(int64_t h, sql_bytes sql) {
     if (!c || !sql.data || sql.len <= 0 || sql.len > 2147483647) return 0;
     /* MRU fast-path: skip FNV-1a hash on repeated hot query (verified by exact memcmp). */
     int lh = c->last_hit;
-    if (lh >= 0 && lh < c->cache_used && c->cache[lh].stmt &&
+    if (lh >= 0 && lh < c->cache_used && c->cache[lh].wrap.stmt &&
         c->cache[lh].sqllen == sql.len &&
         memcmp(c->cache[lh].sql, sql.data, (size_t)sql.len) == 0) {
         return sql_reuse_stmt(c, lh);
@@ -142,28 +151,44 @@ int64_t goose_sql_prepare(int64_t h, sql_bytes sql) {
     if (slot == c->last_hit && SQL_STMT_CACHE > 1) slot = (slot + 1) % SQL_STMT_CACHE;
     c->cache_next = (slot + 1) % SQL_STMT_CACHE;
     if (slot >= c->cache_used) c->cache_used = slot + 1;
-    if (c->cache[slot].stmt) sqlite3_finalize(c->cache[slot].stmt);
+    if (c->cache[slot].wrap.stmt) sqlite3_finalize(c->cache[slot].wrap.stmt);
     free(c->cache[slot].sql);
     c->cache[slot].hash = hh;
     c->cache[slot].sql = dup;
     c->cache[slot].sqllen = sql.len;
-    c->cache[slot].stmt = st;
+    c->cache[slot].wrap.stmt = st;
+    c->cache[slot].wrap.bind_mask = 0;
     c->last_hit = slot;
-    return (int64_t)(uintptr_t)st;
+    return (int64_t)(uintptr_t)&c->cache[slot].wrap;
 }
 
 uint8_t goose_sql_bind_i64(int64_t st, int64_t idx, int64_t v) {
-    return st && sqlite3_bind_int64((sqlite3_stmt *)(uintptr_t)st, (int)idx, (sqlite3_int64)v) == SQLITE_OK ? 1 : 0;
+    sql_stmt_wrap *w = (sql_stmt_wrap *)(uintptr_t)st;
+    if (!w || !w->stmt) return 0;
+    if (idx >= 1 && idx <= 8) {
+        uint8_t bit = (uint8_t)(1u << (idx - 1));
+        if ((w->bind_mask & bit) && w->bind_vals[idx - 1] == v) return 1;
+        if (sqlite3_bind_int64(w->stmt, (int)idx, (sqlite3_int64)v) != SQLITE_OK) return 0;
+        w->bind_vals[idx - 1] = v;
+        w->bind_mask |= bit;
+        return 1;
+    }
+    return sqlite3_bind_int64(w->stmt, (int)idx, (sqlite3_int64)v) == SQLITE_OK ? 1 : 0;
 }
 
 uint8_t goose_sql_bind_f64(int64_t st, int64_t idx, double v) {
-    return st && sqlite3_bind_double((sqlite3_stmt *)(uintptr_t)st, (int)idx, v) == SQLITE_OK ? 1 : 0;
+    sql_stmt_wrap *w = (sql_stmt_wrap *)(uintptr_t)st;
+    if (!w || !w->stmt) return 0;
+    if (idx >= 1 && idx <= 8) w->bind_mask &= (uint8_t)~(1u << (idx - 1));
+    return sqlite3_bind_double(w->stmt, (int)idx, v) == SQLITE_OK ? 1 : 0;
 }
 
 static uint8_t goose_sql_bind_text_impl(int64_t st, int64_t idx, sql_bytes v, sqlite3_destructor_type dtor) {
-    if (!st || v.len < 0 || v.len > 2147483647) return 0;
+    sql_stmt_wrap *w = (sql_stmt_wrap *)(uintptr_t)st;
+    if (!w || !w->stmt || v.len < 0 || v.len > 2147483647) return 0;
+    if (idx >= 1 && idx <= 8) w->bind_mask &= (uint8_t)~(1u << (idx - 1));
     const char *p = v.data ? (const char *)v.data : "";
-    return sqlite3_bind_text((sqlite3_stmt *)(uintptr_t)st, (int)idx, p, (int)v.len, dtor) == SQLITE_OK ? 1 : 0;
+    return sqlite3_bind_text(w->stmt, (int)idx, p, (int)v.len, dtor) == SQLITE_OK ? 1 : 0;
 }
 
 uint8_t goose_sql_bind_text(int64_t st, int64_t idx, sql_bytes v) {
@@ -175,9 +200,16 @@ uint8_t goose_sql_bind_text_static(int64_t st, int64_t idx, sql_bytes v) {
 }
 
 void goose_sql_stmt_reset(int64_t st) {
-    if (!st) return;
-    sqlite3_reset((sqlite3_stmt *)(uintptr_t)st);
-    sqlite3_clear_bindings((sqlite3_stmt *)(uintptr_t)st);
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw) return;
+    sqlite3_reset(raw);
+}
+
+void goose_sql_clear_bindings(int64_t st) {
+    sql_stmt_wrap *w = (sql_stmt_wrap *)(uintptr_t)st;
+    if (!w || !w->stmt) return;
+    w->bind_mask = 0;
+    sqlite3_clear_bindings(w->stmt);
 }
 
 void goose_sql_wake_fd(int64_t fd) {
@@ -192,58 +224,65 @@ void goose_sql_wake_fd(int64_t fd) {
 }
 
 int64_t goose_sql_step(int64_t st) {
-    if (!st) return -1;
-    int rc = sqlite3_step((sqlite3_stmt *)(uintptr_t)st);
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw) return -1;
+    int rc = sqlite3_step(raw);
     if (rc == SQLITE_ROW) return 1;
     if (rc == SQLITE_DONE) return 0;
     return -rc;
 }
 
 int64_t goose_sql_col_i64(int64_t st, int64_t col) {
-    if (!st) return 0;
-    return (int64_t)sqlite3_column_int64((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw) return 0;
+    return (int64_t)sqlite3_column_int64(raw, (int)col);
 }
 
 double goose_sql_col_f64(int64_t st, int64_t col) {
-    if (!st) return 0.0;
-    return sqlite3_column_double((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw) return 0.0;
+    return sqlite3_column_double(raw, (int)col);
 }
 
 void goose_sql_col_text(int64_t st, int64_t col, gs_rref out) {
-    if (!st) return;
-    const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
-    int n = sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw) return;
+    const unsigned char *p = sqlite3_column_text(raw, (int)col);
+    int n = sqlite3_column_bytes(raw, (int)col);
     if (p && n > 0) gs_bld_append(out, p, (int64_t)n);
 }
 
 /* Direct zero-intermediate-copy SQLite column text inspection & JSON emission —
    valid strictly inside scoped `sqlite::with_row` / `sqlite::each_row` callbacks. */
 int64_t goose_sql_col_text_len(int64_t st, int64_t col) {
-    if (!st || col < 0 || col > INT_MAX) return 0;
-    const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw || col < 0 || col > INT_MAX) return 0;
+    const unsigned char *p = sqlite3_column_text(raw, (int)col);
     if (!p) return 0;
-    int n = sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    int n = sqlite3_column_bytes(raw, (int)col);
     return n > 0 ? (int64_t)n : 0;
 }
 
 uint8_t goose_sql_col_text_eq(int64_t st, int64_t col, sql_bytes expected) {
-    if (!st || col < 0 || col > INT_MAX || expected.len < 0) return 0;
-    const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw || col < 0 || col > INT_MAX || expected.len < 0) return 0;
+    const unsigned char *p = sqlite3_column_text(raw, (int)col);
     if (!p) return 0;
-    int n = sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col);
+    int n = sqlite3_column_bytes(raw, (int)col);
     if ((int64_t)n != expected.len) return 0;
     if (n == 0) return 1;
     return (expected.data && memcmp(p, expected.data, (size_t)n) == 0) ? 1 : 0;
 }
 
 void goose_sql_col_text_json(int64_t st, int64_t col, gs_rref out) {
-    if (!st || col < 0 || col > INT_MAX ||
-        sqlite3_column_type((sqlite3_stmt *)(uintptr_t)st, (int)col) == SQLITE_NULL) {
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw || col < 0 || col > INT_MAX ||
+        sqlite3_column_type(raw, (int)col) == SQLITE_NULL) {
         gs_bld_append(out, "null", 4);
         return;
     }
-    const unsigned char *p = sqlite3_column_text((sqlite3_stmt *)(uintptr_t)st, (int)col);
-    int n = p ? sqlite3_column_bytes((sqlite3_stmt *)(uintptr_t)st, (int)col) : 0;
+    const unsigned char *p = sqlite3_column_text(raw, (int)col);
+    int n = p ? sqlite3_column_bytes(raw, (int)col) : 0;
     static const char hex[] = "0123456789abcdef";
     gs_bld_append(out, "\"", 1);
     int run = 0;
@@ -286,23 +325,23 @@ uint8_t goose_sql_reg_stmt(int64_t h, int64_t slot, sql_bytes sql) {
     sqlite3_stmt *st = NULL;
     int rc = sqlite3_prepare_v3(c->db, (const char *)sql.data, (int)sql.len, SQLITE_PREPARE_PERSISTENT, &st, NULL);
     if (rc != SQLITE_OK || !st) return 0;
-    if (c->reg[slot]) sqlite3_finalize(c->reg[slot]);
-    c->reg[slot] = st;
+    if (c->reg[slot].stmt) sqlite3_finalize(c->reg[slot].stmt);
+    c->reg[slot].stmt = st;
+    c->reg[slot].bind_mask = 0;
     return 1;
 }
 
 int64_t goose_sql_get_stmt(int64_t h, int64_t slot) {
     sql_conn *c = (sql_conn *)(uintptr_t)h;
-    if (!c || slot < 0 || slot >= SQL_REG_SLOTS || !c->reg[slot]) return 0;
-    sqlite3_stmt *st = c->reg[slot];
-    sqlite3_reset(st);
-    sqlite3_clear_bindings(st);
-    return (int64_t)(uintptr_t)st;
+    if (!c || slot < 0 || slot >= SQL_REG_SLOTS || !c->reg[slot].stmt) return 0;
+    sqlite3_reset(c->reg[slot].stmt);
+    return (int64_t)(uintptr_t)&c->reg[slot];
 }
 
 uint8_t goose_sql_col_is_null(int64_t st, int64_t col) {
-    if (!st) return 1;
-    return sqlite3_column_type((sqlite3_stmt *)(uintptr_t)st, (int)col) == SQLITE_NULL ? 1 : 0;
+    sqlite3_stmt *raw = sql_raw(st);
+    if (!raw) return 1;
+    return sqlite3_column_type(raw, (int)col) == SQLITE_NULL ? 1 : 0;
 }
 
 void goose_sql_errmsg(int64_t h, gs_rref out) {

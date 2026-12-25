@@ -115,7 +115,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Build TLA+ tools
+      - name: Build TLA+ and Agent CLI tools
         shell: bash
         run: |
           EXT="${{ runner.os == 'Windows' && '.exe' || '' }}"
@@ -123,6 +123,12 @@ jobs:
           "$GBIN" build -O2 tools/tla/tlc.goose -o "build/tlc$EXT"
           "$GBIN" build -O2 tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
           "$GBIN" build -O2 tools/tla/auto.goose -o "build/tla-auto$EXT"
+          "$GBIN" build -O2 packages/gfork_tla/cli.goose -o "build/gfork_tla$EXT"
+          for tool in ggrep gfd gdu gjq gawk gmem; do
+            if [ -f "tools/cli/$tool.goose" ]; then
+              "$GBIN" build --release "tools/cli/$tool.goose" -o "build/$tool$EXT"
+            fi
+          done
 
       - name: Package
         run: python scripts/package_release.py --build build --config Release --out dist/${{ env.RELEASE_NAME }} --require-z3 --verify-sums

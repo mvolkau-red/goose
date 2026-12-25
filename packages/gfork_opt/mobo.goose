@@ -342,6 +342,16 @@ struct ProxyGate {
     hi_vals:   f64[32] = [0.0; 32],
 }
 
+fn proxy_gate_reset(pg: ProxyGate&) {
+    pg.n_pairs = 0;
+    pg.disabled = false;
+    pg.last_rho = 1.0;
+    for k in 0..32 {
+        pg.lo_vals[k] = 0.0;
+        pg.hi_vals[k] = 0.0;
+    }
+}
+
 fn proxy_gate_record(pg: ProxyGate&, f_lo: f64, f_hi: f64) -> bool {
     let slot = pg.n_pairs % 32;
     pg.lo_vals[slot] = f_lo;
@@ -459,6 +469,103 @@ fn cma_ask(es: SepCmaEs&, xs_out: f64[:], zs_out: f64[:]) {
     }
 }
 
+// CP-190a `I4`: 0-extra-eval antithetic flatness penalty for `SepCmaEs`.
+// Every antithetic pair `(2k, 2k+1)` already evaluates `m + sigma*D*z` and `m - sigma*D*z`!
+// Penalizing `|y_{2k} - y_{2k+1}|` (jagged cliff asymmetry) escapes sharp reward-hack traps at 0 extra evals!
+fn cma_tell_antithetic_flat(es: SepCmaEs&, xs: const f64[:], zs: const f64[:],
+                            ys: const f64[:], flat_beta: f64 = 0.35) {
+    let lam = es.pop;
+    if lam < 2 || ys.len < lam { return; }
+    let half = lam / 2;
+    var y_adj: f64[>..] = [];
+    y_adj.resize(lam, 0.0);
+    let beta = if is_finite(flat_beta) { clamp(flat_beta, 0.0, 2.0) } else { 0.35 };
+    for k in 0..half {
+        let i0 = 2 * k;
+        let i1 = 2 * k + 1;
+        let y0 = ys[i0];
+        let y1 = ys[i1];
+        if is_finite(y0) && is_finite(y1) {
+            let asym = abs(y0 - y1);
+            let mean_y = 0.5 * (y0 + y1);
+            y_adj[i0] = 0.5 * y0 + 0.5 * mean_y + beta * asym;
+            y_adj[i1] = 0.5 * y1 + 0.5 * mean_y + beta * asym;
+        } else {
+            // Never let a non-finite partner corrupt a valid finite evaluation!
+            y_adj[i0] = y0;
+            y_adj[i1] = y1;
+        }
+    }
+    cma_tell(es, xs, zs, y_adj[..]);
+}
+
+// CP-190a `I4`: Capped `Exp3Hedge` Distributionally Robust Optimization (`p_max = 0.55`).
+// Reweights `K <= 16` evaluation slices adversarially while capping max slice weight at `p_max`
+// (prevents noisy-slice collapse while forcing escape from single-slice reward hacks!).
+struct DroHedge {
+    k:      i64     = 1,
+    eta:    f64     = 0.35,
+    p_max:  f64     = 0.55,
+    weights: f64[16] = [1.0; 16],
+}
+
+pure fn dro_hedge_init(k: i64, p_max: f64 = 0.55, eta: f64 = 0.35) -> DroHedge {
+    let kk = clamp(k, 1, 16);
+    let e_safe = if is_finite(eta) { clamp(eta, 0.01, 2.0) } else { 0.35 };
+    let p_safe = if is_finite(p_max) { clamp(p_max, 1.0 / kk, 1.0) } else { max(0.55, 1.0 / kk) };
+    var d = DroHedge { k: kk, eta: e_safe, p_max: p_safe };
+    let u = 1.0 / kk;
+    for i in 0..kk { d.weights[i] = u; }
+    return d;
+}
+
+// Projects simplex weights so `sum(w) == 1.0` and `0 <= w[i] <= p_max` (capped DRO simplex, converges in <= kk steps!).
+fn dro_project_capped(d: DroHedge&) {
+    let kk = d.k;
+    var s: f64 = 0.0;
+    for i in 0..kk {
+        if !is_finite(d.weights[i]) || d.weights[i] < 1e-12 { d.weights[i] = 1e-12; }
+        s += d.weights[i];
+    }
+    for i in 0..kk { d.weights[i] /= s; }
+    for _ in 0..kk {
+        var excess: f64 = 0.0;
+        var free_sum: f64 = 0.0;
+        for i in 0..kk {
+            if d.weights[i] > d.p_max {
+                excess += d.weights[i] - d.p_max;
+                d.weights[i] = d.p_max;
+            } else if d.weights[i] < d.p_max - 1e-12 {
+                free_sum += d.weights[i];
+            }
+        }
+        if excess <= 1e-12 || free_sum <= 1e-12 { break; }
+        for i in 0..kk {
+            if d.weights[i] < d.p_max - 1e-12 {
+                d.weights[i] += excess * (d.weights[i] / free_sum);
+            }
+        }
+    }
+}
+
+// Updates slice weights toward higher-loss slices (capped at `p_max`) and returns DRO weighted loss.
+fn dro_hedge_step(d: DroHedge&, slice_losses: const f64[:]) -> f64 {
+    let kk = min(d.k, slice_losses.len);
+    var score: f64 = 0.0;
+    var max_l: f64 = 1e-9;
+    for i in 0..kk {
+        let lv = if is_finite(slice_losses[i]) { slice_losses[i] } else { 1.0 };
+        score += d.weights[i] * lv;
+        if abs(lv) > max_l { max_l = abs(lv); }
+    }
+    for i in 0..kk {
+        let lv = if is_finite(slice_losses[i]) { slice_losses[i] } else { 1.0 };
+        d.weights[i] *= exp(clamp(d.eta * (lv / max_l), -5.0, 5.0));
+    }
+    dro_project_capped(d);
+    return score;
+}
+
 // Update Sep-CMA-ES state using centered log-rank shaping weights (minimization).
 fn cma_tell(es: SepCmaEs&, xs: const f64[:], zs: const f64[:], ys: const f64[:]) {
     let lam = es.pop;
@@ -529,4 +636,106 @@ fn cma_tell(es: SepCmaEs&, xs: const f64[:], zs: const f64[:], ys: const f64[:])
     }
     es.sigma = clamp(es.sigma * exp((cs / ds) * (sqrt(ps_norm2) / chi_n - 1.0)), 1e-4, 0.8);
     es.gen += 1;
+}
+
+// ============================================================================
+// Stage 48C (`CP-163`): Reusable `ProxyGate`-Calibrated Asymmetric MF-MOBO &
+// Perceptual-Priority `qLogNParEGO` Knee Selector (validated on PR #2 `+501.7%` 2D HV!)
+// ============================================================================
+struct MfMoboState {
+    pg:           ProxyGate = ProxyGate {},
+    w_primary:    f64       = 0.72,  // asymmetric priority on primary/perceptual objective
+    w_secondary:  f64       = 0.28,  // secondary latency/size objective
+    rho_aug:      f64       = 0.05,
+    lo_evals:     i64       = 0,
+    hi_evals:     i64       = 0,
+    hi_fallback:  bool      = false, // flipped true automatically if `ProxyGate` detects rank inversion!
+    best_scalar:  f64       = 1e30,
+    best_idx:     i64       = -1,
+}
+
+pure fn mf_mobo_init(w_primary: f64 = 0.72, min_rho: f64 = 0.6, min_pairs: i64 = 6) -> MfMoboState {
+    let wp = if is_finite(w_primary) { clamp(w_primary, 0.05, 0.95) } else { 0.72 };
+    let mr = if is_finite(min_rho) { clamp(min_rho, 0.0, 0.99) } else { 0.6 };
+    let mp = clamp(min_pairs, 2, 32);
+    return MfMoboState {
+        pg: ProxyGate { min_rho: mr, min_pairs: mp },
+        w_primary: wp,
+        w_secondary: 1.0 - wp,
+        rho_aug: 0.05,
+    };
+}
+
+// Record a `(lo_fidelity, hi_fidelity)` calibration pair and update the `ProxyGate` circuit breaker.
+// Returns `true` iff low-fidelity proxy remains trusted (`!st.hi_fallback`).
+fn mf_mobo_record_pair(st: MfMoboState&, f_lo: f64, f_hi: f64) -> bool {
+    st.lo_evals += 1;
+    st.hi_evals += 1;
+    if !is_finite(f_lo) || !is_finite(f_hi) {
+        st.pg.disabled = true;
+        st.hi_fallback = true;
+        return false;
+    }
+    let ok = proxy_gate_record(st.pg, f_lo, f_hi);
+    if !ok { st.hi_fallback = true; }
+    return !st.hi_fallback;
+}
+
+// Asymmetric `qLogNParEGO` scalarizer for normalized minimization objectives `(y0, y1)`.
+pure fn mf_mobo_score(st: const MfMoboState&, y0: f64, y1: f64) -> f64 {
+    if !is_finite(y0) || !is_finite(y1) { return 1e30; }
+    let ys: f64[2] = [y0, y1];
+    let ws: f64[2] = [st.w_primary, st.w_secondary];
+    return nparego_scalarize(ys[..], ws[..], st.rho_aug);
+}
+
+// One MF-MOBO step: evaluates whether `cand_idx` improves the asymmetric Chebyshev knee;
+// returns `(use_hi_fidelity_only, promoted_best)`.
+fn mf_mobo_step(st: MfMoboState&, cand_idx: i64, y0_norm: f64, y1_norm: f64) -> bool, bool {
+    let sc = mf_mobo_score(st, y0_norm, y1_norm);
+    var promoted = false;
+    if sc < st.best_scalar {
+        st.best_scalar = sc;
+        st.best_idx = cand_idx;
+        promoted = true;
+    }
+    return st.hi_fallback, promoted;
+}
+
+// Select the asymmetric perceptual-priority Pareto knee over a set of `(y0, y1)` minimization points
+// (min-max normalizes finite feasible points, optionally enforcing `y0 <= y0_cap`). Returns index or `-1`.
+fn mf_mobo_select_knee(st: const MfMoboState&, y0: const f64[:], y1: const f64[:],
+                       y0_cap: f64 = 1e30) -> i64 {
+    let n = min(y0.len, y1.len);
+    if n <= 0 || !is_finite(y0_cap) { return -1; }
+    var lo0 = 0.0; var hi0 = 0.0;
+    var lo1 = 0.0; var hi1 = 0.0;
+    var n_feas: i64 = 0;
+    for i in 0..n {
+        if !is_finite(y0[i]) || !is_finite(y1[i]) || y0[i] > y0_cap { continue; }
+        if n_feas == 0 {
+            lo0 = y0[i]; hi0 = y0[i];
+            lo1 = y1[i]; hi1 = y1[i];
+        } else {
+            if y0[i] < lo0 { lo0 = y0[i]; }
+            if y0[i] > hi0 { hi0 = y0[i]; }
+            if y1[i] < lo1 { lo1 = y1[i]; }
+            if y1[i] > hi1 { hi1 = y1[i]; }
+        }
+        n_feas += 1;
+    }
+    if n_feas == 0 { return -1; }
+    let s0 = max(hi0 - lo0, 1e-12);
+    let s1 = max(hi1 - lo1, 1e-12);
+    var best_i: i64 = -1;
+    var best_sc = 1e30;
+    for i in 0..n {
+        if !is_finite(y0[i]) || !is_finite(y1[i]) || y0[i] > y0_cap { continue; }
+        let sc = mf_mobo_score(st, (y0[i] - lo0) / s0, (y1[i] - lo1) / s1);
+        if best_i < 0 || sc < best_sc {
+            best_sc = sc;
+            best_i = i;
+        }
+    }
+    return best_i;
 }

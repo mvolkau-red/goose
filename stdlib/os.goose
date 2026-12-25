@@ -180,6 +180,59 @@ trusted fn huge_read(h: const HugeBuf&, off: i64, dst: u8[:]) -> bool {
 }
 trusted fn free_huge(h: linear HugeBuf) { free_huge_raw(h.base, h.size); }
 
+// CP-189a: Unprivileged hardware double-mapped `VirtualRing` (`2.25x` ring throughput, 0 wrap branches).
+// Win10/11: `VirtualAlloc2` + `MapViewOfFile3` (64 KiB granularity); Linux: `memfd_create` + `mmap(MAP_FIXED)`.
+// On hosts without double-mapping (WASM/constrained), falls back cleanly with `mirrored == false`.
+extern fn vring_create_raw(min_bytes: i64) -> u64 = "gs_os_vring_create";
+extern fn vring_free_raw(h: u64) = "gs_os_vring_free";
+extern fn vring_cap_raw(h: u64) -> i64 = "gs_os_vring_cap";
+extern fn vring_mirrored_raw(h: u64) -> bool = "gs_os_vring_mirrored";
+extern fn vring_base_raw(h: u64) -> u64 = "gs_os_vring_base";
+extern fn vring_write_raw(h: u64, off: i64, src: const u8[:]) -> bool = "gs_os_vring_write";
+extern fn vring_read_raw(h: u64, off: i64, dst: u8[:]) -> bool = "gs_os_vring_read";
+
+struct VirtualRing {
+    sealed handle:   u64,
+    sealed base:     u64,
+    sealed cap:      i64,
+    sealed mirrored: bool,
+}
+
+// On failure (`ok == false`), still pass the returned `linear VirtualRing` to `vring_free` (safe no-op).
+trusted fn vring_create(min_bytes: i64) -> linear VirtualRing, bool {
+    let h = vring_create_raw(min_bytes);
+    if h == 0 {
+        return VirtualRing { handle: 0, base: 0, cap: 0, mirrored: false }, false;
+    }
+    return VirtualRing {
+        handle: h,
+        base: vring_base_raw(h),
+        cap: vring_cap_raw(h),
+        mirrored: vring_mirrored_raw(h),
+    }, true;
+}
+trusted fn vring_cap(r: const VirtualRing&) -> i64 { r.cap }
+trusted fn vring_is_mirrored(r: const VirtualRing&) -> bool { r.mirrored }
+trusted fn vring_write(r: VirtualRing&, off: i64, src: const u8[:]) -> bool {
+    if r.handle == 0 { return false; }
+    return vring_write_raw(r.handle, off, src);
+}
+trusted fn vring_read(r: const VirtualRing&, off: i64, dst: u8[:]) -> bool {
+    if r.handle == 0 { return false; }
+    return vring_read_raw(r.handle, off, dst);
+}
+// Returns the contiguous `2 * cap` mirrored byte span when `r.mirrored` (else `cap` bytes);
+// borrow-tied to `r` via `__raw_slice_mut` / `__raw_slice` (Axiom A1: cannot outlive `vring_free(r)`!).
+trusted fn vring_span(r: VirtualRing&) -> u8[:] {
+    let n = if r.base == 0 { 0 } else if r.mirrored { r.cap * 2 } else { r.cap };
+    return __raw_slice_mut(r, r.base, n);
+}
+trusted fn vring_span_const(r: const VirtualRing&) -> const u8[:] {
+    let n = if r.base == 0 { 0 } else if r.mirrored { r.cap * 2 } else { r.cap };
+    return __raw_slice(r, r.base, n);
+}
+trusted fn vring_free(r: linear VirtualRing) { vring_free_raw(r.handle); }
+
 // Stage 37A-2: Zero-Copy Async Pipeline & CoW Slab Backbone (`linear PageBuf<T>` + `SharedPage<T>`).
 // 16-byte fixed headers moving through `qput`/`qget` with 0 `memcpy` of the backing slab;
 // `freeze_shared` converts unique ownership into coarse atomic-refcounted immutable sharing.
@@ -320,9 +373,17 @@ trusted fn shared_qget<T>() -> linear SharedPage<T> {
     return SharedPage<T> { handle: raw.handle, ptr: raw.ptr, count: raw.count };
 }
 
-// Pony `tag`-inspired typed actor handle (`CP-135`): user code cannot forge `id` or send wrong `M`!
+// Pony `tag`-inspired typed actor handle (`CP-135` + `CP-204` spawn typing + linear `ReplyRef<R>`):
+// User code cannot forge `id`, send wrong `M`, or forget to reply on any path!
 sealed struct WorkerRef<M> {
     id: i64,
+}
+sealed struct WorkerInbox<M> {
+    _tag: u8 = 0,
+}
+// Standalone linear reply capability (NEVER embedded inside `enum`/`struct`/`mput` per `typecheck_types.h`!).
+sealed struct ReplyRef<R> {
+    dst_tid: i64,
 }
 fn worker_from_tid<M>(tid: i64) -> WorkerRef<M> { return WorkerRef<M> { id: tid }; }
 fn worker_ref_id<M>(w: WorkerRef<M>) -> i64 { w.id }
@@ -331,6 +392,47 @@ fn worker_send<M>(dst: WorkerRef<M>, msg: M) -> bool {
 }
 fn worker_wait<M>(w: WorkerRef<M>) {
     thread_wait(w.id);
+}
+fn worker_inbox_recv<M>(inb: const WorkerInbox<M>&) -> M {
+    let _ = inb._tag;
+    return mget<M>();
+}
+fn worker_inbox_poll<M>(inb: const WorkerInbox<M>&) -> M, bool {
+    let _ = inb._tag;
+    return mpoll<M>();
+}
+// Closes the unchecked `worker_from_tid<M>` seam: binds `M` directly via `WorkerInbox<M>`!
+// Call as `spawn_worker<MsgType>(my_thread_fn)` or `spawn_worker_arg<MsgType>(arg, my_thread_fn)`!
+fn spawn_worker<M, F: fn(WorkerInbox<M>)>() -> WorkerRef<M> {
+    return WorkerRef<M> { id: thread_spawn(F, WorkerInbox<M> {}) };
+}
+fn spawn_worker_arg<M, A, F: fn(WorkerInbox<M>, A)>(arg: A) -> WorkerRef<M> {
+    return WorkerRef<M> { id: thread_spawn(F, WorkerInbox<M> {}, arg) };
+}
+// Standalone tuple request/reply (`let req, reply = worker_recv_req<Req, R>(inb)`):
+// `linear ReplyRef<R>` guarantees compile-time reply on every branch without embedding linear values in `mput`!
+struct ReqEnvelope<Req> {
+    caller_tid: i64,
+    payload:    Req,
+}
+fn worker_call<Req, R>(dst: WorkerRef<ReqEnvelope<Req>>, req: Req) -> R, bool {
+    if !mput(dst.id, ReqEnvelope<Req> { caller_tid: worker_id(), payload: req }) {
+        var z: R = R {};
+        return z, false;
+    }
+    return mget<R>(), true;
+}
+trusted fn worker_recv_req<Req, R>(inb: const WorkerInbox<ReqEnvelope<Req>>&) -> Req, linear ReplyRef<R> {
+    let _ = inb._tag;
+    let env = mget<ReqEnvelope<Req>>();
+    return env.payload, ReplyRef<R> { dst_tid: env.caller_tid };
+}
+trusted fn worker_reply<R>(r: linear ReplyRef<R>, val: R) -> bool {
+    let tid = r.dst_tid;
+    let _ .= r;
+    // Note: in Goose, `tid == -1` is the main thread's mailbox (`mput(-1, val)`).
+    if tid < -1 { return false; }
+    return mput(tid, val);
 }
 }
 
@@ -453,6 +555,19 @@ extern fn flush_stdout() = "gs_os_flush_stdout";
 extern fn arg_count() -> i64 = "gs_os_arg_count";
 extern fn arg(i: i64, out: u8[>..]&) = "gs_os_arg";            // appends argument i (0 = the program)
 extern fn env(name: const u8[:], out: u8[>..]&) -> bool = "gs_os_getenv";
+fn env(name: const u8[:]) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = env(name, out);
+    return out, ok;
+}
+// Returns env var `name` or `fallback` if unset or empty.
+fn env_or(name: const u8[:], fallback: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    if env(name, out) && out.len > 0 { return out; }
+    out.clear();
+    out.append(fallback);
+    return out;
+}
 
 // Application resources: the entry source's directory in JIT, the executable's
 // directory in AOT (Contents/Resources/ in a macOS .app). Absolute UTF-8 with
@@ -503,3 +618,16 @@ extern fn random_seed() -> u64 = "gs_os_random_u64";
 // keys and nonces: getentropy(3), or ProcessPrng on Windows. False if the OS
 // gives none, and then out is not to be used.
 extern fn random_bytes(out: u8[:]) -> bool = "gs_os_random_bytes";
+
+// Stage 49C (`CP-186a`): Unified Goose compiler binary resolver (replaces 10x duplicated `find_goose_bin`).
+fn resolve_goose_bin(out: u8[>..]&) {
+    out.clear();
+    if env("GOOSE_BIN", out) && out.len > 0 { return; }
+    if TARGET_OS == "windows" {
+        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
+        out.append("goose.exe");
+    } else {
+        if file_exists("build/goose") { out.append("build/goose"); return; }
+        out.append("goose");
+    }
+}

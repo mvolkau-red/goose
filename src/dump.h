@@ -29,9 +29,17 @@ GOOSE_IMPL void EscapeStringBody(string &s, string_view v, char quote) {
                 else s += '$';
                 break;
             default:
-                // Other control bytes as \xNN so dumps stay lexable; high bytes
-                // (e.g. UTF-8) pass through raw.
-                if ((uint8_t)c < 32 || c == 127) {
+                // A literal can contain arbitrary bytes, but its dumped
+                // source must be UTF-8. Keep complete characters readable.
+                if ((uint8_t)c >= 0x80) {
+                    auto seq = Utf8CharAt(v.data() + i, v.data() + v.size());
+                    if (!seq.empty()) {
+                        s += seq;
+                        i += seq.size() - 1;
+                        break;
+                    }
+                }
+                if ((uint8_t)c < 32 || (uint8_t)c >= 127) {
                     char buf[8];
                     snprintf(buf, sizeof(buf), "\\x%02x", (uint8_t)c);
                     s += buf;
@@ -265,7 +273,11 @@ GOOSE_IMPL void DumpBlockBody(string &s, const Block *b, int ind) {
         if (auto vd = Is<VarDecl>(st); vd && vd->synthetic_header) continue;
         NL(s, ind + 1);
         st->Dump(s, ind + 1);
-        if (!EndsInBlock(st)) s += ";";
+        // A final expression statement needs its semicolon even after a
+        // closing brace: without it the expression supplies the block's value.
+        if (!EndsInBlock(st) || (!b->tail && st == b->stmts.back() && !Is<FnDecl>(st) &&
+                                 !Is<ConstFor>(st) && !Is<ConstIf>(st) && !Is<Defer>(st)))
+            s += ";";
     }
     if (b->tail) {
         NL(s, ind + 1);
@@ -312,11 +324,11 @@ GOOSE_IMPL void Ident::Dump(string &s, int) const {
 
 // Dumps an expression immediately followed by `,` (a match arm, or a non-final
 // list element): `return` would read the comma as another return value, and a
-// valueless `break` or `return` gets a block.
+// valueless `return` needs a terminator. A `break` can itself end in a
+// valueless jump, as in `break return`.
 GOOSE_IMPL void DumpBeforeComma(const Node *n, string &s, int ind) {
-    auto brk = Is<Break>(n);
     auto ret = Is<Return>(n);
-    if ((brk && !brk->val) || (ret && ret->vals.empty() && ret->from.empty())) {
+    if (Is<Break>(n) || (ret && ret->vals.empty() && ret->from.empty())) {
         s += "{";
         NL(s, ind + 1);
         n->Dump(s, ind + 1);
@@ -848,7 +860,8 @@ GOOSE_IMPL void LoopExpr::Dump(string &s, int ind) const {
 }
 
 GOOSE_IMPL void ForLoop::Dump(string &s, int ind) const {
-    if (simd) s += "simd ";
+    if (par & PF_PAR) s += "par ";
+    if (par & PF_SIMD) s += "simd ";
     s += "for ";
     bool lead_byref = byref;
     if (pat && body && !body->stmts.empty()) {
@@ -871,7 +884,6 @@ GOOSE_IMPL void ForLoop::Dump(string &s, int ind) const {
     if (idxtype) binder(idxtype);
     s += " in ";
     DumpOperand(s, iter, ind);
-    if (reduce != RED_NONE) Append(s, " reduce(", ReduceOpName(reduce), ")");
     s += " ";
     body->Dump(s, ind);
 }
@@ -1020,6 +1032,7 @@ GOOSE_IMPL void DumpNotes(string &s, const vector<Note> &notes, int ind) {
 GOOSE_IMPL void VarDecl::Dump(string &s, int ind) const {
     if (!notes.empty()) DumpNotes(s, notes, ind);
     if (reusable) s += reusable == RU_SLICES ? "reusable[] " : "reusable ";
+    if (isreduce) s += "reduce ";
     s += isconst ? "const " : isvar ? "var " : "let ";
     // A namespaced global dumps with its qualifier: the dump merges every
     // file into one, so declarations carry their namespace themselves.
@@ -1135,11 +1148,17 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
                 }
             } else {
                 DumpRPat(s, pm.pat, ind);
-                if (pm.type && !pm.pat_inferred_type) { s += ": "; pm.type->Dump(s); }
+                if (pm.type && !pm.pat_inferred_type) {
+                    s += pm.isdistinct ? ": distinct " : ": ";
+                    pm.type->Dump(s);
+                }
             }
         } else {
             s += pm.name;
-            if (pm.type) { s += ": "; pm.type->Dump(s); }
+            if (pm.type) {
+                s += pm.isdistinct ? ": distinct " : ": ";
+                pm.type->Dump(s);
+            }
         }
         if (pm.defaultval) {
             s += " = ";

@@ -158,7 +158,7 @@ fn decompress_block_with_hist(src: const u8[:], out: u8[>..]&, hist_start: i64, 
             return false;
         }
         lz4_ensure_out(out, op, mlen, cap_limit);
-        compress_core::wildcopy8(out[..], op, op - offset, mlen);
+        compress_core::wildcopy16(out[..], op, op - offset, mlen);
         op += mlen;
         produced += mlen;
     }

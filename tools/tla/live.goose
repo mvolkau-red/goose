@@ -20,6 +20,11 @@ var live_kind: i64[>..] = [];    // kind of each fast-path property (0, 1, 2)
 var live_wf: u64 = 0;            // weakly fair action bits
 var live_sf: u64 = 0;            // strongly fair action bits
 var live_forbid: u64 = 0;        // []<>~A / <>[][~A]_v forbidden-edge bits
+var live_act_ev: u64 = 0;        // M7 (`<><<A>>_v`) & M8 (`InitCond => [][A]_v`) edge bits
+var live_prop_bit: u64[>..] = []; // per-property action bit (non-zero for kind == 3 `<><<A>>_v`)
+var live_check_mc: bool = false; // M11: machine-closed fairness linter
+struct LiveCondProp { init_ap: i64, bad_bit: u64, label_off: i64, label_len: i64 }
+var live_cond_props: LiveCondProp[>..] = [];
 var last_sbits: u64 = 0;         // fast-path bits (word 0) of state just checked
 var last_sbits_ext: u64[>..] = []; // words 0..live_words-1 when live_checks > 32
 var n_init: i64 = 0;
@@ -78,7 +83,8 @@ var live_probs: LiveProb[>..] = [];
 var live_force_graph = false;
 
 fn live_need_graph() -> bool {
-    return live_force_graph || live_record_actions || live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_probs.len > 0;
+    return live_force_graph || live_record_actions || live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0
+        || live_probs.len > 0 || live_cond_props.len > 0 || (live_check_mc && live_fair > 0);
 }
 
 fn live_add_label(s: const u8[:]) -> i64, i64 {
@@ -203,6 +209,7 @@ fn marked(s: i64, c: i64) -> bool {
     return ((s_bits[s * live_words + bit / 64] >> ((bit % 64) as! u64)) & 1) == 1;
 }
 fn usable(e: i64) -> bool { return (e_bits[e] & live_forbid) == 0; }
+fn usable_for(e: i64, forbid_m: u64) -> bool { return (e_bits[e] & forbid_m) == 0; }
 
 // ---------------------------------------------------------------- fast 3-pattern LTL (SCC + WF/SF)
 var comp_id: i64[>..] = [];
@@ -216,7 +223,7 @@ var t_stamp: i64[>..] = [];
 var t_on: bool[>..] = [];
 var t_run: i64 = 0;
 
-fn tarjan_run(c: i64, r: i64, seeds: i64[:]) {
+fn tarjan_run(c: i64, r: i64, seeds: i64[:], forbid_m: u64 = live_forbid) {
     t_run += 1;
     var counter: i64 = 0;
     var stack: i64[>..] = [];
@@ -233,7 +240,7 @@ fn tarjan_run(c: i64, r: i64, seeds: i64[:]) {
             let e = cs_edge[top];
             if e < g_off[v + 1] {
                 cs_edge[top] = e + 1;
-                if !usable(e) { continue; }
+                if !usable_for(e, forbid_m) { continue; }
                 let w = g_dst[e] as i64;
                 if reg[w] != r || !keep(w, c) { continue; }
                 if t_stamp[w] != t_run {
@@ -260,7 +267,7 @@ fn tarjan_run(c: i64, r: i64, seeds: i64[:]) {
     }
 }
 
-fn leg(a: i64, b: i64, out: i64[>..]&) {
+fn leg(a: i64, b: i64, out: i64[>..]&, forbid_m: u64 = live_forbid) {
     if a == b { return; }
     let n = s_fp.len;
     var par: i64[>..] = [];
@@ -274,7 +281,7 @@ fn leg(a: i64, b: i64, out: i64[>..]&) {
         h += 1;
         for e in g_off[v]..g_off[v + 1] {
             let w = g_dst[e] as i64;
-            if par[w] != -2 || comp_id[w] != FINAL || !usable(e) { continue; }
+            if par[w] != -2 || comp_id[w] != FINAL || !usable_for(e, forbid_m) { continue; }
             par[w] = v;
             q.push(w);
         }
@@ -287,7 +294,7 @@ fn leg(a: i64, b: i64, out: i64[>..]&) {
     while i >= 0 { out.push(rev[i]); i -= 1; }
 }
 
-fn live_print(mem: i64[:], c: i64) {
+fn live_print(mem: i64[:], c: i64, forbid_m: u64 = live_forbid) {
     let n = s_fp.len;
     let kind = live_kind[c];
     for s in mem { comp_id[s] = FINAL; }
@@ -308,6 +315,7 @@ fn live_print(mem: i64[:], c: i64) {
         if ph == 0 && marked(v, c) && par[x + 1] == -2 { par[x + 1] = x; q.push(x + 1); }
         if ph == 1 && comp_id[v] == FINAL { target = x; break; }
         for e in g_off[v]..g_off[v + 1] {
+            if ph == 1 && !usable_for(e, forbid_m) { continue; }
             let w = g_dst[e] as i64;
             let y = w * 2 + ph;
             if par[y] != -2 { continue; }
@@ -330,16 +338,16 @@ fn live_print(mem: i64[:], c: i64) {
     var cyc: i64[>..] = [];
     var cur = entry;
     if kind == 0 {
-        for s in mem { if marked(s, c) { leg(cur, s, cyc); cur = s; break; } }
+        for s in mem { if marked(s, c) { leg(cur, s, cyc, forbid_m); cur = s; break; } }
     }
     for k in 0..live_fair {
         let bit = (1 as u64) << (k as! u64);
-        if (live_forbid & bit) != 0 { continue; }
+        if ((live_wf | live_sf) & bit) == 0 { continue; }
         var done = false;
         for s in mem {
             for e in g_off[s]..g_off[s + 1] {
-                if !done && comp_id[g_dst[e] as i64] == FINAL && usable(e) && (e_bits[e] & bit) != 0 {
-                    leg(cur, s, cyc);
+                if !done && comp_id[g_dst[e] as i64] == FINAL && usable_for(e, forbid_m) && (e_bits[e] & bit) != 0 {
+                    leg(cur, s, cyc, forbid_m);
                     cyc.push(g_dst[e]);
                     cur = g_dst[e];
                     done = true;
@@ -347,9 +355,9 @@ fn live_print(mem: i64[:], c: i64) {
             }
         }
         if done { continue; }
-        for s in mem { if (g_enab[s] & bit) == 0 { leg(cur, s, cyc); cur = s; break; } }
+        for s in mem { if (g_enab[s] & bit) == 0 { leg(cur, s, cyc, forbid_m); cur = s; break; } }
     }
-    leg(cur, entry, cyc);
+    leg(cur, entry, cyc, forbid_m);
     let back = trace.len;
     var j: i64 = 0;
     while j + 1 < cyc.len { trace.push(cyc[j]); j += 1; }
@@ -1193,15 +1201,197 @@ fn live_check_prob() {
     }
 }
 
+// M8: Check conditional step properties `InitCond => [][A]_v` strictly from initial states where `InitCond` holds!
+fn live_check_cond_props() {
+    if live_cond_props.len == 0 { return; }
+    let n = s_fp.len;
+    var par: i64[>..] = [];
+    var q: i64[>..] = [];
+    for cp in live_cond_props {
+        par.clear(); par.resize(n, -2);
+        q.clear();
+        for s in 0..n_init {
+            if ap_holds(s, cp.init_ap) { par[s] = -1; q.push(s); }
+        }
+        var h: i64 = 0;
+        while h < q.len {
+            let v = q[h];
+            h += 1;
+            for e in g_off[v]..g_off[v + 1] {
+                let w = g_dst[e] as i64;
+                if (e_bits[e] & cp.bad_bit) != 0 {
+                    let lbl = live_label(cp.label_off, cp.label_len);
+                    if output_format == 0 {
+                        print("Error: Conditional action property ", lbl, " is violated.");
+                        var rev: i64[>..] = [];
+                        var x = v;
+                        while x >= 0 { rev.push(x); x = par[x]; }
+                        var t: i64 = 0;
+                        var ri = rev.len - 1;
+                        while ri >= 0 { t += 1; print("State ", t, ":"); print_state(rev[ri]); ri -= 1; }
+                        t += 1; print("State ", t, ":"); print_state(w);
+                    }
+                    emit_verdict_and_exit(false, "tla/property/violated", str("Conditional action property ", lbl, " is violated."), 12);
+                    return;
+                }
+                if par[w] == -2 { par[w] = v; q.push(w); }
+            }
+        }
+    }
+}
+
+// M11: Abadi-Lamport Machine-Closed Fairness Linter!
+// Every reachable state must be able to extend to a fair infinite behavior (including stuttering self-loops when
+// WF/SF actions are disabled!). Uses full `Next` graph (`forbid_m = 0`) and full SF SCC refinement!
+fn live_check_machine_closed() {
+    if !live_check_mc || live_fair == 0 { return; }
+    let n = s_fp.len;
+    let wf_sf = live_wf | live_sf;
+    var can_fair: bool[>..] = [];
+    can_fair.resize(n, false);
+    for s in 0..n {
+        // Stuttering self-loop s -> s is a valid fair infinite suffix iff no WF/SF action is enabled at s!
+        if (g_enab[s] & wf_sf) == 0 { can_fair[s] = true; }
+    }
+    // Iterative Tarjan + SF SCC refinement over full `Next` graph (`forbid_m = 0`)!
+    comp_id.resize(n, -1);
+    reg.resize(n, 0);
+    t_idx.resize(n, 0);
+    t_low.resize(n, 0);
+    t_stamp.resize(n, 0);
+    t_on.resize(n, false);
+    for s in 0..n { reg[s] = 0; comp_id[s] = -1; }
+    var all_seeds: i64[>..] = [];
+    for s in 0..n { all_seeds.push(s); }
+    wl_nodes.clear();
+    wl_off.clear();
+    wl_off.push(0);
+    // Run Tarjan on region 0 ignoring `keep`/`live_forbid` (all reachable Next transitions).
+    fn mc_tarjan(r: i64, seeds: i64[:]) {
+        t_run += 1;
+        var counter: i64 = 0;
+        var stack: i64[>..] = [];
+        var cs_node: i64[>..] = [];
+        var cs_edge: i64[>..] = [];
+        for seed in seeds {
+            if reg[seed] != r || t_stamp[seed] == t_run { continue; }
+            t_stamp[seed] = t_run; t_idx[seed] = counter; t_low[seed] = counter; counter += 1;
+            stack.push(seed); t_on[seed] = true;
+            cs_node.push(seed); cs_edge.push(g_off[seed]);
+            while cs_node.len > 0 {
+                let top = cs_node.len - 1;
+                let v = cs_node[top];
+                let e = cs_edge[top];
+                if e < g_off[v + 1] {
+                    cs_edge[top] = e + 1;
+                    let w = g_dst[e] as i64;
+                    if reg[w] != r { continue; }
+                    if t_stamp[w] != t_run {
+                        t_stamp[w] = t_run; t_idx[w] = counter; t_low[w] = counter; counter += 1;
+                        stack.push(w); t_on[w] = true;
+                        cs_node.push(w); cs_edge.push(g_off[w]);
+                    } else if t_on[w] && t_idx[w] < t_low[v] { t_low[v] = t_idx[w]; }
+                } else {
+                    if t_low[v] == t_idx[v] {
+                        var from = stack.len - 1;
+                        while stack[from] != v { from -= 1; }
+                        for k in from..stack.len { wl_nodes.push(stack[k]); t_on[stack[k]] = false; }
+                        wl_off.push(wl_nodes.len);
+                        stack.resize(from);
+                    }
+                    cs_node.pop(); cs_edge.pop();
+                    if cs_node.len > 0 {
+                        let u = cs_node[cs_node.len - 1];
+                        if t_low[v] < t_low[u] { t_low[u] = t_low[v]; }
+                    }
+                }
+            }
+        }
+    }
+    mc_tarjan(0, all_seeds[..]);
+    var next_region: i64 = 1;
+    var next_comp: i64 = 1;
+    while wl_off.len > 1 {
+        let hi = wl_off[wl_off.len - 1];
+        let lo = wl_off[wl_off.len - 2];
+        var mem: i64[>..] = [];
+        for k in lo..hi { mem.push(wl_nodes[k]); }
+        wl_nodes.resize(lo);
+        wl_off.pop();
+        let cid = next_comp; next_comp += 1;
+        for s in mem { comp_id[s] = cid; }
+        var has_edge = false;
+        var taken: u64 = 0;
+        var any_e: u64 = 0;
+        var all_e: u64 = wf_sf;
+        for s in mem {
+            any_e |= g_enab[s];
+            all_e &= g_enab[s];
+            for ei in g_off[s]..g_off[s + 1] {
+                if comp_id[g_dst[ei] as i64] == cid { has_edge = true; taken |= e_bits[ei]; }
+            }
+        }
+        var ok_f = has_edge;
+        var refined = false;
+        if ok_f {
+            for bi in 0..live_fair {
+                if !ok_f || refined { break; }
+                let bit = (1 as u64) << (bi as! u64);
+                if (wf_sf & bit) == 0 || (taken & bit) != 0 { continue; }
+                if (live_wf & bit) != 0 {
+                    if (all_e & bit) != 0 { ok_f = false; }
+                } else if (any_e & bit) != 0 {
+                    // SF SCC refinement: strip states where SF action `bi` is enabled and re-run Tarjan!
+                    let r = next_region; next_region += 1;
+                    var rest: i64[>..] = [];
+                    for s in mem {
+                        if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
+                    }
+                    mc_tarjan(r, rest[..]);
+                    refined = true;
+                }
+            }
+        }
+        if ok_f && !refined {
+            for s in mem { can_fair[s] = true; }
+        }
+        for s in mem { comp_id[s] = -1; }
+    }
+    var rq: i64[>..] = [];
+    for s in 0..n { if can_fair[s] { rq.push(s); } }
+    var rh: i64 = 0;
+    while rh < rq.len {
+        let v = rq[rh]; rh += 1;
+        for e in rg_off[v]..rg_off[v + 1] {
+            let u = rg_dst[e] as i64;
+            if !can_fair[u] { can_fair[u] = true; rq.push(u); }
+        }
+    }
+    for s in 0..n {
+        if !can_fair[s] {
+            if output_format == 0 {
+                print("Error: Specification is not machine-closed (state ", s, " cannot extend to any fair infinite behavior).");
+                print_state(s);
+            }
+            emit_verdict_and_exit(false, "tla/fairness/not_machine_closed", "Reachable state cannot extend to any fair behavior (not machine-closed).", 12);
+            return;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- master entry point
 fn live_check() {
     assert(live_fair <= 64);
     for i in 0..live_fair {
         let bit = (1 as u64) << (i as! u64);
-        assert(((live_wf | live_sf | live_forbid) & bit) != 0);
+        assert(((live_wf | live_sf | live_forbid | live_act_ev) & bit) != 0);
     }
     live_build();
-    if live_ctls.len > 0 || live_probs.len > 0 { live_build_reverse(); }
+    if live_ctls.len > 0 || live_probs.len > 0 || (live_check_mc && live_fair > 0) { live_build_reverse(); }
+    live_check_cond_props();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
+    live_check_machine_closed();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     let n = s_fp.len;
     if live_checks > 0 {
         comp_id.resize(n, -1);
@@ -1212,6 +1402,7 @@ fn live_check() {
         t_on.resize(n, false);
         for c in 0..live_checks {
             let kind = live_kind[c];
+            let forbid_m = live_forbid | (if c < live_prop_bit.len { live_prop_bit[c] } else { 0 });
             for s in 0..n { reg[s] = 0; comp_id[s] = -1; }
             var seeds: i64[>..] = [];
             if kind == 1 { for s in 0..n { if marked(s, c) { seeds.push(s); } } }
@@ -1219,7 +1410,7 @@ fn live_check() {
             wl_nodes.clear();
             wl_off.clear();
             wl_off.push(0);
-            tarjan_run(c, 0, seeds);
+            tarjan_run(c, 0, seeds, forbid_m);
             var next_region: i64 = 1;
             var next_comp: i64 = 1;
             var best: i64[>..] = [];
@@ -1248,13 +1439,13 @@ fn live_check() {
                         any_en |= g_enab[s];
                         all_en &= g_enab[s];
                         for e in g_off[s]..g_off[s + 1] {
-                            if comp_id[g_dst[e] as i64] == cid && usable(e) { taken_m |= e_bits[e]; }
+                            if comp_id[g_dst[e] as i64] == cid && usable_for(e, forbid_m) { taken_m |= e_bits[e]; }
                         }
                     }
                     for i in 0..live_fair {
                         if !ok || refined { break; }
                         let bit = (1 as u64) << (i as! u64);
-                        if (live_forbid & bit) != 0 || (taken_m & bit) != 0 { continue; }
+                        if ((live_wf | live_sf) & bit) == 0 || (taken_m & bit) != 0 { continue; }
                         if (live_wf & bit) != 0 {
                             if (all_en & bit) != 0 { ok = false; }
                         } else if (any_en & bit) != 0 {
@@ -1264,7 +1455,7 @@ fn live_check() {
                             for s in mem {
                                 if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
                             }
-                            tarjan_run(c, r, rest);
+                            tarjan_run(c, r, rest, forbid_m);
                             refined = true;
                         }
                     }
@@ -1276,7 +1467,7 @@ fn live_check() {
                 }
                 for s in mem { comp_id[s] = -1; }
             }
-            if best.len > 0 { live_print(best, c); }
+            if best.len > 0 { live_print(best, c, forbid_m); }
         }
     }
     live_check_ctl();

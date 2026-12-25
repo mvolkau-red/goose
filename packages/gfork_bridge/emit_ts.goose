@@ -121,6 +121,18 @@ fn emit_bun_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&, ou
         }
         out.append(") {\n");
         if !fast_pure { format(out, "      lib.symbols.", pfx, "goose_clear_error();\n"); }
+        for pa in 0..m.params.len {
+            let pma = m.params[pa];
+            if pma.fn_idx != fi || (!pma.is_const_slice && !pma.is_mut_slice) { continue; }
+            for pb in pa + 1..m.params.len {
+                let pmb = m.params[pb];
+                if pmb.fn_idx != fi || (!pmb.is_const_slice && !pmb.is_mut_slice) { continue; }
+                if !pma.is_distinct && !pmb.is_distinct { continue; }
+                let na = abi_model::sget(pool, pma.name_idx);
+                let nb = abi_model::sget(pool, pmb.name_idx);
+                format(out, "      if (", na, ".byteLength > 0 && ", nb, ".byteLength > 0 && ", na, ".buffer === ", nb, ".buffer && ", na, ".byteOffset < ", nb, ".byteOffset + ", nb, ".byteLength && ", nb, ".byteOffset < ", na, ".byteOffset + ", na, ".byteLength) throw new RangeError(\"distinct slice overlap: ", na, " and ", nb, "\");\n");
+            }
+        }
         if has_slice_ret { out.append("      lenBuf[0] = 0n;\n"); }
         format(out, "      const res = lib.symbols.", cnm, "(");
         need_c = false;
@@ -300,6 +312,18 @@ fn emit_wasm_wrapper(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&,
                     if pm.fn_idx != fi || (!pm.is_const_slice && !pm.is_mut_slice) { continue; }
                     let pn = abi_model::sget(pool, pm.name_idx);
                     format(mjs_out, "      const _b_", pn, " = _toBytes(", pn, "); _need += _b_", pn, ".length + 8;\n");
+                }
+                for pa in 0..m.params.len {
+                    let pma = m.params[pa];
+                    if pma.fn_idx != fi || (!pma.is_const_slice && !pma.is_mut_slice) { continue; }
+                    for pb in pa + 1..m.params.len {
+                        let pmb = m.params[pb];
+                        if pmb.fn_idx != fi || (!pmb.is_const_slice && !pmb.is_mut_slice) { continue; }
+                        if !pma.is_distinct && !pmb.is_distinct { continue; }
+                        let na = abi_model::sget(pool, pma.name_idx);
+                        let nb = abi_model::sget(pool, pmb.name_idx);
+                        format(mjs_out, "      if (_b_", na, ".byteLength > 0 && _b_", nb, ".byteLength > 0 && _b_", na, ".buffer === _b_", nb, ".buffer && _b_", na, ".byteOffset < _b_", nb, ".byteOffset + _b_", nb, ".byteLength && _b_", nb, ".byteOffset < _b_", na, ".byteOffset + _b_", na, ".byteLength) throw new RangeError(\"distinct slice overlap: ", na, " and ", nb, "\");\n");
+                    }
                 }
                 // Reserve scratchBase+0..8 exclusively for throwIfError() so it never aliases _outLenPtr!
                 mjs_out.append("      ensureScratch(_need);\n      let _off = scratchBase + 8;\n");

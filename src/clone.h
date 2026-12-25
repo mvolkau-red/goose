@@ -310,8 +310,7 @@ GOOSE_IMPL Node *ForLoop::Clone1(Ast &ast) const {
     f->pat = ast.CloneRPat(pat);
     f->vartype = ast.CloneExpansionType(vartype);
     f->idxtype = ast.CloneExpansionType(idxtype);
-    f->simd = simd;
-    f->reduce = reduce;
+    f->par = par;
     return f;
 }
 
@@ -361,6 +360,7 @@ GOOSE_IMPL Node *FunVal::Clone1(Ast &ast) const {
 GOOSE_IMPL Node *VarDecl::Clone1(Ast &ast) const {
     auto vd = ast.New<VarDecl>(line, isvar);
     vd->isconst = isconst;
+    vd->isreduce = isreduce;
     vd->reusable = reusable;
     vd->isglobal = isglobal;
     vd->byref = byref;

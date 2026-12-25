@@ -28,6 +28,7 @@ root struct ReviewOpts {
     verify_patch:  u8[>..]   = "",
     full:          bool      = false,
     no_cache:      bool      = false,
+    trace_path:    u8[>..]   = "",
     max_states:    i64       = 50000,
     timeout_ms:    i64       = 30000,
     tlc_bin:       u8[>..]   = "",
@@ -77,6 +78,7 @@ root struct ReviewReport {
     mutants_checked:     i64                  = 0,
     mutants_killed:      i64                  = 0,
     mutants_survived:    i64                  = 0,
+    mutants_equivalent:  i64                  = 0,
     mutants_cache_hits:  i64                  = 0,
     audit_cache_hits:    i64                  = 0,
     elapsed_ms:          i64                  = 0,
@@ -836,6 +838,7 @@ fn format_review_outputs(rep: ReviewReport&, fmt: const u8[:]) {
                ",\"mutants\":{\"checked\":", rep.mutants_checked,
                ",\"killed\":", rep.mutants_killed,
                ",\"survived\":", rep.mutants_survived,
+               ",\"equivalent\":", rep.mutants_equivalent,
                ",\"cache_hits\":", rep.mutants_cache_hits, "}",
                ",\"audit_cache_hits\":", rep.audit_cache_hits,
                ",\"elapsed_ms\":", rep.elapsed_ms,
@@ -871,6 +874,7 @@ fn format_review_outputs(rep: ReviewReport&, fmt: const u8[:]) {
                ",\"targets_checked\":", rep.targets_checked,
                ",\"mutants_checked\":", rep.mutants_checked,
                ",\"mutants_survived\":", rep.mutants_survived,
+               ",\"mutants_equivalent\":", rep.mutants_equivalent,
                ",\"cache_hits\":", rep.mutants_cache_hits + rep.audit_cache_hits,
                ",\"counts\":{\"BLOCKER\":", c7[0], ",\"HIGH\":", c7[1], ",\"MED\":", c7[2],
                ",\"LOW\":", c7[3], ",\"NIT\":", c7[4], ",\"INFO\":", c7[5], ",\"VERIFIED\":", c7[6], "}",
@@ -930,7 +934,8 @@ fn format_review_outputs(rep: ReviewReport&, fmt: const u8[:]) {
         }
         format(body, "- Targets checked: `", rep.targets_checked, "` · Mutants: `",
                rep.mutants_killed, "/", rep.mutants_checked, "` killed (`",
-               rep.mutants_survived, "` survived, `", rep.mutants_cache_hits, "` CAS hits) · Time: `",
+               rep.mutants_survived, "` survived, `", rep.mutants_equivalent, "` equiv, `",
+               rep.mutants_cache_hits, "` CAS hits) · Time: `",
                rep.elapsed_ms, " ms`\n\n");
         if rep.findings.len > 0 {
             body.append("| Sev | Tag | Pointer | Finding |\n| --- | --- | --- | --- |\n");
@@ -961,7 +966,7 @@ fn format_review_outputs(rep: ReviewReport&, fmt: const u8[:]) {
         format(txt, "  FULL_CFG Escalation: ", rep.escalation_reason, "\n");
     }
     format(txt, "  targets=", rep.targets_checked, ", mutants=", rep.mutants_killed, "/", rep.mutants_checked,
-           " killed (", rep.mutants_survived, " survived, ", rep.mutants_cache_hits, " cas hits)\n");
+           " killed (", rep.mutants_survived, " survived, ", rep.mutants_equivalent, " equiv, ", rep.mutants_cache_hits, " cas hits)\n");
     for f in rep.findings {
         format(txt, "  [", f.sev_buf[..f.sev_len], "/", f.tag_buf[..f.tag_len], "] ",
                f.file_buf[..f.file_len], ":", f.line, " (", f.sha7_buf[..f.sha7_len], ") ",
@@ -1180,7 +1185,7 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
     rep.head_sha7.clear(); rep.base_ref.clear();
     rep.full_cfg_escalation = false; rep.escalation_reason.clear();
     rep.targets_checked = 0;
-    rep.mutants_checked = 0; rep.mutants_killed = 0; rep.mutants_survived = 0;
+    rep.mutants_checked = 0; rep.mutants_killed = 0; rep.mutants_survived = 0; rep.mutants_equivalent = 0;
     rep.mutants_cache_hits = 0; rep.audit_cache_hits = 0;
     rep.findings.clear();
 
@@ -1367,14 +1372,21 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
         if !impacted { continue; }
         rep.targets_checked += 1;
 
-        // 4a. Fast Audit + Quantified Vacuity + Z3 `prove_spec` (cached under `tla_rev_audit1`!)
+        // 4a. Fast Audit + Quantified Vacuity + Z3 `prove_spec` + `tla_sts1` snapshot save (cached under `tla_rev_audit1`!)
+        var sts_key: u8[>..] = [];
+        cas::key_hex2("tla_rev_sts1", closure_hex, str(opts.max_states), sts_key);
+        var sts_shard: u8[>..] = [];
+        fs::join(sts_shard, cas_base, sts_key[..2]);
+        var sts_file: u8[>..] = [];
+        fs::join(sts_file, sts_shard, str(sts_key, ".tla_sts"));
+
         var akey: u8[>..] = [];
         cas::key_hex3("tla_rev_audit1", closure_hex, z3_tool_sig, str(opts.max_states), akey);
         var audit_json: u8[>..] = [];
         var z3_json: u8[>..] = [];
         var audit_rc: i64 = 0;
         var cached_aud: u8[>..] = [];
-        if !opts.no_cache && cas::get(akey, "json", cached_aud, cas_base) && cached_aud.len > 0 {
+        if !opts.no_cache && cas::get(akey, "json", cached_aud, cas_base) && cached_aud.len > 0 && file_exists(sts_file) {
             rep.audit_cache_hits += 1;
             var cr = json::reader(cached_aud);
             var sb: u8[>..] = [];
@@ -1386,7 +1398,8 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
             };
         } else {
             let ms_aud = str(opts.max_states);
-            var av: (const u8[:])[>..] = [tools.tlc, "--audit-json"];
+            let _ = fs::make_dirs(sts_shard);
+            var av: (const u8[:])[>..] = [tools.tlc, "--audit-json", "--save-sts", sts_file];
             if opts.max_states > 0 { av.push("--max-states"); av.push(ms_aud); }
             for li in 0..csr::csr_len(lib_dirs) { av.push("--lib"); av.push(csr::csr_get(lib_dirs, li)); }
             av.push(t_spec_norm);
@@ -1521,7 +1534,14 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
         let cfg_changed = t_cfg_norm.len > 0 && csr::csr_find(changed_files, t_cfg_norm) >= 0;
         let run_all_muts = scope_all || cfg_changed || spec_file_idx < 0;
 
-        for mm in mlist {
+        // Stage 50A-1 (`CP-181`/`CP-182`): batch all cache-missed mutants via in-process `--mutant-batch`
+        // + batch all cache-missed survivor probes via `--probe-mutant-batch` (kills ~99% Win32 spawns!).
+        var scoped_idx: i64[>..] = [];
+        var scoped_rc: i64[>..] = [];
+        var missed_pos: i64[>..] = [];
+        var missed_ids: i64[>..] = [];
+        for mi in 0..mlist.len {
+            let mm = mlist[mi];
             if !run_all_muts && !line_in_hunks(spec_file_idx, mm.line, hunks[..]) { continue; }
             rep.mutants_checked += 1;
             var mkey: u8[>..] = [];
@@ -1536,9 +1556,58 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
                 json::each_member(cr) { ck =>
                     if ck == "rc" { mrc = json::read_int(cr); } else { json::skip(cr); }
                 };
-            } else {
+            }
+            scoped_idx.push(mi);
+            scoped_rc.push(mrc);
+            if mrc < 0 {
+                missed_pos.push(scoped_idx.len - 1);
+                missed_ids.push(mm.id);
+            }
+        }
+        if missed_ids.len > 0 {
+            let ms_s = str(opts.max_states);
+            var csv: u8[>..] = [];
+            for k in 0..missed_ids.len {
+                if k > 0 { csv.push(','); }
+                format(csv, missed_ids[k]);
+            }
+            var bv: (const u8[:])[>..] = [tools.tlc, "--exact", "--mutant-batch", csv[..]];
+            for li in 0..csr::csr_len(lib_dirs) { bv.push("--lib"); bv.push(csr::csr_get(lib_dirs, li)); }
+            if opts.max_states > 0 { bv.push("--max-states"); bv.push(ms_s); }
+            bv.push(t_spec_norm);
+            if t_cfg_norm.len > 0 { bv.push(t_cfg_norm); }
+            var bo: u8[>..] = [];
+            var be: u8[>..] = [];
+            let btmo = if opts.timeout_ms > 0 { min(opts.timeout_ms * max(2, missed_ids.len), 300000) } else { 0 };
+            let _ = proc::run_args(bv, bo, be, "", "", btmo);
+            if bo.len > 0 {
+                var bids: i64[>..] = [];
+                var brcs: i64[>..] = [];
+                parse_mutant_batch_jsonl(bo[..], bids, brcs);
+                for bi in 0..bids.len {
+                    let bid = bids[bi];
+                    let brc = brcs[bi];
+                    for k in 0..missed_ids.len {
+                        if missed_ids[k] == bid && scoped_rc[missed_pos[k]] < 0 {
+                            scoped_rc[missed_pos[k]] = brc;
+                            let mm = mlist[scoped_idx[missed_pos[k]]];
+                            if !opts.no_cache && (brc == 0 || brc == 12 || brc == 2) {
+                                var mkey: u8[>..] = [];
+                                cas::key_hex3("tla_mut1", closure_hex,
+                                              str(mm.id, ":", mm.kind_buf[..mm.kind_len], ":", mm.line, ":", mm.op_buf[..mm.op_len]),
+                                              str(opts.max_states), mkey);
+                                let _ = cas::put(mkey, "json", str("{\"rc\":", brc, "}"), cas_base);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            // Fail-closed per-mutant fallback for any IDs not returned by the batch run.
+            for k in 0..missed_ids.len {
+                if scoped_rc[missed_pos[k]] >= 0 { continue; }
+                let mm = mlist[scoped_idx[missed_pos[k]]];
                 let mid_s = str(mm.id);
-                let ms_s = str(opts.max_states);
                 var mv: (const u8[:])[>..] = [tools.tlc, "--exact", "--mutant-id", mid_s, "--format=json"];
                 for li in 0..csr::csr_len(lib_dirs) { mv.push("--lib"); mv.push(csr::csr_get(lib_dirs, li)); }
                 if opts.max_states > 0 { mv.push("--max-states"); mv.push(ms_s); }
@@ -1546,28 +1615,289 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
                 if t_cfg_norm.len > 0 { mv.push(t_cfg_norm); }
                 var mo: u8[>..] = [];
                 var me: u8[>..] = [];
-                mrc = proc::run_args(mv, mo, me, "", "", opts.timeout_ms);
+                let mrc = proc::run_args(mv, mo, me, "", "", opts.timeout_ms);
+                scoped_rc[missed_pos[k]] = mrc;
                 if !opts.no_cache && (mrc == 0 || mrc == 12 || mrc == 2) {
+                    var mkey: u8[>..] = [];
+                    cas::key_hex3("tla_mut1", closure_hex,
+                                  str(mm.id, ":", mm.kind_buf[..mm.kind_len], ":", mm.line, ":", mm.op_buf[..mm.op_len]),
+                                  str(opts.max_states), mkey);
                     let _ = cas::put(mkey, "json", str("{\"rc\":", mrc, "}"), cas_base);
                 }
             }
+        }
+
+        // Pre-warm all cache-missed survivor probes in ONE `--probe-mutant-batch` call!
+        if file_exists(sts_file) {
+            var pmiss_ids: i64[>..] = [];
+            var pmiss_si: i64[>..] = [];
+            for si in 0..scoped_idx.len {
+                if scoped_rc[si] != 0 { continue; }
+                let mm = mlist[scoped_idx[si]];
+                var pkey: u8[>..] = [];
+                cas::key_hex3("tla_probe1", closure_hex, str(mm.id, ":", mm.kind_buf[..mm.kind_len]), str(opts.max_states), pkey);
+                var ptmp: u8[>..] = [];
+                if opts.no_cache || !cas::get(pkey, "json", ptmp, cas_base) || ptmp.len == 0 {
+                    pmiss_ids.push(mm.id);
+                    pmiss_si.push(si);
+                }
+            }
+            if pmiss_ids.len > 1 {
+                var pcsv: u8[>..] = [];
+                for k in 0..pmiss_ids.len { if k > 0 { pcsv.push(','); } format(pcsv, pmiss_ids[k]); }
+                var pbv: (const u8[:])[>..] = [tools.tlc, "--load-sts", sts_file, "--probe-mutant-batch", pcsv[..]];
+                for li in 0..csr::csr_len(lib_dirs) { pbv.push("--lib"); pbv.push(csr::csr_get(lib_dirs, li)); }
+                pbv.push(t_spec_norm);
+                if t_cfg_norm.len > 0 { pbv.push(t_cfg_norm); }
+                var pbo: u8[>..] = [];
+                var pbe: u8[>..] = [];
+                if proc::run_args(pbv, pbo, pbe, "", "", opts.timeout_ms) == 0 && pbo.len > 0 && !opts.no_cache {
+                    var pp: i64 = 0;
+                    while pp < pbo.len {
+                        let ls = pp;
+                        while pp < pbo.len && pbo[pp] != '\n' { pp += 1; }
+                        var le = pp;
+                        if pp < pbo.len { pp += 1; }
+                        while le > ls && (pbo[le - 1] == '\r' || pbo[le - 1] == ' ') { le -= 1; }
+                        if le > ls && pbo[ls] == '{' {
+                            var pr = json::reader(pbo[ls..le]);
+                            var pid_r: i64 = -1;
+                            json::each_member(pr) { pk =>
+                                if pk == "mutant_id" || pk == "id" { pid_r = json::read_int(pr); } else { json::skip(pr); }
+                            };
+                            if json::finish(pr) && pid_r >= 0 {
+                                for k in 0..pmiss_ids.len {
+                                    if pmiss_ids[k] == pid_r {
+                                        let mm = mlist[scoped_idx[pmiss_si[k]]];
+                                        var pkey: u8[>..] = [];
+                                        cas::key_hex3("tla_probe1", closure_hex, str(mm.id, ":", mm.kind_buf[..mm.kind_len]), str(opts.max_states), pkey);
+                                        let _ = cas::put(pkey, "json", pbo[ls..le], cas_base);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for si in 0..scoped_idx.len {
+            let mm = mlist[scoped_idx[si]];
+            let mrc = scoped_rc[si];
             if mrc == 12 {
                 rep.mutants_killed += 1;
             } else if mrc == 0 {
-                rep.mutants_survived += 1;
-                push_finding(rep, "HIGH", "MUTANT", t_spec_norm, mm.line, rep.head_sha7,
-                             str("Surviving ", mm.kind_buf[..mm.kind_len], " mutant in `", mm.op_buf[..mm.op_len], "`"),
-                             str("Mutant #", mm.id, " survived in ", base_name(t_cfg_norm), " (strengthen invariant or remove dead guard)"));
+                // Stage 48A (`CP-168b`): Zero-BFS `tla_sts1` Survivor Equivalence Probe!
+                var probe_verdict: u8[>..] = [];
+                var probe_witness: i64 = -1;
+                var probe_scanned: i64 = 0;
+                if file_exists(sts_file) {
+                    var pkey: u8[>..] = [];
+                    cas::key_hex3("tla_probe1", closure_hex, str(mm.id, ":", mm.kind_buf[..mm.kind_len]), str(opts.max_states), pkey);
+                    var pjson: u8[>..] = [];
+                    if opts.no_cache || !cas::get(pkey, "json", pjson, cas_base) || pjson.len == 0 {
+                        let mid_p = str(mm.id);
+                        var pv: (const u8[:])[>..] = [tools.tlc, "--load-sts", sts_file, "--probe-mutant", mid_p];
+                        for li in 0..csr::csr_len(lib_dirs) { pv.push("--lib"); pv.push(csr::csr_get(lib_dirs, li)); }
+                        pv.push(t_spec_norm);
+                        if t_cfg_norm.len > 0 { pv.push(t_cfg_norm); }
+                        var perr: u8[>..] = [];
+                        let prc = proc::run_args(pv, pjson, perr, "", "", opts.timeout_ms);
+                        if prc == 0 && pjson.len > 0 && !opts.no_cache {
+                            let _ = cas::put(pkey, "json", pjson, cas_base);
+                        }
+                    }
+                    if pjson.len > 0 && pjson[0] == '{' {
+                        var pr = json::reader(pjson);
+                        var psb: u8[>..] = [];
+                        json::each_member(pr) { pk =>
+                            if pk == "verdict" { psb.clear(); probe_verdict.append(json::read_string(pr, psb)); }
+                            else if pk == "witness_idx" { probe_witness = json::read_int(pr); }
+                            else if pk == "states_scanned" { probe_scanned = json::read_int(pr); }
+                            else { json::skip(pr); }
+                        };
+                    }
+                }
+                if probe_verdict == "EQUIVALENT_IN_CFG" {
+                    rep.mutants_equivalent += 1;
+                    push_finding(rep, "INFO", "EQUIVALENT_MUTANT", t_spec_norm, mm.line, rep.head_sha7,
+                                 str("Equivalent ", mm.kind_buf[..mm.kind_len], " mutant in `", mm.op_buf[..mm.op_len], "` (seen_not_listed)"),
+                                 str("EQUIVALENT_IN_CFG over ", probe_scanned, " states (0 BFS) in ", base_name(t_cfg_norm)));
+                } else {
+                    rep.mutants_survived += 1;
+                    var det: u8[>..] = [];
+                    if probe_verdict == "PROBE_VIOLATED" {
+                        format(det, "PROBE_VIOLATED (witness_idx=", probe_witness, ", scanned=", probe_scanned,
+                               ") for mutant #", mm.id, " in ", base_name(t_cfg_norm));
+                    } else if probe_verdict == "PROBE_INCONCLUSIVE" {
+                        format(det, "PROBE_INCONCLUSIVE for mutant #", mm.id, " in ", base_name(t_cfg_norm),
+                               " (fail-closed; add \\* @domain or strengthen invariant)");
+                    } else {
+                        format(det, "Mutant #", mm.id, " survived in ", base_name(t_cfg_norm),
+                               " (strengthen invariant or remove dead guard)");
+                    }
+                    push_finding(rep, "HIGH", "MUTANT", t_spec_norm, mm.line, rep.head_sha7,
+                                 str("Surviving ", mm.kind_buf[..mm.kind_len], " mutant in `", mm.op_buf[..mm.op_len], "`"),
+                                 det);
+                }
             } else if mrc == 2 {
-                // Zero silently skipped cells: record explicit INFO for invalid/unapplicable mutant cell!
                 push_finding(rep, "INFO", "MUTANT", t_spec_norm, mm.line, rep.head_sha7,
                              str("Inapplicable ", mm.kind_buf[..mm.kind_len], " mutant in `", mm.op_buf[..mm.op_len], "`"),
                              str("Mutant #", mm.id, " exited 2 (eval/domain inapplicable) in ", base_name(t_cfg_norm)));
             } else {
-                // Fail closed on mutant runtime error, state-budget cap (13), or timeout (-2/124) — 0 silent skips!
                 push_finding(rep, "HIGH", "MUTANT", t_spec_norm, mm.line, rep.head_sha7,
                              str("Mutant cell failed/budgeted (rc=", mrc, ") in `", mm.op_buf[..mm.op_len], "`"),
                              str("Mutant #", mm.id, " (", mm.kind_buf[..mm.kind_len], ") did not cleanly kill/survive in ", base_name(t_cfg_norm)));
+            }
+        }
+
+        // 4c. Stage 48A (`CP-168b`): Unique-Variable Coverage `U(I_k)` Guarded Redundancy via `PartialActionRetain`!
+        if audit_json.len > 0 && audit_json[0] == '{' {
+            var ivr = json::reader(audit_json);
+            var isb: u8[>..] = [];
+            json::each_member(ivr) { ik =>
+                if ik == "invariant_vars" {
+                    json::each_element(ivr) {
+                        var iname: u8[>..] = [];
+                        var uvars = csr::CsrBytes {};
+                        json::each_member(ivr) { fk =>
+                            if fk == "name" { isb.clear(); iname.append(json::read_string(ivr, isb)); }
+                            else if fk == "unique_vars" {
+                                json::each_element(ivr) {
+                                    isb.clear();
+                                    let uv = json::read_string(ivr, isb);
+                                    if uv.len > 0 { let _ = csr::csr_push(uvars, uv); }
+                                };
+                            } else { json::skip(ivr); }
+                        };
+                        if iname.len > 0 && csr::csr_len(uvars) > 0 {
+                            for uvi in 0..csr::csr_len(uvars) {
+                                let uvar0 = csr::csr_get(uvars, uvi);
+                                var pr_key: u8[>..] = [];
+                                cas::key_hex3("tla_par_ret1", closure_hex, uvar0, str(opts.max_states), pr_key);
+                                var pr_rc: i64 = -1;
+                                var pr_c: u8[>..] = [];
+                                if !opts.no_cache && cas::get(pr_key, "json", pr_c, cas_base) && pr_c.len > 0 {
+                                    var cr = json::reader(pr_c);
+                                    json::each_member(cr) { ck => if ck == "rc" { pr_rc = json::read_int(cr); } else { json::skip(cr); } };
+                                } else {
+                                    let ms_s2 = str(opts.max_states);
+                                    var prv: (const u8[:])[>..] = [tools.tlc, "--exact", "--partial-retain-var", uvar0, "--format=json"];
+                                    for li in 0..csr::csr_len(lib_dirs) { prv.push("--lib"); prv.push(csr::csr_get(lib_dirs, li)); }
+                                    if opts.max_states > 0 { prv.push("--max-states"); prv.push(ms_s2); }
+                                    prv.push(t_spec_norm);
+                                    if t_cfg_norm.len > 0 { prv.push(t_cfg_norm); }
+                                    var pro: u8[>..] = [];
+                                    var pre: u8[>..] = [];
+                                    pr_rc = proc::run_args(prv, pro, pre, "", "", opts.timeout_ms);
+                                    if !opts.no_cache && (pr_rc == 0 || pr_rc == 12 || pr_rc == 2) {
+                                        let _ = cas::put(pr_key, "json", str("{\"rc\":", pr_rc, "}"), cas_base);
+                                    }
+                                }
+                                if pr_rc == 12 {
+                                    push_finding(rep, "VERIFIED", "INV_GUARDED", t_spec_norm, 1, rep.head_sha7,
+                                                 str("Invariant `", iname, "` uniquely guards `", uvar0, "` (PartialActionRetain killed)"),
+                                                 str("U(", iname, ")={", uvar0, "} preserved against false redundancy pruning"));
+                                } else if pr_rc == 0 {
+                                    push_finding(rep, "MED", "REDUNDANCY", t_spec_norm, 1, rep.head_sha7,
+                                                 str("Invariant `", iname, "` did not catch PartialActionRetain on unique var `", uvar0, "`"),
+                                                 str("PartialActionRetain mutant on `", uvar0, "` survived in ", base_name(t_cfg_norm)));
+                                } else if pr_rc == 2 {
+                                    push_finding(rep, "INFO", "INV_GUARDED", t_spec_norm, 1, rep.head_sha7,
+                                                 str("PartialActionRetain inapplicable on `", uvar0, "` (rc=2)"),
+                                                 str("No primed assignment or domain < 2 for `", uvar0, "` in ", base_name(t_cfg_norm)));
+                                } else {
+                                    push_finding(rep, "HIGH", "INV_GUARDED", t_spec_norm, 1, rep.head_sha7,
+                                                 str("PartialActionRetain failed/budgeted (rc=", pr_rc, ") on `", uvar0, "`"),
+                                                 str("Check timeout or state budget for `", uvar0, "` in ", base_name(t_cfg_norm)));
+                                }
+                            }
+                        }
+                    };
+                } else { json::skip(ivr); }
+            };
+        }
+
+        // 4d. Stage 48A (`CP-168b`): Size-1 -> Size-2 Bound Escalation (+ `\* @mutex` pairwise guard)!
+        if t_cfg_norm.len > 0 && file_exists(t_cfg_norm) {
+            var cfg_raw: u8[>..] = [];
+            var spec_raw: u8[>..] = [];
+            let has_cfg = read_file(t_cfg_norm, cfg_raw);
+            let has_spec = read_file(t_spec_norm, spec_raw);
+            let wants_pair = has_spec && (find(spec_raw, "@mutex") >= 0 || find(spec_raw, "Cardinality") >= 0
+                                          || find(spec_raw, "\\A ") >= 0);
+            if has_cfg && wants_pair {
+                var p: i64 = 0;
+                var esc_tried: i64 = 0;
+                while p < cfg_raw.len && esc_tried < 4 {
+                    let nl = find_byte(cfg_raw[p..], '\n');
+                    let e = if nl < 0 { cfg_raw.len } else { p + nl };
+                    let line = trim_crlf(cfg_raw[p..e]);
+                    p = if e < cfg_raw.len { e + 1 } else { e };
+                    var ck: u8[>..] = [];
+                    let mv, okm = parse_cfg_const_metric(line, ck);
+                    if okm && mv == 1 && ck.len > 0 {
+                        esc_tried += 1;
+                        let eq = find_byte(line, '=');
+                        var ov: u8[>..] = [];
+                        if eq >= 0 && find_byte(line[eq + 1..], '{') >= 0 {
+                            let lb = eq + 1 + find_byte(line[eq + 1..], '{');
+                            let rb_rel = find_byte(line[lb + 1..], '}');
+                            let elem1 = if rb_rel > 0 { trim(line[lb + 1..lb + 1 + rb_rel]) } else { "n1" };
+                            format(ov, ck, "={", elem1, ",", elem1, "_2}");
+                        } else {
+                            format(ov, ck, "=2");
+                        }
+                        var bkey: u8[>..] = [];
+                        cas::key_hex3("tla_bound2", closure_hex, ov, "10000", bkey);
+                        var brc: i64 = -1;
+                        var bc: u8[>..] = [];
+                        if !opts.no_cache && cas::get(bkey, "json", bc, cas_base) && bc.len > 0 {
+                            var cr = json::reader(bc);
+                            json::each_member(cr) { k => if k == "rc" { brc = json::read_int(cr); } else { json::skip(cr); } };
+                        } else {
+                            var bv: (const u8[:])[>..] = [tools.tlc, "--exact", "--max-states", "10000", "--override", ov, "--format=json"];
+                            for li in 0..csr::csr_len(lib_dirs) { bv.push("--lib"); bv.push(csr::csr_get(lib_dirs, li)); }
+                            bv.push(t_spec_norm);
+                            bv.push(t_cfg_norm);
+                            var bo: u8[>..] = [];
+                            var be: u8[>..] = [];
+                            brc = proc::run_args(bv, bo, be, "", "", opts.timeout_ms);
+                            if !opts.no_cache && (brc == 0 || brc == 12 || brc == 13) {
+                                let _ = cas::put(bkey, "json", str("{\"rc\":", brc, "}"), cas_base);
+                            }
+                        }
+                        if brc == 12 {
+                            push_finding(rep, "BLOCKER", "BOUND_ESCALATION", t_cfg_norm, 1, rep.head_sha7,
+                                         str("Size-1 -> Size-2 bound escalation caught violation (", ov, ")"),
+                                         str("Constant `", ck, "` at size 1 masked a pairwise/mutex bug exposed at size 2 in ", base_name(t_cfg_norm)));
+                        } else if brc == 0 {
+                            push_finding(rep, "VERIFIED", "BOUND_ESCALATION", t_cfg_norm, 1, rep.head_sha7,
+                                         str("Size-1 -> Size-2 bound escalation passed (", ov, ")"),
+                                         str("No pairwise violation found when escalating `", ck, "` from 1 to 2"));
+                        } else if brc == 13 {
+                            push_finding(rep, "INFO", "BOUND_ESCALATION", t_cfg_norm, 1, rep.head_sha7,
+                                         str("Size-1 -> Size-2 bound escalation reached 10k-state budget (", ov, ")"),
+                                         str("No violation in first 10k states after escalating `", ck, "` from 1 to 2"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4e. Stage 50A-2 (`46A` Trace Validation via `tla_trace1` CAS — `<50 ms` cold / `<2 ms` warm, never negative-oracled by small `.cfg` `tla_sts1`!)
+        if opts.trace_path.len > 0 {
+            let no_libs_tr: u8[][>..] = [];
+            let tr_rc, tr_out = trace_validate_opts(t_spec_norm, t_cfg_norm, opts.trace_path, 2, "json", opts.tlc_bin, opts.timeout_ms, no_libs_tr[..], false, true, opts.no_cache);
+            if tr_rc == 0 {
+                push_finding(rep, "VERIFIED", "TRACE_PARITY", t_spec_norm, 1, rep.head_sha7,
+                             str("Production/replay trace matched spec (", base_name(opts.trace_path), ")"),
+                             str("tla_trace1 CAS verified trace parity + coverage for ", base_name(t_spec_norm)));
+            } else {
+                push_finding(rep, "BLOCKER", "TRACE_PARITY", t_spec_norm, 1, rep.head_sha7,
+                             str("Production/replay trace violated spec (", base_name(opts.trace_path), ", rc=", tr_rc, ")"),
+                             if tr_out.len > 0 { tr_out[..if tr_out.len > 300 { 300 } else { tr_out.len }] } else { "trace validation failed" });
             }
         }
     }

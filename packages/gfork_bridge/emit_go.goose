@@ -178,6 +178,24 @@ fn emit_go_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&, out
                         "\t\t", pn, "Ptr = unsafe.Pointer(&", pn, "[0])\n",
                         "\t}\n");
         }
+        for pa in 0..m.params.len {
+            let pma = m.params[pa];
+            if pma.fn_idx != fi || (!pma.is_const_slice && !pma.is_mut_slice) { continue; }
+            for pb in pa + 1..m.params.len {
+                let pmb = m.params[pb];
+                if pmb.fn_idx != fi || (!pmb.is_const_slice && !pmb.is_mut_slice) { continue; }
+                if !pma.is_distinct && !pmb.is_distinct { continue; }
+                let na = abi_model::sget(pool, pma.name_idx);
+                let nb = abi_model::sget(pool, pmb.name_idx);
+                let ea0 = abi_model::scalar_size(abi_model::sget(pool, pma.elem_type_idx));
+                let eb0 = abi_model::scalar_size(abi_model::sget(pool, pmb.elem_type_idx));
+                let ea: i64 = if ea0 > 0 { ea0 } else { 1 };
+                let eb: i64 = if eb0 > 0 { eb0 } else { 1 };
+                let zret: const u8[:] = if ridx < 0 { "" } else if has_slice_ret { "nil, " } else if abi_model::sget(pool, m.rets[ridx].type_idx) == "bool" { "false, " } else { "0, " };
+                format(out, "\tif len(", na, ") > 0 && len(", nb, ") > 0 && uintptr(", na, "Ptr) < uintptr(", nb, "Ptr)+uintptr(len(", nb, "))*", eb, " && uintptr(", nb, "Ptr) < uintptr(", na, "Ptr)+uintptr(len(", na, "))*", ea, " {\n",
+                            "\t\treturn ", zret, "errors.New(\"distinct slice overlap: ", na, " and ", nb, "\")\n\t}\n");
+            }
+        }
         if has_slice_ret { out.append("\tvar outLen int64\n"); }
         if ridx >= 0 { out.append("\tres := "); } else { out.append("\t"); }
         format(out, "g.fn_", fnm, "(");

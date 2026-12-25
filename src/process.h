@@ -38,6 +38,9 @@ intptr_t SpawnPassthrough(const vector<string> &argv);
 // Terminates and reaps a child started by SpawnPassthrough (no-op if handle == 0).
 void StopChild(intptr_t child);
 
+// A file eligible for program lookup, including execute permission on Unix.
+bool IsProgramFile(const string &path);
+
 // The full path of the program `name` on PATH, or on `path` (a list in PATH's
 // form) where that is given, or "" when there is none. On Windows a name
 // without an extension is tried with the ones PATHEXT lists (.exe, .cmd,

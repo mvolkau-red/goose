@@ -2307,7 +2307,7 @@ fn emit_policies_and_migrations() {
             var p0_var: i64 = 0;
             for p in params_m {
                 if p.fn_ == m_fi {
-                    if pcnt == 0 { p0_ty = decl_str(pool, p.ty); p0_var = p.isvar; }
+                    if pcnt == 0 { p0_ty = decl_str(pool, p.ty); p0_var = p.isvar & 1; }
                     pcnt += 1;
                 }
             }

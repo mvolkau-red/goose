@@ -134,6 +134,99 @@ fn bellman_state_best(m: const MdpGraph&, s: i64, vals: const f64[:],
     return best, best_c;
 }
 
+// Stage 50A-2 (`CP-186c` + `CP-191`): Pure stack-only Bellman backup (`k <= 32`) + `par simd for`
+// ping-pong Jacobi sweep (`distinct` src/dst, split `max_diff` outside `par simd for`).
+pure fn bellman_state_stack32(s_off: const i64[:], c_off: const i64[:], e_dst: const u32[:],
+                              e_prob_lo: const f64[:], e_prob_hi: const f64[:], is_exact: bool,
+                              s: i64, vals: const f64[:], max_pol: bool, max_nat: bool,
+                              round_up: bool) -> f64 {
+    let c0 = s_off[s];
+    let c1 = s_off[s + 1];
+    if c0 >= c1 { return if round_up { 1.0 } else { 0.0 }; }
+    var best = imdp_choice_eval_stack32(c_off, e_dst, e_prob_lo, e_prob_hi, is_exact, c0, vals, max_nat, round_up);
+    for c in (c0 + 1)..c1 {
+        let v = imdp_choice_eval_stack32(c_off, e_dst, e_prob_lo, e_prob_hi, is_exact, c, vals, max_nat, round_up);
+        if max_pol {
+            if v > best { best = v; }
+        } else {
+            if v < best { best = v; }
+        }
+    }
+    return best;
+}
+
+pure fn mdp_max_choice_k(m: const MdpGraph&) -> i64 {
+    var mk: i64 = 0;
+    for c in 0..m.c_act.len {
+        let k = m.c_off[c + 1] - m.c_off[c];
+        if k > mk { mk = k; }
+    }
+    return mk;
+}
+
+// Disjoint ping-pong Bellman step over `0..dst.len` (mono_mode: 1 = max(old, nv), -1 = min(old, nv), 0 = replace).
+fn prism_bellman_par_step(s_off: const i64[:], c_off: const i64[:], e_dst: const u32[:],
+                          e_prob_lo: const f64[:], e_prob_hi: const f64[:], is_exact: bool,
+                          qs0: const u8[:], qs1: const u8[:],
+                          src: const f64[:], dst: distinct f64[:],
+                          max_pol: bool, max_nat: bool, round_up: bool, mono_mode: i64) {
+    #if TARGET_OS != "wasi" {
+        par simd for s in 0..dst.len {
+            if qs1[s] != 0 {
+                dst[s] = 1.0;
+            } else if qs0[s] != 0 {
+                dst[s] = 0.0;
+            } else {
+                let old_v = src[s];
+                let nv = bellman_state_stack32(s_off, c_off, e_dst, e_prob_lo, e_prob_hi,
+                                               is_exact, s, src, max_pol, max_nat, round_up);
+                if mono_mode > 0 { dst[s] = if nv > old_v { nv } else { old_v }; }
+                else if mono_mode < 0 { dst[s] = if nv < old_v { nv } else { old_v }; }
+                else { dst[s] = nv; }
+            }
+        }
+    } else {
+        for s in 0..dst.len {
+            if qs1[s] != 0 { dst[s] = 1.0; }
+            else if qs0[s] != 0 { dst[s] = 0.0; }
+            else {
+                let old_v = src[s];
+                let nv = bellman_state_stack32(s_off, c_off, e_dst, e_prob_lo, e_prob_hi,
+                                               is_exact, s, src, max_pol, max_nat, round_up);
+                if mono_mode > 0 { dst[s] = if nv > old_v { nv } else { old_v }; }
+                else if mono_mode < 0 { dst[s] = if nv < old_v { nv } else { old_v }; }
+                else { dst[s] = nv; }
+            }
+        }
+    }
+}
+
+// Parallel inductive upper-bound check: returns count of states where T(cand_u)[s] > cand_u[s].
+fn prism_ovi_inductive_violations(s_off: const i64[:], c_off: const i64[:], e_dst: const u32[:],
+                                  e_prob_lo: const f64[:], e_prob_hi: const f64[:], is_exact: bool,
+                                  qs0: const u8[:], qs1: const u8[:], cand_u: const f64[:],
+                                  max_pol: bool, max_nat: bool) -> i64 {
+    var bad: i64 = 0;
+    #if TARGET_OS != "wasi" {
+        par for s in 0..cand_u.len {
+            if qs0[s] == 0 && qs1[s] == 0 {
+                let tu = bellman_state_stack32(s_off, c_off, e_dst, e_prob_lo, e_prob_hi,
+                                               is_exact, s, cand_u, max_pol, max_nat, true);
+                if tu > cand_u[s] { bad += 1; }
+            }
+        }
+    } else {
+        for s in 0..cand_u.len {
+            if qs0[s] == 0 && qs1[s] == 0 {
+                let tu = bellman_state_stack32(s_off, c_off, e_dst, e_prob_lo, e_prob_hi,
+                                               is_exact, s, cand_u, max_pol, max_nat, true);
+                if tu > cand_u[s] { bad += 1; }
+            }
+        }
+    }
+    return bad;
+}
+
 // One Bellman backup for state `s` under `max_pol` (policy) x `max_nat` (nature) x `round_up`.
 fn bellman_state(m: const MdpGraph&, s: i64, vals: const f64[:],
                  max_pol: bool, max_nat: bool, round_up: bool, scratch: i64[>..]&) -> f64 {
@@ -172,41 +265,62 @@ fn prism_bounded_reach(m: const MdpGraph&, targets: const u8[:], horizon: i64,
     let max_pol = mode_max_policy(mode);
     let max_nat = mode_max_nature(mode);
 
-    // Stage 44B (`CP-134`): `step & 1` ping-pong buffers (0 per-step array copies!).
-    var lo_buf: f64[>..] = [];
-    var hi_buf: f64[>..] = [];
-    lo_buf.resize(n * 2, 0.0);
-    hi_buf.resize(n * 2, 0.0);
+    // Stage 50A-2 (`CP-186c` + `CP-191`): Distinct ping-pong arrays (`lo_a`/`lo_b`, `hi_a`/`hi_b`)
+    // so `par simd for` proves disjointness statically with 0 copies and 0 extra RAM!
+    var lo_a: f64[>..] = [];
+    var lo_b: f64[>..] = [];
+    var hi_a: f64[>..] = [];
+    var hi_b: f64[>..] = [];
+    lo_a.resize(n, 0.0);
+    lo_b.resize(n, 0.0);
+    hi_a.resize(n, 0.0);
+    hi_b.resize(n, 0.0);
     for s in 0..n {
         if targets[s] != 0 {
-            lo_buf[s] = 1.0;
-            hi_buf[s] = 1.0;
-            lo_buf[n + s] = 1.0;
-            hi_buf[n + s] = 1.0;
+            lo_a[s] = 1.0; lo_b[s] = 1.0;
+            hi_a[s] = 1.0; hi_b[s] = 1.0;
         }
     }
 
     var scratch: i64[>..] = [];
+    let use_par = n >= 128 && mdp_max_choice_k(m) <= 32;
+    var zeros_u8: u8[>..] = [];
+    if use_par { zeros_u8.resize(n, 0); }
     for step in 0..horizon {
-        let src = (step & 1) * n;
-        let dst = ((step + 1) & 1) * n;
-        for s in 0..n {
-            if targets[s] != 0 {
-                lo_buf[dst + s] = 1.0;
-                hi_buf[dst + s] = 1.0;
+        let even = (step & 1) == 0;
+        if use_par {
+            if even {
+                prism_bellman_par_step(m.s_off[..], m.c_off[..], m.e_dst[..], m.e_prob_lo[..], m.e_prob_hi[..],
+                                       m.is_exact, zeros_u8[..], targets, lo_a[..], lo_b[..], max_pol, max_nat, false, 0);
+                prism_bellman_par_step(m.s_off[..], m.c_off[..], m.e_dst[..], m.e_prob_lo[..], m.e_prob_hi[..],
+                                       m.is_exact, zeros_u8[..], targets, hi_a[..], hi_b[..], max_pol, max_nat, true, 0);
+                for s in 0..n { if lo_b[s] > hi_b[s] { return res; } }
             } else {
-                let nlo = bellman_state(m, s, lo_buf[src..src + n], max_pol, max_nat, false, scratch);
-                let nhi = bellman_state(m, s, hi_buf[src..src + n], max_pol, max_nat, true, scratch);
-                if nlo > nhi { return res; } // Fail-closed on unexpected interval inversion!
-                lo_buf[dst + s] = nlo;
-                hi_buf[dst + s] = nhi;
+                prism_bellman_par_step(m.s_off[..], m.c_off[..], m.e_dst[..], m.e_prob_lo[..], m.e_prob_hi[..],
+                                       m.is_exact, zeros_u8[..], targets, lo_b[..], lo_a[..], max_pol, max_nat, false, 0);
+                prism_bellman_par_step(m.s_off[..], m.c_off[..], m.e_dst[..], m.e_prob_lo[..], m.e_prob_hi[..],
+                                       m.is_exact, zeros_u8[..], targets, hi_b[..], hi_a[..], max_pol, max_nat, true, 0);
+                for s in 0..n { if lo_a[s] > hi_a[s] { return res; } }
+            }
+        } else {
+            for s in 0..n {
+                if targets[s] != 0 {
+                    if even { lo_b[s] = 1.0; hi_b[s] = 1.0; } else { lo_a[s] = 1.0; hi_a[s] = 1.0; }
+                } else {
+                    let nlo = bellman_state(m, s, if even { lo_a[..] } else { lo_b[..] }, max_pol, max_nat, false, scratch);
+                    let nhi = bellman_state(m, s, if even { hi_a[..] } else { hi_b[..] }, max_pol, max_nat, true, scratch);
+                    if nlo > nhi { return res; } // Fail-closed on unexpected interval inversion!
+                    if even { lo_b[s] = nlo; hi_b[s] = nhi; } else { lo_a[s] = nlo; hi_a[s] = nhi; }
+                }
             }
         }
     }
 
-    let fin = (horizon & 1) * n;
     let empty_map: i64[0] = [];
-    let p_lo, p_hi = init_bracket(m.n_init, empty_map[..], lo_buf[fin..fin + n], hi_buf[fin..fin + n], max_pol);
+    let fin_even = (horizon & 1) == 0;
+    let p_lo, p_hi = init_bracket(m.n_init, empty_map[..],
+                                  if fin_even { lo_a[..] } else { lo_b[..] },
+                                  if fin_even { hi_a[..] } else { hi_b[..] }, max_pol);
     res.p_lo = p_lo;
     res.p_hi = p_hi;
     res.iters = horizon;
@@ -253,6 +367,13 @@ fn solve_reach_core_impl(gm: const MdpGraph&, n_init: i64, s2q: const i64[:],
 
     var scratch: i64[>..] = [];
     var iters: i64 = 0;
+    let use_par = qn >= 128 && mdp_max_choice_k(gm) <= 32;
+    var lo_tmp: f64[>..] = [];
+    var hi_tmp: f64[>..] = [];
+    if use_par {
+        lo_tmp.resize(qn, 0.0);
+        hi_tmp.resize(qn, 1.0);
+    }
 
     if cfg.use_ovi {
         let vi_tol = cfg.eps * 0.25;
@@ -260,14 +381,24 @@ fn solve_reach_core_impl(gm: const MdpGraph&, n_init: i64, s2q: const i64[:],
         var converged_lo = false;
         while iters < ovi_budget {
             var max_diff: f64 = 0.0;
-            for s in 0..qn {
-                if qs0[s] != 0 || qs1[s] != 0 { continue; }
-                let old_v = lo[s];
-                let nv = bellman_state(gm, s, lo[..], max_pol, max_nat, false, scratch);
-                if nv > old_v {
-                    let d = nv - old_v;
+            if use_par {
+                prism_bellman_par_step(gm.s_off[..], gm.c_off[..], gm.e_dst[..], gm.e_prob_lo[..], gm.e_prob_hi[..],
+                                       gm.is_exact, qs0, qs1, lo[..], lo_tmp[..], max_pol, max_nat, false, 1);
+                for s in 0..qn {
+                    let d = lo_tmp[s] - lo[s];
                     if d > max_diff { max_diff = d; }
-                    lo[s] = nv;
+                    lo[s] = lo_tmp[s];
+                }
+            } else {
+                for s in 0..qn {
+                    if qs0[s] != 0 || qs1[s] != 0 { continue; }
+                    let old_v = lo[s];
+                    let nv = bellman_state(gm, s, lo[..], max_pol, max_nat, false, scratch);
+                    if nv > old_v {
+                        let d = nv - old_v;
+                        if d > max_diff { max_diff = d; }
+                        lo[s] = nv;
+                    }
                 }
             }
             iters += 1;
@@ -292,12 +423,18 @@ fn solve_reach_core_impl(gm: const MdpGraph&, n_init: i64, s2q: const i64[:],
                     }
                 }
                 var inductive = true;
-                for s in 0..qn {
-                    if qs0[s] != 0 || qs1[s] != 0 { continue; }
-                    let tu = bellman_state(gm, s, cand_u[..], max_pol, max_nat, true, scratch);
-                    if tu > cand_u[s] {
-                        inductive = false;
-                        break;
+                if use_par {
+                    inductive = prism_ovi_inductive_violations(gm.s_off[..], gm.c_off[..], gm.e_dst[..],
+                                    gm.e_prob_lo[..], gm.e_prob_hi[..], gm.is_exact, qs0, qs1,
+                                    cand_u[..], max_pol, max_nat) == 0;
+                } else {
+                    for s in 0..qn {
+                        if qs0[s] != 0 || qs1[s] != 0 { continue; }
+                        let tu = bellman_state(gm, s, cand_u[..], max_pol, max_nat, true, scratch);
+                        if tu > cand_u[s] {
+                            inductive = false;
+                            break;
+                        }
                     }
                 }
                 iters += 1;
@@ -321,19 +458,37 @@ fn solve_reach_core_impl(gm: const MdpGraph&, n_init: i64, s2q: const i64[:],
 
     while iters < cfg.max_iters {
         var max_gap: f64 = 0.0;
-        for s in 0..qn {
-            if qs0[s] != 0 || qs1[s] != 0 { continue; }
-            let nlo = bellman_state(gm, s, lo[..], max_pol, max_nat, false, scratch);
-            let nhi = bellman_state(gm, s, hi[..], max_pol, max_nat, true, scratch);
-            if nlo > lo[s] { lo[s] = nlo; }
-            if nhi < hi[s] { hi[s] = nhi; }
-            if lo[s] > hi[s] {
-                res.iters = iters;
-                res.verdict = .Inconclusive;
-                return;
+        if use_par {
+            prism_bellman_par_step(gm.s_off[..], gm.c_off[..], gm.e_dst[..], gm.e_prob_lo[..], gm.e_prob_hi[..],
+                                   gm.is_exact, qs0, qs1, lo[..], lo_tmp[..], max_pol, max_nat, false, 1);
+            prism_bellman_par_step(gm.s_off[..], gm.c_off[..], gm.e_dst[..], gm.e_prob_lo[..], gm.e_prob_hi[..],
+                                   gm.is_exact, qs0, qs1, hi[..], hi_tmp[..], max_pol, max_nat, true, -1);
+            for s in 0..qn {
+                lo[s] = lo_tmp[s];
+                hi[s] = hi_tmp[s];
+                if lo[s] > hi[s] {
+                    res.iters = iters;
+                    res.verdict = .Inconclusive;
+                    return;
+                }
+                let gap = hi[s] - lo[s];
+                if gap > max_gap { max_gap = gap; }
             }
-            let gap = hi[s] - lo[s];
-            if gap > max_gap { max_gap = gap; }
+        } else {
+            for s in 0..qn {
+                if qs0[s] != 0 || qs1[s] != 0 { continue; }
+                let nlo = bellman_state(gm, s, lo[..], max_pol, max_nat, false, scratch);
+                let nhi = bellman_state(gm, s, hi[..], max_pol, max_nat, true, scratch);
+                if nlo > lo[s] { lo[s] = nlo; }
+                if nhi < hi[s] { hi[s] = nhi; }
+                if lo[s] > hi[s] {
+                    res.iters = iters;
+                    res.verdict = .Inconclusive;
+                    return;
+                }
+                let gap = hi[s] - lo[s];
+                if gap > max_gap { max_gap = gap; }
+            }
         }
         iters += 1;
 

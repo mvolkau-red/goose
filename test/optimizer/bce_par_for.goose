@@ -1,44 +1,46 @@
 // Chunk-sound BCE fact propagation into par for thunks.
 // Every annotation is verified by `goose --bce-test`.
 
-fn add_arrays(out: i64[>..]&, a: const i64[:], b: const i64[:]) {
+fn add_arrays(out: distinct i64[>..]&, a: const i64[:], b: const i64[:]) {
     assert(a.len == out.len && b.len == out.len);
     par simd for i in out.len {
         out[i] = a[i] + b[i];                 // bce:elide
     }
 }
 
-fn scaled_range(out: i64[>..]&, a: const i64[:], n: i64) {
+fn scaled_range(out: distinct i64[>..]&, a: const i64[:], n: i64) {
     assert(n >= 0 && n <= out.len && n <= a.len);
     par for i in 0..n {
         out[i] = a[i] * 3;                    // bce:elide
     }
 }
 
-fn shifted_window(out: i64[>..]&, a: const i64[:]) {
+fn shifted_window(out: distinct i64[>..]&, a: const i64[:]) {
     assert(a.len == out.len);
     par for i in 1..out.len {
         out[i] = a[i - 1] + a[i];             // bce:elide
     }
 }
 
-fn by_ref_iter(out: i64[>..]&, a: const i64[:]) {
+fn by_ref_iter(out: distinct i64[>..]&, a: const i64[:]) {
     assert(a.len == out.len);
-    par for &x, i in out {                    // bce:elide
-        x = i + 1;
+    par for &x, i in out {
+        x = a[i] + 1;                         // bce:elide
     }
 }
 
 fn par_reduce_dot(a: const i64[:], b: const i64[:]) -> i64 {
     assert(a.len == b.len);
-    return par simd for i in a.len reduce(+) {
-        a[i] * b[i]                           // bce:elide
-    };
+    var acc: i64 = 0;
+    par simd for i in a.len {
+        acc += a[i] * b[i];                   // bce:elide
+    }
+    return acc;
 }
 
 // Soundness: an unrelated array whose length is NOT proven >= out.len must
 // keep its bounds check inside the par thunk (called with two different lengths).
-fn unproved_len(out: i64[>..]&, other: const i64[:]) {
+fn unproved_len(out: distinct i64[>..]&, other: const i64[:]) {
     par for i in out.len {
         let v = other[i];                     // bce:keep
         out[i] = v;                           // bce:elide
@@ -48,7 +50,7 @@ fn unproved_len(out: i64[>..]&, other: const i64[:]) {
 // Soundness: upper bound on `from` (0) must NOT leak to `__lo`, so `i + 1`
 // inside `par for i in 0..out.len - 1` is proven ONLY because `__hi <= out.len - 1`,
 // whereas `a[i]` inside `par for i in 0..k` with unknown `k` stays checked.
-fn tail_elide_and_keep(out: i64[>..]&, a: const i64[:], n_box: const i64[:]) {
+fn tail_elide_and_keep(out: distinct i64[>..]&, a: const i64[:], n_box: const i64[:]) {
     assert(a.len == out.len);
     if out.len >= 2 {
         par for i in 0..out.len - 1 {

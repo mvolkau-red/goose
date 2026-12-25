@@ -588,7 +588,19 @@ fn scrub_payload(key: const u8[:], val: const u8[:], salt: const u8[:],
                     }
                     break;
                 }
-                if c == ';' || c == '&' || c == ',' || c == '\n' || c == ' ' || c == '\t' { break; }
+                if c == ';' || c == '&' || c == ',' || c == '\n' { break; }
+                // Split on spaces ONLY when the next token starts a new `key=val` pair (so multi-word PII values stay intact!).
+                if c == ' ' || c == '\t' {
+                    if !saw_eq { break; }
+                    var pk = sep + 1;
+                    while pk < val.len && (val[pk] == ' ' || val[pk] == '\t') { pk += 1; }
+                    var scan = pk;
+                    while scan < val.len && val[scan] != '=' && val[scan] != ';' && val[scan] != '&' &&
+                          val[scan] != ',' && val[scan] != '\n' && val[scan] != ' ' && val[scan] != '\t' {
+                        scan += 1;
+                    }
+                    if scan > pk && scan < val.len && val[scan] == '=' { break; }
+                }
             }
             sep += 1;
         }
@@ -992,11 +1004,11 @@ fn run_selftest() -> bool {
 }
 
 fn print_usage() {
-    print("Usage: goose run tools/replay.goose -- [--selftest] [--branch <src>] [--replay-branch <dst> --signer-key <64B>]\n",
+    print("Usage: goose run tools/replay.goose -- [--selftest|--self-test] [--branch <src>] [--replay-branch <dst> --signer-key <64B>]\n",
           "  [--signer-pub <32B>] [--aead-key-hex <64hex> --tenant-id <N> --epoch <N>] [--lsn <start..end>]\n",
-          "  [--s3-endpoint <url> --bucket <bkt> [--allow-local] [--access-key AK] [--secret-key SK]] [--wal <file>]\n",
-          "  [--target <app.goose>] [--out-scenario <file.goose>] [--out-mermaid <file.mmd>]\n",
-          "  [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json]\n");
+          "  [--s3-endpoint <url> --bucket <bkt> [--region <r>] [--salt <s|GFORK_REPLAY_SALT>] [--allow-local] [--access-key AK] [--secret-key SK]]\n",
+          "  [--wal <file>] [--target <app.goose>] [--out-scenario <file.goose>] [--out-mermaid <file.mmd>] [--out-trace <file.jsonl>]\n",
+          "  [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json|--json]\n");
 }
 
 fn main() {
@@ -1013,6 +1025,7 @@ fn main() {
     var target_path: u8[>..] = [];
     var out_scen: u8[>..] = [];
     var out_mmd: u8[>..] = [];
+    var out_trace: u8[>..] = [];
     var salt: u8[>..] = [];
     var inv_arg: u8[>..] = [];
     var signer_key_path: u8[>..] = [];
@@ -1032,19 +1045,19 @@ fn main() {
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" { print_usage(); return; }
-        if a == "--selftest" { cfg.selftest = true; i += 1; continue; }
+        if a == "--selftest" || a == "--self-test" { cfg.selftest = true; i += 1; continue; }
         if a == "--allow-local" { cfg.allow_local = true; i += 1; continue; }
-        if a == "--format=json" { cfg.format_json = true; i += 1; continue; }
+        if a == "--json" || a == "--format=json" { cfg.format_json = true; i += 1; continue; }
         if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
-            print("goose replay: unknown or incomplete flag: ", a, "\n");
+            eprint("goose replay: unknown or incomplete flag: ", a);
             exit(2);
         }
         let v = av[i + 1];
         if a == "--format" {
             if v == "json" { cfg.format_json = true; }
             else if v == "text" { cfg.format_json = false; }
-            else { print("goose replay: invalid --format: ", v, "\n"); exit(2); }
+            else { eprint("goose replay: invalid --format: ", v); exit(2); }
             i += 2; continue;
         }
         if a == "--branch" { branch.clear(); branch.append(v); i += 2; continue; }
@@ -1058,6 +1071,7 @@ fn main() {
         if a == "--target" { target_path.clear(); target_path.append(v); i += 2; continue; }
         if a == "--out-scenario" { out_scen.clear(); out_scen.append(v); i += 2; continue; }
         if a == "--out-mermaid" { out_mmd.clear(); out_mmd.append(v); i += 2; continue; }
+        if a == "--out-trace" { out_trace.clear(); out_trace.append(v); i += 2; continue; }
         if a == "--salt" { salt.clear(); salt.append(v); i += 2; continue; }
         if a == "--inv-arg" { inv_arg.clear(); inv_arg.append(v); i += 2; continue; }
         if a == "--signer-key" { signer_key_path.clear(); signer_key_path.append(v); i += 2; continue; }
@@ -1148,8 +1162,12 @@ fn main() {
             print("goose replay: specify --wal <file> or (--s3-endpoint + --bucket + --branch)\n");
             exit(2);
         }
-        if ak.len == 0 { ak.append("AK"); }
-        if sk.len == 0 { sk.append("SK"); }
+        if ak.len == 0 { let _ = env("AWS_ACCESS_KEY_ID", ak); }
+        if sk.len == 0 { let _ = env("AWS_SECRET_ACCESS_KEY", sk); }
+        if ak.len == 0 || sk.len == 0 {
+            print("goose replay: missing S3 credentials (pass --access-key/--secret-key or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)\n");
+            exit(2);
+        }
         var aead = s3_dr::AeadCfg { tenant_id: cfg.tenant_id, epoch: cfg.epoch, .. };
         if aead_hex.len > 0 {
             if !hex_decode_32(aead_hex[..], aead.key32) {
@@ -1264,6 +1282,33 @@ fn main() {
     if out_mmd.len > 0 && !write_file(out_mmd[..], mmd[..]) {
         print("goose replay: failed to write --out-mermaid\n");
         exit(2);
+    }
+
+    if out_trace.len > 0 {
+        var tr_buf: u8[>..] = [];
+        let tr_ops = if reproduced { min_ops[..] } else { ops[..] };
+        var step_i: i64 = 0;
+        for oi in 0..tr_ops.len {
+            let op = tr_ops[oi];
+            var jw = json::Writer { out: tr_buf, indent: 0 };
+            json::write_object(jw) {
+                json::write_key(jw, "step"); json::write_int(jw, step_i);
+                json::write_key(jw, "lsn");  json::write_int(jw, op.lsn as! i64);
+                json::write_key(jw, "ts");   json::write_int(jw, op.ts as! i64);
+                json::write_key(jw, "key");  json::write_string(jw, csr::csr_get(skeys, op.key_idx));
+                json::write_key(jw, "val");  json::write_string(jw, csr::csr_get(svals, op.val_idx));
+            };
+            tr_buf.push('\n');
+            step_i += 1;
+        }
+        if !audit_zero_leaks(tr_buf[..], seen_raw) {
+            print("goose replay: FAIL-CLOSED raw PII/secret leak detected in --out-trace output!\n");
+            exit(3);
+        }
+        if !write_file(out_trace[..], tr_buf[..]) {
+            print("goose replay: failed to write --out-trace\n");
+            exit(2);
+        }
     }
 
     if out_scen.len > 0 {

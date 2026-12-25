@@ -337,8 +337,15 @@ fn write_array<F>(w: Writer&) { json_detail::write_container(w, false, F); }
 fn write_null(w: Writer&) { json_detail::begin_value(w); w.out.append("null"); }
 fn write_bool(w: Writer&, b: bool) { json_detail::begin_value(w); format_bool(w.out, b); }
 fn write_int(w: Writer&, v: i64) { json_detail::begin_value(w); format_int(w.out, v); }
+fn write_u64(w: Writer&, v: u64) { json_detail::begin_value(w); format_uint(w.out, v); }
 fn write_number(w: Writer&, v: f64) { json_detail::begin_value(w); format_number(w.out, v); }
 fn write_string(w: Writer&, s: const u8[:]) { json_detail::begin_value(w); format_string(w.out, s); }
+fn write_raw(w: Writer&, raw_json: const u8[:]) { json_detail::begin_value(w); w.out.append(raw_json); }
+fn write_field(w: Writer&, key: const u8[:], v: const u8[:]) { write_key(w, key); write_string(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: i64) { write_key(w, key); write_int(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: u64) { write_key(w, key); write_u64(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: f64) { write_key(w, key); write_number(w, v); }
+fn write_field(w: Writer&, key: const u8[:], v: bool) { write_key(w, key); write_bool(w, v); }
 
 // --- scanning -------------------------------------------------------------------
 
@@ -397,17 +404,9 @@ simd fn scan_structural_simd(text: const u8[:], out: u32[>..]&) {
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_bs)) as u64) << 32);
         let qt = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_qt))
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_qt)) as u64) << 32);
-        var escaped: u64 = prev_escaped;
-        if bs != 0 {
-            let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
-            escaped = em;
-            prev_escaped = next_e;
-        } else {
-            prev_escaped = 0;
-        }
-        let unescaped_qt = qt & ~escaped;
-        let in_str = vsimd::clmul64(unescaped_qt, 0xFFFFFFFFFFFFFFFF) ^ prev_in_str;
-        prev_in_str = ((in_str as! i64) >> 63) as! u64;
+        let in_str, _, next_e, next_in = vsimd::quote_escape_mask64(bs, qt, prev_escaped, prev_in_str);
+        prev_escaped = next_e;
+        prev_in_str = next_in;
         let s0 = vsimd::pshufb_u8x32(lo_lut, v0 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v0));
         let s1 = vsimd::pshufb_u8x32(lo_lut, v1 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v1));
         let st_raw = (~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(s0, v_zero)))

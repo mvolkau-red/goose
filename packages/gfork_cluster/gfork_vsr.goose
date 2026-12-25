@@ -15,6 +15,7 @@ const MAX_REPLICAS: i64 = 6;
 enum ReplicaRole {
     Normal,
     ViewChange,
+    Recovering,
     Halted,
 }
 
@@ -248,12 +249,11 @@ fn net_send(net: VsrNet&, s: sim::Sim&, msg_in: VsrMsg, key: const u8[:], val: c
         return;
     }
     let link_rtt = clamp(net.rtt_ms[msg_in.from_id * MAX_REPLICAS + msg_in.to_id], 0, 60000);
+    var m = msg_in;
     if link_rtt > 0 {
         let one_way = (link_rtt + 1) / 2;
-        s.now_ms += one_way;
         net.total_rtt_ms += one_way;
     }
-    var m = msg_in;
     m.k_off = net.arena.len;
     m.k_len = key.len;
     net.arena.append(key);
@@ -284,6 +284,7 @@ root struct VsrReplica {
     last_commit_ts:         u64                 = 0, // Stage 39A Ceiling 5: strictly monotonic commit_ts watermark
     last_crc:               u32                 = 0,
     last_heartbeat_mono:    time::MonoNs        = time::MonoNs { ns: 0 },
+    last_quorum_ack_mono:   time::MonoNs        = time::MonoNs { ns: 0 }, // Updated ONLY on view-current quorum ack (linearizable ReadIndex lease!)
     view_change_timeout_ms: i64                 = 500,
 
     // View-change quorum & post-sync completion tracking.
@@ -670,17 +671,46 @@ fn truncate_log(r: VsrReplica&, up_to_op: u64) -> bool {
     return truncate_log_inner(r, up_to_op);
 }
 
+// Linearizable `ReadIndex` / leader-lease readiness check: requires active `.Normal` primary
+// with a fresh view-current **quorum ack** (`last_quorum_ack_mono`, NEVER refreshed by self-heartbeats!).
+pure fn vsr_read_index_ready(r: const VsrReplica&, now_m: time::MonoNs) -> bool {
+    if !is_primary(r) || r.state.halted { return false; }
+    let is_norm = match r.role { .Normal => true, _ => false };
+    if !is_norm || r.last_quorum_ack_mono.ns <= 0 { return false; }
+    let lease_ms = max(1, r.view_change_timeout_ms / 2);
+    return time::mono_elapsed_ms(now_m, r.last_quorum_ack_mono) < lease_ms;
+}
+
+// Transitions a restarting replica into explicit `.Recovering` role until it syncs from a quorum/primary.
+fn vsr_enter_recovering(r: VsrReplica&) {
+    if !r.state.halted {
+        r.role = ReplicaRole.Recovering;
+    }
+}
+
 // Crash-safe durable log compaction for 1x `durable_prepare`: flushes materialized `core` hot state
-// into durable cold segments FIRST, then compacts `r.ops` and persists updated `_vsr/meta`!
+// into durable cold segments FIRST, compacts `r.ops`, persists updated `_vsr/meta` (`log_base_op`)
+// BEFORE deleting compacted `_vsr/op/*` entries so a mid-GC crash never corrupts recovery!
 fn truncate_log_durable<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                            up_to_op: u64) -> bool {
     if r.state.halted || up_to_op <= r.log_base_op { return false; }
+    let old_base = r.log_base_op;
     if r.durable_prepare {
         gfork_core::freeze_warm(core);
         if !gfork_core::flush_cold(core, dev, s) { return false; }
     }
     if !truncate_log_inner(r, up_to_op) { return false; }
-    if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
+    if r.durable_prepare {
+        // Persist updated `log_base_op` in `_vsr/meta` FIRST so recovery never expects deleted `_vsr/op/*`!
+        if !vsr_persist_meta(r, core, dev, s) { safe_halt(r); return false; }
+        var op_i = old_base + 1;
+        while op_i <= r.log_base_op {
+            let ok_k = str("_vsr/op/", op_i);
+            let _, ok_d = gfork_core::del(core, dev, s, gfork_core::TX_TABLE_ID, ok_k[..], op_i);
+            if !ok_d { safe_halt(r); return false; }
+            op_i += 1;
+        }
+    }
     return true;
 }
 
@@ -1277,6 +1307,8 @@ fn vsr_match_prefix(dst: const VsrReplica&, src: const VsrReplica&) -> u64 {
 // from an authoritative peer, preserving `op.view` and trimming dead `op_arena` bytes on rollback.
 fn sync_log_from_peer(dst: VsrReplica&, src: const VsrReplica&) -> bool {
     if dst.state.halted { return false; }
+    // Prevent cross-view log contamination from a stale lower-view peer!
+    if src.state.view < dst.state.view { return false; }
     if src.state.op_no < dst.state.commit_no { return false; }
     let match_op = vsr_match_prefix(dst, src);
     // Pre-check peer log floor BEFORE any destructive rollback on `dst`!
@@ -1288,6 +1320,7 @@ fn sync_log_from_peer(dst: VsrReplica&, src: const VsrReplica&) -> bool {
         let sidx = (cur - src.log_base_op) as i64;
         if sidx >= src.ops.len { return false; }
         let op = src.ops[sidx];
+        if op.view > src.state.view { return false; }
         let k = src.op_arena[op.k_off..op.k_off + op.k_len];
         let v = src.op_arena[op.v_off..op.v_off + op.v_len];
         if !append_vsr_op(dst, op.op_no, op.view, op.schema_ver,
@@ -1307,6 +1340,7 @@ fn complete_primary_start_view<D>(r: VsrReplica&, core: gfork_core::GforkCore&, 
     r.role = ReplicaRole.Normal;
     r.last_normal_view = r.state.view;
     r.last_heartbeat_mono = mono_now;
+    r.last_quorum_ack_mono = mono_now;
     let target_c = min(r.dvc_max_commit, r.state.op_no);
     if target_c > r.state.commit_no {
         let _ = vsr_state_advance_commit(r.state, target_c);
@@ -1524,7 +1558,14 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                 if next_c > r.state.commit_no {
                     if vsr_state_advance_commit(r.state, next_c) {
                         r.last_normal_view = r.state.view;
-                        if !r.defer_apply { let _ = apply_committed(r, core, dev, mlog, s); }
+                        r.last_quorum_ack_mono = mono_now;
+                        if !r.defer_apply {
+                            if !apply_committed(r, core, dev, mlog, s) { return -1; }
+                        } else if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) {
+                            // Persist `_vsr/meta` BEFORE broadcasting `Commit` under `defer_apply`!
+                            safe_halt(r);
+                            return -1;
+                        }
                         if tr.enabled {
                             trace_ir::record(tr, mono_now.ns as! u64, next_c, r.state.view, 0,
                                              trace_ir::EventKind.Commit, str("n", r.id), "cluster", "vsr_commit");
@@ -1551,8 +1592,13 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                     r.pending_sync_commit = msg.commit_no;
                     need_sync_from = msg.from_id;
                 } else if msg.commit_no > r.state.commit_no {
-                    if vsr_state_advance_commit(r.state, msg.commit_no) && !r.defer_apply {
-                        let _ = apply_committed(r, core, dev, mlog, s);
+                    if vsr_state_advance_commit(r.state, msg.commit_no) {
+                        if !r.defer_apply {
+                            if !apply_committed(r, core, dev, mlog, s) { return -1; }
+                        } else if r.durable_prepare && !vsr_persist_meta(r, core, dev, s) {
+                            safe_halt(r);
+                            return -1;
+                        }
                     }
                 }
             }
@@ -1599,7 +1645,8 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                 r.dvc_mask |= (1 as u64) << (r.id as! u64);
                 r.dvc_mask |= (1 as u64) << (msg.from_id as! u64);
                 if msg.last_normal_view > r.dvc_best_normal_view ||
-                   (msg.last_normal_view == r.dvc_best_normal_view && msg.op_no > r.dvc_best_op_no) {
+                   (msg.last_normal_view == r.dvc_best_normal_view && msg.op_no > r.dvc_best_op_no) ||
+                   (msg.last_normal_view == r.dvc_best_normal_view && msg.op_no == r.dvc_best_op_no && r.dvc_best_from != r.id && msg.from_id == r.id) {
                     r.dvc_best_normal_view = msg.last_normal_view;
                     r.dvc_best_op_no = msg.op_no;
                     r.dvc_best_from = msg.from_id;
@@ -1616,8 +1663,8 @@ fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                 }
             }
         },
-        .Normal | .ViewChange, .StartView => {
-            let in_vc = match r.role { .ViewChange => true, _ => false };
+        .Normal | .ViewChange | .Recovering, .StartView => {
+            let in_vc = match r.role { .ViewChange | .Recovering => true, _ => false };
             let valid_sv_view = if in_vc { msg.view >= r.state.view } else { msg.view > r.state.view };
             if valid_sv_view && msg.from_id != r.id && msg.from_id == primary_of_cluster(msg.view, r.n_replicas, r.witness_mask) {
                 let advancing_view = msg.view > r.state.view;

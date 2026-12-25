@@ -63,6 +63,8 @@ int RunQueryEffects(Ast &ast, const Purity &purity,
                     const string &fn_pat, const string &req_csv,
                     const string &fmt, FILE *out, bool assumptions = false);
 int RunQueryGoals(Ast &ast, const string &fmt, FILE *out);
+int RunQueryTables(const Ast &ast, const Purity &purity, const string &table_csv,
+                   bool has_table_opt, const string &fmt, FILE *out);
 int RunQueryCache(const Ast *ast, const string &filename, const string &fmt, FILE *out);
 
 struct UnslopConfig {

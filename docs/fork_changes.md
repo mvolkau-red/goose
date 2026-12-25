@@ -15,23 +15,23 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
 
 ## On `fork` now
 
-> **Latest Milestone (`Phase 45 ✅ 100% COMPLETE`, `3dfc8766..8e1de5a1` — Phases 37–45 Roadmap 100% Complete!)**: **Phases 0 & 11–45 are ✅ 100% COMPLETE** (`0` C++ compiler LOC in Phase 45; `0` new `stdlib/` files; `0` new keywords; `0` Avro; `docs/agents.md` `101/110`; **12/12 Production Domain Core `✅` + 7/7 2% Bridges `✅ LIVE`** in [docs/gfork_capability_matrix.md](gfork_capability_matrix.md); `45A` flat SoA `ilp::ActivePairArena` `141–189 Mpairs/s` + deterministic parallel `egraph::saturate_step_par` + opt-in `ProofForest`/`explain()` [`0.0%` tax when `PROVE=false`] + `6/6` Z3 `@law::equiv`; `45B` live multi-node VSR `gfork_node` + `io_ring.c` `goose_ior_connect`/kTLS + 64-way `tcp.c` lock striping + `HttpConnPool` keep-alive `80.58×` Win11 + `s3::get_ranges_par` + complete `0x474B` [`OP_STREAM_CLAIM/ACK/NACK`, 8-family `OP_CRDT_SYNC`, `OP_SCATTER_OP`, `WIRE_FLAG_EXT`/`MORE`] + `ClusterClient`/`S3Lease` + Flight-lite/Connect/Webhook/OpenAPI 3.1 + 0-Avro Hive/Delta/NATS/MQTT/Pandaproxy/Yjs relays + 5 recipes + 4 distributed demos; `12/12` Phase 45 mutants killed). See [docs/benchmarks.md](benchmarks.md) for the live Current-State benchmark dashboard and [Phases 46–49+](design/future_plan_phases46_plus.md) for the next horizon.
+> **Latest Milestone (`Phases 0 & 11–51 ✅ 100% COMPLETE`, `HEAD f5503d0e`, `0` behind upstream `6a4acbf2`)**: **Phases 0 & 11–51** are complete (`0` new reserved keywords, `docs/agents.md` `101/110`, **12/12 Production Domain Core `✅` + 7/7 2% Bridges `✅ LIVE` + `gfork-tla-v1.0`** in [docs/gfork_capability_matrix.md](gfork_capability_matrix.md)), adding Phase 46 Prod Replay & Mixed-Version Proofs, Phase 47 Hosted `--shared` + `goose bindgen` (6 SDKs, Arrow C Data, Browser `OpfsBlockDev`), Phase 48 `.note.gfork.cert`/DRR/Generic Superopt/`.gfm` v2, Phase 49 `gfork_mem`/`gmem`/CLI↔Core, Phase 50 upstream `6a4acbf2` SPMD `simd for` (`-1,580` C/C++), GPU BFS v2, WASM 3.0, `FastLanes`/`RIBLT`/`Free Join`/`ML-KEM-768`/`S3-CAS`/`SimPosixFs`/Metal Utilization, and Phase 51 `Endive`/`Basilisk`, Semantic Merge, 4-Law RSI, `QD-Hunt`, VOPR 2.0, Potato A/B WAL/`HdrHist`/`F1` Fusion, `web_rt` `32→2`/compact-RSS, `trace_ir` flight-ring, typed `WorkerRef<M>`, & Polyglot Formal Oracle. See [docs/benchmarks.md](benchmarks.md) for the Current-State benchmark ledger and [correction_plan.md](design/correction_plan.md) §3 for 12 verified post-51 residual items.
 
 **Build performance & tooling** (details and benchmarks in [docs/design/build_performance.md](design/build_performance.md))
-- Compiler self-build split into 15 modular subsystem TUs (`src/tu_*.cpp`) + CMake PCH (`src/includes.h`)
+- Compiler self-build split into 17 modular subsystem TUs (`src/tu_*.cpp`, incl. `tu_comptime.cpp` + `tu_runtime_lanes.cpp`) + CMake PCH (`src/includes.h`)
   + out-of-line `src/runtime_inline.cpp` (unity build preserved via `-DGOOSE_UNITY_BUILD=ON`):
   clean Release build 2.2x faster (148s -> 67.9s), incremental edits 7–93x faster.
 - TinyCC JIT TLS lift (`gs_tls_state()`): `goose run` now runs `thread_fn` and `par for` programs
   directly in-process (47/47 previously skipped threaded JIT tests + both threaded samples pass).
-- Odin-style sharded multi-TU C emission + parallel compilation + content-addressed `.o` cache
-  (`GOOSE_HOME/build/obj/`), plus `goose build --fast` (in-process TinyCC `TCC_OUTPUT_OBJ` shard
-  compilation) and `--no-shards` escape hatch: 100k-LOC incremental builds 12.8x faster (`-O2`)
-  and 20.8x faster (`--fast`, ~16 ms per changed shard).
+- Odin-style sharded multi-TU C emission + parallel compilation + unified atomic BLAKE3-256 CAS
+  (`$GOOSE_HOME/cas/<aa>/<blake3>[.ext]`, replacing all 6 legacy cache dirs since Phase 36A), plus
+  `goose build --fast` (in-process TinyCC `TCC_OUTPUT_OBJ` shard compilation) and `--no-shards` escape
+  hatch: 100k-LOC incremental builds 12.8x faster (`-O2`) and 20.8x faster (`--fast`, ~16 ms per changed shard).
 - Fast linker auto-detection (`mold` -> `wild` -> `ld.lld`, `GOOSE_LD` override), `(path, size,
   mtime)` toolchain probe cache, and `goose toolchain` linker report/hint.
-- Z3 verification-condition disk cache (`GOOSE_HOME/build/z3cache/`, `GOOSE_NO_Z3_CACHE=1` opt-out),
-  `#!` shebang support on line 1 (`#!/usr/bin/env -S goose run`), and `GOOSE_HOME/scripts` compiled
-  script cache (`--cache` / `--no-cache`, automatic for `#!` scripts: ~3 ms warm startup with
+- Z3 verification-condition CAS (`$GOOSE_HOME/cas/`, `GOOSE_NO_Z3_CACHE=1` opt-out),
+  `#!` shebang support on line 1 (`#!/usr/bin/env -S goose run`), and CAS-backed compiled
+  script caching (`--cache` / `--no-cache`, automatic for `#!` scripts: ~3 ms warm startup with
   automatic `.deps` invalidation).
 
 **Metaprogramming & Embedded DSLs (0 new reserved keywords, strict 4-sigil `#`/`@`/`$`/`const` split)**
@@ -154,18 +154,10 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
 - Upstream `linear`, `take`, `replace`, `trusted fn`, linear `slot_pool`/`slice_pool`.
 - Fork addition: `sealed` fields, written only by the declaring file and `trusted fn`s.
 
-**Data parallelism**
-- `par for` over ranges, counts and arrays on a lazy pool, chunk edges on 64 bytes, abort-safe;
-  bodies writing anything but their own elements are compile errors. `simd for` and `par simd for`.
-- Deterministic `reduce(op)` (`+`, `*`, `&`, `|`, `^`, `min`, `max`) over machine integers on
-  `for`, `simd for`, `par for`, and `par simd for` (0 new reserved keywords): each chunk accumulates
-  into a local scalar and writes one partial at chunk exit, combined in fixed chunk order `0..n-1`
-  for bit-identical results across thread counts; floats are rejected for determinism.
-- Chunk-sound BCE fact propagation into `par for` thunks (meeting facts across call sites,
-  preserving caller-proven array-length/bound equalities without leaking range-endpoint bounds)
-  and BCE `i + K <= s.len` window invariant + proven `assert(...)` elision (eliminating runtime
-  range checks from `load_le64`, `load_le32`, `match_byte16`, `match_high_bit16`, and `valid_utf8`).
-- No-alias vectorize hints (`GS_IVDEP`) and `restrict` on slice parameters.
+**Data parallelism (Synced with Upstream `6a4acbf2` in `50A-Sync` `cc94230d`, `-1,580` C/C++)**
+- Unified upstream SPMD `simd for`, `par for`, and `par simd for` on `gs_pool` with `distinct` slice aliasing guarantees, `.chunk()` / `.chunk_at()` partitions, `--simd <level>[+]` + `--simd-report`, and deterministic int & float `reduce var` (Gfork's earlier `reduce(op)` and duplicate CPU `ParCheck`/`gs_par` stack were deleted cleanly in `50A-Sync`; `src/par.h` is now strictly Gfork-only `#gpu::kernel`).
+- `E1` pure-scalar 1-ULP minimax math (`math::fast_{exp,log,sin,cos,tanh,sigmoid,gelu}_f32`) auto-vectorizes across AVX2/AVX-512/NEON/WASM128 via `simd for`, and `E3` feeds `distinct` + `TableBounds` into Z3 (`src/z3prove.h`).
+- BCE `i + K <= s.len` window invariant + proven `assert(...)` elision, no-alias hints (`GS_IVDEP`), and `restrict` on slice parameters.
 
 **Standard library and runtime**
 - `stable_sort` from Odin's hodgepodge sort (fluxsort partition, branchless merge): 2.2-5x faster.
@@ -387,8 +379,16 @@ earlier design notes and known gaps are in [docs/design/report_fork.md](design/r
 - **Phase 44 (`Step 44-0` `38b53e2a`, `44A–44D` `19a6e09f..37fa3ed1`, `28/28` mutants killed)**: MSVC `__iso_volatile_load64`, `99 ns` `<2 MiB` `SharedPage` slab, Coq `ZeroField` erasure, parallel `z3fn9` + COI/`@z3::decreases`, 1-CFA `secret_taint.h`, Agda `query goals` + `G0020`; bias-shifted `T-MAC` (`20.45 GB/s`), `D-LinUCB` (`149.2 ns`), TLA+ `--mode=hunt` (exit `13`) + `FalsifyCampaign`, `bits::BitSet<E>` + `app::sandbox_policy` (`-340`L toy `#tla"""`); strict 1-cone `packages/gfork_ml/` (`f16->f32` 65,536-input `#check #run`, SafeTensors/GGUF `8 KiB` RSS on 2 GiB bad GGUF, `egraph` ML op fusion, 4-slot `ModelSlotRing` `27.5–29.0 ns` acq / `0.93–1.09 ns` rollback), `gpu::open_best()` + portable 32-bit `run_exact_bfs_u32`; `examples/verified_claim_sm.goose` + real-game `P3` (`2.37 ms` 720p / `4.71 ms` 1080p, `0 MiB` VRAM, `496.4 KiB` WebP); `?` generalized (`-> bool` & `N>=3`) + lossless `U11` `goose fix`, `goose asm --mca --format=json`, TCC inline asm + 6 bulk AVX2 `GS_API` kernels, `blake3` (`68.0 ns` / `4.00 GB/s`), offline proof-carrying `tools/tune.goose` (`1.37–1.58×`), & compressed 4-bit GPU SMEM (`4.72–5.59×`) + `VK_KHR_shader_atomic_int64` + N-GPU `WorkDeque`.
 - **Phase 45 (`45A` `3dfc8766` + `45B` `8e1de5a1` + Close `5bd8bb7e`, `0` C++ compiler LOC, `12/12` mutants killed)**: Flat SoA `ilp::ActivePairArena` (`141–189 Mpairs/s` 1T == 12T == GPU), dirty-worklist `egraph` + deterministic 2-phase `saturate_step_par` + opt-in `ProofForest`/`explain()` (`0.0%` tax when `PROVE=false`, `6/6` Z3 `@law`), live multi-node VSR `gfork_node` (`kv_applied_op` backup parity, `--tls-*`, `WIRE_FLAG_LZ4`, `need_sync`), `io_ring.c` async `goose_ior_connect`/kTLS + 64-way cache-aligned `tcp.c` lock striping, `HttpConnPool` (`80.58×` Win11, `199/200` hits) + `s3::get_ranges_par`, complete `0x474B` (`OP_STREAM_CLAIM/ACK/NACK`, 8-family `OP_CRDT_SYNC` `384–813 ns/op`, `OP_SCATTER_OP`, `WIRE_FLAG_EXT`/`MORE`), `ClusterClient` + `S3Lease`, Flight-lite H2 Arrow / Connect-JSON / Turbopuffer / Webhook / comptime OpenAPI 3.1, 0-Avro Hive/Delta + stateless NATS/MQTT/Pandaproxy/Yjs relays, 5 cluster recipes, 4 distributed demos, & `0.0%` H1 Dragrace tax (`301,944 req/s`).
 
+**Phases 46–51 (✅ 100% COMPLETE `c532ee9f..f5503d0e` — Prod Replay/Upgrade, Polyglot SDKs & Browser OPFS, `.note.gfork.cert`/Superopt, `gfork_mem`/`gmem`, Upstream `6a4acbf2` + Silicon/GPU BFS v2/`gfork-tla-v1.0`, `Endive`/4-Law RSI/Potato A-B WAL/Polyglot Formal Oracle)**
+- **Phase 46 (`Step 46-0` `c532ee9f` + `46A` `7ba89cc0` + `46B` `0ccfc32f`, `24/24` mutants)**: `#run` import isolation, `csr::CsrBytes` dedup, `S3RangePool`/`scatter_fold`, live 3-proc TLS failover; `tools/replay.goose` (`50k -> 1` op in `0.315–0.567 ms`, `0` `#pii`/`#secret` leaks); `tools/upgrade_check.goose` (`git archive`, Exact BFS, 3n/5n VOPR, 100%-quorum `version_fence`, live Z3 `#migrate`).
+- **Phase 47 (`02ed0d2e..a3db7679`, `0.0%` native-exe tax)**: Hosted `--shared --flat-c-abi --symbol-prefix` (`H1–H6`), Vyukov MPSC, `goose bindgen` (6 pure-Goose SDK emitters: C#/.NET `12.95 ns`, JDK 22+ Panama, Python Arrow PyCapsule `10M` rows `16.78 ms`, TS/WASM/Bun `27.3 KiB`, Go `purego`, Rust/C11/Zig), 4 thin `0x474B` TCP/`AF_UNIX` clients, `goose store init`, `goose tla init|review`, zero-IDB browser `OpfsBlockDev` (`67.6 KiB` br, `30–167×` Chromium IndexedDB), & fair-`pipe()` CLI bench.
+- **Phase 48 (`74e645a1..07d92dfc`, `32/32` mutants)**: Single-shot `.note.gfork.cert` + `--recheck-smt`, `tla_sts1` + 0-BFS equiv probes, raw POSIX/codecs, per-tenant DRR + Conformal IMDP SLA, Wave-0 CLI Pack, `--self-test`/`import_cone`, GPU divergence/32-bank/0-spill gate, `GOOSE_NO_HW=all` (`verify_hw_leaves`), `--fail-on-vec-missed`/`--fp-contract=off`, generic superopt (`superopt_core`, `examples/dmax_superopt/`), 7-lang `code_features`, & `.gfm` v2 + `visual_vopr`.
+- **Phase 49 (`c83eaf9e..5a43da4f`, `26/26` mutants)**: `packages/gfork_mem/` (`WorkspaceIndex`, `Sketch256`, anti-poisoned `MemStore` 12/12 ASI06, CSR PPR firewall, DBSP `#view` taint, `"GWAL"`/`MVReg` sync), 8-verb `gmem` CLI/MCP/UDS (`93.2 µs`)/FFI + 6 staged CLI binaries, `claims.egraph`/`claims.superopt` (`10/10`), `goose query tables --format=jsonl|slab`, `--profile tla`, & O(1) 32B `TabuSet`.
+- **Phase 50 (`d5f1ada7..9607a04a`, `gfork-tla-v1.0`)**: `50A-1` GPU Cross-ABI (`gpu_abi_layout`/`dp4a_s32`/`gfork.cert.v1`) + Metal/Deep Silicon (`pure` `copy_nt`/`vsimd`, `PCLMULQDQ`, `PREFETCHW`, `os::VirtualRing`, `metal_probe`, `--jcc-align`, Linux PGO+Ext-TSP) + `FuzzTLA`/`--mutant-batch`; `50A-Sync` upstream `6a4acbf2` SPMD `simd for` (`-1,580` C/C++); `50A-2` `types.goose`/`repl`/`dap`/`studio`/`lsp`/`gen-tests`/`imdp`/`QF_LRA`/`DT_CLAIM` + `par simd` `gfork_prism`; `50B` GPU BFS v2 (`Quotient32BTable` `5.69 B/st`, `GpuTreeDb2L`, `GpuBfsArena`, `TSTS2`) + `E2`/`E6a`/`E7` (`gpu_fuzz.py`/`bce_z3_fuzz.py`) + WASM 3.0 + `tla_playground.wasm`; `50C` `CP-198` DX scrub (`goose init`, `G0001..G0027`, LSP hover) + `FastLanes`/Barrett `rANS4`/`StreamVByte`/`ZipNN`/`Ribbon8` + `E1` scalar math + `vpshufb` FSM + `Minotaur-Lite` + `FlatCombiner` + `CROWN`/`SDP-CROWN`/`DtACI`/GEPA + `RIBLT` + Free Join + `ML-KEM-768` + `S3-CAS` + `SimPosixFs`/Dual-VOPR + upgraded `elle`/`linearize` + `io_ring` `RLIMIT_NOFILE`/lazy `tx_sp_q` + `MADV_HUGEPAGE` + SQLite bind dedup + `sympathy` `W1..W10` + `U12–U15` + `gfork-tla-v1.0` (`18/18` `.tla`, `45/45` checks) + `CP-201` 8 live fixes.
+- **Phase 51 (`9c6a9489..f5503d0e`, `0` C++ compiler LOC across `51A–51D`)**: `51A` `Endive`/`Basilisk` unbounded-$N$ synthesis (`tla_ind1`), Semantic Merge (`5.49 µs`), Z3 I-Confluence/`EscrowCounter`, `TSTS2` e-graph, `TwoSum`/GP-MDL/RevAD/CBF; `51B+CP-202` 4-Law RSI (`MetalCaps`, `savi_audit_dispatch`, `ct_compact` `dudect`), `QD-Hunt` (`Max-PUCT`/`EFT`), `vopr_multiverse`, CROWN continual `.gfm` v2; `51C/CP-203` Potato durability (torn-WAL truncate, Cold-GC, `BinaryFuse16` Cold verify, `WORKER_RING_CAP=4096`, A/B WAL, `HdrHist`/`OpenLoopPacer`, `F1` fusion `1.75–2.21×`); `51D/CP-204` `code_index` `EF_*` fix, `web_rt` `32→2`/compact-RSS `64×4K`/`RxLease`, `trace_ir` flight-ring + FlameGraph, typed `WorkerRef<M>`/`linear ReplyRef<R>`/`SimWorkerQueue<M>`, & C-ABI `formal_oracle.goose`.
+
 ## Next
 
-Phases 0 & 11–45 are **100% COMPLETE** on `fork` (`HEAD 5bd8bb7e`, `0` commits behind upstream `origin/master` as of `2026-12-22`, `0` new reserved keywords, `docs/agents.md` `101/110`). See:
-- **[Phases 46–49+ Roadmap](design/future_plan_phases46_plus.md)** (next: **`Step 46-0`** Realignment & Research Spikes → **Phase 46** Prod Record-and-Replay & Mixed-Version Upgrade Proofs → **Phase 47** Hosted `--shared` Dylib & Polyglot SDKs → **Phase 48** `.note.gfork.cert` & DRR → **Phase 49** Agent Memory & `fff` Codebase Search) & completed [Phases 37–45 Roadmap](design/future_plan_phases37_plus.md)
+Phases 0 & 11–51 are **100% COMPLETE** on `fork` (`HEAD f5503d0e`, `0` commits behind upstream `origin/master` `6a4acbf2` as of `2026-12-24`, `0` new reserved keywords, `docs/agents.md` `101/110`). See:
+- **[Phases 46–51+ Roadmap](design/future_plan_phases46_plus.md)** & **[Correction Plan](design/correction_plan.md)** (§3 lists 12 verified post-51 residual items `CP-177r..204r`)
 - [Gfork Syntax & Live DX Gap Matrix](gfork_syntax_and_dx.md) · [Current-State Benchmark Ledger](benchmarks.md) · [Live 98/2 Capability Matrix](gfork_capability_matrix.md)

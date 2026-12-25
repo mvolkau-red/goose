@@ -277,6 +277,52 @@ simd fn packed_u32_count_eq_parts<const BW: i64>(n: i64, lo: i64, data: const u8
                 r += 1;
             }
         }
+    } else if BW == 32 {
+        let vt = vsimd::splat_u32x8(td);
+        for m in 0..nm {
+            if td < morsel_min[m] || td > morsel_max[m] { continue; }
+            let take = min(PACK_MORSEL_ROWS, n - m * PACK_MORSEL_ROWS);
+            if morsel_min[m] == td && morsel_max[m] == td { total += take; continue; }
+            let base = morsel_off[m];
+            var i: i64 = 0;
+            while i + 8 <= take {
+                let v = vsimd::load_u32x8_le(data, base + i * 4);
+                let eq = vsimd::cmpeq_u32x8(v, vt);
+                total += popcount(vsimd::movemask_u8x32(vsimd::u32x8_as_u8x32(eq)) as u64) >> 2;
+                i += 8;
+            }
+            while i < take {
+                if (load_le32(data, base + i * 4) as! u32) == td { total += 1; }
+                i += 1;
+            }
+        }
+    } else if BW == 16 {
+        let t16 = td as! u32;
+        for m in 0..nm {
+            if td < morsel_min[m] || td > morsel_max[m] { continue; }
+            let take = min(PACK_MORSEL_ROWS, n - m * PACK_MORSEL_ROWS);
+            if morsel_min[m] == td && morsel_max[m] == td { total += take; continue; }
+            let base = morsel_off[m];
+            var lane_cnt: i64[8] = [0; 8];
+            let blocks = take >> 3;
+            simd for lane in 0..8 {
+                var c: i64 = 0;
+                for b in 0..blocks {
+                    let off = base + ((b << 3) + lane) * 2;
+                    let x: u32 = (data[off] as u32) | ((data[off + 1] as u32) << 8);
+                    if x == t16 { c += 1; }
+                }
+                lane_cnt[lane] = c;
+            }
+            for l in 0..8 { total += lane_cnt[l]; }
+            var i = blocks << 3;
+            while i < take {
+                let off = base + i * 2;
+                let x: u32 = (data[off] as u32) | ((data[off + 1] as u32) << 8);
+                if x == t16 { total += 1; }
+                i += 1;
+            }
+        }
     } else {
         let mask: u64 = if BW == 32 { 0xFFFFFFFF } else { ((1 as u64) << (BW as! u64)) - 1 };
         let td64: u64 = td as u64;
@@ -373,6 +419,57 @@ simd fn packed_u32_count_range_parts<const BW: i64>(n: i64, lo: i64, data: const
             if (take & 1) != 0 {
                 let a = data[base + full_bytes] & 0xF;
                 if a >= l8 && a <= h8 { total += 1; }
+            }
+        }
+    } else if BW == 32 {
+        for m in 0..nm {
+            if d_hi < morsel_min[m] || d_lo > morsel_max[m] { continue; }
+            let take = min(PACK_MORSEL_ROWS, n - m * PACK_MORSEL_ROWS);
+            if d_lo <= morsel_min[m] && morsel_max[m] <= d_hi { total += take; continue; }
+            let base = morsel_off[m];
+            var lane_cnt: i64[8] = [0; 8];
+            let blocks = take >> 3;
+            simd for lane in 0..8 {
+                var c: i64 = 0;
+                for b in 0..blocks {
+                    let off = base + ((b << 3) + lane) * 4;
+                    let x = load_le32(data, off) as! u32;
+                    if x >= d_lo && x <= d_hi { c += 1; }
+                }
+                lane_cnt[lane] = c;
+            }
+            for l in 0..8 { total += lane_cnt[l]; }
+            var i = blocks << 3;
+            while i < take {
+                let x = load_le32(data, base + i * 4) as! u32;
+                if x >= d_lo && x <= d_hi { total += 1; }
+                i += 1;
+            }
+        }
+    } else if BW == 16 {
+        for m in 0..nm {
+            if d_hi < morsel_min[m] || d_lo > morsel_max[m] { continue; }
+            let take = min(PACK_MORSEL_ROWS, n - m * PACK_MORSEL_ROWS);
+            if d_lo <= morsel_min[m] && morsel_max[m] <= d_hi { total += take; continue; }
+            let base = morsel_off[m];
+            var lane_cnt: i64[8] = [0; 8];
+            let blocks = take >> 3;
+            simd for lane in 0..8 {
+                var c: i64 = 0;
+                for b in 0..blocks {
+                    let off = base + ((b << 3) + lane) * 2;
+                    let x: u32 = (data[off] as u32) | ((data[off + 1] as u32) << 8);
+                    if x >= d_lo && x <= d_hi { c += 1; }
+                }
+                lane_cnt[lane] = c;
+            }
+            for l in 0..8 { total += lane_cnt[l]; }
+            var i = blocks << 3;
+            while i < take {
+                let off = base + i * 2;
+                let x: u32 = (data[off] as u32) | ((data[off + 1] as u32) << 8);
+                if x >= d_lo && x <= d_hi { total += 1; }
+                i += 1;
             }
         }
     } else {

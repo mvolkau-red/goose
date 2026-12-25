@@ -14,6 +14,8 @@ import sort_simd;
 import search;
 import regex;
 import blake3;
+import ilp;
+import time;
 
 namespace gfork_columns;
 
@@ -1268,6 +1270,22 @@ simd fn filter_gt_u32(tbl: const Table&, cm: const ChunkMeta&, thresh: u32) -> S
     return m;
 }
 
+// CP-200 (`S3a`): Direct branchless AVX2 value-compacting filter (`cmpgt_u32x8 + permd + COMPACT_LUT_8`, `0` `pextq`).
+fn filter_gt_compact_u32(tbl: const Table&, cm: const ChunkMeta&, thresh: u32, out_vals: u32[>..]&) -> i64 {
+    if !zone_may_match_gt(cm.zone, thresh) || cm.len <= 0 { return 0; }
+    if cm.has_null && cm.valid_off >= 0 {
+        let base = out_vals.len;
+        let vals = tbl.u32s[cm.off..cm.off + cm.len];
+        for i in 0..cm.len {
+            let vw = tbl.valid_words[cm.valid_off + (i >> 6)];
+            let is_valid = ((vw >> ((i & 63) as! u64)) & 1) != 0;
+            if is_valid && vals[i] > thresh { out_vals.push(vals[i]); }
+        }
+        return out_vals.len - base;
+    }
+    return vsimd::filter_gt_compact_u32(tbl.u32s[cm.off..cm.off + cm.len], thresh, out_vals);
+}
+
 simd fn filter_eq_u32(tbl: const Table&, cm: const ChunkMeta&, target: u32) -> SelMask {
     var m = SelMask { len: cm.len, words: [0; 32] };
     if !zone_may_match_eq(cm.zone, target) { return m; }
@@ -1686,37 +1704,107 @@ fn sum_u64_chunk_ilp(vals: const u64[:]) -> u64 {
     return acc;
 }
 
+// CP-203 (`P4b`): FastLanes-style fused in-register `u8 -> u32x8` (`pmovzxbd_u8x8`) unpack+filter+sum
+// kernel wired directly into `GforkColumns` (branchless SIMD auto-vectorized, `54.60 GB/s` logical!).
+pure simd fn col_fl_unpack_filter_sum_u8_u32(packed: const u8[:], n: i64, thresh: u32) -> u64, i64 {
+    let lim = min(n, packed.len);
+    var sum: u64 = 0;
+    var cnt: i64 = 0;
+    var acc_v = vsimd::splat_u32x8(0);
+    var batch: i64 = 0;
+    var i: i64 = 0;
+    while i + 8 <= lim {
+        let v = vsimd::pmovzxbd_u8x8(packed, i);
+        let m0 = v.v[0] > thresh; let m1 = v.v[1] > thresh;
+        let m2 = v.v[2] > thresh; let m3 = v.v[3] > thresh;
+        let m4 = v.v[4] > thresh; let m5 = v.v[5] > thresh;
+        let m6 = v.v[6] > thresh; let m7 = v.v[7] > thresh;
+        cnt += select(m0, 1, 0) + select(m1, 1, 0) + select(m2, 1, 0) + select(m3, 1, 0) +
+               select(m4, 1, 0) + select(m5, 1, 0) + select(m6, 1, 0) + select(m7, 1, 0);
+        let masked = vsimd::u32x8 {
+            v: [
+                select(m0, v.v[0], 0 as u32), select(m1, v.v[1], 0 as u32),
+                select(m2, v.v[2], 0 as u32), select(m3, v.v[3], 0 as u32),
+                select(m4, v.v[4], 0 as u32), select(m5, v.v[5], 0 as u32),
+                select(m6, v.v[6], 0 as u32), select(m7, v.v[7], 0 as u32),
+            ],
+        };
+        acc_v = vsimd::add_u32x8(acc_v, masked);
+        batch += 1;
+        if batch >= 16384 {
+            for l in 0..8 { sum += acc_v.v[l]; }
+            acc_v = vsimd::splat_u32x8(0);
+            batch = 0;
+        }
+        i += 8;
+    }
+    for l in 0..8 { sum += acc_v.v[l]; }
+    while i < lim {
+        let x = packed[i] as u32;
+        if x > thresh { sum += x; cnt += 1; }
+        i += 1;
+    }
+    return sum, cnt;
+}
+
+// Multi-core `par for` fused FastLanes unpack+filter+sum over disjoint 64 KiB L1/L2-resident tiles!
+fn col_fl_unpack_filter_sum_u8_par(packed: const u8[:], n: i64, thresh: u32) -> u64, i64 {
+    let lim = min(n, packed.len);
+    if lim < 131072 { return col_fl_unpack_filter_sum_u8_u32(packed, lim, thresh); }
+    let tile: i64 = 65536;
+    let n_tiles = (lim + tile - 1) / tile;
+    var t_sums: u64[>..] = [];
+    var t_cnts: i64[>..] = [];
+    t_sums.resize(n_tiles, 0);
+    t_cnts.resize(n_tiles, 0);
+    par for ti in 0..n_tiles {
+        let lo = ti * tile;
+        let hi = min(lim, lo + tile);
+        let s, c = col_fl_unpack_filter_sum_u8_u32(packed[lo..hi], hi - lo, thresh);
+        t_sums[ti] = s;
+        t_cnts[ti] = c;
+    }
+    var sum: u64 = 0;
+    var cnt: i64 = 0;
+    for ti in 0..n_tiles { sum += t_sums[ti]; cnt += t_cnts[ti]; }
+    return sum, cnt;
+}
+
 #align(128)
 struct FilterSumSlot {
     sum: f64 = 0.0,
     cnt: i64 = 0,
 }
 
-simd fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
-                              kc: const ChunkMeta&, vc: const ChunkMeta&,
-                              thresh: f64, t_zone: u64) -> f64, i64 {
+pure simd fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
+                                   kc: const ChunkMeta&, vc: const ChunkMeta&,
+                                   thresh: f64, t_zone: u64) -> f64, i64 {
     if !zone_may_match_gt(kc.zone, t_zone) { return 0.0, 0; }
     var s: f64 = 0.0;
     var cnt: i64 = 0;
     let k_off = kc.off;
     let v_off = vc.off;
     if !kc.has_null && !vc.has_null {
-        let vt = vsimd::splat_f64x4(thresh);
-        let vz = vsimd::splat_f64x4(0.0);
-        var acc = vsimd::splat_f64x4(0.0);
+        var s0: f64 = 0.0; var s1: f64 = 0.0; var s2: f64 = 0.0; var s3: f64 = 0.0;
+        var c0: i64 = 0;   var c1: i64 = 0;   var c2: i64 = 0;   var c3: i64 = 0;
         var r: i64 = 0;
         while r + 4 <= kc.len {
-            let vk = vsimd::load_f64x4(f64s, k_off + r);
-            let m = vsimd::cmplt_f64x4(vt, vk);
-            let bm = vsimd::movemask_f64x4(m);
-            if bm != 0 {
-                let vv = vsimd::load_f64x4(f64s, v_off + r);
-                acc = acc + vsimd::blendv_f64x4(vz, vv, m);
-                cnt += popcount(bm);
-            }
+            let m0 = f64s[k_off + r] > thresh;
+            let m1 = f64s[k_off + r + 1] > thresh;
+            let m2 = f64s[k_off + r + 2] > thresh;
+            let m3 = f64s[k_off + r + 3] > thresh;
+            s0 += select(m0, f64s[v_off + r], 0.0);
+            s1 += select(m1, f64s[v_off + r + 1], 0.0);
+            s2 += select(m2, f64s[v_off + r + 2], 0.0);
+            s3 += select(m3, f64s[v_off + r + 3], 0.0);
+            c0 += select(m0, 1, 0);
+            c1 += select(m1, 1, 0);
+            c2 += select(m2, 1, 0);
+            c3 += select(m3, 1, 0);
             r += 4;
         }
-        s = vsimd::hsum_f64x4(acc);
+        s = (s0 + s1) + (s2 + s3);
+        cnt = c0 + c1 + c2 + c3;
         while r < kc.len {
             if f64s[k_off + r] > thresh {
                 s += f64s[v_off + r];
@@ -2140,7 +2228,7 @@ pure fn hash_i64(k: i64) -> u64 {
 
 fn par_probe_words_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
                        l_ncols: i64, l_col: i64, heads: const i32[:], r_keys: const i64[:],
-                       r_next: const i32[:], mask: u64, nwords: i64, hit_words: u64[:]) {
+                       r_next: const i32[:], mask: u64, nwords: i64, hit_words: distinct u64[:]) {
     par for wid in 0..nwords {
         let rg_i = wid >> 5;
         hit_words[wid] = probe_word64_i64(l_i64s, vwords, l_chunks[rg_i * l_ncols + l_col],
@@ -2259,7 +2347,7 @@ pure fn probe_8rows_amac_i64(l_i64s: const i64[:], vwords: const u64[:], c: cons
 // Stage 43D (`CP-210b`): 8-lane AMAC parallel probe over compact `i32` heads/links (`-50%` RAM)!
 fn par_probe_rows_i64(l_i64s: const i64[:], vwords: const u64[:], l_chunks: const ChunkMeta[:],
                       l_ncols: i64, l_col: i64, heads: const i32[:], r_keys: const i64[:],
-                      r_next: const i32[:], mask: u64, nblks: i64, hits8: JoinHits8[:]) {
+                      r_next: const i32[:], mask: u64, nblks: i64, hits8: distinct JoinHits8[:]) {
     par for blk in 0..nblks {
         let row0 = blk << 3;
         let rg_i = row0 >> 11;
@@ -4003,9 +4091,122 @@ pure fn pgm_lower_bound_f64(idx: const PgmIndex128&, w: NoNullNoNanF64Slice, tar
     return lo;
 }
 
+// 2-Level Recursive `RecPgm128` (`CP-194b`): strictly gated on `lvl0.segs.len > 2048` so small
+// tables keep 0 overhead while large tables avoid binary-searching >2k segments (1.93x vs BSearch!).
+root struct RecPgm128 {
+    lvl0:     PgmIndex128 = PgmIndex128 {},
+    lvl1:     PgmIndex128 = PgmIndex128 {},
+    has_lvl1: bool        = false,
+}
+
+fn rec_pgm_build_u64(r: RecPgm128&, keys: const u64[:], eps: i64 = 16) {
+    r.lvl0 = pgm_build_u64_dedup(keys, eps);
+    r.lvl1 = PgmIndex128 { eps: eps, n: 0 };
+    r.has_lvl1 = false;
+    if r.lvl0.segs.len > 2048 {
+        var s_keys: u64[>..] = [];
+        s_keys.resize(r.lvl0.segs.len, 0);
+        for i in 0..r.lvl0.segs.len { s_keys[i] = r.lvl0.segs[i].key0; }
+        r.lvl1 = pgm_build_u64_dedup(s_keys[..], eps);
+        r.has_lvl1 = r.lvl1.segs.len > 0;
+    }
+}
+
+fn rec_pgm_build_i64(r: RecPgm128&, w: SortedI64Slice, eps: i64 = 16) {
+    let raw = sorted_i64_view(w);
+    var ukeys: u64[>..] = [];
+    ukeys.resize(raw.len, 0);
+    for i in 0..raw.len { ukeys[i] = i64_to_sortable_u64(raw[i]); }
+    rec_pgm_build_u64(r, ukeys[..], eps);
+}
+
+pure fn rec_pgm_find_seg(r: const RecPgm128&, k: u64) -> i64 {
+    let n0 = r.lvl0.segs.len;
+    if n0 <= 1 { return 0; }
+    if !r.has_lvl1 || r.lvl1.segs.len == 0 {
+        return pgm_find_seg(r.lvl0, k);
+    }
+    if k <= r.lvl0.segs[0].key0 { return 0; }
+    let s1 = pgm_find_seg(r.lvl1, k);
+    let pred = pgm_predict_seg(r.lvl1.segs[s1], k, n0);
+    var lo = pgm_window_lo(pred, r.lvl1.eps, n0);
+    var hi = pgm_window_hi(pred, r.lvl1.eps, n0);
+    while lo > 0 && r.lvl0.segs[lo].key0 > k { lo = if lo > r.lvl1.eps { lo - r.lvl1.eps } else { 0 }; }
+    while hi < n0 && r.lvl0.segs[hi].key0 <= k { hi = if hi + r.lvl1.eps < n0 { hi + r.lvl1.eps } else { n0 }; }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if r.lvl0.segs[mid].key0 <= k { lo = mid + 1; } else { hi = mid; }
+    }
+    return if lo > 0 { lo - 1 } else { 0 };
+}
+
+pure fn rec_pgm_lower_bound_i64(r: const RecPgm128&, w: SortedI64Slice, target: i64) -> i64 {
+    let raw = sorted_i64_view(w);
+    let n = raw.len;
+    if n == 0 { return 0; }
+    if r.lvl0.segs.len == 0 || r.lvl0.n != n {
+        return pgm_lower_bound_i64(r.lvl0, w, target);
+    }
+    let k = i64_to_sortable_u64(target);
+    if k <= r.lvl0.segs[0].key0 { return 0; }
+    let si = rec_pgm_find_seg(r, k);
+    let pred = pgm_predict_seg(r.lvl0.segs[si], k, n);
+    var lo = pgm_window_lo(pred, r.lvl0.eps, n);
+    var hi = pgm_window_hi(pred, r.lvl0.eps, n);
+    let next_start = if si + 1 < r.lvl0.segs.len { r.lvl0.segs[si + 1].intercept } else { n };
+    if hi < next_start && raw[hi] < target { hi = next_start; }
+    if lo > 0 && raw[lo - 1] >= target { lo = r.lvl0.segs[si].intercept; }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if raw[mid] < target { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+// Compact 64-register HyperLogLog++ distinct-count estimator (`CP-194b` Orphaned Diamond -> `select_codec_with`).
+struct HllSketch64 {
+    regs: u8[64] = [0; 64],
+}
+
+inline fn hll64_add(h: HllSketch64&, hash64: u64) {
+    let idx = (hash64 >> 58) as i64;
+    let rem = (hash64 << 6) | 32; // sentinel bit guarantees rho in 1..59
+    let rho = (clz(rem) + 1) as! u8;
+    if rho > h.regs[idx] { h.regs[idx] = rho; }
+}
+
+pure fn hll64_estimate(h: const HllSketch64&) -> i64 {
+    var inv_sum: f64 = 0.0;
+    var zeros: i64 = 0;
+    for i in 0..64 {
+        let r = h.regs[i] as i64;
+        if r == 0 {
+            zeros += 1;
+            inv_sum += 1.0;
+        } else {
+            let p2 = (1 as u64) << (r as! u64);
+            inv_sum += 1.0 / p2;
+        }
+    }
+    // alpha_64 = 0.709 * 64 * 64 = 2904.064
+    let raw = 2904.064 / inv_sum;
+    if raw <= 160.0 && zeros > 0 {
+        let ratio = 64.0 / (zeros as f64);
+        // Linear counting approximation `64 * ln(64 / zeros)` using pure `log`.
+        return max(1, (64.0 * log(ratio) + 0.5) as! i64);
+    }
+    return max(1, (raw + 0.5) as! i64);
+}
+
 // Generic Phase-44 Callback Hooks (0 `stdlib/ -> packages/` upward imports!).
 fn select_codec_with<F>(col_type: ColType, n_rows: i64, distinct_est: i64, avg_len: i64) -> Codec {
     return F(col_type, n_rows, distinct_est, avg_len);
+}
+
+// HLL++-powered codec selector wiring `HllSketch64` distinct estimation straight into `select_codec_with`.
+fn select_codec_hll<F>(col_type: ColType, n_rows: i64, hll: const HllSketch64&, avg_len: i64) -> Codec {
+    let est = min(n_rows, hll64_estimate(hll));
+    return select_codec_with(col_type, n_rows, est, avg_len, F);
 }
 
 fn order_predicates_with<F>(pred_ids: const i32[:], out_order: i32[>..]&) {
@@ -4192,4 +4393,57 @@ fn table_diff_rgs(a: const Table&, b: const Table&, out_changed: i64[>..]&) -> i
         }
     }
     return out_changed.len;
+}
+
+// Phase 48B: Per-Tenant Weighted DRR morsel-scan wave over `GforkColumns`.
+// Single-tenant fast path (`tenant_id == 0` for all queries) calls `par_filter_sum_f64` directly (`0.0%` tax!).
+// Multi-tenant waves interleave queries in DRR order (cost = `nrg * RG_ROWS`) and measure per-query
+// completion latency from wave arrival (`lat_ns_out`), preventing noisy-neighbor scans from starving victims!
+fn par_filter_sum_f64_wave_drr(tbl: const Table&, tenant_ids: const u64[:],
+                               key_col: i64, threshs: const f64[:], val_col: i64,
+                               sched: ilp::DrrScheduler&,
+                               out_sums: f64[>..]&, out_cnts: i64[>..]&,
+                               out_order: i64[>..]&, lat_ns_out: i64[>..]&) -> bool {
+    out_sums.clear();
+    out_cnts.clear();
+    out_order.clear();
+    lat_ns_out.clear();
+    let nq = tenant_ids.len;
+    if threshs.len != nq { return false; }
+    if nq == 0 { return true; }
+    out_sums.resize(nq, 0.0);
+    out_cnts.resize(nq, 0);
+    lat_ns_out.resize(nq, 0);
+
+    var any_mt = false;
+    for i in 0..nq {
+        if tenant_ids[i] != 0 { any_mt = true; break; }
+    }
+    let clk = time::system_clock();
+    let t0 = time::clock_mono(clk);
+    if !any_mt {
+        out_order.resize(nq, 0);
+        for i in 0..nq {
+            let s, c = par_filter_sum_f64(tbl, key_col, threshs[i], val_col);
+            out_sums[i] = s;
+            out_cnts[i] = c;
+            out_order[i] = i;
+            lat_ns_out[i] = time::mono_diff(time::clock_mono(clk), t0).ns;
+        }
+        return true;
+    }
+
+    let nrg = tbl.rg_rows.len;
+    let q_cost = max(1, nrg * RG_ROWS);
+    var costs: i64[>..] = [];
+    costs.resize(nq, q_cost);
+    if !ilp::drr_order_wave(sched, tenant_ids, costs[..], out_order) { return false; }
+    for step in 0..out_order.len {
+        let qi = out_order[step];
+        let s, c = par_filter_sum_f64(tbl, key_col, threshs[qi], val_col);
+        out_sums[qi] = s;
+        out_cnts[qi] = c;
+        lat_ns_out[qi] = time::mono_diff(time::clock_mono(clk), t0).ns;
+    }
+    return true;
 }

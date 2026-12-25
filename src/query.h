@@ -853,3 +853,193 @@ int RunQueryGoals(Ast &ast, const string &fmt, FILE *out) {
     }
     return 0;
 }
+
+// Stage 49C (`CP-184b`): Mask-driven `goose query tables <file> [--table=<csv|all>] [--format=jsonl|slab]`
+// Directly exposes `ComptimeDeclTables` (`EnsureDeclTables(..., todo)`) as streaming JSONL (for `gjq`/`gawk`)
+// or compact BLAKE3-signed binary SoA slab (`GFTBLv1\0`, `<0.2 ms` load into `gfork_mem`).
+int RunQueryTables(const Ast &ast, const Purity &purity, const string &table_csv,
+                   bool has_table_opt, const string &fmt, FILE *out) {
+    using namespace query_detail;
+    struct TableSpec { const char *name; DeclTable dt; int words; };
+    static const TableSpec kSpecs[] = {
+        { "structs",        DT_STRUCT,       5 }, { "fields",         DT_FIELD,        9 },
+        { "enums",          DT_ENUM,         2 }, { "variants",       DT_VARIANT,      4 },
+        { "aliases",        DT_ALIAS,        4 }, { "globals",        DT_GLOBAL,       5 },
+        { "fns",            DT_FN,           6 }, { "params",         DT_PARAM,        6 },
+        { "rets",           DT_RET,          3 }, { "clauses",        DT_CLAUSE,       4 },
+        { "notes",          DT_NOTE,         9 }, { "call_edges",     DT_CALL_EDGE,    6 },
+        { "effects",        DT_EFFECT,       7 }, { "fn_locs",        DT_FN_LOC,       5 },
+        { "body_nodes",     DT_BODY_NODE,    5 }, { "layouts",        DT_LAYOUT,       5 },
+        { "field_layouts",  DT_FIELD_LAYOUT, 7 }, { "field_accesses", DT_FIELD_ACCESS, 7 },
+        { "claims",         DT_CLAIM,        7 },
+    };
+    uint64_t todo = 0;
+    string csv = has_table_opt ? table_csv : "fns,effects,call_edges";
+    for (size_t pos = 0; pos < csv.size();) {
+        size_t sep = csv.find(',', pos);
+        string tok = csv.substr(pos, sep == string::npos ? string::npos : sep - pos);
+        pos = (sep == string::npos) ? csv.size() : sep + 1;
+        if (tok.empty()) continue;
+        if (tok == "all") {
+            for (auto &sp : kSpecs) todo |= (1ULL << sp.dt);
+        } else {
+            bool found = false;
+            for (auto &sp : kSpecs) {
+                if (tok == sp.name) { todo |= (1ULL << sp.dt); found = true; break; }
+            }
+            if (!found) {
+                fprintf(stderr, "goose query tables: unknown --table name `%s`\n", tok.c_str());
+                return 1;
+            }
+        }
+    }
+    if (todo == 0) {
+        fprintf(stderr, "goose query tables: empty --table list\n");
+        return 1;
+    }
+
+    ComptimeDecl decl;
+    EnsureDeclTables(ast, decl, &purity, todo, false);
+    const string &pool = decl.tab[DT_POOL];
+    auto rd_i64 = [](const string &b, size_t wi) -> int64_t {
+        uint64_t v = 0;
+        for (int k = 0; k < 8; k++) v |= (uint64_t)(uint8_t)b[wi * 8 + k] << (k * 8);
+        return (int64_t)v;
+    };
+    auto rd_str = [&](const string &b, size_t wi) -> string {
+        int64_t off = rd_i64(b, wi), len = rd_i64(b, wi + 1);
+        if (off < 0 || len < 0 || (uint64_t)off > pool.size() || (uint64_t)len > pool.size() - (uint64_t)off)
+            return "";
+        return pool.substr((size_t)off, (size_t)len);
+    };
+
+    if (fmt == "slab") {
+        if (pool.size() > UINT32_MAX) {
+            fprintf(stderr, "goose query tables: string pool exceeds 4 GiB slab limit\n");
+            return 1;
+        }
+        size_t total_pay = 8 + pool.size();
+        uint32_t ntab = 0;
+        for (auto &sp : kSpecs) {
+            if (!(todo & (1ULL << sp.dt))) continue;
+            if (decl.tab[sp.dt].size() > UINT32_MAX) {
+                fprintf(stderr, "goose query tables: table `%s` exceeds 4 GiB slab limit\n", sp.name);
+                return 1;
+            }
+            total_pay += 5 + decl.tab[sp.dt].size();
+            ntab++;
+        }
+        string pay;
+        pay.reserve(total_pay);
+        auto push_u32 = [&](uint32_t v) {
+            for (int k = 0; k < 4; k++) pay += (char)((v >> (k * 8)) & 0xFFu);
+        };
+        push_u32((uint32_t)pool.size());
+        pay.append(pool);
+        push_u32(ntab);
+        for (auto &sp : kSpecs) {
+            if (!(todo & (1ULL << sp.dt))) continue;
+            pay += (char)(uint8_t)sp.dt;
+            push_u32((uint32_t)decl.tab[sp.dt].size());
+            pay.append(decl.tab[sp.dt]);
+        }
+        uint8_t dig[32];
+        Blake3 b3;
+        b3.Update(pay);
+        b3.Finalize(dig);
+#ifdef _WIN32
+        _setmode(_fileno(out), _O_BINARY);
+#endif
+        static const char kMagic[8] = { 'G','F','T','B','L','v','1','\0' };
+        if (fwrite(kMagic, 1, 8, out) != 8 ||
+            fwrite(dig, 1, 32, out) != 32 ||
+            (!pay.empty() && fwrite(pay.data(), 1, pay.size(), out) != pay.size()) ||
+            fflush(out) != 0) {
+            fprintf(stderr, "goose query tables: failed to write binary slab\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    // Default `--format=jsonl`: one JSON object per row (pipes straight into `gjq` / `gawk`).
+    for (auto &sp : kSpecs) {
+        if (!(todo & (1ULL << sp.dt))) continue;
+        const string &b = decl.tab[sp.dt];
+        size_t stride = (size_t)sp.words * 8;
+        if (stride == 0) continue;
+        size_t nrows = b.size() / stride;
+        for (size_t r = 0; r < nrows; r++) {
+            size_t w = r * (size_t)sp.words;
+            fprintf(out, "{\"table\":\"%s\"", sp.name);
+            if (sp.dt == DT_FN) {
+                fprintf(out, ",\"idx\":%zu,\"name\":%s,\"flags\":%lld,\"file\":%s,\"line\":%lld}\n",
+                        r, JsonQ(rd_str(b, w)).c_str(), (long long)rd_i64(b, w + 2),
+                        JsonQ(rd_str(b, w + 3)).c_str(), (long long)rd_i64(b, w + 5));
+            } else if (sp.dt == DT_STRUCT) {
+                fprintf(out, ",\"name\":%s,\"file\":%s,\"line\":%lld}\n",
+                        JsonQ(rd_str(b, w)).c_str(), JsonQ(rd_str(b, w + 2)).c_str(), (long long)rd_i64(b, w + 4));
+            } else if (sp.dt == DT_FIELD) {
+                fprintf(out, ",\"owner\":%s,\"name\":%s,\"type\":%s,\"file\":%s,\"line\":%lld}\n",
+                        JsonQ(rd_str(b, w)).c_str(), JsonQ(rd_str(b, w + 2)).c_str(),
+                        JsonQ(rd_str(b, w + 4)).c_str(), JsonQ(rd_str(b, w + 6)).c_str(), (long long)rd_i64(b, w + 8));
+            } else if (sp.dt == DT_ENUM) {
+                fprintf(out, ",\"name\":%s}\n", JsonQ(rd_str(b, w)).c_str());
+            } else if (sp.dt == DT_VARIANT) {
+                fprintf(out, ",\"enum\":%s,\"name\":%s}\n", JsonQ(rd_str(b, w)).c_str(), JsonQ(rd_str(b, w + 2)).c_str());
+            } else if (sp.dt == DT_ALIAS) {
+                fprintf(out, ",\"name\":%s,\"target\":%s}\n", JsonQ(rd_str(b, w)).c_str(), JsonQ(rd_str(b, w + 2)).c_str());
+            } else if (sp.dt == DT_GLOBAL) {
+                fprintf(out, ",\"kind\":%lld,\"name\":%s,\"type\":%s}\n",
+                        (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str(), JsonQ(rd_str(b, w + 3)).c_str());
+            } else if (sp.dt == DT_PARAM) {
+                int64_t pf = rd_i64(b, w + 5);
+                fprintf(out, ",\"fn_idx\":%lld,\"name\":%s,\"type\":%s,\"is_var\":%lld,\"is_distinct\":%lld}\n",
+                        (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str(),
+                        JsonQ(rd_str(b, w + 3)).c_str(), (long long)(pf & 1), (long long)((pf >> 1) & 1));
+            } else if (sp.dt == DT_RET) {
+                fprintf(out, ",\"fn_idx\":%lld,\"type\":%s}\n", (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str());
+            } else if (sp.dt == DT_CLAUSE) {
+                fprintf(out, ",\"owner_idx\":%lld,\"kind\":%lld,\"expr\":%s}\n",
+                        (long long)rd_i64(b, w), (long long)rd_i64(b, w + 1), JsonQ(rd_str(b, w + 2)).c_str());
+            } else if (sp.dt == DT_CALL_EDGE) {
+                fprintf(out, ",\"caller\":%lld,\"callee\":%lld,\"file\":%s,\"line\":%lld,\"discarded\":%lld}\n",
+                        (long long)rd_i64(b, w), (long long)rd_i64(b, w + 1),
+                        JsonQ(rd_str(b, w + 2)).c_str(), (long long)rd_i64(b, w + 4), (long long)rd_i64(b, w + 5));
+            } else if (sp.dt == DT_EFFECT) {
+                fprintf(out, ",\"fn_idx\":%lld,\"kind\":%lld,\"desc\":%s,\"file\":%s,\"val\":%lld}\n",
+                        (long long)rd_i64(b, w), (long long)rd_i64(b, w + 1),
+                        JsonQ(rd_str(b, w + 2)).c_str(), JsonQ(rd_str(b, w + 4)).c_str(), (long long)rd_i64(b, w + 6));
+            } else if (sp.dt == DT_FN_LOC) {
+                fprintf(out, ",\"fn_idx\":%lld,\"file\":%s,\"line\":%lld,\"flags\":%lld}\n",
+                        (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str(),
+                        (long long)rd_i64(b, w + 3), (long long)rd_i64(b, w + 4));
+            } else if (sp.dt == DT_BODY_NODE) {
+                fprintf(out, ",\"fn_idx\":%lld,\"kind\":%lld,\"target\":%s,\"line\":%lld}\n",
+                        (long long)rd_i64(b, w), (long long)rd_i64(b, w + 1),
+                        JsonQ(rd_str(b, w + 2)).c_str(), (long long)rd_i64(b, w + 4));
+            } else if (sp.dt == DT_NOTE) {
+                fprintf(out, ",\"owner\":%s,\"note\":%s,\"args\":%s,\"file\":%s,\"line\":%lld}\n",
+                        JsonQ(rd_str(b, w)).c_str(), JsonQ(rd_str(b, w + 2)).c_str(),
+                        JsonQ(rd_str(b, w + 4)).c_str(), JsonQ(rd_str(b, w + 6)).c_str(), (long long)rd_i64(b, w + 8));
+            } else if (sp.dt == DT_FIELD_ACCESS) {
+                fprintf(out, ",\"fn_idx\":%lld,\"owner\":%s,\"field\":%s,\"mask\":%lld,\"line\":%lld}\n",
+                        (long long)rd_i64(b, w), JsonQ(rd_str(b, w + 1)).c_str(),
+                        JsonQ(rd_str(b, w + 3)).c_str(), (long long)rd_i64(b, w + 5), (long long)rd_i64(b, w + 6));
+            } else if (sp.dt == DT_LAYOUT) {
+                fprintf(out, ",\"name\":%s,\"size\":%lld,\"align\":%lld,\"flags\":%lld}\n",
+                        JsonQ(rd_str(b, w)).c_str(), (long long)rd_i64(b, w + 2),
+                        (long long)rd_i64(b, w + 3), (long long)rd_i64(b, w + 4));
+            } else if (sp.dt == DT_FIELD_LAYOUT) {
+                fprintf(out, ",\"owner\":%s,\"field\":%s,\"offset\":%lld,\"size\":%lld,\"align\":%lld}\n",
+                        JsonQ(rd_str(b, w)).c_str(), JsonQ(rd_str(b, w + 2)).c_str(),
+                        (long long)rd_i64(b, w + 4), (long long)rd_i64(b, w + 5), (long long)rd_i64(b, w + 6));
+            } else if (sp.dt == DT_CLAIM) {
+                fprintf(out, ",\"fn\":%s,\"abort_mask\":%lld,\"kept_check_cnt\":%lld,\"would_hold\":%lld,\"distinct_mask\":%lld,\"simd_lowered\":%lld}\n",
+                        JsonQ(rd_str(b, w)).c_str(), (long long)rd_i64(b, w + 2),
+                        (long long)rd_i64(b, w + 3), (long long)rd_i64(b, w + 4),
+                        (long long)rd_i64(b, w + 5), (long long)rd_i64(b, w + 6));
+            }
+        }
+    }
+    return 0;
+}

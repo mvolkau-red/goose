@@ -2,7 +2,7 @@
 c_sources = ["src/sqlite_bridge.c", "src/sqlite3.c"];
 c_include = ["src"];
 c_defines = [
-    "SQLITE_THREADSAFE=1",
+    "SQLITE_THREADSAFE=2",
     "SQLITE_DEFAULT_MEMSTATUS=0",
     "SQLITE_OMIT_SHARED_CACHE=1",
     "SQLITE_OMIT_DEPRECATED=1",

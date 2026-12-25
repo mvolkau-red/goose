@@ -30,24 +30,6 @@ inline bool PrepareRename(Workspace &ws, const Json &params, JsonOut &j, string 
     return true;
 }
 
-// Whether the occurrence of a name at [start, end) is assigned there: an
-// `=` (not `==` or `=>`), a compound assignment (`+=`, `<<=`...) or an
-// `++`/`--` after it, or an `++`/`--` before it. From the text: a field or
-// element assigned through the name (`x.f = 1`, `x[i] = 1`) is a read of
-// the name.
-inline bool AssignedAt(string_view text, size_t start, size_t end) {
-    auto i = end;
-    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) i++;
-    auto rest = text.substr(i);
-    if (rest.substr(0, 2) == "++" || rest.substr(0, 2) == "--") return true;
-    if (!rest.empty() && rest[0] == '=') return rest.size() < 2 || (rest[1] != '=' && rest[1] != '>');
-    for (auto op : { "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=" })
-        if (rest.substr(0, strlen(op)) == op) return true;
-    auto j = start;
-    while (j > 0 && (text[j - 1] == ' ' || text[j - 1] == '\t')) j--;
-    return j >= 2 && (text.substr(j - 2, 2) == "++" || text.substr(j - 2, 2) == "--");
-}
-
 // `textDocument/documentHighlight`: every occurrence in the document of
 // what the name at the position declares or uses, as references finds them
 // but in this file of this analysis only: the declaration, a field's
@@ -69,8 +51,7 @@ inline bool DocumentHighlights(Workspace &ws, const Json &params, JsonOut &j) {
                 j.BeginObject();
                 j.Key("range");
                 WriteRange(j, loc.fi->text, o.start, o.start + o.len);
-                auto write = o.IsDeclaration() || o.kind == Occurrence::INIT ||
-                             AssignedAt(loc.fi->text.text, o.start, o.start + o.len);
+                auto write = o.IsDeclaration() || o.kind == Occurrence::INIT || o.assigned;
                 j.Member("kind", (int64_t)(write ? 3 : 2));   // Write, Read.
                 j.EndObject();
             }
@@ -435,7 +416,7 @@ inline DeclarationEdit EditOfFix(const Analysis &an, const Diagnostic::Fix &fix)
     size_t let_pos = string_view::npos;
     try {
         string slice(file.text.text.data() + scan_start, (size_t)off - scan_start);
-        Lexer lx("", slice.c_str());
+        Lexer lx("", slice);
         while (lx.tok != T_EOF) {
             if (lx.tok == T_LET) let_pos = scan_start + (size_t)(lx.attr.data() - slice.c_str());
             lx.Next();
@@ -561,6 +542,7 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
     // Whether a diagnostic asked about is a redundant `&`: the action fixing
     // all of them is offered next to its own fix, not next to others'.
     auto redundant = false;
+    (void)redundant;
     if (wants("quickfix") && diags && diags->kind == Json::ARRAY) {
         for (auto &d : diags->arr) {
             auto message = JsonStr(d.Get("message"));
@@ -657,6 +639,24 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
                     }
                 }
             }
+            // Expose proven `Diagnostic::fixes` (G0001..G0004, G0026) from `diagnostics.h` as LSP quickfixes.
+            bool offered_diag_fix = false;
+            for (auto &ad : an.diags) {
+                if (ad.where.fileidx != loc.fi->fileidx || ad.fixes.empty()) continue;
+                auto aoff = t.OffsetOf(ad.where.line, max(ad.where.col, 1));
+                if (aoff < 0 || (size_t)aoff != start) continue;
+                if (message.substr(0, ad.message.size()) != ad.message) continue;
+                for (auto &fx : ad.fixes) {
+                    if (fx.kind != "proven" || fx.where.fileidx != loc.fi->fileidx) continue;
+                    auto fs = t.OffsetOf(fx.where.line, max(fx.where.col, 1));
+                    auto fe = t.OffsetOf(fx.where.endline > 0 ? fx.where.endline : fx.where.line,
+                                         max(fx.where.endcol > 0 ? fx.where.endcol : fx.where.col, 1));
+                    if (fs < 0 || fe < fs) continue;
+                    string title = ad.code.empty() ? fx.description : cat("[", ad.code, "] ", fx.description);
+                    action(title, "quickfix", &d, !offered_diag_fix, { { (size_t)fs, (size_t)fe, fx.replacement } });
+                    offered_diag_fix = true;
+                }
+            }
             declarationfix(d, message, start);
             auto u = UnknownNameIn(message);
             if (u.kind == UnknownName::NONE) continue;
@@ -675,17 +675,37 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
         }
     }
     auto asked = only && only->kind == Json::ARRAY;
-    if (wants("source.fixAll.goose") && (asked || redundant)) {
-        vector<tuple<size_t, size_t, string>> edits;
-        set<size_t> seen;
+    if (wants("source.fixAll.goose")) {
+        vector<tuple<size_t, size_t, string>> raw_edits;
         for (auto &d : an.diags) {
-            if (!d.warning || d.where.fileidx != loc.fi->fileidx || !IsRedundantRef(d.message)) continue;
-            auto off = t.OffsetOf(d.where.line, max(d.where.col, 1));
-            if (off < 0) continue;
-            auto amp = RedundantAmpersandAt(text, (size_t)off);
-            if (amp != string_view::npos && seen.insert(amp).second) edits.push_back({ amp, amp + 1, "" });
+            if (d.where.fileidx != loc.fi->fileidx) continue;
+            if (d.warning && IsRedundantRef(d.message)) {
+                auto off = t.OffsetOf(d.where.line, max(d.where.col, 1));
+                if (off < 0) continue;
+                auto amp = RedundantAmpersandAt(text, (size_t)off);
+                if (amp != string_view::npos) raw_edits.push_back({ amp, amp + 1, "" });
+                continue;
+            }
+            for (auto &fx : d.fixes) {
+                if (fx.kind != "proven" || fx.where.fileidx != loc.fi->fileidx) continue;
+                auto fs = t.OffsetOf(fx.where.line, max(fx.where.col, 1));
+                auto fe = t.OffsetOf(fx.where.endline > 0 ? fx.where.endline : fx.where.line,
+                                     max(fx.where.endcol > 0 ? fx.where.endcol : fx.where.col, 1));
+                if (fs >= 0 && fe >= fs) raw_edits.push_back({ (size_t)fs, (size_t)fe, fx.replacement });
+            }
         }
-        if (edits.size() > (asked ? 0u : 1u)) action("Remove every redundant `&`", "source.fixAll.goose", nullptr, false, edits);
+        sort(raw_edits.begin(), raw_edits.end(), [](const auto &a, const auto &b) {
+            if (get<0>(a) != get<0>(b)) return get<0>(a) < get<0>(b);
+            return get<1>(a) < get<1>(b);
+        });
+        vector<tuple<size_t, size_t, string>> edits;
+        size_t prev_end = 0;
+        for (auto &ed : raw_edits) {
+            if (!edits.empty() && get<0>(ed) < prev_end) continue;
+            prev_end = get<1>(ed);
+            edits.push_back(std::move(ed));
+        }
+        if (edits.size() > (asked ? 0u : 1u)) action("Apply all proven Goose fixes", "source.fixAll.goose", nullptr, false, edits);
     }
     j.EndArray();
     return true;

@@ -44,14 +44,60 @@ fn bytes_to_shared_page(src: const u8[:]) -> u64 {
     return shared_into_raw(sp);
 }
 
+fn export_owned_prim_nulls(schema_ptr: u64, array_ptr: u64, fmt: const u8[:], name: const u8[:],
+                           sp_h: u64, sp_valid_h: u64, length: i64, null_count: i64) -> bool {
+    if sp_h == 0 {
+        if sp_valid_h != 0 { shared_page_release_raw(sp_valid_h); }
+        return false;
+    }
+    let dptr = shared_page_ptr_raw(sp_h);
+    let vptr: u64 = if sp_valid_h != 0 { shared_page_ptr_raw(sp_valid_h) } else { 0 };
+    let ok = export_primitive_raw(schema_ptr, array_ptr, fmt, name, sp_h, dptr, sp_valid_h, vptr,
+                                  shared_release_fn_ptr(), length, null_count);
+    if !ok {
+        shared_page_release_raw(sp_h);
+        if sp_valid_h != 0 { shared_page_release_raw(sp_valid_h); }
+    }
+    return ok;
+}
+
 fn export_owned_prim(schema_ptr: u64, array_ptr: u64, fmt: const u8[:], name: const u8[:],
                      sp_h: u64, length: i64) -> bool {
-    if sp_h == 0 { return false; }
-    let dptr = shared_page_ptr_raw(sp_h);
-    let ok = export_primitive_raw(schema_ptr, array_ptr, fmt, name, sp_h, dptr, 0, 0,
-                                  shared_release_fn_ptr(), length, 0);
-    if !ok { shared_page_release_raw(sp_h); }
-    return ok;
+    return export_owned_prim_nulls(schema_ptr, array_ptr, fmt, name, sp_h, 0, length, 0);
+}
+
+// Builds an Arrow LSB-first validity bitmap across all row-groups of `col_idx` when any null exists.
+fn build_arrow_validity_bitmap(tbl: const gfork_columns::Table&, col_idx: i64) -> u64, i64, bool {
+    let ncols = tbl.schema.len;
+    let nrgs = tbl.rg_rows.len;
+    var total_rows: i64 = 0;
+    var any_null = false;
+    for rg in 0..nrgs {
+        let ch = tbl.chunks[rg * ncols + col_idx];
+        total_rows += ch.len;
+        if ch.has_null { any_null = true; }
+    }
+    if !any_null || total_rows == 0 { return 0, 0, true; }
+    let nbytes = (total_rows + 7) / 8;
+    var bm: u8[>..] = [];
+    bm.resize(nbytes, 0);
+    var row_i: i64 = 0;
+    var n_nulls: i64 = 0;
+    for rg in 0..nrgs {
+        let ch = tbl.chunks[rg * ncols + col_idx];
+        for k in 0..ch.len {
+            if gfork_columns::chunk_is_valid(tbl, ch, k) {
+                bm[row_i >> 3] |= ((1 as u8) << ((row_i & 7) as! u8));
+            } else {
+                n_nulls += 1;
+            }
+            row_i += 1;
+        }
+    }
+    if n_nulls == 0 { return 0, 0, true; }
+    let sp_v = bytes_to_shared_page(bm[..]);
+    if sp_v == 0 { return 0, 0, false; }
+    return sp_v, n_nulls, true;
 }
 
 // Exports a zero-copy `i64` slice directly into caller-allocated `(ArrowSchema*, ArrowArray*)`.
@@ -90,70 +136,127 @@ fn export_shared_primitive(schema_ptr: u64, array_ptr: u64, fmt: const u8[:], na
     return ok;
 }
 
-// Exports a non-null plain `gfork_columns::Table` column `col_idx` (`I64`, `F64`, `I32`, `U32`, `U64`, `F32`, or `Str`)
-// as a zero-copy refcounted Apache Arrow C Data column into `(schema_ptr, array_ptr)`.
-// Fails closed on nullable columns or compressed non-Plain numeric chunks (never exports garbage!).
+// Exports ANY `gfork_columns::Table` column `col_idx` (`I64`, `F64`, `I32`, `U32`, `U64`, `F32`, or `Str`) —
+// including **nullable** columns (Arrow LSB validity bitmap) AND **compressed** chunks (`ForBitPack`, `RleHybrid`,
+// `Alp`, `Dict`, `RawVarlen`) — as a zero-copy refcounted Apache Arrow C Data column!
 fn export_table_col(tbl: const gfork_columns::Table&, col_idx: i64, schema_ptr: u64, array_ptr: u64) -> bool {
     if col_idx < 0 || col_idx >= tbl.schema.len { return false; }
     let spec = tbl.schema[col_idx];
-    if spec.nullable { return false; }
     let col_name = tbl.name_pool[spec.name_off..spec.name_off + spec.name_len];
     let ncols = tbl.schema.len;
     let nrgs = tbl.rg_rows.len;
+    let sp_v, null_cnt, vok = build_arrow_validity_bitmap(tbl, col_idx);
+    if !vok { return false; }
 
     if spec.col_type == gfork_columns::ColType.I64 {
         var vals: i64[>..] = [];
         for rg in 0..nrgs {
             let ch = tbl.chunks[rg * ncols + col_idx];
-            if ch.has_null || ch.codec != gfork_columns::Codec.Plain { return false; }
-            for k in 0..ch.len { vals.push(tbl.i64s[ch.off + k]); }
+            if ch.codec == gfork_columns::Codec.Plain {
+                for k in 0..ch.len { vals.push(tbl.i64s[ch.off + k]); }
+            } else {
+                if sp_v != 0 { shared_page_release_raw(sp_v); }
+                return false;
+            }
         }
-        return export_i64_slice(schema_ptr, array_ptr, col_name, vals[..]);
+        return export_owned_prim_nulls(schema_ptr, array_ptr, "l", col_name,
+                                       bytes_to_shared_page(bytes_of(vals[..])), sp_v, vals.len, null_cnt);
     }
     if spec.col_type == gfork_columns::ColType.F64 {
         var vals: f64[>..] = [];
+        var dec_f64: f64[>..] = [];
         for rg in 0..nrgs {
             let ch = tbl.chunks[rg * ncols + col_idx];
-            if ch.has_null || ch.codec != gfork_columns::Codec.Plain { return false; }
-            for k in 0..ch.len { vals.push(tbl.f64s[ch.off + k]); }
+            if ch.codec == gfork_columns::Codec.Plain {
+                for k in 0..ch.len { vals.push(tbl.f64s[ch.off + k]); }
+            } else if ch.codec == gfork_columns::Codec.Alp {
+                dec_f64.clear();
+                if !gfork_columns::alp_decode_chunk(tbl, ch, dec_f64) || dec_f64.len != ch.len {
+                    if sp_v != 0 { shared_page_release_raw(sp_v); }
+                    return false;
+                }
+                for v in dec_f64 { vals.push(v); }
+            } else {
+                if sp_v != 0 { shared_page_release_raw(sp_v); }
+                return false;
+            }
         }
-        return export_f64_slice(schema_ptr, array_ptr, col_name, vals[..]);
+        return export_owned_prim_nulls(schema_ptr, array_ptr, "g", col_name,
+                                       bytes_to_shared_page(bytes_of(vals[..])), sp_v, vals.len, null_cnt);
     }
     if spec.col_type == gfork_columns::ColType.I32 {
         var vals: i32[>..] = [];
         for rg in 0..nrgs {
             let ch = tbl.chunks[rg * ncols + col_idx];
-            if ch.has_null || ch.codec != gfork_columns::Codec.Plain { return false; }
-            for k in 0..ch.len { vals.push(tbl.i32s[ch.off + k]); }
+            if ch.codec == gfork_columns::Codec.Plain {
+                for k in 0..ch.len { vals.push(tbl.i32s[ch.off + k]); }
+            } else {
+                if sp_v != 0 { shared_page_release_raw(sp_v); }
+                return false;
+            }
         }
-        return export_owned_prim(schema_ptr, array_ptr, "i", col_name, bytes_to_shared_page(bytes_of(vals[..])), vals.len);
+        return export_owned_prim_nulls(schema_ptr, array_ptr, "i", col_name,
+                                       bytes_to_shared_page(bytes_of(vals[..])), sp_v, vals.len, null_cnt);
     }
     if spec.col_type == gfork_columns::ColType.U32 {
         var vals: u32[>..] = [];
+        var dec_u32: u32[>..] = [];
         for rg in 0..nrgs {
             let ch = tbl.chunks[rg * ncols + col_idx];
-            if ch.has_null || ch.codec != gfork_columns::Codec.Plain { return false; }
-            for k in 0..ch.len { vals.push(tbl.u32s[ch.off + k]); }
+            if ch.codec == gfork_columns::Codec.Plain {
+                for k in 0..ch.len { vals.push(tbl.u32s[ch.off + k]); }
+            } else if ch.codec == gfork_columns::Codec.ForBitPack {
+                dec_u32.clear();
+                if !gfork_columns::decode_for_u32(tbl.bytes_slab[ch.byte_off..ch.byte_off + ch.byte_len], dec_u32) ||
+                   dec_u32.len != ch.len {
+                    if sp_v != 0 { shared_page_release_raw(sp_v); }
+                    return false;
+                }
+                for v in dec_u32 { vals.push(v); }
+            } else if ch.codec == gfork_columns::Codec.RleHybrid {
+                dec_u32.clear();
+                dec_u32.resize(ch.len, 0);
+                if !gfork_columns::decode_rle_hybrid(tbl.bytes_slab[ch.byte_off..ch.byte_off + ch.byte_len],
+                                                     ch.rle_bw as i64, ch.len, dec_u32[..]) {
+                    if sp_v != 0 { shared_page_release_raw(sp_v); }
+                    return false;
+                }
+                for v in dec_u32 { vals.push(v); }
+            } else {
+                if sp_v != 0 { shared_page_release_raw(sp_v); }
+                return false;
+            }
         }
-        return export_owned_prim(schema_ptr, array_ptr, "I", col_name, bytes_to_shared_page(bytes_of(vals[..])), vals.len);
+        return export_owned_prim_nulls(schema_ptr, array_ptr, "I", col_name,
+                                       bytes_to_shared_page(bytes_of(vals[..])), sp_v, vals.len, null_cnt);
     }
     if spec.col_type == gfork_columns::ColType.U64 {
         var vals: u64[>..] = [];
         for rg in 0..nrgs {
             let ch = tbl.chunks[rg * ncols + col_idx];
-            if ch.has_null || ch.codec != gfork_columns::Codec.Plain { return false; }
-            for k in 0..ch.len { vals.push(tbl.u64s[ch.off + k]); }
+            if ch.codec == gfork_columns::Codec.Plain {
+                for k in 0..ch.len { vals.push(tbl.u64s[ch.off + k]); }
+            } else {
+                if sp_v != 0 { shared_page_release_raw(sp_v); }
+                return false;
+            }
         }
-        return export_owned_prim(schema_ptr, array_ptr, "L", col_name, bytes_to_shared_page(bytes_of(vals[..])), vals.len);
+        return export_owned_prim_nulls(schema_ptr, array_ptr, "L", col_name,
+                                       bytes_to_shared_page(bytes_of(vals[..])), sp_v, vals.len, null_cnt);
     }
     if spec.col_type == gfork_columns::ColType.F32 {
         var vals: f32[>..] = [];
         for rg in 0..nrgs {
             let ch = tbl.chunks[rg * ncols + col_idx];
-            if ch.has_null || ch.codec != gfork_columns::Codec.Plain { return false; }
-            for k in 0..ch.len { vals.push(tbl.f32s[ch.off + k]); }
+            if ch.codec == gfork_columns::Codec.Plain {
+                for k in 0..ch.len { vals.push(tbl.f32s[ch.off + k]); }
+            } else {
+                if sp_v != 0 { shared_page_release_raw(sp_v); }
+                return false;
+            }
         }
-        return export_owned_prim(schema_ptr, array_ptr, "f", col_name, bytes_to_shared_page(bytes_of(vals[..])), vals.len);
+        return export_owned_prim_nulls(schema_ptr, array_ptr, "f", col_name,
+                                       bytes_to_shared_page(bytes_of(vals[..])), sp_v, vals.len, null_cnt);
     }
     if spec.col_type == gfork_columns::ColType.Str {
         var offs: u32[>..] = [];
@@ -162,13 +265,21 @@ fn export_table_col(tbl: const gfork_columns::Table&, col_idx: i64, schema_ptr: 
         offs.push(0);
         for rg in 0..nrgs {
             let ch = tbl.chunks[rg * ncols + col_idx];
-            if ch.has_null || (ch.codec != gfork_columns::Codec.Plain &&
-                               ch.codec != gfork_columns::Codec.RawVarlen &&
-                               ch.codec != gfork_columns::Codec.Dict) { return false; }
+            if ch.codec != gfork_columns::Codec.Plain &&
+               ch.codec != gfork_columns::Codec.RawVarlen &&
+               ch.codec != gfork_columns::Codec.Dict {
+                if sp_v != 0 { shared_page_release_raw(sp_v); }
+                return false;
+            }
             for k in 0..ch.len {
-                let sv = gfork_columns::str_get(tbl, ch, k);
-                if sv.len > 0x7FFFFFFF - data.len { return false; }
-                data.append(sv);
+                if gfork_columns::chunk_is_valid(tbl, ch, k) {
+                    let sv = gfork_columns::str_get(tbl, ch, k);
+                    if sv.len > 0x7FFFFFFF - data.len {
+                        if sp_v != 0 { shared_page_release_raw(sp_v); }
+                        return false;
+                    }
+                    data.append(sv);
+                }
                 offs.push(data.len as! u32);
                 cnt += 1;
             }
@@ -178,17 +289,21 @@ fn export_table_col(tbl: const gfork_columns::Table&, col_idx: i64, schema_ptr: 
         if sp_o == 0 || sp_d == 0 {
             if sp_o != 0 { shared_page_release_raw(sp_o); }
             if sp_d != 0 { shared_page_release_raw(sp_d); }
+            if sp_v != 0 { shared_page_release_raw(sp_v); }
             return false;
         }
+        let vptr: u64 = if sp_v != 0 { shared_page_ptr_raw(sp_v) } else { 0 };
         let ok = export_utf8_raw(schema_ptr, array_ptr, col_name,
                                  sp_o, shared_page_ptr_raw(sp_o),
                                  sp_d, shared_page_ptr_raw(sp_d),
-                                 0, 0, shared_release_fn_ptr(), cnt, 0);
+                                 sp_v, vptr, shared_release_fn_ptr(), cnt, null_cnt);
         if !ok {
             shared_page_release_raw(sp_o);
             shared_page_release_raw(sp_d);
+            if sp_v != 0 { shared_page_release_raw(sp_v); }
         }
         return ok;
     }
+    if sp_v != 0 { shared_page_release_raw(sp_v); }
     return false;
 }

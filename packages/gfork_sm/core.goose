@@ -674,29 +674,134 @@ fn emit_machines() {
             let n_cells = ph_vars.len * cmd_vars.len;
             format(out, "const ", s, "_TRANS_STRIDE: i64 = ", cmd_vars.len, ";\n");
             format(out, "const ", s, "_TRANS_DEFAULT: i16[", n_cells, "] = [-1; ", n_cells, "];\n");
+            format(out, "pure inline fn ", s, "_trans_legal(mat: const i16[:], ph: i64, cmd: i64) -> i64 {\n");
+            format(out, "    if ph < 0 || cmd < 0 || cmd >= ", s, "_TRANS_STRIDE { return -1; }\n");
+            format(out, "    let idx = ph * ", s, "_TRANS_STRIDE + cmd;\n");
+            out.append("    if idx >= mat.len { return -1; }\n");
+            out.append("    return mat[idx] as i64;\n}\n");
         }
 
-        // `--release`-stripped (`0 B` in release binaries!) `FlowHarness` + TLA+ skeleton exporter.
+        // `--release`-stripped (`0 B` in release binaries!) `FlowHarness` + real `#sm::machine -> .tla` emitter (`B6`).
+        var m_fnames: (const u8[:])[>..] = [];
+        var m_ftys: (const u8[:])[>..] = [];
+        for fd in fds {
+            if decl_str(pool, fd.owner) == m.owner {
+                m_fnames.push(decl_str(pool, fd.name));
+                m_ftys.push(ct_strip_ty(decl_str(pool, fd.ty)));
+            }
+        }
         out.append("#if !BUILD_RELEASE {\n");
         format(out, "fn ", s, "_tla_skeleton_src() -> u8[>..] {\n");
         out.append("    var t: u8[>..] = [];\n");
-        format(out, "    t.append(\"---- MODULE ", s, " ----\\nVARIABLES phase\\nInit == phase = \\\"");
-        if ph_vars.len > 0 { ct_escape_quoted(ph_vars[0], out); } else { out.append("Init"); }
-        out.append("\\\"\\n\");\n");
+        format(out, "    t.append(\"---- MODULE ", s, " ----\\nEXTENDS Integers\\n\");\n");
+        if m_fnames.len > 0 {
+            out.append("    t.append(\"VARIABLES ");
+            for fi in 0..m_fnames.len {
+                if fi > 0 { out.append(", "); }
+                out.append(m_fnames[fi]);
+            }
+            out.append("\\nvars == <<");
+            for fi in 0..m_fnames.len {
+                if fi > 0 { out.append(", "); }
+                out.append(m_fnames[fi]);
+            }
+            out.append(">>\\n\");\n");
+            for fi in 0..m_fnames.len {
+                let fty = m_ftys[fi];
+                let aty: const u8[:] = if fty == "bool" { "Bool" }
+                    else if fty == "i64" || fty == "i32" || fty == "i16" || fty == "i8" || fty == "u64" || fty == "u32" || fty == "u16" || fty == "u8" { "Int" }
+                    else { "Str" };
+                format(out, "    t.append(\"\\\\* @type: ", m_fnames[fi], " : ", aty, ";\\n\");\n");
+            }
+        } else {
+            out.append("    t.append(\"VARIABLES phase\\nvars == <<phase>>\\n\\\\* @type: phase : Str;\\n\");\n");
+        }
+        if ph_vars.len > 0 {
+            out.append("    t.append(\"Phases == {");
+            for pi in 0..ph_vars.len {
+                if pi > 0 { out.append(", "); }
+                out.append("\\\"");
+                ct_escape_quoted(ph_vars[pi], out);
+                out.append("\\\"");
+            }
+            out.append("}\\n\");\n");
+        }
+        out.append("    t.append(\"TypeOK ==\\n\");\n");
+        if m_fnames.len > 0 {
+            for fi in 0..m_fnames.len {
+                let fnm = m_fnames[fi];
+                let fty = m_ftys[fi];
+                if fnm == "phase" && ph_vars.len > 0 {
+                    out.append("    t.append(\"    /\\\\ phase \\\\in Phases\\n\");\n");
+                } else if fty == "bool" {
+                    format(out, "    t.append(\"    /\\\\ ", fnm, " \\\\in BOOLEAN\\n\");\n");
+                } else if fty == "i64" || fty == "i32" || fty == "i16" || fty == "i8" || fty == "u64" || fty == "u32" || fty == "u16" || fty == "u8" {
+                    format(out, "    t.append(\"    /\\\\ ", fnm, " \\\\in Int\\n\");\n");
+                } else {
+                    format(out, "    t.append(\"    /\\\\ ", fnm, " = ", fnm, "\\n\");\n");
+                }
+            }
+        } else if ph_vars.len > 0 {
+            out.append("    t.append(\"    /\\\\ phase \\\\in Phases\\n\");\n");
+        } else {
+            out.append("    t.append(\"    TRUE\\n\");\n");
+        }
+        out.append("    t.append(\"Init ==\\n\");\n");
+        if m_fnames.len > 0 {
+            for fi in 0..m_fnames.len {
+                let fnm = m_fnames[fi];
+                let fty = m_ftys[fi];
+                if fnm == "phase" {
+                    out.append("    t.append(\"    /\\\\ phase = \\\"");
+                    if ph_vars.len > 0 { ct_escape_quoted(ph_vars[0], out); } else { out.append("Init"); }
+                    out.append("\\\"\\n\");\n");
+                } else if fty == "bool" {
+                    format(out, "    t.append(\"    /\\\\ ", fnm, " = FALSE\\n\");\n");
+                } else if fty == "i64" || fty == "i32" || fty == "i16" || fty == "i8" || fty == "u64" || fty == "u32" || fty == "u16" || fty == "u8" {
+                    format(out, "    t.append(\"    /\\\\ ", fnm, " = 0\\n\");\n");
+                } else {
+                    format(out, "    t.append(\"    /\\\\ ", fnm, " = \\\"\\\"\\n\");\n");
+                }
+            }
+        } else {
+            out.append("    t.append(\"    /\\\\ phase = \\\"");
+            if ph_vars.len > 0 { ct_escape_quoted(ph_vars[0], out); } else { out.append("Init"); }
+            out.append("\\\"\\n\");\n");
+        }
         if cmd_vars.len > 0 {
             for ci in 0..cmd_vars.len {
-                format(out, "    t.append(\"", cmd_vars[ci], " == phase' = phase\\n\");\n");
+                let is_neuro_cmd = ci < 64 && ((neuro_mask & ((1 as u64) << (ci as! u64))) != 0);
+                if is_neuro_cmd {
+                    format(out, "    t.append(\"\\\\* @neuro_decision: universal adversary Accept/Abstain\\n\");\n");
+                    format(out, "    t.append(\"", cmd_vars[ci], "_Accept == UNCHANGED vars\\n\");\n");
+                    format(out, "    t.append(\"", cmd_vars[ci], "_Abstain == UNCHANGED vars\\n\");\n");
+                } else {
+                    format(out, "    t.append(\"", cmd_vars[ci], " == UNCHANGED vars\\n\");\n");
+                }
             }
             out.append("    t.append(\"Next == ");
+            var first_d = true;
             for ci in 0..cmd_vars.len {
-                if ci > 0 { out.append(" \\\\/ "); }
-                out.append(cmd_vars[ci]);
+                let is_neuro_cmd = ci < 64 && ((neuro_mask & ((1 as u64) << (ci as! u64))) != 0);
+                if is_neuro_cmd {
+                    if !first_d { out.append(" \\\\/ "); }
+                    first_d = false;
+                    format(out, cmd_vars[ci], "_Accept \\\\/ ", cmd_vars[ci], "_Abstain");
+                } else {
+                    if !first_d { out.append(" \\\\/ "); }
+                    first_d = false;
+                    out.append(cmd_vars[ci]);
+                }
             }
-            out.append("\\n====\\n\");\n");
+            out.append("\\nSpec == Init /\\\\ [][Next]_vars\\n====\\n\");\n");
         } else {
-            out.append("    t.append(\"Step == phase' = phase\\nNext == Step\\n====\\n\");\n");
+            out.append("    t.append(\"Step == UNCHANGED vars\\nNext == Step\\nSpec == Init /\\\\ [][Next]_vars\\n====\\n\");\n");
         }
         out.append("    return t;\n}\n");
+        format(out, "fn ", s, "_tla_cfg_src() -> u8[>..] {\n");
+        out.append("    var c: u8[>..] = [];\n");
+        out.append("    c.append(\"SPECIFICATION Spec\\nINVARIANT TypeOK\\n\");\n");
+        out.append("    return c;\n}\n");
         format(out, "fn ", s, "_harness_summary() -> sm::HarnessMeta {\n");
         format(out, "    return sm::HarnessMeta { n_cmds: ", cmd_vars.len, ", n_phases: ", ph_vars.len,
                ", has_neuro: ", if has_neuro { "true" } else { "false" }, ", neuro_mask: ", neuro_mask, " };\n}\n");

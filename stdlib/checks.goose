@@ -346,6 +346,193 @@ fn assert_layout(struct_name: const u8[:], max_size: i64, want_align: i64 = 0) {
     check_error("<checks>", 1, str("struct `", struct_name, "` not found in decl_layouts()"));
 }
 
+// 10b. CP-185: Pure-Goose Cross-ABI GPU Struct Layout Prover (`cuda`, `std430`, `std140`, `wgsl`,
+//      `hlsl_cbuffer`, `metal`) against Goose's `#pragma pack(1)` layout (`0` C++).
+//      Joins `decl_field_layouts()` + `decl_fields()` + `decl_layouts()`, detects misaligned fields,
+//      `std140`/`hlsl_cbuffer` 16B array strides & 16B register straddles, and `metal` `float3` 16B mismatch!
+fn gpu_abi_round_up(x: i64, a: i64) -> i64 {
+    if a <= 1 { return x; }
+    return ((x + a - 1) / a) * a;
+}
+
+// Parses fixed-array type `T[N]` -> `(base_type, count)` or `(ty, 0)` if scalar/struct.
+fn gpu_abi_split_array(ty: const u8[:]) -> const u8[:], i64 {
+    if ty.len < 4 || ty[ty.len - 1] != ']' { return ty, 0; }
+    var lb: i64 = -1;
+    var depth: i64 = 0;
+    var i = ty.len - 1;
+    while i >= 0 {
+        if ty[i] == ']' { depth += 1; }
+        else if ty[i] == '[' {
+            depth -= 1;
+            if depth == 0 { lb = i; break; }
+        }
+        i -= 1;
+    }
+    if lb <= 0 || lb + 1 >= ty.len - 1 { return ty, 0; }
+    let cnt, ok = parse_int(ty[lb + 1..ty.len - 1]);
+    if !ok || cnt <= 0 { return ty, 0; }
+    return ty[..lb], cnt;
+}
+
+fn gpu_abi_scalar_size_align(ty: const u8[:]) -> i64, i64 {
+    if ty == "u8" || ty == "i8" || ty == "bool" { return 1, 1; }
+    if ty == "u16" || ty == "i16" { return 2, 2; }
+    if ty == "u32" || ty == "i32" || ty == "f32" { return 4, 4; }
+    if ty == "u64" || ty == "i64" || ty == "f64" { return 8, 8; }
+    return -1, -1;
+}
+
+fn gpu_abi_field_metrics(ty: const u8[:], abi: const u8[:], goose_sz: i64) -> i64, i64, i64, bool {
+    // Returns `(abi_size, abi_align, elem_stride, is_vec_or_arr_16_trap)`.
+    let ssz, sal = gpu_abi_scalar_size_align(ty);
+    if ssz > 0 { return ssz, sal, ssz, false; }
+    // Recognize canonical vector names (`vec2`/`float2`, `vec3`/`float3`, `vec4`/`float4`)
+    // AND fixed arrays `[N]T` / `T[N]`.
+    if ty == "vec2" || ty == "float2" || ty == "uvec2" || ty == "ivec2" {
+        return 8, 8, 8, false;
+    }
+    if ty == "vec3" || ty == "float3" || ty == "uvec3" || ty == "ivec3" {
+        if abi == "cuda" { return 12, 4, 12, false; }
+        if abi == "metal" { return 16, 16, 16, true; }
+        return 12, 16, 16, true;
+    }
+    if ty == "vec4" || ty == "float4" || ty == "uvec4" || ty == "ivec4" {
+        return 16, 16, 16, false;
+    }
+    let elem, cnt = gpu_abi_split_array(ty);
+    if cnt > 0 {
+        let esz, eal = gpu_abi_scalar_size_align(elem);
+        if esz > 0 {
+            if abi == "std140" || abi == "hlsl_cbuffer" {
+                // UBO / cbuffer arrays round element stride up to 16 bytes!
+                let st = gpu_abi_round_up(esz, 16);
+                let tot = if abi == "hlsl_cbuffer" { (cnt - 1) * st + esz } else { cnt * st };
+                return tot, 16, st, cnt > 1 && st != esz;
+            }
+            if (abi == "std430" || abi == "wgsl" || abi == "metal") && cnt == 3 && esz == 4 {
+                // 3-lane float3/vec3 array (`f32[3]`) vs packed 12 B host: warn on metal/vec3 alignment!
+                if abi == "metal" { return 16, 16, 4, true; }
+            }
+            return cnt * esz, eal, esz, false;
+        }
+    }
+    // Nested struct: align by max(16, ...) under std140/hlsl_cbuffer, else max(4, natural).
+    let base_al = if abi == "std140" || abi == "hlsl_cbuffer" { 16 } else { 4 };
+    let sz = if goose_sz > 0 { gpu_abi_round_up(goose_sz, base_al) } else { base_al };
+    return sz, base_al, sz, false;
+}
+
+fn gpu_abi_layout(struct_name: const u8[:], abis_csv: const u8[:] = "cuda,std430,std140,wgsl,hlsl_cbuffer,metal") -> u8[>..] {
+    let pool = decl_pool();
+    let layouts = decl_layouts();
+    let flayouts = decl_field_layouts();
+    let fields = decl_fields();
+
+    var found = false;
+    var host_size: i64 = 0;
+    var host_align: i64 = 1;
+    for l in layouts {
+        if decl_str(pool, l.owner) == struct_name {
+            found = true;
+            host_size = l.size;
+            host_align = l.align;
+            break;
+        }
+    }
+    if !found {
+        check_error("<checks>", 1, str("checks::gpu_abi_layout: struct `", struct_name, "` not found"));
+        return [];
+    }
+
+    // Collect non-pad fields in offset order and join with `decl_fields()` type strings.
+    var f_offs: i64[>..] = [];
+    var f_szs: i64[>..] = [];
+    var f_names_off: i64[>..] = [];
+    var f_names_len: i64[>..] = [];
+    var f_tys_off: i64[>..] = [];
+    var f_tys_len: i64[>..] = [];
+    var sbuf: u8[>..] = [];
+    for fl in flayouts {
+        if decl_str(pool, fl.owner) != struct_name { continue; }
+        let fname = decl_str(pool, fl.name);
+        var ftype: const u8[:] = pool[0..0];
+        for df in fields {
+            if decl_str(pool, df.owner) == struct_name && decl_str(pool, df.name) == fname {
+                ftype = decl_str(pool, df.ty);
+                break;
+            }
+        }
+        f_offs.push(fl.byte_offset);
+        f_szs.push(fl.size);
+        f_names_off.push(sbuf.len); f_names_len.push(fname.len); sbuf.append(fname);
+        f_tys_off.push(sbuf.len); f_tys_len.push(ftype.len); sbuf.append(ftype);
+    }
+
+    var canon: u8[>..] = [];
+    format(canon, "gfork.gpu_abi.v1|", struct_name, "|", host_size, "|", host_align);
+
+    var p: i64 = 0;
+    var checked_abis: i64 = 0;
+    while p < abis_csv.len {
+        let c = find_byte(abis_csv[p..], ',');
+        let end = if c >= 0 { p + c } else { abis_csv.len };
+        let abi = trim(abis_csv[p..end]);
+        p = if c >= 0 { end + 1 } else { abis_csv.len };
+        if abi.len == 0 { continue; }
+        checked_abis += 1;
+        if abi != "cuda" && abi != "std430" && abi != "std140" &&
+           abi != "wgsl" && abi != "hlsl_cbuffer" && abi != "metal" {
+            check_error("<checks>", 1, str("checks::gpu_abi_layout: unknown ABI `", abi, "`"));
+            continue;
+        }
+        var cur: i64 = 0;
+        var max_al: i64 = if abi == "std140" || abi == "hlsl_cbuffer" { 16 } else { 1 };
+        for fi in 0..f_offs.len {
+            let fnm = sbuf[f_names_off[fi]..f_names_off[fi] + f_names_len[fi]];
+            let fty = sbuf[f_tys_off[fi]..f_tys_off[fi] + f_tys_len[fi]];
+            let g_off = f_offs[fi];
+            let g_sz = f_szs[fi];
+            let asz, aal, astride, trap16 = gpu_abi_field_metrics(fty, abi, g_sz);
+            if aal > max_al { max_al = aal; }
+            var abi_off = gpu_abi_round_up(cur, aal);
+            // HLSL cbuffer 16-byte register straddle rule: if a field does not fit in the
+            // remaining bytes of the current 16B register (and is <= 16B or array/vec), it
+            // advances to the next 16B boundary!
+            var straddled = false;
+            if abi == "hlsl_cbuffer" {
+                let rem16 = 16 - (cur % 16);
+                if rem16 < 16 && asz > rem16 {
+                    abi_off = gpu_abi_round_up(cur, 16);
+                    straddled = true;
+                }
+            }
+            if abi_off != g_off {
+                let why_str = if straddled { " (straddles 16B register; add explicit pad or #align)" }
+                              else { " (add explicit pad or #align)" };
+                check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`, ", abi, "): field `",
+                            fnm, "` (", fty, ") host offset ", g_off, " != ", abi, " offset ", abi_off, why_str));
+            }
+            if asz != g_sz || trap16 {
+                check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`, ", abi, "): field `",
+                            fnm, "` (", fty, ") host size ", g_sz, " != ", abi, " size ", asz,
+                            " (stride=", astride, ")"));
+            }
+            cur = abi_off + asz;
+            format(canon, "|", abi, ":", fnm, "@", abi_off, "+", asz);
+        }
+        let abi_total = gpu_abi_round_up(cur, max_al);
+        if abi_total != host_size {
+            check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`, ", abi,
+                        "): struct host size ", host_size, " != ", abi, " padded size ", abi_total));
+        }
+    }
+    if checked_abis == 0 {
+        check_error("<checks>", 1, str("checks::gpu_abi_layout(`", struct_name, "`): empty ABI list"));
+    }
+    return canon;
+}
+
 // Shared O(V + E) flat CSR adjacency builder over `decl_call_edges`.
 fn build_call_csr(nf: i64, edges: const CallEdgeRow[:], head: i64[>..]&, adj: i64[>..]&) {
     var deg: i64[>..] = [];
@@ -623,7 +810,7 @@ fn verify_shadow_externs() {
                 sig_ok = false;
                 break;
             }
-            if params[fp[k]].isvar != 0 || params[rp[k]].isvar != 0 ||
+            if (params[fp[k]].isvar & 1) != 0 || (params[rp[k]].isvar & 1) != 0 ||
                is_mutable_shadow_param_ty(fty) || is_mutable_shadow_param_ty(rty) {
                 check_error(ffile, fline, str("@verify::shadow on `", owner, "`: mutable/linear parameter ", k, " (`", fty, "`) is not supported"));
                 sig_ok = false;
@@ -783,7 +970,7 @@ fn collect_secret_types(pool: const u8[:], secret_names: DeclStr[>..]&, is_secre
     }
 }
 
-fn constant_time() {
+fn constant_time(include_pkgs: bool = false) {
     let pool = decl_pool();
     let fns = decl_fns();
     let params = decl_params();
@@ -837,7 +1024,7 @@ fn constant_time() {
     //    (covers both resolved call edges and generic/unspecialized `BODY_CALL` targets).
     for e in edges {
         if e.caller < 0 || e.caller >= fns.len || e.callee < 0 || e.callee >= fns.len { continue; }
-        if e.caller < locs.len && (locs[e.caller].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !include_pkgs && e.caller < locs.len && (locs[e.caller].flags & FN_LOC_STDLIB) != 0 { continue; }
         if ct_mode[e.caller] == 0 && !touches_secret[e.caller] { continue; }
         let cname = decl_str(pool, fns[e.callee].name);
         if is_non_ct_sort_or_search(cname) {
@@ -851,7 +1038,7 @@ fn constant_time() {
     //    unspecialized non-CT calls, and side-effectful ops inside user `@constant_time` functions.
     for b in body {
         if b.fn_ < 0 || b.fn_ >= fns.len { continue; }
-        if b.fn_ < locs.len && (locs[b.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !include_pkgs && b.fn_ < locs.len && (locs[b.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
         let ffile = if b.fn_ < locs.len { decl_str(pool, locs[b.fn_].file) } else { decl_str(pool, fns[b.fn_].file) };
         if b.kind == BODY_CALL && (ct_mode[b.fn_] != 0 || touches_secret[b.fn_]) {
             let tgt = decl_str(pool, b.target);
@@ -886,7 +1073,7 @@ fn constant_time() {
     for ef in effs {
         if ef.kind != EFFECT_MASK { continue; }
         if ef.fn_ < 0 || ef.fn_ >= fns.len { continue; }
-        if ef.fn_ < locs.len && (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if !include_pkgs && ef.fn_ < locs.len && (locs[ef.fn_].flags & FN_LOC_STDLIB) != 0 { continue; }
         if ct_mode[ef.fn_] == 0 { continue; }
         if (ef.line & bad_mask) != 0 {
             let ffile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, fns[ef.fn_].file) };
@@ -1294,7 +1481,7 @@ fn secret_zero_check() {
             if p.fn_ != i { continue; }
             let pt = decl_str(pool, p.ty);
             if starts_with(pt, "const ") { continue; }
-            let is_mut_param = p.isvar != 0 || ends_with(pt, "&") || ends_with(pt, "[:]") || find(pt, "&<") >= 0;
+            let is_mut_param = (p.isvar & 1) != 0 || ends_with(pt, "&") || ends_with(pt, "[:]") || find(pt, "&<") >= 0;
             if !is_mut_param { continue; }
             for ti in 0..secret_names.len {
                 if !is_secret_ty[ti] { continue; }
@@ -2086,6 +2273,256 @@ fn sandbox_policy(allowed_effects: i64 = SANDBOX_DEFAULT_ALLOWED, file_substr: c
             let det_s = if fn_det[fi] >= 0 { decl_str(pool, effs[fn_det[fi]].detail) } else { "ambient_io" };
             check_error(ffile, fline,
                         str("sandbox_policy: app fn `", nm, "` uses forbidden ambient effects (", det_s, ") — inject a `cap::*` handle or move I/O to platform"));
+        }
+    }
+}
+
+// ---- Phase 48B (`CP-218`): Compile-Time Import-Cone Ratchet (`checks::import_cone`) ----
+// Machine-enforces 1-cone package boundaries (e.g. `gfork_ml`, `CP-160` `gfork_search/code_features`,
+// `49` `gfork_mem`, and `0 stdlib/ -> packages/`) directly over Stage-1 whole-program reflection!
+pure fn path_contains_seg(hay: const u8[:], needle_in: const u8[:]) -> bool {
+    var nlen = needle_in.len;
+    while nlen > 0 && (needle_in[nlen - 1] == '/' || needle_in[nlen - 1] == '\\') { nlen -= 1; }
+    if nlen == 0 || hay.len < nlen { return false; }
+    let needle = needle_in[..nlen];
+    var i: i64 = 0;
+    while i + nlen <= hay.len {
+        let lok = i == 0 || hay[i - 1] == '/' || hay[i - 1] == '\\';
+        let rok = i + nlen == hay.len || hay[i + nlen] == '/' || hay[i + nlen] == '\\';
+        if lok && rok {
+            var ok = true;
+            for j in 0..nlen {
+                let a = if hay[i + j] == '\\' { '/' } else { hay[i + j] };
+                let b = if needle[j] == '\\' { '/' } else { needle[j] };
+                if a != b { ok = false; break; }
+            }
+            if ok { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pure fn import_cone_is_stdlib_tok(tok: const u8[:]) -> bool {
+    return tok == "stdlib" || tok == "stdlib/";
+}
+
+pure fn import_cone_matches_mod(fpath: const u8[:], lflags: i64, module_substr: const u8[:]) -> bool {
+    if import_cone_is_stdlib_tok(module_substr) {
+        return (lflags & FN_LOC_STDLIB) != 0;
+    }
+    return path_contains_seg(fpath, module_substr);
+}
+
+pure fn import_cone_allowed(cfile: const u8[:], clflags: i64, module_substr: const u8[:],
+                            allowed_deps_csv: const u8[:]) -> bool {
+    if cfile.len == 0 || starts_with(cfile, "<") || path_contains(cfile, "comptime-generated/") {
+        return true;
+    }
+    if import_cone_matches_mod(cfile, clflags, module_substr) { return true; }
+    var pos: i64 = 0;
+    while pos < allowed_deps_csv.len {
+        let cm = find_byte(allowed_deps_csv[pos..], ',');
+        let raw_tok = if cm >= 0 { allowed_deps_csv[pos..pos + cm] } else { allowed_deps_csv[pos..] };
+        pos = if cm >= 0 { pos + cm + 1 } else { allowed_deps_csv.len };
+        let tok = trim(raw_tok);
+        if tok.len == 0 { continue; }
+        if import_cone_is_stdlib_tok(tok) {
+            if (clflags & FN_LOC_STDLIB) != 0 { return true; }
+        } else if path_contains_seg(cfile, tok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn import_cone(module_substr: const u8[:], allowed_deps_csv: const u8[:]) {
+    if module_substr.len == 0 { return; }
+    let pool  = decl_pool();
+    let fns   = decl_fns();
+    let locs  = decl_fn_locs();
+    let edges = decl_call_edges();
+    let nf    = fns.len;
+
+    for e in edges {
+        if e.caller < 0 || e.caller >= nf || e.callee < 0 || e.callee >= nf { continue; }
+        let caller_file = if e.caller < locs.len { decl_str(pool, locs[e.caller].file) }
+                          else { decl_str(pool, fns[e.caller].file) };
+        let caller_flags = if e.caller < locs.len { locs[e.caller].flags } else { 0 };
+        if !import_cone_matches_mod(caller_file, caller_flags, module_substr) { continue; }
+        let callee_file = if e.callee < locs.len { decl_str(pool, locs[e.callee].file) }
+                          else { decl_str(pool, fns[e.callee].file) };
+        let clflags = if e.callee < locs.len { locs[e.callee].flags } else { 0 };
+        if !import_cone_allowed(callee_file, clflags, module_substr, allowed_deps_csv) {
+            let rfile = decl_str(pool, e.file);
+            let ef = if rfile.len > 0 { rfile } else { caller_file };
+            let el = if e.line > 0 { e.line } else if e.caller < locs.len { locs[e.caller].line } else { 1 };
+            check_error(ef, el,
+                        str("checks::import_cone: `", decl_str(pool, fns[e.caller].name),
+                            "` in `", module_substr, "` depends on forbidden module `", callee_file,
+                            "` via `", decl_str(pool, fns[e.callee].name),
+                            "` (allowed: `", allowed_deps_csv, "`)"));
+        }
+    }
+}
+
+fn forbid_stdlib_to_packages(exempt_csv: const u8[:] = "") {
+    if exempt_csv.len == 0 {
+        import_cone("stdlib", "stdlib");
+    } else {
+        import_cone("stdlib", str("stdlib,", exempt_csv));
+    }
+}
+
+// 22. Stage 50A-2 (`CP-192a` E4): Polyglot FFI `distinct` Export Audit.
+//     Verifies that every `export fn` taking >= 2 slice parameters where at least one is writable (`T[:]`)
+//     marks its writable slice parameters `distinct` (or explicitly opts in with `@allow_alias`).
+fn export_distinct_audit() {
+    let pool   = decl_pool();
+    let fns    = decl_fns();
+    let locs   = decl_fn_locs();
+    let params = decl_params();
+    let notes  = decl_notes();
+
+    for i in 0..fns.len {
+        if i >= locs.len || (locs[i].flags & FN_LOC_EXPORT) == 0 { continue; }
+        let fname = decl_str(pool, fns[i].name);
+        var exempt = false;
+        for nt in notes {
+            if decl_str(pool, nt.owner) == fname && decl_str(pool, nt.name) == "allow_alias" {
+                exempt = true; break;
+            }
+        }
+        if exempt { continue; }
+        var n_slices: i64 = 0;
+        var n_mut_non_dist: i64 = 0;
+        for p in params {
+            if p.fn_ != i { continue; }
+            let pt = trim(decl_str(pool, p.ty));
+            if ends_with(pt, "[:]") {
+                n_slices += 1;
+                let is_c = starts_with(pt, "const ");
+                if !is_c && (p.isvar & PARAM_IS_DISTINCT) == 0 {
+                    n_mut_non_dist += 1;
+                }
+            }
+        }
+        if n_slices >= 2 && n_mut_non_dist > 0 {
+            let ffile = decl_str(pool, locs[i].file);
+            let fline = locs[i].line;
+            check_error(ffile, fline,
+                        str("checks::export_distinct_audit: export fn `", fname,
+                            "` takes ", n_slices, " slice params with ", n_mut_non_dist,
+                            " writable non-distinct slice(s); mark writable slices `distinct` (or `@allow_alias`)"));
+        }
+    }
+}
+
+// 23. Stage 50A-2 (`CP-192a` E5): Reactive Merkle-Anchored Claim Ratchet over `DT_CLAIM`.
+//     Computes deterministic BLAKE3 digest of all non-stdlib `DeclClaimRow`s and optionally
+//     fails closed if `kept_check_cnt` exceeds `max_kept_checks` or `abort_mask` regresses on `checkfree` fns.
+fn claim_ledger_digest(out_hex: u8[>..]&) {
+    let pool   = decl_pool();
+    let claims = decl_claims();
+    let fns    = decl_fns();
+    let locs   = decl_fn_locs();
+    var buf: u8[>..] = [];
+    buf.append("gfork.claim_ledger.v1\n");
+    for i in 0..claims.len {
+        let nm = decl_str(pool, claims[i].fn_name);
+        if starts_with(nm, "__gs") { continue; }
+        if i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        if i < fns.len && i >= locs.len && is_non_program_path(decl_str(pool, fns[i].file)) { continue; }
+        format(buf, nm, "|", claims[i].abort_mask, "|", claims[i].kept_check_cnt, "|",
+               claims[i].would_hold, "|", claims[i].distinct_mask, "|", claims[i].simd_lowered, "\n");
+    }
+    let dig = blake3::hash(buf[..]);
+    out_hex.clear();
+    let hex_ch = "0123456789abcdef";
+    for b in dig {
+        out_hex.push(hex_ch[((b >> 4) & 15) as! i64]);
+        out_hex.push(hex_ch[(b & 15) as! i64]);
+    }
+}
+
+fn claim_ratchet(max_kept_checks: i64 = -1, require_simd_count: i64 = 0) {
+    let pool   = decl_pool();
+    let claims = decl_claims();
+    let fns    = decl_fns();
+    let locs   = decl_fn_locs();
+    var tot_kept: i64 = 0;
+    var tot_simd: i64 = 0;
+    for i in 0..claims.len {
+        let nm = decl_str(pool, claims[i].fn_name);
+        if starts_with(nm, "__gs") { continue; }
+        if i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        tot_kept += claims[i].kept_check_cnt;
+        tot_simd += claims[i].simd_lowered;
+        if i < fns.len && (fns[i].flags & DECL_CHECKFREE) != 0 && (claims[i].abort_mask & EF_ABORT) != 0 {
+            let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+            let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ff, fl, str("checks::claim_ratchet: checkfree fn `", nm, "` regressed with EF_ABORT"));
+        }
+    }
+    if max_kept_checks >= 0 && tot_kept > max_kept_checks {
+        check_error("<claim_ratchet>", 1,
+                    str("checks::claim_ratchet: total kept_check_cnt=", tot_kept,
+                        " exceeds budget max_kept_checks=", max_kept_checks));
+    }
+    if require_simd_count > 0 && tot_simd < require_simd_count {
+        check_error("<claim_ratchet>", 1,
+                    str("checks::claim_ratchet: total simd_lowered=", tot_simd,
+                        " below required=", require_simd_count));
+    }
+}
+
+// `CP-202` Law 1: Reject heap allocations (`EF_ALLOC`) in hot functions matching `file_substr`!
+fn no_alloc_hot(file_substr: const u8[:], include_pkgs: bool = false) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let claims = decl_claims();
+    var is_hot: bool[>..] = [];
+    is_hot.resize(fns.len, false);
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        if nn == "hot" || nn == "hot_loop" {
+            let ow = decl_str(pool, n.owner);
+            for i in 0..fns.len {
+                if decl_str(pool, fns[i].name) == ow { is_hot[i] = true; }
+            }
+        }
+    }
+    for i in 0..claims.len {
+        if i >= fns.len || !is_hot[i] { continue; }
+        if !include_pkgs && i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+        if !path_contains(ff, file_substr) { continue; }
+        if (claims[i].abort_mask & EF_ALLOC) != 0 {
+            let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ff, fl, str("checks::no_alloc_hot: `@hot` fn `", decl_str(pool, fns[i].name),
+                                    "` exhibits EF_ALLOC (hoist scratch or use stack buffer)"));
+        }
+    }
+}
+
+// `CP-202` Law 1: Audits all `checkfree` / `@constant_time` / `#gpu::kernel` functions (including dormant
+// package fns when `include_pkgs == true`) so zero dormant BCE/abort regressions hide uncompiled!
+fn audit_dormant_verified(include_pkgs: bool = false) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let claims = decl_claims();
+    for i in 0..claims.len {
+        if i >= fns.len { continue; }
+        if !include_pkgs && i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
+        if (fns[i].flags & DECL_CHECKFREE) != 0 && claims[i].kept_check_cnt > 0 {
+            let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
+            let fl = if i < locs.len { locs[i].line } else { fns[i].line };
+            check_error(ff, fl, str("checks::audit_dormant_verified: checkfree fn `",
+                                    decl_str(pool, fns[i].name), "` retains kept_check_cnt=",
+                                    claims[i].kept_check_cnt));
         }
     }
 }

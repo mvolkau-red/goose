@@ -91,6 +91,7 @@ struct LeaseNode {
 
 root struct StreamPartition {
     name:             u8[>..]             = "default",
+    part_hash64:      u64                 = 0, // CP-203: hoisted `blake3::hash(name)` computed once in `partition_init`!
     next_offset:      u64                 = 1,
     first_hot_offset: u64                 = 1,
     next_fence:       u64                 = 1,
@@ -248,6 +249,7 @@ fn partition_init(p: StreamPartition&, name: const u8[:], max_deliveries: i32 = 
     if !valid_partition_name(name) { return false; }
     p.name.clear();
     p.name.append(name);
+    p.part_hash64 = stream_part_hash64(name);
     p.next_offset = 1;
     p.first_hot_offset = 1;
     p.next_fence = 1;
@@ -294,13 +296,22 @@ fn stream_part_hash64(name: const u8[:]) -> u64 {
     return if h == 0 { 1 } else { h };
 }
 
-fn stream_wal_key16(part_name: const u8[:], offset: u64, is_status: bool) -> u8[16] {
+fn stream_wal_key16_hashed(part_hash: u64, offset: u64, is_status: bool) -> u8[16] {
     var out: u8[16] = [0; 16];
-    let ph = stream_part_hash64(part_name);
     let off_b = if is_status { offset | STREAM_STATUS_BIT } else { offset & (~STREAM_STATUS_BIT) };
-    binary::put_u64le(out[..], 0, ph);
+    binary::put_u64le(out[..], 0, part_hash);
     binary::put_u64le(out[..], 8, off_b);
     return out;
+}
+
+fn stream_wal_key_bin_hashed(part_hash: u64, offset: u64, is_status: bool, out: u8[>..]&) {
+    let k = stream_wal_key16_hashed(part_hash, offset, is_status);
+    out.clear();
+    out.append(k[..]);
+}
+
+fn stream_wal_key16(part_name: const u8[:], offset: u64, is_status: bool) -> u8[16] {
+    return stream_wal_key16_hashed(stream_part_hash64(part_name), offset, is_status);
 }
 
 fn stream_wal_key_bin(part_name: const u8[:], offset: u64, is_status: bool, out: u8[>..]&) {
@@ -367,6 +378,8 @@ fn decode_status_delta(raw: const u8[:]) -> DecodedStatusDelta {
     };
 }
 
+const STREAM_META_PROD_MAGIC: u32 = 0x444F5250; // "PROD" persisted producer dedup tail
+
 fn persist_partition_meta<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     var mkey: u8[>..] = [];
     stream_meta_key(p.name[..], mkey);
@@ -388,6 +401,24 @@ fn persist_partition_meta<D>(p: const StreamPartition&, core: gfork_core::GforkC
         binary::put_u64le(mval[..], o + 24, if seg.sealed_wall_sec > 0 { seg.sealed_wall_sec as! u64 } else { 0 });
         copy_from(mval[o + 32..o + 64], seg.digest[..]);
     }
+    // Persist live producer dedup table so cold-tier sealing & reboot never lose idempotent producer seqs!
+    var live_prods: i64[>..] = [];
+    for pi in 0..p.producers.len {
+        if p.producers[pi].alive && p.producers[pi].producer_id != 0 {
+            live_prods.push(pi);
+        }
+    }
+    if live_prods.len > 0 {
+        let max_p = min(live_prods.len, 4096);
+        binary::write_u32le(mval, STREAM_META_PROD_MAGIC);
+        binary::write_u32le(mval, max_p as! u32);
+        for k in 0..max_p {
+            let pr = p.producers[live_prods[k]];
+            binary::write_u64le(mval, pr.producer_id);
+            binary::write_u64le(mval, pr.last_seq);
+            binary::write_u64le(mval, pr.last_seen_off);
+        }
+    }
     let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + mkey.len + mval.len);
     if !stream_ensure_wal_space(core, dev, s, need) { return false; }
     let _, ok = gfork_core::put(core, dev, s, gfork_core::STREAM_TABLE_ID, mkey[..], mval[..], p.next_offset);
@@ -403,7 +434,8 @@ fn load_partition_meta<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev
     if !found { return false, true; }
     if raw.len < 32 || binary::u32le(raw[..], 0) != STREAM_META_MAGIC { return false, false; }
     let n_segs = binary::u32le(raw[..], 4) as i64;
-    if 32 + n_segs * 64 != raw.len { return false, false; }
+    let base_len = 32 + n_segs * 64;
+    if raw.len < base_len { return false, false; }
     p.first_hot_offset = binary::u64le(raw[..], 8);
     if p.first_hot_offset == 0 { p.first_hot_offset = 1; }
     let meta_next = binary::u64le(raw[..], 16);
@@ -422,6 +454,21 @@ fn load_partition_meta<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev
             sealed_wall_sec: binary::u64le(raw[..], o + 24) as! i64,
             digest:          dig,
         });
+    }
+    if raw.len > base_len {
+        if raw.len < base_len + 8 || binary::u32le(raw[..], base_len) != STREAM_META_PROD_MAGIC {
+            return false, false;
+        }
+        let n_prods = binary::u32le(raw[..], base_len + 4) as i64;
+        if base_len + 8 + n_prods * 24 != raw.len { return false, false; }
+        var ppos = base_len + 8;
+        for _ in 0..n_prods {
+            let pid = binary::u64le(raw[..], ppos);
+            let lseq = binary::u64le(raw[..], ppos + 8);
+            let loff = binary::u64le(raw[..], ppos + 16);
+            ppos += 24;
+            prod_record_commit(p, pid, lseq, loff);
+        }
     }
     return true, true;
 }
@@ -594,7 +641,8 @@ fn produce_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s:
             return 0, false, false;
         }
     }
-    let wkey = stream_wal_key16(p.name[..], off, false);
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
+    let wkey = stream_wal_key16_hashed(ph, off, false);
     var wval: u8[>..] = [];
     encode_stream_wal_val(producer_id, producer_seq, visible_at_wall_ns, MsgStatus.Ready, 0, prio & 3, payload, wval);
     let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 16 + wval.len);
@@ -655,7 +703,7 @@ fn produce_wal_batch<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: 
         let po = pay_offs[i];
         let pl = pay_lens[i];
         if po < 0 || pl < 0 || po > pay_buf.len || pl > pay_buf.len - po { return 0, false; }
-        let fbytes = gfork_core::WAL_REC_HDR + 16 + pl + 32;
+        let fbytes = gfork_core::WAL_REC_HDR + 16 + pl + 48;
         if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + fbytes > gfork_core::PAGE_SIZE {
             need_bytes += gfork_core::align_page_up(cur_used);
             cur_used = gfork_core::WAL_PAGE_HDR;
@@ -668,12 +716,13 @@ fn produce_wal_batch<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: 
     }
     if cur_used > gfork_core::WAL_PAGE_HDR { need_bytes += gfork_core::align_page_up(cur_used); }
     if !stream_ensure_wal_space(core, dev, s, need_bytes) { return 0, false; }
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
     for i in 0..n {
         let off = first_off + (i as u64);
         let pseq = if producer_id != 0 { first_seq + (i as u64) } else { 0 as u64 };
         let pr = if i < prios.len { prios[i] & 3 } else { 0 as u8 };
         let pay = pay_buf[pay_offs[i]..pay_offs[i] + pay_lens[i]];
-        stream_wal_key_bin(p.name[..], off, false, wkey);
+        stream_wal_key_bin_hashed(ph, off, false, wkey);
         encode_stream_wal_val(producer_id, pseq, 0, MsgStatus.Ready, 0, pr, pay, wval);
         if !gfork_core::enqueue_put(core, 0, gfork_core::STREAM_TABLE_ID, wkey[..], wval[..], off) {
             gfork_core::init_workers(core);
@@ -2069,11 +2118,49 @@ fn dlq_peek_wal<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev:
 fn dlq_purge(p: StreamPartition&, max_items: i64 = -1) -> i64 {
     if p.dlq_offsets.len == 0 { return 0; }
     let take = if max_items < 0 || max_items >= p.dlq_offsets.len { p.dlq_offsets.len } else { max_items };
+    for i in 0..take {
+        let idx = find_msg_idx(p, p.dlq_offsets[i]);
+        if idx >= 0 { p.msgs[idx].status = MsgStatus.Acked; }
+    }
     var rem: u64[>..] = [];
     for i in take..p.dlq_offsets.len { rem.push(p.dlq_offsets[i]); }
     p.dlq_offsets.clear();
     for x in rem { p.dlq_offsets.push(x); }
+    advance_first_active(p);
     return take;
+}
+
+// Durable WAL-backed DLQ purge: persists `Acked` status deltas before dropping offsets so reboot never resurrects purged DLQ items!
+fn dlq_purge_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                    max_items: i64 = -1) -> i64, bool {
+    if p.dlq_offsets.len == 0 { return 0, true; }
+    let take = if max_items < 0 || max_items >= p.dlq_offsets.len { p.dlq_offsets.len } else { max_items };
+    var purged: i64 = 0;
+    for i in 0..take {
+        let idx = find_msg_idx(p, p.dlq_offsets[i]);
+        if idx >= 0 {
+            let saved = p.msgs[idx];
+            p.msgs[idx].status = MsgStatus.Acked;
+            if p.wal_backed && !persist_wal_status(p, core, dev, s, idx) {
+                p.msgs[idx] = saved;
+                if purged > 0 {
+                    var rem: u64[>..] = [];
+                    for j in purged..p.dlq_offsets.len { rem.push(p.dlq_offsets[j]); }
+                    p.dlq_offsets.clear();
+                    for x in rem { p.dlq_offsets.push(x); }
+                    advance_first_active(p);
+                }
+                return purged, false;
+            }
+        }
+        purged += 1;
+    }
+    var rem: u64[>..] = [];
+    for i in take..p.dlq_offsets.len { rem.push(p.dlq_offsets[i]); }
+    p.dlq_offsets.clear();
+    for x in rem { p.dlq_offsets.push(x); }
+    advance_first_active(p);
+    return purged, true;
 }
 
 // ---- Per-Tenant Disk & QPS Quota Guard ----

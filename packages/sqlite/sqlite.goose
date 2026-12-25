@@ -14,6 +14,7 @@ extern fn bind_f64(st: i64, idx: i64, v: f64) -> bool = "goose_sql_bind_f64";
 extern fn bind_text(st: i64, idx: i64, v: const u8[:]) -> bool = "goose_sql_bind_text";
 extern fn bind_text_static(st: i64, idx: i64, v: const u8[:]) -> bool = "goose_sql_bind_text_static";
 extern fn stmt_reset(st: i64) = "goose_sql_stmt_reset";
+extern fn clear_bindings(st: i64) = "goose_sql_clear_bindings";
 extern fn wake_fd(fd: i64) = "goose_sql_wake_fd";
 extern fn step(st: i64) -> i64 = "goose_sql_step";
 extern fn col_i64(st: i64, col: i64) -> i64 = "goose_sql_col_i64";

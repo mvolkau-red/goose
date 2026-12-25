@@ -189,6 +189,7 @@ let S_MACRO = 13;   // macro name in a, args in pargs[b..b+c)
 struct PStmt {
     k: i64,
     label: i64 = -1,
+    fair: i8 = 0,       // 0 = inherit process/alg, 1 = lbl+: (SF), -1 = lbl-: (unfair)
     a: i64 = 0,
     b: i64 = 0,
     c: i64 = 0,
@@ -218,6 +219,7 @@ struct PAction {
     s0: i64,
     ns: i64,
     next_lbl: i64,
+    fair: i8 = 0,
 }
 
 var pvars: PVar[>..] = [];
@@ -361,7 +363,7 @@ fn parse_var_decls(proc_idx: i64) {
                 is_in = true;
                 init_e = parse_raw_expr(true, false);
             } else {
-                init_e = ps_add("\"defaultInitValue\"");
+                init_e = ps_add("defaultInitValue");
             }
             pvars.push(PVar { name: nm, init: init_e, is_in: is_in, proc_idx: proc_idx });
             if p_eat(",") || p_eat(";") {
@@ -444,11 +446,25 @@ recursive fn parse_stmts_until_end() -> i64, i64 {
 
 recursive fn parse_stmt() -> i64 {
     var lbl: i64 = -1;
-    if p_cur_k() == PK_ID && ppos + 1 < ptoks.len && p_tok_s(ppos + 1) == ":" {
+    var lfair: i8 = 0;
+    if p_cur_k() == PK_ID && ppos + 2 < ptoks.len
+        && (p_tok_s(ppos + 1) == "+" || p_tok_s(ppos + 1) == "-")
+        && p_tok_s(ppos + 2) == ":" {
+        lbl = ps_add(p_cur_s());
+        lfair = if p_tok_s(ppos + 1) == "+" { 1 } else { -1 };
+        ppos += 3;
+    } else if p_cur_k() == PK_ID && ppos + 1 < ptoks.len && p_tok_s(ppos + 1) == ":" {
         lbl = ps_add(p_cur_s());
         ppos += 2;
-        if p_at("+") || p_at("-") { ppos += 1; }
+        if p_eat("+") { lfair = 1; }
+        else if p_eat("-") { lfair = -1; }
     }
+    let si = parse_stmt_body(lbl);
+    pstmts[si].fair = lfair;
+    return si;
+}
+
+recursive fn parse_stmt_body(lbl: i64) -> i64 {
     let s = p_cur_s();
     if s == "skip" {
         ppos += 1;
@@ -737,7 +753,7 @@ fn parse_algorithm() {
                         let param = ps_add(p_cur_s());
                         ppos += 1;
                         pargs.push(param);
-                        pvars.push(PVar { name: param, init: ps_add("\"defaultInitValue\""), is_in: false, proc_idx: pprocs.len });
+                        pvars.push(PVar { name: param, init: ps_add("defaultInitValue"), is_in: false, proc_idx: pprocs.len });
                         if !p_eat(",") { break; }
                     }
                 }
@@ -966,7 +982,8 @@ recursive fn lift_block(s0: i64, ns: i64, proc_idx: i64, cur_lbl: i64, fallthrou
         let lbl = pst_stk[mark + ci * 2 + 1];
         let b = if ci + 1 < n_chunks { pst_stk[mark + (ci + 1) * 2] } else { ns };
         let nxt = if ci + 1 < n_chunks { pst_stk[mark + (ci + 1) * 2 + 1] } else { fallthrough };
-        pactions.push(PAction { label: lbl, proc_idx: proc_idx, s0: s0 + a, ns: b - a, next_lbl: nxt });
+        let st_fair = pstmts[pstmt_lists[s0 + a]].fair;
+        pactions.push(PAction { label: lbl, proc_idx: proc_idx, s0: s0 + a, ns: b - a, next_lbl: nxt, fair: st_fair });
     }
     pst_stk.resize(mark);
     // Lift nested labels inside any unlabeled leading statements too!
@@ -1497,30 +1514,59 @@ fn emit_tla() {
 
     pcal_out.append("Spec == Init /\\ [][Next]_vars");
     if multi {
-        for pr in pprocs {
+        for pr, pi in pprocs {
             if pr.is_procedure { continue; }
             let f = if pr.fair > 0 { pr.fair } else if p_is_fair_alg { 1 } else { 0 };
-            if f == 0 { continue; }
-            let wf = if f == 2 { "SF_vars" } else { "WF_vars" };
-            if pr.is_in { format(pcal_out, "\n        /\\ \\A self \\in ", ps_get(pr.expr), " : ", wf, "(", ps_get(pr.name), "(self))"); }
-            else { format(pcal_out, "\n        /\\ ", wf, "(", ps_get(pr.name), "(", ps_get(pr.expr), "))"); }
+            var has_lbl_override = false;
+            for act in pactions {
+                if (act.proc_idx == pi || pprocs[act.proc_idx].is_procedure) && act.fair != 0 {
+                    has_lbl_override = true;
+                    break;
+                }
+            }
+            if !has_lbl_override {
+                if f == 0 { continue; }
+                let wf = if f == 2 { "SF_vars" } else { "WF_vars" };
+                if pr.is_in { format(pcal_out, "\n        /\\ \\A self \\in ", ps_get(pr.expr), " : ", wf, "(", ps_get(pr.name), "(self))"); }
+                else { format(pcal_out, "\n        /\\ ", wf, "(", ps_get(pr.name), "(", ps_get(pr.expr), "))"); }
+            } else {
+                // Stage 50A-1 (`B2`): per-label `lbl+:` (SF_vars) / `lbl-:` (excluded) fairness!
+                for act in pactions {
+                    if !(act.proc_idx == pi || pprocs[act.proc_idx].is_procedure) { continue; }
+                    if act.fair < 0 { continue; }
+                    let af = if act.fair > 0 { 2 } else { f };
+                    if af == 0 { continue; }
+                    let wf = if af == 2 { "SF_vars" } else { "WF_vars" };
+                    if pr.is_in { format(pcal_out, "\n        /\\ \\A self \\in ", ps_get(pr.expr), " : ", wf, "(", ps_get(act.label), "(self))"); }
+                    else { format(pcal_out, "\n        /\\ ", wf, "(", ps_get(act.label), "(", ps_get(pr.expr), "))"); }
+                }
+            }
         }
-    } else if p_is_fair_alg {
-        pcal_out.append(" /\\ WF_vars(Next)");
+    } else {
+        var has_lbl_override = false;
+        for act in pactions {
+            if act.fair != 0 { has_lbl_override = true; break; }
+        }
+        if !has_lbl_override {
+            if p_is_fair_alg { pcal_out.append(" /\\ WF_vars(Next)"); }
+        } else {
+            for act in pactions {
+                if act.fair < 0 { continue; }
+                let af = if act.fair > 0 { 2 } else if p_is_fair_alg { 1 } else { 0 };
+                if af == 0 { continue; }
+                let wf = if af == 2 { "SF_vars" } else { "WF_vars" };
+                format(pcal_out, "\n        /\\ ", wf, "(", ps_get(act.label), ")");
+            }
+        }
     }
     pcal_out.append("\n\\* END TRANSLATION\n");
 }
 
 // ---------------------------------------------------------------- public hook
 fn p_find_sub(hay: const u8[:], needle: const u8[:], from: i64) -> i64 {
-    if needle.len == 0 || hay.len < from + needle.len { return -1; }
-    var i = from;
-    let lim = hay.len - needle.len;
-    while i <= lim {
-        if hay[i..i + needle.len] == needle { return i; }
-        i += 1;
-    }
-    return -1;
+    if needle.len == 0 || from < 0 || hay.len < from + needle.len { return -1; }
+    let idx = find_bytes(hay[from..], needle);
+    return if idx < 0 { -1 } else { from + idx };
 }
 
 // If `text` contains an untranslated PlusCal algorithm inside (* ... *),
@@ -1612,21 +1658,70 @@ fn pcal_translate(text: const u8[:]) -> i64 {
     for i in 0..22 { if i > 0 { out.push(','); } format(out, a_v2[i]); }
     out.append("];\n");
 
-    let b_keys: (const u8[:])[40] = [
+    let b_keys: (const u8[:])[62] = [
         "Seq", "Cardinality", "ToString", "Len", "Append", "Head", "Tail", "SubSeq", "SelectSeq", "IsFiniteSet",
         "Permutations", "SortSeq", "Print", "PrintT", "Assert", "RandomElement", "IsABag", "BagToSet", "SetToBag", "BagIn",
         "CopiesIn", "BagCardinality", "BagUnion", "SubBag", "Max", "Min", "Sum", "FoldSet", "Front", "Last",
         "Cons", "Reverse", "Range", "ToSet", "RemoveAt", "InsertAt", "FoldLeft", "FoldRight", "Restrict", "IsInjective",
+        "TLCNoOp", "BagAdd", "BagRemove", "BagRemoveAll", "SumBag", "Ksubsets", "Quantify", "ReduceSet", "Snoc", "IsPrefix",
+        "IsSuffix", "Remove", "ReplaceAt", "SetToSeq",
+        "Gen", "Guess", "Expand", "ConstCardinality", "Skolem", "ApaFoldSet", "ApaFoldSeqLeft", "SetAsFun",
     ];
-    let b_v2: i64[40] = [
+    let b_v2: i64[62] = [
         1, 1, 1, 1, 2, 1, 1, 3, 2, 1,
         1, 2, 2, 1, 2, 1, 1, 1, 1, 2,
         2, 1, 1, 1, 1, 1, 1, 3, 1, 1,
         2, 1, 1, 1, 2, 3, 3, 3, 2, 1,
+        1, 2, 2, 2, 1, 2, 2, 3, 2, 2,
+        2, 2, 3, 1,
+        1, 1, 1, 1, 1, 3, 3, 1,
     ];
     assert(emit_static_dispatch(out, "bi_op_idx", b_keys[..]));
-    out.append("const BI_OP_V2: u8[40] = [");
-    for i in 0..40 { if i > 0 { out.push(','); } format(out, b_v2[i]); }
+    out.append("const BI_OP_V2: u8[62] = [");
+    for i in 0..62 { if i > 0 { out.push(','); } format(out, b_v2[i]); }
+    out.append("];\n");
+
+    // Stage 50A-1: `#run`-baked O(1) `BIN_PREC` & `BIN_NODE` LUTs (with fixed `T_MINUS:10 < T_PERCENT:12`!).
+    var bprec: i64[68] = [-1; 68];
+    var bnode: i64[68] = [30; 68];
+    bprec[21] = 1; bnode[21] = 13; // T_IMPLIES -> N_IMPLIES
+    bprec[53] = 2; bnode[53] = 54; // T_EQUIV -> N_EQUIV
+    bprec[57] = 2; bnode[57] = 67; // T_LEADSTO -> N_LEADSTO
+    bprec[10] = 3; bnode[10] = 10; // T_AND -> N_AND
+    bprec[11] = 3; bnode[11] = 11; // T_OR -> N_OR
+    bprec[23] = 5; bnode[23] = 14; // T_EQ -> N_EQ
+    bprec[22] = 5; bnode[22] = 15; // T_NEQ -> N_NEQ
+    bprec[13] = 5; bnode[13] = 16; // T_IN -> N_IN
+    bprec[14] = 5; bnode[14] = 17; // T_NOTIN -> N_NOTIN
+    bprec[18] = 5; bnode[18] = 18; // T_SUBEQ -> N_SUBEQ
+    bprec[65] = 5; bnode[65] = 81; // T_PSUBSET -> N_PSUBSET
+    bprec[66] = 5; bnode[66] = 82; // T_PSUPSET -> N_PSUPSET
+    bprec[67] = 5; bnode[67] = 83; // T_SUPSETEQ -> N_SUPSETEQ
+    bprec[64] = 5; bnode[64] = 79; // T_SQSUBEQ -> N_SQSUBEQ
+    bprec[30] = 5; bnode[30] = 19; // T_LT -> N_LT
+    bprec[31] = 5; bnode[31] = 20; // T_GT -> N_GT
+    bprec[32] = 5; bnode[32] = 21; // T_LE -> N_LE
+    bprec[33] = 5; bnode[33] = 22; // T_GE -> N_GE
+    bprec[59] = 6; bnode[59] = 73; // T_ATAT -> N_ATAT
+    bprec[58] = 7; bnode[58] = 72; // T_COLONGT -> N_COLONGT
+    bprec[15] = 8; bnode[15] = 23; // T_CUP -> N_CUP
+    bprec[16] = 8; bnode[16] = 24; // T_CAP -> N_CAP
+    bprec[17] = 8; bnode[17] = 25; // T_SETMINUS -> N_SETMINUS
+    bprec[37] = 9; bnode[37] = 29; // T_DOTDOT -> N_DOTDOT
+    bprec[34] = 10; bnode[34] = 26; // T_PLUS -> N_PLUS
+    bprec[35] = 10; bnode[35] = 27; // T_MINUS -> N_MINUS (fixed: same prec as +!)
+    bprec[62] = 10; bnode[62] = 77; // T_BAGADD -> N_BAGADD
+    bprec[63] = 10; bnode[63] = 78; // T_BAGSUB -> N_BAGSUB
+    bprec[56] = 10; bnode[56] = 66; // T_TIMES -> N_CROSS
+    bprec[55] = 12; bnode[55] = 65; // T_PERCENT -> N_MOD (fixed: higher than +/- so 10 - 7 % 3 == 9!)
+    bprec[36] = 13; bnode[36] = 28; // T_STAR -> N_STAR
+    bprec[60] = 13; bnode[60] = 75; // T_DIV -> N_DIV
+    bprec[29] = 13; bnode[29] = 30; // T_CIRC -> N_CIRC
+    bprec[61] = 14; bnode[61] = 76; // T_POW -> N_POW
+    out.append("const BIN_PREC: i8[68] = [");
+    for i in 0..68 { if i > 0 { out.push(','); } format(out, bprec[i]); }
+    out.append("];\nconst BIN_NODE: u8[68] = [");
+    for i in 0..68 { if i > 0 { out.push(','); } format(out, bnode[i]); }
     out.append("];\n");
 
     let bs_keys: (const u8[:])[30] = [

@@ -449,15 +449,28 @@ fn join_reset(st: JoinViewState&) {
 fn join_upsert_side(heads: gfork_records::I64Idx&, nodes: JoinNode[>..]&,
                     jkey: i64, pk: i64, val: i64, d_weight: i64) {
     let old_head = gfork_records::i64_idx_get(heads, jkey);
+    var prev: i64 = -1;
     var idx = old_head;
     while idx >= 0 {
         let i = idx as i64;
         if nodes[i].pk == pk && nodes[i].val == val {
             nodes[i].weight += d_weight;
+            if nodes[i].weight == 0 {
+                // Prune zero-weight retracted nodes from the bucket chain so churn never leaks scan time!
+                let nxt = nodes[i].next;
+                if prev < 0 {
+                    gfork_records::i64_idx_put(heads, jkey, nxt);
+                } else {
+                    nodes[prev].next = nxt;
+                }
+                nodes[i].next = -1;
+            }
             return;
         }
+        prev = i;
         idx = nodes[i].next;
     }
+    if d_weight == 0 { return; }
     let ni = nodes.len as! i32;
     nodes.push(JoinNode { jkey: jkey, pk: pk, val: val, weight: d_weight, next: old_head });
     gfork_records::i64_idx_put(heads, jkey, ni);

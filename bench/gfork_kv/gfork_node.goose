@@ -236,6 +236,14 @@ fn apply_vsr_committed_to_kv<D>(rep: gfork_vsr::VsrReplica&, kv: gfork_kv::Gfork
                         gfork_kv::batch_del(kvb, csr::csr_get(sub_keys, si));
                         has_kv_ops = true;
                     }
+                    // CP-203: Flush in chunks <= `WORKER_RING_CAP` so catch-up batches >4096 ops never `safe_halt`!
+                    if kvb.ops.len >= gfork_core::WORKER_RING_CAP {
+                        let _, cok_chunk = gfork_kv::kv_batch_commit(kv, core, dev, s, kvb);
+                        kvb.ops.clear();
+                        kvb.buf.clear();
+                        has_kv_ops = false;
+                        if !cok_chunk { decode_err = true; break; }
+                    }
                 }
             } else {
                 decode_err = true;
@@ -247,6 +255,7 @@ fn apply_vsr_committed_to_kv<D>(rep: gfork_vsr::VsrReplica&, kv: gfork_kv::Gfork
         return false;
     }
     if has_kv_ops {
+        // CP-203: Flush in chunks <= `WORKER_RING_CAP` so large >64-op batches never trigger `safe_halt`!
         let _, cok = gfork_kv::kv_batch_commit(kv, core, dev, s, kvb);
         if !cok {
             gfork_vsr::safe_halt(rep);
@@ -558,6 +567,8 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                           lr: learner::WalLearner&, vsr_enabled: bool,
                           auth_token: const u8[:], slot_authed: bool&, slot_resp_ver: i64&,
                           now_ms: i64, active_conns: i64, need_sync_out: i64&,
+                          wsc: gfork_wire::WireScratch&, rsc: gfork_wire::RespScratch&,
+                          rope: const ilp::DbrRope&,
                           buf: const u8[:], tx: u8[>..]&) -> i64, bool {
     let is_http, h_cons, h_quit = try_dispatch_http_probe(kv, core, rep, active_conns, auth_token, buf, tx);
     if is_http { return h_cons, h_quit; }
@@ -609,7 +620,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             while rpos < buf.len && buf[rpos] == '*' {
                 let did_ps, ps_c = try_dispatch_node_pubsub(ring, pubsub, sl, g, slot_tls, slot_tls_hs, buf[rpos..], tx);
                 if did_ps { rpos += ps_c; continue; }
-                let c2, q2 = gfork_wire::dispatch_resp_pipeline_ver(kv, core, dev, s, buf[rpos..], slot_resp_ver, now_ms, tx, true);
+                let c2, q2 = gfork_wire::dispatch_resp_pipeline_ver_with(kv, core, dev, s, buf[rpos..], slot_resp_ver, now_ms, tx, rsc, true);
                 rpos += c2;
                 if q2 || c2 == 0 { return rpos, q2; }
             }
@@ -623,13 +634,13 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                     rpos += ps_c;
                     continue;
                 }
-                let c2, q2 = gfork_wire::dispatch_resp_pipeline_ver(kv, core, dev, s, buf[rpos..], slot_resp_ver, now_ms, tx, true);
+                let c2, q2 = gfork_wire::dispatch_resp_pipeline_ver_with(kv, core, dev, s, buf[rpos..], slot_resp_ver, now_ms, tx, rsc, true);
                 rpos += c2;
                 if q2 || c2 == 0 { return rpos, q2; }
             }
             return rpos, false;
         }
-        return gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, buf, tx);
+        return gfork_wire::dispatch_auto_pipeline_with(kv, core, dev, s, buf, tx, wsc, rsc);
     }
     var pos: i64 = 0;
     while pos < buf.len {
@@ -639,7 +650,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                 gfork_wire::encode_resp(gfork_wire::ST_ERR, 0, kv.global_lsn, "NOAUTH", tx);
                 return pos, true;
             }
-            let c, q = gfork_wire::dispatch_auto_pipeline(kv, core, dev, s, buf[pos..], tx);
+            let c, q = gfork_wire::dispatch_auto_pipeline_with(kv, core, dev, s, buf[pos..], tx, wsc, rsc);
             return pos + c, q;
         }
         let op = buf[pos + 2];
@@ -672,6 +683,12 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
         if auth_token.len > 0 && !slot_authed {
             gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "NOAUTH", tx);
             return pos + total, true;
+        }
+        // CP-203: Wire `DbrRope` backpressure admission (sheds low-priority ops under Red WAL pressure).
+        if !gfork_wire::wire_admit_request(rope, op, req_id) {
+            gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "OVERLOADED", tx);
+            pos += total;
+            continue;
         }
         if is_cluster_op(op, vsr_enabled) {
             if op == gfork_wire::OP_WAL_PUSH {
@@ -711,7 +728,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             // Leave 256 B headroom below `VSR_MAX_KV` (4 MiB) for `vsr_persist_prepare` WAL record + VSR2 header framing!
             let max_vsr_pay = gfork_vsr::VSR_MAX_KV - 256;
             var scan = pos;
-            while scan + gfork_wire::REQ_HDR_BYTES <= buf.len && buf[scan] == 0x4B && buf[scan + 1] == 0x47 && b_rids.len < 64 {
+            while scan + gfork_wire::REQ_HDR_BYTES <= buf.len && buf[scan] == 0x4B && buf[scan + 1] == 0x47 && b_rids.len < gfork_core::WORKER_RING_CAP {
                 let nop = buf[scan + 2];
                 let nfl = buf[scan + 3];
                 if (nop != gfork_wire::OP_SET && nop != gfork_wire::OP_DEL) ||
@@ -799,7 +816,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             if buf.len - kv_end < ntot { break; }
             kv_end += ntot;
         }
-        let c, q = gfork_wire::dispatch_wire_pipeline(kv, core, dev, s, buf[pos..kv_end], tx);
+        let c, q = gfork_wire::dispatch_wire_pipeline_with(kv, core, dev, s, buf[pos..kv_end], tx, wsc);
         pos += c;
         if q || c == 0 { return pos, q; }
     }
@@ -897,6 +914,9 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
         }
     }
     var pubsub = gfork_wire::PubSubHub {};
+    var wsc = gfork_wire::WireScratch {};
+    var rsc = gfork_wire::RespScratch {};
+    var rope = ilp::DbrRope {};
     var rem_live: i64 = 0;
     var handled:  i64 = 0;
     var active_conns: i64 = 0;
@@ -918,6 +938,8 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
         let n = io_ring::wait(ring, kinds, slots, gens, aux, lens, wait_ms);
         if n < 0 { break; }
         let now_ns = clock_ns();
+        let _ = gfork_kv::kv_tick_async_wal(kv, core, dev, s, now_ns);
+        ilp::dbr_publish_permille(rope, gfork_core::wal_pressure_permille(core));
         var did_tx = false;
         for i in 0..n {
             let k = kinds[i];
@@ -1005,7 +1027,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                             } else {
                                 let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
                                                                pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                               cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, scratch[..], tx);
+                                                               cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, wsc, rsc, rope, scratch[..], tx);
                                 if q { quit = true; }
                                 if !quit && c < scratch.len {
                                     save_slot_rem(sl, scratch[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -1026,7 +1048,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                         } else {
                             let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
                                                            pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                           cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, v, tx);
+                                                           cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, wsc, rsc, rope, v, tx);
                             quit = q;
                             if !quit && c < v.len {
                                 save_slot_rem(sl, v[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -1046,7 +1068,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     } else {
                         let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
                                                        pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                       cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, scratch[..], tx);
+                                                       cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, wsc, rsc, rope, scratch[..], tx);
                         quit = q;
                         if !quit && c < scratch.len {
                             save_slot_rem(sl, scratch[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -1231,6 +1253,9 @@ fn main() {
         print("READY unix=", cfg.unix_path[..], " lsn=", kv.global_lsn, " node=", cfg.node_id, "\n");
         flush_stdout();
         var pubsub = gfork_wire::PubSubHub {};
+        var wsc = gfork_wire::WireScratch {};
+        var rsc = gfork_wire::RespScratch {};
+        let rope = ilp::DbrRope {};
         var pp = PeerPool {};
         var slot_tls: u64[1] = [0];
         var slot_tls_hs: bool[1] = [false];
@@ -1256,13 +1281,13 @@ fn main() {
                 if use_disk {
                     let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
                                                    kv, core, dev, s, rep, mlog, vnet, tr, lr, false,
-                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, rx[..], tx);
+                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, wsc, rsc, rope, rx[..], tx);
                     cons = c;
                     quit = q;
                 } else {
                     let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
                                                    kv, core, sdev, s, rep, mlog, vnet, tr, lr, false,
-                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, rx[..], tx);
+                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, wsc, rsc, rope, rx[..], tx);
                     cons = c;
                     quit = q;
                 }

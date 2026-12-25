@@ -599,7 +599,7 @@ GOOSE_IMPL string CodeGen::DivX(bool div, IntStorage s, const string &l, const s
 // through runtime.h's GS_DIVQ, which keeps clang's loop vectorizer away from
 // a loop that divides inside, unless the divisor is an integer literal. Every
 // division and remainder the C has by anything else goes through here.
-inline string CodeGen::DivQ(const string &ct, const string &q, const string &divisor) {
+GOOSE_IMPL string CodeGen::DivQ(const string &ct, const string &q, const string &divisor) {
     auto core = divisor;
     while (core.size() > 2 && core.front() == '(' && core.back() == ')' &&
            core.find_first_of("()", 1) == core.size() - 1)
@@ -1119,7 +1119,6 @@ GOOSE_IMPL string CodeGen::DivergeX(Node *n) {
 }
 
 GOOSE_IMPL bool CodeGen::IsCtl(Node *n) {
-    if (auto fl = Is<ForLoop>(n)) return fl->reduce != RED_NONE;
     return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
            Is<LoopExpr>(n) || Is<InlineBlock>(n);
 }
@@ -2037,10 +2036,11 @@ GOOSE_IMPL void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const
     bool isbit = op == T_BITAND || op == T_ANDEQ || op == T_BITOR || op == T_OREQ ||
                  op == T_XOR || op == T_XOREQ;
     bool isdiv = op == T_DIV || op == T_DIVEQ;
-    bool vec = o && VecShape(t, ve, n) &&
-               ((ve == VE_F32 || ve == VE_F64) ? !isbit : !isdiv);
     // Where the C compiler has vector extensions, one vector operation
-    // (GS_VEC, runtime.h); the members below otherwise.
+    // (GS_VEC, runtime.h); the members below otherwise, and in a `simd for`
+    // lowered to lanes, whose vectors run across iterations (spmdbody).
+    bool vec = o && !spmdbody && VecShape(t, ve, n) &&
+               ((ve == VE_F32 || ve == VE_F64) ? !isbit : !isdiv);
     if (vec) {
         // The operands go to temps of their own type first, inside the test
         // so that the member-by-member form doesn't pay for them; both are
@@ -2070,7 +2070,7 @@ GOOSE_IMPL void CodeGen::GenElemwiseNegInto(TypeExpr *t, Line line, const string
                                         const string &dst, bool bitnot) {
     VecElem ve = VE_F64;
     int64_t n = 0;
-    bool vec = VecShape(t, ve, n) &&
+    bool vec = !spmdbody && VecShape(t, ve, n) &&
                (bitnot ? (ve == VE_U8 || ve == VE_I16 || ve == VE_U16 || ve == VE_U32 || ve == VE_U64)
                        : (ve == VE_F32 || ve == VE_F64));
     if (vec) {

@@ -13,6 +13,7 @@ struct DuOpts {
     json_out:   bool = false,
     block_size: i64  = 1024,
     max_depth:  i64  = -1,
+    top_n:      i64  = -1,
     threads:    i64  = 0,
 }
 
@@ -50,66 +51,6 @@ struct DuOutMsg {
     sum_disk:  i64 = 0,
     sum_files: i64 = 0,
     payload:   u8[>..],
-}
-
-// Open-addressed 128-bit `(dev, ino)` hash set for exact zero-collision hardlink deduplication.
-root struct InodeSet {
-    devs: u64[>..],
-    inos: u64[>..],
-    used: u8[>..],
-    len:  i64 = 0,
-}
-
-pure fn mix_dev_ino(dev: u64, ino: u64) -> u64 {
-    var h = dev ^ (ino * 0x9E3779B97F4A7C15);
-    h ^= h >> 30;
-    h *= 0xBF58476D1CE4E5B9;
-    h ^= h >> 27;
-    h *= 0x94D049BB133111EB;
-    return h ^ (h >> 31);
-}
-
-fn inode_grow(s: InodeSet&) {
-    let old_cap = s.used.len;
-    let new_cap = if old_cap == 0 { 256 } else { old_cap * 2 };
-    var nd: u64[>..] = [];
-    var ni: u64[>..] = [];
-    var nu: u8[>..]  = [];
-    nd.resize(new_cap, 0);
-    ni.resize(new_cap, 0);
-    nu.resize(new_cap, 0);
-    let mask = (new_cap - 1) as! u64;
-    for i in 0..old_cap {
-        if s.used[i] != 0 {
-            var slot = (mix_dev_ino(s.devs[i], s.inos[i]) & mask) as i64;
-            while nu[slot] != 0 { slot = (slot + 1) & (new_cap - 1); }
-            nd[slot] = s.devs[i];
-            ni[slot] = s.inos[i];
-            nu[slot] = 1;
-        }
-    }
-    s.devs = copy(nd);
-    s.inos = copy(ni);
-    s.used = copy(nu);
-}
-
-// Inserts `(dev, ino)`. Returns `true` if first time seen, `false` if duplicate hardlink.
-fn inode_insert(s: InodeSet&, dev: u64, ino: u64) -> bool {
-    if s.used.len == 0 || (s.len + 1) * 10 >= s.used.len * 7 { inode_grow(s); }
-    let cap = s.used.len;
-    let mask = (cap - 1) as! u64;
-    var slot = (mix_dev_ino(dev, ino) & mask) as i64;
-    loop {
-        if s.used[slot] == 0 {
-            s.devs[slot] = dev;
-            s.inos[slot] = ino;
-            s.used[slot] = 1;
-            s.len += 1;
-            return true;
-        }
-        if s.devs[slot] == dev && s.inos[slot] == ino { return false; }
-        slot = (slot + 1) & (cap - 1);
-    }
 }
 
 fn push_u64_le(out: u8[>..]&, v: i64) {
@@ -383,14 +324,14 @@ fn emit_du_entry(out: u8[>..]&, opts: DuOpts, path: const u8[:], bytes: i64, dis
     out.push('\n');
 }
 
-fn apply_raw_hardlinks(hl: const u8[:], seen: InodeSet&, b_out: i64&, d_out: i64&, f_out: i64&) {
+fn apply_raw_hardlinks(hl: const u8[:], seen: fs::InodeSet&, b_out: i64&, d_out: i64&, f_out: i64&) {
     var p: i64 = 0;
     while p + 32 <= hl.len {
         let dev = load_le64(hl, p);
         let ino = load_le64(hl, p + 8);
         let sz = read_i64_le(hl, p + 16);
         let dk = read_i64_le(hl, p + 24);
-        if inode_insert(seen, dev, ino) {
+        if fs::inode_insert(seen, dev, ino) {
             b_out += sz;
             d_out += dk;
             f_out += 1;
@@ -402,7 +343,7 @@ fn apply_raw_hardlinks(hl: const u8[:], seen: InodeSet&, b_out: i64&, d_out: i64
 // Applies 36-byte `(i32 owner_entry, u64 dev, u64 ino, i64 bytes, i64 disk)` hardlink records,
 // propagating newly seen inodes up the `parent_entry` chain and into the root totals.
 fn apply_tagged_hardlinks(hl: const u8[:], base_entry: i64, entries: DuEntry[>..]&,
-                          seen: InodeSet&, b_out: i64&, d_out: i64&, f_out: i64&) {
+                          seen: fs::InodeSet&, b_out: i64&, d_out: i64&, f_out: i64&) {
     var p: i64 = 0;
     while p + 36 <= hl.len {
         let rel_owner = fs::read_i32_le(hl, p) as i64;
@@ -410,7 +351,7 @@ fn apply_tagged_hardlinks(hl: const u8[:], base_entry: i64, entries: DuEntry[>..
         let ino = load_le64(hl, p + 12);
         let sz = read_i64_le(hl, p + 20);
         let dk = read_i64_le(hl, p + 28);
-        if inode_insert(seen, dev, ino) {
+        if fs::inode_insert(seen, dev, ino) {
             b_out += sz;
             d_out += dk;
             f_out += 1;
@@ -426,7 +367,7 @@ fn apply_tagged_hardlinks(hl: const u8[:], base_entry: i64, entries: DuEntry[>..
     }
 }
 
-fn measure_target(target: const u8[:], opts: DuOpts, seen: InodeSet&,
+fn measure_target(target: const u8[:], opts: DuOpts, seen: fs::InodeSet&,
                   etext: u8[>..]&, entries: DuEntry[>..]&) -> i64, i64, i64, bool {
     if !is_dir(target) {
         let info, ok = stat(target);
@@ -620,6 +561,7 @@ fn print_help() {
     write_stdout("  -d, --max-depth N         Print directories up to depth N\n");
     write_stdout("  -c, --total               Produce a grand total\n");
     write_stdout("      --sort                Sort output descending by size\n");
+    write_stdout("      --top N               Show only top N largest entries (implies --sort)\n");
     write_stdout("  -j, --threads N           Number of worker threads\n");
     write_stdout("      --json                Emit structured NDJSON output\n");
 }
@@ -647,6 +589,12 @@ fn main() {
                 let v, ok = fs::parse_nonneg_i64(av[i]);
                 if !ok { write_stderr("gdu: invalid --max-depth\n"); exit(2); }
                 opts.max_depth = v;
+                i += 1;
+            } else if a == "--top" && i < av.len {
+                let v, ok = fs::parse_nonneg_i64(av[i]);
+                if !ok { write_stderr("gdu: invalid --top\n"); exit(2); }
+                opts.top_n = v;
+                opts.sort_desc = true;
                 i += 1;
             } else if a == "--threads" && i < av.len {
                 let v, ok = fs::parse_nonneg_i64(av[i]);
@@ -688,7 +636,7 @@ fn main() {
     }
 
     if paths.len == 0 { paths.push("."); }
-    var seen = InodeSet { .. };
+    var seen = fs::InodeSet { .. };
     var etext:   u8[>..]      = [];
     var entries: DuEntry[>..] = [];
     var grand_b: i64          = 0;
@@ -718,9 +666,13 @@ fn main() {
     }
 
     var out: u8[>..] = [];
-    for i in 0..entries.len {
+    let emit_n = if opts.top_n >= 0 && opts.top_n < entries.len { opts.top_n } else { entries.len };
+    for i in 0..emit_n {
         let e = entries[i];
         emit_du_entry(out, opts, etext[e.path_off..e.path_off + e.path_len], e.bytes, e.disk, e.files);
+    }
+    if opts.top_n >= 0 && entries.len > emit_n && !opts.json_out {
+        format(out, "[shown=", emit_n, "/", entries.len, " | next: --top ", min(entries.len, emit_n * 2 + 10), " | -d 2]\n");
     }
     if opts.show_total {
         emit_du_entry(out, opts, "total", grand_b, grand_d, grand_f);

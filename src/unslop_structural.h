@@ -44,7 +44,7 @@ inline const SStruct *StructOfType(const TypeExpr *t) {
 }
 
 inline bool IsShieldedFn(const Ast &ast, const SFunction *sf) {
-    if (!sf || !sf->body || sf->isextern || sf->isexport || sf->is_top || sf->ispar ||
+    if (!sf || !sf->body || sf->isextern || sf->isexport || sf->is_top ||
         sf->isnested || sf->iscoro || sf->coro != nullptr || sf->isthread ||
         (!sf->params.empty() && sf->params[0].name == "frame#") ||
         sf->broken || sf->brokensig) return true;
@@ -1193,6 +1193,49 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
 
     // ---- Per-SFunction Tier-2 (`U6*`), Structural (`U7-U10`), and Deep (`Dir 3`) ----
     int deep_fns = 0, deep_total = 0, deep_unknown = 0;
+#ifdef GOOSE_Z3
+    // CP-186b: Reuse ONE Z3_context + QF_BV Z3_solver with push/pop across U-Deep functions (2-4x faster).
+    Z3_context shared_deep_ctx = nullptr;
+    Z3_solver shared_deep_sol = nullptr;
+    int deep_sym_id = 0;
+    auto reset_shared_deep = [&]() {
+        if (shared_deep_sol && shared_deep_ctx) {
+            Z3_solver_dec_ref(shared_deep_ctx, shared_deep_sol);
+            shared_deep_sol = nullptr;
+        }
+        if (shared_deep_ctx) {
+            Z3_del_context(shared_deep_ctx);
+            shared_deep_ctx = nullptr;
+        }
+    };
+    struct SharedDeepGuard {
+        decltype(reset_shared_deep) &fn;
+        ~SharedDeepGuard() { fn(); }
+    } shared_deep_guard { reset_shared_deep };
+    auto ensure_shared_deep = [&]() -> bool {
+        if (!Z3EnsureDllLoaded()) return false;
+        if (shared_deep_ctx && Z3_get_error_code(shared_deep_ctx) != Z3_OK) reset_shared_deep();
+        if (!shared_deep_ctx) {
+            Z3_config zc = Z3_mk_config();
+            if (!zc) return false;
+            shared_deep_ctx = Z3_mk_context(zc);
+            Z3_del_config(zc);
+            if (!shared_deep_ctx) return false;
+            Z3_set_error_handler(shared_deep_ctx, [](Z3_context, Z3_error_code) {});
+            shared_deep_sol = Z3_mk_solver_for_logic(shared_deep_ctx, Z3_mk_string_symbol(shared_deep_ctx, "QF_BV"));
+            if (!shared_deep_sol) { reset_shared_deep(); return false; }
+            Z3_solver_inc_ref(shared_deep_ctx, shared_deep_sol);
+            Z3_params zp = Z3_mk_params(shared_deep_ctx);
+            if (zp) {
+                Z3_params_inc_ref(shared_deep_ctx, zp);
+                Z3_params_set_uint(shared_deep_ctx, zp, Z3_mk_string_symbol(shared_deep_ctx, "rlimit"), 50000u);
+                Z3_solver_set_params(shared_deep_ctx, shared_deep_sol, zp);
+                Z3_params_dec_ref(shared_deep_ctx, zp);
+            }
+        }
+        return shared_deep_ctx && shared_deep_sol;
+    };
+#endif
     ast_hash::AstSemanticHasher deep_hasher(ast);
     for (auto &[sf, specs] : specs_by_sf) {
         if (specs.empty() || !FnPatMatches(cfg.fn_pat, string(sf->name), string(sf->qname))) continue;
@@ -1637,7 +1680,7 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                     // including folded consts & instantiated types, literal param names, and Z3 version!).
                     string deep_cas_key;
                     bool deep_cas_hit = false;
-                    if (cas::Z3CacheEnabled() && sf->line.line > 0) {
+                    if (cas::Z3CacheEnabled() && sf->line.line > 0 && Z3EnsureDllLoaded()) {
                         unsigned zmaj = 0, zmin = 0, zbld = 0, zrev = 0;
                         Z3_get_version(&zmaj, &zmin, &zbld, &zrev);
                         Blake3 dkh;
@@ -1685,19 +1728,20 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                             }
                         }
                     }
-                    if (!deep_cas_hit) {
-                    Z3_config zc = Z3_mk_config();
-                    Z3_context zctx = Z3_mk_context(zc);
-                    Z3_del_config(zc);
-                    Z3_set_error_handler(zctx, [](Z3_context, Z3_error_code) {});
+                    if (!deep_cas_hit && ensure_shared_deep()) {
+                    Z3_context zctx = shared_deep_ctx;
+                    Z3_solver sol = shared_deep_sol;
                     Z3DeepState ds;
                     ds.ctx = zctx;
                     vector<pair<string, Z3_ast>> p_syms;
-                    for (auto p : sp->params) {
+                    int cur_sym_id = deep_sym_id++;
+                    for (size_t pi = 0; pi < sp->params.size(); pi++) {
+                        auto p = sp->params[pi];
                         Z3_sort psort = (p->type->kind == TY_BOOL)
                             ? Z3_mk_bool_sort(zctx)
                             : Z3_mk_bv_sort(zctx, (unsigned)max(1, min(64, IntBits(p->type->intstorage))));
-                        Z3_ast sym = Z3_mk_const(zctx, Z3_mk_string_symbol(zctx, string(p->name).c_str()), psort);
+                        string sym_nm = cat("__u", cur_sym_id, "_", pi, "_", p->name);
+                        Z3_ast sym = Z3_mk_const(zctx, Z3_mk_string_symbol(zctx, sym_nm.c_str()), psort);
                         ds.env[p] = sym;
                         p_syms.push_back({ string(p->name), sym });
                     }
@@ -1706,6 +1750,8 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                         deep_fns++;
                         string deep_ser;
                         bool deep_complete = true;
+                        Z3_solver_push(zctx, sol);
+                        for (auto ra : ds.req_asts) Z3_solver_assert(zctx, sol, ra);
                         for (auto ms : msites) {
                             if (deep_total >= 48 || (deep_total >= 4 && deep_unknown * 2 > deep_total)) { deep_complete = false; break; }
                             ds.mut_target = ms;
@@ -1713,15 +1759,11 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                             Z3_ast mutv = ds.EncodeBlockVal(sp->body, false);
                             ds.mut_target = nullptr; ds.mut_op = 0;
                             if (!mutv || Z3_get_error_code(zctx) != Z3_OK ||
-                                Z3_get_sort(zctx, orig) != Z3_get_sort(zctx, mutv))
+                                Z3_get_sort(zctx, orig) != Z3_get_sort(zctx, mutv)) {
+                                if (Z3_get_error_code(zctx) != Z3_OK) { deep_complete = false; break; }
                                 continue;
-                            Z3_solver sol = Z3_mk_solver_for_logic(zctx, Z3_mk_string_symbol(zctx, "QF_BV"));
-                            Z3_solver_inc_ref(zctx, sol);
-                            Z3_params zp = Z3_mk_params(zctx);
-                            Z3_params_inc_ref(zctx, zp);
-                            Z3_params_set_uint(zctx, zp, Z3_mk_string_symbol(zctx, "rlimit"), 50000u);
-                            Z3_solver_set_params(zctx, sol, zp);
-                            for (auto ra : ds.req_asts) Z3_solver_assert(zctx, sol, ra);
+                            }
+                            Z3_solver_push(zctx, sol);
                             Z3_solver_assert(zctx, sol, Z3_mk_not(zctx, Z3_mk_eq(zctx, orig, mutv)));
                             Z3_lbool chk = Z3_solver_check(zctx, sol);
                             deep_total++;
@@ -1760,12 +1802,14 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                                 deep_unknown++;
                                 deep_complete = false;
                             }
-                            Z3_params_dec_ref(zctx, zp);
-                            Z3_solver_dec_ref(zctx, sol);
+                            Z3_solver_pop(zctx, sol, 1);
                         }
+                        if (Z3_get_error_code(zctx) == Z3_OK) Z3_solver_pop(zctx, sol, 1);
+                        else reset_shared_deep();
                         if (deep_complete && !deep_cas_key.empty()) cas::Put(deep_cas_key, deep_ser, "dat");
+                    } else if (Z3_get_error_code(zctx) != Z3_OK) {
+                        reset_shared_deep();
                     }
-                    Z3_del_context(zctx);
                     }
                 }
             }

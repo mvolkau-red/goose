@@ -633,43 +633,48 @@ fn parse_dec_i64(s: const u8[:]) -> i64, bool {
 }
 
 // Decodes RFC 9112 §7.1 chunked transfer coding, requiring final CRLF after `0\r\n` + optional trailers.
-// Returns `(complete, ok)` — `complete == false && ok == true` means more bytes are needed.
-fn decode_chunked_status(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> bool, bool {
+// Returns `(consumed_bytes, complete, ok)` — `complete == false && ok == true` means more bytes are needed.
+fn decode_chunked_consumed(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> i64, bool, bool {
     out.clear();
     var p: i64 = 0;
     loop {
         let rel_crlf = find(raw[p..], "\r\n");
-        if rel_crlf < 0 { return false, true; }
+        if rel_crlf < 0 { return p, false, true; }
         let e = p + rel_crlf;
         var sz_end = e;
         let semi = find_byte(raw[p..e], ';');
         if semi >= 0 { sz_end = p + semi; }
         let sz_s = trim_ows(raw[p..sz_end]);
-        if sz_s.len == 0 || sz_s.len > 15 { return false, false; }
+        if sz_s.len == 0 || sz_s.len > 15 { return p, false, false; }
         var sz: i64 = 0;
         for b in sz_s {
             let d = ascii::hex_value(b);
-            if d < 0 { return false, false; }
+            if d < 0 { return p, false, false; }
             sz = (sz << 4) | d;
         }
         p = e + 2;
         if sz == 0 {
             // Skip optional trailer lines until the terminating empty line `\r\n`.
             loop {
-                if p + 1 >= raw.len { return false, true; }
-                if raw[p] == '\r' && raw[p + 1] == '\n' { return true, true; }
+                if p + 1 >= raw.len { return p, false, true; }
+                if raw[p] == '\r' && raw[p + 1] == '\n' { return p + 2, true, true; }
                 let t_rel = find(raw[p..], "\r\n");
-                if t_rel < 0 { return false, true; }
+                if t_rel < 0 { return p, false, true; }
                 p += t_rel + 2;
             }
         }
-        if sz > max_bytes || out.len > max_bytes - sz { return false, false; }
-        if p + sz + 2 > raw.len { return false, true; }
+        if sz > max_bytes || out.len > max_bytes - sz { return p, false, false; }
+        if p + sz + 2 > raw.len { return p, false, true; }
         out.append(raw[p..p + sz]);
         p += sz;
-        if raw[p] != '\r' || raw[p + 1] != '\n' { return false, false; }
+        if raw[p] != '\r' || raw[p + 1] != '\n' { return p, false, false; }
         p += 2;
     }
+}
+
+fn decode_chunked_status(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> bool, bool {
+    let _, done, ok = decode_chunked_consumed(raw, max_bytes, out);
+    return done, ok;
 }
 
 struct FramingInfo {
@@ -1781,7 +1786,7 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
         if fi.bodyless {
             if raw_body.len != 0 { can_reuse = false; }
         } else if fi.is_chunked {
-            let done_c, ok_c = decode_chunked_status(raw_body, max_body, resp.body);
+            let cons_c, done_c, ok_c = decode_chunked_consumed(raw_body, max_body, resp.body);
             if !ok_c || !done_c {
                 if th != 0 { tls_crypto::raw_conn_free(th); }
                 let _ = tcp::close(sock);
@@ -1789,8 +1794,8 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
                 resp.err.append(if !ok_c { "invalid chunked HTTP body" } else { "truncated chunked HTTP body" });
                 return;
             }
-            // Conservatively close pooled socket if extra trailing bytes followed `0\r\n\r\n`.
-            can_reuse = false;
+            // Allow HTTP/1.1 keep-alive reuse when chunked framing consumed exact `raw_body.len` (close on trailing bytes).
+            if cons_c != raw_body.len { can_reuse = false; }
         } else if fi.has_cl {
             if raw_body.len < fi.content_len {
                 if th != 0 { tls_crypto::raw_conn_free(th); }
@@ -1894,4 +1899,21 @@ fn request_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                   opts: const RequestOpts&, cache: DnsCache&, pool: HttpConnPool&, resp: Response&) {
     let ctx = cancel_with_timeout(now_mono(), opts.timeout_ms);
     request_ctx_pooled(method, url, hdrs, body, opts, ctx, cache, pool, resp);
+}
+
+// Convenience one-liners for common GET/POST requests (populates `resp` with default RequestOpts).
+fn get(url: const u8[:], resp: Response&, opts: RequestOpts = RequestOpts {}) -> bool {
+    var hdrs: Header[>..] = [];
+    var cache = DnsCache {};
+    request("GET", url, hdrs[..], "", opts, cache, resp);
+    return resp.ok;
+}
+fn post(url: const u8[:], body: const u8[:], resp: Response&,
+        content_type: const u8[:] = "application/json",
+        opts: RequestOpts = RequestOpts {}) -> bool {
+    var hdrs: Header[>..] = [];
+    if content_type.len > 0 { hdrs.push(Header { name: "Content-Type", value: content_type }); }
+    var cache = DnsCache {};
+    request("POST", url, hdrs[..], body, opts, cache, resp);
+    return resp.ok;
 }

@@ -2,7 +2,7 @@
 // per element. Prints the passes' wall time in ms and a checksum.
 import os;
 
-fn saxpy(y: f32[>..]&, x: f32[>..]&, a: f32) {
+fn saxpy(y: distinct f32[>..]&, x: f32[>..]&, a: f32) {
     par for &v, i in y { v = a * x[i] + v; }
 }
 

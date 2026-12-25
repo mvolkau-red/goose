@@ -70,8 +70,10 @@ rps = s.get("requestsPerSec") or 0.0
 ok = (s.get("successRate") or 0.0) * 100.0
 p50 = (p.get("p50") or 0.0) * 1e6
 p99 = (p.get("p99") or 0.0) * 1e6
+p999 = (p.get("p99.9") or 0.0) * 1e6
+p9999 = (p.get("p99.99") or 0.0) * 1e6
 status = d.get("statusCodeDistribution", {})
-print(f"{label:<26s} | {rps:10.0f} req/s | p50 {p50:6.0f} us | p99 {p99:7.0f} us | ok {ok:5.1f}% | codes {status}")
+print(f"{label:<26s} | {rps:10.0f} req/s | p50 {p50:6.0f} us | p99 {p99:7.0f} us | p99.9 {p999:7.0f} us | p99.99 {p9999:7.0f} us | ok {ok:5.1f}% | codes {status}")
 PY
 }
 
@@ -106,6 +108,12 @@ bench_server() {
   rss0="$(rss_mib "$PID_SERVER")"
 
   run_oha "Plaintext H1 (256c)"        -c 256 "http://127.0.0.1:$port/plaintext"
+  if [[ "${P16_BENCH:-0}" == "1" ]]; then
+    run_oha "Plaintext H1 P16 (32c)"   -c 32 --burst-delay 0s "http://127.0.0.1:$port/plaintext"
+  fi
+  if [[ -n "${OPEN_QPS:-}" ]]; then
+    run_oha "Plaintext OPEN ($OPEN_QPS qps)" -c 64 -q "$OPEN_QPS" --latency-correction "http://127.0.0.1:$port/plaintext"
+  fi
   run_oha "Plaintext h2c (32c x 8s)"   --http2 -c 32 -p 8 "http://127.0.0.1:$port/plaintext"
   run_oha "Echo 4KiB H1 (256c)"        -c 256 -m POST -T application/octet-stream -D "$ECHO_FILE" "http://127.0.0.1:$port/echo"
   run_oha "Catalog H1 (256c, 8.7KB)"   -c 256 "http://127.0.0.1:$port/catalog"

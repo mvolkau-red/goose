@@ -81,6 +81,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
+      - name: Install Gfork TLA+ standalone bundle (if missing)
+        run: |
+          if ! command -v goose >/dev/null 2>&1; then
+            GFORK_URL="${GFORK_TLA_URL:-https://github.com/mvolkau-red/goose/releases/latest/download/goose-tla-linux-x64.tar.gz}"
+            mkdir -p "$HOME/.local/gfork" && curl -fsSL "$GFORK_URL" | tar -xz -C "$HOME/.local/gfork" --strip-components=1
+            echo "$HOME/.local/gfork" >> "$GITHUB_PATH"
+          fi
       - run: goose tla review --format=md
 """;
 }
@@ -91,6 +98,13 @@ tla-review:
   stage: test
   variables:
     GIT_DEPTH: "0"
+  before_script:
+    - |
+      if ! command -v goose >/dev/null 2>&1; then
+        GFORK_URL="${GFORK_TLA_URL:-https://github.com/mvolkau-red/goose/releases/latest/download/goose-tla-linux-x64.tar.gz}"
+        mkdir -p "$HOME/.local/gfork" && curl -fsSL "$GFORK_URL" | tar -xz -C "$HOME/.local/gfork" --strip-components=1
+        export PATH="$HOME/.local/gfork:$PATH"
+      fi
   script:
     - goose tla review --format=md
   rules:
@@ -309,6 +323,7 @@ fn run_init(opts: const InitOpts&, out_msg: u8[>..]&) -> i64 {
         format(out_msg, "  ci:      ", ci_kind, "\n");
         format(out_msg, "  skill:   ", opts.skill_mode, " (.agents/skills/tla-review/SKILL.md)\n");
         format(out_msg, "  written: ", csr::csr_len(created), " file(s)\n");
+        format(out_msg, "  5-rung:  1) goose tla check  2) review  3) review --deep  4) prove  5) trace\n");
     }
     return 0;
 }

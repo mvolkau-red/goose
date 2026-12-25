@@ -134,6 +134,7 @@ struct Z3RunConfig {
     string audit_json;
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
+    int z3_stats_top = 0;             // CP-172: `--z3-stats --top=N` (0 = show all)
     unsigned z3_quake = 0;
     string spec_lock_expected;
     string dump_smt_dir;        // `CP-141`: --dump-smt=<dir> (empty = disabled, 0 ns)
@@ -148,6 +149,9 @@ struct Z3RunConfig {
     int unslop_proven = 0;
     int todo_dbg_count = 0;
     vector<ExtraVerdictItem> extra_items;
+    string *cert_json_out = nullptr;   // Stage 48A: populated on PASS for `goose build --verdict=full` `.note.gfork.cert`
+    string fp_contract;                // CP-185: "off"|"fast" bound into `gfork.cert.v1`
+    string hw_leaves_receipt_blake3;   // CP-185: optional 64-hex `verify_hw_leaves` receipt digest bound into `gfork.cert.v1`
 };
 
 struct FormatResult {
@@ -223,6 +227,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
 int Z3CheckChcFile(const char *path, unsigned rlimit, FILE *out);
 int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigned rlimit,
                    const string &format, FILE *out);
+bool Z3EnsureDllLoaded();
 
 // Language server & API doc printer (tu_lsp.cpp)
 int RunLsp(const string &exe, const vector<string> &args);

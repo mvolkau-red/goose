@@ -45,18 +45,6 @@ fn escape_goose_path(s: const u8[:], out: u8[>..]&) {
     escape_goose_str(norm[..], out);
 }
 
-fn resolve_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-    } else {
-        if file_exists("/home/dadhi/goose_wsl_mod/goose") { out.append("/home/dadhi/goose_wsl_mod/goose"); return; }
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-    }
-    out.append("goose");
-}
-
 fn find_bridge_pkg_dir(out: u8[>..]&) -> bool {
     out.clear();
     if is_dir("packages/gfork_bridge") {

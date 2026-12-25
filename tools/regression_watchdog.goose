@@ -13,6 +13,8 @@ import os;
 import proc;
 import fs;
 import blake3;
+import json;
+import sim;
 import time;
 
 const FUZZER_PATH: const u8[:] = "test/compiler_laws_fuzz.goose";
@@ -38,18 +40,7 @@ fn split_lines(src: const u8[:], starts: i64[>..]&, ends: i64[>..]&) {
     }
 }
 
-fn rebuild_from_mask(src: const u8[:], starts: const i64[:], ends: const i64[:],
-                     keep: const u8[:], out: u8[>..]&) {
-    out.clear();
-    for i in 0..keep.len {
-        if keep[i] != 0 && i < starts.len && i < ends.len {
-            out.append(src[starts[i]..ends[i]]);
-        }
-    }
-}
-
-// Generic `ddmin` line-level delta shrinker: retains the minimal subset of lines for which
-// trailing block `F(candidate)` returns `true`, respecting a hard monotonic wall-clock deadline.
+// Generic `ddmin` line-level delta shrinker delegating to `sim::shrink_ops_ddmin` (`CP-186a`).
 fn delta_shrink<F>(src: const u8[:], out: u8[>..]&, clk: const time::SystemClock&,
                    t0: time::MonoNs, budget_ms: i64) -> i64 {
     var starts: i64[>..] = [];
@@ -61,73 +52,24 @@ fn delta_shrink<F>(src: const u8[:], out: u8[>..]&, clk: const time::SystemClock
         out.append(src);
         return n;
     }
-    var keep: u8[>..] = [];
-    for _ in 0..n { keep.push(1); }
+    var idxs: i64[>..] = [];
+    for i in 0..n { idxs.push(i); }
+    var kept_idxs: i64[>..] = [];
     var cand: u8[>..] = [];
-    var gran: i64 = 2;
-    var active: i64 = n;
     var steps: i64 = 0;
-    while active > 1 && steps < 64 {
-        if budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms {
-            break;
-        }
-        var reduced = false;
-        let chunk = if active / gran > 0 { active / gran } else { 1 };
-        var cidx: i64 = 0;
-        while cidx < active && steps < 64 {
-            if budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms {
-                break;
-            }
-            var trial: u8[>..] = [];
-            trial.append(keep[..]);
-            var seen: i64 = 0;
-            var dropped: i64 = 0;
-            for i in 0..n {
-                if trial[i] != 0 {
-                    if seen >= cidx && seen < cidx + chunk {
-                        trial[i] = 0;
-                        dropped += 1;
-                    }
-                    seen += 1;
-                }
-            }
-            if dropped > 0 && dropped < active {
-                rebuild_from_mask(src, starts[..], ends[..], trial[..], cand);
-                steps += 1;
-                if F(cand[..]) {
-                    keep.clear();
-                    keep.append(trial[..]);
-                    active -= dropped;
-                    reduced = true;
-                    break;
-                }
-            }
-            cidx += chunk;
-        }
-        if reduced {
-            if gran > 2 { gran -= 1; }
+    let _ = sim::shrink_ops_ddmin(idxs[..], kept_idxs) { sub =>
+        if steps >= 64 || (budget_ms > 0 && time::mono_elapsed_ms(time::clock_mono(clk), t0) >= budget_ms) {
+            true
         } else {
-            if chunk == 1 { break; }
-            gran = if gran * 2 < active { gran * 2 } else { active };
+            cand.clear();
+            for li in sub { cand.append(src[starts[li]..ends[li]]); }
+            steps += 1;
+            !F(cand[..])
         }
-    }
-    rebuild_from_mask(src, starts[..], ends[..], keep[..], out);
-    return active;
-}
-
-fn json_escape(s: const u8[:], out: u8[>..]&) {
-    out.push('"');
-    for i in 0..s.len {
-        let c = s[i];
-        if c == '"' { out.append("\\\""); }
-        else if c == '\\' { out.append("\\\\"); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 { out.push(' '); }
-        else { out.push(c); }
-    }
-    out.push('"');
+    };
+    out.clear();
+    for li in kept_idxs { out.append(src[starts[li]..ends[li]]); }
+    return kept_idxs.len;
 }
 
 // Evaluates a candidate program against ALL 6 soundness oracles by delegating to
@@ -206,13 +148,13 @@ fn record_dedup_report(out_dir: const u8[:], seen_sigs: u8[>..]&, sig_hex: const
 
     var j: u8[>..] = [];
     j.append("{\"blake3\":");
-    json_escape(sig_hex, j);
+    json::format_string(j, sig_hex);
     format(j, ",\"seed\":", seed, ",\"family\":", fam, ",\"replay\":");
-    json_escape(str("goose run tools/regression_watchdog.goose -- --replay ", seed, " --family ", fam), j);
+    json::format_string(j, str("goose run tools/regression_watchdog.goose -- --replay ", seed, " --family ", fam)[..]);
     j.append(",\"reason\":");
-    json_escape(reason, j);
+    json::format_string(j, reason);
     j.append(",\"reproducer\":");
-    json_escape(gpath[..], j);
+    json::format_string(j, gpath[..]);
     j.append("}\n");
     if !write_file(jpath, j) {
         eprint("watchdog: failed to write metadata ", jpath);
@@ -302,7 +244,7 @@ struct AsmSummary {
 fn parse_kv_i64(line: const u8[:], key: const u8[:]) -> i64, bool {
     let idx = find_bytes(line, key);
     if idx < 0 { return 0, false; }
-    var p = idx + key.len;
+    let p = idx + key.len;
     var end = p;
     while end < line.len && line[end] >= '0' && line[end] <= '9' { end += 1; }
     if end == p { return 0, false; }
@@ -473,6 +415,10 @@ fn main() {
     var max_stack: i64 = -1;
     var min_simd: i64 = 0;
     var check_ledger_path: u8[>..] = [];
+    var audit_hygiene = false;
+    var fail_on_orphan = false;
+    var batch_mode = false;
+    var repo_root: u8[>..] = [];
 
     var i: i64 = 1;
     while i < av.len {
@@ -536,6 +482,19 @@ fn main() {
             check_ledger_path.clear();
             check_ledger_path.append(av[i + 1]);
             i += 2;
+        } else if av[i] == "--batch" {
+            batch_mode = true;
+            i += 1;
+        } else if av[i] == "--audit-hygiene" {
+            audit_hygiene = true;
+            i += 1;
+        } else if av[i] == "--fail-on-orphan" {
+            fail_on_orphan = true;
+            i += 1;
+        } else if av[i] == "--repo-root" && i + 1 < av.len {
+            repo_root.clear();
+            repo_root.append(av[i + 1]);
+            i += 2;
         } else {
             eprint("error: unknown option ", av[i]);
             exit(2);
@@ -543,6 +502,37 @@ fn main() {
     }
 
     let g_s: const u8[:] = goose;
+    if batch_mode {
+        // CP-186d: Persistent JSONL stdio worker (`{"file":"...","fn":"..."}` -> 1-line JSON verdict).
+        var line: u8[>..] = [];
+        var resp: u8[>..] = [];
+        while read_line(line) {
+            if line.len == 0 { continue; }
+            var fp: u8[>..] = [];
+            var fnm: u8[>..] = [];
+            var jr = json::reader(line[..]);
+            json::each_member(jr) { k =>
+                if k == "file" { let _ = json::read_string(jr, fp); }
+                else if k == "fn" { let _ = json::read_string(jr, fnm); }
+                else { json::skip(jr); }
+            };
+            let ok_j = json::finish(jr);
+            let safe_args = ok_j && fp.len > 0 && fnm.len > 0 && fp[0] != '-' && fnm[0] != '-';
+            let rc = if safe_args {
+                run_asm_gate(g_s, fp[..], fnm[..], max_traps, max_stack, min_simd)
+            } else { 2 };
+            resp.clear();
+            format(resp, "{\"schema\":\"gfork.watchdog.batch.v1\",\"ok\":", if rc == 0 { "true" } else { "false" },
+                   ",\"rc\":", rc, "}\n");
+            write_stdout(resp[..]);
+            flush_stdout();
+        }
+        return;
+    }
+    if audit_hygiene {
+        let rr: const u8[:] = if repo_root.len > 0 { repo_root[..] } else { "." };
+        exit(run_audit_hygiene(rr, fail_on_orphan));
+    }
     if check_ledger_path.len > 0 {
         exit(check_ledger_file(check_ledger_path[..]));
     }
@@ -653,4 +643,131 @@ fn run_watchdog_loop(g_s: const u8[:], td: const u8[:], out_dir: const u8[:],
     let total_ms = time::mono_elapsed_ms(time::clock_mono(clk), t0);
     print("watchdog: ran=", ran, " unique_bugs=", unique_bugs, " elapsed=", total_ms, "ms");
     return if unique_bugs > 0 { 1 } else { 0 };
+}
+
+// Phase 48B (`CP-218`): Repo-wide unwired-`.tla` & orphan-`phase*_verify.goose` hygiene gate.
+fn collect_files_with_suffix(dir: const u8[:], suffix: const u8[:], out: u8[>..]&) {
+    if !is_dir(dir) { return; }
+    var raw: u8[>..] = [];
+    if !read_dir_fast(dir, raw) { return; }
+    var p: i64 = 0;
+    while p < raw.len {
+        let kind = raw[p];
+        p += 1;
+        let z = find_byte(raw[p..], 0);
+        let nm = if z >= 0 { raw[p..p + z] } else { raw[p..] };
+        p = if z >= 0 { p + z + 1 } else { raw.len };
+        if nm.len == 0 || nm == "." || nm == ".." { continue; }
+        if kind == 'f' && nm.len > suffix.len && nm[nm.len - suffix.len..] == suffix {
+            out.append(nm);
+            out.push('\n');
+        }
+    }
+}
+
+fn append_file_if_exists(path: const u8[:], dst: u8[>..]&) {
+    var tmp: u8[>..] = [];
+    if read_file(path, tmp) {
+        dst.append(tmp[..]);
+        dst.push('\n');
+    }
+}
+
+pure fn is_path_tok_byte(b: u8) -> bool {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+           b == '_' || b == '.' || b == '-';
+}
+
+// Boundary-checked filename lookup so `wired.tla` never matches `my_wired.tla` or `wired.tla2`.
+pure fn has_bounded_filename(hay: const u8[:], name: const u8[:]) -> bool {
+    if name.len == 0 || hay.len < name.len { return false; }
+    var off: i64 = 0;
+    while off + name.len <= hay.len {
+        let rel = find_bytes(hay[off..], name);
+        if rel < 0 { return false; }
+        let idx = off + rel;
+        let lok = idx == 0 || !is_path_tok_byte(hay[idx - 1]);
+        let rok = idx + name.len == hay.len || !is_path_tok_byte(hay[idx + name.len]);
+        if lok && rok { return true; }
+        off = idx + 1;
+    }
+    return false;
+}
+
+fn run_audit_hygiene(root: const u8[:], fail_on_orphan: bool) -> i64 {
+    var ci_blob: u8[>..] = [];
+    var ptmp: u8[>..] = [];
+    fs::join(ptmp, root, ".github/workflows/ci.yml");
+    append_file_if_exists(ptmp[..], ci_blob);
+    ptmp.clear(); fs::join(ptmp, root, "test/tla_ci.goose");
+    append_file_if_exists(ptmp[..], ci_blob);
+
+    // Also include test/*.goose filenames & content references to `.tla` specs.
+    var test_dir: u8[>..] = [];
+    fs::join(test_dir, root, "test");
+    var test_files: u8[>..] = [];
+    collect_files_with_suffix(test_dir[..], ".goose", test_files);
+
+    var tla_refs: u8[>..] = [];
+    tla_refs.append(ci_blob[..]);
+    var tp: i64 = 0;
+    while tp < test_files.len {
+        let nl = find_byte(test_files[tp..], '\n');
+        let nm = if nl >= 0 { test_files[tp..tp + nl] } else { test_files[tp..] };
+        tp = if nl >= 0 { tp + nl + 1 } else { test_files.len };
+        if nm.len == 0 { continue; }
+        ptmp.clear(); fs::join(ptmp, test_dir[..], nm);
+        var fsrc: u8[>..] = [];
+        if read_file(ptmp[..], fsrc) && find_bytes(fsrc[..], ".tla") >= 0 {
+            tla_refs.append(fsrc[..]);
+            tla_refs.push('\n');
+        }
+    }
+
+    // 1. Audit unwired `.tla` specs across `docs/design` & `stdlib/specs`.
+    let tla_dirs: (const u8[:])[2] = ["docs/design", "stdlib/specs"];
+    var unwired_tla: i64 = 0;
+    var total_tla: i64 = 0;
+    for td_rel in tla_dirs {
+        var td_full: u8[>..] = [];
+        fs::join(td_full, root, td_rel);
+        var tlas: u8[>..] = [];
+        collect_files_with_suffix(td_full[..], ".tla", tlas);
+        var q: i64 = 0;
+        while q < tlas.len {
+            let nl = find_byte(tlas[q..], '\n');
+            let nm = if nl >= 0 { tlas[q..q + nl] } else { tlas[q..] };
+            q = if nl >= 0 { q + nl + 1 } else { tlas.len };
+            if nm.len < 5 { continue; }
+            total_tla += 1;
+            if !has_bounded_filename(tla_refs[..], nm) {
+                unwired_tla += 1;
+                print("UNWIRED_TLA ", td_rel, "/", nm);
+            }
+        }
+    }
+
+    // 2. Audit orphan `test/phase*_verify.goose` suites not referenced in CI.
+    var orphan_tests: i64 = 0;
+    var total_phase_tests: i64 = 0;
+    tp = 0;
+    while tp < test_files.len {
+        let nl = find_byte(test_files[tp..], '\n');
+        let nm = if nl >= 0 { test_files[tp..tp + nl] } else { test_files[tp..] };
+        tp = if nl >= 0 { tp + nl + 1 } else { test_files.len };
+        if nm.len > 18 && nm[0..5] == "phase" && nm[nm.len - 13..] == "_verify.goose" {
+            total_phase_tests += 1;
+            if !has_bounded_filename(ci_blob[..], nm) {
+                orphan_tests += 1;
+                print("ORPHAN_PHASE_TEST test/", nm);
+            }
+        }
+    }
+
+    print("watchdog --audit-hygiene: total_tla=", total_tla, " unwired_tla=", unwired_tla,
+          " total_phase_tests=", total_phase_tests, " orphan_phase_tests=", orphan_tests);
+    if fail_on_orphan && (unwired_tla > 0 || orphan_tests > 0) {
+        return 1;
+    }
+    return 0;
 }

@@ -11,7 +11,7 @@ namespace gfork_crdt;
 import std, os, binary, blake3, vsimd, comptime;
 
 const MAX_REPLICAS:     i64 = 64;
-const MAX_CLOUD_DOTS:   i64 = 64;
+const MAX_CLOUD_DOTS:   i64 = 512;
 const MAX_HLC_DRIFT_MS: u64 = 5000;
 const MAX_HLC_MS:       u64 = 0xFFFFFFFFFFFF; // 48-bit physical ms
 const U64_MAX:          u64 = 0xFFFFFFFFFFFFFFFF;
@@ -92,8 +92,8 @@ struct Dot {
 }
 
 struct DotContext {
-    vv:           u64[64] = [0; 64],
-    cloud:        Dot[64] = [Dot {}; 64],
+    vv:           u64[64]  = [0; 64],
+    cloud:        Dot[512] = [Dot {}; 512],
     cloud_len:    i64 = 0,
     epoch:        u32 = 0,
     max_replicas: u16 = 64,
@@ -465,6 +465,63 @@ fn dk_diff<V>(local: const DotKernel<V>&, remote_ctx: const DotContext&, delta_o
         if ctx_dots > (local.entries.len as! u64) { any_change = true; }
     }
     if !any_change { return false; }
+    // Minimal delta fast path: ship ONLY unseen live entries + removed dots (preventing full-state O(N) storms!)
+    // Falls back to full-state `local` only if minimal delta dots overflow `MAX_CLOUD_DOTS`.
+    var min_ctx = DotContext { epoch: local.ctx.epoch, max_replicas: local.ctx.max_replicas };
+    var min_entries: DotEntry<V>[>..] = [];
+    var min_ok = true;
+    var total_vv: u64 = 0;
+    for r in 0..lim {
+        if local.ctx.vv[r] > 4096 - total_vv { min_ok = false; break; }
+        total_vv += local.ctx.vv[r];
+    }
+    if min_ok && total_vv <= 4096 {
+        // 1. Add all live entries unseen by `remote_ctx`
+        for e in local.entries {
+            if !ctx_contains(remote_ctx, e.replica, e.seq) {
+                if !ctx_add_dot(min_ctx, e.replica, e.seq) { min_ok = false; break; }
+                min_entries.push(e);
+            }
+        }
+        // 2. Add any removed dots (`d in local.ctx \ dots(local.entries)`) so remote deletes them without shipping live duplicates!
+        if min_ok {
+            for r in 0..lim {
+                let lim_s = local.ctx.vv[r];
+                var s_i: u64 = 1;
+                while s_i <= lim_s {
+                    var is_live = false;
+                    for e in local.entries {
+                        if (e.replica as i64) == r && e.seq == s_i { is_live = true; break; }
+                    }
+                    if !is_live {
+                        if !ctx_add_dot(min_ctx, r as! u16, s_i) { min_ok = false; break; }
+                    }
+                    s_i += 1;
+                }
+                if !min_ok { break; }
+            }
+        }
+        if min_ok {
+            let l_cl = if local.ctx.cloud_len > 0 && local.ctx.cloud_len <= MAX_CLOUD_DOTS { local.ctx.cloud_len } else { 0 };
+            for i in 0..l_cl {
+                let d = local.ctx.cloud[i];
+                var is_live = false;
+                for e in local.entries {
+                    if e.replica == d.replica && e.seq == d.seq { is_live = true; break; }
+                }
+                if !is_live {
+                    if !ctx_add_dot(min_ctx, d.replica, d.seq) { min_ok = false; break; }
+                }
+            }
+        }
+    } else {
+        min_ok = false;
+    }
+    if min_ok {
+        delta_out.ctx = min_ctx;
+        for e in min_entries { delta_out.entries.push(e); }
+        return true;
+    }
     delta_out.ctx = local.ctx;
     for e in local.entries { delta_out.entries.push(e); }
     return true;
@@ -1376,4 +1433,129 @@ fn forbid_crdt_on_strong_invariants() {
             }
         }
     }
+}
+
+// ============================================================================
+// Stage 51A (`CP-197b`): Positive-Rights `EscrowCounter` (Balegas/O'Neil Escrow)
+// ============================================================================
+// Guarantees `global_stock >= 0` across arbitrary network partitions & live right
+// rebalances with ZERO WAN consensus RTTs on locally-funded decrements!
+// Mathematical invariant (monotone join-semilattice):
+//   local_rights(r) = granted[r] + sum_j xfer[j][r] - sum_j xfer[r][j] - consumed[r] >= 0
+//   global_stock    = sum_r granted[r] - sum_r consumed[r] = sum_r local_rights(r) >= 0
+
+const ESCROW_MAX_REPLICAS: i64 = 16;
+// Per-entry cap (`< 2^58`) so summing across all 16 replicas NEVER overflows signed `i64` (`16 * 2^58 = 2^62 < I64_MAX`)!
+const ESCROW_MAX_VAL:      u64 = 0x03FFFFFFFFFFFFFF;
+
+struct EscrowCounter {
+    n_replicas: i64       = 0,
+    granted:    u64[16]   = [0; 16],   // monotone G-Counter of added stock per replica
+    consumed:   u64[16]   = [0; 16],   // monotone G-Counter of consumed stock per replica
+    xfer:       u64[256]  = [0; 256],  // monotone `xfer[from * 16 + to]` cumulative rights sent `from -> to`
+}
+
+pure fn escrow_init(n_replicas: i64, initial_stock: u64, owner_replica: i64 = 0) -> EscrowCounter, bool {
+    var ec = EscrowCounter {};
+    if n_replicas <= 0 || n_replicas > ESCROW_MAX_REPLICAS { return ec, false; }
+    if owner_replica < 0 || owner_replica >= n_replicas || initial_stock > ESCROW_MAX_VAL { return ec, false; }
+    ec.n_replicas = n_replicas;
+    ec.granted[owner_replica] = initial_stock;
+    return ec, true;
+}
+
+// Exact local spendable rights at replica `r` (strictly >= 0 whenever `escrow_consume`/`escrow_transfer` used).
+pure fn escrow_local_rights(ec: const EscrowCounter&, r: i64) -> i64 {
+    if r < 0 || r >= ec.n_replicas || ec.n_replicas > ESCROW_MAX_REPLICAS { return 0; }
+    var avail: i64 = ec.granted[r] as! i64;
+    for j in 0..ec.n_replicas {
+        if j != r {
+            avail += ec.xfer[j * ESCROW_MAX_REPLICAS + r] as! i64;
+            avail -= ec.xfer[r * ESCROW_MAX_REPLICAS + j] as! i64;
+        }
+    }
+    avail -= ec.consumed[r] as! i64;
+    return avail;
+}
+
+pure fn escrow_total_stock(ec: const EscrowCounter&) -> i64 {
+    if ec.n_replicas <= 0 || ec.n_replicas > ESCROW_MAX_REPLICAS { return 0; }
+    var tot: i64 = 0;
+    for r in 0..ec.n_replicas {
+        tot += (ec.granted[r] as! i64) - (ec.consumed[r] as! i64);
+    }
+    return tot;
+}
+
+// Locally grant positive stock at replica `r` (always safe, monotone).
+fn escrow_grant(ec: EscrowCounter&, r: i64, amount: u64) -> bool {
+    if r < 0 || r >= ec.n_replicas || ec.n_replicas > ESCROW_MAX_REPLICAS { return false; }
+    if ec.granted[r] > ESCROW_MAX_VAL || amount > (ESCROW_MAX_VAL - ec.granted[r]) { return false; }
+    ec.granted[r] += amount;
+    return true;
+}
+
+// Locally consume `amount` units at replica `r` iff `local_rights(r) >= amount` (0 coordination RTT!).
+fn escrow_consume(ec: EscrowCounter&, r: i64, amount: u64) -> bool {
+    if r < 0 || r >= ec.n_replicas || ec.n_replicas > ESCROW_MAX_REPLICAS { return false; }
+    if amount == 0 { return true; }
+    let avail = escrow_local_rights(ec, r);
+    if avail < 0 || (avail as! u64) < amount { return false; }
+    if ec.consumed[r] > ESCROW_MAX_VAL || amount > (ESCROW_MAX_VAL - ec.consumed[r]) { return false; }
+    ec.consumed[r] += amount;
+    return true;
+}
+
+// Non-blocking rights transfer from `from_r` to `to_r` (safe even across asymmetric partitions!).
+fn escrow_transfer(ec: EscrowCounter&, from_r: i64, to_r: i64, amount: u64) -> bool {
+    if from_r < 0 || from_r >= ec.n_replicas || to_r < 0 || to_r >= ec.n_replicas || from_r == to_r {
+        return false;
+    }
+    if amount == 0 { return true; }
+    let avail = escrow_local_rights(ec, from_r);
+    if avail < 0 || (avail as! u64) < amount { return false; }
+    let idx = from_r * ESCROW_MAX_REPLICAS + to_r;
+    if ec.xfer[idx] > ESCROW_MAX_VAL || amount > (ESCROW_MAX_VAL - ec.xfer[idx]) { return false; }
+    ec.xfer[idx] += amount;
+    return true;
+}
+
+// Commutative, associative, idempotent pointwise-max CRDT join (preserves `global_stock >= 0`!).
+// Rejects malformed/out-of-range `src` entries atomically before mutating `dst`.
+fn escrow_merge(dst: EscrowCounter&, src: const EscrowCounter&) -> bool {
+    if dst.n_replicas != src.n_replicas || dst.n_replicas <= 0 || dst.n_replicas > ESCROW_MAX_REPLICAS {
+        return false;
+    }
+    for r in 0..dst.n_replicas {
+        if src.granted[r] > ESCROW_MAX_VAL || src.consumed[r] > ESCROW_MAX_VAL { return false; }
+        let row = r * ESCROW_MAX_REPLICAS;
+        for c in 0..dst.n_replicas {
+            if src.xfer[row + c] > ESCROW_MAX_VAL { return false; }
+        }
+    }
+    for r in 0..dst.n_replicas {
+        if src.granted[r] > dst.granted[r] { dst.granted[r] = src.granted[r]; }
+        if src.consumed[r] > dst.consumed[r] { dst.consumed[r] = src.consumed[r]; }
+        let row = r * ESCROW_MAX_REPLICAS;
+        for c in 0..dst.n_replicas {
+            if src.xfer[row + c] > dst.xfer[row + c] { dst.xfer[row + c] = src.xfer[row + c]; }
+        }
+    }
+    return true;
+}
+
+pure fn escrow_invariant_ok(ec: const EscrowCounter&) -> bool {
+    if ec.n_replicas <= 0 || ec.n_replicas > ESCROW_MAX_REPLICAS { return false; }
+    for r in 0..ec.n_replicas {
+        if ec.granted[r] > ESCROW_MAX_VAL || ec.consumed[r] > ESCROW_MAX_VAL { return false; }
+        let row = r * ESCROW_MAX_REPLICAS;
+        for c in 0..ec.n_replicas {
+            if ec.xfer[row + c] > ESCROW_MAX_VAL { return false; }
+        }
+    }
+    if escrow_total_stock(ec) < 0 { return false; }
+    for r in 0..ec.n_replicas {
+        if escrow_local_rights(ec, r) < 0 { return false; }
+    }
+    return true;
 }

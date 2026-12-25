@@ -15,7 +15,7 @@
 //   5. Native `@spec::model("gfork_search_lire")` finite-state model with interleaved CoW splits & `TEMP_LEADSTO`
 namespace gfork_search;
 
-import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec;
+import std, math, binary, blake3, vsimd, swar, dictionary, sort_simd, ilp, storage_sim, gfork_core, gpu, spec, time, gfork_pack.elias_fano;
 
 // ============================================================================
 // 1. `View2D<T>`, Constants, 256 B `MorselMask` & 6 Z3 `QF_BV` Proofs
@@ -661,24 +661,27 @@ simd fn fastscan32_1bit_l2(fq: const FastScanQuery&, packed_blk: const u8[:],
 
 // Portable 32-bit GPU compute kernel for VRAM 1-bit RaBitQ Hamming scan (`popcount_u32`):
 // Compiles cleanly to **PTX (CUDA) + SPIR-V (Vulkan) + WGSL (WebGPU via `gpu_wgsl`) + CpuEmu**!
-#gpu_kernel(256)
+#gpu::kernel(256)
 fn k_rabitq1_scan_u32(codes_u32: const u32[:], q_bits_u32: const u32[:],
-                      out_hamming: u32[:], words_per_vec: u32, n_vecs: u32) {
+                      out_hamming: distinct u32[:], words_per_vec: u32, n_vecs: u32) {
     let tid = gpu::gid_x();
-    if words_per_vec > 0 && tid < n_vecs && tid < (out_hamming.len as! u32) &&
-       tid < ((codes_u32.len as! u32) / words_per_vec) {
+    if words_per_vec > 0 && tid < n_vecs && tid < out_hamming.len && words_per_vec <= q_bits_u32.len {
         let base = tid * words_per_vec;
-        var acc: u32 = 0;
-        var w: u32 = 0;
-        while w < words_per_vec && w < (q_bits_u32.len as! u32) {
-            let ci = base + w;
-            if ci < (codes_u32.len as! u32) {
-                let x = codes_u32[ci] ^ q_bits_u32[w];
-                acc += gpu::popcount_u32(x);
+        let end = base + words_per_vec;
+        // Guard against u32 multiply/add wraparound and truncated `codes_u32` (never write silent 0!).
+        if base / words_per_vec == tid && end >= base && end <= codes_u32.len {
+            var acc: u32 = 0;
+            var w: u32 = 0;
+            while w < words_per_vec {
+                let ci = base + w;
+                if ci < codes_u32.len && w < q_bits_u32.len {
+                    let x = codes_u32[ci] ^ q_bits_u32[w];
+                    acc += gpu::popcount_u32(x);
+                }
+                w += 1;
             }
-            w += 1;
+            out_hamming[tid] = acc;
         }
-        out_hamming[tid] = acc;
     }
 }
 
@@ -877,12 +880,11 @@ fn lex_ensure_slot(idx: LexicalIndex&, ext_id: u32, preferred_slot: i64 = -1) ->
             idx.slot_to_ext.push(ext_id);
             idx.doc_lex_len.push(0);
             idx.doc_lex_ver.push(0);
-            idx.doc_lex_live.push(true);
+            idx.doc_lex_live.push(false);
             idx.doc_lex_tenant.push(0);
         }
     }
     idx.slot_to_ext[sl] = ext_id;
-    idx.doc_lex_live[sl] = true;
     if sl != ext_id { idx.identity_slots = false; }
     if sl + 1 > idx.max_doc_id { idx.max_doc_id = sl + 1; }
     if idx.ext_ht_vals.len == 0 {
@@ -1129,6 +1131,8 @@ fn lex_add_posting_slot(idx: LexicalIndex&, tenant_id: u32, slot_id: i64, term_i
 fn lex_add_posting(idx: LexicalIndex&, tenant_id: u32, doc_id: u32, term_id: u32, impact_u16: u16) {
     if impact_u16 == 0 { return; }
     let sl = lex_ensure_slot(idx, doc_id, -1);
+    idx.doc_lex_live[sl] = true;
+    idx.doc_lex_tenant[sl] = tenant_id;
     lex_add_posting_slot(idx, tenant_id, sl, term_id, impact_u16);
 }
 
@@ -1998,6 +2002,11 @@ fn split_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
         di = e.next;
     }
     if member_docs.len < 4 { return compact_cluster_cow(idx, cid); }
+    // Guard against OOB `raw_vecs` read after `evict_raw_vecs_to_cold` (`raw_evicted == true`).
+    if idx.raw_evicted { return compact_cluster_cow(idx, cid); }
+    for md in member_docs {
+        if (md + 1) * dim > idx.raw_vecs.len { return compact_cluster_cow(idx, cid); }
+    }
 
     let d0 = member_docs[0];
     var d1 = member_docs[1];
@@ -4142,4 +4151,95 @@ fn search_load_snapshot(idx: SearchIndex&, buf: const u8[:]) -> bool {
     }
     search_publish_lsn(idx, r_lsn);
     return true;
+}
+
+// Phase 48B: Per-Tenant Weighted DRR query-wave scheduler over `GforkSearch`.
+// Accepts `VerifiedViewer.tenant_id` (`u64`); fast-paths directly when `tenant_id == 0` (`0.0%` tax!).
+// Interleaves multi-tenant dense search waves in fair DRR order so a 100x noisy-neighbor storm
+// cannot starve victim tenants' p99.9 latency.
+fn search_dense_wave_drr(idx: const SearchIndex&, tenant_ids: const u64[:],
+                         queries_flat: const f32[:], masks: const MorselMask[:], mask_cnts: const i64[:],
+                         k: i64, nprobe: i64, rescore_m: i64, gate: const ProbeGate&,
+                         sched: ilp::DrrScheduler&,
+                         out_hits: SearchHit[>..]&, out_offs: i64[>..]&, out_lens: i64[>..]&,
+                         out_order: i64[>..]&, lat_ns_out: i64[>..]&) -> bool {
+    out_hits.clear();
+    out_offs.clear();
+    out_lens.clear();
+    out_order.clear();
+    lat_ns_out.clear();
+    let nq = tenant_ids.len;
+    let qdim = idx.user_dim;
+    if qdim <= 0 || queries_flat.len != nq * qdim || mask_cnts.len != nq { return false; }
+    if nq == 0 { return true; }
+
+    var any_mt = false;
+    for i in 0..nq {
+        if tenant_ids[i] != 0 { any_mt = true; break; }
+    }
+    var costs: i64[>..] = [];
+    let q_cost = max(1, nprobe * 64 + rescore_m);
+    if any_mt {
+        costs.resize(nq, q_cost);
+        if !ilp::drr_order_wave(sched, tenant_ids, costs[..], out_order) { return false; }
+    } else {
+        out_order.resize(nq, 0);
+        for i in 0..nq { out_order[i] = i; }
+    }
+
+    out_offs.resize(nq, 0);
+    out_lens.resize(nq, 0);
+    lat_ns_out.resize(nq, 0);
+    var sc = SearchScratch {};
+    var qhits: SearchHit[>..] = [];
+    let clk = time::system_clock();
+    let t0 = time::clock_mono(clk);
+    for step in 0..out_order.len {
+        let qi = out_order[step];
+        let qv = queries_flat[qi * qdim..(qi + 1) * qdim];
+        var probes_used: i64 = 0;
+        let _ = search_dense_gated_scratch(idx, sc, tenant_ids[qi] as! u32, qv,
+                                           masks, mask_cnts[qi], k, nprobe, rescore_m,
+                                           gate, probes_used, qhits);
+        out_offs[qi] = out_hits.len;
+        out_lens[qi] = qhits.len;
+        for h in qhits { out_hits.push(h); }
+        lat_ns_out[qi] = time::mono_diff(time::clock_mono(clk), t0).ns;
+    }
+    return true;
+}
+
+// Stage 50C (`CP-194b` Orphaned Diamond #2): Succinct Elias-Fano compressed postings list export (`~9x` RAM cut)
+// for a live `(tenant_id, term_id)` lexical posting list, preserving sorted monotonic `doc_id` order + `ef_next_geq`!
+fn lex_compress_postings_ef(lex: const LexicalIndex&, tenant_id: u32, term_id: u32,
+                            out_ef: gfork_pack::EliasFano&) -> i64, bool {
+    let li = lex_find_list(lex, tenant_id, term_id);
+    if li < 0 { return 0, false; }
+    var doc_ids: u64[>..] = [];
+    var bi = lex.lists[li].head_blk;
+    while bi >= 0 {
+        var pi = lex.blocks[bi].head_p;
+        while pi >= 0 {
+            let p = lex.postings[pi];
+            let psl = p.doc_id as i64;
+            if psl >= 0 && psl < lex.doc_lex_live.len && lex.doc_lex_live[psl] &&
+               lex.doc_lex_ver[psl] == p.ver && lex.doc_lex_tenant[psl] == tenant_id {
+                doc_ids.push(lex.slot_to_ext[psl]);
+            }
+            pi = p.next;
+        }
+        bi = lex.blocks[bi].next_blk;
+    }
+    if doc_ids.len == 0 { return 0, false; }
+    sort(doc_ids[..]) { a, b => a < b };
+    var wr: i64 = 1;
+    for i in 1..doc_ids.len {
+        if doc_ids[i] != doc_ids[wr - 1] {
+            doc_ids[wr] = doc_ids[i];
+            wr += 1;
+        }
+    }
+    doc_ids.resize(wr, 0);
+    if !gfork_pack::ef_build(doc_ids[..], out_ef) { return 0, false; }
+    return wr, true;
 }

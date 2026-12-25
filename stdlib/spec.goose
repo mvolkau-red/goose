@@ -779,9 +779,9 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
                 var view_np: i64 = 0; var view_has_var = false;
                 for pi in 0..params.len {
                     let pr = params[pi];
-                    if pr.fn_ == impl_fi { impl_np += 1; impl_p0_idx = pi; if pr.isvar != 0 { impl_has_var = true; } }
-                    if pr.fn_ == abs_fi { abs_np += 1; if pr.isvar != 0 { abs_has_var = true; } }
-                    if pr.fn_ == view_fi { view_np += 1; if pr.isvar != 0 { view_has_var = true; } }
+                    if pr.fn_ == impl_fi { impl_np += 1; impl_p0_idx = pi; if (pr.isvar & 1) != 0 { impl_has_var = true; } }
+                    if pr.fn_ == abs_fi { abs_np += 1; if (pr.isvar & 1) != 0 { abs_has_var = true; } }
+                    if pr.fn_ == view_fi { view_np += 1; if (pr.isvar & 1) != 0 { view_has_var = true; } }
                 }
                 var impl_nr: i64 = 0; var abs_nr: i64 = 0; var view_nr: i64 = 0;
                 for rt in rets {

@@ -836,8 +836,7 @@ GOOSE_IMPL void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
     for (size_t i = 0; i < n; i++) {
         auto &f = fields[i];
         if (f.ispad) {
-            auto next = i + 1 < n ? lo.offs[i + 1] : lo.size;
-            auto sz = next - emitted_off;
+            auto sz = lo.FieldSize(i);
             if (sz > 0) {
                 Append(d, "    uint8_t gs_pad", npad++, "[", sz, "];\n");
                 emitted_off += sz;
@@ -859,28 +858,24 @@ GOOSE_IMPL void CodeGen::EmitCFields(string &d, const vector<Field> &fields,
 }
 
 GOOSE_IMPL void CodeGen::EnsureTagEnum(EnumInst *ei) {
-    if (tagenums.count(ei)) return;
+    if (tagconstants.count(ei)) return;
     BailIfWorker();
-    tagenums.insert(ei);
-    // Use the base (mode-less) mangle as the constant prefix, told apart
-    // from another instance's as a mangle is (Mangle).
-    string raw = Sanitize(ei->en->ns, ei->en->name);
-    for (auto a : ei->args) Append(raw, "_", Mangle(a));
-    auto base = raw;
-    for (auto n = 1; !tagbases.insert(base).second; n++) base = cat(raw, "_m", n);
-    tagprefix[ei] = base;
+    auto &names = tagconstants[ei];
+    auto base = Sanitize(ei->en->ns, ei->en->name);
+    for (auto a : ei->args) Append(base, "_", Mangle(a));
     string d = library ? cat("#ifndef GS_TAG_", base, "\n#define GS_TAG_", base, " 1\nenum {\n")
                        : string("enum {\n");
-    for (size_t vi = 0; vi < ei->en->variants.size(); vi++)
-        Append(d, "    ", base, "_", Sanitize(ei->en->variants[vi].name), "_k = ", vi,
-               ",\n");
+    for (size_t vi = 0; vi < ei->en->variants.size(); vi++) {
+        names.push_back(Unique(cat(base, "_", Sanitize(ei->en->variants[vi].name), "_k")));
+        Append(d, "    ", names.back(), " = ", vi, ",\n");
+    }
     d += library ? "};\n#endif\n\n" : "};\n\n";
     tdecls += d;
 }
 
 GOOSE_IMPL string CodeGen::TagConst(EnumInst *ei, int vi) {
     EnsureTagEnum(ei);
-    return cat(tagprefix[ei], "_", Sanitize(ei->en->variants[vi].name), "_k");
+    return tagconstants.at(ei)[vi];
 }
 
 GOOSE_IMPL TypeExpr *CodeGen::VariantType(TypeExpr *enumtype, int vi) {
@@ -909,10 +904,10 @@ GOOSE_IMPL string CodeGen::SizeX(TypeExpr *t, const string &ptr) {
 
 GOOSE_IMPL string CodeGen::SizeFn(TypeExpr *t) {
     auto m = Mangle(t);
-    auto name = cat("gs_size_", m);
-    if (sizefns.count(m)) return name;
+    if (auto it = sizefns.find(m); it != sizefns.end()) return it->second;
     BailIfWorker();
-    sizefns.insert(m);
+    auto name = Unique(cat("gs_size_", m));
+    sizefns[m] = name;
     Append(protos, FnLinkage(), "int64_t ", name, "(const uint8_t *p);\n");
     string b;
     Append(b, FnLinkage(), "int64_t ", name, "(const uint8_t *p) {\n");
@@ -1081,10 +1076,10 @@ GOOSE_IMPL void CodeGen::VNeed(string &b, const string &q, const string &bytes) 
 // `bm` before a second pass can check a link against them.
 GOOSE_IMPL string CodeGen::VerifyFn(TypeExpr *elem) {
     auto m = Mangle(elem);
-    auto name = cat("gs_verify_", m);
-    if (verifyfns.count(m)) return name;
+    if (auto it = verifyfns.find(m); it != verifyfns.end()) return it->second;
     BailIfWorker();
-    verifyfns.insert(m);
+    auto name = Unique(cat("gs_verify_", m));
+    verifyfns[m] = name;
     Append(protos, FnLinkage(), "int64_t ", name, "(const uint8_t *p, int64_t n, uint8_t *bm);\n");
     vtmpn = 0;
     string b;
@@ -1541,10 +1536,10 @@ GOOSE_IMPL string CodeGen::EqX(TypeExpr *t, const string &a, const string &b) {
 
 GOOSE_IMPL string CodeGen::EqFn(TypeExpr *t) {
     auto m = Mangle(t);
-    auto name = cat("gs_eq_", m);
-    if (eqfns.count(m)) return name;
+    if (auto it = eqfns.find(m); it != eqfns.end()) return it->second;
     BailIfWorker();
-    eqfns.insert(m);
+    auto name = Unique(cat("gs_eq_", m));
+    eqfns[m] = name;
     auto bytes = IsBytesT(t);
     auto sig = bytes ? cat(FnLinkage(), "uint8_t ", name, "(const uint8_t *a, const uint8_t *b)")
                      : cat(FnLinkage(), "uint8_t ", name, "(const ", CT(t), " *a, const ", CT(t),

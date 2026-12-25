@@ -137,11 +137,23 @@ static bool Z3ExtractUnsatCore(Z3_context ctx, unsigned rlimit,
 static bool RunSpacerChc(const char *src_or_path, bool is_file, unsigned rlimit,
                          vector<Z3_lbool> &out_res, bool log_unknown) {
     out_res.clear();
+    if (!ContractProver::EnsureZ3DllLoaded()) {
+        fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
+        return false;
+    }
     auto cfg = Z3_mk_config();
+    if (!cfg) {
+        fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
+        return false;
+    }
     unsigned eff_rl = rlimit ? rlimit : 2000000u;
     Z3_set_param_value(cfg, "rlimit", to_string(eff_rl).c_str());
     auto ctx = Z3_mk_context(cfg);
     Z3_del_config(cfg);
+    if (!ctx) {
+        fprintf(stderr, "error: Z3 context creation failed\n");
+        return false;
+    }
     Z3_set_error_handler(ctx, [](Z3_context, Z3_error_code) {});
     auto fp = Z3_mk_fixedpoint(ctx);
     Z3_fixedpoint_inc_ref(ctx, fp);
@@ -301,6 +313,10 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
     if (max_k == 0) max_k = 1;
 
     // Single shared Z3_context for all Stage P1/P2 checks; per-solver deterministic rlimit via Z3_params.
+    if (!ContractProver::EnsureZ3DllLoaded()) {
+        fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
+        return 2;
+    }
     auto cfg = Z3_mk_config();
     if (!cfg) {
         fprintf(stderr, "error: Z3 failed to initialize (ensure libz3.dll / libz3.so is on PATH or beside goose)\n");
@@ -713,7 +729,7 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
         for (size_t i = 0; i < ni; i++) {
             if (results[i].tautology) continue;
             auto check_sub = [&](size_t j) -> bool {
-                if (j == i || j >= ni || results[j].tautology || !inv_sat[j]) return false;
+                if (j == i || j >= ni || results[j].tautology || !inv_sat[j] || !results[j].subsumed_by.empty()) return false;
                 Z3_solver_push(ctx, audit_slv);
                 Z3_solver_assert(ctx, audit_slv, inv0[j]);
                 Z3_solver_assert(ctx, audit_slv, Z3_mk_not(ctx, inv0[i]));
@@ -726,6 +742,40 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
             if (ni <= 16) {
                 for (size_t j = 0; j < ni; j++)
                     if (j != typeok_idx && check_sub(j)) break;
+            }
+            // CP-168b: Full-conjunction subsumption (detects `I_1 /\ I_2 => I_i` missed by pairwise checks).
+            if (results[i].subsumed_by.empty() && ni >= 3 && ni <= 16) {
+                vector<Z3_ast> others;
+                vector<size_t> oidx;
+                for (size_t j = 0; j < ni; j++) {
+                    if (j == i || results[j].tautology || !inv_sat[j] || !results[j].subsumed_by.empty()) continue;
+                    others.push_back(inv0[j]);
+                    oidx.push_back(j);
+                }
+                if (others.size() >= 2) {
+                    Z3_solver_push(ctx, audit_slv);
+                    for (auto a : others) Z3_solver_assert(ctx, audit_slv, a);
+                    bool conj_sat = (Z3_solver_check(ctx, audit_slv) == Z3_L_TRUE);
+                    if (conj_sat) {
+                        Z3_solver_assert(ctx, audit_slv, Z3_mk_not(ctx, inv0[i]));
+                        if (Z3_solver_check(ctx, audit_slv) == Z3_L_FALSE) {
+                            vector<Z3_ast> core_in = others;
+                            core_in.push_back(Z3_mk_not(ctx, inv0[i]));
+                            vector<unsigned> core_ids;
+                            Z3ExtractUnsatCore(ctx, rlimit, core_in, core_ids);
+                            string label;
+                            for (unsigned cid : core_ids) {
+                                if ((size_t)cid < oidx.size()) {
+                                    if (!label.empty()) label += "&";
+                                    label += invs[oidx[(size_t)cid]].name;
+                                }
+                            }
+                            if (label.empty()) label = "conjunction";
+                            results[i].subsumed_by = std::move(label);
+                        }
+                    }
+                    Z3_solver_pop(ctx, audit_slv, 1);
+                }
             }
         }
         Z3_solver_dec_ref(ctx, audit_slv);
@@ -871,6 +921,14 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
     (void)path; (void)max_k; (void)bmc_depth; (void)rlimit; (void)format; (void)out;
     fprintf(stderr, "error: built without Z3 support\n");
     return 2;
+#endif
+}
+
+bool Z3EnsureDllLoaded() {
+#ifdef GOOSE_Z3
+    return ContractProver::EnsureZ3DllLoaded();
+#else
+    return false;
 #endif
 }
 

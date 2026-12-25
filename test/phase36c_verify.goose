@@ -73,7 +73,7 @@ fn k_bump_u32(vals: u32[:], add: u32) {
 // Exercises upgraded GlslEmitter: unit enums, MatchExpr, helper function, popcount_u32,
 // statement-hoisted atomic_add_u32 / atomic_or_u32 / atomic_cas_u32!
 #gpu::kernel(256)
-fn k_atomics_and_match(vals: const u32[:], out_vals: u32[:], stats: u32[:]) {
+fn k_atomics_and_match(vals: const u32[:], out_vals: distinct u32[:], stats: distinct u32[:]) {
     let i = gpu::gid_x()
     if i < vals.len && i < out_vals.len && stats.len >= 4 {
         let v = vals[i]

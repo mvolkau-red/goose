@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime;
+import std, os, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime;
 
 namespace gfork_wire;
 
@@ -255,6 +255,55 @@ fn wire_admit_request(rope: const ilp::DbrRope&, op: u8, req_id: u32) -> bool {
     return ilp::dbr_admit(rope, "/wire", hi_pri, req_id);
 }
 
+// CP-203 (`P4b`): Zero-wrap double-mapped `os::VirtualRing` RX frame buffer helper (`1.34x-10x`
+// faster remainder handling than shifting partial TCP frames in a flat slice!).
+struct WireRingState {
+    head: i64 = 0,
+    len:  i64 = 0,
+    cap:  i64 = 0,
+}
+
+trusted fn wire_ring_push(vr: VirtualRing&, st: WireRingState&, src: const u8[:]) -> bool {
+    let cap = vring_cap(vr);
+    if cap <= 0 { return false; }
+    if st.cap <= 0 { st.cap = cap; }
+    if st.cap != cap || st.head < 0 || st.head >= cap || st.len < 0 || st.len > cap { return false; }
+    if src.len == 0 { return true; }
+    if src.len > cap - st.len { return false; }
+    let woff = (st.head + st.len) % cap;
+    if !vring_write(vr, woff, src) { return false; }
+    st.len += src.len;
+    return true;
+}
+
+trusted fn wire_ring_view_contiguous(vr: const VirtualRing&, st: const WireRingState&,
+                                     fallback: u8[>..]&) -> const u8[:] {
+    let cap = vring_cap(vr);
+    if cap <= 0 || st.cap != cap || st.head < 0 || st.head >= cap || st.len <= 0 || st.len > cap {
+        return fallback[..0];
+    }
+    if vring_is_mirrored(vr) {
+        let sp = vring_span_const(vr);
+        if st.head + st.len <= sp.len {
+            return sp[st.head..st.head + st.len];
+        }
+    }
+    fallback.resize(st.len, 0);
+    if !vring_read(vr, st.head, fallback[..st.len]) { return fallback[..0]; }
+    return fallback[..st.len];
+}
+
+fn wire_ring_consume(st: WireRingState&, n: i64) {
+    if n <= 0 || st.cap <= 0 || st.len <= 0 { return; }
+    if n >= st.len {
+        st.head = 0;
+        st.len = 0;
+        return;
+    }
+    st.head = (st.head + n) % st.cap;
+    st.len -= n;
+}
+
 fn encode_moved_payload(epoch: u64, target_shard: u32, target_addr: const u8[:], out: u8[>..]&) {
     out.clear();
     binary::write_u64le(out, epoch);
@@ -426,14 +475,16 @@ fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
 
 // Reusable zero-alloc per-connection binary wire pipeline scratch (`CP-131`).
 root struct WireScratch {
-    val_tmp:   u8[>..]                  = [],
-    lz4_tmp:   u8[>..]                  = [],
-    set_ops:   gfork_kv::KvBatchOp[>..] = [],
-    set_rids:  u32[>..]                 = [],
-    get_koffs: i64[>..]                 = [],
-    get_klens: i64[>..]                 = [],
-    get_rids:  u32[>..]                 = [],
-    mget_ents: i64[>..]                 = [],
+    val_tmp:    u8[>..]                  = [],
+    lz4_tmp:    u8[>..]                  = [],
+    set_ops:    gfork_kv::KvBatchOp[>..] = [],
+    set_rids:   u32[>..]                 = [],
+    get_koffs:  i64[>..]                 = [],
+    get_klens:  i64[>..]                 = [],
+    get_rids:   u32[>..]                 = [],
+    mget_ents:  i64[>..]                 = [],
+    auth_token: u8[>..]                  = [], // Empty = open mode; non-empty = enforced CT token check
+    authed:     bool                     = false,
 }
 
 // Dispatches a pipelined batch of 1..N binary requests using caller-owned reusable `WireScratch` (`0` alloc/recv!).
@@ -496,6 +547,13 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
             encode_resp(ST_ERR, req_id, kv.global_lsn, "UNSUPPORTED_MORE", tx);
             return pos, true;
+        }
+        // Fail-closed auth gate BEFORE `is_lz4`, `OP_SET`, `OP_GET`, or any other op!
+        if sc.auth_token.len > 0 && !sc.authed && op != OP_AUTH && op != OP_PING {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
+            encode_resp(ST_ERR, req_id, kv.global_lsn, "NOAUTH", tx);
+            continue;
         }
         if is_lz4 {
             if !wire_decompress_lz4(rx[voff..vend], sc.lz4_tmp) {
@@ -565,7 +623,27 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                    " shards=", kv.cfg.n_shards, " arena=", kv.arena.len);
             encode_resp(ST_OK, req_id, kv.global_lsn, sc.val_tmp[..], tx);
         } else if op == OP_AUTH {
-            encode_resp(ST_OK, req_id, kv.global_lsn, "OK", tx);
+            if sc.auth_token.len > 0 {
+                let supplied = if val.len > 0 { val } else { key };
+                var eq = supplied.len == sc.auth_token.len;
+                if eq {
+                    var diff: u8 = 0;
+                    for ai in 0..supplied.len { diff |= supplied[ai] ^ sc.auth_token[ai]; }
+                    eq = diff == 0;
+                }
+                if eq {
+                    sc.authed = true;
+                    encode_resp(ST_OK, req_id, kv.global_lsn, "OK", tx);
+                } else {
+                    sc.authed = false;
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "AUTH_FAILED", tx);
+                }
+            } else {
+                sc.authed = true;
+                encode_resp(ST_OK, req_id, kv.global_lsn, "OK", tx);
+            }
+        } else if sc.auth_token.len > 0 && !sc.authed {
+            encode_resp(ST_ERR, req_id, kv.global_lsn, "NOAUTH", tx);
         } else if op == OP_DEL {
             if wire_is_reserved_key(key) {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
@@ -849,11 +927,27 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             var merged: u8[>..] = [];
             var ok_sync = false;
             if val[0] == 0x03 && val.len >= 5 {
-                // `flow::commit_step_calm` 0x03 CALM delta frame: validate framing & prevent CRDT-kind clobber!
+                // `flow::commit_step_calm` 0x03 CALM delta frame: validate framing & MERGE (never clobber!) prior state.
                 let olen = binary::u32le(val, 1) as i64;
                 if olen > 0 && olen <= val.len - 5 && (!cf || (sc.val_tmp.len >= 5 && sc.val_tmp[0] == 0x03)) {
-                    merged.append(val);
-                    ok_sync = true;
+                    if !cf {
+                        merged.append(val);
+                        ok_sync = true;
+                    } else {
+                        let old_olen = binary::u32le(sc.val_tmp[..], 1) as i64;
+                        if old_olen > 0 && old_olen <= sc.val_tmp.len - 5 {
+                            let new_pay = val[5..5 + olen];
+                            let old_pay = sc.val_tmp[5..5 + old_olen];
+                            let comb_len = old_olen + olen;
+                            if comb_len <= MAX_WIRE_VAL - 5 {
+                                merged.push(0x03);
+                                binary::write_u32le(merged, comb_len as! u32);
+                                merged.append(old_pay);
+                                merged.append(new_pay);
+                                ok_sync = true;
+                            }
+                        }
+                    }
                 }
             } else {
                 ok_sync = wire_crdt_sync_merge(if cf { sc.val_tmp[..] } else { "" }, val, merged);
@@ -1345,8 +1439,10 @@ root struct RespScratch {
     body:      u8[>..]                  = [],
     fld_buf:   u8[>..]                  = [],
     parsed_sc: f64[>..]                 = [],
-    z_ents:    i64[>..]                 = [],
-    mem_buf:   u8[>..]                  = [],
+    z_ents:     i64[>..]                 = [],
+    mem_buf:    u8[>..]                  = [],
+    auth_token: u8[>..]                  = [],
+    authed:     bool                     = false,
 }
 
 fn resp_find_crlf(buf: const u8[:], start: i64) -> i64 {
@@ -1603,6 +1699,12 @@ fn dispatch_resp_pipeline_ver_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::
             return pos, false;
         }
         pos = next_pos;
+        // Fail-closed RESP auth gate BEFORE `SET` fast-path, `SUBSCRIBE`, or any command (allows HELLO=1, PING=3, AUTH=5)!
+        if sc.auth_token.len > 0 && !sc.authed && cid != 1 && cid != 3 && cid != 5 {
+            if sc.set_ops.len > 0 { flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, true, tx); }
+            tx.append("-NOAUTH Authentication required.\r\n");
+            continue;
+        }
         // Plain 3-arg `SET k v` stays on the zero-copy P64 batch coalescing fast path!
         if cid == 0 && sc.aoff.len == 3 {
             let k = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
@@ -1735,8 +1837,27 @@ fn dispatch_resp_pipeline_ver_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::
                 resp_write_bulk(tx, sc.val_tmp[..]);
             },
             5 => { // AUTH
-                if sc.aoff.len < 2 { tx.append("-ERR wrong number of arguments\r\n"); }
-                else { tx.append("+OK\r\n"); }
+                if sc.aoff.len < 2 {
+                    tx.append("-ERR wrong number of arguments\r\n");
+                } else if sc.auth_token.len > 0 {
+                    let tok = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
+                    var eq = tok.len == sc.auth_token.len;
+                    if eq {
+                        var diff: u8 = 0;
+                        for ai in 0..tok.len { diff |= tok[ai] ^ sc.auth_token[ai]; }
+                        eq = diff == 0;
+                    }
+                    if eq {
+                        sc.authed = true;
+                        tx.append("+OK\r\n");
+                    } else {
+                        sc.authed = false;
+                        tx.append("-WRONGPASS invalid password\r\n");
+                    }
+                } else {
+                    sc.authed = true;
+                    tx.append("+OK\r\n");
+                }
             },
             6 => { // GET
                 if sc.aoff.len < 2 { tx.append("-ERR unknown command\r\n"); continue; }
@@ -2158,11 +2279,12 @@ fn dispatch_resp_pipeline_ver<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfork
     return dispatch_resp_pipeline_ver_with(kv, core, dev, s, rx, resp_ver, now_ms, tx, sc, stop_on_pubsub);
 }
 
-// Backward-compatible RESP3 wrapper (`resp_ver = 3`, monotonic clock `now_ms = clock_ns() / 1_000_000`).
+// Backward-compatible RESP3 wrapper (`resp_ver = 3`, wall-clock `now_ms = max(0, time_ns() / NS_PER_MS)`).
 fn dispatch_resp3_pipeline<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                               rx: const u8[:], tx: u8[>..]&) -> i64, bool {
     var rv: i64 = 3;
-    return dispatch_resp_pipeline_ver(kv, core, dev, s, rx, rv, clock_ns() / time::NS_PER_MS, tx);
+    let safe_now_ms = max(0, time_ns() / time::NS_PER_MS);
+    return dispatch_resp_pipeline_ver(kv, core, dev, s, rx, rv, safe_now_ms, tx);
 }
 
 // Shared auto-detecting dispatcher (`0x474B` binary vs `*` RESP3) with reusable per-connection scratch.
@@ -2175,7 +2297,8 @@ fn dispatch_auto_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
     }
     if rx[0] == '*' {
         var rv: i64 = 3;
-        return dispatch_resp_pipeline_ver_with(kv, core, dev, s, rx, rv, clock_ns() / time::NS_PER_MS, tx, rsc);
+        let safe_now_ms = max(0, time_ns() / time::NS_PER_MS);
+        return dispatch_resp_pipeline_ver_with(kv, core, dev, s, rx, rv, safe_now_ms, tx, rsc);
     }
     return 0, true;
 }

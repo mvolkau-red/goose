@@ -306,45 +306,13 @@ const GZ_WIN:    i64 = 32768;
 const GZ_CHUNK:  i64 = 131072;
 const GZ_BUFSZ:  i64 = 164160; // 32768 history + 131072 chunk + 320 wildcopy slack
 
-struct BitReader {
-    pos:  i64 = 0,
-    bits: u64 = 0,
-    nb:   i64 = 0,
-}
+// Re-use unified 64-bit LSB-first BitReader from `compress_core`.
+type BitReader = compress_core::BitReader;
 
-inline fn br_refill_fast(br: BitReader&, src: const u8[:]) {
-    br.bits |= load_le64(src, br.pos) << (br.nb as! u64);
-    let b = (63 - br.nb) >> 3;
-    br.pos += b;
-    br.nb += b << 3;
-}
-
-fn br_fill_slow(br: BitReader&, src: const u8[:], need: i64) -> bool {
-    while br.nb < need {
-        if br.pos >= src.len { return false; }
-        br.bits |= (src[br.pos] as u64) << (br.nb as! u64);
-        br.pos += 1;
-        br.nb += 8;
-    }
-    return true;
-}
-
-inline fn br_mask_top(br: BitReader&) {
-    if br.nb < 64 {
-        br.bits &= ((1 as u64) << (br.nb as! u64)) - 1;
-    }
-}
-
-fn br_take(br: BitReader&, src: const u8[:], n: i64) -> i64, bool {
-    if n == 0 { return 0, true; }
-    if br.nb < n {
-        if !br_fill_slow(br, src, n) { return 0, false; }
-    }
-    let v = (br.bits & (((1 as u64) << (n as! u64)) - 1)) as! i64;
-    br.bits >>= n as! u64;
-    br.nb -= n;
-    return v, true;
-}
+inline fn br_refill_fast(br: BitReader&, src: const u8[:]) { compress_core::br_refill_fast(br, src); }
+fn br_fill_slow(br: BitReader&, src: const u8[:], need: i64) -> bool { return compress_core::br_fill_slow(br, src, need); }
+inline fn br_mask_top(br: BitReader&) { compress_core::br_mask_top(br); }
+fn br_take(br: BitReader&, src: const u8[:], n: i64) -> i64, bool { return compress_core::br_take(br, src, n); }
 
 // 11-bit flat primary lookup table + secondary subtable pool for 12..15-bit codes.
 // Direct entry (`bit 7 == 0`): `(sym << 8) | nbits`
@@ -743,6 +711,8 @@ struct GzipDec {
     crc:        u32       = 0,
     total_out:  i64       = 0,
     max_out:    i64       = 67108864,
+    member_out: i64       = 0,
+    next_pos:   i64       = 0,
     stored_rem: i64       = 0,
     win_len:    i64       = 0,
     op:         i64       = 0,
@@ -759,42 +729,51 @@ fn deflate_dec_init(d: GzipDec&, start_pos: i64 = 0, max_out: i64 = 67108864) {
     d.use_dyn = false;
     d.crc = 0;
     d.total_out = 0;
+    d.member_out = 0;
+    d.next_pos = 0;
     d.max_out = max_out;
     d.stored_rem = 0;
     d.win_len = 0;
     d.op = 0;
 }
 
-fn gzip_dec_init(d: GzipDec&, src: const u8[:], max_out: i64 = 67108864) -> bool {
-    if src.len < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 { return false; }
-    let flg = src[3];
-    if (flg & 0xE0) != 0 { return false; } // RFC 1952 §2.3.1 reserved flag bits must be 0
-    var pos: i64 = 10;
+fn gzip_parse_member_hdr(src: const u8[:], start: i64) -> i64 {
+    if start + 18 > src.len || src[start] != 0x1F || src[start + 1] != 0x8B || src[start + 2] != 8 { return -1; }
+    let flg = src[start + 3];
+    if (flg & 0xE0) != 0 { return -1; } // RFC 1952 §2.3.1 reserved flag bits must be 0
+    var pos: i64 = start + 10;
     if (flg & 4) != 0 {
-        if pos + 2 > src.len { return false; }
+        if pos + 2 > src.len { return -1; }
         let xlen = src[pos] | ((src[pos + 1] as i64) << 8);
-        if pos + 2 + xlen > src.len { return false; }
+        if pos + 2 + xlen > src.len { return -1; }
         pos += 2 + xlen;
     }
     if (flg & 8) != 0 {
         let z = find_byte(src[pos..], 0);
-        if z < 0 { return false; }
+        if z < 0 { return -1; }
         pos += z + 1;
     }
     if (flg & 16) != 0 {
         let z = find_byte(src[pos..], 0);
-        if z < 0 { return false; }
+        if z < 0 { return -1; }
         pos += z + 1;
     }
     if (flg & 2) != 0 { pos += 2; }
-    if pos + 8 > src.len { return false; }
+    if pos + 8 > src.len { return -1; }
+    return pos;
+}
 
+fn gzip_dec_init(d: GzipDec&, src: const u8[:], max_out: i64 = 67108864) -> bool {
+    let pos = gzip_parse_member_hdr(src, 0);
+    if pos < 0 { return false; }
     deflate_dec_init(d, pos, max_out);
     d.is_gzip = true;
     return true;
 }
 
 // Inner hot inflate loop: decodes into `d.buf[..]` up to `op_limit` (`<= win_len + GZ_CHUNK`).
+// CP-169b: Hoists `d.br` to local non-aliased scalars (eliminates C `uint8_t*` strict-aliasing spills!)
+// + `wildcopy16` (`16 B/iter` match copy).
 // Returns: `1` if `op_limit` reached (yield chunk), `2` if EOB reached, `-1` on error.
 fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist: const HuffTable&,
                       op_limit: i64) -> i64 {
@@ -803,46 +782,59 @@ fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist
     let out_base = d.win_len;
     let max_rem = d.max_out - d.total_out;
     let cap_op = if max_rem < op_limit - out_base { out_base + max_rem } else { op_limit };
+    var br = d.br;
 
     // Fast path: 1 branchless 64-bit `load_le64` refill gives >= 56 bits (covers worst-case 48-bit match!).
-    while d.br.pos <= src_fast_end && op < cap_op {
-        br_refill_fast(d.br, src);
-        var s = huff_decode_fast(lit, d.br);
-        if unlikely(s < 0) { br_mask_top(d.br); d.op = op; return -1; }
+    while br.pos <= src_fast_end && op < cap_op {
+        br_refill_fast(br, src);
+        var s = huff_decode_fast(lit, br);
+        if unlikely(s < 0) { br_mask_top(br); d.br = br; d.op = op; return -1; }
         if s < 256 {
             d.buf[op] = s as! u8;
             op += 1;
             // Decode a second symbol from the same 64-bit refill if plenty of bits remain!
-            if op < cap_op && d.br.nb >= 15 {
-                s = huff_decode_fast(lit, d.br);
-                if unlikely(s < 0) { br_mask_top(d.br); d.op = op; return -1; }
+            if op < cap_op && br.nb >= 15 {
+                s = huff_decode_fast(lit, br);
+                if unlikely(s < 0) { br_mask_top(br); d.br = br; d.op = op; return -1; }
                 if s < 256 {
                     d.buf[op] = s as! u8;
                     op += 1;
-                    continue;
+                    // Decode a third literal from the same 64-bit refill when bits allow!
+                    if op < cap_op && br.nb >= 15 {
+                        s = huff_decode_fast(lit, br);
+                        if unlikely(s < 0) { br_mask_top(br); d.br = br; d.op = op; return -1; }
+                        if s < 256 {
+                            d.buf[op] = s as! u8;
+                            op += 1;
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
                 }
                 if s == 256 {
-                    br_mask_top(d.br);
+                    br_mask_top(br);
+                    d.br = br;
                     d.op = op;
                     return 2;
                 }
-                // Match on second symbol: refill once for >= 48 bits, or handle via safe tail if near EOF.
-                if d.br.pos <= src_fast_end {
-                    br_refill_fast(d.br, src);
+                // Match on second/third symbol: refill once for >= 48 bits, or handle via safe tail if near EOF.
+                if br.pos <= src_fast_end {
+                    br_refill_fast(br, src);
                 } else {
-                    br_mask_top(d.br);
+                    br_mask_top(br);
                     let li = s - 257;
-                    if li < 0 || li >= 29 { d.op = op; return -1; }
-                    let ex, ok1 = br_take(d.br, src, LEN_EXTRA[li]);
-                    if !ok1 { d.op = op; return -1; }
+                    if li < 0 || li >= 29 { d.br = br; d.op = op; return -1; }
+                    let ex, ok1 = br_take(br, src, LEN_EXTRA[li]);
+                    if !ok1 { d.br = br; d.op = op; return -1; }
                     let mlen = LEN_BASE[li] + ex;
-                    let ds, ok2 = huff_decode_safe(dist, d.br, src);
-                    if !ok2 || ds < 0 || ds >= 30 { d.op = op; return -1; }
-                    let dex, ok3 = br_take(d.br, src, DIST_EXTRA[ds]);
-                    if !ok3 { d.op = op; return -1; }
+                    let ds, ok2 = huff_decode_safe(dist, br, src);
+                    if !ok2 || ds < 0 || ds >= 30 { d.br = br; d.op = op; return -1; }
+                    let dex, ok3 = br_take(br, src, DIST_EXTRA[ds]);
+                    if !ok3 { d.br = br; d.op = op; return -1; }
                     let dist_v = DIST_BASE[ds] + dex;
-                    if dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem { d.op = op; return -1; }
-                    compress_core::wildcopy8(d.buf[..], op, op - dist_v, mlen);
+                    if dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem { d.br = br; d.op = op; return -1; }
+                    compress_core::wildcopy16(d.buf[..], op, op - dist_v, mlen);
                     op += mlen;
                     continue;
                 }
@@ -851,29 +843,31 @@ fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist
             }
         }
         if s == 256 {
-            br_mask_top(d.br);
+            br_mask_top(br);
+            d.br = br;
             d.op = op;
             return 2;
         }
         let li = s - 257;
-        if unlikely(li < 0 || li >= 29) { br_mask_top(d.br); d.op = op; return -1; }
+        if unlikely(li < 0 || li >= 29) { br_mask_top(br); d.br = br; d.op = op; return -1; }
         let lex = LEN_EXTRA[li] as i64;
-        let mlen = LEN_BASE[li] + ((d.br.bits & (((1 as u64) << (lex as! u64)) - 1)) as i64);
-        d.br.bits >>= lex as! u64;
-        d.br.nb -= lex;
-        let ds = huff_decode_fast(dist, d.br);
-        if unlikely(ds < 0 || ds >= 30) { br_mask_top(d.br); d.op = op; return -1; }
+        let mlen = LEN_BASE[li] + ((br.bits & (((1 as u64) << (lex as! u64)) - 1)) as i64);
+        br.bits >>= lex as! u64;
+        br.nb -= lex;
+        let ds = huff_decode_fast(dist, br);
+        if unlikely(ds < 0 || ds >= 30) { br_mask_top(br); d.br = br; d.op = op; return -1; }
         let dex = DIST_EXTRA[ds] as i64;
-        let dist_v = DIST_BASE[ds] + ((d.br.bits & (((1 as u64) << (dex as! u64)) - 1)) as i64);
-        d.br.bits >>= dex as! u64;
-        d.br.nb -= dex;
-        if unlikely(dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem) { br_mask_top(d.br); d.op = op; return -1; }
-        compress_core::wildcopy8(d.buf[..], op, op - dist_v, mlen);
+        let dist_v = DIST_BASE[ds] + ((br.bits & (((1 as u64) << (dex as! u64)) - 1)) as i64);
+        br.bits >>= dex as! u64;
+        br.nb -= dex;
+        if unlikely(dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem) { br_mask_top(br); d.br = br; d.op = op; return -1; }
+        compress_core::wildcopy16(d.buf[..], op, op - dist_v, mlen);
         op += mlen;
     }
 
-    // Mask out any preloaded bits above `d.br.nb` before safe tail or yield.
-    br_mask_top(d.br);
+    // Mask out any preloaded bits above `br.nb` before safe tail or yield.
+    br_mask_top(br);
+    d.br = br;
     if op >= op_limit {
         d.op = op;
         return 1;
@@ -902,7 +896,7 @@ fn inflate_huff_chunk(d: GzipDec&, src: const u8[:], lit: const HuffTable&, dist
             if !ok3 { d.op = op; return -1; }
             let dist_v = DIST_BASE[ds] + dex;
             if dist_v <= 0 || dist_v > op || (op - out_base) + mlen > max_rem { d.op = op; return -1; }
-            compress_core::wildcopy8(d.buf[..], op, op - dist_v, mlen);
+            compress_core::wildcopy16(d.buf[..], op, op - dist_v, mlen);
             op += mlen;
         }
     }
@@ -974,115 +968,141 @@ fn gzip_dec_next(d: GzipDec&, src: const u8[:]) -> i64, i64, i64 {
     if d.mode < 0 || d.max_out < 0 { d.mode = -1; return 0, 0, -1; }
     if d.mode == 3 { return 0, 0, 0; }
 
-    // Slide history window from previous chunk so up to 32 KiB stays at `d.buf[0..win_len]`.
-    if d.op > d.win_len {
-        let keep = min(d.op, GZ_WIN);
-        let drop = d.op - keep;
-        if keep > 0 && drop > 0 {
-            d.buf[0..keep].copy_from(d.buf[drop..d.op]);
-        }
-        d.win_len = keep;
-        d.op = keep;
-    }
-
-    let chunk_start = d.win_len;
-    let op_limit = d.win_len + GZ_CHUNK;
-
     loop {
-        if d.mode == 0 {
-            let bfinal, ok0 = br_take(d.br, src, 1);
-            let btype, ok1 = br_take(d.br, src, 2);
-            if !ok0 || !ok1 { d.mode = -1; return 0, 0, -1; }
-            d.bfinal = bfinal;
-            if btype == 0 {
-                let drop = d.br.nb & 7;
-                if drop > 0 { d.br.bits >>= drop as! u64; d.br.nb -= drop; }
-                let blen, ok2 = br_take(d.br, src, 16);
-                let nlen, ok3 = br_take(d.br, src, 16);
-                if !ok2 || !ok3 || ((blen ^ nlen) & 65535) != 65535 {
+        if d.mode == 4 {
+            // Start concatenated RFC 1952 §2.2 member (`bgzip`/`pigz`/`cat a.gz b.gz`).
+            let pos = gzip_parse_member_hdr(src, d.next_pos);
+            if pos < 0 { d.mode = -1; return 0, 0, -1; }
+            d.br = BitReader { pos: pos };
+            d.mode = 0;
+            d.bfinal = 0;
+            d.use_dyn = false;
+            d.crc = 0;
+            d.member_out = 0;
+            d.stored_rem = 0;
+            d.win_len = 0;
+            d.op = 0;
+        }
+
+        // Slide history window from previous chunk so up to 32 KiB stays at `d.buf[0..win_len]`.
+        if d.op > d.win_len {
+            let keep = min(d.op, GZ_WIN);
+            let drop = d.op - keep;
+            if keep > 0 && drop > 0 {
+                d.buf[0..keep].copy_from(d.buf[drop..d.op]);
+            }
+            d.win_len = keep;
+            d.op = keep;
+        }
+
+        let chunk_start = d.win_len;
+        let op_limit = d.win_len + GZ_CHUNK;
+
+        loop {
+            if d.mode == 0 {
+                let bfinal, ok0 = br_take(d.br, src, 1);
+                let btype, ok1 = br_take(d.br, src, 2);
+                if !ok0 || !ok1 { d.mode = -1; return 0, 0, -1; }
+                d.bfinal = bfinal;
+                if btype == 0 {
+                    let drop = d.br.nb & 7;
+                    if drop > 0 { d.br.bits >>= drop as! u64; d.br.nb -= drop; }
+                    let blen, ok2 = br_take(d.br, src, 16);
+                    let nlen, ok3 = br_take(d.br, src, 16);
+                    if !ok2 || !ok3 || ((blen ^ nlen) & 65535) != 65535 {
+                        d.mode = -1;
+                        return 0, 0, -1;
+                    }
+                    // Rewind any whole buffered bytes back into `d.br.pos` so stored copy is contiguous!
+                    let whole = d.br.nb >> 3;
+                    d.br.pos -= whole;
+                    d.br.bits = 0;
+                    d.br.nb = 0;
+                    if d.br.pos + blen > src.len { d.mode = -1; return 0, 0, -1; }
+                    if blen > d.max_out - d.total_out - (d.op - chunk_start) { d.mode = -1; return 0, 0, -1; }
+                    d.stored_rem = blen;
+                    d.mode = 2;
+                } else if btype == 1 {
+                    d.use_dyn = false;
+                    d.mode = 1;
+                } else if btype == 2 {
+                    if !parse_dynamic_header(d, src) { d.mode = -1; return 0, 0, -1; }
+                    d.use_dyn = true;
+                    d.mode = 1;
+                } else {
                     d.mode = -1;
                     return 0, 0, -1;
                 }
-                // Rewind any whole buffered bytes back into `d.br.pos` so stored copy is contiguous!
-                let whole = d.br.nb >> 3;
-                d.br.pos -= whole;
-                d.br.bits = 0;
-                d.br.nb = 0;
-                if d.br.pos + blen > src.len { d.mode = -1; return 0, 0, -1; }
-                if blen > d.max_out - d.total_out - (d.op - chunk_start) { d.mode = -1; return 0, 0, -1; }
-                d.stored_rem = blen;
-                d.mode = 2;
-            } else if btype == 1 {
-                d.use_dyn = false;
-                d.mode = 1;
-            } else if btype == 2 {
-                if !parse_dynamic_header(d, src) { d.mode = -1; return 0, 0, -1; }
-                d.use_dyn = true;
-                d.mode = 1;
-            } else {
+            }
+
+            if d.mode == 2 {
+                let space = op_limit - d.op;
+                let take = min(d.stored_rem, space);
+                if take > 0 {
+                    d.buf[d.op..d.op + take].copy_from(src[d.br.pos..d.br.pos + take]);
+                    d.br.pos += take;
+                    d.op += take;
+                    d.stored_rem -= take;
+                }
+                if d.stored_rem == 0 {
+                    if d.bfinal != 0 {
+                        d.mode = 3;
+                        break;
+                    }
+                    d.mode = 0;
+                }
+                if d.op >= op_limit { break; }
+            } else if d.mode == 1 {
+                let rc = if d.use_dyn {
+                    inflate_huff_chunk(d, src, d.dyn_lit, d.dyn_dist, op_limit)
+                } else {
+                    inflate_huff_chunk(d, src, FIX_LIT_TABLE, FIX_DIST_TABLE, op_limit)
+                };
+                if rc < 0 { d.mode = -1; return 0, 0, -1; }
+                if rc == 2 {
+                    if d.bfinal != 0 {
+                        d.mode = 3;
+                        break;
+                    }
+                    d.mode = 0;
+                }
+                if d.op >= op_limit { break; }
+            }
+        }
+
+        let produced = d.op - chunk_start;
+        if produced > 0 {
+            if d.is_gzip {
+                d.crc = crc32::update(d.crc, d.buf[chunk_start..d.op]);
+            }
+            d.total_out += produced;
+            d.member_out += produced;
+        }
+
+        if d.mode == 3 && d.is_gzip {
+            let trail_pos = d.br.pos - (d.br.nb / 8);
+            if trail_pos + 8 > src.len { d.mode = -1; return 0, 0, -1; }
+            let want_crc = load_le32(src, trail_pos) as! u32;
+            let want_sz = load_le32(src, trail_pos + 4) as! u32;
+            if d.crc != want_crc || (d.member_out as! u32) != want_sz {
                 d.mode = -1;
                 return 0, 0, -1;
             }
-        }
-
-        if d.mode == 2 {
-            let space = op_limit - d.op;
-            let take = min(d.stored_rem, space);
-            if take > 0 {
-                d.buf[d.op..d.op + take].copy_from(src[d.br.pos..d.br.pos + take]);
-                d.br.pos += take;
-                d.op += take;
-                d.stored_rem -= take;
+            let after = trail_pos + 8;
+            if after < src.len && src[after] == 0x1F && after + 1 < src.len && src[after + 1] == 0x8B {
+                d.next_pos = after;
+                d.mode = 4;
             }
-            if d.stored_rem == 0 {
-                if d.bfinal != 0 {
-                    d.mode = 3;
-                    break;
-                }
-                d.mode = 0;
-            }
-            if d.op >= op_limit { break; }
-        } else if d.mode == 1 {
-            let rc = if d.use_dyn {
-                inflate_huff_chunk(d, src, d.dyn_lit, d.dyn_dist, op_limit)
-            } else {
-                inflate_huff_chunk(d, src, FIX_LIT_TABLE, FIX_DIST_TABLE, op_limit)
-            };
-            if rc < 0 { d.mode = -1; return 0, 0, -1; }
-            if rc == 2 {
-                if d.bfinal != 0 {
-                    d.mode = 3;
-                    break;
-                }
-                d.mode = 0;
-            }
-            if d.op >= op_limit { break; }
         }
-    }
 
-    let produced = d.op - chunk_start;
-    if produced > 0 {
-        if d.is_gzip {
-            d.crc = crc32::update(d.crc, d.buf[chunk_start..d.op]);
+        if produced > 0 {
+            return chunk_start, d.op, 1;
         }
-        d.total_out += produced;
-    }
-
-    if d.mode == 3 && d.is_gzip {
-        let trail_pos = d.br.pos - (d.br.nb / 8);
-        if trail_pos + 8 > src.len { d.mode = -1; return 0, 0, -1; }
-        let want_crc = load_le32(src, trail_pos) as! u32;
-        let want_sz = load_le32(src, trail_pos + 4) as! u32;
-        if d.crc != want_crc || (d.total_out as! u32) != want_sz {
-            d.mode = -1;
-            return 0, 0, -1;
+        if d.mode == 4 {
+            continue;
         }
+        return 0, 0, 0;
     }
-
-    if produced > 0 {
-        return chunk_start, d.op, 1;
-    }
-    return 0, 0, 0;
 }
 
 fn deflate_decompress_from(src: const u8[:], br: BitReader&, out: u8[>..]&, max_out: i64) -> bool {

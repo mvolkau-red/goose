@@ -361,6 +361,9 @@ root struct LedgerEngine {
     cold_xfr_descs:   bits::BinaryFuseDesc[>..]  = [],
     cold_xfr_fp:      u16[>..]                   = [],
     cold_xfr_evicted: i64                        = 0,
+    // CP-203: Cold-verified false-positive clearance list + exact cold hit counter (0% tax on 99.9985% negative path!).
+    cold_fp_cleared:  U128[>..]                  = [],
+    cold_fp_rescued:  i64                        = 0,
 }
 
 pure fn next_pow2(n: i64) -> i64 {
@@ -796,7 +799,17 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
         return LedgerErr.Exists;
     }
     if ledger_xfr_may_exist_cold(eng, xfr_in.id) {
-        return LedgerErr.Exists;
+        var cleared = false;
+        for ci in 0..eng.cold_fp_cleared.len {
+            if u128_eq(eng.cold_fp_cleared[ci], xfr_in.id) {
+                cleared = true;
+                break;
+            }
+        }
+        if !cleared {
+            return LedgerErr.Exists;
+        }
+        eng.cold_fp_rescued += 1;
     }
     if eng.transfers.len >= eng.max_transfers || xht_sl < 0 { return LedgerErr.TableFull; }
 
@@ -1308,10 +1321,11 @@ fn commit_accounts_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev:
         lsn, ok = gfork_core::put(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts);
     }
     if !ok { return 0, 0, false; }
-    if tamper_evident {
-        if merkle_log::append_leaf_digest(mlog, dig, lsn) < 0 { return 0, 0, false; }
-    }
+    // CP-203 (Landmine #2): WAL commit already durable -> ALWAYS apply RAM first so WAL & RAM never split-brain!
     let n_ok = create_accounts_batch(eng, accts, eff_ts, errs_out);
+    if tamper_evident {
+        if merkle_log::append_leaf_digest(mlog, dig, lsn) < 0 { return lsn, n_ok, false; }
+    }
     return lsn, n_ok, true;
 }
 
@@ -1319,6 +1333,23 @@ fn commit_transfers_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev
                            mlog: merkle_log::MerkleLog&, tamper_evident: bool,
                            xfrs: const Transfer[:], batch_ts: u64,
                            errs_out: BatchResult[>..]&) -> u64, i64, bool {
+    // CP-203 (Landmine #2): On any rare `BinaryFuse16` positive hit (`0.0015%` FPR), verify against
+    // ALL durable tiers (Hot + Warm + Cold segments + checkpoint XIDS) BEFORE clearing false positives!
+    // Strictly fail closed (never clear) if local Cold extents were already reclaimed (`cold_gc_reclaimed_segs > 0`).
+    eng.cold_fp_cleared.clear();
+    if eng.cold_xfr_descs.len > 0 && core.cold_gc_reclaimed_segs == 0 {
+        for xi in 0..xfrs.len {
+            let xid = xfrs[xi].id;
+            let ex_ram, _ = xfr_lookup(eng, xid);
+            if ex_ram < 0 && ledger_xfr_may_exist_cold(eng, xid) {
+                let exists_disk, iok = ledger_xfr_exists_in_cold_segments(core, dev, s, xid);
+                if !iok { return 0, 0, false; }
+                if !exists_disk {
+                    eng.cold_fp_cleared.push(xid);
+                }
+            }
+        }
+    }
     let eff_ts = if batch_ts > eng.last_ts { batch_ts } else { eng.last_ts + 1 };
     if !encode_transfers_batch(xfrs, eff_ts, eng.wal_buf) { return 0, 0, false; }
     var kbuf: u8[32] = [0; 32];
@@ -1336,10 +1367,13 @@ fn commit_transfers_wal<D>(eng: LedgerEngine&, core: gfork_core::GforkCore&, dev
         lsn, ok = gfork_core::put(core, dev, s, LEDGER_TABLE_ID, kbuf[..klen], eng.wal_buf[..], eff_ts);
     }
     if !ok { return 0, 0, false; }
-    if tamper_evident {
-        if merkle_log::append_leaf_digest(mlog, dig, lsn) < 0 { return 0, 0, false; }
-    }
+    // CP-203 (Landmine #2): WAL commit already durable -> ALWAYS apply to RAM first so WAL & RAM
+    // NEVER split-brain even if optional `merkle_log` append fails!
     let n_ok = create_transfers_batch(eng, xfrs, eff_ts, errs_out);
+    eng.cold_fp_cleared.clear();
+    if tamper_evident {
+        if merkle_log::append_leaf_digest(mlog, dig, lsn) < 0 { return lsn, n_ok, false; }
+    }
     return lsn, n_ok, true;
 }
 
@@ -1394,12 +1428,112 @@ fn ledger_open<F>(path: const u8[:],
     return true;
 }
 
+const CKPT_XIDS_MAGIC: u32 = 0x53444958; // "XIDS" optional completed-transfer dedup tail
+
+fn encode_completed_xfr_tail(eng: const LedgerEngine&, max_extra: i64, out: u8[>..]&) -> bool {
+    var done_idxs: i64[>..] = [];
+    for i in 0..eng.transfers.len {
+        if i < eng.xfr_states.len && eng.xfr_states[i] != XFR_ST_PENDING {
+            done_idxs.push(i);
+        }
+    }
+    if done_idxs.len == 0 && eng.cold_xfr_descs.len == 0 { return true; }
+    var descs: bits::BinaryFuseDesc[>..] = [];
+    for d in eng.cold_xfr_descs { descs.push(d); }
+    var fp: u16[>..] = [];
+    for f in eng.cold_xfr_fp { fp.push(f); }
+    let direct_bytes = 16 + done_idxs.len * 129 + descs.len * 36 + fp.len * 2;
+    if direct_bytes > max_extra && done_idxs.len > 0 {
+        var khs: u64[>..] = [];
+        for di in done_idxs { khs.push(hash_u128(eng.transfers[di].id)); }
+        if bits::bf16_append_slab(khs[..], descs, fp) {
+            done_idxs.clear();
+        }
+    }
+    let need = 16 + done_idxs.len * 129 + descs.len * 36 + fp.len * 2;
+    if need > max_extra { return false; }
+    binary::write_u32le(out, CKPT_XIDS_MAGIC);
+    binary::write_u32le(out, done_idxs.len as! u32);
+    binary::write_u32le(out, descs.len as! u32);
+    binary::write_u32le(out, fp.len as! u32);
+    var tbuf: u8[128] = [0; 128];
+    for di in done_idxs {
+        encode_transfer_128(eng.transfers[di], tbuf[..], 0);
+        out.append(tbuf[..]);
+        out.push(eng.xfr_states[di]);
+    }
+    for d in descs {
+        binary::write_u64le(out, d.seed);
+        binary::write_u32le(out, d.seg_len);
+        binary::write_u32le(out, d.seg_len_mask);
+        binary::write_u32le(out, d.seg_cnt_len);
+        binary::write_u64le(out, d.fp_off as! u64);
+        binary::write_u64le(out, d.fp_len as! u64);
+    }
+    for f in fp {
+        binary::write_u16le(out, f);
+    }
+    return true;
+}
+
+fn decode_completed_xfr_tail(eng: LedgerEngine&, tail: const u8[:]) -> bool {
+    if tail.len == 0 { return true; }
+    if tail.len < 16 || binary::u32le(tail, 0) != CKPT_XIDS_MAGIC { return false; }
+    let n_done = binary::u32le(tail, 4) as i64;
+    let n_descs = binary::u32le(tail, 8) as i64;
+    let n_fp = binary::u32le(tail, 12) as i64;
+    if n_done < 0 || n_descs < 0 || n_fp < 0 || n_done > eng.max_transfers { return false; }
+    let expect = 16 + n_done * 129 + n_descs * 36 + n_fp * 2;
+    if expect != tail.len { return false; }
+    var pos: i64 = 16;
+    for _ in 0..n_done {
+        let xf = decode_transfer_128(tail, pos);
+        let st = tail[pos + 128];
+        pos += 129;
+        let ex, sl = xfr_lookup(eng, xf.id);
+        if ex >= 0 { continue; }
+        if sl < 0 || eng.transfers.len >= eng.max_transfers { return false; }
+        let idx = eng.transfers.len as! i32;
+        eng.transfers.push(xf);
+        eng.xfr_states.push(st);
+        eng.xfr_ht[sl as i64] = idx + 1;
+        eng.xfr_h2[sl as i64] = ledger_h2(hash_u128(xf.id));
+    }
+    for _ in 0..n_descs {
+        let d = bits::BinaryFuseDesc {
+            seed:         binary::u64le(tail, pos),
+            seg_len:      binary::u32le(tail, pos + 8),
+            seg_len_mask: binary::u32le(tail, pos + 12),
+            seg_cnt_len:  binary::u32le(tail, pos + 16),
+            fp_off:       binary::u64le(tail, pos + 20) as! i64,
+            fp_len:       binary::u64le(tail, pos + 28) as! i64,
+        };
+        if d.fp_off < 0 || d.fp_len < 0 || d.fp_off > n_fp || d.fp_len > n_fp - d.fp_off { return false; }
+        if d.fp_len > 0 && (d.seg_len == 0 || (d.seg_len & (d.seg_len - 1)) != 0 ||
+                            d.seg_len_mask != d.seg_len - 1 || d.seg_cnt_len == 0) {
+            return false;
+        }
+        eng.cold_xfr_descs.push(d);
+        pos += 36;
+    }
+    for _ in 0..n_fp {
+        eng.cold_xfr_fp.push(binary::u16le(tail, pos));
+        pos += 2;
+    }
+    return true;
+}
+
 fn replay_one_batch_val(eng: LedgerEngine&, val: const u8[:],
                         accts_buf: Account[>..]&, xfrs_buf: Transfer[>..]&,
                         errs: BatchResult[>..]&) -> bool {
     if val.len < BATCH_WIRE_HDR { return false; }
     let tag = val[0];
     if tag == BATCH_TAG_CKPT { return apply_ledger_checkpoint(eng, val); }
+    if tag == BATCH_TAG_CKPT_PART {
+        if val.len < CKPT_PART_HDR { return false; }
+        let want_crc = binary::u32le(val, 49);
+        return crc32c(val[CKPT_PART_HDR..], crc32c(val[0..49], 0)) == want_crc;
+    }
     let cnt = binary::u32le(val, 1) as i64;
     let bts = binary::u64le(val, 5);
     if cnt < 0 || cnt > MAX_LEDGER_BATCH || BATCH_WIRE_HDR + cnt * 128 != val.len { return false; }
@@ -1430,8 +1564,9 @@ fn checkpoint_ledger_wal<D>(eng: const LedgerEngine&, core: gfork_core::GforkCor
     }
     let n_a = eng.accounts.len;
     let n_p = pend_idxs.len;
+    let max_frame = gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 32;
     let total_bytes = CKPT_WIRE_HDR + n_a * 128 + n_p * 136;
-    if total_bytes > gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 32 {
+    if total_bytes > max_frame {
         return 0, false;
     }
     var buf: u8[>..] = [];
@@ -1459,6 +1594,7 @@ fn checkpoint_ledger_wal<D>(eng: const LedgerEngine&, core: gfork_core::GforkCor
         binary::put_u64le(buf[..], pos, exp_ts);
         pos += 8;
     }
+    if !encode_completed_xfr_tail(eng, max_frame - buf.len, buf) { return 0, false; }
     let body_crc = crc32c(buf[CKPT_WIRE_HDR..], crc32c(buf[0..33], 0));
     binary::put_u32le(buf[..], 33, body_crc);
 
@@ -1483,7 +1619,8 @@ fn apply_ledger_checkpoint(eng: LedgerEngine&, val: const u8[:]) -> bool {
     let n_p = binary::u32le(val, 29) as i64;
     let want_crc = binary::u32le(val, 33);
     if n_a < 0 || n_p < 0 || n_a > eng.max_accounts || n_p > eng.max_transfers { return false; }
-    if CKPT_WIRE_HDR + n_a * 128 + n_p * 136 != val.len { return false; }
+    let base_len = CKPT_WIRE_HDR + n_a * 128 + n_p * 136;
+    if val.len < base_len { return false; }
     let got_crc = crc32c(val[CKPT_WIRE_HDR..], crc32c(val[0..33], 0));
     if got_crc != want_crc { return false; }
     ledger_init(eng, eng.max_accounts, eng.max_transfers);
@@ -1515,15 +1652,16 @@ fn apply_ledger_checkpoint(eng: LedgerEngine&, val: const u8[:]) -> bool {
             heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
         }
     }
+    if val.len > base_len && !decode_completed_xfr_tail(eng, val[base_len..]) { return false; }
     eng.last_ts = last_ts;
     eng.batches_ok = saved_batches;
     return audit_global_conservation(eng);
 }
 
 // Deterministically replays durable `LEDGER_TABLE_ID` batch & checkpoint frames across Cold (`O_DIRECT` + BLAKE3)
-// -> Warm -> Hot in strict monotonic LSN order, jumping directly from the latest verified checkpoint if present!
-fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
-                           dev: D&, s: sim::Sim&) -> bool {
+// -> Warm -> Hot in strict monotonic LSN order, jumping directly from the latest verified single or multi-part checkpoint!
+fn replay_from_core_dev_single<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
+                                  dev: D&, s: sim::Sim&) -> bool {
     ledger_init(eng, eng.max_accounts, eng.max_transfers);
     var accts_buf: Account[>..] = [];
     var xfrs_buf:  Transfer[>..] = [];
@@ -1603,6 +1741,11 @@ fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore
         }
     }
     return audit_global_conservation(eng);
+}
+
+fn replay_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core::GforkCore&,
+                           dev: D&, s: sim::Sim&) -> bool {
+    return replay_multi_ckpt_from_core_dev(eng, core, dev, s);
 }
 
 // Stage 41B S3 DR Replay: hydrates encrypted/verified `LEDGER_TABLE_ID` Cold chunks directly from
@@ -1899,6 +2042,75 @@ pure fn ledger_xfr_may_exist_cold(eng: const LedgerEngine&, id: U128) -> bool {
     return false;
 }
 
+pure fn ledger_raw_payload_has_xfr_id(raw: const u8[:], id: U128) -> bool {
+    if raw.len >= BATCH_WIRE_HDR && raw[0] == BATCH_TAG_XFRS {
+        let cnt = binary::u32le(raw, 1) as i64;
+        if cnt > 0 && BATCH_WIRE_HDR + cnt * 128 <= raw.len {
+            for ti in 0..cnt {
+                let off = BATCH_WIRE_HDR + ti * 128;
+                if binary::u64le(raw, off) == id.lo && binary::u64le(raw, off + 8) == id.hi { return true; }
+            }
+        }
+        return false;
+    }
+    // Check checkpoint `"XIDS"` tail (`0x53444958`): 16-byte header `(magic, n_done, n_descs, n_fp)` +
+    // `n_done * 129 B` `(128 B Transfer + 1 B state)` + `n_descs * 36 + n_fp * 2`.
+    // If `n_descs > 0`, fail closed (`return true`) because earlier evicted IDs are only in Bloom/Fuse!
+    if raw.len >= 16 && (raw[0] == BATCH_TAG_CKPT || raw[0] == BATCH_TAG_CKPT_PART) {
+        var pos: i64 = 0;
+        while pos + 16 <= raw.len {
+            if raw[pos] == 0x58 && raw[pos + 1] == 0x49 && raw[pos + 2] == 0x44 && raw[pos + 3] == 0x53 {
+                let n_done = binary::u32le(raw, pos + 4) as i64;
+                let n_descs = binary::u32le(raw, pos + 8) as i64;
+                let n_fp = binary::u32le(raw, pos + 12) as i64;
+                let tail_bytes = 16 + n_done * 129 + n_descs * 36 + n_fp * 2;
+                if n_done >= 0 && n_descs >= 0 && n_fp >= 0 && pos + tail_bytes == raw.len {
+                    if n_descs > 0 { return true; }
+                    for xi in 0..n_done {
+                        let o = pos + 16 + xi * 129;
+                        if binary::u64le(raw, o) == id.lo && binary::u64le(raw, o + 8) == id.hi { return true; }
+                    }
+                    return false;
+                }
+            }
+            pos += 1;
+        }
+    }
+    return false;
+}
+
+// CP-203: Exact durable transfer-ID verifier across Hot + Warm + Cold segments (and checkpoint XIDS!)
+// invoked ONLY on `0.0015%` `BinaryFuse16` positive hits (`0` disk I/O on `99.9985%` negative path!).
+fn ledger_xfr_exists_in_cold_segments<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, id: U128) -> bool, bool {
+    if core.cold_gc_reclaimed_segs > 0 { return true, true; } // Fail closed once Cold extents were reclaimed!
+    for r in core.hot_nodes {
+        if r.active && r.table_id == LEDGER_TABLE_ID && !r.deleted && r.v_len > 0 {
+            if ledger_raw_payload_has_xfr_id(core.kv_arena[r.v_off..r.v_off + r.v_len], id) { return true, true; }
+        }
+    }
+    for r in core.warm_log {
+        if r.table_id == LEDGER_TABLE_ID && !r.deleted && r.v_len > 0 {
+            if ledger_raw_payload_has_xfr_id(core.kv_arena[r.v_off..r.v_off + r.v_len], id) { return true, true; }
+        }
+    }
+    var seg_buf: u8[>..] = [];
+    var recs: gfork_core::KvRec[>..] = [];
+    var s_arena: u8[>..] = [];
+    var si = core.cold_segs.len - 1;
+    while si >= 0 {
+        let desc = core.cold_segs[si];
+        let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || seg_buf.len != (desc.disk_len as i64) { return false, false; }
+        if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false, false; }
+        for r in recs {
+            if r.table_id != LEDGER_TABLE_ID || r.deleted || r.v_len <= 0 { continue; }
+            if ledger_raw_payload_has_xfr_id(s_arena[r.v_off..r.v_off + r.v_len], id) { return true, true; }
+        }
+        si -= 1;
+    }
+    return false, true;
+}
+
 // Multi-frame account+pending checkpoint (`BATCH_TAG_CKPT_PART = 4`): scales past the 32,767-account
 // single-frame WAL limit by splitting into N CRC32C-verified frames under `lb/ckpt/<id>/<part>`.
 fn checkpoint_ledger_wal_multi<D>(eng: const LedgerEngine&, core: gfork_core::GforkCore&,
@@ -1956,6 +2168,10 @@ fn checkpoint_ledger_wal_multi<D>(eng: const LedgerEngine&, core: gfork_core::Gf
             } else { 0 };
             binary::put_u64le(buf[..], pos, exp_ts);
             pos += 8;
+        }
+        if pi == total_parts - 1 {
+            let max_frame = gfork_core::MAX_WAL_FRAME_BYTES - gfork_core::WAL_PAGE_HDR - gfork_core::WAL_REC_HDR - 48;
+            if !encode_completed_xfr_tail(eng, max_frame - buf.len, buf) { return 0, 0, false; }
         }
         let crc = crc32c(buf[CKPT_PART_HDR..], crc32c(buf[0..49], 0));
         binary::put_u32le(buf[..], 49, crc);
@@ -2065,7 +2281,7 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
             best_batches = binary::u64le(fv0, 33);
         }
     }
-    if best_id == 0 { return replay_from_core_dev(eng, core, dev, s); }
+    if best_id == 0 { return replay_from_core_dev_single(eng, core, dev, s); }
     ledger_init(eng, eng.max_accounts, eng.max_transfers);
     for want_p in 0..best_nparts {
         for j in 0..p_ids.len {
@@ -2073,7 +2289,8 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
                 let fv = p_slab[p_offs[j]..p_offs[j] + p_lens[j]];
                 let na = binary::u32le(fv, 41) as i64;
                 let np = binary::u32le(fv, 45) as i64;
-                if CKPT_PART_HDR + na * 128 + np * 136 != fv.len { return false; }
+                let base_part_len = CKPT_PART_HDR + na * 128 + np * 136;
+                if fv.len < base_part_len { return false; }
                 var pos = CKPT_PART_HDR;
                 for _ in 0..na {
                     let a = decode_account_128(fv, pos);
@@ -2101,6 +2318,9 @@ fn replay_multi_ckpt_from_core_dev<D>(eng: LedgerEngine&, core: const gfork_core
                     if exp_ts > 0 {
                         heap_push(eng, ExpiryNode { expires_ts: exp_ts, xfr_ts: xf.timestamp, xfr_idx: idx });
                     }
+                }
+                if fv.len > base_part_len && !decode_completed_xfr_tail(eng, fv[base_part_len..]) {
+                    return false;
                 }
                 break;
             }

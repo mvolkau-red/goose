@@ -102,10 +102,13 @@ static void Erase(ProgressState &s) {
 // terminal reads UTF-8.
 static vector<size_t> Columns(const string &text) {
     vector<size_t> starts;
+#ifdef _WIN32
+    bool utf8 = GetConsoleOutputCP() == CP_UTF8;
+#else
+    bool utf8 = true;
+#endif
     for (size_t i = 0; i < text.size(); i++) {
-        #ifndef _WIN32
-            if (((uint8_t)text[i] & 0xC0) == 0x80) continue;
-        #endif
+        if (utf8 && ((uint8_t)text[i] & 0xC0) == 0x80) continue;
         starts.push_back(i);
     }
     return starts;
@@ -229,7 +232,8 @@ bool StderrColor(bool force) {
     };
     if (!force) {
         if (!env("NO_COLOR").empty()) return false;
-        auto forced = env("CLICOLOR_FORCE");
+        auto forced = env("FORCE_COLOR");
+        if (forced.empty()) forced = env("CLICOLOR_FORCE");
         force = !forced.empty() && forced != "0";
     }
     if (!force && !StderrIsTerminal()) return false;

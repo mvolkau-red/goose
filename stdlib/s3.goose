@@ -68,6 +68,9 @@ root struct S3Client {
 
 fn client_close(c: S3Client&) {
     http_client::pool_close(c.pool);
+    if c.access_key.len > 0 { secure_zero(c.access_key[..]); c.access_key.clear(); }
+    if c.secret_key.len > 0 { secure_zero(c.secret_key[..]); c.secret_key.clear(); }
+    if c.session_token.len > 0 { secure_zero(c.session_token[..]); c.session_token.clear(); }
 }
 
 fn client_init(c: S3Client&, cfg: S3Config) {
@@ -971,6 +974,11 @@ fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&, etag_out: u8[>..
     out.append(resp.body[..]);
     let _ = http_client::get_header(resp.headers[..], "etag", etag_out);
     return true;
+}
+
+fn ::obj_get(c: s3::S3Client&, key: const u8[:], out: u8[>..]&) -> bool {
+    var etag_ig: u8[>..] = [];
+    return ::obj_get(c, key, out, etag_ig);
 }
 
 fn ::obj_get_range(c: s3::S3Client&, key: const u8[:], off: i64, len: i64, out: u8[>..]&) -> bool {

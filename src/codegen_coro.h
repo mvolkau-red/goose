@@ -57,9 +57,8 @@ GOOSE_IMPL string CodeGen::CoroEntry(FnSpec *sp) {
         Append(s, "        case ", (int)CORO_TAG_YIELD + (int)i, ": goto ", corolabels[i], ";\n");
     Append(s, "        case ", (int)CORO_TAG_DONE, ": ", AbortCall("GS_E_CORODONE", sp->sf->line), ";\n");
     Append(s, "        default: ", AbortCall("GS_E_COROSTATE", sp->sf->line), ";\n    }\n");
-    // A debug build marks the frame as running, which a resume from inside
-    // its own body then finds (4.10).
-    Append(s, "#if GS_DEBUG\n    ", corotag, " = ", (int)CORO_TAG_RUNNING, ";\n#endif\n");
+    // Re-entry is ruled out by the recursion check. Leave the stored state
+    // intact so a copy made during this activation can itself be resumed.
     return s;
 }
 
@@ -136,10 +135,9 @@ GOOSE_IMPL void CodeGen::GenCoroFinish(Return *r) {
     Epilogue(retv);
 }
 
-// A `for` whose body yields (ForLoop::suspends): what the loop counts with
-// is the variables the checker gave it (coroctr, coroend), which the yields
-// keep in the frame with the binders, and a sequence is found again where
-// it lies at every iteration, through the path the loop names.
+// A `for` whose body yields (ForLoop::suspends) keeps its counters in the
+// frame with the binders. Each iteration finds the sequence again through
+// the path the loop names.
 GOOSE_IMPL void CodeGen::GenCoroFor(ForLoop *fl) {
     auto d = Dst {};
     auto vdef = fl->vdef, idxdef = fl->idxdef;
@@ -159,15 +157,17 @@ GOOSE_IMPL void CodeGen::GenCoroFor(ForLoop *fl) {
         }
         auto hi = GenX(r ? r->hi : fl->iter);
         L(e, " = ", hi, ";");
-        if (!ix.empty()) {
-            FixedLocal(idxdef->type, ix);
-            L(ix, " = 0;");
-        }
+        // A writable reference can change the binder within one iteration.
+        // The loop counts independently across suspensions.
+        auto index = idxdef ? LocalName(fl->coroindex) : "";
+        if (idxdef) FixedLocal(fl->coroindex->type, index, "0");
+        auto step = cat(c, "++", idxdef ? cat(", ", index, "++") : "");
         auto vct = CT(vdef->type);
-        GenLoopBody([&]() { L(vct, " ", iv, " = (", vct, ")", c, ";"); }, fl->body, d,
-                    cat("for (; ", c, " < ", e, "; ", c, "++", ix.empty() ? "" : cat(", ", ix, "++"),
-                        ") {"),
-                    nullptr, 0, { vdef, idxdef });
+        GenLoopBody([&]() {
+            L(vct, " ", iv, " = (", vct, ")", c, ";");
+            if (idxdef) L(CT(idxdef->type), " ", ix, " = ", index, ";");
+        }, fl->body, d, cat("for (; ", c, " < ", e, "; ", step, ") {"), nullptr, 0,
+        { vdef, idxdef });
         return;
     }
     L(c, " = 0;");

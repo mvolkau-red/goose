@@ -15,7 +15,7 @@
 #import checks;
 #check #run checks::must_use();
 import std, os;
-import vals, front, interp, engine, live, audit_ops;
+import vals, front, interp, engine, live, audit_ops, pp_tla, types;
 
 // ---------------------------------------------------------------- actions
 // Successors from a continuation stack (TLC's getNextStates with pending conjuncts).
@@ -30,6 +30,43 @@ var kbase: i64 = 0;
 var act_depth: i64 = 0;
 var enabled_mode = false;
 var enabled_hit = false;
+var tc_collect_mode = false;
+var tc_buf: i64[>..] = [];
+var tc_saved: i64[>..] = [];
+var tc_vis: i64[>..] = [];
+var tc_q: i64[>..] = [];
+
+recursive fn act_writes_mask(n: i64, depth: i64 = 16) -> VMask {
+    if n < 0 || depth <= 0 { return vm_zero(); }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_EQ || k == N_IN {
+        let v = assign_target(nd.a);
+        if v >= 0 { var m = vm_zero(); vm_set(m, v); return m; }
+        return vm_zero();
+    }
+    if k == N_UNCHANGED { return read_mask(nd.a); }
+    if k == N_DEF { return if defs[nd.a].is_rec { vm_zero() } else { act_writes_mask(defs[nd.a].body, depth - 1) }; }
+    if k == N_EXISTS { return act_writes_mask(nd.a, depth - 1); }
+    if k == N_IF { return vm_or(act_writes_mask(nd.b, depth - 1), act_writes_mask(nd.c, depth - 1)); }
+    if k == N_AND || k == N_OR {
+        var m = vm_zero();
+        for i in 0..nd.n { m = vm_or(m, act_writes_mask(kid(n, i), depth - 1)); }
+        return m;
+    }
+    return vm_zero();
+}
+
+fn act_reads_primed_mask(n: i64) -> VMask {
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_EQ || k == N_IN {
+        let v = assign_target(nd.a);
+        if v >= 0 { return prime_mask(nd.b); }
+    }
+    if k == N_UNCHANGED { return vm_zero(); }
+    return prime_mask(n);
+}
 
 recursive fn enabled_hook(n: i64, env: i64) -> bool {
     let save_base = kbase;
@@ -64,6 +101,10 @@ recursive fn enabled_hook(n: i64, env: i64) -> bool {
 recursive fn cont() {
     if vio_kind != 0 { return; }
     if kst.len == kbase {
+        if tc_collect_mode {
+            for v in 0..nv { tc_buf.push(if nxt[v] >= 0 { nxt[v] } else { cur[v] }); }
+            return;
+        }
         if enabled_mode { enabled_hit = true; } else { emit(); }
         return;
     }
@@ -77,11 +118,140 @@ recursive fn act(n: i64, env: i64) {
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_AND {
+        let cn = nd.n;
+        if cn > 1 && cn <= 32 {
+            var wm: VMask[32] = [vm_zero(); 32];
+            var rm: VMask[32] = [vm_zero(); 32];
+            var need_kahn = false;
+            var all_w = vm_zero();
+            var i = cn - 1;
+            while i >= 0 {
+                let ci = kid(n, i);
+                wm[i] = act_writes_mask(ci);
+                rm[i] = act_reads_primed_mask(ci);
+                if vm_any(vm_and(rm[i], all_w)) { need_kahn = true; }
+                all_w = vm_or(all_w, wm[i]);
+                i -= 1;
+            }
+            if need_kahn {
+                // M9: Kahn topological sort on primed-var dependencies; pure unprimed guards keep strict source order!
+                var pure_g: bool[32] = [false; 32];
+                for j in 0..cn { pure_g[j] = !vm_any(wm[j]) && !vm_any(rm[j]); }
+                var used: bool[32] = [false; 32];
+                var ord: i64[32] = [0; 32];
+                for step in 0..cn {
+                    var pick: i64 = -1;
+                    for j in 0..cn {
+                        if used[j] { continue; }
+                        var blocked = false;
+                        for p in 0..cn {
+                            if used[p] || p == j { continue; }
+                            if (p < j && pure_g[p]) || vm_any(vm_and(rm[j], wm[p])) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if !blocked { pick = j; break; }
+                    }
+                    if pick < 0 {
+                        for j in 0..cn { if !used[j] { pick = j; break; } }
+                    }
+                    used[pick] = true;
+                    ord[step] = pick;
+                }
+                let mark = kst.len;
+                var oi = cn - 1;
+                while oi >= 1 { kst.push(Cont { n: kid(n, ord[oi]), env: env }); oi -= 1; }
+                act(kid(n, ord[0]), env);
+                kst.resize(mark);
+                return;
+            }
+        }
         let mark = kst.len;
         var i = nd.n - 1;
         while i >= 1 { kst.push(Cont { n: kid(n, i), env: env }); i -= 1; }
         act(kid(n, 0), env);
         kst.resize(mark);
+        return;
+    }
+    if k == N_TC {
+        // M10: `A^+` (1-or-more steps of action A from cur). `[Next]_v^+` includes stuttering `cur -> cur`; `Next^+` does not!
+        if nv <= 0 {
+            if enabled_hook(nd.a, env) { cont(); }
+            return;
+        }
+        let save_base = kbase;
+        let save_en = enabled_mode;
+        let save_hit = enabled_hit;
+        let save_tc = tc_collect_mode;
+        let save_init = initmode;
+        let save_buf = tc_buf.len;
+        let sm = tc_saved.len;
+        let vm = tc_vis.len;
+        let qm = tc_q.len;
+        for v in 0..nv { tc_saved.push(cur[v]); }
+        for v in 0..nv { tc_saved.push(nxt[v]); }
+        for v in 0..nv { tc_q.push(cur[v]); }
+        var qh = qm;
+        var tc_cnt: i64 = 0;
+        let max_tc_states: i64 = 4096;
+        while qh < tc_q.len {
+            for v in 0..nv { cur[v] = tc_q[qh + v]; nxt[v] = -1; }
+            qh += nv;
+            cur_ver += 1;
+            initmode = false;
+            kbase = kst.len;
+            enabled_mode = false;
+            enabled_hit = false;
+            tc_collect_mode = true;
+            let b0 = tc_buf.len;
+            act(nd.a, env);
+            let b1 = tc_buf.len;
+            var bi = b0;
+            while bi < b1 {
+                var seen = false;
+                var vi = vm;
+                while vi < tc_vis.len {
+                    var eq = true;
+                    for v in 0..nv { if tc_vis[vi + v] != tc_buf[bi + v] { eq = false; break; } }
+                    if eq { seen = true; break; }
+                    vi += nv;
+                }
+                if !seen {
+                    if tc_cnt >= max_tc_states {
+                        fail(nd.line, "A^+ transitive closure exceeded 4096-state cap (fail-closed)");
+                    }
+                    tc_cnt += 1;
+                    for v in 0..nv { tc_vis.push(tc_buf[bi + v]); tc_q.push(tc_buf[bi + v]); }
+                }
+                bi += nv;
+            }
+            tc_buf.resize(b0);
+        }
+        tc_buf.resize(save_buf);
+        tc_q.resize(qm);
+        for v in 0..nv { cur[v] = tc_saved[sm + v]; }
+        cur_ver += 1;
+        kbase = save_base;
+        enabled_mode = save_en;
+        enabled_hit = save_hit;
+        tc_collect_mode = save_tc;
+        initmode = save_init;
+        var vi = vm;
+        let vend = tc_vis.len;
+        while vi < vend {
+            if enabled_mode && enabled_hit { break; }
+            var compat = true;
+            for v in 0..nv { if tc_saved[sm + nv + v] >= 0 && tc_saved[sm + nv + v] != tc_vis[vi + v] { compat = false; break; } }
+            if compat {
+                for v in 0..nv { nxt[v] = tc_vis[vi + v]; }
+                cont();
+            }
+            vi += nv;
+        }
+        for v in 0..nv { nxt[v] = tc_saved[sm + nv + v]; }
+        tc_vis.resize(vm);
+        tc_saved.resize(sm);
         return;
     }
     if k == N_OR { for i in 0..nd.n { act(kid(n, i), env); } return; }
@@ -270,6 +440,7 @@ recursive fn hook_sbits_word(w: i64) -> u64 {
         var mark = false;
         if p.kind == 0 { sub = eval_bool(p.pn, p.env); mark = !eval_bool(p.qn, p.env); }
         else if p.kind == 1 { sub = !eval_bool(p.qn, p.env); mark = sub && eval_bool(p.pn, p.env); }
+        else if p.kind == 3 { sub = true; }
         else { sub = !eval_bool(p.qn, p.env); }
         let lo = (c - c0) * 2;
         if sub { b |= (1 as u64) << (lo as! u64); }
@@ -302,7 +473,9 @@ recursive fn hook_ebits() -> u64 {
             let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
             for v in 0..unv { if nxt[v] != cur[v] { v_changed = true; break; } }
         }
-        if v_changed && (eval_bool(lf.an, lf.env) != (lf.kind == 2)) {
+        if lf.kind == 4 {
+            if v_changed && !eval_bool(lf.an, lf.env) { b |= (1 as u64) << (i as! u64); }
+        } else if v_changed && (eval_bool(lf.an, lf.env) != (lf.kind == 2)) {
             b |= (1 as u64) << (i as! u64);
         }
     }
@@ -477,11 +650,23 @@ fn wire_live_tables() {
     sometimes_count = sometimes_defs.len;
     sometimes_hit = 0;
     live_kind.clear();
-    for p in lps { live_kind.push(p.kind); }
-    live_wf = 0; live_sf = 0; live_forbid = 0;
+    live_prop_bit.clear();
+    for p in lps {
+        live_kind.push(p.kind);
+        live_prop_bit.push(if p.kind == 3 { (1 as u64) << (p.pn as! u64) } else { 0 });
+    }
+    live_wf = 0; live_sf = 0; live_forbid = 0; live_act_ev = 0;
     for i in 0..lfs.len {
         let bit = (1 as u64) << (i as! u64);
-        if lfs[i].kind == 0 { live_wf |= bit; } else if lfs[i].kind == 1 { live_sf |= bit; } else { live_forbid |= bit; }
+        if lfs[i].kind == 0 { live_wf |= bit; }
+        else if lfs[i].kind == 1 { live_sf |= bit; }
+        else if lfs[i].kind == 2 { live_forbid |= bit; }
+        else { live_act_ev |= bit; }
+    }
+    live_cond_props.clear();
+    for cp in icond_props {
+        let lo, ll = live_add_label(il_labels[cp.label_off..cp.label_off + cp.label_len]);
+        live_cond_props.push(LiveCondProp { init_ap: cp.init_ap, bad_bit: (1 as u64) << (cp.bad_bit_idx as! u64), label_off: lo, label_len: ll });
     }
     ltl_nodes.clear();
     for nd in il_nodes { ltl_nodes.push(LtlNode { k: nd.k, a: nd.a, b: nd.b }); }
@@ -517,7 +702,8 @@ fn main() {
     v_false = intern(V_BOOL, 0, 0);
     v_true = intern(V_BOOL, 1, 0);
     v_empty = mk_set(tmp.len);
-    if av.len == 2 && av[1] == "--selftest" { selftest(); return; }
+    if av.len == 2 && av[1] == "--selftest" { selftest(); run_parser_selftest(); return; }
+    if av.len == 2 && av[1] == "--parser-selftest" { run_parser_selftest(); return; }
     // --ast Name: also print the resolved node tree of definition Name
     var a0: i64 = 1;
     var ast_arg: i64 = -1;
@@ -540,9 +726,20 @@ fn main() {
     var list_mutants_mode = false;
     var list_mutants_all_mode = false;
     var mutant_id: i64 = -1;
+    var mutant_batch_csv: u8[>..] = [];
+    var load_sts_path: u8[>..] = [];
+    var probe_mutant_id: i64 = -1;
+    var probe_mutant_batch_csv: u8[>..] = [];
+    var skeleton_json_mode = false;
+    var infer_types_mode = false;
+    var emit_typeok_mode = false;
+    var emit_apalache_types_mode = false;
+    var session_stdio_mode = false;
+    var partial_retain_var: u8[>..] = [];
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
         if av.len > a0 + 1 && av[a0] == "--trace" { trace_arg = a0 + 1; a0 += 2; continue; }
+        if av.len > a0 && av[a0] == "--trace-coverage" { trace_coverage_mode = true; a0 += 1; continue; }
         if av.len > a0 + 1 && av[a0] == "--trace-max-stutter" {
             let ms, ok = parse_int(av[a0 + 1]);
             if !ok || ms < 1 { print("--trace-max-stutter takes a positive integer"); exit(2); }
@@ -562,6 +759,24 @@ fn main() {
         if av.len > a0 && av[a0] == "--init-core" { init_core_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--list-mutants" { list_mutants_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--list-mutants-all" { list_mutants_all_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--skeleton-json" { skeleton_json_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--infer-types" { infer_types_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--emit-typeok" { infer_types_mode = true; emit_typeok_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--emit-apalache-types" { infer_types_mode = true; emit_apalache_types_mode = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--check-machine-closed" { live_check_mc = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--session-stdio" { session_stdio_mode = true; a0 += 1; continue; }
+        if av.len > a0 + 1 && av[a0] == "--mutant-batch" {
+            mutant_batch_csv.clear();
+            mutant_batch_csv.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--probe-mutant-batch" {
+            probe_mutant_batch_csv.clear();
+            probe_mutant_batch_csv.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
         if av.len > a0 + 1 && av[a0] == "--mutant-id" {
             let mid, ok = parse_int(av[a0 + 1]);
             if !ok || mid < 0 { print("--mutant-id takes a non-negative integer"); exit(2); }
@@ -569,19 +784,46 @@ fn main() {
             a0 += 2;
             continue;
         }
+        if av.len > a0 + 1 && av[a0] == "--save-sts" {
+            save_sts_path.clear();
+            save_sts_path.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--load-sts" {
+            load_sts_path.clear();
+            load_sts_path.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--probe-mutant" {
+            let pid_m, ok = parse_int(av[a0 + 1]);
+            if !ok || pid_m < 0 { print("--probe-mutant takes a non-negative integer"); exit(2); }
+            probe_mutant_id = pid_m;
+            a0 += 2;
+            continue;
+        }
+        if av.len > a0 + 1 && av[a0] == "--partial-retain-var" {
+            partial_retain_var.clear();
+            partial_retain_var.append(av[a0 + 1]);
+            a0 += 2;
+            continue;
+        }
         if av.len > a0 && starts_with(av[a0], "--mode=") {
             let mv = av[a0][7..];
-            if mv == "hunt" { hunt_mode = true; }
-            else if mv == "bfs" { hunt_mode = false; }
-            else { print("unknown --mode value: ", mv, " (expected bfs or hunt)"); exit(2); }
+            if mv == "hunt" { hunt_mode = true; qd_hunt_mode = false; }
+            else if mv == "qd-hunt" { hunt_mode = true; qd_hunt_mode = true; }
+            else if mv == "bfs" { hunt_mode = false; qd_hunt_mode = false; }
+            else { print("unknown --mode value: ", mv, " (expected bfs, hunt, or qd-hunt)"); exit(2); }
             a0 += 1;
             continue;
         }
         if av.len > a0 + 1 && av[a0] == "--mode" {
             let mv = av[a0 + 1];
-            if mv == "hunt" { hunt_mode = true; }
-            else if mv == "bfs" { hunt_mode = false; }
-            else { print("unknown --mode value: ", mv, " (expected bfs or hunt)"); exit(2); }
+            if mv == "hunt" { hunt_mode = true; qd_hunt_mode = false; }
+            else if mv == "qd-hunt" { hunt_mode = true; qd_hunt_mode = true; }
+            else if mv == "bfs" { hunt_mode = false; qd_hunt_mode = false; }
+            else { print("unknown --mode value: ", mv, " (expected bfs, hunt, or qd-hunt)"); exit(2); }
             a0 += 2;
             continue;
         }
@@ -749,6 +991,84 @@ fn main() {
         run_init_core_json();
         return;
     }
+    if skeleton_json_mode {
+        run_skeleton_json();
+        return;
+    }
+    if infer_types_mode {
+        infer_module_types();
+        var out_t: u8[>..] = [];
+        if emit_typeok_mode { emit_inferred_typeok(out_t); }
+        else if emit_apalache_types_mode { emit_inferred_apalache_types(out_t); }
+        else { emit_inferred_types_json("INFERRED_STATIC", out_t); }
+        print(out_t);
+        return;
+    }
+    if session_stdio_mode {
+        run_session_stdio();
+        return;
+    }
+    if mutant_batch_csv.len > 0 {
+        run_mutant_batch_inproc(mutant_batch_csv[..]);
+        return;
+    }
+    if probe_mutant_batch_csv.len > 0 {
+        por_mode = false;
+        if load_sts_path.len > 0 {
+            if !load_sts_snapshot(load_sts_path[..]) {
+                eprint("error: failed to load tla_sts1 snapshot: ", load_sts_path);
+                exit(2);
+            }
+        } else {
+            suppress_pass_verdict = true;
+            output_format = 1;
+            exact_mode = true;
+            search(0);
+            suppress_pass_verdict = false;
+        }
+        run_probe_mutant_batch_on_sts(probe_mutant_batch_csv[..]);
+        return;
+    }
+    if probe_mutant_id >= 0 {
+        por_mode = false;
+        if load_sts_path.len > 0 {
+            if !load_sts_snapshot(load_sts_path[..]) {
+                eprint("error: failed to load tla_sts1 snapshot: ", load_sts_path);
+                exit(2);
+            }
+        } else {
+            suppress_pass_verdict = true;
+            output_format = 1;
+            exact_mode = true;
+            search(0);
+            suppress_pass_verdict = false;
+        }
+        run_probe_mutant_on_sts(probe_mutant_id);
+        return;
+    }
+    if load_sts_path.len > 0 {
+        // Soundness (CP-167): fail closed when action PROPERTIES, temporal/CTL/prob liveness, or post-fault
+        // reachability are active — snapshot scan checks state invariants & @sometimes only!
+        if props.len > 0 || live_need_graph() || track_post_fault {
+            eprint("error: --load-sts cannot skip BFS when PROPERTIES, temporal/CTL/prob, or @sometimes_after_fault are active");
+            exit(2);
+        }
+        if !load_sts_snapshot(load_sts_path[..]) {
+            eprint("error: failed to load tla_sts1 snapshot: ", load_sts_path);
+            exit(2);
+        }
+        t_parse = clock();
+        t_init = t_parse;
+        scan_invariants_from_snapshot();
+        return;
+    }
+    if partial_retain_var.len > 0 {
+        por_mode = false;
+        if !synthesize_and_apply_partial_retain(partial_retain_var[..]) {
+            eprint("mutant skipped: no primed assignment found for var ", partial_retain_var);
+            exit(2);
+        }
+    }
     if mutant_id >= 0 {
         por_mode = false;
         var ms: MutantSite[>..] = [];
@@ -766,7 +1086,56 @@ fn main() {
     } else if hunt_mode {
         search_hunt();
     } else {
+        // M11: suppress PASS verdict until orphan `ENABLED(<<A>>_v)` check finishes so `--format=json` emits ONE verdict!
+        let defer_mc_pass = live_check_mc && live_fair > 0;
+        if defer_mc_pass { suppress_pass_verdict = true; }
         search(workers);
+        if defer_mc_pass {
+            suppress_pass_verdict = false;
+            let wf_sf = live_wf | live_sf;
+            var urow: u32[>..] = [];
+            for s in 0..nstates {
+                urow.clear();
+                unpack_into(s, 1, urow);
+                for v in 0..nv { cur[v] = urow[v]; nxt[v] = -1; }
+                cur_ver += 1;
+                initmode = false;
+                for fi in 0..lfs.len {
+                    let bit = (1 as u64) << (fi as! u64);
+                    if (wf_sf & bit) == 0 || (g_enab[s] & bit) != 0 { continue; }
+                    // Check `ENABLED(<<A_fi>>_v)` (NOT bare `A_fi`!) so stuttering steps don't false-positive!
+                    let b0 = tc_buf.len;
+                    let save_base = kbase; let save_tc = tc_collect_mode; let save_en = enabled_mode;
+                    kbase = kst.len; tc_collect_mode = true; enabled_mode = false;
+                    for v in 0..nv { nxt[v] = -1; }
+                    act(lfs[fi].an, lfs[fi].env);
+                    tc_collect_mode = save_tc; enabled_mode = save_en; kbase = save_base;
+                    var has_changed_step = false;
+                    var bi = b0;
+                    while nv > 0 && bi + nv <= tc_buf.len {
+                        for v in 0..nv { nxt[v] = tc_buf[bi + v]; }
+                        var vc = false;
+                        if lfs[fi].sub_u >= 0 {
+                            vc = !unchanged_holds(lfs[fi].sub_u, lfs[fi].env);
+                        } else {
+                            let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
+                            for v in 0..unv { if nxt[v] != cur[v] { vc = true; break; } }
+                        }
+                        if vc { has_changed_step = true; break; }
+                        bi += nv;
+                    }
+                    tc_buf.resize(b0);
+                    if has_changed_step {
+                        if output_format == 0 {
+                            print("Error: Fairness specification is not machine-closed (<<A_", fi, ">>_v enabled outside Next at state ", s, ").");
+                            print_state(s);
+                        }
+                        emit_verdict_and_exit(false, "tla/fairness/not_machine_closed", "Fairness action enabled outside Next (not machine-closed).", 12);
+                    }
+                }
+            }
+            if output_format != 0 { emit_verdict_and_exit(true, "tla/ok", "Model checking completed. No error has been found.", 0); }
+        }
     }
     if output_format == 0 {
         print("values interned: ", vh.len, ", nodes: ", nodes.len, ", tokens: ", toks.len, ", source bytes: ", src.len);

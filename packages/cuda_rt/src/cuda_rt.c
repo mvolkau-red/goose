@@ -86,6 +86,13 @@ typedef CUresult (CUDAAPI *pfn_cuEventSynchronize)(CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventQuery)(CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventElapsedTime)(float *, CUevent, CUevent);
 typedef CUresult (CUDAAPI *pfn_cuEventDestroy_v2)(CUevent);
+typedef void *CUlinkState;
+#define CU_JIT_INPUT_PTX 1
+typedef CUresult (CUDAAPI *pfn_cuDriverGetVersion)(int *);
+typedef CUresult (CUDAAPI *pfn_cuLinkCreate_v2)(unsigned int, int *, void **, CUlinkState *);
+typedef CUresult (CUDAAPI *pfn_cuLinkAddData_v2)(CUlinkState, int, void *, size_t, const char *, unsigned int, int *, void **);
+typedef CUresult (CUDAAPI *pfn_cuLinkComplete)(CUlinkState, void **, size_t *);
+typedef CUresult (CUDAAPI *pfn_cuLinkDestroy)(CUlinkState);
 typedef CUresult (CUDAAPI *pfn_cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, int *, void **);
 typedef CUresult (CUDAAPI *pfn_cuModuleUnload)(CUmodule);
 typedef CUresult (CUDAAPI *pfn_cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
@@ -135,6 +142,11 @@ static struct {
     pfn_cuModuleUnload cuModuleUnload;
     pfn_cuModuleGetFunction cuModuleGetFunction;
     pfn_cuLaunchKernel cuLaunchKernel;
+    pfn_cuDriverGetVersion cuDriverGetVersion;
+    pfn_cuLinkCreate_v2 cuLinkCreate_v2;
+    pfn_cuLinkAddData_v2 cuLinkAddData_v2;
+    pfn_cuLinkComplete cuLinkComplete;
+    pfn_cuLinkDestroy cuLinkDestroy;
 } g_cu;
 
 static char g_last_err[2048];
@@ -184,6 +196,7 @@ typedef struct {
 typedef struct {
     void *ptr;
     CUcontext ctx;
+    size_t cap;
 } DirectStageEntry;
 
 typedef struct {
@@ -260,12 +273,13 @@ static int ctx_unregister_locked(CUcontext ctx) {
     return 1;
 }
 
-static void direct_stage_record_locked(void *ptr, CUcontext ctx) {
+static void direct_stage_record_locked(void *ptr, CUcontext ctx, size_t cap) {
     if (!ptr || !ctx) return;
     for (int i = 0; i < DIRECT_STAGE_MAX; i++) {
         if (!g_direct_stage[i].ptr) {
             g_direct_stage[i].ptr = ptr;
             g_direct_stage[i].ctx = ctx;
+            g_direct_stage[i].cap = cap;
             return;
         }
     }
@@ -277,10 +291,33 @@ static CUcontext direct_stage_take_locked(void *ptr) {
             CUcontext c = g_direct_stage[i].ctx;
             g_direct_stage[i].ptr = NULL;
             g_direct_stage[i].ctx = NULL;
+            g_direct_stage[i].cap = 0;
             return c;
         }
     }
     return NULL;
+}
+
+static int stage_lookup_cap(void *ptr, size_t *cap_out) {
+    if (!ptr || !cap_out) return 0;
+    cu_lock();
+    for (int i = 0; i < STAGE_POOL_MAX_SLOTS; i++) {
+        if (g_stage_pool[i].ptr == ptr) {
+            int ok = g_stage_pool[i].in_use != 0;
+            if (ok) *cap_out = g_stage_pool[i].cap;
+            cu_unlock();
+            return ok;
+        }
+    }
+    for (int i = 0; i < DIRECT_STAGE_MAX; i++) {
+        if (g_direct_stage[i].ptr == ptr) {
+            *cap_out = g_direct_stage[i].cap;
+            cu_unlock();
+            return 1;
+        }
+    }
+    cu_unlock();
+    return 0;
 }
 
 static int evict_one_idle_locked(CUcontext cur_ctx, void **evicted, CUcontext *evicted_ctx, int *nev) {
@@ -344,7 +381,7 @@ static void *stage_acquire(size_t nbytes) {
         }
         if (cur_ctx) {
             cu_lock();
-            direct_stage_record_locked(direct, cur_ctx);
+            direct_stage_record_locked(direct, cur_ctx, nbytes);
             cu_unlock();
         }
         return direct;
@@ -414,7 +451,7 @@ static void *stage_acquire(size_t nbytes) {
             }
         }
     }
-    if (!stored) direct_stage_record_locked(fresh, cur_ctx);
+    if (!stored) direct_stage_record_locked(fresh, cur_ctx, want);
     cu_unlock();
     return fresh;
 }
@@ -573,6 +610,12 @@ static int ensure_cuda_loaded(void) {
     g_cu.cuDeviceCanAccessPeer = (pfn_cuDeviceCanAccessPeer)cu_sym(lib, "cuDeviceCanAccessPeer");
     g_cu.cuCtxEnablePeerAccess = (pfn_cuCtxEnablePeerAccess)cu_sym(lib, "cuCtxEnablePeerAccess");
     g_cu.cuMemcpyPeerAsync = (pfn_cuMemcpyPeerAsync)cu_sym(lib, "cuMemcpyPeerAsync");
+    /* Stage 50B: Optional driver version & PTX->CUBIN linker for tla_cubin1 L2 CAS. */
+    g_cu.cuDriverGetVersion = (pfn_cuDriverGetVersion)cu_sym(lib, "cuDriverGetVersion");
+    g_cu.cuLinkCreate_v2 = (pfn_cuLinkCreate_v2)cu_sym(lib, "cuLinkCreate_v2");
+    g_cu.cuLinkAddData_v2 = (pfn_cuLinkAddData_v2)cu_sym(lib, "cuLinkAddData_v2");
+    g_cu.cuLinkComplete = (pfn_cuLinkComplete)cu_sym(lib, "cuLinkComplete");
+    g_cu.cuLinkDestroy = (pfn_cuLinkDestroy)cu_sym(lib, "cuLinkDestroy");
 
     CUresult rc = g_cu.cuInit(0);
     if (rc != CU_SUCCESS_CODE) {
@@ -1022,6 +1065,53 @@ void goose_cuda_staging_free(uint64_t stage_h) {
     stage_release((void *)(uintptr_t)stage_h);
 }
 
+/* CP-174 (GI-04): Bounds- and liveness-checked read/write/H2D on pinned staging handle (0 intermediate copies). */
+static int32_t staging_read_raw(uint64_t stage_h, int64_t off, void *dst, int64_t nbytes) {
+    if (!ensure_cuda_loaded() || !stage_h || off < 0 || nbytes < 0 || (nbytes > 0 && !dst)) return -1;
+    size_t cap = 0;
+    void *ptr = (void *)(uintptr_t)stage_h;
+    if (!stage_lookup_cap(ptr, &cap)) return -1;
+    if ((uint64_t)off > (uint64_t)cap || (uint64_t)nbytes > (uint64_t)cap - (uint64_t)off) return -1;
+    if (nbytes > 0) memcpy(dst, (const uint8_t *)ptr + (size_t)off, (size_t)nbytes);
+    return 0;
+}
+
+int32_t goose_cuda_staging_read_bytes(uint64_t stage_h, int64_t off, cuda_mut_u8s dst) {
+    return staging_read_raw(stage_h, off, dst.data, dst.len);
+}
+
+int32_t goose_cuda_staging_read_u32(uint64_t stage_h, cuda_mut_u32s dst) {
+    if (dst.len < 0 || (uint64_t)dst.len > (uint64_t)(INT64_MAX / (int64_t)sizeof(uint32_t))) return -1;
+    return staging_read_raw(stage_h, 0, dst.data, dst.len * (int64_t)sizeof(uint32_t));
+}
+
+int32_t goose_cuda_staging_read_f32(uint64_t stage_h, cuda_mut_f32s dst) {
+    if (dst.len < 0 || (uint64_t)dst.len > (uint64_t)(INT64_MAX / (int64_t)sizeof(float))) return -1;
+    return staging_read_raw(stage_h, 0, dst.data, dst.len * (int64_t)sizeof(float));
+}
+
+int32_t goose_cuda_staging_write_bytes(uint64_t stage_h, int64_t off, cuda_bytes src) {
+    if (!ensure_cuda_loaded() || !stage_h || off < 0 || src.len < 0 || (src.len > 0 && !src.data)) return -1;
+    size_t cap = 0;
+    void *ptr = (void *)(uintptr_t)stage_h;
+    if (!stage_lookup_cap(ptr, &cap)) return -1;
+    if ((uint64_t)off > (uint64_t)cap || (uint64_t)src.len > (uint64_t)cap - (uint64_t)off) return -1;
+    if (src.len > 0) memcpy((uint8_t *)ptr + (size_t)off, src.data, (size_t)src.len);
+    return 0;
+}
+
+int32_t goose_cuda_staging_htod_async(uint64_t dptr, uint64_t stage_h, int64_t nbytes, uint64_t stream_h) {
+    if (!ensure_cuda_loaded() || !dptr || !stage_h || nbytes <= 0 ||
+        (uint64_t)nbytes > (uint64_t)SIZE_MAX) return -1;
+    size_t cap = 0;
+    void *ptr = (void *)(uintptr_t)stage_h;
+    if (!stage_lookup_cap(ptr, &cap) || (uint64_t)nbytes > (uint64_t)cap) return -1;
+    CUresult rc = g_cu.cuMemcpyHtoDAsync_v2((CUdeviceptr)dptr, (const void *)ptr,
+                                            (size_t)nbytes, (CUstream)(uintptr_t)stream_h);
+    if (rc != CU_SUCCESS_CODE) set_errf("cuMemcpyHtoDAsync_v2(staged) failed (rc=%d)", rc);
+    return (int32_t)rc;
+}
+
 /* Writes ULEB128(nbytes) + staged bytes into `out` (compatible with `from_bytes<T[>..]>`), then releases staging. */
 void goose_cuda_staging_finish_image(uint64_t stage_h, int64_t nbytes, gs_rref out) {
     if (!ensure_cuda_loaded()) return;
@@ -1105,6 +1195,76 @@ uint64_t goose_cuda_module_load_ptx(cuda_bytes ptx) {
     if (rc != CU_SUCCESS_CODE || !mod) {
         errlog[sizeof(errlog) - 1] = '\0';
         set_errf("cuModuleLoadDataEx failed (rc=%d): %s", rc, errlog);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)mod;
+}
+
+int32_t goose_cuda_driver_version(void) {
+    if (!ensure_cuda_loaded() || !g_cu.cuDriverGetVersion) return 0;
+    int ver = 0;
+    if (g_cu.cuDriverGetVersion(&ver) != CU_SUCCESS_CODE) return 0;
+    return (int32_t)ver;
+}
+
+int64_t goose_cuda_ptx_to_cubin(cuda_bytes ptx, gs_rref out) {
+    if (!ensure_cuda_loaded() || ptx.len <= 0 || ptx.len >= INT64_MAX || !ptx.data) return -1;
+    if (!g_cu.cuLinkCreate_v2 || !g_cu.cuLinkAddData_v2 || !g_cu.cuLinkComplete || !g_cu.cuLinkDestroy) return -1;
+    char *zptx = (char *)malloc((size_t)ptx.len + 1);
+    if (!zptx) return -1;
+    memcpy(zptx, ptx.data, (size_t)ptx.len);
+    zptx[ptx.len] = '\0';
+    char errlog[1536];
+    memset(errlog, 0, sizeof(errlog));
+    int opts[2] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
+    void *vals[2] = { (void *)errlog, (void *)(uintptr_t)(sizeof(errlog) - 1) };
+    CUlinkState ls = NULL;
+    CUresult rc = g_cu.cuLinkCreate_v2(2, opts, vals, &ls);
+    if (rc != CU_SUCCESS_CODE || !ls) {
+        if (ls) g_cu.cuLinkDestroy(ls);
+        free(zptx);
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuLinkCreate_v2 failed (rc=%d): %s", rc, errlog);
+        return -1;
+    }
+    rc = g_cu.cuLinkAddData_v2(ls, CU_JIT_INPUT_PTX, (void *)zptx, (size_t)ptx.len + 1, "gfork.ptx", 0, NULL, NULL);
+    free(zptx);
+    if (rc != CU_SUCCESS_CODE) {
+        g_cu.cuLinkDestroy(ls);
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuLinkAddData_v2 failed (rc=%d): %s", rc, errlog);
+        return -1;
+    }
+    void *cubin = NULL;
+    size_t csz = 0;
+    rc = g_cu.cuLinkComplete(ls, &cubin, &csz);
+    if (rc != CU_SUCCESS_CODE || !cubin || csz == 0 || csz > (size_t)INT64_MAX) {
+        g_cu.cuLinkDestroy(ls);
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuLinkComplete failed (rc=%d): %s", rc, errlog);
+        return -1;
+    }
+    gs_bld_append(out, cubin, (int64_t)csz);
+    g_cu.cuLinkDestroy(ls);
+    return (int64_t)csz;
+}
+
+uint64_t goose_cuda_module_load_cubin(cuda_bytes cubin) {
+    if (!ensure_cuda_loaded() || cubin.len < 64 || !cubin.data) return 0;
+    /* Validate ELF magic before calling cuModuleLoadDataEx (which takes no length and falls back to NUL-terminated PTX). */
+    if (memcmp(cubin.data, "\x7f""ELF", 4) != 0) {
+        set_errf("goose_cuda_module_load_cubin: invalid CUBIN ELF header (len=%lld)", (long long)cubin.len);
+        return 0;
+    }
+    char errlog[1536];
+    memset(errlog, 0, sizeof(errlog));
+    int opts[2] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
+    void *vals[2] = { (void *)errlog, (void *)(uintptr_t)(sizeof(errlog) - 1) };
+    CUmodule mod = NULL;
+    CUresult rc = g_cu.cuModuleLoadDataEx(&mod, cubin.data, 2, opts, vals);
+    if (rc != CU_SUCCESS_CODE || !mod) {
+        errlog[sizeof(errlog) - 1] = '\0';
+        set_errf("cuModuleLoadDataEx(cubin) failed (rc=%d): %s", rc, errlog);
         return 0;
     }
     return (uint64_t)(uintptr_t)mod;

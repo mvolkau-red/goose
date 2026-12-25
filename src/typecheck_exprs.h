@@ -10,7 +10,7 @@ namespace goose {
 // ------------------------------------------------------------------
 // Lvalue paths: names, fields, elements, optionally through references.
 
-GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
+GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n, const Assign *assign) {
     DestScope ds(*this, Dest {});
     NodeScope ns(*this, n);
     // The value the path denotes, recorded as its Check would (Ident::Check,
@@ -34,10 +34,17 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         // constructed only by its own initializer (§11.1): before that has
         // run, no path may start at it, whether it reads or writes.
         if (vd->isglobal) RequireAssigned(vd, n);
+        if (!assign || assign->op != T_ASSIGN) RequireComplete(vd->type, n->line);
         if (deferbodies) NoteDeferMention(vd);
         id->vdef = vd;
         id->linearmove = false;
-        if (vd->linear && vd->assigned && linearassigning != n) UseLinear(vd, n);
+        // Only a whole assignment may give a consumed variable a new value.
+        // A compound update and a write through a reference read its old one.
+        if (vd->linear && vd->assigned) {
+            auto whole = assign && (assign->op == T_DOTASSIGN ||
+                                    (assign->op == T_ASSIGN && vd->type->kind != TY_REF));
+            if (!whole) UseLinear(vd, n);
+        }
         LVal lv;
         lv.type = vd->narrowed ? vd->narrowed : vd->type;
         lv.var = vd;
@@ -46,11 +53,14 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         // Contents are writable unless the type says const or the binding
         // is a copy (§9.5). Whether the variable itself is assigned is up
         // to its binding alone (`let`, a copy: WholeWritable, §4.4).
-        lv.writable = !vd->copybind && !(vd->type && vd->type->cq);
+        lv.writable = !vd->copybind && !vd->parindex && !(vd->type && vd->type->cq);
         lv.letbound = !vd->isvar;
         lv.letname = vd->name;
         lv.copyof = vd->copybind ? vd : nullptr;
         lv.reusable = vd->reusable;
+        lv.basevar = vd;
+        NoteOuterRead(vd);
+        ParCaptureLV(vd, lv, n);
         n->exprtype = vd->type;
         if (IsRefOrSlice(lv.type)) {
             Val v;
@@ -67,6 +77,7 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         auto lv = LValueBase(d->obj);
         auto base = lv.type;
         DerefLValue(lv, d->obj);
+        ReapplyParCapture(lv, base->kind == TY_REF);
         CheckAccessorOwner(d, d->accessorowner, lv.type);
         if (IsColsArr(lv.type)) {
             // A column: the slice of its run, viewing the array, which no
@@ -88,7 +99,9 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
                 return lv;
             }
         }
+        auto rootfield = lv.type->kind == TY_STRUCT && GetStructInst(lv.type)->st->isroot;
         ResolveMemberLValue(lv, d);
+        if (rootfield) ParUseRoots(lv);
         if (lv.intemp) NoRelRefTempRead(d->obj, base, lv.type);
         n->exprtype = lv.type;
         RecordVal(n, ContainerRead(lv));
@@ -96,15 +109,17 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
     }
     if (auto ix = Is<Index>(n)) {
         auto lv = LValueBase(ix->obj);
+        auto crossed = lv.type->kind == TY_REF;
         DerefLValue(lv, ix->obj);
+        crossed = crossed || lv.type->kind == TY_SLICE;
         SliceProvenance(lv, ix->obj);
+        ReapplyParCapture(lv, crossed);
         TypeExpr *elem;
         if (lv.type->kind == TY_SLICE) {
             elem = lv.type->sub;
         } else {
             if (lv.type->kind != TY_ARRAY)
                 Error(n, cat("cannot index a value of type ", TypeStr(lv.type)));
-            RequireComplete(lv.type, n->line);
             elem = lv.type->arr->sub;
         }
         if (ClassOf(elem) != SC_FIXED)
@@ -113,7 +128,49 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
                          "random access, keep your own array of references to them (§3.3)"));
         if (lv.intemp) NoRelRefTempRead(ix->obj, lv.type, elem);
         CheckIntAny(ix->idx);
-        if (lv.type->cq) lv.writable = false;   // An element of a const value.
+        if (lv.type->cq) lv.writable = lv.parwritable = false;   // An element of a const value.
+        // Inside a par for body, the element at the iteration's index of a
+        // captured array is the iteration's own, writable as the array is
+        // outside the body (§11.3); the path on from it is ordinary until it
+        // crosses a reference or slice stored there (ReadBackLVal).
+        // At the index of a loop around the innermost, the element is an
+        // iteration of that loop's own: to the loops inside it, storage
+        // they capture still, a part of which a later step of the path may
+        // hand to an iteration of theirs.
+        size_t k = 0;
+        if (auto owner = lv.parcapt ? ParIndexOwner(lv.parcapt, ix->idx, k) : nullptr) {
+            auto o = ParOwned(*owner, lv.parcapt, ix->obj, lv,
+                              lv.type->kind == TY_SLICE || lv.throughload, ix);
+            o->outer = lv.parouter;
+            // The mention that is owned is the path's variable; below the
+            // element of an outer loop's iteration it lies under that step.
+            auto base = ix->obj;
+            while (lv.parouter && !lv.parplain) {
+                if (auto d = Is<Dot>(base)) base = d->obj;
+                else if (auto bi = Is<Index>(base)) base = bi->obj;
+                else break;
+            }
+            ParOwnedUseIn(*owner, lv.parcapt, base);
+            if (owner == CurParBody()) {
+                lv.writable = lv.parwritable && !lv.type->cq;
+                lv.parcapt = nullptr;
+            } else if (k < 32) {
+                lv.parouter |= 1u << k;
+            }
+        } else if (lv.parcapt) {
+            // At the index of a marked loop around the innermost, of an array
+            // that loop's body declares: one element for every iteration of
+            // the loops inside, as its own element at that index is.
+            auto outer = false;
+            auto frame = RealFrameIndex();
+            for (auto j = parbodies.size(); j-- > 0 && parbodies[j].frame == frame && !outer;)
+                if (IsParIndexOf(parbodies[j], ix->idx)) {
+                    outer = true;
+                    if (j < 32) lv.parouter |= 1u << j;
+                }
+            if (!outer) lv.parplain = true;
+        }
+        lv.paruse = nullptr;
         lv.letbound = false;
         lv.type = elem;
         lv.var = nullptr;
@@ -202,7 +259,7 @@ GOOSE_IMPL void TypeCheck::DerefLValue(LVal &lv, Node *at) {
         // as its slot says rather than the path to the slot (§9.5). A
         // relative one loads as an ordinary reference into the same pool,
         // so it keeps the container's root.
-        ReadBackLVal(lv);
+        ReadBackLVal(lv, at);
     }
     lv.type = lv.type->ref->sub;
     lv.reached = LoadType(lv.type);
@@ -256,8 +313,13 @@ GOOSE_IMPL void TypeCheck::RequireIndexArray(TypeExpr *t, Node *at, string_view 
 GOOSE_IMPL void TypeCheck::SliceProvenance(LVal &lv, Node *at) {
     if (lv.type->kind != TY_SLICE) return;
     if (!lv.var) {
-        if (lv.fromstorage) ReadBackLVal(lv);
-        else if (lv.throughref) lv.SetProv(SlotView(lv, lv.type));
+        if (lv.fromstorage) {
+            ReadBackLVal(lv, at);
+        } else if (lv.throughref) {
+            Roots slot = lv;
+            lv.SetProv(SlotView(lv, lv.type));
+            ParSlotLoaded(slot, lv, at);
+        }
         lv.reached = lv.type->sub;
         return;
     }
@@ -271,7 +333,7 @@ GOOSE_IMPL void TypeCheck::SliceProvenance(LVal &lv, Node *at) {
 // of it is a read-back, so its root is re-derived (§9.5). Out of a field or
 // an element it is as writable as the slot says (SlotLoadWritable); a slice
 // loaded through a reference is no more writable than the reference.
-GOOSE_IMPL void TypeCheck::ReadBackLVal(LVal &lv) {
+GOOSE_IMPL void TypeCheck::ReadBackLVal(LVal &lv, Node *at) {
     if (!IsRefOrSlice(lv.type)) return;
     // A byte view can point at any typed storage. Its owner cannot be
     // recovered by enumerating u8 containers. Global slots may have been
@@ -297,6 +359,8 @@ GOOSE_IMPL void TypeCheck::ReadBackLVal(LVal &lv) {
     lv.intemp = false;
     lv.writable = lv.isslot ? SlotLoadWritable(lv.type, lv.writable)
                             : lv.writable && !lv.type->cq;
+    lv.throughload = true;
+    NoteLoaded(lv, at);
 }
 
 // How writable a reference or slice loaded out of a field or an element of
@@ -312,13 +376,13 @@ GOOSE_IMPL bool TypeCheck::SlotLoadWritable(TypeExpr *t, bool path) {
 
 // The value a field or element location yields: the load, which for a
 // reference or slice is a read-back (ReadBackLVal).
-GOOSE_IMPL Val TypeCheck::ContainerRead(LVal lv) {
+GOOSE_IMPL Val TypeCheck::ContainerRead(LVal lv, Node *at) {
     Val v;
     if (lv.type->kind == TY_SLICE) {
         v.slot = lv;
         v.hasslot = true;
     }
-    ReadBackLVal(lv);
+    ReadBackLVal(lv, at);
     v.type = LoadType(lv.type);
     v.SetProv(lv);
     if (!IsRefOrSlice(v.type) && HoldsPlainRef(v.type)) {
@@ -490,8 +554,8 @@ GOOSE_IMPL void TypeCheck::ResolveMemberLValue(LVal &lv, Dot *d) {
             auto &f = fields[i];
             if (f.ispad || f.name != d->name) continue;
             d->fieldidx = i;
-            if (lv.type->cq) lv.writable = false;   // A field of a const value.
-            if ((f.sealed || (st && st->issealed)) && st && !MayWriteFields(st, d)) lv.writable = false;
+            if (lv.type->cq) lv.writable = lv.parwritable = false;   // A field of a const value.
+            if ((f.sealed || (st && st->issealed)) && st && !MayWriteFields(st, d)) lv.writable = lv.parwritable = false;
             lv.letbound = f.isconst;
             lv.letname = f.name;
             lv.type = ftypes[i];
@@ -526,7 +590,7 @@ GOOSE_IMPL void TypeCheck::ResolveMemberLValue(LVal &lv, Dot *d) {
     // A member of an exemplar's opaque value (CheckExemplars) is one more,
     // of a type that all of them share: what it is, only a call could say.
     if (IsOpaque(t)) {
-        if (t->cq) lv.writable = false;
+        if (t->cq) lv.writable = lv.parwritable = false;
         lv.letbound = lv.fotail = lv.isvarint = false;
         lv.type = OpaqueMember();
         lv.var = nullptr;
@@ -559,8 +623,11 @@ GOOSE_IMPL Val TypeCheck::DecayRef(const Val &v) {
     // read out of (RootAlt::slotread, classread). A holder holds what was
     // stored where the reference points, as one read out of a container
     // does (ContainerRead).
+    auto slotloaded = false;
     if (r.type->kind == TY_SLICE) {
         auto sv = SlotView(v, r.type);
+        ParSlotLoaded(v, sv, nullptr);
+        slotloaded = sv.parloaded;
         r.TakeAlts(sv);
         r.writable = sv.writable;
         r.byteview = sv.byteview;
@@ -580,6 +647,21 @@ GOOSE_IMPL Val TypeCheck::DecayRef(const Val &v) {
         }
     }
     r.isvarint = IsVarintT(v.type->ref->sub);
+    r.basevar = v.basevar;
+    r.throughload = v.throughload;
+    // The pointee of a captured reference is the parent's storage (§11.3),
+    // as that of a reference loaded out of the parent's storage is.
+    if (v.parcapt) {
+        r.parcapt = v.parcapt;
+        r.parwritable = r.writable;
+        r.writable = false;
+        if (r.hasslot) r.slot.writable = false;
+    }
+    if (v.parloaded || slotloaded) {
+        r.parloaded = true;
+        r.writable = false;
+        if (r.hasslot) r.slot.writable = false;
+    }
     return r;
 }
 
@@ -1224,6 +1306,12 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
             }
             if (dt->arr->akind == A_FIXED) return false;
             if (!TypeEq(selem, dt->arr->sub)) return false;
+            if (t->kind == TY_SLICE && HoldsLinear(selem)) {
+                fitfail = cat("constructing ", TypeStr(dt), " from a slice copies elements, "
+                              "and a ", TypeStr(selem), " holds a linear value: keep the slice "
+                              "to borrow the elements, or move each one with pop and push");
+                return false;
+            }
             v.type = dt;
             return true;
         }
@@ -1408,6 +1496,8 @@ GOOSE_IMPL Val TypeCheck::CheckRefOf(Unary *x) {
         v.writable = v.writable && RefProvOf(lv.var).writable;
     if (!v.writable) v.type = ast.ConstOf(v.type);   // `&x` of a const value is a `const T&` (§9.5).
     if (lv.var) lv.var->addrtaken = true;
+    v.basevar = lv.basevar;
+    if (v.writable && x->writes) NoteWrite(v, lv.basevar);
     if (lv.var && v.writable && x->writes) NoteWritableRef(lv.var, x);
     if (auto sv = SliceVarOf(lv.var)) sv->slotref = true;
     return v;
@@ -2107,7 +2197,12 @@ GOOSE_IMPL Val TypeCheck::NumericUnary(Unary *u, const Val &cv, bool trial) {
                     r.ck = CK_INT;
                     r.ival = v.uns ? INT64_MIN : -v.ival;
                     r.constfrom = v.constfrom;
-                    if (!trial) u->child->exprtype = r.type;
+                    if (!trial) {
+                        // Keep 2^63 distinct from a signed i64.min, whose
+                        // negation must still check for overflow.
+                        if (v.uns) RelyOnNamed(v, u);
+                        u->child->exprtype = v.uns ? ast.inttypes[IS_U64] : r.type;
+                    }
                     return r;
                 }
                 if (IsUnsigned(t->intstorage))
@@ -2916,6 +3011,7 @@ GOOSE_IMPL bool TypeCheck::ConstExtent(Ident *id, bool cap, int64_t &extent,
 // leaf is of an index or bound type: arithmetic on one computes a plain
 // integer (§3.11), which the result's leaf of that type could not hold.
 GOOSE_IMPL bool TypeCheck::ElementwiseOK(TypeExpr *t) {
+    if (t->kind == TY_STRUCT && t->struc->st->isroot) return false;
     int isint = -1;
     function<bool(TypeExpr *)> rec = [&](TypeExpr *t2) -> bool {
         switch (t2->kind) {
@@ -3309,7 +3405,7 @@ GOOSE_IMPL void TypeCheck::CheckStmts(Block *b) {
 // as the lookup. Collect these once per walk: scanning the open blocks for
 // declarations on every identifier made even a function without nested
 // declarations take quadratic time.
-inline vector<SFunction *> TypeCheck::MentionSearchFunctions() {
+GOOSE_IMPL vector<SFunction *> TypeCheck::MentionSearchFunctions() {
     vector<SFunction *> functions;
     for (auto &[si, sf] : localfns) functions.push_back(sf);
     for (auto &bp : blockpos)
@@ -3525,7 +3621,8 @@ GOOSE_IMPL bool TypeCheck::UsedAfter(VarDef *v) {
         // A `for` binding is rebound by the loop itself at every iteration,
         // from what it counts with in a coroutine's body.
         if (auto fl = Is<ForLoop>(scopes[i].node);
-            fl && (fl->vdef == v || fl->idxdef == v || fl->coroctr == v || fl->coroend == v))
+            fl && (fl->vdef == v || fl->idxdef == v || fl->coroctr == v || fl->coroend == v ||
+                   fl->coroindex == v))
             return true;
         if (Depth(v) <= i && scopes[i].node && mentions(scopes[i].node, FrameOfScope(i)))
             return true;

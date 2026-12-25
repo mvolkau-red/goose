@@ -1,12 +1,6 @@
-// error: a return cannot leave a par for: end the iteration with `continue`
-fn clear(xs: i64[>..]&) {
-    par for i in xs.len {
-        if xs[i] == 3 { return; }
-        xs[i] = 0;
-    }
+// error: return cannot leave the body of a par for
+fn first_negative(xs: const i64[:]) -> i64 {
+    par for &x, i in xs { if x < 0 { return i; } }
+    return -1;
 }
-fn main() {
-    var xs: i64[>..] = [1, 2, 3, 4];
-    clear(xs);
-    print(xs[0]);
-}
+fn main() { print(first_negative([1, -2, 3])); }

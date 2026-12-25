@@ -24,6 +24,7 @@ import merkle_log;
 import secret;
 import tls_crypto;
 import string_dictionary;
+import riblt;
 
 namespace s3_dr;
 
@@ -410,16 +411,35 @@ fn decode_manifest(raw: const u8[:], out: DrManifest&) -> bool {
 // ---- Idempotent Chunk Upload (Handles `412` and `AmbiguousPut` Cleanly!) ----
 
 fn upload_chunk_idempotent<C>(store: C&, key: const u8[:], data: const u8[:]) -> bool {
-    if ::obj_has(store, key) { return true; }
+    let want_dig = blake3::hash(data);
+    var cur: u8[>..] = [];
     var etag: u8[>..] = [];
+    if ::obj_has(store, key) {
+        if !::obj_get(store, key, cur, etag) { return false; }
+        let got_dig = blake3::hash(cur[..]);
+        return cur.len == data.len && blake3::digest_eq(got_dig, want_dig);
+    }
     for _ in 0..3 {
         let rc = ::obj_put_if_absent(store, key, data, etag);
-        if rc == storage_sim::OBJ_OK || rc == storage_sim::OBJ_412 {
+        if rc == storage_sim::OBJ_OK {
             if ::obj_has(store, key) { return true; }
             continue;
         }
-        // AmbiguousPut: verify whether the object actually landed durably before retrying!
-        if ::obj_has(store, key) { return true; }
+        if rc == storage_sim::OBJ_412 {
+            // Fail closed on split-brain key collision: existing object MUST match our exact BLAKE3 digest!
+            cur.clear(); etag.clear();
+            if ::obj_get(store, key, cur, etag) {
+                let got_dig = blake3::hash(cur[..]);
+                return cur.len == data.len && blake3::digest_eq(got_dig, want_dig);
+            }
+            continue;
+        }
+        // AmbiguousPut: verify whether our exact digest landed durably before retrying!
+        cur.clear(); etag.clear();
+        if ::obj_get(store, key, cur, etag) {
+            let got_dig = blake3::hash(cur[..]);
+            return cur.len == data.len && blake3::digest_eq(got_dig, want_dig);
+        }
     }
     return false;
 }
@@ -522,7 +542,9 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
             c_bhi |= bhi;
             c_khs.push(gfork_core::key_hash64(rec.table_id, rk));
         }
-        let _ = bits::bf8_append_slab(c_khs[..], man_out.chunk_fuses, man_out.chunk_fuse_fp);
+        if !bits::bf8_append_slab(c_khs[..], man_out.chunk_fuses, man_out.chunk_fuse_fp) {
+            man_out.chunk_fuses.push(bits::BinaryFuseDesc {});
+        }
 
         // Use immutable `desc.seg_id` in AAD instead of positional `idx` so merging/compacting never breaks decryption!
         var base_dig = desc.digest;
@@ -627,16 +649,19 @@ fn build_wal_batch_aad(cfg: const AeadCfg&, branch: const u8[:],
     }
 }
 
-fn derive_wal_batch_subkey(cfg: const AeadCfg&, aad64: const u8[64]&) -> u8[32] {
-    var mat: u8[96] = [0; 96];
+fn derive_wal_batch_subkey(cfg: const AeadCfg&, aad64: const u8[64]&, plain_digest: const u8[32]&) -> u8[32] {
+    var mat: u8[128] = [0; 128];
     for i in 0..32 { mat[i] = cfg.key32[i]; }
     for i in 0..64 { mat[32 + i] = aad64[i]; }
-    let subkey = blake3::derive_key("gfork.s3dr.wal.v2", mat[..]);
+    for i in 0..32 { mat[96 + i] = plain_digest[i]; }
+    let subkey = blake3::derive_key("gfork.s3dr.wal.v3", mat[..]);
     secure_zero(mat[..]);
     return subkey;
 }
 
 // Fast WAL micro-batch uploader for `Durability.S3BatchSync` (idempotent object key + advances `core.s3_acked_lsn`).
+// Binds `plain_digest = BLAKE3(raw_frames)` into subkey derivation + 32 B prefix so divergent payloads
+// at the same `(branch, first_lsn, last_lsn)` NEVER reuse an AES-GCM `(subkey, nonce)` pair!
 fn upload_wal_microbatch<C>(core: gfork_core::GforkCore&, store: C&, aead: const AeadCfg&,
                             branch: const u8[:], raw_frames: const u8[:],
                             first_lsn: u64, last_lsn: u64) -> bool {
@@ -645,13 +670,17 @@ fn upload_wal_microbatch<C>(core: gfork_core::GforkCore&, store: C&, aead: const
     format(wkey, "wal/", branch, "/", first_lsn, "_", last_lsn, ".wal");
     var payload: u8[>..] = [];
     if aead.enabled {
+        let plain_dig = blake3::hash(raw_frames);
         var aad64: u8[64] = [0; 64];
         build_wal_batch_aad(aead, branch, first_lsn, last_lsn, aad64);
-        var subkey = derive_wal_batch_subkey(aead, aad64);
+        var subkey = derive_wal_batch_subkey(aead, aad64, plain_dig);
         let nonce: u8[12] = [0; 12];
-        let ok_s = tls_crypto::aead_seal(subkey[..], nonce[..], aad64[..], raw_frames, payload);
+        var ct: u8[>..] = [];
+        let ok_s = tls_crypto::aead_seal(subkey[..], nonce[..], aad64[..], raw_frames, ct);
         secure_zero(subkey[..]);
         if !ok_s { return false; }
+        payload.append(plain_dig[..]);
+        payload.append(ct[..]);
     } else {
         payload.append(raw_frames);
     }
@@ -660,7 +689,7 @@ fn upload_wal_microbatch<C>(core: gfork_core::GforkCore&, store: C&, aead: const
     return true;
 }
 
-// Symmetric WAL micro-batch downloader/verifier (decrypts & authenticates branch-bound AEAD AAD when `aead.enabled`).
+// Symmetric WAL micro-batch downloader/verifier (decrypts & authenticates branch-bound AEAD AAD + plaintext digest).
 fn download_wal_microbatch<C>(store: C&, aead: const AeadCfg&, branch: const u8[:],
                               first_lsn: u64, last_lsn: u64, out_frames: u8[>..]&) -> bool {
     out_frames.clear();
@@ -671,14 +700,22 @@ fn download_wal_microbatch<C>(store: C&, aead: const AeadCfg&, branch: const u8[
     var et: u8[>..] = [];
     if !::obj_get(store, wkey[..], raw, et) { return false; }
     if aead.enabled {
-        if raw.len < 16 { return false; }
+        if raw.len < 48 { return false; }
+        var plain_dig: u8[32] = [0; 32];
+        for i in 0..32 { plain_dig[i] = raw[i]; }
         var aad64: u8[64] = [0; 64];
         build_wal_batch_aad(aead, branch, first_lsn, last_lsn, aad64);
-        var subkey = derive_wal_batch_subkey(aead, aad64);
+        var subkey = derive_wal_batch_subkey(aead, aad64, plain_dig);
         let nonce: u8[12] = [0; 12];
-        let ok_o = tls_crypto::aead_open(subkey[..], nonce[..], aad64[..], raw[..], out_frames);
+        let ok_o = tls_crypto::aead_open(subkey[..], nonce[..], aad64[..], raw[32..], out_frames);
         secure_zero(subkey[..]);
-        return ok_o;
+        if !ok_o { out_frames.clear(); return false; }
+        let got_dig = blake3::hash(out_frames[..]);
+        if !blake3::digest_eq(got_dig, plain_dig) {
+            out_frames.clear();
+            return false;
+        }
+        return true;
     }
     out_frames.append(raw[..]);
     return true;
@@ -742,8 +779,12 @@ fn lazy_evict_lru_if_needed(h: LazyDrHandle&, keep_idx: i64) {
     while h.cache_arena.len > h.max_cache_bytes {
         var victim: i64 = -1;
         var best_tick: u64 = gfork_core::U64_MAX;
+        let has_keep = keep_idx >= 0 && keep_idx < h.chunks.len;
+        let kmin = if has_keep { h.chunks[keep_idx].min_lsn } else { 0 };
+        let kmax = if has_keep { h.chunks[keep_idx].max_lsn } else { 0 };
         for i in 0..h.hydrated.len {
             if i == keep_idx || h.hydrated[i] == 0 { continue; }
+            if has_keep && h.chunks[i].min_lsn <= kmax && h.chunks[i].max_lsn >= kmin { continue; }
             if h.chunk_use_tick[i] < best_tick {
                 best_tick = h.chunk_use_tick[i];
                 victim = i;
@@ -752,8 +793,13 @@ fn lazy_evict_lru_if_needed(h: LazyDrHandle&, keep_idx: i64) {
         if victim < 0 { break; }
         let vmin = h.chunks[victim].min_lsn;
         let vmax = h.chunks[victim].max_lsn;
-        h.hydrated[victim] = 0;
-        h.chunk_use_tick[victim] = 0;
+        // Unmark ANY hydrated chunk whose LSN range overlaps `[vmin..vmax]` so no evicted record is falsely treated as cached!
+        for j in 0..h.hydrated.len {
+            if h.hydrated[j] != 0 && h.chunks[j].min_lsn <= vmax && h.chunks[j].max_lsn >= vmin {
+                h.hydrated[j] = 0;
+                h.chunk_use_tick[j] = 0;
+            }
+        }
         h.cache_evictions += 1;
         // Rebuild compact cache arena in place excluding records belonging to evicted chunk `[vmin..vmax]`.
         var old_arena: u8[>..] = [];
@@ -1539,6 +1585,10 @@ fn pull_cow_replay_slice<C, S>(store: C&, signer: const S&, aead: const AeadCfg&
             return false;
         }
         if has_gap || tail_gap {
+            // Track merged coverage intervals (WAL batches + fetched manifest cold chunks) so unfilled interior gaps fail closed!
+            var cov_lo: u64[>..] = [];
+            var cov_hi: u64[>..] = [];
+            for bi in 0..nb { cov_lo.push(bfs[bi]); cov_hi.push(bls[bi]); }
             var ckey: u8[>..] = [];
             var craw: u8[>..] = [];
             var cet: u8[>..] = [];
@@ -1561,6 +1611,8 @@ fn pull_cow_replay_slice<C, S>(store: C&, signer: const S&, aead: const AeadCfg&
                     return false;
                 }
                 stats_out.cold_chunks_fetched += 1;
+                cov_lo.push(ch.min_lsn);
+                cov_hi.push(ch.max_lsn);
                 for rec in recs {
                     if rec.lsn < start_lsn || rec.lsn > end_lsn { continue; }
                     if wal_intervals_cover(bfs[..], bls[..], rec.lsn) { continue; }
@@ -1575,6 +1627,48 @@ fn pull_cow_replay_slice<C, S>(store: C&, signer: const S&, aead: const AeadCfg&
                         val_idx: vi,
                     });
                 }
+            }
+            // Verify every interior gap in `[start_lsn .. min(end_lsn, max_covered)]` is now contiguous!
+            if cov_lo.len == 0 {
+                clear_replay_out(ops, keys, vals, stats_out);
+                return false;
+            }
+            for i in 1..cov_lo.len {
+                let lo = cov_lo[i];
+                let hi = cov_hi[i];
+                var j = i - 1;
+                while j >= 0 && cov_lo[j] > lo {
+                    cov_lo[j + 1] = cov_lo[j];
+                    cov_hi[j + 1] = cov_hi[j];
+                    j -= 1;
+                }
+                cov_lo[j + 1] = lo;
+                cov_hi[j + 1] = hi;
+            }
+            var reach: u64 = 0;
+            var have_reach = false;
+            for i in 0..cov_lo.len {
+                if cov_hi[i] < start_lsn || cov_lo[i] > end_lsn { continue; }
+                let lo = if cov_lo[i] < start_lsn { start_lsn } else { cov_lo[i] };
+                let hi = if cov_hi[i] > end_lsn { end_lsn } else { cov_hi[i] };
+                if !have_reach {
+                    if lo > start_lsn {
+                        clear_replay_out(ops, keys, vals, stats_out);
+                        return false;
+                    }
+                    reach = hi;
+                    have_reach = true;
+                } else {
+                    if reach < gfork_core::U64_MAX && lo > reach + 1 {
+                        clear_replay_out(ops, keys, vals, stats_out);
+                        return false;
+                    }
+                    if hi > reach { reach = hi; }
+                }
+            }
+            if !have_reach || (end_lsn != gfork_core::U64_MAX && reach < end_lsn) {
+                clear_replay_out(ops, keys, vals, stats_out);
+                return false;
             }
         }
     } else if nb == 0 || has_gap || (tail_gap && end_lsn != gfork_core::U64_MAX) {
@@ -1606,4 +1700,15 @@ fn pull_cow_replay_slice<C, S>(store: C&, signer: const S&, aead: const AeadCfg&
     }
     stats_out.total_ops = ops.len;
     return true;
+}
+
+// Stage 50C (`CP-195b` `UniSync`): 1-RTT O(d)-wire RIBLT chunk-digest reconciliation between two S3 DR
+// manifests (avoids 25k+ per-chunk HEAD calls when syncing two diverged DR branches!).
+fn reconcile_chunk_digests_riblt(local_chunks: const ChunkMeta[:], remote_chunks: const ChunkMeta[:],
+                                 only_local_h64: u64[>..]&, only_remote_h64: u64[>..]&) -> i64, bool {
+    var lk: u64[>..] = [];
+    var rk: u64[>..] = [];
+    for c in local_chunks { lk.push(binary::u64le(c.obj_digest[..], 0)); }
+    for c in remote_chunks { rk.push(binary::u64le(c.obj_digest[..], 0)); }
+    return riblt::reconcile_adaptive(lk[..], rk[..], only_local_h64, only_remote_h64);
 }

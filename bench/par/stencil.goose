@@ -3,7 +3,7 @@
 // ms and a checksum.
 import os;
 
-fn step(dst: i64[>..]&, src: i64[>..]&) {
+fn step(dst: distinct i64[>..]&, src: i64[>..]&) {
     par for i in 1..src.len - 1 { dst[i] = (src[i - 1] + src[i] + src[i + 1]) / 3; }
 }
 

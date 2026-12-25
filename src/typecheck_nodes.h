@@ -134,7 +134,7 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
         } else {
             v.Set(vd, true);
             v.byteview = vd->contentbyteview;
-            v.writable = !vd->copybind && !(vd->type && vd->type->cq);
+            v.writable = !vd->copybind && !vd->parindex && !(vd->type && vd->type->cq);
             v.reusable = vd->reusable;
             v.nonneg = vd->nonneg;
             if (vd->nonneg) v.nonnegfrom = vd;
@@ -168,6 +168,9 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
                 else v.contents = vd->contents;
             }
         }
+        v.basevar = vd;
+        tc.NoteOuterRead(vd);
+        tc.ParCapture(vd, v, this);
         return v;
     }
     // A type parameter bound to a function value, const value, or a named function.
@@ -275,8 +278,8 @@ GOOSE_IMPL Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
     auto natural = [&](int64_t count) {
         if (elem == tc.fntype) tc.Error(this, "function values cannot be stored in arrays (§7.6)");
         tc.NoZeroSizeElement(elem, line);
-        if (tc.ClassOf(elem) == SC_FIXED) return tc.ast.ArrayOf(elem, A_FIXED, line, count);
-        auto t = tc.ast.ArrayOf(elem, A_VAR, line);
+        auto t = tc.ClassOf(elem) == SC_FIXED ? tc.ast.ArrayOf(elem, A_FIXED, line, count)
+                                             : tc.ast.ArrayOf(elem, A_VAR, line);
         tc.ValidateType(t, line, VT_LOCAL);
         return t;
     };
@@ -304,6 +307,11 @@ GOOSE_IMPL Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
             tc.NoUntypedEmptyArray(ev, fillval, "the array literal around it");
             elem = ev.type;
         }
+        // A fill evaluates its operand once even at count zero (§4.2).
+        if (cnt != 1 && tc.HoldsLinear(elem) && !tc.HoldsNothing(fillval))
+            tc.Error(fillval, cat("an array fill of ", cnt, " elements would ",
+                                  cnt ? "copy" : "drop", " a linear value of type ",
+                                  tc.TypeStr(elem), " (§5.5): supply each element separately"));
         if (cnt) tc.NoteLitElem(deep, fillval, ev, elem);
         noteelem(ev);
         if (wantcount >= 0 && cnt != wantcount)
@@ -668,6 +676,7 @@ GOOSE_IMPL Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     if (auto bd = LookupBuiltin(name); bd && (bd->flags & BF_PROPERTY)) {
         if (RecvKindOf(t) & bd->recv) {
             member = bd->kind;
+            tc.ParLengthRead(ov, obj, t);
             Val v;
             assert(bd->rets[0] == 'i');
             v.type = tc.ast.inttypes[IS_I64];
@@ -693,9 +702,15 @@ GOOSE_IMPL Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     lv.type = t;
     lv.SetProv(ov);
     lv.intemp = tc.TempContents(ov, lv.contents);
+    lv.paruse = ov.paruse;
+    auto rootfield = t->kind == TY_STRUCT && tc.GetStructInst(t)->st->isroot;
     tc.ResolveMemberLValue(lv, this);
+    if (rootfield) tc.ParUseRoots(lv);
     if (lv.intemp) tc.NoRelRefTempRead(obj, t, lv.type);
-    return tc.ContainerRead(lv);
+    auto v = tc.ContainerRead(lv, this);
+    v.paruse = lv.paruse;
+    v.parown = ov.parown && ov.type->kind != TY_REF;
+    return v;
 }
 
 GOOSE_IMPL Val Call::Check(TypeCheck &tc, TypeExpr *expected) { return tc.CheckCall(this, expected); }
@@ -708,8 +723,11 @@ GOOSE_IMPL Val Index::Check(TypeCheck &tc, TypeExpr *) {
 GOOSE_IMPL Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     auto lv = tc.LValueBase(obj, cmpview);
+    auto crossed = lv.type->kind == TY_REF;
     tc.DerefLValue(lv, obj);
+    crossed = crossed || lv.type->kind == TY_SLICE;
     tc.SliceProvenance(lv, obj);
+    tc.ReapplyParCapture(lv, crossed);
     TypeExpr *elem;
     if (lv.type->kind == TY_SLICE) elem = lv.type->sub;
     else if (lv.type->kind == TY_ARRAY) {

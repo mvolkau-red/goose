@@ -51,19 +51,20 @@ fn xxh64_init(st: Xxh64&, seed: u64 = 0) {
     st.mlen = 0;
 }
 
-fn xxh64_update(st: Xxh64&, data: const u8[:]) {
+pure fn xxh64_step(st0: Xxh64, data: const u8[:]) -> Xxh64 {
+    var st = st0;
     let n = data.len;
-    if n == 0 { return; }
+    if n == 0 { return st; }
     st.total = st.total + (n as! u64);
     var p: i64 = 0;
     if st.mlen > 0 {
         let need = 32 - st.mlen;
         if n < need {
-            st.mem[st.mlen..st.mlen + n].copy_from(data);
+            for k in 0..n { st.mem[st.mlen + k] = data[k]; }
             st.mlen += n;
-            return;
+            return st;
         }
-        st.mem[st.mlen..32].copy_from(data[..need]);
+        for k in 0..need { st.mem[st.mlen + k] = data[k]; }
         st.v1 = xxh_round(st.v1, load_le64(st.mem[..], 0));
         st.v2 = xxh_round(st.v2, load_le64(st.mem[..], 8));
         st.v3 = xxh_round(st.v3, load_le64(st.mem[..], 16));
@@ -88,9 +89,14 @@ fn xxh64_update(st: Xxh64&, data: const u8[:]) {
     st.v4 = v4;
     if p < n {
         let rem = n - p;
-        st.mem[0..rem].copy_from(data[p..n]);
+        for k in 0..rem { st.mem[k] = data[p + k]; }
         st.mlen = rem;
     }
+    return st;
+}
+
+fn xxh64_update(st: Xxh64&, data: const u8[:]) {
+    st = xxh64_step(st, data);
 }
 
 pure fn xxh64_digest(st: const Xxh64&) -> u64 {
@@ -130,51 +136,15 @@ pure fn xxh64_digest(st: const Xxh64&) -> u64 {
 }
 
 pure fn xxhash64(data: const u8[:], seed: u64 = 0) -> u64 {
-    let n = data.len;
-    var h: u64 = 0;
-    var p: i64 = 0;
-    if n >= 32 {
-        var v1 = seed + XXP1 + XXP2;
-        var v2 = seed + XXP2;
-        var v3 = seed;
-        var v4 = seed - XXP1;
-        while p + 32 <= n {
-            v1 = xxh_round(v1, load_le64(data, p));
-            v2 = xxh_round(v2, load_le64(data, p + 8));
-            v3 = xxh_round(v3, load_le64(data, p + 16));
-            v4 = xxh_round(v4, load_le64(data, p + 24));
-            p += 32;
-        }
-        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
-        h = xxh_merge(h, v1);
-        h = xxh_merge(h, v2);
-        h = xxh_merge(h, v3);
-        h = xxh_merge(h, v4);
-    } else {
-        h = seed + XXP5;
-    }
-    h = h + (n as! u64);
-    while p + 8 <= n {
-        h ^= xxh_round(0, load_le64(data, p));
-        h = rotl64(h, 27) * XXP1 + XXP4;
-        p += 8;
-    }
-    if p + 4 <= n {
-        h ^= load_le32(data, p) * XXP1;
-        h = rotl64(h, 23) * XXP2 + XXP3;
-        p += 4;
-    }
-    while p < n {
-        h ^= data[p] * XXP5;
-        h = rotl64(h, 11) * XXP1;
-        p += 1;
-    }
-    h ^= h >> 33;
-    h = h * XXP2;
-    h ^= h >> 29;
-    h = h * XXP3;
-    h ^= h >> 32;
-    return h;
+    let st0 = Xxh64 {
+        v1: seed + XXP1 + XXP2,
+        v2: seed + XXP2,
+        v3: seed,
+        v4: seed - XXP1,
+        ..
+    };
+    let st = xxh64_step(st0, data);
+    return xxh64_digest(st);
 }
 
 pure inline fn load_le16(s: const u8[:], i: i64) -> u32 {
@@ -322,10 +292,19 @@ struct FseEntry {
     base: u16 = 0,
 }
 
+// CP-169b: Fused 8-byte sequence FSE entry (eliminates 2 dependent LUT loads + symbol range checks per seq!).
+struct SeqFseEntry {
+    base_val:   u32 = 0, // LL_BASE[sym], ML_BASE[sym], or `1 << sym` (for OF)
+    fse_base:   u16 = 0,
+    extra_bits: u8  = 0, // LL_BITS[sym], ML_BITS[sym], or `sym` (for OF)
+    nb:         u8  = 0,
+}
+
 struct FseTable {
-    log:   i64           = 0,
-    ready: bool          = false,
-    table: FseEntry[512], // max sequence accuracy_log = 9 (512 entries)
+    log:   i64              = 0,
+    ready: bool             = false,
+    table: FseEntry[512],    // max sequence accuracy_log = 9 (512 entries)
+    seq:   SeqFseEntry[512], // fused 8B sequence LUT populated once per block in `load_seq_table`
 }
 
 fn fse_build(norm: const i16[:], max_sym: i64, log: i64, out: FseTable&) -> bool {
@@ -1058,25 +1037,53 @@ struct FrameState {
     lits_len: i64 = 0,
 }
 
+// Populates fused 8B `tab.seq` entries (`kind`: 0=LL, 1=ML, 2=OF) and validates `sym <= max_sym` once per block!
+fn fuse_seq_table(tab: FseTable&, kind: i64, max_sym: i64) -> bool {
+    let sz: i64 = 1 << (tab.log as! u64);
+    for i in 0..sz {
+        let e = tab.table[i];
+        let s = e.sym as i64;
+        if s > max_sym { return false; }
+        let bv: u32 = if kind == 0 {
+            LL_BASE[s] as! u32
+        } else if kind == 1 {
+            ML_BASE[s] as! u32
+        } else {
+            ((1 as u32) << (s as! u32))
+        };
+        let eb: u8 = if kind == 0 {
+            LL_BITS[s]
+        } else if kind == 1 {
+            ML_BITS[s]
+        } else {
+            e.sym
+        };
+        tab.seq[i] = SeqFseEntry { base_val: bv, fse_base: e.base, extra_bits: eb, nb: e.nb };
+    }
+    return true;
+}
+
 fn load_seq_table(src: const u8[:], p: i64&, mode: u8, predef: const FseEntry[:],
-                  def_log: i64, max_sym: i64, max_log: i64, tab: FseTable&) -> bool {
+                  def_log: i64, max_sym: i64, max_log: i64, kind: i64, tab: FseTable&) -> bool {
     if mode == 0 {
         for i in 0..predef.len { tab.table[i] = predef[i]; }
         tab.log = def_log;
-        tab.ready = true;
-        return true;
+        tab.ready = fuse_seq_table(tab, kind, max_sym);
+        return tab.ready;
     }
     if mode == 1 {
         if p >= src.len { return false; }
         fse_build_rle(src[p], tab);
         p += 1;
-        return true;
+        tab.ready = fuse_seq_table(tab, kind, max_sym);
+        return tab.ready;
     }
     if mode == 2 {
         let used = fse_read_table(src[p..], max_sym, max_log, tab);
         if used < 0 { return false; }
         p += used;
-        return true;
+        tab.ready = fuse_seq_table(tab, kind, max_sym);
+        return tab.ready;
     }
     return tab.ready;
 }
@@ -1228,9 +1235,9 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
     let of_mode = (modes >> 4) & 3;
     let ml_mode = (modes >> 2) & 3;
 
-    if !load_seq_table(blk, p, ll_mode, PREDEF_LL_DEC[..], 6, 35, 9, fs.ll_fse) { return false; }
-    if !load_seq_table(blk, p, of_mode, PREDEF_OF_DEC[..], 5, 31, 8, fs.of_fse) { return false; }
-    if !load_seq_table(blk, p, ml_mode, PREDEF_ML_DEC[..], 6, 52, 9, fs.ml_fse) { return false; }
+    if !load_seq_table(blk, p, ll_mode, PREDEF_LL_DEC[..], 6, 35, 9, 0, fs.ll_fse) { return false; }
+    if !load_seq_table(blk, p, of_mode, PREDEF_OF_DEC[..], 5, 31, 8, 2, fs.of_fse) { return false; }
+    if !load_seq_table(blk, p, ml_mode, PREDEF_ML_DEC[..], 6, 52, 9, 1, fs.ml_fse) { return false; }
 
     var rb, ok_rb = rev_init(blk[p..]);
     if !ok_rb { return false; }
@@ -1248,19 +1255,16 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
     var r2 = fs.rep[2];
 
     for seq_i in 0..n_seq {
-        let ll_e = fs.ll_fse.table[ll_st];
-        let of_e = fs.of_fse.table[of_st];
-        let ml_e = fs.ml_fse.table[ml_st];
-        let ll_code = ll_e.sym as i64;
-        let of_code = of_e.sym as i64;
-        let ml_code = ml_e.sym as i64;
-        if unlikely(ll_code > 35 || ml_code > 52 || of_code > 31) { return false; }
+        let ll_e = fs.ll_fse.seq[ll_st];
+        let of_e = fs.of_fse.seq[of_st];
+        let ml_e = fs.ml_fse.seq[ml_st];
+        let of_code = of_e.extra_bits as i64;
+        let ml_b_cnt = ml_e.extra_bits as i64;
+        let ll_b_cnt = ll_e.extra_bits as i64;
 
         // Single branchless refill covers OF+ML+LL extra bits in the common case (`<= 56` bits).
         rev_refill(rb);
         let of_extra = rev_read_norefill(rb, of_code) as i64;
-        let ml_b_cnt = ML_BITS[ml_code] as i64;
-        let ll_b_cnt = LL_BITS[ll_code] as i64;
         var ml_extra: i64 = 0;
         var ll_extra: i64 = 0;
         if likely(of_code + ml_b_cnt + ll_b_cnt <= 56) {
@@ -1272,9 +1276,9 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
         }
         if unlikely(rb.bits_left < 0) { return false; }
 
-        let of_val: i64 = (1 << (of_code as! u64)) + of_extra;
-        let ml = ML_BASE[ml_code] + ml_extra;
-        let ll = LL_BASE[ll_code] + ll_extra;
+        let of_val: i64 = of_e.base_val + of_extra;
+        let ml = ml_e.base_val + ml_extra;
+        let ll = ll_e.base_val + ll_extra;
 
         var offset: i64 = 0;
         if of_code > 1 {
@@ -1320,7 +1324,7 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
 
         let avail = op - hist_avail_base;
         if unlikely(offset <= 0 || offset > avail || offset > win_size) { return false; }
-        compress_core::wildcopy8(win, op, op - offset, ml);
+        compress_core::wildcopy16(win, op, op - offset, ml);
         op += ml;
 
         if likely(seq_i + 1 < n_seq) {
@@ -1330,9 +1334,9 @@ fn decode_compressed_block_into(blk: const u8[:], fs: FrameState&, win: u8[:], o
             let ml_b = rev_read_norefill(rb, ml_e.nb) as i64;
             let of_b = rev_read_norefill(rb, of_e.nb) as i64;
             if unlikely(rb.bits_left < 0) { return false; }
-            ll_st = ll_e.base + ll_b;
-            ml_st = ml_e.base + ml_b;
-            of_st = of_e.base + of_b;
+            ll_st = ll_e.fse_base + ll_b;
+            ml_st = ml_e.fse_base + ml_b;
+            of_st = of_e.fse_base + of_b;
         }
     }
 
@@ -1385,13 +1389,13 @@ fn zstd_dict_load(raw: const u8[:], dict: ZstdDict&) -> bool {
         if hu < 0 { return false; }
         p += hu;
         let ou = fse_read_table(raw[p..], 31, 8, dict.of_fse);
-        if ou < 0 { return false; }
+        if ou < 0 || !fuse_seq_table(dict.of_fse, 2, 31) { return false; }
         p += ou;
         let mu = fse_read_table(raw[p..], 52, 9, dict.ml_fse);
-        if mu < 0 { return false; }
+        if mu < 0 || !fuse_seq_table(dict.ml_fse, 1, 52) { return false; }
         p += mu;
         let lu = fse_read_table(raw[p..], 35, 9, dict.ll_fse);
-        if lu < 0 { return false; }
+        if lu < 0 || !fuse_seq_table(dict.ll_fse, 0, 35) { return false; }
         p += lu;
         if p + 12 > raw.len { return false; }
         let r0 = (load_le32(raw, p) as! u32) as i64;
@@ -1491,213 +1495,226 @@ fn zstd_ensure_win_space(d: ZstdDec&, need_block: i64) {
     }
 }
 
-fn zstd_dec_next_impl(d: ZstdDec&, src: const u8[:], dict: const ZstdDict&, has_dict: bool) -> i64, i64, i64 {
+// Parses one Zstd frame header into `d` without requiring a `ZstdDict` parameter (0-byte global footprint).
+// Returns `(status, single_seg, win_size)` where status is `1` (frame ready), `0` (EOF), `-1` (error).
+fn zstd_dec_start_frame(d: ZstdDec&, src: const u8[:], has_dict: bool, dict_id_expect: u64) -> i64, bool, i64 {
+    while d.p < src.len {
+        if d.p + 4 > src.len { d.err = true; return -1, false, 0; }
+        let magic = load_le32(src, d.p);
+        d.p += 4;
+        if magic >= MAGIC_SKIP_LO && magic <= MAGIC_SKIP_HI {
+            if d.p + 4 > src.len { d.err = true; return -1, false, 0; }
+            let skip_sz = load_le32(src, d.p) as i64;
+            d.p += 4;
+            if d.p + skip_sz > src.len { d.err = true; return -1, false, 0; }
+            d.p += skip_sz;
+            continue;
+        }
+        if magic != MAGIC_FRAME { d.err = true; return -1, false, 0; }
+
+        if d.p >= src.len { d.err = true; return -1, false, 0; }
+        let fhd = src[d.p];
+        d.p += 1;
+        if ((fhd >> 3) & 1) != 0 { d.err = true; return -1, false, 0; }
+        let fcs_flag = (fhd >> 6) & 3;
+        let single_seg = ((fhd >> 5) & 1) != 0;
+        d.has_cksum = ((fhd >> 2) & 1) != 0;
+        let dict_flag = fhd & 3;
+
+        var win_size: i64 = 0;
+        if !single_seg {
+            if d.p >= src.len { d.err = true; return -1, false, 0; }
+            let wd = src[d.p] as i64;
+            d.p += 1;
+            let exp = wd >> 3;
+            let mant = wd & 7;
+            if exp > 21 { d.err = true; return -1, false, 0; }
+            let base: i64 = 1 << ((10 + exp) as! u64);
+            win_size = base + (base >> 3) * mant;
+        }
+
+        var dict_id: u64 = 0;
+        if dict_flag == 1 {
+            if d.p + 1 > src.len { d.err = true; return -1, false, 0; }
+            dict_id = src[d.p];
+            d.p += 1;
+        } else if dict_flag == 2 {
+            if d.p + 2 > src.len { d.err = true; return -1, false, 0; }
+            dict_id = load_le16(src, d.p);
+            d.p += 2;
+        } else if dict_flag == 3 {
+            if d.p + 4 > src.len { d.err = true; return -1, false, 0; }
+            dict_id = load_le32(src, d.p);
+            d.p += 4;
+        }
+        if dict_id != 0 {
+            if !has_dict || dict_id_expect != dict_id {
+                d.err = true;
+                return -1, false, 0;
+            }
+        }
+
+        var fcs: i64 = -1;
+        if fcs_flag == 0 {
+            if single_seg {
+                if d.p >= src.len { d.err = true; return -1, false, 0; }
+                fcs = src[d.p];
+                d.p += 1;
+            }
+        } else if fcs_flag == 1 {
+            if d.p + 2 > src.len { d.err = true; return -1, false, 0; }
+            fcs = (load_le16(src, d.p) as i64) + 256;
+            d.p += 2;
+        } else if fcs_flag == 2 {
+            if d.p + 4 > src.len { d.err = true; return -1, false, 0; }
+            fcs = load_le32(src, d.p) as i64;
+            d.p += 4;
+        } else {
+            if d.p + 8 > src.len { d.err = true; return -1, false, 0; }
+            let raw64 = load_le64(src, d.p);
+            if raw64 > (d.max_out as! u64) { d.err = true; return -1, false, 0; }
+            fcs = raw64 as! i64;
+            d.p += 8;
+        }
+        if single_seg {
+            if fcs > 4026531840 { d.err = true; return -1, false, 0; }
+            win_size = if fcs > 0 { fcs } else { MAX_BLOCK_SIZE };
+        }
+        if fcs >= 0 && fcs > d.max_out - d.total_out { d.err = true; return -1, false, 0; }
+
+        d.fcs = fcs;
+        d.win_size = win_size;
+        d.blk_max = if win_size < MAX_BLOCK_SIZE { win_size } else { MAX_BLOCK_SIZE };
+        d.fs.huff.ready = false;
+        d.fs.ll_fse.ready = false;
+        d.fs.of_fse.ready = false;
+        d.fs.ml_fse.ready = false;
+        d.fs.rep[0] = 1;
+        d.fs.rep[1] = 4;
+        d.fs.rep[2] = 8;
+        d.frame_out = 0;
+        d.hist_base = 0;
+        d.hist_win = win_size;
+        d.op = 0;
+        if d.has_cksum { xxh64_init(d.xxh, 0); }
+        d.in_frame = true;
+        return 1, single_seg, win_size;
+    }
+    d.done = true;
+    return 0, false, 0;
+}
+
+fn zstd_dec_decode_one_block(d: ZstdDec&, src: const u8[:]) -> i64, i64, i64 {
+    if d.p + 3 > src.len { d.err = true; return 0, 0, -1; }
+    let bh = src[d.p] | ((src[d.p + 1] as u32) << 8) | ((src[d.p + 2] as u32) << 16);
+    d.p += 3;
+    let last_blk = (bh & 1) != 0;
+    let btype = (bh >> 1) & 3;
+    let bsz = (bh >> 3) as i64;
+    if btype == 3 || bsz > d.blk_max { d.err = true; return 0, 0, -1; }
+
+    zstd_ensure_win_space(d, d.blk_max);
+    let blk_start = d.op;
+    var rem_max = d.max_out - d.total_out;
+    if d.fcs >= 0 { rem_max = min(rem_max, d.fcs - d.frame_out); }
+
+    if btype == 0 {
+        if bsz > src.len - d.p || bsz > rem_max { d.err = true; return 0, 0, -1; }
+        if bsz > 0 { d.win[blk_start..blk_start + bsz].copy_from(src[d.p..d.p + bsz]); }
+        d.op = blk_start + bsz;
+        d.p += bsz;
+    } else if btype == 1 {
+        if d.p + 1 > src.len || bsz > rem_max { d.err = true; return 0, 0, -1; }
+        let fill_b = src[d.p];
+        d.p += 1;
+        if bsz > 0 {
+            let pat = (fill_b as u64) * 0x0101010101010101;
+            var k: i64 = 0;
+            while k < bsz {
+                store_le64(d.win[..], blk_start + k, pat);
+                k += 8;
+            }
+        }
+        d.op = blk_start + bsz;
+    } else {
+        if bsz > src.len - d.p { d.err = true; return 0, 0, -1; }
+        if !decode_compressed_block_into(src[d.p..d.p + bsz], d.fs, d.win[..], d.op,
+                                         d.hist_base, d.hist_win, d.blk_max, rem_max) {
+            d.err = true;
+            return 0, 0, -1;
+        }
+        d.p += bsz;
+    }
+
+    let produced = d.op - blk_start;
+    d.frame_out += produced;
+    d.total_out += produced;
+    if d.has_cksum && produced > 0 {
+        xxh64_update(d.xxh, d.win[blk_start..d.op]);
+    }
+
+    if last_blk {
+        if d.fcs >= 0 && d.frame_out != d.fcs { d.err = true; return 0, 0, -1; }
+        if d.has_cksum {
+            if d.p + 4 > src.len { d.err = true; return 0, 0, -1; }
+            let expect_ck = load_le32(src, d.p);
+            d.p += 4;
+            let actual_ck = xxh64_digest(d.xxh) & 4294967295;
+            if actual_ck != expect_ck { d.err = true; return 0, 0, -1; }
+        }
+        d.in_frame = false;
+    }
+
+    if produced > 0 {
+        return blk_start, d.op, 1;
+    }
+    return 0, 0, 2;
+}
+
+fn zstd_dec_next_dict(d: ZstdDec&, src: const u8[:], dict: const ZstdDict&) -> i64, i64, i64 {
     if d.err { return 0, 0, -1; }
     if d.done { return 0, 0, 0; }
-
     loop {
         if !d.in_frame {
-            while d.p < src.len {
-                if d.p + 4 > src.len { d.err = true; return 0, 0, -1; }
-                let magic = load_le32(src, d.p);
-                d.p += 4;
-                if magic >= MAGIC_SKIP_LO && magic <= MAGIC_SKIP_HI {
-                    if d.p + 4 > src.len { d.err = true; return 0, 0, -1; }
-                    let skip_sz = load_le32(src, d.p) as i64;
-                    d.p += 4;
-                    if d.p + skip_sz > src.len { d.err = true; return 0, 0, -1; }
-                    d.p += skip_sz;
-                    continue;
-                }
-                if magic != MAGIC_FRAME { d.err = true; return 0, 0, -1; }
-
-                if d.p >= src.len { d.err = true; return 0, 0, -1; }
-                let fhd = src[d.p];
-                d.p += 1;
-                if ((fhd >> 3) & 1) != 0 { d.err = true; return 0, 0, -1; }
-                let fcs_flag = (fhd >> 6) & 3;
-                let single_seg = ((fhd >> 5) & 1) != 0;
-                d.has_cksum = ((fhd >> 2) & 1) != 0;
-                let dict_flag = fhd & 3;
-
-                var win_size: i64 = 0;
-                if !single_seg {
-                    if d.p >= src.len { d.err = true; return 0, 0, -1; }
-                    let wd = src[d.p] as i64;
-                    d.p += 1;
-                    let exp = wd >> 3;
-                    let mant = wd & 7;
-                    if exp > 21 { d.err = true; return 0, 0, -1; }
-                    let base: i64 = 1 << ((10 + exp) as! u64);
-                    win_size = base + (base >> 3) * mant;
-                }
-
-                var dict_id: u64 = 0;
-                if dict_flag == 1 {
-                    if d.p + 1 > src.len { d.err = true; return 0, 0, -1; }
-                    dict_id = src[d.p];
-                    d.p += 1;
-                } else if dict_flag == 2 {
-                    if d.p + 2 > src.len { d.err = true; return 0, 0, -1; }
-                    dict_id = load_le16(src, d.p);
-                    d.p += 2;
-                } else if dict_flag == 3 {
-                    if d.p + 4 > src.len { d.err = true; return 0, 0, -1; }
-                    dict_id = load_le32(src, d.p);
-                    d.p += 4;
-                }
-                if dict_id != 0 {
-                    if !has_dict || dict.id != dict_id {
-                        d.err = true;
-                        return 0, 0, -1;
-                    }
-                }
-
-                var fcs: i64 = -1;
-                if fcs_flag == 0 {
-                    if single_seg {
-                        if d.p >= src.len { d.err = true; return 0, 0, -1; }
-                        fcs = src[d.p];
-                        d.p += 1;
-                    }
-                } else if fcs_flag == 1 {
-                    if d.p + 2 > src.len { d.err = true; return 0, 0, -1; }
-                    fcs = (load_le16(src, d.p) as i64) + 256;
-                    d.p += 2;
-                } else if fcs_flag == 2 {
-                    if d.p + 4 > src.len { d.err = true; return 0, 0, -1; }
-                    fcs = load_le32(src, d.p) as i64;
-                    d.p += 4;
-                } else {
-                    if d.p + 8 > src.len { d.err = true; return 0, 0, -1; }
-                    let raw64 = load_le64(src, d.p);
-                    if raw64 > (d.max_out as! u64) { d.err = true; return 0, 0, -1; }
-                    fcs = raw64 as! i64;
-                    d.p += 8;
-                }
-                if single_seg {
-                    if fcs > 4026531840 { d.err = true; return 0, 0, -1; }
-                    win_size = if fcs > 0 { fcs } else { MAX_BLOCK_SIZE };
-                }
-                if fcs >= 0 && fcs > d.max_out - d.total_out { d.err = true; return 0, 0, -1; }
-
-                d.fcs = fcs;
-                d.win_size = win_size;
-                d.blk_max = if win_size < MAX_BLOCK_SIZE { win_size } else { MAX_BLOCK_SIZE };
-                if has_dict && dict.has_tables {
-                    d.fs.huff = dict.huff;
-                    d.fs.ll_fse = dict.ll_fse;
-                    d.fs.of_fse = dict.of_fse;
-                    d.fs.ml_fse = dict.ml_fse;
-                    d.fs.rep[0] = dict.rep[0];
-                    d.fs.rep[1] = dict.rep[1];
-                    d.fs.rep[2] = dict.rep[2];
-                } else {
-                    d.fs.huff.ready = false;
-                    d.fs.ll_fse.ready = false;
-                    d.fs.of_fse.ready = false;
-                    d.fs.ml_fse.ready = false;
-                    d.fs.rep[0] = 1;
-                    d.fs.rep[1] = 4;
-                    d.fs.rep[2] = 8;
-                }
-                d.frame_out = 0;
-                d.hist_base = 0;
-                if has_dict && dict.content.len > 0 {
-                    let take = if single_seg { dict.content.len } else { min(dict.content.len, win_size) };
-                    let start_c = dict.content.len - take;
-                    d.hist_win = max(win_size, take);
-                    if d.win.len < take + d.blk_max + 64 {
-                        d.win.resize(take + d.blk_max + 64, 0);
-                    }
-                    d.win[0..take].copy_from(dict.content[start_c..dict.content.len]);
-                    d.op = take;
-                } else {
-                    d.hist_win = win_size;
-                    d.op = 0;
-                }
-                if d.has_cksum { xxh64_init(d.xxh, 0); }
-                d.in_frame = true;
-                break;
+            let st, single_seg, win_size = zstd_dec_start_frame(d, src, true, dict.id);
+            if st <= 0 { return 0, 0, st; }
+            if dict.has_tables {
+                d.fs.huff = dict.huff;
+                d.fs.ll_fse = dict.ll_fse;
+                d.fs.of_fse = dict.of_fse;
+                d.fs.ml_fse = dict.ml_fse;
+                d.fs.rep[0] = dict.rep[0];
+                d.fs.rep[1] = dict.rep[1];
+                d.fs.rep[2] = dict.rep[2];
             }
-            if !d.in_frame {
-                d.done = true;
-                return 0, 0, 0;
+            if dict.content.len > 0 {
+                let take = if single_seg { dict.content.len } else { min(dict.content.len, win_size) };
+                let start_c = dict.content.len - take;
+                d.hist_win = max(win_size, take);
+                if d.win.len < take + d.blk_max + 64 {
+                    d.win.resize(take + d.blk_max + 64, 0);
+                }
+                d.win[0..take].copy_from(dict.content[start_c..dict.content.len]);
+                d.op = take;
             }
         }
-
-        // Decode 1 block inside the active frame.
-        if d.p + 3 > src.len { d.err = true; return 0, 0, -1; }
-        let bh = src[d.p] | ((src[d.p + 1] as u32) << 8) | ((src[d.p + 2] as u32) << 16);
-        d.p += 3;
-        let last_blk = (bh & 1) != 0;
-        let btype = (bh >> 1) & 3;
-        let bsz = (bh >> 3) as i64;
-        if btype == 3 || bsz > d.blk_max { d.err = true; return 0, 0, -1; }
-
-        zstd_ensure_win_space(d, d.blk_max);
-        let blk_start = d.op;
-        var rem_max = d.max_out - d.total_out;
-        if d.fcs >= 0 { rem_max = min(rem_max, d.fcs - d.frame_out); }
-
-        if btype == 0 {
-            if bsz > src.len - d.p || bsz > rem_max { d.err = true; return 0, 0, -1; }
-            if bsz > 0 { d.win[blk_start..blk_start + bsz].copy_from(src[d.p..d.p + bsz]); }
-            d.op = blk_start + bsz;
-            d.p += bsz;
-        } else if btype == 1 {
-            if d.p + 1 > src.len || bsz > rem_max { d.err = true; return 0, 0, -1; }
-            let fill_b = src[d.p];
-            d.p += 1;
-            if bsz > 0 {
-                let pat = (fill_b as u64) * 0x0101010101010101;
-                var k: i64 = 0;
-                while k < bsz {
-                    store_le64(d.win[..], blk_start + k, pat);
-                    k += 8;
-                }
-            }
-            d.op = blk_start + bsz;
-        } else {
-            if bsz > src.len - d.p { d.err = true; return 0, 0, -1; }
-            if !decode_compressed_block_into(src[d.p..d.p + bsz], d.fs, d.win[..], d.op,
-                                             d.hist_base, d.hist_win, d.blk_max, rem_max) {
-                d.err = true;
-                return 0, 0, -1;
-            }
-            d.p += bsz;
-        }
-
-        let produced = d.op - blk_start;
-        d.frame_out += produced;
-        d.total_out += produced;
-        if d.has_cksum && produced > 0 {
-            xxh64_update(d.xxh, d.win[blk_start..d.op]);
-        }
-
-        if last_blk {
-            if d.fcs >= 0 && d.frame_out != d.fcs { d.err = true; return 0, 0, -1; }
-            if d.has_cksum {
-                if d.p + 4 > src.len { d.err = true; return 0, 0, -1; }
-                let expect_ck = load_le32(src, d.p);
-                d.p += 4;
-                let actual_ck = xxh64_digest(d.xxh) & 4294967295;
-                if actual_ck != expect_ck { d.err = true; return 0, 0, -1; }
-            }
-            d.in_frame = false;
-        }
-
-        if produced > 0 {
-            return blk_start, d.op, 1;
-        }
+        let s, e, rc = zstd_dec_decode_one_block(d, src);
+        if rc != 2 { return s, e, rc; }
     }
 }
 
-let EMPTY_DICT: ZstdDict = ZstdDict { .. };
-
 // Decodes the next block (up to 128 KiB) into `d.win[chunk_start..chunk_end]`.
 fn zstd_dec_next(d: ZstdDec&, src: const u8[:]) -> i64, i64, i64 {
-    return zstd_dec_next_impl(d, src, EMPTY_DICT, false);
+    if d.err { return 0, 0, -1; }
+    if d.done { return 0, 0, 0; }
+    loop {
+        if !d.in_frame {
+            let st, _, _ = zstd_dec_start_frame(d, src, false, 0);
+            if st <= 0 { return 0, 0, st; }
+        }
+        let s, e, rc = zstd_dec_decode_one_block(d, src);
+        if rc != 2 { return s, e, rc; }
+    }
 }
 
 // Decompresses one or more RFC 8878 Zstandard frames in `src` using `dict`, appending to `out`.
@@ -1707,7 +1724,7 @@ fn decompress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&, 
     var d = ZstdDec { .. };
     zstd_dec_init(d, max_out - orig_len);
     loop {
-        let s, e, st = zstd_dec_next_impl(d, src, dict, true);
+        let s, e, st = zstd_dec_next_dict(d, src, dict);
         if st < 0 { out.resize(orig_len, 0); return false; }
         if st == 1 { out.append(d.win[s..e]); }
         if st == 0 { return true; }
@@ -1801,6 +1818,145 @@ fn huff_encode_stream(slice: const u8[:], h_code: const u16[256]&, h_nb: const u
     compress_core::bw_flush_all(hbw, out);
 }
 
+// RFC 8878 §4.2.1.2 compact FSE weight-table encoder (`acc_log = 5`, `sz = 32`, symbols `0..=11`).
+// Fixes the `last_nz > 128` cliff so UTF-8/binary/float literals compress with Huffman!
+fn fse_write_huff_weights(weights: const u8[:], n_w: i64, out: u8[>..]&) -> bool {
+    if n_w < 2 || n_w > 255 { return false; }
+    var cnt: i32[13] = [0; 13];
+    var max_w: i64 = 0;
+    var active: i64 = 0;
+    for i in 0..n_w {
+        let w = weights[i] as i64;
+        if w > 12 { return false; }
+        if cnt[w] == 0 { active += 1; }
+        cnt[w] += 1;
+        if w > max_w { max_w = w; }
+    }
+    if active < 2 { return false; }
+
+    // Normalize counts to sum == 32 (`acc_log = 5`) with every active weight >= 1.
+    let acc_log: i64 = 5;
+    let sz: i64 = 32;
+    var norm: i16[13] = [0; 13];
+    let rem_slots = sz - active;
+    var norm_sum: i64 = 0;
+    var best_s: i64 = 0;
+    for s in 0..(max_w + 1) {
+        if cnt[s] > 0 {
+            let extra = (cnt[s] * rem_slots) / n_w;
+            norm[s] = (1 + extra) as! i16;
+            norm_sum += 1 + extra;
+            if cnt[s] > cnt[best_s] { best_s = s; }
+        }
+    }
+    norm[best_s] += (sz - norm_sum) as! i16;
+
+    // Build exact decode table to invert into `(prev_st, nb)` encoder lookup `[13 * 32]`.
+    var ft = FseTable { .. };
+    if !fse_build(norm[..], max_w, acc_log, ft) { return false; }
+    var enc_prev: u8[416] = [0; 416];
+    var enc_nb:   u8[416] = [0; 416];
+    var init_st:  u8[13]  = [0; 13];
+    for st in 0..sz {
+        let e = ft.table[st];
+        let s = e.sym as i64;
+        if e.nb > 0 { init_st[s] = st as! u8; }
+        let span: i64 = 1 << e.nb;
+        for b in 0..span {
+            let nxt = e.base + b;
+            let idx = s * 32 + nxt;
+            enc_prev[idx] = st as! u8;
+            enc_nb[idx] = e.nb;
+        }
+    }
+
+    // Encode RFC 8878 §4.1.1 FSE table header into `hdr`.
+    var hdr: u8[>..] = [];
+    var hbw = compress_core::BitWriter {};
+    compress_core::bw_put(hbw, hdr, (acc_log - 5) as! u64, 4);
+    var rem: i64 = sz + 1;
+    var thresh: i64 = sz;
+    var bit_cnt: i64 = acc_log + 1;
+    var s: i64 = 0;
+    var prev_zero = false;
+    while rem > 1 && s <= max_w {
+        if prev_zero {
+            var z: i64 = 0;
+            while s + z <= max_w && norm[s + z] == 0 { z += 1; }
+            s += z;
+            while z >= 3 {
+                compress_core::bw_put(hbw, hdr, 3, 2);
+                z -= 3;
+            }
+            compress_core::bw_put(hbw, hdr, z as! u64, 2);
+            prev_zero = false;
+            if s > max_w { break; }
+        }
+        let nval = norm[s] as i64;
+        let val = nval + 1;
+        let max_v = 2 * thresh - 1 - rem;
+        if val < max_v {
+            compress_core::bw_put(hbw, hdr, val as! u64, bit_cnt - 1);
+        } else if val >= thresh {
+            compress_core::bw_put(hbw, hdr, (val + max_v) as! u64, bit_cnt);
+        } else {
+            compress_core::bw_put(hbw, hdr, val as! u64, bit_cnt);
+        }
+        rem -= if nval == -1 { 1 } else { nval };
+        prev_zero = nval == 0;
+        s += 1;
+        while rem < thresh {
+            bit_cnt -= 1;
+            thresh >>= 1;
+        }
+    }
+    compress_core::bw_flush_all(hbw, hdr);
+
+    // Encode 2-state interleaved reverse FSE stream (`st1` handles even indices, `st2` handles odd indices).
+    var st1: i64 = 0;
+    var st2: i64 = 0;
+    if (n_w & 1) == 0 {
+        st1 = init_st[weights[n_w - 2] as i64];
+        st2 = init_st[weights[n_w - 1] as i64];
+    } else {
+        st2 = init_st[weights[n_w - 2] as i64];
+        st1 = init_st[weights[n_w - 1] as i64];
+    }
+    var bbuf: u8[>..] = [];
+    var bbw = compress_core::BitWriter {};
+    var k = n_w - 3;
+    while k >= 0 {
+        let sym = weights[k] as i64;
+        if (k & 1) == 0 {
+            let idx = sym * 32 + st1;
+            let pst = enc_prev[idx] as i64;
+            let nb = enc_nb[idx] as i64;
+            let bits = st1 - ft.table[pst].base;
+            compress_core::bw_put(bbw, bbuf, bits as! u64, nb);
+            st1 = pst;
+        } else {
+            let idx = sym * 32 + st2;
+            let pst = enc_prev[idx] as i64;
+            let nb = enc_nb[idx] as i64;
+            let bits = st2 - ft.table[pst].base;
+            compress_core::bw_put(bbw, bbuf, bits as! u64, nb);
+            st2 = pst;
+        }
+        k -= 1;
+    }
+    compress_core::bw_put(bbw, bbuf, st2 as! u64, acc_log);
+    compress_core::bw_put(bbw, bbuf, st1 as! u64, acc_log);
+    compress_core::bw_put(bbw, bbuf, 1, 1);
+    compress_core::bw_flush_all(bbw, bbuf);
+
+    let comp_sz = hdr.len + bbuf.len;
+    if comp_sz <= 0 || comp_sz >= 128 { return false; }
+    out.push(comp_sz as! u8);
+    out.append(hdr[..]);
+    out.append(bbuf[..]);
+    return true;
+}
+
 // Emits RFC 8878 §4.2 literals section: RLE (`ltype=1`), Huffman (`ltype=2`, 1-stream or 4-stream),
 // or Raw (`ltype=0`) fallback whenever smaller.
 fn emit_literals_section(lits: const u8[:], payload: u8[>..]&, hbuf: u8[>..]&) {
@@ -1852,11 +2008,9 @@ fn emit_literals_section(lits: const u8[:], payload: u8[>..]&, hbuf: u8[>..]&) {
             est_bits += freqs[s] * l;
         }
     }
-    let direct_hdr = 1 + ((last_nz + 1) >> 1);
+    let est_hdr: i64 = if last_nz <= 128 { 1 + ((last_nz + 1) >> 1) } else { 72 };
     let raw_hdr: i64 = if lsz < 4096 { 2 } else { 3 };
-    // Direct 4-bit weights representation (`hb = 127 + n_w` in 128..255) covers symbols `0..=128`
-    // (100% of ASCII/JSON/UTF-8 text); binary literals with symbols > 128 fall back cleanly to Raw.
-    if max_l == 0 || last_nz == 0 || last_nz > 128 || ((est_bits >> 3) + direct_hdr + 16) >= (lsz + raw_hdr) {
+    if max_l == 0 || last_nz == 0 || ((est_bits >> 3) + est_hdr + 16) >= (lsz + raw_hdr) {
         emit_raw_lits(lits, payload);
         return;
     }
@@ -1892,15 +2046,23 @@ fn emit_literals_section(lits: const u8[:], payload: u8[>..]&, hbuf: u8[>..]&) {
     }
 
     hbuf.clear();
-    // Direct 4-bit weights header (`hb = 127 + n_w >= 128`, `n_w = last_nz`).
     let n_w = last_nz;
-    hbuf.push((127 + n_w) as! u8);
-    var wi: i64 = 0;
-    while wi < n_w {
-        let hi = weights[wi] << 4;
-        let lo: u8 = if wi + 1 < n_w { weights[wi + 1] } else { 0 };
-        hbuf.push(hi | lo);
-        wi += 2;
+    if n_w <= 128 {
+        // Direct 4-bit weights header (`hb = 127 + n_w >= 128`, `n_w = last_nz`).
+        hbuf.push((127 + n_w) as! u8);
+        var wi: i64 = 0;
+        while wi < n_w {
+            let hi = weights[wi] << 4;
+            let lo: u8 = if wi + 1 < n_w { weights[wi + 1] } else { 0 };
+            hbuf.push(hi | lo);
+            wi += 2;
+        }
+    } else {
+        // RFC 8878 §4.2.1.2 FSE-compressed Huffman weights (`hb = comp_sz < 128`) for UTF-8/binary!
+        if !fse_write_huff_weights(weights[..], n_w, hbuf) {
+            emit_raw_lits(lits, payload);
+            return;
+        }
     }
 
     let use_4 = lsz >= 1024;

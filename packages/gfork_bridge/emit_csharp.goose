@@ -263,6 +263,18 @@ fn emit_csharp_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&,
                 format(out, "ref TState state, ", cls, "SpanVisitor<", ret_elem_cs, ", TState> visitor)\n    {\n");
             }
             if !fast_gc { out.append("        GooseClearError();\n"); }
+            for pa in 0..m.params.len {
+                let pma = m.params[pa];
+                if pma.fn_idx != fi || (!pma.is_const_slice && !pma.is_mut_slice) { continue; }
+                for pb in pa + 1..m.params.len {
+                    let pmb = m.params[pb];
+                    if pmb.fn_idx != fi || (!pmb.is_const_slice && !pmb.is_mut_slice) { continue; }
+                    if !pma.is_distinct && !pmb.is_distinct { continue; }
+                    var ida: u8[>..] = []; cs_ident(abi_model::sget(pool, pma.name_idx), ida);
+                    var idb: u8[>..] = []; cs_ident(abi_model::sget(pool, pmb.name_idx), idb);
+                    format(out, "        if (MemoryMarshal.AsBytes(", ida, ").Overlaps(MemoryMarshal.AsBytes(", idb, "))) throw new ArgumentException(\"distinct slice overlap: ", ida, " and ", idb, "\");\n");
+                }
+            }
             for pm in m.params {
                 if pm.fn_idx != fi || (!pm.is_const_slice && !pm.is_mut_slice) { continue; }
                 var pid: u8[>..] = [];
@@ -324,6 +336,18 @@ fn emit_csharp_source(m: const abi_model::AbiModel&, pool: const csr::CsrBytes&,
             }
             out.append(")\n    {\n");
             if !fast_gc { out.append("        GooseClearError();\n"); }
+            for pa in 0..m.params.len {
+                let pma = m.params[pa];
+                if pma.fn_idx != fi || (!pma.is_const_slice && !pma.is_mut_slice) { continue; }
+                for pb in pa + 1..m.params.len {
+                    let pmb = m.params[pb];
+                    if pmb.fn_idx != fi || (!pmb.is_const_slice && !pmb.is_mut_slice) { continue; }
+                    if !pma.is_distinct && !pmb.is_distinct { continue; }
+                    var ida: u8[>..] = []; cs_ident(abi_model::sget(pool, pma.name_idx), ida);
+                    var idb: u8[>..] = []; cs_ident(abi_model::sget(pool, pmb.name_idx), idb);
+                    format(out, "        if (MemoryMarshal.AsBytes(", ida, ").Overlaps(MemoryMarshal.AsBytes(", idb, "))) throw new ArgumentException(\"distinct slice overlap: ", ida, " and ", idb, "\");\n");
+                }
+            }
             for pm in m.params {
                 if pm.fn_idx != fi || (!pm.is_const_slice && !pm.is_mut_slice) { continue; }
                 var pid: u8[>..] = [];

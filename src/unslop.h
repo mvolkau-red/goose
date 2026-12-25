@@ -506,7 +506,7 @@ inline bool IsExemptDeadNode(Node *dead) {
 }
 
 inline bool IsU5Exempt(const Ast &ast, const SFunction *sf) {
-    if (!sf || !sf->body || sf->isextern || sf->isexport || sf->is_top || sf->ispar ||
+    if (!sf || !sf->body || sf->isextern || sf->isexport || sf->is_top ||
         sf->isnested || sf->iscoro || sf->coro != nullptr || sf->isthread ||
         (!sf->params.empty() && sf->params[0].name == "frame#") ||
         sf->broken || sf->brokensig) return true;

@@ -228,14 +228,20 @@ pure fn bf_hashes(h: u64, seg_len: u32, seg_len_mask: u32, seg_cnt_len: u32) -> 
 }
 
 pure fn bf_choose_params(n: i64) -> u32, u32, u32, i64 {
+    // Graf-Lemire 3-wise Binary Fuse segment sizing (`seg_len = 1 << floor(log(n)/log(3.33) + 2.25)`):
+    // keeps peeling at 1-2 attempts across all n (eliminates 65,536-key 124.7 ms retry cliff!).
     var sl: u32 = 16;
-    if n > 1048576 { sl = 4096; }
-    else if n > 65536 { sl = 1024; }
-    else if n > 4096 { sl = 256; }
-    else if n > 256 { sl = 64; }
+    if n >= 1048576 { sl = 16384; }
+    else if n >= 262144 { sl = 8192; }
+    else if n >= 65536 { sl = 2048; }
+    else if n >= 16384 { sl = 1024; }
+    else if n >= 4096 { sl = 512; }
+    else if n >= 1024 { sl = 256; }
+    else if n >= 256 { sl = 64; }
     let sl_i = sl as i64;
-    // Graf-Lemire 3-wise sizing: ~1.14x at scale, slightly looser for tiny n so peeling succeeds in 1-2 tries.
-    var cap = if n >= 4096 { (n * 115) / 100 + 2 * sl_i } else { (n * 130) / 100 + 3 * sl_i };
+    var cap = if n >= 65536 { (n * 114) / 100 + 2 * sl_i }
+              else if n >= 1024 { (n * 118) / 100 + 2 * sl_i }
+              else { (n * 130) / 100 + 3 * sl_i };
     let rem = cap % sl_i;
     if rem != 0 { cap += sl_i - rem; }
     if cap < 3 * sl_i { cap = 3 * sl_i; }
@@ -274,9 +280,9 @@ fn bf_peel_core(uniq: const u64[:], stack_h: u64[>..]&, stack_pos: u32[>..]&) ->
     var alone: u32[>..] = [];
     var seed: u64 = 0x726B2B9D438B9D4D;
     for attempt in 0..64 {
-        if attempt == 24 || attempt == 44 {
-            // Widen capacity slightly on rare adversarial seed collisions so build never fails.
-            cap += (sl as i64) * 4;
+        if attempt == 4 || attempt == 12 || attempt == 28 {
+            // Widen capacity early on rare adversarial seed collisions so build stays fast & never fails.
+            cap += (sl as i64) * 2;
             let seg_cnt = (cap / sl) as! u32;
             scl = (seg_cnt - 2) * sl;
         }

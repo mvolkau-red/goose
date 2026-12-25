@@ -4,7 +4,13 @@
 // + Fail-Closed `--verdict=full --spec-lock` + `gfork_opt::SaviTest` Early-Kill + `cas` Caching!
 namespace gfork_evolve;
 
-import math, os, time, proc, blake3, cas, prof, gfork_opt, gfork_search, smoothe, pattern_rag, synth;
+import math, os, time, proc, blake3, cas, prof, gfork_opt, gfork_search, gfork_search.code_features, smoothe, pattern_rag, synth;
+
+// Stage 48C (`CP-159`): Target-aware anti-golfing policy (`StrictGoose` default vs `ExternalCompact` for JS/WASM).
+enum AntiGolfPolicy {
+    StrictGoose,
+    ExternalCompact,
+}
 
 // ============================================================================
 // 1. Law-2 Anti-Golfing Gate (Zero Reward-Hacking / Readability & Shield Preservation)
@@ -110,8 +116,8 @@ pure fn detect_source_shields(code: const u8[:]) -> u32 {
     return mask;
 }
 
-fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
-                      pmu_speedup: f64, out: AntiGolfReport&) -> bool {
+fn check_anti_golfing_with(base_src: const u8[:], cand_src: const u8[:],
+                           pmu_speedup: f64, policy: AntiGolfPolicy, out: AntiGolfReport&) -> bool {
     out.ok = true;
     out.reason.clear();
     if cand_src.len == 0 {
@@ -196,16 +202,29 @@ fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
     out.max_line_len = max_len;
     out.avg_ident_len = avg_id;
 
-    if max_len > 200 || max_semis >= 5 {
-        out.ok = false;
-        out.reason.append("Law-2 anti-golfing: excessive line density");
-        return false;
-    }
-    if id_cnt >= 8 && avg_id < 2.2 {
-        out.ok = false;
-        out.reason.append("Law-2 anti-golfing: obfuscated short identifiers");
-        return false;
-    }
+    match policy {
+        .StrictGoose => {
+            if max_len > 200 || max_semis >= 5 {
+                out.ok = false;
+                out.reason.append("Law-2 anti-golfing: excessive line density");
+                return false;
+            }
+            if id_cnt >= 8 && avg_id < 2.2 {
+                out.ok = false;
+                out.reason.append("Law-2 anti-golfing: obfuscated short identifiers");
+                return false;
+            }
+        },
+        .ExternalCompact => {
+            // Compact JS/TS/WASM sources (e.g. `dmax.js`) allow denser single-line helpers,
+            // but still reject runaway line-bloat (>2.5x) or minified 1-line dumps (>4096 chars/line).
+            if max_len > 4096 {
+                out.ok = false;
+                out.reason.append("ExternalCompact anti-golfing: single-line minified dump rejected");
+                return false;
+            }
+        },
+    };
     // NaN-safe bloat check: `!(pmu_speedup >= 1.15)` rejects NaN!
     if b_lines >= 4 && c_lines * 10 > b_lines * 25 && !(pmu_speedup >= 1.15) {
         out.ok = false;
@@ -225,6 +244,11 @@ fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
         }
     }
     return true;
+}
+
+fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
+                      pmu_speedup: f64, out: AntiGolfReport&) -> bool {
+    return check_anti_golfing_with(base_src, cand_src, pmu_speedup, AntiGolfPolicy.StrictGoose, out);
 }
 
 // ============================================================================
@@ -373,6 +397,146 @@ fn policy_update_loo_rb(p: DiscretePolicy&, legal_mask: u32,
     for a in 0..MAX_EVOLVE_ACTIONS {
         if ((legal_mask >> (a as! u32)) & 1) != 0 {
             let nl = p.logits[a] + step * grad[a];
+            if is_finite_f64(nl) {
+                p.logits[a] = if nl < -8.0 { -8.0 } else if nl > 8.0 { 8.0 } else { nl };
+            }
+        }
+    }
+    return true;
+}
+
+// Stage 48C (`CP-159`): Generalized `DynPolicy` supporting up to 32 discrete rewrite/schedule actions
+// (lifts `MAX_EVOLVE_ACTIONS = 8` for multi-pass JS/SQL/kernel superopt while keeping `DiscretePolicy` intact!).
+const MAX_EVOLVE_ACTIONS_EXT: i64 = 32;
+
+struct DynPolicy {
+    n_actions:   i64     = 8,
+    logits:      f64[32] = [0.0; 32],
+    welford_n:   i64     = 0,
+    welford_mu:  f64     = 0.0,
+    welford_m2:  f64     = 0.0,
+    lr:          f64     = 0.2,
+    rng_state:   u64     = 0x48C0E7015EED0002,
+}
+
+pure fn dyn_policy_init(n_actions: i64, lr: f64 = 0.2, seed: u64 = 1) -> DynPolicy {
+    let n = if n_actions < 1 { 1 } else if n_actions > MAX_EVOLVE_ACTIONS_EXT { MAX_EVOLVE_ACTIONS_EXT } else { n_actions };
+    return DynPolicy {
+        n_actions: n,
+        lr: if is_finite_f64(lr) && lr > 0.0 { lr } else { 0.2 },
+        rng_state: 0x48C0E7015EED0002 ^ seed,
+    };
+}
+
+fn dyn_policy_probs_legal(p: const DynPolicy&, legal_mask: u64, probs_out: f64[:]) -> i64 {
+    let n = if p.n_actions < MAX_EVOLVE_ACTIONS_EXT { p.n_actions } else { MAX_EVOLVE_ACTIONS_EXT };
+    if n <= 0 || probs_out.len < n { return 0; }
+    var n_legal: i64 = 0;
+    var max_l: f64 = -1.0e30;
+    for a in 0..n {
+        probs_out[a] = 0.0;
+        if ((legal_mask >> (a as! u64)) & 1) != 0 {
+            n_legal += 1;
+            let lv = safe_finite(p.logits[a], 0.0);
+            if lv > max_l { max_l = lv; }
+        }
+    }
+    if n_legal == 0 { return 0; }
+    var z: f64 = 0.0;
+    for a in 0..n {
+        if ((legal_mask >> (a as! u64)) & 1) != 0 {
+            let arg = safe_finite(p.logits[a], 0.0) - max_l;
+            let w = if arg > -700.0 && arg <= 0.0 { exp(arg) } else { 0.0 };
+            probs_out[a] = w;
+            z += w;
+        }
+    }
+    if z > 0.0 {
+        let inv = 1.0 / z;
+        for a in 0..n { probs_out[a] *= inv; }
+    } else {
+        let u = 1.0 / n_legal;
+        for a in 0..n {
+            if ((legal_mask >> (a as! u64)) & 1) != 0 { probs_out[a] = u; }
+        }
+    }
+    return n_legal;
+}
+
+fn dyn_policy_sample_legal(p: DynPolicy&, legal_mask: u64) -> i64 {
+    let n = if p.n_actions < MAX_EVOLVE_ACTIONS_EXT { p.n_actions } else { MAX_EVOLVE_ACTIONS_EXT };
+    if n <= 0 { return -1; }
+    var probs: f64[32] = [0.0; 32];
+    let nl = dyn_policy_probs_legal(p, legal_mask, probs[..]);
+    if nl == 0 { return -1; }
+    let u = ((policy_next_u64(p.rng_state) >> 11) as f64) * (1.0 / 9007199254740992.0);
+    var cdf: f64 = 0.0;
+    var last_legal: i64 = -1;
+    for a in 0..n {
+        if ((legal_mask >> (a as! u64)) & 1) != 0 {
+            last_legal = a;
+            cdf += probs[a];
+            if u <= cdf { return a; }
+        }
+    }
+    return last_legal;
+}
+
+fn dyn_policy_update_loo_rb(p: DynPolicy&, legal_mask: u64,
+                            actions: const i64[:], rewards: const f64[:]) -> bool {
+    let k = actions.len;
+    let n = p.n_actions;
+    if k < 2 || rewards.len != k || n <= 0 || n > MAX_EVOLVE_ACTIONS_EXT || !is_finite_f64(p.lr) || p.lr <= 0.0 {
+        return false;
+    }
+    var probs: f64[32] = [0.0; 32];
+    if dyn_policy_probs_legal(p, legal_mask, probs[..]) == 0 { return false; }
+    var min_r: f64 = 1.0e100;
+    var max_r: f64 = -1.0e100;
+    var legal_cnt: i64 = 0;
+    for i in 0..k {
+        let r = rewards[i];
+        if !is_finite_f64(r) { return false; }
+        let ai = actions[i];
+        if ai >= 0 && ai < n && ((legal_mask >> (ai as! u64)) & 1) != 0 {
+            if r < min_r { min_r = r; }
+            if r > max_r { max_r = r; }
+            legal_cnt += 1;
+        }
+    }
+    if legal_cnt < 2 || (max_r - min_r) <= 1.0e-12 { return false; }
+    var sum_r: f64 = 0.0;
+    for i in 0..k {
+        let ai = actions[i];
+        if ai < 0 || ai >= n || ((legal_mask >> (ai as! u64)) & 1) == 0 { continue; }
+        let r = rewards[i];
+        sum_r += r;
+        p.welford_n += 1;
+        let delta = r - p.welford_mu;
+        p.welford_mu += delta / p.welford_n;
+        p.welford_m2 += delta * (r - p.welford_mu);
+    }
+    let var_r = if p.welford_n > 1 { p.welford_m2 / (p.welford_n - 1) } else { 1.0 };
+    let std_r = sqrt(if is_finite_f64(var_r) && var_r > 1.0e-8 { var_r } else { 1.0e-8 });
+    var grad: f64[32] = [0.0; 32];
+    let inv_km1 = 1.0 / (legal_cnt - 1);
+    for i in 0..k {
+        let ai = actions[i];
+        if ai < 0 || ai >= n || ((legal_mask >> (ai as! u64)) & 1) == 0 { continue; }
+        let ri = rewards[i];
+        let b_loo = (sum_r - ri) * inv_km1;
+        let adv = (ri - b_loo) / std_r;
+        for a in 0..n {
+            if ((legal_mask >> (a as! u64)) & 1) != 0 {
+                let ind: f64 = if a == ai { 1.0 } else { 0.0 };
+                grad[a] += adv * (ind - probs[a]);
+            }
+        }
+    }
+    let step = (if p.lr > 10.0 { 10.0 } else { p.lr }) / legal_cnt;
+    for a in 0..n {
+        if ((legal_mask >> (a as! u64)) & 1) != 0 {
+            let nl = safe_finite(p.logits[a], 0.0) + step * grad[a];
             if is_finite_f64(nl) {
                 p.logits[a] = if nl < -8.0 { -8.0 } else if nl > 8.0 { 8.0 } else { nl };
             }
@@ -635,28 +799,13 @@ fn verify_candidate_with_spec_lock(gbin: const u8[:], cand_file: const u8[:],
     return extract_spec_lock_hex(out_json[..], got_hex) && synth_bytes_eq(got_hex[..], spec_lock_hex);
 }
 
-// Emits a plain git-reviewable unified diff between `base_src` and `cand_src`.
+// Emits a minimal git-reviewable Myers unified diff (`CP-160`) between `base_src` and `cand_src`.
 fn build_unified_diff(file_path: const u8[:], base_src: const u8[:], cand_src: const u8[:], out: u8[>..]&) {
     out.clear();
-    out.append(str("--- a/", file_path, "\n+++ b/", file_path, "\n@@ -1 +1 @@\n")[..]);
-    var pos: i64 = 0;
-    while pos < base_src.len {
-        var eol = pos;
-        while eol < base_src.len && base_src[eol] != '\n' { eol += 1; }
-        out.push('-');
-        out.append(base_src[pos..eol]);
-        out.push('\n');
-        pos = if eol < base_src.len { eol + 1 } else { base_src.len };
-    }
-    pos = 0;
-    while pos < cand_src.len {
-        var eol = pos;
-        while eol < cand_src.len && cand_src[eol] != '\n' { eol += 1; }
-        out.push('+');
-        out.append(cand_src[pos..eol]);
-        out.push('\n');
-        pos = if eol < cand_src.len { eol + 1 } else { cand_src.len };
-    }
+    var hunks: u8[>..] = [];
+    let _ = code_features::myers_diff_lines(base_src, cand_src, hunks);
+    format(out, "--- a/", file_path, "\n+++ b/", file_path, "\n");
+    out.append(hunks[..]);
 }
 
 // Zero-config `gfork_evolve::optimize(file, fn_name, cand_src, ...)`:
@@ -704,7 +853,7 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     var seeds: StructuralSeed[>..] = [];
     res.seeds_found = parse_structural_seeds_json(u_out[..], fn_name, seeds);
     var chosen: i64[>..] = [];
-    let _, _ = statewalk_dp_select(seeds[..], cfg.reg_budget, chosen);
+    let est_gain, _ = statewalk_dp_select(seeds[..], cfg.reg_budget, chosen);
     res.seeds_selected = chosen.len;
 
     // 3. Query Tier-B Pattern-RAG (`tenant=1`, zero-neural `<0.25 ms`) with target's §8.2 shields enforced!
@@ -717,27 +866,9 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
         res.rag_hits = hits.len;
     }
 
-    // 4. Always-valid `SAVI` PMU gate (`CP-013` fail-closed: rejects `n_samp == 0`, `n_samp < 10`, non-finite, or !savi_ok!).
-    let safe_alpha = if is_finite_f64(cfg.alpha) && cfg.alpha > 0.0 && cfg.alpha <= 0.5 { cfg.alpha } else { 0.05 };
-    var savi = gfork_opt::savi_init(safe_alpha);
-    var bad_samp = base_samples.len < 10 || base_samples.len != cand_samples.len;
-    let n_samp = if bad_samp { 0 } else { base_samples.len };
-    var sum_base: f64 = 0.0;
-    var sum_cand: f64 = 0.0;
-    var savi_ok = false;
-    for i in 0..n_samp {
-        let b_ns = base_samples[i];
-        let c_ns = cand_samples[i];
-        if !is_finite_f64(b_ns) || !is_finite_f64(c_ns) || b_ns <= 0.0 || c_ns <= 0.0 {
-            bad_samp = true;
-            break;
-        }
-        sum_base += b_ns;
-        sum_cand += c_ns;
-        if gfork_opt::savi_update_pair(savi, c_ns, b_ns) { savi_ok = true; }
-    }
-    let speedup = if !bad_samp && sum_cand > 0.0 && sum_base > 0.0 { sum_base / sum_cand } else { 0.0 };
-    if bad_samp || speedup < 1.0 || !savi_ok {
+    // 4. Always-valid `SAVI` PMU gate via canonical `savi_eval_speedup` (`CP-159` dedup!).
+    let savi_pass, speedup = savi_eval_speedup(base_samples, cand_samples, cfg.alpha);
+    if !savi_pass {
         res.savi_rejected = true;
     }
 
@@ -765,9 +896,50 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     if res.verdict_pass && !res.savi_rejected {
         res.accepted = true;
         build_unified_diff(file, base_src[..], cand_src, res.diff_out);
+        if chosen.len > 0 || hits.len > 0 {
+            format(res.diff_out, "# evolve_meta: seeds_selected=", chosen.len,
+                   " est_gain_ns=", est_gain, " rag_hits=", hits.len, "\n");
+        }
         var ckey: u8[>..] = [];
         cas::key_hex2("evolve.v1", res.spec_lock_hex[..], dig_hex[..], ckey);
         let _ = cas::put(ckey[..], "diff", res.diff_out[..]);
     }
     return true;
+}
+
+// ============================================================================
+// CP-190a (`E5-3`): `GEPA-Compiler` Blame-Tag Mutation & 25% Pareto-Merge Crossover
+// ============================================================================
+
+const GEPA_BLAME_SPILL: u32 = 1;
+const GEPA_BLAME_DSB:   u32 = 2;
+const GEPA_BLAME_JCC:   u32 = 4;
+const GEPA_BLAME_ALIAS: u32 = 8;
+
+// Maps structured compiler blame tags (`SPILL`/`DSB`/`JCC`/`ALIAS`) to prioritized mutation family IDs
+// (`0=reduce_unroll_register_pressure`, `1=shrink_cold_split_dsb`, `2=branchless_select`, `3=add_distinct_chunk`).
+pure fn gepa_blame_to_action(blame_mask: u32, step: i64) -> i64 {
+    if (blame_mask & GEPA_BLAME_ALIAS) != 0 { return 3; }
+    if (blame_mask & GEPA_BLAME_SPILL) != 0 { return 0; }
+    if (blame_mask & GEPA_BLAME_DSB) != 0 { return 1; }
+    if (blame_mask & GEPA_BLAME_JCC) != 0 { return 2; }
+    return step & 3;
+}
+
+// 25% Pareto-merge crossover over two Rank-0 `QdArchive` knob vectors (`out_k`), steered by compiler blame tags!
+fn gepa_pareto_merge_knobs(a: const f64[:], b: const f64[:], blame_mask: u32, step: i64, out_k: f64[:]) {
+    let d = min(a.len, min(b.len, out_k.len));
+    if (step & 3) == 0 {
+        for i in 0..d {
+            let v = 0.5 * (a[i] + b[i]);
+            out_k[i] = if is_finite(v) { clamp(v, 0.0, 1.0) } else { 0.5 };
+        }
+    } else {
+        for i in 0..d {
+            out_k[i] = if is_finite(a[i]) { clamp(a[i], 0.0, 1.0) } else { 0.5 };
+        }
+    }
+    if d >= 1 && (blame_mask & GEPA_BLAME_SPILL) != 0 { out_k[0] = clamp(out_k[0] * 0.5, 0.0, 1.0); }
+    if d >= 2 && (blame_mask & GEPA_BLAME_DSB) != 0   { out_k[1] = clamp(out_k[1] * 0.5, 0.0, 1.0); }
+    if d >= 4 && (blame_mask & GEPA_BLAME_JCC) != 0   { out_k[3] = 1.0; }
 }

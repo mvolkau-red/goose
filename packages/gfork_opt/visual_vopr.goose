@@ -27,7 +27,7 @@ pure fn vis_srgb_to_lin(c: f64) -> f64 {
     let x = clamp(c, 0.0, 1.0);
     if x <= 0.04045 { return x / 12.92; }
     let t = (x + 0.055) / 1.055;
-    return t * t * sqrt(sqrt(t * t * t * 0.4 + 0.6 * t * t));
+    return exp(log(max(t, 1e-12)) * 2.4);
 }
 
 pure fn vis_lin_to_srgb(c: f64) -> f64 {
@@ -163,7 +163,6 @@ struct VisualThresholds {
     min_cohesion:   f64 = 0.80,  // I2b: >=80% of an instance's hits must come from 1 slot
     min_edge_cov:   f64 = 0.58,  // I3: 2-px inner boundary completeness floor
     max_fg_bleed:   f64 = 0.05,  // % of FG pixels overwritten (0.05%)
-    min_ad_lc:      f64 = 14.0,  // I7: minimum polite ad contrast vs exterior surround
     max_ad_lc:      f64 = 72.0,  // I7: maximum polite ad contrast (dm-style cinema ceiling; no neon glare!)
     max_clutter:    f64 = 0.14,  // I7: background feature-congestion ceiling
 }
@@ -212,18 +211,39 @@ pure fn vis_bgra_b(p: u32) -> f64 { return (p & 255) * (1.0 / 255.0); }
 fn audit_quad_geometry(slot_id: i64, seed: u64, frame: i64,
                        qx: const f64[4]&, qy: const f64[4]&,
                        h: const f64[8]&, rep: VisualReport&) -> f64 {
+    for i in 0..4 {
+        if !is_finite(qx[i]) || !is_finite(qy[i]) {
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_QUAD_TWIST, slot_id: slot_id, seed: seed, frame: frame,
+                measured: -1.0, bound: 0.0, bbox: [0, 0, 0, 0], ..
+            });
+            rep.rho = min(rep.rho, -0.5);
+            return -0.5;
+        }
+    }
+    for i in 0..8 {
+        if !is_finite(h[i]) {
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_QUAD_TWIST, slot_id: slot_id, seed: seed, frame: frame,
+                measured: -1.0, bound: 0.0, bbox: [0, 0, 0, 0], ..
+            });
+            rep.rho = min(rep.rho, -0.5);
+            return -0.5;
+        }
+    }
     var min_r = 1.0;
     // 1. Strict CW convexity in image coords (`+y` down -> CW turn has cross2d > 0)
     for i in 0..4 {
         let j = (i + 1) & 3;
         let k = (i + 2) & 3;
         let cr = (qx[j] - qx[i]) * (qy[k] - qy[i]) - (qy[j] - qy[i]) * (qx[k] - qx[i]);
-        if cr <= 1.0e-3 {
+        if !(cr > 1.0e-3) {
             min_r = min(min_r, -0.5);
             push_vis_finding(rep, VisualFinding {
                 code: VDEF_QUAD_TWIST, slot_id: slot_id, seed: seed, frame: frame,
-                measured: cr, bound: 0.0,
-                bbox: [qx[i] as! i64, qy[i] as! i64, qx[k] as! i64, qy[k] as! i64], ..
+                measured: if is_finite(cr) { cr } else { -1.0 }, bound: 0.0,
+                bbox: [clamp(qx[i], -1e6, 1e6) as! i64, clamp(qy[i], -1e6, 1e6) as! i64,
+                       clamp(qx[k], -1e6, 1e6) as! i64, clamp(qy[k], -1e6, 1e6) as! i64], ..
             });
             break;
         }
@@ -236,12 +256,14 @@ fn audit_quad_geometry(slot_id: i64, seed: u64, frame: i64,
             + (h[1] * h[5] - h[2] * h[4]) * h[6]
             + (h[2] * h[3] - h[0] * h[5]) * h[7];
     let det_j = if abs(wn) > 1.0e-5 { num / (wn * wn * wn) } else { -1.0 };
-    if det_j <= 0.0 {
+    if !(det_j > 0.0) {
         min_r = min(min_r, -0.5);
+        let cxi = clamp(cx, -1e6, 1e6) as! i64;
+        let cyi = clamp(cy, -1e6, 1e6) as! i64;
         push_vis_finding(rep, VisualFinding {
             code: VDEF_QUAD_TWIST, slot_id: slot_id, seed: seed, frame: frame,
-            measured: det_j, bound: 0.0,
-            bbox: [cx as! i64 - 8, cy as! i64 - 8, cx as! i64 + 8, cy as! i64 + 8], ..
+            measured: if is_finite(det_j) { det_j } else { -1.0 }, bound: 0.0,
+            bbox: [cxi - 8, cyi - 8, cxi + 8, cyi + 8], ..
         });
     }
     rep.rho = min(rep.rho, min_r);
@@ -259,10 +281,10 @@ fn audit_visual_frame(rgba: const u32[:], gt_inst: const u16[:], pred_slot: cons
                       seed: u64, frame: i64, th: const VisualThresholds&,
                       rep: VisualReport&) -> f64 {
     rep = VisualReport {};
-    if w < 8 || h < 8 || rgba.len < w * h { return -1.0; }
-    let has_gt = gt_inst.len >= w * h;
-    let has_pred = pred_slot.len >= w * h;
-    let has_fg = fg_mask.len >= w * h;
+    if w < 8 || h < 8 || w > 65536 || h > 65536 || rgba.len / w < h { return -1.0; }
+    let has_gt = gt_inst.len / w >= h;
+    let has_pred = pred_slot.len / w >= h;
+    let has_fg = fg_mask.len / w >= h;
 
     var gt_tot:   i64[VIS_MAX_INST] = [0; VIS_MAX_INST];
     var gt_hit:   i64[VIS_MAX_INST] = [0; VIS_MAX_INST];
@@ -291,13 +313,15 @@ fn audit_visual_frame(rgba: const u32[:], gt_inst: const u16[:], pred_slot: cons
         var x: i64 = 2;
         while x < w - 2 {
             let i = row + x;
-            let k: i64 = if has_gt { min(VIS_MAX_INST - 1, gt_inst[i]) } else { 0 };
-            let s: i64 = if has_pred { min(VIS_MAX_SLOT - 1, pred_slot[i]) } else { 0 };
+            let raw_k: i64 = if has_gt { gt_inst[i] } else { 0 };
+            let raw_s: i64 = if has_pred { pred_slot[i] } else { 0 };
+            let k: i64 = if raw_k > 0 && raw_k < VIS_MAX_INST { raw_k } else { 0 };
+            let s: i64 = if raw_s > 0 && raw_s < VIS_MAX_SLOT { raw_s } else { 0 };
             let fg: i64 = if has_fg { fg_mask[i] } else { 0 };
 
             if fg != 0 {
                 fg_tot += 1;
-                if s > 0 { fg_bleed += 1; }
+                if raw_s > 0 { fg_bleed += 1; }
             } else if k > 0 {
                 gt_tot[k] += 1;
                 if x < ibx0[k] { ibx0[k] = x; }
@@ -306,8 +330,8 @@ fn audit_visual_frame(rgba: const u32[:], gt_inst: const u16[:], pred_slot: cons
                 if y > iby1[k] { iby1[k] = y; }
                 if s > 0 { gt_hit[k] += 1; }
                 // 2-px inner boundary detector (`I3`): any 2-px neighbor has a different `gt_inst`!
-                let is_bdr = (gt_inst[i - 2] != k) || (gt_inst[i + 2] != k)
-                          || (gt_inst[i - 2 * w] != k) || (gt_inst[i + 2 * w] != k);
+                let is_bdr = (gt_inst[i - 2] != raw_k) || (gt_inst[i + 2] != raw_k)
+                          || (gt_inst[i - 2 * w] != raw_k) || (gt_inst[i + 2 * w] != raw_k);
                 if is_bdr {
                     gt_edge[k] += 1;
                     if s > 0 { gt_ehit[k] += 1; }
@@ -509,8 +533,9 @@ fn audit_visual_frame(rgba: const u32[:], gt_inst: const u16[:], pred_slot: cons
 //    Zero-token-waste structured findings + culprit bbox + deterministic fix guidance!
 // ============================================================================
 fn vis_append_f2(out: u8[>..]&, v: f64) {
+    if !is_finite(v) { out.append("0.00"); return; }
     let neg = v < 0.0;
-    let av = if neg { -v } else { v };
+    let av = min(if neg { -v } else { v }, 1.0e15);
     let sc = (av * 100.0 + 0.5) as! i64;
     if neg && sc > 0 { out.push('-'); }
     out.append(str(sc / 100, ".", (sc / 10) % 10, sc % 10)[..]);
@@ -528,9 +553,11 @@ fn format_agent_packet(rep: const VisualReport&) -> u8[>..] {
     out.append(",\"ad_ext_apca\":"); vis_append_f2(out, rep.ad_ext_apca);
     out.append(",\"findings\":[");
     var omitted: i64 = 0;
+    var emitted: i64 = 0;
     for i in 0..rep.n_findings {
         if out.len > 3600 { omitted += 1; continue; }
-        if i > 0 { out.push(','); }
+        if emitted > 0 { out.push(','); }
+        emitted += 1;
         let f = rep.findings[i];
         out.append("{\"code\":"); out.append(str(f.code)[..]);
         out.append(",\"name\":\""); out.append(visual_defect_name(f.code));

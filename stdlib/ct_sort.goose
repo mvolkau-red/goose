@@ -7,24 +7,30 @@ namespace ct_sort;
 
 import std, secret;
 
-// Track 39B-F*: Branchless borrow-mask conditional swap with ZERO plain `bool` `>` comparisons
-// before the compiler asm barrier (`secret::u64_lt_raw_mask` -> `gs_ct_barrier_u64`).
+// Track 39B-F* + CP-201: Branchless borrow-mask conditional swap with opaque compiler asm
+// barriers (`secret::u64_wrap` -> `gs_ct_barrier_u64`) on inputs, mask, and outputs so LLVM
+// `SelectOptimize` / Clang `--cpu=native` can never fold `(va ^ vb) & m` into a branch or
+// skip conditional stores under `dudect`!
 @constant_time("strict")
 inline fn ct_cswap_gt_u64(a: u64&, b: u64&) {
-    let m = secret::u64_lt_raw_mask(b, a);
-    let diff = (a ^ b) & m;
-    a ^= diff;
-    b ^= diff;
+    let va = secret::u64_expose(secret::u64_wrap(a));
+    let vb = secret::u64_expose(secret::u64_wrap(b));
+    let m = secret::u64_expose(secret::u64_wrap(secret::u64_lt_raw_mask(vb, va)));
+    let diff = secret::u64_expose(secret::u64_wrap((va ^ vb) & m));
+    a = secret::u64_expose(secret::u64_wrap(va ^ diff));
+    b = secret::u64_expose(secret::u64_wrap(vb ^ diff));
 }
 
 @constant_time("strict")
 inline fn ct_cswap_gt_i64(a: i64&, b: i64&) {
-    let ua = (a as! u64) ^ 0x8000000000000000;
-    let ub = (b as! u64) ^ 0x8000000000000000;
-    let m = secret::u64_lt_raw_mask(ub, ua);
-    let diff = ((a as! u64) ^ (b as! u64)) & m;
-    a = ((a as! u64) ^ diff) as! i64;
-    b = ((b as! u64) ^ diff) as! i64;
+    let ra = secret::u64_expose(secret::u64_wrap(a as! u64));
+    let rb = secret::u64_expose(secret::u64_wrap(b as! u64));
+    let ua = ra ^ 0x8000000000000000;
+    let ub = rb ^ 0x8000000000000000;
+    let m = secret::u64_expose(secret::u64_wrap(secret::u64_lt_raw_mask(ub, ua)));
+    let diff = secret::u64_expose(secret::u64_wrap((ra ^ rb) & m));
+    a = secret::u64_expose(secret::u64_wrap(ra ^ diff)) as! i64;
+    b = secret::u64_expose(secret::u64_wrap(rb ^ diff)) as! i64;
 }
 
 @constant_time("strict")
@@ -255,27 +261,38 @@ fn ct_sort_secret(a: secret::SecretU64[:]) {
 // Zero-allocation oblivious butterfly stream compaction (Goodrich / ORCompact O(N log N)):
 // Moves all elements with `keep[i] != 0` to `vals[0..kept]` preserving order, using caller-supplied
 // `dist` scratch (`dist.len >= vals.len`), wiping `dist` before return. Returns `kept`.
+// CP-202: Hardened with `secret::u64_nz_mask` + `u64_wrap` asm barriers (zero plain `bool`
+// `is_kept`/`move_left` before CT ops — cures the 56.34-sigma Zen 2 `dudect` leak!).
 @constant_time
 fn ct_compact_u64_with_scratch(vals: u64[:], keep: const u8[:], dist: u64[:]) -> i64 {
     let n = vals.len;
     if n == 0 || keep.len != n || dist.len < n { return 0; }
     var drops: u64 = 0;
     for i in 0..n {
-        let is_kept = keep[i] != 0;
-        dist[i] = ct_select(is_kept, drops, 0 as u64);
-        drops += ct_select(is_kept, 0 as u64, 1 as u64);
+        let kept_m = secret::u64_expose(secret::u64_wrap(secret::u64_nz_mask(keep[i])));
+        let drop_m = ~kept_m;
+        dist[i] = secret::u64_expose(secret::u64_wrap(drops & kept_m));
+        drops += drop_m & 1;
     }
     var stride: i64 = 1;
     while stride < n {
         let bit = stride as u64;
         for i in stride..n {
-            let move_left = (dist[i] & bit) != 0;
-            ct_cswap(move_left, vals[i - stride], vals[i]);
-            ct_cswap(move_left, dist[i - stride], dist[i]);
+            let m = secret::u64_expose(secret::u64_wrap(secret::u64_nz_mask(dist[i] & bit)));
+            let va = secret::u64_expose(secret::u64_wrap(vals[i - stride]));
+            let vb = secret::u64_expose(secret::u64_wrap(vals[i]));
+            let dv = secret::u64_expose(secret::u64_wrap((va ^ vb) & m));
+            vals[i - stride] = secret::u64_expose(secret::u64_wrap(va ^ dv));
+            vals[i]          = secret::u64_expose(secret::u64_wrap(vb ^ dv));
+            let da = secret::u64_expose(secret::u64_wrap(dist[i - stride]));
+            let db = secret::u64_expose(secret::u64_wrap(dist[i]));
+            let dd = secret::u64_expose(secret::u64_wrap((da ^ db) & m));
+            dist[i - stride] = secret::u64_expose(secret::u64_wrap(da ^ dd));
+            dist[i]          = secret::u64_expose(secret::u64_wrap(db ^ dd));
         }
         stride <<= 1;
     }
-    for i in 0..n { dist[i] = ct_select(false, dist[i], 0 as u64); }
+    for i in 0..n { dist[i] = secret::u64_expose(secret::u64_wrap(0)); }
     return n - (drops as i64);
 }
 
