@@ -245,6 +245,7 @@ fn emit_router() {
         init_db_fn.append(decl_str(pool, n.owner));
     }
 
+    let all_notes = decl_notes();
     var rspecs: WebRouteEmit[>..] = [];
     var rcount: i64               = 0;
     var cur_sr: i64               = 0;
@@ -316,7 +317,7 @@ fn emit_router() {
                 // DbrRope -> Auto-CSRF Fetch-Metadata on mutating routes (opt-out `#csrf_exempt`) ->
                 // oidc_extract_viewer (#cold 401 including fail-closed `viewer_sub(__v).len == 0` guard) -> RYW -> handler.
                 var csrf_exempt = false;
-                for an in notes {
+                for an in all_notes {
                     if decl_str(pool, an.owner) == rn.owner &&
                        (decl_str(pool, an.name) == "csrf_exempt" || decl_str(pool, an.name) == "web::csrf_exempt") {
                         csrf_exempt = true; break;

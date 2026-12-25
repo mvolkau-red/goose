@@ -917,13 +917,14 @@ fn sdlc_format_charter_slice(st: const SdlcState&, role: const u8[:], agents_hx:
     tmp.push('\n');
     let csum = sdlc_str(st, cr.summary);
     if csum.len > 0 {
-        let cap = utf8_floor_cut(csum, 300);
+        // `53A-STATS`: Raise wake ethos cap 300 -> 400 B (UTF-8 safe, still <= 195 tok total CHARTER).
+        let cap = utf8_floor_cut(csum, 400);
         format(tmp, "  ethos: ", csum[..cap], "\n");
     } else {
         tmp.append("  ethos: synergy, perf-as-enabler (never benchmark-maxxing), 0 keywords, 0 new stdlib, 95/5 one-way, verified by default.\n");
     }
     if role == "researcher" {
-        tmp.append("  role[researcher]: 3-Spectre Trio (Beyond Explorer; Mechanic; Pragmatic Architect) + Judge-Call + docs/design/*.md; NEVER touch locked cones; emit numbered Decision Card; fold via 7-step Auto-Fold.\n");
+        tmp.append("  role[researcher]: 3-Spectre Trio + Judge-Call hunting synergy/fusion/emergent-features/supersession (remote_exp=auto-for-metal); NEVER touch locked cones; emit numbered apply/drop Decision Card; pre-fold overlap check via 7-step Auto-Fold.\n");
     } else if role == "verifier" {
         tmp.append("  role[verifier]: independent (verifier!=impl), fresh spec_hash/charter_hash, 0 mutants, 0 unwired islands, Layer-0 frozen, emit GEPA blame bits on reject.\n");
     } else {
@@ -1166,23 +1167,87 @@ fn sdlc_plan_check(root_dir: const u8[:], st: const SdlcState&, plan_file: const
 
 // ---- 7-Step Deterministic Auto-Fold (`gmem sdlc fold`) ----
 
+// `53A-FOLD-OVERLAP`: Mechanical CSV file-cone overlap + `Sketch256` summary similarity guard!
+// Normalizes `\` -> `/`, collapses repeated `/`, and strips leading `./` & trailing `/` so
+// cross-platform paths (`stdlib\http.goose` vs `./stdlib/http.goose` vs `stdlib//`) match cleanly.
+fn sdlc_norm_cone_tok(raw: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let t = trim(raw);
+    var p: i64 = 0;
+    while p + 1 < t.len && t[p] == '.' && (t[p + 1] == '/' || t[p + 1] == '\\') { p += 2; }
+    var prev_sl = false;
+    while p < t.len {
+        let c: u8 = if t[p] == '\\' { '/' } else { t[p] };
+        if c == '/' {
+            if !prev_sl && out.len > 0 { out.push('/'); }
+            prev_sl = true;
+        } else {
+            out.push(c);
+            prev_sl = false;
+        }
+        p += 1;
+    }
+    while out.len > 0 && out[out.len - 1] == '/' { out.resize(out.len - 1, 0); }
+}
+
+fn sdlc_cone_tok_overlaps(a_raw: const u8[:], b_raw: const u8[:]) -> bool {
+    var a: u8[>..] = [];
+    var b: u8[>..] = [];
+    sdlc_norm_cone_tok(a_raw, a);
+    sdlc_norm_cone_tok(b_raw, b);
+    if a.len == 0 || b.len == 0 { return false; }
+    if a[..] == b[..] { return true; }
+    if a.len < b.len && starts_with(b[..], a[..]) && b[a.len] == '/' { return true; }
+    if b.len < a.len && starts_with(a[..], b[..]) && a[b.len] == '/' { return true; }
+    return false;
+}
+
+fn sdlc_cones_overlap(c1: const u8[:], c2: const u8[:]) -> bool {
+    if c1.len == 0 || c2.len == 0 { return false; }
+    var hit = false;
+    each_split(c1, ',') { a_raw =>
+        let a = trim(a_raw);
+        if a.len > 0 && !hit {
+            each_split(c2, ',') { b_raw =>
+                let b = trim(b_raw);
+                if b.len > 0 && sdlc_cone_tok_overlaps(a, b) { hit = true; }
+            };
+        }
+    };
+    return hit;
+}
+
+fn sdlc_csv_contains(csv: const u8[:], needle: const u8[:]) -> bool {
+    if csv.len == 0 || needle.len == 0 { return false; }
+    var found = false;
+    each_split(csv, ',') { tok =>
+        if trim(tok) == needle { found = true; }
+    };
+    return found;
+}
+
 root struct FoldResult {
-    accepted:     i64     = 0,
-    skipped:      i64     = 0,
-    killed:       i64     = 0,
-    deduped:      i64     = 0,
-    revival_err:  i64     = 0,
-    gen_warnings: i64     = 0,
-    plan_ok:      bool    = false,
-    episode_ok:   bool    = false,
-    msg:          u8[>..] = [],
+    accepted:         i64     = 0,
+    skipped:          i64     = 0,
+    killed:           i64     = 0,
+    superseded:       i64     = 0,
+    deduped:          i64     = 0,
+    revival_err:      i64     = 0,
+    gen_warnings:     i64     = 0,
+    overlap_warnings: i64     = 0,
+    overlap_blocked:  i64     = 0,
+    plan_ok:          bool    = false,
+    episode_ok:       bool    = false,
+    msg:              u8[>..] = [],
 }
 
 fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[:],
              kill_csv: const u8[:], teach: const u8[:], actor: const u8[:],
-             is_human: bool, out_plan: const u8[:], res: FoldResult&) -> bool {
-    res.accepted = 0; res.skipped = 0; res.killed = 0; res.deduped = 0;
-    res.revival_err = 0; res.gen_warnings = 0; res.plan_ok = false; res.episode_ok = false;
+             is_human: bool, out_plan: const u8[:], res: FoldResult&,
+             supersede_csv: const u8[:] = "", force_overlap: bool = false) -> bool {
+    res.accepted = 0; res.skipped = 0; res.killed = 0; res.superseded = 0; res.deduped = 0;
+    res.revival_err = 0; res.gen_warnings = 0; res.overlap_warnings = 0; res.overlap_blocked = 0;
+    res.plan_ok = false; res.episode_ok = false;
     res.msg.clear();
     var st = SdlcState {};
     if !sdlc_load_state(root_dir, st) {
@@ -1194,6 +1259,105 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
     var eh: u8[>..] = [];
     var ev = SdlcEvent {};
     var lev = SdlcEvent {};
+
+    // Pre-flight validation BEFORE mutating disk (atomic fail-closed!):
+    // (a) Every `--supersede` ID MUST exist, be a `REQ`, and not already be `KILLED`/`MERGED`.
+    var preflight_err = false;
+    each_split(supersede_csv, ',') { sid_raw =>
+        let sid = trim(sid_raw);
+        if sid.len > 0 {
+            let sidx = sdlc_find_entity(st, sid);
+            if sidx < 0 {
+                preflight_err = true;
+                format(res.msg, "invalid --supersede ", sid, " (not found); ");
+            } else if sdlc_str(st, st.entities[sidx].kind) != "REQ" {
+                preflight_err = true;
+                format(res.msg, "invalid --supersede ", sid, " (kind=", sdlc_str(st, st.entities[sidx].kind), ", expected REQ); ");
+            } else {
+                let s_st = sdlc_str(st, st.entities[sidx].status);
+                if s_st == "KILLED" || s_st == "MERGED" {
+                    preflight_err = true;
+                    format(res.msg, "invalid --supersede ", sid, " (already ", s_st, "); ");
+                }
+            }
+        }
+    };
+    if preflight_err { return false; }
+
+    // (b) Pre-check ALL `--accept` candidates against active tickets (excluding `supersede_csv`, `skip_csv`, `kill_csv`)
+    //     and report ALL overlapping IDs BEFORE emitting any inbox event!
+    var batch_idxs: i64[>..] = [];
+    each_split(accept_csv, ',') { id_raw =>
+        let id = trim(id_raw);
+        if id.len > 0 {
+            let idx = sdlc_find_entity(st, id);
+            if idx >= 0 {
+                let cur_s = sdlc_str(st, st.entities[idx].status);
+                if st.entities[idx].n_heads <= 1 && cur_s != "KILLED" && cur_s != "MERGED" &&
+                   cur_s != "CONTRACTED" && cur_s != "CLAIMED" && cur_s != "IMPL_SUBMITTED" && cur_s != "VERIFIED" {
+                    let cand_cone = sdlc_str(st, st.entities[idx].cone);
+                    let cand_sum = sdlc_str(st, st.entities[idx].summary);
+                    let cand_sk = if cand_sum.len >= 24 { sketch256_from_bytes(cand_sum) } else { Sketch256 {} };
+                    var this_ov = false;
+                    for oi in 0..st.entities.len {
+                        if oi == idx { continue; }
+                        let oe = st.entities[oi];
+                        if sdlc_str(st, oe.kind) != "REQ" { continue; }
+                        let oid = sdlc_str(st, oe.id);
+                        if sdlc_csv_contains(supersede_csv, oid) || sdlc_csv_contains(skip_csv, oid) || sdlc_csv_contains(kill_csv, oid) {
+                            continue;
+                        }
+                        let ost = sdlc_str(st, oe.status);
+                        var is_active = ost == "CONTRACTED" || ost == "CLAIMED" || ost == "IMPL_SUBMITTED" || ost == "VERIFIED";
+                        if !is_active {
+                            for bi in batch_idxs { if bi == oi { is_active = true; break; } }
+                        }
+                        if !is_active { continue; }
+                        let ocone = sdlc_str(st, oe.cone);
+                        let osum = sdlc_str(st, oe.summary);
+                        let cone_ov = sdlc_cones_overlap(cand_cone, ocone);
+                        let sim_ov = cand_sum.len >= 24 && osum.len >= 24 &&
+                                     sketch256_sim(cand_sk, sketch256_from_bytes(osum)) >= 0.80;
+                        if cone_ov || sim_ov {
+                            res.overlap_warnings += 1;
+                            this_ov = true;
+                            format(res.msg, "OVERLAP_WARNING(", id, " vs ", oid,
+                                   if cone_ov && sim_ov { " cone+sim" } else if cone_ov { " cone" } else { " sim" },
+                                   " — pass --supersede ", oid, " or --force-overlap); ");
+                        }
+                    }
+                    if this_ov && !force_overlap { res.overlap_blocked += 1; }
+                    else { batch_idxs.push(idx); }
+                }
+            }
+        }
+    };
+    if res.overlap_blocked > 0 { return false; }
+
+    // Step 0 (`53A-FOLD-OVERLAP`): Bury validated superseded active REQ tickets.
+    each_split(supersede_csv, ',') { sid_raw =>
+        let sid = trim(sid_raw);
+        if sid.len > 0 {
+            let sidx = sdlc_find_entity(st, sid);
+            if sidx >= 0 {
+                sdlc_reset_event(ev);
+                ev.kind.append("KILL");
+                ev.id.append(sid);
+                ev.status.append("KILLED");
+                ev.actor.append(act_s);
+                ev.tier.append(tier_s);
+                ev.title.append(sdlc_str(st, st.entities[sidx].title));
+                format(ev.summary, "Superseded via gmem sdlc fold (--accept ", accept_csv, ")");
+                ev.teach.append(teach);
+                ev.prev.append(sdlc_str(st, st.entities[sidx].head_hashes));
+                if sdlc_emit_inbox(root_dir, ev, eh) {
+                    ev.ev_hash.clear(); ev.ev_hash.append(eh[..]);
+                    sdlc_apply_event(st, ev);
+                    res.superseded += 1;
+                }
+            }
+        }
+    };
 
     // Step 1: `DraftSkip` skipped proposals (apply immediately to in-memory `st` so same-call `--accept` cannot race!).
     each_split(skip_csv, ',') { id_raw =>
@@ -1322,41 +1486,57 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
     res.plan_ok = rok && sdlc_plan_check(root_dir, st, out_plan, perr);
     if !res.plan_ok && perr.len > 0 { res.msg.append(perr[..]); }
     let steer: i64 = if is_human || teach.len > 0 { 3 } else { 0 };
-    res.episode_ok = sdlc_append_episode(root_dir, "fold",
-        if accept_csv.len > 0 { accept_csv } else if skip_csv.len > 0 { skip_csv } else { kill_csv },
-        "fold", if res.revival_err == 0 && res.plan_ok { "PASS" } else { "FAIL" },
+    let ep_target: const u8[:] = if accept_csv.len > 0 { accept_csv }
+                                 else if supersede_csv.len > 0 { supersede_csv }
+                                 else if skip_csv.len > 0 { skip_csv }
+                                 else { kill_csv };
+    let fold_ok = res.revival_err == 0 && res.overlap_blocked == 0 && res.plan_ok;
+    res.episode_ok = sdlc_append_episode(root_dir, "fold", ep_target,
+        "fold", if fold_ok { "PASS" } else { "FAIL" },
         steer, teach, st.active_charter.rev, st.mmr_root);
-    return res.revival_err == 0 && res.plan_ok;
+    return fold_ok;
+}
+
+// Shared entity status rollup helper (`sdlc_format_status` + `sdlc_format_stats`).
+struct SdlcEntityCounts {
+    done:       i64 = 0,
+    in_prog:    i64 = 0,
+    planned:    i64 = 0,
+    killed:     i64 = 0,
+    lessons:    i64 = 0,
+    mut_surv:   i64 = 0,
+}
+
+fn sdlc_count_entities(st: const SdlcState&) -> SdlcEntityCounts {
+    var c = SdlcEntityCounts {};
+    for e in st.entities {
+        let ek = sdlc_str(st, e.kind);
+        if ek == "LESSON" { c.lessons += 1; continue; }
+        if ek == "CHARTER" || ek == "FRICTION" { continue; }
+        let s = sdlc_str(st, e.status);
+        if s == "MERGED" { c.done += 1; }
+        else if s == "CLAIMED" || s == "IMPL_SUBMITTED" || s == "VERIFIED" { c.in_prog += 1; }
+        else if s == "KILLED" { c.killed += 1; }
+        else { c.planned += 1; }
+        if e.mutants > 0 { c.mut_surv += e.mutants; }
+    }
+    return c;
 }
 
 // ---- Compact 15-Line Status Board (`gmem sdlc status`) ----
 
 fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
     out.clear();
-    var n_done: i64 = 0;
-    var n_prog: i64 = 0;
-    var n_plan: i64 = 0;
-    var n_kill: i64 = 0;
-    var n_less: i64 = 0;
-    for e in st.entities {
-        let ek = sdlc_str(st, e.kind);
-        if ek == "LESSON" { n_less += 1; continue; }
-        if ek == "CHARTER" || ek == "FRICTION" { continue; }
-        let s = sdlc_str(st, e.status);
-        if s == "MERGED" { n_done += 1; }
-        else if s == "CLAIMED" || s == "IMPL_SUBMITTED" || s == "VERIFIED" { n_prog += 1; }
-        else if s == "KILLED" { n_kill += 1; }
-        else { n_plan += 1; }
-    }
+    let cnt = sdlc_count_entities(st);
     let next_i = sdlc_pick_next_contracted(st);
     var mmr_hx: u8[>..] = [];
     blake3::to_hex(st.mmr_root, mmr_hx);
     if as_json {
         format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"status\",\"events\":", st.events_total,
                ",\"mmr\":\"", mmr_hx[..16], "\",\"charter_rev\":", st.active_charter.rev,
-               ",\"done\":", n_done, ",\"in_progress\":", n_prog, ",\"planned\":", n_plan,
-               ",\"friction\":", st.open_c0_friction, ",\"killed\":", n_kill,
-               ",\"lessons\":", n_less, ",\"conflicts\":", st.conflict_count,
+               ",\"done\":", cnt.done, ",\"in_progress\":", cnt.in_prog, ",\"planned\":", cnt.planned,
+               ",\"friction\":", st.open_c0_friction, ",\"killed\":", cnt.killed,
+               ",\"lessons\":", cnt.lessons, ",\"conflicts\":", st.conflict_count,
                ",\"unverified_done\":", st.unverified_done, ",\"killed_revival\":", st.killed_revival,
                ",\"wip_claimed\":", st.wip_claimed, ",\"max_wip\":", st.active_charter.max_wip,
                ",\"wip_verify\":", st.wip_verify_queue, ",\"max_verify\":", st.active_charter.max_vq,
@@ -1368,8 +1548,8 @@ fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
     }
     format(out, "gmem sdlc status (rev=", st.active_charter.rev, " mmr=", mmr_hx[..12],
            " events=", st.events_total, ")\n");
-    format(out, "  DONE=", n_done, "  IN_PROG=", n_prog, "  PLANNED=", n_plan,
-           "  FRICTION=", st.open_c0_friction, "  KILLED=", n_kill, "  LESSONS=", n_less, "\n");
+    format(out, "  DONE=", cnt.done, "  IN_PROG=", cnt.in_prog, "  PLANNED=", cnt.planned,
+           "  FRICTION=", st.open_c0_friction, "  KILLED=", cnt.killed, "  LESSONS=", cnt.lessons, "\n");
     format(out, "  TOC WIP: claimed=", st.wip_claimed, "/", st.active_charter.max_wip,
            " verify=", st.wip_verify_queue, "/", st.active_charter.max_vq,
            "  conflicts=", st.conflict_count, "  unverified_done=", st.unverified_done, "\n");
@@ -1387,4 +1567,71 @@ fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
         format(out, "  - ", sdlc_str(st, e.id), " [", es, "] ", sdlc_str(st, e.title), "\n");
         shown += 1;
     }
+}
+
+// `53A-STATS`: Live SDLC & Meta-Learning Telemetry Dashboard (`gmem sdlc stats`).
+fn sdlc_format_stats(root_dir: const u8[:], st: const SdlcState&, as_json: bool, out: u8[>..]&) {
+    out.clear();
+    let cnt = sdlc_count_entities(st);
+    // Count live episodes & steer_tier=3 human teach events across `.gfork/episodes/*.jsonl`.
+    var ep_total: i64 = 0;
+    var teach_t3: i64 = 0;
+    var ep_dir: u8[>..] = [];
+    fs::join(ep_dir, root_dir, ".gfork/episodes");
+    if is_dir(ep_dir[..]) {
+        var listing: u8[>..] = [];
+        if list_dir(ep_dir[..], listing) {
+            var fp: u8[>..] = [];
+            var fbuf: u8[>..] = [];
+            each_split(listing[..], '\n') { nm_raw =>
+                let nm = trim(nm_raw);
+                if ends_with(nm, ".jsonl") {
+                    fp.clear(); fs::join(fp, ep_dir[..], nm);
+                    fbuf.clear();
+                    if read_file(fp[..], fbuf) {
+                        each_split(fbuf[..], '\n') { ln =>
+                            let tr = trim(ln);
+                            if tr.len >= 2 && tr[0] == '{' {
+                                ep_total += 1;
+                                if find(tr, "\"steer_tier\":3,") >= 0 || find(tr, "\"steer_tier\":3}") >= 0 {
+                                    teach_t3 += 1;
+                                }
+                            }
+                        };
+                    }
+                }
+            };
+        }
+    }
+    var ahx: u8[>..] = [];
+    let _ = sdlc_agents_prose_hash(root_dir, ahx);
+    var ctxt: u8[>..] = [];
+    let impl_tok = sdlc_format_charter_slice(st, "implementor", ahx[..], ctxt);
+    let res_tok = sdlc_format_charter_slice(st, "researcher", ahx[..], ctxt);
+    let wake_tok = max(impl_tok, res_tok);
+    var ls = LeaderboardSummary {};
+    sdlc_leaderboard_compute(root_dir, "", ls);
+    let max_savi = max(ls.savi_k, max(ls.savi_c, ls.savi_m));
+    let best_mdl = max(ls.gain_k, max(ls.gain_c, ls.gain_m));
+    if as_json {
+        format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"stats\",\"charter_rev\":", st.active_charter.rev,
+               ",\"done\":", cnt.done, ",\"in_progress\":", cnt.in_prog, ",\"planned\":", cnt.planned,
+               ",\"killed\":", cnt.killed, ",\"lessons\":", cnt.lessons, ",\"mutant_survivors\":", cnt.mut_surv,
+               ",\"episodes\":", ep_total, ",\"teach_tier3\":", teach_t3,
+               ",\"wake_charter_tok\":", wake_tok, ",\"wake_charter_cap\":195,\"wake_budget_tok\":512",
+               ",\"shadow_pre_seals\":", ls.n_pre, ",\"shadow_post_seals\":", ls.n_post,
+               ",\"max_savi_wealth\":");
+        json::format_number(out, max_savi);
+        out.append(",\"best_mdl_gain\":");
+        json::format_number(out, best_mdl);
+        out.append("}\n");
+        return;
+    }
+    format(out, "gmem sdlc stats (charter_rev=", st.active_charter.rev, " events=", st.events_total, ")\n",
+           "  QUEUE:    DONE=", cnt.done, " IN_PROG=", cnt.in_prog, " PLANNED=", cnt.planned,
+           " KILLED=", cnt.killed, " LESSONS=", cnt.lessons, " MUTANT_SURVIVORS=", cnt.mut_surv, "\n",
+           "  EPISODES: live=", ep_total, " steer_tier3_teach=", teach_t3,
+           " wake_charter=", wake_tok, "/195 tok (budget=512)\n",
+           "  SHADOW:   pre=", ls.n_pre, " post=", ls.n_post,
+           " max_savi_wealth=", max_savi, " best_mdl_gain=", best_mdl, "\n");
 }

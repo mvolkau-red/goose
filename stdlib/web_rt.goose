@@ -2408,9 +2408,20 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
             shared_release(sp);
             break;
         }
-        let pg = shared_view(sp);
-        if pg.len >= 4 {
-            let magic = binary::u32le(pg, 0);
+        var pg_len: i64 = 0;
+        var magic: u32 = 0;
+        var ws_ten: u64 = 0;
+        var ws_top: u64 = 0;
+        {
+            let pg = shared_view(sp);
+            pg_len = pg.len;
+            if pg_len >= 4 { magic = binary::u32le(pg, 0); }
+            if magic == SHARED_WS_SCOPED_MAGIC && pg_len > SHARED_WS_SCOPED_HDR {
+                ws_ten = binary::u64le(pg, 4);
+                ws_top = binary::u64le(pg, 12);
+            }
+        }
+        if pg_len >= 4 {
             if magic == gfork_core::SHARED_WAL_MAGIC {
                 let _, _ = gfork_replica_apply_page(gfork_rep, sp);
                 continue;
@@ -2443,17 +2454,17 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
                 }
                 continue;
             }
-            if magic == SHARED_WS_SCOPED_MAGIC && pg.len > SHARED_WS_SCOPED_HDR {
-                let f_ten = binary::u64le(pg, 4);
-                let f_top = binary::u64le(pg, 12);
-                let pay_len = pg.len - SHARED_WS_SCOPED_HDR;
-                for si in 0..slots.len {
-                    if slots[si].fd < 0 || slots[si].conn_mode != CONN_WS { continue; }
-                    let slot_sc = if si < ctx.push_scopes.len { ctx.push_scopes[si] } else { PushSlotScope {} };
-                    if !push_fanout_allowed(slot_sc, f_ten, f_top) { continue; }
-                    if si < slot_credits.len && ilp::credit_acquire(slot_credits[si], 1) {
-                        if !io_ring::submit_send_shared(ring, si, slots[si].gen, sp, SHARED_WS_SCOPED_HDR, pay_len) {
-                            let _ = ilp::credit_release(slot_credits[si], 1);
+            if magic == SHARED_WS_SCOPED_MAGIC {
+                if pg_len > SHARED_WS_SCOPED_HDR {
+                    let pay_len = pg_len - SHARED_WS_SCOPED_HDR;
+                    for si in 0..slots.len {
+                        if slots[si].fd < 0 || slots[si].conn_mode != CONN_WS { continue; }
+                        let slot_sc = if si < ctx.push_scopes.len { ctx.push_scopes[si] } else { PushSlotScope {} };
+                        if !push_fanout_allowed(slot_sc, ws_ten, ws_top) { continue; }
+                        if si < slot_credits.len && ilp::credit_acquire(slot_credits[si], 1) {
+                            if !io_ring::submit_send_shared(ring, si, slots[si].gen, sp, SHARED_WS_SCOPED_HDR, pay_len) {
+                                let _ = ilp::credit_release(slot_credits[si], 1);
+                            }
                         }
                     }
                 }

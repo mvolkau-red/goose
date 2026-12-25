@@ -792,6 +792,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
     var s_accept: u8[>..] = [];
     var s_skip: u8[>..] = [];
     var s_kill: u8[>..] = [];
+    var s_supersede: u8[>..] = [];
     var s_weights: u8[>..] = [];
     var s_out_plan: u8[>..] = [];
     var s_what_if: u8[>..] = [];
@@ -800,6 +801,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
     var s_max_vq: i64 = -1;
     var s_pass = false;
     var s_reject = false;
+    var s_force_overlap = false;
     var pos: (const u8[:])[>..] = [];
     var i: i64 = 1;
     while i < av.len {
@@ -808,6 +810,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         else if a == "--format=text" { as_json = false; }
         else if a == "--pass" { s_pass = true; }
         else if a == "--reject" { s_reject = true; }
+        else if a == "--force-overlap" { s_force_overlap = true; }
         else if a == "--dir" && i + 1 < av.len { root_buf.clear(); root_buf.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--dir=") { root_buf.clear(); root_buf.append(a[6..]); }
         else if a == "--kind" && i + 1 < av.len { s_kind.clear(); s_kind.append(av[i + 1]); i += 1; }
@@ -842,6 +845,8 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         else if starts_with(a, "--skip=") { s_skip.clear(); s_skip.append(a[7..]); }
         else if a == "--kill" && i + 1 < av.len { s_kill.clear(); s_kill.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--kill=") { s_kill.clear(); s_kill.append(a[7..]); }
+        else if a == "--supersede" && i + 1 < av.len { s_supersede.clear(); s_supersede.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--supersede=") { s_supersede.clear(); s_supersede.append(a[12..]); }
         else if a == "--weights" && i + 1 < av.len { s_weights.clear(); s_weights.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--weights=") { s_weights.clear(); s_weights.append(a[10..]); }
         else if a == "--out" && i + 1 < av.len { s_out_plan.clear(); s_out_plan.append(av[i + 1]); i += 1; }
@@ -886,6 +891,12 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         var st = gfork_mem::SdlcState {};
         if !gfork_mem::sdlc_load_state(root_dir, st) { eprint("gmem sdlc status: corrupt ledger"); return 1; }
         gfork_mem::sdlc_format_status(st, as_json, out_s);
+        return 0;
+    }
+    if sub == "stats" {
+        var st = gfork_mem::SdlcState {};
+        if !gfork_mem::sdlc_load_state(root_dir, st) { eprint("gmem sdlc stats: corrupt ledger"); return 1; }
+        gfork_mem::sdlc_format_stats(root_dir, st, as_json, out_s);
         return 0;
     }
     if sub == "flush" {
@@ -1215,12 +1226,14 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         var fres = gfork_mem::FoldResult {};
         let is_human = s_by[..] == "human";
         let ok = gfork_mem::sdlc_fold(root_dir, s_accept[..], s_skip[..], s_kill[..], s_teach[..],
-                                      s_actor[..], is_human, s_out_plan[..], fres);
+                                      s_actor[..], is_human, s_out_plan[..], fres,
+                                      s_supersede[..], s_force_overlap);
         if as_json {
             format(out_s, "{\"ok\":", if ok { "true" } else { "false" },
                    ",\"verb\":\"sdlc\",\"sub\":\"fold\",\"accepted\":", fres.accepted,
                    ",\"skipped\":", fres.skipped, ",\"killed\":", fres.killed,
-                   ",\"deduped\":", fres.deduped, ",\"revival_err\":", fres.revival_err,
+                   ",\"superseded\":", fres.superseded, ",\"deduped\":", fres.deduped,
+                   ",\"overlap_warnings\":", fres.overlap_warnings, ",\"revival_err\":", fres.revival_err,
                    ",\"plan_ok\":", if fres.plan_ok { "true" } else { "false" },
                    ",\"episode_ok\":", if fres.episode_ok { "true" } else { "false" }, ",\"msg\":");
             json::format_string(out_s, fres.msg[..]);
@@ -1228,7 +1241,8 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         } else {
             format(out_s, "gmem sdlc fold: ", if ok { "PASS" } else { "FAIL" },
                    " accepted=", fres.accepted, " skipped=", fres.skipped, " killed=", fres.killed,
-                   " deduped=", fres.deduped, " plan_ok=", fres.plan_ok, " ", fres.msg[..], "\n");
+                   " superseded=", fres.superseded, " deduped=", fres.deduped,
+                   " overlap_warnings=", fres.overlap_warnings, " plan_ok=", fres.plan_ok, " ", fres.msg[..], "\n");
         }
         return if ok { 0 } else { 1 };
     }
@@ -1269,7 +1283,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
 }
 
 // Stdio MCP JSON-RPC 2.0 server (`gmem serve --mcp`) exposing the 9-verb ~340-tok tool schema (NO 10th verb!).
-const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack with optional role-sliced CHARTER\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, sig, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node (defaults to draft tier)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and optional clone compression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compress\":{\"type\":\"boolean\"}}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}},{\"name\":\"sdlc\",\"description\":\"Multiplexed SDLC ledger (status|add|claim|submit|verify|merge|charter|fold|plan|leaderboard|ask)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"sub\"]}}]}";
+const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack with optional role-sliced CHARTER\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, sig, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node (defaults to draft tier)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and optional clone compression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compress\":{\"type\":\"boolean\"}}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}},{\"name\":\"sdlc\",\"description\":\"Multiplexed SDLC ledger (status|stats|add|claim|submit|verify|merge|charter|fold|plan|leaderboard|ask)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"sub\"]}}]}";
 const MCP_PROMPTS_LIST: const u8[:] = "{\"prompts\":[{\"name\":\"gfork_workflow\",\"description\":\"Wake, inspect next contracted SDLC ticket, verify diffs, and merge cleanly\"},{\"name\":\"tla_review\",\"description\":\"98/2 deterministic goose tla review pre-push & MR verification workflow\"}]}";
 
 fn serve_mcp(root_dir: const u8[:]) -> i64 {

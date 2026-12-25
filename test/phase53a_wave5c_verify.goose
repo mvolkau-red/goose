@@ -149,7 +149,7 @@ fn test_2_sec_taint_cpp_and_hygiene_gates() {
     let p_pol = ".work/w5c_taint/bad_pol.goose";
     assert(write_file(p_pol, "import std, web_routes;\n#import checks;\n#policy(read = \"owner\", write = \"owner\")\nstruct Doc { #pk id: u64 = 0, tenant_id: u64 = 0, owner_id: u64 = 0 }\nfn Doc_insert(id: u64) { let _ = id; }\nfn helper_mut() { Doc_insert(1); }\n#web::post(\"/doc\")\nfn bad_handler() { helper_mut(); }\n#check #run checks::policy_enforced();\nfn main() { bad_handler(); }\n"));
     let r_pol = proc::run([g, "check", p_pol]);
-    assert(r_pol.code != 0 && find(r_pol.err[..], "checks::policy_enforced") >= 0);
+    assert(r_pol.code != 0 && find(r_pol.err[..], "mutates #policy record") >= 0);
 
     // 2c2. Tiny standalone Z3 `--verdict=full` proof on `#policy` v2 (`org_admin` + immutable fields)!
     let p_z3 = ".work/w5c_taint/z3_pol.goose";

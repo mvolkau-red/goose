@@ -387,7 +387,7 @@ struct SecretTaintChecker {
                 if (auto u = Is<Unary>(lv); u && u->op == T_BITAND) { lv = u->child; continue; }
                 break;
             }
-            if (auto dt = Is<Dot>(lv); dt && dt->IsField() && dt->obj &&
+            if (auto dt = Is<Dot>(lv); dt && dt->IsField() && dt->obj && Is<Ident>(dt->obj) &&
                 dt->obj->exprtype && !TypeWholeSecret(dt->obj->exprtype) &&
                 (FieldIsSecret(dt) || TypeWholeSecret(dt->exprtype))) {
                 if (auto rv = RootVarOf(dt->obj)) add_field_dep(rv, dt->fieldidx, cur_sp, d, changed);

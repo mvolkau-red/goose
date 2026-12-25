@@ -1630,6 +1630,7 @@ fn emit_records() {
     let uniq_notes = decl_notes_by(pool, "unique");
     let cold_notes = decl_notes_by(pool, "cold");
     let idx_notes = decl_notes_by(pool, "index");
+    let sec_notes = decl_notes_by(pool, "secret");
 
     var out: u8[>..] = [];
     var emitted_names: (const u8[:])[>..] = [];
@@ -1667,18 +1668,22 @@ fn emit_records() {
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
             let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
+            let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
             if ct_has_field_note(pool, pk_notes[..], owner, fnm) {
                 pk_cnt += 1;
-                if fty != "i64" || is_cold { bad_schema = true; }
+                if fty != "i64" || is_cold || is_sec { bad_schema = true; }
                 pk_name = fnm;
             }
             if ct_has_field_note(pool, uniq_notes[..], owner, fnm) {
-                if !ct_is_str_ty(fty) || is_cold { bad_schema = true; }
+                if !ct_is_str_ty(fty) || is_cold || is_sec { bad_schema = true; }
             }
             if ct_has_field_note(pool, idx_notes[..], owner, fnm) {
                 ord_cnt += 1;
-                if !ct_is_str_ty(fty) || is_cold { bad_schema = true; }
+                if !ct_is_str_ty(fty) || is_cold || is_sec { bad_schema = true; }
                 ord_name = fnm;
+            }
+            if is_sec && ct_is_enum_ty(pool, enums[..], owner, fty) {
+                bad_schema = true;
             }
         }
         if pk_cnt != 1 || ord_cnt > 1 || bad_schema { continue; } // Diagnosed by `check_records()`!
@@ -1708,12 +1713,13 @@ fn emit_records() {
             let fnm = decl_str(pool, fd.name);
             if ct_has_field_note(pool, cold_notes[..], owner, fnm) { continue; }
             let fty = decl_str(pool, fd.ty);
+            let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
             if ct_is_str_ty(fty) {
                 format(out, "    ", fnm, "_h: gfork_records::StrHandle,\n");
             } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
                 format(out, "    ", fnm, "_tag: u8,\n");
             } else {
-                format(out, "    ", fnm, ": ", fty, ",\n");
+                format(out, if is_sec { "    #secret " } else { "    " }, fnm, ": ", fty, ",\n");
             }
         }
         out.append("}\n");
@@ -1724,18 +1730,28 @@ fn emit_records() {
                 let fnm = decl_str(pool, fd.name);
                 if !ct_has_field_note(pool, cold_notes[..], owner, fnm) { continue; }
                 let fty = decl_str(pool, fd.ty);
+                let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
                 if ct_is_str_ty(fty) {
                     format(out, "    ", fnm, "_h: gfork_records::StrHandle,\n");
                 } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
                     format(out, "    ", fnm, "_tag: u8,\n");
                 } else {
-                    format(out, "    ", fnm, ": ", fty, ",\n");
+                    format(out, if is_sec { "    #secret " } else { "    " }, fnm, ": ", fty, ",\n");
                 }
             }
             out.append("}\n");
         }
 
-        // 2. `root struct <S>Table` combining Hot `soa`, optional Cold `soa`, Hot/Cold `VarArena`, PK/Unique/Order indexes & ADT columns.
+        // 2. `root struct <S>Table` combining Hot `soa`, optional Cold `soa`, Hot/Cold/Secret `VarArena`, PK/Unique/Order indexes & ADT columns.
+        var has_secret_str = false;
+        for fd in fds {
+            if decl_str(pool, fd.owner) != owner { continue; }
+            if ct_is_str_ty(decl_str(pool, fd.ty)) &&
+               ct_has_field_note(pool, sec_notes[..], owner, decl_str(pool, fd.name)) {
+                has_secret_str = true;
+                break;
+            }
+        }
         format(out, "root struct ", sname, "Table {\n");
         format(out, "    hot:        ", sname, "HotRow[>..] = [],\n");
         if has_cold_fields {
@@ -1743,6 +1759,9 @@ fn emit_records() {
         }
         out.append("    hot_arena:  gfork_records::VarArena = gfork_records::VarArena {},\n");
         out.append("    cold_arena: gfork_records::VarArena = gfork_records::VarArena {},\n");
+        if has_secret_str {
+            out.append("    #secret secret_arena: gfork_records::VarArena = gfork_records::VarArena {},\n");
+        }
         out.append("    pk_idx:     gfork_records::I64Idx = gfork_records::I64Idx {},\n");
         for fd in fds {
             if decl_str(pool, fd.owner) != owner { continue; }
@@ -1772,8 +1791,9 @@ fn emit_records() {
                        fnm, ", t.hot_arena, key); }\n");
             }
             if ct_is_str_ty(fty) {
+                let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
                 let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
-                let ar = if is_cold { "cold_arena" } else { "hot_arena" };
+                let ar = if is_sec { "secret_arena" } else if is_cold { "cold_arena" } else { "hot_arena" };
                 let slab = if is_cold { "cold" } else { "hot" };
                 format(out, "pure fn ", sname, "_view_", fnm, "(t: const ", sname,
                        "Table&, row: i64) -> const u8[:] { return gfork_records::arena_view(t.",
@@ -1812,7 +1832,8 @@ fn emit_records() {
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
             if ct_is_str_ty(fty) {
-                let ar = if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
+                let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
+                let ar = if is_sec { "secret_arena" } else if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
                 format(out, "    let h_", fnm, " = gfork_records::arena_put(t.", ar, ", ", fnm, ");\n");
             } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
                 format(out, "    if ", fnm, "_pay.len <= gfork_records::ADT_INLINE_CAP { let _ = gfork_records::adt_push_inline(t.adt_",
@@ -1930,7 +1951,8 @@ fn emit_records() {
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
             if ct_is_str_ty(fty) {
-                let ar = if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
+                let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
+                let ar = if is_sec { "secret_arena" } else if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
                 format(out, "    let h_", fnm, " = gfork_records::arena_put(t.", ar, ", ", fnm, ");\n");
             } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
                 format(out, "    gfork_records::adt_set_row(t.adt_", fnm, ", t.cold_arena, ri, ", fnm, "_tag, ", fnm, "_pay);\n");
@@ -2000,9 +2022,10 @@ fn emit_records() {
                 let fnm = decl_str(pool, fd.name);
                 let fty = decl_str(pool, fd.ty);
                 let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
+                let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
                 let slab = if is_cold { "cold" } else { "hot" };
                 if ct_is_str_ty(fty) {
-                    let ar = if is_cold { "cold_arena" } else { "hot_arena" };
+                    let ar = if is_sec { "secret_arena" } else if is_cold { "cold_arena" } else { "hot_arena" };
                     format(out, "    gfork_records::wal_enc_bytes(out, gfork_records::arena_view(t.", ar, ", t.", slab, "[row].", fnm, "_h));\n");
                 } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
                     format(out, "    gfork_records::wal_enc_u8(out, t.", slab, "[row].", fnm, "_tag);\n");
@@ -2402,6 +2425,7 @@ fn check_records() {
     let sts = decl_structs();
     let fds = decl_fields();
     let fns = decl_fns();
+    let enums = decl_enums();
     let params = decl_params();
     let rets = decl_rets();
     let rec_notes = decl_notes_by(pool, "record");
@@ -2409,6 +2433,7 @@ fn check_records() {
     let uniq_notes = decl_notes_by(pool, "unique");
     let cold_notes = decl_notes_by(pool, "cold");
     let idx_notes = decl_notes_by(pool, "index");
+    let sec_notes = decl_notes_by(pool, "secret");
     let pol_notes = decl_notes_by(pool, "policy");
     let mig_notes = decl_notes_by(pool, "migrate");
 
@@ -2441,29 +2466,34 @@ fn check_records() {
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
             let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
+            let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
             if ct_has_field_note(pool, pk_notes[..], owner, fnm) {
                 pk_cnt += 1;
                 if fty != "i64" {
                     check_error(file, rn.line, str("gfork_records: #pk field `", owner, ".", fnm, "` must have type `i64`")[..]);
                     ok_rec = false;
                 }
-                if is_cold {
-                    check_error(file, rn.line, str("gfork_records: #pk field `", owner, ".", fnm, "` cannot be #cold")[..]);
+                if is_cold || is_sec {
+                    check_error(file, rn.line, str("gfork_records: #pk field `", owner, ".", fnm, "` cannot be #cold or #secret")[..]);
                     ok_rec = false;
                 }
             }
             if ct_has_field_note(pool, uniq_notes[..], owner, fnm) {
-                if !ct_is_str_ty(fty) || is_cold {
-                    check_error(file, rn.line, str("gfork_records: #unique field `", owner, ".", fnm, "` must be a non-#cold string")[..]);
+                if !ct_is_str_ty(fty) || is_cold || is_sec {
+                    check_error(file, rn.line, str("gfork_records: #unique field `", owner, ".", fnm, "` must be a non-#cold non-#secret string")[..]);
                     ok_rec = false;
                 }
             }
             if ct_has_field_note(pool, idx_notes[..], owner, fnm) {
                 ord_cnt += 1;
-                if !ct_is_str_ty(fty) || is_cold {
-                    check_error(file, rn.line, str("gfork_records: #index field `", owner, ".", fnm, "` must be a non-#cold string")[..]);
+                if !ct_is_str_ty(fty) || is_cold || is_sec {
+                    check_error(file, rn.line, str("gfork_records: #index field `", owner, ".", fnm, "` must be a non-#cold non-#secret string")[..]);
                     ok_rec = false;
                 }
+            }
+            if is_sec && ct_is_enum_ty(pool, enums[..], owner, fty) {
+                check_error(file, rn.line, str("gfork_records: #secret enum field `", owner, ".", fnm, "` is unsupported")[..]);
+                ok_rec = false;
             }
         }
         if pk_cnt == 0 {

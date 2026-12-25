@@ -238,38 +238,43 @@ struct PreSealRec {
     pred_m: f64    = 0.5,
 }
 
-// `gmem sdlc leaderboard [--what-if-charter=<rev|csv>]`: evaluates all 3 shadow consultants strictly against
-// cryptographically verified `PRE`->`POST` seal pairs (anti-hindsight!) + live SAVI wealth & beat streaks!
-fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json: bool, out: u8[>..]&) -> i64 {
-    out.clear();
+// Compact rollup of verified PRE->POST shadow NN leaderboard metrics (for `gmem sdlc stats` & `leaderboard`).
+struct LeaderboardSummary {
+    n_pre:    i64 = 0,
+    n_post:   i64 = 0,
+    brier_k:  f64 = 0.0,
+    brier_c:  f64 = 0.0,
+    brier_m:  f64 = 0.0,
+    gain_k:   f64 = 0.0,
+    gain_c:   f64 = 0.0,
+    gain_m:   f64 = 0.0,
+    savi_k:   f64 = 1.0,
+    savi_c:   f64 = 1.0,
+    savi_m:   f64 = 1.0,
+    streak_k: i64 = 0,
+    streak_c: i64 = 0,
+    streak_m: i64 = 0,
+}
+
+fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: LeaderboardSummary&) {
+    out = LeaderboardSummary {};
     var rpath: u8[>..] = [];
     fs::join(rpath, root_dir, ".gfork/episodes.roots.jsonl");
     var raw: u8[>..] = [];
     let _ = read_file(rpath[..], raw);
 
     var pre_recs: PreSealRec[>..] = [];
-    var n_pre: i64 = 0;
-    var n_post: i64 = 0;
-    var brier_k: f64 = 0.0;
-    var brier_c: f64 = 0.0;
-    var brier_m: f64 = 0.0;
+    var brier_k: f64 = 0.0; var brier_c: f64 = 0.0; var brier_m: f64 = 0.0;
     var base_brier: f64 = 0.0;
-    var savi_k: f64 = 1.0; var savi_c: f64 = 1.0; var savi_m: f64 = 1.0;
-    var streak_k: i64 = 0; var streak_c: i64 = 0; var streak_m: i64 = 0;
-    // Optional `--what-if-charter` weight multiplier (scales safety/outcome penalty cleanly!)
     let wi_scale: f64 = if what_if.len > 0 { 1.15 } else { 1.0 };
 
     each_split(raw[..], '\n') { ln =>
         let t = trim(ln);
         if t.len >= 4 && t[0] == '{' {
             var jr = json::reader(t);
-            var ph: u8[>..] = [];
-            var tk: u8[>..] = [];
-            var pre_h: u8[>..] = [];
-            var seal_h: u8[>..] = [];
+            var ph: u8[>..] = []; var tk: u8[>..] = []; var pre_h: u8[>..] = []; var seal_h: u8[>..] = [];
             var pk: f64 = 0.5; var pc: f64 = 0.5; var pm: f64 = 0.5;
-            var oc: i64 = -1;
-            var bm: i64 = 0;
+            var oc: i64 = -1; var bm: i64 = 0;
             var sc: u8[>..] = [];
             json::each_member(jr) { k =>
                 if k == "phase" { sc.clear(); ph.clear(); ph.append(json::read_string(jr, sc)); }
@@ -289,13 +294,11 @@ fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json:
                 blake3::to_hex(expect_d, expect_hex);
                 if expect_hex[..] == seal_h[..] {
                     if ph[..] == "PRE" {
-                        n_pre += 1;
+                        out.n_pre += 1;
                         var pr = PreSealRec { pred_k: pk, pred_c: pc, pred_m: pm, .. };
                         for j in 0..64 { pr.hash[j] = seal_h[j]; }
                         pre_recs.push(pr);
                     } else if ph[..] == "POST" && (oc == 0 || oc == 1) && pre_h.len == 64 {
-                        // Anti-hindsight: score ONLY `POST` seals backed by a verified prior `PRE` seal,
-                        // using the `PRE`-committed predictions!
                         var found_i: i64 = -1;
                         for pi in 0..pre_recs.len {
                             if pre_recs[pi].hash[..] == pre_h[..] { found_i = pi; break; }
@@ -304,52 +307,59 @@ fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json:
                             let cpk = pre_recs[found_i].pred_k;
                             let cpc = pre_recs[found_i].pred_c;
                             let cpm = pre_recs[found_i].pred_m;
-                            n_post += 1;
+                            out.n_post += 1;
                             let y = oc as f64;
                             let dk = cpk - y; let bk = dk * dk * wi_scale; brier_k += bk;
                             let dc = cpc - y; let bc = dc * dc * wi_scale; brier_c += bc;
                             let dm = cpm - y; let bm_v = dm * dm * wi_scale; brier_m += bm_v;
                             let db = 0.5 - y; let bb = db * db * wi_scale; base_brier += bb;
-                            // Multiplicative SAVI e-value update (`1 + 0.5 * (bb - b_model)`) & beat streaks!
-                            savi_k = clamp(savi_k * (1.0 + 0.5 * (bb - bk)), 0.01, 1e9);
-                            savi_c = clamp(savi_c * (1.0 + 0.5 * (bb - bc)), 0.01, 1e9);
-                            savi_m = clamp(savi_m * (1.0 + 0.5 * (bb - bm_v)), 0.01, 1e9);
-                            if bk < bb { streak_k += 1; } else { streak_k = 0; }
-                            if bc < bb { streak_c += 1; } else { streak_c = 0; }
-                            if bm_v < bb { streak_m += 1; } else { streak_m = 0; }
+                            out.savi_k = clamp(out.savi_k * (1.0 + 0.5 * (bb - bk)), 0.01, 1e9);
+                            out.savi_c = clamp(out.savi_c * (1.0 + 0.5 * (bb - bc)), 0.01, 1e9);
+                            out.savi_m = clamp(out.savi_m * (1.0 + 0.5 * (bb - bm_v)), 0.01, 1e9);
+                            if bk < bb { out.streak_k += 1; } else { out.streak_k = 0; }
+                            if bc < bb { out.streak_c += 1; } else { out.streak_c = 0; }
+                            if bm_v < bb { out.streak_m += 1; } else { out.streak_m = 0; }
                         }
                     }
                 }
             }
         }
     };
-    let inv_n = if n_post > 0 { 1.0 / (n_post as f64) } else { 1.0 };
-    let mk = if n_post > 0 { brier_k * inv_n } else { 0.0 };
-    let mc = if n_post > 0 { brier_c * inv_n } else { 0.0 };
-    let mm = if n_post > 0 { brier_m * inv_n } else { 0.0 };
-    let gain_k = (base_brier - brier_k) * 4.0;
-    let gain_c = (base_brier - brier_c) * 4.0;
-    let gain_m = (base_brier - brier_m) * 4.0;
-    let ak = sdlc_eval_harness_action(n_post, gain_k, savi_k, gain_k, streak_k);
-    let ac = sdlc_eval_harness_action(n_post, gain_c, savi_c, gain_c, streak_c);
-    let am = sdlc_eval_harness_action(n_post, gain_m, savi_m, gain_m, streak_m);
+    let inv_n = if out.n_post > 0 { 1.0 / (out.n_post as f64) } else { 1.0 };
+    out.brier_k = if out.n_post > 0 { brier_k * inv_n } else { 0.0 };
+    out.brier_c = if out.n_post > 0 { brier_c * inv_n } else { 0.0 };
+    out.brier_m = if out.n_post > 0 { brier_m * inv_n } else { 0.0 };
+    out.gain_k = (base_brier - brier_k) * 4.0;
+    out.gain_c = (base_brier - brier_c) * 4.0;
+    out.gain_m = (base_brier - brier_m) * 4.0;
+}
+
+// `gmem sdlc leaderboard [--what-if-charter=<rev|csv>]`: evaluates all 3 shadow consultants strictly against
+// cryptographically verified `PRE`->`POST` seal pairs (anti-hindsight!) + live SAVI wealth & beat streaks!
+fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json: bool, out: u8[>..]&) -> i64 {
+    out.clear();
+    var ls = LeaderboardSummary {};
+    sdlc_leaderboard_compute(root_dir, what_if, ls);
+    let ak = sdlc_eval_harness_action(ls.n_post, ls.gain_k, ls.savi_k, ls.gain_k, ls.streak_k);
+    let ac = sdlc_eval_harness_action(ls.n_post, ls.gain_c, ls.savi_c, ls.gain_c, ls.streak_c);
+    let am = sdlc_eval_harness_action(ls.n_post, ls.gain_m, ls.savi_m, ls.gain_m, ls.streak_m);
     if as_json {
         format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"leaderboard\",\"mode\":\"shadow_0pct_blocking\"",
-               ",\"pre_seals\":", n_pre, ",\"post_seals\":", n_post, ",\"what_if\":");
+               ",\"pre_seals\":", ls.n_pre, ",\"post_seals\":", ls.n_post, ",\"what_if\":");
         json::format_string(out, what_if);
         out.append(",\"consultants\":[{\"name\":\"KOLMO-UNSLOP\",\"bytes\":16,\"brier\":");
-        json::format_number(out, mk);
+        json::format_number(out, ls.brier_k);
         format(out, ",\"action\":\"", harness_action_name(ak), "\"},{\"name\":\"SILICON-CROWN\",\"bytes\":68,\"brier\":");
-        json::format_number(out, mc);
+        json::format_number(out, ls.brier_c);
         format(out, ",\"action\":\"", harness_action_name(ac), "\"},{\"name\":\"META-IT\",\"bytes\":8,\"brier\":");
-        json::format_number(out, mm);
+        json::format_number(out, ls.brier_m);
         format(out, ",\"action\":\"", harness_action_name(am), "\"}]}\n");
     } else {
-        format(out, "gmem sdlc leaderboard (shadow 0%-blocking, pre=", n_pre, " post=", n_post,
+        format(out, "gmem sdlc leaderboard (shadow 0%-blocking, pre=", ls.n_pre, " post=", ls.n_post,
                if what_if.len > 0 { " what_if=" } else { "" }, what_if, ")\n",
-               "  1. KOLMO-UNSLOP  (16B) brier=", mk, " action=", harness_action_name(ak), "\n",
-               "  2. SILICON-CROWN (68B) brier=", mc, " action=", harness_action_name(ac), "\n",
-               "  3. META-IT       ( 8B) brier=", mm, " action=", harness_action_name(am), "\n");
+               "  1. KOLMO-UNSLOP  (16B) brier=", ls.brier_k, " action=", harness_action_name(ak), "\n",
+               "  2. SILICON-CROWN (68B) brier=", ls.brier_c, " action=", harness_action_name(ac), "\n",
+               "  3. META-IT       ( 8B) brier=", ls.brier_m, " action=", harness_action_name(am), "\n");
     }
     return 0;
 }

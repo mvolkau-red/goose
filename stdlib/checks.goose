@@ -2872,7 +2872,7 @@ fn policy_enforced() {
             for i in 0..fns.len { if decl_str(pool, fns[i].name) == own { is_exempt[i] = true; } }
         }
     }
-    let nvals = decl_note_values();
+    let nvals = decl_note_vals();
     for nv in nvals {
         let tn = decl_str(pool, nv.type_name);
         let own = decl_str(pool, nv.owner);
