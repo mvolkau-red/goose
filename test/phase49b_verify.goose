@@ -86,7 +86,9 @@ fn main() {
         "{\"schema\":\"gfork.receipt.v1\",\"tool\":\"tla\",\"verdict\":\"FAIL\"}", 123, base_ms + 110);
     let _rdup, ok_rdup = gfork_mem::mem_ingest_receipt(st, 1,
         "{\"schema\":\"gfork.receipt.v1\",\"verdict\":\"PASS\",\"verdict\":\"FAIL\"}", 123, base_ms + 111);
-    assert(!ok_rbad && !ok_rdup);
+    let _rforge, ok_rforge = gfork_mem::mem_ingest_receipt(st, 1,
+        "{\"schema\":\"gfork.receipt.v1\",\"tool\":\"z3\",\"verdict\":\"PASS\",\"key_hex\":\"abcd1234\"}", 123, base_ms + 112);
+    assert(!ok_rbad && !ok_rdup && !ok_rforge);
 
     // Attack 8: Secret/PII scrubbing + 0 raw secret bytes in `.gfmem` export!
     let sec_nid, ok_sec = gfork_mem::mem_put_node(st, 1, gfork_mem::TrustTier.UserAuthored, 0,
@@ -228,9 +230,10 @@ fn main() {
     let h_mt = code_features::ast_structural_hash(src_mut, code_features::LANG_GOOSE);
     assert(h_v1 == h_cm && h_v1 != h_mt);
 
-    let rnid, ok_rc = gfork_mem::mem_ingest_receipt(st, 1,
-        "{\"schema\":\"gfork.receipt.v1\",\"tool\":\"z3\",\"verdict\":\"PASS\",\"key_hex\":\"abcd1234\"}",
-        h_v1, base_ms + 300);
+    var z3_rcpt: u8[>..] = [];
+    let z3_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert(cas::format_receipt(z3_key, "z3", true, "{\"proved\":true}", z3_rcpt));
+    let rnid, ok_rc = gfork_mem::mem_ingest_receipt(st, 1, z3_rcpt[..], h_v1, base_ms + 300);
     assert(ok_rc && st.spans[rnid].trust == 3);
     // Comment-only edit -> 0% false invalidation!
     assert(!gfork_mem::mem_check_source_staleness(st, rnid, src_comm, code_features::LANG_GOOSE));

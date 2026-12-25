@@ -57,6 +57,7 @@ pure fn mlp2_infer_f64(x: const f64[:], in_d: i64, hid_d: i64, out_d: i64, act: 
 }
 
 // Pure Banach-contractive 4-state Krasnoselskii-Mann TRM inference step (reused by `gfork_decide::trm_contractive_decide`!).
+// `53A-FASTCHECK`: Fail-closed outward-rounded contraction gate (`||w_rec||_inf < 1.0`) + convergence gate!
 pure fn trm_contractive_step4_f64(x: const f64[4]&, w_rec: const f64[16]&, w_head: const f64[16]&,
                                   km_alpha: f64, max_steps: i64, halt_eps: f64) -> i64, f64, i64 {
     if !f64_is_finite(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) { return 0, 0.0, 0; }
@@ -64,9 +65,12 @@ pure fn trm_contractive_step4_f64(x: const f64[4]&, w_rec: const f64[16]&, w_hea
     let lim = if max_steps < 1 { 1 } else if max_steps > 256 { 256 } else { max_steps };
     for i in 0..4 { if !f64_is_finite(x[i]) { return 0, 0.0, 0; } }
     for i in 0..16 { if !f64_is_finite(w_rec[i]) || !f64_is_finite(w_head[i]) { return 0, 0.0, 0; } }
+    let norm_up, nok = gfork_prism::banach_mat_inf_norm_up(w_rec[..], 4, 4);
+    if !nok || !(norm_up < 1.0) { return 0, 0.0, 0; }
 
     var z: f64[4] = [0.0; 4];
     var steps_used: i64 = 0;
+    var converged = (halt_eps == 0.0);
     for s in 0..lim {
         var zn: f64[4] = [0.0; 4];
         var diff2: f64 = 0.0;
@@ -82,8 +86,9 @@ pure fn trm_contractive_step4_f64(x: const f64[4]&, w_rec: const f64[16]&, w_hea
         }
         z = zn;
         steps_used = s + 1;
-        if diff2 <= halt_eps * halt_eps { break; }
+        if diff2 <= halt_eps * halt_eps { converged = true; break; }
     }
+    if !converged { return 0, 0.0, steps_used; }
     var best_act: i64 = 0;
     var best_v: f64 = 0.0;
     var second_v: f64 = 0.0;

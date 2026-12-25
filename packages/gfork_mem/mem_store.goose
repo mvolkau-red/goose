@@ -607,43 +607,30 @@ fn mem_check_source_staleness(st: MemStore&, nid: u32, new_src: const u8[:], lan
 }
 
 // Direct Tier-2 `gfork.receipt.v1` ingestion -> `TrustTier.VerifierProved` (`<1 us` lookup!).
-// Strictly rejects non-`PASS` receipts or malformed schemas; persists ZERO wall-ms or bandit floats.
+// `53A-FASTCHECK` (OWASP ASI06 closure): Strictly gates ALL `VerifierProved` receipts on canonical
+// `gfork.receipt.v1` verified by `cas::verify_receipt(receipt_json, true)` (exact BLAKE3 `digest`,
+// `verdict == "PASS"`, `refused_count == 0`, 0 duplicate/unknown keys, decoded JSON keys)!
 fn mem_ingest_receipt(st: MemStore&, tenant_id: u32, receipt_json: const u8[:],
                       ast_hash: u64, now_ms: u64) -> u32, bool {
-    if receipt_json.len < 8 || receipt_json[0] != '{' { return 0, false; }
+    if !cas::verify_receipt(receipt_json, true) {
+        st.rejected_trust += 1;
+        return 0, false;
+    }
     var jr = json::reader(receipt_json);
-    var schema_ok = false;
-    var schema_seen: i64 = 0;
-    var verdict_ok = false;
-    var verdict_seen: i64 = 0;
     var tool: u8[>..] = [];
-    var key_hex: u8[>..] = [];
+    var tool_seen: i64 = 0;
     var vbuf: u8[>..] = [];
-    json::each_member(jr) { k =>
-        if k == "schema" {
-            schema_seen += 1;
-            vbuf.clear();
-            let s = json::read_string(jr, vbuf);
-            schema_ok = (s == "gfork.receipt.v1" || s == "gfork.asm_gates.v1" || s == "gfork.review.v1");
-        } else if k == "verdict" {
-            verdict_seen += 1;
-            vbuf.clear();
-            verdict_ok = (json::read_string(jr, vbuf) == "PASS");
-        } else if k == "tool" {
+    json::each_member_decoded(jr) { k =>
+        if k == "tool" {
+            tool_seen += 1;
             tool.clear();
             vbuf.clear();
-            let s = json::read_string(jr, vbuf);
-            tool.append(s);
-        } else if k == "key_hex" || k == "digest" {
-            key_hex.clear();
-            vbuf.clear();
-            let s = json::read_string(jr, vbuf);
-            key_hex.append(s);
+            tool.append(json::read_string(jr, vbuf));
         } else {
             json::skip(jr);
         }
     };
-    if !json::finish(jr) || schema_seen != 1 || verdict_seen != 1 || !schema_ok || !verdict_ok {
+    if !json::finish(jr) || tool_seen != 1 {
         st.rejected_trust += 1;
         return 0, false;
     }

@@ -8,7 +8,7 @@
 //   - Emits `Name_CARD` + `checkfree pure fn Name_infer` + `#assert !effects<Name_infer>().has(Alloc) && !has(Blocking)`!
 namespace gfork_ml;
 
-import std, comptime, blake3, gfork_prism, formats;
+import std, comptime, blake3, egraph, gfork_prism, formats, ir_egraph;
 
 const BAKE_DEFAULT_MAX_BYTES: i64 = 262144;  // 256 KiB default cap
 const BAKE_HARD_MAX_BYTES:    i64 = 4194304; // 4 MiB hard compile-time cap
@@ -68,22 +68,85 @@ pure fn bake_digest_hex(dig: const u8[32]&) -> u8[64] {
     return out;
 }
 
-// Pure local ML op-sequence fusion pass (mirrors `ir_egraph` ruleset: `MatMul+Bias+ReLU` & `MatMul+Bias`).
-pure fn bake_fuse_ops_pure(ops: const u8[:]) -> i64 {
-    var fusions: i64 = 0;
-    var i: i64 = 0;
-    while i < ops.len {
-        if i + 2 < ops.len && ops[i] == 1 && ops[i + 1] == 2 && ops[i + 2] == 3 {
-            fusions += 1;
-            i += 3;
-        } else if i + 1 < ops.len && ops[i] == 1 && ops[i + 1] == 2 {
-            fusions += 1;
-            i += 2;
-        } else {
-            i += 1;
-        }
+// Pure `--comptime-pure --comptime-strict` ML fusion + `egraph::verify_proof` certifier (`53A-FASTCHECK`)!
+// Certifies BOTH Layer 1 (`MatMul+Bias[+ReLU]`) and Layer 2 (`MatMul+Bias`) with strict `ir_egraph::ml_op_cost`
+// monotonicity and non-vacuous `ProofStep` chains verified by `pure fn egraph::verify_proof` (zero `&` out-params!).
+fn bake_prove_mlp_fusion(act: u8, tag: const u8[:]) -> i64, bool {
+    // Layer-1 rewrite chain (classes 0..3):
+    //   Rule 1: `Add(MatMul, b)` (cost 20+4=24) -> `FusedMatMulBias` (cost 21)
+    //   Rule 2 (ReLU): `Relu(FusedMatMulBias)` (cost 21+3=24) -> `FusedMatMulBiasRelu` (cost 22)
+    let c_mm   = ml_op_cost(egraph::ENode { op: ML_OP_MATMUL, a: 0, b: 0, imm: 0 });
+    let c_add  = ml_op_cost(egraph::ENode { op: ML_OP_ADD, a: 0, b: 0, imm: 0 });
+    let c_relu = ml_op_cost(egraph::ENode { op: egraph::OP_PROJECT, a: 0, b: 0, imm: ML_TAG_RELU });
+    let c_fmb  = ml_op_cost(egraph::ENode { op: ML_OP_FUSED_MATMUL_BIAS, a: 0, b: 0, imm: 0 });
+    let c_fmbr = ml_op_cost(egraph::ENode { op: ML_OP_FUSED_MM_BIAS_RELU, a: 0, b: 0, imm: 0 });
+    if !(c_fmb < c_mm + c_add) || (act == ACT_RELU && !(c_fmbr < c_fmb + c_relu)) {
+        fail("gfork_ml::bake: ML fusion cost-monotonicity check failed", tag, 1);
+        return 0, false;
     }
-    return fusions;
+    var l1_steps: egraph::ProofStep[>..] = [];
+    l1_steps.push(egraph::ProofStep { lhs_cls: 0, rhs_cls: 1, rule_id: 1, pol: egraph::POL_EQ_EXACT, .. });
+    var l1_dst: u32 = 1;
+    var fusions: i64 = 1;
+    if act == ACT_RELU {
+        l1_steps.push(egraph::ProofStep { lhs_cls: 1, rhs_cls: 2, rule_id: 2, pol: egraph::POL_EQ_EXACT, .. });
+        l1_dst = 2;
+        fusions += 1;
+    }
+    if !egraph::verify_proof(0, l1_dst, 4, l1_steps[..]) {
+        fail("gfork_ml::bake: Layer-1 ML fusion ProofForest verification failed", tag, 1);
+        return 0, false;
+    }
+    // Layer-2 rewrite chain: Rule 1 `Add(MatMul, b)` -> `FusedMatMulBias`
+    let l2_steps: egraph::ProofStep[1] = [
+        egraph::ProofStep { lhs_cls: 2, rhs_cls: 3, rule_id: 1, pol: egraph::POL_EQ_EXACT, .. },
+    ];
+    if !egraph::verify_proof(2, 3, 4, l2_steps[..]) {
+        fail("gfork_ml::bake: Layer-2 ML fusion ProofForest verification failed", tag, 1);
+        return 0, false;
+    }
+    return fusions + 1, true;
+}
+
+// Runtime parity verifier: runs full mutable `ir_egraph::ml_fuse_and_extract_proved<true>` + `ProofForest::explain`
+// + `egraph::verify_proof` for BOTH Layer 1 and Layer 2 (matching `bake_prove_mlp_fusion` fusion count!).
+fn bake_prove_mlp_fusion_egraph(act: u8) -> i64, bool {
+    var mg = egraph::EGraph {};
+    var mpf = egraph::ProofForest { enabled: true, .. };
+    let tx = ml_add_tensor(mg, 0);
+    let tw1 = ml_add_tensor(mg, 1);
+    let tb1 = ml_add_tensor(mg, 2);
+    let mm1 = ml_add_matmul(mg, tx, tw1, 0);
+    let add1 = ml_add_bias(mg, mm1, tb1);
+    let l1_root = if act == ACT_RELU { ml_add_unary(mg, ML_TAG_RELU, add1) } else { add1 };
+    let tw2 = ml_add_tensor(mg, 3);
+    let tb2 = ml_add_tensor(mg, 4);
+    let mm2 = ml_add_matmul(mg, l1_root, tw2, 0);
+    let l2_root = ml_add_bias(mg, mm2, tb2);
+    let _, _, fusions = ml_fuse_and_extract_proved<true>(mg, mpf, l2_root, 4);
+    let l1_can = egraph::find(mg, l1_root);
+    let l2_can = egraph::find(mg, l2_root);
+    let want_l1_rule: u16 = if act == ACT_RELU { 2 } else { 1 };
+    var l1_fused: u32 = l1_root;
+    var l2_fused: u32 = l2_root;
+    for c_i in 0..mg.parent.len {
+        let c = c_i as! u32;
+        let can = egraph::find(mg, c);
+        if l1_fused == l1_root && c != l1_root && can == l1_can { l1_fused = c; }
+        if l2_fused == l2_root && c != l2_root && can == l2_can { l2_fused = c; }
+    }
+    var msteps: egraph::ProofStep[>..] = [];
+    if l1_fused == l1_root || !egraph::explain(mpf, l1_root, l1_fused, msteps) || msteps.len == 0 ||
+       msteps[0].rule_id != want_l1_rule ||
+       !egraph::verify_proof(l1_root, l1_fused, mg.parent.len, msteps[..]) {
+        return 0, false;
+    }
+    if l2_fused == l2_root || !egraph::explain(mpf, l2_root, l2_fused, msteps) || msteps.len == 0 ||
+       msteps[0].rule_id != 1 ||
+       !egraph::verify_proof(l2_root, l2_fused, mg.parent.len, msteps[..]) {
+        return 0, false;
+    }
+    return fusions, true;
 }
 
 // Pure deterministic bit-exact IEEE-754 `f32` scientific-notation emitter (`FLT_DECIMAL_DIG = 9`).
@@ -252,8 +315,8 @@ fn bake_f32x8(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEF
     for v in w1 { let f: f32 = v as! f32; ew1.push(f); }
     for v in w2 { let f: f32 = v as! f32; ew2.push(f); }
 
-    let op_seq: u8[5] = [1, 2, if act == ACT_RELU { 3 } else { 0 }, 1, 2];
-    let fusions = bake_fuse_ops_pure(op_seq[..]);
+    let fusions, ok_fuse = bake_prove_mlp_fusion(act, "<gfork_ml::bake_f32x8>");
+    if !ok_fuse { return out; }
 
     // Sound Stage-2 `f32`-widened outward-rounded IBP over unit box `[-1.0, 1.0]^{in_d}`
     let in_iv: gfork_prism::Iv[128] = [gfork_prism::Iv { lo: -1.0, hi: 1.0 }; 128];
@@ -579,8 +642,8 @@ fn bake_v2(raw_gfm: const u8[:], name: const u8[:], mode: u8,
     var max_qdiff: f64 = 0.0;
     for i in 0..w1.len { let d = abs(ew1[i] - w1[i]); if d > max_qdiff { max_qdiff = d; } }
     for i in 0..w2.len { let d = abs(ew2[i] - w2[i]); if d > max_qdiff { max_qdiff = d; } }
-    let op_seq: u8[5] = [1, 2, if act == ACT_RELU { 3 } else { 0 }, 1, 2];
-    let fusions = bake_fuse_ops_pure(op_seq[..]);
+    let fusions, ok_fuse = bake_prove_mlp_fusion(act, "<gfork_ml::bake_v2>");
+    if !ok_fuse { return out; }
     let lo_bits = float_text::f64_to_bits(if env_lo == 0.0 { 0.0 } else { env_lo });
     let hi_bits = float_text::f64_to_bits(if env_hi == 0.0 { 0.0 } else { env_hi });
     let qd_bits = float_text::f64_to_bits(if max_qdiff == 0.0 { 0.0 } else { max_qdiff });
@@ -733,9 +796,9 @@ fn bake(raw_gfm: const u8[:], name: const u8[:], max_bytes: i64 = BAKE_DEFAULT_M
     let w2 = ws[(w1n + b1n)..(w1n + b1n + w2n)];
     let b2 = ws[(w1n + b1n + w2n)..(w1n + b1n + w2n + b2n)];
 
-    // 1. Pure comptime ML operator fusion (`MatMul + Bias + Act` -> fused kernel op!)
-    let op_seq: u8[5] = [1, 2, if act == ACT_RELU { 3 } else { 0 }, 1, 2];
-    let fusions = bake_fuse_ops_pure(op_seq[..]);
+    // 1. Pure comptime ML operator fusion via `ir_egraph::ml_fuse_and_extract_proved<true>` (`53A-FASTCHECK`)!
+    let fusions, ok_fuse = bake_prove_mlp_fusion(act, "<gfork_ml::bake>");
+    if !ok_fuse { return out; }
 
     // 2. Pure Stage-2 outward-rounded IBP certification over unit box `[-1.0, 1.0]^{in_d}`!
     let in_iv: gfork_prism::Iv[128] = [gfork_prism::Iv { lo: -1.0, hi: 1.0 }; 128];

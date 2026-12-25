@@ -297,6 +297,47 @@ fn pack_zoom_budget(st: const MemStore&, caller_tenant: u32,
     return used_tok;
 }
 
+// `53A-SPILL-GUARD`: Exact evicted-ID (`gfork_pack::Pac`, 0% FPR) + 144 B `SymbolSpillBloom` report.
+struct PackSpillReport {
+    evicted_total:     i64              = 0,
+    evicted_essential: i64              = 0,
+    spill_bloom:       SymbolSpillBloom = SymbolSpillBloom {},
+}
+
+fn pack_zoom_budget_checked(st: const MemStore&, caller_tenant: u32,
+                            ranked_ids: const u32[:], ranked_scores: const f64[:],
+                            budget_tok: i64, min_trust: TrustTier,
+                            out_picks: ZoomPick[>..]&, evicted_ids: pac::Pac&,
+                            spill: PackSpillReport&) -> i64 {
+    spill.evicted_total = 0;
+    spill.evicted_essential = 0;
+    pac::pac_clear(evicted_ids);
+    spill.spill_bloom = SymbolSpillBloom {};
+    let used_tok = pack_zoom_budget(st, caller_tenant, ranked_ids, ranked_scores, budget_tok, min_trust, out_picks);
+    let min_t = trust_rank(min_trust);
+    let m = min(ranked_ids.len, ranked_scores.len);
+    for i in 0..m {
+        let sc = ranked_scores[i];
+        if !is_finite_f64(sc) || sc <= 0.0 { continue; }
+        let nid = ranked_ids[i];
+        let nidx = nid as i64;
+        if nidx < 0 || nidx >= st.spans.len { continue; }
+        let sp = st.spans[nidx];
+        if sp.trust < min_t || (sp.flags & MEM_FLAG_STALE_AST) != 0 || sp.valid_to_lsn != 0 { continue; }
+        if !mem_verify_grounded(st, caller_tenant, nid, 0, max(1, st.chunk_lens[nidx])) { continue; }
+        var picked = false;
+        for pk in out_picks { if pk.node_id == nid { picked = true; break; } }
+        if !picked {
+            if pac::pac_insert(evicted_ids, nid) {
+                spill.evicted_total += 1;
+                if (sp.flags & MEM_FLAG_ESSENTIAL) != 0 { spill.evicted_essential += 1; }
+                spill_bloom_insert(spill.spill_bloom, mem_node_l0(st, nid));
+            }
+        }
+    }
+    return used_tok;
+}
+
 // 4-arm retrieval router wrapping `gfork_opt::BwkRouter` (`<1 us`) + `gfork_opt::CrcCalibrator`!
 const ARM_LEXICAL:      i64 = 0;
 const ARM_LEX_1HOP:     i64 = 1;

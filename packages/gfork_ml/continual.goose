@@ -19,9 +19,10 @@ struct ContinualSample {
 }
 
 struct ContinualTrainCfg {
-    lr:             f64 = 0.03,
-    awd_lambda:     f64 = 0.05,  // Anchored Weight Decay pull toward certified anchor weights
-    steps:          i64 = 30,
+    lr:              f64 = 0.03,
+    awd_lambda:      f64 = 0.05,  // Anchored Weight Decay pull toward certified anchor weights
+    tau_f:           f64 = 1.5,   // `53A-SPILL-GUARD`: Per-layer Frobenius ball clamp `||W - anchor.W||_F <= tau_f` (`0` = off)
+    steps:           i64 = 30,
     cbp_dead_rate:  f64 = 0.01,  // Dead-unit-only threshold (`active_rate < 1%`)
     min_retention:  f64 = 0.80,  // Mandatory non-forgetting replay accuracy floor (`tla_bug1`/`tla_ind1`)
     min_new_acc:    f64 = 0.70,  // Mandatory new-regime quality floor
@@ -131,6 +132,29 @@ fn certify_continual_crown(m: const GfmMlp&, anchors: const ContinualSample[:],
 }
 
 // Stratified Mixed Replay + Anchored Weight Decay (`AWD`) + dead-unit-only zero-out `CBP` refresh!
+// Direct finite-guarded Frobenius ball projection (`||w - anc||_F <= tau_f`); resets to `anc` on NaN/Inf.
+fn clamp_frob_ball(w: f64[:], anc: const f64[:], tau_f: f64) {
+    if w.len != anc.len || !(tau_f > 0.0) { return; }
+    var f_sq: f64 = 0.0;
+    for i in 0..w.len {
+        let d = w[i] - anc[i];
+        f_sq += d * d;
+    }
+    if !f64_is_finite(f_sq) {
+        for i in 0..w.len { w[i] = anc[i]; }
+        return;
+    }
+    let fnrm = sqrt(f_sq);
+    if !f64_is_finite(fnrm) {
+        for i in 0..w.len { w[i] = anc[i]; }
+    } else if fnrm > tau_f {
+        let sc = tau_f / fnrm;
+        if f64_is_finite(sc) {
+            for i in 0..w.len { w[i] = anc[i] + (w[i] - anc[i]) * sc; }
+        }
+    }
+}
+
 fn continual_train_awd_cbp(cand: GfmMlp&, anchor: const GfmMlp&,
                            new_data: const ContinualSample[:], replay_data: const ContinualSample[:],
                            cfg: ContinualTrainCfg, seed: u64 = 1) -> i64 {
@@ -149,14 +173,22 @@ fn continual_train_awd_cbp(cand: GfmMlp&, anchor: const GfmMlp&,
     var act_hits: i64[32] = [0; 32];
     var total_evals: i64 = 0;
 
-    let lr = clamp(cfg.lr, 1e-5, 0.5);
-    let awd = clamp(cfg.awd_lambda, 0.0, 1.0);
+    let lr_raw = if f64_is_finite(cfg.lr) { cfg.lr } else { 0.05 };
+    let awd_raw = if f64_is_finite(cfg.awd_lambda) { cfg.awd_lambda } else { 0.1 };
+    let lr = clamp(lr_raw, 1e-5, 0.5);
+    let awd = clamp(awd_raw, 0.0, 1.0);
     let n_steps = clamp(cfg.steps, 1, 200);
+    let tau_f = if f64_is_finite(cfg.tau_f) && cfg.tau_f > 0.0 { cfg.tau_f } else { 0.0 };
+    // `53A-SPILL-GUARD`: True 50/50 length-invariant LR (`lr_new / N_new`, `lr_replay / N_replay`)
+    // prevents large noisy bursts from drowning stratified replay anchors!
+    let lr_new = if new_data.len > 0 { lr / new_data.len } else { lr };
+    let lr_rep = if replay_data.len > 0 { lr / replay_data.len } else { lr };
 
     for _ in 0..n_steps {
         // Mixed 50/50 pass over new-regime + stratified replay samples!
         for src_kind in 0..2 {
             let n_s = if src_kind == 0 { new_data.len } else { replay_data.len };
+            let step_lr = if src_kind == 0 { lr_new } else { lr_rep };
             for si in 0..n_s {
                 let smp = if src_kind == 0 { new_data[si] } else { replay_data[si] };
                 if !continual_forward(cand, smp.x[..in_d], hid[..], logits[..]) { continue; }
@@ -178,9 +210,9 @@ fn continual_train_awd_cbp(cand: GfmMlp&, anchor: const GfmMlp&,
                     for h in 0..hid_d {
                         dhid[h] += go * cand.w2[row + h];
                         let grad = go * hid[h] + awd * (cand.w2[row + h] - anchor.w2[row + h]);
-                        cand.w2[row + h] -= lr * grad;
+                        cand.w2[row + h] -= step_lr * grad;
                     }
-                    cand.b2[o] -= lr * (go + awd * (cand.b2[o] - anchor.b2[o]));
+                    cand.b2[o] -= step_lr * (go + awd * (cand.b2[o] - anchor.b2[o]));
                 }
                 for h in 0..hid_d {
                     if hid[h] <= 0.0 { continue; }
@@ -188,11 +220,19 @@ fn continual_train_awd_cbp(cand: GfmMlp&, anchor: const GfmMlp&,
                     let row = h * in_d;
                     for d in 0..in_d {
                         let grad = gh * smp.x[d] + awd * (cand.w1[row + d] - anchor.w1[row + d]);
-                        cand.w1[row + d] -= lr * grad;
+                        cand.w1[row + d] -= step_lr * grad;
                     }
-                    cand.b1[h] -= lr * (gh + awd * (cand.b1[h] - anchor.b1[h]));
+                    cand.b1[h] -= step_lr * (gh + awd * (cand.b1[h] - anchor.b1[h]));
                 }
             }
+        }
+        // `53A-SPILL-GUARD`: Direct finite-guarded per-layer Frobenius clamp (`||W - anchor.W||_F <= tau_f`, `<8 us`).
+        // Guards weights AND biases (`w1, b1, w2, b2`) so NaN/Inf can never leak through biases!
+        if tau_f > 0.0 {
+            clamp_frob_ball(cand.w1[..], anchor.w1[..], tau_f);
+            clamp_frob_ball(cand.b1[..], anchor.b1[..], tau_f);
+            clamp_frob_ball(cand.w2[..], anchor.w2[..], tau_f);
+            clamp_frob_ball(cand.b2[..], anchor.b2[..], tau_f);
         }
     }
 

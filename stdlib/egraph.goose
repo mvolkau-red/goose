@@ -705,13 +705,25 @@ const PROOF_RULE_BITWISE:    u16 = 7;
 const PROOF_RULE_EQ_RULE:    u16 = 8;
 const PROOF_RULE_BOOL_RULE:  u16 = 9;
 const PROOF_RULE_REL_RULE:   u16 = 10;
-const PROOF_RULE_DBSP_RULE:  u16 = 11;
-const PROOF_SOUND_MASK:      u64 = (1 << 12) - 1; // Bitmask of Z3-verified sound rule IDs (0..11)
+const PROOF_RULE_DBSP_RULE:      u16 = 11;
+const PROOF_RULE_MINED_UNPROVED: u16 = 63; // Strictly OUTSIDE `PROOF_SOUND_MASK` until Z3 proves (`53A-FASTCHECK`)!
+const PROOF_SOUND_MASK:          u64 = (1 << 12) - 1; // Bitmask of Z3-verified sound rule IDs (0..11)
+
+// `53A-FASTCHECK`: DoS witness bounds & 1-bit non-invertible refinement polarity.
+const MAX_WITNESS_STEPS: i64 = 4096;
+const MAX_WITNESS_NODES: i64 = 16384;
+const POL_EQ_EXACT:      u8  = 0;
+const POL_REFINES:       u8  = 1;
+
+// `53A-FASTCHECK`: Exact blocked-accumulation law modes (`<1 us` `U128` verification).
+const ACCUM_EXACT_I128: u8 = 0;
+const ACCUM_WRAP_U64:   u8 = 1;
 
 struct ProofStep {
     lhs_cls:  u32 = 0,
     rhs_cls:  u32 = 0,
     rule_id:  u16 = 0,
+    pol:      u8  = POL_EQ_EXACT,
     lhs_node: u32 = 0xFFFFFFFF,
     rhs_node: u32 = 0xFFFFFFFF,
 }
@@ -720,6 +732,7 @@ root struct ProofForest {
     enabled:     bool     = false,
     pf_par:      u32[>..] = [],
     pf_rule:     u16[>..] = [],
+    pf_pol:      u8[>..]  = [],
     pf_lhs_node: u32[>..] = [],
     pf_rhs_node: u32[>..] = [],
     n_merges:    i64      = 0,
@@ -730,6 +743,7 @@ fn proof_sync_size(pf: ProofForest&, n_cls: i64) {
         let id = pf.pf_par.len as! u32;
         pf.pf_par.push(id);
         pf.pf_rule.push(0);
+        pf.pf_pol.push(POL_EQ_EXACT);
         pf.pf_lhs_node.push(0xFFFFFFFF);
         pf.pf_rhs_node.push(0xFFFFFFFF);
     }
@@ -762,15 +776,23 @@ fn proof_reroot(pf: ProofForest&, x: u32) -> bool {
         steps += 1;
     }
     if !ok { return false; }
+    // `53A-FASTCHECK`: Refuse to invert any non-invertible `POL_REFINES` edge along `x -> root`!
+    var chk = path.len - 1;
+    while chk > 0 {
+        if pf.pf_pol[path[chk - 1]] == POL_REFINES { return false; }
+        chk -= 1;
+    }
     var k = path.len - 1;
     while k > 0 {
         let child = path[k - 1];
         let parent = path[k];
         let r = pf.pf_rule[child];
+        let p = pf.pf_pol[child];
         let ln = pf.pf_lhs_node[child];
         let rn = pf.pf_rhs_node[child];
         pf.pf_par[parent] = child;
         pf.pf_rule[parent] = r;
+        pf.pf_pol[parent] = p;
         // CP-183: Swap congruence witness `(lhs_node, rhs_node)` when reversing edge orientation!
         pf.pf_lhs_node[parent] = rn;
         pf.pf_rhs_node[parent] = ln;
@@ -778,6 +800,7 @@ fn proof_reroot(pf: ProofForest&, x: u32) -> bool {
     }
     pf.pf_par[x] = x;
     pf.pf_rule[x] = 0;
+    pf.pf_pol[x] = POL_EQ_EXACT;
     pf.pf_lhs_node[x] = 0xFFFFFFFF;
     pf.pf_rhs_node[x] = 0xFFFFFFFF;
     return true;
@@ -785,36 +808,56 @@ fn proof_reroot(pf: ProofForest&, x: u32) -> bool {
 
 // Records a union justification edge `(a == b by rule_id)` directly between endpoints `a` and `b`.
 // Zero-overhead when `PROVE == false` via `<const PROVE: bool>` monomorphization.
+// Fail-closed polarity invariant: validates `pol` & performs `proof_reroot` BEFORE mutating `g.parent`
+// so `EGraph` and `ProofForest` never diverge on non-invertible `POL_REFINES` constraints!
 fn merge_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&, a: u32, b: u32, rule_id: u16,
-                                   lhs_node: u32 = 0xFFFFFFFF, rhs_node: u32 = 0xFFFFFFFF) -> bool {
-    let ok = merge(g, a, b);
+                                   lhs_node: u32 = 0xFFFFFFFF, rhs_node: u32 = 0xFFFFFFFF,
+                                   pol: u8 = POL_EQ_EXACT) -> bool {
+    if pol > POL_REFINES { return false; }
     if PROVE {
-        if ok && pf.enabled {
+        if pf.enabled {
+            if a >= g.parent.len || b >= g.parent.len { return false; }
+            if find(g, a) == find(g, b) { return false; }
             proof_sync_size(pf, g.parent.len);
             let ra, da, oka = proof_find_root(pf, a);
             let rb, db, okb = proof_find_root(pf, b);
-            if oka && okb && ra != rb {
-                if da <= db {
-                    if proof_reroot(pf, a) {
-                        pf.pf_par[a] = b;
-                        pf.pf_rule[a] = rule_id;
-                        pf.pf_lhs_node[a] = lhs_node;
-                        pf.pf_rhs_node[a] = rhs_node;
-                        pf.n_merges += 1;
-                    }
+            if !oka || !okb { return false; }
+            if ra != rb {
+                // `POL_REFINES` is strictly directed `a -> b` (never inverted to `b -> a`!).
+                // For symmetric `POL_EQ_EXACT`, fall back to rerooting the other endpoint if one sits below `POL_REFINES`.
+                var attached_a_to_b = false;
+                var attached = false;
+                if pol == POL_REFINES {
+                    if proof_reroot(pf, a) { attached_a_to_b = true; attached = true; }
+                } else if da <= db {
+                    if proof_reroot(pf, a) { attached_a_to_b = true; attached = true; }
+                    else if proof_reroot(pf, b) { attached_a_to_b = false; attached = true; }
                 } else {
-                    if proof_reroot(pf, b) {
-                        pf.pf_par[b] = a;
-                        pf.pf_rule[b] = rule_id;
-                        pf.pf_lhs_node[b] = rhs_node;
-                        pf.pf_rhs_node[b] = lhs_node;
-                        pf.n_merges += 1;
-                    }
+                    if proof_reroot(pf, b) { attached_a_to_b = false; attached = true; }
+                    else if proof_reroot(pf, a) { attached_a_to_b = true; attached = true; }
                 }
+                if !attached { return false; }
+                let ok = merge(g, a, b);
+                if !ok { return false; }
+                if attached_a_to_b {
+                    pf.pf_par[a] = b;
+                    pf.pf_rule[a] = rule_id;
+                    pf.pf_pol[a] = pol;
+                    pf.pf_lhs_node[a] = lhs_node;
+                    pf.pf_rhs_node[a] = rhs_node;
+                } else {
+                    pf.pf_par[b] = a;
+                    pf.pf_rule[b] = rule_id;
+                    pf.pf_pol[b] = pol;
+                    pf.pf_lhs_node[b] = rhs_node;
+                    pf.pf_rhs_node[b] = lhs_node;
+                }
+                pf.n_merges += 1;
+                return true;
             }
         }
     }
-    return ok;
+    return merge(g, a, b);
 }
 
 // 60-LOC translation-validation `explain()` + `verify_proof()` checker!
@@ -857,12 +900,13 @@ fn explain(pf: const ProofForest&, a: u32, b: u32, steps_out: ProofStep[>..]&) -
         ia -= 1;
         ib -= 1;
     }
-    // Walk up `a -> lca`, then walk down `lca -> b` (swapping witness nodes on downward reversed edges!).
+    if ia + ib > MAX_WITNESS_STEPS { return false; }
+    // Walk up `a -> lca`, then walk down `lca -> b` (refusing to reverse any `POL_REFINES` edge!).
     for k in 0..ia {
         let u = pa[k];
         let v = pa[k + 1];
         steps_out.push(ProofStep {
-            lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[u],
+            lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[u], pol: pf.pf_pol[u],
             lhs_node: pf.pf_lhs_node[u], rhs_node: pf.pf_rhs_node[u],
         });
     }
@@ -870,8 +914,9 @@ fn explain(pf: const ProofForest&, a: u32, b: u32, steps_out: ProofStep[>..]&) -
     while k > 0 {
         let u = pb[k];
         let v = pb[k - 1];
+        if pf.pf_pol[v] == POL_REFINES { steps_out.clear(); return false; }
         steps_out.push(ProofStep {
-            lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[v],
+            lhs_cls: u, rhs_cls: v, rule_id: pf.pf_rule[v], pol: pf.pf_pol[v],
             lhs_node: pf.pf_rhs_node[v], rhs_node: pf.pf_lhs_node[v],
         });
         k -= 1;
@@ -879,19 +924,35 @@ fn explain(pf: const ProofForest&, a: u32, b: u32, steps_out: ProofStep[>..]&) -
     return true;
 }
 
-// Fail-closed proof-chain checker: validates chain continuity, class-ID bounds, and `sound_mask` membership
-// (evicts rule-scheduling/EggMind from the TCB while per-rule semantics rely on Z3 `@law::equiv` & `ProofForest`).
+pure fn is_hex64_str(s: const u8[:]) -> bool {
+    if s.len != 64 { return false; }
+    for b in s {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// Fail-closed proof-chain checker: validates DoS step bound (`MAX_WITNESS_STEPS`), polarity,
+// chain continuity, class-ID bounds, and `sound_mask` membership (`PROOF_RULE_MINED_UNPROVED`
+// is strictly excluded unless `z3_smt_hash` is a valid 64-hex Z3 witness!).
 pure fn verify_proof(a: u32, b: u32, n_cls: i64, steps: const ProofStep[:],
-                     sound_mask: u64 = PROOF_SOUND_MASK) -> bool {
-    if a >= n_cls || b >= n_cls { return false; }
+                     sound_mask: u64 = PROOF_SOUND_MASK,
+                     z3_smt_hash: const u8[:] = "") -> bool {
+    if a >= n_cls || b >= n_cls || steps.len > MAX_WITNESS_STEPS { return false; }
     if steps.len == 0 { return a == b; }
     if steps[0].lhs_cls != a { return false; }
+    let eff_mask = if is_hex64_str(z3_smt_hash) {
+        sound_mask | ((1 as u64) << PROOF_RULE_MINED_UNPROVED)
+    } else {
+        sound_mask & (~((1 as u64) << PROOF_RULE_MINED_UNPROVED))
+    };
     var cur = a;
     for s in steps {
         if s.lhs_cls != cur { return false; }
         if s.rhs_cls >= n_cls { return false; }
-        if s.rule_id >= 64 { return false; }
-        if ((sound_mask >> s.rule_id) & 1) == 0 { return false; }
+        if s.rule_id >= 64 || s.pol > POL_REFINES { return false; }
+        if ((eff_mask >> s.rule_id) & 1) == 0 { return false; }
         cur = s.rhs_cls;
     }
     return cur == b;
@@ -1473,11 +1534,100 @@ fn egraph_extract_incremental(g: EGraph&, pf: const ProofForest&, cache: Extract
 // Evaluates candidate e-class expressions over 64-bit trace samples; only graduates pairs
 // whose semantic equivalence passes every trace sample AND records a `ProofForest` rule witness!
 struct MinedRewrite {
-    lhs_cls:   u32 = 0,
-    rhs_cls:   u32 = 0,
-    rule_id:   u16 = 0,
-    cost_save: i64 = 0,
-    verified:  bool = false,
+    lhs_cls:     u32    = 0,
+    rhs_cls:     u32    = 0,
+    rule_id:     u16    = PROOF_RULE_MINED_UNPROVED,
+    cost_save:   i64    = 0,
+    verified:    bool   = false, // Strictly `false` until Z3 proves (`z3_smt_hash` valid 64-hex)!
+    z3_smt_hash: u8[64] = [0; 64],
+}
+
+// Promotes a mined candidate rewrite to `verified = true` ONLY when backed by a 64-hex Z3 SMT hash!
+fn promote_mined_rewrite_z3(mr: MinedRewrite&, z3_smt_hash: const u8[:]) -> bool {
+    if !is_hex64_str(z3_smt_hash) { return false; }
+    for i in 0..64 { mr.z3_smt_hash[i] = z3_smt_hash[i]; }
+    mr.verified = true;
+    return true;
+}
+
+// Shared 11-boundary + SplitMix64 `i64` sample generator (`EXP-Z5`, defeats wrapping/bitwise traps).
+pure fn sample_env_i64(s: i64, v: i64) -> i64 {
+    let edge_vals: i64[11] = [
+        0, 1, -1, 2, -2, 63, 64, 0x7FFFFFFF, -2147483648,
+        0x7FFFFFFFFFFFFFFF, (-9223372036854775807 - 1),
+    ];
+    if s < 11 { return edge_vals[(s + v) % 11]; }
+    var z: u64 = ((s as! u64) * 0x9E3779B97F4A7C15) ^ ((v as! u64 + 1) * 0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return (z ^ (z >> 31)) as! i64;
+}
+
+// `53A-FASTCHECK` (`EXP-Z5`): 16-point boundary + SplitMix64 random `i64` fast refuter!
+// Strictly a pre-filter (`PROOF_RULE_MINED_UNPROVED`, NEVER a proof; defeats wrapping/bitwise traps
+// that Schwartz-Zippel mod `2^61-1` misses). Returns `true` iff both classes agree on all 16 points.
+pure fn refute_equiv_16pt_i64(g: const EGraph&, cls_a: u32, cls_b: u32, n_vars: i64) -> bool {
+    if n_vars <= 0 || n_vars > 16 || cls_a >= g.parent.len || cls_b >= g.parent.len { return false; }
+    var env: i64[16] = [0; 16];
+    for s in 0..16 {
+        for v in 0..n_vars { env[v] = sample_env_i64(s, v); }
+        let va, oka = eval_enode_sample(g, cls_a, env[..n_vars], 0);
+        let vb, okb = eval_enode_sample(g, cls_b, env[..n_vars], 0);
+        if !oka || !okb || va != vb { return false; }
+    }
+    return true;
+}
+
+// `53A-FASTCHECK`: `<1 us` `U128` exact blocked-accumulation law checker (`ACCUM_EXACT_I128` vs `ACCUM_WRAP_U64`).
+// Proves bit-exact associativity between sequential accumulation and `block_size`-chunked reduction!
+pure fn check_blocked_accum_law(vals: const i64[:], block_size: i64,
+                                accum_mode: u8 = ACCUM_EXACT_I128) -> bool {
+    if block_size <= 0 { return false; }
+    if accum_mode == ACCUM_WRAP_U64 {
+        var seq_w: u64 = 0;
+        for v in vals { seq_w += v as! u64; }
+        var blk_w: u64 = 0;
+        var i: i64 = 0;
+        while i < vals.len {
+            let end = if i + block_size < vals.len { i + block_size } else { vals.len };
+            var sub: u64 = 0;
+            for j in i..end { sub += vals[j] as! u64; }
+            blk_w += sub;
+            i = end;
+        }
+        return seq_w == blk_w;
+    }
+    if accum_mode != ACCUM_EXACT_I128 { return false; }
+    var s_lo: u64 = 0; var s_hi: i64 = 0;
+    for v in vals {
+        let u = v as! u64;
+        let nlo = s_lo + u;
+        let carry: i64 = if nlo < s_lo { 1 } else { 0 };
+        let sign_ext: i64 = if v < 0 { -1 } else { 0 };
+        s_lo = nlo;
+        s_hi += sign_ext + carry;
+    }
+    var b_lo: u64 = 0; var b_hi: i64 = 0;
+    var i: i64 = 0;
+    while i < vals.len {
+        let end = if i + block_size < vals.len { i + block_size } else { vals.len };
+        var p_lo: u64 = 0; var p_hi: i64 = 0;
+        for j in i..end {
+            let v = vals[j];
+            let u = v as! u64;
+            let nlo = p_lo + u;
+            let carry: i64 = if nlo < p_lo { 1 } else { 0 };
+            let sign_ext: i64 = if v < 0 { -1 } else { 0 };
+            p_lo = nlo;
+            p_hi += sign_ext + carry;
+        }
+        let nlo = b_lo + p_lo;
+        let carry: i64 = if nlo < b_lo { 1 } else { 0 };
+        b_lo = nlo;
+        b_hi += p_hi + carry;
+        i = end;
+    }
+    return s_lo == b_lo && s_hi == b_hi;
 }
 
 pure recursive fn eval_enode_sample(g: const EGraph&, cls: u32, env: const i64[:], depth: i64) -> i64, bool {
@@ -1520,16 +1670,20 @@ pure recursive fn eval_enode_sample(g: const EGraph&, cls: u32, env: const i64[:
     return 0, false;
 }
 
-// Mines equivalent e-classes across `n_samples` deterministic test vectors, merges verified
-// candidates into `g` with `ProofForest` rule ID `rule_id`, and returns graduated rewrites.
+// Mines candidate equivalent e-classes using the 16-pt boundary+random `i64` fast refuter (`EXP-Z5`).
+// `53A-FASTCHECK` soundness fix: NEVER launders sample-mined rules into `PROOF_SOUND_MASK`!
+// Always records `PROOF_RULE_MINED_UNPROVED` & `verified = false` until a valid 64-hex `z3_smt_hash` proves it!
 fn mine_and_graduate_rewrites(g: EGraph&, pf: ProofForest&, n_vars: i64, n_samples: i64,
-                              rule_id: u16, out: MinedRewrite[>..]&) -> i64 {
+                              rule_id: u16, out: MinedRewrite[>..]&,
+                              z3_smt_hash: const u8[:] = "") -> i64 {
+    let _ = rule_id;
     out.clear();
     flatten_parents(g);
     let nc = g.parent.len;
     if nc < 2 || n_vars <= 0 || n_vars > 16 || n_samples <= 0 { return 0; }
-    let ns = if n_samples > 64 { 64 } else { n_samples };
-    // Evaluate every canonical class across all `ns` deterministic trace environments.
+    let ns = if n_samples < 16 { 16 } else if n_samples > 64 { 64 } else { n_samples };
+    let z3_proved = is_hex64_str(z3_smt_hash);
+    let eff_rule: u16 = PROOF_RULE_MINED_UNPROVED;
     var reps: u32[>..] = [];
     for c in 0..nc {
         if g.parent[c] == (c as! u32) { reps.push(c as! u32); }
@@ -1539,18 +1693,8 @@ fn mine_and_graduate_rewrites(g: EGraph&, pf: ProofForest&, n_vars: i64, n_sampl
     sigs.resize(reps.len * ns, 0);
     valid.resize(reps.len, 1);
     var env: i64[16] = [0; 16];
-    let edge_vals: i64[8] = [0, 1, -1, 2, -2, 1024, 0x7FFFFFFFFFFFFFFF, (-9223372036854775807 - 1)];
     for s in 0..ns {
-        for v in 0..n_vars {
-            if s < 8 {
-                env[v] = edge_vals[(s + v) & 7];
-            } else {
-                var z: u64 = ((s as! u64) * 0x9E3779B97F4A7C15) ^ ((v as! u64 + 1) * 0xBF58476D1CE4E5B9);
-                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
-                z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
-                env[v] = (z ^ (z >> 31)) as! i64;
-            }
-        }
+        for v in 0..n_vars { env[v] = sample_env_i64(s, v); }
         for ri in 0..reps.len {
             if valid[ri] == 0 { continue; }
             let val, ok = eval_enode_sample(g, reps[ri], env[..n_vars], 0);
@@ -1567,11 +1711,13 @@ fn mine_and_graduate_rewrites(g: EGraph&, pf: ProofForest&, n_vars: i64, n_sampl
                 if sigs[i * ns + s] != sigs[j * ns + s] { eq = false; break; }
             }
             if eq {
-                if merge_proved<true>(g, pf, reps[i], reps[j], rule_id) {
-                    out.push(MinedRewrite {
-                        lhs_cls: reps[i], rhs_cls: reps[j], rule_id: rule_id,
-                        cost_save: 1, verified: true,
-                    });
+                if merge_proved<true>(g, pf, reps[i], reps[j], eff_rule) {
+                    var mr = MinedRewrite {
+                        lhs_cls: reps[i], rhs_cls: reps[j], rule_id: eff_rule,
+                        cost_save: 1, verified: false, ..
+                    };
+                    if z3_proved { let _ = promote_mined_rewrite_z3(mr, z3_smt_hash); }
+                    out.push(mr);
                     graduated += 1;
                 }
             }

@@ -165,17 +165,59 @@ pure fn iv_tanh(a: Iv) -> Iv {
     };
 }
 
-// Sound outward-rounded effective contraction rate: `gamma_eff_up = (1 - km_alpha) + km_alpha * spec_cap^2`.
-pure fn banach_gamma_eff_up(spec_cap: f64, km_alpha: f64) -> f64, bool {
+// Outward-rounded matrix infinity norm `||W||_inf = max_i sum_j |W[i, j]|` (`53A-FASTCHECK`).
+// Returns `(norm_up, ok)`; fails closed on NaN/+Inf or invalid dims.
+pure fn banach_mat_inf_norm_up(w: const f64[:], rows: i64, cols: i64) -> f64, bool {
+    if rows <= 0 || cols <= 0 || rows > w.len / cols { return 0.0, false; }
+    var max_row: f64 = 0.0;
+    for r in 0..rows {
+        var acc: f64 = 0.0;
+        let base = r * cols;
+        for c in 0..cols {
+            let v = w[base + c];
+            if !is_finite_f64(v) { return 0.0, false; }
+            let av = if v < 0.0 { -v } else { v };
+            acc = add_up(acc, av);
+            if !is_finite_f64(acc) { return 0.0, false; }
+        }
+        if acc > max_row { max_row = acc; }
+    }
+    return max_row, true;
+}
+
+// Sound outward-rounded effective contraction rate:
+//   - 1-layer recurrence (`layers == 1`, default for `tanh(x + W*z)`): `gamma_eff_up = (1 - km_alpha) + km_alpha * spec_cap`
+//   - 2-layer recurrence (`layers == 2`): `gamma_eff_up = (1 - km_alpha) + km_alpha * spec_cap^2`
+// Fixes `53A-FASTCHECK` 1-layer `spec_cap^2` underestimation bug!
+pure fn banach_gamma_eff_up(spec_cap: f64, km_alpha: f64, layers: i64 = 1) -> f64, bool {
     if !is_finite_f64(spec_cap) || !(spec_cap >= 0.0 && spec_cap < 1.0) ||
-       !is_finite_f64(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) {
+       !is_finite_f64(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) ||
+       layers < 1 || layers > 1024 {
         return 1.0, false;
     }
-    let lip_up = mul_up(spec_cap, spec_cap);
+    var lip_up = spec_cap;
+    for _ in 1..layers {
+        if lip_up == 0.0 { break; }
+        lip_up = mul_up(lip_up, spec_cap);
+        if !is_finite_f64(lip_up) { return 1.0, false; }
+    }
     let one_m_a = sub_up(1.0, km_alpha);
     let gamma_up = add_up(one_m_a, mul_up(km_alpha, lip_up));
     if !is_finite_f64(gamma_up) || !(gamma_up < 1.0) { return gamma_up, false; }
     return gamma_up, true;
+}
+
+// Weight-verified outward-rounded Banach contraction certificate directly from raw matrix `W`!
+// Computes exact outward-rounded `||W||_inf`, verifies `||W||_inf < 1.0`, and certifies `rad_star_up`.
+pure fn banach_certify_mat_inf_up(w: const f64[:], rows: i64, cols: i64,
+                                  km_alpha: f64, rad_in: f64) -> f64, f64, bool {
+    let norm_up, nok = banach_mat_inf_norm_up(w, rows, cols);
+    if !nok || !(norm_up < 1.0) { return 1.0, 0.0, false; }
+    let gamma_up, gok = banach_gamma_eff_up(norm_up, km_alpha, 1);
+    if !gok { return gamma_up, 0.0, false; }
+    let rad_up, rok = banach_certified_radius_up(rad_in, gamma_up);
+    if !rok { return gamma_up, 0.0, false; }
+    return gamma_up, rad_up, true;
 }
 
 // Exact O(1) Banach contraction certified radius: `rad_star = rad_in / (1 - gamma_eff)` (outward-up).

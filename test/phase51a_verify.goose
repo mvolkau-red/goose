@@ -207,7 +207,7 @@ fn test_3_tsts2_egraph_and_rewrite_miner() {
     assert(c_cpu < 100 && c_gpu < 100 && (n_cpu.op == egraph::OP_SHL || n_cpu.op == egraph::OP_ADD || n_cpu.op == egraph::OP_MUL));
     assert(dt_us < 1000.0); // sub-ms (typically ~2-15 us << 100 us!)
 
-    // Endive-style trace-backed rewrite discovery -> ProofForest graduation!
+    // Endive-style trace-backed rewrite discovery -> ProofForest graduation (`53A-FASTCHECK` no soundness laundering!).
     var g2 = egraph::EGraph {};
     var pf2 = egraph::ProofForest { enabled: true, .. };
     let x2 = egraph::add_var(g2, 0);
@@ -216,8 +216,13 @@ fn test_3_tsts2_egraph_and_rewrite_miner() {
     var mined: egraph::MinedRewrite[>..] = [];
     let ng = egraph::mine_and_graduate_rewrites(g2, pf2, 1, 16, 7, mined);
     var psteps: egraph::ProofStep[>..] = [];
-    assert(ng >= 1 && egraph::find(g2, a2) == egraph::find(g2, b2));
-    assert(egraph::explain(pf2, a2, b2, psteps) && egraph::verify_proof(a2, b2, g2.parent.len, psteps[..]));
+    assert(ng >= 1 && !mined[0].verified && mined[0].rule_id == egraph::PROOF_RULE_MINED_UNPROVED);
+    assert(egraph::find(g2, a2) == egraph::find(g2, b2));
+    assert(egraph::explain(pf2, a2, b2, psteps));
+    // Unproved mined rule MUST fail default `verify_proof`, and pass ONLY with a valid 64-hex Z3 SMT hash!
+    assert(!egraph::verify_proof(a2, b2, g2.parent.len, psteps[..]));
+    let z3_h = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    assert(egraph::verify_proof(a2, b2, g2.parent.len, psteps[..], egraph::PROOF_SOUND_MASK, z3_h));
     print("PASS: 3_tsts2_egraph_and_rewrite_miner (re-extract=", dt_us, " us, graduated=", ng, ")");
 }
 

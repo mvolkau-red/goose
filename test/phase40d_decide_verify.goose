@@ -200,9 +200,10 @@ fn test_ssrf_cache_singleflight_and_ctx() {
 }
 
 fn test_tier1_plus_trm_and_tsearch() {
-    // Path A: Mode-A Contractive TRM + Outward-Rounded ADR-0058 Banach IBP Certificate
+    // Path A: Mode-A Contractive TRM + Outward-Rounded ADR-0058 Banach IBP Certificate (`53A-FASTCHECK` 1-layer exact!)
     let cert = gfork_decide::banach_certify_radius(0.01, 0.88, 0.6);
-    assert(cert.certified && cert.gamma_eff_up < 0.87 && cert.rad_star_up > 0.0738 && cert.rad_star_up < 0.0740);
+    assert(cert.certified && cert.gamma_eff_up >= 0.928 && cert.gamma_eff_up < 0.929 &&
+           cert.rad_star_up > 0.1388 && cert.rad_star_up < 0.1390);
     assert(!gfork_decide::banach_certify_radius(0.01, 1.05, 0.6).certified);
 
     let x: f64[4] = [0.6, -0.4, 0.3, 0.2];
@@ -218,6 +219,17 @@ fn test_tier1_plus_trm_and_tsearch() {
         0.1, 0.2, 1.0, -0.3,
         -0.3, -0.2, 0.1, 1.3,
     ];
+    let wcert = gfork_decide::banach_certify_weights(w_rec, 0.6, 0.01);
+    assert(wcert.certified && wcert.gamma_eff_up < 0.7 && wcert.rad_star_up > 0.0);
+    let bad_w_rec: f64[16] = [
+        0.8, 0.5, 0.0, 0.0,
+        0.0, 0.2, 0.0, 0.0,
+        0.0, 0.0, 0.2, 0.0,
+        0.0, 0.0, 0.0, 0.2,
+    ];
+    assert(!gfork_decide::banach_certify_weights(bad_w_rec, 0.6, 0.01).certified);
+    let _, bad_wc, bad_ws = gfork_decide::trm_contractive_decide(x, bad_w_rec, w_head, 0.6, 16, 1.0e-3);
+    assert(bad_wc == 0.0 && bad_ws == 0);
     let act, conf, steps = gfork_decide::trm_contractive_decide(x, w_rec, w_head, 0.6, 16, 1.0e-3);
     assert(act >= 0 && act < 4 && conf > 0.5 && steps > 0 && steps < 16);
     // P1 #13: Invalid `km_alpha` / `NaN` fails closed `(0, 0.0, 0)`!

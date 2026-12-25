@@ -29,7 +29,7 @@ struct BanachCert {
 // Delegates outward-rounded math and NaN/+Inf fail-closed checks to `gfork_prism`.
 pure fn banach_certify_radius(rad_in: f64, spec_cap: f64, km_alpha: f64) -> BanachCert {
     if !is_finite_f64(rad_in) || !(rad_in >= 0.0) { return BanachCert {}; }
-    let gamma_up, g_ok = gfork_prism::banach_gamma_eff_up(spec_cap, km_alpha);
+    let gamma_up, g_ok = gfork_prism::banach_gamma_eff_up(spec_cap, km_alpha, 1);
     if !g_ok {
         return BanachCert { gamma_eff_up: gamma_up, rad_star_up: 0.0, certified: false };
     }
@@ -38,6 +38,12 @@ pure fn banach_certify_radius(rad_in: f64, spec_cap: f64, km_alpha: f64) -> Bana
         return BanachCert { gamma_eff_up: gamma_up, rad_star_up: 0.0, certified: false };
     }
     return BanachCert { gamma_eff_up: gamma_up, rad_star_up: rad_up, certified: true };
+}
+
+// `53A-FASTCHECK`: Weight-verified Banach contraction certificate directly from `w_rec` (never trusts unchecked `spec_cap`!).
+pure fn banach_certify_weights(w_rec: const f64[16]&, km_alpha: f64, rad_in: f64) -> BanachCert {
+    let gamma_up, rad_up, ok = gfork_prism::banach_certify_mat_inf_up(w_rec[..], 4, 4, km_alpha, rad_in);
+    return BanachCert { gamma_eff_up: gamma_up, rad_star_up: rad_up, certified: ok };
 }
 
 // Tiny frozen Mode-A Contractive TRM (4-dim latent, R=1..16 with residual-gated early halt!)

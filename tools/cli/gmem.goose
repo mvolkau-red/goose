@@ -15,7 +15,7 @@
 //   gmem serve  --mcp [--dir <root>]
 //   gmem serve  --uds <sock> [--dir <root>] [--max-reqs <N>]
 //   gmem ping   --uds <sock>
-import std, os, fs, proc, json, blake3, binary, cas;
+import std, os, fs, proc, json, blake3, binary, cas, gfork_pack.pac;
 import gfork_search.code_features;
 import gfork_mem;
 import sidecar;
@@ -156,11 +156,40 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
     }
     let mem_budget = max(budget_tok - charter_tok, 0);
     var packed: gfork_mem::ZoomPick[>..] = [];
-    let used_tok = gfork_mem::pack_zoom_budget(st, tenant, nids[..], scores[..], mem_budget,
-                                               gfork_mem::TrustTier.SessionDraft, packed);
+    var evicted_pac = pac::Pac {};
+    var spill = gfork_mem::PackSpillReport {};
+    let used_tok = gfork_mem::pack_zoom_budget_checked(st, tenant, nids[..], scores[..], mem_budget,
+                                                       gfork_mem::TrustTier.SessionDraft, packed, evicted_pac, spill);
+    // `53A-SPILL-GUARD`: Track exact kill/lesson truncation counts for explicit fail-closed capacity header!
+    var total_kills: i64 = 0;
+    var total_lessons: i64 = 0;
+    if has_sdlc && role.len > 0 {
+        for e in sdlc_st.entities {
+            if gfork_mem::sdlc_str(sdlc_st, e.kind) == "KILL" || gfork_mem::sdlc_str(sdlc_st, e.status) == "KILLED" {
+                total_kills += 1;
+            }
+            if gfork_mem::sdlc_str(sdlc_st, e.kind) == "LESSON" {
+                total_lessons += 1;
+            }
+        }
+    }
+    let kill_cap: i64 = if as_json { 8 } else { 6 };
+    let lesson_cap: i64 = if as_json { 6 } else { 4 };
+    let trunc_kills: i64 = if (role == "researcher" || role == "implementor" || as_json) && total_kills > kill_cap {
+        total_kills - kill_cap
+    } else { 0 };
+    let trunc_lessons: i64 = if (role == "researcher" || role == "implementor" || as_json) && total_lessons > lesson_cap {
+        total_lessons - lesson_cap
+    } else { 0 };
+    let cap_exceeded = trunc_kills > 0 || trunc_lessons > 0 || spill.evicted_essential > 0 || spill.evicted_total > 0;
     out_s.clear();
     if as_json {
-        format(out_s, "{\"ok\":true,\"verb\":\"wake\",\"nodes\":", packed.len,
+        format(out_s, "{\"ok\":true,\"verb\":\"wake\",\"capacity_state\":\"",
+               if cap_exceeded { "CAPACITY_EXCEEDED" } else { "WITHIN_CAPACITY" },
+               "\",\"truncated_kills\":", trunc_kills, ",\"truncated_lessons\":", trunc_lessons,
+               ",\"evicted_essential\":", spill.evicted_essential, ",\"evicted_total\":", spill.evicted_total,
+               ",\"spill_bloom_saturated\":", if spill.spill_bloom.saturated { "true" } else { "false" },
+               ",\"nodes\":", packed.len,
                ",\"used_tok\":", used_tok + charter_tok, ",\"budget_tok\":", budget_tok,
                ",\"charter_tok\":", charter_tok);
         if role.len > 0 {
@@ -223,6 +252,13 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
         format(out_s, "gmem wake: ", packed.len, " item(s), ", used_tok + charter_tok, "/", budget_tok, " tok");
         if role.len > 0 { format(out_s, " [role=", role, ", charter_tok=", charter_tok, "]"); }
         out_s.push('\n');
+        // `WITHIN_CAPACITY` emits ZERO extra wake tokens; `CAPACITY_EXCEEDED` surfaces exact truncation counts!
+        if cap_exceeded {
+            format(out_s, "CAPACITY_EXCEEDED truncated_kills=", trunc_kills,
+                   " truncated_lessons=", trunc_lessons,
+                   " evicted_essential=", spill.evicted_essential,
+                   " evicted_total=", spill.evicted_total, "\n");
+        }
         if charter_txt.len > 0 { out_s.append(charter_txt[..]); }
         if next_i >= 0 {
             let ne = sdlc_st.entities[next_i];

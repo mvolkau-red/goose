@@ -137,6 +137,7 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
                 json::skip(r);
             } else {
                 has_edges = true;
+                var edge_cap_hit = false;
                 json::each_element(r) {
                     var e = Edge { u: -1, v: -1, w: 0, prov: 0 };
                     var idx: i64 = 0;
@@ -150,6 +151,11 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
                     };
                     if idx != 4 || e.u < 0 || e.v < 0 || e.prov < 1 || e.prov > 8 {
                         fail_msg(st, errors, str(ctx, ": malformed edge tuple (expected 4-tuple [u,v,w,prov] with prov in 1..8)"));
+                    } else if edges.len >= egraph::MAX_WITNESS_STEPS {
+                        if !edge_cap_hit {
+                            edge_cap_hit = true;
+                            fail_msg(st, errors, str(ctx, ": BCE edge count exceeds MAX_WITNESS_STEPS DoS cap"));
+                        }
                     } else {
                         edges.push(e);
                     }
@@ -241,7 +247,18 @@ fn verify_z3_claim(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&, scratch
                 json::skip(r);
             } else {
                 has_core = true;
-                json::each_element(r) { core.push(json::read_int(r)); };
+                var core_cap_hit = false;
+                json::each_element(r) {
+                    let v = json::read_int(r);
+                    if core.len >= egraph::MAX_WITNESS_STEPS {
+                        if !core_cap_hit {
+                            core_cap_hit = true;
+                            fail_msg(st, errors, str("z3[", idx, "]: unsat core exceeds MAX_WITNESS_STEPS DoS cap"));
+                        }
+                    } else {
+                        core.push(v);
+                    }
+                };
             }
         } else { json::skip(r); }
     };
@@ -391,30 +408,39 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                                         else if nk == "imm" { nimm = json::read_int(r); }
                                         else { json::skip(r); }
                                     };
-                                    w_ops.push(nop);
-                                    w_imms.push(nimm);
+                                    if w_ops.len >= egraph::MAX_WITNESS_NODES {
+                                        c_bad = true;
+                                    } else {
+                                        w_ops.push(nop);
+                                        w_imms.push(nimm);
+                                    }
                                 };
                             } else if ek == "steps" {
                                 has_steps_arr = true;
                                 json::each_element(r) {
                                     var sl: i64 = -1; var sr: i64 = -1; var srl: i64 = -1;
+                                    var spol: i64 = 0;
                                     var sln: i64 = -1; var srn: i64 = -1;
                                     var has_sln = false; var has_srn = false;
                                     json::each_member_decoded(r) { sk =>
                                         if sk == "lhs" { sl = json::read_int(r); }
                                         else if sk == "rhs" { sr = json::read_int(r); }
                                         else if sk == "rule" { srl = json::read_int(r); }
+                                        else if sk == "pol" { spol = json::read_int(r); }
                                         else if sk == "lhs_node" { sln = json::read_int(r); has_sln = true; }
                                         else if sk == "rhs_node" { srn = json::read_int(r); has_srn = true; }
                                         else { json::skip(r); }
                                     };
                                     let u32_max: i64 = 4294967295;
-                                    if sl < 0 || sl > u32_max || sr < 0 || sr > u32_max || srl < 0 || srl >= 64 ||
+                                    if c_steps.len >= egraph::MAX_WITNESS_STEPS ||
+                                       sl < 0 || sl > u32_max || sr < 0 || sr > u32_max || srl < 0 || srl >= 64 ||
+                                       spol < 0 || spol > 1 ||
                                        (has_sln && (sln < 0 || sln > u32_max)) || (has_srn && (srn < 0 || srn > u32_max)) {
                                         c_bad = true;
                                     } else {
                                         c_steps.push(egraph::ProofStep {
                                             lhs_cls: sl as! u32, rhs_cls: sr as! u32, rule_id: srl as! u16,
+                                            pol: spol as! u8,
                                             lhs_node: if has_sln { sln as! u32 } else { 0xFFFFFFFF },
                                             rhs_node: if has_srn { srn as! u32 } else { 0xFFFFFFFF },
                                         });
@@ -447,7 +473,7 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                             }
                             if c_bad || src_cls < 0 || src_cls > u32_max_c || dst_cls < 0 || dst_cls > u32_max_c ||
                                n_cls <= 0 || n_cls > u32_max_c ||
-                               !egraph::verify_proof(src_cls as! u32, dst_cls as! u32, n_cls, c_steps[..], mask) {
+                               !egraph::verify_proof(src_cls as! u32, dst_cls as! u32, n_cls, c_steps[..], mask, z3_smt_h[..]) {
                                 fail_msg(st, errors, str("egraph[", ei, "]: ProofForest chain verification failed"));
                             } else {
                                 // Congruence witness check: `PROOF_RULE_CONGRUENCE` steps MUST match witness `(op, imm)`.
@@ -465,7 +491,8 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                             }
                         } else {
                             saw_flat_step = true;
-                            if flhs < 0 || flhs > u32_max_c || frhs < 0 || frhs > u32_max_c ||
+                            if flat_steps.len >= egraph::MAX_WITNESS_STEPS ||
+                               flhs < 0 || flhs > u32_max_c || frhs < 0 || frhs > u32_max_c ||
                                frule < 0 || frule >= 64 || frule == (egraph::PROOF_RULE_CONGRUENCE as i64) ||
                                fln > u32_max_c || frn > u32_max_c {
                                 flat_bad = true;
@@ -540,7 +567,9 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                             } else { json::skip(r); }
                         };
                         st.superopt_claims += 1;
-                        let eq_ok = (s_eq[..] == "egraph_proof_forest") || (s_eq[..] == "z3_qf_bv") || (s_eq[..] == "diff_fuzz_exact");
+                        let eq_ok = (s_eq[..] == "egraph_proof_forest") || (s_eq[..] == "z3_qf_bv") ||
+                                    (s_eq[..] == "diff_fuzz_exact") || (s_eq[..] == "unbounded_proved") ||
+                                    (s_eq[..] == "bounded_refined");
                         let is_native_tgt = ends_with_ci(s_target[..], ".goose") || ends_with_ci(s_target[..], ".ptx") ||
                                             ends_with_ci(s_target[..], ".spv") || ends_with_ci(s_target[..], ".tla");
                         let delim_safe = find_byte(s_target[..], '|') < 0 && find_byte(g_hw_k[..], '|') < 0;

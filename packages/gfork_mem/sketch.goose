@@ -174,3 +174,50 @@ pure fn sketch_dedup_ratio(d: const SketchDedup&) -> f64 {
     if d.total_in <= 0 { return 0.0; }
     return (d.total_dup as f64) / d.total_in;
 }
+
+// `53A-SPILL-GUARD`: Compact `144 B` (`1024`-bit, `k=4`) whole-symbol spill Bloom filter with
+// fail-closed `50%`-popcount saturation fuse (`pop_bits >= 512` -> `saturated = true`, `may_contain = true`).
+struct SymbolSpillBloom {
+    words:     u64[16] = [0; 16], // 128 B (1024 bits)
+    inserted:  u32     = 0,
+    pop_bits:  u32     = 0,
+    saturated: bool    = false,
+    _pad:      u8[7]   = [0; 7],
+}
+
+pure fn spill_bloom_hash(sym: const u8[:]) -> u64, u64 {
+    var h1: u64 = 0xCBF29CE484222325;
+    for b in sym { h1 = (h1 ^ b) * 0x100000001B3; }
+    let a = sketch_mix64(h1);
+    let b = sketch_mix64(a ^ 0x9E3779B97F4A7C15) | 1;
+    return a, b;
+}
+
+fn spill_bloom_insert(bf: SymbolSpillBloom&, sym: const u8[:]) {
+    if sym.len == 0 || bf.saturated { return; }
+    let h1, h2 = spill_bloom_hash(sym);
+    for k in 0..4 {
+        let bit_idx = ((h1 + (k as! u64) * h2) & 1023) as i64;
+        let w = bit_idx >> 6;
+        let m = (1 as u64) << ((bit_idx & 63) as! u64);
+        if (bf.words[w] & m) == 0 {
+            bf.words[w] |= m;
+            bf.pop_bits += 1;
+        }
+    }
+    bf.inserted += 1;
+    if bf.pop_bits >= 512 { bf.saturated = true; }
+}
+
+pure fn spill_bloom_may_contain(bf: const SymbolSpillBloom&, sym: const u8[:]) -> bool {
+    if sym.len == 0 { return false; }
+    if bf.saturated { return true; } // Fail-closed saturation fuse!
+    let h1, h2 = spill_bloom_hash(sym);
+    for k in 0..4 {
+        let bit_idx = ((h1 + (k as! u64) * h2) & 1023) as i64;
+        let w = bit_idx >> 6;
+        let m = (1 as u64) << ((bit_idx & 63) as! u64);
+        if (bf.words[w] & m) == 0 { return false; }
+    }
+    return true;
+}

@@ -236,10 +236,30 @@ fn emit_tune_profile(out_path: const u8[:], target: const u8[:], fn_sym: const u
     receipt_hex.clear();
     blake3::to_hex(digest, receipt_hex);
     format(body, "const TUNE_RECEIPT_BLAKE3: const u8[:] = \"", receipt_hex[..], "\";\n");
+    // Atomic `.tmp -> validate (non-empty + BLAKE3 self-check) -> rename` post-emit lock (`53A-FASTCHECK`)!
     if out_path.len > 0 {
-        return write_file(out_path, body[..]);
+        let tmp_p = str(out_path, ".tmp_", pid());
+        if !write_file(tmp_p[..], body[..]) { return false; }
+        var chk: u8[>..] = [];
+        if !read_file(tmp_p[..], chk) || chk[..] != body[..] {
+            let _ = delete_file(tmp_p[..]);
+            return false;
+        }
+        if !rename_file(tmp_p[..], out_path) {
+            let _ = delete_file(tmp_p[..]);
+            return false;
+        }
     }
     return true;
+}
+
+// `53A-FASTCHECK`: Interface-pinned `(obl_hash, sig_hash)` `--replay-only` proof key!
+fn compute_replay_proof_key(obl_hash: const u8[:], sig_hash: const u8[:], out_hex: u8[>..]&) {
+    var pre: u8[>..] = [];
+    format(pre, "gfork.tune.replay.v1|", obl_hash, "|", sig_hash);
+    let d = blake3::hash(pre[..]);
+    out_hex.clear();
+    blake3::to_hex(d, out_hex);
 }
 
 fn check_target_gates(gbin: const u8[:], target: const u8[:], fn_sym: const u8[:],
@@ -509,6 +529,9 @@ fn main() {
     var mode_rewrite = false;
     var mode_build = false;
     var mode_thresholds = false;
+    var replay_only = false;
+    var obl_hash: u8[>..] = [];
+    var sig_hash: u8[>..] = [];
     var self_test = false;
     var batch_mode = false;
     var budget: i64 = 8;
@@ -522,6 +545,9 @@ fn main() {
             return;
         }
         if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
+        if a == "--replay-only" { replay_only = true; i += 1; continue; }
+        if starts_with(a, "--obl-hash=") { obl_hash.clear(); obl_hash.append(a[11..]); i += 1; continue; }
+        if starts_with(a, "--sig-hash=") { sig_hash.clear(); sig_hash.append(a[11..]); i += 1; continue; }
         if a == "--batch" { batch_mode = true; i += 1; continue; }
         if a == "--demo" { demo = true; i += 1; continue; }
         if a == "--mode=rewrite" { mode_rewrite = true; mode_build = false; mode_thresholds = false; i += 1; continue; }
@@ -556,6 +582,28 @@ fn main() {
             write_stdout(if ok { "goose tune --self-test: PASS (6/6)\n" } else { "goose tune --self-test: FAIL\n" });
         }
         if !ok { exit(1); }
+        return;
+    }
+    if replay_only {
+        if obl_hash.len == 0 || sig_hash.len == 0 {
+            eprint("goose tune --replay-only: requires --obl-hash=<hex> and --sig-hash=<hex>");
+            exit(2);
+        }
+        var rkey: u8[>..] = [];
+        compute_replay_proof_key(obl_hash[..], sig_hash[..], rkey);
+        var cas_dir: u8[>..] = [];
+        cas::discover_base_dir(if target.len > 0 { target[..] } else { "." }, cas_dir);
+        var rbuf: u8[>..] = [];
+        let ok_rep = cas::get_receipt(rkey[..], rbuf, cas_dir[..]) && cas::verify_receipt(rbuf[..], true);
+        if as_json {
+            var js: u8[>..] = [];
+            format(js, "{\"schema\":\"gfork.tune.replay.v1\",\"ok\":", if ok_rep { "true" } else { "false" },
+                   ",\"replay_key\":\"", rkey[..], "\"}\n");
+            write_stdout(js[..]);
+        } else {
+            print("goose tune --replay-only: ", if ok_rep { "HIT (VERIFIED)" } else { "MISS/INVALID" }, " key=", rkey[..]);
+        }
+        if !ok_rep { exit(1); }
         return;
     }
     if !batch_mode && !demo && !mode_thresholds && target.len == 0 && oracle_cmd.len == 0 {
@@ -890,9 +938,15 @@ fn main() {
             in_ok = true;
         }
         if in_ok {
+            let eq_kind = classify_stateful_equiv_f2(best.diff_exact, target.len > 0 && best.verdict_pass && mode_rewrite, 16384);
+            let eq_str: const u8[:] = match eq_kind {
+                EquivProofKind.UnboundedProved => "unbounded_proved",
+                EquivProofKind.BoundedRefined  => "bounded_refined",
+                EquivProofKind.Failed          => "failed",
+            };
             var core_pre: u8[>..] = [];
             format(core_pre, "gfork.superopt.v1|", tgt_name, "|", in_hex[..], "|", receipt[..],
-                   "|egraph_proof_forest|", receipt[..], "|1|1|0|");
+                   "|", eq_str, "|", receipt[..], "|1|1|0|");
             let cd = blake3::hash(core_pre[..]);
             blake3::to_hex(cd, superopt_core_hex);
             var cas_dir: u8[>..] = [];
@@ -902,18 +956,21 @@ fn main() {
             json::format_string(sup_json, tgt_name);
             format(sup_json, ",\"input_blake3\":\"", in_hex[..],
                    "\",\"output_blake3\":\"", receipt[..],
-                   "\",\"equiv_kind\":\"egraph_proof_forest\",\"proof_payload_hash\":\"", receipt[..],
+                   "\",\"equiv_kind\":\"", eq_str, "\",\"proof_payload_hash\":\"", receipt[..],
                    "\",\"core_blake3\":\"", superopt_core_hex[..],
-                   "\",\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
-                   "\"advisory\":{\"savi_wealth\":", best.savi_wealth,
-                   ",\"median_ns\":", best.median_ns, ",\"ipc\":", best.metal.ipc,
-                   ",\"jcc_32b_cliffs\":", best.metal.jcc_32b_cliffs,
-                   ",\"stack_ratio\":", best.metal.stack_ratio,
-                   ",\"dep_cycles_pct\":", best.metal.dep_cycles_pct,
-                   ",\"res_pressure_pct\":", best.metal.res_pressure_pct,
-                   ",\"blame_mask\":", best.metal.blame_mask,
-                   ",\"host_cpu\":\"", TARGET_ARCH, "\"}}");
-            let _ = cas::put_receipt(superopt_core_hex[..], "tune", true, sup_json[..], cas_dir[..]);
+                   "\",\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},\"advisory\":{\"savi_wealth\":");
+            json::format_number(sup_json, best.savi_wealth);
+            sup_json.append(",\"median_ns\":"); json::format_number(sup_json, best.median_ns);
+            sup_json.append(",\"ipc\":"); json::format_number(sup_json, best.metal.ipc);
+            format(sup_json, ",\"jcc_32b_cliffs\":", best.metal.jcc_32b_cliffs, ",\"stack_ratio\":");
+            json::format_number(sup_json, best.metal.stack_ratio);
+            sup_json.append(",\"dep_cycles_pct\":"); json::format_number(sup_json, best.metal.dep_cycles_pct);
+            sup_json.append(",\"res_pressure_pct\":"); json::format_number(sup_json, best.metal.res_pressure_pct);
+            format(sup_json, ",\"blame_mask\":", best.metal.blame_mask, ",\"host_cpu\":\"", TARGET_ARCH, "\"}}");
+            let _ = cas::put_receipt(superopt_core_hex[..], "tune", eq_kind != EquivProofKind.Failed, sup_json[..], cas_dir[..], in_hex[..]);
+            var rkey: u8[>..] = [];
+            compute_replay_proof_key(in_hex[..], receipt[..], rkey);
+            let _ = cas::put_receipt(rkey[..], "tune_replay", eq_kind != EquivProofKind.Failed, sup_json[..], cas_dir[..], in_hex[..]);
         }
     }
 
@@ -925,12 +982,15 @@ fn main() {
         out.append(if all_proved { "true" } else { "false" });
         format(out, ",\"emitted\":", if emitted { "true" } else { "false" },
                ",\"pruned_f_minus_1\":", pruned_f_minus_1,
-               ",\"rff_screened\":", rff_screened,
-               ",\"novelty_norm\":", target_self_sim,
-               ",\"eggmind_sched\":", egg_sched,
-               ",\"savi_wealth\":", best.savi_wealth,
-               ",\"base_ns\":", base_ns, ",\"best_ns\":", best.median_ns,
-               ",\"unroll\":", best.sched.unroll, ",\"tile_bytes\":", best.sched.tile_bytes,
+               ",\"rff_screened\":", rff_screened, ",\"novelty_norm\":");
+        json::format_number(out, target_self_sim);
+        format(out, ",\"eggmind_sched\":", egg_sched, ",\"savi_wealth\":");
+        json::format_number(out, best.savi_wealth);
+        out.append(",\"base_ns\":");
+        json::format_number(out, base_ns);
+        out.append(",\"best_ns\":");
+        json::format_number(out, best.median_ns);
+        format(out, ",\"unroll\":", best.sched.unroll, ",\"tile_bytes\":", best.sched.tile_bytes,
                ",\"lto_thin\":", if best.sched.lto_thin { "true" } else { "false" },
                ",\"branchless\":", if best.sched.branchless { "true" } else { "false" },
                ",\"code_bytes\":", best.code_bytes,
