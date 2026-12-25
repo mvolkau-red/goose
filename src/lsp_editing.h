@@ -694,6 +694,10 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
                 if (fs >= 0 && fe >= fs) raw_edits.push_back({ (size_t)fs, (size_t)fe, fx.replacement });
             }
         }
+        for (auto &[ufi, us, ue, urep] : an.unslop_edits) {
+            if (ufi == loc.fi->fileidx && ue >= us && ue <= text.size())
+                raw_edits.push_back({ us, ue, urep });
+        }
         sort(raw_edits.begin(), raw_edits.end(), [](const auto &a, const auto &b) {
             if (get<0>(a) != get<0>(b)) return get<0>(a) < get<0>(b);
             return get<1>(a) < get<1>(b);

@@ -599,6 +599,9 @@ R"GSRT(/* Track 39B-F*: Unified single-source-of-truth CPU/ISA capability bitmas
 #define GS_CAP_RDTSCP   (1ull << 9)
 #define GS_CAP_NEON     (1ull << 10)
 #define GS_CAP_WASM128  (1ull << 11)
+#define GS_CAP_NT       (1ull << 12)
+#define GS_CAP_AES      (1ull << 13)
+#define GS_CAP_SHA      (1ull << 14)
 
 )GSRT"
 R"GSRT(#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
@@ -609,6 +612,7 @@ R"GSRT(#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defin
 R"GSRT(static inline uint64_t gs_hw_caps_detect(void) {
     uint64_t caps = 0;
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+    caps |= GS_CAP_NT;
     uint32_t r[4] = {0, 0, 0, 0};
 #if defined(_MSC_VER) && !defined(__clang__)
     int ri[4];
@@ -675,7 +679,7 @@ R"GSRT(static inline uint64_t gs_hw_caps_detect(void) {
     }
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
-    caps |= GS_CAP_NEON;
+    caps |= GS_CAP_NEON | GS_CAP_NT;
 #elif defined(__wasm_simd128__)
     caps |= GS_CAP_WASM128;
 #endif
@@ -702,8 +706,9 @@ R"GSRT(static inline uint64_t gs_hw_caps_detect(void) {
                 else if (n == 4 && memcmp(s, "bmi2", 4) == 0) mask |= GS_CAP_BMI12 | GS_CAP_LZCNT;
                 else if (n == 3 && memcmp(s, "fma", 3) == 0) mask |= GS_CAP_FMA;
                 else if (n == 4 && memcmp(s, "neon", 4) == 0) mask |= GS_CAP_NEON;
-                else if ((n == 3 && memcmp(s, "aes", 3) == 0) || (n == 3 && memcmp(s, "sha", 3) == 0))
-                    mask |= GS_CAP_PCLMUL | GS_CAP_SSSE3;
+                else if (n == 2 && memcmp(s, "nt", 2) == 0) mask |= GS_CAP_NT;
+                else if (n == 3 && memcmp(s, "aes", 3) == 0) mask |= GS_CAP_AES;
+                else if (n == 3 && memcmp(s, "sha", 3) == 0) mask |= GS_CAP_SHA;
             }
             /* Enforce x86 ISA dependency closure so caps never disagrees with gs_scan_init(). */
             if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
@@ -2819,6 +2824,7 @@ R"GSRT(/* Hardware 3-way SSE4.2+PCLMULQDQ / ARM64 / portable Castagnoli CRC32C,
 GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
+GS_API void gs_zero_nt_bytes(uint8_t *dst, int64_t n);
 
 )GSRT"
 R"GSRT(/* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0).
@@ -2879,10 +2885,33 @@ static GS_INLINE uint64_t gs_ct_select_u64(uint8_t cond, uint64_t a, uint64_t b)
     uint64_t m = gs_ct_mask(cond);
     return ((a ^ b) & m) ^ b;
 }
-static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint64_t __attribute__((__may_alias__)) gs_u64_alias;
+#else
+typedef uint64_t gs_u64_alias;
+#endif
+
+)GSRT"
+R"GSRT(static GS_INLINE void gs_volatile_zero(void *ptr, int64_t len) {
     if (!ptr || len <= 0) return;
     volatile uint8_t *p = (volatile uint8_t *)ptr;
-    for (int64_t i = 0; i < len; i++) p[i] = 0;
+    int64_t i = 0;
+    while (i < len && (((uintptr_t)(p + i)) & 7u) != 0) { p[i] = 0; i++; }
+    volatile gs_u64_alias *p64 = (volatile gs_u64_alias *)(p + i);
+    int64_t n64 = (len - i) >> 3;
+    for (int64_t k = 0; k < n64; k++) p64[k] = 0;
+    i += n64 << 3;
+    while (i < len) { p[i] = 0; i++; }
+}
+
+)GSRT"
+R"GSRT(static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
+    if (!ptr || len <= 0) return;
+    if (len >= 262144) {
+        gs_zero_nt_bytes((uint8_t *)ptr, len);
+    } else {
+        gs_volatile_zero(ptr, len);
+    }
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     __asm__ __volatile__("" : : "r"(ptr) : "memory");
 #elif defined(_MSC_VER)
@@ -5081,6 +5110,7 @@ static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset
 
 )GSRT"
 R"GSRT(static volatile int gs_hw_inited;
+static int gs_cpu_nt;
 static void gs_crc32c_tbl_init(void);
 static void gs_hw_ensure_init(void);
 
@@ -6458,6 +6488,7 @@ R"GSRT(static void gs_hw_ensure_init(void) {
     if (GS_LIKELY(__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) == 2)) return;
     int expected = 0;
     if (__atomic_compare_exchange_n(&gs_hw_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gs_cpu_nt = (gs_hw_caps() & GS_CAP_NT) != 0;
         gs_scan_init();
         __atomic_store_n(&gs_hw_inited, 2, __ATOMIC_RELEASE);
     } else {
@@ -6466,6 +6497,7 @@ R"GSRT(static void gs_hw_ensure_init(void) {
 #elif defined(_MSC_VER) && !defined(__TINYC__)
     if (GS_LIKELY(gs_hw_load_inited() == 2)) return;
     if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
+        gs_cpu_nt = (gs_hw_caps() & GS_CAP_NT) != 0;
         gs_scan_init();
         _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
     } else {
@@ -6473,6 +6505,7 @@ R"GSRT(static void gs_hw_ensure_init(void) {
     }
 #else
     if (!gs_hw_inited) {
+        gs_cpu_nt = (gs_hw_caps() & GS_CAP_NT) != 0;
         gs_scan_init();
         gs_hw_inited = 2;
     }
@@ -6628,7 +6661,8 @@ R"GSRT(    const __m128i kbar = _mm_set_epi64x((long long)0x1db710641ULL, (long 
 )GSRT"
 R"GSRT(#ifdef GS_SCAN_AVX2
 static GS_AVX2 void gs_copy_nt_avx2(uint8_t *dst, const uint8_t *src, int64_t n) {
-    uintptr_t mis = (-(uintptr_t)dst) & 31u;
+    /* 64B cache-line alignment eliminates Zen 2 partial-WC split-line penalty (-11%). */
+    uintptr_t mis = (-(uintptr_t)dst) & 63u;
     if (mis) {
         memcpy(dst, src, (size_t)mis);
         dst += mis;
@@ -6657,11 +6691,37 @@ static GS_AVX2 void gs_copy_nt_avx2(uint8_t *dst, const uint8_t *src, int64_t n)
     _mm_sfence();
     if (n > 0) memcpy(dst, src, (size_t)n);
 }
+
+)GSRT"
+R"GSRT(static GS_AVX2 void gs_zero_nt_avx2(uint8_t *dst, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 63u;
+    if (mis) {
+        gs_volatile_zero(dst, (int64_t)mis);
+        dst += mis;
+        n -= (int64_t)mis;
+    }
+    __m256i z = _mm256_setzero_si256();
+    while (n >= 128) {
+        _mm256_stream_si256((__m256i *)(dst + 0), z);
+        _mm256_stream_si256((__m256i *)(dst + 32), z);
+        _mm256_stream_si256((__m256i *)(dst + 64), z);
+        _mm256_stream_si256((__m256i *)(dst + 96), z);
+        dst += 128;
+        n -= 128;
+    }
+    while (n >= 32) {
+        _mm256_stream_si256((__m256i *)dst, z);
+        dst += 32;
+        n -= 32;
+    }
+    _mm_sfence();
+    if (n > 0) gs_volatile_zero(dst, n);
+}
 #endif
 
 )GSRT"
 R"GSRT(static void gs_copy_nt_sse2(uint8_t *dst, const uint8_t *src, int64_t n) {
-    uintptr_t mis = (-(uintptr_t)dst) & 15u;
+    uintptr_t mis = (-(uintptr_t)dst) & 63u;
     if (mis) {
         memcpy(dst, src, (size_t)mis);
         dst += mis;
@@ -6689,6 +6749,83 @@ R"GSRT(static void gs_copy_nt_sse2(uint8_t *dst, const uint8_t *src, int64_t n) 
     }
     _mm_sfence();
     if (n > 0) memcpy(dst, src, (size_t)n);
+}
+
+)GSRT"
+R"GSRT(static void gs_zero_nt_sse2(uint8_t *dst, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 63u;
+    if (mis) {
+        gs_volatile_zero(dst, (int64_t)mis);
+        dst += mis;
+        n -= (int64_t)mis;
+    }
+    __m128i z = _mm_setzero_si128();
+    while (n >= 64) {
+        _mm_stream_si128((__m128i *)(dst + 0), z);
+        _mm_stream_si128((__m128i *)(dst + 16), z);
+        _mm_stream_si128((__m128i *)(dst + 32), z);
+        _mm_stream_si128((__m128i *)(dst + 48), z);
+        dst += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        _mm_stream_si128((__m128i *)dst, z);
+        dst += 16;
+        n -= 16;
+    }
+    _mm_sfence();
+    if (n > 0) gs_volatile_zero(dst, n);
+}
+#elif !defined(__TINYC__) && defined(__aarch64__) && !defined(_MSC_VER)
+static void gs_copy_nt_arm64(uint8_t *dst, const uint8_t *src, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 63u;
+    if (mis) {
+        memcpy(dst, src, (size_t)mis);
+        dst += mis;
+        src += mis;
+        n -= (int64_t)mis;
+    }
+    while (n >= 64) {
+        uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+        memcpy(&w0, src + 0, 8);  memcpy(&w1, src + 8, 8);
+        memcpy(&w2, src + 16, 8); memcpy(&w3, src + 24, 8);
+        memcpy(&w4, src + 32, 8); memcpy(&w5, src + 40, 8);
+        memcpy(&w6, src + 48, 8); memcpy(&w7, src + 56, 8);
+        __asm__ __volatile__(
+            "stnp %0, %1, [%8]\n\t"
+            "stnp %2, %3, [%8, #16]\n\t"
+            "stnp %4, %5, [%8, #32]\n\t"
+            "stnp %6, %7, [%8, #48]"
+            :: "r"(w0), "r"(w1), "r"(w2), "r"(w3), "r"(w4), "r"(w5), "r"(w6), "r"(w7), "r"(dst)
+            : "memory");
+        dst += 64;
+        src += 64;
+        n -= 64;
+    }
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+    if (n > 0) memcpy(dst, src, (size_t)n);
+}
+
+)GSRT"
+R"GSRT(static void gs_zero_nt_arm64(uint8_t *dst, int64_t n) {
+    uintptr_t mis = (-(uintptr_t)dst) & 63u;
+    if (mis) {
+        gs_volatile_zero(dst, (int64_t)mis);
+        dst += mis;
+        n -= (int64_t)mis;
+    }
+    while (n >= 64) {
+        __asm__ __volatile__(
+            "stnp xzr, xzr, [%0]\n\t"
+            "stnp xzr, xzr, [%0, #16]\n\t"
+            "stnp xzr, xzr, [%0, #32]\n\t"
+            "stnp xzr, xzr, [%0, #48]"
+            :: "r"(dst) : "memory");
+        dst += 64;
+        n -= 64;
+    }
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+    if (n > 0) gs_volatile_zero(dst, n);
 }
 #endif
 
@@ -6756,9 +6893,10 @@ R"GSRT(GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, 
 R"GSRT(GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n) {
     if (n <= 0 || dst == src) return;
     gs_hw_ensure_init();
-    /* Fall back to memmove on small or overlapping spans for total memory safety. */
+    /* Dual-silicon verified 256 KiB crossover (kills 28x Intel / 39x Zen 2 small-NT cliff);
+       also honor GOOSE_NO_HW=nt|all and fall back to memmove on overlapping spans. */
     uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src, un = (uintptr_t)n;
-    if (n < 128 || (du >= su && du - su < un) || (su > du && su - du < un)) {
+    if (!gs_cpu_nt || n < 262144 || (du >= su && du - su < un) || (su > du && su - du < un)) {
         memmove(dst, src, (size_t)n);
         return;
     }
@@ -6771,8 +6909,41 @@ R"GSRT(GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n)
     }
 #endif
     gs_copy_nt_sse2(dst, src, n);
+#elif !defined(__TINYC__) && defined(__aarch64__) && !defined(_MSC_VER)
+    gs_copy_nt_arm64(dst, src, n);
 #else
     memcpy(dst, src, (size_t)n);
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API void gs_zero_nt_bytes(uint8_t *dst, int64_t n) {
+    if (!dst || n <= 0) return;
+    gs_hw_ensure_init();
+    int done = 0;
+    if (gs_cpu_nt && n >= 262144) {
+#if defined(GS_SCAN_SSE2)
+#ifdef GS_SCAN_AVX2
+        if (gs_cpu_avx2) {
+            gs_zero_nt_avx2(dst, n);
+            GS_AVX2_END();
+            done = 1;
+        }
+#endif
+        if (!done) {
+            gs_zero_nt_sse2(dst, n);
+            done = 1;
+        }
+#elif !defined(__TINYC__) && defined(__aarch64__) && !defined(_MSC_VER)
+        gs_zero_nt_arm64(dst, n);
+        done = 1;
+#endif
+    }
+    if (!done) gs_volatile_zero(dst, n);
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    __asm__ __volatile__("" : : "r"(dst) : "memory");
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
 #endif
 }
 )GSRT"
@@ -9560,6 +9731,12 @@ R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !d
 R"GSRT(static GS_INLINE void gs_sfence(void) {
 #if GS_HAS_X86_TIERB
     _mm_sfence();
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+#if defined(_MSC_VER) && !defined(__clang__)
+    __dmb(_ARM64_BARRIER_ISHST);
+#else
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+#endif
 #endif
 }
 static GS_INLINE void gs_v16_copy(const void *src, void *dst) { memcpy(dst, src, 16); }

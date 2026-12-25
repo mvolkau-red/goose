@@ -117,6 +117,7 @@ struct Analysis {
     bool indexed = false;           // The source's indexes stand (IndexSource).
     bool built = false;             // All the indexes below stand.
     vector<Diagnostic> diags;       // Warnings as they came, then the error's.
+    vector<tuple<int, size_t, size_t, string>> unslop_edits; // Proven Tier-1 unslop edits for source.fixAll.
     map<string, int> fileof;        // PathKey -> index in ast->sources.
     vector<FileIndex> files;        // Per source.
     vector<SFunction *> sourcefunctions;  // The declarations, including nested functions.

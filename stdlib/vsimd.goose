@@ -37,6 +37,7 @@ const CAP_AVX512:  u64 = 1 << 8;
 const CAP_RDTSCP:  u64 = 1 << 9;
 const CAP_NEON:    u64 = 1 << 10;
 const CAP_WASM128: u64 = 1 << 11;
+const CAP_NT:      u64 = 1 << 12;
 
 // Pure reference implementations (used with `@verify::shadow` and Z3 BV proofs).
 pure fn clmul64_ref(a: u64, b: u64) -> u64 {

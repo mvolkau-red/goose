@@ -1531,6 +1531,7 @@ Commands:
              TLA+ trace verification.
   tla        Run TLA+ verification, PR audit, trace/config shrinking, mutation,
              query, studio/DAP/LSP, and trace-validation workflows (`packages/gfork_tla/`).
+  sdlc       Run verified agentic SDLC fast-fail gate (`goose sdlc verify --diff-base=...`).
   store      Manage universal BLAKE3 content-addressed CAS (`.gfork/store.v1`).
   bindgen    Generate typed polyglot FFI bindings across 12 languages from `--shared` exports.
   query      Run read-only compiler queries (`validity`, `effects`, `unslop`, `tables`, `cache`).
@@ -1591,6 +1592,25 @@ R"(usage: goose do <task> [args...]
 
 Runs a task defined in `build.goose` in the current directory (or lists tasks
 when invoked with no task name).
+)";
+    if (topic == "dev") return
+R"(usage: goose dev [options] [file.goose] [-- program args...]
+
+Watches .goose files and hot-reloads via TinyCC (or builds a Tier-2 hot-swap shared library).
+
+Options:
+  --once                    Run once and exit (no watch loop).
+  --hot                     Build Tier-2 hot-swap shared library instead of running.
+  --stdlib DIR              Override standard library directory (or --stdlib=DIR).
+  --handoff-port N          Hold listening socket across POSIX reloads (or --handoff-port=N).
+  --interval-ms N           Watch poll interval in ms (default 200; or --interval-ms=N).
+  --bench-edit FILE         Run resident incremental rebuild benchmark on FILE.
+)";
+    if (topic == "sdlc") return
+R"(usage: goose sdlc verify [--diff-base=<ref>] [--req=<id>] [--format=text|json]
+
+Runs Gfork's verified agentic SDLC fast-fail pyramid (Tier 0 <250 ms -> Tier 1 <2 s -> Tier 2 <15 s):
+conformance & wiring scan, anti-Goodhart claim checks, and pre-planted mutant verification.
 )";
     if (topic == "tla") return
 R"(usage: goose tla <verb> [options] [Spec[.tla]|dir] [Spec.cfg]
@@ -1716,7 +1736,9 @@ Options:
     if (topic == "query") return cat(
 R"(usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [options]
        goose query effects <file.goose> [Fn|*] [--require CSV] [options]
+       goose query goals <file.goose> [options]
        goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [options]
+       goose query tables <file.goose> [--tables CSV] [options]
        goose query cache [file.goose] [options]
 
 Runs read-only compiler queries over typechecked AST/effect/CAS tables.
@@ -1726,8 +1748,12 @@ Subcommands:
       Intra-procedural dataflow check flagging handles from <sources> used after <invalidators>.
   effects <file> [Fn|*] [--require pure,noalloc,noblock,nopanic,nosuspend,...]
       Reports transitive Axiom A3 effects and blame chains per matching function.
+  goals <file>
+      Lists contract verification goals, proof status, and Z3/BCE discharge summary.
   unslop <file> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven]
       Pre-optimizer zero-FP slop scan (`U1-U11`, `U2-Discard`, optional `advisory`) in ~50-300 ms.
+  tables <file> [--tables CSV]
+      Emits compact Stage-1 reflection tables (`GFTBLv1` / JSON) for tooling & agent cones.
   cache [file]
       Inspects unified BLAKE3-256 CAS totals and per-file/per-function badge hit status.
 
@@ -2166,7 +2192,7 @@ CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines) {
 #endif
 
 // The commands, in the order the help lists them.
-static const char *const VERBS[] = { "run", "init", "build", "asm", "bench", "check", "doc", "test", "do", "dev", "sim", "tla", "store", "bindgen", "query", "fix", "explain", "fetch", "format", "toolchain",
+static const char *const VERBS[] = { "run", "init", "build", "asm", "bench", "check", "doc", "test", "do", "dev", "sim", "tla", "sdlc", "store", "bindgen", "query", "fix", "explain", "fetch", "format", "toolchain",
                                      "version", "lsp", "completion", "help" };
 
 // Stage 36B: Smart Zero-Ceremony CLI Defaults helpers (fail-closed on ambiguity).
@@ -2325,6 +2351,14 @@ static int RunGooseTool(const string &exe, const string &tool_rel, const char *v
     cands.push_back(tool_rel);
     for (auto &c : cands) if (FileExists(c)) { cli = c; break; }
     if (cli.empty()) {
+        for (int i = firstarg; i < argc; i++) {
+            string a = argv[i];
+            if (a == "--") break;
+            if (a == "--help" || a == "-h") {
+                auto h = HelpText(verb_name);
+                if (!h.empty()) { fputs(h.c_str(), stdout); return 0; }
+            }
+        }
         fprintf(stderr, "goose %s: %s not found\n", verb_name, tool_rel.c_str());
         return 2;
     }
@@ -4066,6 +4100,7 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
 static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     string target;
     string bench_edit_file;
+    string stdlib_dir;
     bool once = false;
     bool hot_shared = false;
     int interval_ms = 200;
@@ -4079,19 +4114,36 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         }
         if (a == "--once") once = true;
         else if (a == "--hot") hot_shared = true;
-        else if (a == "--bench-edit" && i + 1 < argc) bench_edit_file = argv[++i];
-        else if (a == "--handoff-port" && i + 1 < argc) handoff_port = atoi(argv[++i]);
-        else if (a == "--interval-ms" && i + 1 < argc) interval_ms = max(25, atoi(argv[++i]));
+        else if (a == "--stdlib" || a == "--bench-edit" || a == "--handoff-port" || a == "--interval-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: goose dev: %s requires a value\n", a.c_str());
+                return 2;
+            }
+            string val = argv[++i];
+            if (a == "--stdlib") stdlib_dir = std::move(val);
+            else if (a == "--bench-edit") bench_edit_file = std::move(val);
+            else if (a == "--handoff-port") handoff_port = atoi(val.c_str());
+            else interval_ms = max(25, atoi(val.c_str()));
+        }
+        else if (a.rfind("--stdlib=", 0) == 0) stdlib_dir = a.substr(9);
+        else if (a.rfind("--bench-edit=", 0) == 0) bench_edit_file = a.substr(13);
+        else if (a.rfind("--handoff-port=", 0) == 0) handoff_port = atoi(a.substr(15).c_str());
+        else if (a.rfind("--interval-ms=", 0) == 0) interval_ms = max(25, atoi(a.substr(14).c_str()));
         else if (!a.empty() && a[0] == '-') {
             fprintf(stderr, "error: unknown option for goose dev: %s\n", a.c_str());
             return 2;
         }
         else if (target.empty()) target = a;
+        else {
+            fprintf(stderr, "error: unexpected extra argument for goose dev: %s (use `--` for program args)\n", a.c_str());
+            return 2;
+        }
     }
+    if (!stdlib_dir.empty()) SetEnvVar("GOOSE_STDLIB", stdlib_dir);
     if (target.empty()) {
         if (!ResolveDefaultEntry("dev", target)) {
             if (!FileExists("main.goose") && !FileExists("src/main.goose"))
-                fprintf(stderr, "usage: goose dev [--once] [--hot] [--bench-edit <file>] [--handoff-port N] [--interval-ms N] <file.goose> [-- args...]\n");
+                fprintf(stderr, "usage: goose dev [--once] [--hot] [--stdlib <dir>] [--bench-edit <file>] [--handoff-port N] [--interval-ms N] <file.goose> [-- args...]\n");
             return 1;
         }
     }
@@ -4487,11 +4539,13 @@ int Main(int argc, char **argv) {
     auto wantsdeps = false;
     // --help anywhere before a `--` is the help on the command given, or on
     // all of them when none is; --version likewise prints the version.
+    // Delegated Goose tools (`store`, `init`, `bindgen`, `sdlc`) own their own `--help` (with HelpText fallback).
+    bool delegated_help = (verb == "store" || verb == "init" || verb == "bindgen" || verb == "sdlc");
     for (int i = firstarg; i < argc; i++) {
         string arg = argv[i];
         if (arg == "--") break;
         if (arg == "--depfile") wantsdeps = true;
-        if (arg == "--help" || arg == "-h") {
+        if ((arg == "--help" || arg == "-h") && !delegated_help) {
             fputs(HelpText(verb).c_str(), stdout);
             return 0;
         }
@@ -4544,6 +4598,7 @@ int Main(int argc, char **argv) {
     if (verb == "asm") return RunAsm(exe, argc, argv, firstarg);
     if (verb == "bench") return RunBench(exe, argc, argv, firstarg);
     if (verb == "tla") return RunTla(exe, argc, argv, firstarg);
+    if (verb == "sdlc") return RunGooseTool(exe, "tools/sdlc_verify.goose", "sdlc", argc, argv, firstarg);
     if (verb == "store") return RunGooseTool(exe, "tools/store.goose", "store", argc, argv, firstarg);
     if (verb == "bindgen") return RunGooseTool(exe, "tools/bindgen.goose", "bindgen", argc, argv, firstarg);
     if (verb == "explain") {

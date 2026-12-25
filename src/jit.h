@@ -138,7 +138,7 @@ inline bool IsJitSymbolAllowedInPure(const char *name) {
         // Pure formatting, byte scanning, CRC, UTF-8
         "gs_fmt_i64", "gs_fmt_u64", "gs_fmt_f64", "gs_fmt_f32", "gs_fmt_bool", "gs_fmt_quoted",
         "gs_f64_digits", "gs_scan_any", "gs_scan_pair", "gs_scan_mask64",
-        "gs_crc32c_bytes", "gs_crc32_ieee_bytes", "gs_copy_nt_bytes",
+        "gs_crc32c_bytes", "gs_crc32_ieee_bytes", "gs_copy_nt_bytes", "gs_zero_nt_bytes",
         "gs_jit_match_byte16", "gs_jit_match_high_bit16", "gs_html_escape_scan",
         "gs_http_find_crlf", "gs_lut16", "gs_nibble_find16", "gs_valid_utf8",
         "gs_hw_caps_rt", "gs_avx2_count_byte", "gs_avx2_scan_delim_nl_64",

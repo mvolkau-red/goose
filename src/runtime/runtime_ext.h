@@ -958,6 +958,12 @@ GS_API sl_u8 gs_os_vring_span(uint64_t h);
 static GS_INLINE void gs_sfence(void) {
 #if GS_HAS_X86_TIERB
     _mm_sfence();
+#elif !defined(__TINYC__) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+#if defined(_MSC_VER) && !defined(__clang__)
+    __dmb(_ARM64_BARRIER_ISHST);
+#else
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+#endif
 #endif
 }
 static GS_INLINE void gs_v16_copy(const void *src, void *dst) { memcpy(dst, src, 16); }

@@ -14,12 +14,7 @@ struct CodedSymbol {
 }
 
 // Deterministic 64-bit SplitMix hash for RIBLT cell purity verification & mapping PRNG.
-pure inline fn riblt_hash64(x: u64) -> u64 {
-    var z = x + 0x9E3779B97F4A7C15;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
-    return z ^ (z >> 31);
-}
+pure inline fn riblt_hash64(x: u64) -> u64 { return mix64(x); }
 
 // Per-source-symbol rateless mapping cursor (Yang, Gilad, Alizadeh — SIGCOMM '24 §3.2):
 // yields an infinite strictly increasing sequence of coded-symbol indices `0 <= idx_0 < idx_1 < ...`

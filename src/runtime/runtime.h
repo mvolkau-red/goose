@@ -560,6 +560,9 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
 #define GS_CAP_RDTSCP   (1ull << 9)
 #define GS_CAP_NEON     (1ull << 10)
 #define GS_CAP_WASM128  (1ull << 11)
+#define GS_CAP_NT       (1ull << 12)
+#define GS_CAP_AES      (1ull << 13)
+#define GS_CAP_SHA      (1ull << 14)
 
 #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
 #include <intrin.h>
@@ -568,6 +571,7 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
 static inline uint64_t gs_hw_caps_detect(void) {
     uint64_t caps = 0;
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+    caps |= GS_CAP_NT;
     uint32_t r[4] = {0, 0, 0, 0};
 #if defined(_MSC_VER) && !defined(__clang__)
     int ri[4];
@@ -634,7 +638,7 @@ static inline uint64_t gs_hw_caps_detect(void) {
     }
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
-    caps |= GS_CAP_NEON;
+    caps |= GS_CAP_NEON | GS_CAP_NT;
 #elif defined(__wasm_simd128__)
     caps |= GS_CAP_WASM128;
 #endif
@@ -661,8 +665,9 @@ static inline uint64_t gs_hw_caps_detect(void) {
                 else if (n == 4 && memcmp(s, "bmi2", 4) == 0) mask |= GS_CAP_BMI12 | GS_CAP_LZCNT;
                 else if (n == 3 && memcmp(s, "fma", 3) == 0) mask |= GS_CAP_FMA;
                 else if (n == 4 && memcmp(s, "neon", 4) == 0) mask |= GS_CAP_NEON;
-                else if ((n == 3 && memcmp(s, "aes", 3) == 0) || (n == 3 && memcmp(s, "sha", 3) == 0))
-                    mask |= GS_CAP_PCLMUL | GS_CAP_SSSE3;
+                else if (n == 2 && memcmp(s, "nt", 2) == 0) mask |= GS_CAP_NT;
+                else if (n == 3 && memcmp(s, "aes", 3) == 0) mask |= GS_CAP_AES;
+                else if (n == 3 && memcmp(s, "sha", 3) == 0) mask |= GS_CAP_SHA;
             }
             /* Enforce x86 ISA dependency closure so caps never disagrees with gs_scan_init(). */
             if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
@@ -2653,6 +2658,7 @@ GS_API uint64_t gs_scan_mask64(const uint8_t *p, int64_t n, const void *set);
 GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
+GS_API void gs_zero_nt_bytes(uint8_t *dst, int64_t n);
 
 /* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0).
    CP-189a: Lower prefetch_write to architectural x86 PREFETCHW (0F 0D /1, NOP on pre-PRFCHW CPUs)
@@ -2710,10 +2716,31 @@ static GS_INLINE uint64_t gs_ct_select_u64(uint8_t cond, uint64_t a, uint64_t b)
     uint64_t m = gs_ct_mask(cond);
     return ((a ^ b) & m) ^ b;
 }
-static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint64_t __attribute__((__may_alias__)) gs_u64_alias;
+#else
+typedef uint64_t gs_u64_alias;
+#endif
+
+static GS_INLINE void gs_volatile_zero(void *ptr, int64_t len) {
     if (!ptr || len <= 0) return;
     volatile uint8_t *p = (volatile uint8_t *)ptr;
-    for (int64_t i = 0; i < len; i++) p[i] = 0;
+    int64_t i = 0;
+    while (i < len && (((uintptr_t)(p + i)) & 7u) != 0) { p[i] = 0; i++; }
+    volatile gs_u64_alias *p64 = (volatile gs_u64_alias *)(p + i);
+    int64_t n64 = (len - i) >> 3;
+    for (int64_t k = 0; k < n64; k++) p64[k] = 0;
+    i += n64 << 3;
+    while (i < len) { p[i] = 0; i++; }
+}
+
+static GS_INLINE void gs_secure_zero(void *ptr, int64_t len) {
+    if (!ptr || len <= 0) return;
+    if (len >= 262144) {
+        gs_zero_nt_bytes((uint8_t *)ptr, len);
+    } else {
+        gs_volatile_zero(ptr, len);
+    }
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     __asm__ __volatile__("" : : "r"(ptr) : "memory");
 #elif defined(_MSC_VER)

@@ -2150,3 +2150,14 @@ vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport
     }
     return out;
 }
+
+vector<tuple<int, size_t, size_t, string>> RunLspUnslopEdits(Ast &ast, const Purity &purity) {
+    vector<tuple<int, size_t, size_t, string>> res;
+    ast.SnapshotPreOptFnHashes(true);
+    UnslopConfig fcfg { "*", 0, 0, "", "text", false, false, "fix" };
+    auto urep = RunUnslopPreOpt(ast, purity, fcfg, false);
+    auto edits = CollectUnslopSpanEdits(ast, urep);
+    res.reserve(edits.size());
+    for (auto &e : edits) res.push_back({ e.fileidx, e.start, e.end, std::move(e.repl) });
+    return res;
+}

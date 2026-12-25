@@ -43,12 +43,7 @@ struct QuerySub {
 
 // Deterministic 64-bit name/key hash -> 1-bit mask in 0..63 (used both at comptime and runtime).
 pure fn name_bit_hash(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in s {
-        h ^= b;
-        h *= 1099511628211;
-    }
-    return (1 as u64) << (h & 63);
+    return (1 as u64) << (fnv1a_64(s) & 63);
 }
 
 // Creates a reactive subscription pre-wired with the `#query`'s compile-time read-set (0% runtime tracking!).

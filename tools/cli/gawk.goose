@@ -1660,13 +1660,10 @@ simd fn split_fields_ws_simd(line: const u8[:], base_off: i64, limit: i64,
 
 simd fn split_fields_single_simd(line: const u8[:], base_off: i64, sep: u8, limit: i64,
                                  f_offs: i32[>..]&, f_lens: i32[>..]&) -> i64 {
-    let vsep = vsimd::splat_u8x32(sep);
     var p: i64 = 0;
     var blk: i64 = 0;
     while blk + 64 <= line.len && f_offs.len < limit {
-        let m0: u64 = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(vsimd::load_u8x32(line, blk), vsep));
-        let m1: u64 = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(vsimd::load_u8x32(line, blk + 32), vsep));
-        var sm = m0 | (m1 << 32);
+        var sm = vsimd::match_byte64_in(line, blk, sep);
         while sm != 0 {
             let bit = ctz(sm);
             let pos = blk + bit;

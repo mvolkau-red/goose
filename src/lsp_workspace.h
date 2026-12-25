@@ -13,6 +13,7 @@ vector<string> StdlibDirs(const string &stdlibdir, const string &exe);
 void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const string &exe,
                            map<string, string> *stale_fallback);
 void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe);
+vector<tuple<int, size_t, size_t, string>> RunLspUnslopEdits(Ast &ast, const Purity &purity);
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
                   const string &exedir, const SourceProvider &sources);
 int RunOnCompilerStack(const function<int()> &fn);
@@ -434,6 +435,7 @@ struct Workspace {
                     if (auto m = purity.EffectsOfFn(f)) an->fn_effects[f] = m;
                 }
                 if (!ast.errors.empty()) return 0;
+                an->unslop_edits = RunLspUnslopEdits(ast, purity);
                 RunEditorChecks(ast, purity, stdlibdirs, exe);
                 if (!ast.errors.empty()) return 0;
                 // Only run Optimizer + BCE in the editor when a `checkfree` function exists,

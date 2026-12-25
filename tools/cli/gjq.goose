@@ -11,8 +11,9 @@ struct JqOpts {
     null_input:  bool = false, // -n
     raw_input:   bool = false, // -R
     exit_status: bool = false, // -e
-    join_output: bool = false, // -j
-    schema_mode: bool = false, // --schema (CP-171c: 1-pass streaming schema+cardinality+exemplar)
+    join_output:    bool = false, // -j
+    schema_mode:    bool = false, // --schema (CP-171c: 1-pass streaming schema+cardinality+exemplar)
+    unchecked_skip: bool = false, // --unchecked-skip (53A-SYN2: opt-in AVX2+CLMUL container skip for trusted NDJSON)
 }
 
 // ---- Value Arena for General Evaluator ---------------------------------------------------
@@ -191,10 +192,15 @@ inline fn skip_obj_key_colon(s: const u8[:], cur: i64, end: i64, has_ws: bool&) 
 }
 
 // Iterative, RFC-8259-strict JSON value skipper starting at `p0` inside `s[..end]` (0 recursion!).
+// When `unchecked_skip` is true (opt-in `--unchecked-skip` for trusted/pre-validated NDJSON),
+// `>= 64 B` containers use `json::skip_container_simd` (AVX2 + PCLMULQDQ).
 // Sets `has_ws = true` if unquoted whitespace appears inside an object/array (needed for `-c`).
 // Returns byte index right after the value, or -1 on malformed JSON or nesting >= 64.
-fn fast_skip_value(s: const u8[:], p0: i64, end: i64, has_ws: bool&) -> i64 {
+fn fast_skip_value(s: const u8[:], p0: i64, end: i64, has_ws: bool&, unchecked_skip: bool = false) -> i64 {
     if p0 >= end { return -1; }
+    if unchecked_skip && (s[p0] == '{' || s[p0] == '[') && end - p0 >= 64 {
+        return json::skip_container_simd(s[..end], p0);
+    }
     // Explicit container stack: 0 = array, 1 = object.
     var st: u8[64] = [0; 64];
     var sp: i64 = 0;
@@ -1935,7 +1941,7 @@ fn try_compile_fast_plan(pr: const Prog&, opts: JqOpts, fp: FastPlan&) {
 // Verifies full container integrity (no trailing garbage, last-key-wins on duplicate keys) and sets `has_ws`.
 // Returns `-1, -1` if key/index missing (jq => null), `-2, -2` on syntax error / fallback needed.
 fn fast_step(s: const u8[:], p0: i64, end: i64, seg: FastSeg, keys_buf: const u8[:],
-             unesc: u8[>..]&, has_ws: bool&) -> i64, i64 {
+             unesc: u8[>..]&, has_ws: bool&, unchecked_skip: bool = false) -> i64, i64 {
     let p = skip_ws(s, p0, end);
     if p >= end { return -1, -1; }
     if seg.is_idx {
@@ -1951,7 +1957,7 @@ fn fast_step(s: const u8[:], p0: i64, end: i64, seg: FastSeg, keys_buf: const u8
         var idx:     i64 = 0;
         while cur < end {
             var vws = false;
-            let ve = fast_skip_value(s, cur, end, vws);
+            let ve = fast_skip_value(s, cur, end, vws, unchecked_skip);
             if ve < 0 { return -2, -2; }
             if vws { has_ws = true; }
             if idx == seg.idx { found_s = cur; found_e = ve; }
@@ -1997,7 +2003,7 @@ fn fast_step(s: const u8[:], p0: i64, end: i64, seg: FastSeg, keys_buf: const u8
         let vs = skip_ws(s, colon + 1, end);
         if vs > colon + 1 { has_ws = true; }
         var vws = false;
-        let ve = fast_skip_value(s, vs, end, vws);
+        let ve = fast_skip_value(s, vs, end, vws, unchecked_skip);
         if ve < 0 { return -2, -2; }
         if vws { has_ws = true; }
         if eq {
@@ -2020,11 +2026,11 @@ fn fast_step(s: const u8[:], p0: i64, end: i64, seg: FastSeg, keys_buf: const u8
 }
 
 fn fast_follow(s: const u8[:], p0: i64, end: i64, segs: const FastSeg[:], keys_buf: const u8[:],
-               unesc: u8[>..]&, has_ws: bool&) -> i64, i64 {
+               unesc: u8[>..]&, has_ws: bool&, unchecked_skip: bool = false) -> i64, i64 {
     var vs = p0;
     var ve = end;
     for i in 0..segs.len {
-        vs, ve = fast_step(s, vs, ve, segs[i], keys_buf, unesc, has_ws);
+        vs, ve = fast_step(s, vs, ve, segs[i], keys_buf, unesc, has_ws, unchecked_skip);
         if vs < 0 { return vs, ve; }
     }
     return vs, ve;
@@ -2082,8 +2088,8 @@ fn fast_test_raw_pred(raw: const u8[:], fp: const FastPlan&, unesc: u8[>..]&) ->
 }
 
 fn fast_eval_pred(s: const u8[:], line_s: i64, line_e: i64, fp: const FastPlan&,
-                  unesc: u8[>..]&, has_ws: bool&) -> bool, bool {
-    let vs, ve = fast_follow(s, line_s, line_e, fp.pred_segs[..], fp.keys_buf[..], unesc, has_ws);
+                  unesc: u8[>..]&, has_ws: bool&, unchecked_skip: bool = false) -> bool, bool {
+    let vs, ve = fast_follow(s, line_s, line_e, fp.pred_segs[..], fp.keys_buf[..], unesc, has_ws, unchecked_skip);
     if vs == -2 { return false, false; }
     let raw = if vs < 0 { "null" } else { s[vs..ve] };
     return fast_test_raw_pred(raw, fp, unesc);
@@ -2093,7 +2099,8 @@ fn fast_eval_pred(s: const u8[:], line_s: i64, line_e: i64, fp: const FastPlan&,
 // scans the entire `{...}` object ONCE, preserving last-key-wins duplicate-key semantics, rejecting
 // trailing garbage / multi-object lines, and reporting unquoted whitespace for strict `-c` compaction.
 fn fast_scan_top_once(s: const u8[:], ls: i64, le: i64, fp: const FastPlan&, unesc: u8[>..]&,
-                      out_vs: i64[8]&, out_ve: i64[8]&, n_out: i64, val_has_ws: bool&) -> bool, bool {
+                      out_vs: i64[8]&, out_ve: i64[8]&, n_out: i64, val_has_ws: bool&,
+                      unchecked_skip: bool = false) -> bool, bool {
     // Returns `(pred_passed, syntax_ok)`.
     if ls >= le || s[ls] != '{' { return false, false; }
     for fi in 0..n_out { out_vs[fi] = -1; out_ve[fi] = -1; }
@@ -2126,7 +2133,7 @@ fn fast_scan_top_once(s: const u8[:], ls: i64, le: i64, fp: const FastPlan&, une
         if colon >= le || s[colon] != ':' { return false, false; }
         let vs = skip_ws(s, colon + 1, le);
         var vws = false;
-        let ve = fast_skip_value(s, vs, le, vws);
+        let ve = fast_skip_value(s, vs, le, vws, unchecked_skip);
         if ve < 0 { return false, false; }
 
         if fp.has_pred && kslice == pk {
@@ -2213,7 +2220,7 @@ fn run_fast_ndjson(data: const u8[:], fp: const FastPlan&, opts: JqOpts, out: u8
         // Single-pass top-level fast path for `{...}` lines!
         if fp.all_top_level && c0 == '{' {
             var val_ws = false;
-            let hit, ok = fast_scan_top_once(data, ls, le, fp, unesc, out_vs, out_ve, n_top, val_ws);
+            let hit, ok = fast_scan_top_once(data, ls, le, fp, unesc, out_vs, out_ve, n_top, val_ws, opts.unchecked_skip);
             if !ok || val_ws { return false, false, false; }
             if !hit { continue; }
             if fp.mode == FP_PATH {
@@ -2246,13 +2253,13 @@ fn run_fast_ndjson(data: const u8[:], fp: const FastPlan&, opts: JqOpts, out: u8
         // General multi-level fast path (`fast_follow`).
         var line_ws = false;
         if fp.has_pred {
-            let hit, ok = fast_eval_pred(data, ls, le, fp, unesc, line_ws);
+            let hit, ok = fast_eval_pred(data, ls, le, fp, unesc, line_ws, opts.unchecked_skip);
             if !ok { return false, false, false; }
             if !hit { continue; }
         }
         if fp.mode == FP_PATH {
             var val_ws = false;
-            let vs, ve = fast_follow(data, ls, le, fp.out_segs[..], fp.keys_buf[..], unesc, val_ws);
+            let vs, ve = fast_follow(data, ls, le, fp.out_segs[..], fp.keys_buf[..], unesc, val_ws, opts.unchecked_skip);
             if vs == -2 { return false, false, false; }
             let raw = if vs < 0 { "null" } else { data[vs..ve] };
             if raw.len > 0 && (raw[0] == '{' || raw[0] == '[') {
@@ -2269,7 +2276,7 @@ fn run_fast_ndjson(data: const u8[:], fp: const FastPlan&, opts: JqOpts, out: u8
                 let so = fp.seg_offs[fi];
                 let sl = fp.seg_lens[fi];
                 var val_ws = false;
-                let vs, ve = fast_follow(data, ls, le, fp.out_segs[so..so + sl], fp.keys_buf[..], unesc, val_ws);
+                let vs, ve = fast_follow(data, ls, le, fp.out_segs[so..so + sl], fp.keys_buf[..], unesc, val_ws, opts.unchecked_skip);
                 if vs == -2 || val_ws { return false, false, false; }
                 if vs < 0 {
                     out.append("null");
@@ -2352,6 +2359,7 @@ fn print_help() {
     write_stdout("      --arg NAME VALUE      Bind $NAME to string VALUE\n");
     write_stdout("      --argjson NAME JSON   Bind $NAME to parsed JSON value\n");
     write_stdout("      --schema              1-pass streaming schema + key cardinality + exemplar summary\n");
+    write_stdout("      --unchecked-skip      opt-in AVX2+CLMUL container skip for trusted/pre-validated NDJSON\n");
 }
 
 fn process_general(data: const u8[:], pr: const Prog&, opts: JqOpts, env: const VarEnv&,
@@ -2609,12 +2617,6 @@ root struct SchemaAcc {
     ucnts:     i32[>..],
 }
 
-pure fn schema_fnv(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in s { h = (h ^ b) * 1099511628211; }
-    return h;
-}
-
 fn schema_find_or_add(sa: SchemaAcc&, key: const u8[:]) -> i64 {
     for i in 0..sa.fields.len {
         let f = sa.fields[i];
@@ -2647,28 +2649,28 @@ fn schema_record_val(sa: SchemaAcc&, fidx: i64, d: const JDoc&, vid: i32, tmp: u
     if v.kind == JV_STR {
         let s = jdoc_str_slice(d, vid);
         // Hash FULL string for exact cardinality, truncate exemplar safely on UTF-8 rune boundary!
-        vh = schema_fnv(s) ^ ((v.kind as u64) << 56);
+        vh = hash(s) ^ ((v.kind as u64) << 56);
         var lim = min(s.len, 48);
         while lim > 0 && lim < s.len && (s[lim] & 0xC0) == 0x80 { lim -= 1; }
         tmp.append(s[..lim]);
     } else if v.kind == JV_NUM {
         if v.is_int { format(tmp, v.inum); } else { format(tmp, v.num); }
-        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+        vh = hash(tmp[..]) ^ ((v.kind as u64) << 56);
     } else if v.kind == JV_TRUE {
         tmp.append("true");
-        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+        vh = hash(tmp[..]) ^ ((v.kind as u64) << 56);
     } else if v.kind == JV_FALSE {
         tmp.append("false");
-        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+        vh = hash(tmp[..]) ^ ((v.kind as u64) << 56);
     } else if v.kind == JV_NULL {
         tmp.append("null");
-        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+        vh = hash(tmp[..]) ^ ((v.kind as u64) << 56);
     } else if v.kind == JV_ARR {
         format(tmp, "[len=", v.len as i64, "]");
-        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+        vh = hash(tmp[..]) ^ ((v.kind as u64) << 56);
     } else if v.kind == JV_OBJ {
         format(tmp, "{keys=", v.len as i64, "}");
-        vh = schema_fnv(tmp[..]) ^ ((v.kind as u64) << 56);
+        vh = hash(tmp[..]) ^ ((v.kind as u64) << 56);
     }
     if sa.fields[fidx].ex_len == 0 && tmp.len > 0 && v.kind != JV_NULL {
         sa.fields[fidx].ex_off = sa.exemplars.len as! i32;
@@ -2820,6 +2822,7 @@ fn main() {
             else if a == "--exit-status" { opts.exit_status = true; }
             else if a == "--join-output" { opts.join_output = true; opts.raw_output = true; }
             else if a == "--schema" { opts.schema_mode = true; }
+            else if a == "--unchecked-skip" { opts.unchecked_skip = true; }
             else if a == "--from-file" {
                 if i >= av.len { write_stderr("gjq: --from-file requires a file path\n"); exit(2); }
                 filter_src.clear();

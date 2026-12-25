@@ -1407,11 +1407,7 @@ struct HttpConnPool {
     misses:          i64              = 0,
 }
 
-pure fn pool_fnv_bytes(h: u64, b: const u8[:]) -> u64 {
-    var x = h;
-    for c in b { x = (x ^ c) * 1099511628211; }
-    return x;
-}
+pure inline fn pool_fnv_bytes(h: u64, b: const u8[:]) -> u64 { return fnv1a_64(b, h); }
 
 pure fn pool_tls_ctx_key(opts: const RequestOpts&) -> u64 {
     var h: u64 = 14695981039346656037;
