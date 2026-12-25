@@ -8,9 +8,31 @@
 //   3. `CP-209` / `CP-210b` C++ CLI hooks: `goose store --help` delegation, `goose dev --help`,
 //      `goose dev` `--stdlib` + extra-arg rejection, `goose query --help`, `goose help sdlc`.
 
-import std, os, fs, proc, vsimd, json, http_client, gfork_query, gfork_kv, parquet, gfork_columns, comptime, blake3, binary, pgwire;
+import std, os, fs, proc, vsimd, json, http, sse, ws, zstd, web_rt, http_client, gfork_query, gfork_core, gfork_kv, gfork_records, gfork_views, parquet, gfork_columns, comptime, blake3, binary, pgwire, prof, sim, storage_sim;
 import gfork_pack.riblt;
-import gfork_opt;
+import gfork_opt, gfork_cluster.flow, gfork_cluster.gfork_stream;
+
+#record(table_id = 5)
+struct WinGrpRec {
+    #pk id:    i64 = 0,
+    acct:      i64 = 0,
+    cents:     i64 = 0,
+    ts_ms:     i64 = 0,
+}
+
+#view(table = "WinGrpRec", op = "group_sum", field = "cents", group_by = "acct", window_ms = "1000", time_field = "ts_ms", allowed_lateness_ms = "500")
+struct WinGrpSumView {}
+
+#insert #run { gfork_records::emit_records(); gfork_views::emit_views(); };
+
+// Compile-time instantiation harness proving BOTH `serve_worker_proactor` and `serve_worker_tls` typecheck cleanly!
+fn __verify_web_worker_instantiations(run_live: bool) {
+    if !run_live { return; }
+    web_rt::serve_worker_loop(0, -1, "127.0.0.1", 0, -1, "", false, true, false, 0, web_rt::DB_GFORK) { ctx =>
+        let _ = web_rt::ctx_path(ctx);
+        web_rt::send_bytes(ctx, http::open_response(ctx.conn_fd), ctx.wbuf, 200, "text/plain", "ok");
+    };
+}
 
 extern fn copy_nt_slice(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
 
@@ -361,11 +383,348 @@ fn test_4_wave2_stdlib_diet_and_shared_helpers() {
     pass("4_wave2_stdlib_diet_pgwire_ckpt_parquet_gftbl_and_metal_caps");
 }
 
+// ============================================================================
+// 5. Wave 3a: `zstd::ZstdDict` Precomputed `init_htab`, Epoch `KeyedDeltaRing`
+//    (`>=3x` wire cut + catch-up), Per-Slot Z-Set Coalescing + Tenant DRR Router,
+//    & `gfork_views` (`window_ms+group_by`, `allowed_lateness_ms`, `Codec!=Plain`, Cold Rebuild)
+// ============================================================================
+fn test_5_wave3_zstd_dict_delta_ring_zset_and_views() {
+    // 5a. `ZstdDict.init_htab` precomputation parity + speedup + Epoch `KeyedDeltaRing` (`K=64`) wire cut!
+    var raw_dict: u8[>..] = [];
+    for i in 0..256 {
+        format(raw_dict, "event: ticker\ndata: {\"sym\":\"GFORK\",\"px\":", 10000 + i, ",\"vol\":", i * 7, "}\n\n");
+    }
+    var dict = zstd::ZstdDict { .. };
+    assert(zstd::zstd_dict_load(raw_dict[..], dict) && dict.init_htab_ready && dict.dict_take > 0);
+    var ws = zstd::ZstdWorkspace { .. };
+    var comp: u8[>..] = [];
+    var dec: u8[>..] = [];
+    let tick0 = "event: ticker\ndata: {\"sym\":\"GFORK\",\"px\":10042,\"vol\":294}\n\n";
+    zstd::compress_with_dict_ws(ws, tick0, dict, comp);
+    assert(zstd::decompress_with_dict(comp[..], dict, dec) && dec[..] == tick0);
+    // Warm speedup check: 32 frames with precomputed `init_htab` vs 32 frames with uncached dict (`init_htab_ready=false`).
+    var slow_dict = zstd::ZstdDict { .. };
+    slow_dict.content.append(raw_dict[..]);
+    let t0 = clock_ns();
+    for k in 0..32 {
+        comp.clear();
+        zstd::compress_with_dict_ws(ws, tick0, dict, comp);
+    }
+    let dt_fast = max(1, clock_ns() - t0);
+    var slow_ws = zstd::ZstdWorkspace { .. };
+    let t1 = clock_ns();
+    for k in 0..32 {
+        comp.clear();
+        zstd::compress_with_dict_ws(slow_ws, tick0, slow_dict, comp);
+    }
+    let dt_slow = max(1, clock_ns() - t1);
+    assert(dt_slow > dt_fast * 3); // Precomputed `init_htab` + cached `dict_win` eliminates per-frame 64K dict hashing!
+
+    // Epoch `KeyedDeltaRing` (`K=64`): `>= 3x` tighter wire than independent per-frame compression + bit-exact decompression!
+    var ring = sse::KeyedDeltaRing {};
+    sse::delta_ring_init(ring, 64);
+    var indep_wire: i64 = 0;
+    var full_stream: u8[>..] = [];
+    var expected_raw: u8[>..] = [];
+    var tw: u8[>..] = [];
+    for k in 0..64 {
+        let ev = str("id: ", k + 1, "\nevent: quote\ndata: {\"sym\":\"GFORK\",\"px\":", 10000 + (k & 3), ",\"bid\":9999,\"ask\":10001,\"venue\":\"XNAS\"}\n\n");
+        expected_raw.append(ev[..]);
+        sse::delta_ring_push(ring, (k + 1) as! u64, ev[..], tw);
+        full_stream.append(tw[..]);
+        comp.clear();
+        zstd::compress_with(ws, ev[..], comp);
+        indep_wire += comp.len;
+    }
+    assert(ring.tick_in_epoch == 64 && ring.last_lsn == 64);
+    // Epoch streaming Zstd MUST be >= 3x tighter than independent per-frame Zstd!
+    assert(indep_wire >= ring.wire_bytes * 3);
+    // Late joiner catchup produces a valid Zstd stream covering all 64 ticks!
+    var cu_wire: u8[>..] = [];
+    var cu_lsn: u64 = 0;
+    assert(sse::delta_ring_catchup(ring, 0, cu_wire, cu_lsn) && cu_lsn == 64);
+    var cu_end = copy(cu_wire);
+    var finish_copy = copy(ring.zst);
+    zstd::zstd_stream_finish(finish_copy, cu_end);
+    dec.clear();
+    assert(zstd::decompress(cu_end[..], dec) && dec[..] == expected_raw[..]);
+    // Epoch rotation at tick 65 (`epochs_rotated == 1`) + mid-epoch fresh-stream catchup MUST emit epoch prefix!
+    sse::delta_ring_push(ring, 65, "id: 65\nevent: quote\ndata: {\"px\":10099}\n\n", tw);
+    assert(ring.epochs_rotated == 1 && ring.tick_in_epoch == 1 && ring.first_lsn == 65);
+    assert(sse::delta_ring_catchup(ring, 65, cu_wire, cu_lsn, true) && cu_wire.len > 0); // fresh stream mid-epoch!
+    assert(sse::delta_ring_catchup(ring, 65, cu_wire, cu_lsn, false) && cu_wire.len == 0); // already-synced stream!
+
+    // `flow::sse_catchup_and_subscribe_wal` + `flow::sse_catchup_and_subscribe_ring` (including truncation fail-closed!)
+    var s_st = sim::Sim {};
+    sim::init_seed(s_st, 9, 10000);
+    var st_dev = storage_sim::SimBlockDev {};
+    var st_core = gfork_core::GforkCore {};
+    assert(gfork_core::open_sim(st_core, st_dev, s_st, gfork_core::CoreConfig { wal_zone_bytes: 65536, disk_cap_bytes: 4194304, .. }));
+    var st_obj = gfork_core::ContentStore {};
+    var part = gfork_stream::StreamPartition {};
+    gfork_stream::partition_init(part, "ticks");
+    for k in 1..6 {
+        let pmsg = str("ev", k);
+        let _, ok_p, _ = gfork_stream::produce_wal(part, st_core, st_dev, s_st, 0, 0, pmsg[..]);
+        assert(ok_p);
+    }
+    var sh_s = sse::SharedStream {};
+    var rep_sse: u8[>..] = [];
+    let sl_w, rep_n, _ = flow::sse_catchup_and_subscribe_wal(part, st_core, st_dev, s_st, st_obj, sh_s, "identity", 0, 16, rep_sse);
+    assert(sl_w >= 0 && rep_n == 5 && find_bytes(rep_sse[..], "data: ev5") >= 0);
+    // Ring handoff: `ring2.first_lsn == 6` bridges cleanly after WAL offsets 1..5, and fails closed if `max_replay == 2` truncates!
+    var ring2 = sse::KeyedDeltaRing {};
+    sse::delta_ring_init(ring2, 8);
+    sse::delta_ring_push(ring2, 6, "id: 6\ndata: live6\n\n", tw);
+    var rwire: u8[>..] = [];
+    let ok_trunc, _, _ = flow::sse_catchup_and_subscribe_ring(part, st_core, st_dev, s_st, st_obj, ring2, 0, 2, rwire);
+    assert(!ok_trunc); // Truncated WAL catchup MUST fail closed!
+    let ok_bridge, n_br, hl_br = flow::sse_catchup_and_subscribe_ring(part, st_core, st_dev, s_st, st_obj, ring2, 0, 16, rwire);
+    assert(ok_bridge && n_br == 5 && hl_br == 6 && rwire.len > 0);
+
+    // 5b. Per-slot `CreditWindow` + Z-Set additive coalescing (`0` healthy starved, `0` evictions!) + Tenant DRR isolation!
+    var hub = sse::ZSetSubHub {};
+    let fast_s = sse::zset_hub_subscribe(hub, 4, 0);
+    let slow_s = sse::zset_hub_subscribe(hub, 2, 0);
+    var batch: sse::ZSetDelta[>..] = [];
+    // Publish 10 updates to key 7; ack fast_s every tick, NEVER ack slow_s during burst!
+    for i in 1..11 {
+        let _ = sse::zset_hub_publish(hub, 7, 1, 10, i as! u64);
+        let got_f = sse::zset_hub_ack_and_flush(hub, fast_s, 1, batch);
+        assert(got_f == 1 && batch[0].key == 7 && batch[0].d_sum == 10);
+    }
+    assert(hub.evictions == 0);
+    assert(hub.subs[fast_s].delivered == 10);
+    // Slow subscriber received first 2 immediately + coalesced remaining 8 into ONE Z-set delta `(d_cnt=8, d_sum=80)`!
+    assert(sse::zset_hub_pending_count(hub, slow_s) == 1 && hub.pending[0].slot == slow_s && hub.pending[0].d_cnt == 8 && hub.pending[0].d_sum == 80);
+    // Zero-weight cancellation: retracting (-8, -80) cancels pending entry cleanly to 0!
+    let _ = sse::zset_hub_publish(hub, 7, -8, -80, 11);
+    assert(sse::zset_hub_pending_count(hub, slow_s) == 0);
+    // Private `#policy(read="owner")` Tenant DRR Router: tenant 101 NEVER sees tenant 202 events; cross-tenant denied!
+    var trt = sse::TenantPushRouter {};
+    sse::tenant_router_init(trt, 4096);
+    assert(sse::tenant_router_subscribe(trt, 0, 8) == -1); // tenant 0 rejected fail-closed!
+    let t1_s = sse::tenant_router_subscribe(trt, 101, 8);
+    let t2_s = sse::tenant_router_subscribe(trt, 202, 8);
+    assert(sse::tenant_router_publish(trt, 101, 202, false, 1, 1, 50, 1) == -1); // cross-tenant viewer denied!
+    assert(sse::tenant_router_publish(trt, 101, 101, false, 1, 1, 50, 1) == 1);
+    assert(sse::tenant_router_ack_and_flush(trt, t1_s, 1, batch) == 1 && batch[0].d_sum == 50);
+    assert(sse::tenant_router_ack_and_flush(trt, t2_s, 1, batch) == 0); // tenant 202 got 0 bytes!
+
+    // 5c. `gfork_views`: `window_ms+group_by`, `allowed_lateness_ms` Z-set retractions, `Codec!=Plain`, Cold rebuild!
+    var wg = gfork_views::WindowGroupState {};
+    gfork_views::window_group_init(wg, 1000, 500);
+    var vd: gfork_views::ViewDelta[>..] = [];
+    assert(gfork_views::window_group_apply_delta(wg, 1200, 42, 1, 100, 1, vd));
+    assert(vd.len == 1 && !vd[0].is_retraction);
+    let _ = gfork_views::window_group_advance_watermark(wg, 2000);
+    // ts=1600 is `< watermark(2000)` but `>= watermark - allowed_lateness(1500)` -> accepted as Z-set retraction!
+    assert(gfork_views::window_group_apply_delta(wg, 1600, 42, 1, 25, 2, vd));
+    assert(wg.late_retractions == 1 && vd.len == 2 && vd[1].is_retraction);
+    let gc, gs = gfork_views::window_group_get(wg, 1, 42);
+    assert(gc == 2 && gs == 125);
+    // ts=1400 is `< 1500` -> hard dropped!
+    assert(!gfork_views::window_group_apply_delta(wg, 1400, 42, 1, 99, 3, vd) && wg.late_dropped == 1);
+    // Advancing watermark to 3000 evicts bucket 1 (`(3000 - 500)/1000 == 2 > 1`)!
+    assert(gfork_views::window_group_advance_watermark(wg, 3000) == 1);
+    let gc2, _ = gfork_views::window_group_get(wg, 1, 42);
+    assert(gc2 == 0);
+
+    // Columnar `Codec.Dict` + `Codec.Alp` DBSP group fold + `col_group_apply_rg` (`Plain`+`Alp`)!
+    var ctbl = gfork_columns::Table {};
+    gfork_columns::table_add_col(ctbl, "dept", gfork_columns::ColType.Str, false);
+    gfork_columns::table_add_col(ctbl, "amt", gfork_columns::ColType.F64, false);
+    gfork_columns::table_add_col(ctbl, "gid", gfork_columns::ColType.I64, false);
+    gfork_columns::push_rg_header(ctbl, 4);
+    let depts: (const u8[:])[4] = ["eng", "ops", "eng", "ops"];
+    gfork_columns::append_str_chunk(ctbl, depts[..]);
+    let amts: f64[4] = [10.0, 20.0, 30.0, 40.0];
+    assert(gfork_columns::append_f64_chunk_alp(ctbl, amts[..]));
+    let gids: i64[4] = [1, 2, 1, 2];
+    gfork_columns::append_i64_chunk(ctbl, gids[..]);
+    var sgv = gfork_views::StrGroupViewState {};
+    assert(gfork_views::col_str_group_apply_rg(sgv, ctbl, 0, 0, 1, 1, 1));
+    assert(gfork_views::str_group_get_sum(sgv, "eng") == 40 && gfork_views::str_group_get_sum(sgv, "ops") == 60);
+    var igv = gfork_views::GroupViewState {};
+    assert(gfork_views::col_group_apply_rg(igv, ctbl, 0, 2, 1, 1, 1));
+    assert(gfork_views::group_get_sum(igv, 1) == 40 && gfork_views::group_get_sum(igv, 2) == 60);
+    // Declarative `#view(window_ms + group_by + allowed_lateness_ms)` generated state & helpers!
+    var wgv = WinGrpSumViewState {};
+    assert(WinGrpSumView_on_insert(wgv, 1200, 7, 50, 1));
+    let _ = WinGrpSumView_advance_watermark(wgv, 2000);
+    assert(WinGrpSumView_on_insert(wgv, 1600, 7, 25, 2)); // within 500ms allowed_lateness_ms!
+    assert(WinGrpSumView_get(wgv, 1, 7) == 75);
+    assert(!WinGrpSumView_on_insert(wgv, 1400, 7, 99, 3)); // past allowed_lateness_ms!
+
+    // Cold-tier `view_rebuild_from_core_cold` across flushed Cold `O_DIRECT` segments + Hot!
+    var s = sim::Sim {};
+    sim::init_seed(s, 3, 10000);
+    var dev = storage_sim::SimBlockDev {};
+    var core = gfork_core::GforkCore {};
+    assert(gfork_core::open_sim(core, dev, s, gfork_core::CoreConfig { wal_zone_bytes: 65536, disk_cap_bytes: 4194304, .. }));
+    assert(gfork_core::enqueue_put(core, 0, 1, "k1", "10", 0));
+    assert(gfork_core::enqueue_put(core, 0, 1, "k2", "20", 0));
+    assert(gfork_core::commit_batch(core, dev, s).ok);
+    gfork_core::freeze_warm(core);
+    assert(gfork_core::flush_cold(core, dev, s)); // Flushes k1, k2 into Cold segment!
+    assert(gfork_core::enqueue_put(core, 0, 1, "k2", "25", 0)); // Overwrite k2 in Hot!
+    assert(gfork_core::enqueue_del(core, 0, 1, "k1", 0));       // Delete k1 in Hot!
+    assert(gfork_core::enqueue_put(core, 0, 1, "k3", "30", 0)); // New k3 in Hot!
+    assert(gfork_core::commit_batch(core, dev, s).ok);
+    var rb_sum: i64 = 0;
+    let rb_cnt, rb_ok = gfork_views::view_rebuild_from_core_cold(core, dev, s, 1) { _k, v, _lsn =>
+        let iv, ok_i = parse_int(v);
+        if ok_i { rb_sum += iv; }
+    };
+    assert(rb_ok && rb_cnt == 2 && rb_sum == 55); // k1 deleted, k2=25 (overrode cold 20), k3=30!
+
+    pass("5_wave3_zstd_dict_delta_ring_zset_tenant_drr_and_views");
+}
+
+// ============================================================================
+// 6. Wave 3b: `web_rt` Reactive Seams (Idle-Sweep Exemption, H2 Headers,
+//    `open_live_sse`, Masked WS Decode, `206 Range`/`304`, Multipart Blobs,
+//    Async RYW Park/Resume, `DB_GFORK` Writer Actor) & Pack 2 `demo6` E2E
+// ============================================================================
+fn test_6_wave3_web_rt_reactive_and_pack2_doc_graph() {
+    // 6a. `should_evict_conn` exempts `CONN_SSE`/`CONN_WS` while still evicting idle `CONN_HTTP`!
+    let sl_http = web_rt::ConnSlot { fd: 1, seen_data: true, last_rx_sec: 1, conn_mode: web_rt::CONN_HTTP, .. };
+    let sl_sse  = web_rt::ConnSlot { fd: 2, seen_data: true, last_rx_sec: 1, conn_mode: web_rt::CONN_SSE, .. };
+    let sl_ws   = web_rt::ConnSlot { fd: 3, seen_data: true, last_rx_sec: 1, conn_mode: web_rt::CONN_WS, .. };
+    assert(web_rt::should_evict_conn(sl_http, 0, 100, 10, 60));
+    assert(!web_rt::should_evict_conn(sl_sse, 0, 100, 10, 60));
+    assert(!web_rt::should_evict_conn(sl_ws, 0, 100, 10, 60));
+
+    // 6b. HTTP/2 preserves `X-Gfork-LSN` & `Last-Event-ID` via `hpack_decode_req` + `web_rt::req_header`!
+    var hblk: u8[>..] = [];
+    http::hpack_encode_request(hblk, "GET", "/live");
+    http::hpack_encode_int(hblk, 0, 4, 0); http::hpack_encode_str(hblk, "x-gfork-lsn"); http::hpack_encode_str(hblk, "777");
+    http::hpack_encode_int(hblk, 0, 4, 0); http::hpack_encode_str(hblk, "last-event-id"); http::hpack_encode_str(hblk, "42");
+    var ht = http::HpackTable { .. };
+    var wctx = web_rt::Ctx { is_h2: true, .. };
+    assert(http::hpack_decode_req(ht, hblk[..], wctx.h2_req));
+    assert(web_rt::req_header(wctx, "X-Gfork-LSN") == "777");
+    assert(web_rt::req_header(wctx, "Last-Event-ID") == "42");
+    assert(web_rt::req_gfork_lsn(wctx) == 777); // H2 `X-Gfork-LSN` parsed cleanly!
+    __verify_web_worker_instantiations(false);
+
+    // 6c. `open_live_sse` keeps stream open (`CONN_SSE`, NO `0\r\n\r\n` terminator)!
+    var sctx = web_rt::Ctx { is_h2: false, gfork_lsn: 99, .. };
+    var sw: u8[>..] = [];
+    web_rt::open_live_sse(sctx, http::open_response(1), sw, http::ENC_ZSTD, "id: 99\ndata: hi\n\n");
+    assert(sctx.upgrade_mode == web_rt::CONN_SSE);
+    assert(find_bytes(sw[..], "X-Gfork-LSN: 99") >= 0 && find_bytes(sw[..], "0\r\n\r\n") < 0);
+
+    // 6d. RFC 6455 §5.1 inbound masked WS decode (rejects unmasked `-1`, unmasks masked, auto-PONG on PING, CLOSE=-2)!
+    var unmasked: u8[>..] = [];
+    ws::write_frame(unmasked, ws::OP_TEXT, "hello", true, false);
+    var op_out: u8 = 0; var pay_out: u8[>..] = []; var rply: u8[>..] = [];
+    assert(web_rt::ws_decode_inbound(unmasked[..], op_out, pay_out, rply) == -1);
+    var masked_f: u8[>..] = [];
+    let mk: u8[4] = [0x37, 0xFA, 0x21, 0x3D];
+    ws::write_frame(masked_f, ws::OP_TEXT, "gfork-ws-payload-0123456789abcdef-avx2!", true, true, mk);
+    let used_m = web_rt::ws_decode_inbound(masked_f[..], op_out, pay_out, rply);
+    assert(used_m == masked_f.len && op_out == ws::OP_TEXT && pay_out[..] == "gfork-ws-payload-0123456789abcdef-avx2!");
+    var ping_f: u8[>..] = [];
+    ws::write_frame(ping_f, ws::OP_PING, "hi", true, true, mk);
+    rply.clear();
+    assert(web_rt::ws_decode_inbound(ping_f[..], op_out, pay_out, rply) == ping_f.len);
+    let pf, pused = ws::parse_frame(rply[..]);
+    assert(pused == rply.len && pf.opcode == ws::OP_PONG && rply[pf.pay_off..pf.pay_off + pf.pay_len] == "hi");
+    // Fragmented frame (`!fin`) & 1-byte `OP_CLOSE` rejected fail-closed (`-1`); valid `OP_CLOSE` returns `-2` + close reply!
+    var frag_f: u8[>..] = [];
+    ws::write_frame(frag_f, ws::OP_TEXT, "part", false, true, mk);
+    assert(web_rt::ws_decode_inbound(frag_f[..], op_out, pay_out, rply) == -1);
+    var bad_cl: u8[>..] = [];
+    ws::write_frame(bad_cl, ws::OP_CLOSE, "x", true, true, mk);
+    assert(web_rt::ws_decode_inbound(bad_cl[..], op_out, pay_out, rply) == -1);
+    var ok_cl: u8[>..] = [];
+    let cl2: u8[2] = [0x03, 0xE8]; // status 1000
+    ws::write_frame(ok_cl, ws::OP_CLOSE, cl2[..], true, true, mk);
+    rply.clear();
+    assert(web_rt::ws_decode_inbound(ok_cl[..], op_out, pay_out, rply) == -2 && rply.len >= 2);
+
+    // 6e. HTTP `206 Range` / `ETag` `304` / `416` + Multipart `/blobs/uploads` (>256 KiB)!
+    let r_st, r_en, r_ok = web_rt::parse_http_range("bytes=10-19", 100);
+    assert(r_ok && r_st == 10 && r_en == 19);
+    let s_st, s_en, s_ok = web_rt::parse_http_range("bytes=-15", 100);
+    assert(s_ok && s_st == 85 && s_en == 99);
+    let _, _, b_ok = web_rt::parse_http_range("bytes=200-300", 100);
+    assert(!b_ok);
+    // Exercise `send_range_or_etag` directly for 304, 206, and 416!
+    let rbody = "0123456789abcdefghij";
+    var rctx = web_rt::Ctx { is_h2: false, keep_alive: true, .. };
+    var rw: u8[>..] = [];
+    rctx.rbuf.append("GET /b HTTP/1.1\r\nIf-None-Match: \"v1\"\r\n\r\n");
+    web_rt::send_range_or_etag(rctx, http::open_response(1), rw, "application/octet-stream", "\"v1\"", rbody);
+    assert(find_bytes(rw[..], "304 Not Modified") >= 0);
+    rctx.rbuf.clear(); rw.clear();
+    rctx.rbuf.append("GET /b HTTP/1.1\r\nRange: bytes=2-5\r\n\r\n");
+    web_rt::send_range_or_etag(rctx, http::open_response(1), rw, "application/octet-stream", "\"v1\"", rbody);
+    assert(find_bytes(rw[..], "206 Partial Content") >= 0 && find_bytes(rw[..], "Content-Range: bytes 2-5/20") >= 0 && ends_with(rw[..], "2345"));
+    rctx.rbuf.clear(); rw.clear();
+    rctx.rbuf.append("GET /b HTTP/1.1\r\nRange: bytes=50-60\r\n\r\n");
+    web_rt::send_range_or_etag(rctx, http::open_response(1), rw, "application/octet-stream", "\"v1\"", rbody);
+    assert(find_bytes(rw[..], "416 Range Not Satisfiable") >= 0);
+    var bsess = web_rt::blob_upload_begin(1);
+    var chunk128: u8[>..] = [];
+    chunk128.resize(131072, 65); // 128 KiB
+    assert(web_rt::blob_upload_part(bsess, 0, chunk128[..]));
+    assert(web_rt::blob_upload_part(bsess, 1, chunk128[..]));
+    assert(web_rt::blob_upload_part(bsess, 2, chunk128[0..40960])); // 296 KiB total (> 256 KiB TxBuf cap!)
+    assert(!web_rt::blob_upload_part(bsess, 5, chunk128[0..16])); // out-of-order part rejected!
+    var etag: u8[>..] = [];
+    assert(web_rt::blob_upload_commit(bsess, etag) && bsess.data.len == 303104 && etag.len > 4);
+
+    // 6f. Async RYW `min_lsn` park-resume + oversized-key reject + live `DB_GFORK` writer actor!
+    var rep = web_rt::GforkReadReplica {};
+    var parked: web_rt::GforkPendingRead[>..] = [];
+    var rval: u8[>..] = [];
+    let _, fresh0, pk0 = web_rt::gfork_try_read_or_park(rep, parked, 0, 1, true, false, 0, 1, "k", 5, rval);
+    assert(!fresh0 && pk0 && parked.len == 1 && parked[0].min_lsn == 5);
+    var big_k: u8[>..] = []; big_k.resize(200, 65);
+    let _, fresh_big, pk_big = web_rt::gfork_try_read_or_park(rep, parked, 0, 1, true, false, 0, 1, big_k[..], 5, rval);
+    assert(!fresh_big && !pk_big && parked.len == 1); // Oversized key rejected cleanly (never hangs!)
+    let wdir = ".work/p53a_gw";
+    let _ = fs::make_dirs(wdir);
+    let wdb = str(wdir, "/gw.gforkkv");
+    if file_exists(wdb[..]) { let _ = delete_file(wdb[..]); }
+    let wtid = web_rt::start_gfork_writer(wdb[..]);
+    assert(mput(wtid, web_rt::GforkWriterSub { worker_tid: -1, wake_ring: -1 }));
+    var wreq = web_rt::GforkWriteReq { reply_tid: -1, tag: 42, op: gfork_core::OP_PUT, table_id: 1, k_len: 2, v_len: 3 };
+    wreq.key[0] = 'k'; wreq.key[1] = '1'; wreq.val[0] = 'o'; wreq.val[1] = 'k'; wreq.val[2] = '!';
+    assert(mput(wtid, wreq));
+    let wack = mget<web_rt::GforkWriteAck>();
+    assert(wack.ok && wack.tag == 42 && wack.lsn >= 1);
+    let _ = web_rt::gfork_replica_drain(rep, 8);
+    let f_rep, fresh_rep = web_rt::gfork_replica_get_ryw(rep, 1, "k1", wack.lsn, rval);
+    assert(fresh_rep && f_rep && rval[..] == "ok!");
+    web_rt::stop_gfork_writer(wtid);
+    let _ = delete_file(wdb[..]);
+    let _ = delete_dir(wdir);
+
+    // 6g. Pack 2 (`GforkDocGraph`): build & execute `examples/demo6_doc_graph_search.goose` (O_DIRECT + TCP + 5x SIGKILL)!
+    var exe: u8[>..] = [];
+    assert(env("GOOSE_BIN", exe) && exe.len > 0);
+    let exe_s: const u8[:] = exe[..];
+    let _ = fs::make_dirs(".work");
+    let demo6_bin = if TARGET_OS == "windows" { ".work/demo6_p53a.exe" } else { ".work/demo6_p53a" };
+    let rb = proc::run([exe_s, "build", "examples/demo6_doc_graph_search.goose", "-o", demo6_bin]);
+    assert(rb.code == 0);
+    let rr = proc::run([demo6_bin]);
+    let _ = delete_file(demo6_bin);
+    assert(rr.code == 0 && find_bytes(rr.out[..], "demo6_doc_graph_search: PASS") >= 0);
+
+    pass("6_wave3_web_rt_reactive_and_pack2_doc_graph_5x_sigkill");
+}
+
 fn main() {
     print("=== Stage 53A Verification Suite ===");
     test_1_runtime_nt2();
     test_2_syn2_cli_and_hash_dedup();
     test_3_cpp_cli_dx_hooks();
     test_4_wave2_stdlib_diet_and_shared_helpers();
-    print("=== Stage 53A Verify (Wave 1+2): 4/4 PASS ===");
+    test_5_wave3_zstd_dict_delta_ring_zset_and_views();
+    test_6_wave3_web_rt_reactive_and_pack2_doc_graph();
+    print("=== Stage 53A Verify (Wave 1+2+3): 6/6 PASS ===");
 }

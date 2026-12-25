@@ -48,18 +48,20 @@ fn entry(p: Params) {
         emit("        own_db = true;\n");
         emit("    }\n");
         emit("    if !preseeded {\n");
-        emit("        web_rt::cleanup_db_files(db_path[..]);\n");
-        emit("        let idb = sqlite::open(db_path[..]);\n");
-        emit("        assert(idb != 0);\n");
-        emit("        __web_init_db(idb);\n");
-        emit("        sqlite::close(idb);\n");
+        emit("        if cfg.db_engine != web_rt::DB_GFORK {\n");
+        emit("            web_rt::cleanup_db_files(db_path[..]);\n");
+        emit("            let idb = sqlite::open(db_path[..]);\n");
+        emit("            assert(idb != 0);\n");
+        emit("            __web_init_db(idb);\n");
+        emit("            sqlite::close(idb);\n");
+        emit("        }\n");
         emit("    } else if cfg.db_engine != web_rt::DB_GFORK {\n");
         emit("        // Set WAL + synchronous=NORMAL once before spawning workers so concurrent open never contends.\n");
         emit("        let idb = sqlite::open(db_path[..]);\n");
         emit("        assert(idb != 0);\n");
         emit("        sqlite::close(idb);\n");
         emit("    }\n");
-        emit("    if cfg.db_engine != web_rt::DB_GFORK { writer = sqlite::start_writer(db_path[..]); }\n");
+        emit("    if cfg.db_engine == web_rt::DB_GFORK { writer = web_rt::start_gfork_writer(db_path[..]); } else { writer = sqlite::start_writer(db_path[..]); }\n");
     }
     emit("    var tls_ctx: i64 = 0;\n");
     emit("    if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {\n");
@@ -81,7 +83,7 @@ fn entry(p: Params) {
     emit("    }\n");
     emit("    if tls_ctx != 0 { http_io::tls_ctx_free(tls_ctx); }\n");
     if p.db {
-        emit("    if writer >= 0 { sqlite::stop_writer(writer); }\n");
+        emit("    if writer >= 0 { if cfg.db_engine == web_rt::DB_GFORK { web_rt::stop_gfork_writer(writer); } else { sqlite::stop_writer(writer); } }\n");
         emit("    if own_db { web_rt::cleanup_db_files(db_path[..]); }\n");
     }
     emit("}\n");

@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, os, sim, time, binary, ilp, lz4, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac;
+import std, os, sim, time, binary, ilp, lz4, json, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac, gfork_pack.free_join;
 
 namespace gfork_wire;
 
@@ -29,9 +29,13 @@ const MAX_TTL_SEC:      i64 = 315360000;    // 10-year cap prevents `sec * 1000`
 const MAX_TTL_MS:       i64 = 315360000000;
 const PUBSUB_MAX_PER_SLOT: i64 = 256;
 
-// Internal KV subspace isolation: bytes `0x01..0x07` are reserved for Hash/ZSet/Stream/CRDT/PAC-Bitset metadata.
+pure inline fn wire_is_alnum(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
+}
+
+// Internal KV subspace isolation: bytes `0x01..0x0A` are reserved for Hash/ZSet/Stream/CRDT/PAC/Doc/Graph/Search metadata.
 pure fn wire_is_reserved_key(k: const u8[:]) -> bool {
-    return k.len > 0 && k[0] >= 0x01 && k[0] <= 0x07;
+    return k.len > 0 && k[0] >= 0x01 && k[0] <= 0x0A;
 }
 
 const OP_PING:          u8 = 1;
@@ -65,6 +69,15 @@ const OP_BIT_SET:        u8 = 37; // Stage 52B (`CP-205`): PAC/Roaring bit set (
 const OP_BIT_GET:        u8 = 38; // Stage 52B (`CP-205`): PAC/Roaring bit get (`key=bkey`, `val=[bit:u32le]`) -> 1B (0|1)
 const OP_BIT_COUNT:      u8 = 39; // Stage 52B (`CP-205`): PAC/Roaring cardinality (`key=bkey`) -> u64le
 const OP_BIT_OP:         u8 = 40; // Stage 52B (`CP-205`): PAC/Roaring set algebra (`key=dst`, `val=[op:u8 (0=OR,1=AND,2=XOR,3=ANDNOT)][k1_len:u32le][k1][k2]`) -> u64le card
+// Stage 53A (`CP-207b`): Pack 2 (`GforkDocGraph`) Wire Opcodes over shared `GforkKV` + `JSONB` + `PAC` + `free_join` WCOJ!
+const OP_DOC_PUT:        u8 = 41; // `key=doc_id`, `val=JSON or JSONB` -> persists validated JSONB under `0x08 + doc_id`
+const OP_DOC_GET:        u8 = 42; // `key=doc_id`, `val=optional json path` -> JSON text (`ST_NOT_FOUND` for missing vs `"null"` for JSON null!)
+const OP_DOC_PATCH:      u8 = 43; // `key=doc_id`, `val=RFC 7396 JSON Merge Patch` -> atomic `kv_patch_jsonb`
+const OP_GRAPH_EDGE:     u8 = 44; // `key=graph`, `val=[u:u32le][v:u32le][add:u8]` -> durable PAC adjacency bitmaps (`0x09`)
+const OP_GRAPH_NEIGHBORS: u8 = 45; // `key=graph`, `val=[u:u32le]` -> packed `u32le[]` sorted neighbors
+const OP_GRAPH_WCOJ:     u8 = 46; // `key=graph`, `val=[k:u32le][u0:u32le..]` -> `free_join::leapfrog_intersect_k` packed `u32le[]`
+const OP_SEARCH_INDEX:   u8 = 47; // `key=index`, `val=[doc_id:u32le][utf8 text]` -> tokenized PAC postings (`0x0A`)
+const OP_SEARCH_QUERY:   u8 = 48; // `key=index`, `val=whitespace query terms` -> AND-intersected PAC `u32le[]` doc IDs
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
@@ -1107,6 +1120,274 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             } else {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
             }
+        } else if op == OP_DOC_PUT {
+            if key.len == 0 || val.len == 0 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_DOC_REQ", tx);
+                continue;
+            }
+            var jbin: u8[>..] = [];
+            let _, already_jb = json::jsonb_root_val(val);
+            if already_jb {
+                jbin.append(val);
+            } else if !json::jsonb_encode(val, jbin) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_JSON", tx);
+                continue;
+            }
+            var dkey: u8[>..] = []; dkey.push(0x08); dkey.append(key);
+            let dlsn, dok = gfork_kv::kv_put(kv, core, dev, s, dkey[..], jbin[..]);
+            if dok { encode_resp(ST_OK, req_id, dlsn, "OK", tx); }
+            else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+        } else if op == OP_DOC_GET {
+            if key.len == 0 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_DOC_REQ", tx);
+                continue;
+            }
+            var dkey: u8[>..] = []; dkey.push(0x08); dkey.append(key);
+            sc.val_tmp.clear();
+            let df, diok = gfork_kv::kv_get(kv, core, dev, s, dkey[..], sc.val_tmp);
+            if !diok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            if !df { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); continue; }
+            var jtxt: u8[>..] = [];
+            if val.len == 0 {
+                if !json::jsonb_decode(sc.val_tmp[..], jtxt) {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_DOC", tx);
+                    continue;
+                }
+                encode_resp(ST_OK, req_id, kv.global_lsn, jtxt[..], tx);
+            } else {
+                let sub_v, found_p = json::jsonb_get_path(sc.val_tmp[..], val);
+                if !found_p {
+                    encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx);
+                } else if !json::jsonb_decode_val(sub_v, 0, jtxt) {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_DOC", tx);
+                } else {
+                    encode_resp(ST_OK, req_id, kv.global_lsn, jtxt[..], tx);
+                }
+            }
+        } else if op == OP_DOC_PATCH {
+            if key.len == 0 || val.len == 0 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_DOC_REQ", tx);
+                continue;
+            }
+            var pbin: u8[>..] = [];
+            let _, already_p = json::jsonb_root_val(val);
+            if already_p { pbin.append(val); }
+            else if !json::jsonb_encode(val, pbin) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_JSON", tx);
+                continue;
+            }
+            var dkey: u8[>..] = []; dkey.push(0x08); dkey.append(key);
+            let plsn, pok = gfork_kv::kv_patch_jsonb(kv, core, dev, s, dkey[..], pbin[..], false, 0, "");
+            if pok { encode_resp(ST_OK, req_id, plsn, "OK", tx); }
+            else { encode_resp(ST_ERR, req_id, kv.global_lsn, "PATCH_FAIL", tx); }
+        } else if op == OP_GRAPH_EDGE {
+            if key.len == 0 || val.len != 9 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_GRAPH_REQ", tx);
+                continue;
+            }
+            let u_id = binary::u32le(val, 0);
+            let v_id = binary::u32le(val, 4);
+            let dop = if val[8] != 0 { pac::PAC_DELTA_ADD } else { pac::PAC_DELTA_DEL };
+            var ek1: u8[>..] = []; ek1.push(0x09); format(ek1, key, ":", u_id);
+            var ek2: u8[>..] = []; ek2.push(0x09); format(ek2, key, ":", v_id);
+            var w1: u8[>..] = [];
+            var w2: u8[>..] = [];
+            let _, ok1 = gfork_kv::kv_get(kv, core, dev, s, ek1[..], w1);
+            let _, ok2 = gfork_kv::kv_get(kv, core, dev, s, ek2[..], w2);
+            if !ok1 || !ok2 { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var chk1 = pac::Pac {};
+            var chk2 = pac::Pac {};
+            if (w1.len > 0 && !pac::pac_decode(w1[..], chk1)) || (w2.len > 0 && !pac::pac_decode(w2[..], chk2)) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx);
+                continue;
+            }
+            let _ = pac::pac_wire_apply(w1, dop, v_id);
+            let _ = pac::pac_wire_apply(w2, dop, u_id);
+            var glsn = kv.global_lsn;
+            var gok = true;
+            if u_id == v_id {
+                glsn, gok = gfork_kv::kv_put(kv, core, dev, s, ek1[..], w1[..]);
+            } else {
+                var bbuf: u8[>..] = [];
+                var bops: gfork_kv::KvBatchOp[>..] = [];
+                let k1o = bbuf.len; bbuf.append(ek1[..]);
+                let v1o = bbuf.len; bbuf.append(w1[..]);
+                bops.push(gfork_kv::KvBatchOp { is_del: false, key_off: k1o, key_len: ek1.len, val_off: v1o, val_len: w1.len });
+                let k2o = bbuf.len; bbuf.append(ek2[..]);
+                let v2o = bbuf.len; bbuf.append(w2[..]);
+                bops.push(gfork_kv::KvBatchOp { is_del: false, key_off: k2o, key_len: ek2.len, val_off: v2o, val_len: w2.len });
+                let flsn, cok = gfork_kv::kv_batch_commit_view(kv, core, dev, s, bbuf[..], bops[..]);
+                glsn = flsn; gok = cok;
+            }
+            if gok { encode_resp(ST_OK, req_id, glsn, "OK", tx); }
+            else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+        } else if op == OP_GRAPH_NEIGHBORS {
+            if key.len == 0 || val.len != 4 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_GRAPH_REQ", tx);
+                continue;
+            }
+            let u_id = binary::u32le(val, 0);
+            var ek: u8[>..] = []; ek.push(0x09); format(ek, key, ":", u_id);
+            sc.val_tmp.clear();
+            let gf, giok = gfork_kv::kv_get(kv, core, dev, s, ek[..], sc.val_tmp);
+            if !giok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var out_b: u8[>..] = [];
+            if gf {
+                var p = pac::Pac {};
+                if !pac::pac_decode(sc.val_tmp[..], p) {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx);
+                    continue;
+                }
+                var nbrs: u32[>..] = [];
+                pac::pac_to_u32s(p, nbrs);
+                for nb in nbrs { binary::write_u32le(out_b, nb); }
+            }
+            encode_resp(ST_OK, req_id, kv.global_lsn, out_b[..], tx);
+        } else if op == OP_GRAPH_WCOJ {
+            if key.len == 0 || val.len < 8 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_WCOJ_REQ", tx);
+                continue;
+            }
+            let k_nodes = binary::u32le(val, 0) as i64;
+            if k_nodes < 2 || k_nodes > 16 || val.len != 4 + k_nodes * 4 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_WCOJ_REQ", tx);
+                continue;
+            }
+            var list_offs: i64[>..] = [0];
+            var list_vals: u32[>..] = [];
+            var wcoj_ok = true;
+            for ni in 0..k_nodes {
+                let uid = binary::u32le(val, 4 + ni * 4);
+                var ek: u8[>..] = []; ek.push(0x09); format(ek, key, ":", uid);
+                sc.val_tmp.clear();
+                let gf, giok = gfork_kv::kv_get(kv, core, dev, s, ek[..], sc.val_tmp);
+                if !giok { wcoj_ok = false; break; }
+                if gf {
+                    var p = pac::Pac {};
+                    if !pac::pac_decode(sc.val_tmp[..], p) { wcoj_ok = false; break; }
+                    var nbrs: u32[>..] = [];
+                    pac::pac_to_u32s(p, nbrs);
+                    for nb in nbrs { list_vals.push(nb); }
+                }
+                list_offs.push(list_vals.len);
+            }
+            if !wcoj_ok { encode_resp(ST_ERR, req_id, kv.global_lsn, "WCOJ_ERR", tx); continue; }
+            var common: u32[>..] = [];
+            let _ = free_join::leapfrog_intersect_k(list_offs[..], list_vals[..], common);
+            var out_b: u8[>..] = [];
+            for id in common { binary::write_u32le(out_b, id); }
+            encode_resp(ST_OK, req_id, kv.global_lsn, out_b[..], tx);
+        } else if op == OP_SEARCH_INDEX {
+            if key.len == 0 || val.len < 5 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_SEARCH_REQ", tx);
+                continue;
+            }
+            let doc_id = binary::u32le(val, 0);
+            let txt = val[4..];
+            var toks: u8[>..] = [];
+            var t_offs: i64[>..] = [];
+            var t_lens: i64[>..] = [];
+            var tp: i64 = 0;
+            while tp < txt.len {
+                while tp < txt.len && !wire_is_alnum(txt[tp]) { tp += 1; }
+                let ts = tp;
+                while tp < txt.len && wire_is_alnum(txt[tp]) { tp += 1; }
+                if tp - ts >= 2 && t_offs.len < 128 {
+                    let o0 = toks.len;
+                    for ci in ts..tp {
+                        let ch = txt[ci];
+                        toks.push(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch });
+                    }
+                    // Deduplicate token within same document.
+                    let cur_t = toks[o0..toks.len];
+                    var dup = false;
+                    for k in 0..t_offs.len {
+                        if toks[t_offs[k]..t_offs[k] + t_lens[k]] == cur_t { dup = true; break; }
+                    }
+                    if dup { toks.resize(o0, 0); }
+                    else { t_offs.push(o0); t_lens.push(cur_t.len); }
+                }
+            }
+            if t_offs.len == 0 {
+                let z4: u8[4] = [0; 4];
+                encode_resp(ST_OK, req_id, kv.global_lsn, z4[..], tx);
+                continue;
+            }
+            var bbuf: u8[>..] = [];
+            var bops: gfork_kv::KvBatchOp[>..] = [];
+            var io_ok = true;
+            var corrupt_pac = false;
+            for k in 0..t_offs.len {
+                let tok = toks[t_offs[k]..t_offs[k] + t_lens[k]];
+                var sk: u8[>..] = []; sk.push(0x0A); format(sk, key, ":", tok);
+                sc.val_tmp.clear();
+                let _, giok = gfork_kv::kv_get(kv, core, dev, s, sk[..], sc.val_tmp);
+                if !giok { io_ok = false; break; }
+                var chk_p = pac::Pac {};
+                if sc.val_tmp.len > 0 && !pac::pac_decode(sc.val_tmp[..], chk_p) { corrupt_pac = true; break; }
+                let _ = pac::pac_wire_apply(sc.val_tmp, pac::PAC_DELTA_ADD, doc_id);
+                let ko = bbuf.len; bbuf.append(sk[..]);
+                let vo = bbuf.len; bbuf.append(sc.val_tmp[..]);
+                bops.push(gfork_kv::KvBatchOp { is_del: false, key_off: ko, key_len: sk.len, val_off: vo, val_len: sc.val_tmp.len });
+            }
+            if corrupt_pac { encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx); continue; }
+            if !io_ok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            let slsn, sok = gfork_kv::kv_batch_commit_view(kv, core, dev, s, bbuf[..], bops[..]);
+            if sok {
+                var r4: u8[4] = [0; 4];
+                binary::put_u32le(r4[..], 0, t_offs.len as! u32);
+                encode_resp(ST_OK, req_id, slsn, r4[..], tx);
+            } else {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
+            }
+        } else if op == OP_SEARCH_QUERY {
+            if key.len == 0 || val.len == 0 || wire_is_reserved_key(key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_SEARCH_REQ", tx);
+                continue;
+            }
+            var acc: u8[>..] = [];
+            var have_acc = false;
+            var empty_hit = false;
+            var io_ok = true;
+            var qp: i64 = 0;
+            while qp < val.len {
+                while qp < val.len && !wire_is_alnum(val[qp]) { qp += 1; }
+                let qs = qp;
+                while qp < val.len && wire_is_alnum(val[qp]) { qp += 1; }
+                if qp - qs < 2 { continue; }
+                var sk: u8[>..] = []; sk.push(0x0A); format(sk, key, ":");
+                for ci in qs..qp {
+                    let ch = val[ci];
+                    sk.push(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch });
+                }
+                sc.val_tmp.clear();
+                let sf, siok = gfork_kv::kv_get(kv, core, dev, s, sk[..], sc.val_tmp);
+                if !siok { io_ok = false; break; }
+                if !sf { empty_hit = true; break; }
+                if !have_acc {
+                    acc.clear();
+                    acc.append(sc.val_tmp[..]);
+                    have_acc = true;
+                } else {
+                    var nxt: u8[>..] = [];
+                    if !pac::pac_wire_binop(acc[..], sc.val_tmp[..], 1, nxt) { io_ok = false; break; }
+                    acc.clear();
+                    acc.append(nxt[..]);
+                }
+            }
+            if !io_ok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var out_b: u8[>..] = [];
+            if have_acc && !empty_hit {
+                var p = pac::Pac {};
+                if !pac::pac_decode(acc[..], p) {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx);
+                    continue;
+                }
+                var ids: u32[>..] = [];
+                pac::pac_to_u32s(p, ids);
+                for id in ids { binary::write_u32le(out_b, id); }
+            }
+            encode_resp(ST_OK, req_id, kv.global_lsn, out_b[..], tx);
         } else if op == OP_WAL_TAIL {
             // key = (from_lsn: u64le, from_pos: u64le, base_lsn: u64le) [24 bytes]
             if key.len != 24 {
@@ -2665,4 +2946,134 @@ fn verify_mixed_vsr2_wire_roundtrip(msg: const gfork_vsr::VsrMsg&, key: const u8
         return false;
     }
     return payload[ko..ko + dkl] == key && payload[vo..vo + dvl] == val;
+}
+
+// ============================================================================
+// Stage 53A (`CP-207b`): Pack 2 (`GforkDocGraph`) Connect-JSON HTTP Adapter
+// Maps `POST /gfork.doc.v1.DocGraphService/{PutDoc,GetDoc,Wcoj,Search}` onto `OP_DOC_*`/`OP_GRAPH_*`/`OP_SEARCH_*`!
+// ============================================================================
+fn doc_graph_wire_call<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          op: u8, key: const u8[:], val: const u8[:],
+                          st_out: u8&, lsn_out: u64&, out_body: u8[>..]&) -> bool {
+    var req: u8[>..] = [];
+    var tx: u8[>..] = [];
+    var sc = WireScratch {};
+    encode_req(op, 1, key, val, req);
+    let _, _ = dispatch_wire_pipeline_with(kv, core, dev, s, req[..], tx, sc);
+    var pos: i64 = 0;
+    var rid: u32 = 0;
+    var boff: i64 = 0;
+    var blen: i64 = 0;
+    out_body.clear();
+    if !decode_resp(tx[..], pos, st_out, rid, lsn_out, boff, blen) { return false; }
+    if blen > 0 { out_body.append(tx[boff..boff + blen]); }
+    return true;
+}
+
+fn doc_graph_connect_json<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                             path: const u8[:], req_json: const u8[:],
+                             http_status: i64&, resp_json: u8[>..]&) -> bool {
+    resp_json.clear();
+    http_status = 404;
+    var jreq: u8[>..] = [];
+    if !json::jsonb_encode(req_json, jreq) {
+        http_status = 400;
+        resp_json.append("{\"code\":\"invalid_argument\",\"message\":\"bad json\"}");
+        return false;
+    }
+    var st: u8 = ST_ERR;
+    var lsn: u64 = 0;
+    var raw: u8[>..] = [];
+    if path == "/gfork.doc.v1.DocGraphService/PutDoc" {
+        let id_v, ok1 = json::jsonb_get_path(jreq[..], "id");
+        let id_s, ok2 = json::jsonb_val_str(id_v);
+        let doc_v, ok3 = json::jsonb_get_path(jreq[..], "doc");
+        if !ok1 || !ok2 || !ok3 { http_status = 400; resp_json.append("{\"code\":\"invalid_argument\"}"); return false; }
+        var dtxt: u8[>..] = [];
+        if !json::jsonb_decode_val(doc_v, 0, dtxt) { http_status = 400; resp_json.append("{\"code\":\"invalid_argument\"}"); return false; }
+        let _ = doc_graph_wire_call(kv, core, dev, s, OP_DOC_PUT, id_s, dtxt[..], st, lsn, raw);
+        http_status = if st == ST_OK { 200 } else { 500 };
+        format(resp_json, "{\"ok\":", if st == ST_OK { "true" } else { "false" }, ",\"lsn\":", lsn, "}");
+        return st == ST_OK;
+    }
+    if path == "/gfork.doc.v1.DocGraphService/GetDoc" {
+        let id_v, ok1 = json::jsonb_get_path(jreq[..], "id");
+        let id_s, ok2 = json::jsonb_val_str(id_v);
+        if !ok1 || !ok2 { http_status = 400; resp_json.append("{\"code\":\"invalid_argument\"}"); return false; }
+        let pv, has_p = json::jsonb_get_path(jreq[..], "path");
+        var p_s: const u8[:] = jreq[0..0];
+        if has_p {
+            let ps, okp = json::jsonb_val_str(pv);
+            if !okp { http_status = 400; resp_json.append("{\"code\":\"invalid_argument\"}"); return false; }
+            p_s = ps;
+        }
+        let _ = doc_graph_wire_call(kv, core, dev, s, OP_DOC_GET, id_s, p_s, st, lsn, raw);
+        if st == ST_NOT_FOUND {
+            http_status = 404;
+            resp_json.append("{\"code\":\"not_found\",\"found\":false}");
+            return true;
+        }
+        if st != ST_OK {
+            http_status = 500;
+            resp_json.append("{\"code\":\"internal\",\"found\":false}");
+            return false;
+        }
+        http_status = 200;
+        format(resp_json, "{\"found\":true,\"lsn\":", lsn, ",\"value\":", raw[..], "}");
+        return true;
+    }
+    if path == "/gfork.doc.v1.DocGraphService/Wcoj" {
+        let gv, ok1 = json::jsonb_get_path(jreq[..], "graph");
+        let gs, ok2 = json::jsonb_val_str(gv);
+        let u0v, ok3 = json::jsonb_get_path(jreq[..], "u");
+        let u0, ok4 = json::jsonb_val_i64(u0v);
+        let u1v, ok5 = json::jsonb_get_path(jreq[..], "v");
+        let u1, ok6 = json::jsonb_val_i64(u1v);
+        if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || u0 < 0 || u0 > 0xFFFFFFFF || u1 < 0 || u1 > 0xFFFFFFFF {
+            http_status = 400; resp_json.append("{\"code\":\"invalid_argument\"}"); return false;
+        }
+        var wv: u8[12] = [0; 12];
+        binary::put_u32le(wv[..], 0, 2);
+        binary::put_u32le(wv[..], 4, u0 as! u32);
+        binary::put_u32le(wv[..], 8, u1 as! u32);
+        let _ = doc_graph_wire_call(kv, core, dev, s, OP_GRAPH_WCOJ, gs, wv[..], st, lsn, raw);
+        if st != ST_OK {
+            http_status = 500;
+            resp_json.append("{\"code\":\"internal\",\"nodes\":[]}");
+            return false;
+        }
+        http_status = 200;
+        format(resp_json, "{\"lsn\":", lsn, ",\"nodes\":[");
+        let n = raw.len / 4;
+        for i in 0..n {
+            if i > 0 { resp_json.push(','); }
+            format(resp_json, binary::u32le(raw[..], i * 4));
+        }
+        resp_json.append("]}");
+        return true;
+    }
+    if path == "/gfork.doc.v1.DocGraphService/Search" {
+        let iv, ok1 = json::jsonb_get_path(jreq[..], "index");
+        let is_, ok2 = json::jsonb_val_str(iv);
+        let qv, ok3 = json::jsonb_get_path(jreq[..], "query");
+        let qs, ok4 = json::jsonb_val_str(qv);
+        if !ok1 || !ok2 || !ok3 || !ok4 { http_status = 400; resp_json.append("{\"code\":\"invalid_argument\"}"); return false; }
+        let _ = doc_graph_wire_call(kv, core, dev, s, OP_SEARCH_QUERY, is_, qs, st, lsn, raw);
+        if st != ST_OK {
+            http_status = 500;
+            resp_json.append("{\"code\":\"internal\",\"docs\":[]}");
+            return false;
+        }
+        http_status = 200;
+        format(resp_json, "{\"lsn\":", lsn, ",\"docs\":[");
+        let n = raw.len / 4;
+        for i in 0..n {
+            if i > 0 { resp_json.push(','); }
+            format(resp_json, binary::u32le(raw[..], i * 4));
+        }
+        resp_json.append("]}");
+        return true;
+    }
+    resp_json.append("{\"code\":\"unimplemented\"}");
+    return false;
 }

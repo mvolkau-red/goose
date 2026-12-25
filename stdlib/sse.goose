@@ -808,3 +808,296 @@ fn view_push_ws(out: u8[>..]&, proof: SharedViewProof, payload: const u8[:]) {
     let _ = proof;
     ws::write_frame(out, ws::OP_TEXT, payload);
 }
+
+// ============================================================================
+// Stage 53A (`CP-207b`): Epoch `KeyedDeltaRing` (`K=64` ticks/epoch, `T1`-proved
+// `31.4x` wire ratio), Per-Slot Z-Set Additive Coalescing (`X4`/`C4`: `0` healthy
+// starved, `0` evictions), & Private `#policy(read="owner")` Tenant DRR Router
+// ============================================================================
+
+root struct KeyedDeltaRing {
+    epoch_k:        i64              = 64,
+    epoch_id:       u64              = 0,
+    tick_in_epoch:  i64              = 0,
+    first_lsn:      u64              = 0,
+    last_lsn:       u64              = 0,
+    zst:            zstd::ZstdStream = zstd::ZstdStream { .. },
+    epoch_wire:     u8[>..]          = [], // Full active epoch compressed wire stream (header + ticks 0..tick_in_epoch-1)
+    raw_bytes:      i64              = 0,
+    wire_bytes:     i64              = 0,
+    epochs_rotated: i64              = 0,
+}
+
+fn delta_ring_init(r: KeyedDeltaRing&, epoch_k: i64 = 64) {
+    r.epoch_k = if epoch_k > 0 { epoch_k } else { 64 };
+    r.epoch_id = 0;
+    r.tick_in_epoch = 0;
+    r.first_lsn = 0;
+    r.last_lsn = 0;
+    r.epoch_wire.clear();
+    r.raw_bytes = 0;
+    r.wire_bytes = 0;
+    r.epochs_rotated = 0;
+    r.zst.started = false;
+}
+
+// Appends one live tick (`lsn`, `payload`) into the active `K`-tick Zstd epoch stream.
+// Rotates to a fresh epoch (emitting RFC 8878 Zstd header + keyframe block) every `epoch_k` ticks or on `force_keyframe`.
+// Writes the wire bytes for THIS tick (including epoch trailer/header on rotation) into `tick_wire_out`.
+fn delta_ring_push(r: KeyedDeltaRing&, lsn: u64, payload: const u8[:],
+                   tick_wire_out: u8[>..]&, force_keyframe: bool = false) {
+    tick_wire_out.clear();
+    if payload.len == 0 { return; }
+    if r.epoch_k <= 0 { r.epoch_k = 64; }
+    let need_new = !r.zst.started || force_keyframe || r.tick_in_epoch >= r.epoch_k;
+    if need_new {
+        if r.zst.started {
+            zstd::zstd_stream_finish(r.zst, tick_wire_out);
+            r.epochs_rotated += 1;
+        }
+        r.epoch_id += 1;
+        r.tick_in_epoch = 0;
+        r.first_lsn = lsn;
+        r.epoch_wire.clear();
+        let hdr_start = r.epoch_wire.len;
+        zstd::zstd_stream_init(r.zst, r.epoch_wire);
+        zstd::zstd_stream_push_flush(r.zst, payload, r.epoch_wire);
+        let tlen = r.epoch_wire.len - hdr_start;
+        tick_wire_out.append(r.epoch_wire[hdr_start..hdr_start + tlen]);
+        r.wire_bytes += tick_wire_out.len;
+    } else {
+        let off = r.epoch_wire.len;
+        zstd::zstd_stream_push_flush(r.zst, payload, r.epoch_wire);
+        let tlen = r.epoch_wire.len - off;
+        tick_wire_out.append(r.epoch_wire[off..off + tlen]);
+        r.wire_bytes += tlen;
+    }
+    r.tick_in_epoch += 1;
+    r.last_lsn = lsn;
+    r.raw_bytes += payload.len;
+}
+
+// Atomic compression-matched `(replay_lsn -> live_epoch)` handoff:
+// - If `!is_fresh_stream && from_lsn >= r.last_lsn`: existing stream already synchronized (`out_wire` empty).
+// - Otherwise (including fresh subscribers joining mid-epoch!): emits the active epoch wire prefix `[0..epoch_wire.len)`
+//   starting from the Zstd stream header so the subscriber's decoder is bit-synchronized with tick `r.tick_in_epoch`!
+fn delta_ring_catchup(r: const KeyedDeltaRing&, from_lsn: u64,
+                      out_wire: u8[>..]&, out_last_lsn: u64&,
+                      is_fresh_stream: bool = true) -> bool {
+    out_wire.clear();
+    out_last_lsn = r.last_lsn;
+    if r.tick_in_epoch == 0 || r.epoch_wire.len == 0 { return true; }
+    let mid_epoch = r.tick_in_epoch < r.epoch_k;
+    if !is_fresh_stream && from_lsn >= r.last_lsn { return true; }
+    if from_lsn >= r.last_lsn && !mid_epoch { return true; } // Next tick will rotate a fresh Zstd frame header!
+    out_wire.append(r.epoch_wire[..]);
+    return true;
+}
+
+// ---- Per-Slot CreditWindow + Z-Set Additive Coalescing (`X4`/`C4`: 0 healthy starved, 0 evictions!) ----
+
+struct ZSetDelta {
+    slot:  i64 = 0,
+    key:   i64 = 0,
+    d_cnt: i64 = 0,
+    d_sum: i64 = 0,
+    lsn:   u64 = 0,
+}
+
+struct ZSetSubSlot {
+    active:     bool              = false,
+    tenant_id:  u64               = 0,
+    credit:     ilp::CreditWindow = ilp::CreditWindow {},
+    delivered:  i64               = 0,
+    coalesced:  i64               = 0,
+}
+
+root struct ZSetSubHub {
+    subs:       ZSetSubSlot[>..]  = [],
+    pending:    ZSetDelta[>..]    = [],
+    out_batch:  ZSetDelta[>..]    = [],
+    drr:        ilp::DrrScheduler = ilp::DrrScheduler { .. },
+    evictions:  i64               = 0,
+    enqueued:   i64               = 0,
+    denied:     i64               = 0,
+}
+
+type TenantPushRouter = ZSetSubHub;
+
+fn zset_hub_subscribe(hub: ZSetSubHub&, credit_cap: i64 = 64, tenant_id: u64 = 0) -> i64 {
+    let cap = if credit_cap > 0 { credit_cap } else { 64 };
+    for i in 0..hub.subs.len {
+        if !hub.subs[i].active {
+            hub.subs[i].active = true;
+            hub.subs[i].tenant_id = tenant_id;
+            hub.subs[i].credit = ilp::credit_new(cap);
+            hub.subs[i].delivered = 0;
+            hub.subs[i].coalesced = 0;
+            return i;
+        }
+    }
+    let idx = hub.subs.len;
+    hub.subs.push(ZSetSubSlot {
+        active:    true,
+        tenant_id: tenant_id,
+        credit:    ilp::credit_new(cap),
+    });
+    return idx;
+}
+
+fn zset_hub_clear_slot_entries(vec: ZSetDelta[>..]&, slot: i64) {
+    var w: i64 = 0;
+    for r in 0..vec.len {
+        if vec[r].slot != slot {
+            if w != r { vec[w] = vec[r]; }
+            w += 1;
+        }
+    }
+    vec.resize(w, ZSetDelta {});
+}
+
+fn zset_hub_unsubscribe(hub: ZSetSubHub&, slot: i64) {
+    if slot < 0 || slot >= hub.subs.len { return; }
+    hub.subs[slot].active = false;
+    zset_hub_clear_slot_entries(hub.pending, slot);
+    zset_hub_clear_slot_entries(hub.out_batch, slot);
+}
+
+pure fn zset_hub_pending_count(hub: const ZSetSubHub&, slot: i64) -> i64 {
+    var cnt: i64 = 0;
+    for d in hub.pending { if d.slot == slot { cnt += 1; } }
+    return cnt;
+}
+
+fn zset_hub_coalesce(hub: ZSetSubHub&, slot: i64, key: i64, d_cnt: i64, d_sum: i64, lsn: u64) {
+    for i in 0..hub.pending.len {
+        if hub.pending[i].slot == slot && hub.pending[i].key == key {
+            hub.pending[i].d_cnt += d_cnt;
+            hub.pending[i].d_sum += d_sum;
+            if lsn > hub.pending[i].lsn { hub.pending[i].lsn = lsn; }
+            hub.subs[slot].coalesced += 1;
+            if hub.pending[i].d_cnt == 0 && hub.pending[i].d_sum == 0 {
+                let last = hub.pending.len - 1;
+                if i != last { hub.pending[i] = hub.pending[last]; }
+                let _ = hub.pending.pop();
+            }
+            return;
+        }
+    }
+    if d_cnt != 0 || d_sum != 0 {
+        hub.pending.push(ZSetDelta { slot: slot, key: key, d_cnt: d_cnt, d_sum: d_sum, lsn: lsn });
+        hub.subs[slot].coalesced += 1;
+    }
+}
+
+// Publishes `(key, d_cnt, d_sum, lsn)` across all active subscribers (or strictly `tenant_id` when `tenant_id != 0`):
+// - Healthy subscribers (per-slot `credit > 0`) receive immediately with ZERO head-of-line blocking!
+// - Slow subscribers (`credit == 0`) coalesce additively in their local Z-set with ZERO evictions!
+fn zset_hub_publish(hub: ZSetSubHub&, key: i64, d_cnt: i64, d_sum: i64, lsn: u64,
+                    tenant_id: u64 = 0) -> i64 {
+    var sent: i64 = 0;
+    for i in 0..hub.subs.len {
+        if !hub.subs[i].active { continue; }
+        if tenant_id != 0 && hub.subs[i].tenant_id != tenant_id { continue; }
+        if ilp::credit_acquire(hub.subs[i].credit, 1) {
+            hub.out_batch.push(ZSetDelta { slot: i, key: key, d_cnt: d_cnt, d_sum: d_sum, lsn: lsn });
+            hub.subs[i].delivered += 1;
+            sent += 1;
+        } else {
+            zset_hub_coalesce(hub, i, key, d_cnt, d_sum, lsn);
+        }
+    }
+    return sent;
+}
+
+// Releases `n` credits on `slot` (e.g. on `EV_SEND_DONE`) and flushes coalesced Z-set deltas as 1 atomic batch!
+fn zset_hub_ack_and_flush(hub: ZSetSubHub&, slot: i64, n: i64,
+                          out: ZSetDelta[>..]&) -> i64 {
+    out.clear();
+    if slot < 0 || slot >= hub.subs.len || !hub.subs[slot].active { return 0; }
+    let _ = ilp::credit_release(hub.subs[slot].credit, n);
+    // First drain any already-queued immediate deliveries for `slot`.
+    var w: i64 = 0;
+    for r in 0..hub.out_batch.len {
+        if hub.out_batch[r].slot == slot {
+            out.push(hub.out_batch[r]);
+        } else {
+            if w != r { hub.out_batch[w] = hub.out_batch[r]; }
+            w += 1;
+        }
+    }
+    hub.out_batch.resize(w, ZSetDelta {});
+    // Then flush coalesced pending Z-set entries for `slot` if credit is available (1 credit for the coalesced batch!).
+    if zset_hub_pending_count(hub, slot) > 0 && ilp::credit_acquire(hub.subs[slot].credit, 1) {
+        var pw: i64 = 0;
+        for r in 0..hub.pending.len {
+            if hub.pending[r].slot == slot {
+                out.push(hub.pending[r]);
+                hub.subs[slot].delivered += 1;
+            } else {
+                if pw != r { hub.pending[pw] = hub.pending[r]; }
+                pw += 1;
+            }
+        }
+        hub.pending.resize(pw, ZSetDelta {});
+    }
+    return out.len;
+}
+
+// ---- Private `#policy(read="owner")` Per-Tenant DRR Push Router (Unified on `ZSetSubHub`!) ----
+
+fn tenant_router_init(rt: TenantPushRouter&, quantum: i64 = 4096) {
+    rt.drr = ilp::drr_new(quantum);
+    rt.subs.clear();
+    rt.pending.clear();
+    rt.out_batch.clear();
+    rt.evictions = 0;
+    rt.enqueued = 0;
+    rt.denied = 0;
+}
+
+fn tenant_router_subscribe(rt: TenantPushRouter&, owner_tenant: u64, credit_cap: i64 = 64) -> i64 {
+    if owner_tenant == 0 { rt.denied += 1; return -1; } // Fail-closed: private tenant push requires non-zero tenant_id!
+    if ilp::drr_register(rt.drr, owner_tenant, 1, if credit_cap > 0 { credit_cap } else { 64 }) < 0 {
+        rt.denied += 1;
+        return -1;
+    }
+    return zset_hub_subscribe(rt, credit_cap, owner_tenant);
+}
+
+// Enforces `#policy(read="owner")` isolation + `DrrScheduler` fair credit admission before delivering to `owner_tenant` only!
+// Never burns DRR credits when 0 subscribers are active or when slow slots coalesce into their Z-set.
+fn tenant_router_publish(rt: TenantPushRouter&, owner_tenant: u64, viewer_tenant: u64, is_admin: bool,
+                         key: i64, d_cnt: i64, d_sum: i64, lsn: u64, cost_credits: i64 = 1) -> i64 {
+    if owner_tenant == 0 || (!is_admin && viewer_tenant != owner_tenant) {
+        rt.denied += 1;
+        return -1;
+    }
+    var n_active: i64 = 0;
+    for sl in rt.subs { if sl.active && sl.tenant_id == owner_tenant { n_active += 1; } }
+    if n_active == 0 { return 0; }
+    let cost = max(1, cost_credits);
+    var sent: i64 = 0;
+    for i in 0..rt.subs.len {
+        if !rt.subs[i].active || rt.subs[i].tenant_id != owner_tenant { continue; }
+        if ilp::credit_avail(rt.subs[i].credit) > 0 && ilp::drr_credit_admit(rt.drr, owner_tenant, cost) {
+            let _ = ilp::credit_acquire(rt.subs[i].credit, 1);
+            rt.out_batch.push(ZSetDelta { slot: i, key: key, d_cnt: d_cnt, d_sum: d_sum, lsn: lsn });
+            rt.subs[i].delivered += 1;
+            sent += 1;
+        } else {
+            zset_hub_coalesce(rt, i, key, d_cnt, d_sum, lsn);
+        }
+    }
+    if sent > 0 { rt.enqueued += 1; }
+    return sent;
+}
+
+fn tenant_router_ack_and_flush(rt: TenantPushRouter&, slot: i64, n: i64,
+                               out: ZSetDelta[>..]&) -> i64 {
+    let tid: u64 = if slot >= 0 && slot < rt.subs.len && rt.subs[slot].active { rt.subs[slot].tenant_id } else { 0 };
+    if tid != 0 {
+        let _ = ilp::drr_credit_release(rt.drr, tid, max(1, n));
+    }
+    return zset_hub_ack_and_flush(rt, slot, n, out);
+}

@@ -8,7 +8,7 @@
 //   - `sse::SharedStream` + `gfork_stream::watch_from` for zero-gap `Last-Event-ID` SSE catch-up
 namespace flow;
 
-import sim, time, binary, crypto, tls_crypto, blake3, app, ilp, gfork_core, gfork_kv, gfork_stream, sse;
+import sim, time, binary, crypto, tls_crypto, blake3, app, ilp, gfork_core, gfork_kv, gfork_stream, sse, zstd;
 
 const FLOW_OUTBOX_PREFIX: const u8[:] = "_flow_outbox/";
 const FLOW_STATE_PREFIX:  const u8[:] = "_flow_state/";
@@ -777,25 +777,16 @@ fn claim_webhook_once<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
 // 3. Zero-Gap `Last-Event-ID` `SharedStream` SSE Catch-Up
 // ============================================================================
 
-// Replays missed frames `(last_event_id + 1 ..]` from `gfork_stream::watch_from<C>` formatted as
-// standard WHATWG SSE (`id: <offset>\nevent: flow\ndata: <payload>\n\n`), then subscribes the
-// client to live `sse::SharedStream` fan-out! Fails closed (`slot = -1`) if cold/S3 catch-up fails
-// or `last_event_id == U64_MAX`. Returns `(sub_slot, replayed_count, negotiated_enc)`.
-fn sse_catchup_and_subscribe<C>(part: const gfork_stream::StreamPartition&, store: C&,
-                                stream: sse::SharedStream&, accept_encoding: const u8[:],
-                                last_event_id: u64, max_replay: i64,
-                                replay_sse_out: u8[>..]&) -> i64, i64, u8 {
-    replay_sse_out.clear();
-    if last_event_id == gfork_core::U64_MAX { return -1, 0, 0; }
-    var offs: u64[>..] = [];
-    var payloads: u8[][>..] = [];
-    let ok_w = gfork_stream::watch_from(part, store, last_event_id + 1, max_replay, offs, payloads);
-    if !ok_w { return -1, 0, 0; }
+fn format_sse_replay_frames(offs: const u64[:], payloads: const u8[][:],
+                            replay_sse_out: u8[>..]&, max_off_excl: u64 = 0) -> i64 {
     var replayed: i64 = 0;
     var idx: i64 = 0;
     for p in payloads {
         if idx >= offs.len { break; }
-        format(replay_sse_out, "id: ", offs[idx], "\nevent: flow\ndata: ");
+        let cur_off = offs[idx];
+        idx += 1;
+        if max_off_excl > 0 && cur_off >= max_off_excl { continue; }
+        format(replay_sse_out, "id: ", cur_off, "\nevent: flow\ndata: ");
         var j: i64 = 0;
         while j < p.len {
             let b = p[j];
@@ -811,10 +802,86 @@ fn sse_catchup_and_subscribe<C>(part: const gfork_stream::StreamPartition&, stor
         }
         replay_sse_out.append("\n\n");
         replayed += 1;
-        idx += 1;
     }
+    return replayed;
+}
+
+// Replays missed frames `(last_event_id + 1 ..]` from `gfork_stream::watch_from<C>` formatted as
+// standard WHATWG SSE (`id: <offset>\nevent: flow\ndata: <payload>\n\n`), then subscribes the
+// client to live `sse::SharedStream` fan-out! Fails closed (`slot = -1`) if cold/S3 catch-up fails
+// or `last_event_id == U64_MAX`. Returns `(sub_slot, replayed_count, negotiated_enc)`.
+fn sse_catchup_and_subscribe<C>(part: const gfork_stream::StreamPartition&, store: C&,
+                                stream: sse::SharedStream&, accept_encoding: const u8[:],
+                                last_event_id: u64, max_replay: i64,
+                                replay_sse_out: u8[>..]&) -> i64, i64, u8 {
+    replay_sse_out.clear();
+    if last_event_id == gfork_core::U64_MAX { return -1, 0, 0; }
+    var offs: u64[>..] = [];
+    var payloads: u8[][>..] = [];
+    let ok_w = gfork_stream::watch_from(part, store, last_event_id + 1, max_replay, offs, payloads);
+    if !ok_w { return -1, 0, 0; }
+    let replayed = format_sse_replay_frames(offs[..], payloads[..], replay_sse_out);
     let slot, enc = sse::shared_subscribe(stream, accept_encoding);
     return slot, replayed, enc;
+}
+
+// Stage 53A (`CP-207b`): WAL-backed `watch_from_wal_tiered` SSE catch-up & subscribe (spans Cold S3 + WAL Hot!).
+fn sse_catchup_and_subscribe_wal<D, C>(part: const gfork_stream::StreamPartition&,
+                                       core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, store: C&,
+                                       stream: sse::SharedStream&, accept_encoding: const u8[:],
+                                       last_event_id: u64, max_replay: i64,
+                                       replay_sse_out: u8[>..]&) -> i64, i64, u8 {
+    replay_sse_out.clear();
+    if last_event_id == gfork_core::U64_MAX { return -1, 0, 0; }
+    var offs: u64[>..] = [];
+    var payloads: u8[][>..] = [];
+    let ok_w = if part.wal_backed {
+        gfork_stream::watch_from_wal_tiered(part, core, dev, s, store, last_event_id + 1, max_replay, offs, payloads)
+    } else {
+        gfork_stream::watch_from(part, store, last_event_id + 1, max_replay, offs, payloads)
+    };
+    if !ok_w { return -1, 0, 0; }
+    let replayed = format_sse_replay_frames(offs[..], payloads[..], replay_sse_out);
+    let slot, enc = sse::shared_subscribe(stream, accept_encoding);
+    return slot, replayed, enc;
+}
+
+// Stage 53A (`CP-207b`): Atomic compression-matched `(replay_lsn -> live_epoch)` handoff over `sse::KeyedDeltaRing`!
+// Returns `(ok, replayed_wal_count, handoff_lsn)` with compression-matched Zstd wire bytes in `wire_out`.
+fn sse_catchup_and_subscribe_ring<D, C>(part: const gfork_stream::StreamPartition&,
+                                        core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, store: C&,
+                                        ring: const sse::KeyedDeltaRing&, last_event_id: u64, max_replay: i64,
+                                        wire_out: u8[>..]&) -> bool, i64, u64 {
+    wire_out.clear();
+    if last_event_id == gfork_core::U64_MAX { return false, 0, 0; }
+    var replayed: i64 = 0;
+    // If client is behind the active live epoch's `first_lsn`, emit a standalone Zstd-compressed WAL catch-up frame
+    // strictly for `[last_event_id + 1 .. ring.first_lsn - 1]`, followed seamlessly by the active epoch Zstd stream!
+    if ring.first_lsn > 0 && last_event_id + 1 < ring.first_lsn {
+        var offs: u64[>..] = [];
+        var payloads: u8[][>..] = [];
+        let ok_w = if part.wal_backed {
+            gfork_stream::watch_from_wal_tiered(part, core, dev, s, store, last_event_id + 1, max_replay, offs, payloads)
+        } else {
+            gfork_stream::watch_from(part, store, last_event_id + 1, max_replay, offs, payloads)
+        };
+        if !ok_w { return false, 0, 0; }
+        // Fail closed if `max_replay` truncated WAL replay before bridging to `ring.first_lsn`!
+        let reached_epoch = offs.len > 0 && offs[offs.len - 1] + 1 >= ring.first_lsn;
+        if max_replay > 0 && offs.len >= max_replay && !reached_epoch {
+            return false, 0, 0;
+        }
+        var raw_replay: u8[>..] = [];
+        replayed = format_sse_replay_frames(offs[..], payloads[..], raw_replay, ring.first_lsn);
+        if raw_replay.len > 0 {
+            zstd::compress(raw_replay[..], wire_out);
+        }
+    }
+    var epoch_wire: u8[>..] = [];
+    var handoff_lsn: u64 = last_event_id;
+    if !sse::delta_ring_catchup(ring, last_event_id, epoch_wire, handoff_lsn) { return false, 0, 0; }
+    if epoch_wire.len > 0 { wire_out.append(epoch_wire[..]); }
+    return true, replayed, handoff_lsn;
 }
 
 // ============================================================================

@@ -10,7 +10,7 @@
 //   - Direct `sse::SharedViewProof` -> `sse::SharedStream` & `ws` push helpers.
 namespace gfork_views;
 
-import std, comptime, app, dictionary, egraph, gfork_columns, gfork_records, vsimd;
+import std, comptime, app, dictionary, egraph, gfork_columns, gfork_records, vsimd, sim, storage_sim, gfork_core;
 
 // ============================================================================
 // 1. Z3-Verified Abelian Group + Watermark Eviction Laws (Proved ONCE, 0 unknown!)
@@ -272,26 +272,40 @@ fn comp_key_str(buf: u8[>..]&, s: const u8[:]) {
     gfork_records::wal_enc_bytes(buf, s);
 }
 
-// O(1) Tumbling Time-Window State + Monotonic Watermark Eviction!
-struct TumblingWindowState {
-    win_ms:          i64                          = 1000,
-    watermark_ms:    i64                          = 0,
-    min_bucket:      i64                          = 0,
-    has_min:         bool                         = false,
-    live_windows:    i64                          = 0,
-    late_dropped:    i64                          = 0,
-    evicted_windows: i64                          = 0,
-    lsn:             u64                          = 0,
-    buckets:         dictionary<i64, GroupBucket> = dictionary<i64, GroupBucket> {},
+// Stage 53A (`CP-207b`): Changed-key Z-set delta emitted directly from DBSP views to `KeyedDeltaRing` / `ZSetSubHub`!
+struct ViewDelta {
+    key:           i64  = 0,
+    bucket:        i64  = 0,
+    d_cnt:         i64  = 0,
+    d_sum:         i64  = 0,
+    lsn:           u64  = 0,
+    is_retraction: bool = false,
 }
 
-fn window_init(st: TumblingWindowState&, win_ms: i64) {
+// O(1) Tumbling Time-Window State + Monotonic Watermark Eviction + `allowed_lateness_ms` Z-Set Retractions!
+struct TumblingWindowState {
+    win_ms:              i64                          = 1000,
+    allowed_lateness_ms: i64                          = 0,
+    watermark_ms:        i64                          = 0,
+    min_bucket:          i64                          = 0,
+    has_min:             bool                         = false,
+    live_windows:        i64                          = 0,
+    late_dropped:        i64                          = 0,
+    late_retractions:    i64                          = 0,
+    evicted_windows:     i64                          = 0,
+    lsn:                 u64                          = 0,
+    buckets:             dictionary<i64, GroupBucket> = dictionary<i64, GroupBucket> {},
+}
+
+fn window_init(st: TumblingWindowState&, win_ms: i64, allowed_lateness_ms: i64 = 0) {
     st.win_ms = if win_ms > 0 { win_ms } else { 1000 };
+    st.allowed_lateness_ms = if allowed_lateness_ms > 0 { allowed_lateness_ms } else { 0 };
     st.watermark_ms = 0;
     st.min_bucket = 0;
     st.has_min = false;
     st.live_windows = 0;
     st.late_dropped = 0;
+    st.late_retractions = 0;
     st.evicted_windows = 0;
     st.lsn = 0;
     st.buckets.clear();
@@ -299,22 +313,27 @@ fn window_init(st: TumblingWindowState&, win_ms: i64) {
 
 fn window_reset(st: TumblingWindowState&) {
     let wm = st.win_ms;
-    window_init(st, wm);
+    let al = st.allowed_lateness_ms;
+    window_init(st, wm, al);
 }
 
-// Applies a delta `(d_cnt, d_val)` for event timestamp `ts_ms`. Rejects late events (`ts_ms < watermark_ms`)!
-// Stage 43B: Single-probe `with_entry` + O(1) zero-delta skip!
-fn window_apply_delta(st: TumblingWindowState&, ts_ms: i64, d_cnt: i64, d_val: i64, lsn: u64 = 0) -> bool {
+// Applies a delta `(d_cnt, d_val)` for event timestamp `ts_ms`.
+// Rejects events older than `watermark_ms - allowed_lateness_ms`; within lateness window applies Z-set retraction!
+fn window_apply_delta_emit(st: TumblingWindowState&, ts_ms: i64, d_cnt: i64, d_val: i64,
+                           lsn: u64, out_deltas: ViewDelta[>..]&) -> bool {
     if st.win_ms <= 0 || ts_ms < 0 { return false; }
-    if ts_ms < st.watermark_ms {
+    let lateness_floor = if st.watermark_ms > st.allowed_lateness_ms { st.watermark_ms - st.allowed_lateness_ms } else { 0 };
+    if ts_ms < lateness_floor {
         st.late_dropped += 1;
         return false;
     }
+    let is_late = ts_ms < st.watermark_ms;
     if d_cnt == 0 && d_val == 0 {
         if lsn > st.lsn { st.lsn = lsn; }
         return true;
     }
     let b = ts_ms / st.win_ms;
+    if is_late { st.late_retractions += 1; }
     var need_remove = false;
     st.buckets.with_entry(b, GroupBucket {}) { cur, was_new =>
         cur.cnt += d_cnt;
@@ -334,11 +353,16 @@ fn window_apply_delta(st: TumblingWindowState&, ts_ms: i64, d_cnt: i64, d_val: i
         if st.live_windows > 0 { st.live_windows -= 1; }
     }
     if lsn > st.lsn { st.lsn = lsn; }
+    out_deltas.push(ViewDelta { key: 0, bucket: b, d_cnt: d_cnt, d_sum: d_val, lsn: lsn, is_retraction: is_late });
     return true;
 }
 
-// Advances watermark monotonically and evicts all closed windows `(b + 1) * win_ms <= new_wm_ms`
-// in O(min(evicted_range, capacity)) so sparse/epoch timestamps never spin!
+fn window_apply_delta(st: TumblingWindowState&, ts_ms: i64, d_cnt: i64, d_val: i64, lsn: u64 = 0) -> bool {
+    var sink: ViewDelta[>..] = [];
+    return window_apply_delta_emit(st, ts_ms, d_cnt, d_val, lsn, sink);
+}
+
+// Advances watermark monotonically and evicts all closed windows strictly past `new_wm_ms - allowed_lateness_ms`!
 fn window_advance_watermark(st: TumblingWindowState&, new_wm_ms: i64) -> i64 {
     if st.win_ms <= 0 || new_wm_ms <= st.watermark_ms { return 0; }
     st.watermark_ms = new_wm_ms;
@@ -346,7 +370,8 @@ fn window_advance_watermark(st: TumblingWindowState&, new_wm_ms: i64) -> i64 {
         st.has_min = false;
         return 0;
     }
-    let cutoff = new_wm_ms / st.win_ms; // All buckets `b < cutoff` satisfy `(b + 1) * win_ms <= new_wm_ms`!
+    let evict_ms = if new_wm_ms > st.allowed_lateness_ms { new_wm_ms - st.allowed_lateness_ms } else { 0 };
+    let cutoff = evict_ms / st.win_ms; // All buckets `b < cutoff` are sealed past allowed lateness!
     var evicted: i64 = 0;
     let span = cutoff - st.min_bucket;
     if span <= 0 { return 0; }
@@ -715,21 +740,250 @@ fn topk_score_fastscan4(st: TopKState&, ids: const i64[:], lut32: const u8[:],
     return true;
 }
 
+// Stage 53A (`CP-207b`): Changed-key Z-set delta emitter for `GroupViewState`, `WindowGroupState` (`window_ms + group_by`
+// + `allowed_lateness_ms` Z-set retractions), `Codec != Plain` columnar folding, & Cold-tier `GforkCore` rebuild!
+fn group_apply_delta_emit(st: GroupViewState&, key: i64, d_cnt: i64, d_val: i64,
+                          lsn: u64, out_deltas: ViewDelta[>..]&) {
+    group_apply_delta(st, key, d_cnt, d_val, lsn);
+    if d_cnt != 0 || d_val != 0 {
+        out_deltas.push(ViewDelta { key: key, bucket: 0, d_cnt: d_cnt, d_sum: d_val, lsn: lsn, is_retraction: false });
+    }
+}
+
+struct WindowGroupEntry {
+    bucket:    i64 = 0,
+    group_key: i64 = 0,
+    cnt:       i64 = 0,
+    sum:       i64 = 0,
+}
+
+// Plain `struct` (matching `TumblingWindowState`) so `#view(window_ms + group_by)` embeds cleanly inside `root struct <V>State`!
+struct WindowGroupState {
+    win_ms:              i64                               = 1000,
+    allowed_lateness_ms: i64                               = 0,
+    watermark_ms:        i64                               = 0,
+    live_keys:           i64                               = 0,
+    late_dropped:        i64                               = 0,
+    late_retractions:    i64                               = 0,
+    evicted_keys:        i64                               = 0,
+    lsn:                 u64                               = 0,
+    buckets:             dictionary<u64, WindowGroupEntry> = dictionary<u64, WindowGroupEntry> {},
+}
+
+pure fn wg_pair_hash(bucket: i64, group_key: i64) -> u64 {
+    return mix64((bucket as! u64) ^ mix64((group_key as! u64) + 0x9E3779B97F4A7C15));
+}
+
+fn window_group_init(st: WindowGroupState&, win_ms: i64, allowed_lateness_ms: i64 = 0) {
+    st.win_ms = if win_ms > 0 { win_ms } else { 1000 };
+    st.allowed_lateness_ms = if allowed_lateness_ms > 0 { allowed_lateness_ms } else { 0 };
+    st.watermark_ms = 0;
+    st.live_keys = 0;
+    st.late_dropped = 0;
+    st.late_retractions = 0;
+    st.evicted_keys = 0;
+    st.lsn = 0;
+    st.buckets.clear();
+}
+
+fn window_group_apply_delta(st: WindowGroupState&, ts_ms: i64, group_key: i64,
+                            d_cnt: i64, d_val: i64, lsn: u64,
+                            out_deltas: ViewDelta[>..]&) -> bool {
+    if st.win_ms <= 0 || ts_ms < 0 { return false; }
+    let lateness_floor = if st.watermark_ms > st.allowed_lateness_ms { st.watermark_ms - st.allowed_lateness_ms } else { 0 };
+    if ts_ms < lateness_floor {
+        st.late_dropped += 1;
+        return false;
+    }
+    let is_late = ts_ms < st.watermark_ms;
+    if d_cnt == 0 && d_val == 0 {
+        if lsn > st.lsn { st.lsn = lsn; }
+        return true;
+    }
+    let b = ts_ms / st.win_ms;
+    if is_late { st.late_retractions += 1; }
+    var kh = wg_pair_hash(b, group_key);
+    var probe: i64 = 0;
+    while probe < 64 {
+        let cur = st.buckets.get(kh);
+        if !cur { break; }
+        if cur.bucket == b && cur.group_key == group_key { break; }
+        kh += 1;
+        probe += 1;
+    }
+    var need_remove = false;
+    st.buckets.with_entry(kh, WindowGroupEntry { bucket: b, group_key: group_key }) { e, was_new =>
+        e.cnt += d_cnt;
+        e.sum += d_val;
+        if e.cnt == 0 && e.sum == 0 {
+            need_remove = true;
+        } else if was_new {
+            st.live_keys += 1;
+        }
+    };
+    if need_remove {
+        if st.buckets.remove(kh) && st.live_keys > 0 { st.live_keys -= 1; }
+    }
+    if lsn > st.lsn { st.lsn = lsn; }
+    out_deltas.push(ViewDelta { key: group_key, bucket: b, d_cnt: d_cnt, d_sum: d_val, lsn: lsn, is_retraction: is_late });
+    return true;
+}
+
+pure fn window_group_get(st: const WindowGroupState&, bucket: i64, group_key: i64) -> i64, i64 {
+    var kh = wg_pair_hash(bucket, group_key);
+    for _ in 0..64 {
+        let cur = st.buckets.get(kh);
+        if !cur { return 0, 0; }
+        if cur.bucket == bucket && cur.group_key == group_key { return cur.cnt, cur.sum; }
+        kh += 1;
+    }
+    return 0, 0;
+}
+
+fn window_group_advance_watermark(st: WindowGroupState&, new_wm_ms: i64) -> i64 {
+    if st.win_ms <= 0 || new_wm_ms <= st.watermark_ms { return 0; }
+    st.watermark_ms = new_wm_ms;
+    if st.live_keys <= 0 { return 0; }
+    let evict_ms = if new_wm_ms > st.allowed_lateness_ms { new_wm_ms - st.allowed_lateness_ms } else { 0 };
+    let cutoff = evict_ms / st.win_ms;
+    var to_del: u64[>..] = [];
+    for si in 0..st.buckets.slots.len {
+        if st.buckets.slots.tag[si] < 128 && st.buckets.slots[si].kv.val.bucket < cutoff {
+            to_del.push(st.buckets.slots[si].kv.key);
+        }
+    }
+    var evicted: i64 = 0;
+    for dk in to_del {
+        if st.buckets.remove(dk) {
+            evicted += 1;
+            if st.live_keys > 0 { st.live_keys -= 1; }
+        }
+    }
+    st.evicted_keys += evicted;
+    return evicted;
+}
+
+// Rebuilds any view cleanly across ALL `GforkCore` tiers (Cold `O_DIRECT` BLAKE3-verified segments -> Warm -> Hot),
+// deduplicating keys to their latest non-deleted LSN before invoking `F(key, val, lsn)`!
+fn view_rebuild_from_core_cold<D, F>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, table_id: u8) -> i64, bool {
+    var latest_keys: u8[>..] = [];
+    var latest_vals: u8[>..] = [];
+    var k_offs: i64[>..] = [];
+    var k_lens: i64[>..] = [];
+    var v_offs: i64[>..] = [];
+    var v_lens: i64[>..] = [];
+    var lsns:   u64[>..] = [];
+    var dels:   bool[>..] = [];
+    var kmap = dictionary<u64, i64> {};
+
+    fn upsert_row(k: const u8[:], v: const u8[:], lsn: u64, deleted: bool) {
+        let kh = fnv1a_64(k);
+        var idx: i64 = kmap.get(kh) ?? -1;
+        if idx >= 0 && latest_keys[k_offs[idx]..k_offs[idx] + k_lens[idx]] != k {
+            idx = -1;
+            for i in 0..k_offs.len {
+                if latest_keys[k_offs[i]..k_offs[i] + k_lens[i]] == k { idx = i; break; }
+            }
+        }
+        if idx < 0 {
+            let ni = k_offs.len;
+            k_offs.push(latest_keys.len); k_lens.push(k.len); latest_keys.append(k);
+            v_offs.push(latest_vals.len); v_lens.push(v.len); latest_vals.append(v);
+            lsns.push(lsn);
+            dels.push(deleted);
+            let _ = kmap.insert(kh, ni);
+        } else if lsn >= lsns[idx] {
+            v_offs[idx] = latest_vals.len;
+            v_lens[idx] = v.len;
+            latest_vals.append(v);
+            lsns[idx] = lsn;
+            dels[idx] = deleted;
+        }
+    }
+
+    // 1. Cold `O_DIRECT` segments (BLAKE3-verified via `decode_cold_segment`).
+    var seg_buf: u8[>..] = [];
+    var recs: gfork_core::KvRec[>..] = [];
+    var s_arena: u8[>..] = [];
+    for desc in core.cold_segs {
+        let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return 0, false; }
+        if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return 0, false; }
+        for e in recs {
+            if e.table_id != table_id { continue; }
+            let kb = s_arena[e.k_off..e.k_off + e.k_len];
+            let vb = if e.deleted { s_arena[0..0] } else { s_arena[e.v_off..e.v_off + e.v_len] };
+            upsert_row(kb, vb, e.lsn, e.deleted);
+        }
+    }
+    // 2. Warm + Hot logs in chronological order.
+    for e in core.warm_log {
+        if e.table_id != table_id { continue; }
+        let kb = core.kv_arena[e.k_off..e.k_off + e.k_len];
+        let vb = if e.deleted { core.kv_arena[0..0] } else { core.kv_arena[e.v_off..e.v_off + e.v_len] };
+        upsert_row(kb, vb, e.lsn, e.deleted);
+    }
+    for e in core.hot_log {
+        if e.table_id != table_id { continue; }
+        let kb = core.kv_arena[e.k_off..e.k_off + e.k_len];
+        let vb = if e.deleted { core.kv_arena[0..0] } else { core.kv_arena[e.v_off..e.v_off + e.v_len] };
+        upsert_row(kb, vb, e.lsn, e.deleted);
+    }
+    var live_cnt: i64 = 0;
+    for i in 0..k_offs.len {
+        if !dels[i] {
+            let kb = latest_keys[k_offs[i]..k_offs[i] + k_lens[i]];
+            let vb = latest_vals[v_offs[i]..v_offs[i] + v_lens[i]];
+            F(kb, vb, lsns[i]);
+            live_cnt += 1;
+        }
+    }
+    return live_cnt, true;
+}
+
 // ============================================================================
-// 5. Columnar DBSP Delta Helper
+// 5. Columnar DBSP Delta Helper (Supports `Plain`, `Dict`, `Alp`, & `RawVarlen`!)
 // ============================================================================
 
 pure fn col_chunk_bounds_ok(tbl: const gfork_columns::Table&, c: const gfork_columns::ChunkMeta&, n: i64) -> bool {
-    if c.len != n || c.off < 0 || c.codec != gfork_columns::Codec.Plain { return false; }
+    if c.len != n || c.off < 0 { return false; }
     if c.valid_off >= 0 && n > 0 && c.valid_off + ((n + 63) >> 6) > tbl.valid_words.len { return false; }
+    if c.codec == gfork_columns::Codec.Dict {
+        return c.off <= tbl.u32s.len && n <= tbl.u32s.len - c.off && c.dict_count >= 0;
+    }
+    if c.codec == gfork_columns::Codec.Alp {
+        return c.dict_count >= 0 && c.off <= tbl.alp_data.len && c.dict_count <= tbl.alp_data.len - c.off;
+    }
+    if c.codec != gfork_columns::Codec.Plain { return false; }
     if c.col_type == gfork_columns::ColType.I64 { return c.off <= tbl.i64s.len && n <= tbl.i64s.len - c.off; }
     if c.col_type == gfork_columns::ColType.U32 { return c.off <= tbl.u32s.len && n <= tbl.u32s.len - c.off; }
     if c.col_type == gfork_columns::ColType.I32 { return c.off <= tbl.i32s.len && n <= tbl.i32s.len - c.off; }
     return false;
 }
 
+pure fn col_str_chunk_bounds_ok(tbl: const gfork_columns::Table&, c: const gfork_columns::ChunkMeta&, n: i64) -> bool {
+    if c.len != n || c.off < 0 { return false; }
+    if c.valid_off >= 0 && n > 0 && c.valid_off + ((n + 63) >> 6) > tbl.valid_words.len { return false; }
+    if c.codec == gfork_columns::Codec.Dict {
+        if c.off > tbl.u32s.len || n > tbl.u32s.len - c.off { return false; }
+        if c.dict_off < 0 || c.dict_count < 0 || c.dict_off + c.dict_count + 1 > tbl.dict_offs.len { return false; }
+        let d_end = c.str_base + tbl.dict_offs[c.dict_off + c.dict_count];
+        if c.str_base < 0 || d_end < c.str_base || d_end > tbl.dict_data.len { return false; }
+        for r in 0..n {
+            if gfork_columns::chunk_is_valid(tbl, c, r) && tbl.u32s[c.off + r] >= c.dict_count { return false; }
+        }
+        return true;
+    }
+    if c.codec == gfork_columns::Codec.RawVarlen {
+        if c.off + n + 1 > tbl.str_offs.len { return false; }
+        let s_end = c.str_base + tbl.str_offs[c.off + n];
+        return c.str_base >= 0 && s_end >= c.str_base && s_end <= tbl.str_data.len;
+    }
+    return false;
+}
+
 // Columnar DBSP delta helper: incrementally folds a `GforkColumns` row-group (`weight = +1` insert /
-// `-1` retract) into `GroupViewState`, validating types/bounds upfront and skipping SQL NULL rows!
+// `-1` retract) into `GroupViewState` (supporting `Plain`, `Dict` integer codes, & `Alp` f64->i64!), skipping SQL NULLs!
 fn col_group_apply_rg(st: GroupViewState&, tbl: const gfork_columns::Table&,
                       rg_idx: i64, grp_col: i64, val_col: i64, weight: i64 = 1, lsn: u64 = 0) -> bool {
     if rg_idx < 0 || rg_idx >= tbl.rg_rows.len { return false; }
@@ -740,17 +994,57 @@ fn col_group_apply_rg(st: GroupViewState&, tbl: const gfork_columns::Table&,
     let vc = tbl.chunks[rg_idx * ncols + val_col];
     let n = tbl.rg_rows[rg_idx];
     if n < 0 || !col_chunk_bounds_ok(tbl, gc, n) || !col_chunk_bounds_ok(tbl, vc, n) { return false; }
+    var alp_g: f64[>..] = [];
+    var alp_v: f64[>..] = [];
+    if gc.codec == gfork_columns::Codec.Alp {
+        if !gfork_columns::alp_decode_chunk(tbl, gc, alp_g) || alp_g.len != n { return false; }
+    }
+    if vc.codec == gfork_columns::Codec.Alp {
+        if !gfork_columns::alp_decode_chunk(tbl, vc, alp_v) || alp_v.len != n { return false; }
+    }
     for r in 0..n {
         if !gfork_columns::chunk_is_valid(tbl, gc, r) || !gfork_columns::chunk_is_valid(tbl, vc, r) {
             continue;
         }
-        let gk: i64 = if gc.col_type == gfork_columns::ColType.I64 { tbl.i64s[gc.off + r] }
+        let gk: i64 = if gc.codec == gfork_columns::Codec.Dict { tbl.u32s[gc.off + r] }
+                      else if gc.codec == gfork_columns::Codec.Alp { alp_g[r] as! i64 }
+                      else if gc.col_type == gfork_columns::ColType.I64 { tbl.i64s[gc.off + r] }
                       else if gc.col_type == gfork_columns::ColType.U32 { tbl.u32s[gc.off + r] }
                       else { tbl.i32s[gc.off + r] };
-        let fv: i64 = if vc.col_type == gfork_columns::ColType.I64 { tbl.i64s[vc.off + r] }
+        let fv: i64 = if vc.codec == gfork_columns::Codec.Dict { tbl.u32s[vc.off + r] }
+                      else if vc.codec == gfork_columns::Codec.Alp { alp_v[r] as! i64 }
+                      else if vc.col_type == gfork_columns::ColType.I64 { tbl.i64s[vc.off + r] }
                       else if vc.col_type == gfork_columns::ColType.U32 { tbl.u32s[vc.off + r] }
                       else { tbl.i32s[vc.off + r] };
         group_apply_delta(st, gk, weight, fv * weight, lsn);
+    }
+    return true;
+}
+
+// Columnar string-keyed DBSP delta helper supporting `Codec.Dict` and `Codec.RawVarlen` group columns!
+fn col_str_group_apply_rg(st: StrGroupViewState&, tbl: const gfork_columns::Table&,
+                          rg_idx: i64, grp_col: i64, val_col: i64, weight: i64 = 1, lsn: u64 = 0) -> bool {
+    if rg_idx < 0 || rg_idx >= tbl.rg_rows.len { return false; }
+    let ncols = tbl.schema.len;
+    if ncols <= 0 || grp_col < 0 || grp_col >= ncols || val_col < 0 || val_col >= ncols { return false; }
+    if (rg_idx + 1) * ncols > tbl.chunks.len { return false; }
+    let gc = tbl.chunks[rg_idx * ncols + grp_col];
+    let vc = tbl.chunks[rg_idx * ncols + val_col];
+    let n = tbl.rg_rows[rg_idx];
+    if n < 0 || !col_str_chunk_bounds_ok(tbl, gc, n) || !col_chunk_bounds_ok(tbl, vc, n) { return false; }
+    var alp_v: f64[>..] = [];
+    if vc.codec == gfork_columns::Codec.Alp {
+        if !gfork_columns::alp_decode_chunk(tbl, vc, alp_v) || alp_v.len != n { return false; }
+    }
+    for r in 0..n {
+        if !gfork_columns::chunk_is_valid(tbl, gc, r) || !gfork_columns::chunk_is_valid(tbl, vc, r) { continue; }
+        let gk = gfork_columns::str_get(tbl, gc, r);
+        let fv: i64 = if vc.codec == gfork_columns::Codec.Dict { tbl.u32s[vc.off + r] }
+                      else if vc.codec == gfork_columns::Codec.Alp { alp_v[r] as! i64 }
+                      else if vc.col_type == gfork_columns::ColType.I64 { tbl.i64s[vc.off + r] }
+                      else if vc.col_type == gfork_columns::ColType.U32 { tbl.u32s[vc.off + r] }
+                      else { tbl.i32s[vc.off + r] };
+        str_group_apply_delta(st, gk, weight, fv * weight, lsn);
     }
     return true;
 }
@@ -785,7 +1079,7 @@ pure fn ct_view_bad_key(args: const u8[:]) -> const u8[:] {
             if eq <= 0 { return seg; }
             let k = ct_trim(seg[..eq]);
             if k != "table" && k != "op" && k != "field" && k != "group_by" &&
-               k != "filter" && k != "window_ms" && k != "time_field" {
+               k != "filter" && k != "window_ms" && k != "time_field" && k != "allowed_lateness_ms" {
                 return k;
             }
         }
@@ -1041,6 +1335,7 @@ fn emit_views() {
         let flt_s, has_flt = ct_note_arg(args, "filter");
         let win_s, has_win = ct_note_arg(args, "window_ms");
         let tfld, has_tfld = ct_note_arg(args, "time_field");
+        let lat_s, has_lat = ct_note_arg(args, "allowed_lateness_ms");
         if !has_tbl || !has_op || !ct_is_valid_ident(tbl) { continue; }
         let op = ct_parse_view_op(op_s);
         if op < 0 { continue; }
@@ -1061,12 +1356,19 @@ fn emit_views() {
                ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", flt.fld)[..]) { continue; }
         }
         var win_ms: i64 = 0;
-        if has_win || has_tfld {
-            if !has_win || !has_tfld || need_grp { continue; }
+        var lat_ms: i64 = 0;
+        if has_win || has_tfld || has_lat {
+            if !has_win || !has_tfld { continue; }
+            if need_grp && gkind != 1 { continue; }
             let wm, ok_w = ct_parse_i64_lit(win_s);
             if !ok_w || wm <= 0 || !ct_has_int_field(pool, fds[..], owner, tbl, tfld) ||
                ct_has_note_in_ns(pool, cold_notes[..], owner, str(tbl, ".", tfld)[..]) { continue; }
             win_ms = wm;
+            if has_lat {
+                let lm, ok_l = ct_parse_i64_lit(lat_s);
+                if !ok_l || lm < 0 { continue; }
+                lat_ms = lm;
+            }
         }
         seen.push(vname);
         v_names.push(vname);
@@ -1100,9 +1402,43 @@ fn emit_views() {
             format(out, "const ", vname, "_SHARED_VIEW_SAFE: bool = false;\n");
         }
 
-        if win_ms > 0 {
+        if win_ms > 0 && need_grp {
+            // Stage 53A (`CP-207b`): Windowed + grouped DBSP view (`window_ms + group_by` + `allowed_lateness_ms`!)
+            format(out, "root struct ", vname, "State { inner: gfork_views::WindowGroupState = gfork_views::WindowGroupState { win_ms: ", win_ms, ", allowed_lateness_ms: ", lat_ms, " } }\n");
+            if op == VIEW_OP_GROUP_COUNT {
+                format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, ts_ms: i64, key: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, 1, 1, lsn, d); }\n");
+                format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, ts_ms: i64, key: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, -1, -1, lsn, d); }\n");
+                format(out, "pure fn ", vname, "_get(st: const ", vname, "State&, bucket: i64, key: i64) -> i64 { let c, _ = gfork_views::window_group_get(st.inner, bucket, key); return c; }\n");
+            } else {
+                format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, ts_ms: i64, key: i64, val: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, 1, val, lsn, d); }\n");
+                format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, ts_ms: i64, key: i64, val: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, -1, -val, lsn, d); }\n");
+                if op == VIEW_OP_GROUP_AVG {
+                    format(out, "pure fn ", vname, "_get(st: const ", vname, "State&, bucket: i64, key: i64) -> i64 { let c, s = gfork_views::window_group_get(st.inner, bucket, key); return if c > 0 { s / c } else { 0 }; }\n");
+                } else {
+                    format(out, "pure fn ", vname, "_get(st: const ", vname, "State&, bucket: i64, key: i64) -> i64 { let _, s = gfork_views::window_group_get(st.inner, bucket, key); return s; }\n");
+                }
+                format(out, "pure fn ", vname, "_get_count(st: const ", vname, "State&, bucket: i64, key: i64) -> i64 { let c, _ = gfork_views::window_group_get(st.inner, bucket, key); return c; }\n");
+            }
+            format(out, "fn ", vname, "_advance_watermark(st: ", vname, "State&, wm_ms: i64) -> i64 { return gfork_views::window_group_advance_watermark(st.inner, wm_ms); }\n");
+            format(out, "fn ", vname, "_rebuild(st: ", vname, "State&, tbl: const ", tbl, "Table&) {\n");
+            format(out, "    gfork_views::window_group_init(st.inner, ", win_ms, ", ", lat_ms, ");\n");
+            out.append("    var _d: gfork_views::ViewDelta[>..] = [];\n");
+            out.append("    for r in 0..tbl.hot.len {\n");
+            if pk_fld.len > 0 {
+                format(out, "        if gfork_records::i64_idx_get(tbl.pk_idx, tbl.hot[r].", pk_fld, ") != (r as! i32) { continue; }\n");
+            }
+            if flt.valid {
+                format(out, "        if !(tbl.hot[r].", flt.fld, " ", flt.op, " ", flt.lit, ") { continue; }\n");
+            }
+            if op == VIEW_OP_GROUP_COUNT {
+                format(out, "        let _ = gfork_views::window_group_apply_delta(st.inner, tbl.hot[r].", tfld, ", tbl.hot[r].", grp, ", 1, 1, 0, _d);\n");
+            } else {
+                format(out, "        let _ = gfork_views::window_group_apply_delta(st.inner, tbl.hot[r].", tfld, ", tbl.hot[r].", grp, ", 1, tbl.hot[r].", fld, ", 0, _d);\n");
+            }
+            out.append("    }\n}\n");
+        } else if win_ms > 0 {
             // Tumbling time-window view (scalar `count`/`sum`/`avg` bucketed by `time_field / window_ms`).
-            format(out, "root struct ", vname, "State { inner: gfork_views::TumblingWindowState = gfork_views::TumblingWindowState { win_ms: ", win_ms, " } }\n");
+            format(out, "root struct ", vname, "State { inner: gfork_views::TumblingWindowState = gfork_views::TumblingWindowState { win_ms: ", win_ms, ", allowed_lateness_ms: ", lat_ms, " } }\n");
             if op == VIEW_OP_COUNT {
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, ts_ms: i64, lsn: u64 = 0) -> bool { return gfork_views::window_apply_delta(st.inner, ts_ms, 1, 1, lsn); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, ts_ms: i64, lsn: u64 = 0) -> bool { return gfork_views::window_apply_delta(st.inner, ts_ms, -1, -1, lsn); }\n");
@@ -1307,7 +1643,14 @@ fn emit_views() {
             if vflt.valid {
                 format(out, "        if t.hot[row].", vflt.fld, " ", vflt.op, " ", vflt.lit, " {\n");
             }
-            if vwin > 0 {
+            if vwin > 0 && vgk == 1 {
+                out.append("        var _wgd: gfork_views::ViewDelta[>..] = [];\n");
+                if vop == VIEW_OP_GROUP_COUNT {
+                    format(out, "        let _ = gfork_views::window_group_apply_delta(v_", vn, ".inner, t.hot[row].", vtf, ", t.hot[row].", vgrp, ", sign, sign, lsn, _wgd);\n");
+                } else {
+                    format(out, "        let _ = gfork_views::window_group_apply_delta(v_", vn, ".inner, t.hot[row].", vtf, ", t.hot[row].", vgrp, ", sign, sign * t.hot[row].", vfld, ", lsn, _wgd);\n");
+                }
+            } else if vwin > 0 {
                 if vop == VIEW_OP_COUNT {
                     format(out, "        let _ = gfork_views::window_apply_delta(v_", vn, ".inner, t.hot[row].", vtf, ", sign, sign, lsn);\n");
                 } else {
@@ -1400,7 +1743,10 @@ fn emit_views() {
                 if need_v {
                     format(out, "    let _ov_", j, ": i64 = t.hot[old_row].", vfld, ";\n");
                 }
-                if vwin > 0 {
+                if vwin > 0 && vgk == 1 {
+                    format(out, "    let _ot_", j, ": i64 = t.hot[old_row].", vtf, ";\n");
+                    format(out, "    let _og_", j, ": i64 = t.hot[old_row].", vgrp, ";\n");
+                } else if vwin > 0 {
                     format(out, "    let _ot_", j, ": i64 = t.hot[old_row].", vtf, ";\n");
                 } else if vgk == 1 {
                     format(out, "    let _og_", j, ": i64 = t.hot[old_row].", vgrp, ";\n");
@@ -1427,7 +1773,29 @@ fn emit_views() {
                 } else {
                     out.append("        let _of = true;\n        let _nf = true;\n");
                 }
-                if vwin > 0 {
+                if vwin > 0 && vgk == 1 {
+                    format(out, "        let _ot = _ot_", j, ";\n        let _nt = t.hot[nr].", vtf, ";\n");
+                    format(out, "        let _og = _og_", j, ";\n        let _ng = t.hot[nr].", vgrp, ";\n");
+                    out.append("        var _wgd: gfork_views::ViewDelta[>..] = [];\n");
+                    if vop == VIEW_OP_GROUP_COUNT {
+                        out.append("        if _of == _nf && (!_of || (_ot == _nt && _og == _ng)) {\n");
+                        format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { let _ = gfork_views::window_group_apply_delta(v_", vn, ".inner, _ot, _og, -1, -1, lsn, _wgd); }\n");
+                        format(out, "            if _nf { let _ = gfork_views::window_group_apply_delta(v_", vn, ".inner, _nt, _ng, 1, 1, lsn, _wgd); }\n");
+                        out.append("        }\n");
+                    } else {
+                        format(out, "        let _ov = _ov_", j, ";\n        let _nv = t.hot[nr].", vfld, ";\n");
+                        out.append("        if _of == _nf && (!_of || (_ot == _nt && _og == _ng && _ov == _nv)) {\n");
+                        format(out, "            if lsn > v_", vn, ".inner.lsn { v_", vn, ".inner.lsn = lsn; }\n");
+                        out.append("        } else if _of && _nf && _ot == _nt && _og == _ng {\n");
+                        format(out, "            let _ = gfork_views::window_group_apply_delta(v_", vn, ".inner, _nt, _ng, 0, _nv - _ov, lsn, _wgd);\n");
+                        out.append("        } else {\n");
+                        format(out, "            if _of { let _ = gfork_views::window_group_apply_delta(v_", vn, ".inner, _ot, _og, -1, -_ov, lsn, _wgd); }\n");
+                        format(out, "            if _nf { let _ = gfork_views::window_group_apply_delta(v_", vn, ".inner, _nt, _ng, 1, _nv, lsn, _wgd); }\n");
+                        out.append("        }\n");
+                    }
+                } else if vwin > 0 {
                     format(out, "        let _ot = _ot_", j, ";\n        let _nt = t.hot[nr].", vtf, ";\n");
                     if vop == VIEW_OP_COUNT {
                         out.append("        if _of == _nf && (!_of || _ot == _nt) {\n");
@@ -1616,14 +1984,22 @@ fn check_views() {
                 continue;
             }
         }
-        if has_win || has_tfld {
+        let lat_s, has_lat = ct_note_arg(args, "allowed_lateness_ms");
+        if has_win || has_tfld || has_lat {
             if !has_win || !has_tfld {
                 check_error(file, vn.line, str("gfork_views: #view `", vname, "` requires both `window_ms` and `time_field` together")[..]);
                 continue;
             }
-            if need_grp {
-                check_error(file, vn.line, str("gfork_views: #view `", vname, "` tumbling `window_ms` applies to scalar ops (count/sum/avg)")[..]);
+            if need_grp && ct_group_by_kind(pool, fds[..], owner, tbl, grp) != 1 {
+                check_error(file, vn.line, str("gfork_views: #view `", vname, "` windowed `group_by` requires an integer group field")[..]);
                 continue;
+            }
+            if has_lat {
+                let lm, ok_l = ct_parse_i64_lit(lat_s);
+                if !ok_l || lm < 0 {
+                    check_error(file, vn.line, str("gfork_views: #view `", vname, "` requires non-negative integer `allowed_lateness_ms`")[..]);
+                    continue;
+                }
             }
             let wm, ok_w = ct_parse_i64_lit(win_s);
             if !ok_w || wm <= 0 || !ct_has_int_field(pool, fds[..], owner, tbl, tfld) {

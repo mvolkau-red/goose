@@ -1155,13 +1155,15 @@ fn hpack_decode_field(t: HpackTable&, blk: const u8[:], pos: i64&, out_buf: u8[>
 
 // Compact single-pass HTTP/2 decoded request (replaces 5 per-worker header offset arrays).
 struct H2Req {
-    method_off:      i64     = 0, method_len:      i64 = 0,
-    path_off:        i64     = 0, path_len:        i64 = 0,
-    query_off:       i64     = 0, query_len:       i64 = 0,
-    auth_off:        i64     = 0, auth_len:        i64 = 0,
-    traceparent_off: i64     = 0, traceparent_len: i64 = 0,
-    accept_enc:      u8      = 0,
-    buf:             u8[>..] = [],
+    method_off:        i64     = 0, method_len:        i64 = 0,
+    path_off:          i64     = 0, path_len:          i64 = 0,
+    query_off:         i64     = 0, query_len:         i64 = 0,
+    auth_off:          i64     = 0, auth_len:          i64 = 0,
+    traceparent_off:   i64     = 0, traceparent_len:   i64 = 0,
+    x_gfork_lsn_off:   i64     = 0, x_gfork_lsn_len:   i64 = 0,
+    last_event_id_off: i64     = 0, last_event_id_len: i64 = 0,
+    accept_enc:        u8      = 0,
+    buf:               u8[>..] = [],
 }
 
 pure fn h2_req_method(r: const H2Req&) -> const u8[:] {
@@ -1179,6 +1181,12 @@ pure fn h2_req_auth(r: const H2Req&) -> const u8[:] {
 pure fn h2_req_traceparent(r: const H2Req&) -> const u8[:] {
     return r.buf[r.traceparent_off..r.traceparent_off + r.traceparent_len];
 }
+pure fn h2_req_gfork_lsn(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.x_gfork_lsn_off..r.x_gfork_lsn_off + r.x_gfork_lsn_len];
+}
+pure fn h2_req_last_event_id(r: const H2Req&) -> const u8[:] {
+    return r.buf[r.last_event_id_off..r.last_event_id_off + r.last_event_id_len];
+}
 
 const HPACK_MAX_HEADERS: i64 = 128;
 const HPACK_MAX_BUF:     i64 = 65536;
@@ -1194,6 +1202,8 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
     r.query_off = 0;  r.query_len = 0;
     r.auth_off = 0;   r.auth_len = 0;
     r.traceparent_off = 0; r.traceparent_len = 0;
+    r.x_gfork_lsn_off = 0; r.x_gfork_lsn_len = 0;
+    r.last_event_id_off = 0; r.last_event_id_len = 0;
     r.accept_enc = ENC_NONE;
     if blk.len > HPACK_MAX_BUF { return false; }
     var pos: i64 = 0;
@@ -1255,6 +1265,10 @@ fn hpack_decode_req(t: HpackTable&, blk: const u8[:], r: H2Req&) -> bool {
             saw_regular = true;
             if nl == 11 && nm == "traceparent" {
                 r.traceparent_off = vo; r.traceparent_len = vl;
+            } else if nl == 11 && nm == "x-gfork-lsn" {
+                r.x_gfork_lsn_off = vo; r.x_gfork_lsn_len = vl;
+            } else if nl == 13 && nm == "last-event-id" {
+                r.last_event_id_off = vo; r.last_event_id_len = vl;
             } else if nl == 13 && nm == "authorization" {
                 r.auth_off = vo; r.auth_len = vl;
             } else if nl == 15 && nm == "accept-encoding" {
