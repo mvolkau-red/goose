@@ -943,12 +943,17 @@ pure fn cross2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
     return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
 
-// Temporal CW cyclic alignment: chooses the CW rotation minimizing L2 corner distance to previous frame
-// so oblique perspective trapezoids NEVER suffer a 90-degree corner permutation!
+// Temporal CW cyclic alignment: chooses the upright CW rotation (`top < bot` & `left < right`) minimizing L2 corner
+// distance to previous frame so moving bots & oblique billboards NEVER flip 90/180 deg sideways!
 fn align_quad_temporal(qx: f64[4]&, qy: f64[4]&, last_qx: const f64[4]&, last_qy: const f64[4]&) {
     var best_r: i64 = 0;
     var best_d2: f64 = 1.0e30;
     for r in 0..4 {
+        let top_y = 0.5 * (qy[r] + qy[(r + 1) & 3]);
+        let bot_y = 0.5 * (qy[(r + 2) & 3] + qy[(r + 3) & 3]);
+        let lft_x = 0.5 * (qx[r] + qx[(r + 3) & 3]);
+        let rgt_x = 0.5 * (qx[(r + 1) & 3] + qx[(r + 2) & 3]);
+        if top_y >= bot_y || lft_x >= rgt_x { continue; }
         var d2: f64 = 0.0;
         for k in 0..4 {
             let s = (k + r) & 3;
@@ -1999,7 +2004,7 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                 let s_lo: f64 = if bl.cls == 1 { 0.94 } else { 0.88 };
                 let s_hi: f64 = if bl.cls == 1 { 1.06 } else { 1.12 };
                 let area_dropped = bl.cls == 1 && st.slots[si].peak_area > 20 && bl.area < st.slots[si].peak_area * st.cfg.crater_lock;
-                let area_growing = st.slots[si].area > 0 && bl.area * 100 > st.slots[si].area * 112;
+                let area_growing = st.slots[si].area > 0 && bl.area >= 12 && bl.area * 100 > st.slots[si].area * 112;
 
                 var pred_qx: f64[4] = [0.0; 4]; var pred_qy: f64[4] = [0.0; 4];
                 if area_dropped {
@@ -2066,13 +2071,24 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                             }
                             if s_den > 16.0 { sc = clamp(s_num / s_den, s_lo, s_hi); }
                         }
-                        for k in 0..4 {
-                            pred_qx[k] = clamp(prev_cx + tx + (st.slots[si].last_qx[k] - prev_cx) * sc, 0.0, (w - 1) * 1.0);
-                            pred_qy[k] = clamp(prev_cy + ty + (st.slots[si].last_qy[k] - prev_cy) * sc, 0.0, (h - 1) * 1.0);
+                        var sx_p = sc; var sy_p = sc;
+                        if bl.cls == 2 {
+                            // Rotating bots foreshorten anisotropically in X (yaw turn) vs Y (distance)!
+                            let pw_b = max(4.0, 0.5 * ((st.slots[si].last_qx[1] - st.slots[si].last_qx[0]) + (st.slots[si].last_qx[2] - st.slots[si].last_qx[3])));
+                            let ph_b = max(4.0, 0.5 * ((st.slots[si].last_qy[3] - st.slots[si].last_qy[0]) + (st.slots[si].last_qy[2] - st.slots[si].last_qy[1])));
+                            let cw_b = max(4.0, 0.5 * ((bl.qx[1] - bl.qx[0]) + (bl.qx[2] - bl.qx[3])));
+                            let ch_b = max(4.0, 0.5 * ((bl.qy[3] - bl.qy[0]) + (bl.qy[2] - bl.qy[1])));
+                            sx_p = clamp(cw_b / pw_b, 0.84, 1.18);
+                            sy_p = clamp(ch_b / ph_b, 0.86, 1.16);
                         }
-                        // Direct 1-px Edge-Normal Sub-Pixel Bezel Refinement on steady static billboards!
+                        for k in 0..4 {
+                            pred_qx[k] = clamp(prev_cx + tx + (st.slots[si].last_qx[k] - prev_cx) * sx_p, 0.0, (w - 1) * 1.0);
+                            pred_qy[k] = clamp(prev_cy + ty + (st.slots[si].last_qy[k] - prev_cy) * sy_p, 0.0, (h - 1) * 1.0);
+                        }
+                        // Direct 1-px Edge-Normal Sub-Pixel Bezel Refinement on steady static billboards (`prv_sp >= 34 px`)!
+                        let en_min_sp: f64 = 34.0;
                         var used_en = false;
-                        if bl.cls == 1 && !area_growing && prv_sp >= 26.0 {
+                        if bl.cls == 1 && !area_growing && prv_sp >= en_min_sp {
                             var rqx: f64[4] = [0.0; 4]; var rqy: f64[4] = [0.0; 4];
                             let lam_s = clamp(st.cfg.stat_beta * 600.0, 40.0, 600.0);
                             if refine_quad_edge_normal(raw_fb, w, h, bl.cls, pred_qx, pred_qy, lam_s, rqx, rqy) {
@@ -2082,7 +2098,7 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                         }
                         if !used_en {
                             let alpha_nr: f64 = if bl.cls == 1 { if area_growing { 0.68 } else { 0.20 } } else { 0.62 };
-                            let max_nr: f64   = if bl.cls == 1 { if area_growing { 14.0 } else { 0.70 } } else { 3.20 };
+                            let max_nr: f64   = if bl.cls == 1 { if area_growing { if prv_sp < en_min_sp { prv_sp * 0.12 } else { 14.0 } } else { 0.70 } } else { 3.20 };
                             for k in 0..4 {
                                 let dx_e = bl.qx[k] - pred_qx[k]; let dy_e = bl.qy[k] - pred_qy[k];
                                 let err = sqrt(dx_e * dx_e + dy_e * dy_e);
@@ -2332,7 +2348,7 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                         matte_out[pidx] = 3;
                         tel.occluded_fg_px += 1;
                     }
-                } else {
+                } else if !(want_cls == 2 && prev_m == 2 && st.slot_map[pidx] != 0) {
                     out_fb[pidx] = st.roi_out_px[src_row + lx];
                     matte_out[pidx] = mv;
                     st.slot_map[pidx] = slot_tag;
