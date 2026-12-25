@@ -1196,6 +1196,10 @@ pure fn proxy_gate_eval(sim_vals: const f64[:], live_vals: const f64[:],
 // ============================================================================
 
 // Single 64-byte POD hardware capability profile (fits 1 cache line, 0 heap allocs!).
+const METAL_FLAG_LOADED: u8 = 1;
+const METAL_FLAG_L1D:    u8 = 2;
+const METAL_FLAG_PEXT:   u8 = 4;
+
 struct MetalCaps {
     vcpus:       u32 = 2,
     l1i_kb:      u32 = 32,
@@ -1208,7 +1212,7 @@ struct MetalCaps {
     is_intel:    u8  = 0,
     has_avx2:    u8  = 1,
     has_thp:     u8  = 0,
-    _res0:       u8  = 0,
+    flags:       u8  = 0,      // METAL_FLAG_* presence mask (0 = defaults, file absent)
     _pad1:       u32 = 0,
     _pad2:       u64 = 0,
     _pad3:       u64 = 0,
@@ -1217,7 +1221,7 @@ struct MetalCaps {
 
 #assert sizeof<MetalCaps> == 64, "MetalCaps must fit exactly 1 64-byte cache line";
 
-pure fn parse_metal_f64(buf: const u8[:], key: const u8[:]) -> f64, bool {
+fn parse_metal_f64(buf: const u8[:], key: const u8[:]) -> f64, bool {
     let p = find_bytes(buf, key);
     if p < 0 { return 0.0, false; }
     var i = p + key.len;
@@ -1227,7 +1231,7 @@ pure fn parse_metal_f64(buf: const u8[:], key: const u8[:]) -> f64, bool {
         i += 1;
     }
     if i <= s { return 0.0, false; }
-    return parse_float(buf[s..i]);
+    return parse_flt(buf[s..i]);
 }
 
 // Loads canonical `.gfork/local/metal_profile.json` once into a 64B POD `MetalCaps` (safe defaults if absent).
@@ -1235,11 +1239,15 @@ fn metal_caps(profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> 
     var mc = MetalCaps {};
     var buf: u8[>..] = [];
     if !read_file(profile_path, buf) { return mc; }
+    mc.flags |= METAL_FLAG_LOADED;
     let vc, ok_vc = parse_metal_f64(buf[..], "\"vcpus\":");
     if ok_vc && is_finite(vc) && vc >= 1.0 && vc <= 1024.0 { mc.vcpus = vc as! u32; }
     var l1d, ok_l1d = parse_metal_f64(buf[..], "\"l1_kib\":");
     if !ok_l1d { l1d, ok_l1d = parse_metal_f64(buf[..], "\"l1d_kb\":"); }
-    if ok_l1d && is_finite(l1d) && l1d >= 8.0 && l1d <= 4096.0 { mc.l1d_kb = l1d as! u32; }
+    if ok_l1d && is_finite(l1d) && l1d >= 8.0 && l1d <= 4096.0 {
+        mc.l1d_kb = l1d as! u32;
+        mc.flags |= METAL_FLAG_L1D;
+    }
     var l2, ok_l2 = parse_metal_f64(buf[..], "\"l2_kib\":");
     if !ok_l2 { l2, ok_l2 = parse_metal_f64(buf[..], "\"l2_kb\":"); }
     if ok_l2 && is_finite(l2) && l2 >= 64.0 && l2 <= 65536.0 { mc.l2_kb = l2 as! u32; }
@@ -1247,7 +1255,10 @@ fn metal_caps(profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> 
     if !ok_l3 { l3, ok_l3 = parse_metal_f64(buf[..], "\"l3_kb\":"); }
     if ok_l3 && is_finite(l3) && l3 >= 512.0 && l3 <= 4194304.0 { mc.l3_kb = l3 as! u32; }
     let px, ok_px = parse_metal_f64(buf[..], "\"pext_cyc\":");
-    if ok_px && is_finite(px) && px > 0.0 && px <= 10000.0 { mc.pext_cyc = px as! f32; }
+    if ok_px && is_finite(px) && px > 0.0 && px <= 10000.0 {
+        mc.pext_cyc = px as! f32;
+        mc.flags |= METAL_FLAG_PEXT;
+    }
     let pf, ok_pf = parse_metal_f64(buf[..], "\"par_fork_us\":");
     if ok_pf && is_finite(pf) && pf > 0.0 && pf <= 100000.0 { mc.par_fork_us = pf as! f32; }
     let bw, ok_bw = parse_metal_f64(buf[..], "\"allcore_dram_gbps\":");

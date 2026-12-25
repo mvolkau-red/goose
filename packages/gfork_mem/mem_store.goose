@@ -1053,11 +1053,7 @@ root struct ClaimLedger {
     regressions:    i64              = 0,
 }
 
-fn claim_ledger_fnv1a64(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in s { h = (h ^ b) * 1099511628211; }
-    return h;
-}
+pure inline fn claim_ledger_fnv1a64(s: const u8[:]) -> u64 { return fnv1a_64(s); }
 
 fn claim_ledger_apply_delta(lg: ClaimLedger&, fn_name: const u8[:], abort_mask: i64,
                             kept_check_cnt: i64, would_hold: i64, distinct_mask: i64,

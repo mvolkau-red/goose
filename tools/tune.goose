@@ -62,15 +62,14 @@ struct HostMetalPolicy {
     opcache_worker_max: i64 = 16384, // `S4a` hard worker budget (<= 16 KiB; warns past 32 KiB L1i cliff)
 }
 
-fn load_host_metal_policy() -> HostMetalPolicy {
+fn load_host_metal_policy(profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> HostMetalPolicy {
+    let mc = prof::metal_caps(profile_path);
     var pol = HostMetalPolicy {};
-    var mbuf: u8[>..] = [];
-    if !read_file(".gfork/local/metal_profile.json", mbuf) { return pol; }
-    let l1k, ok_l1 = parse_json_i64(mbuf[..], "\"l1_kib\":");
-    if ok_l1 && l1k >= 16 && l1k <= 256 { pol.l1_bytes = l1k * 1024; }
-    pol.allow_jcc_align = find_bytes(mbuf[..], "\"cpu_vendor\":\"GenuineIntel\"") >= 0;
-    let pc, ok_pc = parse_json_f64(mbuf[..], "\"pext_cyc\":");
-    pol.allow_pext = ok_pc && pc > 0.0 && pc <= 10.0;
+    if (mc.flags & prof::METAL_FLAG_L1D) != 0 && mc.l1d_kb >= 16 && mc.l1d_kb <= 256 {
+        pol.l1_bytes = (mc.l1d_kb as i64) * 1024;
+    }
+    pol.allow_jcc_align = (mc.flags & prof::METAL_FLAG_LOADED) != 0 && mc.is_intel != 0;
+    pol.allow_pext = (mc.flags & prof::METAL_FLAG_PEXT) != 0 && mc.pext_cyc > 0.0 && mc.pext_cyc <= 10.0;
     return pol;
 }
 

@@ -9,7 +9,7 @@
 //   8. Cross-shard Durable-Intent 2PC: normal commit, lock-conflict abort, crash-recovery commit & abort
 //   9. Total-Cluster-Annihilation PITR DR: positive restore (0 lost acked writes) + fail-closed tamper rejection
 //  10. Pipelined `#bits` binary wire + RESP3 + `gfork_ckpt` crash-safe spill/checkpoint recovery
-import std, os, fs, sim, time, crc32, prof, ilp, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, gfork_wire, gfork_ckpt, spec, specs.gfork_2pc_spec;
+import std, os, fs, sim, time, crc32, prof, ilp, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, gfork_wire, spec, specs.gfork_2pc_spec;
 #import checks;
 #check #run checks::verify_shadow_externs();
 
@@ -484,27 +484,27 @@ fn test_10_wire_resp3_and_ckpt() {
     let cdir = ".work/test_34b_ckpt";
     let cfile = str(cdir, "/bfs_test.gforkkv");
     if file_exists(cfile[..]) { let _ = delete_file(cfile[..]); }
-    req(gfork_ckpt::ckpt_put_at(cdir, "bfs_test", "spill/0", "chunk_zero_payload"), "ckpt_put_at failed");
+    req(gfork_kv::kv_ckpt_put_at(cdir, "bfs_test", "spill/0", "chunk_zero_payload"), "ckpt_put_at failed");
     var cgot: u8[>..] = [];
-    let cf, cok = gfork_ckpt::ckpt_get_at(cdir, "bfs_test", "spill/0", cgot);
+    let cf, cok = gfork_kv::kv_ckpt_get_at(cdir, "bfs_test", "spill/0", cgot);
     req(cok && cf && cgot[..] == "chunk_zero_payload", "ckpt recovered payload mismatch");
     // Multi-chunk >4 KiB (10 KiB) spill + crash-atomic versioned overwrite (12 KiB) + corrupt fail-closed test!
     var big_pay: u8[>..] = [];
     for i in 0..10240 { big_pay.push(((i * 31 + 7) & 255) as! u8); }
-    req(gfork_ckpt::ckpt_put_at(cdir, "bfs_test", "spill/big", big_pay[..]), "chunked 10KiB ckpt_put_at failed");
+    req(gfork_kv::kv_ckpt_put_at(cdir, "bfs_test", "spill/big", big_pay[..]), "chunked 10KiB ckpt_put_at failed");
     var big_got: u8[>..] = [];
-    let bf, bok = gfork_ckpt::ckpt_get_at(cdir, "bfs_test", "spill/big", big_got);
+    let bf, bok = gfork_kv::kv_ckpt_get_at(cdir, "bfs_test", "spill/big", big_got);
     req(bok && bf && big_got[..] == big_pay[..], "chunked 10KiB ckpt recovery mismatch");
     var big_pay2: u8[>..] = [];
     for i in 0..12288 { big_pay2.push(((i * 17 + 3) & 255) as! u8); }
-    req(gfork_ckpt::ckpt_put_at(cdir, "bfs_test", "spill/big", big_pay2[..]), "versioned 12KiB overwrite failed");
-    let bf2, bok2 = gfork_ckpt::ckpt_get_at(cdir, "bfs_test", "spill/big", big_got);
+    req(gfork_kv::kv_ckpt_put_at(cdir, "bfs_test", "spill/big", big_pay2[..]), "versioned 12KiB overwrite failed");
+    let bf2, bok2 = gfork_kv::kv_ckpt_get_at(cdir, "bfs_test", "spill/big", big_got);
     req(bok2 && bf2 && big_got[..] == big_pay2[..], "versioned 12KiB overwrite mismatch");
     // Corrupt image must fail closed (never silently wipe on put or return ok on get)!
     let bad_cfile = str(cdir, "/corrupt_test.gforkkv");
     req(write_file(bad_cfile[..], "not-a-valid-gfork-superblock"), "write corrupt test file");
-    req(!gfork_ckpt::ckpt_put_at(cdir, "corrupt_test", "k", "v"), "ckpt_put_at wiped corrupt image!");
-    let _, bad_gok = gfork_ckpt::ckpt_get_at(cdir, "corrupt_test", "k", big_got);
+    req(!gfork_kv::kv_ckpt_put_at(cdir, "corrupt_test", "k", "v"), "ckpt_put_at wiped corrupt image!");
+    let _, bad_gok = gfork_kv::kv_ckpt_get_at(cdir, "corrupt_test", "k", big_got);
     req(!bad_gok, "ckpt_get_at accepted corrupt image!");
     print("[10/10] Pipelined #bits Wire + RESP3 (Cold/ERR) + Versioned 12KiB gfork_ckpt: PASS\n");
 }

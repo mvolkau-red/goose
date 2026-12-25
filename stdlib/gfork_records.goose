@@ -1382,11 +1382,7 @@ pure fn wal_decode_pk_key(key: const u8[:]) -> i64, bool {
 // Deterministic `#record` -> `TABLE_ID` (`1..59`, shared across `41B` auto-WAL & `42B` `#query(tables = ...)`!).
 // Reserves `60` for `GforkKV`, `61` for `STREAM`, `62` for `TX`, `63` for `CURSOR`.
 pure fn ct_record_table_id_base(name: const u8[:]) -> u8 {
-    var h: u64 = 14695981039346656037;
-    for b in name {
-        h = (h ^ b) * 1099511628211;
-    }
-    return ((h % 59) + 1) as! u8;
+    return ((fnv1a_64(name) % 59) + 1) as! u8;
 }
 
 // Advances `GforkCore` superblock `schema_ver` atomically (`version_fence`, rejects downgrades,

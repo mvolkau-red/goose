@@ -14,7 +14,7 @@
 //     and `_idem/<key>` atomic idempotency-key helpers
 //   - Cross-shard Durable-Intent 2PC (`gfork_2pc`) with monotone Lamport `commit_ts`
 //   - Total-Cluster-Annihilation PITR DR with authenticated WAL chain + witnessed MMR root
-import std, os, sim, binary, blake3, bits, law, vsimd, storage_sim, gfork_core, merkle_log, gfork_2pc, ilp, json;
+import std, os, fs, sim, binary, blake3, bits, law, vsimd, storage_sim, gfork_core, merkle_log, gfork_2pc, ilp, json;
 
 namespace gfork_kv;
 
@@ -4391,4 +4391,55 @@ fn blob_gc_epoch<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim:
         idx += 1;
     }
     return reclaimed;
+}
+
+// Stage 53A: Crash-safe single-call checkpoint / out-of-core spill helpers (superseding `stdlib/gfork_ckpt.goose`).
+// Uses `kv_open_direct` + `kv_put_large`/`kv_get_large` (atomic multi-chunk + fail-closed corrupt-image guard!).
+fn kv_ckpt_cfg() -> KvConfig {
+    return KvConfig {
+        n_shards:       1,
+        durability:     Durability.QuorumSync,
+        ordered:        false,
+        tamper_evident: false,
+        wal_zone_bytes: 262144,
+        disk_cap_bytes: 4194304,
+    };
+}
+
+fn kv_ckpt_put_at(dir: const u8[:], name: const u8[:], key: const u8[:], val: const u8[:]) -> bool {
+    if dir.len == 0 || name.len == 0 || key.len == 0 || key.len > 256 { return false; }
+    if !fs::make_dirs(dir) { return false; }
+    let path = str(dir, "/", name, ".gforkkv");
+    var s = sim::Sim {};
+    sim::init_seed(s, 1, 10000);
+    var dev = storage_sim::DirectIoRing {};
+    var kv = GforkKV {};
+    var core = gfork_core::GforkCore {};
+    let existed = file_exists(path[..]);
+    if !kv_open_direct(kv, core, dev, s, kv_ckpt_cfg(), dir, path[..], !existed) {
+        storage_sim::direct_close(dev);
+        return false;
+    }
+    let _, ok = kv_put_large(kv, core, dev, s, key, val);
+    storage_sim::direct_close(dev);
+    return ok;
+}
+
+fn kv_ckpt_get_at(dir: const u8[:], name: const u8[:], key: const u8[:], out: u8[>..]&) -> bool, bool {
+    out.clear();
+    if dir.len == 0 || name.len == 0 || key.len == 0 || key.len > 256 { return false, false; }
+    let path = str(dir, "/", name, ".gforkkv");
+    if !file_exists(path[..]) { return false, true; }
+    var s = sim::Sim {};
+    sim::init_seed(s, 1, 10000);
+    var dev = storage_sim::DirectIoRing {};
+    var kv = GforkKV {};
+    var core = gfork_core::GforkCore {};
+    if !kv_open_direct(kv, core, dev, s, kv_ckpt_cfg(), dir, path[..], false) {
+        storage_sim::direct_close(dev);
+        return false, false;
+    }
+    let found, ok = kv_get_large(kv, core, dev, s, key, out);
+    storage_sim::direct_close(dev);
+    return found, ok;
 }

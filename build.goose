@@ -1,6 +1,6 @@
 // Repo build graph (`goose do [sqlite|http_io|cli-tools|all|clean]`) using `#platform build;` + `build::CompileC`.
 #platform build(manifest = ".work/goose_c_pkgs.manifest");
-import proc, fs;
+import proc, fs, csr;
 
 let out_dir: const u8[:] = ".work/c_pkgs_obj";
 var step:          u8[>..] = [];
@@ -73,16 +73,20 @@ if step_name == "cli-tools" {
     }
 
     var use_checked = false;
+    var use_pgo = false;
     if cli_profile.len > 0 {
         if cli_profile[..] == "checked" {
             use_checked = true;
+        } else if cli_profile[..] == "pgo" {
+            use_pgo = true;
         } else if cli_profile[..] != "release" {
-            eprint("error: unknown --profile '${cli_profile}' for cli-tools (expected release|checked)");
+            eprint("error: unknown --profile '${cli_profile}' for cli-tools (expected release|checked|pgo)");
             return 1;
         }
     }
     let use_v3 = TARGET_ARCH == "x86_64";
     let mode_tag: const u8[:] = if use_checked { "checked" }
+                                else if use_pgo { "pgo-release-lto-thin" }
                                 else if use_v3 { "release-x86-64-v3-lto-thin" }
                                 else { "release-lto-thin" };
     let cli_manifest: const u8[:]      = ".work/goose_cli_tools.manifest";
@@ -95,7 +99,7 @@ if step_name == "cli-tools" {
         "tools/cli/gawk.goose",
         "tools/cli/gmem.goose",
     ];
-    let shared_deps: (const u8[:])[13] = [
+    let shared_deps: (const u8[:])[12] = [
         "stdlib/os.goose",
         "stdlib/cas.goose",
         "stdlib/regex.goose",
@@ -104,7 +108,6 @@ if step_name == "cli-tools" {
         "stdlib/crc32.goose",
         "stdlib/lz4.goose",
         "stdlib/fs.goose",
-        "stdlib/fs_par.goose",
         "stdlib/json.goose",
         "stdlib/search.goose",
         "stdlib/swar.goose",
@@ -123,27 +126,19 @@ if step_name == "cli-tools" {
     ];
 
     var cli_dag = build::Dag {};
-    var tgts:     i64[>..] = [];
-    var outs:     u8[>..]  = [];
-    var out_offs: i64[>..] = [];
-    var out_lens: i64[>..] = [];
+    var tgts: i64[>..] = [];
+    var outs = csr::CsrBytes {};
     for ti in 0..6 {
-        let oo = outs.len;
-        outs.append(bin_out_dir[..]);
-        outs.push('/');
-        outs.append(names[ti]);
-        outs.append(ext);
-        out_offs.push(oo);
-        out_lens.push(outs.len - oo);
-        let out_p = outs[oo..];
-        let sig = str("cli-tool:", names[ti], ":", mode_tag, ":", out_p);
+        let out_p = str(bin_out_dir[..], "/", names[ti], ext);
+        let _ = csr::csr_push(outs, out_p[..]);
+        let sig = str("cli-tool:", names[ti], ":", mode_tag, ":", out_p[..]);
         let tid = build::add_target(cli_dag, str("cli:", names[ti])[..], sig[..]);
         build::add_input(cli_dag, tid, srcs[ti]);
         for dep in shared_deps { build::add_input(cli_dag, tid, dep); }
         if names[ti] == "gmem" {
             for gdep in gmem_deps { build::add_input(cli_dag, tid, gdep); }
         }
-        build::add_output(cli_dag, tid, out_p);
+        build::add_output(cli_dag, tid, out_p[..]);
         tgts.push(tid);
     }
     var order: i64[>..] = [];
@@ -164,19 +159,95 @@ if step_name == "cli-tools" {
         var ti: i64 = 0;
         for k in 0..tgts.len { if tgts[k] == t { ti = k; break; } }
         let gb_s:  const u8[:] = goose_bin[..];
-        let out_s: const u8[:] = outs[out_offs[ti]..out_offs[ti] + out_lens[ti]];
+        let out_s: const u8[:] = csr::csr_get(outs, ti);
         print("building ${names[ti]} -> ${out_s} (${mode_tag})...");
-        let r = if use_checked {
-            proc::run([gb_s, "build", "--profile", "checked", srcs[ti], "-o", out_s])
+        var build_rc: i32 = 0;
+        if use_checked {
+            let r = proc::run([gb_s, "build", "--profile", "checked", srcs[ti], "-o", out_s]);
+            if r.code != 0 { eprint("FAILED ${names[ti]} (exit ${r.code}):\n${r.err}"); build_rc = 1; }
+        } else if use_pgo {
+            // Stage 53A (`CP-199 H4`): 2-pass PGO + ThinLTO build recipe (Clang `.profraw` -> `llvm-profdata merge`, GCC `.gcda`)!
+            let pgo_dir = str(".work/pgo_", names[ti]);
+            let pgo_gen_bin = str(pgo_dir[..], "/inst", ext);
+            let pgo_gen_arg = str("--pgo-gen=", pgo_dir[..]);
+            let pgo_dir_s: const u8[:] = pgo_dir[..];
+            let pgo_bin_s: const u8[:] = pgo_gen_bin[..];
+            let pgo_gen_s: const u8[:] = pgo_gen_arg[..];
+            let _ = fs::make_dirs(pgo_dir_s);
+            // Clear stale profile artifacts before re-training.
+            var old_files: u8[>..] = [];
+            if fs::walk_dir(pgo_dir_s, old_files) {
+                each_split(old_files[..], '\n') { f =>
+                    if ends_with(f, ".profraw") || ends_with(f, ".profdata") || ends_with(f, ".gcda") {
+                        let _ = delete_file(f);
+                    }
+                }
+            }
+            let r_gen = if use_v3 {
+                proc::run([gb_s, "build", "--release", "--cpu=x86-64-v3", pgo_gen_s, srcs[ti], "-o", pgo_bin_s])
+            } else {
+                proc::run([gb_s, "build", "--release", pgo_gen_s, srcs[ti], "-o", pgo_bin_s])
+            };
+            if r_gen.code != 0 {
+                eprint("FAILED ${names[ti]} pgo-gen (exit ${r_gen.code}):\n${r_gen.err}");
+                build_rc = 1;
+            } else {
+                // Train instrumented binary on lightweight repo workload before compiling final PGO binary!
+                let r_tr = if names[ti] == "ggrep" { proc::run([pgo_bin_s, "-c", "fn ", "stdlib/std.goose"]) }
+                           else if names[ti] == "gfd" { proc::run([pgo_bin_s, "std", "stdlib"]) }
+                           else if names[ti] == "gdu" { proc::run([pgo_bin_s, "--max-depth=1", "stdlib"]) }
+                           else if names[ti] == "gmem" { proc::run([pgo_bin_s, "sdlc", "status", "--dir", "."]) }
+                           else { proc::run([pgo_bin_s, "--help"]) };
+                let _ = delete_file(pgo_bin_s);
+                if r_tr.code != 0 {
+                    eprint("FAILED ${names[ti]} pgo-train (exit ${r_tr.code}):\n${r_tr.err}");
+                    build_rc = 1;
+                } else {
+                    // Clang writes `.profraw` and requires `llvm-profdata merge` into `.profdata`; GCC reads `.gcda` dir directly.
+                    var pgo_use_arg = str("--pgo-use=", pgo_dir_s);
+                    var gen_files: u8[>..] = [];
+                    var merge_argv: (const u8[:])[>..] = [];
+                    let merged_path = str(pgo_dir_s, "/merged.profdata");
+                    let merged_s: const u8[:] = merged_path[..];
+                    var profraw_n: i64 = 0;
+                    if fs::walk_dir(pgo_dir_s, gen_files) {
+                        merge_argv.push("llvm-profdata");
+                        merge_argv.push("merge");
+                        merge_argv.push("-output");
+                        merge_argv.push(merged_s);
+                        each_split(gen_files[..], '\n') { f =>
+                            if ends_with(f, ".profraw") { merge_argv.push(f); profraw_n += 1; }
+                        }
+                    }
+                    if profraw_n > 0 {
+                        let r_m = proc::run(merge_argv[..]);
+                        if r_m.code != 0 {
+                            eprint("FAILED ${names[ti]} llvm-profdata merge (exit ${r_m.code}):\n${r_m.err}");
+                            build_rc = 1;
+                        } else {
+                            pgo_use_arg.clear();
+                            format(pgo_use_arg, "--pgo-use=", merged_s);
+                        }
+                    }
+                    if build_rc == 0 {
+                        let pgo_use_s: const u8[:] = pgo_use_arg[..];
+                        let r_use = if use_v3 {
+                            proc::run([gb_s, "build", "--release", "--cpu=x86-64-v3", "--lto=thin", pgo_use_s, srcs[ti], "-o", out_s])
+                        } else {
+                            proc::run([gb_s, "build", "--release", "--lto=thin", pgo_use_s, srcs[ti], "-o", out_s])
+                        };
+                        if r_use.code != 0 { eprint("FAILED ${names[ti]} pgo-use (exit ${r_use.code}):\n${r_use.err}"); build_rc = 1; }
+                    }
+                }
+            }
         } else if use_v3 {
-            proc::run([gb_s, "build", "--release", "--cpu=x86-64-v3", "--lto=thin", srcs[ti], "-o", out_s])
+            let r = proc::run([gb_s, "build", "--release", "--cpu=x86-64-v3", "--lto=thin", srcs[ti], "-o", out_s]);
+            if r.code != 0 { eprint("FAILED ${names[ti]} (exit ${r.code}):\n${r.err}"); build_rc = 1; }
         } else {
-            proc::run([gb_s, "build", "--release", "--lto=thin", srcs[ti], "-o", out_s])
-        };
-        if r.code != 0 {
-            eprint("FAILED ${names[ti]} (exit ${r.code}):\n${r.err}");
-            return 1;
+            let r = proc::run([gb_s, "build", "--release", "--lto=thin", srcs[ti], "-o", out_s]);
+            if r.code != 0 { eprint("FAILED ${names[ti]} (exit ${r.code}):\n${r.err}"); build_rc = 1; }
         }
+        if build_rc != 0 { return 1; }
         build::finish_target(cli_dag, t);
         built += 1;
     }

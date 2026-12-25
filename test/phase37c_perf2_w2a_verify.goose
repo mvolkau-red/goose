@@ -8,7 +8,7 @@
 //  6. Zero-`pext` `bitunpack_u32` (bw=0..32) + 0-alloc `decode_rle_hybrid` (full groups + stack tail8 + fail-closed)
 //  7. 1-copy Arrow IPC round-trip (all types, uncompressed & ZSTD, nulls + NaNs + ZoneMap parity)
 //  8. Multi-MiB `direct_read_batch` auto-split + `parquet_par::decode_u32_col_chunks` deterministic parity
-import std, test, binary, fs, blake3, lz4, brotli, zstd, gzip, gfork_columns, arrow_ipc, parquet, parquet_par, storage_sim;
+import std, test, binary, fs, blake3, lz4, brotli, zstd, gzip, gfork_columns, arrow_ipc, parquet, storage_sim;
 
 fn make_b3_input(n: i64) -> u8[>..] {
     var v: u8[>..] = [];
@@ -525,7 +525,7 @@ fn test_8_parquet_parallel_and_batch_autosplit(s: test::Suite&) {
     // Parallel decode all 8 RGs (including ragged final 1000-row RG!) and check bit-exact parity!
     var par_vals: u32[>..] = [];
     par_vals.resize(expected.len, 0);
-    if !parquet_par::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
+    if !parquet::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
                                            chunk_offs[..], chunk_lens[..],
                                            out_row_offs[..], par_vals[..]) {
         ok = false;
@@ -535,14 +535,14 @@ fn test_8_parquet_parallel_and_batch_autosplit(s: test::Suite&) {
     // Fail-closed checks: short output slice, overlapping out_row_offs, and corrupt chunk worker error!
     var short_out: u32[>..] = [];
     short_out.resize(10, 0);
-    if parquet_par::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
+    if parquet::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
                                           chunk_offs[..], chunk_lens[..],
                                           out_row_offs[..], short_out[..]) {
         ok = false;
     }
     var overlap_offs = copy(out_row_offs);
     overlap_offs[1] = 0;
-    if parquet_par::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
+    if parquet::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
                                           chunk_offs[..], chunk_lens[..],
                                           overlap_offs[..], par_vals[..]) {
         ok = false;
@@ -552,7 +552,7 @@ fn test_8_parquet_parallel_and_batch_autosplit(s: test::Suite&) {
         let idx = chunk_offs[3] + b;
         if idx < corrupt_chunks.len { corrupt_chunks[idx] ^= 0xFF; }
     }
-    if parquet_par::decode_u32_col_chunks(corrupt_chunks[..], meta, val_ci, kept_rgs[..],
+    if parquet::decode_u32_col_chunks(corrupt_chunks[..], meta, val_ci, kept_rgs[..],
                                           chunk_offs[..], chunk_lens[..],
                                           out_row_offs[..], par_vals[..]) {
         ok = false;

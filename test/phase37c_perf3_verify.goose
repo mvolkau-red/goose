@@ -11,7 +11,7 @@
 //      & GPU `dict_mask_filter_gpu` / `quant_scan_i8x4_gpu` differential parity
 //   6. `GforkKV`: 3-stage AMAC `kv_mget_indices`, zero-copy `kv_scan_range_filter_agg`, &
 //      split-32-bit `kv_export_hash_snap32` -> `hash_probe_bulk_gpu` -> `kv_verify_gpu_mget` parity
-import std, os, fs, proc, math, sim, test, regex, vsimd, gpu, gpu_hybrid, gfork_records, gfork_columns, parquet, parquet_par, storage_sim, gfork_core, gfork_kv;
+import std, os, fs, proc, math, sim, test, regex, vsimd, gpu, gpu_hybrid, gfork_records, gfork_columns, parquet, storage_sim, gfork_core, gfork_kv;
 
 fn detect_goose_exe(out: u8[>..]&) {
     out.clear();
@@ -515,7 +515,7 @@ fn test_gfork_columns_and_parquet_perf3(r: test::Suite&) {
         cl.push(blen);
     }
     var got_gb_s: u64[>..] = []; var got_gb_c: i64[>..] = [];
-    let ok_pq = parquet_par::filter_groupby_u32_chunks(pq_bytes[..], pmeta, 0, kept[..], co[..], cl[..],
+    let ok_pq = parquet::filter_groupby_u32_chunks(pq_bytes[..], pmeta, 0, kept[..], co[..], cl[..],
                                                        5000, 8, got_gb_s, got_gb_c);
     var pq_ok = ok_pq && got_gb_s.len == 8 && got_gb_c.len == 8;
     for g in 0..8 {
@@ -767,8 +767,8 @@ fn test_perf3_audit_edge_cases(r: test::Suite&) {
     let empty_meta = parquet::ParquetFileMeta {};
     var empty_u8: u8[>..] = [];
     var empty_i64: i64[>..] = [];
-    let pq_bad_ng = !parquet_par::filter_groupby_u32_chunks(empty_u8[..], empty_meta, 0, empty_i64[..], empty_i64[..], empty_i64[..], 0, 0, psums, pcnts);
-    let pq_empty_ok = parquet_par::filter_groupby_u32_chunks(empty_u8[..], empty_meta, 0, empty_i64[..], empty_i64[..], empty_i64[..], 0, 8, psums, pcnts) &&
+    let pq_bad_ng = !parquet::filter_groupby_u32_chunks(empty_u8[..], empty_meta, 0, empty_i64[..], empty_i64[..], empty_i64[..], 0, 0, psums, pcnts);
+    let pq_empty_ok = parquet::filter_groupby_u32_chunks(empty_u8[..], empty_meta, 0, empty_i64[..], empty_i64[..], empty_i64[..], 0, 8, psums, pcnts) &&
                       psums.len == 8 && pcnts.len == 8;
     var mtbl = gfork_columns::Table {};
     var dsums: f64[>..] = []; var dcnts: i64[>..] = [];

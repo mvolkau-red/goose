@@ -10,7 +10,7 @@
 //      VOPR with active packet drops, `durable_prepare`/`vsr_recover` crash-recovery, and strict 100%-quorum fences.
 //   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --contracts-report`).
 
-import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm;
+import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util;
 
 // ---- Strict Input Validation & Pure-Goose POSIX ustar / PAX / GNU-Longname Tar Reader ----
 
@@ -59,127 +59,25 @@ pure fn valid_rel_path(p: const u8[:]) -> bool {
     return true;
 }
 
-pure fn parse_tar_octal(buf: const u8[:]) -> i64, bool {
-    var i: i64 = 0;
-    while i < buf.len && (buf[i] == ' ' || buf[i] == 0) { i += 1; }
-    if i >= buf.len { return 0, true; }
-    var acc: i64 = 0;
-    while i < buf.len && buf[i] != 0 && buf[i] != ' ' {
-        let b = buf[i];
-        if b < '0' || b > '7' { return 0, false; }
-        if acc > 1152921504606846975 { return 0, false; }
-        acc = (acc << 3) + (b - '0');
-        i += 1;
-    }
-    return acc, true;
-}
-
-pure fn tar_cstr_end(buf: const u8[:]) -> i64 {
-    for i in 0..buf.len {
-        if buf[i] == 0 { return i; }
-    }
-    return buf.len;
-}
-
-pure fn tar_header_checksum_ok(hdr: const u8[:]) -> bool {
-    if hdr.len < 512 { return false; }
-    let expect, ok = parse_tar_octal(hdr[148..156]);
-    if !ok { return false; }
-    var u_sum: i64 = 0;
-    var s_sum: i64 = 0;
-    for i in 0..512 {
-        let b: i64 = if i >= 148 && i < 156 { 32 } else { hdr[i] };
-        u_sum += b;
-        s_sum += if b >= 128 { b - 256 } else { b };
-    }
-    return u_sum == expect || s_sum == expect;
-}
-
-// Parses PAX `'x'` extended header records (`<len> <key>=<val>\n`) for `path=` and `size=`.
-fn parse_pax_records(data: const u8[:], pax_path: u8[>..]&, pax_size: i64&) -> bool {
-    var i: i64 = 0;
-    while i < data.len {
-        let sp = find_byte(data[i..], ' ');
-        if sp <= 0 { return false; }
-        let rlen, ok_l = parse_int(data[i..i + sp]);
-        if !ok_l || rlen <= sp + 2 || rlen > data.len - i { return false; }
-        let rec = data[i + sp + 1..i + rlen - 1];
-        if data[i + rlen - 1] != '\n' { return false; }
-        if starts_with(rec, "path=") {
-            pax_path.clear();
-            pax_path.append(rec[5..]);
-        } else if starts_with(rec, "size=") {
-            let sz, ok_s = parse_int(rec[5..]);
-            if !ok_s || sz < 0 { return false; }
-            pax_size = sz;
-        }
-        i += rlen;
-    }
-    return true;
-}
-
-// Extracts all `.goose` files from an in-memory POSIX ustar/PAX/GNU-longname archive (`git archive --format=tar`).
-// Rejects truncated archives (missing zero EOF), integer size overflows, corrupt checksums, and tar-slip paths!
+// Extracts all `.goose` files from an in-memory POSIX ustar/PAX/GNU-longname archive (`git archive --format=tar`)
+// via shared fail-closed `gfork_pack::tar_util` (0 duplicated tar parser!).
 fn extract_tar_goose_files(tar_bytes: const u8[:], paths: csr::CsrBytes&, srcs: csr::CsrBytes&) -> bool {
     csr::csr_clear(paths);
     csr::csr_clear(srcs);
-    if tar_bytes.len < 1024 || (tar_bytes.len % 512) != 0 { return false; }
-    var pos: i64 = 0;
-    var saw_zero_eof = false;
-    var full_name: u8[>..] = [];
-    var pax_path:  u8[>..] = [];
-    var pax_size:  i64 = -1;
-    while pos + 512 <= tar_bytes.len {
-        let hdr = tar_bytes[pos..pos + 512];
-        var all_zero = true;
-        for b in hdr {
-            if b != 0 { all_zero = false; break; }
+    var ents: tar_util::TarEntry[>..] = [];
+    var names = csr::CsrBytes {};
+    if !tar_util::tar_list_entries_ext(tar_bytes, ents, names) { return false; }
+    for i in 0..ents.len {
+        let e = ents[i];
+        if e.typeflag != '0' { continue; }
+        let nm = csr::csr_get(names, i);
+        if !valid_tar_path(nm) { csr::csr_clear(paths); csr::csr_clear(srcs); return false; }
+        if ends_with(nm, ".goose") {
+            let _ = csr::csr_push(paths, nm);
+            let _ = csr::csr_push(srcs, tar_bytes[e.data_off..e.data_off + e.data_len]);
         }
-        if all_zero { saw_zero_eof = true; break; }
-        if !tar_header_checksum_ok(hdr) { return false; }
-        let raw_sz, ok_sz = parse_tar_octal(hdr[124..136]);
-        if !ok_sz || raw_sz < 0 { return false; }
-        let tflag = hdr[156];
-        let fsize = if (tflag == 0 || tflag == '0') && pax_size >= 0 { pax_size } else { raw_sz };
-        let data_pos = pos + 512;
-        if fsize < 0 || fsize > tar_bytes.len - data_pos { return false; }
-        let blocks = (fsize + 511) / 512;
-        if blocks > (tar_bytes.len - data_pos) / 512 { return false; }
-
-        if tflag == 'x' {
-            if !parse_pax_records(tar_bytes[data_pos..data_pos + fsize], pax_path, pax_size) { return false; }
-        } else if tflag == 'L' {
-            let gn = tar_bytes[data_pos..data_pos + fsize];
-            let ge = tar_cstr_end(gn);
-            pax_path.clear();
-            pax_path.append(gn[..ge]);
-        } else if tflag == 0 || tflag == '0' {
-            full_name.clear();
-            if pax_path.len > 0 {
-                full_name.append(pax_path[..]);
-            } else {
-                let nend = tar_cstr_end(hdr[0..100]);
-                let pend = tar_cstr_end(hdr[345..500]);
-                if pend > 0 {
-                    full_name.append(hdr[345..345 + pend]);
-                    if full_name[full_name.len - 1] != '/' { full_name.push('/'); }
-                }
-                full_name.append(hdr[0..nend]);
-            }
-            pax_path.clear();
-            pax_size = -1;
-            if !valid_tar_path(full_name[..]) { return false; }
-            if ends_with(full_name[..], ".goose") {
-                let _ = csr::csr_push(paths, full_name[..]);
-                let _ = csr::csr_push(srcs, tar_bytes[data_pos..data_pos + fsize]);
-            }
-        } else if tflag != 'g' {
-            pax_path.clear();
-            pax_size = -1;
-        }
-        pos = data_pos + blocks * 512;
     }
-    return saw_zero_eof;
+    return true;
 }
 
 fn load_git_archive_goose_files(repo: const u8[:], git_ref: const u8[:], rel_path: const u8[:],

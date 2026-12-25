@@ -11,10 +11,9 @@
 //   R3: 4-Stage MCA Bottleneck Classifier (`frontend` / `dep_chain` / `port_pressure` / `balanced`, `jcc_32b_cliffs`, `stack_ratio`)
 //   R4: STLB / Page-Density Guidance (`os::alloc_huge` / `u32` slab coalescing when `stlb_cliff_cyc > 20`)
 
-import std, os, proc, json, blake3, binary;
+import std, os, proc, json, blake3, binary, comptime;
 import gfork_pack from "../packages/gfork_pack";
 
-const SLAB_MAGIC: const u8[:] = "GFTBLv1\0";
 const DT_STRUCT:       u8 = 1;
 const DT_FIELD:        u8 = 2;
 const DT_FN:           u8 = 7;
@@ -114,17 +113,6 @@ pure fn bottleneck_advice(cls: const u8[:]) -> const u8[:] {
     return "Vectorize hot inner loops with vsimd / AVX2 FMA";
 }
 
-pure fn slab_i64(b: const u8[:], wi: i64) -> i64 {
-    return binary::u64le(b, wi * 8) as! i64;
-}
-
-pure fn slab_str(pool: const u8[:], b: const u8[:], wi: i64) -> const u8[:] {
-    let off = slab_i64(b, wi);
-    let ln = slab_i64(b, wi + 1);
-    if off < 0 || ln < 0 || off > pool.len || ln > pool.len - off { return ""; }
-    return pool[off..off + ln];
-}
-
 // CP-188a: Zero-temp-file Stage-1 reflection via `CP-184b` `goose query tables --format=slab` (`GFTBLv1\0`).
 fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
                        names: u8[>..]&, structs_out: SymStructInfo[>..]&,
@@ -135,40 +123,28 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
                       "--table=structs,fields,layouts,field_layouts,field_accesses,notes,fns",
                       "--format=slab"], slab, err);
     if rc != 0 || slab.len < 48 { return false; }
-    if slab[0..8] != SLAB_MAGIC { return false; }
-    let pay = slab[40..];
-    let dig = blake3::hash(pay);
-    for k in 0..32 { if dig[k] != slab[8 + k] { return false; } }
+    let dig = blake3::hash(slab[40..]);
+    var pool_off: i64 = 0;
+    var pool_len: i64 = 0;
+    var tabs: GftblTable[>..] = [];
+    if !gftbl_parse_slab(slab[..], dig, pool_off, pool_len, tabs) { return false; }
+    let pool = slab[pool_off..pool_off + pool_len];
 
-    let pool_len = binary::u32le(pay, 0) as i64;
-    if pool_len < 0 || 4 + pool_len + 4 > pay.len { return false; }
-    let pool = pay[4..4 + pool_len];
-    let ntab = binary::u32le(pay, 4 + pool_len) as i64;
-    if ntab < 0 || ntab > 32 { return false; }
-    var cur = 8 + pool_len;
-
-    var t_lays: const u8[:] = pay[0..0];
-    var t_flays: const u8[:] = pay[0..0];
-    var t_notes: const u8[:] = pay[0..0];
-    var t_flds: const u8[:] = pay[0..0];
-    var t_facc: const u8[:] = pay[0..0];
-    var t_fns: const u8[:] = pay[0..0];
-    for _ in 0..ntab {
-        if cur + 5 > pay.len { return false; }
-        let tid = pay[cur];
-        let blen = binary::u32le(pay, cur + 1) as i64;
-        cur += 5;
-        if blen < 0 || cur + blen > pay.len { return false; }
-        let tab = pay[cur..cur + blen];
-        cur += blen;
-        if tid == DT_LAYOUT { if (blen % (5 * 8)) != 0 { return false; } t_lays = tab; }
-        else if tid == DT_FIELD_LAYOUT { if (blen % (7 * 8)) != 0 { return false; } t_flays = tab; }
-        else if tid == DT_NOTE { if (blen % (9 * 8)) != 0 { return false; } t_notes = tab; }
-        else if tid == DT_FIELD { if (blen % (9 * 8)) != 0 { return false; } t_flds = tab; }
-        else if tid == DT_FIELD_ACCESS { if (blen % (7 * 8)) != 0 { return false; } t_facc = tab; }
-        else if tid == DT_FN { if (blen % (6 * 8)) != 0 { return false; } t_fns = tab; }
+    var t_lays: const u8[:] = slab[0..0];
+    var t_flays: const u8[:] = slab[0..0];
+    var t_notes: const u8[:] = slab[0..0];
+    var t_flds: const u8[:] = slab[0..0];
+    var t_facc: const u8[:] = slab[0..0];
+    var t_fns: const u8[:] = slab[0..0];
+    for t in tabs {
+        let tab = slab[t.off..t.off + t.len];
+        if t.id == DT_LAYOUT { if (t.len % (5 * 8)) != 0 { return false; } t_lays = tab; }
+        else if t.id == DT_FIELD_LAYOUT { if (t.len % (7 * 8)) != 0 { return false; } t_flays = tab; }
+        else if t.id == DT_NOTE { if (t.len % (9 * 8)) != 0 { return false; } t_notes = tab; }
+        else if t.id == DT_FIELD { if (t.len % (9 * 8)) != 0 { return false; } t_flds = tab; }
+        else if t.id == DT_FIELD_ACCESS { if (t.len % (7 * 8)) != 0 { return false; } t_facc = tab; }
+        else if t.id == DT_FN { if (t.len % (6 * 8)) != 0 { return false; } t_fns = tab; }
     }
-    if cur != pay.len { return false; }
 
     // Collect hot functions from `DT_NOTE` (`#hot` on fn).
     var h_offs: i64[>..] = [];
@@ -177,11 +153,11 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
     let n_fns = t_fns.len / (6 * 8);
     for ni in 0..n_notes {
         let w = ni * 9;
-        let own = slab_str(pool, t_notes, w);
-        let nm = slab_str(pool, t_notes, w + 2);
+        let own = gftbl_str(pool, t_notes, w);
+        let nm = gftbl_str(pool, t_notes, w + 2);
         if nm == "hot" {
             for fi in 0..n_fns {
-                if slab_str(pool, t_fns, fi * 6) == own {
+                if gftbl_str(pool, t_fns, fi * 6) == own {
                     h_offs.push(hot_fn_names.len);
                     h_lens.push(own.len);
                     hot_fn_names.append(own);
@@ -201,17 +177,17 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
     let n_facc = t_facc.len / (7 * 8);
     for li in 0..n_lays {
         let lw = li * 5;
-        let sname = slab_str(pool, t_lays, lw);
+        let sname = gftbl_str(pool, t_lays, lw);
         if sname.len == 0 { continue; }
-        let ssz = slab_i64(t_lays, lw + 2);
-        let sal = slab_i64(t_lays, lw + 3);
+        let ssz = gftbl_i64(t_lays, lw + 2);
+        let sal = gftbl_i64(t_lays, lw + 3);
         var is_hot = false;
         var n_cold: i64 = 0;
         var n_mono: i64 = 0;
         for ni in 0..n_notes {
             let nw = ni * 9;
-            let own = slab_str(pool, t_notes, nw);
-            let nt = slab_str(pool, t_notes, nw + 2);
+            let own = gftbl_str(pool, t_notes, nw);
+            let nt = gftbl_str(pool, t_notes, nw + 2);
             if own == sname && nt == "hot" { is_hot = true; }
             if starts_with(own, sname) && own.len > sname.len && own[sname.len] == '.' {
                 if nt == "cold" { n_cold += 1; }
@@ -223,9 +199,9 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
         var split64: i64 = 0;
         for fli in 0..n_flays {
             let fw = fli * 7;
-            if slab_str(pool, t_flays, fw) != sname { continue; }
-            let foff = slab_i64(t_flays, fw + 4);
-            let fsz = slab_i64(t_flays, fw + 5);
+            if gftbl_str(pool, t_flays, fw) != sname { continue; }
+            let foff = gftbl_i64(t_flays, fw + 4);
+            let fsz = gftbl_i64(t_flays, fw + 5);
             n_fields += 1;
             sum_fsz += fsz;
             // R1: 64 B split-load check (`(off % 64) + size > 64` for scalar/register loads <= 8 B!).
@@ -235,14 +211,14 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
         }
         if n_fields == 0 {
             for fi in 0..n_flds {
-                if slab_str(pool, t_flds, fi * 9) == sname { n_fields += 1; }
+                if gftbl_str(pool, t_flds, fi * 9) == sname { n_fields += 1; }
             }
         }
         var hc_hits: i64 = 0;
         if n_cold > 0 {
             for ai in 0..n_facc {
                 let aw = ai * 7;
-                if slab_str(pool, t_facc, aw + 1) == sname { hc_hits += 1; }
+                if gftbl_str(pool, t_facc, aw + 1) == sname { hc_hits += 1; }
             }
         }
         let pad_b = if ssz > sum_fsz && sum_fsz > 0 { ssz - sum_fsz } else { 0 };

@@ -160,7 +160,7 @@ checkfree fn rev_push(t: RevTape&, v: f64, p0: i32, w0: f64, p1: i32, w1: f64) -
 }
 
 checkfree fn rev_var(t: RevTape&, v: f64) -> i32 { return rev_push(t, v, -1, 0.0, -1, 0.0); }
-checkfree fn rev_const(t: RevTape&, v: f64) -> i32 { return rev_push(t, v, -1, 0.0, -1, 0.0); }
+checkfree fn rev_const(t: RevTape&, v: f64) -> i32 { return rev_var(t, v); }
 
 checkfree fn rev_val(t: const RevTape&, id: i32) -> f64 {
     if id < 0 || id >= t.len || id >= REV_MAX_NODES { return 0.0; }

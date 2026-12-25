@@ -127,28 +127,8 @@ fn push_trace_event(log: TraceLog&, ev: TraceEvent) {
 }
 
 pure fn span_hash64(s: const u8[:]) -> u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for c in s {
-        h ^= c;
-        h *= 0x100000001b3;
-    }
+    let h = fnv1a_64(s);
     return if h == 0 { 1 } else { h };
-}
-
-fn intern_span(pool: u8[>..]&, s: const u8[:]) -> i64, i64 {
-    if s.len == 0 { return 0, 0; }
-    // Scan `pool` for exact existing byte span to avoid duplicate storage.
-    if s.len <= pool.len {
-        let limit = pool.len - s.len + 1;
-        for i in 0..limit {
-            if pool[i] == s[0] && pool[i..i + s.len] == s {
-                return i, s.len;
-            }
-        }
-    }
-    let off = pool.len;
-    pool.append(s);
-    return off, s.len;
 }
 
 fn intern_log_span(log: TraceLog&, s: const u8[:]) -> i64, i64 {

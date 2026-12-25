@@ -11,7 +11,7 @@
 //       compile-fail (`EF_ALLOC`) + `goose asm --ct=strict` on `select()` (`cmov` on GCC & Clang!).
 //   [6] Bucket D: `ilp::interleave_coros` 4-hop AMAC pointer-chasing parity + `checks::no_false_sharing()` &
 //       `checks::secret_zero_check()` compile-pass/fail barriers.
-import std, os, sim, time, json, prof, ws, ilp, log, trace_ir, sort_simd, gfork_core, gfork_kv, gfork_records, gfork_ckpt, storage_sim, learner, gfork_stream, test;
+import std, os, sim, time, json, prof, ws, ilp, log, trace_ir, sort_simd, gfork_core, gfork_kv, gfork_records, storage_sim, learner, gfork_stream, test;
 
 struct BlitRow {
     a: u64 = 0,
@@ -275,15 +275,15 @@ fn main() {
         }
         var big_val: u8[>..] = [];
         for i in 0..12000 { big_val.push(((i * 13 + 7) & 255) as! u8); }
-        let ck_put = gfork_ckpt::ckpt_put_at(ck_dir[..], "batch_test", "blob1", big_val[..]);
+        let ck_put = gfork_kv::kv_ckpt_put_at(ck_dir[..], "batch_test", "blob1", big_val[..]);
         var ck_got: u8[>..] = [];
-        let ck_found, ck_ok = gfork_ckpt::ckpt_get_at(ck_dir[..], "batch_test", "blob1", ck_got);
-        let ck_put2 = gfork_ckpt::ckpt_put_at(ck_dir[..], "batch_test", "blob1", big_val[..4000]);
+        let ck_found, ck_ok = gfork_kv::kv_ckpt_get_at(ck_dir[..], "batch_test", "blob1", ck_got);
+        let ck_put2 = gfork_kv::kv_ckpt_put_at(ck_dir[..], "batch_test", "blob1", big_val[..4000]);
         var ck_got2: u8[>..] = [];
-        let ck_f2, ck_ok2 = gfork_ckpt::ckpt_get_at(ck_dir[..], "batch_test", "blob1", ck_got2);
-        let ck_put3 = gfork_ckpt::ckpt_put_at(ck_dir[..], "batch_test", "blob1", "tiny_inline");
+        let ck_f2, ck_ok2 = gfork_kv::kv_ckpt_get_at(ck_dir[..], "batch_test", "blob1", ck_got2);
+        let ck_put3 = gfork_kv::kv_ckpt_put_at(ck_dir[..], "batch_test", "blob1", "tiny_inline");
         var ck_got3: u8[>..] = [];
-        let ck_f3, ck_ok3 = gfork_ckpt::ckpt_get_at(ck_dir[..], "batch_test", "blob1", ck_got3);
+        let ck_f3, ck_ok3 = gfork_kv::kv_ckpt_get_at(ck_dir[..], "batch_test", "blob1", ck_got3);
         let ck_match = ck_put && ck_ok && ck_found && ck_got[..] == big_val[..] &&
                        ck_put2 && ck_ok2 && ck_f2 && ck_got2[..] == big_val[..4000] &&
                        ck_put3 && ck_ok3 && ck_f3 && ck_got3[..] == "tiny_inline";

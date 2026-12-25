@@ -989,9 +989,7 @@ fn plan_view_egraph(view_op: i64, has_filter: bool, watched_mask: u64,
 
 pure fn ct_view_field_bit(s: const u8[:]) -> u64 {
     if s.len == 0 { return 0; }
-    var h: u64 = 14695981039346656037;
-    for b in s { h = (h ^ b) * 1099511628211; }
-    return (1 as u64) << (h & 63);
+    return (1 as u64) << (fnv1a_64(s) & 63);
 }
 
 // Stage-1.5 `assemble`: emits `<View>State`, O(1) incremental `on_insert`/`on_delete`/`on_update`,

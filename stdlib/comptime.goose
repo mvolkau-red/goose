@@ -878,3 +878,55 @@ fn emit_static_dispatch(out: u8[>..]&, fn_name: const u8[:], keys: const (const 
     }
     return true;
 }
+
+// ============================================================================
+// Stage 53A: Shared Fail-Closed `GFTBLv1\0` Binary Reflection Slab Reader
+// Replaces duplicated BLAKE3+frame parsers in `code_index`, `sympathy`, & `conformance_scan`.
+// ============================================================================
+struct GftblTable {
+    id:  u8  = 0,
+    off: i64 = 0, // byte offset inside `slab`
+    len: i64 = 0, // byte length (multiple of 8)
+}
+
+fn gftbl_parse_slab(slab: const u8[:], payload_digest: const u8[32]&,
+                    pool_off: i64&, pool_len: i64&, tabs: GftblTable[>..]&) -> bool {
+    tabs.clear();
+    pool_off = 0;
+    pool_len = 0;
+    if slab.len < 48 || slab[0..8] != "GFTBLv1\0" { return false; }
+    for k in 0..32 {
+        if payload_digest[k] != slab[8 + k] { return false; }
+    }
+    let pay = slab[40..];
+    let plen = (load_le32(pay, 0) as! u32) as i64;
+    if plen < 0 || 4 + plen + 4 > pay.len { return false; }
+    var pos = 4 + plen;
+    let ntab = (load_le32(pay, pos) as! u32) as i64;
+    pos += 4;
+    if ntab < 0 || ntab > 32 { return false; }
+    for _ in 0..ntab {
+        if pos + 5 > pay.len { tabs.clear(); return false; }
+        let dt = pay[pos];
+        let blen = (load_le32(pay, pos + 1) as! u32) as i64;
+        pos += 5;
+        if blen < 0 || blen > pay.len - pos || (blen & 7) != 0 { tabs.clear(); return false; }
+        tabs.push(GftblTable { id: dt, off: 40 + pos, len: blen });
+        pos += blen;
+    }
+    if pos != pay.len { tabs.clear(); return false; }
+    pool_off = 44;
+    pool_len = plen;
+    return true;
+}
+
+pure inline fn gftbl_i64(tab: const u8[:], word_idx: i64) -> i64 {
+    return load_le64(tab, word_idx * 8) as! i64;
+}
+
+pure inline fn gftbl_str(pool: const u8[:], tab: const u8[:], word_idx: i64) -> const u8[:] {
+    let off = gftbl_i64(tab, word_idx);
+    let ln = gftbl_i64(tab, word_idx + 1);
+    if off < 0 || ln < 0 || off > pool.len || ln > pool.len - off { return pool[0..0]; }
+    return pool[off..off + ln];
+}

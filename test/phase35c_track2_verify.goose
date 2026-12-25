@@ -15,7 +15,7 @@
 //        + `/^lit/` `\nprefix` skip preserving `NR`/`FNR`/`END $0`
 //        + hardened `@monoid` parallel sum/group-sum, `BEGIN`-init-once, float/overflow fallback, `END $0`
 //      - `gfd` & `gdu` (pull work-stealing + `openat` / `NtQueryDirectoryFile`)
-import std, os, fs, fs_par, vsimd, csv, json, search, regex, proc, test;
+import std, os, fs, vsimd, csv, json, search, regex, proc, test;
 
 fn build_tool(exe_s: const u8[:], src: const u8[:], out_bin: const u8[:], env_s: const u8[:]) -> bool {
     let r = proc::run([exe_s, "build", "--profile", "checked", src, "-o", out_bin], "", env_s);
@@ -203,7 +203,7 @@ fn main() {
     let _ = write_file(str(tree[..], "/ignored_dir/c.txt")[..], "delta line\n");
 
     var pa = fs::PathArena { .. };
-    let w_ok = fs_par::walk_parallel(tree[..], fs::WalkOpts { respect_gitignore: true, .. }, pa);
+    let w_ok = fs::walk_fast(tree[..], fs::WalkOpts { respect_gitignore: true, .. }, pa);
     var saw_keep = false;
     var saw_skip = false;
     var saw_deep = false;

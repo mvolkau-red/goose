@@ -9,7 +9,7 @@
 //   4. Fast `d_type`-aware `os::read_dir_fast` / `os::read_dir_du` + `fs::walk_parallel` +
 //      hierarchical `.gitignore` matcher (nested `.gitignore`, `foo/**` vs `foo`, `dir/**.o`, Windows `\`,
 //      negation, dir-only, rooted, `**`, hidden, `max_depth == 0/1`)
-import std, os, fs, fs_par, proc, test, regex, zstd;
+import std, os, fs, proc, test, regex, zstd;
 
 struct Lot {
     high_bid: i64 = 0,
@@ -36,7 +36,7 @@ struct WalkCallMsg {
 thread_fn nested_walk_caller(_dummy: i64) {
     let msg = mget<WalkCallMsg>();
     var a = fs::PathArena { .. };
-    let ok = fs_par::walk_parallel(msg.root[..], fs::WalkOpts { .. }, a);
+    let ok = fs::walk_fast(msg.root[..], fs::WalkOpts { .. }, a);
     let _ = mput(-1, if ok { a.offs.len } else { -1 });
 }
 
@@ -317,15 +317,15 @@ fn run_walk_test(r: test::Suite&, wdir: const u8[:]) {
     let _ = write_file(fs::join(tree[..], "docs/local_only.txt")[..], "sibling kept");
 
     var arena = fs::PathArena { .. };
-    let ok_w = fs_par::walk_parallel(tree[..], fs::WalkOpts { .. }, arena);
+    let ok_w = fs::walk_fast(tree[..], fs::WalkOpts { .. }, arena);
 
     var arena_d0 = fs::PathArena { .. };
-    let ok_d0 = fs_par::walk_parallel(tree[..], fs::WalkOpts { max_depth: 0, .. }, arena_d0);
+    let ok_d0 = fs::walk_fast(tree[..], fs::WalkOpts { max_depth: 0, .. }, arena_d0);
     var arena_d1 = fs::PathArena { .. };
-    let ok_d1 = fs_par::walk_parallel(tree[..], fs::WalkOpts { max_depth: 1, .. }, arena_d1);
+    let ok_d1 = fs::walk_fast(tree[..], fs::WalkOpts { max_depth: 1, .. }, arena_d1);
 
     var arena_hid = fs::PathArena { .. };
-    let ok_wh = fs_par::walk_parallel(tree[..], fs::WalkOpts {
+    let ok_wh = fs::walk_fast(tree[..], fs::WalkOpts {
         respect_gitignore: false,
         include_hidden:    true,
         ..

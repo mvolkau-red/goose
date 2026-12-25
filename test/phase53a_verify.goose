@@ -8,8 +8,9 @@
 //   3. `CP-209` / `CP-210b` C++ CLI hooks: `goose store --help` delegation, `goose dev --help`,
 //      `goose dev` `--stdlib` + extra-arg rejection, `goose query --help`, `goose help sdlc`.
 
-import std, os, fs, proc, vsimd, json, http_client, gfork_query;
+import std, os, fs, proc, vsimd, json, http_client, gfork_query, gfork_kv, parquet, gfork_columns, comptime, blake3, binary, pgwire;
 import gfork_pack.riblt;
+import gfork_opt;
 
 extern fn copy_nt_slice(dst: u8[:], src: const u8[:]) = "gs_copy_nt";
 
@@ -180,10 +181,191 @@ fn test_3_cpp_cli_dx_hooks() {
     pass("3_cpp_cli_dx_hooks_help_routing_dev_query_and_sdlc");
 }
 
+// ============================================================================
+// 4. Wave 2: `-4 stdlib/` Diet (`pgwire` blessed pkg, `gfork_kv` ckpt, `parquet`,
+//    `GftblSlab` shared reader, `tar_util`, & `prof::metal_caps()` dedup)
+// ============================================================================
+fn test_4_wave2_stdlib_diet_and_shared_helpers() {
+    // 4a. Verify all 4 retired `stdlib/` files are gone and `pgwire` resolves from `packages/gfork_bridge/`!
+    assert(!file_exists("stdlib/pgwire.goose"));
+    assert(!file_exists("stdlib/parquet_par.goose"));
+    assert(!file_exists("stdlib/fs_par.goose"));
+    assert(!file_exists("stdlib/gfork_ckpt.goose"));
+    assert(file_exists("packages/gfork_bridge/pgwire.goose"));
+    assert(!file_exists("docs/design/stage48c_synergy_handoff.md"));
+    assert(!file_exists("docs/design/addressed_queues_check.sh"));
+    assert(!file_exists("scripts/upstream_watch.goose"));
+    var pg_c = pgwire::PgConn {};
+    assert(!pg_c.open);
+
+    // 4b. `gfork_kv::kv_ckpt_put_at` / `kv_ckpt_get_at` (superseding `stdlib/gfork_ckpt.goose`)
+    let ck_dir = ".work/p53a_ckpt";
+    let _ = fs::make_dirs(ck_dir);
+    let ck_file = str(ck_dir, "/w2.gforkkv");
+    if file_exists(ck_file[..]) { let _ = delete_file(ck_file[..]); }
+    var got: u8[>..] = [];
+    // Missing file returns (found=false, ok=true).
+    let fm, okm = gfork_kv::kv_ckpt_get_at(ck_dir, "w2", "k_big", got);
+    assert(okm && !fm && got.len == 0);
+    var big: u8[>..] = [];
+    for i in 0..10240 { big.push(((i * 29 + 5) & 255) as! u8); }
+    assert(gfork_kv::kv_ckpt_put_at(ck_dir, "w2", "k_big", big[..]));
+    let f1, ok1 = gfork_kv::kv_ckpt_get_at(ck_dir, "w2", "k_big", got);
+    assert(ok1 && f1 && got[..] == big[..]);
+    // Corrupt checkpoint image MUST fail closed (ok=false)!
+    var raw_ck: u8[>..] = [];
+    assert(read_file(ck_file[..], raw_ck) && raw_ck.len > 64);
+    raw_ck[0] ^= 255;
+    assert(write_file(ck_file[..], raw_ck[..]));
+    let fc, okc = gfork_kv::kv_ckpt_get_at(ck_dir, "w2", "k_big", got);
+    assert(!okc && !fc);
+    let _ = delete_file(ck_file[..]);
+    let _ = delete_dir(ck_dir);
+
+    // 4c. `parquet::decode_u32_col_chunks` + `filter_groupby_u32_chunks` (superseding `parquet_par.goose`)
+    var tbl = gfork_columns::Table {};
+    gfork_columns::table_add_col(tbl, "x", gfork_columns::ColType.U32, false);
+    var exp_s: u64[4] = [0; 4];
+    var exp_c: i64[4] = [0; 4];
+    for rg in 0..2 {
+        var col: u32[>..] = [];
+        for j in 0..64 {
+            let v = ((rg * 64 + j) * 3 + 1) as! u32;
+            col.push(v);
+            if v > 50 {
+                let g = (v % 4) as i64;
+                exp_s[g] += v;
+                exp_c[g] += 1;
+            }
+        }
+        gfork_columns::push_rg_header(tbl, col.len);
+        gfork_columns::append_u32_chunk(tbl, col[..]);
+    }
+    let pqb = parquet::write_table(tbl, true);
+    var meta = parquet::ParquetFileMeta {};
+    assert(parquet::parse_footer_meta(pqb[..], meta));
+    let kept: i64[2] = [0, 1];
+    var co: i64[2] = [0; 2];
+    var cl: i64[2] = [0; 2];
+    let ro: i64[2] = [0, 64];
+    for rg in 0..2 {
+        let cm = meta.cols[meta.rgs[rg].col_start];
+        co[rg] = if cm.has_dict_off { cm.dict_page_off } else { cm.data_page_off };
+        cl[rg] = cm.total_comp_size;
+    }
+    var dec: u32[128] = [0; 128];
+    assert(parquet::decode_u32_col_chunks(pqb[..], meta, 0, kept[..], co[..], cl[..], ro[..], dec[..]));
+    assert(dec[0] == 1 && dec[127] == 127 * 3 + 1);
+    // Negative cases: overlapping `out_row_offs`, bad `rgi`, and clean-on-error `filter_groupby_u32_chunks`!
+    let bad_ro: i64[2] = [0, 32];
+    assert(!parquet::decode_u32_col_chunks(pqb[..], meta, 0, kept[..], co[..], cl[..], bad_ro[..], dec[..]));
+    let bad_kept: i64[2] = [0, 99];
+    assert(!parquet::decode_u32_col_chunks(pqb[..], meta, 0, bad_kept[..], co[..], cl[..], ro[..], dec[..]));
+    var ps: u64[>..] = [];
+    var pc: i64[>..] = [];
+    assert(parquet::filter_groupby_u32_chunks(pqb[..], meta, 0, kept[..], co[..], cl[..], 50, 4, ps, pc));
+    for g in 0..4 { assert(ps[g] == exp_s[g] && pc[g] == exp_c[g]); }
+    // Corrupt 2nd chunk after 1st chunk succeeds -> MUST fail closed & leave `ps`/`pc` empty!
+    var pq_corrupt: u8[>..] = [];
+    pq_corrupt.append(pqb[..]);
+    for j in 0..cl[1] { pq_corrupt[co[1] + j] = 255; }
+    assert(!parquet::filter_groupby_u32_chunks(pq_corrupt[..], meta, 0, kept[..], co[..], cl[..], 50, 4, ps, pc));
+    assert(ps.len == 0 && pc.len == 0);
+
+    // 4d. Shared `comptime::gftbl_parse_slab` roundtrip + fail-closed edge cases!
+    var pay: u8[>..] = [];
+    binary::write_u32le(pay, 5); // pool_len = 5 ("hello")
+    pay.append("hello");
+    binary::write_u32le(pay, 1); // ntab = 1
+    pay.push(7);                 // DT_FN
+    binary::write_u32le(pay, 16); // 2 i64 words = 16 B
+    binary::write_u64le(pay, 0);  // str off
+    binary::write_u64le(pay, 5);  // str len
+    let dig = blake3::hash(pay[..]);
+    var slab: u8[>..] = [];
+    slab.append("GFTBLv1\0");
+    for k in 0..32 { slab.push(dig[k]); }
+    slab.append(pay[..]);
+    var poff: i64 = 0;
+    var plen: i64 = 0;
+    var tabs: GftblTable[>..] = [];
+    assert(gftbl_parse_slab(slab[..], dig, poff, plen, tabs) && tabs.len == 1 && tabs[0].id == 7);
+    let pool = slab[poff..poff + plen];
+    let tab0 = slab[tabs[0].off..tabs[0].off + tabs[0].len];
+    assert(gftbl_str(pool, tab0, 0) == "hello");
+    // Fail-closed negative checks: bad magic, truncated (<48 B), tampered digest, trailing byte w/ valid digest, non-8B blen, ntab>32!
+    assert(!gftbl_parse_slab(slab[0..40], dig, poff, plen, tabs));
+    var bad_mag: u8[>..] = []; bad_mag.append(slab[..]); bad_mag[0] = 'X';
+    assert(!gftbl_parse_slab(bad_mag[..], dig, poff, plen, tabs));
+    var tam: u8[>..] = []; tam.append(slab[..]); tam[tam.len - 1] ^= 1;
+    let tam_dig = blake3::hash(tam[40..]);
+    assert(!gftbl_parse_slab(tam[..], tam_dig, poff, plen, tabs));
+    // Trailing garbage with valid digest MUST fail closed!
+    var trail_pay: u8[>..] = []; trail_pay.append(pay[..]); trail_pay.push(0);
+    let td = blake3::hash(trail_pay[..]);
+    var trail_slab: u8[>..] = []; trail_slab.append("GFTBLv1\0");
+    for k in 0..32 { trail_slab.push(td[k]); }
+    trail_slab.append(trail_pay[..]);
+    assert(!gftbl_parse_slab(trail_slab[..], td, poff, plen, tabs));
+    // Non-8B-aligned table blen & ntab > 32 with valid digest MUST fail closed!
+    var mis_pay: u8[>..] = [];
+    binary::write_u32le(mis_pay, 0); binary::write_u32le(mis_pay, 1); mis_pay.push(7);
+    binary::write_u32le(mis_pay, 7); for _ in 0..7 { mis_pay.push(0); }
+    let md = blake3::hash(mis_pay[..]);
+    var mis_slab: u8[>..] = []; mis_slab.append("GFTBLv1\0");
+    for k in 0..32 { mis_slab.push(md[k]); }
+    mis_slab.append(mis_pay[..]);
+    assert(!gftbl_parse_slab(mis_slab[..], md, poff, plen, tabs));
+    var nt_pay: u8[>..] = [];
+    binary::write_u32le(nt_pay, 0); binary::write_u32le(nt_pay, 33);
+    let ntd = blake3::hash(nt_pay[..]);
+    var nt_slab: u8[>..] = []; nt_slab.append("GFTBLv1\0");
+    for k in 0..32 { nt_slab.push(ntd[k]); }
+    nt_slab.append(nt_pay[..]);
+    assert(!gftbl_parse_slab(nt_slab[..], ntd, poff, plen, tabs));
+
+    // 4e. Shared `prof::metal_caps()` presence flags (`METAL_FLAG_*`), fallback `default_bytes`, & fail-closed Zen PEXT!
+    let mp_missing = ".work/p53a_missing_metal.json";
+    if file_exists(mp_missing) { let _ = delete_file(mp_missing); }
+    let mc_miss = prof::metal_caps(mp_missing);
+    assert(mc_miss.flags == 0);
+    // Missing profile MUST honor caller's `default_bytes` (65536 != 32768)!
+    assert(gfork_opt::load_local_metal_l1_bytes(65536, mp_missing) == 65536);
+    // Populated profile without `pext_cyc` sets L1D but NOT `METAL_FLAG_PEXT` (fail-closed PEXT!).
+    let mp_tmp = ".work/p53a_metal_tmp.json";
+    assert(write_file(mp_tmp, "{\"l1_kib\":48,\"vendor\":\"GenuineIntel\"}"));
+    let mc_no_pext = prof::metal_caps(mp_tmp);
+    assert((mc_no_pext.flags & prof::METAL_FLAG_LOADED) != 0);
+    assert((mc_no_pext.flags & prof::METAL_FLAG_L1D) != 0);
+    assert((mc_no_pext.flags & prof::METAL_FLAG_PEXT) == 0);
+    assert(mc_no_pext.is_intel == 1);
+    assert(gfork_opt::load_local_metal_l1_bytes(65536, mp_tmp) == 49152);
+    // Populated profile with Zen 2 slow `pext_cyc: 106.7` sets `METAL_FLAG_PEXT` and reports >10.0.
+    assert(write_file(mp_tmp, "{\"l1d_kb\":32,\"pext_cyc\":106.7}"));
+    let mc_zen = prof::metal_caps(mp_tmp);
+    assert((mc_zen.flags & prof::METAL_FLAG_PEXT) != 0 && mc_zen.pext_cyc > 10.0);
+    let _ = delete_file(mp_tmp);
+
+    var exe: u8[>..] = [];
+    assert(env("GOOSE_BIN", exe) && exe.len > 0);
+    let exe_s: const u8[:] = exe[..];
+    let tools_chk: (const u8[:])[5] = [
+        "tools/sympathy.goose", "tools/conformance_scan.goose",
+        "tools/upgrade_check.goose", "tools/tune.goose", "build.goose",
+    ];
+    for tf in tools_chk {
+        let rc = proc::run([exe_s, "check", tf]);
+        assert(rc.code == 0);
+    }
+
+    pass("4_wave2_stdlib_diet_pgwire_ckpt_parquet_gftbl_and_metal_caps");
+}
+
 fn main() {
     print("=== Stage 53A Verification Suite ===");
     test_1_runtime_nt2();
     test_2_syn2_cli_and_hash_dedup();
     test_3_cpp_cli_dx_hooks();
-    print("=== Stage 53A Verify (Wave 1): 3/3 PASS ===");
+    test_4_wave2_stdlib_diet_and_shared_helpers();
+    print("=== Stage 53A Verify (Wave 1+2): 4/4 PASS ===");
 }

@@ -5,7 +5,7 @@
 //   3. Dead stubs (`todo()` call body nodes)
 //   4. `SimBlockDev`-only storage test mirages (tests using SimBlockDev without real disk/OS IO)
 // Zero C/C++, runs directly over `goose query tables --table=fns,call_edges,body_nodes --format=slab`.
-import std, os, fs, proc, binary, blake3, json, csr, dictionary;
+import std, os, fs, proc, binary, blake3, json, csr, dictionary, comptime;
 
 struct ScanFn {
     name_off:     i32  = 0,
@@ -59,38 +59,20 @@ pure fn fn_key_hash(name: const u8[:], file: const u8[:], line: i64) -> u64 {
 // Parse ONE fail-closed `GFTBLv1\0` slab and merge functions, call edges & todo() stubs into `(str_pool, fns, fn_map)`.
 fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
                      fns: ScanFn[>..]&, fn_map: dictionary<u64, i64>&) -> bool {
-    if slab.len < 48 || slab[0..8] != "GFTBLv1\0" { return false; }
-    let pay = slab[40..];
-    let dig = blake3::hash(pay);
-    for k in 0..32 { if dig[k] != slab[8 + k] { return false; } }
-    let pool_len = binary::u32le(pay, 0) as i64;
-    if pool_len < 0 || 4 + pool_len + 4 > pay.len { return false; }
-    let pool = pay[4..4 + pool_len];
-    var pos = 4 + pool_len;
-    let ntab = binary::u32le(pay, pos) as i64;
-    pos += 4;
-    if ntab < 0 || ntab > 32 { return false; }
-
-    var t_ids:  u8[>..]  = [];
-    var t_offs: i64[>..] = [];
-    var t_lens: i64[>..] = [];
-    for _ in 0..ntab {
-        if pos + 5 > pay.len { return false; }
-        let dt = pay[pos];
-        let blen = binary::u32le(pay, pos + 1) as i64;
-        pos += 5;
-        if blen < 0 || blen > pay.len - pos || (blen & 7) != 0 { return false; }
-        t_ids.push(dt); t_offs.push(pos); t_lens.push(blen);
-        pos += blen;
-    }
-    if pos != pay.len { return false; }
+    if slab.len < 48 { return false; }
+    let dig = blake3::hash(slab[40..]);
+    var pool_off: i64 = 0;
+    var pool_len: i64 = 0;
+    var tabs: GftblTable[>..] = [];
+    if !gftbl_parse_slab(slab, dig, pool_off, pool_len, tabs) { return false; }
+    let pool = slab[pool_off..pool_off + pool_len];
 
     var local_to_global: i64[>..] = [];
     var local_is_test:   u8[>..]  = [];
     var fp: u8[>..] = [];
-    for ti in 0..ntab {
-        if t_ids[ti] != 7 { continue; } // DT_FN = 7 (6 i64 words = 48 B)
-        let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
+    for t in tabs {
+        if t.id != 7 { continue; } // DT_FN = 7 (6 i64 words = 48 B)
+        let b = slab[t.off..t.off + t.len];
         if (b.len % 48) != 0 { return false; }
         let nrows = b.len / 48;
         for r in 0..nrows {
@@ -131,9 +113,9 @@ fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
     }
 
     // Ingest DT_CALL_EDGE = 12 (6 i64 words = 48 B: caller, callee, file_off, file_len, line, discarded).
-    for ti in 0..ntab {
-        if t_ids[ti] != 12 { continue; }
-        let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
+    for t in tabs {
+        if t.id != 12 { continue; }
+        let b = slab[t.off..t.off + t.len];
         if (b.len % 48) != 0 { return false; }
         let nrows = b.len / 48;
         for r in 0..nrows {
@@ -153,9 +135,9 @@ fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
     }
 
     // Ingest DT_BODY_NODE = 15 (5 i64 words = 40 B: fn_idx, kind, target_off, target_len, line) for Call(kind=1) todo() stubs.
-    for ti in 0..ntab {
-        if t_ids[ti] != 15 { continue; }
-        let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
+    for t in tabs {
+        if t.id != 15 { continue; }
+        let b = slab[t.off..t.off + t.len];
         if (b.len % 40) != 0 { return false; }
         let nrows = b.len / 40;
         for r in 0..nrows {

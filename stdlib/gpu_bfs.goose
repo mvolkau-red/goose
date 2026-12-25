@@ -10,7 +10,7 @@
 // `gpu::atomic_add_u32`, `gpu::atomic_or_u32`).
 namespace gpu_bfs;
 
-import std, fs, os, gpu, bits, gfork_ckpt;
+import std, fs, os, gpu, bits, gfork_kv;
 
 struct GpuBfsCfg {
     table_bits:    i64           = 22,     // 2^22 = 4,194,304 exact u64 slots (32 MiB VRAM)
@@ -121,7 +121,7 @@ fn spill_write_chunk(ds: DiskSpill&, keys: const u64[:]) -> bool {
     if ds.dir.len == 0 || keys.len == 0 { return true; }
     let raw_b = bytes_of(keys);
     let kname = str("spill/", ds.n_files);
-    if !gfork_ckpt::ckpt_put_at(ds.dir[..], "gpu_bfs_spill", kname[..], raw_b) { return false; }
+    if !gfork_kv::kv_ckpt_put_at(ds.dir[..], "gpu_bfs_spill", kname[..], raw_b) { return false; }
     ds.n_files += 1;
     ds.bytes_io += raw_b.len;
     return true;

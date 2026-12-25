@@ -95,13 +95,8 @@ pure fn rule_first_bit(b: u8) -> u64 {
     return (1 as u64) << (lo & 63);
 }
 
-pure fn fnv1a_raw(s: const u8[:]) -> u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for b in s {
-        h ^= b;
-        h *= 0x100000001b3;
-    }
-    return h ^ ((s.len as! u64) << 48);
+pure inline fn fnv1a_raw(s: const u8[:]) -> u64 {
+    return fnv1a_64(s) ^ ((s.len as! u64) << 48);
 }
 
 // Registers a field name into `(fields, kinds)`, upgrading `SCRUB_PII -> SCRUB_SECRET` if already present.

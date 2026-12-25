@@ -2175,3 +2175,95 @@ fn open_parquet(path: const u8[:], tbl: gfork_columns::Table&) -> bool {
     if !ok || raw.len == 0 { return false; }
     return read_table(raw[..], tbl);
 }
+
+// Stage 53A: Multi-RG `u32` column-chunk decoder & fused filter-groupby (superseding `stdlib/parquet_par.goose`).
+pure fn validate_u32_chunk_rg(raw_len: i64, meta: const ParquetFileMeta&,
+                              val_ci: i64, rgi: i64, coff: i64, clen: i64) -> i64, bool {
+    if rgi < 0 || rgi >= meta.rgs.len { return -1, false; }
+    let rg = meta.rgs[rgi];
+    if rg.col_start < 0 || val_ci >= rg.col_count ||
+       rg.col_start >= meta.cols.len || val_ci >= meta.cols.len - rg.col_start { return -1, false; }
+    if coff < 0 || clen < 0 || coff > raw_len || clen > raw_len - coff { return -1, false; }
+    return rg.col_start + val_ci, true;
+}
+
+fn decode_u32_col_chunks(raw_chunks: const u8[:], meta: const ParquetFileMeta&,
+                         val_ci: i64, kept_rgs: const i64[:],
+                         chunk_offs: const i64[:], chunk_lens: const i64[:],
+                         out_row_offs: const i64[:], out_vals: u32[:]) -> bool {
+    let nk = kept_rgs.len;
+    if nk == 0 { return true; }
+    if val_ci < 0 || val_ci >= meta.schema.len { return false; }
+    if chunk_offs.len != nk || chunk_lens.len != nk || out_row_offs.len != nk { return false; }
+    let col_null = meta.schema[val_ci].nullable;
+    var prev_end: i64 = 0;
+    for ki in 0..nk {
+        let cm_i, ok_rg = validate_u32_chunk_rg(raw_chunks.len, meta, val_ci, kept_rgs[ki], chunk_offs[ki], chunk_lens[ki]);
+        if !ok_rg { return false; }
+        let cm = meta.cols[cm_i];
+        let roff = out_row_offs[ki];
+        if cm.num_values < 0 || roff < prev_end || roff > out_vals.len || cm.num_values > out_vals.len - roff {
+            return false;
+        }
+        prev_end = roff + cm.num_values;
+    }
+    var scratch: u32[>..] = [];
+    for ki in 0..nk {
+        let rg = meta.rgs[kept_rgs[ki]];
+        let cm = meta.cols[rg.col_start + val_ci];
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        if !decode_u32_col_chunk(raw_chunks[coff..coff + clen], cm, col_null, scratch) { return false; }
+        if scratch.len != cm.num_values { return false; }
+        let roff = out_row_offs[ki];
+        for r in 0..scratch.len { out_vals[roff + r] = scratch[r]; }
+    }
+    return true;
+}
+
+fn filter_groupby_u32_chunks(raw_chunks: const u8[:], meta: const ParquetFileMeta&,
+                             val_ci: i64, kept_rgs: const i64[:],
+                             chunk_offs: const i64[:], chunk_lens: const i64[:],
+                             thresh: u32, num_groups: i64,
+                             out_sums: u64[>..]&, out_counts: i64[>..]&) -> bool {
+    out_sums.clear();
+    out_counts.clear();
+    if num_groups <= 0 || num_groups > 64 { return false; }
+    let nk = kept_rgs.len;
+    if nk == 0 {
+        out_sums.resize(num_groups, 0);
+        out_counts.resize(num_groups, 0);
+        return true;
+    }
+    if val_ci < 0 || val_ci >= meta.schema.len { return false; }
+    if chunk_offs.len != nk || chunk_lens.len != nk { return false; }
+    for ki in 0..nk {
+        let _, ok_rg = validate_u32_chunk_rg(raw_chunks.len, meta, val_ci, kept_rgs[ki], chunk_offs[ki], chunk_lens[ki]);
+        if !ok_rg { return false; }
+    }
+    out_sums.resize(num_groups, 0);
+    out_counts.resize(num_groups, 0);
+    let col_null = meta.schema[val_ci].nullable;
+    let ng = num_groups as! u32;
+    var scratch: u32[>..] = [];
+    for ki in 0..nk {
+        let rg = meta.rgs[kept_rgs[ki]];
+        let cm = meta.cols[rg.col_start + val_ci];
+        let coff = chunk_offs[ki];
+        let clen = chunk_lens[ki];
+        if !decode_u32_col_chunk(raw_chunks[coff..coff + clen], cm, col_null, scratch) ||
+           scratch.len != cm.num_values {
+            out_sums.clear();
+            out_counts.clear();
+            return false;
+        }
+        for v in scratch {
+            if v > thresh {
+                let g: i64 = v % ng;
+                out_sums[g] += v;
+                out_counts[g] += 1;
+            }
+        }
+    }
+    return true;
+}

@@ -22,7 +22,7 @@
 //          `<128k`/OLTP guard + `prof::proxy_gate_eval` + `SafetyCtrl<RuntimeKnobs>` `<3 ns` rollback
 //  [10/10] trace_ir `enabled = false` zero-overhead guard + `gfork_node` `/healthz`/`/metrics`/`--auth-token` framing
 import std, os, sim, time, test, binary, blake3, crypto, prof, ilp, tcp;
-import gpu, gpu_hybrid, parquet, parquet_par;
+import gpu, gpu_hybrid, parquet;
 import gfork_records, gfork_columns, gfork_views, web_rt, pgwire;
 import storage_sim, gfork_core, gfork_kv, merkle_log, trace_ir;
 import gfork_cluster.gfork_stream, gfork_cluster.gfork_vsr, gfork_cluster.gfork_wire, gfork_cluster.learner;
@@ -189,13 +189,10 @@ fn test_1_records_columns_pool() -> bool {
         co[rg] = if cm.has_dict_off { cm.dict_page_off } else { cm.data_page_off };
         cl[rg] = cm.total_comp_size;
     }
-    var pool = parquet_par::RgPool {};
-    parquet_par::rg_pool_init(pool, 2);
-    defer parquet_par::rg_pool_shutdown(pool);
     for _ in 0..2 {
         var ps: u64[>..] = [];
         var pc: i64[>..] = [];
-        assert(parquet_par::filter_groupby_u32_chunks_pool(pool, pq_bytes[..], pmeta, 0, kept_rgs[..], co[..], cl[..], 500, 8, ps, pc));
+        assert(parquet::filter_groupby_u32_chunks(pq_bytes[..], pmeta, 0, kept_rgs[..], co[..], cl[..], 500, 8, ps, pc));
         for g in 0..8 {
             assert(ps[g] == exp_p_s[g] && pc[g] == exp_p_c[g]);
         }

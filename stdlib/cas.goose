@@ -310,14 +310,7 @@ root struct StatMemo {
     loaded:   bool     = false,
 }
 
-pure fn stat_path_hash(s: const u8[:]) -> u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for b in s {
-        h ^= b;
-        h *= 0x100000001b3;
-    }
-    return h;
-}
+pure inline fn stat_path_hash(s: const u8[:]) -> u64 { return fnv1a_64(s); }
 
 fn stat_memo_load(m: StatMemo&, cas_base: const u8[:]) {
     if m.loaded { return; }

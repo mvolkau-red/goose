@@ -12,7 +12,7 @@
 // on `dadhi/dmax e6d26cb`); use exact compressor + `TabuSet` + `opt_eval1` CAS + `RffSurrogate` instead!
 namespace gfork_opt;
 
-import std, math, csr, blake3, cas, gpu_vopr;
+import std, math, csr, blake3, cas, prof, gpu_vopr;
 
 // ============================================================================
 // 1. Variable-Length ID-Indexed QD Archive (`QdArchive` + `csr::CsrBytes` + Islands)
@@ -548,20 +548,14 @@ pure fn helion_prune_tile_ok(tile_bytes: i64, unroll: i64, simd_width: i64 = 32,
     return (unroll * live_vecs_per_iter) <= (max_vec_regs - 2);
 }
 
-// CP-188a: Advisory local `.gfork/local/metal_profile.json` L1D/LFB reader (NEVER enters CAS keys!).
-fn load_local_metal_l1_bytes(default_bytes: i64 = 32768) -> i64 {
-    var buf: u8[>..] = [];
-    if !read_file(".gfork/local/metal_profile.json", buf) { return default_bytes; }
-    let p = find_bytes(buf[..], "\"l1_kib\":");
-    if p < 0 { return default_bytes; }
-    var i = p + 9;
-    while i < buf.len && (buf[i] == ' ' || buf[i] == '\t') { i += 1; }
-    var e = i;
-    while e < buf.len && buf[e] >= '0' && buf[e] <= '9' { e += 1; }
-    if e <= i { return default_bytes; }
-    let kib, ok = parse_int(buf[i..e]);
-    if !ok || kib < 8 || kib > 512 { return default_bytes; }
-    return kib * 1024;
+// CP-188a / 53A: Advisory local `.gfork/local/metal_profile.json` L1D reader via shared `prof::metal_caps()`.
+fn load_local_metal_l1_bytes(default_bytes: i64 = 32768,
+                             profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> i64 {
+    let mc = prof::metal_caps(profile_path);
+    if (mc.flags & prof::METAL_FLAG_L1D) != 0 && mc.l1d_kb >= 8 && mc.l1d_kb <= 512 {
+        return (mc.l1d_kb as i64) * 1024;
+    }
+    return default_bytes;
 }
 
 // Cross-run deterministic candidate evaluation memoization over `CP-166` universal `.gfork/cas` (`opt_eval1`).

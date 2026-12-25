@@ -23,7 +23,7 @@ import gpu;
 import gpu_hybrid;
 import gfork_columns;
 import parquet;
-import parquet_par;
+// `parquet::decode_u32_col_chunks` (merged from `parquet_par` in Stage 53A)
 import arrow_ipc;
 import storage_sim;
 
@@ -256,7 +256,7 @@ fn main() {
     // Decode all kept Row Groups in parallel (zero-I/O Statistics pruned 25% of RGs before touching disk!)
     var active_vals: u32[>..] = []
     active_vals.resize(total_active, 0)
-    assert(parquet_par::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
+    assert(parquet::decode_u32_col_chunks(raw_chunks[..], meta, val_ci, kept_rgs[..],
                                               chunk_offs[..], chunk_lens[..],
                                               out_row_offs[..], active_vals[..]))
     let pq_load_ms = (clock_ns() - t_pq0) / 1e6

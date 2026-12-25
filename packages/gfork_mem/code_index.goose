@@ -2,7 +2,7 @@
 // (`packages/gfork_mem/code_index.goose`, 0 C++, 0 new `stdlib/` files).
 namespace gfork_mem;
 
-import std, math, os, fs, bits, binary, search, blake3, json;
+import std, math, os, fs, bits, binary, search, blake3, json, comptime;
 import gfork_search.code_features;
 import sketch;
 
@@ -682,19 +682,12 @@ fn index_ingest_goose_query_json(idx: WorkspaceIndex&, payload: const u8[:]) -> 
 // Verifies 8B magic + 32B BLAKE3-256 digest over payload + strict slice bounds (`M-T2`).
 fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool {
     if slab.len < 48 { return 0, false; }
-    if slab[0..8] != "GFTBLv1\0" { return 0, false; }
-    let pay = slab[40..];
-    let dig = blake3::hash(pay);
-    for k in 0..32 {
-        if dig[k] != slab[8 + k] { return 0, false; }
-    }
-    let pool_len = binary::u32le(pay, 0) as i64;
-    if pool_len < 0 || 4 + pool_len + 4 > pay.len { return 0, false; }
-    let pool = pay[4..4 + pool_len];
-    var pos = 4 + pool_len;
-    let ntab = binary::u32le(pay, pos) as i64;
-    pos += 4;
-    if ntab < 0 || ntab > 32 { return 0, false; }
+    let dig = blake3::hash(slab[40..]);
+    var pool_off: i64 = 0;
+    var pool_len: i64 = 0;
+    var tabs: GftblTable[>..] = [];
+    if !gftbl_parse_slab(slab, dig, pool_off, pool_len, tabs) { return 0, false; }
+    let pool = slab[pool_off..pool_off + pool_len];
 
     var fn_names_off: i64[>..] = [];
     var fn_names_len: i64[>..] = [];
@@ -702,27 +695,10 @@ fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool
     var fn_files_len: i64[>..] = [];
     var updated: i64 = 0;
 
-    // Pass 1: Bounds-check ALL table frames before mutating `idx` (atomic fail-closed!).
-    var t_ids:  u8[>..]  = [];
-    var t_offs: i64[>..] = [];
-    var t_lens: i64[>..] = [];
-    for _ in 0..ntab {
-        if pos + 5 > pay.len { return 0, false; }
-        let dt = pay[pos];
-        let blen = binary::u32le(pay, pos + 1) as i64;
-        pos += 5;
-        if blen < 0 || blen > pay.len - pos || (blen & 7) != 0 { return 0, false; }
-        t_ids.push(dt);
-        t_offs.push(pos);
-        t_lens.push(blen);
-        pos += blen;
-    }
-    if pos != pay.len { return 0, false; }
-
     // Pass 2: Extract `DT_FN` (7) function index -> name, then apply `DT_EFFECT` (13) masks onto `idx`.
-    for ti in 0..ntab {
-        if t_ids[ti] == 7 {
-            let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
+    for t in tabs {
+        if t.id == 7 {
+            let b = slab[t.off..t.off + t.len];
             if (b.len % 48) != 0 { return 0, false; }
             let nrows = b.len / 48; // 6 i64 words per DT_FN row: [qname_off, qname_len, bits, file_off, file_len, line]
             for r in 0..nrows {
@@ -742,9 +718,9 @@ fn index_ingest_table_slab(idx: WorkspaceIndex&, slab: const u8[:]) -> i64, bool
             }
         }
     }
-    for ti in 0..ntab {
-        if t_ids[ti] == 13 {
-            let b = pay[t_offs[ti]..t_offs[ti] + t_lens[ti]];
+    for t in tabs {
+        if t.id == 13 {
+            let b = slab[t.off..t.off + t.len];
             if (b.len % 56) != 0 { return 0, false; }
             let nrows = b.len / 56; // 7 i64 words per DT_EFFECT row
             for r in 0..nrows {
