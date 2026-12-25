@@ -324,12 +324,12 @@ fn step_actor_pmove(w: const world::ArenaWorld&, a: Actor&, inp: const PlayerInp
     a.py = clamp_f32(a.py, 1.001, world::WY - 2.2);
 }
 
-fn spawn_rocket(st: ArenaSim&, owner: i32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) {
+fn spawn_rocket_at(st: ArenaSim&, owner: i32, px: f32, py: f32, pz: f32, dx: f32, dy: f32, dz: f32) {
     for i in 0..MAX_ROCKETS {
         if !st.rockets[i].active {
             st.rockets[i] = Rocket {
                 active: true, owner: owner,
-                px: ox + dx * 0.75, py: oy + dy * 0.75, pz: oz + dz * 0.75,
+                px: px, py: py, pz: pz,
                 vx: dx * ROCKET_SPEED, vy: dy * ROCKET_SPEED, vz: dz * ROCKET_SPEED,
                 ttl: 3.5,
             };
@@ -337,6 +337,37 @@ fn spawn_rocket(st: ArenaSim&, owner: i32, ox: f32, oy: f32, oz: f32, dx: f32, d
             return;
         }
     }
+}
+
+fn spawn_rocket(st: ArenaSim&, owner: i32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) {
+    spawn_rocket_at(st, owner, ox + dx * 0.75, oy + dy * 0.75, oz + dz * 0.75, dx, dy, dz);
+}
+
+// Finds exact crosshair world aim distance so muzzle-fired rockets converge dead-on into the crosshair!
+pure fn trace_crosshair_dist(st: const ArenaSim&, w: const world::ArenaWorld&,
+                             ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> f32 {
+    let nb = clamp(st.active_bots, 0, MAX_BOTS);
+    var t: f32 = 0.5;
+    while t < 58.0 {
+        let px = ox + dx * t; let py = oy + dy * t; let pz = oz + dz * t;
+        if world::voxel_solid(w, floor(px) as! i64, floor(py) as! i64, floor(pz) as! i64) { return t; }
+        for qi in 0..4 {
+            let q = w.quads[qi];
+            let dn = (px - q.cx) * q.nx + (py - q.cy) * q.ny + (pz - q.cz) * q.nz;
+            if abs(dn) < 0.35 {
+                let lu = (px - q.cx) * q.ux + (py - q.cy) * q.uy + (pz - q.cz) * q.uz;
+                let lv = (px - q.cx) * q.vx + (py - q.cy) * q.vy + (pz - q.cz) * q.vz;
+                if abs(lu) <= q.hw && abs(lv) <= q.hh { return t; }
+            }
+        }
+        for bi in 0..nb {
+            if !st.bots[bi].alive { continue; }
+            let bx = px - st.bots[bi].px; let by = py - (st.bots[bi].py + 0.95); let bz = pz - st.bots[bi].pz;
+            if bx * bx + by * by + bz * bz < 0.75 { return t; }
+        }
+        t += 0.35;
+    }
+    return 58.0;
 }
 
 fn spawn_explosion(st: ArenaSim&, x: f32, y: f32, z: f32) {
@@ -633,11 +664,41 @@ fn demo_director_input(st: const ArenaSim&) -> PlayerInput {
             inp.pitch_d = (-1.10 - st.player.pitch) * 0.28;
             inp.fwd = 0.75;
             if t > 2.52 && t < 2.60 { inp.jump = true; inp.fire = true; }
-        } else {
+        } else if t < 4.50 {
             // Soaring elevated atrium sweep past chrome rings & billboards!
             inp.pitch_d = (0.04 - st.player.pitch) * 0.14;
             inp.yaw_d = (-0.18 - st.player.yaw) * 0.06;
             inp.fwd = 0.45; inp.strafe = -0.35;
+        } else {
+            // Continuous Q3 arena combat patrol & bot engagement for long 30-45s demo replays!
+            let seg = ((t - 4.50) * 0.28) as! i64;
+            let wp = st.wps[(seg * 3 + 2) % MAX_WAYPOINTS];
+            let nb = clamp(st.active_bots, 0, MAX_BOTS);
+            var best_bi: i64 = 0; var best_d2: f32 = 1.0e9;
+            for bi in 0..nb {
+                if !st.bots[bi].alive { continue; }
+                let bdx = st.bots[bi].px - st.player.px;
+                let bdz = st.bots[bi].pz - st.player.pz;
+                let d2 = bdx * bdx + bdz * bdz;
+                if d2 < best_d2 { best_d2 = d2; best_bi = bi; }
+            }
+            let engage = best_d2 < 650.0 && ((st.tick / 240) % 4 != 3);
+            let aim_x = if engage { st.bots[best_bi].px } else { 32.0 + sin(t * 0.5) * 14.0 };
+            let aim_y = if engage { st.bots[best_bi].py + 1.0 } else { 9.5 };
+            let aim_z = if engage { st.bots[best_bi].pz } else { 32.0 + cos(t * 0.5) * 14.0 };
+            let adx = aim_x - st.player.px; let ady = aim_y - (st.player.py + EYE_H); let adz = aim_z - st.player.pz;
+            let adh = sqrt(adx * adx + adz * adz);
+            var dyaw = atan2(adx, adz) - st.player.yaw;
+            while dyaw > 3.14159 { dyaw -= 6.28318; }
+            while dyaw < -3.14159 { dyaw += 6.28318; }
+            inp.yaw_d = clamp_f32(dyaw * 0.09, -0.045, 0.045);
+            inp.pitch_d = clamp_f32((atan2(ady, if adh < 1.0 { 1.0 } else { adh }) - st.player.pitch) * 0.09, -0.035, 0.035);
+            let wdx = wp.x - st.player.px; let wdz = wp.z - st.player.pz;
+            let sy = sin(st.player.yaw); let cy = cos(st.player.yaw);
+            inp.fwd = clamp_f32((wdx * sy + wdz * cy) * 0.14, -0.70, 0.90);
+            inp.strafe = clamp_f32((wdx * cy - wdz * sy) * 0.14 + sin(t * 1.3) * 0.35, -0.80, 0.80);
+            inp.jump = (st.tick % 130 == 0);
+            if engage && abs(dyaw) < 0.22 && (st.tick % 85 < 2) { inp.fire = true; }
         }
         return inp;
     }
@@ -783,12 +844,34 @@ fn sim_step(st: ArenaSim&, w: world::ArenaWorld&, pinp: const PlayerInput&) {
             } else if pinp.fire && st.player.reload_t <= 0.0 {
                 let can_fire = !st.match_mode || st.player.clip > 0;
                 if can_fire {
-                    let cp = cos(st.player.pitch);
-                    let sp = sin(st.player.pitch);
-                    let dx = sin(st.player.yaw) * cp;
-                    let dy = sp;
-                    let dz = cos(st.player.yaw) * cp;
-                    spawn_rocket(st, -1, st.player.px, st.player.py + EYE_H - 0.12, st.player.pz, dx, dy, dz);
+                    let cp = cos(st.player.pitch); let sp = sin(st.player.pitch);
+                    let sy = sin(st.player.yaw);   let cy = cos(st.player.yaw);
+                    let fx = sy * cp;  let fy = sp;  let fz = cy * cp;
+                    let rx = cy;       let rz = -sy;
+                    let ux = -sy * sp; let uy = cp;  let uz = -cy * sp;
+                    let ex = st.player.px;
+                    let ey = st.player.py + EYE_H - st.player.land_dip;
+                    let ez = st.player.pz;
+                    let t_aim = trace_crosshair_dist(st, w, ex, ey, ez, fx, fy, fz);
+                    if t_aim < 2.2 {
+                        // Point-blank / Rocket Jump straight down: safe centered spawn preserves 5.46x Q3 RJ apex!
+                        let s_off = if t_aim * 0.45 < 0.55 { t_aim * 0.45 } else { 0.55 };
+                        spawn_rocket_at(st, -1, ex + fx * s_off, ey + fy * s_off, ez + fz * s_off, fx, fy, fz);
+                    } else {
+                        // Exact 3D Rocket Launcher muzzle tip (`right=+0.16, up=-0.17, fwd=+0.86`) aimed dead-on at crosshair!
+                        var mx = ex + rx * 0.16 - ux * 0.17 + fx * 0.86;
+                        var my = ey - uy * 0.17 + fy * 0.86;
+                        var mz = ez + rz * 0.16 - uz * 0.17 + fz * 0.86;
+                        if world::voxel_solid(w, floor(mx) as! i64, floor(my) as! i64, floor(mz) as! i64) {
+                            mx = ex + fx * 0.50; my = ey + fy * 0.50; mz = ez + fz * 0.50;
+                        }
+                        let ax = ex + fx * t_aim - mx;
+                        let ay = ey + fy * t_aim - my;
+                        let az = ez + fz * t_aim - mz;
+                        let alen = sqrt(ax * ax + ay * ay + az * az);
+                        let inv_a = if alen > 0.01 { 1.0 / alen } else { 1.0 };
+                        spawn_rocket_at(st, -1, mx, my, mz, ax * inv_a, ay * inv_a, az * inv_a);
+                    }
                     st.player.reload_t = ROCKET_CD;
                     st.player.recoil = 0.85;
                     st.player.recoil_vel = 5.5;

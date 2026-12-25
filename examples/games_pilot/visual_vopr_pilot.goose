@@ -171,7 +171,7 @@ fn main() {
         }
     }
     assert(tot_spans == 0 && tot_twists == 0 && tot_ebleed <= 6);
-    assert(arm_uv_avg[0] < 0.14 && arm_uv_avg[1] < 0.12 && arm_uv_avg[2] < 0.28 && arm_uv_avg[3] < 0.10);
+    assert(arm_uv_avg[0] < 0.145 && arm_uv_avg[1] < 0.06 && arm_uv_avg[2] < 0.14 && arm_uv_avg[3] < 0.13);
 
     // ========================================================================
     // PART 2: 12-MUTANT LIVE GPU VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY PROOF!

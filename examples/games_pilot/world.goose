@@ -30,6 +30,7 @@ const MAT_CATWALK:    u8 = 9; // Upper brutalist steel catwalk
 // In-world planar display / ad billboard quad (`5` static surfaces: 3 billboards + 1 video screen + 1 live CCTV Jumbotron)
 const MAX_STATIC_QUADS: i64 = 5;
 const MAX_BANNER_CRATERS: i64 = 8;
+const MAX_WORLD_CRATERS:  i64 = 8;
 const QUAD_KIND_BILLBOARD: u32 = 1;
 const QUAD_KIND_VIDEO_AD:  u32 = 2;
 const QUAD_KIND_CCTV:      u32 = 3;
@@ -54,6 +55,14 @@ struct BannerCrater {
     seed:    f32  = 0.0, // jagged rip noise seed
 }
 
+struct WorldCrater {
+    active: bool = false,
+    cx:     f32  = 0.0,
+    cy:     f32  = 0.0,
+    cz:     f32  = 0.0,
+    rad:    f32  = 1.5,
+}
+
 root struct ArenaWorld {
     macro_grid:           u32[2048]       = [0; 2048],   // 0=empty, (id+1)=L1 brick index
     bricks:               u32[16384]      = [0; 16384],  // MAX_BRICKS * 16 u32 (4 voxels/u32)
@@ -61,6 +70,8 @@ root struct ArenaWorld {
     quads:                WorldQuad[5]    = [WorldQuad {}; 5],
     banner_craters:       BannerCrater[8] = [BannerCrater {}; 8],
     crater_head:          i64             = 0,
+    world_craters:        WorldCrater[MAX_WORLD_CRATERS] = [WorldCrater {}; MAX_WORLD_CRATERS],
+    wcrater_head:         i64             = 0,
     banner_holes_punched: i64             = 0,
     carved_vox:           i64             = 0,
     rev:                  u64             = 1,
@@ -172,6 +183,9 @@ fn carve_sphere(w: ArenaWorld&, cx: f32, cy: f32, cz: f32, radius: f32) -> i64 {
                 }
             }
         }
+        let wslot = w.wcrater_head % MAX_WORLD_CRATERS;
+        w.wcrater_head += 1;
+        w.world_craters[wslot] = WorldCrater { active: true, cx: cx, cy: cy, cz: cz, rad: radius };
         w.carved_vox += carved;
         w.rev += 1;
         w.dirty_gpu = true;
@@ -224,8 +238,10 @@ fn build_sector09(w: ArenaWorld&) {
     w.brick_count = 0;
     w.carved_vox = 0;
     w.crater_head = 0;
+    w.wcrater_head = 0;
     w.banner_holes_punched = 0;
     for i in 0..MAX_BANNER_CRATERS { w.banner_craters[i] = BannerCrater {}; }
+    for i in 0..MAX_WORLD_CRATERS  { w.world_craters[i] = WorldCrater {}; }
 
     // 1. Rain-slick wet obsidian lower plaza floor (y = 0) + hot molten central reactor ring!
     fill_box(w, 0, 0, 0, WX, 1, WZ, MAT_WET_FLOOR);
