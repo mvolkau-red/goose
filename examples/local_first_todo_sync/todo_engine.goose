@@ -1,8 +1,7 @@
 // Stage 47D: Single-Codebase Local-First Verified Todo & KV Engine (`examples/local_first_todo_sync/todo_engine.goose`).
 // Compiles identically to BOTH native server AND `<200 KiB` browser `wasm32` reactor (`--target wasm32-wasi --shared --flat-c-abi`)!
 // Backed by `GforkCore` over `OpfsBlockDev` (`FileSystemSyncAccessHandle`, 0 IndexedDB, 0 COOP/COEP).
-import std, os, sim, dictionary, storage_sim, gfork_core;
-import sync_wasm from "../../packages/gfork_sm";
+import std, os, sim, dictionary, storage_sim, gfork_core, gfork_sm.sync_wasm;
 
 var g_state = sync_wasm::LocalSyncState {};
 var g_core = gfork_core::GforkCore {};

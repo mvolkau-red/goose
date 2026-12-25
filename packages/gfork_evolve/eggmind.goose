@@ -3,7 +3,7 @@
 // Evaluated with `vsimd::fma_f32x8` (`0` heap allocs); strictly applied AFTER §8.2 shield bans.
 namespace gfork_evolve;
 
-import egraph, vsimd;
+import std, egraph, vsimd, gfork_ml;
 
 const EGGMIND_SCHED_ALGEBRAIC:  i64 = 0;
 const EGGMIND_SCHED_BITVEC:     i64 = 1;
@@ -911,4 +911,55 @@ fn eggmind_predict_schedule(g: const egraph::EGraph&, nan_shield: bool = false,
     var feats: f32[16] = [0.0; 16];
     eggmind_extract_features(g, nan_shield, bnd_shield, feats);
     return eggmind_predict_from_features(feats);
+}
+
+// `CP-195r`: Export & run distilled `16 -> 64 -> 4` `EggMind` schedule head in canonical BLAKE3-signed `.gfm` v2 format!
+fn eggmind_export_gfm_v2(out_blob: u8[>..]&) -> bool {
+    var w1: f64[>..] = [];
+    var b1: f64[>..] = [];
+    var w2: f64[>..] = [];
+    var b2: f64[>..] = [];
+    w1.resize(64 * 16, 0.0);
+    b1.resize(64, 0.0);
+    w2.resize(4 * 64, 0.0);
+    b2.resize(4, 0.0);
+    for i in 0..(64 * 16) { w1[i] = EGGMIND_W1[i]; }
+    for i in 0..64 { b1[i] = EGGMIND_B1[i]; }
+    // Fold W3 * (W2 * h1 + B2) + B3 linear head projection into 1-hidden-layer `.gfm` v2 artifact.
+    for c in 0..4 {
+        var bc: f64 = EGGMIND_B3[c];
+        for m in 0..64 { bc += (EGGMIND_W3[c * 64 + m] as f64) * EGGMIND_B2[m]; }
+        b2[c] = bc;
+        for h in 0..64 {
+            var acc: f64 = 0.0;
+            for m in 0..64 { acc += (EGGMIND_W3[c * 64 + m] as f64) * EGGMIND_W2[m * 64 + h]; }
+            w2[c * 64 + h] = acc;
+        }
+    }
+    return gfork_ml::gfm_encode_mlp(16, 64, 4, gfork_ml::ACT_RELU, w1[..], b1[..], w2[..], b2[..], out_blob);
+}
+
+fn eggmind_predict_from_gfm_v2(blob: const u8[:], x: const f32[16]&) -> i64, bool {
+    var mlp = gfork_ml::GfmMlp {};
+    if !gfork_ml::gfm_decode_mlp(blob, mlp) || mlp.in_d != 16 || mlp.out_d != 4 {
+        return EGGMIND_SCHED_FULL, false;
+    }
+    for i in 0..16 {
+        if !(x[i] * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, true; }
+    }
+    var h1: f64[>..] = [];
+    h1.resize(mlp.hid_d, 0.0);
+    for o in 0..mlp.hid_d {
+        var acc = mlp.b1[o];
+        for k in 0..16 { acc += mlp.w1[o * 16 + k] * x[k]; }
+        h1[o] = if acc > 0.0 { acc } else { 0.0 };
+    }
+    var best_cls: i64 = EGGMIND_SCHED_FULL;
+    var best_val: f64 = -1.0e300;
+    for c in 0..4 {
+        var acc = mlp.b2[c];
+        for h in 0..mlp.hid_d { acc += mlp.w2[c * mlp.hid_d + h] * h1[h]; }
+        if acc > best_val { best_val = acc; best_cls = c; }
+    }
+    return best_cls, true;
 }

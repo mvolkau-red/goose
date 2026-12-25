@@ -8,6 +8,7 @@
 namespace gfork_mem;
 
 import std, blake3, egraph;
+import gfork_pack.riblt;
 
 // Reuses canonical `gfork_mem::EFF_*` bitmask constants from `code_index.goose`!
 const MERGE_CLEAN:             u8 = 0;
@@ -263,4 +264,15 @@ fn sem_merge_3way(base: const DeclUnit[:], ours: const DeclUnit[:], theirs: cons
     }
     blake3::hash_into(hbuf[..], out.proof_digest);
     return out.ok;
+}
+
+// `CP-195r`: 1-RTT $O(d)$-wire `RIBLT` declaration-ID diff between two semantic branches.
+fn sem_merge_riblt_diff_ids(ours: const DeclUnit[:], theirs: const DeclUnit[:],
+                            only_ours: u64[>..]&, only_theirs: u64[>..]&,
+                            max_syms: i64 = 4096) -> i64, bool {
+    var o_ids: u64[>..] = [];
+    var t_ids: u64[>..] = [];
+    for d in ours { o_ids.push(d.id); }
+    for d in theirs { t_ids.push(d.id); }
+    return riblt::reconcile_adaptive(o_ids[..], t_ids[..], only_ours, only_theirs, max_syms);
 }

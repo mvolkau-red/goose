@@ -3431,11 +3431,80 @@ pure fn f64_to_sortable_u64(x: f64) -> u64 { return f64_bits_to_sortable(float_t
 pure fn sortable_u64_to_f64(u: u64) -> f64 { return float_text::f64_from_bits(sortable_to_f64_bits(u)); }
 
 // Single-scratch fused 8-bit LSD Radix Sort for unsigned/signed ints & totalOrder floats:
-// single-pass multi-histogram (`u32` bins) + skips constant byte lanes + exactly 1 `tmp: T[>..]` alloc.
+// `53A-NARROW-SIMD`: uses 4-lane `+64B`-staggered anti-STLF histogram banks (stride `272` u32 = `1088 B`,
+// `4 * 1088 = 4352 B <= 16 KiB` L1D) for `n >= 4096`, and single-pass multi-histogram for `n < 4096`.
 fn radix_sort_keyed<T, U, KeyFn>(a: T[:], passes: i64, zero_t: T) {
     let n = a.len;
     if n <= 1 { return; }
     assert(n < 2147483648);
+    if n >= 4096 {
+        var or_all:  U = 0;
+        var and_all: U = ~0;
+        var i: i64 = 0;
+        while i + 4 <= n {
+            let k0: U = KeyFn(a[i]);
+            let k1: U = KeyFn(a[i + 1]);
+            let k2: U = KeyFn(a[i + 2]);
+            let k3: U = KeyFn(a[i + 3]);
+            or_all |= (k0 | k1) | (k2 | k3);
+            and_all &= (k0 & k1) & (k2 & k3);
+            i += 4;
+        }
+        while i < n {
+            let k: U = KeyFn(a[i]);
+            or_all |= k;
+            and_all &= k;
+            i += 1;
+        }
+        let diff = or_all ^ and_all;
+        if diff == 0 { return; }
+        var tmp: T[>..] = [];
+        tmp.resize(n, zero_t);
+        var hist4: u32[1088] = [0; 1088]; // 4 banks x 272 u32 (`+64B` stagger, `4352 B <= 16 KiB`)
+        var hist:  u32[256]  = [0; 256];
+        var in_a = true;
+        for pass in 0..passes {
+            let shift = (pass * 8) as! U;
+            if ((diff >> shift) & 255) == 0 { continue; }
+            for z in 0..1088 { hist4[z] = 0; }
+            let src = if in_a { a } else { tmp[..] };
+            var j: i64 = 0;
+            while j + 4 <= n {
+                hist4[((KeyFn(src[j])     >> shift) & 255) as! i64]       += 1;
+                hist4[272 + ((KeyFn(src[j + 1]) >> shift) & 255) as! i64] += 1;
+                hist4[544 + ((KeyFn(src[j + 2]) >> shift) & 255) as! i64] += 1;
+                hist4[816 + ((KeyFn(src[j + 3]) >> shift) & 255) as! i64] += 1;
+                j += 4;
+            }
+            while j < n { hist4[((KeyFn(src[j]) >> shift) & 255) as! i64] += 1; j += 1; }
+            var sum: u32 = 0;
+            for b in 0..256 {
+                let c = (hist4[b] + hist4[272 + b]) + (hist4[544 + b] + hist4[816 + b]);
+                hist[b] = sum;
+                sum += c;
+            }
+            if in_a {
+                for x in a {
+                    let k: U = KeyFn(x);
+                    let b = ((k >> shift) & 255) as! i64;
+                    let dst = hist[b] as i64;
+                    tmp[dst] = x;
+                    hist[b] = (dst + 1) as! u32;
+                }
+            } else {
+                for x in tmp {
+                    let k: U = KeyFn(x);
+                    let b = ((k >> shift) & 255) as! i64;
+                    let dst = hist[b] as i64;
+                    a[dst] = x;
+                    hist[b] = (dst + 1) as! u32;
+                }
+            }
+            in_a = !in_a;
+        }
+        if !in_a { copy_from(a, tmp[..]); }
+        return;
+    }
     var hist:    u32[2048] = [0; 2048];
     var or_all:  U         = 0;
     var and_all: U         = ~0;

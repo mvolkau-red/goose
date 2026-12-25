@@ -5,6 +5,7 @@
 namespace gfork_mem;
 
 import std, os, binary, blake3, crypto, sim, storage_sim, gfork_core, gfork_columns, gfork_crdt;
+import gfork_pack.riblt;
 import mem_store;
 
 const GFMEM_MAGIC:   u32 = 0x4D4D4647; // "GFMM"
@@ -296,4 +297,30 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
         imported += 1;
     }
     return imported, true;
+}
+
+// `CP-195r`: 1-RTT $O(d)$-wire `RIBLT` set reconciliation over `AWSet` live node IDs.
+fn sync_collect_live_ids(r: const MemSyncReplica&, out: u64[>..]&) {
+    out.clear();
+    for e in r.live_nodes.dk.entries {
+        var dup = false;
+        for x in out { if x == e.val { dup = true; break; } }
+        if !dup { out.push(e.val); }
+    }
+}
+
+fn sync_riblt_sketch(r: const MemSyncReplica&, n_syms: i64, out_syms: riblt::CodedSymbol[>..]&) {
+    var ids: u64[>..] = [];
+    sync_collect_live_ids(r, ids);
+    riblt::encode_prefix(ids[..], n_syms, out_syms);
+}
+
+fn sync_riblt_reconcile(local_r: const MemSyncReplica&, remote_r: const MemSyncReplica&,
+                        only_local: u64[>..]&, only_remote: u64[>..]&,
+                        max_syms: i64 = 4096) -> i64, bool {
+    var l_ids: u64[>..] = [];
+    var r_ids: u64[>..] = [];
+    sync_collect_live_ids(local_r, l_ids);
+    sync_collect_live_ids(remote_r, r_ids);
+    return riblt::reconcile_adaptive(l_ids[..], r_ids[..], only_local, only_remote, max_syms);
 }

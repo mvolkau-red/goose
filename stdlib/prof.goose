@@ -1372,6 +1372,80 @@ fn audit_scaling<F1: fn(), F2: fn()>(n1: f64, n2: f64, max_exp: f64, iters: i64 
     };
 }
 
+// `53A-ZEDC-HARDEN` (#3 / `EXP-Z4`): Anti-vacuity Big-O scaling auditor!
+// Passes `black_box(n)` IN and sinks `black_box(ret)` OUT so LLVM/GCC cannot DCE or hoist `F(n)`,
+// prefers hardware retired instructions (`PmuSample.instructions`) when available with `clock_ns`
+// fallback, and optionally enforces `alloc_prof_ops() <= max_alloc_ops` per invocation!
+struct ScalingPmuAudit {
+    metric1:      f64  = 0.0,
+    metric2:      f64  = 0.0,
+    emp_exp:      f64  = 0.0,
+    used_hw_pmu:  bool = false,
+    alloc_ops_n2: i64  = 0,
+    sink:         u64  = 0,
+    passed:       bool = false,
+}
+
+fn audit_scaling_pmu<F: fn(i64) -> u64>(n1: i64, n2: i64, max_exp: f64,
+                                        iters: i64 = 16, max_alloc_ops: i64 = -1) -> ScalingPmuAudit {
+    if n1 <= 0 || n2 <= n1 || !is_finite(max_exp) { return ScalingPmuAudit {}; }
+    let k = max(4, iters);
+    var sink: u64 = 0;
+    for _ in 0..4 {
+        sink ^= black_box(F(black_box(n1)));
+        sink ^= black_box(F(black_box(n2)));
+    }
+    let pg = pmu_group_open();
+    defer { pmu_group_close(pg); }
+    var i1_s: i64[>..] = []; var i2_s: i64[>..] = [];
+    var t1_s: i64[>..] = []; var t2_s: i64[>..] = [];
+    var pmu_ok = true;
+    var alloc_n2: i64 = 0;
+    for i in 0..k {
+        var s1 = PmuSample {};
+        var s2 = PmuSample {};
+        if (i & 1) == 0 {
+            pmu_group_begin(pg);
+            let r1 = F(black_box(n1));
+            s1 = pmu_group_end(pg);
+            sink ^= black_box(r1);
+            alloc_prof_reset();
+            pmu_group_begin(pg);
+            let r2 = F(black_box(n2));
+            s2 = pmu_group_end(pg);
+            alloc_n2 += alloc_prof_ops();
+            sink ^= black_box(r2);
+        } else {
+            alloc_prof_reset();
+            pmu_group_begin(pg);
+            let r2 = F(black_box(n2));
+            s2 = pmu_group_end(pg);
+            alloc_n2 += alloc_prof_ops();
+            sink ^= black_box(r2);
+            pmu_group_begin(pg);
+            let r1 = F(black_box(n1));
+            s1 = pmu_group_end(pg);
+            sink ^= black_box(r1);
+        }
+        if !s1.hw_pmu_ok || !s2.hw_pmu_ok || s1.instructions <= 0 || s2.instructions <= 0 { pmu_ok = false; }
+        i1_s.push(s1.instructions); i2_s.push(s2.instructions);
+        t1_s.push(max(1, s1.elapsed_ns)); t2_s.push(max(1, s2.elapsed_ns));
+    }
+    sort(i1_s[..]); sort(i2_s[..]);
+    sort(t1_s[..]); sort(t2_s[..]);
+    let mid = k / 2;
+    let m1 = if pmu_ok { max(1.0, i1_s[mid] as f64) } else { max(1.0, t1_s[mid] as f64) };
+    let m2 = if pmu_ok { max(1.0, i2_s[mid] as f64) } else { max(1.0, t2_s[mid] as f64) };
+    let ex = log(m2 / m1) / log((n2 as f64) / (n1 as f64));
+    let avg_alloc = alloc_n2 / k;
+    let alloc_ok = max_alloc_ops < 0 || alloc_n2 <= max_alloc_ops * k;
+    return ScalingPmuAudit {
+        metric1: m1, metric2: m2, emp_exp: ex,
+        used_hw_pmu: pmu_ok, alloc_ops_n2: avg_alloc, sink: sink,
+        passed: is_finite(ex) && ex <= max_exp && alloc_ok,
+    };
+}
+
 // ============================================================================
 // CP-203: Natural Open-Loop & Storage Instrumentation (`HdrHist`, `OpenLoopPacer`,
 // `proc_sched_stats`, & `io_amp_report` — 0 allocs, <= 8 KiB!)

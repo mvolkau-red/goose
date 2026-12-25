@@ -572,6 +572,29 @@ fn argtopk_desc<T>(src: const T[:], k: i64, idx_out: i64[>..]&) {
     sort(idx_out[..]) { a, b => src[a] > src[b] || (src[a] == src[b] && a < b) };
 }
 
+// Shared 8-bit LSD radix histogram pass (`53A-NARROW-SIMD`: 4-lane `+64B`-staggered anti-STLF banks
+// of stride `264` i64 = `2112 B` breaking the `2048 B` 2K alias, `4 * 2112 = 8448 B <= 16 KiB` L1D for `n >= 4096`).
+fn argsort_radix_hist<U>(skeys: const U[:], idx_out: const i64[:], sh: U,
+                         cnt: i64[256]&, cnt4: i64[1056]&) {
+    let n = skeys.len;
+    if n >= 4096 {
+        for z in 0..1056 { cnt4[z] = 0; }
+        var i: i64 = 0;
+        while i + 4 <= n {
+            cnt4[((skeys[idx_out[i]]     >> sh) & 255) as! i64]       += 1;
+            cnt4[264 + ((skeys[idx_out[i + 1]] >> sh) & 255) as! i64] += 1;
+            cnt4[528 + ((skeys[idx_out[i + 2]] >> sh) & 255) as! i64] += 1;
+            cnt4[792 + ((skeys[idx_out[i + 3]] >> sh) & 255) as! i64] += 1;
+            i += 4;
+        }
+        while i < n { cnt4[((skeys[idx_out[i]] >> sh) & 255) as! i64] += 1; i += 1; }
+        for b in 0..256 { cnt[b] = (cnt4[b] + cnt4[264 + b]) + (cnt4[528 + b] + cnt4[792 + b]); }
+    } else {
+        for b in 0..256 { cnt[b] = 0; }
+        for i in 0..n { cnt[((skeys[idx_out[i]] >> sh) & 255) as! i64] += 1; }
+    }
+}
+
 // Stable 8-bit LSD radix argsort for 32-bit sortable keys (4 passes, O(N) linear time).
 fn argsort_radix_u32(skeys: const u32[:], idx_out: i64[>..]&) {
     let n = skeys.len;
@@ -580,10 +603,10 @@ fn argsort_radix_u32(skeys: const u32[:], idx_out: i64[>..]&) {
     var tmp: i64[>..] = [];
     tmp.resize(n, 0);
     var cnt: i64[256] = [0; 256];
+    var cnt4: i64[1056] = [0; 1056];
     for pass in 0..4 {
         let sh = (pass * 8) as! u32;
-        for b in 0..256 { cnt[b] = 0; }
-        for i in 0..n { cnt[((skeys[idx_out[i]] >> sh) & 255) as i64] += 1; }
+        argsort_radix_hist(skeys, idx_out[..], sh, cnt, cnt4);
         var sum: i64 = 0;
         var skip = false;
         for b in 0..256 {
@@ -611,10 +634,10 @@ fn argsort_radix_u64(skeys: const u64[:], idx_out: i64[>..]&) {
     var tmp: i64[>..] = [];
     tmp.resize(n, 0);
     var cnt: i64[256] = [0; 256];
+    var cnt4: i64[1056] = [0; 1056];
     for pass in 0..8 {
         let sh = (pass * 8) as! u64;
-        for b in 0..256 { cnt[b] = 0; }
-        for i in 0..n { cnt[((skeys[idx_out[i]] >> sh) & 255) as i64] += 1; }
+        argsort_radix_hist(skeys, idx_out[..], sh, cnt, cnt4);
         var sum: i64 = 0;
         var skip = false;
         for b in 0..256 {

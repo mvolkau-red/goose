@@ -211,3 +211,13 @@ fn usage<T>(prog: const u8[:]) -> u8[>..] {
     }
     return out;
 }
+
+// Stage 53A (`CP-209`): Shared common CLI flag parser (`-h`/`--help`, `--json`/`--format=json`, `--format=text`).
+enum CommonFlag { None, Help, FormatJson, FormatText }
+
+pure fn parse_common_flag(arg: const u8[:]) -> CommonFlag {
+    if arg == "-h" || arg == "--help" { return CommonFlag.Help; }
+    if arg == "--json" || arg == "--format=json" { return CommonFlag.FormatJson; }
+    if arg == "--format=text" { return CommonFlag.FormatText; }
+    return CommonFlag.None;
+}

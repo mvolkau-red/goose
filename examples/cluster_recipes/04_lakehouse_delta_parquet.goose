@@ -1,7 +1,6 @@
 // Cluster Recipe 04 (`45B` 0-Avro Open Lakehouse): Hive-Partitioned S3 Parquet +
 // Atomic Delta Lake NDJSON `_delta_log/` (`0` Avro, `0` JVM!).
-import std, storage_sim, gfork_columns;
-import lakehouse_relays from "../../packages/gfork_bridge";
+import std, csr, storage_sim, gfork_columns, gfork_bridge.lakehouse_relays;
 
 fn main() {
     var s3 = storage_sim::SimS3 {};
@@ -23,9 +22,9 @@ fn main() {
     assert(gfork_relays::delta_commit_add(s3, "lake/events", 1, "dt=2026-12-22/part-001.parquet", sz1, 4, 1700000005000));
     assert(gfork_relays::delta_commit_remove(s3, "lake/events", 2, "dt=2026-12-21/part-000.parquet", 1700000009000));
 
-    var pbuf: u8[>..] = []; var poffs: i64[>..] = []; var plens: i64[>..] = [];
-    let vers = gfork_relays::delta_list_active_files(s3, "lake/events", pbuf, poffs, plens);
-    assert(vers == 3 && poffs.len == 1);
-    assert(pbuf[poffs[0]..poffs[0] + plens[0]] == "dt=2026-12-22/part-001.parquet");
+    var active = csr::CsrBytes {};
+    let vers = gfork_relays::delta_list_active_files(s3, "lake/events", active);
+    assert(vers == 3 && csr::csr_len(active) == 1);
+    assert(csr::csr_get(active, 0) == "dt=2026-12-22/part-001.parquet");
     print("PASS: recipe_04_lakehouse_delta_parquet");
 }

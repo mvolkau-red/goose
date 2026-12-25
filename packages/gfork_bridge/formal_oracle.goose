@@ -5,7 +5,7 @@
 //   - `50C` `elle` transactional anomaly & durability detector (`ANOM_DURABILITY` + Adya DSG cycles)
 //   - `50C` `linearize::check_partitioned` Porcupine linearizability checker
 //   - `51B` `vopr_multiverse::multiverse_hunt` Antithesis-class 64-snapshot coverage-guided DST!
-import std, elle, linearize, gfork_opt;
+import std, binary, elle, linearize, gfork_opt;
 
 namespace formal_oracle;
 
@@ -51,28 +51,68 @@ fn multiverse_hunt_builtin(seed: u64, max_steps: i64) -> i64 {
 }
 
 // ---- Polyglot C-ABI Exports (for `goose bindgen`: C#, Java, Python, TS/WASM, Go, Rust) ----
+// `CP-204r` Multi-op session oracle: groups operations sharing the same `ops_tx_id[i]` into ONE
+// Elle transaction (fixing `:68` 1-op-per-tx blind spot so multi-op RYW / MR / G1c / G2 sessions verify!).
 // Returns bitmask: 0 = PASS; -1 = invalid input; bit 0 = non-linearizable;
 // bit 1 = ANOM_DURABILITY; bits 2..15 = other Elle anomalies.
-export fn gfork_oracle_check_trace(ops_kind: const i64[:], ops_key: const i64[:], ops_val: const i64[:],
-                                   ops_res: const i64[:], ops_call_t: const i64[:], ops_ret_t: const i64[:],
-                                   crash_t: i64, dur_keys: const i64[:], dur_vals: const i64[:]) -> i64 {
+fn check_session_trace_impl(ops_tx_id: const i64[:], ops_kind: const i64[:],
+                            ops_key: const i64[:], ops_val: const i64[:],
+                            ops_res: const i64[:], ops_call_t: const i64[:],
+                            ops_ret_t: const i64[:], crash_t: i64,
+                            dur_keys: const i64[:], dur_vals: const i64[:]) -> i64 {
     let n = ops_kind.len;
-    if ops_key.len != n || ops_val.len != n || ops_res.len != n ||
+    if ops_tx_id.len != n || ops_key.len != n || ops_val.len != n || ops_res.len != n ||
        ops_call_t.len != n || ops_ret_t.len != n || dur_keys.len != dur_vals.len {
         return -1;
     }
+    // Validate ALL ops & durable snapshots upfront (fail closed before Elle/Linearize asserts!).
+    for i in 0..n {
+        if ops_call_t[i] < 0 || ops_ret_t[i] < ops_call_t[i] || (ops_kind[i] != 0 && ops_kind[i] != 1) {
+            return -1;
+        }
+        if ops_kind[i] == 0 && ops_val[i] <= 0 { return -1; }
+        if ops_kind[i] == 1 && ops_res[i] < 0 { return -1; }
+    }
+    for j in 0..dur_vals.len {
+        if dur_vals[j] < 0 { return -1; }
+    }
     var eh = elle::ElleHistory {};
     var lh = linearize::History<OracleOp, i64> {};
+    // Collect unique `tx_id`s first, then emit each transaction's micro-ops contiguously so
+    // `elle::tx_push_op`'s `tx_idx == h.txs.len - 1` invariant holds even on interleaved sessions (`[1, 2, 1]`)!
+    var uniq_txs: i64[>..] = [];
     for i in 0..n {
-        if ops_call_t[i] < 0 || ops_ret_t[i] < ops_call_t[i] || (ops_kind[i] != 0 && ops_kind[i] != 1) { return -1; }
-        let tx = elle::tx_begin(eh, i, ops_call_t[i], ops_ret_t[i], elle::TxStatus.Committed);
+        let tid = ops_tx_id[i];
+        var seen = false;
+        for u in uniq_txs { if u == tid { seen = true; break; } }
+        if !seen { uniq_txs.push(tid); }
+    }
+    for tid in uniq_txs {
+        var t_lo: i64 = 0;
+        var t_hi: i64 = 0;
+        var first = true;
+        for i in 0..n {
+            if ops_tx_id[i] != tid { continue; }
+            if first || ops_call_t[i] < t_lo { t_lo = ops_call_t[i]; }
+            if first || ops_ret_t[i] > t_hi { t_hi = ops_ret_t[i]; }
+            first = false;
+        }
+        let tx = elle::tx_begin(eh, tid, t_lo, t_hi, elle::TxStatus.Committed);
+        for i in 0..n {
+            if ops_tx_id[i] != tid { continue; }
+            if ops_kind[i] == 0 {
+                elle::tx_write_reg(eh, tx, ops_key[i], ops_val[i]);
+            } else {
+                elle::tx_read_reg(eh, tx, ops_key[i], ops_res[i]);
+            }
+        }
+    }
+    for i in 0..n {
         if ops_kind[i] == 0 {
-            elle::tx_write_reg(eh, tx, ops_key[i], ops_val[i]);
-            linearize::record(lh, i, ops_call_t[i], ops_ret_t[i],
+            linearize::record(lh, ops_tx_id[i], ops_call_t[i], ops_ret_t[i],
                               OracleOp { kind: 0, key: ops_key[i], val: ops_val[i] }, ops_res[i]);
         } else {
-            elle::tx_read_reg(eh, tx, ops_key[i], ops_res[i]);
-            linearize::record(lh, i, ops_call_t[i], ops_ret_t[i],
+            linearize::record(lh, ops_tx_id[i], ops_call_t[i], ops_ret_t[i],
                               OracleOp { kind: 1, key: ops_key[i], val: 0 }, ops_res[i]);
         }
     }
@@ -90,6 +130,53 @@ export fn gfork_oracle_check_trace(ops_kind: const i64[:], ops_key: const i64[:]
     let other = erep.anomalies & (~elle::ANOM_DURABILITY);
     if other != 0 { mask |= ((other as i64) & 0x3FFF) << 2; }
     return mask;
+}
+
+export fn gfork_oracle_check_session_trace(ops_tx_id: const i64[:], ops_kind: const i64[:],
+                                           ops_key: const i64[:], ops_val: const i64[:],
+                                           ops_res: const i64[:], ops_call_t: const i64[:],
+                                           ops_ret_t: const i64[:], crash_t: i64,
+                                           dur_keys: const i64[:], dur_vals: const i64[:]) -> i64 {
+    return check_session_trace_impl(ops_tx_id, ops_kind, ops_key, ops_val, ops_res,
+                                    ops_call_t, ops_ret_t, crash_t, dur_keys, dur_vals);
+}
+
+// Legacy 1-op-per-tx export preserved for backward compatibility (delegates to `check_session_trace_impl`).
+export fn gfork_oracle_check_trace(ops_kind: const i64[:], ops_key: const i64[:], ops_val: const i64[:],
+                                   ops_res: const i64[:], ops_call_t: const i64[:], ops_ret_t: const i64[:],
+                                   crash_t: i64, dur_keys: const i64[:], dur_vals: const i64[:]) -> i64 {
+    var tx_ids: i64[>..] = [];
+    tx_ids.resize(ops_kind.len, 0);
+    for i in 0..ops_kind.len { tx_ids[i] = i; }
+    return check_session_trace_impl(tx_ids[..], ops_kind, ops_key, ops_val, ops_res,
+                                    ops_call_t, ops_ret_t, crash_t, dur_keys, dur_vals);
+}
+
+// `CP-204r` Arrow C-Data-Interface flat columnar buffer adapter (`7 x n_rows` contiguous LE `i64` columns:
+// `[tx_id, kind, key, val, res, call_t, ret_t]`) for zero-overhead polyglot ArrowArray SDK traces!
+export fn gfork_oracle_check_arrow_trace(arrow_cols: const u8[:], n_rows: i64, crash_t: i64,
+                                         dur_keys: const i64[:], dur_vals: const i64[:]) -> i64 {
+    if n_rows < 0 || n_rows > 1000000 || arrow_cols.len != n_rows * 7 * 8 { return -1; }
+    var tx_ids: i64[>..] = []; tx_ids.resize(n_rows, 0);
+    var kinds:  i64[>..] = []; kinds.resize(n_rows, 0);
+    var keys:   i64[>..] = []; keys.resize(n_rows, 0);
+    var vals:   i64[>..] = []; vals.resize(n_rows, 0);
+    var ress:   i64[>..] = []; ress.resize(n_rows, 0);
+    var ct:     i64[>..] = []; ct.resize(n_rows, 0);
+    var rt:     i64[>..] = []; rt.resize(n_rows, 0);
+    let stride = n_rows * 8;
+    for i in 0..n_rows {
+        let o = i * 8;
+        tx_ids[i] = binary::u64le(arrow_cols, o) as! i64;
+        kinds[i]  = binary::u64le(arrow_cols, stride + o) as! i64;
+        keys[i]   = binary::u64le(arrow_cols, stride * 2 + o) as! i64;
+        vals[i]   = binary::u64le(arrow_cols, stride * 3 + o) as! i64;
+        ress[i]   = binary::u64le(arrow_cols, stride * 4 + o) as! i64;
+        ct[i]     = binary::u64le(arrow_cols, stride * 5 + o) as! i64;
+        rt[i]     = binary::u64le(arrow_cols, stride * 6 + o) as! i64;
+    }
+    return check_session_trace_impl(tx_ids[..], kinds[..], keys[..], vals[..],
+                                    ress[..], ct[..], rt[..], crash_t, dur_keys, dur_vals);
 }
 
 export fn gfork_oracle_multiverse_hunt(seed: u64, max_steps: i64) -> i64 {

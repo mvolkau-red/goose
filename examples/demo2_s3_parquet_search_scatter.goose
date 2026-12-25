@@ -3,8 +3,7 @@
 //   - Multi-partition S3 Parquet lakehouse with row-group min/max zone-map skipping (`<15%` S3 bytes scanned!)
 //   - Stateless `S3Lease` partition claiming across independent workers (0 idle cluster cost!)
 //   - Cross-shard `gfork_search::rrf_fuse` hybrid dense+lexical merge -> zero-copy `arrow_ipc::write_stream` + Flight-lite H2
-import std, time, csr, storage_sim, gfork_columns, parquet, arrow_ipc, gfork_search, shard_router, web_rt;
-import lakehouse_relays from "../packages/gfork_bridge";
+import std, time, csr, storage_sim, gfork_columns, parquet, arrow_ipc, gfork_search, shard_router, web_rt, gfork_bridge.lakehouse_relays;
 
 fn main() {
     var s3 = storage_sim::SimS3 {};

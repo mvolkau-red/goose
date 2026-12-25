@@ -61,6 +61,30 @@ fn commit_step<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&,
     return lsn, true, true;
 }
 
+// Stage 53A (`CP-209`): Ergonomic struct options & result wrappers over `commit_step`.
+struct CommitOpts {
+    obj_id:             const u8[:] = "",
+    idem_id:            const u8[:] = "",
+    new_state:          const u8[:] = "",
+    outbox_id:          const u8[:] = "",
+    outbox_payload:     const u8[:] = "",
+    visible_at_wall_ns: i64         = 0,
+}
+
+struct CommitRes {
+    lsn:     u64  = 0,
+    applied: bool = false,
+    ok:      bool = false,
+}
+
+fn commit_step_opts<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                       opts: CommitOpts) -> CommitRes {
+    let lsn, applied, ok = commit_step(kv, core, dev, s,
+                                       opts.obj_id, opts.idem_id, opts.new_state,
+                                       opts.outbox_id, opts.outbox_payload, opts.visible_at_wall_ns);
+    return CommitRes { lsn: lsn, applied: applied, ok: ok };
+}
+
 fn load_state<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                  obj_id: const u8[:], out_state: u8[>..]&) -> bool, bool {
     out_state.clear();

@@ -584,7 +584,8 @@ fn main() {
             else if a == "--human-readable" { opts.human = true; }
             else if a == "--total" { opts.show_total = true; }
             else if a == "--sort" { opts.sort_desc = true; }
-            else if a == "--json" { opts.json_out = true; }
+            else if a == "--json" || a == "--format=json" { opts.json_out = true; }
+            else if a == "--format=text" { opts.json_out = false; }
             else if a == "--max-depth" && i < av.len {
                 let v, ok = fs::parse_nonneg_i64(av[i]);
                 if !ok { write_stderr("gdu: invalid --max-depth\n"); exit(2); }

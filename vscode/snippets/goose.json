@@ -16,5 +16,10 @@
   "Defer": { "prefix": "defer", "body": "defer ${1:cleanup};$0", "description": "Run a statement when the block ends" },
   "Match": { "prefix": "match", "body": ["match ${1:value} {", "\t${2:Variant} ${3:v} => ${4:expression},", "\t$0", "}"], "description": "Pattern match" },
   "Growable array": { "prefix": "grow", "body": "var ${1:items}: ${2:i64}[>..] = [];\n$0", "description": "Grow-only array" },
-  "Grow-shrink array": { "prefix": "growshrink", "body": "var ${1:items}: ${2:i64}[>..<] = [];\n$0", "description": "Grow-shrink array" }
+  "Grow-shrink array": { "prefix": "growshrink", "body": "var ${1:items}: ${2:i64}[>..<] = [];\n$0", "description": "Grow-shrink array" },
+  "Gfork Record": { "prefix": "record", "body": ["#record #policy(read = \"${1:owner}\", write = \"${2:owner}\")", "struct ${3:Item} {", "\t#pk id: i64,", "\t${4:owner_id}: i64,", "\t$0", "}"], "description": "Gfork #record table declaration with policy" },
+  "Gfork View": { "prefix": "view", "body": ["#view(table = \"${1:Item}\", op = \"${2:sum}\", field = \"${3:amount}\")", "struct ${4:ItemTotalView} {}$0"], "description": "Gfork incremental #view declaration" },
+  "Gfork State Machine": { "prefix": "sm", "body": ["#sm::machine", "struct ${1:Machine} {", "\t#pk id: i64 = 1,", "\t$0", "}"], "description": "Gfork verified #sm::machine declaration" },
+  "Gfork Comptime Check": { "prefix": "check", "body": "#check #run checks::${1:cap_budget}(\"${2:fn_name}\", cap::${3:CAP_NONE});$0", "description": "Gfork compile-time Axiom A3 check" },
+  "Gfork Fullstack Wire": { "prefix": "wire", "body": "#insert #run app::wire(app::preset_fullstack(), BUILD_MODE, \"fused\");$0", "description": "Gfork Level-1 fullstack plugin wiring" }
 }

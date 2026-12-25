@@ -2199,6 +2199,22 @@ fn bff_handle_logout<D>(cfg: const BffConfig&, method: const u8[:],
 // (`oidc_bff_login` / `oidc_bff_logout`) + compile-time auth checks.
 // ============================================================================
 
+// Stage 53A (`CP-209`): Default single-call cookie -> VerifiedViewer extractor (fail-closed on missing/invalid session).
+fn bff_extract_viewer<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                         cookie_hdr: const u8[:], now_wall: time::WallSec,
+                         rev_count: i64 = -1) -> VerifiedViewer, bool {
+    var sid: u8[>..] = [];
+    defer secure_zero(sid[..]);
+    if !extract_host_sid(cookie_hdr, sid) { return empty_viewer(), false; }
+    return bff_verify_session(kv, core, dev, s, sid[..], now_wall, rev_count);
+}
+
+fn bff_extract_viewer_sec<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                             cookie_hdr: const u8[:], now_wall_sec: i64,
+                             rev_count: i64 = -1) -> VerifiedViewer, bool {
+    return bff_extract_viewer(kv, core, dev, s, cookie_hdr, time::wall_from_sec(now_wall_sec), rev_count);
+}
+
 trusted fn bff_handle_login_ns(cfg: const BffConfig&, now_ns: i64,
                                out_reply: BffHttpReply&) -> linear PendingAuthTx, bool {
     return bff_handle_login(cfg, time::mono_from_ns(now_ns), out_reply);
@@ -2214,6 +2230,9 @@ fn emit_plugin_wiring() {
     out.append("}\n");
     out.append("fn oidc_bff_logout<KV, C, D, S>(cfg: const oidc::BffConfig&, method: const u8[:], sfs: const u8[:], orig: const u8[:], cookie: const u8[:], kv: KV&, core: C&, dev: D&, s: S&, reply: oidc::BffHttpReply&) -> bool {\n");
     out.append("    return oidc::bff_handle_logout(cfg, method, sfs, orig, cookie, kv, core, dev, s, reply);\n");
+    out.append("}\n");
+    out.append("fn oidc_extract_viewer<KV, C, D, S>(kv: KV&, core: C&, dev: D&, s: S&, cookie: const u8[:], now_wall_sec: i64, rev_count: i64 = -1) -> oidc::VerifiedViewer, bool {\n");
+    out.append("    return oidc::bff_extract_viewer_sec(kv, core, dev, s, cookie, now_wall_sec, rev_count);\n");
     out.append("}\n");
     emit(out[..]);
 }

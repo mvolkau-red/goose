@@ -1,9 +1,7 @@
 // Phase 42 Stage 42D — Shape 2 Flagship: Live Auction (`examples/live_auction.goose`, vs 375 LOC baseline).
 // Single `#sm::machine` + `ProxyBid`/`LotBoard` `#record` + `LotVolumeView` `#view` + `sm_web::p()` `/_ops/auction_lot`
 // + `flow::commit_step_typed` + OIDC BFF `<1 ms` BCL SSE kill + `s3_dr` failover + `@spec::scenario` + Z3/BFS/TLA+!
-import std, app, comptime, json, sse, web_routes, sim, time, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_stream, flow, s3_dr, oidc, merkle_log, tls_crypto, law, spec, doc, trace_ir, checks;
-import gfork_sm from "../packages/gfork_sm";
-import gfork_sm_web from "../packages/gfork_sm_web";
+import std, app, comptime, json, sse, web_routes, sim, time, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_stream, flow, s3_dr, oidc, merkle_log, tls_crypto, law, spec, doc, trace_ir, checks, gfork_sm, gfork_sm_web;
 #insert #run app::wire([sm::p(), sm_web::p(), gfork_records::p(), gfork_views::p(), web::p(), oidc::p(), law::p(), checks::p(), doc::p()], BUILD_MODE, "fused");
 
 enum LotPhase { Open, Closed }

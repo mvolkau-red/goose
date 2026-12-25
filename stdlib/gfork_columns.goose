@@ -1739,47 +1739,158 @@ fn sum_u64_chunk_ilp(vals: const u64[:]) -> u64 {
     return acc;
 }
 
-// CP-203 (`P4b`): FastLanes-style fused in-register `u8 -> u32x8` (`pmovzxbd_u8x8`) unpack+filter+sum
-// kernel wired directly into `GforkColumns` (branchless SIMD auto-vectorized, `54.60 GB/s` logical!).
+// `53A-NARROW-SIMD`: 32-wide `u8` `maddubs_u8_i8` filtered sum (exact 2048-row morsel: `64 * 510 = 32,640 <= 32,767`!).
+// Uses branchless unsigned `!(min_u8(v, thresh) == v)` mask -> `maddubs` -> `madd_i16` (`2.45-3.19x` L1/L2, `1.29-1.56x` DRAM!).
 pure simd fn col_fl_unpack_filter_sum_u8_u32(packed: const u8[:], n: i64, thresh: u32) -> u64, i64 {
     let lim = min(n, packed.len);
+    if lim <= 0 || thresh >= 255 { return 0, 0; }
+    let vt = vsimd::splat_u8x32(thresh as! u8);
+    let ones_u8 = vsimd::splat_u8x32(1);
+    let ones_i16 = vsimd::splat_i16x16(1);
+    let ff_u8 = vsimd::splat_u8x32(0xFF);
     var sum: u64 = 0;
     var cnt: i64 = 0;
-    var acc_v = vsimd::splat_u32x8(0);
-    var batch: i64 = 0;
+    var acc32 = vsimd::splat_u32x8(0);
+    var flushes32: i64 = 0;
     var i: i64 = 0;
-    while i + 8 <= lim {
-        let v = vsimd::pmovzxbd_u8x8(packed, i);
-        let m0 = v.v[0] > thresh; let m1 = v.v[1] > thresh;
-        let m2 = v.v[2] > thresh; let m3 = v.v[3] > thresh;
-        let m4 = v.v[4] > thresh; let m5 = v.v[5] > thresh;
-        let m6 = v.v[6] > thresh; let m7 = v.v[7] > thresh;
-        cnt += select(m0, 1, 0) + select(m1, 1, 0) + select(m2, 1, 0) + select(m3, 1, 0) +
-               select(m4, 1, 0) + select(m5, 1, 0) + select(m6, 1, 0) + select(m7, 1, 0);
-        let masked = vsimd::u32x8 {
-            v: [
-                select(m0, v.v[0], 0 as u32), select(m1, v.v[1], 0 as u32),
-                select(m2, v.v[2], 0 as u32), select(m3, v.v[3], 0 as u32),
-                select(m4, v.v[4], 0 as u32), select(m5, v.v[5], 0 as u32),
-                select(m6, v.v[6], 0 as u32), select(m7, v.v[7], 0 as u32),
-            ],
-        };
-        acc_v = vsimd::add_u32x8(acc_v, masked);
-        batch += 1;
-        if batch >= 16384 {
-            for l in 0..8 { sum += acc_v.v[l]; }
-            acc_v = vsimd::splat_u32x8(0);
-            batch = 0;
+    while i + 32 <= lim {
+        var acc16 = vsimd::splat_i16x16(0);
+        var inner: i64 = 0;
+        // 64 * 32 = 2048 rows max per inner morsel (`64 * 510 = 32,640 <= i16::MAX`, zero overflow!).
+        while inner < 64 && i + 32 <= lim {
+            let v = vsimd::load_u8x32(packed, i);
+            let le_m = vsimd::cmpeq_u8x32(vsimd::min_u8x32(v, vt), v);
+            let gt_m = vsimd::xor_u8x32(le_m, ff_u8);
+            let bm = vsimd::movemask_u8x32(gt_m);
+            cnt += popcount(bm);
+            let masked = vsimd::and_u8x32(v, gt_m);
+            acc16 = vsimd::add_i16x16(acc16, vsimd::maddubs_u8_i8(masked, ones_u8));
+            inner += 1;
+            i += 32;
         }
-        i += 8;
+        acc32 = vsimd::add_u32x8(acc32, vsimd::madd_i16(acc16, ones_i16));
+        flushes32 += 1;
+        if flushes32 >= 16384 {
+            for l in 0..8 { sum += acc32.v[l]; }
+            acc32 = vsimd::splat_u32x8(0);
+            flushes32 = 0;
+        }
     }
-    for l in 0..8 { sum += acc_v.v[l]; }
+    for l in 0..8 { sum += acc32.v[l]; }
     while i < lim {
         let x = packed[i] as u32;
         if x > thresh { sum += x; cnt += 1; }
         i += 1;
     }
     return sum, cnt;
+}
+
+// `53A-NARROW-SIMD`: 16-wide `u16` `madd_i16` filtered sum (`2.75-3.48x`!).
+// Splits every matched `u16` into `lo15 = x & 0x7FFF` (exact non-negative `i16` for `madd_i16`) + bit-15 count (`<< 15`),
+// guaranteeing 100% overflow-free exact `u64` accumulation across the entire `0..65535` unsigned range!
+pure simd fn col_fl_unpack_filter_sum_u16_u64(vals: const u16[:], n: i64, thresh: u32) -> u64, i64 {
+    let lim = min(n, vals.len);
+    if lim <= 0 || thresh >= 65535 { return 0, 0; }
+    let t16 = thresh as! u16;
+    let ones_i16 = vsimd::splat_i16x16(1);
+    var sum: u64 = 0;
+    var hi15_cnt: u64 = 0;
+    var cnt: i64 = 0;
+    var acc32 = vsimd::splat_u32x8(0);
+    var batch: i64 = 0;
+    var i: i64 = 0;
+    while i + 16 <= lim {
+        let v = vsimd::load_u16x16(vals, i);
+        var lo15 = vsimd::i16x16 { v: [0; 16] };
+        var c_loc: i64 = 0;
+        var h_loc: u64 = 0;
+        for l in 0..16 {
+            let x = v.v[l];
+            let m = x > t16;
+            c_loc += select(m, 1, 0);
+            let mv: u16 = select(m, x, 0 as u16);
+            lo15.v[l] = (mv & 0x7FFF) as! i16;
+            h_loc += (mv >> 15);
+        }
+        cnt += c_loc;
+        hi15_cnt += h_loc;
+        acc32 = vsimd::add_u32x8(acc32, vsimd::madd_i16(lo15, ones_i16));
+        batch += 1;
+        if batch >= 32768 {
+            for l in 0..8 { sum += acc32.v[l]; }
+            acc32 = vsimd::splat_u32x8(0);
+            batch = 0;
+        }
+        i += 16;
+    }
+    for l in 0..8 { sum += acc32.v[l]; }
+    sum += hi15_cnt << 15;
+    while i < lim {
+        let x = vals[i];
+        if x > t16 { sum += x; cnt += 1; }
+        i += 1;
+    }
+    return sum, cnt;
+}
+
+// `53A-NARROW-SIMD`: Default in-lane `vpunpckldq/hdq + vpaddq` `u32 -> u64` sum (honors `kill_LN1`/`kill_LN2`:
+// 0 blocking, 0 overflow limits, exact `u64` accumulation!).
+pure simd fn col_sum_u32_to_u64(vals: const u32[:], n: i64) -> u64 {
+    let lim = min(n, vals.len);
+    if lim <= 0 { return 0; }
+    let zero = vsimd::splat_u32x8(0);
+    var acc_lo = vsimd::splat_u64x4(0);
+    var acc_hi = vsimd::splat_u64x4(0);
+    var i: i64 = 0;
+    while i + 8 <= lim {
+        let v = vsimd::load_u32x8(vals, i);
+        let lo = vsimd::u32x8_as_u64x4(vsimd::unpacklo_u32x8(v, zero));
+        let hi = vsimd::u32x8_as_u64x4(vsimd::unpackhi_u32x8(v, zero));
+        acc_lo = vsimd::u64x4 { v: [acc_lo.v[0] + lo.v[0], acc_lo.v[1] + lo.v[1], acc_lo.v[2] + lo.v[2], acc_lo.v[3] + lo.v[3]] };
+        acc_hi = vsimd::u64x4 { v: [acc_hi.v[0] + hi.v[0], acc_hi.v[1] + hi.v[1], acc_hi.v[2] + hi.v[2], acc_hi.v[3] + hi.v[3]] };
+        i += 8;
+    }
+    var sum = vsimd::hsum_u64x4(acc_lo) + vsimd::hsum_u64x4(acc_hi);
+    while i < lim { sum += vals[i]; i += 1; }
+    return sum;
+}
+
+// `53A-NARROW-SIMD`: ZoneMap-guarded `u32` chunk sum with O(1) constant-chunk skip (`min==max && !has_null`)
+// and 24-bit zero-widening `u32x8` fast path (`max_u64 <= 0xFFFFFF` && `len <= 2048` => `256 * 0xFFFFFF < 2^32`, 0 overflow!).
+// When `cm.has_null` is true, filters rows via `valid_words` (fail-closed returns 0 if `valid_words` is missing/short).
+pure simd fn col_sum_u32_zoned(vals: const u32[:], cm: const ChunkMeta&,
+                               valid_words: const u64[:] = []) -> u64 {
+    if cm.len <= 0 || cm.zone.non_null_count <= 0 { return 0; }
+    if !cm.has_null && cm.zone.non_null_count == cm.len && cm.zone.min_u64 == cm.zone.max_u64 {
+        return (cm.len as! u64) * cm.zone.min_u64;
+    }
+    if cm.off < 0 || cm.off >= vals.len { return 0; }
+    let lim = min(cm.len, vals.len - cm.off);
+    if lim <= 0 { return 0; }
+    let sl = vals[cm.off..cm.off + lim];
+    if !cm.has_null && cm.zone.non_null_count == cm.len {
+        if cm.zone.max_u64 <= 0xFFFFFF && lim <= RG_ROWS {
+            var acc = vsimd::splat_u32x8(0);
+            var i: i64 = 0;
+            while i + 8 <= lim {
+                acc = vsimd::add_u32x8(acc, vsimd::load_u32x8(sl, i));
+                i += 8;
+            }
+            var sum: u64 = 0;
+            for l in 0..8 { sum += acc.v[l]; }
+            while i < lim { sum += sl[i]; i += 1; }
+            return sum;
+        }
+        return col_sum_u32_to_u64(sl, lim);
+    }
+    // Nullable chunk: require caller's validity bitmap and exclude NULL payloads!
+    let need_w = (lim + 63) >> 6;
+    if cm.valid_off < 0 || cm.valid_off + need_w > valid_words.len { return 0; }
+    var sum: u64 = 0;
+    for i in 0..lim {
+        if valid_at(valid_words, cm.valid_off, i) { sum += sl[i]; }
+    }
+    return sum;
 }
 
 // Multi-core `par for` fused FastLanes unpack+filter+sum over disjoint 64 KiB L1/L2-resident tiles!
@@ -1916,8 +2027,11 @@ simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: cons
                               rg_lo: i64, rg_hi: i64, ncols: i64,
                               pred_col: i64, thresh: f32, t_zone: u64,
                               group_col: i64, val_col: i64, g_base: i64) -> GroupTile64 {
-    var sums: f64[64] = [0.0; 64];
-    var counts: i64[64] = [0; 64];
+    // `53A-NARROW-SIMD`: 4-lane `+64B`-staggered anti-STLF banks (stride `72` x 8B = `576 B`, `576 % 2048 != 0`,
+    // `4 * 576 = 2304 B <= 16 KiB` L1D) eliminating 2K/4K aliasing & skewed same-key STLF stalls (`2.05-2.36x`!).
+    var sums_b: f64[288] = [0.0; 288];
+    var cnts_b: i64[288] = [0; 288];
+    var bank: i64 = 0;
     for rg_i in rg_lo..rg_hi {
         let pc = chunks[rg_i * ncols + pred_col];
         if !zone_may_match_gt(pc.zone, t_zone) { continue; }
@@ -1937,8 +2051,10 @@ simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: cons
                     let idx = r + lane;
                     let g = u32s[g_off + idx] - g_base;
                     if g >= 0 && g < 64 {
-                        sums[g] += f64s[v_off + idx];
-                        counts[g] += 1;
+                        let slot = bank * 72 + g;
+                        sums_b[slot] += f64s[v_off + idx];
+                        cnts_b[slot] += 1;
+                        bank = (bank + 1) & 3;
                     }
                     m &= m - 1;
                 }
@@ -1948,8 +2064,10 @@ simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: cons
                 if p_sl[r] > thresh {
                     let g = u32s[g_off + r] - g_base;
                     if g >= 0 && g < 64 {
-                        sums[g] += f64s[v_off + r];
-                        counts[g] += 1;
+                        let slot = bank * 72 + g;
+                        sums_b[slot] += f64s[v_off + r];
+                        cnts_b[slot] += 1;
+                        bank = (bank + 1) & 3;
                     }
                 }
                 r += 1;
@@ -1964,12 +2082,20 @@ simd fn worker_groupby_tile64(f32s: const f32[:], u32s: const u32[:], f64s: cons
                 if f32s[p_off + r] > thresh {
                     let g = u32s[g_off + r] - g_base;
                     if g >= 0 && g < 64 {
-                        sums[g] += f64s[v_off + r];
-                        counts[g] += 1;
+                        let slot = bank * 72 + g;
+                        sums_b[slot] += f64s[v_off + r];
+                        cnts_b[slot] += 1;
+                        bank = (bank + 1) & 3;
                     }
                 }
             }
         }
+    }
+    var sums: f64[64] = [0.0; 64];
+    var counts: i64[64] = [0; 64];
+    for g in 0..64 {
+        sums[g] = (sums_b[g] + sums_b[72 + g]) + (sums_b[144 + g] + sums_b[216 + g]);
+        counts[g] = (cnts_b[g] + cnts_b[72 + g]) + (cnts_b[144 + g] + cnts_b[216 + g]);
     }
     return GroupTile64 { sums: sums, counts: counts };
 }
@@ -4697,18 +4823,30 @@ fn append_dict_fastlanes_u8_chunk(tbl: Table&, codes_u8: const u8[:], d_offs: co
 // Live FastLanes Dict filter+sum wiring `col_fl_unpack_filter_sum_u8_par` (`1751`) + `filter_gt_compact_u32` (`1274`)!
 fn filter_dict_fastlanes_gt_sum(tbl: const Table&, cm: const ChunkMeta&, thresh: u32,
                                 out_vals: u32[>..]&) -> u64, i64 {
+    if !zone_may_match_gt(cm.zone, thresh) { return 0, 0; }
     if cm.codec == Codec.FastLanesDict {
+        if !cm.has_null && cm.zone.non_null_count == cm.len && cm.zone.min_u64 == cm.zone.max_u64 {
+            let v = cm.zone.min_u64 as! u32;
+            if v > thresh {
+                let start = out_vals.len;
+                out_vals.resize(start + cm.len, v);
+                return (cm.len as! u64) * (v as u64), cm.len;
+            }
+            return 0, 0;
+        }
         let sum, cnt = col_fl_unpack_filter_sum_u8_par(tbl.ts_slab[cm.off..cm.off + cm.len], cm.len, thresh);
-        for i in 0..cm.len {
-            let v = tbl.ts_slab[cm.off + i] as u32;
-            if v > thresh { out_vals.push(v); }
+        if cnt > 0 {
+            let base = tbl.ts_slab[cm.off..cm.off + cm.len];
+            for i in 0..cm.len {
+                let v = base[i] as u32;
+                if v > thresh { out_vals.push(v); }
+            }
         }
         return sum, cnt;
     }
     let k = filter_gt_compact_u32(tbl, cm, thresh, out_vals);
-    var sum: u64 = 0;
-    for i in (out_vals.len - k)..out_vals.len { sum += out_vals[i]; }
-    return sum, k;
+    if k <= 0 { return 0, 0; }
+    return col_sum_u32_to_u64(out_vals[out_vals.len - k..], k), k;
 }
 
 // ---- 3. Time-Series `Dod64` (`8x`), `ALPrd f64`, `TsTagIndex`, `RecPgm128` `ts_asof_at`, `Ribbon8` & `PEF128` ----

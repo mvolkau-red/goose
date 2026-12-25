@@ -6,7 +6,7 @@
 // with `gfork_vsr` `@spec`), `time::MonoNs` (strictly immune to `WallSec` ±60s skew),
 // `#align(128)` `CachePadded<u64>` counters, and integrates directly with `GforkCore`
 // and opt-in `merkle_log::MerkleLog`.
-import std, sim, time, binary, blake3, storage_sim, gfork_core, merkle_log, trace_ir;
+import std, sim, time, binary, blake3, storage_sim, gfork_core, merkle_log, trace_ir, gfork_pack.riblt;
 
 namespace gfork_vsr;
 
@@ -2195,4 +2195,16 @@ fn upgrade_replica_binary(r: VsrReplica&, new_max_ver: u32) -> bool {
     }
     r.max_supported_ver = new_max_ver;
     return true;
+}
+
+// `CP-195r`: 1-RTT $O(d)$-wire `RIBLT` Cold-Segment reconciliation for lagging VSR replicas.
+fn vsr_cold_riblt_catchup(local_core: const gfork_core::GforkCore&,
+                          remote_core: const gfork_core::GforkCore&,
+                          only_local_segs: u64[>..]&, only_remote_segs: u64[>..]&,
+                          max_syms: i64 = 4096) -> i64, bool {
+    var l_ids: u64[>..] = [];
+    var r_ids: u64[>..] = [];
+    for s in local_core.cold_segs { l_ids.push(s.seg_id); }
+    for s in remote_core.cold_segs { r_ids.push(s.seg_id); }
+    return riblt::reconcile_adaptive(l_ids[..], r_ids[..], only_local_segs, only_remote_segs, max_syms);
 }

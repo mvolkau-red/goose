@@ -45,6 +45,10 @@
       { "command": "goose.check", "title": "Check Program", "category": "Goose", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
       { "command": "goose.run", "title": "Run with JIT", "category": "Goose", "icon": "$(play)", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
       { "command": "goose.build", "title": "Build Executable", "category": "Goose", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
+      { "command": "goose.test", "title": "Run Tests", "category": "Goose", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
+      { "command": "goose.dev", "title": "Start Dev Watch Server", "category": "Goose", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
+      { "command": "goose.fix", "title": "Apply Safe Fixes", "category": "Goose", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
+      { "command": "goose.verdict", "title": "Run Formal Verdict", "category": "Goose", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
       { "command": "goose.generateC", "title": "Generate C", "category": "Goose", "enablement": "editorLangId == goose && isWorkspaceTrusted" },
       { "command": "goose.showOutput", "title": "Show Compiler Output", "category": "Goose" },
       { "command": "goose.restartServer", "title": "Restart Language Server", "category": "Goose", "enablement": "isWorkspaceTrusted" }
@@ -107,7 +111,7 @@
     "taskDefinitions": [{
       "type": "goose", "required": ["action"],
       "properties": {
-        "action": { "type": "string", "enum": ["run", "check", "build", "generateC"], "description": "Compiler operation. Run uses the JIT and is the contributed build task; build makes an executable beside the source with `goose build`." },
+        "action": { "type": "string", "enum": ["run", "check", "build", "test", "dev", "fix", "verdict", "generateC"], "description": "Compiler operation. Run uses the JIT and is the contributed build task; build makes an executable beside the source with `goose build`; test/dev/fix/verdict invoke the corresponding Gfork subcommands." },
         "file": { "type": "string", "description": "Source file relative to the workspace folder. Defaults to goose.entryFile or the active file. Supports ${workspaceFolder} and ${file}." },
         "output": { "type": "string", "description": "C output file for generateC; defaults to the source basename with .c." }
       }

@@ -1682,6 +1682,7 @@ fn emit_views() {
         out.append("}\n");
         format(out, "fn ", tbl, "_dispatch_views_insert(", v_params[..], ", t: const ", tbl, "Table&, row: i64, lsn: u64 = 0) { ", tbl, "_dispatch_views_row(", v_args[..], ", t, row, 1, lsn); }\n");
         format(out, "fn ", tbl, "_dispatch_views_delete(", v_params[..], ", t: const ", tbl, "Table&, row: i64, lsn: u64 = 0) { ", tbl, "_dispatch_views_row(", v_args[..], ", t, row, -1, lsn); }\n");
+        format(out, "fn ", tbl, "_dispatch_views_update(", v_params[..], ", t_old: const ", tbl, "Table&, old_row: i64, t_new: const ", tbl, "Table&, new_row: i64, lsn: u64 = 0) { ", tbl, "_dispatch_views_row(", v_args[..], ", t_old, old_row, -1, lsn); ", tbl, "_dispatch_views_row(", v_args[..], ", t_new, new_row, 1, lsn); }\n");
         format(out, "fn ", tbl, "_rebuild_views(", v_params[..], ", t: const ", tbl, "Table&) {\n");
         for j in 0..v_tbls.len {
             if v_tbls[j] != tbl { continue; }

@@ -2813,6 +2813,8 @@ fn main() {
         if !end_flags && a == "--" { end_flags = true; continue; }
         if !end_flags && a.len >= 2 && a[0] == '-' && a[1] == '-' {
             if a == "--help" { print_help(); exit(0); }
+            else if a == "--format=json" { opts.raw_output = false; }
+            else if a == "--format=text" { opts.raw_output = true; }
             else if a == "--raw-output" { opts.raw_output = true; }
             else if a == "--compact-output" { opts.compact = true; }
             else if a == "--sort-keys" { opts.sort_keys = true; }
@@ -2862,7 +2864,8 @@ fn main() {
             while k < a.len {
                 let c = a[k];
                 k += 1;
-                if c == 'r' { opts.raw_output = true; }
+                if c == 'h' { print_help(); exit(0); }
+                else if c == 'r' { opts.raw_output = true; }
                 else if c == 'c' { opts.compact = true; }
                 else if c == 'S' { opts.sort_keys = true; }
                 else if c == 's' { opts.slurp = true; }

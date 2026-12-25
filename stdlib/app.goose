@@ -91,6 +91,35 @@ pure fn sandbox_plugin() -> Plugin = Plugin {
     check_call: "checks::sandbox_policy()",
 }
 
+// Stage 53A (`CP-209`): Canonical 1-line Level-1 fullstack preset (`config + gfork_records + gfork_views + web + oidc + checks`).
+pure fn preset_fullstack() -> Plugin[6] {
+    return [
+        Plugin { name: "config", import_mod: "config", produce_call: "config::emit_configs()", .. },
+        Plugin {
+            name: "gfork_records", import_mod: "gfork_records",
+            produce_call: "gfork_records::emit_records()",
+            assemble_call: "gfork_records::emit_policies_and_migrations()",
+            check_call: "gfork_records::check_records()", ..
+        },
+        Plugin {
+            name: "gfork_views", import_mod: "gfork_views",
+            assemble_call: "gfork_views::emit_views()",
+            check_call: "gfork_views::check_views()", ..
+        },
+        Plugin {
+            name: "web", import_mod: "web_routes",
+            produce_call: "web::emit_prelude()",
+            assemble_call: "web::emit_router()", ..
+        },
+        Plugin {
+            name: "oidc", import_mod: "oidc",
+            assemble_call: "oidc::emit_plugin_wiring()",
+            check_call: "oidc::check_plugin_wiring()", ..
+        },
+        Plugin { name: "checks", import_mod: "checks", check_call: "checks::audit_coverage()", .. },
+    ];
+}
+
 // Standalone `#insert #run app::sandbox_policy(allowed_effects, file_substr);` directive.
 fn sandbox_policy(allowed_effects: i64 = SANDBOX_DEFAULT_ALLOWED, file_substr: const u8[:] = "") {
     var out: u8[>..] = [];

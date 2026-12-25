@@ -1,7 +1,7 @@
 // Pure-Goose high-speed streaming text & field processor (`gawk`, Phase 32C — vs frawk / mawk / gawk / bawk).
 // 0 C deps, 0 unsafe, lazy SIMD/SWAR field splitting (stops at `max_const_field`), zero-copy `$0..$N`
 // slices directly into the input buffer, pre-interned scalar/array slots, and compact stack bytecode VM.
-import std, os, regex, math, csv, vsimd;
+import std, os, regex, math, csv, vsimd, json, cli;
 
 // ---- Runtime Values & Associative Arrays -------------------------------------------------
 
@@ -3486,13 +3486,19 @@ fn main() {
     var v_vals:  (const u8[:])[>..] = [];
     var files:   (const u8[:])[>..] = [];
     var end_flags = false;
+    var json_out = false;
 
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
         i += 1;
         if !end_flags && a == "--" { end_flags = true; continue; }
-        if !end_flags && a == "--help" { print_help(); exit(0); }
+        if !end_flags {
+            let cf = cli::parse_common_flag(a);
+            if cf == cli::CommonFlag.Help { print_help(); exit(0); }
+            if cf == cli::CommonFlag.FormatJson { json_out = true; continue; }
+            if cf == cli::CommonFlag.FormatText { json_out = false; continue; }
+        }
         if !end_flags && a.len >= 2 && a[0] == '-' {
             let c = a[1];
             if c == 'F' {
@@ -3653,6 +3659,22 @@ fn main() {
         }
     }
 
-    if rt.out.len > 0 { write_stdout(rt.out[..]); }
+    if rt.out.len > 0 {
+        if json_out {
+            var jout: u8[>..] = [];
+            var p: i64 = 0;
+            while p < rt.out.len {
+                let nl = find_byte(rt.out[p..], '\n');
+                let end = if nl < 0 { rt.out.len } else { p + nl };
+                jout.append("{\"line\":");
+                json::format_string(jout, rt.out[p..end]);
+                jout.append("}\n");
+                p = if nl < 0 { rt.out.len } else { end + 1 };
+            }
+            write_stdout(jout[..]);
+        } else {
+            write_stdout(rt.out[..]);
+        }
+    }
     exit(rt.exit_code);
 }

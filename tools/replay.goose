@@ -28,6 +28,7 @@ struct ReplayConfig {
     selftest:    bool = false,
     format_json: bool = false,
     allow_local: bool = false,
+    flight_ring: bool = false,
     start_lsn:   u64  = 1,
     end_lsn:     u64  = gfork_core::U64_MAX,
     inv_mode:    i64  = 0, // 0 = kv_neg_bal, 1 = val_contains
@@ -1021,6 +1022,7 @@ fn main() {
     var out_scen: u8[>..] = [];
     var out_mmd: u8[>..] = [];
     var out_trace: u8[>..] = [];
+    var out_flame: u8[>..] = [];
     var salt: u8[>..] = [];
     var inv_arg: u8[>..] = [];
     var signer_key_path: u8[>..] = [];
@@ -1042,6 +1044,12 @@ fn main() {
         if a == "--help" || a == "-h" { print_usage(); return; }
         if a == "--selftest" || a == "--self-test" { cfg.selftest = true; i += 1; continue; }
         if a == "--allow-local" { cfg.allow_local = true; i += 1; continue; }
+        if a == "--flight-ring" { cfg.flight_ring = true; i += 1; continue; }
+        if a == "--flamegraph" && i + 1 < av.len && (av[i + 1] == "-" || !starts_with(av[i + 1], "-")) {
+            out_flame.clear(); out_flame.append(av[i + 1]); i += 2; continue;
+        }
+        if starts_with(a, "--flamegraph=") { out_flame.clear(); out_flame.append(a[13..]); i += 1; continue; }
+        if a == "--flamegraph" { out_flame.clear(); out_flame.append("-"); i += 1; continue; }
         if a == "--json" || a == "--format=json" { cfg.format_json = true; i += 1; continue; }
         if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
@@ -1259,15 +1267,17 @@ fn main() {
         exit(3);
     }
 
-    // Emit Mermaid sequence diagram (`trace_ir::emit_mermaid_seq`) & `@spec::scenario` (fail-closed leak audit!).
+    // Emit Mermaid sequence diagram (`trace_ir::emit_mermaid_seq`) & folded flamegraph (`--flight-ring --flamegraph`).
     var mmd: u8[>..] = [];
     var tlog = trace_ir::TraceLog {};
+    if cfg.flight_ring { trace_ir::init_flight_ring(tlog, 4096); }
     let trace_src = if reproduced { min_ops[..] } else { ops[..] };
-    let cap_n = min(trace_src.len, 64);
+    let cap_n = min(trace_src.len, if cfg.flight_ring { 4096 } else { 64 });
     for ti in 0..cap_n {
         let op = trace_src[ti];
+        let d_ns: u64 = if ti + 1 < cap_n && trace_src[ti + 1].ts > op.ts { trace_src[ti + 1].ts - op.ts } else { 1000 };
         trace_ir::record(tlog, op.ts, op.lsn, 1, op.lsn, trace_ir::EventKind.Call,
-                         "client", "node", csr::csr_get(skeys, op.key_idx));
+                         "client", "node", csr::csr_get(skeys, op.key_idx), 0, 0, 0, d_ns);
     }
     trace_ir::emit_mermaid_seq(tlog, mmd);
     if !audit_zero_leaks(mmd[..], seen_raw) {
@@ -1277,6 +1287,20 @@ fn main() {
     if out_mmd.len > 0 && !write_file(out_mmd[..], mmd[..]) {
         print("goose replay: failed to write --out-mermaid\n");
         exit(2);
+    }
+    if out_flame.len > 0 {
+        var fg: u8[>..] = [];
+        trace_ir::emit_flamegraph_folded(tlog, fg);
+        if !audit_zero_leaks(fg[..], seen_raw) {
+            print("goose replay: FAIL-CLOSED raw PII/secret leak detected in --flamegraph output!\n");
+            exit(3);
+        }
+        if out_flame[..] == "-" {
+            write_stdout(fg[..]);
+        } else if !write_file(out_flame[..], fg[..]) {
+            print("goose replay: failed to write --flamegraph\n");
+            exit(2);
+        }
     }
 
     if out_trace.len > 0 {

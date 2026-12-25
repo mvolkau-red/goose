@@ -1,7 +1,6 @@
 // Cluster Recipe 05 (`45B` Stateless Edge Relays): NATS Core, MQTT 3.1.1, HTTP Pandaproxy,
 // Turbopuffer `/v1/namespaces/:ns` & Yjs/Loro Opaque Room Relay over `gfork_stream` + S3!
-import std, sim, storage_sim, gfork_core, gfork_stream, gfork_search;
-import lakehouse_relays from "../../packages/gfork_bridge";
+import std, sim, storage_sim, gfork_core, gfork_stream, gfork_search, gfork_bridge.lakehouse_relays;
 
 fn main() {
     var s = sim::Sim {}; sim::init_seed(s, 7, 1000);

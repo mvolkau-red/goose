@@ -5,13 +5,11 @@
 //   - Non-tautological Z3-proved `decide_kernel` + `bounded_payout_cents` -> unconditional `sealed struct VerifiedClaim`
 //   - `#if !BUILD_RELEASE` `FlowHarness` `claim_step_adapter` + TLA+ skeleton (`0 B` in `--release`!)
 //   - Ed25519 `tools/evidence_bundle --emit examples/verified_claim_sm.goose --model-mmr <root> --require-pass`!
-import std, app, comptime;
-import gfork_ml from "../packages/gfork_ml";
-import gfork_sm from "../packages/gfork_sm";
+import std, app, comptime, gfork_ml, gfork_sm;
 
 #import_file "fraud_trm.gfm" as FRAUD_GFM;
 #insert #run emit(gfork_ml::bake(FRAUD_GFM, "FraudTrm")[..]);
-#insert #run app::wire([sm::p("../packages/gfork_sm")], "run", "fused");
+#insert #run app::wire([sm::p()], "run", "fused");
 
 struct Decision<T> {
     value:      T,

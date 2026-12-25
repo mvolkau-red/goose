@@ -8,10 +8,10 @@
 //   3. `CP-209` / `CP-210b` C++ CLI hooks: `goose store --help` delegation, `goose dev --help`,
 //      `goose dev` `--stdlib` + extra-arg rejection, `goose query --help`, `goose help sdlc`.
 
-import std, os, fs, proc, vsimd, json, http, sse, ws, zstd, gzip, compress_core, log, time, trace_ir, cap, web_rt, http_client, gfork_query, gfork_core, gfork_kv, gfork_records, gfork_views, parquet, gfork_columns, comptime, blake3, binary, pgwire, prof, sim, storage_sim;
-#import checks;
+import std, os, fs, proc, vsimd, json, http, sse, ws, zstd, gzip, compress_core, log, time, trace_ir, cap, web_rt, http_client, gfork_query, gfork_core, gfork_kv, gfork_records, gfork_views, parquet, gfork_columns, comptime, blake3, binary, pgwire, prof, sim, storage_sim, cli, app, oidc, sort_simd, gfork_crdt;
+#import checks, gfork_bridge.glue;
 import gfork_pack.riblt;
-import gfork_opt, gfork_cluster.flow, gfork_cluster.gfork_stream, gfork_cluster.s3_log, gfork_mem.code_index, gfork_mem.sem_merge;
+import gfork_opt, gfork_cluster.flow, gfork_cluster.gfork_stream, gfork_cluster.s3_log, gfork_cluster.gfork_vsr, gfork_mem.code_index, gfork_mem.sem_merge, gfork_mem.sync, gfork_evolve.eggmind, gfork_bridge.formal_oracle, gfork_bridge.glue;
 
 // `53A-CAP1`: Compile-time verified pure checkfree leaf + attenuated `cap::fs_read_file` caller!
 pure checkfree fn cap1_pure_leaf(a: i64, b: i64) -> i64 {
@@ -22,6 +22,30 @@ fn cap1_attenuated_reader(fcap: const cap::Fs&, rel: const u8[:], out: u8[>..]&)
     return cap::fs_read_file(fcap, rel, out);
 }
 
+export fn p53a_distinct_copy(dst: distinct u8[:], src: distinct const u8[:]) -> i64 {
+    let n = min(dst.len, src.len);
+    for i in 0..n { dst[i] = src[i]; }
+    return n;
+}
+
+#check #run {
+    var z_out: u8[>..] = [];
+    var j_out: u8[>..] = [];
+    var r_out: u8[>..] = [];
+    var w_out: u8[>..] = [];
+    let oz = gfork_glue::emit_zig(z_out);
+    let oj = gfork_glue::emit_wasm_js(j_out);
+    let or_ = gfork_glue::emit_roc(r_out);
+    let ow = gfork_glue::emit_wit(w_out);
+    if !oz { check_error("test/phase53a_verify.goose", 30, "emit_zig failed"); }
+    if !oj { check_error("test/phase53a_verify.goose", 30, "emit_wasm_js failed"); }
+    if !or_ { check_error("test/phase53a_verify.goose", 30, "emit_roc failed"); }
+    if !ow { check_error("test/phase53a_verify.goose", 30, "emit_wit failed"); }
+    if find(z_out[..], "distinct slice overlap") < 0 { check_error("test/phase53a_verify.goose", 30, "zig missing distinct"); }
+    if find(j_out[..], "distinct slice overlap") < 0 { check_error("test/phase53a_verify.goose", 30, "js missing distinct"); }
+    if find(r_out[..], "@distinct") < 0 { check_error("test/phase53a_verify.goose", 30, "roc missing @distinct"); }
+    if find(w_out[..], "@distinct") < 0 { check_error("test/phase53a_verify.goose", 30, "wit missing @distinct"); }
+};
 #check #run checks::cap_budget("cap1_pure_leaf", cap::CAP_NONE);
 #check #run checks::cap_budget("cap1_attenuated_reader", cap::CAP_ALLOC | cap::CAP_IMPURE | cap::CAP_EXTERN | cap::CAP_ABORT);
 #check #run checks::noabort_strict("cap1_pure_leaf");
@@ -1081,6 +1105,277 @@ fn test_7_wave4a_c0_codec1_cap1_ossperf() {
     pass("7_wave4a_c0_codec1_cap1_ossperf");
 }
 
+// ============================================================================
+// 8. Wave 4B+4C: `53A-FUTHARK-TUNE`, `53A-NARROW-SIMD` (+ 4-Lane STLF Banks),
+//    4-Law PMU Scaling Gate, Cross-Pillar Wiring (`RIBLT`, `replay`, `eggmind`
+//    `.gfm` v2, `formal_oracle`, `glue` `distinct`, `wasm_check_trace`), & `CP-209` DX!
+// ============================================================================
+fn test_8_wave4b_4c_futhark_narrow_wiring_and_dx() {
+    var exe: u8[>..] = [];
+    assert(env("GOOSE_BIN", exe) && exe.len > 0);
+    let exe_s: const u8[:] = exe[..];
+
+    // 8a. `53A-FUTHARK-TUNE`: `superopt_self_test` (incl. monotonic_threshold_search) + `tune --mode=thresholds` + `sympathy`
+    assert(gfork_opt::superopt_self_test());
+    let r_tune = proc::run([exe_s, "run", "--cache", "tools/tune.goose", "--", "--mode=thresholds", "--json"]);
+    assert(r_tune.code == 0 && find(r_tune.out[..], "\"schema\":\"gfork.tune.thresholds.v1\"") >= 0 && find(r_tune.out[..], "\"equiv_straddle_ok\":true") >= 0);
+    let r_sym_ol = proc::run([exe_s, "run", "--cache", "tools/sympathy.goose", "--", "tools/init.goose", "--format=oneline", "--max-fallbacks=0"]);
+    assert(r_sym_ol.code == 0 && find(r_sym_ol.out[..], "METAL-ORACLE ") >= 0);
+    let r_sym_js = proc::run([exe_s, "run", "--cache", "tools/sympathy.goose", "--", "tools/init.goose", "--json"]);
+    assert(r_sym_js.code == 0 && find(r_sym_js.out[..], "\"advisories\":[") >= 0 && find(r_sym_js.out[..], "\"opt_fallbacks\":[") >= 0);
+
+    // 8b. `53A-NARROW-SIMD`: 32-wide u8 `maddubs`, 16-wide u16 `madd_i16` (incl. bit15 >=32768),
+    //     `vpunpck` u32->u64, ZoneMap 24-bit & min==max skip, & 4-lane `+64B`-staggered anti-STLF banks!
+    let u8_lens: i64[8] = [0, 1, 31, 32, 33, 2048, 2080, 5000];
+    let u8_ths: u32[4] = [0, 127, 254, 255];
+    for ln in u8_lens {
+        var arr: u8[>..] = [];
+        for i in 0..ln { arr.push(((i * 37 + 13) & 255) as! u8); }
+        for th in u8_ths {
+            var want_s: u64 = 0; var want_c: i64 = 0;
+            for b in arr[..] { if b > th { want_s += b; want_c += 1; } }
+            let got_s, got_c = gfork_columns::col_fl_unpack_filter_sum_u8_u32(arr[..], ln, th);
+            assert(got_s == want_s && got_c == want_c);
+        }
+    }
+    let u16_lens: i64[5] = [0, 15, 16, 17, 1000];
+    let u16_ths: u32[5] = [0, 32767, 32768, 65534, 65535];
+    for ln in u16_lens {
+        var arr16: u16[>..] = [];
+        for i in 0..ln { arr16.push(((i * 1021 + 32700) & 65535) as! u16); }
+        for th in u16_ths {
+            var want_s: u64 = 0; var want_c: i64 = 0;
+            for v in arr16[..] { if v > th { want_s += v; want_c += 1; } }
+            let got_s, got_c = gfork_columns::col_fl_unpack_filter_sum_u16_u64(arr16[..], ln, th);
+            assert(got_s == want_s && got_c == want_c);
+        }
+    }
+    // Large `u32 > 2^31` sum proving 0 32-bit overflow + ZoneMap O(1) constant skip & 24-bit zero-widening `u32x8`:
+    var big32: u32[>..] = [];
+    var want_big: u64 = 0;
+    for i in 0..73 {
+        let v: u32 = 3000000000 + (i as! u32) * 1000003;
+        big32.push(v);
+        want_big += v;
+    }
+    assert(gfork_columns::col_sum_u32_to_u64(big32[..], big32.len) == want_big);
+    var cm_const = gfork_columns::ChunkMeta { len: 1000, has_null: false, .. };
+    cm_const.zone = gfork_columns::ZoneMap { min_u64: 42, max_u64: 42, non_null_count: 1000, .. };
+    assert(gfork_columns::col_sum_u32_zoned(big32[..], cm_const) == 42000);
+    var vals24: u32[>..] = [];
+    var want24: u64 = 0;
+    for i in 0..2048 {
+        let v: u32 = ((i * 7919) & 0xFFFFFF) as! u32;
+        vals24.push(v);
+        want24 += v;
+    }
+    var cm24 = gfork_columns::ChunkMeta { off: 0, len: 2048, has_null: false, .. };
+    cm24.zone = gfork_columns::ZoneMap { min_u64: 0, max_u64: 0xFFFFFF, non_null_count: 2048, .. };
+    assert(gfork_columns::col_sum_u32_zoned(vals24[..], cm24) == want24);
+    // Nullable chunk MUST exclude NULL payloads (and OOB `cm.off` MUST return 0 safely, never trap!):
+    let null_vals: u32[4] = [10, 99999, 20, 88888];
+    let null_bm: u64[1] = [5]; // bits 0 and 2 valid -> sum = 30
+    var cm_null = gfork_columns::ChunkMeta { off: 0, len: 4, valid_off: 0, has_null: true, .. };
+    cm_null.zone = gfork_columns::ZoneMap { min_u64: 10, max_u64: 20, non_null_count: 2, null_count: 2, .. };
+    assert(gfork_columns::col_sum_u32_zoned(null_vals[..], cm_null, null_bm[..]) == 30);
+    assert(gfork_columns::col_sum_u32_zoned(null_vals[..], cm_null) == 0); // fail-closed without bitmap
+    var cm_oob = gfork_columns::ChunkMeta { off: 100, len: 4, has_null: false, .. };
+    cm_oob.zone = gfork_columns::ZoneMap { min_u64: 1, max_u64: 5, non_null_count: 4, .. };
+    assert(gfork_columns::col_sum_u32_zoned(null_vals[..], cm_oob) == 0);
+
+    // 4-lane `+64B`-staggered anti-STLF banks (`n = 5000 >= 4096`): `radix_sort_u32`, `argsort_radix_u32/u64`, `worker_groupby_tile64`!
+    var rs_arr: u32[>..] = [];
+    var rs64: u64[>..] = [];
+    for i in 0..5000 {
+        let v: u32 = if (i & 3) == 0 { 777 } else { ((5000 - i) * 2654435761) as! u32 };
+        rs_arr.push(v);
+        rs64.push((v as u64) * 4294967297);
+    }
+    var rs_copy = copy(rs_arr);
+    radix_sort_u32(rs_copy[..]);
+    for i in 1..rs_copy.len { assert(rs_copy[i - 1] <= rs_copy[i]); }
+    var aidx32: i64[>..] = [];
+    sort_simd::argsort_radix_u32(rs_arr[..], aidx32);
+    assert(aidx32.len == 5000);
+    for i in 1..aidx32.len { assert(rs_arr[aidx32[i - 1]] <= rs_arr[aidx32[i]]); }
+    var aidx64: i64[>..] = [];
+    sort_simd::argsort_radix_u64(rs64[..], aidx64);
+    assert(aidx64.len == 5000);
+    for i in 1..aidx64.len { assert(rs64[aidx64[i - 1]] <= rs64[aidx64[i]]); }
+
+    // 8c. 4-Law PMU Scaling Gate (`verify_hw_leaves --self-test` incl. failing `O(n^2)` control):
+    let r_hw = proc::run([exe_s, "run", "--cache", "tools/verify_hw_leaves.goose", "--", "--self-test"]);
+    assert(r_hw.code == 0);
+
+    // 8d. Cross-pillar runtime wiring: RIBLT (`sync`, `sem_merge`, `gfork_vsr`), `replay`, `eggmind` `.gfm` v2,
+    //     `formal_oracle` (session RYW + Arrow), `glue` `distinct` (verified via `#check #run`), & `wasm_api --check-trace`!
+    var rep_a = gfork_mem::MemSyncReplica {};
+    var rep_b = gfork_mem::MemSyncReplica {};
+    gfork_mem::sync_replica_init(rep_a, 1, 1);
+    gfork_mem::sync_replica_init(rep_b, 2, 1);
+    var d_ign = gfork_crdt::AWSet<u64> {};
+    let _ = gfork_crdt::awset_add(rep_a.live_nodes, 1, 101, d_ign);
+    let _ = gfork_crdt::awset_add(rep_a.live_nodes, 1, 102, d_ign);
+    let _ = gfork_crdt::awset_add(rep_b.live_nodes, 2, 101, d_ign);
+    let _ = gfork_crdt::awset_add(rep_b.live_nodes, 2, 103, d_ign);
+    var sk_a: riblt::CodedSymbol[>..] = [];
+    gfork_mem::sync_riblt_sketch(rep_a, 16, sk_a);
+    assert(sk_a.len == 16);
+    var only_a: u64[>..] = []; var only_b: u64[>..] = [];
+    let _, ok_sr = gfork_mem::sync_riblt_reconcile(rep_a, rep_b, only_a, only_b);
+    assert(ok_sr && only_a.len == 1 && only_a[0] == 102 && only_b.len == 1 && only_b[0] == 103);
+
+    let ours_du: gfork_mem::DeclUnit[3] = [
+        gfork_mem::DeclUnit { id: 10, .. },
+        gfork_mem::DeclUnit { id: 20, .. },
+        gfork_mem::DeclUnit { id: 30, .. },
+    ];
+    let theirs_du: gfork_mem::DeclUnit[3] = [
+        gfork_mem::DeclUnit { id: 10, .. },
+        gfork_mem::DeclUnit { id: 20, .. },
+        gfork_mem::DeclUnit { id: 40, .. },
+    ];
+    var d_loc: u64[>..] = []; var d_rem: u64[>..] = [];
+    let _, ok_smr = gfork_mem::sem_merge_riblt_diff_ids(ours_du[..], theirs_du[..], d_loc, d_rem);
+    assert(ok_smr && d_loc.len == 1 && d_loc[0] == 30 && d_rem.len == 1 && d_rem[0] == 40);
+    var c_loc = gfork_core::GforkCore {};
+    var c_rem = gfork_core::GforkCore {};
+    c_loc.cold_segs.push(gfork_core::ColdSegDesc { seg_id: 1, .. });
+    c_loc.cold_segs.push(gfork_core::ColdSegDesc { seg_id: 2, .. });
+    c_rem.cold_segs.push(gfork_core::ColdSegDesc { seg_id: 1, .. });
+    c_rem.cold_segs.push(gfork_core::ColdSegDesc { seg_id: 3, .. });
+    var only_lseg: u64[>..] = []; var only_rseg: u64[>..] = [];
+    let _, ok_vsr = gfork_vsr::vsr_cold_riblt_catchup(c_loc, c_rem, only_lseg, only_rseg);
+    assert(ok_vsr && only_lseg.len == 1 && only_lseg[0] == 2 && only_rseg.len == 1 && only_rseg[0] == 3);
+
+    let r_rep = proc::run([exe_s, "run", "--cache", "tools/replay.goose", "--", "--selftest", "--flight-ring", "--flamegraph", "-"]);
+    assert(r_rep.code == 0 && find(r_rep.out[..], "PASS") >= 0);
+
+    var gfm_blob: u8[>..] = [];
+    assert(gfork_evolve::eggmind_export_gfm_v2(gfm_blob) && gfm_blob.len > 64);
+    let feat16: f32[16] = [0.25, 0.5, 0.75, 1.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.0, 0.0, 0.0, 0.0];
+    let cls_v2, ok_v2 = gfork_evolve::eggmind_predict_from_gfm_v2(gfm_blob[..], feat16);
+    assert(ok_v2 && cls_v2 >= 0 && cls_v2 < 4);
+
+    // Multi-op RYW session check: write k=1 v=42 (kind=0) then read k=1 -> 10 (kind=1) in SAME session MUST fail!
+    let ops_tx: i64[2] = [7, 7];
+    let ops_kind: i64[2] = [0, 1];
+    let ops_k: i64[2] = [1, 1];
+    let ops_v: i64[2] = [42, 0];
+    let ops_res_bad: i64[2] = [42, 10];
+    let ops_res_ok: i64[2] = [42, 42];
+    let ops_ct: i64[2] = [1, 3];
+    let ops_rt: i64[2] = [2, 4];
+    let d_keys: i64[1] = [1];
+    let d_vals: i64[1] = [42];
+    let bad_mask = formal_oracle::gfork_oracle_check_session_trace(
+        ops_tx[..], ops_kind[..], ops_k[..], ops_v[..], ops_res_bad[..], ops_ct[..], ops_rt[..], 5, d_keys[..], d_vals[..]);
+    assert(bad_mask != 0);
+    let good_mask = formal_oracle::gfork_oracle_check_session_trace(
+        ops_tx[..], ops_kind[..], ops_k[..], ops_v[..], ops_res_ok[..], ops_ct[..], ops_rt[..], 5, d_keys[..], d_vals[..]);
+    assert(good_mask == 0);
+    // Interleaved multi-op sessions (`[1, 2, 1]`) MUST NOT abort `elle::tx_push_op`!
+    let itx: i64[3] = [1, 2, 1];
+    let ikd: i64[3] = [0, 0, 1];
+    let iky: i64[3] = [1, 2, 1];
+    let ivl: i64[3] = [55, 66, 0];
+    let irs: i64[3] = [55, 66, 55];
+    let ict: i64[3] = [1, 2, 4];
+    let irt: i64[3] = [2, 3, 5];
+    assert(formal_oracle::check_session_trace_impl(
+        itx[..], ikd[..], iky[..], ivl[..], irs[..], ict[..], irt[..], -1, d_keys[..0], d_vals[..0]) == 0);
+    // Malformed `val <= 0` write MUST fail closed with `-1` (never assert-crash Elle)!
+    let bad_val: i64[1] = [0];
+    assert(formal_oracle::check_session_trace_impl(
+        itx[..1], ikd[..1], iky[..1], bad_val[..], bad_val[..], ict[..1], irt[..1], -1, d_keys[..0], d_vals[..0]) == -1);
+    // Arrow columnar 7 x n_rows LE i64 buffer adapter:
+    var arrow_buf: u8[>..] = [];
+    for v in ops_tx     { binary::write_u64le(arrow_buf, v as! u64); }
+    for v in ops_kind   { binary::write_u64le(arrow_buf, v as! u64); }
+    for v in ops_k      { binary::write_u64le(arrow_buf, v as! u64); }
+    for v in ops_v      { binary::write_u64le(arrow_buf, v as! u64); }
+    for v in ops_res_ok { binary::write_u64le(arrow_buf, v as! u64); }
+    for v in ops_ct     { binary::write_u64le(arrow_buf, v as! u64); }
+    for v in ops_rt     { binary::write_u64le(arrow_buf, v as! u64); }
+    assert(formal_oracle::gfork_oracle_check_arrow_trace(arrow_buf[..], 2, 5, d_keys[..], d_vals[..]) == 0);
+
+    let r_wt = proc::run([exe_s, "run", "--cache", "tools/tla/wasm_api.goose", "--", "--check-trace"]);
+    assert(r_wt.code == 0 && find(r_wt.out[..], "\"ok\":true") >= 0);
+    let r_wt_bad = proc::run([exe_s, "run", "--cache", "tools/tla/wasm_api.goose", "--", "--trace=1,0,1,42,42,0,1;2,1,1,0,10,2,3"]);
+    assert(r_wt_bad.code != 0 && find(r_wt_bad.out[..], "\"ok\":false") >= 0);
+    let r_wt_extra = proc::run([exe_s, "run", "--cache", "tools/tla/wasm_api.goose", "--", "--trace=1,0,1,42,42,0,1,999"]);
+    assert(r_wt_extra.code != 0 && find(r_wt_extra.out[..], "invalid_trace_csv") >= 0);
+
+    // 8e. Wave 4C (`CP-209` Pure-Goose DX): `cli::parse_common_flag`, `init.goose` multi-file + `goose test`,
+    //     `flow::CommitOpts`, `app::preset_fullstack`, `oidc::bff_extract_viewer`, `<Rec>_dispatch_views_update`,
+    //     and updated `examples/` compile cleanly without relative `../packages/` imports!
+    assert(cli::parse_common_flag("-h") == cli::CommonFlag.Help);
+    assert(cli::parse_common_flag("--help") == cli::CommonFlag.Help);
+    assert(cli::parse_common_flag("--format=json") == cli::CommonFlag.FormatJson);
+    assert(cli::parse_common_flag("--json") == cli::CommonFlag.FormatJson);
+    assert(cli::parse_common_flag("--format=text") == cli::CommonFlag.FormatText);
+    assert(cli::parse_common_flag("--other") == cli::CommonFlag.None);
+
+    let fullstack = app::preset_fullstack();
+    assert(fullstack.len == 6 && fullstack[0].name == "config" && fullstack[4].name == "oidc");
+
+    // Multi-file `tools/init.goose` -> `lib.goose` + `main.goose` + `test/main_test.goose` + `goose test`!
+    let init_dir = ".work/p53a_init_dx";
+    let r_init = proc::run([exe_s, "run", "--cache", "tools/init.goose", "--", init_dir, "--force"]);
+    assert(r_init.code == 0 && file_exists(".work/p53a_init_dx/lib.goose") && file_exists(".work/p53a_init_dx/test/main_test.goose"));
+    let r_itest = proc::run([exe_s, "test", ".work/p53a_init_dx/test/main_test.goose"]);
+    assert(r_itest.code == 0);
+    let r_irun = proc::run([exe_s, "run", "--cache", ".work/p53a_init_dx/main.goose"]);
+    assert(r_irun.code == 0 && find(r_irun.out[..], "2 + 3 = 5") >= 0);
+
+    // `flow::commit_step_opts` (`CommitOpts`/`CommitRes`) + `oidc::bff_extract_viewer` fail-closed:
+    var sf = sim::Sim {}; sim::init_seed(sf, 19, 10000);
+    var df = storage_sim::SimBlockDev {};
+    var cf = gfork_core::GforkCore {};
+    assert(gfork_core::open_sim(cf, df, sf, gfork_core::CoreConfig { wal_zone_bytes: 65536, disk_cap_bytes: 2097152, .. }));
+    var kvf = gfork_kv::GforkKV {};
+    assert(gfork_kv::kv_open_sim(kvf, cf, df, sf, gfork_kv::KvConfig { n_shards: 1, .. }));
+    let cres1 = flow::commit_step_opts(kvf, cf, df, sf, flow::CommitOpts {
+        obj_id: "ord-1", idem_id: "id-1", new_state: "paid", ..
+    });
+    assert(cres1.ok && cres1.applied && cres1.lsn > 0);
+    let cres2 = flow::commit_step_opts(kvf, cf, df, sf, flow::CommitOpts {
+        obj_id: "ord-1", idem_id: "id-1", new_state: "paid", ..
+    });
+    assert(cres2.ok && !cres2.applied);
+    let _, vok = oidc::bff_extract_viewer(kvf, cf, df, sf, "other=1", time::WallSec { sec: 1700000000 });
+    assert(!vok);
+
+    // Generated `<Rec>_dispatch_views_update`:
+    var wt_old = WinGrpRecTable {};
+    var wt_new = WinGrpRecTable {};
+    var wv_upd = WinGrpSumViewState {};
+    let r_old = WinGrpRec_insert(wt_old, 1, 7, 100, 1000);
+    assert(r_old >= 0);
+    WinGrpRec_dispatch_views_insert(wv_upd, wt_old, r_old, 1);
+    let r_new = WinGrpRec_insert(wt_new, 1, 7, 250, 1000);
+    assert(r_new >= 0);
+    WinGrpRec_dispatch_views_update(wv_upd, wt_old, r_old, wt_new, r_new, 2);
+    let u_cnt, u_sum = gfork_views::window_group_get(wv_upd.inner, 1, 7);
+    assert(u_cnt == 1 && u_sum == 250);
+
+    // Verify all 6 updated `examples/` pass `goose check` cleanly without relative `../packages/` imports:
+    let ex_chk: (const u8[:])[6] = [
+        "examples/demo2_s3_parquet_search_scatter.goose",
+        "examples/live_auction.goose",
+        "examples/verified_claim_sm.goose",
+        "examples/cluster_recipes/04_lakehouse_delta_parquet.goose",
+        "examples/cluster_recipes/05_edge_relays_nats_mqtt_yjs.goose",
+        "examples/local_first_todo_sync/todo_engine.goose",
+    ];
+    for ef in ex_chk {
+        let rc = proc::run([exe_s, "check", ef]);
+        assert(rc.code == 0);
+    }
+
+    pass("8_wave4b_4c_futhark_narrow_wiring_and_dx");
+}
+
 fn main() {
     print("=== Stage 53A Verification Suite ===");
     test_1_runtime_nt2();
@@ -1090,5 +1385,6 @@ fn main() {
     test_5_wave3_zstd_dict_delta_ring_zset_and_views();
     test_6_wave3_web_rt_reactive_and_pack2_doc_graph();
     test_7_wave4a_c0_codec1_cap1_ossperf();
-    print("=== Stage 53A Verify (Wave 1+2+3+4A): 7/7 PASS ===");
+    test_8_wave4b_4c_futhark_narrow_wiring_and_dx();
+    print("=== Stage 53A Verify (Wave 1+2+3+4A+4B+4C): 8/8 PASS ===");
 }

@@ -112,6 +112,7 @@ fn append_zig_type(out: u8[>..]&, raw: const u8[:], file: const u8[:], line: i64
 pure fn map_roc_type(raw: const u8[:]) -> const u8[:], bool {
     let t = trim_ws(raw);
     if is_any_u8_slice(t) { return "List U8", true; }
+    if t == "const i64[:]" || t == "i64[:]" { return "List I64", true; }
     if t == "i8" { return "I8", true; }
     if t == "i16" { return "I16", true; }
     if t == "i32" { return "I32", true; }
@@ -260,6 +261,25 @@ fn emit_zig(out: u8[>..]&) -> bool {
             else if has_slice_ret { out.append("[]const u8"); }
             else if !append_zig_type(out, ret_ty, ffile, fline) { ok_all = false; }
             out.append(" {\n");
+            // `CP-204r`: Emit runtime `distinct` slice overlap checks in Zig `*_slice` wrappers!
+            var z_sl_idx: i64[>..] = [];
+            for pi in 0..params.len {
+                if params[pi].fn_ == i && is_any_u8_slice(decl_str(pool, params[pi].ty)) { z_sl_idx.push(pi); }
+            }
+            for ai in 0..z_sl_idx.len {
+                for bi in (ai + 1)..z_sl_idx.len {
+                    let pa = params[z_sl_idx[ai]];
+                    let pb = params[z_sl_idx[bi]];
+                    if (pa.isvar & 2) == 0 && (pb.isvar & 2) == 0 { continue; }
+                    let na = decl_str(pool, pa.name);
+                    let nb = decl_str(pool, pb.name);
+                    out.append("    if ("); out.append(na); out.append(".len > 0 and "); out.append(nb); out.append(".len > 0) {\n");
+                    out.append("        const _a0 = @intFromPtr("); out.append(na); out.append(".ptr);\n");
+                    out.append("        const _b0 = @intFromPtr("); out.append(nb); out.append(".ptr);\n");
+                    out.append("        if (_a0 < _b0 + "); out.append(nb); out.append(".len and _b0 < _a0 + "); out.append(na);
+                    out.append(".len) @panic(\"distinct slice overlap: "); out.append(na); out.append(" and "); out.append(nb); out.append("\");\n    }\n");
+                }
+            }
             if has_slice_ret { out.append("    var n: i64 = 0;\n    const p = "); }
             else if ret_cnt > 0 { out.append("    return "); }
             else { out.append("    "); }
@@ -357,6 +377,13 @@ fn emit_roc(out: u8[>..]&) -> bool {
         let fname = base_ident(decl_str(pool, fns[i].name));
         let ffile = decl_str(pool, locs[i].file);
         let fline = locs[i].line;
+        var has_roc_dist = false;
+        for pi in 0..params.len {
+            if params[pi].fn_ == i && (params[pi].isvar & 2) != 0 { has_roc_dist = true; break; }
+        }
+        if has_roc_dist {
+            out.append("# @distinct: non-overlapping slice contract enforced by host boundary\n");
+        }
         out.append(fname);
         out.append("! : ");
         var pc: i64 = 0;
@@ -417,10 +444,21 @@ pure fn is_i64_like(raw: const u8[:]) -> bool {
     return t == "i64" || t == "u64";
 }
 
+pure fn is_mut_i64_slice(raw: const u8[:]) -> bool {
+    let t = trim_ws(raw);
+    return t == "i64[:]" || t == "i64[]";
+}
+
+pure fn is_any_i64_slice(raw: const u8[:]) -> bool {
+    let t = trim_ws(raw);
+    return t == "const i64[:]" || t == "const i64[]" || is_mut_i64_slice(t);
+}
+
 pure fn map_ts_type(raw: const u8[:]) -> const u8[:], bool {
     let t = trim_ws(raw);
     if is_const_u8_slice(t) { return "Uint8Array | string", true; }
     if is_mut_u8_slice(t) { return "Uint8Array", true; }
+    if is_any_i64_slice(t) { return "BigInt64Array", true; }
     if t == "i8" || t == "i16" || t == "i32" || t == "u8" || t == "u16" || t == "u32" ||
        t == "f32" || t == "f64" { return "number", true; }
     if t == "i64" || t == "u64" { return "bigint", true; }
@@ -437,6 +475,7 @@ pure fn map_ts_ret_type(raw: const u8[:]) -> const u8[:], bool {
 pure fn map_wit_type(raw: const u8[:]) -> const u8[:], bool {
     let t = trim_ws(raw);
     if is_any_u8_slice(t) { return "list<u8>", true; }
+    if t == "const i64[:]" || t == "i64[:]" { return "list<s64>", true; }
     if t == "i8" { return "s8", true; }
     if t == "i16" { return "s16", true; }
     if t == "i32" { return "s32", true; }
@@ -639,12 +678,35 @@ fn emit_wasm_js(out: u8[>..]&, wasm_url: const u8[:] = "./gfork.wasm") -> bool {
                 ok_all = false;
                 check_error(ffile, fline, str("gfork_glue: unsupported WASM JS param type `", pt, "` in `", fname, "`"));
             }
-            if is_any_u8_slice(pt) { any_slice_param = true; }
+            if is_any_u8_slice(pt) || is_any_i64_slice(pt) { any_slice_param = true; }
             if need_comma { out.append(", "); }
             out.append(pn);
             need_comma = true;
         }
         out.append(") {\n");
+        // `CP-204r`: Runtime `distinct` slice overlap guard in WASM JS glue (covers both `u8[:]` & `i64[:]`)!
+        var w_sl_idx: i64[>..] = [];
+        for pi in 0..params.len {
+            let pt = trim_ws(decl_str(pool, params[pi].ty));
+            if params[pi].fn_ == i && (is_any_u8_slice(pt) || is_any_i64_slice(pt)) { w_sl_idx.push(pi); }
+        }
+        for ai in 0..w_sl_idx.len {
+            for bi in (ai + 1)..w_sl_idx.len {
+                let pa = params[w_sl_idx[ai]];
+                let pb = params[w_sl_idx[bi]];
+                if (pa.isvar & 2) == 0 && (pb.isvar & 2) == 0 { continue; }
+                let na = decl_str(pool, pa.name);
+                let nb = decl_str(pool, pb.name);
+                out.append("      if (ArrayBuffer.isView("); out.append(na); out.append(") && ArrayBuffer.isView("); out.append(nb);
+                out.append(") && "); out.append(na); out.append(".byteLength > 0 && "); out.append(nb);
+                out.append(".byteLength > 0 && "); out.append(na); out.append(".buffer === "); out.append(nb);
+                out.append(".buffer && "); out.append(na); out.append(".byteOffset < "); out.append(nb);
+                out.append(".byteOffset + "); out.append(nb); out.append(".byteLength && "); out.append(nb);
+                out.append(".byteOffset < "); out.append(na); out.append(".byteOffset + "); out.append(na);
+                out.append(".byteLength) throw new RangeError(\"distinct slice overlap: ");
+                out.append(na); out.append(" and "); out.append(nb); out.append("\");\n");
+            }
+        }
 
         if any_slice_param || has_slice_ret {
             out.append("      let __gs_need = 16;\n");
@@ -658,6 +720,18 @@ fn emit_wasm_js(out: u8[>..]&, wasm_url: const u8[:] = "./gfork.wasm") -> bool {
                     out.append(" = __gs_toBytes(");
                     out.append(pn);
                     out.append("); __gs_need += 16 + __gs_b_");
+                    out.append(pn);
+                    out.append(".length;\n");
+                } else if is_any_i64_slice(pt) {
+                    out.append("      const __gs_b_");
+                    out.append(pn);
+                    out.append(" = new Uint8Array(");
+                    out.append(pn);
+                    out.append(".buffer, ");
+                    out.append(pn);
+                    out.append(".byteOffset, ");
+                    out.append(pn);
+                    out.append(".byteLength); __gs_need += 24 + __gs_b_");
                     out.append(pn);
                     out.append(".length;\n");
                 }
@@ -695,6 +769,28 @@ fn emit_wasm_js(out: u8[>..]&, wasm_url: const u8[:] = "./gfork.wasm") -> bool {
                     out.append(" + 4, BigInt(__gs_b_");
                     out.append(pn);
                     out.append(".length), true);\n");
+                } else if is_any_i64_slice(pt) {
+                    out.append("      const __gs_s_");
+                    out.append(pn);
+                    out.append(" = __gs_off; __gs_off = (__gs_off + 19) & ~7;\n");
+                    out.append("      const __gs_p_");
+                    out.append(pn);
+                    out.append(" = __gs_off; __gs_u8.set(__gs_b_");
+                    out.append(pn);
+                    out.append(", __gs_p_");
+                    out.append(pn);
+                    out.append("); __gs_off += __gs_b_");
+                    out.append(pn);
+                    out.append(".length;\n");
+                    out.append("      __gs_dv.setUint32(__gs_s_");
+                    out.append(pn);
+                    out.append(", __gs_p_");
+                    out.append(pn);
+                    out.append(", true); __gs_dv.setBigInt64(__gs_s_");
+                    out.append(pn);
+                    out.append(" + 4, BigInt(");
+                    out.append(pn);
+                    out.append(".length), true);\n");
                 }
             }
         }
@@ -709,7 +805,7 @@ fn emit_wasm_js(out: u8[>..]&, wasm_url: const u8[:] = "./gfork.wasm") -> bool {
             if need_comma { out.append(", "); }
             let pn = decl_str(pool, params[pi].name);
             let pt = trim_ws(decl_str(pool, params[pi].ty));
-            if is_any_u8_slice(pt) {
+            if is_any_u8_slice(pt) || is_any_i64_slice(pt) {
                 out.append("__gs_s_");
                 out.append(pn);
             } else if is_i64_like(pt) {
@@ -730,7 +826,7 @@ fn emit_wasm_js(out: u8[>..]&, wasm_url: const u8[:] = "./gfork.wasm") -> bool {
         }
         out.append(");\n");
 
-        // Copy back mutations for any mutable `u8[:]` / `u8[]` slice parameters.
+        // Copy back mutations for any mutable `u8[:]` / `i64[:]` slice parameters.
         for pi in 0..params.len {
             if params[pi].fn_ != i { continue; }
             let pn = decl_str(pool, params[pi].name);
@@ -741,6 +837,20 @@ fn emit_wasm_js(out: u8[>..]&, wasm_url: const u8[:] = "./gfork.wasm") -> bool {
                 out.append(" instanceof Uint8Array) ");
                 out.append(pn);
                 out.append(".set(new Uint8Array(__gs_mem.buffer, __gs_p_");
+                out.append(pn);
+                out.append(", __gs_b_");
+                out.append(pn);
+                out.append(".length));\n");
+            } else if is_mut_i64_slice(pt) {
+                out.append("      if (");
+                out.append(pn);
+                out.append(" instanceof BigInt64Array) new Uint8Array(");
+                out.append(pn);
+                out.append(".buffer, ");
+                out.append(pn);
+                out.append(".byteOffset, ");
+                out.append(pn);
+                out.append(".byteLength).set(new Uint8Array(__gs_mem.buffer, __gs_p_");
                 out.append(pn);
                 out.append(", __gs_b_");
                 out.append(pn);
@@ -875,6 +985,13 @@ fn emit_wit(out: u8[>..]&, pkg_name: const u8[:] = "gfork:app") -> bool {
             ok_all = false;
             check_error(ffile, fline, str("gfork_glue: export fn `", fname, "` has multiple returns (unsupported in WIT)"));
             continue;
+        }
+        var has_wit_dist = false;
+        for pi in 0..params.len {
+            if params[pi].fn_ == i && (params[pi].isvar & 2) != 0 { has_wit_dist = true; break; }
+        }
+        if has_wit_dist {
+            out.append("  /// @distinct: non-overlapping list<u8> contract enforced by Component Model value semantics\n");
         }
         out.append("  ");
         append_wit_ident(out, fname);

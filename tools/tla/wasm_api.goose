@@ -1,7 +1,7 @@
 // Stage 50B (`CP-180b` + `CP-193a`): Compact Browser WASM32 Playground API (`<250 KiB` raw).
 // Zero `zstd`/threading/OS-exec bloat (`TARGET_OS == "wasi"` clean); runs real exact bounded BFS
 // & 50A-2 type inference over arbitrary TLA+ specs via JSON stdio for WebWorker / WASI execution.
-import std;
+import std, elle, linearize;
 import vals;
 import front;
 import interp;
@@ -321,11 +321,161 @@ fn wasm_run_check(spec_src: const u8[:], cfg_src: const u8[:], max_states: i64, 
            ",\"types_inferred\":", ty_vars.len, "}");
 }
 
+// `CP-204r`: Portable WASM trace-oracle checker (`tx,kind,key,val,res,call_t,ret_t` CSV lines + optional `CRASH:<t>` / `DUR:<k>,<v>`).
+// Checks strict per-key linearizability + durability without host OS threads so browser/WASM playgrounds can verify live traces!
+struct WasmOracleOp {
+    kind: i64 = 0, // 0 = write(key, val), 1 = read(key)
+    key:  i64 = 0,
+    val:  i64 = 0,
+}
+
+pure fn wasm_oracle_step(s: i64, op: WasmOracleOp) -> linearize::StepRes<i64, i64> {
+    if op.kind == 0 { return linearize::StepRes<i64, i64> { next: op.val, res: op.val }; }
+    return linearize::StepRes<i64, i64> { next: s, res: s };
+}
+pure fn wasm_oracle_res_eq(a: i64, b: i64) -> bool = a == b;
+pure fn wasm_oracle_st_hash(s: i64) -> u64 = (s as! u64) * 0x9E3779B97F4A7C15;
+pure fn wasm_oracle_st_eq(a: i64, b: i64) -> bool = a == b;
+pure fn wasm_oracle_key_of(op: WasmOracleOp) -> i64 = op.key;
+
+fn wasm_check_trace(trace_csv: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    var tx_ids: i64[>..] = [];
+    var kinds:  i64[>..] = [];
+    var keys:   i64[>..] = [];
+    var vals:   i64[>..] = [];
+    var ress:   i64[>..] = [];
+    var call_t: i64[>..] = [];
+    var ret_t:  i64[>..] = [];
+    var dur_k:  i64[>..] = [];
+    var dur_v:  i64[>..] = [];
+    var crash_t: i64 = -1;
+    var parse_ok = true;
+    each_split(trace_csv, '\n') { raw =>
+        let ln = trim(raw);
+        if parse_ok && ln.len > 0 && ln[0] != '#' {
+            if starts_with(ln, "CRASH:") {
+                let ct, ok = parse_int(trim(ln[6..]));
+                if !ok { parse_ok = false; } else { crash_t = ct; }
+            } else if starts_with(ln, "DUR:") {
+                let body = trim(ln[4..]);
+                let cm = find_byte(body, ',');
+                if cm <= 0 || find_byte(body[cm + 1..], ',') >= 0 {
+                    parse_ok = false;
+                } else {
+                    let dk, ok1 = parse_int(trim(body[..cm]));
+                    let dv, ok2 = parse_int(trim(body[cm + 1..]));
+                    if !ok1 || !ok2 || dv < 0 { parse_ok = false; } else { dur_k.push(dk); dur_v.push(dv); }
+                }
+            } else {
+                var cols: i64[7] = [0; 7];
+                var nc: i64 = 0;
+                var pos: i64 = 0;
+                var extra = false;
+                while pos <= ln.len {
+                    let cm = find_byte(ln[pos..], ',');
+                    let tok = if cm < 0 { trim(ln[pos..]) } else { trim(ln[pos..pos + cm]) };
+                    if nc >= 7 { extra = true; break; }
+                    let v, ok = parse_int(tok);
+                    if !ok { parse_ok = false; break; }
+                    cols[nc] = v;
+                    nc += 1;
+                    if cm < 0 { break; }
+                    pos += cm + 1;
+                }
+                if !parse_ok || extra || nc != 7 || cols[5] < 0 || cols[6] < cols[5] ||
+                   (cols[1] != 0 && cols[1] != 1) || (cols[1] == 0 && cols[3] <= 0) ||
+                   (cols[1] == 1 && cols[4] < 0) {
+                    parse_ok = false;
+                } else {
+                    tx_ids.push(cols[0]); kinds.push(cols[1]); keys.push(cols[2]); vals.push(cols[3]);
+                    ress.push(cols[4]); call_t.push(cols[5]); ret_t.push(cols[6]);
+                }
+            }
+        }
+    };
+    if !parse_ok {
+        out.append("{\"ok\":false,\"error\":\"invalid_trace_csv\",\"mask\":-1}");
+        return false;
+    }
+    // Delegate directly to WASM-portable `elle` + `linearize::check_partitioned` (exact multi-op session & durability).
+    var eh = elle::ElleHistory {};
+    var lh = linearize::History<WasmOracleOp, i64> {};
+    var uniq_txs: i64[>..] = [];
+    for i in 0..kinds.len {
+        let tid = tx_ids[i];
+        var seen = false;
+        for u in uniq_txs { if u == tid { seen = true; break; } }
+        if !seen { uniq_txs.push(tid); }
+    }
+    for tid in uniq_txs {
+        var t_lo: i64 = 0; var t_hi: i64 = 0; var first = true;
+        for i in 0..kinds.len {
+            if tx_ids[i] != tid { continue; }
+            if first || call_t[i] < t_lo { t_lo = call_t[i]; }
+            if first || ret_t[i] > t_hi { t_hi = ret_t[i]; }
+            first = false;
+        }
+        let tx = elle::tx_begin(eh, tid, t_lo, t_hi, elle::TxStatus.Committed);
+        for i in 0..kinds.len {
+            if tx_ids[i] != tid { continue; }
+            if kinds[i] == 0 { elle::tx_write_reg(eh, tx, keys[i], vals[i]); }
+            else { elle::tx_read_reg(eh, tx, keys[i], ress[i]); }
+        }
+    }
+    for i in 0..kinds.len {
+        if kinds[i] == 0 {
+            linearize::record(lh, tx_ids[i], call_t[i], ret_t[i], WasmOracleOp { kind: 0, key: keys[i], val: vals[i] }, ress[i]);
+        } else {
+            linearize::record(lh, tx_ids[i], call_t[i], ret_t[i], WasmOracleOp { kind: 1, key: keys[i], val: 0 }, ress[i]);
+        }
+    }
+    if crash_t >= 0 { elle::record_crash(eh, crash_t); }
+    for j in 0..dur_k.len { elle::record_durable_value(eh, dur_k[j], dur_v[j]); }
+    var erep = elle::ElleReport {};
+    elle::check(eh, erep);
+    let lrep = linearize::check_partitioned(lh, 0, 50000,
+                                            wasm_oracle_step, wasm_oracle_res_eq,
+                                            wasm_oracle_st_hash, wasm_oracle_st_eq, wasm_oracle_key_of);
+    var mask: i64 = 0;
+    if !lrep.linearizable { mask |= 1; }
+    if (erep.anomalies & elle::ANOM_DURABILITY) != 0 { mask |= 2; }
+    let other = erep.anomalies & (~elle::ANOM_DURABILITY);
+    if other != 0 { mask |= ((other as i64) & 0x3FFF) << 2; }
+    format(out, "{\"ok\":", mask == 0, ",\"ops\":", kinds.len, ",\"mask\":", mask, "}");
+    return mask == 0;
+}
+
 fn main() {
     let av = args();
     var read_stdin = false;
+    var check_trace_mode = false;
+    var trace_arg: const u8[:] = "";
     for i in 1..av.len {
         if av[i] == "--stdin" { read_stdin = true; }
+        else if av[i] == "--check-trace" { check_trace_mode = true; }
+        else if starts_with(av[i], "--trace=") { check_trace_mode = true; trace_arg = av[i][8..]; }
+    }
+    if check_trace_mode {
+        var tr_in: u8[>..] = [];
+        if trace_arg.len > 0 {
+            for b in trace_arg { tr_in.push(if b == ';' { '\n' } else { b }); }
+        } else if read_stdin {
+            var line: u8[>..] = [];
+            while true {
+                line.clear();
+                if !read_line(line) { break; }
+                tr_in.append(line[..]);
+                tr_in.push('\n');
+            }
+        } else {
+            tr_in.append("1,0,1,42,42,0,1\n2,1,1,0,42,2,3\nCRASH:4\nDUR:1,42\n");
+        }
+        var out: u8[>..] = [];
+        let ok = wasm_check_trace(tr_in[..], out);
+        print(out[..]);
+        if !ok { exit(1); }
+        return;
     }
     var req: u8[>..] = [];
     if read_stdin {

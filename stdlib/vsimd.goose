@@ -86,6 +86,7 @@ extern fn simd_raw::copy32_u8_to_u32x8(src: const u8&, dst: u32x8&) = "gs_v32_co
 extern fn simd_raw::copy32_u32x8_to_u8(src: const u32x8&, dst: u8&) = "gs_v32_copy";
 extern fn simd_raw::cast32_u32_to_u8(src: const u32x8&, dst: u8x32&) = "gs_v32_copy";
 extern fn simd_raw::cast32_u8_to_u32(src: const u8x32&, dst: u32x8&) = "gs_v32_copy";
+extern fn simd_raw::cast32_u32_to_u64(src: const u32x8&, dst: u64x4&) = "gs_v32_copy";
 extern fn simd_raw::store_nt_u8(dst: u8&, src: const u8x32&) = "gs_v32_store_nt";
 extern fn simd_raw::copy32_i16_in(src: const i16&, dst: i16x16&) = "gs_v32_copy";
 extern fn simd_raw::copy32_i16_out(src: const i16x16&, dst: i16&) = "gs_v32_copy";
@@ -330,6 +331,7 @@ requires off >= 0 && off <= dst.len - 32 {
 }
 pure inline fn u32x8_as_u8x32(a: u32x8) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::cast32_u32_to_u8(a, o); return o; }
 pure inline fn u8x32_as_u32x8(a: u8x32) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::cast32_u8_to_u32(a, o); return o; }
+pure inline fn u32x8_as_u64x4(a: u32x8) -> u64x4 { var o = u64x4 { v: [0; 4] }; simd_raw::cast32_u32_to_u64(a, o); return o; }
 pure inline fn u32x4_as_u8x16(a: u32x4) -> u8x16 { var o = u8x16 { v: [0; 16] }; simd_raw::cast16_u32_to_u8(a, o); return o; }
 pure inline fn u8x16_as_u32x4(a: u8x16) -> u32x4 { var o = u32x4 { v: [0; 4] }; simd_raw::cast16_u8_to_u32(a, o); return o; }
 pure inline fn pmovzxbd_u8x8(s: const u8[:], off: i64) -> u32x8

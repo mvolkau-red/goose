@@ -422,14 +422,93 @@ fn eval_external_oracle(cmd: const u8[:], sc: TuneSchedule) -> f64, bool {
     return cost, true;
 }
 
+// `53A-FUTHARK-TUNE`: Dynamic Law-4 `perf_lesson1:-:` tombstone loader from `.gfork/sdlc.jsonl` into `TabuSet`.
+fn load_live_law4_tombstones(tabu: gfork_opt::TabuSet&, path: const u8[:] = ".gfork/sdlc.jsonl") -> i64 {
+    var raw: u8[>..] = [];
+    if !read_file(path, raw) || raw.len == 0 { return 0; }
+    var added: i64 = 0;
+    each_split(raw[..], '\n') { ln =>
+        let p = find_bytes(ln, "\"id\":\"perf_lesson1:-:");
+        if p >= 0 {
+            let s0 = p + 6;
+            let q1 = find_byte(ln[s0..], '"');
+            if q1 > 15 {
+                let id = ln[s0..s0 + q1];
+                if !gfork_opt::tabu_has(tabu, id) {
+                    gfork_opt::tabu_put(tabu, id);
+                    added += 1;
+                }
+            }
+        }
+    };
+    return added;
+}
+
+// `53A-FUTHARK-TUNE`: Built-in monotonic threshold kernels for `--mode=thresholds` paired CRN bisection
+// and `@equivalent [T/2, 2T]` straddling parity check (`demo_thresh_base` scalar vs `demo_thresh_cand` unrolled).
+var g_th_buf: u32[4096] = [0; 4096];
+var g_th_sink: u64 = 0;
+
+fn th_kernel_scalar(n: i64) -> u64 {
+    let lim = clamp(n, 0, 4096);
+    var acc: u64 = 0;
+    for i in 0..lim {
+        let v = g_th_buf[i];
+        if v > 32768 { acc += v; }
+    }
+    return acc;
+}
+
+fn th_kernel_unroll4(n: i64) -> u64 {
+    let lim = clamp(n, 0, 4096);
+    var s0: u64 = 0; var s1: u64 = 0; var s2: u64 = 0; var s3: u64 = 0;
+    var i: i64 = 0;
+    while i + 4 <= lim {
+        let v0 = g_th_buf[i];     let v1 = g_th_buf[i + 1];
+        let v2 = g_th_buf[i + 2]; let v3 = g_th_buf[i + 3];
+        s0 += select(v0 > 32768, v0 as u64, 0 as u64);
+        s1 += select(v1 > 32768, v1 as u64, 0 as u64);
+        s2 += select(v2 > 32768, v2 as u64, 0 as u64);
+        s3 += select(v3 > 32768, v3 as u64, 0 as u64);
+        i += 4;
+    }
+    var acc = (s0 + s1) + (s2 + s3);
+    while i < lim {
+        let v = g_th_buf[i];
+        if v > 32768 { acc += v; }
+        i += 1;
+    }
+    return acc;
+}
+
+fn th_eval_base_ns(n: i64) -> f64 {
+    let t0 = clock_ns();
+    var acc: u64 = 0;
+    for _ in 0..8 { acc ^= th_kernel_scalar(n); }
+    let dt = clock_ns() - t0;
+    g_th_sink ^= acc;
+    return max(1.0, (dt as f64) / 8.0);
+}
+
+fn th_eval_cand_ns(n: i64) -> f64 {
+    let t0 = clock_ns();
+    var acc: u64 = 0;
+    for _ in 0..8 { acc ^= th_kernel_unroll4(n); }
+    let dt = clock_ns() - t0;
+    g_th_sink ^= acc;
+    return max(1.0, (dt as f64) / 8.0);
+}
+
 fn main() {
     let av = args();
     var target: u8[>..] = [];
     var fn_sym: u8[>..] = [];
     var out_path: u8[>..] = [];
     var oracle_cmd: u8[>..] = [];
+    var pgo_use_path: u8[>..] = [];
     var mode_rewrite = false;
     var mode_build = false;
+    var mode_thresholds = false;
     var self_test = false;
     var batch_mode = false;
     var budget: i64 = 8;
@@ -439,15 +518,17 @@ fn main() {
     while i < av.len {
         let a = av[i];
         if a == "--help" || a == "-h" {
-            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
+            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build|thresholds] [--pgo-use=<prof>] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
             return;
         }
         if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
         if a == "--batch" { batch_mode = true; i += 1; continue; }
         if a == "--demo" { demo = true; i += 1; continue; }
-        if a == "--mode=rewrite" { mode_rewrite = true; mode_build = false; i += 1; continue; }
-        if a == "--mode=build" { mode_build = true; mode_rewrite = false; i += 1; continue; }
-        if a == "--mode=knobs" { mode_rewrite = false; mode_build = false; i += 1; continue; }
+        if a == "--mode=rewrite" { mode_rewrite = true; mode_build = false; mode_thresholds = false; i += 1; continue; }
+        if a == "--mode=build" { mode_build = true; mode_rewrite = false; mode_thresholds = false; i += 1; continue; }
+        if a == "--mode=thresholds" { mode_thresholds = true; mode_build = false; mode_rewrite = false; i += 1; continue; }
+        if a == "--mode=knobs" { mode_rewrite = false; mode_build = false; mode_thresholds = false; i += 1; continue; }
+        if starts_with(a, "--pgo-use=") { pgo_use_path.clear(); pgo_use_path.append(a[10..]); i += 1; continue; }
         if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
         if a == "--format=text" { as_json = false; i += 1; continue; }
         if starts_with(a, "--target=") { target.clear(); target.append(a[9..]); i += 1; continue; }
@@ -477,8 +558,8 @@ fn main() {
         if !ok { exit(1); }
         return;
     }
-    if !batch_mode && !demo && target.len == 0 && oracle_cmd.len == 0 {
-        eprint("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json]");
+    if !batch_mode && !demo && !mode_thresholds && target.len == 0 && oracle_cmd.len == 0 {
+        eprint("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --mode=thresholds | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build|thresholds] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json]");
         exit(2);
     }
     if batch_mode {
@@ -512,13 +593,15 @@ fn main() {
     var rff = gfork_opt::RffSurrogate {};
     gfork_opt::rff_init(rff, 4, 32, 0.75, 0.05, 4801);
     var tabu = gfork_opt::TabuSet {};
-    // CP-202 Law 4: Pre-seed `TabuSet` with silicon-falsified `perf_lesson1:-:` tombstones!
+    // CP-202 Law 4: Pre-seed `TabuSet` with silicon-falsified `perf_lesson1:-:` tombstones + live `.gfork/sdlc.jsonl` lessons!
     gfork_opt::tabu_put(tabu, "perf_lesson1:-:zen2:pext");
     gfork_opt::tabu_put(tabu, "perf_lesson1:-:amd:jcc_align");
     gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:swar_format");
     gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:dram_materialized_fastlanes");
     gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:lockstep_branchy_amac");
     gfork_opt::tabu_put(tabu, "perf_lesson1:-:any:block_savi_ar1");
+    let live_tombstones = load_live_law4_tombstones(tabu);
+    let _ = live_tombstones;
     var savi = gfork_opt::savi_init(0.05);
 
     // Optional F-1 rewrite-mode structural feature vector from `--target` source (7-language alpha-invariant)!
@@ -551,7 +634,46 @@ fn main() {
 
     let host_pol = load_host_metal_policy();
 
-    // CP-199: `--mode=build` paired CRN A/B over `--lto=thin` & Intel-only `--jcc-align` (`S3c`) + `--verdict=full`.
+    // `53A-FUTHARK-TUNE`: `--mode=thresholds` TFP '21 paired CRN `SaviTest` monotonic threshold bisection
+    // + `@equivalent [T/2, 2T]` straddling parity & crossover-drift check feeding `MetalCaps`/`emit_metal_plan`!
+    if mode_thresholds {
+        var ts: u64 = 0xD1B54A32D192ED03;
+        for k in 0..4096 {
+            ts ^= ts << 13; ts ^= ts >> 7; ts ^= ts << 17;
+            g_th_buf[k] = (ts & 0xFFFF) as! u32;
+        }
+        let mr = gfork_opt::monotonic_threshold_search(16, 4096, 12, 10, 0.05, th_eval_base_ns, th_eval_cand_ns);
+        let t_lo = max(1, mr.threshold / 2);
+        let t_hi = min(4096, mr.threshold * 2);
+        // `@equivalent [T/2, 2T]` straddling parity check across `T/2, T-1, T, T+1, 2T`!
+        let pts: i64[5] = [t_lo, max(1, mr.threshold - 1), mr.threshold, min(4096, mr.threshold + 1), t_hi];
+        var eq_ok = true;
+        for pt in pts {
+            if th_kernel_scalar(pt) != th_kernel_unroll4(pt) { eq_ok = false; break; }
+        }
+        let base_hi = th_eval_base_ns(t_hi);
+        let cand_hi = th_eval_cand_ns(t_hi);
+        let drift_ratio = if cand_hi > 0.0 { base_hi / cand_hi } else { 1.0 };
+        let ok_th = mr.ok && eq_ok;
+        if as_json {
+            var js: u8[>..] = [];
+            format(js, "{\"schema\":\"gfork.tune.thresholds.v1\",\"ok\":", if ok_th { "true" } else { "false" },
+                   ",\"threshold\":", mr.threshold, ",\"lo_bound\":", mr.lo_bound, ",\"hi_bound\":", mr.hi_bound,
+                   ",\"eval_points\":", mr.eval_points,
+                   ",\"cand_wins_hi\":", if mr.cand_wins_hi { "true" } else { "false" },
+                   ",\"equiv_straddle_ok\":", if eq_ok { "true" } else { "false" },
+                   ",\"speedup_2t\":", drift_ratio, ",\"live_tombstones\":", live_tombstones, "}\n");
+            write_stdout(js[..]);
+        } else {
+            print("goose tune --mode=thresholds: ok=", ok_th, " threshold=", mr.threshold,
+                  " [", t_lo, "..", t_hi, "] equiv=", eq_ok, " speedup_2t=", drift_ratio);
+        }
+        if !ok_th { exit(1); }
+        return;
+    }
+
+    // CP-199 / 53A: `--mode=build` paired CRN `SaviTest` A/B over `--lto=thin`, Intel-only `--jcc-align`,
+    // optional `--pgo-use=<prof>`, + `--verdict=full`!
     if mode_build && target.len > 0 {
         let _ = fs::make_dirs(".work");
         var b_out: u8[>..] = [];
@@ -563,22 +685,57 @@ fn main() {
         let rc0 = run_cmd(base_av[..], b_out, b_err);
         var opt_av: (const u8[:])[>..] = [gbin[..], "build", "--release", "--lto=thin"];
         if host_pol.allow_jcc_align { opt_av.push("--jcc-align"); }
+        var pgo_flag: u8[>..] = [];
+        if pgo_use_path.len > 0 {
+            format(pgo_flag, "--pgo-use=", pgo_use_path[..]);
+            opt_av.push(pgo_flag[..]);
+        }
         opt_av.push("-o"); opt_av.push(opt_bin[..]); opt_av.push(target[..]);
         let rc1 = run_cmd(opt_av[..], b_out, b_err);
         let ver_av: (const u8[:])[4] = [gbin[..], "check", "--verdict=full", target[..]];
         let rc_v = run_cmd(ver_av[..], b_out, b_err);
+        var b_savi = gfork_opt::savi_init(0.05);
+        var base_ms_sum: f64 = 0.0;
+        var opt_ms_sum: f64 = 0.0;
+        var ab_pairs: i64 = 0;
+        if rc0 == 0 && rc1 == 0 {
+            let run0_av: (const u8[:])[1] = [base_bin[..]];
+            let run1_av: (const u8[:])[1] = [opt_bin[..]];
+            for p in 0..4 {
+                var r0_ns: i64 = 0;
+                var r1_ns: i64 = 0;
+                if (p & 1) == 0 {
+                    let t0 = clock_ns(); let c0 = run_cmd(run0_av[..], b_out, b_err); r0_ns = clock_ns() - t0;
+                    let t1 = clock_ns(); let c1 = run_cmd(run1_av[..], b_out, b_err); r1_ns = clock_ns() - t1;
+                    if c0 != 0 || c1 != 0 { break; }
+                } else {
+                    let t1 = clock_ns(); let c1 = run_cmd(run1_av[..], b_out, b_err); r1_ns = clock_ns() - t1;
+                    let t0 = clock_ns(); let c0 = run_cmd(run0_av[..], b_out, b_err); r0_ns = clock_ns() - t0;
+                    if c0 != 0 || c1 != 0 { break; }
+                }
+                let m0 = max(0.001, (r0_ns as f64) / 1000000.0);
+                let m1 = max(0.001, (r1_ns as f64) / 1000000.0);
+                base_ms_sum += m0; opt_ms_sum += m1; ab_pairs += 1;
+                let _ = gfork_opt::savi_update_pair(b_savi, m1, m0);
+            }
+        }
         let _ = delete_file(base_bin[..]);
         let _ = delete_file(opt_bin[..]);
         let ok_b = rc0 == 0 && rc1 == 0 && rc_v == 0;
+        let speedup_b = if opt_ms_sum > 0.0 { base_ms_sum / opt_ms_sum } else { 1.0 };
         if as_json {
             var js: u8[>..] = [];
             format(js, "{\"schema\":\"gfork.tune.build.v1\",\"ok\":", if ok_b { "true" } else { "false" },
                    ",\"lto_thin\":true,\"jcc_align_used\":", if host_pol.allow_jcc_align { "true" } else { "false" },
+                   ",\"pgo_use\":", if pgo_use_path.len > 0 { "true" } else { "false" },
                    ",\"pext_allowed\":", if host_pol.allow_pext { "true" } else { "false" },
-                   ",\"verdict_pass\":", if rc_v == 0 { "true" } else { "false" }, "}\n");
+                   ",\"verdict_pass\":", if rc_v == 0 { "true" } else { "false" },
+                   ",\"ab_pairs\":", ab_pairs, ",\"speedup\":", speedup_b,
+                   ",\"savi_rejected\":", if b_savi.rejected { "true" } else { "false" }, "}\n");
             write_stdout(js[..]);
         } else {
-            print("goose tune --mode=build: ok=", ok_b, " lto=thin jcc_align=", host_pol.allow_jcc_align, " pext=", host_pol.allow_pext);
+            print("goose tune --mode=build: ok=", ok_b, " lto=thin jcc_align=", host_pol.allow_jcc_align,
+                  " pgo=", pgo_use_path.len > 0, " speedup=", speedup_b, " pairs=", ab_pairs);
         }
         if !ok_b { exit(1); }
         return;

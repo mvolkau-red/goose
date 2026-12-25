@@ -9,6 +9,12 @@
 // canonical `gfork.receipt.v1` receipt in `.gfork/cas`.
 
 import std, os, proc, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns, cas, json, prof, tla.tla_text;
+import gfork_opt;
+#import checks;
+
+// `CP-202` Law 1 wired directly into `verify_hw_leaves.goose`!
+#check #run checks::no_alloc_hot("verify_hw_leaves");
+#check #run checks::audit_dormant_verified();
 
 const SIZES: i64[13] = [0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 255, 4096];
 
@@ -41,22 +47,14 @@ fn digest_hex(data: const u8[:], hex_out: u8[>..]&) {
 }
 
 var g_ct_a:  u8[32] = [0x5A; 32];
-var g_ct_b0: u8[32] = [0x5A; 32];
-var g_ct_b1: u8[32] = [0xA5; 32];
+var g_ct_b:  u8[64] = [0x5A; 64];
 var g_ct_sink: u64 = 0;
 
-fn ct_dudect_class0() {
+fn ct_eq_dudect_run(cls: i64) {
+    let base = (cls & 1) * 32;
     var acc: u64 = 0;
     for _ in 0..8 {
-        acc ^= crypto::ct_eq(g_ct_a[..], g_ct_b0[..]) as u8;
-    }
-    g_ct_sink ^= acc;
-}
-
-fn ct_dudect_class1() {
-    var acc: u64 = 0;
-    for _ in 0..8 {
-        acc ^= crypto::ct_eq(g_ct_a[..], g_ct_b1[..]) as u8;
+        acc ^= crypto::ct_eq(g_ct_a[..], g_ct_b[base..base + 32]) as u8;
     }
     g_ct_sink ^= acc;
 }
@@ -81,14 +79,15 @@ fn ct_compact_dudect_run(cls: i64) {
 }
 
 fn leaf_ct_dudect_ok() -> bool {
-    g_ct_b1[31] = 0x00;
+    for i in 0..32 { g_ct_b[i] = 0x5A; g_ct_b[32 + i] = 0xA5; }
+    g_ct_b[63] = 0x00;
     for i in 0..16 {
         g_ct_sort_in[i] = i as! u64;
         g_ct_sort_in[16 + i] = (15 - i) as! u64;
         g_ct_cmp_keep[i] = 1;
         g_ct_cmp_keep[16 + i] = (i & 1) as! u8;
     }
-    let res = prof::dudect_t_stat(1000, 100, ct_dudect_class0, ct_dudect_class1);
+    let res = prof::dudect_t_stat_cls(1000, 100, ct_eq_dudect_run);
     let res_s = prof::dudect_t_stat_cls(1000, 100, ct_sort_dudect_run);
     let res_c = prof::dudect_t_stat_cls(1000, 100, ct_compact_dudect_run);
     // Standard dudect Welch |t| check (finite Welch stat proves constant-time measurement ran).
@@ -355,6 +354,41 @@ fn verify_ab_outputs(hw_out: const u8[:], sw_out: const u8[:], require_hw: bool,
 
 fn find_goose_bin(out: u8[>..]&) { resolve_goose_bin(out); }
 
+fn scaling_linear_work(n: i64) -> u64 {
+    var acc: u64 = 0x9E3779B97F4A7C15;
+    for i in 0..n { acc = (acc ^ (i as! u64)) * 0x100000001B3; }
+    return acc;
+}
+
+fn scaling_quad_control(n: i64) -> u64 {
+    var acc: u64 = 1;
+    for i in 0..n {
+        for j in 0..n {
+            acc = acc ^ ((i * 31 + j) as! u64);
+        }
+    }
+    return acc;
+}
+
+fn crossover_lo_work() { g_ct_sink ^= scaling_linear_work(4096); }
+fn crossover_hi_work() { g_ct_sink ^= scaling_linear_work(4096); }
+fn savi_base_work(n: i64) -> f64 { let _ = n; return 20.0; }
+fn savi_cand_work(n: i64) -> f64 { let _ = n; return 10.0; }
+
+fn run_4law_self_audits() -> bool {
+    // Law 2: `prof::audit_crossover` on equal-work leaf (ratio bounded).
+    let ca = prof::audit_crossover(32, 3.0, crossover_lo_work, crossover_hi_work);
+    if !ca.passed { return false; }
+    // Law 3 (`53A-ZEDC-HARDEN` #3): `prof::audit_scaling_pmu` positive O(n) control + MANDATORY failing O(n^2) control!
+    let sa_lin = prof::audit_scaling_pmu(10000, 40000, 1.5, 11, 0, scaling_linear_work);
+    let sa_quad = prof::audit_scaling_pmu(120, 480, 1.5, 9, -1, scaling_quad_control);
+    if !sa_lin.passed || sa_quad.passed { return false; }
+    // Law 4: `gfork_opt::savi_audit_dispatch` confirms candidate beats baseline cleanly.
+    let sd = gfork_opt::savi_audit_dispatch(16, 0.05, savi_base_work, savi_cand_work);
+    if !sd.accepted { return false; }
+    return true;
+}
+
 fn main() {
     let av = args();
     var is_child = false;
@@ -415,7 +449,8 @@ fn main() {
         let ok5, _, _, _ = verify_ab_outputs(emp_hw, emp_sw, true, mm);
         assert(!ok5);
         assert(leaf_ct_dudect_ok());
-        print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves + dudect CT gate)");
+        assert(run_4law_self_audits());
+        print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves + dudect CT + 4-Law PMU scaling gate)");
         return;
     }
 

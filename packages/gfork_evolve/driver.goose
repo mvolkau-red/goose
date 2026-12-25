@@ -898,7 +898,22 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
         build_unified_diff(file, base_src[..], cand_src, res.diff_out);
         if chosen.len > 0 || hits.len > 0 {
             format(res.diff_out, "# evolve_meta: seeds_selected=", chosen.len,
-                   " est_gain_ns=", est_gain, " rag_hits=", hits.len, "\n");
+                   " est_gain_ns=", est_gain, " rag_hits=", hits.len);
+            if chosen.len > 0 {
+                res.diff_out.append(" seed_ids=");
+                for ci in 0..chosen.len {
+                    if ci > 0 { res.diff_out.push(','); }
+                    format(res.diff_out, chosen[ci]);
+                }
+            }
+            if hits.len > 0 {
+                res.diff_out.append(" rag_ids=");
+                for hi in 0..hits.len {
+                    if hi > 0 { res.diff_out.push(','); }
+                    format(res.diff_out, hits[hi].doc_id);
+                }
+            }
+            res.diff_out.push('\n');
         }
         var ckey: u8[>..] = [];
         cas::key_hex2("evolve.v1", res.spec_lock_hex[..], dig_hex[..], ckey);

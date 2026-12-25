@@ -627,7 +627,8 @@ fn main() {
             else if a == "--hidden" { opts.hidden = true; }
             else if a == "--no-ignore" { opts.no_ignore = true; }
             else if a == "--print0" { opts.print0 = true; }
-            else if a == "--json" { opts.json_out = true; }
+            else if a == "--json" || a == "--format=json" { opts.json_out = true; }
+            else if a == "--format=text" { opts.json_out = false; }
             else if a == "--map" { opts.map_mode = true; }
             else if a == "--extension" && i < av.len { ext_add(el, av[i]); i += 1; }
             else if a == "--exclude" && i < av.len { excl_add(ex, av[i]); i += 1; }
@@ -660,7 +661,8 @@ fn main() {
             while k < a.len {
                 let c = a[k];
                 k += 1;
-                if c == 'g' { opts.glob_mode = true; opts.fixed_mode = false; }
+                if c == 'h' { print_help(); exit(0); }
+                else if c == 'g' { opts.glob_mode = true; opts.fixed_mode = false; }
                 else if c == 'F' { opts.fixed_mode = true; opts.glob_mode = false; }
                 else if c == 'i' { opts.ignore_case = true; explicit_case = true; }
                 else if c == 's' { opts.ignore_case = false; explicit_case = true; }

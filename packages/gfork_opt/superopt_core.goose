@@ -580,8 +580,80 @@ fn opt_eval_cas_put(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: 
 }
 
 // ============================================================================
+// 5b. `53A-FUTHARK-TUNE`: TFP '21 Monotonic Threshold Bisection (Paired CRN `SaviTest`)
+// ============================================================================
+// Given monotonic crossover `lo <= hi` where `FBase(n)` wins at small `n` and `FCand(n)` wins at
+// large `n`, bisects `[lo, hi]` using paired CRN `SaviTest` decisions (`FBase(mid)` vs `FCand(mid)`)
+// to find the tightest threshold `T` where `FCand` beats `FBase`, then checks `[T/2, 2T]` drift!
+
+struct MonotonicThresholdRes {
+    threshold:    i64  = 0,
+    lo_bound:     i64  = 0,
+    hi_bound:     i64  = 0,
+    eval_points:  i64  = 0,
+    cand_wins_hi: bool = false,
+    ok:           bool = false,
+}
+
+fn monotonic_threshold_search<FBase: fn(i64) -> f64, FCand: fn(i64) -> f64>(
+    lo: i64, hi: i64, pairs_per_pt: i64 = 16, max_steps: i64 = 16, alpha: f64 = 0.05
+) -> MonotonicThresholdRes {
+    if lo < 1 || hi < lo { return MonotonicThresholdRes {}; }
+    let n_pairs = clamp(pairs_per_pt, 4, 128);
+    let steps = clamp(max_steps, 1, 32);
+    var cur_lo = lo;
+    var cur_hi = hi;
+    var evals: i64 = 0;
+    var any_cand_win = false;
+    var s_idx: i64 = 0;
+    while s_idx < steps && (cur_hi - cur_lo > 1 || evals == 0) {
+        let mid = if cur_hi - cur_lo > 1 { cur_lo + (cur_hi - cur_lo) / 2 } else { cur_hi };
+        var savi = savi_init(alpha);
+        var b_sum: f64 = 0.0;
+        var c_sum: f64 = 0.0;
+        var valid = true;
+        for p in 0..n_pairs {
+            var cb: f64 = 0.0;
+            var cc: f64 = 0.0;
+            if (p & 1) == 0 {
+                cb = FBase(mid); cc = FCand(mid);
+            } else {
+                cc = FCand(mid); cb = FBase(mid);
+            }
+            if !is_finite(cb) || !is_finite(cc) || cb < 0.0 || cc < 0.0 { valid = false; break; }
+            b_sum += cb;
+            c_sum += cc;
+            let _ = savi_update_pair(savi, cc, cb);
+        }
+        evals += 1;
+        if !valid { return MonotonicThresholdRes {}; }
+        // Candidate wins at `mid` if SAVI rejects or paired mean is strictly faster by >= 3%.
+        let cand_faster = savi.rejected || (c_sum * 1.03 < b_sum);
+        if cand_faster {
+            any_cand_win = true;
+            cur_hi = mid;
+        } else {
+            cur_lo = mid;
+        }
+        if cur_hi - cur_lo <= 1 { break; }
+        s_idx += 1;
+    }
+    return MonotonicThresholdRes {
+        threshold:    cur_hi,
+        lo_bound:     cur_lo,
+        hi_bound:     cur_hi,
+        eval_points:  evals,
+        cand_wins_hi: any_cand_win,
+        ok:           true,
+    };
+}
+
+// ============================================================================
 // 6. `<50 ms` Planted-Fault Fail-Closed Self-Test (`CP-218` Parity)
 // ============================================================================
+
+pure fn st_mono_base(n: i64) -> f64 { return n * 2.0; }
+pure fn st_mono_cand(n: i64) -> f64 { return 200.0 + n * 0.5; }
 
 fn superopt_self_test() -> bool {
     let nan_v = 0.0 / 0.0;
@@ -631,5 +703,11 @@ fn superopt_self_test() -> bool {
     rff_update(rff, x0[..], 1.5);
     let _, vr = rff_predict(rff, x0[..]);
     if !is_finite(vr) || vr <= 0.0 { return false; }
+
+    // Fault 6 (`53A-FUTHARK-TUNE`): Monotonic threshold bisection converges near analytic crossover (`200 / 1.5 = 133`)!
+    let mr = monotonic_threshold_search(16, 1024, 8, 12, 0.05, st_mono_base, st_mono_cand);
+    if !mr.ok || !mr.cand_wins_hi || mr.threshold < 120 || mr.threshold > 160 { return false; }
+    let mr_bad = monotonic_threshold_search(100, 10, 8, 8, 0.05, st_mono_base, st_mono_cand);
+    if mr_bad.ok { return false; }
     return true;
 }

@@ -1616,6 +1616,7 @@ fn main() {
     var pats:  (const u8[:])[>..] = [];
     var paths: (const u8[:])[>..] = [];
     var end_flags = false;
+    if av.len == 2 && av[1] == "-h" { print_help(); exit(0); }
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
@@ -1638,7 +1639,8 @@ fn main() {
             else if a == "--files" { opts.list_files = true; }
             else if a == "--hidden" { opts.hidden = true; }
             else if a == "--no-ignore" { opts.no_ignore = true; }
-            else if a == "--json" { opts.json_out = true; }
+            else if a == "--json" || a == "--format=json" { opts.json_out = true; }
+            else if a == "--format=text" { opts.json_out = false; }
             else if a == "--matrix" { opts.matrix_mode = true; }
             else if a == "--scrub" { opts.scrub_out = true; }
             else if a == "--cas-spill" { opts.cas_spill = true; }

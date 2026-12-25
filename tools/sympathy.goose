@@ -11,7 +11,7 @@
 //   R3: 4-Stage MCA Bottleneck Classifier (`frontend` / `dep_chain` / `port_pressure` / `balanced`, `jcc_32b_cliffs`, `stack_ratio`)
 //   R4: STLB / Page-Density Guidance (`os::alloc_huge` / `u32` slab coalescing when `stlb_cliff_cyc > 20`)
 
-import std, os, proc, json, blake3, binary, comptime;
+import std, os, proc, json, blake3, binary, comptime, cli;
 import gfork_pack from "../packages/gfork_pack";
 
 const DT_STRUCT:       u8 = 1;
@@ -289,6 +289,130 @@ fn inspect_asm_mca(gbin: const u8[:], target: const u8[:], fn_name: const u8[:],
     });
 }
 
+struct OptFallback {
+    line:       i64 = 0,
+    tag_off:    i64 = 0,
+    tag_len:    i64 = 0,
+    reason_off: i64 = 0,
+    reason_len: i64 = 0,
+}
+
+// `53A-FUTHARK-TUNE` / `EXP-Z3`: Parses upstream `goose check --simd-report` into sorted `OptFallback`
+// rows + `<20`-token `METAL-SIMD-*` tags (honest lowering ledger — never trusts `DT_CLAIM.simd_lowered` alone!).
+// Returns `(lowered_count, cmd_ok)` so compile failures fail closed instead of reporting `PASS`!
+fn parse_simd_report_fallbacks(gbin: const u8[:], target: const u8[:],
+                               pool: u8[>..]&, out: OptFallback[>..]&) -> i64, bool {
+    out.clear();
+    var r_out: u8[>..] = [];
+    var r_err: u8[>..] = [];
+    let rc = run_cmd([gbin, "check", "--simd-report", target], r_out, r_err);
+    var combined: u8[>..] = [];
+    combined.append(r_err[..]);
+    if r_out.len > 0 {
+        if combined.len > 0 && combined[combined.len - 1] != '\n' { combined.push('\n'); }
+        combined.append(r_out[..]);
+    }
+    var lowered_cnt: i64 = 0;
+    each_split(combined[..], '\n') { raw_ln =>
+        let ln = gfork_pack::trim_ws(raw_ln);
+        if ln.len > 0 {
+            let is_simd_line = find_bytes(ln, "simd") >= 0 || find_bytes(ln, "SIMD") >= 0 || find_bytes(ln, "SPMD") >= 0;
+            if is_simd_line {
+                let is_decline = find_bytes(ln, "declin") >= 0 || find_bytes(ln, "scalar") >= 0 ||
+                                 find_bytes(ln, "cannot") >= 0 || find_bytes(ln, "not lowered") >= 0 ||
+                                 find_bytes(ln, "skip") >= 0 || find_bytes(ln, "fallback") >= 0 ||
+                                 find_bytes(ln, "reduction") >= 0 || find_bytes(ln, "unsupported") >= 0;
+                if !is_decline {
+                    if find_bytes(ln, "lowered") >= 0 || find_bytes(ln, "vector") >= 0 { lowered_cnt += 1; }
+                } else {
+                    // Extract optional `:line:` number from compiler report.
+                    var lno: i64 = 0;
+                    var ci: i64 = 0;
+                    while ci < ln.len {
+                        if ln[ci] == ':' && ci + 1 < ln.len && ln[ci + 1] >= '0' && ln[ci + 1] <= '9' {
+                            var e = ci + 1;
+                            while e < ln.len && ln[e] >= '0' && ln[e] <= '9' { e += 1; }
+                            let v, ok = parse_int(ln[ci + 1..e]);
+                            if ok && v > 0 { lno = v; break; }
+                        }
+                        ci += 1;
+                    }
+                    let tag: const u8[:] = if find_bytes(ln, "reduction") >= 0 { "METAL-SIMD-REDUCE" }
+                        else if find_bytes(ln, "call") >= 0 { "METAL-SIMD-CALL" }
+                        else if find_bytes(ln, "gather") >= 0 || find_bytes(ln, "scatter") >= 0 || find_bytes(ln, "index") >= 0 { "METAL-SIMD-ADDR" }
+                        else if find_bytes(ln, "alias") >= 0 || find_bytes(ln, "distinct") >= 0 { "METAL-SIMD-ALIAS" }
+                        else if find_bytes(ln, "branch") >= 0 || find_bytes(ln, "break") >= 0 || find_bytes(ln, "return") >= 0 { "METAL-SIMD-CTRL" }
+                        else { "METAL-SIMD-SCALAR" };
+                    let toff = pool.len; pool.append(tag);
+                    let roff = pool.len; pool.append(ln);
+                    out.push(OptFallback { line: lno, tag_off: toff, tag_len: tag.len, reason_off: roff, reason_len: ln.len });
+                }
+            }
+        }
+    };
+    // Deterministic sort by `(line, tag)` for stable JSON ledger diffs.
+    for i in 1..out.len {
+        let key = out[i];
+        var j = i - 1;
+        while j >= 0 && (out[j].line > key.line ||
+               (out[j].line == key.line &&
+                compare(pool[out[j].tag_off..out[j].tag_off + out[j].tag_len],
+                        pool[key.tag_off..key.tag_off + key.tag_len]) > 0)) {
+            out[j + 1] = out[j];
+            j -= 1;
+        }
+        out[j + 1] = key;
+    }
+    return lowered_cnt, rc == 0;
+}
+
+fn count_live_law4_tombstones(path: const u8[:] = ".gfork/sdlc.jsonl") -> i64 {
+    var raw: u8[>..] = [];
+    if !read_file(path, raw) || raw.len == 0 { return 0; }
+    var seen_buf: u8[>..] = [];
+    var seen_off: i64[>..] = [];
+    var seen_len: i64[>..] = [];
+    each_split(raw[..], '\n') { ln =>
+        let p = find_bytes(ln, "\"id\":\"perf_lesson1:-:");
+        if p >= 0 {
+            let s0 = p + 6;
+            let q = find_byte(ln[s0..], '"');
+            if q > 0 {
+                let id = ln[s0..s0 + q];
+                var dup = false;
+                for si in 0..seen_off.len {
+                    if seen_buf[seen_off[si]..seen_off[si] + seen_len[si]] == id { dup = true; break; }
+                }
+                if !dup {
+                    seen_off.push(seen_buf.len);
+                    seen_len.push(id.len);
+                    seen_buf.append(id);
+                }
+            }
+        }
+    };
+    return seen_off.len;
+}
+
+// `53A-FUTHARK-TUNE`: Strictly advisory `<20`-tok scans (`METAL-XLANE`, `METAL-STLF-BANK`, `METAL-MORSEL-CARRIER`).
+// Never triggers hard `metal_oracle_fail` (avoids false positives on valid `permd_u32x8` sorts!).
+fn collect_metal_advisories(src: const u8[:], out: (const u8[:])[>..]&) {
+    out.clear();
+    if find_bytes(src, "permd_u32x8") >= 0 || find_bytes(src, "vpermd") >= 0 || find_bytes(src, "vperm2i128") >= 0 {
+        out.push("METAL-XLANE");
+    }
+    let has_2k_hist = find_bytes(src, "i64[256]") >= 0 || find_bytes(src, "u64[256]") >= 0 ||
+                      find_bytes(src, "f64[256]") >= 0;
+    let has_stagger = find_bytes(src, "264") >= 0 || find_bytes(src, "272") >= 0 || find_bytes(src, "stagger") >= 0;
+    if has_2k_hist && !has_stagger {
+        out.push("METAL-STLF-BANK");
+    }
+    if (find_bytes(src, "maddubs_u8_i8") >= 0 || find_bytes(src, "madd_i16") >= 0) &&
+       find_bytes(src, "i16") >= 0 && find_bytes(src, "2048") < 0 && find_bytes(src, "inner < 64") < 0 {
+        out.push("METAL-MORSEL-CARRIER");
+    }
+}
+
 fn main() {
     let av = args();
     var target: u8[>..] = [];
@@ -296,23 +420,35 @@ fn main() {
     var profile_cmd: u8[>..] = [];
     var asm_fns_cli: (const u8[:])[>..] = [];
     var as_json = false;
+    var as_oneline = false;
     var use_asm = false;
     var verify_gates = false;
     var fail_vec = false;
+    var fail_metal_oracle = false;
+    var max_fallbacks: i64 = -1;
     var dsb_max: i64 = gfork_pack::DEFAULT_DSB_MAX_BYTES;
     var max_hot: i64 = 64;
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" {
-            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|oneline|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--fail-metal-oracle] [--max-fallbacks=<N>] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
             return;
         }
-        if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
-        if a == "--format=text" { as_json = false; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson { as_json = true; as_oneline = false; i += 1; continue; }
+        if a == "--format=oneline" { as_oneline = true; as_json = false; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { as_json = false; as_oneline = false; i += 1; continue; }
         if a == "--asm" { use_asm = true; i += 1; continue; }
         if a == "--verify-gates" { verify_gates = true; i += 1; continue; }
         if a == "--fail-on-vec-missed" { verify_gates = true; fail_vec = true; i += 1; continue; }
+        if a == "--fail-metal-oracle" { fail_metal_oracle = true; i += 1; continue; }
+        if starts_with(a, "--max-fallbacks=") {
+            let v, ok = parse_int(a[16..]);
+            if !ok || v < 0 { eprint("sympathy: --max-fallbacks requires non-negative integer"); exit(2); }
+            max_fallbacks = v;
+            i += 1; continue;
+        }
         if starts_with(a, "--asm-fn=") { use_asm = true; asm_fns_cli.push(a[9..]); i += 1; continue; }
         if starts_with(a, "--profile-cmd=") { profile_cmd.clear(); profile_cmd.append(a[14..]); i += 1; continue; }
         if starts_with(a, "--profile=") { prof_path.clear(); prof_path.append(a[10..]); i += 1; continue; }
@@ -528,8 +664,32 @@ fn main() {
     if ok_nf && nofile_v > 0 && nofile_v <= 1024 { waste_mask |= 256; }                         // W9 Syscall/Nofile/SQLite
     if prof_ran && prof_ipc > 0.0 && prof_ipc < 0.7 { waste_mask |= 512; }                      // W10 Idle vCPU / Low-IPC stall
 
+    var fallbacks: OptFallback[>..] = [];
+    var simd_report_lowered: i64 = 0;
+    var simd_report_ok = true;
+    if fail_metal_oracle || max_fallbacks >= 0 || as_oneline || as_json {
+        simd_report_lowered, simd_report_ok = parse_simd_report_fallbacks(gbin[..], target[..], names, fallbacks);
+    }
+    var advisories: (const u8[:])[>..] = [];
+    collect_metal_advisories(src[..], advisories);
+    let live_tombstones = count_live_law4_tombstones();
+    let metal_oracle_fail = (!simd_report_ok || n_split64_warns > 0 || stlf_hits > 0 || n_dsb_warns > 0 || fallbacks.len > 0);
+    let fallbacks_exceeded = max_fallbacks >= 0 && fallbacks.len > max_fallbacks;
+
     var out: u8[>..] = [];
-    if as_json {
+    if as_oneline {
+        // `<20`-token terse metal-oracle line for `SILICON-CROWN` / agentic loops (`53A-FUTHARK-TUNE` / `CP-210b`).
+        format(out, "METAL-ORACLE ", if metal_oracle_fail { "FAIL" } else { "PASS" },
+               " split64=", n_split64_warns, " stlf=", stlf_hits, " dsb=", n_dsb_warns,
+               " fallbacks=", fallbacks.len, " tombstones=", live_tombstones);
+        for fb in fallbacks {
+            out.push(' ');
+            out.append(names[fb.tag_off..fb.tag_off + fb.tag_len]);
+            if fb.line > 0 { format(out, ":", fb.line); }
+        }
+        for adv in advisories { out.push(' '); out.append(adv); }
+        out.push('\n');
+    } else if as_json {
         out.append("{\"tool\":\"goose-query-sympathy\",\"stage1_reflection\":");
         out.append(if refl_ok { "true" } else { "false" });
         out.append(",\"slab_mode\":true,\"file\":");
@@ -612,7 +772,25 @@ fn main() {
                ",\"simd_lowered\":", simd_lowered,
                ",\"simd_not_lowered\":", simd_not_lowered,
                ",\"simd_lane_calls\":", simd_lane_calls,
-               ",\"utilization_schema\":\"gfork.utilization.v1\"",
+               ",\"simd_report_lowered\":", simd_report_lowered,
+               ",\"opt_fallback_count\":", fallbacks.len,
+               ",\"live_law4_tombstones\":", live_tombstones,
+               ",\"opt_fallbacks\":[");
+        for fbi in 0..fallbacks.len {
+            let fb = fallbacks[fbi];
+            if fbi > 0 { out.push(','); }
+            format(out, "{\"line\":", fb.line, ",\"tag\":");
+            json::format_string(out, names[fb.tag_off..fb.tag_off + fb.tag_len]);
+            out.append(",\"reason\":");
+            json::format_string(out, names[fb.reason_off..fb.reason_off + fb.reason_len]);
+            out.push('}');
+        }
+        out.append("],\"advisories\":[");
+        for advi in 0..advisories.len {
+            if advi > 0 { out.push(','); }
+            json::format_string(out, advisories[advi]);
+        }
+        format(out, "],\"utilization_schema\":\"gfork.utilization.v1\"",
                ",\"waste_mask\":", waste_mask,
                ",\"profile_cmd_ran\":", if prof_ran { "true" } else { "false" },
                ",\"profile_wall_ms\":", prof_wall_ms,
@@ -655,5 +833,5 @@ fn main() {
                " asm_gates_ok=", gates_ok, "\n");
     }
     write_stdout(out[..]);
-    if verify_gates && !gates_ok { exit(1); }
+    if (verify_gates && !gates_ok) || (fail_metal_oracle && metal_oracle_fail) || fallbacks_exceeded { exit(1); }
 }

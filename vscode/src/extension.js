@@ -377,7 +377,11 @@ async function activate(context) {
     function makeTask(definition, uri, scope, name) {
         if (!vscode.workspace.isTrusted || uri.scheme !== 'file') return undefined;
         const config = settings(vscode, uri, definition, typeof scope === 'object' ? scope : undefined);
-        const titles = { check: 'Check Program', run: 'Run with JIT', build: 'Build Executable', generateC: 'Generate C' };
+        const titles = {
+            check: 'Check Program', run: 'Run with JIT', build: 'Build Executable',
+            test: 'Run Tests', dev: 'Dev Watch Server', fix: 'Apply Safe Fixes',
+            verdict: 'Formal Verdict', generateC: 'Generate C'
+        };
         if (!titles[definition.action]) return undefined;
         const task = new vscode.Task({ ...definition, type: 'goose', file: config.file },
             scope || config.workspaceFolder || vscode.TaskScope.Workspace,
@@ -476,7 +480,7 @@ async function activate(context) {
             if (uri) definition.file = doc.uri.fsPath;
             await vscode.tasks.executeTask(makeTask(definition, doc.uri));
         }),
-        ...['build', 'generateC'].map(action => vscode.commands.registerCommand(`goose.${action}`, async () => {
+        ...['build', 'test', 'dev', 'fix', 'verdict', 'generateC'].map(action => vscode.commands.registerCommand(`goose.${action}`, async () => {
             const doc = await savedDocument();
             if (doc) await vscode.tasks.executeTask(makeTask({ type: 'goose', action }, doc.uri));
         })),
@@ -489,14 +493,15 @@ async function activate(context) {
             provideTasks() {
                 if (!vscode.workspace.isTrusted) return [];
                 const doc = vscode.window.activeTextEditor?.document;
-                if (doc && isGoose(doc)) return ['run', 'check', 'build', 'generateC'].map(action => makeTask({ type: 'goose', action }, doc.uri));
+                const actions = ['run', 'check', 'build', 'test', 'dev', 'fix', 'verdict', 'generateC'];
+                if (doc && isGoose(doc)) return actions.map(action => makeTask({ type: 'goose', action }, doc.uri));
                 // A configured program is runnable even when another editor (or
                 // just the Run view) has focus.
                 return (vscode.workspace.workspaceFolders || []).flatMap(folder => {
                     const entry = vscode.workspace.getConfiguration('goose', folder.uri).get('entryFile', '');
                     if (!entry) return [];
                     const uri = vscode.Uri.file(absolute(entry, folder.uri.fsPath, ''));
-                    return ['run', 'check', 'build', 'generateC'].map(action => makeTask({ type: 'goose', action }, uri, folder));
+                    return actions.map(action => makeTask({ type: 'goose', action }, uri, folder));
                 });
             },
             resolveTask(task) {
