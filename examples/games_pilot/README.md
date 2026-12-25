@@ -1,41 +1,56 @@
-# `SECTOR-09: THE CUBE ATRIUM` — Playable 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
+# `SECTOR-09: THE CUBE ATRIUM` — Complete Playable 3D Arena Game + Zero-Jitter Black-Box Stream Ad Translator
 
-> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, synced cleanly to `fork @ 9f57bc84`, `0` C++ / `0` C core diff!, PR #2 → `fork`) — Pass 8 (4-Supporting-Line Projective Quad Fitter + Velocity-Predicted Similarity Tracking + Mechanical 98/2 Visual-VOPR Gate)**  
-> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0` core compiler diff · `0 MiB` dGPU VRAM stolen by P3 ML · `2.09–4.31 ms` P3 CPU (`232–479 FPS`!) · `0.000–0.010%` FG Bleed · 98/2 Visual-VOPR (`PQ=0.880`, `SQ=0.990`, `14/14` CPU + `12/12` Live GPU + `8/8` Surgical Source Mutants Killed)**
+> **Pure Gfork Flagship Pilot (`branch: games-pilot-p3`, PR #2 → `fork`) — Pass 9 (Complete Playable Match + Calm Architectural Graphics + Sculpted Rotary Rocket Launcher + CleverLang × Futamura Zero-Trap UI + Broadcast Edge-Normal P3 Tracker + 3-Level Mipmaps + Visual-VOPR MF-MOBO)**  
+> **Zero external game engines · Zero Python/PyTorch/ONNX · Zero DLLs (`packages/gfork_win/`) · `0` core compiler diff · `0 MiB` dGPU VRAM stolen by P3 ML · `2.7–5.9 ms` P3 CPU (`170–370 FPS`!) · `0.000–0.017%` FG Bleed · `0.95°` verify wobble (`6.8×` wobble reduction) · `12/12` Live Visual-VOPR Mutants Killed · Round-3 `/ponytails` `CONVERGED (0 P0, 0 P1, 0 P2)`**
 
-All three stacked demos showcase **4 distinct Atomic Heart Cube seasonal micro-climates** (**Freezing Snowy Winter** × **Hot Steamy Summer** × **Moisty Gloomy Autumn** × **Fresh Sparkling Sunny Spring**), Valve TF2 Fresnel bot rims, critically damped camera strafe-roll & inertial weapon sway, our **Pass-8 4-Supporting-Line Projective Quad Fitter + Velocity-Predicted Similarity Tracker**, and Gfork's upgraded **`packages/gfork_opt/visual_vopr.goose`**: **`2.09–4.31 ms` P3 CPU (`232–479 FPS`)**, **`96.5–99.0%` static recall**, **`86.9–95.9%` moving bot-back recall**, **`0.000–0.010%` FG bleed**, **`GATE_VISUAL_VOPR` Panoptic `PQ = 0.880` (`SQ = 0.990`, `max_jit = 3.52 px`, `max_wob = 4.10°`, `max_ebleed = 1.86%`, `replay_ok = true`, `self_test = true`)**, and **`0`-frame lockstep**!
+**What's New in Pass 9:**
+- **Complete End-to-End Playable Single-Level Arena Game**: Full match loop (`10`-frag target, victory/defeat summary, player & bot health/armor/ammo, 6 physical 3D in-world pickups — medkits, armor, ammo crates — death & respawn), selectable **Difficulty (`RECRUIT` / `VETERAN` / `NIGHTMARE`)**, and selectable **AI Opponents (`0–6` bots)**!
+- **Calm, Detailed Architectural Graphics**: 4-tap 3D voxel contact Ambient Occlusion, 3-octave FBM cast-concrete formwork & tie-rod dimples, damp stone slabs with physical Fresnel reflections, recessed dark-steel floor grates (no flashy yellow glow), and calm architectural lighting.
+- **Redesigned Sculpted Rocket Launcher**: Deeply shaded cylindrical matte-titanium barrel, integrated **4-round rotating rotary rocket cylinder** (visible loaded olive/brass warheads vs empty chambers), coated dark optical reflex sight with amber dot, hydraulic recoil damper, 2nd-order spring-damper recoil, barrel heat glow, cordite smoke wisp, and `[R]` tilt-and-load reload animation!
+- **CleverLang × Futamura Zero-Trap Pixel UI (`ui_layout.goose` + `ui_futamura.goose`)**: Declarative `Rect`/`Constraint` layout solved ONCE at compile time (`#insert #run emit(...)`) with compile-time `#assert` bounds & disjointness proofs (`0` runtime layout allocs). Powers the Start Menu, live `[ESC]` Pause Menu, Match-End Overlay, **in-game Stream Ad Emulation toggle (`[T]` / `[Tab]` / `[M]`)**, **6 Ad Presets**, **4 Blend Moods**, and **live editable Custom Headline & Subline text** that updates 3D billboards & bot backs on the fly!
+- **Settled Zero-Jitter Native P3 Ads (Controlled Experiments + Visual-VOPR MF-MOBO)**: Direct 1-px edge-normal sub-pixel bezel tracking with MAP temporal slope prior (`λ=522`), zero-overshoot coupled centroid/shape filter, 3-level precomputed mipmaps with exact homography Jacobian LOD, physical per-pixel illumination transfer, and soft 4-neighbor edge feathering — cutting edge wobble **6.8× (`44.3° → 6.54°` on `ARM0`, `0.95°` on `verify`)** with **+17.3% MF-MOBO HV lift (`Spearman rho = 0.853`)**!
+
+---
+
+## Futamura Zero-Trap Start/Pause Menu & Live Custom-Text Stream Ad Emulation
+
+| Futamura Zero-Trap Start & Live Pause Menu (`ESC`) | Live Custom-Text Stream Ad Warped & Relit in 3D |
+| :---: | :---: |
+| ![Futamura Start Menu](../../docs/assets/games_pilot_futamura_menu.png) | ![Live Custom Text Ad](../../docs/assets/games_pilot_custom_ad_live.png) |
+
+*Left: Compile-time solved & `#assert`-proved modal UI (`ui_layout.goose` + `ui_futamura.goose`) for Difficulty, AI Opponents (`0–6`), Stream Ad Emulation (`LIVE / SPLIT / MATTE / OFF`), Ad Blend Mood, Ad Creative Presets, and live keyboard Custom Headline/Subline editing. Right: Custom typed text (`MY STREAM LIVE / ZERO-JITTER GFORK P3`) rebuilt into a 3-level mipmapped `SharedPage<u8>` in `<2 ms` and warped seamlessly onto the 3D concrete bunker billboard with `0.0%` foreground bleed!*
 
 ---
 
 ## 3 Live Cinema Scenery Demos (Stacked: Raw Livestream Above / Strictly Black-Box P3 Below)
 
-### Scenery 1 (`--scene 1`): Moody Plaza, Smoked-Glass HUD, Brushed-Steel Launcher, Live CCTV & Leaping Bot Occlusion
-![Scene 1 Stacked Demo: Moody Plaza + HUD + Weapon + CCTV + Leaping Bot](../../docs/assets/games_pilot_scene1_plaza_hud.webp)
+### Scenery 1 (`--scene 1`): Calm Architectural Plaza, HUD, Sculpted Rotary Launcher, Live CCTV & Leaping Bot Occlusion
+![Scene 1 Stacked Demo: Calm Architectural Plaza + HUD + Weapon + CCTV + Leaping Bot](../../docs/assets/games_pilot_scene1_plaza_hud.webp)
 
-*ACES filmic tungsten/sodium-amber wet plaza (`4.49 ms` GPU kernel, `2.54 ms` P3 CPU / `393 FPS`, **`0.000015%` FG bleed**): replaces static megastructure billboards (`GFORK Z3` weathered obsidian/brass) and the 16-frame animated video display (`FUTAMURA #RUN`) with exact 4-corner perspective alignment while leaving the lower-left smoked-glass HUD, 5-part brushed-steel rocket launcher, rotating chrome rings, live CCTV screen, AND a leaping articulated bot passing right in front of the billboard untouched — while simultaneously warping a separate ad onto the leaping bot's moving backpack!*
+*Calm concrete-and-stone plaza with 4-tap voxel contact AO (`6.48 ms` GPU kernel, `3.10 ms` P3 CPU / `323 FPS`, **`98.07%` static recall**, **`93.88%` bot-back recall**, **`0.00025%` FG bleed**, **`0.85 px` avg drift**): dark anodized architectural signage (`GFORK Z3` & animated `FUTAMURA #RUN`) stays rock-solid across consecutive frames while a rocket-jumping bot passes directly across the billboard — simultaneously wrapping an independent badge onto his backpack!*
 
-### Scenery 2 (`--scene 2`): Destructible Voxel Pillar Breach & Live Rocket Banner Destruction (3D Rebar Craters!)
+### Scenery 2 (`--scene 2`): Destructible Voxel Pillar Breach, 3-Lobe Muzzle Flash & Live Banner Destruction
 ![Scene 2 Stacked Demo: Pillar Breach + Live Banner Destruction](../../docs/assets/games_pilot_scene2_banner_destruction.webp)
 
-*Direct rocket impacts physically carve `41` concrete pillar voxels AND blow **2 jagged glowing-ember exposed-rebar holes** straight through the East Billboard with true 3D recessed concrete parallax behind the steel grid (`3.03 ms` GPU kernel, `2.91 ms` P3 CPU / `344 FPS`, **`0.010%` FG bleed**). Our strictly blind ML wraps the weathered poster seamlessly around BOTH blasted rebar craters AND live mid-air explosion fireballs without bleeding onto soot, glowing embers, steel rebar, or the live CCTV feed!*
+*Direct rocket impacts carve concrete pillars AND blow jagged ember-lit holes straight through the East Billboard (`3.82 ms` GPU kernel, `4.50 ms` P3 CPU / `222 FPS`, **`0.017%` FG bleed**, **`uv_rms_avg = 0.034`**, **`0` SLA breaches**). Showcases the new cylindrical rocket launcher firing with 3-lobe muzzle flash, glowing barrel cooling slots, and razor-sharp occlusion around mid-air rocket fireballs!*
 
 ### Scenery 3 (`--scene 3`): Mirror Hall & Close-Range Articulated Bot-Back Combat
 ![Scene 3 Stacked Demo: Mirror Hall + Close Bot-Back Combat](../../docs/assets/games_pilot_scene3_mirrors_bot_backs.webp)
 
-*Close-quarters fight against 6-part articulated Soviet-industrial bots wielding rocket launchers (`3.48 ms` GPU kernel, `4.31 ms` P3 CPU / `232 FPS`, **`93.79%` moving bot-back recall**, **`0.0009%` FG bleed**): embeds weathered gunmetal/gold armor badges (`GFORK / Z3 OK`, `0-ALC / AVX2+`) onto 12° tilted moving backpacks and extrapolates steep oblique mirror-hall billboards with crisp 4-corner perspective behind occluding bots!*
+*Close-quarters fight in the calm Mirror Hall (`4.37 ms` GPU kernel, `5.87 ms` P3 CPU / `170 FPS`, **`90.35%` moving bot-back recall**, **`0.0004%` FG bleed**): embeds matte weathered badges onto 12° tilted moving backpacks and tracks both direct & 1-bounce mirror-reflected billboards cleanly behind overlapping bots!*
 
 ---
 
-## Visual Proof: Why `<4 ms` `LAG 0F` Matters — Gfork `LAG 0F` (Top) vs Simulated 2-Frame Async Overlay `LAG 2F` (Bottom)
+## Visual Proof: Why `<6 ms` `LAG 0F` Matters — Gfork `LAG 0F` (Top) vs Simulated 2-Frame Async Overlay `LAG 2F` (Bottom)
 ![LAG 0F vs LAG 2F Desync & Trail Proof](../../docs/assets/games_pilot_lag0_vs_lag2.png)
 
-*Exact same Scene-3 frame (`F36`): **Top (`LAG 0F`, `DRIFT 1.3PX`, `95.91%` bot-back recall, `0.0007%` bleed)** keeps all 4 real & mirror-reflected billboards straight and razor-locked behind the bots with zero triangular slicing. **Bottom (`--sim-lag 2`, simulating a 33 ms async cloud/GPU overlay)** visibly detaches the badge off each bot's back onto its legs and bleeds onto concrete (**`1,428×` higher FG bleed: `0.993%`**, **`-32.7%` bot recall**)!*
+*Exact same Scene-3 frame: **Top (`LAG 0F`, `95.37%` bot-back recall, `0.00004%` bleed)** locks all billboards & moving bot-backs cleanly with zero slip. **Bottom (`--sim-lag 2`, simulating a 33 ms async cloud/GPU overlay)** detaches badges off moving bots and bleeds `1.08%` onto foreground geometry (**`>25,000×` higher FG bleed**)!*
 
 ---
 
 ## Full-Resolution Showcase Keyframes (`960×1084` Stacked PNGs)
 
-| Scene 1: Moody Plaza, HUD & Leaping Bot | Scene 2: Double Rebar Banner Destruction | Scene 3: Articulated Bot-Back Combat |
+| Scene 1: Calm Plaza, Rotary RL & Leaping Bot | Scene 2: Muzzle Flash, Fireball & Crater Occlusion | Scene 3: Mirror Hall & Bot-Back Combat |
 | :---: | :---: | :---: |
 | ![Scene 1 Keyframe](../../docs/assets/games_pilot_scene1_plaza_hud.png) | ![Scene 2 Keyframe](../../docs/assets/games_pilot_scene2_banner_destruction.png) | ![Scene 3 Keyframe](../../docs/assets/games_pilot_scene3_mirrors_bot_backs.png) |
 
@@ -65,10 +80,16 @@ All three stacked demos showcase **4 distinct Atomic Heart Cube seasonal micro-c
 ## Quickstart (Build, Play, Train, Record & Verify)
 
 ```powershell
-# 1. Build & play interactively in a zero-DLL Win32 window (WASD+Space, Click=Mouse Capture, LMB=Rocket!)
-#    Hotkeys: T=Toggle Black-Box P3 | Tab=Split View | C=Cycle Consumer Ads | V=CCTV Drone POV | M=ML Matte | R=Reset
-goose build --release -o sector09.exe (Resolve-Path examples/games_pilot/main.goose)
+# 1. Build & play the complete single-level game interactively in a zero-DLL Win32 window!
+#    Start/Pause Menu (ESC): Difficulty (RECRUIT/VETERAN/NIGHTMARE), AI Opponents (0-6),
+#    Stream Ad Emulation (LIVE/SPLIT/MATTE/OFF), Blend Mood, Ad Presets & Live Custom Text!
+#    In-Game: WASD+Space=Move/Jump | LMB=Rocket | R=Reload 4-Round Drum | T=Emulate Stream Ads | Tab=Split | M=Matte | C=Cycle Ad | ESC=Menu
+goose build --release --cpu=native -o sector09.exe (Resolve-Path examples/games_pilot/main.goose)
 .\sector09.exe
+
+# 1B. Headless Custom-Text Live Stream Ad & Menu Capture
+.\sector09.exe --headless --scene 2 --custom-h1 "MY STREAM LIVE" --custom-h2 "ZERO-JITTER GFORK P3" --frames 20 --record rec_custom
+.\sector09.exe --headless --scene 1 --frames 15 --record-menu menu_preview.ppm
 
 # 2. Headless 3-GPU & 3-Scenery Benchmarks (Vulkan dGPU default, --cuda, --igpu Intel UHD 630 UMA, --720p)
 .\sector09.exe --headless --scene 1 --540p --frames 120

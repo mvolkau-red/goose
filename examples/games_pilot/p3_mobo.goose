@@ -2,21 +2,21 @@
 // Dogfooding Gfork's OWN `packages/gfork_opt/` (`GpModel`, `TurboRegion`, `gp_propose_qlogei`,
 // `nparego_scalarize`, `pareto_hv_2d`, `ProxyGate` Spearman >= 0.6, `sobol_point`)!
 //
-// Optimizes the REAL Multi-Objective frontier of our Strictly Black-Box P3 Livestream Ad Engine:
-//   - Objective 0 (`J_perc`, HIGH perceptual priority w_perc in [0.65, 0.85]):
-//       400 * fg_bleed + 0.55 * (1 - static_rec) + 0.30 * (1 - bot_rec)
-//       + 0.045 * uv_drift_px + 0.35 * uv_jump
-//   - Objective 1 (`J_perf`, gamer resource pressure / FPS smoothness w_perf = 1 - w_perc):
-//       p3_ms / 16.667 + 0.50 * max(0, (p3_ms - 6.0) / 6.0)^2
+// Optimizes the REAL Pass-9 Visual-VOPR Stability & Native-Integration Frontier of Black-Box P3:
+//   - Objective 0 (`J_stab_perc`, weight w_perc = 0.85 — Stability + Zero-Foreignness + Robustness):
+//       1.50 * (1 - PQ) + 1.80 * avg_uv_rms + 0.10 * avg_jit_px + 0.035 * avg_wob_deg
+//       + 3.0 * avg_undul + 6.0 * avg_ebleed_frac + 150.0 * fg_bleed
+//   - Objective 1 (`J_budget`, weight w_budget = 0.15 — generous <= 12 ms / ~65+ E2E FPS budget):
+//       p3_ms / 24.0 + 0.60 * max(0, (p3_ms - 12.0) / 6.0)^2
 //
-// Multi-Fidelity Protocol:
+// Multi-Fidelity Protocol (CONSECUTIVE 30 FPS FRAMES, `step_stride = 1` for exact temporal jitter!):
 //   1. Pre-render real GPU Vulkan frames ONCE across all 3 cinema scenes (Plaza/HUD, Banner Destruction, Mirror Bots):
-//        - Low-Fidelity Bank (`f_lo`): 480x270 x 36 frames (~8x faster per eval!)
-//        - High-Fidelity Bank (`f_hi`): 960x540 x 72 frames (production resolution!)
-//   2. Sobol(12) + TuRBO qLogNParEGO(28) = 40 Low-Fidelity evaluations optimizing perceptual-priority scalarizations.
+//        - Low-Fidelity Bank (`f_lo`): 480x270 x 45 consecutive frames (15/scene)
+//        - High-Fidelity Bank (`f_hi`): 960x540 x 90 consecutive frames (30/scene)
+//   2. Sobol(12) + TuRBO qLogNParEGO(28) = 40 Low-Fidelity evaluations optimizing Visual-VOPR stability!
 //   3. Mandatory `gfork_opt::ProxyGate` calibration (`Spearman rho >= 0.6`): promote top 12 diverse Pareto/knee
 //      candidates to FULL 960x540 High-Fidelity evaluation; if ProxyGate trips, run direct High-Fidelity BO!
-//   4. Report exact 2D Hypervolume (`pareto_hv_2d`) lift vs Pass-2 baseline and print the winning Perceptual-Knee config!
+//   4. Report exact 2D Hypervolume (`pareto_hv_2d`) lift vs Pass-2 baseline and print the winning Stability-Knee config!
 import std, time, gpu;
 import gfork_opt;
 import world, gsim, render_gpu, p3_ml;
@@ -34,25 +34,29 @@ root struct FrameBank {
 struct EvalMetrics {
     j_perc:     f64 = 10.0,
     j_perf:     f64 = 10.0,
+    pq:         f64 = 0.0,
+    uv_rms:     f64 = 1.0,
+    jit_px:     f64 = 99.0,
+    wob_deg:    f64 = 99.0,
+    undul:      f64 = 1.0,
+    ebleed_pct: f64 = 100.0,
     static_rec: f64 = 0.0,
     bot_rec:    f64 = 0.0,
     fg_bleed:   f64 = 1.0,
-    uv_drift:   f64 = 0.0,
-    uv_jump:    f64 = 0.0,
     p3_ms:      f64 = 0.0,
 }
 
 pure fn decode_cfg(x: const f64[:]) -> p3_ml::P3TuneConfig {
-    let gs: i64 = if x[0] < 0.333 { 2 } else if x[0] < 0.666 { 3 } else { 4 };
+    let gs: i64 = if x[0] < 0.50 { 2 } else { 3 };
     return p3_ml::P3TuneConfig {
         grid_stride:       gs,
-        surf_thresh:       0.15 + clamp(x[1], 0.0, 1.0) * 0.40,   // [0.15, 0.55]
-        double_check_band: 0.25 + clamp(x[2], 0.0, 1.0) * 1.95,   // [0.25, 2.20]
-        occ_bias:         -0.45 + clamp(x[3], 0.0, 1.0) * 0.90,   // [-0.45, +0.45]
-        carrier_min:       (4.0 + clamp(x[4], 0.0, 1.0) * 11.0 + 0.5) as! i64, // [4, 15]
-        stat_cut:          1.5  + clamp(x[5], 0.0, 1.0) * 12.5,   // [1.5, 14.0]
-        stat_beta:         0.04 + clamp(x[6], 0.0, 1.0) * 0.46,   // [0.04, 0.50]
-        bot_cut:           4.0  + clamp(x[7], 0.0, 1.0) * 20.0,   // [4.0, 24.0]
+        surf_thresh:       0.02 + clamp(x[1], 0.0, 1.0) * 0.24,   // [0.02, 0.26]
+        double_check_band: 0.25 + clamp(x[2], 0.0, 1.0) * 1.15,   // [0.25, 1.40]
+        occ_bias:         -0.12 + clamp(x[3], 0.0, 1.0) * 0.44,   // [-0.12, +0.32]
+        carrier_min:       (2.0 + clamp(x[4], 0.0, 1.0) * 6.0 + 0.5) as! i64, // [2, 8]
+        stat_cut:          10.0 + clamp(x[5], 0.0, 1.0) * 8.0,    // [10.0, 18.0] -> coupled centroid/shape alpha
+        stat_beta:         0.10 + clamp(x[6], 0.0, 1.0) * 0.85,   // [0.10, 0.95] -> MAP edge-normal slope prior
+        bot_cut:           14.0 + clamp(x[7], 0.0, 1.0) * 8.0,    // [14.0, 22.0]
         crater_lock:       0.72,
     };
 }
@@ -160,22 +164,62 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
                     out_fb: distinct u32[:], matte: u8[:]) -> EvalMetrics {
     let npix = bank.w * bank.h;
     let fpsc = bank.nf / 3;
+    var gt_inst: u16[>..] = []; gt_inst.resize(npix, 0);
+    var gt_u8:   u8[>..]  = []; gt_u8.resize(npix, 0);
+    var gt_v8:   u8[>..]  = []; gt_v8.resize(npix, 0);
+    var fg_m:    u8[>..]  = []; fg_m.resize(npix, 0);
+    var slot_h:  f64[128] = [0.0; 128];
+    var slot_v:  u8[16]   = [0; 16];
+    var vts = gfork_opt::VisualTemporalState {};
+    let th = gfork_opt::VisualThresholds {};
+
     var tot_ms: f64 = 0.0;
-    var tot_drift: f64 = 0.0;
-    var tot_jump: f64 = 0.0;
+    var pq_sum: f64 = 0.0; var uv_sum: f64 = 0.0;
+    var jit_sum: f64 = 0.0; var wob_sum: f64 = 0.0; var und_sum: f64 = 0.0;
+    var eb_sum: f64 = 0.0; var span_tot: i64 = 0; var twist_tot: i64 = 0;
     var gt_stat: i64 = 0; var hit_stat: i64 = 0;
     var gt_bot: i64 = 0;  var hit_bot: i64 = 0;
     var gt_fg: i64 = 0;   var bleed_fg: i64 = 0;
 
     for fi in 0..bank.nf {
-        // Reset tracker cleanly at each scene boundary so scenes don't cross-contaminate slots!
-        if (fi % fpsc) == 0 { p3_ml::engine_reset_cfg(p3_st, cfg); }
+        if (fi % fpsc) == 0 {
+            p3_ml::engine_reset_cfg(p3_st, cfg);
+            vts = gfork_opt::VisualTemporalState {};
+        }
         let off = fi * npix;
         let tel = p3_ml::p3_translate_stream_frame(bank.fbs[off..(off + npix)], bank.w, bank.h, fi,
                                                    ad_bank, p3_st, out_fb, matte);
         tot_ms += tel.pipe_ms;
-        tot_drift += tel.uv_drift_px;
-        tot_jump += tel.uv_jump;
+        render_gpu::unpack_gbuf(bank.gbufs[off..(off + npix)], bank.w, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..]);
+        var rep = gfork_opt::VisualReport {};
+        let _ = gfork_opt::audit_visual_frame(out_fb, gt_inst[..], p3_st.slot_map[..], fg_m[..],
+                                              bank.w, bank.h, 909, fi % fpsc, th, rep);
+        for s in 0..16 { slot_v[s] = 0; }
+        for si in 0..p3_ml::MAX_SLOTS {
+            let stg = si + 1;
+            if p3_st.slots[si].active && p3_st.slots[si].hg.valid && p3_st.slots[si].missed == 0 {
+                if stg < 16 {
+                    slot_v[stg] = 1;
+                    for hi in 0..8 { slot_h[stg * 8 + hi] = p3_st.slots[si].hg.h[hi]; }
+                }
+                let _ = gfork_opt::audit_quad_geometry_th(stg, 909, fi % fpsc,
+                                                          p3_st.slots[si].last_qx, p3_st.slots[si].last_qy,
+                                                          p3_st.slots[si].hg.h, th, rep);
+                let _ = gfork_opt::audit_temporal_quad(vts, stg, 909, fi % fpsc,
+                                                       p3_st.slots[si].last_qx, p3_st.slots[si].last_qy, th, rep);
+            } else if stg < 16 {
+                gfork_opt::reset_temporal_slot(vts, stg);
+            }
+        }
+        let _ = gfork_opt::audit_uv_field_reprojection(gt_inst[..], gt_u8[..], gt_v8[..], p3_st.slot_map[..], fg_m[..],
+                                                       slot_h[..], slot_v[..], bank.w, bank.h, 909, fi % fpsc, th, rep);
+        pq_sum += rep.pq; uv_sum += rep.max_uv_rms;
+        jit_sum += rep.max_temp_jitter_px; wob_sum += rep.max_ang_wobble_deg;
+        und_sum += rep.max_span_undul; eb_sum += rep.fg_edge_bleed_pct;
+        for k in 0..rep.n_findings {
+            if rep.findings[k].code == gfork_opt::VDEF_SPAN_MERGE { span_tot += 1; }
+            if rep.findings[k].code == gfork_opt::VDEF_QUAD_TWIST { twist_tot += 1; }
+        }
         for i in 0..npix {
             let gb = bank.gbufs[off + i];
             let sid = gb & 15;
@@ -194,34 +238,39 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
             }
         }
     }
-    let avg_ms = tot_ms / max(1, bank.nf);
-    let avg_drift = tot_drift / max(1, bank.nf);
-    let avg_jump = tot_jump / max(1, bank.nf);
+    let nf_f = max(1, bank.nf) as f64;
+    let avg_ms  = tot_ms / nf_f;
+    let avg_pq  = pq_sum / nf_f;
+    let avg_uv  = uv_sum / nf_f;
+    let avg_jit = jit_sum / nf_f;
+    let avg_wob = wob_sum / nf_f;
+    let avg_und = und_sum / nf_f;
+    let avg_eb  = eb_sum / nf_f;
     let srec = (hit_stat as f64) / max(1, gt_stat);
     let brec = (hit_bot as f64) / max(1, gt_bot);
     let bleed = (bleed_fg as f64) / max(1, gt_fg);
 
-    // Objective 0: Perceptual Disruption Cost (heavily penalizes FG bleed, recall gaps, UV swim & crater collapse!)
-    let j_perc = 400.0 * bleed + 0.55 * (1.0 - srec) + 0.30 * (1.0 - brec)
-                 + 0.045 * avg_drift + 0.35 * avg_jump;
-    // Objective 1: Gamer Resource Pressure / Smoothness Loss (fraction of 60Hz budget + cliff > 6 ms!)
-    let over = max(0.0, (avg_ms - 6.0) / 6.0);
-    let j_perf = (avg_ms / 16.667) + 0.50 * over * over;
+    // Objective 0: Visual-VOPR Stability + Native Integration Cost (crushes jitter/wobble/undulation/skew/bleed!)
+    let j_perc = 1.50 * (1.0 - avg_pq) + 1.80 * avg_uv + 0.08 * avg_jit + 0.025 * avg_wob
+                 + 2.50 * avg_und + 0.04 * avg_eb + 150.0 * bleed + 0.25 * (span_tot + twist_tot);
+    // Objective 1: Generous Stability-First Compute Budget (`<= 12 ms` -> ~65+ E2E FPS!)
+    let over = max(0.0, (avg_ms - 12.0) / 6.0);
+    let j_perf = (avg_ms / 24.0) + 0.60 * over * over;
 
     return EvalMetrics {
         j_perc: j_perc, j_perf: j_perf,
+        pq: avg_pq, uv_rms: avg_uv, jit_px: avg_jit, wob_deg: avg_wob, undul: avg_und, ebleed_pct: avg_eb,
         static_rec: srec * 100.0, bot_rec: brec * 100.0, fg_bleed: bleed * 100.0,
-        uv_drift: avg_drift, uv_jump: avg_jump, p3_ms: avg_ms,
+        p3_ms: avg_ms,
     };
 }
 
 fn print_cfg_row(tag: const u8[:], cfg: const p3_ml::P3TuneConfig&, m: const EvalMetrics&) {
-    let e2e_fps = 1000.0 / (4.1 + m.p3_ms); // against ~4.1 ms avg 540p GPU E2E
-    print(tag, " J_perc=", m.j_perc, " J_perf=", m.j_perf,
-          " | p3_ms=", m.p3_ms, " (~", (e2e_fps as! i64), " streamFPS)",
-          " static=", m.static_rec, "% bot=", m.bot_rec, "% bleed=", m.fg_bleed, "%",
-          " drift=", m.uv_drift, "px jump=", m.uv_jump,
-          " | stride=", cfg.grid_stride, " sth=", cfg.surf_thresh, " dc=", cfg.double_check_band,
+    let e2e_fps = 1000.0 / (7.8 + m.p3_ms);
+    print(tag, " J_stab=", m.j_perc, " J_bud=", m.j_perf,
+          " | PQ=", m.pq, " uv=", m.uv_rms, " jit=", m.jit_px, "px wob=", m.wob_deg, "deg und=", m.undul,
+          " eb=", m.ebleed_pct, "% p3_ms=", m.p3_ms, " (~", (e2e_fps as! i64), " FPS)",
+          " | gs=", cfg.grid_stride, " sth=", cfg.surf_thresh, " dc=", cfg.double_check_band,
           " ob=", cfg.occ_bias, " cmin=", cfg.carrier_min, " scut=", cfg.stat_cut,
           " sbeta=", cfg.stat_beta, " bcut=", cfg.bot_cut);
 }
@@ -240,11 +289,11 @@ fn main() {
     defer shared_release<u8>(ad_bank);
     assert(ok_ad);
 
-    print("=== MF-MOBO STAGE 0: CAPTURING LIVE 3-SCENE GPU FRAMEBANKS (270p Lo-Fid + 540p Hi-Fid) ===");
+    print("=== VISUAL-VOPR MF-MOBO STAGE 0: CAPTURING CONSECUTIVE 30-FPS GPU FRAMEBANKS (270p Lo + 540p Hi) ===");
     var bank_lo = FrameBank {};
-    capture_bank(ctx, kern, 480, 270, 12, 4, bank_lo);
+    capture_bank(ctx, kern, 480, 270, 15, 1, bank_lo);
     var bank_hi = FrameBank {};
-    capture_bank(ctx, kern, 960, 540, 24, 3, bank_hi);
+    capture_bank(ctx, kern, 960, 540, 30, 1, bank_hi);
     print("CAPTURED_BANKS lo=480x270x", bank_lo.nf, " hi=960x540x", bank_hi.nf, " in ", clock() - t_start, "s");
 
     var p3_lo = p3_ml::P3StreamEngine {}; p3_ml::engine_init(p3_lo, 480, 270);
@@ -257,8 +306,7 @@ fn main() {
     // ---- BASELINE (Pass-2 Default Config) on High-Fidelity ----
     let base_cfg = p3_ml::default_pass2_cfg();
     let base_hi = eval_cfg_on_bank(bank_hi, base_cfg, ad_bank, p3_hi, out_hi[..], mat_hi[..]);
-    let _ = eval_cfg_on_bank(bank_lo, base_cfg, ad_bank, p3_lo, out_lo[..], mat_lo[..]);
-    print("=== PASS-2 BASELINE (960x540 3-Scene Hi-Fid) ===");
+    print("=== PASS-2 BASELINE (960x540 Consecutive 30-FPS 3-Scene Hi-Fid) ===");
     print_cfg_row("BASELINE_HI", base_cfg, base_hi);
 
     // ---- MF-MOBO STAGE 1: Low-Fidelity Sobol(12) + TuRBO qLogNParEGO(28) = 40 Evals ----
@@ -274,11 +322,11 @@ fn main() {
     var gp = gfork_opt::GpModel {};
     gfork_opt::gp_init(gp, DIM, 0, 128);
 
-    // Asymmetric perceptual-priority scalarization: w_perc = 0.75, w_perf = 0.25 (baseline knee target)
-    let w_knee: f64[2] = [0.75, 0.25];
+    // Stability-priority scalarization: w_stab = 0.85, w_budget = 0.15 ("less FPS is fine!")
+    let w_knee: f64[2] = [0.85, 0.15];
     var x_cur: f64[8] = [0.0; 8];
     var ys_pair: f64[2] = [0.0, 0.0];
-    var w_step: f64[2] = [0.75, 0.25];
+    var w_step: f64[2] = [0.85, 0.15];
 
     print("=== MF-MOBO STAGE 1: LOW-FIDELITY SOBOL(12) + TuRBO qLogNParEGO(28) ===");
     for it in 0..n_lo {
@@ -310,7 +358,7 @@ fn main() {
         let s_knee = gfork_opt::nparego_scalarize(ys_pair[..], w_knee[..], 0.05);
         gfork_opt::turbo_update(tr, x_cur[..], s_knee);
     }
-    let hv_lo = gfork_opt::pareto_hv_2d(y0_lo[..], y1_lo[..], 1.5, 1.5);
+    let hv_lo = gfork_opt::pareto_hv_2d(y0_lo[..], y1_lo[..], 3.5, 2.0);
     print("LO_FID_DONE evals=", n_lo, " hv_2d=", hv_lo, " tr_restarts=", tr.restarts, " elapsed=", clock() - t_start, "s");
 
     // ---- MF-MOBO STAGE 2: Select Top 12 Diverse Pareto / Knee Candidates -> Promote to FULL 960x540 Hi-Fid! ----
@@ -401,13 +449,13 @@ fn main() {
     // ---- STAGE 3: Exact 2D Hypervolume (`pareto_hv_2d`) & Non-Dominated Pareto Front Summary ----
     let base_y0: f64[1] = [base_hi.j_perc];
     let base_y1: f64[1] = [base_hi.j_perf];
-    let hv_base = gfork_opt::pareto_hv_2d(base_y0[..], base_y1[..], 1.5, 1.5);
-    let hv_mobo = gfork_opt::pareto_hv_2d(y0_hi[..], y1_hi[..], 1.5, 1.5);
+    let hv_base = gfork_opt::pareto_hv_2d(base_y0[..], base_y1[..], 3.5, 2.0);
+    let hv_mobo = gfork_opt::pareto_hv_2d(y0_hi[..], y1_hi[..], 3.5, 2.0);
     let hv_lift_pct = (hv_mobo - hv_base) * 100.0 / max(1e-9, hv_base);
-    print("=== MF-MOBO PARETO FRONTIER SUMMARY (Ref = (1.5, 1.5)) ===");
+    print("=== VISUAL-VOPR MF-MOBO PARETO FRONTIER SUMMARY (Ref = (3.5, 2.0)) ===");
     print("HYPERVOLUME_2D baseline=", hv_base, " mf_mobo=", hv_mobo, " lift=", hv_lift_pct, "% total_sec=", clock() - t_start);
 
-    // Find best Perceptual-Priority Knee (w_perc = 0.75, w_perf = 0.25) AND print all Non-Dominated Pareto Points!
+    // Find best Stability-Priority Knee (w_stab = 0.85, w_budget = 0.15) AND print all Non-Dominated Pareto Points!
     var best_k: i64 = 0; var best_kv = 1e30;
     let nh = hi_metrics.len;
     for i in 0..nh {
@@ -425,6 +473,6 @@ fn main() {
         let kv = gfork_opt::nparego_scalarize(ys_pair[..], w_knee[..], 0.05);
         if kv < best_kv { best_kv = kv; best_k = i; }
     }
-    print("=== RECOMMENDED PERCEPTUAL-KNEE WINNER (w_perc=0.75, w_perf=0.25) ===");
+    print("=== RECOMMENDED STABILITY-KNEE WINNER (w_stab=0.85, w_budget=0.15) ===");
     print_cfg_row("WINNER_KNEE", hi_cfgs[best_k], hi_metrics[best_k]);
 }

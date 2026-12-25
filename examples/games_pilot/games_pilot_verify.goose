@@ -14,6 +14,7 @@ import gsim;
 import render_gpu;
 import p3_ml;
 import percept;
+import ui_futamura;
 
 // Compile-time Axiom A3 effect proofs on both AVX2 `f32x8` Futamura-baked P3 neural networks!
 #assert !effects<p3_ml::P3SurfDet_infer_f32>().has(Alloc) && !effects<p3_ml::P3SurfDet_infer_f32>().has(Blocking);
@@ -385,10 +386,12 @@ fn verify_live_blackbox_p3() {
     let v_pkt = gfork_opt::format_agent_packet(last_vrep);
     print("GATE_VISUAL_VOPR pq=", last_vrep.pq, " sq=", last_vrep.sq, " rq=", last_vrep.rq,
           " spans=", v_spans_tot, " twists=", v_twists_tot,
-          " avg_uv_rms=", avg_uv_rms, " max_uv_rms=", max_uv_rms, " (F", worst_uv_fi, " inst=", worst_uv_inst, ")",
+          " avg_uv_rms=", avg_uv_rms, " last_uv_rms=", last_vrep.max_uv_rms,
+          " max_uv_rms=", max_uv_rms, " (F", worst_uv_fi, " inst=", worst_uv_inst, ")",
           " max_jit_px=", max_jit_px, " max_wob_deg=", max_wob_deg, " max_undul=", max_undul,
           " max_ebleed=", max_eb_pct, "% replay_ok=", det_ok,
           " ad_ext_apca=", last_vrep.ad_ext_apca, " self_test=", v_self, " pkt_bytes=", v_pkt.len);
+    if last_vrep.max_uv_rms >= 0.14 { print(v_pkt[..]); }
     assert(s_rec >= 85.0);
     assert(b_rec >= 45.0);
     assert(bleed < 0.05);
@@ -401,9 +404,63 @@ fn verify_live_blackbox_p3() {
     assert(max_jit_px < 6.0 && max_wob_deg < 8.0 && max_undul < 0.25);
 }
 
+// CPU-only unit verification for Pass-9 Match Loop (difficulty, bot count, 4-round rotary reload, pickups),
+// Futamura Zero-Trap Menu (keyboard/mouse focus, custom text editing, pause row-8 hit-zone), and custom ad bank!
+fn verify_pass9_match_ui_and_custom_ads() {
+    var aw = world::ArenaWorld {};
+    world::build_sector09(aw);
+    var st = gsim::ArenaSim {};
+    gsim::sim_init_match(st, 909, 2, 5);
+    assert(st.match_mode && st.difficulty == 2 && st.active_bots == 5 && st.player.clip == 4);
+    // Fire 1 rocket -> clip decrements to 3, drum advances, recoil & heat rise; trigger manual reload -> refills to 4!
+    let fire_inp = gsim::PlayerInput { fire: true, .. };
+    gsim::sim_step(st, aw, fire_inp);
+    assert(st.player.clip == 3 && st.player.weapon_heat > 0.0 && st.player.recoil > 0.0);
+    let rel_inp = gsim::PlayerInput { reload: true, .. };
+    gsim::sim_step(st, aw, rel_inp);
+    assert(st.player.reload_anim > 0.0);
+    let idle = gsim::PlayerInput {};
+    for _ in 0..140 { gsim::sim_step(st, aw, idle); }
+    assert(st.player.clip == 4 && st.player.reload_anim == 0.0);
+
+    // Futamura Menu: stationary mouse never blocks keyboard DOWN; typing switches to CUSTOM TEXT; Pause Row 8 right-click quits!
+    var m = ui_futamura::MenuState {};
+    ui_futamura::menu_init_defaults(m);
+    let no_ch: i32[1] = [0];
+    let r0 = ui_futamura::slot_rect_px(1, 960, 540);
+    ui_futamura::menu_handle_input(m, 960, 540, r0.x + 10, r0.y + 5, false, 0, no_ch[..], 0);
+    ui_futamura::menu_handle_input(m, 960, 540, r0.x + 10, r0.y + 5, false, 1 << 1, no_ch[..], 0); // NAV_DOWN
+    assert(m.focus_row == 1);
+    ui_futamura::menu_handle_input(m, 960, 540, r0.x + 10, r0.y + 5, false, 0, no_ch[..], 0); // stationary mouse
+    assert(m.focus_row == 1);
+    let r6 = ui_futamura::slot_rect_px(7, 960, 540);
+    ui_futamura::menu_handle_input(m, 960, 540, r6.x + 10, r6.y + 5, true, 0, no_ch[..], 0);
+    assert(m.editing_field == 1 && m.ad_preset == 5 && m.ad_dirty);
+    let ch_a: i32[1] = ['!'];
+    let prev_len = m.custom_h1_len;
+    ui_futamura::menu_handle_input(m, 960, 540, r6.x + 10, r6.y + 5, false, 0, ch_a[..], 1);
+    assert(m.custom_h1_len == min(prev_len + 1, 16));
+    m.screen = ui_futamura::SCREEN_PAUSE; m.editing_field = 0;
+    let r8 = ui_futamura::slot_rect_px(9, 960, 540);
+    ui_futamura::menu_handle_input(m, 960, 540, r8.x + 12, r8.y + 5, true, 0, no_ch[..], 0);
+    assert(m.want_restart && !m.want_quit);
+    ui_futamura::menu_handle_input(m, 960, 540, r8.x + r8.w / 2 + 20, r8.y + 5, true, 0, no_ch[..], 0);
+    assert(m.want_quit && !m.want_restart);
+
+    // Custom Ad Bank with 3-level mipmaps builds cleanly & is non-empty!
+    var sp = p3_ml::AdCreativeSpec { preset: 5, custom_h1_len: 4, custom_h2_len: 4, .. };
+    sp.custom_h1[0] = 'T'; sp.custom_h1[1] = 'E'; sp.custom_h1[2] = 'S'; sp.custom_h1[3] = 'T';
+    sp.custom_h2[0] = 'L'; sp.custom_h2[1] = 'I'; sp.custom_h2[2] = 'V'; sp.custom_h2[3] = 'E';
+    let cb, ok_cb = p3_ml::build_ad_bank_custom(sp);
+    assert(ok_cb && shared_len<u8>(cb) == p3_ml::AD_BANK_BYTES);
+    shared_release<u8>(cb);
+    print("GATE_PASS9_MATCH_UI_CUSTOM_AD_OK bots=5 clip=4 ui_rows=9 mip_bank_B=", p3_ml::AD_BANK_BYTES);
+}
+
 fn main() {
     verify_q3_physics();
     verify_axioms_ml_and_sm();
+    verify_pass9_match_ui_and_custom_ads();
     verify_live_blackbox_p3();
     print("GAMES_PILOT_VERIFY_ALL_PASS");
 }

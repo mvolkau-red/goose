@@ -25,8 +25,18 @@ const HK_RES_TIER:     i32 = 1 << 7; // F2
 const MBTN_LEFT:  i32 = 1;
 const MBTN_RIGHT: i32 = 2;
 
+const NAV_UP:        i32 = 1 << 0;
+const NAV_DOWN:      i32 = 1 << 1;
+const NAV_LEFT:      i32 = 1 << 2;
+const NAV_RIGHT:     i32 = 1 << 3;
+const NAV_ENTER:     i32 = 1 << 4;
+const NAV_BACKSPACE: i32 = 1 << 5;
+const NAV_ESC:       i32 = 1 << 6;
+
 extern fn open(title: const u8[:], w: i32, h: i32) -> u64 = "gwin_open";
 extern fn poll(h: u64, out_state: i32[:]) -> i32 = "gwin_poll";
+extern fn set_capture(h: u64, on: i32) = "gwin_set_capture_api";
+extern fn poll_chars(h: u64, out_chars: i32[:]) -> i32 = "gwin_poll_chars";
 extern fn present_bgra(h: u64, pixels: const u32[:], w: i32, h_px: i32) -> i32 = "gwin_present_bgra";
 extern fn set_title(h: u64, title: const u8[:]) = "gwin_set_title";
 extern fn close(h: u64) = "gwin_close";

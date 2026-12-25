@@ -9,11 +9,8 @@
 //      Temporal Jitter/Wobble/Undulation (`I9`), Local Occlusion Edge-Bleed (`I10`), & Replay Determinism (`I11`)
 //   3. Shrinks the worst failing episode to the EXACT earliest failing frame + culprit bbox + actionable fix guidance!
 //   4. Runs a 12-Mutant Visual Red-Team Gate proving `visual_vopr` KILLS every failure mode (`0` survivors)!
-import std, time, gpu, sim, gfork_opt;
+import std, time, os, gpu, sim, gfork_opt;
 import world, gsim, render_gpu, p3_ml;
-
-const VW: i64 = 960;
-const VH: i64 = 540;
 
 fn render_one(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
               d_macro: const gpu::GpuBuf<u32>&, d_bricks: const gpu::GpuBuf<u32>&,
@@ -21,6 +18,7 @@ fn render_one(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
               d_cctv_g: const gpu::GpuBuf<u32>&, d_fb: const gpu::GpuBuf<u32>&,
               d_gbuf: const gpu::GpuBuf<u32>&,
               st: const gsim::ArenaSim&, aw: const world::ArenaWorld&,
+              vw: i64, vh: i64,
               scene_f: f32[:], host_fb: u32[:], host_gbuf: u32[:]) {
     render_gpu::pack_scene_uniforms(st, aw, true, scene_f);
     gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
@@ -40,16 +38,16 @@ fn render_one(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
     render_gpu::pack_scene_uniforms(st, aw, false, scene_f);
     gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
     let a2: u64[14] = [
-        gpu::arg_u32(VW as! u32), gpu::arg_u32(VH as! u32),
+        gpu::arg_u32(vw as! u32), gpu::arg_u32(vh as! u32),
         gpu::buf_ptr<u32>(d_macro), gpu::arg_u32(world::MACRO_N as! u32),
         gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
         gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
         gpu::buf_ptr<u32>(d_cctv), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
-        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32((VW * VH) as! u32),
-        gpu::buf_ptr<u32>(d_gbuf), gpu::arg_u32((VW * VH) as! u32),
+        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32((vw * vh) as! u32),
+        gpu::buf_ptr<u32>(d_gbuf), gpu::arg_u32((vw * vh) as! u32),
     ];
     var p2 = gpu::begin_compute(ctx);
-    gpu::dispatch(p2, kern, ((VW + 15) / 16) as! u32, ((VH + 15) / 16) as! u32, 1, 16, 16, 1, 0, a2[..]);
+    gpu::dispatch(p2, kern, ((vw + 15) / 16) as! u32, ((vh + 15) / 16) as! u32, 1, 16, 16, 1, 0, a2[..]);
     let _, _ = gpu::end_compute(p2);
     gpu::readback_u32s(ctx, d_fb, host_fb);
     gpu::readback_u32s(ctx, d_gbuf, host_gbuf);
@@ -57,6 +55,12 @@ fn render_one(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
 
 fn main() {
     let t0 = clock();
+    var vw: i64 = 960;
+    var vh: i64 = 540;
+    let av = args();
+    for ai in 1..av.len {
+        if av[ai] == "--720p" { vw = 1280; vh = 720; }
+    }
     let ctx, ok_gpu = gpu::open_backend(0, gpu::Backend.Vulkan);
     assert(ok_gpu);
     defer gpu::close(ctx);
@@ -74,8 +78,8 @@ fn main() {
     let d_scene,  o3 = gpu::alloc<f32>(ctx, render_gpu::SCENE_F_LEN);
     let d_cctv,   o4 = gpu::alloc<u32>(ctx, render_gpu::CCTV_W * render_gpu::CCTV_H);
     let d_cctv_g, o5 = gpu::alloc<u32>(ctx, render_gpu::CCTV_W * render_gpu::CCTV_H);
-    let d_fb,     o6 = gpu::alloc<u32>(ctx, VW * VH);
-    let d_gbuf,   o7 = gpu::alloc<u32>(ctx, VW * VH);
+    let d_fb,     o6 = gpu::alloc<u32>(ctx, vw * vh);
+    let d_gbuf,   o7 = gpu::alloc<u32>(ctx, vw * vh);
     assert(o1 && o2 && o3 && o4 && o5 && o6 && o7);
     defer gpu::free<u32>(d_macro);
     defer gpu::free<u32>(d_bricks);
@@ -86,31 +90,26 @@ fn main() {
     defer gpu::free<u32>(d_gbuf);
 
     var scene_f: f32[>..]  = []; scene_f.resize(render_gpu::SCENE_F_LEN, 0.0);
-    var host_fb: u32[>..]  = []; host_fb.resize(VW * VH, 0);
-    var host_gb: u32[>..]  = []; host_gb.resize(VW * VH, 0);
-    var p3_fb:   u32[>..]  = []; p3_fb.resize(VW * VH, 0);
-    var p3_mat:  u8[>..]   = []; p3_mat.resize(VW * VH, 0);
-    var gt_inst: u16[>..]  = []; gt_inst.resize(VW * VH, 0);
-    var gt_u8:   u8[>..]   = []; gt_u8.resize(VW * VH, 0);
-    var gt_v8:   u8[>..]   = []; gt_v8.resize(VW * VH, 0);
-    var fg_mask: u8[>..]   = []; fg_mask.resize(VW * VH, 0);
+    var host_fb: u32[>..]  = []; host_fb.resize(vw * vh, 0);
+    var host_gb: u32[>..]  = []; host_gb.resize(vw * vh, 0);
+    var p3_fb:   u32[>..]  = []; p3_fb.resize(vw * vh, 0);
+    var p3_mat:  u8[>..]   = []; p3_mat.resize(vw * vh, 0);
+    var gt_inst: u16[>..]  = []; gt_inst.resize(vw * vh, 0);
+    var gt_u8:   u8[>..]   = []; gt_u8.resize(vw * vh, 0);
+    var gt_v8:   u8[>..]   = []; gt_v8.resize(vw * vh, 0);
+    var fg_mask: u8[>..]   = []; fg_mask.resize(vw * vh, 0);
     var slot_h:  f64[128]  = [0.0; 128]; // VIS_MAX_SLOT * 8
     var slot_v:  u8[16]    = [0; 16];
 
     var p3_st = p3_ml::P3StreamEngine {};
-    p3_ml::engine_init(p3_st, VW, VH);
+    p3_ml::engine_init(p3_st, vw, vh);
     let _ = p3_ml::load_blend_cfg("examples/games_pilot/ad_blend.cfg", p3_st.blend);
 
     var aw = world::ArenaWorld {};
     var st = gsim::ArenaSim {};
     let th = gfork_opt::VisualThresholds {};
 
-    // ========================================================================
-    // PART 1: Adversarial Visual-VOPR Campaign Across 4 Stress Regimes (Seeded `sim::Sim`!)
-    //   Evaluates Panoptic PQ, Anti-Spanning, Boundary, UV Reprojection / Perspective Skew,
-    //   Frame-to-Frame Temporal Jitter / Undulation, Local Occlusion Edge-Bleed, & Replay Determinism!
-    // ========================================================================
-    print("=== VISUAL-VOPR CAMPAIGN (PQ + UV Reproj/Skew + Temporal Jitter + Edge-Bleed + Replay) ===");
+    print("=== VISUAL-VOPR CAMPAIGN ", vw, "x", vh, " (PQ + UV Reproj/Skew + Temporal Jitter + Edge-Bleed + Replay) ===");
     let arm_names: const u8[:][4] = ["ARM0_PLAZA_4SEASON", "ARM1_BANNER_CRATERS", "ARM2_MIRROR_TWINBOTS", "ARM3_FUZZ_OBLIQUE_FAR"];
     var tot_spans: i64 = 0; var tot_twists: i64 = 0; var tot_ebleed: i64 = 0;
     var arm_uv_avg: f64[4] = [0.0; 4];
@@ -154,9 +153,9 @@ fn main() {
                 st.player.pitch = (sim::choose(vsim, 40) - 18.0) * 0.01;
                 p3_ml::engine_reset_cfg(p3_st, p3_st.cfg);
                 render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf,
-                           st, aw, scene_f[..], host_fb[..], host_gb[..]);
+                           st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
                 for _w in 0..2 {
-                    let _ = p3_ml::p3_translate_stream_frame(host_fb[..], VW, VH, fi * 3 + _w, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
+                    let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, fi * 3 + _w, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
                 }
                 p3_fi = fi * 3 + 2;
             } else {
@@ -170,14 +169,14 @@ fn main() {
                     aw.dirty_gpu = false;
                 }
                 render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf,
-                           st, aw, scene_f[..], host_fb[..], host_gb[..]);
+                           st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
             }
-            let _ = p3_ml::p3_translate_stream_frame(host_fb[..], VW, VH, p3_fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
-            render_gpu::unpack_gbuf(host_gb[..], VW, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
+            let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, p3_fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
+            render_gpu::unpack_gbuf(host_gb[..], vw, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
 
             var rep = gfork_opt::VisualReport {};
             let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], p3_st.slot_map[..], fg_mask[..],
-                                                  VW, VH, (909 + arm) as! u64, fi * stride_f, th, rep);
+                                                  vw, vh, (909 + arm) as! u64, fi * stride_f, th, rep);
             for s in 0..16 { slot_v[s] = 0; }
             for si in 0..p3_ml::MAX_SLOTS {
                 let s_tag = si + 1;
@@ -198,7 +197,7 @@ fn main() {
                 }
             }
             let _ = gfork_opt::audit_uv_field_reprojection(gt_inst[..], gt_u8[..], gt_v8[..], p3_st.slot_map[..], fg_mask[..],
-                                                           slot_h[..], slot_v[..], VW, VH, (909 + arm) as! u64, fi * stride_f, th, rep);
+                                                           slot_h[..], slot_v[..], vw, vh, (909 + arm) as! u64, fi * stride_f, th, rep);
             pq_sum += rep.pq; sq_sum += rep.sq; rq_sum += rep.rq;
             uv_rms_sum += rep.max_uv_rms;
             if rep.max_uv_rms > uv_rms_max { uv_rms_max = rep.max_uv_rms; }
@@ -264,12 +263,12 @@ fn main() {
                 gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
                 aw.dirty_gpu = false;
             }
-            render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf, st, aw, scene_f[..], host_fb[..], host_gb[..]);
-            let _ = p3_ml::p3_translate_stream_frame(host_fb[..], VW, VH, fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
-            render_gpu::unpack_gbuf(host_gb[..], VW, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
+            render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf, st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
+            let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
+            render_gpu::unpack_gbuf(host_gb[..], vw, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
             var r_d = gfork_opt::VisualReport {};
-            let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], p3_st.slot_map[..], fg_mask[..], VW, VH, 909, fi, th, r_d);
-            h_acc = gfork_opt::visual_replay_digest_frame(h_acc, p3_fb[..], p3_st.slot_map[..], VW, VH, r_d);
+            let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], p3_st.slot_map[..], fg_mask[..], vw, vh, 909, fi, th, r_d);
+            h_acc = gfork_opt::visual_replay_digest_frame(h_acc, p3_fb[..], p3_st.slot_map[..], vw, vh, r_d);
         }
         dig_runs[run_i] = h_acc;
     }
@@ -281,27 +280,27 @@ fn main() {
     // Advance Scene-3 to F36 (2 visible touching bots + mirror + billboards) for live mutants!
     for fi in 12..36 {
         for _ in 0..4 { let inp = gsim::demo_director_input(st); gsim::sim_step(st, aw, inp); }
-        render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf, st, aw, scene_f[..], host_fb[..], host_gb[..]);
-        let _ = p3_ml::p3_translate_stream_frame(host_fb[..], VW, VH, fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
+        render_one(ctx, kern, d_macro, d_bricks, d_scene, d_cctv, d_cctv_g, d_fb, d_gbuf, st, aw, vw, vh, scene_f[..], host_fb[..], host_gb[..]);
+        let _ = p3_ml::p3_translate_stream_frame(host_fb[..], vw, vh, fi, ad_bank, p3_st, p3_fb[..], p3_mat[..]);
     }
-    render_gpu::unpack_gbuf(host_gb[..], VW, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
+    render_gpu::unpack_gbuf(host_gb[..], vw, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
 
     // VM1: Spanning Mutant (illegally assign ONE slot ID = 1 across ALL instances -> must trigger VDEF_SPAN_MERGE!)
-    var mut_slot: u16[>..] = []; mut_slot.resize(VW * VH, 0);
-    for i in 0..(VW * VH) { mut_slot[i] = if gt_inst[i] > 0 && fg_mask[i] == 0 { 1 } else { 0 }; }
+    var mut_slot: u16[>..] = []; mut_slot.resize(vw * vh, 0);
+    for i in 0..(vw * vh) { mut_slot[i] = if gt_inst[i] > 0 && fg_mask[i] == 0 { 1 } else { 0 }; }
     var r1 = gfork_opt::VisualReport {};
-    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], VW, VH, 1, 1, th, r1);
+    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], vw, vh, 1, 1, th, r1);
     var vm1_k = false; for k in 0..r1.n_findings { if r1.findings[k].code == gfork_opt::VDEF_SPAN_MERGE { vm1_k = true; } }
     if vm1_k { killed += 1; }
     print("VM1_SPAN_MERGE killed=", vm1_k, " max_span_share=", r1.max_span_share, " min_purity=", r1.min_slot_purity);
 
     // VM2: Diagonal Slice / Border Erosion Mutant (chop bottom half of every instance -> must trigger VDEF_INST_UNDER or VDEF_EDGE_SLICE!)
-    for i in 0..(VW * VH) {
-        let y = i / VW;
-        mut_slot[i] = if y < (VH / 2 - 40) { p3_st.slot_map[i] } else { 0 };
+    for i in 0..(vw * vh) {
+        let y = i / vw;
+        mut_slot[i] = if y < (vh / 2 - 40) { p3_st.slot_map[i] } else { 0 };
     }
     var r2 = gfork_opt::VisualReport {};
-    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], VW, VH, 2, 1, th, r2);
+    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], vw, vh, 2, 1, th, r2);
     var vm2_k = false;
     for k in 0..r2.n_findings {
         if r2.findings[k].code == gfork_opt::VDEF_INST_UNDER || r2.findings[k].code == gfork_opt::VDEF_EDGE_SLICE { vm2_k = true; }
@@ -311,13 +310,13 @@ fn main() {
 
     // VM3: Distant/Instance Miss Mutant (erase one guaranteed visible >=64px instance -> must trigger VDEF_FAR_MISS!)
     var inst_cnt: i64[16] = [0; 16];
-    for i in 0..(VW * VH) { let g: i64 = gt_inst[i]; if g > 0 && g < 16 { inst_cnt[g] += 1; } }
+    for i in 0..(vw * vh) { let g: i64 = gt_inst[i]; if g > 0 && g < 16 { inst_cnt[g] += 1; } }
     var drop_k: u16 = 0;
     for k in 6..10 { if inst_cnt[k] >= 64 { drop_k = k as! u16; break; } }
     if drop_k == 0 { for k in 1..16 { if inst_cnt[k] >= 64 { drop_k = k as! u16; break; } } }
-    for i in 0..(VW * VH) { mut_slot[i] = if gt_inst[i] == drop_k { 0 } else { p3_st.slot_map[i] }; }
+    for i in 0..(vw * vh) { mut_slot[i] = if gt_inst[i] == drop_k { 0 } else { p3_st.slot_map[i] }; }
     var r3 = gfork_opt::VisualReport {};
-    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], VW, VH, 3, 1, th, r3);
+    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], vw, vh, 3, 1, th, r3);
     var vm3_k = false; for k in 0..r3.n_findings { if r3.findings[k].code == gfork_opt::VDEF_FAR_MISS { vm3_k = true; } }
     if vm3_k { killed += 1; }
     print("VM3_FAR_MISS killed=", vm3_k, " far_misses=", r3.far_misses);
@@ -333,11 +332,11 @@ fn main() {
     print("VM4_QUAD_TWIST killed=", vm4_k, " rho=", r4.rho);
 
     // VM5: Blinding Acid-White Sticker Glare Mutant (override ad pixels with #FFFFFF -> must trigger VDEF_PERCEPT!)
-    var mut_fb: u32[>..] = []; mut_fb.resize(VW * VH, 0);
+    var mut_fb: u32[>..] = []; mut_fb.resize(vw * vh, 0);
     copy_from<u32>(mut_fb[..], p3_fb[..]);
-    for i in 0..(VW * VH) { if p3_st.slot_map[i] > 0 { mut_fb[i] = 0xFFFFFFFF; } }
+    for i in 0..(vw * vh) { if p3_st.slot_map[i] > 0 { mut_fb[i] = 0xFFFFFFFF; } }
     var r5 = gfork_opt::VisualReport {};
-    let _ = gfork_opt::audit_visual_frame(mut_fb[..], gt_inst[..], p3_st.slot_map[..], fg_mask[..], VW, VH, 5, 1, th, r5);
+    let _ = gfork_opt::audit_visual_frame(mut_fb[..], gt_inst[..], p3_st.slot_map[..], fg_mask[..], vw, vh, 5, 1, th, r5);
     var vm5_k = false; for k in 0..r5.n_findings { if r5.findings[k].code == gfork_opt::VDEF_PERCEPT { vm5_k = true; } }
     if vm5_k { killed += 1; }
     print("VM5_GLARE_PERCEPT killed=", vm5_k, " ad_ext_apca=", r5.ad_ext_apca);
@@ -354,7 +353,7 @@ fn main() {
     }
     var r6 = gfork_opt::VisualReport {};
     let _ = gfork_opt::audit_uv_field_reprojection(gt_inst[..], gt_u8[..], gt_v8[..], p3_st.slot_map[..], fg_mask[..],
-                                                   slot_h[..], slot_v[..], VW, VH, 6, 1, th, r6);
+                                                   slot_h[..], slot_v[..], vw, vh, 6, 1, th, r6);
     var vm6_k = false; for k in 0..r6.n_findings { if r6.findings[k].code == gfork_opt::VDEF_REPROJ_ERR { vm6_k = true; } }
     if vm6_k { killed += 1; }
     print("VM6_REPROJ_SKEW killed=", vm6_k, " max_uv_rms=", r6.max_uv_rms);
@@ -392,19 +391,19 @@ fn main() {
     print("VM8_EDGE_WOBBLE killed=", vm8_k, " max_ang_wobble_deg=", r8.max_ang_wobble_deg);
 
     // VM9: Local Occlusion-Boundary Rim Bleed Mutant (paint 1 slot across FG pixels touching active ads -> VDEF_EDGE_BLEED!)
-    copy_from<u16>(mut_slot[0..(VW * VH)], p3_st.slot_map[0..(VW * VH)]);
-    for y in 2..(VH - 2) {
-        let row = y * VW;
-        for x in 2..(VW - 2) {
+    copy_from<u16>(mut_slot[0..(vw * vh)], p3_st.slot_map[0..(vw * vh)]);
+    for y in 2..(vh - 2) {
+        let row = y * vw;
+        for x in 2..(vw - 2) {
             let i = row + x;
             if fg_mask[i] != 0 && (p3_st.slot_map[i - 2] > 0 || p3_st.slot_map[i + 2] > 0
-                                || p3_st.slot_map[i - 2 * VW] > 0 || p3_st.slot_map[i + 2 * VW] > 0) {
+                                || p3_st.slot_map[i - 2 * vw] > 0 || p3_st.slot_map[i + 2 * vw] > 0) {
                 mut_slot[i] = 1;
             }
         }
     }
     var r9 = gfork_opt::VisualReport {};
-    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], VW, VH, 9, 1, th, r9);
+    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], vw, vh, 9, 1, th, r9);
     var vm9_k = false; for k in 0..r9.n_findings { if r9.findings[k].code == gfork_opt::VDEF_EDGE_BLEED { vm9_k = true; } }
     if vm9_k { killed += 1; }
     print("VM9_EDGE_BLEED killed=", vm9_k, " fg_edge_bleed_pct=", r9.fg_edge_bleed_pct, " global_fg_bleed=", r9.fg_bleed_pct);

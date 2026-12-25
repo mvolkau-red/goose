@@ -13,7 +13,7 @@ import std, math, gpu;
 import world;
 import gsim;
 
-const SCENE_F_LEN: i64 = 256; // 1 KiB uniform SSBO (0..197 core + 198..247 HUD & 8 BannerCraters!)
+const SCENE_F_LEN: i64 = 320; // 1.28 KiB uniform SSBO (core + HUD + 8 craters + weapon/fx + bots 4..5 + 6 pickups!)
 const CCTV_W:      i64 = 240;
 const CCTV_H:      i64 = 135;
 
@@ -47,6 +47,14 @@ pure fn f_noise2(px: f32, pz: f32) -> f32 {
     let c = f_hash2(ix, iz + 1.0);
     let d = f_hash2(ix + 1.0, iz + 1.0);
     return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uz;
+}
+
+// 3-octave architectural FBM for realistic cast concrete, stone grain, & brushed metal micro-detail!
+@z3::opaque
+pure fn f_fbm2(px: f32, pz: f32) -> f32 {
+    return f_noise2(px, pz) * 0.56
+         + f_noise2(px * 2.13 + 7.1, pz * 2.13 - 3.7) * 0.29
+         + f_noise2(px * 4.57 - 2.3, pz * 4.57 + 5.9) * 0.15;
 }
 
 // Analytic rotated "Atomic Heart 2: The Cube" + Dual Kinetic Chrome Rings SDF!
@@ -174,7 +182,7 @@ fn k_render_arena(w: u32, h: u32,
     let y = gpu::gid_y();
     if x >= w || y >= h { return; }
     let pidx = y * w + x;
-    if scene_f.len < 256 || macro_grid.len < 2048 || bricks.len < 16384 { return; }
+    if scene_f.len < 320 || macro_grid.len < 2048 || bricks.len < 16384 { return; }
 
     let cam_x = scene_f[0];  let cam_y = scene_f[1];  let cam_z = scene_f[2];
     let fwd_x = scene_f[3];  let fwd_y = scene_f[4];  let fwd_z = scene_f[5];
@@ -194,6 +202,15 @@ fn k_render_arena(w: u32, h: u32,
     let p_ammo   = scene_f[95];
     let p_reload = scene_f[198];
     let n_bcraters = scene_f[199];
+    let p_hurt   = scene_f[248];
+    let p_hitc   = scene_f[249];
+    let w_drum   = scene_f[250];
+    let w_heat   = scene_f[251];
+    let w_rel_a  = scene_f[252];
+    let w_sway_y = scene_f[253];
+    let n_bots_i: i32 = f_clamp(scene_f[254], 0.0, 6.0) as! i32;
+    let p_clip_i: i32 = f_clamp(scene_f[255], 0.0, 4.0) as! i32;
+    let show_pickups = scene_f[300] > 0.5;
 
     let wf = w as f32; let hf = h as f32;
     let aspect = wf / f_max(1.0, hf);
@@ -402,10 +419,11 @@ fn k_render_arena(w: u32, h: u32,
             }
         }
 
-        // ---- 4. Four Articulated Soviet-Industrial AI Bots + Tilted Riveted Sponsor Backpacks! ----
-        for bi in 0..4 {
-            let bb: u32 = 96 + (bi as! u32) * 10;
-            if bb + 9 < scene_f.len {
+        // ---- 4. Up to 6 Articulated Soviet-Industrial AI Bots + Tilted Riveted Sponsor Backpacks! ----
+        for bi in 0..6 {
+            if bi >= n_bots_i { break; }
+            let bb: u32 = if bi < 4 { 96 + (bi as! u32) * 10 } else { 256 + ((bi - 4) as! u32) * 10 };
+            if bb + 9 < scene_f.len && scene_f[bb + 5] > 0.5 {
                 let bx = scene_f[bb + 0]; let by = scene_f[bb + 1]; let bz = scene_f[bb + 2];
                 let bfx = scene_f[bb + 3]; let bfz = scene_f[bb + 4];
                 let brx = bfz; let brz = -bfx; // unit right
@@ -529,12 +547,30 @@ fn k_render_arena(w: u32, h: u32,
             }
         }
 
-        // ---- 5. Active Flying Rockets ----
-        for ri in 0..8 {
-            let rb: u32 = 136 + (ri as! u32) * 4;
+        // ---- 5. Active Flying Rockets (all 10!) + Physical 3D Pickups (Medkit / Armor / Rocket Ammo)! ----
+        for ri in 0..10 {
+            let rb: u32 = if ri < 8 { 136 + (ri as! u32) * 4 } else { 301 + ((ri - 8) as! u32) * 4 };
             if rb + 3 < scene_f.len && scene_f[rb + 3] > 0.5 {
                 let tr = hit_sphere_t(rox, roy, roz, rdx, rdy, rdz, scene_f[rb + 0], scene_f[rb + 1], scene_f[rb + 2], 0.075);
                 if tr < best_t { best_t = tr; hit_kind = 6; hit_id = ri as! u32; }
+            }
+        }
+        if show_pickups && bounce == 0 {
+            for pk in 0..6 {
+                let pb: u32 = 276 + (pk as! u32) * 4;
+                if pb + 3 < scene_f.len && scene_f[pb + 3] > 0.5 {
+                    let pkind: u32 = scene_f[pb + 3] as! u32;
+                    let py_b = scene_f[pb + 1] + f_sin(time_s * 2.4 + pk * 1.3) * 0.10;
+                    let tp = hit_sphere_t(rox, roy, roz, rdx, rdy, rdz, scene_f[pb + 0], py_b, scene_f[pb + 2], 0.14);
+                    if tp < best_t {
+                        best_t = tp; hit_kind = 8; hit_mat = pkind;
+                        let nx = rox + rdx * tp - scene_f[pb + 0];
+                        let ny = roy + rdy * tp - py_b;
+                        let nz = roz + rdz * tp - scene_f[pb + 2];
+                        let nl = f_rsqrt(nx * nx + ny * ny + nz * nz);
+                        hit_nx = nx * nl; hit_ny = ny * nl; hit_nz = nz * nl;
+                    }
+                }
             }
         }
 
@@ -573,15 +609,48 @@ fn k_render_arena(w: u32, h: u32,
             }
         }
 
-        // Central molten furnace light + 4 warm sodium gallery sconces + desaturated steel-blue skylight!
+        // 4-Tap Voxel Contact Ambient Occlusion (`AO` in wall-floor corners, pillars, & stair risers!)
+        var ao: f32 = 1.0;
+        if bounce == 0 && hit_kind == 1 {
+            let ax = hx + hit_nx * 0.18;
+            let ay = hy + hit_ny * 0.18;
+            let az = hz + hit_nz * 0.18;
+            let o1x: f32 = if f_abs(hit_nx) < 0.5 { 0.42 } else { 0.0 };
+            let o1y: f32 = if f_abs(hit_nx) >= 0.5 { 0.42 } else { 0.0 };
+            let o2z: f32 = if f_abs(hit_nz) < 0.5 { 0.42 } else { 0.0 };
+            let o2y: f32 = if f_abs(hit_nz) >= 0.5 { 0.42 } else { 0.0 };
+            var occ_n: f32 = 0.0;
+            for ai_k in 0..4 {
+                let s1: f32 = if ai_k == 0 { 1.0 } else if ai_k == 1 { -1.0 } else { 0.0 };
+                let s2: f32 = if ai_k == 2 { 1.0 } else if ai_k == 3 { -1.0 } else { 0.0 };
+                let qx: i32 = f_floor(ax + o1x * s1) as! i32;
+                let qy: i32 = f_floor(ay + o1y * s1 + o2y * s2) as! i32;
+                let qz: i32 = f_floor(az + o2z * s2) as! i32;
+                if qx >= 0 && qx < 64 && qy >= 0 && qy < 32 && qz >= 0 && qz < 64 {
+                    let mi: u32 = (((qy as! u32) >> 2) * 16 + ((qz as! u32) >> 2)) * 16 + ((qx as! u32) >> 2);
+                    var ent_a: u32 = 0;
+                    if mi < macro_grid.len { ent_a = macro_grid[mi]; }
+                    if ent_a != 0 {
+                        let lv_a: u32 = (((qy as! u32) & 3) << 4) | (((qz as! u32) & 3) << 2) | ((qx as! u32) & 3);
+                        let wi_a: u32 = (ent_a - 1) * 16 + (lv_a >> 2);
+                        if wi_a < bricks.len && ((bricks[wi_a] >> ((lv_a & 3) << 3)) & 255) != 0 {
+                            occ_n += 1.0;
+                        }
+                    }
+                }
+            }
+            ao = 1.0 - occ_n * 0.14;
+        }
+
+        // Restrained tungsten furnace core + 4 soft warm gallery sconces + calm overcast skylight!
         let clx = 32.0 - hx; let cly = 16.5 - hy; let clz = 32.0 - hz;
         let cd2 = clx * clx + cly * cly + clz * clz;
         let icd = f_rsqrt(f_max(1.0, cd2));
         let core_ndotl = f_max(0.0, (hit_nx * clx + hit_ny * cly + hit_nz * clz) * icd);
-        let core_att = 185.0 / (cd2 + 38.0) * shadow;
-        let sky_ndotl = f_max(0.0, hit_ny) * 0.45 + 0.20;
+        let core_att = 128.0 / (cd2 + 44.0) * shadow;
+        let sky_ndotl = (f_max(0.0, hit_ny) * 0.42 + 0.28) * ao;
 
-        // Accumulate 4 warm sodium industrial wall sconces `(10/54, 9.5, 18/46)`
+        // Accumulate 4 warm tungsten gallery sconces `(10/54, 9.5, 18/46)` (calmer & wider falloff!)
         var sc_lit: f32 = 0.0;
         for si in 0..4 {
             let sx: f32 = if (si & 1) == 0 { 10.0 } else { 54.0 };
@@ -590,156 +659,150 @@ fn k_render_arena(w: u32, h: u32,
             let sd2 = slx * slx + sly * sly + slz * slz;
             let isd = f_rsqrt(f_max(0.25, sd2));
             let snd = f_max(0.0, (hit_nx * slx + hit_ny * sly + hit_nz * slz) * isd);
-            sc_lit += snd * (34.0 / (sd2 + 8.0));
+            sc_lit += snd * (24.0 / (sd2 + 12.0));
         }
 
         var lr: f32 = 0.0; var lg: f32 = 0.0; var lb: f32 = 0.0;
         var reflect_k: f32 = 0.0;
 
         if hit_kind == 0 {
-            // 4-Season Atrium Skylight dome (Winter cerulean-frost / Summer golden-warm / Autumn slate / Spring sunlit sky)
+            // Calm overcast architectural skylight dome (soft mist-blue / warm sandstone / muted slate)
             let sx_s = f_clamp((rdx + 0.5), 0.0, 1.0);
             let sz_s = f_clamp((rdz + 0.5), 0.0, 1.0);
             let sw_win = (1.0 - sx_s) * (1.0 - sz_s);
             let sw_sum = sx_s * (1.0 - sz_s);
             let sw_aut = sx_s * sz_s;
             let sw_spr = (1.0 - sx_s) * sz_s;
-            lr = sw_win * 0.095 + sw_sum * 0.145 + sw_aut * 0.022 + sw_spr * 0.115;
-            lg = sw_win * 0.135 + sw_sum * 0.115 + sw_aut * 0.030 + sw_spr * 0.155;
-            lb = sw_win * 0.185 + sw_sum * 0.075 + sw_aut * 0.044 + sw_spr * 0.185;
+            lr = sw_win * 0.095 + sw_sum * 0.120 + sw_aut * 0.048 + sw_spr * 0.105;
+            lg = sw_win * 0.118 + sw_sum * 0.112 + sw_aut * 0.056 + sw_spr * 0.125;
+            lb = sw_win * 0.148 + sw_sum * 0.095 + sw_aut * 0.068 + sw_spr * 0.140;
         } else if hit_kind == 1 {
-            // ---- 4-SEASON ATOMIC HEART CUBE BIOME WEIGHTS ----
-            // Framed directly across our 3 camera acts so ALL 4 seasons clash dramatically around The Cube!
-            //   NW (x<32, z>=32, Front-Left of Scene 1):  Freezing Snowy Winter (frost slate, snow ledges, snowflakes)
-            //   NE (x>=32, z>=32, Front-Right of Scene 1): Hot Steamy Summer (sun-baked ochre/terracotta, rising steam)
-            //   SE (x>=32, z<32, Scene 2 Banner Breach):  Moisty Gloomy Autumn (wet basalt, sodium sconces, drizzle)
-            //   SW (x<32, z<32, Scene 3 Mirror Hall):     Fresh Sparkling Sunny Spring (pale limestone, verdigris, dew glints)
+            // ---- CALM, DETAILED ARCHITECTURAL STONE & WEATHERED CONCRETE ----
             let bsx = f_clamp((hx - 28.0) * 0.125, 0.0, 1.0);
             let bsz = f_clamp((hz - 28.0) * 0.125, 0.0, 1.0);
-            let w_win = (1.0 - bsx) * bsz;         // Freezing Snowy Winter (NW, z>=32)
-            let w_sum = bsx * bsz;                 // Hot Steamy Summer (NE, z>=32)
-            let w_aut = bsx * (1.0 - bsz);         // Moisty Gloomy Autumn (SE, z<32)
-            let w_spr = (1.0 - bsx) * (1.0 - bsz); // Fresh Sparkling Sunny Spring (SW, z<32)
+            let w_win = (1.0 - bsx) * bsz;
+            let w_sum = bsx * bsz;
+            let w_aut = bsx * (1.0 - bsz);
+            let w_spr = (1.0 - bsx) * (1.0 - bsz);
 
-            var ar: f32 = 0.10; var ag: f32 = 0.11; var ab: f32 = 0.12;
+            var ar: f32 = 0.11; var ag: f32 = 0.115; var ab: f32 = 0.12;
             var em_r: f32 = 0.0; var em_g: f32 = 0.0; var em_b: f32 = 0.0;
-            // Valve TF2 / `dm-style` low-clutter architectural paneling (suppresses noisy speckles for crisp silhouettes!)
-            let tex = f_noise2(hx * 1.15 + hy * 0.65, hz * 1.15 + hy * 0.45);
-            let grime = f_noise2(hx * 3.1, hy * 1.2) * 0.11;
-            let damp = 0.76 + 0.24 * f_clamp(hy / 3.8, 0.0, 1.0);
-            let fhx = f_fract(hx); let fhy = f_fract(hy); let fhz = f_fract(hz);
-            let seam: f32 = if fhx < 0.045 || fhy < 0.045 || fhz < 0.045 { 0.78 } else { 1.0 };
+            // Multi-octave architectural concrete formwork, panel joints, & tie-rod dimples!
+            let tex = f_fbm2(hx * 0.85 + hy * 0.45, hz * 0.85 + hy * 0.35);
+            let fine = f_noise2(hx * 5.2 + hz * 2.1, hy * 5.2) * 0.055;
+            let streak = f_noise2(hx * 2.4 + hz * 2.4, hy * 0.38) * 0.10;
+            let damp = 0.78 + 0.22 * f_clamp(hy / 4.2, 0.0, 1.0);
+            let fhx = f_fract(hx * 0.5); let fhy = f_fract(hy * 0.5); let fhz = f_fract(hz * 0.5);
+            let seam: f32 = if fhx < 0.024 || fhy < 0.024 || fhz < 0.024 { 0.80 } else { 1.0 };
+            // Cast-concrete formwork tie-rod dimples on vertical walls
+            let tie_u = f_abs(f_fract(hx + hz) - 0.5);
+            let tie_v = f_abs(f_fract(hy) - 0.5);
+            let tie_dimple: f32 = if f_abs(hit_ny) < 0.5 && (tie_u * tie_u + tie_v * tie_v) < 0.0022 { 0.62 } else { 1.0 };
 
-            // OKLCH-harmonized seasonal architectural tint (distinct 4-season drama while keeping figures crisp!)
-            let sea_r = w_win * 0.145 + w_sum * 0.245 + w_aut * 0.082 + w_spr * 0.180;
-            let sea_g = w_win * 0.195 + w_sum * 0.152 + w_aut * 0.085 + w_spr * 0.215;
-            let sea_b = w_win * 0.275 + w_sum * 0.095 + w_aut * 0.092 + w_spr * 0.175;
+            // Restrained, realistic architectural stone & concrete tones (calm low-chroma harmony!)
+            let sea_r = w_win * 0.145 + w_sum * 0.185 + w_aut * 0.102 + w_spr * 0.162;
+            let sea_g = w_win * 0.165 + w_sum * 0.162 + w_aut * 0.108 + w_spr * 0.176;
+            let sea_b = w_win * 0.195 + w_sum * 0.135 + w_aut * 0.116 + w_spr * 0.165;
 
             if hit_mat == 1 {
-                let v = (0.86 + tex * 0.22 - grime * 0.35) * seam * damp;
+                let v = (0.86 + tex * 0.24 - streak * 0.45 - fine) * seam * tie_dimple * damp;
                 ar = sea_r * v; ag = sea_g * v; ab = sea_b * v;
-                // Snow ledges on upward-facing Winter faces & fresh moss accents on Spring lower ledges!
-                if w_win > 0.35 && hit_ny > 0.5 {
-                    let sk = w_win * 0.55;
-                    ar = ar * (1.0 - sk) + 0.34 * sk;
-                    ag = ag * (1.0 - sk) + 0.38 * sk;
-                    ab = ab * (1.0 - sk) + 0.44 * sk;
-                } else if w_spr > 0.35 && hy < 3.5 && tex > 0.58 {
-                    let mk = w_spr * 0.38;
-                    ar = ar * (1.0 - mk) + 0.095 * mk;
-                    ag = ag * (1.0 - mk) + 0.195 * mk;
+                if w_win > 0.40 && hit_ny > 0.5 {
+                    let sk = w_win * 0.45;
+                    ar = ar * (1.0 - sk) + 0.28 * sk;
+                    ag = ag * (1.0 - sk) + 0.30 * sk;
+                    ab = ab * (1.0 - sk) + 0.34 * sk;
+                } else if w_spr > 0.40 && hy < 3.0 && tex > 0.56 {
+                    let mk = w_spr * 0.28;
+                    ar = ar * (1.0 - mk) + 0.105 * mk;
+                    ag = ag * (1.0 - mk) + 0.155 * mk;
                     ab = ab * (1.0 - mk) + 0.115 * mk;
                 }
-                // Darken recessed concrete behind blown-out banners for dramatic 3D crater parallax!
                 if hx > 60.5 && hy > 7.0 && hy < 13.5 && hz > 12.5 && hz < 23.5 { ar *= 0.42; ag *= 0.40; ab *= 0.38; }
             } else if hit_mat == 2 {
-                // 4-Season Plaza Floor: Winter Frozen Ice / Summer Sun-Baked Stone / Autumn Oil-Slick Puddles / Spring Sparkling Wet Limestone!
-                let pud = f_noise2(hx * 0.28, hz * 0.28);
-                let is_wet = pud > 0.40 || w_win > 0.45;
-                let fv = (0.55 + tex * 0.18) * seam;
-                ar = (w_win * 0.22 + w_sum * 0.16 + w_aut * 0.042 + w_spr * 0.18) * fv;
-                ag = (w_win * 0.27 + w_sum * 0.125 + w_aut * 0.046 + w_spr * 0.20) * fv;
-                ab = (w_win * 0.34 + w_sum * 0.088 + w_aut * 0.052 + w_spr * 0.18) * fv;
+                // Detailed damp architectural stone slabs with soft Fresnel reflections (calm, realistic!)
+                let pud = f_fbm2(hx * 0.24, hz * 0.24);
+                let is_wet = pud > 0.48 || w_win > 0.52;
+                let slab_x = f_fract(hx * 0.5); let slab_z = f_fract(hz * 0.5);
+                let slab_j: f32 = if slab_x < 0.022 || slab_z < 0.022 { 0.74 } else { 1.0 };
+                let fv = (0.64 + tex * 0.20 - fine) * slab_j;
+                ar = (w_win * 0.165 + w_sum * 0.155 + w_aut * 0.078 + w_spr * 0.158) * fv;
+                ag = (w_win * 0.185 + w_sum * 0.145 + w_aut * 0.084 + w_spr * 0.168) * fv;
+                ab = (w_win * 0.215 + w_sum * 0.128 + w_aut * 0.092 + w_spr * 0.162) * fv;
                 if is_wet && hit_ny > 0.5 {
-                    let rip = f_sin(hx * 11.0 + time_s * 4.5) * f_cos(hz * 11.0 - time_s * 4.0) * (0.018 * (1.0 - w_win * 0.7));
+                    let rip = f_sin(hx * 9.0 + time_s * 2.2) * f_cos(hz * 9.0 - time_s * 2.0) * (0.008 * (1.0 - w_win * 0.7));
                     hit_nx += rip; hit_nz -= rip;
                     let ndv = 1.0 - f_clamp(f_abs(rdy), 0.0, 1.0);
-                    reflect_k = (0.22 + 0.44 * ndv * ndv * ndv) * (0.65 + 0.35 * (w_win + w_aut));
-                    if w_spr > 0.35 {
-                        // Fresh sparkling sunlit Spring dew glints!
-                        let spk = f_hash2(f_floor(hx * 6.0), f_floor(hz * 6.0));
-                        let twk = f_sin(time_s * 5.0 + spk * 40.0);
-                        if spk > 0.92 && twk > 0.55 {
-                            em_r += 0.42 * w_spr; em_g += 0.48 * w_spr; em_b += 0.44 * w_spr;
-                        }
-                    } else if w_aut > 0.35 && pud < 0.54 {
-                        let ph = ndv * 10.0 + pud * 16.0;
-                        em_r = 0.020 * (0.55 + 0.45 * f_sin(ph));
-                        em_g = 0.020 * (0.55 + 0.45 * f_sin(ph + 2.1));
-                        em_b = 0.020 * (0.55 + 0.45 * f_sin(ph + 4.2));
-                    }
+                    reflect_k = (0.14 + 0.34 * ndv * ndv * ndv) * (0.60 + 0.40 * (w_win + w_aut));
+                    ar *= 0.78; ag *= 0.78; ab *= 0.80; // Wet stone darkens physically!
                 }
             } else if hit_mat == 3 {
-                // Oxidized Soviet brass + Spring verdigris copper patina
-                if seam < 0.9 || w_spr > 0.5 { ar = 0.085; ag = 0.155; ab = 0.130; }
-                else { ar = 0.26 + tex * 0.05; ag = 0.17 + tex * 0.03; ab = 0.075 + tex * 0.02; }
+                // Weathered architectural bronze & patinated steel ribs
+                let br = 0.88 + tex * 0.16 - fine;
+                if seam < 0.9 || w_spr > 0.55 { ar = 0.095 * br; ag = 0.132 * br; ab = 0.122 * br; }
+                else { ar = 0.21 * br; ag = 0.155 * br; ab = 0.092 * br; }
             } else if hit_mat == 4 {
-                // Recessed industrial heat conduit under dark steel floor grate (eliminates flat bright yellow floor clutter!)
-                let grx = f_fract(hx * 2.5); let grz = f_fract(hz * 2.5);
-                let is_bar = grx < 0.34 || grz < 0.34;
+                // CALM recessed dark-steel industrial floor grates with subtle warm under-channel light (NO flashy yellow!)
+                let grx = f_fract(hx * 3.0); let grz = f_fract(hz * 3.0);
+                let is_bar = grx < 0.42 || grz < 0.42;
                 if is_bar {
-                    ar = 0.045; ag = 0.048; ab = 0.052;
+                    let bv = 0.062 + tex * 0.018;
+                    ar = bv; ag = bv * 1.04; ab = bv * 1.10;
                 } else {
-                    let pulse = 0.85 + 0.15 * f_sin(time_s * 3.5 + hx * 0.5);
-                    ar = 0.09; ag = 0.04; ab = 0.02;
-                    em_r = 0.58 * pulse; em_g = 0.19 * pulse; em_b = 0.035 * pulse;
+                    let pulse = 0.92 + 0.08 * f_sin(time_s * 1.8 + hx * 0.4);
+                    ar = 0.055; ag = 0.042; ab = 0.032;
+                    em_r = 0.16 * pulse; em_g = 0.085 * pulse; em_b = 0.032 * pulse;
                 }
             } else if hit_mat == 5 {
-                // Destructible concrete pillars tinted subtly by their seasonal quadrant!
-                let crk: f32 = if f_abs(tex - 0.5) < 0.038 { 0.52 } else { 1.0 };
-                ar = (0.11 + sea_r * 0.45) * crk * seam * damp;
-                ag = (0.105 + sea_g * 0.45) * crk * seam * damp;
-                ab = (0.098 + sea_b * 0.45) * crk * seam * damp;
+                // Detailed cast concrete cover pillars with subtle cracks & formwork banding
+                let crk: f32 = if f_abs(tex - 0.5) < 0.028 { 0.58 } else { 1.0 };
+                ar = (0.125 + sea_r * 0.35) * crk * seam * tie_dimple * damp;
+                ag = (0.125 + sea_g * 0.35) * crk * seam * tie_dimple * damp;
+                ab = (0.122 + sea_b * 0.35) * crk * seam * tie_dimple * damp;
             } else if hit_mat == 6 {
-                let haz = fhy < 0.14 || fhy > 0.86;
-                ar = 0.08 * seam; ag = 0.11 * seam; ab = 0.125 * seam;
-                if haz { em_r = 0.16; em_g = 0.08; em_b = 0.02; }
+                let haz = fhy < 0.10 || fhy > 0.90;
+                ar = (0.10 + tex * 0.03) * seam; ag = (0.115 + tex * 0.03) * seam; ab = (0.125 + tex * 0.03) * seam;
+                if haz { em_r = 0.07; em_g = 0.045; em_b = 0.015; }
             } else if hit_mat == 7 {
-                let ring = f_sin((f_fract(hx * 0.5) - 0.5) * 16.0 + time_s * 7.0);
-                ar = 0.06; ag = 0.07; ab = 0.08;
-                em_r = 0.48 + ring * 0.14; em_g = 0.28 + ring * 0.09; em_b = 0.10;
+                // Sculpted matte-steel pneumatic jump pad w/ calm warm-amber ring indicator
+                let jdx = f_fract(hx * 0.333) - 0.5; let jdz = f_fract(hz * 0.333) - 0.5;
+                let jr = f_sqrt(jdx * jdx + jdz * jdz);
+                let on_ring = f_abs(jr - 0.28) < 0.055;
+                let pulse = 0.85 + 0.15 * f_sin(time_s * 3.0);
+                ar = 0.075; ag = 0.082; ab = 0.090;
+                if on_ring { em_r = 0.26 * pulse; em_g = 0.17 * pulse; em_b = 0.07 * pulse; }
             } else if hit_mat == 8 {
-                ar = 0.05; ag = 0.062; ab = 0.076;
+                ar = 0.055; ag = 0.064; ab = 0.074;
                 let edge_cond = f_noise2(hz * 0.8, hy * 0.8);
-                reflect_k = 0.72 + edge_cond * 0.14;
+                reflect_k = 0.74 + edge_cond * 0.10;
             } else {
                 let gx3 = f_fract(hx * 3.0); let gz3 = f_fract(hz * 3.0);
-                let grate: f32 = if gx3 < 0.25 || gz3 < 0.25 { 0.52 } else { 1.0 };
-                ar = 0.11 * grate; ag = 0.12 * grate; ab = 0.13 * grate;
+                let grate: f32 = if gx3 < 0.28 || gz3 < 0.28 { 0.60 } else { 1.0 };
+                ar = (0.115 + fine) * grate; ag = (0.122 + fine) * grate; ab = (0.130 + fine) * grate;
             }
-            // Leyendecker / TF2 seasonal sky + warm key lighting balance:
-            let sky_r = w_win * 0.58 + w_sum * 0.92 + w_aut * 0.36 + w_spr * 0.86;
-            let sky_g = w_win * 0.74 + w_sum * 0.78 + w_aut * 0.46 + w_spr * 0.94;
-            let sky_b = w_win * 0.98 + w_sum * 0.58 + w_aut * 0.62 + w_spr * 0.96;
-            lr = ar * (sky_ndotl * sky_r + core_ndotl * core_att * 1.10 + sc_lit * 1.05) + em_r;
-            lg = ag * (sky_ndotl * sky_g + core_ndotl * core_att * 0.48 + sc_lit * 0.54) + em_g;
-            lb = ab * (sky_ndotl * sky_b + core_ndotl * core_att * 0.20 + sc_lit * 0.20) + em_b;
+            // Balanced overcast architectural skylight + soft warm key light:
+            let sky_r = w_win * 0.68 + w_sum * 0.86 + w_aut * 0.56 + w_spr * 0.80;
+            let sky_g = w_win * 0.76 + w_sum * 0.80 + w_aut * 0.62 + w_spr * 0.84;
+            let sky_b = w_win * 0.88 + w_sum * 0.72 + w_aut * 0.70 + w_spr * 0.84;
+            lr = ar * (sky_ndotl * sky_r + core_ndotl * core_att * 0.88 + sc_lit * 0.90) + em_r;
+            lg = ag * (sky_ndotl * sky_g + core_ndotl * core_att * 0.52 + sc_lit * 0.56) + em_g;
+            lb = ab * (sky_ndotl * sky_b + core_ndotl * core_att * 0.26 + sc_lit * 0.28) + em_b;
         } else if hit_kind == 2 {
             if hit_mat == 20 {
-                let pulse = 1.05 + 0.28 * f_sin(time_s * 4.5 + hy * 2.0);
-                lr = 1.75 * pulse; lg = 0.48 * pulse; lb = 0.07 * pulse;
+                let pulse = 0.92 + 0.10 * f_sin(time_s * 2.2 + hy * 1.5);
+                lr = 0.95 * pulse; lg = 0.42 * pulse; lb = 0.12 * pulse;
             } else if hit_mat == 22 {
-                // Brushed aged chrome kinetic rings
-                lr = 0.16 * sky_ndotl + core_ndotl * 0.55 + sc_lit * 0.35;
-                lg = 0.19 * sky_ndotl + core_ndotl * 0.32 + sc_lit * 0.20;
-                lb = 0.22 * sky_ndotl + core_ndotl * 0.16 + sc_lit * 0.08;
-                reflect_k = 0.62;
+                // Brushed architectural steel kinetic rings
+                lr = 0.16 * sky_ndotl + core_ndotl * 0.42 + sc_lit * 0.28;
+                lg = 0.18 * sky_ndotl + core_ndotl * 0.28 + sc_lit * 0.20;
+                lb = 0.20 * sky_ndotl + core_ndotl * 0.18 + sc_lit * 0.12;
+                reflect_k = 0.52;
             } else {
-                let band: f32 = if f_fract((hx + hy + hz) * 0.6) < 0.15 { 1.0 } else { 0.0 };
-                let ar = 0.07 + band * 0.22; let ag = 0.08 + band * 0.13; let ab = 0.09 + band * 0.04;
-                lr = ar * (sky_ndotl * 0.5 + core_ndotl * 1.1 + sc_lit * 0.5);
-                lg = ag * (sky_ndotl * 0.65 + core_ndotl * 0.5 + sc_lit * 0.3);
-                lb = ab * (sky_ndotl * 0.8 + core_ndotl * 0.2 + sc_lit * 0.1);
+                let band: f32 = if f_fract((hx + hy + hz) * 0.6) < 0.12 { 1.0 } else { 0.0 };
+                let ar = 0.08 + band * 0.14; let ag = 0.088 + band * 0.10; let ab = 0.096 + band * 0.05;
+                lr = ar * (sky_ndotl * 0.65 + core_ndotl * 0.85 + sc_lit * 0.45);
+                lg = ag * (sky_ndotl * 0.72 + core_ndotl * 0.50 + sc_lit * 0.30);
+                lb = ab * (sky_ndotl * 0.80 + core_ndotl * 0.25 + sc_lit * 0.15);
             }
         } else if hit_kind == 3 {
             if hit_id == 4 && !is_cctv {
@@ -818,11 +881,28 @@ fn k_render_arena(w: u32, h: u32,
                 primary_u = hit_u; primary_v = hit_v;
             }
         } else if hit_kind == 6 {
-            lr = 2.4; lg = 0.95; lb = 0.18;
+            lr = 1.9; lg = 0.82; lb = 0.22;
+            if bounce == 0 { primary_fg = 1; }
+        } else if hit_kind == 8 {
+            // Calm, detailed 3D in-world pickups (1=Medkit matte-ivory + crimson cross, 2=Armor brushed brass, 3=Ammo olive steel)
+            let plit = 0.55 + 0.45 * f_max(0.0, hit_ny);
+            if hit_mat == 1 {
+                let cross = f_abs(hit_nx) < 0.28 || f_abs(hit_ny) < 0.28;
+                lr = if cross { 0.58 * plit } else { 0.44 * plit };
+                lg = if cross { 0.14 * plit } else { 0.44 * plit };
+                lb = if cross { 0.14 * plit } else { 0.42 * plit };
+            } else if hit_mat == 2 {
+                lr = 0.42 * plit; lg = 0.32 * plit; lb = 0.16 * plit;
+            } else {
+                let stripe = f_abs(hit_ny) < 0.20;
+                lr = if stripe { 0.48 * plit } else { 0.16 * plit };
+                lg = if stripe { 0.34 * plit } else { 0.20 * plit };
+                lb = if stripe { 0.12 * plit } else { 0.14 * plit };
+            }
             if bounce == 0 { primary_fg = 1; }
         }
 
-        // ---- 7. 4-Season Atmospheric Height-Fog (Snowy Winter / Steamy Summer / Gloomy Autumn / Sunny Spring!) ----
+        // ---- 7. Calm Atmospheric Height-Fog & Soft Volumetric Light ----
         let y_mid = 0.5 * (roy + hy);
         let fsx = f_clamp((hx - 28.0) * 0.125, 0.0, 1.0);
         let fsz = f_clamp((hz - 28.0) * 0.125, 0.0, 1.0);
@@ -830,31 +910,31 @@ fn k_render_arena(w: u32, h: u32,
         let fw_sum = fsx * fsz;
         let fw_aut = fsx * (1.0 - fsz);
         let fw_spr = (1.0 - fsx) * (1.0 - fsz);
-        let fog_base = fw_win * 0.0085 + fw_sum * 0.013 + fw_aut * 0.016 + fw_spr * 0.0085;
-        let fog_density = fog_base * f_exp_neg(f_max(0.0, y_mid - 1.2) * 0.26) + 0.0022;
+        let fog_base = fw_win * 0.0075 + fw_sum * 0.0095 + fw_aut * 0.0115 + fw_spr * 0.0070;
+        let fog_density = fog_base * f_exp_neg(f_max(0.0, y_mid - 1.2) * 0.28) + 0.0018;
         let fog_t = 1.0 - f_exp_neg(best_t * fog_density);
         let dist_core_xz = f_sqrt((hx - 32.0) * (hx - 32.0) + (hz - 32.0) * (hz - 32.0));
-        let warm_k = f_clamp(1.0 - dist_core_xz / 20.0, 0.0, 1.0);
-        let fog_r = (fw_win * 0.105 + fw_sum * 0.215 + fw_aut * 0.052 + fw_spr * 0.135) + warm_k * 0.105;
-        let fog_g = (fw_win * 0.165 + fw_sum * 0.135 + fw_aut * 0.064 + fw_spr * 0.180) + warm_k * 0.030;
-        let fog_b = (fw_win * 0.255 + fw_sum * 0.075 + fw_aut * 0.080 + fw_spr * 0.175) - warm_k * 0.028;
+        let warm_k = f_clamp(1.0 - dist_core_xz / 18.0, 0.0, 1.0);
+        let fog_r = (fw_win * 0.105 + fw_sum * 0.145 + fw_aut * 0.068 + fw_spr * 0.118) + warm_k * 0.045;
+        let fog_g = (fw_win * 0.128 + fw_sum * 0.126 + fw_aut * 0.076 + fw_spr * 0.132) + warm_k * 0.020;
+        let fog_b = (fw_win * 0.162 + fw_sum * 0.105 + fw_aut * 0.088 + fw_spr * 0.136) - warm_k * 0.010;
         lr = lr * (1.0 - fog_t) + fog_r * fog_t;
         lg = lg * (1.0 - fog_t) + fog_g * fog_t;
         lb = lb * (1.0 - fog_t) + fog_b * fog_t;
 
-        // Volumetric central furnace glow + 4 sodium sconce mist halos
+        // Soft central core glow & subtle gallery sconce halos
         let t_cl = f_clamp((32.0 - rox) * rdx + (16.5 - roy) * rdy + (32.0 - roz) * rdz, 0.0, best_t);
         let gx = rox + rdx * t_cl - 32.0; let gy = roy + rdy * t_cl - 16.5; let gz = roz + rdz * t_cl - 32.0;
-        let glow_c = 1.25 / (gx * gx + gy * gy + gz * gz + 11.0);
-        lr += glow_c * 0.95; lg += glow_c * 0.30; lb += glow_c * 0.05;
+        let glow_c = 0.55 / (gx * gx + gy * gy + gz * gz + 16.0);
+        lr += glow_c * 0.85; lg += glow_c * 0.36; lb += glow_c * 0.12;
 
         for si in 0..4 {
             let sx: f32 = if (si & 1) == 0 { 10.0 } else { 54.0 };
             let sz: f32 = if si < 2 { 18.0 } else { 46.0 };
             let ts = f_clamp((sx - rox) * rdx + (9.5 - roy) * rdy + (sz - roz) * rdz, 0.0, best_t);
             let dx = rox + rdx * ts - sx; let dy = roy + rdy * ts - 9.5; let dz = roz + rdz * ts - sz;
-            let shalo = 0.28 / (dx * dx + dy * dy + dz * dz + 2.8);
-            lr += shalo * 1.1; lg += shalo * 0.50; lb += shalo * 0.14;
+            let shalo = 0.16 / (dx * dx + dy * dy + dz * dz + 3.6);
+            lr += shalo * 0.95; lg += shalo * 0.52; lb += shalo * 0.20;
         }
 
         // Volumetric Explosions: Early Fireball + Lingering Absorptive Charcoal Smoke + Ballistic Ember Sparks!
@@ -961,57 +1041,167 @@ fn k_render_arena(w: u32, h: u32,
 
     // ---- 8. Tactical Lower-Left HUD ("Hood") + 5-Part Brushed-Steel Rocket Launcher + Warm-Ivory Reticle ----
     if !is_cctv {
-        // 8A. 5-Part Brushed-Steel Rocket Launcher Viewmodel (right-lower, `primary_fg = 1, primary_surf = 0`)
-        let wcx = 0.78 + bob_x * 0.014;
-        let wtop = 0.50 + bob_y * 0.014 + recoil * 0.055;
+        // 8A. Sculpted Multi-Part Rocket Launcher Viewmodel w/ Visible 4-Round Rotary Cylinder,
+        //     Optical Reflex Sight, Spring Recoil, Barrel Heat & Cordite Smoke (`primary_fg = 1, primary_surf = 0`)
+        let rel_sin = f_sin(w_rel_a * 3.14159);
+        let wcx = 0.775 + bob_x * 0.011 - rel_sin * 0.055;
+        let wtop = 0.495 + bob_y * 0.011 + w_sway_y * 0.55 + recoil * 0.048 + rel_sin * 0.085;
+        let muz_x = wcx + 0.008;
+        let muz_y = wtop - 0.008;
+
+        // Directional 3-lobe muzzle-brake flash + rising cordite barrel smoke wisp!
+        if recoil > 0.48 {
+            let mfx = (u_scr - muz_x) * aspect;
+            let mfy = v_scr - muz_y;
+            let md2 = mfx * mfx + mfy * mfy;
+            let ang_m = f_sin(f_floor((mfx + mfy) * 20.0) + time_s * 40.0) * 0.15 + 1.0;
+            let lobe = f_exp_neg(md2 * 240.0) * (recoil - 0.48) * 2.4 * ang_m;
+            let side_v = f_exp_neg((mfy - 0.03) * (mfy - 0.03) * 1800.0 + mfx * mfx * 75.0) * (recoil - 0.48) * 1.3;
+            let fl_t = lobe + side_v;
+            if fl_t > 0.02 {
+                acc_r += fl_t * 1.15; acc_g += fl_t * 0.62; acc_b += fl_t * 0.20;
+                if fl_t > 0.78 { primary_fg = 1; primary_surf = 0; }
+            }
+        }
+        if w_heat > 0.12 && v_scr < wtop + 0.05 && v_scr > wtop - 0.20 {
+            let rise = (wtop + 0.02) - v_scr;
+            let sw_x = muz_x + f_sin(rise * 26.0 - time_s * 5.0) * 0.012 + rise * 0.08;
+            let sdx = (u_scr - sw_x) * aspect;
+            let sw_rad = 0.014 + rise * 0.18;
+            let s_a = f_exp_neg((sdx * sdx) / f_max(0.0001, sw_rad * sw_rad)) * (1.0 - rise * 4.2)
+                    * f_clamp(w_heat * 0.28, 0.0, 0.26) * (0.55 + 0.45 * f_noise2(u_scr * 28.0, v_scr * 22.0 + time_s * 2.5));
+            if s_a > 0.01 {
+                acc_r = acc_r * (1.0 - s_a) + 0.16 * s_a;
+                acc_g = acc_g * (1.0 - s_a) + 0.17 * s_a;
+                acc_b = acc_b * (1.0 - s_a) + 0.18 * s_a;
+            }
+        }
+
         if v_scr >= wtop {
             let wt = (v_scr - wtop) / f_max(0.01, 1.0 - wtop);
-            let cx = wcx + wt * 0.095;
-            let hw = 0.038 + wt * 0.072;
+            // Sleek cylindrical barrel perspective cant & upward muzzle climb during recoil kick
+            let cx = wcx + wt * (0.075 - rel_sin * 0.04) - recoil * 0.012 * (1.0 - wt);
+            let hw = 0.028 + wt * 0.056;
             let rel = (u_scr - cx) / hw;
             let arel = f_abs(rel);
-            // Reflex sight rail on left side of tube
-            let on_sight = (wt > 0.08 && wt < 0.34 && rel > -1.32 && rel < -0.92);
-            // Side hydraulic recoil piston on right side
-            let on_piston = (wt > (0.34 + recoil * 0.14) && wt < 0.82 && rel > 0.94 && rel < 1.18);
-            if arel < 1.0 || on_sight || on_piston {
-                var wr: f32 = 0.04; var wg: f32 = 0.045; var wb: f32 = 0.052;
-                if on_sight {
-                    let sr1 = f_abs(rel + 1.12); let sr2 = f_abs(wt - 0.19);
-                    let s_ctr = sr1 < 0.06 && sr2 < 0.025;
-                    wr = if s_ctr { 1.15 } else { 0.05 };
-                    wg = if s_ctr { 0.45 } else { 0.055 };
-                    wb = if s_ctr { 0.08 } else { 0.062 };
+
+            // Part 1: Integrated 4-Chamber Rotary Rocket Cylinder + Steel Breech Yoke (tucked snugly into receiver!)
+            let drum_cx: f32 = cx - hw * 0.86;
+            let drum_cy: f32 = wtop + (1.0 - wtop) * 0.56;
+            let drum_r:  f32 = 0.058;
+            let ddx: f32 = (u_scr - drum_cx) * aspect;
+            let ddy: f32 = v_scr - drum_cy;
+            let dr:  f32 = f_sqrt(ddx * ddx + ddy * ddy);
+            let on_drum = dr < drum_r;
+            let on_yoke = wt > 0.44 && wt < 0.72 && rel > -1.30 && rel < -0.60;
+
+            // Part 2: Sculpted Top-Left Coated Optical Reflex Sight w/ Smoked Dark Lens & Amber Dot
+            let on_sight_body = (wt > 0.11 && wt < 0.34 && rel > -1.26 && rel < -0.78);
+            // Part 3: Right-Side Hydraulic Recoil Damper Rod & Brass Clamps
+            let on_piston = (wt > (0.28 + recoil * 0.18) && wt < 0.84 && rel > 0.94 && rel < 1.22);
+            // Part 4: Slotted Steel Muzzle Brake Ears
+            let on_brake = (wt < 0.125 && arel >= 0.90 && arel < 1.18);
+
+            if arel < 1.0 || on_drum || on_yoke || on_sight_body || on_piston || on_brake {
+                var wr: f32 = 0.045; var wg: f32 = 0.048; var wb: f32 = 0.054;
+                let grain = f_noise2(u_scr * 160.0, v_scr * 30.0) * 0.015;
+
+                if on_drum && !(arel < 0.68) {
+                    // Revolving 4-round rotary rocket cylinder: matte titanium drum + 4 brass/olive warhead chambers!
+                    let d_nz = f_sqrt(f_max(0.02, 1.0 - (dr / drum_r) * (dr / drum_r)));
+                    let d_spec = f_max(0.0, (-ddx * 3.0 + d_nz * 0.85));
+                    let d_rim = dr > drum_r * 0.84;
+                    let d_hub = dr < drum_r * 0.16;
+                    wr = (if d_hub { 0.15 } else if d_rim { 0.14 } else { 0.052 }) * d_spec + grain;
+                    wg = (if d_hub { 0.12 } else if d_rim { 0.11 } else { 0.055 }) * d_spec + grain;
+                    wb = (if d_hub { 0.075 } else if d_rim { 0.068 } else { 0.060 }) * d_spec + grain;
+                    // Draw 4 rotating chambers (angle = w_drum + reload spin!)
+                    let spin = w_drum + rel_sin * 4.5;
+                    for ci in 0..4 {
+                        let ca = spin + ci * 1.570796;
+                        let ch_x = f_cos(ca) * (drum_r * 0.48);
+                        let ch_y = f_sin(ca) * (drum_r * 0.48);
+                        let cd = f_sqrt((ddx - ch_x) * (ddx - ch_x) + (ddy - ch_y) * (ddy - ch_y));
+                        if cd < drum_r * 0.25 {
+                            if ci < p_clip_i {
+                                // Loaded warhead nose (olive collar + brushed brass ogive tip!)
+                                let tip = cd < drum_r * 0.11;
+                                wr = if tip { 0.34 * d_spec } else { 0.12 * d_spec };
+                                wg = if tip { 0.25 * d_spec } else { 0.14 * d_spec };
+                                wb = if tip { 0.10 * d_spec } else { 0.08 * d_spec };
+                            } else {
+                                // Empty recessed dark chamber bore
+                                wr = 0.012; wg = 0.013; wb = 0.015;
+                            }
+                        }
+                    }
+                } else if on_sight_body {
+                    let s_in = wt > 0.14 && wt < 0.29 && rel > -1.20 && rel < -0.84;
+                    if s_in {
+                        // Coated dark smoked-amber reflex optics lens (opaque dark glass + crisp amber dot, 0 carrier bleed!)
+                        let d_dot = f_abs(rel + 1.02) < 0.032 && f_abs(wt - 0.215) < 0.016;
+                        let glint = f_clamp(1.0 - f_abs((rel + 1.02) * 3.0 + (wt - 0.215) * 6.0), 0.0, 1.0) * 0.025;
+                        wr = if d_dot { 0.96 } else { 0.042 + glint };
+                        wg = if d_dot { 0.58 } else { 0.038 + glint * 0.85 };
+                        wb = if d_dot { 0.16 } else { 0.034 + glint * 0.60 };
+                    } else {
+                        wr = 0.044 + grain; wg = 0.048 + grain; wb = 0.054 + grain;
+                    }
+                } else if on_yoke && !(arel < 0.88) {
+                    // Solid matte gunmetal breech yoke joining rotary cylinder to main receiver
+                    let yv = 0.038 + grain;
+                    wr = yv; wg = yv * 1.04; wb = yv * 1.10;
                 } else if on_piston {
-                    let rod = f_abs(rel - 1.06) < 0.07;
-                    wr = if rod { 0.24 } else { 0.08 }; wg = if rod { 0.26 } else { 0.085 }; wb = if rod { 0.28 } else { 0.09 };
+                    let is_rod = f_abs(rel - 1.08) < 0.055;
+                    let is_clamp = wt > 0.36 && wt < 0.44 || wt > 0.72 && wt < 0.78;
+                    if is_clamp { wr = 0.16; wg = 0.12; wb = 0.065; }
+                    else if is_rod { wr = 0.20 + grain; wg = 0.21 + grain; wb = 0.22 + grain; }
+                    else { wr = 0.055; wg = 0.058; wb = 0.064; }
+                } else if on_brake {
+                    let vent = f_fract(wt * 32.0) < 0.42;
+                    if vent {
+                        wr = 0.015 + w_heat * 0.28; wg = 0.015 + w_heat * 0.10; wb = 0.018;
+                    } else {
+                        wr = 0.080 + grain; wg = 0.085 + grain; wb = 0.092 + grain;
+                    }
                 } else {
-                    // Brushed cylindrical gunmetal normal + grain
-                    let nz = f_sqrt(f_max(0.01, 1.0 - rel * rel));
-                    let grain = f_noise2(u_scr * 140.0, v_scr * 22.0) * 0.025;
-                    let spec = f_max(0.0, (-rel * 0.45 + nz * 0.85));
-                    let steel = (0.045 + spec * spec * 0.16 + grain);
-                    wr = steel * 0.95; wg = steel * 1.02; wb = steel * 1.12;
-                    if wt < 0.09 {
-                        // Chamfered oxidized-brass muzzle crown + pitch-black recessed bore
-                        if arel < 0.56 {
-                            wr = 0.008 + p_flash * 0.8; wg = 0.009 + p_flash * 0.35; wb = 0.010;
+                    // Deeply shaded cylindrical fluted matte-titanium launch barrel
+                    let nz = f_sqrt(f_max(0.02, 1.0 - rel * rel));
+                    let flute = f_sin(rel * 15.7) * 0.06;
+                    let cyl = nz * nz;
+                    let spec = f_max(0.0, (-rel * 0.46 + nz * 0.88 + flute));
+                    let steel = 0.024 + cyl * 0.032 + spec * spec * spec * 0.135 + grain;
+                    wr = steel * 0.94; wg = steel * 1.00; wb = steel * 1.07;
+                    if wt < 0.095 {
+                        // Recessed rifled dark muzzle bore + beveled crown
+                        if arel < 0.62 {
+                            let rif = f_sin(rel * 22.0 + wt * 30.0) * 0.008;
+                            wr = 0.008 + rif + w_heat * 0.24 + p_flash * 0.55;
+                            wg = 0.009 + rif + w_heat * 0.08 + p_flash * 0.24;
+                            wb = 0.011 + rif;
                         } else {
-                            wr = 0.22 * spec; wg = 0.15 * spec; wb = 0.07 * spec;
+                            wr = 0.16 * spec; wg = 0.14 * spec; wb = 0.11 * spec;
                         }
-                    } else if wt > 0.16 && wt < 0.56 && arel < 0.65 {
-                        // Perforated heat-shield vents showing warm inner copper heat glow!
-                        let vf = f_fract(wt * 12.0);
-                        if vf < 0.38 && arel > 0.15 {
-                            let hglow = 0.12 + recoil * 0.55;
-                            wr = 0.32 * hglow + 0.04; wg = 0.11 * hglow + 0.02; wb = 0.02;
+                    } else if wt > 0.14 && wt < 0.54 && arel < 0.58 {
+                        // Top Picatinny rail notches + subtle warm cooling-slot heat glow
+                        let rail_slot = f_fract(wt * 18.0) < 0.36;
+                        if arel < 0.18 {
+                            let rv: f32 = if rail_slot { 0.028 } else { 0.095 * spec };
+                            wr = rv; wg = rv * 1.03; wb = rv * 1.08;
+                        } else if arel > 0.28 && rail_slot {
+                            let hg = f_clamp(w_heat * 0.55, 0.0, 0.65);
+                            wr = 0.024 + hg * 0.45; wg = 0.024 + hg * 0.16; wb = 0.026 + hg * 0.04;
                         }
-                    } else if wt > 0.60 && wt < 0.67 {
-                        // Oxidized brass barrel band
-                        wr = 0.24 * spec; wg = 0.15 * spec; wb = 0.06 * spec;
+                    } else if wt > 0.57 && wt < 0.63 {
+                        // Weathered bronze barrel collar
+                        wr = 0.20 * spec; wg = 0.14 * spec; wb = 0.072 * spec;
+                    } else if wt > 0.66 && arel < 0.75 {
+                        // Knurled grip receiver housing
+                        let knurl = f_noise2(u_scr * 220.0, v_scr * 220.0) * 0.018;
+                        wr = 0.036 + knurl; wg = 0.039 + knurl; wb = 0.044 + knurl;
                     }
                 }
-                acc_r = wr + p_flash * 0.35; acc_g = wg + p_flash * 0.14; acc_b = wb + p_flash * 0.03;
+                acc_r = wr + p_flash * 0.18; acc_g = wg + p_flash * 0.08; acc_b = wb + p_flash * 0.02;
                 primary_fg = 1; primary_surf = 0;
             }
         }
@@ -1073,21 +1263,31 @@ fn k_render_arena(w: u32, h: u32,
             primary_fg = 1; primary_surf = 0;
         }
 
-        // 8C. Warm-Ivory Tactical Crosshair w/ dark outline (`primary_fg = 1, primary_surf = 0` — zero neon cyan!)
+        // 8C. Warm-Ivory Tactical Crosshair + Hit-Confirm Brass X-Tick + Subtle Peripheral Damage Vignette!
         let cdx = f_abs(u_scr - 0.5) * wf;
         let cdy = f_abs(v_scr - 0.5) * hf;
         let on_xh = (cdx < 1.2 && cdy > 3.5 && cdy < 11.5) || (cdy < 1.2 && cdx > 3.5 && cdx < 11.5);
         let on_xh_out = (cdx < 2.2 && cdy > 2.5 && cdy < 12.5) || (cdy < 2.2 && cdx > 2.5 && cdx < 12.5);
-        if on_xh {
-            acc_r = 0.78; acc_g = 0.68; acc_b = 0.50;
+        let on_hitx = p_hitc > 0.02 && cdx > 4.0 && cdx < 12.0 && f_abs(cdx - cdy) < 1.4;
+        if on_hitx {
+            acc_r = 0.92; acc_g = 0.68; acc_b = 0.28;
+            primary_fg = 1; primary_surf = 0;
+        } else if on_xh {
+            acc_r = 0.78; acc_g = 0.72; acc_b = 0.60;
             primary_fg = 1; primary_surf = 0;
         } else if on_xh_out {
-            acc_r *= 0.25; acc_g *= 0.25; acc_b *= 0.25;
+            acc_r *= 0.28; acc_g *= 0.28; acc_b *= 0.28;
             primary_fg = 1; primary_surf = 0;
+        }
+        if p_hurt > 0.01 {
+            let ex_v = f_abs(u_scr - 0.5) * 2.0;
+            let ey_v = f_abs(v_scr - 0.5) * 2.0;
+            let edge_k = f_clamp((ex_v * ex_v + ey_v * ey_v - 0.45) * p_hurt * 0.55, 0.0, 0.35);
+            acc_r += edge_k * 0.55; acc_g *= (1.0 - edge_k * 0.4); acc_b *= (1.0 - edge_k * 0.4);
         }
     }
 
-    acc_r += p_flash * 0.22; acc_g += p_flash * 0.08; acc_b += p_flash * 0.02;
+    acc_r += p_flash * 0.12; acc_g += p_flash * 0.05; acc_b += p_flash * 0.015;
 
     if pidx < fb_out.len { fb_out[pidx] = pack_rgb_cinematic(acc_r, acc_g, acc_b, u_scr, v_scr, is_cctv); }
     if pidx < gbuf_out.len {
@@ -1164,21 +1364,37 @@ fn pack_scene_uniforms(st: const gsim::ArenaSim&, w: const world::ArenaWorld&,
         scene_f[b + 9] = q.nx; scene_f[b + 10] = q.ny; scene_f[b + 11] = q.nz;
         scene_f[b + 12] = q.hw; scene_f[b + 13] = q.hh;
     }
-    for bi in 0..4 {
+    for bi in 0..6 {
         let bt = st.bots[bi];
-        let b = 96 + bi * 10;
+        let b = if bi < 4 { 96 + bi * 10 } else { 256 + (bi - 4) * 10 };
         scene_f[b + 0] = bt.px; scene_f[b + 1] = bt.py; scene_f[b + 2] = bt.pz;
         scene_f[b + 3] = sin(bt.yaw);
         scene_f[b + 4] = cos(bt.yaw);
-        scene_f[b + 5] = if bt.alive { 1.0 } else { 0.0 };
+        scene_f[b + 5] = if bt.alive && bi < st.active_bots { 1.0 } else { 0.0 };
         scene_f[b + 6] = bt.hurt_t;
         scene_f[b + 7] = 6 + bi;
         scene_f[b + 8] = bt.bob_phase;
         scene_f[b + 9] = bt.recoil;
     }
-    for ri in 0..8 {
+    scene_f[248] = st.player.hurt_t;
+    scene_f[249] = st.hit_confirm_t;
+    scene_f[250] = st.player.drum_ang;
+    scene_f[251] = st.player.weapon_heat;
+    scene_f[252] = st.player.reload_anim;
+    scene_f[253] = st.player.sway_y;
+    scene_f[254] = st.active_bots;
+    scene_f[255] = st.player.clip;
+    for pk in 0..6 {
+        let b = 276 + pk * 4;
+        scene_f[b + 0] = st.pickups[pk].px;
+        scene_f[b + 1] = st.pickups[pk].py;
+        scene_f[b + 2] = st.pickups[pk].pz;
+        scene_f[b + 3] = if st.match_mode && st.pickups[pk].active { st.pickups[pk].kind } else { 0.0 };
+    }
+    scene_f[300] = if st.match_mode { 1.0 } else { 0.0 };
+    for ri in 0..10 {
         let r = st.rockets[ri];
-        let b = 136 + ri * 4;
+        let b = if ri < 8 { 136 + ri * 4 } else { 301 + (ri - 8) * 4 };
         scene_f[b + 0] = r.px; scene_f[b + 1] = r.py; scene_f[b + 2] = r.pz;
         scene_f[b + 3] = if r.active { 1.0 } else { 0.0 };
     }
