@@ -10,7 +10,7 @@
 // Zero C/C++, 0 storage coupling (strict `gfork_pack` Cone Foundation for `52A` `\EE` + `52B` storage!).
 namespace pac;
 
-import std, binary, blake3, bits;
+import std, binary, blake3, bits, vsimd;
 
 const PAC_MAGIC:         u32 = 0x31434150; // "PAC1"
 const PAC_TAG_ARRAY:     u8  = 1;
@@ -62,21 +62,20 @@ pure fn pac_card(p: const Pac&) -> i64 {
 
 // ---- Exact 64K Bitmap <-> Canonical 4-Tag Chunk Selection (Bijective!) ----
 
-// Counts exact cardinality and maximal contiguous runs in a 1024-word (65536-bit) chunk bitmap.
-pure fn bmp_stats(w: const u64[:]) -> i64, i64 {
+// Counts exact cardinality and maximal contiguous runs in a 1024-word (65536-bit) chunk bitmap
+// via AVX2 Harley-Seal `vpshufb` popcount (`S1`, 0 AVX-512!).
+pure simd fn bmp_stats(w: const u64[:]) -> i64, i64 {
     assert(w.len == PAC_BMP_WORDS);
-    var card: i64 = 0;
-    var runs: i64 = 0;
+    let card = vsimd::popcnt_u64_avx2_in(w);
+    var starts_w: u64[1024] = [0; 1024];
     var prev_msb: u64 = 0;
     for i in 0..PAC_BMP_WORDS {
         let cur = w[i];
-        card += popcount(cur);
         // A new run starts at bit k iff bit k == 1 AND bit (k-1) == 0!
-        let shifted = (cur << 1) | prev_msb;
-        let starts = cur & ~shifted;
-        runs += popcount(starts);
+        starts_w[i] = cur & ~((cur << 1) | prev_msb);
         prev_msb = cur >> 63;
     }
+    let runs = vsimd::popcnt_u64_avx2_in(starts_w[..]);
     return card, runs;
 }
 
@@ -141,29 +140,19 @@ fn chunk_unpack_bmp(data: const u8[:], c: PacChunk, w: u64[:]) {
 }
 
 // Appends a non-empty 1024-word chunk bitmap into `(chunks, data)` in its UNIQUE canonical tag form.
-fn pac_push_canonical_bmp(p: Pac&, hi: u16, w: const u64[:]) {
+simd fn pac_push_canonical_bmp(p: Pac&, hi: u16, w: const u64[:]) {
     let card, n_runs = bmp_stats(w);
     if card == 0 { return; }
     let tag = choose_canonical_tag(card, n_runs);
     let off = p.data.len as! i32;
-    if tag == PAC_TAG_ARRAY {
+    if tag == PAC_TAG_ARRAY || tag == PAC_TAG_INV_ARRAY {
+        let inv: u64 = if tag == PAC_TAG_INV_ARRAY { ~0 as u64 } else { 0 };
+        var tmp: u32[64] = [0; 64];
         for wi in 0..PAC_BMP_WORDS {
-            var bits_w = w[wi];
-            let base = wi << 6;
-            while bits_w != 0 {
-                let tz = ctz(bits_w);
-                binary::write_u16le(p.data, (base + tz) as! u16);
-                bits_w &= bits_w - 1;
-            }
-        }
-    } else if tag == PAC_TAG_INV_ARRAY {
-        for wi in 0..PAC_BMP_WORDS {
-            var inv_w = ~w[wi];
-            let base = wi << 6;
-            while inv_w != 0 {
-                let tz = ctz(inv_w);
-                binary::write_u16le(p.data, (base + tz) as! u16);
-                inv_w &= inv_w - 1;
+            let bits_w = w[wi] ^ inv;
+            if bits_w != 0 {
+                let cnt = vsimd::mask_to_indices_u32_in(bits_w, (wi << 6) as! u32, tmp[..]);
+                for k in 0..cnt { binary::write_u16le(p.data, tmp[k] as! u16); }
             }
         }
     } else if tag == PAC_TAG_RUN {
@@ -425,14 +414,13 @@ fn pac_to_mask2048(p: const Pac&, base: u32, len: i64) -> bits::Mask2048 {
     return m;
 }
 
-fn pac_to_u32s(p: const Pac&, out: u32[>..]&) {
+simd fn pac_to_u32s(p: const Pac&, out: u32[>..]&) {
     out.clear();
+    var tmp: u32[64] = [0; 64];
     if p.chunks.len == 0 {
-        var b = p.inline_bits;
-        while b != 0 {
-            let tz = ctz(b);
-            out.push(tz as! u32);
-            b &= b - 1;
+        if p.inline_bits != 0 {
+            let cnt = vsimd::mask_to_indices_u32_in(p.inline_bits, 0, tmp[..]);
+            out.append(tmp[..cnt]);
         }
         return;
     }
@@ -441,12 +429,11 @@ fn pac_to_u32s(p: const Pac&, out: u32[>..]&) {
         let hi_base = (c.hi as u32) << 16;
         chunk_unpack_bmp(p.data[..], c, w[..]);
         for wi in 0..PAC_BMP_WORDS {
-            var bw = w[wi];
-            let wb = hi_base | ((wi << 6) as! u32);
-            while bw != 0 {
-                let tz = ctz(bw) as! u32;
-                out.push(wb + tz);
-                bw &= bw - 1;
+            let bw = w[wi];
+            if bw != 0 {
+                let wb = hi_base | ((wi << 6) as! u32);
+                let cnt = vsimd::mask_to_indices_u32_in(bw, wb, tmp[..]);
+                out.append(tmp[..cnt]);
             }
         }
     }
@@ -557,6 +544,32 @@ fn load_pac_chunk_or_inline(p: const Pac&, idx: i64, w: u64[:]) {
     }
 }
 
+simd fn bmp_binop_u64x4(wa: u64[:], wb: const u64[:], op: i64) {
+    assert(wa.len == PAC_BMP_WORDS && wb.len == PAC_BMP_WORDS);
+    var k: i64 = 0;
+    if op == 0 {
+        while k < PAC_BMP_WORDS {
+            vsimd::store_u64x4(wa, k, vsimd::load_u64x4(wa, k) | vsimd::load_u64x4(wb, k));
+            k += 4;
+        }
+    } else if op == 1 {
+        while k < PAC_BMP_WORDS {
+            vsimd::store_u64x4(wa, k, vsimd::load_u64x4(wa, k) & vsimd::load_u64x4(wb, k));
+            k += 4;
+        }
+    } else if op == 2 {
+        while k < PAC_BMP_WORDS {
+            vsimd::store_u64x4(wa, k, vsimd::load_u64x4(wa, k) ^ vsimd::load_u64x4(wb, k));
+            k += 4;
+        }
+    } else {
+        while k < PAC_BMP_WORDS {
+            vsimd::store_u64x4(wa, k, vsimd::load_u64x4(wa, k) & ~vsimd::load_u64x4(wb, k));
+            k += 4;
+        }
+    }
+}
+
 // Binary op codes: 0=OR, 1=AND, 2=XOR, 3=ANDNOT (100% aliasing-safe for `pac_or(a, b, a)`!).
 fn pac_binop(a: const Pac&, b: const Pac&, op: i64, out: Pac&) {
     assert(op >= 0 && op <= 3);
@@ -582,10 +595,7 @@ fn pac_binop(a: const Pac&, b: const Pac&, op: i64, out: Pac&) {
         if ha == hb {
             load_pac_chunk_or_inline(a, ia, wa[..]);
             load_pac_chunk_or_inline(b, ib, wb[..]);
-            if op == 0 { for k in 0..PAC_BMP_WORDS { wa[k] |= wb[k]; } }
-            else if op == 1 { for k in 0..PAC_BMP_WORDS { wa[k] &= wb[k]; } }
-            else if op == 2 { for k in 0..PAC_BMP_WORDS { wa[k] ^= wb[k]; } }
-            else { for k in 0..PAC_BMP_WORDS { wa[k] &= ~wb[k]; } }
+            bmp_binop_u64x4(wa[..], wb[..], op);
             pac_push_canonical_bmp(res, ha as! u16, wa[..]);
             ia += 1;
             ib += 1;

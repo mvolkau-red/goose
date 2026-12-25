@@ -2173,7 +2173,7 @@ fn parse_f32(s: const u8[:]) -> f32, bool {
 }
 
 // Bytewise lexicographic: -1, 0, 1 (8-byte SWAR `load_le64` + `ctz` fast path).
-fn compare(a: u8[:], b: u8[:]) -> i64 {
+pure fn compare(a: const u8[:], b: const u8[:]) -> i64 {
     let n = min(a.len, b.len);
     var i: i64 = 0;
     while i + 8 <= n {
@@ -3355,6 +3355,30 @@ fn eytzinger_build(sorted: const i64[:], out: i64[>..]&) {
 // in `eyt` of the smallest element >= `key`, or `0` if every element is < `key`.
 // Prefetches 4 levels ahead (`k * 16`) to hide L2/L3 latency.
 fn eytzinger_lower_bound(eyt: const i64[:], key: i64) -> i64 {
+    let n = eyt.len - 1;
+    if n <= 0 { return 0; }
+    var k: i64 = 1;
+    while k <= n {
+        let pf = k * 16;
+        if pf <= n { prefetch_read(eyt[pf]); }
+        k = k * 2 + (if eyt[k] < key { 1 } else { 0 });
+    }
+    let shift = ctz(~(k as! u64)) + 1;
+    return k >> shift;
+}
+
+// 1-based Eytzinger layout for `u64` keys with original 0-based index permutation `out_idx`
+// (exact leftmost `lower_bound` even in the presence of duplicate hashes; 0 heap allocs on caller slabs).
+recursive fn eytzinger_place_u64_idx(sorted: const u64[:], out_h: u64[:], out_idx: u32[:], k: i64, idx: i64&) {
+    if k >= out_h.len { return; }
+    eytzinger_place_u64_idx(sorted, out_h, out_idx, k * 2, idx);
+    out_h[k] = sorted[idx];
+    out_idx[k] = idx as! u32;
+    idx += 1;
+    eytzinger_place_u64_idx(sorted, out_h, out_idx, k * 2 + 1, idx);
+}
+
+fn eytzinger_lower_bound_u64(eyt: const u64[:], key: u64) -> i64 {
     let n = eyt.len - 1;
     if n <= 0 { return 0; }
     var k: i64 = 1;

@@ -146,12 +146,8 @@ pure fn kv_table_id(shard_id: i64) -> u8 {
     return (clamped + 1) as! u8;
 }
 
-pure fn bytes_cmp(a: const u8[:], b: const u8[:]) -> i64 {
-    let n = min(a.len, b.len);
-    for i in 0..n {
-        if a[i] != b[i] { return (a[i] as i64) - b[i]; }
-    }
-    return a.len - b.len;
+pure inline fn bytes_cmp(a: const u8[:], b: const u8[:]) -> i64 {
+    return compare(a, b);
 }
 
 pure fn kv_match_pattern(pattern: const u8[:], key: const u8[:]) -> bool {

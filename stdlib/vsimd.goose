@@ -514,23 +514,103 @@ pure fn sign_i8x32_ref(a: u8x32, b: u8x32) -> u8x32 {
     return o;
 }
 
-inline fn hsum_i16x16(a: i16x16) -> i32 {
+pure inline fn hsum_i16x16(a: i16x16) -> i32 {
     var s: i32 = 0;
     for i in 0..16 { s += a.v[i]; }
     return s;
 }
 
-inline fn hsum_u32x8(a: u32x8) -> u32 {
+pure inline fn hsum_u32x8(a: u32x8) -> u32 {
     return a.v[0] + a.v[1] + a.v[2] + a.v[3] + a.v[4] + a.v[5] + a.v[6] + a.v[7];
 }
-inline fn hsum_u64x4(a: u64x4) -> u64 {
+pure inline fn hsum_u64x4(a: u64x4) -> u64 {
     return a.v[0] + a.v[1] + a.v[2] + a.v[3];
 }
-inline fn hsum_f32x8(a: f32x8) -> f32 {
+pure inline fn hsum_f32x8(a: f32x8) -> f32 {
     return (a.v[0] + a.v[1]) + (a.v[2] + a.v[3]) + (a.v[4] + a.v[5]) + (a.v[6] + a.v[7]);
 }
-inline fn hsum_f64x4(a: f64x4) -> f64 {
+pure inline fn hsum_f64x4(a: f64x4) -> f64 {
     return (a.v[0] + a.v[1]) + (a.v[2] + a.v[3]);
+}
+
+// Carry-Save Adder (`2*hi + lo == a + b + c`) for AVX2 Harley-Seal popcount (`S1`, 0 AVX-512!).
+pure inline fn csa_u8x32(a: u8x32, b: u8x32, c: u8x32) -> u8x32, u8x32 {
+    let u = a ^ b;
+    return (a & b) | (u & c), u ^ c;
+}
+
+// Pure portable AVX2 Harley-Seal + `vpshufb` nibble-LUT popcount over `u64` bitsets (512 B/iter!).
+pure inline fn popcnt_u64_avx2_in(w: const u64[:]) -> i64 {
+    if w.len < 64 {
+        var s: i64 = 0;
+        for x in w { s += popcount(x); }
+        return s;
+    }
+    let b = bytes_of(w);
+    let lim = (w.len / 64) * 512;
+    let v_0f = splat_u8x32(0x0F);
+    let ones_u8 = splat_u8x32(1);
+    let ones_i16 = splat_i16x16(1);
+    let pop_lut = u8x32 { v: [
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    ] };
+    var ones   = splat_u8x32(0);
+    var twos   = splat_u8x32(0);
+    var fours  = splat_u8x32(0);
+    var eights = splat_u8x32(0);
+    var total16: i64 = 0;
+    var off: i64 = 0;
+    while off < lim {
+        var blk_end = off + 524288;
+        if blk_end > lim { blk_end = lim; }
+        var acc16 = splat_i16x16(0);
+        while off < blk_end {
+            let tA, o1  = csa_u8x32(ones, load_u8x32(b, off),       load_u8x32(b, off + 32));
+            let tB, o2  = csa_u8x32(o1,   load_u8x32(b, off + 64),  load_u8x32(b, off + 96));
+            let fA, tw1 = csa_u8x32(twos, tA, tB);
+            let tC, o3  = csa_u8x32(o2,   load_u8x32(b, off + 128), load_u8x32(b, off + 160));
+            let tD, o4  = csa_u8x32(o3,   load_u8x32(b, off + 192), load_u8x32(b, off + 224));
+            let fB, tw2 = csa_u8x32(tw1,  tC, tD);
+            let eA, fo1 = csa_u8x32(fours, fA, fB);
+            let tE, o5  = csa_u8x32(o4,   load_u8x32(b, off + 256), load_u8x32(b, off + 288));
+            let tF, o6  = csa_u8x32(o5,   load_u8x32(b, off + 320), load_u8x32(b, off + 352));
+            let fC, tw3 = csa_u8x32(tw2,  tE, tF);
+            let tG, o7  = csa_u8x32(o6,   load_u8x32(b, off + 384), load_u8x32(b, off + 416));
+            let tH, o8  = csa_u8x32(o7,   load_u8x32(b, off + 448), load_u8x32(b, off + 480));
+            ones = o8;
+            let fD, tw4 = csa_u8x32(tw3,  tG, tH);
+            twos = tw4;
+            let eB, fo2 = csa_u8x32(fo1,  fC, fD);
+            fours = fo2;
+            let sixteens, ei = csa_u8x32(eights, eA, eB);
+            eights = ei;
+            let p16 = pshufb_u8x32(pop_lut, sixteens & v_0f) + pshufb_u8x32(pop_lut, shr4_u8x32(sixteens));
+            acc16 = add_i16x16(acc16, maddubs_u8_i8(p16, ones_u8));
+            off += 512;
+        }
+        let s16: i64 = hsum_u32x8(madd_i16(acc16, ones_i16));
+        total16 += s16;
+    }
+    let p8 = pshufb_u8x32(pop_lut, eights & v_0f) + pshufb_u8x32(pop_lut, shr4_u8x32(eights));
+    let p4 = pshufb_u8x32(pop_lut, fours  & v_0f) + pshufb_u8x32(pop_lut, shr4_u8x32(fours));
+    let p2 = pshufb_u8x32(pop_lut, twos   & v_0f) + pshufb_u8x32(pop_lut, shr4_u8x32(twos));
+    let p1 = pshufb_u8x32(pop_lut, ones   & v_0f) + pshufb_u8x32(pop_lut, shr4_u8x32(ones));
+    let s8: i64 = hsum_u32x8(madd_i16(maddubs_u8_i8(p8, ones_u8), ones_i16));
+    let s4: i64 = hsum_u32x8(madd_i16(maddubs_u8_i8(p4, ones_u8), ones_i16));
+    let s2: i64 = hsum_u32x8(madd_i16(maddubs_u8_i8(p2, ones_u8), ones_i16));
+    let s1: i64 = hsum_u32x8(madd_i16(maddubs_u8_i8(p1, ones_u8), ones_i16));
+    var total = total16 * 16 + s8 * 8 + s4 * 4 + s2 * 2 + s1;
+    var wi = lim >> 3;
+    while wi < w.len {
+        total += popcount(w[wi]);
+        wi += 1;
+    }
+    return total;
+}
+
+pure simd fn popcnt_u64_avx2(w: const u64[:]) -> i64 {
+    return popcnt_u64_avx2_in(w);
 }
 
 // ---- Shared Zero-`pext` 2 KiB L1D Compaction LUT + `mask_to_indices_u32` ----

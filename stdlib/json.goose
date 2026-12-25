@@ -390,29 +390,15 @@ simd fn scan_structural_simd(text: const u8[:], out: u32[>..]&) {
         0, 0, 4, 1, 0, 10, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 4, 1, 0, 10, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0
     ] };
-    let v_bs   = vsimd::splat_u8x32('\\');
-    let v_qt   = vsimd::splat_u8x32('"');
-    let v_0f   = vsimd::splat_u8x32(0x0F);
-    let v_zero = vsimd::splat_u8x32(0);
     var tmp: u32[64] = [0; 64];
     var prev_escaped: u64 = 0;
     var prev_in_str:  u64 = 0;
     var off:          i64 = 0;
     while off + 64 <= text.len {
-        let v0 = vsimd::load_u8x32(text, off);
-        let v1 = vsimd::load_u8x32(text, off + 32);
-        let bs = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_bs))
-               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_bs)) as u64) << 32);
-        let qt = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_qt))
-               | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_qt)) as u64) << 32);
-        let in_str, _, next_e, next_in = vsimd::quote_escape_mask64(bs, qt, prev_escaped, prev_in_str);
+        let in_str, _, next_e, next_in = vsimd::scan_quote_escape64(text, off, '"', prev_escaped, prev_in_str);
         prev_escaped = next_e;
         prev_in_str = next_in;
-        let s0 = vsimd::pshufb_u8x32(lo_lut, v0 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v0));
-        let s1 = vsimd::pshufb_u8x32(lo_lut, v1 & v_0f) & vsimd::pshufb_u8x32(hi_lut, vsimd::shr4_u8x32(v1));
-        let st_raw = (~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(s0, v_zero)))
-                   | (((~vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(s1, v_zero))) as u64) << 32);
-        let st = st_raw & ~in_str;
+        let st = vsimd::structural_mask64_avx2(text, off, lo_lut, hi_lut) & ~in_str;
         if st != 0 {
             let cnt = vsimd::mask_to_indices_u32_in(st, off as! u32, tmp[..]);
             out.append(tmp[..cnt]);
@@ -495,8 +481,6 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
     ] };
     let v_bs   = vsimd::splat_u8x32('\\');
     let v_qt   = vsimd::splat_u8x32('"');
-    let v_0f   = vsimd::splat_u8x32(0x0F);
-    let v_zero = vsimd::splat_u8x32(0);
     var depth:        i64 = 1;
     var brace_bits:   u64 = if text[at] == '{' { 1 } else { 0 };
     var deep_stack:   u8[>..] = [];
@@ -510,24 +494,11 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_bs)) as u64) << 32);
         let qt = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v0, v_qt))
                | ((vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v1, v_qt)) as u64) << 32);
-        let saved_pe = prev_escaped;
-        let saved_is = prev_in_str;
-        var escaped: u64 = prev_escaped;
-        if bs != 0 {
-            let em, next_e = swar::odd_backslash_mask(bs, prev_escaped);
-            escaped = em;
-            prev_escaped = next_e;
-        } else {
-            prev_escaped = 0;
-        }
-        let in_str = vsimd::clmul64(qt & ~escaped, 0xFFFFFFFFFFFFFFFF) ^ prev_in_str;
+        let in_str, _, next_e, next_in = vsimd::quote_escape_mask64(bs, qt, prev_escaped, prev_in_str);
         // Guard against stray out-of-string `\` (e.g. `{\"a":1}`): drop cleanly to exact scalar loop!
-        if (bs & ~in_str) != 0 {
-            prev_escaped = saved_pe;
-            prev_in_str = saved_is;
-            break;
-        }
-        prev_in_str = ((in_str as! i64) >> 63) as! u64;
+        if (bs & ~in_str) != 0 { break; }
+        prev_escaped = next_e;
+        prev_in_str = next_in;
         var br = vsimd::structural_mask64_avx2(text, off, lo_lut, hi_lut) & ~in_str;
         while br != 0 {
             let bit = ctz(br);

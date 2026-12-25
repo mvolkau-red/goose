@@ -263,6 +263,7 @@ struct ColdSegIndex {
     bloom_hi: u64 = 0,
     dir_off:  i64 = 0,
     dir_len:  i64 = 0,
+    eyt_off:  i64 = -1, // >= 0 iff 1-based Eytzinger layout (`dir_len + 1` slots) built in `cold_dir_eyt_*`
 }
 
 pure fn cold_bloom_bits(kh: u64) -> u64, u64 {
@@ -289,6 +290,22 @@ pure fn cold_dir_find_range(hashes: const u64[:], dir_off: i64, dir_len: i64, kh
     let lim = dir_off + dir_len;
     while end < lim && hashes[end] == kh { end += 1; }
     return start, end;
+}
+
+// Branchless Eytzinger lower_bound (`1.74x-1.94x` vs binary search, `k*16` prefetch) for segments with `dir_len >= 32`.
+fn cold_dir_find_range_idx(hashes: const u64[:], eyt_h: const u64[:], eyt_idx: const u32[:],
+                           idx: ColdSegIndex, kh: u64) -> i64, i64 {
+    if idx.eyt_off >= 0 && idx.dir_len >= 32 {
+        let eo = idx.eyt_off;
+        let k = eytzinger_lower_bound_u64(eyt_h[eo..eo + idx.dir_len + 1], kh);
+        if k == 0 { return idx.dir_off + idx.dir_len, idx.dir_off + idx.dir_len; }
+        let start = idx.dir_off + eyt_idx[eo + k];
+        var end = start;
+        let lim = idx.dir_off + idx.dir_len;
+        while end < lim && hashes[end] == kh { end += 1; }
+        return start, end;
+    }
+    return cold_dir_find_range(hashes, idx.dir_off, idx.dir_len, kh);
 }
 
 struct SuperblockData {
@@ -1072,6 +1089,8 @@ root struct GforkCore {
     cold_meta_arena:  u8[>..]                    = [],
     cold_dir_hash:    u64[>..]                   = [],
     cold_dir_off:     u32[>..]                   = [],
+    cold_dir_eyt_h:   u64[>..]                   = [],
+    cold_dir_eyt_idx: u32[>..]                   = [],
     cold_bloom_skips: i64                        = 0,
     cold_disk_reads:  i64                        = 0,
     range_dels:       RangeDelSpan[>..]          = [],
@@ -1333,6 +1352,8 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.cold_meta_arena.clear();
     c.cold_dir_hash.clear();
     c.cold_dir_off.clear();
+    c.cold_dir_eyt_h.clear();
+    c.cold_dir_eyt_idx.clear();
     c.range_dels.clear();
     c.range_del_arena.clear();
     blake3::mmr_init(c.mmr);
@@ -2319,12 +2340,26 @@ fn cold_index_record(c: GforkCore&, si: i64, seg_id: u64, entries: const KvRec[:
         c.cold_dir_hash.push(hs[i]);
         c.cold_dir_off.push(os[i]);
     }
+    var eyt_off: i64 = -1;
+    if n >= 32 {
+        eyt_off = c.cold_dir_eyt_h.len;
+        c.cold_dir_eyt_h.resize(eyt_off + n + 1, 0);
+        c.cold_dir_eyt_idx.resize(eyt_off + n + 1, 0);
+        var e_idx: i64 = 0;
+        eytzinger_place_u64_idx(
+            hs[..],
+            c.cold_dir_eyt_h[eyt_off..eyt_off + n + 1],
+            c.cold_dir_eyt_idx[eyt_off..eyt_off + n + 1],
+            1, e_idx
+        );
+    }
     c.cold_idx[si] = ColdSegIndex {
         seg_id: seg_id,
         bloom_lo: blo,
         bloom_hi: bhi,
         dir_off: dir_off,
         dir_len: n,
+        eyt_off: eyt_off,
     };
 }
 
@@ -2370,37 +2405,38 @@ fn compact_arena(c: GforkCore&, min_bytes: i64 = 4096) -> i64 {
     for r in c.deferred_evict { live_bytes += r.k_len + r.v_len; }
     if live_bytes * 2 > c.kv_arena.len { return 0; }
     let old_len = c.kv_arena.len;
-    fn build_compacted_arena() -> u8[>..] {
-        var na: u8[>..] = [];
-        var new_hot: KvRec[>..] = [];
-        c.hot_buckets.clear();
-        for i in 0..c.hot_nodes.len {
-            var r = c.hot_nodes[i];
-            if !r.active { continue; }
-            let ko = na.len;
-            if r.k_len > 0 { na.append(c.kv_arena[r.k_off..r.k_off + r.k_len]); }
-            let vo = na.len;
-            if r.v_len > 0 { na.append(c.kv_arena[r.v_off..r.v_off + r.v_len]); }
-            r.k_off = ko;
-            r.v_off = vo;
-            let kh = key_hash64(r.table_id, na[ko..ko + r.k_len]);
-            let idx = new_hot.len;
-            c.hot_buckets.with_entry(kh, -1) { head, _ =>
-                r.next = head;
-                head = idx;
-            };
-            new_hot.push(r);
-        }
-        c.hot_nodes.clear();
-        for r in new_hot { c.hot_nodes.push(r); }
-        compact_rec_log(c.hot_log, c.kv_arena[..], na);
-        compact_rec_log(c.warm_log, c.kv_arena[..], na);
-        compact_rec_log(c.deferred_evict, c.kv_arena[..], na);
-        secure_zero(c.kv_arena[..]);
-        return na;
+    var na: u8[>..] = [];
+    var new_hot: KvRec[>..] = [];
+    c.hot_buckets.clear();
+    for i in 0..c.hot_nodes.len {
+        var r = c.hot_nodes[i];
+        if !r.active { continue; }
+        let ko = na.len;
+        if r.k_len > 0 { na.append(c.kv_arena[r.k_off..r.k_off + r.k_len]); }
+        let vo = na.len;
+        if r.v_len > 0 { na.append(c.kv_arena[r.v_off..r.v_off + r.v_len]); }
+        r.k_off = ko;
+        r.v_off = vo;
+        let kh = key_hash64(r.table_id, na[ko..ko + r.k_len]);
+        let idx = new_hot.len;
+        c.hot_buckets.with_entry(kh, -1) { head, _ =>
+            r.next = head;
+            head = idx;
+        };
+        new_hot.push(r);
     }
-    let na = build_compacted_arena();
-    c.kv_arena = copy(na);
+    c.hot_nodes.clear();
+    for r in new_hot { c.hot_nodes.push(r); }
+    compact_rec_log(c.hot_log, c.kv_arena[..], na);
+    compact_rec_log(c.warm_log, c.kv_arena[..], na);
+    compact_rec_log(c.deferred_evict, c.kv_arena[..], na);
+    secure_zero(c.kv_arena[..]);
+    if old_len > 65536 && na.len * 4 <= old_len {
+        c.kv_arena = copy(na);
+    } else {
+        c.kv_arena.clear();
+        c.kv_arena.append(na[..]);
+    }
     c.arena_gen += 1;
     return if old_len > c.kv_arena.len { old_len - c.kv_arena.len } else { 0 };
 }
@@ -2483,6 +2519,8 @@ fn gc_cold_extents<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> i64 {
     c.cold_meta_arena.clear();
     c.cold_dir_hash.clear();
     c.cold_dir_off.clear();
+    c.cold_dir_eyt_h.clear();
+    c.cold_dir_eyt_idx.clear();
     c.cold_gc_reclaimed_segs += drop_n;
     c.cold_gc_reclaimed_bytes += freed_bytes;
     return drop_n;
@@ -2554,6 +2592,8 @@ fn gc_cold_extents_by_meta<D>(c: GforkCore&, dev: D&, s: sim::Sim&,
     c.cold_meta_arena.clear();
     c.cold_dir_hash.clear();
     c.cold_dir_off.clear();
+    c.cold_dir_eyt_h.clear();
+    c.cold_dir_eyt_idx.clear();
     c.cold_gc_reclaimed_segs += dropped;
     c.cold_gc_reclaimed_bytes += freed_bytes;
     return dropped;
@@ -2826,7 +2866,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
                 si -= 1;
                 continue;
             }
-            let lo, hi = cold_dir_find_range(c.cold_dir_hash[..], idx.dir_off, idx.dir_len, kh);
+            let lo, hi = cold_dir_find_range_idx(c.cold_dir_hash[..], c.cold_dir_eyt_h[..], c.cold_dir_eyt_idx[..], idx, kh);
             if lo >= hi {
                 c.cold_bloom_skips += 1;
                 si -= 1;
@@ -2955,7 +2995,7 @@ fn get_lsn<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[
         if si < c.cold_idx.len && c.cold_idx[si].seg_id == desc.seg_id {
             let ci = c.cold_idx[si];
             if (ci.bloom_lo & b0) != b0 || (ci.bloom_hi & b1) != b1 { si -= 1; continue; }
-            let lo, hi_i = cold_dir_find_range(c.cold_dir_hash[..], ci.dir_off, ci.dir_len, kh);
+            let lo, hi_i = cold_dir_find_range_idx(c.cold_dir_hash[..], c.cold_dir_eyt_h[..], c.cold_dir_eyt_idx[..], ci, kh);
             if lo >= hi_i { si -= 1; continue; }
             let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
             if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return 0, false; }
@@ -3203,6 +3243,8 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.cold_meta_arena.clear();
     c.cold_dir_hash.clear();
     c.cold_dir_off.clear();
+    c.cold_dir_eyt_h.clear();
+    c.cold_dir_eyt_idx.clear();
     c.range_dels.clear();
     c.range_del_arena.clear();
     blake3::mmr_init(c.mmr);

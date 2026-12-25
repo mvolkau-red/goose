@@ -25,7 +25,7 @@
 //   8. `GforkColumns` TS (`FastLanes` Bool/Dict wired live, `Dod64`, `ALPrd f64`, `TsTagIndex`, `RecPgm128`
 //      `ts_asof_at`, `Ribbon8`, `PEF128`) & `code_index` (`EF_DEBUG` + `EFF_PURE` clear + file-scope)!
 
-import std, binary, blake3, bits, sim, time, storage_sim, json, gfork_core, gfork_kv, gfork_columns, gfork_views, gfork_records, gpu_bfs;
+import std, binary, blake3, bits, sim, time, storage_sim, json, vsimd, gfork_core, gfork_kv, gfork_columns, gfork_views, gfork_records, gpu_bfs;
 import tls_crypto, gfork_pack.pac, gfork_pack.riblt;
 import gfork_cluster.merkle_log, gfork_cluster.gfork_stream, gfork_cluster.gfork_wire, gfork_cluster.flow;
 import gfork_crdt, gfork_ledger, gfork_search;
@@ -963,6 +963,165 @@ fn test_8_columns_ts_and_code_index() {
     pass("8_columns_ts_fastlanes_dod64_alprd_pgm_ribbon_pef_and_code_index");
 }
 
+// ============================================================================
+// 9. `52B-NT1` + `52B-SYN1`: Eytzinger Cold Dir, Harley-Seal `vpshufb` PAC,
+//    Zero-Copy `compact_arena`, 8B SWAR `bytes_cmp`, & Deduped JSON SIMD!
+// ============================================================================
+fn test_9_nt1_eytzinger_harley_seal_pac_swar_and_json() {
+    // 9a. `vsimd::popcnt_u64_avx2` exact parity vs scalar `popcount` across 0, <64, 64, 65, 1024, 1029, & >512 KiB multi-block!
+    let lens: i64[7] = [0, 17, 64, 65, 1024, 1029, 65600];
+    for ln in lens {
+        var ws: u64[>..] = [];
+        var exp: i64 = 0;
+        var st: u64 = 0x9E3779B97F4A7C15 ^ (ln as u64);
+        for i in 0..ln {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            let v: u64 = if (i & 31) == 0 { 0 } else if (i & 31) == 1 { ~0 as u64 } else { st * 0x2545F4914F6CDD1D };
+            ws.push(v);
+            exp += popcount(v);
+        }
+        assert(vsimd::popcnt_u64_avx2(ws[..]) == exp);
+    }
+
+    // 9b. `pac` AVX2 Harley-Seal `bmp_stats` + `COMPACT_LUT_8` `pac_to_u32s`/`ARRAY`/`INV_ARRAY` + `u64x4` `pac_binop`
+    var p_arr = pac::Pac {};
+    var p_inv = pac::Pac {};
+    var p_bmp = pac::Pac {};
+    var arr_in: u32[>..] = [];
+    for i in 0..120 { arr_in.push((i as! u32) * 5 + 100); } // ARRAY tag
+    pac::pac_from_sorted(arr_in[..], p_arr);
+    assert(p_arr.chunks.len == 1 && p_arr.chunks[0].tag == pac::PAC_TAG_ARRAY);
+    var out_u32: u32[>..] = [];
+    pac::pac_to_u32s(p_arr, out_u32);
+    assert(out_u32.len == arr_in.len);
+    for i in 0..arr_in.len { assert(out_u32[i] == arr_in[i]); }
+
+    // Dense chunk with 3000 holes -> INV_ARRAY tag (`card = 62536 >= 61440`, alternating holes so RUN loses!)
+    var inv_in: u32[>..] = [];
+    for i in 0..65536 {
+        if i >= 6000 || (i & 1) == 0 { inv_in.push(i as! u32); }
+    }
+    pac::pac_from_sorted(inv_in[..], p_inv);
+    assert(p_inv.chunks.len == 1 && p_inv.chunks[0].tag == pac::PAC_TAG_INV_ARRAY && pac::pac_card(p_inv) == inv_in.len);
+    pac::pac_to_u32s(p_inv, out_u32);
+    assert(out_u32.len == inv_in.len && out_u32[0] == 0 && out_u32[1] == 2 && out_u32[out_u32.len - 1] == 65535);
+
+    // Every-other-bit chunk -> BITMAP tag (`card = 32768, runs = 32768`)
+    var bmp_in: u32[>..] = [];
+    for i in 0..32768 { bmp_in.push((i as! u32) * 2 + 1); }
+    pac::pac_from_sorted(bmp_in[..], p_bmp);
+    assert(p_bmp.chunks.len == 1 && p_bmp.chunks[0].tag == pac::PAC_TAG_BITMAP);
+    var p_and = pac::Pac {};
+    var p_or  = pac::Pac {};
+    var p_xor = pac::Pac {};
+    var p_sub = pac::Pac {};
+    pac::pac_and(p_inv, p_bmp, p_and);
+    pac::pac_or(p_arr, p_bmp, p_or);
+    pac::pac_xor(p_bmp, p_bmp, p_xor);
+    pac::pac_andnot(p_arr, p_bmp, p_sub);
+    assert(pac::pac_card(p_and) == 32768 - 3000); // odd indices < 6000 are absent from `p_inv`!
+    assert(pac::pac_is_empty(p_xor));
+    assert(pac::pac_card(p_sub) == 60 && pac::pac_contains(p_sub, 100) && !pac::pac_contains(p_sub, 105)); // half of `120` stride-5 values starting at 100 are even!
+    assert(pac::pac_card(p_or) == 32768 + 60);
+
+    // 9c. Eytzinger `u64` boundary cases (`n==0`, `< min`, `> max`, duplicate keys) + Cold directory & `compact_arena`
+    let empty_eyt: u64[1] = [0];
+    assert(eytzinger_lower_bound_u64(empty_eyt[..], 42) == 0);
+    let sorted_edge: u64[4] = [10, 20, 20, 30];
+    var edge_eyt: u64[5] = [0; 5];
+    var edge_idx: u32[5] = [0; 5];
+    var e_pos: i64 = 0;
+    eytzinger_place_u64_idx(sorted_edge[..], edge_eyt[..], edge_idx[..], 1, e_pos);
+    let k_lt = eytzinger_lower_bound_u64(edge_eyt[..], 0);
+    assert(k_lt > 0 && edge_idx[k_lt] == 0);
+    let k_dup = eytzinger_lower_bound_u64(edge_eyt[..], 20);
+    assert(k_dup > 0 && edge_idx[k_dup] == 1);
+    assert(eytzinger_lower_bound_u64(edge_eyt[..], ~0 as u64) == 0);
+
+    var s = sim::Sim {}; sim::init_seed(s, 5299, 100000);
+    var dev = storage_sim::SimBlockDev {};
+    var cfg = gfork_core::CoreConfig { disk_cap_bytes: 2097152, wal_zone_bytes: 524288, .. };
+    var core = gfork_core::GforkCore {};
+    assert(gfork_core::open_sim(core, dev, s, cfg, storage_sim::FaultConfig {}));
+    for i in 0..72 {
+        let k = str("eyt:", i);
+        let v = str("val_payload_", i * 11);
+        let _, ok = gfork_core::put(core, dev, s, 1, k[..], v[..]);
+        assert(ok);
+    }
+    // Overwrite 10 keys to create duplicate hashes inside the same Cold segment!
+    for i in 0..10 {
+        let k = str("eyt:", i);
+        let v = str("updated_v2_", i);
+        let _, ok = gfork_core::put(core, dev, s, 1, k[..], v[..]);
+        assert(ok);
+    }
+    gfork_core::freeze_warm(core);
+    assert(gfork_core::flush_cold(core, dev, s));
+    assert(gfork_core::rotate_wal(core, dev, s));
+    assert(core.cold_idx.len >= 1 && core.cold_idx[0].dir_len == 82 && core.cold_idx[0].eyt_off >= 0);
+
+    // Verify all 72 keys read from Cold via Eytzinger directory (`eyt_off >= 0`, newest overwrite wins!)
+    for i in 0..72 {
+        let k = str("eyt:", i);
+        var got: u8[>..] = [];
+        let found, ok = gfork_core::get(core, dev, s, 1, k[..], got);
+        assert(ok && found);
+        let exp_v = if i < 10 { str("updated_v2_", i) } else { str("val_payload_", i * 11) };
+        assert(got[..] == exp_v[..]);
+    }
+    var miss_v: u8[>..] = [];
+    let mf, mok = gfork_core::get(core, dev, s, 1, "eyt:nonexistent", miss_v);
+    assert(mok && !mf);
+    assert(core.cold_disk_reads >= 72);
+
+    // Exercise `compact_arena` reclamation + surviving live hot key parity
+    for i in 0..20 {
+        let _, ok_c = gfork_core::put(core, dev, s, 1, "hot:churn", "0123456789abcdef0123456789abcdef");
+        assert(ok_c);
+    }
+    let _, ok_keep = gfork_core::put(core, dev, s, 1, "hot:keep", "survives_compact");
+    assert(ok_keep);
+    core.hot_log.clear(); // simulate post-flush dead-version churn in `kv_arena`
+    for i in 0..core.hot_nodes.len {
+        let r = core.hot_nodes[i];
+        if r.active && core.kv_arena[r.k_off..r.k_off + r.k_len] == "hot:churn" {
+            core.hot_nodes[i].active = false;
+        }
+    }
+    let reclaimed = gfork_core::compact_arena(core, 128);
+    assert(reclaimed > 0);
+    var keep_v: u8[>..] = [];
+    let kf, kok = gfork_core::get(core, dev, s, 1, "hot:keep", keep_v);
+    assert(kok && kf && keep_v[..] == "survives_compact");
+
+    // 9d. 8-byte SWAR `binary::bytes_cmp` & `gfork_kv::bytes_cmp` exact parity
+    assert(binary::bytes_cmp("abc", "abd") < 0);
+    assert(binary::bytes_cmp("abcdefgh0", "abcdefgh1") < 0);
+    assert(binary::bytes_cmp("abcdefgh1", "abcdefgh0") > 0);
+    assert(binary::bytes_cmp("abcdefgh", "abcdefgh") == 0);
+    assert(binary::bytes_cmp("abcdefgh", "abcdefghi") < 0);
+    assert(gfork_kv::bytes_cmp("0123456789abcdef", "0123456789abcdeg") < 0);
+    assert(gfork_kv::bytes_cmp("0123456789abcdef", "0123456789abcdef") == 0);
+
+    // 9e. Deduped `json::scan_structural_simd` & `json::skip_container_simd` (incl. stray `\` guard!)
+    let big_j = "{\"a\":[1,2,3],\"s\":\"hello \\\"world\\\" { [ ] }\",\"nested\":{\"x\":1234567890,\"y\":true},\"z\":\"0123456789012345678901234567890123456789\"}";
+    var idx_out: u32[>..] = [];
+    json::scan_structural_simd(big_j, idx_out);
+    assert(idx_out.len > 10 && big_j[idx_out[0] as i64] == '{' && big_j[idx_out[idx_out.len - 1] as i64] == '}');
+    let end_p = json::skip_container_simd(big_j, 0);
+    assert(end_p == big_j.len);
+    // Stray out-of-string `\` IMMEDIATELY before `"` INSIDE the first 64 B SIMD block `[1..65)`!
+    // Without the `(bs & ~in_str) != 0` guard, `\"` would flip `in_str` and miss the closing `}`!
+    let stray_j = "{\\\"k\":\"v\",\"pad\":\"012345678901234567890123456789012345678901234567890123456789\"}";
+    let stray_end = json::skip_container_simd(stray_j, 0);
+    assert(stray_end == stray_j.len);
+
+    pass("9_nt1_eytzinger_harley_seal_pac_swar_and_json");
+}
+
 fn main() {
     print("=== Stage 52B Comprehensive Verification Suite ===");
     test_1_gfork_immu();
@@ -973,5 +1132,6 @@ fn main() {
     test_6_durable_prop_graph_wcoj_and_graphrag();
     test_7_durable_gfork_search_mips_and_hybrid_text();
     test_8_columns_ts_and_code_index();
-    print("=== Stage 52B Verify: 8/8 PASS ===");
+    test_9_nt1_eytzinger_harley_seal_pac_swar_and_json();
+    print("=== Stage 52B Verify: 9/9 PASS ===");
 }

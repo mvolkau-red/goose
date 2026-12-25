@@ -4,15 +4,9 @@
 namespace binary;
 import std;
 
-// Lexicographic unsigned byte-slice comparison (shared across `gfork_core`, `gfork_kv`, `json`, `merkle_log`).
-pure fn bytes_cmp(a: const u8[:], b: const u8[:]) -> i64 {
-    let n = if a.len < b.len { a.len } else { b.len };
-    for i in 0..n {
-        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; }
-    }
-    if a.len < b.len { return -1; }
-    if a.len > b.len { return 1; }
-    return 0;
+// Lexicographic unsigned byte-slice comparison (8-byte SWAR `compare`; shared across `gfork_core`, `gfork_kv`, `json`, `merkle_log`).
+pure inline fn bytes_cmp(a: const u8[:], b: const u8[:]) -> i64 {
+    return compare(a, b);
 }
 
 // Negative offsets/sizes wrap above every valid slice length. Check the
